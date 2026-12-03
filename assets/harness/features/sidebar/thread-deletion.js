@@ -33,7 +33,7 @@ import { antigravityThreadId, claudeThreadId, privateInputScope } from "../sessi
 import {
   cacheDisplayData, readScope, sidebarSnapshot, threadDisplayKey, threadDisplays
 } from "../session/thread-cache.js";
-import { sessionMenu } from "../shell-state.js";
+import { sessionMenu, sessionTools } from "../shell-state.js";
 import { sidebarBusy } from "./actions.js";
 import {
   filterDeletedSidebar, setThreadDeletion, threadDeleted, threadDeletionChecks, threadDeletionKey,
@@ -55,6 +55,7 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   clearSentMessageDisplays(id);
   if (typeof clearThreadInlineError === "function") clearThreadInlineError(id);
   sessionMenu?.removeThread(id);
+  if (typeof sessionTools !== "undefined") sessionTools?.removeThreadContext?.(id);
   if (selectedId === id) {
     stopGoalLiveTimer(); showWelcome();
   }

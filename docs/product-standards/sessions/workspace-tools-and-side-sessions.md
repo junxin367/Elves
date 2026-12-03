@@ -101,10 +101,11 @@ WSL 配置通过所属用户的原生文件操作原子更新，保留原文件�
 - 从原生子智能体后代快照读取关系，沿父链核对成员属于当前会话；不仅限于直接子节点。
 - 识别依据包括原生父会话、`subAgent/subagent.thread_spawn` 和子智能体来源标记。普通 fork 或工具输出中的任意文本不构成子智能体身份。
 - 使用原生排序结果，将 `active`、`waiting` 放在活动列表，将 `done` 放在已完成列表；各列表保持原生排序后的相对顺序。
-- 活动条目显示名称和经过时间。菜单打开时用本地计时更新时间，不为每秒数字变化请求列表。
-- 子智能体分组默认展开；点击标题或右侧折叠按钮可整体收起，已完成区也随之隐藏。
-- 有完成项时显示最多四个彩色图标和“数量 完成”按钮。完成明细默认收起，点击完成行可独立展开并打开对应子智能体。
-- 没有条目时不显示“暂无子智能体”。读取未完成、缓存尚待同步或读取失败时，会显示相应的同步/失败状态，不能将未知结果当成空列表。
+- 活动条目在行前显示与正文同源的彩色图标、名称和经过时间。菜单打开时用本地计时更新时间，不为每秒数字变化请求列表。
+- 子智能体分组默认展开；点击标题或右侧折叠按钮可整体收起，已完成入口行也随之隐藏。
+- 有完成项时显示最多四个彩色图标和“数量 完成”按钮（不加右箭头）。点击该行不再在会话菜单内原地展开，而是打开“子智能体”列表（PC 为右侧标签页，手机和 Android 为独立列表整页；手机/Android 侧边会话整页中禁用该入口，不嵌套打开子智能体列表）；桌面新标签页同步提供“子智能体”入口。
+- “子智能体”列表按紧凑单行同时展示“执行中”与“已完成”分组，每行左侧显示与正文同源的彩色图标与名称，右侧显示对应状态（执行中/等待实时计时、已完成、执行失败、已停止或状态暂不可用），点击条目打开对应的只读子智能体详情页（现有只读详情页保持原样）。
+- 会话菜单中没有条目时不显示“暂无子智能体”；“子智能体”列表页在确认完整且为空时显示空状态说明。读取未完成、缓存尚待同步或读取失败时，会显示相应的同步/失败状态，不能将未知结果当成空列表。
 - 子智能体部分读取失败时保留可用的侧边数据；有既有子智能体快照时继续展示，并标明它是上次结果。
 
 ### 只读与生命周期
@@ -289,7 +290,8 @@ Android 的首次读取、工具栏刷新和页面自身刷新，以及网络诊
 
 | 规则范围 | 主要实现 |
 | --- | --- |
-| 菜单、完成项展开、长按关闭与菜单缓存 | [`session-menu.js`](../../../assets/harness/session-menu.js) 的 `mountSessionMenu` |
+| 菜单、子智能体入口、长按关闭与菜单缓存 | [`session-menu.js`](../../../assets/harness/session-menu.js) 的 `mountSessionMenu` |
+| 子智能体列表标签页与手机独立整页 | [`subagent-views.js`](../../../assets/harness/subagent-views.js) 的 `mountSubagentsView` / `mountMobileSubagentsView` |
 | 关联会话布局、创建回执、关闭/过期与返回 | [`features/session/related.js`](../../../assets/harness/features/session/related.js) |
 | 服务端关联会话 | [`subagents.rs`](../../../crates/elves-harness/src/codex/subagents.rs)、[`sides.rs`](../../../crates/elves-harness/src/codex/sides.rs)、[`persistent_sides.rs`](../../../crates/elves-harness/src/codex/persistent_sides.rs) |
 | 变更页与文件页 | [`session-tools.js`](../../../assets/harness/session-tools.js)、[`session-files.js`](../../../assets/harness/session-files.js) |

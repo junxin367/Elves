@@ -5539,8 +5539,9 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
   }
   const groups = new Map(), buttons = [], mutationButtons = new Map(), menu = new MenuNode();
   const element = (_tag, _className, text = "") => new MenuNode(text);
-  const itemButton = (label, callback, _args, kind) => {
+  const itemButton = (label, callback, _args, kind, _item, { leadingIcon = null } = {}) => {
     const button = new MenuNode(label); button.disabled = typeof callback !== "function";
+    if (leadingIcon) button.append(leadingIcon);
     if (kind) mutationButtons.set(button, kind);
     buttons.push(button); return button;
   };
@@ -5549,6 +5550,8 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
     node.append(node.header); if (action) node.header.append(action);
     groups.set(label, node); menu.append(node); return node;
   };
+  let openSubagentsCalls = 0;
+  const invokeCalls = [];
   const context = vm.createContext({ nativeConnectionVersion: 1,
     menu, groups, mutationButtons, element, itemButton, section, times: [], document: { activeElement: null },
     icon: name => Object.assign(new MenuNode(), { iconName: name }),
@@ -5558,11 +5561,15 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
     cached: { loadedAtMs: 1, data: { subagents: [{ id: "child", name: "工作中的子智能体", status: "active" }],
       completedSubagentCount: 1, completedSubagents: [{ id: "done", name: "已结束子智能体", outcome: "failed" }],
       sideThreads: [{ id: "old-side", title: "旧侧边缓存" }], canCreateSideThread: false, subagentsComplete: true } },
-    entries: new Map([["owner", { subagentsExpanded: true, completedSubagentsExpanded: true }]]),
+    entries: new Map([["owner", { subagentsExpanded: true }]]),
     owner: "owner", id: "menu", opened: false, covered: false, renderPending: false, message: "",
     renameAction: new MenuNode(), renameSideThread: undefined,
     closeAction: new MenuNode(), createSideThread() {}, closeSideThread() {}, openSideThread() {}, openSubagent() {},
-    openChanges() {}, openFiles() {}, openBrowser() {}, renderSubagentIcon: () => null,
+    openSubagents: () => { openSubagentsCalls += 1; },
+    invoke: (cb, args, _exp, _mut, _onSuccess, opts) => { invokeCalls.push({ cb, args, opts }); cb?.(...args); },
+    owns: () => true,
+    openChanges() {}, openFiles() {}, openBrowser() {},
+    renderSubagentIcon: item => Object.assign(new MenuNode(), { subagentIconFor: item.name }),
     nonempty: value => typeof value === "string" && !!value,
     cancelPress() {}, hideContext() {}, fit() {}, updateTimes() {}, canRead: () => true,
     canMutate: value => value.sideThreadsEnabled && value.connected && !value.readOnly,
@@ -5571,8 +5578,28 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
     sessionMenuSource.indexOf("  function updateTimes("))
     + sessionMenuSource.slice(sessionMenuSource.indexOf("  function render("), sessionMenuSource.indexOf("  function viewport(")), context);
   context.render();
-  assert.ok(buttons.some(button => button.textContent === "工作中的子智能体" && !button.disabled));
-  assert.ok(buttons.some(button => button.textContent === "已结束子智能体" && !button.disabled));
+  const runningSubagentBtn = buttons.find(button => button.textContent === "工作中的子智能体" && !button.disabled);
+  assert.ok(runningSubagentBtn);
+  assert.equal(runningSubagentBtn.children[0]?.subagentIconFor, "工作中的子智能体", "运行中子智能体行前应渲染对应图标");
+  assert.equal(runningSubagentBtn.children[0]?.classList.contains("session-related-menu-agent-icon"), true);
+  assert.equal(buttons.some(button => button.textContent === "已结束子智能体"), false, "已完成子智能体不再在会话菜单原地展开");
+  const subagentsBox = groups.get("子智能体").children[1];
+  const completedBtn = subagentsBox.children.find(node => node.dataset?.menuKey === "open-subagents-list");
+  assert.ok(completedBtn, "应存在“1 完成”入口按钮");
+  assert.equal(completedBtn.attributes.has("aria-expanded"), false, "“1 完成”改为打开标签页，不再携带 aria-expanded");
+  assert.equal(completedBtn.children.length, 2, "“1 完成”行仅含左侧图标组与右侧数量文字，不加右箭头");
+  completedBtn.onclick({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(openSubagentsCalls, 1, "点击“1 完成”应触发打开子智能体列表回调");
+  assert.equal(invokeCalls.at(-1)?.opts?.keepMenu, true);
+  // 侧边会话整页中应禁用“1 完成”入口，避免嵌套遮挡与身份错配
+  context.context.sideThreadView = true;
+  context.render();
+  const sideCompletedBtn = groups.get("子智能体").children[1].children.find(node => node.dataset?.menuKey === "open-subagents-list");
+  assert.equal(sideCompletedBtn.disabled, true, "侧边会话整页中应禁用子智能体列表入口");
+  sideCompletedBtn.onclick({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(openSubagentsCalls, 1);
+  context.context.sideThreadView = false;
+  context.render();
   assert.equal(buttons.some(button => button.textContent === "旧侧边缓存"), false);
   assert.equal(groups.get("侧边会话").attributes.get("aria-disabled"), "true");
   assert.equal(groups.get("子智能体").attributes.has("aria-disabled"), false);
@@ -5608,6 +5635,26 @@ test("服务菜单实际展示子智能体并继续禁用侧边会话，旧侧�
   assert.equal(buttons.find(button => button.textContent === "occupied").children[0].iconName, "sessionLock");
   assert.equal(buttons.find(button => button.textContent === "background").children[0].iconName, "terminal");
   assert.equal(buttons.find(button => button.textContent === "scheduled").children[0].iconName, "clock");
+});
+
+test("会话菜单在 Android 横屏/平板宽屏容器下与 session-tools 保持移动端模式一致", () => {
+  const desktopSlice = sessionMenuSource.slice(
+    sessionMenuSource.indexOf("  const androidContainer ="),
+    sessionMenuSource.indexOf("  const pinned =")
+  );
+  const runDesktop = ({ narrow = false, androidFn = false, androidBridge = false } = {}) => {
+    const ctx = vm.createContext({
+      matchMedia: () => ({ matches: narrow }),
+      ...(androidFn ? { isAndroidContainer: () => true } : {}),
+      ...(androidBridge ? { ElvesAndroid: { postMessage() {} } } : {}),
+    });
+    vm.runInContext(`${desktopSlice}\nglobalThis.__desktop = desktop();`, ctx);
+    return ctx.__desktop;
+  };
+  assert.equal(runDesktop({ narrow: false }), true, "PC 宽屏应识别为桌面模式");
+  assert.equal(runDesktop({ narrow: true }), false, "窄屏应识别为移动模式");
+  assert.equal(runDesktop({ narrow: false, androidFn: true }), false, "Android 横屏/平板（isAndroidContainer）须识别为移动模式");
+  assert.equal(runDesktop({ narrow: false, androidBridge: true }), false, "Android 宽屏容器桥（ElvesAndroid.postMessage）须识别为移动模式");
 });
 
 test("会话菜单轮询与无变化刷新原位保留按钮节点，避免 hover 高亮每秒闪烁", async () => {
@@ -5650,7 +5697,7 @@ test("会话菜单轮询与无变化刷新原位保留按钮节点，避免 hove
     };
   }
   const intervals = [], windowListeners = new Map();
-  let mobile = false, connected = true, subagentsEnabled = false, sideThreadsEnabled = false;
+  let mobile = false, connected = true, subagentsEnabled = false, sideThreadsEnabled = false, relatedScope = "dev:1";
   let loadReply = { ok: true, threadId: "thread-1", subagentsComplete: false, subagents: [], completedSubagentCount: 0, sideThreads: [] };
   let tickNow = 1_000_000;
   const body = makeNode("body"), trigger = makeNode("button");
@@ -5675,7 +5722,7 @@ test("会话菜单轮询与无变化刷新原位保留按钮节点，避免 hove
     trigger,
     getContext: () => ({
       deviceId: "dev", cacheScope: "scope", threadId: "thread-1", connected,
-      subagentsEnabled, sideThreadsEnabled, relatedScope: "dev:1"
+      subagentsEnabled, sideThreadsEnabled, relatedScope
     }),
     load: async () => structuredClone(loadReply),
     openChanges() {}, openFiles() {}, openBrowser() {}
@@ -5715,6 +5762,30 @@ test("会话菜单轮询与无变化刷新原位保留按钮节点，避免 hove
   const replacesOffline = menuNode.replaceCount;
   await api.refresh({ background: true });
   assert.equal(menuNode.replaceCount, replacesOffline, "持续离线期间重复刷新不得反复重建 DOM");
+  // 4) 重连切换 relatedScope 后，getSubagentsSnapshot 不得命中 LRU 头部旧作用域缓存，应命中当前作用域最新快照
+  connected = true;
+  loadReply = { ok: true, threadId: "thread-1", subagentsComplete: true, subagents: [{ id: "old-sa", name: "Old" }], completedSubagentCount: 0, sideThreads: [] };
+  tickNow += 3000;
+  await api.refresh({ background: true });
+  assert.equal(api.getSubagentsSnapshot("thread-1")?.data.subagents[0]?.id, "old-sa");
+  relatedScope = "dev:2";
+  assert.equal(api.getSubagentsSnapshot("thread-1"), null, "重连切换 relatedScope 后不得返回旧作用域缓存");
+  loadReply = { ok: true, threadId: "thread-1", subagentsComplete: true, subagents: [{ id: "new-sa", name: "New", elapsedMs: 5000 }], completedSubagentCount: 0, sideThreads: [] };
+  api.updateContext();
+  await new Promise(resolve => setImmediate(resolve));
+  const snapBeforePartialFail = api.getSubagentsSnapshot("thread-1");
+  assert.equal(snapBeforePartialFail?.data.subagents[0]?.id, "new-sa", "重连后应返回新作用域最新快照");
+  // 5) 部分读取失败返回 subagentsError 且空数组时，保留上次条目的同时必须保留原 loadedAtMs，防止计时倒退
+  tickNow += 15000;
+  loadReply = {
+    ok: true, threadId: "thread-1", subagentsComplete: false, subagentsError: "部分查询失败",
+    subagents: [], completedSubagents: [], completedSubagentCount: 0, sideThreads: []
+  };
+  await api.refresh({ background: true });
+  const snapAfterPartialFail = api.getSubagentsSnapshot("thread-1");
+  assert.equal(snapAfterPartialFail?.data.subagents[0]?.id, "new-sa");
+  assert.equal(snapAfterPartialFail?.data.subagentsStale, true);
+  assert.equal(snapAfterPartialFail?.loadedAtMs, snapBeforePartialFail?.loadedAtMs, "部分失败合并旧数据时必须保留原 loadedAtMs 防止计时回退");
   api.dispose();
 });
 

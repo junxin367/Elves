@@ -62,6 +62,7 @@ import {
 } from "../session/thread-cache.js";
 import { rememberThreadDisplay, renderOutcomeMarker } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
+import { sessionTools } from "../shell-state.js";
 
 export async function loadHistory(older = false, version = selectionVersion, itemsTurnId = null) {
   if (pageLeaving || document.hidden || version !== selectionVersion || !selectedId || threadDeleted(selectedId)) return;
@@ -567,7 +568,10 @@ export async function reloadThread() {
       try { ({ thread: latest } = await api("/api/read/thread", { threadId: id }, undefined, request.controller.signal)); }
       catch (error) {
         if (!isCurrentRead() || read !== threadReadVersion) return;
-        if (version === selectionVersion && selectedId === id) setThreadReadFailed(true);
+        if (version === selectionVersion && selectedId === id) {
+          setThreadReadFailed(true);
+          if (typeof sessionTools !== "undefined") sessionTools?.updateContext?.();
+        }
         if (version === selectionVersion && selectedId === id && isMissingThreadError(error, id)) {
           await historyRead.catch(() => {});
           if (!isCurrentRead() || read !== threadReadVersion || !isMissingThreadError(error, id)) return;

@@ -85,9 +85,10 @@ export function syncRelatedSessionLayout() {
   }
   const sessionMenuTrigger = $("#open-session-tools");
   if (sessionMenuTrigger) sessionMenuTrigger.hidden = false;
-  // 用户要求关联整页盖住主会话菜单，返回时直接露出原菜单；退出快照移走前保持下层不可交互。
+  // 用户要求关联整页及手机子智能体列表整页覆盖期间冻结主会话菜单，返回时直接露出原菜单；退出快照移走前保持下层不可交互。
   // PC 右侧标签不切换主会话视图，因此不会覆盖外层菜单。
-  sessionMenu?.setCovered?.(!!view || !!relatedExitTransition);
+  sessionMenu?.setCovered?.(!!view || !!relatedExitTransition
+    || (typeof sessionTools !== "undefined" && sessionTools?.hasMobileOverlay?.() === true));
   const back = $("#related-session-back");
   if (back) { back.hidden = !view; back.disabled = relatedBackPending; }
   // 用户确认 PC 右侧只读子代理标签页保留 36px 极简单行元信息条（方案 B），右侧显示只读标识；
@@ -117,6 +118,10 @@ export function syncRelatedSessionLayout() {
   syncSideThreadUnread();
   sessionMenu?.updateContext();
   syncRelatedSidebarLayout?.();
+  if (!view && (typeof relatedExitTransition === "undefined" || !relatedExitTransition)
+      && typeof sessionTools !== "undefined") {
+    sessionTools?.onRelatedExitFinished?.();
+  }
   sessionMenu?.reposition?.();
   scheduleRelatedSessionCheck();
 }
@@ -131,6 +136,7 @@ export function finishRelatedSessionExit() {
   transition.workspace.inert = transition.wasInert;
   setRelatedBackPending(false);
   syncRelatedSessionLayout();
+  sessionTools?.onRelatedExitFinished?.();
   transition.resolve();
 }
 export function prepareRelatedSessionExit() {
@@ -389,7 +395,7 @@ export async function loadRelatedThreads(parentThreadId, signal) {
       ? { ...item, hasUnreadTurn: false } : item)
   };
 }
-export function adoptRelatedMenu(result) {
+export function adoptRelatedMenu(result, loadedAtMs = Date.now(), { syncSubagents = true } = {}) {
   const parentThreadId = result.threadId;
   if (selectedId !== parentThreadId || relatedSessionView) return;
   const openSideIds = new Set(result.sideThreads.map(item => item.id));
@@ -409,6 +415,8 @@ export function adoptRelatedMenu(result) {
     sessionTools?.updateThreadTitle?.(item.id, item.title, "related");
     sessionTools?.updateThreadStatus?.(item.id, item);
   }
+  // 将最新关联快照及真实采样时间戳同步给已打开的“子智能体”标签页或手机列表整页，免去多余轮询等待。
+  if (syncSubagents) sessionTools?.updateSubagents?.(result, loadedAtMs);
   // 仅当侧栏快照中实际过滤掉侧边会话行时才重绘侧栏，避免会话菜单常驻展开时切会话额外重建侧栏。
   if (filterSideThreadSidebar(sidebar) !== false) renderSidebar();
 }

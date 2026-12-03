@@ -44,7 +44,7 @@ function menuSignature(data) {
 }
 
 export function mountSessionMenu({
-  trigger, getContext, getBackgroundTasks, load, openChanges, openBrowser, openFiles, openSubagent, createSideThread, openSideThread,
+  trigger, getContext, getBackgroundTasks, load, openChanges, openBrowser, openFiles, openSubagent, openSubagents, createSideThread, openSideThread,
   closeSideThread, renameSideThread, beforeOpen, onError, onData, cache, renderSubagentIcon, openTask, openTaskRecords, disposeTasks
 }) {
   let disposed = false, opened = false, owner = "", authorization = "", context = null, cached = null;
@@ -94,7 +94,11 @@ export function mountSessionMenu({
   layer.append(menu, actionMenu);
   trigger.setAttribute("aria-haspopup", "menu"); trigger.setAttribute("aria-expanded", "false");
   trigger.setAttribute("aria-controls", id);
-  const desktop = () => !globalThis.matchMedia?.("(max-width: 760px)").matches;
+  const androidContainer = () => typeof isAndroidContainer === "function"
+    ? isAndroidContainer()
+    : typeof (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid)?.postMessage === "function";
+  // 与 session-tools.js 保持一致：Android 容器（含横屏/平板宽屏）无桌面标签栏，会话菜单按移动端模式展示。
+  const desktop = () => !globalThis.matchMedia?.("(max-width: 760px)").matches && !androidContainer();
   // 用户要求 PC 保持常驻展开；手机端从菜单进入子页面及返回同样保持展开，但点击主会话区域中菜单以外的位置应关闭。
   const pinned = () => true;
 
@@ -120,6 +124,7 @@ export function mountSessionMenu({
       sideThreadView: value.sideThreadView === true,
       taskRecordsAvailable: value.taskRecordsAvailable !== false,
       createPending: value.createPending === true,
+      relatedScope: nonempty(value.relatedScope) ? value.relatedScope : "",
       authorization: JSON.stringify([deviceId, cacheScope]),
       connected: value.connected === true, owner: JSON.stringify([deviceId, cacheScope, threadId,
         value.subagentsEnabled ?? value.relatedEnabled !== false,
@@ -154,7 +159,7 @@ export function mountSessionMenu({
     }
     context = next;
     if (changed && opened && pinned()) render({ restoreScroll: true });
-    if (changed && cached) onData?.(cached.data);
+    if (changed && cached) onData?.(cached.data, cached.loadedAtMs);
     return next;
   }
   const canRead = value => !!(value?.deviceId && value.cacheScope && value.threadId
@@ -199,8 +204,10 @@ export function mountSessionMenu({
           ...previous.data.sideThreads.filter(item => item.ephemeral === false && !current.has(item.id))] } };
     }
     if (snapshot.data.subagentsError && previous
+        && (previous.data.subagents.length > 0 || previous.data.completedSubagentCount > 0)
         && !snapshot.data.subagents.length && !snapshot.data.completedSubagentCount) {
-      snapshot = { ...snapshot, data: { ...snapshot.data,
+      // 保留上次有条目的子智能体快照时同步保留 previous.loadedAtMs，防止运行耗时回退或反超覆写列表页更新鲜快照。
+      snapshot = { ...snapshot, loadedAtMs: previous.loadedAtMs, data: { ...snapshot.data,
         subagents: previous.data.subagents, completedSubagents: previous.data.completedSubagents,
         completedSubagentCount: previous.data.completedSubagentCount, subagentsStale: true } };
     }
@@ -210,7 +217,7 @@ export function mountSessionMenu({
     if (!owns(entry.context.owner)) return;
     const previousMessage = message;
     cached = snapshot; message = "";
-    if (changed) onData?.(snapshot.data);
+    if (changed) onData?.(snapshot.data, snapshot.loadedAtMs);
     if (opened && !changed) {
       for (const time of times) {
         time.item = snapshot.data.subagents.find(item => item.id === time.item.id) || time.item;
@@ -469,9 +476,10 @@ export function mountSessionMenu({
       }).catch(report);
     } catch (error) { report(error); }
   }
-  function itemButton(label, callback, args, kind = "", item = null, { keepMenu = false } = {}) {
+  function itemButton(label, callback, args, kind = "", item = null, { keepMenu = false, leadingIcon = null } = {}) {
     const node = element("button", "session-related-menu-item");
     node.type = "button"; node.tabIndex = -1; node.setAttribute("role", "menuitem");
+    if (leadingIcon) node.append(leadingIcon);
     node.append(element("span", "session-related-menu-name", label));
     node.disabled = typeof callback !== "function";
     const expected = owner;
@@ -512,8 +520,8 @@ export function mountSessionMenu({
     const renderSignature = JSON.stringify([
       owner, desktop(), pinned(), !!context?.connected, context?.threadId || "",
       context?.subagentsEnabled !== false, context?.sideThreadsEnabled !== false,
-      context?.taskRecordsAvailable !== false, canRead(context),
-      entry?.subagentsExpanded !== false, entry?.completedSubagentsExpanded === true,
+      context?.taskRecordsAvailable !== false, !!context?.sideThreadView, canRead(context),
+      entry?.subagentsExpanded !== false,
       message, snapshotKey
     ]);
     // 用户要求鼠标悬停会话菜单项时 hover 高亮保持稳定、不闪烁：
@@ -624,7 +632,10 @@ export function mountSessionMenu({
     });
     updateExpanded(); subagents.append(subagentContents);
     for (const item of data?.subagents || []) {
-      const button = itemButton(nonempty(item.name) ? item.name : "子智能体", openSubagent, [item]);
+      // 用户要求在会话菜单运行中子智能体行前显示与正文同源的彩色图标。
+      const agentIcon = renderSubagentIcon?.(item) || null;
+      if (agentIcon) agentIcon.classList?.add("session-related-menu-agent-icon");
+      const button = itemButton(nonempty(item.name) ? item.name : "子智能体", openSubagent, [item], "", null, { leadingIcon: agentIcon });
       button.classList.add("session-related-menu-thread");
       button.dataset.menuKey = `subagent:${item.id}`;
       const time = element("span", "session-related-menu-time");
@@ -633,18 +644,20 @@ export function mountSessionMenu({
       times.push({ node: time, item, loadedAtMs: cached.loadedAtMs });
     }
     if (data?.completedSubagentCount > 0) {
+      // 用户要求“xxx 完成”行不加右箭头图标，点击不再在会话菜单原地展开，改为打开子智能体列表标签页（手机为独立列表整页）。
       const completed = element("button", "session-related-menu-item session-related-menu-completed");
       completed.type = "button"; completed.tabIndex = -1; completed.setAttribute("role", "menuitem");
-      completed.dataset.menuKey = "toggle-completed-subagents";
-      completed.setAttribute("aria-label", `${entry?.completedSubagentsExpanded ? "收起" : "展开"}已完成子智能体`);
-      completed.setAttribute("aria-expanded", String(entry?.completedSubagentsExpanded === true));
+      completed.dataset.menuKey = "open-subagents-list";
+      completed.setAttribute("aria-label", `查看子智能体列表（${data.completedSubagentCount} 完成）`);
+      // 手机/Android 侧边会话整页中不嵌套打开子智能体列表，避免层级遮挡与会话身份错配。
+      completed.disabled = typeof openSubagents !== "function" || context?.sideThreadView === true;
       const icons = element("span", "session-related-menu-completed-icons");
       icons.setAttribute("aria-hidden", "true");
       for (const item of data.completedSubagents.slice(0, 4)) {
-        const icon = renderSubagentIcon?.(item);
-        if (icon) {
-          icon.classList.add("session-related-menu-agent-icon");
-          icons.append(icon);
+        const iconNode = renderSubagentIcon?.(item);
+        if (iconNode) {
+          iconNode.classList.add("session-related-menu-agent-icon");
+          icons.append(iconNode);
         }
       }
       icons.hidden = !icons.childElementCount;
@@ -653,18 +666,9 @@ export function mountSessionMenu({
       subagentContents.append(completed);
       completed.onclick = event => {
         event.preventDefault(); event.stopPropagation();
-        if (!entry || !owns(expected)) return;
-        entry.completedSubagentsExpanded = !entry.completedSubagentsExpanded;
-        render();
+        if (completed.disabled || !entry || !owns(expected)) return;
+        invoke(openSubagents, [], expected, false, undefined, { keepMenu: true });
       };
-      if (entry?.completedSubagentsExpanded) for (const item of data.completedSubagents) {
-        const button = itemButton(nonempty(item.name) ? item.name : "子智能体", openSubagent, [item]);
-        button.classList.add("session-related-menu-thread");
-        button.dataset.menuKey = `subagent:${item.id}`;
-        button.append(element("span", "session-related-menu-time",
-          item.outcome === "failed" ? "失败" : ["interrupted", "cancelled", "canceled"].includes(item.outcome) ? "已停止" : "已完成"));
-        subagentContents.append(button);
-      }
     }
     if (data?.subagentsError || data?.subagentsStale || data?.subagentsLoading || data?.subagentsComplete === false) {
       const status = element("div", "session-related-menu-status",
@@ -1185,6 +1189,31 @@ export function mountSessionMenu({
   syncActiveBackgroundTasks();
   return { toggle, open, close, suspend, resume, setCovered, refresh, reposition: fit,
     isOpen: () => opened && !suspended, isSuspended: () => opened && suspended,
+    // 提供当前授权下对应主会话的只读关联快照，供新打开的“子智能体”标签页或手机列表整页复用首屏，避免多余骨架闪烁。
+    // 优先命中当前上下文 owner，其次按当前连接/能力作用域筛选 loadedAtMs 最新条目，防止命中重连前的旧 LRU 头部缓存。
+    getSubagentsSnapshot(threadId) {
+      if (disposed || !nonempty(threadId)) return null;
+      const current = readContext();
+      if (current.subagentsEnabled === false) return null;
+      if (current.threadId === threadId) {
+        const direct = entries.get(current.owner);
+        if (direct?.snapshot?.data) {
+          return { data: direct.snapshot.data, loadedAtMs: direct.snapshot.loadedAtMs };
+        }
+      }
+      let latest = null;
+      for (const entry of entries.values()) {
+        if (entry.context.authorization !== current.authorization
+            || entry.context.threadId !== threadId
+            || entry.context.subagentsEnabled === false
+            || entry.context.relatedScope !== current.relatedScope
+            || !entry.snapshot?.data) continue;
+        if (!latest || (entry.snapshot.loadedAtMs || 0) >= (latest.loadedAtMs || 0)) {
+          latest = { data: entry.snapshot.data, loadedAtMs: entry.snapshot.loadedAtMs };
+        }
+      }
+      return latest;
+    },
     // 用户要求编辑框发光描边及提示前缀与会话实时后台任务严格同步：主视图直接复用菜单同源列表，covered 侧边视图读取当前可见会话。
     hasBackgroundTasks: () => !disposed && (covered ? activeBackgroundHasTasks : backgroundItems.length > 0),
     canCreateSideThread() {

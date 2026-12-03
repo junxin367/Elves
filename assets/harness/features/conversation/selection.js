@@ -175,7 +175,16 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     && initialThread.parentThreadId === (nextRelatedView.parentThreadId || nextRelatedView.openedFromThreadId)
     ? initialThread : null;
   if (threadDeleted(id)) {
-    if (!selectedId || selectedId === id) applyThreadDeletion(id);
+    const relatedParentDeleted = !!(currentRelatedView
+      && (currentRelatedView.openedFromThreadId === id || currentRelatedView.parentThreadId === id));
+    if (!selectedId || selectedId === id) {
+      applyThreadDeletion(id);
+    } else if (relatedParentDeleted) {
+      // 从只读子智能体/侧边整页返回已被删除的父会话时，主动退出关联视图回欢迎页，避免停留在孤立子视图。
+      applyThreadDeletion(id);
+      stopGoalLiveTimer();
+      showWelcome({ clearHash: true });
+    }
     return;
   }
   if (sideCreationView && !preparedView && id !== sideCreationView.record.parentThreadId) {
@@ -485,6 +494,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     }
     if (!controller.signal.aborted && version === selectionVersion && selectedId === id) {
       setThreadReadFailed(true);
+      if (typeof sessionTools !== "undefined") sessionTools?.updateContext?.();
       if (error.code === 404) retireMissingEphemeralTranscript(id, error);
       if (!recoveryErrorSilenceDepth && (error.code === 404 || !currentThreadDisplay()))
         notice(`会话设置读取失败，可点击刷新重试：${error.message}`, true);

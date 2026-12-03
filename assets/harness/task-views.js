@@ -198,8 +198,8 @@ export function mountTaskLauncher(host, context, choose) {
   // 外层 .task-launcher 承担 4/6 纵向网格与水平居中，内层 .task-launcher-content 约束卡片区最大宽度并与标题左缘对齐。
   const section=element("div","task-launcher"), content=element("div","task-launcher-content"), grid=element("div","task-launcher-grid");
   content.append(element("h2","","打开"),grid);section.append(content);host.append(section);
-  // 用户要求将原“任务记录”统一改名为“后台任务”，避免与通用任务/日志理解产生歧义（与会话菜单、标签名、手机页头保持一致）。
-  const actions=[["changes","查看变更","fileChange"],["files","浏览文件","folder"],["side","创建侧边会话","chat"],["records","后台任务","recent"],["terminal","终端","terminal"]];
+  // 用户要求将原“任务记录”统一改名为“后台任务”，并在新标签页补充“子智能体”入口凑齐 3×2 网格（与会话菜单、标签名、手机页头保持一致）。
+  const actions=[["changes","查看变更","fileChange"],["files","浏览文件","folder"],["side","创建侧边会话","chat"],["subagents","子智能体","subagents"],["records","后台任务","recent"],["terminal","终端","terminal"]];
   const buttons=actions.map(([id,name,symbol])=>{
     const b=button("",name,()=>{if(!b.disabled)choose(id);},"task-launcher-action");
     const status=element("small",""); const head=element("span","task-launcher-action-head");
@@ -209,13 +209,17 @@ export function mountTaskLauncher(host, context, choose) {
     const c=context();
     for(const {id,name,b,status} of buttons){
       const reason=id==="terminal"?"待接入":id==="side"?(c.canCreateSide?"":"当前会话不可创建侧边会话"):
+        id==="subagents"?(!c.threadId || c.creating || c.relatedViewKind ? "当前没有可查看的会话"
+          : c.subagentsPending ? "正在读取会话能力"
+          : c.subagentsCapabilityUnknown ? (c.connected === false ? "当前离线，子智能体能力待核对" : "会话读取失败，子智能体能力待核对")
+          : c.subagentsEnabled === false ? "当前会话不支持子智能体" : ""):
         id==="records"?(!c.threadId || c.taskScopeSupported===false?"当前没有可查看的会话":""):
         (!c.threadId&&!c.projectId?"请先选择项目或会话":"");
       b.disabled=!!reason;b.title=reason?`${name}：${reason}`:name;
       status.textContent=id==="terminal"?reason:"";
     }
   }
-  return {open:update, updateContext:update, dispose(){section.remove();}};
+  return {open:update, updateContext:update, setVisible(visible){if(visible)update();}, dispose(){section.remove();}};
 }
 
 export function mountTaskView(host,{item,getContext,read,stop,pending,openTask}) {

@@ -140,6 +140,21 @@ function harness({ desktop = true, android = false, sidePanel = false, parentWin
     mountSessionFiles: options => renderer(options, "files"),
     mountTaskLauncher: (host, getContext, choose) => Object.assign(renderer({workspace:host,getContext}, "launcher"),{choose}),
     mountTaskView: (host, options) => renderer({...options,workspace:host}, options.item.kind),
+    mountSubagentsView: (host, options) => Object.assign(renderer({...options,workspace:host}, "subagents"), {
+      applySnapshot: (data, stamp) => { renderers.at(-1)?.calls.push(["snapshot", data, stamp]); }
+    }),
+    mountMobileSubagentsView: (host, options) => {
+      let suspended = false;
+      const base = renderer({ ...options, workspace: host }, "mobile-subagents");
+      return Object.assign(base, {
+        parentThreadId: options.getContext?.()?.threadId || "",
+        isSuspended: () => suspended,
+        setSuspended: v => { suspended = v; },
+        applySnapshot: (data, stamp) => base.calls.push(["snapshot", data, stamp]),
+        back: () => base.calls.push(["back"]),
+        dispose: () => { base.disposed = true; options.onClose?.(); }
+      });
+    },
   });
   context.window.parent = parentWindow || context.window;
   vm.runInContext(wrapper, context);
@@ -1762,7 +1777,7 @@ test("新标签页功能入口包在居中内容区中，样式限制卡片最�
     formatDateTime, formatDurationMs, formatResponsiveDateTimeParts,
   });
   vm.runInContext(taskViewSource.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""), context);
-  const launcher = context.mountTaskLauncher(host, () => ({ threadId: "t1", canCreateSide: true, taskScopeSupported: true }), id => chosen.push(id));
+  const launcher = context.mountTaskLauncher(host, () => ({ threadId: "t1", canCreateSide: true, taskScopeSupported: true, subagentsEnabled: true }), id => chosen.push(id));
   launcher.open();
   const section = host.children[0];
   assert.equal(section.className, "task-launcher");
@@ -1773,10 +1788,25 @@ test("新标签页功能入口包在居中内容区中，样式限制卡片最�
   assert.equal(content.children[0].textContent, "打开");
   const grid = content.children[1];
   assert.equal(grid.className, "task-launcher-grid");
-  assert.deepEqual(grid.children.map(card => card.label), ["查看变更", "浏览文件", "创建侧边会话", "后台任务", "终端"]);
+  assert.deepEqual(grid.children.map(card => card.label), ["查看变更", "浏览文件", "创建侧边会话", "子智能体", "后台任务", "终端"]);
+  assert.equal(grid.children[3].disabled, false);
   assert.equal(grid.children.at(-1).disabled, true);
   grid.children[0].action();
-  assert.deepEqual(chosen, ["changes"]);
+  grid.children[3].action();
+  assert.deepEqual(chosen, ["changes", "subagents"]);
+  const disabledLauncher = context.mountTaskLauncher(host, () => ({ threadId: "t1", canCreateSide: true, taskScopeSupported: true, subagentsEnabled: false }), () => {});
+  disabledLauncher.open();
+  assert.equal(host.children[1].children[0].children[1].children[3].disabled, true, "当前会话不支持子智能体时禁用该入口");
+  disabledLauncher.dispose();
+  let dynCtx = { threadId: "t1", canCreateSide: true, taskScopeSupported: true, subagentsEnabled: true, relatedViewKind: "subagent" };
+  const dynLauncher = context.mountTaskLauncher(host, () => dynCtx, () => {});
+  dynLauncher.open();
+  const dynSubCard = host.children[1].children[0].children[1].children[3];
+  assert.equal(dynSubCard.disabled, true, "主视图处于关联会话时新标签页应禁用子智能体卡片");
+  dynCtx = { ...dynCtx, relatedViewKind: "" };
+  dynLauncher.setVisible(true);
+  assert.equal(dynSubCard.disabled, false, "隐藏切回可见时应即时刷新新标签页禁用态");
+  dynLauncher.dispose();
   launcher.dispose();
   assert.equal(host.children.length, 0);
 
@@ -2963,4 +2993,831 @@ test("任务记录与详情首次读取渲染等高纯骨架且不显示重复�
   assert.equal(detailH.find("task-detail-summary").hidden, false);
   assert.equal(detailH.find("task-detail-name").textContent, detailH.row.name);
   detailH.page.dispose();
+});
+
+test("PC 与手机端“子智能体”标签页入口、复用、会话隔离、快照同步及移动端挂起返回", async () => {
+  // 1) PC 端：从新标签页选择“子智能体”原位替换；重复 openSubagents 复用；updateSubagents 按会话精准同步
+  const h = harness({ desktop: true });
+  h.toggle.emit("click");
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "新标签页");
+  const launcher = h.renderers.find(r => r.kind === "launcher");
+  launcher.choose("subagents");
+  assert.equal(h.visibleTabs().length, 1, "从新标签页选择“子智能体”应原位替换新标签");
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "子智能体");
+  const listRenderer = h.renderers.find(r => r.kind === "subagents");
+  assert.ok(listRenderer);
+  h.api.openSubagents();
+  assert.equal(h.visibleTabs().length, 1, "重复打开子智能体列表复用同一标签");
+  h.api.updateSubagents({ ok: true, threadId: "thread-a", subagents: [{ id: "sa-1", name: "Reviewer" }], completedSubagents: [] }, 12345);
+  assert.ok(listRenderer.calls.some(([type, data]) => type === "snapshot" && data.threadId === "thread-a"));
+  // 切换到其他主会话后不串数据，旧会话标签隐藏保留
+  h.state.threadId = "thread-b";
+  h.api.updateContext();
+  assert.equal(h.visibleTabs().length, 0);
+  h.state.threadId = "thread-a";
+  h.api.updateContext();
+  assert.equal(h.visibleTabs().length, 1);
+  h.api.dispose();
+
+  // 2) 手机端：openSubagents 打开独立列表整页；拉宽到 PC 不锁死 dock.inert；关联会话态拒绝嵌套；挂起进详情不销毁
+  const mh = harness({ desktop: true });
+  mh.api.open("files");
+  assert.equal(mh.dock.inert, false);
+  // 缩窄到手机端，dock 变 hidden + inert=true；打开手机子智能体列表后再拉宽，dock 不得被锁死为 inert=true
+  mh.media.matches = false;
+  mh.media.change?.();
+  assert.equal(mh.dock.inert, true);
+  mh.state.relatedViewKind = "side";
+  mh.api.openSubagents();
+  assert.equal(mh.renderers.some(r => r.kind === "mobile-subagents"), false, "侧边会话整页中不得嵌套打开子智能体列表");
+  mh.state.relatedViewKind = "";
+  mh.api.openSubagents();
+  const firstMobileRec = mh.renderers.find(r => r.kind === "mobile-subagents");
+  assert.ok(firstMobileRec, "手机端应打开独立子智能体列表整页");
+  mh.media.matches = true;
+  mh.media.change?.();
+  assert.equal(firstMobileRec.disposed, true, "拉宽回桌面应销毁非挂起的移动端列表整页");
+  assert.equal(mh.dock.inert, false, "拉宽回桌面后右侧多标签面板不得被 unlockWorkspace 锁死 inert");
+  // 再缩窄并测试挂起进入详情页场景
+  mh.media.matches = false;
+  mh.media.change?.();
+  mh.api.openSubagents();
+  const mobileRec = mh.renderers.filter(r => r.kind === "mobile-subagents").at(-1);
+  assert.equal(mobileRec.disposed, false);
+  // 进入所属子智能体详情整页（挂起态）时保留列表整页供返回恢复，且临时拉宽到桌面也不误销毁
+  mobileRec.setSuspended(true);
+  mh.state.threadId = "subagent-1";
+  mh.state.relatedViewKind = "subagent";
+  mh.state.relatedParentThreadId = "thread-a";
+  mh.api.updateContext();
+  assert.equal(mobileRec.disposed, false, "挂起进入所属子智能体详情时不得销毁列表整页");
+  mh.media.matches = true;
+  mh.media.change?.();
+  assert.equal(mobileRec.disposed, false, "挂起展示只读详情期间窗口拉宽不得误销毁列表整页");
+  mh.media.matches = false;
+  mh.media.change?.();
+  // 模拟真实 H2 -> H1 popstate 返回链路：捕获期先解除挂起（setSuspended(false)），随后冒泡期 selectThread 切回 thread-a 并调 updateContext
+  // （含 Claude/AGY 切回瞬间 subagentsEnabled 暂为 false 的过渡态），不得误销毁列表整页！
+  mobileRec.setSuspended(false);
+  mh.state.threadId = "thread-a";
+  mh.state.relatedViewKind = "";
+  mh.state.relatedParentThreadId = "";
+  mh.state.subagentsEnabled = false;
+  mh.api.updateContext();
+  assert.equal(mobileRec.disposed, false, "H2 -> H1 经 popstate 恢复回父会话时不得误销毁子智能体列表整页");
+  mh.state.subagentsEnabled = true;
+  // 再次进入详情挂起，模拟绕过 popstate 直接回主会话（isSuspended 仍为 true），应自动清理且不抢焦点回 trigger
+  mobileRec.setSuspended(true);
+  mh.state.threadId = "subagent-1";
+  mh.state.relatedViewKind = "subagent";
+  mh.state.relatedParentThreadId = "thread-a";
+  mh.api.updateContext();
+  mh.document.activeElement = null;
+  mh.state.threadId = "thread-a";
+  mh.state.relatedViewKind = "";
+  mh.state.relatedParentThreadId = "";
+  mh.api.updateContext();
+  assert.equal(mobileRec.disposed, true, "未通过 popstate 恢复而直接回主会话时应清理挂起列表页");
+  assert.notEqual(mh.document.activeElement, mh.trigger, "被动销毁不得把焦点抢回会话菜单入口");
+
+  // 移动端全屏页互斥：非挂起态下打开 files/task 须先释放 mobileSubagents，挂起态（从详情正文打开文件）须保留
+  mh.api.openSubagents();
+  const activeMobileSub = mh.renderers.filter(r => r.kind === "mobile-subagents").at(-1);
+  assert.equal(activeMobileSub.disposed, false);
+  mh.api.open("files");
+  assert.equal(activeMobileSub.disposed, true, "非挂起 mobileSubagents 打开期间切换 files 须先销毁列表整页");
+  mh.api.openSubagents();
+  const suspendedMobileSub = mh.renderers.filter(r => r.kind === "mobile-subagents").at(-1);
+  suspendedMobileSub.setSuspended(true);
+  mh.state.threadId = "subagent-1";
+  mh.state.relatedViewKind = "subagent";
+  mh.state.relatedParentThreadId = "thread-a";
+  mh.api.openFile("src/main.rs", 1);
+  assert.equal(suspendedMobileSub.disposed, false, "挂起态（详情页内打开文件）须保留 mobileSubagents 以便逐级返回");
+  mh.api.removeThreadContext("thread-a");
+  assert.equal(suspendedMobileSub.disposed, true, "删除父会话 removeThreadContext 须立即清理挂起态 mobileSubagents");
+  mh.api.dispose();
+});
+
+test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同显、原位防闪烁复用、1 秒计时与手机挂起恢复", async () => {
+  const subagentViewSource = await readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8");
+  const windowListeners = new Map();
+  const docListeners = new Map();
+  const intervals = [];
+  const historyStack = [{ state: {}, url: "#thread=thread-a" }];
+  let historyIdx = 0;
+
+  class VNode {
+    constructor(tag, className = "", text = "") {
+      this.tagName = tag.toUpperCase();
+      this.className = className;
+      this.textContent = text;
+      this.children = [];
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.dataset = {};
+      this.style = {};
+      this.hidden = false;
+      this.inert = false;
+      this.disabled = false;
+      this.title = "";
+      this.parent = null;
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          names.forEach(n => set.add(n));
+          this.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          names.forEach(n => set.delete(n));
+          this.className = [...set].join(" ");
+        },
+        toggle: (name, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          const on = force ?? !set.has(name);
+          if (on) set.add(name); else set.delete(name);
+          this.className = [...set].join(" ");
+          return on;
+        },
+        contains: name => this.className.split(/\s+/).includes(name),
+      };
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        if (n.parent) n.parent.children = n.parent.children.filter(c => c !== n);
+        n.parent = this;
+        this.children.push(n);
+      }
+    }
+    insertBefore(node, ref) {
+      if (node.parent) node.parent.children = node.parent.children.filter(c => c !== node);
+      node.parent = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, node);
+      else this.children.push(node);
+    }
+    removeChild(node) {
+      this.children = this.children.filter(c => c !== node);
+      if (node.parent === this) node.parent = null;
+    }
+    replaceChildren(...nodes) {
+      this.children.forEach(c => { if (c.parent === this) c.parent = null; });
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() { if (this.parent) this.parent.removeChild(this); }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    addEventListener(k, fn) { if (!this.listeners.has(k)) this.listeners.set(k, []); this.listeners.get(k).push(fn); }
+    removeEventListener(k, fn) { this.listeners.set(k, (this.listeners.get(k) || []).filter(item => item !== fn)); }
+    dispatch(k, event = {}) { (this.listeners.get(k) || []).forEach(fn => fn(event)); }
+    click() { (this.listeners.get("click") || []).forEach(fn => fn({ preventDefault() {}, stopPropagation() {} })); }
+    get parentElement() { return this.parent; }
+    closest(sel) {
+      const parts = String(sel || "").split(",").map(s => s.trim()).filter(Boolean);
+      for (let n = this; n; n = n.parent) {
+        for (const p of parts) {
+          if (p === "[hidden]" && n.hidden) return n;
+          if (p === "[inert]" && n.inert) return n;
+          if (p.startsWith(".") && n.classList?.contains(p.slice(1))) return n;
+        }
+      }
+      return null;
+    }
+    contains(target) {
+      for (let n = target; n; n = n.parent) if (n === this) return true;
+      return false;
+    }
+    querySelector(sel) {
+      if (sel === ":scope > .main-navigation") {
+        return this.children.find(c => c.classList?.contains("main-navigation")) || null;
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      if (!sel.includes("button")) return [];
+      const out = [];
+      const walk = n => {
+        if (n.tagName === "BUTTON" && !n.disabled) out.push(n);
+        for (const c of n.children || []) walk(c);
+      };
+      walk(this);
+      return out;
+    }
+    getClientRects() { return this.hidden ? [] : [{ width: 40, height: 32 }]; }
+    focus() { sandbox.document.activeElement = this; }
+    getBoundingClientRect() { return { width: 360, height: 640 }; }
+    findAll(cls) {
+      const out = [];
+      const walk = n => {
+        if (n.classList?.contains(cls)) out.push(n);
+        for (const c of n.children || []) walk(c);
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  let fakeNow = 1_000_000;
+  const mutationObservers = [];
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; this.targets = new Set(); this.disconnected = false; mutationObservers.push(this); }
+    observe(target) { if (!this.disconnected) this.targets.add(target); }
+    disconnect() { this.disconnected = true; this.targets.clear(); }
+    trigger() { if (!this.disconnected) this.cb([]); }
+  }
+  const ctxState = { deviceId: "d1", cacheScope: "s1", threadId: "thread-a", connectionVersion: 1, connected: true, subagentsEnabled: true, relatedViewKind: "" };
+  const sandbox = vm.createContext({
+    Date: class extends Date { static now() { return fakeNow; } },
+    MutationObserver: FakeMutationObserver,
+    crypto: { randomUUID: () => "uuid-subagents-1" },
+    AbortController,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: (fn, ms) => { const item = { fn, ms, cleared: false }; intervals.push(item); return item; },
+    clearInterval: item => { if (item) item.cleared = true; },
+    location: { href: "http://127.0.0.1:45222/#thread=thread-a", hash: "#thread=thread-a" },
+    URL, URLSearchParams, queueMicrotask,
+    history: {
+      get state() { return historyStack[historyIdx].state; },
+      pushState(state, _title, url) {
+        historyStack.splice(historyIdx + 1);
+        historyStack.push({ state, url });
+        historyIdx = historyStack.length - 1;
+      },
+      replaceState(state, _title, url) {
+        historyStack[historyIdx] = { state, url };
+      },
+      back() {
+        if (historyIdx > 0) {
+          historyIdx -= 1;
+          const ev = { state: historyStack[historyIdx].state };
+          (windowListeners.get("popstate") || []).forEach(({ fn }) => fn(ev));
+        }
+      },
+    },
+    window: {
+      addEventListener(name, fn, capture = false) {
+        if (!windowListeners.has(name)) windowListeners.set(name, []);
+        windowListeners.get(name).push({ fn, capture });
+      },
+      removeEventListener(name, fn, capture = false) {
+        windowListeners.set(name, (windowListeners.get(name) || []).filter(item => item.fn !== fn || item.capture !== capture));
+      },
+    },
+    document: {
+      hidden: false,
+      addEventListener(name, fn, capture = false) {
+        if (!docListeners.has(name)) docListeners.set(name, []);
+        docListeners.get(name).push({ fn, capture });
+      },
+      removeEventListener(name, fn, capture = false) {
+        docListeners.set(name, (docListeners.get(name) || []).filter(item => item.fn !== fn || item.capture !== capture));
+      },
+    },
+    element: (tag, cls, text) => new VNode(tag, cls, text),
+    icon: name => Object.assign(new VNode("span", "ui-icon"), { iconName: name }),
+    createButton: ({ label, className, onClick }) => {
+      const btn = new VNode("button", className, label);
+      if (onClick) btn.addEventListener("click", onClick);
+      return btn;
+    },
+    formatDurationMs,
+  });
+  vm.runInContext(subagentViewSource.replace(/^import[\s\S]*?;\r?\n/gm, "").replace(/^export /gm, ""), sandbox);
+
+  // 1) 桌面列表：首读骨架 → 同时展示执行中与已完成 → 原位复用防闪烁 → 1 秒计时更新
+  const host = new VNode("div", "host");
+  let resolveRead1;
+  const openedAgents = [];
+  const view = sandbox.mountSubagentsView(host, {
+    getContext: () => ctxState,
+    read: () => new Promise(resolve => { resolveRead1 = resolve; }),
+    renderSubagentIcon: item => Object.assign(new VNode("span", "subagent-icon"), { agentName: item.name }),
+    openSubagent: (item, pid) => openedAgents.push({ id: item.id, pid }),
+  });
+  view.setVisible(true);
+  assert.equal(host.findAll("subagents-skeleton-row").length, 4, "无缓存首读应显示 4 行等高纯骨架");
+
+  const payload = {
+    ok: true, threadId: "thread-a", subagentsComplete: true,
+    subagents: [
+      { id: "sa-run", name: "Flash Reviewer", status: "active", elapsedMs: 65_000 },
+      { id: "sa-wait", name: "Style Verifier", status: "waiting", elapsedMs: 12_000 },
+    ],
+    completedSubagents: [
+      { id: "sa-done", name: "Research Agent", outcome: "completed" },
+      { id: "sa-fail", name: "Audit Agent", outcome: "failed" },
+      { id: "sa-stop", name: "Scanner Agent", outcome: "interrupted" },
+      { id: "sa-claude-stop", name: "Claude Stopped Agent", outcome: "stopped" },
+    ],
+    completedSubagentCount: 4,
+  };
+  resolveRead1(payload);
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(host.findAll("subagents-skeleton-row").length, 0);
+  const rows = host.findAll("subagent-list-row");
+  assert.equal(rows.length, 6, "应同时展示执行中与已完成全部 6 条子智能体");
+  assert.equal(rows[0].children[0].children[0].agentName, "Flash Reviewer");
+  assert.equal(rows[0].children[2].children[1].textContent, "执行中 · 1m5s");
+  assert.equal(rows[1].children[2].children[1].textContent, "等待 · 12s");
+  assert.equal(rows[2].children[2].children[1].textContent, "已完成");
+  assert.equal(rows[3].children[2].children[1].textContent, "执行失败");
+  assert.equal(rows[4].children[2].children[1].textContent, "已停止");
+  assert.equal(rows[5].children[2].children[1].textContent, "已停止", "Claude outcome=stopped 应显示“已停止”而非“已完成”");
+  assert.equal(rows[5].children[2].classList.contains("is-stopped"), true);
+
+  // 1 秒计时原位刷新不重建行节点
+  fakeNow += 3000;
+  intervals.find(item => !item.cleared).fn();
+  assert.equal(rows[0].children[2].children[1].textContent, "执行中 · 1m8s");
+  assert.equal(rows[1].children[2].children[1].textContent, "等待 · 15s");
+
+  // 相同快照更新必须原位复用 DOM 节点（防 hover 闪烁）
+  view.applySnapshot(payload, fakeNow);
+  assert.strictEqual(host.findAll("subagent-list-row")[0], rows[0]);
+
+  // 切隐藏再切回可见（模拟慢网络 refresh 在途）：1 秒计时器必须持续有效不中断
+  view.setVisible(false);
+  fakeNow += 4000;
+  view.setVisible(true);
+  assert.equal(rows[0].children[2].children[1].textContent, "执行中 · 1m9s", "切回可见时应立即刷新耗时，不等慢请求返回");
+  const activeTickerAfterVisible = intervals.filter(item => !item.cleared);
+  assert.equal(activeTickerAfterVisible.length, 1, "setVisible(true) 后在途刷新期间 1 秒计时器不得被 pause() 掐断");
+  fakeNow += 2000;
+  activeTickerAfterVisible[0].fn();
+  assert.equal(rows[0].children[2].children[1].textContent, "执行中 · 1m11s");
+  // visibilitychange 后台切回前台同样立即更新耗时并保活 1 秒计时器
+  sandbox.document.hidden = true;
+  (docListeners.get("visibilitychange") || []).forEach(({ fn }) => fn());
+  assert.equal(intervals.filter(item => !item.cleared).length, 0);
+  fakeNow += 3000;
+  sandbox.document.hidden = false;
+  (docListeners.get("visibilitychange") || []).forEach(({ fn }) => fn());
+  assert.equal(rows[0].children[2].children[1].textContent, "执行中 · 1m14s", "前台恢复时应立即更新经过时间");
+  assert.equal(intervals.filter(item => !item.cleared).length, 1, "前台恢复时在途刷新期间应立即重启 1 秒计时器");
+
+  // 断线或能力未知状态下切回前台：不得推进已冻结耗时或无效重启计时器；
+  // 同时 remote/disconnected 与 remote/reconnected 递增 connectionVersion 不得误清空既有列表或闪现骨架
+  ctxState.connected = false;
+  ctxState.connectionVersion = 2;
+  view.updateContext();
+  assert.strictEqual(host.findAll("subagent-list-row")[0], rows[0], "断线递增 connectionVersion 不得清空已渲染列表与原位行节点");
+  assert.match(host.findAll("task-view-note")[0].textContent, /连接已断开，当前显示上次记录/);
+  assert.equal(intervals.filter(item => !item.cleared).length, 0);
+  const frozenText = rows[0].children[2].children[1].textContent;
+  sandbox.document.hidden = true;
+  (docListeners.get("visibilitychange") || []).forEach(({ fn }) => fn());
+  fakeNow += 5000;
+  sandbox.document.hidden = false;
+  (docListeners.get("visibilitychange") || []).forEach(({ fn }) => fn());
+  assert.equal(rows[0].children[2].children[1].textContent, frozenText, "离线切回前台不得推进已冻结耗时");
+  assert.equal(intervals.filter(item => !item.cleared).length, 0, "离线切回前台不得启动 1 秒计时器");
+  // 离线冻结期间收到同基准戳的陈旧/错误回推 applySnapshot，不得将已冻结耗时倒退回较早时刻
+  view.applySnapshot({ ...payload, subagentsStale: true, subagentsError: "断线" }, 1_003_000);
+  assert.equal(rows[0].children[2].children[1].textContent, frozenText, "离线冻结期间同基准戳回推不得导致冻结耗时倒退");
+  assert.equal(intervals.filter(item => !item.cleared).length, 0);
+  ctxState.connected = true;
+  ctxState.connectionVersion = 3;
+  view.updateContext();
+  assert.strictEqual(host.findAll("subagent-list-row")[0], rows[0], "重连递增 connectionVersion 不得清空列表或闪现骨架");
+  assert.equal(host.findAll("subagents-skeleton-row").length, 0);
+
+  // 独立客户端主导航切离“会话”页（workspace.hidden / inert）：暂停轮询与 1 秒计时；切回后立即同步耗时并补刷
+  const navWorkspace = new VNode("div", "workspace");
+  const navHost = new VNode("div", "host");
+  navWorkspace.append(navHost);
+  let navReads = 0;
+  const navView = sandbox.mountSubagentsView(navHost, {
+    getContext: () => ctxState,
+    read: async () => { navReads += 1; return payload; },
+    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    openSubagent() {},
+  });
+  navView.setVisible(true);
+  await new Promise(resolve => setImmediate(resolve));
+  const navObserver = mutationObservers.at(-1);
+  assert.equal(navObserver.targets.has(navWorkspace), true, "应监听祖先 workspace 的 hidden/inert 属性");
+  assert.equal(intervals.filter(item => !item.cleared).length >= 1, true);
+  const readsBeforeHide = navReads;
+  navWorkspace.hidden = true;
+  navWorkspace.inert = true;
+  navObserver.trigger();
+  assert.equal(navReads, readsBeforeHide);
+  const activeIntervalsWhileHidden = intervals.filter(item => !item.cleared).length;
+  navWorkspace.hidden = false;
+  navWorkspace.inert = false;
+  navObserver.trigger();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(navReads, readsBeforeHide + 1, "主导航切回会话页应立即补发子智能体刷新");
+  assert.equal(intervals.filter(item => !item.cleared).length, activeIntervalsWhileHidden + 1, "主导航切回会话页应重启 1 秒计时器");
+  navView.dispose();
+  assert.equal(navObserver.disconnected, true, "dispose 应断开祖先 MutationObserver");
+
+  // 点击条目派发 openSubagent 并带上锁定主会话 ID
+  rows[2].click();
+  assert.deepEqual(openedAgents, [{ id: "sa-done", pid: "thread-a" }]);
+
+  // 竞态验证：在途 refresh() 未返回时收到更新的 applySnapshot()，旧请求随后返回不得覆写新快照
+  let resolveStaleRead;
+  const raceHost = new VNode("div", "host");
+  const raceView = sandbox.mountSubagentsView(raceHost, {
+    getContext: () => ctxState,
+    read: () => new Promise(resolve => { resolveStaleRead = resolve; }),
+    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    openSubagent() {},
+  });
+  raceView.setVisible(true);
+  const freshPayload = {
+    ok: true, threadId: "thread-a", subagentsComplete: true,
+    subagents: [], completedSubagents: [{ id: "sa-fresh", name: "Fresh Done", outcome: "completed" }],
+    completedSubagentCount: 1,
+  };
+  raceView.applySnapshot(freshPayload, fakeNow + 5000);
+  // 滞后到达的旧请求返回旧数据
+  resolveStaleRead(payload);
+  await new Promise(resolve => setImmediate(resolve));
+  const raceRows = raceHost.findAll("subagent-list-row");
+  assert.equal(raceRows.length, 1, "早发滞后的旧 refresh() 响应不得覆写更新的 applySnapshot()");
+  assert.equal(raceRows[0].children[1].textContent, "Fresh Done");
+  // 更老时间戳的推送不得回退已有较新快照
+  raceView.applySnapshot(payload, fakeNow + 1000);
+  assert.equal(raceHost.findAll("subagent-list-row").length, 1);
+  raceView.dispose();
+
+  // 离线首开同样应先展示既有缓存并给出离线说明，且断线收到含活跃条目的 applySnapshot 不得启动 1 秒计时器
+  const offHost = new VNode("div", "host");
+  const offView = sandbox.mountSubagentsView(offHost, {
+    getContext: () => ({ ...ctxState, connected: false }),
+    read: async () => { throw new Error("should not fetch offline"); },
+    getCachedSnapshot: () => ({ data: freshPayload, loadedAtMs: fakeNow }),
+    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    openSubagent() {},
+  });
+  offView.setVisible(true);
+  assert.equal(offHost.findAll("subagent-list-row").length, 1, "离线首开应优先展示同作用域缓存列表");
+  assert.match(offHost.findAll("task-view-note")[0].textContent, /连接已断开/);
+  const activeIntervalsBeforeOfflinePush = intervals.filter(item => !item.cleared).length;
+  offView.applySnapshot(payload, fakeNow + 1000);
+  assert.equal(intervals.filter(item => !item.cleared).length, activeIntervalsBeforeOfflinePush, "离线期间通过 applySnapshot 推送活跃快照不得启动 1 秒计时器");
+  offView.dispose();
+
+  // 仅有 completedSubagentCount > 0 而缺少明细数组时不得误报“暂无子智能体”
+  view.applySnapshot({ ok: true, threadId: "thread-a", subagents: [], completedSubagents: [], completedSubagentCount: 2 }, fakeNow);
+  assert.equal(host.findAll("subagents-empty").length, 0, "仅有完成计数缺少明细时不得显示“暂无子智能体”");
+  assert.match(host.findAll("task-view-note")[0].textContent, /尚未完整/);
+  view.dispose();
+
+  // 首读失败后的重试不得在错误提示与 4 行骨架之间周期性闪烁
+  const failHost = new VNode("div", "host");
+  let failAttempts = 0;
+  let rejectSecond = null;
+  const failView = sandbox.mountSubagentsView(failHost, {
+    getContext: () => ctxState,
+    read: () => {
+      failAttempts += 1;
+      if (failAttempts === 1) return Promise.reject(new Error("网络异常"));
+      return new Promise((_, reject) => { rejectSecond = reject; });
+    },
+    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    openSubagent() {},
+  });
+  failView.setVisible(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(failHost.findAll("task-view-note")[0].textContent, "网络异常");
+  failView.open();
+  assert.equal(failHost.findAll("subagents-skeleton-row").length, 0, "失败后重试不得重新把错误提示替换为骨架闪烁");
+  assert.equal(failHost.findAll("task-view-note")[0].textContent, "网络异常");
+  assert.equal(failHost.findAll("task-heading-status")[0].classList.contains("is-visible"), true);
+  rejectSecond?.(new Error("仍离线"));
+  await new Promise(resolve => setImmediate(resolve));
+  failView.dispose();
+
+  // Claude/Antigravity 冷加载失败（subagentsCapabilityUnknown=true）：应保留既有列表并提示读取失败，不得误报“不支持”或卡死 pending
+  let toggleUnknown = false;
+  const toggleHost = new VNode("div", "host");
+  let toggleEnabled = true;
+  let togglePending = false;
+  let resolveToggleRead;
+  const toggleView = sandbox.mountSubagentsView(toggleHost, {
+    getContext: () => ({
+      ...ctxState, subagentsEnabled: toggleEnabled, subagentsPending: togglePending, subagentsCapabilityUnknown: toggleUnknown
+    }),
+    read: () => new Promise(resolve => { resolveToggleRead = resolve; }),
+    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    openSubagent() {},
+  });
+  toggleView.setVisible(true);
+  resolveToggleRead(freshPayload);
+  await new Promise(resolve => setImmediate(resolve));
+  const preservedRow = toggleHost.findAll("subagent-list-row")[0];
+  assert.ok(preservedRow);
+  toggleEnabled = false;
+  togglePending = true;
+  toggleView.updateContext();
+  assert.strictEqual(toggleHost.findAll("subagent-list-row")[0], preservedRow, "subagentsPending 瞬态不得清空既有列表与原位节点");
+  assert.equal(toggleHost.findAll("task-view-note")[0].textContent, "", "subagentsPending 瞬态不得闪烁“不支持子智能体”");
+  // 冷加载失败转为 subagentsCapabilityUnknown=true：保留既有列表并显示读取失败，不误报“不支持”
+  togglePending = false;
+  toggleUnknown = true;
+  toggleView.updateContext();
+  assert.strictEqual(toggleHost.findAll("subagent-list-row")[0], preservedRow, "冷加载失败时应保留既有子智能体列表");
+  assert.match(toggleHost.findAll("task-view-note")[0].textContent, /会话读取失败，当前显示上次记录/);
+  toggleUnknown = false;
+  // 后端部分读取失败返回 subagentsError 且空数组时，应保留既有列表并标明“上次结果”
+  toggleEnabled = true;
+  togglePending = false;
+  toggleView.updateContext();
+  resolveToggleRead({
+    ok: true, threadId: "thread-a", subagents: [], completedSubagents: [], completedSubagentCount: 0,
+    subagentsComplete: false, subagentsError: "上游超时",
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.strictEqual(toggleHost.findAll("subagent-list-row")[0], preservedRow, "部分失败空数组时应保留既有子智能体条目不清空");
+  assert.match(toggleHost.findAll("task-view-note")[0].textContent, /当前显示上次结果：上游超时/);
+  // 确认不支持（subagentsPending=false, subagentsEnabled=false）时才清空并提示，之后恢复时清空旧提示并显示骨架
+  toggleEnabled = false;
+  togglePending = false;
+  toggleView.updateContext();
+  assert.match(toggleHost.findAll("task-view-note")[0].textContent, /不支持子智能体/);
+  toggleEnabled = true;
+  toggleView.updateContext();
+  assert.equal(toggleHost.findAll("task-view-note")[0].textContent, "", "恢复 subagentsEnabled=true 重新加载时应立即清空禁用提示");
+  assert.equal(toggleHost.findAll("subagents-skeleton-row").length, 4, "无缓存恢复加载应正常显示首读纯骨架");
+  toggleView.dispose();
+
+  // 空快照之后再收到 subagentsError 空数组，不得误标“当前显示上次结果”
+  const emptyErrHost = new VNode("div", "host");
+  const emptyErrView = sandbox.mountSubagentsView(emptyErrHost, {
+    getContext: () => ctxState,
+    read: async () => ({
+      ok: true, threadId: "thread-a", subagents: [], completedSubagents: [], completedSubagentCount: 0,
+      subagentsComplete: true,
+    }),
+    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    openSubagent() {},
+  });
+  emptyErrView.setVisible(true);
+  await new Promise(resolve => setImmediate(resolve));
+  emptyErrView.applySnapshot({
+    ok: true, threadId: "thread-a", subagents: [], completedSubagents: [], completedSubagentCount: 0,
+    subagentsComplete: false, subagentsError: "接口超时",
+  }, fakeNow + 1000);
+  assert.equal(emptyErrHost.findAll("task-view-note")[0].textContent, "子智能体读取失败：接口超时", "空列表后失败不得误显示“当前显示上次结果”");
+  emptyErrView.dispose();
+
+  // 2) 手机端独立整页：排除 .workspace-reader、锁定同级 .main-navigation、Tab 焦点环、dialog 拦截、挂起不抖动菜单、同步 focusin 不误清待补焦、前进回 H2 失败兜底
+  const shellRoot = new VNode("div", "remote-shell");
+  const mainNavEl = new VNode("nav", "main-navigation");
+  const workspace = new VNode("div", "workspace");
+  const mainConv = new VNode("main", "conversation");
+  const dockEl = new VNode("aside", "workspace-reader");
+  dockEl.inert = true;
+  const dockTabView = new VNode("div", "workspace-reader-view");
+  const hiddenDesktopFileScreen = new VNode("section", "session-tools-screen");
+  dockTabView.append(hiddenDesktopFileScreen);
+  dockEl.append(dockTabView);
+  workspace.append(mainConv, dockEl);
+  shellRoot.append(mainNavEl, workspace);
+  let openDialog = null;
+  let extraVisibleToolScreen = null;
+  sandbox.document.querySelector = sel => sel.includes("dialog[open]") ? openDialog : null;
+  sandbox.document.querySelectorAll = sel => {
+    if (!sel.includes(".session-tools-screen")) return [];
+    const list = [hiddenDesktopFileScreen];
+    if (extraVisibleToolScreen && !extraVisibleToolScreen.hidden) list.push(extraVisibleToolScreen);
+    return list;
+  };
+  let closedEvents = [];
+  const overlayEvents = [];
+  let beforeResumeCalls = 0;
+  let pendingFileExitLock = false;
+  const mobile = sandbox.mountMobileSubagentsView(workspace, {
+    getContext: () => ctxState,
+    read: async () => payload,
+    getCachedSnapshot: () => ({ data: payload, loadedAtMs: fakeNow }),
+    renderSubagentIcon: () => new VNode("span", "subagent-icon"),
+    beforeResume: () => {
+      beforeResumeCalls += 1;
+      if (pendingFileExitLock) {
+        // 模拟同步冲刷 session-files.js / session-tools.js 250ms 退出定时器并恢复旧 inert
+        pendingFileExitLock = false;
+        mainConv.inert = false;
+      }
+    },
+    onOverlayChange: (active, opts) => overlayEvents.push({ active, notify: opts?.notify !== false }),
+    openSubagent: async item => {
+      // 模拟手机 selectThread 进入子智能体详情（推入 codexElvesRelatedSession 的 H2 并更新上下文）
+      ctxState.threadId = item.id;
+      ctxState.relatedViewKind = "subagent";
+      sandbox.history.pushState({ codexElvesRelatedSession: { kind: "subagent", threadId: item.id, openedFromThreadId: "thread-a" } }, "", `#thread=${item.id}`);
+    },
+    onClose: detail => { closedEvents.push(detail); },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(overlayEvents.length, 1);
+  assert.equal(overlayEvents[0].active, true);
+  assert.equal(overlayEvents[0].notify, true);
+  assert.equal(mainConv.inert, true, "列表整页打开时应锁定下层工作区");
+  assert.equal(mainNavEl.inert, true, "窄窗口独立客户端下列表整页应同步锁定同级 .main-navigation");
+  // 若外部将 dock 切为可用，列表页销毁绝不能把 dock.inert 回写为旧 true
+  dockEl.inert = false;
+  const panel = workspace.children[2];
+  let backFocused = 0;
+  const backBtn = panel.findAll("session-tools-back")[0];
+  // 模拟真实浏览器 focus() 同步冒泡 focusin 到 panel，验证不会误清 pendingFocusRestore
+  backBtn.focus = () => {
+    backFocused += 1;
+    sandbox.document.activeElement = backBtn;
+    panel.dispatch("focusin", { target: backBtn });
+  };
+  assert.equal(panel.classList.contains("session-tools-visible"), true);
+  assert.equal(windowListeners.get("popstate").some(item => item.capture === true), true, "popstate 必须在捕获阶段监听");
+
+  // Tab / Shift+Tab 应将焦点环限制在 panel 内部循环，防止逃逸到 .main-navigation
+  const panelRows = panel.findAll("subagent-list-row");
+  const lastRow = panelRows.at(-1);
+  sandbox.document.activeElement = backBtn;
+  let shiftTabPrevented = false;
+  (docListeners.get("keydown") || []).forEach(({ fn }) => fn({
+    key: "Tab", shiftKey: true, defaultPrevented: false, preventDefault() { shiftTabPrevented = true; }, stopPropagation() {}
+  }));
+  assert.equal(shiftTabPrevented, true, "首元素按 Shift+Tab 应拦截并回绕到末元素");
+  assert.strictEqual(sandbox.document.activeElement, lastRow);
+  let tabPrevented = false;
+  (docListeners.get("keydown") || []).forEach(({ fn }) => fn({
+    key: "Tab", shiftKey: false, defaultPrevented: false, preventDefault() { tabPrevented = true; }, stopPropagation() {}
+  }));
+  assert.equal(tabPrevented, true, "末元素按 Tab 应拦截并回绕到返回按钮");
+  assert.strictEqual(sandbox.document.activeElement, backBtn);
+
+  // 打开模态 <dialog open> 时，Escape 与原生返回键均不得穿透关闭列表页
+  openDialog = new VNode("dialog", "");
+  let dialogEscPrevented = false;
+  (docListeners.get("keydown") || []).forEach(({ fn }) => fn({ key: "Escape", defaultPrevented: false, preventDefault() { dialogEscPrevented = true; }, stopPropagation() {} }));
+  assert.equal(dialogEscPrevented, false, "存在打开的 dialog 时 Escape 不得穿透关闭列表页");
+  let dialogNativePrevented = false;
+  (windowListeners.get("codex-elves-native-back") || []).forEach(({ fn }) => fn({ defaultPrevented: false, preventDefault() { dialogNativePrevented = true; } }));
+  assert.equal(dialogNativePrevented, false, "存在打开的 dialog 时原生返回键不得穿透关闭列表页");
+  openDialog = null;
+
+  // 存在真正可见的上层移动端 .session-tools-screen 时，Escape 与原生返回不得穿透；
+  // 但隐藏在 .workspace-reader-view 内的桌面文件/变更标签页绝不得阻断移动端列表页返回。
+  extraVisibleToolScreen = new VNode("section", "session-tools-screen");
+  let topScreenEscPrevented = false;
+  (docListeners.get("keydown") || []).forEach(({ fn }) => fn({ key: "Escape", defaultPrevented: false, preventDefault() { topScreenEscPrevented = true; }, stopPropagation() {} }));
+  assert.equal(topScreenEscPrevented, false, "存在可见上层移动端工具整页时 Escape 不得穿透");
+  extraVisibleToolScreen = null;
+  dockEl.hidden = true;
+  // 此时仅存在隐藏桌面标签内的 hiddenDesktopFileScreen（自身 hidden=false），Esc 与原生返回必须正常触发返回逻辑（验证不被误拦）
+  let desktopTabBackCount = 0;
+  const origBackForOverlayCheck = sandbox.history.back;
+  sandbox.history.back = () => { desktopTabBackCount += 1; };
+  let desktopTabEscPrevented = false;
+  (docListeners.get("keydown") || []).forEach(({ fn }) => fn({ key: "Escape", defaultPrevented: false, preventDefault() { desktopTabEscPrevented = true; }, stopPropagation() {} }));
+  assert.equal(desktopTabEscPrevented, true, "隐藏在 .workspace-reader-view 内的桌面标签 .session-tools-screen 不得阻断移动端 Escape 返回");
+  assert.equal(desktopTabBackCount, 1);
+  // 复位 backPending 后继续后续状态机断言
+  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({ state: historyStack[historyIdx].state }));
+  sandbox.history.back = origBackForOverlayCheck;
+  dockEl.hidden = false;
+
+  // 点击某子智能体进入详情：挂起时仅置覆盖标记为 false（notify: false），不抖动唤醒下层会话菜单
+  panel.findAll("subagent-list-row")[0].click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mobile.isSuspended(), true);
+  assert.equal(panel.hidden, true);
+  assert.equal(mainConv.inert, false, "挂起进入只读详情页时应立即释放下层 inert");
+  assert.equal(overlayEvents.at(-1).active, false);
+  assert.equal(overlayEvents.at(-1).notify, false, "进入只读详情瞬间不得先 notify 解除会话菜单覆盖造成抖动");
+
+  // 详情页点返回触发 history.back() 回到 H1：严格按真实浏览器时序——捕获期 popstate 触发时 ctxState.threadId 仍为 "sa-run"，
+  // 此时不得把 snapshot 和既有行 DOM 当作 identityChanged 清空；随后冒泡期 selectThread 切回 thread-a 再刷新！
+  // 同时模拟 H3(文件页) -> H2 -> H1 快速返回：文件页 250ms 退出定时器尚未结束（mainConv.inert 仍为 true），
+  // beforeResume 必须在 lockWorkspace 之前同步冲刷将其还原为 false，避免 inertBackup 备份脏值导致退出后死锁。
+  pendingFileExitLock = true;
+  mainConv.inert = true;
+  const rowBeforeBack = panel.findAll("subagent-list-row")[0];
+  assert.ok(rowBeforeBack);
+  sandbox.location.hash = "#thread=thread-a";
+  sandbox.history.back();
+  assert.equal(beforeResumeCalls, 1, "从详情恢复列表整页前须触发 beforeResume 同步冲刷残留工具页退出定时器");
+  assert.equal(pendingFileExitLock, false);
+  assert.equal(mobile.isSuspended(), false, "从只读详情页返回应恢复子智能体列表整页");
+  assert.equal(panel.hidden, false);
+  assert.equal(mainConv.inert, true);
+  assert.equal(closedEvents.length, 0);
+  assert.strictEqual(panel.findAll("subagent-list-row")[0], rowBeforeBack, "捕获期全局 threadId 尚未切回时不得清空已有列表与行节点");
+  // 模拟冒泡阶段 selectThread 切回 thread-a 并触发 updateContext，以及 prepareRelatedSessionExit 锁定 workspace.inert=true
+  ctxState.threadId = "thread-a";
+  ctxState.relatedViewKind = "";
+  mobile.updateContext();
+  workspace.inert = true;
+  // 220ms 动画期 workspace.inert=true 时 Esc / 系统返回不得穿透触发列表 back()
+  let nativePrevented = false;
+  (windowListeners.get("codex-elves-native-back") || []).forEach(({ fn }) => fn({ defaultPrevented: false, preventDefault() { nativePrevented = true; } }));
+  assert.equal(nativePrevented, false, "退出动画锁定 workspace.inert 期间原生返回键不得穿透列表页");
+  assert.equal(closedEvents.length, 0);
+  // 退出动画完成解锁 inert 后，onExitTransitionFinished 应再次补焦给返回按钮（即使之前同步触发过 focusin）
+  workspace.inert = false;
+  const beforeFocus = backFocused;
+  mobile.onExitTransitionFinished();
+  assert.equal(backFocused, beforeFocus + 1, "同步 focusin 不得误清 pendingFocusRestore，动画结束后仍须补聚焦");
+  // 若用户通过浏览器前进键从 H1 前进回 H2（hash 与 codexElvesRelatedSession 匹配且进入详情），应挂起而非销毁
+  sandbox.location.hash = "#thread=sa-run";
+  ctxState.threadId = "sa-run";
+  ctxState.relatedViewKind = "subagent";
+  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({
+    state: { codexElvesRelatedSession: { kind: "subagent", threadId: "sa-run", openedFromThreadId: "thread-a" } }
+  }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mobile.isSuspended(), true, "浏览器前进回到所属子智能体详情时应挂起保留列表整页");
+  assert.equal(closedEvents.length, 0);
+  // 再回到 H1 可继续恢复
+  sandbox.location.hash = "#thread=thread-a";
+  ctxState.threadId = "thread-a";
+  ctxState.relatedViewKind = "";
+  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({ state: historyStack[historyIdx].state }));
+  assert.equal(mobile.isSuspended(), false);
+
+  // 前进回 H2 但冒泡阶段 selectThread 未进入详情（如已删除/异常早退）：微任务应自动兜底释放，避免 sessionMenu 永久冻结
+  const beforeFallbackOverlay = overlayEvents.length;
+  sandbox.location.hash = "#thread=sa-deleted";
+  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({
+    state: { codexElvesRelatedSession: { kind: "subagent", threadId: "sa-deleted", openedFromThreadId: "thread-a" } }
+  }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mobile.isSuspended(), false, "前进失败未进入详情时微任务应自动恢复列表页，避免永久死锁");
+  assert.equal(overlayEvents.length > beforeFallbackOverlay, true);
+  sandbox.location.hash = "#thread=thread-a";
+
+  // 异步 history.back() 尚未派发 popstate 期间，快速连点返回或连按 Escape 不得二次调用 history.back() 穿透主会话
+  let asyncBackCount = 0;
+  let pendingBackPop = null;
+  const origBack = sandbox.history.back;
+  sandbox.history.back = () => {
+    asyncBackCount += 1;
+    pendingBackPop = () => {
+      if (historyIdx > 0) {
+        historyIdx -= 1;
+        const ev = { state: historyStack[historyIdx].state };
+        (windowListeners.get("popstate") || []).forEach(({ fn }) => fn(ev));
+      }
+    };
+  };
+  mobile.back();
+  assert.equal(asyncBackCount, 1);
+  assert.equal(panel.inert, true, "触发异步返回后须立即惰性锁定列表页防重入");
+  assert.equal(backBtn.disabled, true, "触发异步返回后须立即禁用返回按钮防双击");
+  mobile.back();
+  backBtn.click();
+  (docListeners.get("keydown") || []).forEach(({ fn }) => fn({
+    key: "Escape", defaultPrevented: false, preventDefault() {}, stopPropagation() {}
+  }));
+  assert.equal(asyncBackCount, 1, "异步 popstate 未到前连点返回/连按 Escape 绝不得重复触发 history.back()");
+  // 模拟意外返回仍落回自身路由（恢复可交互）再测被动 dispose
+  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({ state: historyStack[historyIdx].state }));
+  assert.equal(panel.inert, false);
+  assert.equal(backBtn.disabled, false);
+  sandbox.history.back = origBack;
+
+  // 被动销毁时应自动清除 history.state.elvesSubagentsView、保留 dockEl.inert=false 且不要求恢复焦点
+  assert.ok(sandbox.history.state.elvesSubagentsView);
+  mobile.dispose();
+  assert.equal(dockEl.inert, false, "列表销毁不得回写锁死 .workspace-reader");
+  assert.equal(sandbox.history.state.elvesSubagentsView, undefined, "被动销毁应清理残留路由键");
+  assert.equal(closedEvents.length, 1);
+  assert.equal(closedEvents[0].restoreFocus, false);
+  assert.equal(mainConv.inert, false);
+  assert.equal(mainNavEl.inert, false, "列表整页销毁后应还原 .main-navigation 的 inert 状态");
+  assert.equal(workspace.children.length, 2);
+
+  // 删除父会话时（含挂起停留在只读详情态），removeThreadContext 须立即销毁 mobileSubagents 并复位覆盖标记
+  assert.match(
+    source,
+    /if\s*\(mobileSubagents\s*&&\s*\(mobileSubagents\.parentThreadId\s*===\s*threadId\s*\|\|\s*affectedCurrent\)\)\s*\{\s*mobileSubagents\.dispose\(\);/s,
+    "removeThreadContext 须清理所属被删父会话的 mobileSubagents 整页"
+  );
+  const selectionSource = await readFile(new URL("../assets/harness/features/conversation/selection.js", import.meta.url), "utf8");
+  assert.match(
+    selectionSource,
+    /const relatedParentDeleted = !!\(currentRelatedView[\s\S]*?showWelcome\(\{\s*clearHash:\s*true\s*\}\)/,
+    "从子智能体/侧边整页返回已删父会话时须退出关联视图回到欢迎页，避免早退死锁"
+  );
+  // shell.js 的 syncSidebarLayout 在移动端列表整页覆盖期间须保持底层侧栏与主会话 inert；
+  // session-tools.js 的 mobile.hide() 在退出动画倒计时期间也须同步冲刷 finishPageExit。
+  const shellSource = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
+  assert.match(
+    shellSource,
+    /const mobileOverlay = typeof sessionTools !== "undefined" && sessionTools\?\.hasMobileOverlay\?\.\(\) === true;[\s\S]*?sidebarPanel\.inert = mobileOverlay \|\| !open;[\s\S]*?\$\("\.conversation"\)\.inert = mobileOverlay \|\| \(compact && open\);/,
+    "syncSidebarLayout 在 mobileOverlay 期间须保持底层侧栏与主会话 inert"
+  );
+  assert.match(
+    source,
+    /hide\(\)\s*\{\s*projectFiles\?\.close\(\);[\s\S]*?else if \(pageExitTimer \|\| !panel\.hidden \|\| !detailPanel\.hidden\) finishPageExit\(\);/,
+    "mobile.hide() 须同步冲刷进行中的 250ms 变更页退出定时器"
+  );
 });

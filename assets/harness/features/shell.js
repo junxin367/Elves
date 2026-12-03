@@ -63,7 +63,7 @@ import {
 import { scheduleHistoryLoad } from "./conversation/history.js";
 import { savePending } from "./conversation/pending-store.js";
 import { syncReceiptNotices } from "./conversation/receipt-context.js";
-import { welcomeNode } from "./conversation/selection-state.js";
+import { threadReadFailed, welcomeNode } from "./conversation/selection-state.js";
 import { startNewChat } from "./conversation/selection.js";
 import { mountTaskPlanScroll } from "./conversation/task-plan-scroll.js";
 import { selectGoalCommand } from "./goal/composer.js";
@@ -361,6 +361,7 @@ export function shell() {
     ? workspace.classList.contains("sidebar-open") : desktopSidebarOpen;
   const syncSidebarLayout = () => {
     const compact = compactSidebarMedia.matches;
+    const mobileOverlay = typeof sessionTools !== "undefined" && sessionTools?.hasMobileOverlay?.() === true;
     const open = !relatedSessionView && sidebarIsOpen();
     if (!compact || !open) {
       sidebarBackdropReadyAt = 0; sidebarBackdropPress = null;
@@ -368,9 +369,10 @@ export function shell() {
     const toggle = $("#open-sidebar");
     workspace.classList.toggle("sidebar-collapsed", !compact && !open);
     if (!compact) workspace.classList.remove("sidebar-open");
-    sidebarPanel.inert = !open;
-    sidebarPanel.setAttribute("aria-hidden", String(!open));
-    $(".conversation").inert = compact && open;
+    // 移动端全屏子智能体列表页覆盖期间保持底层侧栏与主会话 inert，防止后台事件刷新或打开回调覆写隔离。
+    sidebarPanel.inert = mobileOverlay || !open;
+    sidebarPanel.setAttribute("aria-hidden", String(mobileOverlay || !open));
+    $(".conversation").inert = mobileOverlay || (compact && open);
     const label = open ? "收起侧边栏" : "打开侧边栏";
     toggle.setAttribute("aria-expanded", String(open));
     toggle.setAttribute("aria-label", label);
@@ -379,7 +381,7 @@ export function shell() {
   const focusSidebarControl = () => (compactSidebarMedia.matches && sidebarIsOpen()
     ? sidebarPanel.querySelector("button:not(:disabled)") : $("#open-sidebar"))?.focus({ preventScroll: true });
   const setSidebarOpen = (open, { focus = true } = {}) => {
-    if (relatedSessionView) return;
+    if (relatedSessionView || (typeof sessionTools !== "undefined" && sessionTools?.hasMobileOverlay?.() === true)) return;
     closePopup(); closeComposerMenus();
     const opening = open && !sidebarIsOpen();
     if (opening) {
@@ -534,12 +536,35 @@ export function shell() {
     createSideThread: createDesktopSideThread,
     readTasks:(action,payload,signal)=>api(`/api/read/${action}`,payload,null,signal),
     stopTask:payload=>mutate("stopBackgroundTask",payload),
-    getContext: () => ({ deviceId: session?.device.id, threadId: selectedId, creating,
-      workspaceFilePreview: session?.capabilities?.workspaceFilePreview === true,
-      workspaceChangesLive: session?.capabilities?.workspaceChangesLive === true,
-      connected,connectionVersion:nativeConnectionVersion,taskScopeSupported:thread?.viewKind!=="subagent" && thread?.ephemeral!==true,
-      canCreateSide:!creating && thread?.id===selectedId && !relatedSessionView && connected && sideThreadsEnabled() && !threadReadOnly(),
-      projectId: creationProject, readOnly: threadReadOnly(), cacheScope: privateInputScope(session) }),
+    readSubagents: async (threadId, signal) => {
+      const result = await loadRelatedThreads(threadId, signal);
+      // 仅登记关联元数据，避免自我回调 updateSubagents 触发重复渲染与中止本次刷新。
+      adoptRelatedMenu(result, Date.now(), { syncSubagents: false });
+      return result;
+    },
+    getCachedSubagents: threadId => sessionMenu?.getSubagentsSnapshot?.(threadId) || null,
+    renderSubagentIcon: item => createSubagentIcon(subagentName({ displayName: item.name })),
+    openSubagent: (item, parentThreadId) => openRelatedThread(item, "subagent", parentThreadId)
+      .catch(error => { notice(error.message, true); throw error; }),
+    onMobileOverlayChange: () => syncRelatedSessionLayout(),
+    getContext: () => {
+      const subagentsAwaitingThread = Boolean(
+        !creating && selectedId && !relatedSessionView && (isClaude() || isAntigravity()) && thread?.id !== selectedId
+      );
+      return { deviceId: session?.device.id, threadId: selectedId, creating,
+        workspaceFilePreview: session?.capabilities?.workspaceFilePreview === true,
+        workspaceChangesLive: session?.capabilities?.workspaceChangesLive === true,
+        connected,connectionVersion:nativeConnectionVersion,taskScopeSupported:thread?.viewKind!=="subagent" && thread?.ephemeral!==true,
+        subagentsEnabled: subagentsEnabled(),
+        // Claude/Antigravity 切会话或从子智能体返回主会话瞬间 thread 暂为 null：
+        // 在线且未读取失败时标为 pending 等待读回；离线或读取失败时标为 capabilityUnknown，防止永久卡死或误清旧列表。
+        subagentsPending: subagentsAwaitingThread && connected && !threadReadFailed,
+        subagentsCapabilityUnknown: subagentsAwaitingThread && (!connected || threadReadFailed),
+        relatedViewKind: relatedSessionView?.kind || "",
+        relatedParentThreadId: relatedSessionView?.openedFromThreadId || relatedSessionView?.parentThreadId || "",
+        canCreateSide:!creating && thread?.id===selectedId && !relatedSessionView && connected && sideThreadsEnabled() && !threadReadOnly(),
+        projectId: creationProject, readOnly: threadReadOnly(), cacheScope: privateInputScope(session) };
+    },
     cache: workspaceViewCache,
     // 标记 readOverWs: true 让 session-files.js / session-tools.js 在生产环境启用 Read-Over-WS，
     // 同时透传第 4 参 measurementsOverride，仅对本次显式失败的 excludedOrigins 标脏并排脏，
@@ -622,6 +647,7 @@ export function shell() {
     },
     openFiles: () => sessionTools?.open("files"),
     openSubagent: item => openRelatedThread(item, "subagent"),
+    openSubagents: () => sessionTools?.openSubagents(),
     createSideThread: () => runRelatedOperation("createSideThread"),
     openSideThread: item => openRelatedThread(item, "side"),
     renameSideThread: item => renameSidebarThread(item),

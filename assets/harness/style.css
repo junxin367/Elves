@@ -2505,6 +2505,38 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .task-record .task-facts>*{flex:0 0 auto}
 .task-view-note{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text-secondary);font-size:var(--menu-font-size)}
 .task-mobile-body{min-height:0;flex:1;overflow:auto}.task-mobile .task-view{max-height:none}
+.subagents-mobile{z-index:200}
+.subagents-mobile .subagents-view{max-height:none;padding:12px 14px 20px}
+.subagents-view{display:flex;flex-direction:column;gap:14px}
+.subagents-view-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.subagents-view-title-wrap{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.subagents-view-heading h2{margin:0;font-size:1.1rem;font-weight:600;line-height:1.35}
+.subagents-view-summary{flex:none;font-size:var(--menu-description-font-size);color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.subagents-view-body{display:flex;flex-direction:column;gap:14px;min-width:0}
+.subagents-section{display:flex;flex-direction:column;gap:2px;min-width:0}
+.subagents-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 4px 6px;font-size:var(--menu-description-font-size);font-weight:500;color:var(--muted);font-variant-numeric:tabular-nums}
+.subagents-list{display:flex;flex-direction:column;min-width:0;border-top:1px solid var(--line)}
+.subagent-list-row{display:flex;align-items:center;gap:10px;width:100%;min-width:0;min-height:44px;padding:9px 6px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;color:var(--text);font-size:var(--menu-font-size);line-height:1.4;text-align:left;transition:background-color var(--duration-control)}
+@media(hover:hover) and (pointer:fine){.subagent-list-row:hover{background:var(--hover);border-radius:6px}}
+.subagent-list-row:focus-visible{outline:2px solid var(--skill);outline-offset:-2px;border-radius:6px}
+.subagent-list-row-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 16px;width:16px;height:16px}
+.subagent-list-row-icon>.subagent-icon,.subagent-list-row-icon>.ui-icon{width:16px;height:16px}
+.subagent-list-row-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.subagent-list-row-status{display:inline-flex;align-items:center;flex:none;gap:6px;font-size:var(--control-font-size-sm);font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--muted)}
+.subagent-list-row-status.is-active{color:var(--green)}
+.subagent-list-row-status.is-waiting{color:var(--warning)}
+.subagent-list-row-status.is-failed{color:var(--danger)}
+.subagent-list-row-status.is-completed,.subagent-list-row-status.is-stopped,.subagent-list-row-status.is-unknown{color:var(--muted)}
+.subagent-status-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.subagent-status-dot[hidden]{display:none}
+.subagent-list-row-status.is-active>.subagent-status-dot{animation:subagent-pulse-dot 1.6s ease-in-out infinite}
+@keyframes subagent-pulse-dot{0%,100%{opacity:1}50%{opacity:.35}}
+@media(prefers-reduced-motion:reduce){.subagent-list-row-status.is-active>.subagent-status-dot{animation:none}}
+.subagents-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:36px 20px;border:1px solid var(--line);border-radius:12px;background:color-mix(in srgb,var(--bg) 72%,transparent);color:var(--muted);font-size:var(--menu-font-size);text-align:center;line-height:1.6}
+.subagents-empty>.ui-icon{width:20px;height:20px;color:var(--muted)}
+.subagents-empty strong{color:var(--text);font-size:var(--font-size);font-weight:600}
+.subagents-skeleton-row{display:flex;align-items:center;gap:10px;height:44px;padding:0 6px;border-bottom:1px solid var(--line);pointer-events:none;user-select:none}
+@media(max-width:760px){.subagents-mobile .subagent-list-row{min-height:46px;padding:10px 6px}}
 /* 用户确认的任务详情：名称独占最多两行；PC 由外层标签提供页名，手机只保留“任务详情”和返回。
    详情占满标签高度，仅正文滚动；不改变启动页、记录列表原有滚动方式。 */
 .task-view.task-detail{container-name:task-detail;display:flex;flex-direction:column;height:100%;max-height:100%;min-height:0;padding:0;overflow:hidden}

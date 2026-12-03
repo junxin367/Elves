@@ -9,6 +9,7 @@ import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { activePopup, closePopup, openPopup } from "./ui/popup.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "./session-status.js";
 import { mountMobileTaskView, mountTaskLauncher, mountTaskView } from "./task-views.js";
+import { mountMobileSubagentsView, mountSubagentsView } from "./subagent-views.js";
 
 const sections = [
   ["staged", "已暂存"], ["unstaged", "未暂存"], ["untracked", "未跟踪"]
@@ -136,7 +137,7 @@ export function mountSessionTools(options) {
   const owner = `workspace-reader-${Math.random().toString(36).slice(2)}`;
   const widthKey = "codexElvesWorkspacePanelWidth";
   let disposed = false, mobile = null, sequence = 0, contextKey = "", authorizationKey = "", drag = null;
-  let currentContext = null, displayedContext = null, mobileTasks = null;
+  let currentContext = null, displayedContext = null, mobileTasks = null, mobileSubagents = null, mobileOverlayActive = false;
   const stopRequests = new Map();
   // 默认 480px 便于并排阅读；仅用户拖动或键盘调整才保存，窗口临时变窄不能覆盖偏好。
   let preferredWidth = 480;
@@ -228,6 +229,8 @@ export function mountSessionTools(options) {
       const visible = desktop() && currentContext?.expanded === true;
       const tabs = currentContext?.tabs;
       if (!visible) closePanelPopup();
+      // 先在切换桌面面板可见性前释放非挂起的移动端列表整页，避免 unlockWorkspace 回写旧 inert 锁死桌面面板。
+      if (desktop() && mobileSubagents && !mobileSubagents.isSuspended?.()) { mobileSubagents.dispose(); mobileSubagents = null; }
       dock.hidden = !visible; dock.inert = !visible;
       views.hidden = !tabs?.size; empty.hidden = !!tabs?.size;
       workspace.classList.toggle("workspace-reader-open", visible);
@@ -350,13 +353,33 @@ export function mountSessionTools(options) {
     const value = { ...(getContext() || {}) }, nextAuthorization = authorizationIdentity(value);
     // 会话/新建项目分别保留标签、内容、选中项、显隐、宽度及标签滚动；注销或更换授权才释放全部页面与请求。
     if (nextAuthorization !== authorizationKey) {
-      mobileTasks?.dispose();mobileTasks=null;stopRequests.clear();
+      mobileTasks?.dispose();mobileTasks=null;
+      mobileSubagents?.dispose();mobileSubagents=null;mobileOverlayActive=false;
+      stopRequests.clear();
       clearContexts(); authorizationKey = nextAuthorization;
     }
     const next = identity(value);
     if (next !== contextKey || !currentContext) {
       closePanelPopup();
       mobileTasks?.dispose();mobileTasks=null;
+      // 手机端保留列表整页的两种合法过渡：
+      // 1) 挂起进入所属子智能体只读详情（H1 -> H2，或拉宽期间仍停留在只读详情）；
+      // 2) 非桌面端经捕获期 popstate 恢复回所属父会话列表整页（H2 -> H1，注意 Claude/AGY 切回瞬间 thread 可能暂为 null，不在此处按 subagentsEnabled 误杀）。
+      // 若绕过 popstate 直接回主会话，isSuspended() 仍为 true，会落入销毁分支防止泄漏。
+      const keepMobileSubagents = Boolean(
+        mobileSubagents && (
+          (mobileSubagents.isSuspended?.()
+            && value.relatedViewKind === "subagent"
+            && value.relatedParentThreadId
+            && value.relatedParentThreadId === mobileSubagents.parentThreadId)
+          || (!desktop()
+            && !mobileSubagents.isSuspended?.()
+            && !value.relatedViewKind
+            && !value.creating
+            && value.threadId === mobileSubagents.parentThreadId)
+        )
+      );
+      if (!keepMobileSubagents) { mobileSubagents?.dispose(); mobileSubagents = null; }
       finishDrag(false);
       contextKey = next;
       if (!contexts.has(next)) contexts.set(next, {
@@ -365,17 +388,25 @@ export function mountSessionTools(options) {
       currentContext = contexts.get(next);
       currentContext.value = value;
       syncLayout();
-    } else currentContext.value = value;
+    } else {
+      currentContext.value = value;
+      // 同上下文下若挂起中的列表页已不再处于关联详情态（如绕过 popstate 返回主会话），释放防泄漏。
+      if (mobileSubagents?.isSuspended?.() && !value.relatedViewKind) {
+        mobileSubagents.dispose();
+        mobileSubagents = null;
+      }
+    }
     for (const context of contexts.values()) for (const record of context.tabs.values())
       record.renderer.setConnection?.(value.connected !== false);
     const active=currentContext.tabs.get(currentContext.active);
-    if(active && ["launcher","records","task"].includes(active.item.kind)) active.renderer.updateContext?.();
+    if(active && ["launcher","records","task","subagents"].includes(active.item.kind)) active.renderer.updateContext?.();
     mobileTasks?.updateContext();
+    mobileSubagents?.updateContext();
     mobile?.updateContext();
   }
   function openTab(item, { reveal = true, replace = null } = {}) {
     if (disposed) return;
-    updateContext(); beforeOpen?.({keepMenu:item.kind==="task"});
+    updateContext(); beforeOpen?.({keepMenu:item.kind==="task" || item.kind==="subagents"});
     const context = currentContext, tabs = context.tabs;
     if (reveal) context.expanded = true;
     const key = tabKey(item), existing = tabs.get(key);
@@ -395,9 +426,11 @@ export function mountSessionTools(options) {
     const threadTab = item.kind === "side" || item.kind === "subagent";
     const side = threadTab || item.kind === "side-creation";
     const taskPage = ["records","task","launcher"].includes(item.kind);
+    const subagentsPage = item.kind === "subagents";
     // 用户要求 PC 只在外层标签显示“任务详情”，原生长名称保留在详情和标签提示，不挤压关闭按钮；
     // 原“任务记录”统一改名为“后台任务”，避免理解歧义（同步 task-views.js 与 session-menu.js）。
-    const label = taskPage ? ({records:"后台任务",task:"任务详情",launcher:"新标签页"})[item.kind]
+    const label = subagentsPage ? "子智能体"
+      : taskPage ? ({records:"后台任务",task:"任务详情",launcher:"新标签页"})[item.kind]
       : side ? item.title : item.kind === "changes" ? "变更" : item.kind === "files" ? "打开文件"
       : `${displayWorkspaceName((item.path || item.file.path).split(/[\\/]/).at(-1))}${item.kind === "change" ? " · 变更" : ""}`;
     let title = item.kind === "change" ? `${sections.find(([name]) => name === item.file.section)?.[1] || "变更"}：${displayedPath(item.file)}`
@@ -413,7 +446,8 @@ export function mountSessionTools(options) {
     button.setAttribute("aria-controls", id);
     const symbol = node("span", "workspace-reader-tab-icon");
     symbol.innerHTML = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">${
-      item.kind === "records" ? '<circle cx="10" cy="10" r="7"/><path d="M10 5v5l3 2"/>'
+      subagentsPage ? '<circle cx="10" cy="4.2" r="2.1"/><circle cx="5" cy="15.2" r="2.1"/><circle cx="15" cy="15.2" r="2.1"/><path d="M10 6.3V10M10 10H7.2A2.2 2.2 0 0 0 5 12.2v.9M10 10h2.8a2.2 2.2 0 0 1 2.2 2.2v.9"/>'
+        : item.kind === "records" ? '<circle cx="10" cy="10" r="7"/><path d="M10 5v5l3 2"/>'
         : item.kind === "task" ? '<rect x="2" y="3" width="16" height="14" rx="2"/><path d="m5 7 3 3-3 3m6 0h3"/>'
         : item.kind === "launcher" ? '<path d="M5 10h10M10 5v10"/>'
         : side
@@ -588,7 +622,16 @@ export function mountSessionTools(options) {
       : item.kind === "launcher" ? mountTaskLauncher(view,rendererOptions.getContext,kind=>{
         if (!ownsTab() || context.active!==key) return;
         if (kind==="side") { if (options.createSideThread?.()) closeTab(key,false,context); }
-        else if (["records","files","changes"].includes(kind)) openTab({kind},{replace:record});
+        else if (["records","subagents","files","changes"].includes(kind)) openTab({kind},{replace:record});
+      })
+      : subagentsPage ? mountSubagentsView(view, {
+        getContext: rendererOptions.getContext,
+        read: options.readSubagents,
+        getCachedSnapshot: options.getCachedSubagents,
+        renderSubagentIcon: options.renderSubagentIcon,
+        openSubagent: (agent, parentThreadId) => {
+          if (ownsTab()) Promise.resolve(options.openSubagent?.(agent, parentThreadId)).catch(() => {});
+        }
       })
       : taskPage ? mountTaskView(view,{item,getContext:rendererOptions.getContext,read:options.readTasks,
         stop:options.stopTask,pending:stopRequests,openTask:task=>{if(ownsTab())openTask(task);}})
@@ -630,21 +673,34 @@ export function mountSessionTools(options) {
     }
     else if (item.kind === "changes") renderer.open("changes");
     else if (item.kind === "change") void renderer.openChange(item.file, item.list);
-    else if (item.kind === "files" || taskPage) void renderer.open();
+    else if (item.kind === "files" || taskPage || subagentsPage) void renderer.open();
     else void renderer.openFile(item.path, item.line);
     return record;
+  }
+  function disposeActiveMobileSubagents() {
+    // 仅销毁非挂起的移动端列表整页，避免与文件/变更/后台任务整页互相覆盖及 inert 互锁；
+    // 挂起态（isSuspended=true）代表已进入只读子智能体详情 H2，保留以便从详情打开文件返回后仍可退回 H1。
+    if (mobileSubagents && !mobileSubagents.isSuspended?.()) {
+      mobileSubagents.dispose();
+      mobileSubagents = null;
+      mobileOverlayActive = false;
+    }
   }
   function open(name) {
     if (!["files", "changes"].includes(name)) return;
     updateContext();
     if (desktop()) openTab({ kind: name });
-    else mobilePages().open(name);
+    else {
+      disposeActiveMobileSubagents();
+      mobilePages().open(name);
+    }
   }
   function taskPageFor(item){
     if(disposed)return;
     updateContext();
     if(!currentContext?.value.threadId || currentContext.value.creating)return;
     if(desktop())return openTab(item);
+    disposeActiveMobileSubagents();
     mobileTasks ||= mountMobileTaskView(workspace,{getContext:() => getContext() || {},read:options.readTasks,
       stop:options.stopTask,pending:stopRequests,onClose:()=>{mobileTasks=null;trigger.focus?.();}});
     beforeOpen?.();
@@ -652,6 +708,42 @@ export function mountSessionTools(options) {
   }
   function openTask(task){
     if(typeof task?.id==="string" && task.id) return taskPageFor({kind:"task",taskId:task.id,title:task.name || "后台任务"});
+  }
+  function openSubagents() {
+    if (disposed) return;
+    updateContext();
+    // 关联会话整页（侧边/只读子智能体）中不嵌套打开子智能体列表，防止层级遮挡或会话身份错配。
+    if (!currentContext?.value.threadId || currentContext.value.creating
+        || currentContext.value.subagentsEnabled === false || currentContext.value.relatedViewKind) return;
+    if (desktop()) return openTab({ kind: "subagents" });
+    if (mobileSubagents) return;
+    // 打开移动端列表整页（z-index:200）前先收起更高层级的后台任务或文件/变更整页，防止被遮挡与 inert 互锁。
+    mobileTasks?.dispose();
+    mobileTasks = null;
+    mobile?.hide?.();
+    beforeOpen?.({ keepMenu: true });
+    mobileSubagents = mountMobileSubagentsView(workspace, {
+      getContext: () => getContext() || {},
+      read: options.readSubagents,
+      getCachedSnapshot: options.getCachedSubagents,
+      renderSubagentIcon: options.renderSubagentIcon,
+      openSubagent: (agent, parentThreadId) => options.openSubagent?.(agent, parentThreadId),
+      beforeResume: () => {
+        // 从只读详情恢复列表整页前同步冲刷残留的后台任务/文件/变更退出定时器，防止 250ms 后误还原 inert 或抢焦点。
+        mobileTasks?.dispose();
+        mobileTasks = null;
+        mobile?.hide?.();
+      },
+      onOverlayChange: (active, { notify = true } = {}) => {
+        mobileOverlayActive = active === true;
+        if (notify) options.onMobileOverlayChange?.(mobileOverlayActive);
+      },
+      onClose: ({ restoreFocus = false } = {}) => {
+        mobileSubagents = null;
+        mobileOverlayActive = false;
+        if (restoreFocus && !desktop() && !disposed) trigger.focus?.();
+      },
+    });
   }
   function openFile(path, line) {
     if (disposed || typeof path !== "string" || !path) return;
@@ -666,7 +758,10 @@ export function mountSessionTools(options) {
     }
     updateContext();
     if (desktop()) openTab({ kind: "file", path, line });
-    else mobilePages().openFile(path, line);
+    else {
+      disposeActiveMobileSubagents();
+      mobilePages().openFile(path, line);
+    }
   }
   function openThreadTab(item, kind, { reveal = true } = {}) {
     if (!desktop() || disposed || typeof item?.id !== "string" || !/^[A-Za-z0-9_-]{1,120}$/.test(item.id)) return false;
@@ -781,8 +876,22 @@ export function mountSessionTools(options) {
   desktopMedia.addEventListener("change", syncLayout);
   updateContext();
   return {
-    open, openFile, openSideThread, openSubagent, openSideCreation, updateContext,
+    open, openFile, openSideThread, openSubagent, openSubagents, openSideCreation, updateContext,
     openTask,openTaskRecords:()=>taskPageFor({kind:"records"}),
+    hasMobileOverlay: () => !disposed && mobileOverlayActive,
+    onRelatedExitFinished() {
+      if (!disposed) mobileSubagents?.onExitTransitionFinished?.();
+    },
+    updateSubagents(data, loadedAtMs = Date.now()) {
+      if (disposed || !data?.threadId || authorizationKey !== authorizationIdentity()) return;
+      for (const context of contexts.values()) {
+        if (authorizationIdentity(context.value) !== authorizationKey || context.value.threadId !== data.threadId) continue;
+        context.tabs.get(tabKey({ kind: "subagents" }))?.renderer.applySnapshot?.(data, loadedAtMs);
+      }
+      if (mobileSubagents?.parentThreadId === data.threadId) {
+        mobileSubagents.applySnapshot(data, loadedAtMs);
+      }
+    },
     workspaceChanged(watchId) {
       if (disposed) return;
       for (const context of contexts.values()) for (const record of context.tabs.values())
@@ -814,11 +923,53 @@ export function mountSessionTools(options) {
             && authorizationIdentity(context.value) === authorizationKey)
           closeTab(tabKey({ kind, threadId }), parentThreadId !== null && context === currentContext, context);
     },
-    close: () => desktop() ? hidePanel() : mobileTasks ? mobileTasks.back() : mobile?.close(),
+    removeThreadContext(threadId) {
+      if (disposed || !threadId || authorizationKey !== authorizationIdentity()) return;
+      const closed = [];
+      let affectedCurrent = false;
+      for (const [key, context] of [...contexts.entries()]) {
+        if (authorizationIdentity(context.value) !== authorizationKey) continue;
+        if (context.value.threadId === threadId) {
+          context.active = null;
+          context.expanded = false;
+          for (const record of context.tabs.values()) {
+            record.renderer.dispose();
+            record.tab.remove();
+            record.view.remove();
+            closed.push(record);
+          }
+          context.tabs.clear();
+          contexts.delete(key);
+          if (currentContext === context) {
+            currentContext = null;
+            affectedCurrent = true;
+          }
+        } else {
+          for (const kind of ["side", "subagent"]) {
+            closeTab(tabKey({ kind, threadId }), false, context);
+          }
+        }
+      }
+      if (mobileSubagents && (mobileSubagents.parentThreadId === threadId || affectedCurrent)) {
+        mobileSubagents.dispose();
+        mobileSubagents = null;
+        mobileOverlayActive = false;
+      }
+      if (affectedCurrent) {
+        mobileTasks?.dispose();
+        mobileTasks = null;
+        mobile?.hide?.();
+        syncLayout();
+      }
+      for (const record of closed) record.item.onClose?.();
+    },
+    close: () => desktop() ? hidePanel() : mobileSubagents ? mobileSubagents.back() : mobileTasks ? mobileTasks.back() : mobile?.close(),
     dispose() {
       if (disposed) return;
       finishDrag(false); endHostWidthDrag();
-      mobileTasks?.dispose();mobileTasks=null;stopRequests.clear();clearContexts(); mobile?.dispose(); disposed = true;
+      mobileTasks?.dispose();mobileTasks=null;
+      mobileSubagents?.dispose();mobileSubagents=null;mobileOverlayActive=false;
+      stopRequests.clear();clearContexts(); mobile?.dispose(); disposed = true;
       observer?.disconnect(); desktopMedia.removeEventListener("change", syncLayout);
       toggle.remove(); dock.remove(); workspace.classList.remove("workspace-reader-open", "workspace-reader-resizing");
       workspace.style.removeProperty("--workspace-reader-width");
@@ -2408,7 +2559,9 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     },
     hide() {
       projectFiles?.close();
+      if (detailExitTimer) { clearTimeout(detailExitTimer); detailExitTimer = null; }
       if (opened) { hidePage(); finishPageExit(); }
+      else if (pageExitTimer || !panel.hidden || !detailPanel.hidden) finishPageExit();
     },
     close: requestBack,
     dispose() {
