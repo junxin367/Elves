@@ -34873,26 +34873,32 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
   assert.equal(navWithGuard.remoteAccessPage.hidden, false, "确认后应切换到最后点击的目标页");
 });
 
-test("会话内容流光采用方案 C（恒速无缝流体波 + 轻主题微光），且通用工具项原地复用节点不打断动画", async () => {
-  // 1) CSS 方案 C 语义契约：底色 var(--muted) + 经明暗校正的 var(--accent-text, var(--accent)) +
-  //    transparent 起止钟形渐变 + 22em repeat-x 恒速位移 + WebKit 省略号/选区兼容 + 暗色系统/显式主题与 reduced-motion 清理
+test("会话内容流光每行统一单波束（长行首尾呼应 + 短行最小间隔），且通用工具项原地复用节点不打断动画", async () => {
+  // 1) CSS 单波束流光语义契约：@property 进度驱动双层 no-repeat 固定宽度 11em 钟形波束 +
+  //    40em 最小周期（短行留白防频闪，长行按 max(100% + 11em, 40em) 首尾呼应）+ 轻主题微光 + WebKit 省略号/选区与暗色/reduced-motion 清理
   const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(styleCss, /@property --working-shimmer-progress\{syntax:"<number>";inherits:false;initial-value:0\}/,
+    "必须声明可插值的 @property --working-shimmer-progress");
   const workingLabelRule = styleCss.match(/(?:^|\n)\.working-label\{([^}]+)\}/)?.[1] || "";
   assert.ok(workingLabelRule, "应存在基础 .working-label 规则");
+  assert.match(workingLabelRule, /--working-shimmer-beam:11em/, "固定流光波束宽应为 11em");
+  assert.match(workingLabelRule, /--working-shimmer-min-cycle:40em/, "短行最小周期应为 40em 以保证休止间隔");
   assert.match(workingLabelRule, /--working-shimmer-peak:[^;]*var\(--accent-text,var\(--accent\)\)/, "波峰微光必须混入经明暗校正的 --accent-text");
   assert.match(workingLabelRule, /--working-shimmer-soft:[^;]*var\(--accent-text,var\(--accent\)\)/, "边缘柔光必须混入经明暗校正的 --accent-text 以免暗晕");
   assert.match(workingLabelRule, /background-color:var\(--muted\)/);
-  assert.match(workingLabelRule, /background-image:linear-gradient\(102deg,transparent 0%,[^;]*var\(--working-shimmer-peak\)[^;]*,transparent 100%\)/);
-  assert.match(workingLabelRule, /background-size:22em 100%/);
-  assert.match(workingLabelRule, /background-repeat:repeat-x/);
+  assert.match(workingLabelRule, /--working-shimmer-wave:linear-gradient\(102deg,transparent 0%,[^;]*var\(--working-shimmer-peak\)[^;]*,transparent 100%\)/);
+  assert.match(workingLabelRule, /background-image:var\(--working-shimmer-wave\),var\(--working-shimmer-wave\)/);
+  assert.match(workingLabelRule, /background-size:var\(--working-shimmer-beam\) 100%,var\(--working-shimmer-beam\) 100%/);
+  assert.match(workingLabelRule, /background-repeat:no-repeat,no-repeat/, "禁止 repeat-x 以杜绝长行同行出现多个流光");
+  assert.match(workingLabelRule, /background-position:calc\(var\(--working-shimmer-progress\) \* max\(100% \+ var\(--working-shimmer-beam\),var\(--working-shimmer-min-cycle\)\) - var\(--working-shimmer-beam\)\) 0,calc\(\(var\(--working-shimmer-progress\) \+ 1\) \* max\(100% \+ var\(--working-shimmer-beam\),var\(--working-shimmer-min-cycle\)\) - var\(--working-shimmer-beam\)\) 0/);
   assert.match(workingLabelRule, /background-clip:text/);
   assert.match(workingLabelRule, /-webkit-background-clip:text/);
   assert.match(workingLabelRule, /color:var\(--muted\)/, "保持可读 color 以防 WebKit 下 text-overflow:ellipsis 省略号隐形");
   assert.match(workingLabelRule, /-webkit-text-fill-color:transparent/);
-  assert.match(workingLabelRule, /animation:working-shimmer 1\.85s linear infinite/);
+  assert.match(workingLabelRule, /animation:working-shimmer 2\.5s linear infinite/);
 
   assert.match(styleCss, /\.working-label::selection,\.working-label \*::selection\{-webkit-text-fill-color:var\(--selection-text\)\}/);
-  assert.match(styleCss, /@keyframes working-shimmer\{from\{background-position:0 0\}to\{background-position:22em 0\}\}/);
+  assert.match(styleCss, /@keyframes working-shimmer\{from\{--working-shimmer-progress:0\}to\{--working-shimmer-progress:1\}\}/);
   const systemDarkRule = styleCss.match(/@media\(prefers-color-scheme:dark\)\{:root:not\(\[data-theme=light\]\) \.working-label\{([^}]+)\}\}/)?.[1] || "";
   const explicitDarkRule = styleCss.match(/:root\[data-theme=dark\] \.working-label\{([^}]+)\}/)?.[1] || "";
   for (const [label, rule] of [["系统暗色媒体查询", systemDarkRule], ["显式暗色主题", explicitDarkRule]]) {

@@ -28,6 +28,7 @@
 @property --accent-indicator{syntax:"<color>";inherits:true;initial-value:#171717}
 @property --focus-ring{syntax:"<color>";inherits:true;initial-value:#171717}
 @property --selection-bg{syntax:"<color>";inherits:true;initial-value:#e0e0e0}
+@property --working-shimmer-progress{syntax:"<number>";inherits:false;initial-value:0}
 @property --selection-text{syntax:"<color>";inherits:true;initial-value:#1f1f1f}
 @property --primary-bg{syntax:"<color>";inherits:true;initial-value:#1f1f1f}
 @property --primary-text{syntax:"<color>";inherits:true;initial-value:#ffffff}
@@ -1623,11 +1624,14 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .tool-body>.text-button{display:block;margin:0 14px 10px;font-size:.78571rem}
 .tool-state{width:12px;flex-shrink:0}
 .spinner{display:inline-block;width:12px;height:12px;border:1.5px solid var(--line);border-top-color:var(--muted);border-right-color:var(--muted);border-radius:50%;animation:thread-spin 1s linear infinite;flex-shrink:0}
-/* 用户确认会话内容流光采用方案 C（恒速无缝流体波 + 轻主题微光）：
- * 1. 底色 var(--muted) 搭配纯 transparent 起止的 9 色标钟形渐变，使用经明暗可读性校正的 var(--accent-text, var(--accent)) 混合轻主题微光，消除双层 alpha 切线及深色/极端强调色边缘暗晕；
- * 2. 采用 22em 字号比例周期 repeat-x 与 0 -> 22em 绝对 em 位移（1.85s linear），保证 4 字短词与超长路径物理扫速一致，且流式思考摘要变长时相位零瞬移；
- * 3. 102deg 倾角左右留白（2.2em / 10.56em）保障常规多行（<= 7 行）无平铺接缝；使用 color: var(--muted) + -webkit-text-fill-color: transparent 避免 WebKit 省略号隐形，并与 items.js 通用工具节点原地复用联动。 */
-.working-label{--working-shimmer-peak:color-mix(in srgb,color-mix(in srgb,var(--text) 72%,#000) 80%,var(--accent-text,var(--accent)));--working-shimmer-mid:color-mix(in srgb,color-mix(in srgb,var(--text) 56%,transparent) 66%,color-mix(in srgb,var(--accent-text,var(--accent)) 44%,transparent));--working-shimmer-soft:color-mix(in srgb,var(--accent-text,var(--accent)) 18%,transparent);background-color:var(--muted);background-image:linear-gradient(102deg,transparent 0%,transparent 10%,var(--working-shimmer-soft) 18%,var(--working-shimmer-mid) 25%,var(--working-shimmer-peak) 31%,var(--working-shimmer-mid) 37%,var(--working-shimmer-soft) 44%,transparent 52%,transparent 100%);background-size:22em 100%;background-repeat:repeat-x;background-position:0 0;background-clip:text;-webkit-background-clip:text;color:var(--muted);-webkit-text-fill-color:transparent;animation:working-shimmer 1.85s linear infinite}
+/* 用户要求会话内容流光每行统一只显示单个流光，长行首尾呼应、短行避免过于频繁：
+ * 1. 保留底色 var(--muted) + 经明暗可读性校正的 var(--accent-text, var(--accent)) 轻主题微光 9 色标钟形波束；
+ * 2. 以 @property --working-shimmer-progress (0 -> 1, 2.5s linear) 驱动双层 no-repeat 固定宽度光束（--working-shimmer-beam: 11em），
+ *    动态波长 P = max(元素宽度 W = 100% + 11em, 最小周期 --working-shimmer-min-cycle = 40em)：
+ *    - 短行与常规中等行（W <= 29em，约 <= 406px，含全部手机屏及“正在思考”等短词）：副层始终处于视口外，整行严格单流光并保留最小休止间隔（4em 短词约 1.67s 留白），避免短行频闪；
+ *    - 长行（W > 29em，如 PC 950px 思考摘要）：主段 84%+ 仅显示单个流光，仅在行尾淡出瞬间由行首无缝淡入（首尾呼应，间距 >= 40em），彻底消除原 22em repeat-x 同行出现 2~3 个流光的问题；
+ * 3. 102deg 倾角左右各留 8%（0.88em）纯透明缓冲避免边缘硬切；保持 color: var(--muted) + -webkit-text-fill-color: transparent 防止 WebKit 省略号隐形，并与 items.js 通用工具节点原地复用联动。 */
+.working-label{--working-shimmer-beam:11em;--working-shimmer-min-cycle:40em;--working-shimmer-peak:color-mix(in srgb,color-mix(in srgb,var(--text) 72%,#000) 80%,var(--accent-text,var(--accent)));--working-shimmer-mid:color-mix(in srgb,color-mix(in srgb,var(--text) 56%,transparent) 66%,color-mix(in srgb,var(--accent-text,var(--accent)) 44%,transparent));--working-shimmer-soft:color-mix(in srgb,var(--accent-text,var(--accent)) 18%,transparent);--working-shimmer-wave:linear-gradient(102deg,transparent 0%,transparent 8%,var(--working-shimmer-soft) 22%,var(--working-shimmer-mid) 36%,var(--working-shimmer-peak) 50%,var(--working-shimmer-mid) 64%,var(--working-shimmer-soft) 78%,transparent 92%,transparent 100%);background-color:var(--muted);background-image:var(--working-shimmer-wave),var(--working-shimmer-wave);background-size:var(--working-shimmer-beam) 100%,var(--working-shimmer-beam) 100%;background-repeat:no-repeat,no-repeat;background-position:calc(var(--working-shimmer-progress) * max(100% + var(--working-shimmer-beam),var(--working-shimmer-min-cycle)) - var(--working-shimmer-beam)) 0,calc((var(--working-shimmer-progress) + 1) * max(100% + var(--working-shimmer-beam),var(--working-shimmer-min-cycle)) - var(--working-shimmer-beam)) 0;background-clip:text;-webkit-background-clip:text;color:var(--muted);-webkit-text-fill-color:transparent;animation:working-shimmer 2.5s linear infinite}
 .working-label::selection,.working-label *::selection{-webkit-text-fill-color:var(--selection-text)}
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]) .working-label{--working-shimmer-peak:color-mix(in srgb,color-mix(in srgb,var(--text) 35%,#fff) 84%,var(--accent-text,var(--accent)));--working-shimmer-mid:color-mix(in srgb,color-mix(in srgb,#fff 54%,transparent) 68%,color-mix(in srgb,var(--accent-text,var(--accent)) 44%,transparent));--working-shimmer-soft:color-mix(in srgb,var(--accent-text,var(--accent)) 22%,transparent)}}
 :root[data-theme=dark] .working-label{--working-shimmer-peak:color-mix(in srgb,color-mix(in srgb,var(--text) 35%,#fff) 84%,var(--accent-text,var(--accent)));--working-shimmer-mid:color-mix(in srgb,color-mix(in srgb,#fff 54%,transparent) 68%,color-mix(in srgb,var(--accent-text,var(--accent)) 44%,transparent));--working-shimmer-soft:color-mix(in srgb,var(--accent-text,var(--accent)) 22%,transparent)}
@@ -1661,8 +1665,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .task-plan-scroll-enabled .turn-plan-block>.turn-plan{touch-action:pan-x pinch-zoom}
 @media(hover:none),(pointer:coarse){.turn-plan-block>.turn-plan::-webkit-scrollbar{display:none}}
 .send-button[data-action=stop] .ui-icon{width:18px;height:18px}
-/* 22em 固定字号周期 repeat-x 从 0 平移至 22em，首尾同相位无缝循环且从左向右恒速流过，彻底消除跳闪与增字瞬移。 */
-@keyframes working-shimmer{from{background-position:0 0}to{background-position:22em 0}}
+/* 通过 @property --working-shimmer-progress (0 -> 1) 驱动双层 no-repeat 光束按 max(行宽, 40em) 首尾无缝循环，长行首尾呼应、短行保持最小留白间隔。 */
+@keyframes working-shimmer{from{--working-shimmer-progress:0}to{--working-shimmer-progress:1}}
 @media(prefers-reduced-motion:reduce){.working-label{background:none;background-clip:border-box;-webkit-background-clip:border-box;color:var(--muted);-webkit-text-fill-color:currentColor;animation:none}}
 .command-group{min-width:0;margin:2px 0 8px;color:var(--muted)}
 .command-group-summary{position:relative;display:grid;grid-template-columns:16px minmax(0,1fr) 12px;align-items:center;gap:6px;width:fit-content;max-width:100%;min-width:0;min-height:26px;padding:3px 0;overflow:hidden;border-radius:6px;cursor:pointer;list-style:none;isolation:isolate;touch-action:manipulation}
