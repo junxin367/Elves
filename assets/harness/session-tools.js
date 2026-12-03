@@ -571,7 +571,11 @@ export function mountSessionTools(options) {
       if (!ownsTab() || !desktop() || context.active !== key) return;
       return resource.kind === "video"
         ? options.openVideoPreview?.(trigger, resource.source, resource.poster, resource.name)
-        : options.openImagePreview?.(trigger, { originalImageSource: resource.source, alt: resource.name });
+        : options.openImagePreview?.(trigger, {
+          originalImageSource: resource.source,
+          alt: resource.name,
+          isDiagram: resource.diagram === true
+        });
     }, (path, line) => {
       // 用户要求侧边正文文件打开在外层同级标签，保留原 iframe、输入草稿和阅读位置。
       if (ownsTab() && desktop() && context.active === key)

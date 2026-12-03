@@ -218,6 +218,16 @@ export function bindMediaPreviewDismiss(dialog, media, viewport = media) {
   };
 }
 
+// 用户要求图片、流程图与视频共用同一个媒体预览容器；按 [open] 遍历关闭全部在途弹窗，
+// 避免异步 onclose 尚未 remove() 的旧闭合节点遮蔽 querySelector 导致新弹窗漏关。
+export function closeActiveMediaPreviews() {
+  if (typeof document === "undefined") return;
+  const openDialogs = typeof document.querySelectorAll === "function"
+    ? [...document.querySelectorAll("#image-preview-dialog[open], #video-preview-dialog[open]")]
+    : [document.querySelector?.("#image-preview-dialog[open]"), document.querySelector?.("#video-preview-dialog[open]")].filter(Boolean);
+  for (const dialog of openDialogs) dialog.close?.();
+}
+
 export function openVideoPreview(trigger, source, poster, name, prepareAccess = () => {}, fileAccess = null) {
   // 工作区视频有独立的项目/设备授权：只用受控同源路径（及可选同源封面），不能借正文媒体凭据或转交其他会话的标识。
   if (fileAccess ? !/^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(source) || (poster != null && poster !== `${source}/poster`)
@@ -225,7 +235,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   if (!fileAccess && requestWorkspaceMediaPreview({ kind: "video", source, poster, name })) return;
   const sourceRoutes = () => fileAccess ? [source] : remoteMediaCandidates(source);
   prepareAccess();
-  document.querySelector("#video-preview-dialog")?.close();
+  closeActiveMediaPreviews();
   const dialog = document.createElement("dialog");
   dialog.id = "video-preview-dialog";
   dialog.className = "image-preview-dialog video-preview-dialog";
@@ -596,8 +606,10 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     window.removeEventListener("pagehide", leave);
     document.removeEventListener("visibilitychange", hide);
     dialog.remove();
-    document.body.classList.toggle("modal-open", !!document.querySelector("dialog[open]"));
-    if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    const hasOpenDialog = !!document.querySelector("dialog[open]");
+    document.body.classList.toggle("modal-open", hasOpenDialog);
+    if (trigger?.isConnected && (!document.activeElement || document.activeElement === document.body) && !hasOpenDialog)
+      trigger.focus({ preventScroll: true });
     fileAccess?.onClose?.();
   };
   controls.append(play, progress, time);
@@ -776,27 +788,130 @@ function detectImageMime(bytes) {
   return "";
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+const FORBIDDEN_SVG_TAGS = new Set([
+  "script", "foreignobject", "iframe", "object", "embed",
+  "animate", "animatemotion", "animatetransform", "set"
+]);
+
+function normalizeSvgCss(value) {
+  // 剥离 CSS 注释（含未闭合注释）并解码反斜杠/十六进制转义，防止 u/**/rl(...) 或 \75rl(...) 绕过。
+  const uncommented = String(value || "").replace(/\/\*[\s\S]*?(?:\*\/|$)/gu, "");
+  return uncommented.replace(/\\([0-9a-fA-F]{1,6}[ \t\r\n\f]?|.)/gu, (_match, seq) => {
+    if (/^[0-9a-fA-F]/u.test(seq)) {
+      const code = Number.parseInt(seq.trim(), 16);
+      if (code > 0 && code <= 0x10ffff) return String.fromCodePoint(code);
+      return "";
+    }
+    return seq;
+  });
+}
+
+function isSafeSvgReference(value) {
+  const trimmed = String(value || "").trim();
+  if (!trimmed || trimmed.startsWith("#")) return true;
+  return /^data:image\/(?:png|jpeg|gif|webp);base64,/iu.test(trimmed);
+}
+
+function hasUnsafeSvgUrl(value) {
+  // 采用线性扫描解析 url(...)，避免 \s*["']?\s* 触发 ReDoS；仅放行 # 内部锚点与安全位图 data URL。
+  const normalized = normalizeSvgCss(value);
+  const pattern = /\burl\s*\(/giu;
+  for (let match; (match = pattern.exec(normalized));) {
+    let idx = match.index + match[0].length;
+    while (idx < normalized.length && /\s/u.test(normalized[idx])) idx++;
+    let quote = "";
+    if (normalized[idx] === '"' || normalized[idx] === "'") quote = normalized[idx++];
+    const end = quote ? normalized.indexOf(quote, idx) : normalized.indexOf(")", idx);
+    if (end < 0) return true;
+    const target = normalized.slice(idx, end).trim();
+    if (!isSafeSvgReference(target)) return true;
+    pattern.lastIndex = end + 1;
+  }
+  return false;
+}
+
+function hasUnsafeSvgStyleValue(value) {
+  const normalized = normalizeSvgCss(value);
+  const lower = normalized.toLowerCase();
+  return /@import\b/u.test(lower)
+    || /(?:javascript|vbscript):/u.test(lower)
+    || /\bexpression\s*\(/u.test(lower)
+    || hasUnsafeSvgUrl(normalized);
+}
+
+function isSafeSvgMarkup(text) {
+  const lower = text.toLowerCase();
+  // 拦截 DTD、实体声明及除标准 <?xml ...?> 声明外的一切处理指令（含 <?xml-stylesheet?>）。
+  if (!/<svg(?:\s|>)/u.test(lower) || /<!doctype|<!entity/u.test(lower)
+      || /<\?(?!xml(?:\s|$))/iu.test(text)) return false;
+  // 浏览器环境按 XML DOM 精确校验命名空间、元素与全部属性，避免 flowchart 节点纯文本含 “onClick=” 等字样被正则误杀，
+  // 同时封堵表现属性 url(...)、异构 XHTML 命名空间、注释/转义绕过；无 DOMParser 的测试环境回退线性严格校验。
+  if (typeof DOMParser === "function") {
+    try {
+      const parsed = new DOMParser().parseFromString(text, "image/svg+xml");
+      const root = parsed?.documentElement;
+      if (!root || root.localName !== "svg" || parsed.querySelector?.("parsererror")) return false;
+      if (root.namespaceURI != null && root.namespaceURI !== SVG_NS) return false;
+      const nodes = [root, ...root.querySelectorAll("*")];
+      for (const node of nodes) {
+        if (node.namespaceURI != null && node.namespaceURI !== SVG_NS) return false;
+        const tag = String(node.localName || node.nodeName || "").toLowerCase();
+        if (FORBIDDEN_SVG_TAGS.has(tag)) return false;
+        if (tag === "style" && hasUnsafeSvgStyleValue(node.textContent)) return false;
+        for (const attr of [...(node.attributes || [])]) {
+          const name = String(attr.name || "").toLowerCase();
+          const localName = String(attr.localName || name).toLowerCase();
+          const value = String(attr.value || "");
+          if (/^on[a-z]/u.test(localName) || /^on[a-z]/u.test(name)) return false;
+          if (localName === "style") {
+            if (hasUnsafeSvgStyleValue(value)) return false;
+          } else if (localName === "href" || name === "xlink:href" || localName === "src") {
+            if (!isSafeSvgReference(value)) return false;
+          } else if (/(?:javascript|vbscript):/iu.test(value) || hasUnsafeSvgUrl(value)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (/<script(?:\s|>)/u.test(lower)
+      || /<(?:foreignobject|iframe|object|embed|animate|animatemotion|animatetransform|set)(?:\s|>)/u.test(lower)
+      || /\bxmlns(?::[a-z0-9_-]+)?\s*=\s*(?:["']\s*)?http:\/\/www\.w3\.org\/1999\/xhtml\b/u.test(lower)
+      || /\bon[a-z][\w:-]*\s*=/u.test(lower)
+      || /\b(?:href|xlink:href|src)\s*=\s*(?:["']\s*)?(?!#|data:image\/(?:png|jpeg|gif|webp);base64,)[^\s>"']+/u.test(lower)
+      || hasUnsafeSvgStyleValue(text)) return false;
+  return true;
+}
+
 function safeInlineSvgSource(source, maxBytes = 4 * 1024 * 1024) {
-  if (typeof source !== "string" || source.length > Math.ceil(maxBytes / 3) * 4 + 64) return null;
-  const header = /^data:image\/svg\+xml;base64,/iu.exec(source);
-  if (!header) return null;
-  const encoded = source.slice(header[0].length);
-  if (!encoded.length || encoded.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(encoded)) return null;
-  const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
-  if (encoded.length / 4 * 3 - padding > maxBytes) return null;
+  if (typeof source !== "string") return null;
+  const base64Header = /^data:image\/svg\+xml;base64,/iu.exec(source);
+  const utf8Header = base64Header ? null : /^data:image\/svg\+xml;charset=utf-8,/iu.exec(source);
+  if (!base64Header && !utf8Header) return null;
+  let text = "";
   try {
-    const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    const lower = text.toLowerCase();
-    if (!/<svg(?:\s|>)/u.test(lower)
-        || /<!doctype|<!entity|<script(?:\s|>)/u.test(lower)
-        || /<(?:foreignobject|iframe|object|embed|animate|animatemotion|animatetransform|set)(?:\s|>)/u.test(lower)
-        || /(?:javascript|vbscript):/u.test(lower)
-        || /\bon[a-z][\w:-]*\s*=/u.test(lower)
-        || /\b(?:href|xlink:href|src)\s*=\s*["']?\s*(?:https?:|\/\/|data:(?!image\/(?:png|jpeg|gif|webp);base64,))/u.test(lower)
-        || /\burl\(\s*(?:https?:|\/\/|data:)/u.test(lower)
-        || /@import\b/u.test(lower)) return null;
-    return source;
+    if (base64Header) {
+      if (source.length > Math.ceil(maxBytes / 3) * 4 + 64) return null;
+      const encoded = source.slice(base64Header[0].length);
+      if (!encoded.length || encoded.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(encoded)) return null;
+      const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
+      if (encoded.length / 4 * 3 - padding > maxBytes) return null;
+      const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0));
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } else {
+      // Mermaid 渲染出的流程图使用 data:image/svg+xml;charset=utf-8,<uri-encoded> 形式，
+      // 限制编码串与解码后 UTF-8 字节上限，再经统一安全 SVG 校验放行到共享媒体预览弹窗。
+      if (source.length > maxBytes * 3 + 64) return null;
+      const encoded = source.slice(utf8Header[0].length);
+      if (!encoded.length) return null;
+      text = decodeURIComponent(encoded);
+      if (new TextEncoder().encode(text).length > maxBytes) return null;
+    }
+    return isSafeSvgMarkup(text) ? source : null;
   } catch {
     return null;
   }

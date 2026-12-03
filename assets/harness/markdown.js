@@ -403,8 +403,8 @@ export function stabilizeStreamingMarkdown(text) {
   return out;
 }
 
-export function renderMermaidBlocks(node, onRender, withLayout) {
-  renderer?.renderMermaidBlocks(node, onRender, withLayout);
+export function renderMermaidBlocks(node, onRender, withLayout, onPreview) {
+  renderer?.renderMermaidBlocks(node, onRender, withLayout, onPreview);
 }
 export function releaseMermaidBlocks(node) {
   renderer?.releaseMermaidBlocks(node);

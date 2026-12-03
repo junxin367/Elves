@@ -1288,6 +1288,17 @@ export function mountSessionFiles({
         }
       });
       body.append(document);
+      let activeDiagramPreview = null;
+      const closeDiagramPreview = () => { activeDiagramPreview?.close?.(); activeDiagramPreview = null; };
+      const disposeDiagramPreview = () => closeDiagramPreview();
+      disposeDiagramPreview.closePreview = closeDiagramPreview;
+      disposeDiagramPreview.openDiagramPreview = (triggerNode, imageNode) => {
+        if (disposed || typeof openImagePreview !== "function") return null;
+        closeDiagramPreview();
+        activeDiagramPreview = openImagePreview(triggerNode, imageNode) || null;
+        return activeDiagramPreview;
+      };
+      releasePreview = disposeDiagramPreview;
       refreshFileDiagrams();
     } else if (value.kind === "text") {
       if (value.text.length > 128*1024 || value.text.split("\n",1501).length>1500) {
@@ -1404,7 +1415,10 @@ export function mountSessionFiles({
   function refreshFileDiagrams() {
     if (disposed || route?.kind !== "file" || contentResponse?.kind !== "text" || sourceMode) return;
     // 用户要求文件 Markdown 与会话共用 Mermaid；按文件滚动区延迟渲染，主题变化只换图，不重建正文或跳动阅读位置。
-    renderMermaidBlocks(body, undefined, change => withStableMessageLayout(body, change));
+    // 点击文件内流程图/Mermaid 图表同步复用共享媒体预览容器（#image-preview-dialog），并在切换/隐藏来源标签时关闭弹窗。
+    const onPreview = typeof releasePreview === "function" && typeof releasePreview.openDiagramPreview === "function"
+      ? releasePreview.openDiagramPreview : undefined;
+    renderMermaidBlocks(body, undefined, change => withStableMessageLayout(body, change), onPreview);
   }
   const diagramThemeObserver = typeof MutationObserver === "function"
     ? new MutationObserver(refreshFileDiagrams) : null;

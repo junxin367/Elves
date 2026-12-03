@@ -1,8 +1,8 @@
 // 消息媒体的底层部分：图片读取记录与归属、图片预览，以及 Mermaid 渲染调度与 Markdown 渲染版本。
 
 import {
-  bindMediaPreviewDismiss, fitMediaPreview, mediaPreviewContainsPoint, requestWorkspaceMediaPreview,
-  safeInlineImageSource
+  bindMediaPreviewDismiss, closeActiveMediaPreviews, fitMediaPreview, mediaPreviewContainsPoint,
+  requestWorkspaceMediaPreview, safeInlineImageSource
 } from "../../attachments.js";
 import { remoteMediaUrl } from "../../channels.js";
 import { desktopImagePattern } from "../../local-inputs.js";
@@ -33,10 +33,18 @@ export function openImagePreview(link, image) {
   const workspaceSource = /^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(source);
   const inlineSource = safeInlineImageSource(source, { allowSvg: true });
   if (!remoteSource && !desktopSource && !workspaceSource && !inlineSource) return;
-  // 用户要求 PC 侧边图片与主会话一样覆盖 Elves 可视区域，本机暂存原图与工作区受权图片也必须转交主页面。
+  const isDiagram = image?.isDiagram === true || image?.classList?.contains?.("mermaid-diagram") === true;
+  // 用户要求 PC 侧边图片与主会话一样覆盖 Elves 可视区域，本机暂存原图、工作区受权图片与流程图也必须转交主页面。
   // 只传已校验的原图地址；主页面继续核对来源 iframe，图片读取保留本机设备授权校验。
-  if (requestWorkspaceMediaPreview({ kind: "image", source: remoteSource || desktopSource || workspaceSource ? source : inlineSource, name: image?.alt || "图片" })) return;
-  $("#image-preview-dialog")?.close();
+  if (requestWorkspaceMediaPreview({
+    kind: "image",
+    source: remoteSource || desktopSource || workspaceSource ? source : inlineSource,
+    name: image?.alt || "图片",
+    ...(isDiagram ? { diagram: true } : {})
+  })) return;
+  // 用户要求图片、视频与流程图查看共用同一个媒体预览容器，打开新预览前按 [open] 互斥关闭全部在途媒体弹窗并收起旧弹层。
+  if (activePopup) closePopup();
+  closeActiveMediaPreviews();
   rememberTransientHistory();
   const trigger = link;
   const dialog = element("dialog", "image-preview-dialog media-preview-loading");
@@ -56,7 +64,12 @@ export function openImagePreview(link, image) {
     className: "media-preview-loading-cancel", onClick: () => dialog.close(),
   });
   loading.append(loadingStatus, cancel);
-  const preview = element("img", "image-preview-image");
+  const preview = element("img", isDiagram ? "image-preview-image image-preview-diagram" : "image-preview-image");
+  if (isDiagram) {
+    // 固化打开时刻的主题背景底色，避免弹窗打开期间系统自动切主题导致已渲染静态 SVG 前景与背景失配。
+    const surfaceBg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+    if (surfaceBg) preview.style.backgroundColor = surfaceBg;
+  }
   const viewport = element("div", "image-preview-viewport");
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "group");
@@ -130,8 +143,10 @@ export function openImagePreview(link, image) {
     layout.dispose();
     disposeZoom?.();
     dialog.remove();
-    document.body.classList.toggle("modal-open", !!document.querySelector("dialog[open]"));
-    if (trigger?.isConnected && document.activeElement === document.body) trigger.focus({ preventScroll: true });
+    const hasOpenDialog = !!document.querySelector("dialog[open]");
+    document.body.classList.toggle("modal-open", hasOpenDialog);
+    if (trigger?.isConnected && (!document.activeElement || document.activeElement === document.body) && !hasOpenDialog)
+      trigger.focus({ preventScroll: true });
   };
   document.body.classList.add("modal-open");
   dialog.showModal();
@@ -200,6 +215,6 @@ export function scheduleMermaidBlocks() {
           // Mermaid 异步渲染改写 #messages.scrollTop 时通知 widthAnchor 刷新抑制窗口，避免拖拽调宽期间误解除锚点锁定。
           onScrollChange: (node, beforeTop) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop)
         });
-    });
+    }, openImagePreview);
   });
 }

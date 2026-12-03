@@ -38313,4 +38313,335 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
   }
 });
 
+test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发器交互、主题换图与共享预览容器互斥", async () => {
+  const { closeActiveMediaPreviews, safeInlineImageSource } = await import("../assets/harness/attachments.js");
+  const { createMarkdownRenderer } = await import("../assets/harness/markdown-renderer.js");
+  const [
+    attachmentsSrc, mediaStateSrc, sessionToolsSrc, sessionFilesSrc, workspacePreviewSrc, styleCss
+  ] = await Promise.all([
+    readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-tools.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+
+  // 1) safeInlineImageSource({ allowSvg: true }) 支持 Mermaid 的 data:image/svg+xml;charset=utf-8,... 并拦住不安全 SVG
+  const validFlowchartSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 120" width="240" height="120"><g><rect width="80" height="40"/><text>Step A</text></g></svg>';
+  const validUtf8Url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(validFlowchartSvg)}`;
+  assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: true }), validUtf8Url, "应放行 Mermaid 产出的合法 UTF-8 SVG data URL");
+  assert.equal(safeInlineImageSource(validUtf8Url, { allowSvg: false }), null, "未显式开启 allowSvg 时仍不得放行 SVG");
+
+  for (const unsafeSvg of [
+    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+    '<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    '<?xml-stylesheet type="text/css" href="https://evil.example/a.css"?><svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div>x</div></foreignObject></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a href="https://evil.example"><rect/></a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.example/a.css);</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>@imp/**/ort url(https://evil.example/a.css);</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:u/**/rl(https://evil.example/a.svg)}</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:\\75rl(https://evil.example/a.svg)}</style></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(/api/secret)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/a.svg#g)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(https://evil.example/a.svg)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><meta xmlns="http://www.w3.org/1999/xhtml" http-equiv="refresh" content="0;url=https://evil.example"/></svg>',
+  ]) {
+    assert.equal(
+      safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(unsafeSvg)}`, { allowSvg: true }),
+      null,
+      `必须拦截不安全 SVG：${unsafeSvg}`
+    );
+  }
+
+  // ReDoS 防护：10 万连续空格的畸形 url(...) 必须在线性时间内拒绝（< 200ms），不得阻塞主线程
+  const redosSvg = `<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(${" ".repeat(100_000)}x)"/></svg>`;
+  const t0 = performance.now();
+  assert.equal(
+    safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(redosSvg)}`, { allowSvg: true }),
+    null,
+    "超长空白畸形 url(...) 必须拦截"
+  );
+  assert.ok(performance.now() - t0 < 500, "SVG 校验必须是线性复杂度，不能触发 ReDoS");
+
+  // 合法内部锚点 marker-end="url(#flowchart-v2-pointEnd)" 必须放行
+  const internalUrlSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><path marker-end="url(#flowchart-v2-pointEnd)"/></svg>';
+  const internalUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(internalUrlSvg)}`;
+  assert.equal(safeInlineImageSource(internalUrl, { allowSvg: true }), internalUrl, "内部 # 锚点 url(#...) 必须放行");
+
+  // 模拟浏览器 DOMParser：验证纯文本含 onClick= 不误杀、表现属性 fill="url(https://...)" 与 XHTML 异构命名空间被拦截
+  const origDOMParser = globalThis.DOMParser;
+  try {
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    globalThis.DOMParser = class FakeDOMParser {
+      parseFromString(markup) {
+        if (markup.includes('onclick="alert(1)"')) {
+          const root = { localName: "svg", namespaceURI: SVG_NS, attributes: [{ name: "onclick", localName: "onclick", value: "alert(1)" }], querySelectorAll: () => [] };
+          return { documentElement: root, querySelector: () => null };
+        }
+        if (markup.includes('fill="url(https://evil.example/a.svg#g)"')) {
+          const rect = { localName: "rect", namespaceURI: SVG_NS, attributes: [{ name: "fill", localName: "fill", value: "url(https://evil.example/a.svg#g)" }] };
+          const root = { localName: "svg", namespaceURI: SVG_NS, attributes: [], querySelectorAll: () => [rect] };
+          return { documentElement: root, querySelector: () => null };
+        }
+        if (markup.includes("http://www.w3.org/1999/xhtml")) {
+          const meta = { localName: "meta", namespaceURI: "http://www.w3.org/1999/xhtml", attributes: [] };
+          const root = { localName: "svg", namespaceURI: SVG_NS, attributes: [], querySelectorAll: () => [meta] };
+          return { documentElement: root, querySelector: () => null };
+        }
+        const textNode = { localName: "text", namespaceURI: SVG_NS, attributes: [], textContent: "onClick=submit()" };
+        const root = { localName: "svg", namespaceURI: SVG_NS, attributes: [{ name: "width", localName: "width", value: "200" }], querySelectorAll: () => [textNode] };
+        return { documentElement: root, querySelector: () => null };
+      }
+    };
+    const labelWithEq = '<svg xmlns="http://www.w3.org/2000/svg" width="200"><text>onClick=submit()</text></svg>';
+    const labelUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(labelWithEq)}`;
+    assert.equal(safeInlineImageSource(labelUrl, { allowSvg: true }), labelUrl, "DOMParser 路径下纯文本含 onClick= 不得被误杀");
+    for (const [bad, msg] of [
+      ['<svg xmlns="http://www.w3.org/2000/svg" onclick="alert(1)"></svg>', "真实 onclick 属性必须拦截"],
+      ['<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/a.svg#g)"/></svg>', "表现属性外部 url(...) 必须拦截"],
+      ['<svg xmlns="http://www.w3.org/2000/svg"><meta xmlns="http://www.w3.org/1999/xhtml"/></svg>', "XHTML 异构命名空间节点必须拦截"],
+    ]) {
+      assert.equal(
+        safeInlineImageSource(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(bad)}`, { allowSvg: true }),
+        null,
+        `DOMParser 路径下：${msg}`
+      );
+    }
+  } finally {
+    globalThis.DOMParser = origDOMParser;
+  }
+
+  // 1.5) closeActiveMediaPreviews 按 [open] 关闭所有在途预览，不被滞留的已关闭旧节点遮蔽
+  const origDocForClose = globalThis.document;
+  try {
+    const closedLegacy = { id: "image-preview-dialog", open: false, closed: 0, close() { this.closed++; } };
+    const activeImage = { id: "image-preview-dialog", open: true, closed: 0, close() { this.open = false; this.closed++; } };
+    const activeVideo = { id: "video-preview-dialog", open: true, closed: 0, close() { this.open = false; this.closed++; } };
+    const pool = [closedLegacy, activeImage, activeVideo];
+    globalThis.document = {
+      querySelectorAll(sel) {
+        assert.match(sel, /#image-preview-dialog\[open\]/, "互斥查询必须带 [open] 过滤");
+        assert.match(sel, /#video-preview-dialog\[open\]/, "互斥查询必须带 [open] 过滤");
+        return pool.filter(d => d.open);
+      }
+    };
+    closeActiveMediaPreviews();
+    assert.equal(closedLegacy.closed, 0, "已关闭旧节点不重复关闭");
+    assert.equal(activeImage.closed, 1, "活跃图片弹窗必须关闭");
+    assert.equal(activeVideo.closed, 1, "活跃视频弹窗必须关闭");
+  } finally {
+    globalThis.document = origDocForClose;
+  }
+
+  // 2) 验证 renderMermaidBlock 包装 .mermaid-diagram-trigger、切换源码、点击触发共享预览与右键复制
+  const makeNode = (tag, className = "") => {
+    const attrs = new Map();
+    const classes = new Set(className ? className.split(/\s+/).filter(Boolean) : []);
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      nodeType: 1,
+      children: [],
+      parentNode: null,
+      hidden: false,
+      textContent: "",
+      _src: "",
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach(c => classes.add(c)); },
+      get src() { return this._src; },
+      set src(v) { this._src = String(v); attrs.set("src", this._src); },
+      get firstElementChild() { return this.children[0] || null; },
+      get isConnected() { return true; },
+      classList: {
+        add: (...xs) => xs.forEach(x => classes.add(x)),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        contains: x => classes.has(x),
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === "src") this._src = String(v); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) || []), fn]); },
+      append(...items) {
+        for (const item of items) { item.parentNode = this; this.children.push(item); }
+      },
+      insertBefore(item, ref) {
+        item.parentNode = this;
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, item);
+        else this.children.push(item);
+      },
+      after(item) {
+        if (!this.parentNode) return;
+        item.parentNode = this.parentNode;
+        const idx = this.parentNode.children.indexOf(this);
+        this.parentNode.children.splice(idx + 1, 0, item);
+      },
+      replaceWith(next) {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        next.parentNode = this.parentNode;
+        if (idx >= 0) this.parentNode.children.splice(idx, 1, next);
+      },
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      decode: async () => {},
+      querySelector(sel) {
+        const match = el => {
+          if (sel === "pre code") return el.tagName === "CODE" && el.parentNode?.tagName === "PRE";
+          if (sel === "pre") return el.tagName === "PRE";
+          if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
+          return false;
+        };
+        const queue = [...this.children];
+        while (queue.length) {
+          const cur = queue.shift();
+          if (match(cur)) return cur;
+          queue.push(...cur.children);
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = el => {
+          for (const child of el.children) {
+            if (sel.startsWith(".") && child.classList.contains(sel.slice(1))) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      contains(target) {
+        if (target === this) return true;
+        return this.children.some(c => c.contains(target));
+      },
+    };
+    return node;
+  };
+
+  // 最小 DOM 环境下执行 renderMermaidBlocks，确认点击 .mermaid-diagram-trigger 时直接把最新图表交给共享 onPreview
+  const origDoc = globalThis.document;
+  const origIO = globalThis.IntersectionObserver;
+  const origWindow = globalThis.window;
+  try {
+    const docBody = makeNode("body");
+    globalThis.document = {
+      documentElement: { dataset: { theme: "light" } },
+      body: docBody,
+      createElement: tag => makeNode(tag),
+    };
+    globalThis.window = { ...origWindow };
+    globalThis.IntersectionObserver = undefined;
+
+    const renderer = createMarkdownRenderer({
+      marked: { parse: s => s, parseInline: s => s },
+      Marked: null,
+      Renderer: class {},
+      createDOMPurify: () => ({ addHook() {}, sanitize: s => s }),
+    });
+
+    const root = makeNode("div", "messages");
+    const block = makeNode("div", "code-block mermaid-block");
+    const header = makeNode("div", "code-header");
+    const langSpan = makeNode("span"); langSpan.textContent = "mermaid";
+    const copyBtn = makeNode("button", "copy-code");
+    header.append(langSpan, copyBtn);
+    const pre = makeNode("pre");
+    const code = makeNode("code"); code.textContent = "flowchart TD\n  A[开始] --> B[结束]";
+    pre.append(code);
+    block.append(header, pre);
+    root.append(block);
+
+    const previews = [];
+    // 先调用一次 renderMermaidBlocks 让节点挂上触发器与回调（无真实 mermaid.esm DOM 渲染时，我们手动模拟就绪态测试交互契约）
+    renderer.renderMermaidBlocks(root, undefined, fn => fn(), (trigger, img) => previews.push({ trigger, img }));
+    const trigger = block.querySelector(".mermaid-diagram-trigger");
+    const initialImg = block.querySelector(".mermaid-diagram");
+    const toggle = block.querySelector(".mermaid-source-toggle");
+    assert.ok(trigger, "Mermaid 图表应由原生 button.mermaid-diagram-trigger 包裹");
+    assert.equal(trigger.getAttribute("aria-haspopup"), "dialog");
+    assert.equal(trigger.getAttribute("aria-label"), "放大查看流程图");
+    assert.equal(trigger.title, "点击放大查看流程图");
+    assert.equal(trigger.hidden, true, "渲染就绪前应隐藏触发按钮");
+    assert.equal(trigger.imageContextMenuBound, true, "正文流程图触发器应绑定右键复制菜单");
+
+    // 就绪前点击不得打开弹窗
+    trigger.onclick({ button: 0, preventDefault() {} });
+    assert.equal(previews.length, 0, "图表未就绪前点击不得触发预览");
+
+    // 模拟解码完成替换为新主题 img
+    const renderedImg = makeNode("img", "mermaid-diagram");
+    renderedImg.alt = "流程图";
+    renderedImg.isDiagram = true;
+    renderedImg.originalImageSource = validUtf8Url;
+    renderedImg.src = validUtf8Url;
+    initialImg.replaceWith(renderedImg);
+    block.classList.add("mermaid-ready");
+    pre.hidden = true;
+    trigger.hidden = false;
+    renderedImg.hidden = false;
+
+    let prevented = false;
+    trigger.onclick({ button: 0, preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(previews.length, 1, "点击就绪流程图必须调用共享预览回调");
+    assert.equal(previews[0].trigger, trigger);
+    assert.equal(previews[0].img, renderedImg, "应传入替换后的最新图表 img 节点");
+
+    // 切到源码视图应同时隐藏触发器与图表，切回图表视图恢复显示
+    toggle.onclick();
+    assert.equal(pre.hidden, false);
+    assert.equal(trigger.hidden, true, "切到源码视图时触发按钮必须同步隐藏");
+    toggle.onclick();
+    assert.equal(pre.hidden, true);
+    assert.equal(trigger.hidden, false, "切回图表视图时触发按钮必须恢复显示");
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.IntersectionObserver = origIO;
+    globalThis.window = origWindow;
+  }
+
+  // 3) 共享媒体预览容器、互斥关闭、异步 onclose 焦点保护、跨侧边 iframe 转发、文件预览与关闭按钮叠放样式契约核对
+  assert.match(attachmentsSrc, /closeActiveMediaPreviews\(\);/, "openVideoPreview 打开前应调用 closeActiveMediaPreviews");
+  assert.match(attachmentsSrc, /&& !hasOpenDialog\)\s*trigger\.focus/, "视频弹窗异步 onclose 在其他弹窗已打开时不得抢回焦点");
+  assert.match(mediaStateSrc, /if \(activePopup\) closePopup\(\);\s*closeActiveMediaPreviews\(\);/,
+    "openImagePreview 打开前应清理弹层并按 [open] 互斥关闭全部在途媒体弹窗");
+  assert.match(mediaStateSrc, /&& !hasOpenDialog\)\s*trigger\.focus/, "图片弹窗异步 onclose 在其他弹窗已打开时不得抢回焦点");
+  assert.match(mediaStateSrc, /isDiagram\s*=\s*image\?\.isDiagram === true \|\| image\?\.classList\?\.contains\?\.\("mermaid-diagram"\) === true/,
+    "openImagePreview 应识别流程图/Mermaid 图表并标记 isDiagram");
+  assert.match(mediaStateSrc, /\.\.\.\(isDiagram \? \{ diagram: true \} : \{\}\)/,
+    "侧边会话 iframe 转发预览时应透传 diagram: true");
+  assert.match(mediaStateSrc, /image-preview-diagram/, "弹窗内图表应附加 .image-preview-diagram 样式类");
+  assert.match(mediaStateSrc, /renderMermaidBlocks\(root,[\s\S]*openImagePreview\);/,
+    "scheduleMermaidBlocks 必须将 openImagePreview 接入 Mermaid 渲染");
+  assert.match(sessionToolsSrc, /isDiagram:\s*resource\.diagram === true/,
+    "主页面接收侧边媒体预览消息时应透传 isDiagram");
+  assert.match(sessionFilesSrc, /disposeDiagramPreview\.openDiagramPreview\s*=/,
+    "文件预览 Markdown 中的图表点击应复用共享预览弹窗并随 releasePreview 生命周期关闭");
+  assert.match(workspacePreviewSrc, /closeActiveMediaPreviews\(\);/,
+    "独立文件预览窗打开图片/流程图时应按 [open] 互斥关闭在途弹窗");
+  assert.match(workspacePreviewSrc, /image-preview-diagram/,
+    "独立文件预览窗应为流程图添加 .image-preview-diagram");
+  assert.match(styleCss, /\.mermaid-diagram-trigger\{[^}]*cursor:zoom-in[^}]*var\(--duration-control-color,var\(--duration-control\)\)/,
+    "流程图触发器应提供 zoom-in 光标与统一主题过渡令牌");
+  assert.match(styleCss, /\.image-preview-panel\{[^}]*padding:8px 12px 10px/,
+    "图片预览容器顶部不再为关闭按钮单独占用 44px 行高");
+  assert.match(styleCss, /\.video-preview-panel\{[^}]*padding:8px 12px 10px/,
+    "视频预览容器顶部不再为关闭按钮单独占用 44px 行高");
+  assert.match(styleCss, /\.image-preview-close\{[^}]*position:absolute;top:12px;right:16px;[^}]*z-index:3\}/,
+    "关闭按钮应以 z-index:3 叠放在预览区域右上角");
+  assert.match(styleCss, /\.image-preview-image\.image-preview-diagram\{[^}]*background:var\(--bg\)/,
+    "深色遮罩弹窗内的流程图应叠加主题背景底色保证浅色模式下黑线可读");
+  assert.match(styleCss, /#image-preview-dialog,#video-preview-dialog\{position:fixed;inset:0\}/,
+    "共享预览弹窗居中定位规则不得破坏");
+});
+
+
+
 

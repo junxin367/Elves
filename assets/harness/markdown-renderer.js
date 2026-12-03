@@ -1,5 +1,6 @@
 import { videoPreviewMarkup } from "./attachments.js";
 import { localFileReference } from "./file-reference.js";
+import { bindImageContextMenu } from "./ui/media-menu.js";
 
 export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPurify }) {
 
@@ -532,7 +533,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     return state;
   }
 
-  function renderMermaidBlocks(node, onRender, withLayout = change => change()) {
+  function renderMermaidBlocks(node, onRender, withLayout = change => change(), onPreview = null) {
     const { pending, observer } = observeDiagramRoot(node);
     // 只清理当前容器中已移除的图表，消息和文件预览的离屏观察互不影响。
     for (const [block] of pending) {
@@ -544,6 +545,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       if (!block.isConnected) continue;
       block.mermaidLayout = withLayout;
       block.mermaidRoot = node;
+      if (typeof onPreview === "function") block.mermaidPreview = onPreview;
       const key = JSON.stringify([diagramTheme(), block.querySelector("pre code")?.textContent || ""]);
       if (block.mermaidKey === key) continue;
       if (observer) {
@@ -561,21 +563,59 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     return false;
   }
 
+  function mermaidDiagramLabel(source) {
+    let text = String(source ?? "").trim();
+    if (text.startsWith("---")) {
+      const end = text.indexOf("\n---", 3);
+      if (end >= 0) text = text.slice(end + 4).trim();
+    }
+    for (const rawLine of text.split(/\r?\n/u)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("%%")) continue;
+      if (/^(?:flowchart|graph)\b/iu.test(line)) return "流程图";
+      break;
+    }
+    return "Mermaid 图表";
+  }
+
   function renderMermaidBlock(block, onRender) {
     const withLayout = change => (block.mermaidLayout || (change => change()))(change);
     const theme = diagramTheme();
     const source = block.querySelector("pre code")?.textContent || "";
+    const label = mermaidDiagramLabel(source);
     const key = JSON.stringify([theme, source]);
     if (block.mermaidKey === key) return;
     block.mermaidKey = key;
     const pre = block.querySelector("pre"), header = block.querySelector(".code-header");
+    let trigger = block.querySelector(".mermaid-diagram-trigger");
     let image = block.querySelector(".mermaid-diagram"), status;
     withLayout(() => {
       if (!image) {
+        // 用户要求会话中的 flowchart 渲染图支持点击放大查看，并与图片、视频查看共用同一个媒体预览容器（#image-preview-dialog）；
+        // 使用原生 button 包裹 img 提供键盘访问、焦点归还与右键复制，主题换图时仅替换内部 img 保持触发器稳定。
+        trigger = document.createElement("button");
+        trigger.type = "button";
+        trigger.className = "mermaid-diagram-trigger";
+        trigger.hidden = true;
+        trigger.setAttribute("aria-haspopup", "dialog");
+        trigger.setAttribute("aria-label", `放大查看${label}`);
+        trigger.title = `点击放大查看${label}`;
+        trigger.onclick = event => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          const current = trigger.querySelector(".mermaid-diagram");
+          if (!block.classList.contains("mermaid-ready") || !current?.getAttribute?.("src")
+              || typeof block.mermaidPreview !== "function") return;
+          event.preventDefault();
+          block.mermaidPreview(trigger, current);
+        };
+        bindImageContextMenu(trigger, () => trigger.querySelector(".mermaid-diagram"));
         image = document.createElement("img");
         image.className = "mermaid-diagram";
-        image.alt = "Mermaid 图表";
+        image.alt = label;
+        image.draggable = false;
+        image.isDiagram = true;
         image.hidden = true;
+        trigger.append(image);
         const toggle = document.createElement("button");
         toggle.className = "mermaid-source-toggle";
         toggle.type = "button";
@@ -585,12 +625,18 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         toggle.onclick = () => withLayout(() => {
           const showSource = pre.hidden;
           pre.hidden = !showSource;
-          block.querySelector(".mermaid-diagram").hidden = showSource;
+          const diagramTrigger = block.querySelector(".mermaid-diagram-trigger");
+          if (diagramTrigger) diagramTrigger.hidden = showSource;
+          const diagramImage = block.querySelector(".mermaid-diagram");
+          if (diagramImage) diagramImage.hidden = showSource;
           toggle.textContent = showSource ? "图表" : "源码";
           toggle.setAttribute("aria-label", showSource ? "查看 Mermaid 图表" : "查看 Mermaid 源码");
         });
         header.insertBefore(toggle, header.querySelector(".copy-code"));
-        block.insertBefore(image, pre);
+        block.insertBefore(trigger, pre);
+      } else if (trigger) {
+        trigger.setAttribute("aria-label", `放大查看${label}`);
+        trigger.title = `点击放大查看${label}`;
       }
       status = block.querySelector(".mermaid-status");
       if (!status) {
@@ -614,9 +660,12 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       if (!currentDiagramBlock(block, key)) return;
       const next = document.createElement("img");
       next.className = image.className;
-      next.alt = image.alt;
+      next.alt = label;
+      next.draggable = false;
+      next.isDiagram = true;
       next.width = Math.ceil(result.width);
       next.height = Math.ceil(result.height);
+      next.originalImageSource = result.src;
       next.src = result.src;
       await next.decode();
       if (!currentDiagramBlock(block, key)) return;
@@ -626,7 +675,9 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         const toggle = block.querySelector(".mermaid-source-toggle");
         toggle.hidden = false;
         pre.hidden = toggle.textContent !== "图表";
-        image.hidden = !pre.hidden;
+        const diagramHidden = !pre.hidden;
+        if (trigger) trigger.hidden = diagramHidden;
+        image.hidden = diagramHidden;
         block.classList.add("mermaid-ready");
         block.classList.remove("mermaid-loading");
         status.remove();
@@ -639,6 +690,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         status.textContent = "图表暂时无法渲染，可查看或复制源码";
         if (!block.classList.contains("mermaid-ready")) {
           pre.hidden = false;
+          if (trigger) trigger.hidden = true;
           image.hidden = true;
           block.querySelector(".mermaid-source-toggle").hidden = true;
         }

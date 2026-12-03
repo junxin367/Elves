@@ -1,5 +1,5 @@
 import { activateRemoteChannels, clearRemoteChannels, requestRemote } from "./channels.js";
-import { safeInlineImageSource, fitMediaPreview, bindMediaPreviewDismiss, mediaPreviewContainsPoint, openVideoPreview } from "./attachments.js";
+import { safeInlineImageSource, closeActiveMediaPreviews, fitMediaPreview, bindMediaPreviewDismiss, mediaPreviewContainsPoint, openVideoPreview } from "./attachments.js";
 import { desktopWindowBridge } from "./platform.js";
 import { mountWorkspacePreview } from "./session-tools.js";
 import { createButton } from "./ui/button.js";
@@ -84,7 +84,9 @@ function previewImage(link, image) {
   const workspaceSource = /^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(raw);
   const source = workspaceSource ? raw : safeInlineImageSource(raw, { allowSvg: true });
   if (!source) return;
-  document.querySelector("#image-preview-dialog")?.close();
+  const isDiagram = image?.isDiagram === true || image?.classList?.contains?.("mermaid-diagram") === true;
+  if (activePopup) closePopup();
+  closeActiveMediaPreviews();
   const dialog = document.createElement("dialog"); dialog.className = "image-preview-dialog";
   dialog.id = "image-preview-dialog";
   dialog.setAttribute("aria-label", image?.alt || "图片预览");
@@ -96,7 +98,11 @@ function previewImage(link, image) {
   viewport.tabIndex = 0; viewport.setAttribute("role", "group");
   viewport.setAttribute("aria-label", "图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示");
   viewport.title = "双指或滚轮缩放，拖动查看；双击缩放或恢复完整显示";
-  const picture = document.createElement("img"); picture.className = "image-preview-image"; picture.alt = image?.alt || "图片预览";
+  const picture = document.createElement("img"); picture.className = isDiagram ? "image-preview-image image-preview-diagram" : "image-preview-image"; picture.alt = image?.alt || "图片预览";
+  if (isDiagram) {
+    const surfaceBg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+    if (surfaceBg) picture.style.backgroundColor = surfaceBg;
+  }
   picture.draggable = false; picture.decoding = "async";
   picture.originalImageSource = source;
   const caption = document.createElement("figcaption"); caption.className = "image-preview-caption";
@@ -139,7 +145,8 @@ function previewImage(link, image) {
   dialog.onclose = () => {
     if (activePopup && (activePopup.trigger === picture || dialog.contains(activePopup.node))) closePopup();
     disposeDismiss(); layout.dispose(); disposeZoom?.(); dialog.remove();
-    if (link?.isConnected && document.activeElement === document.body) link.focus({ preventScroll: true });
+    if (link?.isConnected && (!document.activeElement || document.activeElement === document.body) && !document.querySelector("dialog[open]"))
+      link.focus({ preventScroll: true });
   };
   picture.src = source; dialog.showModal(); layout.resize(); close.focus({ preventScroll: true });
   void present();

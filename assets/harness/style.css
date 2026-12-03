@@ -400,7 +400,7 @@ button,select{cursor:pointer}
 button{appearance:none;-webkit-appearance:none;border:1px solid var(--line);border-radius:8px;background:transparent;padding:8px 12px;touch-action:manipulation}
 /* 图标按钮保持透明，触屏不继承鼠标悬停底色。 */
 @media(hover:hover) and (pointer:fine){
-  :where(button:not(:disabled):not(.icon-button,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.queued-drag-handle,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove,.appearance-theme-button,.workspace-reader-tab-select,.workspace-reader-tab-close)):hover{background:var(--hover)}
+  :where(button:not(:disabled):not(.icon-button,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.queued-drag-handle,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove,.appearance-theme-button,.workspace-reader-tab-select,.workspace-reader-tab-close,.mermaid-diagram-trigger)):hover{background:var(--hover)}
 }
 button:disabled{opacity:.45;cursor:not-allowed}
 /* 用户要求服务模式中的侧边会话和子智能体只置灰，不增加提示。 */
@@ -1849,8 +1849,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .message-file-attachment>.ui-icon{width:16px;height:16px;flex:0 0 16px;color:var(--muted)}
 .message-file-attachment-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* 用户确认 PC/手机资源预览框内外共用一层 #000b 遮罩，不铺灰底、不重复叠加。
- * 图片和视频均保留最大宽度 90vw、最大高度 --popup-max-height（80dvh），不能因透明效果或图片放大取消上限。
- * fitMediaPreview 须扣除关闭区、说明和内边距；手机断点调整内边距与安全边距，仍共用上述视口比例。 */
+ * 图片、流程图和视频均保留最大宽度 90vw、最大高度 --popup-max-height（80dvh），不能因透明效果或图片放大取消上限。
+ * 用户要求关闭按钮不再在顶部单独占一行（原 padding-top:44px），改为叠加在预览区域右上角以释放更多显示高度；
+ * fitMediaPreview 自动读取 panel 上下内边距并跳过绝对定位的关闭按钮，手机断点同步收紧安全内边距。 */
 .image-preview-dialog{--preview-margin:16px;--preview-min-width:120px;width:90vw;max-width:90vw;max-height:var(--popup-max-height);height:fit-content;margin:auto;padding:0;border:0;border-radius:12px;background:transparent;color:#ededed;overflow:hidden}
 .image-preview-dialog::backdrop{background:#000b}
 #image-preview-dialog::backdrop,.image-preview-dialog.image-preview-presented{animation:image-preview-appear 160ms ease-out both}
@@ -1863,8 +1864,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .media-preview-loading-label>.spinner{width:18px;height:18px;border-color:#fff5;border-top-color:#fff;border-right-color:#fff}
 .media-preview-loading-cancel{pointer-events:auto;border-color:#fff6;color:#fff}
 .media-preview-loading-cancel:hover{background:#fff2}
-.image-preview-panel{position:relative;display:flex;flex-direction:column;align-items:center;min-width:0;max-height:var(--popup-max-height);margin:0;padding:44px 16px 14px;overflow:auto}
-.image-preview-image{display:block;max-width:100%;max-height:calc(100dvh - 116px);width:auto;height:auto;object-fit:contain}
+.image-preview-panel{position:relative;display:flex;flex-direction:column;align-items:center;min-width:0;max-height:var(--popup-max-height);margin:0;padding:8px 12px 10px;overflow:auto}
+.image-preview-image{display:block;max-width:100%;max-height:calc(100dvh - 80px);width:auto;height:auto;object-fit:contain}
 .image-preview-panel>.image-preview-image{max-height:none}
 .image-preview-viewport{position:relative;display:grid;place-items:center;flex-shrink:0;min-height:0;width:100%;height:160px;overflow:hidden;touch-action:none;user-select:none;cursor:zoom-in}
 .image-preview-viewport.image-preview-zoomed{cursor:grab}
@@ -1872,8 +1873,13 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .image-preview-viewport:focus-visible{outline:2px solid #7b9eff;outline-offset:-2px}
 .image-preview-viewport .image-preview-image{position:absolute;top:50%;left:50%;max-width:none;max-height:none;transform-origin:center;visibility:hidden;-webkit-user-drag:none}
 .image-preview-viewport .image-preview-image.image-preview-ready{visibility:visible}
-.image-preview-close{position:absolute;top:8px;right:8px;display:grid;place-items:center;width:var(--control-icon-size);height:var(--control-icon-size);padding:0;border-radius:50%;background:#0004;border-color:#fff3;color:inherit;line-height:1;z-index:1}
-.image-preview-close:hover{background:#fff2}
+/* 流程图 / Mermaid SVG 在浅色主题下默认透明底配深色线条，在 #000b 深色遮罩弹窗中叠加当前主题背景色保证线条与文字可读；
+ * 不添加内边距以免改变 naturalWidth/offsetWidth 比例，保持 enableImagePreviewZoom 与 mediaPreviewContainsPoint 精确命中。 */
+.image-preview-image.image-preview-diagram{background:var(--bg);border-radius:10px;box-shadow:0 8px 30px #0006}
+/* 关闭按钮直接叠加在预览区域右上角，z-index:3 高于放大图片与视频加载/错误浮层（z-index:2），深色毛玻璃底保证浅色图/白底流程图上清晰可辨。 */
+.image-preview-close{position:absolute;top:12px;right:16px;display:grid;place-items:center;width:var(--control-icon-size);height:var(--control-icon-size);padding:0;border:1px solid rgba(255,255,255,.28);border-radius:50%;background:rgba(0,0,0,.58);color:#fff;box-shadow:0 2px 10px rgba(0,0,0,.32);backdrop-filter:blur(6px);line-height:1;z-index:3}
+.image-preview-close:hover{background:rgba(0,0,0,.78);border-color:rgba(255,255,255,.45)}
+.image-preview-close:focus-visible{outline:1px solid #fff;outline-offset:-1px}
 /* 透明预览始终叠在深色遮罩上，说明与关闭按钮使用浅色，浅色外观下同样保持可读。 */
 .image-preview-caption{max-width:100%;margin:10px 0 0;color:#ddd;text-shadow:0 1px 4px #000;font-size:.78571rem;overflow-wrap:anywhere;text-align:center}
 /* 图片和视频预览按整个页面居中；固定视口的 inset:0 配合上方 margin:auto，
@@ -1886,7 +1892,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .message-video-badge{position:absolute;display:grid;place-items:center;width:30px;height:30px;border-radius:50%;background:#0009;color:#fff;font-size:15px;pointer-events:none}
 .message-video-name{display:block;max-width:100%;padding:6px 8px;font-size:.78571rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .video-preview-dialog{--preview-min-width:280px}
-.video-preview-panel{position:relative;display:flex;flex-direction:column;align-items:center;padding:44px 16px 12px;min-width:0;max-height:var(--popup-max-height);overflow:auto}
+.video-preview-panel{position:relative;display:flex;flex-direction:column;align-items:center;padding:8px 12px 10px;min-width:0;max-height:var(--popup-max-height);overflow:auto}
 /* 用户确认留白只透出图片预览的同一遮罩，不再铺独立底板。控件由 fitMediaPreview 随画面同宽；
  * 窄画面可换行，进度条预留 48px 供拖动，画面更窄时不超过画面的实际宽度。
  * 弹窗播放的加载、缓冲与失败提示复用文件视频方案 A 的画面内毛玻璃浮层（.file-video-loading / .file-video-error），不再在控制栏下方占位挤压。 */
@@ -1898,7 +1904,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .video-preview-play>.ui-icon{width:24px;max-width:100%;height:24px}
 .video-preview-progress{flex:1 1 0;min-width:min(48px,100%);width:0;margin:0;padding:0;border:0;border-radius:0;background:transparent;accent-color:var(--accent-solid)}
 .video-preview-time{flex:0 0 auto;max-width:100%;margin-left:auto;font-size:.78571rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;text-align:right;color:inherit}
-@media(max-width:760px){.message-video-preview{width:140px}.video-preview-panel{padding:40px 8px 8px}.video-preview-controls{column-gap:8px}}
+@media(max-width:760px){.message-video-preview{width:140px}.video-preview-panel{padding:6px 8px 8px}.video-preview-controls{column-gap:8px}}
 .image-view-item,.image-view-item[open]{border-color:transparent;background:transparent}
 .image-view-summary{width:fit-content;max-width:100%;min-width:0}
 .image-view-summary::-webkit-details-marker{display:none}
@@ -1915,7 +1921,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .image-view-placeholder,.image-view-entry .attachment-placeholder{display:grid;width:var(--thumbnail-size);height:var(--thumbnail-size);margin:0;padding:6px;place-items:center;border:1px dashed var(--line);border-radius:8px;color:var(--muted);font-size:.71429rem;line-height:1.35;text-align:center}
 @media(max-width:760px){.user-attachments,.image-view-body{--thumbnail-size:50px}}
 @media(prefers-reduced-motion:reduce){.image-view-summary>.ui-icon{transition:none}}
-@media(max-width:760px){.image-preview-dialog{--preview-margin:8px}.image-preview-panel{max-height:var(--popup-max-height);padding:44px 8px 10px}.image-preview-image{max-height:calc(100dvh - 104px)}.image-preview-viewport .image-preview-image{max-height:none}}
+@media(max-width:760px){.image-preview-dialog{--preview-margin:8px}.image-preview-panel{max-height:var(--popup-max-height);padding:6px 8px 8px}.image-preview-close{top:10px;right:12px}.image-preview-image{max-height:calc(100dvh - 68px)}.image-preview-viewport .image-preview-image{max-height:none}}
 .agent-message{line-height:1.625}
 .markdown h1,.markdown h2,.markdown h3,.markdown h4,.markdown h5,.markdown h6{font-weight:600}
 .markdown h1{font-size:1.5em;line-height:1.33333;margin:1em 0 .5em}
@@ -1933,7 +1939,15 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .mermaid-block .code-header>:first-child{margin-right:auto}
 .mermaid-source-toggle{border:0;padding:2px 5px;font-size:inherit}
 .mermaid-status{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:inherit;color:var(--muted)}
+/* 用户要求会话内容中的 flowchart 渲染图片支持点击放大查看，并与图片、视频共用同一个媒体预览容器（#image-preview-dialog）；
+ * 触发按钮默认透明无边框融入正文，悬停提供轻量底色与 zoom-in 光标反馈，键盘聚焦采用 1px 内描边且不引起布局跳动。 */
+.mermaid-diagram-trigger{display:block;width:fit-content;max-width:100%;margin:16px auto;padding:4px;border:0;border-radius:10px;background:transparent;cursor:zoom-in;line-height:0;transition:background-color var(--duration-control-color,var(--duration-control))}
+.mermaid-diagram-trigger[hidden]{display:none}
+@media(hover:hover) and (pointer:fine){.mermaid-diagram-trigger:hover:not(:disabled){background:var(--hover)}}
+@media(prefers-reduced-motion:reduce){.mermaid-diagram-trigger{transition:none}}
+.mermaid-diagram-trigger:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .mermaid-diagram{display:block;width:auto;height:auto;max-width:100%;margin:16px auto}
+.mermaid-diagram-trigger>.mermaid-diagram{margin:0}
 .mermaid-ready{border-color:transparent;background:transparent}
 .mermaid-ready .code-header{border:0;padding-inline:0}
 .mermaid-ready .code-header>:first-child{visibility:hidden}
