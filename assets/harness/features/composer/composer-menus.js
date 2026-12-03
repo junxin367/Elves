@@ -11,7 +11,7 @@ import { updateComposer } from "../../core/actions.js";
 import { creating } from "../../core/state.js";
 import { rememberDraft, scheduledMessageDrafts, draftKey } from "./drafts.js";
 import { fitClaudeUsageTip } from "./claude-usage.js";
-import { closeContextUsageTip, fitContextUsageTip } from "./metrics.js";
+import { closeContextUsageTip, fitComposerMetrics, fitContextUsageTip } from "./metrics.js";
 import { currentEffort, currentModel, currentModelId } from "./model-choice.js";
 import { rememberNewChatSettings } from "./new-chat-settings.js";
 import {
@@ -183,6 +183,7 @@ export function refitComposerMenus() {
   fitPopup();
   fitContextUsageTip();
   fitClaudeUsageTip();
+  fitComposerMetrics();
   fitApprovalArea();
   fitGoalEditor();
   for (const id of ["model-settings", "skill-menu"]) {

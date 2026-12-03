@@ -212,15 +212,26 @@ export function resetComposerMetrics() {
     node.hidden = true;
     // 切换/重开后旧数字状态已释放，即使缓存文本相同也须重新绑定，后续实测更新才能继续滚动。
     delete node.dataset.metrics;
+    delete node.dataset.overflow;
     composerTooltips?.clearContent?.(node);
   }
 }
 export function fitComposerMetrics() {
   const node = $("#session-metrics");
-  if (!node || node.hidden) return;
+  if (!node || node.hidden) {
+    if (node?.dataset) delete node.dataset.overflow;
+    return;
+  }
   const quota = $("#claude-usage");
-  // 用户要求手机共用已有底行：额度保持原右侧位置；只限制新增统计的可用宽度，避免数字变长后盖住额度。
-  node.style.setProperty("--composer-quota-width", `${quota && !quota.hidden ? quota.getBoundingClientRect().width + 8 : 0}px`);
+  // 用户审定手机底栏方案 1：仅保留 2px 盒子缝（配左侧 0 右内边距与右侧 2px 左内边距，文字间最小 4px），
+  // 相比原 8px 避让空隙多释放 8px 给左侧 Token 统计；仅在单行真实溢出时开启 10px 透明渐隐，不遮挡背景图。
+  node.style.setProperty("--composer-quota-width", `${quota && !quota.hidden ? quota.getBoundingClientRect().width + 2 : 0}px`);
+  const wraps = Boolean(node.closest?.(".conversation-pane--side,.related-session-view"));
+  const scrollWidth = Number(node.scrollWidth), clientWidth = Number(node.clientWidth);
+  const overflow = !wraps && Number.isFinite(scrollWidth) && Number.isFinite(clientWidth)
+    && clientWidth > 0 && scrollWidth > clientWidth + 0.5;
+  if (overflow) node.dataset.overflow = "true";
+  else delete node.dataset.overflow;
 }
 export function composerMetricsLatestTurn(state) {
   if (state.turnsReference !== turns || state.turnsSize !== turns.size || state.messageVersion !== messageVersion) {
@@ -376,7 +387,7 @@ export function renderComposerMetrics() {
   if (!node) return;
   const value = state?.value;
   node.hidden = !value;
-  if (!value) { composerTooltips?.clearContent?.(node); return; }
+  if (!value) { delete node.dataset.overflow; composerTooltips?.clearContent?.(node); return; }
   const latest = composerMetricsLatestTurn(state);
   // 用户要求新轮次等待统计时保留上一轮完整显示；快照仍保留原 turnId，不能伪造为新轮次实测。
   const sameTurn = !latest || !value.turnId || latest.id === value.turnId;
@@ -390,7 +401,7 @@ export function renderComposerMetrics() {
   const cache = composerMetricsNumber(value.totalTokens) ? composerMetricsCacheCountdown(value) : null;
   if (cache) labels.push(cache.label);
   node.hidden = !labels.length;
-  if (node.hidden) { composerTooltips?.clearContent?.(node); return; }
+  if (node.hidden) { delete node.dataset.overflow; composerTooltips?.clearContent?.(node); return; }
   const signature = JSON.stringify([labels, cache ? value.cacheExpirySource : null]);
   if (node.dataset.metrics !== signature) {
     node.dataset.metrics = signature;

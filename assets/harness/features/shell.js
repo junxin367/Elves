@@ -39,7 +39,7 @@ import { creationInstanceId, creationProject } from "./composer/creation-state.j
 import { clearPrivateInputs } from "./composer/draft-restore.js";
 import { rememberDraft } from "./composer/drafts.js";
 import {
-  closeContextUsageTip, fitContextUsageTip, mountContextUsage, resetComposerMetrics
+  closeContextUsageTip, fitComposerMetrics, fitContextUsageTip, mountContextUsage, resetComposerMetrics
 } from "./composer/metrics.js";
 import { modelContextKey } from "./composer/model-catalog.js";
 import { toggleRemoteFast } from "./composer/models.js";
@@ -295,6 +295,7 @@ export function shell() {
     fitApprovalArea();
     fitContextUsageTip();
     fitClaudeUsageTip();
+    fitComposerMetrics();
     updateScrollControl();
     scheduleHistoryLoad();
   }));

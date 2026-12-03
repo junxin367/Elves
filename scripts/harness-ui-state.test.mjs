@@ -22799,12 +22799,31 @@ test("会话底栏统计重复输入不增加读取，后台优先级且与发�
   assert.equal(h.requests[0].options.resourcePriority, "background");
   h.complete(); await h.flush();
   assert.equal(h.requests.length, 1);
-  assert.equal(h.properties.get("--composer-quota-width"), "126px");
+  assert.equal(h.properties.get("--composer-quota-width"), "120px");
+  assert.equal(h.node.dataset.overflow, undefined, "未溢出时不得开启尾部渐隐");
+  h.node.clientWidth = 180; h.node.scrollWidth = 210;
+  c.fitComposerMetrics();
+  assert.equal(h.node.dataset.overflow, "true", "单行真实溢出时应标记 data-overflow 开启透明渐隐");
+  h.node.closest = selector => selector.includes("conversation-pane--side") ? {} : null;
+  c.fitComposerMetrics();
+  assert.equal(h.node.dataset.overflow, undefined, "侧边折行会话不应对 Token 统计追加单行渐隐");
+  h.node.closest = () => null;
+  h.node.scrollWidth = 180;
+  c.fitComposerMetrics();
+  assert.equal(h.node.dataset.overflow, undefined, "视口拉宽恢复完整显示后应清除渐隐标记");
+  h.node.scrollWidth = 210;
+  c.fitComposerMetrics();
+  assert.equal(h.node.dataset.overflow, "true");
   h.quota.hidden = true; c.fitComposerMetrics();
   assert.equal(h.properties.get("--composer-quota-width"), "0px");
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(styleCss, /\.composer-anchor>\.composer-metrics\{[^}]*padding:0 0 0 2px/, "方案 1 仅保留左侧 2px 内边距以多释放右侧空间");
+  assert.match(styleCss, /\.composer-anchor>\.composer-metrics\[data-overflow=true\]\{[^}]*mask-image:linear-gradient\(to right,#000 calc\(100% - 10px\),transparent\)/, "仅溢出时启用 10px 透明 mask-image 渐隐以兼容背景图");
   assert.equal(h.timers.size, 1);
   h.advance(2001); c.syncComposerMetrics();
   assert.equal(h.requests.length, 2);
+  c.resetComposerMetrics();
+  assert.equal(h.node.dataset.overflow, undefined, "重置底栏统计时必须清除残留的渐隐标记");
 });
 
 test("会话底栏统计切换实例和授权后中止旧请求，迟到结果不能覆盖新会话", async () => {

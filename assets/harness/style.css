@@ -909,9 +909,11 @@ html{scrollbar-color:var(--muted) transparent}
 .composer-anchor>.claude-usage{position:absolute;top:100%;right:12px;display:flex;align-items:center;justify-content:flex-end;gap:5px;max-width:calc(100% - 24px);height:20px;min-height:0;margin:0;padding:0 2px;border:0;border-radius:0;background:transparent;color:var(--text);font:inherit;font-size:calc(var(--font-size)*.785714);font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap;cursor:pointer}
 .composer-anchor>.claude-usage:is(:hover,:active,[aria-expanded=true]){background:transparent}
 /* 用户确认“48tk/s 本轮 20步 1m 总 5m”放在输入框外侧左下方，与右侧额度共用既有 20px 空位。
- * 12px 内侧对齐、.785714 × 默认 14px = 11px 字号与额度一致；只让统计避开额度宽度及 8px 空隙，不增高输入框或移动工具栏。
+ * 12px 内侧对齐、.785714 × 默认 14px = 11px 字号与额度一致；方案 1 仅保留左侧 2px 内边距（右侧收至 0）并配 2px 防撞缝（文字间最小 4px），
+ * 极端超长溢出时仅对单行统计追加 10px 透明 mask-image 柔和渐隐，不叠加纯色遮底、完整兼容自定义背景图片。
  * 用户要求 Token 统计弹窗改为点击出现、去除 hover 出现逻辑，入口按 DESIGN.md 第 43 条使用 pointer 光标。 */
-.composer-anchor>.composer-metrics{position:absolute;top:100%;left:12px;display:inline-flex;align-items:center;gap:10px;max-width:calc(100% - 24px - var(--composer-quota-width,0px));height:20px;margin:0;padding:0 2px;color:var(--text);font-size:calc(var(--font-size)*.785714);font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap;overflow:hidden;cursor:pointer}
+.composer-anchor>.composer-metrics{position:absolute;top:100%;left:12px;display:inline-flex;align-items:center;gap:10px;max-width:calc(100% - 24px - var(--composer-quota-width,0px));height:20px;margin:0;padding:0 0 0 2px;color:var(--text);font-size:calc(var(--font-size)*.785714);font-variant-numeric:tabular-nums;line-height:20px;white-space:nowrap;overflow:hidden;cursor:pointer}
+.composer-anchor>.composer-metrics[data-overflow=true]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 10px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 10px),transparent)}
 .composer-metric-group{display:inline-flex;align-items:center;flex:0 0 auto;white-space:pre}
 /* 用户要求底栏数值增大向上滚、减小向下滚；只动画数字，不改变已有 20px 底行、字号和左右位置。 */
 .composer-metric-number{position:relative;display:inline-flex;line-height:1em;font-variant-numeric:tabular-nums}
