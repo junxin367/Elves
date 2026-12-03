@@ -2047,6 +2047,73 @@ while ($true) {
         service.release().await;
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "需要通过环境变量指定已登录官方 agy CLI 的 WSL 发行版（ELVES_LIVE_AGY_WSL_DISTRO / USER / EXE）进行真实双通道联调验收"]
+    async fn live_real_wsl_agy_dual_channel_quota_email_and_tier() {
+        let distribution = std::env::var("ELVES_LIVE_AGY_WSL_DISTRO")
+            .expect("请设置 ELVES_LIVE_AGY_WSL_DISTRO");
+        let user = std::env::var("ELVES_LIVE_AGY_WSL_USER")
+            .expect("请设置 ELVES_LIVE_AGY_WSL_USER");
+        let executable = std::env::var("ELVES_LIVE_AGY_WSL_EXE")
+            .expect("请设置 ELVES_LIVE_AGY_WSL_EXE");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = EnvConfig {
+            distribution,
+            user,
+            executable,
+        };
+        let live_scope = format!("agy:{}:pending:live-wsl-stuck-scope", cfg.instance_id());
+        crate::account_profile::upsert_active_account(
+            dir.path(),
+            crate::account_profile::AccountProfileRecord {
+                profile_id: crate::account_profile::account_profile_id(
+                    &cfg.instance_id(),
+                    &live_scope,
+                ),
+                backend: "antigravity".to_owned(),
+                instance_id: cfg.instance_id(),
+                account_scope: live_scope,
+                email: None,
+                plan: Some("Ultra".to_owned()),
+                subscription_type: Some("Google AI Ultra".to_owned()),
+                status: "active".to_owned(),
+                observed_at: 1796004074272u64,
+                rpc_verified_at: 1796004074272u64,
+                last_used_at: 1796004074272u64,
+                metadata: json!({
+                    "config": cfg,
+                    "desktop": null,
+                    "scope": "live-wsl-stuck-scope",
+                    "nativeAt": 0,
+                    "tier": "Google AI Ultra",
+                    "tierAt": 1796004074272u64,
+                    "changedAt": 0
+                }),
+            },
+        )
+        .unwrap();
+        let service = Antigravity::new(dir.path()).unwrap();
+        let res = service
+            .subscription_usage(cfg.clone(), true, false, false)
+            .await
+            .unwrap();
+        let email = res["profile"]["accountEmail"].as_str().unwrap_or("");
+        let tier = res["profile"]["subscriptionType"].as_str().unwrap_or("");
+        assert!(email.contains('@'), "WSL 真实 TUI 应跳过未信任主目录弹窗并返回有效邮箱: {res}");
+        assert!(!tier.is_empty(), "WSL 真实双通道应保留有效订阅等级: {res}");
+        assert_eq!(res["usage"]["accountEmail"].as_str(), Some(email));
+        assert_eq!(res["usage"]["subscriptionType"].as_str(), Some(tier));
+        assert!(
+            res["usage"]["groups"].as_array().is_some_and(|g| !g.is_empty()),
+            "WSL 真实 TUI 应返回非空额度分组: {res}"
+        );
+        let (cached_email, cached_plan) = service.cached_account_profile(&cfg).await;
+        assert_eq!(cached_email.as_deref(), Some(email));
+        assert!(cached_plan.as_deref().is_some_and(|p| !p.is_empty()));
+        service.release().await;
+    }
+
     #[test]
     fn isolated_cli_commands_preserve_program_and_wsl_login_environment() {
         let executable = std::env::current_exe().unwrap();

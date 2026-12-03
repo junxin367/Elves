@@ -6,13 +6,14 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const TRUST_PROMPT_GRACE: Duration = Duration::from_secs(2);
 // 用户要求自动查询且复用 TUI：前台每 60 秒读取，连续 3 分钟无读取则释放该实例的终端和进程。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_OUTPUT: usize = 256 * 1024;
@@ -274,6 +275,129 @@ mod tests {
         ));
         assert!(!contains_panel_title(b"\x1b[31mOther Panel\x1b[0m"));
         assert!(!contains_panel_title(b"Models Quota"));
+    }
+
+    #[test]
+    fn workspace_trust_prompt_detector_handles_plain_and_ansi_split_output() {
+        assert!(contains_workspace_trust_prompt(
+            b"Do you trust the contents of this project?\n> Yes, I trust this folder"
+        ));
+        assert!(contains_workspace_trust_prompt(
+            b"\x1b[1mDo\x1b[1Cyou\x1b[1Ctrust\x1b[0m the contents of this project?"
+        ));
+        assert!(contains_workspace_trust_prompt(
+            b"\x1b[36m>\x1b[0m Yes,\x1b[1CI\x1b[1Ctrust this folder"
+        ));
+        assert!(!contains_workspace_trust_prompt(
+            b"Models & Quota\nGemini Models 80%"
+        ));
+    }
+
+    #[test]
+    fn quota_command_uses_isolated_trusted_temp_workspace_for_local_and_wsl() {
+        let dir = tempfile::Builder::new()
+            .prefix("elves-agy-quota-")
+            .tempdir()
+            .unwrap();
+        let fake_exe = dir.path().join("fake-agy.exe");
+        std::fs::write(&fake_exe, b"").unwrap();
+        let local_cfg = EnvConfig {
+            executable: fake_exe.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let local_cmd = command(&local_cfg, dir.path()).unwrap();
+        let expected_ws = normalize_trusted_workspace_path(
+            &std::fs::canonicalize(dir.path().join("workspace")).unwrap(),
+        );
+        assert!(dir.path().join("workspace").is_dir());
+        assert_eq!(local_cmd.get_cwd().map(Path::new), Some(expected_ws.as_path()));
+        let argv: Vec<String> = local_cmd
+            .get_argv()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let settings_idx = argv.iter().position(|a| a == "--settings").unwrap();
+        let parsed: Value = serde_json::from_str(&argv[settings_idx + 1]).unwrap();
+        assert_eq!(parsed["statusLine"]["enabled"], true);
+        assert_eq!(parsed["editorMode"], "default");
+        assert_eq!(parsed["showFeedbackSurvey"], false);
+        assert_eq!(
+            parsed["trustedWorkspaces"],
+            json!([expected_ws.to_string_lossy()])
+        );
+
+        #[cfg(windows)]
+        {
+            let wsl_cfg = EnvConfig {
+                distribution: "Ubuntu".into(),
+                user: "dev".into(),
+                executable: "/usr/local/bin/agy".into(),
+            };
+            let wsl_cmd = command(&wsl_cfg, dir.path()).unwrap();
+            let wsl_argv: Vec<String> = wsl_cmd
+                .get_argv()
+                .iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+            let linux_dir = wsl_temp_directory(dir.path()).unwrap();
+            let linux_ws = format!("{linux_dir}/workspace");
+            assert!(
+                wsl_argv
+                    .windows(2)
+                    .any(|pair| pair[0] == "--cd" && pair[1] == "~"),
+                "WSL 启动须保持 --cd ~ 继承登录环境，再在脚本内切入空白工作区: {wsl_argv:?}"
+            );
+            assert!(
+                wsl_argv
+                    .iter()
+                    .any(|arg| arg.contains(r#"mkdir -- "$1/workspace""#)
+                        && arg.contains(r#"cd -- "$1/workspace""#)),
+                "WSL 启动脚本须创建并切入隔离空白 workspace 子目录: {wsl_argv:?}"
+            );
+            let wsl_settings_idx = wsl_argv.iter().position(|a| a == "--settings").unwrap();
+            let wsl_parsed: Value = serde_json::from_str(&wsl_argv[wsl_settings_idx + 1]).unwrap();
+            assert_eq!(wsl_parsed["trustedWorkspaces"], json!([linux_ws]));
+            assert_eq!(wsl_parsed["editorMode"], "default");
+            assert_eq!(wsl_parsed["showFeedbackSurvey"], false);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_trusted_workspace_path_strips_windows_verbatim_prefix() {
+        assert_eq!(
+            normalize_trusted_workspace_path(Path::new(r"\\?\C:\Users\dev\Temp\ws")),
+            PathBuf::from(r"C:\Users\dev\Temp\ws")
+        );
+        assert_eq!(
+            normalize_trusted_workspace_path(Path::new(r"\\?\UNC\server\share\ws")),
+            PathBuf::from(r"\\server\share\ws")
+        );
+        assert_eq!(
+            normalize_trusted_workspace_path(Path::new(r"\\?\unc\server\share\ws")),
+            PathBuf::from(r"\\server\share\ws")
+        );
+        assert_eq!(
+            normalize_trusted_workspace_path(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\ws"
+            )),
+            PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\ws")
+        );
+        assert_eq!(
+            normalize_trusted_workspace_path(Path::new(r"C:\Users\dev\Temp\ws")),
+            PathBuf::from(r"C:\Users\dev\Temp\ws")
+        );
+    }
+
+    #[test]
+    fn prepare_local_workspace_rejects_preexisting_directory() {
+        let dir = tempfile::Builder::new()
+            .prefix("elves-agy-quota-")
+            .tempdir()
+            .unwrap();
+        let first = prepare_local_workspace(dir.path()).unwrap();
+        assert!(first.is_dir());
+        assert!(prepare_local_workspace(dir.path()).is_err());
     }
 
     #[test]
@@ -571,7 +695,7 @@ if([IO.File]::Exists($path)){[IO.File]::Replace($tmp,$path,[NullString]::Value)}
 "#;
 const UNIX_SINK: &str = r#"umask 077; p="${ELVES_AGY_QUOTA_STATUS}.$$"; cat > "$p" && mv -f "$p" "$ELVES_AGY_QUOTA_STATUS"; printf elves-quota"#;
 
-fn settings(windows: bool) -> String {
+fn settings(windows: bool, trusted_workspace: &str) -> String {
     let command = if windows {
         let bytes: Vec<_> = WINDOWS_SINK
             .encode_utf16()
@@ -584,7 +708,47 @@ fn settings(windows: bool) -> String {
     } else {
         UNIX_SINK.to_owned()
     };
-    json!({"statusLine":{"type":"command","enabled":true,"command":command}}).to_string()
+    json!({
+        "statusLine": {"type": "command", "enabled": true, "command": command},
+        // 仅对本次监控自建的空白临时工作区声明会话级信任（不写入用户 settings.json，也不信任用户主目录/项目），
+        // 避免主目录未在 trustedWorkspaces 中时被官方工作区信任弹窗卡死在 initializing；
+        // 同时临时锁定默认编辑模式并关闭反馈问卷，保证只读 /usage 命令稳定。
+        "trustedWorkspaces": [trusted_workspace],
+        "editorMode": "default",
+        "showFeedbackSurvey": false
+    })
+    .to_string()
+}
+
+fn normalize_trusted_workspace_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if raw
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+        {
+            return PathBuf::from(format!(r"\\{}", &raw[8..]));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            // 仅剥离驱动器前缀 `\\?\X:\...`，避免破坏 `\\?\Volume{...}\...` 等设备命名空间路径。
+            let bytes = stripped.as_bytes();
+            if bytes.first().is_some_and(u8::is_ascii_alphabetic)
+                && bytes.get(1) == Some(&b':')
+                && matches!(bytes.get(2), Some(b'\\') | Some(b'/') | None)
+            {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn prepare_local_workspace(directory: &Path) -> anyhow::Result<PathBuf> {
+    let workspace = directory.join("workspace");
+    std::fs::create_dir(&workspace).context("无法创建 AGY 额度监控空白工作区")?;
+    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+    Ok(normalize_trusted_workspace_path(&canonical))
 }
 
 /// 统一收口 Antigravity 后台无窗口 ConPTY / PTY 命令构造（供额度采集与 `/rewind` 共享，保持单一审计入口）。
@@ -595,29 +759,40 @@ pub(super) fn hidden_conpty_command(program: &str) -> CommandBuilder {
 fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilder> {
     config.validate()?;
     let mut cmd;
+    let trusted_workspace;
     if config.is_local() {
+        let workspace = prepare_local_workspace(directory)?;
+        trusted_workspace = workspace.to_string_lossy().into_owned();
         cmd = hidden_conpty_command(&config.executable);
-        cmd.cwd(
-            directories::BaseDirs::new()
-                .context("无法确定 AGY 用户主目录")?
-                .home_dir(),
-        );
+        cmd.cwd(&workspace);
         cmd.env(SINK_ENV, directory.join("status.json"));
     } else {
         ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
-        let name = directory
-            .file_name()
-            .context("AGY 监控目录无效")?
-            .to_string_lossy();
-        let linux_directory = format!("/tmp/{name}");
+        let linux_directory = wsl_temp_directory(directory).context("AGY 监控目录无效")?;
+        trusted_workspace = format!("{linux_directory}/workspace");
         cmd = hidden_conpty_command("wsl.exe");
         // 目标发行版、用户、Home 与登录环境必须一致；WSL 回调也在该环境运行，不借用宿主机的 CLI 或账号。
-        cmd.args(["--distribution", &config.distribution, "--user", &config.user,
-            "--cd", "~", "--exec", "/bin/bash", "-lc",
-            r#"set -e; umask 077; mkdir -- "$1"; export ELVES_AGY_QUOTA_STATUS="$1/status.json"; shift; exec "$@""#,
-            "--", &linux_directory, &config.executable]);
+        // 先经 `--cd ~` 进入登录环境，再切入本次监控新建的空白 workspace 子目录，避免把用户主目录暴露为工作区或触发信任弹窗。
+        cmd.args([
+            "--distribution",
+            &config.distribution,
+            "--user",
+            &config.user,
+            "--cd",
+            "~",
+            "--exec",
+            "/bin/bash",
+            "-lc",
+            r#"set -e; umask 077; mkdir -- "$1"; mkdir -- "$1/workspace"; export ELVES_AGY_QUOTA_STATUS="$1/status.json"; cd -- "$1/workspace"; shift; exec "$@""#,
+            "--",
+            &linux_directory,
+            &config.executable,
+        ]);
     }
-    cmd.args(["--settings", &settings(cfg!(windows) && config.is_local())]);
+    cmd.args([
+        "--settings",
+        &settings(cfg!(windows) && config.is_local(), &trusted_workspace),
+    ]);
     cmd.env("TERM", "xterm-256color");
     Ok(cmd)
 }
@@ -692,10 +867,10 @@ pub(super) fn cleanup_wsl_dir_path(config: &EnvConfig, path: &str) {
     if config.is_local() || path.is_empty() {
         return;
     }
-    // 仅清理此监控生成的回调与临时替换文件，不递归删除，不触碰用户的原生配置或会话。
+    // 仅清理此监控（及共享此清理逻辑的 /rewind 终端）生成的回调、临时替换文件与空白 workspace 子目录，不递归删除，不触碰用户的原生配置或会话。
     let _ = run_wsl_file_command(
         config,
-        r#"rm -f -- "$1/status.json" "$1"/status.json.*; rmdir -- "$1""#,
+        r#"rm -f -- "$1/status.json" "$1"/status.json.* "$1"/status-*.json "$1"/.tmp-*; rmdir -- "$1/workspace" 2>/dev/null || true; rmdir -- "$1""#,
         path,
     );
 }
@@ -767,12 +942,15 @@ impl Terminal {
                     tail.extend_from_slice(&chunk[..n]);
                     // ConPTY 和部分 TUI 会查询光标位置，后台终端也必须响应，避免初始化卡住。
                     if tail.windows(4).any(|p| p == b"\x1b[6n") {
-                        let _ = input.lock().unwrap().write_all(b"\x1b[1;1R");
+                        let _ = input
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .write_all(b"\x1b[1;1R");
                     }
                     if tail.len() > 3 {
                         tail.drain(..tail.len() - 3);
                     }
-                    let mut bytes = sink.lock().unwrap();
+                    let mut bytes = sink.lock().unwrap_or_else(|e| e.into_inner());
                     bytes.extend_from_slice(&chunk[..n]);
                     if bytes.len() > MAX_OUTPUT {
                         let extra = bytes.len() - MAX_OUTPUT;
@@ -809,7 +987,7 @@ impl Terminal {
     }
 
     fn send(&self, input: &[u8]) -> anyhow::Result<()> {
-        let mut writer = self.writer.lock().unwrap();
+        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
         writer.write_all(input)?;
         writer.flush()?;
         Ok(())
@@ -859,7 +1037,7 @@ impl Terminal {
         if let Some(status) = self.child.try_wait()? {
             bail!("AGY 后台 TUI 已退出（{status}）；需要支持 --settings 与 statusLine 的官方 CLI");
         }
-        let output = self.output.lock().unwrap();
+        let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
         let text = String::from_utf8_lossy(&output);
         ensure!(
             !text.contains("Statusline Error") && !text.contains("Statusline error:"),
@@ -884,9 +1062,10 @@ impl Terminal {
         if !self.ready {
             let mut last_agent_state = String::new();
             let mut saw_snapshot = false;
+            let mut trust_prompt_at: Option<Instant> = None;
             loop {
                 if Instant::now() >= deadline {
-                    let output_bytes = self.output.lock().unwrap().len();
+                    let output_bytes = self.output.lock().unwrap_or_else(|e| e.into_inner()).len();
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "antigravity.quota_tui_timeout",
                         json!({
@@ -917,6 +1096,33 @@ impl Terminal {
                         break;
                     }
                 }
+                let blocked_by_trust_prompt = {
+                    let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+                    contains_workspace_trust_prompt(&output)
+                };
+                if blocked_by_trust_prompt {
+                    let first_seen = *trust_prompt_at.get_or_insert_with(Instant::now);
+                    if first_seen.elapsed() >= TRUST_PROMPT_GRACE {
+                        let output_bytes =
+                            self.output.lock().unwrap_or_else(|e| e.into_inner()).len();
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "antigravity.quota_tui_timeout",
+                            json!({
+                                "instanceId": self.config.instance_id(),
+                                "phase": "init",
+                                "reason": "workspace_trust_prompt",
+                                "snapshotPresent": saw_snapshot,
+                                "agentState": last_agent_state,
+                                "outputBytes": output_bytes,
+                            }),
+                        );
+                        bail!(
+                            "AGY 后台 TUI 被工作区信任确认弹窗阻塞，未能进入空闲状态；请核对目标环境 CLI 版本与临时工作区权限"
+                        );
+                    }
+                } else {
+                    trust_prompt_at = None;
+                }
                 std::thread::sleep(Duration::from_millis(if self.config.is_local() {
                     50
                 } else {
@@ -928,7 +1134,10 @@ impl Terminal {
         // 仅操作这个专用、无对话的终端。先关闭上次 /usage 或原生公告，再清空输入并执行固定官方命令。
         self.send(b"\x1b")?;
         std::thread::sleep(Duration::from_millis(150));
-        self.output.lock().unwrap().clear();
+        self.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         // 不删除正被回调原子替换的文件；用文件更新时间区分本次回调，避免删除与 Replace 竞争。
         let previous = self.snapshot().map(|(_, _, at)| at);
         self.send(b"\x15/usage\r")?;
@@ -940,7 +1149,7 @@ impl Terminal {
         let mut quota_non_empty = false;
         loop {
             if Instant::now() >= deadline {
-                let output_bytes = self.output.lock().unwrap().len();
+                let output_bytes = self.output.lock().unwrap_or_else(|e| e.into_inner()).len();
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "antigravity.quota_tui_timeout",
                     json!({
@@ -957,7 +1166,9 @@ impl Terminal {
                 bail!("AGY 后台 TUI 额度查询超时；未收到完整 /usage 与 statusLine 回执");
             }
             self.check(stop, deadline)?;
-            if panel_at.is_none() && contains_panel_title(&self.output.lock().unwrap()) {
+            if panel_at.is_none()
+                && contains_panel_title(&self.output.lock().unwrap_or_else(|e| e.into_inner()))
+            {
                 panel_at = Some(Instant::now());
             }
             if let Some((bytes, value, modified)) = self.snapshot() {
@@ -998,51 +1209,23 @@ fn contains_panel_title(bytes: &[u8]) -> bool {
     }
     // Windows ConPTY 差分输出可能在标题字符间插入 ANSI 转义序列，或用光标位移 CSI（C/H/f/G 等）替代空格；
     // 剥离 CSI/OSC 时对光标位移终结符补空格，并同时按去空白规范化串兜底匹配，避免误触发 30 秒超时。
-    let mut plain = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            if matches!(
-                                c,
-                                'C' | 'H' | 'f' | 'G' | 'a' | 'd' | 'e' | 'E' | 'F' | 'A' | 'B'
-                                    | 'D' | 'X'
-                            ) {
-                                plain.push(' ');
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
-                            if c == '\x1b' {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-            continue;
-        }
-        plain.push(ch);
-    }
+    let plain = super::rewind_tui::strip_ansi(bytes);
     if plain.contains("Models & Quota") {
         return true;
     }
     let compact: String = plain.chars().filter(|c| !c.is_whitespace()).collect();
     compact.contains("Models&Quota")
+}
+
+fn contains_workspace_trust_prompt(bytes: &[u8]) -> bool {
+    let plain = super::rewind_tui::strip_ansi(bytes);
+    let compact: String = plain
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    compact.contains("doyoutrustthecontentsofthisproject")
+        || compact.contains("yes,itrustthisfolder")
 }
 
 fn validate_idle_session(value: &Value) -> anyhow::Result<()> {
