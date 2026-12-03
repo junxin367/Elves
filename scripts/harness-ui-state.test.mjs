@@ -30835,6 +30835,33 @@ test("6 项新增公共组件（Switch/Checkbox/Textarea/Modal/Badge/Segmented/S
   assert.match(styleCss, /:where\(dialog\.ui-modal\)\{/);
   assert.match(styleCss, /\.ui-badge\{[^}]*height:22px/);
   assert.match(styleCss, /\.ui-segmented\{[^}]*border-radius:var\(--radius-control\)/);
+  // 分段项与 sm 档位必须保持 (0,1,0) 单类特指度：压过全局 button (0,0,1) 且不压过后置业务定制类。
+  assert.doesNotMatch(styleCss, /:where\(\.ui-segmented-item\)\{/, "不得再用 :where(.ui-segmented-item) 降为 0 特指度，避免被全局 button 边框与字色击穿");
+  assert.doesNotMatch(styleCss, /:where\(\.ui-segmented--sm>\.ui-segmented-item\)\{/, "sm 档位不得将后代选择器包裹进 :where() 降为 0 特指度");
+  assert.match(styleCss, /\r?\n\.ui-segmented-item\{[^}]*border:0;border-radius:6px;background:transparent;color:var\(--muted\)/);
+  assert.match(styleCss, /:where\(\.ui-segmented--sm\)>\.ui-segmented-item\{[^}]*height:22px/);
+  assert.match(styleCss, /\.ui-segmented-item:hover:not\(:disabled,\[aria-selected=true\]\)\{[^}]*background:color-mix\(in srgb,var\(--text\) 4%,transparent\)/);
+  assert.match(styleCss, /\.ui-segmented-item\[aria-selected=true\]\{[^}]*background:var\(--control-bg,var\(--bg\)\)[^}]*inset 0 0 0 1px color-mix\(in srgb,var\(--text\) 8%,transparent\)/);
+  assert.match(styleCss, /\.ui-segmented-item:focus-visible\{[^}]*outline:1px solid var\(--focus-ring\);outline-offset:-1px/);
+  assert.match(styleCss, /button:disabled:hover[^\n{]*:not\(\.ui-segmented-item\)\{background:transparent\}/, "禁用按钮悬停规则须排除 .ui-segmented-item，避免抹掉已选中滑块背景");
+  assert.match(styleCss, /@media\(prefers-reduced-motion:reduce\)\{[^\n]*\.ui-segmented-item\{transition:none\}/);
+  const segItemPos = styleCss.indexOf("\n.ui-segmented-item{");
+  const segSmPos = styleCss.indexOf(":where(.ui-segmented--sm)>.ui-segmented-item{");
+  const segSelectedPos = styleCss.indexOf(".ui-segmented-item[aria-selected=true]{");
+  const claudeTabPos = styleCss.indexOf(".claude-usage-group-tab{");
+  const claudeSelectedPos = styleCss.indexOf(".claude-usage-group-tab[aria-selected=true]{");
+  const authBtnPos = styleCss.indexOf(".instance-api-auth-btn{");
+  const authPressedPos = styleCss.indexOf(".instance-api-auth-btn[aria-pressed=true]{");
+  assert.ok(
+    segItemPos > 0
+      && segSmPos > segItemPos
+      && segSelectedPos > segSmPos
+      && claudeTabPos > segSmPos
+      && claudeSelectedPos > segSelectedPos
+      && authBtnPos > segSmPos
+      && authPressedPos > segSelectedPos,
+    "公共 .ui-segmented-item、sm 与选中态规则必须先于业务定制类声明，保持 (0,1,0)/(0,2,0) 级联顺序",
+  );
   assert.match(styleCss, /\.ui-state-block--compact\{[^}]*flex-direction:row/);
 });
 

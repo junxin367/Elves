@@ -607,11 +607,13 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-badge-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:0 0 auto}
 .ui-segmented{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--side);max-width:100%}
 .ui-segmented--sm{padding:1px;border-radius:6px}
-/* 公共分段项与 sm 档位均用 :where() 降权为 0 特指度，避免压过 .instance-api-auth-btn（18px）与 .claude-usage-group-tab（24px）等业务定制高度。 */
-:where(.ui-segmented-item){display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-family:inherit;font-size:var(--control-font-size-sm,12px);font-weight:500;line-height:1;cursor:pointer;white-space:nowrap;transition:background-color var(--duration-control,160ms),color var(--duration-control,160ms)}
-:where(.ui-segmented--sm>.ui-segmented-item){height:22px;padding:0 8px;font-size:var(--menu-description-font-size,11px);border-radius:4px}
-@media(hover:hover) and (pointer:fine){.ui-segmented-item:hover:not(:disabled,[aria-selected=true]){color:var(--text)}}
-.ui-segmented-item[aria-selected=true]{background:var(--bg);color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.14)}
+/* 用户审定分段切换器方案 B：基础项与 sm 档位均保持单类特指度 (0,1,0)，既压过全局 button (0,0,1) 避免边框/字号/字色击穿，
+ * 又不压过后置同特指度业务定制类（.claude-usage-group-tab 24px、.instance-api-auth-btn 18px）；
+ * 选中滑块采用 --control-bg 与柔和内描边投影，确保深浅双主题及卡片底色下均有清晰浮起层次（代理管理器由 harness-bridge.css 独立映射）。 */
+.ui-segmented-item{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;padding:0 10px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-family:inherit;font-size:var(--control-font-size-sm,12px);font-weight:500;line-height:1;cursor:pointer;white-space:nowrap;transition:background-color var(--duration-control-color,var(--duration-control,160ms)),color var(--duration-control-color,var(--duration-control,160ms)),box-shadow var(--duration-control-color,var(--duration-control,160ms))}
+:where(.ui-segmented--sm)>.ui-segmented-item{height:22px;padding:0 8px;font-size:var(--menu-description-font-size,11px);border-radius:4px}
+@media(hover:hover) and (pointer:fine){.ui-segmented-item:hover:not(:disabled,[aria-selected=true]){color:var(--text);background:color-mix(in srgb,var(--text) 4%,transparent)}}
+.ui-segmented-item[aria-selected=true]{background:var(--control-bg,var(--bg));color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.18),inset 0 0 0 1px color-mix(in srgb,var(--text) 8%,transparent)}
 .ui-segmented-item:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .ui-segmented-item:disabled{opacity:.45;cursor:not-allowed}
 /* 用户审定的 State Block D+E 融合定稿（ui/state-block.js 与代理管理器 HarnessStateBlock 共用）：
@@ -1158,7 +1160,7 @@ input:focus,textarea:focus,.prompt-editor:focus,select:focus,button:focus-visibl
 @media(max-width:760px){.composer-toolbar{margin-left:-7px}.composer-toolbar>.composer-controls{gap:2px}.composer-toolbar .model-button{max-width:100%;min-width:0}.context-info{font-size:calc(var(--font-size)*.72)}.conversation-header .icon-button{padding:5px;font-size:18px}.user-bubble{font-size:var(--font-size)}.appearance-font input{max-width:120px}}
 :root{--radius-control:8px;--radius-popup:12px;--layer-sidebar:20;--layer-session-menu:18;--layer-menu:200;--layer-overlay:400;--layer-modal:500;--layer-toast:600;--duration-control:150ms;--duration-popup:200ms}
 button,input,textarea,.prompt-editor{transition:background-color var(--duration-control-color,var(--duration-control)),border-color var(--duration-control-color,var(--duration-control)),opacity var(--duration-control)}
-button:disabled:hover:not(.primary):not(.send-button):not(.accent-button):not(.danger-button){background:transparent}
+button:disabled:hover:not(.primary):not(.send-button):not(.accent-button):not(.danger-button):not(.ui-segmented-item){background:transparent}
 .primary:disabled:hover{background:var(--surface-button-bg,var(--button-bg));border-color:var(--surface-button-outline,var(--button-outline,transparent))}
 input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
 /* 指针模式下仅抑制非文本输入控件的非 :focus-visible 默认焦点，保留 .ui-input / .ui-textarea 内描边、.ui-segmented-item 选中阴影、已展开触发器及 :focus-visible 键盘焦点。 */
