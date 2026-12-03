@@ -2938,6 +2938,10 @@ body{font-weight:var(--ui-font-weight,400)}
 #appearance-instructions-page .instruction-content{
   flex:1 1 0;height:auto;min-height:220px;resize:none;overflow:auto
 }
+/* 用户要求自定义指令编辑区鼠标 hover 时不高亮底色，保持原有编辑底色，焦点态仍保留单圈内描边。 */
+#appearance-instructions-page .instruction-content:hover:not(:disabled,:focus){
+  background:var(--composer-bg,var(--bg))
+}
 /* 用户要求全部设置页的操作按钮统一放到卡片外部下方，采用“左状态提示 + 右操作按钮”同行底栏：
  * 覆盖权限、自定义指令、会话命名、会话实例、Skills/MCP/钩子；
  * 使用 align-items:flex-start + 左侧提示 padding-block:9px（line-height:1.5 -> 9+18+9=36px），

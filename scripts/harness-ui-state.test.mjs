@@ -991,6 +991,18 @@ test("设置页操作栏统一置于卡片外部底部，左状态右按钮同�
     /const reload = createButton\(\{[^}]*label: "重新读取"[^}]*variant: "secondary"[\s\S]*?const footer = element\("div", "settings-page-footer instance-settings-footer"\);/,
     "会话实例/扩展页重读按钮应统一为 secondary 并置于卡片外 .settings-page-footer"
   );
+  const textareaHoverIdx = styleCss.indexOf(".ui-textarea:hover:not(:disabled,:focus){");
+  const instructionHoverRule = /#appearance-instructions-page \.instruction-content:hover:not\(:disabled,:focus\)\{\s*background:var\(--composer-bg,var\(--bg\)\)\s*\}/;
+  assert.match(styleCss, instructionHoverRule, "自定义指令编辑区 hover 时应保持原背景色不高亮");
+  assert.ok(
+    textareaHoverIdx >= 0 && styleCss.search(instructionHoverRule) > textareaHoverIdx,
+    "自定义指令编辑区去 hover 规则须位于 .ui-textarea:hover 之后并以 ID 特指度稳定覆盖"
+  );
+  assert.doesNotMatch(
+    styleCss,
+    /\.settings-prompt-dialog\s+\.instruction-content:hover/,
+    "自定义指令去 hover 规则不得误伤独立提示词弹窗编辑器"
+  );
   assert.match(
     styleCss,
     /\.settings-page-footer\{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;/,
