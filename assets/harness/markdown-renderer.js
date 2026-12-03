@@ -274,7 +274,9 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_:./-])`, "gu")
       : null;
     const skillPlaceholder = skill => `<span class="message-skill-reference" title="${escapeHtml(skill.path)}">${escapeHtml(skill.displayName || skill.name)}</span>`;
-    let linkDepth = 0, inFileLabel = false;
+    let linkDepth = 0, inFileLabel = false, tableDepth = 0;
+    const plainBreakHtml = /^(?:\s*<br\s*\/?>\s*)+$/iu;
+    const plainBreakTag = /<br\s*\/?>/giu;
     // 正文文件引用保留 Markdown 的显示标签，空标签仍用文件名；真实路径和行号继续独立交给原文件操作。
     const fileLink = (reference, label = "") => {
       const text = label.trim() || escapeHtml(reference.name);
@@ -315,7 +317,16 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       return `<div class="code-block${diagram ? " mermaid-block" : ""}"><div class="code-header"><span>${escapeHtml(language)}</span><button class="copy-code" type="button">复制</button></div><pre><code>${escapeHtml(text)}</code></pre></div>\n`;
     };
 
-    renderer.html = ({ text }) => escapeHtml(text);
+    // 用户要求会话表格等内容中的标准 GFM <br>/<br/> 正常渲染为换行而非原样文本；
+    // 仅对无属性的纯 <br>/<br />（含块级连续多行纯 <br>）按匹配次数输出常量 "<br>"，绝不回吐原始 HTML；
+    // 其余标签及带属性变体继续转义防注入；用户消息仅在表格单元格内放行，文件引用标签内同样保持转义。
+    renderer.html = ({ text }) => {
+      const raw = String(text ?? "");
+      if (!inFileLabel && (!userMessage || tableDepth > 0) && plainBreakHtml.test(raw)) {
+        return "<br>".repeat(raw.match(plainBreakTag).length);
+      }
+      return escapeHtml(text);
+    };
 
     renderer.link = function (token) {
       // 标签是同一个文件入口的行内内容，不能再生成内层链接或媒体控件。
@@ -363,7 +374,9 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
 
     const renderTable = renderer.table;
     renderer.table = function (token) {
-      return `<div class="table-scroll">${renderTable.call(this, token)}</div>\n`;
+      tableDepth++;
+      try { return `<div class="table-scroll">${renderTable.call(this, token)}</div>\n`; }
+      finally { tableDepth--; }
     };
 
     return renderer;

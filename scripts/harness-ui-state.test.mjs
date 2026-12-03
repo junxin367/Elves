@@ -38642,6 +38642,63 @@ test("会话流程图与 Mermaid 图表点击放大：安全 SVG 校验、触发
     "共享预览弹窗居中定位规则不得破坏");
 });
 
+test("Markdown 表格与正文中的无属性 <br>/<br/> 渲染为换行，保留代码转义、用户普通提问字面与 XSS 防护", async () => {
+  const { marked, Marked, Renderer } = await import("../assets/harness/vendor/marked.esm.js");
+  const { createMarkdownRenderer } = await import("../assets/harness/markdown-renderer.js");
+  // 使用直通 sanitizer 验证 renderer.html 自身严格转义策略（生产环境再叠加 DOMPurify 双重防线）
+  const renderer = createMarkdownRenderer({
+    marked, Marked, Renderer,
+    createDOMPurify: () => ({ addHook() {}, sanitize: html => html }),
+  });
 
+  // 1) 助手回复表格单元格中的 <br>/<br/>/<br />/<BR> 正常渲染为 <br>，反引号 `<br>` 保持原样代码
+  const tableMd = [
+    "| 入口 | Codex | Antigravity |",
+    "| --- | --- | --- |",
+    "| 压缩 | 新建：**显示但禁用**<br>已有：显示并可用 | 新建：**显示但禁用**（刚修复）<br/>已有：主会话显示并可用<br />支持 `<br>` 字面<BR>换行 |",
+  ].join("\n");
+  const tableHtml = renderer.markdown(tableMd);
+  assert.match(tableHtml, /<strong>显示但禁用<\/strong><br>已有：显示并可用/, "表格单元格内 <br> 必须渲染为换行标签");
+  assert.match(tableHtml, /（刚修复）<br>已有：主会话显示并可用<br>支持 <code>&lt;br&gt;<\/code> 字面<br>换行/,
+    "表格内 <br/>/<br />/<BR> 应统一渲染为 <br>，反引号 `<br>` 必须保持转义文本");
+  assert.doesNotMatch(tableHtml, /&lt;br&gt;已有：/, "普通表格 <br> 不得再以转义纯文本显示");
 
+  // markdownBlocks 流式分块入口复用同一 renderer，结果一致
+  const blockHtml = renderer.markdownBlocks(tableMd).blocks.map(b => b.renderHtml()).join("");
+  assert.match(blockHtml, /<strong>显示但禁用<\/strong><br>已有：显示并可用/);
 
+  // 2) 助手回复普通正文段落、列表与块级连续多行 <br>\n<br> 正常渲染为换行
+  const bodyHtml = renderer.markdown("段落第一行<br>段落第二行\n\n- 列表一<br/>列表二\n\n<br>\n<br>\n\n尾段");
+  assert.match(bodyHtml, /<p>段落第一行<br>段落第二行<\/p>/, "助手普通正文段落内 <br> 应渲染为换行");
+  assert.match(bodyHtml, /<li>列表一<br>列表二<\/li>/, "助手列表项内 <br/> 应渲染为换行");
+  assert.match(bodyHtml, /<br><br>/, "块级连续多行纯 <br> 应按次数输出 <br> 而不回退为转义文本");
+  assert.doesNotMatch(bodyHtml, /&lt;br/, "助手正文中的合法无属性 <br> 不应转义");
+
+  // 3) 安全边界：带属性 <br>、无空格斜杠/畸形绕过变体、危险标签及混合 HTML 仍必须严格转义
+  const unsafeMd = "| 列 |\n| --- |\n| <br onclick=\"alert(1)\"> <br/onclick=alert(1)> <br / onclick=1> <br//> <img src=x onerror=alert(1)> <div><br></div> |";
+  const unsafeHtml = renderer.markdown(unsafeMd);
+  const unsafeCell = unsafeHtml.match(/<td>([\s\S]*?)<\/td>/)?.[1] || "";
+  assert.match(unsafeCell, /&lt;br onclick=&quot;alert\(1\)&quot;&gt;/, "带属性 <br> 必须继续转义");
+  assert.match(unsafeCell, /&lt;br\/onclick=alert\(1\)&gt;/, "无空格斜杠属性变体 <br/onclick=...> 必须继续转义");
+  assert.match(unsafeCell, /&lt;br \/ onclick=1&gt;/, "斜杠后附属性变体 <br / onclick=1> 必须继续转义");
+  assert.match(unsafeCell, /&lt;br\/\/&gt;/, "双斜杠畸形标签 <br//> 必须继续转义");
+  assert.match(unsafeCell, /&lt;img src=x onerror=alert\(1\)&gt;/, "原始 <img> 必须继续转义");
+  assert.match(unsafeCell, /&lt;div&gt;<br>&lt;\/div&gt;/, "外层 <div> 必须转义，仅放行纯 <br>");
+  assert.doesNotMatch(unsafeCell, /<(?:img|div|script)\b|<br\s+[^>]*>/i, "单元格内不得输出未转义的危险标签或带属性的 <br>");
+
+  // 4) 文件引用标签、inline 标题与文件预览文档分支
+  const fileLabelHtml = renderer.markdown("[说明<br>文字](src/app.js)");
+  assert.match(fileLabelHtml, /说明&lt;br&gt;文字/, "文件引用标签内（inFileLabel）必须保留 <br> 转义");
+  const inlineHtml = renderer.markdown("标题a<br>b", [], { inline: true });
+  assert.match(inlineHtml, /标题a&lt;br&gt;b/, "inline 模式必须保持 <br> 转义");
+  const fileDocHtml = renderer.markdown("文档段落<br>换行\n\n| 列 |\n| --- |\n| 项1<br/>项2 |", [], { fileDocument: true });
+  assert.match(fileDocHtml, /文档段落<br>换行/, "文件预览正文中的 <br> 应正常换行");
+  assert.match(fileDocHtml, /项1<br>项2/, "文件预览表格中的 <br/> 应正常换行");
+
+  // 5) 用户消息：普通提问保留字面，表格内 <br> 正常换行，且出表后 tableDepth 归零恢复转义
+  const userAskHtml = renderer.markdown("会话内容里的表格内容有<br> 我怀疑是ai生成错误的", [], { userMessage: true });
+  assert.match(userAskHtml, /&lt;br&gt;/, "用户普通消息提及 <br> 时应保留原文字显示");
+  const userTableThenParaHtml = renderer.markdown("| A |\n| --- |\n| 行1<br>行2 |\n\n后续普通段落有<br>字面", [], { userMessage: true });
+  assert.match(userTableThenParaHtml, /<td>行1<br>行2<\/td>/, "用户消息中的 Markdown 表格单元格内 <br> 应正常换行");
+  assert.match(userTableThenParaHtml, /<p>后续普通段落有&lt;br&gt;字面<\/p>/, "用户消息表格结束后 tableDepth 必须归零，后续段落恢复转义");
+});
