@@ -20477,6 +20477,13 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.match(cssText, /\.activity-error-row\.tone-warning,\.activity-error-details\.tone-warning\{color:var\(--warning-text,var\(--warning\)\);color:color-mix\(in srgb,var\(--warning-text,var\(--warning\)\) 86%,var\(--muted\)\)\}/);
   assert.match(cssText, /\.activity-error-row\.tone-danger,\.activity-error-details\.tone-danger\{color:var\(--danger-text,var\(--danger\)\);color:color-mix\(in srgb,var\(--danger-text,var\(--danger\)\) 86%,var\(--muted\)\)\}/);
   assert.doesNotMatch(cssText, /\.reconnecting-status>summary:hover,\.activity-error-summary:hover\{color:var\(--text\)\}/, "过程错误悬停不得退回正常正文颜色");
+  assert.match(cssText, /\.turn-error-icon\{flex:0 0 16px;width:16px;height:1\.65em;height:1lh;display:inline-flex;align-items:center;justify-content:center;/, "终态错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中，不得硬编码 margin-top");
+  assert.match(cssText, /\.activity-error-icon\{flex:0 0 14px;width:14px;height:1\.55em;height:1lh;display:inline-flex;align-items:center;justify-content:center;/, "过程错误图标容器须按首行行高 1lh（回退 1.55em）垂直居中，不得硬编码 margin-top");
+  assert.match(cssText, /\.turn>\.activity-error-row>\.activity-error-icon,\.turn>\.activity-error-details>\.activity-error-summary>\.activity-error-icon\{flex:0 0 16px;width:16px;height:1\.65em;height:1lh\}/, "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中");
+  assert.match(cssText, /\.activity-error-summary>\.reconnecting-chevron\{margin-top:calc\(\(1\.55em - 12px\)\/2\);margin-top:calc\(\(1lh - 12px\)\/2\)\}/, "过程错误折叠箭头须按首行行高居中并保持 12px 图形尺寸");
+  assert.match(cssText, /\.turn>\.activity-error-details>\.activity-error-summary>\.reconnecting-chevron\{margin-top:calc\(\(1\.65em - 12px\)\/2\);margin-top:calc\(\(1lh - 12px\)\/2\)\}/, "主会话流顶层可展开过程错误折叠箭头须按 1.65 行高居中");
+  assert.match(cssText, /\.turn-error-retry-inline\{[^}]*vertical-align:middle;/, "终态错误内联重试按钮须使用 vertical-align:middle 避免基线撑高首行导致左侧图标错位");
+  assert.doesNotMatch(cssText, /\.(?:turn-error-icon|activity-error-icon)\{[^}]*margin-top:/, "错误左侧图标容器不得使用固定 margin-top 硬编码偏移");
 
   const loadedThemeSource = await loadHarnessAppSource();
   const themeApi = nodeVm.runInNewContext(

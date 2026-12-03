@@ -1759,9 +1759,12 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
  * 2) 其余一切失败(404/400/401/402/403/5xx/网络/CLI 退出/通用失败)归 tone-danger（及默认兜底），统一用 >=4.5:1 的 --danger-text；
  * 3) AGY 副详情（.turn-error-subdetail）采用同色系 76% 轻度降阶；外链保持 --accent-text、重试按钮保持中性极轻样式；
  * 4) 末尾独立 URL 强制换行独占一行（含尾标点完整保留）；仅 Codex 限额/过载终态在末尾提供内联无边框“重试”按钮；
+ * 5) 用户要求错误左侧图标与右侧首行内容精确垂直居中：遵循 DESIGN.md 第 12.1 / 56.1 条，由 .turn-error-icon 容器设 height:1lh
+ *    （旧版 WebView 回退 1.65em，须与 .turn-error-notice 的 line-height:1.65 同步）承载居中，禁止硬编码 margin-top 或改动 .ui-icon 16px 尺寸；
+ *    内联重试按钮采用 vertical-align:middle（手机断点配 margin-block:-3px）避免撑高首行行框导致图标与正文错位；
  * 与 features/conversation/turn-error.js 及 features/appearance/theme.js 的 --danger-text / --warning-text 同步核对。 */
 .turn-error-notice{display:flex;align-items:flex-start;gap:8px;min-width:0;padding:6px 0 4px;color:var(--danger-text,var(--danger));font-size:.92857rem;line-height:1.65;background:transparent;border:0;border-radius:0;box-shadow:none}
-.turn-error-icon{flex:0 0 16px;width:16px;height:16px;margin-top:3px;display:inline-flex;align-items:center;justify-content:center;color:var(--danger-text,var(--danger))}
+.turn-error-icon{flex:0 0 16px;width:16px;height:1.65em;height:1lh;display:inline-flex;align-items:center;justify-content:center;color:var(--danger-text,var(--danger))}
 .turn-error-icon>.ui-icon{width:16px;height:16px}
 .turn-error-body{flex:1;min-width:0}
 .turn-error-text{color:var(--danger-text,var(--danger));white-space:pre-wrap;overflow-wrap:anywhere}
@@ -1776,8 +1779,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .turn-error-subdetail{margin-top:4px;color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 76%,var(--muted));font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 .turn-error-notice.tone-warning .turn-error-subdetail{color:var(--warning-text,var(--warning));color:color-mix(in srgb,var(--warning-text,var(--warning)) 76%,var(--muted))}
 .turn-error-notice.tone-danger .turn-error-subdetail{color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 76%,var(--muted))}
-.turn-error-retry-inline{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:58px;margin-left:8px;padding:1px 6px;border:0;border-radius:6px;background:transparent;color:var(--muted);font:inherit;font-size:.85714rem;font-weight:500;line-height:1.4;white-space:nowrap;vertical-align:baseline;cursor:pointer;transition:color var(--duration-control,.15s),background-color var(--duration-control,.15s)}
-.turn-error-tail-link+.turn-error-retry-inline,.turn-error-tail-link-wrap+.turn-error-retry-inline{margin-left:0;margin-top:4px}
+.turn-error-retry-inline{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:58px;margin-left:8px;padding:1px 6px;border:0;border-radius:6px;background:transparent;color:var(--muted);font:inherit;font-size:.85714rem;font-weight:500;line-height:1.4;white-space:nowrap;vertical-align:middle;cursor:pointer;transition:color var(--duration-control,.15s),background-color var(--duration-control,.15s)}
+.turn-error-tail-link+.turn-error-retry-inline,.turn-error-tail-link-wrap+.turn-error-retry-inline{margin-left:0;margin-top:4px;margin-bottom:0}
 .turn-error-retry-inline:hover:not(:disabled){color:var(--text);background:var(--hover)}
 .turn-error-retry-inline:active:not(:disabled){background:var(--accent-soft-active,var(--hover))}
 .turn-error-retry-inline:focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
@@ -1785,16 +1788,18 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .turn-error-retry-inline>.ui-icon{width:13px;height:13px;flex-shrink:0}
 .turn-error-retry-inline.is-loading>.ui-icon{animation:thread-spin .85s linear infinite}
 .turn-inline-error{padding-top:2px;padding-bottom:16px}
-@media(max-width:760px),(pointer:coarse){.turn-error-retry-inline{min-height:28px;padding:3px 8px}}
+@media(max-width:760px),(pointer:coarse){.turn-error-retry-inline{min-height:28px;padding:3px 8px;margin-block:-3px}.turn-error-tail-link+.turn-error-retry-inline,.turn-error-tail-link-wrap+.turn-error-retry-inline{margin-top:4px;margin-bottom:0}}
 /* 过程错误条目（Codex/Claude 活动报错与 AGY 历史 ERROR_MESSAGE）采用紧凑无边框双级语义轻降阶着色（86% 语义色 + 14% muted），
- * 视觉权重略轻于终态错误但与普通灰字命令/思考清晰区分；瞬态重连条（.reconnecting-status）继续保持柔和 muted。 */
+ * 视觉权重略轻于终态错误但与普通灰字命令/思考清晰区分；瞬态重连条（.reconnecting-status）继续保持柔和 muted。
+ * 左侧 .activity-error-icon 通过 height:1lh（回退 1.55em，与 line-height:1.55 同步）与首行垂直居中，
+ * .activity-error-summary>.reconnecting-chevron 保持 12px 图形规格并按 (1lh - 12px)/2 与首行居中，跨任意字号零偏移。 */
 .activity-error-row{display:flex;align-items:flex-start;gap:7px;min-width:0;padding:4px 0;color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 86%,var(--muted));font-size:.85714rem;line-height:1.55;overflow-wrap:anywhere}
 .activity-error-details{min-width:0;margin:0 0 4px;color:var(--danger-text,var(--danger));color:color-mix(in srgb,var(--danger-text,var(--danger)) 86%,var(--muted));font-size:.85714rem;line-height:1.55;overflow-wrap:anywhere}
 .activity-error-summary{display:flex;align-items:flex-start;gap:7px;width:fit-content;max-width:100%;padding:4px 0;border-radius:4px;cursor:pointer;list-style:none;transition:color var(--duration-control,.15s)}
 .activity-error-summary:hover{color:var(--danger-text,var(--danger))}
 .activity-error-summary::-webkit-details-marker{display:none}
-.activity-error-summary>.reconnecting-chevron{margin-top:3px}
-.activity-error-icon{flex:0 0 14px;width:14px;height:14px;margin-top:3px;display:inline-flex;align-items:center;justify-content:center;color:var(--danger-text,var(--danger))}
+.activity-error-summary>.reconnecting-chevron{margin-top:calc((1.55em - 12px)/2);margin-top:calc((1lh - 12px)/2)}
+.activity-error-icon{flex:0 0 14px;width:14px;height:1.55em;height:1lh;display:inline-flex;align-items:center;justify-content:center;color:var(--danger-text,var(--danger))}
 .activity-error-icon>.ui-icon{width:14px;height:14px}
 .activity-error-row.tone-warning,.activity-error-details.tone-warning{color:var(--warning-text,var(--warning));color:color-mix(in srgb,var(--warning-text,var(--warning)) 86%,var(--muted))}
 .activity-error-details.tone-warning .activity-error-summary:hover{color:var(--warning-text,var(--warning))}
@@ -1808,12 +1813,16 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .activity-error-detail{margin:2px 0 6px 21px;padding-left:10px;border-left:2px solid var(--line);border-left-color:color-mix(in srgb,var(--danger-text,var(--danger)) 32%,var(--line));color:var(--muted);font-size:.85714rem;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 .activity-error-detail-line+.activity-error-detail-line{margin-top:4px}
 /* 用户要求位于助手回复之后、直接呈现在主会话流中的报错独占一行并以主级红/琥珀报错样式展示，
- * 视觉字号、图标与纯色对比度对齐 .turn-error-notice，同时保留折叠活动抽屉内 .activity-body 的紧凑 86% 样式。 */
+ * 视觉字号、图标与纯色对比度对齐 .turn-error-notice，同时保留折叠活动抽屉内 .activity-body 的紧凑 86% 样式；
+ * 图标容器与折叠箭头同步按 line-height:1.65（1lh / 回退 1.65em）与首行垂直居中。 */
 .turn>.activity-error-row{gap:8px;padding:6px 0 4px;font-size:.92857rem;line-height:1.65;color:var(--danger-text,var(--danger))}
 .turn>.activity-error-row.tone-warning{color:var(--warning-text,var(--warning))}
 .turn>.activity-error-row.tone-danger{color:var(--danger-text,var(--danger))}
-.turn>.activity-error-row>.activity-error-icon,.turn>.activity-error-details>.activity-error-summary>.activity-error-icon{flex:0 0 16px;width:16px;height:16px}
+.turn>.activity-error-details>.activity-error-summary{gap:8px;padding:6px 0 4px}
+.turn>.activity-error-details>.activity-error-detail{margin-left:24px}
+.turn>.activity-error-row>.activity-error-icon,.turn>.activity-error-details>.activity-error-summary>.activity-error-icon{flex:0 0 16px;width:16px;height:1.65em;height:1lh}
 .turn>.activity-error-row>.activity-error-icon>.ui-icon,.turn>.activity-error-details>.activity-error-summary>.activity-error-icon>.ui-icon{width:16px;height:16px}
+.turn>.activity-error-details>.activity-error-summary>.reconnecting-chevron{margin-top:calc((1.65em - 12px)/2);margin-top:calc((1lh - 12px)/2)}
 .turn>.activity-error-details{font-size:.92857rem;line-height:1.65}
 .turn>.activity-error-details.tone-warning{color:var(--warning-text,var(--warning))}
 .turn>.activity-error-details.tone-danger{color:var(--danger-text,var(--danger))}
