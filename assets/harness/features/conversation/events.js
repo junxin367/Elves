@@ -508,6 +508,15 @@ export function receive(event) {
     }
     if (selectedId === params.threadId) updateComposer();
   }
+  if (event.method === "thread/settings/updated"
+      && (typeof params.model === "string" || typeof params.reasoningEffort === "string")) {
+    if (thread?.id === params.threadId) {
+      if (typeof params.model === "string" && params.model) thread.model = params.model;
+      if (typeof params.reasoningEffort === "string") thread.reasoningEffort = params.reasoningEffort;
+      rememberThreadDisplay();
+    }
+    if (selectedId === params.threadId) updateComposer();
+  }
   rememberBackgroundThreadDisplay(event, params);
   if (event.method === "remote/requestsChanged" || event.method === "serverRequest/resolved") {
     const id = params.threadId ?? params.conversationId;

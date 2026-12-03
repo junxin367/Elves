@@ -12996,6 +12996,170 @@ test("输入区菜单按定时发送、压缩、目标、文件和文件夹、�
   assert.equal(h.add.menuOptions[0].disabled, true, "目标模式不支持定时发送");
 });
 
+test("Antigravity 左侧 + 菜单按会话压缩能力显示“压缩”，与 / 菜单保持一致并在子智能体/旧服务隐藏", () => {
+  const h = independentPromptOptimizationHarness("antigravity"), c = h.context;
+  const compacted = [];
+  Object.assign(c, {
+    isAntigravity: () => true,
+    antigravityCommandSupported: name => name === "goal",
+    scheduledMessagesSupported: () => true,
+    creating: false,
+    selectedGoal: null,
+    editingMessage: null,
+    editingQueuedMessage: null,
+    selectedId: "antigravity-thread-1",
+    connected: true,
+    threadReadOnly: () => false,
+    openScheduledMessagePicker() {},
+    scheduledTimeLabel: () => "今天 23:00",
+    composerLocalInputsSupported: () => true,
+    composerCanAddLocalInputs: () => true,
+    chooseComposerLocalInputs() {},
+    compactCommandAvailable: () => !c.creating && c.thread?.capabilities?.compact !== false,
+    compactContext: () => compacted.push(c.selectedId),
+    thread: { id: "antigravity-thread-1", backend: "antigravity", capabilities: { compact: true } },
+  });
+  c.session.capabilities.localFileInput = true;
+  c.updateComposer();
+  assert.deepEqual(Array.from(h.add.menuOptions, option => option.label), ["定时发送", "压缩", "目标", "文件和文件夹", "图片"]);
+  const compact = h.add.menuOptions.find(option => option.value === "compact");
+  assert.equal(compact.disabled, false);
+  compact.action();
+  assert.deepEqual(compacted, ["antigravity-thread-1"]);
+
+  // 子智能体或旧服务端显式声明 compact: false 时，+ 菜单同步隐藏“压缩”。
+  c.thread = { id: "antigravity-agent-1__child", backend: "antigravity", viewKind: "subagent", capabilities: { compact: false } };
+  c.updateComposer();
+  assert.equal(h.add.menuOptions.some(option => option.value === "compact"), false);
+
+  // 新建会话页（thread 为 null）保留“压缩”占位并处于禁用态，与 Codex 及 / 菜单一致。
+  c.creating = true;
+  c.selectedId = null;
+  c.thread = null;
+  c.updateComposer();
+  const creatingCompact = h.add.menuOptions.find(option => option.value === "compact");
+  assert.ok(creatingCompact);
+  assert.equal(creatingCompact.disabled, true);
+});
+
+test("新建会话时 Claude 与 Codex/AGY 在 + 与 / 菜单均稳定展示禁用态“压缩”，仅目录明确 compact:false 时隐藏", () => {
+  const capCtx = nodeVm.createContext({
+    creating: true,
+    selectedId: null,
+    thread: null,
+    modelsScope: "claude:wsl:test",
+    modelContextKey: () => "claude:wsl:test",
+    modelDefaults: { nativeCapabilities: null },
+  });
+  nodeVm.runInContext(
+    sourceSection("function claudeCommandSupported(", "function antigravitySkillCatalogRecord("),
+    capCtx,
+  );
+  // 模型目录尚未返回时，新建页应已显示禁用态“压缩”，避免目录到达前后菜单跳动。
+  assert.equal(capCtx.claudeCompactMenuVisible(), true);
+  capCtx.modelDefaults = { nativeCapabilities: { compact: true, goal: true } };
+  assert.equal(capCtx.claudeCompactMenuVisible(), true);
+  capCtx.modelDefaults = { nativeCapabilities: { compact: false, goal: true } };
+  assert.equal(capCtx.claudeCompactMenuVisible(), false, "实例目录明确不支持压缩时应隐藏");
+  // 已有会话仍严格走 claudeCommandSupported：旧 print 会话（queue !== true）保持隐藏。
+  capCtx.creating = false;
+  capCtx.selectedId = "claude-1";
+  capCtx.thread = { id: "claude-1", backend: "claude", capabilities: { queue: false, compact: true } };
+  capCtx.modelDefaults = { nativeCapabilities: { compact: true, goal: true } };
+  assert.equal(capCtx.claudeCompactMenuVisible(), false);
+  capCtx.thread.capabilities.queue = true;
+  assert.equal(capCtx.claudeCompactMenuVisible(), true);
+
+  // 验证 + 菜单在 Claude 新建页（目录未到达前）稳定展示禁用态“压缩”。
+  const h = independentPromptOptimizationHarness("claude"), c = h.context;
+  Object.assign(c, {
+    creating: true,
+    selectedId: null,
+    thread: null,
+    claudeCommandSupported: () => false,
+    claudeCompactMenuVisible: () => true,
+    compactCommandAvailable: () => false,
+  });
+  c.updateComposer();
+  const compact = h.add.menuOptions.find(option => option.value === "compact");
+  assert.ok(compact, "Claude 新建页 + 菜单应稳定展示压缩占位");
+  assert.equal(compact.disabled, true);
+});
+
+test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命令目录，避免须先输入 / 才显示目标", () => {
+  const loaded = [], applied = [];
+  const catalogs = new Map(), requests = new Map(), retryAt = new Map();
+  let usable = false;
+  const ctx = nodeVm.createContext({
+    isAntigravity: () => true,
+    session: { device: { id: "dev-1" } },
+    connected: true,
+    threadReadOnly: () => false,
+    creating: true,
+    selectedId: null,
+    thread: null,
+    activeSkillCatalogContext: () => ({
+      scope: "antigravity:antigravity:local:project:proj-a",
+      payload: { projectId: "proj-a", backend: "antigravity", instanceId: "antigravity:local" },
+    }),
+    skillScopeKey: s => s,
+    skillCatalogUsable: () => usable,
+    skillCatalogs: catalogs,
+    skillCatalogRequests: requests,
+    skillCatalogRetryAt: retryAt,
+    applySkillCatalog: (rec, scope) => applied.push([rec, scope]),
+    loadSkillChoices: (scope, payload) => {
+      loaded.push([scope, payload]);
+      return Promise.resolve();
+    },
+  });
+  nodeVm.runInContext(sourceSection("function ensureAntigravityCommandCatalog(", "async function updateSkillMenu("), ctx);
+
+  // 1) 新建页冷启动：首次触发加载，不要求先输入 /。
+  ctx.ensureAntigravityCommandCatalog();
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0][0], "antigravity:antigravity:local:project:proj-a");
+
+  // 2) 在途去重：同作用域请求未结束时不重复发起。
+  requests.set("antigravity:antigravity:local:project:proj-a", Promise.resolve());
+  ctx.ensureAntigravityCommandCatalog({ interactive: true });
+  assert.equal(loaded.length, 1);
+  requests.clear();
+
+  // 3) 失败退避期：后台自动探测尊重退避，用户主动点开 + 菜单（interactive: true）立即重试。
+  retryAt.set("antigravity:antigravity:local:project:proj-a", Date.now() + 60_000);
+  ctx.ensureAntigravityCommandCatalog();
+  assert.equal(loaded.length, 1);
+  ctx.ensureAntigravityCommandCatalog({ interactive: true });
+  assert.equal(loaded.length, 2);
+  retryAt.clear();
+
+  // 4) 缓存可用时直接 applySkillCatalog，不再发网络请求。
+  usable = true;
+  catalogs.set("antigravity:antigravity:local:project:proj-a", { nativeCapabilities: { goal: true } });
+  ctx.ensureAntigravityCommandCatalog();
+  assert.equal(loaded.length, 2);
+  assert.equal(applied.length, 1);
+  usable = false;
+
+  // 5) 已有会话已明确 nativeCapabilities.goal（true/false）时直接跳过，不重复探测。
+  ctx.creating = false;
+  ctx.selectedId = "antigravity-t1";
+  ctx.thread = { id: "antigravity-t1", nativeCapabilities: { goal: true } };
+  ctx.ensureAntigravityCommandCatalog({ interactive: true });
+  assert.equal(loaded.length, 2);
+
+  // 6) 已有会话尚未探测（goal 为 null）时触发探测。
+  ctx.thread = { id: "antigravity-t1", nativeCapabilities: { goal: null } };
+  ctx.ensureAntigravityCommandCatalog();
+  assert.equal(loaded.length, 3);
+
+  // 校验 shell.js（+ 点击/键盘）、new-chat.js（新建切实例/项目）与 selection.js（未探测历史会话）均已接线。
+  assert.match(remoteSource.moduleText("features/shell.js"), /add\.onclick = \(\) => \{\s*ensureAntigravityCommandCatalog\(\{ interactive: true \}\);/);
+  assert.match(remoteSource.moduleText("features/composer/new-chat.js"), /ensureAntigravityCommandCatalog\(\)/);
+  assert.match(remoteSource.moduleText("features/conversation/selection.js"), /ensureAntigravityCommandCatalog\(\)/);
+});
+
 test("Claude 与 Codex 均显示独立提示词优化，不依赖原生连接并保留恢复、附件和写入限制", async () => {
   for (const backend of ["claude", "codex"]) {
     const h = independentPromptOptimizationHarness(backend), { context, control, prompt } = h;
@@ -23745,6 +23909,44 @@ test("Claude 压缩与发送消息一样触发所选模型切换，选择未变�
   await context.compactContext();
   assert.equal(context.selectedModel, "claude-haiku-5-5");
   assert.deepEqual(notices.at(-1), ["所选模型未在当前 Claude 的可用模型列表中", true]);
+
+  // Antigravity 与 Claude 一致：压缩前透传新选模型与思考深度，空闲受理后同步 thread 模型避免清空覆盖时闪回旧模型；
+  // 执行中入队（deliveryState: "queued"）不提前改写当前轮模型，待出队开始压缩时经 thread/settings/updated 更新。
+  context.selectedId = "antigravity-thread";
+  context.thread = { id: "antigravity-thread", model: "gemini-4-neon", reasoningEffort: "medium", compaction: {} };
+  context.currentThreadDisplay = () => context.thread;
+  context.isClaude = () => false;
+  context.isAntigravity = () => true;
+  context.api = async (path, body) => {
+    calls.push([path, body]);
+    return { state: "completed", result: { ok: true, model: "gemini-4-pro", reasoningEffort: "high" } };
+  };
+  calls.length = 0;
+  Object.assign(context, { selectedModel: "gemini-4-pro", selectedEffort: "high", modelChoiceVersion: 0 });
+  await context.compactContext();
+  assert.deepEqual({ ...calls.at(-1)[1] }, { threadId: "antigravity-thread", model: "gemini-4-pro", reasoningEffort: "high" });
+  assert.equal(context.thread.model, "gemini-4-pro");
+  assert.equal(context.thread.reasoningEffort, "high");
+  assert.equal(context.selectedModel, "");
+  assert.equal(context.selectedEffort, "");
+
+  // 入队压缩不提前篡改正在运行轮次的 thread.model。
+  context.api = async (path, body) => {
+    calls.push([path, body]);
+    return { state: "completed", result: { ok: true, deliveryState: "queued" } };
+  };
+  calls.length = 0;
+  Object.assign(context, { selectedModel: "gemini-4-flash", selectedEffort: "low", modelChoiceVersion: 0 });
+  await context.compactContext();
+  assert.deepEqual({ ...calls.at(-1)[1] }, { threadId: "antigravity-thread", model: "gemini-4-flash", reasoningEffort: "low" });
+  assert.equal(context.thread.model, "gemini-4-pro", "入队压缩尚未执行，不应提前改写当前活跃轮次模型");
+
+  // Codex 仍不透传 model/reasoningEffort。
+  context.isAntigravity = () => false;
+  calls.length = 0;
+  Object.assign(context, { selectedModel: "gpt-6", selectedEffort: "xhigh", modelChoiceVersion: 0 });
+  await context.compactContext();
+  assert.deepEqual({ ...calls.at(-1)[1] }, { threadId: "antigravity-thread" });
 });
 
 async function nativeProjectMenuFixture() {

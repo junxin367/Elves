@@ -22,7 +22,7 @@ import {
   setSelectedSkills, setSkillChoices, setSkillLoadVersion, setSkillLoading, setSkillRenderVersion,
   setSkillScope, skillLoadVersion, skillRenderVersion
 } from "./skill-catalog.js";
-import { scheduleCatalogRefresh } from "./skills.js";
+import { ensureAntigravityCommandCatalog, scheduleCatalogRefresh } from "./skills.js";
 import { setSelectedGoal } from "../goal/state.js";
 import { backendAvailable, isAntigravity, isClaude } from "../session/capabilities.js";
 import { stream } from "../session/connection-state.js";
@@ -71,6 +71,7 @@ export function setCreationBackend(instanceId) {
   renderMessages();
   setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
   updateComposer(); renderApprovals();
+  if (typeof ensureAntigravityCommandCatalog === "function") ensureAntigravityCommandCatalog();
 }
 
 export function resetComposerOptions() {
@@ -85,4 +86,6 @@ export function resetComposerOptions() {
   setAppliedSkillCatalog(setAppliedGlobalSkills(null));
   closeComposerMenus();
   scheduleCatalogRefresh();
+  if (creating && isAntigravity() && typeof ensureAntigravityCommandCatalog === "function")
+    ensureAntigravityCommandCatalog();
 }

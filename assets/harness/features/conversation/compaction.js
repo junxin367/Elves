@@ -14,7 +14,7 @@ import {
 } from "../composer/options-state.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
 import { pending } from "./pending-state.js";
-import { claudeNativeQueue, isActiveThread, isClaude, privateInputScope, threadReadOnly } from "../session/capabilities.js";
+import { claudeNativeQueue, isActiveThread, isAntigravity, isClaude, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 
 export let compactionVersion = 0;
@@ -316,12 +316,11 @@ async function recoverCompaction(id) {
 }
 // 用户要求压缩与发送消息、/goal 一样触发所选模型切换：菜单里选的模型和思考深度只是本地选择，
 // 不随压缩请求带上就不会切到 CLI，压缩会沿用旧模型而界面仍显示新选择。
-// 仅 Claude 且选择与会话当前设置不同才带上（同值切换是空操作，不应因模型目录暂不可用而阻断压缩）；
+// Claude 与 Antigravity 均支持服务端压缩前先应用所选模型/思考深度（分别对应 claude_controls.rs 与 antigravity/mod.rs::start_compaction），
+// 仅在选择与会话当前设置不同时带上（同值切换是空操作，不应因模型目录暂不可用而阻断压缩）；
 // 切换了模型时思考深度一并带上，避免服务端按“换模型即清空深度”处理而与界面显示不一致。
-// 服务端在发 /compact 之前先应用，应用失败则不压缩并返回错误；对应 claude_controls.rs 的 native_command_action
-// 与 composer.js 的发送载荷。
 export function compactionModelChoice() {
-  if (!isClaude()) return null;
+  if (!isClaude() && !(typeof isAntigravity === "function" && isAntigravity())) return null;
   const display = currentThreadDisplay();
   const model = selectedModel && !modelIdentityMatches(selectedModel, display?.model) ? selectedModel : "";
   const reasoningEffort = selectedEffort && (model || selectedEffort !== (display?.reasoningEffort || ""))
@@ -357,6 +356,14 @@ export async function compactContext() {
     // 仅确认受理或入队后清除覆盖；明确失败保留选择，菜单后来的新选择有独立版本，不能被旧回执清掉。
     if (choice && receipt.state === "completed" && receipt.result?.ok !== false
         && selectedId === id && choiceVersion === modelChoiceVersion) {
+      // Antigravity 空闲态压缩已将本次所选模型/思考深度落盘并切到 ACP；清掉本地覆盖前先同步到 thread，避免模型按钮闪回旧值。
+      if (receipt.result?.deliveryState !== "queued" && thread?.id === id
+          && typeof isAntigravity === "function" && isAntigravity()) {
+        if (typeof receipt.result?.model === "string" && receipt.result.model) thread.model = receipt.result.model;
+        else if (choice.model) thread.model = choice.model;
+        if (typeof receipt.result?.reasoningEffort === "string") thread.reasoningEffort = receipt.result.reasoningEffort;
+        else if (choice.reasoningEffort) thread.reasoningEffort = choice.reasoningEffort;
+      }
       if (selectedModel === choiceModel) setSelectedModel("");
       if (selectedEffort === choiceEffort) setSelectedEffort("");
     }

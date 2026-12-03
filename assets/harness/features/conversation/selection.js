@@ -37,6 +37,7 @@ import { renderSelectedSkills } from "../composer/selected-skills.js";
 import { setSelectedSkills } from "../composer/skill-catalog.js";
 import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
 import { reloadScheduledMessages } from "../composer/scheduled-message.js";
+import { ensureAntigravityCommandCatalog } from "../composer/skills.js";
 import { compactionVersion, currentCompaction, normalizeCompaction, reconcileCompaction } from "./compaction.js";
 import {
   notifiedPassiveStartedAtMs, notifiedPassiveTurnId, notifiedStatus, notifiedTokenUsage,
@@ -431,6 +432,11 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     $("#thread-path").textContent = threadLocation(thread);
     syncEditableMessageMetadata();
     updateComposer(); renderApprovals();
+    if (thread.backend === "antigravity" && thread.viewKind !== "subagent"
+        && typeof thread.nativeCapabilities?.goal !== "boolean"
+        && typeof ensureAntigravityCommandCatalog === "function") {
+      ensureAntigravityCommandCatalog();
+    }
     if (historyInitialized) scheduleMessages();
     if (liveFresh) {
       const currentLive = typeof getLiveThreadStore === "function"

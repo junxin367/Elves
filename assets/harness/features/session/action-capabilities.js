@@ -17,6 +17,15 @@ export function claudeCommandSupported(name) {
   return typeof catalog?.[name] === "boolean" ? catalog[name]
     : !creating && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
 }
+// 新建会话三端均不可执行压缩，统一在 + 与 / 菜单稳定展示禁用态“压缩”（与“定时发送”一致）；
+// 仅在当前 Claude 实例目录已明确返回 compact === false 时隐藏，避免目录加载前后菜单跳动。
+export function claudeCompactMenuVisible() {
+  if (creating) {
+    const catalog = modelsScope === modelContextKey() ? modelDefaults.nativeCapabilities : null;
+    return catalog?.compact !== false;
+  }
+  return claudeCommandSupported("compact");
+}
 function antigravitySkillCatalogRecord() {
   const instanceId = activeInstanceId();
   if (!instanceId) return null;

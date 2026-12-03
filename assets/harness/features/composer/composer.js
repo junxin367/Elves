@@ -107,7 +107,7 @@ import { reloadQueue } from "../queue/queue.js";
 import { restoreUnfinishedQueuedMessageEdit, submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
 import { editingQueuedMessage, queueVersion, queuedEditActions } from "../queue/state.js";
-import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
+import { antigravityCommandSupported, claudeCommandSupported, claudeCompactMenuVisible } from "../session/action-capabilities.js";
 import {
   activeBackend, antigravityThreadId, backendCapability, claudeNativeQueue, claudeThreadId, isActiveThread,
   isAntigravity, isClaude, privateInputScope, queueCapability, serviceSideThread, temporarySideThread,
@@ -397,12 +397,15 @@ export function updateComposer({ followEnd = false } = {}) {
       action: chooseComposerLocalInputs
     }] : []),
     { value: "images", label: "图片", icon: "image", disabled: deleting || !composerCanAddImages(), action: chooseComposerImages }
-  // 用户要求临时侧边直接移除“目标”按钮，/ 菜单需同步隐藏；Antigravity ACP 不支持手动压缩，目标入口按 ACP 动态能力探测开放。
+  // 用户要求临时侧边直接移除“目标”按钮，/ 菜单需同步隐藏；三端新建页均稳定展示禁用态“压缩”（除非实例明确不支持），Antigravity 目标入口按 ACP 动态能力探测开放。
   ].filter(option => (option.value !== "goal" || !temporarySideThread())
-    && (!isAntigravity() || option.value !== "compact")
+    && (!isAntigravity() || option.value !== "compact" || thread?.capabilities?.compact !== false)
     && (!isAntigravity() || option.value !== "goal"
       || typeof antigravityCommandSupported === "function" && antigravityCommandSupported("goal"))
-    && (!isClaude() || !["compact", "goal"].includes(option.value) || claudeCommandSupported(option.value)));
+    && (!isClaude()
+      || (option.value === "compact"
+        ? (typeof claudeCompactMenuVisible === "function" ? claudeCompactMenuVisible() : claudeCommandSupported("compact"))
+        : option.value !== "goal" || claudeCommandSupported("goal"))));
   add.disabled = add.menuOptions.every(option => option.disabled);
   if (activePopup?.trigger === add) renderPopup({ skipUnchanged: true });
   // 用户要求从其他实例切换到 Claude/Antigravity 时仍能正常发送图片；先同步附件禁用态，再自动把暂存原图转为内联图。

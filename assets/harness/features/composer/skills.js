@@ -47,7 +47,7 @@ import { goalComposerReason, selectGoalCommand } from "../goal/composer.js";
 import { goalCommandMatches, selectedGoal } from "../goal/state.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
-import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
+import { antigravityCommandSupported, claudeCommandSupported, claudeCompactMenuVisible } from "../session/action-capabilities.js";
 import { backendCapability, isAntigravity, isClaude, privateInputScope, queueCapability, temporarySideThread, threadForkAllowed, threadReadOnly } from "../session/capabilities.js";
 import { activeInstanceId } from "../session/instances.js";
 import { cacheDisplayData, currentThreadDisplay, optionalCachedRead, readScope } from "../session/thread-cache.js";
@@ -74,7 +74,7 @@ export function slashMenuEntries(query = slashQuery()) {
     .map(skill => ({ type: "skill", enabled: true, skill })));
   if (compactCommandMatches(query.query)
       && (!isAntigravity() || thread?.capabilities?.compact !== false)
-      && (!isClaude() || claudeCommandSupported("compact")))
+      && (!isClaude() || (typeof claudeCompactMenuVisible === "function" ? claudeCompactMenuVisible() : claudeCommandSupported("compact"))))
     entries.push({ type: "compact", enabled: compactCommandAvailable() });
   // 用户要求分支紧接“压缩”并与回复菜单同名；保留旧搜索词，不支持的会话不显示禁用占位。
   if (threadForkAllowed() && ["fork", "分支到新聊天", "在新聊天中分支"].some(value => value.includes(query.query)))
@@ -384,6 +384,22 @@ export async function refreshSkillCatalog({ reload = true } = {}) {
   if (!reload) return;
   const context = activeSkillCatalogContext();
   if (context) await loadSkillChoices(context.scope, context.payload, { force: true });
+}
+// Antigravity 原生 /goal 能力须按当前会话/项目工作区经 ACP available_commands_update 动态探测；
+// 进入新建会话、打开未探测历史会话或打开“+”菜单时静默触发，避免必须先输入 / 才在“+”菜单出现“目标”。
+export function ensureAntigravityCommandCatalog({ interactive = false } = {}) {
+  if (!isAntigravity() || !session || !connected || threadReadOnly()) return;
+  if (!creating && thread?.id === selectedId && typeof thread?.nativeCapabilities?.goal === "boolean") return;
+  const context = activeSkillCatalogContext();
+  if (!context) return;
+  const key = skillScopeKey(context.scope);
+  if (skillCatalogUsable(context.scope)) {
+    applySkillCatalog(skillCatalogs.get(key), context.scope);
+    return;
+  }
+  if (skillCatalogRequests.has(key)) return;
+  if (!interactive && Date.now() < (skillCatalogRetryAt.get(key) || 0)) return;
+  void loadSkillChoices(context.scope, context.payload).catch(() => {});
 }
 export async function updateSkillMenu() {
   // 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开。

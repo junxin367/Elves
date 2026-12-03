@@ -6194,6 +6194,7 @@ impl Antigravity {
             c.permission_mode.clone(),
         );
         Self::apply_acp_options(&runtime, &mut c, payload).await?;
+        let mut settings_changed = false;
         let active_after_options = {
             let mut saved = self.saved.lock().await;
             let conv = saved
@@ -6203,6 +6204,7 @@ impl Antigravity {
             if conv.compacting() || conv.active() {
                 true
             } else {
+                settings_changed = conv.model != c.model || conv.effort != c.effort;
                 conv.model = c.model.clone();
                 conv.effort = c.effort.clone();
                 conv.permission_mode = c.permission_mode.clone();
@@ -6222,6 +6224,17 @@ impl Antigravity {
             )
             .await;
             return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束"));
+        }
+        if settings_changed {
+            // 手动压缩前顺带应用了输入区新选的模型或思考深度时，同步广播给各客户端刷新模型按钮（含排队压缩出队场景）。
+            self.publish(json!({
+                "method": "thread/settings/updated",
+                "params": {
+                    "threadId": thread_id,
+                    "model": c.model,
+                    "reasoningEffort": c.effort,
+                }
+            }));
         }
 
         let original_model = c.model.clone();
@@ -6436,6 +6449,8 @@ impl Antigravity {
             "threadId": thread_id,
             "backend": "antigravity",
             "compaction": compaction_state,
+            "model": original_model,
+            "reasoningEffort": original_effort,
         }))
     }
 
@@ -11811,6 +11826,43 @@ mod tests {
         let reopened = Antigravity::new(dir.path()).unwrap();
         let history = reopened.history_authorized(&json!({"threadId":"antigravity-audit"}), None).await.unwrap();
         assert_eq!(history["data"][0]["error"], c.turns[0]["error"]);
+    }
+
+    #[tokio::test]
+    async fn agy_start_compaction_applies_selected_model_and_publishes_settings_update() {
+        let script = r#"if(q.method==='session/set_config_option')console.log(JSON.stringify({id:q.id,result:{configOptions:[{id:'thought_level',currentValue:'medium'}]}}));else if(q.method==='session/prompt')setTimeout(()=>console.log(JSON.stringify({id:q.id,result:{stopReason:'end_turn'}})),40);else console.log(JSON.stringify({id:q.id,result:{}}));"#;
+        let (_dir, ag, auth, rt) = audit_fixture(script, false, true).await;
+        let tid = "antigravity-audit";
+        let resp = ag
+            .command(
+                "compact",
+                &json!({
+                    "threadId": tid,
+                    "model": "gemini-4-pro",
+                    "reasoningEffort": "xhigh"
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp["model"], "gemini-4-pro");
+        assert_eq!(resp["reasoningEffort"], "xhigh");
+        let conv = ag.conversation(tid).await.unwrap();
+        assert_eq!(conv.model, "gemini-4-pro");
+        assert_eq!(conv.effort, "xhigh");
+        {
+            let events = ag.published_events.lock().unwrap();
+            assert!(
+                events.iter().any(|ev| ev["method"] == "thread/settings/updated"
+                    && ev["params"]["threadId"] == tid
+                    && ev["params"]["model"] == "gemini-4-pro"
+                    && ev["params"]["reasoningEffort"] == "xhigh"),
+                "手动压缩应用新模型/思考深度后必须广播 thread/settings/updated"
+            );
+        }
+        // 等待后台压缩任务收尾再关闭 mock client，避免悬空日志干扰。
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        rt.client.close().await;
     }
 
     #[tokio::test]

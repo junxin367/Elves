@@ -53,7 +53,8 @@ import { moveSlashIndex, skillIndex } from "./composer/skill-catalog.js";
 import { warmSessionOnInput } from "./composer/warm.js";
 import { openScheduledMessagePicker } from "./composer/scheduled-message.js";
 import {
-  handlePromptInput, renderSkillMenu, selectCompactCommand, selectForkCommand, selectPromptOptimizationCommand, slashMenuEntries, updateSkillMenu
+  ensureAntigravityCommandCatalog, handlePromptInput, renderSkillMenu, selectCompactCommand, selectForkCommand,
+  selectPromptOptimizationCommand, slashMenuEntries, updateSkillMenu
 } from "./composer/skills.js";
 import {
   followMessages, historyScrollTop, setFollowMessages, setHistoryScrollTop, updateScrollControl
@@ -219,12 +220,15 @@ export function shell() {
   add.popupClassName = "composer-add-popup";
   add.popupWidth = 300;
   add.onclick = () => {
+    ensureAntigravityCommandCatalog({ interactive: true });
     togglePopup(add);
     if (activePopup?.trigger === add) activePopup.list.querySelector("button:not(:disabled)")?.focus();
   };
   add.onkeydown = event => {
     if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-      event.preventDefault(); openPopup(add, { edge: event.key === "ArrowUp" ? "last" : "first" });
+      event.preventDefault();
+      ensureAntigravityCommandCatalog({ interactive: true });
+      openPopup(add, { edge: event.key === "ArrowUp" ? "last" : "first" });
       if (document.activeElement === add) activePopup?.list.querySelector("button:not(:disabled)")?.focus();
     }
   };
