@@ -98,8 +98,9 @@ export function icon(name) {
     steer: '<path d="M4 5v5a4 4 0 0 0 4 4h12m-5-5 5 5-5 5"/>',
     retry: '<path d="M3 10a9 9 0 1 1 2.4 8"/><path d="M3 4v6h6"/>',
     terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/>',
-    // 用户确认方案 A：折叠过程行运行中思考态保留柔化图标槽，消除与操作态切换时的 22px 水平跳动。
-    thinking: '<path d="M12 4a6.5 6.5 0 0 0-3.8 11.77c.53.4.8.95.8 1.56V18h6v-.67c0-.61.27-1.16.8-1.56A6.5 6.5 0 0 0 12 4Z"/><path d="M9.5 21h5"/>',
+    // 用户确认方案 A：折叠过程行运行中思考态保留柔化图标槽，消除与操作态切换时的 22px 水平跳动；
+    // 路径纵坐标居中于 24×24 画布（y=3.5..20.5，中点 12），与同行文字中轴对齐。
+    thinking: '<path d="M12 3.5a6.5 6.5 0 0 0-3.8 11.77c.53.4.8.95.8 1.56V17.5h6v-.67c0-.61.27-1.16.8-1.56A6.5 6.5 0 0 0 12 3.5Z"/><path d="M9.5 20.5h5"/>',
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/>',
     // 用户确认右上格换为后台命令图标并柔和呼吸；9/24 的缩放只作用于该格，左下侧边未读独立保留。
     tools: '<rect x="3" y="3" width="6" height="6" rx="2"/><rect class="session-tools-upper-right" x="15" y="3" width="6" height="6" rx="2"/><g class="session-tools-background-task"><g transform="translate(13.5 1.5) scale(.375)" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></g></g><rect class="session-tools-lower-left" x="3" y="15" width="6" height="6" rx="2"/><rect x="15" y="15" width="6" height="6" rx="2"/><circle class="session-tools-unread-dot" cx="6" cy="18" r="3"/>',
@@ -112,7 +113,8 @@ export function icon(name) {
     // 队列更多菜单暂停项复用标准 1.6px 线宽，与同菜单编辑、删除图标视觉统一。
     pauseMenu: '<path d="M8 5v14M16 5v14"/>',
     play: '<path d="m8 4 12 8-12 8Z"/>',
-    wrench: '<path d="M14.7 6.3a4 4 0 0 0-5-5l2.1 2.1-2.4 2.4-2.1-2.1a4 4 0 0 0 5 5L4 17l3 3 8.3-8.3a4 4 0 0 0 5-5l-2.1 2.1-2.4-2.4 2.1-2.1Z"/>',
+    // 路径在 24×24 画布内居中校正（原 y=1.12..20 偏上约 1.44），消除技能读取行左侧扳手偏高的问题。
+    wrench: '<path d="M14.5 7.75a4 4 0 0 0-5-5l2.1 2.1-2.4 2.4-2.1-2.1a4 4 0 0 0 5 5L3.8 18.45l3 3 8.3-8.3a4 4 0 0 0 5-5l-2.1 2.1-2.4-2.4 2.1-2.1Z"/>',
     fileChange: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6M8 14h8m-4-4v8"/>',
     stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>',
     model: '<path d="m12 3 7.5 4.3v8.7L12 20.3 4.5 16V7.3Z"/><path d="m4.5 7.3 7.5 4.4 7.5-4.4M12 11.7v8.6"/>',

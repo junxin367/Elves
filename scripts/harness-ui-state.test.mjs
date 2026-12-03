@@ -20484,6 +20484,13 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.match(cssText, /\.turn>\.activity-error-details>\.activity-error-summary>\.reconnecting-chevron\{margin-top:calc\(\(1\.65em - 12px\)\/2\);margin-top:calc\(\(1lh - 12px\)\/2\)\}/, "主会话流顶层可展开过程错误折叠箭头须按 1.65 行高居中");
   assert.match(cssText, /\.turn-error-retry-inline\{[^}]*vertical-align:middle;/, "终态错误内联重试按钮须使用 vertical-align:middle 避免基线撑高首行导致左侧图标错位");
   assert.doesNotMatch(cssText, /\.(?:turn-error-icon|activity-error-icon)\{[^}]*margin-top:/, "错误左侧图标容器不得使用固定 margin-top 硬编码偏移");
+  assert.match(cssText, /\.tool-state\{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 14px;line-height:1;text-align:center\}/, "过程明细状态符须在 14px 槽位内水平垂直居中");
+  assert.match(cssText, /\.command-group-panel>\.tool-item>summary\{[^}]*line-height:1\.45\}/, "展开过程明细行须使用无单位行高 1.45 适配全字号");
+  assert.match(cssText, /\.command-group-panel>\.tool-item>summary>\.ui-icon:not\(\.tool-chevron\):not\(\.command-chevron\)\{width:14px;height:14px;flex:0 0 14px\}/, "展开过程明细前置图标须限定排除折叠箭头并固定 14px 正方形槽位");
+  assert.match(cssText, /\.command-group-panel>\.tool-item>summary>\.tool-state\.spinner\{margin-inline:1px\}/, "展开过程明细 12px 旋转环须在 14px 左槽中水平居中");
+  assert.match(cssText, /\.command-item>summary>\.command-chevron\{width:12px;height:12px;flex:0 0 12px;/, "命令折叠箭头须锁定 12px 正方形尺寸");
+  assert.match(cssText, /\.fork-source\{display:flex;align-items:flex-start;gap:6px;[^}]*line-height:1\.5;text-align:left;/, "继续自聊天入口折行时须顶对齐首行");
+  assert.match(cssText, /\.fork-source>\.ui-icon\{width:16px;height:16px;flex:0 0 16px;margin-top:calc\(\(1\.5em - 16px\)\/2\);margin-top:calc\(\(1lh - 16px\)\/2\)\}/, "继续自聊天左侧图标须按首行行高居中");
 
   const loadedThemeSource = await loadHarnessAppSource();
   const themeApi = nodeVm.runInNewContext(

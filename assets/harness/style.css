@@ -1626,8 +1626,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 @keyframes context-compaction-pulse{50%{opacity:.28}}
 @media(prefers-reduced-motion:reduce){.context-compaction[role=status] .transcript-event-icon{animation:none}}
 .tool-body>.text-button{display:block;margin:0 14px 10px;font-size:.78571rem}
-.tool-state{width:12px;flex-shrink:0}
+/* 过程明细状态符（! / ■ / ? / ✓）与 14px 图标同宽并水平垂直居中，spinner 保持 12px 正圆。 */
+.tool-state{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 14px;line-height:1;text-align:center}
 .spinner{display:inline-block;width:12px;height:12px;border:1.5px solid var(--line);border-top-color:var(--muted);border-right-color:var(--muted);border-radius:50%;animation:thread-spin 1s linear infinite;flex-shrink:0}
+.tool-state.spinner{width:12px;height:12px;flex:0 0 12px}
 /* 用户要求会话内容流光每行统一只显示单个流光，长行首尾呼应、短行避免过于频繁：
  * 1. 保留底色 var(--muted) + 经明暗可读性校正的 var(--accent-text, var(--accent)) 轻主题微光 9 色标钟形波束；
  * 2. 以 @property --working-shimmer-progress (0 -> 1, 2.5s linear) 驱动双层 no-repeat 固定宽度光束（--working-shimmer-beam: 11em），
@@ -1713,11 +1715,14 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .command-group-panel{min-width:0;margin:2px 0 6px;padding:0}
 .command-group-panel>.tool-item{min-width:0;margin:0;border-radius:4px}
 .command-group-panel>.tool-item:last-child{margin-bottom:0}
-.command-group-panel>.tool-item>summary{min-width:0;min-height:28px;padding:3px 0;gap:6px;font-size:1rem;line-height:20px}
+/* 展开过程明细行：使用无单位行高 1.45 随界面字号缩放；前置图标限定排除右侧折叠箭头并锁定 14px 槽位，
+ * 避免与 .generic-tool-item/.tool-chevron/.command-chevron 特指度冲突造成矩形变形，spinner 左右各留 1px 与 14px 槽位居中对齐。 */
+.command-group-panel>.tool-item>summary{min-width:0;min-height:28px;padding:3px 0;gap:6px;font-size:1rem;line-height:1.45}
 .command-group-panel>.tool-item>summary strong{font-size:inherit;font-weight:400}
 .command-group-panel>.tool-item .tool-description{min-width:0;font-family:inherit;font-size:inherit}
 .command-group-panel>.command-item .tool-description{font-family:Consolas,monospace;font-size:.92857rem}
-.command-group-panel>.tool-item>summary>.ui-icon{width:14px;height:14px;flex-shrink:0}
+.command-group-panel>.tool-item>summary>.ui-icon:not(.tool-chevron):not(.command-chevron){width:14px;height:14px;flex:0 0 14px}
+.command-group-panel>.tool-item>summary>.tool-state.spinner{margin-inline:1px}
 @media(hover:none),(max-width:760px){.command-group-summary,.thinking-status{min-height:32px}}
 @media(prefers-reduced-motion:reduce){.command-group-title.working-label{color:inherit;-webkit-text-fill-color:currentColor}.command-group-chevron{transition:none}}
 @media(prefers-reduced-motion:reduce){.command-group-title.is-entering,.command-group-title.is-exiting,.command-group-title.working-label.is-entering,.command-group-state>.ui-icon.is-entering,.command-group-state>.ui-icon.is-exiting{animation:none}.command-group-title.is-exiting,.command-group-state>.ui-icon.is-exiting{display:none}.command-group-state{transition:none}}
@@ -1849,7 +1854,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .reasoning-item .tool-description:empty{display:none}
 .reasoning-output{font-family:inherit;font-size:.85714rem;line-height:1.5;white-space:normal;max-height:8.75rem}
 .command-item>summary>small:empty{display:none}
-.command-item>summary>.command-chevron{width:12px;height:12px;flex-shrink:0;opacity:.7;transform:rotate(-90deg);transition:transform var(--duration-control)}
+.command-item>summary>.command-chevron{width:12px;height:12px;flex:0 0 12px;opacity:.7;transform:rotate(-90deg);transition:transform var(--duration-control)}
 .command-item[open]>summary>.command-chevron{transform:rotate(0deg)}
 .command-item[open]{border-color:transparent;background:transparent}
 .command-group-panel>.command-item[open]>summary{padding-left:0;padding-right:0}
@@ -2012,8 +2017,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 /* 用户要求回复悬停后显示 ⋯；键盘焦点及已打开菜单保持可见，触屏始终可操作。 */
 .message-more-button{opacity:0;transition:opacity var(--duration-control)}
 .agent-message:hover .message-more-button,.agent-message:focus-within .message-more-button,.message-more-button[aria-expanded="true"]{opacity:1}
-.fork-source{display:flex;align-items:center;gap:6px;max-width:100%;margin:0 auto 20px;padding:6px 10px;overflow-wrap:anywhere}
-.fork-source>.ui-icon{width:16px;height:16px;flex-shrink:0}
+/* 继续自聊天入口标题较长折行时保持左侧 16px 图标与首行垂直居中（1lh，旧版 WebView 回退 1.5em 须与 line-height:1.5 同步）。 */
+.fork-source{display:flex;align-items:flex-start;gap:6px;max-width:100%;margin:0 auto 20px;padding:6px 10px;line-height:1.5;text-align:left;overflow-wrap:anywhere}
+.fork-source>.ui-icon{width:16px;height:16px;flex:0 0 16px;margin-top:calc((1.5em - 16px)/2);margin-top:calc((1lh - 16px)/2)}
 @media(hover:none),(max-width:760px){.message-more-button{opacity:1}}
 .message-editor{width:100%;min-width:0;margin:0;padding:12px 14px;box-sizing:border-box;background:var(--hover);border-radius:18px}
 .message-editor-input{display:block;box-sizing:border-box;width:100%;min-height:54px;max-height:var(--prompt-editor-max-height);overflow-y:hidden;margin:0;padding:0;resize:none;border:0;outline:0;background:transparent;color:var(--text);font:inherit;line-height:1.625}
