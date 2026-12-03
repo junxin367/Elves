@@ -32,7 +32,7 @@ import { draftKey, rememberDraft } from "../composer/drafts.js";
 import { reconcileRemoteFastPreference } from "../composer/model-catalog.js";
 import { resetComposerOptions } from "../composer/new-chat.js";
 import { fastModeVersion } from "../composer/options-state.js";
-import { requestPromptEndFocus, syncRequestedPromptEndFocus } from "../composer/prompt-editor.js";
+import { focusPromptEnd, requestPromptEndFocus, syncRequestedPromptEndFocus } from "../composer/prompt-editor.js";
 import { renderSelectedSkills } from "../composer/selected-skills.js";
 import { setSelectedSkills } from "../composer/skill-catalog.js";
 import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
@@ -132,7 +132,8 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(null);
   renderSidebar(); updateComposer();
   rememberReadingPosition();
-  if (focus) $("#prompt").focus();
+  // 与切已有会话共用跨端焦点策略：PC 空框自动聚焦、有草稿置末尾，Android 与纯触屏空框不误唤起软键盘。
+  if (focus) focusPromptEnd($("#prompt"), { allowEmpty: true });
 }
 export function canSelectRelatedView(view, id) {
   if (!view) return true;

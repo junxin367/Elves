@@ -22898,7 +22898,7 @@ test("Token 减少动态效果时直接更新，等待新轮次数据也不会�
   assert.equal(h.text(), "48tk/s  本轮 21步 1.1M  总 5M");
 });
 
-function promptEndFocusHarness() {
+function promptEndFocusHarness({ android = false, elvesClient = false, coarseTouch = false } = {}) {
   const listeners = new Map(), restores = [], resized = [];
   const events = {
     addEventListener(name, action) {
@@ -22915,6 +22915,9 @@ function promptEndFocusHarness() {
     focus(options) { ++this.focusCalls; this.focusOptions = options; document.activeElement = this; } };
   const context = nodeVm.createContext({ document, window: events, selectedId: "thread-b", selectionVersion: 2,
     session: { device: { id: "device", createdAtMs: 1 } }, pageLeaving: false, dialog: false, inert: false, tokenOnly: false,
+    isAndroidContainer: () => android,
+    isElvesClient: () => elvesClient,
+    matchMedia: query => ({ matches: /\(hover:\s*none\)\s*and\s*\(pointer:\s*coarse\)/.test(query) ? coarseTouch : false }),
     $: () => prompt, privateInputScope: value => JSON.stringify(value.device),
     setPromptSelection: (...values) => restores.push(values),
     resizeEditorInput: (...values) => resized.push(values) });
@@ -22923,7 +22926,7 @@ function promptEndFocusHarness() {
     emit(name) { for (const action of [...listeners.get(name) || []]) action(); } };
 }
 
-test("切换到有草稿的会话后只定位末尾一次，普通刷新不覆盖用户新选区", () => {
+test("切换到有草稿的会话后只定位末尾一次，空编辑框在 PC 端自动聚焦且触屏与 Android 不误弹软键盘", () => {
   const h = promptEndFocusHarness();
   h.context.requestPromptEndFocus();
   assert.equal(h.prompt.focusCalls, 1);
@@ -22934,32 +22937,61 @@ test("切换到有草稿的会话后只定位末尾一次，普通刷新不覆�
   h.context.syncRequestedPromptEndFocus();
   assert.equal(h.restores.length, 1);
   assert.ok([...h.listeners.values()].every(items => items.size === 0), "成功定位后释放监听");
-  const empty = promptEndFocusHarness();
-  empty.prompt.value = "";
-  empty.context.requestPromptEndFocus();
-  assert.equal(empty.prompt.focusCalls, 0, "空编辑框保持原焦点行为");
-  empty.context.tokenOnly = true;
-  empty.context.requestPromptEndFocus();
-  assert.equal(empty.restores[0][1], 0, "仅标签也按正文末尾定位，由选区函数越过不可编辑标记");
+
+  // PC 网页与 Elves 客户端：无内容会话切换后自动将光标放入编辑区。
+  for (const options of [{}, { elvesClient: true, coarseTouch: true }]) {
+    const empty = promptEndFocusHarness(options);
+    empty.prompt.value = "";
+    assert.equal(empty.context.focusPromptEnd(empty.prompt), false, "未传 allowEmpty 时保持原有有内容才聚焦契约");
+    empty.context.requestPromptEndFocus();
+    assert.equal(empty.prompt.focusCalls, 1, "PC 端空编辑框切换会话后应自动获得焦点");
+    assert.equal(empty.prompt.focusOptions.preventScroll, true);
+    assert.equal(empty.restores[0][1], 0);
+    assert.ok([...empty.listeners.values()].every(items => items.size === 0), "空编辑框聚焦成功后同样释放监听");
+  }
+
+  // Android 容器与纯触屏移动网页：空编辑框不自动聚焦以免弹出软键盘；有行内标签或正文时仍按原规则定位末尾。
+  for (const options of [{ android: true }, { coarseTouch: true }]) {
+    const mobileEmpty = promptEndFocusHarness(options);
+    mobileEmpty.prompt.value = "";
+    mobileEmpty.context.requestPromptEndFocus();
+    assert.equal(mobileEmpty.prompt.focusCalls, 0, "Android 与纯触屏空编辑框不自动聚焦");
+    mobileEmpty.context.tokenOnly = true;
+    mobileEmpty.context.requestPromptEndFocus();
+    assert.equal(mobileEmpty.prompt.focusCalls, 1);
+    assert.equal(mobileEmpty.restores[0][1], 0, "仅标签也按正文末尾定位，由选区函数越过不可编辑标记");
+  }
+
+  // PC 侧边标签 iframe：空编辑框不通过主聚焦自动抢焦点，由外层 codex-elves-side-panel-focus 统一控制。
+  const sidePanelEmpty = promptEndFocusHarness();
+  sidePanelEmpty.document.documentElement.dataset.workspaceSidePanel = "true";
+  sidePanelEmpty.prompt.value = "";
+  sidePanelEmpty.context.requestPromptEndFocus();
+  assert.equal(sidePanelEmpty.prompt.focusCalls, 0, "侧边标签 iframe 的空编辑框不应绕过外层面板主动抢焦点");
 });
 
 test("会话输入框延迟启用后才定位，等待期间的新操作和归属变化取消旧请求", () => {
-  const delayed = promptEndFocusHarness();
-  delayed.prompt.disabled = true;
-  delayed.context.requestPromptEndFocus();
-  assert.equal(delayed.restores.length, 0);
-  delayed.prompt.disabled = false;
-  delayed.context.syncRequestedPromptEndFocus();
-  assert.equal(delayed.restores.length, 1);
+  for (const initialValue of ["保留的多行草稿\n接着编辑", ""]) {
+    const delayed = promptEndFocusHarness();
+    delayed.prompt.value = initialValue;
+    delayed.prompt.disabled = true;
+    delayed.context.requestPromptEndFocus();
+    assert.equal(delayed.restores.length, 0);
+    delayed.prompt.disabled = false;
+    delayed.context.syncRequestedPromptEndFocus();
+    assert.equal(delayed.restores.length, 1);
+    assert.equal(delayed.restores[0][1], initialValue.length);
+  }
   for (const cancel of [
     h => h.emit("pointerdown"), h => h.emit("keydown"), h => h.emit("beforeinput"),
     h => h.emit("compositionstart"), h => h.emit("visibilitychange"), h => h.emit("blur"), h => h.emit("pagehide"),
     h => { h.context.selectedId = "thread-c"; }, h => { h.context.selectionVersion++; },
     h => { h.context.session.device.createdAtMs++; }, h => { h.context.pageLeaving = true; },
-    h => { h.context.dialog = true; }, h => { h.document.hidden = true; },
+    h => { h.context.dialog = true; }, h => { h.context.inert = true; }, h => { h.document.hidden = true; },
     h => { h.document.documentElement.dataset.workspaceSidePanelVisible = "false"; },
   ]) {
     const h = promptEndFocusHarness();
+    h.prompt.value = "";
     h.prompt.disabled = true; h.context.requestPromptEndFocus();
     cancel(h);
     h.prompt.disabled = false; h.context.syncRequestedPromptEndFocus();
@@ -22979,6 +23011,25 @@ test("会话切换在最终草稿恢复后请求末尾定位，同一会话刷�
   assert.deepEqual(requests, ["排队编辑的最新内容"], "必须在普通草稿被排队编辑接替后取最终内容");
   await h.context.selectThread("other", { force: true });
   assert.equal(requests.length, 1, "强制补读当前会话也不能重置光标");
+
+  // 异步恢复未完成排队编辑：若原焦点已位于编辑区，恢复内容后重新请求末尾定位；焦点在别处时不抢焦点。
+  const focusedRestore = unfinishedQueueEditHarness();
+  let refocusCount = 0;
+  focusedRestore.context.document = { activeElement: focusedRestore.prompt };
+  focusedRestore.context.requestPromptEndFocus = () => { ++refocusCount; };
+  assert.equal(focusedRestore.context.restoreUnfinishedQueuedMessageEdit(), true);
+  assert.equal(refocusCount, 1, "编辑区已获焦时异步恢复排队编辑应补回末尾定位请求");
+
+  const unfocusedRestore = unfinishedQueueEditHarness();
+  let unfocusedRefocus = 0;
+  unfocusedRestore.context.document = { activeElement: {} };
+  unfocusedRestore.context.requestPromptEndFocus = () => { ++unfocusedRefocus; };
+  assert.equal(unfocusedRestore.context.restoreUnfinishedQueuedMessageEdit(), true);
+  assert.equal(unfocusedRefocus, 0, "焦点不在编辑区时异步恢复排队编辑不得抢回焦点");
+
+  // startNewChat 统一走 focusPromptEnd(..., { allowEmpty: true })，与切会话共用跨端焦点策略。
+  assert.match(remoteSource.moduleText("features/conversation/selection.js"),
+    /if \(focus\) focusPromptEnd\(\$\("#prompt"\), \{ allowEmpty: true \}\);/);
 });
 
 test("独立客户端切回前台时恢复编辑框焦点和光标，其他控件不抢焦点", () => {
@@ -37243,6 +37294,7 @@ test("七轮终审回归：SharedWorker 升级 v3 与 ready.rpc 能力协商防�
     globalThis.WebSocket = origWs;
   }
 });
+
 test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态流光、finalMessageIndex 与流式打底", async () => {
   const historyViewSrc = await readFile(
     new URL("../assets/harness/features/conversation/history-view.js", import.meta.url),

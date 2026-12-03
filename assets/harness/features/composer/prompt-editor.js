@@ -1,8 +1,10 @@
 // 消息输入编辑器：Skill/目标标记、选区与纯文本换算、输入框尺寸；撤销历史与输入框装配在 prompt-edit-history.js，输入区滚动挂载在 composer.js。
 
+import { isAndroidContainer } from "../../platform.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { pageLeaving, selectedId, selectionVersion, session } from "../../core/state.js";
+import { isElvesClient } from "../main-navigation.js";
 import { goalComposerIcon, selectedSkills, setSelectedSkills } from "./skill-catalog.js";
 import { selectedGoal, setSelectedGoal } from "../goal/state.js";
 import { scheduledTimeLabel, selectedScheduledAt, setSelectedScheduledAt } from "./scheduled-state.js";
@@ -175,13 +177,26 @@ export function setPromptSelection(prompt, start, end = start, afterSkills = tru
 function promptHasContent(prompt) {
   return !!prompt && (!!prompt.value || !!prompt.querySelector?.(".inline-skill,.inline-goal,.inline-scheduled"));
 }
-export function focusPromptEnd(prompt = $("#prompt")) {
-  if (!prompt?.isConnected || prompt.disabled || !promptHasContent(prompt)
+function shouldAutoFocusEmptyPrompt() {
+  // 用户要求切换会话时即使编辑区无内容也将光标焦点放入编辑区；
+  // 遵循项目跨端焦点规范：PC 端（Elves 客户端与 PC 网页含窄窗）自动聚焦，Android App 与纯触屏移动网页不因空输入框自动唤起软键盘；
+  // PC 右侧侧边标签 iframe 的空编辑框焦点仍由外层 codex-elves-side-panel-focus 统一控制，避免跨 iframe 抢主会话焦点。
+  if (document.documentElement?.dataset?.workspaceSidePanel === "true") return false;
+  if (typeof isAndroidContainer === "function" && isAndroidContainer()) return false;
+  if (typeof isElvesClient === "function" && isElvesClient()) return true;
+  if (typeof matchMedia !== "function") return true;
+  return !matchMedia("(hover: none) and (pointer: coarse)")?.matches;
+}
+function canAutoFocusPrompt(prompt, { allowEmpty = false } = {}) {
+  return !!prompt && (promptHasContent(prompt) || allowEmpty && shouldAutoFocusEmptyPrompt());
+}
+export function focusPromptEnd(prompt = $("#prompt"), { allowEmpty = false } = {}) {
+  if (!prompt?.isConnected || prompt.disabled || !canAutoFocusPrompt(prompt, { allowEmpty })
       || prompt.closest("[hidden],[inert]") || document.querySelector("dialog[open]")) return false;
-  // 用户要求切换到有内容的会话后从末尾续写；数值末尾还须越过尾部 Skill/目标/定时标签，不改写草稿。
+  // 用户要求切换会话后有内容从末尾续写、无内容在 PC 端也将光标放入编辑区；数值末尾还须越过尾部 Skill/目标/定时标签，不改写草稿。
   prompt.focus({ preventScroll: true });
   if (document.activeElement !== prompt) return false;
-  setPromptSelection(prompt, prompt.value.length);
+  setPromptSelection(prompt, String(prompt.value ?? "").length);
   resizeEditorInput(prompt, { followEnd: true });
   return true;
 }
@@ -189,7 +204,7 @@ let requestedPromptEndFocus = null;
 export function requestPromptEndFocus() {
   requestedPromptEndFocus?.cancel();
   const prompt = $("#prompt");
-  if (!prompt?.isConnected || !promptHasContent(prompt)) return;
+  if (!prompt?.isConnected || !canAutoFocusPrompt(prompt, { allowEmpty: true })) return;
   const scope = privateInputScope(session);
   if (!scope || !selectedId) return;
   const request = { prompt, scope, threadId: selectedId, version: selectionVersion, cancel: null };
@@ -217,11 +232,12 @@ export function syncRequestedPromptEndFocus() {
       || request.version !== selectionVersion || request.scope !== privateInputScope(session)
       || pageLeaving || document.hidden || document.hasFocus?.() === false
       || document.documentElement.dataset.workspaceSidePanelVisible === "false"
-      || document.querySelector("dialog[open]") || !promptHasContent(prompt)) {
+      || prompt.closest?.("[hidden],[inert]")
+      || document.querySelector("dialog[open]") || !canAutoFocusPrompt(prompt, { allowEmpty: true })) {
     request.cancel();
     return;
   }
-  if (focusPromptEnd(prompt)) request.cancel();
+  if (focusPromptEnd(prompt, { allowEmpty: true })) request.cancel();
 }
 function skillTokenIcon() {
   const node = element("span", "inline-skill-icon");

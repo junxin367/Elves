@@ -22,7 +22,7 @@ import {
 import {
   modelChoiceVersion, selectedEffort, selectedModel, setSelectedEffort, setSelectedModel
 } from "../composer/options-state.js";
-import { resizeComposerInput, setPromptSelection } from "../composer/prompt-editor.js";
+import { requestPromptEndFocus, resizeComposerInput, setPromptSelection } from "../composer/prompt-editor.js";
 import { renderSelectedSkills } from "../composer/selected-skills.js";
 import { setSelectedSkills } from "../composer/skill-catalog.js";
 import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
@@ -84,10 +84,18 @@ export function restoreUnfinishedQueuedMessageEdit() {
     }
     return false;
   }
+  const prompt = $("#prompt");
+  const promptFocused = !!prompt && typeof document !== "undefined" && document.activeElement === prompt;
+  const refocusRestoredPrompt = () => {
+    // PC 端切到无本地草稿的会话时会先自动聚焦编辑区，若随后异步恢复服务端未完成排队编辑，
+    // replaceChildren 会清除原选区；原焦点仍在编辑区时重新请求末尾定位（附件补全期间挂起待解锁），不抢其他控件焦点。
+    if (promptFocused && typeof requestPromptEndFocus === "function") requestPromptEndFocus();
+  };
   if (local?.state === "starting" && editingQueuedMessage === local) {
     // 本地停在取回中、服务端已确认同一编辑时只补齐状态；存在任何待确认回执时仍不能走到这里。
     local.state = "editing"; persistQueuedEdits(); restoreQueuedMessageEdit();
     if (!local.completeInput && summary.message) void hydrateQueuedMessageEdit(local, summary.message);
+    refocusRestoredPrompt();
     return true;
   }
   const currentDraft = snapshotDraft();
@@ -102,6 +110,7 @@ export function restoreUnfinishedQueuedMessageEdit() {
   if (local) {
     restoreQueuedMessageEdit();
     if (!local.completeInput && summary.message) void hydrateQueuedMessageEdit(local, summary.message);
+    refocusRestoredPrompt();
     return true;
   }
   // 用户要求未完成的编辑直接回到输入框，不再显示“继续编辑”引导。
@@ -135,6 +144,7 @@ export function restoreUnfinishedQueuedMessageEdit() {
   persistQueuedEdits();
   restoreQueuedMessageEdit();
   if (topSummary?.message) void hydrateQueuedMessageEdit(edit, topSummary.message);
+  refocusRestoredPrompt();
   return true;
 }
 async function hydrateQueuedMessageEdit(edit, message) {
