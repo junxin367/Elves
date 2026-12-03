@@ -98,6 +98,8 @@ export function icon(name) {
     steer: '<path d="M4 5v5a4 4 0 0 0 4 4h12m-5-5 5 5-5 5"/>',
     retry: '<path d="M3 10a9 9 0 1 1 2.4 8"/><path d="M3 4v6h6"/>',
     terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/>',
+    // 用户确认方案 A：折叠过程行运行中思考态保留柔化图标槽，消除与操作态切换时的 22px 水平跳动。
+    thinking: '<path d="M12 4a6.5 6.5 0 0 0-3.8 11.77c.53.4.8.95.8 1.56V18h6v-.67c0-.61.27-1.16.8-1.56A6.5 6.5 0 0 0 12 4Z"/><path d="M9.5 21h5"/>',
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/>',
     // 用户确认右上格换为后台命令图标并柔和呼吸；9/24 的缩放只作用于该格，左下侧边未读独立保留。
     tools: '<rect x="3" y="3" width="6" height="6" rx="2"/><rect class="session-tools-upper-right" x="15" y="3" width="6" height="6" rx="2"/><g class="session-tools-background-task"><g transform="translate(13.5 1.5) scale(.375)" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></g></g><rect class="session-tools-lower-left" x="3" y="15" width="6" height="6" rx="2"/><rect x="15" y="15" width="6" height="6" rx="2"/><circle class="session-tools-unread-dot" cx="6" cy="18" r="3"/>',

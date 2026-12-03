@@ -592,7 +592,24 @@ export function renderMessages(keepScroll = true) {
   }
   if (typeof pruneStreamPacer === "function") pruneStreamPacer(itemKeys);
   for (const key of renderedTurns.keys()) if (!turnKeys.has(key)) renderedTurns.delete(key);
-  for (const key of renderedActivities.keys()) if (!activityKeys.has(key)) renderedActivities.delete(key);
+  const retiredActivities = [];
+  for (const key of [...renderedActivities.keys()]) if (!activityKeys.has(key)) {
+    retiredActivities.push(renderedActivities.get(key));
+    renderedActivities.delete(key);
+  }
+  if (retiredActivities.length) {
+    const activeCommandGroups = new Set();
+    for (const activity of renderedActivities.values()) {
+      if (!activity?.commandGroups) continue;
+      for (const group of activity.commandGroups.values()) activeCommandGroups.add(group);
+    }
+    for (const retired of retiredActivities) {
+      if (!retired?.commandGroups) continue;
+      for (const group of retired.commandGroups.values()) {
+        if (!activeCommandGroups.has(group)) group?.commandGroupState?.cancelTransition?.();
+      }
+    }
+  }
   syncActivityTimer();
   syncHistoryButtons();
   if (keepScroll && bottom) root.scrollTop = root.scrollHeight;

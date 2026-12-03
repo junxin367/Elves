@@ -39183,3 +39183,570 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   assert.equal(copyActionBtn?.title, "复制回复", "消息底部纯图标操作按钮须继续保留 title");
   assert.ok(timeEl?.title, "消息相对时间戳须继续保留完整时间 title");
 });
+
+test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、同项思考直通、终态零延迟与柔和淡换", async () => {
+  const source = await loadHarnessAppSource();
+  const [styleCss, iconsJs] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
+  ]);
+
+  // 1) CSS 与图标静态门禁：方案 A 淡入淡出、运行中思考态保留柔化图标槽、减少动态效果关闭过渡、通用 tools 图标隐藏左下角未读圆点
+  assert.match(iconsJs, /\bthinking:\s*'<path /);
+  assert.match(styleCss, /\.command-group-title-stage\{position:relative;display:grid;align-items:center;min-width:0\}/);
+  assert.match(styleCss, /\.command-group-title\.working-label\.is-entering\{animation:working-shimmer 2\.5s linear infinite,command-group-fade-in 180ms ease-out both\}/);
+  assert.match(styleCss, /\.command-group-title\.is-exiting\{[^}]*animation:command-group-fade-out 140ms ease-out forwards\}/);
+  assert.match(styleCss, /\.command-group\.running\.thinking-group>\.command-group-summary>\{\s*|^\.command-group\.running\.thinking-group>\.command-group-summary\{display:grid;width:fit-content\}/m);
+  assert.match(styleCss, /@keyframes command-group-fade-in\{from\{opacity:0\}to\{opacity:1\}\}/);
+  assert.match(styleCss, /\.ui-icon \.session-tools-unread-dot\{display:none\}/);
+  assert.match(styleCss, /@media\(prefers-reduced-motion:reduce\)\{\.command-group-title\.is-entering,\.command-group-title\.is-exiting,/);
+
+  // 2) 运行时虚拟时钟测试：验证渐缓状态机全部边界
+  let now = 1000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  let reducedMotion = false;
+
+  const scheduleTimer = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, due: now + Math.max(0, delay), fn });
+    return id;
+  };
+  const cancelTimer = id => { timers.delete(id); };
+  const advanceBy = ms => {
+    const target = now + ms;
+    while (true) {
+      let next = null;
+      for (const timer of timers.values()) {
+        if (timer.due <= target && (!next || timer.due < next.due)) next = timer;
+      }
+      if (!next) break;
+      timers.delete(next.id);
+      now = next.due;
+      next.fn();
+    }
+    now = target;
+  };
+
+  const makeNode = (tag, className = "", text = null) => {
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      className,
+      dataset: {},
+      style: {},
+      children: [],
+      parentElement: null,
+      isConnected: true,
+      open: false,
+      _text: text == null ? "" : String(text),
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = v == null ? "" : String(v); },
+      get childElementCount() { return this.children.length; },
+      get firstChild() { return this.children[0] || null; },
+      getBoundingClientRect() { return { width: Math.max(60, this._text.length * 10), height: 20 }; },
+      classList: {
+        add(...names) {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.add(n);
+          node.className = [...set].join(" ");
+        },
+        remove(...names) {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          node.className = [...set].join(" ");
+        },
+        contains(n) { return node.className.split(/\s+/).filter(Boolean).includes(n); },
+        toggle(n, force) {
+          const has = this.contains(n);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.add(n); else this.remove(n);
+          return next;
+        },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      append(...items) {
+        for (const item of items) {
+          if (!item) continue;
+          if (item.parentElement) item.remove();
+          item.parentElement = this;
+          this.children.push(item);
+        }
+      },
+      replaceChildren(...items) {
+        for (const c of this.children) c.parentElement = null;
+        this.children = [];
+        this.append(...items);
+      },
+      remove() {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+        this.parentElement = null;
+      },
+      querySelectorAll(sel) {
+        const clean = sel.replace(/^:scope\s*>\s*/, "");
+        const match = n => clean.startsWith(".") ? n.classList.contains(clean.slice(1)) : n.tagName === clean.toUpperCase();
+        return this.children.filter(match);
+      },
+    };
+    return node;
+  };
+
+  const document = { hidden: false };
+  const ctx = rawVm.createContext({
+    Set, Map, JSON, String, Number, Object, Array, Boolean, Math, document,
+    Date: { now: () => now },
+    performance: { now: () => now },
+    setTimeout: scheduleTimer,
+    clearTimeout: cancelTimer,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    matchMedia: query => ({ matches: query.includes("prefers-reduced-motion") ? reducedMotion : false }),
+    HTMLDetailsElement: function HTMLDetailsElement() {},
+    element: (tag, className = "", text = null) => makeNode(tag, className, text),
+    icon: name => {
+      const el = makeNode("span", `ui-icon icon-${name}`);
+      el.dataset.icon = name;
+      return el;
+    },
+    pageLeaving: false,
+    session: { id: "s-pace" },
+    thread: { id: "t-pace", cwd: "/repo" },
+    formatDurationMs: () => "1秒",
+    currentThreadDisplay: () => null,
+    scheduleMessages() {},
+    scheduleHistoryLoad() {},
+    dropStreamPacerKey() {},
+    compactionLocked: () => false,
+    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+    renderImageViewGroup: () => makeNode("details"),
+    setMarkdown(node, text) { node.textContent = text; },
+    skillReadInfo: () => null,
+    renderToolOutput() {},
+    textContent: item => item?.text || "",
+    claudeToolPresentation: item => ({ icon: item.icon || "eye", description: item.desc || item.tool, explore: !!item.explore }),
+    genericToolPresentation: item => ({ icon: item.icon || "eye", description: item.desc || item.tool, explore: !!item.explore }),
+    reasoningPreviewText: item => item?.summary?.[0] || "",
+  });
+  rawVm.runInContext(
+    source.moduleText("features/messages/activity-state.js") + "\n"
+    + source.moduleText("features/messages/activity.js"),
+    ctx,
+  );
+
+  const renderDetail = item => makeNode("details", "tool-item", item.desc || item.command || item.id);
+  const tool = (id, desc, status = "running", icon = "eye") => ({
+    id, type: "dynamicToolCall", source: "antigravity", tool: "read_file", desc, icon, explore: true, status,
+  });
+
+  // 2a) 首帧零延迟显示，且展开明细始终实时
+  const items = [tool("t1", "读取文件 · a.js", "running", "eye")];
+  const group = ctx.renderCommandGroup(items, null, renderDetail, true, null);
+  group.open = true;
+  ctx.renderCommandGroup(items, group, renderDetail, true, null);
+  assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "首帧须零延迟显示");
+  assert.equal(group.commandGroupState.icon, "eye");
+  assert.equal(group.commandGroupState.panel.children.length, 1);
+
+  // 2b) 90ms 后 t1 完成进入空窗，不得立即闪回“正在思考”
+  advanceBy(90);
+  items[0].status = "completed";
+  ctx.renderCommandGroup(items, group, renderDetail, true, null);
+  assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "空窗 320ms 内不得闪切回正在思考");
+
+  // 2c) 50ms 后连续快工具 t2、t3 到达（仍在 420ms 停留期内）：标题不闪烁，明细面板实时增长，停留期满直接合并到最新 t3
+  advanceBy(50);
+  items.push(tool("t2", "读取文件 · b.js", "running", "eye"));
+  ctx.renderCommandGroup(items, group, renderDetail, true, null);
+  assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "420ms 停留期内不提前切到 t2");
+  assert.equal(group.commandGroupState.panel.children.length, 2, "展开明细须实时更新，不受摘要渐缓影响");
+
+  advanceBy(100);
+  items[1].status = "completed";
+  items.push({ id: "c1", type: "commandExecution", command: "cargo test", status: "running" });
+  ctx.renderCommandGroup(items, group, renderDetail, true, null);
+  assert.equal(group.commandGroupState.title.textContent, "读取文件 · a.js", "停留期内应仅暂存尾帧 c1");
+  assert.equal(group.commandGroupState.panel.children.length, 3);
+
+  // 到达首帧后 420ms（已推进 240ms，再推进 180ms）→ 一次性平滑切到最新命令 c1，且图标语义为 terminal（不回退 tools）
+  advanceBy(180);
+  assert.equal(group.commandGroupState.title.textContent, "正在运行命令", "停留期满应跳过过期中间态 t2 直接合并到最新 c1");
+  assert.equal(group.commandGroupState.icon, "terminal", "运行命令态图标须为 terminal 而非回退 tools");
+  assert.equal(group.commandGroupState.title.classList.contains("is-entering"), true, "跨步骤切换须触发柔和淡入");
+  assert.equal(group.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), true, "切换瞬间应存在锁定宽度的退场层");
+  advanceBy(200);
+  assert.equal(group.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false, "200ms 后退场层须清理干净");
+  assert.equal(group.commandGroupState.title.classList.contains("is-entering"), false);
+
+  // 2d) 停留足够后 c1 完成进入长空窗：未满 320ms 不切，满 320ms 后才平滑显现“正在思考”并切为 thinking 图标
+  advanceBy(300);
+  items[2].status = "completed";
+  ctx.renderCommandGroup(items, group, renderDetail, true, null);
+  assert.equal(group.commandGroupState.title.textContent, "正在运行命令", "刚进入空窗不得立刻显示正在思考");
+  advanceBy(280);
+  assert.equal(group.commandGroupState.title.textContent, "正在运行命令", "未满 320ms 空窗宽限仍保持原状态");
+  advanceBy(40);
+  assert.equal(group.commandGroupState.title.textContent, "正在思考", "空窗超过 320ms 后应平滑显现正在思考");
+  assert.equal(group.commandGroupState.icon, "thinking", "运行中思考态须使用 thinking 图标保持左对齐");
+
+  // 2e) 同条 reasoning 项流式追加：原地直通不重置标题节点、不触发退场动画
+  advanceBy(450);
+  items.push({ id: "r1", type: "reasoning", summary: ["正在排查"], status: "running" });
+  ctx.renderCommandGroup(items, group, renderDetail, true, null);
+  assert.equal(group.commandGroupState.title.textContent, "正在排查");
+  advanceBy(210);
+  const reasoningTitleNode = group.commandGroupState.title;
+  items[3].summary = ["正在排查折叠过程行渐缓逻辑"];
+  ctx.renderCommandGroup(items, group, renderDetail, true, null);
+  assert.equal(group.commandGroupState.title, reasoningTitleNode, "同条思考流式追加须原地复用节点以保护流光相位");
+  assert.equal(group.commandGroupState.title.textContent, "正在排查折叠过程行渐缓逻辑");
+  assert.equal(group.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false);
+
+  // 2f) 分组结束（running=false）：哪怕刚提交新状态仍在停留期，也必须 0ms 立即收敛为整组汇总并清空挂起定时器
+  items.push(tool("t4", "读取文件 · c.js", "running", "eye"));
+  ctx.renderCommandGroup(items, group, renderDetail, true, null);
+  items[4].status = "completed";
+  ctx.renderCommandGroup(items, group, renderDetail, false, null);
+  assert.equal(group.commandGroupState.title.textContent, "浏览了文件运行了命令", "分组结束须 0ms 立即收敛为整组汇总");
+  assert.equal(group.commandGroupState.pendingTimer, null, "收敛后不得残留挂起渐缓定时器");
+
+  // 2g) 切后台 stopActivityTimer 冲刷挂起尾帧并清零定时器；syncActivityTimer 仅停读秒不误取消过渡；prefers-reduced-motion 直出
+  const bgGroup = ctx.renderCommandGroup([tool("b1", "读取文件 · x.js", "running")], null, renderDetail, true, null);
+  const renderedActivitiesMap = rawVm.runInContext("renderedActivities", ctx);
+  renderedActivitiesMap.set("act-bg", { node: makeNode("details"), showSummary: false, commandGroups: new Map([["b1", bgGroup]]) });
+  advanceBy(50);
+  ctx.renderCommandGroup([tool("b1", "读取文件 · x.js", "completed"), tool("b2", "读取文件 · y.js", "running")], bgGroup, renderDetail, true, null);
+  assert.equal(bgGroup.commandGroupState.title.textContent, "读取文件 · x.js");
+  assert.ok(bgGroup.commandGroupState.pendingTimer != null);
+  ctx.syncActivityTimer();
+  assert.ok(bgGroup.commandGroupState.pendingTimer != null, "syncActivityTimer 仅停耗时读秒时不得误取消活动组渐缓过渡");
+  document.hidden = true;
+  ctx.stopActivityTimer();
+  assert.equal(bgGroup.commandGroupState.title.textContent, "读取文件 · y.js", "切后台须立即冲刷挂起尾帧");
+  assert.equal(bgGroup.commandGroupState.pendingTimer, null, "切后台不得保留后台定时器");
+  document.hidden = false;
+
+  reducedMotion = true;
+  const rmGroup = ctx.renderCommandGroup([tool("m1", "读取文件 · m1.js", "running")], null, renderDetail, true, null);
+  advanceBy(40);
+  ctx.renderCommandGroup([tool("m1", "读取文件 · m1.js", "completed"), tool("m2", "读取文件 · m2.js", "running")], rmGroup, renderDetail, true, null);
+  assert.equal(rmGroup.commandGroupState.title.textContent, "读取文件 · m2.js", "减少动态效果下应直出最新文案");
+  assert.equal(rmGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false, "减少动态效果下不得产生过渡退场层");
+});
+
+test("折叠过程行方案 A 首轮深审回归：空窗防饿死、同态回退、未展开锁收敛、迁移保护与 reduced-motion 特指度", async () => {
+  const source = await loadHarnessAppSource();
+  const [styleCss, historyViewJs] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
+  ]);
+
+  // 1) CSS 特指度门禁：reduced-motion 必须覆盖 .command-group-title.working-label.is-entering (0,3,0)
+  assert.match(
+    styleCss,
+    /@media\(prefers-reduced-motion:reduce\)\{[^}]*\.command-group-title\.working-label\.is-entering[^}]*animation:none/,
+    "reduced-motion 须包含 .command-group-title.working-label.is-entering 以避免 (0,3,0) 特指度失效",
+  );
+
+  // 2) 运行时回归环境
+  let now = 1000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  let reducedMotion = false;
+  let locked = false;
+
+  const scheduleTimer = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, due: now + Math.max(0, delay), fn });
+    return id;
+  };
+  const cancelTimer = id => { timers.delete(id); };
+  const advanceBy = ms => {
+    const target = now + ms;
+    while (true) {
+      let next = null;
+      for (const timer of timers.values()) {
+        if (timer.due <= target && (!next || timer.due < next.due)) next = timer;
+      }
+      if (!next) break;
+      timers.delete(next.id);
+      now = next.due;
+      next.fn();
+    }
+    now = target;
+  };
+
+  const makeNode = (tag, className = "", text = null) => {
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      className,
+      dataset: {},
+      style: {},
+      children: [],
+      parentElement: null,
+      isConnected: true,
+      open: false,
+      _text: text == null ? "" : String(text),
+      get textContent() { return this._text; },
+      set textContent(v) {
+        this.children = [];
+        this._text = v == null ? "" : String(v);
+      },
+      get childElementCount() { return this.children.length; },
+      get firstChild() { return this.children[0] || null; },
+      getBoundingClientRect() { return { width: Math.max(60, this._text.length * 10), height: 20 }; },
+      classList: {
+        add(...names) {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.add(n);
+          node.className = [...set].join(" ");
+        },
+        remove(...names) {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          node.className = [...set].join(" ");
+        },
+        contains(n) { return node.className.split(/\s+/).filter(Boolean).includes(n); },
+        toggle(n, force) {
+          const has = this.contains(n);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.add(n); else this.remove(n);
+          return next;
+        },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      append(...items) {
+        for (const item of items) {
+          if (!item) continue;
+          if (item.parentElement) item.remove();
+          item.parentElement = this;
+          this.children.push(item);
+        }
+      },
+      replaceChildren(...items) {
+        for (const c of this.children) c.parentElement = null;
+        this.children = [];
+        this.append(...items);
+      },
+      remove() {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+        this.parentElement = null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const clean = sel.replace(/^:scope\s*>\s*/, "");
+        const match = n => clean.startsWith(".") ? n.classList.contains(clean.slice(1)) : n.tagName === clean.toUpperCase();
+        return this.children.filter(match);
+      },
+    };
+    return node;
+  };
+
+  const document = { hidden: false };
+  const threadObj = { id: "t-reg", cwd: "/repo", requests: [], status: { activeFlags: [] } };
+  const ctx = rawVm.createContext({
+    Set, Map, JSON, String, Number, Object, Array, Boolean, Math, document,
+    Date: { now: () => now },
+    performance: { now: () => now },
+    setTimeout: scheduleTimer,
+    clearTimeout: cancelTimer,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    matchMedia: query => ({ matches: query.includes("prefers-reduced-motion") ? reducedMotion : false }),
+    HTMLDetailsElement: function HTMLDetailsElement() {},
+    element: (tag, className = "", text = null) => makeNode(tag, className, text),
+    icon: name => {
+      const el = makeNode("span", `ui-icon icon-${name}`);
+      el.dataset.icon = name;
+      return el;
+    },
+    pageLeaving: false,
+    session: { id: "s-reg" },
+    thread: threadObj,
+    formatDurationMs: () => "1秒",
+    currentThreadDisplay: () => null,
+    scheduleMessages() {},
+    scheduleHistoryLoad() {},
+    dropStreamPacerKey() {},
+    compactionLocked: () => locked,
+    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+    renderImageViewGroup: () => makeNode("details"),
+    setMarkdown(node, text) {
+      const codeMatch = String(text).match(/^`([^`]+)`$/);
+      if (codeMatch) {
+        const code = makeNode("code", "", codeMatch[1]);
+        node._text = codeMatch[1];
+        node.replaceChildren(code);
+      } else {
+        node.textContent = text;
+      }
+    },
+    skillReadInfo: () => null,
+    renderToolOutput() {},
+    textContent: item => item?.text || "",
+    claudeToolPresentation: item => ({ icon: item.icon || "eye", description: item.desc || item.tool, explore: !!item.explore }),
+    genericToolPresentation: item => ({ icon: item.icon || "eye", description: item.desc || item.tool, explore: !!item.explore }),
+    reasoningPreviewText: item => item?.summary?.[0] || "",
+  });
+  rawVm.runInContext(
+    source.moduleText("features/messages/activity-state.js") + "\n"
+    + source.moduleText("features/messages/activity.js"),
+    ctx,
+  );
+
+  const renderDetail = item => makeNode("details", "tool-item", item.desc || item.command || item.id);
+  const tool = (id, desc, status = "running", icon = "eye") => ({
+    id, type: "dynamicToolCall", source: "antigravity", tool: "read_file", desc, icon, explore: true, status,
+  });
+
+  // 2a) idle-gap-thinking 挂起期间高频重复渲染不得推迟 320ms 定时器（防饿死）
+  const gapItems = [tool("g1", "读取文件 · gap.js", "running", "eye")];
+  const gapGroup = ctx.renderCommandGroup(gapItems, null, renderDetail, true, null);
+  advanceBy(500);
+  gapItems[0].status = "completed";
+  ctx.renderCommandGroup(gapItems, gapGroup, renderDetail, true, null);
+  assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js");
+  for (const stepMs of [100, 100, 80]) {
+    advanceBy(stepMs);
+    ctx.renderCommandGroup(gapItems, gapGroup, renderDetail, true, null);
+    assert.equal(gapGroup.commandGroupState.title.textContent, "读取文件 · gap.js", "320ms 宽限期满前不得提前切到正在思考");
+  }
+  advanceBy(40);
+  assert.equal(gapGroup.commandGroupState.title.textContent, "正在思考", "重复重渲染下仍须在首次进入空窗满 320ms 时准时触发正在思考");
+
+  // 2b) step -> idle-gap -> 同视觉 step 回退时清除空窗定时器
+  advanceBy(500);
+  const cmdItems = [{ id: "c1", type: "commandExecution", command: "ls", status: "running" }];
+  const sameGroup = ctx.renderCommandGroup(cmdItems, null, renderDetail, true, null);
+  advanceBy(500);
+  cmdItems[0].status = "completed";
+  ctx.renderCommandGroup(cmdItems, sameGroup, renderDetail, true, null);
+  assert.ok(sameGroup.commandGroupState.pendingTimer != null);
+  advanceBy(100);
+  cmdItems.push({ id: "c2", type: "commandExecution", command: "pwd", status: "running" });
+  ctx.renderCommandGroup(cmdItems, sameGroup, renderDetail, true, null);
+  assert.equal(sameGroup.commandGroupState.pendingTimer, null, "同视觉步骤恢复后须清除挂起的空窗思考定时器");
+  assert.equal(sameGroup.commandGroupState.title.textContent, "正在运行命令");
+
+  // 2c) 压缩锁/审批锁时即使外层 node.open 为 false 也须收敛 .running 分组并清理 pendingTimer
+  const tLock = { id: "turn-lock", items: [tool("l1", "读取文件 · a.js", "running"), tool("l2", "读取文件 · b.js", "running")] };
+  tLock.items[1].status = "running";
+  const actLock = ctx.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
+  const lockGroup = actLock.querySelector(".activity-body").firstChild;
+  assert.equal(lockGroup.classList.contains("running"), true);
+  advanceBy(50);
+  tLock.items[0].status = "completed";
+  tLock.items[1].desc = "读取文件 · b2.js";
+  ctx.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
+  assert.ok(lockGroup.commandGroupState.pendingTimer != null);
+  actLock.open = false;
+  locked = true;
+  ctx.renderActivity(tLock, tLock.items, true, false, renderDetail, true, null, null);
+  assert.equal(lockGroup.classList.contains("running"), false, "压缩锁生效时即使外层折叠也须收敛运行态");
+  assert.equal(lockGroup.commandGroupState.pendingTimer, null, "收敛后须清理挂起定时器");
+  locked = false;
+
+  // 2d) activity key 迁移复用 commandGroups 后，history-view.js 淘汰旧 key 不得误取消新 activity 仍在使用的分组过渡
+  const renderedActivitiesMap = rawVm.runInContext("renderedActivities", ctx);
+  renderedActivitiesMap.clear();
+  const migTurn = { id: "turn-mig", items: [tool("m-old", "读取文件 · old.js", "running")] };
+  ctx.renderActivity(migTurn, migTurn.items, true, false, renderDetail, true, null, null);
+  const migGroup = renderedActivitiesMap.get("turn-mig:m-old").commandGroups.get("m-old");
+  advanceBy(50);
+  // 首项变化导致 activity key 从 turn-mig:m-old 迁移为 turn-mig:m-new，且分组仍处于 420ms 停留期
+  const newHead = tool("m-head", "读取文件 · head.js", "completed");
+  const nextTool = tool("m-next", "读取文件 · next.js", "running");
+  migTurn.items = [newHead, migTurn.items[0], nextTool];
+  migTurn.items[1].status = "completed";
+  const migratedAct = ctx.renderActivity(migTurn, [newHead, migTurn.items[1], nextTool], true, false, renderDetail, true, null, null);
+  const migratedGroup = migratedAct.querySelector(".activity-body").firstChild;
+  assert.equal(migratedGroup, migGroup, "同组应被迁移复用");
+  assert.ok(migratedGroup.commandGroupState.pendingTimer != null, "迁移后应保留待收敛定时器");
+  const retiredStart = historyViewJs.indexOf("const retiredActivities = [];");
+  const retiredEnd = historyViewJs.indexOf("  syncActivityTimer();", retiredStart);
+  assert.ok(retiredStart > 0 && retiredEnd > retiredStart);
+  const cleanupCtx = rawVm.createContext({
+    Set, renderedActivities: renderedActivitiesMap,
+    activityKeys: new Set(["turn-mig:m-head"]),
+  });
+  rawVm.runInContext(historyViewJs.slice(retiredStart, retiredEnd), cleanupCtx);
+  assert.ok(migratedGroup.commandGroupState.pendingTimer != null, "旧 activity key 淘汰时不得误取消已迁移到新 activity 的分组过渡");
+
+  // 2e) thinking(含行内 <code> 子节点) -> 同文本非 thinking 在 reducedMotion 下须清空子元素；离线节点不产生退场层；同图标退场在 reducedMotion 下被清理
+  const rtGroup = ctx.renderCommandGroup([{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "running" }], null, renderDetail, true, null);
+  assert.equal(rtGroup.commandGroupState.title.childElementCount, 1);
+  reducedMotion = true;
+  ctx.renderCommandGroup(
+    [{ id: "r-code", type: "reasoning", summary: ["`cargo test`"], status: "completed" }, tool("plain", "cargo test", "running")],
+    rtGroup, renderDetail, true, null,
+  );
+  assert.equal(rtGroup.commandGroupState.title.childElementCount, 0, "同文本从 markdown 思考切到纯文本步骤时须清理残留 <code> 子节点");
+  assert.equal(rtGroup.commandGroupState.title.textContent, "cargo test");
+
+  reducedMotion = false;
+  const detachedGroup = ctx.renderCommandGroup([tool("d1", "读取文件 · d1.js", "running")], null, renderDetail, true, null);
+  advanceBy(500);
+  detachedGroup.isConnected = false;
+  ctx.renderCommandGroup([tool("d1", "读取文件 · d1.js", "completed"), tool("d2", "读取文件 · d2.js", "running")], detachedGroup, renderDetail, true, null);
+  assert.equal(detachedGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false, "未挂载节点的切换不得生成退场层");
+
+  const iconGroup = ctx.renderCommandGroup([tool("i1", "读取文件 · i1.js", "running", "eye")], null, renderDetail, true, null);
+  advanceBy(500);
+  ctx.renderCommandGroup([tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 1", status: "running" }], iconGroup, renderDetail, true, null);
+  assert.equal(iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")), true);
+  reducedMotion = true;
+  ctx.renderCommandGroup([tool("i1", "读取文件 · i1.js", "completed"), { id: "i2", type: "commandExecution", command: "echo 2", status: "completed" }], iconGroup, renderDetail, false, null);
+  assert.equal(iconGroup.commandGroupState.visual.children.some(c => c.classList.contains("is-exiting")), false, "降级直出时同图标也须清理未完成的图标退场层");
+
+  // 2f) 第 2 轮回归：退场字体继承一致性、groupWidth - 40 精确宽度锁定、无 id 思考项直通流式、以及外层收起且 working=true 时冲刷挂起定时器
+  assert.match(
+    styleCss,
+    /\.command-group-title\.markdown-inline code,\.command-group-title\.is-exiting code,[\s\S]*?font-family:var\(--code-font-family/,
+    "退场层行内代码须与现行 .markdown-inline code 共用自定义代码字体与字重规则",
+  );
+  reducedMotion = false;
+  const widthGroup = ctx.renderCommandGroup([tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "running", "eye")], null, renderDetail, true, null);
+  widthGroup.getBoundingClientRect = () => ({ width: 200, height: 26 });
+  advanceBy(500);
+  ctx.renderCommandGroup(
+    [tool("w1", "这是一段很长很长用来撑满容器宽度的工具读取说明文字", "completed"), tool("w2", "短文案", "running", "eye")],
+    widthGroup, renderDetail, true, null,
+  );
+  const exitingTitle = widthGroup.commandGroupState.titleStage.children.find(c => c.classList.contains("is-exiting"));
+  assert.equal(exitingTitle?.style.width, "160px", "退场层最大锁定宽度须扣除 16+6+6+12=40px 固定列宽，避免压过右侧箭头");
+
+  advanceBy(300);
+  const idlessItems = [{ type: "reasoning", summary: ["无 ID 思考首段"], status: "running" }];
+  const idlessGroup = ctx.renderCommandGroup(idlessItems, null, renderDetail, true, null);
+  const idlessTitleNode = idlessGroup.commandGroupState.title;
+  advanceBy(100);
+  idlessItems[0].summary = ["无 ID 思考首段继续追加"];
+  ctx.renderCommandGroup(idlessItems, idlessGroup, renderDetail, true, null);
+  assert.equal(idlessGroup.commandGroupState.title, idlessTitleNode, "无 id 的同项思考流式追加也须原地直通复用节点");
+  assert.equal(idlessGroup.commandGroupState.title.textContent, "无 ID 思考首段继续追加");
+  assert.equal(idlessGroup.commandGroupState.titleStage.children.some(c => c.classList.contains("is-exiting")), false);
+
+  const foldTurn = { id: "turn-fold", items: [tool("f1", "读取文件 · f1.js", "running"), tool("f2", "读取文件 · f2.js", "running")] };
+  const foldAct = ctx.renderActivity(foldTurn, foldTurn.items, true, false, renderDetail, true, null, null);
+  const foldGroup = foldAct.querySelector(".activity-body").firstChild;
+  advanceBy(50);
+  foldTurn.items[0].status = "completed";
+  foldTurn.items[1].desc = "读取文件 · f2-next.js";
+  ctx.renderActivity(foldTurn, foldTurn.items, true, false, renderDetail, true, null, null);
+  assert.ok(foldGroup.commandGroupState.pendingTimer != null);
+  // 模拟恢复态或手动将外层折叠（collapsible=true, manualOpen=false）且 working=true
+  foldAct.open = false;
+  ctx.renderActivity(foldTurn, foldTurn.items, true, true, renderDetail, true, null, null);
+  assert.equal(foldGroup.commandGroupState.pendingTimer, null, "外层收起时须立即冲刷挂起定时器，不得在隐藏容器内滞留");
+  assert.equal(foldGroup.commandGroupState.title.textContent, "读取文件 · f2-next.js");
+});

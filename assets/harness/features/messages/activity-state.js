@@ -88,8 +88,28 @@ export function updateActivitySummary(activity) {
   activity.summary.setAttribute("aria-label", `${presentation.text}${activity.workCount ? `，${activity.workCount} 条记录` : ""}${activity.running ? "，仍在处理" : ""}`);
   if (activity.label.textContent !== presentation.text) activity.label.textContent = presentation.text;
 }
-export function stopActivityTimer() {
+// 用户确认方案 A（折叠过程行渐缓与柔和过渡）：跨步骤切换至少停留 420ms（停留期内尾帧合并，不排队重播），
+// 非思考项完成后的空窗兜底“正在思考”延迟 320ms 显现以吸收短间隙闪烁；终态、审批、切后台及减少动态效果立即收敛。
+export const WORK_SUMMARY_MIN_DWELL_MS = 420;
+export const WORK_SUMMARY_IDLE_GAP_MS = 320;
+export function flushCommandGroupTransitions({ flush = false } = {}) {
+  for (const activity of renderedActivities.values()) {
+    if (!activity?.commandGroups) continue;
+    for (const group of activity.commandGroups.values()) {
+      const state = group?.commandGroupState;
+      if (!state) continue;
+      if (flush && group.isConnected) state.flushTransition?.();
+      else state.cancelTransition?.();
+    }
+  }
+}
+export function stopActivityTimer({ cancelTransitions = true } = {}) {
   clearInterval(activityTimer); activityTimer = null;
+  if (cancelTransitions) {
+    // 切到后台保留当前会话时先冲刷挂起尾帧再清定时器；切会话/离开/退出直接取消，避免触碰旧 DOM。
+    const hiddenInSession = typeof document !== "undefined" && document.hidden === true && !pageLeaving && !!session;
+    flushCommandGroupTransitions({ flush: hiddenInSession });
+  }
 }
 export function syncActivityTimer() {
   if (pageLeaving || document.hidden || !session) { stopActivityTimer(); return; }
@@ -99,7 +119,8 @@ export function syncActivityTimer() {
     updateActivitySummary(activity);
     ticking ||= activity.ticking;
   }
-  if (!ticking) stopActivityTimer();
+  // 仅停止耗时读秒定时器，不误取消仍在运行中的无计时活动组渐缓过渡。
+  if (!ticking) stopActivityTimer({ cancelTransitions: false });
   else if (activityTimer == null) activityTimer = setInterval(syncActivityTimer, 1000);
 }
 export function workGroupSummary(items, running = false) {
@@ -129,18 +150,34 @@ export function workGroupSummary(items, running = false) {
   const integrations = names.length > 0 && !names.includes("浏览器");
   const edited = changes.length ? "编辑了多个文件" : "";
   let text = `${name ? `已使用 ${name}${integrations ? " 集成" : ""}` : ""}${explored ? "浏览了文件" : ""}${usedTools ? "使用了工具" : ""}${searches.length ? "搜索了网页" : ""}${edited}${commands.length ? "运行了命令" : ""}` || (reasoning.length ? "思考" : "已完成操作");
-  let currentTool = null, thinking = false;
+  let currentTool = null, thinking = false, runningIcon = null, kind = "summary", itemId = "summary";
   if (running) {
     const current = items.at(-1);
-    thinking = current?.type === "reasoning"
-      || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(current?.status);
+    const isCompletedGap = !!current && current.type !== "reasoning"
+      && ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(current.status);
+    thinking = current?.type === "reasoning" || isCompletedGap;
     if (!thinking && current && tools.includes(current)) currentTool = genericToolPresentation(current);
+    const isCommand = current?.type === "commandExecution" && !skillReadInfo(current);
     text = thinking ? current?.type === "reasoning"
       ? reasoningPreviewText(current).replace(/\s+/gu, " ").trim() || "正在思考" : "正在思考"
-      : current?.type === "commandExecution" && !skillReadInfo(current) ? "正在运行命令"
+      : isCommand ? "正在运行命令"
       : current?.type === "fileChange" ? "正在修改文件"
       : current?.type === "webSearch" ? "正在搜索网页"
       : currentTool?.description || "正在执行操作";
+    // 运行态图标与当前动作语义保持一致（不再在命令/改文件/搜索时回退到整组历史 tools 图标），
+    // 并通过 kind / itemId 供 activity.js 区分同项思考流式追加与空窗思考防抖。
+    if (thinking) {
+      kind = isCompletedGap ? "idle-gap-thinking" : "reasoning";
+      itemId = isCompletedGap ? "idle-gap" : (current?.id != null ? String(current.id) : `idx:${items.length - 1}`);
+      runningIcon = "thinking";
+    } else {
+      kind = "step";
+      itemId = current?.id != null ? String(current.id) : `idx:${items.length - 1}`;
+      runningIcon = currentTool?.icon
+        || (isCommand ? "terminal"
+          : current?.type === "fileChange" ? "fileChange"
+          : current?.type === "webSearch" ? "globe" : null);
+    }
   }
   const failed = items.filter(item => item.status === "failed"
     || item.type === "commandExecution" && item.exitCode != null && item.exitCode !== 0).length;
@@ -153,8 +190,8 @@ export function workGroupSummary(items, running = false) {
     failed ? `${failed} 项失败，展开查看详情` : ""
   ].filter(Boolean);
   return {
-    text, thinking, description: counts.join("，"),
-    icon: currentTool?.icon || (names.length === 1 && ["Chrome", "Edge"].includes(name) || !tools.length && searches.length
+    text, thinking, active: Boolean(running), kind, itemId, description: counts.join("，"),
+    icon: runningIcon || currentTool?.icon || (names.length === 1 && ["Chrome", "Edge"].includes(name) || !tools.length && searches.length
       ? "globe" : tools.length ? "tools" : changes.length ? "fileChange" : "terminal")
   };
 }

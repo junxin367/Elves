@@ -1668,25 +1668,44 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 /* 通过 @property --working-shimmer-progress (0 -> 1) 驱动双层 no-repeat 光束按 max(行宽, 40em) 首尾无缝循环，长行首尾呼应、短行保持最小留白间隔。 */
 @keyframes working-shimmer{from{--working-shimmer-progress:0}to{--working-shimmer-progress:1}}
 @media(prefers-reduced-motion:reduce){.working-label{background:none;background-clip:border-box;-webkit-background-clip:border-box;color:var(--muted);-webkit-text-fill-color:currentColor;animation:none}}
-.command-group{min-width:0;margin:2px 0 8px;color:var(--muted)}
-.command-group-summary{position:relative;display:grid;grid-template-columns:16px minmax(0,1fr) 12px;align-items:center;gap:6px;width:fit-content;max-width:100%;min-width:0;min-height:26px;padding:3px 0;overflow:hidden;border-radius:6px;cursor:pointer;list-style:none;isolation:isolate;touch-action:manipulation}
+/* 用户确认方案 A（折叠过程行渐缓与柔和过渡）：
+ * 1. .command-group-title-stage 叠加新旧两层文案实现 180ms 纯 opacity 交叉淡入淡出（退场 140ms）；
+ * 2. 外层 .command-group 使用 overflow-x: clip、.command-group-summary 使用 overflow: visible，
+ *    让旧长文案在淡出期间按锁定原宽自然消隐而不被瞬间截短闪烁；
+ * 3. 运行中思考态（.command-group.running.thinking-group）保留柔化图标槽与淡化箭头，消除与操作态切换时的 22px 水平跳动。 */
+.command-group{min-width:0;margin:2px 0 8px;color:var(--muted);overflow-x:clip}
+.command-group-summary{position:relative;display:grid;grid-template-columns:16px minmax(0,1fr) 12px;align-items:center;gap:6px;width:fit-content;max-width:100%;min-width:0;min-height:26px;padding:3px 0;overflow:visible;border-radius:6px;cursor:pointer;list-style:none;isolation:isolate;touch-action:manipulation}
 .command-group-summary:hover{color:var(--text)}
 .command-group-summary::-webkit-details-marker{display:none}
 .command-group-summary>*{position:relative;z-index:1}
-.command-group-state{display:grid;width:16px;height:16px;place-items:center;color:var(--muted)}
-.command-group-state>.ui-icon{width:16px;height:16px}
+.command-group-state{position:relative;display:grid;width:16px;height:16px;place-items:center;color:var(--muted);transition:opacity var(--duration-control)}
+.command-group-state>.ui-icon{grid-area:1/1;width:16px;height:16px}
+.command-group-state>.ui-icon.is-entering{animation:command-group-icon-in 170ms ease-out both}
+.command-group-state>.ui-icon.is-exiting{pointer-events:none;animation:command-group-icon-out 130ms ease-out forwards}
 .command-group-state>.spinner{width:12px;height:12px}
 .command-group-failed-mark{color:var(--danger);font-size:.85714rem;font-weight:700}
-.command-group-title{display:block;min-width:0;overflow:hidden;color:inherit;font-size:1rem;font-weight:400;line-height:1.4;text-overflow:ellipsis;white-space:nowrap}
+.command-group-title-stage{position:relative;display:grid;align-items:center;min-width:0}
+.command-group-title{grid-area:1/1;display:block;min-width:0;overflow:hidden;color:inherit;font-size:1rem;font-weight:400;line-height:1.4;text-overflow:ellipsis;white-space:nowrap}
 .command-group-title.working-label{color:var(--muted);-webkit-text-fill-color:transparent}
-.command-group-title.markdown-inline code{font-family:Consolas,monospace;font-size:.9em}
+.command-group-title.is-entering{animation:command-group-fade-in 180ms ease-out both}
+.command-group-title.working-label.is-entering{animation:working-shimmer 2.5s linear infinite,command-group-fade-in 180ms ease-out both}
+.command-group-title.is-exiting{position:absolute;top:0;left:0;max-width:none;pointer-events:none;color:var(--muted);-webkit-text-fill-color:currentColor;background:none;animation:command-group-fade-out 140ms ease-out forwards}
+.command-group-title.markdown-inline code,.command-group-title.is-exiting code{font-family:Consolas,monospace;font-size:.9em}
 .thinking-status{display:block;width:fit-content;max-width:100%;min-width:0;min-height:26px;margin:2px 0 8px;padding:3px 0;font-size:1rem;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .thinking-group>.command-group-summary{display:block;width:100%}
-.thinking-group>.command-group-summary>.command-group-title{width:fit-content;max-width:100%}
+.thinking-group>.command-group-summary>.command-group-title-stage,.thinking-group>.command-group-summary>.command-group-title{width:fit-content;max-width:100%}
 .thinking-group>.command-group-summary>.command-group-state,.thinking-group>.command-group-summary>.command-group-chevron{display:none}
+.command-group.running.thinking-group>.command-group-summary{display:grid;width:fit-content}
+.command-group.running.thinking-group>.command-group-summary>.command-group-state{display:grid;opacity:.72}
+.command-group.running.thinking-group>.command-group-summary>.command-group-chevron{display:inline-grid;opacity:.35}
+.command-group.running.thinking-group>.command-group-summary:hover>.command-group-chevron{opacity:.85}
 .command-group.failed>.command-group-summary .command-group-title{color:var(--danger)}
-.command-group-chevron{width:12px;height:12px;opacity:.7;transform:rotate(-90deg);transition:transform var(--duration-control)}
+.command-group-chevron{width:12px;height:12px;opacity:.7;transform:rotate(-90deg);transition:transform var(--duration-control),opacity var(--duration-control)}
 .command-group[open]>.command-group-summary .command-group-chevron{transform:rotate(0deg)}
+@keyframes command-group-fade-in{from{opacity:0}to{opacity:1}}
+@keyframes command-group-fade-out{from{opacity:.85}to{opacity:0}}
+@keyframes command-group-icon-in{from{opacity:0;transform:scale(.92)}to{opacity:1;transform:scale(1)}}
+@keyframes command-group-icon-out{from{opacity:.85;transform:scale(1)}to{opacity:0;transform:scale(.92)}}
 .command-group-panel{min-width:0;margin:2px 0 6px;padding:0}
 .command-group-panel>.tool-item{min-width:0;margin:0;border-radius:4px}
 .command-group-panel>.tool-item:last-child{margin-bottom:0}
@@ -1697,6 +1716,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .command-group-panel>.tool-item>summary>.ui-icon{width:14px;height:14px;flex-shrink:0}
 @media(hover:none),(max-width:760px){.command-group-summary,.thinking-status{min-height:32px}}
 @media(prefers-reduced-motion:reduce){.command-group-title.working-label{color:inherit;-webkit-text-fill-color:currentColor}.command-group-chevron{transition:none}}
+@media(prefers-reduced-motion:reduce){.command-group-title.is-entering,.command-group-title.is-exiting,.command-group-title.working-label.is-entering,.command-group-state>.ui-icon.is-entering,.command-group-state>.ui-icon.is-exiting{animation:none}.command-group-title.is-exiting,.command-group-state>.ui-icon.is-exiting{display:none}.command-group-state{transition:none}}
 .skill-read-item{display:flex;align-items:center;gap:7px;min-width:0;min-height:28px;margin:0 0 4px;color:var(--muted);font-size:1rem;line-height:1.5}
 .skill-read-item.failed{color:var(--danger)}
 .skill-read-item.interrupted{opacity:.72}
@@ -2355,6 +2375,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .workspace.related-session-view .workspace-open-in{display:none!important}
 @media(hover:hover) and (pointer:fine){.workspace-open-in>button:hover:not(:disabled){background:color-mix(in oklab,var(--text) 10%,transparent)}}
 .session-tools-trigger[aria-expanded=true]{background:var(--hover);color:var(--text)}
+.ui-icon .session-tools-unread-dot{display:none}
 .session-tools-trigger .session-tools-unread-dot{display:none;fill:var(--accent-indicator);stroke:none}
 .session-tools-trigger.has-unread-side-thread .session-tools-lower-left{display:none}
 .session-tools-trigger.has-unread-side-thread .session-tools-unread-dot{display:block}
@@ -2865,7 +2886,7 @@ html[data-theme=dark] .workspace-file-icon{color:var(--file-icon-dark,var(--mute
 /* 用户要求默认界面 14px、代码与文件阅读 12px；代码回退值与 defaultAppearance 同步，文件预览继续使用独立阅读字号。 */
 :root{font-family:var(--ui-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif)}
 body{font-weight:var(--ui-font-weight,400)}
-.markdown code,.local-file-reference,.color-hex,.command-group-title.markdown-inline code,
+.markdown code,.local-file-reference,.color-hex,.command-group-title.markdown-inline code,.command-group-title.is-exiting code,
 .command-group-panel>.command-item .tool-description,.tool-output,.reconnecting-error,
 .approval-command-code,.approval-description,.edited-files-diff,.session-tools-diff,.session-files-source,
 .instruction-content,.appearance-code-preview{
