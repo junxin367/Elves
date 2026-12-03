@@ -2,26 +2,159 @@
 
 import { recordDiagnostic } from "../../diagnostics.js";
 import { isAndroidContainer } from "../../platform.js";
+import {
+  THEME_ID_PATTERN, appearanceContrastMax, appearanceContrastMin, appearanceThemes,
+  builtinThemesLoaded, cloneThemeColors, defaultThemePresetId, fallbackThemePalette,
+  listAppearanceThemes, loadBuiltinThemes, parseThemeDocument, parseThemeManifest,
+  registerAppearanceThemes, removeAppearanceTheme, resetAppearanceThemeRegistry,
+  resolveThemePalette, serializeThemeDocument, upsertAppearanceTheme
+} from "./theme-files.js";
 
-const appearancePresets = {
-  // 用户要求独立调节对比度：每套主题的明暗模式分别保存 0～100，默认沿用 Codex 浅色 45、深色 60。
-  light: { background: "#ffffff", foreground: "#1f1f1f", accent: "#171717", contrast: 45 },
-  dark: { background: "#171717", foreground: "#ededed", accent: "#ededed", contrast: 60 }
+// 用户要求主题以独立 JSON 文件储存和引用，便于后续扩展更多主题及导入导出；
+// 各内置主题定义位于 assets/harness/themes/*.json（清单为 index.json），此处统一重导出主题注册表与文件工具。
+export {
+  THEME_ID_PATTERN, appearanceContrastMax, appearanceContrastMin, appearanceThemes,
+  builtinThemesLoaded, cloneThemeColors, defaultThemePresetId, fallbackThemePalette,
+  listAppearanceThemes, loadBuiltinThemes, parseThemeDocument, parseThemeManifest,
+  registerAppearanceThemes, removeAppearanceTheme, resetAppearanceThemeRegistry,
+  resolveThemePalette, serializeThemeDocument, upsertAppearanceTheme
 };
-// 用户要求主题与明暗模式独立；各套主题分别保存浅色/深色调色，切换主题不覆盖其他主题的自定义颜色。
-export const appearanceThemes = {
-  // 用户要求默认值取 Elver 预设：明暗默认强调色均为 #0078D4、普通按钮色均为 #16A34A；
-  // 浅色背景 #FFFFFF / 前景 #1A1C1F / 对比度 45%，深色背景 #222222 / 前景 #D4D4D4 / 对比度 60%。
-  elver: { label: "Elver", colors: {
-    light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45 },
-    dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 }
-  } },
-  chatgpt: { label: "ChatGPT", colors: appearancePresets },
-  "vscode-plus": { label: "VS Code Plus", colors: {
-    light: { background: "#ffffff", foreground: "#3b3b3b", accent: "#0078d4", contrast: 45 },
-    dark: { background: "#1f1f1f", foreground: "#cccccc", accent: "#0078d4", contrast: 60 }
-  } }
-};
+const APPEARANCE_COLOR_FIELDS = ["background", "foreground", "accent", "button"];
+const APPEARANCE_HEX_PATTERN = /^#[0-9a-f]{6}$/i;
+let pendingThemeHydration = null;
+
+function isPlainRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function readModeColorOverrides(primary, fallback) {
+  const result = {};
+  for (const name of APPEARANCE_COLOR_FIELDS) {
+    const color = primary?.[name] ?? fallback?.[name];
+    if (typeof color === "string" && APPEARANCE_HEX_PATTERN.test(color)) result[name] = color;
+  }
+  const contrast = primary?.contrast ?? fallback?.contrast;
+  // 旧设置缺失此项时保留默认值；零值有效，损坏或小数值不能改变当前调色。
+  if (Number.isInteger(contrast)) {
+    result.contrast = Math.min(appearanceContrastMax, Math.max(appearanceContrastMin, contrast));
+  }
+  return result;
+}
+
+function extractSavedPaletteOverrides(saved) {
+  const overrides = {};
+  if (!isPlainRecord(saved)) return { savedPreset: null, overrides, hasSavedPalette: false };
+  let savedPreset = typeof saved.themePreset === "string" && THEME_ID_PATTERN.test(saved.themePreset)
+    ? saved.themePreset : null;
+  // 主题预设出现前的 colors 属于 ChatGPT；升级默认主题不能把旧配色迁入 Elver。
+  if (!savedPreset && isPlainRecord(saved.colors)) savedPreset = "chatgpt";
+  const candidatePresets = new Set();
+  if (isPlainRecord(saved.palettes)) {
+    for (const preset of Object.keys(saved.palettes)) {
+      if (THEME_ID_PATTERN.test(preset)) candidatePresets.add(preset);
+    }
+  }
+  if (savedPreset) candidatePresets.add(savedPreset);
+  for (const preset of candidatePresets) {
+    const presetOverride = {};
+    for (const mode of ["light", "dark"]) {
+      const modeOverride = readModeColorOverrides(
+        saved.palettes?.[preset]?.[mode],
+        preset === savedPreset ? saved.colors?.[mode] : null
+      );
+      if (Object.keys(modeOverride).length) presetOverride[mode] = modeOverride;
+    }
+    if (Object.keys(presetOverride).length) overrides[preset] = presetOverride;
+  }
+  return { savedPreset, overrides, hasSavedPalette: Boolean(savedPreset || Object.keys(overrides).length) };
+}
+
+function applyPaletteOverrides(palettes, overrides, { allowUnregistered = false } = {}) {
+  for (const [preset, modes] of Object.entries(overrides || {})) {
+    if (!allowUnregistered && !Object.hasOwn(appearanceThemes, preset)) continue;
+    if (!palettes[preset]) palettes[preset] = resolveThemePalette(preset);
+    for (const mode of ["light", "dark"]) {
+      const patch = modes?.[mode];
+      if (!isPlainRecord(patch)) continue;
+      for (const name of APPEARANCE_COLOR_FIELDS) {
+        if (typeof patch[name] === "string" && APPEARANCE_HEX_PATTERN.test(patch[name])) {
+          palettes[preset][mode][name] = patch[name];
+        }
+      }
+      if (Number.isInteger(patch.contrast)) {
+        palettes[preset][mode].contrast = Math.min(appearanceContrastMax, Math.max(appearanceContrastMin, patch.contrast));
+      }
+    }
+  }
+}
+
+function buildRegisteredPalettes() {
+  const registeredIds = Object.keys(appearanceThemes);
+  if (!registeredIds.length) {
+    return { [defaultThemePresetId]: cloneThemeColors(fallbackThemePalette) };
+  }
+  return Object.fromEntries(registeredIds.map(key => [key, cloneThemeColors(appearanceThemes[key].colors)]));
+}
+
+function activeDefaultThemeId() {
+  const registeredIds = Object.keys(appearanceThemes);
+  if (Object.hasOwn(appearanceThemes, defaultThemePresetId)) return defaultThemePresetId;
+  return registeredIds[0] || defaultThemePresetId;
+}
+
+export function hasSavedAppearancePalette() {
+  return Boolean(pendingThemeHydration?.hasSavedPalette);
+}
+
+export function clearPendingThemeOverrides() {
+  pendingThemeHydration = null;
+}
+
+export function recordAppearanceColorOverride(presetId, mode, field, fieldValue) {
+  if (builtinThemesLoaded || !THEME_ID_PATTERN.test(String(presetId || "")) || !["light", "dark"].includes(mode)) return;
+  if (!pendingThemeHydration) pendingThemeHydration = { savedPreset: presetId, overrides: {}, hasSavedPalette: true };
+  pendingThemeHydration.hasSavedPalette = true;
+  if (!pendingThemeHydration.overrides[presetId]) pendingThemeHydration.overrides[presetId] = {};
+  if (!pendingThemeHydration.overrides[presetId][mode]) pendingThemeHydration.overrides[presetId][mode] = {};
+  pendingThemeHydration.overrides[presetId][mode][field] = fieldValue;
+}
+
+export function selectAppearanceThemePreset(presetId) {
+  if (!THEME_ID_PATTERN.test(String(presetId || ""))) return false;
+  if (builtinThemesLoaded && !Object.hasOwn(appearanceThemes, presetId)) return false;
+  if (!appearance.palettes[presetId]) appearance.palettes[presetId] = resolveThemePalette(presetId);
+  appearance.themePreset = presetId;
+  appearance.colors = appearance.palettes[presetId];
+  if (!builtinThemesLoaded) {
+    if (!pendingThemeHydration) pendingThemeHydration = { savedPreset: presetId, overrides: {}, hasSavedPalette: true };
+    else {
+      pendingThemeHydration.savedPreset = presetId;
+      pendingThemeHydration.hasSavedPalette = true;
+    }
+  }
+  return true;
+}
+
+// 内置主题 JSON 异步加载完成后，以真实主题文件默认色板为底合并用户已保存或刚修改的自定义覆盖，
+// 确保不覆盖用户自定义配色、不污染其他主题默认值，并把不存在的旧预设回退到默认主题。
+export function reconcileAppearanceWithThemes() {
+  const registeredIds = Object.keys(appearanceThemes);
+  if (!registeredIds.length) return false;
+  const palettes = buildRegisteredPalettes();
+  const overrides = pendingThemeHydration?.overrides || null;
+  if (overrides) {
+    applyPaletteOverrides(palettes, overrides, { allowUnregistered: false });
+  } else if (isPlainRecord(appearance.palettes)) {
+    applyPaletteOverrides(palettes, appearance.palettes, { allowUnregistered: false });
+  }
+  const desiredPreset = pendingThemeHydration?.savedPreset || appearance.themePreset;
+  const nextPreset = Object.hasOwn(appearanceThemes, desiredPreset) ? desiredPreset : activeDefaultThemeId();
+  appearance.themePreset = nextPreset;
+  appearance.palettes = palettes;
+  appearance.colors = palettes[nextPreset];
+  pendingThemeHydration = null;
+  return true;
+}
 export const defaultUiFont = '-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif';
 export const defaultCodeFont = 'ui-monospace,"SFMono-Regular","SF Mono",Menlo,Consolas,"Liberation Mono",monospace';
 // 用户要求先保留正文宽度上限，仅在右侧实际空间不足时收窄；有足够留白才对齐整个可视窗口中心，与 style.css 同步。
@@ -30,8 +163,6 @@ export const validFontFamily = value => typeof value === "string" && value.lengt
   && !/[{};<>\u0000-\u001f]/u.test(value);
 export const fontStack = (family, fallback) => family ? `${JSON.stringify(family)},${fallback}` : fallback;
 export const projectThreadLimits = [5, 10, 20, 50];
-// 对比度滑块和背景透明度数字框保留原有百分比范围，与本地设置读取同步，步长均为 1。
-export const appearanceContrastMin = 0, appearanceContrastMax = 100;
 export const backgroundOpacityMin = 1, backgroundOpacityMax = 100;
 // 用户要求文件阅读字号统一控制变更预览和文件查看，范围 6～14px、默认 12px、步长 1px；文件列表继续使用原字号。
 export const fileReadingFontMin = 6, fileReadingFontMax = 14, fileReadingFontDefault = 12;
@@ -50,27 +181,29 @@ export function systemAppearanceTheme() {
   } catch { return "light"; }
 }
 export function defaultAppearance(theme = systemAppearanceTheme()) {
-  const palettes = Object.fromEntries(Object.entries(appearanceThemes).map(([key, preset]) =>
-    [key, { light: { ...preset.colors.light }, dark: { ...preset.colors.dark } }]));
+  const palettes = buildRegisteredPalettes();
+  const themePreset = activeDefaultThemeId();
   return { theme, themeMode: "manual", automaticThemeLightLux: automaticThemeLightLuxDefault,
     // 用户要求默认字号为界面 14px、代码及文件阅读 12px；同步核对 fileReadingFontDefault、设置说明和 CSS 回退值，保留已保存字号。
     fontSize: 14, codeFontSize: 12, uiFont: "", codeFont: "", uiFontWeight: 400, codeFontWeight: 400,
     conversationWidth: conversationWidthDefault, sessionTypes: { codex: true, claude: false, antigravity: false }, sessionInstances: null, sessionFilter: "all",
-    // 首次使用及“恢复默认外观”均选择 Elver；读取时继续保留已保存的主题和自定义配色。
-    themePreset: "elver", palettes, colors: palettes.elver,
+    // 首次使用及“恢复默认外观”均选择主题清单声明的默认主题（Elver）；读取时继续保留已保存的主题和自定义配色。
+    themePreset, palettes, colors: palettes[themePreset],
     fileReadingFontSize: fileReadingFontDefault, projectThreadLimit: 5, liveThreadCacheLimit: liveThreadCacheDefault, backgroundOpacity: 35, backgroundFit: "cover" };
 }
 export function readAppearance() {
   const value = defaultAppearance();
+  pendingThemeHydration = null;
   try {
     const saved = JSON.parse(localStorage.getItem("codex-elves-web-appearance") || "null");
     if (!saved || typeof saved !== "object") return value;
     if (["light", "dark"].includes(saved.theme)) value.theme = saved.theme;
     if (["auto", "manual"].includes(saved.themeMode)) value.themeMode = saved.themeMode;
-    if (Object.hasOwn(appearanceThemes, saved.themePreset)) value.themePreset = saved.themePreset;
-    // 主题预设出现前的 colors 属于 ChatGPT；升级默认主题不能把旧配色迁入 Elver。
-    else if (!saved.themePreset && saved.colors && typeof saved.colors === "object" && !Array.isArray(saved.colors))
-      value.themePreset = "chatgpt";
+    const extracted = extractSavedPaletteOverrides(saved);
+    if (!builtinThemesLoaded) pendingThemeHydration = extracted;
+    if (extracted.savedPreset && (Object.hasOwn(appearanceThemes, extracted.savedPreset) || !builtinThemesLoaded)) {
+      value.themePreset = extracted.savedPreset;
+    }
     // 用户要求除外观外跨端共用；旧字段仅由迁移流程读取，不能在连接新服务前恢复成设备独有配置。
     for (const key of ["uiFont", "codeFont"]) if (validFontFamily(saved[key])) value[key] = saved[key].trim();
     for (const key of ["uiFontWeight", "codeFontWeight"])
@@ -85,18 +218,8 @@ export function readAppearance() {
       value.fileReadingFontSize = Math.min(fileReadingFontMax, Math.max(fileReadingFontMin, saved.fileReadingFontSize));
     if (Number.isInteger(saved.liveThreadCacheLimit))
       value.liveThreadCacheLimit = Math.min(liveThreadCacheMax, Math.max(liveThreadCacheMin, saved.liveThreadCacheLimit));
-    for (const preset of Object.keys(appearanceThemes)) for (const theme of ["light", "dark"]) {
-      for (const name of ["background", "foreground", "accent", "button"]) {
-        const color = saved.palettes?.[preset]?.[theme]?.[name]
-          ?? (preset === value.themePreset ? saved.colors?.[theme]?.[name] : null);
-        if (/^#[0-9a-f]{6}$/i.test(color)) value.palettes[preset][theme][name] = color;
-      }
-      const contrast = saved.palettes?.[preset]?.[theme]?.contrast
-        ?? (preset === value.themePreset ? saved.colors?.[theme]?.contrast : null);
-      // 旧设置缺失此项时保留默认值；零值有效，损坏或小数值不能改变当前调色。
-      if (Number.isInteger(contrast))
-        value.palettes[preset][theme].contrast = Math.min(appearanceContrastMax, Math.max(appearanceContrastMin, contrast));
-    }
+    applyPaletteOverrides(value.palettes, extracted.overrides, { allowUnregistered: !builtinThemesLoaded });
+    if (!value.palettes[value.themePreset]) value.palettes[value.themePreset] = resolveThemePalette(value.themePreset);
     value.colors = value.palettes[value.themePreset];
   } catch {}
   return value;
@@ -105,7 +228,13 @@ export function localAppearance(value = appearance) {
   const keys = ["theme", "themeMode", "automaticThemeLightLux", "fontSize", "codeFontSize",
     "uiFont", "codeFont", "uiFontWeight", "codeFontWeight", "themePreset", "palettes", "colors",
     "fileReadingFontSize", "liveThreadCacheLimit", "backgroundOpacity", "backgroundFit"];
-  return Object.fromEntries(keys.map(key => [key, value[key]]));
+  const record = Object.fromEntries(keys.map(key => [key, value[key]]));
+  // 内置主题 JSON 尚未加载完成时，不把临时兜底色板固化写入 localStorage，仅持久化用户真实保存/修改过的配色覆盖。
+  if (!builtinThemesLoaded && value === appearance) {
+    record.palettes = pendingThemeHydration?.overrides || {};
+    record.colors = pendingThemeHydration?.overrides?.[value.themePreset] || {};
+  }
+  return record;
 }
 export function legacySharedAppearance() {
   try {

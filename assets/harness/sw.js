@@ -6,6 +6,7 @@ const hexPattern = /^[a-f0-9]{64}$/;
 const resourcePathPattern = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
 const allowedContentTypes = new Set([
   "application/javascript; charset=utf-8",
+  "application/json; charset=utf-8",
   "application/manifest+json; charset=utf-8",
   "image/png",
   "image/svg+xml",
@@ -433,9 +434,9 @@ async function notifyRecovery(path, error) {
     `当前版本资源暂不可用，请保留输入内容后重试或重新打开页面。${error.message}`, path);
 }
 
-// 入口 app.js 拆分出的 ui/core/features 模块同属首屏脚本，按目录紧随入口下载，新增模块无需在此登记；
+// 入口 app.js 拆分出的 ui/core/features 模块与 themes/ 主题 JSON 同属首屏资源，按目录紧随入口下载，新增文件无需在此登记；
 // 排序只影响后台安装的下载先后，清单中的非延后资源仍全部下载并校验。
-const criticalModuleDirectories = ["/ui/", "/core/", "/features/"];
+const criticalModuleDirectories = ["/ui/", "/core/", "/features/", "/themes/"];
 
 function requiredResources(manifest) {
   const entryRank = criticalResourceOrder.indexOf("/app.js");

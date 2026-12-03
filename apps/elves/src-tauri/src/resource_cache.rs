@@ -116,6 +116,7 @@ impl Manifest {
                         "text/html; charset=utf-8"
                             | "text/css; charset=utf-8"
                             | "application/javascript; charset=utf-8"
+                            | "application/json; charset=utf-8"
                             | "application/manifest+json; charset=utf-8"
                             | "image/png"
                             | "image/svg+xml"

@@ -15,6 +15,8 @@ export const harnessResourceContentTypes = Object.freeze({
   ".js": "application/javascript; charset=utf-8",
   ".mjs": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
+  // 内置主题文件等静态 JSON 网页资源；与服务端、客户端及各端缓存白名单同步。
+  ".json": "application/json; charset=utf-8",
   ".png": "image/png",
   // 用户指定品牌 SVG 直接用于网页；与各端内嵌资源表和缓存 MIME 校验同步。
   ".svg": "image/svg+xml",

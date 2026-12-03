@@ -9,8 +9,9 @@ import { sha256Hex } from "./sha256.js";
     "/api", "/app-resources.json", "/cache-recovery.html", "/cache-recovery.js"
   ]);
   const contentTypes = new Set([
-    "application/javascript; charset=utf-8", "application/manifest+json; charset=utf-8",
-    "image/png", "text/css; charset=utf-8", "text/html; charset=utf-8"
+    "application/javascript; charset=utf-8", "application/json; charset=utf-8",
+    "application/manifest+json; charset=utf-8",
+    "image/png", "image/svg+xml", "text/css; charset=utf-8", "text/html; charset=utf-8"
   ]);
   const timeoutMs = 30000;
   const status = document.getElementById("recovery-status");

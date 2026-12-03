@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "elver",
+  "label": "Elver",
+  "colors": {
+    "light": {
+      "background": "#ffffff",
+      "foreground": "#1a1c1f",
+      "accent": "#0078d4",
+      "button": "#16a34a",
+      "contrast": 45
+    },
+    "dark": {
+      "background": "#222222",
+      "foreground": "#d4d4d4",
+      "accent": "#0078d4",
+      "button": "#16a34a",
+      "contrast": 60
+    }
+  }
+}

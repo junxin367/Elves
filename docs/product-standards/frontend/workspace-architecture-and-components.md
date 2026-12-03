@@ -54,7 +54,7 @@ flowchart TB
 | `messages/` | 正文条目 `items.js` 与条目展示 `item-presentation.js`、用户消息 `user-content.js`、消息编辑 `message-edit.js`、媒体 `media.js` 与 `media-state.js`、工具输出 `tool-output.js` 与工具识别 `tool-info.js`、子代理 `subagents.js`、活动分组 `activity.js` 与 `activity-state.js`、变更文件 `edited-files.js` |
 | `queue/` | 排队消息 `queue.js`、队列共享状态 `state.js`、排队编辑 `queued-edit.js` 与恢复 `queued-edit-recovery.js`、发送显示 `sent-display.js` |
 | `goal/` | 目标输入 `composer.js` 与提交确认 `composer-submission.js`、目标状态 `status.js`、共享状态 `state.js` |
-| `appearance/` | 外观模型与主题 `theme.js`、外观应用 `apply.js`、设置页面 `dialog.js` |
+| `appearance/` | 主题文件协议与动态加载 `theme-files.js`（读取 `assets/harness/themes/index.json` 与各主题 `.json`）、外观模型与派生色 `theme.js`、外观应用 `apply.js`、设置页面 `dialog.js` |
 | `settings/` | 环境、指令与回顾设置 `remote-settings.js` |
 | 根 | 接口调用 `api.js`、主导航 `main-navigation.js`、定时任务 `scheduled-tasks.js`、远程会话 `remote-access.js`、页面骨架 `shell.js` 与共享引用 `shell-state.js`、审批面板 `approvals.js`、审批请求 `approval-requests.js` 与状态 `approval-state.js`、通知 `notifications.js`、Claude 控制提示 `claude-notices.js`、全局输入 `global-input.js`、本机文件 `local-files.js` |
 
@@ -141,7 +141,7 @@ flowchart TB
 
 资源清单由同一条目录规则生成，新增、拆分或删除网页文件不需要逐处登记：
 
-- `assets/harness/` 下（含子目录）扩展名为 `.html`、`.js`、`.mjs`、`.css`、`.png`、`.webmanifest` 的文件都是版本壳资源，按扩展名确定 MIME，`index.html` 提供为 `/`。
+- `assets/harness/` 下（含子目录）扩展名为 `.html`、`.js`、`.mjs`、`.css`、`.json`、`.png`、`.svg`、`.webmanifest` 的文件都是版本壳资源，按扩展名确定 MIME，`index.html` 提供为 `/`。内置主题文件存放于 `assets/harness/themes/`（清单为 `index.json`，各主题为 `<id>.json`）。
 - `cache-recovery.html`、`cache-recovery.js` 不进入版本清单，由服务端单独以 `no-store` 提供。
 - 其他扩展名（资源版本号、许可证文本等）不作为网页资源。
 
@@ -163,7 +163,7 @@ flowchart TB
 3. 递增 `assets/harness/resource-revision.txt`。
 4. 执行下方检查；调试入口需重启以重新扫描资源。
 
-Service Worker 安装时下载清单中全部非延后资源；`ui/`、`core/`、`features/` 下的模块按目录规则排在入口 `app.js` 之后下载，无需写入 `criticalResourceOrder`。
+Service Worker 安装时下载清单中全部非延后资源；`ui/`、`core/`、`features/` 下的模块与 `themes/` 主题文件按目录规则排在入口 `app.js` 之后下载，无需写入 `criticalResourceOrder`。`sw.js`、`cache-recovery.js` 与 `apps/elves/src-tauri/src/resource_cache.rs` 同步维护允许缓存的 MIME 白名单（含 `application/json; charset=utf-8`）。
 
 ## 测试约定
 

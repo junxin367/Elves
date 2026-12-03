@@ -1,6 +1,7 @@
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { dirname, posix, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { parseThemeDocument, parseThemeManifest } from "../assets/harness/features/appearance/theme-files.js";
 import { listHarnessUiResources, harnessResourceContentTypes, separatelyServedResources } from "./harness-resources.mjs";
 import { findUndeclaredNames, loadTypeScript } from "./harness-undeclared-names.mjs";
 import { spawnHiddenSync } from "./hidden-process.mjs";
@@ -181,6 +182,32 @@ for (const file of [...closure].sort()) {
 }
 for (const file of preloads) {
   if (!closure.has(file)) errors.push(`index.html 预加载了入口不再静态依赖的模块：/${file}`);
+}
+
+// 校验内置主题目录 assets/harness/themes/：清单与各主题 JSON 必须符合统一主题文件协议，且无缺失或未登记的孤立文件。
+{
+  const themeDir = resolve(assetRoot, "themes");
+  try {
+    const entries = await readdir(themeDir, { withFileTypes: true });
+    const jsonFiles = entries.filter(entry => entry.isFile() && entry.name.endsWith(".json")).map(entry => entry.name).sort();
+    const manifestText = await readFile(resolve(themeDir, "index.json"), "utf8");
+    const manifest = parseThemeManifest(manifestText);
+    const listedFiles = new Set(["index.json"]);
+    for (const item of manifest.themes) {
+      listedFiles.add(item.file);
+      try {
+        const themeText = await readFile(resolve(themeDir, item.file), "utf8");
+        parseThemeDocument(themeText, { expectedId: item.id });
+      } catch (error) {
+        errors.push(`assets/harness/themes/${item.file}: 主题文件校验失败：${error.message}`);
+      }
+    }
+    for (const file of jsonFiles) {
+      if (!listedFiles.has(file)) errors.push(`assets/harness/themes/${file}: 主题文件未在 themes/index.json 中登记`);
+    }
+  } catch (error) {
+    errors.push(`assets/harness/themes/index.json: 无法读取或校验主题清单：${error.message}`);
+  }
 }
 
 // 各端按同一目录规则生成网页资源清单；规则变化时须同步修改下列实现。

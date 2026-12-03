@@ -8,12 +8,13 @@ import {
   automaticAppearanceTheme, automaticThemeAtNight,
   automaticThemeCandidate, automaticThemeLightLuxMax, automaticThemeLightLuxMin,
   automaticThemeLuxShift, automaticThemeShiftProbe, automaticThemeStableMs,
-  beginThemeDiagnosticTransition, clearThemeDiagnosticTimers, currentAutomaticThemeLightLux,
-  currentFileReadingFontSize, defaultCodeFont, defaultUiFont, finishThemeDiagnosticTransition,
-  fontStack, localAppearance, observeAutomaticThemeShift, observeThemeLight, readAppearance,
-  readRemoteBackground, recordThemeDiagnostic, remoteBackground, remoteBackgroundDataPattern,
-  remoteBackgroundOperation, resetAutomaticThemeCompensation, setAmbientLightStatus, setAppearance,
-  setAutomaticThemeCandidate, setAutomaticThemeLuxShift,
+  beginThemeDiagnosticTransition, builtinThemesLoaded, clearThemeDiagnosticTimers,
+  currentAutomaticThemeLightLux, currentFileReadingFontSize, defaultCodeFont, defaultUiFont,
+  finishThemeDiagnosticTransition, fontStack, hasSavedAppearancePalette, loadBuiltinThemes,
+  localAppearance, observeAutomaticThemeShift, observeThemeLight, readAppearance,
+  readRemoteBackground, reconcileAppearanceWithThemes, recordThemeDiagnostic, remoteBackground,
+  remoteBackgroundDataPattern, remoteBackgroundOperation, resetAutomaticThemeCompensation,
+  setAmbientLightStatus, setAppearance, setAutomaticThemeCandidate, setAutomaticThemeLuxShift,
   setAutomaticThemeShiftProbe, setRemoteBackground, setRemoteBackgroundError,
   setRemoteBackgroundOperation, syncAppearanceThemeControls
 } from "./theme.js";
@@ -206,10 +207,25 @@ function settleAppearanceTransition(root) {
   });
 }
 
-// 启动时应用外观、读取远程背景，并开始自动主题、主题诊断与环境光订阅。
+// 启动时加载内置主题 JSON、应用外观、读取远程背景，并开始自动主题、主题诊断与环境光订阅。
 export function startAppearance() {
   applyAutomaticAppearance(false, { immediate: true, reason: "startup" });
-  applyAppearance();
+  const waitingFirstLoad = !builtinThemesLoaded && !hasSavedAppearancePalette();
+  if (waitingFirstLoad) {
+    // 首次无本地色板缓存时先同步明暗模式，待内置主题文件就绪后一次性应用默认主题，避免先闪中性兜底色再切 Elver。
+    const root = document.documentElement;
+    root.dataset.theme = appearance.theme;
+    root.style.colorScheme = appearance.theme;
+  } else {
+    applyAppearance();
+  }
+  if (!builtinThemesLoaded) {
+    void loadBuiltinThemes().then(() => {
+      reconcileAppearanceWithThemes();
+      applyAppearance(false);
+      syncAppearanceThemeControls?.();
+    });
+  }
   recordThemeDiagnostic("theme.snapshot", { reason: "startup" });
   // 侧边页面沿用父页面底图，不再为每个标签从 IndexedDB 重读整张背景图片。
   if (!workspaceSidePanel) {

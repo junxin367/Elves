@@ -2007,8 +2007,9 @@ test("Antigravity 会话仅开放最后一条消息编辑，且在编辑框按�
     recordDiagnostic() {},
     isAndroidContainer: () => false,
   });
+  const loadedThemeSource = await loadHarnessAppSource();
   const themeApi = nodeVm.runInContext(
-    `(() => {\n${(await loadHarnessAppSource()).moduleText("features/appearance/theme.js")}\nreturn { appearanceThemes, appearanceThemeColors, appearanceContrast, appearanceContrastRatio, mixColor };\n})()`,
+    `(() => {\n${loadedThemeSource.themeFilesBootstrapCode()}\n${loadedThemeSource.moduleText("features/appearance/theme.js")}\nreturn { appearanceThemes, appearanceThemeColors, appearanceContrast, appearanceContrastRatio, mixColor };\n})()`,
     themeCtx,
   );
   for (const [mode, palette, label] of [
@@ -5240,7 +5241,7 @@ test("手机侧栏遮罩100ms后接受独立点击，早期触摸和跨区域手
 test("文件阅读字号默认12，旧配置和新设置都限制在6至14且独立于全局字号", () => {
   const disk = storage();
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, matchMedia: () => ({ matches: false }) });
-  vm.runInContext((sourceSection("const appearancePresets =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
+  vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
   for (const [saved, expected] of [[undefined, 12], [null, 12], [6, 6], [12, 12], [14, 14], [16, 14], [5, 6], ["8", 12]]) {
     disk.setItem("codex-elves-web-appearance", JSON.stringify({ fontSize: 20, fileReadingFontSize: saved }));
     context.appearance = context.readAppearance();
@@ -5253,7 +5254,7 @@ test("文件阅读字号默认12，旧配置和新设置都限制在6至14且独
 test("新会话设置默认仅 Codex、正文950和界面14代码阅读12px字体，兼容旧颜色及隔离主题", () => {
   const disk = storage();
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, matchMedia: () => ({ matches: false }) });
-  vm.runInContext((sourceSection("const appearancePresets =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
+  vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
   const defaults = context.readAppearance();
   assert.deepEqual(JSON.parse(JSON.stringify(defaults.sessionTypes)), { codex: true, claude: false, antigravity: false });
   assert.equal(defaults.conversationWidth, 950);
@@ -5406,7 +5407,7 @@ test("字体 Select 提供系统选项及设备可用字体，并保留已保存
     localStorage: storage(), matchMedia: () => ({ matches: false }),
     document: { createElement: () => ({ getContext: () => metrics }) },
   });
-  vm.runInContext((sourceSection("const appearancePresets =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
+  vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
   vm.runInContext(sourceSection("const appearanceFontFamilies =", "function appearanceHexToHsv("), context);
   assert.deepEqual(Array.from(context.appearanceFontOptions("Custom Font"), option => option.value),
     ["", "Consolas", "Custom Font", "Segoe UI"]);
@@ -5503,7 +5504,7 @@ test("实例筛选可持久保存，旧类型选择迁到启用的默认实例�
   ];
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, sessionInstances: instances,
     matchMedia: () => ({ matches: false }) });
-  vm.runInContext((sourceSection("const appearancePresets =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
+  vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
   disk.setItem("codex-elves-web-appearance", JSON.stringify({ sessionFilter: "claude:wsl:b",
     sessionInstances: { "codex:local": true, "claude:wsl:a": true, "claude:wsl:b": true } }));
   const preferences = { ...context.readAppearance(), ...context.legacySharedAppearance() };
@@ -5862,7 +5863,7 @@ test("实例目录的迟到读取使用当前多选状态，不能在选择全�
 
 test("多选筛选持久恢复时去重，混入全部项时以全部为准，损坏项不能进入筛选", () => {
   const disk = storage(), context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, matchMedia: () => ({ matches: false }) });
-  vm.runInContext((sourceSection("const appearancePresets =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
+  vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
   for (const [saved, expected] of [
     [["codex:local", "claude:wsl:test", "codex:local"], ["codex:local", "claude:wsl:test"]],
     [["codex:local", "all", "claude:wsl:test"], "all"],
@@ -7095,7 +7096,7 @@ test("实例偏好重新打开后保留全部关闭，草稿及模型上下文�
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, matchMedia: () => ({ matches: false }),
     creating: true, creationBackend: "claude", creationInstanceId: "claude:wsl:1",
     session: { claudeInstanceId: "claude:wsl:1" } });
-  vm.runInContext((sourceSection("const appearancePresets =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
+  vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
   disk.setItem("codex-elves-web-appearance", JSON.stringify({ sessionInstances: {}, sessionTypes: { codex: true, claude: true } }));
   context.appearance = { ...context.readAppearance(), ...context.legacySharedAppearance() };
   assert.equal(context.sessionInstanceEnabled("codex:local"), false);
@@ -8667,7 +8668,7 @@ test("Claude 中断修复退役旧气泡并重算分页，同时保留待发送�
 test("自动主题浅色阈值默认10，旧设置兼容且保存值收敛至5至40", () => {
   const disk = storage();
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, matchMedia: () => ({ matches: false }) });
-  vm.runInContext((sourceSection("const appearancePresets =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
+  vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
   for (const [saved, expected] of [
     [undefined, 10], [null, 10], [5, 5], [10, 10], [25, 25], [35, 35], [40, 40],
     [4, 5], [24, 24], [41, 40], [45, 40], [50, 40], ["40", 10], [35.5, 10],
@@ -9204,7 +9205,7 @@ async function themeDiagnosticsHarness({ android = true, systemDark = false } = 
     }),
     subscribeAndroidAmbientLight: callback => { ambient = callback; }
   });
-  h.load((sourceSection("const appearancePresets =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")));
+  h.load((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")));
   h.load((sourceSection("const automaticThemeStab", "function set") + "\n" + sourceSection("let automaticThemeLu", "function set") + "\n" + sourceSection("let automaticThemeSh", "function set") + "\n" + sourceSection("function aut", "function mix") + "\n" + sourceSection("function applyAu", "function app")));
   h.load(sourceSection("setInterval(() => {\n    applyAutomaticAppearance(true);", "\n}\n"));
   return {
@@ -19788,8 +19789,9 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.match(cssText, /\.activity-error-row\.tone-danger,\.activity-error-details\.tone-danger\{color:var\(--danger-text,var\(--danger\)\);color:color-mix\(in srgb,var\(--danger-text,var\(--danger\)\) 86%,var\(--muted\)\)\}/);
   assert.doesNotMatch(cssText, /\.reconnecting-status>summary:hover,\.activity-error-summary:hover\{color:var\(--text\)\}/, "过程错误悬停不得退回正常正文颜色");
 
+  const loadedThemeSource = await loadHarnessAppSource();
   const themeApi = nodeVm.runInNewContext(
-    `(() => {\n${(await loadHarnessAppSource()).moduleText("features/appearance/theme.js").replace(/^import .*$/gmu, "").replace(/^export /gmu, "")}\nreturn { appearanceThemes, appearanceThemeColors, appearanceContrastRatio };\n})()`,
+    `(() => {\n${loadedThemeSource.themeFilesBootstrapCode()}\n${loadedThemeSource.moduleText("features/appearance/theme.js")}\nreturn { appearanceThemes, appearanceThemeColors, appearanceContrastRatio };\n})()`,
     { recordDiagnostic() {}, isAndroidContainer: () => false }
   );
   const cases = [
@@ -21813,7 +21815,7 @@ test("主会话保留背景透明度与铺法，侧边页不重绘图片或叠�
   assert.equal(image.hidden, true);
 });
 
-const appearanceColorModelSource = sourceSection("const appearanceContrastMin =", "const backgroundOpacityMin =")
+const appearanceColorModelSource = sourceSection("const appearanceContrastMin =", "const DEFAULT_LIGHT_CONTRAST =")
   + sourceSection("function mix");
 
 test("会话状态语义色覆盖浅深与自定义主题，保持至少三比一且不改异常色", () => {
@@ -31632,7 +31634,7 @@ test("常规设置「快速切换保留会话数」：默认 4 个、1～20 钳�
     sharedSettingsState: { messageMaxWidth: 950, projectThreadLimit: 8 },
   });
   const themeApi = rawVm.runInContext(
-    `(() => {\n${loaded.moduleText("features/appearance/theme.js")}\nreturn { liveThreadCacheDefault, liveThreadCacheMin, liveThreadCacheMax, defaultAppearance, readAppearance, localAppearance, appearance };\n})()`,
+    `(() => {\n${loaded.themeFilesBootstrapCode()}\n${loaded.moduleText("features/appearance/theme.js")}\nreturn { liveThreadCacheDefault, liveThreadCacheMin, liveThreadCacheMax, defaultAppearance, readAppearance, localAppearance, appearance };\n})()`,
     themeCtx
   );
   assert.equal(themeApi.liveThreadCacheDefault, 4);
@@ -40101,4 +40103,161 @@ test("三实例问答卡片与已回答气泡方案 A：推荐徽标跟随原文
   };
   const manyNode = ctx.renderClaudeQuestionReply(ctx.claudeQuestionReplies(manyItem), null, "claude");
   assert.equal(manyNode.querySelectorAll(".user-reply-entry").length, 35, "超过 32 项多选与冗余逗号应完整解析且不漏入补充");
+});
+
+test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支持标准协议校验、序列化与动态扩展", async () => {
+  const loaded = await loadHarnessAppSource();
+  const themeModuleSource = await readFile(new URL("../assets/harness/features/appearance/theme.js", import.meta.url), "utf8");
+  assert.doesNotMatch(themeModuleSource, /"VS Code Plus"|#16a34a|#1a1c1f/, "theme.js 不得继续硬编码各套正式主题配色");
+
+  // 1) 真实磁盘上的 index.json 与 3 套主题 JSON 文件须通过标准协议校验且数值与产品约定一致
+  const themeFiles = await import("../assets/harness/features/appearance/theme-files.js");
+  const manifest = themeFiles.parseThemeManifest(loaded.builtinThemeAssets.manifest);
+  assert.equal(manifest.defaultTheme, "elver");
+  assert.deepEqual(manifest.themes.map(item => item.id), ["elver", "chatgpt", "vscode-plus"]);
+  const docs = Object.fromEntries(loaded.builtinThemeAssets.themes.map(raw => {
+    const parsed = themeFiles.parseThemeDocument(raw, { expectedId: raw.id });
+    const roundTrip = themeFiles.parseThemeDocument(themeFiles.serializeThemeDocument(parsed), { expectedId: raw.id });
+    assert.deepEqual(roundTrip, parsed, `${raw.id}.json 序列化后须可无损重新解析`);
+    return [parsed.id, parsed];
+  }));
+  assert.deepEqual(docs.elver.colors, {
+    light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45 },
+    dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 },
+  });
+  assert.deepEqual(docs.chatgpt.colors, {
+    light: { background: "#ffffff", foreground: "#1f1f1f", accent: "#171717", contrast: 45 },
+    dark: { background: "#171717", foreground: "#ededed", accent: "#ededed", contrast: 60 },
+  });
+  assert.deepEqual(docs["vscode-plus"].colors, {
+    light: { background: "#ffffff", foreground: "#3b3b3b", accent: "#0078d4", contrast: 45 },
+    dark: { background: "#1f1f1f", foreground: "#cccccc", accent: "#0078d4", contrast: 60 },
+  });
+
+  // 2) 非法主题文件与清单须明确拒绝，防止未来导入或扩展主题时写入损坏数据
+  assert.throws(() => themeFiles.parseThemeDocument("{bad json"), /有效的 JSON/);
+  assert.throws(() => themeFiles.parseThemeDocument({ ...docs.elver, schemaVersion: 99 }), /不支持的主题文件版本/);
+  assert.throws(() => themeFiles.parseThemeDocument({ ...docs.elver, id: "../evil" }), /主题标识无效/);
+  assert.throws(() => themeFiles.parseThemeDocument({ ...docs.elver, label: "  " }), /主题名称不能为空/);
+  assert.throws(() => themeFiles.parseThemeDocument({
+    ...docs.elver,
+    colors: { ...docs.elver.colors, light: { ...docs.elver.colors.light, background: "#fff" } },
+  }), /#RRGGBB/);
+  assert.throws(() => themeFiles.parseThemeDocument({
+    ...docs.elver,
+    colors: { ...docs.elver.colors, dark: { ...docs.elver.colors.dark, contrast: 101 } },
+  }), /contrast/);
+  assert.throws(() => themeFiles.parseThemeManifest({
+    schemaVersion: 1, defaultTheme: "elver",
+    themes: [{ id: "elver", file: "../elver.json" }],
+  }), /主题文件名称无效/);
+  assert.throws(() => themeFiles.parseThemeManifest({
+    schemaVersion: 1, defaultTheme: "missing",
+    themes: [{ id: "elver", file: "elver.json" }],
+  }), /默认主题标识/);
+
+  // 3) 模拟新增第 4 套主题文件、单文件损坏容错与全失败安全降级
+  const nordDoc = {
+    schemaVersion: 1, id: "nord-frost", label: "Nord Frost",
+    colors: {
+      light: { background: "#eceff4", foreground: "#2e3440", accent: "#5e81ac", contrast: 45 },
+      dark: { background: "#2e3440", foreground: "#eceff4", accent: "#88c0d0", button: "#a3be8c", contrast: 60 },
+    },
+  };
+  const disk = storage();
+  const coldCtx = rawVm.createContext({
+    localStorage: disk,
+    matchMedia: () => ({ matches: false }),
+    recordDiagnostic() {},
+    isAndroidContainer: () => false,
+    setTimeout, clearTimeout, AbortController,
+  });
+  const api = rawVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/appearance/theme-files.js")}\n${loaded.moduleText("features/appearance/theme.js")}\nreturn {
+      appearanceThemes, listAppearanceThemes, loadBuiltinThemes, reconcileAppearanceWithThemes,
+      readAppearance, localAppearance, recordAppearanceColorOverride, selectAppearanceThemePreset,
+      upsertAppearanceTheme, removeAppearanceTheme, resetAppearanceThemeRegistry,
+      getAppearance: () => appearance, setAppearance, isLoaded: () => builtinThemesLoaded
+    };})()`,
+    coldCtx,
+  );
+
+  // 3a) 启动时先从 localStorage 恢复老用户自定义配色（此时内置主题 JSON 尚未加载完成）
+  disk.setItem("codex-elves-web-appearance", JSON.stringify({
+    theme: "dark",
+    themePreset: "vscode-plus",
+    palettes: {
+      elver: { light: { button: "#123456", contrast: 0 } },
+      "vscode-plus": { dark: { button: "#abcdef", contrast: 100 } },
+    },
+  }));
+  api.setAppearance(api.readAppearance());
+  assert.equal(api.isLoaded(), false);
+  assert.equal(api.getAppearance().themePreset, "vscode-plus");
+  assert.equal(api.getAppearance().colors.dark.button, "#abcdef");
+  // 未加载完前若保存其他设置，不得将临时兜底色固化写入其他未加载主题
+  const preLoadSaved = api.localAppearance();
+  assert.equal(preLoadSaved.palettes.elver?.dark, undefined);
+  assert.equal(preLoadSaved.palettes.elver?.light?.button, "#123456");
+
+  // 3b) 异步加载包含新增第 4 套主题与 1 个损坏条目的清单，单文件损坏不影响其余主题，且扩展主题立即可用
+  const filesByUrl = new Map([
+    ["/themes/index.json", {
+      schemaVersion: 1,
+      defaultTheme: "elver",
+      themes: [
+        ...manifest.themes,
+        { id: "broken-theme", file: "broken-theme.json" },
+        { id: "nord-frost", file: "nord-frost.json" },
+      ],
+    }],
+    ["/themes/elver.json", docs.elver],
+    ["/themes/chatgpt.json", docs.chatgpt],
+    ["/themes/vscode-plus.json", docs["vscode-plus"]],
+    ["/themes/broken-theme.json", { schemaVersion: 1, id: "broken-theme", label: "Broken", colors: {} }],
+    ["/themes/nord-frost.json", nordDoc],
+  ]);
+  const mockFetch = async url => {
+    if (!filesByUrl.has(url)) return { ok: false, status: 404, async json() { return {}; } };
+    return { ok: true, status: 200, async json() { return structuredClone(filesByUrl.get(url)); } };
+  };
+  const loadedResult = await api.loadBuiltinThemes({ fetchImpl: mockFetch });
+  assert.equal(loadedResult.ok, true);
+  assert.equal(loadedResult.failed.length, 1);
+  assert.equal(loadedResult.failed[0].id, "broken-theme");
+  assert.deepEqual(Array.from(api.listAppearanceThemes(), item => item.id), ["elver", "chatgpt", "vscode-plus", "nord-frost"]);
+
+  // 3c) 合并后保留用户原有自定义值，同时用 JSON 真实默认值补齐未改动的字段及新增主题
+  api.reconcileAppearanceWithThemes();
+  const merged = api.getAppearance();
+  assert.equal(merged.themePreset, "vscode-plus");
+  assert.equal(merged.colors.dark.button, "#abcdef");
+  assert.equal(merged.colors.dark.contrast, 100);
+  assert.equal(merged.colors.dark.background, "#1f1f1f", "未自定义的背景须来自 vscode-plus.json");
+  assert.equal(merged.palettes.elver.light.button, "#123456", "保留其他主题已自定义的按钮色");
+  assert.equal(merged.palettes.elver.dark.button, "#16a34a", "未自定义的 Elver 深色按钮须还原自 elver.json，不被兜底色污染");
+  assert.equal(merged.palettes.elver.dark.background, "#222222");
+  assert.equal(merged.palettes["nord-frost"].dark.accent, "#88c0d0", "扩展主题 JSON 须自动进入可用色板");
+
+  // 3d) 后续导入自定义主题可通过 upsertAppearanceTheme 注册，且 removeAppearanceTheme 不允许删除内置主题
+  api.upsertAppearanceTheme({
+    schemaVersion: 1, id: "custom-sunset", label: "Custom Sunset",
+    colors: {
+      light: { background: "#fff7ed", foreground: "#431407", accent: "#ea580c", contrast: 45 },
+      dark: { background: "#1c1917", foreground: "#fafaf9", accent: "#fb923c", contrast: 60 },
+    },
+  });
+  assert.equal(api.selectAppearanceThemePreset("custom-sunset"), true);
+  assert.equal(api.getAppearance().colors.dark.accent, "#fb923c");
+  assert.equal(api.removeAppearanceTheme("elver"), false, "内置主题不可删除");
+  assert.equal(api.removeAppearanceTheme("custom-sunset"), true, "自定义主题允许移除");
+
+  // 3e) 清单全部加载失败时安全降级不抛异常
+  api.resetAppearanceThemeRegistry();
+  const failedResult = await api.loadBuiltinThemes({
+    fetchImpl: async () => ({ ok: false, status: 503, async json() { return {}; } }),
+    force: true,
+  });
+  assert.equal(failedResult.ok, false);
+  assert.equal(api.isLoaded(), false);
 });

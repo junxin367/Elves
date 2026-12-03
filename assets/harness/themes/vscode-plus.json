@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "vscode-plus",
+  "label": "VS Code Plus",
+  "colors": {
+    "light": {
+      "background": "#ffffff",
+      "foreground": "#3b3b3b",
+      "accent": "#0078d4",
+      "contrast": 45
+    },
+    "dark": {
+      "background": "#1f1f1f",
+      "foreground": "#cccccc",
+      "accent": "#0078d4",
+      "contrast": 60
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "chatgpt",
+  "label": "ChatGPT",
+  "colors": {
+    "light": {
+      "background": "#ffffff",
+      "foreground": "#1f1f1f",
+      "accent": "#171717",
+      "contrast": 45
+    },
+    "dark": {
+      "background": "#171717",
+      "foreground": "#ededed",
+      "accent": "#ededed",
+      "contrast": 60
+    }
+  }
+}

@@ -28,12 +28,24 @@ async function listModules(root) {
   return files;
 }
 
-// 去掉 import 声明（单行或多行）并把行首的 export 声明还原为普通声明；保持行号不变以便定位。
+// 去掉 import 声明（单行或多行）与纯重导出语句，并把行首的 export 声明还原为普通声明；保持行号不变以便定位。
 function scriptText(source) {
   return source
     .replace(/^import\s[^;]*?from\s*["'][^"']+["'];?[ \t]*$/gms, match => match.replace(/[^\n]/g, ""))
     .replace(/^import\s*["'][^"']+["'];?[ \t]*$/gm, "")
+    .replace(/^export\s*\{[^}]*\}(?:\s*from\s*["'][^"']+["'])?;?[ \t]*$/gms, match => match.replace(/[^\n]/g, ""))
     .replace(/^export (?=(?:async )?function[\s*]|const |let |var |class )/gm, "");
+}
+
+async function readBuiltinThemeAssets(root) {
+  const themeDir = join(root, "themes");
+  const manifest = JSON.parse(await readFile(join(themeDir, "index.json"), "utf8"));
+  const themes = [];
+  for (const entry of manifest.themes) {
+    const doc = JSON.parse(await readFile(join(themeDir, entry.file), "utf8"));
+    themes.push({ ...doc, source: "builtin", file: entry.file });
+  }
+  return { manifest, themes };
 }
 
 export async function loadHarnessAppSource(root = defaultRoot) {
@@ -42,6 +54,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     const original = await readFile(join(root, path), "utf8");
     modules.push({ path, original, text: scriptText(original) });
   }
+  const builtinThemeAssets = await readBuiltinThemeAssets(root);
   const setters = new Map();
   for (const module of modules) {
     for (const match of module.original.matchAll(/^export function (\w+)\(value\) \{ return (\w+) = value; \}$/gm))
@@ -70,7 +83,32 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     if (!module) throw new Error(`未找到 Harness 网页模块：${path}`);
     return module.text;
   }
+  function themeFilesBootstrapCode({ registerBuiltins = true } = {}) {
+    const registerCall = registerBuiltins
+      ? `\nregisterAppearanceThemes(${JSON.stringify(builtinThemeAssets.themes)}, { defaultTheme: ${JSON.stringify(builtinThemeAssets.manifest.defaultTheme)}, replaceBuiltins: true, source: "builtin" });`
+      : "";
+    return `${moduleText("features/appearance/theme-files.js")}${registerCall}`;
+  }
   function wire(code, context, runInContext) {
+    // 依赖主题文件注册表的片段复用真实 theme-files.js 与磁盘上的 assets/harness/themes/*.json。
+    const themeFileSymbols = [
+      "THEME_FILE_SCHEMA_VERSION", "THEME_MANIFEST_PATH", "THEME_FILE_BASE_PATH", "THEME_ID_PATTERN",
+      "appearanceContrastMin", "appearanceContrastMax", "DEFAULT_LIGHT_CONTRAST", "DEFAULT_DARK_CONTRAST",
+      "fallbackThemePalette", "cloneThemeModePalette", "cloneThemeColors", "normalizeThemeModePalette",
+      "parseThemeDocument", "serializeThemeDocument", "parseThemeManifest",
+      "appearanceThemes", "defaultThemePresetId", "builtinThemesLoaded",
+      "registerAppearanceThemes", "upsertAppearanceTheme", "removeAppearanceTheme", "resetAppearanceThemeRegistry",
+      "listAppearanceThemes", "resolveThemePalette", "loadBuiltinThemes"
+    ];
+    if (!code.includes("const THEME_FILE_SCHEMA_VERSION =")
+        && !code.includes("const appearanceContrastMin =")
+        && themeFileSymbols.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      runInContext(themeFilesBootstrapCode(), context);
+    }
+    if (!Object.hasOwn(context, "clearPendingThemeOverrides") && /\bclearPendingThemeOverrides\(/.test(code)
+        && !code.includes("function clearPendingThemeOverrides(")) {
+      context.clearPendingThemeOverrides = () => {};
+    }
     // 局部函数测试补齐真实入口的目录代次初值；专门测试服务变化时仍使用用例显式提供的状态。
     if (!Object.hasOwn(context, "nativeConnectionVersion") && /\bnativeConnectionVersion\b/.test(code))
       context.nativeConnectionVersion = 0;
@@ -233,7 +271,13 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         if (!Object.hasOwn(context, name)) context[name] = background[name];
       definitions.push(moduleText("session-status.js"));
     }
-    if (missing("localAppearance")) definitions.push(section("function localAppearance(", "function legacySharedAppearance("));
+    if (missing("localAppearance")) {
+      if (!Object.hasOwn(context, "builtinThemesLoaded") && !code.includes("let builtinThemesLoaded ="))
+        context.builtinThemesLoaded = true;
+      if (!Object.hasOwn(context, "pendingThemeHydration") && !code.includes("let pendingThemeHydration ="))
+        context.pendingThemeHydration = null;
+      definitions.push(section("function localAppearance(", "function legacySharedAppearance("));
+    }
     if (formatNames.some(missing)) {
       const format = runInContext(`(() => {${moduleText("format.js")}
         return { ${formatNames.join(", ")} };})()`, context);
@@ -293,5 +337,5 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       },
     };
   }
-  return { modules, corpus, setters, section, moduleText, wireVm };
+  return { modules, corpus, setters, section, moduleText, builtinThemeAssets, themeFilesBootstrapCode, wireVm };
 }

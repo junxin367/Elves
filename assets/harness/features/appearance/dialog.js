@@ -24,15 +24,16 @@ import {
   applyAppearance, mountAutomaticThemeLightSetting, setAppearanceThemeMode, syncRemoteBackground
 } from "./apply.js";
 import {
-  appearance, appearanceButtonColor, appearanceContrastMax, appearanceContrastMin, appearanceThemeColors, appearanceThemes,
-  backgroundOpacityMax, backgroundOpacityMin, conversationWidthMax, conversationWidthMin,
-  currentFileReadingFontSize, defaultAppearance, deleteRemoteBackground, fileReadingFontDefault,
-  fileReadingFontMax, fileReadingFontMin, liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin,
-  projectThreadLimits, readRemoteBackgroundFile,
+  appearance, appearanceButtonColor, appearanceContrastMax, appearanceContrastMin, appearanceThemeColors,
+  backgroundOpacityMax, backgroundOpacityMin, clearPendingThemeOverrides, conversationWidthMax,
+  conversationWidthMin, currentFileReadingFontSize, defaultAppearance, deleteRemoteBackground,
+  fileReadingFontDefault, fileReadingFontMax, fileReadingFontMin, listAppearanceThemes,
+  liveThreadCacheDefault, liveThreadCacheMax, liveThreadCacheMin,
+  projectThreadLimits, readRemoteBackgroundFile, recordAppearanceColorOverride,
   remoteBackground, remoteBackgroundBusy, remoteBackgroundError, remoteBackgroundOperation,
-  setAppearance, setRemoteBackground, setRemoteBackgroundBusy, setRemoteBackgroundError,
-  setRemoteBackgroundOperation, setSyncAppearanceThemeControls, syncAppearanceThemeControls,
-  validFontFamily, writeRemoteBackground
+  selectAppearanceThemePreset, setAppearance, setRemoteBackground, setRemoteBackgroundBusy,
+  setRemoteBackgroundError, setRemoteBackgroundOperation, setSyncAppearanceThemeControls,
+  syncAppearanceThemeControls, validFontFamily, writeRemoteBackground
 } from "./theme.js";
 import { pruneLiveThreadStores } from "../conversation/live-store.js";
 import { rememberInstancePermissionCatalog } from "../composer/options-state.js";
@@ -886,8 +887,15 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     control.append(preview, element("span", "appearance-mode-label", label));
     modeButtons.set(mode, control); find("#appearance-theme-slot").append(control);
   }
+  const themePresetOptions = () => {
+    const list = listAppearanceThemes().map(preset => ({ value: preset.id, label: preset.label }));
+    return list.length ? list : [{ value: appearance.themePreset, label: appearance.themePreset }];
+  };
+  let renderedThemeOptionsSignature = "";
+  const initialThemeOptions = themePresetOptions();
+  renderedThemeOptionsSignature = initialThemeOptions.map(option => `${option.value}\u0000${option.label}`).join("\u0001");
   find("#appearance-preset-slot").append(selectControl("appearance-preset", "主题",
-    Object.entries(appearanceThemes).map(([value, preset]) => ({ value, label: preset.label })), appearance.themePreset));
+    initialThemeOptions, appearance.themePreset));
   const syncAutomaticLightSetting = mountAutomaticThemeLightSetting(find("#appearance-auto-light-setting"));
   find("#appearance-project-thread-limit-slot").append(selectControl("appearance-project-thread-limit", "每个项目显示会话数",
     projectThreadLimits.map(value => ({ value: String(value), label: `${value}个` })), String(appearance.projectThreadLimit)));
@@ -919,7 +927,11 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   const getColor = name => name === "button"
     ? appearanceButtonColor(appearance.colors[appearance.theme]) ?? appearance.colors[appearance.theme].foreground
     : appearance.colors[appearance.theme][name];
-  const setColor = (name, color) => { appearance.colors[appearance.theme][name] = color; applyAppearance(true); sync(); };
+  const setColor = (name, color) => {
+    appearance.colors[appearance.theme][name] = color;
+    recordAppearanceColorOverride(appearance.themePreset, appearance.theme, name, color);
+    applyAppearance(true); sync();
+  };
   const colorControls = colorFields.map(([name, label]) => {
     const row = element("div", "appearance-field");
     const control = element("div", "appearance-color-control");
@@ -950,8 +962,9 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   const contrastInput = find("#appearance-contrast"), contrastOutput = find("#appearance-contrast-value");
   const syncThemePreviews = () => {
     const selectedMode = appearance.themeMode === "auto" ? "auto" : appearance.theme;
+    const presetPalette = appearance.palettes[appearance.themePreset] || appearance.colors;
     const modeColors = Object.fromEntries(["light", "dark"].map(mode =>
-      [mode, appearanceThemeColors(mode, appearance.palettes[appearance.themePreset][mode])]));
+      [mode, appearanceThemeColors(mode, presetPalette[mode])]));
     for (const [mode, control] of modeButtons) {
       control.setAttribute("aria-pressed", String(mode === selectedMode));
       // 用户要求现有外观逻辑统一：模式缩略图实时反映所选主题的独立明暗调色，不能仍显示固定黑白示意。
@@ -1007,6 +1020,12 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       if (activePopup?.trigger === swatch) activePopup.syncColor?.(color);
     }
     if (document.activeElement !== find("#appearance-font")) find("#appearance-font").value = appearance.fontSize;
+    const nextThemeOptions = themePresetOptions();
+    const nextThemeSignature = nextThemeOptions.map(option => `${option.value}\u0000${option.label}`).join("\u0001");
+    if (nextThemeSignature !== renderedThemeOptionsSignature) {
+      renderedThemeOptionsSignature = nextThemeSignature;
+      setSelectOptions(find("#appearance-preset"), nextThemeOptions);
+    }
     setSelectValue(find("#appearance-preset"), appearance.themePreset);
     for (const [id, value] of [["ui-font", appearance.uiFont], ["code-font", appearance.codeFont]])
       setSelectValue(find(`#appearance-${id}`), value);
@@ -1113,6 +1132,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     const value = contrastInput.valueAsNumber, palette = appearance.colors[appearance.theme];
     if (!Number.isInteger(value) || value < appearanceContrastMin || value > appearanceContrastMax || value === palette.contrast) return;
     palette.contrast = value;
+    recordAppearanceColorOverride(appearance.themePreset, appearance.theme, "contrast", value);
     // 拖动时只同步主题预览和百分比，不重复刷新无关设置项。
     applyAppearance(true); syncThemePreviews();
   };
@@ -1138,8 +1158,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       .catch(error => { if (isOpen()) sync(); notice(error.message, true); });
   };
   find("#appearance-preset").onchange = event => {
-    appearance.themePreset = event.target.value;
-    appearance.colors = appearance.palettes[appearance.themePreset];
+    if (!selectAppearanceThemePreset(event.target.value)) return;
     applyAppearance(true); sync();
   };
   for (const [id, key] of [["ui-font", "uiFont"], ["code-font", "codeFont"]])
@@ -1234,6 +1253,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       setRemoteBackground({ dataUrl: "", name: "" });
       const shared = Object.fromEntries(["conversationWidth", "projectThreadLimit", "liveThreadCacheLimit", "sessionTypes", "sessionInstances", "sessionFilter"]
         .map(key => [key, appearance[key]]));
+      clearPendingThemeOverrides();
       setAppearance({ ...defaultAppearance(appearance.theme), ...shared });
       applyAppearance(true);
       projectVisibleThreadCounts.clear();
