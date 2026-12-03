@@ -276,7 +276,7 @@ pub(crate) fn stage(
     let mut result = Vec::with_capacity(inputs.len());
     let mut image_bytes = 0;
     for input in inputs {
-        // 本机 Codex 常用格式按原图落盘；WSL Claude、旧页面及需要兼容转码的格式保持原内联协议。
+        // 统一暂存架构下所有支持统一暂存的实例都将常用光栅图片直接原图落盘；旧页面及需要兼容转码的格式保持原内联协议。
         let native_image = stage_images && Path::new(&input.name).extension().and_then(|value| value.to_str())
             .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"));
         if classify_images && clipboard_image(&input) && !native_image {

@@ -1,4 +1,5 @@
-//! 文件附件只能写入服务专用目录；本机文件内容流式暂存，远程仍使用有限的内联附件。
+//! 统一流式附件暂存层：桌面端与远程网页/PWA/Android 均按设备哈希目录隔离暂存，
+//! 保留旧版远程内联（Base64）上传的向后兼容。
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -13,12 +14,16 @@ use tokio::io::AsyncWriteExt;
 
 use super::{ApiError, HarnessAuthorization, WebState, desktop};
 
-// 数量和路径规则与网页及原生选择器同步。12 MiB 仅用于远程/旧客户端的内联数据，不限制本机流式附件。
+// 数量和路径规则与网页及原生选择器同步。12 MiB 仅用于旧客户端的内联数据；
+// 统一流式暂存对本机不限容量，对远程入口施加安全的单文件/批次防滥用上限。
 const MAX_ROOTS: usize = 16;
 const MAX_ENTRIES: usize = 512;
 const MAX_BYTES: usize = 12 * 1024 * 1024;
+const MAX_REMOTE_STAGED_FILE_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_REMOTE_STAGED_BATCH_BYTES: u64 = 200 * 1024 * 1024;
 // 512 个目录项，每条路径最多 4096 字节，再为 JSON 和大小字段留空间。这不是文件容量限制。
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+// 历史目录名保留兼容（见 elves-core legacy_migration），目录内按 sha256(device_id) 严格隔离本机与各远程设备。
 const STAGED_ROOT: &str = "desktop-input-files";
 const PATH_BLOCK_PREFIX: &str = "\n\n附加的本地文件和文件夹：\n";
 
@@ -165,7 +170,7 @@ fn valid_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|value| value.hyphenated().to_string() == id)
 }
 
-fn parse(value: &Value, desktop: bool) -> Result<Vec<Attachment>, ApiError> {
+fn parse(value: &Value, _desktop: bool) -> Result<Vec<Attachment>, ApiError> {
     let Some(files) = value.get("files") else {
         return Ok(Vec::new());
     };
@@ -181,9 +186,8 @@ fn parse(value: &Value, desktop: bool) -> Result<Vec<Attachment>, ApiError> {
             let Attachment::Staged(input) = attachment else {
                 unreachable!()
             };
-            if !desktop {
-                return Err(ApiError::new(403, "本机暂存附件不能从远程入口发送"));
-            }
+            // 用户要求桌面端与远程端统一暂存架构：暂存文件引用归属在 staged_slot 中按 sha256(device_id) 严格隔离，
+            // 允许已授权远程设备引用自身经 /api/input-files 上传的槽位，绝不能越权引用其他设备槽位。
             if !matches!(input.kind.as_str(), "file" | "folder")
                 || !safe_component(&input.name)
                 || !valid_id(&input.staged.id)
@@ -191,7 +195,7 @@ fn parse(value: &Value, desktop: bool) -> Result<Vec<Attachment>, ApiError> {
                 || input.staged.entries >= MAX_ENTRIES
                 || input.kind == "file" && input.staged.entries != 1
             {
-                return Err(invalid("本机附件引用无效，请重新添加"));
+                return Err(invalid("暂存附件引用无效，请重新添加"));
             }
             count += input.staged.entries;
             continue;
@@ -226,6 +230,12 @@ fn parse(value: &Value, desktop: bool) -> Result<Vec<Attachment>, ApiError> {
 
 pub(super) fn validate_for_device(value: &Value, desktop: bool) -> Result<(), ApiError> {
     parse(value, desktop).map(|_| ())
+}
+
+pub(super) fn has_staged_refs(payload: &Value) -> bool {
+    payload["files"]
+        .as_array()
+        .is_some_and(|files| files.iter().any(|file| file.get("staged").is_some()))
 }
 
 pub(super) fn replace_paths(payload: &mut Value, paths: Vec<PathBuf>) -> Result<(), ApiError> {
@@ -503,36 +513,49 @@ fn checked_file(path: &Path) -> Result<std::fs::Metadata, ApiError> {
     Ok(metadata)
 }
 
+fn valid_owner_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
 fn staged_slot(
     directory: &Path,
     device: &str,
     id: &str,
     index: usize,
 ) -> Result<(PathBuf, StagedInput), ApiError> {
-    if !valid_id(id) || index >= MAX_ROOTS {
-        return Err(invalid("本机附件引用无效，请重新添加"));
+    staged_slot_by_owner_hash(directory, &super::hash(device), id, index)
+}
+
+fn staged_slot_by_owner_hash(
+    directory: &Path,
+    owner_hash: &str,
+    id: &str,
+    index: usize,
+) -> Result<(PathBuf, StagedInput), ApiError> {
+    if !valid_owner_hash(owner_hash) || !valid_id(id) || index >= MAX_ROOTS {
+        return Err(invalid("暂存附件引用无效，请重新添加"));
     }
-    // 不接收客户端路径。只解析当前本机设备下已完整发布、并与服务端清单相符的引用。
+    // 不接收客户端路径。只解析指定设备哈希下已完整发布、并与服务端清单相符的引用。
     let root = directory.join(STAGED_ROOT);
-    let owner = root.join(super::hash(device));
+    let owner = root.join(owner_hash);
     let batch = owner.join(id);
     let slot = batch.join(index.to_string());
     for path in [&root, &owner, &batch, &slot] {
-        checked_directory(path).map_err(|_| invalid("本机附件已不可用，请重新添加"))?;
+        checked_directory(path).map_err(|_| invalid("暂存附件已不可用，请重新添加"))?;
     }
     let manifest = batch.join("inputs.json");
     if checked_file(&manifest)?.len() > MAX_MANIFEST_BYTES as u64 {
-        return Err(invalid("本机附件清单无效，请重新添加"));
+        return Err(invalid("暂存附件清单无效，请重新添加"));
     }
     let manifest: Vec<StagedInput> = std::fs::read(&manifest)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or_else(|| invalid("本机附件清单不可读，请重新添加"))?;
+        .ok_or_else(|| invalid("暂存附件清单不可读，请重新添加"))?;
     let input = manifest
         .into_iter()
         .nth(index)
         .filter(|input| input.staged.id == id && input.staged.index == index && safe_component(&input.name))
-        .ok_or_else(|| invalid("本机附件清单无效，请重新添加"))?;
+        .ok_or_else(|| invalid("暂存附件清单无效，请重新添加"))?;
     Ok((slot.join(&input.name), input))
 }
 
@@ -555,11 +578,36 @@ pub(super) fn staged_image_file(
     id: &str,
     index: usize,
 ) -> Result<(PathBuf, u64), ApiError> {
-    let (path, input) = staged_slot(directory, device, id, index)?;
+    staged_image_file_by_owner_hash(directory, &super::hash(device), id, index)
+}
+
+pub(super) fn staged_image_file_by_owner_hash(
+    directory: &Path,
+    owner_hash: &str,
+    id: &str,
+    index: usize,
+) -> Result<(PathBuf, u64), ApiError> {
+    let (path, input) = staged_slot_by_owner_hash(directory, owner_hash, id, index)?;
     if input.kind != "file" || input.staged.entries != 1 || checked_file(&path)?.len() != input.size {
-        return Err(invalid("本机图片已变化，请重新添加"));
+        return Err(invalid("暂存图片已变化，请重新添加"));
     }
     Ok((path, input.size))
+}
+
+pub(super) fn staged_video_file(
+    directory: &Path,
+    device: &str,
+    id: &str,
+    index: usize,
+) -> Result<(PathBuf, std::fs::Metadata, &'static str), ApiError> {
+    let (path, input) = staged_slot(directory, device, id, index)?;
+    let metadata = checked_file(&path)?;
+    if input.kind != "file" || input.staged.entries != 1 || metadata.len() != input.size {
+        return Err(invalid("暂存视频已变化，请重新添加"));
+    }
+    let mime = super::video::video_mime_for_path(&path)
+        .ok_or_else(|| invalid("暂存附件不是受支持的视频格式"))?;
+    Ok((path, metadata, mime))
 }
 
 pub(super) fn staged_image_is_readable(path: &Path, size: Option<u64>) -> bool {
@@ -580,17 +628,25 @@ pub(super) fn staged_attachment_is_readable(path: &Path, kind: &str, size: Optio
     }
 }
 
-pub(super) fn staged_file_identity<'a>(
+/// 识别已登记在 ImageRegistry 里的暂存原图路径（不绑定当前请求设备 ID，仅用于已通过历史/队列授权的 `/api/images/{id}` 读取）。
+pub(super) fn any_staged_file_identity<'a>(
     directory: &Path,
-    device: &str,
     path: &'a Path,
-) -> Option<(&'a str, usize)> {
-    let root = directory.join(STAGED_ROOT).join(super::hash(device));
+) -> Option<(&'a str, &'a str, usize)> {
+    let root = directory.join(STAGED_ROOT);
     let mut parts = path.strip_prefix(root).ok()?.iter();
+    let owner_hash = parts.next()?.to_str()?;
     let id = parts.next()?.to_str()?;
-    let index = parts.next()?.to_str()?.parse().ok()?;
-    parts.next()?;
-    (valid_id(id) && index < MAX_ROOTS && parts.next().is_none()).then_some((id, index))
+    let index_str = parts.next()?.to_str()?;
+    let index: usize = index_str.parse().ok()?;
+    let name = parts.next()?.to_str()?;
+    (valid_owner_hash(owner_hash)
+        && valid_id(id)
+        && index < MAX_ROOTS
+        && index_str == index.to_string()
+        && safe_component(name)
+        && parts.next().is_none())
+    .then_some((owner_hash, id, index))
 }
 
 fn upload_io(error: std::io::Error) -> ApiError {
@@ -725,10 +781,28 @@ pub fn stage_desktop_files(
 pub(super) async fn desktop_upload(
     State(state): State<WebState>,
     headers: HeaderMap,
+    parts: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    upload_inner(state, headers, parts, true).await
+}
+
+pub(super) async fn staged_upload(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    parts: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    upload_inner(state, headers, parts, false).await
+}
+
+async fn upload_inner(
+    state: WebState,
+    headers: HeaderMap,
     mut parts: Multipart,
+    desktop_only: bool,
 ) -> Result<Json<Value>, ApiError> {
     let device = super::authorized(&state, &headers).await?;
-    if !state.desktop || device.key_id != desktop::DEVICE_KEY_ID {
+    let is_desktop_device = state.desktop && device.key_id == desktop::DEVICE_KEY_ID;
+    if desktop_only && !is_desktop_device {
         return Err(ApiError::new(
             403,
             "本机附件暂存仅可在 Elves 独立客户端使用",
@@ -736,33 +810,67 @@ pub(super) async fn desktop_upload(
     }
     let owner = device.id.clone();
     let authorization = state.controller.authorization(device, None);
+    // 远程只读模式下在接收 multipart 流之前直接拒绝，防止只读设备向本机暂存盘写入字节。
+    if !is_desktop_device {
+        if state.settings.read_only
+            || state
+                .controller
+                .access_policy
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .read_only
+        {
+            return Err(ApiError::new(403, "当前远程会话为只读模式，不能上传附件"));
+        }
+        authorization
+            .check()
+            .await
+            .map_err(super::authorization_error)?;
+    }
     let mut field = next_upload_part(&mut parts)
         .await?
         .filter(|field| field.name() == Some("manifest"))
-        .ok_or_else(|| invalid("本机附件缺少清单"))?;
+        .ok_or_else(|| invalid("附件缺少清单"))?;
     let mut json_bytes = Vec::new();
     while let Some(chunk) = upload_chunk(&mut field).await? {
         if json_bytes.len() + chunk.len() > MAX_MANIFEST_BYTES {
-            return Err(invalid("本机附件目录清单过长"));
+            return Err(invalid("附件目录清单过长"));
         }
         json_bytes.extend_from_slice(&chunk);
     }
     drop(field);
     let manifest: Vec<Input<UploadFile>> =
-        serde_json::from_slice(&json_bytes).map_err(|_| invalid("本机附件清单无效"))?;
+        serde_json::from_slice(&json_bytes).map_err(|_| invalid("附件清单无效"))?;
     if manifest.is_empty() || manifest.len() > MAX_ROOTS {
         return Err(invalid("每条消息最多添加 16 个文件或文件夹"));
+    }
+    if !is_desktop_device {
+        // 统一架构下远程同样走流式暂存，但限制单文件与批次容量防止公网入口耗尽宿主磁盘。
+        let mut batch_bytes = 0u64;
+        for input in &manifest {
+            for file in &input.files {
+                if file.size > MAX_REMOTE_STAGED_FILE_BYTES {
+                    return Err(ApiError::new(413, "远程上传单个文件不能超过 100 MiB"));
+                }
+                batch_bytes = batch_bytes
+                    .checked_add(file.size)
+                    .ok_or_else(|| ApiError::new(413, "远程上传附件总大小不能超过 200 MiB"))?;
+                if batch_bytes > MAX_REMOTE_STAGED_BATCH_BYTES {
+                    return Err(ApiError::new(413, "远程上传附件总大小不能超过 200 MiB"));
+                }
+            }
+        }
     }
     let directory = state.controller.state_dir.clone();
     let batch =
         tokio::task::spawn_blocking(move || DesktopBatch::prepare(&directory, &owner, manifest))
             .await
-            .map_err(|_| ApiError::new(503, "本机附件暂存任务已中断"))??;
+            .map_err(|_| ApiError::new(503, "附件暂存任务已中断"))??;
     for (path, size) in &batch.targets {
         let mut field = next_upload_part(&mut parts)
             .await?
             .filter(|field| field.name() == Some("file"))
-            .ok_or_else(|| invalid("本机附件传输不完整，请重新添加"))?;
+            .ok_or_else(|| invalid("附件传输不完整，请重新添加"))?;
         let mut target = tokio::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -773,16 +881,16 @@ pub(super) async fn desktop_upload(
         while let Some(chunk) = upload_chunk(&mut field).await? {
             remaining = remaining
                 .checked_sub(chunk.len() as u64)
-                .ok_or_else(|| invalid("本机附件内容已变化，请重新添加"))?;
+                .ok_or_else(|| invalid("附件内容已变化，请重新添加"))?;
             target.write_all(&chunk).await.map_err(upload_io)?;
         }
         if remaining != 0 {
-            return Err(invalid("本机附件传输不完整，请重新添加"));
+            return Err(invalid("附件传输不完整，请重新添加"));
         }
         target.flush().await.map_err(upload_io)?;
     }
     if next_upload_part(&mut parts).await?.is_some() {
-        return Err(invalid("本机附件数据与清单不一致"));
+        return Err(invalid("附件数据与清单不一致"));
     }
     let permit = authorization
         .prepare_dispatch()
@@ -790,12 +898,12 @@ pub(super) async fn desktop_upload(
         .map_err(super::authorization_error)?;
     let staged = tokio::task::spawn_blocking(move || permit.commit(|| Ok(batch.publish()?)))
         .await
-        .map_err(|_| ApiError::new(503, "本机附件暂存任务已中断"))?
+        .map_err(|_| ApiError::new(503, "附件暂存任务已中断"))?
         .map_err(|error| {
             error
                 .downcast_ref::<ApiError>()
                 .cloned()
-                .unwrap_or_else(|| ApiError::new(503, "无法发布本机附件"))
+                .unwrap_or_else(|| ApiError::new(503, "无法发布附件"))
         })?;
     Ok(Json(json!({"ok":true,"inputs":staged})))
 }
@@ -1253,7 +1361,8 @@ mod tests {
         .unwrap();
         std::fs::remove_file(original).unwrap();
         let payload = json!({"files":entries});
-        assert_eq!(validate(&payload).unwrap_err().code, 403);
+        // 统一暂存架构下格式校验允许任意设备使用合法 staged 引用，真实归属隔离在 store/staged_slot 按 device_id 强制校验。
+        validate(&payload).unwrap();
         let parsed = parse(&payload, true).unwrap();
         let paths = store(temporary.path(), "local-a", "send-a", &parsed).unwrap();
         assert_eq!(
@@ -1374,5 +1483,316 @@ mod tests {
         remote.abort();
         let _ = local.await;
         let _ = remote.await;
+    }
+
+    #[tokio::test]
+    async fn unified_staged_upload_media_preview_cache_etag_video_and_device_isolation() {
+        use image::{ExtendedColorType, ImageBuffer, ImageEncoder, Rgba, codecs::png::PngEncoder};
+        let (temporary, authorization) = super::super::tests::service_dispatch_fixture().await;
+        let controller = authorization.controller.clone();
+        // 添加第二个独立授权的远程设备，用于验证跨设备严格隔离。
+        {
+            let mut auth = controller.auth.lock().await;
+            let key_id = auth.access_key.as_ref().unwrap().id.clone();
+            auth.devices.push(super::super::Device {
+                id: "other-remote-device".into(),
+                name: "其他远程设备".into(),
+                token_hash: super::super::hash("other-remote-device-token"),
+                client_id_hash: String::new(),
+                key_id,
+                created_at_ms: super::super::now_ms(),
+                expires_at_ms: super::super::now_ms() + 3_600_000,
+                last_seen_at_ms: super::super::now_ms(),
+                public_origin: None,
+            });
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let remote = super::super::web_router(
+            controller.clone(),
+            super::super::RemoteAccessSettings {
+                enabled: true,
+                read_only: false,
+                port,
+                ..Default::default()
+            },
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, remote).await.unwrap() });
+        let origin = format!("http://127.0.0.1:{port}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cookie_a = format!("{}=isolated-service-dispatch-token", super::super::COOKIE_NAME);
+        let cookie_b = format!("{}=other-remote-device-token", super::super::COOKIE_NAME);
+
+        // 构造一张 512x512 真实 PNG（触发缩略图缩放）以及一段模拟 MP4 字节。
+        let mut png_img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(512, 512);
+        for (x, y, pixel) in png_img.enumerate_pixels_mut() {
+            *pixel = Rgba([(x % 256) as u8, (y % 256) as u8, ((x ^ y) % 256) as u8, 255]);
+        }
+        let mut png_bytes = Vec::new();
+        PngEncoder::new(&mut png_bytes)
+            .write_image(png_img.as_raw(), 512, 512, ExtendedColorType::Rgba8)
+            .unwrap();
+        let video_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+
+        let manifest = json!([
+            {"kind":"file","name":"screen.png","size":png_bytes.len(),"directories":[],"files":[{"path":"screen.png","size":png_bytes.len()}]},
+            {"kind":"file","name":"demo.mp4","size":video_bytes.len(),"directories":[],"files":[{"path":"demo.mp4","size":video_bytes.len()}]}
+        ]);
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--elves-unified\r\nContent-Disposition: form-data; name=\"manifest\"\r\n\r\n{manifest}\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(
+            b"--elves-unified\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input\"\r\n\r\n",
+        );
+        body.extend_from_slice(&png_bytes);
+        body.extend_from_slice(
+            b"\r\n--elves-unified\r\nContent-Disposition: form-data; name=\"file\"; filename=\"input\"\r\n\r\n",
+        );
+        body.extend_from_slice(&video_bytes);
+        body.extend_from_slice(b"\r\n--elves-unified--\r\n");
+
+        // 1) 远程设备统一流式上传 /api/input-files 成功
+        let upload = client
+            .post(format!("{origin}/api/input-files"))
+            .header("Origin", &origin)
+            .header("Cookie", &cookie_a)
+            .header("Content-Type", "multipart/form-data; boundary=elves-unified")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upload.status(), 200);
+        let uploaded: Value = upload.json().await.unwrap();
+        assert_eq!(uploaded["ok"], true);
+        let batch_id = uploaded["inputs"][0]["staged"]["id"].as_str().unwrap().to_owned();
+
+        // 2) 缩略图走 Lanczos3 + PreviewCache + ETag + Cache-Control: private, no-cache，且支持 304
+        let thumb_url = format!("{origin}/api/input-files/{batch_id}/0/image/thumbnail");
+        let thumb_resp = client
+            .get(&thumb_url)
+            .header("Cookie", &cookie_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(thumb_resp.status(), 200);
+        assert_eq!(
+            thumb_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        let etag = thumb_resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .expect("缩略图必须返回强 ETag")
+            .to_owned();
+        let (cache_entries, _) = controller.image_previews.lock().unwrap().stats();
+        assert!(cache_entries >= 1, "缩略图必须写入 PreviewCache");
+        let thumb_304 = client
+            .get(&thumb_url)
+            .header("Cookie", &cookie_a)
+            .header("If-None-Match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(thumb_304.status(), 304);
+
+        // 3) 原图 HEAD 核验与 304
+        let img_url = format!("{origin}/api/input-files/{batch_id}/0/image");
+        let img_head = client
+            .head(&img_url)
+            .header("Cookie", &cookie_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(img_head.status(), 200);
+        assert_eq!(
+            img_head.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("image/png")
+        );
+
+        // 4) 视频封面 ETag/304 与视频 Range 206 流式播放
+        let poster_url = format!("{origin}/api/input-files/{batch_id}/1/video/poster");
+        let poster_resp = client
+            .get(&poster_url)
+            .header("Cookie", &cookie_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(poster_resp.status(), 200);
+        assert_eq!(
+            poster_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        let poster_etag = poster_resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        let poster_304 = client
+            .get(&poster_url)
+            .header("Cookie", &cookie_a)
+            .header("If-None-Match", &poster_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(poster_304.status(), 304);
+
+        let video_url = format!("{origin}/api/input-files/{batch_id}/1/video");
+        let video_range = client
+            .get(&video_url)
+            .header("Cookie", &cookie_a)
+            .header("Range", "bytes=0-3")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(video_range.status(), 206);
+        assert_eq!(
+            video_range.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+        assert_eq!(video_range.bytes().await.unwrap().as_ref(), &video_bytes[0..4]);
+
+        // 5) 设备严格隔离：其他远程设备不可访问设备 A 的暂存图片或视频
+        for url in [&thumb_url, &img_url, &poster_url, &video_url] {
+            let forbidden = client.get(url).header("Cookie", &cookie_b).send().await.unwrap();
+            assert_ne!(forbidden.status(), 200, "其他设备绝不能读取设备 A 的暂存媒体: {url}");
+        }
+
+        // 6) 远程单文件超 100 MiB 上限直接返回 413
+        let oversized_manifest = json!([{"kind":"file","name":"huge.bin","size":101 * 1024 * 1024,"directories":[],"files":[{"path":"huge.bin","size":101 * 1024 * 1024}]}]);
+        let oversized_body = format!(
+            "--elves-unified\r\nContent-Disposition: form-data; name=\"manifest\"\r\n\r\n{oversized_manifest}\r\n--elves-unified--\r\n"
+        );
+        let oversized_resp = client
+            .post(format!("{origin}/api/input-files"))
+            .header("Origin", &origin)
+            .header("Cookie", &cookie_a)
+            .header("Content-Type", "multipart/form-data; boundary=elves-unified")
+            .body(oversized_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized_resp.status(), 413);
+
+        // 7) 远程只读模式下拒绝上传暂存附件（403）
+        controller.access_policy.write().unwrap().read_only = true;
+        let ro_resp = client
+            .post(format!("{origin}/api/input-files"))
+            .header("Origin", &origin)
+            .header("Cookie", &cookie_a)
+            .header("Content-Type", "multipart/form-data; boundary=elves-unified")
+            .body("--elves-unified--\r\n")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ro_resp.status(), 403);
+        controller.access_policy.write().unwrap().read_only = false;
+
+        // 8) 同一份远程暂存图片经 desktop_images::resolve 解析后，同时无缝出站到 Claude 与 Antigravity，且不改磁盘原图
+        let mut payload = json!({
+            "prompt": "查看截图",
+            "images": [{
+                "name": "screen.png",
+                "mime": "image/png",
+                "size": png_bytes.len(),
+                "staged": uploaded["inputs"][0]["staged"]
+            }]
+        });
+        super::super::desktop_images::resolve(temporary.path().to_owned(), &mut payload, &authorization)
+            .await
+            .unwrap();
+        let resolved_path = payload["images"][0]["localPath"].as_str().unwrap().to_owned();
+        let claude_blocks = super::super::claude::input_content(&payload).unwrap();
+        assert_eq!(claude_blocks.len(), 2);
+        assert_eq!(claude_blocks[1]["type"], "image");
+        let agy_blocks = super::super::antigravity::projection::build_prompt_blocks(&payload, true).unwrap();
+        assert_eq!(agy_blocks.len(), 2);
+        assert_eq!(agy_blocks[1]["type"], "image");
+        assert_eq!(std::fs::read(&resolved_path).unwrap(), png_bytes);
+
+        // 9) 跨设备查看历史/队列中 > 25 MiB 暂存原图：设备 B 通过 ImageRegistry 登记的 /api/images/{id} 及缩略图均可流式读取（绝不 413）
+        let mut huge_png = png_bytes.clone();
+        // 在 PNG 末尾追加合法大小填充（或另建 > 25 MiB 合法 PNG 文件直接通过大尺寸槽位测试）：
+        // 构造真实 > 25 MiB PNG（含大 tEXt/zTXt 或高熵块，保持严格合法 PNG 解码与 > MAX_REMOTE_IMAGE_BYTES）
+        let mut huge_img = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(3000, 3000);
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        for pixel in huge_img.pixels_mut() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *pixel = Rgba([(rng >> 24) as u8, (rng >> 32) as u8, (rng >> 40) as u8, 255]);
+        }
+        huge_png.clear();
+        PngEncoder::new(&mut huge_png)
+            .write_image(huge_img.as_raw(), 3000, 3000, ExtendedColorType::Rgba8)
+            .unwrap();
+        assert!(
+            huge_png.len() > super::super::MAX_REMOTE_IMAGE_BYTES as usize,
+            "fixture must exceed 25 MiB remote image limit"
+        );
+        let huge_tmp = temporary.path().join("huge-cross-device.png");
+        std::fs::write(&huge_tmp, &huge_png).unwrap();
+        let huge_staged = stage_desktop_files(
+            temporary.path(),
+            &authorization.device.id,
+            json!([{"kind":"file","name":"huge-cross-device.png","size":huge_png.len(),"directories":[],"files":[{"path":"huge-cross-device.png","size":huge_png.len()}]}]),
+            vec![std::fs::File::open(&huge_tmp).unwrap()],
+        )
+        .unwrap();
+        let huge_batch = huge_staged[0]["staged"]["id"].as_str().unwrap();
+        let (huge_path, _) = staged_image_file(temporary.path(), &authorization.device.id, huge_batch, 0).unwrap();
+        let registered_id = controller.images.write().unwrap().register(huge_path.clone());
+        // 设备 B 访问 /api/input-files/... 仍被严格拒绝，但访问已登记会话历史的 /api/images/{id} 与 /thumbnail 必须 200 + 304！
+        let direct_b = client
+            .get(format!("{origin}/api/input-files/{huge_batch}/0/image"))
+            .header("Cookie", &cookie_b)
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(direct_b.status(), 200, "设备 B 不能直接访问设备 A 的暂存槽位");
+        let hist_thumb_b = client
+            .get(format!("{origin}/api/images/{registered_id}/thumbnail"))
+            .header("Cookie", &cookie_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hist_thumb_b.status(), 200, "设备 B 必须能查看设备 A 发出的 >25 MiB 历史图缩略图");
+        let hist_thumb_etag = hist_thumb_b.headers().get("etag").unwrap().to_str().unwrap().to_owned();
+        let hist_thumb_304 = client
+            .get(format!("{origin}/api/images/{registered_id}/thumbnail"))
+            .header("Cookie", &cookie_b)
+            .header("If-None-Match", &hist_thumb_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hist_thumb_304.status(), 304);
+        let hist_orig_head_b = client
+            .head(format!("{origin}/api/images/{registered_id}"))
+            .header("Cookie", &cookie_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(hist_orig_head_b.status(), 200, "设备 B 必须能流式查看 >25 MiB 历史原图，不能返回 413");
+        assert_eq!(
+            hist_orig_head_b.headers().get("content-length").and_then(|v| v.to_str().ok()),
+            Some(huge_png.len().to_string().as_str())
+        );
+
+        // 10) 仅替换 staged 图片（不带 files/skills/composerDraft）时 queue_input::fingerprint 必须区分不同暂存引用
+        let fp1 = super::super::queue_input::fingerprint(
+            "editQueued",
+            &json!({"prompt":"改图","images":[{"name":"a.png","mime":"image/png","size":100,"staged":{"id":"00000000-0000-4000-8000-000000000001","index":0,"entries":1}}]}),
+        );
+        let fp2 = super::super::queue_input::fingerprint(
+            "editQueued",
+            &json!({"prompt":"改图","images":[{"name":"a.png","mime":"image/png","size":100,"staged":{"id":"00000000-0000-4000-8000-000000000002","index":0,"entries":1}}]}),
+        );
+        assert_ne!(fp1, fp2, "仅更换 staged 图片引用必须产生不同幂等指纹");
+
+        server.abort();
+        let _ = server.await;
     }
 }

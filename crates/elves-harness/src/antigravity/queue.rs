@@ -59,7 +59,7 @@ impl QueuedMessage {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|i| json!({ "src": i["dataUrl"], "name": i["name"] }))
+            .map(|i| json!({ "src": i.get("localPath").unwrap_or(&i["dataUrl"]), "name": i["name"] }))
             .collect();
         let status = match self.state.as_str() {
             "sending" => "sending",
@@ -492,7 +492,7 @@ impl AntigravityQueue {
         // 不再按会话互斥阻断；各条通过独立 editId 保留各自原位槽位与原始附件快照。
         if let Some(expected) = payload["expectedImageSources"].as_array() {
             let sources: Vec<_> = ready.payload["images"].as_array().into_iter().flatten()
-                .map(|image| json!(crate::queue_input::inline_image_source(image))).collect();
+                .map(|image| json!(crate::queue_input::image_source(image))).collect();
             if expected != &sources { return Err(ApiError::new(409, "队列图片已变化")); }
         }
         if ready.compact {
@@ -536,15 +536,15 @@ impl AntigravityQueue {
         let original: Vec<_> = edit.original.payload["images"].as_array().into_iter().flatten().collect();
         let retained = payload["retainedImageSources"].as_array();
         if retained.is_some_and(|sources| sources.iter().any(|source|
-            !original.iter().any(|image| *source == json!(crate::queue_input::inline_image_source(image))))) {
+            !original.iter().any(|image| *source == json!(crate::queue_input::image_source(image))))) {
             return Err(ApiError::new(409, "保留图片的来源已变化").into());
         }
         let mut images: Vec<_> = original.into_iter().filter(|image| retained.is_none_or(|sources|
-            sources.contains(&json!(crate::queue_input::inline_image_source(image))))).cloned().collect();
+            sources.contains(&json!(crate::queue_input::image_source(image))))).cloned().collect();
         images.extend(payload["images"].as_array().into_iter().flatten().cloned());
         updated.payload["images"] = json!(images);
-        crate::validate_input_images(&updated.payload)?;
-        // 与 ACP 派发口径一致：在提交阶段即校验图片 MIME（PNG/JPEG/WebP/BMP）、单图 <= 10 MiB 及无文件附件时的非空内容。
+        crate::validate_merged_input_images(&updated.payload)?;
+        // 提交阶段快速核验图片可读性及无文件附件时的非空内容，派发时再执行无感压缩。
         let has_files = updated.payload["files"].as_array().is_some_and(|files| !files.is_empty());
         if has_files {
             if !updated.payload["images"].as_array().is_none_or(|imgs| imgs.is_empty()) {
@@ -552,10 +552,10 @@ impl AntigravityQueue {
                 if check["prompt"].as_str().is_none_or(|s| s.trim().is_empty()) {
                     check["prompt"] = json!(" ");
                 }
-                let _ = super::projection::build_prompt_blocks(&check, true)?;
+                super::projection::validate_prompt_inputs(&check, true)?;
             }
         } else {
-            let _ = super::projection::build_prompt_blocks(&updated.payload, true)?;
+            super::projection::validate_prompt_inputs(&updated.payload, true)?;
         }
         updated.state = "queued".into();
         updated.reason.clear();

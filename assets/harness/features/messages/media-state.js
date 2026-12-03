@@ -29,16 +29,17 @@ export function openImagePreview(link, image) {
   const source = link?.getAttribute?.("href") || image?.originalImageSource || image?.getAttribute?.("src") || "";
   const remoteSource = /^\/api\/images\/[A-Za-z0-9_-]{20,128}$/.test(source);
   const desktopSource = source.startsWith("/api/desktop/input-files/") && desktopImagePattern.test(source);
+  const unifiedStagedSource = source.startsWith("/api/input-files/") && desktopImagePattern.test(source);
   // 工作区文件图片使用同源受权 /api/workspace/media/<64hex>，不经远程媒体第二线路，直接复用本组件整页预览。
   const workspaceSource = /^\/api\/workspace\/media\/[a-f0-9]{64}$/u.test(source);
   const inlineSource = safeInlineImageSource(source, { allowSvg: true });
-  if (!remoteSource && !desktopSource && !workspaceSource && !inlineSource) return;
+  if (!remoteSource && !desktopSource && !unifiedStagedSource && !workspaceSource && !inlineSource) return;
   const isDiagram = image?.isDiagram === true || image?.classList?.contains?.("mermaid-diagram") === true;
   // 用户要求 PC 侧边图片与主会话一样覆盖 Elves 可视区域，本机暂存原图、工作区受权图片与流程图也必须转交主页面。
   // 只传已校验的原图地址；主页面继续核对来源 iframe，图片读取保留本机设备授权校验。
   if (requestWorkspaceMediaPreview({
     kind: "image",
-    source: remoteSource || desktopSource || workspaceSource ? source : inlineSource,
+    source: remoteSource || desktopSource || unifiedStagedSource || workspaceSource ? source : inlineSource,
     name: image?.alt || "图片",
     ...(isDiagram ? { diagram: true } : {})
   })) return;
@@ -126,9 +127,9 @@ export function openImagePreview(link, image) {
     finishLoading();
   };
   preview.onload = () => void present({ fromLoad: true });
-  if (remoteSource) preview.crossOrigin = "anonymous";
+  if (remoteSource || unifiedStagedSource) preview.crossOrigin = "anonymous";
   preview.originalImageSource = source;
-  preview.alt = image?.alt || "图片预览"; preview.src = desktopSource || workspaceSource ? source : remoteMediaUrl(remoteSource ? source : inlineSource);
+  preview.alt = image?.alt || "图片预览"; preview.src = desktopSource || workspaceSource ? source : remoteMediaUrl(remoteSource || unifiedStagedSource ? source : inlineSource);
   // 模态 dialog 会把外部节点置为 inert，右键弹层不能挂到 document.body；留空 host 由 popup.js 挂入当前 dialog 并走 popover top-layer，兼顾可点击与不被裁剪。
   bindImageContextMenu(preview, preview);
   preview.onerror = showUnavailable;

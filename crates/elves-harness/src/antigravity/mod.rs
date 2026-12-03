@@ -6988,7 +6988,7 @@ impl Antigravity {
         }
         let blocks = {
             let _stage = crate::send_timing::stage("agyBuildBlocksMs");
-            projection::build_prompt_blocks(payload, runtime.supports_image)?
+            projection::build_prompt_blocks_async(payload, runtime.supports_image).await?
         };
         let now = now_ms();
         let client_msg_id = payload["clientUserMessageId"]
@@ -7004,7 +7004,10 @@ impl Antigravity {
             user_content.push(json!({ "type": "text", "text": text }));
         }
         for image in payload["images"].as_array().into_iter().flatten() {
-            if let Some(url) = image["dataUrl"].as_str() {
+            if let Some(path) = image["localPath"].as_str() {
+                // 统一暂存原图直接记为 localImage 路径引用，既避免 SQLite 存档存入巨型 Base64，也由历史投影统一注册缩略图。
+                user_content.push(json!({ "type": "localImage", "path": path }));
+            } else if let Some(url) = image["dataUrl"].as_str() {
                 user_content.push(json!({ "type": "image", "url": url }));
             }
         }
@@ -7564,7 +7567,7 @@ impl Antigravity {
             }
             let (runtime, _) = self.ensure_runtime(&c, false).await?;
             let blocks =
-                projection::build_prompt_blocks(&effective_queued_payload, runtime.supports_image)?;
+                projection::build_prompt_blocks_async(&effective_queued_payload, runtime.supports_image).await?;
             // 异步准备后重读当前轮次，不能按点击时的旧状态取消任务或错误引导。
             c = self.conversation(id).await?;
             if self.has_pending_form(id).await {
@@ -8572,18 +8575,22 @@ impl Antigravity {
                     .join("\n");
                 let mut edited_payload =
                     crate::input_files::retain_history_files(&self.directory, original, payload)?;
-                // 保留原消息附带图片（含外部本地转录同步而来的图片；外部图片无法安全还原时 Fail-Closed 拦截，绝不静默丢图）。
+                // 保留原消息附带图片（含统一暂存 localImage、内联 image 与外部本地转录同步而来的图片；外部图片无法安全还原时 Fail-Closed 拦截）。
                 let mut preserved_images: Vec<Value> = original["content"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|part| part["type"] == "image")
-                    .filter_map(|part| {
-                        part["url"]
+                    .filter_map(|part| match part["type"].as_str() {
+                        Some("localImage") => part["path"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|path| json!({ "localPath": path })),
+                        Some("image") => part["url"]
                             .as_str()
                             .or_else(|| part["dataUrl"].as_str())
                             .filter(|s| !s.is_empty())
-                            .map(|url| json!({ "dataUrl": url }))
+                            .map(|url| json!({ "dataUrl": url })),
+                        _ => None,
                     })
                     .collect();
                 if preserved_images.is_empty() {
@@ -8598,7 +8605,7 @@ impl Antigravity {
                     .get(id)
                     .map(|rt| rt.supports_image)
                     .unwrap_or(true);
-                projection::build_prompt_blocks(&edited_payload, known_supports_image)?;
+                projection::validate_prompt_inputs(&edited_payload, known_supports_image)?;
 
                 let active_goal = match parsed_goal {
                     Some(AgyGoalCommand::Set(objective))
@@ -8721,7 +8728,7 @@ impl Antigravity {
                             self.start_runtime(&c, true).await?;
                         let prepared = async {
                             Self::apply_acp_options(&new_runtime, &mut c, &edited_payload).await?;
-                            projection::build_prompt_blocks(
+                            projection::validate_prompt_inputs(
                                 &dispatch_payload,
                                 new_runtime.supports_image,
                             )?;

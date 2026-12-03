@@ -159,7 +159,8 @@ function bindMessageImages(node, mediaVersion = 0) {
 }
 export function messageImage(asset, label, inlineSource, previous) {
   const remoteUrl = /^\/api\/images\/[A-Za-z0-9_-]{20,128}$/.test(asset?.url || "") ? asset.url : null;
-  const desktopUrl = typeof inlineSource === "string" && inlineSource.startsWith("/api/desktop/input-files/")
+  const desktopUrl = typeof inlineSource === "string"
+    && (inlineSource.startsWith("/api/input-files/") || inlineSource.startsWith("/api/desktop/input-files/"))
     && desktopImagePattern.test(inlineSource) ? inlineSource : null;
   const source = remoteUrl || desktopUrl || safeInlineImageSource(inlineSource);
   if (!source) return null;

@@ -322,10 +322,12 @@ impl ScheduledMessages {
         }
         let desktop = authorization.device.key_id == super::desktop::DEVICE_KEY_ID;
         super::input_files::validate_for_device(&message.payload, desktop)?;
-        if !desktop && super::desktop_images::has_refs(&message.payload) {
+        let has_staged = super::input_files::has_staged_refs(&message.payload)
+            || super::desktop_images::has_refs(&message.payload);
+        if has_staged && message.device_id != authorization.device.id {
             return Err(ApiError::new(
                 403,
-                "含本机原图的定时消息只能在 Elves 本机取回编辑",
+                "含暂存附件的定时消息只能由原创建设备取回编辑",
             ));
         }
         // 撤回前让页面可靠保存完整原输入；即使撤回后的回执落盘中断，也不会只剩任务摘要。
@@ -584,11 +586,19 @@ impl ScheduledMessages {
         if thread_id.starts_with("antigravity-") {
             super::antigravity::validate_goal_control_payload(&next.payload)?;
         }
-        // 编辑仅替换正文与时间，原图片、文件、Skill 和模型设置完整保留，并按本次授权核对文件来源。
+        // 编辑仅替换正文与时间，原图片、文件、Skill 和模型设置完整保留，并按设备归属核对暂存附件。
         super::input_files::validate_for_device(
             &next.payload,
             authorization.device.key_id == super::desktop::DEVICE_KEY_ID,
         )?;
+        let has_staged = super::input_files::has_staged_refs(&next.payload)
+            || super::desktop_images::has_refs(&next.payload);
+        if has_staged && message.device_id != authorization.device.id {
+            return Err(ApiError::new(
+                403,
+                "含暂存附件的定时消息只能由原创建设备修改",
+            ));
+        }
         if message.status == "error" {
             // 仅确定失败才允许重新安排；新派发身份避开旧失败回执，结果未知时禁止借编辑重发。
             next.dispatch_id = Some(format!("scheduled-{}", Uuid::new_v4()));
@@ -640,13 +650,15 @@ impl ScheduledMessages {
             return Err(ApiError::new(409, "定时消息已变化，请刷新后重新取回"));
         }
         // 用户要求编辑时先撤回为未发送草稿：与到期认领共用锁，不能回填时仍发送旧内容。
-        // 附件保持原输入格式；本机暂存文件/原图不能借远程设备授权取回或重新发送。
+        // 附件保持原输入格式；暂存文件/原图按 device.id 隔离，只能由原创建设备取回编辑。
         let desktop = authorization.device.key_id == super::desktop::DEVICE_KEY_ID;
         super::input_files::validate_for_device(&message.payload, desktop)?;
-        if !desktop && super::desktop_images::has_refs(&message.payload) {
+        let has_staged = super::input_files::has_staged_refs(&message.payload)
+            || super::desktop_images::has_refs(&message.payload);
+        if has_staged && message.device_id != authorization.device.id {
             return Err(ApiError::new(
                 403,
-                "含本机原图的定时消息只能在 Elves 本机取回编辑",
+                "含暂存附件的定时消息只能由原创建设备取回编辑",
             ));
         }
         let message = message.clone();
@@ -1798,5 +1810,115 @@ mod tests {
             .unwrap();
         assert_eq!(updated.payload["prompt"], "/goal 修复回归");
         assert_eq!(updated.payload["inputPrompt"], "/goal 修复回归");
+    }
+
+    #[tokio::test]
+    async fn staged_attachments_in_scheduled_messages_enforce_original_device_ownership() {
+        let (_dir, auth_a) = crate::tests::service_dispatch_fixture().await;
+        let controller = auth_a.controller.clone();
+        let other_device = {
+            let mut auth = controller.auth.lock().await;
+            let key_id = auth.access_key.as_ref().unwrap().id.clone();
+            let device = crate::Device {
+                id: "other-scheduled-device".into(),
+                name: "另一台远程设备".into(),
+                token_hash: crate::hash("other-scheduled-token"),
+                client_id_hash: String::new(),
+                key_id,
+                created_at_ms: crate::now_ms(),
+                expires_at_ms: crate::now_ms() + 3_600_000,
+                last_seen_at_ms: crate::now_ms(),
+                public_origin: None,
+            };
+            auth.devices.push(device.clone());
+            device
+        };
+        let auth_b = controller.authorization(other_device, Some("send"));
+        let store = controller.scheduled_messages.clone();
+        let now = crate::now_ms();
+        let thread_id = "01234567-89ab-4cde-8123-456789abcdef";
+        let mut msg = message(1, thread_id, now + 60_000, now, 1);
+        msg.device_id = auth_a.device.id.clone();
+        msg.key_id = auth_a.device.key_id.clone();
+        msg.payload = json!({
+            "threadId": thread_id,
+            "prompt": "定时发暂存图",
+            "images": [{
+                "name": "shot.png",
+                "mime": "image/png",
+                "size": 128,
+                "staged": { "id": "00000000-0000-4000-8000-0000000000aa", "index": 0, "entries": 1 }
+            }]
+        });
+        {
+            let mut state = store.state.lock().await;
+            save_locked(&store.path, &mut state, |stored| {
+                stored.messages.push(msg.clone());
+                Ok(())
+            })
+            .unwrap();
+        }
+        // 设备 B 读取草稿、更新或撤回含设备 A 暂存附件的定时消息均必须被 403 拒绝。
+        let read_err = store
+            .draft_snapshot(
+                &json!({ "threadId": msg.thread_id, "messageId": msg.id, "expectedUpdatedAtMs": msg.updated_at_ms }),
+                &auth_b,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(read_err.code, 403);
+        let update_err = store
+            .update(
+                &json!({
+                    "threadId": msg.thread_id,
+                    "messageId": msg.id,
+                    "expectedUpdatedAtMs": msg.updated_at_ms,
+                    "prompt": "越权修改",
+                    "sendAtMs": now + 120_000
+                }),
+                &auth_b,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(update_err.code, 403);
+        let withdraw_err = store
+            .withdraw(
+                &json!({ "threadId": msg.thread_id, "messageId": msg.id, "expectedUpdatedAtMs": msg.updated_at_ms }),
+                &auth_b,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(withdraw_err.code, 403);
+
+        // 原创建设备 A 可以读取草稿、修改时间正文并撤回。
+        let draft = store
+            .draft_snapshot(
+                &json!({ "threadId": msg.thread_id, "messageId": msg.id, "expectedUpdatedAtMs": msg.updated_at_ms }),
+                &auth_a,
+            )
+            .await
+            .unwrap();
+        assert_eq!(draft["draft"]["images"][0]["staged"]["id"], "00000000-0000-4000-8000-0000000000aa");
+        let updated = store
+            .update(
+                &json!({
+                    "threadId": msg.thread_id,
+                    "messageId": msg.id,
+                    "expectedUpdatedAtMs": msg.updated_at_ms,
+                    "prompt": "原设备修改",
+                    "sendAtMs": now + 120_000
+                }),
+                &auth_a,
+            )
+            .await
+            .unwrap();
+        let withdrawn = store
+            .withdraw(
+                &json!({ "threadId": msg.thread_id, "messageId": msg.id, "expectedUpdatedAtMs": updated.updated_at_ms }),
+                &auth_a,
+            )
+            .await
+            .unwrap();
+        assert_eq!(withdrawn.payload["prompt"], "原设备修改");
     }
 }

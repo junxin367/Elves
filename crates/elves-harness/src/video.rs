@@ -53,6 +53,16 @@ impl Registry {
     }
 }
 
+pub(super) fn video_mime_for_path(path: &FsPath) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mov" => Some("video/quicktime"),
+        "ogv" | "ogg" => Some("video/ogg"),
+        _ => None,
+    }
+}
+
 fn eligible_video(source: &str) -> Option<Video> {
     let source = source.trim();
     if source.is_empty()
@@ -74,13 +84,7 @@ fn eligible_video(source: &str) -> Option<Video> {
     if !path.is_absolute() || !super::input_path_has_local_prefix(&path) {
         return None;
     }
-    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "mp4" | "m4v" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        "ogv" | "ogg" => "video/ogg",
-        _ => return None,
-    };
+    let mime = video_mime_for_path(&path)?;
     Some(Video { path, mime })
 }
 
@@ -182,8 +186,34 @@ pub(super) async fn content(
     let device = super::authorized(&state, &headers).await?;
     let video = registered(&state, &id)?;
     let (path, metadata) = local_file(&video).await?;
+    stream_local_video(
+        &state,
+        device,
+        &id,
+        path,
+        metadata,
+        video.mime,
+        method,
+        &headers,
+    )
+    .await
+}
+
+pub(super) async fn stream_local_video(
+    state: &WebState,
+    device: super::Device,
+    etag_id: &str,
+    path: PathBuf,
+    metadata: std::fs::Metadata,
+    mime: &'static str,
+    method: Method,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
     let size = metadata.len();
-    let etag = metadata_etag(&id, &metadata);
+    if size == 0 {
+        return Err(ApiError::new(404, "视频文件为空或无法读取"));
+    }
+    let etag = metadata_etag(etag_id, &metadata);
     let range = headers.get(header::RANGE).filter(|_| {
         headers
             .get(header::IF_RANGE)
@@ -245,7 +275,7 @@ pub(super) async fn content(
         StatusCode::OK
     };
     let output = response.headers_mut();
-    output.insert(header::CONTENT_TYPE, HeaderValue::from_static(video.mime));
+    output.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     output.insert(
         header::CONTENT_LENGTH,
         HeaderValue::from_str(&length.to_string()).unwrap(),
@@ -329,8 +359,19 @@ pub(super) async fn poster(
     let device = super::authorized(&state, &headers).await?;
     let video = registered(&state, &id)?;
     let (path, metadata) = local_file(&video).await?;
+    poster_response_for_path(&state, device, &id, path, &metadata, &headers).await
+}
+
+pub(super) async fn poster_response_for_path(
+    state: &WebState,
+    device: super::Device,
+    etag_id: &str,
+    path: PathBuf,
+    metadata: &std::fs::Metadata,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
     // 按文件版本缓存封面，不读取整个视频计算摘要。
-    let key: [u8; 32] = Sha256::digest(metadata_etag(&id, &metadata).as_bytes()).into();
+    let key: [u8; 32] = Sha256::digest(metadata_etag(etag_id, metadata).as_bytes()).into();
     let permit = state
         .controller
         .image_preview_slots
@@ -369,7 +410,7 @@ pub(super) async fn poster(
         .await
         .map_err(super::authorization_error)?;
     let etag = super::strong_etag(&image.bytes);
-    if super::if_none_match_matches(&headers, &etag) {
+    if super::if_none_match_matches(headers, &etag) {
         return Ok((
             StatusCode::NOT_MODIFIED,
             [

@@ -978,7 +978,7 @@ html[data-workspace-side-panel=true] .composer-anchor>.composer-metrics,
   .composer .prompt-editor{height:80px;min-height:80px}
   .composer-input{display:grid;grid-template-rows:minmax(0,var(--composer-rows,1fr));opacity:var(--composer-reveal,1);transition:grid-template-rows .18s ease-out,opacity .18s ease-out}
   .composer-input-content{min-height:0;overflow:hidden}
-  .composer-input-content>.composer-attachments{padding-top:5px}
+  .composer-input-content>.composer-attachments{padding-top:var(--composer-attachment-pad,5px)}
   .composer-toolbar{margin-top:var(--composer-toolbar-gap,6px)}
 }
 .composer-context{--composer-context-row-height:max(34px,calc(1.4rem + 8px));display:flex;flex-direction:column;max-height:min(32dvh,260px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
@@ -2165,20 +2165,33 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .queued-message-attachment{display:block;width:20px;height:20px;flex:0 0 20px;object-fit:cover;border:1px solid var(--line);border-radius:4px}
 .queued-message-file-attachment{display:grid;width:20px;height:20px;place-items:center;flex:0 0 20px;border:1px solid var(--line);border-radius:4px;color:var(--muted)}
 .queued-message-file-attachment>.ui-icon{width:14px;height:14px}
-.composer-attachments{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 10px;padding:4px 4px 0 0}
+/* 用户要求 PC 端场景下编辑框上方附件（图片、视频、文件、文件夹）统一为 80×80px；
+ * 手机网页（<=760px 或无悬停粗指针）与 Android 容器（data-mobile-navigation=true）保持 40×40px 紧凑尺寸；
+ * Elves Windows 客户端缩窄窗口仍保持 data-mobile-navigation=false，固定沿用 PC 端 80×80px。
+ * 同步核对下方 .composer-attachment*、.composer-local-attachment（min-height = size + 4px 间距 + 16px 名称行高）、
+ * .composer-video-play-badge 及 .composer-attachment-remove（容器上/右内边距须不小于移除按钮外探距离，多行超 2 行时区内部滚动）。 */
+.composer-attachments{--composer-attachment-size:80px;--composer-attachment-gap:12px;--composer-attachment-pad:6px;--composer-attachment-icon-size:24px;--composer-video-play-size:28px;--composer-video-play-icon-size:16px;--composer-attachment-remove-size:20px;--composer-attachment-remove-offset:-6px;display:flex;flex-wrap:wrap;gap:var(--composer-attachment-gap);max-height:calc(var(--composer-attachment-size) * 2 + 64px);margin:0 0 10px;padding:var(--composer-attachment-pad) var(--composer-attachment-pad) 0 0;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+@media(max-width:760px),(hover:none) and (pointer:coarse){.composer-attachments{--composer-attachment-size:40px;--composer-attachment-gap:8px;--composer-attachment-pad:5px;--composer-attachment-icon-size:20px;--composer-video-play-size:20px;--composer-video-play-icon-size:12px;--composer-attachment-remove-size:18px;--composer-attachment-remove-offset:-5px}}
+.remote-shell[data-mobile-navigation=false] .composer-attachments{--composer-attachment-size:80px;--composer-attachment-gap:12px;--composer-attachment-pad:6px;--composer-attachment-icon-size:24px;--composer-video-play-size:28px;--composer-video-play-icon-size:16px;--composer-attachment-remove-size:20px;--composer-attachment-remove-offset:-6px}
+.remote-shell[data-mobile-navigation=true] .composer-attachments{--composer-attachment-size:40px;--composer-attachment-gap:8px;--composer-attachment-pad:5px;--composer-attachment-icon-size:20px;--composer-video-play-size:20px;--composer-video-play-icon-size:12px;--composer-attachment-remove-size:18px;--composer-attachment-remove-offset:-5px}
 .attachment-support-note{display:block;margin:0 0 8px;color:var(--muted);font-size:.78571rem;line-height:1.5}
-.composer-attachment{position:relative;flex:0 0 40px;width:40px;height:40px;margin:0}
-.composer-attachment-preview{display:block;width:40px;height:40px;margin:0;padding:0;border:0;border-radius:8px;background:transparent;cursor:zoom-in}
+.composer-attachment{position:relative;flex:0 0 var(--composer-attachment-size);width:var(--composer-attachment-size);height:var(--composer-attachment-size);margin:0}
+.composer-attachment-preview{display:block;width:var(--composer-attachment-size);height:var(--composer-attachment-size);margin:0;padding:0;border:0;border-radius:8px;background:transparent;cursor:zoom-in}
 .composer-attachment-preview:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
-.composer-attachment-image{display:block;width:40px;height:40px;object-fit:cover;border:1px solid var(--line);border-radius:8px}
+.composer-attachment-image{display:block;width:var(--composer-attachment-size);height:var(--composer-attachment-size);object-fit:cover;border:1px solid var(--line);border-radius:8px}
 .composer-attachment>figcaption{display:none}
-/* 用户要求文件/文件夹图标框沿用图片的 40×40，名称置于框下方；只增加名称行，不放大缩略图。
- * 同步核对上方 .composer-attachment-image/.composer-attachment-preview，删除按钮继续贴图标框右上角。 */
-.composer-attachment.composer-local-attachment{height:auto;min-height:60px}
+/* 文件/文件夹图标框与图片共用 --composer-attachment-size（PC 80×80px / 移动端 40×40px），名称置于框下方；
+ * 最小高度固定为 框高 + 4px 间距 + 16px 行高，删除按钮继续贴图标框右上角。 */
+.composer-attachment.composer-local-attachment{height:auto;min-height:calc(var(--composer-attachment-size) + 20px)}
 .composer-local-attachment-icon{display:grid;place-items:center;cursor:default;background:color-mix(in srgb,var(--text) 7%,var(--composer-bg,var(--side)));border:1px solid var(--line);color:var(--muted)}
-.composer-local-attachment-icon>.ui-icon{width:20px;height:20px}
-.composer-local-attachment>figcaption{display:block;width:40px;margin-top:4px;font-size:.71429rem;line-height:16px;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.composer-attachment-remove{position:absolute;top:-5px;right:-5px;display:grid;place-items:center;width:18px;height:18px;padding:0;border-radius:50%;background:var(--composer-bg,var(--side));font-size:14px;line-height:1}
+.composer-local-attachment-icon>.ui-icon{width:var(--composer-attachment-icon-size);height:var(--composer-attachment-icon-size)}
+.composer-local-attachment>figcaption{display:block;width:var(--composer-attachment-size);margin-top:4px;font-size:.71429rem;line-height:16px;text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 编辑区视频附件与图片共用 --composer-attachment-size（PC 80×80px / 移动端 40×40px）+ 底部名称行，居中叠加播放角标，点击打开统一视频预览弹窗。 */
+.composer-video-preview-trigger{position:relative;overflow:hidden;border:1px solid var(--line);cursor:pointer;background:color-mix(in srgb,var(--text) 7%,var(--composer-bg,var(--side)))}
+.composer-video-preview-trigger>.composer-video-poster{width:100%;height:100%;border:0;border-radius:inherit}
+.composer-video-play-badge{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);display:grid;place-items:center;width:var(--composer-video-play-size);height:var(--composer-video-play-size);border-radius:50%;background:color-mix(in srgb,#000 56%,transparent);color:#fff;box-shadow:0 1px 3px #0005;pointer-events:none}
+.composer-video-play-badge>svg{display:block;width:var(--composer-video-play-icon-size);height:var(--composer-video-play-icon-size)}
+.composer-attachment-remove{position:absolute;top:var(--composer-attachment-remove-offset);right:var(--composer-attachment-remove-offset);display:grid;place-items:center;width:var(--composer-attachment-remove-size);height:var(--composer-attachment-remove-size);padding:0;border-radius:50%;background:var(--composer-bg,var(--side));font-size:14px;line-height:1}
 .composer-attachment-remove>svg{display:block;width:12px;height:12px}
 @media(hover:hover) and (pointer:fine){.composer-attachment-remove:hover:not(:disabled){background:var(--hover)}}
 .attachments-locked .composer-attachment{opacity:.7}

@@ -19,7 +19,7 @@ const readRouteTimeout = 8000;
 const probeInterval = 15000, maximumProbeBackoff = 60000;
 const primaryOrigin = () => globalThis.location.origin;
 const messageActions = new Set(["send", "create", "setGoal"]);
-const mediaPath = /^\/api\/(?:images\/[A-Za-z0-9_-]{20,128}(?:\/thumbnail)?|videos\/[a-f0-9]{64}(?:\/poster)?)$/;
+const mediaPath = /^\/api\/(?:images\/[A-Za-z0-9_-]{20,128}(?:\/thumbnail)?|videos\/[a-f0-9]{64}(?:\/poster)?|input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/(?:image(?:\/thumbnail)?|video(?:\/poster)?))$/;
 let fullRequestRouting = !isAndroidContainer();
 if (!fullRequestRouting) void getAndroidAppInfo().then(info => {
   fullRequestRouting = info?.requestRoutingVersion === 2;

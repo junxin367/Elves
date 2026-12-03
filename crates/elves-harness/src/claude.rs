@@ -7,7 +7,6 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
@@ -3197,7 +3196,7 @@ impl Claude {
             native_controls::goal_argument(payload)?;
             vec![]
         } else {
-            input_content(payload)?
+            input_content_async(payload).await?
         };
         // 用户要求在远程页面确认目录信任；先检查/保存，再启动 CLI 或登记会话，拒绝和取消不留下空会话。
         if payload
@@ -3479,7 +3478,8 @@ impl Claude {
                 if c.active() && !c.shared {
                     return Err(error(409, "请等待 Claude 完成本轮或先停止生成"));
                 }
-                let content = input_content(payload)?;
+                // 共享会话入队前仅做快速头校验，真正向 CLI 派发时再执行无感压缩，避免多轮重复解码。
+                validate_input_content(payload)?;
                 if let Some(mode) = payload["permissionMode"].as_str() {
                     c.permission_mode = Some(mode.to_owned());
                 }
@@ -3513,6 +3513,7 @@ impl Claude {
                         .enqueue_shared(id, &process, payload, authorization)
                         .await;
                 }
+                let content = input_content_async(payload).await?;
                 {
                     let _stage = crate::send_timing::stage("claudeApplyPermissionsMs");
                     apply_permissions(&process, &mut c, payload, authorization).await?;
@@ -6355,6 +6356,31 @@ fn normalize_models(initialization: &Value) -> Value {
         "nativeCapabilities":{"goal":has_command("goal"),"compact":has_command("compact")}})
 }
 
+pub(super) fn validate_input_content(payload: &Value) -> anyhow::Result<()> {
+    if payload["goalMode"] == true
+        || payload["queueOnly"] == true
+        || payload["skills"].as_array().is_some_and(|s| !s.is_empty())
+    {
+        return Err(error(
+            400,
+            "Claude 会话不接受 Codex 目标、队列或 Skill 路径",
+        ));
+    }
+    let has_prompt = payload["prompt"].as_str().is_some_and(|s| !s.trim().is_empty());
+    let images = payload["images"].as_array();
+    let has_images = images.is_some_and(|items| !items.is_empty());
+    if !has_prompt && !has_images {
+        return Err(error(400, "请输入消息或添加图片"));
+    }
+    for image in images.into_iter().flatten() {
+        crate::image_adapter::validate_entry_readable(
+            image,
+            crate::image_adapter::ImageTarget::Claude,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn input_content(payload: &Value) -> anyhow::Result<Vec<Value>> {
     if payload["goalMode"] == true
         || payload["queueOnly"] == true
@@ -6369,29 +6395,39 @@ pub(super) fn input_content(payload: &Value) -> anyhow::Result<Vec<Value>> {
     if let Some(prompt) = payload["prompt"].as_str().filter(|s| !s.trim().is_empty()) {
         content.push(json!({"type":"text","text":prompt}));
     }
-    for image in payload["images"].as_array().into_iter().flatten() {
-        let url = image["dataUrl"].as_str().context("Claude 图片格式无效")?;
-        let (mime, data) = url
-            .strip_prefix("data:")
-            .and_then(|s| s.split_once(";base64,"))
-            .filter(|(mime, _)| {
-                ["image/png", "image/jpeg", "image/gif", "image/webp"].contains(mime)
-            })
-            .ok_or_else(|| error(400, "Claude 图片只支持 PNG、JPEG、GIF 和 WebP"))?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .context("图片 Base64 无效")?;
-        anyhow::ensure!(
-            !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024,
-            "Claude 单张图片大小需小于 5 MiB"
-        );
-        content
-            .push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
+    let images: Vec<_> = payload["images"].as_array().into_iter().flatten().collect();
+    let budget = crate::image_adapter::per_image_budget(
+        crate::image_adapter::ImageTarget::Claude,
+        images.len(),
+    );
+    // 用户要求无感自动压缩超限图片：暂存原图（localPath）与内联图均经统一适配器按 Claude 真实上限
+    // （2000px、3.75 MiB 原字节 / Base64 <= 5 MiB）静默缩放编码，绝不修改磁盘无损原图。
+    for image in images {
+        let adapted = crate::image_adapter::adapt_image_entry(
+            image,
+            crate::image_adapter::ImageTarget::Claude,
+            budget,
+        )?;
+        content.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": adapted.mime,
+                "data": adapted.base64_data()
+            }
+        }));
     }
     if content.is_empty() {
         return Err(error(400, "请输入消息或添加图片"));
     }
     Ok(content)
+}
+
+pub(super) async fn input_content_async(payload: &Value) -> anyhow::Result<Vec<Value>> {
+    let payload = payload.clone();
+    tokio::task::spawn_blocking(move || input_content(&payload))
+        .await
+        .map_err(|_| error(503, "适配 Claude 图片任务已中断"))?
 }
 
 fn permission_request(thread: &str, id: &str, request: &Value) -> anyhow::Result<Value> {

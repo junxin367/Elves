@@ -418,7 +418,8 @@ export async function submitQueuedMessageEdit() {
   if (!prompt && !composerHasAttachments()) { notice("请输入消息或保留至少一张图片", true); return; }
   const images = edit.imageEditing ? content.images : [];
   const files = content.files;
-  if (images.some(image => image.staged) && (isClaude() || isAntigravity() || session.capabilities?.desktopCodexImageInput !== true)) {
+  if (images.some(image => image.staged) && session.capabilities?.unifiedStagedInputs !== true
+      && (isClaude() || isAntigravity() || session.capabilities?.desktopCodexImageInput !== true)) {
     notice("原图只能在支持原图发送的本机 Codex 会话使用，修改已保留。", true);
     return;
   }

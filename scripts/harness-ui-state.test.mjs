@@ -8,7 +8,7 @@ import { createSelectComponent } from "../assets/harness/ui/select.js";
 import { mountInstancePermissions, permissionLabel, permissionModeKnown, permissionOptions } from "../assets/harness/permissions.js";
 import { menuHorizontalLeft } from "../assets/harness/ui/position.js";
 import { localFileReference } from "../assets/harness/file-reference.js";
-import { copyLocalInput, desktopImagePattern, imageAttachmentPayload, isLocalInput, localInputBridge, stagedImageUrl, validateLocalInputs } from "../assets/harness/local-inputs.js";
+import { copyLocalInput, desktopImagePattern, imageAttachmentPayload, isLocalInput, localInputBridge, stagedImageUrl, stagedVideoPosterUrl, stagedVideoUrl, validateLocalInputs } from "../assets/harness/local-inputs.js";
 import { captureTransferInputs, hasTransferFiles, readTransferInputs, stageTransferredInputs } from "../assets/harness/transfer-inputs.js";
 import { marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
 import { defaultSharedSettings } from "../assets/harness/features/settings/shared-state.js";
@@ -2250,7 +2250,7 @@ async function localAttachmentHarness() {
   };
   const context = vm.createContext({
     nativeConnectionVersion: 1, Blob, Uint8Array, TextEncoder, TextDecoder, atob,
-    isLocalInput, copyLocalInput, validateLocalInputs, desktopImagePattern, imageAttachmentPayload, stagedImageUrl,
+    isLocalInput, copyLocalInput, validateLocalInputs, desktopImagePattern, imageAttachmentPayload, stagedImageUrl, stagedVideoUrl, stagedVideoPosterUrl,
     AbortController, captureTransferInputs, hasTransferFiles, readTransferInputs, stageTransferredInputs,
     FileReader: class {
       readAsDataURL(blob) {
@@ -2471,6 +2471,248 @@ test("本机 Codex 暂存原图切到 Claude/Antigravity 后自动转内联，�
   assert.equal(c.composerAttachmentsPayload()[0].name, "新图.png");
 });
 
+test("统一暂存架构下原位复用 DOM 与禁用态短路，切实例零重载、零提示跳动且支持远程大图", async () => {
+  const h = await localAttachmentHarness(), c = h.context;
+  let imgSrcWrites = 0;
+  let replaceChildrenCalls = 0;
+  const create = tag => {
+    const node = {
+      tag, children: [], attributes: {}, classes: new Set(), _src: "",
+      append(...children) { for (const child of children) { child.parentNode = this; this.children.push(child); } },
+      insertBefore(child, before) {
+        const oldIdx = this.children.indexOf(child);
+        if (oldIdx >= 0) this.children.splice(oldIdx, 1);
+        const idx = before ? this.children.indexOf(before) : -1;
+        child.parentNode = this;
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+      },
+      remove() {
+        const idx = this.parentNode?.children?.indexOf(this) ?? -1;
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      replaceChildren(...children) {
+        if (this === c.root) ++replaceChildrenCalls;
+        this.children = [];
+        this.append(...children);
+      },
+      setAttribute(name, value) { this.attributes[name] = value; },
+      getAttribute(name) { return name === "src" ? this._src : this.attributes[name] ?? null; },
+    };
+    if (tag === "img") {
+      Object.defineProperty(node, "src", {
+        get() { return this._src; },
+        set(v) { ++imgSrcWrites; this._src = v; this.currentSrc = v; }
+      });
+    }
+    node.classList = {
+      add: (...names) => names.forEach(name => node.classes.add(name)),
+      toggle: (name, value) => value ? node.classes.add(name) : node.classes.delete(name),
+      contains: name => node.classes.has(name),
+    };
+    return node;
+  };
+  c.document = { createElement: create };
+  c.bindImageContextMenu = () => {};
+  c.remoteMediaCandidates = url => [url];
+  c.root = create("div");
+  c.localInputBridge = () => null; // 模拟普通浏览器/远程客户端（无 Tauri 原生桥）
+  const stagedEndpoints = [];
+  const bigBytes = new Uint8Array(7 * 1024 * 1024);
+  bigBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const bigFile = attachmentTestFile("高分截图.png", bigBytes, "image/png");
+  const stagedRef = {
+    kind: "file", name: "高分截图.png", size: bigBytes.length,
+    staged: { id: "00000000-0000-4000-8000-000000000099", index: 0, entries: 1 }
+  };
+  c.stageTransferredInputs = async (manifest, blobs, signal, options) => {
+    stagedEndpoints.push(options?.endpoint);
+    return [stagedRef];
+  };
+  c.fetch = async (url, options) => {
+    assert.equal(url, "/api/input-files/00000000-0000-4000-8000-000000000099/0/image");
+    assert.equal(options.method, "HEAD");
+    return { ok: true, status: 200, headers: new Headers({ "Content-Type": "image/png" }) };
+  };
+  vm.runInContext("attachmentRoot = root; unifiedStagedInputsAvailable = () => true; desktopImageInputAvailable = () => false;", c);
+  await c.addFiles([bigFile]);
+  assert.deepEqual(h.notices, [], "统一暂存架构下远程上传 7 MiB 大图不应报 5 MiB 错误");
+  assert.deepEqual(stagedEndpoints, ["/api/input-files"]);
+  assert.equal(c.composerCanInlineStagedImages(), false, "统一架构下切到 Claude/AGY 不得触发前端内联转换");
+  assert.equal(c.root.children.length, 1);
+  const firstFigure = c.root.children[0];
+  const firstImage = firstFigure.children[0].children[0];
+  assert.equal(firstImage.src, "/api/input-files/00000000-0000-4000-8000-000000000099/0/image/thumbnail");
+  assert.equal(imgSrcWrites, 1);
+  assert.equal(replaceChildrenCalls, 0);
+
+  // 多次重复设置未变化的 disabled(false) 与重渲染必须原位复用节点且 0 次重载 img.src
+  for (let i = 0; i < 6; i++) {
+    c.setComposerAttachmentsDisabled(false);
+    vm.runInContext("renderComposerAttachments()", c);
+  }
+  assert.equal(c.root.children[0], firstFigure, "已有 <figure> 必须原位复用");
+  assert.equal(c.root.children[0].children[0].children[0], firstImage, "已有 <img> 必须原位复用");
+  assert.equal(imgSrcWrites, 1, "重复渲染不得重新赋值 img.src 导致闪缩");
+
+  // 切换 disabled true <-> false 仅切换移除按钮状态，同样不销毁 DOM
+  c.setComposerAttachmentsDisabled(true);
+  assert.equal(firstFigure._removeButton.disabled, true);
+  c.setComposerAttachmentsDisabled(false);
+  assert.equal(firstFigure._removeButton.disabled, false);
+  assert.equal(c.root.children[0], firstFigure);
+  assert.equal(imgSrcWrites, 1);
+
+  // 前方追加新项再删除前项时，保留项依然原位复用且移除按钮闭包仍能准确删掉自身
+  const second = {
+    kind: "staged-image", name: "第二张.png", mime: "image/png", size: 1024,
+    staged: { id: "00000000-0000-4000-8000-000000000098", index: 0, entries: 1 }
+  };
+  vm.runInContext(`attachments.unshift(${JSON.stringify(second)}); renderComposerAttachments();`, c);
+  assert.equal(c.root.children.length, 2);
+  assert.equal(c.root.children[1], firstFigure, "插入前序项后既有图节点仍须原位复用");
+  assert.equal(imgSrcWrites, 2, "仅新增图片加载一次缩略图");
+  // 移除第 0 项后，原第 1 项成为唯一项，再次点其移除按钮应正确清空列表
+  c.root.children[0]._removeButton.onclick();
+  assert.equal(c.root.children.length, 1);
+  assert.equal(c.root.children[0], firstFigure);
+  firstFigure._removeButton.onclick();
+  assert.equal(c.root.children.length, 0);
+});
+
+test("编辑区暂存视频渲染封面缩略图与播放角标，点击复用统一视频预览弹窗", async () => {
+  const h = await localAttachmentHarness(), c = h.context;
+  const opened = [];
+  const create = tag => {
+    const node = {
+      tag, children: [], attributes: {}, classes: new Set(),
+      append(...children) { for (const child of children) { child.parentNode = this; this.children.push(child); } },
+      insertBefore(child, before) {
+        const idx = before ? this.children.indexOf(before) : -1;
+        child.parentNode = this;
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+      },
+      remove() {
+        const idx = this.parentNode?.children?.indexOf(this) ?? -1;
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      },
+      replaceChildren(...children) { this.children = []; this.append(...children); },
+      setAttribute(name, value) { this.attributes[name] = value; },
+      getAttribute(name) { return this.attributes[name] ?? null; },
+    };
+    node.classList = {
+      add: (...names) => names.forEach(name => node.classes.add(name)),
+      toggle: (name, value) => value ? node.classes.add(name) : node.classes.delete(name),
+      contains: name => node.classes.has(name),
+    };
+    return node;
+  };
+  c.document = { createElement: create };
+  c.location = { href: "http://127.0.0.1:45223/" };
+  c.remoteMediaCandidates = url => [url];
+  c.openVideoPreview = (trigger, source, poster, name) => opened.push({ trigger, source, poster, name });
+  c.root = create("div");
+  const videoEntry = {
+    kind: "file", name: "录屏演示.mp4", size: 2048,
+    staged: { id: "00000000-0000-4000-8000-000000000077", index: 0, entries: 1 }
+  };
+  vm.runInContext("attachmentRoot = root; unifiedStagedInputsAvailable = () => true; stagedVideoPreviewAvailable = () => true;", c);
+  c.setComposerAttachments([videoEntry]);
+  assert.equal(c.root.children.length, 1);
+  const card = c.root.children[0];
+  assert.equal(card.classes.has("composer-video-attachment"), true);
+  const trigger = card.children[0];
+  assert.equal(trigger.tag, "button");
+  const poster = trigger.children[0];
+  assert.equal(poster.src, "/api/input-files/00000000-0000-4000-8000-000000000077/0/video/poster");
+  assert.equal(trigger.children[1].className, "composer-video-play-badge");
+  trigger.onclick();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].source, "/api/input-files/00000000-0000-4000-8000-000000000077/0/video");
+  assert.equal(opened[0].poster, "/api/input-files/00000000-0000-4000-8000-000000000077/0/video/poster");
+  assert.equal(opened[0].name, "录屏演示.mp4");
+});
+
+test("超长粘贴文本自动折叠为递增命名的 .txt 文件附件，短文本或超上限安全回退", async () => {
+  const h = await localAttachmentHarness(), c = h.context;
+  const uploads = [];
+  let seq = 0;
+  c.stageTransferredInputs = async (manifest, blobs, signal, options) => {
+    uploads.push({ name: manifest[0].name, size: manifest[0].size, endpoint: options?.endpoint });
+    return [{
+      kind: "file", name: manifest[0].name, size: manifest[0].size,
+      staged: { id: `00000000-0000-4000-8000-0000000000${String(++seq).padStart(2, "0")}`, index: 0, entries: 1 }
+    }];
+  };
+  vm.runInContext("unifiedStagedInputsAvailable = () => true; fileInputsAvailable = () => true;", c);
+  assert.equal(c.shouldFoldPastedText("短文本"), false);
+  const longText = "日志行\n".repeat(5000); // > 16 KiB
+  assert.equal(c.shouldFoldPastedText(longText), true);
+  assert.equal(await c.foldPastedTextToAttachment(longText), true);
+  assert.equal(await c.foldPastedTextToAttachment(longText), true);
+  assert.deepEqual(uploads.map(u => u.name), ["pasted-text-1.txt", "pasted-text-2.txt"]);
+  assert.equal(uploads[0].endpoint, "/api/input-files");
+  assert.equal(c.composerLocalInputsPayload().length, 2);
+
+  // 文件输入关闭时自动返回 false，保证调用方回退普通文本粘贴而不吞字
+  vm.runInContext("fileInputsAvailable = () => false;", c);
+  assert.equal(c.shouldFoldPastedText(longText), false);
+  assert.equal(await c.foldPastedTextToAttachment(longText), false);
+
+  // 排队编辑已含 16 个 remote-file 时应纳入上限计数，阻止超限折叠与新增拖入
+  vm.runInContext("fileInputsAvailable = () => true;", c);
+  const queuedSixteen = Array.from({ length: 16 }, (_, i) => ({
+    kind: "remote-file", name: `q${i}.txt`, size: 10, source: String(i).padStart(64, "a")
+  }));
+  c.setComposerAttachments(queuedSixteen);
+  assert.equal(c.shouldFoldPastedText(longText), false, "排队已含 16 个 remote-file 时不得再折叠长文本");
+
+  // 异步折叠上传期间切换会话中止：catch 分支必须返回 true，防止右键粘贴串页把长文本插入新会话
+  c.setComposerAttachments([]);
+  let rejectUpload;
+  c.stageTransferredInputs = () => new Promise((_, reject) => { rejectUpload = reject; });
+  const pendingFold = c.foldPastedTextToAttachment(longText);
+  c.setComposerAttachments([]);
+  rejectUpload(Object.assign(new Error("aborted"), { name: "AbortError" }));
+  assert.equal(await pendingFold, true, "会话切换中止折叠上传时必须返回 true 阻止回退插字");
+
+  // 服务端拒绝超限（如 413）时提示原因并返回 true，避免将巨型文本塞回 contenteditable
+  c.stageTransferredInputs = async () => { throw new Error("远程上传单个文件不能超过 100 MiB"); };
+  assert.equal(await c.foldPastedTextToAttachment(longText), true);
+  assert.match(h.notices.at(-1), /100 MiB/);
+
+  // 已含 511 项目录（加上自身共 512 项）时预检直接跳过折叠，不发无效上传
+  let unexpectedUpload = 0;
+  c.stageTransferredInputs = async () => { ++unexpectedUpload; return []; };
+  c.setComposerAttachments([{
+    kind: "folder", name: "满额目录", size: 511,
+    staged: { id: "00000000-0000-4000-8000-000000000066", index: 0, entries: 511 }
+  }]);
+  assert.equal(c.shouldFoldPastedText(longText), false);
+  assert.equal(await c.foldPastedTextToAttachment(longText), false);
+  assert.equal(unexpectedUpload, 0);
+
+  // readingFiles === true 期间右键粘贴超长文本须拦截提示，不返回 text 穿透塞进编辑框
+  c.setComposerAttachments([]);
+  c.readClipboardContent = async () => ({ ok: true, text: longText, images: [] });
+  vm.runInContext("readingFiles = true;", c);
+  const pastedWhileReading = await c.pasteComposerFromContextMenu();
+  assert.equal(pastedWhileReading.handled, true);
+  assert.equal(pastedWhileReading.text, undefined);
+  assert.match(h.notices.at(-1), /稍后再粘贴长文本/);
+  vm.runInContext("readingFiles = false;", c);
+});
+
+test("统一暂存能力下新建跨实例（AGY/Codex/Claude）发送与渲染不再触发旧暂存图限制提示", async () => {
+  const source = await readFile(new URL("../assets/harness/features/composer/composer.js", import.meta.url), "utf8");
+  assert.match(source, /const unifiedStaged = session\?\.capabilities\?\.unifiedStagedInputs === true;/);
+  assert.match(source, /session\.capabilities\?\.unifiedStagedInputs !== true/);
+  const queuedEdit = await readFile(new URL("../assets/harness/features/queue/queued-edit.js", import.meta.url), "utf8");
+  assert.match(queuedEdit, /session\.capabilities\?\.unifiedStagedInputs !== true/);
+});
+
 test("现代目录 handle 同样保留目录，捕获拒绝不会降级为空文件", async () => {
   const child = { kind: "file", name: "a.txt", getFile: async () => attachmentTestFile("a.txt", "hi") };
   const empty = { kind: "directory", name: "空目录", async *values() {} };
@@ -2611,8 +2853,16 @@ test("本机文件及文件夹预览显示两种图标和下方名称，移除�
   assert.equal(c.root.children.length, 2);
   assert.equal(h.changes, changes + 1);
   const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(css, /\.composer-attachment-preview\{[^}]*width:40px;height:40px/);
-  assert.match(css, /\.composer-local-attachment>figcaption\{[^}]*display:block[^}]*text-overflow:ellipsis/);
+  assert.match(css, /\.composer-attachments\{[^}]*--composer-attachment-size:80px/);
+  assert.match(css, /@media\(max-width:760px\),\(hover:none\) and \(pointer:coarse\)\{\.composer-attachments\{[^}]*--composer-attachment-size:40px/);
+  assert.match(css, /\.remote-shell\[data-mobile-navigation=false\] \.composer-attachments\{[^}]*--composer-attachment-size:80px/);
+  assert.match(css, /\.remote-shell\[data-mobile-navigation=true\] \.composer-attachments\{[^}]*--composer-attachment-size:40px/);
+  assert.match(css, /\.composer-attachment\{[^}]*flex:0 0 var\(--composer-attachment-size\);width:var\(--composer-attachment-size\);height:var\(--composer-attachment-size\)/);
+  assert.match(css, /\.composer-attachment-preview\{[^}]*width:var\(--composer-attachment-size\);height:var\(--composer-attachment-size\)/);
+  assert.match(css, /\.composer-attachment-image\{[^}]*width:var\(--composer-attachment-size\);height:var\(--composer-attachment-size\)/);
+  assert.match(css, /\.composer-attachment\.composer-local-attachment\{height:auto;min-height:calc\(var\(--composer-attachment-size\) \+ 20px\)\}/);
+  assert.match(css, /\.composer-local-attachment>figcaption\{[^}]*display:block;width:var\(--composer-attachment-size\)[^}]*text-overflow:ellipsis/);
+  assert.match(css, /\.composer-video-preview-trigger>\.composer-video-poster\{width:100%;height:100%;border:0;border-radius:inherit\}/);
 });
 
 test("本机文件和文件夹直开混选，取消或迟到结果不改变其他会话的附件", async () => {

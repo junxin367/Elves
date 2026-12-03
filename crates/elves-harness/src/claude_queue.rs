@@ -150,12 +150,7 @@ fn fingerprint(payload: &Value) -> String {
 }
 
 fn image_source(image: &Value) -> String {
-    use sha2::{Digest, Sha256};
-    image["dataUrl"]
-        .as_str()
-        .and_then(|s| super::super::decode_data_image(s, super::super::MAX_INPUT_IMAGE_BYTES).ok())
-        .map(|i| format!("inline:{:x}", Sha256::digest(&i.bytes)))
-        .unwrap_or_default()
+    crate::queue_input::image_source(image)
 }
 
 fn edit_fingerprint(action: &str, payload: &Value) -> String {
@@ -175,7 +170,7 @@ impl Message {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|i| json!({"src":i["dataUrl"],"name":i["name"]}))
+            .map(|i| json!({"src":i.get("localPath").unwrap_or(&i["dataUrl"]),"name":i["name"]}))
             .collect();
         json!({"id":self.id,"clientUserMessageId":self.payload["clientUserMessageId"],
             "action":if self.compact {"compact"} else {"send"},
@@ -839,7 +834,7 @@ impl Claude {
         native_edit: Option<Value>,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        input_content(payload)?;
+        validate_input_content(payload)?;
         let c = self.conversation(id).await?;
         let catalog = normalize_models(&process.initialization);
         let (model, effort) = model_selection(&c, payload, &catalog)?;
@@ -1126,11 +1121,12 @@ impl Claude {
                 controller.send_timing_tracker.register_current(id, None);
             }
             let _send_stage = crate::send_timing::stage("claudeSharedSendMs");
+            let content = input_content_async(&message.payload).await?;
             process
                 .control(
                     json!({"subtype":"shared_send","client_id":message.id,
                     // 远程队列自行管理普通消息顺序；只有点击“引导”才把 steer=true 交给原生 nextTurn。
-                    "content":input_content(&message.payload)?,"steer":steer,
+                    "content":content,"steer":steer,
                     // 普通直接发送允许由 CLI 保留到审批完成；只有网页队列的自动续发才要求原生空闲。
                     "idle_only":!steer && !remove_if_unsent}),
                     Some(authorization),
@@ -1655,9 +1651,9 @@ impl RemoteQueue {
                     .collect();
                 images.extend(payload["images"].as_array().into_iter().flatten().cloned());
                 edited["images"] = json!(images);
-                // 用户要求保留+新增仍共用 8 张、12 MiB 总量上限；HTTP 校验只看到新增图片，合并后必须再核对。
-                super::super::validate_input_images(&edited)?;
-                input_content(&edited)?;
+                // 用户要求保留+新增仍共用 8 张、12 MiB 内联总量上限；暂存原图（localPath）不计入内联额度。
+                super::super::validate_merged_input_images(&edited)?;
+                validate_input_content(&edited)?;
                 message.payload = edited;
                 message.state = "queued".into();
                 message.reason.clear();
@@ -1782,6 +1778,7 @@ impl RemoteQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
     use std::collections::VecDeque;
 
     #[derive(Clone, Copy)]

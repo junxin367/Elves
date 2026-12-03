@@ -321,18 +321,19 @@ export function updateComposer({ followEnd = false } = {}) {
   const unsupportedFiles = composerLocalInputsPayload().length > 0
     && session?.capabilities?.localFileInput !== true;
   const inputImages = composerAttachmentsPayload();
-  const convertingStagedImages = typeof composerConvertingStagedImages === "function"
+  const unifiedStaged = session?.capabilities?.unifiedStagedInputs === true;
+  const convertingStagedImages = !unifiedStaged && typeof composerConvertingStagedImages === "function"
     && composerConvertingStagedImages();
-  const stagedConversionNote = typeof composerStagedImageConversionNote === "function"
+  const stagedConversionNote = !unifiedStaged && typeof composerStagedImageConversionNote === "function"
     ? composerStagedImageConversionNote() : "";
-  const canAutoInlineStagedImages = typeof composerCanInlineStagedImages === "function"
+  const canAutoInlineStagedImages = !unifiedStaged && typeof composerCanInlineStagedImages === "function"
     && !editing && !threadReadOnly() && !deleting && !busy && !stopping && (creating || !!selectedId)
     && inputImages.some(image => image.staged)
     && (isClaude() || isAntigravity())
     && session?.capabilities?.desktopCodexImageInput === true
     && composerCanInlineStagedImages();
   const adaptingStagedImages = convertingStagedImages || canAutoInlineStagedImages;
-  const unsupportedStagedImages = !adaptingStagedImages && inputImages.some(image => image.staged)
+  const unsupportedStagedImages = !unifiedStaged && !adaptingStagedImages && inputImages.some(image => image.staged)
     && (isClaude() || isAntigravity() || session?.capabilities?.desktopCodexImageInput !== true);
   const unsupportedImages = unsupportedStagedImages
     || !editing && inputImages.length > 0 && !backendCapability("imageInput")
@@ -366,8 +367,9 @@ export function updateComposer({ followEnd = false } = {}) {
       : queueImageNote;
     attachmentNote.hidden = !unsupportedFiles && !adaptingStagedImages && !unsupportedImages && !queueImageNote;
   }
-  // 用户要求压缩期间队列编辑与普通草稿一样可修改和发送，不能联动锁住输入框、附件或发送按钮。
-  setComposerAttachmentsDisabled(threadReadOnly() || deleting || busy || stopping
+  // 用户要求压缩期间队列编辑与普通草稿一样可修改和发送，不能联动锁住输入框、附件或发送按钮；
+  // 但实例类型在设置中停用时必须同步禁用附件增删，与输入框和发送按钮保持一致。
+  setComposerAttachmentsDisabled(!sessionTypeEnabled || threadReadOnly() || deleting || busy || stopping
     || !!editingMessage || editing && !!pending || editingQueuedMessage?.state === "starting"
     || !!editingQueuedMessage?.hydrating || (!creating && !selectedId));
   const add = $("#composer-add");
@@ -813,7 +815,8 @@ export async function sendMessage() {
     notice("草稿含原排队消息的附件，请重新添加或移除这些附件后发送；修改已保留。", true);
     return;
   }
-  if (images.some(image => image.staged) && (isClaude() || isAntigravity() || session.capabilities?.desktopCodexImageInput !== true)) {
+  if (images.some(image => image.staged) && session.capabilities?.unifiedStagedInputs !== true
+      && (isClaude() || isAntigravity() || session.capabilities?.desktopCodexImageInput !== true)) {
     notice((typeof composerStagedImageConversionNote === "function" && composerStagedImageConversionNote())
       || "草稿中的原图只能在支持原图发送的本机 Codex 会话使用，附件已保留。", true);
     return;

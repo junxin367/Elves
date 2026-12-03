@@ -9,13 +9,39 @@ export function localInputBridge() {
 export function isLocalInput(entry) { return entry?.kind === "file" || entry?.kind === "folder"; }
 
 const stagedSlotId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
-export const desktopImagePattern = /^\/api\/desktop\/input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/image$/u;
+// 用户要求桌面端与远程端统一走暂存架构：统一暂存路径为 /api/input-files/...，同时向后兼容旧 /api/desktop/input-files/...。
+export const stagedImagePattern = /^\/api\/(?:desktop\/)?input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/image$/u;
+export const desktopImagePattern = stagedImagePattern;
+export const stagedVideoPattern = /^\/api\/input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/video$/u;
+export const stagedVideoPosterPattern = /^\/api\/input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/video\/poster$/u;
+const videoFileExtensions = /\.(?:mp4|m4v|webm|mov|ogv|ogg)$/iu;
+
+export function isVideoFileName(name) {
+  return typeof name === "string" && videoFileExtensions.test(name);
+}
+
+export function validStagedSingleSlot(slot) {
+  return !!slot && typeof slot.id === "string" && stagedSlotId.test(slot.id)
+    && Number.isInteger(slot.index) && slot.index >= 0 && slot.index < 16 && slot.entries === 1;
+}
 
 export function stagedImageUrl(entry) {
   const slot = entry?.staged;
-  return slot && typeof slot.id === "string" && stagedSlotId.test(slot.id)
-    && Number.isInteger(slot.index) && slot.index >= 0 && slot.index < 16 && slot.entries === 1
-    ? `/api/desktop/input-files/${slot.id}/${slot.index}/image` : null;
+  if (!validStagedSingleSlot(slot)) return null;
+  const prefix = entry?.legacyDesktop === true ? "/api/desktop/input-files" : "/api/input-files";
+  return `${prefix}/${slot.id}/${slot.index}/image`;
+}
+
+export function stagedVideoUrl(entry) {
+  const slot = entry?.staged;
+  if (!validStagedSingleSlot(slot) || !isVideoFileName(entry?.name)) return null;
+  return `/api/input-files/${slot.id}/${slot.index}/video`;
+}
+
+export function stagedVideoPosterUrl(entry) {
+  const slot = entry?.staged;
+  if (!validStagedSingleSlot(slot) || !isVideoFileName(entry?.name)) return null;
+  return `/api/input-files/${slot.id}/${slot.index}/video/poster`;
 }
 
 export function imageAttachmentPayload(entry) {

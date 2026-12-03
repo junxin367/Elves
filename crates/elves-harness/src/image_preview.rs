@@ -134,8 +134,9 @@ fn thumbnail_from<R: BufRead + Seek>(
     let preview = if width <= PREVIEW_EDGE && height <= PREVIEW_EDGE {
         decoded.to_rgba8()
     } else {
+        // 用户反馈缩略图清晰度与原图存在落差：改用 Lanczos3 保持高对比度界面截图文字与细线锐利。
         decoded
-            .resize(PREVIEW_EDGE, PREVIEW_EDGE, FilterType::Triangle)
+            .resize(PREVIEW_EDGE, PREVIEW_EDGE, FilterType::Lanczos3)
             .to_rgba8()
     };
     let mut bytes = Vec::new();

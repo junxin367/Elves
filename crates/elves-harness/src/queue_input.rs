@@ -11,6 +11,13 @@ pub(crate) fn file_source(file: &Value) -> String {
     super::hash(&serde_json::to_string(file).unwrap_or_default())
 }
 
+pub(crate) fn image_source(image: &Value) -> String {
+    if let Some(path) = image["localPath"].as_str() {
+        return path.to_owned();
+    }
+    inline_image_source(image)
+}
+
 pub(crate) fn inline_image_source(image: &Value) -> String {
     use sha2::{Digest, Sha256};
     image["dataUrl"]
@@ -45,13 +52,33 @@ pub(crate) fn fingerprint(action: &str, payload: &Value) -> String {
         payload["retainedImageSources"].clone(),
         json!(images),
     ];
-    if ["skills", "files", "retainedFileSources", "composerDraft"]
-        .iter()
-        .any(|key| payload.get(key).is_some())
+    let has_staged_or_local_images = payload["images"].as_array().is_some_and(|list| {
+        list.iter()
+            .any(|image| image.get("staged").is_some() || image.get("localPath").is_some())
+    });
+    if has_staged_or_local_images
+        || ["skills", "files", "retainedFileSources", "composerDraft"]
+            .iter()
+            .any(|key| payload.get(key).is_some())
     {
-        parts.push(json!({"skills":payload["skills"],"files":payload["files"],
-            "retainedFileSources":payload["retainedFileSources"],"composerDraft":payload["composerDraft"],
-            "stagedImages":payload["images"].as_array().into_iter().flatten().map(|i|i["staged"].clone()).collect::<Vec<_>>()}));
+        parts.push(json!({
+            "skills": payload["skills"],
+            "files": payload["files"],
+            "retainedFileSources": payload["retainedFileSources"],
+            "composerDraft": payload["composerDraft"],
+            "stagedImages": payload["images"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|image| {
+                    if image.get("staged").is_some() {
+                        image["staged"].clone()
+                    } else {
+                        image["localPath"].clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+        }));
     }
     super::hash(&serde_json::to_string(&parts).unwrap_or_default())
 }

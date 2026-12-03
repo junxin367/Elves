@@ -190,6 +190,21 @@ pub(super) fn media_path(method: &Method, path: &str) -> bool {
     if !matches!(*method, Method::GET | Method::HEAD) {
         return false;
     }
+    if let Some(tail) = path.strip_prefix("/api/input-files/") {
+        let parts: Vec<_> = tail.split('/').collect();
+        let valid_batch = parts
+            .first()
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|u| u.hyphenated().to_string() == *id));
+        let valid_index = parts
+            .get(1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|index| index < 16 && parts[1] == index.to_string());
+        let valid_kind = matches!(
+            parts.get(2..),
+            Some(["image"] | ["image", "thumbnail"] | ["video"] | ["video", "poster"])
+        );
+        return valid_batch && valid_index && valid_kind;
+    }
     let (id, video) = if let Some(path) = path.strip_prefix("/api/images/") {
         (path.strip_suffix("/thumbnail").unwrap_or(path), false)
     } else if let Some(path) = path.strip_prefix("/api/videos/") {

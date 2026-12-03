@@ -2,12 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use base64::Engine;
 use serde_json::{Value, json};
 
 use super::super::ApiError;
-
-const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
 /// 归一化 `session/list` 或只读本地索引返回的 cwd：
 /// - 仅在带 `file://`（不区分大小写）或 `/<drive>%3a` / `/<drive>:/` 等 URI 形态时做百分号解码，保证对已归一化路径幂等，不破坏目录名里的字面 `%20` 等片段；
@@ -405,7 +402,33 @@ fn infer_model_efforts(
     global_efforts.to_vec()
 }
 
+/// 快速校验 Antigravity 输入载荷（用于排队编辑与 `/rewind` 前置核验，避免提前执行耗时图片压缩）。
+pub(crate) fn validate_prompt_inputs(
+    payload: &Value,
+    supports_image: bool,
+) -> anyhow::Result<()> {
+    let has_prompt = payload["prompt"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    let images = payload["images"].as_array();
+    let has_images = images.is_some_and(|items| !items.is_empty());
+    if !has_prompt && !has_images {
+        return Err(ApiError::new(400, "请输入消息或添加图片").into());
+    }
+    for image in images.into_iter().flatten() {
+        if !supports_image {
+            return Err(ApiError::new(400, "当前 Antigravity ACP 实例未宣告图片输入能力").into());
+        }
+        crate::image_adapter::validate_entry_readable(
+            image,
+            crate::image_adapter::ImageTarget::Antigravity,
+        )?;
+    }
+    Ok(())
+}
+
 /// 将 Elves 发送载荷转换为 ACP `session/prompt` 的 `ContentBlock[]`。
+/// 支持统一暂存原图（localPath）与内联图片，超 10 MiB 或 GIF 格式自动无感压缩/转码，不改磁盘原图。
 pub(crate) fn build_prompt_blocks(
     payload: &Value,
     supports_image: bool,
@@ -414,38 +437,40 @@ pub(crate) fn build_prompt_blocks(
     if let Some(prompt) = payload["prompt"].as_str().filter(|s| !s.trim().is_empty()) {
         blocks.push(json!({ "type": "text", "text": prompt }));
     }
-    for image in payload["images"].as_array().into_iter().flatten() {
+    let images: Vec<_> = payload["images"].as_array().into_iter().flatten().collect();
+    let budget = crate::image_adapter::per_image_budget(
+        crate::image_adapter::ImageTarget::Antigravity,
+        images.len(),
+    );
+    for image in images {
         if !supports_image {
             return Err(ApiError::new(400, "当前 Antigravity ACP 实例未宣告图片输入能力").into());
         }
-        let url = image["dataUrl"]
-            .as_str()
-            .ok_or_else(|| ApiError::new(400, "Antigravity 图片格式无效"))?;
-        let (mime, data) = url
-            .strip_prefix("data:")
-            .and_then(|s| s.split_once(";base64,"))
-            .filter(|(mime, _)| {
-                matches!(*mime, "image/png" | "image/jpeg" | "image/webp" | "image/bmp")
-            })
-            .ok_or_else(|| {
-                ApiError::new(400, "Antigravity ACP 图片仅支持 PNG、JPEG、WebP 和 BMP")
-            })?;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|_| ApiError::new(400, "图片 Base64 数据无效"))?;
-        if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
-            return Err(ApiError::new(400, "Antigravity 单张图片大小需小于 10 MiB").into());
-        }
+        let adapted = crate::image_adapter::adapt_image_entry(
+            image,
+            crate::image_adapter::ImageTarget::Antigravity,
+            budget,
+        )?;
         blocks.push(json!({
             "type": "image",
-            "data": data,
-            "mimeType": mime,
+            "data": adapted.base64_data(),
+            "mimeType": adapted.mime,
         }));
     }
     if blocks.is_empty() {
         return Err(ApiError::new(400, "请输入消息或添加图片").into());
     }
     Ok(blocks)
+}
+
+pub(crate) async fn build_prompt_blocks_async(
+    payload: &Value,
+    supports_image: bool,
+) -> anyhow::Result<Vec<Value>> {
+    let payload = payload.clone();
+    tokio::task::spawn_blocking(move || build_prompt_blocks(&payload, supports_image))
+        .await
+        .map_err(|_| ApiError::new(503, "适配 Antigravity 图片任务已中断"))?
 }
 
 /// `apply_session_update` 产生的副作用，用于推送 Elves SSE 事件与更新会话元数据。

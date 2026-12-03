@@ -34,7 +34,7 @@ function base64(bytes) {
 }
 
 export async function readTransferInputs(captured, {
-  isImageFile = () => false, isCurrent = () => true, forDesktop = false
+  isImageFile = () => false, isCurrent = () => true, forDesktop = false, forStaged = forDesktop
 } = {}) {
   if (!Array.isArray(captured) || captured.length > 24)
     throw new Error("一次最多添加 8 张图片和 16 个文件或文件夹");
@@ -67,8 +67,8 @@ export async function readTransferInputs(captured, {
   async function readFile(file, path, input) {
     check();
     if (!(file instanceof Blob)) throw new Error("浏览器未提供可读取的文件内容");
-    if (forDesktop) {
-      // 本机 WebView 拖放只保留浏览器授予的 Blob；不整文件读进内存，也不限制附件总容量。
+    if (forStaged) {
+      // 统一流式暂存只保留浏览器授予的 Blob；不整文件读进内存或转成 Base64。
       input.size += file.size;
       input.files.push({ path, size: file.size });
       blobs.push(file);
@@ -160,24 +160,24 @@ export async function readTransferInputs(captured, {
     inputs.push(input);
   }
   check();
-  return forDesktop ? { images, inputs, blobs } : { images, inputs: validateLocalInputs(inputs) };
+  return forStaged ? { images, inputs, blobs } : { images, inputs: validateLocalInputs(inputs) };
 }
 
-export async function stageTransferredInputs(inputs, blobs, signal) {
+export async function stageTransferredInputs(inputs, blobs, signal, { endpoint = "/api/input-files" } = {}) {
   if (!inputs.length) return [];
   const body = new FormData();
   body.append("manifest", JSON.stringify(inputs));
-  // 仅本机页面走专用回环入口；服务还会独立核对监听和本机授权，消息接口不接收大文件内容。
+  // 用户要求桌面与远程统一流式暂存架构：默认提交 /api/input-files，连接旧版桌面后端时回退 /api/desktop/input-files。
   for (const blob of blobs) body.append("file", blob, "input");
-  const response = await fetch("/api/desktop/input-files", {
+  const response = await fetch(endpoint, {
     method: "POST", body, signal, cache: "no-store", redirect: "error", credentials: "same-origin"
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || result?.ok !== true)
-    throw new Error(result?.message || `本机附件暂存失败（HTTP ${response.status}）`);
+    throw new Error(result?.message || `附件暂存失败（HTTP ${response.status}）`);
   const staged = validateLocalInputs(result.inputs, { allowStaged: true });
   if (staged.length !== inputs.length || staged.some((entry, index) =>
     !entry.staged || entry.kind !== inputs[index].kind || entry.name !== inputs[index].name || entry.size !== inputs[index].size))
-    throw new Error("本机附件暂存回执不完整，请重新添加");
+    throw new Error("附件暂存回执不完整，请重新添加");
   return staged;
 }

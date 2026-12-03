@@ -154,7 +154,11 @@ impl Antigravity {
             content.push(json!({"type":"text","text":text}));
         }
         for image in message.payload["images"].as_array().into_iter().flatten() {
-            content.push(json!({"type":"image","url":image["dataUrl"]}));
+            if let Some(path) = image["localPath"].as_str() {
+                content.push(json!({"type":"localImage","path":path}));
+            } else if let Some(url) = image["dataUrl"].as_str() {
+                content.push(json!({"type":"image","url":url}));
+            }
         }
         let item_id = format!("{turn_id}-steer-{}", message.id);
         let item = json!({"id":item_id,"clientId":message.id,"type":"userMessage",

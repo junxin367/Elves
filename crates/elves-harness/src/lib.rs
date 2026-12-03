@@ -80,6 +80,7 @@ mod document_preview;
 pub(crate) mod execution;
 mod frp_recovery;
 mod frp_tunnel;
+mod image_adapter;
 mod image_preview;
 mod input_files;
 mod queue_input;
@@ -2194,14 +2195,10 @@ impl HarnessController {
         }
         if desktop_images::has_refs(&payload) {
             let _stage = send_timing::stage("attachmentsStageMs");
-            // 已解析所属会话及实例后才接收本机图片，不能把引用送到 WSL 或从远程指定本机文件。
-            if authorization.device.key_id != desktop::DEVICE_KEY_ID
-                || claude_thread
-                || antigravity_thread
-                || matches!(requested, Some("claude" | "antigravity"))
-                || !matches!(action, "send" | "create" | "setGoal" | "editQueued")
-            {
-                return Err(ApiError::new(403, "本机原图仅支持 Elves 的本机 Codex 会话").into());
+            // 用户要求全实例与全端统一暂存架构：桌面与远程设备均可提交归属自身的暂存原图引用，
+            // 在此按 device.id 隔离校验并解析为 localPath（不修改磁盘原图），再由 Codex/Claude/Antigravity 出站层无感适配。
+            if !matches!(action, "send" | "create" | "setGoal" | "editQueued") {
+                return Err(ApiError::new(400, "当前操作不接受图片附件").into());
             }
             desktop_images::resolve(self.state_dir.clone(), &mut payload, authorization).await?;
         }
@@ -4249,6 +4246,27 @@ fn scoped_router(
             post(action).layer(DefaultBodyLimit::max(MAX_ACTION_BODY_BYTES)),
         )
         .route("/api/receipts/{id}", get(receipt))
+        .route(
+            "/api/input-files",
+            // 用户要求桌面与远程统一附件暂存架构：流式上传路由在两端均注册，桌面端不限容量，远程端在处理器内施加防滥用上限与只读校验。
+            post(input_files::staged_upload).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/input-files/{batch}/{index}/image",
+            get(desktop_images::staged_preview),
+        )
+        .route(
+            "/api/input-files/{batch}/{index}/image/thumbnail",
+            get(desktop_images::staged_thumbnail),
+        )
+        .route(
+            "/api/input-files/{batch}/{index}/video",
+            get(desktop_images::staged_video),
+        )
+        .route(
+            "/api/input-files/{batch}/{index}/video/poster",
+            get(desktop_images::staged_video_poster),
+        )
         .route("/api/images/{id}", get(image))
         .route("/api/images/{id}/thumbnail", get(image_thumbnail))
         .route("/api/videos/{id}", get(video::content))
@@ -4741,7 +4759,11 @@ async fn access_boundary_response(
     let private_api = (path == "/api" || path.starts_with("/api/"))
         && !matches!(path.as_str(), "/api/connect" | "/api/login-status");
     let private_image = path.starts_with("/api/images/")
-        || path.starts_with("/api/videos/") && path.ends_with("/poster");
+        || path.starts_with("/api/videos/") && path.ends_with("/poster")
+        || (path.starts_with("/api/input-files/") || path.starts_with("/api/desktop/input-files/"))
+            && (path.ends_with("/image")
+                || path.ends_with("/image/thumbnail")
+                || path.ends_with("/video/poster"));
     // Reject unauthorized uploads before JSON/body extraction and before routing.
     let mut response = if private_api {
         match authorized(&state, request.headers()).await {
@@ -5163,6 +5185,9 @@ async fn session(
     response["capabilities"]["antigravityUsage"] = json!(true);
     response["capabilities"]["desktopCodexImageInput"] =
         json!(state.desktop && device.key_id == desktop::DEVICE_KEY_ID && native_write_available);
+    // 用户要求全端全实例统一暂存附件架构：显式声明统一暂存上传与编辑区视频预览能力，兼容连接旧后端的降级路径。
+    response["capabilities"]["unifiedStagedInputs"] = json!(native_write_available);
+    response["capabilities"]["stagedVideoPreview"] = json!(true);
     response["capabilities"]["sideIdleRelease"] = json!(true);
     // 用户要求各端都提供“关闭其他占用”，不再区分设备；仍声明为能力，是为了让内置旧网页包（如 Android 先于服务端升级）
     // 连到不认识该动作的旧后台时不显示按钮。单独赋值：上面的 json! 已接近宏递归上限，再加一项无法编译。
@@ -6326,6 +6351,14 @@ fn validate_delete_thread_payload(payload: &Value) -> Result<(), ApiError> {
 }
 
 fn validate_input_images(payload: &Value) -> Result<(), ApiError> {
+    validate_input_images_inner(payload, false)
+}
+
+pub(crate) fn validate_merged_input_images(payload: &Value) -> Result<(), ApiError> {
+    validate_input_images_inner(payload, true)
+}
+
+fn validate_input_images_inner(payload: &Value, allow_local_path: bool) -> Result<(), ApiError> {
     let Some(images) = payload.get("images") else {
         return Ok(());
     };
@@ -6345,6 +6378,12 @@ fn validate_input_images(payload: &Value) -> Result<(), ApiError> {
             .ok_or_else(|| ApiError::new(400, "图片附件参数无效"))?;
         if object.contains_key("staged") {
             desktop_images::validate_ref(image)?;
+            continue;
+        }
+        if allow_local_path && object.contains_key("localPath") {
+            if image["localPath"].as_str().is_none_or(str::is_empty) {
+                return Err(ApiError::new(400, "暂存图片路径无效"));
+            }
             continue;
         }
         if object
@@ -6811,14 +6850,12 @@ async fn action(
         .unwrap_or("")
         .to_string();
     if desktop_images::has_refs(&payload)
-        && (!state.desktop
-            || device.key_id != desktop::DEVICE_KEY_ID
-            || !matches!(
-                action.as_str(),
-                "send" | "create" | "setGoal" | "editQueued" | "createScheduledMessage"
-            ))
+        && !matches!(
+            action.as_str(),
+            "send" | "create" | "setGoal" | "editQueued" | "createScheduledMessage"
+        )
     {
-        return Err(ApiError::new(403, "本机原图仅支持 Elves 的本机 Codex 会话"));
+        return Err(ApiError::new(400, "当前操作不接受暂存图片附件"));
     }
     if action == "optimizePrompt" {
         validate_prompt_optimization_payload(&payload)?;
@@ -6893,11 +6930,22 @@ async fn image_response(
         .controller
         .registered_image(&id)
         .ok_or_else(|| ApiError::new(404, "图片不存在或已过期"))?;
-    if state.desktop && let RegisteredImageSource::Path(path) = &image.source
-        && let Some((batch, index)) = input_files::staged_file_identity(&state.controller.state_dir, &device.id, path)
+    if let RegisteredImageSource::Path(path) = &image.source
+        && let Some((owner_hash, batch, index)) = input_files::any_staged_file_identity(&state.controller.state_dir, path)
     {
-        // 正文和队列继续用原有图片地址，仅本机本人可走暂存原图的流式读取。
-        return desktop_images::response(&state, device, batch.to_owned(), index, Some(path.clone()), thumbnail).await;
+        // 已通过 ImageRegistry 确认该暂存原图属于会话历史/队列，所有已授权设备均可流式查看原图与 PreviewCache 缩略图，
+        // 避免跨设备查看 > 25 MiB 暂存原图时落入 read_registered_image 被 413 拦截。
+        return desktop_images::registered_response(
+            &state,
+            device,
+            owner_hash.to_owned(),
+            batch.to_owned(),
+            index,
+            path.clone(),
+            thumbnail,
+            &headers,
+        )
+        .await;
     }
     let permit = if thumbnail {
         Some(

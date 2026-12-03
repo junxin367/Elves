@@ -147,7 +147,7 @@ async function imageBlob(image) {
   if (isDataUrl) {
     blob = decodeDataUrlBlob(source);
   } else {
-    const candidates = /^\/api\/images\//.test(source)
+    const candidates = /^\/api\/(?:images|input-files)\//.test(source)
       ? remoteMediaCandidates(source) : [source];
     for (const candidate of candidates) {
       try {

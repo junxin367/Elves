@@ -1,8 +1,9 @@
 // 主界面骨架：生成工作区布局、绑定侧栏/输入区/会话菜单等控件并挂载会话工具；创建的共享引用写入 shell-state.js 供其他模块读取。
 
 import {
+  LONG_PASTE_TEXT_THRESHOLD, composerAttachmentsLoading, foldPastedTextToAttachment,
   handleComposerImagePaste, handleComposerLocalPaste, handleComposerLocalPasteShortcut,
-  mountComposerAttachments, openVideoPreview, pasteComposerFromContextMenu
+  mountComposerAttachments, openVideoPreview, pasteComposerFromContextMenu, shouldFoldPastedText
 } from "../attachments.js";
 import { measurementsExcludingOrigin, prepareRemoteTunnelAccess, remoteChannelRoutes, requestRemote } from "../channels.js";
 import { createWidthScrollAnchor } from "../markdown.js";
@@ -69,6 +70,7 @@ import { selectGoalCommand } from "./goal/composer.js";
 import { openImagePreview } from "./messages/media-state.js";
 import { editingMessage } from "./messages/message-edit.js";
 import { maybeEditLastQueuedMessageFromKeydown, undoQueuedMessageEdit } from "./queue/queued-edit.js";
+import { editingQueuedMessage } from "./queue/state.js";
 import { createSubagentIcon, subagentName } from "./messages/subagents.js";
 import { markVisibleThreadRead } from "./messages/user-content.js";
 import { setPendingNotificationOpen } from "./notifications.js";
@@ -181,6 +183,10 @@ export function shell() {
     onChange: () => { rememberDraft(); updateComposer(); },
     notice,
     onPreview: openImagePreview,
+    allowUnifiedStagedInputs: () => session?.capabilities?.unifiedStagedInputs === true,
+    allowStagedVideoPreview: () => session?.capabilities?.stagedVideoPreview === true,
+    allowFileInputs: () => session?.capabilities?.localFileInput === true,
+    prepareAccess: prepareRemoteTunnelAccess,
     allowDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true && activeBackend() === "codex",
     canReadDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true
   });
@@ -735,7 +741,32 @@ export function shell() {
     if (handleComposerImagePaste(event)) return;
     event.preventDefault();
     const text = (event.clipboardData?.getData("text/plain") || "").replace(/\r\n?/g, "\n");
-    $("#prompt").setRangeText(text, $("#prompt").selectionStart, $("#prompt").selectionEnd, "end");
+    const promptNode = $("#prompt");
+    // 连续快速粘贴超长文本时，若前序附件仍在读取中则提示等待，避免穿透折叠把巨型文本塞入编辑框。
+    if (text.length >= LONG_PASTE_TEXT_THRESHOLD && composerAttachmentsLoading()) {
+      notice("附件正在读取，请稍后再粘贴长文本", true);
+      return;
+    }
+    const start = promptNode.selectionStart, end = promptNode.selectionEnd;
+    const beforeValue = promptNode.value;
+    const pasteSelectionVersion = selectionVersion;
+    const pasteQueuedEdit = editingQueuedMessage;
+    const pasteEditingMessage = editingMessage;
+    if (shouldFoldPastedText(text)) {
+      // 用户要求超长粘贴文本自动折叠为文件附件；仅未触发折叠（如被条件跳过）且会话与编辑模式均未变化时回退插入，
+      // 期间若用户继续打字则按最新光标位置插入，避免过期选区覆写正文。
+      void foldPastedTextToAttachment(text).then(folded => {
+        if (folded || pasteSelectionVersion !== selectionVersion
+            || editingQueuedMessage !== pasteQueuedEdit || editingMessage !== pasteEditingMessage
+            || threadReadOnly() || promptNode.disabled) return;
+        const insertStart = promptNode.value === beforeValue ? start : promptNode.selectionStart;
+        const insertEnd = promptNode.value === beforeValue ? end : promptNode.selectionEnd;
+        promptNode.setRangeText(text, Math.min(insertStart, promptNode.value.length), Math.min(insertEnd, promptNode.value.length), "end");
+        handlePromptInput({ inputType: "insertFromPaste", _elvesCanonicalUpdated: true }, { preserveCanonical: true });
+      });
+      return;
+    }
+    promptNode.setRangeText(text, start, end, "end");
     handlePromptInput(event, { preserveCanonical: true });
   };
   $("#prompt").handleContextMenuPaste = async () => {
