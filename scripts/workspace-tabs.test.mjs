@@ -2092,7 +2092,7 @@ test("文件页图片仅静态完整展示且禁止滚动，点击复用现有�
   assert.doesNotMatch(filePreviewSrc, /enableImagePreviewZoom/);
   assert.match(sessionFilesSrc, /const isMediaContent = \["picture", "image", "media"\]\.includes\(value\?\.kind\);[\s\S]*if \(isMediaContent\) \{ body\.scrollTop = 0; body\.scrollLeft = 0; \}/);
   assert.match(sessionFilesSrc, /!\["picture", "image", "media"\]\.includes\(contentResponse\?\.kind\)/);
-  assert.match(sessionFilesSrc, /setVisible\(value\)\s*\{\s*if\s*\(!value\)\s*releasePreview\?\.closePreview\?\.\(\);\s*\}/);
+  assert.match(sessionFilesSrc, /setVisible\(value\)\s*\{\s*if\s*\(!value\)\s*\{[\s\S]*?releasePreview\?\.closePreview\?\.\(\);[\s\S]*?\}\s*\}/);
   assert.match(sessionToolsSrc, /const closeImagePreview = \(\) => \{ activeImagePreview\?\.close\?\.\(\); activeImagePreview = null; \};/);
   assert.match(sessionToolsSrc, /activeImagePreview = openImagePreview\?\.\(link, image\) \|\| null;/);
   assert.match(sessionToolsSrc, /setVisible\(value\)\s*\{[\s\S]*closeImagePreview\(\);[\s\S]*\}/);

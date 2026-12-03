@@ -1611,7 +1611,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .markdown a.message-file-reference:hover{color:var(--accent-text-hover);text-decoration:none}
 .markdown a.message-file-reference:hover>.message-file-label{text-decoration:underline}
 .markdown a.message-file-reference:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
-/* 正文文件菜单与会话列表共用二级弹层；宽度下限 240px 在 markdown.js 中维护，为 Explorer 文案预留空间。 */
+/* 正文文件、文件树与变更列表共用紧凑二级右键弹层；下限 112px 自适应，允许长项文字自然换行。 */
 .local-file-reference-popup .popup-option-label>span{white-space:normal}
 .attachment-placeholder{display:block;margin-top:8px;color:var(--muted);font-size:.85714rem}
 .image-load-retry{white-space:normal}
@@ -2641,7 +2641,7 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-tools-group-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .session-tools-group-chevron{flex-shrink:0;font-size:1.15rem;line-height:1;transform:rotate(90deg)}
 .session-tools-group-toggle[aria-expanded=false]>.session-tools-group-chevron{transform:none}
-.session-tools-file{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:48px;padding:6px 8px;border:0;border-radius:8px;text-align:left;line-height:1.5;font-size:.85714rem}
+.session-tools-file{display:flex;align-items:center;gap:8px;width:100%;min-width:0;min-height:48px;padding:6px 8px;border:0;border-radius:8px;text-align:left;line-height:1.5;font-size:.85714rem;-webkit-touch-callout:none;user-select:none}
 .session-tools-file-icon{flex-shrink:0;font-size:1.35rem;color:var(--muted)}
 .session-tools-file-copy{display:flex;flex:1;flex-direction:column;gap:1px;min-width:0}
 .session-tools-file-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}

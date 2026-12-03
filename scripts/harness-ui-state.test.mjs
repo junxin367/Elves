@@ -1480,12 +1480,16 @@ test("文件阅读链接保留原打开回调，正文纯文件名不新增点�
   assert.equal(plain.opened.length, 0);
 });
 
-test("本机正文文件菜单固定五项且浏览器打开位于第二，相对路径预览基于会话 cwd，旧会话不能借用当前身份", () => {
-  const opened = [], copied = [], native = [], browsers = [];
+test("本机正文文件菜单固定七项含独立窗口打开与复制相对路径，相对路径预览基于会话 cwd，旧会话不能借用当前身份", () => {
+  const opened = [], copied = [], native = [], browsers = [], previews = [];
   const context = nodeVm.createContext({ creating: false, pageLeaving: false, selectedId: "main",
     localFileReference,
-    session: { device: { id: "device" } }, thread: { id: "main", cwd: "E:\\repo\\packages\\client", instanceId: "codex:local" },
+    session: { transport: "desktop", device: { id: "device" } },
+    thread: { id: "main", cwd: "E:\\repo\\packages\\client", instanceId: "codex:local" },
     privateInputScope: value => value?.device.id,
+    desktopWindowBridge: method => method === "openPreview" ? { openPreview() {} } : null,
+    matchMedia: () => ({ matches: true }),
+    openWorkspacePreviewWindow: (payload, currentSession) => previews.push({ payload, transport: currentSession?.transport }),
     currentFileBrowserThreadId: () => context.selectedId, copyText: value => copied.push(value),
     openLocalFileInBrowser: path => browsers.push(path),
     fileOpenInMenu: (path, { getItem }) => ({ disabled: !getItem(), submenu: [],
@@ -1494,20 +1498,61 @@ test("本机正文文件菜单固定五项且浏览器打开位于第二，相�
   const actions = context.localFileReferenceActions({ openFile: (...value) => opened.push(value) });
   const options = actions.getMenuOptions("src/app.ts", 12);
   assert.deepEqual(Array.from(options, option => option.label), [
-    "打开文件", "浏览器打开", "在 File Explorer 打开", "打开方式", "复制路径"
+    "打开文件", "独立窗口打开", "浏览器打开", "在 File Explorer 打开", "打开方式", "复制路径", "复制相对路径"
   ]);
-  assert.equal(options[1].icon, "globe");
-  options[0].action(); options[1].action(); options[2].action(); options[4].action();
+  assert.equal(options[1].icon, "window");
+  assert.equal(options[2].icon, "globe");
+  assert.equal(options[5].separatorBefore, true);
+  assert.equal(options[6].separatorBefore, undefined);
+  options[0].action(); options[1].action(); options[2].action(); options[3].action(); options[5].action(); options[6].action();
   assert.deepEqual(browsers, ["src/app.ts"]);
   assert.deepEqual(opened, [["E:/repo/packages/client/src/app.ts", 12]]);
-  assert.deepEqual(native, [["src/app.ts", "fileManager"]]); assert.deepEqual(copied, ["src/app.ts"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(previews)), [{
+    payload: { kind: "file", path: "E:/repo/packages/client/src/app.ts", threadId: "main", line: 12 },
+    transport: "desktop"
+  }]);
+  assert.deepEqual(native, [["src/app.ts", "fileManager"]]);
+  assert.deepEqual(copied, ["E:\\repo\\packages\\client\\src\\app.ts", "src/app.ts"]);
+  // 绝对路径命中会话 cwd 时正确剥离出相对路径；工作区外绝对路径禁用“复制相对路径”。
+  const absInside = actions.getMenuOptions("E:/repo/packages/client/src/inside.ts", null);
+  absInside[5].action(); absInside[6].action();
+  assert.deepEqual(copied.slice(-2), ["E:/repo/packages/client/src/inside.ts", "src/inside.ts"]);
+  const absOutside = actions.getMenuOptions("C:/Users/demo/.codex/config.toml", null);
+  assert.equal(absOutside[5].disabled, false);
+  assert.equal(absOutside[6].disabled, true);
+  // 嵌套子仓库下混合斜杠 repositoryRoot（Windows 与 WSL UNC）均归一为统一反斜杠，不输出混合斜杠。
+  const winNested = context.resolveFileCopyPaths("src/main.rs", {
+    baseDirs: ["E:\\repo"], workspaceRelative: true, repository: "packages/app",
+    repositoryRoot: "\\\\?\\E:\\repo\\packages/app",
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(winNested)), {
+    fullPath: "E:\\repo\\packages\\app\\src\\main.rs",
+    relativePath: "packages/app/src/main.rs",
+  });
+  const wslNested = context.resolveFileCopyPaths("src/main.rs", {
+    baseDirs: ["\\\\wsl.localhost\\Ubuntu\\home\\u\\repo"], workspaceRelative: true, repository: "packages/app",
+    repositoryRoot: "\\\\?\\UNC\\wsl.localhost\\Ubuntu\\home\\u\\repo\\packages/app",
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(wslNested)), {
+    fullPath: "\\\\wsl.localhost\\Ubuntu\\home\\u\\repo\\packages\\app\\src\\main.rs",
+    relativePath: "packages/app/src/main.rs",
+  });
+  // 根目录工作区（盘符根目录 E:\ 与 Linux 根目录 /）也能正确提取绝对引用的相对路径。
+  assert.deepEqual(JSON.parse(JSON.stringify(context.resolveFileCopyPaths("E:\\src\\main.rs", { baseDirs: ["E:\\"] }))), {
+    fullPath: "E:\\src\\main.rs",
+    relativePath: "src/main.rs",
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(context.resolveFileCopyPaths("/etc/hosts", { baseDirs: ["/"] }))), {
+    fullPath: "/etc/hosts",
+    relativePath: "etc/hosts",
+  });
   actions.openFile("./README.md", null);
   assert.deepEqual(opened.at(-1), ["E:/repo/packages/client/README.md", null]);
   actions.openFile("E:\\repo\\packages\\client\\src\\absolute.ts", 4);
   assert.deepEqual(opened.at(-1), ["E:/repo/packages/client/src/absolute.ts", 4]);
   context.selectedId = "other";
-  options[0].action(); options[1].action(); options[2].action(); options[4].action();
-  assert.equal(opened.length, 3); assert.equal(native.length, 1); assert.equal(copied.length, 1);
+  options[0].action(); options[1].action(); options[2].action(); options[3].action(); options[5].action(); options[6].action();
+  assert.equal(opened.length, 3); assert.equal(previews.length, 1); assert.equal(native.length, 1); assert.equal(copied.length, 4);
   assert.equal(browsers.length, 1, "旧菜单不能用新会话身份打开浏览器");
 });
 
@@ -1525,15 +1570,16 @@ test("缓存正文先绑定文件菜单，详情和实例信息补齐后同一�
   context.thread = { id: "main", cwd: "E:/repo/packages/client" };
   context.thread = { ...context.thread, instanceId: "codex:local" };
   const options = actions.getMenuOptions("src/app.ts", 12);
-  assert.ok(options.every(option => !option.disabled), "无需重建正文或重新绑定即可恢复五项菜单");
-  options[0].action(); options[2].action(); options[4].action();
+  assert.ok(options.every(option => !option.disabled), "无需重建正文或重新绑定即可恢复菜单");
+  const byValue = value => options.find(option => option.value === value);
+  byValue("openFile").action(); byValue("revealFile").action(); byValue("copyPath").action(); byValue("copyRelativePath").action();
   assert.deepEqual(opened, [["E:/repo/packages/client/src/app.ts", 12]]);
   assert.deepEqual(native, [["main", "src/app.ts", "fileManager"]]);
-  assert.deepEqual(copied, ["src/app.ts"]);
+  assert.deepEqual(copied, ["E:/repo/packages/client/src/app.ts", "src/app.ts"]);
   context.thread = { ...context.thread, cwd: "E:/other" };
-  options[0].action(); options[2].action(); options[4].action();
-  assert.equal(opened.length, 1); assert.equal(native.length, 1); assert.equal(copied.length, 1);
-  actions.getMenuOptions("src/app.ts", 12)[0].action();
+  byValue("openFile").action(); byValue("revealFile").action(); byValue("copyPath").action(); byValue("copyRelativePath").action();
+  assert.equal(opened.length, 1); assert.equal(native.length, 1); assert.equal(copied.length, 2);
+  actions.getMenuOptions("src/app.ts", 12).find(o => o.value === "openFile").action();
   assert.deepEqual(opened.at(-1), ["E:/other/src/app.ts", 12]);
   context.session = { device: { id: "device", createdAtMs: 2 } };
   assert.ok(actions.getMenuOptions("src/app.ts", 12).every(option => option.disabled));
@@ -1555,10 +1601,11 @@ test("侧边缓存文件菜单补齐父会话后使用原所属身份，切回�
   context.thread = { id: "side", cwd: "E:/repo", instanceId: "codex:local" };
   const options = actions.getMenuOptions("./README.md", null);
   assert.ok(options.every(option => !option.disabled));
-  options[2].action();
+  const reveal = options.find(option => option.value === "revealFile");
+  reveal.action();
   assert.deepEqual(native, [["main", "./README.md", "fileManager"]]);
   context.selectedId = "main"; context.thread = { ...context.thread, id: "main" };
-  options[2].action();
+  reveal.action();
   assert.equal(native.length, 1);
   assert.ok(actions.getMenuOptions("./README.md", null).every(option => option.disabled));
 });
@@ -5274,10 +5321,14 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     section(platform, "export function isAndroidContainer(", "export function performAndroidHapticFeedback("),
     section(previewSource, "export function normalizeWorkspacePreview(", "function publishAppearance("),
     section(previewSource, "export function openWorkspacePreviewWindow(", "function applyAppearance("),
+    sourceSection("function stripExtendedPathPrefix(", "function localFileReferenceActions("),
     sourceSection("function openWorkspaceFileContextMenu(", "function renameSidebarThread("),
     sourceSection("function applyWorkspaceWindowMode(", "function installSessionWindowTitleSync("),
   ].join("\n");
-  const item = { id: "thread-a" }, file = { kind: "change", path: "src/main.rs", repository: "nested", section: "staged" };
+  const item = { id: "thread-a", cwd: "E:/repo" }, file = {
+    kind: "change", path: "src/main.rs", repository: "nested", section: "staged",
+    root: "E:/repo", repositoryRoot: "E:/repo/nested"
+  };
   for (const fixture of [
     { label: "本机", local: true, bridge: true },
     { label: "远程 PC" },
@@ -5287,7 +5338,7 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     { label: "远程即使有桥也不可打开", bridge: true },
     { label: "没有原生桥的本机入口", local: true },
   ]) {
-    const opened = [], previews = [], popups = [], notices = [];
+    const opened = [], previews = [], popups = [], notices = [], copied = [], browsers = [], openedItems = [], nativeOpens = [];
     const owner = { threadId: item.id, deviceId: "device-a", cacheScope: "device-a" };
     const trigger = { isConnected: true, setAttribute() {}, getAttribute() { return null; } };
     const context = rawVm.createContext({
@@ -5299,9 +5350,17 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
       __TAURI__: fixture.bridge ? { core: { invoke() {} } } : null,
       ElvesAndroid: fixture.android ? { postMessage() {} } : null,
       session: { transport: fixture.local ? "desktop" : "remote", device: { id: owner.deviceId } },
+      thread: item,
+      sidebar: { recent: [item], pinnedThreads: [], projects: [] },
       validRelatedThreadId: id => id === item.id, privateInputScope: value => value?.device.id,
       matchMedia: () => ({ matches: (fixture.width || 1440) >= 761 }),
       publishAppearance() {}, notice: message => notices.push(message), openPopup() {},
+      copyText: value => copied.push(value),
+      openLocalFileInBrowser: (...args) => browsers.push(args),
+      applicationIcon: name => name,
+      fileOpenInMenu: fixture.local && fixture.bridge ? (path, { getItem }) => ({
+        disabled: !getItem(), submenu: [], openTarget: target => { if (getItem()) nativeOpens.push([path, target.target]); }
+      }) : () => null,
     });
     rawVm.runInContext(windowActions, context);
     context.applyWorkspaceWindowMode();
@@ -5313,25 +5372,51 @@ test("独立窗口只限可信本机，远程旧链接、文件右键和旧菜�
     context.openIndependentThreadWindow(item);
     let stopped = 0;
     context.openWorkspaceFileContextMenu({ currentTarget: trigger,
-      preventDefault: () => ++stopped, stopPropagation: () => ++stopped }, file, owner);
-    assert.equal(stopped, supported ? 2 : 0, fixture.label);
+      preventDefault: () => ++stopped, stopPropagation: () => ++stopped },
+      { ...file, open: () => openedItems.push("opened") }, owner);
+    // 全端文件/变更右键均弹出同款菜单并阻止默认系统菜单。
+    assert.equal(stopped, 2, fixture.label);
+    assert.equal(trigger.popupClassName, "workspace-file-context-popup local-file-reference-popup thread-row-popup", fixture.label);
+    assert.equal(trigger.popupWidth, 112, fixture.label);
+    assert.equal(trigger.popupAutoWidth, true, fixture.label);
+    assert.match(trigger.popupLabel, /nested\/src\/main\.rs 文件操作/, fixture.label);
+    const labels = Array.from(trigger.menuOptions, option => option.label);
+    const byValue = value => trigger.menuOptions.find(option => option.value === value);
     if (supported) {
       assert.deepEqual(opened, [item.id]);
-      assert.equal(trigger.popupClassName, "workspace-file-context-popup thread-row-popup");
-      assert.equal(trigger.popupWidth, 112);
-      assert.equal(trigger.popupAutoWidth, true);
-      assert.match(trigger.popupLabel, /src\/main\.rs 文件操作/);
-      trigger.menuOptions[0].action();
-      assert.deepEqual(JSON.parse(JSON.stringify(previews)), [{ ...file, threadId: item.id }]);
+      assert.deepEqual(labels, [
+        "打开文件", "独立窗口打开", "浏览器打开", "在 File Explorer 打开", "打开方式", "复制路径", "复制相对路径"
+      ], fixture.label);
+      byValue("openFile").action();
+      byValue("openPreviewWindow").action();
+      byValue("openBrowser").action();
+      byValue("revealFile").action();
+      byValue("copyPath").action();
+      byValue("copyRelativePath").action();
+      assert.deepEqual(openedItems, ["opened"], fixture.label);
+      assert.deepEqual(JSON.parse(JSON.stringify(previews)), [{
+        kind: "change", path: "src/main.rs", repository: "nested", section: "staged", threadId: item.id
+      }]);
+      assert.deepEqual(browsers, [["E:/repo/nested/src/main.rs", item.id, null]], fixture.label);
+      assert.deepEqual(nativeOpens, [["E:/repo/nested/src/main.rs", "fileManager"]], fixture.label);
+      assert.deepEqual(copied, ["E:/repo/nested/src/main.rs", "nested/src/main.rs"], fixture.label);
       context.session.transport = "remote";
-      trigger.menuOptions[0].action();
+      byValue("openPreviewWindow").action();
       assert.equal(previews.length, 1, "旧回调不能用变化后的授权打开独立窗口");
     } else {
-      assert.equal(trigger.menuOptions, undefined, fixture.label);
+      assert.deepEqual(labels, ["打开文件", "浏览器打开", "复制路径", "复制相对路径"], fixture.label);
+      assert.equal(byValue("openPreviewWindow"), undefined, "远程及手机端不显示独立窗口打开");
+      byValue("openFile").action();
+      byValue("openBrowser").action();
+      byValue("copyPath").action();
+      byValue("copyRelativePath").action();
+      assert.deepEqual(openedItems, ["opened"], fixture.label);
+      assert.deepEqual(browsers, [["E:/repo/nested/src/main.rs", item.id, null]], fixture.label);
+      assert.deepEqual(copied, ["E:/repo/nested/src/main.rs", "nested/src/main.rs"], fixture.label);
       assert.deepEqual(opened, [], fixture.label);
     }
     const previewCount = previews.length;
-    context.openWorkspacePreviewWindow({ ...file, threadId: item.id }, context.session);
+    context.openWorkspacePreviewWindow({ kind: "change", path: "src/main.rs", repository: "nested", section: "staged", threadId: item.id }, context.session);
     assert.equal(previews.length, previewCount, fixture.label);
     assert.deepEqual(popups, [], fixture.label);
     assert.deepEqual(notices, [], fixture.label);
@@ -6870,11 +6955,12 @@ test("远程 PC、手机、PWA 和 Android 移除宿主机应用入口，伪造�
       ["rename", "pin", "copy", "deleteThread"], fixture.label);
     const files = context.localFileReferenceActions({ openFile: (...args) => opened.push(args) })
       .getMenuOptions("src/app.ts", 12);
-    assert.deepEqual(Array.from(files, option => option.value), ["openFile", "openBrowser", "copyPath"], fixture.label);
+    assert.deepEqual(Array.from(files, option => option.value),
+      ["openFile", "openBrowser", "copyPath", "copyRelativePath"], fixture.label);
     files.forEach(option => option.action());
     assert.deepEqual(opened, [["E:/repo/src/app.ts", 12]], fixture.label);
     assert.deepEqual(browsers, ["src/app.ts"], fixture.label);
-    assert.deepEqual(copied, ["src/app.ts"], fixture.label);
+    assert.deepEqual(copied, ["E:/repo/src/app.ts", "src/app.ts"], fixture.label);
     assert.equal(requests.length, 0, fixture.label);
   }
 });
@@ -8536,12 +8622,13 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
   assert.equal(backendPopup.minWidth, "200px");
   assert.equal(backendPopup.maxWidth, "1264px");
   // 右键指针锚定在整行/大图触发器（如 680px 宽文件行）上时，不得继承整行 box.width 把菜单无意义拉宽
-  const runContextPopup = ({ triggerConfig = {}, position = { x: 260, y: 120 }, scrollerRect = null, hiddenAncestor = false } = {}) => {
+  const runContextPopup = ({ triggerConfig = {}, position = { x: 260, y: 120 }, scrollerRect = null, hiddenAncestor = false, inertAncestor = false } = {}) => {
     let closed = 0;
     const node = { style: {}, dataset: {}, getBoundingClientRect: () => ({ width: 172, height: 42 }) };
     const trigger = {
       isConnected: true, hidden: false, disabled: false,
       closest: selector => selector === "[hidden]" ? (hiddenAncestor ? {} : null)
+        : selector === "[inert]" ? (inertAncestor ? {} : null)
         : scrollerRect ? { getBoundingClientRect: () => scrollerRect } : null,
       getBoundingClientRect: () => ({ top: 100, bottom: 130, left: 40, right: 720, width: 680, height: 30 }),
       ...triggerConfig,
@@ -8566,6 +8653,8 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
   assert.equal(scrolledOut.closed, 1, "文件行滚出 .session-tools-file-list 可视区时自动关闭右键菜单");
   const hiddenView = runContextPopup({ hiddenAncestor: true });
   assert.equal(hiddenView.closed, 1, "所属标签视图隐藏时自动关闭右键菜单");
+  const inertView = runContextPopup({ inertAncestor: true });
+  assert.equal(inertView.closed, 1, "所属列表容器进入 inert 惰性态时自动关闭右键菜单");
 
   // role="treeitem" 打开与关闭上下文菜单不得污染其 aria-expanded / aria-controls / aria-label
   {
@@ -9393,6 +9482,93 @@ test("WSL 映射文件名只在界面还原，展开目录与打开文件仍保�
   const change = { repository: "tools", path: rawPath, section: "unstaged" };
   assert.equal(changes.displayedPath(change), `tools/${readableDirectory}/报告\\第一版?.md`);
   assert.equal(JSON.parse(changes.detailKey(change))[2], rawPath, "变更详情的身份不能使用显示路径");
+});
+
+test("文件树触屏长按 500ms 弹出右键菜单并抑制合成 click 与迟发 contextmenu，滑动取消不误吞正常点击", () => {
+  const node = (tag, className = "", text = "") => ({
+    tag, className, textContent: text, children: [], dataset: {}, attributes: new Map(), events: new Map(),
+    isConnected: true, style: { setProperty() {} }, classList: { toggle() {} },
+    append(...children) { this.children.push(...children); },
+    setAttribute(name, value) { this.attributes.set(name, value); },
+    addEventListener(name, callback) { this.events.set(name, callback); },
+  });
+  const list = node("div"), opened = [], timers = [], scrollSignals = [];
+  let now = 10000;
+  const context = vm.createContext({
+    nativeConnectionVersion: 1,
+    node, list, expanded: new Set(), renderedFile: "",
+    listResponse: { root: "E:/repo" }, lastKnownRoot: "E:/repo",
+    Date: { now: () => now },
+    AbortController,
+    window: { addEventListener(name, _cb, options) { if (name === "scroll" && options?.signal) scrollSignals.push(options.signal); } },
+    setTimeout: (cb, delay) => { const timer = { cb, delay, cleared: false }; timers.push(timer); return timer; },
+    clearTimeout: timer => { if (timer) timer.cleared = true; },
+    control: (_label, action, className) => Object.assign(node("button", className), { click: action }),
+    fileTwisty: () => node("span"), fileIcon: () => node("span"), fileIconKind: () => "text",
+    createWorkspaceRepository: () => null, bytesLabel: size => `${size} B`,
+    toggleDirectory: path => opened.push(["directory", path]),
+    openFile: path => opened.push(["file", path]),
+    getContext: () => ({ threadId: "mobile-thread" }),
+    onFileContextMenu: (event, preview, owner) => opened.push(["menu", preview.path, preview.root, owner.threadId]),
+    embedded: null,
+  });
+  vm.runInContext(sessionFiles.slice(sessionFiles.indexOf("export function displayWorkspacePath("),
+    sessionFiles.indexOf("export function workspaceBranchLabel(")).replace(/^export /gm, "")
+    + "\n" + sessionFiles.slice(sessionFiles.indexOf("const parentPath ="), sessionFiles.indexOf("const revisionValid ="))
+    + "\n" + sessionFiles.slice(sessionFiles.indexOf("  function renderTreeRow("), sessionFiles.indexOf("  function toggleDirectory(")), context);
+
+  context.renderTreeRow({ name: "app.ts", path: "src/app.ts", kind: "file", size: 64 }, 1, false);
+  const button = list.children[0];
+  // 1) 长按 500ms 触发同款菜单，松手后的合成 click 与迟发 contextmenu 均被抑制。
+  button.events.get("pointerdown")({ isPrimary: true, button: 0, pointerType: "touch", pointerId: 1, clientX: 40, clientY: 60 });
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 500);
+  now += 500;
+  timers[0].cb();
+  assert.deepEqual(opened, [["menu", "src/app.ts", "E:/repo", "mobile-thread"]]);
+  let upPrevented = 0;
+  button.events.get("pointerup")({ pointerId: 1, preventDefault() { upPrevented++; } });
+  assert.equal(upPrevented, 1);
+  let ctxPrevented = 0;
+  now += 50;
+  button.events.get("contextmenu")({ preventDefault() { ctxPrevented++; }, stopPropagation() {} });
+  assert.equal(ctxPrevented, 1, "长按松手后迟发的 contextmenu 不得重复弹出");
+  assert.equal(opened.length, 1);
+  let clickPrevented = 0;
+  button.click({ preventDefault() { clickPrevented++; } });
+  assert.equal(clickPrevented, 1, "长按触发菜单后的合成 click 必须被抑制");
+  assert.equal(opened.length, 1);
+
+  // 2) 移动超过 10px 取消长按，不弹菜单，且不误吞随后的正常点击。
+  now += 2000;
+  button.events.get("pointerdown")({ isPrimary: true, button: 0, pointerType: "touch", pointerId: 2, clientX: 40, clientY: 60 });
+  button.events.get("pointermove")({ pointerId: 2, clientX: 40, clientY: 80 });
+  assert.equal(timers.at(-1).cleared, true);
+  assert.equal(scrollSignals.at(-1).aborted, true);
+  button.click({});
+  assert.deepEqual(opened.at(-1), ["file", "src/app.ts"]);
+
+  // 3) 长按 500ms 期间按钮所在列表进入 inert 惰性态或被移出 DOM，定时器触发时必须中止 scroll 监听且不弹菜单。
+  now += 2000;
+  button.closest = selector => selector.includes("[inert]") ? {} : null;
+  button.events.get("pointerdown")({ isPrimary: true, button: 0, pointerType: "touch", pointerId: 3, clientX: 40, clientY: 60 });
+  const inertSignal = scrollSignals.at(-1);
+  assert.equal(inertSignal.aborted, false);
+  now += 500;
+  timers.at(-1).cb();
+  assert.equal(inertSignal.aborted, true, "inert 容器内按钮长按到期必须中止 scroll 监听");
+  assert.equal(opened.length, 2, "inert 容器内按钮不得弹出菜单");
+
+  now += 2000;
+  button.closest = () => null;
+  button.events.get("pointerdown")({ isPrimary: true, button: 0, pointerType: "touch", pointerId: 4, clientX: 40, clientY: 60 });
+  const pendingSignal = scrollSignals.at(-1);
+  assert.equal(pendingSignal.aborted, false);
+  button.isConnected = false;
+  now += 500;
+  timers.at(-1).cb();
+  assert.equal(pendingSignal.aborted, true, "按钮移出 DOM 后必须中止 window scroll 捕获监听");
+  assert.equal(opened.length, 2, "已离树按钮不得弹出菜单");
 });
 
 test("文件树右侧显示各仓库的分支和图标，缺失分支时不使用仓库名兜底", () => {
@@ -30750,7 +30926,7 @@ test("文件图片内容区仅静态完整展示且不可滚动，点击后调�
   assert.doesNotMatch(filePreviewSrc, /enableImagePreviewZoom/, "file-preview.js 不再启用页内缩放");
   assert.match(sessionFilesSrc, /mountPicture\(value,\s*body,\s*invalidatePreview,\s*openImagePreview\)/);
   assert.match(sessionFilesSrc, /mountPicture\(\{\s*\.\.\.value,\s*resource:\s*source\s*\},\s*body,\s*invalidatePreview,\s*openImagePreview\)/);
-  assert.match(sessionFilesSrc, /setVisible\(value\)\s*\{\s*if\s*\(!value\)\s*releasePreview\?\.closePreview\?\.\(\);\s*\}/);
+  assert.match(sessionFilesSrc, /setVisible\(value\)\s*\{\s*if\s*\(!value\)\s*\{[\s\S]*?releasePreview\?\.closePreview\?\.\(\);[\s\S]*?\}\s*\}/);
   assert.match(mediaStateSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(source\)/);
   assert.match(mediaStateSrc, /preview\.src\s*=\s*desktopSource\s*\|\|\s*workspaceSource\s*\?\s*source/);
   assert.match(workspacePreviewSrc, /workspaceSource\s*=\s*\/\^\\\/api\\\/workspace\\\/media\\\/\[a-f0-9\]\{64\}\$\/u\.test\(raw\)/);

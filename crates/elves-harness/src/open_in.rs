@@ -125,7 +125,7 @@ fn requested_file(payload: &Value) -> Result<Option<&str>, ApiError> {
 }
 
 fn default_app_requires_file() -> ApiError {
-    ApiError::new(400, "Default app 仅支持打开会话正文引用的文件")
+    ApiError::new(400, "Default app 仅支持打开已指定路径的工作区文件")
 }
 
 fn file_reference_path(cwd: &Path, requested: &str) -> String {
@@ -282,7 +282,8 @@ pub(super) async fn targets_value(
     let identity = identity(&payload, false)?;
     let (root, metadata) = super::workspace_file_context(state, &identity, &authorization).await?;
     let file = resolve_file(&root, &metadata, &payload, &authorization).await?;
-    let include_default_app = cfg!(windows) && identity["threadId"].is_string() && file.is_some();
+    // 用户要求文件/变更列表与会话正文共用同款右键菜单，新建页按 projectId 指定文件时同样经 resolve_file 校验边界后提供 Default app。
+    let include_default_app = cfg!(windows) && file.is_some();
     let (wsl_session, occupancy) = match wsl_session(state, &identity, &metadata).await? {
         Some((session, occupancy)) => (Some(session), Some(occupancy)),
         None => (None, None),
@@ -379,7 +380,7 @@ fn validate_open(payload: &Value) -> Result<Value, ApiError> {
     let identity = identity(payload, true)?;
     match payload["target"].as_str() {
         Some(DEFAULT_FILE_APP) => {
-            if !identity["threadId"].is_string() || requested_file(payload)?.is_none() {
+            if requested_file(payload)?.is_none() {
                 return Err(default_app_requires_file());
             }
         }
@@ -585,10 +586,17 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(
+            validate_open(
+                &json!({"projectId":"fixture","path":"./README.md","target":DEFAULT_FILE_APP})
+            )
+            .is_ok()
+        );
         for payload in [
             json!({"threadId":"main","target":DEFAULT_FILE_APP}),
             json!({"threadId":"main","path":"","target":DEFAULT_FILE_APP}),
-            json!({"projectId":"fixture","path":"./README.md","target":DEFAULT_FILE_APP}),
+            json!({"projectId":"fixture","target":DEFAULT_FILE_APP}),
+            json!({"projectId":"fixture","path":"","target":DEFAULT_FILE_APP}),
         ] {
             assert!(validate_open(&payload).is_err(), "{payload}");
         }

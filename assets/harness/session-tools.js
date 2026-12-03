@@ -961,7 +961,11 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   let liveTimer = null, liveRunning = false, livePending = false, liveFresh = false, liveManual = false, liveVersion = 0;
   let liveInterval = 5000, watchId = "", deferredList = null, deferredDetail = null;
   const projects = new Map(), cacheReads = new Set(), cacheMutations = new Map();
-  const controllers = new Set(), inertState = new Map();
+  const controllers = new Set(), inertState = new Map(), activePressCleanups = new Set();
+  const clearActiveLongPresses = () => {
+    for (const cleanup of [...activePressCleanups]) cleanup();
+    activePressCleanups.clear();
+  };
   const navigationOwner = Math.random().toString(36).slice(2);
   const historyKey = "codexElvesTools";
   const pageTitles = { changes: "变更" };
@@ -1507,7 +1511,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     const value = currentContext(), identity = targetIdentity(value);
     const key = JSON.stringify([value.deviceId, value.cacheScope, identity]);
     if (key === contextKey) return;
-    stopLive(); closeImagePreview(); watchId = ""; liveInterval = 5000;
+    stopLive(); closeImagePreview(); clearActiveLongPresses(); watchId = ""; liveInterval = 5000;
     saveCurrentView(true);
     if (detailVisible) hideDetail({ focus: false });
     ++changesEpoch; ++detailEpoch; changesController?.abort(); detailController?.abort();
@@ -1774,21 +1778,98 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
           let button = previousButtons.get(fileKey);
           // 单个文件变动触发 revision 更新时，按 fileKey 原位复用未变动文件按钮，消除其他文件上的 hover 高亮闪烁。
           if (!button) {
-            button = control("", `${label}：${displayedPath(file)}`, () => {
+            const openChangeItem = () => {
               const currentFile = button._changeFile || file;
+              if (!ownsProject(p)) return;
               if (embedded?.onOpenChange) embedded.onOpenChange(currentFile, p.list);
               else void loadDetail(currentFile);
+            };
+            button = control("", `${label}：${displayedPath(file)}`, event => {
+              const suppressedUntil = Number(button.dataset?.workspaceFileClickSuppressedUntil) || 0;
+              if (suppressedUntil > Date.now()) {
+                delete button.dataset.workspaceFileClickSuppressedUntil;
+                event?.preventDefault?.();
+                return;
+              }
+              openChangeItem();
             }, "session-tools-file");
-            // 差异窗口须保留仓库及暂存分区，不能把多仓库同名文件或已删除文件替换成工作区文件预览。
+            // 用户要求“变更”右键/手机长按使用会话同款右键菜单，独立预览仍保留仓库及暂存分区，不把多仓库同名文件替换成工作区文件预览。
             if (typeof onFileContextMenu === "function") {
+              let press = null;
+              let lastLongPressOpenedAt = 0;
+              const cancelPress = (suppressClick = false) => {
+                if (!press) return;
+                clearTimeout(press.timer);
+                press.controller?.abort();
+                if (typeof activePressCleanups !== "undefined") activePressCleanups.delete(press.cleanup);
+                if ((suppressClick || press.opened) && button.dataset) {
+                  button.dataset.workspaceFileClickSuppressedUntil = String(Date.now() + 1200);
+                }
+                press = null;
+              };
               const openChangeMenu = event => {
                 const currentFile = button._changeFile || file;
-                if (ownsProject(p)) onFileContextMenu(event, { kind: "change", path: currentFile.path,
-                  section: currentFile.section, repository: currentFile.repository || "" }, { ...getContext() });
+                if (!ownsProject(p)) return;
+                const repo = currentFile.repository || "";
+                const repoInfo = (p.list?.repositories || []).find(item => (item.path || "") === repo);
+                onFileContextMenu(event, {
+                  kind: "change",
+                  path: currentFile.path,
+                  section: currentFile.section,
+                  repository: repo,
+                  root: p.list?.root || "",
+                  repositoryRoot: repoInfo?.root || "",
+                  open: openChangeItem
+                }, { ...getContext() });
               };
-              button.addEventListener("contextmenu", openChangeMenu);
+              button.addEventListener("pointerdown", event => {
+                if (event.isPrimary === false || event.button !== 0 || !["touch", "pen"].includes(event.pointerType)) return;
+                cancelPress(false);
+                if (button.dataset) delete button.dataset.workspaceFileClickSuppressedUntil;
+                const controller = typeof AbortController === "function" ? new AbortController() : null;
+                const cleanup = () => cancelPress(false);
+                const current = press = {
+                  pointerId: event.pointerId, x: event.clientX, y: event.clientY, opened: false, controller, cleanup,
+                  timer: setTimeout(() => {
+                    if (press !== current) return;
+                    if (!button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]")) { cancelPress(false); return; }
+                    current.opened = true;
+                    lastLongPressOpenedAt = Date.now();
+                    if (button.dataset) button.dataset.workspaceFileClickSuppressedUntil = String(lastLongPressOpenedAt + 1200);
+                    openChangeMenu({
+                      currentTarget: button, clientX: current.x, clientY: current.y,
+                      preventDefault() {}, stopPropagation() {}
+                    });
+                  }, 500)
+                };
+                if (typeof activePressCleanups !== "undefined") activePressCleanups.add(cleanup);
+                if (controller && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+                  window.addEventListener("scroll", () => {
+                    if (!current.opened || !button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]")) cancelPress(false);
+                  }, { capture: true, signal: controller.signal });
+                }
+              });
+              button.addEventListener("pointermove", event => {
+                if (press && event.pointerId === press.pointerId
+                    && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancelPress(false);
+              });
+              button.addEventListener("pointerup", event => {
+                if (!press || event.pointerId !== press.pointerId) return;
+                if (press.opened) { event.preventDefault(); event.stopImmediatePropagation?.(); }
+                cancelPress(press.opened);
+              });
+              button.addEventListener("pointercancel", () => cancelPress(false));
+              button.addEventListener("contextmenu", event => {
+                const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;
+                cancelPress(alreadyOpened);
+                if (alreadyOpened) { event.preventDefault(); event.stopPropagation(); return; }
+                openChangeMenu(event);
+              });
               button.addEventListener("keydown", event => {
-                if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") openChangeMenu(event);
+                if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") {
+                  cancelPress(false);
+                  openChangeMenu(event);
+                }
               });
             }
           }
@@ -2156,6 +2237,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     saveCurrentView(true);
     opened = false;
     stopLive();
+    clearActiveLongPresses();
     if (detailVisible) hideDetail({ focus: false });
     ++changesEpoch; changesBusy = false;
     changesController?.abort(); detailController?.abort();
@@ -2167,6 +2249,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   }
   function showDetail({ recordHistory = true } = {}) {
     const wasVisible = detailVisible;
+    clearActiveLongPresses();
     clearTimeout(detailExitTimer); detailExitTimer = null;
     detailVisible = true;
     detailPanel.hidden = false; detailPanel.inert = false; panel.inert = true;
@@ -2285,7 +2368,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
       if (visible === value) return;
       visible = value;
       if (value) scheduleLive(0, true);
-      else { stopLive(); closeImagePreview(); }
+      else { stopLive(); closeImagePreview(); clearActiveLongPresses(); }
     },
     setConnection(value) {
       if (online === value) return;
@@ -2337,6 +2420,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
       projectFiles?.dispose();
       saveCurrentView(true);
       disposed = true; opened = false; detailVisible = false; ++changesEpoch; ++detailEpoch;
+      clearActiveLongPresses();
       changesController?.abort(); detailController?.abort();
       for (const controller of controllers) controller.abort();
       clearTimeout(pageExitTimer); clearTimeout(detailExitTimer); restoreInert();

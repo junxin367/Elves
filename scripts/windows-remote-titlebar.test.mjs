@@ -7,13 +7,21 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 const base = new URL("../apps/elves/", import.meta.url);
 const bridge = await readFile(new URL("web/theme-bridge.js", base), "utf8");
 
-test("独立窗口复用主 WebView2 环境且不重复清理共享 profile", async () => {
+test("独立窗口复用主 WebView2 环境且不重复清理共享 profile，且主窗口等原生缓存防 SW 初始化完成后再加载工作区", async () => {
   const desktop = await readFile(new URL("src-tauri/src/desktop.rs", base), "utf8");
   const nativeCache = await readFile(new URL("src-tauri/src/native_cache.rs", base), "utf8");
   assert.match(desktop, /content_builder = content_builder\.with_environment\(environment\)/);
-  assert.match(desktop, /native_cache::install\(&content, cache, initial_url, clear_service_workers\)/);
+  assert.match(
+    desktop,
+    /native_cache::install\(\s*&content,\s*cache,\s*initial_url,\s*clear_service_workers,\s*cache_ready,?\s*\)/
+  );
+  assert.match(desktop, /let mut ready = state\.cache_ready\.clone\(\);[\s\S]*?wait_for\(\|done\| \*done\)[\s\S]*?Err\(_\)\s*=>\s*\{[\s\S]*?return Err\(/);
   assert.match(nativeCache, /if !clear_service_workers \{/);
   assert.match(nativeCache, /ClearBrowsingData\(/);
+  // 防 SW 脚本必须先于 window.top 判断执行，覆盖顶层与全部子 frame。
+  assert.match(nativeCache, /delete Navigator\.prototype\.serviceWorker;[\s\S]*?if \(window\.top !== window\) return;/);
+  // 延迟的启动页导航不得覆盖已离开 about:blank 的页面。
+  assert.match(nativeCache, /current\.as_str\(\) == "about:blank"/);
 });
 
 test("独立窗口及原生顶栏只在主界面线程创建，异步命令不直接创建 Win32 子窗口", async () => {

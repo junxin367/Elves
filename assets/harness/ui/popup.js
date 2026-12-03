@@ -40,7 +40,8 @@ export function openPopup(trigger, {
   query = "", edge = null, focus = true, focusSearch = true, position = null, host = null,
   managesAria = null, preserveSelection = null, restoreFocus = null
 } = {}) {
-  if (trigger.disabled || !trigger.isConnected) return;
+  if (trigger.disabled || !trigger.isConnected || trigger.hidden
+      || trigger.closest?.("[hidden]") || trigger.closest?.("[inert]")) return;
   closePopup(); closeAppMenus();
   const node = createMenuSurface(`ui-popup${trigger.popupClassName ? ` ${trigger.popupClassName}` : ""}`);
   node.id = "active-popup";
@@ -316,7 +317,8 @@ export function renderPopup({ skipUnchanged = false } = {}) {
 export function fitPopup() {
   if (!activePopup) return;
   const { node, trigger, position } = activePopup;
-  if (!trigger.isConnected || trigger.hidden || trigger.disabled || trigger.closest?.("[hidden]")) { closePopup(); return; }
+  if (!trigger.isConnected || trigger.hidden || trigger.disabled
+      || trigger.closest?.("[hidden]") || trigger.closest?.("[inert]")) { closePopup(); return; }
   const viewport = window.visualViewport;
   const top = viewport?.offsetTop || 0, left = viewport?.offsetLeft || 0;
   const width = viewport?.width || window.innerWidth, height = viewport?.height || window.innerHeight;

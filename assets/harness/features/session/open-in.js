@@ -169,7 +169,8 @@ async function performWorkspaceOpenIn(context, chosen, owns, { rememberPreferenc
     // 顶部 Open in、会话与项目右键菜单共用持久回执；结果未知时仅核对同一请求，不能重复启动应用。
     // 文件与项目操作各自按身份隔离回执；会话目录操作保留既有存储键，结果未知时不能互相覆盖。
     operationKey = context.projectId
-      ? `codex-elves-open-in-request-v1:${JSON.stringify([context.scope, "project", context.projectId, chosen.target])}`
+      ? `codex-elves-open-in-request-v1:${JSON.stringify([context.scope, "project", context.projectId, chosen.target,
+        ...(context.path ? [context.path] : [])])}`
       : `codex-elves-open-in-request-v1:${JSON.stringify([context.scope, context.threadId, chosen.target,
         ...(context.path ? [context.path] : [])])}`;
     let requestId;
@@ -434,11 +435,13 @@ export function threadOpenInMenu(item, { isAvailable = () => true } = {}) {
   return createWorkspaceOpenInMenu(context, current);
 }
 
-export function fileOpenInMenu(path, { getItem } = {}) {
+export function fileOpenInMenu(path, { getItem, getProject } = {}) {
   if (!workspaceOpenInAvailable()) return null;
-  // 文件路径只附着于原会话身份；实际相对目录、Windows/WSL 映射及文件权限均由独立服务验证。
+  // 文件路径只附着于原会话或新建项目身份；实际相对目录、Windows/WSL 映射及文件权限均由独立服务验证。
   const current = () => {
-    const context = sidebarOpenInContext(getItem?.());
+    const item = getItem?.();
+    const context = item ? sidebarOpenInContext(item)
+      : (typeof getProject === "function" ? projectOpenInContext(getProject()) : null);
     return context && typeof path === "string" && path.trim()
       ? { ...context, path, key: JSON.stringify([context.key, path]) } : null;
   };
@@ -475,8 +478,9 @@ function createWorkspaceOpenInMenu(context, current) {
   const owns = expected => !!expected && current()?.key === expected.key;
   const read = async signal => {
     if (!owns(context)) throw new Error("会话已变化，请重新打开菜单。");
+    const identityPayload = context.projectId ? { projectId: context.projectId } : { threadId: context.threadId };
     const value = await api("/api/workspace/open-in-targets",
-      { threadId: context.threadId, ...(context.path ? { path: context.path } : {}) }, undefined, signal);
+      { ...identityPayload, ...(context.path ? { path: context.path } : {}) }, undefined, signal);
     if (!owns(context)) throw new Error("会话已变化，请重新打开菜单。");
     return normalizeTargets(value, context);
   };

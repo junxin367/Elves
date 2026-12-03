@@ -1,8 +1,26 @@
 import { isAndroidContainer } from "./platform.js";
 
 const shellVersion = 1;
-const nativeResourceCache = globalThis.__CODEX_ELVES_NATIVE_RESOURCES__?.version === 1;
+const nativeResourceCache = globalThis.__CODEX_ELVES_NATIVE_RESOURCES__?.version === 1
+  || globalThis.window?.__CODEX_ELVES_NATIVE_RESOURCES__?.version === 1;
+// Elves 桌面客户端由原生 ResourceCache 接管网页资源，绝不允许注册远程 PWA Service Worker（否则会拦截 /file-preview.html 独立预览页）；
+// 子 frame 同样禁止注册，防止局部嵌入页污染同源根作用域。
+const desktopNativeClient = nativeResourceCache
+  || typeof globalThis.__TAURI__?.core?.invoke === "function"
+  || typeof globalThis.window?.__TAURI__?.core?.invoke === "function"
+  || !!globalThis.__ELVES_CLIENT__
+  || !!globalThis.window?.__ELVES_CLIENT__;
+const isSubframe = !!(globalThis.window && globalThis.top && globalThis.window !== globalThis.top);
 let nativeBusy = null;
+
+function unregisterStaleDesktopServiceWorkers() {
+  const sw = globalThis.navigator?.serviceWorker;
+  if (!desktopNativeClient || typeof sw?.getRegistrations !== "function") return;
+  // 若旧版客户端遗留了同源 sw.js，桌面端启动时主动注销自愈，避免继续拦截独立文件预览窗口。
+  void sw.getRegistrations()
+    .then(list => Promise.all(list.map(item => item.unregister().catch(() => false))))
+    .catch(() => {});
+}
 const zrokShareHostnamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.shares\.zrok\.io$/i;
 const stateEvent = "codex-elves-pwa-state";
 const states = new Set([
@@ -150,6 +168,7 @@ function broadcastResourceActivity() {
       ? setTimeout(() => { activityTimer = null; broadcastResourceActivity(); }, quiet + 20) : null;
     return;
   }
+  if (desktopNativeClient || isSubframe) return;
   const workers = new Set([
     registration?.installing, registration?.waiting, registration?.active,
     navigator.serviceWorker?.controller
@@ -271,7 +290,12 @@ async function registerServiceWorker(manual = false) {
       return null;
     }
   }
-  if (isAndroidContainer() || !globalThis.isSecureContext || !("serviceWorker" in navigator)) {
+  if (desktopNativeClient) {
+    unregisterStaleDesktopServiceWorkers();
+    setCacheState("unsupported", "");
+    return null;
+  }
+  if (isSubframe || isAndroidContainer() || !globalThis.isSecureContext || !("serviceWorker" in navigator)) {
     setCacheState("unsupported", "");
     return null;
   }
@@ -363,11 +387,15 @@ function scheduleBackgroundCheck() {
 prepareManifestLink();
 renderLoadingRecovery();
 if (nativeResourceCache) {
+  unregisterStaleDesktopServiceWorkers();
   setCacheState("ready", "网页资源由 Windows 客户端缓存");
   window.addEventListener("codex-elves-app-ready", () => {
     appReady = true; void registerServiceWorker();
   }, { once: true });
-} else if (isAndroidContainer() || !globalThis.isSecureContext || !("serviceWorker" in navigator)) {
+} else if (desktopNativeClient) {
+  unregisterStaleDesktopServiceWorkers();
+  setCacheState("unsupported", "");
+} else if (isSubframe || isAndroidContainer() || !globalThis.isSecureContext || !("serviceWorker" in navigator)) {
   setCacheState("unsupported", "");
 } else {
   window.addEventListener("codex-elves-app-ready", () => {

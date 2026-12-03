@@ -636,7 +636,12 @@ export function mountSessionFiles({
   const pendingDirectories = new Map();
   let disposed = false, contextKey = "", authorizationKey = "", target = null, route = null;
   let listEpoch = 0, fileEpoch = 0, listController = null, fileController = null;
-  let listResponse = null, contentResponse = null, currentDirectory = "", renderedFile = "";
+  let listResponse = null, contentResponse = null, currentDirectory = "", renderedFile = "", lastKnownRoot = "";
+  const activePressCleanups = new Set();
+  const clearActiveLongPresses = () => {
+    for (const cleanup of [...activePressCleanups]) cleanup();
+    activePressCleanups.clear();
+  };
   let expanded = new Set(), searchMatches = null, searchEpoch = 0, searchController = null, searchTimer = null;
   let sourceMode = false, wrap = false, richView = {}, returnView = null, exitTimer = null;
   let releasePreview = null;
@@ -795,8 +800,9 @@ export function mountSessionFiles({
     hideAll(true); ++listEpoch; ++fileEpoch;
     navigationOwner = Math.random().toString(36).slice(2);
     for (const controller of controllers) controller.abort();
+    clearActiveLongPresses();
     target = nextTarget; contextKey = nextKey; authorizationKey = nextAuthorization;
-    responses.clear(); views.clear(); listResponse = contentResponse = null;
+    responses.clear(); views.clear(); listResponse = contentResponse = null; lastKnownRoot = "";
     listing.location.set(""); content.location.set("");
     expanded = new Set(); pendingDirectories.clear(); searchMatches = null; search.value = ""; searchControl.sync();
     currentDirectory = renderedFile = ""; list.replaceChildren(); body.replaceChildren();
@@ -896,7 +902,9 @@ export function mountSessionFiles({
             || value.kind === "text" && (typeof value.text !== "string" || value.text.length > 4 * 1024 * 1024)
             || ["spreadsheet", "document"].includes(value.kind) && !validRichFilePreview(value)
             || value.kind === "image" && !imageValid(value.dataUrl))) throw new Error("文件响应格式无效");
-      if (!enhanced || !windowRequest) retain(key, value); return value;
+      if (!enhanced || !windowRequest) retain(key, value);
+      if (value.root) lastKnownRoot = value.root;
+      return value;
     } catch (error) {
       if (current() && error.code === 401 && !error.secondaryChannel) {
         releasePreview?.(); releasePreview = null;
@@ -1037,14 +1045,89 @@ export function mountSessionFiles({
     if (!entry) {
       created = true;
       const state = { file };
-      const button = control("", () => state.file.kind === "directory" ? toggleDirectory(state.file.path)
-        : embedded?.onOpenFile ? embedded.onOpenFile(state.file.path) : void openFile(state.file.path), "session-tools-file");
-      // 用户要求“文件”中的文件右键可独立预览；目录与不支持项仍保持原来的交互。
+      const openFileItem = () => (embedded?.onOpenFile ? embedded.onOpenFile(state.file.path) : void openFile(state.file.path));
+      const button = control("", event => {
+        const suppressedUntil = Number(button.dataset?.workspaceFileClickSuppressedUntil) || 0;
+        if (suppressedUntil > Date.now()) {
+          delete button.dataset.workspaceFileClickSuppressedUntil;
+          event?.preventDefault?.();
+          return;
+        }
+        return state.file.kind === "directory" ? toggleDirectory(state.file.path) : openFileItem();
+      }, "session-tools-file");
+      // 用户要求“文件”右键/手机长按使用会话同款右键菜单（本机含独立窗口与应用项，手机/远程保留打开文件、浏览器打开、复制路径与复制相对路径）；目录与不支持项保持原交互。
       if (!isFolder && file.kind !== "unsupported" && typeof onFileContextMenu === "function") {
-        const openFileMenu = event => onFileContextMenu(event, { kind: "file", path: state.file.path }, { ...getContext() });
-        button.addEventListener("contextmenu", openFileMenu);
+        let press = null;
+        let lastLongPressOpenedAt = 0;
+        const cancelPress = (suppressClick = false) => {
+          if (!press) return;
+          clearTimeout(press.timer);
+          press.controller?.abort();
+          if (typeof activePressCleanups !== "undefined") activePressCleanups.delete(press.cleanup);
+          if ((suppressClick || press.opened) && button.dataset) {
+            button.dataset.workspaceFileClickSuppressedUntil = String(Date.now() + 1200);
+          }
+          press = null;
+        };
+        const openFileMenu = event => onFileContextMenu(
+          event,
+          {
+            kind: "file",
+            path: state.file.path,
+            root: (typeof listResponse !== "undefined" && listResponse?.root)
+              || (typeof lastKnownRoot !== "undefined" ? lastKnownRoot : ""),
+            open: openFileItem
+          },
+          { ...getContext() }
+        );
+        button.addEventListener("pointerdown", event => {
+          if (event.isPrimary === false || event.button !== 0 || !["touch", "pen"].includes(event.pointerType)) return;
+          cancelPress(false);
+          if (button.dataset) delete button.dataset.workspaceFileClickSuppressedUntil;
+          const controller = typeof AbortController === "function" ? new AbortController() : null;
+          const cleanup = () => cancelPress(false);
+          const current = press = {
+            pointerId: event.pointerId, x: event.clientX, y: event.clientY, opened: false, controller, cleanup,
+            timer: setTimeout(() => {
+              if (press !== current) return;
+              if (!button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]")) { cancelPress(false); return; }
+              current.opened = true;
+              lastLongPressOpenedAt = Date.now();
+              if (button.dataset) button.dataset.workspaceFileClickSuppressedUntil = String(lastLongPressOpenedAt + 1200);
+              openFileMenu({
+                currentTarget: button, clientX: current.x, clientY: current.y,
+                preventDefault() {}, stopPropagation() {}
+              });
+            }, 500)
+          };
+          if (typeof activePressCleanups !== "undefined") activePressCleanups.add(cleanup);
+          if (controller && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+            window.addEventListener("scroll", () => {
+              if (!current.opened || !button.isConnected || button.closest?.("[hidden]") || button.closest?.("[inert]")) cancelPress(false);
+            }, { capture: true, signal: controller.signal });
+          }
+        });
+        button.addEventListener("pointermove", event => {
+          if (press && event.pointerId === press.pointerId
+              && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancelPress(false);
+        });
+        button.addEventListener("pointerup", event => {
+          if (!press || event.pointerId !== press.pointerId) return;
+          if (press.opened) { event.preventDefault(); event.stopImmediatePropagation?.(); }
+          cancelPress(press.opened);
+        });
+        button.addEventListener("pointercancel", () => cancelPress(false));
+        button.addEventListener("contextmenu", event => {
+          const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;
+          cancelPress(alreadyOpened);
+          if (alreadyOpened) { event.preventDefault(); event.stopPropagation(); return; }
+          openFileMenu(event);
+        });
         button.addEventListener("keydown", event => {
-          if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") openFileMenu(event);
+          if (event.key === "ContextMenu" || event.shiftKey && event.key === "F10") {
+            cancelPress(false);
+            openFileMenu(event);
+          }
         });
       }
       entry = { button, state, sig: "" };
@@ -1151,6 +1234,7 @@ export function mountSessionFiles({
     if (disposed || typeof path !== "string") return;
     prepare({ kind: "file", path, line: Number.isSafeInteger(line) && line > 0 ? line : null }, recordHistory);
     cancelSearch();
+    clearActiveLongPresses();
     ++listEpoch; listController?.abort(); listing.screen.inert = true;
     if (embedded) listing.screen.hidden = true;
     show(content.screen); content.label.textContent = displayWorkspaceName(fileName(path));
@@ -1367,7 +1451,7 @@ export function mountSessionFiles({
   }
   function hideAll(immediate = false) {
     // 先关闭预览弹窗触发 onStop 回写最新媒体进度，再保存视图状态，避免丢失弹窗内观看进度。
-    releasePreview?.closePreview?.(); saveView(); cancelSearch(); route = null; ++fileEpoch; ++listEpoch;
+    releasePreview?.closePreview?.(); saveView(); cancelSearch(); clearActiveLongPresses(); route = null; ++fileEpoch; ++listEpoch;
     fileController?.abort(); listController?.abort();
     for (const screen of screens) hide(screen);
     clearTimeout(exitTimer);
@@ -1447,7 +1531,7 @@ export function mountSessionFiles({
   return {
     open: () => openDirectory(currentDirectory), openFile, updateContext, close: () => hideAll(true),
     // 切换右侧标签、收起面板或切走会话时关闭该文件标签打开的预览弹窗，但保留已加载的图片标签状态。
-    setVisible(value) { if (!value) releasePreview?.closePreview?.(); },
+    setVisible(value) { if (!value) { clearActiveLongPresses(); releasePreview?.closePreview?.(); } },
     dispose() {
       if (disposed) return;
       cancelSearch();
@@ -1456,6 +1540,7 @@ export function mountSessionFiles({
       searchControl.dispose();
       releasePreview?.(); releasePreview = null;
       hideAll(true); disposed = true;
+      clearActiveLongPresses();
       for (const controller of controllers) controller.abort();
       document.removeEventListener("keydown", key, true);
       window.removeEventListener("popstate", pop, true);

@@ -187,6 +187,8 @@ struct ClientState {
     session_windows: Mutex<HashMap<String, SessionWindow>>,
     window_sequence: AtomicU64,
     cache: Arc<ResourceCache>,
+    // 标记主窗口原生缓存接管与旧 Service Worker 清理完成，阻止 open_workspace 抢跑导航导致桌面端误注册 sw.js。
+    cache_ready: tokio::sync::watch::Receiver<bool>,
     adding_folder: AtomicBool,
     project_navigation: Mutex<Option<ProjectNavigation>>,
     // 本机凭据仅留在原生内存，串行恢复并复用仍有效的令牌，避免多个窗口互相撤销授权。
@@ -354,6 +356,25 @@ async fn open_workspace(app: tauri::AppHandle) -> Result<(), String> {
     *state.startup_error.lock().unwrap() = None;
     let result: Result<(), String> = async {
         let url = authorize_workspace(&app).await?;
+        // 必须等待主窗口 native_cache::install 完成（清理旧 SW、注册 CACHE_BOOTSTRAP、启用 ResourceCache）
+        // 再执行 prepare 与导航；若超时或通道中断绝不继续抢跑导航，转入启动错误与重试页。
+        let mut ready = state.cache_ready.clone();
+        if !*ready.borrow() {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                ready.wait_for(|done| *done),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => {
+                    return Err("桌面端网页资源初始化通道已关闭，请点击重试。".into());
+                }
+                Err(_) => {
+                    return Err("等待桌面端网页资源初始化超时，请点击重试。".into());
+                }
+            }
+        }
         state
             .cache
             .prepare(&url, false)
@@ -745,7 +766,8 @@ fn open_session_window(
         .clone()
         .ok_or_else(|| "Elves 工作区环境尚未就绪，请稍后重试。".to_owned())?;
     let result = (|| -> tauri::Result<()> {
-        let window = create_client_window(app, label, url, cache, Some(environment.0), false)?;
+        let window =
+            create_client_window(app, label, url, cache, Some(environment.0), false, None)?;
         let mut settings = state.settings.lock().unwrap().clone();
         settings.window.x = None;
         settings.window.y = None;
@@ -2423,6 +2445,7 @@ fn create_client_window(
     cache: Arc<ResourceCache>,
     environment: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment>,
     clear_service_workers: bool,
+    cache_ready: Option<tokio::sync::watch::Sender<bool>>,
 ) -> tauri::Result<tauri::Window> {
     let state = app.state::<ClientState>();
     let directory = state.directory.clone();
@@ -2567,7 +2590,13 @@ fn create_client_window(
         }
     })?;
     install_navigation_recovery(&content, cache.clone())?;
-    crate::native_cache::install(&content, cache, initial_url, clear_service_workers)?;
+    crate::native_cache::install(
+        &content,
+        cache,
+        initial_url,
+        clear_service_workers,
+        cache_ready,
+    )?;
     if main {
         let environment_app = app.clone();
         content.with_webview(move |webview| {
@@ -2716,6 +2745,7 @@ pub fn run(
             crate::devtools_debug::cleanup_stale_endpoint();
             let settings = settings::load(&directory.join("settings.json"))?;
             let cache = ResourceCache::new(directory.join("web-resources"))?;
+            let (cache_ready_tx, cache_ready_rx) = tokio::sync::watch::channel(false);
             app.manage(ClientState {
                 directory: directory.clone(),
                 settings: Mutex::new(settings.clone()),
@@ -2735,13 +2765,22 @@ pub fn run(
                 session_windows: Mutex::new(HashMap::new()),
                 window_sequence: AtomicU64::new(1),
                 cache: cache.clone(),
+                cache_ready: cache_ready_rx,
                 adding_folder: AtomicBool::new(false),
                 project_navigation: Mutex::new(None),
                 desktop_identity: tokio::sync::Mutex::new(None),
             });
             // Windows Tauri 本地资源默认 Origin；先完成原生缓存接管，再打开内置启动页并准备本机 Harness。
             let home = Url::parse("http://tauri.localhost/index.html")?;
-            let window = create_client_window(app.handle(), WINDOW_LABEL, home, cache, None, true)?;
+            let window = create_client_window(
+                app.handle(),
+                WINDOW_LABEL,
+                home,
+                cache,
+                None,
+                true,
+                Some(cache_ready_tx),
+            )?;
             install_installer_close_hook(&window, app.handle().clone())?;
             // 用户要求独立程序不显示“连接”“窗口”菜单栏；连接恢复、刷新和退出统一保留在托盘。
             install_tray(app)?;

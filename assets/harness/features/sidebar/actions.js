@@ -1,8 +1,9 @@
 // 侧栏会话操作：行菜单与长按、侧栏视图偏好、重命名、工作区文件菜单与独立窗口；删除会话在 thread-deletion.js，删除记录在 deletion-state.js。
 
-import { desktopWindowBridge } from "../../platform.js";
+import { desktopWindowBridge, isAndroidContainer } from "../../platform.js";
 import { normalizeWorkspacePreview, openWorkspacePreviewWindow } from "../../workspace-preview.js";
 import { createButton } from "../../ui/button.js";
+import { copyText } from "../../ui/clipboard.js";
 import { createModalDialog } from "../../ui/dialog.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
@@ -10,9 +11,11 @@ import { createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import { closeComposerMenus, loadSidebar, mutate, reloadThread, renderSidebar, saveSharedSettings } from "../../core/actions.js";
-import { connected, selectedId, session, sidebar } from "../../core/state.js";
+import { connected, selectedId, session, sidebar, thread } from "../../core/state.js";
+import { buildFileContextMenuOptions, openLocalFileInBrowser, resolveFileCopyPaths } from "../local-files.js";
 import { recoveryGeneration } from "../composer/drafts.js";
 import { normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
+import { fileOpenInMenu } from "../session/open-in.js";
 import { relatedThreadViews } from "../session/related-state.js";
 import { threadDeleted, threadDeletionLocked } from "./deletion-state.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
@@ -185,24 +188,101 @@ export async function changeSidebar(payload) {
   }
 }
 export function openWorkspaceFileContextMenu(event, preview, context) {
-  if (!independentWindowAvailable("openPreview")) return;
-  const target = normalizeWorkspacePreview({ ...preview, ...(context.threadId ? { threadId: context.threadId }
-    : context.creating && context.projectId ? { projectId: context.projectId } : {}) });
-  const trigger = event.currentTarget;
+  // 用户要求文件、变更右键菜单使用会话同款右键菜单（本机桌面端含“独立窗口打开”和本机应用项；远程 PC、手机、PWA 与 Android 仅保留打开文件、浏览器打开、复制路径、复制相对路径，无独立窗口）。
+  const { root = "", repositoryRoot = "", open: openItem = null, ...previewTarget } = preview || {};
+  const target = normalizeWorkspacePreview({ ...previewTarget, ...(context?.threadId ? { threadId: context.threadId }
+    : context?.creating && context?.projectId ? { projectId: context.projectId } : {}) });
+  const trigger = event?.currentTarget;
   if (!target || !trigger?.isConnected) return;
+  const owns = () => !!session && context.deviceId === session.device.id
+    && context.cacheScope === privateInputScope(session);
+  if (!owns()) return;
   event.preventDefault(); event.stopPropagation();
+
+  const resolveThreadItem = () => {
+    if (!target.threadId) return null;
+    if (typeof thread !== "undefined" && thread?.id === target.threadId) return thread;
+    const list = typeof sidebar !== "undefined" && sidebar ? [
+      ...(sidebar.recent || []), ...(sidebar.pinnedThreads || []),
+      ...(sidebar.projects || []).flatMap(project => project.threads || [])
+    ] : [];
+    const found = list.find(item => item?.id === target.threadId);
+    return found || { id: target.threadId, cwd: root || "" };
+  };
+  const resolveProjectItem = () => {
+    if (!target.projectId) return null;
+    const found = typeof sidebar !== "undefined" && sidebar
+      ? (sidebar.projects || []).find(project => project?.id === target.projectId) : null;
+    return found || (root ? { id: target.projectId, cwd: root } : null);
+  };
+  const ownerThread = resolveThreadItem();
+  const ownerProject = resolveProjectItem();
+  const baseDirs = [root, ownerThread?.cwd, ownerProject?.cwd].filter(Boolean);
+  const { fullPath, relativePath } = typeof resolveFileCopyPaths === "function"
+    ? resolveFileCopyPaths(target.path, {
+      baseDirs,
+      workspaceRelative: true,
+      repository: target.kind === "change" ? target.repository || "" : "",
+      repositoryRoot
+    })
+    : {
+      fullPath: target.kind === "change" && target.repository ? `${target.repository}/${target.path}` : target.path,
+      relativePath: target.kind === "change" && target.repository ? `${target.repository}/${target.path}` : target.path
+    };
+  // 变更项在嵌套子仓库或会话位于 Git 子目录时，将拼好项目/仓库根的完整路径交给后端接口，避免相对 cwd 误定位。
+  const servicePath = fullPath || relativePath || target.path;
+  const showIndependentWindow = independentWindowAvailable("openPreview");
+  const opening = typeof fileOpenInMenu === "function"
+    ? fileOpenInMenu(servicePath, {
+      getItem: () => owns() && target.threadId ? resolveThreadItem() : null,
+      getProject: () => owns() && !target.threadId && target.projectId ? resolveProjectItem() : null
+    })
+    : null;
+  const canOpenBrowser = !isAndroidContainer() || !!target.threadId;
+
   // 按方案 B 统一右键菜单规范配置 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH）紧凑自适应宽度，避免整行触发器拉宽菜单；
   // 菜单无障碍名通过 popupLabel 传递，不向 role="treeitem" 写入 aria-haspopup / aria-expanded 污染树节点语义。
-  trigger.popupLabel = `${trigger.title || preview.path} 文件操作`;
-  trigger.popupClassName = "workspace-file-context-popup thread-row-popup";
+  trigger.popupLabel = `${trigger.title || relativePath || target.path} 文件操作`;
+  trigger.popupClassName = "workspace-file-context-popup local-file-reference-popup thread-row-popup";
   trigger.popupWidth = 112;
   trigger.popupAutoWidth = true;
-  trigger.menuOptions = [{ value: "openPreviewWindow", label: "在独立窗口中打开", icon: "window", action: () => {
-    // 文件菜单保存原会话/项目身份；切换页面后不能借用当前会话，授权改变后不再打开旧内容。
-    if (!independentWindowAvailable("openPreview") || context.deviceId !== session?.device.id
-        || context.cacheScope !== privateInputScope(session)) return;
-    openWorkspacePreviewWindow(target, session, message => notice(message, true));
-  } }];
+  trigger.menuOptions = typeof buildFileContextMenuOptions === "function"
+    ? buildFileContextMenuOptions({
+      valid: owns(),
+      canOpenFile: typeof openItem === "function",
+      onOpenFile: () => { if (owns()) openItem?.(); },
+      showIndependentWindow,
+      canOpenIndependentWindow: showIndependentWindow,
+      onOpenIndependentWindow: () => {
+        // 文件菜单保存原会话/项目身份；切换页面后不能借用当前会话，授权改变后不再打开旧内容。
+        if (!independentWindowAvailable("openPreview") || !owns()) return;
+        openWorkspacePreviewWindow(target, session, message => notice(message, true));
+      },
+      canOpenBrowser,
+      onOpenBrowser: () => {
+        if (!owns() || !canOpenBrowser || typeof openLocalFileInBrowser !== "function") return;
+        void openLocalFileInBrowser(servicePath, target.threadId || null, target.projectId || null);
+      },
+      opening,
+      fullPath,
+      relativePath,
+      onCopyFullPath: value => { if (owns() && typeof copyText === "function") void copyText(value); },
+      onCopyRelativePath: value => { if (owns() && typeof copyText === "function") void copyText(value); }
+    })
+    : [
+      { value: "openFile", label: "打开文件", icon: "folder", disabled: typeof openItem !== "function",
+        action: () => { if (owns()) openItem?.(); } },
+      ...(showIndependentWindow ? [{ value: "openPreviewWindow", label: "独立窗口打开", icon: "window", action: () => {
+        if (!independentWindowAvailable("openPreview") || !owns()) return;
+        openWorkspacePreviewWindow(target, session, message => notice(message, true));
+      } }] : []),
+      { value: "openBrowser", label: "浏览器打开", icon: "globe", disabled: !canOpenBrowser,
+        action: () => { if (owns() && typeof openLocalFileInBrowser === "function") void openLocalFileInBrowser(servicePath, target.threadId || null, target.projectId || null); } },
+      { value: "copyPath", label: "复制路径", icon: "copy", separatorBefore: true, disabled: !fullPath,
+        action: () => { if (owns() && typeof copyText === "function") void copyText(fullPath); } },
+      { value: "copyRelativePath", label: "复制相对路径", icon: "copy", disabled: !relativePath,
+        action: () => { if (owns() && typeof copyText === "function") void copyText(relativePath); } }
+    ];
   openPopup(trigger, { position: event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null });
 }
 function independentWindowAvailable(method) {

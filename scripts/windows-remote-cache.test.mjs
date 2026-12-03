@@ -82,3 +82,45 @@ test("Windows 普通 HTTP 使用原生资源缓存，并在前台请求结束后
   assert.equal(context.getPwaCacheState().status, "waiting");
   assert.ok(calls.some(call => call.command === "client_cache_refresh"));
 });
+
+test("Elves 桌面端与子 frame 绝不注册 Service Worker，且桌面端主动注销旧残留 SW", async () => {
+  for (const scenario of [
+    { label: "Tauri 桌面端无原生缓存标记", desktop: true, subframe: false },
+    { label: "同源子 frame", desktop: false, subframe: true },
+  ]) {
+    let registerCalls = 0, unregistered = 0;
+    const windowEvents = new Map();
+    const host = {
+      addEventListener: (name, callback) => windowEvents.set(name, callback),
+      dispatchEvent() {},
+      ...(scenario.desktop ? { __TAURI__: { core: { invoke: () => Promise.resolve({}) } } } : {}),
+    };
+    const context = vm.createContext({
+      window: host,
+      top: scenario.subframe ? {} : host,
+      document: {
+        visibilityState: "visible", readyState: "complete",
+        querySelector: () => null, getElementById: () => null, addEventListener() {},
+      },
+      navigator: {
+        onLine: true,
+        serviceWorker: {
+          register: () => { registerCalls++; return Promise.resolve({}); },
+          getRegistrations: () => Promise.resolve([{ unregister: () => { unregistered++; return Promise.resolve(true); } }]),
+          addEventListener() {},
+        },
+      },
+      isSecureContext: true,
+      location: { protocol: "http:", origin: "http://127.0.0.1:45223", hostname: "127.0.0.1" },
+      isAndroidContainer: () => false,
+      CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options?.detail; } },
+      setTimeout: () => 1, clearTimeout() {},
+    });
+    vm.runInContext(pwa.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""), context);
+    await context.retryPwaCache();
+    await nextTurn();
+    assert.equal(registerCalls, 0, `${scenario.label}不得注册 /sw.js`);
+    assert.equal(context.getPwaCacheState().status, "unsupported", scenario.label);
+    assert.equal(unregistered, scenario.desktop ? 2 : 0, `${scenario.label}注销残留 SW 预期不符`);
+  }
+});
