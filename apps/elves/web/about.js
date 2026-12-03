@@ -1,20 +1,73 @@
-// 程序版本和网页资源版本都由原生菜单传入；确认按钮仅调用关于窗口自身的关闭命令。
+// 程序版本、网页资源版本与主窗口深浅主题由原生端传入；
+// 窗口采用复用主 WebView2 环境 + 隐藏复用策略，确认按钮与 Esc 仅隐藏/关闭关于窗口自身，不提供复制功能。
+function applyAboutTheme(theme) {
+  if (theme === "dark" || theme === "light") {
+    document.documentElement.dataset.theme = theme;
+  }
+}
+
 const params = new URL(location.href).searchParams;
-const version = params.get("version") || "未知";
-const resourceRevision = params.get("resourceRevision") || "未知";
-document.getElementById("about-version").textContent = `程序版本 ${version.slice(0, 160)}`;
-document.getElementById("about-resource-revision").textContent =
-  `资源版本 ${resourceRevision.slice(0, 32)}`;
-const confirm = document.getElementById("about-confirm");
-confirm.addEventListener("click", async () => {
-  if (confirm.disabled) return;
-  confirm.disabled = true;
+applyAboutTheme(params.get("theme"));
+
+const version = (params.get("version") || "未知").slice(0, 160);
+const resourceRevision = (params.get("resourceRevision") || "未知").slice(0, 32);
+
+const versionNode = document.getElementById("about-version");
+if (versionNode) {
+  versionNode.textContent = version;
+  versionNode.title = version;
+}
+const revisionNode = document.getElementById("about-resource-revision");
+if (revisionNode) {
+  revisionNode.textContent = resourceRevision;
+  revisionNode.title = resourceRevision;
+}
+
+const confirmButton = document.getElementById("about-confirm");
+const errorNode = document.getElementById("about-error");
+let closing = false;
+
+function resetAboutState() {
+  closing = false;
+  if (confirmButton) confirmButton.disabled = false;
+  if (errorNode) {
+    errorNode.textContent = "";
+    errorNode.hidden = true;
+  }
+}
+
+window.__elvesApplyAboutTheme = applyAboutTheme;
+window.__elvesPrepareAbout = theme => {
+  applyAboutTheme(theme);
+  resetAboutState();
+};
+
+async function closeAbout() {
+  if (closing || confirmButton?.disabled) return;
+  closing = true;
+  if (confirmButton) confirmButton.disabled = true;
+  if (errorNode) errorNode.hidden = true;
   try {
     await window.__TAURI__.core.invoke("client_close_about");
+    // 窗口隐藏复用时立即复位交互状态，确保下次秒开时确认按钮与 Esc 保持可用。
+    resetAboutState();
   } catch (error) {
-    const message = document.getElementById("about-error");
-    message.textContent = `关闭失败：${String(error)}`;
-    message.hidden = false;
-    confirm.disabled = false;
+    closing = false;
+    if (errorNode) {
+      errorNode.textContent = `关闭失败：${String(error)}`;
+      errorNode.hidden = false;
+    }
+    if (confirmButton) confirmButton.disabled = false;
+  }
+}
+
+confirmButton?.addEventListener("click", () => {
+  void closeAbout();
+});
+
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !event.isComposing) {
+    event.preventDefault();
+    void closeAbout();
   }
 });

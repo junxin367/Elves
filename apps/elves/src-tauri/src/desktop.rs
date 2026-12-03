@@ -790,7 +790,12 @@ async fn client_titlebar_theme(
         current.insert(window.label().to_owned(), snapshot.clone());
         snapshot
     };
-    app_bar::update_theme(&window, snapshot).map_err(|error| error.to_string())?;
+    app_bar::update_theme(&window, snapshot.clone()).map_err(|error| error.to_string())?;
+    if window.label() == WINDOW_LABEL
+        && let Some(about_window) = webview.app_handle().get_webview_window("elves-about")
+    {
+        sync_about_theme(&about_window, snapshot.theme.dark);
+    }
     Ok(())
 }
 
@@ -1420,9 +1425,12 @@ fn center_about_window(window: &tauri::WebviewWindow, parent: &tauri::Window) ->
 }
 
 #[tauri::command]
-fn client_close_about(webview: tauri::Webview) -> Result<(), String> {
+fn client_close_about(
+    webview: tauri::Webview,
+    state: tauri::State<'_, ClientState>,
+) -> Result<(), String> {
     let url = webview.url().map_err(|error| error.to_string())?;
-    // “确认”仅关闭内置关于窗口自身，不接受目标标签，也不向会话页开放主窗口控制权限。
+    // “确认”与 Esc 仅关闭/隐藏内置关于窗口自身，不接受目标标签，也不向会话页开放主窗口控制权限。
     if webview.label() != "elves-about"
         || webview.window().label() != "elves-about"
         || url.origin().ascii_serialization() != "http://tauri.localhost"
@@ -1430,19 +1438,79 @@ fn client_close_about(webview: tauri::Webview) -> Result<(), String> {
     {
         return Err("只有 Elves 内置关于页可以关闭自身。".into());
     }
-    webview.window().close().map_err(|error| error.to_string())
+    let window = webview.window();
+    if state.lifecycle.is_exiting() {
+        return window.close().map_err(|error| error.to_string());
+    }
+    // 非退出期隐藏复用已加载的关于窗口，消除再次打开时的 WebView 创建与页面渲染延迟。
+    window.hide().map_err(|error| error.to_string())?;
+    restore_parent_focus_after_about_hide(webview.app_handle());
+    Ok(())
 }
 
-fn open_about(app: &tauri::AppHandle) -> tauri::Result<()> {
-    show_window(app);
-    let parent = app
-        .get_window(WINDOW_LABEL)
-        .ok_or(tauri::Error::WindowNotFound)?;
+fn restore_parent_focus_after_about_hide(app: &tauri::AppHandle) {
+    if let Some(parent) = app.get_window(WINDOW_LABEL)
+        && parent.is_visible().unwrap_or(false)
+        && !parent.is_minimized().unwrap_or(false)
+    {
+        let _ = parent.set_focus();
+    }
+}
+
+fn current_about_dark(parent: &tauri::Window) -> bool {
+    app_bar::current_theme(parent).map_or_else(
+        || {
+            parent
+                .theme()
+                .is_ok_and(|value| value == tauri::Theme::Dark)
+        },
+        |theme| theme.dark,
+    )
+}
+
+fn about_background_color(dark: bool) -> tauri::window::Color {
+    if dark {
+        tauri::window::Color(23, 23, 23, 255)
+    } else {
+        tauri::window::Color(255, 255, 255, 255)
+    }
+}
+
+fn sync_about_theme(window: &tauri::WebviewWindow, dark: bool) {
+    let _ = window.set_theme(Some(if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }));
+    let _ = window.set_background_color(Some(about_background_color(dark)));
+    let _ = window.eval(if dark {
+        "window.__elvesApplyAboutTheme?.('dark');"
+    } else {
+        "window.__elvesApplyAboutTheme?.('light');"
+    });
+}
+
+fn prepare_about_for_show(window: &tauri::WebviewWindow, dark: bool) {
+    let _ = window.set_theme(Some(if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }));
+    let _ = window.set_background_color(Some(about_background_color(dark)));
+    let _ = window.eval(if dark {
+        "window.__elvesPrepareAbout?.('dark');"
+    } else {
+        "window.__elvesPrepareAbout?.('light');"
+    });
+}
+
+fn ensure_about_window(
+    app: &tauri::AppHandle,
+    parent: &tauri::Window,
+    dark: bool,
+) -> tauri::Result<tauri::WebviewWindow> {
     if let Some(window) = app.get_webview_window("elves-about") {
-        window.hide()?;
-        center_about_window(&window, &parent)?;
-        window.show()?;
-        return window.set_focus();
+        return Ok(window);
     }
     let mut address = Url::parse("http://tauri.localhost/about.html").unwrap();
     address
@@ -1452,15 +1520,22 @@ fn open_about(app: &tauri::AppHandle) -> tauri::Result<()> {
         .append_pair(
             "resourceRevision",
             &elves_assets::resource_revision().to_string(),
-        );
-    let about_webview_dir = app.state::<ClientState>().directory.join("about-webview");
+        )
+        // 用户选定方案 C 关于弹窗跟随当前工作区深浅主题，避免浅色主题下出现硬编码黑窗。
+        .append_pair("theme", if dark { "dark" } else { "light" });
+    let state = app.state::<ClientState>();
+    let shared_environment = state.webview_environment.lock().unwrap().clone();
     let mut builder =
         tauri::WebviewWindowBuilder::new(app, "elves-about", WebviewUrl::External(address))
-            // 关于弹窗的 WebView2 目录同样收敛在桌面数据目录内，不再写入旧版 LocalAppData 目录。
-            .data_directory(about_webview_dir)
             .title("关于 Elves")
-            // 按效果图使用紧凑两栏布局；500×300 为逻辑像素，保证信息列和右下确认区不互相挤压。
-            .inner_size(500.0, 300.0)
+            // 用户选定方案 C（双栏工作台极简风）：512×288 逻辑像素（左 152px 品牌栏 + 右侧信息与底栏）。
+            .inner_size(512.0, 288.0)
+            .theme(Some(if dark {
+                tauri::Theme::Dark
+            } else {
+                tauri::Theme::Light
+            }))
+            .background_color(about_background_color(dark))
             .resizable(false)
             // 用户要求关于弹窗标题栏只保留关闭，不提供最小化、最大化或拖边缩放。
             .minimizable(false)
@@ -1474,6 +1549,14 @@ fn open_about(app: &tauri::AppHandle) -> tauri::Result<()> {
                 open_external(url.clone());
                 false
             });
+    if let Some(environment) = shared_environment {
+        // 复用主窗口已常驻的 WebView2 Environment，避免为小弹窗冷启动独立的 msedgewebview2 进程树；
+        // about.html 仅访问 http://tauri.localhost 且 capability 仅授予 about-close，与本机工作区 Cookie 严格跨源隔离。
+        builder = builder.with_environment(environment.0);
+    } else {
+        // 主窗口环境尚未就绪时的兜底路径，数据目录仍收敛在桌面数据目录内。
+        builder = builder.data_directory(state.directory.join("about-webview"));
+    }
     builder = builder.owner_raw(parent.hwnd()?);
     let window = builder.build()?;
     // 关于弹窗同样屏蔽 WebView2 原生系统右键菜单，与主窗口保持一致。
@@ -1489,8 +1572,65 @@ fn open_about(app: &tauri::AppHandle) -> tauri::Result<()> {
     }) {
         eprintln!("注册关于窗口右键菜单策略失败：{error}");
     }
+    // 拦截标题栏关闭按钮：客户端正常运行期间隐藏复用实现秒开，真正退出或安装升级关闭时放行销毁。
+    let close_window = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            let app = close_window.app_handle();
+            if !app.state::<ClientState>().lifecycle.is_exiting() {
+                api.prevent_close();
+                let _ = close_window.hide();
+                restore_parent_focus_after_about_hide(app);
+            }
+        }
+    });
+    Ok(window)
+}
+
+fn schedule_about_window_prewarm(app: &tauri::AppHandle) {
+    let prewarm_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // 避让主窗口首屏渲染，待主界面稳定后在主线程静默预热隐藏的关于窗口，
+        // 让用户首次点击「关于 Elves」即可毫秒级瞬开。
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        if prewarm_app.state::<ClientState>().lifecycle.is_exiting() {
+            return;
+        }
+        let ui_app = prewarm_app.clone();
+        let _ = prewarm_app.run_on_main_thread(move || {
+            if ui_app.state::<ClientState>().lifecycle.is_exiting()
+                || ui_app.get_webview_window("elves-about").is_some()
+            {
+                return;
+            }
+            if let Some(parent) = ui_app.get_window(WINDOW_LABEL) {
+                let dark = current_about_dark(&parent);
+                if let Err(error) = ensure_about_window(&ui_app, &parent, dark) {
+                    eprintln!("静默预热关于窗口失败：{error}");
+                }
+            }
+        });
+    });
+}
+
+fn open_about(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let parent = app
+        .get_window(WINDOW_LABEL)
+        .ok_or(tauri::Error::WindowNotFound)?;
+    // 仅当主窗口处于托盘隐藏或最小化态时才唤回主窗口，避免正常点击顶栏菜单时触发冗余的重绘与焦点抖动。
+    if !parent.is_visible().unwrap_or(false) || parent.is_minimized().unwrap_or(false) {
+        show_window(app);
+    }
+    let dark = current_about_dark(&parent);
+    let already_exists = app.get_webview_window("elves-about").is_some();
+    let window = ensure_about_window(app, &parent, dark)?;
+    if already_exists {
+        prepare_about_for_show(&window, dark);
+    }
     center_about_window(&window, &parent)?;
-    window.show()?;
+    if !window.is_visible().unwrap_or(false) {
+        window.show()?;
+    }
     window.set_focus()
 }
 
@@ -2436,6 +2576,7 @@ fn create_client_window(
                 .webview_environment
                 .lock()
                 .unwrap() = Some(SharedWebviewEnvironment(webview.environment()));
+            schedule_about_window_prewarm(&environment_app);
         })?;
     }
     let event_window = window.clone();

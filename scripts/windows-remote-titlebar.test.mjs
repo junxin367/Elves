@@ -282,3 +282,89 @@ test("任务栏桥在一次失败后允许相同计数重试，子框架不能�
   vm.runInContext(script, vm.createContext({ window: child }));
   assert.equal(child.__CODEX_ELVES_UNREAD_BADGE__, undefined);
 });
+
+test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无复制入口且支持确认与 Esc 关闭", async () => {
+  const [html, css, js, desktop] = await Promise.all([
+    readFile(new URL("web/about.html", base), "utf8"),
+    readFile(new URL("web/about.css", base), "utf8"),
+    readFile(new URL("web/about.js", base), "utf8"),
+    readFile(new URL("src-tauri/src/desktop.rs", base), "utf8"),
+  ]);
+  assert.match(desktop, /\.inner_size\(512\.0,\s*288\.0\)/);
+  assert.match(desktop, /append_pair\("theme",\s*if dark \{ "dark" \} else \{ "light" \}\)/);
+  assert.match(desktop, /fn sync_about_theme\(/);
+  assert.match(desktop, /window\.set_theme\(Some\(if dark/);
+  assert.match(desktop, /builder = builder\.with_environment\(environment\.0\);/, "关于窗口应复用主 WebView2 Environment 避免冷启动独立进程树");
+  assert.match(desktop, /fn schedule_about_window_prewarm\(/, "主窗口就绪后应延迟静默预热隐藏的关于窗口");
+  assert.match(desktop, /WindowEvent::CloseRequested \{ api, \.\. \}[\s\S]*?api\.prevent_close\(\);[\s\S]*?close_window\.hide\(\)/, "非退出期关闭关于窗口应隐藏复用");
+  assert.match(html, /class="about-rail"/);
+  assert.match(html, /class="about-metrics"/);
+  assert.match(html, /id="about-homepage"/);
+  assert.match(html, /id="about-confirm"/);
+  const htmlBody = html.replace(/<!--[\s\S]*?-->/g, "");
+  assert.doesNotMatch(htmlBody, /复制|copy/i, "用户明确要求关于弹窗不提供复制功能");
+  assert.match(css, /\.about-layout\{[^}]*grid-template-columns:152px minmax\(0,1fr\)|\.about-layout\s*\{[\s\S]*?grid-template-columns:\s*152px minmax\(0,\s*1fr\)/);
+  assert.match(css, /\.about-btn\s*\{[\s\S]*?height:\s*36px;/);
+  assert.match(css, /\.about-btn:focus-visible\s*\{[\s\S]*?outline:\s*1px solid var\(--focus-ring\);[\s\S]*?outline-offset:\s*-1px;/);
+  assert.match(css, /:root\[data-theme="dark"\]/);
+
+  const listeners = { click: null, keydown: null };
+  const elements = new Map([
+    ["about-version", { textContent: "", title: "" }],
+    ["about-resource-revision", { textContent: "", title: "" }],
+    ["about-error", { textContent: "", hidden: true }],
+    ["about-confirm", {
+      disabled: false,
+      addEventListener: (name, fn) => { if (name === "click") listeners.click = fn; },
+    }],
+  ]);
+  const root = { dataset: {} };
+  const invokes = [];
+  let failOnce = true;
+  const host = {
+    __TAURI__: {
+      core: {
+        invoke: async command => {
+          invokes.push(command);
+          if (failOnce) { failOnce = false; throw new Error("窗口正忙"); }
+        },
+      },
+    },
+  };
+  vm.runInContext(js, vm.createContext({
+    URL,
+    window: host,
+    location: { href: "http://tauri.localhost/about.html?version=1.0.0&resourceRevision=2026120329&theme=dark" },
+    document: {
+      documentElement: root,
+      getElementById: id => elements.get(id) || null,
+      addEventListener: (name, fn) => { if (name === "keydown") listeners.keydown = fn; },
+    },
+  }));
+  assert.equal(root.dataset.theme, "dark");
+  assert.equal(elements.get("about-version").textContent, "1.0.0");
+  assert.equal(elements.get("about-resource-revision").textContent, "2026120329");
+  host.__elvesApplyAboutTheme("light");
+  assert.equal(root.dataset.theme, "light", "主窗口切换浅色时应支持原地热切换关于页主题");
+
+  let prevented = false;
+  listeners.keydown({ key: "Escape", isComposing: false, preventDefault: () => { prevented = true; } });
+  await nextTurn();
+  assert.equal(prevented, true);
+  assert.deepEqual(invokes, ["client_close_about"]);
+  assert.equal(elements.get("about-error").hidden, false);
+  assert.match(elements.get("about-error").textContent, /关闭失败：Error: 窗口正忙/);
+  assert.equal(elements.get("about-confirm").disabled, false, "关闭失败后恢复确认按钮");
+
+  listeners.click();
+  await nextTurn();
+  assert.deepEqual(invokes, ["client_close_about", "client_close_about"]);
+  assert.equal(elements.get("about-error").hidden, true);
+  assert.equal(elements.get("about-confirm").disabled, false, "隐藏复用成功后应立即复位确认按钮");
+
+  host.__elvesPrepareAbout("dark");
+  assert.equal(root.dataset.theme, "dark");
+  listeners.keydown({ key: "Escape", isComposing: false, preventDefault() {} });
+  await nextTurn();
+  assert.deepEqual(invokes, ["client_close_about", "client_close_about", "client_close_about"], "二次打开后 Esc 仍可正常关闭");
+});
