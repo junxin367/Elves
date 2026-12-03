@@ -24,12 +24,20 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(25);
 const PICKER_TIMEOUT: Duration = Duration::from_secs(10);
 const SELECT_TIMEOUT: Duration = Duration::from_secs(4);
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+// 用户要求（2026-12-03）优化 Antigravity 历史消息编辑响应速度：
+// Windows 本机切换至原生 `elves.exe --agy-statusline-sink` 后单次回调耗时由 300–800ms 降至 ~10ms，
+// 可安全收紧排空与原位稳态窗口；PowerShell 兜底与 WSL 路径保持原有保守窗口避免误判。
+const NATIVE_QUIET_BEFORE_CONFIRM: Duration = Duration::from_millis(120);
+const NATIVE_MAX_DRAIN_BEFORE_CONFIRM: Duration = Duration::from_millis(600);
+const NATIVE_IN_PLACE_SETTLE_WINDOW: Duration = Duration::from_millis(300);
 const QUIET_BEFORE_CONFIRM: Duration = Duration::from_millis(350);
 const MAX_DRAIN_BEFORE_CONFIRM: Duration = Duration::from_millis(1500);
 const IN_PLACE_SETTLE_WINDOW: Duration = Duration::from_millis(900);
 const GRACEFUL_EXIT_TIMEOUT: Duration = Duration::from_millis(2500);
 const MAX_OUTPUT: usize = 256 * 1024;
 const SINK_DIR_ENV: &str = "ELVES_AGY_REWIND_DIR";
+const QUOTA_STATUS_ENV: &str = "ELVES_AGY_QUOTA_STATUS";
+pub const AGY_STATUSLINE_SINK_ARG: &str = "--agy-statusline-sink";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RewindOutcome {
@@ -70,11 +78,127 @@ fn run_blocking(
     linux_cwd: &str,
     expected_text: &str,
 ) -> anyhow::Result<RewindOutcome> {
-    let mut terminal = RewindTerminal::start(config, native_id, cwd, linux_cwd)?;
+    let terminal = RewindTerminal::start(config, native_id, cwd, linux_cwd)?;
     terminal.execute(native_id, expected_text)
 }
 
+/// 构造 Windows 本机原生 `elves.exe --agy-statusline-sink <mode>` 回调命令。
+/// 目标路径通过既有环境变量（`ELVES_AGY_REWIND_DIR` / `ELVES_AGY_QUOTA_STATUS`）传递，
+/// 命令串仅首段带引号、结尾不带引号，规避 `cmd.exe /c` 剥离首尾成对引号的问题。
+pub(super) fn native_windows_sink_command(mode: &str) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let exe = crate::service::service_executable()?;
+    if !exe.is_file() {
+        return None;
+    }
+    native_windows_sink_command_for(&exe, mode)
+}
+
+fn native_windows_sink_command_for(exe: &Path, mode: &str) -> Option<String> {
+    if !matches!(mode, "rewind" | "quota") {
+        return None;
+    }
+    let raw = exe.to_str()?.trim();
+    if raw.is_empty()
+        || raw
+            .chars()
+            .any(|c| matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!' | '\r' | '\n'))
+    {
+        return None;
+    }
+    Some(format!("\"{raw}\" {AGY_STATUSLINE_SINK_ARG} {mode}"))
+}
+
+/// 原生无窗口 Antigravity `statusLine` 回调入口（`elves.exe --agy-statusline-sink rewind|quota`）：
+/// 替代每次冷启 `powershell.exe -EncodedCommand`（单次 ~300–800ms），纯同步读写 stdin/文件系统后立即退出（~5–15ms）。
+pub fn run_agy_statusline_sink(mode: &str) -> anyhow::Result<()> {
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    run_agy_statusline_sink_with_io(mode, &mut stdin, &mut stdout, |key| std::env::var_os(key))
+}
+
+fn run_agy_statusline_sink_with_io<R, W, E>(
+    mode: &str,
+    stdin: &mut R,
+    stdout: &mut W,
+    env_var: E,
+) -> anyhow::Result<()>
+where
+    R: Read,
+    W: Write,
+    E: Fn(&str) -> Option<std::ffi::OsString>,
+{
+    let mut body = Vec::new();
+    stdin
+        .take((MAX_OUTPUT + 1) as u64)
+        .read_to_end(&mut body)
+        .context("读取 AGY statusLine 标准输入失败")?;
+    ensure!(body.len() <= MAX_OUTPUT, "AGY statusLine 负载超过大小上限");
+
+    match mode {
+        "rewind" => {
+            let dir = std::path::PathBuf::from(
+                env_var(SINK_DIR_ENV).context("缺少 ELVES_AGY_REWIND_DIR 环境变量")?,
+            );
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let pid = std::process::id();
+            let rnd = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let id = format!("{ts:016}-{pid}-{rnd}");
+            let tmp = dir.join(format!(".tmp-{id}"));
+            let dst = dir.join(format!("status-{id}.json"));
+            std::fs::write(&tmp, &body).context("写入 AGY /rewind 状态临时文件失败")?;
+            if let Err(err) = std::fs::rename(&tmp, &dst) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err).context("发布 AGY /rewind 状态文件失败");
+            }
+            stdout.write_all(b"elves-rewind")?;
+            stdout.flush()?;
+            Ok(())
+        }
+        "quota" => {
+            let path = std::path::PathBuf::from(
+                env_var(QUOTA_STATUS_ENV).context("缺少 ELVES_AGY_QUOTA_STATUS 环境变量")?,
+            );
+            let pid = std::process::id();
+            let rnd = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let mut tmp_name = path.as_os_str().to_os_string();
+            tmp_name.push(format!(".{pid}.{rnd}"));
+            let tmp = std::path::PathBuf::from(tmp_name);
+            std::fs::write(&tmp, &body).context("写入 AGY 额度状态临时文件失败")?;
+            let mut last_err = None;
+            for attempt in 0..4 {
+                match std::fs::rename(&tmp, &path) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        if attempt < 3 {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err).context("原子替换 AGY 额度状态文件失败");
+            }
+            stdout.write_all(b"elves-quota")?;
+            stdout.flush()?;
+            Ok(())
+        }
+        other => bail!("不支持的 AGY statusLine 回调模式：{other}"),
+    }
+}
+
 // 每次 statusLine 回调写入全新且仅写一次的 `status-<ts>-<pid>-<rand>.json`，避免覆盖轮询中正打开的旧文件导致 Windows 共享锁冲突。
+// 仅在未注册主程序路径（如单元测试）或路径含特殊 Shell 字符时作为兜底使用。
 const WINDOWS_SINK: &str = r#"$ErrorActionPreference='Stop'
 [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
 $body=[Console]::In.ReadToEnd()
@@ -90,27 +214,40 @@ $dst=Join-Path $dir ('status-'+$id+'.json')
 
 const UNIX_SINK: &str = r#"umask 077; d="$ELVES_AGY_REWIND_DIR"; ts=$(date +%s%3N 2>/dev/null || echo "$(date +%s)000"); rnd=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'); id=$(printf '%016s-%s-%s' "$ts" "$$" "${rnd:-0}"); tmp="$d/.tmp-$id"; dst="$d/status-$id.json"; cat > "$tmp" && mv -f "$tmp" "$dst"; printf elves-rewind"#;
 
-fn rewind_settings(windows: bool) -> String {
-    let command = if windows {
-        let bytes: Vec<_> = WINDOWS_SINK
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        format!(
-            "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        )
+fn rewind_settings_with_kind(windows: bool) -> (String, bool) {
+    let (command, uses_native_sink) = if windows {
+        if let Some(native) = native_windows_sink_command("rewind") {
+            (native, true)
+        } else {
+            let bytes: Vec<_> = WINDOWS_SINK
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            (
+                format!(
+                    "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                ),
+                false,
+            )
+        }
     } else {
-        UNIX_SINK.to_owned()
+        (UNIX_SINK.to_owned(), false)
     };
-    json!({
+    let settings = json!({
         "statusLine": { "type": "command", "enabled": true, "command": command },
         // 会话级临时覆写：屏蔽 Vim 模式、altscreen 缓冲和反馈问卷，确保 `/rewind` 按键序列稳定且不改写用户设置。
         "editorMode": "default",
         "altScreenMode": "never",
         "showFeedbackSurvey": false
     })
-    .to_string()
+    .to_string();
+    (settings, uses_native_sink)
+}
+
+#[cfg(test)]
+fn rewind_settings(windows: bool) -> String {
+    rewind_settings_with_kind(windows).0
 }
 
 fn build_command(
@@ -119,9 +256,9 @@ fn build_command(
     cwd: &str,
     linux_cwd: &str,
     directory: &Path,
-) -> anyhow::Result<CommandBuilder> {
+) -> anyhow::Result<(CommandBuilder, bool)> {
     config.validate()?;
-    let settings = rewind_settings(cfg!(windows) && config.is_local());
+    let (settings, uses_native_sink) = rewind_settings_with_kind(cfg!(windows) && config.is_local());
     let mut cmd;
     if config.is_local() {
         cmd = hidden_conpty_command(&config.executable);
@@ -171,11 +308,12 @@ fn build_command(
         ]);
     }
     cmd.env("TERM", "xterm-256color");
-    Ok(cmd)
+    Ok((cmd, uses_native_sink))
 }
 
 struct RewindTerminal {
     config: EnvConfig,
+    uses_native_sink: bool,
     child: Box<dyn Child + Send + Sync>,
     master: Option<Box<dyn MasterPty + Send>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -207,15 +345,16 @@ impl RewindTerminal {
             .context("无法创建 AGY /rewind 后台伪终端")?;
         let mut reader = pair.master.try_clone_reader()?;
         let writer = Arc::new(Mutex::new(pair.master.take_writer()?));
+        let (command, uses_native_sink) = build_command(
+            config,
+            native_id,
+            cwd,
+            linux_cwd,
+            directory.path(),
+        )?;
         let mut child = pair
             .slave
-            .spawn_command(build_command(
-                config,
-                native_id,
-                cwd,
-                linux_cwd,
-                directory.path(),
-            )?)
+            .spawn_command(command)
             .context("无法启动 AGY 后台 TUI 执行 /rewind")?;
         drop(pair.slave);
         let mut wsl_cleanup = WslTempDirCleanup::new(config, directory.path());
@@ -274,6 +413,7 @@ impl RewindTerminal {
         wsl_cleanup.disarm();
         Ok(Self {
             config: config.clone(),
+            uses_native_sink,
             child,
             master: Some(pair.master),
             writer,
@@ -287,9 +427,33 @@ impl RewindTerminal {
 
     fn poll_interval(&self) -> Duration {
         if self.config.is_local() {
-            Duration::from_millis(60)
+            Duration::from_millis(25)
         } else {
-            Duration::from_millis(200)
+            Duration::from_millis(120)
+        }
+    }
+
+    fn quiet_before_confirm(&self) -> Duration {
+        if self.uses_native_sink {
+            NATIVE_QUIET_BEFORE_CONFIRM
+        } else {
+            QUIET_BEFORE_CONFIRM
+        }
+    }
+
+    fn max_drain_before_confirm(&self) -> Duration {
+        if self.uses_native_sink {
+            NATIVE_MAX_DRAIN_BEFORE_CONFIRM
+        } else {
+            MAX_DRAIN_BEFORE_CONFIRM
+        }
+    }
+
+    fn in_place_settle_window(&self) -> Duration {
+        if self.uses_native_sink {
+            NATIVE_IN_PLACE_SETTLE_WINDOW
+        } else {
+            IN_PLACE_SETTLE_WINDOW
         }
     }
 
@@ -377,14 +541,15 @@ impl RewindTerminal {
         // 确认回车前等待在途的阶段 2/3 statusLine 回调落盘静止，避免迟到旧回调污染阶段 4 终态判定。
         let mut last_token = self.snapshot().map(|(_, token)| token);
         let mut last_change = Instant::now();
-        let deadline = Instant::now() + MAX_DRAIN_BEFORE_CONFIRM;
+        let quiet = self.quiet_before_confirm();
+        let deadline = Instant::now() + self.max_drain_before_confirm();
         while Instant::now() < deadline {
             self.check_alive("等待回调稳定", true)?;
             let current = self.snapshot().map(|(_, token)| token);
             if current != last_token {
                 last_token = current;
                 last_change = Instant::now();
-            } else if last_change.elapsed() >= QUIET_BEFORE_CONFIRM {
+            } else if last_change.elapsed() >= quiet {
                 break;
             }
             std::thread::sleep(self.poll_interval());
@@ -392,7 +557,26 @@ impl RewindTerminal {
         Ok(last_token)
     }
 
-    fn execute(&mut self, native_id: &str, expected_text: &str) -> anyhow::Result<RewindOutcome> {
+    fn graceful_exit_and_drop(mut self, relaxed: bool) {
+        // 留出落盘窗口，并用 Esc + Ctrl+C 优雅退出（绝不再发回车，避免误提交已回填进输入框的旧消息）。
+        let initial_wait = if relaxed { 250 } else { 80 };
+        let ctrl_c_gap = if relaxed { 150 } else { 60 };
+        let poll_ms = if relaxed { 50 } else { 20 };
+        std::thread::sleep(Duration::from_millis(initial_wait));
+        let _ = self.send(b"\x1b\x03");
+        std::thread::sleep(Duration::from_millis(ctrl_c_gap));
+        let _ = self.send(b"\x03");
+        let exit_deadline = Instant::now() + GRACEFUL_EXIT_TIMEOUT;
+        while Instant::now() < exit_deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(poll_ms));
+        }
+        drop(self);
+    }
+
+    fn execute(mut self, native_id: &str, expected_text: &str) -> anyhow::Result<RewindOutcome> {
         let expected_snippet = expected_rewind_snippet(expected_text);
         // 阶段 1：等待目标会话恢复并进入空闲态；若首次在 TUI 打开该目录触发信任提示，按确认继续。
         let init_deadline = Instant::now() + INIT_TIMEOUT;
@@ -422,8 +606,15 @@ impl RewindTerminal {
             std::thread::sleep(self.poll_interval());
         }
 
-        // 阶段 2：发送 `/rewind`，等待面板明确停留在 `> (current)`，并核对末条待回退消息与目标文本一致。
-        std::thread::sleep(Duration::from_millis(200));
+        // 阶段 2：等待主输入区横线就绪（最多 150ms）后发送 `/rewind`，替代无条件 200ms 干等。
+        let prompt_ready_deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < prompt_ready_deadline {
+            if self.plain_output().contains("────") {
+                std::thread::sleep(Duration::from_millis(40));
+                break;
+            }
+            std::thread::sleep(self.poll_interval());
+        }
         self.clear_output();
         self.send(b"\x15/rewind\r")?;
         let picker_deadline = Instant::now() + PICKER_TIMEOUT;
@@ -472,6 +663,7 @@ impl RewindTerminal {
         self.clear_output();
         self.send(b"\r")?;
         let confirm_deadline = Instant::now() + CONFIRM_TIMEOUT;
+        let settle_window = self.in_place_settle_window();
         let mut first_in_place_at: Option<Instant> = None;
         let outcome = loop {
             // 回车确认后 `/rewind` 已不可逆，仅检查子进程是否异常退出，不再因偶发状态栏提示误中止。
@@ -488,7 +680,7 @@ impl RewindTerminal {
                     }
                     if conv == native_id && is_rewind_completed_prompt(&plain) {
                         let started = *first_in_place_at.get_or_insert_with(Instant::now);
-                        if started.elapsed() >= IN_PLACE_SETTLE_WINDOW {
+                        if started.elapsed() >= settle_window {
                             break RewindOutcome::RewoundInPlace;
                         }
                     } else {
@@ -503,17 +695,25 @@ impl RewindTerminal {
             std::thread::sleep(self.poll_interval());
         };
 
-        // 留出落盘窗口，并用 Esc + Ctrl+C 优雅退出（绝不再发回车，避免误提交已回填进输入框的旧消息）。
-        std::thread::sleep(Duration::from_millis(250));
-        let _ = self.send(b"\x1b\x03");
-        std::thread::sleep(Duration::from_millis(150));
-        let _ = self.send(b"\x03");
-        let exit_deadline = Instant::now() + GRACEFUL_EXIT_TIMEOUT;
-        while Instant::now() < exit_deadline {
-            if self.child.try_wait()?.is_some() {
-                break;
+        match outcome {
+            RewindOutcome::ClearedToNewSession => {
+                // 单轮回退已将 TUI 清空为新会话，后续 ACP `session/new` 使用全新 native_id，
+                // 不与旧 TUI 争用原会话锁；将旧 TUI 优雅退出移交后台线程异步收尾，避免阻塞发新消息。
+                // 必须捕获当前 Tokio 运行时句柄并在后台线程中 enter()，否则 WSL 实例的 `cleanup_wsl_dir_path`
+                // 因 `Handle::try_current()` 返回 None 而静默跳过，导致 `/tmp/elves-agy-rewind-*` 目录泄漏。
+                let runtime = tokio::runtime::Handle::try_current().ok();
+                // 若后台线程创建失败，闭包被丢弃时同样会自动触发 RewindTerminal::drop 强制回收旧 TUI 与作业对象。
+                let _ = std::thread::Builder::new()
+                    .name("agy-rewind-cleanup".into())
+                    .spawn(move || {
+                        let _rt_guard = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                        self.graceful_exit_and_drop(true);
+                    });
             }
-            std::thread::sleep(Duration::from_millis(50));
+            RewindOutcome::RewoundInPlace => {
+                // 多轮原位回退必须同步等旧 TUI 退出并释放原会话 presence 锁，再由后续 ACP `session/resume` 接管。
+                self.graceful_exit_and_drop(false);
+            }
         }
         Ok(outcome)
     }
@@ -752,5 +952,65 @@ mod tests {
         let bytes = b"\x1b[1;37mRewind\x1b[1CConversation\x1b[0m \x1b[32m>\x1b[1C(current)\x1b[0m enter\x1b[1CSelect";
         let plain = strip_ansi(bytes);
         assert!(is_rewind_picker_at_current(&plain));
+    }
+
+    #[test]
+    fn native_sink_command_quotes_spaces_and_rejects_shell_metachars() {
+        let ok = native_windows_sink_command_for(
+            Path::new(r"C:\Program Files\Elves\elves.exe"),
+            "rewind",
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            r#""C:\Program Files\Elves\elves.exe" --agy-statusline-sink rewind"#
+        );
+        assert!(
+            native_windows_sink_command_for(Path::new(r"C:\Elves\elves.exe"), "quota").is_some()
+        );
+        assert!(
+            native_windows_sink_command_for(Path::new(r"C:\Elves\elves.exe"), "other").is_none()
+        );
+        assert!(
+            native_windows_sink_command_for(Path::new(r"C:\Elves&calc\elves.exe"), "rewind")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn native_sink_writes_rewind_and_replaces_quota_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        let mut body = &b"{\"agent_state\":\"idle\",\"conversation_id\":\"abc\"}"[..];
+        run_agy_statusline_sink_with_io("rewind", &mut body, &mut out, |k| {
+            (k == SINK_DIR_ENV).then(|| temp.path().as_os_str().to_os_string())
+        })
+        .unwrap();
+        assert_eq!(out, b"elves-rewind");
+        let files: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(files.len(), 1);
+        let name = files[0].file_name().to_string_lossy().into_owned();
+        assert!(name.starts_with("status-") && name.ends_with(".json"));
+        assert_eq!(
+            std::fs::read_to_string(files[0].path()).unwrap(),
+            r#"{"agent_state":"idle","conversation_id":"abc"}"#
+        );
+
+        let quota_file = temp.path().join("quota-status.json");
+        std::fs::write(&quota_file, r#"{"old":true}"#).unwrap();
+        let mut out_q = Vec::new();
+        let mut body_q = &b"{\"quota\":100}"[..];
+        run_agy_statusline_sink_with_io("quota", &mut body_q, &mut out_q, |k| {
+            (k == QUOTA_STATUS_ENV).then(|| quota_file.as_os_str().to_os_string())
+        })
+        .unwrap();
+        assert_eq!(out_q, b"elves-quota");
+        assert_eq!(
+            std::fs::read_to_string(&quota_file).unwrap(),
+            r#"{"quota":100}"#
+        );
     }
 }

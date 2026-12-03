@@ -179,6 +179,10 @@ pub fn set_service_executable(path: std::path::PathBuf) {
     let _ = SERVICE_EXECUTABLE.set(path);
 }
 
+pub(crate) fn service_executable() -> Option<std::path::PathBuf> {
+    SERVICE_EXECUTABLE.get().cloned()
+}
+
 pub fn owns_service() -> bool {
     #[cfg(windows)]
     {
@@ -343,6 +347,7 @@ struct ClientShutdownPlan {
 const NON_CLIENT_ELVES_FLAGS: &[&str] = &[
     "--harness-service",
     elves_core::local_proxy_service::PROXY_SERVICE_ARG,
+    crate::AGY_STATUSLINE_SINK_ARG,
     "--prepare-shutdown",
     "--install-harness-upgrade",
     "--migrate-legacy-data",

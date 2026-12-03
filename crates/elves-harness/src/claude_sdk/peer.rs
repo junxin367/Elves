@@ -26,6 +26,9 @@ use super::state::{AnswerError, Observed, PeerState, Phase, Signal};
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const CLI_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const READER_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+// 回退兜底路径在 `claude_shared.py` 内包含 `initialize(60s) + rewind_conversation(30s) + wait(20s)`，
+// 独立超时上限必须覆盖该链路，避免慢 WSL 环境下 Rust 侧 30s 提前误报超时。
+const READER_REWIND_TIMEOUT: Duration = Duration::from_secs(120);
 /// 写入 CLI 后等待 `command_lifecycle: queued` 回执的时间；回执通常在几毫秒内到达。
 const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 /// 等待宿主的第一帧（host_hello 或 host_exit）；新启动时包含宿主和 CLI 自身的启动时间。
@@ -140,7 +143,71 @@ struct ReaderConn {
     generation: u64,
 }
 
-type CliWaiters = StdMutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>;
+#[derive(Debug)]
+enum CliControlFailure {
+    Refused(String),
+    Disconnected(String),
+}
+
+impl From<CliControlFailure> for String {
+    fn from(value: CliControlFailure) -> Self {
+        match value {
+            CliControlFailure::Refused(msg) | CliControlFailure::Disconnected(msg) => msg,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CliControlError {
+    NotSent(String),
+    Refused(String),
+    Unknown(String),
+}
+
+/// 与 `claude_shared.py` 的 `REWIND_REFUSALS` 保持完全一致的原生拒绝原因映射；均为确定未修改历史（`not_sent = true`）。
+fn rewind_refusal_error(reason: Option<&str>) -> PeerError {
+    let Some(reason) = reason.filter(|s| !s.is_empty()) else {
+        return PeerError::new(
+            "EUNSUPPORTED",
+            "当前原版 Claude 未接受结构化回退，未修改历史",
+            true,
+        );
+    };
+    let (code, message) = match reason {
+        "target_not_found" => (
+            "ESTALE",
+            "原生会话里找不到要编辑的消息（可能已被压缩或回退），请刷新后重试",
+        ),
+        "stale_target" | "unseen_later_turn" => (
+            "ESTALE",
+            "原生会话有网页尚未显示的新内容，请刷新后重新编辑",
+        ),
+        "state_changed" => ("ESTALE", "原生会话状态已变化，请刷新后重新编辑"),
+        "turn_running" => ("EBUSY", "Claude 仍在执行，请等待结束后再编辑"),
+        "commands_queued" => ("EBUSY", "Claude 仍有排队中的输入，请等待处理后再编辑"),
+        "prompt_pending" => ("EBUSY", "Claude 仍有待处理的输入，请等待处理后再编辑"),
+        "usage_limited" => ("EBUSY", "当前用量受限，原版暂不允许回退"),
+        "poll_tool_result_target" | "target_splits_tool_call" => (
+            "EUNSUPPORTED",
+            "该消息位于工具调用过程中，原版不支持从这里编辑",
+        ),
+        "delivered_poll_events_in_range" => (
+            "EUNSUPPORTED",
+            "该消息之后有已送达的后台事件，原版不支持从这里编辑",
+        ),
+        "persist_failed" => ("ESESSION", "原版未能保存回退记录，未修改历史"),
+        other => {
+            return PeerError::new(
+                "EUNSUPPORTED",
+                format!("原版 Claude 拒绝回退（{other}），未修改历史"),
+                true,
+            );
+        }
+    };
+    PeerError::new(code, message, true)
+}
+
+type CliWaiters = StdMutex<HashMap<String, oneshot::Sender<Result<Value, CliControlFailure>>>>;
 type ReaderWaiters = StdMutex<HashMap<String, oneshot::Sender<Result<Value, ReaderFailure>>>>;
 
 /// 读取器操作失败：`not_sent` 说明请求是否明确没有生效（读取器回执里的标记；本地连接问题按未送达或未知区分）。
@@ -170,6 +237,8 @@ struct Inner {
     selection: StdMutex<(String, String)>,
     state: StdMutex<PeerState>,
     cli: Mutex<Option<Cli>>,
+    /// 宿主通过 `host_hello.pid` 报告的当前受控 CLI 进程号；供原地 `rewind_conversation` 核对外部占用时豁免自身。
+    cli_pid: StdMutex<Option<u32>>,
     /// 停止 CLI 与启动 CLI 互斥：停止要等 CLI 真正退出才算完成，期间不能有人去启动（连上还没退净的宿主）。
     lifecycle: Mutex<()>,
     cli_generation: AtomicU64,
@@ -247,6 +316,7 @@ pub(super) fn start(
         state: StdMutex::new(PeerState::new(Vec::new())),
         spec,
         cli: Mutex::new(None),
+        cli_pid: StdMutex::new(None),
         lifecycle: Mutex::new(()),
         cli_generation: AtomicU64::new(0),
         cli_pending: StdMutex::new(HashMap::new()),
@@ -548,6 +618,14 @@ impl Inner {
 
     /// 确保与 CLI 的通道可用；返回是否已连上 CLI。`attach_only` 时只接入已有宿主。
     async fn ensure_cli(self: &Arc<Self>, attach_only: bool) -> Result<bool, PeerError> {
+        self.ensure_cli_with_selection(attach_only, true).await
+    }
+
+    async fn ensure_cli_with_selection(
+        self: &Arc<Self>,
+        attach_only: bool,
+        apply_selection: bool,
+    ) -> Result<bool, PeerError> {
         // 正在停止的 CLI 还没退净时不能去连它的宿主；等停止完成，启动期间也不让空闲回收等停止插进来。
         let _lifecycle = self.lifecycle.lock().await;
         let mut guard = self.cli.lock().await;
@@ -634,7 +712,9 @@ impl Inner {
             )
         })?;
         let initialized_at = started.elapsed();
-        self.reapply_selection().await;
+        if apply_selection {
+            self.reapply_selection().await;
+        }
         if !attach_only {
             let ms = |duration: Duration| duration.as_millis() as u64;
             diagnose(
@@ -649,31 +729,175 @@ impl Inner {
         Ok(true)
     }
 
-    /// CLI 重新启动后恢复用户在网页里选择的模型和思考深度。
+    /// CLI 重新启动后并行恢复用户在网页里选择的模型和思考深度。
     async fn reapply_selection(self: &Arc<Self>) {
         let (model, effort) = lock(&self.selection).clone();
-        if !model.is_empty()
-            && model != "default"
-            && let Ok(response) = self
-                .cli_control("set_model", json!({"model":model}), CLI_CONTROL_TIMEOUT)
-                .await
-            && let Some(actual) = response["model"].as_str()
-        {
-            self.state(|state| state.actual.model = actual.to_owned());
+        let want_model = !model.is_empty() && model != "default";
+        let want_effort = !effort.is_empty();
+        if !want_model && !want_effort {
+            return;
         }
-        if !effort.is_empty()
-            && self
-                .cli_control(
+        let model_fut = async {
+            if want_model {
+                self.cli_control("set_model", json!({"model":model}), CLI_CONTROL_TIMEOUT)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        };
+        let effort_fut = async {
+            if want_effort {
+                self.cli_control(
                     "apply_flag_settings",
                     json!({"settings":{"effortLevel":effort}}),
                     CLI_CONTROL_TIMEOUT,
                 )
                 .await
                 .is_ok()
+            } else {
+                false
+            }
+        };
+        let (model_res, effort_ok) = tokio::join!(model_fut, effort_fut);
+        if let Some(response) = model_res
+            && let Some(actual) = response["model"].as_str()
         {
-            self.state(|state| state.actual.effort = effort.clone());
+            self.state(|state| state.actual.model = actual.to_owned());
+        }
+        if effort_ok {
+            self.state(|state| state.actual.effort = effort.to_owned());
         }
         self.bump();
+    }
+
+    /// 历史消息原地回退成功后应用目标模型与思考深度：
+    /// - `fresh_cli == true`（冷会话刚拉起新 CLI）：直接基于最新 `self.selection` 下发非默认项，不先下发旧选择；
+    /// - `fresh_cli == false`（热会话复用存活 CLI）：支持切回 `"default"` / `""` 模型及下发 `{"effortLevel": null}`
+    ///   清除既有思考深度；任一显式请求失败均向上报错，不再静默吞错。
+    async fn apply_edit_selection(
+        self: &Arc<Self>,
+        request: &Value,
+        fresh_cli: bool,
+    ) -> Result<(), String> {
+        let (target_model, target_effort) = lock(&self.selection).clone();
+        let (actual_model, actual_effort) =
+            self.state(|state| (state.actual.model.clone(), state.actual.effort.clone()));
+        let explicit_model = request["model"].as_str();
+        let explicit_effort = request["effort"].as_str();
+
+        let model_cmd = if fresh_cli {
+            if !target_model.is_empty() && target_model != "default" {
+                Some((target_model.clone(), json!({"model": target_model})))
+            } else {
+                None
+            }
+        } else if let Some(m) = explicit_model {
+            if m.is_empty() || m == "default" {
+                if !actual_model.is_empty() && actual_model != "default" {
+                    let fields = if m.is_empty() {
+                        json!({})
+                    } else {
+                        json!({"model": m})
+                    };
+                    Some((m.to_owned(), fields))
+                } else {
+                    None
+                }
+            } else if actual_model != m {
+                Some((m.to_owned(), json!({"model": m})))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let effort_cmd = if fresh_cli {
+            if !target_effort.is_empty() {
+                Some((
+                    target_effort.clone(),
+                    json!({"settings": {"effortLevel": target_effort}}),
+                ))
+            } else {
+                None
+            }
+        } else if let Some(e) = explicit_effort {
+            if e.is_empty() {
+                if !actual_effort.is_empty() {
+                    Some((
+                        String::new(),
+                        json!({"settings": {"effortLevel": Value::Null}}),
+                    ))
+                } else {
+                    None
+                }
+            } else if actual_effort != e {
+                Some((e.to_owned(), json!({"settings": {"effortLevel": e}})))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if model_cmd.is_none() && effort_cmd.is_none() {
+            return Ok(());
+        }
+        let model_fut = async {
+            if let Some((target, fields)) = model_cmd {
+                self.cli_control("set_model", fields, CLI_CONTROL_TIMEOUT)
+                    .await
+                    .map(|response| {
+                        let actual = response["model"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or(target);
+                        Some(actual)
+                    })
+            } else {
+                Ok(None)
+            }
+        };
+        let effort_fut = async {
+            if let Some((target, fields)) = effort_cmd {
+                self.cli_control("apply_flag_settings", fields, CLI_CONTROL_TIMEOUT)
+                    .await
+                    .map(|_| Some(target))
+            } else {
+                Ok(None)
+            }
+        };
+        let (model_res, effort_res) = tokio::join!(model_fut, effort_fut);
+        let mut updated = false;
+        let mut first_err: Option<String> = None;
+        match model_res {
+            Ok(Some(actual)) => {
+                self.state(|state| state.actual.model = actual);
+                updated = true;
+            }
+            Ok(None) => {}
+            Err(err) => first_err = Some(err),
+        }
+        match effort_res {
+            Ok(Some(actual)) => {
+                self.state(|state| state.actual.effort = actual);
+                updated = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if updated {
+            self.bump();
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn explain_exit(&self, fallback: String) -> String {
@@ -740,7 +964,7 @@ impl Inner {
         &self,
         subtype: &str,
         mut fields: Value,
-    ) -> Result<(String, oneshot::Receiver<Result<Value, String>>), PeerError> {
+    ) -> Result<(String, oneshot::Receiver<Result<Value, CliControlFailure>>), PeerError> {
         let id = uuid::Uuid::new_v4().to_string();
         let (sender, receiver) = oneshot::channel();
         lock(&self.cli_pending).insert(id.clone(), sender);
@@ -755,6 +979,40 @@ impl Inner {
         }
     }
 
+    /// 向 CLI 发控制请求并区分“未发送 / 原生明确拒绝 / 已发出但结果未知”。
+    async fn cli_control_detailed(
+        &self,
+        subtype: &str,
+        fields: Value,
+        timeout: Duration,
+    ) -> Result<Value, CliControlError> {
+        let (id, receiver) = self
+            .begin_cli_control(subtype, fields)
+            .await
+            .map_err(|failure| {
+                if failure.not_sent {
+                    CliControlError::NotSent(failure.message)
+                } else {
+                    CliControlError::Unknown(failure.message)
+                }
+            })?;
+        let outcome = match tokio::time::timeout(timeout, receiver).await {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(CliControlFailure::Refused(message)))) => Err(CliControlError::Refused(message)),
+            Ok(Ok(Err(CliControlFailure::Disconnected(message)))) => {
+                Err(CliControlError::Unknown(message))
+            }
+            Ok(Err(_)) => Err(CliControlError::Unknown(
+                "Claude 控制请求已派发，连接已关闭".to_owned(),
+            )),
+            Err(_) => Err(CliControlError::Unknown(
+                "Claude 控制请求已派发，回执等待超时".to_owned(),
+            )),
+        };
+        lock(&self.cli_pending).remove(&id);
+        outcome
+    }
+
     /// 向 CLI 发控制请求并等待它的回执；返回回执里的 `response`。
     async fn cli_control(
         &self,
@@ -762,23 +1020,20 @@ impl Inner {
         fields: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let (id, receiver) = self
-            .begin_cli_control(subtype, fields)
+        self.cli_control_detailed(subtype, fields, timeout)
             .await
-            .map_err(|failure| failure.message)?;
-        let outcome = match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("Claude 控制请求已派发，连接已关闭".to_owned()),
-            Err(_) => Err("Claude 控制请求已派发，回执等待超时".to_owned()),
-        };
-        lock(&self.cli_pending).remove(&id);
-        outcome
+            .map_err(|err| match err {
+                CliControlError::NotSent(msg)
+                | CliControlError::Refused(msg)
+                | CliControlError::Unknown(msg) => msg,
+            })
     }
 
     async fn on_cli_frame(self: &Arc<Self>, generation: u64, frame: Value) {
         self.touch_activity();
         match frame["type"].as_str() {
             Some("host_hello") => {
+                *lock(&self.cli_pid) = frame["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
                 *lock(&self.link) = Link::Attached;
                 self.link_changed.notify_waiters();
                 self.state(|state| state.set_alive(true, now_ms()));
@@ -827,10 +1082,12 @@ impl Inner {
                     let result = if response["subtype"] == "success" {
                         Ok(response["response"].clone())
                     } else {
-                        Err(response["error"]
-                            .as_str()
-                            .unwrap_or("原生请求失败")
-                            .to_owned())
+                        Err(CliControlFailure::Refused(
+                            response["error"]
+                                .as_str()
+                                .unwrap_or("原生请求失败")
+                                .to_owned(),
+                        ))
                     };
                     let _ = sender.send(result);
                 }
@@ -919,12 +1176,13 @@ impl Inner {
                 return;
             }
         }
+        *lock(&self.cli_pid) = None;
         *lock(&self.link) = Link::Gone;
         self.link_changed.notify_waiters();
         self.state(|state| state.set_alive(false, now_ms()));
         let detail = self.explain_exit("Claude 进程已退出".to_owned());
         for (_, sender) in lock(&self.cli_pending).drain() {
-            let _ = sender.send(Err(detail.clone()));
+            let _ = sender.send(Err(CliControlFailure::Disconnected(detail.clone())));
         }
         lock(&self.acks).clear();
         self.exited.notify_waiters();
@@ -1041,12 +1299,30 @@ impl Inner {
     }
 
     async fn reader_control(self: &Arc<Self>, request: Value) -> Result<Value, ReaderFailure> {
+        self.reader_control_with_timeout(request, READER_CONTROL_TIMEOUT)
+            .await
+    }
+
+    async fn reader_control_with_timeout(
+        self: &Arc<Self>,
+        request: Value,
+        timeout: Duration,
+    ) -> Result<Value, ReaderFailure> {
         self.ensure_reader().await?;
-        self.reader_request(request).await
+        self.reader_request_with_timeout(request, timeout).await
     }
 
     /// 只写给当前读取器，不触发重新启动：用于初始化本身，以及不应为它等待读取器启动的显示信号。
     async fn reader_request(&self, request: Value) -> Result<Value, ReaderFailure> {
+        self.reader_request_with_timeout(request, READER_CONTROL_TIMEOUT)
+            .await
+    }
+
+    async fn reader_request_with_timeout(
+        &self,
+        request: Value,
+        timeout: Duration,
+    ) -> Result<Value, ReaderFailure> {
         let id = uuid::Uuid::new_v4().to_string();
         let (sender, receiver) = oneshot::channel();
         lock(&self.reader_pending).insert(id.clone(), sender);
@@ -1063,7 +1339,7 @@ impl Inner {
             }
         };
         let outcome = if sent {
-            match tokio::time::timeout(READER_CONTROL_TIMEOUT, receiver).await {
+            match tokio::time::timeout(timeout, receiver).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(ReaderFailure::local("Claude 历史读取器连接已关闭", false)),
                 Err(_) => Err(ReaderFailure::local("Claude 历史读取器回执等待超时", false)),
@@ -1295,10 +1571,20 @@ impl Inner {
         Ok(registered)
     }
 
+    fn emit_edit_progress(&self, stage: &str) {
+        let _ = self
+            .out
+            .send(json!({"type":"shared_edit_progress","stage":stage}));
+    }
+
     /// 编辑历史消息：回退到目标消息之前，再把修改后的内容作为新消息发送。
     ///
-    /// 用户要求：只在完全空闲时允许；回退由原生 `rewind_conversation` 结构化接口完成，不模拟 /rewind 菜单按键；
-    /// 回退前先让自己的 CLI 退出，使回退进程独占这份记录；失败时如实区分“未修改”和“结果未知”。
+    /// 用户要求（2026-12-03）优化响应速度：
+    /// - 仅在完全空闲且无后台任务时允许；仍使用原生 `rewind_conversation` 结构化接口，不模拟 `/rewind` 菜单按键；
+    /// - 热会话（已有存活 CLI 且宿主上报了受控 PID）不再停机/启短命进程/重启，而是经读取器持有跨进程编辑锁并核验无外部进程占用后，
+    ///   直接在存活 CLI 上发送 `rewind_conversation`（真实 CLI 实测回执 ~0.01s）再按需增量更新模型/思考深度并发送；
+    /// - 冷会话（CLI 未运行）先加锁核验无外部占用，再只启动 1 次正式 CLI 原地回退并发送，省去短命回退进程的二次冷启；
+    /// - 宿主未上报 PID 时自动回退到原有的停机交接路径，并匹配 120s 独立读取器超时；失败仍严格区分“未修改”和“结果未知”。
     async fn edit_message(self: &Arc<Self>, request: &Value) -> Reply {
         let client_id = request["client_id"].as_str().unwrap_or("").to_owned();
         if client_id.is_empty() {
@@ -1326,7 +1612,12 @@ impl Inner {
                 true,
             ));
         }
-        if self.alive() {
+
+        let was_alive = self.alive();
+        let own_pid = *lock(&self.cli_pid);
+        let used_in_place = if was_alive && own_pid.is_none() {
+            // 防御性兼容：若宿主未提供受控 PID，无法在持有者列表里安全豁免自身，沿用原停机交接路径并放宽读取器超时。
+            self.emit_edit_progress("rewinding");
             self.stop_cli().await;
             if self.alive() {
                 return Err(PeerError::new(
@@ -1335,11 +1626,107 @@ impl Inner {
                     true,
                 ));
             }
-        }
-        self.reader_control(json!({"subtype":"sdk_rewind","target":prepared["target"],
-            "last_seen":prepared["last_seen"],"cwd":prepared["cwd"],"history_head":request["history_head"]}))
+            self.reader_control_with_timeout(
+                json!({"subtype":"sdk_rewind","target":prepared["target"],
+                    "last_seen":prepared["last_seen"],"cwd":prepared["cwd"],"history_head":request["history_head"]}),
+                READER_REWIND_TIMEOUT,
+            )
             .await
             .map_err(reader_error)?;
+            false
+        } else {
+            let allowed_pid = if was_alive {
+                json!(own_pid)
+            } else {
+                Value::Null
+            };
+            self.reader_control(json!({
+                "subtype": "sdk_edit_lock_acquire",
+                "allowed_pid": allowed_pid,
+                "history_head": request["history_head"]
+            }))
+            .await
+            .map_err(reader_error)?;
+
+            if !was_alive {
+                self.emit_edit_progress("reconnecting");
+                // 冷会话先跳过旧 selection 恢复，待 rewind_conversation 确认后再一次性下发本次编辑目标设置；
+                // 若回退被拒，则在释放锁后补齐旧 selection 保持新空闲 CLI 状态一致。
+                if let Err(failure) = self.ensure_cli_with_selection(false, false).await {
+                    let _ = self
+                        .reader_control(json!({"subtype":"sdk_edit_lock_release","rewound":false}))
+                        .await;
+                    return Err(failure);
+                }
+            }
+            self.emit_edit_progress("rewinding");
+            let rewind_outcome = self
+                .cli_control_detailed(
+                    "rewind_conversation",
+                    json!({
+                        "target_message_uuid": prepared["target"],
+                        "last_seen_user_message_uuid": prepared["last_seen"],
+                    }),
+                    CLI_CONTROL_TIMEOUT,
+                )
+                .await;
+            match rewind_outcome {
+                Ok(value) if value["rewound"] == true => {
+                    // 跳过发送前的冗余全量历史快照推送，减少大会话序列化开销并避免前端提前卸载编辑框；
+                    // 若后续设置模型或发送失败，在失败分支显式调用 self.sync() 补发权威回退快照。
+                    let _ = self
+                        .reader_control(json!({
+                            "subtype": "sdk_edit_lock_release",
+                            "rewound": true,
+                            "target": prepared["target"],
+                            "emit_snapshot": false,
+                        }))
+                        .await;
+                }
+                Ok(value) => {
+                    let _ = self
+                        .reader_control(json!({"subtype":"sdk_edit_lock_release","rewound":false}))
+                        .await;
+                    if !was_alive {
+                        self.reapply_selection().await;
+                    }
+                    return Err(rewind_refusal_error(value["reason"].as_str()));
+                }
+                Err(CliControlError::NotSent(message)) => {
+                    let _ = self
+                        .reader_control(json!({"subtype":"sdk_edit_lock_release","rewound":false}))
+                        .await;
+                    if !was_alive && self.alive() {
+                        self.reapply_selection().await;
+                    }
+                    return Err(PeerError::plain(message, true));
+                }
+                Err(CliControlError::Refused(message)) => {
+                    let _ = self
+                        .reader_control(json!({"subtype":"sdk_edit_lock_release","rewound":false}))
+                        .await;
+                    if !was_alive {
+                        self.reapply_selection().await;
+                    }
+                    return Err(PeerError::new(
+                        "EUNSUPPORTED",
+                        format!("当前原版 Claude 未接受结构化回退（{message}），未修改历史"),
+                        true,
+                    ));
+                }
+                Err(CliControlError::Unknown(_)) => {
+                    let _ = self
+                        .reader_control(json!({"subtype":"sdk_edit_lock_release","rewound":false}))
+                        .await;
+                    return Err(PeerError::plain(
+                        "原生回退结果未知，修改后的消息未发送，请刷新核对历史",
+                        false,
+                    ));
+                }
+            }
+            true
+        };
+
         // 回退已被原生确认：此后的失败都是“历史已回退，修改后的消息未发送”。
         {
             let mut selection = lock(&self.selection);
@@ -1350,6 +1737,17 @@ impl Inner {
                 selection.1 = effort.to_owned();
             }
         }
+        if used_in_place
+            && let Err(err) = self.apply_edit_selection(request, !was_alive).await
+        {
+            let _ = self.sync().await;
+            return Err(PeerError::new(
+                "ESESSION",
+                format!("历史已回退，但应用模型或思考深度失败（{err}）；修改后的消息未发送，可直接重新发送"),
+                true,
+            ));
+        }
+        self.emit_edit_progress("sending");
         let send = json!({"subtype":"shared_send","client_id":client_id,"content":prepared["content"],
             "steer":false,"idle_only":false});
         match self.send(&send).await {
@@ -1357,12 +1755,22 @@ impl Inner {
                 result["reverted"] = json!(true);
                 Ok(result)
             }
-            Err(failure) if failure.not_sent => Err(PeerError::new(
-                "ESESSION",
-                "历史已回退，但原生会话未能重新启动；修改后的消息未发送，可直接重新发送",
-                true,
-            )),
-            Err(failure) => Err(failure),
+            Err(failure) if failure.not_sent => {
+                if used_in_place {
+                    let _ = self.sync().await;
+                }
+                Err(PeerError::new(
+                    "ESESSION",
+                    "历史已回退，但原生会话未能重新启动；修改后的消息未发送，可直接重新发送",
+                    true,
+                ))
+            }
+            Err(failure) => {
+                if used_in_place {
+                    let _ = self.sync().await;
+                }
+                Err(failure)
+            }
         }
     }
 
@@ -1408,7 +1816,11 @@ impl Inner {
             () = self.wait_idle() => None,
             () = tokio::time::sleep(INTERRUPT_WAIT) => {
                 // 等待的最后一刻再看一眼，避免回执与超时恰好同时到达时误杀。
-                if self.state(|state| state.busy()) { Some(Ok(Err("Claude 没有响应停止请求".to_owned()))) } else { None }
+                if self.state(|state| state.busy()) {
+                    Some(Ok(Err(CliControlFailure::Disconnected("Claude 没有响应停止请求".to_owned()))))
+                } else {
+                    None
+                }
             }
         };
         lock(&self.cli_pending).remove(&id);
@@ -1856,6 +2268,10 @@ mod tests {
                         )]
                     }
                     "set_permission_mode" => vec![success(id, json!({"mode":request["mode"]}))],
+                    "rewind_conversation" if request["target_message_uuid"] == "refuse" => {
+                        vec![success(id, json!({"rewound":false,"reason":"stale_target"}))]
+                    }
+                    "rewind_conversation" => vec![success(id, json!({"rewound":true}))],
                     _ => vec![success(id, json!({}))],
                 }
             }
@@ -2033,6 +2449,19 @@ mod tests {
                             json!({"content":[{"type":"text","text":request["prompt"]}],"target":request["native_user_id"],
                                 "last_seen":"last-1","cwd":"/work"}),
                         )),
+                        "sdk_edit_lock_acquire" if request["history_head"] == "occupied" => {
+                            out.push(json!({"type":"control_response","response":{
+                                "subtype":"error","request_id":id,"code":"ESESSIONOPEN",
+                                "error":"原生会话仍在其他 CLI 中打开，未修改历史","not_sent":true
+                            }}));
+                        }
+                        "sdk_edit_lock_acquire" => out.push(success(id, json!({"locked":true}))),
+                        "sdk_edit_lock_release" => {
+                            if request["rewound"] == true {
+                                *lock(&log.rewound_at) = Some(tokio::time::Instant::now());
+                            }
+                            out.push(success(id, json!({"released":true})));
+                        }
                         "sdk_rewind" if request["target"] == "refuse" => out.push(failure(id, "refused")),
                         "sdk_rewind" => {
                             *lock(&log.rewound_at) = Some(tokio::time::Instant::now());
@@ -2936,7 +3365,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn editing_stops_the_cli_rewinds_the_history_and_resends_the_new_text() {
+    async fn editing_rewinds_live_cli_in_place_without_stopping_or_respawning() {
         let mut upper = Upper::start(Arc::new(finishing_cli), false, Duration::from_secs(600));
         upper.initialize(json!({})).await;
         assert_eq!(
@@ -2951,12 +3380,16 @@ mod tests {
         assert_eq!(response["subtype"], "success", "{response}");
         assert_eq!(response["response"]["reverted"], true);
         let cli = upper.cli_log();
-        let stop = cli
+        assert!(
+            !cli.iter().any(|f| f["type"] == "host_stop"),
+            "热会话原地回退不应停止存活 CLI"
+        );
+        let rewind_pos = cli
             .iter()
-            .position(|f| f["type"] == "host_stop")
-            .expect("回退前必须先让自己的 CLI 退出");
+            .position(|f| f["request"]["subtype"] == "rewind_conversation")
+            .expect("存活 CLI 应直接收到 rewind_conversation");
         let resend = cli.iter().rposition(|f| f["type"] == "user").unwrap();
-        assert!(stop < resend);
+        assert!(rewind_pos < resend);
         assert_eq!(cli[resend]["message"]["content"][0]["text"], "改后的内容");
         let reader: Vec<_> = upper
             .reader_log()
@@ -2964,18 +3397,121 @@ mod tests {
             .map(|r| r["subtype"].as_str().unwrap().to_owned())
             .collect();
         let prepare = reader.iter().position(|r| r == "sdk_edit_prepare").unwrap();
-        let rewind = reader.iter().position(|r| r == "sdk_rewind").unwrap();
-        assert!(prepare < rewind);
+        let acquire = reader
+            .iter()
+            .position(|r| r == "sdk_edit_lock_acquire")
+            .unwrap();
+        let release = reader
+            .iter()
+            .position(|r| r == "sdk_edit_lock_release")
+            .unwrap();
+        assert!(prepare < acquire && acquire < release);
+        // 核对锁请求带上了宿主回报的受控 CLI PID（pid: 1）以豁免自身。
+        let acquire_req = upper
+            .reader_log()
+            .into_iter()
+            .find(|r| r["subtype"] == "sdk_edit_lock_acquire")
+            .unwrap();
+        assert_eq!(acquire_req["allowed_pid"], 1);
         let specs = lock(&upper.log.specs).clone();
-        assert_eq!(specs.len(), 2);
-        assert!(specs[1].resumed, "回退后用 --resume 接上同一个原生会话");
-        // 编辑时选择的模型与思考深度在新进程里生效。
+        assert_eq!(specs.len(), 1, "热会话原地回退不应重启 CLI");
+        // 编辑时选择的模型与思考深度在存活 CLI 上增量生效。
         let model = cli
             .iter()
             .rev()
             .find(|f| f["request"]["subtype"] == "set_model")
             .unwrap();
         assert_eq!(model["request"]["model"], "sonnet");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn editing_on_cold_session_starts_cli_once_and_rejects_external_holder_before_spawn() {
+        let mut upper = Upper::start(Arc::new(finishing_cli), true, Duration::from_secs(600));
+        upper.initialize(json!({})).await;
+        // 外部终端占用时在启动 CLI 之前即拒绝。
+        let mut occupied = edit_request("被占用");
+        occupied["history_head"] = json!("occupied");
+        let err = upper.call(occupied).await;
+        assert_eq!(err["subtype"], "error");
+        assert_eq!(err["code"], "ESESSIONOPEN");
+        assert_eq!(err["not_sent"], true);
+        assert_eq!(lock(&upper.log.specs).len(), 0, "外部占用拒绝时不得启动 CLI");
+
+        // 无外部占用时冷编辑只启动 1 次正式 CLI，直接发 rewind_conversation 并重发。
+        let ok = upper.call(edit_request("冷编辑内容")).await;
+        assert_eq!(ok["subtype"], "success", "{ok}");
+        assert_eq!(ok["response"]["reverted"], true);
+        assert_eq!(lock(&upper.log.specs).len(), 1, "冷会话编辑应只启动 1 次 CLI");
+        let cli = upper.cli_log();
+        assert!(
+            cli.iter()
+                .any(|f| f["request"]["subtype"] == "rewind_conversation")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn editing_clears_effort_resets_default_model_and_skips_stale_cold_selection() {
+        // 1. 热会话当前处于 sonnet + high：编辑切回 default 模型并清除思考深度（""），必须显式下发 default 与 null。
+        let mut hot = Upper::start(Arc::new(finishing_cli), false, Duration::from_secs(600));
+        hot.initialize(json!({"model":"sonnet","effort":"high"})).await;
+        assert_eq!(
+            hot.call(send_request("client-1", "first")).await["subtype"],
+            "success"
+        );
+        hot.wait_for(|f| f["type"] == "shared_snapshot" && f["native_status"]["tempo"] == "idle")
+            .await;
+
+        let mut clear_req = edit_request("切回默认并清除思考深度");
+        clear_req["model"] = json!("default");
+        clear_req["effort"] = json!("");
+        let res = hot.call(clear_req).await;
+        assert_eq!(res["subtype"], "success", "{res}");
+        let hot_cli = hot.cli_log();
+        let last_model = hot_cli
+            .iter()
+            .rev()
+            .find(|f| f["request"]["subtype"] == "set_model")
+            .expect("切回 default 模型必须下发 set_model");
+        assert_eq!(last_model["request"]["model"], "default");
+        let last_effort = hot_cli
+            .iter()
+            .rev()
+            .find(|f| f["request"]["subtype"] == "apply_flag_settings")
+            .expect("清除思考深度必须下发 apply_flag_settings");
+        assert!(
+            last_effort["request"]["settings"]["effortLevel"].is_null(),
+            "清除思考深度必须传 effortLevel: null，实得 {:?}",
+            last_effort["request"]["settings"]
+        );
+
+        // 2. 冷会话初始为 opus + high：编辑改为 sonnet + "" 时，启动新 CLI 不得先下发旧 opus/high。
+        let mut cold = Upper::start(Arc::new(finishing_cli), true, Duration::from_secs(600));
+        cold.initialize(json!({"model":"opus","effort":"high"})).await;
+        let mut cold_req = edit_request("冷编辑切换模型并清空等级");
+        cold_req["model"] = json!("sonnet");
+        cold_req["effort"] = json!("");
+        let cold_res = cold.call(cold_req).await;
+        assert_eq!(cold_res["subtype"], "success", "{cold_res}");
+        assert_eq!(lock(&cold.log.specs).len(), 1);
+        let cold_cli = cold.cli_log();
+        assert!(
+            !cold_cli
+                .iter()
+                .any(|f| f["request"]["subtype"] == "set_model" && f["request"]["model"] == "opus"),
+            "冷会话编辑不得在回退前先下发旧模型 opus"
+        );
+        assert!(
+            !cold_cli
+                .iter()
+                .any(|f| f["request"]["subtype"] == "apply_flag_settings"),
+            "冷会话编辑目标 effort 为空时不应下发旧 high 思考深度"
+        );
+        assert!(
+            cold_cli
+                .iter()
+                .any(|f| f["request"]["subtype"] == "set_model" && f["request"]["model"] == "sonnet"),
+            "冷会话编辑回退后应直接下发目标模型 sonnet"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -2995,7 +3531,11 @@ mod tests {
             .iter()
             .map(|r| r["subtype"].as_str().unwrap().to_owned())
             .collect();
-        assert!(!reader.contains(&"sdk_rewind".to_owned()), "执行中不能回退");
+        assert!(
+            !reader.contains(&"sdk_edit_lock_acquire".to_owned())
+                && !reader.contains(&"sdk_rewind".to_owned()),
+            "执行中不能回退"
+        );
         assert!(!upper.cli_log().iter().any(|f| f["type"] == "host_stop"));
     }
 
@@ -3014,6 +3554,7 @@ mod tests {
         request["native_user_id"] = json!("refuse");
         let response = upper.call(request).await;
         assert_eq!(response["subtype"], "error", "{response}");
+        assert_eq!(response["code"], "ESTALE");
         assert_eq!(response["not_sent"], true, "原生明确拒绝：历史未修改");
         assert_eq!(
             upper
@@ -3024,10 +3565,17 @@ mod tests {
             1,
             "修改后的消息不能发出"
         );
+        assert!(
+            upper
+                .reader_log()
+                .iter()
+                .any(|r| r["subtype"] == "sdk_edit_lock_release" && r["rewound"] == false),
+            "回退被拒后必须释放跨进程编辑锁"
+        );
         assert_eq!(
             lock(&upper.log.specs).len(),
             1,
-            "回退失败不重启 CLI，下次发送时再按需启动"
+            "回退失败不重启 CLI"
         );
     }
 
@@ -3050,10 +3598,56 @@ mod tests {
         );
     }
 
-    /// 带多个 MCP 服务的实例，CLI 收到停止后还要收尾数秒（2026-11-25 用户实机：编辑历史消息报“原生会话仍在其他 CLI 中打开”）。
-    /// 回退前必须等 CLI 真正退出，否则读取器核对持有者时仍会看到它的登记。
+    /// 原地 `rewind_conversation` 发出后连接断开（结果未知）：必须释放编辑锁、明确回报 `not_sent = false`，且不发送修改后的消息。
     #[tokio::test(start_paused = true)]
-    async fn editing_waits_until_the_cli_has_really_exited_before_rewinding() {
+    async fn disconnected_rewind_reports_unknown_and_never_resends() {
+        let drop_on_rewind: Script = Arc::new(|frame| {
+            if frame["type"] == "control_request"
+                && frame["request"]["subtype"] == "rewind_conversation"
+            {
+                // 模拟 CLI 收到 rewind_conversation 后异常退出且未回执。
+                return vec![json!({"type":"host_exit","code":1,"error":"","stderr":""})];
+            }
+            finishing_cli(frame)
+        });
+        let mut upper = Upper::start(drop_on_rewind, false, Duration::from_secs(600));
+        upper.initialize(json!({})).await;
+        assert_eq!(
+            upper.call(send_request("client-1", "first")).await["subtype"],
+            "success"
+        );
+        upper
+            .wait_for(|f| f["type"] == "shared_snapshot" && f["native_status"]["tempo"] == "idle")
+            .await;
+
+        let response = upper.call(edit_request("改后的内容")).await;
+        assert_eq!(response["subtype"], "error", "{response}");
+        assert_eq!(
+            response["not_sent"], false,
+            "已发出 rewind_conversation 后断连必须按结果未知处理"
+        );
+        assert_eq!(
+            upper
+                .cli_log()
+                .iter()
+                .filter(|f| f["type"] == "user")
+                .count(),
+            1,
+            "结果未知时绝不得重发修改后的消息"
+        );
+        assert!(
+            upper
+                .reader_log()
+                .iter()
+                .any(|r| r["subtype"] == "sdk_edit_lock_release" && r["rewound"] == false),
+            "断连异常路径仍须尝试释放编辑锁"
+        );
+    }
+
+    /// 带多个 MCP 服务的实例，CLI 收到停止后还要收尾数秒；`stop_cli`（例如空闲停机或优雅关闭）
+    /// 必须等 CLI 真正退出（`host_exit`），不能提前关闭写端让读取器或新连接看到未退净的进程。
+    #[tokio::test(start_paused = true)]
+    async fn slow_cli_stop_waits_until_the_cli_has_really_exited_before_reopening() {
         let mut upper = Upper::build_slow(
             Arc::new(finishing_cli),
             false,
@@ -3071,18 +3665,13 @@ mod tests {
             .wait_for(|f| f["type"] == "shared_snapshot" && f["native_status"]["tempo"] == "idle")
             .await;
 
-        let response = upper.call(edit_request("改后的内容")).await;
-        assert_eq!(response["subtype"], "success", "{response}");
+        let stopped = upper.call(json!({"subtype":"shared_shutdown"})).await;
+        assert_eq!(stopped["subtype"], "success", "{stopped}");
         let stop_seen = lock(&upper.log.stop_seen_at).expect("CLI 应收到停止请求");
         let exited = lock(&upper.log.exited_at).expect("CLI 应已退出");
-        let rewound = lock(&upper.log.rewound_at).expect("应已请求回退");
         assert!(
             exited - stop_seen >= Duration::from_secs(7),
             "假 CLI 收尾 7 秒"
-        );
-        assert!(
-            rewound >= exited,
-            "必须等 CLI 真正退出才能回退：退出 {exited:?}，回退 {rewound:?}"
         );
     }
 

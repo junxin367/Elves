@@ -11,6 +11,7 @@ pub(crate) mod queue;
 mod quota_identity;
 mod quota_tui;
 mod rewind_tui;
+pub use rewind_tui::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
 mod steering;
 pub(crate) mod subagents;
 mod task_notices;
@@ -1181,6 +1182,48 @@ struct ActiveRuntime {
     supports_image: bool,
     supports_steering: bool,
     dangerously_skip_permissions: bool,
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.take()
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+struct PrewarmedAcpClient {
+    client: Arc<AcpClient>,
+    channels: AcpChannels,
+    init: Value,
+    auth: Value,
+    gemini_root: Option<PathBuf>,
+    app_data_dir: Option<&'static str>,
+    account: Option<quota_identity::Identity>,
+    dangerously_skip_permissions: bool,
+    effective_cwd: String,
+}
+
+impl PrewarmedAcpClient {
+    fn is_compatible(&self, c: &Conversation, create_new: bool) -> bool {
+        let want_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
+        self.client.is_live()
+            && self.dangerously_skip_permissions == want_skip
+            && self.effective_cwd == c.effective_cwd()
+            && (!create_new || matches!(self.app_data_dir, None | Some("antigravity-cli")))
+    }
 }
 
 #[derive(Clone)]
@@ -4187,18 +4230,13 @@ impl Antigravity {
         }))
     }
 
-    /// 启动新的 `agy acp` 进程并完成初始化与建/恢会话，返回尚未挂载监听泵的通道，
-    /// 供新建会话在写入正式会话 ID 后再绑定 `spawn_runtime_pumps`，避免事件误投到临时 ID。
-    async fn start_runtime(
+    /// 已完成进程启动、`initialize` 与 `authenticate` 握手但尚未绑定具体会话（未触碰任何 `.db` 或 `presence/*.lock`）
+    /// 的预热 ACP 连接，供 `/rewind` 期间并行预热并在回退完成后直接执行 `session/resume` 或 `session/new`。
+    async fn prewarm_acp_client(
         self: &Arc<Self>,
         c: &Conversation,
         create_new: bool,
-    ) -> anyhow::Result<(
-        Arc<ActiveRuntime>,
-        Value,
-        AcpChannels,
-        Option<(Vec<Value>, bool)>,
-    )> {
+    ) -> anyhow::Result<PrewarmedAcpClient> {
         let effective_cwd = c.effective_cwd().to_owned();
         let (gemini_root, app_data_dir, account, dangerously_skip_permissions, auto_compact_override) = {
             let _stage = crate::send_timing::stage("agyResolveEnvMs");
@@ -4211,15 +4249,24 @@ impl Antigravity {
             // /usage 使用默认 CLI 数据目录；桌面或 IDE 专用目录的登录结果不能给 CLI 额度标注账号或等级。
             let account = if matches!(app_data_dir, None | Some("antigravity-cli")) {
                 Some(self.quota_identity(&c.config).await)
-            } else { None };
-            let dangerously_skip_permissions = c.permission_mode.as_deref() == Some("bypassPermissions");
+            } else {
+                None
+            };
+            let dangerously_skip_permissions =
+                c.permission_mode.as_deref() == Some("bypassPermissions");
             let auto_compact_override = super::instance_settings::antigravity_auto_compact_override(
                 &self.directory,
                 &c.config.instance_id(),
             )?;
-            (gemini_root, app_data_dir, account, dangerously_skip_permissions, auto_compact_override)
+            (
+                gemini_root,
+                app_data_dir,
+                account,
+                dangerously_skip_permissions,
+                auto_compact_override,
+            )
         };
-        let (client, mut channels) = {
+        let (client, channels) = {
             let _stage = crate::send_timing::stage("agyAcpSpawnMs");
             AcpClient::spawn(
                 &c.config,
@@ -4231,7 +4278,7 @@ impl Antigravity {
             )
             .await?
         };
-        let setup_res = async {
+        let handshake = async {
             let init = {
                 let _stage = crate::send_timing::stage("agyAcpInitializeMs");
                 client.initialize().await?
@@ -4240,6 +4287,58 @@ impl Antigravity {
                 let _stage = crate::send_timing::stage("agyAcpAuthenticateMs");
                 client.authenticate("oauth-personal").await?
             };
+            Ok::<_, anyhow::Error>((init, auth))
+        }
+        .await;
+        match handshake {
+            Ok((init, auth)) => Ok(PrewarmedAcpClient {
+                client,
+                channels,
+                init,
+                auth,
+                gemini_root,
+                app_data_dir,
+                account,
+                dangerously_skip_permissions,
+                effective_cwd,
+            }),
+            Err(err) => {
+                if let Some(account) = &account
+                    && acp::needs_login(&err)
+                {
+                    self.update_quota_identity(&c.config, Some((&account.scope, None, None, true)))
+                        .await;
+                }
+                client.close().await;
+                Err(err)
+            }
+        }
+    }
+
+    /// 在已完成 `initialize` + `authenticate` 的预热 ACP 连接上绑定会话（`session/new` / `session/resume` / `session/load`）。
+    async fn finish_start_runtime(
+        self: &Arc<Self>,
+        prewarmed: PrewarmedAcpClient,
+        c: &Conversation,
+        create_new: bool,
+    ) -> anyhow::Result<(
+        Arc<ActiveRuntime>,
+        Value,
+        AcpChannels,
+        Option<(Vec<Value>, bool)>,
+    )> {
+        let PrewarmedAcpClient {
+            client,
+            mut channels,
+            init,
+            auth,
+            gemini_root,
+            app_data_dir,
+            account,
+            dangerously_skip_permissions,
+            effective_cwd,
+        } = prewarmed;
+        let setup_res = async {
             let setup = if create_new || c.native_id.is_empty() {
                 let _stage = crate::send_timing::stage("agyAcpSessionNewMs");
                 client.session_new(&effective_cwd).await?
@@ -4256,21 +4355,26 @@ impl Antigravity {
                     }
                 }
             };
-            let tier=projection::extract_tier(&auth).or_else(||projection::extract_tier(&setup));
-            Ok::<_, anyhow::Error>((init, setup, tier))
+            let tier =
+                projection::extract_tier(&auth).or_else(|| projection::extract_tier(&setup));
+            Ok::<_, anyhow::Error>((setup, tier))
         }
         .await;
-        let (init, setup) = match setup_res {
-            Ok((init,setup,tier)) => {
+        let setup = match setup_res {
+            Ok((setup, tier)) => {
                 if let Some(account) = &account {
                     let _stage = crate::send_timing::stage("agyQuotaRememberMs");
-                    self.remember_quota_login(&c.config,&account.scope,&client,tier.as_ref()).await;
+                    self.remember_quota_login(&c.config, &account.scope, &client, tier.as_ref())
+                        .await;
                 }
-                (init,setup)
-            },
+                setup
+            }
             Err(err) => {
-                if let Some(account)=&account && acp::needs_login(&err) {
-                    self.update_quota_identity(&c.config,Some((&account.scope,None,None,true))).await;
+                if let Some(account) = &account
+                    && acp::needs_login(&err)
+                {
+                    self.update_quota_identity(&c.config, Some((&account.scope, None, None, true)))
+                        .await;
                 }
                 client.close().await;
                 return Err(err);
@@ -4300,9 +4404,14 @@ impl Antigravity {
             .unwrap_or_else(|| c.native_id.clone());
         let supports_image = init["agentCapabilities"]["promptCapabilities"]["image"] == true;
         let supports_steering = projection::supports_prompt_steering(&init);
-        let receipt_source = gemini_root.and_then(|root|
-            input_receipt::Source::new(root, app_data_dir.unwrap_or("antigravity-cli"),
-                &native_session_id, create_new || c.native_id.is_empty()));
+        let receipt_source = gemini_root.and_then(|root| {
+            input_receipt::Source::new(
+                root,
+                app_data_dir.unwrap_or("antigravity-cli"),
+                &native_session_id,
+                create_new || c.native_id.is_empty(),
+            )
+        });
         let runtime = Arc::new(ActiveRuntime {
             client: client.clone(),
             native_session_id,
@@ -4315,14 +4424,44 @@ impl Antigravity {
         Ok((runtime, setup, channels, initial_commands))
     }
 
+    /// 启动新的 `agy acp` 进程并完成初始化与建/恢会话，返回尚未挂载监听泵的通道，
+    /// 供新建会话在写入正式会话 ID 后再绑定 `spawn_runtime_pumps`，避免事件误投到临时 ID。
+    async fn start_runtime(
+        self: &Arc<Self>,
+        c: &Conversation,
+        create_new: bool,
+    ) -> anyhow::Result<(
+        Arc<ActiveRuntime>,
+        Value,
+        AcpChannels,
+        Option<(Vec<Value>, bool)>,
+    )> {
+        let prewarmed = self.prewarm_acp_client(c, create_new).await?;
+        self.finish_start_runtime(prewarmed, c, create_new).await
+    }
+
     /// 确保目标会话已有活跃的 `agy acp` 进程，并绑定更新和审批监听任务。
     async fn ensure_runtime(
         self: &Arc<Self>,
         c: &Conversation,
         create_new: bool,
     ) -> anyhow::Result<(Arc<ActiveRuntime>, Value)> {
+        self.ensure_runtime_with_prewarm(c, create_new, None).await
+    }
+
+    async fn ensure_runtime_with_prewarm(
+        self: &Arc<Self>,
+        c: &Conversation,
+        create_new: bool,
+        mut prewarmed: Option<PrewarmedAcpClient>,
+    ) -> anyhow::Result<(Arc<ActiveRuntime>, Value)> {
         let _ensure_stage = crate::send_timing::stage("agyEnsureRuntimeMs");
-        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+        if let Err(err) = self.deletions.barrier(&c.config.instance_id(), &c.native_id) {
+            if let Some(p) = prewarmed.take() {
+                p.client.close().await;
+            }
+            return Err(err);
+        }
         let want_skip = c.permission_mode.as_deref() == Some("bypassPermissions");
         // 克隆后立即释放表锁；后续切换启动参数会移除旧连接，不能在同一分支重复持锁。
         let existing = self.runtimes.lock().await.get(&c.id).cloned();
@@ -4331,6 +4470,9 @@ impl Antigravity {
             && existing.client.is_live()
         {
             if existing.dangerously_skip_permissions == want_skip || c.active() {
+                if let Some(p) = prewarmed.take() {
+                    p.client.close().await;
+                }
                 crate::send_timing::set_cold_start(false);
                 return Ok((existing, Value::Null));
             }
@@ -4350,6 +4492,9 @@ impl Antigravity {
                     .is_some_and(|map| !map.is_empty());
                 if live_active || has_requests {
                     drop(saved);
+                    if let Some(p) = prewarmed.take() {
+                        p.client.close().await;
+                    }
                     crate::send_timing::set_cold_start(false);
                     return Ok((existing, Value::Null));
                 }
@@ -4372,7 +4517,12 @@ impl Antigravity {
         crate::send_timing::set_cold_start(true);
         if !create_new && !c.native_id.is_empty() {
             let _stage = crate::send_timing::stage("agyExternalOccupiedCheckMs");
-            self.ensure_not_externally_occupied(c).await?;
+            if let Err(err) = self.ensure_not_externally_occupied(c).await {
+                if let Some(p) = prewarmed.take() {
+                    p.client.close().await;
+                }
+                return Err(err);
+            }
             // 冷启动恢复 ACP 连接前，若内存尚未缓存 `last_known_tail` 且非脏，先以 O(1) 有界尾读捕获精确 `step_index` 基线，
             // 防止 `deliver_queued` 等路径在 `sync_local_transcript_before_write` 前建连触发即时被动唤醒时回退到单水位比较。
             if !c.active()
@@ -4419,9 +4569,16 @@ impl Antigravity {
                 }
             }
         }
-        let (runtime, setup, channels, initial_commands) = self
-            .start_runtime(c, create_new)
-            .await?;
+        let (runtime, setup, channels, initial_commands) = match prewarmed.take() {
+            Some(p) if p.is_compatible(c, create_new) => {
+                self.finish_start_runtime(p, c, create_new).await?
+            }
+            Some(p) => {
+                p.client.close().await;
+                self.start_runtime(c, create_new).await?
+            }
+            None => self.start_runtime(c, create_new).await?,
+        };
         if c.native_id.is_empty() && !runtime.native_session_id.is_empty() {
             // 单轮 `/rewind` 清空后若首次拉起新会话失败导致 native_id 为空，后续正常发送成功建连后即刻落盘新 native_id。
             let mut saved = self.saved.lock().await;
@@ -8630,13 +8787,40 @@ impl Antigravity {
                 let discovery_gate =
                     self.lock(&format!("discover:{}", c.config.instance_id())).await;
                 let discovery_guard = discovery_gate.lock().await;
+                self.publish(json!({
+                    "method": "thread/editProgress",
+                    "params": { "threadId": id, "stage": "rewinding" }
+                }));
                 self.close_idle_runtime_for_maintenance(id, &c.native_id)
                     .await?;
                 self.ensure_maintenance_unoccupied(None, &c.config, &c.native_id, "目标会话")
                     .await?;
 
                 let before_transcript_len = self.probe_transcript_file_len(&c).await;
-                let outcome = self.rewind_last_message_via_tui(&c, &original_text).await?;
+                // 用户要求（2026-12-03）优化 Antigravity 历史编辑响应速度：
+                // 实测 `agy acp` 冷启动耗时 90% 以上在 `initialize + authenticate`（3.3–11.6s），且此阶段不触碰任何会话 `.db` 或锁；
+                // 在 `/rewind` TUI 运行期间并行预热并认证新 ACP 连接，回退确认后直接 `session/resume` / `session/new`（~0.1–0.3s）。
+                let mut prewarm_task = AbortOnDrop::new(tokio::spawn({
+                    let service = self.clone();
+                    let prewarm_conv = c.clone();
+                    async move { service.prewarm_acp_client(&prewarm_conv, false).await }
+                }));
+                let outcome = match self.rewind_last_message_via_tui(&c, &original_text).await {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        if let Some(handle) = prewarm_task.take() {
+                            if handle.is_finished() {
+                                if let Ok(Ok(prewarmed)) = handle.await {
+                                    prewarmed.client.close().await;
+                                }
+                            } else {
+                                // AcpClient 子进程配置了 kill_on_drop(true)，中止任务会立即回收未绑定会话的空 ACP 进程。
+                                handle.abort();
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
 
                 let dispatch_payload = if active_goal.is_some() {
                     normalize_leading_goal_prompt_payload(&edited_payload)
@@ -8644,9 +8828,21 @@ impl Antigravity {
                     edited_payload.clone()
                 };
 
+                self.publish(json!({
+                    "method": "thread/editProgress",
+                    "params": { "threadId": id, "stage": "reconnecting" }
+                }));
+                let prewarmed = match prewarm_task.take() {
+                    Some(handle) => match handle.await {
+                        Ok(Ok(client)) => Some(client),
+                        Ok(Err(_)) | Err(_) => None,
+                    },
+                    None => None,
+                };
+
                 let runtime = match outcome {
                     rewind_tui::RewindOutcome::RewoundInPlace => {
-                        {
+                        let persist_res: anyhow::Result<()> = async {
                             let mut saved = self.saved.lock().await;
                             let conv = saved
                                 .conversations
@@ -8669,6 +8865,14 @@ impl Antigravity {
                             conv.goal = Value::Null;
                             conv.permission_mode = c.permission_mode.clone();
                             self.persist_locked(&mut saved, Some(id)).await?;
+                            Ok(())
+                        }
+                        .await;
+                        if let Err(err) = persist_res {
+                            if let Some(p) = prewarmed {
+                                p.client.close().await;
+                            }
+                            return Err(err);
                         }
                         self.subagent_discovery_cache.lock().await.remove(id);
                         drop(discovery_guard);
@@ -8676,8 +8880,18 @@ impl Antigravity {
                             "method": "remote/threadReverted",
                             "params": { "threadId": id }
                         }));
-                        c = self.conversation(id).await?;
-                        let (rt, _) = self.ensure_runtime(&c, false).await?;
+                        c = match self.conversation(id).await {
+                            Ok(conv) => conv,
+                            Err(err) => {
+                                if let Some(p) = prewarmed {
+                                    p.client.close().await;
+                                }
+                                return Err(err);
+                            }
+                        };
+                        let (rt, _) = self
+                            .ensure_runtime_with_prewarm(&c, false, prewarmed)
+                            .await?;
                         Self::apply_acp_options(&rt, &mut c, &edited_payload).await?;
                         self.save_options(&c).await?;
                         rt
@@ -8686,7 +8900,7 @@ impl Antigravity {
                         // 单轮会话回退已不可逆地还原工作区并清空官方 TUI 会话（原磁盘轨迹仍保留旧首轮）：
                         // 先立即把旧 native_id 移入 superseded_native_ids 并清空轮次与指标落盘，
                         // 确保即便后续建连/派发失败，会话也已与工作区事实一致且无法触发二次 `/rewind`。
-                        {
+                        let persist_res: anyhow::Result<()> = async {
                             let mut saved = self.saved.lock().await;
                             let conv = saved
                                 .conversations
@@ -8717,15 +8931,39 @@ impl Antigravity {
                             conv.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
                             conv.updated_at = now_ms();
                             self.persist_locked(&mut saved, Some(id)).await?;
+                            Ok(())
+                        }
+                        .await;
+                        if let Err(err) = persist_res {
+                            if let Some(p) = prewarmed {
+                                p.client.close().await;
+                            }
+                            return Err(err);
                         }
                         self.subagent_discovery_cache.lock().await.remove(id);
                         self.publish(json!({
                             "method": "remote/threadReverted",
                             "params": { "threadId": id }
                         }));
-                        c = self.conversation(id).await?;
-                        let (new_runtime, _, channels, initial_commands) =
-                            self.start_runtime(&c, true).await?;
+                        c = match self.conversation(id).await {
+                            Ok(conv) => conv,
+                            Err(err) => {
+                                if let Some(p) = prewarmed {
+                                    p.client.close().await;
+                                }
+                                return Err(err);
+                            }
+                        };
+                        let (new_runtime, _, channels, initial_commands) = match prewarmed {
+                            Some(p) if p.is_compatible(&c, true) => {
+                                self.finish_start_runtime(p, &c, true).await?
+                            }
+                            Some(p) => {
+                                p.client.close().await;
+                                self.start_runtime(&c, true).await?
+                            }
+                            None => self.start_runtime(&c, true).await?,
+                        };
                         let prepared = async {
                             Self::apply_acp_options(&new_runtime, &mut c, &edited_payload).await?;
                             projection::validate_prompt_inputs(
@@ -8770,6 +9008,10 @@ impl Antigravity {
                     }
                 };
 
+                self.publish(json!({
+                    "method": "thread/editProgress",
+                    "params": { "threadId": id, "stage": "sending" }
+                }));
                 let mut guard_slot = Some(_guard);
                 let mut lifecycle_slot = Some(lifecycle);
                 let mut sent = self

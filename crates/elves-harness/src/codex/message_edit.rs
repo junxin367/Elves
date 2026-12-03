@@ -167,57 +167,107 @@ impl CodexHarness {
             .as_ref()
             .and_then(|turn| turn["id"].as_str())
             .unwrap_or("");
-        let latest = self
-            .runtime
-            .request(
-                "thread/turns/list",
-                json!({
-                    "threadId":id,"limit":1,"itemsView":"full","sortDirection":"desc"
-                }),
-                None,
-            )
-            .await?;
-        let latest = latest["data"].as_array().and_then(|turns| turns.first());
+        if !payload["historyHead"].is_string() && latest_id != turn_id {
+            // 旧网页没有历史头，只保留其原有的最后一轮编辑，不能隐式开放历史回退。
+            return Err(error(409, "会话历史已变化，请取消后重新编辑"));
+        }
+        // 用户要求（2026-12-03）优化历史消息编辑响应速度：
+        // - 编辑最后一轮（最高频）时，直接复用 `thread/turns/list(limit: 1, itemsView: "full")` 返回的完整 items，
+        //   省去一次冗余的 `thread/items/list` RPC；仅当 `items` 未加载、不含 userMessage 或 content 非数组时兜底调用。
+        // - 编辑更早轮次时，将 `thread/turns/list(limit: 1, itemsView: "full")` 与 `thread/items/list` 并行发出（tokio::join!），
+        //   且优先核验 `latest`/`historyHead` 冲突，避免目标轮次已被他端回退时 `thread/items/list` 报错掩盖标准 409 提示。
+        let (latest_page, prefetched_items) = if latest_id == turn_id {
+            let page = self
+                .runtime
+                .request(
+                    "thread/turns/list",
+                    json!({
+                        "threadId":id,"limit":1,"itemsView":"full","sortDirection":"desc"
+                    }),
+                    None,
+                )
+                .await?;
+            (page, None)
+        } else {
+            let (page_res, items_res) = tokio::join!(
+                self.runtime.request(
+                    "thread/turns/list",
+                    json!({
+                        "threadId":id,"limit":1,"itemsView":"full","sortDirection":"desc"
+                    }),
+                    None,
+                ),
+                self.runtime.request(
+                    "thread/items/list",
+                    json!({
+                        "threadId":id,"turnId":turn_id,"limit":40,"sortDirection":"asc"
+                    }),
+                    None,
+                ),
+            );
+            (page_res?, Some(items_res))
+        };
+        let latest = latest_page["data"]
+            .as_array()
+            .and_then(|turns| turns.first());
         if latest.and_then(|turn| turn["id"].as_str()) != Some(latest_id)
-            || if payload["historyHead"].is_string() {
-                payload["historyHead"] != history_head(latest)
-            } else {
-                // 旧网页没有历史头，只保留其原有的最后一轮编辑，不能隐式开放历史回退。
-                latest_id != turn_id
-            }
+            || (payload["historyHead"].is_string()
+                && payload["historyHead"] != history_head(latest))
         {
             return Err(error(409, "会话历史已变化，请取消后重新编辑"));
         }
-        let mut first = self
-            .runtime
-            .request(
-                "thread/items/list",
-                json!({
-                    "threadId":id,"turnId":turn_id,"limit":40,"sortDirection":"asc"
-                }),
-                None,
-            )
-            .await?;
-        let entries = first["data"]
-            .as_array_mut()
-            .ok_or_else(|| error(503, "原消息输入读取失败"))?;
-        let message = entries
-            .iter()
-            .map(|entry| entry.get("item").unwrap_or(entry))
-            .find(|item| item["type"] == "userMessage")
-            .filter(|item| item["id"] == message_id)
-            .ok_or_else(|| error(409, "原消息已变化或不是该轮原始输入"))?;
-        // 包装项必须属于原轮次；修改文字仍保留图片、Skill 等全部非文字输入。
-        if entries
-            .iter()
-            .any(|entry| entry["turnId"].is_string() && entry["turnId"] != target["id"])
-        {
-            return Err(error(503, "原消息输入归属无效"));
-        }
-        let mut input = message["content"]
-            .as_array()
-            .cloned()
-            .ok_or_else(|| error(409, "原消息输入尚未完整加载"))?;
+        let inline_latest_message = if latest_id == turn_id {
+            latest
+                .and_then(|turn| turn["items"].as_array())
+                .and_then(|items| items.iter().find(|item| item["type"] == "userMessage"))
+                .filter(|item| item["id"] != message_id || item["content"].is_array())
+        } else {
+            None
+        };
+        let mut input = if let Some(message) = inline_latest_message {
+            if message["id"] != message_id {
+                return Err(error(409, "原消息已变化或不是该轮原始输入"));
+            }
+            message["content"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| error(409, "原消息输入尚未完整加载"))?
+        } else {
+            let mut first = match prefetched_items {
+                Some(items_res) => items_res?,
+                None => {
+                    self.runtime
+                        .request(
+                            "thread/items/list",
+                            json!({
+                                "threadId":id,"turnId":turn_id,"limit":40,"sortDirection":"asc"
+                            }),
+                            None,
+                        )
+                        .await?
+                }
+            };
+            let entries = first["data"]
+                .as_array_mut()
+                .ok_or_else(|| error(503, "原消息输入读取失败"))?;
+            let message = entries
+                .iter()
+                .map(|entry| entry.get("item").unwrap_or(entry))
+                .find(|item| item["type"] == "userMessage")
+                .filter(|item| item["id"] == message_id)
+                .ok_or_else(|| error(409, "原消息已变化或不是该轮原始输入"))?;
+            // 包装项必须属于原轮次；修改文字仍保留图片、Skill 等全部非文字输入。
+            if entries
+                .iter()
+                .any(|entry| entry["turnId"].is_string() && entry["turnId"] != target["id"])
+            {
+                return Err(error(503, "原消息输入归属无效"));
+            }
+            message["content"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| error(409, "原消息输入尚未完整加载"))?
+        };
         if let Some(text) = input.iter_mut().find(|item| item["type"] == "text") {
             text["text"] = payload["prompt"].clone();
             text["text_elements"] = json!([]);
@@ -243,6 +293,10 @@ impl CodexHarness {
                 })
             })?;
         }
+        self.projection
+            .write()
+            .await
+            .push(json!({"method":"thread/editProgress","params":{"threadId":id,"stage":"rewinding"}}));
         let reverted = self
             .runtime
             .request(
@@ -256,6 +310,7 @@ impl CodexHarness {
                 let mut projection = self.projection.write().await;
                 projection.retire_history_turns(id, &removed);
                 projection.push(json!({"method":"remote/threadReverted","params":{"threadId":id}}));
+                projection.push(json!({"method":"thread/editProgress","params":{"threadId":id,"stage":"sending"}}));
                 drop(projection);
                 self.store.lock().await.commit(|data| {
                     if data.generation_timings.get(id).is_some_and(|timing| removed.contains(&timing.turn_id)) {

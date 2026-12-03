@@ -113,6 +113,7 @@ mod video;
 mod workspace;
 mod zrok_tunnel;
 use credentials::{AccessKey, AccessKeyStore, lock_access_key_store};
+pub use antigravity::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
 pub use credentials::{access_credentials_status, configure_access_key};
 pub use frp_tunnel::program_directory as frp_program_directory;
 pub use service::{

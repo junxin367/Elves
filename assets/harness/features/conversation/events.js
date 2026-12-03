@@ -48,7 +48,7 @@ import {
 } from "./transcript-events.js";
 import { cancelPendingTranscriptPersist, rememberTranscript } from "./transcript.js";
 import { goalVersion, notifiedGoal, setGoalVersion, setNotifiedGoal } from "../goal/state.js";
-import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
+import { applyMessageEditProgress, editingMessage, setEditingMessage } from "../messages/message-edit.js";
 import { isSubagentItem } from "../messages/subagents.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { applyQueueSnapshot, reloadQueue } from "../queue/queue.js";
@@ -85,6 +85,18 @@ function receiveClaudeHistory(params) {
     return;
   }
   if (!params.thread || params.thread.id !== id || !Array.isArray(params.turns)) return;
+  const activeEditReceipt = typeof receiptForPayload === "function" ? receiptForPayload({ threadId: id }) : null;
+  const localEditInFlight = !params.preview && editingMessage?.threadId === id && (
+    editingMessage.submitting
+    || (activeEditReceipt?.action === "editMessage" && activeEditReceipt.payload?.threadId === id)
+    || busy
+  );
+  if (localEditInFlight) {
+    // 本页历史消息编辑提交进行中：暂不卸载正在展示加载态与分阶段进度的行内编辑框，
+    // 交由 submitMessageEdit 收尾时的强制 selectThread 一次性同步权威历史，与 remote/threadReverted 口径一致。
+    scheduleSidebarRefresh();
+    return;
+  }
   const version = setMessageVersion(messageVersion + 1);
   if (!params.preview) {
     if (Array.isArray(params.sessionPlan)) {
@@ -381,6 +393,11 @@ export function receive(event) {
     return;
   }
   if (typeof eventThreadId === "string" && threadDeleted(eventThreadId)) return;
+  // 历史消息编辑分阶段进度事件：经统一 WS/SSE 广播总线按 threadId 精确路由给当前主会话行内编辑器，不写入正文历史。
+  if (event.method === "thread/editProgress" && typeof eventThreadId === "string") {
+    applyMessageEditProgress(eventThreadId, params.stage);
+    return;
+  }
   if (event.method === "item/started" && rawParams.item?.type === "contextCompaction" && rawParams.afterItemId) {
     if (eventThreadId === selectedId && !applyAnchoredCompactions(eventThreadId, [rawParams])) scheduleReload();
     else if (eventThreadId !== selectedId && typeof markLiveThreadStale === "function")

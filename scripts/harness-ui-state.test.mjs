@@ -2030,6 +2030,198 @@ test("Antigravity 会话仅开放最后一条消息编辑，且在编辑框按�
   }
 });
 
+test("历史消息编辑提交启用锁宽按钮加载态、实时响应分阶段进度且侧栏刷新不阻塞解锁", async () => {
+  const id = "antigravity-progress";
+  const latest = {
+    id: "user-last", type: "userMessage", text: "旧问题",
+    messageMetadata: { turnId: "last-turn", messageId: "user-last", editable: true },
+  };
+  let resolveMutate;
+  let resolveSidebar;
+  let sidebarCalls = 0;
+  let finished = 0;
+  const loadingHistory = [];
+  const fakeEl = (tag, className = "", text = "") => {
+    const el = {
+      tagName: tag.toUpperCase(), className, textContent: text, hidden: false, disabled: false, readOnly: false,
+      value: "", rows: 0, children: [], attrs: {},
+      classList: {
+        tokens: new Set(String(className || "").split(/\s+/).filter(Boolean)),
+        toggle(name, force) {
+          if (force === undefined) {
+            if (this.tokens.has(name)) { this.tokens.delete(name); return false; }
+            this.tokens.add(name); return true;
+          }
+          if (force) this.tokens.add(name); else this.tokens.delete(name);
+          return Boolean(force);
+        },
+      },
+      append(...nodes) { this.children.push(...nodes); },
+      setAttribute(name, value) { this.attrs[name] = String(value); },
+      removeAttribute(name) { delete this.attrs[name]; },
+      focus() {},
+    };
+    return el;
+  };
+  const context = nodeVm.createContext({
+    selectedId: id, selectionVersion: 1,
+    thread: {
+      id, status: "idle", messageEditReady: true, editHistoryHead: "h-1",
+      editableMessage: { turnId: "last-turn", messageId: "user-last" },
+      capabilities: { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true, messageEditModelSettings: true },
+      requests: [],
+    },
+    turns: new Map([["last-turn", { id: "last-turn", items: [latest] }]]),
+    claudeThreadId: () => false, antigravityThreadId: value => value === id, threadReadOnly: () => false,
+    relatedViewForThread: () => null, antigravityUnsupportedGoalControl: () => "",
+    connected: true, busy: false, stopping: false, pending: null, editingMessage: null, editingQueuedMessage: null,
+    compactionLocked: () => false, isActiveThread: () => false, rememberDraft() {},
+    messageCopyText: item => item.text, randomId: () => "edit-cid", closeComposerMenus() {},
+    updateComposer() {}, renderMessages() {}, scheduleMessages() {}, resizeEditorInput() {},
+    currentModelId: () => "", captureReceiptOwner: payload => ({ payload }),
+    beginReceiptActivity: () => () => { finished += 1; },
+    clearSentMessageDisplays() {}, selectThread: async () => {},
+    loadSidebar: () => { sidebarCalls += 1; return new Promise(resolve => { resolveSidebar = resolve; }); },
+    notice() {}, reportMutationError() {},
+    mutate: () => new Promise(resolve => { resolveMutate = resolve; }),
+    selectedModel: "", selectedEffort: "", session: { capabilities: { queueSendRecovery: true } },
+    element: fakeEl, icon: name => fakeEl("span", `ui-icon-${name}`),
+    createButton: ({ label, className }) => fakeEl("button", className, label),
+    setButtonLoading: (node, loading, opts = {}) => {
+      node.disabled = Boolean(loading || opts.disabled);
+      node.attrs["aria-busy"] = String(Boolean(loading));
+      loadingHistory.push(Boolean(loading));
+    },
+    $: () => ({ focus() {} }),
+  });
+  nodeVm.runInContext(
+    sourceSection("function threadSentMessageEditAllowed(")
+    + sourceSection("function beginMessageEdit(", "function queuedEditSubmittingAction(")
+    + sourceSection("async function submitMessageEdit("),
+    context,
+  );
+  context.beginMessageEdit(id, latest);
+  context.messageEditor();
+  context.editingMessage.text = "修改后的问题";
+
+  const submitPromise = context.submitMessageEdit();
+  assert.equal(context.editingMessage.send.attrs["aria-busy"], "true", "提交开始后发送按钮应立即进入加载态");
+  assert.equal(context.editingMessage.status.textContent, "正在确认送达，请勿重复发送。");
+  assert.equal(context.editingMessage.status.classList.tokens.has("error-text"), false, "进行态提示不应标红为错误");
+
+  // 忽略无关会话的进度事件，仅更新当前编辑会话。
+  context.applyMessageEditProgress("other-thread", "rewinding");
+  assert.equal(context.editingMessage.status.textContent, "正在确认送达，请勿重复发送。");
+  context.applyMessageEditProgress(id, "rewinding");
+  assert.equal(context.editingMessage.status.textContent, "正在回退本轮，请勿重复发送。");
+  context.applyMessageEditProgress(id, "reconnecting");
+  assert.equal(context.editingMessage.status.textContent, "正在重新连接，请勿重复发送。");
+  context.applyMessageEditProgress(id, "sending");
+  assert.equal(context.editingMessage.status.textContent, "正在发送并确认送达，请勿重复发送。");
+
+  // editMessage 返回后，即使 loadSidebar 尚未完成，submitMessageEdit 也必须立即收尾解锁。
+  resolveMutate({ ok: true, edited: true });
+  await submitPromise;
+  assert.equal(sidebarCalls, 1, "应后台触发一次侧栏刷新");
+  assert.equal(finished, 1, "不得被未完成的 loadSidebar 阻塞解锁");
+  assert.equal(context.editingMessage, null, "提交成功后应立即退出编辑态");
+  resolveSidebar?.();
+});
+
+test("历史已回退但后续发送失败时自动退出幽灵编辑态，并向 #prompt 节点安全回填正文", async () => {
+  const id = "claude-reverted-fail";
+  const latest = {
+    id: "user-last", type: "userMessage", text: "旧问题",
+    messageMetadata: { turnId: "last-turn", messageId: "user-last", editable: true },
+  };
+  const promptNode = {
+    tagName: "DIV", textContent: "", value: "",
+    inlineToken: false,
+    querySelector(selector) { return this.inlineToken && selector.includes(".inline-skill") ? {} : null; },
+    focus() {},
+  };
+  const writes = [];
+  const notices = [];
+  const selected = [];
+  let remembered = 0;
+  const fakeEl = (tag, className = "", text = "") => ({
+    tagName: tag.toUpperCase(), className, textContent: text, hidden: false, disabled: false, readOnly: false,
+    value: "", rows: 0, children: [], attrs: {},
+    classList: { toggle() {} },
+    append(...nodes) { this.children.push(...nodes); },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+    removeAttribute(name) { delete this.attrs[name]; },
+    focus() {},
+  });
+  const context = nodeVm.createContext({
+    selectedId: id, selectionVersion: 1,
+    thread: {
+      id, status: "idle", messageEditReady: true, editHistoryHead: "h-1",
+      editableMessage: { turnId: "last-turn", messageId: "user-last" },
+      capabilities: { messageEdit: true, messageEditHistory: true, messageEditModelSettings: true },
+      requests: [],
+    },
+    turns: new Map([["last-turn", { id: "last-turn", items: [latest] }]]),
+    claudeThreadId: () => true, antigravityThreadId: () => false, threadReadOnly: () => false,
+    relatedViewForThread: () => null, antigravityUnsupportedGoalControl: () => "",
+    connected: true, busy: false, stopping: false, pending: null, editingMessage: null, editingQueuedMessage: null,
+    compactionLocked: () => false, isActiveThread: () => false,
+    rememberDraft() { remembered += 1; },
+    messageCopyText: item => item.text, randomId: () => "edit-cid", closeComposerMenus() {},
+    updateComposer() {}, renderMessages() {}, scheduleMessages() {}, resizeEditorInput() {},
+    promptPlainText: el => el.textContent || "",
+    writePromptContent: (el, text, skills, goalMode, scheduledAt) => {
+      assert.strictEqual(el, promptNode, "writePromptContent 第 1 参数必须是 #prompt DOM 节点");
+      writes.push({ text, skills, goalMode, scheduledAt });
+      el.textContent = text;
+    },
+    currentModelId: () => "", captureReceiptOwner: payload => ({ payload }),
+    beginReceiptActivity: () => () => {},
+    clearSentMessageDisplays() {},
+    selectThread: async (tid, opts) => { selected.push({ tid, opts }); },
+    loadSidebar: async () => {},
+    notice: (msg, isError) => { notices.push({ msg, isError }); },
+    reportMutationError() {},
+    mutate: async () => { throw new Error("历史已回退，但原生会话未能重新启动；修改后的消息未发送，可直接重新发送"); },
+    selectedModel: "", selectedEffort: "", session: { capabilities: { queueSendRecovery: true } },
+    element: fakeEl, icon: name => fakeEl("span", `ui-icon-${name}`),
+    createButton: ({ label, className }) => fakeEl("button", className, label),
+    setButtonLoading: (node, loading, opts = {}) => { node.disabled = Boolean(loading || opts.disabled); },
+    $: sel => (sel === "#prompt" ? promptNode : null),
+  });
+  nodeVm.runInContext(
+    sourceSection("function threadSentMessageEditAllowed(")
+    + sourceSection("function beginMessageEdit(", "function queuedEditSubmittingAction(")
+    + sourceSection("async function submitMessageEdit("),
+    context,
+  );
+  context.beginMessageEdit(id, latest);
+  context.messageEditor();
+  context.editingMessage.text = "修改后待重发内容";
+  await context.submitMessageEdit();
+  assert.equal(context.editingMessage, null, "历史已回退失败后必须退出幽灵编辑态");
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].text, "修改后待重发内容");
+  assert.equal(writes[0].skills.length, 0);
+  assert.equal(writes[0].goalMode, false);
+  assert.equal(writes[0].scheduledAt, null);
+  assert.equal(remembered, 2, "进入编辑与回填主输入框均应保存草稿");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].isError, true);
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].opts.force, true);
+
+  // 主输入框已有内容或内联胶囊时不得覆盖用户既有草稿。
+  promptNode.textContent = "";
+  promptNode.inlineToken = true;
+  context.beginMessageEdit(id, latest);
+  context.messageEditor();
+  context.editingMessage.text = "不应覆盖内联标记";
+  await context.submitMessageEdit();
+  assert.equal(writes.length, 1, "存在内联胶囊时不得覆盖主输入框");
+  assert.equal(context.editingMessage, null);
+});
+
 test("设置 Select 的调试代理只放行固定设置接口，不扩大到任意路径", () => {
   const context = nodeVm.createContext();
   nodeVm.runInContext(devServerSource.slice(devServerSource.indexOf("function allowedApi("),

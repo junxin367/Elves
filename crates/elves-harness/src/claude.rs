@@ -3978,6 +3978,15 @@ impl Claude {
             self.ingest_compaction_start(id, generation, &frame).await;
             return Ok(());
         }
+        if frame["type"] == "shared_edit_progress" {
+            if let Some(stage) = frame["stage"].as_str() {
+                self.publish(json!({
+                    "method": "thread/editProgress",
+                    "params": { "threadId": id, "stage": stage }
+                }));
+            }
+            return Ok(());
+        }
         if frame["type"] == "shared_native_command_intent" {
             if self
                 .processes

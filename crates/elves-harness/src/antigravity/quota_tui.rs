@@ -697,14 +697,18 @@ const UNIX_SINK: &str = r#"umask 077; p="${ELVES_AGY_QUOTA_STATUS}.$$"; cat > "$
 
 fn settings(windows: bool, trusted_workspace: &str) -> String {
     let command = if windows {
-        let bytes: Vec<_> = WINDOWS_SINK
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        format!(
-            "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        )
+        if let Some(native) = super::rewind_tui::native_windows_sink_command("quota") {
+            native
+        } else {
+            let bytes: Vec<_> = WINDOWS_SINK
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            format!(
+                "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        }
     } else {
         UNIX_SINK.to_owned()
     };
@@ -1280,6 +1284,9 @@ impl Drop for Terminal {
 
 #[cfg(windows)]
 pub(super) struct ProcessJob(windows::Win32::Foundation::HANDLE);
+// SAFETY: Windows Job Object 内核句柄无线程亲和性，且由 ProcessJob 独占所有权并在 Drop 中统一关闭。
+#[cfg(windows)]
+unsafe impl Send for ProcessJob {}
 #[cfg(windows)]
 impl ProcessJob {
     pub(super) fn attach(process: Option<std::os::windows::io::RawHandle>) -> anyhow::Result<Self> {

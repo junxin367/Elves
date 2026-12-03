@@ -1,6 +1,6 @@
 // 已发送消息的编辑：进入/取消编辑、编辑器与提交。
 
-import { createButton } from "../../ui/button.js";
+import { createButton, setButtonLoading } from "../../ui/button.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
@@ -15,7 +15,7 @@ import { randomId } from "../../core/util.js";
 import { rememberDraft } from "../composer/drafts.js";
 import { currentModelId } from "../composer/model-choice.js";
 import { selectedEffort, selectedModel } from "../composer/options-state.js";
-import { resizeEditorInput } from "../composer/prompt-editor.js";
+import { promptPlainText, resizeEditorInput, writePromptContent } from "../composer/prompt-editor.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import { pending, reportMutationError } from "../conversation/pending-state.js";
 import { beginReceiptActivity, captureReceiptOwner } from "../conversation/receipt-context.js";
@@ -41,7 +41,7 @@ export function beginMessageEdit(threadId, item) {
     || antigravityThreadId(threadId) || claudeThreadId(threadId);
   editingMessage = {
     threadId, turnId: metadata.turnId, messageId: metadata.messageId,
-    text, originalText: text, error: "",
+    text, originalText: text, error: "", submitting: false, progressStage: "",
     ...(thread.editHistoryHead ? { historyHead: thread.editHistoryHead } : {}),
     ...(needsClientId ? { clientUserMessageId: randomId() } : {})
   };
@@ -53,6 +53,21 @@ export function cancelMessageEdit({ focus = true } = {}) {
   editingMessage = null;
   updateComposer(); scheduleMessages();
   if (focus) $("#prompt")?.focus({ preventScroll: true });
+}
+function editProgressText(stage) {
+  switch (stage) {
+    case "rewinding": return "正在回退本轮，请勿重复发送。";
+    case "reconnecting": return "正在重新连接，请勿重复发送。";
+    case "sending": return "正在发送并确认送达，请勿重复发送。";
+    default: return "正在确认送达，请勿重复发送。";
+  }
+}
+export function applyMessageEditProgress(threadId, stage) {
+  if (!editingMessage || editingMessage.threadId !== threadId) return;
+  const next = typeof stage === "string" ? stage : "";
+  if (editingMessage.progressStage === next) return;
+  editingMessage.progressStage = next;
+  updateMessageEditor();
 }
 function messageEditStale(edit) {
   if (thread?.capabilities?.messageEditHistory === true) {
@@ -68,18 +83,30 @@ export function updateMessageEditor({ followEnd = false } = {}) {
   const edit = editingMessage;
   if (!edit?.form) return;
   resizeEditorInput(edit.input, { followEnd });
-  const locked = busy || !!pending;
+  const submitting = Boolean(
+    edit.submitting
+    || (pending && pending.action === "editMessage" && pending.payload?.threadId === edit.threadId)
+  );
+  const locked = busy || !!pending || submitting;
   const stale = messageEditStale(edit);
   const unavailable = !connected || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId)
     || stopping || compactionLocked() || isActiveThread() || stale;
   const unsupportedModelSettings = !!(selectedModel && selectedModel !== thread?.model
     || selectedEffort && selectedEffort !== thread?.reasoningEffort)
     && thread?.capabilities?.messageEditModelSettings !== true && session?.capabilities?.messageEditModelSettings !== true;
+  const sendDisabled = locked || unavailable || unsupportedModelSettings || !edit.text.trim();
   edit.form.setAttribute("aria-busy", String(locked));
   edit.input.readOnly = locked || unavailable;
-  edit.send.disabled = locked || unavailable || unsupportedModelSettings || !edit.text.trim();
+  // 遵循 DESIGN.md 第 30/49 条：提交期间对编辑区发送按钮启用锁宽 loading 态，避免按钮尺寸跳动与重复提交。
+  if (typeof setButtonLoading === "function") {
+    setButtonLoading(edit.send, submitting, { busyLabel: "正在提交修改后的消息", disabled: sendDisabled });
+  } else {
+    edit.send.disabled = sendDisabled;
+  }
   edit.cancel.disabled = locked;
-  edit.status.textContent = pending ? "正在确认送达，请勿重复发送。" : edit.error
+  const inProgress = submitting || !!pending;
+  edit.status.classList?.toggle?.("error-text", !inProgress);
+  edit.status.textContent = inProgress ? editProgressText(edit.progressStage) : edit.error
     || (unsupportedModelSettings ? "当前服务版本不支持编辑消息时切换模型或思考深度，请更新程序后再发送。"
       : unavailable ? "会话状态已变化，暂不能重新发送。可取消后重新编辑。" : "");
   edit.status.hidden = !edit.status.textContent;
@@ -182,8 +209,12 @@ async function submitMessageEdit() {
     updateMessageEditor(); return;
   }
   edit.error = "";
+  edit.submitting = true;
+  edit.progressStage = "";
   closeComposerMenus();
-  const owner = captureReceiptOwner({ threadId: edit.threadId }), finishActivity = beginReceiptActivity(owner.payload); updateComposer();
+  const owner = captureReceiptOwner({ threadId: edit.threadId }), finishActivity = beginReceiptActivity(owner.payload);
+  updateComposer();
+  updateMessageEditor();
   try {
     if (editingMessage !== edit || selectedId !== edit.threadId || version !== selectionVersion
         || threadReadOnly(edit.threadId) || !threadSentMessageEditAllowed(edit.threadId)
@@ -200,10 +231,44 @@ async function submitMessageEdit() {
     if (editingMessage === edit) cancelMessageEdit({ focus: false });
     if (version === selectionVersion && selectedId === edit.threadId)
       await selectThread(edit.threadId, { closeSidebar: false, force: true });
-    await loadSidebar(null, { fresh: true });
+    // 用户要求（2026-12-03）优化历史消息编辑响应速度：
+    // 主会话详情同步完成后立即结束活动锁与编辑态，侧栏列表改为后台异步刷新，不再阻塞用户继续操作。
+    void Promise.resolve(loadSidebar(null, { fresh: true })).catch(() => {});
   } catch (error) {
-    if (editingMessage === edit && !error.pendingFeedback) edit.error = error.message;
-    else reportMutationError(error, owner);
+    // 若历史已被引擎回退（目标轮次已从 turns 移除或后端明确回报“历史已回退”）但后续发送失败，
+    // 不得保留指向已消失轮次的幽灵编辑态锁死主输入框：自动退出行内编辑、将编辑文字回填至空主输入框并强刷会话。
+    const revertedOutOfView = editingMessage === edit && !error.pendingFeedback
+      && (!turns.has(edit.turnId) || /历史已回退/.test(String(error.message || "")));
+    if (revertedOutOfView) {
+      const preserved = edit.text;
+      cancelMessageEdit({ focus: false });
+      const promptEl = $("#prompt");
+      const currentPromptText = promptEl
+        ? (typeof promptPlainText === "function" ? promptPlainText(promptEl) : String(promptEl.value ?? promptEl.textContent ?? ""))
+        : "";
+      const hasInlineToken = Boolean(promptEl?.querySelector?.(".inline-skill, .inline-goal, .inline-scheduled"));
+      if (version === selectionVersion && selectedId === edit.threadId
+          && preserved.trim() && promptEl && !currentPromptText.trim() && !hasInlineToken
+          && typeof writePromptContent === "function") {
+        try {
+          writePromptContent(promptEl, preserved, [], false, null);
+          rememberDraft();
+        } catch {}
+      }
+      notice(error.message || "历史已回退，修改后的消息未发送，可直接重新发送", true);
+      if (version === selectionVersion && selectedId === edit.threadId)
+        void Promise.resolve(selectThread(edit.threadId, { closeSidebar: false, force: true })).catch(() => {});
+    } else if (editingMessage === edit && !error.pendingFeedback) {
+      edit.error = error.message;
+    } else {
+      reportMutationError(error, owner);
+    }
   }
-  finally { finishActivity(); updateComposer(); }
+  finally {
+    edit.submitting = false;
+    edit.progressStage = "";
+    finishActivity();
+    updateComposer();
+    updateMessageEditor();
+  }
 }

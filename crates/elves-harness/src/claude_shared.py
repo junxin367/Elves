@@ -1422,6 +1422,9 @@ class NativeSession:
         self.version_recovery = None
         self.lock_folder = Path(f"/tmp/codex-elves-claude-{os.getuid()}")
         self.edit_lock_owner = None
+        self._held_edit_lock = None
+        self._last_select_cut_before = None
+        self._last_clients_count = 0
 
     def control_projection(self):
         current = self.compaction_events.get(self.compaction_event_id)
@@ -1839,9 +1842,28 @@ class NativeSession:
         end = time.monotonic() + seconds
         holders = self.session_holders()
         while holders and time.monotonic() < end:
-            time.sleep(0.1)
+            time.sleep(0.05)
             holders = self.session_holders()
         return holders
+
+    def wait_for_external_holders(self, allowed_pid=None, seconds=0.5):
+        """检查除当前受控 CLI（allowed_pid）之外是否存在其他持有者；仅在存在外部进程时短暂复查以覆盖退出间隙。"""
+        def external():
+            return [pid for pid in self.session_holders() if allowed_pid is None or pid != allowed_pid]
+
+        end = time.monotonic() + seconds
+        others = external()
+        while others and time.monotonic() < end:
+            time.sleep(0.05)
+            others = external()
+        return others
+
+    def release_held_edit_lock(self):
+        handle = self._held_edit_lock
+        self._held_edit_lock = None
+        if handle is not None:
+            with contextlib.suppress(OSError):
+                os.close(handle)
 
 
     def scheduled_prompt(self, row):
@@ -2024,6 +2046,15 @@ class NativeSession:
         previous_offset = self.log_offset
         stat = self.log_path.stat()
         identity = (stat.st_dev, stat.st_ino)
+        # 文件实体、长度与修改时间均未变化，且无待匹配意图、裁剪锚点与客户端映射未变时，跳过重复开文件与 O(N) 扫描。
+        if (self.log_identity is not None
+                and identity == self.log_identity
+                and stat.st_size == self.log_offset
+                and stat.st_mtime_ns == self.log_mtime
+                and not self.pending
+                and self._last_select_cut_before == self.history.cut_before
+                and self._last_clients_count == len(self.clients)):
+            return
         # 用户要求重连补齐真实历史；原生日志替换或重写后不能沿用旧偏移，同一大小的新文件也须重新投影。
         if (self.log_identity is not None and identity != self.log_identity
                 or stat.st_size < self.log_offset
@@ -2241,6 +2272,8 @@ class NativeSession:
                 if row.get("timestamp"):
                     self.messages[-1]["timestampMs"] = native_time(row["timestamp"])
         self.messages = self.history.select(self.all_messages)
+        self._last_select_cut_before = self.history.cut_before
+        self._last_clients_count = len(self.clients)
         # 只在原生记录变化时核对 Skill 展开，不给每次 250ms 状态轮询增加历史扫描。
         if self.log_offset != previous_offset and normalize_skill_records(self.messages, self.pending):
             self.preview_context_cache = self.preview_prompt_cache = None
@@ -2602,6 +2635,65 @@ class SdkReader(NativeSession):
             raise NativeError("ESESSION", "找不到原生会话的项目目录，未修改历史")
         return {"content": content, "target": target["uuid"], "last_seen": last_seen, "cwd": cwd}
 
+    def sdk_edit_lock_acquire(self, request):
+        """用户要求（2026-12-03）优化 Claude 编辑响应速度：配合 Rust 对端在存活 CLI 上原地执行 `rewind_conversation`。
+
+        持有与 `edit_lock()` 相同的跨进程 flock 文件锁，复核原生 `history_head` 并校验除本宿主 CLI（`allowed_pid`）
+        之外不存在任何外部 CLI 持有者；任一校验失败立即释放锁并报错，保证历史与外部终端均不被破坏。
+        """
+        if self._held_edit_lock is not None:
+            raise NativeError("EBUSY", "该会话正在编辑历史，请稍后重试")
+        folder = self.lock_folder
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if folder.is_symlink() or folder.stat().st_uid != os.getuid():
+            raise NativeError("ESESSION", "编辑锁目录归属异常，未修改历史")
+        handle = os.open(folder / f"edit-{uuid.UUID(self.native_id)}.lock",
+                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise NativeError("EBUSY", "该会话正在由另一个网页编辑历史或恢复环境，请稍后重试") from None
+            self.read_messages()
+            if request.get("history_head") != self.history.current_head():
+                raise NativeError("ESTALE", "原生历史已变化，未提交编辑")
+            raw_pid = request.get("allowed_pid")
+            allowed_pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0 else None
+            if self.wait_for_external_holders(allowed_pid):
+                raise NativeError("ESESSIONOPEN", "原生会话仍在其他 CLI 中打开，未修改历史")
+            self._held_edit_lock = handle
+            handle = None
+            return {"locked": True}
+        finally:
+            if handle is not None:
+                with contextlib.suppress(OSError):
+                    os.close(handle)
+
+    def sdk_edit_lock_release(self, request):
+        """释放原地回退持有的编辑锁；若回退已确认成功，立即重读 JSONL 并按需应用 `cut_before` 兜底。
+
+        默认支持通过 `emit_snapshot=False` 跳过紧随发送前的冗余全量快照（避免大历史双倍序列化，也防止在 `sending`
+        阶段提前从前端卸载编辑框）；若后续发送失败，由对端显式 `shared_sync` 推送回退后的权威快照。
+        """
+        rewound = request.get("rewound") is True
+        emit_snapshot = request.get("emit_snapshot") is not False
+        target = request.get("target")
+        try:
+            if rewound:
+                self.delivery_started = False
+                self.read_messages()
+                if isinstance(target, str) and target and any(row.get("uuid") == target for row in self.messages):
+                    self.history.cut_before = target
+                    self.messages = self.history.select(self.all_messages)
+                    self._last_select_cut_before = self.history.cut_before
+                self.preview = self.preview_emitted = self.preview_user = self.preview_basis = ""
+                self.preview_context_cache = self.preview_prompt_cache = None
+        finally:
+            self.release_held_edit_lock()
+        if rewound and emit_snapshot:
+            self.poll(force=True)
+        return {"released": True}
+
     def sdk_rewind(self, request):
         """回退到目标消息之前。调用前对端必须已让自己的 CLI 退出，使回退进程独占这份记录。
 
@@ -2657,7 +2749,10 @@ class SdkReader(NativeSession):
             self.poll(force=True, skip_unchanged=True)
             return {}
         handler = {"sdk_prepare": self.sdk_prepare, "sdk_configured_mode": self.sdk_configured_mode,
-                   "sdk_edit_prepare": self.sdk_edit_prepare, "sdk_rewind": self.sdk_rewind, "sdk_delivered": self.sdk_delivered,
+                   "sdk_edit_prepare": self.sdk_edit_prepare,
+                   "sdk_edit_lock_acquire": self.sdk_edit_lock_acquire,
+                   "sdk_edit_lock_release": self.sdk_edit_lock_release,
+                   "sdk_rewind": self.sdk_rewind, "sdk_delivered": self.sdk_delivered,
                    "sdk_abandon": self.sdk_abandon, "sdk_command": self.sdk_command,
                    "sdk_command_result": self.sdk_command_result, "sdk_signal": self.sdk_signal}.get(subtype)
         if handler is None:
@@ -2698,6 +2793,8 @@ def main():
             continue
         if line is None:
             # 对端关闭连接：读取器随之退出，没有需要保留的后台会话。
+            if hasattr(native, "release_held_edit_lock"):
+                native.release_held_edit_lock()
             return
         frame = json.loads(line)
         request_id = frame["request_id"]

@@ -479,7 +479,7 @@ class Host:
 
     def supervise(self):
         while True:
-            time.sleep(0.25)
+            time.sleep(0.05 if self.stopping else 0.25)
             code = None if self.cli is None else self.cli.poll()
             if self.failure is not None and self.client is None \
                     and time.monotonic() - self.detached_at > 15:
@@ -491,7 +491,7 @@ class Host:
                 if self.client is not None:
                     self.forward_value({"type": "host_exit", "code": code, "error": "",
                                         "stderr": "\n".join(self.stderr_tail)[-4000:]})
-                    time.sleep(0.3)
+                    time.sleep(0.08)
                 return
             if self.stopping:
                 waited = time.monotonic() - self.stop_at
@@ -584,6 +584,8 @@ def connect(session):
     path, started = socket_path(session), False
     attach_only = attach["spec"].get("attach_only") is True
     deadline = time.monotonic() + 20
+    # 用户要求（2026-12-03）优化冷启动耗时：建连轮询从固定 150ms 改为 20ms 起步渐进退避（上限 100ms），减少 attachMs 空转等待。
+    poll_wait = 0.02
     while True:
         connection = socket.socket(socket.AF_UNIX)
         try:
@@ -602,7 +604,8 @@ def connect(session):
             if not started:
                 start_host(session, attach["spec"])
                 started = True
-            time.sleep(0.15)
+            time.sleep(poll_wait)
+            poll_wait = min(0.10, poll_wait * 1.5)
 
     def upstream():
         try:

@@ -1793,6 +1793,53 @@ class HistoryEditTests(unittest.TestCase):
         target["web_images"] = [target["web_images"][0], target["web_images"][0]]
         self.assertEqual(len(native.edit_content(target, "重复添加的原图仍保留")), 3)
 
+    def test_sdk_edit_lock_acquire_exempts_own_pid_and_rejects_external_holders(self):
+        native = self.read(self.rows())
+        lock_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(lock_dir.cleanup)
+        native.lock_folder = Path(lock_dir.name)
+        head = native.history.current_head()
+
+        # 外部终端 PID 存在且与受控 PID 不同：必须拒绝且不泄漏锁。
+        native.session_holders = lambda: [99999]
+        with self.assertRaises(namespace["NativeError"]) as raised:
+            native.sdk_edit_lock_acquire({"allowed_pid": 12345, "history_head": head})
+        self.assertEqual(raised.exception.code, "ESESSIONOPEN")
+        self.assertIsNone(native._held_edit_lock)
+
+        # 仅自身受控 PID 持有会话：放行并持有跨进程 flock，二次并发加锁立即报 EBUSY。
+        native.session_holders = lambda: [12345]
+        self.assertEqual(
+            native.sdk_edit_lock_acquire({"allowed_pid": 12345, "history_head": head}),
+            {"locked": True},
+        )
+        self.assertIsNotNone(native._held_edit_lock)
+
+        other = SdkReader("unused", native.native_id)
+        other.lock_folder = native.lock_folder
+        other.log_path = native.log_path
+        other.read_messages()
+        other.session_holders = lambda: [12345]
+        with self.assertRaises(namespace["NativeError"]) as busy:
+            other.sdk_edit_lock_acquire({"allowed_pid": 12345, "history_head": head})
+        self.assertEqual(busy.exception.code, "EBUSY")
+
+        # 回退确认后释放锁并应用 cut_before 裁剪兜底。
+        self.assertEqual(
+            native.sdk_edit_lock_release({"rewound": True, "target": "b"}),
+            {"released": True},
+        )
+        self.assertIsNone(native._held_edit_lock)
+        self.assertEqual([row["uuid"] for row in native.messages], ["a", "aa"])
+
+        # 锁释放后，冷会话（allowed_pid=None）无外部持有者时可正常加锁并释放。
+        other.session_holders = lambda: []
+        self.assertEqual(
+            other.sdk_edit_lock_acquire({"allowed_pid": None, "history_head": head}),
+            {"locked": True},
+        )
+        self.assertEqual(other.sdk_edit_lock_release({"rewound": False}), {"released": True})
+
 
 class SdkInterruptionTests(unittest.TestCase):
     """Claude Agent SDK 传输下 interrupt 产生的中断标记行（字段取自 CLI 2.1.329 的真实记录）。"""

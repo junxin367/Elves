@@ -1,6 +1,20 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // 用户要求（2026-12-03）优化 Antigravity 历史编辑与额度查询响应速度：
+    // 用原生无窗口 `elves.exe --agy-statusline-sink rewind|quota` 替代每次冷启 powershell.exe（单次 300–800ms），
+    // 在入口最前方纯同步落盘后立即退出（~5–15ms），不初始化 Tokio、WebView 或后台服务。
+    {
+        let mut args_iter = std::env::args();
+        let _ = args_iter.next();
+        if args_iter.next().as_deref() == Some(elves_harness::AGY_STATUSLINE_SINK_ARG) {
+            let mode = args_iter.next().unwrap_or_default();
+            if elves_harness::run_agy_statusline_sink(&mode).is_err() {
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     // 提权安装完成页通过此入口以当前交互桌面 Shell 令牌安全降权启动普通用户权限的 Elves，
     // 避免经 explorer.exe 启动受路径逗号、独立文件夹选项或异账户 UAC 环境变量污染影响。
     if std::env::args().any(|arg| arg == "--launch-unelevated") {
