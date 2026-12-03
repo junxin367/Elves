@@ -25,9 +25,12 @@ const namingLabels = {
   refreshEveryMessages: "消息数", refreshAfterChars: "字数",
   systemPrompt: "会话命名提示词"
 };
-// 用户要求命名失败不在会话命名设置页中显示；仅保留全局 Toast 反馈。
+// 用户要求自动命名应静默更新，后台自动命名出错或待核对时不再向用户弹出提醒；
+// 仅当用户从重命名弹窗主动触发“重新生成标题 / 恢复自动命名”并首次立即失败（manual: true）时保留全局 Toast 反馈。
 export function receiveConversationNaming(value) {
-  if (["failed", "unknown"].includes(value?.state)) notice(value.message || "自动命名未完成，请检查会话命名设置。", true);
+  if (value?.manual === true && ["failed", "unknown"].includes(value?.state)) {
+    notice(value.message || "重新生成标题未完成，请检查会话命名设置。", true);
+  }
 }
 
 export function mountConversationNaming(page) {
@@ -145,7 +148,7 @@ export function mountConversationNaming(page) {
   const status = element("p", "appearance-hint");
   status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
   // 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏，「重新读取」统一使用 secondary 描边按钮；
-  // 同时移除设置页中的“上次自动命名失败”提示条（命名失败仅通过全局 Toast 与会话重命名入口处理）。
+  // 同时移除设置页中的“上次自动命名失败”提示条（后台自动命名静默处理，仅重命名弹窗主动触发首次失败保留全局 Toast）。
   const actions = element("div", "appearance-action-buttons");
   const reload = createButton({ label: "重新读取", accessibleLabel: "重新读取会话命名设置", variant: "secondary", supportLoading: true, onClick: () => void show(true) });
   const save = createButton({ label: "保存", accessibleLabel: "保存会话命名设置", variant: "primary", supportLoading: true, onClick: () => void persist() });

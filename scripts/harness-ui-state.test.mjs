@@ -38702,3 +38702,58 @@ test("Markdown 表格与正文中的无属性 <br>/<br/> 渲染为换行，保�
   assert.match(userTableThenParaHtml, /<td>行1<br>行2<\/td>/, "用户消息中的 Markdown 表格单元格内 <br> 应正常换行");
   assert.match(userTableThenParaHtml, /<p>后续普通段落有&lt;br&gt;字面<\/p>/, "用户消息表格结束后 tableDepth 必须归零，后续段落恢复转义");
 });
+
+test("自动命名后台失败与待核对静默处理不弹 Toast，完成静默刷新，仅显式手动重新生成失败提示一次", async () => {
+  const source = await loadHarnessAppSource();
+  const notices = [];
+  let sidebarRefreshes = 0, reloads = 0;
+  const noop = () => {};
+  const context = rawVm.createContext({
+    Set, Map, JSON, String, Number, Object, Array, Promise, Error, structuredClone,
+    createButton: noop, setButtonLoading: noop, element: noop, icon: noop,
+    createUnitInput: noop, configureModelMenuWidth: noop,
+    selectControl: noop, setSelectOptions: noop, createSwitch: noop, setSwitchState: noop,
+    notice(message, isError = false) { notices.push({ message, isError }); },
+    confirmAction: async () => true, openSettingsPrompt: noop, saveSharedSettings: async () => ({}),
+    connected: true, session: { readOnly: false, capabilities: { conversationNamingMessages: true } },
+    privateInputScope: () => "local", availableSessionInstances: () => [],
+    sharedSettingsState: { ready: true, revision: 1, epoch: "naming-silent", settings: defaultSharedSettings() },
+    sharedSettingsWritable: () => true, subscribeSharedSettings: () => noop,
+    settingsEnvironments: async () => {}, settingsPageCache: () => ({ identity: id => id, peek: () => null, read: async () => ({}) }),
+    handleRemoteChannelEvent: () => false,
+    selectedId: "thread-active",
+    scheduleSidebarRefresh() { sidebarRefreshes++; },
+    scheduleReload() { reloads++; },
+  });
+  rawVm.runInContext(source.moduleText("features/settings/conversation-naming.js"), context);
+  const { receive } = rawVm.runInContext(
+    `(() => {\n${source.moduleText("features/conversation/events.js")}\nreturn { receive };\n})()`,
+    context,
+  );
+
+  // 1) 后台自动命名失败、待核对与无 manual 字段（兼容旧服务）经 events.js 派发均必须静默且不误刷
+  receive({ method: "remote/conversationNaming", params: { state: "failed", threadId: "thread-active", message: "自动命名未完成：命名结果为空或包含换行、格式字符" } });
+  receive({ method: "remote/conversationNaming", params: { state: "failed", manual: false, threadId: "thread-active", message: "自动命名未完成：超时" } });
+  receive({ method: "remote/conversationNaming", params: { state: "unknown", manual: false, threadId: "thread-active", message: "自动命名未完成：断流" } });
+  context.receiveConversationNaming(null);
+  assert.deepEqual(notices, [], "后台自动命名失败与待核对不得弹出全局 Toast 提醒用户");
+  assert.equal(sidebarRefreshes, 0);
+  assert.equal(reloads, 0);
+
+  // 2) 自动命名完成事件经 events.js 派发：静默刷新侧栏，仅命中当前会话时刷新标题且全程无 Toast
+  receive({ method: "remote/conversationNaming", params: { state: "completed", threadId: "thread-other", title: "其他会话标题" } });
+  assert.equal(sidebarRefreshes, 1, "其他会话完成命名应静默刷新侧栏");
+  assert.equal(reloads, 0, "非当前会话完成命名不应触发当前会话重载");
+  receive({ method: "remote/conversationNaming", params: { state: "completed", threadId: "thread-active", title: "修复 <br> 表格换行" } });
+  assert.equal(sidebarRefreshes, 2, "当前会话完成命名应静默刷新侧栏");
+  assert.equal(reloads, 1, "当前会话完成命名应静默刷新当前会话标题");
+  assert.deepEqual(notices, [], "自动命名完成静默更新不应弹出 Toast");
+
+  // 3) 仅当用户主动触发重命名弹窗中的重新生成/恢复自动命名（manual: true）立即失败时提示一次
+  receive({ method: "remote/conversationNaming", params: { state: "failed", manual: true, threadId: "thread-active", message: "重新生成标题未完成：命名模型不可用" } });
+  receive({ method: "remote/conversationNaming", params: { state: "unknown", manual: true, threadId: "thread-active" } });
+  assert.deepEqual(notices, [
+    { message: "重新生成标题未完成：命名模型不可用", isError: true },
+    { message: "重新生成标题未完成，请检查会话命名设置。", isError: true },
+  ]);
+});

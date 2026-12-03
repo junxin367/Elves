@@ -155,6 +155,10 @@ struct Record {
     retry_at: Option<u64>,
     configuration: String,
     force: bool,
+    // 仅记录用户于重命名弹窗主动点击“重新生成标题 / 恢复自动命名”的当次立即失败提醒资格；
+    // 后台自动命名、后续自动重试、配置变更补查及重启恢复均不触发前端失败提醒。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    notify_manual_failure: bool,
     error: Option<String>,
     updated_at: u64,
 }
@@ -213,6 +217,8 @@ impl ConversationNaming {
         let storage = crate::storage::Database::open(directory)?;
         let mut saved: Saved = storage.load(crate::storage::Domain::Naming)?;
         for record in saved.records.values_mut() {
+            // 重启后的恢复任务属于后台静默处理，不继承重启前残留的手动失败提醒标记。
+            record.notify_manual_failure = false;
             // 重启不能把在途推理当成失败重发；有待写回标题时只读核对原名和候选名。
             if matches!(record.phase.as_str(), "generating" | "applying")
                 || record.phase.is_empty() && record.attempted && record.generated_title.is_none()
@@ -345,24 +351,103 @@ impl ConversationNaming {
     }
 }
 
+/// 剥离模型偶发包在最外层的单个 Markdown JSON 代码围栏（如 ```` ```json\n{...}\n``` ````）及前导 BOM；
+/// 非围栏文本、多段围栏或含额外说明文字的非法响应保持原样交由 JSON 解析拒绝。
+fn unwrap_json_fence(text: &str) -> &str {
+    let trimmed = text.trim().trim_start_matches('\u{FEFF}').trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some(inner) = rest.strip_suffix("```") else {
+        return trimmed;
+    };
+    let body = if let Some((lang, after_nl)) = inner.split_once('\n') {
+        if lang
+            .trim()
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            after_nl
+        } else {
+            inner
+        }
+    } else {
+        let trimmed_inner = inner.trim_start();
+        if trimmed_inner
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("json"))
+            && trimmed_inner[4..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        {
+            &trimmed_inner[4..]
+        } else {
+            inner
+        }
+    };
+    body.trim().trim_start_matches('\u{FEFF}').trim()
+}
+
+/// 清理模型命名字段中的反引号、换行/制表符、控制字符及不可见格式/双向/标签字符，折叠为单行纯文本。
+/// 编码会话中模型常习惯用反引号包裹代码标识符（如 ``修复 `<br>` 渲染``）或偶发折行，
+/// 清理后可直接落地合法标题，避免把可用命名整次判错丢弃。
+fn sanitize_plain_text(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '`' {
+            continue;
+        }
+        if matches!(
+            ch,
+            '\r' | '\n' | '\t' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        ) {
+            cleaned.push(' ');
+            continue;
+        }
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{200B}'..='\u{200C}'
+                    | '\u{200E}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
+            )
+        {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn has_visible_text(text: &str) -> bool {
+    text.chars()
+        .any(|c| !c.is_whitespace() && !matches!(c, '\u{200D}' | '\u{FE0E}' | '\u{FE0F}'))
+}
+
 fn checked_title(text: &str, max: usize) -> anyhow::Result<String> {
-    let value: Value = serde_json::from_str(text.trim()).context("命名模型未返回有效 JSON")?;
-    let title = value["title"].as_str().context("命名结果缺少标题")?.trim();
-    let description = value["description"]
+    let value: Value =
+        serde_json::from_str(unwrap_json_fence(text)).context("命名模型未返回有效 JSON")?;
+    let raw_title = value["title"].as_str().context("命名结果缺少标题")?;
+    let raw_description = value["description"]
         .as_str()
-        .context("命名结果缺少检索摘要")?
-        .trim();
-    anyhow::ensure!(
-        !title.is_empty() && !title.chars().any(char::is_control) && !title.contains('`'),
-        "命名结果为空或包含换行、格式字符"
-    );
-    anyhow::ensure!(!description.is_empty(), "命名模型未返回有效检索摘要");
-    Ok(title
+        .context("命名结果缺少检索摘要")?;
+    let title = sanitize_plain_text(raw_title)
         .chars()
         .take(max)
         .collect::<String>()
-        .trim()
-        .to_owned())
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{200D}')
+        .to_owned();
+    let description = sanitize_plain_text(raw_description);
+    anyhow::ensure!(has_visible_text(&title), "命名结果为空");
+    anyhow::ensure!(has_visible_text(&description), "命名模型未返回有效检索摘要");
+    Ok(title)
 }
 
 pub(super) struct RefreshContext {
@@ -747,15 +832,75 @@ mod tests {
             .unwrap(),
             "修复共享设置"
         );
+        // 清理标题中的反引号、换行、制表符、C0/C1/不可见格式字符以及外层 JSON 围栏/BOM，避免误判可用标题
+        assert_eq!(
+            checked_title(
+                r#"{"title":"修复 `<br>` 表格换行显示","description":"Markdown 表格 br 换行"}"#,
+                36
+            )
+            .unwrap(),
+            "修复 <br> 表格换行显示"
+        );
+        assert_eq!(
+            checked_title(r#"{"title":"`code`","description":"valid"}"#, 36).unwrap(),
+            "code"
+        );
+        assert_eq!(
+            checked_title(r#"{"title":"one\ntwo","description":"valid"}"#, 36).unwrap(),
+            "one two"
+        );
+        assert_eq!(
+            checked_title(
+                "{\"title\":\"第一行\\r\\n\\t第二行\\u0000\\u0085\\u009F\\u200B\\u202E\",\"description\":\"valid\"}",
+                36
+            )
+            .unwrap(),
+            "第一行 第二行"
+        );
+        // 外层围栏（多行、CRLF、带空格语言、大小写混合单行、无语言、前导 BOM）均应安全解析
+        for fenced in [
+            "```json\n{\"title\":\"修复 `flowchart` 预览\",\"description\":\"图表预览\"}\n```",
+            "```json\r\n{\"title\":\"修复 `flowchart` 预览\",\"description\":\"图表预览\"}\r\n```",
+            "``` json\n{\"title\":\"修复 `flowchart` 预览\",\"description\":\"图表预览\"}\n```",
+            "``` Json {\"title\":\"修复 `flowchart` 预览\",\"description\":\"图表预览\"}```",
+            "```\n{\"title\":\"修复 `flowchart` 预览\",\"description\":\"图表预览\"}\n```",
+            "\u{FEFF}{\"title\":\"修复 `flowchart` 预览\",\"description\":\"图表预览\"}",
+        ] {
+            assert_eq!(
+                checked_title(fenced, 36).unwrap(),
+                "修复 flowchart 预览",
+                "{fenced}"
+            );
+        }
+        assert_eq!(
+            checked_title(r#"{"title":"修复 `abc` 同步问题","description":"设置"}"#, 7).unwrap(),
+            "修复 abc"
+        );
+        // 保留完整 ZWJ emoji 序列；若 max 落在 ZWJ 位置则裁剪末尾孤立 ZWJ
+        assert_eq!(
+            checked_title(r#"{"title":"修复 👨‍💻 图标","description":"图标"}"#, 36).unwrap(),
+            "修复 👨‍💻 图标"
+        );
+        assert_eq!(
+            checked_title(r#"{"title":"修复 👨‍💻 图标","description":"图标"}"#, 5).unwrap(),
+            "修复 👨"
+        );
         for invalid in [
             "plain text",
+            "[]",
+            "null",
+            "\"str\"",
+            "123",
+            "```json\nplain text\n```",
+            "说明文字 ```json\n{\"title\":\"a\",\"description\":\"b\"}\n```",
+            "```json\n{\"title\":\"a\",\"description\":\"b\"}\n```\n```json\n{\"title\":\"c\",\"description\":\"d\"}\n```",
             r#"{"title":"","description":"valid"}"#,
-            r#"{"title":"one\ntwo","description":"valid"}"#,
-            r#"{"title":"`code`","description":"valid"}"#,
+            "{\"title\":\"   \\n\\t `` \\u0000\\u00AD\\u061C\\u200B\\u200C\\u200D\\uFE0F\\u{E0001}\",\"description\":\"valid\"}",
             r#"{"title":"valid"}"#,
             r#"{"title":"valid","description":""}"#,
+            "{\"title\":\"valid\",\"description\":\"  \\n\\t ``\\u200B\\u200D \"}",
         ] {
-            assert!(checked_title(invalid, 36).is_err());
+            assert!(checked_title(invalid, 36).is_err(), "{invalid}");
         }
     }
 
@@ -1845,5 +1990,275 @@ mod tests {
                 .is_none()
         );
         release_engine(&authorization).await;
+    }
+
+    #[tokio::test]
+    async fn conversation_naming_auto_failure_is_silent_while_manual_trigger_notifies_once() {
+        let (_directory, auth, id, generation) = naming_fixture(false, false).await;
+        let service = &auth.controller.conversation_naming;
+        wait_idle(service).await;
+        let mut events = auth.controller.events.subscribe();
+
+        // 1) 后台自动命名失败：只记盘/进入静默重试，不得广播 remote/conversationNaming 失败提醒事件
+        *service.test_generation.lock().unwrap() = Some(TestGeneration {
+            text: "not-json".into(),
+            ..generation.clone()
+        });
+        accepted_for_test(&auth, &id, "auto-fail-1", &"字".repeat(200)).await;
+        {
+            let state = service.runtime.lock().unwrap();
+            assert_eq!(state.saved.records[&id].phase, "retry");
+            assert_eq!(state.saved.status["state"], "failed");
+            assert_eq!(state.saved.status["manual"], false);
+        }
+        let mut naming_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event["method"] == "remote/conversationNaming" {
+                naming_events.push(event);
+            }
+        }
+        assert!(
+            naming_events.is_empty(),
+            "后台自动命名失败不得广播前端提醒事件，实际收到: {naming_events:?}"
+        );
+
+        // 2) 模型返回带反引号和换行的有效标题：清理后静默更新成功，只广播 completed 事件
+        *service.test_generation.lock().unwrap() = Some(TestGeneration {
+            text: r#"{"title":"修复 `<br>`\n表格换行","description":"表格换行"}"#.into(),
+            ..generation.clone()
+        });
+        {
+            let mut state = service.runtime.lock().unwrap();
+            state.saved.records.get_mut(&id).unwrap().retry_at = Some(0);
+        }
+        service
+            .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+        wait_idle(service).await;
+        assert_eq!(native_title(&auth, &id).await, "修复 <br> 表格换行");
+        let mut completed_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event["method"] == "remote/conversationNaming" {
+                completed_events.push(event);
+            }
+        }
+        assert_eq!(completed_events.len(), 1);
+        assert_eq!(completed_events[0]["params"]["state"], "completed");
+        assert_eq!(completed_events[0]["params"]["title"], "修复 <br> 表格换行");
+
+        // 3) 用户显式触发“重新生成标题”：首次立即失败通知一次（manual=true），后续后台自动重试静默不通知
+        *service.test_generation.lock().unwrap() = Some(TestGeneration {
+            text: "still-not-json".into(),
+            ..generation.clone()
+        });
+        auth.controller
+            .call_authorized(
+                "nameConversation",
+                json!({"threadId":id,"mode":"regenerate"}),
+                &auth,
+            )
+            .await
+            .unwrap();
+        wait_idle(service).await;
+        let mut manual_fail_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event["method"] == "remote/conversationNaming" {
+                manual_fail_events.push(event);
+            }
+        }
+        assert_eq!(manual_fail_events.len(), 1);
+        assert_eq!(manual_fail_events[0]["params"]["state"], "failed");
+        assert_eq!(manual_fail_events[0]["params"]["manual"], true);
+        assert!(
+            manual_fail_events[0]["params"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("重新生成标题未完成："))
+        );
+
+        // 触发后续后台重试再次失败：必须静默，不得重复广播提醒
+        {
+            let mut state = service.runtime.lock().unwrap();
+            state.saved.records.get_mut(&id).unwrap().retry_at = Some(0);
+        }
+        service
+            .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+        wait_idle(service).await;
+        let mut retry_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event["method"] == "remote/conversationNaming" {
+                retry_events.push(event);
+            }
+        }
+        assert!(
+            retry_events.is_empty(),
+            "显式重生成后的后台自动重试失败必须静默，不得再次提醒: {retry_events:?}"
+        );
+
+        // 4) mode="resume" 首次失败通知一次（manual=true），且 applying 阶段 UnknownOutcome 首次通知后只读核对静默
+        auth.controller
+            .call_authorized(
+                "nameConversation",
+                json!({"threadId":id,"mode":"resume"}),
+                &auth,
+            )
+            .await
+            .unwrap();
+        wait_idle(service).await;
+        let mut resume_fail_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event["method"] == "remote/conversationNaming" {
+                resume_fail_events.push(event);
+            }
+        }
+        assert_eq!(resume_fail_events.len(), 1);
+        assert_eq!(resume_fail_events[0]["params"]["state"], "failed");
+        assert_eq!(resume_fail_events[0]["params"]["manual"], true);
+
+        // 模拟 applying 阶段发生未知写回：首次通知 state=unknown & manual=true，随后只读核对失败转 unresolved 必须静默
+        let applying_revision = {
+            let mut state = service.runtime.lock().unwrap();
+            let record = state.saved.records.get_mut(&id).unwrap();
+            record.force = true;
+            record.notify_manual_failure = true;
+            record.phase = "applying".into();
+            record.revision
+        };
+        service.failed_for_revision(
+            &auth.controller,
+            &id,
+            Some(applying_revision),
+            &workflow::unknown("重命名写回超时"),
+            true,
+        );
+        let mut unknown_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event["method"] == "remote/conversationNaming" {
+                unknown_events.push(event);
+            }
+        }
+        assert_eq!(unknown_events.len(), 1);
+        assert_eq!(unknown_events[0]["params"]["state"], "unknown");
+        assert_eq!(unknown_events[0]["params"]["manual"], true);
+        service.failed_for_revision(
+            &auth.controller,
+            &id,
+            Some(applying_revision),
+            &anyhow::anyhow!("只读核对失败"),
+            true,
+        );
+        let mut reconcile_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event["method"] == "remote/conversationNaming" {
+                reconcile_events.push(event);
+            }
+        }
+        assert!(
+            reconcile_events.is_empty(),
+            "unknown 只读核对失败必须静默: {reconcile_events:?}"
+        );
+
+        // 5) P1 竞态回归：旧 revision 失败不得消费新 request() 的 notify_manual_failure 或写入 30s retry_at
+        let (stale_rev, fresh_rev) = {
+            let mut state = service.runtime.lock().unwrap();
+            let record = state.saved.records.get_mut(&id).unwrap();
+            let old = record.revision;
+            record.revision += 1;
+            record.force = true;
+            record.notify_manual_failure = true;
+            record.phase = "queued".into();
+            record.retry_at = None;
+            (old, record.revision)
+        };
+        service.failed_for_revision(
+            &auth.controller,
+            &id,
+            Some(stale_rev),
+            &anyhow::anyhow!("旧后台任务前置读取失败"),
+            true,
+        );
+        {
+            let state = service.runtime.lock().unwrap();
+            let record = &state.saved.records[&id];
+            assert_eq!(record.revision, fresh_rev);
+            assert_eq!(record.phase, "queued");
+            assert!(record.retry_at.is_none(), "旧 revision 失败不得阻塞新请求");
+            assert!(
+                record.notify_manual_failure,
+                "旧 revision 失败不得消费新请求的 notify_manual_failure"
+            );
+        }
+        let mut stale_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event["method"] == "remote/conversationNaming" {
+                stale_events.push(event);
+            }
+        }
+        assert!(
+            stale_events.is_empty(),
+            "旧 revision 失败不得触发前端提醒: {stale_events:?}"
+        );
+
+        // 6) 关闭自动命名后再以同配置重开：未消耗的 notify_manual_failure 必须清零，后续配置补查失败静默
+        let settings_off = Settings {
+            enabled: false,
+            model: "fixture-model".into(),
+            ..Default::default()
+        };
+        crate::storage::test_write(
+            _directory.path(),
+            crate::storage::Domain::SharedSettings,
+            &serde_json::to_vec(&json!({"revision":2,"values":{"conversationNaming":settings_off}}))
+                .unwrap(),
+        )
+        .unwrap();
+        service
+            .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+        wait_idle(service).await;
+        assert!(
+            !service.runtime.lock().unwrap().saved.records[&id].notify_manual_failure,
+            "关闭自动命名后必须清零未消耗的 notify_manual_failure"
+        );
+        let settings_on = Settings {
+            enabled: true,
+            model: "fixture-model".into(),
+            ..Default::default()
+        };
+        crate::storage::test_write(
+            _directory.path(),
+            crate::storage::Domain::SharedSettings,
+            &serde_json::to_vec(&json!({"revision":3,"values":{"conversationNaming":settings_on}}))
+                .unwrap(),
+        )
+        .unwrap();
+        service
+            .observe(&json!({"method":"remote/settingsChanged","params":{"kind":"preferences"}}));
+        wait_idle(service).await;
+        let mut reopen_events = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event["method"] == "remote/conversationNaming" {
+                reopen_events.push(event);
+            }
+        }
+        assert!(
+            reopen_events.is_empty(),
+            "关闭再同配置重开后的补查失败必须静默: {reopen_events:?}"
+        );
+
+        // 7) 持久化兼容与重启清零：旧存档无 notifyManualFailure 通过校验，重启加载残留 true 必须清零
+        assert!(validate_storage(&json!({
+            "records": {"legacy": {"owner": "d1", "phase": "queued", "force": true}},
+            "status": {}
+        })).is_ok());
+        {
+            let mut state = service.runtime.lock().unwrap();
+            let record = state.saved.records.get_mut(&id).unwrap();
+            record.notify_manual_failure = true;
+            service.persist(&state).unwrap();
+        }
+        let reopened = ConversationNaming::new(_directory.path()).unwrap();
+        assert!(
+            !reopened.runtime.lock().unwrap().saved.records[&id].notify_manual_failure,
+            "重启恢复加载记录时必须清零 notify_manual_failure"
+        );
+        release_engine(&auth).await;
     }
 }

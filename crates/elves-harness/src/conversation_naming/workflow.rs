@@ -103,6 +103,7 @@ impl ConversationNaming {
             record.revision = record.revision.checked_add(1).context("命名修订号已达上限")?;
             record.phase = "idle".into();
             record.force = false;
+            record.notify_manual_failure = false;
             record.attempt = None;
             record.retry_at = None;
             record.updated_at = now_ms();
@@ -182,7 +183,8 @@ impl ConversationNaming {
             }
             .await;
             if let Err(error) = outcome {
-                service.failed(&controller, &id, &error);
+                // 后台消息受理失败仅记录诊断日志并静默更新非手动记录，绝不干扰并发的显式重生成请求。
+                service.failed_for_revision(&controller, &id, None, &error, false);
             }
         });
     }
@@ -279,8 +281,9 @@ impl ConversationNaming {
         crate::execution::spawn_inherited(async move {
             loop {
                 if let Some(controller) = service.controller.get().and_then(Weak::upgrade) {
-                    if let Err(error) = service.run(&controller, &id).await {
-                        service.failed(&controller, &id, &error);
+                    let mut revision = None;
+                    if let Err(error) = service.run(&controller, &id, &mut revision).await {
+                        service.failed_for_revision(&controller, &id, revision, &error, true);
                     }
                 }
                 let mut state = service.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -308,8 +311,21 @@ impl ConversationNaming {
         }
     }
 
-    async fn run(&self, controller: &Arc<HarnessController>, id: &str) -> anyhow::Result<()> {
+    async fn run(
+        &self,
+        controller: &Arc<HarnessController>,
+        id: &str,
+        captured_revision: &mut Option<u64>,
+    ) -> anyhow::Result<()> {
         let run_started = std::time::Instant::now();
+        *captured_revision = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .saved
+            .records
+            .get(id)
+            .map(|r| r.revision);
         let settings = self.settings(controller).await?;
         let config = configuration(&settings);
         let record = {
@@ -317,6 +333,15 @@ impl ConversationNaming {
             let Some(record) = state.saved.records.get_mut(id) else {
                 return Ok(());
             };
+            *captured_revision = Some(record.revision);
+            // 关闭自动命名后需同步清零未消耗的手动失败提醒标记，避免同配置重开时误把配置补查当作当次手动点击。
+            if !settings.enabled {
+                if record.notify_manual_failure {
+                    record.notify_manual_failure = false;
+                    let _ = self.persist(&state);
+                }
+                return Ok(());
+            }
             if !due(record, &settings) {
                 return Ok(());
             }
@@ -333,6 +358,7 @@ impl ConversationNaming {
                 record.configuration = config.clone();
                 record.retry_count = 0;
                 record.retry_at = None;
+                record.notify_manual_failure = false;
                 record.phase = "queued".into();
                 record.error = None;
             }
@@ -377,6 +403,7 @@ impl ConversationNaming {
                 .filter(|r| r.revision == record.revision && r.phase == "unknown")
             {
                 current.phase = "unresolved".into();
+                current.notify_manual_failure = false;
                 self.persist(&state)?;
             }
             return Ok(());
@@ -402,6 +429,7 @@ impl ConversationNaming {
             {
                 current.title_source = "external".into();
                 current.phase = "protected".into();
+                current.notify_manual_failure = false;
                 self.persist(&state)?;
             }
             return Ok(());
@@ -522,6 +550,7 @@ impl ConversationNaming {
             if current_settings != settings {
                 if let Some(current) = state.saved.records.get_mut(id) {
                     current.phase = "queued".into();
+                    current.notify_manual_failure = false;
                     current.attempt = None;
                 }
                 self.persist(&state)?;
@@ -616,6 +645,7 @@ impl ConversationNaming {
             record.phase = "idle".into();
             record.attempt = None;
             record.force = false;
+            record.notify_manual_failure = false;
             record.retry_count = 0;
             record.retry_at = None;
             record.error = None;
@@ -626,21 +656,50 @@ impl ConversationNaming {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn failed(&self, controller: &HarnessController, id: &str, error: &anyhow::Error) {
+        self.failed_for_revision(controller, id, None, error, true);
+    }
+
+    pub(super) fn failed_for_revision(
+        &self,
+        controller: &HarnessController,
+        id: &str,
+        expected_revision: Option<u64>,
+        error: &anyhow::Error,
+        allow_manual_notify: bool,
+    ) {
         self.log_failure(id, error);
         let mut unknown = error.downcast_ref::<UnknownOutcome>().is_some();
+        let mut manual_trigger = false;
         let mut status = json!({"state":if unknown {"unknown"} else {"failed"},"threadId":id,
-            "message":format!("自动命名未完成：{error}"),"updatedAt":now_ms()});
+            "manual":false,"message":format!("自动命名未完成：{error}"),"updatedAt":now_ms()});
         {
             let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(record) = state.saved.records.get_mut(id) {
+                // 旧后台任务在异步前置阶段被新 request() 抢占时（revision 已递增）必须放弃落盘，
+                // 避免吞掉新请求的 notify_manual_failure 或写入 retry_at 阻塞显式重生成。
+                if expected_revision.is_some_and(|rev| record.revision != rev) {
+                    return;
+                }
+                if !allow_manual_notify && (record.force || record.notify_manual_failure) {
+                    return;
+                }
                 if !record.force && (record.manual || record.title_source == "external") {
                     return;
                 }
                 // 只读核对自身失败不能把既有未知写回降级成可重试的生成请求。
                 let reconciling = matches!(record.phase.as_str(), "unknown" | "unresolved");
                 unknown |= reconciling || record.phase == "applying";
+                manual_trigger = allow_manual_notify
+                    && record.force
+                    && !reconciling
+                    && std::mem::take(&mut record.notify_manual_failure);
                 status["state"] = json!(if unknown { "unknown" } else { "failed" });
+                status["manual"] = json!(manual_trigger);
+                if manual_trigger {
+                    status["message"] = json!(format!("重新生成标题未完成：{error}"));
+                }
                 record.error = Some(error.to_string());
                 if unknown {
                     record.phase = if reconciling { "unresolved" } else { "unknown" }.into();
@@ -664,7 +723,11 @@ impl ConversationNaming {
             state.saved.status = status.clone();
             let _ = self.persist(&state);
         }
-        controller.publish_event(json!({"method":"remote/conversationNaming","params":status}));
+        // 用户要求自动命名应静默更新，后台自动命名出错或待核对时不再向用户弹出提醒；
+        // 仅在用户于重命名弹窗主动触发“重新生成标题 / 恢复自动命名”首次立即失败时广播前端提示。
+        if manual_trigger {
+            controller.publish_event(json!({"method":"remote/conversationNaming","params":status}));
+        }
     }
 
     pub async fn request(
@@ -711,6 +774,7 @@ impl ConversationNaming {
                 record.side = side;
                 record.revision = record.revision.checked_add(1).context("命名修订号已达上限")?;
                 record.force = true;
+                record.notify_manual_failure = true;
                 record.phase = "queued".into();
                 record.attempt = None;
                 record.retry_count = 0;
