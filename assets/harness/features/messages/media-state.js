@@ -13,14 +13,28 @@ import { icon } from "../../ui/icons.js";
 import { bindImageContextMenu } from "../../ui/media-menu.js";
 import { activePopup, closePopup } from "../../ui/popup.js";
 import { enableImagePreviewZoom } from "../../ui/image-zoom.js";
-import { pageLeaving, selectedId, selectionVersion, session, turns } from "../../core/state.js";
-import { conversationPaneFromNode, getSideConversationPanes } from "../../core/pane-registry.js";
-import { followMessages, renderedItems } from "../conversation/history-state.js";
+import { pageLeaving, session } from "../../core/state.js";
+import {
+  conversationPaneFromNode, getMainConversationPane, getSideConversationPanes, readMainSessionState
+} from "../../core/pane-registry.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { rememberTransientHistory } from "../session/related.js";
 import { composerScroll, messagesWidthAnchor } from "../shell-state.js";
 
 export const messageImageMediaReads = new WeakMap(), messageImageRefreshes = new Map();
+export function abortMessageImageRefreshes({ pane = null, mainOnly = false } = {}) {
+  const mainPane = mainOnly && typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  for (const [key, request] of [...messageImageRefreshes.entries()]) {
+    const matches = pane
+      ? request.pane === pane
+      : mainOnly
+        ? (!request.pane || request.pane === mainPane)
+        : true;
+    if (!matches) continue;
+    request.controller?.abort?.();
+    messageImageRefreshes.delete(key);
+  }
+}
 export let messageImageReadSequence = 0;
 if (typeof setVideoPreviewObserver === "function") {
   setVideoPreviewObserver((trigger, dialog) => {
@@ -177,23 +191,24 @@ export function messageImageOwner(node, url) {
     if (!pane.threadId || !turnId || !item || !asset) return null;
     return {
       threadId: pane.threadId, turnId, itemId: item.id, source: asset.source,
-      scope: privateInputScope(session), pane
+      scope: privateInputScope(session), selection: pane.bindingEpoch, pane
     };
   }
-  const rendered = renderedItems.get(message?.dataset.key);
-  const item = turns.get(turnId)?.items?.find(item => item.id === rendered?.item?.id
+  const rendered = readMainSessionState().renderedItems.get(message?.dataset.key);
+  const item = readMainSessionState().turns.get(turnId)?.items?.find(item => item.id === rendered?.item?.id
     && message.dataset.key === `${turnId}:${item.id}`);
   const asset = item?.remoteImages?.find(asset => asset.url === url && typeof asset.source === "string");
-  if (!selectedId || !turnId || !item || !asset) return null;
-  return { threadId: selectedId, turnId, itemId: item.id, source: asset.source,
-    scope: privateInputScope(session), selection: selectionVersion };
+  if (!readMainSessionState().selectedId || !turnId || !item || !asset) return null;
+  return { threadId: readMainSessionState().selectedId, turnId, itemId: item.id, source: asset.source,
+    scope: privateInputScope(session), selection: readMainSessionState().selectionVersion };
 }
 export function currentMessageImageOwner(owner) {
   if (owner?.pane) {
-    return !owner.pane.disposed && owner.threadId === owner.pane.threadId
+    return !owner.pane.disposed && owner.pane.visible && owner.threadId === owner.pane.threadId
+      && (owner.selection == null || owner.selection === owner.pane.bindingEpoch)
       && owner.scope === privateInputScope(session) && !pageLeaving;
   }
-  return owner && owner.threadId === selectedId && owner.selection === selectionVersion
+  return owner && owner.threadId === readMainSessionState().selectedId && owner.selection === readMainSessionState().selectionVersion
     && owner.scope === privateInputScope(session) && !pageLeaving;
 }
 function latestMediaReadVersion(reads) {
@@ -219,20 +234,20 @@ export function scheduleMermaidBlocks() {
   mermaidScanPending = true;
   queueMicrotask(() => {
     mermaidScanPending = false;
-    const root = $("#messages"), version = selectionVersion;
+    const root = $("#messages"), version = readMainSessionState().selectionVersion;
     if (root?.isConnected) {
       renderMermaidBlocks(root, () => {
-        if (version === selectionVersion && root === $("#messages") && root.isConnected
-            && followMessages && !composerScroll?.collapsed) {
+        if (version === readMainSessionState().selectionVersion && root === $("#messages") && root.isConnected
+            && readMainSessionState().followMessages && !composerScroll?.collapsed) {
           const beforeTop = root.scrollTop;
           root.scrollTop = root.scrollHeight;
           if (Math.abs(root.scrollTop - beforeTop) >= 0.5)
             messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
         }
       }, change => {
-        if (version === selectionVersion && root === $("#messages") && root.isConnected)
+        if (version === readMainSessionState().selectionVersion && root === $("#messages") && root.isConnected)
           withStableMessageLayout(root, change, {
-            follow: followMessages && !composerScroll?.collapsed,
+            follow: readMainSessionState().followMessages && !composerScroll?.collapsed,
             // Mermaid 异步渲染改写 #messages.scrollTop 时通知 widthAnchor 刷新抑制窗口，避免拖拽调宽期间误解除锚点锁定。
             onScrollChange: (node, beforeTop) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop)
           });

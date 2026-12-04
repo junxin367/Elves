@@ -12,48 +12,56 @@ import { $ } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { applySearchInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
-import { closePopup, openPopup, togglePopup } from "../ui/popup.js";
+import { closePopup, fitPopup, openPopup, togglePopup } from "../ui/popup.js";
+import { setSelectOptions } from "../ui/select.js";
 import {
   closeComposerMenus, loadModels, mutate, renderSidebar, requireAuthentication, updateComposer
 } from "../core/actions.js";
 import { handleOverlayEscape } from "../core/overlay-coordinator.js";
-import { getMainConversationPane } from "../core/pane-registry.js";
-import { app, connected, nativeConnectionVersion, session, sidebar } from "../core/state.js";
+import { disposeAllConversationPanes, getMainConversationPane } from "../core/pane-registry.js";
+import { app, connected, nativeConnectionVersion, session, setSession, sidebar } from "../core/state.js";
 import { api } from "./api.js";
 import { disposeMainNavigation, mountMainNavigation } from "./main-navigation.js";
+import { appearance } from "./appearance/theme.js";
 import { mountSettingsPage } from "./appearance/dialog.js";
 import { mountRemoteAccessPage } from "./remote-access.js";
 import { mountScheduledTasksPage } from "./scheduled-tasks.js";
 import { setApprovalSignature } from "./approval-state.js";
-import { fitClaudeUsageTip, resetClaudeUsage } from "./composer/claude-usage.js";
+import { fitClaudeUsageTip, resetClaudeUsage, syncClaudeUsage } from "./composer/claude-usage.js";
 import { fitApprovalArea } from "./composer/composer-menus.js";
-import { creationProject } from "./composer/creation-state.js";
+import { syncPendingFeedbackTimer } from "./composer/composer.js";
+import { creationInstanceId, creationProject, syncNewChatProjectPicker } from "./composer/creation-state.js";
 import { clearPrivateInputs } from "./composer/draft-restore.js";
 import {
   closeContextUsageTip, fitComposerMetrics, fitContextUsageTip, resetComposerMetrics
 } from "./composer/metrics.js";
-import { resizeEditorInput } from "./composer/prompt-editor.js";
+import { syncBackendModels } from "./composer/model-catalog.js";
+import { updateComposerPermissions } from "./composer/permissions.js";
+import { resizeEditorInput, syncRequestedPromptEndFocus } from "./composer/prompt-editor.js";
 import { ensureAntigravityCommandCatalog } from "./composer/skills.js";
 import { createSessionComposer } from "./composer/session-composer.js";
 import { createSessionPanel } from "./conversation/conversation-pane.js";
 import { createMainSessionPanelCallbacks } from "./conversation/history.js";
 import { savePending } from "./conversation/pending-store.js";
 import { syncReceiptNotices } from "./conversation/receipt-context.js";
-import { threadReadFailed, welcomeNode } from "./conversation/selection-state.js";
+import { syncReceiptSelection } from "./conversation/receipt-registry.js";
+import { welcomeNode } from "./conversation/selection-state.js";
 import { startNewChat } from "./conversation/selection.js";
 import { openImagePreview } from "./messages/media-state.js";
-import { editingMessage } from "./messages/message-edit.js";
+import { editingMessage, updateMessageEditor } from "./messages/message-edit.js";
 import { createSubagentIcon, subagentName } from "./messages/subagents.js";
 import { markVisibleThreadRead } from "./messages/user-content.js";
 import { setPendingNotificationOpen } from "./notifications.js";
+import { restoreUnfinishedQueuedMessageEdit } from "./queue/queued-edit.js";
 import {
   activeBackend, isAntigravity, isClaude, privateInputScope, sideThreadsEnabled, subagentsEnabled,
-  threadReadOnly
+  threadOwnedElsewhere, threadReadOnly
 } from "./session/capabilities.js";
 import {
   connectionRttDescription, currentChannelMeasurements, loginPageCleanup,
-  markMessageChannelUnavailable, setAuthenticationRequired
+  markMessageChannelUnavailable, setAuthenticationRequired, stream
 } from "./session/connection-state.js";
+import { availableSessionInstances, newChatBackendOptions } from "./session/instances.js";
 import { mountWorkspaceOpenIn } from "./session/open-in.js";
 import { disconnect, refreshConnectionFromIndicator } from "./session/lifecycle.js";
 import { showLogin } from "./session/login.js";
@@ -65,7 +73,9 @@ import {
   ownsRelatedOperation, rememberTransientHistory, restoreRelatedOperations, returnToParentSession,
   runRelatedOperation, syncRelatedSessionLayout
 } from "./session/related.js";
+import { syncRequestedSideInput } from "./session/side-panel.js";
 import { relatedMenuCache, scheduleReadingPosition, workspaceViewCache } from "./session/thread-cache.js";
+import { syncRelatedModelDisplay } from "./session/thread-display.js";
 import {
   announceAppReady, closeMobileSidebar, composerScroll, desktopSidebarOpen, messagesResizeObserver,
   messagesWidthAnchor, sessionMenu, sessionTools, setCloseMobileSidebar, setComposerScroll,
@@ -73,7 +83,7 @@ import {
   setSessionTools, setSidebarLayoutCleanup, setSyncRelatedSidebarLayout, setTaskPlanScroll,
   setWorkspaceOpenIn, sidebarLayoutCleanup, syncRelatedSidebarLayout, taskPlanScroll, workspaceOpenIn
 } from "./shell-state.js";
-import { changeSidebar, openWorkspaceFileContextMenu, renameSidebarThread, sidebarFilters } from "./sidebar/actions.js";
+import { changeSidebar, openWorkspaceFileContextMenu, renameSidebarThread, sidebarBusy, sidebarFilters } from "./sidebar/actions.js";
 import { renderSessionFilter } from "./sidebar/filters.js";
 import { applySidebarThreadBackgroundTasks, markSidebarThreadReadLocally, setSearch } from "./sidebar/list-state.js";
 
@@ -83,7 +93,7 @@ export function shell() {
   closePopup();
   sessionMenu?.dispose(); setSessionMenu(null);
   stopRelatedSessionTimers();
-  sessionTools?.dispose(); setSessionTools(null);
+  sessionTools?.dispose({ sync: false }); setSessionTools(null);
   workspaceOpenIn?.dispose(); setWorkspaceOpenIn(null);
   closeContextUsageTip();
   resetClaudeUsage();
@@ -91,7 +101,7 @@ export function shell() {
   setApprovalSignature(null);
   setSearch("");
   composerScroll?.dispose(); setComposerScroll(null);
-  getMainConversationPane()?.dispose();
+  getMainConversationPane()?.dispose({ sync: false });
   messagesResizeObserver?.disconnect(); setMessagesResizeObserver(null);
   taskPlanScroll?.dispose(); setTaskPlanScroll(null);
   messagesWidthAnchor?.dispose(); setMessagesWidthAnchor(null);
@@ -121,7 +131,7 @@ export function shell() {
     container: $(".conversation"),
     mode: "main",
     threadId: "",
-    syncMainGlobals: true,
+    registerAsMain: true,
     mountComposer: createSessionComposer,
     attachElements: {
       root: $(".conversation"),
@@ -138,8 +148,8 @@ export function shell() {
       },
       onUserScroll: () => scheduleReadingPosition(),
       onScrollConversation: delta => composerScroll?.scrollConversation(delta),
-      onReachedBottomRead: () => {
-        void markVisibleThreadRead().catch(error => notice(error.message, true));
+      onReachedBottomRead: (_id, opts) => {
+        void markVisibleThreadRead(undefined, opts).catch(error => notice(error.message, true));
       },
       onResize: () => {
         resizeEditorInput(editingMessage?.input);
@@ -148,7 +158,53 @@ export function shell() {
         fitClaudeUsageTip();
         fitComposerMetrics();
       },
-      onOpenFile: (path, line) => sessionTools?.openFile?.(path, line)
+      onOpenFile: (path, line) => sessionTools?.openFile?.(path, line),
+      onBeforeComposerUpdate: ({ refs: composerRefs }) => {
+        syncReceiptSelection();
+        workspaceOpenIn?.updateContext();
+        sessionTools?.updateContext();
+        syncRelatedSessionLayout();
+        if (typeof restoreUnfinishedQueuedMessageEdit === "function") restoreUnfinishedQueuedMessageEdit();
+        if (composerRefs?.permissionsBtn) updateComposerPermissions();
+        const backendSelect = composerRefs?.backendSelect;
+        const distribution = JSON.stringify([availableSessionInstances(), appearance.sessionInstances, creationInstanceId]);
+        if (backendSelect && backendSelect.dataset.wslDistribution !== distribution) {
+          backendSelect.dataset.wslDistribution = distribution;
+          setSelectOptions(backendSelect, newChatBackendOptions(), creationInstanceId);
+        }
+        // 用户要求已选会话顶部显示对应品牌；图标独立于标题文字，标题更新不会清掉图标，新建/欢迎页不残留旧品牌。
+        const backendMark = $("#thread-backend-icon");
+        if (backendMark) {
+          const backend = mainPane?.threadId ? activeBackend() : "";
+          if (backendMark.dataset.backend !== backend) {
+            backendMark.dataset.backend = backend;
+            backendMark.hidden = !backend;
+            backendMark.replaceChildren(...(backend ? [icon(backend)] : []));
+          }
+        }
+        syncBackendModels();
+        syncNewChatProjectPicker();
+      },
+      onAfterComposerUpdate: () => {
+        syncRequestedSideInput();
+        syncRequestedPromptEndFocus();
+        // 外部占用只限制当前会话，仍允许新建其他聊天及使用侧栏菜单。
+        const newChatBtn = $("#new-chat");
+        if (newChatBtn) {
+          newChatBtn.disabled = session?.readOnly || threadReadOnly() && !threadOwnedElsewhere()
+            || !connected && !((session?.capabilities?.claudeSessions || session?.capabilities?.antigravitySessions) && stream?.readyState === EventSource.OPEN);
+        }
+        const viewToggle = $("#sidebar-view-toggle");
+        if (viewToggle) viewToggle.disabled = !sidebar;
+        for (const control of document.querySelectorAll(".row-menu-button")) {
+          control.disabled = session?.readOnly || threadReadOnly() && !threadOwnedElsewhere() || sidebarBusy || !connected;
+        }
+        fitPopup();
+        syncRelatedModelDisplay();
+        syncClaudeUsage();
+        updateMessageEditor();
+        syncPendingFeedbackTimer();
+      }
     }
   });
   mainPane.setVisible(true);
@@ -156,6 +212,7 @@ export function shell() {
   const widthAnchor = mainPane.widthAnchor;
   setMessagesWidthAnchor(widthAnchor);
   setTaskPlanScroll(mainPane.taskPlanScroll);
+  mainPane.updateComposer();
   const mainThreadId = () => mainPane.threadId || null;
   const mainThread = () => mainPane.state.thread;
   const mainCreating = () => mainPane.creating;
@@ -296,6 +353,10 @@ export function shell() {
       await api("/api/logout", {});
       disconnect(); savePending(null);
       setPendingNotificationOpen(null);
+      // 登出前先销毁所有面板与工具并清空 session，阻断异步清理期间任何在途读回写复活 liveStore。
+      sessionTools?.dispose({ sync: false }); setSessionTools(null);
+      disposeAllConversationPanes({ sync: false });
+      setSession(null);
       await clearPrivateInputs().catch(() => {});
       setAuthenticationRequired(true);
       postPlatformMessage("logged-out");
@@ -324,12 +385,12 @@ export function shell() {
       const id=mainThreadId(), cur=mainThread();
       let sidebarChanged=false;
       if(taskContext().poll && Array.isArray(probed?.items) && id){
-        if(cur?.id===id) cur.backgroundTaskItems=probed.items;
+        if(cur?.id===id) getMainConversationPane()?.patchThread?.({ backgroundTaskItems: probed.items }, { threadId: id, broadcast: false });
         sidebarChanged=applySidebarThreadBackgroundTasks(id, probed.items);
       } else if(!connected && id){
         // 断线时同步清理当前会话过期后台任务态，避免编辑框/菜单已熄灭但侧栏或侧边标签仍保留旧终端图标；
         // 在线时的单次瞬时轮询失败（probed.items === null）则保留最后确认态，防止网络抖动引起闪烁。
-        if(cur?.id===id) cur.backgroundTaskItems=[];
+        if(cur?.id===id) getMainConversationPane()?.patchThread?.({ backgroundTaskItems: [] }, { threadId: id, broadcast: false });
         sidebarChanged=applySidebarThreadBackgroundTasks(id, []);
       }
       sessionMenu?.updateContext();
@@ -369,8 +430,8 @@ export function shell() {
         subagentsEnabled: subagentsEnabled(),
         // Claude/Antigravity 切会话或从子智能体返回主会话瞬间 thread 暂为 null：
         // 在线且未读取失败时标为 pending 等待读回；离线或读取失败时标为 capabilityUnknown，防止永久卡死或误清旧列表。
-        subagentsPending: subagentsAwaitingThread && connected && !threadReadFailed,
-        subagentsCapabilityUnknown: subagentsAwaitingThread && (!connected || threadReadFailed),
+        subagentsPending: subagentsAwaitingThread && connected && !mainPane.state.threadReadFailed,
+        subagentsCapabilityUnknown: subagentsAwaitingThread && (!connected || mainPane.state.threadReadFailed),
         relatedViewKind: relatedSessionView?.kind || "",
         relatedParentThreadId: relatedSessionView?.openedFromThreadId || relatedSessionView?.parentThreadId || "",
         canCreateSide:!isCreating && cur?.id===id && !relatedSessionView && connected && sideThreadsEnabled() && !threadReadOnly(),

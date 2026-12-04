@@ -1,6 +1,6 @@
 // 新建会话的选择状态：后端、实例、项目、Codex 默认项与分支读取状态，以及项目选择器同步。
 
-import { $ } from "../../ui/dom.js";
+import { getMainPaneRef } from "../../core/pane-registry.js";
 import { session, sidebar } from "../../core/state.js";
 
 export const newChatModels = new Map();
@@ -33,10 +33,10 @@ export function newChatProjectOptions(projects = []) {
   ];
 }
 export function syncNewChatProjectPicker() {
-  const select = $("#project-select");
+  const select = getMainPaneRef("projectSelect");
   if (!select || !sidebar) return;
   select.disabled = !!session?.readOnly;
-  const control = select.closest(".new-chat-project-control"), clear = $("#clear-new-chat-project");
+  const control = select.closest(".new-chat-project-control"), clear = getMainPaneRef("clearProjectBtn");
   if (control) control.dataset.selected = String(!!select.value);
   if (clear) { clear.hidden = !select.value; clear.disabled = select.disabled; }
 }

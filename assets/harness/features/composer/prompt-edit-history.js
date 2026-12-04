@@ -1,5 +1,6 @@
 // 输入框装配：Ctrl+Z 编辑历史，以及把输入框 value 的读写接到富文本编辑内容；只由页面骨架创建输入框时调用。
 
+import { readMainComposerState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { draftKey } from "./drafts.js";
@@ -7,18 +8,17 @@ import {
   promptPlainText, promptSelection, replacePromptRange, setPromptSelection, skillIdentity,
   writePromptContent
 } from "./prompt-editor.js";
-import { selectedSkills, setSelectedSkills } from "./skill-catalog.js";
-import { handlePromptInput } from "./skills.js";
-import { selectedGoal, setSelectedGoal } from "../goal/state.js";
+import { setSelectedSkills } from "./skill-catalog.js";
+import { setSelectedGoal } from "../goal/state.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { privateInputScope } from "../session/capabilities.js";
 
 function createPromptEditHistory(prompt, getScope, now = () => Date.now(), editorState = null) {
-  const getSkills = () => editorState ? editorState.getSelectedSkills() : selectedSkills;
+  const getSkills = () => editorState ? editorState.getSelectedSkills() : readMainComposerState().selectedSkills;
   const setSkills = value => editorState ? editorState.setSelectedSkills(value) : setSelectedSkills(value);
-  const getGoal = () => editorState ? editorState.getSelectedGoal() : selectedGoal;
+  const getGoal = () => editorState ? editorState.getSelectedGoal() : readMainComposerState().selectedGoal;
   const setGoal = value => editorState ? editorState.setSelectedGoal(value) : setSelectedGoal(value);
-  const onInput = (event, options) => editorState?.onInput ? editorState.onInput(event, options) : handlePromptInput(event, options);
+  const onInput = (event, options) => editorState?.onInput?.(event, options);
   // 用户要求 Ctrl+Z 撤销编辑内容：DOM 重绘不能依赖浏览器原生历史；只记录文字、Skill、目标与光标，不回滚附件或已发送消息。
   // 每个草稿独立保留最多 100 次编辑、约 4MiB 快照；连续输入在 1 秒内合并，粘贴、换行、选区替换与输入法提交各自独立。
   const entries = [], limit = 100, memoryLimit = 4 * 1024 * 1024;

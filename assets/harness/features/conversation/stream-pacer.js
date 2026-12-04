@@ -360,7 +360,7 @@ export function feedStreamText(key, fullText) {
 export function flushStreamPacer(key = null) {
   let flushed = false;
   let flushedKeys = null;
-  if (key != null && !String(key).endsWith(":")) {
+  if (key != null && key !== "" && !String(key).endsWith(":")) {
     const entry = entries.get(key);
     if (!entry) return false;
     if (entry.displayedLength < entry.targetText.length || entry.draining) {

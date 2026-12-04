@@ -4,9 +4,9 @@ import { observeChannelConfiguration, remoteChannelRoutes } from "../../channels
 import {
   reconnectChangedAuthorization, renderApprovals, scheduleMessages, syncSharedSettings, updateComposer
 } from "../../core/actions.js";
-import { notifySidePanesConnectionChanged } from "../../core/pane-registry.js";
+import { notifySidePanesConnectionChanged, readMainSessionState } from "../../core/pane-registry.js";
 import {
-  connected, nativeConnectionVersion, pageLeaving, selectedId, session, setConnected, setSession, thread
+  connected, nativeConnectionVersion, pageLeaving, session, setConnected, setSession
 } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { api, promoteReadPriority } from "../api.js";
@@ -137,11 +137,11 @@ export function setConnection(value) {
   }
   setConnected(value);
   // 复用同一前台、会话的读取；即使返回时 WebSocket 未断开，也要补上后台错过的定时消息变化。
-  if (value && selectedId) void reloadScheduledMessages(selectedId, { onlyIfNeeded: true });
-  if (value && selectedId && !document.hidden) {
+  if (value && readMainSessionState().selectedId) void reloadScheduledMessages(readMainSessionState().selectedId, { onlyIfNeeded: true });
+  if (value && readMainSessionState().selectedId && !document.hidden) {
     // 用户要求普通等待不弹回执：服务已返回“处理中”的删除和压缩由现有探测核对，不依赖用户点击横幅。
-    checkPendingCompactionReceipt(selectedId);
-    const deleting = threadDeletions.get(threadDeletionKey(selectedId));
+    checkPendingCompactionReceipt(readMainSessionState().selectedId);
+    const deleting = threadDeletions.get(threadDeletionKey(readMainSessionState().selectedId));
     if (deleting?.state === "pending") void checkThreadDeletion(deleting, { background: true });
   }
   if (changed) recordRuntimeDiagnostic("connection.state");
@@ -158,8 +158,8 @@ export function setConnection(value) {
   renderConnectionIndicator();
   updateComposer();
   if (changed && typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(value);
-  if (changed && selectedId && typeof scheduleMessages === "function") scheduleMessages();
-  if (thread?.requests?.some(request => request.method === "remote/requestUserInputAsync")) renderApprovals();
+  if (changed && readMainSessionState().selectedId && typeof scheduleMessages === "function") scheduleMessages();
+  if (readMainSessionState().thread?.requests?.some(request => request.method === "remote/requestUserInputAsync")) renderApprovals();
 }
 // 线路配置变化时重置延迟测量；存在多条线路时立即重新探测。
 export function installChannelConfigurationObserver() {

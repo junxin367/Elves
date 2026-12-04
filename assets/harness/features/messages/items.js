@@ -5,7 +5,7 @@ import { prepareRemoteTunnelAccess } from "../../channels.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { messageEditor } from "../../core/actions.js";
-import { selectedId } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
 import { syncStreamText } from "../conversation/stream-pacer.js";
 import { transcriptEventTypes } from "../conversation/transcript-events.js";
 import { appendLinkedText, renderActivityErrorItem } from "../conversation/turn-error.js";
@@ -19,7 +19,7 @@ import { renderToolOutput } from "./tool-output.js";
 import { textContent, userDisplayContent, userMessageSkillOptions } from "./user-content.js";
 
 export function renderItem(item, previous, inActivity = false, running = false, itemKey = "", ctx = null) {
-  const currentThreadId = ctx ? ctx.threadId : (typeof selectedId !== "undefined" ? selectedId : null);
+  const currentThreadId = ctx ? ctx.threadId : (typeof readMainSessionState().selectedId !== "undefined" ? readMainSessionState().selectedId : null);
   const streamKey = ctx?.streamKeyPrefix ? `${ctx.streamKeyPrefix}${itemKey}` : itemKey;
   const mdBase = ctx?.markdownOptions || null;
   if (item.type === "userMessage") {

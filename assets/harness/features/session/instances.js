@@ -1,7 +1,8 @@
 // 会话实例：实例目录状态与启用判断、当前与会话所属实例、新建会话的后端选项、会话位置显示与 Claude 回顾默认值提示；目录加载与实例列表渲染在 instance-catalog.js。
 
 import { notice } from "../../ui/notice.js";
-import { creating, selectedId, session, sidebar, thread } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { session, sidebar } from "../../core/state.js";
 import { appearance } from "../appearance/theme.js";
 import { creationInstanceId } from "../composer/creation-state.js";
 import { conversationBackend } from "./capabilities.js";
@@ -71,10 +72,10 @@ export function conversationInstanceId(value) {
     || "";
 }
 export function activeInstanceId() {
-  const current = thread?.id === selectedId ? thread : null;
+  const current = readMainSessionState().thread?.id === readMainSessionState().selectedId ? readMainSessionState().thread : null;
   const cached = typeof currentThreadDisplay === "function" ? currentThreadDisplay() : null;
-  const display = current || (cached?.id === selectedId ? cached : null) || sidebarSummaryForId(selectedId);
-  return creating ? creationInstanceId : conversationInstanceId(display || { id: selectedId });
+  const display = current || (cached?.id === readMainSessionState().selectedId ? cached : null) || sidebarSummaryForId(readMainSessionState().selectedId);
+  return readMainSessionState().creating ? creationInstanceId : conversationInstanceId(display || { id: readMainSessionState().selectedId });
 }
 export function sessionInstanceEnabled(id, preferences = appearance) {
   if (preferences.sessionInstances && typeof preferences.sessionInstances === "object")

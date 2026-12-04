@@ -1,7 +1,8 @@
 // 会话显示快照：记录当前与后台会话的显示数据，恢复读取视图，同步关联会话的模型显示；缓存结构在 thread-cache.js。
 
 import { $, element } from "../../ui/dom.js";
-import { selectedId, session, setSidebar, sidebar, thread } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { session, setSidebar, sidebar } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { contextUsage, normalizeComposerMetrics } from "../composer/metrics.js";
 import { modelCatalogCacheVersion, setModelDefaults, setModels, setModelsLoadedAt } from "../composer/options-state.js";
@@ -11,8 +12,8 @@ import {
   setGlobalSkillsLoadedAt, validCachedSkill
 } from "../composer/skill-catalog.js";
 import { transcriptModelName } from "../messages/item-presentation.js";
+import { evaluateQueueSnapshot } from "../conversation/session-model.js";
 import { reconcileSentMessageDisplays } from "../queue/sent-display.js";
-import { queueSnapshotIsVersioned } from "../queue/state.js";
 import { conversationBackend, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "./capabilities.js";
 import { relatedHistoryKey, relatedSessionView } from "./related-state.js";
 import {
@@ -25,7 +26,7 @@ import { threadDeleted } from "../sidebar/deletion-state.js";
 export function syncRelatedModelDisplay(value = currentThreadDisplay()) {
   const node = $("#related-session-model");
   if (!node) return;
-  const view = normalizeRelatedView(relatedSessionView, selectedId);
+  const view = normalizeRelatedView(relatedSessionView, readMainSessionState().selectedId);
   const subagent = view?.kind === "subagent" || value?.viewKind === "subagent";
   const model = subagent && typeof value?.model === "string" ? value.model.trim() : "";
   const effort = subagent && typeof value?.reasoningEffort === "string" ? value.reasoningEffort.trim() : "";
@@ -48,7 +49,7 @@ export function syncRelatedModelDisplay(value = currentThreadDisplay()) {
   if (effortLabel) node.append(element("span", "related-session-model-effort", effortLabel));
   node.title = description; node.setAttribute("aria-label", description);
 }
-export function renderOutcomeMarker(value = thread) {
+export function renderOutcomeMarker(value = readMainSessionState().thread) {
   if (typeof document === "undefined") return;
   const node = $("#thread-state");
   if (!node) return;
@@ -68,7 +69,7 @@ export function renderOutcomeMarker(value = thread) {
   const label = outcome?.kind === "rateLimit" ? "会话触发流量限制" : "会话执行失败";
   node.title = label; node.setAttribute("aria-label", label);
 }
-export function rememberThreadDisplay(value = thread, { persist = true } = {}) {
+export function rememberThreadDisplay(value = readMainSessionState().thread, { persist = true } = {}) {
   if (!session || !validRelatedThreadId(value?.id) || threadDeleted(value.id) || value.sideThreadClosed
       || value.model != null && typeof value.model !== "string"
       || value.reasoningEffort != null && typeof value.reasoningEffort !== "string") return null;
@@ -103,7 +104,7 @@ export function rememberThreadDisplay(value = thread, { persist = true } = {}) {
   };
   threadDisplays.delete(key); threadDisplays.set(key, display);
   while (threadDisplays.size > 32) threadDisplays.delete(threadDisplays.keys().next().value);
-  if (value.id === selectedId) syncRelatedModelDisplay(display);
+  if (value.id === readMainSessionState().selectedId) syncRelatedModelDisplay(display);
   if (persist) cacheDisplayData("thread", value.id, display);
   return display;
 }
@@ -112,15 +113,18 @@ export function rememberBackgroundThreadDisplay(event, params) {
   const goalChanged = ["thread/goal/updated", "thread/goal/cleared"].includes(event.method);
   const usageChanged = event.method === "thread/tokenUsage/updated";
   const id = params.threadId;
-  if ((!queueChanged && !goalChanged && !usageChanged) || id === selectedId || !validRelatedThreadId(id)
+  if ((!queueChanged && !goalChanged && !usageChanged) || id === readMainSessionState().selectedId || !validRelatedThreadId(id)
       || !threadDisplays.has(threadDisplayKey(id))) return;
   if (queueChanged && Array.isArray(params.queuedMessages)) {
-    const previous = threadDisplays.get(threadDisplayKey(id)).queueSnapshotVersion;
-    const versioned = queueSnapshotIsVersioned(params);
-    if (previous && (!versioned || previous.queueEpoch === params.queueEpoch
-        && params.queueRevision <= previous.queueRevision)) return;
+    const previous = threadDisplays.get(threadDisplayKey(id)).queueSnapshotVersion || null;
+    const evaluation = evaluateQueueSnapshot({
+      currentVersion: previous,
+      snapshot: params,
+      authoritative: false
+    });
+    if (evaluation.decision !== "apply") return;
     rememberThreadDisplay({ id, queuedMessages: params.queuedMessages,
-      queueSnapshotVersion: versioned ? { queueEpoch: params.queueEpoch, queueRevision: params.queueRevision } : null });
+      queueSnapshotVersion: evaluation.nextVersion });
     reconcileSentMessageDisplays(id, params.queuedMessages);
   }
   if (goalChanged)

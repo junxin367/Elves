@@ -73,6 +73,107 @@ export function getMainPaneRef(key) {
   return typeof key === "string" && key ? getMainConversationPane()?.refs?.[key] || null : null;
 }
 
+export function getMainPaneAttachments() {
+  return getMainConversationPane()?.attachments || null;
+}
+
+export function getMainPaneComposer() {
+  return getMainConversationPane()?.composer || null;
+}
+
+function createReadOnlyEmptyMap() {
+  const map = new Map();
+  map.set = () => map;
+  map.delete = () => false;
+  map.clear = () => {};
+  return Object.freeze(map);
+}
+
+function createReadOnlyEmptySet() {
+  const set = new Set();
+  set.add = () => set;
+  set.delete = () => false;
+  set.clear = () => {};
+  return Object.freeze(set);
+}
+
+const EMPTY_READONLY_MAP = createReadOnlyEmptyMap();
+const EMPTY_READONLY_SET = createReadOnlyEmptySet();
+const EMPTY_READONLY_ARRAY = Object.freeze([]);
+
+const mainComposerReadOnlyView = Object.freeze({
+  get selectedSkills() { return getMainConversationPane()?.composer?.state?.selectedSkills || EMPTY_READONLY_ARRAY; },
+  get selectedGoal() { return getMainConversationPane()?.composer?.state?.selectedGoal ?? null; },
+  get selectedScheduledAt() { return getMainConversationPane()?.composer?.state?.selectedScheduledAt ?? null; },
+  get selectedModel() { return getMainConversationPane()?.composer?.state?.selectedModel || ""; },
+  get selectedEffort() { return getMainConversationPane()?.composer?.state?.selectedEffort || ""; },
+  get modelChoiceVersion() { return getMainConversationPane()?.composer?.state?.modelChoiceVersion ?? 0; },
+  get sending() { return getMainConversationPane()?.composer?.state?.sending === true; },
+  get stopping() { return getMainConversationPane()?.composer?.state?.stopping === true; }
+});
+
+export function readMainComposerState() {
+  return mainComposerReadOnlyView;
+}
+
+// 单源主会话状态只读访问视图：全部主会话数据唯一归主面板实例（mainPane.state）持有，
+// 其余模块严禁维护平行全局或调用镜像 setter，统一通过 readMainSessionState() 只读访问。
+const mainSessionReadOnlyView = Object.freeze({
+  get selectedId() { return getMainConversationPane()?.state?.threadId || null; },
+  get thread() { return getMainConversationPane()?.state?.thread ?? null; },
+  get turns() { return getMainConversationPane()?.state?.turns || EMPTY_READONLY_MAP; },
+  get creating() { return getMainConversationPane()?.state?.creating === true; },
+  get selectionVersion() { return getMainConversationPane()?.state?.bindingEpoch ?? 0; },
+  get selectionToken() { return getMainConversationPane()?.state?.bindingToken || ""; },
+  get historyCursor() { return getMainConversationPane()?.state?.historyCursor ?? null; },
+  get historyInitialized() { return getMainConversationPane()?.state?.historyInitialized === true; },
+  get historyError() { return getMainConversationPane()?.state?.historyError || ""; },
+  get historyLoading() { return getMainConversationPane()?.state?.historyLoading === true; },
+  get historyLoadingOlder() { return getMainConversationPane()?.state?.historyLoadingOlder === true; },
+  get historyLoadingTurnId() { return getMainConversationPane()?.state?.historyLoadingTurnId ?? null; },
+  get historyLoadingVersion() { return getMainConversationPane()?.state?.historyLoadingVersion ?? -1; },
+  get historyAutoFailed() { return getMainConversationPane()?.state?.historyAutoFailed === true; },
+  get latestHistoryReadFailed() { return getMainConversationPane()?.state?.latestHistoryReadFailed === true; },
+  get transcriptChecking() { return getMainConversationPane()?.state?.transcriptChecking === true; },
+  get followMessages() { return getMainConversationPane()?.state?.followMessages !== false; },
+  get historyScrollTop() { return getMainConversationPane()?.state?.historyScrollTop ?? 0; },
+  get sessionPlan() { return getMainConversationPane()?.state?.sessionPlan ?? null; },
+  get messageVersion() { return getMainConversationPane()?.state?.messageVersion ?? 0; },
+  get claudeHistoryOrder() { return getMainConversationPane()?.state?.claudeOrder ?? null; },
+  get claudeOrderVersion() { return getMainConversationPane()?.state?.claudeOrderVersion ?? 0; },
+  get threadReadVersion() { return getMainConversationPane()?.state?.threadReadVersion ?? 0; },
+  get threadReadFailed() { return getMainConversationPane()?.state?.threadReadFailed === true; },
+  get statusVersion() { return getMainConversationPane()?.state?.statusVersion ?? 0; },
+  get notifiedStatus() { return getMainConversationPane()?.state?.notifiedStatus ?? null; },
+  get notifiedPassiveTurnId() { return getMainConversationPane()?.state?.notifiedPassiveTurnId; },
+  get notifiedPassiveStartedAtMs() { return getMainConversationPane()?.state?.notifiedPassiveStartedAtMs ?? null; },
+  get tokenUsageVersion() { return getMainConversationPane()?.state?.tokenUsageVersion ?? 0; },
+  get notifiedTokenUsage() { return getMainConversationPane()?.state?.notifiedTokenUsage ?? null; },
+  get goalVersion() { return getMainConversationPane()?.state?.goalVersion ?? 0; },
+  get notifiedGoal() { return getMainConversationPane()?.state?.notifiedGoal ?? null; },
+  get queueVersion() { return getMainConversationPane()?.state?.queueVersion ?? 0; },
+  get notifiedQueue() { return getMainConversationPane()?.state?.notifiedQueue ?? null; },
+  get notifiedQueueEdits() { return getMainConversationPane()?.state?.notifiedQueueEdits ?? null; },
+  get notifiedQueueRevision() { return getMainConversationPane()?.state?.notifiedQueueRevision ?? null; },
+  get queueSnapshotVersion() { return getMainConversationPane()?.state?.queueSnapshotVersion ?? null; },
+  get questionVersion() { return getMainConversationPane()?.state?.questionVersion ?? 0; },
+  get notifiedQuestions() { return getMainConversationPane()?.state?.notifiedQuestions ?? null; },
+  get fastModeVersion() { return getMainConversationPane()?.state?.fastModeVersion ?? 0; },
+  get notifiedFastMode() { return getMainConversationPane()?.state?.notifiedFastMode; },
+  get transcriptEvents() { return getMainConversationPane()?.state?.transcriptEvents || EMPTY_READONLY_MAP; },
+  get renderedItems() { return getMainConversationPane()?.state?.renderedItems || EMPTY_READONLY_MAP; },
+  get renderedTurns() { return getMainConversationPane()?.state?.renderedTurns || EMPTY_READONLY_MAP; },
+  get renderedActivities() { return getMainConversationPane()?.state?.renderedActivities || EMPTY_READONLY_MAP; },
+  get turnVersions() { return getMainConversationPane()?.state?.turnVersions || EMPTY_READONLY_MAP; },
+  get itemVersions() { return getMainConversationPane()?.state?.itemVersions || EMPTY_READONLY_MAP; },
+  get turnFieldVersions() { return getMainConversationPane()?.state?.turnFieldVersions || EMPTY_READONLY_MAP; },
+  get partialItems() { return getMainConversationPane()?.state?.partialItems || EMPTY_READONLY_SET; },
+});
+
+export function readMainSessionState() {
+  return mainSessionReadOnlyView;
+}
+
 function getAllConversationPanes() {
   const list = [];
   const activeMain = getMainConversationPane();
@@ -172,20 +273,66 @@ export function getFocusedConversationPane() {
   return focusedPane;
 }
 
+// 统一焦点守卫：异步操作完成后的 focus()/setPromptSelection() 仅允许当前活动且可见的归属面板执行，
+// 防止后台面板或非聚焦面板在双面板同屏时抢走焦点或改写另一面板选区；
+// 面板外的非编辑触发按钮（如侧栏会话行 .thread-row）不阻断目标会话面板自动接管焦点。
+export function canPaneTakeFocus(pane, prompt = null) {
+  if (!pane || pane.disposed || !pane.visible) return false;
+  const target = prompt || pane.refs?.prompt || null;
+  if (!target?.isConnected || target.disabled) return false;
+  if (typeof document !== "undefined") {
+    if (document.hidden) return false;
+    if (target.closest?.("[hidden],[inert]") || document.querySelector?.("dialog[open]")) return false;
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl !== document.body && activeEl !== document.documentElement) {
+      if (pane.root?.contains?.(activeEl)) return true;
+      const activeOwner = conversationPaneFromNode(activeEl);
+      if (activeOwner && activeOwner !== pane) return false;
+      const isEditableOutside = ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName)
+        || activeEl.isContentEditable === true
+        || activeEl.getAttribute?.("contenteditable") === "true";
+      if (isEditableOutside) return false;
+    }
+  }
+  const focused = getFocusedConversationPane();
+  return !focused || focused === pane || focused.disposed || !focused.visible;
+}
+
+export function canMainPaneTakeFocus(prompt = null) {
+  const activeMain = getMainConversationPane();
+  if (!activeMain) return false;
+  return canPaneTakeFocus(activeMain, prompt);
+}
+
 export function conversationPaneFromNode(node) {
-  if (!node || !sidePanes.size) return null;
+  if (!node) return null;
   const target = node.nodeType === 1 ? node : node.parentElement;
   if (!target) return null;
   for (const pane of sidePanes) {
     if (!pane.disposed && pane.root?.contains?.(target)) return pane;
   }
+  const activeMain = getMainConversationPane();
+  if (activeMain && activeMain.root?.contains?.(target)) return activeMain;
   return null;
+}
+
+export function closeAllPaneMenus(options = {}) {
+  const exceptPane = options?.exceptPane || null;
+  for (const pane of getAllConversationPanes()) {
+    if (pane !== exceptPane) invokePaneSafely(pane, "menus.close", p => p.closeMenus?.(options));
+  }
 }
 
 export function closeAllSidePaneMenus(options = {}) {
   const exceptPane = options?.exceptPane || null;
   for (const pane of sidePanes) {
     if (!pane.disposed && pane !== exceptPane) invokePaneSafely(pane, "menus.close", p => p.closeMenus?.(options));
+  }
+}
+
+export function refitAllPaneMenus() {
+  for (const pane of getAllConversationPanes()) {
+    invokePaneSafely(pane, "menus.refit", p => p.refitMenus?.());
   }
 }
 
@@ -201,15 +348,36 @@ export function notifySidePanesMarkdownRefresh() {
   }
 }
 
+export function notifyAllPanesModelsUpdated() {
+  for (const pane of getAllConversationPanes()) {
+    invokePaneSafely(pane, "models.updated", p => p.handleModelsUpdated?.());
+  }
+}
+
 export function notifySidePanesModelsUpdated() {
   for (const pane of sidePanes) {
     if (!pane.disposed) invokePaneSafely(pane, "models.updated", p => p.handleModelsUpdated?.());
   }
 }
 
+export function notifyAllPanesSkillsUpdated(scope = "") {
+  for (const pane of getAllConversationPanes()) {
+    invokePaneSafely(pane, "skills.updated", p => p.handleSkillsUpdated?.(scope));
+  }
+}
+
 export function notifySidePanesSkillsUpdated(scope = "") {
   for (const pane of sidePanes) {
     if (!pane.disposed) invokePaneSafely(pane, "skills.updated", p => p.handleSkillsUpdated?.(scope));
+  }
+}
+
+export function cancelPaneOptimizationsForThread(threadId) {
+  if (!threadId) return;
+  for (const pane of getAllConversationPanes()) {
+    if (pane.threadId === threadId) {
+      invokePaneSafely(pane, "optimization.cancel", p => p.cancelOptimization?.());
+    }
   }
 }
 
@@ -255,5 +423,27 @@ export function notifySidePanesConnectionChanged(available) {
 export function notifySidePanesVisibilityChanged(pageVisible) {
   for (const pane of sidePanes) {
     if (!pane.disposed) invokePaneSafely(pane, "visibility.changed", p => p.handlePageVisibilityChange?.(pageVisible));
+  }
+}
+
+export function getAllRegisteredConversationPanes() {
+  return getAllConversationPanes();
+}
+
+export function clearAllPaneAttachments(options = {}) {
+  for (const pane of getAllConversationPanes()) {
+    invokePaneSafely(pane, "attachments.clear", p => p.clearAttachments?.(options));
+  }
+}
+
+export function abortAllPaneReads(reason = "") {
+  for (const pane of getAllConversationPanes()) {
+    invokePaneSafely(pane, "reads.abort", p => p.abortReads?.(reason));
+  }
+}
+
+export function disposeAllConversationPanes(options = { sync: false }) {
+  for (const pane of getAllConversationPanes()) {
+    invokePaneSafely(pane, "pane.dispose", p => p.dispose?.(options));
   }
 }

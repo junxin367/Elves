@@ -2,12 +2,13 @@
 
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import {
-  applyQueuedSendResult, reloadThread, renderMessages, selectThread, updateComposer
+  applyQueuedSendResult, reloadThread, selectThread, updateComposer
 } from "../../core/actions.js";
 import {
-  dispatchToSubscribedPanes, getMainConversationPane, reportPaneHandlerError
+  dispatchToSubscribedPanes, getSubscribedConversationPanes,
+  reportPaneHandlerError, readMainSessionState
 } from "../../core/pane-registry.js";
-import { creating, selectedId, selectionToken, selectionVersion, session, thread, turns } from "../../core/state.js";
+import { session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
@@ -17,60 +18,45 @@ import {
   recoveryGeneration, setRecoveryScope, smallInputStorageRecord, snapshotDraft, submittedDrafts
 } from "../composer/drafts.js";
 import { selectCreatedThread } from "../composer/new-chat-settings.js";
-import { sendSyncSatisfied } from "../composer/send-state.js";
 import { applyScheduledMessageWithdrawal, reloadScheduledMessages } from "../composer/scheduled-message.js";
 import { confirmPendingSend, pending, sendNotDelivered } from "./pending-state.js";
 import { receiptById, reserveReceipt, retryReceipt } from "./receipt-registry.js";
 import { beginReceiptActivity, receiptNotice, receiptSurface } from "./receipt-context.js";
 import { savePending } from "./pending-store.js";
 import { applyGoalComposerReceipt, updateGoalComposerPending } from "../goal/composer-submission.js";
-import { goalComposerAction, goalReceiptOutcome, goalSubmissionState, goalVersion } from "../goal/state.js";
+import { goalComposerAction, goalReceiptOutcome, goalSubmissionState } from "../goal/state.js";
 import {
   applyAcceptedMessageEdit, cancelMessageEdit, editingMessage, noteLocalMessageEditFailed
 } from "../messages/message-edit.js";
-import { applyQueueReorderResult, applyQueueSnapshot, confirmQueuedSteerDisplay, reloadQueue } from "../queue/queue.js";
-import { scheduleReload } from "./event-sync.js";
+import { applyQueueReorderResult, confirmQueuedSteerDisplay, reloadQueue } from "../queue/queue.js";
 import { checkQueuedMessageEdit } from "../queue/queued-edit-recovery.js";
 import { completeQueuedEditAction, finishQueuedMessageEdit } from "../queue/queued-edit.js";
-import { clearSentMessageDisplays, confirmSendDisplay, sentMessageDisplayFor } from "../queue/sent-display.js";
+import { clearSentMessageDisplays, confirmSendDisplay } from "../queue/sent-display.js";
 import {
-  pendingSteer, queueSnapshotIsVersioned, queueVersion, queuedEditActions, queuedEditById, queuedEdits,
-  setPendingSteer
+  pendingSteer, queuedEditActions, queuedEditById, queuedEdits, setPendingSteer
 } from "../queue/state.js";
-import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 
 async function dispatchReceiptEvent(threadId, receiptEvent) {
   const targetId = typeof threadId === "string" && threadId ? threadId : null;
   if (!targetId) return;
   const eventName = `receipt.${receiptEvent?.kind || "resolved"}`;
   const asyncTasks = [];
-  const trackAsync = (pane, promise) => {
-    asyncTasks.push(Promise.resolve(promise).catch(error => {
-      if (typeof reportPaneHandlerError === "function") {
-        reportPaneHandlerError(eventName, pane, error, { async: true });
-      }
-    }));
-  };
-  const wrappedMainHandler = typeof receiptEvent?.mainHandler === "function"
-    ? pane => {
-        const result = receiptEvent.mainHandler(pane);
-        if (result && typeof result.then === "function") trackAsync(pane, result);
-      }
-    : null;
-  const packet = wrappedMainHandler ? { ...receiptEvent, mainHandler: wrappedMainHandler } : receiptEvent;
   if (typeof dispatchToSubscribedPanes === "function") {
-    const dispatched = dispatchToSubscribedPanes(
+    dispatchToSubscribedPanes(
       targetId,
-      pane => pane.handleReceiptResult?.(packet),
+      pane => {
+        const result = pane.handleReceiptResult?.(receiptEvent);
+        if (result && typeof result.then === "function") {
+          asyncTasks.push(Promise.resolve(result).catch(error => {
+            if (typeof reportPaneHandlerError === "function") {
+              reportPaneHandlerError(eventName, pane, error, { async: true });
+            }
+          }));
+        }
+      },
       { includeMain: true, eventName }
     );
-    // 兼容未挂载 mainPane 的独立 VM 切片测试环境：无主面板实例且命中当前选中线程时执行一次主处理。
-    if (!dispatched.mainDelivered && wrappedMainHandler && targetId === selectedId) {
-      const activeMain = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-      if (!activeMain) wrappedMainHandler(null);
-    }
-  } else if (wrappedMainHandler && targetId === selectedId) {
-    wrappedMainHandler(null);
   }
   if (asyncTasks.length) await Promise.all(asyncTasks);
 }
@@ -80,7 +66,7 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
     throw Object.assign(new Error("此会话仅供查看，不能提交操作。"), { code: 403, notSubmitted: true });
   const queueAction = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(action);
   const trackedOperation = queueAction || ["deleteThread", "createSideThread", "closeSideThread", "forkThread","stopBackgroundTask", "withdrawScheduledMessage"].includes(action);
-  const version = selectionVersion;
+  const version = readMainSessionState().selectionVersion;
   const deviceId = session?.device.id, generation = recoveryGeneration;
   const operationScope = privateInputScope(session);
   const currentAuthorization = () => generation === recoveryGeneration && deviceId === session?.device.id
@@ -95,8 +81,15 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
     if (!release) throw Object.assign(new Error(queueAction ? "队列操作仍待确认，请先查询原回执，不要重复提交。"
       : "此会话还有待确认的操作，请勿重复提交。"), { notSubmitted: true });
     try {
+      const paneBindingTokens = payload?.threadId && typeof getSubscribedConversationPanes === "function"
+        ? Object.fromEntries(getSubscribedConversationPanes(payload.threadId, { includeMain: true })
+          .filter(pane => pane?.id && pane.state?.bindingToken)
+          .map(pane => [pane.id, pane.state.bindingToken]))
+        : null;
       const record = {
-        id, action, payload, deviceId: session.device.id, selectionToken, operationScope, receiptSurface, time: Date.now(),
+        id, action, payload, deviceId: session.device.id, selectionToken: readMainSessionState().selectionToken,
+        ...(paneBindingTokens && Object.keys(paneBindingTokens).length ? { paneBindingTokens } : {}),
+        operationScope, receiptSurface, time: Date.now(),
         // AGY 普通消息受理期间只复用发送按钮，不把“等待开始/响应”做成回执提示；传输或送达未知另行处理。
         ...(!goalAction && (action === "send" && antigravityThreadId(payload.threadId)
           || action === "create" && payload.backend === "antigravity") ? { agySending: true } : {}),
@@ -105,7 +98,8 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
           draft: action === "editMessage"
             ? { text: payload.prompt, skills: [], attachments: [], goalMode: null }
             : action === "withdrawScheduledMessage" && recoveryDraft ? recoveryDraft : submittedDrafts.get(payload) || snapshotDraft(),
-          ...(goalAction ? { goalReadVersion: goalVersion } : {}),
+          ...(goalAction && (!payload?.threadId || readMainSessionState().selectedId === payload.threadId)
+            ? { goalReadVersion: readMainSessionState().goalVersion } : {}),
           ...(action === "withdrawScheduledMessage" ? { scheduledMessageData: recoveryData } : {})
         } : {})
       };
@@ -291,7 +285,7 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
   }
   if (ownsPending() && recovered) savePending(null, own());
   if (result.state === "failed") {
-    if (action === "create" && result.result?.threadId && creating && selectionVersion === version) {
+    if (action === "create" && result.result?.threadId && readMainSessionState().creating && readMainSessionState().selectionVersion === version) {
       await selectCreatedThread(result.result.threadId);
     }
     throw Object.assign(new Error(result.result?.message || "原生操作未完成"), {
@@ -335,8 +329,24 @@ async function checkOriginalReceipt(current) {
   const deviceId = session.device.id;
   const queueAction = ["steerQueued", "removeQueued", "pauseQueued", "resumeQueued"].includes(current.action);
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
-  const version = selectionVersion;
-  const queueReadVersion = queueVersion;
+  const version = readMainSessionState().selectionVersion;
+  const targetThreadId = current.payload?.threadId || null;
+  const paneQueueReadMeta = new Map();
+  if (targetThreadId && typeof getSubscribedConversationPanes === "function") {
+    for (const pane of getSubscribedConversationPanes(targetThreadId, { includeMain: true })) {
+      if (pane?.state) {
+        paneQueueReadMeta.set(pane, {
+          version: pane.state.queueVersion ?? 0,
+          token: pane.state.bindingToken || ""
+        });
+      }
+    }
+  }
+  const queueReadVersion = readMainSessionState().queueVersion;
+  const onRefreshError = error => {
+    if (deviceId === session?.device.id && generation === recoveryGeneration
+        && operationScope === privateInputScope(session)) notice(error.message, true);
+  };
   if (current.invalid || (current.deviceId && current.deviceId !== deviceId)) {
     notice("回执记录损坏或属于旧设备授权。请先检查原生会话，再人工解除锁定；不会自动重发。", true);
     updateComposer(); return;
@@ -456,27 +466,11 @@ async function checkOriginalReceipt(current) {
           action: current.action,
           payload: current.payload,
           result: receipt.result,
+          paneQueueReadMeta,
+          submitSelectionToken: current.selectionToken || null,
+          submitBindingTokens: current.paneBindingTokens || null,
           confirmSendDisplay: typeof confirmSendDisplay === "function" ? confirmSendDisplay : null,
-          mainHandler: () => {
-            if (thread?.id !== id) return;
-            const result = receipt.result;
-            if (current.selectionToken === selectionToken && queueReadVersion === queueVersion || queueSnapshotIsVersioned(result)) {
-              if (Array.isArray(result.queuedMessages))
-                applyQueueSnapshot(id, result.queuedMessages, result.queuedEdits, result);
-              else if (["steerQueued", "removeQueued"].includes(current.action))
-                applyQueueSnapshot(id, (thread.queuedMessages || []).filter(message => message?.id !== current.payload.messageId),
-                  result.queuedEdits, result);
-            }
-            if (pendingSteer?.threadId === id && pendingSteer.messageId === current.payload.messageId) {
-              setPendingSteer(null); renderMessages();
-            }
-            const refresh = current.action === "steerQueued" ? reloadThread() : reloadQueue();
-            void refresh.catch(error => {
-              if (deviceId === session?.device.id && generation === recoveryGeneration
-                  && operationScope === privateInputScope(session)) notice(error.message, true);
-            });
-            if (current.action === "resumeQueued" && !isActiveThread()) scheduleReload();
-          }
+          onRefreshError
         });
       } else {
         notice(receipt.result?.message || "队列操作未完成，请核对原消息", true);
@@ -486,14 +480,8 @@ async function checkOriginalReceipt(current) {
           action: current.action,
           payload: current.payload,
           result: receipt.result,
-          mainHandler: () => {
-            if (["pauseQueued", "resumeQueued"].includes(current.action)) {
-              void reloadQueue().catch(error => {
-                if (deviceId === session?.device.id && generation === recoveryGeneration
-                    && operationScope === privateInputScope(session)) notice(error.message, true);
-              });
-            }
-          }
+          paneQueueReadMeta,
+          onRefreshError
         });
       }
       updateComposer(); return;
@@ -501,9 +489,15 @@ async function checkOriginalReceipt(current) {
     if (current.action === "reorderQueued") {
       if (receipt.state === "completed") {
         applyQueueReorderResult(current.payload.threadId, receipt.result,
-          current.selectionToken === selectionToken ? queueReadVersion : -1);
+          current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1);
       } else {
-        if (selectedId === current.payload.threadId) void reloadQueue().catch(error => notice(error.message, true));
+        const subscribed = typeof getSubscribedConversationPanes === "function"
+          ? getSubscribedConversationPanes(current.payload.threadId, { includeMain: true }) : [];
+        if (subscribed.length) {
+          for (const targetPane of subscribed) void reloadQueue(targetPane).catch(error => notice(error.message, true));
+        } else if (readMainSessionState().selectedId === current.payload.threadId) {
+          void reloadQueue().catch(error => notice(error.message, true));
+        }
         notice(receipt.result?.message || "队列排序未完成，请重新核对顺序", true);
       }
       updateComposer();
@@ -512,7 +506,7 @@ async function checkOriginalReceipt(current) {
     if (queuedEditActions.has(current.action)) {
       if (receipt.state === "completed") {
         completeQueuedEditAction(current.action, current.payload, receipt.result,
-          current.selectionToken === selectionToken ? queueReadVersion : -1);
+          current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1);
         // 结果已反映在队列或编辑器里，自动恢复不额外发“回执已确认”通知。
       } else {
         if (current.action === "beginQueuedEdit") {
@@ -532,7 +526,7 @@ async function checkOriginalReceipt(current) {
     }
     const queued = receipt.state === "completed" && current.action === "send"
       && applyQueuedSendResult(current.payload.threadId, receipt.result,
-        current.selectionToken === selectionToken ? queueReadVersion : -1, current.payload);
+        current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1, current.payload);
     let editHandoff = null;
     if (receipt.state === "completed") {
       if (current.action === "editMessage") {
@@ -551,11 +545,11 @@ async function checkOriginalReceipt(current) {
           if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
         }
       } else clearSubmittedDraft(current.payload,
-        (selectedId === current.payload.threadId || (creating && current.action === "create")) && current.selectionToken === selectionToken);
+        (readMainSessionState().selectedId === current.payload.threadId || (readMainSessionState().creating && current.action === "create")) && current.selectionToken === readMainSessionState().selectionToken);
     } else notice(receipt.result?.message || "上一条消息未发送", true);
     const createdThreadId = receipt.result?.threadId || receipt.result?.conversationId || null;
-    if (current.action === "create" && createdThreadId && creating
-        && current.selectionToken === selectionToken && version === selectionVersion) {
+    if (current.action === "create" && createdThreadId && readMainSessionState().creating
+        && current.selectionToken === readMainSessionState().selectionToken && version === readMainSessionState().selectionVersion) {
       // 慢回执新建完成切入会话时同样衔接“同步中…”，并支持实时回复/执行到达后提前释放。
       const finishSync = typeof beginReceiptActivity === "function" ? (() => {
         const syncSubmission = {
@@ -577,43 +571,9 @@ async function checkOriginalReceipt(current) {
         queued,
         payload: current.payload,
         result: receipt.result,
-        confirmSendDisplay: typeof confirmSendDisplay === "function" ? confirmSendDisplay : null,
-        mainHandler: async () => {
-          if (current.action === "editMessage" && receipt.state === "completed") {
-            if (!editHandoff || editHandoff.needsFullSelect) {
-              await selectThread(selectedId, { closeSidebar: false, force: true });
-            } else {
-              await reloadThread();
-            }
-          } else if (current.action === "editMessage" && receipt.state === "failed" && editFailedAfterRevert) {
-            await selectThread(selectedId, { closeSidebar: false, force: true });
-          } else if (!queued) {
-            const canCheckSync = receipt.state === "completed" && typeof sendSyncSatisfied === "function";
-            const syncSubmission = canCheckSync ? {
-              payload: current.payload, phase: "syncing",
-              threadId: current.payload.threadId, turnId: receipt.result?.turnId || null,
-              clientUserMessageId: current.payload?.clientUserMessageId || null,
-              sendDisplay: typeof sentMessageDisplayFor === "function"
-                ? sentMessageDisplayFor({ clientId: current.payload?.clientUserMessageId }, current.payload.threadId) : null,
-              release: null
-            } : null;
-            const alreadySynced = !!(syncSubmission && sendSyncSatisfied(syncSubmission, {
-              creating, selectedId, thread,
-              turns: typeof turns !== "undefined" ? turns : null,
-              active: typeof isActiveThread === "function" && isActiveThread()
-            }));
-            if (alreadySynced) {
-              updateComposer();
-              void reloadThread().catch(() => {});
-            } else if (syncSubmission && typeof beginReceiptActivity === "function") {
-              const finishSync = beginReceiptActivity(current.payload, "send", syncSubmission);
-              syncSubmission.release = finishSync;
-              updateComposer();
-              try { await reloadThread(); }
-              finally { finishSync(); }
-            } else await reloadThread();
-          }
-        }
+        editHandoff,
+        editFailedAfterRevert,
+        confirmSendDisplay: typeof confirmSendDisplay === "function" ? confirmSendDisplay : null
       });
     }
     updateComposer();
@@ -655,13 +615,9 @@ async function checkOriginalReceipt(current) {
                 action: current.action,
                 payload: current.payload,
                 result: queue,
-                mainHandler: () => {
-                  if (thread?.id !== selectedId) return;
-                  if (queueReadVersion === queueVersion || queueSnapshotIsVersioned(queue))
-                    applyQueueSnapshot(selectedId, queue.queuedMessages, queue.queuedEdits, queue);
-                  else void reloadQueue().catch(() => {});
-                  renderMessages();
-                }
+                paneQueueReadMeta,
+                submitSelectionToken: current.selectionToken || null,
+                submitBindingTokens: current.paneBindingTokens || null
               });
               updateComposer();
               return;
@@ -698,8 +654,8 @@ async function checkOriginalReceipt(current) {
           if (!stillCurrent()) return;
           savePending(null, current);
           notice(confirmed.message, true);
-          if (revertedBeforeFail && selectedId === current.payload?.threadId)
-            await selectThread(selectedId, { closeSidebar: false, force: true });
+          if (revertedBeforeFail && readMainSessionState().selectedId === current.payload?.threadId)
+            await selectThread(readMainSessionState().selectedId, { closeSidebar: false, force: true });
         } else if (confirmed && stillCurrent()) {
           savePending(null, current);
           if (isEdit) {
@@ -718,18 +674,18 @@ async function checkOriginalReceipt(current) {
               if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
             }
             updateComposer();
-            if (selectedId === current.payload.threadId) {
+            if (readMainSessionState().selectedId === current.payload.threadId) {
               if (!editHandoff || editHandoff.needsFullSelect) {
-                await selectThread(selectedId, { closeSidebar: false, force: true });
+                await selectThread(readMainSessionState().selectedId, { closeSidebar: false, force: true });
               } else {
                 await reloadThread();
               }
             }
           } else {
             applyQueuedSendResult(current.payload.threadId, confirmed,
-              current.selectionToken === selectionToken ? queueReadVersion : -1, current.payload);
+              current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1, current.payload);
             clearSubmittedDraft(current.payload,
-              selectedId === current.payload.threadId && current.selectionToken === selectionToken);
+              readMainSessionState().selectedId === current.payload.threadId && current.selectionToken === readMainSessionState().selectionToken);
             updateComposer();
             await dispatchReceiptEvent(current.payload?.threadId, {
               kind: "send_404_confirmed",
@@ -737,8 +693,7 @@ async function checkOriginalReceipt(current) {
               deliveryState: confirmed.deliveryState,
               payload: current.payload,
               confirmed,
-              confirmSendDisplay: typeof confirmSendDisplay === "function" ? confirmSendDisplay : null,
-              mainHandler: async () => { await reloadThread(); }
+              confirmSendDisplay: typeof confirmSendDisplay === "function" ? confirmSendDisplay : null
             });
           }
         } else if (stillCurrent()) {

@@ -11,7 +11,8 @@ import { createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import { closeComposerMenus, loadSidebar, mutate, reloadThread, renderSidebar, saveSharedSettings } from "../../core/actions.js";
-import { connected, selectedId, session, sidebar, thread } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { connected, session, sidebar } from "../../core/state.js";
 import { buildFileContextMenuOptions, openLocalFileInBrowser, resolveFileCopyPaths } from "../local-files.js";
 import { recoveryGeneration } from "../composer/drafts.js";
 import { normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
@@ -201,7 +202,7 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
 
   const resolveThreadItem = () => {
     if (!target.threadId) return null;
-    if (typeof thread !== "undefined" && thread?.id === target.threadId) return thread;
+    if (typeof readMainSessionState().thread !== "undefined" && readMainSessionState().thread?.id === target.threadId) return readMainSessionState().thread;
     const list = typeof sidebar !== "undefined" && sidebar ? [
       ...(sidebar.recent || []), ...(sidebar.pinnedThreads || []),
       ...(sidebar.projects || []).flatMap(project => project.threads || [])
@@ -405,7 +406,7 @@ export function renameSidebarThread(item) {
       void loadSidebar(null, { fresh: true }).catch(failure => {
         if (currentAuthorization()) notice(`名称已保存，列表刷新失败：${failure.message}`, true);
       });
-      if (selectedId === item.id)
+      if (readMainSessionState().selectedId === item.id)
         void reloadThread().catch(failure => {
           if (currentAuthorization()) notice(`名称已保存，顶部标题刷新失败：${failure.message}`, true);
         });

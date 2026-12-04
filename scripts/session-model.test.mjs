@@ -37,9 +37,9 @@ if (typeof globalThis.document === "undefined") {
 import {
   acquireSessionLease, applySideIdleReleasedToThread, canSessionAcceptEvents,
   canSessionReadHistory, createSessionLifecycleState, getSessionLeaseCount, getSessionLeaseOwners,
-  isSessionEnded, isSessionExpired, isSessionHardEnded, isSessionMissing, isSessionMissingChecking,
-  isSessionReadOnlyByLifecycle, mergeThreadMetaEvent, publishSessionStoreUpdate, reconcileThreadReadSnapshot,
-  reduceSessionLifecycle, releaseSessionLease, resolveSessionBodyPlaceholder,
+  isMissingThreadErrorForSession, isSessionEnded, isSessionExpired, isSessionHardEnded, isSessionMissing,
+  isSessionMissingChecking, isSessionReadOnlyByLifecycle, mergeThreadMetaEvent, publishSessionStoreUpdate,
+  reconcileThreadReadSnapshot, reduceSessionLifecycle, releaseSessionLease, resolveSessionBodyPlaceholder,
   resolveSessionComposerMode, subscribeSessionStore
 } from "../assets/harness/features/conversation/session-model.js";
 
@@ -247,10 +247,13 @@ test("主侧共享输入区业务规则契约（composer-rules.js）：Fast、�
   assert.equal(disabledPolicy.supported, false);
   assert.equal(disabledPolicy.canDisable, true, "已保存 Fast 在管理员禁用后仍允许关闭");
 
-  // 目标模式边界：持久侧边允许、临时侧边禁止
+  // 目标模式边界：持久侧边允许、临时侧边禁止；AGY 仅允许精确 /goal（可带前导空白），Codex 允许 /go+al
   assert.equal(supportsSessionGoalComposer({ ephemeral: false, capabilities: { goalComposer: true } }), true);
   assert.equal(supportsSessionGoalComposer({ ephemeral: true, capabilities: { goalComposer: true } }), false);
-  assert.deepEqual(parseGoalPrefix("/goal   修完再提交"), { end: 8 });
+  assert.deepEqual(parseGoalPrefix("/goal   修完再提交"), { start: 0, end: 8, tokenEnd: 5 });
+  assert.deepEqual(parseGoalPrefix("/gooal 修完再提交", "codex"), { start: 0, end: 7, tokenEnd: 6 });
+  assert.deepEqual(parseGoalPrefix("  /goal  修完再提交", "antigravity"), { start: 0, end: 9, tokenEnd: 7 });
+  assert.equal(parseGoalPrefix("/gooal 修完再提交", "antigravity"), null);
   assert.equal(parseGoalPrefix("普通消息"), null);
 
   // 外部占用进程文案
@@ -446,4 +449,1150 @@ test("[A1] 参数化 pruneCachedHistory 与 orderClaudeHistoryTurns：支持 pro
   orderClaudeHistoryTurns(["t-hole", "t-missing", "t-last"], 2, { pruneNonContiguous: true, state });
   assert.equal(state.turns.has("t-hole"), false, "空洞前的孤立历史轮次必须被连续后缀不变量裁剪");
   assert.equal(state.turns.has("t-last"), true);
+});
+
+const { createSessionDataController } = await import("../assets/harness/features/conversation/session-reader.js");
+const stateMod = await import("../assets/harness/core/state.js");
+const connStateMod = await import("../assets/harness/features/session/connection-state.js");
+const deletionStateMod = await import("../assets/harness/features/sidebar/deletion-state.js");
+const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
+const { privateInputScope } = await import("../assets/harness/features/session/capabilities.js");
+
+function makeDeferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function makeJsonReply(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: name => (String(name).toLowerCase() === "content-type" ? "application/json" : null) },
+    text: async () => JSON.stringify(body),
+    json: async () => body,
+  };
+}
+
+function createSingleSourceControllerHarness({
+  paneMode = "main",
+  threadId = "main-1",
+  thread = null,
+  turns = [],
+  ephemeral = null,
+  historyInitialized = true,
+  device = { id: "dev-m1", createdAtMs: 1 },
+  onFetch,
+  allowPoll = false,
+  isRecoverySilent = null,
+  onMissingThread = null,
+} = {}) {
+  const prevFetch = globalThis.fetch;
+  const prevSession = stateMod.session;
+  const prevConnected = stateMod.connected;
+  const prevPageLeaving = stateMod.pageLeaving;
+  const prevGen = connStateMod.foregroundReadGeneration;
+  const prevHidden = globalThis.document.hidden;
+
+  stateMod.setSession({ device, readOnly: false, serviceConnected: true, capabilities: { serviceSideThreads: true } });
+  stateMod.setConnected(true);
+  stateMod.setPageLeaving(false);
+  globalThis.document.hidden = false;
+
+  let currentThreadId = threadId;
+  let currentEpoch = 1;
+  const errors = [];
+  const markReads = [];
+  const calls = [];
+  let lifecycle = createSessionLifecycleState({ ephemeral });
+  if (historyInitialized) {
+    lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: true }, freshness: "fresh" };
+  }
+  const state = {
+    threadId: currentThreadId,
+    bindingEpoch: currentEpoch,
+    thread: thread || { id: currentThreadId, title: "初始会话", status: { type: "idle" }, ...(typeof ephemeral === "boolean" ? { ephemeral } : {}) },
+    turns: new Map(turns.map(t => [t.id, t])),
+    transcriptEvents: new Map(),
+    turnVersions: new Map(),
+    itemVersions: new Map(),
+    turnFieldVersions: new Map(),
+    partialItems: new Set(),
+    sessionPlan: null,
+    claudeOrder: null,
+    claudeOrderVersion: 0,
+    historyCursor: null,
+    get lifecycle() { return lifecycle; },
+    set lifecycle(v) { lifecycle = v; },
+    get historyInitialized() { return lifecycle.historyFetch.initialized; },
+    get historyError() { return lifecycle.historyFetch.error; },
+    get transcriptChecking() { return lifecycle.freshness === "stale"; },
+    get threadMissing() { return isSessionMissing(lifecycle); },
+    get threadMissingChecking() { return isSessionMissingChecking(lifecycle); },
+    historyLoading: false,
+    historyLoadingOlder: false,
+    historyLoadingTurnId: null,
+    historyLoadingVersion: -1,
+    historyAutoFailed: false,
+    latestHistoryReadFailed: false,
+    followMessages: true,
+    historyScrollTop: 0,
+    messageVersion: 0,
+    threadReadVersion: 0,
+    threadReadFailed: false,
+    statusVersion: 0,
+    tokenUsageVersion: 0,
+    goalVersion: 0,
+    queueVersion: 0,
+    questionVersion: 0,
+    fastModeVersion: 0,
+    knownTurnCount: null,
+    sideHistoryVersion: null,
+    notifiedStatus: null,
+    notifiedPassiveTurnId: null,
+    notifiedPassiveStartedAtMs: null,
+    notifiedTokenUsage: null,
+    notifiedGoal: null,
+    notifiedQueue: null,
+    notifiedQueueEdits: null,
+    notifiedQuestions: null,
+    notifiedFastMode: null,
+    pendingRenderDirty: false,
+  };
+
+  globalThis.fetch = async (url, init = {}) => {
+    const pathname = new URL(String(url), "http://127.0.0.1:45223").pathname;
+    const body = init.body ? JSON.parse(init.body) : {};
+    calls.push({ path: pathname, body, signal: init.signal });
+    return await onFetch({ path: pathname, body, signal: init.signal });
+  };
+
+  const controller = createSessionDataController({
+    paneId: `m1-test-${paneMode}-${Math.random().toString(16).slice(2, 6)}`,
+    paneMode,
+    fixedThreadId: paneMode === "main" ? "" : currentThreadId,
+    getThreadId: () => currentThreadId,
+    getBindingEpoch: () => currentEpoch,
+    ownerScope: privateInputScope(stateMod.session),
+    getOwnerScope: () => privateInputScope(stateMod.session),
+    allowPoll,
+    recordDiagnostics: false,
+    state,
+    getMessagesEl: () => null,
+    isDisposed: () => false,
+    isVisible: () => true,
+    isScopeValid: () => Boolean(stateMod.session),
+    isActiveThread: () => false,
+    onRenderMessages() {},
+    onScheduleMessages() {},
+    onStreamItemUpdate() {},
+    onSyncHistoryButtons() {},
+    onSyncTabState() {},
+    onSyncPresence() {},
+    onReleasePresence() {},
+    onSyncSubagentMetaBar() {},
+    onThreadLoaded() {},
+    onUpdateComposer() {},
+    onUpdateContextUsage() {},
+    onRenderGoalStatus() {},
+    onRenderQueueArea() {},
+    onRequestsChanged() {},
+    onAsyncQuestionsChanged() {},
+    onScheduledMessagesChanged() {},
+    onMarkVisibleRead: opened => markReads.push(opened),
+    isRecoverySilent,
+    onMissingThread,
+    onThreadReadError: (tid, err) => { errors.push({ tid, err }); },
+  });
+
+  return {
+    controller,
+    state,
+    calls,
+    errors,
+    markReads,
+    rebind(nextId, nextThread) {
+      currentThreadId = nextId;
+      currentEpoch += 1;
+      state.threadId = nextId;
+      state.bindingEpoch = currentEpoch;
+      if (nextThread) state.thread = nextThread;
+    },
+    setScope(nextDevice) {
+      stateMod.setSession({ device: nextDevice, readOnly: false, capabilities: { serviceSideThreads: true } });
+    },
+    cleanup() {
+      controller.dispose();
+      liveStoreMod.clearLiveThreadStores();
+      deletionStateMod.threadDeletions.clear();
+      globalThis.fetch = prevFetch;
+      stateMod.setSession(prevSession);
+      stateMod.setConnected(prevConnected);
+      stateMod.setPageLeaving(prevPageLeaving);
+      connStateMod.setForegroundReadGeneration(prevGen);
+      globalThis.document.hidden = prevHidden;
+    }
+  };
+}
+
+test("[M1] 单源 reloadSessionThread：主动读取合并前置定时刷新，进行中新刷新触发下一次读取（主/侧共用）", async () => {
+  for (const paneMode of ["main", "side"]) {
+    const threadReads = [];
+    let historyReads = 0;
+    const h = createSingleSourceControllerHarness({
+      paneMode,
+      threadId: `coalesce-${paneMode}`,
+      onFetch: async ({ path, body }) => {
+        if (path === "/api/read/thread") {
+          const d = makeDeferred();
+          threadReads.push(d);
+          return await d.promise;
+        }
+        if (path === "/api/read/history") {
+          historyReads += 1;
+          return makeJsonReply({ ok: true, data: [], nextCursor: null });
+        }
+        return makeJsonReply({ ok: true });
+      }
+    });
+    try {
+      // 1) 主动读取开始前排队的 scheduleReload 必须被合并取消，绝不触发多余二次读取
+      h.controller.scheduleReload(15);
+      const first = h.controller.reloadThread();
+      await new Promise(resolve => setTimeout(resolve, 35));
+      assert.equal(threadReads.length, 1, `${paneMode}: 仅应发一次 /api/read/thread`);
+      threadReads[0].resolve(makeJsonReply({ thread: { id: `coalesce-${paneMode}`, title: "已读" } }));
+      await first;
+      await new Promise(resolve => setTimeout(resolve, 35));
+      assert.equal(threadReads.length, 1, `${paneMode}: 前置定时刷新被合并后不得再发第二次`);
+      assert.equal(historyReads, 1);
+
+      // 2) 主动读取开始后到来的新 scheduleReload 必须排入 again 并执行下一次读取
+      const second = h.controller.reloadThread();
+      h.controller.scheduleReload(10);
+      await new Promise(resolve => setTimeout(resolve, 30));
+      assert.equal(threadReads.length, 2, `${paneMode}: 在途仅发本次读取`);
+      threadReads[1].resolve(makeJsonReply({ thread: { id: `coalesce-${paneMode}`, title: "第2次" } }));
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(threadReads.length, 3, `${paneMode}: 期间排队的刷新必须触发紧随其后的下一次读取`);
+      threadReads[2].resolve(makeJsonReply({ thread: { id: `coalesce-${paneMode}`, title: "第3次" } }));
+      await second;
+      assert.equal(historyReads, 3);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test("[M1] 单源 reloadSessionThread：失效场景迟到回包/错误静默丢弃、真实 409/503 失败如实报告、换授权/切会话所有权隔离（主/侧共用）", async () => {
+  // 1) 6 种失效原因下迟到 409 错误不报告、不置 threadReadFailed、不继续续发
+  for (const reason of ["deleted", "selection", "authorization", "generation", "read-version", "leaving"]) {
+    const threadReads = [];
+    const h = createSingleSourceControllerHarness({
+      paneMode: "main",
+      threadId: "t-stale",
+      onFetch: async ({ path }) => {
+        if (path === "/api/read/thread") {
+          const d = makeDeferred();
+          threadReads.push(d);
+          return await d.promise;
+        }
+        return makeJsonReply({ ok: true, data: [], nextCursor: null });
+      }
+    });
+    try {
+      const p1 = h.controller.reloadThread();
+      void h.controller.reloadThread(); // 排队 again = true，验证失效后绝不续发
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(threadReads.length, 1);
+      if (reason === "deleted") {
+        deletionStateMod.threadDeletions.set(JSON.stringify(["dev-m1", "t-stale"]), { threadId: "t-stale", state: "deleted" });
+      } else if (reason === "selection") {
+        h.rebind("t-next", { id: "t-next", title: "当前会话" });
+      } else if (reason === "authorization") {
+        h.setScope({ id: "dev-m1", createdAtMs: 2 });
+      } else if (reason === "generation") {
+        connStateMod.setForegroundReadGeneration(connStateMod.foregroundReadGeneration + 1);
+      } else if (reason === "read-version") {
+        h.state.threadReadVersion += 1;
+      } else if (reason === "leaving") {
+        stateMod.setPageLeaving(true);
+      }
+      const keepThread = h.state.thread;
+      threadReads[0].resolve(makeJsonReply({ ok: false, message: "Codex 操作失败：thread not loaded: t-stale" }, 409));
+      await p1;
+      assert.equal(h.errors.length, 0, `${reason}: 过期错误不得上报`);
+      assert.equal(h.state.threadReadFailed, false, `${reason}: 不得污染 threadReadFailed`);
+      assert.equal(h.state.thread, keepThread, `${reason}: 当前会话对象保持不变`);
+      assert.equal(threadReads.length, 1, `${reason}: 过期请求不得续发下一次读取`);
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 2) 当前会话真实 409/503 失败如实报告且保留原会话
+  for (const code of [409, 503]) {
+    const h = createSingleSourceControllerHarness({
+      paneMode: "main",
+      threadId: "t-real-fail",
+      onFetch: async ({ path }) => path === "/api/read/thread"
+        ? makeJsonReply({ ok: false, message: "当前会话读取失败" }, code)
+        : makeJsonReply({ ok: true, data: [], nextCursor: null })
+    });
+    try {
+      await assert.rejects(h.controller.reloadThread(), err => err.code === code && err.message === "当前会话读取失败");
+      assert.equal(h.errors.length, 1);
+      assert.equal(h.state.threadReadFailed, true);
+      assert.equal(h.state.thread.id, "t-real-fail");
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 3) 授权变化后不复用旧请求，旧请求失败不释放新请求所有权
+  {
+    const threadReads = [];
+    const h = createSingleSourceControllerHarness({
+      paneMode: "main",
+      threadId: "t-auth-swap",
+      onFetch: async ({ path }) => {
+        if (path === "/api/read/thread") {
+          const d = makeDeferred();
+          threadReads.push(d);
+          return await d.promise;
+        }
+        return makeJsonReply({ ok: true, data: [], nextCursor: null });
+      }
+    });
+    try {
+      const oldRead = h.controller.reloadThread();
+      await new Promise(resolve => setImmediate(resolve));
+      h.setScope({ id: "dev-m1", createdAtMs: 99 });
+      const newRead = h.controller.reloadThread();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(threadReads.length, 2, "授权变化后必须发起全新详情读取");
+      threadReads[0].resolve(makeJsonReply({ ok: false, message: "旧授权错误" }, 409));
+      await oldRead;
+      assert.equal(h.controller.hasInFlightRead(), true, "旧授权请求结束不得清理新授权请求");
+      const rej = assert.rejects(newRead, err => err.code === 503);
+      threadReads[1].resolve(makeJsonReply({ ok: false, message: "当前授权失败" }, 503));
+      await rej;
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 4) 切换会话后旧详情成功回包不覆盖新会话且不续发
+  {
+    const threadReads = [];
+    const h = createSingleSourceControllerHarness({
+      paneMode: "main",
+      threadId: "t-old",
+      onFetch: async ({ path }) => {
+        if (path === "/api/read/thread") {
+          const d = makeDeferred();
+          threadReads.push(d);
+          return await d.promise;
+        }
+        return makeJsonReply({ ok: true, data: [], nextCursor: null });
+      }
+    });
+    try {
+      const pending = h.controller.reloadThread();
+      void h.controller.reloadThread();
+      await new Promise(resolve => setImmediate(resolve));
+      const nextThread = { id: "t-new", title: "新会话内容", queuedMessages: [] };
+      h.rebind("t-new", nextThread);
+      threadReads[0].resolve(makeJsonReply({ thread: { id: "t-old", title: "旧内容" } }));
+      await pending;
+      assert.equal(h.state.thread, nextThread, "旧详情成功回包绝不得覆盖新会话");
+      assert.equal(threadReads.length, 1, "切换后不得续发旧请求");
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test("[M1] 单源 abortReads：取消显示读取（详情与历史）且不干扰并行写请求，旧请求收尾不清理新会话读取", async () => {
+  const apiMod = await import("../assets/harness/features/api.js");
+  const threadReads = [];
+  const historyReads = [];
+  const writeRequests = [];
+  const h = createSingleSourceControllerHarness({
+    paneMode: "main",
+    threadId: "t-del",
+    onFetch: async ({ path, signal }) => {
+      const d = makeDeferred();
+      if (path === "/api/read/thread") threadReads.push({ ...d, signal });
+      else if (path === "/api/read/history") historyReads.push({ ...d, signal });
+      else writeRequests.push({ ...d, path, signal });
+      return await d.promise;
+    }
+  });
+  try {
+    const writeController = new AbortController();
+    const concurrentWrite = apiMod.api(
+      "/api/action/send",
+      { threadId: "t-del", prompt: "并行写操作" },
+      "write-receipt-1",
+      writeController.signal
+    );
+    const oldRead = h.controller.reloadThread();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(threadReads.length, 1);
+    assert.equal(historyReads.length, 1);
+    assert.equal(writeRequests.length, 1);
+
+    h.controller.abortReads("会话已删除");
+    assert.equal(threadReads[0].signal.aborted, true, "abortReads 必须中止在途 /api/read/thread");
+    assert.equal(historyReads[0].signal.aborted, true, "abortReads 必须中止在途 /api/read/history");
+    assert.equal(writeController.signal.aborted, false, "显示读取取消绝不得中止独立写请求控制器");
+    assert.equal(writeRequests[0].signal.aborted, false, "显示读取取消绝不得中止并行在途写请求信号");
+
+    h.rebind("t-survivor", { id: "t-survivor", title: "新会话" });
+    const newRead = h.controller.reloadThread();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(threadReads.length, 2);
+    assert.equal(threadReads[1].signal.aborted, false);
+
+    // 旧请求迟到失败并收尾，不得影响新请求
+    threadReads[0].resolve(makeJsonReply({ ok: false, message: "已删除旧错误" }, 409));
+    historyReads[0].resolve(makeJsonReply({ ok: true, data: [], nextCursor: null }));
+    await oldRead;
+    assert.equal(threadReads[1].signal.aborted, false);
+    assert.equal(h.controller.hasInFlightRead(), true);
+
+    // 并行写请求继续完成不受影响
+    writeRequests[0].resolve(makeJsonReply({ requestId: "write-receipt-1", state: "completed", result: { ok: true } }));
+    const writeResult = await concurrentWrite;
+    assert.equal(writeResult.state, "completed");
+    assert.equal(writeResult.result?.ok, true);
+
+    const rej = assert.rejects(newRead, err => err.code === 503);
+    threadReads[1].resolve(makeJsonReply({ ok: false, message: "新会话真实失败" }, 503));
+    historyReads[1]?.resolve(makeJsonReply({ ok: true, data: [], nextCursor: null }));
+    await rej;
+    assert.equal(writeController.signal.aborted, false);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("[M1] 单源 fetchSessionHistory 前后台代次隔离：后台禁发新读、退后台中止旧读且旧完成不清理前台新请求（主/侧共用）", async () => {
+  for (const paneMode of ["main", "side"]) {
+    const historyReads = [];
+    const h = createSingleSourceControllerHarness({
+      paneMode,
+      threadId: `fg-bg-${paneMode}`,
+      onFetch: async ({ path, signal }) => {
+        if (path === "/api/read/history") {
+          const d = makeDeferred();
+          historyReads.push({ ...d, signal });
+          return await d.promise;
+        }
+        return makeJsonReply({ ok: true });
+      }
+    });
+    try {
+      // 1) 后台状态下调用 loadHistory 与 reloadThread 均不得发起任何网络请求；回前台后正常发起
+      globalThis.document.hidden = true;
+      await h.controller.loadHistory(false);
+      await h.controller.reloadThread();
+      assert.equal(historyReads.length, 0, `${paneMode}: 后台不得发起历史读取`);
+      assert.equal(h.calls.length, 0, `${paneMode}: 后台 reloadThread 同样不得发起详情或历史读取`);
+
+      globalThis.document.hidden = false;
+      const oldRead = h.controller.loadHistory(false);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(historyReads.length, 1);
+      // 排队 latestPending = true，测试退后台后旧 latestPending 绝不派生第三次读取
+      void h.controller.loadHistory(false);
+
+      // 2) 进入后台并递增前后台代次 + 中止读取
+      globalThis.document.hidden = true;
+      connStateMod.setForegroundReadGeneration(connStateMod.foregroundReadGeneration + 1);
+      h.controller.abortReads("退后台");
+      assert.equal(historyReads[0].signal.aborted, true, `${paneMode}: 退后台必须中止旧历史请求`);
+
+      // 3) 返回前台立即启动新历史读取，绝不复用后台旧 promise
+      globalThis.document.hidden = false;
+      const newRead = h.controller.loadHistory(false);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(historyReads.length, 2, `${paneMode}: 返回前台必须启动全新历史读取`);
+      assert.equal(historyReads[1].signal.aborted, false);
+
+      // 4) 后台旧读取迟到完成时不得清理新请求，也不得由旧 latestPending 触发第 3 次读取
+      historyReads[0].resolve(makeJsonReply({ ok: true, data: [], nextCursor: null }));
+      await oldRead;
+      assert.equal(historyReads.length, 2, `${paneMode}: 后台旧请求的 latestPending 不得派生第三次读取`);
+      assert.equal(h.controller.hasInFlightRead(), true, `${paneMode}: 旧完成不得清理新请求所有权`);
+
+      historyReads[1].resolve(makeJsonReply({ ok: true, data: [], nextCursor: null }));
+      await newRead;
+      assert.equal(h.controller.hasInFlightRead(), false);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进过期并保留历史续读、空正文标失败、持久侧边与 503/403/错ID/旧授权绝不误判", async () => {
+  const id = "side-expiry-m1-id";
+  const scopeA = JSON.stringify(["dev-a", 1]);
+  const scopeB = JSON.stringify(["dev-a", 2]);
+
+  // 1) isMissingThreadErrorForSession 归属与负样本矩阵
+  assert.equal(isMissingThreadErrorForSession(
+    Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeA }),
+    id, "side", { id, ephemeral: true }, scopeA
+  ), true);
+  assert.equal(isMissingThreadErrorForSession(
+    Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id, readThreadScope: scopeA }),
+    id, "side", { id, ephemeral: true }, scopeA
+  ), true);
+  for (const [label, err, mode, thread, expectedScope] of [
+    ["503 中文", Object.assign(new Error("会话已关闭或不存在"), { code: 503, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
+    ["503 他人ID", Object.assign(new Error("thread not loaded: other-side"), { code: 503, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
+    ["403 权限", Object.assign(new Error(`thread not loaded: ${id}`), { code: 403, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
+    ["404 他人ID正文", Object.assign(new Error("thread not loaded: other-side"), { code: 404, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
+    ["404 错 readThreadId", Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: "other-side" }), "side", { id, ephemeral: true }, scopeA],
+    ["裸 HTTP 404", Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
+    ["无归属 404", Object.assign(new Error("会话已关闭或不存在"), { code: 404 }), "side", { id, ephemeral: true }, scopeA],
+    ["旧授权 scope", Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeA }), "side", { id, ephemeral: true }, scopeB],
+    ["持久侧边 503 notLoaded", Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }), "side", { id, ephemeral: false }, scopeA],
+    ["主会话 503 notLoaded", Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id }), "main", { id, ephemeral: true }, scopeA],
+    ["主会话无父归属 404 不推断过期侧边", Object.assign(new Error("HTTP 404"), { code: 404, readThreadId: id, readThreadScope: scopeA }), "main", { id }, scopeA],
+    ["子智能体 503 notLoaded 不误判临时侧边", Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id, readThreadScope: scopeA }), "subagent", { id, ephemeral: true }, scopeA],
+    ["缺少归属 scope 的裸 404", Object.assign(new Error("会话已关闭或不存在"), { code: 404, readThreadId: id, readThreadScope: scopeB }), "side", { id, ephemeral: true }, scopeA],
+  ]) {
+    assert.equal(isMissingThreadErrorForSession(err, id, mode, thread, expectedScope), false, `不应判为缺失/过期: ${label}`);
+  }
+  // 无父会话的裸 404 在运行时也不得被主面板推断为过期侧边会话
+  {
+    const hPlainMain = createSingleSourceControllerHarness({
+      paneMode: "main",
+      threadId: "plain-main-thread",
+      ephemeral: undefined,
+      turns: [{ id: "m1", status: "completed", items: [{ id: "i1", type: "agentMessage", text: "主会话正文" }] }],
+      onFetch: async () => makeJsonReply({ ok: false, message: "HTTP 404" }, 404)
+    });
+    try {
+      await hPlainMain.controller.loadHistory(false);
+      assert.equal(isSessionExpired(hPlainMain.state.lifecycle), false, "主会话普通裸 404 绝不得推断为过期侧边会话");
+      assert.equal(resolveSessionComposerMode(hPlainMain.state.lifecycle, hPlainMain.state.thread), "form");
+    } finally {
+      hPlainMain.cleanup();
+    }
+  }
+
+  // 2) 临时侧边收到中文 404 / 503 notLoaded（thread 与 history 两条路径）：进 expired、保消息、藏输入，且仍可读取最新与较早历史
+  for (const [status, message] of [[404, "会话已关闭或不存在"], [404, "原生临时侧边会话已关闭或不存在"], [503, `thread not loaded: ${id}`]]) {
+    for (const endpoint of ["thread", "history"]) {
+      let phase = "expire";
+      const h = createSingleSourceControllerHarness({
+        paneMode: "side",
+        threadId: id,
+        ephemeral: true,
+        turns: [{ id: "saved-turn", status: "completed", items: [{ id: "m1", type: "agentMessage", text: "保留已有消息" }] }],
+        onFetch: async ({ path, body }) => {
+          if (phase === "expire") return makeJsonReply({ ok: false, message }, status);
+          if (path === "/api/read/history" && !body.cursor) {
+            return makeJsonReply({
+              ok: true,
+              data: [
+                { id: "latest-turn", status: "completed", items: [{ id: "a-end", type: "agentMessage", text: "过期前最终回复" }] },
+                { id: "saved-turn", status: "completed", items: [{ id: "m1", type: "agentMessage", text: "保留已有消息" }] },
+              ],
+              nextCursor: "older-1",
+              ephemeral: true,
+              sideHistoryVersion: 1,
+            });
+          }
+          if (path === "/api/read/history" && body.cursor === "older-1") {
+            return makeJsonReply({
+              ok: true,
+              data: [{ id: "older-turn", status: "completed", items: [{ id: "a-old", type: "agentMessage", text: "更早消息" }] }],
+              nextCursor: null,
+              ephemeral: true,
+              sideHistoryVersion: 1,
+            });
+          }
+          return makeJsonReply({ ok: true });
+        }
+      });
+      try {
+        if (endpoint === "thread") await h.controller.reloadThread();
+        else await h.controller.loadHistory(false);
+        assert.equal(isSessionExpired(h.state.lifecycle), true, `${endpoint}/${status}: 必须进入过期态`);
+        assert.equal(resolveSessionComposerMode(h.state.lifecycle, h.state.thread), "expired_banner");
+        assert.equal(h.state.thread.readOnly, true);
+        assert.equal(h.state.historyError, "");
+        assert.equal(h.state.turns.has("saved-turn"), true, "过期不得清除已保留消息");
+
+        // 过期后仍可只读补读最新历史与上翻更早消息，不恢复写入能力
+        phase = "read-history";
+        await h.controller.loadHistory(false);
+        assert.equal(h.state.turns.get("latest-turn")?.items?.[0]?.text, "过期前最终回复");
+        assert.equal(isSessionExpired(h.state.lifecycle), true, "历史补读不恢复写入能力");
+        await h.controller.loadHistory(true);
+        assert.equal(h.state.turns.get("older-turn")?.items?.[0]?.text, "更早消息");
+        assert.equal(h.calls.some(c => c.path.startsWith("/api/action/")), false);
+      } finally {
+        h.cleanup();
+      }
+    }
+  }
+
+  // 3) 临时侧边过期且从未读到正文：标记 historyError（非空会话占位），不触发已读写入
+  {
+    const h = createSingleSourceControllerHarness({
+      paneMode: "side",
+      threadId: id,
+      ephemeral: true,
+      turns: [],
+      onFetch: async () => makeJsonReply({ ok: false, message: `thread not loaded: ${id}` }, 503)
+    });
+    try {
+      await h.controller.loadHistory(false);
+      assert.equal(isSessionExpired(h.state.lifecycle), true);
+      assert.match(h.state.historyError, /历史暂时不可读取/);
+      assert.equal(resolveSessionBodyPlaceholder(h.state.lifecycle, false), "history_error");
+      assert.equal(h.markReads.length, 0);
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 4) 持久侧边 503 notLoaded + 503/403 历史读取失败 + 静默恢复：绝不进过期、保消息、保输入框
+  {
+    const hPersist = createSingleSourceControllerHarness({
+      paneMode: "side",
+      threadId: id,
+      ephemeral: false,
+      turns: [{ id: "keep-1", status: "completed", items: [{ id: "k1", type: "agentMessage", text: "持久侧边消息" }] }],
+      onFetch: async () => makeJsonReply({ ok: false, message: `thread not loaded: ${id}` }, 503)
+    });
+    try {
+      await assert.rejects(hPersist.controller.reloadThread(), err => err.code === 503);
+      await hPersist.controller.loadHistory(false);
+      assert.equal(isSessionExpired(hPersist.state.lifecycle), false, "持久侧边 notLoaded 不得判过期");
+      assert.equal(resolveSessionComposerMode(hPersist.state.lifecycle, hPersist.state.thread), "form");
+      assert.equal(hPersist.state.turns.has("keep-1"), true);
+    } finally {
+      hPersist.cleanup();
+    }
+
+    const hSilent = createSingleSourceControllerHarness({
+      paneMode: "side",
+      threadId: id,
+      ephemeral: true,
+      isRecoverySilent: () => true,
+      turns: [{ id: "keep-silent", status: "completed", items: [{ id: "ks", type: "agentMessage", text: "静默保留" }] }],
+      onFetch: async () => makeJsonReply({ ok: false, message: "临时无法读取历史" }, 503)
+    });
+    try {
+      await hSilent.controller.loadHistory(false);
+      assert.equal(hSilent.state.latestHistoryReadFailed, true, "静默恢复失败必须保留待补读标记");
+      assert.equal(hSilent.state.historyAutoFailed, false);
+      assert.equal(isSessionExpired(hSilent.state.lifecycle), false);
+      assert.equal(hSilent.state.turns.has("keep-silent"), true);
+    } finally {
+      hSilent.cleanup();
+    }
+
+    for (const [status, message] of [
+      [503, "会话已关闭或不存在"],
+      [503, "服务暂不可用"],
+      [503, "thread not loaded: other-side"],
+      [403, "会话已关闭或不存在"],
+      [403, `thread not loaded: ${id}`],
+    ]) {
+      const hErr = createSingleSourceControllerHarness({
+        paneMode: "side",
+        threadId: id,
+        ephemeral: true,
+        turns: [{ id: "keep-err", status: "completed", items: [{ id: "ke", type: "agentMessage", text: "保留正文" }] }],
+        onFetch: async () => makeJsonReply({ ok: false, message }, status)
+      });
+      try {
+        await hErr.controller.loadHistory(false);
+        assert.equal(isSessionExpired(hErr.state.lifecycle), false, `${status}/${message}: 不得误判过期`);
+        assert.equal(resolveSessionComposerMode(hErr.state.lifecycle, hErr.state.thread), "form");
+        assert.equal(hErr.state.turns.has("keep-err"), true);
+        assert.equal(stateMod.connected, true, `${status}/${message}: 单个读取错误不得引发全局断连`);
+        assert.equal(hErr.calls.some(c => c.path.startsWith("/api/action/")), false, "不得发起任何写请求");
+      } finally {
+        hErr.cleanup();
+      }
+    }
+  }
+
+  // 5) 切换会话或授权后，迟到 404（thread / history / after-history 路径）均不改变当前页状态
+  for (const kind of ["rebind-history", "reauth-history", "rebind-thread", "reauth-after-history"]) {
+    const threadDeferred = makeDeferred();
+    const historyDeferred = makeDeferred();
+    const missingGate = makeDeferred();
+    let missingCommitted = 0;
+    const h = createSingleSourceControllerHarness({
+      paneMode: "main",
+      threadId: id,
+      ephemeral: true,
+      turns: [{ id: "cur-turn", status: "completed", items: [{ id: "c1", type: "agentMessage", text: "当前正文" }] }],
+      onFetch: async ({ path }) => path === "/api/read/thread"
+        ? await threadDeferred.promise
+        : await historyDeferred.promise,
+      onMissingThread: kind === "reauth-after-history" ? async (_tid, _err, extra) => {
+        await extra?.awaitHistory?.();
+        await missingGate.promise;
+        if (!extra?.isStillCurrent?.()) return true;
+        missingCommitted += 1;
+        return true;
+      } : null,
+    });
+    try {
+      const run = kind.endsWith("-history") && !kind.includes("after-history")
+        ? h.controller.loadHistory(false)
+        : h.controller.reloadThread();
+      await new Promise(resolve => setImmediate(resolve));
+      if (kind === "reauth-after-history") {
+        // /api/read/thread 先报 404，等待历史收尾期间切授权 -> 醒来经 extra.isStillCurrent() 复核必须丢弃，不得误判新授权过期
+        threadDeferred.resolve(makeJsonReply({ ok: false, message: "会话已关闭或不存在" }, 404));
+        await new Promise(resolve => setImmediate(resolve));
+        h.setScope({ id: "dev-m1", createdAtMs: 2 });
+        historyDeferred.resolve(makeJsonReply({ ok: true, data: [], nextCursor: null }));
+        missingGate.resolve();
+      } else {
+        if (kind.startsWith("rebind")) h.rebind("new-current", { id: "new-current", title: "新会话" });
+        else h.setScope({ id: "dev-m1", createdAtMs: 2 });
+        threadDeferred.resolve(makeJsonReply({ ok: false, message: "会话已关闭或不存在" }, 404));
+        historyDeferred.resolve(makeJsonReply({ ok: false, message: "会话已关闭或不存在" }, 404));
+      }
+      await run;
+      assert.equal(missingCommitted, 0, `${kind}: 过期归属复核失败后不得提交缺失/过期迁移`);
+      assert.equal(isSessionExpired(h.state.lifecycle), false, `${kind}: 迟到 404 不得污染当前会话`);
+      assert.equal(h.state.turns.has("cur-turn"), true, `${kind}: 必须保留当前会话正文`);
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test("[M1 审查回归] 4A/4B/4C P0-P1 防线：只读空容器防污染、liveStore 触达保留与水位同步、未 hydrate 防白屏、单源版本同步与侧边轮询隔离", async () => {
+  const paneReg = await import("../assets/harness/core/pane-registry.js");
+  const apiMod = await import("../assets/harness/features/api.js");
+  const goalState = await import("../assets/harness/features/goal/state.js");
+  const approvalState = await import("../assets/harness/features/approval-state.js");
+  const queueState = await import("../assets/harness/features/queue/state.js");
+  const optionsState = await import("../assets/harness/features/composer/options-state.js");
+  const modelCatalog = await import("../assets/harness/features/composer/model-catalog.js");
+  const liveIngest = await import("../assets/harness/features/conversation/live-ingest.js");
+  const sessionModel = await import("../assets/harness/features/conversation/session-model.js");
+  const { registerMainConversationPane, unregisterMainConversationPane, readMainSessionState } = paneReg;
+
+  // 1) [4A-P1-1] 无主面板时 EMPTY_READONLY_MAP / EMPTY_READONLY_SET 拒绝任何写入污染
+  const prevMain = paneReg.getMainConversationPane();
+  if (prevMain) unregisterMainConversationPane(prevMain);
+  const emptyView = readMainSessionState();
+  emptyView.turns.set("poison", { id: "poison" });
+  emptyView.transcriptEvents.set("ev", { turnId: "poison" });
+  emptyView.partialItems.add("poison:item");
+  assert.equal(emptyView.turns.size, 0, "空兜底 turns 必须冻结防写污染");
+  assert.equal(emptyView.transcriptEvents.size, 0, "空兜底 transcriptEvents 必须冻结防写污染");
+  assert.equal(emptyView.partialItems.size, 0, "空兜底 partialItems 必须冻结防写污染");
+
+  // 2) [4B-P0-2] putLiveThreadStore 更新既有 entry 必须保留单调 touchRevision 与未消费 touched*，并浅拷贝 thread 防别名
+  const scope = JSON.stringify(["dev-r4", 1]);
+  const tid = "r4-touch-preserve";
+  liveStoreMod.clearLiveThreadStores(scope);
+  const origThread = { id: tid, status: { type: "idle" } };
+  const s1 = liveStoreMod.putLiveThreadStore(scope, tid, {
+    thread: origThread,
+    turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
+    hydrated: true,
+    syncState: "live",
+  });
+  assert.notStrictEqual(s1.thread, origThread, "[4B-P1-7] liveStore.thread 必须浅拷贝隔离引用别名");
+  s1.touchedTurns.add("t-deleted");
+  s1.touchedFields.add("$session:claudeOrder");
+  const revBefore = s1.touchRevision;
+  assert.ok(revBefore >= 2);
+  const s2 = liveStoreMod.putLiveThreadStore(scope, tid, {
+    thread: origThread,
+    turns: new Map([["t1", { id: "t1", status: "completed", items: [] }]]),
+    hydrated: true,
+    syncState: "live",
+  });
+  assert.equal(s2.touchedTurns.has("t-deleted"), true, "[4B-P0-2] 兄弟面板同步写 liveStore 不得抹掉已删除轮次的触达标记");
+  assert.equal(s2.touchedFields.has("$session:claudeOrder"), true, "[4B-P0-2] 不得抹掉 $session:claudeOrder 触达标记");
+  assert.equal(s2.touchRevision, revBefore, "touchRevision 必须保持单调不归零");
+
+  // 3) [4B-P0-1 / 4A-P1-2 / 4B-P1-1] syncLiveWatermark 阻止切回校准读被任意 SSE 误判 storeReplaced，且 hydrateFromLiveStore 同步 claudeOrderVersion
+  {
+    const h = createSingleSourceControllerHarness({
+      paneMode: "main",
+      threadId: tid,
+      device: { id: "dev-r4", createdAtMs: 1 },
+      onFetch: async () => makeJsonReply({ ok: true, data: [], nextCursor: null }),
+    });
+    try {
+      const staleStore = liveStoreMod.putLiveThreadStore(scope, tid, {
+        thread: { id: tid, status: { type: "idle" } },
+        turns: new Map([["old-t1", { id: "old-t1", status: "completed", items: [] }]]),
+        claudeOrder: ["old-t1", "new-t2"],
+        hydrated: true,
+        syncState: "stale",
+      }, { resetTouches: true, touchTurns: ["old-t1"], touchFields: ["$session:claudeOrder"] });
+      assert.equal(h.controller.hydrateFromLiveStore(), true);
+      assert.equal(h.state.claudeOrderVersion, h.state.messageVersion, "[4B-P1-1] hydrateFromLiveStore 必须同步推进 claudeOrderVersion");
+      const verAfterHydrate = h.state.messageVersion;
+      // 模拟紧随其后收到无关事件（未触达 old-t1）：因 syncedLiveStoreRef 已同步，old-t1 版本不得被重刷超过 verAfterHydrate
+      staleStore.touchedTurns.add("other-t2");
+      h.controller.pullStateFromLiveStore({ fromLiveEvent: true });
+      assert.equal(h.state.turnVersions.get("old-t1"), verAfterHydrate, "[4B-P0-1] 未变动旧轮次不得因 storeReplaced 误刷高版本");
+      assert.equal(h.state.turnVersions.get("other-t2"), verAfterHydrate + 1, "仅本次新增触达的 other-t2 推进版本");
+
+      // [4B-P0-3] 未 hydrate 的空 liveStore 不得把已初始化面板的 turns/transcriptEvents 清成白屏
+      liveStoreMod.removeLiveThreadStore(scope, tid);
+      liveStoreMod.putLiveThreadStore(scope, tid, {
+        thread: { id: tid, status: { type: "idle" } },
+        turns: new Map(),
+        hydrated: false,
+        syncState: "stale",
+      });
+      h.state.transcriptEvents.set("old-t1:cmp", { turnId: "old-t1", item: { id: "cmp", type: "contextCompaction" } });
+      h.controller.pullStateFromLiveStore({ fromLiveEvent: true });
+      assert.equal(h.state.turns.has("old-t1"), true, "[4B-P0-3] 未 hydrate 空 liveStore 不得抹空已初始化面板 turns");
+      assert.equal(h.state.transcriptEvents.has("old-t1:cmp"), true, "[4B-P0-3] 不得清空既有 transcriptEvents");
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 4) [M4 单源面板动作与唯一排队过期判断] 无模块状态副本，所有写入经面板动作同步 liveStore，跨 epoch 与退役 epoch 语义完整保留
+  {
+    const qScope = JSON.stringify(["dev-r4", 1]);
+    liveStoreMod.clearLiveThreadStores(qScope);
+    const fakeMain = {
+      id: "r4-version-sync",
+      primaryMain: true,
+      disposed: false,
+      get threadId() { return this.state.threadId; },
+      state: {
+        threadId: "t-ver",
+        thread: { id: "t-ver", fastMode: false, queuedMessages: [], requests: [] },
+        turns: new Map(),
+        goalVersion: 10,
+        notifiedGoal: null,
+        questionVersion: 20,
+        notifiedQuestions: null,
+        queueVersion: 30,
+        notifiedQueue: null,
+        notifiedQueueEdits: null,
+        notifiedQueueRevision: null,
+        queueSnapshotVersion: null,
+        retiredQueueEpochs: new Set(),
+        fastModeVersion: 40,
+        notifiedFastMode: false,
+        tokenUsageVersion: 50,
+        notifiedTokenUsage: { total: 99 },
+      },
+      applyFastMode(enabled, { threadId = null, bumpVersion = true } = {}) {
+        const targetId = threadId || this.state.threadId;
+        if (bumpVersion && targetId === this.state.threadId) {
+          this.state.fastModeVersion += 1;
+          if (typeof enabled === "boolean") this.state.notifiedFastMode = enabled;
+        }
+        if (typeof enabled === "boolean" && this.state.thread?.id === targetId) {
+          this.state.thread = { ...this.state.thread, fastMode: enabled };
+          return true;
+        }
+        return false;
+      }
+    };
+    registerMainConversationPane(fakeMain);
+    const prevSess = stateMod.session;
+    stateMod.setSession({ device: { id: "dev-r4", createdAtMs: 1 } });
+    try {
+      // 确认旧模块镜像 setter 与模块级状态副本已彻底删除
+      assert.equal(typeof goalState.setGoalVersion, "undefined", "goal/state.js 不得再导出 setGoalVersion");
+      assert.equal(typeof goalState.setNotifiedGoal, "undefined", "goal/state.js 不得再导出 setNotifiedGoal");
+      assert.equal(typeof approvalState.setQuestionVersion, "undefined", "approval-state.js 不得再导出 setQuestionVersion");
+      assert.equal(typeof approvalState.setNotifiedQuestions, "undefined", "approval-state.js 不得再导出 setNotifiedQuestions");
+      assert.equal(typeof queueState.setQueueVersion, "undefined", "queue/state.js 不得再导出 setQueueVersion");
+      assert.equal(typeof queueState.setNotifiedQueue, "undefined", "queue/state.js 不得再导出 setNotifiedQueue");
+      assert.equal(typeof queueState.setNotifiedQueueEdits, "undefined", "queue/state.js 不得再导出 setNotifiedQueueEdits");
+      assert.equal(typeof queueState.queueSnapshotVersion, "undefined", "queue/state.js 不得再导出模块级 queueSnapshotVersion");
+      assert.equal(typeof queueState.retiredQueueEpochs, "undefined", "queue/state.js 不得再导出模块级 retiredQueueEpochs");
+      assert.equal(typeof optionsState.setFastModeVersion, "undefined", "options-state.js 不得再导出 setFastModeVersion");
+
+      // SSE bumpVersion: false 不双重递增 fastModeVersion；本地保存（默认 bumpVersion: true）递增一次且与 reconcile 同一坐标系
+      modelCatalog.rememberRemoteFastPreference("t-ver", true, { bumpVersion: false });
+      assert.equal(fakeMain.state.fastModeVersion, 40, "[4B-P1-3] SSE bumpVersion:false 不得递增 fastModeVersion");
+      assert.equal(fakeMain.state.thread.fastMode, true, "面板动作必须更新 thread.fastMode");
+      modelCatalog.rememberRemoteFastPreference("t-ver", true);
+      assert.equal(fakeMain.state.fastModeVersion, 41, "本地保存必须精确递增一次 fastModeVersion");
+      assert.equal(modelCatalog.reconcileRemoteFastPreference({ id: "t-ver", fastMode: false }, 41).fastMode, false,
+        "[4C-P1-4] 同版本号快照直接采信服务端");
+      assert.equal(modelCatalog.reconcileRemoteFastPreference({ id: "t-ver", fastMode: false }, 40).fastMode, true,
+        "[4C-P1-4] 过期版本号快照保留最新已确认 Fast");
+      assert.equal(readMainSessionState().tokenUsageVersion, 50);
+
+      // 唯一纯函数 evaluateQueueSnapshot 全语义验证（同 epoch 旧/重复、非权威跨 epoch、权威跨 epoch 退役、已作废 epoch、无版本拒收）
+      const retired = new Set();
+      const first = sessionModel.evaluateQueueSnapshot({
+        currentVersion: null, retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-1", queueRevision: 5 }, authoritative: false
+      });
+      assert.deepEqual(first, { decision: "apply", nextVersion: { queueEpoch: "ep-1", queueRevision: 5 }, retireEpoch: null });
+
+      const sameOld = sessionModel.evaluateQueueSnapshot({
+        currentVersion: first.nextVersion, retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-1", queueRevision: 5 }, authoritative: false
+      });
+      assert.equal(sameOld.decision, "ignore", "同 epoch 重复或更旧 revision 必须静默忽略");
+
+      const unversionedAfterVersioned = sessionModel.evaluateQueueSnapshot({
+        currentVersion: first.nextVersion, retiredEpochs: retired,
+        snapshot: { queuedMessages: [] }, authoritative: false
+      });
+      assert.equal(unversionedAfterVersioned.decision, "needsReload", "已有版本后收到无版本快照必须拒收并要求权威重读");
+
+      const crossNonAuth = sessionModel.evaluateQueueSnapshot({
+        currentVersion: first.nextVersion, retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-2", queueRevision: 1 }, authoritative: false
+      });
+      assert.equal(crossNonAuth.decision, "needsReload", "非权威跨 epoch 快照必须拒收并要求权威重读");
+
+      const crossAuthStale = sessionModel.evaluateQueueSnapshot({
+        currentVersion: first.nextVersion, retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-2", queueRevision: 1 }, authoritative: true,
+        readVersion: 1, currentQueueVersion: 2
+      });
+      assert.equal(crossAuthStale.decision, "needsReload", "权威重读期间队列版本已变化时跨 epoch 必须要求再次重读");
+
+      const crossAuth = sessionModel.evaluateQueueSnapshot({
+        currentVersion: first.nextVersion, retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-2", queueRevision: 1 }, authoritative: true,
+        readVersion: 2, currentQueueVersion: 2
+      });
+      assert.deepEqual(crossAuth, { decision: "apply", nextVersion: { queueEpoch: "ep-2", queueRevision: 1 }, retireEpoch: "ep-1" });
+      retired.add(crossAuth.retireEpoch);
+
+      const retiredLate = sessionModel.evaluateQueueSnapshot({
+        currentVersion: crossAuth.nextVersion, retiredEpochs: retired,
+        snapshot: { queueEpoch: "ep-1", queueRevision: 99 }, authoritative: false
+      });
+      assert.equal(retiredLate.decision, "ignore", "已作废 epoch 的迟到快照必须静默忽略");
+
+      // live-ingest 乱序 queueRevision、非权威跨 epoch 与已作废 epoch 拦截（走同一纯函数 evaluateQueueSnapshot）
+      liveStoreMod.putLiveThreadStore(qScope, "t-ver", {
+        thread: { id: "t-ver", queueEpoch: "ep-1", queueRevision: 5, queuedMessages: [{ id: "new" }], requests: [] },
+        turns: new Map(),
+        hydrated: true,
+      }, { resetTouches: true });
+      const ignoredQueue = liveIngest.ingestBackgroundThreadEvent(qScope, { method: "thread/queue/changed" }, {
+        threadId: "t-ver", queueEpoch: "ep-1", queueRevision: 3, queuedMessages: [{ id: "stale" }]
+      }, { allowSelected: true });
+      assert.equal(ignoredQueue, false, "[4B-P1-2] 乱序旧 queueRevision 不得覆写 liveStore");
+      assert.equal(liveStoreMod.getLiveThreadStore(qScope, "t-ver").thread.queuedMessages[0].id, "new");
+
+      const crossEpochIngest = liveIngest.ingestBackgroundThreadEvent(qScope, { method: "thread/queue/changed" }, {
+        threadId: "t-ver", queueEpoch: "ep-other", queueRevision: 9, queuedMessages: [{ id: "wrong-epoch" }]
+      }, { allowSelected: true });
+      assert.equal(crossEpochIngest, false, "[M4] live-ingest 遇到非权威跨 epoch 快照必须拒收并标 stale，不得覆盖排队区");
+      assert.equal(liveStoreMod.getLiveThreadStore(qScope, "t-ver").thread.queuedMessages[0].id, "new");
+      assert.equal(liveStoreMod.getLiveThreadStore(qScope, "t-ver").syncState, "stale");
+
+      approvalState.blockingRequestState("t-ver").retiredEpochs.add("retired-ep");
+      const ignoredReq = liveIngest.ingestBackgroundThreadEvent(qScope, { method: "remote/requestsChanged" }, {
+        threadId: "t-ver", requestsEpoch: "retired-ep", requestsRevision: 9, requests: [{ id: "ghost-req" }]
+      }, { allowSelected: true });
+      assert.equal(ignoredReq, false, "[4B-P1-8] 已退役 requestsEpoch 不得写入 liveStore");
+      assert.equal(liveStoreMod.getLiveThreadStore(qScope, "t-ver").thread.requests.length, 0);
+
+      // 真实 api.js 自动附加 readThreadId / readThreadScope 错误归属字段
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = async () => makeJsonReply({ ok: false, message: "会话已关闭或不存在" }, 404);
+      try {
+        const apiErr = await apiMod.api("/api/read/thread", { threadId: "t-ver" }).catch(e => e);
+        assert.equal(apiErr.code, 404);
+        assert.equal(apiErr.readThreadId, "t-ver", "[4C-P2-2] api.js 必须附加 readThreadId");
+        assert.equal(apiErr.readThreadScope, JSON.stringify(["dev-r4", 1]), "[4C-P2-2] api.js 必须附加 readThreadScope");
+      } finally {
+        globalThis.fetch = origFetch;
+        approvalState.blockingRequestStates.clear();
+      }
+    } finally {
+      stateMod.setSession(prevSess);
+      unregisterMainConversationPane(fakeMain);
+      if (prevMain) registerMainConversationPane(prevMain);
+    }
+  }
+});
+
+test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列过滤、reconcileThreadReadSnapshot 保护、定时补读与无父关系隔离", async () => {
+  const sessionModel = await import("../assets/harness/features/conversation/session-model.js");
+  const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
+  const liveIngest = await import("../assets/harness/features/conversation/live-ingest.js");
+  const capMod = await import("../assets/harness/features/session/capabilities.js");
+  const stateMod = await import("../assets/harness/core/state.js");
+
+  const scope = JSON.stringify(["dev-m4-rev", 1]);
+  liveStoreMod.clearLiveThreadStores(scope);
+  const prevSess = stateMod.session;
+  stateMod.setSession({ device: { id: "dev-m4-rev", createdAtMs: 1 }, capabilities: { serviceSideThreads: true } });
+
+  try {
+    // 1) [4A P1-4] putLiveThreadStore 不得用空壳/滞后面板抹掉已有 queueSnapshotVersion 与 retiredQueueEpochs 并集
+    liveStoreMod.putLiveThreadStore(scope, "t-mono", {
+      thread: {
+        id: "t-mono",
+        queueEpoch: "ep-2",
+        queueRevision: 3,
+        queuedMessages: [{ id: "q-v3" }],
+        permissionMode: "full-access",
+        permissionRevision: 5,
+        scheduledMessageRevision: 4,
+        scheduledMessageSummary: { count: 2 },
+        sessionMetrics: { totalTokens: 777 }
+      },
+      turns: new Map(),
+      queueSnapshotVersion: { queueEpoch: "ep-2", queueRevision: 3 },
+      retiredQueueEpochs: new Set(["ep-1"]),
+      hydrated: true
+    });
+    // 模拟另一个同线程刚打开的空壳面板（queueSnapshotVersion=null、retiredQueueEpochs=空、低 revision）回写
+    liveStoreMod.putLiveThreadStore(scope, "t-mono", {
+      thread: {
+        id: "t-mono",
+        title: "更新标题",
+        permissionMode: "auto",
+        permissionRevision: 1,
+        scheduledMessageRevision: 1,
+        scheduledMessageSummary: null
+      },
+      turns: new Map(),
+      queueSnapshotVersion: null,
+      retiredQueueEpochs: new Set(),
+      hydrated: true
+    });
+    const monoStore = liveStoreMod.getLiveThreadStore(scope, "t-mono");
+    assert.deepEqual(monoStore.queueSnapshotVersion, { queueEpoch: "ep-2", queueRevision: 3 }, "[4A-P1-4] 空壳回写不得清空 liveStore.queueSnapshotVersion");
+    assert.equal(monoStore.retiredQueueEpochs.has("ep-1"), true, "[4A-P1-4] 空壳回写不得清空 liveStore.retiredQueueEpochs");
+    assert.deepEqual(monoStore.thread.queuedMessages.map(m => m.id), ["q-v3"], "[4A-P1-4] 空壳回写不得抹掉已有队列");
+    assert.equal(monoStore.thread.permissionMode, "full-access", "[4B-P0-3] 旧 permissionRevision 不得覆盖 liveStore");
+    assert.equal(monoStore.thread.scheduledMessageRevision, 4, "[4B-P0-3] 旧 scheduledMessageRevision 不得覆盖 liveStore");
+    assert.deepEqual(monoStore.thread.sessionMetrics, { totalTokens: 777 }, "[4B-P0-3] 缺省 sessionMetrics 不得被清空");
+
+    // 2) [4A P1-2] claude/history/updated 携带旧 revision / 已作废 epoch / 非权威跨 epoch 队列时不得倒退 liveStore 队列
+    const cid = "claude-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    liveStoreMod.putLiveThreadStore(scope, cid, {
+      thread: { id: cid, queueEpoch: "ep-c2", queueRevision: 6, queuedMessages: [{ id: "q-c6" }] },
+      turns: new Map(),
+      queueSnapshotVersion: { queueEpoch: "ep-c2", queueRevision: 6 },
+      retiredQueueEpochs: new Set(["ep-c1"]),
+      hydrated: true
+    });
+    liveIngest.ingestBackgroundThreadEvent(scope, { method: "claude/history/updated" }, {
+      threadId: cid,
+      thread: { id: cid, title: "新名称", queueEpoch: "ep-c2", queueRevision: 5, queuedMessages: [{ id: "q-c5-stale" }] },
+      turns: []
+    }, { allowSelected: true });
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, cid).thread.title, "新名称", "非队列字段仍正常更新");
+    assert.deepEqual(liveStoreMod.getLiveThreadStore(scope, cid).thread.queuedMessages.map(m => m.id), ["q-c6"], "[4A-P1-2] claude/history/updated 低 revision 不得倒退队列");
+    liveIngest.ingestBackgroundThreadEvent(scope, { method: "claude/history/updated" }, {
+      threadId: cid,
+      thread: { id: cid, queueEpoch: "ep-c1", queueRevision: 99, queuedMessages: [{ id: "q-retired" }] },
+      turns: []
+    }, { allowSelected: true });
+    assert.deepEqual(liveStoreMod.getLiveThreadStore(scope, cid).thread.queuedMessages.map(m => m.id), ["q-c6"], "[4A-P1-2] claude/history/updated 已作废 epoch 不得复活");
+    liveIngest.ingestBackgroundThreadEvent(scope, { method: "claude/history/updated" }, {
+      threadId: cid,
+      thread: { id: cid, queueEpoch: "ep-c3", queueRevision: 1, queuedMessages: [{ id: "q-cross" }] },
+      turns: []
+    }, { allowSelected: true });
+    assert.deepEqual(liveStoreMod.getLiveThreadStore(scope, cid).thread.queuedMessages.map(m => m.id), ["q-c6"], "[4A-P1-2] claude/history/updated 非权威跨 epoch 不得直接覆盖队列");
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, cid).syncState, "stale", "[4A-P1-2] claude/history/updated 跨 epoch 应标 stale");
+
+    // 3) [4B P0-3] reconcileThreadReadSnapshot 保护 permissionRevision / scheduledMessageRevision / sessionMetrics / readMarkChanged
+    const reconciled = sessionModel.reconcileThreadReadSnapshot(
+      {
+        id: "t-rec",
+        permissionMode: "auto",
+        permissionRevision: 1,
+        scheduledMessageSummary: null,
+        scheduledMessageRevision: 2,
+        hasUnreadTurn: true
+      },
+      {
+        id: "t-rec",
+        permissionMode: "full-access",
+        permissionRevision: 4,
+        scheduledMessageSummary: { count: 1 },
+        scheduledMessageRevision: 5,
+        sessionMetrics: { totalTokens: 888 },
+        hasUnreadTurn: false
+      },
+      { readMarkChanged: true }
+    );
+    assert.equal(reconciled.permissionMode, "full-access");
+    assert.equal(reconciled.permissionRevision, 4);
+    assert.equal(reconciled.scheduledMessageRevision, 5);
+    assert.deepEqual(reconciled.scheduledMessageSummary, { count: 1 });
+    assert.deepEqual(reconciled.sessionMetrics, { totalTokens: 888 });
+    assert.equal(reconciled.hasUnreadTurn, false);
+
+    // 4) [4C P1-5 漏迁补回 1] 无父关系（parentThreadId=null 且 openedFromThreadId=null）或旧授权 scope 不得被归一化为关联视图，主会话暂时 not loaded 不误判过期
+    assert.equal(capMod.normalizeRelatedView({ scope, threadId: "t-bare", kind: "side", parentThreadId: null }, "t-bare"), null,
+      "[4C-P1-5] 无父关系的关联视图必须被拒");
+    assert.equal(capMod.normalizeRelatedView({ scope: JSON.stringify(["old-dev", 1]), threadId: "t-old", kind: "side", parentThreadId: "t-parent" }, "t-old"), null,
+      "[4C-P1-5] 旧授权 scope 的关联视图必须被拒");
+    assert.equal(sessionModel.isMissingThreadErrorForSession(
+      { code: 503, message: "thread not loaded: t-main", readThreadId: "t-main", readThreadScope: scope },
+      "t-main", "main", { id: "t-main" }, scope
+    ), false, "[4C-P1-5] 主会话暂时 thread not loaded 不得误判缺失");
+
+    // 5) [4C P1-5 漏迁补回 2] 侧边定时补读（allowPoll: true）仅查当前侧边 /api/read/thread，不借父会话关联列表且切授权后自动停表
+    const pollApiCalls = [];
+    const h = createSingleSourceControllerHarness({
+      paneMode: "side",
+      threadId: "side-poll-1",
+      ephemeral: true,
+      allowPoll: true,
+      thread: { id: "side-poll-1", viewKind: "side", parentThreadId: "parent-1", ephemeral: true, sideHistoryVersion: 1 },
+      onFetch: async ({ path: apiPath, body }) => {
+        pollApiCalls.push({ apiPath, payload: body });
+        if (apiPath === "/api/read/thread") {
+          return makeJsonReply({ thread: { id: body.threadId, viewKind: "side", parentThreadId: "parent-1", ephemeral: true, sideHistoryVersion: 1, status: { type: "idle" } } });
+        }
+        if (apiPath === "/api/read/history") {
+          return makeJsonReply({ threadId: body.threadId, data: [], turnIds: [], nextCursor: null, sideHistoryVersion: 1 });
+        }
+        return makeJsonReply({ ok: true });
+      }
+    });
+    try {
+      await h.controller.reloadThread();
+      const beforePollCount = pollApiCalls.length;
+      h.controller.schedulePoll();
+      await new Promise(resolve => setTimeout(resolve, 2150));
+      const polled = pollApiCalls.slice(beforePollCount);
+      assert.equal(polled.some(c => c.apiPath === "/api/read/thread" && c.payload?.threadId === "side-poll-1"), true,
+        "[4C-P1-5] 侧边定时补读必须只读当前侧边 /api/read/thread");
+      assert.equal(polled.some(c => c.apiPath === "/api/read/relatedThreads"), false,
+        "[4C-P1-5] 侧边定时补读不得借用父会话 /api/read/relatedThreads");
+      // 授权失效后定时补读立即停止且不再发请求
+      h.controller.stopPolling();
+      const countAfterStop = pollApiCalls.length;
+      stateMod.setSession(null);
+      h.controller.schedulePoll();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      assert.equal(pollApiCalls.length, countAfterStop, "[4C-P1-5] 授权失效后定时补读不得继续请求");
+    } finally {
+      h.cleanup();
+    }
+  } finally {
+    stateMod.setSession(prevSess);
+    liveStoreMod.clearLiveThreadStores(scope);
+  }
 });

@@ -1,6 +1,6 @@
 // 登录与连接恢复页：访问密钥登录、授权失效处理与初始连接失败的恢复说明；登录状态与登录客户端标识在 connection-state.js。
 
-import { clearComposerAttachments } from "../../attachments.js";
+import { closeActiveMediaPreviews } from "../../attachments.js";
 import { clearRemoteChannels } from "../../channels.js";
 import { isAndroidContainer, postPlatformMessage } from "../../platform.js";
 import { applyButton, createButton } from "../../ui/button.js";
@@ -10,32 +10,30 @@ import { icon, productLogo } from "../../ui/icons.js";
 import { createActionInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
-import { clearMainSessionBinding } from "../../core/main-session-bridge.js";
-import { getMainConversationPane } from "../../core/pane-registry.js";
-import { app, setSession, setSidebar, turns } from "../../core/state.js";
+import { disposeAllConversationPanes, getMainConversationPane } from "../../core/pane-registry.js";
+import { app, setSession, setSidebar } from "../../core/state.js";
 import { api } from "../api.js";
 import { mountSettingsPage } from "../appearance/dialog.js";
 import { disposeMainNavigation, isElvesClient } from "../main-navigation.js";
 import { setApprovalSignature } from "../approval-state.js";
 import { resetNewChatBranch, setCreationProject } from "../composer/creation-state.js";
 import { clearPrivateInputs } from "../composer/draft-restore.js";
-import { attachmentDrafts, drafts, goalDrafts, skillDrafts } from "../composer/drafts.js";
+import {
+  attachmentDrafts, drafts, goalDrafts, scheduledAtDrafts, scheduledMessageDrafts, skillDrafts
+} from "../composer/drafts.js";
 import { closeContextUsageTip } from "../composer/metrics.js";
 import {
   setModelDefaults, setModels, setModelsLoadedAt, setModelsPromise, setSelectedEffort,
   setSelectedModel
 } from "../composer/options-state.js";
+import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
 import {
   setMessageSkillLoadScope, setSelectedSkills, setSkillChoices, setSkillLoadVersion,
   setSkillLoading, setSkillRenderVersion, setSkillScope, skillLoadVersion, skillRenderVersion
 } from "../composer/skill-catalog.js";
-import { setNotifiedTokenUsage } from "../conversation/event-sync.js";
-import { clearAllThreadInlineErrors, setHistoryCursor, setHistoryInitialized } from "../conversation/history-state.js";
+import { clearAllThreadInlineErrors } from "../conversation/history-state.js";
 import { savePending } from "../conversation/pending-store.js";
-import {
-  setSuppressAutomaticNewChat, setThreadReadVersion, threadReadVersion
-} from "../conversation/selection-state.js";
-import { transcriptEvents } from "../conversation/transcript-events.js";
+import { setSuppressAutomaticNewChat } from "../conversation/selection-state.js";
 import { setSelectedGoal, stopGoalLiveTimer } from "../goal/state.js";
 import { setEditingMessage } from "../messages/message-edit.js";
 import { setPendingNotificationOpen } from "../notifications.js";
@@ -76,13 +74,17 @@ export function showLogin() {
   loginPageCleanup?.();
   resetNewChatBranch();
   resetRelatedSessions();
-  sessionTools?.dispose(); setSessionTools(null);
+  sessionTools?.dispose({ sync: false }); setSessionTools(null);
   workspaceOpenIn?.dispose(); setWorkspaceOpenIn(null);
   stopGoalLiveTimer();
   closePopup(); closeContextUsageTip();
+  if (typeof closeActiveMediaPreviews === "function") closeActiveMediaPreviews();
+  $("#goal-edit-dialog")?.close?.("cancel");
+  $("#scheduled-send-dialog")?.close?.("cancel");
   composerScroll?.dispose(); setComposerScroll(null);
-  getMainConversationPane()?.dispose();
-  if (typeof clearComposerAttachments === "function") clearComposerAttachments();
+  // 登出先清理主面板绑定与选择令牌，再统一遍历 pane-registry 销毁主面板与全部侧边/子智能体面板。
+  getMainConversationPane()?.clearBinding?.({ keepVersion: true, resetToken: true });
+  disposeAllConversationPanes({ sync: false });
   taskPlanScroll?.dispose(); setTaskPlanScroll(null);
   messagesWidthAnchor?.dispose(); setMessagesWidthAnchor(null);
   sidebarLayoutCleanup?.(); setSidebarLayoutCleanup(null); setCloseMobileSidebar(() => {});
@@ -92,15 +94,15 @@ export function showLogin() {
   setSidebar(null);
   sidebarReadRefreshSuppressions.clear();
   if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
-  clearMainSessionBinding({ keepVersion: true, resetToken: true });
   projectVisibleThreadCounts.clear(); collapsedSidebarSections.clear();
-  setHistoryCursor(null); setHistoryInitialized(false); setApprovalSignature(null);
-  turns.clear(); transcriptEvents.clear(); drafts.clear(); skillDrafts.clear(); attachmentDrafts.clear(); goalDrafts.clear();
-  setSelectedSkills([]); setSelectedGoal(null); setSelectedModel(setSelectedEffort(""));
+  setApprovalSignature(null);
+  drafts.clear(); skillDrafts.clear(); attachmentDrafts.clear(); goalDrafts.clear();
+  scheduledAtDrafts.clear(); scheduledMessageDrafts.clear();
+  setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); setSelectedModel(setSelectedEffort(""));
   setModels([]); setModelsPromise(null); setModelsLoadedAt(0); setSkillScope(""); setSkillChoices([]); setSkillLoading(null); setSkillLoadVersion(skillLoadVersion + 1);
   setMessageSkillLoadScope(""); setSkillRenderVersion(skillRenderVersion + 1);
   setModelDefaults({ model: "", reasoningEffort: "" });
-  setCreationProject(""); setNotifiedTokenUsage(null); setThreadReadVersion(threadReadVersion + 1);
+  setCreationProject("");
   setSidebarBusy(false);
   setSidebarPreferenceScope(null);
   $("#confirmation-dialog")?.close("cancel");
@@ -392,8 +394,8 @@ function recoverNativeAuthentication() {
   const previousConnection = connecting;
   disconnect();
   if (typeof resetRelatedSessions === "function") resetRelatedSessions();
-  if (typeof getMainConversationPane === "function") getMainConversationPane()?.dispose?.();
-  if (typeof sessionTools !== "undefined") { sessionTools?.dispose(); if (typeof setSessionTools === "function") setSessionTools(null); }
+  if (typeof disposeAllConversationPanes === "function") disposeAllConversationPanes({ sync: false });
+  if (typeof sessionTools !== "undefined") { sessionTools?.dispose({ sync: false }); if (typeof setSessionTools === "function") setSessionTools(null); }
   if (typeof sessionMenu !== "undefined") { sessionMenu?.dispose?.(); if (typeof setSessionMenu === "function") setSessionMenu(null); }
   if (typeof workspaceOpenIn !== "undefined") { workspaceOpenIn?.dispose(); if (typeof setWorkspaceOpenIn === "function") setWorkspaceOpenIn(null); }
   if (typeof stopGoalLiveTimer === "function") stopGoalLiveTimer();
@@ -425,9 +427,11 @@ export function requireAuthentication() {
   disconnect();
   setPendingNotificationOpen(null);
   setAuthenticationRequired(true);
-  void clearPrivateInputs().catch(() => {});
-  clearMainSessionBinding({ keepVersion: true });
+  if (typeof sessionTools !== "undefined") { sessionTools?.dispose?.({ sync: false }); setSessionTools(null); }
+  getMainConversationPane()?.clearBinding?.({ keepVersion: true });
+  if (typeof disposeAllConversationPanes === "function") disposeAllConversationPanes({ sync: false });
   setSession(null); setSidebar(null);
+  void clearPrivateInputs().catch(() => {});
   postPlatformMessage("auth-required");
   showLogin();
 }
@@ -487,8 +491,10 @@ export function showConnectionRecovery(error) {
     disconnect();
     savePending(null);
     setPendingNotificationOpen(null);
-    const cleanup = clearPrivateInputs().catch(() => {});
+    if (typeof sessionTools !== "undefined") { sessionTools?.dispose?.({ sync: false }); setSessionTools(null); }
+    if (typeof disposeAllConversationPanes === "function") disposeAllConversationPanes({ sync: false });
     setSession(null);
+    const cleanup = clearPrivateInputs().catch(() => {});
     retry.disabled = true;
     exit.disabled = true;
     exit.textContent = "正在退出…";

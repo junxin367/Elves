@@ -3,7 +3,8 @@
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { formatDuration, formatExactTokenCount, formatTokenCount } from "../../format.js";
-import { connected, pageLeaving, selectedId, session, thread } from "../../core/state.js";
+import { getMainPaneComposer, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { connected, pageLeaving, session } from "../../core/state.js";
 import { isAntigravity } from "../session/capabilities.js";
 
 const antigravityGoalControlHint = "Antigravity 仅支持 /goal <目标内容> 启动原生目标，不支持查看、编辑、暂停、恢复或清除子命令。如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标。";
@@ -28,9 +29,6 @@ let goalEditorBaseViewport = {
   width: window.innerWidth,
   height: window.visualViewport?.height || window.innerHeight
 };
-export let goalVersion = 0, notifiedGoal = null;
-export function setGoalVersion(value) { return goalVersion = value; }
-export function setNotifiedGoal(value) { return notifiedGoal = value; }
 const goalStatusLabels = {
   active: "运行中",
   paused: "已暂停",
@@ -72,9 +70,9 @@ export function stopGoalLiveTimer() {
   goalLiveTimer = null;
 }
 export function syncGoalLiveTimer() {
-  const root = $("#goal-area"), goal = thread?.goal;
+  const root = getMainPaneRef("goalArea"), goal = readMainSessionState().thread?.goal;
   if (!session || !connected || pageLeaving || document.hidden
-      || !root || root.hidden || thread?.id !== selectedId || root.dataset.goalThread !== selectedId
+      || !root || root.hidden || readMainSessionState().thread?.id !== readMainSessionState().selectedId || root.dataset.goalThread !== readMainSessionState().selectedId
       || ["claude", "antigravity"].includes(goal?.source) || goal?.status !== "active"
       || !Number.isFinite(goal.timeUsedSeconds) || goal.timeUsedSeconds < 0
       || !Number.isFinite(goal.updatedAt) || goal.updatedAt < 0) {
@@ -214,8 +212,11 @@ export function updateGoalLiveView(root, goal) {
   syncGoalLiveTimer();
 }
 
-export let selectedGoal = null;
-export function setSelectedGoal(value) { return selectedGoal = value; }
+export function setSelectedGoal(value) {
+  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  if (st) st.selectedGoal = value;
+  return value;
+}
 export function goalComposerAction(action, payload) {
   return payload?.goalMode === true && ["create", "setGoal"].includes(action);
 }
@@ -238,7 +239,7 @@ export function hydrateGoalComposerRecord(record) {
 }
 export const goalComposerRecoveries = new Map();
 export const goalComposerPlaceholder = "描述你的目标，定义可衡量的成果，以获得最佳效果";
-export function unfinishedGoal(goal = thread?.goal) {
+export function unfinishedGoal(goal = readMainSessionState().thread?.goal) {
   return !!goal && goal.status !== "complete" && goal.status !== "completed";
 }
 export function goalCommandMatches(query) {

@@ -3,10 +3,11 @@
 import { createButton } from "../../ui/button.js";
 import { copyText } from "../../ui/clipboard.js";
 import { confirmAction } from "../../ui/dialog.js";
-import { $, element } from "../../ui/dom.js";
+import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { mutate, updateComposer } from "../../core/actions.js";
-import { busy, connected, selectedId, session, thread } from "../../core/state.js";
+import { canMainPaneTakeFocus, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { busy, connected, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { pending } from "../conversation/pending-state.js";
 import { savePending } from "../conversation/pending-store.js";
@@ -15,7 +16,7 @@ import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "../con
 import { applyQueueRead, reloadQueue } from "./queue.js";
 import { completeQueuedEditAction } from "./queued-edit.js";
 import {
-  editingQueuedMessage, queueVersion, queuedEditActions, queuedEditById, queuedEditCheckVersion, queuedEditChecks,
+  editingQueuedMessage, queuedEditActions, queuedEditById, queuedEditCheckVersion, queuedEditChecks,
   queuedEditFingerprint, queuedEdits, setQueuedEditCheckVersion
 } from "./state.js";
 import { queueCapability, threadReadOnly } from "../session/capabilities.js";
@@ -24,7 +25,7 @@ export async function checkQueuedMessageEdit(threadId, editId) {
   if (!connected || !queueCapability("queueEditRecovery", threadId)) return null;
   const existing = queuedEditChecks.get(editId), deviceId = session.device.id;
   if (existing?.deviceId === deviceId && existing.promise) return existing.promise;
-  const request = { deviceId, loading: true, result: null, error: "", promise: null, queueReadVersion: queueVersion };
+  const request = { deviceId, loading: true, result: null, error: "", promise: null, queueReadVersion: readMainSessionState().queueVersion };
   queuedEditChecks.set(editId, request); setQueuedEditCheckVersion(queuedEditCheckVersion + 1); updateComposer();
   request.promise = (async () => {
     try {
@@ -32,7 +33,7 @@ export async function checkQueuedMessageEdit(threadId, editId) {
       if (session?.device.id !== deviceId || queuedEditChecks.get(editId) !== request) return null;
       if (result.threadId !== threadId || result.editId !== editId) throw new Error("队列编辑状态归属不一致，请重新读取");
       request.result = result;
-      if (selectedId === threadId) applyQueueRead(threadId, result, request.queueReadVersion);
+      if (readMainSessionState().selectedId === threadId) applyQueueRead(threadId, result, request.queueReadVersion);
       const current = receiptForPayload({ threadId });
       if (queuedEditActions.has(current?.action) && current.deviceId === deviceId
           && current.payload.threadId === threadId && current.payload.editId === editId && !result.operationPending) {
@@ -45,7 +46,7 @@ export async function checkQueuedMessageEdit(threadId, editId) {
         if (receiptById(current.id) === current && (beginning || dismissed || terminal)) {
           savePending(null, current);
           completeQueuedEditAction(current.action, current.payload,
-            { ...result.result, ...result, editState: dismissed ? "dismissed" : result.editState }, queueVersion);
+            { ...result.result, ...result, editState: dismissed ? "dismissed" : result.editState }, readMainSessionState().queueVersion);
           receiptNotice(current, beginning && result.editState === "editing" ? "排队消息已取回输入框"
             : dismissed ? "已结束待确认编辑，未保存、删除或重发消息" : "队列编辑完成状态已核对");
         }
@@ -113,29 +114,31 @@ async function resumePendingQueuedMessageEdit(threadId, editId) {
   const current = pending, deviceId = session?.device.id;
   if (!queuedEditActions.has(current?.action) || current.deviceId !== deviceId
       || current.payload.threadId !== threadId || current.payload.editId !== editId
-      || editingQueuedMessage?.editId !== editId || selectedId !== threadId || busy || threadReadOnly(threadId)) return;
+      || editingQueuedMessage?.editId !== editId || readMainSessionState().selectedId !== threadId || busy || threadReadOnly(threadId)) return;
   if (!await confirmAction("继续队列编辑",
     "本机仍保留可恢复的编辑。继续只解除此页的待确认锁定，不会重发上次请求，也不会自动保存或取消；后续保存和取消仍由本机编辑标识防止重复恢复。",
     "继续编辑")) return;
   const result = await checkQueuedMessageEdit(threadId, editId);
-  if (pending !== current || session?.device.id !== deviceId || selectedId !== threadId
+  if (pending !== current || session?.device.id !== deviceId || readMainSessionState().selectedId !== threadId
       || editingQueuedMessage?.editId !== editId || !result?.canResume || !connected || threadReadOnly(threadId) || busy) return;
-  savePending(null); updateComposer(); $("#prompt").focus({ preventScroll: true });
+  savePending(null); updateComposer();
+  const prompt = getMainPaneRef("prompt");
+  if (prompt && canMainPaneTakeFocus(prompt)) prompt.focus({ preventScroll: true });
 }
 async function dismissQueuedMessageEdit(threadId, editId) {
   const deviceId = session?.device.id, check = queuedEditChecks.get(editId);
   if (!check?.result?.canDismiss || !connected || threadReadOnly(threadId) || busy
-      || selectedId !== threadId || thread?.id !== threadId) return;
+      || readMainSessionState().selectedId !== threadId || readMainSessionState().thread?.id !== threadId) return;
   if (pending && (!queuedEditActions.has(pending.action) || pending.payload.editId !== editId
       || pending.payload.threadId !== threadId || pending.deviceId !== deviceId)) return;
   // 精简确认文字，仍要求核对、备份，并明确不改动或重发队列消息。
   if (!await confirmAction("结束待确认编辑",
     "先核对会话和队列、备份修改及附件。仅结束编辑并恢复编辑前草稿，不改动或重发队列消息。",
     "已核对，结束编辑", true)) return;
-  if (session?.device.id !== deviceId || selectedId !== threadId || !connected || threadReadOnly(threadId) || busy) return;
+  if (session?.device.id !== deviceId || readMainSessionState().selectedId !== threadId || !connected || threadReadOnly(threadId) || busy) return;
   if (pending && (!queuedEditActions.has(pending.action) || pending.payload.editId !== editId
       || pending.payload.threadId !== threadId || pending.deviceId !== deviceId)) return;
-  const readVersion = queueVersion;
+  const readVersion = readMainSessionState().queueVersion;
   const previousPending = pending;
   if (pending) savePending(null);
   const owner = captureReceiptOwner({ threadId }), finishActivity = beginReceiptActivity(owner.payload);
@@ -146,7 +149,7 @@ async function dismissQueuedMessageEdit(threadId, editId) {
     const result = await mutate("dismissQueuedEdit", payload, { reliable: true });
     dismissed = true;
     completeQueuedEditAction("dismissQueuedEdit", payload, result, readVersion);
-    if (selectedId === threadId) await reloadQueue();
+    if (readMainSessionState().selectedId === threadId) await reloadQueue();
     receiptNotice(owner, "已结束待确认编辑，未保存、删除或重发消息");
   } catch (error) {
     if (!dismissed && !receiptForPayload({ threadId }) && previousPending && session?.device.id === deviceId) savePending(previousPending);

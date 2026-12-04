@@ -1,6 +1,7 @@
 // 会话删除状态：删除记录的持久化与恢复、删除中判断与侧栏过滤。api.js 据此拒绝对删除中或已删除会话的操作，本模块须保持在最底层，只依赖 core。
 
-import { selectedId, session } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { session } from "../../core/state.js";
 
 export const threadDeletions = new Map(), threadDeletionChecks = new Set();
 export const threadDeletionStorageKey = "codex-elves-thread-deletions";
@@ -24,7 +25,7 @@ export function threadDeletionKey(id, deviceId = session?.device.id) {
 export function threadDeleted(id, deviceId = session?.device.id) {
   return threadDeletions.get(threadDeletionKey(id, deviceId))?.state === "deleted";
 }
-export function threadDeletionLocked(id = selectedId) {
+export function threadDeletionLocked(id = readMainSessionState().selectedId) {
   const record = threadDeletions.get(threadDeletionKey(id));
   return !!record && record.state !== "deleted";
 }

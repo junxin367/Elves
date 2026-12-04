@@ -10,19 +10,16 @@ import {
   closeComposerMenus, mutate, reloadThread, renderMessages, renderSidebar, retryConnectionRecovery,
   selectThread, showWelcome, updateComposer
 } from "../../core/actions.js";
-import { updateMainSessionThread } from "../../core/main-session-bridge.js";
-import { conversationPaneFromNode, getMainConversationPane } from "../../core/pane-registry.js";
 import {
-  connected, creating, pageLeaving, selectedId, selectionToken, selectionVersion, session,
-  sidebar, thread, turns
-} from "../../core/state.js";
+  conversationPaneFromNode, getMainConversationPane, getMainPaneRef, readMainSessionState
+} from "../../core/pane-registry.js";
+import { connected, pageLeaving, session, sidebar } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
 import { currentEffort, currentModelId } from "../composer/model-choice.js";
 import { permissionWrites } from "../composer/options-state.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
-import { setHistoryError, setHistoryInitialized, setTranscriptChecking } from "../conversation/history-state.js";
 import { removeLiveThreadStore } from "../conversation/live-store.js";
 import {
   relatedSelectionVersion, setRelatedReturnTranscript, setRelatedSelectionVersion,
@@ -67,13 +64,13 @@ export function relatedViewForThread(id) {
 }
 export function syncRelatedSessionLayout() {
   syncSideThreadPresence();
-  let view = normalizeRelatedView(relatedSessionView, selectedId);
-  if (!view && thread?.id === selectedId && thread.viewKind === "subagent"
-      && typeof thread.parentThreadId === "string" && validRelatedThreadId(thread.parentThreadId)
-      && thread.parentThreadId !== selectedId) {
+  let view = normalizeRelatedView(relatedSessionView, readMainSessionState().selectedId);
+  if (!view && readMainSessionState().thread?.id === readMainSessionState().selectedId && readMainSessionState().thread.viewKind === "subagent"
+      && typeof readMainSessionState().thread.parentThreadId === "string" && validRelatedThreadId(readMainSessionState().thread.parentThreadId)
+      && readMainSessionState().thread.parentThreadId !== readMainSessionState().selectedId) {
     // 直接打开/重连子代理 URL 时，以后端确认的主会话关系恢复只读布局和返回入口，不依赖旧页面内存。
-    view = rememberRelatedView(selectedId, "subagent", thread.parentThreadId, thread.agentName || thread.title || "",
-      { openedFromThreadId: thread.parentThreadId, ephemeral: thread.ephemeral });
+    view = rememberRelatedView(readMainSessionState().selectedId, "subagent", readMainSessionState().thread.parentThreadId, readMainSessionState().thread.agentName || readMainSessionState().thread.title || "",
+      { openedFromThreadId: readMainSessionState().thread.parentThreadId, ephemeral: readMainSessionState().thread.ephemeral });
     setRelatedSessionView(view);
   }
   const workspace = $(".workspace");
@@ -98,22 +95,22 @@ export function syncRelatedSessionLayout() {
   if (readonlyBadge) readonlyBadge.hidden = true;
   syncRelatedModelDisplay();
   const expired = sideThreadExpired();
-  const composer = $("#composer");
+  const composer = getMainPaneRef("form");
   const externalWriter = threadOwnedElsewhere();
   // 用户要求其他 Codex 持有时隐藏原编辑器，保留节点与草稿；解除占用后沿用原输入内容。
   if (composer) composer.hidden = view?.kind === "subagent" || expired || externalWriter;
-  const ownershipBanner = $("#thread-ownership");
+  const ownershipBanner = getMainPaneRef("ownershipBanner");
   if (ownershipBanner) ownershipBanner.hidden = !externalWriter || expired || view?.kind === "subagent";
-  const expiredBanner = $("#side-thread-expired");
+  const expiredBanner = getMainPaneRef("expiredBanner");
   if (expiredBanner) {
     expiredBanner.hidden = !expired;
     const label = expiredBanner.querySelector?.("strong"), description = expiredBanner.querySelector?.("span");
-    if (label) label.textContent = thread?.sideIdleReleased ? "临时侧边已闲置退订" : "侧边会话已过期";
-    if (description) description.textContent = thread?.sideIdleReleased
+    if (label) label.textContent = readMainSessionState().thread?.sideIdleReleased ? "临时侧边已闲置退订" : "侧边会话已过期";
+    if (description) description.textContent = readMainSessionState().thread?.sideIdleReleased
       ? "已保留当前消息供查看；临时会话无法恢复执行，请新建侧边会话继续。"
       : "该会话已结束，当前仅可查看已保留的消息。";
   }
-  const pendingArea = $("#pending-area");
+  const pendingArea = getMainPaneRef("pendingArea");
   if (pendingArea) pendingArea.hidden = view?.kind === "subagent";
   syncSideThreadUnread();
   sessionMenu?.updateContext();
@@ -201,7 +198,7 @@ export function animateRelatedSessionExit(transition) {
   return transition.promise;
 }
 export function applyRelatedThreadMetadata(value) {
-  if (!value || value.id !== selectedId) return;
+  if (!value || value.id !== readMainSessionState().selectedId) return;
   if (applySidebarThreadOwnership(value)) renderSidebar();
   const previous = normalizeRelatedView(relatedSessionView, value.id);
   const inferred = validRelatedThreadId(value.parentThreadId) && value.parentThreadId !== value.id
@@ -229,7 +226,7 @@ export function applyRelatedThreadMetadata(value) {
   syncThreadHash(value.id);
 }
 export function rememberTransientHistory() {
-  setTransientHistoryView({ scope: privateInputScope(session), threadId: selectedId,
+  setTransientHistoryView({ scope: privateInputScope(session), threadId: readMainSessionState().selectedId,
     state: history.state, url: location.href });
 }
 export function handleTransientHistoryPop(event) {
@@ -242,7 +239,7 @@ export function handleTransientHistoryPop(event) {
   const preview = document.querySelector("#image-preview-dialog[open], #video-preview-dialog[open]");
   // 会话菜单在手机和 PC 均固定展开，不消费浏览器返回；此处仅为媒体预览恢复原历史位置。
   const saved = transientHistoryView;
-  if (!preview || !saved || saved.scope !== privateInputScope(session) || saved.threadId !== selectedId) return;
+  if (!preview || !saved || saved.scope !== privateInputScope(session) || saved.threadId !== readMainSessionState().selectedId) return;
   const from = conversationHistoryPosition(saved.state), to = conversationHistoryPosition(event.state);
   const depth = state => state?.codexElvesTools?.route === "detail" ? 2 : state?.codexElvesTools ? 1 : 0;
   const direction = from !== to ? from > to ? 1 : -1
@@ -257,18 +254,18 @@ export function handleTransientHistoryPop(event) {
 export function scheduleRelatedSessionCheck() {
   clearTimeout(relatedSessionCheckTimer);
   setRelatedSessionCheckTimer(null);
-  const view = normalizeRelatedView(relatedSessionView, selectedId);
+  const view = normalizeRelatedView(relatedSessionView, readMainSessionState().selectedId);
   if (view
       && (view.kind === "subagent" ? subagentsEnabled() : sideThreadsEnabled())
       && connected && !document.hidden) {
-    const id = selectedId, scope = privateInputScope(session), version = selectionVersion;
+    const id = readMainSessionState().selectedId, scope = privateInputScope(session), version = readMainSessionState().selectionVersion;
     // 用户要求 Codex 仅保留服务模式；关联会话统一每 2 秒只读补齐，隐藏或离页时停止，不恢复执行。
     setRelatedSessionCheckTimer(setTimeout(async () => {
       setRelatedSessionCheckTimer(null);
-      if (scope !== privateInputScope(session) || selectedId !== id || version !== selectionVersion
+      if (scope !== privateInputScope(session) || readMainSessionState().selectedId !== id || version !== readMainSessionState().selectionVersion
           || document.hidden || !connected || relatedSessionView?.kind !== view.kind) return;
       try { await reloadThread(); } catch {}
-      if (scope === privateInputScope(session) && selectedId === id && version === selectionVersion)
+      if (scope === privateInputScope(session) && readMainSessionState().selectedId === id && version === readMainSessionState().selectionVersion)
         scheduleRelatedSessionCheck();
     }, 2000));
     return;
@@ -286,7 +283,7 @@ export function isMissingThreadError(error, id) {
   if (error?.readThreadId !== id && !missing.some(match => match[2] === id)) return false;
   const view = normalizeRelatedView(relatedSessionView, id), side = view?.kind === "side";
   // 用户要求持久侧边重启后可恢复；暂未加载或读取失败不能套用临时侧边的不可恢复过期态。
-  if (side && (view.ephemeral === false || thread?.id === id && thread.ephemeral === false))
+  if (side && (view.ephemeral === false || readMainSessionState().thread?.id === id && readMainSessionState().thread.ephemeral === false))
     return code === 410;
   // 原生 -32600 目前经服务层映射为 HTTP 503；仅准确侧边 ID 的缺失原因可作为过期证据。
   if (code === 503) return side && missing.some(match => match[2] === id);
@@ -296,16 +293,16 @@ export function isMissingThreadError(error, id) {
   return side && (missing.some(match => match[2] === id)
     || code === 404 && message.includes("会话已关闭或不存在"));
 }
-export function sideThreadExpired(id = selectedId) {
+export function sideThreadExpired(id = readMainSessionState().selectedId) {
   const view = normalizeRelatedView(relatedSessionView, id)
     || normalizeRelatedView(relatedThreadViews.get(id), id);
-  return view?.kind === "side" && view.ephemeral !== false && !(thread?.id === id && thread.ephemeral === false)
-    && (view.expired === true || thread?.id === id && thread.sideThreadExpired === true);
+  return view?.kind === "side" && view.ephemeral !== false && !(readMainSessionState().thread?.id === id && readMainSessionState().thread.ephemeral === false)
+    && (view.expired === true || readMainSessionState().thread?.id === id && readMainSessionState().thread.sideThreadExpired === true);
 }
 async function retireExpiredSideThread(id) {
   const current = normalizeRelatedView(relatedSessionView, id);
-  if (id !== selectedId || current?.kind !== "side" || current.ephemeral === false
-      || thread?.id === id && thread.ephemeral === false) return false;
+  if (id !== readMainSessionState().selectedId || current?.kind !== "side" || current.ephemeral === false
+      || readMainSessionState().thread?.id === id && readMainSessionState().thread.ephemeral === false) return false;
   const expired = { ...current, expired: true };
   setRelatedSessionView(expired);
   relatedThreadViews.set(id, expired);
@@ -315,36 +312,30 @@ async function retireExpiredSideThread(id) {
     markSidebarThreadReadLocally(id);
     sidebar.unreadSideThreads = (sidebar.unreadSideThreads || []).filter(item => item.id !== id);
   }
-  if (thread?.id === id) {
-    updateMainSessionThread({ ...thread, readOnly: true, sideThreadExpired: true, sideThreadClosed: false });
+  const activeMainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (readMainSessionState().thread?.id === id) {
+    activeMainPane?.setThread?.({ ...readMainSessionState().thread, readOnly: true, sideThreadExpired: true, sideThreadClosed: false });
   } else {
-    updateMainSessionThread({
+    activeMainPane?.setThread?.({
       id, title: current.name || "新建侧边会话", viewKind: "side", readOnly: true,
       sideThreadExpired: true, parentThreadId: current.parentThreadId || current.openedFromThreadId
     });
   }
-  const activeMainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-  if (activeMainPane) {
-    activeMainPane.setHistoryState({
-      initialized: true,
-      checking: false,
-      error: turns.size ? "" : "此侧边会话的历史暂时不可读取，请刷新重试。"
-    });
-  } else {
-    setHistoryInitialized(true);
-    setTranscriptChecking(false);
+  activeMainPane?.setHistoryState?.({
+    initialized: true,
+    checking: false,
     // 读取失败且本页没有保留正文时，不能将“未读到历史”显示成“此会话暂无消息”。
-    setHistoryError(turns.size ? "" : "此侧边会话的历史暂时不可读取，请刷新重试。");
-  }
+    error: activeMainPane.state.turns.size ? "" : "此侧边会话的历史暂时不可读取，请刷新重试。"
+  });
   renderMessages();
   syncRelatedSessionLayout();
   renderSidebar();
   return true;
 }
 export async function clearMissingThreadSelection(id) {
-  if (id !== selectedId || !session) return false;
+  if (id !== readMainSessionState().selectedId || !session) return false;
   const current = normalizeRelatedView(relatedSessionView, id);
-  if (current?.kind === "side" && (current.ephemeral === false || thread?.id === id && thread.ephemeral === false)) {
+  if (current?.kind === "side" && (current.ephemeral === false || readMainSessionState().thread?.id === id && readMainSessionState().thread.ephemeral === false)) {
     if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
     await returnToParentSession();
     notice("此持久侧边已不可读取，已返回主会话", true);
@@ -404,7 +395,7 @@ export async function loadRelatedThreads(parentThreadId, signal) {
 }
 export function adoptRelatedMenu(result, loadedAtMs = Date.now(), { syncSubagents = true } = {}) {
   const parentThreadId = result.threadId;
-  if (selectedId !== parentThreadId || relatedSessionView) return;
+  if (readMainSessionState().selectedId !== parentThreadId || relatedSessionView) return;
   const openSideIds = new Set(result.sideThreads.map(item => item.id));
   const closedIds = [...relatedThreadViews.values()].filter(view => view.kind === "side"
     && (view.parentThreadId || view.openedFromThreadId) === parentThreadId
@@ -429,7 +420,7 @@ export function adoptRelatedMenu(result, loadedAtMs = Date.now(), { syncSubagent
 }
 export async function retireNativeSideThreads(ids, { notify = true, reason = "closed" } = {}) {
   const closed = new Set(ids.filter(validRelatedThreadId));
-  const current = normalizeRelatedView(relatedSessionView, selectedId);
+  const current = normalizeRelatedView(relatedSessionView, readMainSessionState().selectedId);
   for (const id of closed) {
     // 确认关闭与持久侧边的关闭回执一样，必须释放对应标签；不能仅清理目录和正文缓存。
     sessionTools?.closeThread?.(id, "side", null);
@@ -445,21 +436,22 @@ export async function retireNativeSideThreads(ids, { notify = true, reason = "cl
     sidebar.unreadSideThreads = sidebar.unreadSideThreads.filter(item => !closed.has(item.id));
   syncSideThreadUnread();
   if (current?.kind === "side" && closed.has(current.threadId)) {
-    if (thread?.id === current.threadId) updateMainSessionThread({ ...thread, readOnly: true, sideThreadClosed: true });
     const activeMainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-    if (activeMainPane) activeMainPane.setHistoryState({ initialized: false });
-    else setHistoryInitialized(false);
+    if (readMainSessionState().thread?.id === current.threadId) {
+      activeMainPane?.setThread?.({ ...readMainSessionState().thread, readOnly: true, sideThreadClosed: true });
+    }
+    activeMainPane?.setHistoryState?.({ initialized: false });
     updateComposer();
     if (notify) notice(reason === "expired" ? "侧边会话已过期，已返回主会话" : "此侧边会话已在 Codex 关闭");
     await returnToParentSession();
   }
 }
-export async function openRelatedThread(item, kind, parentThreadId = selectedId, {
+export async function openRelatedThread(item, kind, parentThreadId = readMainSessionState().selectedId, {
   owner = relatedNavigationOwner, initialThread = null, replaceHistory = false,
   preparedView = false, onViewReady = null, revealSidePanel = true
 } = {}) {
   if (kind === "subagent" ? !subagentsEnabled() : !sideThreadsEnabled()) return;
-  if (relatedSessionView || !validRelatedThreadId(item?.id) || parentThreadId !== selectedId) return;
+  if (relatedSessionView || !validRelatedThreadId(item?.id) || parentThreadId !== readMainSessionState().selectedId) return;
   // 用户要求 PC 子会话也进入侧边标签；原生只读规则和手机/Android 整页导航保留，不改变主会话选中状态。
   const openedInPanel = kind === "subagent"
     ? sessionTools?.openSubagent?.(item, { reveal: revealSidePanel })
@@ -477,15 +469,15 @@ export async function openRelatedThread(item, kind, parentThreadId = selectedId,
   closePopup(); closeComposerMenus();
   await selectThread(item.id, { closeSidebar: false, relatedView: { ...view, owner, returnToParent: true },
     initialThread, replaceHistory, preparedView, onViewReady, focusSideInput: kind === "side" });
-  if (kind === "side" && selectedId === item.id)
+  if (kind === "side" && readMainSessionState().selectedId === item.id)
     await markVisibleThreadRead(item.id, { opened: true });
 }
 export async function returnToParentSession() {
-  const view = normalizeRelatedView(relatedSessionView, selectedId);
+  const view = normalizeRelatedView(relatedSessionView, readMainSessionState().selectedId);
   if (!view || relatedBackPending) return;
   const parentThreadId = view.openedFromThreadId || view.parentThreadId;
   if (!validRelatedThreadId(parentThreadId)) return;
-  const historyView = normalizeRelatedView(history.state?.[relatedHistoryKey], selectedId);
+  const historyView = normalizeRelatedView(history.state?.[relatedHistoryKey], readMainSessionState().selectedId);
   // 重载后的 owner 已失效，旧历史上一项不一定是父会话；只有本页创建的路由才可直接后退。
   if (historyView?.owner === relatedNavigationOwner && view.owner === relatedNavigationOwner
       && historyView.returnToParent && view.returnToParent) {
@@ -498,8 +490,8 @@ export async function returnToParentSession() {
 }
 export function createDesktopSideThread() {
   if (isAndroidContainer() || !matchMedia("(min-width:761px)").matches
-      || !session || creating || relatedSessionView || !connected || !sideThreadsEnabled()
-      || thread?.id !== selectedId || threadReadOnly() || document.hidden
+      || !session || readMainSessionState().creating || relatedSessionView || !connected || !sideThreadsEnabled()
+      || readMainSessionState().thread?.id !== readMainSessionState().selectedId || threadReadOnly() || document.hidden
       || document.querySelector("dialog[open]") || sessionMenu?.canCreateSideThread?.() === false) return false;
   void runRelatedOperation("createSideThread").catch(error => notice(error.message, true));
   return true;
@@ -639,8 +631,8 @@ async function finishRelatedOperation(record, result, { allowSelection = false }
       { ephemeral: result.thread?.ephemeral });
     filterSideThreadSidebar(sidebar);
     renderSidebar();
-    if (allowSelection && record.autoOpen !== false && !relatedSessionView && selectedId === record.parentThreadId
-        && record.selectionToken === selectionToken) {
+    if (allowSelection && record.autoOpen !== false && !relatedSessionView && readMainSessionState().selectedId === record.parentThreadId
+        && record.selectionToken === readMainSessionState().selectionToken) {
       const prepared = sideCreationView?.record === record;
       if (prepared && history.state?.[sideCreationHistoryKey]?.requestId === record.id) {
         const state = { ...history.state }; delete state[sideCreationHistoryKey];
@@ -700,8 +692,8 @@ async function resolveRelatedOperation(record, { allowSelection = false } = {}) 
 }
 export async function runRelatedOperation(action, item = null) {
   if (!sideThreadsEnabled()) return;
-  const parentThreadId = selectedId, scope = privateInputScope(session);
-  if (!session || relatedSessionView || !validRelatedThreadId(parentThreadId) || thread?.id !== parentThreadId
+  const parentThreadId = readMainSessionState().selectedId, scope = privateInputScope(session);
+  if (!session || relatedSessionView || !validRelatedThreadId(parentThreadId) || readMainSessionState().thread?.id !== parentThreadId
       || threadReadOnly(parentThreadId) || !connected) return;
   if (action === "closeSideThread") {
     const view = normalizeRelatedView(relatedThreadViews.get(item?.id), item?.id);
@@ -710,15 +702,15 @@ export async function runRelatedOperation(action, item = null) {
     if (!await confirmAction("关闭侧边会话", persistent
       ? "关闭标签后保留持久侧边历史，可从会话菜单重新打开；正在执行的任务继续运行。"
       : "关闭后，此临时侧边会话及其内容将无法恢复。确定关闭吗？", "关闭会话", !persistent)
-        || selectedId !== parentThreadId || scope !== privateInputScope(session) || relatedSessionView) return;
+        || readMainSessionState().selectedId !== parentThreadId || scope !== privateInputScope(session) || relatedSessionView) return;
   }
   const record = { id: randomId(), action, scope, parentThreadId,
-    ...(item ? { threadId: item.id } : {}), state: "submitting", selectionToken, time: Date.now(),
+    ...(item ? { threadId: item.id } : {}), state: "submitting", selectionToken: readMainSessionState().selectionToken, time: Date.now(),
     autoOpen: action === "createSideThread" };
   const key = relatedOperationKey(record), existing = relatedThreadOperations.get(key);
   if (existing) {
     if (action === "createSideThread") {
-      existing.autoOpen = true; existing.selectionToken = selectionToken;
+      existing.autoOpen = true; existing.selectionToken = readMainSessionState().selectionToken;
       showSideCreation(existing); updateSideCreationStatus(existing);
     }
     if (existing.state === "submitting") return;
@@ -730,8 +722,8 @@ export async function runRelatedOperation(action, item = null) {
     // 与 App 等待主会话设置保存的行为一致；权限失败或等待期间切换会话/授权时不能继承旧值创建。
     const writing = permissionWrites.get(parentThreadId);
     if (writing?.scope === scope && !await writing.completion) return;
-    if (selectedId !== parentThreadId || thread?.id !== parentThreadId || relatedSessionView
-        || record.selectionToken !== selectionToken || scope !== privateInputScope(session)
+    if (readMainSessionState().selectedId !== parentThreadId || readMainSessionState().thread?.id !== parentThreadId || relatedSessionView
+        || record.selectionToken !== readMainSessionState().selectionToken || scope !== privateInputScope(session)
         || !connected || threadReadOnly(parentThreadId) || relatedThreadOperations.has(key)) return;
     // 创建时冻结当前模型和深度，包括下拉菜单已选但尚未发送的值；不写回主会话或新建会话默认值。
     const model = currentModelId();
@@ -762,7 +754,7 @@ export async function runRelatedOperation(action, item = null) {
 export function renderRelatedOperationStatus(root) {
   if (relatedSessionView) return;
   for (const record of relatedThreadOperations.values()) {
-    if (!ownsRelatedOperation(record) || record.parentThreadId !== selectedId
+    if (!ownsRelatedOperation(record) || record.parentThreadId !== readMainSessionState().selectedId
         || sideCreationView?.record === record || !pendingFeedbackReady(record)) continue;
     const box = element("div", "pending-banner", record.action === "createSideThread"
       ? "正在确认侧边会话创建结果。" : "正在确认侧边会话关闭结果。");

@@ -4,7 +4,8 @@ import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { createSwitch } from "../../ui/switch.js";
 import { loadSidebar, renderSidebar, saveSharedSettings, updateComposer } from "../../core/actions.js";
-import { creating, nativeConnectionVersion, session } from "../../core/state.js";
+import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { nativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { appearance } from "../appearance/theme.js";
 import { assignCreationBackend, creationInstanceId, setCreationInstanceId } from "../composer/creation-state.js";
@@ -26,7 +27,7 @@ function applySessionCatalog(result) {
     && typeof instance.label === "string" && sessionTypes.some(kind => kind.id === instance.backend)));
   applySessionPreferences();
   renderSessionInstances();
-  if ($("#composer")) { renderSidebar(); updateComposer(); }
+  if (getMainPaneRef("form")) { renderSidebar(); updateComposer(); }
 }
 export function applySessionPreferences() {
   migrateSessionInstances(appearance, availableSessionInstances());
@@ -36,7 +37,7 @@ export function applySessionPreferences() {
   }
   if (!sessionInstanceEnabled(creationInstanceId)) {
     const next = newChatBackendOptions()[0];
-    if (next && creating) setCreationBackend(next.value);
+    if (next && readMainSessionState().creating) setCreationBackend(next.value);
     else if (next) { setCreationInstanceId(next.value); assignCreationBackend(next.backend); }
   }
 }

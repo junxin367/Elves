@@ -1,7 +1,8 @@
 // 会话选择状态：读取版本与失败标记、关联会话返回、自动新建抑制，以及地址栏同步与欢迎页节点。
 
 import { element } from "../../ui/dom.js";
-import { selectedId, sidebar } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { sidebar } from "../../core/state.js";
 import { isAntigravity, isClaude, normalizeRelatedView } from "../session/capabilities.js";
 import {
   conversationHistoryKey, conversationHistoryPosition, relatedExitTransition, relatedHistoryKey,
@@ -10,17 +11,14 @@ import {
 
 export let selectionController = null;
 export function setSelectionController(value) { return selectionController = value; }
-export let threadReadFailed = false;
-export function setThreadReadFailed(value) { return threadReadFailed = value; }
 export let suppressAutomaticNewChat = false;
 export function setSuppressAutomaticNewChat(value) { return suppressAutomaticNewChat = value; }
-export let threadReadVersion = 0;
-export function setThreadReadVersion(value) { return threadReadVersion = value; }
 export let relatedReturnTranscript = null;
 export function setRelatedReturnTranscript(value) { return relatedReturnTranscript = value; }
 export let relatedSelectionVersion = 0;
 export function setRelatedSelectionVersion(value) { return relatedSelectionVersion = value; }
 export function selectedThreadProjectId() {
+  const { selectedId } = readMainSessionState();
   if (!selectedId || !sidebar) return "";
   const projects = sidebar.projects || [];
   const summary = [...(sidebar.recent || []), ...(sidebar.pinnedThreads || [])]
@@ -30,7 +28,7 @@ export function selectedThreadProjectId() {
   return projects.some(project => project.id === projectId) ? projectId : "";
 }
 export function syncThreadHash(id, { replace = false } = {}) {
-  if (relatedExitTransition && id === selectedId) return;
+  if (relatedExitTransition && id === readMainSessionState().selectedId) return;
   const hash = new URLSearchParams(location.hash.slice(1));
   const previousId = hash.get("thread");
   hash.set("thread", id);

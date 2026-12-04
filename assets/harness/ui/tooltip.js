@@ -206,19 +206,19 @@ export function installComposerTooltips() {
     if (pending.trigger.contains(event.target) || pending.content && node?.contains(event.target)) close();
   });
   document.addEventListener("click", event => {
-    const trigger = event.target?.closest?.("#session-metrics,.composer-metrics");
+    const trigger = event.target?.closest?.(".composer-metrics");
     if (!trigger || !trigger.closest(scope)) return;
     // 用户要求 Token 统计弹窗仅点击出现、去除 hover 出现逻辑；点击立即展开，再次点击收起，手机端与侧边面板共用同一交互。
     togglePinned(trigger);
   });
   document.addEventListener("pointerdown", event => {
-    if (event.target?.closest?.("#session-metrics,.composer-metrics")) return;
+    if (event.target?.closest?.(".composer-metrics")) return;
     if ((pending?.content || isMetrics(pending?.trigger) || pinnedCompaction()) && node?.contains(event.target)) return;
     if (pending?.trigger.closest(".context-compaction") && pending.trigger.contains(event.target)) return;
     close();
   }, true);
   document.addEventListener("keydown", event => {
-    const trigger = event.target?.closest?.("#session-metrics,.composer-metrics");
+    const trigger = event.target?.closest?.(".composer-metrics");
     if (trigger && ["Enter", " "].includes(event.key) && !event.isComposing) {
       togglePinned(trigger); event.preventDefault(); event.stopPropagation(); return;
     }

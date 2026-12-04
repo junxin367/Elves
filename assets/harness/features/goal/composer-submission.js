@@ -3,11 +3,14 @@
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
-import { $, element } from "../../ui/dom.js";
+import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { loadSidebar, reloadThread, resolvePending, selectThread, updateComposer } from "../../core/actions.js";
-import { getConversationPanesForThread } from "../../core/pane-registry.js";
-import { busy, connected, creating, selectedId, selectionToken, session, thread } from "../../core/state.js";
+import {
+  canMainPaneTakeFocus, getConversationPanesForThread, getMainPaneRef,
+  readMainSessionState
+} from "../../core/pane-registry.js";
+import { busy, connected, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { api } from "../api.js";
 import { clearSubmittedDraft, restoreDraft } from "../composer/draft-restore.js";
@@ -24,7 +27,7 @@ import { savePending } from "../conversation/pending-store.js";
 import { dismissGoalComposerRecovery, goalPayloadForThread, persistGoalComposerRecoveries } from "./composer.js";
 import {
   goalComposerAction, goalComposerReceiptMessage, goalComposerRecoveries, goalReceiptOutcome,
-  goalRecordThreadId, goalSubmissionState, goalVersion, setGoalVersion, unfinishedGoal
+  goalRecordThreadId, goalSubmissionState, unfinishedGoal
 } from "./state.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
@@ -38,7 +41,7 @@ export function updateGoalComposerPending(record) {
     receiptNotice(record, "目标回执已保留在当前页面，但浏览器无法更新会话存储；请保持页面打开并核对。", true);
   }
 }
-export async function applyGoalComposerReceipt(record, receipt, { allowSelection = false, manuallyVerified = false } = {}) {
+export async function applyGoalComposerReceipt(record, receipt, { allowSelection = false, manuallyVerified = false, pane = null } = {}) {
   if (!record || record.deviceId !== session?.device.id || !goalComposerAction(record.action, record.payload)
       || (record.operationScope || record.recoveryScope) && (record.operationScope || record.recoveryScope) !== privateInputScope(session)) return;
   const notice = (message, error = false) => receiptNotice(record, message, error);
@@ -47,14 +50,14 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
       && result.nativeCommand?.name === "goal" && typeof result.nativeCommand.id === "string"
       && validRelatedThreadId(result.threadId) && (!record.payload.threadId || record.payload.threadId === result.threadId)) {
     // Claude 回执仅确认原生命令受理；清空已提交草稿，目标栏等原生记录，正文不提前插入。
-    const owns = record.selectionToken === selectionToken && draftKey() === (record.payload.threadId
+    const owns = record.selectionToken === readMainSessionState().selectionToken && draftKey() === (record.payload.threadId
       || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId));
     clearSubmittedDraft(record.payload, owns);
     if (receiptById(record.id)) savePending(null, record);
     goalComposerRecoveries.delete(result.threadId); persistGoalComposerRecoveries();
-    if (record.action === "create" && allowSelection && owns && creating)
+    if (record.action === "create" && allowSelection && owns && readMainSessionState().creating)
       await selectCreatedThread(result.threadId).catch(error => notice(`命令已受理，会话读取失败：${error.message}`, true));
-    else if (selectedId === result.threadId)
+    else if (readMainSessionState().selectedId === result.threadId)
       await reloadThread().catch(error => notice(`命令已受理，状态读取失败：${error.message}`, true));
     if (typeof getConversationPanesForThread === "function") {
       for (const pane of getConversationPanesForThread(result.threadId)) {
@@ -90,13 +93,13 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
     if (record.deviceId !== session?.device.id) return;
   }
   const sourceKey = record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
-  const ownsSelection = record.selectionToken === selectionToken && draftKey() === sourceKey;
+  const ownsSelection = record.selectionToken === readMainSessionState().selectionToken && draftKey() === sourceKey;
   const unchangedCurrent = !ownsSelection || matchingDraft(snapshotDraft(), record.payload);
   const threadId = state?.threadId || record.payload.threadId || null;
   const consumedCreation = record.action === "create" && threadId && confirmedCreated;
   if (consumedCreation) {
     // 已确认创建会话后，后续恢复始终绑定其 ID，不能回到 create。
-    if (!record.consumed) clearSubmittedDraft(record.payload, ownsSelection && creating);
+    if (!record.consumed) clearSubmittedDraft(record.payload, ownsSelection && readMainSessionState().creating);
     updated.consumed = true;
     if (outcome !== "succeeded") {
       const previous = goalComposerRecoveries.get(threadId);
@@ -114,36 +117,42 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
         return;
       }
     } else {
-      clearSubmittedDraft(goalPayloadForThread(record, threadId), selectedId === threadId && !editingMessage && !editingQueuedMessage);
+      clearSubmittedDraft(goalPayloadForThread(record, threadId), readMainSessionState().selectedId === threadId && !editingMessage && !editingQueuedMessage);
       goalComposerRecoveries.delete(threadId); persistGoalComposerRecoveries();
     }
   } else if (outcome === "succeeded") {
-    clearSubmittedDraft(record.payload, ownsSelection && selectedId === record.payload.threadId);
+    clearSubmittedDraft(record.payload, ownsSelection && readMainSessionState().selectedId === record.payload.threadId);
     goalComposerRecoveries.delete(threadId); persistGoalComposerRecoveries();
   }
-  if (outcome === "succeeded" && thread?.id === threadId && record.goalReadVersion === goalVersion && result.goal) {
-    setGoalVersion(goalVersion + 1); thread.goal = result.goal;
+  const targetPanes = pane
+    ? [pane]
+    : (threadId && typeof getConversationPanesForThread === "function"
+      ? getConversationPanesForThread(threadId, { includeMain: true }) : []);
+  if (outcome === "succeeded" && result.goal) {
+    for (const targetPane of targetPanes) {
+      targetPane.applyGoalUpdate?.(result.goal, {
+        threadId,
+        expectedVersion: targetPane.primaryMain && typeof record.goalReadVersion === "number" ? record.goalReadVersion : null,
+        broadcast: targetPanes.length === 1
+      });
+    }
   }
   if (receiptById(record.id)) {
     if (["succeeded", "failed"].includes(outcome)) savePending(null, record);
     else updateGoalComposerPending(updated);
   }
-  if (consumedCreation && allowSelection && ownsSelection && creating) {
+  if (consumedCreation && allowSelection && ownsSelection && readMainSessionState().creating) {
     if (unchangedCurrent) await selectThread(threadId, { closeSidebar: false });
     else await selectCreatedThread(threadId);
   }
   if (["succeeded", "failed"].includes(outcome))
     void loadSidebar(null, { fresh: true }).catch(error => notice(`目标提交已处理，但会话列表更新失败：${error.message}`, true));
-  if (outcome === "succeeded" && selectedId === threadId)
+  if (outcome === "succeeded" && readMainSessionState().selectedId === threadId)
     void reloadThread().catch(error => notice(`目标已创建，但会话同步失败：${error.message}`, true));
-  if (threadId && typeof getConversationPanesForThread === "function") {
-    for (const pane of getConversationPanesForThread(threadId)) {
-      if (outcome === "succeeded" && pane.state?.thread?.id === threadId && result.goal) {
-        pane.state.thread = { ...pane.state.thread, goal: result.goal };
-      }
-      pane.handleReceiptChanged?.();
-      if (outcome === "succeeded") void pane.reloadThread?.().catch(() => {});
-    }
+  for (const targetPane of targetPanes) {
+    if (targetPane.primaryMain) continue;
+    targetPane.handleReceiptChanged?.();
+    if (outcome === "succeeded") void targetPane.reloadThread?.().catch(() => {});
   }
   // 尚在处理时只读核对，不让每次轮询都弹出“请查回执”。
   if (outcome === "failed") notice(goalComposerReceiptMessage(updated, outcome), true);
@@ -165,7 +174,7 @@ export async function manuallyResolveGoalComposer(record) {
       if (pending?.id !== record.id || record.deviceId !== session?.device.id) return;
       if (read.thread?.id !== id) throw new Error("会话读取结果不匹配，请保留原回执继续核对");
       // 只核对会话存在与当前目标，不把相同正文当成本次提交成功证据。
-      if (selectedId === id) await reloadThread();
+      if (readMainSessionState().selectedId === id) await reloadThread();
       const state = goalSubmissionState(record.goalSubmission, record.action)
         || { action: record.action, phase: record.action === "create" ? "firstTurn" : "goalSet",
           threadId: id, firstTurnAccepted: false, goalSet: "unknown" };
@@ -179,7 +188,7 @@ export async function manuallyResolveGoalComposer(record) {
   notice("已按人工核对解除锁定，目标草稿已保留。已有会话只会重试设置目标。");
 }
 export function renderGoalComposerRecovery(root) {
-  const record = goalComposerRecoveries.get(selectedId) || (creating
+  const record = goalComposerRecoveries.get(readMainSessionState().selectedId) || (readMainSessionState().creating
     ? [...goalComposerRecoveries.values()].reverse().find(value =>
       value.deviceId === session?.device.id && newDraftKey(value.payload.projectId, value.payload.backend, value.payload.instanceId) === draftKey())
     : null);
@@ -195,7 +204,7 @@ export function renderGoalComposerRecovery(root) {
       label: "不再恢复", accessibleLabel: "仅关闭本次本地恢复提示，保留当前草稿和已保存目标",
       variant: "text", size: "sm", onClick: () => dismissGoalComposerRecovery(record),
     }) : null;
-  if (selectedId !== recoveryThreadId) {
+  if (readMainSessionState().selectedId !== recoveryThreadId) {
     const open = createButton({
       label: "打开已创建会话", accessibleLabel: "打开已创建会话中的目标草稿，不会重建或重发首条",
       variant: "text", size: "sm", disabled: !connected,
@@ -235,12 +244,13 @@ export function renderGoalComposerRecovery(root) {
     disabled: busy || !!editingMessage || !!editingQueuedMessage || threadReadOnly() || threadDeletionLocked(),
     onClick: () => {
       if (busy || editingMessage || editingQueuedMessage || threadReadOnly() || threadDeletionLocked()) return;
-      const current = snapshotDraft(), payload = goalPayloadForThread(record, selectedId);
+      const current = snapshotDraft(), payload = goalPayloadForThread(record, readMainSessionState().selectedId);
       if (!matchingDraft(current, payload) && (current.text || current.skills.length || current.attachments.length || current.goalMode)) {
         notice("当前输入已有其他草稿，请先保留该草稿，再恢复本次目标。", true); return;
       }
-      storeDraft(selectedId, record.draft); restoreDraft(selectedId); updateComposer();
-      $("#prompt").focus({ preventScroll: true });
+      storeDraft(readMainSessionState().selectedId, record.draft); restoreDraft(readMainSessionState().selectedId); updateComposer();
+      const prompt = getMainPaneRef("prompt");
+      if (prompt && canMainPaneTakeFocus(prompt)) prompt.focus({ preventScroll: true });
     },
   });
   box.append(restore);

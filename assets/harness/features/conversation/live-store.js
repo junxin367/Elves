@@ -8,7 +8,7 @@ import {
 } from "../appearance/theme.js";
 import { isProtectedLiveThread } from "../../core/pane-registry.js";
 import { completedItem } from "./history-state.js";
-import { getSessionLeaseCount } from "./session-model.js";
+import { evaluateQueueSnapshot, getSessionLeaseCount, isVersionedQueueSnapshot } from "./session-model.js";
 
 const stores = new Map();
 const MAX_PARKED_TURNS = 24;
@@ -75,6 +75,30 @@ function isInlineMetaEventItem(item) {
 
 function isVirtualSentTurn(turn) {
   return !turn || typeof turn.id !== "string" || turn.id.startsWith("remote-confirmed-turn:");
+}
+
+// 隔离复制单轮与 items 数组：确保每个 turn.items 只有一个所有者，面板状态与 liveStore 之间严禁共享可变数组或条目引用。
+export function cloneTurnShallow(turn) {
+  if (!turn || typeof turn !== "object") return turn;
+  return {
+    ...turn,
+    ...(Array.isArray(turn.items)
+      ? { items: turn.items.map(item => (item && typeof item === "object" ? { ...item } : item)) }
+      : {})
+  };
+}
+
+export function cloneTurnsMap(source, filterFn = null) {
+  const result = new Map();
+  const values = source && typeof source.values === "function" && !Array.isArray(source)
+    ? source.values()
+    : (Array.isArray(source) ? source : []);
+  for (const turn of values) {
+    if (!turn || typeof turn.id !== "string") continue;
+    if (filterFn && !filterFn(turn)) continue;
+    result.set(turn.id, cloneTurnShallow(turn));
+  }
+  return result;
 }
 
 function isEphemeralProjectionItem(item) {
@@ -202,10 +226,15 @@ export function getLiveThreadStore(scope, threadId, { touch = false } = {}) {
   return store;
 }
 
-function createTouchTracker(store) {
-  const turnSeq = new Map(), itemSeq = new Map(), fieldSeq = new Map();
-  const wrap = seqMap => {
-    const set = new Set();
+function createTouchTracker(store, previous = null) {
+  const turnSeq = previous?.touchedTurnSeq && typeof previous.touchedTurnSeq.entries === "function"
+    ? new Map(previous.touchedTurnSeq) : new Map();
+  const itemSeq = previous?.touchedItemSeq && typeof previous.touchedItemSeq.entries === "function"
+    ? new Map(previous.touchedItemSeq) : new Map();
+  const fieldSeq = previous?.touchedFieldSeq && typeof previous.touchedFieldSeq.entries === "function"
+    ? new Map(previous.touchedFieldSeq) : new Map();
+  const wrap = (seqMap, initial) => {
+    const set = new Set(initial || []);
     const origAdd = set.add.bind(set);
     const origDelete = set.delete.bind(set);
     const origClear = set.clear.bind(set);
@@ -224,25 +253,31 @@ function createTouchTracker(store) {
     };
     return set;
   };
-  store.touchRevision = 0;
+  store.touchRevision = Number.isFinite(previous?.touchRevision) ? previous.touchRevision : 0;
   store.touchedTurnSeq = turnSeq;
   store.touchedItemSeq = itemSeq;
   store.touchedFieldSeq = fieldSeq;
-  store.touchedTurns = wrap(turnSeq);
-  store.touchedItems = wrap(itemSeq);
-  store.touchedFields = wrap(fieldSeq);
+  store.touchedTurns = wrap(turnSeq, previous?.touchedTurns);
+  store.touchedItems = wrap(itemSeq, previous?.touchedItems);
+  store.touchedFields = wrap(fieldSeq, previous?.touchedFields);
 }
 
-export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadId = null } = {}) {
+export function putLiveThreadStore(scope, threadId, snapshot, {
+  protectedThreadId = null,
+  resetTouches = false,
+  touchTurns = null,
+  touchItems = null,
+  touchFields = null
+} = {}) {
   const key = storeKey(scope, threadId);
   if (!key || !snapshot) return null;
   const existing = stores.get(key) || null;
-  const rawTurns = snapshot.turns instanceof Map
+  const rawTurns = snapshot.turns && typeof snapshot.turns.values === "function" && !Array.isArray(snapshot.turns)
     ? [...snapshot.turns.values()]
     : (Array.isArray(snapshot.turns) ? snapshot.turns : []);
-  // 过滤前端 sentMessageDisplays 生成的虚拟轮次，防止污染真实轮次集合与 knownTurnCount；
-  // 保持零拷贝 turn 引用以维持切换命中性能，由 events.js 与 live-ingest.js 在写入变更时写时复制隔离。
-  let turnsMap = new Map(rawTurns.filter(t => !isVirtualSentTurn(t)).map(t => [t.id, t]));
+  // 过滤前端 sentMessageDisplays 生成的虚拟轮次，并隔离浅拷贝每轮与 items 数组，
+  // 保证 liveStore 与任意会话面板（主/侧/子智能体）之间绝不共享可变 turn.items 引用。
+  let turnsMap = cloneTurnsMap(rawTurns, t => !isVirtualSentTurn(t));
   let historyCursor = snapshot.historyCursor ?? null;
   let view = snapshot.view !== undefined ? snapshot.view : (existing?.view || null);
   let transcriptEventsMap = normalizeTranscriptEventsMap(snapshot.transcriptEvents);
@@ -275,7 +310,7 @@ export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadI
       }
     } else {
       for (const turn of recentWindowTurns) {
-        if (turn?.id) trimmed.set(turn.id, turnsMap.get(turn.id) || turn);
+        if (turn?.id) trimmed.set(turn.id, turnsMap.get(turn.id) || cloneTurnShallow(turn));
       }
     }
     turnsMap = trimmed;
@@ -306,7 +341,68 @@ export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadI
     disposeStoreView(existing);
   }
 
-  const nextThread = snapshot.thread !== undefined ? snapshot.thread : (existing?.thread || null);
+  const rawNextThread = snapshot.thread !== undefined ? snapshot.thread : (existing?.thread || null);
+  const nextThread = rawNextThread && typeof rawNextThread === "object" ? { ...rawNextThread } : null;
+  // 共享 liveStore 的作废 epoch 集只增不减（按线程取并集），避免空壳或滞后面板回写时清空已作废 epoch。
+  const resolvedRetiredQueueEpochs = new Set(existing?.retiredQueueEpochs || []);
+  if (snapshot.retiredQueueEpochs) {
+    for (const epoch of snapshot.retiredQueueEpochs) resolvedRetiredQueueEpochs.add(epoch);
+  }
+  const existingQueueVersion = isVersionedQueueSnapshot(existing?.queueSnapshotVersion)
+    ? { queueEpoch: existing.queueSnapshotVersion.queueEpoch, queueRevision: existing.queueSnapshotVersion.queueRevision }
+    : (isVersionedQueueSnapshot(existing?.thread)
+      ? { queueEpoch: existing.thread.queueEpoch, queueRevision: existing.thread.queueRevision }
+      : null);
+  const incomingQueueCandidate = snapshot.queueSnapshotVersion !== undefined
+    ? (isVersionedQueueSnapshot(snapshot.queueSnapshotVersion) ? snapshot.queueSnapshotVersion : null)
+    : (isVersionedQueueSnapshot(nextThread) ? nextThread : null);
+  let resolvedQueueSnapshotVersion = existingQueueVersion;
+  if (existingQueueVersion) {
+    if (incomingQueueCandidate) {
+      const queueEval = evaluateQueueSnapshot({
+        currentVersion: existingQueueVersion,
+        retiredEpochs: resolvedRetiredQueueEpochs,
+        snapshot: incomingQueueCandidate,
+        authoritative: true
+      });
+      if (queueEval.decision === "apply") {
+        if (queueEval.retireEpoch) resolvedRetiredQueueEpochs.add(queueEval.retireEpoch);
+        resolvedQueueSnapshotVersion = queueEval.nextVersion;
+      } else if (nextThread && existing?.thread?.id === nextThread.id) {
+        if (Array.isArray(existing.thread.queuedMessages)) nextThread.queuedMessages = existing.thread.queuedMessages;
+        if (Array.isArray(existing.thread.queuedEdits)) nextThread.queuedEdits = existing.thread.queuedEdits;
+        nextThread.queueEpoch = existingQueueVersion.queueEpoch;
+        nextThread.queueRevision = existingQueueVersion.queueRevision;
+      }
+    } else if (nextThread && existing?.thread?.id === nextThread.id) {
+      // 滞后或未读到队列版本的空壳面板回写 liveStore 时，不得擦除已有队列版本与队列内容。
+      if (Array.isArray(existing.thread.queuedMessages)) nextThread.queuedMessages = existing.thread.queuedMessages;
+      if (Array.isArray(existing.thread.queuedEdits)) nextThread.queuedEdits = existing.thread.queuedEdits;
+      nextThread.queueEpoch = existingQueueVersion.queueEpoch;
+      nextThread.queueRevision = existingQueueVersion.queueRevision;
+    }
+  } else if (incomingQueueCandidate && !resolvedRetiredQueueEpochs.has(incomingQueueCandidate.queueEpoch)) {
+    resolvedQueueSnapshotVersion = {
+      queueEpoch: incomingQueueCandidate.queueEpoch,
+      queueRevision: incomingQueueCandidate.queueRevision
+    };
+  }
+  if (nextThread && existing?.thread?.id === nextThread.id) {
+    if (Number.isSafeInteger(existing.thread.permissionRevision)
+        && existing.thread.permissionRevision > (Number.isSafeInteger(nextThread.permissionRevision) ? nextThread.permissionRevision : -1)
+        && typeof existing.thread.permissionMode === "string") {
+      nextThread.permissionMode = existing.thread.permissionMode;
+      nextThread.permissionRevision = existing.thread.permissionRevision;
+    }
+    if (Number.isSafeInteger(existing.thread.scheduledMessageRevision)
+        && existing.thread.scheduledMessageRevision > (Number.isSafeInteger(nextThread.scheduledMessageRevision) ? nextThread.scheduledMessageRevision : -1)) {
+      nextThread.scheduledMessageSummary = existing.thread.scheduledMessageSummary;
+      nextThread.scheduledMessageRevision = existing.thread.scheduledMessageRevision;
+    }
+    if (!Object.hasOwn(nextThread, "sessionMetrics") && existing.thread.sessionMetrics) {
+      nextThread.sessionMetrics = existing.thread.sessionMetrics;
+    }
+  }
   const active = typeof snapshot.active === "boolean"
     ? snapshot.active
     : isActiveStatusType(statusTypeOf(nextThread?.status)) || [...turnsMap.values()].some(t => t?.status === "inProgress");
@@ -332,6 +428,8 @@ export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadI
     recentWindowCursor,
     sessionPlan: snapshot.sessionPlan !== undefined ? snapshot.sessionPlan : (existing?.sessionPlan ?? null),
     claudeOrder: Array.isArray(snapshot.claudeOrder) ? [...snapshot.claudeOrder] : (existing?.claudeOrder || null),
+    queueSnapshotVersion: resolvedQueueSnapshotVersion,
+    retiredQueueEpochs: resolvedRetiredQueueEpochs,
     knownTurnCount,
     followMessages,
     scrollTop,
@@ -343,7 +441,12 @@ export function putLiveThreadStore(scope, threadId, snapshot, { protectedThreadI
     view,
     touchedAt: Date.now()
   };
-  createTouchTracker(entry);
+  // 保留既有 entry 的单调 touchRevision 与未消费 touched* 追踪，避免同会话主面板在事件分发内
+  // 触发 rememberTranscript/syncLiveStore 时清零触达标记导致兄弟面板并发历史读复活已删轮次。
+  createTouchTracker(entry, !resetTouches ? existing : null);
+  for (const tid of touchTurns || []) if (typeof tid === "string" && tid) entry.touchedTurns.add(tid);
+  for (const ikey of touchItems || []) if (typeof ikey === "string" && ikey) entry.touchedItems.add(ikey);
+  for (const fkey of touchFields || []) if (typeof fkey === "string" && fkey) entry.touchedFields.add(fkey);
 
   stores.delete(key);
   stores.set(key, entry);

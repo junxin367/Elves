@@ -1,36 +1,24 @@
 // 正文暂存与重置：切换会话前记住已渲染的正文，切换后清空消息区状态。
 
-import { connected, selectedId, session, sidebar, thread, turns } from "../../core/state.js";
+import { getMainConversationPane, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
+import { connected, session, sidebar } from "../../core/state.js";
 import { transcriptCache } from "../../core/stores.js";
-import { selectedEffort, selectedModel } from "../composer/options-state.js";
 import { clearPendingFeedbackTimer } from "../composer/send-state.js";
-import { resetNotifiedPassiveState, setNotifiedStatus } from "./event-sync.js";
+import { resetNotifiedPassiveState } from "./event-sync.js";
 import {
-  currentClaudeHistoryOrder, historyController, historyCursor, historyInitialized, historyLoadFrame,
-  historyRequest, itemVersions,
-  latestHistoryReadFailed, messageFrame, partialItems, recentHistoryPage, renderedItems, renderedTurns, setFollowMessages,
-  setHistoryAutoFailed, setHistoryController, setHistoryError, setHistoryLoadFrame,
-  setHistoryLoadVisibleItems, setHistoryLoading, setHistoryLoadingOlder, setHistoryLoadingTurnId,
-  setHistoryLoadingVersion, setHistoryRequest, setHistoryScrollTop, setLatestHistoryReadFailed,
-  sessionPlan, setMessageFrame, setRecentHistoryPage, setSessionPlan, setThreadRequest, setTranscriptChecking,
-  threadRequest, transcriptChecking,
-  turnFieldVersions, turnVersions
+  currentClaudeHistoryOrder, historyLoadFrame, recentHistoryPage,
+  setHistoryLoadFrame, setMessageFrame, setRecentHistoryPage, messageFrame
 } from "./history-state.js";
 import { currentLiveThreadLimit, getLiveThreadStore, putLiveThreadStore } from "./live-store.js";
 import { clearStreamPacer } from "./stream-pacer.js";
 import {
-  selectionController, setRelatedReturnTranscript, setSelectionController, setThreadReadFailed
+  selectionController, setRelatedReturnTranscript, setSelectionController
 } from "./selection-state.js";
-import { transcriptEvents } from "./transcript-events.js";
-import { renderedActivities, stopActivityTimer } from "../messages/activity-state.js";
-import { messageImageRefreshes } from "../messages/media-state.js";
+import { stopActivityTimer } from "../messages/activity-state.js";
+import { abortMessageImageRefreshes } from "../messages/media-state.js";
 import { registerTranscriptPersistCanceler } from "../messages/message-edit.js";
 import { finishQueueDrag } from "../queue/queue.js";
 import { withSentMessageDisplays } from "../queue/sent-display.js";
-import {
-  queueVersion, retiredQueueEpochs, setNotifiedQueue, setNotifiedQueueEdits,
-  setQueueSnapshotVersion, setQueueVersion
-} from "../queue/state.js";
 import { isActiveThread, normalizeRelatedView, privateInputScope } from "../session/capabilities.js";
 import { refreshTimer, setRefreshTimer } from "../session/connection-state.js";
 import { relatedSessionView } from "../session/related-state.js";
@@ -45,36 +33,23 @@ export function resetMessages() {
   if (typeof refreshTimer !== "undefined" && typeof setRefreshTimer === "function") {
     clearTimeout(refreshTimer); setRefreshTimer(null);
   }
-  for (const request of messageImageRefreshes.values()) request.controller.abort();
-  messageImageRefreshes.clear();
+  if (typeof abortMessageImageRefreshes === "function") abortMessageImageRefreshes({ mainOnly: true });
   clearPendingFeedbackTimer();
   composerScroll?.expand();
   stopActivityTimer();
   finishQueueDrag({ render: false });
-  historyController?.abort(); setHistoryController(null);
-  setHistoryRequest(null);
   selectionController?.abort(); setSelectionController(null);
-  // 删除后回到新建页或切换会话时，一并退役详情重读；只取消显示读取，不触碰写请求与原回执。
-  // 先释放请求引用，旧请求结束时不能清除下一会话的新读取。
-  const previousThreadRequest = threadRequest;
-  setThreadRequest(null);
-  previousThreadRequest?.controller.abort();
-  setHistoryLoading(false); setHistoryLoadingVersion(-1); setHistoryLoadingTurnId(null); setHistoryLoadingOlder(false); setHistoryError("");
-  setThreadReadFailed(false); setLatestHistoryReadFailed(false);
-  cancelAnimationFrame(historyLoadFrame); setHistoryLoadFrame(null); setHistoryAutoFailed(false);
-  setHistoryScrollTop(0); setHistoryLoadVisibleItems(false);
+  cancelAnimationFrame(historyLoadFrame); setHistoryLoadFrame(null);
   cancelAnimationFrame(messageFrame); setMessageFrame(null);
-  if (typeof clearStreamPacer === "function") clearStreamPacer();
-  for (const entry of renderedItems.values()) entry.node.messageActionBinding?.dispose();
-  renderedItems.clear(); renderedTurns.clear(); renderedActivities.clear(); itemVersions.clear(); turnVersions.clear(); turnFieldVersions.clear();
-  partialItems.clear();
-  setSessionPlan(null);
-  setFollowMessages(true);
-  setTranscriptChecking(false);
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (mainPane) {
+    mainPane.resetTranscriptState();
+  } else if (typeof clearStreamPacer === "function") {
+    clearStreamPacer();
+  }
   setRecentHistoryPage(null);
-  setNotifiedStatus(null);
   if (typeof resetNotifiedPassiveState === "function") resetNotifiedPassiveState();
-  setNotifiedQueue(null); setNotifiedQueueEdits(null); setQueueSnapshotVersion(null); retiredQueueEpochs.clear(); setQueueVersion(queueVersion + 1);
+  mainPane?.resetNotifiedSnapshots?.({ bumpQueueVersion: true, clearQueueTracking: true });
 }
 const pendingTranscriptPersists = new Map();
 
@@ -101,6 +76,12 @@ if (typeof registerTranscriptPersistCanceler === "function")
 
 export function rememberTranscript({ retainView = false, retainRelatedParent = false, markFresh = false, finishingHistoryRead = false, deferPersist = false } = {}) {
   rememberThreadDisplay();
+  const mainState = readMainSessionState();
+  const {
+    selectedId, thread, turns, historyCursor, historyInitialized, sessionPlan,
+    transcriptEvents, renderedItems, renderedTurns, renderedActivities,
+    transcriptChecking, partialItems, latestHistoryReadFailed
+  } = mainState;
   if (!session || !selectedId || !historyInitialized || threadDeleted(selectedId)) return;
   const ephemeral = threadEphemeralState(selectedId);
   const summary = [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
@@ -140,9 +121,10 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
   } : null;
   // 子页仅保留一层返回位置，正文超出普通缓存窗口时也保留主会话原节点。
   const scope = privateInputScope(session);
+  const composerState = readMainComposerState();
   if (retainRelatedParent && view) setRelatedReturnTranscript({
     scope, threadId: selectedId, snapshot, view,
-    selectedModel, selectedEffort
+    selectedModel: composerState.selectedModel, selectedEffort: composerState.selectedEffort
   });
   // 将当前已初始化会话写入多会话实时状态池（Per-Thread Live Store）：
   // 1. 只写入真实原生 turns Map（不混入 sentMessageDisplays 虚拟轮次），防止污染 knownTurnCount 或留幽灵空轮；
@@ -164,15 +146,18 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
       knownTurnCount = thread.historyFingerprint.turnCount;
     }
     const existingLive = typeof getLiveThreadStore === "function" ? getLiveThreadStore(scope, selectedId) : null;
-    const historyInFlight = (markFresh || finishingHistoryRead)
-      ? (typeof historyRequest !== "undefined" && historyRequest?.latestPending === true)
-      : (typeof historyRequest !== "undefined" && historyRequest != null);
-    const threadInFlight = !markFresh && typeof threadRequest !== "undefined" && threadRequest != null;
+    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    const readState = mainPane?.getInFlightReadState?.() || null;
+    const historyInFlight = readState
+      ? ((markFresh || finishingHistoryRead) ? readState.historyLatestPending === true : readState.historyInFlight === true)
+      : false;
+    const threadInFlight = !markFresh && readState?.threadInFlight === true;
     const inFlightReload = historyInFlight || threadInFlight;
     const pendingReload = (typeof connected === "boolean" && !connected)
       || (typeof transcriptChecking === "boolean" && transcriptChecking)
       || (typeof partialItems !== "undefined" && partialItems.size > 0)
       || (typeof refreshTimer !== "undefined" && refreshTimer != null)
+      || readState?.reloadTimerPending === true
       || (typeof latestHistoryReadFailed === "boolean" && latestHistoryReadFailed)
       || inFlightReload;
     // 未经最新页历史加载明确认证（markFresh）时，不得把断连/重连/resync 标脏的 stale 状态洗白为 live。
@@ -190,6 +175,8 @@ export function rememberTranscript({ retainView = false, retainRelatedParent = f
       historyCursor,
       sessionPlan: Array.isArray(sessionPlan) ? sessionPlan : null,
       claudeOrder: historyOrder,
+      queueSnapshotVersion: mainPane?.state?.queueSnapshotVersion ? { ...mainPane.state.queueSnapshotVersion } : undefined,
+      retiredQueueEpochs: mainPane?.state?.retiredQueueEpochs ? new Set(mainPane.state.retiredQueueEpochs) : undefined,
       followMessages: snapshot.followMessages,
       scrollTop: snapshot.scrollTop,
       anchor: snapshot.anchor,

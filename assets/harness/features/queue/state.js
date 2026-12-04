@@ -2,7 +2,7 @@
 
 import { performAndroidHapticFeedback } from "../../platform.js";
 import { sha256Hex } from "../../sha256.js";
-import { selectedId, thread, turns } from "../../core/state.js";
+import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { validQueuedImageSources, validSkillSelection } from "../conversation/pending-state.js";
 
 export let editingQueuedMessage = null;
@@ -48,12 +48,19 @@ export async function queuedEditFingerprint(action, payload) {
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
   return sha256Hex(JSON.stringify(canonical(parts)));
 }
-export function syncEditableMessageMetadata() {
+export function syncEditableMessageMetadata(pane = null) {
   // 任意历史编辑能力由逐条原生元数据提供；不能再用“最后一条”的单值覆盖全部消息。
-  if (thread?.capabilities?.messageEditHistory === true) return;
-  if (thread?.id !== selectedId || !Object.hasOwn(thread, "editableMessage")) return;
-  const editable = thread.editableMessage;
-  for (const [turnId, turn] of turns) {
+  const targetPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+  const state = targetPane?.state;
+  const activeId = state ? state.threadId : readMainSessionState().selectedId;
+  const activeThread = state ? state.thread : readMainSessionState().thread;
+  const activeTurns = state ? state.turns : readMainSessionState().turns;
+  if (activeThread?.capabilities?.messageEditHistory === true) return;
+  if (activeThread?.id !== activeId || !Object.hasOwn(activeThread, "editableMessage")) return;
+  if (!activeTurns || Object.isFrozen(activeTurns)) return;
+  const editable = activeThread.editableMessage;
+  let anyChanged = false;
+  for (const [turnId, turn] of activeTurns) {
     let changed = false;
     const items = (turn.items || []).map(item => {
       if (item.type !== "userMessage") return item;
@@ -62,18 +69,14 @@ export function syncEditableMessageMetadata() {
       changed = true;
       return { ...item, messageMetadata: { ...item.messageMetadata, turnId, messageId: item.id, editable: allowed } };
     });
-    if (changed) turns.set(turnId, { ...turn, items });
+    if (changed) {
+      activeTurns.set(turnId, { ...turn, items });
+      anyChanged = true;
+    }
   }
+  if (anyChanged) targetPane?.syncLiveStore?.({ broadcast: false });
 }
 
-export let queueVersion = 0, notifiedQueue = null, notifiedQueueEdits = null, queueRequest = null;
-export function setQueueRequest(value) { return queueRequest = value; }
-export function setQueueVersion(value) { return queueVersion = value; }
-export function setNotifiedQueue(value) { return notifiedQueue = value; }
-export function setNotifiedQueueEdits(value) { return notifiedQueueEdits = value; }
-export let queueSnapshotVersion = null;
-export function setQueueSnapshotVersion(value) { return queueSnapshotVersion = value; }
-export const retiredQueueEpochs = new Set();
 export let queueDrag = null, queueReorder = null;
 export function setQueueDrag(value) { return queueDrag = value; }
 export function setQueueReorder(value) { return queueReorder = value; }

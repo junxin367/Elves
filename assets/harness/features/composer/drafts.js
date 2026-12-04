@@ -1,21 +1,20 @@
 // 输入草稿存储：草稿与失败输入记录的读写、小型输入恢复记录、排队编辑草稿的保存；恢复与清除流程在 draft-restore.js。
 
-import { composerAttachmentSnapshot } from "../../attachments.js";
 import { permissionModeKnown } from "../../permissions.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
-import { getMainPaneRef } from "../../core/pane-registry.js";
-import { creating, selectedId, session } from "../../core/state.js";
+import {
+  getMainPaneAttachments, getMainPaneComposer, getMainPaneRef, readMainComposerState, readMainSessionState
+} from "../../core/pane-registry.js";
+import { session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { creationBackend, creationInstanceId, creationProject } from "./creation-state.js";
-import { draftPermissionChoices, selectedEffort, selectedModel } from "./options-state.js";
+import { draftPermissionChoices } from "./options-state.js";
 import { composerPrompt, sameSkills, syncSelectedSkillsFromPrompt } from "./prompt-editor.js";
-import { selectedSkills } from "./skill-catalog.js";
-import { selectedScheduledAt } from "./scheduled-state.js";
 import { validSkillSelection } from "../conversation/pending-state.js";
-import { goalComposerAction, selectedGoal, setSelectedGoal } from "../goal/state.js";
+import { goalComposerAction, setSelectedGoal } from "../goal/state.js";
 import { editingQueuedMessage, queuedEdits, sanitizeQueuedEdit } from "../queue/state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { threadEphemeralState } from "../session/thread-cache.js";
@@ -38,20 +37,25 @@ export function newDraftKey(projectId, backend = "codex", instanceId = "") {
   return backend === "claude" ? `$new:claude:${projectId || ""}` : `$new:${projectId || ""}`;
 }
 export function snapshotDraft() {
+  const composer = typeof getMainPaneComposer === "function" ? getMainPaneComposer() : null;
+  if (composer && typeof composer.draftSnapshot === "function") return composer.draftSnapshot();
   syncSelectedSkillsFromPrompt();
+  const promptEl = getMainPaneRef("prompt");
+  const att = typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null;
+  const composerState = readMainComposerState();
   return {
-    text: (getMainPaneRef("prompt") || $("#prompt")).value,
-    skills: selectedSkills.map(skill => ({ ...skill })),
-    attachments: composerAttachmentSnapshot(),
-    goalMode: selectedGoal,
-    scheduledAtMs: selectedScheduledAt,
+    text: promptEl?.value || "",
+    skills: composerState.selectedSkills.map(skill => ({ ...skill })),
+    attachments: att?.snapshot?.() || [],
+    goalMode: composerState.selectedGoal,
+    scheduledAtMs: composerState.selectedScheduledAt,
     ...(scheduledMessageDrafts.has(draftKey()) ? { scheduledMessage: {
-      ...scheduledMessageDrafts.get(draftKey()), model: selectedModel, reasoningEffort: selectedEffort
+      ...scheduledMessageDrafts.get(draftKey()), model: composerState.selectedModel, reasoningEffort: composerState.selectedEffort
     } } : {}),
     ...(draftPermissionChoices.has(draftKey()) ? { permissionMode: draftPermissionChoices.get(draftKey()) } : {})
   };
 }
-export function draftKey() { return selectedId || newDraftKey(creationProject, creationBackend, creationInstanceId); }
+export function draftKey() { return readMainSessionState().selectedId || newDraftKey(creationProject, creationBackend, creationInstanceId); }
 export function storedDraft(key) {
   return {
     text: drafts.get(key) || "",
@@ -154,8 +158,8 @@ export function ordinaryInputRecord(record) {
 }
 export function rememberDraft() {
   // 欢迎页/只读初始页没有激活的草稿，空编辑器不能覆盖已恢复的 $new 草稿。
-  if (!selectedId && !creating) return;
-  if (editingQueuedMessage?.threadId === selectedId) { rememberQueuedMessageEdit(); return; }
+  if (!readMainSessionState().selectedId && !readMainSessionState().creating) return;
+  if (editingQueuedMessage?.threadId === readMainSessionState().selectedId) { rememberQueuedMessageEdit(); return; }
   const key = draftKey(), draft = snapshotDraft(), previous = storedDraft(key);
   const changed = draft.text !== previous.text || !sameSkills(draft.skills, previous.skills)
     || draft.skills.some((skill, index) => (skill._offset ?? 0) !== (previous.skills[index]?._offset ?? 0))
@@ -171,9 +175,10 @@ export function rememberDraft() {
     || (draft.permissionMode || null) !== (previous.permissionMode || null);
   // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
   if (!changed) return;
-  if (selectedGoal && previous.goalMode === selectedGoal) {
+  const currentGoal = readMainComposerState().selectedGoal;
+  if (currentGoal && previous.goalMode === currentGoal) {
     // 编辑后即使又改回相同文字，也属于新草稿，不能被旧回执清空。
-    setSelectedGoal(randomId()); draft.goalMode = selectedGoal;
+    draft.goalMode = setSelectedGoal(randomId());
   }
   storeDraft(key, draft);
 }
@@ -217,17 +222,19 @@ export function persistQueuedEdits(required = false) {
     if (required) throw new Error("无法保存队列编辑草稿，操作未提交。请允许此网页使用浏览器会话存储。");
     notice("无法保存队列编辑草稿，请保持页面打开并完成发送。", true);
   }
-  if (typeof persistQueuedEditDraft === "function" && selectedId && queuedEdits.get(selectedId)?.deviceId
-      && queuedEdits.get(selectedId).deviceId === session?.device?.id)
-    void persistQueuedEditDraft(queuedEdits.get(selectedId)).catch(() => {});
+  if (typeof persistQueuedEditDraft === "function" && readMainSessionState().selectedId && queuedEdits.get(readMainSessionState().selectedId)?.deviceId
+      && queuedEdits.get(readMainSessionState().selectedId).deviceId === session?.device?.id)
+    void persistQueuedEditDraft(queuedEdits.get(readMainSessionState().selectedId)).catch(() => {});
 }
 export function rememberQueuedMessageEdit(required = false) {
-  const prompt = getMainPaneRef("prompt") || $("#prompt");
+  const prompt = getMainPaneRef("prompt");
   if (editingQueuedMessage?.state !== "editing" || !prompt) return;
+  const activeSkills = readMainComposerState().selectedSkills;
+  const att = typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null;
   editingQueuedMessage.text = prompt.value;
   // 与普通草稿一样保存 Skill 位置；不能在重开时只恢复序列化文字。
-  editingQueuedMessage.skills = selectedSkills.map(skill => ({ ...skill }));
-  editingQueuedMessage.attachments = composerAttachmentSnapshot();
+  editingQueuedMessage.skills = activeSkills.map(skill => ({ ...skill }));
+  editingQueuedMessage.attachments = att?.snapshot?.() || [];
   persistQueuedEdits(required);
 }
 export function matchingDraft(draft, payload) {

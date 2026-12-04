@@ -4,7 +4,8 @@ import { createButton } from "../ui/button.js";
 import { element } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 import { reloadThread } from "../core/actions.js";
-import { selectedId, session, thread } from "../core/state.js";
+import { readMainSessionState } from "../core/pane-registry.js";
+import { session } from "../core/state.js";
 import { isClaude, privateInputScope } from "./session/capabilities.js";
 
 let expandedClaudeGoalNotice = "";
@@ -30,7 +31,7 @@ export function renderClaudeControlNotices(root) {
   if (!isClaude()) return;
   // 用户确认后台任务放在会话菜单的子智能体上方，输入框不再重复展示后台任务横幅。
   // 压缩运行及终态统一进入正文；等待/待确认只走 renderCompactionBanner，避免输入区双重提示。
-  for (const command of thread?.nativeCommands || []) {
+  for (const command of readMainSessionState().thread?.nativeCommands || []) {
     if (command.name !== "goal" || !["pending", "unknown", "failed"].includes(command.state)) continue;
     const message = command.state === "pending" ? "目标命令已受理，等待执行"
       : command.state === "unknown" ? "目标命令结果待确认，不会自动重发" : "目标命令未完成";
@@ -39,13 +40,13 @@ export function renderClaudeControlNotices(root) {
       banner.append(createButton({ label: "重新读取", accessibleLabel: "读取原生状态", variant: "text", size: "sm", onClick: () => void reloadThread().catch(error => notice(error.message, true)) }));
     root.append(banner);
   }
-  const text = thread?.goalNotice;
+  const text = readMainSessionState().thread?.goalNotice;
   if (typeof text !== "string" || !text) return;
   const label = text.startsWith("Goal paused") ? "目标已暂停"
     : text.startsWith("Goal still active") ? "目标评估暂未完成"
       : text.startsWith("Goal cleared after an unrecoverable error") ? "目标因错误已结束" : "目标状态已更新";
   const details = element("details", "pending-banner");
-  const key = JSON.stringify([privateInputScope(session), selectedId, text]);
+  const key = JSON.stringify([privateInputScope(session), readMainSessionState().selectedId, text]);
   details.open = expandedClaudeGoalNotice === key;
   details.ontoggle = () => {
     if (details.isConnected === false) return;

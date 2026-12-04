@@ -4,7 +4,8 @@ import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { activePopup, closePopup, openPopup, renderPopup } from "../../ui/popup.js";
-import { creating, nativeConnectionVersion, pageLeaving, selectedId, session, sidebar, thread } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { nativeConnectionVersion, pageLeaving, session, sidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { validateRemoteReceipt } from "../../channels.js";
 import { reloadThread } from "../../core/actions.js";
@@ -31,7 +32,7 @@ function workspaceOpenInAvailable() {
 }
 
 function selectedOpenInThread(id) {
-  if (thread?.id === id) return thread;
+  if (readMainSessionState().thread?.id === id) return readMainSessionState().thread;
   // 用户要求切换会话时 Open in 不得先隐藏再显示：selection.js 切会话初期会先置空 thread 再异步请求 /api/read/thread，
   // 此时复用侧栏摘要与线程展示缓存保留当前会话元数据，避免按钮闪隐；无可用元数据或确认只读/子代理时再隐藏。
   const cached = typeof currentThreadDisplay === "function" ? currentThreadDisplay() : null;
@@ -48,10 +49,10 @@ function selectedOpenInThread(id) {
 export function clientOpenInContext() {
   // 顶部入口另要求 Windows 独立客户端；关联阅读页及无会话页面不新增入口。
   // 用户要求会话被其他应用占用并不影响 Open in：占用只让输入区只读，这里不能因此隐藏入口（WSL 项在点击时再按占用状态处理）。
-  if (typeof window.__TAURI__?.core?.invoke !== "function" || pageLeaving || creating || !selectedId
+  if (typeof window.__TAURI__?.core?.invoke !== "function" || pageLeaving || readMainSessionState().creating || !readMainSessionState().selectedId
       || !workspaceOpenInAvailable() || threadReadOnlyApartFromOwnership()
       || relatedSessionView) return null;
-  const active = selectedOpenInThread(selectedId);
+  const active = selectedOpenInThread(readMainSessionState().selectedId);
   if (!active || active.viewKind === "subagent"
       || active.readOnly === true && active.externalWriter !== true) return null;
   const scope = privateInputScope(session);
@@ -60,9 +61,9 @@ export function clientOpenInContext() {
   const wslInstance = typeof active.instanceId === "string" && active.instanceId.includes(":wsl:")
     && typeof active.wslDistribution === "string" && !!active.wslDistribution;
   const cwd = active.cwd || "";
-  return { scope, threadId: selectedId, cwd,
+  return { scope, threadId: readMainSessionState().selectedId, cwd,
     wslInstance,
-    key: JSON.stringify([scope, selectedId, nativeConnectionVersion, cwd,
+    key: JSON.stringify([scope, readMainSessionState().selectedId, nativeConnectionVersion, cwd,
       active.instanceId || "", active.wslDistribution || "", active.wslUser || ""]) };
 }
 
@@ -145,7 +146,7 @@ async function wslOpenDecision(chosen) {
 function recheckOwnershipAfterTerminalOpen(threadId) {
   for (const delay of [2500, 7000])
     setTimeout(() => {
-      if (!pageLeaving && selectedId === threadId) void reloadThread().catch(() => {});
+      if (!pageLeaving && readMainSessionState().selectedId === threadId) void reloadThread().catch(() => {});
     }, delay);
 }
 

@@ -2,7 +2,7 @@
 
 import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
-import { selectedId } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
 import { subagentsEnabled, validRelatedThreadId } from "../session/capabilities.js";
 import { relatedSessionView } from "../session/related-state.js";
 import { openRelatedThread } from "../session/related.js";
@@ -134,7 +134,7 @@ export function createSubagentIcon(name) {
 }
 export function renderSubagentItem(item, previous, running = false, ctx = null) {
   const node = previous || element("article");
-  const currentThreadId = ctx ? ctx.threadId : selectedId;
+  const currentThreadId = ctx ? ctx.threadId : readMainSessionState().selectedId;
   const name = subagentName(item), presentation = subagentPresentation(item, running);
   const ids = subagentThreadIds(item).filter(id => validRelatedThreadId(id) && id !== currentThreadId);
   const disabled = !subagentsEnabled();

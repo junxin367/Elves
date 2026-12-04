@@ -5,6 +5,7 @@ import { getAndroidNotificationSettings, isAndroidContainer, setAndroidNotificat
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { loadModels, refreshSkillCatalog, renderSidebar, updateComposer } from "../../core/actions.js";
+import { getMainPaneRef } from "../../core/pane-registry.js";
 import { connected, session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { api } from "../api.js";
@@ -95,15 +96,15 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
     if (!id || id === activeInstanceId()) {
       if (modelsChanged) {
         invalidateModelSettings();
-        if ($("#composer")) {
+        if (getMainPaneRef("form")) {
           updateComposer();
           void loadModels(true).catch(() => {});
         }
       }
-      if (skillsChanged && $("#composer")) void refreshSkillCatalog().catch(() => {});
+      if (skillsChanged && getMainPaneRef("form")) void refreshSkillCatalog().catch(() => {});
     }
   }
-  if (changed && $("#composer") && oldChoice !== JSON.stringify(state.settings.newChat[activeInstanceId()])) {
+  if (changed && getMainPaneRef("form") && oldChoice !== JSON.stringify(state.settings.newChat[activeInstanceId()])) {
     const choice = state.settings.newChat[activeInstanceId()];
     const model = choice?.model && models.find(model => model.model === choice.model || model.resolvedModel === choice.model);
     if (choice?.model && (!model || choice.reasoningEffort && !(model.supportedReasoningEfforts || [])
@@ -113,7 +114,7 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
   if (changed || nativeChanged || recovered) {
     notifySharedSettings({ ...detail, preferences: changed, instance: nativeChanged, instanceId: changedInstance });
     if ($("#sidebar-content")) renderSidebar();
-    if ($("#composer")) updateComposer();
+    if (getMainPaneRef("form")) updateComposer();
   }
   return true;
 }

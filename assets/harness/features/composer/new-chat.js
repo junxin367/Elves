@@ -1,11 +1,9 @@
 // 新建会话的选择操作：切换项目、后端与实例，并重置输入区选项；选择状态在 creation-state.js，记忆设置与 Codex 默认项在 new-chat-settings.js。
 
-import { $ } from "../../ui/dom.js";
 import { closePopup } from "../../ui/popup.js";
 import { setSelectOptions } from "../../ui/select.js";
 import { closeComposerMenus, renderApprovals, renderMessages, updateComposer } from "../../core/actions.js";
-import { bumpMainSessionBinding } from "../../core/main-session-bridge.js";
-import { creating } from "../../core/state.js";
+import { getMainConversationPane, getMainPaneRef, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
 import {
   assignCreationBackend, creationInstanceId, creationProject, setCodexCreationDefaultsState,
   setCreationInstanceId, setCreationProject, syncNewChatProjectPicker
@@ -14,7 +12,7 @@ import { restoreDraft } from "./draft-restore.js";
 import { attachmentDrafts, draftKey, drafts, goalDrafts, rememberDraft, skillDrafts, snapshotDraft, storeDraft } from "./drafts.js";
 import { refreshNewChatBranch } from "./new-chat-settings.js";
 import {
-  modelChoiceVersion, setModelChoiceVersion, setModelQuery, setRemoteFastState,
+  setModelChoiceVersion, setRemoteFastState,
   setSelectedDraftFast, setSelectedEffort, setSelectedModel
 } from "./options-state.js";
 import {
@@ -32,27 +30,27 @@ import { sessionTools } from "../shell-state.js";
 
 export function changeCreationProject() {
   syncNewChatProjectPicker();
-  const project = $("#project-select").value;
-  if (!creating || project === creationProject) { void refreshNewChatBranch(); return; }
+  const project = getMainPaneRef("projectSelect")?.value || "";
+  if (!readMainSessionState().creating || project === creationProject) { void refreshNewChatBranch(); return; }
   rememberDraft();
-  setCreationProject(project); bumpMainSessionBinding();
+  setCreationProject(project); getMainConversationPane()?.bumpBinding?.();
   void refreshNewChatBranch();
   sessionTools?.updateContext();
   restoreDraft(draftKey()); resetComposerOptions(); updateComposer();
 }
 export function changeCreationBackend() {
-  const select = $("#new-chat-backend");
+  const select = getMainPaneRef("backendSelect");
   if (!select || select.disabled) return;
   setCreationBackend(select.value);
 }
 export function setCreationBackend(instanceId) {
   const instance = availableSessionInstances().find(value => value.id === instanceId
     || value.backend === instanceId && value.legacyDefault);
-  if (!creating || !instance?.ready || !sessionInstanceEnabled(instance.id) || instance.id === creationInstanceId) return;
+  if (!readMainSessionState().creating || !instance?.ready || !sessionInstanceEnabled(instance.id) || instance.id === creationInstanceId) return;
   const draft = snapshotDraft();
   rememberDraft(); closePopup(); closeComposerMenus();
   assignCreationBackend(instance.backend); setCreationInstanceId(instance.id);
-  bumpMainSessionBinding();
+  getMainConversationPane()?.bumpBinding?.();
   // 用户要求切换实例不影响正常发送图片和内容：目标实例已有实际草稿内容时保留目标草稿；
   // 否则只要当前输入有文字或附件，就带入文字与附件（不能把旧的空草稿键当成已有草稿），
   // 同时清理原实例专属的 Skill、目标、权限模式与定时字段；本机 Codex 暂存原图在切到 Claude/Antigravity 后由 updateComposer 自动转为内联图。
@@ -66,7 +64,7 @@ export function setCreationBackend(instanceId) {
   if (!targetHasContent && (carried.text || (carried.attachments || []).length))
     storeDraft(targetKey, { ...carried, skills: [], goalMode: null });
   restoreDraft(targetKey); resetComposerOptions();
-  const select = $("#new-chat-backend");
+  const select = getMainPaneRef("backendSelect");
   if (select) setSelectOptions(select, newChatBackendOptions(), instance.id);
   renderMessages();
   setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
@@ -77,15 +75,14 @@ export function setCreationBackend(instanceId) {
 export function resetComposerOptions() {
   setSelectedModel(setSelectedEffort(""));
   setCodexCreationDefaultsState(null);
-  setModelChoiceVersion(modelChoiceVersion + 1);
+  setModelChoiceVersion((readMainComposerState().modelChoiceVersion || 0) + 1);
   setSelectedDraftFast(false);
   setRemoteFastState(null);
-  setModelQuery("");
   setSkillChoices(isClaude() || isAntigravity() ? [] : [...globalSkillChoices]); setSkillScope(""); setSkillLoading(null); setSkillLoadVersion(skillLoadVersion + 1);
   setMessageSkillLoadScope(""); setSkillRenderVersion(skillRenderVersion + 1);
   setAppliedSkillCatalog(setAppliedGlobalSkills(null));
   closeComposerMenus();
   scheduleCatalogRefresh();
-  if (creating && isAntigravity() && typeof ensureAntigravityCommandCatalog === "function")
+  if (readMainSessionState().creating && isAntigravity() && typeof ensureAntigravityCommandCatalog === "function")
     ensureAntigravityCommandCatalog();
 }

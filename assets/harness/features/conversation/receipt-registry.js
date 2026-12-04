@@ -23,11 +23,14 @@ export function reserveReceipt(payload) {
   admissions.set(key, token);
   return () => { if (admissions.get(key) === token) admissions.delete(key); };
 }
-export function syncReceiptView() {
+export function syncReceiptView({ notifySide = true } = {}) {
   setPending([...records.values()].find(receiptInView) || null);
-  if (typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
+  if (notifySide && typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
 }
-export function syncReceiptSelection() { syncReceiptView(); syncReceiptActivity(); }
+export function syncReceiptSelection() {
+  syncReceiptView({ notifySide: false });
+  syncReceiptActivity({ notifySide: false });
+}
 export function installReceipt(record) {
   records.set(record.id, record);
   syncReceiptView();

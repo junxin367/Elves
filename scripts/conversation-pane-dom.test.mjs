@@ -179,7 +179,8 @@ function buildTestHarnessHtml() {
   </div>
   <script type="module">
     import { registerActions } from "/core/actions.js";
-    import { setConnected, setSelectedId, setSession, setThread, setTurns } from "/core/state.js";
+    import { setConnected, setSession } from "/core/state.js";
+    import { registerMainConversationPane } from "/core/pane-registry.js";
     import { registerAppMenuCloser } from "/ui/popup.js";
     import { closeComposerMenus, installComposerMenuViewportListeners } from "/features/composer/composer-menus.js";
     import { installGlobalInputHandlers } from "/features/global-input.js";
@@ -253,14 +254,63 @@ function buildTestHarnessHtml() {
     setSession(testSession);
     const testScope = privateInputScope(testSession);
     setConnected(true);
-    setSelectedId("main-thread-1");
-    setThread({ id: "main-thread-1", status: { type: "active" }, capabilities: { compact: true } });
-    // 主会话放一个活跃 computer-use 轮次，用于验证右侧按 Esc 是否误触主会话中断
-    setTurns(new Map([["turn-cua", {
-      id: "turn-cua",
-      status: "inProgress",
-      items: [{ id: "item-cua", type: "mcpToolCall", server: "computer-use", status: "inProgress" }],
-    }]]));
+    // 注册只读主面板桩并放入活跃 computer-use 轮次，用于验证右侧按 Esc 是否误触主会话中断
+    const mainStubState = {
+      threadId: "main-thread-1",
+      bindingEpoch: 1,
+      bindingToken: "main-dom-stub-1",
+      creating: false,
+      thread: { id: "main-thread-1", status: { type: "active" }, capabilities: { compact: true } },
+      turns: new Map([["turn-cua", {
+        id: "turn-cua",
+        status: "inProgress",
+        items: [{ id: "item-cua", type: "mcpToolCall", server: "computer-use", status: "inProgress" }],
+      }]]),
+      transcriptEvents: new Map(),
+      renderedItems: new Map(),
+      renderedTurns: new Map(),
+      turnVersions: new Map(),
+      itemVersions: new Map(),
+      turnFieldVersions: new Map(),
+      partialItems: new Set(),
+      sessionPlan: null,
+      claudeOrder: null,
+      claudeOrderVersion: 0,
+      historyCursor: null,
+      historyInitialized: true,
+      historyError: "",
+      transcriptChecking: false,
+      threadMissing: false,
+      threadMissingChecking: false,
+      threadReadFailed: false,
+      threadReadVersion: 1,
+      followMessages: true,
+      historyScrollTop: 0,
+      historyLoading: false,
+      historyLoadingOlder: false,
+      historyLoadingTurnId: null,
+      historyLoadingVersion: -1,
+      historyAutoFailed: false,
+      latestHistoryReadFailed: false,
+      messageVersion: 1,
+      statusVersion: 0,
+      tokenUsageVersion: 0,
+      goalVersion: 0,
+      queueVersion: 0,
+      questionVersion: 0,
+      fastModeVersion: 0,
+      knownTurnCount: 1,
+      sideHistoryVersion: 0
+    };
+    registerMainConversationPane({
+      id: "main-dom-stub",
+      mode: "main",
+      disposed: false,
+      threadId: "main-thread-1",
+      state: mainStubState,
+      isVisible: () => true,
+      isDisposed: () => false
+    });
 
     // 拦截主会话 stopGeneration / returnToParentSession 探测（验证 Esc 穿透）
     const origFetch = window.fetch.bind(window);
@@ -1541,14 +1591,19 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
       assert.equal(occurrencesAfterNative, 1, "[B3/AGENTS.md] 原生消息到达后必须按稳定身份去重接替，正文仅显示 1 次");
       mock.state.onSendAction = null;
 
-      // [B4] 真实 index.html 验证主会话模型菜单经 overlay-coordinator 登记，外部点击与 Esc 单一路径精准收起
+      // [B4/M2] 真实 index.html 验证主会话模型菜单与侧边共享统一 pane-model:<paneId> 登记进 overlay-coordinator，外部点击与 Esc 单一路径精准收起
       await cdp.clickSelector("#model-button");
       const pcModelOpened = await waitFor(`(async () => {
         const oc = await import("/core/overlay-coordinator.js");
+        const reg = await import("/core/pane-registry.js");
+        const mainPane = reg.getMainConversationPane();
         const snap = oc.getOpenOverlaySnapshot();
         const menu = document.getElementById("model-settings");
-        if (!menu || menu.hidden) return null;
-        return { ids: snap.map(item => item.id), hasMainModel: snap.some(item => item.id.startsWith("main-model-menu:")) };
+        if (!menu || menu.hidden || !mainPane) return null;
+        return {
+          ids: snap.map(item => item.id),
+          hasMainModel: snap.some(item => item.id === \`pane-model:\${mainPane.id}\` && item.kind === "model-menu")
+        };
       })()`);
       assert.equal(pcModelOpened.hasMainModel, true, "[B4] 主会话模型菜单打开后必须在 overlay-coordinator 快照中可见");
       await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });

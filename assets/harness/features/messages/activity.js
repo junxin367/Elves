@@ -3,7 +3,7 @@
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { scheduleMessages } from "../../core/actions.js";
-import { thread } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import { scheduleHistoryLoad } from "../conversation/history.js";
 import { dropStreamPacerKey } from "../conversation/stream-pacer.js";
@@ -348,7 +348,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
 }
 export function renderActivity(turn, work, running, collapsible, renderMessage, showSummary = true, historyLoad = null, passiveStartedAtMs = null, ctx = null) {
   const activitiesMap = ctx?.renderedActivities || renderedActivities;
-  const activeThread = ctx ? ctx.thread : thread;
+  const activeThread = ctx ? ctx.thread : readMainSessionState().thread;
   const scheduleRender = ctx?.scheduleMessages || scheduleMessages;
   const scheduleLoad = ctx?.scheduleHistoryLoad || scheduleHistoryLoad;
   const locked = ctx?.compactionLocked ? ctx.compactionLocked() : compactionLocked();

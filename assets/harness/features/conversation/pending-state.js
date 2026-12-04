@@ -2,7 +2,8 @@
 
 import { notice } from "../../ui/notice.js";
 import { updateComposer } from "../../core/actions.js";
-import { selectedId, session, turns } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { session } from "../../core/state.js";
 import { api } from "../api.js";
 import { antigravityThreadId, claudeThreadId } from "../session/capabilities.js";
 import { receiptNotice } from "./receipt-context.js";
@@ -48,8 +49,8 @@ export async function confirmPendingSend(current, result = {}) {
   current.confirmationClientUserMessageId = clientId;
   // 原生接受事件已到达时立即收敛回执；不再被慢速或未返回的 sendState 查询挡住。
   // 仅使用稳定轮次下的真实用户消息，排除发送占位和等待准入，保留未知结果不重发。
-  const accepted = selectedId === threadId
-    ? acceptedSendItem([...turns.values()].filter(turn => (turn.id || turn.turnId)
+  const accepted = readMainSessionState().selectedId === threadId
+    ? acceptedSendItem([...readMainSessionState().turns.values()].filter(turn => (turn.id || turn.turnId)
       && !turn.pendingUserMessageAdmission).flatMap(turn => turn.items || []), clientId) : null;
   if (accepted) return { ok: true, confirmed: true, deliveryState: "accepted",
     threadId, clientUserMessageId: clientId, messageId: accepted.serverUserMessageId || accepted.id };

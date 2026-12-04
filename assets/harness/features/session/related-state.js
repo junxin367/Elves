@@ -2,12 +2,18 @@
 
 import { $ } from "../../ui/dom.js";
 import { updateSessionMenuAria } from "../../background-tasks.js";
-import { creating, selectedId, sidebar } from "../../core/state.js";
+import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
+import { sidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { sessionMenu } from "../shell-state.js";
 
 export let relatedSessionView = null;
-export function setRelatedSessionView(value) { return relatedSessionView = value; }
+export function setRelatedSessionView(value) {
+  relatedSessionView = value;
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (mainPane?.state) mainPane.state.relatedView = value;
+  return relatedSessionView;
+}
 export let relatedBackPending = false;
 export function setRelatedBackPending(value) { return relatedBackPending = value; }
 export let relatedExitTransition = null;
@@ -29,8 +35,8 @@ export const relatedNavigationOwner = randomId();
 export function syncSideThreadUnread() {
   const trigger = $("#open-session-tools");
   if (!trigger) return;
-  const unread = !creating && !relatedSessionView && (sidebar?.unreadSideThreads || [])
-    .some(item => item.parentThreadId === selectedId);
+  const unread = !readMainSessionState().creating && !relatedSessionView && (sidebar?.unreadSideThreads || [])
+    .some(item => item.parentThreadId === readMainSessionState().selectedId);
   trigger.classList.toggle("has-unread-side-thread", unread);
   // 侧边未读和后台任务是两个独立状态；更新左下角时保留右上角任务提示及无障碍说明。
   updateSessionMenuAria(trigger);

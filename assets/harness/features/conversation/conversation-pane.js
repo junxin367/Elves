@@ -9,55 +9,45 @@ import { sessionStatusPresentation } from "../../session-status.js";
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { createStateBlock } from "../../ui/state-block.js";
-import { syncMainSessionGlobals } from "../../core/main-session-bridge.js";
 import { getOpenOverlaySnapshot } from "../../core/overlay-coordinator.js";
 import {
   getPaneDispatchErrors, registerConversationPane, registerMainConversationPane,
   setFocusedConversationPane, unregisterConversationPane, unregisterMainConversationPane
 } from "../../core/pane-registry.js";
-import { connected, pageLeaving, selectionToken, selectionVersion, session } from "../../core/state.js";
+import { connected, pageLeaving, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { effortLabels } from "../composer/prompt-editor.js";
+import { sendSyncSatisfied } from "../composer/send-state.js";
+import { replaceAsyncQuestions, replaceBlockingRequests } from "../approval-state.js";
 import { localFileReferenceActions } from "../local-files.js";
-import {
-  registerActivityMap, renderedActivities as hostRenderedActivities, unregisterActivityMap
-} from "../messages/activity-state.js";
+import { registerActivityMap, unregisterActivityMap } from "../messages/activity-state.js";
 import { renderItem } from "../messages/items.js";
 import { transcriptModelName } from "../messages/item-presentation.js";
-import { markdownRenderVersion } from "../messages/media-state.js";
+import { abortMessageImageRefreshes, markdownRenderVersion } from "../messages/media-state.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
-import { reconcileSentMessageDisplays, withSentMessageDisplays } from "../queue/sent-display.js";
+import {
+  reconcileSentMessageDisplays, sentMessageDisplayFor, withSentMessageDisplays
+} from "../queue/sent-display.js";
 import {
   antigravityThreadId, claudeThreadId, conversationBackend, privateInputScope, threadReadOnly
 } from "../session/capabilities.js";
 import { releasePaneSidePresence, syncPaneSidePresence } from "../session/side-panel.js";
 import { sidebarAttentionState } from "../sidebar/list-state.js";
 import { compactionLocked } from "./compaction.js";
-import {
-  itemVersions as hostItemVersions, partialItems as hostPartialItems,
-  renderedItems as hostRenderedItems, renderedTurns as hostRenderedTurns,
-  restoreClaudeHistoryOrder, setFollowMessages, setHistoryAutoFailed, setHistoryCursor,
-  setHistoryError, setHistoryInitialized, setHistoryLoading, setHistoryLoadingOlder,
-  setHistoryLoadingTurnId, setHistoryLoadingVersion, setHistoryScrollTop,
-  setLatestHistoryReadFailed, setMessageVersion, setSessionPlan, setTranscriptChecking,
-  turnFieldVersions as hostTurnFieldVersions, turnVersions as hostTurnVersions,
-  visibleMessageAnchor
-} from "./history-state.js";
+import { visibleMessageAnchor } from "./history-state.js";
 import { flushStreamingTickFor, renderMessages, scheduleStreamItemUpdateFor } from "./history-view.js";
-import { getLiveThreadStore, pruneLiveThreadStores, removeLiveThreadStore } from "./live-store.js";
-import { syncReceiptNotices } from "./receipt-context.js";
-import { setThreadReadFailed, setThreadReadVersion } from "./selection-state.js";
+import { cloneTurnsMap, getLiveThreadStore, pruneLiveThreadStores, removeLiveThreadStore } from "./live-store.js";
+import { beginReceiptActivity, syncReceiptNotices } from "./receipt-context.js";
 import {
   acquireSessionLease, createSessionLifecycleState, getSessionLeaseCount, getSessionLeaseOwners,
   getSessionSubscriberErrors, isSessionMissing, isSessionMissingChecking, isSessionReadOnlyByLifecycle,
-  releaseSessionLease, resolveSessionBodyPlaceholder, stripLiveThreadFields
+  isVersionedQueueSnapshot, releaseSessionLease, resolveSessionBodyPlaceholder, stripLiveThreadFields
 } from "./session-model.js";
 import { createSessionDataController } from "./session-reader.js";
 import {
-  clearStreamPacer, registerStreamPacerListener, seedStreamPacerFromTurns, unregisterStreamPacerListener
+  clearStreamPacer, flushStreamPacer, registerStreamPacerListener, seedStreamPacerFromTurns, unregisterStreamPacerListener
 } from "./stream-pacer.js";
 import { mountTaskPlanScroll } from "./task-plan-scroll.js";
-import { transcriptEvents as hostTranscriptEvents } from "./transcript-events.js";
 
 function statusTypeOf(status) {
   const value = status?.status || status;
@@ -95,7 +85,23 @@ export const SESSION_PANEL_PROFILES = Object.freeze({
     recordDiagnostics: true,
     allowEdit: true,
     allowFork: true,
-    allowCreating: true
+    allowCreating: true,
+    permissions: true,
+    claudeUsage: true,
+    composerScroll: true,
+    queuedEdit: true,
+    warmOnInput: true,
+    escComputerUseStop: true,
+    backgroundTasksIndicator: true,
+    fullGoalControls: true,
+    fullScheduledControls: true,
+    floatingModelPopover: false,
+    semanticIds: true,
+    promptAriaLabel: "消息输入",
+    promptPlaceholder: "给 Codex 发送消息，输入 / 选择命令或 Skill…",
+    modelButtonInitialLabel: "正在读取模型…",
+    ownershipDescription: "请先在那边关闭会话，才能在这里继续。",
+    ownershipButtonVariant: "text"
   }),
   side: Object.freeze({
     writable: true,
@@ -108,7 +114,23 @@ export const SESSION_PANEL_PROFILES = Object.freeze({
     recordDiagnostics: false,
     allowEdit: false,
     allowFork: false,
-    allowCreating: false
+    allowCreating: false,
+    permissions: false,
+    claudeUsage: false,
+    composerScroll: false,
+    queuedEdit: false,
+    warmOnInput: false,
+    escComputerUseStop: false,
+    backgroundTasksIndicator: false,
+    fullGoalControls: false,
+    fullScheduledControls: false,
+    floatingModelPopover: true,
+    semanticIds: false,
+    promptAriaLabel: "发送侧边消息",
+    promptPlaceholder: "向侧边会话提问，Ctrl+Enter 发送，/ 使用技能或命令",
+    modelButtonInitialLabel: "选择模型",
+    ownershipDescription: "另一个 Codex 或终端当前正持有此会话的写入权限。",
+    ownershipButtonVariant: "secondary"
   }),
   subagent: Object.freeze({
     writable: false,
@@ -121,7 +143,18 @@ export const SESSION_PANEL_PROFILES = Object.freeze({
     recordDiagnostics: false,
     allowEdit: false,
     allowFork: false,
-    allowCreating: false
+    allowCreating: false,
+    permissions: false,
+    claudeUsage: false,
+    composerScroll: false,
+    queuedEdit: false,
+    warmOnInput: false,
+    escComputerUseStop: false,
+    backgroundTasksIndicator: false,
+    fullGoalControls: false,
+    fullScheduledControls: false,
+    floatingModelPopover: false,
+    semanticIds: false
   })
 });
 
@@ -148,29 +181,21 @@ export function createSessionPanel({
   capabilities: capabilityOverrides = null,
   mountComposer = null,
   attachElements = null,
-  syncMainGlobals = false
+  registerAsMain = false
 }) {
-  // 架构硬不变量：右侧面板（fixedThread=true）一生绑定固定 threadId，绝不修改全局 selectedId；
-  // 仅主会话宿主实例（mode="main", syncMainGlobals=true）负责单向同步过渡期主会话全局态。
+  // 架构硬不变量：右侧面板（fixedThread=true）一生绑定固定 threadId；
+  // 主会话实例（mode="main", registerAsMain=true）作为注册中心唯一主面板，与侧边/子智能体共享同一套状态容器与事件管线。
   const initialThreadId = String(threadId || "").trim();
   const paneMode = mode === "main" ? "main" : mode === "side" ? "side" : "subagent";
-  const isMainHost = paneMode === "main" && syncMainGlobals === true;
+  const registerMain = paneMode === "main" && registerAsMain === true;
   const capabilities = resolveSessionPanelCapabilities(paneMode, {
-    ...(isMainHost ? {
-      hostComposerDom: true,
-      permissions: true,
-      claudeUsage: true,
-      composerScroll: true,
-      queuedEdit: true,
-      warmOnInput: true,
-      escComputerUseStop: true
-    } : {}),
+    ...(registerMain ? { semanticIds: true } : { semanticIds: false }),
     ...capabilityOverrides
   });
   const paneId = `${paneMode}-${randomId()}`;
-  const streamKeyPrefix = isMainHost ? "" : `pane:${paneId}:`;
+  const streamKeyPrefix = `pane:${paneId}:`;
   const fixedOwnerScope = privateInputScope(session);
-  const activeScope = () => (isMainHost ? privateInputScope(session) : fixedOwnerScope);
+  const activeScope = () => (capabilities.fixedThread ? fixedOwnerScope : privateInputScope(session));
 
   const attachedToHost = Boolean(attachElements?.root && attachElements?.messages);
   const root = attachedToHost
@@ -231,21 +256,21 @@ export function createSessionPanel({
 
   const state = {
     threadId: initialThreadId,
-    bindingEpoch: isMainHost ? selectionVersion : 0,
-    bindingToken: isMainHost ? (selectionToken || randomId()) : randomId(),
+    bindingEpoch: 0,
+    bindingToken: randomId(),
     creating: false,
     relatedView: null,
     thread: initialTitle && initialThreadId ? { id: initialThreadId, title: initialTitle, viewKind: paneMode } : null,
     turns: new Map(),
-    transcriptEvents: isMainHost ? hostTranscriptEvents : new Map(),
-    renderedItems: isMainHost ? hostRenderedItems : new Map(),
-    renderedTurns: isMainHost ? hostRenderedTurns : new Map(),
-    renderedActivities: isMainHost ? hostRenderedActivities : new Map(),
+    transcriptEvents: new Map(),
+    renderedItems: new Map(),
+    renderedTurns: new Map(),
+    renderedActivities: new Map(),
     turnPlanNodes: new Map(),
-    turnVersions: isMainHost ? hostTurnVersions : new Map(),
-    itemVersions: isMainHost ? hostItemVersions : new Map(),
-    turnFieldVersions: isMainHost ? hostTurnFieldVersions : new Map(),
-    partialItems: isMainHost ? hostPartialItems : new Set(),
+    turnVersions: new Map(),
+    itemVersions: new Map(),
+    turnFieldVersions: new Map(),
+    partialItems: new Set(),
     sessionPlan: null,
     claudeOrder: null,
     claudeOrderVersion: 0,
@@ -274,6 +299,8 @@ export function createSessionPanel({
     queueVersion: 0,
     questionVersion: 0,
     fastModeVersion: 0,
+    readMarkVersion: 0,
+    passiveReadPending: false,
     notifiedStatus: null,
     notifiedPassiveTurnId: undefined,
     notifiedPassiveStartedAtMs: null,
@@ -281,6 +308,9 @@ export function createSessionPanel({
     notifiedGoal: undefined,
     notifiedQueue: null,
     notifiedQueueEdits: null,
+    notifiedQueueRevision: null,
+    queueSnapshotVersion: null,
+    retiredQueueEpochs: new Set(),
     notifiedQuestions: null,
     notifiedFastMode: undefined,
     knownTurnCount: null,
@@ -329,28 +359,6 @@ export function createSessionPanel({
     return { lease, remaining };
   }
 
-  function syncHostMirrors() {
-    if (!isMainHost) return;
-    syncMainSessionGlobals(state);
-    setHistoryCursor(state.historyCursor);
-    setHistoryInitialized(state.historyInitialized);
-    setHistoryError(state.historyError);
-    setHistoryLoading(state.historyLoading);
-    setHistoryLoadingOlder(state.historyLoadingOlder);
-    setHistoryLoadingTurnId(state.historyLoadingTurnId);
-    setHistoryLoadingVersion(state.historyLoadingVersion);
-    setHistoryAutoFailed(state.historyAutoFailed);
-    setLatestHistoryReadFailed(state.latestHistoryReadFailed);
-    setTranscriptChecking(state.transcriptChecking);
-    setFollowMessages(state.followMessages);
-    setHistoryScrollTop(state.historyScrollTop);
-    setSessionPlan(state.sessionPlan);
-    setMessageVersion(state.messageVersion);
-    if (Array.isArray(state.claudeOrder)) restoreClaudeHistoryOrder(state.claudeOrder, state.claudeOrderVersion || state.messageVersion);
-    setThreadReadVersion(state.threadReadVersion);
-    setThreadReadFailed(state.threadReadFailed);
-  }
-
   function paneCloseOwnedMediaPreview() {
     const dialog = ownedMediaPreviewDialog;
     ownedMediaPreviewDialog = null;
@@ -363,7 +371,7 @@ export function createSessionPanel({
     if (disposed || pageLeaving) return false;
     const scope = activeScope();
     if (!scope) return false;
-    return isMainHost ? true : privateInputScope(session) === scope;
+    return capabilities.fixedThread ? privateInputScope(session) === scope : true;
   };
 
   const paneBackend = () => {
@@ -397,7 +405,7 @@ export function createSessionPanel({
     getThreadId: () => currentThreadId()
   });
 
-  const markdownOptions = isMainHost ? null : { fileActions: fileActionsFactory };
+  const markdownOptions = registerMain ? null : { fileActions: fileActionsFactory };
 
   function clearPendingStreamItems() {
     pendingStreamItems.clear();
@@ -417,7 +425,7 @@ export function createSessionPanel({
     pendingStreamItems.clear();
     const oldTop = messagesEl.scrollTop;
     let needsFullRender = false;
-    const itemCtx = isMainHost ? null : { mode: paneMode, threadId: currentThreadId(), streamKeyPrefix, markdownOptions };
+    const itemCtx = { mode: paneMode, threadId: currentThreadId(), streamKeyPrefix, markdownOptions };
     for (const [key, nextItem] of entries) {
       const cached = state.renderedItems.get(key);
       if (!cached || !cached.node?.isConnected) {
@@ -440,7 +448,6 @@ export function createSessionPanel({
     if (following) messagesEl.scrollTop = messagesEl.scrollHeight;
     widthAnchor?.noteProgrammaticScroll?.(messagesEl, oldTop);
     state.historyScrollTop = messagesEl.scrollTop;
-    if (isMainHost) setHistoryScrollTop(state.historyScrollTop);
     updateScrollControl();
   }
 
@@ -504,7 +511,7 @@ export function createSessionPanel({
   function updateScrollControl() {
     if (disposed || !messagesEl || !scrollToBottomBtn) return;
     const away = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight >= 100;
-    scrollToBottomBtn.hidden = (isMainHost && !currentThreadId()) || !away;
+    scrollToBottomBtn.hidden = !currentThreadId() || !away;
     const running = isPaneActiveThread();
     const nextState = running ? "working" : "latest";
     if (scrollToBottomBtn.dataset.state !== nextState) {
@@ -524,9 +531,7 @@ export function createSessionPanel({
 
   function syncHistoryButtons() {
     if (disposed || !messagesEl) return;
-    const loading = isMainHost
-      ? (state.historyLoading && state.historyLoadingVersion === state.bindingEpoch)
-      : state.historyLoading;
+    const loading = state.historyLoading && (capabilities.fixedThread || state.historyLoadingVersion === state.bindingEpoch);
     for (const node of messagesEl.querySelectorAll(".history-load")) {
       node.disabled = loading;
       const requested = state.historyLoadingTurnId ? node.dataset.turnId === state.historyLoadingTurnId
@@ -543,11 +548,13 @@ export function createSessionPanel({
     const rawStatus = effectiveThread.status?.status || effectiveThread.status;
     const type = typeof rawStatus === "string" ? rawStatus : rawStatus?.type;
     const attention = sidebarAttentionState(effectiveThread);
+    // 用户确认侧边完整同步审批、回复、后台任务等展示状态，不借正文未读表达待处理请求。
     const displayStatus = sessionStatusPresentation(effectiveThread);
     const unread = !missing && (typeof effectiveThread.hasUnreadTurn === "boolean"
       ? effectiveThread.hasUnreadTurn : attention === "unread");
     const title = typeof state.thread.title === "string" ? state.thread.title : undefined;
     const closed = state.thread.sideThreadClosed === true;
+    // 用户要求侧边标签显示真实执行状态：沿用原生状态及等待判断，不把发送中、排队或待确认占位当成执行中。
     const running = connected && !pageLeaving && !closed && !missing
       && ["active", "inProgress", "running"].includes(type)
       && attention !== "waiting";
@@ -557,6 +564,7 @@ export function createSessionPanel({
         scheduledMessageSummary: state.thread.scheduledMessageSummary,
         scheduledMessageRevision: state.thread.scheduledMessageRevision
       } : {};
+    // 用户要求命名和确认关闭同步外层标签；这些变化即使没有伴随运行/未读变化，也不能被去重丢弃。
     const signature = JSON.stringify([id, running, unread, displayStatus, scheduled, composerReady, title, closed]);
     if (!force && signature === lastTabStateSignature) return;
     lastTabStateSignature = signature;
@@ -642,9 +650,8 @@ export function createSessionPanel({
     isVisible: () => visible,
     isScopeValid,
     isActiveThread: isPaneActiveThread,
-    onSyncState: syncHostMirrors,
-    onBeforeReadSync: callbacks.onBeforeReadSync ? () => callbacks.onBeforeReadSync(state) : null,
     onBeforeApplyHistoryPage: callbacks.onBeforeApplyHistoryPage || null,
+    onBeforeRenderHistoryPage: callbacks.onBeforeRenderHistoryPage || null,
     getProtectedTurnIds: callbacks.getProtectedTurnIds || null,
     onEphemeral: callbacks.onEphemeral || null,
     onLatestPageSnapshot: callbacks.onLatestPageSnapshot || null,
@@ -656,6 +663,7 @@ export function createSessionPanel({
     onThreadReadCommitted: callbacks.onThreadReadCommitted || null,
     onThreadReadError: callbacks.onThreadReadError || null,
     onAfterThreadAndHistory: callbacks.onAfterThreadAndHistory || null,
+    onEventApplied: callbacks.onEventApplied ? (event, params, detail) => callbacks.onEventApplied(event, params, detail, pane) : null,
     onRenderMessages: doRenderMessages,
     onScheduleMessages: schedulePaneMessages,
     onStreamItemUpdate: (turnId, item) => scheduleStreamItemUpdateFor(buildRenderContext(), turnId, item),
@@ -671,16 +679,34 @@ export function createSessionPanel({
       composerController?.updateComposer?.();
       callbacks.onUpdateComposer?.();
     },
-    onUpdateContextUsage: () => composerController?.updateContextUsage?.(),
-    onRenderGoalStatus: () => composerController?.renderGoalStatus?.(),
+    onUpdateContextUsage: () => {
+      composerController?.updateContextUsage?.();
+      callbacks.onUpdateContextUsage?.();
+    },
+    onRenderGoalStatus: () => {
+      composerController?.renderGoalStatus?.();
+      callbacks.onRenderGoalStatus?.();
+    },
     onRenderQueueArea: () => composerController?.renderQueueArea?.(),
-    onRequestsChanged: (event, params, detail) => composerController?.onRequestsChanged?.(event, params, detail),
-    onAsyncQuestionsChanged: params => composerController?.onAsyncQuestionsChanged?.(params),
-    onScheduledMessagesChanged: params => composerController?.onScheduledMessagesChanged?.(params),
+    onQueueSnapshotApplied: detail => callbacks.onQueueSnapshotApplied?.(detail, pane) || null,
+    onQueueRemovedReload: callbacks.onQueueRemovedReload ? () => callbacks.onQueueRemovedReload(pane) : null,
+    onQueueReloadError: (error, prefix) => callbacks.onQueueReloadError?.(error, prefix, pane),
+    onRequestsChanged: (event, params, detail) => {
+      composerController?.onRequestsChanged?.(event, params, detail);
+      callbacks.onRequestsChanged?.(event, params, detail, pane);
+    },
+    onAsyncQuestionsChanged: (params, detail) => {
+      composerController?.onAsyncQuestionsChanged?.(params, detail);
+      callbacks.onAsyncQuestionsChanged?.(params, detail, pane);
+    },
+    onScheduledMessagesChanged: params => {
+      composerController?.onScheduledMessagesChanged?.(params);
+      callbacks.onScheduledMessagesChanged?.(params, pane);
+    },
     onMarkVisibleRead: explicitOpen => {
       const id = currentThreadId();
       if (!id) return;
-      void markVisibleThreadRead(id, isMainHost ? { opened: explicitOpen } : { opened: explicitOpen, pane }).catch(() => {});
+      void markVisibleThreadRead(id, capabilities.fixedThread ? { opened: explicitOpen, pane } : { opened: explicitOpen }).catch(() => {});
     }
   });
 
@@ -751,7 +777,7 @@ export function createSessionPanel({
     const id = currentThreadId();
     return {
       mode: paneMode,
-      isMainHost,
+      capabilities,
       creating: state.creating === true,
       disposed,
       visible,
@@ -762,7 +788,7 @@ export function createSessionPanel({
       renderedItems: state.renderedItems,
       renderedTurns: state.renderedTurns,
       renderedActivities: state.renderedActivities,
-      turnPlanNodes: isMainHost ? undefined : state.turnPlanNodes,
+      turnPlanNodes: state.turnPlanNodes,
       followMessages: state.followMessages,
       isComposerCollapsed: () => callbacks.isComposerCollapsed?.() === true,
       historyCursor: state.historyCursor,
@@ -782,12 +808,9 @@ export function createSessionPanel({
         ? withSentMessageDisplays([...state.turns.values()], id)
         : [...state.turns.values()],
       reconcileSentDisplays: () => {
-        if (isMainHost) {
-          callbacks.onReconcileSentDisplays?.();
-          return;
-        }
         if (capabilities.writable && reconcileSentMessageDisplays(id, state.thread?.queuedMessages)) {
-          composerController?.renderQueueArea?.();
+          if (callbacks.onReconcileSentDisplays) callbacks.onReconcileSentDisplays();
+          else composerController?.renderQueueArea?.();
         }
       },
       renderPlaceholder,
@@ -799,7 +822,6 @@ export function createSessionPanel({
       syncHistoryButtons,
       setHistoryScrollTop: value => {
         state.historyScrollTop = value;
-        if (isMainHost) setHistoryScrollTop(value);
       },
       updateScrollControl,
       canRetryFailedTurn: (turn, lastRealTurn, backend) =>
@@ -835,11 +857,10 @@ export function createSessionPanel({
     });
   }
 
-  function handleAnchoredCompaction(rawParams) {
+  function handleAnchoredCompaction(rawParams, { applied = false } = {}) {
     if (!isScopeValid()) return;
-    if (visible) dataController.scheduleReload(100);
-    else state.pendingRenderDirty = true;
-    void rawParams;
+    dataController.handleAnchoredCompaction(rawParams, { applied });
+    callbacks.onAnchoredCompaction?.(rawParams, { applied });
   }
 
   function handleConnectionChange(available) {
@@ -850,7 +871,7 @@ export function createSessionPanel({
     lastConnectionAvailable = next;
     syncTabState(true);
     syncPresence();
-    if (next && visible && !dataController.isEnded() && !isMainHost) {
+    if (next && visible && !dataController.isEnded() && capabilities.poll) {
       dataController.scheduleReload(120);
       dataController.schedulePoll();
       dataController.maybeCheckPendingCompaction();
@@ -860,14 +881,21 @@ export function createSessionPanel({
     composerController?.updateComposer?.();
   }
 
-  function handleResync() {
+  function handleResync(rawParams = null) {
     if (!isScopeValid()) return;
+    if (typeof callbacks.onBusResync === "function") {
+      callbacks.onBusResync(rawParams, pane);
+      return;
+    }
     if (visible) dataController.scheduleReload(80);
     else state.pendingRenderDirty = true;
   }
 
-  function handleReverted() {
+  function handleReverted(packet = null) {
     if (!isScopeValid()) return;
+    if (typeof callbacks.onReverted === "function" && callbacks.onReverted(packet, pane) === true) {
+      return;
+    }
     // 回退后清空旧轮次与正文事件并标记 stale，防止重载时增量合并把已回退轮次保留并反污染 liveStore。
     dataController.abortReads("会话已回退");
     state.turns.clear();
@@ -882,7 +910,6 @@ export function createSessionPanel({
       ...state.lifecycle,
       historyFetch: { ...state.lifecycle.historyFetch, initialized: false, error: "" }
     };
-    syncHostMirrors();
     if (visible) {
       doRenderMessages(true);
       dataController.scheduleReload(50);
@@ -901,7 +928,6 @@ export function createSessionPanel({
     }
     if (scope && id) removeLiveThreadStore(scope, id);
     dataController.dispatchLifecycle({ type: "SIDE_CLOSED" }, { threadId: id });
-    if (!disposed) syncHostMirrors();
     if (!hadMatchingThread && !disposed) {
       callbacks.onStateChange?.({
         threadId: id,
@@ -919,7 +945,6 @@ export function createSessionPanel({
     }
     if (visible && messagesEl?.isConnected) {
       state.historyScrollTop = messagesEl.scrollTop;
-      if (isMainHost) setHistoryScrollTop(state.historyScrollTop);
       if (!state.followMessages) widthAnchor?.scheduleRefresh?.();
       updateScrollControl();
       schedulePaneHistoryLoad();
@@ -932,7 +957,6 @@ export function createSessionPanel({
     isFollowing: () => state.followMessages && !(callbacks.isComposerCollapsed?.() === true),
     onAdjust: node => {
       state.historyScrollTop = node.scrollTop;
-      if (isMainHost) setHistoryScrollTop(state.historyScrollTop);
       updateScrollControl();
     }
   });
@@ -942,7 +966,6 @@ export function createSessionPanel({
     // 宽度变化触发的锚点回补会引发一次程序滚动事件；跳过本次判底与加载更早历史，避免误改 followMessages 或误触发已读。
     if (widthAnchor.consumeProgrammaticScroll(messagesEl)) {
       state.historyScrollTop = messagesEl.scrollTop;
-      if (isMainHost) setHistoryScrollTop(state.historyScrollTop);
       updateScrollControl();
       return;
     }
@@ -951,10 +974,6 @@ export function createSessionPanel({
     state.historyScrollTop = messagesEl.scrollTop;
     const collapsed = callbacks.isComposerCollapsed?.() === true;
     state.followMessages = !collapsed && messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 100;
-    if (isMainHost) {
-      setHistoryScrollTop(state.historyScrollTop);
-      setFollowMessages(state.followMessages);
-    }
     widthAnchor.onUserScroll();
     updateScrollControl();
     schedulePaneHistoryLoad(scrollingUp);
@@ -962,7 +981,7 @@ export function createSessionPanel({
     const id = currentThreadId();
     if (!wasFollowing && state.followMessages && capabilities.readReceipts && visible && id && !isPaneActiveThread()) {
       if (callbacks.onReachedBottomRead) callbacks.onReachedBottomRead(id);
-      else void markVisibleThreadRead(id, isMainHost ? {} : { pane }).catch(() => {});
+      else void markVisibleThreadRead(id, { pane }).catch(() => {});
     }
   };
 
@@ -971,28 +990,25 @@ export function createSessionPanel({
       if (disposed) return;
       callbacks.onBeforeScrollToBottom?.();
       state.followMessages = true;
-      if (isMainHost) setFollowMessages(true);
       widthAnchor.invalidate();
       const beforeTop = messagesEl.scrollTop;
       messagesEl.scrollTop = messagesEl.scrollHeight;
       widthAnchor.noteProgrammaticScroll(messagesEl, beforeTop);
       state.historyScrollTop = messagesEl.scrollTop;
-      if (isMainHost) setHistoryScrollTop(state.historyScrollTop);
       updateScrollControl();
       const id = currentThreadId();
       if (capabilities.readReceipts && visible && id && !isPaneActiveThread()) {
         if (callbacks.onReachedBottomRead) callbacks.onReachedBottomRead(id);
-        else void markVisibleThreadRead(id, isMainHost ? {} : { pane }).catch(() => {});
+        else void markVisibleThreadRead(id, { pane }).catch(() => {});
       }
     };
   }
 
   taskPlanScroll = mountTaskPlanScroll(messagesEl, {
-    getScope: () => JSON.stringify([activeScope(), currentThreadId(), isMainHost ? state.bindingEpoch : paneId]),
+    getScope: () => JSON.stringify([activeScope(), currentThreadId(), capabilities.fixedThread ? paneId : state.bindingEpoch]),
     onConversationScroll: delta => {
       if (delta < 0) {
         state.followMessages = false;
-        if (isMainHost) setFollowMessages(false);
       }
       if (callbacks.onScrollConversation) callbacks.onScrollConversation(delta);
       else messagesEl.scrollTop += delta;
@@ -1021,16 +1037,77 @@ export function createSessionPanel({
     }
   }
 
-  if (!isMainHost) {
-    root.addEventListener("pointerdown", () => {
-      if (!disposed) setFocusedConversationPane(pane);
-    }, { capture: true, signal: lifecycleAbort.signal });
-    root.addEventListener("focusin", () => {
-      if (!disposed) setFocusedConversationPane(pane);
-    }, { capture: true, signal: lifecycleAbort.signal });
-  }
+  root.addEventListener("pointerdown", () => {
+    if (!disposed) setFocusedConversationPane(pane);
+  }, { capture: true, signal: lifecycleAbort.signal });
+  root.addEventListener("focusin", () => {
+    if (!disposed) setFocusedConversationPane(pane);
+  }, { capture: true, signal: lifecycleAbort.signal });
 
   // ---- 主会话面板动态绑定与状态操作（固定线程面板拒绝 rebind） ----
+
+  function clearRenderedDomState() {
+    for (const activity of state.renderedActivities.values()) {
+      for (const group of activity?.commandGroups?.values?.() || []) {
+        group?.commandGroupState?.cancelTransition?.();
+      }
+    }
+    for (const entry of state.renderedItems.values()) entry.node?.messageActionBinding?.dispose?.();
+    state.renderedItems.clear();
+    state.renderedTurns.clear();
+    state.renderedActivities.clear();
+  }
+
+  function resetPaneTransientFields({ clearVersions = true } = {}) {
+    clearPendingStreamItems();
+    if (messageFrame != null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(messageFrame);
+      messageFrame = null;
+    }
+    if (historyLoadFrame != null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(historyLoadFrame);
+      historyLoadFrame = null;
+    }
+    historyLoadVisibleItems = false;
+    state.pendingScrollKeep = true;
+    state.pendingRenderDirty = false;
+    state.savedAnchor = null;
+    state.followMessages = true;
+    state.historyScrollTop = 0;
+    state.historyLoading = false;
+    state.historyLoadingOlder = false;
+    state.historyLoadingTurnId = null;
+    state.historyLoadingVersion = -1;
+    state.historyAutoFailed = false;
+    state.latestHistoryReadFailed = false;
+    state.threadReadFailed = false;
+    if (clearVersions) {
+      state.turnVersions.clear();
+      state.itemVersions.clear();
+      state.turnFieldVersions.clear();
+      state.partialItems.clear();
+      state.sessionPlan = null;
+      state.claudeOrder = null;
+      state.claudeOrderVersion = 0;
+      state.historyCursor = null;
+      state.knownTurnCount = null;
+      state.sideHistoryVersion = null;
+      state.notifiedStatus = null;
+      state.notifiedPassiveTurnId = undefined;
+      state.notifiedPassiveStartedAtMs = null;
+      state.notifiedTokenUsage = undefined;
+      state.notifiedGoal = undefined;
+      state.notifiedQueue = null;
+      state.notifiedQueueEdits = null;
+      state.notifiedQueueRevision = null;
+      state.queueSnapshotVersion = null;
+      if (state.retiredQueueEpochs instanceof Set) state.retiredQueueEpochs.clear();
+      else state.retiredQueueEpochs = new Set();
+      state.notifiedQuestions = null;
+      state.notifiedFastMode = undefined;
+      state.passiveReadPending = false;
+    }
+  }
 
   function rebind({
     threadId: nextRawId = null,
@@ -1043,58 +1120,26 @@ export function createSessionPanel({
     const nextThreadId = typeof nextRawId === "string" ? nextRawId.trim() : "";
     const released = releaseOwnedLease();
     dataController.rebindThread(nextThreadId);
-    clearPendingStreamItems();
-    if (messageFrame != null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(messageFrame);
-      messageFrame = null;
-    }
-    if (historyLoadFrame != null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(historyLoadFrame);
-      historyLoadFrame = null;
-    }
     state.bindingEpoch += 1;
     state.bindingToken = randomId();
     state.threadId = nextThreadId;
     state.creating = creating === true;
     state.thread = initialThread ?? null;
     state.relatedView = relatedView ?? null;
-    state.threadReadFailed = false;
     state.threadReadVersion += 1;
     if (resetView) {
       clearStreamPacer(streamKeyPrefix);
+      clearRenderedDomState();
       state.turns = new Map();
       state.transcriptEvents.clear();
-      state.turnVersions.clear();
-      state.itemVersions.clear();
-      state.turnFieldVersions.clear();
-      state.partialItems.clear();
-      state.sessionPlan = null;
-      state.claudeOrder = null;
-      state.historyCursor = null;
-      state.knownTurnCount = null;
-      state.sideHistoryVersion = null;
-      state.followMessages = true;
-      state.historyScrollTop = 0;
-      state.historyLoading = false;
-      state.historyLoadingOlder = false;
-      state.historyLoadingTurnId = null;
-      state.historyLoadingVersion = -1;
-      state.historyAutoFailed = false;
-      state.latestHistoryReadFailed = false;
-      state.notifiedStatus = null;
-      state.notifiedPassiveTurnId = undefined;
-      state.notifiedPassiveStartedAtMs = null;
-      state.notifiedTokenUsage = undefined;
-      state.notifiedGoal = undefined;
-      state.notifiedQueue = null;
-      state.notifiedQueueEdits = null;
-      state.notifiedQuestions = null;
-      state.notifiedFastMode = undefined;
+      resetPaneTransientFields({ clearVersions: true });
       dataController.dispatchLifecycle({
         type: "REBIND",
         threadId: nextThreadId,
         ephemeral: initialThread?.ephemeral
       });
+    } else {
+      resetPaneTransientFields({ clearVersions: false });
     }
     root.dataset.threadId = nextThreadId;
     root.dataset.bindingEpoch = String(state.bindingEpoch);
@@ -1103,7 +1148,6 @@ export function createSessionPanel({
     if (released.lease && released.lease.threadId !== nextThreadId && released.remaining === 0) {
       pruneLiveThreadStores(released.lease.scope, nextThreadId || null);
     }
-    syncHostMirrors();
     composerController?.onRebind?.();
     return {
       bindingEpoch: state.bindingEpoch,
@@ -1118,7 +1162,6 @@ export function createSessionPanel({
     state.bindingEpoch += 1;
     if (resetToken) state.bindingToken = randomId();
     root.dataset.bindingEpoch = String(state.bindingEpoch);
-    syncHostMirrors();
     composerController?.onRebind?.();
     return { bindingEpoch: state.bindingEpoch, bindingToken: state.bindingToken };
   }
@@ -1127,11 +1170,8 @@ export function createSessionPanel({
     if (disposed || capabilities.fixedThread) return null;
     const released = releaseOwnedLease();
     dataController.rebindThread("");
-    clearPendingStreamItems();
-    if (messageFrame != null && typeof cancelAnimationFrame === "function") {
-      cancelAnimationFrame(messageFrame);
-      messageFrame = null;
-    }
+    clearStreamPacer(streamKeyPrefix);
+    clearRenderedDomState();
     if (!keepVersion) state.bindingEpoch += 1;
     if (resetToken) state.bindingToken = randomId();
     state.threadId = "";
@@ -1140,15 +1180,12 @@ export function createSessionPanel({
     state.relatedView = null;
     state.turns = new Map();
     state.transcriptEvents.clear();
-    state.historyCursor = null;
-    state.sessionPlan = null;
-    state.claudeOrder = null;
-    state.threadReadFailed = false;
+    state.threadReadVersion += 1;
+    resetPaneTransientFields({ clearVersions: true });
     dataController.dispatchLifecycle({ type: "REBIND", threadId: "" });
     root.dataset.threadId = "";
     root.dataset.bindingEpoch = String(state.bindingEpoch);
     if (released.lease && released.remaining === 0) pruneLiveThreadStores(released.lease.scope);
-    syncHostMirrors();
     composerController?.onRebind?.();
     return { bindingEpoch: state.bindingEpoch, bindingToken: state.bindingToken, threadId: "" };
   }
@@ -1159,22 +1196,90 @@ export function createSessionPanel({
     if (state.thread && state.thread.id === currentThreadId()) {
       dataController.dispatchLifecycle({ type: "THREAD_LOADED", thread: state.thread });
     }
-    syncHostMirrors();
     return state.thread;
   }
 
   function setTurns(nextTurns) {
     if (disposed) return nextTurns;
     state.turns = nextTurns instanceof Map ? nextTurns : new Map();
-    syncHostMirrors();
     return state.turns;
   }
 
-  function setHistoryState({ initialized, checking, error } = {}) {
+  function setFollowMessages(value) {
+    if (disposed) return state.followMessages;
+    state.followMessages = value !== false;
+    return state.followMessages;
+  }
+
+  function setHistoryScrollTop(value) {
+    if (disposed) return state.historyScrollTop;
+    state.historyScrollTop = Number.isFinite(value) ? value : 0;
+    return state.historyScrollTop;
+  }
+
+  function setSessionPlan(plan, { version = null } = {}) {
+    if (disposed) return state.sessionPlan;
+    state.sessionPlan = plan ?? null;
+    if (Number.isFinite(version)) state.turnFieldVersions.set("$session:plan", version);
+    return state.sessionPlan;
+  }
+
+  function setClaudeOrder(order, version = state.messageVersion) {
+    if (disposed) return state.claudeOrder;
+    state.claudeOrder = Array.isArray(order) ? [...order] : null;
+    state.claudeOrderVersion = Number.isFinite(version) ? version : state.messageVersion;
+    return state.claudeOrder;
+  }
+
+  function bumpMessageVersion() {
+    if (disposed) return state.messageVersion;
+    state.messageVersion += 1;
+    return state.messageVersion;
+  }
+
+  function setThreadReadState({ version, bumpVersion = false, failed } = {}) {
     if (disposed) return;
+    if (bumpVersion) state.threadReadVersion += 1;
+    else if (Number.isFinite(version)) state.threadReadVersion = version;
+    if (typeof failed === "boolean") state.threadReadFailed = failed;
+  }
+
+  function resetTranscriptState() {
+    if (disposed) return;
+    dataController.abortReads("重置正文视图");
+    clearStreamPacer(streamKeyPrefix);
+    clearRenderedDomState();
+    resetPaneTransientFields({ clearVersions: false });
+    state.itemVersions.clear();
+    state.turnVersions.clear();
+    state.turnFieldVersions.clear();
+    state.partialItems.clear();
+    state.sessionPlan = null;
+    state.claudeOrderVersion = 0;
+    state.lifecycle = {
+      ...state.lifecycle,
+      historyFetch: { ...state.lifecycle.historyFetch, status: "idle", error: "" },
+      freshness: state.lifecycle.freshness === "stale" ? "unknown" : state.lifecycle.freshness
+    };
+  }
+
+  function setHistoryState({
+    initialized,
+    checking,
+    error,
+    cursor,
+    loading,
+    loadingOlder,
+    loadingTurnId,
+    loadingVersion,
+    autoFailed,
+    latestReadFailed
+  } = {}) {
+    if (disposed) return;
+    const blockedByEnded = state.lifecycle.availability === "missing" || state.lifecycle.availability === "closed";
     if (initialized === true) {
       dataController.dispatchLifecycle({ type: "HISTORY_LOADED", latestPage: checking === false });
-    } else if (initialized === false) {
+    } else if (initialized === false && !blockedByEnded) {
       state.lifecycle = {
         ...state.lifecycle,
         historyFetch: { ...state.lifecycle.historyFetch, initialized: false }
@@ -1182,16 +1287,22 @@ export function createSessionPanel({
     }
     if (checking === true) {
       dataController.dispatchLifecycle({ type: "MARK_STALE" });
-    } else if (checking === false) {
+    } else if (checking === false && !blockedByEnded && initialized !== false && state.lifecycle.historyFetch.initialized) {
       state.lifecycle = { ...state.lifecycle, freshness: "fresh" };
     }
-    if (typeof error === "string") {
+    if (typeof error === "string" && !blockedByEnded) {
       state.lifecycle = {
         ...state.lifecycle,
         historyFetch: { ...state.lifecycle.historyFetch, error }
       };
     }
-    syncHostMirrors();
+    if (cursor !== undefined) state.historyCursor = cursor ?? null;
+    if (typeof loading === "boolean") state.historyLoading = loading;
+    if (typeof loadingOlder === "boolean") state.historyLoadingOlder = loadingOlder;
+    if (loadingTurnId !== undefined) state.historyLoadingTurnId = loadingTurnId ?? null;
+    if (Number.isFinite(loadingVersion)) state.historyLoadingVersion = loadingVersion;
+    if (typeof autoFailed === "boolean") state.historyAutoFailed = autoFailed;
+    if (typeof latestReadFailed === "boolean") state.latestHistoryReadFailed = latestReadFailed;
   }
 
   function hydrateFromSnapshot({
@@ -1203,6 +1314,7 @@ export function createSessionPanel({
     touchedTurns = null,
     touchedItems = null,
     touchedFields = null,
+    liveStore = null,
     historyCursor = null,
     knownTurnCount = null,
     sideHistoryVersion = null,
@@ -1211,10 +1323,11 @@ export function createSessionPanel({
     syncState = "stale"
   } = {}) {
     if (disposed) return;
-    if (nextTurns instanceof Map) state.turns = nextTurns;
+    if (nextTurns instanceof Map) state.turns = cloneTurnsMap(nextTurns);
     if (nextThread !== undefined) state.thread = nextThread;
-    if (Array.isArray(claudeOrder)) state.claudeOrder = [...claudeOrder];
+    state.claudeOrder = Array.isArray(claudeOrder) ? [...claudeOrder] : null;
     if (sessionPlan !== undefined) state.sessionPlan = sessionPlan;
+    state.partialItems.clear();
     if (partialItems) {
       for (const key of partialItems) state.partialItems.add(key);
     }
@@ -1222,7 +1335,22 @@ export function createSessionPanel({
       const nextVer = ++state.messageVersion;
       for (const id of touchedTurns || []) state.turnVersions.set(id, nextVer);
       for (const key of touchedItems || []) state.itemVersions.set(key, nextVer);
-      for (const key of touchedFields || []) state.turnFieldVersions.set(key, nextVer);
+      for (const key of touchedFields || []) {
+        state.turnFieldVersions.set(key, nextVer);
+        if (key === "$session:claudeOrder") state.claudeOrderVersion = nextVer;
+      }
+    }
+    if (liveStore) {
+      dataController.syncLiveWatermark(liveStore);
+      state.queueSnapshotVersion = liveStore.queueSnapshotVersion ? { ...liveStore.queueSnapshotVersion } : null;
+      state.notifiedQueueRevision = state.queueSnapshotVersion?.queueRevision ?? null;
+      state.retiredQueueEpochs = new Set(liveStore.retiredQueueEpochs || []);
+    } else if (isVersionedQueueSnapshot(state.thread)) {
+      state.queueSnapshotVersion = {
+        queueEpoch: state.thread.queueEpoch,
+        queueRevision: state.thread.queueRevision
+      };
+      state.notifiedQueueRevision = state.thread.queueRevision;
     }
     state.historyCursor = historyCursor ?? null;
     state.knownTurnCount = knownTurnCount ?? null;
@@ -1234,14 +1362,232 @@ export function createSessionPanel({
       thread: state.thread,
       syncState
     });
-    syncHostMirrors();
+  }
+
+  // ---- 统一单源面板写动作（全部经面板写入 state.thread/版本号并同步 liveStore，禁止绕过只读视图原地改写） ----
+
+  function patchThread(patch, { threadId = null, syncLive = true, broadcast = true } = {}) {
+    if (disposed || !patch || typeof patch !== "object") return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || !state.thread || state.thread.id !== targetId) return false;
+    state.thread = { ...state.thread, ...patch };
+    if (syncLive) dataController.mirrorThreadMetaToLiveStore(patch, { broadcast });
+    return true;
+  }
+
+  function removeQueuedEditFromState(editId, { threadId = null, broadcast = true } = {}) {
+    if (disposed || !editId) return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || currentThreadId() !== targetId) return false;
+    let changed = false;
+    let nextEdits = null;
+    if (state.thread?.id === targetId) {
+      nextEdits = (state.thread.queuedEdits || []).filter(value => value?.editId !== editId);
+      state.thread = { ...state.thread, queuedEdits: nextEdits };
+      changed = true;
+    }
+    if (Array.isArray(state.notifiedQueueEdits)) {
+      state.notifiedQueueEdits = state.notifiedQueueEdits.filter(value => value?.editId !== editId);
+      changed = true;
+    }
+    if (changed) {
+      state.queueVersion += 1;
+      if (nextEdits) dataController.mirrorThreadMetaToLiveStore({ queuedEdits: nextEdits }, { broadcast });
+    }
+    return changed;
+  }
+
+  function applyGoalUpdate(goal, {
+    threadId = null,
+    expectedVersion = null,
+    matchBaseline = null,
+    render = true,
+    broadcast = true
+  } = {}) {
+    if (disposed) return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || currentThreadId() !== targetId || state.thread?.id !== targetId) return false;
+    if (expectedVersion !== null && expectedVersion !== state.goalVersion) return false;
+    if (typeof matchBaseline === "function" && !matchBaseline(state.thread.goal)) return false;
+    state.notifiedGoal = goal;
+    state.goalVersion += 1;
+    state.thread = { ...state.thread, goal };
+    dataController.mirrorThreadMetaToLiveStore({ goal }, { broadcast });
+    syncTabState();
+    if (render && visible) composerController?.renderGoalStatus?.();
+    return true;
+  }
+
+  function applyRequestsSnapshot(blockingState, {
+    threadId = null,
+    syncAsyncQuestions = false,
+    bumpQuestionVersion = false,
+    syncLive = true
+  } = {}) {
+    if (disposed || !blockingState || !Array.isArray(blockingState.requests)) return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || currentThreadId() !== targetId || state.thread?.id !== targetId
+        || state.threadMissing || state.threadMissingChecking) return false;
+    const nextThread = { ...state.thread };
+    replaceBlockingRequests(nextThread, blockingState.requests);
+    const metaPatch = { requests: nextThread.requests };
+    if (blockingState.includesAsyncQuestions) {
+      replaceAsyncQuestions(nextThread, blockingState.requests);
+      metaPatch.requests = nextThread.requests;
+      // 完整请求快照已确认全部处理后撤销旧 waiting，避免蓝点等待另一条状态事件才消失。
+      if (!nextThread.requests.length && nextThread.priority?.attentionState === "waiting") {
+        nextThread.priority = {
+          ...nextThread.priority,
+          attentionState: nextThread.priority.active === true ? "active" : nextThread.hasUnreadTurn ? "unread" : "idle"
+        };
+        metaPatch.priority = nextThread.priority;
+      }
+    }
+    state.thread = nextThread;
+    if (syncAsyncQuestions && bumpQuestionVersion) {
+      state.notifiedQuestions = nextThread.requests.filter(request => request.method === "remote/requestUserInputAsync");
+      state.questionVersion += 1;
+    }
+    if (syncLive) dataController.mirrorThreadMetaToLiveStore(metaPatch, { broadcast: false });
+    syncTabState();
+    return true;
+  }
+
+  function applyAsyncQuestionResolved(requestId, { threadId = null, syncLive = true, broadcast = false } = {}) {
+    if (disposed || requestId == null) return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || currentThreadId() !== targetId) return false;
+    const sourceRequests = state.thread?.id === targetId ? state.thread.requests : state.notifiedQuestions;
+    const nextAsync = Array.isArray(sourceRequests)
+      ? sourceRequests.filter(request => request?.method === "remote/requestUserInputAsync" && request.id !== requestId)
+      : null;
+    state.questionVersion += 1;
+    state.notifiedQuestions = nextAsync;
+    if (state.thread?.id === targetId) {
+      const nextThread = { ...state.thread };
+      replaceAsyncQuestions(nextThread, nextAsync || []);
+      const metaPatch = { requests: nextThread.requests };
+      if (!nextThread.requests.length && nextThread.priority?.attentionState === "waiting") {
+        nextThread.priority = {
+          ...nextThread.priority,
+          attentionState: nextThread.priority.active === true ? "active" : nextThread.hasUnreadTurn ? "unread" : "idle"
+        };
+        metaPatch.priority = nextThread.priority;
+      }
+      state.thread = nextThread;
+      if (syncLive) dataController.mirrorThreadMetaToLiveStore(metaPatch, { broadcast });
+      syncTabState();
+    }
+    return true;
+  }
+
+  function applyPermissionMode(mode, revision = 0, { threadId = null, broadcast = true } = {}) {
+    if (disposed || typeof mode !== "string" || !mode) return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || state.thread?.id !== targetId) return false;
+    const currentRevision = Number.isSafeInteger(state.thread.permissionRevision) ? state.thread.permissionRevision : 0;
+    if (state.thread.permissionMode === mode && currentRevision >= revision) return false;
+    const nextPatch = { permissionMode: mode, permissionRevision: revision };
+    state.thread = {
+      ...state.thread,
+      ...nextPatch
+    };
+    dataController.mirrorThreadMetaToLiveStore(nextPatch, { broadcast });
+    return true;
+  }
+
+  function applyFastMode(enabled, { threadId = null, bumpVersion = true, broadcast = true } = {}) {
+    if (disposed) return false;
+    const targetId = threadId || currentThreadId();
+    const matchesCurrent = !threadId || currentThreadId() === targetId;
+    if (bumpVersion && matchesCurrent) {
+      state.fastModeVersion += 1;
+      if (typeof enabled === "boolean") state.notifiedFastMode = enabled;
+    }
+    if (typeof enabled === "boolean" && targetId && state.thread?.id === targetId) {
+      if (state.thread.fastMode !== enabled) {
+        state.thread = { ...state.thread, fastMode: enabled };
+        dataController.mirrorThreadMetaToLiveStore({ fastMode: enabled }, { broadcast });
+      }
+      return true;
+    }
+    return bumpVersion && matchesCurrent;
+  }
+
+  function applyCompaction(normalizedCompaction, { threadId = null } = {}) {
+    if (disposed || !normalizedCompaction) return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || state.thread?.id !== targetId) return false;
+    state.thread = { ...state.thread, compaction: normalizedCompaction };
+    dataController.mirrorThreadMetaToLiveStore({ compaction: normalizedCompaction }, { broadcast: false });
+    return true;
+  }
+
+  function applyScheduledMessagesSummary(summary, revision, { threadId = null, broadcast = true } = {}) {
+    if (disposed || !Number.isSafeInteger(revision)) return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || state.thread?.id !== targetId) return false;
+    if (revision < (state.thread.scheduledMessageRevision ?? -1)) return false;
+    const nextPatch = {
+      scheduledMessageSummary: summary,
+      scheduledMessageRevision: revision
+    };
+    state.thread = {
+      ...state.thread,
+      ...nextPatch
+    };
+    dataController.mirrorThreadMetaToLiveStore(nextPatch, { broadcast });
+    syncTabState(true);
+    return true;
+  }
+
+  function applySessionMetrics(metrics, { threadId = null } = {}) {
+    if (disposed || !metrics) return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || state.thread?.id !== targetId) return false;
+    state.thread = { ...state.thread, sessionMetrics: metrics };
+    dataController.mirrorThreadMetaToLiveStore({ sessionMetrics: metrics }, { broadcast: false });
+    return true;
+  }
+
+  function markThreadReadLocally({ threadId = null, expectedMessageVersion = null, broadcast = true } = {}) {
+    if (disposed) return false;
+    const targetId = threadId || currentThreadId();
+    if (!targetId || currentThreadId() !== targetId || state.thread?.id !== targetId) return false;
+    if (expectedMessageVersion !== null && expectedMessageVersion !== state.messageVersion) return false;
+    const hadUnread = state.thread.hasUnreadTurn === true;
+    state.readMarkVersion += 1;
+    state.thread = { ...state.thread, hasUnreadTurn: false };
+    dataController.mirrorThreadMetaToLiveStore({ hasUnreadTurn: false }, { broadcast });
+    syncTabState(true);
+    return hadUnread;
+  }
+
+  function resetNotifiedSnapshots({ bumpQueueVersion = false, clearQueueTracking = false } = {}) {
+    if (disposed) return;
+    state.notifiedTokenUsage = undefined;
+    state.notifiedGoal = undefined;
+    state.notifiedQuestions = null;
+    if (clearQueueTracking) {
+      state.notifiedStatus = null;
+      state.notifiedPassiveTurnId = undefined;
+      state.notifiedPassiveStartedAtMs = null;
+      state.notifiedQueue = null;
+      state.notifiedQueueEdits = null;
+      state.notifiedQueueRevision = null;
+      state.queueSnapshotVersion = null;
+      state.passiveReadPending = false;
+      if (state.retiredQueueEpochs instanceof Set) state.retiredQueueEpochs.clear();
+      else state.retiredQueueEpochs = new Set();
+    }
+    if (bumpQueueVersion) state.queueVersion += 1;
   }
 
   // 暴露给 pane-registry / media / events / session-composer / session-tools / shell 的统一面板对象
   const pane = {
     id: paneId,
     mode: paneMode,
-    isMainHost,
+    primaryMain: registerMain,
     capabilities,
     get threadId() { return state.threadId; },
     get bindingEpoch() { return state.bindingEpoch; },
@@ -1256,7 +1602,14 @@ export function createSessionPanel({
     widthAnchor,
     taskPlanScroll,
     get composerScroll() { return composerController?.composerScroll || null; },
+    get composer() { return composerController; },
     get composerController() { return composerController; },
+    get attachments() { return composerController?.attachments || null; },
+    clearAttachments: options => composerController?.attachments?.clear?.(options),
+    draftKey: () => composerController?.draftKey?.() || currentThreadId() || "",
+    draftSnapshot: () => composerController?.draftSnapshot?.() || null,
+    rememberDraft: () => composerController?.rememberDraft?.(),
+    restoreDraft: key => composerController?.restoreDraft?.(key),
     get visible() { return visible; },
     get disposed() { return disposed; },
     get backend() { return paneBackend(); },
@@ -1264,10 +1617,11 @@ export function createSessionPanel({
     isActiveThread: isPaneActiveThread,
     isReadOnly: isPaneReadOnly,
     hasInFlightRead: () => dataController.hasInFlightRead(),
+    getInFlightReadState: () => dataController.getInFlightReadState(),
     getDiagnostics: () => ({
       paneId,
       mode: paneMode,
-      isMainHost,
+      primaryMain: registerMain,
       capabilities,
       threadId: currentThreadId(),
       bindingEpoch: state.bindingEpoch,
@@ -1299,9 +1653,34 @@ export function createSessionPanel({
     clearBinding,
     setThread,
     setTurns,
+    setFollowMessages,
+    setHistoryScrollTop,
+    setSessionPlan,
+    setClaudeOrder,
+    bumpMessageVersion,
+    setThreadReadState,
+    resetTranscriptState,
     setHistoryState,
     hydrateFromSnapshot,
-    abortReads: reason => dataController.abortReads(reason),
+    patchThread,
+    applyQueueSnapshot: (messages, edits, snapshot = null, options = undefined) =>
+      dataController.applyQueueSnapshot(messages, edits, snapshot, options),
+    reloadQueue: () => dataController.reloadQueue(),
+    removeQueuedEditFromState,
+    applyGoalUpdate,
+    applyRequestsSnapshot,
+    applyAsyncQuestionResolved,
+    applyPermissionMode,
+    applyFastMode,
+    applyCompaction,
+    applyScheduledMessagesSummary,
+    applySessionMetrics,
+    markThreadReadLocally,
+    resetNotifiedSnapshots,
+    abortReads: reason => {
+      if (typeof abortMessageImageRefreshes === "function") abortMessageImageRefreshes({ pane });
+      dataController.abortReads(reason);
+    },
     renderMessages: (keep = true) => doRenderMessages(keep),
     scheduleMessages: (keep = true) => schedulePaneMessages(keep),
     scheduleHistoryLoad: (visibleItems = false) => schedulePaneHistoryLoad(visibleItems),
@@ -1314,7 +1693,6 @@ export function createSessionPanel({
     syncTabState,
     syncPresence,
     syncLiveStore: options => dataController.syncLiveStore(options),
-    syncHostMirrors,
     syncMetaBar: syncSubagentMetaBar,
     syncHistoryButtons,
     updateScrollControl,
@@ -1325,22 +1703,30 @@ export function createSessionPanel({
     updateComposer: (...args) => composerController?.updateComposer?.(...args),
     closeMenus: options => composerController?.closeMenus?.(options),
     refitMenus: () => composerController?.refitMenus?.(),
+    fitApprovalArea: () => composerController?.fitApprovalArea?.(),
+    cancelOptimization: () => composerController?.cancelOptimization?.(),
+    canRetryFailedTurn: (turn, lastRealTurn, backend) =>
+      composerController?.canRetryFailedTurn?.(turn, lastRealTurn, backend) === true,
+    isRetryingTurn: id => composerController?.isRetryingTurn?.(id) === true,
+    retryFailedTurn: turnId => composerController?.retryFailedTurn?.(turnId),
     handleEvent: (event, params, options) => dataController.handleEvent(event, params, options),
     handleBusEvent(packet) {
       if (disposed || !packet || typeof packet !== "object") return;
-      if (isMainHost) {
-        if (typeof packet.mainHandler === "function") packet.mainHandler(pane);
-        return;
-      }
       switch (packet.kind) {
         case "event":
-          dataController.handleEvent(packet.event, packet.params, { nativeError: packet.nativeError ?? null });
+          if (packet.nativeError?.terminal) flushStreamPacer(streamKeyPrefix);
+          dataController.handleEvent(packet.event, packet.params, {
+            nativeError: packet.nativeError ?? null,
+            ingestResult: packet.ingestResult ?? null,
+            editHandoff: packet.editHandoff ?? null
+          });
           break;
         case "scheduledMessages":
           dataController.handleScheduledMessagesChanged(packet.params);
           break;
         case "reload":
-          dataController.scheduleReload();
+          if (typeof callbacks.onBusReload === "function") callbacks.onBusReload(packet, pane);
+          else dataController.scheduleReload();
           break;
         case "connection":
           handleConnectionChange(packet.connected);
@@ -1348,15 +1734,23 @@ export function createSessionPanel({
         case "resync":
           handleResync(packet.params);
           break;
-        case "relatedThreadsChanged":
-          if (Array.isArray(packet.closedIds) && packet.closedIds.includes(currentThreadId())) handleClosed();
-          else if (paneMode === "side" && parentThreadId && parentThreadId === packet.parentThreadId) dataController.scheduleReload();
+        case "relatedThreadsChanged": {
+          const curId = currentThreadId();
+          const effectiveParent = parentThreadId || state.relatedView?.parentThreadId || null;
+          if (Array.isArray(packet.closedIds) && packet.closedIds.includes(curId)) {
+            handleClosed();
+          } else if ((paneMode === "side" || state.relatedView?.kind === "side")
+              && effectiveParent && effectiveParent === packet.parentThreadId) {
+            if (typeof callbacks.onRelatedThreadsChanged === "function") callbacks.onRelatedThreadsChanged(packet, pane);
+            else dataController.scheduleReload();
+          }
           break;
+        }
         case "closed":
           handleClosed();
           break;
         case "anchoredCompaction":
-          handleAnchoredCompaction(packet.params);
+          handleAnchoredCompaction(packet.params, { applied: packet.applied === true });
           break;
         case "requestsChanged":
           dataController.handleRequestsChanged(packet.event, packet.params, packet.detail);
@@ -1368,7 +1762,7 @@ export function createSessionPanel({
           dataController.handleQueueChanged(packet.params);
           break;
         case "reverted":
-          handleReverted();
+          handleReverted(packet);
           break;
         case "sentDisplayFinished":
           composerController?.renderQueueArea?.();
@@ -1378,94 +1772,155 @@ export function createSessionPanel({
           break;
       }
     },
-    handleReceiptResult(receiptEvent) {
+    async handleReceiptResult(receiptEvent) {
       if (disposed || !receiptEvent || typeof receiptEvent !== "object") return;
-      if (isMainHost) {
-        if (typeof receiptEvent.mainHandler === "function") receiptEvent.mainHandler(pane);
-        return;
-      }
+      const id = currentThreadId();
+      const readMeta = receiptEvent.paneQueueReadMeta instanceof Map ? receiptEvent.paneQueueReadMeta.get(pane) : null;
+      const submitToken = receiptEvent.submitBindingTokens && typeof receiptEvent.submitBindingTokens === "object"
+        ? (receiptEvent.submitBindingTokens[paneId] ?? (registerMain ? receiptEvent.submitSelectionToken : null))
+        : (registerMain ? receiptEvent.submitSelectionToken : null);
+      const sameSubmitBinding = !submitToken || submitToken === state.bindingToken;
+      const sameBinding = sameSubmitBinding && (!readMeta || readMeta.token === state.bindingToken);
+      const queueUnchanged = !readMeta || readMeta.version === state.queueVersion;
       switch (receiptEvent.kind) {
         case "queue_completed": {
-          const id = currentThreadId();
           const res = receiptEvent.result;
+          let queueOutcome = { decision: "ignore", needsReload: false };
           if (state.thread?.id === id) {
-            const nextRev = Number.isSafeInteger(res?.queueRevision) ? res.queueRevision : null;
-            const currentRev = state.thread.queueRevision;
-            const stale = nextRev != null && Number.isSafeInteger(currentRev) && nextRev < currentRev;
-            if (!stale) {
-              if (Array.isArray(res?.queuedMessages)) {
-                state.queueVersion++;
-                state.notifiedQueue = res.queuedMessages;
-                if (Array.isArray(res.queuedEdits)) state.notifiedQueueEdits = res.queuedEdits;
-                if (nextRev != null) state.notifiedQueueRevision = nextRev;
-                state.thread = {
-                  ...state.thread,
-                  queuedMessages: res.queuedMessages,
-                  ...(Array.isArray(res.queuedEdits) ? { queuedEdits: res.queuedEdits } : {}),
-                  ...(nextRev != null ? { queueRevision: nextRev } : {})
-                };
-                dataController.syncLiveStore({ broadcast: true });
-              } else if (["steerQueued", "removeQueued"].includes(receiptEvent.action) && receiptEvent.payload?.messageId) {
-                const filtered = (state.thread.queuedMessages || []).filter(msg => msg?.id !== receiptEvent.payload.messageId);
-                state.queueVersion++;
-                state.notifiedQueue = filtered;
-                state.thread = { ...state.thread, queuedMessages: filtered };
-                dataController.syncLiveStore({ broadcast: true });
+            const canApply = (sameBinding && queueUnchanged) || isVersionedQueueSnapshot(res);
+            if (canApply) {
+              const nextMessages = Array.isArray(res?.queuedMessages)
+                ? res.queuedMessages
+                : (["steerQueued", "removeQueued"].includes(receiptEvent.action) && receiptEvent.payload?.messageId
+                  ? (state.thread.queuedMessages || []).filter(msg => msg?.id !== receiptEvent.payload.messageId)
+                  : null);
+              if (nextMessages) {
+                queueOutcome = dataController.applyQueueSnapshot(nextMessages, res?.queuedEdits, res, {
+                  authoritative: false,
+                  threadId: id,
+                  render: false,
+                  broadcast: false
+                });
               }
             }
           }
-          if (receiptEvent.action === "steerQueued" && typeof receiptEvent.confirmSendDisplay === "function") {
-            receiptEvent.confirmSendDisplay(receiptEvent.payload, receiptEvent.result, { steering: true, paneTurns: state.turns });
-          }
+          callbacks.onReceiptSettled?.(receiptEvent, pane);
           composerController?.renderQueueArea?.();
           composerController?.updateComposer?.();
           schedulePaneMessages();
-          void dataController.reloadThread().catch(() => {});
+          if (receiptEvent.action === "steerQueued") {
+            if (queueOutcome.needsReload) {
+              void dataController.reloadQueue().catch(error => receiptEvent.onRefreshError?.(error));
+            }
+            void dataController.reloadThread().catch(error => receiptEvent.onRefreshError?.(error));
+          } else {
+            void dataController.reloadQueue().catch(error => receiptEvent.onRefreshError?.(error));
+            if (receiptEvent.action === "resumeQueued" && !isPaneActiveThread()) {
+              if (typeof callbacks.onQueueRemovedReload === "function") callbacks.onQueueRemovedReload(pane);
+              else dataController.scheduleReload();
+            }
+          }
           break;
         }
         case "queue_failed":
+          callbacks.onReceiptSettled?.(receiptEvent, pane);
           composerController?.renderQueueArea?.();
           composerController?.updateComposer?.();
           if (["pauseQueued", "resumeQueued"].includes(receiptEvent.action)) {
-            void dataController.reloadThread().catch(() => {});
+            void dataController.reloadQueue().catch(error => receiptEvent.onRefreshError?.(error));
           }
           break;
-        case "send_settled":
+        case "send_settled": {
+          if (receiptEvent.action === "editMessage" && receiptEvent.completed) {
+            if (!receiptEvent.editHandoff || receiptEvent.editHandoff.needsFullSelect) {
+              if (typeof callbacks.onForceSelectThread === "function") await callbacks.onForceSelectThread(id);
+              else await dataController.reloadThread();
+            } else {
+              await dataController.reloadThread();
+            }
+            composerController?.updateComposer?.();
+            break;
+          }
+          if (receiptEvent.action === "editMessage" && !receiptEvent.completed && receiptEvent.editFailedAfterRevert) {
+            if (typeof callbacks.onForceSelectThread === "function") await callbacks.onForceSelectThread(id);
+            else await dataController.reloadThread();
+            composerController?.updateComposer?.();
+            break;
+          }
           if (receiptEvent.completed && receiptEvent.action === "send" && !receiptEvent.queued
               && typeof receiptEvent.confirmSendDisplay === "function") {
             receiptEvent.confirmSendDisplay(receiptEvent.payload, receiptEvent.result, { paneTurns: state.turns });
             schedulePaneMessages();
           }
-          composerController?.updateComposer?.();
-          void dataController.reloadThread().catch(() => {});
+          if (!receiptEvent.queued) {
+            const canCheckSync = receiptEvent.completed && typeof sendSyncSatisfied === "function";
+            const syncSubmission = canCheckSync ? {
+              payload: receiptEvent.payload,
+              phase: "syncing",
+              threadId: id,
+              turnId: receiptEvent.result?.turnId || null,
+              clientUserMessageId: receiptEvent.payload?.clientUserMessageId || null,
+              sendDisplay: typeof sentMessageDisplayFor === "function"
+                ? sentMessageDisplayFor({ clientId: receiptEvent.payload?.clientUserMessageId }, id) : null,
+              release: null
+            } : null;
+            const alreadySynced = !!(syncSubmission && sendSyncSatisfied(syncSubmission, {
+              creating: state.creating,
+              selectedId: id,
+              thread: state.thread,
+              turns: state.turns,
+              active: isPaneActiveThread()
+            }));
+            if (alreadySynced) {
+              composerController?.updateComposer?.();
+              void dataController.reloadThread().catch(() => {});
+            } else if (syncSubmission && typeof beginReceiptActivity === "function") {
+              const finishSync = beginReceiptActivity(receiptEvent.payload, "send", syncSubmission);
+              syncSubmission.release = finishSync;
+              composerController?.updateComposer?.();
+              try { await dataController.reloadThread(); }
+              catch {}
+              finally { finishSync(); }
+            } else {
+              composerController?.updateComposer?.();
+              await dataController.reloadThread().catch(() => {});
+            }
+          } else {
+            composerController?.updateComposer?.();
+          }
           break;
+        }
         case "steer_404_confirmed": {
-          const id = currentThreadId();
           const res = receiptEvent.result;
+          let needsQueueReload = false;
           if (state.thread?.id === id) {
-            if (Array.isArray(res?.queuedMessages)) {
-              state.queueVersion++;
-              state.notifiedQueue = res.queuedMessages;
-              if (Array.isArray(res.queuedEdits)) state.notifiedQueueEdits = res.queuedEdits;
-              if (Number.isSafeInteger(res.queueRevision)) state.notifiedQueueRevision = res.queueRevision;
-              state.thread = {
-                ...state.thread,
-                queuedMessages: res.queuedMessages,
-                ...(Array.isArray(res.queuedEdits) ? { queuedEdits: res.queuedEdits } : {}),
-                ...(Number.isSafeInteger(res.queueRevision) ? { queueRevision: res.queueRevision } : {})
-              };
-              dataController.syncLiveStore({ broadcast: true });
+            const canApply = (sameBinding && queueUnchanged) || isVersionedQueueSnapshot(res);
+            if (!canApply) {
+              needsQueueReload = true;
+            } else if (Array.isArray(res?.queuedMessages)) {
+              const outcome = dataController.applyQueueSnapshot(res.queuedMessages, res.queuedEdits, res, {
+                authoritative: false,
+                threadId: id,
+                render: false,
+                broadcast: false
+              });
+              if (outcome.needsReload) needsQueueReload = true;
             } else if (receiptEvent.payload?.messageId) {
               const filtered = (state.thread.queuedMessages || []).filter(msg => msg?.id !== receiptEvent.payload.messageId);
-              state.queueVersion++;
-              state.notifiedQueue = filtered;
-              state.thread = { ...state.thread, queuedMessages: filtered };
-              dataController.syncLiveStore({ broadcast: true });
+              const outcome = dataController.applyQueueSnapshot(filtered, res?.queuedEdits, res, {
+                authoritative: false,
+                threadId: id,
+                render: false,
+                broadcast: false
+              });
+              if (outcome.needsReload) needsQueueReload = true;
             }
           }
+          callbacks.onReceiptSettled?.(receiptEvent, pane);
           composerController?.renderQueueArea?.();
           composerController?.updateComposer?.();
           schedulePaneMessages();
+          if (needsQueueReload) void dataController.reloadQueue().catch(() => {});
           void dataController.reloadThread().catch(() => {});
           break;
         }
@@ -1475,7 +1930,7 @@ export function createSessionPanel({
             schedulePaneMessages();
           }
           composerController?.updateComposer?.();
-          void dataController.reloadThread().catch(() => {});
+          await dataController.reloadThread().catch(() => {});
           break;
         default:
           break;
@@ -1500,7 +1955,7 @@ export function createSessionPanel({
       if (!visible) return;
       composerController?.onPageVisible?.();
       syncPresence();
-      if (opened && connected && !dataController.isEnded() && !isMainHost) {
+      if (opened && connected && !dataController.isEnded() && capabilities.poll) {
         dataController.scheduleReload(120);
         dataController.schedulePoll();
         dataController.maybeCheckPendingCompaction();
@@ -1580,7 +2035,6 @@ export function createSessionPanel({
       if (disposed || !id || typeof nextTitle !== "string" || !nextTitle.trim()) return;
       if (!state.thread) state.thread = { id, title: nextTitle.trim(), viewKind: paneMode };
       else if (state.thread.title !== nextTitle.trim()) state.thread = { ...state.thread, title: nextTitle.trim() };
-      syncHostMirrors();
     },
     focusComposer() {
       if (disposed || !visible || !capabilities.writable || !composerController) return false;
@@ -1615,7 +2069,7 @@ export function createSessionPanel({
         return;
       }
       visible = true;
-      if (isMainHost && !id) return;
+      if (!id) return;
       if (capabilities.readReceipts) dataController.setPendingOpenRead(true);
       syncReceiptNotices();
       // 标签恢复可见：合并隐藏期间累积数据，1 帧内恢复展示，并精确还原非贴底阅读位置、在线租约与已读确认。
@@ -1642,7 +2096,7 @@ export function createSessionPanel({
       updateScrollControl();
       syncPresence();
       syncTabState(true);
-      if (opened && !dataController.isEnded() && !isMainHost) {
+      if (opened && !dataController.isEnded() && capabilities.poll) {
         void dataController.reloadThread().catch(() => {});
         dataController.schedulePoll();
         dataController.maybeCheckPendingCompaction();
@@ -1650,18 +2104,19 @@ export function createSessionPanel({
       if (capabilities.readReceipts && state.historyInitialized && !state.historyError
           && !state.transcriptChecking && !isPaneActiveThread() && state.thread?.hasUnreadTurn === true && id) {
         dataController.setPendingOpenRead(false);
-        void markVisibleThreadRead(id, isMainHost ? { opened: true } : { opened: true, pane }).catch(() => {});
+        if (callbacks.onReachedBottomRead) callbacks.onReachedBottomRead(id, { opened: true });
+        else void markVisibleThreadRead(id, { opened: true, pane }).catch(() => {});
       }
     },
-    dispose() {
+    dispose({ sync = true } = {}) {
       if (disposed) return;
-      const id = currentThreadId();
-      const scope = activeScope();
-      // 必须在 disposed = true 之前落盘到 liveStore，否则 isScopeValid() 立即拦截导致最后滚动位置丢失。
-      dataController.syncLiveStore();
+      // 必须在 disposed = true 之前落盘到 liveStore，否则 isScopeValid() 立即拦截导致最后滚动位置丢失；
+      // 登出或切换授权销毁时传 { sync: false }，绝不把刚清空的敏感会话复活写回内存 liveStore。
+      if (sync !== false && session) dataController.syncLiveStore();
       disposed = true;
       visible = false;
       lifecycleAbort.abort();
+      if (typeof abortMessageImageRefreshes === "function") abortMessageImageRefreshes({ pane });
       dataController.dispose();
       clearPendingStreamItems();
       if (messageFrame != null && typeof cancelAnimationFrame === "function") {
@@ -1675,7 +2130,7 @@ export function createSessionPanel({
       releasePaneSidePresence(paneId);
       if (streamKeyPrefix) unregisterStreamPacerListener(paneId);
       clearStreamPacer(streamKeyPrefix);
-      if (!isMainHost) unregisterActivityMap(state.renderedActivities);
+      unregisterActivityMap(state.renderedActivities);
       for (const activity of state.renderedActivities.values()) {
         for (const group of activity?.commandGroups?.values?.() || []) {
           group?.commandGroupState?.cancelTransition?.();
@@ -1698,31 +2153,31 @@ export function createSessionPanel({
       if (messagesEl) messagesEl.onscroll = null;
       if (scrollToBottomBtn) scrollToBottomBtn.onclick = null;
       paneCloseOwnedMediaPreview();
-      if (isMainHost) unregisterMainConversationPane(pane);
+      if (registerMain) unregisterMainConversationPane(pane);
       else unregisterConversationPane(pane);
       releaseOwnedLease({ prune: true });
       if (!attachedToHost) root.remove();
+      else if (root?.dataset) {
+        root.dataset.threadId = "";
+        root.dataset.bindingEpoch = "0";
+      }
     }
   };
 
-  if (isMainHost) {
-    registerMainConversationPane(pane);
-    syncHostMirrors();
-  } else {
-    registerConversationPane(pane);
-    registerActivityMap(state.renderedActivities);
-    registerStreamPacerListener(paneId, dirtyKeys => {
-      if (!Array.isArray(dirtyKeys)) {
-        if (!disposed) schedulePaneMessages();
-        return;
-      }
-      const mine = dirtyKeys.filter(key => key.startsWith(streamKeyPrefix));
-      if (mine.length) flushStreamingTickFor(buildRenderContext(), mine);
-    });
-  }
+  if (registerMain) registerMainConversationPane(pane);
+  else registerConversationPane(pane);
+  registerActivityMap(state.renderedActivities);
+  registerStreamPacerListener(paneId, dirtyKeys => {
+    if (!Array.isArray(dirtyKeys)) {
+      if (!disposed) schedulePaneMessages();
+      return;
+    }
+    const mine = dirtyKeys.filter(key => key.startsWith(streamKeyPrefix));
+    if (mine.length) flushStreamingTickFor(buildRenderContext(), mine);
+  });
 
   if (capabilities.writable && capabilities.composer && typeof mountComposer === "function") {
-    composerController = mountComposer(pane, capabilities);
+    composerController = mountComposer(pane, capabilities, { deferInitialUpdate: true });
     if (composerController?.refs && typeof composerController.refs === "object") {
       Object.assign(refs, composerController.refs);
     }
@@ -1744,5 +2199,6 @@ export function createSessionPanel({
   }
   syncSubagentMetaBar();
   constructed = true;
+  if (!registerMain && composerController) composerController.updateComposer?.();
   return pane;
 }

@@ -1,6 +1,6 @@
 // 主会话与多实例会话输入区共享的纯业务规则与浮层几何算法（单一权威源）：
 // 仅依赖 ui/ 常量与定位辅助，不读取全局 DOM #id 或模块单例状态，
-// 供 composer.js / model-choice.js / scheduled-message.js / composer-menus.js 与 session-composer 系列复用。
+// 供 model-choice.js / scheduled-message.js / composer-menus.js 与 session-composer 系列复用。
 
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH } from "../../ui/menu-parts.js";
 import { menuHorizontalLeft } from "../../ui/position.js";
@@ -9,9 +9,14 @@ export function isPersistentSideThread(thread) {
   return thread?.ephemeral === false;
 }
 
-export function supportsSessionGoalComposer(thread) {
-  // 用户明确要求：临时侧边会话不包含目标模式，仅能力显式开启的持久侧边支持。
-  return isPersistentSideThread(thread) && thread?.capabilities?.goalComposer === true;
+export function supportsSessionGoalComposer(thread, { creating = false, fixedThread = false } = {}) {
+  if (creating) return true;
+  if (!thread) return !fixedThread;
+  if (fixedThread || thread.serviceSide === true || typeof thread.ephemeral === "boolean") {
+    // 用户明确要求：临时侧边会话不包含目标模式，仅能力显式开启的持久侧边支持。
+    return isPersistentSideThread(thread) && thread?.capabilities?.goalComposer === true;
+  }
+  return true;
 }
 
 export function sessionHasUnfinishedGoal(thread) {
@@ -26,6 +31,9 @@ export function isThreadOwnedElsewhere(thread) {
   return thread?.externalWriter === true;
 }
 
+// 用户要求在“已在另一个应用中打开”提示旁提供“关闭其他占用”，并且 Elves 本机客户端、网页、PWA、手机和 Android 一样显示，
+// 不做设备特殊处理：条件只有服务端声明能力（让内置旧网页包连到旧后台时不显示会 404 的按钮）、会话带有服务端核对出的
+// 外部持有者清单（只有 Claude 会话提供，Codex 的占用提示仍只有重试）、设备不是只读授权。
 export function isThreadReleasableElsewhere(thread, currentSession) {
   return isThreadOwnedElsewhere(thread)
     && currentSession?.capabilities?.releaseExternalHolders === true
@@ -92,7 +100,8 @@ export function evaluateFastModePolicy({
   const preferenceKnown = typeof preference === "boolean";
   const supported = directoryReady && availability?.available === true && modelSupported && preferenceKnown;
   // 服务已保存的 Fast 在管理员随后禁用时仍允许关闭，避免后续发送因旧偏好一直受阻；不能借此开启。
-  const canDisable = directoryReady && serviceFastMode === true && preference === true;
+  // 实际请求模型不支持（非 GPT）时必须隐藏按钮，不能借旧偏好开放入口。
+  const canDisable = directoryReady && modelSupported && serviceFastMode === true && preference === true;
   const reason = !directoryReady ? (modelLoadError || "正在读取模型目录")
     : !modelSupported ? "当前请求模型不是 GPT，不能开启 Fast"
       : availability?.available !== true ? (availability?.reason || "当前实例暂未提供 Fast 配置")
@@ -146,9 +155,32 @@ export function readSlashQuery(prompt) {
     : null;
 }
 
-export function parseGoalPrefix(value) {
-  const match = /^\/goal(?:\s+|$)/i.exec(String(value || ""));
-  return match ? { end: match[0].length } : null;
+export function parseGoalPrefix(value, backend = "codex") {
+  // Antigravity 原生仅识别精确 `/goal`（允许前导空白与后端 trim 规则保持一致），不把 `/gooal` 当作目标前缀；
+  // Codex/Claude 保留 `/gooal` 容错前缀。
+  const pattern = backend === "antigravity" ? /^\s*(\/goal)(?=\s|$)\s*/i : /^(\/go+al)(?=\s|$)\s*/i;
+  const match = pattern.exec(String(value ?? ""));
+  if (!match) return null;
+  const tokenEnd = match[0].indexOf(match[1]) + match[1].length;
+  return { start: 0, end: match[0].length, tokenEnd };
+}
+
+export function resolveTypedGoalPrefix(text, {
+  backend = "codex",
+  backendGoalReady = true,
+  selectedSkills = [],
+  unsupportedGoalControl = null
+} = {}) {
+  if (!backendGoalReady) return null;
+  if (backend === "antigravity" && typeof unsupportedGoalControl === "function" && unsupportedGoalControl(text)) {
+    return null;
+  }
+  const raw = parseGoalPrefix(text, backend);
+  if (!raw) return null;
+  if (Array.isArray(selectedSkills) && selectedSkills.some(skill => (skill._offset ?? 0) < raw.tokenEnd)) {
+    return null;
+  }
+  return { start: raw.start, end: raw.end, tokenEnd: raw.tokenEnd };
 }
 
 export function resolveSessionSkillContext(threadId, backend, instanceId) {
@@ -256,7 +288,9 @@ export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty
 
 export function buildComposerAddMenuOptions({
   readOnly = false,
+  inlineDescriptions = false,
   scheduledSupported = false,
+  scheduledDisabled = null,
   selectedScheduledAt = null,
   scheduledLabel = "",
   onOpenSchedule = null,
@@ -267,6 +301,7 @@ export function buildComposerAddMenuOptions({
   goalSupported = false,
   selectedGoal = null,
   goalDisabled = false,
+  goalDescription = "",
   renderGoalIcon = null,
   onToggleGoal = null,
   localFilesSupported = false,
@@ -275,18 +310,38 @@ export function buildComposerAddMenuOptions({
   imagesDisabled = false,
   onChooseImages = null
 } = {}) {
+  // 用户指定左侧“+”菜单从上到下为定时发送、压缩、目标、文件和文件夹、图片；本机文件入口仍仅在支持原生选择器的独立客户端显示。
   const options = [];
+  const schedDisabled = scheduledDisabled != null ? Boolean(scheduledDisabled) : readOnly;
   if (scheduledSupported) {
-    options.push({
+    options.push(inlineDescriptions ? {
+      value: "scheduled",
+      label: "定时发送",
+      icon: "recent",
+      // 用户要求定时发送的说明与“目标”一致，紧跟名称同行显示；未设置与已选时间都复用公共菜单排列。
+      description: selectedScheduledAt ? scheduledLabel : "设置未来 24 小时内的发送时间",
+      descriptionPlacement: "inline",
+      disabled: schedDisabled,
+      action: () => onOpenSchedule?.()
+    } : {
       value: "schedule",
       label: selectedScheduledAt ? `修改定时发送（${scheduledLabel}）` : "定时发送",
       icon: "recent",
-      disabled: readOnly,
+      disabled: schedDisabled,
       action: () => onOpenSchedule?.()
     });
   }
   if (compactSupported) {
-    options.push({
+    options.push(inlineDescriptions ? {
+      value: "compact",
+      label: "压缩",
+      icon: "compactContext",
+      // 用户要求“＋”中的压缩与目标保留同行说明，其字号和图标仍由公共菜单统一计算。
+      description: compactUsageText,
+      descriptionPlacement: "inline",
+      disabled: readOnly || compactDisabled,
+      action: () => onTriggerCompaction?.()
+    } : {
       value: "compact",
       label: `压缩上下文${compactUsageText}`,
       icon: "compactContext",
@@ -295,7 +350,15 @@ export function buildComposerAddMenuOptions({
     });
   }
   if (goalSupported) {
-    options.push({
+    options.push(inlineDescriptions ? {
+      value: "goal",
+      label: "目标",
+      icon: "target",
+      description: goalDescription || "设置要持续追求的目标",
+      descriptionPlacement: "inline",
+      disabled: readOnly || goalDisabled,
+      action: () => onToggleGoal?.()
+    } : {
       value: "goal",
       label: selectedGoal ? "取消目标模式" : "目标模式",
       renderIcon: () => renderGoalIcon?.(),
@@ -304,7 +367,14 @@ export function buildComposerAddMenuOptions({
     });
   }
   if (localFilesSupported) {
-    options.push({
+    options.push(inlineDescriptions ? {
+      value: "files",
+      label: "文件和文件夹",
+      icon: "folderClosed",
+      disabled: readOnly || localFilesDisabled,
+      // 用户要求点击一级菜单直接打开系统选择窗口，文件和文件夹无需先选类型。
+      action: () => onChooseLocalFiles?.()
+    } : {
       value: "files",
       label: "添加文件或文件夹",
       icon: "folderClosed",
@@ -313,7 +383,13 @@ export function buildComposerAddMenuOptions({
       action: () => onChooseLocalFiles?.()
     });
   }
-  options.push({
+  options.push(inlineDescriptions ? {
+    value: "images",
+    label: "图片",
+    icon: "image",
+    disabled: readOnly || imagesDisabled,
+    action: () => onChooseImages?.()
+  } : {
     value: "images",
     label: "添加图片",
     icon: "image",

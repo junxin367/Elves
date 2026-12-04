@@ -6,36 +6,31 @@ import { copyText } from "../../ui/clipboard.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
-import { mutate, reloadThread, renderItem, renderQueueArea, selectThread, updateComposer } from "../../core/actions.js";
-import { replaceMainSessionTurns, updateMainSessionThread } from "../../core/main-session-bridge.js";
-import { getMainConversationPane } from "../../core/pane-registry.js";
-import {
-  busy, connected, creating, selectedId, selectionVersion, session, stopping, thread, turns
-} from "../../core/state.js";
+import { renderItem, renderQueueArea, selectThread } from "../../core/actions.js";
+import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
+import { busy, connected, session, stopping } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
+import { blockingRequestState, replaceBlockingRequests } from "../approval-state.js";
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
 import { resizeEditorInput } from "../composer/prompt-editor.js";
 import { skillRenderVersion } from "../composer/skill-catalog.js";
 import { compactionLocked } from "./compaction.js";
 import { forkAvailable, forkThread } from "./fork.js";
 import {
-  clearThreadInlineError, followMessages, historyCursor, historyError, historyInitialized, historyLoadButton,
-  itemVersions, legacySentDisplayTurn, messageFrame, messageVersion, partialItems, renderTurnPlan, renderedItems, renderedTurns,
-  restoreClaudeHistoryOrder, setFollowMessages, setHistoryCursor, setHistoryInitialized, setHistoryScrollTop,
-  setMessageFrame, setMessageVersion, sessionPlan, setRecentHistoryPage, setSessionPlan, setTranscriptChecking,
-  syncHistoryButtons, threadInlineError, turnFieldVersions, turnVersions, updateScrollControl, visibleMessageAnchor
+  historyLoadButton, legacySentDisplayTurn, messageFrame, renderTurnPlan,
+  setMessageFrame, setRecentHistoryPage, syncHistoryButtons, threadInlineError, updateScrollControl,
+  visibleMessageAnchor
 } from "./history-state.js";
 import { historyPlaceholder, loadHistory, scheduleHistoryLoad } from "./history.js";
-import { getLiveThreadStore, removeLiveThreadStore, takeLiveThreadView } from "./live-store.js";
+import { cloneTurnsMap, getLiveThreadStore, removeLiveThreadStore, takeLiveThreadView } from "./live-store.js";
 import { feedStreamText, pruneStreamPacer, seedStreamPacerFromTurns, streamPacerRenderState } from "./stream-pacer.js";
 import { pending } from "./pending-state.js";
-import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "./receipt-context.js";
 import { relatedReturnTranscript, setRelatedReturnTranscript, welcomeNode } from "./selection-state.js";
 import {
   compactionAfterTurn, replaceTranscriptEvents, transcriptEventTypes
 } from "./transcript-events.js";
 import {
-  computeRetryChainState, isRetryableTurnError, nativeTurnErrorTexts, renderTurnErrorNotice,
+  computeRetryChainState, nativeTurnErrorTexts, renderTurnErrorNotice,
   turnErrorSignature
 } from "./turn-error.js";
 import {
@@ -59,101 +54,10 @@ import {
   activeBackend, claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope, subagentsEnabled,
   threadForkAllowed, threadReadOnly
 } from "../session/capabilities.js";
-import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { relatedSessionView, relatedThreadViews, setRelatedSessionView } from "../session/related-state.js";
 import { syncRelatedSessionLayout } from "../session/related.js";
 import { currentThreadDisplay, readScope } from "../session/thread-cache.js";
 import { composerScroll, messagesWidthAnchor } from "../shell-state.js";
-import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
-
-const retryingTurnKeys = new Set();
-
-function retryKey(threadId, turnId) {
-  return `${threadId || ""}:${turnId || ""}`;
-}
-
-function canRetryFailedTurn(turn, lastRealTurn, backend) {
-  // 用户明确要求：仅在支持原生空输入续跑的 Codex 实例显示重试按钮，且只对最新轮次的限额/过载失败开放；
-  // Claude 与 Antigravity 绝不显示重试按钮。正在提交本次重试期间保留按钮于禁用加载态，避免界面闪烁跳动。
-  const retryingCurrent = retryingTurnKeys.has(retryKey(selectedId, turn?.id));
-  const instanceReady = typeof sessionInstanceEnabled !== "function"
-    || typeof activeInstanceId !== "function"
-    || sessionInstanceEnabled(activeInstanceId());
-  const deletionFree = (typeof threadDeletionLocked !== "function" || !threadDeletionLocked(selectedId))
-    && (typeof threadDeleted !== "function" || !threadDeleted(selectedId));
-  return backend === "codex"
-    && session?.capabilities?.codexTurnRetry === true
-    && !!selectedId
-    && thread?.id === selectedId
-    && connected
-    && instanceReady
-    && deletionFree
-    && !threadReadOnly(selectedId)
-    && (!busy || retryingCurrent)
-    && !stopping
-    && !pending
-    && !compactionLocked()
-    && !isActiveThread()
-    && !(thread?.requests?.length)
-    && turn === lastRealTurn
-    && (turn?.status === "failed" || !!turn?.error)
-    && isRetryableTurnError(turn?.error);
-}
-
-async function retryFailedTurn(threadId, turnId) {
-  const key = retryKey(threadId, turnId);
-  if (!threadId || !turnId || retryingTurnKeys.has(key) || threadId !== selectedId || !connected
-      || busy || stopping || pending || compactionLocked() || isActiveThread() || threadReadOnly(threadId)
-      || (typeof threadDeletionLocked === "function" && threadDeletionLocked(threadId))
-      || (typeof threadDeleted === "function" && threadDeleted(threadId))
-      || (typeof sessionInstanceEnabled === "function" && typeof activeInstanceId === "function"
-        && !sessionInstanceEnabled(activeInstanceId()))) return;
-  const version = selectionVersion, scope = privateInputScope(session);
-  const owner = typeof captureReceiptOwner === "function" ? captureReceiptOwner({ threadId }) : null;
-  const finishActivity = typeof beginReceiptActivity === "function"
-    ? beginReceiptActivity(owner?.payload || { threadId }, "retry") : () => {};
-  retryingTurnKeys.add(key);
-  clearThreadInlineError(threadId);
-  scheduleMessages();
-  updateComposer();
-  let started = false;
-  try {
-    await mutate("retryTurn", { threadId, expectedFailedTurnId: turnId });
-    started = true;
-  } catch (error) {
-    if (scope === privateInputScope(session) && !error?.pendingFeedback) {
-      if (owner && typeof receiptNotice === "function") receiptNotice(owner, error?.message || "重试失败", true);
-      else notice(error?.message || "重试失败", true);
-    }
-  } finally {
-    retryingTurnKeys.delete(key);
-    finishActivity();
-    scheduleMessages();
-    updateComposer();
-  }
-  if (started && scope === privateInputScope(session) && version === selectionVersion && selectedId === threadId) {
-    try {
-      await reloadThread();
-    } catch {
-      // 重试已成功启动，后续刷新失败交由实时流和常规重连补齐，不误报“重试失败”。
-    }
-  }
-}
-
-function renderTurnError(error, turn = {}, { nativeTexts = nativeTurnErrorTexts(error), canRetry = false, existing = null } = {}) {
-  const key = retryKey(selectedId, turn?.id);
-  const retrying = canRetry && retryingTurnKeys.has(key);
-  if (existing && typeof turnErrorSignature === "function") {
-    const signature = turnErrorSignature(error, { nativeTexts, canRetry, retrying });
-    if (existing.dataset?.errorSignature === signature) return existing;
-  }
-  return renderTurnErrorNotice(error, {
-    nativeTexts,
-    canRetry,
-    retrying,
-    onRetry: canRetry ? () => void retryFailedTurn(selectedId, turn.id) : null
-  });
-}
 
 let pendingStreamItemFrame = null;
 let pendingStreamSelection = null;
@@ -183,8 +87,9 @@ function flushPendingStreamItems() {
   pendingStreamItemFrame = null;
   const expected = pendingStreamSelection;
   pendingStreamSelection = null;
+  const mainState = readMainSessionState();
   if (messageFrame != null || !pendingStreamItems.size
-      || (expected && (expected.selectedId !== selectedId || expected.selectionVersion !== selectionVersion))) {
+      || (expected && (expected.selectedId !== mainState.selectedId || expected.selectionVersion !== mainState.selectionVersion))) {
     pendingStreamItems.clear();
     return;
   }
@@ -192,11 +97,11 @@ function flushPendingStreamItems() {
   pendingStreamItems.clear();
   const root = $("#messages");
   if (!root) return;
-  const bottom = followMessages && !composerScroll?.collapsed;
+  const bottom = mainState.followMessages && !composerScroll?.collapsed;
   const oldTop = root.scrollTop;
   let needsFullRender = false;
   for (const [key, nextItem] of entries) {
-    const cached = renderedItems.get(key);
+    const cached = mainState.renderedItems.get(key);
     if (!cached || !cached.node?.isConnected) {
       needsFullRender = true;
       break;
@@ -215,7 +120,7 @@ function flushPendingStreamItems() {
   }
   if (bottom) root.scrollTop = root.scrollHeight;
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop);
-  setHistoryScrollTop(root.scrollTop);
+  getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
   updateScrollControl();
 }
 
@@ -229,8 +134,9 @@ export function scheduleStreamItemUpdate(turnId, item) {
     return;
   }
   if (!turnId || !item?.id) { scheduleMessages(); return; }
+  const mainState = readMainSessionState();
   const key = `${turnId}:${item.id}`;
-  const cached = renderedItems.get(key);
+  const cached = mainState.renderedItems.get(key);
   if (!cached || !cached.node?.isConnected || cached.item?.type !== item.type) {
     scheduleMessages();
     return;
@@ -254,7 +160,7 @@ export function scheduleStreamItemUpdate(turnId, item) {
     }
     if (messageFrame == null && typeof requestAnimationFrame === "function") {
       pendingStreamItems.set(key, item);
-      pendingStreamSelection = { selectedId, selectionVersion };
+      pendingStreamSelection = { selectedId: mainState.selectedId, selectionVersion: mainState.selectionVersion };
       if (pendingStreamItemFrame == null) pendingStreamItemFrame = requestAnimationFrame(flushPendingStreamItems);
       return;
     }
@@ -286,11 +192,12 @@ export function flushStreamingTick(dirtyKeys) {
   }
   const root = $("#messages");
   if (!root) return;
-  const bottom = followMessages && !composerScroll?.collapsed;
+  const mainState = readMainSessionState();
+  const bottom = mainState.followMessages && !composerScroll?.collapsed;
   const oldTop = root.scrollTop;
   let needsFullRender = false;
   for (const key of dirtyKeys) {
-    const cached = renderedItems.get(key);
+    const cached = mainState.renderedItems.get(key);
     if (!cached || !cached.node?.isConnected) {
       needsFullRender = true;
       break;
@@ -321,7 +228,7 @@ export function flushStreamingTick(dirtyKeys) {
   }
   if (bottom) root.scrollTop = root.scrollHeight;
   if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop);
-  setHistoryScrollTop(root.scrollTop);
+  getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
   updateScrollControl();
 }
 export function flushStreamingTickFor(pane, dirtyKeys) {
@@ -335,7 +242,7 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
   const prefix = pane.streamKeyPrefix || "";
   const bottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true);
   const oldTop = root.scrollTop;
-  const itemCtx = pane.isMainHost ? null : {
+  const itemCtx = {
     mode: pane.mode,
     threadId: pane.threadId,
     streamKeyPrefix: prefix,
@@ -432,7 +339,11 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     return;
   }
   const pane = paneCtx || null;
-  const mainBehavior = !pane || pane.isMainHost === true;
+  const mainState = pane ? null : readMainSessionState();
+  const allowEdit = pane ? pane.capabilities?.allowEdit === true : true;
+  const allowFork = pane ? pane.capabilities?.allowFork === true : true;
+  const allowCreating = pane ? pane.capabilities?.allowCreating === true : true;
+  const useMainOrigin = !pane || pane.mode === "main";
   if (!pane) {
     if (typeof clearPendingStreamItems === "function") clearPendingStreamItems();
     cancelAnimationFrame(messageFrame); setMessageFrame(null);
@@ -440,62 +351,60 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const root = pane ? pane.root : $("#messages");
   if (!root) return;
   scheduleMermaidBlocks();
-  const activeThreadId = pane ? pane.threadId : selectedId;
-  const activeTurns = pane ? pane.turns : turns;
-  const activeFollow = pane ? pane.followMessages : followMessages;
-  const activeSessionPlan = pane ? pane.sessionPlan : sessionPlan;
-  const activeCreating = pane ? (pane.creating === true) : (typeof creating !== "undefined" && creating === true);
-  const bottom = pane
-    ? (pane.isMainHost ? activeFollow && !(pane.isComposerCollapsed?.() === true) : activeFollow)
-    : activeFollow && !composerScroll?.collapsed;
+  const activeThreadId = pane ? pane.threadId : mainState.selectedId;
+  const activeTurns = pane ? pane.turns : mainState.turns;
+  const activeFollow = pane ? pane.followMessages : mainState.followMessages;
+  const activeSessionPlan = pane ? pane.sessionPlan : mainState.sessionPlan;
+  const activeCreating = pane ? (pane.creating === true) : (mainState.creating === true);
+  const bottom = activeFollow && !(pane ? (pane.isComposerCollapsed?.() === true) : Boolean(composerScroll?.collapsed));
   const oldHeight = root.scrollHeight, oldTop = root.scrollTop;
   const anchor = !keepScroll || !bottom ? visibleMessageAnchor(root) : null;
   const children = [], itemKeys = new Set(), turnKeys = new Set(), activityKeys = new Set();
-  const relatedViewKind = mainBehavior ? (relatedSessionView?.kind || "") : pane.mode;
-  if (pane && !pane.isMainHost) {
+  const relatedViewKind = useMainOrigin ? (relatedSessionView?.kind || "") : pane.mode;
+  if (pane) {
     pane.reconcileSentDisplays?.();
   } else if (reconcileSentMessageDisplays(activeThreadId, currentThreadDisplay()?.queuedMessages)) {
     renderQueueArea();
   }
   const sorted = (pane ? pane.getSortedTurns() : withSentMessageDisplays()).map(visibleTaskTurn);
-  const origin = mainBehavior ? currentThreadDisplay()?.forkedFrom : null;
+  const origin = useMainOrigin ? currentThreadDisplay()?.forkedFrom : null;
   if (origin?.threadId && origin.threadId !== activeThreadId) {
     const source = element("button", "fork-source text-button", `继续自聊天：${origin.title || "原会话"}`);
     source.type = "button"; source.prepend(icon("fork"));
     const scope = privateInputScope(session), sourceId = activeThreadId;
     source.onclick = () => {
-      if (scope === privateInputScope(session) && selectedId === sourceId) void selectThread(origin.threadId);
+      if (scope === privateInputScope(session) && readMainSessionState().selectedId === sourceId) void selectThread(origin.threadId);
     };
     children.push(source);
   }
   const lastRealTurn = [...sorted].reverse().find(turn => activeTurns.has(turn.id));
-  const currentBackend = mainBehavior
-    ? (typeof activeBackend === "function" ? activeBackend() : (pane ? pane.backend : "codex"))
-    : pane.backend;
+  const currentBackend = pane
+    ? pane.backend
+    : (typeof activeBackend === "function" ? activeBackend() : "codex");
   const { suppressedErrorTurnIds, hiddenTurnIds, continuationTurnIds } = typeof computeRetryChainState === "function"
     ? computeRetryChainState(sorted, currentBackend)
     : { suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() };
   // Claude 通过原生轮次标记或会话级快照识别；任务展示仍以各轮次自己的 plan 快照为准。
   const claudeSession = sorted.some(turn => turn?._nativeUserId) || Array.isArray(activeSessionPlan);
-  loadMessageSkillChoices(sorted.flatMap(turn => turn.items || []), mainBehavior ? null : { threadId: activeThreadId, backend: currentBackend });
-  const activeThread = pane ? pane.thread : thread;
-  const activeRenderedItems = pane ? pane.renderedItems : renderedItems;
-  const activeRenderedTurns = pane ? pane.renderedTurns : renderedTurns;
-  const activeRenderedActivities = pane ? pane.renderedActivities : renderedActivities;
-  const activeHistoryCursor = pane ? pane.historyCursor : historyCursor;
-  const activeHistoryError = pane ? pane.historyError : historyError;
-  const activeHistoryInitialized = pane ? pane.historyInitialized : historyInitialized;
+  loadMessageSkillChoices(sorted.flatMap(turn => turn.items || []), { threadId: activeThreadId, backend: currentBackend });
+  const activeThread = pane ? pane.thread : mainState.thread;
+  const activeRenderedItems = pane ? pane.renderedItems : mainState.renderedItems;
+  const activeRenderedTurns = pane ? pane.renderedTurns : mainState.renderedTurns;
+  const activeRenderedActivities = pane ? pane.renderedActivities : (mainState.renderedActivities?.size ? mainState.renderedActivities : renderedActivities);
+  const activeHistoryCursor = pane ? pane.historyCursor : mainState.historyCursor;
+  const activeHistoryError = pane ? pane.historyError : mainState.historyError;
+  const activeHistoryInitialized = pane ? pane.historyInitialized : mainState.historyInitialized;
   const activeWidthAnchor = pane ? pane.widthAnchor : (typeof messagesWidthAnchor !== "undefined" ? messagesWidthAnchor : null);
   const streamKeyPrefix = pane?.streamKeyPrefix || "";
   const isThreadRunning = () => pane ? pane.isActiveThread() : isActiveThread();
   const isCompactionLocked = () => pane ? pane.compactionLocked() : compactionLocked();
-  const itemCtx = !mainBehavior ? {
+  const itemCtx = pane ? {
     mode: pane.mode,
     threadId: activeThreadId,
     streamKeyPrefix,
     markdownOptions: pane.markdownOptions || null
   } : null;
-  const activityCtx = !mainBehavior ? {
+  const activityCtx = pane ? {
     renderedActivities: activeRenderedActivities,
     thread: activeThread,
     scheduleMessages: pane.scheduleMessages,
@@ -520,7 +429,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     if (turn.itemsNextCursor) {
       historyLoad = group.querySelector(".history-load")
         || historyLoadButton("加载更早的过程记录",
-          () => void (pane ? pane.loadHistory(true, turn.id) : loadHistory(true, selectionVersion, turn.id)), turn.id);
+          () => void (pane ? pane.loadHistory(true, turn.id) : loadHistory(true, readMainSessionState().selectionVersion, turn.id)), turn.id);
       historyLoad.dataset.historyPage = "older";
     }
     const nativeErrorTexts = typeof nativeTurnErrorTexts === "function" ? nativeTurnErrorTexts(turn.error) : null;
@@ -535,20 +444,13 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     // 前端仅在非子代理视图且权威 passiveActiveTurnId 精确命中当前末轮时启用被动续跑动效，避免并发读、发新消息空窗或子代理视图误把旧末轮复活。
     const passiveAgyRunning = turn === lastRealTurn
       && currentBackend === "antigravity"
-      && (pane
-        ? activeThread != null
-          && activeThread.viewKind !== "subagent"
-          && pane.mode !== "subagent"
-          && activeThread.passiveActiveTurnId === turn.id
-          && isThreadRunning()
-          && turn.status !== "inProgress"
-          && !isCompactionLocked()
-        : thread != null
-          && thread.viewKind !== "subagent"
-          && thread.passiveActiveTurnId === turn.id
-          && isActiveThread()
-          && turn.status !== "inProgress"
-          && !compactionLocked());
+      && activeThread != null
+      && activeThread.viewKind !== "subagent"
+      && (!pane || pane.mode !== "subagent")
+      && activeThread.passiveActiveTurnId === turn.id
+      && isThreadRunning()
+      && turn.status !== "inProgress"
+      && !isCompactionLocked();
     const turnRunning = turn === lastRealTurn
       && (turn.status === "inProgress" || passiveAgyRunning)
       && (activeThread == null || isThreadRunning());
@@ -561,7 +463,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       const key = `${turn.id}:${item.id}`, cached = activeRenderedItems.get(key);
       const streamKey = streamKeyPrefix ? `${streamKeyPrefix}${key}` : key;
       const running = turnRunning && (["inProgress", "running"].includes(item.status) || item.type === "reasoning" && item === turnItems.at(-1));
-      const editing = mainBehavior && item.type === "userMessage" && editingMessage?.threadId === activeThreadId && editingMessage.messageId === item.id;
+      const editing = allowEdit && item.type === "userMessage" && editingMessage?.threadId === activeThreadId && editingMessage.messageId === item.id;
       const skillKey = userMessageHasSkills(item)
         ? JSON.stringify([skillRenderVersion, (item.content || []).filter(part => part.type === "skill")]) : "";
       const relatedEnabled = subagentsEnabled();
@@ -594,24 +496,24 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
         const paneReadOnly = pane ? pane.isReadOnly() : threadReadOnly(threadId);
         renderMessageActions(node, item, {
           threadId, inActivity,
-          readOnly: !mainBehavior ? true : (paneReadOnly || !threadSentMessageEditAllowed(threadId)),
+          readOnly: !allowEdit ? true : (paneReadOnly || !threadSentMessageEditAllowed(threadId)),
           turnInProgress: isThreadRunning(),
-          editSupported: mainBehavior && !item.remoteDirectSend && activeThread?.id === activeThreadId && connected && !busy && !stopping && !pending
+          editSupported: allowEdit && !item.remoteDirectSend && activeThread?.id === activeThreadId && connected && !busy && !stopping && !pending
             && !editingMessage && !editingQueuedMessage && !isCompactionLocked()
             && threadSentMessageEditAllowed(threadId),
           completed: !turnRunning || item.status === "completed",
           turnId: turn.id,
-          forkSupported: mainBehavior && threadForkAllowed(threadId) && !inActivity
+          forkSupported: allowFork && threadForkAllowed(threadId) && !inActivity
             && ["completed", "failed", "interrupted"].includes(turn.status),
-          forkDisabled: !mainBehavior ? true : (!forkAvailable(threadId) || !!editingMessage || !!editingQueuedMessage)
+          forkDisabled: !allowFork ? true : (!forkAvailable(threadId) || !!editingMessage || !!editingQueuedMessage)
         }, {
           icon,
           copy: message => {
             const text = messageCopyText(message);
             if (text) void copyText(text); else notice("这条消息没有可复制的文字");
           },
-          edit: message => { if (mainBehavior) beginMessageEdit(threadId, message); },
-          fork: turnId => { if (mainBehavior) void forkThread(turnId, threadId); }
+          edit: message => { if (allowEdit) beginMessageEdit(threadId, message); },
+          fork: turnId => { if (allowFork) void forkThread(turnId, threadId); }
         });
       }
       return node;
@@ -699,26 +601,21 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     // 三实例终态错误统一采用无边框扁平提示；已被后续原位重试接替或折叠的失败轮次不再展示旧错误。
     if (turn.error && !suppressedErrorTurnIds.has(turn.id)) {
       const existingNotice = group.querySelector?.(":scope > .turn-error-notice") || null;
-      if (!mainBehavior) {
-        const canRetry = pane.canRetryFailedTurn?.(turn, lastRealTurn, currentBackend) === true;
-        const retrying = canRetry && pane.isRetryingTurn?.(turn.id) === true;
-        const sig = typeof turnErrorSignature === "function"
-          ? turnErrorSignature(turn.error, { nativeTexts: nativeErrorTexts, canRetry, retrying }) : "";
-        if (existingNotice && sig && existingNotice.dataset?.errorSignature === sig) {
-          items.push(existingNotice);
-        } else {
-          items.push(renderTurnErrorNotice(turn.error, {
-            nativeTexts: nativeErrorTexts,
-            canRetry,
-            retrying,
-            onRetry: canRetry ? () => void pane.retryFailedTurn?.(turn.id) : null
-          }));
-        }
+      const retryPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+      const canRetry = typeof retryPane?.canRetryFailedTurn === "function"
+        ? retryPane.canRetryFailedTurn(turn, lastRealTurn, currentBackend) === true
+        : false;
+      const retrying = canRetry && retryPane?.isRetryingTurn?.(turn.id) === true;
+      const sig = typeof turnErrorSignature === "function"
+        ? turnErrorSignature(turn.error, { nativeTexts: nativeErrorTexts, canRetry, retrying }) : "";
+      if (existingNotice && sig && existingNotice.dataset?.errorSignature === sig) {
+        items.push(existingNotice);
       } else {
-        items.push(renderTurnError(turn.error, turn, {
+        items.push(renderTurnErrorNotice(turn.error, {
           nativeTexts: nativeErrorTexts,
-          canRetry: canRetryFailedTurn(turn, lastRealTurn, currentBackend),
-          existing: existingNotice
+          canRetry,
+          retrying,
+          onRetry: canRetry ? () => void retryPane.retryFailedTurn?.(turn.id) : null
         }));
       }
     }
@@ -777,7 +674,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     }
   }
   if (!sorted.length && !inlineError) {
-    if (!mainBehavior) {
+    if (!allowCreating) {
       children.push(!activeHistoryInitialized || activeHistoryError
         ? pane.renderPlaceholder()
         : element("div", "empty-conversation", "此会话暂无消息。"));
@@ -790,7 +687,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     }
   }
   reconcileChildren(root, children);
-  if (mainBehavior) resizeEditorInput(editingMessage?.input);
+  if (allowEdit) resizeEditorInput(editingMessage?.input);
   for (const key of activeRenderedItems.keys()) if (!itemKeys.has(key)) {
     activeRenderedItems.get(key).node.messageActionBinding?.dispose(); activeRenderedItems.delete(key);
   }
@@ -837,7 +734,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     pane.updateScrollControl?.();
     pane.scheduleHistoryLoad?.();
   } else {
-    setHistoryScrollTop(root.scrollTop);
+    getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
     if (!activeFollow) activeWidthAnchor?.scheduleRefresh();
     updateScrollControl();
     scheduleHistoryLoad();
@@ -849,6 +746,7 @@ export function restoreTranscript(id) {
     && relatedReturnTranscript.threadId === id ? relatedReturnTranscript : null;
   const liveStore = typeof getLiveThreadStore === "function" && scope
     ? getLiveThreadStore(scope, id, { touch: true }) : null;
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
   if (liveStore?.hydrated) {
     const cachedView = normalizeRelatedView(liveStore.relatedView, id);
     if ((relatedSessionView?.kind === "side" || cachedView?.kind === "side") && liveStore.sideHistoryVersion !== 1) {
@@ -857,8 +755,8 @@ export function restoreTranscript(id) {
       if (readScope) void readCache.remove(readScope, "transcript", id).catch(() => {});
       return null;
     }
-    // 命中多会话实时状态池（Per-Thread Live Store）：直接恢复最新纯数据与 DOM 视图池，实现切换会话零加载展示；
-    // 若同时来自子页返回（returning），沿用父页保留的 DOM 节点并采用后台实时同步后的最新数据。
+    // 命中多会话实时状态池（Per-Thread Live Store）：隔离克隆恢复最新纯数据与 DOM 视图池，实现切换会话零加载展示，
+    // 同时确保主会话 turns 与 liveStore 绝不共享可变 turn.items 引用。
     const view = returning?.view || (typeof takeLiveThreadView === "function" ? takeLiveThreadView(scope, id) : null);
     if (returning) {
       setSelectedModel(returning.selectedModel); setSelectedEffort(returning.selectedEffort);
@@ -869,27 +767,40 @@ export function restoreTranscript(id) {
       if (!relatedThreadViews.has(id)) relatedThreadViews.set(id, cachedView);
       syncRelatedSessionLayout();
     }
-    const restoredTurns = new Map([...liveStore.turns.entries()].filter(([, turn]) => !legacySentDisplayTurn(turn)));
-    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    const restoredTurns = cloneTurnsMap(liveStore.turns, turn => !legacySentDisplayTurn(turn));
+    const eventsList = [...(liveStore.transcriptEvents?.values?.() || [])];
     if (mainPane) {
-      const restoredEvents = [...(liveStore.transcriptEvents?.values?.() || [])];
-      replaceTranscriptEvents(restoredEvents);
+      replaceTranscriptEvents(eventsList, null, {
+        targetMap: mainPane.state.transcriptEvents,
+        versionsMap: mainPane.state.itemVersions
+      });
       if (view) {
         for (const [key, value] of view.items) mainPane.state.renderedItems.set(key, value);
         for (const [key, value] of view.groups) mainPane.state.renderedTurns.set(key, value);
         for (const [key, value] of view.activities) mainPane.state.renderedActivities.set(key, value);
       }
+      let restoredThread = liveStore.thread?.id === id ? { ...liveStore.thread } : undefined;
+      if (restoredThread && typeof blockingRequestState === "function") {
+        const blocking = blockingRequestState(id);
+        if (Array.isArray(blocking?.requests)) {
+          if (blocking.includesAsyncQuestions) restoredThread.requests = [...blocking.requests];
+          else if (typeof replaceBlockingRequests === "function") replaceBlockingRequests(restoredThread, blocking.requests);
+        } else if (blocking?.completed?.size && Array.isArray(restoredThread.requests)) {
+          restoredThread.requests = restoredThread.requests.filter(req => !blocking.completed.has(JSON.stringify(req?.id)));
+        }
+      }
       mainPane.hydrateFromSnapshot({
         turns: restoredTurns,
-        thread: liveStore.thread?.id === id ? liveStore.thread : undefined,
+        thread: restoredThread,
         claudeOrder: Array.isArray(liveStore.claudeOrder) ? liveStore.claudeOrder : null,
-        sessionPlan: !turnFieldVersions.has("$session:plan")
+        sessionPlan: !mainPane.state.turnFieldVersions.has("$session:plan")
           ? (claudeThreadId(id) && Array.isArray(liveStore.sessionPlan) ? liveStore.sessionPlan : null)
           : undefined,
         partialItems: liveStore.partialItems,
         touchedTurns: liveStore.touchedTurns,
         touchedItems: liveStore.touchedItems,
         touchedFields: liveStore.touchedFields,
+        liveStore,
         historyCursor: liveStore.historyCursor,
         knownTurnCount: liveStore.knownTurnCount,
         sideHistoryVersion: liveStore.sideHistoryVersion,
@@ -897,37 +808,7 @@ export function restoreTranscript(id) {
         scrollTop: liveStore.scrollTop,
         syncState: liveStore.syncState
       });
-    } else {
-      replaceMainSessionTurns(restoredTurns);
-      if (liveStore.thread?.id === id) updateMainSessionThread(liveStore.thread);
-      if (Array.isArray(liveStore.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
-        restoreClaudeHistoryOrder(liveStore.claudeOrder);
-      }
-      // 仅 Claude 恢复会话级 sessionPlan；须在登记 turnFieldVersions 之前执行，避免刚写入 "$session:plan" 后把自己拦截清空。
-      if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(liveStore.sessionPlan) ? liveStore.sessionPlan : null);
-      if (typeof partialItems !== "undefined" && liveStore.partialItems?.size) {
-        for (const partialKey of liveStore.partialItems) partialItems.add(partialKey);
-      }
-      // 将后台实时摄入修改过的轮次/条目/字段同步登记到前台版本表，配合 mergeHistoryTurn 的 liveTouched 保护，
-      // 防止随后触发的静默历史校准把已定稿或流式领先的实时条目回滚到较慢快照。
-      if ((liveStore.touchedTurns?.size || liveStore.touchedItems?.size || liveStore.touchedFields?.size)
-          && typeof setMessageVersion === "function" && typeof turnVersions !== "undefined"
-          && typeof itemVersions !== "undefined") {
-        const nextVer = setMessageVersion((typeof messageVersion === "number" ? messageVersion : 0) + 1);
-        for (const turnId of liveStore.touchedTurns || []) turnVersions.set(turnId, nextVer);
-        for (const itemKey of liveStore.touchedItems || []) itemVersions.set(itemKey, nextVer);
-        for (const fieldKey of liveStore.touchedFields || []) turnFieldVersions.set(fieldKey, nextVer);
-      }
-      if (view) {
-        for (const [key, value] of view.items) renderedItems.set(key, value);
-        for (const [key, value] of view.groups) renderedTurns.set(key, value);
-        for (const [key, value] of view.activities) renderedActivities.set(key, value);
-      }
-      const eventsList = [...(liveStore.transcriptEvents?.values?.() || [])];
-      replaceTranscriptEvents(eventsList);
-      setHistoryCursor(liveStore.historyCursor); setHistoryInitialized(true);
     }
-    const eventsList = [...(liveStore.transcriptEvents?.values?.() || [])];
     const snapshot = {
       turns: [...restoredTurns.values()],
       transcriptEvents: eventsList,
@@ -948,21 +829,21 @@ export function restoreTranscript(id) {
       _liveSyncState: liveStore.syncState
     };
     setRecentHistoryPage(snapshot);
-    setFollowMessages(liveStore.followMessages);
-    // live 状态无需进入待校准锁，切入后即可立即上翻加载更早历史；stale 状态保留旧画面同时等待静默补拉。
-    setTranscriptChecking(liveStore.syncState !== "live");
     // 切回已在后台流式输出的会话时，直接以当前已累计全文长度打底，绝不从第 0 字重播打字机。
-    if (typeof seedStreamPacerFromTurns === "function") seedStreamPacerFromTurns(restoredTurns);
+    if (typeof seedStreamPacerFromTurns === "function") {
+      seedStreamPacerFromTurns(restoredTurns, mainPane?.streamKeyPrefix || "");
+    }
     renderMessages();
-    const root = $("#messages");
+    const root = mainPane?.refs?.messages || $("#messages");
     if (root) {
       const beforeTop = root.scrollTop;
       root.scrollTop = liveStore.followMessages ? root.scrollHeight : liveStore.scrollTop || 0;
-      const anchor = liveStore.anchor && renderedItems.get(liveStore.anchor.key)?.node;
+      const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
+      const anchor = liveStore.anchor && activeRendered.get(liveStore.anchor.key)?.node;
       if (!liveStore.followMessages && anchor?.isConnected)
         root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - liveStore.anchor.offset;
       if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
-      setHistoryScrollTop(root.scrollTop);
+      mainPane?.setHistoryScrollTop?.(root.scrollTop);
       if (!liveStore.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
     }
     return snapshot;
@@ -985,10 +866,14 @@ export function restoreTranscript(id) {
     if (!relatedThreadViews.has(id)) relatedThreadViews.set(id, cachedView);
     syncRelatedSessionLayout();
   }
-  const nextTurns = view?.turns || new Map(cached.turns.filter(turn => !legacySentDisplayTurn(turn)).map(turn => [turn.id, turn]));
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const nextTurns = view?.turns
+    ? cloneTurnsMap(view.turns, turn => !legacySentDisplayTurn(turn))
+    : cloneTurnsMap(cached.turns, turn => !legacySentDisplayTurn(turn));
   if (mainPane) {
-    replaceTranscriptEvents(cached.transcriptEvents);
+    replaceTranscriptEvents(cached.transcriptEvents, null, {
+      targetMap: mainPane.state.transcriptEvents,
+      versionsMap: mainPane.state.itemVersions
+    });
     if (view) {
       for (const [key, value] of view.items) mainPane.state.renderedItems.set(key, value);
       for (const [key, value] of view.groups) mainPane.state.renderedTurns.set(key, value);
@@ -997,7 +882,7 @@ export function restoreTranscript(id) {
     mainPane.hydrateFromSnapshot({
       turns: nextTurns,
       claudeOrder: Array.isArray(cached.claudeOrder) ? cached.claudeOrder : null,
-      sessionPlan: !turnFieldVersions.has("$session:plan")
+      sessionPlan: !mainPane.state.turnFieldVersions.has("$session:plan")
         ? (claudeThreadId(id) && Array.isArray(cached.sessionPlan) ? cached.sessionPlan : null)
         : undefined,
       historyCursor: cached.historyCursor,
@@ -1007,34 +892,22 @@ export function restoreTranscript(id) {
       scrollTop: cached.scrollTop,
       syncState: "stale"
     });
-  } else {
-    replaceMainSessionTurns(nextTurns);
-    if (Array.isArray(cached.claudeOrder) && typeof restoreClaudeHistoryOrder === "function") {
-      restoreClaudeHistoryOrder(cached.claudeOrder);
-    }
-    // 仅 Claude 恢复会话级 sessionPlan；Codex 与 Antigravity 按轮次使用各自 turn.plan。
-    if (!turnFieldVersions.has("$session:plan")) setSessionPlan(claudeThreadId(id) && Array.isArray(cached.sessionPlan) ? cached.sessionPlan : null);
-    if (view) {
-      for (const [key, value] of view.items) renderedItems.set(key, value);
-      for (const [key, value] of view.groups) renderedTurns.set(key, value);
-      for (const [key, value] of view.activities) renderedActivities.set(key, value);
-    }
-    replaceTranscriptEvents(cached.transcriptEvents);
-    setHistoryCursor(cached.historyCursor); setHistoryInitialized(true);
   }
   setRecentHistoryPage(cached);
-  setFollowMessages(cached.followMessages); setTranscriptChecking(true);
-  if (typeof seedStreamPacerFromTurns === "function") seedStreamPacerFromTurns(turns);
+  if (typeof seedStreamPacerFromTurns === "function") {
+    seedStreamPacerFromTurns(nextTurns, mainPane?.streamKeyPrefix || "");
+  }
   renderMessages();
-  const root = $("#messages");
+  const root = mainPane?.refs?.messages || $("#messages");
   if (root) {
     const beforeTop = root.scrollTop;
     root.scrollTop = cached.followMessages ? root.scrollHeight : cached.scrollTop || 0;
-    const anchor = cached.anchor && renderedItems.get(cached.anchor.key)?.node;
+    const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
+    const anchor = cached.anchor && activeRendered.get(cached.anchor.key)?.node;
     if (!cached.followMessages && anchor?.isConnected)
       root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - cached.anchor.offset;
     if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
-    setHistoryScrollTop(root.scrollTop);
+    mainPane?.setHistoryScrollTop?.(root.scrollTop);
     if (!cached.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
   }
   return cached;

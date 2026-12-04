@@ -5,7 +5,8 @@ import { recordDiagnostic } from "../../diagnostics.js";
 import { formatDurationMs } from "../../format.js";
 import { $ } from "../../ui/dom.js";
 import { loadSidebar, reloadThread, selectThread } from "../../core/actions.js";
-import { connected, creating, nativeConnectionVersion, pageLeaving, selectedId, session } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
 import { privateInputScope } from "./capabilities.js";
 import { isElvesClient } from "../main-navigation.js";
 
@@ -172,9 +173,9 @@ export async function refreshAll({ fresh = false } = {}) {
       if (generation !== foregroundReadGeneration) return;
       request.again = false;
       const sidebarRead = loadSidebar(null, { fresh }).catch(() => null);
-      const id = selectedId || (!creating ? new URLSearchParams(location.hash.slice(1)).get("thread") : null);
+      const id = readMainSessionState().selectedId || (!readMainSessionState().creating ? new URLSearchParams(location.hash.slice(1)).get("thread") : null);
       try {
-        await (id ? selectedId
+        await (id ? readMainSessionState().selectedId
           ? reloadThread() : selectThread(id, { closeSidebar: false }) : Promise.resolve());
       } catch (error) {
         if (generation !== foregroundReadGeneration) return;
@@ -190,7 +191,7 @@ export async function refreshAll({ fresh = false } = {}) {
 }
 export function recordRuntimeDiagnostic(name, fields = {}) {
   recordDiagnostic(name, {
-    threadId: selectedId, visible: !document.hidden, online: navigator.onLine !== false,
+    threadId: readMainSessionState().selectedId, visible: !document.hidden, online: navigator.onLine !== false,
     pageLeaving, connected, readyState: stream?.readyState ?? EventSource.CLOSED,
     generation: foregroundReadGeneration, ...fields
   });

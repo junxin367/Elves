@@ -7,7 +7,8 @@ import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, fitPopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { setSelectOptions } from "../../ui/select.js";
 import { mutate, selectThread } from "../../core/actions.js";
-import { connected, pageLeaving, selectedId, session, setSidebar, sidebar, thread } from "../../core/state.js";
+import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { connected, pageLeaving, session, setSidebar, sidebar } from "../../core/state.js";
 import { api, promoteReadPriority } from "../api.js";
 import { appearance } from "../appearance/theme.js";
 import { newChatProjectOptions } from "../composer/creation-state.js";
@@ -229,7 +230,7 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
         ...sidebar.recent,
         ...sidebar.pinnedThreads,
         ...(sidebar.projects || []).flatMap(project => project.threads || [])
-      ].find(item => item.id === selectedId);
+      ].find(item => item.id === readMainSessionState().selectedId);
       if (selected?.hasUnreadTurn && !isActiveThread())
         void markVisibleThreadRead().catch(error => notice(error.message, true));
     } while (request.again && deviceId === session?.device.id && version === sidebarVersion);
@@ -412,8 +413,8 @@ export function renderSidebar() {
   // 而 thread.priority 只是上一次读取会话详情时的快照，不会跟着更新。用户要求进入会话后蓝点立即消失、
   // 当前会话执行完成不留蓝点；以前这里用 thread.priority 覆盖，已读回执成功后选中会话的蓝点（或执行圈）
   // 会一直停在旧快照上，直到切换到别的会话才消失。三实例详情均带服务端 priority，必须统一以侧栏条目为准。
-  const attentionItemFor = item => item.id === thread?.id && Array.isArray(thread.requests)
-    ? { ...item, requests: thread.requests } : item;
+  const attentionItemFor = item => item.id === readMainSessionState().thread?.id && Array.isArray(readMainSessionState().thread.requests)
+    ? { ...item, requests: readMainSessionState().thread.requests } : item;
   const attentionFor = item => sidebarAttentionState(attentionItemFor(item));
   restoreSidebarPreferences();
   filterDeletedSidebar(sidebar);
@@ -532,7 +533,7 @@ export function renderSidebar() {
     const readOnly = !!session.readOnly;
     let entry = canReuse ? domCache.rows.get(rowKey) : null;
     if (entry && entry.readOnly !== readOnly) entry = null;
-    const nextRowClass = `thread-row${recentView ? " thread-row-recent" : ""}${selectedId === item.id ? " selected" : ""}`;
+    const nextRowClass = `thread-row${recentView ? " thread-row-recent" : ""}${readMainSessionState().selectedId === item.id ? " selected" : ""}`;
     // 用户要求 Codex、Claude 与 Antigravity 列表均显示对应品牌，置顶不再用通用聊天图标；
     // 最近列表仅在标题行放图标，与项目/置顶列表共用 1em 尺寸、3px 间距和文字居中对齐规则。
     const backend = item.backend === "claude" || claudeThreadId(item.id) ? "claude"
@@ -582,7 +583,7 @@ export function renderSidebar() {
       if (entry.labelSpan && entry.labelSpan.textContent !== item.title) entry.labelSpan.textContent = item.title;
       if (entry.projectSpan && entry.projectSpan.textContent !== projectName) entry.projectSpan.textContent = projectName;
     }
-    if (selectedId === item.id) {
+    if (readMainSessionState().selectedId === item.id) {
       if (title.getAttribute("aria-current") !== "page") title.setAttribute("aria-current", "page");
     } else if (title.getAttribute("aria-current") != null) {
       title.removeAttribute("aria-current");
@@ -907,7 +908,7 @@ export function renderSidebar() {
   for (const key of domCache.rows.keys()) if (!usedRows.has(key)) domCache.rows.delete(key);
   for (const key of domCache.loadMores.keys()) if (!usedLoadMores.has(key)) domCache.loadMores.delete(key);
   for (const key of domCache.empties.keys()) if (!usedEmpties.has(key)) domCache.empties.delete(key);
-  setSelectOptions($("#project-select"), newChatProjectOptions(sidebar.projects));
+  setSelectOptions(getMainPaneRef("projectSelect"), newChatProjectOptions(sidebar.projects));
   changeCreationProject();
   if (root.scrollTop !== scrollTop) root.scrollTop = scrollTop;
   if (popupState) restoreSidebarPopup(popupState);

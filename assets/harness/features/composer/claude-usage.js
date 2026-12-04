@@ -9,13 +9,14 @@ import { icon } from "../../ui/icons.js";
 import { closePopup } from "../../ui/popup.js";
 import { createSegmented } from "../../ui/segmented.js";
 import { closeComposerMenus } from "../../core/actions.js";
-import { connected, creating, pageLeaving, selectedId, session, sidebar, thread } from "../../core/state.js";
+import { getMainPaneRef, readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
+import { connected, pageLeaving, session, sidebar } from "../../core/state.js";
 import {
   formatDateTime, formatExactTokenCount, formatQuotaResetCompact, formatQuotaResetDetailed, formatTokenCount
 } from "../../format.js";
 import { api } from "../api.js";
 import { composerMetricNumber, fitComposerMetrics } from "./metrics.js";
-import { modelDefaults, selectedModel } from "./options-state.js";
+import { modelDefaults } from "./options-state.js";
 import { isAntigravity, isClaude, privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
@@ -23,16 +24,16 @@ import { currentThreadDisplay } from "../session/thread-cache.js";
 export let claudeUsageState = null;
 function claudeUsageContext() {
   const owner = privateInputScope(session);
-  if (!owner || pageLeaving || document.hidden || !creating && !selectedId) return null;
-  const current = !creating && thread?.id === selectedId ? thread : null;
-  const cached = !creating && !current ? currentThreadDisplay() : null;
-  const display = current || (cached?.id === selectedId ? cached : null) || (!creating
+  if (!owner || pageLeaving || document.hidden || !readMainSessionState().creating && !readMainSessionState().selectedId) return null;
+  const current = !readMainSessionState().creating && readMainSessionState().thread?.id === readMainSessionState().selectedId ? readMainSessionState().thread : null;
+  const cached = !readMainSessionState().creating && !current ? currentThreadDisplay() : null;
+  const display = current || (cached?.id === readMainSessionState().selectedId ? cached : null) || (!readMainSessionState().creating
     ? [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
-      ...(sidebar?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === selectedId) : null);
+      ...(sidebar?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === readMainSessionState().selectedId) : null);
   // 用户要求切换时先显示目标实例的缓存；详情未到时只认目标会话缓存/侧栏明确提供的实例，不借用旧会话或默认实例。
-  const instanceId = creating || current ? activeInstanceId() : display?.instanceId;
+  const instanceId = readMainSessionState().creating || current ? activeInstanceId() : display?.instanceId;
   const antigravityActive = typeof isAntigravity === "function" && isAntigravity();
-  const backend = creating || current ? (isClaude() ? "claude" : antigravityActive ? "antigravity" : "")
+  const backend = readMainSessionState().creating || current ? (isClaude() ? "claude" : antigravityActive ? "antigravity" : "")
     : ["claude", "antigravity"].includes(display?.backend) ? display.backend : "";
   const supported = backend === "claude" ? session?.capabilities?.claudeSubscriptionUsage === true
     : backend === "antigravity" ? session?.capabilities?.antigravityUsage === true : false;
@@ -42,14 +43,15 @@ function claudeUsageContext() {
     owner,
     backend,
     instanceId,
-    canRead: connected && (creating || !!current),
-    payload: { backend, instanceId, ...(!creating ? { threadId: selectedId } : {}) }
+    canRead: connected && (readMainSessionState().creating || !!current),
+    payload: { backend, instanceId, ...(!readMainSessionState().creating ? { threadId: readMainSessionState().selectedId } : {}) }
   };
 }
 function claudeUsageCurrentModelGroup() {
-  const model = ((typeof selectedModel === "string" && selectedModel)
+  const chosen = readMainComposerState().selectedModel;
+  const model = ((typeof chosen === "string" && chosen)
     || currentThreadDisplay()?.model
-    || (typeof thread === "object" && thread?.model)
+    || (typeof readMainSessionState().thread === "object" && readMainSessionState().thread?.model)
     || (typeof modelDefaults === "object" && modelDefaults?.model)
     || "").trim().toLowerCase();
   return /^(?:claude-|gpt-|o1|o3|o4)/.test(model) ? "thirdParty" : "gemini";
@@ -548,7 +550,7 @@ export function resetClaudeUsage({ clearCache = false, hideTrigger = true } = {}
   closeClaudeUsageTip();
   if (claudeUsageState) pauseClaudeUsage(claudeUsageState);
   claudeUsageState = null;
-  const trigger = $("#claude-usage");
+  const trigger = getMainPaneRef("claudeUsageBtn");
   if (trigger && hideTrigger) trigger.hidden = true;
 }
 export function fitClaudeUsageTip() {
@@ -743,7 +745,7 @@ function renderClaudeUsageTip(defaultOrBarWindows) {
   fitClaudeUsageTip();
 }
 function renderClaudeUsage() {
-  const trigger = $("#claude-usage");
+  const trigger = getMainPaneRef("claudeUsageBtn");
   if (!trigger) return;
   const context = claudeUsageContext();
   const windows = claudeUsageDisplayWindows(claudeUsageState);
@@ -799,7 +801,7 @@ function scheduleClaudeUsageUpdate() {
   }, Math.max(250, Math.min(...deadlines) - now + 5));
 }
 export function syncClaudeUsage({ manual = false } = {}) {
-  if (!$("#claude-usage")) return;
+  if (!getMainPaneRef("claudeUsageBtn")) return;
   const context = claudeUsageContext();
   if (!context) { resetClaudeUsage(); return; }
   if (claudeUsageState?.key !== context.key) {
@@ -956,10 +958,10 @@ export function syncClaudeUsage({ manual = false } = {}) {
   loadClaudeUsageDetails();
   scheduleClaudeUsageUpdate();
 }
-function showClaudeUsageTip() {
+function showClaudeUsageTip(triggerOverride = null) {
   // 点击补充账号核对和本地消耗明细；AGY 的正常额度刷新已由可见页面自动触发。
   syncClaudeUsage({ manual: true });
-  const state = claudeUsageState, trigger = $("#claude-usage");
+  const state = claudeUsageState, trigger = triggerOverride || getMainPaneRef("claudeUsageBtn");
   if (!trigger?.isConnected || trigger.hidden || !state) return;
   const windows = claudeUsageDisplayWindows(state);
   if (!windows.length) return;
@@ -980,14 +982,16 @@ function showClaudeUsageTip() {
   fitClaudeUsageTip();
   loadClaudeUsageDetails();
 }
-export function mountClaudeUsage() {
-  const trigger = $("#claude-usage");
+export function mountClaudeUsage(triggerOverride = null, promptOverride = null) {
+  const trigger = triggerOverride || getMainPaneRef("claudeUsageBtn");
+  if (!trigger) return;
   // 用户要求仅点击展开/收起，悬停和聚焦不打开；键盘通过按钮原生 Enter/空格激活。
   trigger.onclick = () => {
     if (claudeUsageState?.tip) closeClaudeUsageTip();
-    else showClaudeUsageTip();
+    else showClaudeUsageTip(trigger);
   };
   trigger.onpointerdown = event => {
-    if (event.isPrimary && event.button === 0 && document.activeElement === $("#prompt")) event.preventDefault();
+    const prompt = promptOverride || getMainPaneRef("prompt");
+    if (event.isPrimary && event.button === 0 && prompt && document.activeElement === prompt) event.preventDefault();
   };
 }

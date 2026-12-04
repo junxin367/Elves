@@ -1,31 +1,25 @@
-// 目标输入：/goal 命令、目标草稿与恢复记录的保存和恢复、发送时的目标载荷；提交确认与回执核对在 composer-submission.js，共享状态在 goal/state.js。
+// 目标输入：目标阻断原因、目标草稿与恢复记录的保存和恢复、发送时的目标载荷；/goal 前缀解析与触发已统一归口 composer-rules.js 与 session-composer，提交确认与回执核对在 composer-submission.js，共享状态在 goal/state.js。
 
-import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
-import { closeComposerMenus, updateComposer } from "../../core/actions.js";
-import { busy, connected, creating, selectedId, session, stopping, thread } from "../../core/state.js";
+import { updateComposer } from "../../core/actions.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { busy, connected, session, stopping } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
-import { randomId } from "../../core/util.js";
 import {
-  drafts, goalDrafts, newDraftKey, recoveryScope, rememberDraft, storeDraft, submittedDrafts
+  drafts, goalDrafts, newDraftKey, recoveryScope, storeDraft, submittedDrafts
 } from "../composer/drafts.js";
-import { promptSelection, setPromptSelection, syncPromptTrailingBreak } from "../composer/prompt-editor.js";
-import { renderSelectedSkills } from "../composer/selected-skills.js";
-import { selectedSkills, slashQuery } from "../composer/skill-catalog.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import { pending, validSkillSelection } from "../conversation/pending-state.js";
 import { goalReceiptStorageKey } from "../conversation/receipt-context.js";
 import {
-  antigravityUnsupportedGoalControl, goalComposerAction, goalComposerRecoveries, goalRecordThreadId,
-  goalSubmissionState, hydrateGoalComposerRecord, selectedGoal, setSelectedGoal, unfinishedGoal
+  goalComposerAction, goalComposerRecoveries, goalRecordThreadId,
+  goalSubmissionState, hydrateGoalComposerRecord, unfinishedGoal
 } from "./state.js";
 export { antigravityUnsupportedGoalControl } from "./state.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
-import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import { isActiveThread, isAntigravity, isClaude, temporarySideThread, threadReadOnly, threadReadOnlyMessage } from "../session/capabilities.js";
-import { composerScroll } from "../shell-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 
 export function validGoalComposerDraft(value) {
@@ -68,59 +62,26 @@ export function restoreGoalComposerRecoveries() {
 export function goalComposerReason({ submitting = false } = {}) {
   if (isClaude() && !claudeCommandSupported("goal")) return "当前 Claude 实例尚未确认原生目标能力";
   if (isAntigravity() && !antigravityCommandSupported("goal")) return "当前 Antigravity 实例尚未确认原生目标能力";
-  if (!session || !creating && (!selectedId || thread?.id !== selectedId)) return "请先打开会话或新建会话";
+  if (!session || !readMainSessionState().creating && (!readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId)) return "请先打开会话或新建会话";
   if (threadReadOnly()) return threadReadOnlyMessage();
   if (temporarySideThread()) return "临时侧边会话不创建持续目标，请返回主会话设置";
+  if (!readMainSessionState().creating && readMainSessionState().thread?.capabilities?.goalComposer === false)
+    return "当前会话不支持目标模式";
   if (!isClaude() && !isAntigravity() && session.capabilities?.goalComposer !== true) return "当前服务尚不支持创建目标，请更新远程服务；目标草稿会保留";
   if (editingMessage || editingQueuedMessage) return "请先完成消息或队列编辑";
-  if (threadDeletionLocked() || threadDeleted(selectedId)) return "会话正在删除或已删除，请先核对删除结果";
+  if (threadDeletionLocked() || threadDeleted(readMainSessionState().selectedId)) return "会话正在删除或已删除，请先核对删除结果";
   if (!isClaude() && !isAntigravity() && submitting && compactionLocked()) return "可继续编辑目标，压缩完成后再创建";
-  if (isAntigravity() && !creating && (isActiveThread() || compactionLocked()))
+  if (isAntigravity() && !readMainSessionState().creating && (isActiveThread() || compactionLocked()))
     return "请等待 Antigravity 结束当前执行后再创建目标";
-  if (!creating && unfinishedGoal()) return isAntigravity()
+  if (!readMainSessionState().creating && unfinishedGoal()) return isAntigravity()
     ? "当前轮次正在执行原生目标，请等待结束或先点击停止"
     : "此会话已有未完成目标，请通过上方目标栏编辑";
   if (!connected) return "连接恢复后可创建目标";
   if (busy || stopping) return "请等待当前提交完成";
   if (pending) return "请先核对上次提交回执，勿重复创建目标";
-  if (goalComposerRecoveries.get(selectedId)?.recoveryState === "unknown")
+  if (goalComposerRecoveries.get(readMainSessionState().selectedId)?.recoveryState === "unknown")
     return "目标设置结果未知，请先查回执或在本机核对";
   return "";
-}
-export function goalPrefix(text, skills = selectedSkills) {
-  if (isClaude() && !claudeCommandSupported("goal")) return null;
-  if (isAntigravity() && !antigravityCommandSupported("goal")) return null;
-  if (isAntigravity() && antigravityUnsupportedGoalControl(text)) return null;
-  // Antigravity 原生仅识别精确 `/goal`（允许前导空白与后端 trim 规则保持一致），不把 `/gooal` 当作目标前缀。
-  const pattern = isAntigravity() ? /^\s*(\/goal)(?=\s|$)\s*/i : /^(\/go+al)(?=\s|$)\s*/i;
-  const match = pattern.exec(String(text ?? ""));
-  const tokenEnd = match ? match[0].indexOf(match[1]) + match[1].length : 0;
-  if (match && skills.some(skill => (skill._offset ?? 0) < tokenEnd)) return null;
-  return match ? { start: 0, end: match[0].length } : null;
-}
-export function selectGoalCommand(range = slashQuery()) {
-  const reason = goalComposerReason();
-  if (reason) { notice(reason, true); return false; }
-  const prompt = $("#prompt");
-  if (range) prompt.setRangeText("", range.start, range.end, "end");
-  const selection = promptSelection(prompt);
-  setSelectedScheduledAt(null);
-  (selectedGoal || setSelectedGoal(randomId()));
-  renderSelectedSkills();
-  rememberDraft();
-  closeComposerMenus(); updateComposer();
-  composerScroll?.expand(); prompt.focus({ preventScroll: true });
-  setPromptSelection(prompt, selection.start, selection.end, selection);
-  return true;
-}
-function clearGoalComposerMode() {
-  if (!selectedGoal) return;
-  const prompt = $("#prompt");
-  prompt?.editHistory?.begin("token");
-  setSelectedGoal(null);
-  for (const node of prompt?.querySelectorAll(".inline-goal") || []) node.remove();
-  if (prompt) syncPromptTrailingBreak(prompt);
-  rememberDraft(); updateComposer(); prompt?.focus({ preventScroll: true });
 }
 export function persistGoalComposerRecoveries(required = false) {
   try {

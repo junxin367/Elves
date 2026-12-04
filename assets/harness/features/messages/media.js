@@ -14,13 +14,12 @@ import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { bindImageContextMenu } from "../../ui/media-menu.js";
 import { renderMessages } from "../../core/actions.js";
-import { conversationPaneFromNode, notifySidePanesMarkdownRefresh } from "../../core/pane-registry.js";
-import { turns } from "../../core/state.js";
+import {
+  conversationPaneFromNode, getMainConversationPane, notifySidePanesMarkdownRefresh, readMainSessionState
+} from "../../core/pane-registry.js";
 import { api } from "../api.js";
 import { skillToken } from "../composer/prompt-editor.js";
-import {
-  followMessages, renderedItems, setHistoryScrollTop, updateScrollControl
-} from "../conversation/history-state.js";
+import { updateScrollControl } from "../conversation/history-state.js";
 import { scheduleHistoryLoad } from "../conversation/history.js";
 import { prefersReducedMotion } from "../conversation/stream-pacer.js";
 import { mergeRemoteImageProjection } from "../conversation/transcript-events.js";
@@ -37,11 +36,11 @@ import { composerScroll, messagesWidthAnchor, sessionTools } from "../shell-stat
 
 async function refreshMessageImageAsset(owner) {
   if (!currentMessageImageOwner(owner)) return null;
-  const targetTurns = owner.pane ? owner.pane.state.turns : turns;
-  const key = JSON.stringify([owner.scope, owner.pane ? owner.pane.id : owner.selection, owner.threadId, owner.turnId]);
+  const targetTurns = owner.pane ? owner.pane.state.turns : readMainSessionState().turns;
+  const key = JSON.stringify([owner.scope, owner.pane ? owner.pane.id : "main", owner.selection ?? null, owner.threadId, owner.turnId]);
   let request = messageImageRefreshes.get(key);
   if (!request) {
-    request = { controller: new AbortController(), targets: new Map(), promise: null,
+    request = { controller: new AbortController(), pane: owner.pane || null, targets: new Map(), promise: null,
       mediaReadVersion: setMessageImageReadSequence(messageImageReadSequence + 1) };
     messageImageRefreshes.set(key, request);
     request.promise = Promise.resolve().then(async () => {
@@ -111,7 +110,8 @@ function bindMessageImages(node, mediaVersion = 0) {
       const root = pane ? pane.refs?.messages : $("#messages");
       if (root?.isConnected && image.isConnected && root.contains(image))
         withStableMessageLayout(root, change, {
-          follow: pane ? pane.state.followMessages : followMessages && !composerScroll?.collapsed,
+          follow: pane ? (pane.state.followMessages && !(pane.composerScroll?.collapsed))
+            : readMainSessionState().followMessages && !composerScroll?.collapsed,
           // 图片落定改写 .messages.scrollTop 时同步刷新宽度锚点抑制窗口，防止拖拽调宽期间误解除锚点锁定。
           onScrollChange: (node, beforeTop) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(node, beforeTop)
         });
@@ -517,7 +517,9 @@ export function setMarkdown(node, text, remoteImages = [], options = {}) {
 }
 function refreshMarkdown() {
   setMarkdownRenderVersion(markdownRenderVersion + 1);
-  const root = $("#messages");
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  const mainState = readMainSessionState();
+  const root = mainPane?.refs?.messages || $("#messages");
   const refresh = () => {
     for (const node of document.querySelectorAll(".markdown,.markdown-inline")) {
       const source = node.markdownSource;
@@ -527,19 +529,19 @@ function refreshMarkdown() {
         setMarkdown(node, source.text, source.remoteImages, source.options);
       }
     }
-    for (const cached of renderedItems.values())
+    for (const cached of mainState.renderedItems.values())
       if (cached.node.isConnected) cached.markdownVersion = markdownRenderVersion;
   };
   if (root?.isConnected)
     withStableMessageLayout(root, refresh, {
-      follow: followMessages && !composerScroll?.collapsed,
+      follow: mainState.followMessages && !composerScroll?.collapsed,
       onScrollChange: (node, beforeTop) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop)
     });
   else refresh();
   if (root) {
-    setHistoryScrollTop(root.scrollTop);
+    mainPane?.setHistoryScrollTop?.(root.scrollTop);
     // 异步 Markdown 渲染会替换正文节点；非贴底态重新采样宽度锚点，避免后续调宽仍引用已脱离文档的旧文本节点。
-    if (!followMessages) messagesWidthAnchor?.scheduleRefresh();
+    if (!mainState.followMessages) messagesWidthAnchor?.scheduleRefresh();
     updateScrollControl(); scheduleHistoryLoad();
     scheduleMermaidBlocks();
   }

@@ -9,10 +9,8 @@ import {
   handleOverlayEscape, pathMatchesSelector, resolvePaneFromEvent
 } from "../core/overlay-coordinator.js";
 import {
-  conversationPaneFromNode, getFocusedConversationPane, getMainConversationPane, setFocusedConversationPane
+  conversationPaneFromNode, getFocusedConversationPane, getMainConversationPane, setFocusedConversationPane, readMainSessionState
 } from "../core/pane-registry.js";
-import { selectedId, selectionToken } from "../core/state.js";
-import { stopGeneration } from "./composer/composer.js";
 import { finishQueueDrag } from "./queue/queue.js";
 import { queueDrag } from "./queue/state.js";
 import {
@@ -44,8 +42,8 @@ export function installGlobalInputHandlers() {
     dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu"] });
   });
   document.addEventListener("focusout", event => {
-    if (event.target?.closest?.("#model-button,#model-settings,.model-button,.model-settings")
-        && !event.relatedTarget?.closest?.("#model-button,#model-settings,.model-button,.model-settings")) checkModelMenuFocus();
+    if (event.target?.closest?.(".model-button,.model-settings")
+        && !event.relatedTarget?.closest?.(".model-button,.model-settings")) checkModelMenuFocus();
   });
   window.addEventListener("blur", checkModelMenuFocus);
   // 捕获阶段先由 overlay-coordinator 仲裁通用弹出菜单（如输入框右键菜单），
@@ -82,8 +80,9 @@ export function installGlobalInputHandlers() {
         // Codex App 的 Escape 会中断当前 computer-use 轮次；已有 stop action 会发送 turn/interrupt，
         // 由 bundled computer-use 的 Interrupt/Stop hook 结束其控制层，不停止普通会话轮次。
         event.preventDefault();
-        const stop = mainPane?.stopGeneration ? () => mainPane.stopGeneration() : stopGeneration;
-        void stop().catch(error => notice(error.message, true));
+        if (mainPane?.stopGeneration) {
+          void mainPane.stopGeneration().catch(error => notice(error.message, true));
+        }
         return;
       }
       if (!event.defaultPrevented && relatedSessionView && !document.querySelector("dialog[open]")) {
@@ -125,9 +124,9 @@ export function installBackNavigationHandlers() {
       dismissSideCreation({ canceled: true, animate: true });
     if (!sideCreationView && target?.owner === relatedNavigationOwner && !relatedSessionView) {
       const record = [...relatedThreadOperations.values()].find(record => record.id === target.requestId
-        && ownsRelatedOperation(record) && record.parentThreadId === selectedId);
+        && ownsRelatedOperation(record) && record.parentThreadId === readMainSessionState().selectedId);
       if (record) {
-        record.autoOpen = true; record.selectionToken = selectionToken;
+        record.autoOpen = true; record.selectionToken = readMainSessionState().selectionToken;
         showSideCreation(record, { recordHistory: false }); updateSideCreationStatus(record);
       }
     }

@@ -4,6 +4,7 @@ import { isAndroidContainer } from "../platform.js";
 import { $ } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
 import { selectThread } from "../core/actions.js";
+import { getMainPaneRef } from "../core/pane-registry.js";
 import { pageLeaving, session } from "../core/state.js";
 import { showConversationPage } from "./main-navigation.js";
 import { initialAuthenticationRequired } from "./session/connection-state.js";
@@ -18,7 +19,7 @@ function closeDialogsForNotification() {
 }
 function openNotificationThread(threadId) {
   closeDialogsForNotification();
-  if (!session || initialAuthenticationRequired || pageLeaving || !$("#prompt") || !$("#messages")) {
+  if (!session || initialAuthenticationRequired || pageLeaving || !getMainPaneRef("prompt") || !$("#messages")) {
     pendingNotificationOpen = threadId;
     return;
   }
@@ -35,7 +36,7 @@ function openNotificationThread(threadId) {
 }
 export function drainPendingNotificationOpen() {
   if (!pendingNotificationOpen || !session || initialAuthenticationRequired || pageLeaving
-      || !$("#prompt") || !$("#messages")) return;
+      || !getMainPaneRef("prompt") || !$("#messages")) return;
   const threadId = pendingNotificationOpen;
   pendingNotificationOpen = null;
   openNotificationThread(threadId);

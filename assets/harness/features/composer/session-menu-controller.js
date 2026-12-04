@@ -1,42 +1,64 @@
 // 可实例化会话输入区菜单与浮层控制器（SessionMenuController）：
-// 统一承载任意可写会话面板的模型菜单（Top Layer popover）、斜杠/Skill 菜单、`+` 添加菜单、
+// 统一承载主会话与侧边会话面板的模型菜单、斜杠/Skill 菜单、`+` 添加菜单、
 // overlay-coordinator 浮层归属注册与 Esc/焦点收起逻辑。
 
 import { composerLocalInputsSupported } from "../../attachments.js";
-import { closeComposerMenus, loadModels, loadPaneSkillChoices } from "../../core/actions.js";
+import { closeComposerMenus, loadModels, loadPaneSkillChoices, loadSkillChoices } from "../../core/actions.js";
 import { closeOverlaysForOwner, pathContainsNode, registerOverlay } from "../../core/overlay-coordinator.js";
-import { session } from "../../core/state.js";
+import { conversationPaneFromNode } from "../../core/pane-registry.js";
+import { connected, nativeConnectionVersion, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { activeDateTimePicker, closeDateTimePicker } from "../../ui/datetime.js";
+import { element } from "../../ui/dom.js";
+import { icon } from "../../ui/icons.js";
 import {
   createMenuEmpty, createMenuGroup, createMenuItem, createMenuSearch, shouldShowMenuSearch
 } from "../../ui/menu-parts.js";
 import { notice } from "../../ui/notice.js";
-import { activePopup, closePopup, togglePopup } from "../../ui/popup.js";
+import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { compactionLocked } from "../conversation/compaction.js";
-import { conversationInstanceId } from "../session/instances.js";
+import { forkAvailable, forkThread } from "../conversation/fork.js";
+import { receiptActivityForThread } from "../conversation/receipt-context.js";
+import { goalCommandMatches } from "../goal/state.js";
+import { editingMessage } from "../messages/message-edit.js";
+import { editingQueuedMessage } from "../queue/state.js";
+import { antigravityCommandSupported, claudeCommandSupported, claudeCompactMenuVisible } from "../session/action-capabilities.js";
+import {
+  backendCapability, claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread,
+  threadForkAllowed
+} from "../session/capabilities.js";
+import { sessionInstanceEnabled } from "../session/instances.js";
+import { threadDeletionLocked } from "../sidebar/deletion-state.js";
+import { claudeUsageState, closeClaudeUsageTip } from "./claude-usage.js";
 import {
   buildComposerAddMenuOptions, fitFloatingModelMenu, readSlashQuery, resolveSessionSkillContext,
   resolveSessionSkillList, supportedModelEffortsFor, supportsSessionGoalComposer
 } from "./composer-rules.js";
+import { scheduledMessageDrafts } from "./drafts.js";
 import { closeContextUsageTip, compactUsageDescription, contextUsage, contextUsageTip } from "./metrics.js";
-import { modelForId } from "./model-catalog.js";
+import { modelContextKey, modelForId } from "./model-catalog.js";
+import { rememberNewChatSettings } from "./new-chat-settings.js";
 import {
-  defaultModelEffort, modelDefaults, modelLoadError, models, modelsLoadedAt, modelsPromise
+  defaultModelEffort, modelLoadError, models, modelsLoadedAt, modelsPromise
 } from "./options-state.js";
 import {
   effortLabels, promptPlainText, promptSelection, promptSkillPlacements, setPromptSelection,
-  skillNodeKey, skillVisibleName, syncSelectedSkillsFromPrompt, writePromptContent
+  skillIdentity, skillNodeKey, skillVisibleName, syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import {
-  globalSkillChoices, goalComposerIcon, skillCatalogUsable, skillCatalogs, skillChoices,
-  skillScope, skillScopeKey
+  compactCommandIcon, compactCommandMatches, globalSkillChoices, goalComposerIcon,
+  promptOptimizationCommandIcon, promptOptimizationCommandMatches,
+  skillCatalogUsable, skillCatalogs, skillChoices, skillScope, skillScopeKey
 } from "./skill-catalog.js";
+import { ensureAntigravityCommandCatalog } from "./skills.js";
 
 export function createSessionMenuController({
   pane,
-  threadId,
+  capabilities = pane.capabilities || {},
+  getThreadId,
+  isCreating,
+  getDraftKey,
   dom,
   state,
   attachments,
@@ -44,9 +66,13 @@ export function createSessionMenuController({
   isDisposed,
   isReadOnly,
   activeThread,
+  activePaneBackend,
+  activePaneInstanceId,
   goalComposerReason,
+  hasPendingReceipt = () => false,
   effectiveModelId,
   effectiveEffort,
+  canTakeFocus,
   rememberDraft,
   updateComposer,
   triggerCompaction,
@@ -55,10 +81,16 @@ export function createSessionMenuController({
   getScheduleDialog,
   fitApprovalArea
 }) {
-  const { form, prompt, addBtn, modelBtn, modelMenu, skillMenu, contextInfoBtn, skillMenuId } = dom;
+  const {
+    form, prompt, addBtn, optimizeBtn, modelBtn, modelMenu, skillMenu,
+    contextInfoBtn, claudeUsageBtn, projectSelect, skillMenuId
+  } = dom;
   let modelQuery = "";
   let skillIndex = 0;
   const unregisterOverlays = [];
+
+  const currentThreadId = () => getThreadId();
+  const creatingNow = () => capabilities.allowCreating === true && isCreating();
 
   function closeSessionModelMenu() {
     if (modelMenu.hidden) return;
@@ -78,7 +110,7 @@ export function createSessionMenuController({
 
   // 普通 closeMenus 仅收起本面板自建菜单（模型/斜杠/用量气泡），严禁越权销毁 activePopup 或 modal dialog（根治 R19 P0）；
   // 面板隐藏、销毁或进入只读终态时，经 closeOwnedOverlays 按 ownerPaneId 精准清理含全局弹层在内的所有归属浮层。
-  function closeOwnedOverlays(reason = "owner-hidden", { keepContextUsage = false } = {}) {
+  function closeOwnedOverlays(reason = "owner-hidden", { keepContextUsage = false, keepClaudeUsage = false } = {}) {
     const scheduleDialog = getScheduleDialog?.();
     if (scheduleDialog?.open) {
       closeDateTimePicker({ restoreFocus: false, revert: false });
@@ -86,12 +118,17 @@ export function createSessionMenuController({
     } else if (activeDateTimePicker && scheduleDialog?.contains?.(activeDateTimePicker.trigger)) {
       closeDateTimePicker({ restoreFocus: false, revert: false });
     }
-    const exceptIds = keepContextUsage ? new Set([`pane-context-tip:${pane.id}`]) : null;
-    closeOverlaysForOwner(pane.id, reason, { exceptIds });
+    const exceptIds = new Set();
+    if (keepContextUsage) exceptIds.add(`pane-context-tip:${pane.id}`);
+    if (keepClaudeUsage) exceptIds.add(`pane-claude-usage:${pane.id}`);
+    closeOverlaysForOwner(pane.id, reason, { exceptIds: exceptIds.size ? exceptIds : null });
     closeSessionModelMenu();
     closeSessionSkillMenu();
     if (!keepContextUsage && contextUsageTip?.trigger === contextInfoBtn) {
       closeContextUsageTip();
+    }
+    if (!keepClaudeUsage && capabilities.claudeUsage === true && claudeUsageState?.tip) {
+      closeClaudeUsageTip();
     }
   }
 
@@ -151,6 +188,23 @@ export function createSessionMenuController({
       }
     })
   );
+  if (capabilities.claudeUsage === true && claudeUsageBtn) {
+    unregisterOverlays.push(registerOverlay({
+      id: `pane-claude-usage:${pane.id}`,
+      ownerPaneId: pane.id,
+      kind: "tooltip",
+      escPriority: 10,
+      isOpen: () => Boolean(claudeUsageState?.tip?.node),
+      containsPath: path => pathContainsNode(path, claudeUsageState?.tip?.node) || pathContainsNode(path, claudeUsageBtn),
+      close: (reason, event) => {
+        if (!claudeUsageState?.tip) return false;
+        if (reason === "escape") event?.preventDefault?.();
+        closeClaudeUsageTip();
+        if (reason === "escape") claudeUsageBtn.focus?.({ preventScroll: true });
+        return true;
+      }
+    }));
+  }
 
   function fitSessionModelMenu() {
     fitFloatingModelMenu(modelMenu, modelBtn);
@@ -173,18 +227,22 @@ export function createSessionMenuController({
     fitApprovalArea?.();
   }
 
+  // 用户要求共用菜单项，但模型与思考深度的选择、独立滚动和焦点恢复仍归本模块管理。
   function renderSessionModelMenu() {
     if (modelMenu.hidden) return;
     const prevSearch = modelMenu.querySelector(".model-search");
     const searchFocused = !!prevSearch && document.activeElement === prevSearch;
     const searchSelection = searchFocused ? [prevSearch.selectionStart, prevSearch.selectionEnd] : null;
+    const focusIndex = [...modelMenu.querySelectorAll("button")].indexOf(document.activeElement);
+    const focusKey = modelMenu.contains(document.activeElement) ? document.activeElement?.dataset?.choiceKey : null;
     const modelScroll = modelMenu.querySelector(".model-options")?.scrollTop || 0;
     const effortScroll = modelMenu.querySelector(".effort-options")?.scrollTop || 0;
     const currentId = effectiveModelId();
     const currentModel = modelForId(currentId);
     const currentEff = effectiveEffort();
-    const visibleModels = models.filter(item => item && !item.hiddenByInstance && typeof item.model === "string");
-    modelMenu.menuSearchVisible = shouldShowMenuSearch("auto", visibleModels.length, modelMenu.menuSearchVisible);
+    // 用户要求所有会话实例统一支持按实例隐藏模型；完整目录保留用于当前模型和能力判断，仅过滤可重新选择的条目。
+    const visibleModels = models.filter(item => item && item.hiddenByInstance !== true && typeof item.model === "string");
+    modelMenu.menuSearchVisible = shouldShowMenuSearch(modelBtn.searchMode || "auto", visibleModels.length, modelMenu.menuSearchVisible);
     if (!modelMenu.menuSearchVisible && modelQuery) modelQuery = "";
     const query = modelQuery.trim().toLowerCase();
     const filtered = query
@@ -206,34 +264,64 @@ export function createSessionMenuController({
       });
       nodes.push(searchInput);
     }
+    const applyModelChoice = () => {
+      state.modelChoiceVersion = (state.modelChoiceVersion || 0) + 1;
+      const key = getDraftKey();
+      if (key && scheduledMessageDrafts.has(key)) rememberDraft();
+      closeSessionModelMenu();
+      updateComposer();
+      if (canTakeFocus()) prompt.focus({ preventScroll: true });
+    };
     const group = createMenuGroup("模型", "model-options");
-    if (!visibleModels.length) {
-      group.append(createMenuEmpty(modelsPromise ? "正在读取模型…" : modelLoadError || "暂无可选模型", "popover-empty"));
-    } else if (!filtered.length) {
-      group.append(createMenuEmpty("没有匹配的模型", "popover-empty"));
-    } else {
-      for (const item of filtered) {
-        const active = item.model === currentId;
-        const label = item.displayName || item.model;
-        const option = createMenuItem({
-          label,
-          description: item.displayName && item.displayName !== item.model ? item.model : "",
-          role: "menuitemradio",
-          className: "model-option",
-          labelClassName: "model-option-label",
-          selected: active,
-          action: () => {
+    for (const item of filtered) {
+      const active = currentModel === item || item.model === currentId;
+      const label = item.displayName || item.model;
+      const option = createMenuItem({
+        label,
+        description: item.displayName && item.displayName !== item.model ? item.model : "",
+        role: "menuitemradio",
+        className: "model-option",
+        labelClassName: "model-option-label",
+        selected: active,
+        action: () => {
+          // 用户要求切换模型不丢弃思考深度，Claude 和 Codex 的已有及新建会话共用此规则。
+          // 必须先读取当前深度再更新模型；仅在目标模型未报告支持原深度时才回退到其可用默认值。
+          if (currentModel !== item) {
             const prevEffort = effectiveEffort();
             state.selectedModel = item.model;
             state.selectedEffort = defaultModelEffort(item, prevEffort);
-            closeSessionModelMenu();
-            updateComposer();
-            prompt.focus({ preventScroll: true });
           }
-        });
-        option.title = label;
-        group.append(option);
-      }
+          if (creatingNow()) rememberNewChatSettings({ model: item.model, reasoningEffort: effectiveEffort() });
+          applyModelChoice();
+        }
+      });
+      option.dataset.choiceKey = `model:${item.model}`;
+      option.title = label;
+      group.append(option);
+    }
+    if (currentId && (!currentModel || currentModel.hiddenByInstance === true)
+        && `${currentModel?.displayName || ""} ${currentId}`.toLowerCase().includes(query)) {
+      const hiddenCurrent = createMenuItem({
+        label: currentModel?.displayName || currentId,
+        description: currentModel?.hiddenByInstance === true ? "当前所选模型，已在实例设置中隐藏" : "当前会话模型，原生模型列表暂未提供",
+        role: "menuitemradio",
+        className: "model-option",
+        labelClassName: "model-option-label",
+        selected: true,
+        action: () => {}
+      });
+      hiddenCurrent.dataset.choiceKey = `model:${currentId}`;
+      hiddenCurrent.disabled = true;
+      group.prepend(hiddenCurrent);
+    }
+    if (!group.children.length) {
+      group.append(createMenuEmpty(
+        modelsPromise ? "正在读取模型…"
+          : models.length && models.every(m => m.hiddenByInstance === true)
+            ? "当前实例的模型均已隐藏，可在会话实例设置中恢复显示"
+            : models.length ? "没有匹配的模型，请修改搜索条件" : modelLoadError || "暂无可选模型，请稍后重试",
+        "popover-empty"
+      ));
     }
     nodes.push(group);
     const efforts = supportedModelEffortsFor(currentModel);
@@ -250,11 +338,11 @@ export function createSessionMenuController({
           selected: val === currentEff,
           action: () => {
             state.selectedEffort = val;
-            closeSessionModelMenu();
-            updateComposer();
-            prompt.focus({ preventScroll: true });
+            if (creatingNow()) rememberNewChatSettings({ model: effectiveModelId(), reasoningEffort: val });
+            applyModelChoice();
           }
         });
+        option.dataset.choiceKey = `effort:${val}`;
         option.title = label;
         effortGroup.append(option);
       }
@@ -269,34 +357,70 @@ export function createSessionMenuController({
     if (searchFocused && searchInput) {
       searchInput.focus({ preventScroll: true });
       if (searchSelection) searchInput.setSelectionRange(...searchSelection);
+    } else if (focusIndex >= 0 || searchFocused) {
+      const buttons = [...modelMenu.querySelectorAll("button")];
+      (buttons.find(node => node.dataset.choiceKey === focusKey && !node.disabled)
+        || (buttons[focusIndex]?.disabled ? null : buttons[focusIndex])
+        || buttons.find(node => !node.disabled))?.focus({ preventScroll: true });
     }
   }
 
   function focusSessionModelMenuOption() {
-    if (isDisposed() || modelMenu.hidden) return;
-    if (document.activeElement && modelMenu.contains(document.activeElement)) return;
+    if (isDisposed() || !pane.visible || document.hidden || modelMenu.hidden
+        || document.querySelector?.("dialog[open]")) return;
+    const active = document.activeElement;
+    if (active && modelMenu.contains(active)) return;
+    if (active && active !== document.body && active !== document.documentElement) {
+      const owner = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(active) : null;
+      if (owner && owner !== pane) return;
+    }
     modelMenu.querySelector('[aria-checked="true"]:not(:disabled), button:not(:disabled)')?.focus({ preventScroll: true });
   }
 
-  modelBtn.onclick = () => {
+  modelBtn.searchMode = "auto";
+  modelBtn.onclick = async () => {
+    if (isReadOnly()) return;
     const opening = modelMenu.hidden;
     closePopup();
     closeComposerMenus({ exceptPane: pane });
     closeSessionSkillMenu();
     if (!opening) { closeSessionModelMenu(); return; }
-    const hadModels = models.length > 0;
+    modelQuery = "";
+    const cached = !!modelsLoadedAt;
+    const owner = privateInputScope(session);
+    const contextKey = modelContextKey();
+    const connectionGeneration = nativeConnectionVersion;
+    const backend = activePaneBackend();
+    const isIsolated = backend === "claude" || backend === "antigravity";
+    const current = () => !isDisposed() && modelMenu.isConnected && !modelMenu.hidden
+      && privateInputScope(session) === owner && modelContextKey() === contextKey
+      && nativeConnectionVersion === connectionGeneration;
     modelMenu.hidden = false;
     if (modelMenu.hasAttribute("popover") && !modelMenu.matches?.(":popover-open")) modelMenu.showPopover();
     modelBtn.setAttribute("aria-expanded", "true");
-    renderSessionModelMenu();
-    focusSessionModelMenuOption();
-    if (!models.length && !modelsPromise || Date.now() - modelsLoadedAt > 60_000) {
-      void loadModels().then(() => {
-        if (!isDisposed() && !modelMenu.hidden) {
-          renderSessionModelMenu();
-          if (!hadModels) focusSessionModelMenuOption();
-        }
-      }).catch(() => {});
+    if (cached) {
+      renderSessionModelMenu();
+      focusSessionModelMenuOption();
+    } else {
+      modelMenu.replaceChildren();
+    }
+    // 历史读取只提供当前模型；用户点击后才加载该实例的完整选项，仅无缓存时显示加载占位，避免在已渲染选项底部追加重复提示。
+    if (!cached) {
+      modelMenu.append(element("p", "popover-empty muted", "正在读取可用模型…"));
+      fitSessionModelMenu();
+    }
+    if (!cached || isIsolated || Date.now() - modelsLoadedAt > 60_000) {
+      try {
+        await loadModels(false, { includeAvailable: isIsolated });
+        if (!current()) return;
+        renderSessionModelMenu();
+        if (!cached) focusSessionModelMenuOption();
+      } catch (error) {
+        if (!current()) return;
+        renderSessionModelMenu();
+        modelMenu.prepend(element("p", "popover-empty error-text", error?.message || "读取模型失败"));
+        fitSessionModelMenu();
+      }
     }
   };
 
@@ -313,40 +437,136 @@ export function createSessionMenuController({
     choices[index].focus();
   };
 
+  // ---- 斜杠与 Skill 菜单 ----
+  function resolveSkillCatalogTarget() {
+    const id = currentThreadId();
+    const backend = activePaneBackend();
+    const instanceId = activePaneInstanceId();
+    if (creatingNow()) {
+      const projectId = projectSelect?.value || "";
+      const baseScope = projectId ? `project:${projectId}` : (backendCapability("projectlessCreation") ? "projectless" : "");
+      if (!baseScope) return null;
+      const payload = { projectId };
+      if (backend !== "claude" && backend !== "antigravity") return { scope: baseScope, payload };
+      return instanceId ? { scope: `${backend}:${instanceId}:${baseScope}`, payload: { ...payload, backend, instanceId } } : null;
+    }
+    return resolveSessionSkillContext(id, backend, instanceId);
+  }
+
+  function commandCapabilityContext() {
+    return {
+      creating: creatingNow(),
+      threadId: currentThreadId(),
+      thread: activeThread(),
+      instanceId: activePaneInstanceId(),
+      projectId: projectSelect?.value || ""
+    };
+  }
+
+  function compactEntryAvailable() {
+    const id = currentThreadId();
+    const t = activeThread();
+    const backend = activePaneBackend();
+    const cmdCtx = commandCapabilityContext();
+    if (backend === "antigravity" && t?.capabilities?.compact === false) return false;
+    if (backend === "claude" && !claudeCommandSupported("compact", cmdCtx)) return false;
+    const activity = id ? receiptActivityForThread(id) : null;
+    const runningCompactAllowed = backend === "claude" ? claudeNativeQueue(t, backend)
+      : backend === "antigravity" ? t?.capabilities?.compact !== false
+      : false;
+    return !!session && !creatingNow() && !!id && t?.id === id && !isReadOnly() && connected
+      && !state.sending && !state.stopping && !state.compactingSubmit
+      && !activity?.busy && !activity?.stopping && !hasPendingReceipt()
+      && (!pane.isActiveThread() || runningCompactAllowed)
+      && !(capabilities.allowEdit && editingMessage) && !(capabilities.queuedEdit && editingQueuedMessage)
+      && !compactionLocked(id);
+  }
+
+  function compactEntryVisible() {
+    const t = activeThread();
+    const backend = activePaneBackend();
+    const cmdCtx = commandCapabilityContext();
+    if (session?.capabilities?.compact === false) return false;
+    if (backend === "antigravity" && t?.capabilities?.compact === false) return false;
+    if (backend === "claude") {
+      return typeof claudeCompactMenuVisible === "function"
+        ? claudeCompactMenuVisible(cmdCtx) : claudeCommandSupported("compact", cmdCtx);
+    }
+    return t?.capabilities?.compact !== false;
+  }
+
+  // 用户要求临时侧边直接移除“目标”按钮，/ 菜单需同步隐藏；三端新建页均稳定展示禁用态“压缩”（除非实例明确不支持），Antigravity 目标入口按 ACP 动态能力探测开放。
+  function goalEntryVisible() {
+    const t = activeThread();
+    const backend = activePaneBackend();
+    const cmdCtx = commandCapabilityContext();
+    if (creatingNow()) {
+      if (backend === "claude") return claudeCommandSupported("goal", cmdCtx);
+      if (backend === "antigravity") return typeof antigravityCommandSupported === "function" && antigravityCommandSupported("goal", cmdCtx);
+      return true;
+    }
+    if (capabilities.fullGoalControls === true) {
+      if (temporarySideThread()) return false;
+      if (backend === "claude") return claudeCommandSupported("goal", cmdCtx);
+      if (backend === "antigravity") return typeof antigravityCommandSupported === "function" && antigravityCommandSupported("goal", cmdCtx);
+      return true;
+    }
+    if (backend === "claude" && !claudeCommandSupported("goal", cmdCtx)) return false;
+    if (backend === "antigravity" && !(typeof antigravityCommandSupported === "function" && antigravityCommandSupported("goal", cmdCtx))) return false;
+    return supportsSessionGoalComposer(t, { creating: creatingNow(), fixedThread: capabilities.fixedThread === true });
+  }
+
   function collectSlashEntries() {
     const query = readSlashQuery(prompt);
     if (!query) return [];
     const q = query.query;
-    const t = activeThread();
+    const backend = activePaneBackend();
     const entries = [];
-    const pushCmd = (type, name, description, enabled = true) => {
-      if (!q || name.toLowerCase().includes(q) || description.toLowerCase().includes(q)) {
-        entries.push({ type, name, description, enabled });
-      }
-    };
-    if (session?.capabilities?.compact !== false && t?.capabilities?.compact !== false) {
-      pushCmd("compact", "compact", "压缩当前侧边会话上下文", !isReadOnly() && !pane.isActiveThread() && !compactionLocked(threadId));
-    }
-    if (supportsSessionGoalComposer(t)) {
-      pushCmd("goal", "goal", "以目标模式提交任务", !isReadOnly() && !state.selectedScheduledAt && !goalComposerReason());
-    }
-    if (session?.capabilities?.promptOptimization === true) {
-      pushCmd("promptOptimize", "optimize", "优化当前提示词", !isReadOnly() && !!promptPlainText(prompt).trim());
-    }
-    const instanceId = t ? conversationInstanceId(t) : "";
-    const skillCtx = resolveSessionSkillContext(threadId, pane.backend, instanceId);
+    const skillCtx = resolveSkillCatalogTarget();
     const skills = resolveSessionSkillList(skillCtx?.scope, {
       skillScope, skillChoices, skillCatalogs, globalSkillChoices, skillScopeKey
     });
-    const chosenSkillKeys = pane.backend === "codex" ? new Set(state.selectedSkills.map(skillNodeKey)) : null;
+    const chosenSkillKeys = backend === "codex" ? new Set(state.selectedSkills.map(skillNodeKey)) : null;
+    // 用户要求在已有文字或文件内容后面输入 / 时同样显示 Skill；三端在任意触发 / 菜单的位置均可检索并插入 Skill。
     for (const skill of skills) {
       if (!skill?.name) continue;
       if (chosenSkillKeys?.has(skillNodeKey(skill))) continue;
+      if (backend === "codex" && state.selectedSkills.some(item => skillIdentity(item) === skillIdentity(skill))) continue;
       const label = skillVisibleName(skill);
       const haystack = `${skill.name} ${label} ${skill.description || ""}`.toLowerCase();
       if (!q || haystack.includes(q)) {
         entries.push({ type: "skill", skill, name: label, description: skill.description || "", enabled: true });
       }
+    }
+    if (compactEntryVisible() && (!q || compactCommandMatches(q))) {
+      entries.push({ type: "compact", name: "压缩", description: compactUsageDescription(contextUsage(activeThread()?.tokenUsage)), enabled: compactEntryAvailable() });
+    }
+    // 用户要求分支紧接“压缩”并与回复菜单同名；保留旧搜索词，不支持的会话不显示禁用占位。
+    if (capabilities.allowFork === true && !creatingNow() && threadForkAllowed()
+        && (!q || ["fork", "分支到新聊天", "在新聊天中分支"].some(v => v.includes(q)))) {
+      const text = promptPlainText(prompt);
+      const emptyAroundQuery = !(text.slice(0, query.start) + text.slice(query.end)).trim();
+      const canFork = forkAvailable() && !editingMessage && !editingQueuedMessage
+        && !state.selectedGoal && !state.selectedSkills.length && emptyAroundQuery;
+      entries.push({ type: "fork", name: "分支到新聊天", description: "在当前工作区继续最新会话历史", enabled: canFork });
+    }
+    if (goalEntryVisible() && (!q || goalCommandMatches(q))) {
+      const reason = goalComposerReason();
+      entries.push({
+        type: "goal",
+        name: "目标",
+        description: reason || "设置要持续追求的目标",
+        enabled: !isReadOnly() && !state.selectedScheduledAt && !reason
+      });
+    }
+    // 用户要求在 / 菜单提供提示词优化；独立优化服务不依赖 Claude 原生压缩或目标能力，服务未开启时以禁用态展示。
+    if (!q || promptOptimizationCommandMatches(q)) {
+      entries.push({
+        type: "promptOptimize",
+        name: "提示词优化",
+        description: "使用已配置的模型改写当前输入",
+        enabled: !!optimizeBtn && !optimizeBtn.disabled && !isReadOnly()
+      });
     }
     return entries;
   }
@@ -372,8 +592,18 @@ export function createSessionMenuController({
       prompt.setRangeText("", query.start, query.end, "end");
       closeSessionSkillMenu();
       rememberDraft();
+      updateComposer();
       prompt.editHistory?.commit();
       void triggerCompaction();
+      return;
+    }
+    if (entry.type === "fork") {
+      prompt.setRangeText("", query.start, query.end, "end");
+      closeSessionSkillMenu();
+      rememberDraft();
+      updateComposer();
+      prompt.editHistory?.commit();
+      void forkThread();
       return;
     }
     if (entry.type === "goal") {
@@ -387,30 +617,35 @@ export function createSessionMenuController({
       closeSessionSkillMenu();
       rememberDraft();
       updateComposer();
-      prompt.focus({ preventScroll: true });
-      setPromptSelection(prompt, query.start, query.start, true);
+      if (canTakeFocus()) {
+        prompt.focus({ preventScroll: true });
+        setPromptSelection(prompt, query.start, query.start, true);
+      }
       prompt.editHistory?.commit();
       return;
     }
     if (entry.type === "promptOptimize") {
+      // 用户要求只移除 / 查询文本，保留其余提示词、Skill 和附件，再复用现有独立优化流程。
       prompt.setRangeText("", query.start, query.end, "end");
       closeSessionSkillMenu();
       rememberDraft();
+      updateComposer();
       prompt.editHistory?.commit();
       void activateOptimization();
       return;
     }
     if (entry.type === "skill") {
-      if (pane.backend === "claude" || pane.backend === "antigravity") {
+      const backend = activePaneBackend();
+      if (backend === "claude" || backend === "antigravity") {
         const command = entry.skill?.command;
         // 用户要求 Claude 与 Antigravity 在光标处原位插入原生 /command 文本，不构造 Codex 的 $标记与 skills 字段。
-        if (entry.skill?.backend !== pane.backend || typeof command !== "string"
+        if (entry.skill?.backend !== backend || typeof command !== "string"
             || !/^[\p{L}\p{N}_.:-]{1,256}$/u.test(command)) return;
         prompt.setRangeText(`/${command} `, query.start, query.end, "end");
         closeSessionSkillMenu();
         rememberDraft();
         updateComposer();
-        prompt.focus({ preventScroll: true });
+        if (canTakeFocus()) prompt.focus({ preventScroll: true });
         prompt.editHistory?.commit();
         return;
       }
@@ -423,53 +658,107 @@ export function createSessionMenuController({
       closeSessionSkillMenu();
       rememberDraft();
       updateComposer();
-      prompt.focus({ preventScroll: true });
-      setPromptSelection(prompt, query.start, query.start, true);
+      if (canTakeFocus()) {
+        prompt.focus({ preventScroll: true });
+        setPromptSelection(prompt, query.start, query.start, true);
+      }
       prompt.editHistory?.commit();
     }
   }
 
-  function renderSessionSkillMenu() {
+  // 用户要求 Slash 复用菜单视觉时仍由编辑器持有焦点，不能通过菜单按钮抢走光标。
+  function renderSessionSkillMenu(errorMessage = "") {
+    const query = readSlashQuery(prompt);
     const entries = collectSlashEntries();
-    if (!entries.length || isReadOnly()) { closeSessionSkillMenu(); return; }
+    if (!query || isReadOnly() || (!entries.length && !errorMessage)) { closeSessionSkillMenu(); return; }
+    closePopup();
+    if (contextUsageTip?.trigger === contextInfoBtn) closeContextUsageTip();
+    closeSessionModelMenu();
+    const queryChanged = skillMenu.dataset?.query !== query.query;
+    const prevList = skillMenu.querySelector?.(".skill-options") || null;
+    const prevFooter = skillMenu.querySelector?.(".skill-menu-footer") || null;
+    const scrollTop = queryChanged ? 0 : (prevList?.scrollTop || 0);
+    // 大字号、软键盘压缩空间时命令分组可独立滚动；后台重绘也须保留该区域的阅读位置。
+    const commandScrollTop = queryChanged ? 0 : (prevFooter?.scrollTop || 0);
+    if (skillMenu.dataset) skillMenu.dataset.query = query.query;
     clampSlashIndex(entries);
     const active = entries[skillIndex]?.enabled ? skillIndex : -1;
+    const skills = entries.filter(e => e.type === "skill");
+    const commands = entries.filter(e => e.type !== "skill");
     const list = createMenuGroup("", "skill-options");
     let activeNode = null;
-    for (const [idx, entry] of entries.entries()) {
+    const appendOption = (entry, idx, container) => {
+      const isCmd = entry.type !== "skill";
       const node = createMenuItem({
-        label: entry.type === "skill" ? entry.name : `/${entry.name}`,
+        label: entry.name,
+        accessibleLabel: entry.type === "skill" && entry.skill?.argumentHint
+          ? `${entry.name} ${entry.skill.argumentHint}` : (entry.description || entry.name),
         description: entry.description,
         disabled: !entry.enabled,
         role: "option",
         showCheck: false,
         selected: idx === active,
-        className: `skill-option${idx === active ? " active" : ""}`,
+        labelTag: "strong",
+        ...(isCmd ? {
+          labelClassName: "slash-command-copy",
+          descriptionClassName: "slash-command-usage",
+          renderIcon: () => entry.type === "fork" ? icon("fork")
+            : entry.type === "promptOptimize" ? promptOptimizationCommandIcon()
+            : entry.type === "goal" ? goalComposerIcon()
+            : compactCommandIcon()
+        } : {}),
+        className: `skill-option${isCmd ? " slash-command-option" : ""}${entry.type === "goal" ? " slash-goal-option" : ""}${idx === active ? " active" : ""}`,
         action: () => applySessionSlashEntry(entry)
       });
       node.id = `${skillMenuId}-opt-${idx}`;
       if (idx === active) activeNode = node;
       // 用户要求 Slash 菜单保持编辑器焦点，不能点击菜单按钮时抢走光标。
       node.onmousedown = event => event.preventDefault();
-      list.append(node);
+      container.append(node);
+    };
+    if (errorMessage || (!skills.length && !commands.length)) {
+      list.append(createMenuEmpty(errorMessage || "没有匹配的可用 Skill", "popover-empty"));
     }
-    skillMenu.replaceChildren(list);
+    for (const entry of skills) appendOption(entry, entries.indexOf(entry), list);
+    const parts = [list];
+    let footer = null;
+    if (commands.length) {
+      footer = createMenuGroup("", "skill-menu-footer");
+      for (const cmd of commands) appendOption(cmd, entries.indexOf(cmd), footer);
+      parts.push(footer);
+    }
+    skillMenu.replaceChildren(...parts);
+    list.scrollTop = scrollTop;
+    if (footer) footer.scrollTop = commandScrollTop;
     skillMenu.hidden = false;
     prompt.setAttribute("aria-expanded", "true");
     if (activeNode) prompt.setAttribute("aria-activedescendant", activeNode.id);
     else prompt.removeAttribute("aria-activedescendant");
     fitSessionSkillMenu();
-    activeNode?.scrollIntoView?.({ block: "nearest" });
+    if (queryChanged) activeNode?.scrollIntoView?.({ block: "nearest" });
   }
 
   function updateSessionSkillMenu() {
     const query = readSlashQuery(prompt);
-    if (!query || isReadOnly()) { closeSessionSkillMenu(); return; }
-    const t = activeThread();
-    const instanceId = t ? conversationInstanceId(t) : "";
-    const skillCtx = resolveSessionSkillContext(threadId, pane.backend, instanceId);
+    const editingMsg = capabilities.allowEdit === true && !!editingMessage;
+    const editingQueued = capabilities.queuedEdit === true ? editingQueuedMessage : null;
+    // 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开。
+    const queuedSkillBlocked = !!editingQueued
+      && !(editingQueued.completeInput && queueCapability("queuedDraftEditing", currentThreadId(), activeThread()));
+    if (!query || isReadOnly() || editingMsg || queuedSkillBlocked || document.activeElement !== prompt) {
+      closeSessionSkillMenu();
+      return;
+    }
+    const skillCtx = resolveSkillCatalogTarget();
     if (skillCtx && !skillCatalogUsable(skillCtx.scope)) {
-      void loadPaneSkillChoices(skillCtx.scope, skillCtx.payload).catch(() => {});
+      const loader = capabilities.allowCreating ? loadSkillChoices : loadPaneSkillChoices;
+      const scopeAtLoad = skillCtx.scope;
+      void loader(skillCtx.scope, skillCtx.payload).catch(error => {
+        if (!isDisposed() && pane.visible && document.activeElement === prompt
+            && resolveSkillCatalogTarget()?.scope === scopeAtLoad && readSlashQuery(prompt)) {
+          renderSessionSkillMenu(error?.message || "读取 Skill 列表失败");
+        }
+      });
     }
     renderSessionSkillMenu();
   }
@@ -506,46 +795,99 @@ export function createSessionMenuController({
   };
   document.addEventListener("selectionchange", handleDocumentSelectionChange, { signal: lifecycleAbort.signal });
 
+  // ---- `+` 添加菜单 ----
+  // 用户要求左侧“+”菜单从上到下固定为定时发送、压缩、目标、文件和文件夹、图片，并按当前会话/面板能力同步禁用与同行说明。
+  function syncAddMenuOptions() {
+    const id = currentThreadId();
+    const t = activeThread();
+    const creating = creatingNow();
+    const deleting = !creating && threadDeletionLocked(id);
+    const editing = Boolean((capabilities.allowEdit && editingMessage) || (capabilities.queuedEdit && editingQueuedMessage));
+    const readOnly = isReadOnly();
+    const instanceId = activePaneInstanceId();
+    const enabled = !instanceId || sessionInstanceEnabled(instanceId);
+    const usage = contextUsage(t?.tokenUsage);
+    const goalReason = state.selectedGoal ? "" : goalComposerReason();
+    const scheduledSupported = session?.capabilities?.scheduledMessages === true;
+    const scheduledDisabled = creating || !!state.selectedGoal || editing || readOnly || !id || !connected || !enabled;
+    addBtn.menuOptions = buildComposerAddMenuOptions({
+      readOnly: readOnly || !enabled,
+      inlineDescriptions: capabilities.allowCreating === true,
+      scheduledSupported,
+      scheduledDisabled,
+      selectedScheduledAt: state.selectedScheduledAt,
+      scheduledLabel: state.selectedScheduledAt ? scheduledTimeLabel(state.selectedScheduledAt) : "",
+      onOpenSchedule: () => openSchedulePicker(),
+      compactSupported: compactEntryVisible(),
+      compactUsageText: compactUsageDescription(usage),
+      compactDisabled: !compactEntryAvailable(),
+      onTriggerCompaction: () => void triggerCompaction(),
+      goalSupported: goalEntryVisible(),
+      selectedGoal: state.selectedGoal,
+      goalDisabled: !!state.selectedScheduledAt || !!goalReason || editing,
+      goalDescription: state.selectedGoal ? "点击取消目标模式" : goalReason,
+      renderGoalIcon: () => goalComposerIcon(),
+      onToggleGoal: () => {
+        if (state.selectedGoal) {
+          state.selectedGoal = null;
+        } else {
+          const reason = goalComposerReason();
+          if (reason) { notice(reason, true); return; }
+          state.selectedScheduledAt = null;
+          state.selectedGoal = randomId();
+        }
+        const selection = promptSelection(prompt);
+        writePromptContent(prompt, promptPlainText(prompt));
+        rememberDraft();
+        updateComposer();
+        if (canTakeFocus()) {
+          prompt.focus({ preventScroll: true });
+          setPromptSelection(prompt, selection.start, selection.end, selection);
+        }
+      },
+      localFilesSupported: composerLocalInputsSupported() && (capabilities.allowCreating ? true : session?.capabilities?.localFileInput === true),
+      localFilesDisabled: deleting || !attachments.canAddLocalInputs() || session?.capabilities?.localFileInput !== true,
+      onChooseLocalFiles: () => void attachments.chooseLocalInputs(),
+      imagesDisabled: deleting || !attachments.canAddImages(),
+      onChooseImages: () => attachments.chooseImages()
+    });
+    addBtn.disabled = readOnly || !enabled || addBtn.menuOptions.every(option => option.disabled);
+    if (activePopup?.trigger === addBtn) renderPopup({ skipUnchanged: true });
+  }
+
+  function refreshAntigravityCatalogForMenu() {
+    if (activePaneBackend() !== "antigravity" || !session || !connected || isReadOnly()) return;
+    if (!capabilities.fixedThread) {
+      ensureAntigravityCommandCatalog({ interactive: true });
+      return;
+    }
+    const skillCtx = resolveSkillCatalogTarget();
+    if (skillCtx && !skillCatalogUsable(skillCtx.scope)) {
+      void loadPaneSkillChoices(skillCtx.scope, skillCtx.payload).catch(() => {});
+    }
+  }
+
   addBtn.popupDirection = "up";
   addBtn.popupClassName = "composer-add-popup";
   addBtn.popupWidth = 300;
   addBtn.onclick = () => {
-    const t = activeThread();
-    const usage = contextUsage(t?.tokenUsage);
-    const goalReason = state.selectedGoal ? "" : goalComposerReason();
-    addBtn.menuOptions = buildComposerAddMenuOptions({
-      readOnly: isReadOnly(),
-      scheduledSupported: session?.capabilities?.scheduledMessages === true,
-      selectedScheduledAt: state.selectedScheduledAt,
-      scheduledLabel: state.selectedScheduledAt ? scheduledTimeLabel(state.selectedScheduledAt) : "",
-      onOpenSchedule: () => openSchedulePicker(),
-      compactSupported: session?.capabilities?.compact !== false && t?.capabilities?.compact !== false,
-      compactUsageText: compactUsageDescription(usage),
-      compactDisabled: pane.isActiveThread() || compactionLocked(threadId) || state.compactingSubmit,
-      onTriggerCompaction: () => void triggerCompaction(),
-      goalSupported: supportsSessionGoalComposer(t),
-      selectedGoal: state.selectedGoal,
-      goalDisabled: !!state.selectedScheduledAt || !!goalReason,
-      renderGoalIcon: () => goalComposerIcon(),
-      onToggleGoal: () => {
-        const selection = promptSelection(prompt);
-        state.selectedGoal = state.selectedGoal ? null : randomId();
-        writePromptContent(prompt, promptPlainText(prompt));
-        rememberDraft();
-        updateComposer();
-        prompt.focus({ preventScroll: true });
-        setPromptSelection(prompt, selection.start, selection.end, selection);
-      },
-      localFilesSupported: composerLocalInputsSupported() && session?.capabilities?.localFileInput === true,
-      localFilesDisabled: !attachments.canAddLocalInputs(),
-      onChooseLocalFiles: () => void attachments.chooseLocalInputs(),
-      imagesDisabled: !attachments.canAddImages(),
-      onChooseImages: () => attachments.chooseImages()
-    });
+    refreshAntigravityCatalogForMenu();
+    syncAddMenuOptions();
     closeComposerMenus({ exceptPane: pane });
     closeMenus();
     togglePopup(addBtn);
     if (activePopup?.trigger === addBtn) activePopup.list.querySelector("button:not(:disabled)")?.focus();
+  };
+  addBtn.onkeydown = event => {
+    if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+      event.preventDefault();
+      refreshAntigravityCatalogForMenu();
+      syncAddMenuOptions();
+      closeComposerMenus({ exceptPane: pane });
+      closeMenus();
+      openPopup(addBtn, { edge: event.key === "ArrowUp" ? "last" : "first" });
+      if (document.activeElement === addBtn) activePopup?.list.querySelector("button:not(:disabled)")?.focus();
+    }
   };
 
   function dispose() {
@@ -560,6 +902,7 @@ export function createSessionMenuController({
     closeModelMenu: closeSessionModelMenu,
     closeSkillMenu: closeSessionSkillMenu,
     refitMenus,
+    syncAddMenuOptions,
     renderModelMenu: renderSessionModelMenu,
     renderSkillMenu: renderSessionSkillMenu,
     updateSkillMenu: updateSessionSkillMenu,

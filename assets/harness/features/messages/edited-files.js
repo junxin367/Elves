@@ -2,7 +2,7 @@
 
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
-import { thread } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
 
 function editedFileStatus(value) {
   return String(typeof value === "string" ? value : value?.type || "").toLowerCase();
@@ -13,7 +13,7 @@ function editedFilePathKey(path) {
 }
 function editedFileDisplayPath(path, cwdOverride = undefined) {
   const normalized = String(path || "").trim().replaceAll("\\", "/");
-  const rawCwd = String((cwdOverride !== undefined ? cwdOverride : thread?.cwd) || "").trim().replaceAll("\\", "/");
+  const rawCwd = String((cwdOverride !== undefined ? cwdOverride : readMainSessionState().thread?.cwd) || "").trim().replaceAll("\\", "/");
   if (!normalized || !rawCwd) return normalized;
   const cwd = rawCwd.replace(/\/+$/, "");
   const windows = /^[a-z]:\//i.test(normalized) && /^[a-z]:(?:\/|$)/i.test(cwd);
@@ -322,7 +322,7 @@ function editedFileStatistics(turn) {
   return statistics;
 }
 export function renderEditedFiles(turn, previous, cwdOverride = undefined) {
-  const effectiveCwd = cwdOverride !== undefined ? cwdOverride : thread?.cwd;
+  const effectiveCwd = cwdOverride !== undefined ? cwdOverride : readMainSessionState().thread?.cwd;
   const changedItems = (turn?.items || []).filter(item => item.type === "fileChange");
   if (previous?.editedCwd === effectiveCwd && previous?.editedDiff === turn.diff && previous?.editedItemsComplete === turn.itemsComplete
       && previous?.editedItems?.length === changedItems.length

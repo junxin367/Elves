@@ -1,5 +1,6 @@
 // 连接生命周期：事件流、轮询、断开/重连、页面挂起与初始连接；实时流、计时器与前台读取代次等状态在 connection-state.js，页面恢复与重试在 page-lifecycle.js。
 
+import { closeActiveMediaPreviews } from "../../attachments.js";
 import { clearRemoteChannels } from "../../channels.js";
 import { createRemoteEventStream, sharedEventsAvailable } from "../../events-client.js";
 import { postPlatformMessage } from "../../platform.js";
@@ -10,19 +11,19 @@ import {
   loadModels, loadSidebar, receive, renderApprovals, renderSidebar, resolvePending, shell,
   showWelcome, syncSharedSettings, updateComposer
 } from "../../core/actions.js";
-import { bumpMainSessionBinding, clearMainSessionBinding } from "../../core/main-session-bridge.js";
 import {
-  getMainConversationPane, getSideConversationPanes, notifySidePanesVisibilityChanged
+  abortAllPaneReads, disposeAllConversationPanes, getMainConversationPane, getMainPaneRef,
+  notifySidePanesVisibilityChanged, readMainSessionState
 } from "../../core/pane-registry.js";
 import {
-  connected, creating, nativeConnectionVersion, pageLeaving, selectedId, selectionVersion, session,
-  setConnected, setPageLeaving, setSession, setSidebar, sidebar, turns
+  connected, nativeConnectionVersion, pageLeaving, session,
+  setConnected, setPageLeaving, setSession, setSidebar, sidebar
 } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { recoverQuestionReceipts } from "../approval-requests.js";
-import { approvalResizeObserver, setApprovalResizeObserver } from "../approval-state.js";
+import { disconnectApprovalResizeObserver } from "../approval-state.js";
 import { resetClaudeUsage } from "../composer/claude-usage.js";
-import { restorePrivateInputs } from "../composer/draft-restore.js";
+import { clearPrivateInputs, restorePrivateInputs } from "../composer/draft-restore.js";
 import { recoveryGeneration, rememberDraft, restoreSmallInputRecoveries } from "../composer/drafts.js";
 import { closeContextUsageTip, resetComposerMetrics } from "../composer/metrics.js";
 import { retireScheduledMessageRead } from "../composer/scheduled-message.js";
@@ -30,22 +31,19 @@ import { clearPendingFeedbackTimer } from "../composer/send-state.js";
 import { stopCatalogRefresh } from "../composer/skill-catalog.js";
 import { refreshCachedCatalogs, refreshSkillCatalog } from "../composer/skills.js";
 import {
-  clearAllThreadInlineErrors, historyController, historyRequest, setHistoryController, setHistoryLoading,
-  setHistoryLoadingOlder, setHistoryLoadingTurnId, setHistoryRequest, setThreadRequest,
-  syncHistoryButtons, threadRequest
+  clearAllThreadInlineErrors, syncHistoryButtons
 } from "../conversation/history-state.js";
 import { markLiveThreadStale } from "../conversation/live-store.js";
 import { allReceipts, stopReceiptChecks } from "../conversation/receipt-registry.js";
 import {
-  selectionController, setSelectionController, setThreadReadVersion, suppressAutomaticNewChat,
-  threadReadVersion
+  selectionController, setSelectionController, suppressAutomaticNewChat
 } from "../conversation/selection-state.js";
 import { selectedThreadReadIncomplete } from "../conversation/selection.js";
-import { transcriptEvents } from "../conversation/transcript-events.js";
 import { flushPendingTranscriptPersists, rememberTranscript, resetMessages } from "../conversation/transcript.js";
 import { restoreGoalComposerDrafts } from "../goal/composer.js";
 import { stopGoalLiveTimer } from "../goal/state.js";
 import { stopActivityTimer } from "../messages/activity-state.js";
+import { abortMessageImageRefreshes } from "../messages/media-state.js";
 import { drainPendingNotificationOpen, setPendingNotificationOpen } from "../notifications.js";
 import { finishQueueDrag } from "../queue/queue.js";
 import { backendAvailable, privateInputScope } from "./capabilities.js";
@@ -63,7 +61,7 @@ import { readConnectionSession, setConnection, syncConnectionState } from "./con
 import { loadSessionInstances } from "./instance-catalog.js";
 import { stopRelatedSessionTimers } from "./related-state.js";
 import { resetRelatedSessions } from "./related.js";
-import { applyWorkspaceWindowMode, installSessionWindowTitleSync } from "./side-panel.js";
+import { applyWorkspaceWindowMode, installSessionWindowTitleSync, syncSideThreadPresence } from "./side-panel.js";
 import { rememberReadingPosition } from "./thread-cache.js";
 import { restoreReadViews } from "./thread-display.js";
 import { sessionMenu, sessionTools, setSessionTools } from "../shell-state.js";
@@ -80,20 +78,25 @@ export function disconnect() {
   resetClaudeUsage({ clearCache: true });
   resetComposerMetrics();
   clearPendingFeedbackTimer();
-  $("#video-preview-dialog")?.close();
+  if (typeof closeActiveMediaPreviews === "function") closeActiveMediaPreviews();
+  else $("#video-preview-dialog")?.close();
+  $("#goal-edit-dialog")?.close?.("cancel");
+  $("#scheduled-send-dialog")?.close?.("cancel");
   clearRemoteChannels();
   resetRelatedSessions();
   setSidebarPreferenceScope(null);
   stopCatalogRefresh();
   stopGoalLiveTimer();
   closeContextUsageTip();
-  approvalResizeObserver?.disconnect(); setApprovalResizeObserver(null);
+  if (typeof syncSideThreadPresence === "function") syncSideThreadPresence(true);
+  if (typeof abortAllPaneReads === "function") abortAllPaneReads("连接已断开");
+  disconnectApprovalResizeObserver();
   stream?.close(); setStream(null); stopConnectionPoll();
   cancelConnectionProbe();
   clearTimeout(refreshTimer); clearTimeout(sidebarTimer); stopReceiptChecks();
   setRefreshTimer(null);
   clearTimeout(streamRetry); setStreamRetry(null);
-  bumpMainSessionBinding({ resetToken: false }); setSidebarVersion(sidebarVersion + 1); setConnected(false);
+  getMainConversationPane()?.bumpBinding?.({ resetToken: false }); setSidebarVersion(sidebarVersion + 1); setConnected(false);
   sidebarReadRefreshSuppressions.clear();
   if (typeof clearAllThreadInlineErrors === "function") clearAllThreadInlineErrors();
   resetMessages();
@@ -102,14 +105,16 @@ export async function reconnectChangedAuthorization() {
   disconnect();
   setPendingNotificationOpen(null);
   if (typeof sessionTools !== "undefined") {
-    sessionTools?.dispose?.();
+    sessionTools?.dispose?.({ sync: false });
     if (typeof setSessionTools === "function") setSessionTools(null);
   }
   retireForegroundReads("授权已变更");
-  clearMainSessionBinding({ keepVersion: true });
+  // 授权变更先清理主面板绑定与租约，再统一遍历 pane-registry 销毁所有面板，释放全部附件、租约与在途读取。
+  getMainConversationPane()?.clearBinding?.({ keepVersion: true });
+  disposeAllConversationPanes({ sync: false });
   setSession(null); setSidebar(null);
+  void clearPrivateInputs({ persisted: false }).catch(() => {});
   syncSharedSettings(null);
-  turns.clear(); transcriptEvents.clear();
   await connect();
 }
 function openStream({ suppressErrors = false } = {}) {
@@ -221,7 +226,7 @@ export function startConnectionPoll(deviceId) {
       setConnection(backendAvailable(current) && stream?.readyState === EventSource.OPEN);
       // 连接在线不等于当前会话已读完；只补失败或未完成的读取，成功后停止补读。
       if (connected && (!wasConnected || selectedThreadReadIncomplete()
-          && !selectionController && !threadRequest && !historyRequest
+          && !selectionController
           && !(typeof getMainConversationPane === "function" && getMainConversationPane()?.hasInFlightRead?.())))
         void withRecoveryErrorSilence(() => refreshAll({ fresh: true })).catch(() => {});
       void recoverQuestionReceipts();
@@ -235,15 +240,14 @@ export function retireForegroundReads(reason = "页面进入后台") {
   retireScheduledMessageRead();
   clearPendingFeedbackTimer();
   setForegroundReadGeneration(foregroundReadGeneration + 1);
-  setThreadReadVersion(threadReadVersion + 1);
-  const controllers = [selectionController, historyController, threadRequest?.controller, sidebarRequest?.controller];
-  setSelectionController(null); setHistoryController(null);
-  setThreadRequest(null); setHistoryRequest(null); setRefreshRequest(null); setSidebarRequest(null);
-  setHistoryLoading(false); setHistoryLoadingTurnId(null); setHistoryLoadingOlder(false);
-  if (typeof getMainConversationPane === "function") getMainConversationPane()?.abortReads?.(reason);
-  if (typeof getSideConversationPanes === "function") {
-    for (const pane of getSideConversationPanes()) pane?.abortReads?.(reason);
-  }
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  mainPane?.setThreadReadState?.({ bumpVersion: true });
+  mainPane?.setHistoryState?.({ loading: false, loadingTurnId: null, loadingOlder: false });
+  const controllers = [selectionController, sidebarRequest?.controller];
+  setSelectionController(null); setRefreshRequest(null); setSidebarRequest(null);
+  if (typeof abortAllPaneReads === "function") abortAllPaneReads(reason);
+  else mainPane?.abortReads?.(reason);
+  if (typeof abortMessageImageRefreshes === "function") abortMessageImageRefreshes();
   for (const controller of controllers) controller?.abort(new DOMException(reason, "AbortError"));
   // 仅退役显示读取；保留草稿、当前内容、写请求及未知回执，不把取消当作读取失败。
   clearTimeout(refreshTimer); setRefreshTimer(null);
@@ -273,7 +277,7 @@ export function suspendPage() {
 }
 export function rememberPageInputs() {
   if (typeof flushPendingTranscriptPersists === "function") flushPendingTranscriptPersists();
-  if (session && $("#prompt")) { rememberDraft(); rememberTranscript(); rememberReadingPosition(); }
+  if (session && getMainPaneRef("prompt")) { rememberDraft(); rememberTranscript(); rememberReadingPosition(); }
 }
 export async function connect(signal) {
   if (connecting) return connecting;
@@ -336,7 +340,7 @@ async function connectPage(signal) {
   void recoverQuestionReceipts();
   // 用户要求首次进入及上次停在新建时立即可编辑；侧栏读取不能阻塞新建页，
   // 已有会话仍先恢复缓存和原会话身份，不在后台刷新结束后覆盖用户的新选择。
-  if (session?.device.id === deviceId && !selectedId && !creating
+  if (session?.device.id === deviceId && !readMainSessionState().selectedId && !readMainSessionState().creating
       && !new URLSearchParams(location.hash.slice(1)).get("thread")) {
     const startNew = !suppressAutomaticNewChat;
     showWelcome({ startNew });

@@ -1,7 +1,7 @@
 // 侧栏列表状态：本地已读、未读角标计时、侧栏读取请求与折叠分组。
 
 import { normalizeBackgroundTasks } from "../../background-tasks.js";
-import { selectedId, session, sidebar } from "../../core/state.js";
+import { session, sidebar } from "../../core/state.js";
 import { antigravityThreadId, claudeThreadId } from "../session/capabilities.js";
 import { sessionAttentionState, sessionScheduledLabel, sessionWaitingLabel } from "../../session-status.js";
 

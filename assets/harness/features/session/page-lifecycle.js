@@ -1,10 +1,11 @@
 // 页面生命周期：前后台切换时暂停与恢复，以及连接恢复重试。
 
 import { notice } from "../../ui/notice.js";
-import { $ } from "../../ui/dom.js";
 import { selectThread, showWelcome } from "../../core/actions.js";
-import { notifySidePanesVisibilityChanged } from "../../core/pane-registry.js";
-import { connected, pageLeaving, selectedId, selectionToken, session, setPageLeaving } from "../../core/state.js";
+import {
+  canMainPaneTakeFocus, getMainPaneRef, notifySidePanesVisibilityChanged, readMainSessionState
+} from "../../core/pane-registry.js";
+import { connected, pageLeaving, session, setPageLeaving } from "../../core/state.js";
 import { recoverQuestionReceipts } from "../approval-requests.js";
 import { resetClaudeUsage, syncClaudeUsage } from "../composer/claude-usage.js";
 import { syncComposerMetrics } from "../composer/composer.js";
@@ -35,19 +36,22 @@ import { startClientUnreadBadgePolling, stopClientUnreadBadgePolling, syncClient
 
 let promptFocusSnapshot = null;
 function rememberPromptFocus(target = document.activeElement) {
-  const prompt = $("#prompt");
+  if (!session) { promptFocusSnapshot = null; return; }
+  const prompt = getMainPaneRef("prompt");
   if (prompt && target === prompt) promptFocusSnapshot = {
-    prompt, selection: promptSelection(prompt), threadId: selectedId, selectionToken, scope: privateInputScope(session)
+    prompt, selection: promptSelection(prompt), threadId: readMainSessionState().selectedId, selectionToken: readMainSessionState().selectionToken, scope: privateInputScope(session)
   };
 }
 function restorePromptFocus() {
   const snapshot = promptFocusSnapshot;
   if (!snapshot || document.hidden || document.hasFocus?.() === false) return;
-  const prompt = $("#prompt");
+  const prompt = getMainPaneRef("prompt");
   const active = document.activeElement;
-  if (snapshot.prompt !== prompt || snapshot.threadId !== selectedId || snapshot.selectionToken !== selectionToken
+  if (!session || snapshot.prompt !== prompt || snapshot.threadId !== readMainSessionState().selectedId
+      || snapshot.selectionToken !== readMainSessionState().selectionToken
       || snapshot.scope !== privateInputScope(session) || !prompt?.isConnected || prompt.disabled
       || prompt.closest?.("[inert]") || document.querySelector?.("dialog[open]")
+      || (typeof canMainPaneTakeFocus === "function" && !canMainPaneTakeFocus(prompt))
       || active && active !== prompt && active !== document.body && active !== document.documentElement) {
     promptFocusSnapshot = null;
     return;
@@ -63,17 +67,18 @@ function restorePromptFocus() {
 function installPromptFocusTracking() {
   // 用户反馈 Alt+Tab、系统复制后无法续写：编辑框 focusout 可能早于 window.blur，须在目标丢失前保存选区。
   document.addEventListener("focusout", event => {
-    if (event.target !== $("#prompt")) return;
+    if (event.target !== getMainPaneRef("prompt")) return;
     if (event.relatedTarget) promptFocusSnapshot = null;
     else rememberPromptFocus(event.target);
   }, true);
   document.addEventListener("focusin", event => {
-    if (event.target !== $("#prompt") && event.target !== document.body && event.target !== document.documentElement)
+    const prompt = getMainPaneRef("prompt");
+    if (event.target !== prompt && event.target !== document.body && event.target !== document.documentElement)
       promptFocusSnapshot = null;
   }, true);
   // 主动点击页面其他位置属于新的焦点意图，不能让旧的后台快照在稍后重新抢回编辑框。
   document.addEventListener("pointerdown", event => {
-    if (!$("#prompt")?.contains(event.target)) promptFocusSnapshot = null;
+    if (!getMainPaneRef("prompt")?.contains(event.target)) promptFocusSnapshot = null;
   }, true);
 }
 function resumePage() {
@@ -166,9 +171,9 @@ export function installPageLifecycle() {
     if (!session) return;
     const id = new URLSearchParams(location.hash.slice(1)).get("thread");
     const view = normalizeRelatedView(event.state?.[relatedHistoryKey], id);
-    if (id && (relatedExitTransition || id !== selectedId || JSON.stringify(view) !== JSON.stringify(relatedSessionView)))
+    if (id && (relatedExitTransition || id !== readMainSessionState().selectedId || JSON.stringify(view) !== JSON.stringify(relatedSessionView)))
       void selectThread(id, { closeSidebar: false, relatedView: view, focusSideInput: view?.kind === "side" })
         .catch(error => notice(error.message, true));
-    else if (!id && selectedId) showWelcome();
+    else if (!id && readMainSessionState().selectedId) showWelcome();
   });
 }

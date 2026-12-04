@@ -1,25 +1,22 @@
-// 模型目录加载与 Fast 切换：按实例/协议读取模型目录，切换当前会话的 Fast 档位；选项状态在 options-state.js，当前选择在 model-choice.js，目录查询与 Fast 偏好在 model-catalog.js。
+// 模型目录加载：按实例/协议读取模型目录并广播全部会话面板；选项状态在 options-state.js，当前选择在 model-choice.js，目录查询与 Fast 偏好在 model-catalog.js。
 
-import { $ } from "../../ui/dom.js";
-import { notice } from "../../ui/notice.js";
-import { mutate, reloadThread, updateComposer } from "../../core/actions.js";
-import { notifySidePanesModelsUpdated } from "../../core/pane-registry.js";
-import { creating, nativeConnectionVersion, selectedId, session } from "../../core/state.js";
+import { updateComposer } from "../../core/actions.js";
+import {
+  getAllRegisteredConversationPanes, notifyAllPanesModelsUpdated, readMainComposerState
+} from "../../core/pane-registry.js";
+import { nativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
-import { renderModelMenu } from "./composer-menus.js";
-import { modelContext, modelContextKey, rememberRemoteFastPreference } from "./model-catalog.js";
-import { currentModelId, remoteFastContext, remoteFastKey } from "./model-choice.js";
+import { modelContext, modelContextKey } from "./model-catalog.js";
 import {
   modelCatalogCacheVersion, modelDefaults, modelSettingsVersion, models, modelsLoadedAt, modelsPromise, modelsRetryAt,
-  remoteFastState, remoteFastWrites, remoteFastWriting, selectedDraftFast, selectedEffort, setModelDefaults,
-  setModelLoadError, setModels, setModelsLoadedAt, setModelsPromise, setModelsRetryAt,
-  setRemoteFastWriting, setSelectedDraftFast, setSelectedEffort
+  setModelDefaults, setModelLoadError, setModels, setModelsLoadedAt, setModelsPromise,
+  setModelsRetryAt, setSelectedEffort
 } from "./options-state.js";
 import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogUsable } from "./skill-catalog.js";
 import { scheduleCatalogRefresh } from "./skills.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
-import { cacheDisplayData, currentThreadDisplay } from "../session/thread-cache.js";
+import { cacheDisplayData } from "../session/thread-cache.js";
 
 export async function loadModels(force = false, { includeAvailable = false } = {}) {
   if (!sessionInstanceEnabled(activeInstanceId())) return [];
@@ -28,7 +25,7 @@ export async function loadModels(force = false, { includeAvailable = false } = {
   const connectionGeneration = nativeConnectionVersion;
   const settingsVersion = modelSettingsVersion;
   const current = () => scope && privateInputScope(session) === scope
-    && (nativeConnectionVersion) === connectionGeneration && modelContextKey() === contextKey
+    && nativeConnectionVersion === connectionGeneration && modelContextKey() === contextKey
     && modelSettingsVersion === settingsVersion;
   // 缓存只保存实例的完整目录；打开选择器复用新鲜目录，过期时才显式读取可用模型。
   if (!force && catalogUsable({ loadedAt: modelsLoadedAt })
@@ -68,19 +65,30 @@ export async function loadModels(force = false, { includeAvailable = false } = {
       supportedReasoningEfforts: (model.supportedReasoningEfforts || [])
         .filter(effort => result.ultraReasoningEnabled !== false || effort.reasoningEffort !== "ultra")
     }));
-    // 其他客户端关闭 Ultra 后也清理未提交选择；历史会话中的原生等级仍按原快照展示。
-    if (context.backend !== "claude" && result.ultraReasoningEnabled === false && selectedEffort === "ultra")
-      setSelectedEffort("");
+    // 其他客户端关闭 Ultra 后也清理所有已挂载面板（主会话与侧边会话）的未提交选择；历史会话中的原生等级仍按原快照展示。
+    if (context.backend !== "claude" && result.ultraReasoningEnabled === false) {
+      if (readMainComposerState().selectedEffort === "ultra") setSelectedEffort("");
+      if (typeof getAllRegisteredConversationPanes === "function") {
+        for (const pane of getAllRegisteredConversationPanes()) {
+          if (pane?.composer?.state?.selectedEffort === "ultra" && pane.backend !== "claude") {
+            pane.composer.state.selectedEffort = "";
+          }
+        }
+      }
+    }
     setModels(nextModels);
-    setModelDefaults({ model: result.defaultModel || "", reasoningEffort: result.defaultReasoningEffort || "",
+    setModelDefaults({
+      model: result.defaultModel || "", reasoningEffort: result.defaultReasoningEffort || "",
       nativeCapabilities: result.nativeCapabilities,
       // 模型能力、实例限制共用同一目录及刷新周期；身份标记防止旧授权或运行方式的展示结果串用。
       fastModeAvailability: result.fastModeAvailability, fastModelAliases: result.fastModelAliases,
-      fastModeOwner: JSON.stringify([scope, context.instanceId, connectionGeneration]) });
+      fastModeOwner: JSON.stringify([scope, context.instanceId, connectionGeneration])
+    });
     setModelsLoadedAt(Date.now());
     setModelsRetryAt(result.fastModeAvailability?.available === null ? modelsLoadedAt + catalogRetryMs : 0);
     setModelLoadError("");
-    cacheDisplayData("models", contextKey === "codex" ? "global" : contextKey, { version: modelCatalogCacheVersion, models, defaults: modelDefaults, loadedAt: modelsLoadedAt },
+    cacheDisplayData("models", contextKey === "codex" ? "global" : contextKey,
+      { version: modelCatalogCacheVersion, models, defaults: modelDefaults, loadedAt: modelsLoadedAt },
       { maxAge: catalogFallbackMs });
     return models;
   })();
@@ -97,46 +105,11 @@ export async function loadModels(force = false, { includeAvailable = false } = {
   }
   finally {
     if (modelsPromise === request) {
-      setModelsPromise(null); updateComposer();
-      // 展示偏好刷新后，即使完整目录暂未返回，也不能让已打开的菜单残留旧的可选模型。
-      if (current() && $("#model-settings") && !$("#model-settings").hidden) renderModelMenu();
-      if (typeof notifySidePanesModelsUpdated === "function") notifySidePanesModelsUpdated();
+      setModelsPromise(null);
+      updateComposer();
+      // 展示偏好刷新后通知所有已挂载面板，即使完整目录暂未返回也不能让已打开的模型菜单残留旧条目。
+      if (typeof notifyAllPanesModelsUpdated === "function") notifyAllPanesModelsUpdated();
       scheduleCatalogRefresh();
     }
-  }
-}
-export async function toggleRemoteFast() {
-  const control = $("#fast-button"), key = remoteFastKey();
-  if (!key || control?.hidden || control?.disabled || remoteFastState?.key !== key
-      || !remoteFastState.supported && !remoteFastState.canDisable) return;
-  if (creating) {
-    setSelectedDraftFast(!selectedDraftFast);
-    updateComposer();
-    return;
-  }
-  const id = selectedId, model = currentModelId(), enabled = currentThreadDisplay()?.fastMode !== true;
-  const context = remoteFastContext();
-  if (remoteFastWrites.has(context.preferenceKey)) return;
-  const operation = { key };
-  remoteFastWrites.set(context.preferenceKey, operation);
-  setRemoteFastWriting(operation);
-  updateComposer();
-  try {
-    const result = await mutate("setFast", { ...modelContext(), threadId: id, model, enabled });
-    if (remoteFastWrites.get(context.preferenceKey) !== operation
-        || JSON.stringify([privateInputScope(session), context.instanceId, nativeConnectionVersion]) !== context.owner) return;
-    if (result.threadId !== id || result.model !== model || result.supported !== true || result.enabled !== enabled)
-      throw new Error("Fast 设置尚未确认，请重新读取会话");
-    rememberRemoteFastPreference(id, enabled);
-  } catch (error) {
-    if (remoteFastContext()?.preferenceKey === context.preferenceKey) {
-      notice(error.message || "Fast 设置保存失败", true);
-      // 写入失败只核对现有目录和会话详情，不清空已确认状态，不恢复独立的 Fast 探测。
-      void Promise.allSettled([loadModels(true), reloadThread()]);
-    }
-  } finally {
-    if (remoteFastWrites.get(context.preferenceKey) === operation) remoteFastWrites.delete(context.preferenceKey);
-    if (remoteFastWriting === operation) setRemoteFastWriting(null);
-    updateComposer();
   }
 }

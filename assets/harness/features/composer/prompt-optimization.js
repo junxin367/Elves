@@ -1,9 +1,10 @@
-// 提示词优化：按所选 Codex / Claude 实例独立执行无工具重写，支持恢复原文与设置对话框。
+// 提示词优化设置：按所选 Codex / Claude 实例独立配置模型、思考深度、风格与系统提示词；
+// 运行期优化与撤销/恢复统一由 session-send-controller.js 承担。
 
 import { isAndroidContainer } from "../../platform.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
 import { createModalDialog } from "../../ui/dialog.js";
-import { $, element } from "../../ui/dom.js";
+import { element } from "../../ui/dom.js";
 import { createTextarea } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
@@ -11,26 +12,16 @@ import { closePopup } from "../../ui/popup.js";
 import { selectControl, setSelectOptions } from "../../ui/select.js";
 import { createStateBlock } from "../../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
-import { closeComposerMenus, updateComposer } from "../../core/actions.js";
-import { busy, selectionVersion, session, stopping, turns } from "../../core/state.js";
-import { randomId } from "../../core/util.js";
+import { closeComposerMenus } from "../../core/actions.js";
+import { getAllRegisteredConversationPanes } from "../../core/pane-registry.js";
+import { session } from "../../core/state.js";
 import { api } from "../api.js";
-import { draftKey, rememberDraft } from "./drafts.js";
-import { tokenCount } from "./metrics.js";
-import { effortLabels, setPromptSelection, writePromptContent } from "./prompt-editor.js";
-import { selectedSkills, setSelectedSkills } from "./skill-catalog.js";
-import { pending } from "../conversation/pending-state.js";
-import { messageCopyText } from "../messages/user-content.js";
-import { editingQueuedMessage } from "../queue/state.js";
-import { privateInputScope, threadReadOnly } from "../session/capabilities.js";
+import { effortLabels } from "./prompt-editor.js";
+import { privateInputScope } from "../session/capabilities.js";
 import { availableSessionInstances } from "../session/instances.js";
 
-export const promptOptimizations = new Map();
 export let promptOptimizationSettingsDialog = null;
 
-function promptOptimizationScope() {
-  return JSON.stringify([draftKey(), editingQueuedMessage?.editId || null]);
-}
 // 用户要求提示词优化仅开放支持独立替换系统提示词的 Codex 与 Claude 实例（不开放 Antigravity），默认选中 codex:local。
 const DEFAULT_OPTIMIZATION_INSTANCE_ID = "codex:local";
 const SUPPORTED_OPTIMIZATION_BACKENDS = new Set(["codex", "claude"]);
@@ -39,47 +30,6 @@ const STYLE_DEFINITIONS = [
   { value: "structured", label: "结构化" },
   { value: "coding", label: "编程" },
 ];
-function promptOptimizationSignature() {
-  return JSON.stringify([$("#prompt").value, selectedSkills]);
-}
-export function cancelPromptOptimization(record) {
-  if (record.state !== "pending") return;
-  record.state = "cancelled";
-  if (session?.device.id === record.deviceId)
-    void api("/api/action/cancelPromptOptimize", { requestId: record.id }, randomId()).catch(() => {});
-}
-function canOpenPromptOptimizationSettings() {
-  return !isAndroidContainer() && !matchMedia("(max-width: 760px)").matches
-    && !!session && !session.readOnly && session.capabilities?.promptOptimizationSettings === true;
-}
-export function updatePromptOptimization() {
-  const control = $("#prompt-optimize");
-  if (!control) return;
-  // 提示词优化独立于当前会话所属实例（含 Antigravity 会话的输入区），执行时统一派发至设置中选定的 Codex 或 Claude 实例。
-  control.hidden = false;
-  const scope = promptOptimizationScope(), signature = promptOptimizationSignature();
-  for (const record of promptOptimizations.values()) {
-    if (record.state === "pending" && (record.scope !== scope || record.version !== selectionVersion
-        || record.deviceId !== session?.device.id || record.signature !== signature
-        || $("#prompt").disabled || busy || stopping || pending))
-      cancelPromptOptimization(record);
-  }
-  let record = promptOptimizations.get(scope);
-  if (record?.state === "optimized" && record.signature !== signature) {
-    promptOptimizations.delete(scope); record = null;
-  }
-  const loading = record?.state === "pending", optimized = record?.state === "optimized";
-  control.dataset.state = loading ? "loading" : optimized ? "optimized" : "idle";
-  control.setAttribute("aria-busy", String(loading));
-  control.disabled = session?.capabilities?.promptOptimization !== true || threadReadOnly()
-    || $("#prompt").disabled || busy || stopping || !!pending;
-  const label = loading ? "取消提示词优化" : optimized ? "恢复原提示词" : "优化提示词";
-  control.setAttribute("aria-label", label);
-  control.title = session?.capabilities?.promptOptimization !== true
-    ? "当前远程服务尚不支持提示词优化"
-    : `${label}${session?.capabilities?.promptOptimizationSettings === true
-      && !isAndroidContainer() && !matchMedia("(max-width: 760px)").matches ? "（右键设置）" : ""}`;
-}
 
 function supportedInstancesFrom(list) {
   return (Array.isArray(list) ? list : [])
@@ -326,7 +276,8 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
     try {
       await api("/api/settings/prompt-optimization", { settings, expectedRevision: revision });
       if (!current()) return;
-      dialog.close(); notice("提示词优化设置已保存"); updatePromptOptimization();
+      dialog.close(); notice("提示词优化设置已保存");
+      for (const pane of getAllRegisteredConversationPanes()) pane.updateComposer?.();
     } catch (error) {
       if (current()) setStatus(error.message || "保存失败，修改内容已保留", true);
     } finally {
@@ -485,110 +436,4 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
     }
   }
   await loadSettings();
-}
-
-function promptOptimizationRecentContext() {
-  for (const turn of [...turns.values()].reverse()) {
-    const user = turn.items?.find(item => item.type === "userMessage");
-    const assistant = [...new Set((turn.items || []).filter(item => item.type === "agentMessage")
-      .map(item => messageCopyText(item).trim()).filter(Boolean))].join("\n\n");
-    const text = user && messageCopyText(user).trim();
-    if (text && assistant) return { user: text, assistant };
-  }
-  return null;
-}
-
-export async function activatePromptOptimization() {
-  if (threadReadOnly() || $("#prompt-optimize").disabled) return;
-  closePopup(); closeComposerMenus();
-  const scope = promptOptimizationScope(), current = promptOptimizations.get(scope), prompt = $("#prompt");
-  if (current?.state === "pending") {
-    cancelPromptOptimization(current); updatePromptOptimization(); return;
-  }
-  if (current?.state === "optimized" && current.signature === promptOptimizationSignature()) {
-    setSelectedSkills(current.originalSkills.map(skill => ({ ...skill })));
-    writePromptContent(prompt, current.originalText);
-    promptOptimizations.delete(scope);
-    rememberDraft(); updateComposer();
-    const doc = prompt?.ownerDocument || (typeof document !== "undefined" ? document : null);
-    const activeEl = doc?.activeElement || null;
-    const mainRoot = prompt.closest?.("main.conversation, .composer-area") || prompt.form;
-    const canFocus = prompt.isConnected !== false && !prompt.disabled
-      && !prompt.closest?.("[hidden],[inert]") && !doc?.querySelector?.("dialog[open]")
-      && (!activeEl || activeEl === doc?.body || activeEl === doc?.documentElement || mainRoot?.contains?.(activeEl));
-    if (canFocus) {
-      prompt.focus({ preventScroll: true });
-      setPromptSelection(prompt, prompt.value.length);
-    } return;
-  }
-  const originalText = prompt.value;
-  if (!originalText.trim()) { notice("请先输入要优化的提示词"); return; }
-  if (Array.from(originalText).length > 100000) { notice("提示词过长，无法优化", true); return; }
-  const record = {
-    id: randomId(), scope, version: selectionVersion, deviceId: session.device.id,
-    state: "pending", originalText, originalSkills: selectedSkills.map(skill => ({ ...skill })),
-    signature: promptOptimizationSignature(),
-  };
-  promptOptimizations.set(scope, record); updatePromptOptimization();
-  const isCurrent = () => record.state === "pending" && record.scope === promptOptimizationScope()
-    && record.version === selectionVersion && session?.device.id === record.deviceId
-    && record.signature === promptOptimizationSignature();
-  try {
-    const recentContext = promptOptimizationRecentContext();
-    let receipt = await api("/api/action/optimizePrompt", {
-      input: originalText, ...(recentContext ? { recentContext } : {}),
-    }, record.id);
-    while (receipt.state === "pending" && isCurrent()) {
-      await new Promise(resolve => setTimeout(resolve, 750));
-      if (isCurrent()) receipt = await api(`/api/receipts/${record.id}`);
-    }
-    if (!isCurrent()) return;
-    if (receipt.state !== "completed") {
-      // 用户要求：首次未手动选择模型时直接打开设置弹窗让用户选择实例与模型，不改动当前输入草稿。
-      if (receipt.result?.errorCode === "model_required") {
-        record.state = "idle";
-        promptOptimizations.delete(scope);
-        updatePromptOptimization();
-        if (canOpenPromptOptimizationSettings()) {
-          void openPromptOptimizationSettings({
-            initialStatus: "请先选择提示词优化的会话实例和模型，保存后即可使用。",
-          });
-        } else {
-          notice(receipt.result?.message || "请先在 PC 端打开提示词优化设置选择会话实例和模型", true);
-        }
-        return;
-      }
-      throw new Error(receipt.result?.message || "未能确认提示词优化请求，原输入未改动");
-    }
-    let result = receipt.result;
-    while (result?.state === "pending" && isCurrent()) {
-      await new Promise(resolve => setTimeout(resolve, 750));
-      if (isCurrent()) result = await api("/api/read/promptOptimization", { requestId: record.id });
-    }
-    if (!isCurrent()) return;
-    if (result?.state === "cancelled") { record.state = "cancelled"; return; }
-    if (result?.state !== "completed" || !result.text?.trim())
-      throw new Error(result?.message || "提示词优化失败，原输入未改动");
-    writePromptContent(prompt, result.text);
-    record.state = "optimized"; record.signature = promptOptimizationSignature();
-    rememberDraft(); updateComposer();
-    const doc = prompt?.ownerDocument || (typeof document !== "undefined" ? document : null);
-    const activeEl = doc?.activeElement || null;
-    const mainRoot = prompt.closest?.("main.conversation, .composer-area") || prompt.form;
-    const canFocus = prompt.isConnected !== false && !prompt.disabled
-      && !prompt.closest?.("[hidden],[inert]") && !doc?.querySelector?.("dialog[open]")
-      && (!activeEl || activeEl === doc?.body || activeEl === doc?.documentElement || mainRoot?.contains?.(activeEl));
-    if (canFocus) {
-      prompt.focus({ preventScroll: true });
-      setPromptSelection(prompt, prompt.value.length);
-    }
-    notice(`提示词已优化，再次点击可恢复原文${result.totalTokens > 0 ? `。当前使用 ${tokenCount(result.totalTokens)} Token` : ""}`);
-  } catch (error) {
-    if (isCurrent()) {
-      cancelPromptOptimization(record); record.state = "failed";
-      notice(error.message || "提示词优化失败，原输入未改动", true);
-    }
-  } finally {
-    updatePromptOptimization();
-  }
 }

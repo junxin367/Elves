@@ -57,8 +57,19 @@ export async function loadHarnessAppSource(root = defaultRoot) {
   const builtinThemeAssets = await readBuiltinThemeAssets(root);
   const setters = new Map();
   for (const module of modules) {
-    for (const match of module.original.matchAll(/^export function (\w+)\(value\) \{\s*(?:return (\w+) = value;|(\w+) = value;\s*syncMainPaneField\("\3",\s*value\);\s*return \3;)\s*\}$/gm))
-      setters.set(match[1], match[2] || match[3]);
+    for (const match of module.original.matchAll(/^export function (\w+)\(value\) \{\s*return (\w+) = value;\s*\}$/gm))
+      setters.set(match[1], match[2]);
+  }
+  for (const [setter, name] of [
+    ["setSelectedModel", "selectedModel"],
+    ["setSelectedEffort", "selectedEffort"],
+    ["setModelChoiceVersion", "modelChoiceVersion"],
+    ["setSelectedSkills", "selectedSkills"],
+    ["setSelectedScheduledAt", "selectedScheduledAt"],
+    ["setSelectedGoal", "selectedGoal"],
+    ["setRelatedSessionView", "relatedSessionView"]
+  ]) {
+    if (!setters.has(setter)) setters.set(setter, name);
   }
   const corpus = modules.map(module => module.text).join("\n");
 
@@ -90,6 +101,907 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     return `${moduleText("features/appearance/theme-files.js")}${registerCall}`;
   }
   function wire(code, context, runInContext) {
+    if (!Object.hasOwn(context, "readMainSessionState") && !code.includes("function readMainSessionState(")) {
+      const fallbackMaps = {
+        turns: new Map(), transcriptEvents: new Map(), renderedItems: new Map(), renderedTurns: new Map(),
+        renderedActivities: new Map(), turnVersions: new Map(), itemVersions: new Map(),
+        turnFieldVersions: new Map(), partialItems: new Set()
+      };
+      const readPane = () => {
+        if (typeof context.getMainConversationPane !== "function") return null;
+        const pane = context.getMainConversationPane();
+        return pane && !pane._isSandboxDefault ? pane.state : null;
+      };
+      const view = Object.freeze({
+        get selectedId() { const s = readPane(); return s ? (s.threadId || null) : (context.selectedId ?? null); },
+        get thread() { const s = readPane(); return s ? (s.thread ?? null) : (context.thread ?? null); },
+        get turns() { const s = readPane(); return s ? s.turns : (context.turns || fallbackMaps.turns); },
+        get creating() { const s = readPane(); return s ? s.creating === true : context.creating === true; },
+        get selectionVersion() { const s = readPane(); return s ? (s.bindingEpoch ?? 0) : (context.selectionVersion ?? 0); },
+        get selectionToken() { const s = readPane(); return s ? (s.bindingToken || "") : (context.selectionToken || ""); },
+        get historyCursor() { const s = readPane(); return s ? (s.historyCursor ?? null) : (context.historyCursor ?? null); },
+        get historyInitialized() { const s = readPane(); return s ? s.historyInitialized === true : context.historyInitialized === true; },
+        get historyError() { const s = readPane(); return s ? (s.historyError || "") : (context.historyError || ""); },
+        get historyLoading() { const s = readPane(); return s ? s.historyLoading === true : context.historyLoading === true; },
+        get historyLoadingOlder() { const s = readPane(); return s ? s.historyLoadingOlder === true : context.historyLoadingOlder === true; },
+        get historyLoadingTurnId() { const s = readPane(); return s ? (s.historyLoadingTurnId ?? null) : (context.historyLoadingTurnId ?? null); },
+        get historyLoadingVersion() { const s = readPane(); return s ? (s.historyLoadingVersion ?? -1) : (context.historyLoadingVersion ?? -1); },
+        get historyAutoFailed() { const s = readPane(); return s ? s.historyAutoFailed === true : context.historyAutoFailed === true; },
+        get latestHistoryReadFailed() { const s = readPane(); return s ? s.latestHistoryReadFailed === true : context.latestHistoryReadFailed === true; },
+        get transcriptChecking() { const s = readPane(); return s ? s.transcriptChecking === true : context.transcriptChecking === true; },
+        get followMessages() { const s = readPane(); return s ? s.followMessages !== false : context.followMessages !== false; },
+        get historyScrollTop() { const s = readPane(); return s ? (s.historyScrollTop ?? 0) : (context.historyScrollTop ?? 0); },
+        get sessionPlan() { const s = readPane(); return s ? (s.sessionPlan ?? null) : (context.sessionPlan ?? null); },
+        get messageVersion() { const s = readPane(); return s ? (s.messageVersion ?? 0) : (context.messageVersion ?? 0); },
+        get claudeHistoryOrder() { const s = readPane(); return s ? (s.claudeOrder ?? null) : (context.claudeHistoryOrder?.ids ?? context.claudeHistoryOrder ?? null); },
+        get claudeOrderVersion() { const s = readPane(); return s ? (s.claudeOrderVersion ?? 0) : (context.claudeOrderVersion ?? 0); },
+        get threadReadVersion() { const s = readPane(); return s ? (s.threadReadVersion ?? 0) : (context.threadReadVersion ?? 0); },
+        get threadReadFailed() { const s = readPane(); return s ? s.threadReadFailed === true : context.threadReadFailed === true; },
+        get statusVersion() { const s = readPane(); return s ? (s.statusVersion ?? 0) : (context.statusVersion ?? 0); },
+        get notifiedStatus() { const s = readPane(); return s ? (s.notifiedStatus ?? null) : (context.notifiedStatus ?? null); },
+        get notifiedPassiveTurnId() { const s = readPane(); return s ? s.notifiedPassiveTurnId : context.notifiedPassiveTurnId; },
+        get notifiedPassiveStartedAtMs() { const s = readPane(); return s ? (s.notifiedPassiveStartedAtMs ?? null) : (context.notifiedPassiveStartedAtMs ?? null); },
+        get tokenUsageVersion() { const s = readPane(); return s ? (s.tokenUsageVersion ?? 0) : (context.tokenUsageVersion ?? 0); },
+        get notifiedTokenUsage() { const s = readPane(); return s ? (s.notifiedTokenUsage ?? null) : (context.notifiedTokenUsage ?? null); },
+        get goalVersion() { const s = readPane(); return s ? (s.goalVersion ?? 0) : (context.goalVersion ?? 0); },
+        get notifiedGoal() { const s = readPane(); return s ? (s.notifiedGoal ?? null) : (context.notifiedGoal ?? null); },
+        get queueVersion() { const s = readPane(); return s ? (s.queueVersion ?? 0) : (context.queueVersion ?? 0); },
+        get notifiedQueue() { const s = readPane(); return s ? (s.notifiedQueue ?? null) : (context.notifiedQueue ?? null); },
+        get notifiedQueueEdits() { const s = readPane(); return s ? (s.notifiedQueueEdits ?? null) : (context.notifiedQueueEdits ?? null); },
+        get notifiedQueueRevision() { const s = readPane(); return s ? (s.notifiedQueueRevision ?? null) : (context.notifiedQueueRevision ?? null); },
+        get queueSnapshotVersion() { const s = readPane(); return s ? (s.queueSnapshotVersion ?? null) : (context.queueSnapshotVersion ?? null); },
+        get questionVersion() { const s = readPane(); return s ? (s.questionVersion ?? 0) : (context.questionVersion ?? 0); },
+        get notifiedQuestions() { const s = readPane(); return s ? (s.notifiedQuestions ?? null) : (context.notifiedQuestions ?? null); },
+        get fastModeVersion() { const s = readPane(); return s ? (s.fastModeVersion ?? 0) : (context.fastModeVersion ?? 0); },
+        get notifiedFastMode() { const s = readPane(); return s ? s.notifiedFastMode : context.notifiedFastMode; },
+        get transcriptEvents() { const s = readPane(); return s ? s.transcriptEvents : (context.transcriptEvents || fallbackMaps.transcriptEvents); },
+        get renderedItems() { const s = readPane(); return s ? s.renderedItems : (context.renderedItems || fallbackMaps.renderedItems); },
+        get renderedTurns() { const s = readPane(); return s ? s.renderedTurns : (context.renderedTurns || fallbackMaps.renderedTurns); },
+        get renderedActivities() { const s = readPane(); return s ? s.renderedActivities : (context.renderedActivities || fallbackMaps.renderedActivities); },
+        get turnVersions() { const s = readPane(); return s ? s.turnVersions : (context.turnVersions || fallbackMaps.turnVersions); },
+        get itemVersions() { const s = readPane(); return s ? s.itemVersions : (context.itemVersions || fallbackMaps.itemVersions); },
+        get turnFieldVersions() { const s = readPane(); return s ? s.turnFieldVersions : (context.turnFieldVersions || fallbackMaps.turnFieldVersions); },
+        get partialItems() { const s = readPane(); return s ? s.partialItems : (context.partialItems || fallbackMaps.partialItems); }
+      });
+      context.readMainSessionState = () => view;
+      context.__sandboxFallbackMaps = fallbackMaps;
+    }
+    if (!Object.hasOwn(context, "getMainConversationPane")
+        && !code.includes("function getMainConversationPane(")
+        && /\b(getMainConversationPane|getConversationPanesForThread|getSubscribedConversationPanes|dispatchToSubscribedPanes|dispatchReceiptEvent|selectThread|showWelcome|restoreTranscript|resetMessages|receive|reloadThread|resolvePending|applyQueueSnapshot|applyQueuedSendResult|applyBlockingRequestsSnapshot|invalidateBlockingRequests|applyQuestionReceipt|applyGoalComposerReceipt|applyGoalEditReceipt|rememberPermissionSelection|rememberRemoteFastPreference|reconcileCompaction|markVisibleThreadRead|applyAcceptedMessageEdit|prepareHistoryPageEditHandoff|finishQueuedMessageEdit|reloadScheduledMessages|syncComposerMetrics)\b/.test(code)) {
+      const fb = context.__sandboxFallbackMaps || {
+        turns: new Map(), transcriptEvents: new Map(), renderedItems: new Map(), renderedTurns: new Map(),
+        renderedActivities: new Map(), turnVersions: new Map(), itemVersions: new Map(),
+        turnFieldVersions: new Map(), partialItems: new Set()
+      };
+      const isMapLike = v => Boolean(v && typeof v.get === "function" && typeof v.set === "function" && typeof v.entries === "function");
+      const isSetLike = v => Boolean(v && typeof v.add === "function" && typeof v.has === "function" && typeof v.values === "function" && typeof v.set !== "function");
+      const ensureMap = key => (isMapLike(context[key]) ? context[key] : (context[key] = fb[key] || new Map()));
+      const ensureSet = key => (isSetLike(context[key]) ? context[key] : (context[key] = fb[key] || new Set()));
+      const sandboxState = {
+        get threadId() { return context.selectedId || ""; },
+        set threadId(v) { context.selectedId = v || null; },
+        get bindingEpoch() { return context.selectionVersion ?? 0; },
+        set bindingEpoch(v) { context.selectionVersion = v; },
+        get bindingToken() { return context.selectionToken || ""; },
+        set bindingToken(v) { context.selectionToken = v; },
+        get creating() { return context.creating === true; },
+        set creating(v) { context.creating = v === true; },
+        get thread() { return context.thread ?? null; },
+        set thread(v) { context.thread = v ?? null; },
+        get turns() { return ensureMap("turns"); },
+        set turns(v) { context.turns = v; },
+        get transcriptEvents() { return ensureMap("transcriptEvents"); },
+        get renderedItems() { return ensureMap("renderedItems"); },
+        get renderedTurns() { return ensureMap("renderedTurns"); },
+        get renderedActivities() { return ensureMap("renderedActivities"); },
+        get turnVersions() { return ensureMap("turnVersions"); },
+        get itemVersions() { return ensureMap("itemVersions"); },
+        get turnFieldVersions() { return ensureMap("turnFieldVersions"); },
+        get partialItems() { return ensureSet("partialItems"); },
+        get sessionPlan() { return context.sessionPlan ?? null; },
+        set sessionPlan(v) { context.sessionPlan = v ?? null; },
+        get claudeOrder() { return context.claudeHistoryOrder ?? null; },
+        set claudeOrder(v) { context.claudeHistoryOrder = v ?? null; },
+        get historyCursor() { return context.historyCursor ?? null; },
+        set historyCursor(v) { context.historyCursor = v ?? null; },
+        get historyInitialized() { return context.historyInitialized === true; },
+        set historyInitialized(v) { context.historyInitialized = v === true; },
+        get historyError() { return context.historyError || ""; },
+        set historyError(v) { context.historyError = v || ""; },
+        get historyLoading() { return context.historyLoading === true; },
+        set historyLoading(v) { context.historyLoading = v === true; },
+        get historyLoadingOlder() { return context.historyLoadingOlder === true; },
+        set historyLoadingOlder(v) { context.historyLoadingOlder = v === true; },
+        get historyLoadingTurnId() { return context.historyLoadingTurnId ?? null; },
+        set historyLoadingTurnId(v) { context.historyLoadingTurnId = v ?? null; },
+        get historyLoadingVersion() { return context.historyLoadingVersion ?? -1; },
+        set historyLoadingVersion(v) { context.historyLoadingVersion = v; },
+        get historyAutoFailed() { return context.historyAutoFailed === true; },
+        set historyAutoFailed(v) { context.historyAutoFailed = v === true; },
+        get latestHistoryReadFailed() { return context.latestHistoryReadFailed === true; },
+        set latestHistoryReadFailed(v) { context.latestHistoryReadFailed = v === true; },
+        get transcriptChecking() { return context.transcriptChecking === true; },
+        set transcriptChecking(v) { context.transcriptChecking = v === true; },
+        get followMessages() { return context.followMessages !== false; },
+        set followMessages(v) { context.followMessages = v !== false; },
+        get historyScrollTop() { return context.historyScrollTop ?? 0; },
+        set historyScrollTop(v) { context.historyScrollTop = v ?? 0; },
+        get messageVersion() { return context.messageVersion ?? 0; },
+        set messageVersion(v) { context.messageVersion = v; },
+        get threadReadVersion() { return context.threadReadVersion ?? 0; },
+        set threadReadVersion(v) { context.threadReadVersion = v; },
+        get threadReadFailed() { return context.threadReadFailed === true; },
+        set threadReadFailed(v) { context.threadReadFailed = v === true; },
+        get sideHistoryVersion() { return context.sideHistoryVersion ?? 0; },
+        set sideHistoryVersion(v) { context.sideHistoryVersion = v; },
+        get statusVersion() { return context.statusVersion ?? 0; },
+        set statusVersion(v) { context.statusVersion = v; },
+        get notifiedStatus() { return context.notifiedStatus ?? null; },
+        set notifiedStatus(v) { context.notifiedStatus = v ?? null; },
+        get notifiedPassiveTurnId() { return context.notifiedPassiveTurnId; },
+        set notifiedPassiveTurnId(v) { context.notifiedPassiveTurnId = v; },
+        get notifiedPassiveStartedAtMs() { return context.notifiedPassiveStartedAtMs ?? null; },
+        set notifiedPassiveStartedAtMs(v) { context.notifiedPassiveStartedAtMs = v ?? null; },
+        get tokenUsageVersion() { return context.tokenUsageVersion ?? 0; },
+        set tokenUsageVersion(v) { context.tokenUsageVersion = v; },
+        get notifiedTokenUsage() { return context.notifiedTokenUsage ?? null; },
+        set notifiedTokenUsage(v) { context.notifiedTokenUsage = v ?? null; },
+        get goalVersion() { return context.goalVersion ?? 0; },
+        set goalVersion(v) { context.goalVersion = v; },
+        get notifiedGoal() { return context.notifiedGoal ?? null; },
+        set notifiedGoal(v) { context.notifiedGoal = v ?? null; },
+        get queueVersion() { return context.queueVersion ?? 0; },
+        set queueVersion(v) { context.queueVersion = v; },
+        get notifiedQueue() { return context.notifiedQueue ?? null; },
+        set notifiedQueue(v) { context.notifiedQueue = v ?? null; },
+        get notifiedQueueEdits() { return context.notifiedQueueEdits ?? null; },
+        set notifiedQueueEdits(v) { context.notifiedQueueEdits = v ?? null; },
+        get notifiedQueueRevision() { return context.notifiedQueueRevision ?? null; },
+        set notifiedQueueRevision(v) { context.notifiedQueueRevision = v ?? null; },
+        get queueSnapshotVersion() { return context.queueSnapshotVersion ?? null; },
+        set queueSnapshotVersion(v) { context.queueSnapshotVersion = v ?? null; },
+        get retiredQueueEpochs() { return ensureSet("retiredQueueEpochs"); },
+        set retiredQueueEpochs(v) { context.retiredQueueEpochs = v; },
+        get questionVersion() { return context.questionVersion ?? 0; },
+        set questionVersion(v) { context.questionVersion = v; },
+        get notifiedQuestions() { return context.notifiedQuestions ?? null; },
+        set notifiedQuestions(v) { context.notifiedQuestions = v ?? null; },
+        get fastModeVersion() { return context.fastModeVersion ?? 0; },
+        set fastModeVersion(v) { context.fastModeVersion = v; },
+        get notifiedFastMode() { return context.notifiedFastMode; },
+        set notifiedFastMode(v) { context.notifiedFastMode = v; },
+        get claudeOrderVersion() { return context.claudeOrderVersion ?? 0; },
+        set claudeOrderVersion(v) { context.claudeOrderVersion = v; }
+      };
+      let inFlightReloadController = null;
+      let activeReloadTask = null;
+      let inSandboxRender = false;
+      const sandboxPane = {
+        _isSandboxDefault: true,
+        id: "main-sandbox",
+        mode: "main",
+        primaryMain: true,
+        visible: true,
+        disposed: false,
+        get threadId() { return context.selectedId || ""; },
+        get bindingEpoch() { return context.selectionVersion ?? 0; },
+        get bindingToken() { return context.selectionToken || ""; },
+        streamKeyPrefix: "pane:main-sandbox:",
+        state: sandboxState,
+        renderMessages(keepScroll = true) {
+          if (inSandboxRender || typeof context.renderMessages !== "function") return;
+          inSandboxRender = true;
+          try { return context.renderMessages(keepScroll); } finally { inSandboxRender = false; }
+        },
+        scheduleMessages(keepScroll = true) {
+          if (inSandboxRender || typeof context.scheduleMessages !== "function") return;
+          inSandboxRender = true;
+          try { return context.scheduleMessages(keepScroll); } finally { inSandboxRender = false; }
+        },
+        scheduleStreamItemUpdate(turnId, item) {
+          if (inSandboxRender || typeof context.scheduleStreamItemUpdate !== "function") return;
+          inSandboxRender = true;
+          try { return context.scheduleStreamItemUpdate(turnId, item); } finally { inSandboxRender = false; }
+        },
+        hydrateFromSnapshot({
+          turns: nextTurns,
+          thread: nextThread = undefined,
+          claudeOrder = null,
+          sessionPlan = undefined,
+          partialItems = null,
+          touchedTurns = null,
+          touchedItems = null,
+          touchedFields = null,
+          historyCursor = null,
+          knownTurnCount = null,
+          sideHistoryVersion = null,
+          followMessages = true,
+          scrollTop = 0,
+          syncState = "stale"
+        } = {}) {
+          if (isMapLike(nextTurns)) {
+            const target = ensureMap("turns");
+            const cloned = typeof context.cloneTurnsMap === "function" ? context.cloneTurnsMap(nextTurns) : nextTurns;
+            if (cloned !== target) {
+              target.clear();
+              for (const [k, v] of cloned.entries()) target.set(k, v);
+            }
+          }
+          if (nextThread !== undefined) context.thread = nextThread;
+          if (Array.isArray(claudeOrder)) context.claudeHistoryOrder = [...claudeOrder];
+          if (sessionPlan !== undefined) this.setSessionPlan(sessionPlan);
+          if (partialItems) {
+            const targetPartial = ensureSet("partialItems");
+            for (const key of partialItems) targetPartial.add(key);
+          }
+          if (touchedTurns?.size || touchedItems?.size || touchedFields?.size) {
+            const nextVer = this.bumpMessageVersion();
+            const tv = ensureMap("turnVersions"), iv = ensureMap("itemVersions"), fv = ensureMap("turnFieldVersions");
+            for (const id of touchedTurns || []) tv.set(id, nextVer);
+            for (const key of touchedItems || []) iv.set(key, nextVer);
+            for (const key of touchedFields || []) fv.set(key, nextVer);
+          }
+          context.historyCursor = historyCursor ?? null;
+          context.knownTurnCount = knownTurnCount ?? null;
+          context.sideHistoryVersion = sideHistoryVersion ?? null;
+          context.followMessages = followMessages !== false;
+          context.historyScrollTop = scrollTop || 0;
+          context.historyInitialized = true;
+          context.transcriptChecking = syncState !== "live";
+        },
+        get threadId() { return context.selectedId || ""; },
+        get bindingEpoch() { return context.selectionVersion ?? 0; },
+        get bindingToken() { return context.selectionToken || ""; },
+        get creating() { return context.creating === true; },
+        isVisible: () => true,
+        hasInFlightRead: () => Boolean(activeReloadTask || context.threadRequest || context.historyRequest),
+        getInFlightReadState: () => ({
+          historyInFlight: Boolean(context.historyRequest || context.historyController),
+          historyLatestPending: context.historyRequest?.latestPending === true,
+          threadInFlight: Boolean(activeReloadTask || context.threadRequest),
+          reloadTimerPending: false,
+        }),
+        rebind({ threadId = null, creating = false, initialThread = null, resetToken = true } = {}) {
+          if (inFlightReloadController) { inFlightReloadController.abort(); inFlightReloadController = null; }
+          context.selectionVersion = (context.selectionVersion || 0) + 1;
+          if (resetToken) {
+            context.selectionToken = typeof context.randomId === "function"
+              ? context.randomId()
+              : `sandbox-sel-${context.selectionVersion}`;
+          }
+          context.selectedId = threadId || null;
+          context.creating = creating === true;
+          context.thread = initialThread ?? null;
+          ensureMap("turns").clear();
+          ensureMap("transcriptEvents").clear();
+          ensureSet("partialItems").clear();
+          context.historyCursor = null;
+          context.historyInitialized = false;
+          context.historyError = "";
+          context.transcriptChecking = false;
+          context.threadReadFailed = false;
+          context.latestHistoryReadFailed = false;
+          context.sessionPlan = null;
+          context.claudeHistoryOrder = null;
+          return {
+            bindingEpoch: context.selectionVersion,
+            bindingToken: context.selectionToken || "",
+            threadId: context.selectedId || ""
+          };
+        },
+        bumpBinding({ resetToken = true } = {}) {
+          context.selectionVersion = (context.selectionVersion || 0) + 1;
+          if (resetToken) {
+            context.selectionToken = typeof context.randomId === "function"
+              ? context.randomId()
+              : `sandbox-sel-${context.selectionVersion}`;
+          }
+          return { bindingEpoch: context.selectionVersion, bindingToken: context.selectionToken || "" };
+        },
+        clearBinding({ keepVersion = false, resetToken = false } = {}) {
+          if (inFlightReloadController) { inFlightReloadController.abort(); inFlightReloadController = null; }
+          if (!keepVersion) context.selectionVersion = (context.selectionVersion || 0) + 1;
+          if (resetToken) {
+            context.selectionToken = typeof context.randomId === "function"
+              ? context.randomId()
+              : `sandbox-sel-${context.selectionVersion ?? 0}-reset`;
+          }
+          context.selectedId = null;
+          context.creating = false;
+          context.thread = null;
+          context.relatedSessionView = null;
+          ensureMap("turns").clear();
+          ensureMap("transcriptEvents").clear();
+          ensureMap("renderedItems").clear();
+          ensureMap("renderedTurns").clear();
+          ensureMap("renderedActivities").clear();
+          ensureMap("turnVersions").clear();
+          ensureMap("itemVersions").clear();
+          ensureMap("turnFieldVersions").clear();
+          ensureSet("partialItems").clear();
+          context.threadReadVersion = (context.threadReadVersion || 0) + 1;
+          context.followMessages = true;
+          context.historyScrollTop = 0;
+          context.historyCursor = null;
+          context.historyInitialized = false;
+          context.historyError = "";
+          context.historyLoading = false;
+          context.historyLoadingOlder = false;
+          context.historyLoadingTurnId = null;
+          context.historyLoadingVersion = -1;
+          context.historyAutoFailed = false;
+          context.transcriptChecking = false;
+          context.threadReadFailed = false;
+          context.latestHistoryReadFailed = false;
+          context.sessionPlan = null;
+          context.claudeHistoryOrder = null;
+          context.claudeOrderVersion = 0;
+          context.notifiedStatus = null;
+          context.notifiedPassiveTurnId = undefined;
+          context.notifiedPassiveStartedAtMs = null;
+          context.notifiedTokenUsage = null;
+          context.notifiedGoal = null;
+          context.notifiedQueue = null;
+          context.notifiedQueueEdits = null;
+          context.notifiedQueueRevision = null;
+          context.notifiedQuestions = null;
+          context.notifiedFastMode = undefined;
+          return { bindingEpoch: context.selectionVersion ?? 0, bindingToken: context.selectionToken || "", threadId: "" };
+        },
+        dispose({ sync = true } = {}) {
+          void sync;
+          if (inFlightReloadController) { inFlightReloadController.abort(); inFlightReloadController = null; }
+          sandboxPane.disposed = true;
+        },
+        setThread(next) { context.thread = next ?? null; return context.thread; },
+        setTurns(next) {
+          if (isMapLike(next)) {
+            const target = ensureMap("turns");
+            if (next !== target) {
+              target.clear();
+              for (const [k, v] of next.entries()) target.set(k, v);
+            }
+          }
+          return ensureMap("turns");
+        },
+        setFollowMessages(value) { context.followMessages = value !== false; },
+        setHistoryScrollTop(value) { context.historyScrollTop = Number.isFinite(value) ? value : 0; },
+        setSessionPlan(next) {
+          context.sessionPlan = next ?? null;
+          if (typeof context.setSessionPlan === "function" && !context.__inSetSessionPlan) {
+            context.__inSetSessionPlan = true;
+            try { context.setSessionPlan(context.sessionPlan); } finally { context.__inSetSessionPlan = false; }
+          }
+        },
+        setClaudeOrder(ids) { context.claudeHistoryOrder = Array.isArray(ids) ? [...ids] : null; },
+        bumpMessageVersion(value = null) {
+          context.messageVersion = Number.isFinite(value) ? value : (context.messageVersion || 0) + 1;
+          return context.messageVersion;
+        },
+        setThreadReadState({ version, failed, bumpVersion = false } = {}) {
+          if (bumpVersion) context.threadReadVersion = (context.threadReadVersion || 0) + 1;
+          else if (Number.isFinite(version)) context.threadReadVersion = version;
+          if (typeof failed === "boolean") context.threadReadFailed = failed;
+        },
+        resetTranscriptState() {
+          this.abortReads("重置正文视图");
+          ensureMap("renderedItems").clear();
+          ensureMap("renderedTurns").clear();
+          ensureMap("renderedActivities").clear();
+          ensureMap("itemVersions").clear();
+          ensureMap("turnVersions").clear();
+          ensureMap("turnFieldVersions").clear();
+          ensureSet("partialItems").clear();
+          context.sessionPlan = null;
+          context.followMessages = true;
+          context.historyScrollTop = 0;
+          context.historyLoading = false;
+          context.historyLoadingOlder = false;
+          context.historyLoadingTurnId = null;
+          context.historyLoadingVersion = -1;
+          context.historyAutoFailed = false;
+          context.latestHistoryReadFailed = false;
+          context.threadReadFailed = false;
+          context.historyError = "";
+          context.transcriptChecking = false;
+        },
+        setHistoryState(patch = {}) {
+          if (typeof patch.initialized === "boolean") context.historyInitialized = patch.initialized;
+          if (typeof patch.checking === "boolean") context.transcriptChecking = patch.checking;
+          if (typeof patch.error === "string") context.historyError = patch.error;
+          if (patch.cursor !== undefined) context.historyCursor = patch.cursor;
+          if (typeof patch.loading === "boolean") context.historyLoading = patch.loading;
+          if (typeof patch.loadingOlder === "boolean") context.historyLoadingOlder = patch.loadingOlder;
+          if (patch.loadingTurnId !== undefined) context.historyLoadingTurnId = patch.loadingTurnId;
+          if (Number.isFinite(patch.loadingVersion)) context.historyLoadingVersion = patch.loadingVersion;
+          if (typeof patch.autoFailed === "boolean") context.historyAutoFailed = patch.autoFailed;
+          if (typeof patch.latestReadFailed === "boolean") context.latestHistoryReadFailed = patch.latestReadFailed;
+          else if (typeof patch.latestFailed === "boolean") context.latestHistoryReadFailed = patch.latestFailed;
+          if (Number.isFinite(patch.knownTurnCount) || patch.knownTurnCount === null) context.knownTurnCount = patch.knownTurnCount;
+        },
+        syncLiveStore() {},
+        patchThread(patch, { threadId = null } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!patch || typeof patch !== "object" || !context.thread || context.thread.id !== targetId) return false;
+          Object.assign(context.thread, patch);
+          return true;
+        },
+        applyQueueSnapshot(messages, edits, snapshot = null, { authoritative = false, readVersion = null, threadId = null, render = true } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!targetId || targetId !== context.selectedId || !Array.isArray(messages)) {
+            return { decision: "ignore", applied: false, needsReload: false, removedMessage: false, sentDisplayChanged: false };
+          }
+          const retired = ensureSet("retiredQueueEpochs");
+          if (!context.queueSnapshotVersion && typeof context.isVersionedQueueSnapshot === "function" && context.isVersionedQueueSnapshot(context.thread)) {
+            context.queueSnapshotVersion = { queueEpoch: context.thread.queueEpoch, queueRevision: context.thread.queueRevision };
+          }
+          const previousMessages = context.thread?.id === targetId && Array.isArray(context.thread.queuedMessages)
+            ? context.thread.queuedMessages
+            : (Array.isArray(context.notifiedQueue) ? context.notifiedQueue : []);
+          const removedMessage = typeof context.queueSnapshotRemovedMessage === "function"
+            ? context.queueSnapshotRemovedMessage(previousMessages, messages) : false;
+          const evaluate = typeof context.evaluateQueueSnapshot === "function"
+            ? context.evaluateQueueSnapshot
+            : runInContext(`(() => {\n${moduleText("features/conversation/session-model.js")}\nreturn evaluateQueueSnapshot;\n})()`, context);
+          const evaluation = evaluate({
+            currentVersion: context.queueSnapshotVersion ?? null,
+            retiredEpochs: retired,
+            snapshot,
+            authoritative,
+            readVersion,
+            currentQueueVersion: context.queueVersion ?? 0
+          });
+          if (evaluation.decision === "ignore") {
+            return { decision: "ignore", applied: false, needsReload: false, removedMessage: false, sentDisplayChanged: false };
+          }
+          if (evaluation.decision === "needsReload") {
+            return { decision: "needsReload", applied: false, needsReload: true, removedMessage: false, sentDisplayChanged: false };
+          }
+          if (evaluation.retireEpoch) retired.add(evaluation.retireEpoch);
+          context.queueSnapshotVersion = evaluation.nextVersion;
+          context.notifiedQueue = messages;
+          context.queueVersion = (context.queueVersion || 0) + 1;
+          if (Array.isArray(edits)) context.notifiedQueueEdits = edits;
+          context.notifiedQueueRevision = evaluation.nextVersion ? evaluation.nextVersion.queueRevision : null;
+          if (typeof context.reconcileQueuedEditRecovery === "function") context.reconcileQueuedEditRecovery(targetId, edits);
+          if (context.thread?.id === targetId) {
+            context.thread.queuedMessages = messages;
+            if (Array.isArray(edits)) context.thread.queuedEdits = edits;
+            if (evaluation.nextVersion) {
+              context.thread.queueEpoch = evaluation.nextVersion.queueEpoch;
+              context.thread.queueRevision = evaluation.nextVersion.queueRevision;
+            }
+          }
+          context.rememberThreadDisplay?.({ id: targetId, queuedMessages: messages, queueSnapshotVersion: context.queueSnapshotVersion });
+          const sentDisplayChanged = typeof context.reconcileSentMessageDisplays === "function"
+            ? Boolean(context.reconcileSentMessageDisplays(targetId, messages)) : false;
+          if (render) {
+            if (typeof context.restoreUnfinishedQueuedMessageEdit === "function" && context.restoreUnfinishedQueuedMessageEdit()) {
+              context.updateComposer?.();
+            } else {
+              context.renderQueueArea?.();
+            }
+            if (sentDisplayChanged || (typeof context.confirmedSendDisplayFor === "function" && messages.some(m => context.confirmedSendDisplayFor(m, targetId)))) {
+              context.renderMessages?.();
+            }
+          }
+          if (removedMessage) context.scheduleReload?.();
+          return { decision: "apply", applied: true, needsReload: false, removedMessage, sentDisplayChanged, queueSnapshotVersion: context.queueSnapshotVersion };
+        },
+        async reloadQueue() {
+          if (typeof context.reloadQueue === "function" && !context.__inSandboxReloadQueue) {
+            context.__inSandboxReloadQueue = true;
+            try { return await context.reloadQueue(); } finally { context.__inSandboxReloadQueue = false; }
+          }
+          const id = context.selectedId;
+          if (!id || typeof context.api !== "function") return;
+          const version = context.selectionVersion;
+          let again = false;
+          do {
+            again = false;
+            const readVersion = context.queueVersion ?? 0;
+            const result = await context.api("/api/read/queue", { threadId: id });
+            if (version !== context.selectionVersion || context.selectedId !== id) return;
+            const isVer = typeof result?.queueEpoch === "string" && result.queueEpoch.length > 0 && Number.isSafeInteger(result?.queueRevision);
+            if ((readVersion === (context.queueVersion ?? 0) || isVer) && Array.isArray(result?.queuedMessages)) {
+              const out = sandboxPane.applyQueueSnapshot(result.queuedMessages, result.queuedEdits, result, {
+                authoritative: true, readVersion, threadId: id
+              });
+              if (out.needsReload) again = true;
+            }
+          } while (again && version === context.selectionVersion && context.selectedId === id);
+        },
+        removeQueuedEditFromState(editId, { threadId = null } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!editId || !targetId || targetId !== context.selectedId) return false;
+          if (context.thread?.id === targetId) {
+            context.thread.queuedEdits = (context.thread.queuedEdits || []).filter(value => value?.editId !== editId);
+          }
+          if (Array.isArray(context.notifiedQueueEdits)) {
+            context.notifiedQueueEdits = context.notifiedQueueEdits.filter(value => value?.editId !== editId);
+          }
+          return true;
+        },
+        applyGoalUpdate(goal, { threadId = null, expectedVersion = null, matchBaseline = null } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!targetId || targetId !== context.selectedId || context.thread?.id !== targetId) return false;
+          if (expectedVersion !== null && expectedVersion !== (context.goalVersion ?? 0)) return false;
+          if (typeof matchBaseline === "function" && !matchBaseline(context.thread.goal)) return false;
+          context.notifiedGoal = goal;
+          context.goalVersion = (context.goalVersion || 0) + 1;
+          context.thread.goal = goal;
+          return true;
+        },
+        applyRequestsSnapshot(blockingState, { threadId = null, syncAsyncQuestions = false, bumpQuestionVersion = false } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!blockingState || !Array.isArray(blockingState.requests) || !targetId || targetId !== context.selectedId || context.thread?.id !== targetId) return false;
+          const blocking = blockingState.requests.filter(r => r?.method !== "remote/requestUserInputAsync");
+          const existingAsync = (context.thread.requests || []).filter(r => r?.method === "remote/requestUserInputAsync");
+          context.thread.requests = blockingState.includesAsyncQuestions
+            ? [...blocking, ...blockingState.requests.filter(r => r?.method === "remote/requestUserInputAsync")]
+            : [...blocking, ...existingAsync];
+          if (blockingState.includesAsyncQuestions && !context.thread.requests.length && context.thread.priority?.attentionState === "waiting") {
+            context.thread.priority = {
+              ...context.thread.priority,
+              attentionState: context.thread.priority.active === true ? "active" : context.thread.hasUnreadTurn ? "unread" : "idle"
+            };
+          }
+          if (syncAsyncQuestions && bumpQuestionVersion) {
+            context.notifiedQuestions = context.thread.requests.filter(r => r?.method === "remote/requestUserInputAsync");
+            context.questionVersion = (context.questionVersion || 0) + 1;
+          }
+          return true;
+        },
+        applyAsyncQuestionResolved(requestId, { threadId = null } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!targetId || targetId !== context.selectedId) return false;
+          const source = context.thread?.id === targetId ? context.thread.requests : context.notifiedQuestions;
+          const nextAsync = Array.isArray(source)
+            ? source.filter(r => r?.method === "remote/requestUserInputAsync" && r.id !== requestId) : null;
+          context.questionVersion = (context.questionVersion || 0) + 1;
+          context.notifiedQuestions = nextAsync;
+          if (context.thread?.id === targetId) {
+            context.thread.requests = (context.thread.requests || []).filter(r => r?.method !== "remote/requestUserInputAsync")
+              .concat(nextAsync || []);
+          }
+          return true;
+        },
+        applyPermissionMode(mode, revision = 0, { threadId = null } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!targetId || context.thread?.id !== targetId) return false;
+          context.thread.permissionMode = mode;
+          context.thread.permissionRevision = revision;
+          return true;
+        },
+        applyFastMode(enabled, { threadId = null, bumpVersion = true } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          const matchesCurrent = !threadId || context.selectedId === targetId;
+          if (bumpVersion && matchesCurrent) {
+            context.fastModeVersion = (context.fastModeVersion || 0) + 1;
+            if (typeof enabled === "boolean") context.notifiedFastMode = enabled;
+          }
+          if (typeof enabled === "boolean" && targetId && context.thread?.id === targetId) {
+            context.thread.fastMode = enabled;
+            return true;
+          }
+          return bumpVersion && matchesCurrent;
+        },
+        applyCompaction(normalized, { threadId = null } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!normalized || !targetId || context.thread?.id !== targetId) return false;
+          context.thread.compaction = normalized;
+          return true;
+        },
+        applyScheduledMessagesSummary(summary, revision, { threadId = null } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!targetId || context.thread?.id !== targetId || !Number.isSafeInteger(revision)) return false;
+          if (revision < (context.thread.scheduledMessageRevision ?? -1)) return false;
+          context.thread.scheduledMessageSummary = summary;
+          context.thread.scheduledMessageRevision = revision;
+          return true;
+        },
+        applySessionMetrics(metrics, { threadId = null } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!metrics || !targetId || context.thread?.id !== targetId) return false;
+          context.thread.sessionMetrics = metrics;
+          return true;
+        },
+        markThreadReadLocally({ threadId = null, expectedMessageVersion = null } = {}) {
+          const targetId = threadId || context.selectedId || "";
+          if (!targetId || targetId !== context.selectedId || context.thread?.id !== targetId) return false;
+          if (expectedMessageVersion !== null && expectedMessageVersion !== (context.messageVersion ?? 0)) return false;
+          const hadUnread = context.thread.hasUnreadTurn === true;
+          context.thread.hasUnreadTurn = false;
+          return hadUnread;
+        },
+        resetNotifiedSnapshots({ bumpQueueVersion = false, clearQueueTracking = false } = {}) {
+          context.notifiedTokenUsage = null;
+          context.notifiedGoal = null;
+          context.notifiedQuestions = null;
+          if (clearQueueTracking) {
+            context.notifiedStatus = null;
+            context.notifiedPassiveTurnId = undefined;
+            context.notifiedPassiveStartedAtMs = null;
+            context.notifiedQueue = null;
+            context.notifiedQueueEdits = null;
+            context.notifiedQueueRevision = null;
+            context.queueSnapshotVersion = null;
+            ensureSet("retiredQueueEpochs").clear();
+          }
+          if (bumpQueueVersion) context.queueVersion = (context.queueVersion || 0) + 1;
+        },
+        abortReads() {
+          if (inFlightReloadController) { inFlightReloadController.abort(); inFlightReloadController = null; }
+          if (activeReloadTask) { activeReloadTask.aborted = true; activeReloadTask = null; }
+        },
+        scheduleReload(delay) { context.scheduleReload?.(delay); },
+        loadHistory(older = false, itemsTurnId = null, options = undefined) {
+          return context.loadHistory?.(older, itemsTurnId, options);
+        },
+        async reloadThread({ skipInitialHistoryIfFresh = false, expectedEpoch = null } = {}) {
+          const id = context.selectedId;
+          if (!id) return null;
+          if (typeof context.threadDeleted === "function" && context.threadDeleted(id)) return null;
+          const ver = expectedEpoch ?? context.selectionVersion;
+          const scope = typeof context.privateInputScope === "function" ? context.privateInputScope(context.session) : null;
+          if (activeReloadTask && !activeReloadTask.aborted && activeReloadTask.id === id && activeReloadTask.ver === ver && activeReloadTask.scope === scope) {
+            activeReloadTask.again = true;
+            return activeReloadTask.promise;
+          }
+          const runOnce = async () => {
+            const curId = context.selectedId;
+            if (!curId || (typeof context.threadDeleted === "function" && context.threadDeleted(curId))) return null;
+            const curVer = expectedEpoch ?? context.selectionVersion;
+            const curScope = typeof context.privateInputScope === "function" ? context.privateInputScope(context.session) : null;
+            const controller = typeof AbortController === "function" ? new AbortController() : null;
+            inFlightReloadController = controller;
+            const reqVer = typeof context.blockingRequestState === "function" ? (context.blockingRequestState(curId)?.generation ?? 0) : 0;
+            const qVer = context.queueVersion ?? 0;
+            const qReadVer = context.questionVersion ?? 0;
+            let histPromise = null;
+            if (!skipInitialHistoryIfFresh && typeof context.loadHistory === "function") {
+              histPromise = Promise.resolve(context.loadHistory(false, null, curVer)).catch(() => {});
+            }
+            let result = null;
+            try {
+              if (typeof context.api === "function") {
+                result = await context.api("/api/read/thread", { threadId: curId }, undefined, controller?.signal);
+              }
+            } catch {
+              if (curVer === context.selectionVersion && context.selectedId === curId
+                  && !(typeof context.threadDeleted === "function" && context.threadDeleted(curId))) {
+                context.threadReadFailed = true;
+              }
+              if (histPromise) await histPromise;
+              return null;
+            } finally {
+              if (inFlightReloadController === controller) inFlightReloadController = null;
+            }
+            if (curVer !== context.selectionVersion || context.selectedId !== curId
+                || (typeof context.threadDeleted === "function" && context.threadDeleted(curId))) {
+              if (histPromise) await histPromise;
+              return null;
+            }
+            if (result?.thread) {
+              if (qReadVer !== (context.questionVersion ?? 0) && !Array.isArray(context.notifiedQuestions)) {
+                task.again = true;
+                if (histPromise) await histPromise;
+                return null;
+              }
+              context.threadReadFailed = false;
+              if (qReadVer !== (context.questionVersion ?? 0) && Array.isArray(context.notifiedQuestions)) {
+                result.thread.requests = (result.thread.requests || [])
+                  .filter(item => item?.method !== "remote/requestUserInputAsync")
+                  .concat(context.notifiedQuestions);
+              }
+              context.mergeBlockingRequestsRead?.(curId, result.thread, reqVer);
+              context.applyQueueRead?.(curId, result.thread, qVer);
+              context.reconcileCompaction?.(curId, result.thread.compaction);
+              context.thread = result.thread;
+              context.rememberThreadDisplay?.();
+              context.updateComposer?.();
+              context.renderApprovals?.();
+              if (skipInitialHistoryIfFresh && typeof context.getLiveThreadStore === "function" && typeof context.liveThreadMatchesFingerprint === "function") {
+                const liveStore = context.getLiveThreadStore(curScope, curId);
+                if (!liveStore || !context.liveThreadMatchesFingerprint(liveStore, result.thread)) {
+                  context.markLiveThreadStale?.(curScope, curId);
+                  if (context.historyLoadingOlder && context.historyController) context.historyController.abort();
+                  context.transcriptChecking = true;
+                  if (typeof context.loadHistory === "function") {
+                    histPromise = Promise.resolve(context.loadHistory(false, null, curVer)).catch(() => {});
+                  }
+                }
+              }
+            }
+            if (histPromise) await histPromise;
+            return result;
+          };
+          const task = { id, ver, scope, again: false, aborted: false, promise: null };
+          activeReloadTask = task;
+          task.promise = (async () => {
+            try {
+              let out = await runOnce();
+              while (task.again && !task.aborted && activeReloadTask === task) {
+                task.again = false;
+                out = await runOnce();
+              }
+              return out;
+            } finally {
+              if (activeReloadTask === task) activeReloadTask = null;
+            }
+          })();
+          return task.promise;
+        },
+        async handleReceiptResult(packet) {
+          if (!packet || typeof packet !== "object") return;
+          const id = context.selectedId || "";
+          const readMeta = packet.paneQueueReadMeta instanceof Map ? packet.paneQueueReadMeta.get(sandboxPane) : null;
+          const sameBinding = !readMeta || readMeta.token === (context.selectionToken || "");
+          const queueUnchanged = !readMeta || readMeta.version === (context.queueVersion ?? 0);
+          const isVer = snap => typeof snap?.queueEpoch === "string" && snap.queueEpoch.length > 0 && Number.isSafeInteger(snap?.queueRevision) && snap.queueRevision >= 0;
+          const runReloadThread = () => typeof context.reloadThread === "function" ? context.reloadThread() : sandboxPane.reloadThread();
+          const runReloadQueue = () => sandboxPane.reloadQueue();
+          switch (packet.kind) {
+            case "queue_completed": {
+              const res = packet.result;
+              let needsReload = false;
+              if (context.thread?.id === id && ((sameBinding && queueUnchanged) || isVer(res))) {
+                const nextMessages = Array.isArray(res?.queuedMessages)
+                  ? res.queuedMessages
+                  : (["steerQueued", "removeQueued"].includes(packet.action) && packet.payload?.messageId
+                    ? (context.thread.queuedMessages || []).filter(msg => msg?.id !== packet.payload.messageId) : null);
+                if (nextMessages) {
+                  if (typeof context.applyQueueSnapshot === "function") {
+                    const ok = context.applyQueueSnapshot(id, nextMessages, res?.queuedEdits, res);
+                    if (!ok) needsReload = true;
+                  } else {
+                    const out = sandboxPane.applyQueueSnapshot(nextMessages, res?.queuedEdits, res, { authoritative: false, threadId: id });
+                    if (out.needsReload) needsReload = true;
+                  }
+                }
+              }
+              if (context.pendingSteer?.threadId === id && context.pendingSteer.messageId === packet.payload?.messageId) {
+                context.setPendingSteer?.(null);
+                context.renderMessages?.();
+              }
+              const refresh = packet.action === "steerQueued"
+                ? (needsReload ? Promise.allSettled([runReloadQueue(), runReloadThread()]) : runReloadThread())
+                : runReloadQueue();
+              void Promise.resolve(refresh).catch(error => packet.onRefreshError?.(error));
+              if (packet.action === "resumeQueued" && !(typeof context.isActiveThread === "function" && context.isActiveThread())) {
+                context.scheduleReload?.();
+              }
+              break;
+            }
+            case "queue_failed":
+              if (["pauseQueued", "resumeQueued"].includes(packet.action)) {
+                void Promise.resolve(runReloadQueue()).catch(error => packet.onRefreshError?.(error));
+              }
+              break;
+            case "send_settled":
+              if (packet.action === "editMessage" && packet.completed) {
+                if (!packet.editHandoff || packet.editHandoff.needsFullSelect) {
+                  await context.selectThread?.(id, { closeSidebar: false, force: true });
+                } else {
+                  await runReloadThread();
+                }
+              } else if (packet.action === "editMessage" && !packet.completed && packet.editFailedAfterRevert) {
+                await context.selectThread?.(id, { closeSidebar: false, force: true });
+              } else if (!packet.queued) {
+                const canCheckSync = packet.completed && typeof context.sendSyncSatisfied === "function";
+                const syncSubmission = canCheckSync ? {
+                  payload: packet.payload, phase: "syncing", threadId: id,
+                  turnId: packet.result?.turnId || null,
+                  clientUserMessageId: packet.payload?.clientUserMessageId || null,
+                  sendDisplay: typeof context.sentMessageDisplayFor === "function"
+                    ? context.sentMessageDisplayFor({ clientId: packet.payload?.clientUserMessageId }, id) : null,
+                  release: null
+                } : null;
+                const alreadySynced = !!(syncSubmission && context.sendSyncSatisfied(syncSubmission, {
+                  creating: context.creating === true, selectedId: id, thread: context.thread,
+                  turns: context.turns ?? null, active: typeof context.isActiveThread === "function" && context.isActiveThread()
+                }));
+                if (alreadySynced) {
+                  context.updateComposer?.();
+                  void Promise.resolve(runReloadThread()).catch(() => {});
+                } else if (syncSubmission && typeof context.beginReceiptActivity === "function") {
+                  const finishSync = context.beginReceiptActivity(packet.payload, "send", syncSubmission);
+                  syncSubmission.release = finishSync;
+                  context.updateComposer?.();
+                  try { await runReloadThread(); } finally { finishSync(); }
+                } else {
+                  await runReloadThread();
+                }
+              }
+              break;
+            case "steer_404_confirmed": {
+              const res = packet.result;
+              let needsReload = false;
+              if (context.thread?.id === id) {
+                if ((sameBinding && queueUnchanged) || isVer(res)) {
+                  if (Array.isArray(res?.queuedMessages)) {
+                    if (typeof context.applyQueueSnapshot === "function") {
+                      if (!context.applyQueueSnapshot(id, res.queuedMessages, res.queuedEdits, res)) needsReload = true;
+                    } else if (sandboxPane.applyQueueSnapshot(res.queuedMessages, res.queuedEdits, res, { authoritative: false, threadId: id }).needsReload) {
+                      needsReload = true;
+                    }
+                  }
+                } else {
+                  needsReload = true;
+                }
+                context.renderMessages?.();
+              }
+              if (needsReload) void Promise.resolve(runReloadQueue()).catch(() => {});
+              break;
+            }
+            case "send_404_confirmed":
+              await runReloadThread();
+              break;
+            default:
+              break;
+          }
+        },
+        handleBusEvent(packet) {
+          if (!packet || typeof packet !== "object") return;
+          if (packet.kind === "reload") context.scheduleReload?.();
+          else if (packet.kind === "resync") {
+            if (packet.params?.threadId) context.scheduleReload?.();
+          } else if (packet.kind === "scheduledMessages") {
+            if (context.selectedId) void context.reloadScheduledMessages?.(context.selectedId, { force: true });
+          } else if (packet.kind === "sentDisplayFinished") {
+            context.renderQueueArea?.();
+            context.renderMessages?.();
+          }
+        }
+      };
+      context.getMainConversationPane = () => (inSandboxRender ? null : sandboxPane);
+      if (!Object.hasOwn(context, "getConversationPanesForThread") && !code.includes("function getConversationPanesForThread(")) {
+        context.getConversationPanesForThread = (threadId, { includeMain = false } = {}) =>
+          includeMain && threadId && threadId === context.selectedId ? [sandboxPane] : [];
+      }
+      if (!Object.hasOwn(context, "getSubscribedConversationPanes") && !code.includes("function getSubscribedConversationPanes(")) {
+        context.getSubscribedConversationPanes = (threadId, { includeMain = true } = {}) =>
+          includeMain && (!threadId || threadId === context.selectedId) ? [sandboxPane] : [];
+      }
+      if (!Object.hasOwn(context, "dispatchToSubscribedPanes") && !code.includes("function dispatchToSubscribedPanes(")) {
+        context.dispatchToSubscribedPanes = (threadId, handler, options = {}) => {
+          const delivered = [];
+          if (typeof handler !== "function") return { deliveredPanes: delivered, mainDelivered: false, errors: [] };
+          const panes = typeof context.getSubscribedConversationPanes === "function"
+            ? context.getSubscribedConversationPanes(threadId, options) : [];
+          for (const pane of panes) {
+            if (!pane || pane.disposed) continue;
+            if (options.dispatched instanceof Set) {
+              if (options.dispatched.has(pane)) continue;
+              options.dispatched.add(pane);
+            }
+            handler(pane);
+            delivered.push(pane);
+          }
+          return { deliveredPanes: delivered, mainDelivered: delivered.some(p => p.mode === "main"), errors: [] };
+        };
+      }
+    } else {
+      if (!Object.hasOwn(context, "getMainConversationPane") && /\bgetMainConversationPane\b/.test(code)
+          && !code.includes("function getMainConversationPane(")) {
+        context.getMainConversationPane = () => null;
+      }
+      if (!Object.hasOwn(context, "getSubscribedConversationPanes") && /\bgetSubscribedConversationPanes\b/.test(code)
+          && !code.includes("function getSubscribedConversationPanes(")) {
+        context.getSubscribedConversationPanes = () => [];
+      }
+    }
+    if (!Object.hasOwn(context, "flushStreamPacer") && /\bflushStreamPacer\(/.test(code)
+        && !code.includes("function flushStreamPacer(")) {
+      context.flushStreamPacer = () => false;
+    }
+    if (!Object.hasOwn(context, "cloneTurnsMap") && /\bcloneTurnsMap\b/.test(code)
+        && !code.includes("function cloneTurnsMap(")) {
+      const cloneImpl = runInContext(`(() => {\n${section("function cloneTurnShallow(", "function isEphemeralProjectionItem(")}\nreturn { cloneTurnShallow, cloneTurnsMap };\n})()`, context);
+      context.cloneTurnShallow = cloneImpl.cloneTurnShallow;
+      context.cloneTurnsMap = cloneImpl.cloneTurnsMap;
+    }
     // 依赖主题文件注册表的片段复用真实 theme-files.js 与磁盘上的 assets/harness/themes/*.json。
     const themeFileSymbols = [
       "THEME_FILE_SCHEMA_VERSION", "THEME_MANIFEST_PATH", "THEME_FILE_BASE_PATH", "THEME_ID_PATTERN",
@@ -135,7 +1047,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     // 回执测试使用真实的按请求登记、输入锁和页面归属；同一 VM 只装配一次，两个 iframe 分属两个 VM。
     const scopeNames = ["receiptSurfaceForLocation", "receiptSurface", "receiptStorageKey", "goalReceiptStorageKey", "receiptBelongsHere", "receiptOwnerKey",
       "receiptInView", "captureReceiptOwner", "receiptNotice", "syncReceiptActivity", "syncReceiptNotices",
-      "beginReceiptActivity", "clearReceiptActivity", "clearStoredReceipts"];
+      "beginReceiptActivity", "clearReceiptActivity", "receiptActivityForThread", "clearStoredReceipts"];
     const recordNames = ["allReceipts", "receiptById", "receiptForPayload", "reserveReceipt", "syncReceiptView", "syncReceiptSelection",
       "installReceipt", "removeReceipt", "retryReceipt", "stopReceiptChecks", "clearReceiptRegistry"];
     if ([...scopeNames, ...recordNames].some(n => new RegExp(`\\b${n}\\b`).test(code))) {
@@ -151,6 +1063,37 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         const real = runInContext(`(() => {${moduleText(`features/conversation/${path}.js`)}\nreturn {${names.join(",")}};})()`, context);
         for (const k of names) if (!Object.hasOwn(context, k)) context[k] = real[k];
       }
+    }
+    if (!Object.hasOwn(context, "queueSnapshotRemovedMessage")
+        && /\bqueueSnapshotRemovedMessage\b/.test(code)
+        && !code.includes("function queueSnapshotRemovedMessage(")) {
+      context.queueSnapshotRemovedMessage = runInContext(
+        `(() => {\n${section("function queueMessageIdentity(", "function queueMessageText(")}\nreturn queueSnapshotRemovedMessage;\n})()`,
+        context
+      );
+    }
+    if (!Object.hasOwn(context, "setApprovalSignature")
+        && /\bsetApprovalSignature\b/.test(code)
+        && !code.includes("function setApprovalSignature(")) {
+      context.setApprovalSignature = (value, root = null) => {
+        const target = root || (typeof context.getMainPaneRef === "function" ? context.getMainPaneRef("approvalArea") : null);
+        if (target) target._paneApprovalSignature = value;
+        if (Object.hasOwn(context, "approvalSignature")) context.approvalSignature = value;
+        return value;
+      };
+    }
+    if (!Object.hasOwn(context, "disconnectApprovalResizeObserver")
+        && /\bdisconnectApprovalResizeObserver\b/.test(code)
+        && !code.includes("function disconnectApprovalResizeObserver(")) {
+      context.disconnectApprovalResizeObserver = (root = null) => {
+        const target = root || (typeof context.getMainPaneRef === "function" ? context.getMainPaneRef("approvalArea") : null);
+        target?._approvalCommandResizeObserver?.disconnect?.();
+        if (target) target._approvalCommandResizeObserver = null;
+        if (context.approvalResizeObserver) {
+          context.approvalResizeObserver.disconnect?.();
+          context.approvalResizeObserver = null;
+        }
+      };
     }
     // 菜单渲染片段复用真实公共内容组件；显式注入的用例桩优先，DOM/图标依赖沿用当前 VM 的提供者。
     const menuParts = ["createMenuSurface", "createMenuDescription", "createMenuTitle", "createMenuEmpty",
@@ -215,7 +1158,8 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       "canSessionReadHistory", "isSessionReadOnlyByLifecycle", "resolveSessionBodyPlaceholder",
       "resolveSessionComposerMode", "applySideIdleReleasedToThread", "reduceSessionLifecycle",
       "acquireSessionLease", "releaseSessionLease", "getSessionLeaseCount", "getSessionLeaseOwners",
-      "isMissingThreadErrorForSession", "mergeThreadMetaEvent", "reconcileThreadReadSnapshot",
+      "isMissingThreadErrorForSession", "mergeThreadMetaEvent", "isVersionedQueueSnapshot",
+      "evaluateQueueSnapshot", "reconcileThreadReadSnapshot",
       "stripLiveThreadFields", "subscribeSessionStore", "publishSessionStoreUpdate"
     ];
     if (sessionModelParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
@@ -228,7 +1172,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       "isSideThreadExpired", "supportedModelEffortsFor", "resolveFastRequestModel",
       "isFastModelSupported", "evaluateFastModePolicy", "scheduleInputValueMs",
       "minScheduledAtMs", "maxScheduledAtMs", "buildSchedulePresets",
-      "readSlashQuery", "parseGoalPrefix", "resolveSessionSkillContext", "resolveSessionSkillList",
+      "readSlashQuery", "parseGoalPrefix", "resolveTypedGoalPrefix", "resolveSessionSkillContext", "resolveSessionSkillList",
       "classifyInlineSendFailure", "fitFloatingModelMenu", "fitFloatingApprovalArea",
       "buildComposerAddMenuOptions"
     ];
@@ -332,7 +1276,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         return { ${formatNames.join(", ")} };})()`, context);
       for (const name of formatNames) if (!Object.hasOwn(context, name)) context[name] = format[name];
     }
-    if (["normalizeBackgroundTasks", "backgroundTaskCount", "withBackgroundTaskPlaceholder", "currentSessionHasBackgroundTasks"].some(missing)) {
+    if (["normalizeBackgroundTasks", "backgroundTaskCount"].some(missing)) {
       const background = runInContext(`(() => {${moduleText("background-tasks.js")}
         return { normalizeBackgroundTasks, backgroundTaskCount };})()`, context);
       for (const name of ["normalizeBackgroundTasks", "backgroundTaskCount"])
@@ -342,16 +1286,6 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     const define = (name, start, end) => {
       if (!Object.hasOwn(context, name)) definitions.push(section(start, end));
     };
-    if ((missing("withBackgroundTaskPlaceholder") || missing("currentSessionHasBackgroundTasks"))
-        && !code.includes("function withBackgroundTaskPlaceholder(")
-        && !code.includes("function currentSessionHasBackgroundTasks(")) {
-      if (!Object.hasOwn(context, "creating")) context.creating = false;
-      if (!Object.hasOwn(context, "connected")) context.connected = false;
-      if (!Object.hasOwn(context, "selectedId")) context.selectedId = null;
-      if (!Object.hasOwn(context, "thread")) context.thread = null;
-      if (!Object.hasOwn(context, "sessionMenu")) context.sessionMenu = null;
-      define("withBackgroundTaskPlaceholder", "function currentSessionHasBackgroundTasks(", "function syncPendingFeedbackTimer(");
-    }
     if (missing("composerInputContent") || missing("queuedMessageInputDraft")) {
       define("composerPrompt", "function composerPrompt(", "function resizeEditorInput(");
       if (!Object.hasOwn(context, "composerRemoteAttachmentSources")) context.composerRemoteAttachmentSources = () => [];
@@ -372,33 +1306,176 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       definitions.push(section("function sidebarSummaryForId(", "function availableSessionInstances("));
     }
     if (!Object.hasOwn(context, "turnPlanNodes") && /\bturnPlanNodes\b/.test(code)) context.turnPlanNodes = new Map();
-    const mainBridgeParts = [
-      "syncMainSessionGlobals", "rebindMainSession", "bumpMainSessionBinding",
-      "updateMainSessionThread", "replaceMainSessionTurns", "clearMainSessionBinding"
-    ];
-    const needsMainBridge = mainBridgeParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code));
-    if (needsMainBridge) {
-      for (const [setter, name] of [
-        ["setSelectedId", "selectedId"], ["setThread", "thread"], ["setTurns", "turns"],
-        ["setSelectionVersion", "selectionVersion"], ["setSelectionToken", "selectionToken"],
-        ["setCreating", "creating"]
-      ]) {
-        if (!Object.hasOwn(context, setter) && !code.includes(`function ${setter}(`)) {
-          definitions.push(`function ${setter}(value) { if (typeof ${name} !== "undefined") return ${name} = value; return value; }`);
-        }
-      }
-      definitions.push(moduleText("core/main-session-bridge.js"));
-    }
+    const composerSyncedSetters = new Set([
+      "setSelectedModel", "setSelectedEffort", "setModelChoiceVersion",
+      "setSelectedSkills", "setSelectedScheduledAt", "setSelectedGoal"
+    ]);
     for (const [setter, name] of setters) if (missing(setter) && !definitions.some(line => line.startsWith(`function ${setter}(`))) {
-      definitions.push(`function ${setter}(value) { return ${name} = value; }`);
+      if (composerSyncedSetters.has(setter)) {
+        definitions.push(`function ${setter}(value) { ${name} = value; const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null; if (st) st.${name} = value; return ${name}; }`);
+      } else if (setter === "setRelatedSessionView") {
+        definitions.push(`function setRelatedSessionView(value) { relatedSessionView = value; const mp = typeof getMainConversationPane === "function" ? getMainConversationPane() : null; if (mp && !mp._isSandboxDefault && mp.state) mp.state.relatedView = value ?? null; return relatedSessionView; }`);
+      } else {
+        definitions.push(`function ${setter}(value) { return ${name} = value; }`);
+      }
     }
-    if (missing("getMainPaneRef"))
-      definitions.push("function getMainPaneRef() { return null; }");
+    if (missing("getMainPaneRef")) {
+      definitions.push(`const __sandboxMainRefToId = {
+  form: "#composer", prompt: "#prompt", addBtn: "#composer-add",
+  permissionsBtn: "#permission-button", optimizeBtn: "#prompt-optimize",
+  contextInfoBtn: "#context-info", fastBtn: "#fast-button",
+  modelBtn: "#model-button", modelMenu: "#model-settings",
+  skillMenu: "#skill-menu", sendStatus: "#send-status", sendBtn: "#send",
+  ownershipBanner: "#thread-ownership", ownershipIcon: "#thread-ownership-icon",
+  ownershipRetryBtn: "#thread-ownership-retry", ownershipReleaseBtn: "#thread-ownership-release",
+  expiredBanner: "#side-thread-expired", queuedArea: "#queued-area",
+  scheduledArea: "#scheduled-area", goalArea: "#goal-area",
+  pendingArea: "#pending-area", approvalArea: "#approval-area",
+  metricsNode: "#session-metrics", claudeUsageBtn: "#claude-usage",
+  projectSelectSlot: "#project-select-slot", projectSelect: "#project-select",
+  clearProjectBtn: "#clear-new-chat-project", branchBadge: "#new-chat-branch",
+  backendSelect: "#new-chat-backend", attachmentNote: "#attachment-support-note",
+  attachmentsRoot: "#composer-attachments", messages: "#messages"
+};
+function getMainPaneRef(key) {
+  const pane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (pane && !pane._isSandboxDefault && pane.refs && key in pane.refs) return pane.refs[key] || null;
+  if (typeof $ === "function" && __sandboxMainRefToId[key]) return $(__sandboxMainRefToId[key]);
+  return null;
+}`);
+    }
+    if (missing("getMainPaneComposer")) {
+      definitions.push(`const __sandboxComposerProxy = {
+  state: {
+    get selectedSkills() { return typeof selectedSkills !== "undefined" ? selectedSkills : []; },
+    set selectedSkills(v) { globalThis.selectedSkills = v; },
+    get selectedGoal() { return typeof selectedGoal !== "undefined" ? selectedGoal : null; },
+    set selectedGoal(v) { globalThis.selectedGoal = v; },
+    get selectedScheduledAt() { return typeof selectedScheduledAt !== "undefined" ? selectedScheduledAt : null; },
+    set selectedScheduledAt(v) { globalThis.selectedScheduledAt = v; },
+    get selectedModel() { return typeof selectedModel !== "undefined" ? selectedModel : ""; },
+    set selectedModel(v) { globalThis.selectedModel = v; },
+    get selectedEffort() { return typeof selectedEffort !== "undefined" ? selectedEffort : ""; },
+    set selectedEffort(v) { globalThis.selectedEffort = v; },
+    get modelChoiceVersion() { return typeof modelChoiceVersion !== "undefined" ? modelChoiceVersion : 0; },
+    set modelChoiceVersion(v) { globalThis.modelChoiceVersion = v; }
+  }
+};
+function getMainPaneComposer() {
+  const pane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (pane && !pane._isSandboxDefault && pane.composer) return pane.composer;
+  return __sandboxComposerProxy;
+}`);
+    }
+    if (missing("getMainPaneAttachments")) {
+      definitions.push(`function getMainPaneAttachments() {
+  const pane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (pane && !pane._isSandboxDefault && pane.attachments) return pane.attachments;
+  if (typeof composerAttachmentSnapshot === "function" || typeof setComposerAttachments === "function"
+      || typeof clearComposerAttachments === "function" || typeof composerAttachmentsLoading === "function"
+      || typeof composerAttachmentsPayload === "function" || typeof composerLocalInputsPayload === "function"
+      || typeof composerRemoteAttachmentSources === "function" || typeof composerRemoteFileSources === "function"
+      || typeof composerHasAttachments === "function") {
+    return {
+      snapshot: () => typeof composerAttachmentSnapshot === "function" ? composerAttachmentSnapshot() : [],
+      setAttachments: (v, o) => typeof setComposerAttachments === "function" ? setComposerAttachments(v, o) : undefined,
+      clear: o => typeof clearComposerAttachments === "function" ? clearComposerAttachments(o) : undefined,
+      isLoading: () => typeof composerAttachmentsLoading === "function" ? composerAttachmentsLoading() : false,
+      imagesPayload: () => typeof composerAttachmentsPayload === "function" ? composerAttachmentsPayload() : [],
+      localInputsPayload: () => typeof composerLocalInputsPayload === "function" ? composerLocalInputsPayload() : [],
+      remoteAttachmentSources: () => typeof composerRemoteAttachmentSources === "function" ? composerRemoteAttachmentSources() : [],
+      remoteFileSources: () => typeof composerRemoteFileSources === "function" ? composerRemoteFileSources() : [],
+      hasAttachments: () => typeof composerHasAttachments === "function" ? composerHasAttachments() : false
+    };
+  }
+  return null;
+}`);
+    }
+    if (missing("readMainComposerState")) {
+      definitions.push(`function readMainComposerState() {
+  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  return {
+    selectedSkills: st ? st.selectedSkills : (typeof selectedSkills !== "undefined" ? selectedSkills : []),
+    selectedGoal: st ? st.selectedGoal : (typeof selectedGoal !== "undefined" ? selectedGoal : null),
+    selectedScheduledAt: st ? st.selectedScheduledAt : (typeof selectedScheduledAt !== "undefined" ? selectedScheduledAt : null),
+    selectedModel: st ? st.selectedModel : (typeof selectedModel !== "undefined" ? selectedModel : ""),
+    selectedEffort: st ? st.selectedEffort : (typeof selectedEffort !== "undefined" ? selectedEffort : ""),
+    modelChoiceVersion: st ? st.modelChoiceVersion : (typeof modelChoiceVersion !== "undefined" ? modelChoiceVersion : 0),
+    sending: st ? st.sending === true : false,
+    stopping: st ? st.stopping === true : false
+  };
+}`);
+    }
+    if (missing("canPaneTakeFocus")) {
+      definitions.push(`function canPaneTakeFocus(pane, prompt = null) {
+  if (!pane || pane.disposed || pane.visible === false) return false;
+  const target = prompt || pane.refs?.prompt || null;
+  if (!target || target.isConnected === false || target.disabled) return false;
+  if (typeof document !== "undefined") {
+    if (document.hidden) return false;
+    if (target.closest?.("[hidden],[inert]") || document.querySelector?.("dialog[open]")) return false;
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl !== document.body && activeEl !== document.documentElement) {
+      if (pane.root?.contains?.(activeEl)) return true;
+      const activeOwner = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(activeEl) : null;
+      if (activeOwner && activeOwner !== pane) return false;
+      const isEditableOutside = ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName)
+        || activeEl.isContentEditable === true || activeEl.getAttribute?.("contenteditable") === "true";
+      if (isEditableOutside) return false;
+    }
+  }
+  const focused = typeof getFocusedConversationPane === "function" ? getFocusedConversationPane() : null;
+  return !focused || focused === pane || focused.disposed || focused.visible === false;
+}`);
+    }
+    if (missing("canMainPaneTakeFocus")) {
+      definitions.push(`function canMainPaneTakeFocus(prompt = null) {
+  const pane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (pane && !pane._isSandboxDefault) return canPaneTakeFocus(pane, prompt);
+  const target = prompt || (typeof getMainPaneRef === "function" ? getMainPaneRef("prompt") : null);
+  if (!target || target.isConnected === false || target.disabled) return false;
+  if (typeof document !== "undefined" && (document.hidden || target.closest?.("[hidden],[inert]") || document.querySelector?.("dialog[open]"))) return false;
+  return true;
+}`);
+    }
+    const needsRegisteredPanes = missing("getAllRegisteredConversationPanes")
+      || ["clearAllPaneAttachments", "notifyAllPanesModelsUpdated", "notifyAllPanesSkillsUpdated",
+        "cancelPaneOptimizationsForThread", "closeAllPaneMenus", "refitAllPaneMenus"].some(missing);
+    if (needsRegisteredPanes && !Object.hasOwn(context, "getAllRegisteredConversationPanes")
+        && !/\bfunction\s+getAllRegisteredConversationPanes\b/.test(code)) {
+      definitions.push('function getAllRegisteredConversationPanes() { const list = []; const m = typeof getMainConversationPane === "function" ? getMainConversationPane() : null; if (m && !m._isSandboxDefault && !m.disposed) list.push(m); if (typeof getSideConversationPanes === "function") { for (const p of getSideConversationPanes()) if (p && !p.disposed) list.push(p); } return list; }');
+    }
+    if (missing("clearAllPaneAttachments")) {
+      definitions.push('function clearAllPaneAttachments(options) { for (const p of getAllRegisteredConversationPanes()) p.clearAttachments?.(options); if (typeof clearComposerAttachments === "function") clearComposerAttachments(options); }');
+    }
+    if (missing("abortAllPaneReads")) {
+      definitions.push('function abortAllPaneReads(reason) { if (typeof getMainConversationPane === "function") getMainConversationPane()?.abortReads?.(reason); if (typeof getSideConversationPanes === "function") { for (const p of getSideConversationPanes()) p?.abortReads?.(reason); } }');
+    }
+    if (missing("disposeAllConversationPanes")) {
+      definitions.push('function disposeAllConversationPanes(options) { if (typeof getMainConversationPane === "function") getMainConversationPane()?.dispose?.(options); if (typeof getSideConversationPanes === "function") { for (const p of getSideConversationPanes()) p?.dispose?.(options); } }');
+    }
+    if (missing("notifyAllPanesModelsUpdated")) {
+      definitions.push('function notifyAllPanesModelsUpdated() { for (const p of getAllRegisteredConversationPanes()) p.handleModelsUpdated?.(); if (typeof getSideConversationPanes !== "function" && typeof notifySidePanesModelsUpdated === "function") notifySidePanesModelsUpdated(); }');
+    }
+    if (missing("notifyAllPanesSkillsUpdated")) {
+      definitions.push('function notifyAllPanesSkillsUpdated(scope) { for (const p of getAllRegisteredConversationPanes()) p.handleSkillsUpdated?.(scope); if (typeof getSideConversationPanes !== "function" && typeof notifySidePanesSkillsUpdated === "function") notifySidePanesSkillsUpdated(scope); }');
+    }
+    if (missing("cancelPaneOptimizationsForThread")) {
+      definitions.push('function cancelPaneOptimizationsForThread(threadId) { if (!threadId) return; for (const p of getAllRegisteredConversationPanes()) if (p.threadId === threadId) p.cancelOptimization?.(); }');
+    }
+    if (missing("closeAllPaneMenus")) {
+      definitions.push('function closeAllPaneMenus(options) { const exceptPane = options?.exceptPane || null; for (const p of getAllRegisteredConversationPanes()) if (p !== exceptPane) p.closeMenus?.(options); if (typeof getSideConversationPanes !== "function" && typeof closeAllSidePaneMenus === "function") closeAllSidePaneMenus(options); }');
+    }
+    if (missing("refitAllPaneMenus")) {
+      definitions.push('function refitAllPaneMenus() { for (const p of getAllRegisteredConversationPanes()) p.refitMenus?.(); if (typeof getSideConversationPanes !== "function" && typeof refitAllSidePaneMenus === "function") refitAllSidePaneMenus(); }');
+    }
+    if (missing("targetPanesForQueue"))
+      definitions.push(section("function targetPanesForQueue(", "function applyQueueSnapshot("));
     if (missing("dispatchBusEvent"))
       definitions.push(section("function dispatchBusEvent(", "function receiveClaudeHistory("));
     if (missing("dispatchReceiptEvent"))
       definitions.push(section("async function dispatchReceiptEvent(", "async function mutate("));
-    if (missing("closeAppMenus"))
+    if (missing("closeAppMenus") && !/\b(?:function|const|let|var)\s+closeAppMenus\b/.test(code))
       definitions.push('function closeAppMenus() { if (typeof closeComposerMenus === "function") closeComposerMenus(); }');
     if (definitions.length) runInContext(definitions.join("\n"), context);
   }
@@ -408,6 +1485,11 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       runInContext(code, context, options) {
         wire(String(code), context, (source, target) => vm.runInContext(source, target));
         return vm.runInContext(code, context, options);
+      },
+      runInNewContext(code, contextObject = {}, options) {
+        const ctx = vm.createContext({ ...contextObject });
+        wire(String(code), ctx, (source, target) => vm.runInContext(source, target));
+        return vm.runInContext(code, ctx, options);
       },
     };
   }

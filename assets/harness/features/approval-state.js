@@ -5,22 +5,26 @@ import { element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { notice } from "../ui/notice.js";
 import { reloadThread } from "../core/actions.js";
+import { getMainPaneRef } from "../core/pane-registry.js";
 import { connected, session } from "../core/state.js";
 import { pendingFeedbackReady } from "./composer/send-state.js";
 
-export let approvalSignature = null;
-export function setApprovalSignature(value) { return approvalSignature = value; }
-export let approvalResizeObserver = null;
-export function setApprovalResizeObserver(value) { return approvalResizeObserver = value; }
+export function setApprovalSignature(value, root = null) {
+  const target = root || (typeof getMainPaneRef === "function" ? getMainPaneRef("approvalArea") : null);
+  if (target) target._paneApprovalSignature = value;
+  return value;
+}
+export function disconnectApprovalResizeObserver(root = null) {
+  const target = root || (typeof getMainPaneRef === "function" ? getMainPaneRef("approvalArea") : null);
+  target?._approvalCommandResizeObserver?.disconnect?.();
+  if (target) target._approvalCommandResizeObserver = null;
+}
 export const blockingRequestStates = new Map();
 export const approvalReplies = new Map();
 export const approvalDrafts = new Map();
 export const questionDrafts = new Map();
 export const questionReplyReceipts = new Map();
 export const questionReceiptChecks = new Map();
-export let questionVersion = 0, notifiedQuestions = null;
-export function setQuestionVersion(value) { return questionVersion = value; }
-export function setNotifiedQuestions(value) { return notifiedQuestions = value; }
 // 从会话存储恢复异步问题回复的待核对回执。
 export function restoreQuestionReceipts() {
   try {
@@ -164,7 +168,6 @@ export function observeApprovalCommands(root) {
     }
   });
   root._approvalCommandResizeObserver = observer;
-  if (root.id === "approval-area") approvalResizeObserver = observer;
   for (const preview of previews) {
     const code = preview.querySelector(".approval-command-code");
     if (code) observer.observe(code);

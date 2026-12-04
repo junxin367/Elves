@@ -14,7 +14,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | --- | --- | --- | --- |
 | 入口 | `app.js` | 注册上层动作，按固定顺序调用各模块的启动函数，最后发起连接 | 全部 |
 | 功能 | `features/` | 会话、侧栏、输入区、正文、队列、目标、外观、设置等业务功能 | `features/`、`core/`、`ui/`、根目录独立模块 |
-| 基础 | `core/` | 跨功能共享状态 `state.js`、存储实例 `stores.js`、工具 `util.js`、上层动作入口 `actions.js`、请求优先级调度与去重 `request-scheduler.js`、同文档多实例面板注册表 `pane-registry.js` | `core/`、`ui/`、根目录独立模块 |
+| 基础 | `core/` | 跨功能共享连接/授权状态 `state.js`、存储实例 `stores.js`、工具 `util.js`、上层动作入口 `actions.js`、请求优先级调度与去重 `request-scheduler.js`、同文档多实例面板注册表与主会话单源只读视图 `pane-registry.js`、全局浮层与 Esc 仲裁 `overlay-coordinator.js` | `core/`、`ui/`、根目录独立模块 |
 | 通用组件 | `ui/` | 不含会话业务的界面组件 | `ui/`、根目录独立模块 |
 | 独立模块 | 根目录其余文件 | `channels.js`（双通道选路、Read-Over-WS 与 6 字节二进制 gzip 解码）、`events-client.js` / `events-worker.js`（`SharedWorker elves-events-v4` 事件与只读 RPC 多路复用）、`format.js`、`platform.js`、`pwa.js`、`markdown.js`、`session-menu.js`、`session-files.js`、`session-tools.js` 等既有模块 | 只能依赖根目录独立模块和 `ui/` |
 
@@ -49,8 +49,8 @@ flowchart TB
 | --- | --- |
 | `session/` | 实例 `instances.js` 与实例目录加载 `instance-catalog.js`、会话能力 `capabilities.js` 与动作能力 `action-capabilities.js`、连接状态 `connection.js`、连接共享状态与线路延迟 `connection-state.js`、连接生命周期 `lifecycle.js`、页面挂起与恢复 `page-lifecycle.js`、登录 `login.js`、关联/侧边会话 `related.js` 及其状态 `related-state.js`、工作区侧边面板 `side-panel.js`、会话展示缓存 `thread-cache.js` 与显示快照 `thread-display.js` |
 | `sidebar/` | 列表渲染 `list.js` 及其状态 `list-state.js`、会话操作与偏好 `actions.js`、删除会话 `thread-deletion.js` 与删除记录 `deletion-state.js`、类型筛选与项目显示上限 `filters.js` |
-| `composer/` | 输入区 `composer.js`、主侧共享规则与浮层几何 `composer-rules.js`、可实例化多面板输入区 `session-composer.js` 及菜单/发送/辅助控制器（`session-menu-controller.js` / `session-send-controller.js` / `session-aux-controller.js`）、发送状态 `send-state.js`、草稿存储 `drafts.js` 与恢复 `draft-restore.js`、编辑器 `prompt-editor.js` 与撤销历史 `prompt-edit-history.js`、模型目录加载 `models.js`、选项状态 `options-state.js`、当前模型 `model-choice.js`、模型目录查询 `model-catalog.js`、新建会话 `new-chat.js` 及其选择状态 `creation-state.js` 与记忆设置 `new-chat-settings.js`、权限 `permissions.js`、斜杠命令 `skills.js`、Skill 目录 `skill-catalog.js`、已选 Skill `selected-skills.js`、输入区菜单 `composer-menus.js`、用量 `metrics.js`、Claude 额度 `claude-usage.js`、提示词优化 `prompt-optimization.js` |
-| `conversation/` | 会话选择 `selection.js` 及其状态 `selection-state.js`、统一会话生命周期与多面板同步模型 `session-model.js`、可复用会话读取与历史分页控制器 `session-reader.js`、历史读取 `history.js`、正文视图 `history-view.js` 及共享状态 `history-state.js`、同文档多实例会话面板壳 `conversation-pane.js`、活跃流缓存 `live-store.js`、流式节拍器 `stream-pacer.js`、正文暂存 `transcript.js`、实时事件 `events.js` 与同步状态 `event-sync.js`、写操作与回执 `pending.js`、待发送状态 `pending-state.js` 与本地保存 `pending-store.js`、上下文压缩 `compaction.js`、过程事件 `transcript-events.js` |
+| `composer/` | 输入区外设与主入口转发 `composer.js`、主侧共享规则与浮层几何 `composer-rules.js`、主/侧统一单内核输入区 `session-composer.js` 及菜单/发送/辅助控制器（`session-menu-controller.js` / `session-send-controller.js` / `session-aux-controller.js`）、发送状态 `send-state.js`、草稿存储 `drafts.js` 与恢复 `draft-restore.js`、编辑器 `prompt-editor.js` 与撤销历史 `prompt-edit-history.js`、模型目录加载 `models.js`、选项状态 `options-state.js`、当前模型 `model-choice.js`、模型目录查询 `model-catalog.js`、新建会话 `new-chat.js` 及其选择状态 `creation-state.js` 与记忆设置 `new-chat-settings.js`、权限 `permissions.js`、Skill 与命令目录加载 `skills.js`、Skill 目录 `skill-catalog.js`、已选 Skill `selected-skills.js`、跨面板菜单收起与视口适配 `composer-menus.js`、用量 `metrics.js`、Claude 额度 `claude-usage.js`、提示词优化 `prompt-optimization.js` |
+| `conversation/` | 会话选择 `selection.js` 及其状态 `selection-state.js`、统一会话生命周期与多面板同步模型 `session-model.js`、主/侧统一会话读取与历史分页控制器 `session-reader.js`、共享历史页合并与主面板宿主回调 `history.js`、正文视图 `history-view.js` 及共享状态 `history-state.js`、主/侧/子智能体统一同文档面板工厂 `conversation-pane.js`（`createSessionPanel`）、活跃流缓存 `live-store.js` 与统一事件摄入 `live-ingest.js`、流式节拍器 `stream-pacer.js`、正文暂存 `transcript.js`、实时事件总线 `events.js` 与同步状态 `event-sync.js`、写操作与回执 `pending.js`、待发送状态 `pending-state.js` 与本地保存 `pending-store.js`、上下文压缩 `compaction.js`、过程事件 `transcript-events.js` |
 | `messages/` | 正文条目 `items.js` 与条目展示 `item-presentation.js`、用户消息 `user-content.js`、消息编辑 `message-edit.js`、媒体 `media.js` 与 `media-state.js`、工具输出 `tool-output.js` 与工具识别 `tool-info.js`、子代理 `subagents.js`、活动分组 `activity.js` 与 `activity-state.js`、变更文件 `edited-files.js` |
 | `queue/` | 排队消息 `queue.js`、队列共享状态 `state.js`、排队编辑 `queued-edit.js` 与恢复 `queued-edit-recovery.js`、发送显示 `sent-display.js` |
 | `goal/` | 目标输入 `composer.js` 与提交确认 `composer-submission.js`、目标状态 `status.js`、共享状态 `state.js` |
@@ -80,7 +80,8 @@ flowchart TB
 
 - 每个可变状态只属于一个模块。其他模块通过 `import` 读取（ES module 实时绑定，始终是最新值），写入必须调用归属模块导出的 setter：`setXxx(value)`，返回写入的值。个别 setter 为避免与既有函数重名改为 `assignCreationBackend`、`assignGoalEditPending`。
 - 不能对导入的绑定直接赋值（ES module 导入为只读，运行时抛 `TypeError`）。
-- 多个功能共用的会话级状态放在 `core/state.js`：`session`、`sidebar`、`selectedId`、`thread`、`turns`、`connected`、`selectionVersion`、`busy`、`creating`、`stopping`、`pageLeaving`、`nativeConnectionVersion`、`selectionToken`。
+- 多个功能共用的连接与全局会话环境状态放在 `core/state.js`：`session`、`sidebar`、`connected`、`busy`、`stopping`、`pageLeaving`、`nativeConnectionVersion`。
+- 主会话、侧边会话与只读子智能体全部统一由 `createSessionPanel`（`features/conversation/conversation-pane.js`）+ `createSessionComposer`（`features/composer/session-composer.js`）单一内核实例化；每个面板独立持有自身线程状态（`threadId`、`bindingEpoch`、`bindingToken`、`creating`、`thread`、`turns`、`lifecycle` 等）、输入区状态及实例级附件控制器（`attachments.js` 的 `createComposerAttachmentsController`），差别仅在绑定方式（主面板可动态重绑，侧边/子智能体固定线程）与 `capabilities`。`core/state.js` 不再保存主会话镜像全局变量；外部模块只读访问主会话线程或输入区状态时，统一通过 `core/pane-registry.js` 的 `readMainSessionState()` / `readMainComposerState()`，主面板绑定变更直接调用 `getMainConversationPane()` 的实例方法（`rebind` / `bumpBinding` / `setThread` / `setTurns` / `clearBinding`）。
 - 只在一个领域内共享的状态放在该领域的状态模块（见上一节），由视图与流程模块导入；页面骨架创建的会话菜单、会话工具等共享引用由 `shell()` 写入 `features/shell-state.js`，其他模块只读取。
 
 ## 统一导航与独立代理管理器
@@ -133,7 +134,7 @@ flowchart TB
 
 `ui/popup.js` 管理弹层生命周期、宿主、键盘与焦点、主列表及子列表，保留 `selectOptions`、`menuOptions` 和专用定位回调。标题、帮助同时存在且设置 `popupHelpAfterTitle` 时，共用单行 `.popup-header`；其他帮助与说明位置按原配置排列。搜索框显隐与弹层宽度分开处理：未指定 `popupWidth` 时，声明 `auto` / `on` 的菜单沿用搜索菜单宽度，避免自动显隐导致宽度跳动；开启 `popupAutoWidth` 时按 `popupWidth` 为下限随内容扩展，并支持可选 `popupMaxWidth` 上限（设置与任务中的模型菜单通过 `configureModelMenuWidth` 统一为 `250px～350px`，与输入区模型菜单共用同一常量）。`ui/select.js` 负责选项、值和有效用户变更的单次 `change`；`ui/position.js` 提供通用水平定位。列表重绘按稳定标识恢复有效焦点，并保留选项区阅读位置。
 
-模型菜单继续由 `features/composer/composer-menus.js` 管理搜索条件、模型和思考深度的选择、两组滚动及选择后返回编辑器；Slash 由 `features/composer/skills.js` 管理过滤、键盘活动项、原生命令和 Skill 插入。Slash 的 Skill 描述限制单行省略，底部命令分组不收缩、不出独立滚动条并完整露出，高度收缩与滚动由上方 Skill 列表承担（极端低视口由外层菜单兜底滚动）；各实例在已有文字或文件内容后触发 `/` 均显示匹配 Skill 并在光标处原位插入。
+各会话面板的模型菜单与 Slash 菜单统一由 `features/composer/session-menu-controller.js` 承载（复用 `features/composer/composer-rules.js`、`features/composer/skills.js`、`features/composer/skill-catalog.js` 及 `ui/menu-parts.js`），`features/composer/composer-menus.js` 通过 `core/actions.js` 协调跨面板菜单收起与视口适配，并经 `core/overlay-coordinator.js` 统一仲裁 Esc 与外部点击收起。Slash 的 Skill 描述限制单行省略，底部命令分组不收缩、不出独立滚动条并完整露出，高度收缩与滚动由上方 Skill 列表承担（极端低视口由外层菜单兜底滚动）；各实例在已有文字或文件内容后触发 `/` 均显示匹配 Skill 并在光标处原位插入。
 
 业务模块提供真实数据、可用状态及回调，并校验会话、实例、授权和异步请求归属。公共内容组件不导入业务模块，不提交会话请求，也不替代原有失效检查。维护时运行下方[检查清单](#检查清单)，并在实际页面核对主规范中的字号、状态、焦点、滚动及定位要求；浏览器视口模拟不等同于 Windows 或 Android 实机验收。
 
@@ -169,7 +170,7 @@ Service Worker 安装时下载清单中全部非延后资源；`ui/`、`core/`�
 
 - `scripts/harness-source.mjs` 的 `loadHarnessAppSource()` 读取入口与全部模块，提供：
   - `section(start, end)`：在单个模块内截取源码，`start` 必须且只能出现在一个模块中，`end` 须在同一模块的 `start` 之后，省略 `end` 表示截取到模块末尾；结果去掉 `import`/`export`，可直接放进 `vm` 运行。跨模块的片段要分段截取后拼接。上层动作在 `core/actions.js` 有同名转发函数，标记同时命中实现模块时以实现模块为准；声明迁移到其他模块后，对应截取须改到新模块。
-  - `wireVm(vm)`：运行片段前补齐入口负责的装配，即跨模块 setter（写入同名全局）和 `closeAppMenus`。
+  - `wireVm(vm)`：运行片段前补齐入口负责的装配，即跨模块 setter、主面板单源只读视图（`readMainSessionState` / `readMainComposerState`）和 `closeAppMenus`。
   - `moduleText(path)`、`corpus`：单个模块或全部模块的脚本文本，用于源码断言。
 - `scripts/harness-ui-state.test.mjs` 的 `sourceSection()` 即上述 `section()`；Select 组件测试直接导入 `ui/select.js` 的 `createSelectComponent`。
 - 远程回归的源码指纹覆盖整个 `assets/harness/`；工作区已删除但尚未提交删除的跟踪文件不计入指纹。
@@ -181,7 +182,8 @@ Service Worker 安装时下载清单中全部非延后资源；`ui/`、`core/`�
 ```powershell
 node scripts/check-harness-assets.mjs        # 语法、import 目标与具名导出、分层、无循环依赖、modulepreload、各端规则
 node --test scripts/harness-ui-state.test.mjs
-node --test scripts/workspace-tabs.test.mjs scripts/windows-remote-cache.test.mjs scripts/windows-remote-titlebar.test.mjs
+node --test scripts/session-model.test.mjs scripts/conversation-pane.test.mjs scripts/conversation-pane-dom.test.mjs scripts/conversation-pane-parity.test.mjs scripts/hidden-process.test.mjs
+node --test scripts/workspace-tabs.test.mjs scripts/windows-remote-cache.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/harness-undeclared-names.test.mjs
 node --test scripts/harness-e2e-evidence.test.mjs scripts/harness-e2e-environment.test.mjs scripts/harness-e2e-receipt-driver.test.mjs
 ```
 

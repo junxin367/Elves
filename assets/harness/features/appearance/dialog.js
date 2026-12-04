@@ -18,7 +18,8 @@ import { activePopup, closePopup, fitPopup, setActivePopup } from "../../ui/popu
 import { selectControl, setSelectOptions, setSelectValue } from "../../ui/select.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { closeComposerMenus, loadSidebar, renderSidebar, saveSharedSettings, updateComposer } from "../../core/actions.js";
-import { connected, creating, selectedId, session } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { connected, session } from "../../core/state.js";
 import { api } from "../api.js";
 import {
   applyAppearance, mountAutomaticThemeLightSetting, setAppearanceThemeMode, syncRemoteBackground
@@ -906,7 +907,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     value => {
       appearance.liveThreadCacheLimit = value;
       applyAppearance(true);
-      pruneLiveThreadStores(privateInputScope(session), selectedId);
+      pruneLiveThreadStores(privateInputScope(session), readMainSessionState().selectedId);
       sync();
     }, "个",
     appearanceInputFeedback(liveThreadLimitInput, liveThreadLimitCopy,

@@ -1,15 +1,13 @@
 // 用户消息内容：原生用户请求的展示文本、复制文本、消息内 Skill 与可见消息已读标记。
 
 import { loadPaneSkillChoices, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
-import { connected, selectedId, session, thread } from "../../core/state.js";
+import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
+import { connected, session } from "../../core/state.js";
 import { skillVisibleName } from "../composer/prompt-editor.js";
 import {
   globalSkillChoices, messageSkillLoadScope, setMessageSkillLoadScope, skillCatalogUsable,
   skillCatalogs, skillChoices, skillScope, skillScopeKey
 } from "../composer/skill-catalog.js";
-import {
-  followMessages, historyError, historyInitialized, messageVersion, transcriptChecking
-} from "../conversation/history-state.js";
 import { isAntigravity, isClaude, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 import { syncSideThreadUnread } from "../session/related-state.js";
 import { sessionMenu } from "../shell-state.js";
@@ -120,7 +118,7 @@ export function userMessageHasSkills(item) {
     || /\$[\p{L}_][\p{L}\p{N}_.:/-]*|(?:[/\\]|%2f|%5c)SKILL\.md\b/iu.test(display.text));
 }
 const paneSkillLoadScopes = new Set();
-export function userMessageSkillOptions(item, threadId = selectedId) {
+export function userMessageSkillOptions(item, threadId = readMainSessionState().selectedId) {
   if (!userMessageHasSkills(item)) return {};
   const scope = `thread:${threadId}`;
   let catalog = [];
@@ -179,7 +177,7 @@ export function userMessageSkillOptions(item, threadId = selectedId) {
 }
 export function loadMessageSkillChoices(items, options = null) {
   const customThreadId = options?.threadId || null;
-  const targetId = customThreadId || selectedId;
+  const targetId = customThreadId || readMainSessionState().selectedId;
   // 历史中的 $标记属于 Codex；Claude 与 Antigravity 原生 /Skill 文本不能借此读取或污染 Codex 的全局目录。
   const backend = options?.backend || null;
   const nonCodex = backend ? ["claude", "antigravity"].includes(backend) : (isClaude() || isAntigravity());
@@ -200,52 +198,23 @@ export function loadMessageSkillChoices(items, options = null) {
   if (skillScope === scope || messageSkillLoadScope === scope) return;
   setMessageSkillLoadScope(scope);
   // 目录只用于历史显示名与旧消息的精确匹配；失败不阻塞记录，也不循环重试。
-  void loadSkillChoices(scope, { threadId: selectedId }).catch(() => {});
+  void loadSkillChoices(scope, { threadId: readMainSessionState().selectedId }).catch(() => {});
 }
-export async function markVisibleThreadRead(id = selectedId, { opened = false, pane = null } = {}) {
+export async function markVisibleThreadRead(id = readMainSessionState().selectedId, { opened = false, pane = null } = {}) {
   // 用户要求显式进入会话后立即提交已读；opened 只由正文初始化完成的导航路径传入，
   // 绕过 followMessages，避免恢复旧阅读位置时点击会话仍残留蓝点。
   const explicitOpen = opened === true;
-  if (pane) {
-    if (pane.disposed || !pane.visible || document.hidden || !connected) return;
-    const paneThread = pane.state?.thread;
-    if (!id || id !== pane.threadId || paneThread?.id !== id || threadActionReadOnly("markRead", id)
-        || !explicitOpen && (!pane.state.historyInitialized || pane.state.historyError || pane.state.transcriptChecking)
-        || threadDeletionLocked(id) || threadDeleted(id)
-        || !explicitOpen && !pane.state.followMessages) return;
-    if (readMarkRequests.has(id)) return readMarkRequests.get(id);
-    const deviceId = session?.device?.id, readVersion = pane.state.messageVersion;
-    sidebarReadRefreshSuppressions.add(id);
-    setTimeout(() => sidebarReadRefreshSuppressions.delete(id), 5_000);
-    const request = (async () => {
-      try {
-        await mutate("markRead", { threadId: id });
-      } catch (error) {
-        sidebarReadRefreshSuppressions.delete(id);
-        throw error;
-      }
-      if (session?.device?.id !== deviceId) return;
-      const hadThreadUnread = pane.state?.thread?.id === id && pane.state.thread.hasUnreadTurn === true;
-      if (!pane.disposed && pane.threadId === id && pane.state?.thread?.id === id && readVersion === pane.state.messageVersion)
-        pane.state.thread.hasUnreadTurn = false;
-      sessionMenu?.markSideThreadRead(id);
-      const sidebarUnreadChanged = markSidebarThreadReadLocally(id);
-      syncSideThreadUnread();
-      if (sidebarUnreadChanged !== false || hadThreadUnread) renderSidebar();
-      pane.callbacks?.onThreadRead?.(id);
-      pane.syncTabState?.(true);
-    })();
-    readMarkRequests.set(id, request);
-    try { await request; }
-    finally { if (readMarkRequests.get(id) === request) readMarkRequests.delete(id); }
-    return;
-  }
-  if (!id || id !== selectedId || thread?.id !== id || threadActionReadOnly("markRead", id) || !connected
-      || !explicitOpen && (!historyInitialized || historyError || transcriptChecking)
+  const targetPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+  const st = targetPane?.state || readMainSessionState();
+  const activeThreadId = targetPane ? targetPane.threadId : st.selectedId;
+  const activeThread = st.thread;
+  if (pane && (pane.disposed || !pane.visible)) return;
+  if (!id || id !== activeThreadId || activeThread?.id !== id || threadActionReadOnly("markRead", id) || !connected
+      || !explicitOpen && (!st.historyInitialized || st.historyError || st.transcriptChecking)
       || threadDeletionLocked(id) || threadDeleted(id) || document.hidden
-      || !explicitOpen && !followMessages) return;
+      || !explicitOpen && !st.followMessages) return;
   if (readMarkRequests.has(id)) return readMarkRequests.get(id);
-  const deviceId = session.device.id, readVersion = messageVersion;
+  const deviceId = session?.device?.id, readVersion = st.messageVersion;
   sidebarReadRefreshSuppressions.add(id);
   setTimeout(() => sidebarReadRefreshSuppressions.delete(id), 5_000);
   const request = (async () => {
@@ -255,16 +224,16 @@ export async function markVisibleThreadRead(id = selectedId, { opened = false, p
       sidebarReadRefreshSuppressions.delete(id);
       throw error;
     }
-    if (session?.device.id !== deviceId) return;
-    const hadThreadUnread = thread?.id === id && thread.hasUnreadTurn === true;
-    if (selectedId === id && thread?.id === id && readVersion === messageVersion)
-      thread.hasUnreadTurn = false;
+    if (session?.device?.id !== deviceId) return;
+    const hadThreadUnread = targetPane?.markThreadReadLocally
+      ? targetPane.markThreadReadLocally({ threadId: id, expectedMessageVersion: readVersion })
+      : false;
     sessionMenu?.markSideThreadRead(id);
     const sidebarUnreadChanged = markSidebarThreadReadLocally(id);
     syncSideThreadUnread();
     // 已读会话再次点击进入也会上报 markRead；仅当本地侧栏/当前会话实际消除未读时重绘侧栏。
-    if (sidebarUnreadChanged !== false || hadThreadUnread)
-      renderSidebar();
+    if (sidebarUnreadChanged !== false || hadThreadUnread) renderSidebar();
+    if (pane) pane.callbacks?.onThreadRead?.(id);
   })();
   readMarkRequests.set(id, request);
   try { await request; }

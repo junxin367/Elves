@@ -1,21 +1,24 @@
-// 输入区选项状态：模型目录与模型菜单搜索词、所选模型与思考深度、Fast 状态，以及按实例缓存的权限目录与选择。
+// 输入区选项状态：模型目录、所选模型与思考深度、Fast 状态，以及按实例缓存的权限目录与选择。
 
 import { permissionModeKnown } from "../../permissions.js";
-import { session, thread } from "../../core/state.js";
+import { getConversationPanesForThread, getMainPaneComposer } from "../../core/pane-registry.js";
+import { session } from "../../core/state.js";
 import { antigravityThreadId, claudeThreadId, privateInputScope } from "../session/capabilities.js";
 
 // 会话权限按授权及真实会话保存；新建页的选择按实例/项目草稿隔离，不写入全局设置。
 export const draftPermissionChoices = new Map(), permissionSelections = new Map(), permissionWrites = new Map();
 export const instancePermissionCatalogs = new Map(), instancePermissionReads = new Map();
-export function rememberPermissionSelection(id, mode, revision = 0) {
+export function rememberPermissionSelection(id, mode, revision = 0, pane = null) {
   const backend = claudeThreadId(id) ? "claude" : antigravityThreadId(id) ? "antigravity" : "codex";
   if (!id || !permissionModeKnown(backend, mode)) return;
   const scope = privateInputScope(session), previous = permissionSelections.get(id);
-  if (previous?.scope === scope && previous.revision > revision) return;
+  if (previous?.scope === scope && (previous.revision > revision || (previous.revision === revision && previous.mode === mode))) return;
   permissionSelections.set(id, { scope, mode, revision });
-  if (thread?.id === id) {
-    thread.permissionMode = mode;
-    thread.permissionRevision = revision;
+  const targetPanes = pane
+    ? [pane]
+    : (typeof getConversationPanesForThread === "function" ? getConversationPanesForThread(id, { includeMain: true }) : []);
+  for (let i = 0; i < targetPanes.length; i++) {
+    targetPanes[i].applyPermissionMode?.(mode, revision, { threadId: id, broadcast: targetPanes.length === 1 });
   }
 }
 export function rememberInstancePermissionCatalog(id, value) {
@@ -25,21 +28,27 @@ export function rememberInstancePermissionCatalog(id, value) {
     loadedAt: Date.now() });
 }
 
-export let modelQuery = "";
-export function setModelQuery(value) { return modelQuery = value; }
-
 export let modelsRetryAt = 0;
 export function setModelsRetryAt(value) { return modelsRetryAt = value; }
-export let selectedModel = "", selectedEffort = "";
-export function setSelectedModel(value) { return selectedModel = value; }
-export function setSelectedEffort(value) { return selectedEffort = value; }
-export let modelChoiceVersion = 0;
-export function setModelChoiceVersion(value) { return modelChoiceVersion = value; }
-export let selectedDraftFast = false, remoteFastState = null, remoteFastWriting = null, fastModeVersion = 0;
+export function setSelectedModel(value) {
+  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  if (st) st.selectedModel = value;
+  return value;
+}
+export function setSelectedEffort(value) {
+  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  if (st) st.selectedEffort = value;
+  return value;
+}
+export function setModelChoiceVersion(value) {
+  const st = typeof getMainPaneComposer === "function" ? getMainPaneComposer()?.state : null;
+  if (st) st.modelChoiceVersion = value;
+  return value;
+}
+export let selectedDraftFast = false, remoteFastState = null, remoteFastWriting = null;
 export function setSelectedDraftFast(value) { return selectedDraftFast = value; }
 export function setRemoteFastState(value) { return remoteFastState = value; }
 export function setRemoteFastWriting(value) { return remoteFastWriting = value; }
-export function setFastModeVersion(value) { return fastModeVersion = value; }
 // 用户要求 Fast 复用模型目录和会话详情；这里只协调尚未完成的保存，不另建模型能力或会话开关缓存。
 export const remoteFastWrites = new Map();
 export let models = [], modelsPromise = null, modelsLoadedAt = 0;

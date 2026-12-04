@@ -1,17 +1,17 @@
 // 会话正文事件：Claude 事件与压缩完成等正文事件的合并与刷新，以及历史条目与远程图片投影的合并。
 
-import { turns } from "../../core/state.js";
-import { completedItem, itemVersions } from "./history-state.js";
+import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
+import { completedItem } from "./history-state.js";
 import { messageImageMediaReads } from "../messages/media-state.js";
 
-export const transcriptEvents = new Map();
 // 后台任务的原生续跑由所属适配器确认；旧 Claude 原始通知不是续跑凭证，两者只随所属轮次恢复。
 export const transcriptEventTypes = new Set(["modelChanged", "modelRerouted", "contextCompaction",
   "backgroundTaskContinuation", "claudeTaskNotification", "claudeLocalCommand", "claudeNotice"]);
 export function replaceTranscriptEvents(entries, readVersion = null, {
-  targetMap = transcriptEvents,
-  versionsMap = itemVersions
+  targetMap = readMainSessionState().transcriptEvents,
+  versionsMap = readMainSessionState().itemVersions
 } = {}) {
+  if (!targetMap || Object.isFrozen(targetMap)) return;
   // 用户要求切回/刷新不丢压缩记录；读取开始后收到的事件比这次快照新，不能被空列表清掉。
   const live = Number.isFinite(readVersion) ? [...targetMap.entries()]
     .filter(([key]) => (versionsMap?.get(key) || 0) > readVersion).map(([, entry]) => entry) : [];
@@ -47,7 +47,8 @@ export function mergeTranscriptEventEntry(targetMap, entry) {
   });
   return true;
 }
-export function mergeTranscriptEvents(entries, targetMap = transcriptEvents) {
+export function mergeTranscriptEvents(entries, targetMap = readMainSessionState().transcriptEvents) {
+  if (!targetMap || Object.isFrozen(targetMap)) return;
   for (const entry of entries || []) mergeTranscriptEventEntry(targetMap, entry);
 }
 export function compactionAfterTurn(item, items, index) {
@@ -64,7 +65,7 @@ export function compactionAfterTurn(item, items, index) {
     && !items.some((candidate, candidateIndex) => candidateIndex > index
       && candidate.type === "userMessage" && !candidate.remoteCompactionInput && !candidate.remoteHistoryContext);
 }
-export function enrichTurnTranscriptEvents(turn, eventsMap = transcriptEvents) {
+export function enrichTurnTranscriptEvents(turn, eventsMap = readMainSessionState().transcriptEvents) {
   const items = [...(turn.items || [])];
   const turnStatus = typeof turn.status === "string" ? turn.status : turn.status?.type;
   // 切回时可能只读到压缩开始记录；终态轮次不能继续显示压缩中，已有条目完成证据仍优先。
@@ -177,8 +178,20 @@ export function enrichTurnTranscriptEvents(turn, eventsMap = transcriptEvents) {
   }
   return { ...turn, items: settledItems(items) };
 }
-export function refreshTranscriptEvents() {
-  for (const [id, turn] of turns) turns.set(id, enrichTurnTranscriptEvents(turn));
+export function refreshTranscriptEvents(pane = null) {
+  const targetPane = pane || (typeof getMainConversationPane === "function" ? getMainConversationPane() : null);
+  const turns = targetPane?.state?.turns || readMainSessionState().turns;
+  const transcriptEvents = targetPane?.state?.transcriptEvents || readMainSessionState().transcriptEvents;
+  if (!turns || Object.isFrozen(turns)) return;
+  let changed = false;
+  for (const [id, turn] of turns) {
+    const nextTurn = enrichTurnTranscriptEvents(turn, transcriptEvents);
+    if (nextTurn !== turn) {
+      turns.set(id, nextTurn);
+      changed = true;
+    }
+  }
+  if (changed) targetPane?.syncLiveStore?.({ broadcast: false });
 }
 
 export function mergeRemoteImageProjection(previous, snapshot, item, mediaReadVersion = 0) {

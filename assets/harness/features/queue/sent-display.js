@@ -1,8 +1,7 @@
 // 已发送消息的展示接替：发送回执确认后在正文中展示，并按原生消息身份去重接替。
 
-import { renderMessages, renderQueueArea } from "../../core/actions.js";
-import { dispatchToSubscribedPanes, getMainConversationPane } from "../../core/pane-registry.js";
-import { selectedId, session, turns } from "../../core/state.js";
+import { dispatchToSubscribedPanes, readMainSessionState } from "../../core/pane-registry.js";
+import { session } from "../../core/state.js";
 import { stagedImageUrl } from "../../local-inputs.js";
 import { queueMessageIdentity, queueMessageText } from "./state.js";
 import { privateInputScope } from "../session/capabilities.js";
@@ -15,7 +14,7 @@ export function rememberSendDisplay(payload, paneTurns = null) {
   const key = JSON.stringify([payload.threadId, payload.clientUserMessageId]);
   const existing = sentMessageDisplays.get(key);
   if (existing?.scope === privateInputScope(session)) return existing;
-  const activeTurns = paneTurns || (payload.threadId === selectedId ? turns : null);
+  const activeTurns = paneTurns || (payload.threadId === readMainSessionState().selectedId ? readMainSessionState().turns : null);
   const record = {
     payload, threadId: payload.threadId, clientId: payload.clientUserMessageId,
     scope: privateInputScope(session), confirmed: false,
@@ -25,7 +24,7 @@ export function rememberSendDisplay(payload, paneTurns = null) {
   sentMessageDisplays.set(key, record);
   // 与会话展示缓存一样保留最近 32 个会话；同一会话已显示的成功消息不按条数淘汰。
   const ids = [...new Set([...sentMessageDisplays.values()].map(value => value.threadId))];
-  for (const id of ids.filter(id => id !== selectedId && id !== payload.threadId)
+  for (const id of ids.filter(id => id !== readMainSessionState().selectedId && id !== payload.threadId)
     .slice(0, Math.max(0, ids.length - 32))) clearSentMessageDisplays(id);
   return record;
 }
@@ -51,7 +50,7 @@ function sentMessageIdentities(item) {
     item?.submissionOptions?.clientUserMessageId, item?.restoreMessage?.clientUserMessageId,
     item?.restoreMessage?.id, item?.id].filter(value => typeof value === "string" && value);
 }
-export function sentMessageDisplayFor(item, id = selectedId) {
+export function sentMessageDisplayFor(item, id = readMainSessionState().selectedId) {
   const identities = sentMessageIdentities(item);
   return [...sentMessageDisplays.values()].find(record => record.threadId === id
     && record.scope === privateInputScope(session)
@@ -70,11 +69,11 @@ export function confirmSendDisplay(payload, result, { steering = false, paneTurn
   if (!record) return false;
   const changed = !record.confirmed;
   record.confirmed = true;
+  const activeTurns = paneTurns || (payload.threadId === readMainSessionState().selectedId ? readMainSessionState().turns : null);
   if (changed) {
     let order = 0;
     for (const value of sentMessageDisplays.values()) order = Math.max(order, value.confirmationOrder || 0);
     record.confirmationOrder = order + 1;
-    const activeTurns = paneTurns || (payload.threadId === selectedId ? turns : null);
     if (appendTail) {
       // 编辑分页首轮且服务端暂未返回新 turnId 时，turns 暂时为空但前序仍有未加载历史；
       // 固定记录尾部索引，确保随后 reloadThread 补回更早轮次时新编辑气泡始终位于末尾而非倒插顶部。
@@ -84,6 +83,10 @@ export function confirmSendDisplay(payload, result, { steering = false, paneTurn
       record.previousTurnId = [...activeTurns.keys()].at(-1) || null;
       record.index = activeTurns.size;
     }
+  } else if (!appendTail && record.previousTurnId == null && activeTurns) {
+    // 跨面板慢回执/404 恢复时若首次确认未携带目标面板 paneTurns，后续带 paneTurns 补齐位置锚点。
+    record.previousTurnId = [...activeTurns.keys()].at(-1) || null;
+    record.index = activeTurns.size;
   }
   record.turnId ||= result?.turnId || result?.result?.turnId || null;
   record.messageId ||= result?.messageId || null;
@@ -119,7 +122,7 @@ export function confirmSendDisplay(payload, result, { steering = false, paneTurn
   }
   return changed;
 }
-export function confirmedSendDisplayFor(message, id = selectedId) {
+export function confirmedSendDisplayFor(message, id = readMainSessionState().selectedId) {
   const record = sentMessageDisplayFor(message, id);
   return record?.confirmed ? record : null;
 }
@@ -139,7 +142,7 @@ export function reconcileSentMessageDisplays(id, messages) {
   }
   return changed;
 }
-export function reconcileConfirmedInputOrder(turn, orderedItems, threadId = selectedId) {
+export function reconcileConfirmedInputOrder(turn, orderedItems, threadId = readMainSessionState().selectedId) {
   if (!turn || !Array.isArray(turn.items) || !Array.isArray(orderedItems)) return false;
   let changed = false;
   // 从后向前归位，确保连续多条引导使用的后续锚点已经处于原生位置。
@@ -166,7 +169,7 @@ export function reconcileConfirmedInputOrder(turn, orderedItems, threadId = sele
   return changed;
 }
 
-export function withSentMessageDisplays(source = [...turns.values()], targetThreadId = selectedId) {
+export function withSentMessageDisplays(source = [...readMainSessionState().turns.values()], targetThreadId = readMainSessionState().selectedId) {
   if (!targetThreadId || !session) return source;
   const nativeIds = new Set(source.flatMap(turn => (turn.items || [])
     .filter(item => item.type === "userMessage" && !item.remotePendingInput)
@@ -261,25 +264,13 @@ export function finishSendDisplay(record, failed = false) {
   if (sentMessageDisplays.get(key) !== record) return;
   if (failed && !record.confirmed) sentMessageDisplays.delete(key);
   if (record.scope === privateInputScope(session)) {
-    const packet = {
-      kind: "sentDisplayFinished",
-      mainHandler: () => {
-        renderQueueArea();
-        renderMessages();
-      }
-    };
+    const packet = { kind: "sentDisplayFinished" };
     if (typeof dispatchToSubscribedPanes === "function") {
-      const dispatched = dispatchToSubscribedPanes(
+      dispatchToSubscribedPanes(
         record.threadId,
         pane => pane.handleBusEvent?.(packet),
         { includeMain: true, eventName: "sentDisplay.finished" }
       );
-      if (!dispatched.mainDelivered && record.threadId === selectedId) {
-        const activeMain = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-        if (!activeMain) packet.mainHandler();
-      }
-    } else if (record.threadId === selectedId) {
-      packet.mainHandler();
     }
   }
 }

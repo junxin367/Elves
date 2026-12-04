@@ -1,6 +1,8 @@
 // 回执的界面归属：已有会话用原线程，新建首条还没有线程时用原项目和实例。授权变化不能借用旧记录。
-import { creating, selectedId, session, setBusy, setStopping } from "../../core/state.js";
-import { getConversationPanesForThread, notifySidePanesReceiptChanged } from "../../core/pane-registry.js";
+import { session, setBusy, setStopping } from "../../core/state.js";
+import {
+  getConversationPanesForThread, notifySidePanesReceiptChanged, readMainSessionState
+} from "../../core/pane-registry.js";
 import { notice, syncNoticeOwner } from "../../ui/notice.js";
 import { creationBackend, creationInstanceId, creationProject } from "../composer/creation-state.js";
 import { setSending } from "../composer/send-state.js";
@@ -50,7 +52,7 @@ export function receiptInView(record) {
       || (record.operationScope || record.recoveryScope) && (record.operationScope || record.recoveryScope) !== privateInputScope(session)) return false;
   const owner = receiptOwnerKey(record.payload);
   if (!owner) return false; // 不猜损坏记录属于当前会话；可恢复的原件按请求 ID 从 IndexedDB 补回。
-  return owner === receiptOwnerKey(selectedId ? { threadId: selectedId } : creating
+  return owner === receiptOwnerKey(readMainSessionState().selectedId ? { threadId: readMainSessionState().selectedId } : readMainSessionState().creating
     ? { backend: creationBackend, instanceId: creationInstanceId, projectId: creationProject } : null);
 }
 const activities = new Set(), deferredErrors = new Map();
@@ -94,13 +96,13 @@ export function receiptActivityForThread(threadId) {
     sending: matched.find(a => a.submission)?.submission || null
   };
 }
-export function syncReceiptActivity() {
+export function syncReceiptActivity({ notifySide = true } = {}) {
   const current = [...activities].filter(receiptInView);
   setBusy(current.some(a => a.kind !== "stop"));
   setStopping(current.some(a => a.kind === "stop"));
   setSending(current.find(a => a.submission)?.submission || null);
   syncReceiptNotices();
-  if (typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
+  if (notifySide && typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
 }
 export function syncReceiptNotices() {
   syncNoticeOwner();

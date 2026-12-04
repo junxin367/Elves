@@ -1,43 +1,34 @@
-// 当前模型选择：推导当前模型与思考深度，读写会话的 Fast 偏好；目录查询在 model-catalog.js。
+// 当前模型选择：推导当前模型与思考深度，提供会话 Fast 键与上下文；按钮渲染与切换已统一由 session-send-controller.js 承担，目录查询在 model-catalog.js。
 
-import { $ } from "../../ui/dom.js";
-import { composerTooltips } from "../../ui/tooltip.js";
-import {
-  busy, connected, creating, nativeConnectionVersion, selectedId, selectionVersion, session,
-  stopping
-} from "../../core/state.js";
-import { evaluateFastModePolicy, isFastModelSupported } from "./composer-rules.js";
+import { readMainComposerState, readMainSessionState } from "../../core/pane-registry.js";
+import { nativeConnectionVersion, session } from "../../core/state.js";
 import { draftKey } from "./drafts.js";
-import { claudePendingSetting, modelContextKey, modelForId, modelIdentityMatches } from "./model-catalog.js";
+import { claudePendingSetting, modelForId, modelIdentityMatches } from "./model-catalog.js";
 import { codexCreationDefaults, rememberedNewChatModel, rememberedNewChatSettings } from "./new-chat-settings.js";
-import {
-  defaultModelEffort, modelDefaults, modelLoadError, models, modelsLoadedAt, modelsScope,
-  remoteFastWrites, remoteFastWriting, selectedDraftFast, selectedEffort, selectedModel,
-  setRemoteFastState, setRemoteFastWriting
-} from "./options-state.js";
-import { catalogUsable } from "./skill-catalog.js";
-import { pending } from "../conversation/pending-state.js";
-import { isAntigravity, isClaude, privateInputScope, threadReadOnly } from "../session/capabilities.js";
-import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
+import { defaultModelEffort, modelDefaults } from "./options-state.js";
+import { isAntigravity, isClaude, privateInputScope } from "../session/capabilities.js";
+import { activeInstanceId } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
-import { threadDeletionLocked } from "../sidebar/deletion-state.js";
 
 export function currentModelId() {
-  return selectedModel || (selectedId ? claudePendingSetting("model")?.requested || currentThreadDisplay()?.model
-    : creating && rememberedNewChatModel()?.model || codexCreationDefaults()?.model || modelDefaults.model) || "";
+  const chosenModel = readMainComposerState().selectedModel;
+  return chosenModel || (readMainSessionState().selectedId ? claudePendingSetting("model")?.requested || currentThreadDisplay()?.model
+    : readMainSessionState().creating && rememberedNewChatModel()?.model || codexCreationDefaults()?.model || modelDefaults.model) || "";
 }
 export function currentModel() { return modelForId(currentModelId()); }
 export function currentEffort() {
-  if (selectedEffort) return selectedEffort;
+  const chosenEffort = readMainComposerState().selectedEffort;
+  if (chosenEffort) return chosenEffort;
+  const chosenModel = readMainComposerState().selectedModel;
   const model = currentModelId();
   const display = currentThreadDisplay();
-  if (selectedId) {
+  if (readMainSessionState().selectedId) {
     const pending = claudePendingSetting("effort");
-    if (pending && (!selectedModel || modelIdentityMatches(selectedModel, display?.model)))
+    if (pending && (!chosenModel || modelIdentityMatches(chosenModel, display?.model)))
       return pending.requested || "";
     return modelIdentityMatches(model, display?.model) ? display.reasoningEffort || "" : "";
   }
-  if (creating) {
+  if (readMainSessionState().creating) {
     const remembered = rememberedNewChatSettings(), catalog = currentModel();
     // 用户要求深度和模型成对记忆；旧模型失效、能力变化或切换模型后不能套用另一模型的等级。
     if (modelIdentityMatches(model, remembered.model) && (catalog?.supportedReasoningEfforts || [])
@@ -57,77 +48,13 @@ export function currentEffort() {
     }
   }
   return modelIdentityMatches(model, modelDefaults.model) ? modelDefaults.reasoningEffort
-    : creating && !selectedModel ? defaultModelEffort(currentModel()) : "";
+    : readMainSessionState().creating && !chosenModel ? defaultModelEffort(currentModel()) : "";
 }
 export function remoteFastKey() {
   // 用户要求 Codex 仅使用服务模式；Fast 必须由当前服务明确声明能力，并按会话保存。
   if (!session?.capabilities?.fastMode
       || session.capabilities.serviceFastMode !== true
-      || isClaude() || isAntigravity() || !currentModelId() || !creating && !selectedId) return "";
+      || isClaude() || isAntigravity() || !currentModelId() || !readMainSessionState().creating && !readMainSessionState().selectedId) return "";
   return JSON.stringify([privateInputScope(session), activeInstanceId(), draftKey(), currentModelId(),
-    selectionVersion, nativeConnectionVersion]);
-}
-export function remoteFastContext() {
-  const key = remoteFastKey();
-  if (!key) return null;
-  const instanceId = activeInstanceId();
-  const owner = JSON.stringify([privateInputScope(session), instanceId, nativeConnectionVersion]);
-  return { key, owner, instanceId,
-    preferenceKey: creating ? null : JSON.stringify([owner, selectedId]) };
-}
-export function updateRemoteFast() {
-  const control = $("#fast-button");
-  if (!control) return;
-  const key = remoteFastKey();
-  control.hidden = !key;
-  if (!key) return;
-  const context = remoteFastContext();
-  const model = currentModel() || models.find(model => model.id === currentModelId()
-    || model.requestModel === currentModelId());
-  const directoryReady = modelsScope === modelContextKey() && modelDefaults.fastModeOwner === context.owner
-    && catalogUsable({ loadedAt: modelsLoadedAt });
-  const availability = directoryReady ? modelDefaults.fastModeAvailability : null;
-  // 复用 composer-rules.js 单一权威判定：requestModel 保留别名实际目标，不能因显示名像 GPT 就为 Claude 等模型开放。
-  const modelSupported = isFastModelSupported(currentModelId(), {
-    fastModelAliases: modelDefaults.fastModelAliases,
-    modelsList: models,
-    lookupModel: () => model
-  });
-  // 用户要求选择不支持 Fast 的模型时隐藏按钮；沿用实际请求模型及目录能力判断，切回支持模型后恢复原偏好。
-  control.hidden = !modelSupported;
-  const preference = creating ? selectedDraftFast : currentThreadDisplay()?.fastMode;
-  const policy = evaluateFastModePolicy({
-    modelSupported,
-    directoryReady,
-    availability,
-    preference,
-    serviceFastMode: session.capabilities.serviceFastMode === true,
-    modelLoadError
-  });
-  const { preferenceKnown, supported, canDisable } = policy;
-  const state = setRemoteFastState({
-    key,
-    supported,
-    canDisable,
-    enabled: policy.enabled,
-    reason: policy.reason
-  });
-  const operation = context.preferenceKey && remoteFastWrites.get(context.preferenceKey);
-  if (operation) { operation.key = key; setRemoteFastWriting(operation); }
-  const writing = !!operation || remoteFastWriting?.key === key;
-  const enabled = state.enabled;
-  control.setAttribute("aria-pressed", String(enabled));
-  control.setAttribute("aria-busy", String(writing || !directoryReady
-    || modelSupported && (availability?.available === null || availability?.available === true && !preferenceKnown)));
-  control.setAttribute("aria-label", enabled ? "关闭本会话 Fast" : "开启本会话 Fast");
-  // 用户要求编辑消息或队列草稿时也可选择 Fast；只锁实际保存、提交待确认及不可写状态，不以编辑标记禁用。
-  control.disabled = (!state?.supported && !state?.canDisable) || !!writing || !connected || busy || stopping || !!pending
-    || threadReadOnly() || threadDeletionLocked()
-    || !sessionInstanceEnabled(activeInstanceId());
-  // 用户要求 Fast 保持现有即时切换流程，不得套用模型/思考深度等待任务结束的规则；这里只展示会话开关状态。
-  control.title = writing ? "正在保存本会话的 Fast 设置"
-    : !supported && canDisable ? `${state.reason}；点击关闭本会话 Fast`
-    : state.reason || (enabled ? "本会话 Fast 已开启，点击关闭"
-      : "本会话 Fast 已关闭，点击开启");
-  composerTooltips?.update?.(control, control.title);
+    readMainSessionState().selectionVersion, nativeConnectionVersion]);
 }

@@ -1,7 +1,8 @@
 // 会话展示缓存：会话元数据、阅读位置、工作区视图与关联菜单缓存，以及切换授权时清理读取视图；显示快照的记录与恢复在 thread-display.js。
 
 import { $ } from "../../ui/dom.js";
-import { selectedId, session, thread } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import {
   modelsPromise, setModelDefaults, setModels, setModelsLoadedAt, setModelsPromise, setModelsRetryAt
@@ -12,7 +13,7 @@ import {
   skillCatalogRequests, skillCatalogRetryAt, skillCatalogRevision, skillCatalogs, skillScopeAliases,
   stopCatalogRefresh
 } from "../composer/skill-catalog.js";
-import { followMessages, recentHistoryPage, visibleMessageAnchor } from "../conversation/history-state.js";
+import { recentHistoryPage, visibleMessageAnchor } from "../conversation/history-state.js";
 import { normalizeRelatedView, privateInputScope } from "./capabilities.js";
 import { relatedSessionView, relatedThreadViews } from "./related-state.js";
 
@@ -23,10 +24,10 @@ export function setReadGeneration(value) { return readGeneration = value; }
 let readingPositionRevision = 0;
 export function threadEphemeralState(id, value = null) {
   const flags = [value?.ephemeral, value?.relatedView?.ephemeral,
-    thread?.id === id ? thread?.ephemeral : undefined,
+    readMainSessionState().thread?.id === id ? readMainSessionState().thread?.ephemeral : undefined,
     relatedSessionView?.threadId === id ? relatedSessionView?.ephemeral : undefined,
     normalizeRelatedView(relatedThreadViews.get(id), id)?.ephemeral,
-    selectedId === id ? recentHistoryPage?.ephemeral : undefined];
+    readMainSessionState().selectedId === id ? recentHistoryPage?.ephemeral : undefined];
   return flags.includes(true) ? true : flags.includes(false) ? false : undefined;
 }
 export function discardPersistentThreadDisplay(id) {
@@ -48,7 +49,7 @@ export function persistentThreadDisplayAllowed(id, value) {
     || normalizeRelatedView(relatedSessionView, id)
     || normalizeRelatedView(relatedThreadViews.get(id), id);
   const subagent = view?.kind === "subagent" || value?.viewKind === "subagent"
-    || thread?.id === id && thread.viewKind === "subagent";
+    || readMainSessionState().thread?.id === id && readMainSessionState().thread.viewKind === "subagent";
   // 旧子代理快照没有原生生命周期标识，重新读取原生数据后再决定能否缓存。
   return view?.kind !== "side" && (!subagent || ephemeral === false);
 }
@@ -67,9 +68,9 @@ export function threadDisplayKey(id) {
   return JSON.stringify([privateInputScope(session), id]);
 }
 export function currentThreadDisplay() {
-  if (!selectedId) return null;
-  const cached = threadDisplays.get(threadDisplayKey(selectedId));
-  return thread?.id === selectedId ? { ...cached, ...thread } : cached || null;
+  if (!readMainSessionState().selectedId) return null;
+  const cached = threadDisplays.get(threadDisplayKey(readMainSessionState().selectedId));
+  return readMainSessionState().thread?.id === readMainSessionState().selectedId ? { ...cached, ...readMainSessionState().thread } : cached || null;
 }
 function ownsWorkspaceCache(scope, kind) {
   return !!scope && scope === readScope && scope === privateInputScope(session)
@@ -116,15 +117,15 @@ export async function optionalCachedRead(task, timeout = 250) {
 }
 export function readingPosition() {
   const root = $("#messages"), anchor = root && visibleMessageAnchor(root);
-  const ephemeral = threadEphemeralState(selectedId);
-  return { threadId: selectedId, scrollTop: root?.scrollTop || 0, followMessages,
+  const ephemeral = threadEphemeralState(readMainSessionState().selectedId);
+  return { threadId: readMainSessionState().selectedId, scrollTop: root?.scrollTop || 0, followMessages: readMainSessionState().followMessages,
     ...(typeof ephemeral === "boolean" ? { ephemeral } : {}),
-    ...(relatedSessionView ? { relatedView: normalizeRelatedView(relatedSessionView, selectedId) } : {}),
+    ...(relatedSessionView ? { relatedView: normalizeRelatedView(relatedSessionView, readMainSessionState().selectedId) } : {}),
     anchor: anchor?.key ? { key: anchor.key, offset: anchor.offset } : null };
 }
 export function rememberReadingPosition(position = null) {
   clearTimeout(readingPositionTimer); readingPositionTimer = null;
-  cacheDisplayData("view", "last", position && position.threadId === selectedId ? position : readingPosition());
+  cacheDisplayData("view", "last", position && position.threadId === readMainSessionState().selectedId ? position : readingPosition());
 }
 export function scheduleReadingPosition() {
   clearTimeout(readingPositionTimer);

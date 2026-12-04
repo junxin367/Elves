@@ -12,6 +12,7 @@ import { selectControl, setSelectOptions } from "../../ui/select.js";
 import { createStateBlock } from "../../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
+import { getAllRegisteredConversationPanes, readMainComposerState } from "../../core/pane-registry.js";
 import { connected, session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { loadModels, refreshSkillCatalog, updateComposer } from "../../core/actions.js";
@@ -19,7 +20,7 @@ import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, availableSessionInstances, sessionInstanceEnabled, sessionInstances } from "../session/instances.js";
 import { loadSessionInstances, setInstanceDisplay } from "../session/instance-catalog.js";
-import { invalidateModelSettings, selectedEffort, setSelectedEffort } from "../composer/options-state.js";
+import { invalidateModelSettings, setSelectedEffort } from "../composer/options-state.js";
 import { sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import {
   cachedInstanceSettings, hydratePersistedInstanceSettings, instanceSettingsIdentity,
@@ -1362,9 +1363,17 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         // 已确认的配置变更即使设置窗口已关闭也须失效缓存；其他实例的旧磁盘目录同样不能在下次启动恢复。
         const removed = readCache.remove(scope, "models", id === "codex:local" ? "global" : id).catch(() => {});
         if (id === activeInstanceId()) {
-          // 关闭 Ultra 后清理尚未提交的 Ultra 选择，避免下一次发送继续携带禁用等级；已有原生会话深度保持原值。
-          if (record.backend === "codex" && record.settings.ultraReasoningEnabled === false && selectedEffort === "ultra")
-            setSelectedEffort("");
+          // 关闭 Ultra 后清理所有已挂载面板（主会话与侧边会话）尚未提交的 Ultra 选择，避免下一次发送继续携带禁用等级；已有原生会话深度保持原值。
+          if (record.backend === "codex" && record.settings.ultraReasoningEnabled === false) {
+            if (readMainComposerState().selectedEffort === "ultra") setSelectedEffort("");
+            if (typeof getAllRegisteredConversationPanes === "function") {
+              for (const pane of getAllRegisteredConversationPanes()) {
+                if (pane?.composer?.state?.selectedEffort === "ultra" && pane.backend !== "claude") {
+                  pane.composer.state.selectedEffort = "";
+                }
+              }
+            }
+          }
           invalidateModelSettings(); updateComposer();
           void removed.then(() => {
             if (scope === privateInputScope(session) && id === activeInstanceId())

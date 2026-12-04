@@ -6,7 +6,8 @@ import { notice } from "../../ui/notice.js";
 import {
   loadSidebar, mutate, renderApprovals, renderSidebar, showWelcome, updateComposer
 } from "../../core/actions.js";
-import { busy, connected, selectedId, session, sidebar, stopping } from "../../core/state.js";
+import { cancelPaneOptimizationsForThread, readMainSessionState } from "../../core/pane-registry.js";
+import { busy, connected, session, sidebar, stopping } from "../../core/state.js";
 import { readCache, recoveryStore, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api } from "../api.js";
@@ -15,7 +16,6 @@ import {
 } from "../approval-state.js";
 import { deleteDraft, failedInputRecoveries, persistQueuedEditDraft, persistQueuedEdits,
   persistSmallInputRecoveries, recoveryScope } from "../composer/drafts.js";
-import { cancelPromptOptimization, promptOptimizations } from "../composer/prompt-optimization.js";
 import { compactionLocked, compactions, persistCompactions } from "../conversation/compaction.js";
 import { clearThreadInlineError } from "../conversation/history-state.js";
 import { removeLiveThreadStore } from "../conversation/live-store.js";
@@ -56,7 +56,7 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   if (typeof clearThreadInlineError === "function") clearThreadInlineError(id);
   sessionMenu?.removeThread(id);
   if (typeof sessionTools !== "undefined") sessionTools?.removeThreadContext?.(id);
-  if (selectedId === id) {
+  if (readMainSessionState().selectedId === id) {
     stopGoalLiveTimer(); showWelcome();
   }
   // showWelcome 会先保存当前草稿；永久删除后再清理，避免把草稿重新留在内存。
@@ -72,8 +72,7 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   goalComposerRecoveries.delete(id);
   if (persistGoalComposerRecoveries() && removedGoalRecovery?.recoveryRef && recoveryScope)
     void recoveryStore.remove(recoveryScope, "pending", removedGoalRecovery.recoveryRef).catch(() => {});
-  for (const [scope, record] of promptOptimizations)
-    if (JSON.parse(scope)[0] === id) { cancelPromptOptimization(record); promptOptimizations.delete(scope); }
+  if (typeof cancelPaneOptimizationsForThread === "function") cancelPaneOptimizationsForThread(id);
   readMarkRequests.delete(id);
   const queuedEdit = queuedEdits.get(id);
   if (queuedEdit) {
@@ -119,7 +118,7 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
 }
 export function threadDeletionConflict(id) {
   // busy/stopping 只属于当前选中的会话；删除其它空闲会话不能被另一会话的执行状态误禁用。
-  return selectedId === id && (busy || stopping) || sidebarBusy || !!receiptForPayload({ threadId: id })
+  return readMainSessionState().selectedId === id && (busy || stopping) || sidebarBusy || !!receiptForPayload({ threadId: id })
     // 用户要求取回后的普通草稿不锁住删除；取回请求尚未完成及未知回执仍保留保护。
     || compactionLocked(id) || queuedEdits.get(id)?.state === "starting"
     || goalEditPending?.deviceId === session?.device.id && goalEditPending.payload.threadId === id
@@ -192,7 +191,7 @@ export async function checkThreadDeletion(record, { background = false } = {}) {
   try {
     const receipt = await api(`/api/receipts/${record.id}`, undefined, undefined, undefined,
       background ? { resourcePriority: "background" } : undefined);
-    if (background && (selectedId !== record.threadId || session?.device.id !== record.deviceId)) return;
+    if (background && (readMainSessionState().selectedId !== record.threadId || session?.device.id !== record.deviceId)) return;
     if (threadDeleted(record.threadId, record.deviceId) || threadDeletions.get(key)?.id !== record.id) return;
     if (receipt?.requestId !== record.id) {
       setThreadDeletion(key, { ...record, state: "unknown" });
@@ -215,9 +214,9 @@ export async function checkThreadDeletion(record, { background = false } = {}) {
     }
   } catch (error) {
     if (threadDeletions.get(key)?.id !== record.id || threadDeleted(record.threadId, record.deviceId)
-        || session?.device.id !== record.deviceId || background && selectedId !== record.threadId) return;
+        || session?.device.id !== record.deviceId || background && readMainSessionState().selectedId !== record.threadId) return;
     if (background) setThreadDeletion(key, { ...record, state: "unknown" });
-    if (!background || selectedId === record.threadId)
+    if (!background || readMainSessionState().selectedId === record.threadId)
       notice(error.code === 404 ? "未找到删除回执，请在本机核对；不会自动重试删除。" : error.message, true);
   } finally {
     threadDeletionChecks.delete(key);

@@ -1,6 +1,7 @@
 // 原生“添加文件夹”只交付已登记的项目 ID；页面确认展示后才退役原生待处理选择。
 import { loadSidebar, showWelcome, startNewChat } from "../../core/actions.js";
-import { selectionVersion, session, sidebar } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { session, sidebar } from "../../core/state.js";
 import { notice } from "../../ui/notice.js";
 import { showConversationPage } from "../main-navigation.js";
 import { privateInputScope } from "./capabilities.js";
@@ -13,7 +14,7 @@ export function openPendingNativeProject() {
   if (running) return running;
   const scope = privateInputScope(session);
   const current = () => !!session && privateInputScope(session) === scope && !session.readOnly;
-  let navigation = selectionVersion;
+  let navigation = readMainSessionState().selectionVersion;
   running = (async () => {
     let pending = await bridge.projectNavigation();
     while (pending && current()) {
@@ -23,7 +24,7 @@ export function openPendingNativeProject() {
       }
       await loadSidebar(null, { fresh: true });
       if (!current()) return;
-      if (selectionVersion !== navigation) {
+      if (readMainSessionState().selectionVersion !== navigation) {
         // 文件夹已经保存；用户后续手动切换会话时取消旧的自动跳转，不能迟到覆盖当前会话。
         await bridge.projectNavigation(pending.requestId);
         return;
@@ -35,7 +36,7 @@ export function openPendingNativeProject() {
       if (!current()) return;
       showWelcome({ startNew: false });
       const selected = startNewChat(pending.projectId);
-      navigation = selectionVersion;
+      navigation = readMainSessionState().selectionVersion;
       await selected;
       if (!current()) return;
       pending = await bridge.projectNavigation(pending.requestId);

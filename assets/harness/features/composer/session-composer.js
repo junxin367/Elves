@@ -1,90 +1,80 @@
 // 统一可实例化会话输入区工厂（SessionComposer）：
-// 组合主面板能力（新建会话/项目与实例选择、权限选择、排队编辑、Claude 用量、滚动折叠）与
-// 侧边子控制器（session-menu-controller / session-send-controller / session-aux-controller），
-// 以同构 DOM 骨架与 AbortController 生命周期为任意可写会话面板（main / side）提供完整输入与交互能力。
+// 主会话与侧边会话面板运行完全同一份内核代码，通过 capabilities 装配可选能力
+// （新建项目与实例选择、权限选择、Claude 用量、移动端滚动折叠、排队编辑、输入预热、后台任务描边），
+// 并按面板实例独立持有附件控制器、输入状态、浮层归属与 AbortController 生命周期。
 
 import {
-  LONG_PASTE_TEXT_THRESHOLD, clearComposerAttachments, composerAttachmentsLoading,
-  createComposerAttachmentsController, foldPastedTextToAttachment, handleComposerImagePaste,
-  handleComposerLocalPaste, handleComposerLocalPasteShortcut, mountComposerAttachments,
-  pasteComposerFromContextMenu, shouldFoldPastedText
+  LONG_PASTE_TEXT_THRESHOLD, createComposerAttachmentsController
 } from "../../attachments.js";
+import { normalizeBackgroundTasks } from "../../background-tasks.js";
 import { prepareRemoteTunnelAccess } from "../../channels.js";
 import { permissionOptions } from "../../permissions.js";
 import { isAndroidContainer } from "../../platform.js";
 import { createWorkspaceBranch } from "../../session-files.js";
-import {
-  closeComposerMenus, loadModels, renderGoalStatus, renderQueueArea, updateComposer
-} from "../../core/actions.js";
-import { pathContainsNode, registerOverlay } from "../../core/overlay-coordinator.js";
-import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
+import { canPaneTakeFocus } from "../../core/pane-registry.js";
+import { connected, pageLeaving, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { createButton } from "../../ui/button.js";
 import { button, element } from "../../ui/dom.js";
 import { icon, promptOptimizationIcon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
-import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
+import { activePopup, closePopup } from "../../ui/popup.js";
 import { selectControl, setSelectValue } from "../../ui/select.js";
 import { composerTooltips, installComposerTooltips, setComposerTooltips } from "../../ui/tooltip.js";
 import { compactionInProgress, compactionLocked, compactionQueueSendReason, currentCompaction } from "../conversation/compaction.js";
 import { receiptActivityForThread } from "../conversation/receipt-context.js";
 import { isSessionMissing, resolveSessionComposerMode } from "../conversation/session-model.js";
-import { selectGoalCommand } from "../goal/composer.js";
+import { antigravityUnsupportedGoalControl, goalComposerPlaceholder } from "../goal/state.js";
 import { isElvesClient } from "../main-navigation.js";
 import { openImagePreview } from "../messages/media-state.js";
-import { editingMessage } from "../messages/message-edit.js";
+import { editingMessage, queuedEditSubmittingAction } from "../messages/message-edit.js";
 import { maybeEditLastQueuedMessageFromKeydown, undoQueuedMessageEdit } from "../queue/queued-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
+import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import {
-  activeBackend, isAntigravity, isClaude, privateInputScope, threadReadOnly
+  activeBackend, backendCapability, claudeNativeQueue, conversationBackend, privateInputScope,
+  queueCapability, threadReadOnly, threadReadOnlyMessage
 } from "../session/capabilities.js";
-import { activeInstanceId, newChatBackendOptions } from "../session/instances.js";
-import { claudeUsageState, closeClaudeUsageTip, mountClaudeUsage } from "./claude-usage.js";
-import { closeModelMenu, closeSkillMenu, fitComposerMenu, refitComposerMenus, renderModelMenu } from "./composer-menus.js";
+import { recordRuntimeDiagnostic, stream } from "../session/connection-state.js";
+import { activeInstanceId, conversationInstanceId, newChatBackendOptions, sessionInstanceEnabled } from "../session/instances.js";
+import { relatedSessionView } from "../session/related-state.js";
+import { sideThreadExpired } from "../session/related.js";
+import { currentThreadDisplay } from "../session/thread-cache.js";
+import { sessionMenu } from "../shell-state.js";
+import { threadDeletionLocked } from "../sidebar/deletion-state.js";
+import { mountClaudeUsage } from "./claude-usage.js";
+import { mountComposerScroll, syncComposerMetrics } from "./composer.js";
 import {
-  mountComposerScroll, releaseThreadHolders, retryThreadOwnership, sendMessage, stopGeneration
-} from "./composer.js";
-import {
-  isSideThreadExpired, isThreadOwnedElsewhere, isThreadReleasableElsewhere, parseGoalPrefix,
-  supportsSessionGoalComposer
+  isSideThreadExpired, isThreadOwnedElsewhere, resolveTypedGoalPrefix, supportsSessionGoalComposer
 } from "./composer-rules.js";
-import { creationInstanceId } from "./creation-state.js";
-import { clearSubmittedDraft, recoverFailedInput, restoreDraft } from "./draft-restore.js";
-import { draftKey, rememberDraft } from "./drafts.js";
-import {
-  closeContextUsageTip, contextUsageTip, mountContextUsage, mountContextUsageFor,
-  updateContextUsage, updateContextUsageFor
-} from "./metrics.js";
-import { modelContextKey, modelForId } from "./model-catalog.js";
-import { toggleRemoteFast } from "./models.js";
+import { creationInstanceId, creationProject } from "./creation-state.js";
+import { newDraftKey } from "./drafts.js";
+import { mountContextUsageFor, resetComposerMetrics, updateContextUsageFor } from "./metrics.js";
+import { claudePendingSetting, modelForId } from "./model-catalog.js";
+import { currentEffort, currentModelId } from "./model-choice.js";
 import { changeCreationBackend, changeCreationProject } from "./new-chat.js";
 import {
-  defaultModelEffort, modelDefaults, models, modelsLoadedAt, setModelQuery
+  defaultModelEffort, modelDefaults, modelLoadError, models, modelsLoadedAt, modelsPromise
 } from "./options-state.js";
 import { changeComposerPermissions, loadInstancePermissionCatalog } from "./permissions.js";
 import { configurePromptEditor } from "./prompt-edit-history.js";
 import {
   composerPrompt, effortLabels, focusPromptEnd, forgetPromptCanonicalText, promptDomText, promptPlainText,
-  promptSelection, resizeComposerInput, resizeEditorInput, restorePromptCanonicalContent, setPromptSelection,
+  promptSelection, resizeEditorInput, restorePromptCanonicalContent, setPromptSelection,
   syncPromptTrailingBreak, syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
-import { activatePromptOptimization, openPromptOptimizationSettings } from "./prompt-optimization.js";
-import { openScheduledMessagePicker } from "./scheduled-message.js";
-import { removeAdjacentPromptToken, selectSkill } from "./selected-skills.js";
-import { moveSlashIndex, skillIndex } from "./skill-catalog.js";
-import {
-  ensureAntigravityCommandCatalog, handlePromptInput, renderSkillMenu, selectCompactCommand,
-  selectForkCommand, selectPromptOptimizationCommand, slashMenuEntries, updateSkillMenu
-} from "./skills.js";
+import { removeAdjacentPromptToken } from "./selected-skills.js";
+import { scheduledTimeLabel } from "./scheduled-state.js";
+import { composerDiagnosticState, queuedEditHasOriginalImages, sendSyncSatisfied, setComposerDiagnosticState } from "./send-state.js";
 import { warmSessionOnInput } from "./warm.js";
 import { createSessionAuxController } from "./session-aux-controller.js";
 import { createSessionMenuController } from "./session-menu-controller.js";
 import { createSessionSendController } from "./session-send-controller.js";
 
-export function createSessionComposer(pane, capabilities = pane.capabilities || {}) {
-  const hostMode = capabilities?.hostComposerDom === true;
-  const threadId = pane.threadId;
-  const ownerScope = privateInputScope(session);
+export function createSessionComposer(pane, capabilities = pane.capabilities || {}, options = {}) {
+  const semanticIds = capabilities?.semanticIds === true;
+  const fixedThread = capabilities?.fixedThread === true;
+  const initialOwnerScope = privateInputScope(session);
 
   const state = {
     selectedSkills: [],
@@ -92,8 +82,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     selectedScheduledAt: null,
     selectedModel: "",
     selectedEffort: "",
+    modelChoiceVersion: 0,
     sending: false,
     sendingPayload: null,
+    sendingSubmission: null,
     stopping: false,
     compactingSubmit: false
   };
@@ -102,6 +94,55 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   const lifecycleAbort = new AbortController();
   let focusPending = false;
   let suppressHistoryBeforeInputUntil = 0;
+  let updatingComposer = false;
+  let pendingComposerUpdate = null;
+
+  const getThreadId = () => pane.threadId || "";
+  const isCreating = () => capabilities?.allowCreating === true && pane.creating === true;
+  const getOwnerScope = () => (fixedThread && initialOwnerScope ? initialOwnerScope : privateInputScope(session));
+  const isDisposed = () => disposed;
+  const isScopeValid = () => {
+    const scope = getOwnerScope();
+    return !disposed && !pageLeaving && !!scope && privateInputScope(session) === scope;
+  };
+  const activeThread = () => {
+    const id = getThreadId();
+    return id && pane.state.thread?.id === id ? pane.state.thread : null;
+  };
+  const activePaneBackend = () => {
+    if (isCreating()) return activeBackend();
+    const id = getThreadId();
+    const t = activeThread();
+    if (t) return conversationBackend(t, id);
+    if (id) return conversationBackend(null, id);
+    return pane.backend || activeBackend();
+  };
+  const activePaneInstanceId = () => {
+    if (isCreating()) return activeInstanceId();
+    const id = getThreadId();
+    const t = activeThread();
+    return conversationInstanceId(t || (id ? { id } : null)) || activeInstanceId();
+  };
+  const getDraftKey = () => isCreating()
+    ? newDraftKey(creationProject, activePaneBackend(), activePaneInstanceId())
+    : (getThreadId() || "");
+  const isMissing = () => isSessionMissing(pane.state.lifecycle);
+  const isReadOnly = () => {
+    if (isCreating()) return !connected || !session || session.readOnly === true || threadReadOnly("");
+    const id = getThreadId();
+    if (!id) return !connected || threadReadOnly("");
+    const t = activeThread();
+    return !connected || isMissing() || (fixedThread && !t) || t?.sideThreadClosed === true
+      || (t?.ephemeral !== false && isSideThreadExpired(t))
+      || isThreadOwnedElsewhere(t) || threadReadOnly(id);
+  };
+  const isComposerReady = () => {
+    if (disposed || !pane.visible || document.hidden || pageLeaving || isMissing() || isReadOnly()) return false;
+    if (!isCreating() && !getThreadId()) return false;
+    return prompt.isConnected && !prompt.disabled
+      && !prompt.closest("[hidden],[inert]") && !document.querySelector("dialog[open]");
+  };
+  const canTakeFocus = () => canPaneTakeFocus(pane, prompt);
 
   // 构建可写会话输入区统一同构 DOM（main 与 side 共享完全一致的容器与控件层次，按 capabilities 条件装配专属控件）
   const composerArea = element("div", "composer-area");
@@ -131,11 +172,11 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   let clearProjectBtn = null;
   let branchBadge = null;
   let backendSelect = null;
-  if (capabilities?.allowCreating === true && hostMode) {
+  if (capabilities?.allowCreating === true) {
     projectSelectSlot = element("div", "new-chat-project");
-    projectSelectSlot.id = "project-select-slot";
+    if (semanticIds) projectSelectSlot.id = "project-select-slot";
     projectSelectSlot.hidden = true;
-    projectSelect = selectControl("project-select", "新会话项目", [], "", "new-chat-project-select", selected =>
+    projectSelect = selectControl(semanticIds ? "project-select" : "", "新会话项目", [], "", "new-chat-project-select", selected =>
       [...(selected?.value ? [icon("folder")] : []), element("span", "select-label", selected?.label || "不在项目中工作")]);
     projectSelect.searchMode = "auto";
     // 用户要求项目搜索按数量自动显示；PC 在打开时有搜索框才直接聚焦，少量选项与触屏继续聚焦选项。
@@ -153,16 +194,16 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       projectSelect.dispatchEvent(new Event("change", { bubbles: true }));
       projectSelect.focus();
     }, "new-chat-project-clear");
-    clearProjectBtn.id = "clear-new-chat-project";
+    if (semanticIds) clearProjectBtn.id = "clear-new-chat-project";
     clearProjectBtn.hidden = true;
     clearProjectBtn.append(icon("closeCircle"));
     projectControl.append(projectSelect, clearProjectBtn);
     branchBadge = createWorkspaceBranch();
-    branchBadge.id = "new-chat-branch";
+    if (semanticIds) branchBadge.id = "new-chat-branch";
     branchBadge.classList.add("new-chat-branch");
     branchBadge.setAttribute("aria-live", "polite");
     // 用户要求类型按钮去掉箭头、保留品牌图标和名称；列表中的两类会话也共用相同标识。
-    backendSelect = selectControl("new-chat-backend", "会话实例",
+    backendSelect = selectControl(semanticIds ? "new-chat-backend" : "", "会话实例",
       newChatBackendOptions(),
       creationInstanceId, "new-chat-backend", selected => {
         if (!selected) return [element("span", "select-label", "暂无可用会话实例")];
@@ -200,50 +241,36 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   ownershipIcon.setAttribute("aria-hidden", "true");
   ownershipIcon.append(icon("lock"));
   const ownershipCopy = element("div", "thread-ownership-copy");
+  ownershipCopy.append(
+    element("strong", "", "已在另一个应用中打开"),
+    element("span", "", capabilities?.ownershipDescription || "请先在那边关闭会话，才能在这里继续。")
+  );
   const ownershipActions = element("div", "thread-ownership-actions");
-  let ownershipRetryBtn, ownershipReleaseBtn;
-  if (hostMode) {
-    ownershipCopy.append(
-      element("strong", "", "已在另一个应用中打开"),
-      element("span", "", "请先在那边关闭会话，才能在这里继续。")
-    );
-    ownershipRetryBtn = element("button", "ui-button ui-button--text ui-button--sm text-button", "重试");
-    ownershipRetryBtn.type = "button";
-    ownershipRetryBtn.setAttribute("aria-busy", "false");
-    // 用户要求在重试按钮右侧提供“关闭其他占用”，让用户不必知道是哪个应用占用也能继续；Claude 会话在本机客户端、网页、手机和 Android 都显示（见 threadReleasableElsewhere）。
-    ownershipReleaseBtn = element("button", "ui-button ui-button--text ui-button--sm text-button danger-text", "关闭其他占用");
-    ownershipReleaseBtn.type = "button";
-    ownershipReleaseBtn.setAttribute("aria-busy", "false");
-    ownershipReleaseBtn.hidden = true;
-    ownershipActions.append(ownershipRetryBtn, ownershipReleaseBtn);
-    ownershipBanner.append(ownershipIcon, ownershipCopy, ownershipActions);
-  } else {
-    const ownershipText = element("div", "thread-ownership-text");
-    ownershipText.append(
-      element("strong", "", "已在另一个应用中打开"),
-      element("span", "muted", "另一个 Codex 或终端当前正持有此会话的写入权限。")
-    );
-    ownershipCopy.append(ownershipIcon, ownershipText);
-    ownershipRetryBtn = createButton({
-      label: "重试",
-      accessibleLabel: "重试检查会话占用状态",
-      variant: "secondary",
-      size: "sm",
-      onClick: () => void sendController.retryOwnership()
-    });
-    ownershipReleaseBtn = createButton({
-      label: "关闭其他占用",
-      accessibleLabel: "关闭其他应用对该会话的占用",
-      variant: "secondary",
-      size: "sm",
-      onClick: () => void sendController.releaseOwnership()
-    });
-    ownershipReleaseBtn.hidden = true;
-    ownershipActions.append(ownershipRetryBtn, ownershipReleaseBtn);
-    ownershipBanner.append(ownershipCopy, ownershipActions);
-  }
+  const ownershipBtnVariant = capabilities?.ownershipButtonVariant === "secondary" ? "secondary" : "text";
+  const ownershipRetryBtn = createButton({
+    label: "重试",
+    accessibleLabel: "重试检查会话占用状态",
+    variant: ownershipBtnVariant,
+    size: "sm",
+    className: ownershipBtnVariant === "text" ? "text-button" : "",
+    onClick: () => void sendController.retryOwnership()
+  });
+  ownershipRetryBtn.setAttribute("aria-busy", "false");
+  // 用户要求在重试按钮右侧提供“关闭其他占用”，让用户不必知道是哪个应用占用也能继续；Claude 会话在本机客户端、网页、手机和 Android 都显示（见 threadReleasableElsewhere）。
+  const ownershipReleaseBtn = createButton({
+    label: "关闭其他占用",
+    accessibleLabel: "关闭其他应用对该会话的占用",
+    variant: ownershipBtnVariant,
+    size: "sm",
+    className: ownershipBtnVariant === "text" ? "text-button danger-text" : "",
+    onClick: () => void sendController.releaseOwnership()
+  });
+  ownershipReleaseBtn.setAttribute("aria-busy", "false");
+  ownershipReleaseBtn.hidden = true;
+  ownershipActions.append(ownershipRetryBtn, ownershipReleaseBtn);
+  ownershipBanner.append(ownershipIcon, ownershipCopy, ownershipActions);
 
-  const skillMenuId = hostMode ? "skill-menu" : `pane-skill-menu-${pane.id || randomId()}`;
+  const skillMenuId = semanticIds ? "skill-menu" : `pane-skill-menu-${pane.id || randomId()}`;
   const form = element("form", "composer");
   const composerInput = element("div", "composer-input");
   const composerInputContent = element("div", "composer-input-content");
@@ -252,13 +279,11 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   prompt.spellcheck = true;
   prompt.setAttribute("role", "textbox");
   prompt.setAttribute("aria-multiline", "true");
-  prompt.setAttribute("aria-label", hostMode ? "消息输入" : "发送侧边消息");
+  prompt.setAttribute("aria-label", capabilities?.promptAriaLabel || "消息输入");
   prompt.setAttribute("aria-autocomplete", "list");
   prompt.setAttribute("aria-controls", skillMenuId);
   prompt.setAttribute("aria-expanded", "false");
-  prompt.dataset.placeholder = hostMode
-    ? "给 Codex 发送消息，输入 / 选择命令或 Skill…"
-    : "向侧边会话提问，Ctrl+Enter 发送，/ 使用技能或命令";
+  prompt.dataset.placeholder = capabilities?.promptPlaceholder || "给 Codex 发送消息，输入 / 选择命令或 Skill…";
   composerInputContent.append(prompt);
   composerInput.append(composerInputContent);
 
@@ -273,9 +298,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   addBtn.append(icon("plus"));
 
   let permissionsBtn = null;
-  if (capabilities?.permissions === true && hostMode) {
+  if (capabilities?.permissions === true) {
     // 用户要求权限紧邻“+”；小屏只展示图标，空白由此入口后的自动外边距吸收。
-    permissionsBtn = selectControl("permission-button", "选择会话权限", permissionOptions("codex"), "configured",
+    permissionsBtn = selectControl(semanticIds ? "permission-button" : "", "选择会话权限", permissionOptions("codex"), "configured",
       "permission-button", selected => [icon(selected?.icon || "shield"),
         element("span", "permission-button-label", selected?.shortLabel || selected?.label || "权限"), icon("chevron")]);
     // 实际模式尚未确认时保持占位，不自动选中列表第一项，也不为占位增加特殊权限选项。
@@ -296,7 +321,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   contextInfoBtn.type = "button";
   contextInfoBtn.setAttribute("aria-label", "查看上下文用量");
   contextInfoBtn.setAttribute("aria-expanded", "false");
-  if (hostMode) contextInfoBtn.setAttribute("aria-controls", "context-usage-tooltip");
+  if (semanticIds) contextInfoBtn.setAttribute("aria-controls", "context-usage-tooltip");
 
   const fastBtn = element("button", "icon-button fast-button");
   fastBtn.type = "button";
@@ -307,12 +332,14 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   fastBtn.hidden = true;
   fastBtn.innerHTML = '<span class="fast-bolt" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h8l-1 8 11-12h-8V2Z"/></svg></span>';
 
-  const modelBtn = element("button", "text-button model-button", hostMode ? "正在读取模型…" : "选择模型");
+  const modelBtn = element("button", "text-button model-button", capabilities?.modelButtonInitialLabel || "选择模型");
   modelBtn.type = "button";
   modelBtn.setAttribute("aria-label", "选择模型与思考深度");
   modelBtn.setAttribute("aria-haspopup", "menu");
   modelBtn.setAttribute("aria-expanded", "false");
-  if (hostMode) modelBtn.setAttribute("aria-controls", "model-settings");
+  // 复合模型菜单显式使用公共搜索参数，不能由渲染器默认给其他菜单开启搜索。
+  modelBtn.searchMode = "auto";
+  if (semanticIds) modelBtn.setAttribute("aria-controls", "model-settings");
 
   controls.append(addBtn, ...(permissionsBtn ? [permissionsBtn] : []), optimizeBtn, contextInfoBtn, fastBtn, modelBtn);
 
@@ -323,7 +350,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   const sendBtn = element("button", "send-button");
   sendBtn.type = "submit";
   sendBtn.setAttribute("aria-label", "发送消息");
-  if (hostMode) sendBtn.append(icon("arrowUp"));
+  sendBtn.append(icon("arrowUp"));
   sendWrap.append(sendStatus, sendBtn);
 
   toolbar.append(controls, sendWrap);
@@ -331,7 +358,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   const modelMenu = element("div", "composer-popover ui-menu model-settings");
   modelMenu.setAttribute("role", "menu");
   modelMenu.setAttribute("aria-label", "模型与思考深度");
-  if (!hostMode && typeof modelMenu.showPopover === "function") {
+  if (capabilities?.floatingModelPopover === true && typeof modelMenu.showPopover === "function") {
     // 使用原生 Top Layer（popover="manual"）脱离 .workspace-reader 的 isolation: isolate，
     // 确保窄面板向左越界展开时不被主区审批卡、侧栏或主导航遮挡，同时保留 DOM 归属以供焦点与点击判定。
     modelMenu.setAttribute("popover", "manual");
@@ -352,7 +379,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   metricsNode.hidden = true;
 
   let claudeUsageBtn = null;
-  if (capabilities?.claudeUsage === true && hostMode) {
+  if (capabilities?.claudeUsage === true) {
     claudeUsageBtn = element("button", "claude-usage");
     claudeUsageBtn.type = "button";
     claudeUsageBtn.setAttribute("aria-label", "查看 Claude 账号信息");
@@ -361,8 +388,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     claudeUsageBtn.hidden = true;
   }
 
-  // 主宿主唯一实例设置标准语义 ID 以兼容现有辅助模块与独立样式；其余面板严格保持零 #id 冲突。
-  if (hostMode) {
+  // 仅静态 HTML 属性（供独立样式表与 aria-controls 语义引用）；所有 JS 交互均走实例 refs，零全局 #id 查找。
+  if (semanticIds) {
     queuedArea.id = "queued-area";
     scheduledArea.id = "scheduled-area";
     goalArea.id = "goal-area";
@@ -398,6 +425,28 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   );
   pane.root.append(composerArea);
 
+  const attachments = createComposerAttachmentsController({
+    form,
+    prompt,
+    onChange: () => { sendController.rememberDraft(); updateSessionComposer(); },
+    notice,
+    onPreview: (trigger, img) => openImagePreview(trigger, img),
+    allowUnifiedStagedInputs: () => session?.capabilities?.unifiedStagedInputs === true,
+    allowStagedVideoPreview: () => session?.capabilities?.stagedVideoPreview === true,
+    allowFileInputs: () => session?.capabilities?.localFileInput === true,
+    prepareAccess: prepareRemoteTunnelAccess,
+    allowDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true && activePaneBackend() === "codex",
+    canReadDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true,
+    canFocus: canTakeFocus,
+    rootId: semanticIds ? "composer-attachments" : "",
+    inputId: semanticIds ? "composer-image-input" : ""
+  });
+
+  const attachmentNote = element("small", "attachment-support-note", "");
+  if (semanticIds) attachmentNote.id = "attachment-support-note";
+  attachmentNote.hidden = true;
+  attachments.root.after(attachmentNote);
+
   const refs = {
     composerArea,
     composerContext,
@@ -432,447 +481,28 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     projectSelect,
     clearProjectBtn,
     branchBadge,
-    backendSelect
-  };
-
-  if (hostMode) {
-    // 阶段 B3 主会话宿主输入区：全部经由本统一工厂实例内 refs 与 AbortController 生命周期装配，
-    // 同步向 overlay-coordinator 注册主面板浮层（模型菜单/斜杠菜单/上下文用量/Claude 用量），供 B4 统一收口。
-    const unregisterHostOverlays = [];
-    ownershipRetryBtn.onclick = () => void retryThreadOwnership();
-    ownershipReleaseBtn.onclick = () => void releaseThreadHolders();
-    configurePromptEditor(prompt);
-    prompt.addEventListener("click", event => {
-      // 禁用态编辑框不响应点击修改定时时间，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
-      if (event.target?.closest?.(".inline-scheduled") && event.currentTarget.getAttribute("aria-disabled") !== "true") {
-        openScheduledMessagePicker();
-      } else {
-        void updateSkillMenu();
-      }
-    }, { signal: lifecycleAbort.signal });
-    mountContextUsage();
-    if (capabilities?.claudeUsage === true) mountClaudeUsage();
-    (composerTooltips || setComposerTooltips(installComposerTooltips()));
-
-    optimizeBtn.onclick = () => void activatePromptOptimization();
-    fastBtn.onclick = () => void toggleRemoteFast();
-    optimizeBtn.oncontextmenu = event => {
-      event.preventDefault();
-      // 触摸长按不触发 PC 右键设置，避免手机横屏时因视口变宽而改变原交互。
-      if (event.pointerType !== "touch") void openPromptOptimizationSettings();
-    };
-    optimizeBtn.onpointerdown = event => {
-      if (event.isPrimary && event.button === 0 && document.activeElement === prompt) event.preventDefault();
-    };
-
-    mountComposerAttachments({
-      form,
-      prompt,
-      onChange: () => { rememberDraft(); updateComposer(); },
-      notice,
-      onPreview: openImagePreview,
-      allowUnifiedStagedInputs: () => session?.capabilities?.unifiedStagedInputs === true,
-      allowStagedVideoPreview: () => session?.capabilities?.stagedVideoPreview === true,
-      allowFileInputs: () => session?.capabilities?.localFileInput === true,
-      prepareAccess: prepareRemoteTunnelAccess,
-      allowDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true && activeBackend() === "codex",
-      canReadDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true
-    });
-
-    const hostComposerScroll = capabilities?.composerScroll === true
-      ? mountComposerScroll({ form, prompt, messages: pane.refs?.messages, skillMenu, modelMenu })
-      : null;
-
-    if (permissionsBtn) {
-      permissionsBtn.onchange = () => void changeComposerPermissions();
-      // 权限菜单沿用 Select 自带的点击开关；这里只读取 Claude 模式，避免同一次点击打开后又被关闭。
-      permissionsBtn.addEventListener("click", () => {
-        if (isClaude() || isAntigravity()) void loadInstancePermissionCatalog(activeInstanceId());
-      }, { signal: lifecycleAbort.signal });
-      const permissionKeydown = permissionsBtn.onkeydown;
-      permissionsBtn.onkeydown = event => {
-        permissionKeydown?.(event);
-        if ((isClaude() || isAntigravity()) && ["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key))
-          void loadInstancePermissionCatalog(activeInstanceId());
-      };
-    }
-
-    addBtn.popupDirection = "up";
-    addBtn.popupClassName = "composer-add-popup";
-    addBtn.popupWidth = 300;
-    addBtn.onclick = () => {
-      ensureAntigravityCommandCatalog({ interactive: true });
-      togglePopup(addBtn);
-      if (activePopup?.trigger === addBtn) activePopup.list.querySelector("button:not(:disabled)")?.focus();
-    };
-    addBtn.onkeydown = event => {
-      if (["ArrowDown", "ArrowUp"].includes(event.key)) {
-        event.preventDefault();
-        ensureAntigravityCommandCatalog({ interactive: true });
-        openPopup(addBtn, { edge: event.key === "ArrowUp" ? "last" : "first" });
-        if (document.activeElement === addBtn) activePopup?.list.querySelector("button:not(:disabled)")?.focus();
-      }
-    };
-
-    if (backendSelect) backendSelect.onchange = changeCreationBackend;
-    if (projectSelect) projectSelect.onchange = changeCreationProject;
-
-    form.onsubmit = async event => {
-      event.preventDefault();
-      if (threadReadOnly()) return;
-      if (sendBtn.dataset.action === "stop") await pane.stopGeneration();
-      else await pane.sendMessage();
-    };
-    sendBtn.onpointerdown = event => {
-      if (event.isPrimary && event.button === 0
-          && event.currentTarget.dataset.action !== "stop" && document.activeElement === prompt)
-        event.preventDefault();
-    };
-
-    prompt.onkeydown = event => {
-      if (threadReadOnly() || prompt.disabled) { event.preventDefault(); return; }
-      if (event.isComposing) return;
-      handleComposerLocalPasteShortcut(event);
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !prompt.editHistory?.composing
-          && ["z", "y"].includes(event.key.toLowerCase())) {
-        event.preventDefault();
-        suppressHistoryBeforeInputUntil = Date.now() + 80;
-        const redo = event.key.toLowerCase() === "y" || event.shiftKey;
-        const handled = prompt.editHistory?.[redo ? "redo" : "undo"]();
-        // 用户要求参考 Codex App：输入历史已回到取回基线时，再按 Ctrl+Z 自动将当前排队编辑放回原队列位置；
-        // 长按 repeat 只持续撤销文字，不自动连环放回队列，避免误操作。
-        if (capabilities?.queuedEdit === true && !redo && !handled && !event.repeat) void undoQueuedMessageEdit();
-        return;
-      }
-      if (!skillMenu.hidden && ["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key) && !event.ctrlKey && !event.metaKey) {
-        const entries = slashMenuEntries();
-        if (entries.some(entry => entry.enabled)) {
-          event.preventDefault();
-          if (event.key === "ArrowDown") { moveSlashIndex(entries, 1); renderSkillMenu(); }
-          else if (event.key === "ArrowUp") { moveSlashIndex(entries, -1); renderSkillMenu(); }
-          else {
-            const entry = entries[skillIndex];
-            if (entry?.type === "compact") selectCompactCommand();
-            else if (entry?.type === "fork") selectForkCommand();
-            else if (entry?.type === "goal") selectGoalCommand();
-            else if (entry?.type === "promptOptimize") selectPromptOptimizationCommand();
-            else if (entry?.type === "skill") selectSkill(entry.skill);
-          }
-          return;
-        }
-      }
-      // 用户要求参考 Codex App：空输入框且无弹出菜单打开时，按上方向键快捷取回最后一条可编辑的排队消息。
-      if (capabilities?.queuedEdit === true && event.key === "ArrowUp" && !event.repeat
-          && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
-          && !activePopup && skillMenu.hidden !== false && modelMenu.hidden !== false
-          && maybeEditLastQueuedMessageFromKeydown()) {
-        event.preventDefault();
-        return;
-      }
-      if (["Backspace", "Delete"].includes(event.key)
-          && removeAdjacentPromptToken(prompt, event.key === "Backspace" ? -1 : 1)) {
-        event.preventDefault(); return;
-      }
-      if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
-        event.preventDefault(); void pane.sendMessage();
-        return;
-      }
-      if (event.key === "Enter") {
-        event.preventDefault();
-        prompt.setRangeText("\n", prompt.selectionStart, prompt.selectionEnd, "end");
-        handlePromptInput(event, { preserveCanonical: true });
-      }
-    };
-
-    prompt.onbeforeinput = event => {
-      if (threadReadOnly()) { event.preventDefault(); return; }
-      if (!event.isComposing && !prompt.editHistory?.composing
-          && ["historyUndo", "historyRedo"].includes(event.inputType)) {
-        event.preventDefault();
-        if (Date.now() <= suppressHistoryBeforeInputUntil) return;
-        const undo = event.inputType === "historyUndo";
-        const handled = prompt.editHistory?.[undo ? "undo" : "redo"]();
-        if (capabilities?.queuedEdit === true && undo && !handled) void undoQueuedMessageEdit();
-        return;
-      }
-      prompt.editHistory?.begin(event.inputType, false);
-      const multilineInput = ["insertText", "insertFromPaste", "insertFromDrop"].includes(event.inputType);
-      const insertedText = typeof event.data === "string" ? event.data
-        : event.dataTransfer?.getData("text/plain") || "";
-      if (!event.isComposing && multilineInput && /[\r\n]/.test(insertedText)) {
-        event.preventDefault();
-        const text = insertedText.replace(/\r\n?/g, "\n");
-        prompt.setRangeText(text, prompt.selectionStart, prompt.selectionEnd, "end");
-        handlePromptInput(event, { preserveCanonical: true });
-        return;
-      }
-      if (!event.isComposing && ["deleteContentBackward", "deleteContentForward"].includes(event.inputType)
-          && removeAdjacentPromptToken(prompt, event.inputType === "deleteContentBackward" ? -1 : 1)) {
-        event.preventDefault(); return;
-      }
-      if (!event.isComposing && ["insertParagraph", "insertLineBreak"].includes(event.inputType)) {
-        event.preventDefault();
-        prompt.setRangeText("\n", prompt.selectionStart, prompt.selectionEnd, "end");
-        handlePromptInput(event, { preserveCanonical: true });
-      }
-    };
-
-    prompt.onpaste = event => {
-      if (threadReadOnly()) { event.preventDefault(); return; }
-      // 用户要求图片、文件、目录可粘贴；独立客户端补读 CF_HDROP，网页只读取本次剪贴板授予的对象。
-      if (handleComposerLocalPaste(event)) return;
-      if (handleComposerImagePaste(event)) return;
-      event.preventDefault();
-      const text = (event.clipboardData?.getData("text/plain") || "").replace(/\r\n?/g, "\n");
-      // 连续快速粘贴超长文本时，若前序附件仍在读取中则提示等待，避免穿透折叠把巨型文本塞入编辑框。
-      if (text.length >= LONG_PASTE_TEXT_THRESHOLD && composerAttachmentsLoading()) {
-        notice("附件正在读取，请稍后再粘贴长文本", true);
-        return;
-      }
-      const start = prompt.selectionStart, end = prompt.selectionEnd;
-      const beforeValue = prompt.value;
-      const pasteSelectionVersion = pane.bindingEpoch;
-      const pasteQueuedEdit = editingQueuedMessage;
-      const pasteEditingMessage = editingMessage;
-      if (shouldFoldPastedText(text)) {
-        // 用户要求超长粘贴文本自动折叠为文件附件；仅未触发折叠（如被条件跳过）且会话与编辑模式均未变化时回退插入，
-        // 期间若用户继续打字则按最新光标位置插入，避免过期选区覆写正文。
-        void foldPastedTextToAttachment(text).then(folded => {
-          if (folded || disposed || pasteSelectionVersion !== pane.bindingEpoch
-              || editingQueuedMessage !== pasteQueuedEdit || editingMessage !== pasteEditingMessage
-              || threadReadOnly() || prompt.disabled) return;
-          const insertStart = prompt.value === beforeValue ? start : prompt.selectionStart;
-          const insertEnd = prompt.value === beforeValue ? end : prompt.selectionEnd;
-          prompt.setRangeText(text, Math.min(insertStart, prompt.value.length), Math.min(insertEnd, prompt.value.length), "end");
-          handlePromptInput({ inputType: "insertFromPaste", _elvesCanonicalUpdated: true }, { preserveCanonical: true });
-        });
-        return;
-      }
-      prompt.setRangeText(text, start, end, "end");
-      handlePromptInput(event, { preserveCanonical: true });
-    };
-
-    prompt.handleContextMenuPaste = async () => {
-      if (threadReadOnly()) return { handled: true };
-      return await pasteComposerFromContextMenu();
-    };
-    prompt.oninput = event => {
-      // 仅当规范文本已由前置程序化编辑（非组合态 Enter/beforeinput 换行或右键菜单 setRangeText）同步更新时才保留 promptCanonicalText；
-      // 原生 Ctrl+X 剪切（deleteByCut）、未经 onpaste 的原生粘贴及组合态原生换行均直接改写 DOM 而未更新规范文本，必须清除旧缓存，防止还原被删内容。
-      handlePromptInput(event, {
-        preserveCanonical: (!event.isComposing && ["insertParagraph", "insertLineBreak"].includes(event.inputType))
-          || event._elvesCanonicalUpdated === true
-      });
-      // 用户要求缩短首条消息的等待：开始输入时提前启动 Claude CLI（见 composer/warm.js）。
-      if (capabilities?.warmOnInput === true) warmSessionOnInput();
-    };
-    prompt.oncompositionstart = () => prompt.editHistory?.startComposition();
-    prompt.oncompositionend = event => {
-      prompt.editHistory?.endComposition();
-      handlePromptInput(event);
-    };
-    prompt.onkeyup = event => {
-      if (!event.isComposing && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) void updateSkillMenu();
-    };
-    prompt.onselect = () => void updateSkillMenu();
-    document.addEventListener("selectionchange", () => {
-      if (!disposed && document.activeElement === prompt) void updateSkillMenu();
-    }, { signal: lifecycleAbort.signal });
-    prompt.onblur = event => { if (!event.relatedTarget?.closest?.(".skill-menu, #skill-menu")) closeSkillMenu(); };
-
-    // 复合模型菜单也显式使用公共搜索参数，不能由渲染器默认给其他菜单开启搜索。
-    modelBtn.searchMode = "auto";
-    modelBtn.onclick = async () => {
-      if (threadReadOnly()) return;
-      const opening = modelMenu.hidden;
-      closePopup(); closeComposerMenus();
-      if (!opening) return;
-      setModelQuery("");
-      modelMenu.hidden = false; modelBtn.setAttribute("aria-expanded", "true");
-      const cached = !!modelsLoadedAt;
-      const owner = privateInputScope(session), contextKey = modelContextKey();
-      const connectionGeneration = nativeConnectionVersion;
-      const current = () => !disposed && modelMenu.isConnected && !modelMenu.hidden && privateInputScope(session) === owner
-        && modelContextKey() === contextKey && nativeConnectionVersion === connectionGeneration;
-      if (cached) {
-        renderModelMenu(); modelMenu.querySelector('[aria-checked="true"]:not(:disabled)')?.focus();
-      } else modelMenu.replaceChildren();
-      // 历史读取只提供当前模型；用户点击后才加载该实例的完整选项，并明确显示加载或失败状态。
-      if (!cached || isClaude() || isAntigravity()) modelMenu.append(element("p", "popover-empty muted", "正在读取可用模型…"));
-      fitComposerMenu(modelMenu);
-      try {
-        await loadModels(false, { includeAvailable: isClaude() || isAntigravity() });
-        if (!current()) return;
-        renderModelMenu();
-        if (!cached) modelMenu.querySelector('[aria-checked="true"]:not(:disabled)')?.focus();
-      } catch (error) {
-        if (!current()) return;
-        renderModelMenu();
-        modelMenu.prepend(element("p", "popover-empty error-text", error.message));
-        fitComposerMenu(modelMenu);
-      }
-    };
-    modelMenu.onkeydown = event => {
-      if (event.isComposing) return;
-      if (event.target?.classList?.contains("model-search") && ["Home", "End"].includes(event.key)) return;
-      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-      const choices = [...modelMenu.querySelectorAll("button:not(:disabled)")];
-      if (!choices.length) return;
-      event.preventDefault();
-      const current = choices.indexOf(document.activeElement);
-      const index = event.key === "Home" ? 0 : event.key === "End" ? choices.length - 1
-        : (current + (event.key === "ArrowDown" ? 1 : choices.length - 1)) % choices.length;
-      choices[index].focus();
-    };
-
-    // 将主会话菜单与提示浮层统一登记进 overlay-coordinator，与侧边面板共享完全一致的优先级与外部点击/失焦/Esc 仲裁模型：
-    // tooltip (10) -> popup (20) -> datetime (30) -> model-menu (40) -> skill-menu (45)。
-    unregisterHostOverlays.push(
-      registerOverlay({
-        id: `main-context-tip:${pane.id}`,
-        ownerPaneId: pane.id,
-        kind: "tooltip",
-        escPriority: 10,
-        isOpen: () => Boolean(contextUsageTip && (!contextUsageTip.trigger || contextUsageTip.trigger === contextInfoBtn)),
-        containsPath: path => pathContainsNode(path, contextUsageTip?.node) || pathContainsNode(path, contextInfoBtn),
-        close: (reason, event) => {
-          if (!contextUsageTip || (contextUsageTip.trigger && contextUsageTip.trigger !== contextInfoBtn)) return false;
-          if (reason === "escape") event?.preventDefault?.();
-          closeContextUsageTip();
-          return true;
-        }
-      }),
-      registerOverlay({
-        id: `main-claude-usage:${pane.id}`,
-        ownerPaneId: pane.id,
-        kind: "tooltip",
-        escPriority: 10,
-        isOpen: () => Boolean(claudeUsageState?.tip),
-        containsPath: path => pathContainsNode(path, claudeUsageState?.tip) || pathContainsNode(path, claudeUsageBtn),
-        close: (reason, event) => {
-          if (!claudeUsageState?.tip) return false;
-          if (reason === "escape") event?.preventDefault?.();
-          closeClaudeUsageTip();
-          return true;
-        }
-      }),
-      registerOverlay({
-        id: `main-model-menu:${pane.id}`,
-        ownerPaneId: pane.id,
-        kind: "model-menu",
-        escPriority: 40,
-        isOpen: () => !modelMenu.hidden,
-        isFocused: activeEl => Boolean(activeEl && (modelMenu.contains(activeEl) || modelBtn.contains(activeEl))),
-        containsPath: path => pathContainsNode(path, modelMenu) || pathContainsNode(path, modelBtn),
-        close: (reason, event) => {
-          if (modelMenu.hidden) return false;
-          if (reason === "escape") event?.preventDefault?.();
-          closeModelMenu();
-          if (reason === "escape") modelBtn.focus?.({ preventScroll: true });
-          return true;
-        }
-      }),
-      registerOverlay({
-        id: `main-skill-menu:${pane.id}`,
-        ownerPaneId: pane.id,
-        kind: "skill-menu",
-        escPriority: 45,
-        isOpen: () => !skillMenu.hidden,
-        containsPath: path => pathContainsNode(path, skillMenu) || pathContainsNode(path, prompt),
-        close: (reason, event) => {
-          if (skillMenu.hidden) return false;
-          if (reason === "escape") event?.preventDefault?.();
-          closeSkillMenu();
-          return true;
-        }
-      })
-    );
-
-    return {
-      refs,
-      composerScroll: hostComposerScroll,
-      observeNodes: () => [form, composerArea],
-      isComposerReady: () => !disposed && prompt.isConnected && !prompt.disabled && !threadReadOnly(),
-      focusComposer: ({ allowEmpty = true } = {}) => focusPromptEnd(prompt, { allowEmpty }),
-      updateComposer: options => updateComposer(options),
-      renderQueueArea: () => renderQueueArea(),
-      renderGoalStatus: () => renderGoalStatus(),
-      clearSubmittedInput: (payload, clearPrompt) => {
-        if (payload) clearSubmittedDraft(payload, clearPrompt);
-      },
-      restoreDraftFromRecovery: record => {
-        if (record?.id && record?.action) return recoverFailedInput(record);
-        restoreDraft(draftKey());
-        resizeComposerInput();
-      },
-      updateContextUsage: () => updateContextUsage(),
-      closeMenus: options => {
-        if (!options?.keepModel) closeModelMenu();
-        if (!options?.keepSkill) closeSkillMenu();
-        if (!options?.keepContextUsage && contextUsageTip?.trigger === contextInfoBtn) closeContextUsageTip();
-      },
-      refitMenus: () => refitComposerMenus(),
-      sendMessage: () => sendMessage(),
-      stopGeneration: () => stopGeneration(),
-      onRebind: () => {
-        closeModelMenu();
-        closeSkillMenu();
-      },
-      onResize: () => {
-        resizeEditorInput(prompt);
-        refitComposerMenus();
-      },
-      onHidden: () => {
-        closeModelMenu();
-        closeSkillMenu();
-      },
-      dispose: () => {
-        if (disposed) return;
-        disposed = true;
-        for (const unregister of unregisterHostOverlays.splice(0)) unregister();
-        lifecycleAbort.abort();
-        hostComposerScroll?.dispose?.();
-        clearComposerAttachments({ resetDisabled: true });
-        composerArea.remove();
-      }
-    };
-  }
-
-  const dom = {
-    form, prompt, addBtn, optimizeBtn, contextInfoBtn, fastBtn, modelBtn, modelMenu, skillMenu,
-    skillMenuId, ownershipRetryBtn, ownershipReleaseBtn, queuedArea, scheduledArea, goalArea,
-    pendingArea, approvalArea, metricsNode
-  };
-
-  const isDisposed = () => disposed;
-  const isScopeValid = () => !disposed && !pageLeaving && !!ownerScope && privateInputScope(session) === ownerScope;
-  const activeThread = () => pane.state.thread?.id === threadId ? pane.state.thread : null;
-  const isMissing = () => isSessionMissing(pane.state.lifecycle);
-  const isReadOnly = () => {
-    const t = activeThread();
-    return !connected || isMissing() || !t || t.sideThreadClosed === true
-      || (t.ephemeral !== false && isSideThreadExpired(t))
-      || isThreadOwnedElsewhere(t) || threadReadOnly(threadId);
-  };
-  const isComposerReady = () => {
-    const t = activeThread();
-    return !disposed && pane.visible && !document.hidden && !pageLeaving
-      && !isMissing()
-      && !!t && !t.sideThreadClosed && !(t.ephemeral !== false && isSideThreadExpired(t))
-      && !isThreadOwnedElsewhere(t)
-      && !threadReadOnly(threadId) && prompt.isConnected && !prompt.disabled
-      && !prompt.closest("[hidden],[inert]") && !document.querySelector("dialog[open]");
+    backendSelect,
+    attachmentNote,
+    attachmentsRoot: attachments.root
   };
 
   function effectiveModelId() {
+    if (!fixedThread) return currentModelId();
+    const id = getThreadId();
     const t = activeThread();
-    return state.selectedModel || t?.model || modelDefaults.model || models[0]?.model || "";
+    if (state.selectedModel) return state.selectedModel;
+    if (id && !t) return "";
+    return t?.model || modelDefaults.model || models[0]?.model || "";
   }
 
   function effectiveEffort() {
+    if (!fixedThread) return currentEffort();
+    const id = getThreadId();
     const t = activeThread();
+    if (state.selectedEffort) return state.selectedEffort;
+    if (id && !t) return "";
     const model = modelForId(effectiveModelId());
-    return state.selectedEffort || t?.reasoningEffort || defaultModelEffort(model, modelDefaults.reasoningEffort) || "";
+    return t?.reasoningEffort || defaultModelEffort(model, modelDefaults.reasoningEffort) || "";
   }
 
   function cancelPendingFocus() {
@@ -885,36 +515,35 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   function tryTransferFocus() {
     if (!focusPending || !isComposerReady()) return;
     cancelPendingFocus();
-    if (document.hasFocus?.() === false) return;
+    if (!canTakeFocus()) return;
     if (!focusPromptEnd(prompt, { allowEmpty: true })) prompt.focus({ preventScroll: true });
   }
 
-  function focusSessionComposer() {
-    if (disposed || !pane.visible) return;
+  function focusSessionComposer({ allowEmpty = true } = {}) {
+    if (disposed || !pane.visible) return false;
+    if (!fixedThread) {
+      return canTakeFocus() ? focusPromptEnd(prompt, { allowEmpty }) : false;
+    }
     focusPending = true;
     document.addEventListener("pointerdown", cancelPendingFocus, true);
     document.addEventListener("keydown", cancelPendingFocus, true);
     tryTransferFocus();
+    return true;
   }
 
-  const attachments = createComposerAttachmentsController({
-    form,
-    prompt,
-    onChange: () => { sendController.rememberDraft(); updateSessionComposer(); },
-    notice,
-    onPreview: (trigger, img) => openImagePreview(trigger, img),
-    allowUnifiedStagedInputs: () => session?.capabilities?.unifiedStagedInputs === true,
-    allowStagedVideoPreview: () => session?.capabilities?.stagedVideoPreview === true,
-    allowFileInputs: () => session?.capabilities?.localFileInput === true,
-    prepareAccess: prepareRemoteTunnelAccess,
-    allowDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true && pane.backend === "codex",
-    canReadDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true
-  });
+  const dom = {
+    form, prompt, addBtn, permissionsBtn, optimizeBtn, contextInfoBtn, fastBtn, modelBtn,
+    modelMenu, skillMenu, skillMenuId, ownershipRetryBtn, ownershipReleaseBtn, queuedArea,
+    scheduledArea, goalArea, pendingArea, approvalArea, metricsNode, claudeUsageBtn, projectSelect
+  };
 
   const auxController = createSessionAuxController({
     pane,
-    threadId,
-    ownerScope,
+    capabilities,
+    getThreadId,
+    isCreating,
+    getOwnerScope,
+    getDraftKey,
     dom,
     state,
     attachments,
@@ -923,16 +552,26 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     isMissing,
     isReadOnly,
     activeThread,
+    activePaneBackend,
+    activePaneInstanceId,
+    goalComposerReason: options => sendController.goalComposerReason(options),
+    getPendingReceipt: () => sendController.currentPendingReceipt(),
+    canTakeFocus,
     draftSnapshot: () => sendController.draftSnapshot(),
     rememberDraft: () => sendController.rememberDraft(),
-    restoreDraft: () => sendController.restoreDraft(),
-    updateComposer: options => updateSessionComposer(options)
+    restoreDraft: key => sendController.restoreDraft(key),
+    updateComposer: options => updateSessionComposer(options),
+    syncMainMetrics: capabilities?.recordDiagnostics === true ? () => syncComposerMetrics(metricsNode) : null,
+    resetMainMetrics: capabilities?.recordDiagnostics === true ? () => resetComposerMetrics() : null
   });
 
   const sendController = createSessionSendController({
     pane,
-    threadId,
-    ownerScope,
+    capabilities,
+    getThreadId,
+    isCreating,
+    getOwnerScope,
+    getDraftKey,
     dom,
     state,
     attachments,
@@ -940,7 +579,11 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     isScopeValid,
     isReadOnly,
     activeThread,
+    activePaneBackend,
+    activePaneInstanceId,
     effectiveModelId,
+    effectiveEffort,
+    canTakeFocus,
     updateComposer: options => updateSessionComposer(options),
     renderPendingArea: () => auxController.renderPendingArea(),
     loadScheduledMessages: () => auxController.loadScheduledMessages()
@@ -948,7 +591,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
   const menuController = createSessionMenuController({
     pane,
-    threadId,
+    capabilities,
+    getThreadId,
+    isCreating,
+    getDraftKey,
     dom,
     state,
     attachments,
@@ -956,9 +602,13 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     isDisposed,
     isReadOnly,
     activeThread,
-    goalComposerReason: () => sendController.goalComposerReason(),
+    activePaneBackend,
+    activePaneInstanceId,
+    goalComposerReason: options => sendController.goalComposerReason(options),
+    hasPendingReceipt: () => sendController.hasPendingReceipt(),
     effectiveModelId,
     effectiveEffort,
+    canTakeFocus,
     rememberDraft: () => sendController.rememberDraft(),
     updateComposer: options => updateSessionComposer(options),
     triggerCompaction: () => sendController.triggerCompaction(),
@@ -975,7 +625,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     setSelectedGoal: value => { state.selectedGoal = value || null; },
     getSelectedScheduledAt: () => state.selectedScheduledAt,
     setSelectedScheduledAt: value => { state.selectedScheduledAt = Number.isSafeInteger(value) && value > 0 ? value : null; },
-    getScope: () => JSON.stringify([ownerScope, threadId]),
+    getScope: () => JSON.stringify([getOwnerScope(), getDraftKey()]),
     onInput: (event, options) => handleSessionPromptInput(event, options),
     onTokenRemoved: () => {
       sendController.rememberDraft();
@@ -985,18 +635,104 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   });
 
   mountContextUsageFor(contextInfoBtn, {
-    getTokenUsage: () => pane.state.thread?.tokenUsage || null,
-    prompt
+    getTokenUsage: () => {
+      const t = activeThread();
+      return t?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null);
+    },
+    prompt,
+    tooltipId: semanticIds ? "context-usage-tooltip" : ""
   });
+  if (capabilities?.claudeUsage === true && claudeUsageBtn) {
+    mountClaudeUsage(claudeUsageBtn, prompt);
+  }
+  (composerTooltips || setComposerTooltips(installComposerTooltips()));
+
+  const composerScroll = capabilities?.composerScroll === true
+    ? mountComposerScroll({ form, prompt, messages: pane.refs?.messages, skillMenu, modelMenu })
+    : null;
+
+  if (permissionsBtn) {
+    permissionsBtn.onchange = () => void changeComposerPermissions();
+    // 权限菜单沿用 Select 自带的点击开关；这里只读取 Claude/Antigravity 模式，避免同一次点击打开后又被关闭。
+    permissionsBtn.addEventListener("click", () => {
+      const backend = activePaneBackend();
+      if (backend === "claude" || backend === "antigravity") void loadInstancePermissionCatalog(activePaneInstanceId());
+    }, { signal: lifecycleAbort.signal });
+    const permissionKeydown = permissionsBtn.onkeydown;
+    permissionsBtn.onkeydown = event => {
+      permissionKeydown?.(event);
+      const backend = activePaneBackend();
+      if ((backend === "claude" || backend === "antigravity") && ["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) {
+        void loadInstancePermissionCatalog(activePaneInstanceId());
+      }
+    };
+  }
+  if (backendSelect) backendSelect.onchange = changeCreationBackend;
+  if (projectSelect) projectSelect.onchange = changeCreationProject;
+
+  // 用户要求当前会话存在后台任务时，编辑框显示强调色发光描边，并为编辑区内的所有提示文字添加“后台任务执行中，”前缀。
+  function hasBackgroundTasksNow() {
+    if (capabilities?.backgroundTasksIndicator !== true) return false;
+    const id = getThreadId();
+    const t = activeThread();
+    if (isCreating() || !connected || !id || t?.id !== id) return false;
+    if (typeof sessionMenu !== "undefined" && typeof sessionMenu?.hasBackgroundTasks === "function") {
+      return sessionMenu.hasBackgroundTasks() === true;
+    }
+    return normalizeBackgroundTasks(t?.backgroundTaskItems, t?.backgroundTasks).length > 0;
+  }
+
+  function withBackgroundTaskPlaceholder(text, hasTasks) {
+    const prefix = "后台任务执行中，";
+    const value = typeof text === "string" ? text : "";
+    if (!hasTasks || !value || value.startsWith(prefix)) return value;
+    return `${prefix}${value}`;
+  }
 
   function updateSessionComposer({ followEnd = false } = {}) {
     if (disposed) return;
+    if (updatingComposer) {
+      pendingComposerUpdate = { followEnd: Boolean(pendingComposerUpdate?.followEnd || followEnd) };
+      return;
+    }
+    updatingComposer = true;
+    try {
+      do {
+        const passFollowEnd = pendingComposerUpdate ? Boolean(pendingComposerUpdate.followEnd || followEnd) : followEnd;
+        pendingComposerUpdate = null;
+        followEnd = false;
+        runUpdateSessionComposerPass({ followEnd: passFollowEnd });
+      } while (!disposed && pendingComposerUpdate);
+    } finally {
+      updatingComposer = false;
+      pendingComposerUpdate = null;
+    }
+  }
+
+  function runUpdateSessionComposerPass({ followEnd = false } = {}) {
+    if (disposed) return;
+    pane.callbacks?.onBeforeComposerUpdate?.({ pane, refs, state });
+
+    const id = getThreadId();
+    const creating = isCreating();
     const t = activeThread();
     const missing = isMissing();
-    const composerMode = resolveSessionComposerMode(pane.state.lifecycle, t);
+    const subagentView = !fixedThread
+      && (pane.state.relatedView?.kind === "subagent"
+        || relatedSessionView?.kind === "subagent"
+        || t?.viewKind === "subagent");
+    const mainExpiredBeforeLoad = !fixedThread && !creating && !!id && sideThreadExpired(id);
+    const composerMode = subagentView ? "closed"
+      : mainExpiredBeforeLoad ? (t?.sideIdleReleased ? "idle_released_banner" : "expired_banner")
+      : creating || (!fixedThread && !id) ? "form"
+      : resolveSessionComposerMode(pane.state.lifecycle, t);
     const closed = composerMode === "closed";
     const expired = composerMode === "expired_banner" || composerMode === "idle_released_banner";
     const ownedElsewhere = composerMode === "ownership_banner";
+
+    const bgTasks = hasBackgroundTasksNow();
+    // 用户要求仅在当前对应会话存在实时后台任务时点亮编辑框发光描边；切换会话、新建会话、断线或任务归零后立即熄灭。
+    form.classList?.toggle("has-background-tasks", bgTasks);
 
     form.hidden = composerMode !== "form";
     expiredBanner.hidden = !expired;
@@ -1008,83 +744,295 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         : "该会话已结束，当前仅可查看已保留的消息。";
     }
     ownershipBanner.hidden = !ownedElsewhere;
-    ownershipReleaseBtn.hidden = missing || !ownedElsewhere || !isThreadReleasableElsewhere(t, session);
+    pendingArea.hidden = subagentView;
+    sendController.syncOwnershipButtons();
 
+    // 先恢复当前会话的 Fast 缓存及保存状态，再决定发送按钮是否等待该会话的 Fast 写入。
+    sendController.updateFastButton();
+
+    resizeEditorInput(prompt, { followEnd });
+    auxController.renderGoalStatus();
+    auxController.renderQueueArea();
+    auxController.renderScheduledArea();
+    pane.updateScrollControl?.();
+
+    const backend = activePaneBackend();
+    const instanceId = activePaneInstanceId();
+    const sessionTypeEnabled = sessionInstanceEnabled(instanceId);
     const active = pane.isActiveThread();
-    const activity = receiptActivityForThread(threadId);
+    let activity = id ? receiptActivityForThread(id) : (creating ? receiptActivityForThread(null) : null);
+    const activeSubmission = state.sendingSubmission || activity?.sending || null;
+    // 用户要求修复 AGY 已有回复/思考中仍持续显示“同步中…”：同步阶段一旦本轮回复/思考到达，或目标会话已加载且进入执行/消息可见，
+    // 必须在计算 busySending / attachments / sendBtn 禁用态之前立即释放，避免本次渲染遗留禁用态。
+    if (activeSubmission?.phase === "syncing"
+        && sendSyncSatisfied(activeSubmission, { creating, selectedId: id, thread: t, turns: pane.state.turns, active })) {
+      activeSubmission.release?.();
+      activity = id ? receiptActivityForThread(id) : (creating ? receiptActivityForThread(null) : null);
+    }
     const busySending = state.sending || !!activity?.busy;
     const busyStopping = state.stopping || !!activity?.stopping;
     const readOnly = isReadOnly();
-
-    prompt.disabled = readOnly || closed;
-    attachments.setDisabled(readOnly || busySending || busyStopping);
-    resizeEditorInput(prompt, { followEnd });
-
-    const currentModel = modelForId(effectiveModelId());
-    const modelLabel = currentModel?.displayName || effectiveModelId() || "选择模型";
-    const effortLabel = effortLabels[effectiveEffort()] || "";
-    const btnText = effortLabel ? `${modelLabel} · ${effortLabel}` : modelLabel;
-    if (modelBtn.textContent !== btnText) modelBtn.textContent = btnText;
-    modelBtn.disabled = readOnly;
-    addBtn.disabled = readOnly;
+    const deleting = id ? threadDeletionLocked(id) : false;
+    const editingMsg = capabilities?.allowEdit === true ? editingMessage : null;
+    const editingQueued = capabilities?.queuedEdit === true ? editingQueuedMessage : null;
+    const editing = !!editingMsg || !!editingQueued;
 
     const text = promptPlainText(prompt);
-    const goalAllowed = supportsSessionGoalComposer(t);
-    const rawTypedGoal = goalAllowed ? parseGoalPrefix(text) : null;
-    const typedGoal = rawTypedGoal && !state.selectedSkills.some(skill => (skill._offset ?? 0) < rawTypedGoal.end)
-      ? rawTypedGoal : null;
-    const goalMode = goalAllowed && (!!state.selectedGoal || !!typedGoal);
+    const cmdCtx = { creating, threadId: id, thread: t, instanceId, projectId: projectSelect?.value || "" };
+    const backendGoalReady = backend === "claude" ? claudeCommandSupported("goal", cmdCtx)
+      : backend === "antigravity" ? antigravityCommandSupported("goal", cmdCtx)
+      : true;
+    const goalAllowed = backendGoalReady && supportsSessionGoalComposer(t, { creating, fixedThread });
+    const typedGoal = resolveTypedGoalPrefix(text, {
+      backend,
+      backendGoalReady,
+      selectedSkills: state.selectedSkills,
+      unsupportedGoalControl: antigravityUnsupportedGoalControl
+    });
+    const goalMode = (goalAllowed && !!state.selectedGoal) || !!typedGoal;
     const effectivePrompt = composerPrompt(
       typedGoal && !state.selectedGoal ? text.slice(typedGoal.end) : text,
       state.selectedSkills,
       goalMode
     );
-    const hasPayload = !!effectivePrompt || attachments.hasAttachments();
-    const goalReason = goalMode ? sendController.goalComposerReason() : "";
-    const scheduledMode = !goalMode && !!state.selectedScheduledAt;
-    const compactionSendReason = compactionLocked(threadId) && !goalMode && !scheduledMode
-      ? compactionQueueSendReason(threadId) : "";
-    const hasPendingReceipt = sendController.hasPendingReceipt();
-    const compactingActive = compactionInProgress(currentCompaction(threadId), threadId);
-    const canStop = !goalMode && (active || compactingActive) && (!hasPayload || hasPendingReceipt)
-      && !busySending && !busyStopping && !readOnly;
-    const actionMode = canStop ? "stop" : "send";
-    if (sendBtn.dataset.action !== actionMode) {
-      sendBtn.dataset.action = actionMode;
-      sendBtn.replaceChildren(icon(canStop ? "stop" : "arrowUp"));
-    }
-    const stopLabel = compactingActive && !active ? "停止压缩" : "停止生成";
-    sendBtn.setAttribute("aria-label", canStop ? stopLabel : "发送消息");
-    sendBtn.title = canStop ? stopLabel : "发送消息";
-    sendBtn.disabled = readOnly || busySending || busyStopping || attachments.isLoading()
-      || (!canStop && (!hasPayload || !!compactionSendReason || !!goalReason || hasPendingReceipt));
-    sendStatus.textContent = busySending ? "发送中…" : busyStopping ? "正在停止…" : "";
+    const hasAttachments = attachments.hasAttachments();
+    const goalReason = goalMode ? sendController.goalComposerReason({ submitting: true }) : "";
+    const unsupportedProjectless = creating && !projectSelect?.value && !backendCapability("projectlessCreation", backend);
+    const compaction = id ? currentCompaction(id) : null;
+    const compacting = id ? compactionLocked(id) : false;
+    // 定时发送只是保存消息、到期才走普通发送：执行中或压缩中都能设置，不受下面的即时发送限制。
+    const scheduling = !editing && !goalMode && !!state.selectedScheduledAt;
+    const compactionSendReason = compacting && !goalMode && !editing && !scheduling ? compactionQueueSendReason(id) : "";
+    const queueOnly = !scheduling && backend !== "claude" && backend !== "antigravity"
+      && compacting && !goalMode && !editing && !compactionSendReason;
 
-    updateContextUsageFor(contextInfoBtn, t?.tokenUsage || null);
-    sendController.updateFastButton();
+    const unsupportedFiles = attachments.localInputsPayload().length > 0
+      && session?.capabilities?.localFileInput !== true;
+    const inputImages = attachments.imagesPayload();
+    const unifiedStaged = session?.capabilities?.unifiedStagedInputs === true;
+    const convertingStagedImages = !unifiedStaged && attachments.isConvertingStagedImages();
+    const stagedConversionNote = !unifiedStaged ? attachments.stagedImageConversionNote() : "";
+    const canAutoInlineStagedImages = !unifiedStaged
+      && !editing && !readOnly && !deleting && !busySending && !busyStopping && (creating || !!id)
+      && inputImages.some(image => image.staged)
+      && (backend === "claude" || backend === "antigravity")
+      && session?.capabilities?.desktopCodexImageInput === true
+      && attachments.canInlineStagedImages();
+    const adaptingStagedImages = convertingStagedImages || canAutoInlineStagedImages;
+    const unsupportedStagedImages = !unifiedStaged && !adaptingStagedImages && inputImages.some(image => image.staged)
+      && (backend === "claude" || backend === "antigravity" || session?.capabilities?.desktopCodexImageInput !== true);
+    const unsupportedImages = unsupportedStagedImages
+      || (!editing && inputImages.length > 0 && !backendCapability("imageInput", backend))
+      || (!!editingQueued?.imageEditing && inputImages.length > 0 && !queueCapability("queuedImageEditing", id, t));
+    const queueImageNote = editingQueued?.state === "editing"
+      && queuedEditHasOriginalImages(editingQueued) && !editingQueued.imageEditing
+      ? editingQueued.imageRemoval
+        ? "当前运行的服务仅支持删除原图；更新程序后可添加图片。"
+        : queueCapability("queuedImageEditing", id, t)
+          ? "部分原图片无法安全编辑，本次仅修改文字，原图片会保留。"
+          : "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。"
+      : "";
+
+    attachmentNote.textContent = unsupportedFiles
+      ? "当前远程服务尚不支持文件和文件夹发送，请更新服务；附件已保留。"
+      : adaptingStagedImages
+      ? "正在适配图片以供当前实例发送…"
+      : unsupportedStagedImages
+      ? stagedConversionNote || "原图仅支持在具备此能力的 Elves 本机 Codex 会话发送，图片已保留。"
+      : unsupportedImages
+      ? editingQueued
+        ? "当前运行的服务尚不支持编辑队列图片，修改已保留，请更新程序后再发送。"
+        : "当前运行的服务尚不支持图片发送，请更新程序后再发送。"
+      : queueImageNote;
+    attachmentNote.hidden = !unsupportedFiles && !adaptingStagedImages && !unsupportedImages && !queueImageNote;
+
+    const hasPendingReceipt = sendController.hasPendingReceipt();
+    // 用户要求压缩期间队列编辑与普通草稿一样可修改和发送，不能联动锁住输入框、附件或发送按钮；
+    // 但实例类型在设置中停用时必须同步禁用附件增删，与输入框和发送按钮保持一致。
+    attachments.setDisabled(!sessionTypeEnabled || readOnly || closed || deleting || busySending || busyStopping
+      || !!editingMsg || (editing && hasPendingReceipt) || editingQueued?.state === "starting"
+      || !!editingQueued?.hydrating || (!creating && !id));
+
+    menuController.syncAddMenuOptions();
+
+    // 用户要求从其他实例切换到 Claude/Antigravity 时仍能正常发送图片；先同步附件禁用态，再自动把暂存原图转为内联图。
+    if (canAutoInlineStagedImages) {
+      void attachments.inlineStagedImages({ silentStart: true });
+    }
+
+    const receiptSending = sendController.isReceiptSending(active);
+    const queuedEditAction = capabilities?.queuedEdit === true ? queuedEditSubmittingAction() : "";
+    const sendingLabel = state.sending
+      ? (state.sendingSubmission?.phase === "syncing" ? "同步中…" : "发送中…")
+      : receiptSending ? "发送中…"
+      : busyStopping ? "正在停止…"
+      : queuedEditAction === "cancelQueuedEdit" ? "处理中…"
+      : queuedEditAction === "editQueued" ? "发送中…" : "";
+    if (sendStatus.textContent !== sendingLabel) sendStatus.textContent = sendingLabel;
+
+    const claudeNativeQ = backend === "claude" && claudeNativeQueue(t, backend);
+    const compactingActive = id ? compactionInProgress(compaction, id) : false;
+    // 用户要求压缩执行中空输入显示停止；有正文或附件时仍可加入原生队列，旧 print 会话保留原停止行为。
+    // 用户要求排队取回后沿用普通发送图标和文案；空草稿不能误显示停止当前任务。
+    // 只有定时标记、还没有正文时仍按空输入处理，执行中保留停止按钮。
+    const action = (state.sending || receiptSending) ? "sending"
+      : (editingQueued || scheduling && (effectivePrompt || hasAttachments)) ? "send"
+      : (backend === "claude" && !claudeNativeQ && active && id) ? "stop"
+      : (!goalMode && !editing && (active || compactingActive)
+        && ((!effectivePrompt && !hasAttachments) || hasPendingReceipt) && id) ? "stop" : "send";
+    sendBtn.dataset.queuedEditState = editingQueued?.state || "";
+    const stopLabel = compacting ? "停止压缩" : "停止生成";
+    const sendLoading = action === "sending" || !!queuedEditAction;
+    if (sendBtn.dataset.action !== action || sendBtn.dataset.loading !== String(sendLoading)) {
+      sendBtn.dataset.action = action;
+      sendBtn.dataset.loading = String(sendLoading);
+      const indicator = sendLoading ? element("span", "spinner") : icon(action === "stop" ? "stop" : "arrowUp");
+      indicator.setAttribute("aria-hidden", "true");
+      sendBtn.replaceChildren(indicator);
+    }
+    sendBtn.setAttribute("aria-label", sendingLabel || (goalMode ? "创建目标"
+      : action === "stop" ? stopLabel : scheduling ? "设置定时发送" : queueOnly ? "发送到原生消息队列" : "发送消息"));
+    sendBtn.title = sendingLabel || (editingQueued ? "发送消息" : editingMsg ? "请先完成消息编辑"
+      : goalMode ? goalReason || "创建目标"
+      : action === "stop" ? stopLabel : scheduling ? `设置定时发送：${scheduledTimeLabel(state.selectedScheduledAt)}`
+      : queueOnly ? "加入原生消息队列，压缩完成后执行" : compactionSendReason || (active ? "发送补充消息" : "发送消息"));
+    if (convertingStagedImages) sendBtn.title = "正在适配图片，请稍候";
+    else if (unsupportedStagedImages) sendBtn.title = stagedConversionNote || "原图仅支持在具备此能力的 Elves 本机 Codex 会话发送";
+    else if (unsupportedImages) sendBtn.title = "当前服务版本尚不支持图片发送，请先更新程序";
+    if (unsupportedFiles) sendBtn.title = "请更新远程服务后发送文件和文件夹";
+    if (unsupportedProjectless) sendBtn.title = "当前服务版本尚不支持无项目会话，请先更新程序或选择已有项目";
+    sendBtn.setAttribute("aria-busy", String(busySending || busyStopping || receiptSending));
+
+    const blockedBy = !sessionTypeEnabled && action !== "stop" ? "backend-disabled"
+      : editingMsg ? "message-edit"
+      : editingQueued?.state === "starting" || editingQueued?.hydrating ? "queue-edit-loading"
+      : deleting ? "delete"
+      : busySending ? "busy"
+      : busyStopping ? "stopping"
+      // 保存档位仅防止新消息抢先提交，停止当前任务无需等待 Fast/权限请求。
+      : action !== "stop" && permissionsBtn?.dataset?.saving === "true" ? "permissions-saving"
+      : action !== "stop" && sendController.isFastWriting() ? "fast-saving"
+      : action !== "stop" && compactionSendReason
+        ? (compaction?.deviceId && compaction.deviceId !== session?.device?.id ? "compaction-scope"
+          : compaction?.state === "unknown" ? "compaction-unknown"
+          : compaction?.state === "pending" && !compaction.acknowledged && !compaction.nativeConfirmed
+            ? "compaction-pending" : "compaction-unsupported")
+      : !connected ? "offline"
+      : !scheduling && backend === "claude" && !claudeNativeQ && active && action !== "stop" ? "claude-running"
+      // 历史会话已保存当前模型时可直接续发；没有完整目录也不能强制用户先打开模型选择器。
+      : backend === "claude" && !modelsLoadedAt && !(t?.model || (!fixedThread && currentThreadDisplay()?.model)) && action !== "stop" ? "claude-models"
+      : readOnly || closed ? "read-only"
+      : unsupportedImages ? "images-unsupported"
+      : unsupportedFiles ? "files-unsupported"
+      : unsupportedProjectless ? "project-required"
+      : goalReason ? "goal"
+      : attachments.isLoading() ? "images-loading"
+      : action !== "stop" && hasPendingReceipt ? "pending-receipt"
+      : action !== "stop" && !effectivePrompt && !hasAttachments ? "empty"
+      : !creating && (!id || t?.id !== id) ? "thread-not-loaded"
+      : "ready";
+    sendBtn.disabled = blockedBy !== "ready";
+
+    if (capabilities?.recordDiagnostics === true) {
+      const diagnosticState = JSON.stringify([getOwnerScope(), id || null, blockedBy, pageLeaving, connected, stream?.readyState]);
+      if (diagnosticState !== composerDiagnosticState) {
+        setComposerDiagnosticState(diagnosticState);
+        recordRuntimeDiagnostic("composer.state", {
+          blockedBy,
+          draftChars: effectivePrompt.length,
+          attachmentCount: attachments.snapshot().length
+        });
+      }
+    }
+
+    prompt.disabled = !sessionTypeEnabled || readOnly || closed || deleting || !!editingMsg
+      || (editing && (busySending || hasPendingReceipt))
+      || editingQueued?.state === "starting" || !!editingQueued?.hydrating || (!creating && !id);
+
+    // 用户要求主会话和侧边队列编辑时仍可选择后续模型；执行中选择不写进排队消息，后续新发送才应用。
+    modelBtn.disabled = !sessionTypeEnabled || readOnly || closed || deleting
+      || (editing && (busySending || busyStopping || hasPendingReceipt || !connected));
+    if (backendSelect) {
+      backendSelect.disabled = !creating || readOnly || busySending || busyStopping || hasPendingReceipt;
+    }
+
+    // 用户要求当前会话存在后台任务时，编辑区内所有提示文字（只读、压缩、目标及各实例运行/空闲提示）统一加上“后台任务执行中，”前缀。
+    prompt.placeholder = withBackgroundTaskPlaceholder(
+      readOnly ? threadReadOnlyMessage(t)
+        : compacting && !editing && !goalMode
+          ? (queueOnly ? "继续输入，发送后会排队等待压缩完成…" : "可继续编辑草稿，压缩期间暂不能发送…")
+        : goalMode && goalAllowed ? goalComposerPlaceholder
+        : backend === "claude" ? (active ? (claudeNativeQ
+            ? (t?.capabilities?.remoteQueue === true ? "继续输入，消息会排队等待发送…" : "继续输入，消息会进入 Claude 原生队列…")
+            : "Claude 正在执行，可停止后发送新消息…") : "给 Claude 发送消息…")
+        : backend === "antigravity" ? (active ? "继续输入，消息会排队等待发送…" : "给 Antigravity 发送消息，输入 / 选择命令…")
+        : active ? (t?.serviceSide === true ? "继续输入，消息会排队等待当前任务完成…" : "补充要求，会使用原生消息队列…")
+        : (capabilities?.promptPlaceholder || "给 Codex 发送消息，输入 / 选择命令或 Skill…"),
+      bgTasks
+    );
+
+    const modelId = effectiveModelId();
+    const matchedModel = modelForId(modelId);
+    const effort = effectiveEffort();
+    const modelName = matchedModel?.displayName || modelId
+      || (modelsPromise || (id && !t) ? "正在读取模型…" : "模型信息暂不可用");
+    const modelChange = !fixedThread ? claudePendingSetting("model") : null;
+    const effortChange = !fixedThread ? claudePendingSetting("effort") : null;
+    const nativeChange = (!state.selectedModel && modelChange) || (!state.selectedEffort && effortChange);
+    const nativeChangeState = nativeChange
+      ? (nativeChange.state === "confirmation" ? "待确认"
+        : nativeChange.state === "confirming" ? "确认中" : "待生效")
+      : "";
+    const effortText = effort ? effortLabels[effort] || effort : "";
+    const modelViewSig = JSON.stringify([modelName, effortText, nativeChangeState]);
+    // 展示内容未变时不重建 modelBtn 子节点，避免流式 updateComposer 期间无谓重建 DOM 及干扰悬停提示。
+    if (modelBtn.dataset?.modelViewSig !== modelViewSig) {
+      if (modelBtn.dataset) modelBtn.dataset.modelViewSig = modelViewSig;
+      modelBtn.replaceChildren(element("span", "model-name", modelName));
+      if (effortText) modelBtn.append(document.createTextNode(" "), element("span", "model-effort", effortText));
+      if (nativeChangeState) modelBtn.append(document.createTextNode(" "), element("span", "model-effort muted", nativeChangeState));
+    }
+    const modelTitle = (modelLoadError || `模型：${modelName}${effortText ? ` · 思考深度：${effortText}` : ""}`)
+      + (nativeChangeState ? ` · ${nativeChangeState}，原生确认后生效` : "");
+    if (modelBtn.dataset?.modelTitle !== modelTitle) {
+      if (modelBtn.dataset) modelBtn.dataset.modelTitle = modelTitle;
+      modelBtn.title = modelTitle;
+      if (typeof composerTooltips !== "undefined") composerTooltips?.update?.(modelBtn, modelTitle);
+    }
+
     sendController.updateOptimizationButton();
-    if (readOnly) menuController.closeOwnedOverlays("owner-readonly", { keepContextUsage: !ownedElsewhere && !expired && !closed });
-    auxController.renderQueueArea();
-    auxController.renderScheduledArea();
-    auxController.renderGoalStatus();
+    updateContextUsageFor(contextInfoBtn, t?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null));
+    if (!skillMenu.hidden) menuController.renderSkillMenu();
+    if (readOnly) {
+      const keepReadOnlyTips = !ownedElsewhere && !expired && !closed;
+      menuController.closeOwnedOverlays("owner-readonly", { keepContextUsage: keepReadOnlyTips, keepClaudeUsage: keepReadOnlyTips });
+    }
+    menuController.refitMenus();
     auxController.renderPendingArea();
     auxController.renderApprovals();
     auxController.fitApprovalArea();
     auxController.syncMetricsPolling();
+
+    pane.callbacks?.onAfterComposerUpdate?.({ pane, refs, state });
     pane.syncTabState();
     tryTransferFocus();
   }
 
   function handleSessionPromptInput(event, { preserveCanonical = false } = {}) {
+    // 用户要求末尾输入仍保持光标可见；撤销/重做沿用已恢复的滚动位置，不能当作新输入跟随。
     const followEnd = !["historyUndo", "historyRedo"].includes(event?.inputType);
     if (!preserveCanonical) forgetPromptCanonicalText(prompt);
     if (!preserveCanonical && prompt.querySelector("div,p")) {
       const selection = promptSelection(prompt), text = promptDomText(prompt);
       syncSelectedSkillsFromPrompt(prompt);
       writePromptContent(prompt, text);
-      setPromptSelection(prompt, selection.start, selection.end, selection);
+      if (document.activeElement === prompt) {
+        setPromptSelection(prompt, selection.start, selection.end, selection);
+      }
     }
     if (event?.isComposing) {
+      // 中文输入法组合态下仍先持久化当前文本草稿，防止切换/刷新丢字，同时延后 Skill/尾换行规范化。
+      sendController.rememberDraft();
       updateSessionComposer({ followEnd });
       menuController.closeSkillMenu();
       return;
@@ -1112,6 +1060,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   };
 
   prompt.addEventListener("click", event => {
+    // 禁用态编辑框不响应点击修改定时时间，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
     if (event.target?.closest?.(".inline-scheduled") && prompt.getAttribute("aria-disabled") !== "true") {
       auxController.openSchedulePicker();
     } else {
@@ -1121,7 +1070,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   prompt.onkeyup = event => {
     if (event.isComposing) return;
     if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)
-        || skillMenu.hidden && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+        || (skillMenu.hidden && ["ArrowUp", "ArrowDown"].includes(event.key))) {
       menuController.updateSkillMenu();
     }
   };
@@ -1140,10 +1089,21 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       event.preventDefault();
       suppressHistoryBeforeInputUntil = Date.now() + 80;
       const redo = event.key.toLowerCase() === "y" || event.shiftKey;
-      prompt.editHistory?.[redo ? "redo" : "undo"]();
+      const handled = prompt.editHistory?.[redo ? "redo" : "undo"]();
+      // 用户要求参考 Codex App：输入历史已回到取回基线时，再按 Ctrl+Z 自动将当前排队编辑放回原队列位置；
+      // 长按 repeat 只持续撤销文字，不自动连环放回队列，避免误操作。
+      if (capabilities?.queuedEdit === true && !redo && !handled && !event.repeat) void undoQueuedMessageEdit();
       return;
     }
     if (menuController.handleSlashKeydown(event)) return;
+    // 用户要求参考 Codex App：空输入框且无弹出菜单打开时，按上方向键快捷取回最后一条可编辑的排队消息。
+    if (capabilities?.queuedEdit === true && event.key === "ArrowUp" && !event.repeat
+        && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+        && !activePopup && skillMenu.hidden !== false && modelMenu.hidden !== false
+        && maybeEditLastQueuedMessageFromKeydown()) {
+      event.preventDefault();
+      return;
+    }
     if (["Backspace", "Delete"].includes(event.key)
         && removeAdjacentPromptToken(prompt, event.key === "Backspace" ? -1 : 1)) {
       event.preventDefault();
@@ -1162,13 +1122,14 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   };
 
   prompt.onbeforeinput = event => {
-    if (isReadOnly()) { event.preventDefault(); return; }
+    if (isReadOnly() || prompt.disabled) { event.preventDefault(); return; }
     if (!event.isComposing && !prompt.editHistory?.composing
         && ["historyUndo", "historyRedo"].includes(event.inputType)) {
       event.preventDefault();
       if (Date.now() <= suppressHistoryBeforeInputUntil) return;
       const undo = event.inputType === "historyUndo";
-      prompt.editHistory?.[undo ? "undo" : "redo"]();
+      const handled = prompt.editHistory?.[undo ? "undo" : "redo"]();
+      if (capabilities?.queuedEdit === true && undo && !handled) void undoQueuedMessageEdit();
       return;
     }
     prompt.editHistory?.begin(event.inputType, false);
@@ -1193,20 +1154,30 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   };
 
   prompt.onpaste = event => {
-    if (isReadOnly()) { event.preventDefault(); return; }
+    if (isReadOnly() || prompt.disabled) { event.preventDefault(); return; }
+    // 用户要求图片、文件、目录可粘贴；独立客户端补读 CF_HDROP，网页只读取本次剪贴板授予的对象。
     if (attachments.handleLocalPaste(event)) return;
     if (attachments.handleImagePaste(event)) return;
     event.preventDefault();
     const text = (event.clipboardData?.getData("text/plain") || "").replace(/\r\n?/g, "\n");
+    // 连续快速粘贴超长文本时，若前序附件仍在读取中则提示等待，避免穿透折叠把巨型文本塞入编辑框。
     if (text.length >= LONG_PASTE_TEXT_THRESHOLD && attachments.isLoading()) {
       notice("附件正在读取，请稍后再粘贴长文本", true);
       return;
     }
     const start = prompt.selectionStart, end = prompt.selectionEnd;
     const beforeValue = prompt.value;
+    const pasteBindingEpoch = pane.bindingEpoch;
+    const pasteQueuedEdit = capabilities?.queuedEdit === true ? editingQueuedMessage : null;
+    const pasteEditingMessage = capabilities?.allowEdit === true ? editingMessage : null;
     if (attachments.shouldFoldPastedText(text)) {
+      // 用户要求超长粘贴文本自动折叠为文件附件；仅未触发折叠（如被条件跳过）且会话与编辑模式均未变化时回退插入，
+      // 期间若用户继续打字则按最新光标位置插入，避免过期选区覆写正文。
       void attachments.foldPastedTextToAttachment(text).then(folded => {
-        if (folded || disposed || isReadOnly() || prompt.disabled) return;
+        if (folded || disposed || pasteBindingEpoch !== pane.bindingEpoch
+            || (capabilities?.queuedEdit === true && editingQueuedMessage !== pasteQueuedEdit)
+            || (capabilities?.allowEdit === true && editingMessage !== pasteEditingMessage)
+            || isReadOnly() || prompt.disabled) return;
         const insertStart = prompt.value === beforeValue ? start : prompt.selectionStart;
         const insertEnd = prompt.value === beforeValue ? end : prompt.selectionEnd;
         prompt.setRangeText(text, Math.min(insertStart, prompt.value.length), Math.min(insertEnd, prompt.value.length), "end");
@@ -1219,38 +1190,64 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     handleSessionPromptInput(event, { preserveCanonical: true });
   };
 
-  prompt.oninput = event => handleSessionPromptInput(event, {
-    preserveCanonical: (!event?.isComposing && ["insertParagraph", "insertLineBreak"].includes(event?.inputType))
-      || event?._elvesCanonicalUpdated === true
-  });
+  prompt.oninput = event => {
+    // 仅当规范文本已由前置程序化编辑（非组合态 Enter/beforeinput 换行或右键菜单 setRangeText）同步更新时才保留 promptCanonicalText；
+    // 原生 Ctrl+X 剪切（deleteByCut）、未经 onpaste 的原生粘贴及组合态原生换行均直接改写 DOM 而未更新规范文本，必须清除旧缓存，防止还原被删内容。
+    handleSessionPromptInput(event, {
+      preserveCanonical: (!event?.isComposing && ["insertParagraph", "insertLineBreak"].includes(event?.inputType))
+        || event?._elvesCanonicalUpdated === true
+    });
+    // 用户要求缩短首条消息的等待：开始输入时提前启动 Claude CLI（见 composer/warm.js）。
+    if (capabilities?.warmOnInput === true) warmSessionOnInput();
+  };
   prompt.addEventListener("compositionstart", () => prompt.editHistory?.startComposition(), { signal: lifecycleAbort.signal });
   prompt.addEventListener("compositionend", event => {
     prompt.editHistory?.endComposition();
     handleSessionPromptInput(event);
   }, { signal: lifecycleAbort.signal });
 
-  // 初始载入草稿
-  sendController.restoreDraft();
-  updateSessionComposer();
+  // 初始载入草稿（有绑定键时才恢复，主面板初始处于空欢迎页不覆盖空输入）；
+  // 若由 conversation-pane.js 延迟触发首次更新（等待 Object.assign(refs, ...) 完成），此处不提前执行。
+  if (getDraftKey()) sendController.restoreDraft();
+  if (options?.deferInitialUpdate !== true) updateSessionComposer();
 
   return {
+    state,
+    attachments,
     refs,
+    composerScroll,
     observeNodes: () => [form, composerArea],
     isComposerReady,
     focusComposer: focusSessionComposer,
     updateComposer: updateSessionComposer,
+    draftKey: getDraftKey,
+    draftSnapshot: () => sendController.draftSnapshot(),
+    rememberDraft: () => sendController.rememberDraft(),
+    restoreDraft: key => sendController.restoreDraft(key),
     renderQueueArea: () => auxController.renderQueueArea(),
     renderGoalStatus: () => auxController.renderGoalStatus(),
     clearSubmittedInput: (payload, options) => sendController.clearSubmittedInput(payload, options),
     restoreDraftFromRecovery: (payload, options) => sendController.restoreDraftFromRecovery(payload, options),
-    updateContextUsage: () => updateContextUsageFor(contextInfoBtn, activeThread()?.tokenUsage || null),
+    updateContextUsage: () => updateContextUsageFor(contextInfoBtn, activeThread()?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null)),
     closeMenus: options => menuController.closeMenus(options),
+    closeModelMenu: () => menuController.closeModelMenu(),
+    closeSkillMenu: () => menuController.closeSkillMenu(),
     refitMenus: () => menuController.refitMenus(),
+    fitApprovalArea: () => auxController.fitApprovalArea(),
+    cancelOptimization: () => sendController.cancelPendingOptimization(),
+    activateOptimization: () => sendController.activateOptimization(),
     canRetryFailedTurn: (turn, lastRealTurn, backend) => sendController.canRetryFailedTurn(turn, lastRealTurn, backend),
     isRetryingTurn: id => sendController.isRetryingTurn(id),
     retryFailedTurn: turnId => sendController.retryFailedTurn(turnId),
     sendMessage: () => sendController.sendMessage(),
     stopGeneration: () => sendController.stopGeneration(),
+    syncMetrics: () => auxController.syncMetricsPolling(),
+    resetMetrics: () => auxController.resetMetrics(),
+    onRebind: () => {
+      menuController.closeMenus();
+      sendController.onRebind();
+      auxController.onRebind();
+    },
     onThreadLoaded: () => {
       updateSessionComposer();
       if (!auxController.isScheduledLoaded() && pane.visible) void auxController.loadScheduledMessages();
@@ -1308,8 +1305,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       cancelPendingFocus();
       menuController.dispose();
       lifecycleAbort.abort();
+      composerScroll?.dispose?.();
       auxController.dispose();
       sendController.dispose();
+      attachments.clear({ resetDisabled: true });
       attachments.dispose();
       composerArea.remove();
     }

@@ -5,12 +5,16 @@ import { createModalDialog } from "../../ui/dialog.js";
 import {
   closeDateTimePicker, createDateTimePicker, setDateTimeBounds, setDateTimeInvalid, setDateTimeValue
 } from "../../ui/datetime.js";
-import { $, button, element } from "../../ui/dom.js";
+import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { notice } from "../../ui/notice.js";
 import { closeComposerMenus, mutate, renderSidebar, updateComposer } from "../../core/actions.js";
-import { busy, connected, nativeConnectionVersion, pageLeaving, selectedId, selectionToken, selectionVersion, session, stopping, thread } from "../../core/state.js";
+import {
+  canMainPaneTakeFocus, getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
+  readMainComposerState, readMainSessionState
+} from "../../core/pane-registry.js";
+import { busy, connected, nativeConnectionVersion, pageLeaving, session, stopping } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { api, receiptResultState } from "../api.js";
@@ -20,14 +24,12 @@ import { failedInputRecoveries, inputDraftEmpty, persistInputDraft, recoveryGene
 import { restoreDraft } from "./draft-restore.js";
 import { queuedMessageInputDraft } from "./input-content.js";
 import { ensureScheduledPromptSpacing, promptSelection, setPromptSelection } from "./prompt-editor.js";
-import { composerAttachmentsLoading } from "../../attachments.js";
 import { pending, reportMutationError } from "../conversation/pending-state.js";
 import { beginReceiptActivity, captureReceiptOwner } from "../conversation/receipt-context.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { renderSelectedSkills } from "./selected-skills.js";
-import { scheduledTimeLabel, selectedScheduledAt, setSelectedScheduledAt } from "./scheduled-state.js";
-import { selectedGoal } from "../goal/state.js";
+import { scheduledTimeLabel, setSelectedScheduledAt } from "./scheduled-state.js";
 import { privateInputScope, threadReadOnly } from "../session/capabilities.js";
 
 let scheduledMessages = [], scheduledRequest = null, scheduledLoadedThread = null, scheduledLoadedScope = null;
@@ -40,15 +42,15 @@ const renderedByRoot = new WeakMap(), noScheduledMessages = [];
 // 输入区上下文从上到下固定为普通队列、定时消息、目标，视觉上从底部向上即目标、定时消息、队列。
 const statusLabels = { running: "发送中", error: "发送失败", unknown: "结果待确认" };
 function scheduledScope() {
-  return JSON.stringify([privateInputScope(session), nativeConnectionVersion, selectedId, selectionVersion]);
+  return JSON.stringify([privateInputScope(session), nativeConnectionVersion, readMainSessionState().selectedId, readMainSessionState().selectionVersion]);
 }
 function editingSupported() { return session?.capabilities?.scheduledMessageWithdrawal === true; }
 function editBlock(message) {
   if (!editingSupported()) return "当前服务版本不支持编辑定时消息";
   if (!connected || threadReadOnly()) return "当前会话不可编辑";
-  if (!message || message.threadId !== selectedId) return "定时消息已被删除或已发送";
+  if (!message || message.threadId !== readMainSessionState().selectedId) return "定时消息已被删除或已发送";
   if (message.canEdit !== true) return message.editDisabledReason || "定时消息已进入发送流程，无法编辑";
-  if (busy || stopping || pending || composerAttachmentsLoading()) return "请等待当前操作完成后再取回";
+  if (busy || stopping || pending || getMainPaneAttachments()?.isLoading?.() === true) return "请等待当前操作完成后再取回";
   if (editingMessage || editingQueuedMessage) return "请先完成当前消息编辑";
   return "";
 }
@@ -89,13 +91,18 @@ function ensureDialog() {
       if (input) setDateTimeInvalid(input, false);
       dialogPromptSelection = null; dialogRestorePrompt = false;
       if (!sameScope) return true;
-      if (restore?.prompt === $("#prompt") && restore?.prompt?.isConnected && !restore.prompt.disabled) {
+      const mainPrompt = getMainPaneRef("prompt");
+      if (restore?.prompt && restore.prompt === mainPrompt && canMainPaneTakeFocus(restore.prompt)) {
         // 用户要求空输入时光标在定时标签后，有内容时标签置顶且保留原编辑位置；复用目标的正文/Skill 边界换算。
         // 等原生 dialog 关闭并完成默认焦点恢复后再还原选区，避免 focus 把光标重新放到标签前。
         restore.prompt.focus({ preventScroll: true });
         const selection = restore.selection;
         setPromptSelection(restore.prompt, selection.start, selection.end, selection);
-      } else (dialogTrigger?.isConnected ? dialogTrigger : $("#prompt"))?.focus({ preventScroll: true });
+      } else if (dialogTrigger?.isConnected && canMainPaneTakeFocus(mainPrompt)) {
+        dialogTrigger.focus({ preventScroll: true });
+      } else if (mainPrompt && canMainPaneTakeFocus(mainPrompt)) {
+        mainPrompt.focus({ preventScroll: true });
+      }
       return true;
     },
   });
@@ -156,18 +163,23 @@ function ensureDialog() {
   return dialog;
 }
 
+export function getScheduledMessageDialog() {
+  return scheduledDialog;
+}
+
 export function openScheduledMessagePicker() {
   if (!scheduledMessagesSupported()) return;
-  if (selectedGoal) {
+  const composerState = readMainComposerState();
+  if (composerState.selectedGoal) {
     notice("目标模式不支持定时发送，请先取消目标模式。", true);
     return;
   }
-  if (!selectedId || !thread || threadReadOnly() || !connected) {
+  if (!readMainSessionState().selectedId || !readMainSessionState().thread || threadReadOnly() || !connected) {
     notice("请先打开可编辑的已有会话。", true);
     return;
   }
   // 时间输入框会接管焦点，必须在打开弹窗前保存正文位置，而不是确认时间后重新读取。
-  const prompt = $("#prompt"), selection = prompt ? promptSelection(prompt) : null;
+  const prompt = getMainPaneRef("prompt"), selection = prompt ? promptSelection(prompt) : null;
   closeComposerMenus();
   closePopup();
   closeDateTimePicker();
@@ -181,9 +193,10 @@ export function openScheduledMessagePicker() {
   setDateTimeInvalid(input, false);
   const min = minScheduledAt(), max = maxScheduledAt();
   setDateTimeBounds(input, { min, max });
-  setDateTimeValue(input, selectedScheduledAt && selectedScheduledAt >= min ? selectedScheduledAt : min);
+  const currentScheduledAt = composerState.selectedScheduledAt;
+  setDateTimeValue(input, currentScheduledAt && currentScheduledAt >= min ? currentScheduledAt : min);
   open();
-  queueMicrotask(() => input.focus({ preventScroll: true }));
+  queueMicrotask(() => { if (dialog.open) input.focus({ preventScroll: true }); });
 }
 
 export async function openScheduledMessageEditor(message) {
@@ -248,7 +261,8 @@ async function restoreScheduledWithdrawal(record, result) {
     goalMode: null, scheduledAtMs: result.sendAtMs,
     scheduledMessage: { withdrawalId: record.id, model: source.model || "", reasoningEffort: source.reasoningEffort || "",
       ...(source.permissionMode ? { permissionMode: source.permissionMode } : {}) } };
-  const visible = () => key === selectedId && !editingMessage && !editingQueuedMessage && !composerAttachmentsLoading();
+  const visible = () => key === readMainSessionState().selectedId && !editingMessage && !editingQueuedMessage
+    && getMainPaneAttachments()?.isLoading?.() !== true;
   const current = () => visible() ? snapshotDraft() : storedDraft(key);
   if (current().scheduledMessage?.withdrawalId === record.id) {
     await persistInputDraft(key);
@@ -264,7 +278,7 @@ async function restoreScheduledWithdrawal(record, result) {
   if (!authorized()) return;
   failedInputRecoveries.set(recovery.id, recovery);
   const before = current();
-  const replaceable = () => inputDraftEmpty(current()) || visible() && record.selectionToken === selectionToken
+  const replaceable = () => inputDraftEmpty(current()) || visible() && record.selectionToken === readMainSessionState().selectionToken
     && JSON.stringify(current()) === JSON.stringify(record.draft);
   if (!replaceable()) { updateComposer(); return; }
   if (!inputDraftEmpty(before)) {
@@ -277,8 +291,11 @@ async function restoreScheduledWithdrawal(record, result) {
   storeDraft(key, draft);
   if (visible()) {
     restoreDraft(key);
-    $("#prompt").focus({ preventScroll: true });
-    setPromptSelection($("#prompt"), draft.text.length);
+    const mainPrompt = getMainPaneRef("prompt");
+    if (mainPrompt && canMainPaneTakeFocus(mainPrompt)) {
+      mainPrompt.focus({ preventScroll: true });
+      setPromptSelection(mainPrompt, draft.text.length);
+    }
   }
   await persistInputDraft(key);
   if (!authorized()) return;
@@ -323,12 +340,12 @@ export function retireScheduledMessageRead() {
   previous?.controller.abort();
 }
 
-export async function reloadScheduledMessages(threadId = selectedId, { onlyIfNeeded = false } = {}) {
+export async function reloadScheduledMessages(threadId = readMainSessionState().selectedId, { onlyIfNeeded = false } = {}) {
   if (!threadId) {
     retireScheduledMessageRead();
     scheduledMessages = []; scheduledLoadedThread = null; renderScheduledMessages(); return;
   }
-  if (document.hidden || pageLeaving || !connected || threadId !== selectedId || !scheduledMessagesSupported()) return;
+  if (document.hidden || pageLeaving || !connected || threadId !== readMainSessionState().selectedId || !scheduledMessagesSupported()) return;
   const scope = scheduledScope();
   // 同一轮前台恢复、选中会话和连接探测只补读一次；真实变更或写回执仍需要比在途快照更新的列表。
   if (scheduledRequest?.scope === scope) {
@@ -353,16 +370,15 @@ export async function reloadScheduledMessages(threadId = selectedId, { onlyIfNee
           scheduledLoadedThread = threadId;
           scheduledLoadedScope = scope;
           renderScheduledMessages();
-          if (thread?.id === threadId && Number.isSafeInteger(result.revision)
-              && result.revision >= (thread.scheduledMessageRevision ?? -1)) {
+          if (readMainSessionState().thread?.id === threadId && Number.isSafeInteger(result.revision)
+              && result.revision >= (readMainSessionState().thread.scheduledMessageRevision ?? -1)) {
             // 定时摘要更新后立即同步侧边标签；无定时消息时 null 与 { count: 0 } 视觉等价，未变不重复触发侧栏重绘。
             const normalizeSummary = value => (value && Number(value.count) > 0)
               ? { count: Number(value.count), nextSendAtMs: value.nextSendAtMs ?? null }
               : null;
-            const summaryChanged = JSON.stringify(normalizeSummary(thread.scheduledMessageSummary))
+            const summaryChanged = JSON.stringify(normalizeSummary(readMainSessionState().thread.scheduledMessageSummary))
               !== JSON.stringify(normalizeSummary(result.summary));
-            thread.scheduledMessageSummary = result.summary;
-            thread.scheduledMessageRevision = result.revision;
+            getMainConversationPane()?.applyScheduledMessagesSummary?.(result.summary, result.revision, { threadId });
             if (summaryChanged) renderSidebar();
           }
         } catch (error) {
@@ -378,17 +394,17 @@ export async function reloadScheduledMessages(threadId = selectedId, { onlyIfNee
   return request.promise;
 }
 
-export function renderScheduledMessages() {
-  const root = $("#scheduled-area");
+export function renderScheduledMessages(rootOverride = null) {
+  const root = rootOverride || getMainPaneRef("scheduledArea");
   if (!root) return;
   if (scheduledDialog?.open && dialogScope !== scheduledScope()) scheduledDialog.close();
-  const current = scheduledLoadedThread === selectedId && scheduledLoadedScope === scheduledScope()
+  const current = scheduledLoadedThread === readMainSessionState().selectedId && scheduledLoadedScope === scheduledScope()
     ? scheduledMessages : noScheduledMessages;
   const readOnly = threadReadOnly(), locked = !!(busy || stopping || pending || editingMessage || editingQueuedMessage
-    || composerAttachmentsLoading()), previous = renderedByRoot.get(root);
+    || getMainPaneAttachments()?.isLoading?.() === true), previous = renderedByRoot.get(root);
   const scope = scheduledScope();
   const signature = JSON.stringify([
-    scope, selectedId, connected, readOnly, locked,
+    scope, readMainSessionState().selectedId, connected, readOnly, locked,
     current.map(message => [
       message.id || "", message.status || "scheduled", message.sendAtMs ?? null,
       message.prompt || "", message.lastError || "", message.canCancel !== false, editBlock(message) || ""
@@ -413,7 +429,7 @@ export function renderScheduledMessages() {
     }
     return;
   }
-  renderedByRoot.set(root, { current, selectedId, connected, readOnly, locked, signature });
+  renderedByRoot.set(root, { current, selectedId: readMainSessionState().selectedId, connected, readOnly, locked, signature });
   root.hidden = !current.length;
   const openMenuId = activePopup?.trigger?.dataset.scheduledMessageMenu || "";
   const activeIds = new Set(current.map(message => message.id || ""));

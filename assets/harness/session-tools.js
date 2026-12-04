@@ -351,7 +351,7 @@ export function mountSessionTools(options) {
     }
     for (const record of targets) record.item.onClose?.();
   }
-  function clearContexts() {
+  function clearContexts(options = undefined) {
     closePanelPopup();
     finishDrag(false);
     // 批量清空全部上下文时直接销毁并移除节点，禁止逐个走 closeTab -> selectTab，
@@ -361,7 +361,7 @@ export function mountSessionTools(options) {
       context.active = null;
       context.expanded = false;
       for (const record of context.tabs.values()) {
-        record.renderer.dispose();
+        record.renderer.dispose(options);
         record.tab.remove();
         record.view.remove();
         closed.push(record);
@@ -380,7 +380,7 @@ export function mountSessionTools(options) {
       mobileTasks?.dispose();mobileTasks=null;
       mobileSubagents?.dispose();mobileSubagents=null;mobileOverlayActive=false;
       stopRequests.clear();
-      clearContexts(); authorizationKey = nextAuthorization;
+      clearContexts({ sync: false }); authorizationKey = nextAuthorization;
     }
     const next = identity(value);
     if (next !== contextKey || !currentContext) {
@@ -889,7 +889,7 @@ export function mountSessionTools(options) {
     }
     // 存在日期时间选择器或全局用量提示等外层浮层时，放行冒泡交由 global-input.js 先关闭浮层，不提前收起标签栏。
     if ((typeof activeDateTimePicker !== "undefined" && activeDateTimePicker)
-        || document.querySelector?.(".context-usage-tooltip, #context-usage-tooltip, .claude-usage-tooltip, #claude-usage-tooltip")) return;
+        || document.querySelector?.(".context-usage-tooltip, .claude-usage-tooltip")) return;
     // 用户取消会话标签的 Esc 收起；标签栏聚焦时也保持原页面，并阻止冒泡误操作主会话。
     if (["side", "subagent"].includes(activeRecord?.item.kind)) {
       event.stopPropagation();
@@ -994,12 +994,12 @@ export function mountSessionTools(options) {
       for (const record of closed) record.item.onClose?.();
     },
     close: () => desktop() ? hidePanel() : mobileSubagents ? mobileSubagents.back() : mobileTasks ? mobileTasks.back() : mobile?.close(),
-    dispose() {
+    dispose(options = undefined) {
       if (disposed) return;
       finishDrag(false); endHostWidthDrag();
       mobileTasks?.dispose();mobileTasks=null;
       mobileSubagents?.dispose();mobileSubagents=null;mobileOverlayActive=false;
-      stopRequests.clear();clearContexts(); mobile?.dispose(); disposed = true;
+      stopRequests.clear();clearContexts(options); mobile?.dispose(); disposed = true;
       observer?.disconnect(); desktopMedia.removeEventListener("change", syncLayout);
       toggle.remove(); dock.remove(); workspace.classList.remove("workspace-reader-open", "workspace-reader-resizing");
       workspace.style.removeProperty("--workspace-reader-width");

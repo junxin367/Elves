@@ -7,15 +7,18 @@ import { icon } from "../../ui/icons.js";
 import { createTextarea } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { reloadThread } from "../../core/actions.js";
-import { connected, selectedId, session, thread } from "../../core/state.js";
+import {
+  canMainPaneTakeFocus, getConversationPanesForThread, getMainPaneRef, readMainSessionState
+} from "../../core/pane-registry.js";
+import { connected, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
 import {
   editableGoalStatuses, fitGoalEditor, goalEditBaseline, goalEditDraft, goalEditPending,
-  goalEditPollTimer, goalEditReceiptRequest, goalStatusView, goalVersion, sameGoalEditBaseline,
+  goalEditPollTimer, goalEditReceiptRequest, goalStatusView, sameGoalEditBaseline,
   setGoalEditDraft, setGoalEditPending, setGoalEditPollTimer, setGoalEditReceiptRequest,
-  setGoalVersion, setNotifiedGoal, stopGoalLiveTimer, updateGoalLiveView, validGoalEditPayload
+  stopGoalLiveTimer, updateGoalLiveView, validGoalEditPayload
 } from "./state.js";
 import { isClaude, threadReadOnly } from "../session/capabilities.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
@@ -38,7 +41,7 @@ function scheduleGoalEditReceipt() {
     });
   }, 2000));
 }
-async function applyGoalEditReceipt(record, receipt) {
+async function applyGoalEditReceipt(record, receipt, { pane = null } = {}) {
   if (goalEditPending?.id !== record.id || record.deviceId !== session?.device.id) return "stale";
   receipt = { ...receipt, state: receiptResultState(receipt) };
   if (receipt.state === "pending") {
@@ -56,7 +59,7 @@ async function applyGoalEditReceipt(record, receipt) {
   if (receipt.state === "failed") {
     const error = Object.assign(new Error(receipt.result?.message || "原生目标更新未完成"),
       { code: receipt.result?.code || 503, operationState: "failed" });
-    if (error.code === 409 && selectedId === record.payload.threadId) {
+    if (error.code === 409 && readMainSessionState().selectedId === record.payload.threadId) {
       await reloadThread().catch(() => {});
     }
     renderGoalStatus();
@@ -71,7 +74,7 @@ async function applyGoalEditReceipt(record, receipt) {
       && receipt.result.threadId === record.payload.threadId) {
     setGoalEditDraft(null);
     renderGoalStatus();
-    if (selectedId === record.payload.threadId) await reloadThread();
+    if (readMainSessionState().selectedId === record.payload.threadId) await reloadThread();
     return "completed";
   }
   const operation = record.payload.operation ?? "edit";
@@ -88,14 +91,27 @@ async function applyGoalEditReceipt(record, receipt) {
     renderGoalStatus();
     throw new Error("目标操作回执内容无效。不会重复提交，请在桌面核对");
   }
-  if (selectedId === record.payload.threadId && thread?.id === record.payload.threadId
-      && sameGoalEditBaseline(thread.goal, {
-        objective: record.payload.expectedObjective, status: record.payload.expectedStatus,
-        createdAt: record.payload.expectedCreatedAt
-      })) {
-    setNotifiedGoal(updated);
-    setGoalVersion(goalVersion + 1);
-    thread.goal = updated;
+  const expectedBaseline = {
+    objective: record.payload.expectedObjective,
+    status: record.payload.expectedStatus,
+    createdAt: record.payload.expectedCreatedAt
+  };
+  const targetPanes = pane
+    ? [pane]
+    : (typeof getConversationPanesForThread === "function"
+      ? getConversationPanesForThread(record.payload.threadId, { includeMain: true }) : []);
+  // 先统一校验各面板基线，再以 broadcast: false 逐一更新，避免第 1 个面板广播提前改写第 2 个面板的 thread.goal 导致基线误拒。
+  const matchingPanes = targetPanes.filter(targetPane =>
+    targetPane?.state?.thread?.id === record.payload.threadId
+    && sameGoalEditBaseline(targetPane.state.thread.goal, expectedBaseline)
+  );
+  for (const targetPane of matchingPanes) {
+    targetPane.applyGoalUpdate?.(updated, {
+      threadId: record.payload.threadId,
+      matchBaseline: null,
+      render: !targetPane.primaryMain,
+      broadcast: false
+    });
   }
   if (goalEditDraft?.threadId === record.payload.threadId) setGoalEditDraft(null);
   renderGoalStatus();
@@ -127,8 +143,8 @@ async function resolveGoalEditReceipt() {
 function beginGoalEdit(goal) {
   // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 仅当轮只读展示，禁止编辑。
   if (goal?.source === "antigravity") return;
-  if (threadReadOnly() || !selectedId || thread?.id !== selectedId) return;
-  const pendingRecord = goalEditPending?.payload.threadId === thread?.id ? goalEditPending : null;
+  if (threadReadOnly() || !readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId) return;
+  const pendingRecord = goalEditPending?.payload.threadId === readMainSessionState().thread?.id ? goalEditPending : null;
   const baseline = goalEditBaseline(goal) || (pendingRecord ? {
     objective: pendingRecord.payload.expectedObjective,
     status: pendingRecord.payload.expectedStatus,
@@ -139,17 +155,17 @@ function beginGoalEdit(goal) {
     notice(threadReadOnly() ? "当前为只读访问，不能编辑目标" : "本机连接中断，不能编辑目标", true);
     return;
   }
-  if (goalEditDraft?.threadId === thread?.id) {
+  if (goalEditDraft?.threadId === readMainSessionState().thread?.id) {
     renderGoalEditor(goal, pendingRecord);
-    queueMicrotask(() => $("#goal-edit-input")?.focus());
+    queueMicrotask(() => { if ($("#goal-edit-dialog")?.open) $("#goal-edit-input")?.focus(); });
     return;
   }
   setGoalEditDraft({
-    threadId: thread.id, baseline,
+    threadId: readMainSessionState().thread.id, baseline,
     objective: pendingRecord?.payload.objective || baseline.objective
   });
   renderGoalStatus();
-  queueMicrotask(() => $("#goal-edit-input")?.focus());
+  queueMicrotask(() => { if ($("#goal-edit-dialog")?.open) $("#goal-edit-input")?.focus(); });
 }
 function cancelGoalEdit() {
   const dialog = $("#goal-edit-dialog");
@@ -157,13 +173,16 @@ function cancelGoalEdit() {
   if (dialog?.open) dialog.close("cancel");
   else dialog?.remove();
   renderGoalStatus();
-  queueMicrotask(() => $("#goal-area .goal-edit-button")?.focus());
+  queueMicrotask(() => {
+    const btn = getMainPaneRef("goalArea")?.querySelector?.(".goal-edit-button");
+    if (btn?.isConnected && canMainPaneTakeFocus(getMainPaneRef("prompt"))) btn.focus();
+  });
 }
 async function submitGoalEdit() {
   const draft = goalEditDraft;
-  if (!draft || goalEditPending || threadReadOnly(draft.threadId) || !connected || selectedId !== draft.threadId
-      || thread?.id !== draft.threadId) return;
-  if (!sameGoalEditBaseline(thread.goal, draft.baseline)) {
+  if (!draft || goalEditPending || threadReadOnly(draft.threadId) || !connected || readMainSessionState().selectedId !== draft.threadId
+      || readMainSessionState().thread?.id !== draft.threadId) return;
+  if (!sameGoalEditBaseline(readMainSessionState().thread.goal, draft.baseline)) {
     await reloadThread().catch(() => {});
     renderGoalStatus();
     notice("目标已发生变化，请重新打开后编辑", true);
@@ -180,8 +199,8 @@ async function submitGoalEdit() {
 async function changeGoalState(operation, goal) {
   // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 不支持暂停、恢复或清除。
   if (goal?.source === "antigravity") return;
-  const id = selectedId, baseline = goalEditBaseline(goal);
-  if (!baseline || thread?.id !== id || goalEditPending || goalEditDraft
+  const id = readMainSessionState().selectedId, baseline = goalEditBaseline(goal);
+  if (!baseline || readMainSessionState().thread?.id !== id || goalEditPending || goalEditDraft
       || threadReadOnly(id) || !connected) return;
   const payload = { threadId: id, operation, objective: baseline.objective,
     expectedCreatedAt: baseline.createdAt, expectedObjective: baseline.objective,
@@ -189,9 +208,9 @@ async function changeGoalState(operation, goal) {
   if (!validGoalEditPayload(payload)) return;
   if (operation === "delete" && !await confirmAction("删除目标",
     "删除当前目标？会话消息会保留。", "删除目标", true)) return;
-  if (selectedId !== id || thread?.id !== id || threadReadOnly(id) || !connected
+  if (readMainSessionState().selectedId !== id || readMainSessionState().thread?.id !== id || threadReadOnly(id) || !connected
       || goalEditPending || goalEditDraft) return;
-  if (!sameGoalEditBaseline(thread.goal, baseline)) {
+  if (!sameGoalEditBaseline(readMainSessionState().thread.goal, baseline)) {
     notice("目标已发生变化，请确认当前状态后再操作", true);
     return;
   }
@@ -212,7 +231,7 @@ async function submitGoalUpdate(payload) {
   }
 }
 function renderGoalEditor(goal, pendingRecord) {
-  const draft = goalEditDraft?.threadId === thread?.id ? goalEditDraft : null;
+  const draft = goalEditDraft?.threadId === readMainSessionState().thread?.id ? goalEditDraft : null;
   let dialog = $("#goal-edit-dialog");
   if (!draft) {
     if (dialog?.open) dialog.close("cancel");
@@ -300,13 +319,13 @@ function renderGoalEditor(goal, pendingRecord) {
   primaryActions.append(revert, cancel, save);
   actions.append(receiptActions, primaryActions);
 
-  const sync = (currentGoal = thread?.goal, currentRecord = goalEditPending?.payload.threadId === thread?.id ? goalEditPending : null) => {
+  const sync = (currentGoal = readMainSessionState().thread?.goal, currentRecord = goalEditPending?.payload.threadId === readMainSessionState().thread?.id ? goalEditPending : null) => {
     const bytes = new TextEncoder().encode(input.value.trim()).byteLength;
     const record = currentRecord;
     const controlPending = record && (record.payload.operation ?? "edit") !== "edit";
     title.textContent = controlPending ? "核对目标操作" : "编辑目标";
     const unavailable = !!record && record.deviceId !== session?.device.id;
-    if (goalEditDraft?.threadId === thread?.id) goalEditDraft.objective = input.value;
+    if (goalEditDraft?.threadId === readMainSessionState().thread?.id) goalEditDraft.objective = input.value;
     const charLimited = isClaude();
     const tooLong = charLimited ? input.value.trim().length > 4000 : bytes > 16 * 1024;
     count.textContent = charLimited ? `${input.value.trim().length} / 4,000`
@@ -340,18 +359,18 @@ function renderGoalEditor(goal, pendingRecord) {
   dialog.goalEditorSync = sync;
   modal.open();
   sync(goal, pendingRecord);
-  if (!input.disabled) input.focus();
+  if (!input.disabled && dialog.open) input.focus();
 }
-export function renderGoalStatus() {
-  const root = $("#goal-area");
+export function renderGoalStatus(rootOverride = null) {
+  const root = rootOverride || getMainPaneRef("goalArea");
   if (!root) { stopGoalLiveTimer(); return null; }
   const display = currentThreadDisplay(), goal = display?.goal;
-  const ready = thread?.id === selectedId && Object.hasOwn(thread, "goal");
+  const ready = readMainSessionState().thread?.id === readMainSessionState().selectedId && Object.hasOwn(readMainSessionState().thread, "goal");
   const objective = typeof goal?.objective === "string" ? goal.objective.trim() : "";
   const status = typeof goal?.status === "string" ? goal.status : "";
   const hasCurrentGoal = !!objective && !!status && status !== "complete";
-  const pendingRecord = goalEditPending?.payload.threadId === thread?.id ? goalEditPending : null;
-  const editing = !!goalEditDraft && goalEditDraft.threadId === thread?.id;
+  const pendingRecord = goalEditPending?.payload.threadId === readMainSessionState().thread?.id ? goalEditPending : null;
+  const editing = !!goalEditDraft && goalEditDraft.threadId === readMainSessionState().thread?.id;
   const signature = JSON.stringify([display?.id, objective, status, goal?.source ?? null, goal?.createdAt ?? null, goal?.reason ?? null, ready,
     threadReadOnly(), connected, editing, !!goalEditPending, !!goalEditDraft,
     pendingRecord ? [pendingRecord.id, pendingRecord.state, pendingRecord.deviceId === session?.device.id,
@@ -419,10 +438,10 @@ export function renderGoalStatus() {
   body.append(metrics);
   card.append(summary, body);
   const controls = element("div", "goal-controls");
-  const canEdit = !agyReadOnly && thread?.capabilities?.goalEdit !== false;
+  const canEdit = !agyReadOnly && readMainSessionState().thread?.capabilities?.goalEdit !== false;
   const canToggle = !agyReadOnly && goal?.source !== "claude"
-    && (thread?.capabilities?.goalPause !== false || thread?.capabilities?.goalResume !== false);
-  const canDelete = !agyReadOnly && thread?.capabilities?.goalClear !== false;
+    && (readMainSessionState().thread?.capabilities?.goalPause !== false || readMainSessionState().thread?.capabilities?.goalResume !== false);
+  const canDelete = !agyReadOnly && readMainSessionState().thread?.capabilities?.goalClear !== false;
   const edit = button("", pendingRecord ? "核对目标操作回执" : editing ? "继续编辑目标" : "编辑目标",
     () => beginGoalEdit(goal), "goal-edit-button");
   edit.replaceChildren(icon("edit"));

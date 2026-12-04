@@ -1,52 +1,83 @@
 // 可实例化会话写操作、草稿与辅助能力控制器（SessionSendController）：
-// 统一承载任意可写会话面板的草稿快照/恢复/清理、消息/目标/定时发送、停止生成或压缩、
+// 统一承载主会话与侧边会话面板的草稿快照/恢复/清理、消息/新建/目标/定时发送、停止生成或压缩、
 // Codex 末轮重试、提示词优化、Fast 模式切换、上下文压缩与外部占用重试/释放。
 
 import { validateRemoteReceipt } from "../../channels.js";
-import { mutate, resolvePending } from "../../core/actions.js";
-import { connected, nativeConnectionVersion, selectionToken, session } from "../../core/state.js";
+import { recordDiagnostic } from "../../diagnostics.js";
+import { permissionModeKnown } from "../../permissions.js";
+import { applyQueuedSendResult, loadModels, loadSidebar, mutate, resolvePending, selectThread } from "../../core/actions.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { connected, nativeConnectionVersion, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { isAndroidContainer } from "../../platform.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { notice } from "../../ui/notice.js";
+import { composerTooltips } from "../../ui/tooltip.js";
 import { api } from "../api.js";
 import {
-  compactContextForThread, compactionInProgress, compactionLocked, compactionQueueSendReason,
-  currentCompaction
+  compactContextForThread, compactionInProgress, compactionLocked, compactionModelChoice,
+  compactionQueueSendReason, currentCompaction
 } from "../conversation/compaction.js";
 import { clearThreadInlineError, setThreadInlineError } from "../conversation/history-state.js";
 import {
-  beginReceiptActivity, captureReceiptOwner, receiptActivityForThread, receiptNotice
+  beginReceiptActivity, captureReceiptOwner, receiptActivityForThread, receiptInView, receiptNotice
 } from "../conversation/receipt-context.js";
+import { pending } from "../conversation/pending-state.js";
 import { receiptById, receiptForPayload, retryReceipt } from "../conversation/receipt-registry.js";
+import { isVersionedQueueSnapshot } from "../conversation/session-model.js";
 import { flushStreamPacer } from "../conversation/stream-pacer.js";
 import { isRetryableTurnError } from "../conversation/turn-error.js";
+import { antigravityUnsupportedGoalControl, goalComposerReason as mainGoalComposerReason } from "../goal/composer.js";
 import { applyGoalComposerReceipt } from "../goal/composer-submission.js";
 import { goalComposerRecoveries } from "../goal/state.js";
+import { editingMessage } from "../messages/message-edit.js";
 import { messageCopyText } from "../messages/user-content.js";
 import { isQueuedSendResult } from "../queue/queue.js";
+import { submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { confirmSendDisplay, finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
+import { editingQueuedMessage } from "../queue/state.js";
+import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
+import { backendCapability, claudeNativeQueue } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
+import { currentThreadDisplay } from "../session/thread-cache.js";
+import { rememberThreadDisplay } from "../session/thread-display.js";
+import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 import {
   classifyInlineSendFailure, evaluateFastModePolicy, externalHolderLabelFor, isFastModelSupported,
-  isThreadOwnedElsewhere, isThreadReleasableElsewhere, maxScheduledAtMs, parseGoalPrefix,
+  isThreadOwnedElsewhere, isThreadReleasableElsewhere, maxScheduledAtMs, resolveTypedGoalPrefix,
   sessionHasUnfinishedGoal, supportsSessionGoalComposer
 } from "./composer-rules.js";
+import { codexCreationDefaultsState, creationProject } from "./creation-state.js";
 import {
   deleteDraft, failedInputRecoveries, inputDraftEmpty, matchingDraft,
-  persistSmallInputRecoveries, storeDraft, storedDraft, submittedDrafts
+  persistSmallInputRecoveries, recoveryGeneration, rememberQueuedMessageEdit,
+  scheduledMessageDrafts, storeDraft, storedDraft, submittedDrafts
 } from "./drafts.js";
+import { composerInputContent } from "./input-content.js";
 import { tokenCount } from "./metrics.js";
-import { modelForId, rememberRemoteFastPreference } from "./model-catalog.js";
-import { modelDefaults, modelLoadError, models, modelsLoadedAt } from "./options-state.js";
+import { modelContext, modelForId, rememberRemoteFastPreference } from "./model-catalog.js";
 import {
-  composerPrompt, promptPlainText, resizeEditorInput, setPromptSelection,
+  codexCreationDefaultsKey, loadCodexCreationDefaults, newAntigravityPermissionMode, newChatPreferenceScope,
+  newClaudePermissionMode, newCodexPermissionMode, rememberedNewChatModel,
+  rememberedNewChatSettings, selectCreatedThread
+} from "./new-chat-settings.js";
+import {
+  draftPermissionChoices, instancePermissionCatalogs, modelDefaults, modelLoadError, models, modelsLoadedAt,
+  remoteFastWrites, remoteFastWriting, selectedDraftFast, setRemoteFastState,
+  setRemoteFastWriting, setSelectedDraftFast
+} from "./options-state.js";
+import { catalogUsable } from "./skill-catalog.js";
+import { loadInstancePermissionCatalog } from "./permissions.js";
+import {
+  promptPlainText, resizeEditorInput, sameSkills, setPromptSelection,
   syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { openPromptOptimizationSettings } from "./prompt-optimization.js";
-import { submitScheduledMessage } from "./scheduled-message.js";
+import { reloadScheduledMessages, submitScheduledMessage } from "./scheduled-message.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
+import { prepareClaudeProjectCreation, sendSyncSatisfied } from "./send-state.js";
+import { beginSendTiming } from "./send-timing.js";
 
 function canOpenPromptOptimizationSettingsNow() {
   return !isAndroidContainer() && !matchMedia("(max-width: 760px)").matches
@@ -55,8 +86,11 @@ function canOpenPromptOptimizationSettingsNow() {
 
 export function createSessionSendController({
   pane,
-  threadId,
-  ownerScope,
+  capabilities = pane.capabilities || {},
+  getThreadId,
+  isCreating,
+  getOwnerScope,
+  getDraftKey,
   dom,
   state,
   attachments,
@@ -64,41 +98,107 @@ export function createSessionSendController({
   isScopeValid,
   isReadOnly,
   activeThread,
+  activePaneBackend,
+  activePaneInstanceId,
   effectiveModelId,
+  effectiveEffort,
+  canTakeFocus,
   updateComposer,
   renderPendingArea,
   loadScheduledMessages
 }) {
-  const { prompt, optimizeBtn, fastBtn, ownershipRetryBtn, ownershipReleaseBtn } = dom;
+  const {
+    prompt, optimizeBtn, fastBtn, ownershipRetryBtn, ownershipReleaseBtn,
+    permissionsBtn, projectSelect
+  } = dom;
 
-  let fastWriting = false;
-  let ownershipBusy = false;
-  let optimizing = null; // { id, originalText, originalSkills, state: "pending"|"optimized", signature }
-  const retryingTurnIds = new Set();
+  const isFastWritingNow = () => computeFastState().writing === true;
+  let ownershipOp = null; // { action: "retry"|"release", id }
+  let optimizing = null; // { id, bindingEpoch, scope, originalText, originalSkills, state: "pending"|"optimized", signature }
+  const retryingTurnKeys = new Set(); // `${threadId}:${turnId}`
+  const retryKeyFor = (threadId, turnId) => (threadId && turnId ? `${threadId}:${turnId}` : "");
+  const hasActiveRetryForThread = threadId => {
+    if (!threadId) return false;
+    const prefix = `${threadId}:`;
+    for (const key of retryingTurnKeys) if (key.startsWith(prefix)) return true;
+    return false;
+  };
+
+  const currentThreadId = () => getThreadId();
+  const creatingNow = () => capabilities.allowCreating === true && isCreating();
+  const currentKey = () => getDraftKey();
+  const currentScope = () => getOwnerScope();
+
+  function focusPromptEndIfAllowed(selectEnd = true) {
+    if (!canTakeFocus()) return false;
+    prompt.focus({ preventScroll: true });
+    if (selectEnd) setPromptSelection(prompt, prompt.value.length);
+    return true;
+  }
 
   function draftSnapshot() {
+    syncSelectedSkillsFromPrompt(prompt);
+    const key = currentKey();
     return {
       text: promptPlainText(prompt),
       skills: state.selectedSkills.map(skill => ({ ...skill })),
       attachments: attachments.snapshot(),
       goalMode: state.selectedGoal,
-      scheduledAtMs: state.selectedScheduledAt
+      scheduledAtMs: state.selectedScheduledAt,
+      ...(key && scheduledMessageDrafts.has(key) ? {
+        scheduledMessage: {
+          ...scheduledMessageDrafts.get(key),
+          model: state.selectedModel,
+          reasoningEffort: state.selectedEffort
+        }
+      } : {}),
+      ...(key && draftPermissionChoices.has(key) ? { permissionMode: draftPermissionChoices.get(key) } : {})
     };
   }
 
   function rememberSessionDraft() {
     if (!isScopeValid()) return;
+    const id = currentThreadId();
+    // 欢迎页/只读初始页没有激活的草稿，空编辑器不能覆盖已恢复的 $new 草稿。
+    if (!id && !creatingNow()) return;
+    if (capabilities.queuedEdit === true && editingQueuedMessage?.threadId === id) {
+      rememberQueuedMessageEdit();
+      return;
+    }
+    const key = currentKey();
+    if (!key) return;
     const draft = draftSnapshot();
+    const previous = storedDraft(key);
+    const changed = draft.text !== previous.text || !sameSkills(draft.skills, previous.skills)
+      || draft.skills.some((skill, index) => (skill._offset ?? 0) !== (previous.skills[index]?._offset ?? 0))
+      || draft.attachments.length !== previous.attachments.length
+      || draft.attachments.some((image, index) => ["kind", "name", "mime", "size", "dataUrl", "source", "url"]
+        .some(name => image[name] !== previous.attachments[index]?.[name])
+        || JSON.stringify(image.staged || null) !== JSON.stringify(previous.attachments[index]?.staged || null)
+        || JSON.stringify(image.files || []) !== JSON.stringify(previous.attachments[index]?.files || [])
+        || JSON.stringify(image.directories || []) !== JSON.stringify(previous.attachments[index]?.directories || []))
+      || (draft.goalMode || null) !== (previous.goalMode || null)
+      || (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null)
+      || JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null)
+      || (draft.permissionMode || null) !== (previous.permissionMode || null);
+    // 切换或卸载时，未编辑的本页旧稿不能覆盖其他页面已经保存的新稿。
+    if (!changed) return;
+    if (state.selectedGoal && previous.goalMode === state.selectedGoal) {
+      // 编辑后即使又改回相同文字，也属于新草稿，不能被旧回执清空。
+      state.selectedGoal = randomId();
+      draft.goalMode = state.selectedGoal;
+    }
     // storeDraft / deleteDraft 内部已自动调度 persistInputDraft，不再重复触发造成单次按键双倍写 IDB。
     if (inputDraftEmpty(draft)) {
-      deleteDraft(threadId);
+      deleteDraft(key);
     } else {
-      storeDraft(threadId, draft);
+      storeDraft(key, draft);
     }
   }
 
-  function restoreSessionDraft() {
-    const saved = storedDraft(threadId);
+  function restoreSessionDraft(overrideKey = null) {
+    const key = overrideKey || currentKey();
+    const saved = key ? storedDraft(key) : null;
     if (!saved) {
       state.selectedSkills = [];
       state.selectedGoal = null;
@@ -111,6 +211,11 @@ export function createSessionSendController({
     state.selectedSkills = Array.isArray(saved.skills) ? saved.skills.map(skill => ({ ...skill })) : [];
     state.selectedGoal = saved.goalMode || null;
     state.selectedScheduledAt = Number.isSafeInteger(saved.scheduledAtMs) && saved.scheduledAtMs > 0 ? saved.scheduledAtMs : null;
+    if (saved.scheduledMessage) {
+      // 定时任务回填后沿用原模型/深度，重开草稿也不能悄悄换成当前会话的其他设置。
+      state.selectedModel = saved.scheduledMessage.model || "";
+      state.selectedEffort = saved.scheduledMessage.reasoningEffort || "";
+    }
     writePromptContent(prompt, saved.text || "", state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt);
     attachments.setAttachments(Array.isArray(saved.attachments) ? saved.attachments : []);
     prompt.editHistory?.reset();
@@ -120,6 +225,8 @@ export function createSessionSendController({
   function restoreSessionDraftFromRecovery(payload, { dryRun = false } = {}) {
     if (isDisposed()) return true;
     if (attachments.isLoading()) return false;
+    if (capabilities.queuedEdit === true && editingQueuedMessage) return false;
+    if (capabilities.allowEdit === true && editingMessage) return false;
     const current = draftSnapshot();
     if (!inputDraftEmpty(current) && (!payload || !matchingDraft(current, payload))) return false;
     if (dryRun) return true;
@@ -128,26 +235,38 @@ export function createSessionSendController({
     return true;
   }
 
-  function clearSessionSubmittedInput(payload, { persistDelete = false } = {}) {
+  function clearSessionSubmittedInput(payload, { persistDelete = false, allowModelReset = true } = {}) {
     if (!payload) return;
-    if (persistDelete) {
-      if (matchingDraft(storedDraft(threadId), payload)) {
-        deleteDraft(threadId);
+    const key = payload.threadId || currentKey();
+    const scope = currentScope();
+    const choice = submittedDrafts.get(payload)?.modelChoice;
+    const backend = activePaneBackend();
+    // 用户要求拒绝原生模型切换后显示原模型；送达后交给原生设置状态展示，不保留已提交的本地覆盖值。
+    if (allowModelReset && choice && choice.version === state.modelChoiceVersion
+        && (backend === "claude" || backend === "antigravity")) {
+      if (state.selectedModel === choice.model) state.selectedModel = "";
+      if (state.selectedEffort === choice.effort) state.selectedEffort = "";
+    }
+    if (persistDelete && key) {
+      if (matchingDraft(storedDraft(key), payload)) {
+        deleteDraft(key);
       }
       let smallChanged = false;
       for (const [id, failed] of [...failedInputRecoveries.entries()]) {
-        if (failed?.payload?.threadId !== threadId || failed.deviceId !== session?.device?.id) continue;
-        if (failed.recoveryScope && failed.recoveryScope !== ownerScope) continue;
+        const failedKey = failed?.payload?.threadId || "";
+        if (failedKey !== key || failed.deviceId !== session?.device?.id) continue;
+        if (failed.recoveryScope && failed.recoveryScope !== scope) continue;
         if (!matchingDraft(failed.draft, payload)) continue;
         failedInputRecoveries.delete(id);
         if (failed.sessionRecovery) smallChanged = true;
-        else void recoveryStore.remove(failed.recoveryScope || ownerScope, "failed", id).catch(() => {});
+        else void recoveryStore.remove(failed.recoveryScope || scope, "failed", id).catch(() => {});
       }
       if (smallChanged) {
         try { persistSmallInputRecoveries(); } catch {}
       }
     }
     if (isDisposed() || attachments.isLoading()) return;
+    if (key && currentKey() !== key) return;
     if (!matchingDraft(draftSnapshot(), payload)) return;
     state.selectedSkills = [];
     state.selectedGoal = null;
@@ -159,15 +278,50 @@ export function createSessionSendController({
     updateComposer();
   }
 
-  function hasPendingReceipt() {
-    return !!receiptForPayload({ threadId })
-      || goalComposerRecoveries.get(threadId)?.recoveryState === "unknown";
+  function currentPendingReceipt() {
+    const id = currentThreadId();
+    if (creatingNow()) {
+      return receiptForPayload({
+        backend: activePaneBackend(),
+        instanceId: activePaneInstanceId(),
+        projectId: creationProject
+      }) || (!capabilities.fixedThread && pending?.invalid ? pending : null);
+    }
+    if (!id) return !capabilities.fixedThread && pending?.invalid ? pending : null;
+    return receiptForPayload({ threadId: id })
+      || (!capabilities.fixedThread && pending && receiptInView(pending) ? pending : null);
   }
 
-  function resolveGoalComposerBlockReason() {
+  function hasPendingReceipt() {
+    const id = currentThreadId();
+    if (currentPendingReceipt()) return true;
+    return !!id && goalComposerRecoveries.get(id)?.recoveryState === "unknown";
+  }
+
+  function isReceiptSending(active) {
+    const rec = currentPendingReceipt();
+    if (!rec || active || rec.invalid || rec.recoveryUnavailable) return false;
+    if (!(rec.agySending === true || (rec.receiptState === "pending" && ["send", "create", "editMessage", "setGoal"].includes(rec.action)))) {
+      return false;
+    }
+    if (rec.deviceId && rec.deviceId !== session?.device?.id) return false;
+    const scope = currentScope();
+    if (rec.operationScope && rec.operationScope !== scope) return false;
+    const id = currentThreadId();
+    if (rec.payload?.threadId) return rec.payload.threadId === id;
+    return creatingNow() && rec.selectionToken === pane.state.bindingToken;
+  }
+
+  function resolveGoalComposerBlockReason({ submitting = false } = {}) {
+    if (capabilities.fullGoalControls === true) {
+      return mainGoalComposerReason({ submitting });
+    }
+    const id = currentThreadId();
     const t = activeThread();
-    if (!supportsSessionGoalComposer(t)) return "当前会话不支持目标模式";
-    if (compactionLocked(threadId)) return "请等待上下文压缩完成后再设置目标";
+    if (!supportsSessionGoalComposer(t, { creating: creatingNow(), fixedThread: capabilities.fixedThread === true })) {
+      return "当前会话不支持目标模式";
+    }
+    if (compactionLocked(id)) return "请等待上下文压缩完成后再设置目标";
     if (sessionHasUnfinishedGoal(t)) return "当前会话已有未完成目标，请先停止或编辑现有目标";
     if (hasPendingReceipt()) return "请先核对上次提交回执，勿重复设置目标";
     return "";
@@ -176,29 +330,49 @@ export function createSessionSendController({
   // ---- 提示词优化 ----
   function cancelPendingOptimization() {
     if (optimizing?.state !== "pending") return;
-    const staleId = optimizing.id;
-    optimizing.state = "cancelled";
+    const stale = optimizing;
+    stale.state = "cancelled";
     optimizing = null;
-    void api("/api/action/cancelPromptOptimize", { requestId: staleId }, randomId()).catch(() => {});
+    // 切换设备授权后不得携带新授权凭据取消旧设备的优化请求，仅本地丢弃。
+    if (!stale.deviceId || stale.deviceId === session?.device?.id) {
+      void api("/api/action/cancelPromptOptimize", { requestId: stale.id }, randomId()).catch(() => {});
+    }
+  }
+
+  function optimizationScope() {
+    return JSON.stringify([currentKey(), capabilities.queuedEdit ? (editingQueuedMessage?.editId || null) : null]);
   }
 
   function updateOptimizationButton() {
+    if (!optimizeBtn) return;
+    // 提示词优化独立于当前会话所属实例（含 Antigravity 会话的输入区），执行时统一派发至设置中选定的 Codex 或 Claude 实例。
+    optimizeBtn.hidden = false;
     const supported = session?.capabilities?.promptOptimization === true;
+    const optScope = optimizationScope();
     const sig = JSON.stringify([promptPlainText(prompt), state.selectedSkills]);
-    if (optimizing?.state === "optimized" && optimizing.signature !== sig) optimizing = null;
+    if (optimizing?.state === "optimized" && (optimizing.scope !== optScope || optimizing.signature !== sig)) {
+      optimizing = null;
+    }
     if (optimizing?.state === "pending"
-        && (optimizing.signature !== sig || !supported || isReadOnly() || state.sending || state.stopping)) {
+        && (optimizing.scope !== optScope || optimizing.bindingEpoch !== pane.bindingEpoch
+          || optimizing.deviceId !== session?.device?.id
+          || optimizing.signature !== sig || !supported || isReadOnly() || prompt.disabled
+          || state.sending || state.stopping || hasPendingReceipt())) {
       cancelPendingOptimization();
     }
     const loading = optimizing?.state === "pending";
     const done = optimizing?.state === "optimized";
+    const id = currentThreadId();
+    const activity = id ? receiptActivityForThread(id) : (creatingNow() ? receiptActivityForThread(null) : null);
     optimizeBtn.dataset.state = loading ? "loading" : done ? "optimized" : "idle";
     optimizeBtn.setAttribute("aria-busy", String(loading));
-    optimizeBtn.disabled = !supported || isReadOnly() || state.sending || state.stopping || (!loading && !done && !promptPlainText(prompt).trim());
+    optimizeBtn.disabled = !supported || isReadOnly() || prompt.disabled || state.sending || state.stopping
+      || !!activity?.busy || !!activity?.stopping || hasPendingReceipt();
     const label = loading ? "取消提示词优化" : done ? "恢复原提示词" : "优化提示词";
     optimizeBtn.setAttribute("aria-label", label);
     optimizeBtn.title = supported
-      ? `${label}${session?.capabilities?.promptOptimizationSettings === true && !isAndroidContainer() ? "（右键设置）" : ""}`
+      ? `${label}${session?.capabilities?.promptOptimizationSettings === true
+        && !isAndroidContainer() && !matchMedia("(max-width: 760px)").matches ? "（右键设置）" : ""}`
       : "当前远程服务尚不支持提示词优化";
   }
 
@@ -214,21 +388,21 @@ export function createSessionSendController({
   }
 
   async function activateOptimization() {
-    if (session?.capabilities?.promptOptimization !== true || isReadOnly()) return;
+    if (session?.capabilities?.promptOptimization !== true || isReadOnly() || optimizeBtn.disabled) return;
     if (optimizing?.state === "pending") {
       cancelPendingOptimization();
       updateOptimizationButton();
       return;
     }
-    if (optimizing?.state === "optimized") {
+    const optScope = optimizationScope();
+    if (optimizing?.state === "optimized" && optimizing.scope === optScope) {
       const prev = optimizing;
       optimizing = null;
       state.selectedSkills = prev.originalSkills.map(s => ({ ...s }));
       writePromptContent(prompt, prev.originalText);
       rememberSessionDraft();
       updateComposer();
-      prompt.focus({ preventScroll: true });
-      setPromptSelection(prompt, prompt.value.length);
+      focusPromptEndIfAllowed(true);
       return;
     }
     const text = promptPlainText(prompt);
@@ -236,10 +410,21 @@ export function createSessionSendController({
     if (Array.from(text).length > 100000) { notice("提示词过长，无法优化", true); return; }
     const requestId = randomId();
     const origSkills = state.selectedSkills.map(s => ({ ...s }));
-    const record = { id: requestId, originalText: text, originalSkills: origSkills, state: "pending", signature: JSON.stringify([text, state.selectedSkills]) };
+    const record = {
+      id: requestId,
+      scope: optScope,
+      bindingEpoch: pane.bindingEpoch,
+      deviceId: session?.device?.id,
+      originalText: text,
+      originalSkills: origSkills,
+      state: "pending",
+      signature: JSON.stringify([text, state.selectedSkills])
+    };
     optimizing = record;
     updateOptimizationButton();
     const isCurrent = () => isScopeValid() && optimizing === record && record.state === "pending"
+      && optimizationScope() === record.scope && pane.bindingEpoch === record.bindingEpoch
+      && session?.device?.id === record.deviceId
       && record.signature === JSON.stringify([promptPlainText(prompt), state.selectedSkills]);
     try {
       const recentContext = recentOptimizationContext();
@@ -290,21 +475,17 @@ export function createSessionSendController({
       record.signature = JSON.stringify([promptPlainText(prompt), state.selectedSkills]);
       rememberSessionDraft();
       updateComposer();
-      const activeEl = document.activeElement;
-      const canFocus = pane.visible && prompt.isConnected && !prompt.disabled
-        && !prompt.closest?.("[hidden],[inert]") && !document.querySelector?.("dialog[open]")
-        && (!activeEl || activeEl === document.body || activeEl === document.documentElement || pane.root?.contains?.(activeEl));
-      if (canFocus) {
-        prompt.focus({ preventScroll: true });
-        setPromptSelection(prompt, prompt.value.length);
-      }
+      // 仅当本面板为当前活动可见面板时才聚焦与设选区，绝不抢占其他面板焦点或改写其选区。
+      focusPromptEndIfAllowed(true);
       notice(`提示词已优化，再次点击可恢复原文${result.totalTokens > 0 ? `。当前使用 ${tokenCount(result.totalTokens)} Token` : ""}`);
     } catch (error) {
       const stillCurrent = isCurrent();
       if (optimizing === record) {
         record.state = "cancelled";
         optimizing = null;
-        void api("/api/action/cancelPromptOptimize", { requestId }, randomId()).catch(() => {});
+        if (!record.deviceId || record.deviceId === session?.device?.id) {
+          void api("/api/action/cancelPromptOptimize", { requestId }, randomId()).catch(() => {});
+        }
       }
       if (stillCurrent) notice(error?.message || "提示词优化失败，原输入未改动", true);
     } finally {
@@ -316,110 +497,209 @@ export function createSessionSendController({
   optimizeBtn.onclick = () => void activateOptimization();
   optimizeBtn.oncontextmenu = event => {
     event.preventDefault();
+    // 触摸长按不触发 PC 右键设置，避免手机横屏时因视口变宽而改变原交互。
     if (event.pointerType !== "touch") void openPromptOptimizationSettings();
   };
   optimizeBtn.onpointerdown = event => {
     if (event.isPrimary && event.button === 0 && document.activeElement === prompt) event.preventDefault();
   };
 
-  // ---- Fast 模式（复用 composer-rules.js 单一权威判定）----
+  // ---- Fast 模式（复用 composer-rules.js 单一权威判定，统一覆盖已有会话与新建草稿）----
   function computeFastState() {
+    const creating = creatingNow();
+    const id = currentThreadId();
     const t = activeThread();
+    const backend = activePaneBackend();
     const modelId = effectiveModelId();
     if (session?.capabilities?.fastMode !== true
         || session?.capabilities?.serviceFastMode !== true
-        || pane.backend !== "codex" || !t || !modelId) {
-      return { visible: false, supported: false, canDisable: false, enabled: false, busy: false, reason: "" };
+        || backend !== "codex" || (!creating && !id) || !modelId) {
+      return { visible: false, supported: false, canDisable: false, enabled: false, busy: false, writing: false, reason: "" };
     }
-    const instanceId = conversationInstanceId(t);
-    const fastOwner = JSON.stringify([ownerScope, instanceId, nativeConnectionVersion]);
-    const directoryReady = modelDefaults.fastModeOwner === fastOwner && modelsLoadedAt > 0;
+    const instanceId = activePaneInstanceId();
+    const fastOwner = JSON.stringify([currentScope(), instanceId, nativeConnectionVersion]);
+    const directoryReady = modelDefaults.fastModeOwner === fastOwner && catalogUsable({ loadedAt: modelsLoadedAt });
     const availability = directoryReady ? modelDefaults.fastModeAvailability : null;
+    // 用户要求选择不支持 Fast 的模型时隐藏按钮；沿用实际请求模型及目录能力判断，切回支持模型后恢复原偏好。
     const modelSupported = isFastModelSupported(modelId, {
       fastModelAliases: modelDefaults.fastModelAliases,
       modelsList: models,
       lookupModel: modelForId
     });
+    const display = !creating && id && !capabilities.fixedThread ? currentThreadDisplay() : null;
+    const preference = creating
+      ? selectedDraftFast
+      : (t?.id === id && typeof t.fastMode === "boolean"
+        ? t.fastMode
+        : (display?.id === id && typeof display.fastMode === "boolean" ? display.fastMode : undefined));
     const policy = evaluateFastModePolicy({
       modelSupported,
       directoryReady,
       availability,
-      preference: t.fastMode,
+      preference,
       serviceFastMode: session.capabilities.serviceFastMode === true,
       modelLoadError
     });
+    const prefKey = !creating && id ? JSON.stringify([fastOwner, id]) : "";
+    // 仅按当前会话 prefKey 判定保存中，避免会话 A 的 Fast 写入阻塞切到会话 B 后的按钮与发送。
+    const writingNow = Boolean(prefKey && remoteFastWrites.has(prefKey));
+    const loadingNow = !writingNow && (!directoryReady || (policy.modelSupported && (availability?.available === null || (availability?.available === true && !policy.preferenceKnown))));
     return {
-      visible: policy.modelSupported || policy.canDisable,
+      visible: policy.modelSupported,
       supported: policy.supported,
       canDisable: policy.canDisable,
       enabled: policy.enabled,
-      busy: fastWriting || !directoryReady || (policy.modelSupported && (availability?.available === null || availability?.available === true && !policy.preferenceKnown)),
-      reason: policy.reason
+      busy: writingNow || loadingNow,
+      writing: writingNow,
+      reason: writingNow ? "正在保存 Fast 设置…" : policy.reason,
+      fastOwner,
+      prefKey
     };
   }
 
   function updateFastButton() {
     const fastState = computeFastState();
+    if (!capabilities.fixedThread) setRemoteFastState(fastState);
     fastBtn.hidden = !fastState.visible;
-    if (!fastState.visible) return;
-    fastBtn.setAttribute("aria-pressed", String(fastState.enabled));
+    const id = currentThreadId();
+    const instanceId = activePaneInstanceId();
+    if (!fastState.visible) {
+      fastBtn.disabled = true;
+      fastBtn.setAttribute("aria-pressed", "false");
+      fastBtn.setAttribute("aria-busy", "false");
+      fastBtn.title = fastState.reason || "";
+      if (typeof composerTooltips !== "undefined") composerTooltips?.update?.(fastBtn, fastBtn.title);
+      return fastState;
+    }
+    const pressed = fastState.enabled === true;
+    fastBtn.setAttribute("aria-pressed", String(pressed));
     fastBtn.setAttribute("aria-busy", String(fastState.busy));
-    fastBtn.disabled = (!fastState.supported && !fastState.canDisable) || fastWriting || isReadOnly()
+    // 用户要求编辑消息或队列草稿时也可选择 Fast；只锁实际保存、提交待确认及不可写状态，不以编辑标记禁用。
+    fastBtn.disabled = (!fastState.supported && !fastState.canDisable) || fastState.busy
+      || !connected || !sessionInstanceEnabled(instanceId) || isReadOnly()
+      || (id ? threadDeletionLocked(id) : false)
       || state.sending || state.stopping || hasPendingReceipt();
-    const label = fastState.enabled ? "关闭本会话 Fast" : "开启本会话 Fast";
+    const label = pressed || fastState.canDisable ? "关闭本会话 Fast" : "开启本会话 Fast";
     fastBtn.setAttribute("aria-label", label);
-    fastBtn.title = fastState.reason || label;
+    // 用户要求 Fast 保持现有即时切换流程，不得套用模型/思考深度等待任务结束的规则；这里只展示会话开关状态。
+    fastBtn.title = fastState.writing ? "正在保存 Fast 设置…"
+      : fastState.supported
+        ? (pressed ? "本会话 Fast 已开启，点击关闭" : "本会话 Fast 已关闭，点击开启")
+      : fastState.canDisable
+        ? `${fastState.reason ? `${fastState.reason}；` : ""}点击关闭本会话 Fast`
+      : (fastState.reason || label);
+    if (typeof composerTooltips !== "undefined") composerTooltips?.update?.(fastBtn, fastBtn.title);
+    return fastState;
   }
 
-  fastBtn.onclick = async () => {
-    const t = activeThread();
-    const model = effectiveModelId();
+  async function toggleFast() {
     const fastState = computeFastState();
-    if (!t || !model || fastWriting || isReadOnly() || state.sending || state.stopping || hasPendingReceipt()) return;
-    const nextEnabled = !(t.fastMode === true);
+    if (!fastState.visible || fastBtn.hidden || fastBtn.disabled || fastState.writing || isReadOnly()
+        || !connected || state.sending || state.stopping || hasPendingReceipt()) return;
+    if (creatingNow()) {
+      if (!fastState.supported && !fastState.canDisable) return;
+      setSelectedDraftFast(!selectedDraftFast);
+      updateComposer();
+      return;
+    }
+    const id = currentThreadId();
+    const model = effectiveModelId();
+    if (!id || !model) return;
+    const nextEnabled = !(fastState.enabled || fastState.canDisable);
     if (nextEnabled ? !fastState.supported : (!fastState.supported && !fastState.canDisable)) return;
-    const instanceId = conversationInstanceId(t);
-    fastWriting = true;
-    updateFastButton();
+    const instanceId = activePaneInstanceId();
+    const startScope = currentScope();
+    const startConnectionVersion = nativeConnectionVersion;
+    const prefKey = fastState.prefKey;
+    if (prefKey && remoteFastWrites.has(prefKey)) return;
+    const op = { key: prefKey, threadId: id };
+    if (prefKey) remoteFastWrites.set(prefKey, op);
+    setRemoteFastWriting(op);
+    updateComposer();
     try {
       const result = await mutate("setFast", {
-        backend: pane.backend,
-        ...(instanceId ? { instanceId } : {}),
-        threadId,
+        ...(capabilities.allowCreating ? modelContext() : { backend: activePaneBackend(), ...(instanceId ? { instanceId } : {}) }),
+        threadId: id,
         model,
         enabled: nextEnabled
       });
-      if (!isScopeValid()) return;
-      if (result?.threadId !== threadId || result?.model !== model || result?.supported !== true || result?.enabled !== nextEnabled) {
+      const sameOwner = isScopeValid() && currentScope() === startScope
+        && nativeConnectionVersion === startConnectionVersion && activePaneInstanceId() === instanceId;
+      if (!sameOwner) return;
+      if (result?.threadId !== id || result?.model !== model || result?.supported !== true || result?.enabled !== nextEnabled) {
         throw new Error("Fast 设置尚未确认，请重新读取会话");
       }
-      pane.state.fastModeVersion++;
-      pane.state.notifiedFastMode = nextEnabled;
-      if (pane.state.thread?.id === threadId) pane.state.thread = { ...pane.state.thread, fastMode: nextEnabled };
-      rememberRemoteFastPreference(threadId, nextEnabled);
-      pane.syncLiveStore?.({ broadcast: true });
+      rememberRemoteFastPreference(id, nextEnabled);
     } catch (error) {
-      if (isScopeValid()) notice(error?.message || "Fast 设置保存失败", true);
+      const sameOwner = isScopeValid() && currentScope() === startScope
+        && nativeConnectionVersion === startConnectionVersion && activePaneInstanceId() === instanceId;
+      if (sameOwner) {
+        notice(error?.message || "Fast 设置保存失败", true);
+        void loadModels(true).catch(() => {});
+        if (currentThreadId() === id) void pane.reloadThread().catch(() => {});
+      }
     } finally {
-      fastWriting = false;
-      if (!isDisposed()) updateFastButton();
+      if (prefKey && remoteFastWrites.get(prefKey) === op) remoteFastWrites.delete(prefKey);
+      if (remoteFastWriting === op) setRemoteFastWriting(null);
+      if (!isDisposed()) updateComposer();
     }
-  };
+  }
+  fastBtn.onclick = () => void toggleFast();
 
   // ---- 上下文压缩与外部占用恢复 ----
   async function runSessionCompaction() {
-    if (isReadOnly() || pane.isActiveThread() || compactionLocked(threadId) || state.compactingSubmit) return;
+    const id = currentThreadId();
     const t = activeThread();
-    if (!t) return;
+    const backend = activePaneBackend();
+    const activity = id ? receiptActivityForThread(id) : null;
+    if (!id || !t || creatingNow() || isReadOnly() || !connected
+        || state.sending || state.stopping || activity?.busy || activity?.stopping
+        || hasPendingReceipt() || compactionLocked(id) || state.compactingSubmit) return;
+    const runningCompactAllowed = backend === "claude" ? claudeNativeQueue(t, backend)
+      : backend === "antigravity" ? t?.capabilities?.compact !== false
+      : false;
+    if (pane.isActiveThread() && !runningCompactAllowed) return;
+    const choiceVersion = state.modelChoiceVersion;
+    const choiceModel = state.selectedModel;
+    const choiceEffort = state.selectedEffort;
+    const cachedDisplay = !capabilities.fixedThread ? currentThreadDisplay() : null;
+    const display = t && cachedDisplay && (!cachedDisplay.id || cachedDisplay.id === t.id)
+      ? {
+          ...cachedDisplay,
+          ...t,
+          model: t.model || cachedDisplay.model,
+          reasoningEffort: t.reasoningEffort || cachedDisplay.reasoningEffort
+        }
+      : (t?.model || t?.reasoningEffort ? t : (cachedDisplay || t));
+    const choice = compactionModelChoice({
+      backend,
+      display,
+      selectedModel: choiceModel,
+      selectedEffort: choiceEffort
+    });
     state.compactingSubmit = true;
     updateComposer();
     try {
-      const choice = state.selectedModel || state.selectedEffort
-        ? { model: state.selectedModel || "", reasoningEffort: state.selectedEffort || "" }
-        : null;
-      await compactContextForThread(threadId, t, {
+      await compactContextForThread(id, t, {
         choice,
-        onReload: () => pane.reloadThread()
+        onAccepted: receipt => {
+          if (currentThreadId() !== id || state.modelChoiceVersion !== choiceVersion) return;
+          if (choice) {
+            if (receipt?.result?.deliveryState !== "queued" && backend === "antigravity" && pane.state.thread?.id === id) {
+              const nextModel = typeof receipt?.result?.model === "string" && receipt.result.model
+                ? receipt.result.model : (choice.model || pane.state.thread.model);
+              const nextEffort = typeof receipt?.result?.reasoningEffort === "string"
+                ? receipt.result.reasoningEffort : (choice.reasoningEffort || pane.state.thread.reasoningEffort);
+              pane.patchThread?.({
+                ...(nextModel ? { model: nextModel } : {}),
+                ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {})
+              }, { threadId: id, broadcast: false });
+              if (!capabilities.fixedThread) rememberThreadDisplay(pane.state.thread);
+            }
+            if (state.selectedModel === choiceModel) state.selectedModel = "";
+            if (state.selectedEffort === choiceEffort) state.selectedEffort = "";
+          }
+        }
       });
     } catch (error) {
       if (isScopeValid()) notice(error?.message || "上下文压缩失败", true);
@@ -429,39 +709,82 @@ export function createSessionSendController({
     }
   }
 
+  function syncOwnershipButtons() {
+    const t = activeThread();
+    const working = !!ownershipOp;
+    const releasing = working && ownershipOp.action === "release";
+    if (ownershipRetryBtn) {
+      ownershipRetryBtn.disabled = !connected || working;
+      ownershipRetryBtn.textContent = working && !releasing ? "重试中…" : "重试";
+      ownershipRetryBtn.setAttribute("aria-busy", String(working && !releasing));
+    }
+    if (ownershipReleaseBtn) {
+      ownershipReleaseBtn.hidden = !t || !isThreadReleasableElsewhere(t, session);
+      ownershipReleaseBtn.disabled = !connected || working;
+      ownershipReleaseBtn.textContent = releasing ? "关闭中…" : "关闭其他占用";
+      ownershipReleaseBtn.setAttribute("aria-busy", String(releasing));
+    }
+  }
+
   async function retryOwnership() {
-    if (ownershipBusy || !isScopeValid()) return;
-    ownershipBusy = true;
-    ownershipRetryBtn.disabled = true;
+    if (ownershipOp || !isScopeValid() || !connected) return;
+    const startId = currentThreadId();
+    const startToken = pane.bindingToken;
+    const startEpoch = pane.bindingEpoch;
+    const startScope = currentScope();
+    const startConnectionVersion = nativeConnectionVersion;
+    const sameTarget = () => isScopeValid() && currentThreadId() === startId
+      && pane.bindingToken === startToken && pane.bindingEpoch === startEpoch
+      && currentScope() === startScope && nativeConnectionVersion === startConnectionVersion;
+    const op = { action: "retry", id: startId };
+    ownershipOp = op;
+    syncOwnershipButtons();
     try {
+      // 用户要求这里只重新核对占用；不恢复其他客户端的会话、不创建分支，也不重发草稿或排队消息。
       await pane.reloadThread();
+      if (sameTarget() && !isThreadOwnedElsewhere(activeThread()) && !isReadOnly()) {
+        focusPromptEndIfAllowed(false);
+      }
     } catch (error) {
-      if (isScopeValid()) notice(error?.message || "检查占用状态失败", true);
+      if (sameTarget()) notice(`检查会话占用失败：${error?.message || "未知错误"}`, true);
     } finally {
-      ownershipBusy = false;
-      ownershipRetryBtn.disabled = false;
-      if (!isDisposed()) updateComposer();
+      if (ownershipOp === op) ownershipOp = null;
+      if (!isDisposed()) {
+        syncOwnershipButtons();
+        updateComposer();
+      }
     }
   }
 
   async function releaseOwnership() {
+    const id = currentThreadId();
     const t = activeThread();
-    if (ownershipBusy || !isScopeValid() || !isThreadReleasableElsewhere(t, session)) return;
+    if (!id || ownershipOp || !isScopeValid() || !connected || !isThreadReleasableElsewhere(t, session)) return;
+    const startToken = pane.bindingToken;
+    const startEpoch = pane.bindingEpoch;
+    const startScope = currentScope();
+    const startConnectionVersion = nativeConnectionVersion;
+    const sameTarget = () => isScopeValid() && currentThreadId() === id
+      && pane.bindingToken === startToken && pane.bindingEpoch === startEpoch
+      && currentScope() === startScope && nativeConnectionVersion === startConnectionVersion;
     const holders = (t.externalHolders || []).map(externalHolderLabelFor);
     const scopeText = holders.length ? ` ${holders.length} 个进程：${holders.join("、")}` : "其他进程";
+    // 用户要求关闭其他占用前必须确认：它会结束别的应用的进程，弹窗写明影响范围；Elves 自己的会话进程不受影响。
     if (!await confirmAction(
       "关闭其他占用",
       `将结束正在使用这个会话的${scopeText}。它们正在执行的任务会被中断，未保存的内容可能丢失；Elves 自己的会话进程不受影响。结束后可在这里继续使用该会话。`,
       "关闭其他占用",
       true
     )) return;
-    if (!isScopeValid() || !isThreadReleasableElsewhere(activeThread(), session)) return;
-    ownershipBusy = true;
-    ownershipReleaseBtn.disabled = true;
+    // 弹窗期间会话、授权或连接可能已变化；确认后重新核对，不能把旧确认用于另一个会话。
+    if (ownershipOp || !sameTarget() || !isThreadReleasableElsewhere(activeThread(), session)) return;
+    const op = { action: "release", id };
+    ownershipOp = op;
+    syncOwnershipButtons();
     try {
       const requestId = randomId();
       const receipt = validateRemoteReceipt(
-        await api("/api/action/releaseExternalHolders", { threadId }, requestId),
+        await api("/api/action/releaseExternalHolders", { threadId: id }, requestId),
         requestId
       );
       if (receipt.state === "failed") {
@@ -470,48 +793,136 @@ export function createSessionSendController({
       if (receipt.state !== "completed") {
         throw new Error("未能确认关闭结果，请点“重试”核对当前占用");
       }
-      if (isScopeValid()) {
+      try {
         await pane.reloadThread();
+      } catch (reloadError) {
+        if (sameTarget()) {
+          notice(`已关闭其他占用，但重新读取会话失败：${reloadError?.message || "未知错误"}，请点“重试”核对。`, true);
+        }
+        return;
+      }
+      if (sameTarget()) {
         if (isThreadOwnedElsewhere(activeThread())) {
           notice("已结束其他进程，但这个会话仍被占用，请点“重试”再核对。", true);
         } else {
           notice("已关闭其他占用，可以继续使用这个会话。");
+          focusPromptEndIfAllowed(false);
         }
       }
     } catch (error) {
-      if (isScopeValid()) {
+      if (sameTarget()) {
         notice(`关闭其他占用失败：${error?.message || "未知错误"}`, true);
         void pane.reloadThread().catch(() => {});
       }
     } finally {
-      ownershipBusy = false;
-      ownershipReleaseBtn.disabled = false;
-      if (!isDisposed()) updateComposer();
+      if (ownershipOp === op) ownershipOp = null;
+      if (!isDisposed()) {
+        syncOwnershipButtons();
+        updateComposer();
+      }
     }
   }
 
-  // ---- 发送与停止 ----
+  // ---- 统一发送与停止（主会话已有/新建 + 侧边会话共用单一内核）----
   async function sendSessionMessage() {
-    const t = activeThread();
-    const activity = receiptActivityForThread(threadId);
-    if (!t || isReadOnly() || state.sending || state.stopping || fastWriting || activity?.busy || activity?.stopping) return;
+    const wasCreating = creatingNow();
+    const id = wasCreating ? "" : currentThreadId();
+    const t = wasCreating ? null : activeThread();
+    const backend = activePaneBackend();
+    const instanceId = activePaneInstanceId();
+    // 用户要求未启用类型不可发起新输入；打开旧深链仍可查看历史，不会因此停止原生正在执行的任务。
+    if (instanceId && !sessionInstanceEnabled(instanceId)) return;
+    if (!wasCreating && (threadDeletionLocked(id) || threadDeleted(id))) return;
+    if (capabilities.queuedEdit === true && editingQueuedMessage) return submitQueuedMessageEdit();
+    if (capabilities.allowEdit === true && editingMessage) return;
+    const activity = id ? receiptActivityForThread(id) : null;
+    if ((!wasCreating && !t) || isReadOnly() || state.sending || state.stopping
+        || activity?.busy || activity?.stopping || !connected) return;
+    if (isFastWritingNow()) { notice("正在保存 Fast 设置，请稍后再发送"); return; }
     if (hasPendingReceipt()) {
       notice("上次操作结果尚未确认，请先核对回执后再发送。", true);
       return;
     }
+    if (permissionsBtn?.dataset?.saving === "true") { notice("正在保存权限，请稍后发送"); return; }
     if (attachments.isLoading()) { notice("附件正在读取，请稍候再发送"); return; }
+
+    const timingNow = () => globalThis.performance?.now?.() ?? Date.now();
+    // 用户要求按阶段统计不同实例发送耗时：从点击发送入口开始计时，仅采集结构化耗时与元数据，不记录正文。
+    const timing = capabilities.recordDiagnostics === true && typeof beginSendTiming === "function"
+      ? beginSendTiming({ backend, instanceId: instanceId || "", threadId: wasCreating ? "" : id || "" })
+      : null;
+    const precheckStartedAt = timingNow();
+
+    const startEpoch = pane.bindingEpoch;
+    const startScope = currentScope();
+    const startGeneration = recoveryGeneration;
+    const currentAuthorization = () => !isDisposed() && isScopeValid()
+      && currentScope() === startScope && recoveryGeneration === startGeneration;
+
+    // 新建页异步默认设置预读（仅 capabilities.allowCreating && creating）
+    const nativeCodexDefaults = wasCreating && backend === "codex" && session?.capabilities?.codexSessionDefaults === true;
+    if (nativeCodexDefaults) {
+      const key = codexCreationDefaultsKey();
+      try {
+        // 用户要求新建沿用有效的模型和深度；目录未就绪时不能把已记住的模型误判为失效。
+        const [defaults] = await Promise.all([loadCodexCreationDefaults(true), loadModels()]);
+        if (!defaults) return;
+      } catch (error) {
+        if (codexCreationDefaultsKey() === key && !codexCreationDefaultsState?.error) {
+          notice(`无法确认新会话模型：${error?.message || "未知错误"}`, true);
+        }
+        return;
+      }
+      if (!currentAuthorization() || codexCreationDefaultsKey() !== key || pane.bindingEpoch !== startEpoch
+          || state.sending || state.stopping || hasPendingReceipt() || !connected) return;
+    }
+    const isolatedNewChat = wasCreating && (backend === "claude" || backend === "antigravity");
+    const instancePreferences = isolatedNewChat ? rememberedNewChatSettings() : null;
+    if (instancePreferences && (instancePreferences.model || instancePreferences.reasoningEffort || instancePreferences.permissionMode)) {
+      const prefScope = newChatPreferenceScope(), project = creationProject,
+        connection = nativeConnectionVersion, targetAntigravity = backend === "antigravity";
+      const current = () => currentAuthorization() && creatingNow()
+        && (targetAntigravity ? activePaneBackend() === "antigravity" : activePaneBackend() === "claude")
+        && newChatPreferenceScope() === prefScope && creationProject === project
+        && pane.bindingEpoch === startEpoch && nativeConnectionVersion === connection;
+      try {
+        // 用户要求新建会话恢复三项记忆；模型目录及权限能力读取完成后再构造请求，不能把加载中误判为已失效。
+        await Promise.all([
+          instancePreferences.model || instancePreferences.reasoningEffort ? loadModels(false, { includeAvailable: true }) : null,
+          instancePreferences.permissionMode && session?.capabilities?.sessionPermissions === true ? loadInstancePermissionCatalog(instanceId) : null
+        ]);
+      } catch (error) {
+        if (current()) notice(`无法确认 ${targetAntigravity ? "Antigravity" : "Claude"} 新会话设置：${error?.message || "未知错误"}`, true);
+        return;
+      }
+      if (!current() || state.sending || state.stopping || hasPendingReceipt() || !connected) return;
+      if (instancePreferences.permissionMode && session?.capabilities?.sessionPermissions === true) {
+        const catalog = instancePermissionCatalogs.get(instanceId);
+        if (catalog?.scope !== startScope || catalog?.error) return;
+      }
+    }
+
     syncSelectedSkillsFromPrompt(prompt);
-    const rawText = promptPlainText(prompt);
-    const goalAllowed = supportsSessionGoalComposer(t);
-    const rawTypedGoal = goalAllowed ? parseGoalPrefix(rawText) : null;
-    const typedGoal = rawTypedGoal && !state.selectedSkills.some(skill => (skill._offset ?? 0) < rawTypedGoal.end)
-      ? rawTypedGoal : null;
+    let draft = draftSnapshot();
+    if (backend === "antigravity") {
+      const agyGoalErr = antigravityUnsupportedGoalControl(draft.text, { goalMode: !!draft.goalMode });
+      if (agyGoalErr) { notice(agyGoalErr, true); return; }
+    }
+    const cmdCtx = { creating: wasCreating, threadId: id, thread: t, instanceId, projectId: projectSelect?.value || "" };
+    const backendGoalReady = backend === "claude" ? claudeCommandSupported("goal", cmdCtx)
+      : backend === "antigravity" ? antigravityCommandSupported("goal", cmdCtx)
+      : true;
+    const goalAllowed = backendGoalReady && supportsSessionGoalComposer(t, { creating: wasCreating, fixedThread: capabilities.fixedThread === true });
+    const typedGoal = resolveTypedGoalPrefix(draft.text, {
+      backend,
+      backendGoalReady,
+      selectedSkills: state.selectedSkills,
+      unsupportedGoalControl: antigravityUnsupportedGoalControl
+    });
     if (typedGoal && !state.selectedGoal) {
       // 在剥离 /goal 前缀或清空定时发送设置之前先行核对目标阻断条件，阻断时完整保留原草稿与定时配置。
-      const preBlockReason = resolveGoalComposerBlockReason();
+      const preBlockReason = resolveGoalComposerBlockReason({ submitting: true });
       if (preBlockReason) { notice(preBlockReason, true); return; }
-      // 对齐主会话 goal/composer.js：通过 setRangeText 原位删去 /goal 前缀再同步 Skill 偏移，
-      // 保留所有 Skill 胶囊精确位置并使 submittedDrafts/草稿/DOM 与 payload 严格一致。
       prompt.setRangeText("", 0, typedGoal.end, "end");
       syncSelectedSkillsFromPrompt(prompt);
       state.selectedScheduledAt = null;
@@ -520,57 +931,116 @@ export function createSessionSendController({
       rememberSessionDraft();
       updateComposer();
       prompt.editHistory?.commit();
+      draft = draftSnapshot();
     }
-    const draft = draftSnapshot();
-    const goalMode = goalAllowed && !!state.selectedGoal;
+    const goalMode = !!state.selectedGoal;
     if (goalMode) {
-      const goalReason = resolveGoalComposerBlockReason();
+      const goalReason = resolveGoalComposerBlockReason({ submitting: true });
       if (goalReason) { notice(goalReason, true); return; }
     }
-    const scheduledAt = !goalMode ? state.selectedScheduledAt : null;
+    const scheduledAt = !goalMode && Number.isSafeInteger(draft.scheduledAtMs) ? draft.scheduledAtMs : null;
+    if (scheduledAt && (wasCreating || state.selectedGoal)) {
+      notice("定时发送只支持已有会话，且不能与目标模式同时使用。", true);
+      return;
+    }
     if (scheduledAt && (scheduledAt <= Date.now() || scheduledAt > maxScheduledAtMs())) {
       notice("定时发送时间已失效，请重新选择未来 24 小时内的时间。", true);
       return;
     }
-    const finalPrompt = composerPrompt(draft.text, state.selectedSkills, goalMode);
-    const images = attachments.imagesPayload();
-    const files = attachments.localInputsPayload();
+    const { prompt: finalPrompt, images, files, composerDraft } = composerInputContent(draft, { goalMode, attachments });
+    if ((draft.attachments || []).some(entry => ["remote", "remote-file", "remote-folder"].includes(entry.kind))) {
+      notice("草稿含原排队消息的附件，请重新添加或移除这些附件后发送；修改已保留。", true);
+      return;
+    }
+    if (images.some(image => image.staged) && session?.capabilities?.unifiedStagedInputs !== true
+        && (backend === "claude" || backend === "antigravity" || session?.capabilities?.desktopCodexImageInput !== true)) {
+      notice(attachments.stagedImageConversionNote()
+        || "草稿中的原图只能在支持原图发送的本机 Codex 会话使用，附件已保留。", true);
+      return;
+    }
+    // 用户要求浏览器也能发送拖入/粘贴的文件；这里只检查服务能力，不再要求本机路径读取桥。
+    if (files.length && session?.capabilities?.localFileInput !== true) {
+      notice("当前远程服务尚不支持文件和文件夹发送，请更新服务；附件已保留。", true);
+      return;
+    }
+    if (images.length && !backendCapability("imageInput", backend)) {
+      notice("当前服务版本尚不支持图片发送，附件已保留，请先更新程序。", true);
+      return;
+    }
+    if (backend === "antigravity" && goalMode && !finalPrompt) {
+      notice("Antigravity 原生目标需要填写目标描述", true);
+      return;
+    }
     if (!finalPrompt && !images.length && !files.length) {
       notice(goalMode ? "请描述目标或添加附件" : "请输入消息或添加附件");
       return;
     }
-    if (files.length && session?.capabilities?.localFileInput !== true) {
-      notice("当前远程服务尚不支持文件和文件夹发送，附件已保留。", true);
+    if (!wasCreating && (!id || pane.state.thread?.id !== id)) return;
+    if (!scheduledAt && !wasCreating && backend === "claude" && !claudeNativeQueue(t, backend) && pane.isActiveThread()) {
+      notice("当前 Claude 会话仍在执行，请等待完成或停止后再发送。", true);
       return;
     }
-    const compacting = compactionLocked(threadId);
-    const compactionSendReason = compacting && !scheduledAt && !goalMode ? compactionQueueSendReason(threadId) : "";
+    const compacting = !wasCreating && compactionLocked(id);
+    const compactionSendReason = compacting && !scheduledAt && !goalMode ? compactionQueueSendReason(id) : "";
     if (compactionSendReason) {
       notice(compactionSendReason, true);
       return;
     }
-    const queueOnly = !scheduledAt && !goalMode && pane.backend === "codex" && compacting;
-    const modelApplies = !!scheduledAt || !pane.isActiveThread() && !queueOnly;
-    const model = state.selectedModel || (state.selectedEffort ? effectiveModelId() : "");
-    const effort = state.selectedEffort || "";
-    const instanceId = conversationInstanceId(t);
+    const queueOnly = !scheduledAt && !goalMode && !wasCreating && backend === "codex" && compacting;
+    const rememberedModel = wasCreating && !state.selectedModel ? rememberedNewChatModel() : null;
+    const model = state.selectedModel || rememberedModel?.model
+      || (state.selectedEffort || nativeCodexDefaults || (wasCreating && selectedDraftFast) ? effectiveModelId() : "");
+    const effort = state.selectedEffort || (rememberedModel || nativeCodexDefaults ? effectiveEffort() : "");
+    // 用户要求 Codex 执行或压缩期间仅保留模型/深度选择，排队消息不携带新设置；停止或完成后的新发送才应用。
+    const modelApplies = !!draft.scheduledMessage || !!scheduledAt || wasCreating
+      || backend === "claude" || backend === "antigravity" || (!pane.isActiveThread() && !queueOnly);
+    const explicitDraftPermission = typeof draft.permissionMode === "string"
+      && permissionModeKnown(backend, draft.permissionMode) ? draft.permissionMode : "";
+    const projectId = wasCreating ? (projectSelect?.value || "") : "";
+    if (wasCreating && !projectId && !backendCapability("projectlessCreation", backend)) {
+      notice("当前服务版本尚不支持无项目会话，草稿已保留，请先更新程序或选择已有项目。", true);
+      return;
+    }
     const payload = {
       prompt: finalPrompt,
       ...(instanceId ? { instanceId } : {}),
-      threadId,
-      ...(!goalMode && session?.capabilities?.queueSendRecovery === true ? { clientUserMessageId: randomId() } : {}),
+      ...(wasCreating ? { projectId, backend } : {
+        threadId: id,
+        ...(!goalMode && session?.capabilities?.queueSendRecovery === true ? { clientUserMessageId: randomId() } : {})
+      }),
       ...(goalMode ? { goalMode: true } : {}),
       ...(scheduledAt ? { sendAtMs: scheduledAt, scheduledAtMs: scheduledAt } : {}),
       ...(queueOnly ? { queueOnly: true } : {}),
       ...(modelApplies && model ? { model } : {}),
+      ...(!wasCreating && draft.scheduledMessage?.permissionMode ? { permissionMode: draft.scheduledMessage.permissionMode } : {}),
+      // 显式草稿优先且须属于当前后端；Claude / Antigravity 有有效记忆时恢复原选择，避免把展示值固化为覆盖或带入其他后端权限。
+      ...(wasCreating && session?.capabilities?.sessionPermissions === true
+        && (explicitDraftPermission || (backend === "claude" && newClaudePermissionMode())
+          || (backend === "antigravity" && newAntigravityPermissionMode()) || permissionsBtn?.value)
+        ? {
+            permissionMode: explicitDraftPermission
+              || (backend === "claude" ? newClaudePermissionMode() || "configured"
+                : backend === "antigravity" ? newAntigravityPermissionMode() || "default"
+                : nativeCodexDefaults ? newCodexPermissionMode() : permissionsBtn?.value)
+          }
+        : {}),
+      // 新建只传本次草稿的显式选择；已有会话由原生会话偏好控制，发送不增加额外设置请求。
+      // 实时核对当前所选模型是否支持 Fast，切到非 GPT 模型后不得携带过期的 selectedDraftFast。
+      ...(wasCreating && session?.capabilities?.fastMode && backend === "codex"
+        ? { fastMode: Boolean(computeFastState().supported && selectedDraftFast) }
+        : {}),
       ...(modelApplies && effort ? { reasoningEffort: effort } : {}),
-      ...(state.selectedSkills.length ? { skills: state.selectedSkills.map(({ name, path }) => ({ name, path })) } : {}),
+      ...(draft.skills?.length ? { skills: draft.skills.map(({ name, path }) => ({ name, path })) } : {}),
+      ...(!goalMode && session?.capabilities?.queuedDraftEditing === true ? { composerDraft } : {}),
       ...(images.length ? { images } : {}),
       ...(files.length ? { files } : {})
     };
-    clearThreadInlineError(threadId);
-    const action = goalMode ? "setGoal" : scheduledAt ? "createScheduledMessage" : "send";
-    submittedDrafts.set(payload, draft);
+    if (!wasCreating && id) clearThreadInlineError(id);
+    const action = wasCreating ? "create" : goalMode ? "setGoal" : scheduledAt ? "createScheduledMessage" : "send";
+    submittedDrafts.set(payload, {
+      ...draft,
+      modelChoice: { version: state.modelChoiceVersion, model: state.selectedModel, effort: state.selectedEffort }
+    });
     const goalRecord = goalMode ? {
       id: randomId(),
       action,
@@ -578,92 +1048,223 @@ export function createSessionSendController({
       draft,
       goalReadVersion: pane.state.goalVersion,
       ...captureReceiptOwner(payload),
-      selectionToken,
+      selectionToken: pane.bindingToken || readMainSessionState().selectionToken,
       time: Date.now()
     } : null;
     const sendDisplay = action === "send" ? rememberSendDisplay(payload, pane.state.turns) : null;
+    const submission = {
+      payload,
+      phase: "sending",
+      threadId: wasCreating ? null : id || null,
+      turnId: null,
+      clientUserMessageId: payload.clientUserMessageId || null,
+      sendDisplay,
+      release: null
+    };
     const owner = captureReceiptOwner(payload);
-    const finishActivity = beginReceiptActivity(payload, "send", { payload, threadId, clientUserMessageId: payload.clientUserMessageId || null, sendDisplay });
+    const finishActivity = beginReceiptActivity(payload, "send", submission);
+    const releaseSending = () => {
+      finishActivity();
+      if (state.sendingSubmission === submission) {
+        state.sending = false;
+        state.sendingPayload = null;
+        state.sendingSubmission = null;
+      }
+    };
+    submission.release = releaseSending;
     state.sending = true;
     state.sendingPayload = payload;
+    state.sendingSubmission = submission;
     let sendDisplaySettled = false;
+    let requestStarted = false;
     if (optimizing?.state === "pending") cancelPendingOptimization();
     else optimizing = null;
     updateComposer();
+    timing?.setContext({
+      action,
+      backend,
+      instanceId: payload.instanceId || "",
+      threadId: wasCreating ? "" : id || "",
+      model: payload.model || "",
+      reasoningEffort: payload.reasoningEffort || "",
+      permissionMode: payload.permissionMode || "",
+      promptChars: typeof payload.prompt === "string" ? payload.prompt.length : 0,
+      imageCount: images.length,
+      fileCount: files.length
+    });
+    timing?.markStage("precheckMs", timingNow() - precheckStartedAt);
+
     try {
+      if (wasCreating && backend === "claude" && session?.capabilities?.claudeProjectTrust === true) {
+        const trustStartedAt = timingNow();
+        const currentCreation = () => currentAuthorization() && creatingNow()
+          && pane.bindingEpoch === startEpoch && activePaneInstanceId() === payload.instanceId
+          && (projectSelect?.value || "") === payload.projectId;
+        const trusted = await prepareClaudeProjectCreation(payload, currentCreation);
+        timing?.markStage("projectTrustMs", timingNow() - trustStartedAt);
+        if (!trusted) {
+          submittedDrafts.delete(payload);
+          return;
+        }
+      }
+      requestStarted = true;
+      const queueReadVersion = pane.state.queueVersion ?? 0;
       const result = action === "createScheduledMessage"
         ? await submitScheduledMessage(payload)
-        : await mutate(action, payload, { reliable: true, receiptId: goalRecord?.id });
-      if (!isScopeValid()) return;
+        : await mutate(action, payload, { reliable: true, receiptId: goalRecord?.id, timing });
+      timing?.markAccepted();
+      if (!currentAuthorization()) {
+        timing?.setContext({ outcome: "aborted" });
+        return;
+      }
+      if (result?.threadId || result?.conversationId || result?.turnId) {
+        timing?.setContext({
+          threadId: result.threadId || result.conversationId || "",
+          turnId: result.turnId || ""
+        });
+      }
+      if (result?.permissionWarning) receiptNotice(owner, result.permissionWarning, true);
       if (goalMode) {
+        timing?.setContext({ outcome: "completed" });
+        const postSyncStartedAt = timingNow();
         await applyGoalComposerReceipt(receiptById(goalRecord.id) || goalRecord,
-          { state: "completed", result }, { allowSelection: false });
-        clearSessionSubmittedInput(payload, { persistDelete: true });
+          { state: "completed", result }, { allowSelection: capabilities.allowCreating === true });
+        clearSessionSubmittedInput(payload, { persistDelete: true, allowModelReset: pane.bindingEpoch === startEpoch });
         pane.scheduleMessages();
+        timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
+        timing?.markVisible();
+        return;
+      }
+      if (action === "createScheduledMessage") {
+        clearSessionSubmittedInput(payload, { persistDelete: true, allowModelReset: pane.bindingEpoch === startEpoch });
+        if (capabilities.fullScheduledControls === true) await reloadScheduledMessages(id);
+        else void loadScheduledMessages();
+        receiptNotice(owner, `已设置定时发送：${scheduledTimeLabel(scheduledAt)}`);
+        return;
+      }
+      let queued = false;
+      if (!wasCreating && action === "send" && capabilities.queuedEdit === true) {
+        queued = applyQueuedSendResult(id, result, queueReadVersion, payload);
+      } else {
+        queued = !wasCreating && action === "send" && isQueuedSendResult(result);
+        if (!wasCreating && action === "send" && pane.state.thread?.id === id) {
+          let queueNeedsReload = Boolean(result?.queueSyncPending);
+          if (Array.isArray(result?.queuedMessages)) {
+            if (queueReadVersion === pane.state.queueVersion || isVersionedQueueSnapshot(result)) {
+              const outcome = pane.applyQueueSnapshot?.(result.queuedMessages, result.queuedEdits, result, {
+                authoritative: false,
+                readVersion: queueReadVersion,
+                threadId: id
+              });
+              if (outcome?.needsReload) queueNeedsReload = true;
+            } else {
+              queueNeedsReload = true;
+            }
+          }
+          if (queueNeedsReload) {
+            void pane.reloadQueue?.().catch(() => {});
+          }
+        }
+        if (action === "send" && !queued && sendDisplay) {
+          // 遵守 AGENTS.md《远程会话发送与显示约束》：仅确认入队的消息绝不提前插入会话正文，
+          // 仅成功直发回执才经由 confirmSendDisplay 展示并等待原生 userMessage 按稳定身份接替去重。
+          confirmSendDisplay(payload, result, { paneTurns: pane.state.turns });
+        }
+      }
+      clearSessionSubmittedInput(payload, { persistDelete: true, allowModelReset: pane.bindingEpoch === startEpoch });
+      if (queued) {
+        timing?.setContext({ outcome: "queued" });
+        timing?.markVisible();
         void pane.reloadThread().catch(() => {});
         return;
       }
-      const queued = action === "send" && isQueuedSendResult(result);
-      if (queued && Array.isArray(result?.queuedMessages) && pane.state.thread?.id === threadId) {
-        const currentEpoch = pane.state.thread.queueEpoch || null;
-        const currentRev = pane.state.thread.queueRevision;
-        const nextEpoch = typeof result.queueEpoch === "string" && result.queueEpoch ? result.queueEpoch : null;
-        const nextRev = Number.isSafeInteger(result.queueRevision) ? result.queueRevision : null;
-        const staleQueue = Boolean(
-          nextRev != null && Number.isSafeInteger(currentRev)
-          && (!nextEpoch || !currentEpoch || nextEpoch === currentEpoch)
-          && nextRev < currentRev
-        );
-        if (!staleQueue) {
-          pane.state.queueVersion++;
-          pane.state.notifiedQueue = result.queuedMessages;
-          if (Array.isArray(result.queuedEdits)) pane.state.notifiedQueueEdits = result.queuedEdits;
-          if (nextRev != null) pane.state.notifiedQueueRevision = nextRev;
-          pane.state.thread = {
-            ...pane.state.thread,
-            queuedMessages: result.queuedMessages,
-            ...(Array.isArray(result.queuedEdits) ? { queuedEdits: result.queuedEdits } : {}),
-            ...(nextEpoch ? { queueEpoch: nextEpoch } : {}),
-            ...(nextRev != null ? { queueRevision: nextRev } : {})
-          };
-          pane.syncLiveStore?.({ broadcast: true });
-          pane.renderQueueArea?.();
+      timing?.setContext({ outcome: "completed" });
+      const targetThreadId = result?.threadId || result?.conversationId || id || null;
+      submission.threadId = targetThreadId;
+      submission.turnId = result?.turnId || null;
+      const needsSwitch = !capabilities.fixedThread && Boolean(targetThreadId && targetThreadId !== currentThreadId());
+      const alreadySynced = !wasCreating && !needsSwitch && typeof sendSyncSatisfied === "function"
+        && sendSyncSatisfied(submission, {
+          creating: creatingNow(),
+          selectedId: currentThreadId(),
+          thread: pane.state.thread,
+          turns: pane.state.turns,
+          active: pane.isActiveThread()
+        });
+      const postSyncStartedAt = timingNow();
+      if (pane.bindingEpoch === startEpoch) {
+        if (alreadySynced) {
+          releaseSending();
+          updateComposer();
+          timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
+          timing?.markVisible();
+          pane.scheduleMessages();
+          void pane.reloadThread().catch(err => {
+            if (currentAuthorization()) recordDiagnostic("remote.send.reload", { phase: "failure", errorType: err?.name || "Error" });
+          });
+          if (capabilities.allowCreating) {
+            void loadSidebar(null, { fresh: true }).catch(err => {
+              if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", { phase: "failure", errorType: err?.name || "Error" });
+            });
+          }
+          return;
         }
-      } else if (action === "send" && !queued && sendDisplay) {
-        // 遵守 AGENTS.md《远程会话发送与显示约束》：仅确认入队的消息绝不提前插入会话正文，
-        // 仅成功直发回执才经由 confirmSendDisplay 展示并等待原生 userMessage 按稳定身份接替去重。
-        confirmSendDisplay(payload, result, { paneTurns: pane.state.turns });
+        if (capabilities.allowCreating) {
+          submission.phase = "syncing";
+          if (needsSwitch && typeof finishActivity.rebind === "function") finishActivity.rebind({ threadId: targetThreadId });
+          else updateComposer();
+          const syncTask = needsSwitch
+            ? (wasCreating ? selectCreatedThread(targetThreadId) : selectThread(targetThreadId))
+            : pane.reloadThread();
+          void loadSidebar(null, { fresh: true }).catch(err => {
+            if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", { phase: "failure", errorType: err?.name || "Error" });
+          });
+          await syncTask;
+        } else {
+          pane.scheduleMessages();
+          void pane.reloadThread().catch(() => {});
+        }
+      } else if (capabilities.allowCreating) {
+        void loadSidebar(null, { fresh: true }).catch(err => {
+          if (currentAuthorization()) recordDiagnostic("remote.send.sidebar", { phase: "failure", errorType: err?.name || "Error" });
+        });
       }
-      // 仅在回执明确完成且当前草稿/编辑区仍与本次提交一致时清空，避免冲掉在途期间新编辑的下一条草稿。
-      clearSessionSubmittedInput(payload, { persistDelete: true });
-      if (action === "createScheduledMessage") {
-        notice(`已设置定时发送：${scheduledTimeLabel(scheduledAt)}`);
-        void loadScheduledMessages();
-      } else if (!queued) {
-        pane.scheduleMessages();
-        void pane.reloadThread().catch(() => {});
-      } else {
-        void pane.reloadThread().catch(() => {});
-      }
+      timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
+      timing?.markVisible();
     } catch (error) {
+      if (submission.phase !== "syncing") {
+        timing?.setContext({
+          outcome: error?.pendingFeedback || error?.deliveryPending ? "pending"
+            : error?.outcomeUnknown ? "unknown" : "failed",
+          ...(Number.isSafeInteger(error?.code) && error.code > 0 ? { errorCode: error.code } : {})
+        });
+      }
       if (sendDisplay) {
         sendDisplaySettled = true;
         finishSendDisplay(sendDisplay, !receiptForPayload(payload));
       }
-      if (!isScopeValid()) return;
+      if (!currentAuthorization()) return;
+      if (!requestStarted) submittedDrafts.delete(payload);
       if (goalMode) {
         const record = receiptById(goalRecord.id) || goalRecord;
-        const outcome = await applyGoalComposerReceipt(record, error.goalReceipt || {
-          state: "unknown", result: error.result || { ok: false, outcomeUnknown: true, message: error.message }
-        }, { allowSelection: false });
+        const outcome = await applyGoalComposerReceipt(record, error?.goalReceipt || {
+          state: "unknown", result: error?.result || { ok: false, outcomeUnknown: true, message: error?.message }
+        }, { allowSelection: capabilities.allowCreating === true });
         if (outcome === "pending" && receiptById(goalRecord.id)) retryReceipt(record, 2000, resolvePending);
         return;
       }
-      if (!error?.pendingFeedback && !error?.deliveryPending) {
-        const failure = classifyInlineSendFailure(action, threadId, error);
-        if (failure.inline) {
-          setThreadInlineError(threadId, {
-            source: pane.backend,
+      if (error?.pendingFeedback) {
+        if (!receiptForPayload(payload)) {
+          receiptNotice(owner, error?.message || "操作结果待确认", true);
+        }
+        updateComposer();
+      } else if (submission.phase === "syncing") {
+        recordDiagnostic("remote.send.reload", { phase: "failure", errorType: error?.name || "Error" });
+      } else if (!error?.deliveryPending) {
+        const failure = classifyInlineSendFailure(action, wasCreating ? "" : id, error);
+        if (failure.inline && !wasCreating && id) {
+          setThreadInlineError(id, {
+            source: backend,
             message: failure.message || (failure.code ? `HTTP ${failure.code}` : "发送失败"),
             ...(failure.code ? { statusCode: failure.code } : {}),
             statusCodeSource: "localFallback",
@@ -675,38 +1276,46 @@ export function createSessionSendController({
         }
       }
     } finally {
+      timing?.flush();
       if (sendDisplay && !sendDisplaySettled) finishSendDisplay(sendDisplay, false);
       // 仅在不存在待确认慢回执时清理 submittedDrafts，保留慢回执结案时 matchingDraft 的精确比对基准。
       if (!receiptForPayload(payload)) submittedDrafts.delete(payload);
-      state.sending = false;
-      state.sendingPayload = null;
-      finishActivity();
+      releaseSending();
       if (!isDisposed()) {
         updateComposer();
         renderPendingArea();
+        if (currentThreadId()) pane.scheduleMessages();
       }
     }
   }
 
   async function stopSessionGeneration() {
-    const activity = receiptActivityForThread(threadId);
-    if (!activeThread() || state.sending || state.stopping || activity?.busy || activity?.stopping || !connected || isReadOnly()) return;
-    if (!pane.isActiveThread() && !compactionInProgress(currentCompaction(threadId), threadId)) return;
-    const owner = captureReceiptOwner({ threadId });
+    const id = currentThreadId();
+    const activity = id ? receiptActivityForThread(id) : null;
+    if (!id || !activeThread() || state.sending || state.stopping
+        || activity?.busy || activity?.stopping || !connected || isReadOnly() || threadDeletionLocked(id)) return;
+    if (!pane.isActiveThread() && !compactionInProgress(currentCompaction(id), id)) return;
+    const startEpoch = pane.bindingEpoch;
+    const backend = activePaneBackend();
+    const owner = captureReceiptOwner({ threadId: id });
     flushStreamPacer(pane.streamKeyPrefix);
     const finishActivity = beginReceiptActivity(owner.payload, "stop");
     state.stopping = true;
     updateComposer();
     try {
-      const result = await mutate("stop", { threadId });
+      const result = await mutate("stop", { threadId: id });
       if (isScopeValid()) {
-        const claude = pane.backend === "claude";
-        const agy = pane.backend === "antigravity";
+        // 用户要求 AGY 停止只按真实回执提示：取消通知写入仅表示已请求，不能提前显示“已停止”。
+        // Claude 沿用既有强制结束及清理回执，AGY 的轮次结束等待原生事件。
+        const claude = backend === "claude";
+        const agy = backend === "antigravity";
         receiptNotice(owner, result?.cleanupPending ? result.message || "会话已停止，后台终端清理尚未确认"
           : result?.forced ? `${agy ? "Antigravity" : "Claude"} 没有响应停止请求，已强制结束它的进程；会话已保留，可以继续发送。`
           : agy ? (result?.stopped ? "本轮已结束" : "已请求停止")
             : claude ? "已停止" : "已请求停止并清理此会话的后台终端");
-        void pane.reloadThread().catch(() => {});
+        if (pane.bindingEpoch === startEpoch && currentThreadId() === id) {
+          await pane.reloadThread().catch(() => {});
+        }
       }
     } catch (error) {
       if (isScopeValid()) receiptNotice(owner, error?.message || "停止失败", true);
@@ -718,24 +1327,32 @@ export function createSessionSendController({
   }
 
   function canRetryFailedTurn(turn, lastRealTurn, backend) {
+    // 用户明确要求：仅在支持原生空输入续跑的 Codex 实例显示重试按钮，且只对最新轮次的限额/过载失败开放；
+    // Claude 与 Antigravity 绝不显示重试按钮。正在提交本次重试期间保留按钮于禁用加载态，避免界面闪烁跳动。
+    const id = currentThreadId();
     const t = activeThread();
-    const retrying = retryingTurnIds.has(turn?.id);
-    const activity = receiptActivityForThread(threadId);
+    const key = retryKeyFor(id, turn?.id);
+    const retrying = !!key && retryingTurnKeys.has(key);
+    const activity = id ? receiptActivityForThread(id) : null;
     const instanceId = t ? conversationInstanceId(t) : "";
     const instanceReady = !instanceId || sessionInstanceEnabled(instanceId);
     return backend === "codex"
       && session?.capabilities?.codexTurnRetry === true
+      && !!id
       && !!t
       && connected
       && instanceReady
       && !isReadOnly()
+      && !threadDeletionLocked(id)
+      && !threadDeleted(id)
       && (!state.sending || retrying)
       && !state.stopping
+      && !isFastWritingNow()
       && (!activity?.busy || retrying)
       && !activity?.stopping
       && !hasPendingReceipt()
-      && (retryingTurnIds.size === 0 || retrying)
-      && !compactionLocked(threadId)
+      && (!hasActiveRetryForThread(id) || retrying)
+      && !compactionLocked(id)
       && !pane.isActiveThread()
       && !(t.requests?.length)
       && turn === lastRealTurn
@@ -744,22 +1361,35 @@ export function createSessionSendController({
   }
 
   async function retryFailedTurn(turnId) {
-    const activity = receiptActivityForThread(threadId);
-    if (!turnId || retryingTurnIds.size > 0 || isReadOnly() || state.sending || state.stopping
-        || fastWriting || hasPendingReceipt() || compactionLocked(threadId) || pane.isActiveThread()
+    const id = currentThreadId();
+    const t = activeThread();
+    const instanceId = t ? conversationInstanceId(t) : "";
+    const activity = id ? receiptActivityForThread(id) : null;
+    if (!id || !turnId || !connected || (instanceId && !sessionInstanceEnabled(instanceId))
+        || hasActiveRetryForThread(id) || isReadOnly() || threadDeletionLocked(id) || threadDeleted(id)
+        || state.sending || state.stopping || isFastWritingNow() || hasPendingReceipt()
+        || compactionLocked(id) || pane.isActiveThread()
         || activity?.busy || activity?.stopping) return;
-    retryingTurnIds.add(turnId);
-    const finishActivity = beginReceiptActivity({ threadId }, "retry");
-    clearThreadInlineError(threadId);
+    const key = retryKeyFor(id, turnId);
+    const startScope = currentScope();
+    const startEpoch = pane.bindingEpoch;
+    const owner = captureReceiptOwner({ threadId: id });
+    retryingTurnKeys.add(key);
+    const finishActivity = beginReceiptActivity(owner.payload, "retry");
+    clearThreadInlineError(id);
     pane.scheduleMessages();
     updateComposer();
     try {
-      await mutate("retryTurn", { threadId, expectedFailedTurnId: turnId });
-      if (isScopeValid()) void pane.reloadThread().catch(() => {});
+      await mutate("retryTurn", { threadId: id, expectedFailedTurnId: turnId });
+      if (isScopeValid() && currentScope() === startScope && pane.bindingEpoch === startEpoch && currentThreadId() === id) {
+        void pane.reloadThread().catch(() => {});
+      }
     } catch (error) {
-      if (isScopeValid() && !error?.pendingFeedback) notice(error?.message || "重试失败", true);
+      if (isScopeValid() && currentScope() === startScope && !error?.pendingFeedback) {
+        receiptNotice(owner, error?.message || "重试失败", true);
+      }
     } finally {
-      retryingTurnIds.delete(turnId);
+      retryingTurnKeys.delete(key);
       finishActivity();
       if (!isDisposed()) {
         pane.scheduleMessages();
@@ -768,11 +1398,14 @@ export function createSessionSendController({
     }
   }
 
+  function onRebind() {
+    cancelPendingOptimization();
+    ownershipOp = null;
+    syncOwnershipButtons();
+  }
+
   function dispose() {
-    if (optimizing?.state === "pending") {
-      void api("/api/action/cancelPromptOptimize", { requestId: optimizing.id }, randomId()).catch(() => {});
-      optimizing = null;
-    }
+    cancelPendingOptimization();
   }
 
   return {
@@ -781,19 +1414,26 @@ export function createSessionSendController({
     restoreDraft: restoreSessionDraft,
     restoreDraftFromRecovery: restoreSessionDraftFromRecovery,
     clearSubmittedInput: clearSessionSubmittedInput,
+    currentPendingReceipt,
     hasPendingReceipt,
+    isReceiptSending,
     goalComposerReason: resolveGoalComposerBlockReason,
     updateOptimizationButton,
     activateOptimization,
+    cancelPendingOptimization,
     updateFastButton,
+    toggleFast,
+    isFastWriting: isFastWritingNow,
     triggerCompaction: runSessionCompaction,
+    syncOwnershipButtons,
     retryOwnership,
     releaseOwnership,
     sendMessage: sendSessionMessage,
     stopGeneration: stopSessionGeneration,
     canRetryFailedTurn,
-    isRetryingTurn: id => retryingTurnIds.has(id),
+    isRetryingTurn: turnId => retryingTurnKeys.has(retryKeyFor(currentThreadId(), turnId)),
     retryFailedTurn,
+    onRebind,
     dispose
   };
 }

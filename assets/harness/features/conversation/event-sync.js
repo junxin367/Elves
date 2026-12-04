@@ -2,32 +2,20 @@
 
 import { notice } from "../../ui/notice.js";
 import { loadSidebar, reloadThread } from "../../core/actions.js";
-import { pageLeaving, selectedId, selectionVersion, session, turns } from "../../core/state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
+import { pageLeaving, session } from "../../core/state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { foregroundReadGeneration, refreshTimer, setRefreshTimer, setSidebarTimer, sidebarTimer } from "../session/connection-state.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 
-export let tokenUsageVersion = 0, notifiedTokenUsage = null;
-export function setTokenUsageVersion(value) { return tokenUsageVersion = value; }
-export function setNotifiedTokenUsage(value) { return notifiedTokenUsage = value; }
-export let statusVersion = 0, notifiedStatus = null;
-export let notifiedPassiveTurnId = undefined, notifiedPassiveStartedAtMs = undefined;
 export let pendingPassiveReadThreadId = null, pendingOpenReadVersion = null;
-export function setStatusVersion(value) { return statusVersion = value; }
-export function setNotifiedStatus(value) { return notifiedStatus = value; }
 export function setPendingPassiveReadThreadId(value) {
   return pendingPassiveReadThreadId = typeof value === "string" && value ? value : null;
 }
 export function setPendingOpenReadVersion(value) {
   return pendingOpenReadVersion = Number.isInteger(value) ? value : null;
 }
-export function setNotifiedPassiveState(turnId, startedAtMs = null) {
-  notifiedPassiveTurnId = typeof turnId === "string" && turnId ? turnId : null;
-  notifiedPassiveStartedAtMs = Number.isFinite(startedAtMs) ? startedAtMs : null;
-}
 export function resetNotifiedPassiveState() {
-  notifiedPassiveTurnId = undefined;
-  notifiedPassiveStartedAtMs = undefined;
   pendingPassiveReadThreadId = null;
   pendingOpenReadVersion = null;
 }
@@ -45,15 +33,15 @@ export function scheduleReload(emptyTurn = null) {
     const check = emptyTurnReload;
     emptyTurnReload = null;
     // Codex 可能先发空 turn/started，再发原生压缩 item；在原有刷新时间点检查，不为完整的压缩行重读历史。
-    if (check && check.threadId === selectedId) {
-      const items = turns.get(check.turnId)?.items;
+    if (check && check.threadId === readMainSessionState().selectedId) {
+      const items = readMainSessionState().turns.get(check.turnId)?.items;
       if (items?.length === 1 && items[0].type === "contextCompaction") return;
     }
-    const id = selectedId, version = selectionVersion, scope = privateInputScope(session),
+    const id = readMainSessionState().selectedId, version = readMainSessionState().selectionVersion, scope = privateInputScope(session),
       generation = foregroundReadGeneration;
     void reloadThread().catch(error => {
       // 用户要求删除成功提示不被迟到错误覆盖；错误传播期间也可能切换会话或授权，展示前须再次核对。
-      if (!pageLeaving && id && selectedId === id && version === selectionVersion
+      if (!pageLeaving && id && readMainSessionState().selectedId === id && version === readMainSessionState().selectionVersion
           && generation === foregroundReadGeneration && scope === privateInputScope(session) && !threadDeleted(id))
         notice(error.message, true);
     });

@@ -5,7 +5,8 @@ import { localFileReference } from "../file-reference.js";
 import { openWorkspacePreviewWindow } from "../workspace-preview.js";
 import { notice } from "../ui/notice.js";
 import { copyText } from "../ui/clipboard.js";
-import { creating, pageLeaving, selectedId, session, thread } from "../core/state.js";
+import { readMainSessionState } from "../core/pane-registry.js";
+import { pageLeaving, session } from "../core/state.js";
 import { api } from "./api.js";
 import { privateInputScope } from "./session/capabilities.js";
 import { applicationIcon, fileOpenInMenu } from "./session/open-in.js";
@@ -14,7 +15,7 @@ import { relatedSessionView } from "./session/related-state.js";
 function currentFileBrowserThreadId() {
   const parentThreadId = relatedSessionView?.kind === "side"
     ? relatedSessionView.openedFromThreadId || relatedSessionView.parentThreadId : null;
-  return !creating ? parentThreadId || selectedId : null;
+  return !readMainSessionState().creating ? parentThreadId || readMainSessionState().selectedId : null;
 }
 function localFileBrowserUrl(path, threadIdOverride = null) {
   const threadId = threadIdOverride || currentFileBrowserThreadId();
@@ -66,10 +67,10 @@ export function installLocalFileOpenListener() {
 
 function localFileMenuOwner() {
   const scope = privateInputScope(session), threadId = currentFileBrowserThreadId();
-  if (!scope || !threadId || pageLeaving || thread?.id !== selectedId) return null;
-  const item = { ...thread, id: threadId };
-  return { item, key: JSON.stringify([scope, selectedId, threadId, thread.cwd || "",
-    thread.instanceId || "", thread.wslDistribution || "", thread.wslUser || ""]) };
+  if (!scope || !threadId || pageLeaving || readMainSessionState().thread?.id !== readMainSessionState().selectedId) return null;
+  const item = { ...readMainSessionState().thread, id: threadId };
+  return { item, key: JSON.stringify([scope, readMainSessionState().selectedId, threadId, readMainSessionState().thread.cwd || "",
+    readMainSessionState().thread.instanceId || "", readMainSessionState().thread.wslDistribution || "", readMainSessionState().thread.wslUser || ""]) };
 }
 
 function stripExtendedPathPrefix(value) {
@@ -219,7 +220,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
   // 同文档侧边/子智能体面板通过 getThread/getThreadId 显式绑定自身会话身份，切主会话绝不串用。
   const scope = privateInputScope(session);
   const customOwner = typeof getThread === "function" || typeof getThreadId === "function";
-  const sourceId = customOwner ? (getThreadId?.() || getThread?.()?.id || null) : (!creating ? selectedId : null);
+  const sourceId = customOwner ? (getThreadId?.() || getThread?.()?.id || null) : (!readMainSessionState().creating ? readMainSessionState().selectedId : null);
   const currentOwner = () => {
     if (!scope || !sourceId || pageLeaving || privateInputScope(session) !== scope) return null;
     if (customOwner) {
@@ -233,7 +234,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
           targetThread.instanceId || "", targetThread.wslDistribution || "", targetThread.wslUser || ""])
       };
     }
-    return !creating && selectedId === sourceId ? localFileMenuOwner() : null;
+    return !readMainSessionState().creating && readMainSessionState().selectedId === sourceId ? localFileMenuOwner() : null;
   };
   const owns = owner => !!owner && currentOwner()?.key === owner.key;
   const resolvePreviewTarget = (path, line, owner) => {

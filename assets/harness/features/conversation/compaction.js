@@ -5,17 +5,15 @@ import { confirmAction } from "../../ui/dialog.js";
 import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { applyQueuedSendResult, reloadThread, updateComposer } from "../../core/actions.js";
-import { getConversationPanesForThread, notifySidePanesCompactionChanged } from "../../core/pane-registry.js";
-import { busy, connected, selectedId, selectionVersion, session, stopping, thread } from "../../core/state.js";
+import {
+  getConversationPanesForThread, notifySidePanesCompactionChanged, readMainComposerState, readMainSessionState
+} from "../../core/pane-registry.js";
+import { connected, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
 import { modelIdentityMatches } from "../composer/model-identity.js";
-import {
-  modelChoiceVersion, selectedEffort, selectedModel, setSelectedEffort, setSelectedModel
-} from "../composer/options-state.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
-import { pending } from "./pending-state.js";
-import { claudeNativeQueue, claudeThreadId, isActiveThread, isAntigravity, isClaude, privateInputScope, threadReadOnly } from "../session/capabilities.js";
+import { claudeNativeQueue, claudeThreadId, isAntigravity, isClaude, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 
 export let compactionVersion = 0;
@@ -50,30 +48,30 @@ export function normalizeCompaction(value) {
     itemId: typeof value?.itemId === "string" ? value.itemId : null
   };
 }
-export function currentCompaction(id = selectedId) {
+export function currentCompaction(id = readMainSessionState().selectedId) {
   if (!id) return { state: "idle", turnId: null, itemId: null };
-  return compactions.get(id) || (thread?.id === id ? normalizeCompaction(thread.compaction) : { state: "idle", turnId: null, itemId: null });
+  return compactions.get(id) || (readMainSessionState().thread?.id === id ? normalizeCompaction(readMainSessionState().thread.compaction) : { state: "idle", turnId: null, itemId: null });
 }
-export function compactionLocked(id = selectedId) {
+export function compactionLocked(id = readMainSessionState().selectedId) {
   return ["pending", "running", "unknown"].includes(currentCompaction(id).state);
 }
-export function compactionInProgress(value = currentCompaction(), id = value?.threadId || selectedId) {
-  const targetThread = id && id !== selectedId && typeof getConversationPanesForThread === "function"
+export function compactionInProgress(value = currentCompaction(), id = value?.threadId || readMainSessionState().selectedId) {
+  const targetThread = id && id !== readMainSessionState().selectedId && typeof getConversationPanesForThread === "function"
     ? getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null
     : null;
   const targetClaude = targetThread ? targetThread.backend === "claude"
-    : (id && id !== selectedId && typeof claudeThreadId === "function" ? claudeThreadId(id) : isClaude());
+    : (id && id !== readMainSessionState().selectedId && typeof claudeThreadId === "function" ? claudeThreadId(id) : isClaude());
   if (targetClaude) return value.state === "running";
   // 用户要求压缩时显示可用的停止按钮；未确认送达或结果未知的压缩不能凭本地锁定状态发起停止。
   return value.state === "running" || value.state === "pending" && (value.acknowledged || value.nativeConfirmed);
 }
-export function compactionQueueSendReason(id = selectedId) {
+export function compactionQueueSendReason(id = readMainSessionState().selectedId) {
   // Claude 普通发送继续由原生实际执行状态决定是否排队；压缩回执不能阻塞聊天主流程。
-  const targetThread = id && id !== selectedId && typeof getConversationPanesForThread === "function"
+  const targetThread = id && id !== readMainSessionState().selectedId && typeof getConversationPanesForThread === "function"
     ? getConversationPanesForThread(id).find(pane => pane?.state?.thread?.id === id)?.state.thread || null
-    : (typeof thread !== "undefined" && thread?.id === id ? thread : null);
+    : (typeof readMainSessionState().thread !== "undefined" && readMainSessionState().thread?.id === id ? readMainSessionState().thread : null);
   const targetClaude = targetThread ? targetThread.backend === "claude"
-    : (id && id !== selectedId && typeof claudeThreadId === "function" ? claudeThreadId(id) : isClaude());
+    : (id && id !== readMainSessionState().selectedId && typeof claudeThreadId === "function" ? claudeThreadId(id) : isClaude());
   if (targetClaude && (targetThread ? targetThread.capabilities?.queue === true : claudeNativeQueue())) return "";
   // 用户要求主会话与临时侧边在已确认压缩期间均可排队；只保留回执、授权及服务能力校验。
   const current = currentCompaction(id);
@@ -104,6 +102,13 @@ export function persistCompactions(required = false) {
     notice("无法保存压缩回执；请保持页面打开，并在本机核对压缩状态。", true);
   }
 }
+function applyCompactionToPanes(id, value) {
+  const normalized = normalizeCompaction(value);
+  if (typeof getConversationPanesForThread !== "function") return;
+  for (const pane of getConversationPanesForThread(id, { includeMain: true })) {
+    pane.applyCompaction?.(normalized, { threadId: id });
+  }
+}
 function setCompactionState(id, value, { required = false } = {}) {
   const normalized = {
     ...value, ...normalizeCompaction(value), threadId: id,
@@ -126,7 +131,7 @@ function setCompactionState(id, value, { required = false } = {}) {
     throw error;
   }
   ++compactionVersion;
-  if (thread?.id === id) thread.compaction = normalizeCompaction(normalized);
+  applyCompactionToPanes(id, normalized);
   return normalized;
 }
 function compactionAdvanced(current, projection) {
@@ -137,7 +142,7 @@ export function reconcileCompaction(id, value) {
   const projection = normalizeCompaction(value), current = compactions.get(id);
   if (projection.state !== "idle") {
     if (current?.state === "running" && projection.state === "pending") {
-      if (thread?.id === id) thread.compaction = normalizeCompaction(current);
+      applyCompactionToPanes(id, current);
       return current;
     }
     return setCompactionState(id, {
@@ -152,7 +157,7 @@ export function reconcileCompaction(id, value) {
       || current.acknowledged || compactionAdvanced(current, projection)) {
     return setCompactionState(id, projection);
   }
-  if (thread?.id === id) thread.compaction = normalizeCompaction(current);
+  applyCompactionToPanes(id, current);
   return current;
 }
 export function renderCompactionBanner(root, id, compaction) {
@@ -160,7 +165,7 @@ export function renderCompactionBanner(root, id, compaction) {
   const unavailable = compaction.deviceId && session?.device.id && compaction.deviceId !== session.device.id;
   // 用户要求：Claude 已受理、尚未开始不是异常，空闲多久都不提示；真实结果未知或授权异常仍保留恢复入口。
   if (!unavailable && isClaude() && compaction.state === "pending"
-      && thread?.nativeCommands?.some(command => command.name === "compact" && command.state === "pending")) return;
+      && readMainSessionState().thread?.nativeCommands?.some(command => command.name === "compact" && command.state === "pending")) return;
   const sendReason = compactionQueueSendReason(id);
   if (compaction.state === "running" && !unavailable && !sendReason) return;
   const awaitingReceipt = compaction.state === "unknown"
@@ -184,7 +189,7 @@ export function renderCompactionBanner(root, id, compaction) {
   }
   const reload = createButton({
     label: "重新读取", accessibleLabel: "从原生会话重新读取压缩状态", variant: "text", size: "sm",
-    disabled: !connected || selectedId !== id, onClick: () => void recoverCompaction(id),
+    disabled: !connected || readMainSessionState().selectedId !== id, onClick: () => void recoverCompaction(id),
   });
   box.append(reload);
   if (unavailable || compaction.state === "unknown") {
@@ -211,11 +216,11 @@ async function applyCompactionReceipt(id, receiptId, receipt) {
   const scope = privateInputScope(session);
   const refresh = async () => {
     if (privateInputScope(session) !== scope) return;
-    if (selectedId === id) {
+    if (readMainSessionState().selectedId === id) {
       try { await reloadThread(); }
       catch (error) {
         // 压缩受理与后续读取分开处理；读取失败不能把已确认回执倒退成送达未知。
-        if (selectedId === id && privateInputScope(session) === scope)
+        if (readMainSessionState().selectedId === id && privateInputScope(session) === scope)
           notice(`压缩回执已确认，但会话状态读取失败：${error.message}`, true);
       }
     }
@@ -259,7 +264,7 @@ async function applyCompactionReceipt(id, receiptId, receipt) {
     if (current.state !== "running" && !current.nativeConfirmed)
       setCompactionState(id, { state: "idle", turnId: current.baselineTurnId, itemId: current.baselineItemId });
     syncUi();
-    if (session?.capabilities?.compactionItemEvents && connected && selectedId === id) {
+    if (session?.capabilities?.compactionItemEvents && connected && readMainSessionState().selectedId === id) {
       // 入队只同步队列，不为一个队列标记重新下载历史；旧服务仍按原方式核对。
       applyQueuedSendResult(id, { ...receipt.result, queueSyncPending: true }, null);
       return;
@@ -277,17 +282,17 @@ async function applyCompactionReceipt(id, receiptId, receipt) {
   const seen = value => value?.state === "running" && value.liveItemId && value.liveItemId === value.itemId
     && (!expected || expected === "pending-manual-context-compaction" || expected === value.liveItemId);
   if (seen(latest)) return;
-  if (session?.capabilities?.compactionItemEvents && connected && selectedId === id
+  if (session?.capabilities?.compactionItemEvents && connected && readMainSessionState().selectedId === id
       && ["pending", "running"].includes(latest.state)) {
     if (latest.startReadScheduled) return;
     latest.startReadScheduled = true;
-    const selection = selectionVersion;
+    const selection = readMainSessionState().selectionVersion;
     // 原生开始事件可能晚于受理。给小事件 3 秒先到，漏事件才补一次只读历史；不延迟渲染、不重发压缩。
     setTimeout(() => {
       const value = compactions.get(id);
       if (value?.receiptId !== receiptId) return;
       delete value.startReadScheduled;
-      if (connected && selection === selectionVersion && !seen(value)) void refresh();
+      if (connected && selection === readMainSessionState().selectionVersion && !seen(value)) void refresh();
     }, 3000);
     return;
   }
@@ -315,23 +320,23 @@ export async function resolveCompactionReceipt(id, { background = false } = {}) 
       background ? { resourcePriority: "background" } : undefined);
     const hasSidePane = typeof getConversationPanesForThread === "function"
       && getConversationPanesForThread(id).some(pane => !pane.disposed);
-    if (privateInputScope(session) !== scope || background && selectedId !== id && !hasSidePane) return;
+    if (privateInputScope(session) !== scope || background && readMainSessionState().selectedId !== id && !hasSidePane) return;
     await applyCompactionReceipt(id, current.receiptId, receipt);
   } catch (error) {
     const latest = compactions.get(id);
     const hasSidePane = typeof getConversationPanesForThread === "function"
       && getConversationPanesForThread(id).some(pane => !pane.disposed);
     if (privateInputScope(session) !== scope || latest?.receiptId !== current.receiptId
-        || background && (selectedId !== id && !hasSidePane || latest.state !== "pending" || latest.acknowledged || latest.nativeConfirmed)) return;
+        || background && (readMainSessionState().selectedId !== id && !hasSidePane || latest.state !== "pending" || latest.acknowledged || latest.nativeConfirmed)) return;
     if (latest.state === "pending" && !latest.acknowledged && !latest.nativeConfirmed)
       setCompactionState(id, { ...latest, state: "unknown" });
-    if (selectedId === id) updateComposer();
+    if (readMainSessionState().selectedId === id) updateComposer();
     if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
     // 真正未知由原压缩区域提示一次，读取失败不再叠加一条“请查回执”通知。
   } finally { compactionReceiptChecks.delete(current.receiptId); }
 }
 async function recoverCompaction(id) {
-  if (!connected || selectedId !== id) return;
+  if (!connected || readMainSessionState().selectedId !== id) return;
   try {
     await reloadThread();
     const reason = compactionQueueSendReason(id);
@@ -346,72 +351,26 @@ async function recoverCompaction(id) {
 // Claude 与 Antigravity 均支持服务端压缩前先应用所选模型/思考深度（分别对应 claude_controls.rs 与 antigravity/mod.rs::start_compaction），
 // 仅在选择与会话当前设置不同时带上（同值切换是空操作，不应因模型目录暂不可用而阻断压缩）；
 // 切换了模型时思考深度一并带上，避免服务端按“换模型即清空深度”处理而与界面显示不一致。
-export function compactionModelChoice() {
-  if (!isClaude() && !(typeof isAntigravity === "function" && isAntigravity())) return null;
-  const display = currentThreadDisplay();
-  const model = selectedModel && !modelIdentityMatches(selectedModel, display?.model) ? selectedModel : "";
-  const reasoningEffort = selectedEffort && (model || selectedEffort !== (display?.reasoningEffort || ""))
-    ? selectedEffort : "";
+export function compactionModelChoice({
+  backend = null,
+  display = null,
+  selectedModel: chosenModel = undefined,
+  selectedEffort: chosenEffort = undefined
+} = {}) {
+  const effectiveBackend = backend || (isClaude() ? "claude" : (typeof isAntigravity === "function" && isAntigravity()) ? "antigravity" : "codex");
+  if (effectiveBackend !== "claude" && effectiveBackend !== "antigravity") return null;
+  const targetDisplay = display || currentThreadDisplay();
+  const composerState = readMainComposerState();
+  const selModel = chosenModel !== undefined ? chosenModel : composerState.selectedModel;
+  const selEffort = chosenEffort !== undefined ? chosenEffort : composerState.selectedEffort;
+  const model = selModel && !modelIdentityMatches(selModel, targetDisplay?.model) ? selModel : "";
+  const reasoningEffort = selEffort && (model || selEffort !== (targetDisplay?.reasoningEffort || ""))
+    ? selEffort : "";
   return model || reasoningEffort ? { model, reasoningEffort } : null;
 }
-export async function compactContext() {
-  if (stopping || busy || pending || threadReadOnly() || !connected || !selectedId
-      || thread?.id !== selectedId || compactionLocked(selectedId)) return;
-  const scope = privateInputScope(session);
-  if (!scope) return;
-  const id = selectedId, baseline = normalizeCompaction(thread.compaction), receiptId = randomId();
-  const choice = compactionModelChoice(), choiceVersion = modelChoiceVersion;
-  const choiceModel = selectedModel, choiceEffort = selectedEffort;
-  try {
-    setCompactionState(id, {
-      state: "pending", receiptId, deviceId: session.device.id, acknowledged: false,
-      turnId: null, itemId: null, baselineTurnId: baseline.turnId, baselineItemId: baseline.itemId
-    }, { required: true });
-  } catch (error) {
-    notice(error.message, true);
-    return;
-  }
-  updateComposer();
-  try {
-    const receipt = await api("/api/action/compact", {
-      threadId: id,
-      ...(choice?.model ? { model: choice.model } : {}),
-      ...(choice?.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {})
-    }, receiptId);
-    // 更换授权后的迟到结果只属于原请求，不能清除新授权的模型选择或重写当前会话状态。
-    if (privateInputScope(session) !== scope) return;
-    // 仅确认受理或入队后清除覆盖；明确失败保留选择，菜单后来的新选择有独立版本，不能被旧回执清掉。
-    if (choice && receipt.state === "completed" && receipt.result?.ok !== false
-        && selectedId === id && choiceVersion === modelChoiceVersion) {
-      // Antigravity 空闲态压缩已将本次所选模型/思考深度落盘并切到 ACP；清掉本地覆盖前先同步到 thread，避免模型按钮闪回旧值。
-      if (receipt.result?.deliveryState !== "queued" && thread?.id === id
-          && typeof isAntigravity === "function" && isAntigravity()) {
-        if (typeof receipt.result?.model === "string" && receipt.result.model) thread.model = receipt.result.model;
-        else if (choice.model) thread.model = choice.model;
-        if (typeof receipt.result?.reasoningEffort === "string") thread.reasoningEffort = receipt.result.reasoningEffort;
-        else if (choice.reasoningEffort) thread.reasoningEffort = choice.reasoningEffort;
-      }
-      if (selectedModel === choiceModel) setSelectedModel("");
-      if (selectedEffort === choiceEffort) setSelectedEffort("");
-    }
-    await applyCompactionReceipt(id, receiptId, receipt);
-  } catch (error) {
-    if (privateInputScope(session) !== scope) return;
-    const current = compactions.get(id);
-    if (current?.receiptId !== receiptId) return;
-    // 502/504 等代理错误不能证明请求未到达；明确未知优先保留回执，只有明确未提交或普通 4xx 才解除锁定。
-    if (operationErrorState(error) === "failed") {
-      setCompactionState(id, { state: "idle", turnId: current.turnId, itemId: current.itemId });
-      notice(error.message, true);
-    } else {
-      if (current.state === "running" && current.liveItemId && current.liveItemId === current.itemId) return;
-      setCompactionState(id, { ...current, state: "unknown" });
-    }
-  } finally { updateComposer(); }
-}
-// 侧边会话面板专用压缩入口：完全接入 compaction.js 独立压缩状态机与 codex-elves-compact-pending 持久化，
-// 不再误用 mutate("compact", { reliable: true }) 污染 codex-elves-pending 动作白名单。
-export async function compactContextForThread(id, targetThread, { choice = null, onReload = null } = {}) {
+// 统一会话面板压缩入口：完全接入 compaction.js 独立压缩状态机与 codex-elves-compact-pending 持久化，
+// 支持主会话与侧边会话共用，回传 onAccepted 供面板按模型选择版本清理本地覆盖并同步 AGY 原生模型/深度。
+export async function compactContextForThread(id, targetThread, { choice = null, onAccepted = null } = {}) {
   if (!id || !targetThread || targetThread.id !== id || threadReadOnly(id) || !connected || compactionLocked(id)) return;
   const scope = privateInputScope(session);
   if (!scope) return;
@@ -425,6 +384,8 @@ export async function compactContextForThread(id, targetThread, { choice = null,
     notice(error.message, true);
     return;
   }
+  if (readMainSessionState().selectedId === id) updateComposer();
+  if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
   try {
     const receipt = await api("/api/action/compact", {
       threadId: id,
@@ -432,8 +393,10 @@ export async function compactContextForThread(id, targetThread, { choice = null,
       ...(choice?.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {})
     }, receiptId);
     if (privateInputScope(session) !== scope) return;
+    if (receipt.state === "completed" && receipt.result?.ok !== false) {
+      onAccepted?.(receipt);
+    }
     await applyCompactionReceipt(id, receiptId, receipt);
-    if (onReload && privateInputScope(session) === scope) void onReload().catch(() => {});
   } catch (error) {
     if (privateInputScope(session) !== scope) return;
     const current = compactions.get(id);
@@ -446,6 +409,7 @@ export async function compactContextForThread(id, targetThread, { choice = null,
       setCompactionState(id, { ...current, state: "unknown" });
     }
   } finally {
+    if (readMainSessionState().selectedId === id) updateComposer();
     if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
   }
 }
@@ -492,7 +456,7 @@ export function receiveCompactionLifecycle(event, params) {
     changed = true; completed = true;
   }
   if (changed && typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
-  if (changed && selectedId === id) {
+  if (changed && readMainSessionState().selectedId === id) {
     updateComposer();
     if (completed) {
       const failed = items.some(item => item.status === "failed") || params.turn?.status === "failed";

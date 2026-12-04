@@ -108,7 +108,7 @@ export function resolveSessionBodyPlaceholder(lc, hasTurns = false) {
 }
 
 export function resolveSessionComposerMode(lc, thread) {
-  if (lc?.availability === "closed" || thread?.sideThreadClosed === true) return "closed";
+  if (lc?.availability === "closed" || thread?.sideThreadClosed === true || thread?.viewKind === "subagent") return "closed";
   if (lc?.availability === "idle_released") return "idle_released_banner";
   if (lc?.availability === "expired") return "expired_banner";
   if (isSessionMissing(lc)) return "form";
@@ -169,7 +169,11 @@ export function reduceSessionLifecycle(current, action) {
         availability: nextAvailability,
         ephemeral,
         missingReason: "",
-        historyFetch: { status: "idle", initialized: true, error: "" },
+        historyFetch: {
+          status: "idle",
+          initialized: true,
+          error: action.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
+        },
         freshness: action.syncState === "live" ? "fresh" : "stale",
         trace: appendTrace(prev, type, nextAvailability)
       },
@@ -210,6 +214,9 @@ export function reduceSessionLifecycle(current, action) {
         ephemeral,
         missingReason: "",
         threadFetch: { status: "idle", requestId: action.requestId ?? prev.threadFetch.requestId, error: "" },
+        historyFetch: nextAvailability === "closed" && action.historySettled === true
+          ? { ...prev.historyFetch, status: "idle", initialized: true }
+          : prev.historyFetch,
         trace: appendTrace(prev, type, nextAvailability)
       },
       effects
@@ -253,7 +260,11 @@ export function reduceSessionLifecycle(current, action) {
         ...prev,
         availability: nextAvailability,
         ephemeral,
-        historyFetch: { status: "idle", initialized: true, error: "" },
+        historyFetch: {
+          status: "idle",
+          initialized: true,
+          error: action.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
+        },
         freshness: action.latestPage ? "fresh" : prev.freshness,
         trace: appendTrace(prev, type, nextAvailability)
       },
@@ -322,7 +333,11 @@ export function reduceSessionLifecycle(current, action) {
         ephemeral: true,
         missingReason: "",
         threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
-        historyFetch: { status: "idle", initialized: true, error: "" },
+        historyFetch: {
+          status: "idle",
+          initialized: true,
+          error: action.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
+        },
         freshness: "fresh",
         trace: appendTrace(prev, type, "expired")
       },
@@ -356,7 +371,11 @@ export function reduceSessionLifecycle(current, action) {
         ephemeral: true,
         missingReason: "",
         threadFetch: { status: "idle", requestId: prev.threadFetch.requestId, error: "" },
-        historyFetch: { status: "idle", initialized: prev.historyFetch.initialized || true, error: "" },
+        historyFetch: {
+          status: "idle",
+          initialized: prev.historyFetch.initialized || true,
+          error: action.hasTurns === false ? "此侧边会话的历史暂时不可读取，请刷新重试。" : ""
+        },
         freshness: "fresh",
         trace: appendTrace(prev, type, "idle_released")
       },
@@ -435,10 +454,11 @@ export function getSessionLeaseOwners(scope, threadId) {
 
 // ---- 单一权威会话元数据归并与快照合并纯函数（主会话 / live-ingest / 侧边面板共用） ----
 
-export function isMissingThreadErrorForSession(error, id, mode = "side", thread = null) {
+export function isMissingThreadErrorForSession(error, id, mode = "side", thread = null, expectedScope = null) {
   const code = Number(error?.code);
   if (!id || [401, 403].includes(code) || (code >= 500 && code !== 503)) return false;
   if (typeof error?.readThreadId === "string" && error.readThreadId !== id) return false;
+  if (expectedScope && typeof error?.readThreadScope === "string" && error.readThreadScope !== expectedScope) return false;
   const message = typeof error?.message === "string" ? error.message : "";
   const missing = [...message.matchAll(/(thread not loaded:|unknown thread:|no rollout found for thread id )\s*["']?([A-Za-z0-9_-]+)/gi)];
   if (missing.length && !missing.some(match => match[2] === id)) return false;
@@ -446,7 +466,10 @@ export function isMissingThreadErrorForSession(error, id, mode = "side", thread 
   if (code === 410) return true;
   if (code === 503) return mode === "side" && missing.some(match => match[2] === id);
   if (error?.reason === "side_thread_expired") return mode === "side";
-  if (code === 404) return true;
+  if (code === 404) {
+    if (error?.readThreadId !== id && !missing.some(match => match[2] === id)) return false;
+    return missing.some(match => match[2] === id) || message.includes("会话已关闭或不存在");
+  }
   return false;
 }
 
@@ -517,6 +540,60 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
   return thread;
 }
 
+export function isVersionedQueueSnapshot(snapshot) {
+  return typeof snapshot?.queueEpoch === "string" && snapshot.queueEpoch.length > 0
+    && Number.isSafeInteger(snapshot.queueRevision) && snapshot.queueRevision >= 0;
+}
+
+// 唯一排队快照版本/过期判断纯函数（供 live-ingest、session-reader、队列动作与面板回执共用）：
+// 完整保留原 applyQueueSnapshot 语义：
+// 1. 已作废 epoch（retiredEpochs.has）直接静默忽略（ignore，不触发重读）；
+// 2. 同 epoch 且 revision <= currentVersion.queueRevision 直接静默忽略（ignore）；
+// 3. 已有版本后跨 epoch：非权威来源（事件/回执）或权威读取期间队列版本已变化 -> 拒收并要求权威重读（needsReload）；
+//    权威读取且读取期间未变化 -> 接受新 epoch，并返回待作废的旧 epoch（retireEpoch）；
+// 4. 已有版本后收到无版本快照 -> 拒收并要求权威重读（needsReload）。
+export function evaluateQueueSnapshot({
+  currentVersion = null,
+  retiredEpochs = null,
+  snapshot = null,
+  authoritative = false,
+  readVersion = null,
+  currentQueueVersion = null
+} = {}) {
+  const normalizedCurrent = isVersionedQueueSnapshot(currentVersion)
+    ? { queueEpoch: currentVersion.queueEpoch, queueRevision: currentVersion.queueRevision }
+    : null;
+  if (isVersionedQueueSnapshot(snapshot)) {
+    if (retiredEpochs && typeof retiredEpochs.has === "function" && retiredEpochs.has(snapshot.queueEpoch)) {
+      return { decision: "ignore", nextVersion: normalizedCurrent, retireEpoch: null };
+    }
+    if (normalizedCurrent?.queueEpoch === snapshot.queueEpoch
+        && snapshot.queueRevision <= normalizedCurrent.queueRevision) {
+      return { decision: "ignore", nextVersion: normalizedCurrent, retireEpoch: null };
+    }
+    if (normalizedCurrent && normalizedCurrent.queueEpoch !== snapshot.queueEpoch) {
+      const readStale = readVersion !== null && currentQueueVersion !== null && readVersion !== currentQueueVersion;
+      if (!authoritative || readStale) {
+        return { decision: "needsReload", nextVersion: normalizedCurrent, retireEpoch: null };
+      }
+      return {
+        decision: "apply",
+        nextVersion: { queueEpoch: snapshot.queueEpoch, queueRevision: snapshot.queueRevision },
+        retireEpoch: normalizedCurrent.queueEpoch
+      };
+    }
+    return {
+      decision: "apply",
+      nextVersion: { queueEpoch: snapshot.queueEpoch, queueRevision: snapshot.queueRevision },
+      retireEpoch: null
+    };
+  }
+  if (normalizedCurrent) {
+    return { decision: "needsReload", nextVersion: normalizedCurrent, retireEpoch: null };
+  }
+  return { decision: "apply", nextVersion: null, retireEpoch: null };
+}
+
 export function reconcileThreadReadSnapshot(latest, prevThread, {
   usageChanged = false,
   notifiedTokenUsage = undefined,
@@ -531,7 +608,8 @@ export function reconcileThreadReadSnapshot(latest, prevThread, {
   notifiedQueueEdits = null,
   notifiedQueueRevision = null,
   fastChanged = false,
-  notifiedFastMode = undefined
+  notifiedFastMode = undefined,
+  readMarkChanged = false
 } = {}) {
   if (!latest || typeof latest !== "object") return latest;
   if (usageChanged && notifiedTokenUsage !== undefined) {
@@ -573,6 +651,27 @@ export function reconcileThreadReadSnapshot(latest, prevThread, {
   }
   if (fastChanged && typeof notifiedFastMode === "boolean") {
     latest.fastMode = notifiedFastMode;
+  }
+  if (prevThread?.id === latest.id) {
+    // 单调保护：在途 /api/read/thread 返回旧 revision 时不得回退刚更新的权限模式与定时消息摘要。
+    if (Number.isSafeInteger(prevThread.permissionRevision)
+        && prevThread.permissionRevision > (Number.isSafeInteger(latest.permissionRevision) ? latest.permissionRevision : -1)
+        && typeof prevThread.permissionMode === "string") {
+      latest.permissionMode = prevThread.permissionMode;
+      latest.permissionRevision = prevThread.permissionRevision;
+    }
+    if (Number.isSafeInteger(prevThread.scheduledMessageRevision)
+        && prevThread.scheduledMessageRevision > (Number.isSafeInteger(latest.scheduledMessageRevision) ? latest.scheduledMessageRevision : -1)) {
+      latest.scheduledMessageSummary = prevThread.scheduledMessageSummary;
+      latest.scheduledMessageRevision = prevThread.scheduledMessageRevision;
+    }
+    // /api/read/thread 不返回 sessionMetrics（由 /api/read/sessionMetrics 独立提供），缺省时保留当前快照。
+    if (!Object.hasOwn(latest, "sessionMetrics") && prevThread.sessionMetrics) {
+      latest.sessionMetrics = prevThread.sessionMetrics;
+    }
+    if (readMarkChanged && prevThread.hasUnreadTurn === false) {
+      latest.hasUnreadTurn = false;
+    }
   }
   return latest;
 }

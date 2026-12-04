@@ -5,7 +5,8 @@ import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { setSelectOptions } from "../../ui/select.js";
 import { mutate, updateComposer } from "../../core/actions.js";
-import { busy, connected, creating, selectedId, session, stopping } from "../../core/state.js";
+import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { busy, connected, session, stopping } from "../../core/state.js";
 import { api, operationErrorState } from "../api.js";
 import { draftKey, snapshotDraft, storeDraft } from "./drafts.js";
 import {
@@ -66,38 +67,38 @@ export async function loadInstancePermissionCatalog(id) {
   await operation;
 }
 export function updateComposerPermissions() {
-  const control = $("#permission-button");
+  const control = getMainPaneRef("permissionsBtn");
   if (!control) return;
   const display = currentThreadDisplay();
   // 用户要求侧边继承创建时的主会话权限且不显示权限按钮；加载中也按关联视图隐藏，避免短暂闪出入口。
-  if (!creating && (relatedSessionView?.kind === "side" || display?.viewKind === "side" || display?.serviceSide === true)) {
+  if (!readMainSessionState().creating && (relatedSessionView?.kind === "side" || display?.viewKind === "side" || display?.serviceSide === true)) {
     control.hidden = true;
     control.disabled = true;
     control.dataset.saving = "false";
     return;
   }
-  if (!creating && display?.permissionMode)
-    rememberPermissionSelection(selectedId, display.permissionMode, display.permissionRevision || 0);
-  const saved = permissionSelections.get(selectedId);
+  if (!readMainSessionState().creating && display?.permissionMode)
+    rememberPermissionSelection(readMainSessionState().selectedId, display.permissionMode, display.permissionRevision || 0);
+  const saved = permissionSelections.get(readMainSessionState().selectedId);
   const antigravity = isAntigravity();
   const codex = !isClaude() && !antigravity;
-  const nativeDefaultsEnabled = codex && creating && session?.capabilities?.codexSessionDefaults === true;
+  const nativeDefaultsEnabled = codex && readMainSessionState().creating && session?.capabilities?.codexSessionDefaults === true;
   if (nativeDefaultsEnabled) syncCodexCreationDefaults();
-  const rawDraftChoice = creating ? draftPermissionChoices.get(draftKey()) : undefined;
+  const rawDraftChoice = readMainSessionState().creating ? draftPermissionChoices.get(draftKey()) : undefined;
   const draftChoice = typeof rawDraftChoice === "string" && permissionModeKnown(activeBackend(), rawDraftChoice)
     ? rawDraftChoice : undefined;
-  const choice = creating ? draftChoice
+  const choice = readMainSessionState().creating ? draftChoice
       ?? (nativeDefaultsEnabled ? newCodexPermissionMode()
         : antigravity ? newAntigravityPermissionMode()
         : !codex ? newClaudePermissionMode() : undefined)
     : saved?.scope === privateInputScope(session) ? saved.mode : display?.permissionMode;
-  const mode = choice || (creating && !nativeDefaultsEnabled && !antigravity ? "configured" : "");
+  const mode = choice || (readMainSessionState().creating && !nativeDefaultsEnabled && !antigravity ? "configured" : "");
   const catalogRecord = instancePermissionCatalogs.get(activeInstanceId());
   const catalog = catalogRecord?.scope === privateInputScope(session) ? catalogRecord : null;
   // 用户要求 Claude 与 Antigravity 新建均沿用当前实例记住的权限；没有记住选择时继承实例默认权限设置。
-  const effectiveMode = antigravity ? (choice || (!creating && display?.permissionMode) || catalog?.defaultMode || "default")
+  const effectiveMode = antigravity ? (choice || (!readMainSessionState().creating && display?.permissionMode) || catalog?.defaultMode || "default")
     : !codex && (!mode || mode === "configured")
-    ? (!creating && display?.nativeSettings?.permissionMode) || catalog?.defaultMode || "" : mode;
+    ? (!readMainSessionState().creating && display?.nativeSettings?.permissionMode) || catalog?.defaultMode || "" : mode;
   control.dataset.permissionBackend = activeBackend();
   control.popupClassName = `composer-permissions-popup composer-${activeBackend()}-permissions-popup`;
   // 菜单均以 340px 排列图标、说明和勾选；fitPopup 按视口两侧各 8px 收窄，手机入口仍为 28×36px。
@@ -115,9 +116,9 @@ export function updateComposerPermissions() {
   if ((isClaude() || antigravity) && !catalog && connected && session?.capabilities?.sessionPermissions === true
       && sessionInstanceEnabled(activeInstanceId())) void loadInstancePermissionCatalog(activeInstanceId());
   let supported = codex ? nativeDefaultsEnabled ? codexCreationDefaults()?.permissionModes || null : null
-    : antigravity ? (!creating && Array.isArray(display?.permissionModes) && display.permissionModes.length ? display.permissionModes : null)
+    : antigravity ? (!readMainSessionState().creating && Array.isArray(display?.permissionModes) && display.permissionModes.length ? display.permissionModes : null)
     : catalog?.modes || [];
-  if (isClaude() && !creating && supported) {
+  if (isClaude() && !readMainSessionState().creating && supported) {
     // 共享 CLI 只能切换原生已开放的模式；启动参数或实例全局配置均未允许时不能由网页补开。
     const runtimeModes = Array.isArray(display?.permissionModes) ? display.permissionModes
       : ["default", "manual", "acceptEdits", "plan"];
@@ -140,17 +141,17 @@ export function updateComposerPermissions() {
     setSelectOptions(control, options, displayMode);
   }
   control.dataset.permissionMode = displayMode;
-  control.dataset.explicitPermission = String(creating && !!draftChoice);
-  const saving = permissionWrites.get(selectedId)?.scope === privateInputScope(session);
+  control.dataset.explicitPermission = String(readMainSessionState().creating && !!draftChoice);
+  const saving = permissionWrites.get(readMainSessionState().selectedId)?.scope === privateInputScope(session);
   control.dataset.saving = String(saving);
   control.setAttribute("aria-busy", String(saving));
   control.hidden = session?.capabilities?.sessionPermissions !== true;
   const waiting = isActiveThread(), queued = (display?.queuedMessages || []).length > 0;
   control.disabled = !sessionInstanceEnabled(activeInstanceId()) || threadReadOnly() || !connected || busy
     || stopping || !!pending || !!editingMessage || !!editingQueuedMessage || threadDeletionLocked()
-    || saving || !creating && !selectedId;
+    || saving || !readMainSessionState().creating && !readMainSessionState().selectedId;
   const label = nativeDefaultsEnabled && !mode ? "权限"
-    : permissionLabel(activeBackend(), codex ? choice : effectiveMode, creating);
+    : permissionLabel(activeBackend(), codex ? choice : effectiveMode, readMainSessionState().creating);
   // 用户要求切换不能影响正常会话：选中值与 CLI 实际权限分别展示，待生效不冒充已切换，也不锁住发送。
   const permissionRecord = display?.nativeSettings?.changes?.permissionMode;
   const permissionChange = permissionRecord?.requested === mode ? permissionRecord : null;
@@ -159,8 +160,8 @@ export function updateComposerPermissions() {
   const samePermission = nativePermission === desiredPermission
     || ["default", "manual"].includes(nativePermission) && ["default", "manual"].includes(desiredPermission);
   // 用户要求未主动切换时不显示待生效；只有对应切换仍在等待且原生值尚未达到目标才说明。
-  const permissionPending = isClaude() && !creating && permissionChange?.state === "pending" && !samePermission;
-  const selectedLabel = permissionLabel(activeBackend(), mode || effectiveMode, creating);
+  const permissionPending = isClaude() && !readMainSessionState().creating && permissionChange?.state === "pending" && !samePermission;
+  const selectedLabel = permissionLabel(activeBackend(), mode || effectiveMode, readMainSessionState().creating);
   // 精简待生效提示，保留所选权限、当前权限、实际原因及不打断任务的边界。
   const pendingDescription = `已选“${selectedLabel}”，待生效；${nativePermission
     ? `当前“${permissionLabel(activeBackend(), nativePermission, false)}”` : "当前权限未知"}。${permissionChange?.reason
@@ -181,17 +182,17 @@ export function updateComposerPermissions() {
     : `当前权限：${label}；仅此会话的后续新轮次生效`;
 }
 export async function changeComposerPermissions() {
-  const control = $("#permission-button");
+  const control = getMainPaneRef("permissionsBtn");
   if (!control || control.hidden || control.disabled) return;
   const mode = control.value;
-  if (creating) {
+  if (readMainSessionState().creating) {
     storeDraft(draftKey(), { ...snapshotDraft(), permissionMode: mode });
     // 用户要求两类实例都记住新建选择；按远程授权及实例保存，不修改原生全局配置。
     rememberNewChatSettings({ permissionMode: mode });
     updateComposerPermissions();
     return;
   }
-  const id = selectedId, instanceId = activeInstanceId(), scope = privateInputScope(session);
+  const id = readMainSessionState().selectedId, instanceId = activeInstanceId(), scope = privateInputScope(session);
   const owner = captureReceiptOwner({ threadId: id });
   if (!id || permissionWrites.has(id)) return;
   const writing = { scope, mode };
@@ -216,6 +217,6 @@ export async function changeComposerPermissions() {
   } finally {
     if (permissionWrites.get(id) === writing) permissionWrites.delete(id);
     finishPermissionWrite(saved);
-    if (scope === privateInputScope(session) && selectedId === id) updateComposer();
+    if (scope === privateInputScope(session) && readMainSessionState().selectedId === id) updateComposer();
   }
 }

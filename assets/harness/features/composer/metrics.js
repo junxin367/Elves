@@ -7,11 +7,8 @@ import { closeComposerMenus } from "../../core/actions.js";
 import {
   formatDuration, formatDurationMs, formatExactTokenCount, formatTokenCount
 } from "../../format.js";
-import {
-  connected, creating, nativeConnectionVersion, pageLeaving, selectedId, selectionVersion, session, thread,
-  turns
-} from "../../core/state.js";
-import { messageVersion } from "../conversation/history-state.js";
+import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
 import { activeBackend, privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
@@ -187,16 +184,16 @@ export function composerMetricNumber(state, key, value, format = String) {
 }
 export function composerMetricsContext() {
   const owner = privateInputScope(session), instanceId = activeInstanceId();
-  if (!owner || !instanceId || creating || !selectedId || thread?.id !== selectedId
-      || thread.viewKind === "subagent" || thread.sideThreadClosed || pageLeaving || document.hidden
+  if (!owner || !instanceId || readMainSessionState().creating || !readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId
+      || readMainSessionState().thread.viewKind === "subagent" || readMainSessionState().thread.sideThreadClosed || pageLeaving || document.hidden
       || session?.capabilities?.sessionMetrics !== true) return null;
   const backend = activeBackend();
   // 侧边只承认独立统计源；旧缓存及迟到的主会话统计不能填入侧边底栏。
-  const source = thread.viewKind === "side" || thread.serviceSide === true ? "codex-side"
+  const source = readMainSessionState().thread.viewKind === "side" || readMainSessionState().thread.serviceSide === true ? "codex-side"
     : backend === "claude" ? "claude-native"
     : backend === "antigravity" ? "antigravity-acp" : "codex-rollout";
-  return { key: JSON.stringify([owner, instanceId, selectedId, source, selectionVersion, nativeConnectionVersion]),
-    source, payload: { threadId: selectedId, instanceId, backend } };
+  return { key: JSON.stringify([owner, instanceId, readMainSessionState().selectedId, source, readMainSessionState().selectionVersion, nativeConnectionVersion]),
+    source, payload: { threadId: readMainSessionState().selectedId, instanceId, backend } };
 }
 export function resetComposerMetrics() {
   if (composerMetricsState) {
@@ -206,7 +203,7 @@ export function resetComposerMetrics() {
     for (const record of composerMetricsState.metricNumbers?.values() || []) record.dispose?.();
   }
   composerMetricsState = null;
-  const node = $("#session-metrics");
+  const node = getMainPaneRef("metricsNode");
   if (node) {
     node.hidden = true;
     // 切换/重开后旧数字状态已释放，即使缓存文本相同也须重新绑定，后续实测更新才能继续滚动。
@@ -216,12 +213,12 @@ export function resetComposerMetrics() {
   }
 }
 export function fitComposerMetrics() {
-  const node = $("#session-metrics");
+  const node = getMainPaneRef("metricsNode");
   if (!node || node.hidden) {
     if (node?.dataset) delete node.dataset.overflow;
     return;
   }
-  const quota = $("#claude-usage");
+  const quota = getMainPaneRef("claudeUsageBtn");
   // 用户审定手机底栏方案 1：仅保留 2px 盒子缝（配左侧 0 右内边距与右侧 2px 左内边距，文字间最小 4px），
   // 相比原 8px 避让空隙多释放 8px 给左侧 Token 统计；仅在单行真实溢出时开启 10px 透明渐隐，不遮挡背景图。
   node.style.setProperty("--composer-quota-width", `${quota && !quota.hidden ? quota.getBoundingClientRect().width + 2 : 0}px`);
@@ -233,9 +230,9 @@ export function fitComposerMetrics() {
   else delete node.dataset.overflow;
 }
 export function composerMetricsLatestTurn(state) {
-  if (state.turnsReference !== turns || state.turnsSize !== turns.size || state.messageVersion !== messageVersion) {
-    state.turnsReference = turns; state.turnsSize = turns.size; state.messageVersion = messageVersion;
-    state.latestTurn = [...turns.values()].at(-1);
+  if (state.turnsReference !== readMainSessionState().turns || state.turnsSize !== readMainSessionState().turns.size || state.messageVersion !== readMainSessionState().messageVersion) {
+    state.turnsReference = readMainSessionState().turns; state.turnsSize = readMainSessionState().turns.size; state.messageVersion = readMainSessionState().messageVersion;
+    state.latestTurn = [...readMainSessionState().turns.values()].at(-1);
   }
   return state.latestTurn;
 }
@@ -381,7 +378,7 @@ export function composerMetricsDetail(metrics, timings) {
   };
 }
 export function renderComposerMetrics() {
-  const node = $("#session-metrics"), state = composerMetricsState;
+  const node = getMainPaneRef("metricsNode"), state = composerMetricsState;
   if (state) { clearTimeout(state.cacheTimer); state.cacheTimer = null; }
   if (!node) return;
   const value = state?.value;
@@ -454,10 +451,10 @@ export function renderComposerMetrics() {
   if (sameTurn && composerMetricsNumber(metrics?.durationMs)) details.push(`本轮耗时 ${formatDuration(metrics.durationMs / 1000)}`);
   if (sameTurn && composerMetricsNumber(metrics?.cacheHitRate)) details.push(`缓存命中率 ${Number((metrics.cacheHitRate * 100).toFixed(1))}%`);
   if (latest && latest.id === value.turnId) {
-    const turn = turns.get(latest.id);
-    if (state.timingTurn !== turn || state.timingMessageVersion !== messageVersion) {
+    const turn = readMainSessionState().turns.get(latest.id);
+    if (state.timingTurn !== turn || state.timingMessageVersion !== readMainSessionState().messageVersion) {
       state.timingTurn = turn;
-      state.timingMessageVersion = messageVersion;
+      state.timingMessageVersion = readMainSessionState().messageVersion;
       state.timings = composerMetricsTurnTimings(turn, value.source);
     }
     if (state.timings?.tool != null) {
@@ -581,7 +578,7 @@ export function updateContextUsageFor(trigger, info) {
   }
 }
 export function updateContextUsage() {
-  const trigger = $("#context-info"); if (!trigger) return;
+  const trigger = getMainPaneRef("contextInfoBtn"); if (!trigger) return;
   const info = currentThreadDisplay()?.tokenUsage, usage = contextUsage(info), text = contextUsageText(info);
   let ring = $(".context-usage-ring", trigger);
   if (!ring) {
@@ -597,9 +594,9 @@ export function updateContextUsage() {
     fitContextUsageTip();
   }
 }
-function showContextUsageTip(pinned = false, point = null, triggerOverride = null, getTokenUsage = null) {
+function showContextUsageTip(pinned = false, point = null, triggerOverride = null, getTokenUsage = null, tooltipId = "") {
   if (typeof clearContextUsageHover === "function") clearContextUsageHover();
-  const trigger = triggerOverride || $("#context-info");
+  const trigger = triggerOverride || getMainPaneRef("contextInfoBtn");
   if (!trigger?.isConnected) return;
   if (contextUsageTip?.trigger === trigger) {
     clearTimeout(contextUsageTip.closeTimer);
@@ -609,7 +606,8 @@ function showContextUsageTip(pinned = false, point = null, triggerOverride = nul
   }
   closePopup(); closeComposerMenus();
   const node = element("div", "ui-popup context-usage-tooltip");
-  node.id = "context-usage-tooltip"; node.setAttribute("role", "tooltip");
+  const resolvedTooltipId = tooltipId || (trigger.getAttribute?.("aria-controls") || "context-usage-tooltip");
+  node.id = resolvedTooltipId; node.setAttribute("role", "tooltip");
   // 用户要求与 Codex 一致，只显示用量、百分比和容量，不再增加 Claude 或压缩配置说明行。
   // 用户要求用量文字颜色对齐 Codex 正文，不能沿用 muted 提示色；仍只显示原有单行用量。
   node.append(element("div", "context-usage-value"));
@@ -633,7 +631,7 @@ function scheduleContextUsageTipClose() {
   clearTimeout(tip.closeTimer);
   tip.closeTimer = setTimeout(() => { if (contextUsageTip === tip) closeContextUsageTip(); }, 120);
 }
-function scheduleContextUsageTipOpen(trigger, point = null, getTokenUsage = null) {
+function scheduleContextUsageTipOpen(trigger, point = null, getTokenUsage = null, tooltipId = "") {
   if (contextUsageTip?.trigger === trigger) {
     clearTimeout(contextUsageTip.closeTimer);
     contextUsageTip.point = contextUsageTip.pinned ? null : point;
@@ -647,18 +645,18 @@ function scheduleContextUsageTipOpen(trigger, point = null, getTokenUsage = null
     if (contextUsageHover !== pending) return;
     contextUsageHover = null;
     if (!trigger.isConnected || trigger.hidden || trigger.closest?.("[hidden],[inert]")) return;
-    showContextUsageTip(false, pending.point, getTokenUsage ? trigger : null, getTokenUsage);
+    showContextUsageTip(false, pending.point, getTokenUsage ? trigger : null, getTokenUsage, tooltipId);
   }, HOVER_POPUP_DELAY_MS);
   contextUsageHover = pending;
 }
-export function mountContextUsageFor(trigger, { getTokenUsage, prompt = null } = {}) {
+export function mountContextUsageFor(trigger, { getTokenUsage, prompt = null, tooltipId = "" } = {}) {
   if (!trigger) return;
   trigger.onclick = () => {
     if (contextUsageTip?.trigger === trigger && contextUsageTip.pinned) closeContextUsageTip();
-    else showContextUsageTip(true, null, trigger, getTokenUsage);
+    else showContextUsageTip(true, null, trigger, getTokenUsage, tooltipId);
   };
   trigger.onpointerenter = event => {
-    if (event.pointerType === "mouse") scheduleContextUsageTipOpen(trigger, sideTooltipPoint(event, trigger), getTokenUsage);
+    if (event.pointerType === "mouse") scheduleContextUsageTipOpen(trigger, sideTooltipPoint(event, trigger), getTokenUsage, tooltipId);
   };
   trigger.onpointermove = event => {
     if (contextUsageHover?.trigger === trigger && event.pointerType === "mouse") {
@@ -670,7 +668,7 @@ export function mountContextUsageFor(trigger, { getTokenUsage, prompt = null } =
     scheduleContextUsageTipClose();
   };
   trigger.onfocus = () => {
-    if (document.documentElement.dataset.inputModality === "keyboard") showContextUsageTip(false, null, trigger, getTokenUsage);
+    if (document.documentElement.dataset.inputModality === "keyboard") showContextUsageTip(false, null, trigger, getTokenUsage, tooltipId);
   };
   trigger.onblur = () => {
     clearContextUsageHover();
@@ -681,34 +679,10 @@ export function mountContextUsageFor(trigger, { getTokenUsage, prompt = null } =
   };
 }
 export function mountContextUsage() {
-  const trigger = $("#context-info");
-  trigger.onclick = () => {
-    if (contextUsageTip?.pinned) closeContextUsageTip();
-    else showContextUsageTip(true);
-  };
-  trigger.onpointerenter = event => {
-    if (event.pointerType === "mouse") scheduleContextUsageTipOpen(trigger, sideTooltipPoint(event, trigger));
-  };
-  trigger.onpointermove = event => {
-    // 300ms 等待期间采用最后的悬停点；弹出后保留位置，避免小幅移动造成气泡抖动。
-    if (contextUsageHover?.trigger === trigger && event.pointerType === "mouse") {
-      contextUsageHover.point = sideTooltipPoint(event, trigger) ?? contextUsageHover.point;
-    }
-  };
-  trigger.onpointerleave = () => {
-    clearContextUsageHover();
-    scheduleContextUsageTipClose();
-  };
-  trigger.onfocus = () => {
-    if (document.documentElement.dataset.inputModality === "keyboard") showContextUsageTip();
-  };
-  trigger.onblur = () => {
-    clearContextUsageHover();
-    if (!contextUsageTip?.pinned) scheduleContextUsageTipClose();
-  };
-  trigger.onpointerdown = event => {
-    if (event.isPrimary && event.button === 0 && document.activeElement === $("#prompt")) event.preventDefault();
-  };
+  mountContextUsageFor(getMainPaneRef("contextInfoBtn"), {
+    prompt: getMainPaneRef("prompt"),
+    tooltipId: "context-usage-tooltip"
+  });
 }
 export function compactUsageDescription(usage) {
   return usage ? `（已使用${usage.percent}%/${tokenCount(usage.total)}）` : "";

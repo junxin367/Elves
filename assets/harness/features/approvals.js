@@ -6,7 +6,8 @@ import { $, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
 import { createActionInput, createTextarea, createTextInput } from "../ui/input.js";
 import { notice } from "../ui/notice.js";
-import { connected, session, thread } from "../core/state.js";
+import { getMainPaneRef, readMainSessionState } from "../core/pane-registry.js";
+import { connected, session } from "../core/state.js";
 import { renderQueueArea, renderSidebar } from "../core/actions.js";
 import { submitAsyncQuestion, submitBlockingRequest } from "./approval-requests.js";
 import {
@@ -22,10 +23,11 @@ import {
   toggleQuestionClass,
 } from "./elicitation-form.js";
 import {
-  approvalDrafts, approvalReplies, approvalReplyKey, approvalResizeObserver, approvalSignature,
+  approvalDrafts, approvalReplies, approvalReplyKey,
   blockingApprovalDraft, blockingApprovalDraftKey, blockingApprovalIdentity, blockingRequestState,
-  mcpToolApprovalPresentation, observeApprovalCommands, questionDrafts, questionReplyReceipts,
-  renderCommandApproval, renderMcpToolApproval, setApprovalResizeObserver, setApprovalSignature,
+  disconnectApprovalResizeObserver, mcpToolApprovalPresentation, observeApprovalCommands,
+  questionDrafts, questionReplyReceipts,
+  renderCommandApproval, renderMcpToolApproval, setApprovalSignature,
   updateBlockingApprovalControls
 } from "./approval-state.js";
 import { claudePlanOptionLabel, claudeRewindDialogText } from "./claude-notices.js";
@@ -182,10 +184,13 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
 }
 
 export function renderApprovals() {
+  // 用户要求请求出现和处理完成时同步主侧栏与侧边标签，不能仅刷新审批卡片或等待执行状态变化。
+  // 联动位置：侧边标签状态同步由 conversation-pane.js（applyRequestsSnapshot/applyAsyncQuestionResolved）、
+  // session-composer.js 与 session-aux-controller.js 的 syncTabState() 承担。
   const target = arguments[0] || null;
   const custom = !!(target && target.root);
-  const root = custom ? target.root : $("#approval-area"); if (!root) return;
-  const activeThread = custom ? target.thread : thread;
+  const root = custom ? target.root : getMainPaneRef("approvalArea"); if (!root) return;
+  const activeThread = custom ? target.thread : readMainSessionState().thread;
   const activeThreadId = activeThread?.id || null;
   const readOnly = activeThreadId ? threadReadOnly(activeThreadId) : threadReadOnly();
   const requests = activeThread?.requests || [];
@@ -195,12 +200,11 @@ export function renderApprovals() {
       .map(([key, reply]) => [key, reply.state, pendingFeedbackReady(reply)]),
     [...questionReplyReceipts].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === activeThreadId)
       .map(([key, reply]) => [key, reply.state, pendingFeedbackReady(reply)])]);
-  const prevSig = custom ? (root._paneApprovalSignature ?? null) : approvalSignature;
+  const prevSig = root._paneApprovalSignature ?? null;
   if (signature === prevSig) return;
   const hadSignature = prevSig !== null;
-  if (custom) root._paneApprovalSignature = signature;
-  else {
-    setApprovalSignature(signature);
+  setApprovalSignature(signature, root);
+  if (!custom) {
     // 切换普通无审批会话时 thread?.id 会先置空再变为新会话；仅当待处理请求归属或内容实际变化（或首次渲染）时
     // 才同步主侧栏，避免单次切换会话额外触发两次无意义的侧栏重绘。
     const sidebarRequestsSignature = JSON.stringify([session?.device.id, requests.length ? activeThreadId : null, requests]);
@@ -210,12 +214,8 @@ export function renderApprovals() {
     if (activeThread?.backend === "antigravity") renderQueueArea();
     if (sidebarNeedsUpdate) renderSidebar();
   }
-  if (custom) {
-    if (typeof renderApprovalCards === "function") renderApprovalCards(root, activeThread, target);
-    return;
-  }
-  approvalResizeObserver?.disconnect(); setApprovalResizeObserver(null);
-  renderApprovalCards(root, activeThread, null);
+  disconnectApprovalResizeObserver(root);
+  renderApprovalCards(root, activeThread, custom ? target : null);
 }
 
 function renderApprovalCards(root, activeThread, target = null) {

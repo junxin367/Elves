@@ -1,19 +1,20 @@
 // 普通发送与排队编辑共用内容组装，模型/权限/队列身份由各自提交流程提供。
-import {
-  composerAttachmentsPayload, composerLocalInputsPayload, composerRemoteAttachmentSources,
-  composerRemoteFileSources
-} from "../../attachments.js";
+import { getMainPaneAttachments } from "../../core/pane-registry.js";
 import { composerPrompt } from "./prompt-editor.js";
 
-export function composerInputContent(draft, { goalMode = false, queueEdit = false } = {}) {
+export function composerInputContent(draft, { goalMode = false, queueEdit = false, attachments = null } = {}) {
+  const controller = attachments || (typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null);
   const skills = (draft.skills || []).map(({ name, path }) => ({ name, path }));
+  const images = controller?.imagesPayload?.() || [];
+  const files = controller?.localInputsPayload?.() || [];
+  const retainedImageSources = controller?.remoteAttachmentSources?.() || [];
+  const retainedFileSources = controller?.remoteFileSources?.() || [];
   return {
     prompt: composerPrompt(draft.text, draft.skills, goalMode), skills,
-    images: composerAttachmentsPayload(), files: composerLocalInputsPayload(),
+    images, files,
     composerDraft: { text: draft.text, skills: (draft.skills || []).map(({ name, path, _offset }) =>
       ({ name, path, _offset: Number.isFinite(_offset) ? Math.max(0, Math.min(draft.text.length, _offset)) : 0 })) },
-    ...(queueEdit ? { retainedImageSources: composerRemoteAttachmentSources(),
-      retainedFileSources: composerRemoteFileSources() } : {})
+    ...(queueEdit ? { retainedImageSources, retainedFileSources } : {})
   };
 }
 

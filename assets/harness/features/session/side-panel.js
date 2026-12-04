@@ -1,10 +1,11 @@
 // 独立会话窗口模式、手机关联侧边输入框聚焦以及多面板侧边在线租约管理。
 
-import { connected, creating, pageLeaving, selectedId, selectionVersion, session, thread } from "../../core/state.js";
-import { syncAllSidePanePresences } from "../../core/pane-registry.js";
+import { connected, pageLeaving, session } from "../../core/state.js";
+import {
+  canMainPaneTakeFocus, getMainPaneRef, syncAllSidePanePresences, readMainSessionState
+} from "../../core/pane-registry.js";
 import { randomId } from "../../core/util.js";
 import { desktopWindowBridge } from "../../platform.js";
-import { $ } from "../../ui/dom.js";
 import { api } from "../api.js";
 import { privateInputScope, threadReadOnly } from "./capabilities.js";
 import { focusPromptEnd } from "../composer/prompt-editor.js";
@@ -49,25 +50,25 @@ export function installSessionWindowTitleSync() {
   bind();
 }
 function sideComposerEditor(id) {
-  if (!session || !id || id !== selectedId || thread?.id !== id || thread.viewKind !== "side"
-      || creating || pageLeaving || document.hidden || threadReadOnly(id)
-      || thread.sideThreadExpired || thread.sideThreadClosed) return null;
-  const prompt = $("#prompt");
+  if (!session || !id || id !== readMainSessionState().selectedId || readMainSessionState().thread?.id !== id || readMainSessionState().thread.viewKind !== "side"
+      || readMainSessionState().creating || pageLeaving || document.hidden || threadReadOnly(id)
+      || readMainSessionState().thread.sideThreadExpired || readMainSessionState().thread.sideThreadClosed) return null;
+  const prompt = getMainPaneRef("prompt");
   return prompt?.isConnected && !prompt.disabled && prompt.isContentEditable
     && !prompt.closest("[hidden],[inert]") && !document.querySelector("dialog[open]") ? prompt : null;
 }
 let requestedSideInput = null;
 export function requestSideComposerFocus(id) {
   const scope = privateInputScope(session);
-  if (scope && id === selectedId)
-    requestedSideInput = { id, scope, version: selectionVersion };
+  if (scope && id === readMainSessionState().selectedId)
+    requestedSideInput = { id, scope, version: readMainSessionState().selectionVersion };
 }
 export function syncRequestedSideInput() {
   const request = requestedSideInput;
   if (!request) return;
-  if (request.id !== selectedId || request.version !== selectionVersion || request.scope !== privateInputScope(session)
+  if (request.id !== readMainSessionState().selectedId || request.version !== readMainSessionState().selectionVersion || request.scope !== privateInputScope(session)
       || pageLeaving || document.hidden || document.hasFocus?.() === false
-      || thread?.id === selectedId && (thread.viewKind !== "side" || threadReadOnly() || thread.sideThreadExpired || thread.sideThreadClosed)) {
+      || readMainSessionState().thread?.id === readMainSessionState().selectedId && (readMainSessionState().thread.viewKind !== "side" || threadReadOnly() || readMainSessionState().thread.sideThreadExpired || readMainSessionState().thread.sideThreadClosed)) {
     requestedSideInput = null;
     return;
   }
@@ -75,6 +76,7 @@ export function syncRequestedSideInput() {
   const prompt = sideComposerEditor(request.id);
   if (!prompt) return;
   requestedSideInput = null;
+  if (!canMainPaneTakeFocus(prompt)) return;
   if (!focusPromptEnd(prompt)) prompt.focus({ preventScroll: true });
 }
 // 页面可见性与离开事件：结束主页面与所有同文档侧边会话面板的查看租约，并取消待消费的手机侧边聚焦请求。
@@ -103,10 +105,10 @@ export function syncSideThreadPresence(leaving = false) {
   clearTimeout(sidePresenceTimer); sidePresenceTimer = null;
   const scope = privateInputScope(session);
   const eligible = !!scope && session?.capabilities?.sideIdleRelease === true
-    && !!selectedId && thread?.id === selectedId
-    && thread.serviceSide === true && !thread.sideThreadClosed && !thread.sideThreadExpired;
+    && !!readMainSessionState().selectedId && readMainSessionState().thread?.id === readMainSessionState().selectedId
+    && readMainSessionState().thread.serviceSide === true && !readMainSessionState().thread.sideThreadClosed && !readMainSessionState().thread.sideThreadExpired;
   const visible = eligible && connected && !leaving && !pageLeaving && !document.hidden;
-  const id = eligible ? selectedId : null;
+  const id = eligible ? readMainSessionState().selectedId : null;
   const previous = sidePresenceRecord, now = Date.now();
   const send = (threadId, isVisible) => {
     sidePresenceViewId ||= randomId();

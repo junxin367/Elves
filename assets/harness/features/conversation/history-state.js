@@ -2,34 +2,16 @@
 
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
-import { getMainConversationPane } from "../../core/pane-registry.js";
-import { selectedId, selectionVersion, session, turns } from "../../core/state.js";
+import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
+import { session } from "../../core/state.js";
 import { isActiveThread, privateInputScope } from "../session/capabilities.js";
 
-function syncMainPaneField(key, value) {
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-  if (mainPane?.state && mainPane.state[key] !== value) mainPane.state[key] = value;
-}
-
-export let historyLoadFrame = null, historyScrollTop = 0, historyLoadVisibleItems = false;
+export let historyLoadFrame = null;
 export function setHistoryLoadFrame(value) { return historyLoadFrame = value; }
-export function setHistoryLoadVisibleItems(value) { return historyLoadVisibleItems = value; }
-export function setHistoryScrollTop(value) {
-  historyScrollTop = value;
-  syncMainPaneField("historyScrollTop", value);
-  return historyScrollTop;
-}
 export let recentHistoryPage = null;
 export function setRecentHistoryPage(value) { return recentHistoryPage = value; }
 export let messageFrame = null;
 export function setMessageFrame(value) { return messageFrame = value; }
-export let followMessages = true;
-export function setFollowMessages(value) {
-  followMessages = value;
-  syncMainPaneField("followMessages", value);
-  return followMessages;
-}
-export const renderedItems = new Map(), renderedTurns = new Map();
 // 场景 04b：已有会话中因鉴权失效、未登录或 CLI 启动/退出失败导致发送直接被拒时，
 // 在当前会话末尾内联显示与终态错误一致的无边框错误提示（按授权作用域隔离，切会话/删会话/登出/新轮开始时清除）。
 const threadInlineErrors = new Map();
@@ -52,18 +34,17 @@ export function clearThreadInlineError(threadId) {
 export function clearAllThreadInlineErrors() {
   threadInlineErrors.clear();
 }
-// Claude 的会话清单独立于已加载的正文页；null 表示旧服务未提供，[] 表示明确没有任务。
-export let sessionPlan = null;
-export function setSessionPlan(value) {
-  sessionPlan = value;
-  syncMainPaneField("sessionPlan", value);
-  return sessionPlan;
-}
 const turnPlanExpansion = new Map();
 const turnPlanNodes = new Map();
 export function updateScrollControl() {
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (mainPane) {
+    mainPane.updateScrollControl();
+    return;
+  }
   const messages = $("#messages"), control = $("#scroll-to-bottom");
   if (!messages || !control) return;
+  const { selectedId } = readMainSessionState();
   const away = messages.scrollHeight - messages.scrollTop - messages.clientHeight >= 100;
   control.hidden = !selectedId || !away;
   const running = isActiveThread();
@@ -81,11 +62,17 @@ export function updateScrollControl() {
   control.title = running ? "会话正在执行，回到最新消息" : "回到最新消息";
 }
 export function syncHistoryButtons() {
-  const loading = historyLoading && historyLoadingVersion === selectionVersion;
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (mainPane) {
+    mainPane.syncHistoryButtons();
+    return;
+  }
+  const st = readMainSessionState();
+  const loading = st.historyLoading && st.historyLoadingVersion === st.selectionVersion;
   for (const node of document.querySelectorAll("#messages .history-load")) {
     node.disabled = loading;
-    const requested = historyLoadingTurnId ? node.dataset.turnId === historyLoadingTurnId
-      : historyLoadingOlder ? node.dataset.historyPage === "older" && !node.dataset.turnId : !node.dataset.historyPage;
+    const requested = st.historyLoadingTurnId ? node.dataset.turnId === st.historyLoadingTurnId
+      : st.historyLoadingOlder ? node.dataset.historyPage === "older" && !node.dataset.turnId : !node.dataset.historyPage;
     node.textContent = loading && requested
       ? "加载中…" : node.dataset.label;
   }
@@ -114,7 +101,7 @@ export function renderTurnPlanTitle(plan) {
     `${plan.length} 个任务（${count("completed")} 个已完成，${count("inProgress")} 个进行中，${count("pending")} 个待办）`);
 }
 // 用户要求恢复原有的轮次尾部布局；折叠只改变当前轮次任务明细的可见性，不改变任务快照归属。
-export function renderTurnPlan(plan, turnId, expansionId = turnId, { threadId = selectedId, nodesMap = turnPlanNodes } = {}) {
+export function renderTurnPlan(plan, turnId, expansionId = turnId, { threadId = readMainSessionState().selectedId, nodesMap = turnPlanNodes } = {}) {
   if (!Array.isArray(plan) || !plan.length) return null;
   const key = `${threadId || ""}:${expansionId || turnId || ""}`;
   const existing = nodesMap.get(key);
@@ -189,68 +176,19 @@ export function legacySentDisplayTurn(turn) {
     && turn.items.every(item => item?.type === "userMessage" && item.remoteConfirmedInput === true && !item.remotePendingInput);
 }
 
-export let historyCursor = null, historyLoading = false;
-export function setHistoryCursor(value) {
-  historyCursor = value;
-  syncMainPaneField("historyCursor", value);
-  return historyCursor;
-}
-export function setHistoryLoading(value) { return historyLoading = value; }
-export let historyLoadingVersion = -1;
-export function setHistoryLoadingVersion(value) { return historyLoadingVersion = value; }
-export let historyInitialized = false;
-export function setHistoryInitialized(value) { return historyInitialized = value; }
-export let historyError = "", historyController = null, historyLoadingTurnId = null;
-export function setHistoryError(value) { return historyError = value; }
-export function setHistoryController(value) { return historyController = value; }
-export function setHistoryLoadingTurnId(value) { return historyLoadingTurnId = value; }
-export let latestHistoryReadFailed = false;
-export function setLatestHistoryReadFailed(value) { return latestHistoryReadFailed = value; }
-export let historyLoadingOlder = false;
-export function setHistoryLoadingOlder(value) { return historyLoadingOlder = value; }
-export let historyAutoFailed = false;
-export function setHistoryAutoFailed(value) { return historyAutoFailed = value; }
-export let transcriptChecking = false;
-export function setTranscriptChecking(value) { return transcriptChecking = value; }
-export let messageVersion = 0;
-export function setMessageVersion(value) {
-  messageVersion = value;
-  syncMainPaneField("messageVersion", value);
-  return messageVersion;
-}
-let claudeHistoryOrder = null;
-export let threadRequest = null, historyRequest = null;
-export function setThreadRequest(value) { return threadRequest = value; }
-export function setHistoryRequest(value) { return historyRequest = value; }
-export const itemVersions = new Map(), turnVersions = new Map();
-export const turnFieldVersions = new Map();
-export const partialItems = new Set();
-// 统一维护后端返回的权威全量轮次顺序（Claude 与 Antigravity 共用，沿用 claudeHistoryOrder 内部名称兼容既有测试沙箱）：
+// 用户要求长历史与实时消息保持原生顺序；较早 HTTP 回包不能撤回新通知给出的顺序。
+// 统一维护后端返回的权威全量轮次顺序（Claude 与 Antigravity 共用）：
 // 1. 保持已加载轮次严格按权威顺序排列，未进入权威列表的本地新发起实时轮次继续保留在末尾；
 // 2. pruneNonContiguous=true 时按“连续已加载后缀”不变量裁掉空洞之前的孤立历史轮次，自动阻断并自愈未加载旧轮次掉底，不依赖字段启发式猜测。
-export function orderClaudeHistoryTurns(ids, readVersion = messageVersion, { pruneNonContiguous = false, state = null } = {}) {
-  const targetTurns = state ? state.turns : turns;
-  let order;
-  if (state) {
-    if (Array.isArray(ids) && (!state.claudeOrder || readVersion >= (state.claudeOrderVersion || 0))) {
-      state.claudeOrder = [...ids];
-      state.claudeOrderVersion = readVersion;
-    } else if (!Array.isArray(state.claudeOrder)) return ids;
-    order = state.claudeOrder;
-  } else {
-    const sameSelection = claudeHistoryOrder?.threadId === selectedId
-      && claudeHistoryOrder.selectionVersion === selectionVersion;
-    // 用户要求长历史与实时消息保持原生顺序；较早 HTTP 回包不能撤回新通知给出的顺序。
-    if (Array.isArray(ids) && (!sameSelection || readVersion >= claudeHistoryOrder.version)) {
-      claudeHistoryOrder = { threadId: selectedId, selectionVersion, version: readVersion, ids: [...ids] };
-      const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-      if (mainPane?.state) {
-        mainPane.state.claudeOrder = [...ids];
-        mainPane.state.claudeOrderVersion = readVersion;
-      }
-    } else if (!sameSelection) return ids;
-    order = claudeHistoryOrder.ids;
-  }
+export function orderClaudeHistoryTurns(ids, readVersion = readMainSessionState().messageVersion, { pruneNonContiguous = false, state = null } = {}) {
+  const targetState = state || (typeof getMainConversationPane === "function" ? getMainConversationPane()?.state : null);
+  const targetTurns = targetState?.turns;
+  if (!targetState || !targetTurns || Object.isFrozen(targetTurns)) return ids;
+  if (Array.isArray(ids) && (!targetState.claudeOrder || readVersion >= (targetState.claudeOrderVersion || 0))) {
+    targetState.claudeOrder = [...ids];
+    targetState.claudeOrderVersion = readVersion;
+  } else if (!Array.isArray(targetState.claudeOrder)) return ids;
+  const order = targetState.claudeOrder;
   const known = new Set(order);
   let keepFrom = 0;
   if (pruneNonContiguous && order.length) {
@@ -267,33 +205,18 @@ export function orderClaudeHistoryTurns(ids, readVersion = messageVersion, { pru
   return order;
 }
 export function isKnownUnloadedHistoryTurn(turnId) {
-  if (!turnId || turns.has(turnId)) return false;
-  if (claudeHistoryOrder?.threadId !== selectedId
-      || claudeHistoryOrder.selectionVersion !== selectionVersion
-      || !Array.isArray(claudeHistoryOrder.ids)) {
-    return false;
-  }
-  return claudeHistoryOrder.ids.includes(turnId);
+  const st = readMainSessionState();
+  if (!turnId || st.turns.has(turnId)) return false;
+  return Array.isArray(st.claudeHistoryOrder) && st.claudeHistoryOrder.includes(turnId);
 }
 export function currentClaudeHistoryOrder() {
-  return claudeHistoryOrder?.threadId === selectedId
-    && claudeHistoryOrder.selectionVersion === selectionVersion
-    && Array.isArray(claudeHistoryOrder.ids)
-    ? [...claudeHistoryOrder.ids] : null;
-}
-export function restoreClaudeHistoryOrder(ids, version = messageVersion) {
-  if (!Array.isArray(ids) || !selectedId) return;
-  claudeHistoryOrder = { threadId: selectedId, selectionVersion, version, ids: [...ids] };
-  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
-  if (mainPane?.state) {
-    mainPane.state.claudeOrder = [...ids];
-    mainPane.state.claudeOrderVersion = version;
-  }
+  const order = readMainSessionState().claudeHistoryOrder;
+  return Array.isArray(order) ? [...order] : null;
 }
 export function claudeHistoryCursor(ids, state = null) {
   if (!Array.isArray(ids)) return undefined;
   if (!ids.length) return null;
-  const targetTurns = state ? (state.turns || state) : turns;
+  const targetTurns = state ? (state.turns || state) : readMainSessionState().turns;
   if (!ids.some(id => targetTurns.has(id))) return undefined;
   // 从最新轮次向前寻找连续已加载区间；零散旧缓存不能让中间未读取的轮次被跳过。
   let first = ids.length;
