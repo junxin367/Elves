@@ -120,6 +120,9 @@ export function shell() {
   </div>`;
   // 用户要求移除顶部 CLI 连接按钮，不再创建或按会话类型恢复该入口。
   $("#open-sidebar").append(icon("menu"));
+  // 用户要求视图切换按钮只显示一个图标；须在面板初始化前放入默认图标，
+  // 避免首次审批同步提前渲染侧栏后再次追加，实际视图图标后续统一由 renderSidebar 替换。
+  $("#sidebar-view-toggle").append(icon("folderClosed"));
   // 用户要求 Open in 位于会话菜单左侧；独立客户端内创建，右侧标签页开关保持原有位置。
   setWorkspaceOpenIn(mountWorkspaceOpenIn({ anchor: $("#open-session-tools"),
     beforeOpen: () => { sessionMenu?.close(); closeComposerMenus(); } }));
@@ -218,7 +221,6 @@ export function shell() {
   const mainCreating = () => mainPane.creating;
   announceAppReady();
   mainPane.refs.messages.append(welcomeNode());
-  $("#sidebar-view-toggle").append(icon("folderClosed"));
   $("#sidebar-search-toggle").append(icon("search"));
   const workspace = $(".workspace"), sidebarPanel = $("#session-sidebar");
   const compactSidebarMedia = matchMedia("(max-width: 760px)");
