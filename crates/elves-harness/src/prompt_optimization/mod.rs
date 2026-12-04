@@ -186,17 +186,12 @@ fn validate_settings(
     if require_model && settings.model.is_empty() {
         return Err(ApiError::new(400, "请选择优化模型或输入模型名称"));
     }
-    let valid_effort = if settings.instance_id.starts_with("claude:") {
-        matches!(
+    // 用户要求 Codex 优化沿用模型目录的思考深度，保存时不另设档位白名单，由目标 CLI 校验实际支持范围。
+    let valid_effort = !settings.instance_id.starts_with("claude:")
+        || matches!(
             settings.reasoning_effort.as_str(),
             "" | "low" | "medium" | "high" | "xhigh" | "max"
-        )
-    } else {
-        matches!(
-            settings.reasoning_effort.as_str(),
-            "" | "low" | "medium" | "high" | "xhigh"
-        )
-    };
+        );
     if !valid_effort {
         return Err(ApiError::new(400, "优化思考深度无效"));
     }

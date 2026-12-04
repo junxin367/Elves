@@ -49,11 +49,13 @@ function modelRowEfforts(row, backend) {
   const raw = Array.isArray(row?.supportedReasoningEfforts)
     ? row.supportedReasoningEfforts.map(item => item?.reasoningEffort || item?.effort || item?.value || item)
     : [];
-  const allowed = backend === "claude"
+  const fallback = backend === "claude"
     ? ["low", "medium", "high", "xhigh", "max"]
     : ["low", "medium", "high", "xhigh"];
-  const filtered = [...new Set(raw.map(v => String(v || "").toLowerCase()).filter(v => allowed.includes(v)))];
-  return filtered.length ? filtered : allowed;
+  // 用户要求 Codex 优化直接使用模型目录返回的思考深度，不额外过滤；无目录时的回退与 Claude 规则保持原样。
+  const supported = [...new Set(raw.map(v => typeof v === "string" ? v.trim().toLowerCase() : "")
+    .filter(v => v && (backend !== "claude" || fallback.includes(v))))];
+  return supported.length ? supported : fallback;
 }
 
 export async function openPromptOptimizationSettings({ initialStatus = "" } = {}) {
