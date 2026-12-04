@@ -257,6 +257,42 @@ fn loopback(url: &Url) -> bool {
         || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
 }
 
+fn desktop_workspace_headers(headers: &str) -> String {
+    headers
+        .split("\r\n")
+        .map(|line| {
+            let Some((name, policy)) = line.split_once(':') else {
+                return line.to_owned();
+            };
+            if !name.eq_ignore_ascii_case("content-security-policy") {
+                return line.to_owned();
+            }
+            let policy = policy
+                .split(';')
+                .map(|directive| {
+                    let sources: Vec<_> = directive.split_ascii_whitespace().collect();
+                    let mut value = directive.to_owned();
+                    if sources
+                        .first()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("connect-src"))
+                    {
+                        for source in ["ipc:", "http://ipc.localhost", "https://ipc.localhost"] {
+                            if !sources.contains(&source) {
+                                value.push(' ');
+                                value.push_str(source);
+                            }
+                        }
+                    }
+                    value
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            format!("{name}:{policy}")
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
 fn response_headers(response: &reqwest::Response) -> String {
     let mut headers = String::new();
     for name in [
@@ -752,12 +788,19 @@ impl ResourceCache {
             .iter()
             .find(|entry| entry.path == url.path())?;
         let bytes = session.current.files.get(url.path())?.clone();
+        // 用户要求最小修复原生缓存 IPC 的 CSP 报错：仅本机工作区首页补齐与 tauri.conf.json 一致的 IPC 来源。
+        // 在响应时处理，覆盖内置资源及既有磁盘缓存；不改服务端策略、远程来源、其他资源或原生命令授权。
+        let headers = if url.path() == "/" && loopback(url) {
+            desktop_workspace_headers(&session.current.headers)
+        } else {
+            session.current.headers.clone()
+        };
         Some(CachedResponse {
             headers: format!(
                 "Content-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n{}",
                 entry.content_type,
                 bytes.len(),
-                session.current.headers
+                headers
             ),
             bytes: if method == "HEAD" {
                 Arc::from([])
@@ -1037,7 +1080,30 @@ mod tests {
             current: old,
             next: Arc::new(RwLock::new(next)),
         });
-        assert_eq!(&*cache.response(&url, "GET").unwrap().bytes, b"old");
+        let response = cache.response(&url, "GET").unwrap();
+        assert_eq!(&*response.bytes, b"old");
+        for source in ["ipc:", "http://ipc.localhost", "https://ipc.localhost"] {
+            assert!(response.headers.contains(source));
+        }
+        assert!(response.headers.contains("style-src 'self';"));
+        assert!(!response.headers.contains("'unsafe-inline'"));
+        assert_eq!(
+            cache
+                .session
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .current
+                .headers,
+            DEFAULT_HEADERS,
+            "IPC 来源只补到桌面响应，不写回公共资源快照"
+        );
+        assert_eq!(
+            desktop_workspace_headers(&response.headers),
+            response.headers,
+            "响应重复处理不得重复添加 IPC 来源"
+        );
         assert!(
             cache
                 .response(&url.join("/api/session").unwrap(), "GET")
@@ -1072,6 +1138,17 @@ mod tests {
                     "GET"
                 )
                 .is_none()
+        );
+        let remote_url = Url::parse("https://demo.ngrok-free.app/").unwrap();
+        cache.session.write().unwrap().as_mut().unwrap().origin =
+            remote_url.origin().ascii_serialization();
+        assert!(
+            !cache
+                .response(&remote_url, "GET")
+                .unwrap()
+                .headers
+                .contains("ipc.localhost"),
+            "远程来源不得获得本机工作区的 IPC CSP 例外"
         );
     }
     #[test]

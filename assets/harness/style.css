@@ -782,6 +782,12 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .instruction-editor-wrap>.instruction-content{flex:1 1 auto;width:100%}
 .instruction-skeleton-overlay{position:absolute;inset:1px;z-index:2;display:flex;flex-direction:column;gap:10px;padding:14px 16px;border-radius:calc(var(--radius-control,8px) - 1px);background:var(--composer-bg,var(--side));pointer-events:none}
 .instruction-skeleton-overlay[hidden]{display:none}
+/* 用户要求最小修复设置页 CSP 报错：固定尺寸放在外部样式中，保留 dialog.js 四条骨架原有的 36%/74%/88%/62% 宽度及首行 13px、其余 12px 高度。 */
+.instruction-skeleton-overlay>.ui-skel{height:12px}
+.instruction-skeleton-overlay>.ui-skel:nth-child(1){width:36%;height:13px}
+.instruction-skeleton-overlay>.ui-skel:nth-child(2){width:74%}
+.instruction-skeleton-overlay>.ui-skel:nth-child(3){width:88%}
+.instruction-skeleton-overlay>.ui-skel:nth-child(4){width:62%}
 /* 文件浏览固定 28px 常驻元信息栏与搜索框内联微旋转环（位于清除按钮之前，保持 :last-child 圆角且不遮挡长搜索词） */
 .session-files-search-spinner{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;padding:0 4px 0 6px;pointer-events:none}
 .session-files-search-spinner[hidden]{display:none}
