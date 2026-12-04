@@ -1336,7 +1336,6 @@ function mountSingleSourceMainPane(context, {
     threadEphemeralState: () => false,
     rememberThreadDisplay() {},
     rememberBackgroundThreadDisplay() {},
-    renderOutcomeMarker() {},
     rememberTranscript() {},
     cancelPendingTranscriptPersist() {},
     resetMessages() {},
@@ -21154,7 +21153,7 @@ test("侧边 turn/completed 与主会话共用可见跟随未读规则", () => {
     applySidebarThreadOutcome: (...args) => { outcomes.push(args); return false; },
     normalizeTurnOutcome: turn => ({ turnId: turn?.id || null, status: turn?.status || "completed",
       kind: "completed", error: null }),
-    renderOutcomeMarker() {}, rememberThreadDisplay() {}, updateComposer() {}, scheduleReload() {},
+    rememberThreadDisplay() {}, updateComposer() {}, scheduleReload() {},
     markVisibleThreadRead: async (...args) => markReads.push(args), scheduleMessages() {},
     rememberTranscript() {}, scheduleSidebarRefresh() {}, renderSidebar: () => renders.push(true),
   });
@@ -31440,7 +31439,7 @@ test("流式与后台重读边界防闪烁：定时消息保菜单原位更新�
     normalizeRelatedView: v => v, transcriptModelName: m => m, effortLabels: { high: "高" },
     currentThreadDisplay: () => ({ viewKind: "subagent", model: "gpt-5.4", reasoningEffort: "high" }),
   });
-  wiredVm.runInContext(sourceSection("function syncRelatedModelDisplay(", "function renderOutcomeMarker("), tdCtx);
+  wiredVm.runInContext(sourceSection("function syncRelatedModelDisplay(", "function rememberThreadDisplay("), tdCtx);
   tdCtx.syncRelatedModelDisplay();
   assert.equal(modelBadge.replaceCount, 1);
   tdCtx.syncRelatedModelDisplay();
@@ -31510,7 +31509,7 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
     effortLabels: { high: "高", xhigh: "极高", max: "Max" },
   });
   vm.runInContext([
-    sourceSection("function syncRelatedModelDisplay(", "function renderOutcomeMarker("),
+    sourceSection("function syncRelatedModelDisplay(", "function rememberThreadDisplay("),
     sourceSection("function syncRelatedSessionLayout()", "function finishRelatedSessionExit("),
   ].join("\n"), ctx);
 
@@ -31519,9 +31518,12 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
     readFile(new URL("../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
   ]);
+  const stripComments = src => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
   assert.match(paneSrc, /related-session-readonly-badge[^"]*",\s*"只读子智能体"/);
   assert.match(paneSrc, /conversation-pane-meta/);
+  assert.doesNotMatch(stripComments(paneSrc), /thread-state-header|outcomeSlot/, "只读子智能体顶部元信息条按 UI-001 不渲染状态图标");
   assert.match(styleSrc, /\.conversation-pane-meta\{display:flex;align-items:center;gap:8px;min-height:36px/);
+  assert.doesNotMatch(stripComments(styleSrc), /\.thread-state-header\b/, "标题区与元信息条状态图标样式已按 UI-001 移除");
   assert.doesNotMatch(styleSrc, /html\[data-workspace-side-panel=true\]/, "旧 iframe data-workspace-side-panel 样式已彻底移除");
 
   // 2) 主页面/手机整页侧边会话：不加 related-session-readonly，不显示只读标识与顶栏模型
@@ -32683,15 +32685,20 @@ test("侧栏后台任务实时同步与三实例持久化异常/等待状态映�
   assert.equal(agyUnknown.state, "waiting");
   assert.equal(agyUnknown.icon, "chatMore");
 
-  // 5) 源码契约核对：selectThread / onThreadLoaded / onEventApplied / live-ingest / startNewChat / showWelcome 均同步 renderOutcomeMarker，
-  //    且单源 session-model 在详情缺 backgroundTaskItems 时保留当前同会话轮询快照。
+  // 5) 源码契约核对（UI-001）：会话标题区与只读子智能体顶部元信息条已彻底去除状态图标，
+  //    同时 live-ingest / history / session-model 仍保留 lastTurnOutcome 同步（供侧栏与侧边标签展示红三角）与 backgroundTaskItems 快照保护。
+  const shellSource = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
+  const threadDisplaySource = await readFile(new URL("../assets/harness/features/session/thread-display.js", import.meta.url), "utf8");
+  const paneSource = await readFile(new URL("../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8");
   const selectionSource = await readFile(new URL("../assets/harness/features/conversation/selection.js", import.meta.url), "utf8");
   const liveIngestSource = await readFile(new URL("../assets/harness/features/conversation/live-ingest.js", import.meta.url), "utf8");
   const historySource = await readFile(new URL("../assets/harness/features/conversation/history.js", import.meta.url), "utf8");
   const modelSource = await readFile(new URL("../assets/harness/features/conversation/session-model.js", import.meta.url), "utf8");
-  assert.match(historySource, /rememberThreadDisplay\(\);\s*if \(typeof renderOutcomeMarker === "function"\) renderOutcomeMarker\(latest\);/);
-  assert.match(selectionSource, /renderOutcomeMarker\(null\)/);
-  assert.match(historySource, /rememberThreadDisplay\(curThread\);\s*if \(typeof renderOutcomeMarker === "function"\) renderOutcomeMarker\(curThread\);/);
+  assert.doesNotMatch(shellSource, /id="thread-state"|thread-state-header/);
+  assert.doesNotMatch(threadDisplaySource, /renderOutcomeMarker/);
+  assert.doesNotMatch(paneSource, /thread-state-header|outcomeSlot/);
+  assert.doesNotMatch(selectionSource, /renderOutcomeMarker/);
+  assert.doesNotMatch(historySource, /renderOutcomeMarker/);
   assert.match(liveIngestSource, /lastTurnOutcome:\s*null/);
   assert.match(modelSource, /!Object\.hasOwn\(latest, "backgroundTaskItems"\)/);
 });
@@ -37334,7 +37341,6 @@ test("AGY 分页窗口准入与连续后缀不变量：未加载旧轮次更新�
     applySidebarThreadReadState() {},
     applySidebarThreadTitle() {},
     normalizeTurnOutcome: () => null,
-    renderOutcomeMarker() {},
     syncEditableMessageMetadata() {},
     reconcileSentMessageDisplays() {},
     renderSidebar() {},
@@ -37685,7 +37691,6 @@ test("切会话响应优化回归：流式 delta 走局部快路径、0ms 立即
     threadEphemeralState: () => false,
     rememberThreadDisplay() {},
     threadLocation: item => item?.cwd || "",
-    renderOutcomeMarker() {},
     renderSidebar() { timeline.push("renderSidebar"); },
     updateComposer() { timeline.push("updateComposer"); },
     requestPromptEndFocus() {},
@@ -39182,7 +39187,8 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
     "sidebar/list.js 自动已读检查必须同时覆盖项目分组内的会话"
   );
 
-  // 4) Round-2 行为验证：applySidebarThreadStatus 绝不破坏 Codex activeFlags 等待态，renderOutcomeMarker 活跃期隐藏红三角
+  // 4) Round-2 行为验证：applySidebarThreadStatus 绝不破坏 Codex activeFlags 等待态，
+  //    且被动唤醒进入 active 隐藏列表红三角、回 idle 按 lastTurnOutcome 恢复；标题区状态图标已按 UI-001 去除。
   const listStateSrc = await readFile(
     new URL("../assets/harness/features/sidebar/list-state.js", import.meta.url),
     "utf8"
@@ -39238,41 +39244,12 @@ test("Antigravity 被动异步唤醒时末轮 completed 轮次可联动运行态
   assert.equal(statusCtx.applySidebarThreadStatus("agy-1", { type: "idle" }, { unread: true }), true);
   assert.equal(sessionStatusPresentation(mockRows[1]).state, "error");
 
-  const threadDisplaySrc = await readFile(
-    new URL("../assets/harness/features/session/thread-display.js", import.meta.url),
-    "utf8"
-  );
-  const markerStart = threadDisplaySrc.indexOf("export function renderOutcomeMarker(");
-  const markerEnd = threadDisplaySrc.indexOf("export function rememberThreadDisplay(", markerStart);
-  assert.ok(markerStart >= 0 && markerEnd > markerStart);
-  const markerNode = {
-    hidden: false,
-    title: "",
-    attrs: new Map(),
-    setAttribute(k, v) { this.attrs.set(k, v); },
-    removeAttribute(k) { this.attrs.delete(k); }
-  };
-  const markerCtx = rawVm.createContext({
-    document: {},
-    thread: null,
-    $: selector => (selector === "#thread-state" ? markerNode : null)
-  });
-  rawVm.runInContext(
-    threadDisplaySrc.slice(markerStart, markerEnd).replace("export function ", "function "),
-    markerCtx
-  );
-  markerCtx.renderOutcomeMarker({
-    status: { type: "active" },
-    priority: { active: true },
-    lastTurnOutcome: { status: "failed", kind: "failed" }
-  });
-  assert.equal(markerNode.hidden, true, "失败末轮进入被动唤醒 active 时顶栏红三角必须隐藏");
-  markerCtx.renderOutcomeMarker({
-    status: { type: "idle" },
-    priority: { active: false },
-    lastTurnOutcome: { status: "failed", kind: "failed" }
-  });
-  assert.equal(markerNode.hidden, false, "退出被动唤醒回 idle 后顶栏红三角应按 lastTurnOutcome 恢复");
+  const [threadDisplaySrc, shellSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/session/thread-display.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8")
+  ]);
+  assert.doesNotMatch(threadDisplaySrc, /renderOutcomeMarker/, "按 UI-001 去除标题区状态图标渲染函数");
+  assert.doesNotMatch(shellSrc, /id="thread-state"|thread-state-header/, "主会话标题区不得再渲染状态图标");
 
   // 5) Round-3 行为验证：history.js 保留结算前快照的 _passiveReadPending，并在重连/刷新时采纳冷却期追加的更长正文
   assert.match(
@@ -42151,7 +42128,6 @@ function createEditHandoffHarness({
     rememberThreadDisplay() {},
     rememberBackgroundThreadDisplay() {},
     discardPersistentThreadDisplay() {},
-    renderOutcomeMarker() {},
     rememberDraft() {},
     clearSubmittedDraft() {},
     snapshotDraft: () => ({ text: "", skills: [], attachments: [], goalMode: null }),

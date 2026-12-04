@@ -228,7 +228,7 @@ fn trailing_antigravity_error(turn: &Value) -> Option<Value> {
 }
 
 /// 三实例（Codex、Claude、Antigravity）共用的末轮结果投影：
-/// 仅在会话空闲且末轮已退出流式态时返回 `lastTurnOutcome`，用于左侧列表红三角（执行失败/触发流量限制）与顶栏错误标记持久化；
+/// 仅在会话空闲且末轮已退出流式态时返回 `lastTurnOutcome`，用于左侧列表与侧边标签红三角（执行失败/触发流量限制）持久化及优先事项异常保护（标题区已按 UI-001 去除状态图标）；
 /// 新一轮开始、活动态或未知终态返回 `Null`；服务重启或用户取消产生的 `interrupted` 轮保留中断语义，不因提示性 `error` 强挂红三角。
 /// 同时识别 Antigravity 末轮由 ACP 错误帧拆出的尾部 `{"type":"error","source":"antigravity"}` 项，避免会话列表误标为“已完成”。
 pub(crate) fn latest_turn_outcome(turns: &[Value], active: bool) -> Value {

@@ -208,9 +208,10 @@ export function createSessionPanel({
   root.dataset.paneMode = paneMode;
   root.dataset.threadId = initialThreadId;
 
-  // 用户确认 PC 右侧只读子智能体保留 36px 极简单行元信息条（实例图标、模型/思考深度、终态失败角标、只读标识）；
+  // 用户确认 PC 右侧只读子智能体保留 36px 极简单行元信息条（实例图标、模型/思考深度、只读标识）；
+  // 按用户要求（UI-001）去除标题区及元信息条的状态图标（原终态失败角标）；
   // 可写侧边会话名称和状态已由外层标签承载，不渲染冗余顶栏。
-  let metaBar = null, backendIconSlot = null, modelSlot = null, outcomeSlot = null, readonlyBadge = null;
+  let metaBar = null, backendIconSlot = null, modelSlot = null, readonlyBadge = null;
   if (!attachedToHost && capabilities.headerKind === "subagent-meta") {
     metaBar = element("div", "conversation-pane-meta");
     backendIconSlot = element("span", "thread-backend-icon");
@@ -218,11 +219,8 @@ export function createSessionPanel({
     backendIconSlot.hidden = true;
     modelSlot = element("span", "related-session-model muted");
     modelSlot.hidden = true;
-    outcomeSlot = element("span", "thread-state-header");
-    outcomeSlot.setAttribute("role", "img");
-    outcomeSlot.hidden = true;
     readonlyBadge = element("span", "related-session-readonly-badge muted", "只读子智能体");
-    metaBar.append(backendIconSlot, modelSlot, outcomeSlot, readonlyBadge);
+    metaBar.append(backendIconSlot, modelSlot, readonlyBadge);
     root.append(metaBar);
   }
 
@@ -247,7 +245,6 @@ export function createSessionPanel({
     metaBar,
     backendIconSlot,
     modelSlot,
-    outcomeSlot,
     readonlyBadge,
     messagesShell,
     messages: messagesEl,
@@ -490,20 +487,6 @@ export function createSessionPanel({
           modelSlot.title = description;
           modelSlot.setAttribute("aria-label", description);
         }
-      }
-    }
-    if (outcomeSlot) {
-      const active = isPaneActiveThread();
-      const outcome = state.thread?.lastTurnOutcome;
-      const failed = !active && (outcome?.status === "failed" || ["failed", "rateLimit"].includes(outcome?.kind));
-      outcomeSlot.hidden = !failed;
-      if (!failed) {
-        outcomeSlot.removeAttribute("title");
-        outcomeSlot.removeAttribute("aria-label");
-      } else {
-        const label = outcome?.kind === "rateLimit" ? "会话触发流量限制" : "会话执行失败";
-        outcomeSlot.title = label;
-        outcomeSlot.setAttribute("aria-label", label);
       }
     }
   }

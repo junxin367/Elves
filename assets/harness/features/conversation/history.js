@@ -54,7 +54,7 @@ import {
 import {
   currentThreadDisplay, discardPersistentThreadDisplay, threadDisplayKey, threadDisplays, threadEphemeralState
 } from "../session/thread-cache.js";
-import { rememberThreadDisplay, renderOutcomeMarker } from "../session/thread-display.js";
+import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 import { sessionTools } from "../shell-state.js";
 
@@ -692,7 +692,6 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       const mainPane = getMainConversationPane();
       mainPane?.setThreadReadState?.({ failed: false });
       rememberThreadDisplay();
-      if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(latest);
       applyRelatedThreadMetadata(latest);
       refreshTranscriptEvents();
       syncEditableMessageMetadata();
@@ -761,7 +760,6 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         if (curThread?.id === id) {
           reconcileSentMessageDisplays(id, curThread.queuedMessages);
           rememberThreadDisplay(curThread);
-          if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(curThread);
         }
         if (editHandoff?.confirmedEditHandoff) {
           updateComposer();
@@ -818,7 +816,6 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
             }
           }
         }
-        if (curThread && typeof renderOutcomeMarker === "function") renderOutcomeMarker(curThread);
         if (curThread?.viewKind === "side" && becomingIdle && params?.passiveSettled === true) {
           renderSidebar();
         }
@@ -837,7 +834,6 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         const isLate = curThread?.lastTurnOutcome?.turnId === params?.turn?.id
           && ["completed", "failed", "interrupted"].includes(curThread?.lastTurnOutcome?.status);
         if (!isLate) {
-          if (curThread && typeof renderOutcomeMarker === "function") renderOutcomeMarker(curThread);
           rememberThreadDisplay({ id, lastTurnOutcome: null });
           syncEditableMessageMetadata();
           renderSidebar();
@@ -850,7 +846,6 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       }
       if (method === "turn/completed") {
         if (curThread) {
-          if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(curThread);
           rememberThreadDisplay({ id, lastTurnOutcome: curThread.lastTurnOutcome });
           if (curThread.viewKind === "side") renderSidebar();
         }
@@ -858,7 +853,6 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         scheduleReload();
       }
       if (nativeError?.terminal && curThread) {
-        if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(curThread);
         rememberThreadDisplay({ id, lastTurnOutcome: curThread.lastTurnOutcome });
       }
       const turnId = params?.turnId || params?.turn?.id;

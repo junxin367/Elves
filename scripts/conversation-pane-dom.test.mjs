@@ -929,6 +929,7 @@ test("真实浏览器交互回归：侧边 + 弹层点击/收起、持久侧边�
         const C = window.__paneTest.getQuadPanel("C");
         const D = window.__paneTest.getQuadPanel("D");
         A.handleEvent({ method: "thread/name/updated", params: { threadId: "side-persistent-1", threadName: "四面板同源同步" } });
+        D.handleEvent({ method: "turn/completed", params: { threadId: D.threadId, turn: { id: "turn-sub-fail", status: "failed", error: { message: "subagent failed" } } } });
         return {
           titleA: A.state.thread?.title,
           titleB: B.state.thread?.title,
@@ -942,6 +943,7 @@ test("真实浏览器交互回归：侧边 + 弹层点击/收起、持久侧边�
           dReadOnly: D.isReadOnly(),
           dHasForm: !!D.root.querySelector("form.composer"),
           dHasMetaBar: !!D.root.querySelector(".conversation-pane-meta"),
+          dHasHeaderStateIcon: !!D.root.querySelector(".thread-state-header"),
           dWritableCap: D.capabilities.writable,
         };
       })()`);
@@ -958,6 +960,7 @@ test("真实浏览器交互回归：侧边 + 弹层点击/收起、持久侧边�
       assert.equal(syncResult.dWritableCap, false);
       assert.equal(syncResult.dHasForm, false, "只读 subagent 面板即使传入 mountComposer 也不得渲染输入区");
       assert.equal(syncResult.dHasMetaBar, true, "只读 subagent 面板必须保留 36px 单行元信息条");
+      assert.equal(syncResult.dHasHeaderStateIcon, false, "只读 subagent 顶部元信息条按 UI-001 不得渲染状态图标");
       const cmdReject = await cdp.eval(`(async () => {
         const D = window.__paneTest.getQuadPanel("D");
         return {
@@ -1711,6 +1714,27 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
       await waitFor(`document.querySelector(".workspace-reader .conversation-pane--side .model-settings")?.hidden === true`);
       const dockStillOpenAfterSideEsc = await cdp.eval(`document.querySelector(".workspace-reader")?.hidden === false`);
       assert.equal(dockStillOpenAfterSideEsc, true, "[B5] Esc 仅收起侧边模型菜单，不得关闭或隐藏右侧会话标签栏");
+
+      // [UI-001] 真实 index.html 验证：末轮失败后侧栏保留红色三角异常图标，标题区不渲染状态图标
+      mock.pushEvent({
+        method: "turn/completed",
+        params: {
+          threadId: "thread-parent-1",
+          turn: { id: "turn-ui001-fail", status: "failed", error: { message: "boom" } }
+        }
+      });
+      const ui001Check = await waitFor(`(() => {
+        const rowIcon = document.querySelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-state.error');
+        if (!rowIcon || !rowIcon.querySelector("svg")) return null;
+        return {
+          sidebarErrorLabel: rowIcon.getAttribute("aria-label") || rowIcon.title || "",
+          headerThreadState: !!document.getElementById("thread-state"),
+          headerStateIcon: !!document.querySelector(".conversation-header .thread-state-header")
+        };
+      })()`);
+      assert.equal(ui001Check.sidebarErrorLabel, "执行失败", "[UI-001] 侧栏必须继续展示红色异常三角与提示");
+      assert.equal(ui001Check.headerThreadState, false, "[UI-001] 标题区不得存在 #thread-state 节点");
+      assert.equal(ui001Check.headerStateIcon, false, "[UI-001] 标题区不得渲染 .thread-state-header 状态图标");
 
       assert.equal(cdp.exceptions.length, 0, `PC 真实 index.html 验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
     });

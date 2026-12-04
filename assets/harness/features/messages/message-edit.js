@@ -36,7 +36,6 @@ import {
   antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadReadOnly
 } from "../session/capabilities.js";
 import { readScope } from "../session/thread-cache.js";
-import { renderOutcomeMarker } from "../session/thread-display.js";
 
 export let editingMessage = null;
 export function setEditingMessage(value) { return editingMessage = value; }
@@ -296,9 +295,6 @@ export function prepareHistoryPageEditHandoff({
       } : {})
     };
     mainPane?.patchThread?.(patch, { threadId });
-    if (confirmedTurnStatus === "inProgress" && typeof renderOutcomeMarker === "function") {
-      renderOutcomeMarker(readMainSessionState().thread);
-    }
     if (typeof syncEditableMessageMetadata === "function") syncEditableMessageMetadata();
   }
   markMessageEditApplied(threadId, effectiveClientId);
@@ -524,7 +520,6 @@ export function applyAcceptedMessageEdit({
         mainPane.state.notifiedPassiveTurnId = null;
         mainPane.state.notifiedPassiveStartedAtMs = null;
       }
-      if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(readMainSessionState().thread);
     }
     if (typeof syncEditableMessageMetadata === "function") syncEditableMessageMetadata();
   }

@@ -67,7 +67,7 @@ import {
   cachedReadingPosition, currentThreadDisplay, discardPersistentThreadDisplay, optionalCachedRead,
   persistentThreadDisplayAllowed, readScope, rememberReadingPosition, threadEphemeralState
 } from "../session/thread-cache.js";
-import { rememberThreadDisplay, renderOutcomeMarker } from "../session/thread-display.js";
+import { rememberThreadDisplay } from "../session/thread-display.js";
 import { closeMobileSidebar, messagesWidthAnchor, sessionMenu, sessionTools } from "../shell-state.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 import { applyThreadDeletion } from "../sidebar/thread-deletion.js";
@@ -110,7 +110,6 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   $("#thread-title").textContent = "新建会话"; $("#thread-path").textContent = "在本机创建会话";
   const projectSlotEl = getMainPaneRef("projectSelectSlot");
   if (projectSlotEl) projectSlotEl.hidden = false;
-  if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(null);
   renderSidebar(); updateComposer();
   rememberReadingPosition();
   // 与切已有会话共用跨端焦点策略：PC 空框自动聚焦、有草稿置末尾，Android 与纯触屏空框不误唤起软键盘。
@@ -253,7 +252,6 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   const liveFresh = liveHit && cached._liveSyncState === "live";
   if (initialSide) {
     rememberThreadDisplay();
-    if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(mainState.thread);
     if (mainPane) {
       mainPane.state.sideHistoryVersion = 1;
       mainPane.setHistoryState({ initialized: true, checking: false, error: "" });
@@ -287,8 +285,6 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     const curThread = mainState.thread;
     $("#thread-title").textContent = initialSide?.title || relatedSessionView?.name || curThread?.title || summary?.title || cached?.title || "正在打开会话";
     $("#thread-path").textContent = threadLocation(initialSide) || threadLocation(curThread) || threadLocation(summary) || threadLocation(cached) || "正在读取会话设置…";
-    if (typeof renderOutcomeMarker === "function")
-      renderOutcomeMarker(initialSide || currentThreadDisplay() || summary || cached || null);
   };
   applySelectionHeader();
   renderSidebar();
@@ -414,7 +410,6 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
   $("#thread-title").textContent = "远程会话"; $("#thread-path").textContent = "";
   const projectSlotEl = getMainPaneRef("projectSelectSlot");
   if (projectSlotEl) projectSlotEl.hidden = true;
-  if (typeof renderOutcomeMarker === "function") renderOutcomeMarker(null);
   $("#messages").replaceChildren(welcomeNode());
   renderSelectedSkills(); renderApprovals(); renderSidebar(); updateComposer();
   rememberReadingPosition();

@@ -1065,7 +1065,7 @@ impl Conversation {
         } else {
             json!({ "type": "idle" })
         };
-        // 用户要求三端会话列表与顶栏状态图标一致：从持久化末轮投影 lastTurnOutcome 与 priority.attentionState，
+        // 用户要求三端会话列表状态图标一致（标题区已按 UI-001 去除状态图标）：从持久化末轮投影 lastTurnOutcome 与 priority.attentionState，
         // 使执行失败/触发流量限制在刷新侧栏或重启服务后仍持续显示红三角，新轮次开始后自动清除。
         let last_turn_outcome = crate::service_history::latest_turn_outcome(&self.turns, active);
         let failed = crate::service_history::turn_outcome_is_failed(&last_turn_outcome);

@@ -49,26 +49,6 @@ export function syncRelatedModelDisplay(value = currentThreadDisplay()) {
   if (effortLabel) node.append(element("span", "related-session-model-effort", effortLabel));
   node.title = description; node.setAttribute("aria-label", description);
 }
-export function renderOutcomeMarker(value = readMainSessionState().thread) {
-  if (typeof document === "undefined") return;
-  const node = $("#thread-state");
-  if (!node) return;
-  const rawStatus = value?.status?.status || value?.status;
-  const statusType = typeof rawStatus === "string" ? rawStatus : rawStatus?.type;
-  // 会话处于活跃态（含 Antigravity 被动唤醒续跑失败末轮）时与后端 latest_turn_outcome 保持一致隐藏红三角，
-  // 退出回空闲后再按保留的 lastTurnOutcome 恢复展示。
-  const active = value?.priority?.active === true
-    || ["active", "inProgress", "running"].includes(statusType);
-  const outcome = value?.lastTurnOutcome;
-  const failed = !active
-    && (outcome?.status === "failed" || ["failed", "rateLimit"].includes(outcome?.kind));
-  node.hidden = !failed;
-  if (!failed) {
-    node.removeAttribute("title"); node.removeAttribute("aria-label"); return;
-  }
-  const label = outcome?.kind === "rateLimit" ? "会话触发流量限制" : "会话执行失败";
-  node.title = label; node.setAttribute("aria-label", label);
-}
 export function rememberThreadDisplay(value = readMainSessionState().thread, { persist = true } = {}) {
   if (!session || !validRelatedThreadId(value?.id) || threadDeleted(value.id) || value.sideThreadClosed
       || value.model != null && typeof value.model !== "string"

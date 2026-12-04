@@ -1284,8 +1284,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .thread-state.occupied{color:var(--session-status-occupied)}
 .thread-state.error{width:14px;height:14px;color:var(--danger);border-radius:0}
 .thread-state.error>svg{width:14px;height:14px}
-.thread-state-header{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:0 0 16px;color:var(--danger)}
-.thread-state-header::before{content:"!";display:grid;place-items:center;width:14px;height:14px;border:1.5px solid currentColor;border-radius:50%;font-size:10px;font-weight:700;line-height:1}
+/* 用户要求（UI-001）：去除会话标题区与子智能体元信息条的状态图标（原 .thread-state-header 圆圈感叹号），仅保留列表与侧边标签状态图标。 */
 .thread-row>.ui-icon,.project-header>.ui-icon{width:12px;height:12px;color:var(--muted)}
 /* 用户要求异常会话图标使用危险语义红色；错误图标同时属于通用 ui-icon 时，不能被侧栏 muted 规则覆盖。 */
 .thread-row>.thread-state.error{color:var(--danger)}
@@ -2666,12 +2665,11 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
   .conversation-pane--side,.conversation-pane--subagent{--content-half-width:min(calc(var(--conversation-max-width,950px)/2),max(0px,calc((100% - 48px)/2)));--content-padding-start:max(24px,calc(50% - var(--content-half-width)));--content-padding-end:max(24px,calc(50% - var(--content-half-width)))}
   .conversation-pane--side>.composer-area{padding:4px var(--content-padding-end) max(20px,env(safe-area-inset-bottom)) var(--content-padding-start)}
 }
-/* 用户确认 PC 右侧只读子代理标签页保留 36px 极简单行元信息条（实例图标 + 模型/思考深度 + 异常标记 + 右侧只读子智能体）。 */
+/* 用户确认 PC 右侧只读子代理标签页保留 36px 极简单行元信息条（实例图标 + 模型/思考深度 + 右侧只读子智能体）；按 UI-001 去除异常状态图标。 */
 .conversation-pane-meta{display:flex;align-items:center;gap:8px;min-height:36px;padding:6px 14px;border-bottom:1px solid var(--line);background:transparent;flex-shrink:0}
 .conversation-pane-meta .thread-backend-icon{flex:0 0 1rem;width:1rem;height:1rem}
 .conversation-pane-meta .related-session-model{display:inline-flex;align-items:baseline;gap:4px;min-width:0;flex:0 1 auto;justify-content:flex-start;max-width:none;font-size:var(--menu-search-font-size,.85714rem);color:var(--text-secondary)}
 .conversation-pane-meta .related-session-model .related-session-model-effort{color:var(--muted)}
-.conversation-pane-meta .thread-state-header{flex:0 0 auto}
 .conversation-pane-meta .related-session-readonly-badge{display:inline-flex;align-items:center;margin-inline-start:auto;flex:0 0 auto;font-size:var(--menu-description-font-size,.78571rem);line-height:1.3;white-space:nowrap}
 /* 首次冷加载纯结构骨架（遵循 DESIGN.md 第 28/101/102 条：不显示“正在读取”文案与转圈占位，直接贴合真实消息节奏）。 */
 .conversation-pane-skeleton{display:flex;flex-direction:column;gap:20px;padding:8px 0}
