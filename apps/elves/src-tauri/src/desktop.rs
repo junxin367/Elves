@@ -166,9 +166,11 @@ struct ClientState {
     home: Mutex<Option<Url>>,
     // 仅本次会话生效的本机回环 WebView2 CDP 调试状态（默认 Disabled，不持久化）。
     devtools_debug_state: Mutex<DevtoolsDebugState>,
-    // 用户要求（2026-12-02）：开启/关闭 AI 远程调试不得重启客户端，且内部与对外端口均不固定。
+    // 开启/关闭 AI 远程调试不得重启客户端；内部端口动态分配，对外端口优先复用上次成功值。
     // 启动时由系统分配的 WebView2 内部随机回环 CDP 端口（仅进程内反代访问，不对外展示也不落盘）。
     internal_cdp_port: Option<u16>,
+    // 用户要求（2026-12-04）：跨开关、跨重启记住成功端口；只保存端口，不保存调试开启状态。
+    last_devtools_port: Mutex<Option<u16>>,
     // 仅在 AI 远程调试开启期间存活的对外回环反代句柄；关闭或退出时立即停听并切断所有活跃连接。
     devtools_proxy: Mutex<Option<crate::devtools_debug::DevtoolsProxyHandle>>,
     // 单调递增热切换代次：关闭或重新开启时立即令旧在途探活失效，避免陈旧结果回写状态或端点文件。
@@ -1842,7 +1844,7 @@ fn quit_app(app: &tauri::AppHandle) {
 
 /// 零重启热开启本次运行态 WebView2 AI 远程调试（不重启前端窗口、不刷新页面、不中断任何后台会话）。
 /// 用户要求（2026-12-02）：采用方案 A，启动时 WebView2 已绑定操作系统分配的内部随机回环 CDP 端口；
-/// 开启时按需启动进程内回环反向代理（默认 `127.0.0.1:0` 动态分配空闲对外端口，避免端口固定占用冲突），
+/// 用户要求（2026-12-04）：开启时优先复用上次成功的对外端口，首次或已被占用时才动态分配，
 /// 探活核对 `/json/version` 与 `/json/list` 归属 Elves 后原子写入 `~/.elves/devtools-endpoint.json`。
 fn enable_ai_devtools(
     app: &tauri::AppHandle,
@@ -1857,9 +1859,11 @@ fn enable_ai_devtools(
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
     let _ = state.devtools_copy_feedback_seq.fetch_add(1, Ordering::AcqRel);
+    let last_port = *state.last_devtools_port.lock().unwrap();
+    let preferred_port = spec.bind_port().or(last_port);
     if let Some(old_proxy) = state.devtools_proxy.lock().unwrap().take() {
-        // 显式指定与旧代理相同的固定端口时，短暂等待旧监听套接字释放后再重绑，避免偶发 AddrInUse。
-        if spec.bind_port() == Some(old_proxy.port()) {
+        // 固定端口与自动复用都需等本进程旧监听释放，避免把自己的关闭尾迹误判成其他程序占用。
+        if preferred_port == Some(old_proxy.port()) {
             old_proxy.shutdown_and_wait(std::time::Duration::from_millis(200));
         } else {
             old_proxy.shutdown();
@@ -1867,7 +1871,7 @@ fn enable_ai_devtools(
     }
 
     let Some(internal_port) = state.internal_cdp_port else {
-        let failed_port = spec.bind_port().unwrap_or(0);
+        let failed_port = preferred_port.unwrap_or(0);
         let reason = "启动时未能分配内部 WebView2 调试回环端口，无法在当前会话开启 AI 远程调试。".to_owned();
         {
             let mut debug_state = state.devtools_debug_state.lock().unwrap();
@@ -1889,10 +1893,10 @@ fn enable_ai_devtools(
     };
 
     let (proxy_handle, server_fut) =
-        match crate::devtools_debug::bind_devtools_proxy(spec.bind_port(), internal_port) {
+        match crate::devtools_debug::bind_devtools_proxy(spec, last_port, internal_port) {
             Ok(pair) => pair,
             Err(error) => {
-                let failed_port = spec.bind_port().unwrap_or(0);
+                let failed_port = preferred_port.unwrap_or(0);
                 let reason = format!("{error:#}");
                 {
                     let mut debug_state = state.devtools_debug_state.lock().unwrap();
@@ -1929,7 +1933,9 @@ fn enable_ai_devtools(
         "elves.devtools_debug_enabled",
         serde_json::json!({
             "port": external_port,
+            "previousPort": last_port,
             "portMode": match spec {
+                crate::devtools_debug::RemoteDebuggingPortArg::Auto if last_port == Some(external_port) => "reused",
                 crate::devtools_debug::RemoteDebuggingPortArg::Auto => "ephemeral",
                 crate::devtools_debug::RemoteDebuggingPortArg::Fixed(_) => "fixed",
             },
@@ -1960,6 +1966,18 @@ fn enable_ai_devtools(
                     }
                     match crate::devtools_debug::write_endpoint(&endpoint) {
                         Ok(()) => {
+                            // 仅当前代次探活成功后更新端口；失败或取消不能覆盖上次可用值。
+                            // 磁盘保存失败时仍保留内存值，保证本进程关开复用，并记录原因便于排查跨重启失效。
+                            *state.last_devtools_port.lock().unwrap() = Some(endpoint.port);
+                            if let Err(error) = crate::devtools_debug::save_last_port(endpoint.port) {
+                                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                                    "elves.devtools_debug_port_save_failed",
+                                    serde_json::json!({
+                                        "port": endpoint.port,
+                                        "message": format!("{error:#}"),
+                                    }),
+                                );
+                            }
                             *debug_state = DevtoolsDebugState::Ready {
                                 port: endpoint.port,
                                 browser_url: endpoint.browser_url.clone(),
@@ -2059,7 +2077,8 @@ fn disable_ai_devtools(app: &tauri::AppHandle) {
     let _ = state.devtools_session_seq.fetch_add(1, Ordering::AcqRel);
     let _ = state.devtools_copy_feedback_seq.fetch_add(1, Ordering::AcqRel);
     if let Some(proxy_handle) = state.devtools_proxy.lock().unwrap().take() {
-        proxy_handle.shutdown();
+        // 用户可立即再次开启；短暂等待本进程释放监听，避免自动复用误判为端口冲突。
+        proxy_handle.shutdown_and_wait(std::time::Duration::from_millis(200));
     }
     {
         let mut debug_state = state.devtools_debug_state.lock().unwrap();
@@ -2218,7 +2237,7 @@ pub(crate) fn dispatch_app_menu_action(app: &tauri::AppHandle, action_id: &str) 
                     )
                 } else {
                     format!(
-                        "AI 远程调试端口 127.0.0.1:{port} 未就绪：\n\n{reason}\n\n请点击「帮助 → 关闭 AI 远程调试」切回正常模式，或重新开启以由系统动态分配空闲回环端口。"
+                        "AI 远程调试端口 127.0.0.1:{port} 未就绪：\n\n{reason}\n\n请点击「帮助 → 关闭 AI 远程调试」后重试；重新开启会优先复用上次成功端口，已被占用时自动更换。"
                     )
                 };
                 report_native_error(&window, &detail);
@@ -2622,7 +2641,7 @@ fn create_client_window(
             // 子窗口与主窗口共享登录 Cookie、IndexedDB 和资源 profile；必须复用同一 WebView2 环境。
             content_builder = content_builder.with_environment(environment);
         } else if main && let Some(internal_port) = state.internal_cdp_port {
-            // 用户要求（2026-12-02）：开启/关闭 AI 远程调试不得重启客户端，且调试端口不能固定。
+            // 开启/关闭 AI 远程调试不得重启客户端；内部调试端口仍动态分配，对外端口另行记忆与复用。
             // 主窗口 WebView2 启动时始终使用系统动态分配的内部回环 CDP 端口（保留 Wry 默认禁用项，
             // 不传 `--remote-allow-origins=*`）；对外代理默认关闭，待用户在「帮助」菜单开启后按需转发。
             // 独立会话窗口复用主窗口 Environment，天然纳入同一 CDP 目标列表。
@@ -2756,12 +2775,24 @@ fn create_client_window(
 pub fn run(
     remote_debugging_port_spec: Option<crate::devtools_debug::RemoteDebuggingPortArg>,
 ) -> anyhow::Result<()> {
-    // 用户要求（2026-12-02）：开启/关闭 AI 远程调试不得重启客户端，且调试端口不能固定。
-    // 启动时向系统申请一个不与 CLI 显式端口冲突的内部随机回环端口供 WebView2 使用；
+    let last_devtools_port = match crate::devtools_debug::load_last_port() {
+        Ok(port) => port,
+        Err(error) => {
+            let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                "elves.devtools_debug_port_load_failed",
+                serde_json::json!({ "message": format!("{error:#}") }),
+            );
+            None
+        }
+    };
+    // 用户要求（2026-12-04）：跨重启优先复用上次对外端口，但不能自动开启调试。
+    // 内部端口仍动态分配，并避让 CLI 显式端口或上次成功端口，避免自己抢占待复用端口；
     // 若系统回环端口分配异常，不影响正常打开工作区，仅在用户主动开启 AI 远程调试时报错提示。
     let internal_cdp_port =
         match crate::devtools_debug::pick_ephemeral_loopback_port_excluding(
-            remote_debugging_port_spec.and_then(|spec| spec.bind_port()),
+            remote_debugging_port_spec
+                .and_then(|spec| spec.bind_port())
+                .or(last_devtools_port),
         ) {
             Ok(port) => Some(port),
             Err(error) => {
@@ -2855,6 +2886,7 @@ pub fn run(
                 home: Mutex::new(None),
                 devtools_debug_state: Mutex::new(DevtoolsDebugState::Disabled),
                 internal_cdp_port,
+                last_devtools_port: Mutex::new(last_devtools_port),
                 devtools_proxy: Mutex::new(None),
                 devtools_session_seq: AtomicU64::new(0),
                 devtools_copy_feedback_seq: AtomicU64::new(0),

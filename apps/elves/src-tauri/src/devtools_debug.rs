@@ -1,15 +1,15 @@
-//! Elves 客户端按需 WebView2 AI 远程调试（零重启热启停、仅本次运行生效、动态回环端口）。
+//! Elves 客户端按需 WebView2 AI 远程调试（零重启热启停、开关仅本次生效、优先复用上次回环端口）。
 //!
 //! 设计约束（见 docs/product-standards/core/product-behavior.md#elves-原生文件与帮助菜单）：
 //! - 仅面向 Elves 自身 WebView2 窗口，绝不连接、启动或注入 Codex App；
-//! - 用户要求（2026-12-02）：开启与关闭 AI 远程调试不得重启 Elves 客户端，且内部端口与默认对外端口均不得固定，
-//!   避免与本机其他程序发生端口占用冲突；
+//! - 开启与关闭 AI 远程调试不得重启 Elves 客户端；用户要求（2026-12-04）默认优先复用上次成功使用的对外端口，
+//!   仅在该端口已被占用时更换端口，内部 WebView2 端口仍由系统动态分配；
 //! - 主窗口 WebView2 启动时始终使用操作系统分配的内部随机回环端口（`127.0.0.1`，保留 Wry 默认参数，
 //!   不传 `--remote-allow-origins=*`）；默认不启动对外反向代理、不写入 `devtools-endpoint.json`；
 //! - 仅在用户点击「帮助 → 开启 AI 远程调试」或显式传入 `--remote-debugging-port=<port|auto>` 时，
-//!   在进程内按需启动回环 HTTP/1.1 + WebSocket 反向代理（默认 `127.0.0.1:0` 由系统原子分配空闲端口），
+//!   在进程内按需启动回环 HTTP/1.1 + WebSocket 反向代理（首次或上次端口被占用时绑定 `127.0.0.1:0`），
 //!   校对 `Host` 与拒收跨站 `Origin` 头，重写 `/json*` 返回中的内部端口为对外代理端口，
-//!   探活核对归属 Elves 后原子写入 `~/.elves/devtools-endpoint.json`；
+//!   探活核对归属 Elves 后原子写入 `~/.elves/devtools-endpoint.json`，并单独保存上次端口；
 //! - 点击关闭或退出客户端时立即停听对外代理、主动断开所有活跃 HTTP/WS 调试连接并清理端点文件。
 
 use std::future::Future;
@@ -26,6 +26,7 @@ use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
 use tokio::sync::{Semaphore, watch};
 
 pub const ENDPOINT_FILE: &str = "devtools-endpoint.json";
+const LAST_PORT_FILE: &str = "devtools-port.json";
 pub const ARG_REMOTE_DEBUGGING_PORT: &str = "--remote-debugging-port";
 /// Wry 在 Windows 下对 WebView2 的默认参数；使用 `additional_browser_args` 会覆盖该默认值，
 /// 必须显式补回禁用项及 `--autoplay-policy=no-user-gesture-required` 保持媒体行为一致。
@@ -46,7 +47,7 @@ pub enum RemoteDebuggingPortArg {
 }
 
 impl RemoteDebuggingPortArg {
-    /// 返回对外代理绑定的端口：`Auto` 为 `None`（交由系统 `127.0.0.1:0` 动态分配），`Fixed(p)` 绑定指定端口。
+    /// 返回显式指定的端口；`Auto` 由绑定逻辑优先复用上次成功端口，`Fixed(p)` 必须绑定指定端口。
     pub fn bind_port(self) -> Option<u16> {
         match self {
             Self::Auto => None,
@@ -87,7 +88,7 @@ impl DevtoolsProxyHandle {
         let _ = self.shutdown_tx.send(true);
     }
 
-    /// 发出关闭信号并短暂等待监听套接字实际释放（用于显式固定端口紧接着重绑同一端口的场景）。
+    /// 发出关闭信号并短暂等待监听套接字实际释放，供自动复用或显式固定端口紧接着重绑。
     pub fn shutdown_and_wait(&self, timeout: Duration) {
         self.shutdown();
         let (lock, cvar) = &*self.stopped;
@@ -139,6 +140,45 @@ pub fn endpoint_path() -> PathBuf {
     elves_core::paths::default_app_state_dir().join(ENDPOINT_FILE)
 }
 
+#[derive(Serialize, Deserialize)]
+struct LastDevtoolsPort {
+    port: u16,
+}
+
+fn load_last_port_from(path: &Path) -> anyhow::Result<Option<u16>> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("无法读取上次 AI 远程调试端口"),
+    };
+    let saved: LastDevtoolsPort =
+        serde_json::from_slice(&raw).context("上次 AI 远程调试端口记录损坏")?;
+    anyhow::ensure!(
+        saved.port >= 1024,
+        "上次 AI 远程调试端口必须在 1024～65535 之间"
+    );
+    Ok(Some(saved.port))
+}
+
+pub fn load_last_port() -> anyhow::Result<Option<u16>> {
+    load_last_port_from(&elves_core::paths::default_app_state_dir().join(LAST_PORT_FILE))
+}
+
+fn save_last_port_to(path: &Path, port: u16) -> anyhow::Result<()> {
+    anyhow::ensure!(port >= 1024, "AI 远程调试端口必须在 1024～65535 之间");
+    let raw = serde_json::to_vec(&LastDevtoolsPort { port })?;
+    elves_core::settings::atomic_write(path, &raw)
+}
+
+/// 用户要求（2026-12-04）：只记住成功就绪的对外端口，关闭或退出后保留，供下次开启复用。
+/// 端口记录与会被清理的运行态端点文件分开；不保存调试开关，也不据此自动开启监听。
+pub fn save_last_port(port: u16) -> anyhow::Result<()> {
+    save_last_port_to(
+        &elves_core::paths::default_app_state_dir().join(LAST_PORT_FILE),
+        port,
+    )
+}
+
 /// 解析桌面客户端数据目录（与 `desktop.rs` 共用）。
 pub fn resolve_desktop_data_dir() -> anyhow::Result<PathBuf> {
     match std::env::var_os("ELVES_DATA_DIR") {
@@ -152,8 +192,7 @@ pub fn resolve_desktop_data_dir() -> anyhow::Result<PathBuf> {
 }
 
 /// 向操作系统申请一个当前空闲的本机回环随机端口（`127.0.0.1:0`），供 WebView2 内部 CDP 使用；
-/// 可选排除 CLI 显式指定的对外端口，避免内外端口冲突。
-/// 用户要求（2026-12-02）：AI 远程调试端口不得固定，避免被本机其他进程占用。
+/// 排除 CLI 显式指定的对外端口，未指定时排除上次成功端口，避免内部端口占用待复用的对外端口。
 pub fn pick_ephemeral_loopback_port_excluding(exclude: Option<u16>) -> anyhow::Result<u16> {
     let mut held = Vec::new();
     for _ in 0..8 {
@@ -287,21 +326,42 @@ pub fn wait_for_webview_dir_release(webview_dir: &Path, timeout: Duration) -> bo
 }
 
 /// 同步绑定本机回环对外代理套接字并返回控制句柄与异步服务 Future。
-/// - `bind_port = None` 时直接绑定 `127.0.0.1:0`，由操作系统原子分配空闲端口，杜绝端口固定冲突与 TOCTOU 竞争；
-/// - `bind_port = Some(p)` 时直接绑定 `127.0.0.1:p`，已被占用时立即返回明确错误；
+/// - `Auto` 优先绑定上次成功端口；首次或端口被占用时绑定 `127.0.0.1:0`，由系统分配空闲端口；
+/// - `Fixed(p)` 仍必须绑定显式指定的端口，已被占用时立即返回明确错误；
 /// - 调用方可在任意线程同步拿回实际端口，再把 Future 交给 `tauri::async_runtime::spawn` 或 `tokio::spawn` 运行。
 pub fn bind_devtools_proxy(
-    bind_port: Option<u16>,
+    spec: RemoteDebuggingPortArg,
+    last_port: Option<u16>,
     upstream_port: u16,
 ) -> anyhow::Result<(DevtoolsProxyHandle, impl Future<Output = ()> + Send + 'static)> {
-    if bind_port == Some(upstream_port) {
+    if spec.bind_port() == Some(upstream_port) {
         bail!(
             "请求的 AI 远程调试端口 127.0.0.1:{upstream_port} 与内部 WebView2 调试端口冲突，请改用其他端口或使用 auto"
         );
     }
-    let std_listener = match bind_port {
-        Some(port) => TcpListener::bind(("127.0.0.1", port))
-            .with_context(|| format!("无法监听 AI 远程调试回环端口 127.0.0.1:{port}（可能已被其他程序占用）"))?,
+    // 用户要求（2026-12-04）：上次端口空闲就原样复用，仅占用冲突才换端口；权限等其他错误仍需明确报告。
+    // 直接绑定并持有监听套接字，不先探测后重绑，避免检查与监听之间被其他进程抢占。
+    let preferred_listener = match spec {
+        RemoteDebuggingPortArg::Auto => match last_port.filter(|port| *port != upstream_port) {
+            Some(port) => match TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => Some(listener),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("无法复用上次 AI 远程调试回环端口 127.0.0.1:{port}")
+                    });
+                }
+            },
+            None => None,
+        },
+        RemoteDebuggingPortArg::Fixed(port) => Some(
+            TcpListener::bind(("127.0.0.1", port)).with_context(|| {
+                format!("无法监听 AI 远程调试回环端口 127.0.0.1:{port}（可能已被其他程序占用）")
+            })?,
+        ),
+    };
+    let std_listener = match preferred_listener {
+        Some(listener) => listener,
         None => TcpListener::bind(("127.0.0.1", 0))
             .context("无法由操作系统分配空闲的本机回环 AI 远程调试端口")?,
     };
@@ -1446,6 +1506,7 @@ mod tests {
     fn cleanup_endpoint_respects_owning_pid_and_ignores_corrupt_json() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(ENDPOINT_FILE);
+        let port_path = dir.path().join(LAST_PORT_FILE);
         let endpoint = DevtoolsEndpoint {
             protocol_version: 1,
             mode: "session-only".into(),
@@ -1458,17 +1519,165 @@ mod tests {
             started_at_ms: 1,
             data_dir: "C:\\test".into(),
         };
+        save_last_port_to(&port_path, endpoint.port).unwrap();
         write_endpoint_to(&path, &endpoint).unwrap();
         assert!(path.exists());
         cleanup_endpoint_for_pid_at(&path, 9999);
         assert!(path.exists(), "其他 PID 不得误删当前活跃客户端的调试端点文件");
         cleanup_endpoint_for_pid_at(&path, 4242);
         assert!(!path.exists(), "归属 PID 退出时必须清理调试端点文件");
+        assert_eq!(
+            load_last_port_from(&port_path).unwrap(),
+            Some(endpoint.port),
+            "关闭时只清理运行态端点，上次成功端口必须保留"
+        );
 
         // 损坏或正在写入中的不完整 JSON 不应被旧进程盲目删除。
         std::fs::write(&path, b"{not-complete-json").unwrap();
         cleanup_endpoint_for_pid_at(&path, 4242);
         assert!(path.exists(), "无法解析归属 PID 的文件不得被误删");
+    }
+
+    #[test]
+    fn last_port_record_validates_values_and_atomically_replaces_previous_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LAST_PORT_FILE);
+        assert_eq!(load_last_port_from(&path).unwrap(), None);
+
+        save_last_port_to(&path, 54321).unwrap();
+        save_last_port_to(&path, 54322).unwrap();
+        assert_eq!(load_last_port_from(&path).unwrap(), Some(54322));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap(),
+            serde_json::json!({ "port": 54322 }),
+            "只持久化端口，不持久化调试开启状态或运行态端点"
+        );
+        assert!(save_last_port_to(&path, 0).is_err());
+        assert_eq!(load_last_port_from(&path).unwrap(), Some(54322));
+
+        for raw in [
+            "{broken",
+            "{}",
+            r#"{"port":0}"#,
+            r#"{"port":80}"#,
+            r#"{"port":65536}"#,
+            r#"{"port":"54321"}"#,
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(
+                load_last_port_from(&path).is_err(),
+                "必须拒绝无效记录：{raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_port_reuses_saved_port_after_shutdown_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let port_path = dir.path().join(LAST_PORT_FILE);
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let (handle, server) = bind_devtools_proxy(
+            RemoteDebuggingPortArg::Auto,
+            load_last_port_from(&port_path).unwrap(),
+            upstream_port,
+        )
+        .unwrap();
+        let port = handle.port();
+        let running = tokio::spawn(server);
+        save_last_port_to(&port_path, port).unwrap();
+
+        // 等同用户关闭后立即重开；等待释放在独立线程执行，不阻塞测试运行时处理关闭信号。
+        tokio::task::spawn_blocking(move || handle.shutdown_and_wait(Duration::from_secs(2)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .expect("关闭后应及时释放监听")
+            .unwrap();
+
+        // 重新从磁盘读取，覆盖客户端重新启动后没有旧内存状态的情况。
+        let (reopened, server) = bind_devtools_proxy(
+            RemoteDebuggingPortArg::Auto,
+            load_last_port_from(&port_path).unwrap(),
+            upstream_port,
+        )
+        .unwrap();
+        assert_eq!(reopened.port(), port, "空闲的上次端口必须原样复用");
+        assert!(!dir.path().join(ENDPOINT_FILE).exists());
+        drop(server);
+        drop(reopened);
+    }
+
+    #[test]
+    fn auto_port_falls_back_when_occupied_and_reuses_saved_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let port_path = dir.path().join(LAST_PORT_FILE);
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        save_last_port_to(&port_path, busy_port).unwrap();
+        let (handle, server) = bind_devtools_proxy(
+            RemoteDebuggingPortArg::Auto,
+            load_last_port_from(&port_path).unwrap(),
+            upstream_port,
+        )
+        .unwrap();
+        let replacement = handle.port();
+        assert_ne!(replacement, busy_port);
+        assert_ne!(replacement, upstream_port);
+        save_last_port_to(&port_path, replacement).unwrap();
+        drop(server);
+        drop(handle);
+        drop(occupied);
+
+        let (reopened, server) = bind_devtools_proxy(
+            RemoteDebuggingPortArg::Auto,
+            load_last_port_from(&port_path).unwrap(),
+            upstream_port,
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.port(),
+            replacement,
+            "原端口释放后也应复用最近成功端口"
+        );
+        drop(server);
+        drop(reopened);
+    }
+
+    #[test]
+    fn auto_port_avoids_the_internal_webview_port() {
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let (handle, server) = bind_devtools_proxy(
+            RemoteDebuggingPortArg::Auto,
+            Some(upstream_port),
+            upstream_port,
+        )
+        .unwrap();
+        assert_ne!(handle.port(), upstream_port);
+        drop(server);
+        drop(handle);
+    }
+
+    #[test]
+    fn explicit_port_takes_precedence_over_saved_port() {
+        let previous = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let previous_port = previous.local_addr().unwrap().port();
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let requested_port = pick_ephemeral_loopback_port_excluding(None).unwrap();
+        let (handle, server) = bind_devtools_proxy(
+            RemoteDebuggingPortArg::Fixed(requested_port),
+            Some(previous_port),
+            upstream_port,
+        )
+        .unwrap();
+        assert_eq!(handle.port(), requested_port);
+        drop(server);
+        drop(handle);
     }
 
     #[tokio::test]
@@ -1540,7 +1749,8 @@ mod tests {
         });
 
         // 动态分配对外端口（不固定），与内部端口不同。
-        let (handle, server_fut) = bind_devtools_proxy(None, upstream_port).unwrap();
+        let (handle, server_fut) =
+            bind_devtools_proxy(RemoteDebuggingPortArg::Auto, None, upstream_port).unwrap();
         let external_port = handle.port();
         assert_ne!(external_port, upstream_port);
         tokio::spawn(server_fut);
@@ -1639,6 +1849,25 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(connect_refused, "关闭代理后对外回环端口必须立即停止监听");
+
+        // HTTP/WS 实际使用过的端口在关闭后也应立即复用，不能只有空监听场景保持端口。
+        let (reopened, server) = bind_devtools_proxy(
+            RemoteDebuggingPortArg::Auto,
+            Some(external_port),
+            upstream_port,
+        )
+        .unwrap();
+        assert_eq!(reopened.port(), external_port);
+        let running = tokio::spawn(server);
+        let endpoint = probe_devtools_endpoint(external_port, PathBuf::from("C:\\elves-test"), || false)
+            .await
+            .unwrap();
+        assert_eq!(endpoint.port, external_port);
+        reopened.shutdown();
+        tokio::time::timeout(Duration::from_secs(2), running)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
@@ -1646,7 +1875,11 @@ mod tests {
         let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let busy_port = occupied.local_addr().unwrap().port();
         let upstream_port = pick_ephemeral_loopback_port_excluding(Some(busy_port)).unwrap();
-        let err = match bind_devtools_proxy(Some(busy_port), upstream_port) {
+        let err = match bind_devtools_proxy(
+            RemoteDebuggingPortArg::Fixed(busy_port),
+            Some(upstream_port),
+            upstream_port,
+        ) {
             Ok(_) => panic!("被占用的固定端口不应绑定成功"),
             Err(err) => err,
         };
