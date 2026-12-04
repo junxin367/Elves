@@ -788,7 +788,8 @@ impl Conversation {
 
     /// 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息通过官方 `/rewind` 编辑。
     /// 仅当会话未删除、历史已加载、空闲、非压缩、无排队/队列编辑且存在有效原生 ID，
-    /// 同时末轮为已完成且无错误、无未落盘挂起输入、非继承快照、非纯压缩、不含引导消息且仅含单条用户消息时返回 `(turn_id, message_id)`。
+    /// 同时末轮为已完成且无错误（含 ACP 错误帧拆出的尾部 `error` 项）、无未落盘挂起输入、非继承快照、
+    /// 非纯压缩、不含引导消息且仅含单条用户消息时返回 `(turn_id, message_id)`。
     fn editable_last_message(&self) -> Option<(String, String)> {
         if self.deleted
             || self.native_id.is_empty()
@@ -800,9 +801,11 @@ impl Conversation {
         {
             return None;
         }
-        let last = self.turns.last()?;
+        let last_idx = self.turns.len().checked_sub(1)?;
+        let last = self.turns.get(last_idx)?;
         if last["status"] != "completed"
             || !last["error"].is_null()
+            || turn_ended_with_acp_error_key(last, last_idx).is_some()
             || last.get("_pendingUserItem").is_some()
             || last["_pendingPrompts"].as_u64().unwrap_or(0) > 0
             || last["_agyInheritedHistory"] == true
@@ -1214,6 +1217,22 @@ struct PrewarmedAcpClient {
     account: Option<quota_identity::Identity>,
     dangerously_skip_permissions: bool,
     effective_cwd: String,
+}
+
+/// 等待 `/rewind` 后台 PTY 完成 `openpty` 就绪通知后再启动并行预热；
+/// 若通知发送端被丢弃（启动失败或取消），直接返回 Err 且不拉起子进程。
+async fn run_prewarm_after_pty_ready<T, F, Fut>(
+    pty_ready: tokio::sync::oneshot::Receiver<()>,
+    prewarm: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    if pty_ready.await.is_err() {
+        anyhow::bail!("AGY /rewind PTY 未就绪，已跳过并行预热");
+    }
+    prewarm().await
 }
 
 impl PrewarmedAcpClient {
@@ -3038,17 +3057,21 @@ impl Antigravity {
         &self,
         c: &Conversation,
         expected_text: &str,
+        pty_ready: tokio::sync::oneshot::Sender<()>,
     ) -> anyhow::Result<rewind_tui::RewindOutcome> {
         #[cfg(test)]
         if let Some(handler) = self.test_rewind_override.lock().unwrap().clone() {
+            let _ = pty_ready.send(());
             return handler(c, expected_text);
         }
         rewind_tui::rewind_last_message(
             &c.config,
+            &c.id,
             &c.native_id,
             &c.cwd,
             &c.linux_cwd,
             expected_text,
+            pty_ready,
         )
         .await
     }
@@ -8799,13 +8822,23 @@ impl Antigravity {
                 let before_transcript_len = self.probe_transcript_file_len(&c).await;
                 // 用户要求（2026-12-03）优化 Antigravity 历史编辑响应速度：
                 // 实测 `agy acp` 冷启动耗时 90% 以上在 `initialize + authenticate`（3.3–11.6s），且此阶段不触碰任何会话 `.db` 或锁；
-                // 在 `/rewind` TUI 运行期间并行预热并认证新 ACP 连接，回退确认后直接 `session/resume` / `session/new`（~0.1–0.3s）。
+                // 预热仍与 `/rewind` TUI 并行，但必须在 `openpty` 返回并通知就绪后再启动，
+                // 因为 Windows ConPTY 创建期间的临时可继承句柄会被并发子进程继承并导致 PTY 收尾阻塞。
+                let (pty_ready_tx, pty_ready_rx) = tokio::sync::oneshot::channel();
                 let mut prewarm_task = AbortOnDrop::new(tokio::spawn({
                     let service = self.clone();
                     let prewarm_conv = c.clone();
-                    async move { service.prewarm_acp_client(&prewarm_conv, false).await }
+                    async move {
+                        run_prewarm_after_pty_ready(pty_ready_rx, || async move {
+                            service.prewarm_acp_client(&prewarm_conv, false).await
+                        })
+                        .await
+                    }
                 }));
-                let outcome = match self.rewind_last_message_via_tui(&c, &original_text).await {
+                let outcome = match self
+                    .rewind_last_message_via_tui(&c, &original_text, pty_ready_tx)
+                    .await
+                {
                     Ok(outcome) => outcome,
                     Err(err) => {
                         if let Some(handle) = prewarm_task.take() {
@@ -18686,5 +18719,158 @@ rl.on('line',line=>{
             (0, 0),
             "被 409 拒绝的过期编辑同步绝不得覆写已清零的 local_transcript_mtime_ms/len"
         );
+    }
+
+    #[tokio::test]
+    async fn editable_last_message_blocks_acp_trailing_error_and_allows_mid_turn_error() {
+        let (_dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let fake_gemini = tempfile::tempdir().unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+        let native_id = ag.conversation(tid).await.unwrap().native_id;
+        let logs_dir = fake_gemini
+            .path()
+            .join("antigravity-cli")
+            .join("brain")
+            .join(&native_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_row = json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": "2026-12-04T00:00:00Z",
+            "content": "<USER_REQUEST>\ntest prompt\n</USER_REQUEST>"
+        });
+        std::fs::write(
+            logs_dir.join("transcript_full.jsonl"),
+            format!("{}\n", serde_json::to_string(&transcript_row).unwrap()),
+        )
+        .unwrap();
+        let meta = std::fs::metadata(logs_dir.join("transcript_full.jsonl")).unwrap();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        // 1) 末轮 status=completed、error=null，但尾项为 ACP 拆出的 error 项：禁止编辑、视图 editableMessage 为 null、editMessage 返回 409。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": "turn-acp-err",
+                "status": "completed",
+                "items": [
+                    { "id": "user-err", "type": "userMessage", "content": [{ "type": "text", "text": "test prompt" }] },
+                    { "id": "agy-error-2", "type": "error", "source": "antigravity", "message": "HTTP 400" }
+                ]
+            })]
+            .into();
+            c.edit_history_head = "agy-head-err".into();
+            c.local_transcript_mtime_ms = mtime_ms;
+            c.local_transcript_len = meta.len();
+            c.history_loaded = true;
+        }
+        let rewind_calls = Arc::new(AtomicU64::new(0));
+        let calls_hook = rewind_calls.clone();
+        *ag.test_rewind_override.lock().unwrap() = Some(Arc::new(move |_, _| {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(rewind_tui::RewindOutcome::RewoundInPlace)
+        }));
+        let err_conv = ag.conversation(tid).await.unwrap();
+        assert!(
+            err_conv.editable_last_message().is_none(),
+            "尾项为 ACP error 的已完成末轮必须禁止编辑"
+        );
+        let err_view = err_conv.view(false, "audit", None, None);
+        assert!(err_view["editableMessage"].is_null());
+        assert_eq!(err_view["messageEditReady"], false);
+        assert_eq!(
+            err_conv.displayed_turn(&err_conv.turns[0])["items"][0]["messageMetadata"]["editable"],
+            false
+        );
+        let edit_err = ag
+            .command(
+                "editMessage",
+                &json!({
+                    "threadId": tid,
+                    "turnId": "turn-acp-err",
+                    "messageId": "user-err",
+                    "historyHead": "agy-head-err",
+                    "prompt": "retry prompt"
+                }),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            edit_err.downcast_ref::<ApiError>().map(|e| e.code),
+            Some(409),
+            "报错末轮调用 editMessage 必须返回 409: {edit_err:#}"
+        );
+        assert_eq!(rewind_calls.load(Ordering::SeqCst), 0);
+
+        // 2) 中途出现 ACP error 项但尾项为正常助手回复的已完成末轮：仍允许编辑。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.turns = vec![json!({
+                "id": "turn-mid-err",
+                "status": "completed",
+                "items": [
+                    { "id": "user-mid", "type": "userMessage", "content": [{ "type": "text", "text": "test prompt" }] },
+                    { "id": "agy-error-2", "type": "error", "source": "antigravity", "message": "transient error" },
+                    { "id": "agy-msg-3", "type": "agentMessage", "status": "completed", "text": "final ok" }
+                ]
+            })]
+            .into();
+        }
+        let ok_conv = ag.conversation(tid).await.unwrap();
+        assert_eq!(
+            ok_conv.editable_last_message(),
+            Some(("turn-mid-err".into(), "user-mid".into())),
+            "中途出现 error 项但尾项正常收尾的末轮仍应允许编辑"
+        );
+        let ok_view = ok_conv.view(false, "audit", None, None);
+        assert_eq!(ok_view["editableMessage"]["turnId"], "turn-mid-err");
+        assert_eq!(ok_view["editableMessage"]["messageId"], "user-mid");
+        assert_eq!(ok_view["messageEditReady"], true);
+    }
+
+    #[tokio::test]
+    async fn run_prewarm_after_pty_ready_waits_for_signal_and_skips_when_dropped() {
+        // 1) 通知被丢弃时直接返回 Err，不调用预热。
+        let (tx_drop, rx_drop) = tokio::sync::oneshot::channel::<()>();
+        drop(tx_drop);
+        let calls_drop = Arc::new(AtomicU64::new(0));
+        let calls_drop_clone = calls_drop.clone();
+        let res_drop: anyhow::Result<u32> = run_prewarm_after_pty_ready(rx_drop, || async move {
+            calls_drop_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(42)
+        })
+        .await;
+        assert!(res_drop.is_err());
+        assert_eq!(calls_drop.load(Ordering::SeqCst), 0);
+
+        // 2) 收到通知后恰好调用一次预热并返回结果。
+        let (tx_ok, rx_ok) = tokio::sync::oneshot::channel::<()>();
+        let calls_ok = Arc::new(AtomicU64::new(0));
+        let calls_ok_clone = calls_ok.clone();
+        let task = tokio::spawn(async move {
+            run_prewarm_after_pty_ready(rx_ok, || async move {
+                calls_ok_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(7u32)
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(calls_ok.load(Ordering::SeqCst), 0, "收到 PTY 就绪通知前不得提前启动预热");
+        tx_ok.send(()).unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), 7);
+        assert_eq!(calls_ok.load(Ordering::SeqCst), 1);
     }
 }

@@ -8,9 +8,9 @@ use super::acp::EnvConfig;
 #[cfg(windows)]
 use super::quota_tui::ProcessJob;
 use super::quota_tui::{
-    AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE, WslTempDirCleanup,
-    cleanup_wsl_dir_path, hidden_conpty_command, normalize_trusted_workspace_path,
-    run_wsl_file_command, wsl_temp_directory,
+    AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE, ReaderShutdownOutcome,
+    WslTempDirCleanup, cleanup_wsl_dir_path, hidden_conpty_command, join_pty_reader_bounded,
+    normalize_trusted_workspace_path, run_wsl_file_command, wsl_temp_directory,
 };
 use anyhow::{Context, bail, ensure};
 use base64::Engine;
@@ -49,24 +49,81 @@ pub(super) enum RewindOutcome {
     ClearedToNewSession,
 }
 
+impl RewindOutcome {
+    fn as_log_str(self) -> &'static str {
+        match self {
+            Self::RewoundInPlace => "RewoundInPlace",
+            Self::ClearedToNewSession => "ClearedToNewSession",
+        }
+    }
+}
+
+/// 记录 `/rewind` 分阶段脱敏诊断日志：仅允许实例 ID、会话 ID、阶段名、结果枚举、耗时、读线程处理方式与固定错误摘要，
+/// 严禁写入用户消息正文、`expected_text`、TUI 输出、statusLine JSON、邮箱或本机路径。
+#[allow(clippy::too_many_arguments)]
+fn log_rewind_event(
+    config: &EnvConfig,
+    thread_id: &str,
+    native_id: &str,
+    phase: &'static str,
+    outcome: Option<&'static str>,
+    elapsed: Option<Duration>,
+    reader_handling: Option<&'static str>,
+    error_summary: Option<&'static str>,
+) {
+    let mut detail = serde_json::Map::new();
+    detail.insert("instanceId".into(), json!(config.instance_id()));
+    if !thread_id.is_empty() {
+        detail.insert("threadId".into(), json!(thread_id));
+    }
+    if !native_id.is_empty() {
+        detail.insert("nativeSessionId".into(), json!(native_id));
+    }
+    detail.insert("phase".into(), json!(phase));
+    if let Some(outcome) = outcome {
+        detail.insert("outcome".into(), json!(outcome));
+    }
+    if let Some(elapsed) = elapsed {
+        detail.insert("elapsedMs".into(), json!(elapsed.as_millis() as u64));
+    }
+    if let Some(reader_handling) = reader_handling {
+        detail.insert("readerHandling".into(), json!(reader_handling));
+    }
+    if let Some(error_summary) = error_summary {
+        detail.insert("errorSummary".into(), json!(error_summary));
+    }
+    let _ = crate::diagnostic_log::append_diagnostic_log("antigravity.rewind", Value::Object(detail));
+}
+
 pub(super) async fn rewind_last_message(
     config: &EnvConfig,
+    thread_id: &str,
     native_id: &str,
     cwd: &str,
     linux_cwd: &str,
     expected_text: &str,
+    pty_ready: tokio::sync::oneshot::Sender<()>,
 ) -> anyhow::Result<RewindOutcome> {
     ensure!(
         super::local_store::valid_native_id(native_id),
         "Antigravity 原生会话 ID 无效，无法执行 /rewind"
     );
     let config = config.clone();
+    let thread_id = thread_id.to_owned();
     let native_id = native_id.to_owned();
     let cwd = cwd.to_owned();
     let linux_cwd = linux_cwd.to_owned();
     let expected_text = expected_text.to_owned();
     tokio::task::spawn_blocking(move || {
-        run_blocking(&config, &native_id, &cwd, &linux_cwd, &expected_text)
+        run_blocking(
+            &config,
+            &thread_id,
+            &native_id,
+            &cwd,
+            &linux_cwd,
+            &expected_text,
+            pty_ready,
+        )
     })
     .await
     .context("Antigravity /rewind 后台执行线程异常中断")?
@@ -74,12 +131,45 @@ pub(super) async fn rewind_last_message(
 
 fn run_blocking(
     config: &EnvConfig,
+    thread_id: &str,
     native_id: &str,
     cwd: &str,
     linux_cwd: &str,
     expected_text: &str,
+    pty_ready: tokio::sync::oneshot::Sender<()>,
 ) -> anyhow::Result<RewindOutcome> {
-    let terminal = RewindTerminal::start(config, native_id, cwd, linux_cwd)?;
+    let start_at = Instant::now();
+    let terminal = match RewindTerminal::start(config, thread_id, native_id, cwd, linux_cwd) {
+        Ok(terminal) => terminal,
+        Err(err) => {
+            // start 失败时直接丢弃 pty_ready，通知并行预热任务取消且不启动 agy acp 进程。
+            drop(pty_ready);
+            log_rewind_event(
+                config,
+                thread_id,
+                native_id,
+                "pty_start",
+                Some("failed"),
+                Some(start_at.elapsed()),
+                None,
+                Some("启动 AGY /rewind 后台终端失败"),
+            );
+            return Err(err);
+        }
+    };
+    log_rewind_event(
+        config,
+        thread_id,
+        native_id,
+        "pty_ready",
+        Some("ready"),
+        Some(start_at.elapsed()),
+        None,
+        None,
+    );
+    // 必须在 openpty（Windows CreatePseudoConsole）返回并建立好终端后才触发预热，
+    // 避免 ConPTY 创建期间的临时可继承管道句柄被并发子进程继承。
+    let _ = pty_ready.send(());
     terminal.execute(native_id, expected_text)
 }
 
@@ -449,6 +539,8 @@ fn build_command(
 
 struct RewindTerminal {
     config: EnvConfig,
+    thread_id: String,
+    native_id: String,
     uses_native_sink: bool,
     child: Box<dyn Child + Send + Sync>,
     master: Option<Box<dyn MasterPty + Send>>,
@@ -463,6 +555,7 @@ struct RewindTerminal {
 impl RewindTerminal {
     fn start(
         config: &EnvConfig,
+        thread_id: &str,
         native_id: &str,
         cwd: &str,
         linux_cwd: &str,
@@ -549,6 +642,8 @@ impl RewindTerminal {
         wsl_cleanup.disarm();
         Ok(Self {
             config: config.clone(),
+            thread_id: thread_id.to_owned(),
+            native_id: native_id.to_owned(),
             uses_native_sink,
             child,
             master: Some(pair.master),
@@ -712,38 +807,91 @@ impl RewindTerminal {
         drop(self);
     }
 
+    fn log_phase(
+        &self,
+        phase: &'static str,
+        outcome: Option<&'static str>,
+        elapsed: Option<Duration>,
+        reader_handling: Option<&'static str>,
+        error_summary: Option<&'static str>,
+    ) {
+        log_rewind_event(
+            &self.config,
+            &self.thread_id,
+            &self.native_id,
+            phase,
+            outcome,
+            elapsed,
+            reader_handling,
+            error_summary,
+        );
+    }
+
     fn execute(mut self, native_id: &str, expected_text: &str) -> anyhow::Result<RewindOutcome> {
+        let execute_started = Instant::now();
         let expected_snippet = expected_rewind_snippet(expected_text);
         // 阶段 1：等待目标会话恢复并进入空闲态；若首次在 TUI 打开该目录触发信任提示，按确认继续。
-        let init_deadline = Instant::now() + INIT_TIMEOUT;
+        let init_started = Instant::now();
+        let init_deadline = init_started + INIT_TIMEOUT;
         let mut trust_confirmed = false;
         loop {
-            self.check_alive("初始化", true)?;
+            if let Err(err) = self.check_alive("初始化", true) {
+                self.log_phase(
+                    "init",
+                    Some("failed"),
+                    Some(init_started.elapsed()),
+                    None,
+                    Some("AGY 后台 TUI 在初始化阶段退出或回调失败"),
+                );
+                return Err(err);
+            }
             let plain = self.plain_output();
             if !trust_confirmed && is_workspace_trust_prompt(&plain) {
-                self.send(b"\r")?;
+                if let Err(err) = self.send(b"\r") {
+                    self.log_phase(
+                        "init",
+                        Some("failed"),
+                        Some(init_started.elapsed()),
+                        None,
+                        Some("向 AGY 后台 TUI 确认工作区信任失败"),
+                    );
+                    return Err(err);
+                }
                 trust_confirmed = true;
             }
             if let Some((value, _)) = self.snapshot() {
                 if value["agent_state"] == "idle"
                     && value["conversation_id"].as_str() == Some(native_id)
                 {
-                    ensure!(
-                        value["tool_confirmation_pending"] != true,
-                        "Antigravity 原生会话存在待确认工具操作，无法执行 /rewind"
-                    );
+                    if value["tool_confirmation_pending"] == true {
+                        self.log_phase(
+                            "init",
+                            Some("failed"),
+                            Some(init_started.elapsed()),
+                            None,
+                            Some("原生会话存在待确认工具操作"),
+                        );
+                        bail!("Antigravity 原生会话存在待确认工具操作，无法执行 /rewind");
+                    }
                     break;
                 }
             }
-            ensure!(
-                Instant::now() < init_deadline,
-                "等待 Antigravity 会话就绪超时，未能执行 /rewind"
-            );
+            if Instant::now() >= init_deadline {
+                self.log_phase(
+                    "init",
+                    Some("timeout"),
+                    Some(init_started.elapsed()),
+                    None,
+                    Some("等待 Antigravity 会话就绪超时"),
+                );
+                bail!("等待 Antigravity 会话就绪超时，未能执行 /rewind");
+            }
             std::thread::sleep(self.poll_interval());
         }
 
         // 阶段 2：等待主输入区横线就绪（最多 150ms）后发送 `/rewind`，替代无条件 200ms 干等。
-        let prompt_ready_deadline = Instant::now() + Duration::from_millis(150);
+        let picker_started = Instant::now();
+        let prompt_ready_deadline = picker_started + Duration::from_millis(150);
         while Instant::now() < prompt_ready_deadline {
             if self.plain_output().contains("────") {
                 std::thread::sleep(Duration::from_millis(40));
@@ -752,13 +900,38 @@ impl RewindTerminal {
             std::thread::sleep(self.poll_interval());
         }
         self.clear_output();
-        self.send(b"\x15/rewind\r")?;
+        if let Err(err) = self.send(b"\x15/rewind\r") {
+            self.log_phase(
+                "open_picker",
+                Some("failed"),
+                Some(picker_started.elapsed()),
+                None,
+                Some("发送 /rewind 指令失败"),
+            );
+            return Err(err);
+        }
         let picker_deadline = Instant::now() + PICKER_TIMEOUT;
         loop {
-            self.check_alive("打开 /rewind 面板", true)?;
+            if let Err(err) = self.check_alive("打开 /rewind 面板", true) {
+                self.log_phase(
+                    "open_picker",
+                    Some("failed"),
+                    Some(picker_started.elapsed()),
+                    None,
+                    Some("AGY 后台 TUI 在打开 /rewind 面板阶段退出或回调失败"),
+                );
+                return Err(err);
+            }
             let plain = self.plain_output();
             if is_no_rewindable_messages(&plain) {
                 let _ = self.send(b"\x1b");
+                self.log_phase(
+                    "open_picker",
+                    Some("failed"),
+                    Some(picker_started.elapsed()),
+                    None,
+                    Some("Antigravity 原生会话没有可回退的历史消息"),
+                );
                 bail!("Antigravity 原生会话没有可回退的历史消息");
             }
             if is_rewind_picker_at_current(&plain) {
@@ -766,44 +939,114 @@ impl RewindTerminal {
                     && !picker_last_entry_matches(&plain, &expected_snippet)
                 {
                     let _ = self.send(b"\x1b");
+                    self.log_phase(
+                        "open_picker",
+                        Some("failed"),
+                        Some(picker_started.elapsed()),
+                        None,
+                        Some("Antigravity /rewind 面板末条消息与预期编辑目标不一致"),
+                    );
                     bail!("Antigravity /rewind 面板中的末条消息与预期编辑目标不一致，已取消回退");
                 }
                 break;
             }
-            ensure!(
-                Instant::now() < picker_deadline,
-                "未能在 Antigravity TUI 中打开 /rewind 选择面板"
-            );
+            if Instant::now() >= picker_deadline {
+                self.log_phase(
+                    "open_picker",
+                    Some("timeout"),
+                    Some(picker_started.elapsed()),
+                    None,
+                    Some("打开 /rewind 选择面板超时"),
+                );
+                bail!("未能在 Antigravity TUI 中打开 /rewind 选择面板");
+            }
             std::thread::sleep(self.poll_interval());
         }
 
         // 阶段 3：上移一次选中最后一条用户消息，核对光标已离开 `> (current)` 且命中目标消息后再回车确认。
+        let select_started = Instant::now();
         self.clear_output();
-        self.send(b"\x1b[A")?;
+        if let Err(err) = self.send(b"\x1b[A") {
+            self.log_phase(
+                "select_last",
+                Some("failed"),
+                Some(select_started.elapsed()),
+                None,
+                Some("向 /rewind 面板发送上移按键失败"),
+            );
+            return Err(err);
+        }
         let select_deadline = Instant::now() + SELECT_TIMEOUT;
         loop {
-            self.check_alive("选择末条消息", true)?;
+            if let Err(err) = self.check_alive("选择末条消息", true) {
+                self.log_phase(
+                    "select_last",
+                    Some("failed"),
+                    Some(select_started.elapsed()),
+                    None,
+                    Some("AGY 后台 TUI 在选择末条消息阶段退出或回调失败"),
+                );
+                return Err(err);
+            }
             let plain = self.plain_output();
             if is_rewind_selection_moved_off_current(&plain, &expected_snippet) {
                 break;
             }
             if Instant::now() >= select_deadline {
                 let _ = self.send(b"\x1b");
+                self.log_phase(
+                    "select_last",
+                    Some("timeout"),
+                    Some(select_started.elapsed()),
+                    None,
+                    Some("选中目标最后一条用户消息超时"),
+                );
                 bail!("未能在 /rewind 面板中选中目标最后一条用户消息，已取消回退");
             }
             std::thread::sleep(self.poll_interval());
         }
 
         // 阶段 4：排空在途旧回调后回车确认官方 `/rewind`，通过严格更新的 statusLine 与稳态窗口区分原位回退与单轮清空。
-        let before_confirm = self.drain_inflight_callbacks()?;
+        let confirm_started = Instant::now();
+        let before_confirm = match self.drain_inflight_callbacks() {
+            Ok(token) => token,
+            Err(err) => {
+                self.log_phase(
+                    "confirm",
+                    Some("failed"),
+                    Some(confirm_started.elapsed()),
+                    None,
+                    Some("确认回退前等待回调稳定失败"),
+                );
+                return Err(err);
+            }
+        };
         self.clear_output();
-        self.send(b"\r")?;
+        if let Err(err) = self.send(b"\r") {
+            self.log_phase(
+                "confirm",
+                Some("failed"),
+                Some(confirm_started.elapsed()),
+                None,
+                Some("发送 /rewind 确认回车失败"),
+            );
+            return Err(err);
+        }
         let confirm_deadline = Instant::now() + CONFIRM_TIMEOUT;
         let settle_window = self.in_place_settle_window();
         let mut first_in_place_at: Option<Instant> = None;
         let outcome = loop {
             // 回车确认后 `/rewind` 已不可逆，仅检查子进程是否异常退出，不再因偶发状态栏提示误中止。
-            self.check_alive("确认 /rewind", false)?;
+            if let Err(err) = self.check_alive("确认 /rewind", false) {
+                self.log_phase(
+                    "confirm",
+                    Some("failed"),
+                    Some(confirm_started.elapsed()),
+                    None,
+                    Some("AGY 后台 TUI 在确认 /rewind 阶段提前退出"),
+                );
+                return Err(err);
+            }
             let plain = self.plain_output();
             if let Some((value, token)) = self.snapshot() {
                 let is_fresh = before_confirm
@@ -824,12 +1067,26 @@ impl RewindTerminal {
                     }
                 }
             }
-            ensure!(
-                Instant::now() < confirm_deadline,
-                "等待 Antigravity /rewind 完成确认超时；请核对工作区文件与会话状态后再试"
-            );
+            if Instant::now() >= confirm_deadline {
+                self.log_phase(
+                    "confirm",
+                    Some("timeout"),
+                    Some(confirm_started.elapsed()),
+                    None,
+                    Some("等待 Antigravity /rewind 完成确认超时"),
+                );
+                bail!("等待 Antigravity /rewind 完成确认超时；请核对工作区文件与会话状态后再试");
+            }
             std::thread::sleep(self.poll_interval());
         };
+        // 必须在进入 Drop 收尾前落盘结果已确定日志，便于后续排查是否卡在回退生效后的收尾阶段。
+        self.log_phase(
+            "outcome_determined",
+            Some(outcome.as_log_str()),
+            Some(execute_started.elapsed()),
+            None,
+            None,
+        );
 
         match outcome {
             RewindOutcome::ClearedToNewSession => {
@@ -857,6 +1114,8 @@ impl RewindTerminal {
 
 impl Drop for RewindTerminal {
     fn drop(&mut self) {
+        let teardown_start = Instant::now();
+        self.log_phase("teardown_start", None, None, None, None);
         if let Ok(mut writer) = self.writer.lock() {
             let _ = writer.write_all(b"\x1b\x03\x03");
             let _ = writer.flush();
@@ -871,14 +1130,29 @@ impl Drop for RewindTerminal {
         self.job.terminate();
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // 先关闭 master 再 join reader，避免 Windows ConPTY ClosePseudoConsole 死锁。
+        // 先关闭 master 再回收读线程，避免 Windows ConPTY ClosePseudoConsole 死锁；
+        // 读线程回收经共享辅助限定上限（T1 正常等 EOF，Windows T2 循环 CancelSynchronousIo，超时放弃）。
         drop(self.master.take());
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
+        let reader_outcome = self.reader.take().map(join_pty_reader_bounded);
         if !self.config.is_local() {
             cleanup_wsl_dir_path(&self.config, &self.wsl_directory());
         }
+        let reader_handling = match reader_outcome {
+            Some(ReaderShutdownOutcome::ReaderCancelled) => {
+                Some(ReaderShutdownOutcome::ReaderCancelled.as_log_str())
+            }
+            Some(ReaderShutdownOutcome::ReaderAbandoned) => {
+                Some(ReaderShutdownOutcome::ReaderAbandoned.as_log_str())
+            }
+            Some(ReaderShutdownOutcome::Joined) | None => None,
+        };
+        self.log_phase(
+            "teardown_done",
+            None,
+            Some(teardown_start.elapsed()),
+            reader_handling,
+            None,
+        );
     }
 }
 

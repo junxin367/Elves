@@ -16,6 +16,16 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const TRUST_PROMPT_GRACE: Duration = Duration::from_secs(2);
 // 用户要求自动查询且复用 TUI：前台每 60 秒读取，连续 3 分钟无读取则释放该实例的终端和进程。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+// PTY 读线程收尾时限（rewind_tui 与 quota_tui 共用）：
+// T1（2s）是 conhost 退出后等待读线程正常收到 EOF 的余量；
+// T2（1s）是 Windows 下循环调用 CancelSynchronousIo 取消同步阻塞读的上限；
+// Monitor::close 的超时（MONITOR_CLOSE_TIMEOUT）直接依赖这两个值。
+pub(super) const PTY_READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const PTY_READER_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+const PTY_READER_POLL_INTERVAL: Duration = Duration::from_millis(25);
+// Monitor::close 等待工作线程退出的总上限（8s）：
+// 取值依据 = 读线程收尾上限（T1 2s + T2 1s = 3s）+ WSL 临时目录清理超时（2s）+ 进程退出与调度余量（3s）。
+const MONITOR_CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_OUTPUT: usize = 256 * 1024;
 const SINK_ENV: &str = "ELVES_AGY_QUOTA_STATUS";
 /// 用户要求后台非交互命令全程无弹窗：官方 `agy` TUI 启动时默认按 15 分钟冷却以 `DETACHED_PROCESS`
@@ -60,7 +70,22 @@ impl Monitor {
         self.stop.store(true, Ordering::Release);
         let _ = self.sender.send(Request::Stop);
         if let Some(thread) = self.thread.take() {
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+            let started = Instant::now();
+            let join = tokio::task::spawn_blocking(move || thread.join());
+            if tokio::time::timeout(MONITOR_CLOSE_TIMEOUT, join)
+                .await
+                .is_err()
+            {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.quota_tui",
+                    json!({
+                        "instanceId": self.config.instance_id(),
+                        "phase": "monitor_close",
+                        "outcome": "timeout",
+                        "elapsedMs": started.elapsed().as_millis() as u64,
+                    }),
+                );
+            }
         }
     }
 }
@@ -695,6 +720,251 @@ mod tests {
 
         pool.close().await;
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn join_pty_reader_bounded_cancels_blocked_sync_pipe_read_on_windows() {
+        use std::ffi::c_void;
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+        #[repr(C)]
+        struct SecurityAttributes {
+            n_length: u32,
+            lp_security_descriptor: *mut c_void,
+            b_inherit_handle: i32,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreatePipe(
+                h_read_pipe: *mut *mut c_void,
+                h_write_pipe: *mut *mut c_void,
+                lp_pipe_attributes: *mut SecurityAttributes,
+                n_size: u32,
+            ) -> i32;
+        }
+
+        // 与 portable-pty（filedescriptor::Pipe）一致的同步匿名管道；禁止使用 std::io::pipe（Windows 上可能走重叠 I/O）。
+        let mut sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: std::ptr::null_mut(),
+            b_inherit_handle: 0,
+        };
+        let (mut raw_read, mut raw_write) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let ok = unsafe { CreatePipe(&mut raw_read, &mut raw_write, &mut sa, 0) };
+        assert_ne!(ok, 0, "CreatePipe 应成功创建同步匿名管道");
+        let mut read_file = unsafe { std::fs::File::from_raw_handle(raw_read) };
+        // 保持写端打开，模拟并发子进程继承写端导致 ReadFile 收不到 EOF。
+        let _keep_write_open = unsafe { OwnedHandle::from_raw_handle(raw_write) };
+
+        let started_read = Arc::new(AtomicBool::new(false));
+        let reader_exited = Arc::new(AtomicBool::new(false));
+        let started_clone = started_read.clone();
+        let exited_clone = reader_exited.clone();
+        let reader = std::thread::Builder::new()
+            .name("test-pty-reader-cancel".into())
+            .spawn(move || {
+                let mut buf = [0u8; 64];
+                started_clone.store(true, Ordering::Release);
+                while let Ok(n) = read_file.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+                exited_clone.store(true, Ordering::Release);
+            })
+            .unwrap();
+
+        while !started_read.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+
+        let begin = Instant::now();
+        let outcome = join_pty_reader_bounded(reader);
+        let elapsed = begin.elapsed();
+        assert_eq!(outcome, ReaderShutdownOutcome::ReaderCancelled);
+        assert!(
+            reader_exited.load(Ordering::Acquire),
+            "CancelSynchronousIo 生效后读线程必须已结束"
+        );
+        assert!(
+            elapsed <= PTY_READER_JOIN_TIMEOUT + PTY_READER_CANCEL_TIMEOUT + Duration::from_millis(500),
+            "收尾辅助必须在 T1+T2+0.5s 内返回，实际耗时={elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn join_pty_reader_bounded_abandons_blocked_pipe_read_on_non_windows() {
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [0; 2];
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "libc::pipe 应成功创建管道");
+        let mut read_file = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let write_file = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+
+        let started_read = Arc::new(AtomicBool::new(false));
+        let started_clone = started_read.clone();
+        let reader = std::thread::Builder::new()
+            .name("test-pty-reader-abandon".into())
+            .spawn(move || {
+                let mut buf = [0u8; 64];
+                started_clone.store(true, Ordering::Release);
+                while let Ok(n) = read_file.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            })
+            .unwrap();
+
+        while !started_read.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+
+        let begin = Instant::now();
+        let outcome = join_pty_reader_bounded(reader);
+        let elapsed = begin.elapsed();
+        drop(write_file);
+        assert_eq!(outcome, ReaderShutdownOutcome::ReaderAbandoned);
+        assert!(
+            elapsed <= PTY_READER_JOIN_TIMEOUT + Duration::from_millis(500),
+            "非 Windows 收尾辅助必须在 T1+0.5s 内放弃等待返回，实际耗时={elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn join_pty_reader_bounded_returns_joined_when_reader_exits_promptly() {
+        let reader = std::thread::spawn(|| {});
+        let outcome = join_pty_reader_bounded(reader);
+        assert_eq!(outcome, ReaderShutdownOutcome::Joined);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "手工运行：Windows ConPTY + 并发 hidden_command 15 次复现，验证 join_pty_reader_bounded 15/15 在 T1+T2 内收尾"]
+    fn windows_conpty_concurrent_spawn_15x_repro_finishes_within_bounds() {
+        struct ResetTestLogPath;
+        impl Drop for ResetTestLogPath {
+            fn drop(&mut self) {
+                elves_core::diagnostic_log::set_diagnostic_log_path_for_tests(None);
+            }
+        }
+        let log_dir = tempfile::tempdir().expect("创建临时日志目录");
+        let log_path = log_dir.path().join("conpty-repro.log");
+        elves_core::diagnostic_log::set_diagnostic_log_path_for_tests(Some(log_path.clone()));
+        let _log_guard = ResetTestLogPath;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let children: Arc<Mutex<Vec<std::process::Child>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop_spawn = stop.clone();
+        let children_spawn = children.clone();
+        let spawner = std::thread::spawn(move || {
+            while !stop_spawn.load(Ordering::Acquire) {
+                if let Ok(child) = crate::process::hidden_command("python")
+                    .args(["-c", "import time; time.sleep(6)"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                {
+                    children_spawn
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(child);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(50));
+
+        let bound = PTY_READER_JOIN_TIMEOUT + PTY_READER_CANCEL_TIMEOUT;
+        let mut within_bounds = 0usize;
+        let mut cancelled = 0usize;
+        let mut abandoned = 0usize;
+        let mut joined = 0usize;
+        let mut max_elapsed_ms = 0u64;
+        let mut first_cancel_elapsed_ms: Option<u64> = None;
+
+        for _ in 0..15 {
+            let pair = portable_pty::native_pty_system()
+                .openpty(PtySize {
+                    rows: 40,
+                    cols: 160,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .expect("openpty 应成功");
+            let mut reader = pair.master.try_clone_reader().expect("clone reader");
+            let writer = pair.master.take_writer().expect("take writer");
+            drop(pair.slave);
+            let reader_handle = std::thread::Builder::new()
+                .name("repro-conpty-reader".into())
+                .spawn(move || {
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(n) = reader.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn reader");
+            std::thread::sleep(Duration::from_millis(15));
+            drop(pair.master);
+            drop(writer);
+            let started = Instant::now();
+            let outcome = join_pty_reader_bounded(reader_handle);
+            let elapsed = started.elapsed();
+            let elapsed_ms = elapsed.as_millis() as u64;
+            max_elapsed_ms = max_elapsed_ms.max(elapsed_ms);
+            if elapsed <= bound {
+                within_bounds += 1;
+            }
+            log_quota_tui_teardown("antigravity:local", outcome, elapsed);
+            match outcome {
+                ReaderShutdownOutcome::Joined => joined += 1,
+                ReaderShutdownOutcome::ReaderCancelled => {
+                    cancelled += 1;
+                    if first_cancel_elapsed_ms.is_none() {
+                        first_cancel_elapsed_ms = Some(elapsed_ms);
+                    }
+                }
+                ReaderShutdownOutcome::ReaderAbandoned => abandoned += 1,
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = spawner.join();
+        for mut child in children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        std::thread::sleep(Duration::from_millis(350));
+        let cancel_log_sample = std::fs::read_to_string(&log_path)
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find(|line| line.contains("\"readerCancelled\""))
+                    .map(str::to_owned)
+            });
+
+        println!(
+            "WINDOWS_CONPTY_REPRO within_bounds={within_bounds}/15 joined={joined} cancelled={cancelled} abandoned={abandoned} max_elapsed_ms={max_elapsed_ms} first_cancel_elapsed_ms={first_cancel_elapsed_ms:?}"
+        );
+        if let Some(sample) = &cancel_log_sample {
+            println!("CANCEL_LOG_SAMPLE={sample}");
+        }
+        assert_eq!(within_bounds, 15, "15 次 ConPTY 并发复现必须全部在 T1+T2 内收尾");
+        assert_eq!(abandoned, 0, "Windows CancelSynchronousIo 应能取消阻塞读线程而不必放弃");
+    }
 }
 
 // 回调只写独立监控目录，不覆盖用户的 statusLine、Hooks、MCP 或原生会话文件。
@@ -1286,6 +1556,7 @@ fn validate_snapshot(value: &Value) -> anyhow::Result<()> {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        let teardown_start = Instant::now();
         let _ = self.send(b"\x1b\x03\x03");
         #[cfg(unix)]
         if let Some(pid) = self.child.process_id() {
@@ -1301,12 +1572,113 @@ impl Drop for Terminal {
         // reader 保持排空，直到关闭 ConPTY/PTY；反过来等待 reader 会造成 ClosePseudoConsole 死锁。
         drop(self.master.take());
         if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+            let outcome = join_pty_reader_bounded(reader);
+            log_quota_tui_teardown(&self.config.instance_id(), outcome, teardown_start.elapsed());
         }
         if !self.config.is_local() {
             cleanup_wsl_dir_path(&self.config, &self.wsl_directory());
         }
     }
+}
+
+fn log_quota_tui_teardown(instance_id: &str, outcome: ReaderShutdownOutcome, elapsed: Duration) {
+    if outcome != ReaderShutdownOutcome::Joined {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "antigravity.quota_tui",
+            json!({
+                "instanceId": instance_id,
+                "phase": "teardown",
+                "readerHandling": outcome.as_log_str(),
+                "elapsedMs": elapsed.as_millis() as u64,
+            }),
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReaderShutdownOutcome {
+    Joined,
+    ReaderCancelled,
+    ReaderAbandoned,
+}
+
+impl ReaderShutdownOutcome {
+    pub(super) fn as_log_str(self) -> &'static str {
+        match self {
+            Self::Joined => "joined",
+            Self::ReaderCancelled => "readerCancelled",
+            Self::ReaderAbandoned => "readerAbandoned",
+        }
+    }
+}
+
+/// 有上限地回收 PTY 输出读线程（`rewind_tui` 与 `quota_tui` 共用）：
+/// - 先在 T1 内等待正常 EOF 退出；
+/// - T1 超时后，Windows 在 T2 内循环对读线程句柄调用 `CancelSynchronousIo` 取消阻塞的同步 `ReadFile`；
+/// - T1+T2 后仍未结束（或非 Windows 平台 T1 超时）则放弃等待继续后续清理，确保不永久阻塞持锁线程。
+pub(super) fn join_pty_reader_bounded(
+    reader: std::thread::JoinHandle<()>,
+) -> ReaderShutdownOutcome {
+    join_pty_reader_with_timeouts(
+        reader,
+        PTY_READER_JOIN_TIMEOUT,
+        PTY_READER_CANCEL_TIMEOUT,
+        PTY_READER_POLL_INTERVAL,
+    )
+}
+
+fn join_pty_reader_with_timeouts(
+    reader: std::thread::JoinHandle<()>,
+    join_timeout: Duration,
+    cancel_timeout: Duration,
+    poll_interval: Duration,
+) -> ReaderShutdownOutcome {
+    let join_deadline = Instant::now() + join_timeout;
+    loop {
+        if reader.is_finished() {
+            let _ = reader.join();
+            return ReaderShutdownOutcome::Joined;
+        }
+        let Some(remaining) = join_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        std::thread::sleep(remaining.min(poll_interval));
+    }
+    if reader.is_finished() {
+        let _ = reader.join();
+        return ReaderShutdownOutcome::Joined;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::IO::CancelSynchronousIo;
+
+        let cancel_deadline = Instant::now() + cancel_timeout;
+        loop {
+            let handle = HANDLE(reader.as_raw_handle());
+            // 读线程若恰不在同步 I/O 中单次取消不生效，必须循环调用 CancelSynchronousIo 直至退出或耗尽 T2。
+            unsafe {
+                let _ = CancelSynchronousIo(handle);
+            }
+            if reader.is_finished() {
+                let _ = reader.join();
+                return ReaderShutdownOutcome::ReaderCancelled;
+            }
+            let Some(remaining) = cancel_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            std::thread::sleep(remaining.min(poll_interval));
+        }
+        if reader.is_finished() {
+            let _ = reader.join();
+            return ReaderShutdownOutcome::ReaderCancelled;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cancel_timeout;
+    drop(reader);
+    ReaderShutdownOutcome::ReaderAbandoned
 }
 
 #[cfg(windows)]
