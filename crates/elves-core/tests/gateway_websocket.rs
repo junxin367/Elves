@@ -47,6 +47,230 @@ async fn spawn_test_gateway(
     (dir, proxy_base, gateway, runtime)
 }
 
+async fn spawn_failing_ws_gateway(
+    terminal_error: Option<Value>,
+) -> (
+    tempfile::TempDir,
+    String,
+    LocalProxyRuntime,
+    tokio::task::JoinHandle<()>,
+    Arc<AtomicUsize>,
+) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let upstream_requests = Arc::clone(&requests);
+    let router = Router::new().route(
+        "/v1/responses",
+        get(move |upgrade: WebSocketUpgrade| {
+            let terminal_error = terminal_error.clone();
+            let requests = Arc::clone(&upstream_requests);
+            async move {
+                upgrade.on_upgrade(move |mut socket| async move {
+                    if !matches!(socket.recv().await, Some(Ok(AxumWsMsg::Text(_)))) {
+                        return;
+                    }
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    socket
+                        .send(AxumWsMsg::Text(
+                            json!({
+                                "type": "response.created",
+                                "response": {
+                                    "id": "resp_interrupted",
+                                    "object": "response",
+                                    "created_at": 1,
+                                    "status": "in_progress",
+                                    "model": "gpt-5.4",
+                                    "output": []
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    if let Some(error) = terminal_error {
+                        socket
+                            .send(AxumWsMsg::Text(error.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    // 已发出 response.created 后直接断开，覆盖不能在首字节前自动重试的路径。
+                })
+            }
+        }),
+    );
+    let (origin, upstream) = spawn_mock_upstream(router).await;
+    let settings = BackendSettings {
+        relay_profiles: vec![RelayProfile {
+            id: "broken-ws".into(),
+            name: "断流测试".into(),
+            base_url: format!("{origin}/v1"),
+            api_key: "test-only".into(),
+            enabled: true,
+            detected_protocols: vec![DetectedProtocolEndpoint {
+                protocol: RelayProtocol::Responses,
+                base_url: format!("{origin}/v1"),
+                supported: true,
+                status_code: Some(200),
+                latency_ms: None,
+                message: String::new(),
+            }],
+            ..RelayProfile::default()
+        }],
+        active_relay_id: "broken-ws".into(),
+        ..BackendSettings::default()
+    };
+    let (directory, base, _, runtime) = spawn_test_gateway(settings).await;
+    (directory, base, runtime, upstream, requests)
+}
+
+#[tokio::test]
+async fn downstream_ws_reports_stream_errors_and_closes_failed_connections() {
+    let rate_limit = json!({
+        "type": "error",
+        "status": 429,
+        "error": {"type": "rate_limit_error", "code": "rate_limit_exceeded", "message": "try later"},
+        "headers": {"retry-after": "17"}
+    });
+    for terminal_error in [
+        None,
+        Some(json!({
+            "type": "error",
+            "error": {"type": "server_error", "code": "upstream_stream_error", "message": "reset"}
+        })),
+        Some(rate_limit),
+    ] {
+        let (_directory, base, runtime, upstream, requests) =
+            spawn_failing_ws_gateway(terminal_error.clone()).await;
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(base.replace("http://", "ws://") + "/v1/responses")
+                .await
+                .unwrap();
+        client
+            .send(ClientWsMsg::Text(
+                json!({"type":"response.create", "model":"gpt-5.4", "input":"ping"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        // 不能像普通收帧辅助函数那样遇到 error 就退出，必须确认连接真正结束。
+        let (errors, completed, close_code) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut errors = Vec::new();
+            let mut completed = false;
+            let mut close_code = None;
+            while let Some(frame) = client.next().await {
+                match frame.unwrap() {
+                    ClientWsMsg::Text(text) => {
+                        let event: Value = serde_json::from_str(&text).unwrap();
+                        completed |= event["type"] == "response.completed";
+                        if event["type"] == "error" {
+                            errors.push(event);
+                        }
+                    }
+                    ClientWsMsg::Close(frame) => {
+                        close_code = frame.map(|frame| u16::from(frame.code));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            (errors, completed, close_code)
+        })
+        .await
+        .expect("断流错误后下游仍在等待，未关闭 WebSocket");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(!completed, "失败响应不能伪装完成或缓存半截输出");
+        assert_eq!(close_code, Some(1011));
+        assert_eq!(errors.len(), 1);
+        if let Some(original) = terminal_error {
+            assert_eq!(errors[0], original, "保留上游错误及 429/Retry-After");
+        } else {
+            assert_eq!(errors[0]["status"], 502);
+            assert_eq!(errors[0]["error"]["code"], "upstream_stream_error");
+        }
+        let _ = client.close(None).await;
+        runtime.shutdown().await;
+        upstream.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "设置 ELVES_TEST_CODEX_CLI 为待验证的原生 CLI 路径后显式运行"]
+async fn native_codex_exits_after_proxy_websocket_stream_failure() {
+    use tokio::io::AsyncReadExt;
+
+    let cli = std::env::var_os("ELVES_TEST_CODEX_CLI").expect("缺少 ELVES_TEST_CODEX_CLI");
+    let (directory, base, runtime, upstream, requests) = spawn_failing_ws_gateway(None).await;
+    let cli_home = directory.path().join("codex-home");
+    std::fs::create_dir(&cli_home).unwrap();
+    let provider = format!(
+        r#"model_providers.ws_fixture={{name="WS fixture",base_url="{base}/v1",wire_api="responses",supports_websockets=true,requires_openai_auth=false,stream_max_retries=0,request_max_retries=0,stream_idle_timeout_ms=60000}}"#
+    );
+    // 只用独立 Home 和本机假上游；不读取用户凭据、配置、项目 Hooks/MCP，也不执行模型工具。
+    let mut command = elves_core::process::hidden_tokio_command(cli);
+    command
+        .current_dir(directory.path())
+        .env("CODEX_HOME", &cli_home)
+        .args([
+            "exec",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "read-only",
+            "--json",
+            "-m",
+            "gpt-5.4",
+            "-c",
+            r#"model_provider="ws_fixture""#,
+            "-c",
+            &provider,
+            "ping",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // 原生流超时为 60 秒，20 秒内必须因实际错误退出，不能靠缩短超时掩盖等待。
+    let mut child = command.spawn().expect("原生 Codex 启动失败");
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let execution = tokio::time::timeout(Duration::from_secs(20), async {
+        let (status, _, _) = tokio::try_join!(
+            child.wait(),
+            stdout_pipe.read_to_end(&mut stdout_bytes),
+            stderr_pipe.read_to_end(&mut stderr_bytes),
+        )?;
+        Ok::<_, std::io::Error>(status)
+    })
+    .await;
+    if execution.is_err() {
+        // 超时也等待本测试拥有的进程退出，避免 Windows 上工作目录占用导致临时 Home 无法清理。
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let status = execution
+        .unwrap_or_else(|_| panic!("原生 Codex 收到代理断流后仍在等待\n{stdout}\n{stderr}"))
+        .expect("读取原生 Codex 结果失败");
+    assert!(requests.load(Ordering::SeqCst) > 0, "{stdout}\n{stderr}");
+    assert!(!status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("\"type\":\"turn.failed\""),
+        "{stdout}\n{stderr}"
+    );
+    // CLI 会把 error.code 转成面向用户的 HTTP 状态与原因，验证实际保留的诊断而非内部 JSON 字段。
+    assert!(
+        stdout.contains("502 Bad Gateway") && stdout.contains("upstream websocket read error"),
+        "{stdout}\n{stderr}"
+    );
+    runtime.shutdown().await;
+    upstream.abort();
+}
+
 #[tokio::test]
 async fn downstream_ws_handles_warmup_delta_completion_missing_id_and_interrupt_across_chat_upstream() {
     let seen_chat_requests = Arc::new(Mutex::new(Vec::<Value>::new()));

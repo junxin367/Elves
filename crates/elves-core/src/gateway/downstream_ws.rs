@@ -526,7 +526,6 @@ pub async fn handle_downstream_websocket(
                                     }
                                 }
                                 Some(Err(err)) => {
-                                    turn_ended = true;
                                     let _ = send_ws_error(
                                         &mut socket,
                                         502,
@@ -534,6 +533,8 @@ pub async fn handle_downstream_websocket(
                                         &err.to_string(),
                                         None,
                                     ).await;
+                                    close_failed_stream(&mut socket).await;
+                                    disconnected = true;
                                     break;
                                 }
                                 None => {
@@ -739,11 +740,17 @@ async fn forward_sse_frame_to_ws(
             | "response.incomplete"
             | "response.failed"
             | "response.cancelled"
-            | "error"
     );
 
     let out_text = serde_json::to_string(&val).unwrap_or_else(|_| trimmed.to_string());
     if socket.send(Message::Text(out_text.into())).await.is_err() {
+        return ForwardResult::Disconnected;
+    }
+    if ev_type == "error" {
+        // 用户要求上游断流不能让会话持续执行中：保留错误原文（含 429/Retry-After）后关闭连接，
+        // 即使原生客户端不识别该 error 帧，也会收到断链；失败输出不能进入 held_turns。
+        // 流式与 Buffered SSE 共用此分支，不能只把 error 当成终态后继续等待下一轮请求。
+        close_failed_stream(socket).await;
         return ForwardResult::Disconnected;
     }
     if is_terminal {
@@ -751,6 +758,15 @@ async fn forward_sse_frame_to_ws(
     } else {
         ForwardResult::Continue
     }
+}
+
+async fn close_failed_stream(socket: &mut WebSocket) {
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code: 1011,
+            reason: "upstream response stream failed".into(),
+        })))
+        .await;
 }
 
 fn parse_interrupt_request_id(txt: &str) -> Option<Option<String>> {

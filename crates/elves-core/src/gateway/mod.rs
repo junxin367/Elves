@@ -3247,6 +3247,9 @@ fn format_inbound_sse_error(inbound_protocol: RelayProtocol, message: &str) -> V
             Some("error"),
             &json!({
                 "type": "error",
+                // 用户要求断流后 Codex 必须结束等待；原生 WS 客户端需要顶层非 2xx 状态码，
+                // 只有 error.code 会被忽略。这里仅补本地传输错误，不改写上游 429 或 Retry-After。
+                "status": 502,
                 "error": {
                     "type": "server_error",
                     "code": "upstream_stream_error",
