@@ -830,20 +830,46 @@ impl HarnessController {
     }
 
     fn attach_queue_images(&self, value: &mut Value) {
-        // 取回回执和重启恢复摘要也要登记图片；本机原图不能仅在可见队列中可读。
-        for pointer in ["/message", "/params/message", "/result/message"] {
-            if let Some(message) = value.pointer_mut(pointer) { self.attach_queue_message_images(message); }
+        // 取回回执、单条入队摘要和重启恢复摘要也要登记图片；本机原图不能仅在可见队列中可读。
+        // 同步覆盖 Claude（/params/thread/queued*）与 Antigravity（/queuedMessage）的嵌套事件和回执路径。
+        for pointer in [
+            "/message",
+            "/params/message",
+            "/result/message",
+            "/queuedMessage",
+            "/params/queuedMessage",
+            "/result/queuedMessage",
+        ] {
+            if let Some(message) = value.pointer_mut(pointer) {
+                self.attach_queue_message_images(message);
+            }
         }
-        for pointer in ["/queuedEdits", "/thread/queuedEdits", "/params/queuedEdits", "/result/queuedEdits"] {
-            for edit in value.pointer_mut(pointer).and_then(Value::as_array_mut).into_iter().flatten() {
-                if let Some(message) = edit.get_mut("message") { self.attach_queue_message_images(message); }
+        for pointer in [
+            "/queuedEdits",
+            "/thread/queuedEdits",
+            "/params/queuedEdits",
+            "/params/thread/queuedEdits",
+            "/result/queuedEdits",
+            "/result/thread/queuedEdits",
+        ] {
+            for edit in value
+                .pointer_mut(pointer)
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(message) = edit.get_mut("message") {
+                    self.attach_queue_message_images(message);
+                }
             }
         }
         for pointer in [
             "/queuedMessages",
             "/thread/queuedMessages",
             "/params/queuedMessages",
+            "/params/thread/queuedMessages",
             "/result/queuedMessages",
+            "/result/thread/queuedMessages",
         ] {
             for message in value
                 .pointer_mut(pointer)
@@ -872,10 +898,25 @@ impl HarnessController {
 
     fn attach_event_images(&self, event: &mut Value) {
         self.attach_queue_images(event);
-        for item in event.pointer_mut("/params/turn/items")
-            .and_then(Value::as_array_mut).into_iter().flatten()
+        for item in event
+            .pointer_mut("/params/turn/items")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
         {
             self.attach_item_images(item);
+        }
+        if event.pointer("/params/preview") != Some(&Value::Bool(true)) {
+            for turn in event
+                .pointer_mut("/params/turns")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                for item in turn["items"].as_array_mut().into_iter().flatten() {
+                    self.attach_item_images(item);
+                }
+            }
         }
         if !matches!(
             event["method"].as_str(),
@@ -1339,9 +1380,7 @@ impl HarnessController {
                                 );
                             }
                             for event in response["events"].as_array().into_iter().flatten() {
-                                let mut event = event.clone();
-                                controller.attach_event_images(&mut event);
-                                controller.publish_backend_event("harness", event);
+                                controller.publish_backend_event("harness", event.clone());
                             }
                         }
                     }
@@ -3167,6 +3206,9 @@ impl HarnessController {
                 _ => {}
             }
         }
+        // 用户要求（2026-12-04）：Codex、Claude、Antigravity 三端实时事件统一在唯一出口登记队列与正文图片/文件附件，
+        // 避免统一暂存原图（localPath）在 Claude/Antigravity 的 thread/queue/changed 或 claude/history/updated 中漏掉 remoteImages。
+        self.attach_event_images(&mut event);
         event["_runtimeSource"] = json!(source);
         self.publish_event(event);
     }
@@ -22172,5 +22214,140 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 
         handle.shutdown();
         server.abort();
+    }
+
+    #[test]
+    fn publish_backend_event_attaches_queue_and_history_images_for_claude_and_antigravity() {
+        let directory = tempfile::tempdir().unwrap();
+        let img_path = directory.path().join("queued-shot.png");
+        std::fs::write(
+            &img_path,
+            [
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49,
+                0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
+                0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44,
+                0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00,
+                0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+                0x44, 0xAE, 0x42, 0x60, 0x82,
+            ],
+        )
+        .unwrap();
+        let img_str = img_path.to_string_lossy().into_owned();
+        let controller = HarnessController::with_test_backend(
+            Arc::new(OfflineTestBackend),
+            directory.path().to_owned(),
+        )
+        .unwrap();
+        let mut rx = controller.events.subscribe();
+
+        // 1) Claude 与 Antigravity 的 thread/queue/changed 必须自动登记 queuedMessages 与 queuedEdits 图片。
+        for (source, thread_id) in [
+            ("claude", "claude-00000000-0000-4000-8000-000000000001"),
+            ("antigravity", "antigravity-queue-img-1"),
+        ] {
+            controller.publish_backend_event(
+                source,
+                json!({
+                    "method": "thread/queue/changed",
+                    "params": {
+                        "threadId": thread_id,
+                        "queueEpoch": "ep-1",
+                        "queueRevision": 1,
+                        "queuedMessages": [{
+                            "id": "m-1",
+                            "text": "带图排队消息",
+                            "context": {
+                                "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }],
+                                "fileAttachments": [{ "kind": "file", "name": "notes.md", "source": "a".repeat(64) }]
+                            }
+                        }],
+                        "queuedEdits": [{
+                            "editId": "e-1",
+                            "state": "editing",
+                            "message": {
+                                "id": "m-2",
+                                "context": {
+                                    "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }]
+                                }
+                            }
+                        }]
+                    }
+                }),
+            );
+            let emitted = rx.try_recv().unwrap();
+            let q_img = &emitted["params"]["queuedMessages"][0]["remoteImages"][0];
+            assert_eq!(q_img["source"], img_str, "{source} queuedMessages 缺少 remoteImages");
+            let url = q_img["url"].as_str().unwrap();
+            let id = url.strip_prefix("/api/images/").unwrap();
+            assert!(controller.registered_image(id).is_some(), "{source} 图片须已登记到 ImageRegistry");
+            assert_eq!(
+                emitted["params"]["queuedEdits"][0]["message"]["remoteImages"][0]["source"],
+                img_str,
+                "{source} queuedEdits.message 缺少 remoteImages"
+            );
+        }
+
+        // 2) claude/history/updated 嵌套在 /params/thread/queued* 与 /params/turns[*]/items[*] 的图片也要登记。
+        controller.publish_backend_event(
+            "claude",
+            json!({
+                "method": "claude/history/updated",
+                "params": {
+                    "threadId": "claude-00000000-0000-4000-8000-000000000002",
+                    "thread": {
+                        "id": "claude-00000000-0000-4000-8000-000000000002",
+                        "queuedMessages": [{
+                            "id": "m-h1",
+                            "context": { "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }] }
+                        }],
+                        "queuedEdits": [{
+                            "editId": "e-h1",
+                            "message": {
+                                "id": "m-h2",
+                                "context": { "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }] }
+                            }
+                        }]
+                    },
+                    "turns": [{
+                        "id": "turn-1",
+                        "items": [{
+                            "id": "u-1",
+                            "type": "userMessage",
+                            "content": [{ "type": "localImage", "path": img_str }]
+                        }]
+                    }]
+                }
+            }),
+        );
+        let history_event = rx.try_recv().unwrap();
+        assert_eq!(
+            history_event["params"]["thread"]["queuedMessages"][0]["remoteImages"][0]["source"],
+            img_str
+        );
+        assert_eq!(
+            history_event["params"]["thread"]["queuedEdits"][0]["message"]["remoteImages"][0]["source"],
+            img_str
+        );
+        assert_eq!(
+            history_event["params"]["turns"][0]["items"][0]["remoteImages"][0]["source"],
+            img_str
+        );
+
+        // 3) Antigravity 入队回执顶层 /queuedMessage 也要登记 remoteImages。
+        let mut agy_response = json!({
+            "ok": true,
+            "queued": true,
+            "queuedMessage": {
+                "id": "m-agy-1",
+                "context": { "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }] }
+            },
+            "queuedMessages": [{
+                "id": "m-agy-1",
+                "context": { "imageAttachments": [{ "src": img_str, "name": "queued-shot.png" }] }
+            }]
+        });
+        controller.attach_response_images(&mut agy_response);
+        assert_eq!(agy_response["queuedMessage"]["remoteImages"][0]["source"], img_str);
+        assert_eq!(agy_response["queuedMessages"][0]["remoteImages"][0]["source"], img_str);
     }
 }

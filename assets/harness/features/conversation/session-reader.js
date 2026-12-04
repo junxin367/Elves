@@ -24,7 +24,8 @@ import {
 } from "./live-store.js";
 import {
   applySideIdleReleasedToThread, canSessionAcceptEvents, canSessionReadHistory,
-  evaluateQueueSnapshot, isMissingThreadErrorForSession, isSessionEnded, isSessionHardEnded,
+  evaluateQueueSnapshot, hasRicherQueueAttachments, hasRicherQueueEditAttachments,
+  isMissingThreadErrorForSession, isSessionEnded, isSessionHardEnded,
   isVersionedQueueSnapshot, mergeThreadMetaEvent, publishSessionStoreUpdate,
   reconcileThreadReadSnapshot, reduceSessionLifecycle, resolveAvailabilityFromThread,
   stripLiveThreadFields, subscribeSessionStore
@@ -657,18 +658,31 @@ export function createSessionDataController({
       readVersion,
       currentQueueVersion: state.queueVersion
     });
-    if (evaluation.decision === "ignore") {
+    const sameVersionEnrich = evaluation.decision === "ignore"
+      && isVersionedQueueSnapshot(state.queueSnapshotVersion)
+      && isVersionedQueueSnapshot(snapshot)
+      && state.queueSnapshotVersion.queueEpoch === snapshot.queueEpoch
+      && snapshot.queueRevision === state.queueSnapshotVersion.queueRevision
+      && (hasRicherQueueAttachments(previousMessages, messages)
+        || hasRicherQueueEditAttachments(
+          state.thread?.id === targetId && Array.isArray(state.thread.queuedEdits)
+            ? state.thread.queuedEdits : state.notifiedQueueEdits,
+          edits
+        ));
+    if (evaluation.decision === "ignore" && !sameVersionEnrich) {
       return { decision: "ignore", applied: false, needsReload: false, removedMessage: false, sentDisplayChanged: false };
     }
     if (evaluation.decision === "needsReload") {
       return { decision: "needsReload", applied: false, needsReload: true, removedMessage: false, sentDisplayChanged: false };
     }
     if (evaluation.retireEpoch) retired.add(evaluation.retireEpoch);
-    state.queueSnapshotVersion = evaluation.nextVersion;
+    if (!sameVersionEnrich) {
+      state.queueSnapshotVersion = evaluation.nextVersion;
+      state.queueVersion += 1;
+      state.notifiedQueueRevision = evaluation.nextVersion ? evaluation.nextVersion.queueRevision : null;
+    }
     state.notifiedQueue = messages;
-    state.queueVersion += 1;
     if (Array.isArray(edits)) state.notifiedQueueEdits = edits;
-    state.notifiedQueueRevision = evaluation.nextVersion ? evaluation.nextVersion.queueRevision : null;
     if (state.thread?.id === targetId) {
       const queuePatch = {
         queuedMessages: messages,
@@ -757,13 +771,25 @@ export function createSessionDataController({
       readVersion,
       currentQueueVersion: state.queueVersion
     });
-    if (evaluation.decision === "apply") {
+    const previousEdits = state.thread?.id === targetId && Array.isArray(state.thread.queuedEdits)
+      ? state.thread.queuedEdits
+      : (Array.isArray(state.notifiedQueueEdits) ? state.notifiedQueueEdits : []);
+    const sameVersionEnrich = evaluation.decision === "ignore"
+      && isVersionedQueueSnapshot(state.queueSnapshotVersion)
+      && isVersionedQueueSnapshot(latest)
+      && state.queueSnapshotVersion.queueEpoch === latest.queueEpoch
+      && latest.queueRevision === state.queueSnapshotVersion.queueRevision
+      && (hasRicherQueueAttachments(previousMessages, latest.queuedMessages)
+        || hasRicherQueueEditAttachments(previousEdits, latest.queuedEdits));
+    if (evaluation.decision === "apply" || sameVersionEnrich) {
       if (evaluation.retireEpoch) retired.add(evaluation.retireEpoch);
-      state.queueSnapshotVersion = evaluation.nextVersion;
+      if (!sameVersionEnrich) {
+        state.queueSnapshotVersion = evaluation.nextVersion;
+        state.notifiedQueueRevision = evaluation.nextVersion ? evaluation.nextVersion.queueRevision : null;
+        state.queueVersion += 1;
+      }
       state.notifiedQueue = latest.queuedMessages;
       if (Array.isArray(latest.queuedEdits)) state.notifiedQueueEdits = latest.queuedEdits;
-      state.notifiedQueueRevision = evaluation.nextVersion ? evaluation.nextVersion.queueRevision : null;
-      state.queueVersion += 1;
       rememberThreadDisplay({ id: targetId, queuedMessages: latest.queuedMessages, queueSnapshotVersion: state.queueSnapshotVersion });
       const sentDisplayChanged = reconcileSentMessageDisplays(targetId, latest.queuedMessages);
       onQueueSnapshotApplied?.({

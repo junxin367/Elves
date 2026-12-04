@@ -49,7 +49,8 @@ export function restoreUnfinishedQueuedMessageEdit() {
   if (local && (local.deviceId !== session?.device.id || local.editId !== summary.editId)) return false;
   if (editingQueuedMessage && local !== editingQueuedMessage) return false;
   if (editingQueuedMessage?.state === "editing") {
-    if (!local.completeInput && summary.message) void hydrateQueuedMessageEdit(local, summary.message);
+    if (summary.message && queuedEditNeedsAttachmentHydration(local, summary.message))
+      void hydrateQueuedMessageEdit(local, summary.message);
     // 多窗口同设备并发取回时，若服务端出现不在本地编辑栈中的新增 editing 项，不打断当前输入框，安全挂入链底以防隐身丢失。
     const chain = typeof queuedEditChain === "function" ? queuedEditChain(local) : [local];
     const known = new Set(chain.map(item => item.editId));
@@ -91,7 +92,8 @@ export function restoreUnfinishedQueuedMessageEdit() {
   if (local?.state === "starting" && editingQueuedMessage === local) {
     // 本地停在取回中、服务端已确认同一编辑时只补齐状态；存在任何待确认回执时仍不能走到这里。
     local.state = "editing"; persistQueuedEdits(); restoreQueuedMessageEdit();
-    if (!local.completeInput && summary.message) void hydrateQueuedMessageEdit(local, summary.message);
+    if (summary.message && queuedEditNeedsAttachmentHydration(local, summary.message))
+      void hydrateQueuedMessageEdit(local, summary.message);
     refocusRestoredPrompt();
     return true;
   }
@@ -106,7 +108,8 @@ export function restoreUnfinishedQueuedMessageEdit() {
   if (!inputDraftEmpty(currentDraft) && !isBackupDraft) return false;
   if (local) {
     restoreQueuedMessageEdit();
-    if (!local.completeInput && summary.message) void hydrateQueuedMessageEdit(local, summary.message);
+    if (summary.message && queuedEditNeedsAttachmentHydration(local, summary.message))
+      void hydrateQueuedMessageEdit(local, summary.message);
     refocusRestoredPrompt();
     return true;
   }
@@ -146,8 +149,32 @@ export function restoreUnfinishedQueuedMessageEdit() {
   refocusRestoredPrompt();
   return true;
 }
+function messageHasRecoverableImages(message) {
+  if (Array.isArray(message?.remoteImages) && message.remoteImages.length > 0) return true;
+  return Array.isArray(message?.context?.imageAttachments)
+    && message.context.imageAttachments.some(image => typeof image?.src === "string" && image.src.startsWith("data:image/"));
+}
+function queuedEditNeedsAttachmentHydration(edit, message) {
+  if (!edit || !message) return false;
+  const completeSupported = message.context?.completeInput === true && queueCapability("queuedDraftEditing", edit.threadId);
+  if (completeSupported && !edit.completeInput) return true;
+  const expectedImages = Array.isArray(message.context?.imageAttachments) ? message.context.imageAttachments.length
+    : Array.isArray(message.remoteImages) ? message.remoteImages.length : 0;
+  const expectedFiles = Array.isArray(message.context?.fileAttachments) ? message.context.fileAttachments.length : 0;
+  const actualImages = (edit.originalImageSources || []).length;
+  const actualFiles = (edit.attachments || []).filter(entry => ["remote-file", "remote-folder"].includes(entry?.kind)).length;
+  const missingImages = expectedImages > 0 && actualImages < expectedImages;
+  const missingFiles = expectedFiles > 0 && actualFiles < expectedFiles;
+  if (missingImages && messageHasRecoverableImages(message)
+      && (completeSupported || queueCapability("queuedImageRemoval", edit.threadId) || queueCapability("queuedImageEditing", edit.threadId))) {
+    return true;
+  }
+  return completeSupported && missingFiles
+    && (message.context.fileAttachments || []).some(file => file?.source || file?.staged);
+}
 async function hydrateQueuedMessageEdit(edit, message) {
-  if (message?.context?.completeInput !== true || !queueCapability("queuedDraftEditing", edit.threadId)) return;
+  const completeMode = message?.context?.completeInput === true && queueCapability("queuedDraftEditing", edit.threadId);
+  if (!completeMode && !queuedEditNeedsAttachmentHydration(edit, message)) return;
   if (hydratedQueuedEdits.has(edit)) return;
   hydratedQueuedEdits.add(edit);
   edit.hydrating = true; updateComposer();
@@ -158,12 +185,15 @@ async function hydrateQueuedMessageEdit(edit, message) {
       : queuedEdits.get(edit.threadId) === edit;
     if (!matchesCurrent || edit.deviceId !== session?.device.id) return;
     const sources = attachments.filter(entry => entry.kind === "remote").map(entry => entry.source);
-    if (sources.length !== (message.context.imageAttachments || []).length
-        || attachments.filter(entry => ["remote-file", "remote-folder"].includes(entry.kind)).length
-          !== (message.context.fileAttachments || []).length) throw new Error("原排队附件未完整恢复，请重新核对后编辑");
+    const expectedImages = Array.isArray(message.context?.imageAttachments) ? message.context.imageAttachments.length
+      : Array.isArray(message.remoteImages) ? message.remoteImages.length : 0;
+    const expectedFiles = Array.isArray(message.context?.fileAttachments) ? message.context.fileAttachments.length : 0;
+    const actualFiles = attachments.filter(entry => ["remote-file", "remote-folder"].includes(entry.kind)).length;
+    if (sources.length !== expectedImages || (completeMode && actualFiles !== expectedFiles))
+      throw new Error("原排队附件未完整恢复，请重新核对后编辑");
     // 本地已有修改时只补附件能力，不能以服务端原文覆盖用户刚写的内容。
     const originalDraft = queuedMessageInputDraft(message);
-    if (!(edit.skills || []).length) Object.assign(edit, edit.text === edit.originalText
+    if (completeMode && !(edit.skills || []).length) Object.assign(edit, edit.text === edit.originalText
       ? originalDraft
       : queuedMessageInputDraft({ ...message, text: edit.text, context: { ...message.context, composerDraft: null } }));
     // 旧版已允许图片增删时，本地附件列表已经表达用户修改，不能被服务器原附件重新补满。
@@ -176,7 +206,12 @@ async function hydrateQueuedMessageEdit(edit, message) {
     })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0));
     edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(attachments) : [];
     edit.originalImageSources = sources;
-    edit.imageRemoval = edit.imageEditing = edit.completeInput = true;
+    const canRemove = (queueCapability("queuedImageRemoval", edit.threadId) || queueCapability("queuedImageEditing", edit.threadId))
+      && (typeof validQueuedImageSources !== "function" || validQueuedImageSources(sources));
+    const canEdit = canRemove && queueCapability("queuedImageEditing", edit.threadId);
+    edit.imageRemoval = completeMode ? true : canRemove;
+    edit.imageEditing = completeMode ? true : canEdit;
+    if (completeMode) edit.completeInput = true;
     edit.hydrating = false;
     persistQueuedEdits();
     if (editingQueuedMessage === edit && readMainSessionState().selectedId === edit.threadId) restoreQueuedMessageEdit();
@@ -345,9 +380,11 @@ export function finishQueuedMessageEdit(edit) {
       setEditingQueuedMessage(previous);
       if (readMainSessionState().selectedId === edit.threadId && getMainPaneRef("prompt")) {
         if (typeof restoreQueuedMessageEdit === "function") restoreQueuedMessageEdit({ preserveModelVersion: true });
-        if (!previous.completeInput && readMainSessionState().thread?.id === edit.threadId && typeof hydrateQueuedMessageEdit === "function") {
+        if (readMainSessionState().thread?.id === edit.threadId && typeof hydrateQueuedMessageEdit === "function") {
           const summary = readMainSessionState().thread.queuedEdits?.find(item => item.editId === previous.editId && item.message);
-          if (summary?.message) void hydrateQueuedMessageEdit(previous, summary.message);
+          const needsHydrate = summary?.message && (typeof queuedEditNeedsAttachmentHydration === "function"
+            ? queuedEditNeedsAttachmentHydration(previous, summary.message) : !previous.completeInput);
+          if (needsHydrate) void hydrateQueuedMessageEdit(previous, summary.message);
         }
       }
     } else {
@@ -408,6 +445,17 @@ export function completeQueuedEditAction(action, payload, result, readVersion) {
       edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(edit.attachments) : [];
     }
     persistQueuedEdits();
+    // 用户要求（2026-12-04）：取回编辑回执的权威 result.message 携带服务端完整登记的 remoteImages 与 fileAttachments；
+    // 若本地取回前快照缺失图片/文件元信息，立即以权威回执补全编辑框附件并解锁增删，避免回显缺失或退化为只读。
+    const authoritativeMessage = result?.message
+      || (Array.isArray(result?.queuedEdits)
+        ? result.queuedEdits.find(item => item?.editId === edit.editId && item?.message)?.message : null);
+    if (authoritativeMessage && typeof hydrateQueuedMessageEdit === "function"
+        && (typeof queuedEditNeedsAttachmentHydration === "function"
+          ? queuedEditNeedsAttachmentHydration(edit, authoritativeMessage)
+          : !edit.completeInput)) {
+      void hydrateQueuedMessageEdit(edit, authoritativeMessage);
+    }
   } else finishQueuedMessageEdit(edit);
   updateComposer();
 }

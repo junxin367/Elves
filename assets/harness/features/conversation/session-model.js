@@ -594,6 +594,57 @@ export function evaluateQueueSnapshot({
   return { decision: "apply", nextVersion: null, retireEpoch: null };
 }
 
+function validRemoteImageCount(message) {
+  return Array.isArray(message?.remoteImages)
+    ? message.remoteImages.filter(image => image && typeof image.source === "string" && typeof image.url === "string" && image.url).length
+    : 0;
+}
+
+function validFileAttachmentCount(message) {
+  return Array.isArray(message?.context?.fileAttachments) ? message.context.fileAttachments.length : 0;
+}
+
+function messageHasRicherAttachments(previous, next) {
+  if (!previous || !next) return false;
+  const prevImages = validRemoteImageCount(previous);
+  const nextImages = validRemoteImageCount(next);
+  if (nextImages < prevImages) return false;
+  const prevFiles = validFileAttachmentCount(previous);
+  const nextFiles = validFileAttachmentCount(next);
+  if (nextFiles < prevFiles) return false;
+  return nextImages > prevImages || nextFiles > prevFiles;
+}
+
+// 防御纵深：同 epoch、同 revision 下若先到达的事件快照缺失 remoteImages/fileAttachments，
+// 随后同版本 HTTP 回执或权威读取补齐了附件元信息，允许在不改变单调版本号的前提下原位补全展示数据。
+export function hasRicherQueueAttachments(previousMessages, nextMessages) {
+  if (!Array.isArray(previousMessages) || !Array.isArray(nextMessages)
+      || !previousMessages.length || previousMessages.length !== nextMessages.length) return false;
+  let improved = false;
+  for (let index = 0; index < previousMessages.length; index++) {
+    const prev = previousMessages[index], next = nextMessages[index];
+    if (!prev?.id || prev.id !== next?.id) return false;
+    if (validRemoteImageCount(next) < validRemoteImageCount(prev)
+        || validFileAttachmentCount(next) < validFileAttachmentCount(prev)) return false;
+    if (messageHasRicherAttachments(prev, next)) improved = true;
+  }
+  return improved;
+}
+
+export function hasRicherQueueEditAttachments(previousEdits, nextEdits) {
+  if (!Array.isArray(previousEdits) || !Array.isArray(nextEdits)
+      || !previousEdits.length || previousEdits.length !== nextEdits.length) return false;
+  let improved = false;
+  for (let index = 0; index < previousEdits.length; index++) {
+    const prev = previousEdits[index], next = nextEdits[index];
+    if (!prev?.editId || prev.editId !== next?.editId) return false;
+    if (validRemoteImageCount(next.message) < validRemoteImageCount(prev.message)
+        || validFileAttachmentCount(next.message) < validFileAttachmentCount(prev.message)) return false;
+    if (messageHasRicherAttachments(prev.message, next.message)) improved = true;
+  }
+  return improved;
+}
+
 export function reconcileThreadReadSnapshot(latest, prevThread, {
   usageChanged = false,
   notifiedTokenUsage = undefined,

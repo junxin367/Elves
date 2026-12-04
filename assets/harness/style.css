@@ -2192,10 +2192,18 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .queued-message{display:flex;align-items:center;gap:8px;min-width:0;height:var(--composer-context-row-height);min-height:var(--composer-context-row-height);padding:0 7px 0 10px}
 .queued-message+.queued-message{box-shadow:inset 0 1px var(--line)}
 .queued-message[data-reorderable=true]{cursor:grab}
-.queued-message-attachments{display:flex;align-items:center;flex:0 0 20px;width:20px;height:20px;overflow:hidden}
+/* 用户要求（2026-12-04）消息队列同时展示图片与文件/文件夹附件，不再写死 20px 单槽隐藏文件或多附件：
+ * 保持 20px 紧凑高度对齐单行队列（桌面 34px / 手机 36px），图片缩略图、+N 计数与文件名称芯片并排展示，
+ * 窄屏收缩文件芯片上限，不挤压右侧引导/更多操作按钮；图标按 DESIGN.md 第 12.1 条仅设 14px 图形尺寸。 */
+.queued-message-attachments{display:inline-flex;align-items:center;gap:4px;flex:0 1 auto;min-width:0;max-width:50%;height:20px;overflow:hidden}
+.queued-message-attachment-group{display:inline-flex;align-items:center;gap:4px;flex:0 0 auto}
 .queued-message-attachment{display:block;width:20px;height:20px;flex:0 0 20px;object-fit:cover;border:1px solid var(--line);border-radius:4px}
-.queued-message-file-attachment{display:grid;width:20px;height:20px;place-items:center;flex:0 0 20px;border:1px solid var(--line);border-radius:4px;color:var(--muted)}
-.queued-message-file-attachment>.ui-icon{width:14px;height:14px}
+.queued-message-attachment-count{display:inline-flex;align-items:center;justify-content:center;height:20px;flex:0 0 auto;padding:0 4px;border:1px solid var(--line);border-radius:4px;background:color-mix(in srgb,var(--text) 5%,transparent);color:var(--muted);font-size:.71429rem;font-variant-numeric:tabular-nums;line-height:1}
+.queued-message-file-attachment{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:160px;height:20px;flex:0 1 auto;padding:0 6px 0 4px;border:1px solid var(--line);border-radius:4px;background:color-mix(in srgb,var(--text) 5%,transparent);color:var(--muted);font-size:.78571rem;line-height:1}
+.queued-message-file-attachment>.ui-icon{width:14px;height:14px;flex:0 0 14px}
+.queued-message-file-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)}
+.queued-message-file-count{flex:0 0 auto;color:var(--muted);font-size:.71429rem;font-variant-numeric:tabular-nums}
+@media(max-width:760px){.queued-message-file-attachment{max-width:110px}}
 /* 用户要求 PC 端场景下编辑框上方附件（图片、视频、文件、文件夹）统一为 80×80px；
  * 手机网页（<=760px 或无悬停粗指针）与 Android 容器（data-mobile-navigation=true）保持 40×40px 紧凑尺寸；
  * Elves Windows 客户端缩窄窗口仍保持 data-mobile-navigation=false，固定沿用 PC 端 80×80px。

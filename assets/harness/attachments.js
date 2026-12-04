@@ -1,6 +1,6 @@
 import { remoteMediaCandidates, remoteMediaUrl } from "./channels.js";
 import { sha256Hex } from "./sha256.js";
-import { copyLocalInput, desktopImagePattern, imageAttachmentPayload, isLocalInput, localInputBridge, stagedImageUrl, stagedVideoPosterUrl, stagedVideoUrl, validateLocalInputs } from "./local-inputs.js";
+import { copyLocalInput, desktopImagePattern, imageAttachmentPayload, isLocalInput, localInputBridge, stagedImageUrl, stagedVideoPosterUrl, stagedVideoUrl, validStagedSingleSlot, validateLocalInputs } from "./local-inputs.js";
 import { captureTransferInputs, hasTransferFiles, readTransferInputs, stageTransferredInputs } from "./transfer-inputs.js";
 import { readClipboardContent } from "./ui/clipboard.js";
 import { icon } from "./ui/icons.js";
@@ -742,9 +742,27 @@ function attachmentStableId(entry) {
   return id;
 }
 
+function copyQueuedStagedSlot(slot) {
+  if (typeof validStagedSingleSlot === "function" && validStagedSingleSlot(slot)) {
+    return { id: slot.id, index: slot.index, entries: slot.entries };
+  }
+  if (slot && typeof slot.id === "string"
+      && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(slot.id)
+      && Number.isInteger(slot.index) && slot.index >= 0 && slot.index < 16 && slot.entries === 1) {
+    return { id: slot.id, index: slot.index, entries: slot.entries };
+  }
+  return null;
+}
+
 function copyAttachment(entry) {
   if (isLocalInput(entry)) return copyLocalInput(entry);
-  if (isQueuedFile(entry)) return { kind: entry.kind, name: entry.name, size: entry.size, source: entry.source };
+  if (isQueuedFile(entry)) {
+    const staged = copyQueuedStagedSlot(entry.staged);
+    return {
+      kind: entry.kind, name: entry.name, size: entry.size, source: entry.source,
+      ...(staged ? { staged } : {})
+    };
+  }
   if (entry.kind === "staged-image") {
     return {
       ...imageAttachmentPayload(entry),
@@ -1117,12 +1135,20 @@ export async function attachmentsFromQueuedMessage(message) {
   const files = Array.isArray(message?.context?.fileAttachments) ? message.context.fileAttachments : [];
   const attachments = files
     .filter(file => (file?.source || file?.staged) && ["file", "folder"].includes(file.kind))
-    .map(file => file.source ? {
-      kind: `remote-${file.kind}`, name: file.name, size: file.size || 0, source: file.source
-    } : ({
-      kind: file.kind, name: file.name, size: Number.isSafeInteger(file.size) ? file.size : 0,
-      staged: { ...file.staged }
-    }));
+    .map(file => {
+      if (file.source) {
+        // 保留已核对的单槽暂存引用，使本设备入队的视频在取回编辑时仍能展示视频封面与弹窗播放，提交仍走 retainedFileSources。
+        const staged = copyQueuedStagedSlot(file.staged);
+        return {
+          kind: `remote-${file.kind}`, name: file.name, size: file.size || 0, source: file.source,
+          ...(staged ? { staged } : {})
+        };
+      }
+      return {
+        kind: file.kind, name: file.name, size: Number.isSafeInteger(file.size) ? file.size : 0,
+        staged: { ...file.staged }
+      };
+    });
   if (!Array.isArray(images)) return [...attachments, ...registeredImages];
   for (const image of images) {
     const registered = registeredImages.find(entry => entry.source === image?.src);
@@ -1153,35 +1179,98 @@ export function renderQueuedMessageAttachments(message) {
   for (const attachment of Array.isArray(inlineAttachments) ? inlineAttachments : []) {
     if (images.some(image => image.source === attachment?.src)) continue;
     const registered = registeredImages.find(image => image.source === attachment?.src);
-    if (registered) { images.push(registered); continue; }
+    if (registered) {
+      images.push({ ...registered, name: attachmentName(attachment.filename || attachment.name, registered.name) });
+      continue;
+    }
     const url = safeInlineImageSource(attachment?.src);
-    if (url) images.push({ source: attachment.src, url, name: attachmentName(attachment.name, "图片附件") });
+    if (url) images.push({ source: attachment.src, url, name: attachmentName(attachment.filename || attachment.name, "图片附件") });
   }
   for (const image of registeredImages)
     if (!images.some(entry => entry.url === image.url)) images.push(image);
-  const files = Array.isArray(message?.context?.fileAttachments) ? message.context.fileAttachments : [];
-  if (!images.length && !files.length) return null;
+  const declaredImageCount = Array.isArray(inlineAttachments) ? inlineAttachments.length : 0;
+  const imageCount = Math.max(images.length, declaredImageCount);
+  const files = Array.isArray(message?.context?.fileAttachments)
+    ? message.context.fileAttachments.filter(file => file && typeof file.name === "string" && file.name)
+    : [];
+  if (!imageCount && !files.length) return null;
+  // 用户要求（2026-12-04）：消息队列单行内须同时展示图片与文件/文件夹附件，不再因有图就隐藏文件，
+  // 且多图/多文件给出紧凑 +N 数量提示、文件芯片直接显示首项名称，保持 20px 高度对齐单行队列不挤压操作按钮。
   const root = document.createElement("div");
   root.className = "queued-message-attachments";
-  root.setAttribute("aria-label", `${images.length + files.length} 个附件`);
+  root.setAttribute("aria-label", `${imageCount + files.length} 个附件`);
   if (images.length) {
+    const group = document.createElement("span");
+    group.className = "queued-message-attachment-group";
     const image = images[0];
     const thumbnail = document.createElement("img");
     thumbnail.className = "queued-message-attachment";
     loadAttachmentThumbnail(thumbnail, image.url, image.mime);
+    const imageNames = images.map(item => item.name).filter(Boolean);
+    const imageTitle = imageCount > 1
+      ? `共 ${imageCount} 张图片${imageNames.length ? `：${imageNames.join("、")}` : ""}`
+      : image.name;
     thumbnail.alt = image.name;
-    thumbnail.title = image.name;
+    thumbnail.title = imageTitle;
     thumbnail.loading = "lazy";
     thumbnail.decoding = "async";
     thumbnail.draggable = false;
-    root.append(thumbnail);
-  } else {
+    group.append(thumbnail);
+    if (imageCount > 1) {
+      const count = document.createElement("span");
+      count.className = "queued-message-attachment-count";
+      count.textContent = `+${imageCount - 1}`;
+      count.title = imageTitle;
+      count.setAttribute("aria-label", imageTitle);
+      group.append(count);
+    }
+    root.append(group);
+  } else if (imageCount > 0) {
+    // 兼容旧服务或暂未注册缩略图地址的降级场景：仍以图片图标芯片标明存在图片附件，避免队列行看起来无图。
+    const fallbackNames = (Array.isArray(inlineAttachments) ? inlineAttachments : [])
+      .map(item => attachmentName(item?.filename || item?.name, ""))
+      .filter(Boolean);
+    const fallback = document.createElement("span");
+    fallback.className = "queued-message-file-attachment queued-message-image-fallback";
+    const label = imageCount > 1
+      ? `共 ${imageCount} 张图片${fallbackNames.length ? `：${fallbackNames.join("、")}` : ""}`
+      : `图片：${fallbackNames[0] || "图片附件"}`;
+    fallback.title = label;
+    fallback.setAttribute("aria-label", label);
+    fallback.append(icon("image"));
+    const nameEl = document.createElement("span");
+    nameEl.className = "queued-message-file-name";
+    nameEl.textContent = fallbackNames[0] || `${imageCount} 张图片`;
+    fallback.append(nameEl);
+    if (imageCount > 1) {
+      const count = document.createElement("span");
+      count.className = "queued-message-file-count";
+      count.textContent = `+${imageCount - 1}`;
+      fallback.append(count);
+    }
+    root.append(fallback);
+  }
+  if (files.length) {
     const file = files[0];
+    const isFolder = file.kind === "folder";
     const badge = document.createElement("span");
     badge.className = "queued-message-file-attachment";
-    badge.title = `${file.kind === "folder" ? "文件夹" : "文件"}：${file.name}`;
+    const fileNames = files.map(item => item.name).filter(Boolean);
+    badge.title = files.length > 1
+      ? `共 ${files.length} 个文件附件：${fileNames.join("、")}`
+      : `${isFolder ? "文件夹" : "文件"}：${file.name}`;
     badge.setAttribute("aria-label", badge.title);
-    badge.append(icon(file.kind === "folder" ? "folderClosed" : "document"));
+    badge.append(icon(isFolder ? "folderClosed" : "document"));
+    const nameEl = document.createElement("span");
+    nameEl.className = "queued-message-file-name";
+    nameEl.textContent = file.name;
+    badge.append(nameEl);
+    if (files.length > 1) {
+      const count = document.createElement("span");
+      count.className = "queued-message-file-count";
+      count.textContent = `+${files.length - 1}`;
+      badge.append(count);
+    }
     root.append(badge);
   }
   return root;
@@ -1239,7 +1328,8 @@ export function createComposerAttachmentsController({
   // 用户要求全端全实例统一暂存架构：新后端声明 unifiedStagedInputs 时，桌面与远程、Codex/Claude/Antigravity
   // 全部统一走流式暂存原图；仅连接旧版后端时回退旧 desktopCodexImageInput 能力检测。
   const canStageImages = () => isUnified() || allowDesktop();
-  const isVideo = entry => entry?.kind === "file" && !!entry.staged && allowVideoPreview()
+  const isVideo = entry => (entry?.kind === "file" || entry?.kind === "remote-file")
+    && !!entry.staged && allowVideoPreview()
     && typeof stagedVideoUrl === "function" && !!stagedVideoUrl(entry);
 
   const root = typeof document !== "undefined" ? document.createElement("div") : null;
@@ -1433,7 +1523,7 @@ export function createComposerAttachmentsController({
         : entry.kind === "remote" ? `remote:${entry.source || entry.url}`
         : isLocalInput(entry) && entry.staged
           ? `staged-${entry.kind}:${entry.staged.id}:${entry.staged.index}:${isVideo(entry) ? "video" : "file"}`
-        : isQueuedFile(entry) ? `queued-${entry.kind}:${entry.source}`
+        : isQueuedFile(entry) ? `queued-${entry.kind}:${entry.source}:${isVideo(entry) ? "video" : "file"}`
         : `entry:${attachmentStableId(entry)}`;
       if (seen.has(key)) key = `${key}#${attachmentStableId(entry)}`;
       seen.add(key);

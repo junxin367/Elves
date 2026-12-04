@@ -43347,3 +43347,215 @@ test("历史消息编辑第 3 轮审查回归：Codex 窗口外护住前序、Cl
   assert.equal(hReloadErr.context.withSentMessageDisplays().some(t => t.items.some(i => i.clientId === errCid)), true,
     "reloadThread 偶发报错后晚到回声仍须保留已确认新气泡");
 });
+
+test("消息队列同时展示图片与文件芯片及多附件计数，编辑取回通过权威回执补全缺失图片并保留视频暂存预览", async () => {
+  const { attachmentsFromQueuedMessage, renderQueuedMessageAttachments } = await import("../assets/harness/attachments.js");
+  const { hasRicherQueueAttachments, hasRicherQueueEditAttachments } = await import("../assets/harness/features/conversation/session-model.js");
+
+  // 1) 构造轻量 DOM 环境验证 renderQueuedMessageAttachments 同时展示图片缩略图、+N 计数与文件名称芯片
+  const prevDocument = globalThis.document;
+  const prevLocation = globalThis.location;
+  const makeNode = tag => {
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      children: [],
+      textContent: "",
+      title: "",
+      alt: "",
+      dataset: {},
+      setAttribute(name, value) { attrs.set(name, String(value)); },
+      getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+      append(...items) {
+        for (const item of items) {
+          if (item && typeof item === "object") this.children.push(item);
+        }
+      },
+      querySelector(sel) {
+        const cls = sel.startsWith(".") ? sel.slice(1) : null;
+        const walk = list => {
+          for (const child of list) {
+            if (cls ? child.className.split(/\s+/).includes(cls) : child.tagName.toLowerCase() === sel.toLowerCase()) return child;
+            const nested = walk(child.children || []);
+            if (nested) return nested;
+          }
+          return null;
+        };
+        return walk(this.children);
+      }
+    };
+    return node;
+  };
+  globalThis.location = { origin: "http://127.0.0.1:45223", href: "http://127.0.0.1:45223/" };
+  globalThis.document = {
+    createElement: tag => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag)
+  };
+  try {
+    const imgUrl1 = `/api/images/${"1".repeat(64)}`;
+    const imgUrl2 = `/api/images/${"2".repeat(64)}`;
+    const mixedMessage = {
+      id: "q-mixed",
+      remoteImages: [
+        { source: "C:\\Users\\u\\.elves\\desktop-input-files\\h\\u\\0\\a.png", url: imgUrl1, mime: "image/png" },
+        { source: "C:\\Users\\u\\.elves\\desktop-input-files\\h\\u\\1\\b.png", url: imgUrl2, mime: "image/png" }
+      ],
+      context: {
+        imageAttachments: [
+          { src: "C:\\Users\\u\\.elves\\desktop-input-files\\h\\u\\0\\a.png", name: "a.png" },
+          { src: "C:\\Users\\u\\.elves\\desktop-input-files\\h\\u\\1\\b.png", name: "b.png" }
+        ],
+        fileAttachments: [
+          { kind: "file", name: "demo.mp4", size: 2048, source: "a".repeat(64), staged: { id: "11111111-1111-4111-8111-111111111111", index: 0, entries: 1 } },
+          { kind: "folder", name: "docs", size: 4096, source: "b".repeat(64) }
+        ]
+      }
+    };
+    const rendered = renderQueuedMessageAttachments(mixedMessage);
+    assert.ok(rendered, "混合附件队列项必须渲染附件容器");
+    assert.equal(rendered.getAttribute("aria-label"), "4 个附件");
+    assert.ok(rendered.querySelector(".queued-message-attachment"), "必须渲染图片缩略图");
+    assert.equal(rendered.querySelector(".queued-message-attachment-count")?.textContent, "+1", "多图必须显示紧凑 +N 计数");
+    assert.equal(rendered.querySelector(".queued-message-file-name")?.textContent, "demo.mp4", "有图时不能隐藏文件附件且须展示首项名称");
+    assert.equal(rendered.querySelector(".queued-message-file-count")?.textContent, "+1", "多文件必须显示紧凑 +N 计数");
+
+    // 无 remoteImages 的旧事件降级：仍应显示图片占位芯片，不能完全空白
+    const fallbackRendered = renderQueuedMessageAttachments({
+      id: "q-fallback",
+      context: {
+        imageAttachments: [{ src: "C:\\Users\\u\\shot.png", name: "shot.png" }]
+      }
+    });
+    assert.ok(fallbackRendered?.querySelector(".queued-message-image-fallback"), "缺 remoteImages 时须降级展示图片芯片而非空白");
+
+    // 2) attachmentsFromQueuedMessage 保留单槽视频的 staged 引用，且多图与文件全部还原
+    const restored = await attachmentsFromQueuedMessage(mixedMessage);
+    assert.equal(restored.length, 4);
+    assert.equal(restored[0].kind, "remote-file");
+    assert.deepEqual(restored[0].staged, { id: "11111111-1111-4111-8111-111111111111", index: 0, entries: 1 },
+      "队列视频文件取回编辑须保留单槽 staged 元信息供视频封面预览");
+    assert.equal(restored[1].kind, "remote-folder");
+    assert.equal(restored[1].staged, undefined);
+    assert.equal(restored[2].kind, "remote");
+    assert.equal(restored[3].kind, "remote");
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.location = prevLocation;
+  }
+
+  // 3) 同 revision 附件补全判定
+  const staleMsg = {
+    id: "m1",
+    context: { imageAttachments: [{ src: "C:\\a.png", name: "a.png" }] }
+  };
+  const richMsg = {
+    id: "m1",
+    remoteImages: [{ source: "C:\\a.png", url: `/api/images/${"c".repeat(64)}`, mime: "image/png" }],
+    context: { imageAttachments: [{ src: "C:\\a.png", name: "a.png" }] }
+  };
+  assert.equal(hasRicherQueueAttachments([staleMsg], [richMsg]), true, "同版本快照补齐 remoteImages 时应允许原位增强");
+  assert.equal(hasRicherQueueAttachments([richMsg], [staleMsg]), false, "缺少 remoteImages 的快照绝不能覆盖已有完整快照");
+  assert.equal(hasRicherQueueAttachments([richMsg], [richMsg]), false, "附件无增益时保持 ignore");
+  assert.equal(hasRicherQueueEditAttachments(
+    [{ editId: "e1", message: staleMsg }],
+    [{ editId: "e1", message: richMsg }]
+  ), true, "同版本 queuedEdits 补齐 remoteImages 时应允许增强");
+
+  // 4) completeQueuedEditAction：取回前快照缺 remoteImages 时，用 beginQueuedEdit 权威 result.message 回填编辑框附件并解锁编辑
+  const queuedEditSource = await readFile(new URL("../assets/harness/features/queue/queued-edit.js", import.meta.url), "utf8");
+  const appliedCalls = [];
+  const prompt = { value: "" };
+  const edit = {
+    threadId: "claude-t1",
+    editId: "edit-auth-1",
+    deviceId: "dev-1",
+    state: "starting",
+    message: { id: "m1", clientUserMessageId: "c1", createdAt: 100 },
+    originalText: "看截图和文档",
+    text: "看截图和文档",
+    initialText: "看截图和文档",
+    skills: [],
+    initialSkills: [],
+    initialAttachmentKeys: [],
+    completeInput: true,
+    attachments: [{ kind: "remote-file", name: "doc.txt", size: 10, source: "d".repeat(64) }],
+    originalImageSources: [],
+    imageRemoval: false,
+    imageEditing: false,
+    backup: { text: "", skills: [], attachments: [], goalMode: null },
+    previousEdit: null
+  };
+  const editCtx = rawVm.createContext({
+    session: { device: { id: "dev-1" } },
+    queuedEdits: new Map([["claude-t1", edit]]),
+    editingQueuedMessage: edit,
+    hydratedQueuedEdits: new WeakSet(),
+    readMainSessionState: () => ({ selectedId: "claude-t1", thread: { id: "claude-t1", queuedEdits: [] } }),
+    readMainComposerState: () => ({ modelChoiceVersion: 1 }),
+    getMainPaneRef: key => (key === "prompt" ? prompt : null),
+    getMainPaneAttachments: () => ({
+      setAttachments: (list, opts) => { appliedCalls.push({ list, opts }); },
+      snapshot: () => appliedCalls.at(-1)?.list || []
+    }),
+    applyQueuedSendResult: () => {},
+    queuedEditById: (_tid, eid) => (eid === edit.editId ? edit : null),
+    setSelectedSkills: () => {},
+    setSelectedGoal: () => {},
+    setSelectedScheduledAt: () => {},
+    setSelectedModel: () => {},
+    setSelectedEffort: () => "",
+    renderSelectedSkills: () => {},
+    snapshotDraft: () => ({ text: prompt.value, skills: [], attachments: appliedCalls.at(-1)?.list || [] }),
+    queuedEditAttachmentKeys: list => (list || []).map(item => `${item.kind}:${item.source}`),
+    queuedMessageInputDraft: msg => ({ text: msg.text || "", skills: [] }),
+    queueCapability: () => true,
+    validQueuedImageSources: () => true,
+    persistQueuedEdits: () => {},
+    restoreQueuedMessageEdit: () => {
+      appliedCalls.push({
+        restored: true,
+        list: edit.attachments,
+        opts: { readOnly: edit.imageEditing !== true, removableRemote: edit.imageRemoval === true }
+      });
+    },
+    attachmentsFromQueuedMessage: async msg => attachmentsFromQueuedMessage(msg),
+    finishQueuedMessageEdit: () => {},
+    updateComposer: () => {},
+    notice: msg => { throw new Error(`unexpected notice: ${msg}`); }
+  });
+  const hydrationBlock = queuedEditSource.slice(
+    queuedEditSource.indexOf("function messageHasRecoverableImages("),
+    queuedEditSource.indexOf("export async function beginQueuedMessageEdit(")
+  );
+  const completeBlock = queuedEditSource.slice(
+    queuedEditSource.indexOf("export function completeQueuedEditAction("),
+    queuedEditSource.indexOf("export async function submitQueuedMessageEdit(")
+  ).replace(/^export /gm, "");
+  rawVm.runInContext(`${hydrationBlock}\n${completeBlock}`, editCtx);
+  const authResult = {
+    ok: true,
+    editId: edit.editId,
+    editState: "editing",
+    message: {
+      id: "m1",
+      text: "看截图和文档",
+      remoteImages: [{ source: "C:\\a.png", url: `/api/images/${"e".repeat(64)}`, mime: "image/png" }],
+      context: {
+        completeInput: true,
+        prompt: "看截图和文档",
+        imageAttachments: [{ src: "C:\\a.png", name: "a.png" }],
+        fileAttachments: [{ kind: "file", name: "doc.txt", size: 10, source: "d".repeat(64) }]
+      }
+    }
+  };
+  editCtx.completeQueuedEditAction("beginQueuedEdit", { threadId: "claude-t1", editId: edit.editId }, authResult, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(edit.imageEditing, true, "经权威 result.message 补全后必须解锁图片编辑");
+  assert.equal(edit.imageRemoval, true, "经权威 result.message 补全后必须解锁图片删除");
+  assert.deepEqual(Array.from(edit.originalImageSources), ["C:\\a.png"]);
+  assert.equal(edit.attachments.length, 2, "编辑框附件须同时包含原文件与原图片");
+  assert.equal(appliedCalls.at(-1)?.restored, true, "补全后必须刷新编辑框回显");
+  assert.equal(appliedCalls.at(-1)?.opts?.readOnly, false, "补全后附件区不能再停留在只读锁定态");
+});

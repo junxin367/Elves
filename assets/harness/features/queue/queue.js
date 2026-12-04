@@ -424,9 +424,10 @@ function renderQueuedMessages(messages, previous = null) {
       message.remoteImages, message.context?.imageAttachments, message.context?.fileAttachments
     ]);
     const previousAttachment = previousAttachments.get(messageId);
-    const thumbnail = previousAttachment?.querySelector("img");
+    const thumbnails = [...(previousAttachment?.querySelectorAll?.("img") || [])];
+    const thumbnailsHealthy = thumbnails.every(img => !img.complete || img.naturalWidth > 0);
     const attachments = previousAttachment?.remoteAttachmentSignature === attachmentSignature
-        && thumbnail && (!thumbnail.complete || thumbnail.naturalWidth > 0)
+        && thumbnailsHealthy
       ? previousAttachment : typeof renderQueuedMessageAttachments === "function"
         ? renderQueuedMessageAttachments(message) : null;
     if (attachments) attachments.remoteAttachmentSignature = attachmentSignature;
