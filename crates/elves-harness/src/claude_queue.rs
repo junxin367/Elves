@@ -605,6 +605,14 @@ impl RemoteQueue {
         Ok(())
     }
 
+    pub(super) fn record_input_timing(&self, id: &str) {
+        if let Some(timing) = crate::send_timing::current()
+            && let Some(message) = self.messages.iter().find(|message| message.id == id)
+        {
+            timing.set_input(&message.payload, &message.id);
+        }
+    }
+
     pub(super) fn messages(&self, native: &[Value]) -> Vec<Value> {
         let mut messages: Vec<_> = native
             .iter()
@@ -2742,6 +2750,39 @@ mod tests {
             .edit("dismissQueuedEdit", &json!({"editId":"non-existent","confirmed":true}))
             .unwrap();
         assert_eq!(dismissed["editState"], "missing");
+    }
+
+    #[tokio::test]
+    async fn steer_queued_timing_counts_selected_claude_message() {
+        let (directory, _auth_directory, service, c, auth, _calls, _) = fixture().await;
+        service.command("send", &payload(&c, "sibling"), &auth).await.unwrap();
+        let file = directory.path().join("timing-attachment.txt");
+        std::fs::write(&file, b"fixture").unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data_url = format!("data:image/png;base64,{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png.into_inner()));
+        let input = json!({"threadId":c.id,"prompt":"引导🙂A","clientUserMessageId":"selected",
+            "images":[{"dataUrl":data_url},{"dataUrl":data_url}],
+            "files":[{"kind":"file","name":"fixture","path":file,"size":7}]});
+        // 排队只保存输入，计时仍必须取选中的原始载荷，不能使用只带 messageId 的引导请求。
+        service.command("send", &input, &auth).await.unwrap();
+        let path = directory.path().join("claude-steer-timing.jsonl");
+        let _guard = crate::diagnostic_log::test_log_guard(path.clone());
+        let timing = crate::send_timing::Collector::new("claude-selected".into(), "steerQueued".into(),
+            "test-device".into(), true, &json!({"threadId":c.id,"messageId":"selected"}), Instant::now());
+        crate::send_timing::scope(timing.clone(), service.command("steerQueued",
+            &json!({"threadId":c.id,"messageId":"selected"}), &auth)).await.unwrap();
+        timing.emit();
+        let raw = std::fs::read_to_string(path).unwrap();
+        let row = raw.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|row| row["event"] == "send_timing.backend" && row["detail"]["requestId"] == "claude-selected").unwrap();
+        assert_eq!(row["detail"]["promptChars"], 4);
+        assert_eq!(row["detail"]["imageCount"], 2);
+        assert_eq!(row["detail"]["fileCount"], 1);
+        assert_eq!(row["detail"]["messageId"], "selected");
+        assert_eq!(row["detail"]["clientUserMessageId"], "selected");
+        assert!(!raw.contains("引导🙂A"));
     }
 
     #[tokio::test]

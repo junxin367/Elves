@@ -848,8 +848,9 @@ export function createSessionSendController({
 
     const timingNow = () => globalThis.performance?.now?.() ?? Date.now();
     // 用户要求按阶段统计不同实例发送耗时：从点击发送入口开始计时，仅采集结构化耗时与元数据，不记录正文。
-    const timing = capabilities.recordDiagnostics === true && typeof beginSendTiming === "function"
-      ? beginSendTiming({ backend, instanceId: instanceId || "", threadId: wasCreating ? "" : id || "" })
+    const timing = typeof beginSendTiming === "function"
+      ? beginSendTiming({ backend, instanceId: instanceId || "", threadId: wasCreating ? "" : id || "",
+        isCurrent: () => currentAuthorization(), viewRoot: pane.root })
       : null;
     const precheckStartedAt = timingNow();
 
@@ -1088,6 +1089,7 @@ export function createSessionSendController({
       model: payload.model || "",
       reasoningEffort: payload.reasoningEffort || "",
       permissionMode: payload.permissionMode || "",
+      clientUserMessageId: payload.clientUserMessageId || "",
       promptChars: typeof payload.prompt === "string" ? payload.prompt.length : 0,
       imageCount: images.length,
       fileCount: files.length
@@ -1120,7 +1122,8 @@ export function createSessionSendController({
       if (result?.threadId || result?.conversationId || result?.turnId) {
         timing?.setContext({
           threadId: result.threadId || result.conversationId || "",
-          turnId: result.turnId || ""
+          turnId: result.turnId || "",
+          messageId: result.messageId || ""
         });
       }
       if (result?.permissionWarning) receiptNotice(owner, result.permissionWarning, true);
@@ -1132,7 +1135,6 @@ export function createSessionSendController({
         clearSessionSubmittedInput(payload, { persistDelete: true, allowModelReset: pane.bindingEpoch === startEpoch });
         pane.scheduleMessages();
         timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
-        timing?.markVisible();
         return;
       }
       if (action === "createScheduledMessage") {
@@ -1174,7 +1176,6 @@ export function createSessionSendController({
       clearSessionSubmittedInput(payload, { persistDelete: true, allowModelReset: pane.bindingEpoch === startEpoch });
       if (queued) {
         timing?.setContext({ outcome: "queued" });
-        timing?.markVisible();
         void pane.reloadThread().catch(() => {});
         return;
       }
@@ -1197,7 +1198,6 @@ export function createSessionSendController({
           releaseSending();
           updateComposer();
           timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
-          timing?.markVisible();
           pane.scheduleMessages();
           void pane.reloadThread().catch(err => {
             if (currentAuthorization()) recordDiagnostic("remote.send.reload", { phase: "failure", errorType: err?.name || "Error" });
@@ -1230,7 +1230,6 @@ export function createSessionSendController({
         });
       }
       timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
-      timing?.markVisible();
     } catch (error) {
       if (submission.phase !== "syncing") {
         timing?.setContext({

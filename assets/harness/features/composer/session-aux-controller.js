@@ -75,6 +75,7 @@ import {
 } from "./scheduled-message.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import { claudeGiveUpDelayMs, pendingFeedbackReady } from "./send-state.js";
+import { beginSendTiming, observeSendTimingQueue } from "./send-timing.js";
 
 export function createSessionAuxController({
   pane,
@@ -258,6 +259,16 @@ export function createSessionAuxController({
     const messageId = msg?.id;
     if (!id || !messageId || queuedBusyIds.has(messageId) || isReadOnly()) return;
     const payload = { threadId: id, messageId };
+    const timing = action === "steerQueued" && msg?.action !== "compact"
+      && typeof beginSendTiming === "function" ? beginSendTiming({
+        action, backend: activePaneBackend(), instanceId: activePaneInstanceId() || "", threadId: id,
+        isCurrent: () => !isDisposed() && isScopeValid(), viewRoot: pane.root
+      }) : null;
+    timing?.setContext({ messageId,
+      clientUserMessageId: msg.clientUserMessageId || msg.submissionOptions?.clientUserMessageId || messageId,
+      promptChars: queueMessageText(msg)?.length || 0,
+      imageCount: (msg.context?.imageAttachments || msg.images || []).length,
+      fileCount: (msg.context?.fileAttachments || msg.files || []).length });
     let sendDisplay = null;
     if (action === "steerQueued" && msg?.action !== "compact") {
       const clientId = msg.clientUserMessageId ?? msg.submissionOptions?.clientUserMessageId ?? null;
@@ -275,7 +286,9 @@ export function createSessionAuxController({
     renderSessionQueueArea();
     const readVersion = pane.state.queueVersion ?? 0;
     try {
-      const result = await mutate(action, payload, { reliable: true });
+      const result = await mutate(action, payload, { reliable: true, timing });
+      timing?.markAccepted();
+      timing?.setContext({ outcome: "completed", turnId: result?.turnId || "" });
       if (!isScopeValid()) return;
       if (sendDisplay) {
         confirmSendDisplay(sendDisplay.payload, result, { steering: true, paneTurns: pane.state.turns });
@@ -303,12 +316,15 @@ export function createSessionAuxController({
         void pane.reloadQueue?.().catch(() => {});
       }
     } catch (error) {
+      timing?.setContext({ outcome: error?.pendingFeedback || error?.deliveryPending ? "pending"
+        : error?.outcomeUnknown ? "unknown" : "failed" });
       if (sendDisplay) finishSendDisplay(sendDisplay, !receiptForPayload(payload));
       if (isScopeValid() && !error?.pendingFeedback) notice(error?.message || errorLabel, true);
     } finally {
       if (sendDisplay) finishSendDisplay(sendDisplay);
       queuedBusyIds.delete(messageId);
       if (!isDisposed()) renderSessionQueueArea();
+      timing?.flush();
     }
   }
 
@@ -324,12 +340,15 @@ export function createSessionAuxController({
       return;
     }
     const t = activeThread();
+    const timingRenderStarted = globalThis.performance?.now?.() ?? Date.now();
     const list = Array.isArray(t?.queuedMessages)
       ? t.queuedMessages.filter(item => item && !confirmedSendDisplayFor(item, id))
       : [];
     if (!list.length) {
       queuedArea.replaceChildren();
       queuedArea.hidden = true;
+      if (t?.id === id && Array.isArray(t.queuedMessages) && typeof observeSendTimingQueue === "function")
+        observeSendTimingQueue(id, queuedArea);
       return;
     }
     queuedArea.hidden = false;
@@ -396,6 +415,8 @@ export function createSessionAuxController({
       container.append(row);
     }
     queuedArea.replaceChildren(container);
+    if (typeof observeSendTimingQueue === "function") observeSendTimingQueue(id, queuedArea,
+      (globalThis.performance?.now?.() ?? Date.now()) - timingRenderStarted);
   }
 
   // ---- 定时消息列表区 ----

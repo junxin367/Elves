@@ -19,6 +19,7 @@ import { getLiveThreadStore } from "../conversation/live-store.js";
 import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "../conversation/receipt-context.js";
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { recoveryGeneration } from "../composer/drafts.js";
+import { beginSendTiming, observeSendTimingQueue } from "../composer/send-timing.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import { scheduleReload } from "../conversation/event-sync.js";
 import { pending, reportMutationError } from "../conversation/pending-state.js";
@@ -37,6 +38,7 @@ import {
 } from "./state.js";
 import { isActiveThread, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
+import { conversationInstanceId } from "../session/instances.js";
 
 function hiddenQueuedEditingIds(threadId = readMainSessionState().selectedId) {
   if (typeof editingQueuedMessage === "undefined" || editingQueuedMessage?.threadId !== threadId) return null;
@@ -536,6 +538,7 @@ function renderQueuedMessages(messages, previous = null) {
 export function renderQueueArea(rootOverride = null) {
   const root = rootOverride || getMainPaneRef("queuedArea");
   if (!root) return;
+  const timingRenderStarted = globalThis.performance?.now?.() ?? Date.now();
   const messages = currentThreadDisplay()?.queuedMessages;
   const ready = readMainSessionState().thread?.id === readMainSessionState().selectedId && Array.isArray(readMainSessionState().thread.queuedMessages);
   const waitingForForm = !!(readMainSessionState().thread?.id === readMainSessionState().selectedId
@@ -551,7 +554,11 @@ export function renderQueueArea(rootOverride = null) {
     !!editingMessage, busy, stopping, pending?.id, pending?.action, pending?.receiptState,
     !!pending?.receiptMissing, pending?.payload?.messageId, queueReorder, queuedEditCheckVersion,
     queueDisplayMessages(messages)?.map(message => message.id)]);
-  if (root.dataset.queueSignature === signature) return;
+  if (root.dataset.queueSignature === signature) {
+    if (ready && typeof observeSendTimingQueue === "function")
+      observeSendTimingQueue(readMainSessionState().selectedId, root);
+    return;
+  }
   const previous = root.dataset.queueThread === readMainSessionState().selectedId && root.dataset.queueDevice === session?.device.id
     ? root.querySelector(".queued-messages") : null;
   const scrollTop = previous?.scrollTop || 0;
@@ -583,6 +590,9 @@ export function renderQueueArea(rootOverride = null) {
   root.hidden = !children.length;
   root.replaceChildren(...children);
   if (queue) queue.scrollTop = scrollTop;
+  if (ready && typeof observeSendTimingQueue === "function")
+    observeSendTimingQueue(readMainSessionState().selectedId, root,
+      (globalThis.performance?.now?.() ?? Date.now()) - timingRenderStarted);
 }
 async function removeQueuedMessage(threadId, messageId) {
   if (!threadId || !messageId || threadReadOnly(threadId) || !connected || busy || stopping || pending) return;
@@ -705,6 +715,12 @@ async function steerQueuedMessage(threadId, messageId) {
     ? readMainSessionState().thread.queuedMessages?.find(message => message?.id === messageId) : null;
   const compact = queuedMessage?.action === "compact";
   if (compact && isActiveThread()) return;
+  // 用户要求桌面、网页、Android 引导均记录点击到正文/队列渲染，不再依赖仅 Android 保存的 remote.steer。
+  const timing = !compact && typeof beginSendTiming === "function" ? beginSendTiming({
+    action: "steerQueued", backend: readMainSessionState().thread?.backend || "codex",
+    instanceId: conversationInstanceId(readMainSessionState().thread) || "", threadId,
+    isCurrent: currentAuthorization, viewRoot: getMainConversationPane()?.root || null
+  }) : null;
   const preview = {
     threadId,
     messageId,
@@ -719,6 +735,10 @@ async function steerQueuedMessage(threadId, messageId) {
     files: queuedMessage?.context?.fileAttachments || queuedMessage?.files || [],
     skills: queuedMessage?.context?.skills || queuedMessage?.skills || []
   });
+  timing?.setContext({ messageId, clientUserMessageId: preview.clientId || messageId,
+    promptChars: preview.text?.length || 0,
+    imageCount: (queuedMessage?.context?.imageAttachments || queuedMessage?.images || []).length,
+    fileCount: (queuedMessage?.context?.fileAttachments || queuedMessage?.files || []).length });
   if (sendDisplay) sendDisplay.messageId = messageId;
   queuedActionBusy.add(key);
   // 引导中不插入正文；成功后使用同一份确认展示缓存，不能因历史尚未同步而移除。
@@ -729,10 +749,13 @@ async function steerQueuedMessage(threadId, messageId) {
   const readVersion = readMainSessionState().queueVersion;
   const startedAt = performance.now();
   try {
-    const request = mutate("steerQueued", { threadId, messageId }, { reliable: true });
+    const request = mutate("steerQueued", { threadId, messageId }, { reliable: true, timing });
     updateComposer();
     const result = await request;
-    if (!currentAuthorization()) return;
+    timing?.markAccepted();
+    timing?.setContext({ outcome: "completed", turnId: result?.turnId || "" });
+    if (!currentAuthorization()) { timing?.setContext({ outcome: "aborted" }); return; }
+    const postSyncStarted = timing?.now();
     if (sendDisplay) confirmSendDisplay(sendDisplay.payload, result, { steering: true });
     if (pendingSteer === preview) setPendingSteer(null);
     if (readMainSessionState().selectedId === threadId && readMainSessionState().thread?.id === threadId) {
@@ -759,7 +782,11 @@ async function steerQueuedMessage(threadId, messageId) {
     recordDiagnostic("remote.steer", {
       phase: "complete", durationMs: performance.now() - startedAt
     });
+    if (timing) timing.markStage("postSyncMs", timing.now() - postSyncStarted);
   } catch (error) {
+    timing?.setContext({ outcome: error?.pendingFeedback || error?.deliveryPending ? "pending"
+      : error?.outcomeUnknown ? "unknown" : "failed",
+      ...(Number.isSafeInteger(error?.code) && error.code > 0 ? { errorCode: error.code } : {}) });
     if (!currentAuthorization()) return;
     finishSendDisplay(sendDisplay, !receiptForPayload(owner.payload));
     if (pendingSteer === preview) {
@@ -772,6 +799,7 @@ async function steerQueuedMessage(threadId, messageId) {
     });
     reportMutationError(error, owner);
   } finally {
+    timing?.flush();
     if (pendingSteer === preview && (!currentAuthorization() || readMainSessionState().selectedId !== threadId)) setPendingSteer(null);
     queuedActionBusy.delete(key);
     if (currentAuthorization() && readMainSessionState().selectedId === threadId) updateComposer();

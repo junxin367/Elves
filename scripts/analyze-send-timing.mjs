@@ -18,6 +18,8 @@ const STAGE_LABELS = {
   "client.receiptPersistMs": "前端本地回执落盘(IndexedDB)",
   "client.requestMs": "前端 HTTP /api/action 往返",
   "client.postSyncMs": "前端回执后刷新会话正文",
+  "client.renderMs": "对应消息或队列实际 DOM 渲染",
+  "client.queueRenderMs": "引导条目移除时的队列 DOM 渲染",
   // 后端公共框架阶段
   "backend.httpValidateMs": "后端 HTTP 鉴权与入参校验",
   "backend.authCheckMs": "后端设备授权与删除回执核对",
@@ -90,6 +92,10 @@ const STAGE_LABELS = {
   "backend.agyPersistTurnMs": "AGY 轮次与正文写盘(第2次)",
   "backend.agyPromptWriteMs": "AGY session/prompt 写入 stdin",
   "backend.agyWaitConfirmationMs": "AGY 等待送达确认(转录/首事件/完成)",
+  "backend.agyTranscriptWaitMs": "AGY 转录观察(含轮询间隔，与确认等待重叠)",
+  "backend.agyTranscriptReadMs": "AGY 转录元数据/读取/校验累计耗时",
+  "backend.agyConfirmationLockWaitMs": "AGY 取得接收证据后等待保存锁",
+  "backend.agyConfirmationPersistMs": "AGY 已接收输入与队列确认写盘",
 };
 
 export function defaultLogPath() {
@@ -125,6 +131,8 @@ function summarize(values) {
 }
 
 export function analyzeSendTimingLines(lines, options = {}) {
+  const identityFields = ["action", "backend", "instanceId", "threadId", "turnId",
+    "nativeSessionId", "messageId", "clientUserMessageId", "model", "reasoningEffort", "permissionMode"];
   const now = options.nowMs ?? Date.now();
   const sinceMs = options.sinceMs ?? null;
   const cutoff = sinceMs != null ? now - sinceMs : null;
@@ -135,7 +143,7 @@ export function analyzeSendTimingLines(lines, options = {}) {
     if (!trimmed) continue;
     let parsed;
     try { parsed = JSON.parse(trimmed); } catch { continue; }
-    if (!["send_timing.backend", "send_timing.client", "send_timing.first_output"].includes(parsed?.event)) {
+    if (!["send_timing.backend", "send_timing.client", "send_timing.first_output", "send_timing.checkpoint"].includes(parsed?.event)) {
       continue;
     }
     const ts = Number(parsed.timestamp_ms) || 0;
@@ -160,16 +168,40 @@ export function analyzeSendTimingLines(lines, options = {}) {
         backendRecord: null,
         clientRecord: null,
         firstOutputRecord: null,
+        checkpoints: [],
       };
       records.set(requestId, entry);
     }
     if (ts > 0 && (!entry.timestampMs || ts < entry.timestampMs)) entry.timestampMs = ts;
-    for (const field of ["action", "backend", "instanceId", "threadId", "turnId", "model", "reasoningEffort", "permissionMode"]) {
+    for (const field of identityFields) {
       if (!entry[field] && typeof detail[field] === "string" && detail[field]) entry[field] = detail[field];
     }
     if (parsed.event === "send_timing.backend") entry.backendRecord = detail;
-    else if (parsed.event === "send_timing.client") entry.clientRecord = detail;
+    else if (parsed.event === "send_timing.client") {
+      // 用户要求可还原点击到队列消失/正文渲染：分次上报可能乱序，后到的 started/receipt 不能抹掉已采集字段。
+      const previous = entry.clientRecord;
+      entry.clientRecord = { ...previous, ...detail, stages: { ...previous?.stages, ...detail.stages } };
+      if (previous?.outcome && ["unknown", "pending"].includes(detail.outcome)
+          && ["completed", "queued", "failed", "aborted"].includes(previous.outcome))
+        entry.clientRecord.outcome = previous.outcome;
+    }
     else if (parsed.event === "send_timing.first_output") entry.firstOutputRecord = detail;
+    else entry.checkpoints.push(detail);
+  }
+
+  // 检查点只写身份增量；先按同一 requestId 汇集完整记录，再按阶段耗时恢复变化顺序。
+  // 后到的早期检查点仍能补齐身份，不能把后续 turnId / 原生会话的变化丢掉。
+  for (const entry of records.values()) {
+    const identity = Object.fromEntries(identityFields
+      .filter(field => typeof entry[field] === "string" && entry[field])
+      .map(field => [field, entry[field]]));
+    entry.checkpoints.sort((a, b) => a.sinceRequestStartMs - b.sinceRequestStartMs);
+    entry.checkpoints = entry.checkpoints.map(checkpoint => {
+      for (const field of identityFields)
+        if (typeof checkpoint[field] === "string") identity[field] = checkpoint[field];
+      return { ...identity, ...checkpoint };
+    });
+    Object.assign(entry, identity);
   }
 
   const matched = [...records.values()].filter(entry => {
@@ -196,6 +228,8 @@ export function analyzeSendTimingLines(lines, options = {}) {
         count: 0,
         clientAccepted: [],
         clientVisible: [],
+        clientRendered: [],
+        clientQueueRemoved: [],
         backendTotal: [],
         firstOutputSinceDispatch: [],
         firstOutputSinceStart: [],
@@ -213,6 +247,8 @@ export function analyzeSendTimingLines(lines, options = {}) {
     }
     if (Number.isFinite(entry.clientRecord?.totalToAcceptedMs)) group.clientAccepted.push(entry.clientRecord.totalToAcceptedMs);
     if (Number.isFinite(entry.clientRecord?.totalToVisibleMs)) group.clientVisible.push(entry.clientRecord.totalToVisibleMs);
+    if (Number.isFinite(entry.clientRecord?.totalToRenderedMs)) group.clientRendered.push(entry.clientRecord.totalToRenderedMs);
+    if (Number.isFinite(entry.clientRecord?.totalToQueueRemovedMs)) group.clientQueueRemoved.push(entry.clientRecord.totalToQueueRemovedMs);
     if (Number.isFinite(entry.backendRecord?.totalMs)) group.backendTotal.push(entry.backendRecord.totalMs);
     if (Number.isFinite(entry.firstOutputRecord?.sinceDispatchMs)) {
       group.firstOutputSinceDispatch.push(entry.firstOutputRecord.sinceDispatchMs);
@@ -254,6 +290,8 @@ export function analyzeSendTimingLines(lines, options = {}) {
       confirmBy: group.confirmBy,
       clientAcceptedMs: summarize(group.clientAccepted),
       clientVisibleMs: summarize(group.clientVisible),
+      clientRenderedMs: summarize(group.clientRendered),
+      clientQueueRemovedMs: summarize(group.clientQueueRemoved),
       backendTotalMs: summarize(group.backendTotal),
       firstOutputSinceDispatchMs: summarize(group.firstOutputSinceDispatch),
       firstOutputSinceStartMs: summarize(group.firstOutputSinceStart),
@@ -292,14 +330,22 @@ export function analyzeSendTimingLines(lines, options = {}) {
         backend: entry.backend,
         instanceId: entry.instanceId,
         action: entry.action,
+        threadId: entry.threadId || null,
+        turnId: entry.turnId || null,
+        nativeSessionId: entry.nativeSessionId || null,
+        messageId: entry.messageId || null,
+        clientUserMessageId: entry.clientUserMessageId || null,
         coldStart: entry.backendRecord?.coldStart ?? null,
         confirmBy: entry.backendRecord?.confirmBy || null,
         model: entry.model || null,
         clientAcceptedMs: entry.clientRecord?.totalToAcceptedMs ?? null,
         clientVisibleMs: entry.clientRecord?.totalToVisibleMs ?? null,
+        clientRenderedMs: entry.clientRecord?.totalToRenderedMs ?? null,
+        clientQueueRemovedMs: entry.clientRecord?.totalToQueueRemovedMs ?? null,
         backendTotalMs: entry.backendRecord?.totalMs ?? null,
         firstOutputMs: entry.firstOutputRecord?.sinceRequestStartMs ?? null,
         topBackendStages: Object.fromEntries(stages),
+        checkpoints: entry.checkpoints.sort((a, b) => a.sinceRequestStartMs - b.sinceRequestStartMs),
       };
     });
 
@@ -324,7 +370,9 @@ function printReport(report, files) {
     console.log(`\n[${g.backend}] ${g.instanceId} | action=${g.action} | coldStart=${g.coldStart} | n=${g.count}`);
     console.log(`  后端受理总耗时 : ${fmtStat(g.backendTotalMs)}`);
     console.log(`  前端点击→回执  : ${fmtStat(g.clientAcceptedMs)}`);
-    console.log(`  前端点击→可见  : ${fmtStat(g.clientVisibleMs)}`);
+    console.log(`  点击→队列移除  : ${fmtStat(g.clientQueueRemovedMs)}`);
+    console.log(`  点击→DOM渲染   : ${fmtStat(g.clientRenderedMs)}`);
+    console.log(`  点击→绘制机会  : ${fmtStat(g.clientVisibleMs)}`);
     console.log(`  请求→首输出    : ${fmtStat(g.firstOutputSinceStartMs)}`);
     console.log(`  派发→首输出    : ${fmtStat(g.firstOutputSinceDispatchMs)}`);
     if (Object.keys(g.confirmBy).length) {
@@ -354,6 +402,12 @@ function printReport(report, files) {
       + `${item.confirmBy ? ` confirm=${item.confirmBy}` : ""}${item.model ? ` model=${item.model}` : ""}`
     );
     if (stagesText) console.log(`    Top 阶段: ${stagesText}`);
+    for (const checkpoint of item.checkpoints) console.log(
+      `    +${checkpoint.sinceRequestStartMs}ms ${checkpoint.phase}`
+      + `${checkpoint.reason ? ` reason=${checkpoint.reason}` : ""}`
+      + `${checkpoint.confirmBy ? ` confirm=${checkpoint.confirmBy}` : ""}`
+      + `${Number.isFinite(checkpoint.sinceDispatchMs) ? ` sinceDispatch=${checkpoint.sinceDispatchMs}ms` : ""}`
+    );
   }
 }
 

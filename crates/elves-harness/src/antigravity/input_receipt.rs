@@ -3,9 +3,11 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
+
+use crate::send_timing::{self, Collector};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExpectedInput {
@@ -26,6 +28,10 @@ const READ_LIMIT: usize = 256 * 1024;
 const ANCHOR_BYTES: usize = 256;
 
 pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<ExpectedInput> {
+    let unavailable = |reason| {
+        send_timing::checkpoint("agy_receipt_unavailable", json!({"reason":reason}));
+        None
+    };
     // 支持单段正文（可附带图片块）在原生转录中快速核对；纯图片、斜杠命令、多段正文及包装标记仍交由 ACP 事件/终态确认。
     let mut text = None;
     let mut image_count = 0usize;
@@ -33,7 +39,7 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
         match block["type"].as_str() {
             Some("text") => {
                 if text.is_some() {
-                    return None;
+                    return unavailable("multiple_text_blocks");
                 }
                 text = block["text"].as_str();
             }
@@ -43,21 +49,21 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
                         .as_str()
                         .is_some_and(|m| m.starts_with("image/") && m.len() > "image/".len())
                 {
-                    return None;
+                    return unavailable("invalid_image");
                 }
                 image_count += 1;
             }
-            _ => return None,
+            _ => return unavailable("unsupported_block"),
         }
     }
-    let text = text?;
+    let Some(text) = text else { return unavailable("no_text") };
     if text.is_empty()
         || text.len() > READ_LIMIT
         || text.trim_start().starts_with('/')
         || text.contains("<USER_REQUEST>")
         || text.contains("</USER_REQUEST>")
     {
-        return None;
+        return unavailable("unmatchable_text");
     }
     // 已完成轮次的旧输入早于基线偏移与 step_index 落盘，可安全复用快速核对；
     // 仍在执行、结果未结案或缺少终态的轮次若存在同文输入，仍由原 ACP 请求确认，不按文字猜归属。
@@ -80,7 +86,10 @@ pub(super) fn matchable_input(blocks: &[Value], turns: &[Value]) -> Option<Expec
                         .is_some_and(|parts| parts.iter().any(|p| p["text"].as_str() == Some(text)))
             })
     });
-    (!ambiguous).then(|| ExpectedInput {
+    if ambiguous {
+        return unavailable("ambiguous_input");
+    }
+    Some(ExpectedInput {
         text: text.to_owned(),
         image_count,
     })
@@ -122,26 +131,37 @@ impl Source {
 
     pub async fn baseline(self, first: bool, allow_rewind_step_reset: bool) -> Option<Cursor> {
         // WSL 路径不可用时及时降级，不能为了提速反而让普通派发等待慢磁盘。
-        tokio::time::timeout(
+        let started = Instant::now();
+        let timing = send_timing::current();
+        let result = tokio::time::timeout(
             Duration::from_millis(100),
             tokio::task::spawn_blocking(move || {
+                let unavailable = |reason| {
+                    if let Some(timing) = &timing {
+                        timing.checkpoint("agy_receipt_unavailable", json!({"reason":reason}));
+                    }
+                    None
+                };
                 let (offset, step, anchor) = match self.open() {
                     Ok(mut file) => {
-                        let end = file.metadata().ok()?.len();
+                        let Ok(metadata) = file.metadata() else { return unavailable("baseline_metadata_failed") };
+                        let end = metadata.len();
                         if end == 0 && first && self.new_session {
                             (0, None, vec![])
                         } else {
                             let start = end.saturating_sub(READ_LIMIT as u64);
-                            file.seek(SeekFrom::Start(start)).ok()?;
+                            if file.seek(SeekFrom::Start(start)).is_err() { return unavailable("baseline_read_failed") }
                             let mut bytes = vec![0; (end - start) as usize];
-                            file.read_exact(&mut bytes).ok()?;
-                            let rows = bytes.strip_suffix(b"\n")?;
+                            if file.read_exact(&mut bytes).is_err() { return unavailable("baseline_read_failed") }
+                            let Some(rows) = bytes.strip_suffix(b"\n") else { return unavailable("baseline_incomplete") };
                             let last = rows.rsplit(|&b| b == b'\n').next()?;
                             if start > 0 && last.len() == rows.len() {
-                                return None;
+                                return unavailable("baseline_record_too_large");
                             }
-                            let step = serde_json::from_slice::<Value>(last).ok()?["step_index"]
-                                .as_u64()?;
+                            let Some(step) = serde_json::from_slice::<Value>(last).ok()
+                                .and_then(|row| row["step_index"].as_u64()) else {
+                                return unavailable("baseline_missing_step");
+                            };
                             let anchor = bytes[bytes.len().saturating_sub(ANCHOR_BYTES)..].to_vec();
                             (end, Some(step), anchor)
                         }
@@ -154,7 +174,7 @@ impl Source {
                     {
                         (0, None, vec![])
                     }
-                    Err(_) => return None,
+                    Err(_) => return unavailable("baseline_open_failed"),
                 };
                 Some(Cursor {
                     source: self,
@@ -165,9 +185,17 @@ impl Source {
                 })
             }),
         )
-        .await
-        .ok()?
-        .ok()?
+        .await;
+        let reason = match &result {
+            Ok(Ok(Some(_))) => "ready",
+            Ok(Ok(None)) => "unavailable",
+            Ok(Err(_)) => "worker_failed",
+            Err(_) => "budget_exhausted",
+        };
+        send_timing::checkpoint("agy_receipt_baseline", json!({
+            "reason":reason,"durationMs":started.elapsed().as_millis() as u64
+        }));
+        result.ok()?.ok()?
     }
 }
 
@@ -181,6 +209,7 @@ pub(super) struct Cursor {
 
 impl Cursor {
     // Some(false) 表示证据有歧义，立即退出快速路径，不再跳过可疑记录继续寻找同名输入。
+    #[cfg(test)]
     fn inspect(&self, expected: &ExpectedInput, since: u64) -> Option<bool> {
         self.inspect_input(expected, since, false)
     }
@@ -215,26 +244,46 @@ impl Cursor {
         })
     }
 
+    #[cfg(test)]
     fn inspect_input(&self, expected: &ExpectedInput, since: u64, steering: bool) -> Option<bool> {
+        self.inspect_input_observed(expected, since, steering, None)
+    }
+
+    fn inspect_input_observed(
+        &self, expected: &ExpectedInput, since: u64, steering: bool, timing: Option<&Collector>,
+    ) -> Option<bool> {
+        let reject = |reason| {
+            if let Some(timing) = timing {
+                timing.checkpoint("agy_transcript_rejected", json!({"reason":reason}));
+            }
+            Some(false)
+        };
         // 常见的“还没落盘”只读一次元数据；文件增长才打开并校验路径与原末尾，避免反复读取 WSL 文件。
         match fs::symlink_metadata(self.source.root.join(&self.source.relative)) {
-            Ok(meta) if !meta.is_file() => return Some(false),
+            Ok(meta) if !meta.is_file() => return reject("not_regular_file"),
             Ok(meta) if meta.len() == self.offset => return None,
             Err(e) if self.offset == 0 && e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(_) => return Some(false),
-            _ => {}
+            Err(_) => return reject("metadata_failed"),
+            Ok(meta) => {
+                // 首次增长在元数据返回时记录，不能等路径校验/读取完成后才打点，否则慢 WSL 读取会混入原生等待。
+                if meta.len() > self.offset && let Some(timing) = timing {
+                    timing.checkpoint("agy_transcript_changed", json!({
+                        "deltaBytes":meta.len().checked_sub(self.offset),"baselineStep":self.step
+                    }));
+                }
+            }
         }
         let mut file = match self.source.open() {
             Ok(file) => file,
             Err(e) if self.offset == 0 && e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(_) => return Some(false),
+            Err(_) => return reject("open_failed"),
         };
         let end = file.metadata().ok()?.len();
         let Some(delta) = end
             .checked_sub(self.offset)
             .filter(|&n| n <= READ_LIMIT as u64)
         else {
-            return Some(false);
+            return reject("delta_out_of_range");
         };
         if delta == 0 {
             return None;
@@ -244,21 +293,26 @@ impl Cursor {
         let mut bytes = vec![0; self.anchor.len() + delta as usize];
         file.read_exact(&mut bytes).ok()?;
         let Some(appended) = bytes.strip_prefix(self.anchor.as_slice()) else {
-            return Some(false);
+            return reject("history_rewritten");
         };
         // 同次写入可能分段。不要消费半行；多条用户输入、步骤回退、历史重写均不能按正文猜归属。
         if !appended.ends_with(b"\n") {
+            if let Some(timing) = timing {
+                timing.checkpoint("agy_transcript_pending", json!({"reason":"partial_record"}));
+            }
             return None;
         }
         let mut matched = false;
+        let mut matched_step = None;
+        let mut matched_created = None;
         let mut previous = self.step;
         let mut first_row = true;
         for line in appended[..appended.len() - 1].split(|&b| b == b'\n') {
             let Ok(row) = serde_json::from_slice::<Value>(line) else {
-                return Some(false);
+                return reject("invalid_record");
             };
             let Some(step) = row["step_index"].as_u64() else {
-                return Some(false);
+                return reject("missing_step");
             };
             // 多轮原位 `/rewind` 后首次重发会复用被回退轮次的较低 step_index（step > 0）；
             // 仅在显式标记 allow_rewind_step_reset 且为本次追加首条 USER_INPUT 时放行步骤号回落，
@@ -271,7 +325,7 @@ impl Cursor {
             if !rewind_reset_allowed
                 && (previous.is_some_and(|s| step <= s) || previous.is_none() && step != 0)
             {
-                return Some(false);
+                return reject("non_increasing_step");
             }
             first_row = false;
             previous = Some(step);
@@ -305,12 +359,21 @@ impl Cursor {
                             })
                     })
                 {
-                    return Some(false);
+                    return reject("input_mismatch");
                 }
                 matched = true;
+                matched_step = Some(step);
+                matched_created = created.map(|seconds| seconds * 1000);
             } else if row["type"] == "USER_INPUT" {
-                return Some(false);
+                return reject("another_user_input");
             }
+        }
+        if matched && let Some(timing) = timing {
+            // 原生 created_at 只有整秒精度；独立记录，禁止用它伪造毫秒级落盘/CLI 接收时刻。
+            timing.checkpoint("agy_transcript_matched", json!({
+                "deltaBytes":delta,"nativeStep":matched_step,"nativeCreatedAtMs":matched_created,
+                "nativeTimestampResolutionMs":1000
+            }));
         }
         if steering && !matched { None } else { Some(matched) }
     }
@@ -325,27 +388,62 @@ impl Cursor {
 
     async fn observe_input(self, expected: ExpectedInput, since: u64, steering: bool) -> bool {
         let mut state = (self, expected);
+        let timing = send_timing::current();
+        let mut polls = 0u64;
         loop {
             // 调用方限定本条消息的观察期；收到对应 RPC 终态后立即取消，不增加原生查询或重发。
             tokio::time::sleep(Duration::from_millis(200)).await;
+            polls += 1;
+            let probe_timing = timing.clone();
             let Ok((back, result)) = tokio::task::spawn_blocking(move || {
-                let result = if steering {
-                    state.0.inspect_input(&state.1, since, true)
-                } else {
-                    state.0.inspect(&state.1, since)
-                };
+                let started = Instant::now();
+                let result = state.0.inspect_input_observed(&state.1, since, steering, probe_timing.as_deref());
+                if let Some(timing) = probe_timing {
+                    timing.add_stage_duration("agyTranscriptReadMs", started.elapsed());
+                }
                 (state, result)
             })
             .await
             else {
+                send_timing::checkpoint("agy_transcript_rejected", json!({"reason":"worker_failed"}));
                 return false;
             };
             if let Some(confirmed) = result {
+                send_timing::checkpoint("agy_transcript_probe_finished", json!({"ok":confirmed,"polls":polls}));
                 return confirmed;
             }
             state = back;
         }
     }
+}
+
+/// 发送与引导共用观察预算，日志仅说明证据路径，不把超时或写入管道视为送达。
+pub(super) async fn verify(
+    proof: Option<(Cursor, ExpectedInput)>,
+    written: tokio::sync::oneshot::Receiver<()>,
+    since: u64,
+    steering: bool,
+) -> bool {
+    let Some((cursor, expected)) = proof else {
+        send_timing::checkpoint("agy_transcript_wait_ended", json!({"reason":"no_baseline"}));
+        return false;
+    };
+    let _stage = send_timing::stage("agyTranscriptWaitMs");
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        if written.await.is_err() {
+            send_timing::checkpoint("agy_transcript_rejected", json!({"reason":"write_not_observed"}));
+            return false;
+        }
+        if steering { cursor.observe_steering(expected, since).await }
+        else { cursor.observe(expected, since).await }
+    }).await;
+    let reason = match &result {
+        Ok(true) => "matched",
+        Ok(false) => "unverified",
+        Err(_) => "budget_exhausted",
+    };
+    send_timing::checkpoint("agy_transcript_wait_ended", json!({"reason":reason}));
+    result.unwrap_or(false)
 }
 
 #[cfg(test)]

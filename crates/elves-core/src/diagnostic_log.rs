@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 static TEST_LOG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static TEST_LOG_SCOPE_LOCK: Mutex<()> = Mutex::new(());
 static LOG_SENDER: OnceLock<SyncSender<LogWrite>> = OnceLock::new();
 static DROPPED_LOG_WRITES: AtomicU64 = AtomicU64::new(0);
 
@@ -354,10 +355,9 @@ fn open_log_file(path: &PathBuf) -> std::io::Result<std::fs::File> {
 
 pub fn diagnostic_log_path() -> PathBuf {
     if let Some(lock) = TEST_LOG_PATH.get() {
-        if let Ok(guard) = lock.lock() {
-            if let Some(path) = &*guard {
-                return path.clone();
-            }
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(path) = &*guard {
+            return path.clone();
         }
     }
     crate::paths::default_diagnostic_log_path()
@@ -368,8 +368,9 @@ fn test_log_path_is_active() -> bool {
         .get()
         .and_then(|lock| {
             lock.lock()
-                .ok()
-                .and_then(|guard| guard.as_ref().map(|_| ()))
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .map(|_| ())
         })
         .is_some()
 }
@@ -377,7 +378,35 @@ fn test_log_path_is_active() -> bool {
 #[doc(hidden)]
 pub fn set_diagnostic_log_path_for_tests(path: Option<PathBuf>) {
     let lock = TEST_LOG_PATH.get_or_init(|| Mutex::new(None));
-    *lock.lock().expect("test log path lock poisoned") = path;
+    *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
+}
+
+/// 测试修改进程级日志路径时必须持有同一把锁，panic 后也恢复默认路径并允许后续测试继续。
+#[doc(hidden)]
+pub struct TestDiagnosticLogGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+#[doc(hidden)]
+pub fn test_log_guard(path: PathBuf) -> TestDiagnosticLogGuard {
+    let guard = TEST_LOG_SCOPE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_diagnostic_log_path_for_tests(Some(path));
+    TestDiagnosticLogGuard { _lock: guard }
+}
+
+impl TestDiagnosticLogGuard {
+    /// 同一测试切到不可写路径等场景时继续持锁，不能释放后再改变全局日志落点。
+    pub fn set_path(&mut self, path: PathBuf) {
+        set_diagnostic_log_path_for_tests(Some(path));
+    }
+}
+
+impl Drop for TestDiagnosticLogGuard {
+    fn drop(&mut self) {
+        set_diagnostic_log_path_for_tests(None);
+    }
 }
 
 fn now_ms() -> u64 {
@@ -389,6 +418,61 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostic_path_guard_restores_default_after_panic_and_recovers_poison() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.log");
+        let failure = std::panic::catch_unwind(|| {
+            let _guard = super::test_log_guard(first.clone());
+            assert_eq!(super::diagnostic_log_path(), first);
+            panic!("intentional diagnostic guard unwind");
+        });
+        assert!(failure.is_err());
+        {
+            let _lock = super::TEST_LOG_SCOPE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(!super::test_log_path_is_active());
+        }
+        let second = directory.path().join("second.log");
+        let mut guard = super::test_log_guard(second.clone());
+        super::append_diagnostic_log("test.after_panic", serde_json::json!({})).unwrap();
+        assert!(
+            std::fs::read_to_string(&second)
+                .unwrap()
+                .contains("test.after_panic")
+        );
+        guard.set_path(first.clone());
+        assert_eq!(super::diagnostic_log_path(), first);
+    }
+
+    #[test]
+    fn diagnostic_path_guard_serializes_concurrent_path_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.log");
+        let second = directory.path().join("second.log");
+        let guard = super::test_log_guard(first.clone());
+        let (entered, received) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _guard = super::test_log_guard(second.clone());
+            entered.send(super::diagnostic_log_path()).unwrap();
+            assert_eq!(super::diagnostic_log_path(), second);
+        });
+        assert!(
+            received
+                .recv_timeout(std::time::Duration::from_millis(30))
+                .is_err()
+        );
+        assert_eq!(super::diagnostic_log_path(), first);
+        drop(guard);
+        assert!(
+            received
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_ok()
+        );
+        thread.join().unwrap();
+    }
+
     #[test]
     fn only_cargo_test_executables_skip_the_default_diagnostic_log() {
         use std::path::{Path, PathBuf};

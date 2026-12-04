@@ -404,9 +404,19 @@ impl AcpClient {
             "method": method,
             "params": params,
         });
+        let write_started = std::time::Instant::now();
         if let Err(error) = self.write_frame(&frame).await {
+            if method == "session/prompt" {
+                crate::send_timing::record_stage("agyPromptWriteMs", write_started.elapsed());
+                crate::send_timing::checkpoint("agy_prompt_written", json!({"rpcId":id,"ok":false}));
+            }
             self.pending.lock().await.remove(&id);
             return Err(error);
+        }
+        if method == "session/prompt" {
+            crate::send_timing::record_stage("agyPromptWriteMs", write_started.elapsed());
+            // 用户要求发送耗时可归因：这只证明 stdin 写入成功，绝不称为 CLI 已接收或模型已采用。
+            crate::send_timing::checkpoint("agy_prompt_written", json!({"rpcId":id,"ok":true}));
         }
         // 仅允许开始核对本次写入后的转录；写入本身不是接收回执。
         if let Some(written) = written { let _ = written.send(()); }
@@ -613,6 +623,11 @@ impl AcpClient {
     pub(super) async fn session_prompt_observing_write(
         &self, session_id: &str, prompt: Vec<Value>, written: Option<oneshot::Sender<()>>,
     ) -> anyhow::Result<Value> {
+        if let Some(timing) = crate::send_timing::current() {
+            timing.set_native_session_id(session_id);
+            timing.mark_dispatched();
+            timing.checkpoint("agy_prompt_dispatched", json!({}));
+        }
         let result = self.request_observing_write(
             "session/prompt",
             json!({
@@ -622,6 +637,7 @@ impl AcpClient {
             None, written,
         )
         .await;
+        crate::send_timing::checkpoint("agy_prompt_completed", json!({"ok":result.is_ok()}));
         // 写入后连接中断不能等同于未发送。保留未知回执，阻止队列自动重发同一消息。
         result.map_err(|failure| {
             // 用户要求只展示原生最终提示；明确的 RPC 拒绝不是断线，不能按映射后的 503 标成送达未知。

@@ -848,6 +848,75 @@ test("真实浏览器交互回归：侧边 + 弹层点击/收起、持久侧边�
       assert.equal(cdp.exceptions.length, 0, `全程不得产生浏览器未捕获异常：${cdp.exceptions.join(" | ")}`);
     });
 
+    await t.test("发送计时在真实队列移除与用户消息 DOM 渲染后上报，后端未知时不伪造可见", async () => {
+      await cdp.eval(`window.__paneTest.mountSidePane({ threadId: "side-persistent-1" })`);
+      const observed = await cdp.eval(`(async () => {
+        const { beginSendTiming } = await import("/features/composer/send-timing.js");
+        const pane = window.__paneTest.getPane();
+        pane.state.thread.queuedMessages = [{ id: "timing-queue", prompt: "诊断敏感正文不得上报" }];
+        pane.renderQueueArea();
+        const timer = beginSendTiming({ action: "steerQueued", backend: "codex", threadId: pane.threadId, viewRoot: pane.root });
+        timer.setContext({ requestId: "dom-steer-timing", messageId: "timing-queue", clientUserMessageId: "timing-user" });
+        timer.setContext({ outcome: "pending" });
+        timer.flush();
+        const pending = timer.snapshot();
+        pane.state.thread.queuedMessages = [];
+        pane.renderQueueArea();
+        pane.state.turns.set("timing-turn", { id: "timing-turn", status: "inProgress",
+          items: [{ id: "timing-item", clientId: "timing-user", type: "userMessage",
+            content: [{ type: "text", text: "诊断敏感正文不得上报" }] }] });
+        pane.renderMessages();
+        const mounted = timer.snapshot();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        await new Promise(resolve => setTimeout(resolve, 80));
+        return { pending, mounted, painted: timer.snapshot(),
+          mountedNode: !!pane.root.querySelector('[data-key="timing-turn:timing-item"]') };
+      })()`);
+      assert.equal(observed.pending.totalToVisibleMs, undefined);
+      assert.equal(observed.mountedNode, true);
+      assert.ok(Number.isFinite(observed.mounted.totalToQueueRemovedMs));
+      assert.ok(Number.isFinite(observed.mounted.totalToRenderedMs));
+      assert.equal(observed.mounted.totalToVisibleMs, undefined);
+      assert.ok(observed.painted.totalToVisibleMs >= observed.mounted.totalToRenderedMs);
+      const reports = apiHits.filter(hit => hit.path === "/api/diagnostics/send-timing"
+        && hit.body.requestId === "dom-steer-timing");
+      assert.ok(reports.some(hit => hit.body.reportPhase === "receipt"));
+      assert.ok(reports.some(hit => Number.isFinite(hit.body.totalToVisibleMs)));
+      assert.ok(reports.length <= 2, "正常引导的回执及最终渲染最多两条，不单独上报队列/DOM/绘制阶段");
+      assert.ok(!reports.some(hit => hit.body.reportPhase === "started"));
+      assert.ok(!JSON.stringify(reports).includes("诊断敏感正文不得上报"));
+    });
+
+    await t.test("Codex 普通发送的服务端队列 ID 与客户端 ID 不同时仍记录真实队列显示", async () => {
+      await cdp.eval(`window.__paneTest.mountSidePane({ threadId: "side-persistent-1" })`);
+      const observed = await cdp.eval(`(async () => {
+        const { beginSendTiming } = await import("/features/composer/send-timing.js");
+        const pane = window.__paneTest.getPane();
+        const timer = beginSendTiming({ action: "send", backend: "codex", threadId: pane.threadId, viewRoot: pane.root });
+        timer.setContext({ requestId: "dom-queued-timing", messageId: "server-queue-timing",
+          clientUserMessageId: "client-queue-timing", outcome: "queued" });
+        timer.markAccepted();
+        timer.flush();
+        pane.state.thread.queuedMessages = [{ id: "server-queue-timing", clientUserMessageId: "client-queue-timing",
+          prompt: "排队敏感正文不得上报" }];
+        pane.renderQueueArea();
+        const mounted = timer.snapshot();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        await new Promise(resolve => setTimeout(resolve, 80));
+        return { mounted, painted: timer.snapshot(),
+          queueVisible: !!pane.root.querySelector('[data-message-id="server-queue-timing"]') };
+      })()`);
+      assert.equal(observed.queueVisible, true);
+      assert.ok(Number.isFinite(observed.mounted.totalToRenderedMs));
+      assert.equal(observed.mounted.totalToVisibleMs, undefined);
+      assert.equal(observed.mounted.visualTarget, "queue");
+      assert.ok(observed.painted.totalToVisibleMs >= observed.mounted.totalToRenderedMs);
+      const reports = apiHits.filter(hit => hit.path === "/api/diagnostics/send-timing"
+        && hit.body.requestId === "dom-queued-timing");
+      assert.deepEqual(reports.map(hit => hit.body.reportPhase).sort(), ["receipt", "rendered"]);
+      assert.ok(!JSON.stringify(reports).includes("排队敏感正文不得上报"));
+    });
+
     await t.test("7. [Step 3 终极验收] 4 面板同屏（Main A + Side B + 同源 Side C + 只读 Subagent D）共享工厂全链路验证", async () => {
       mockState.threadResponseOverride = null;
       await cdp.eval(`window.__paneTest.mountQuadPanels()`);

@@ -14,6 +14,7 @@ import { blockingRequestState, replaceBlockingRequests } from "../approval-state
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
 import { resizeEditorInput } from "../composer/prompt-editor.js";
 import { skillRenderVersion } from "../composer/skill-catalog.js";
+import { observeSendTimingMessages } from "../composer/send-timing.js";
 import { compactionLocked } from "./compaction.js";
 import { forkAvailable, forkThread } from "./fork.js";
 import {
@@ -350,6 +351,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   const root = pane ? pane.root : $("#messages");
   if (!root) return;
+  const timingRenderStarted = globalThis.performance?.now?.() ?? Date.now();
   scheduleMermaidBlocks();
   const activeThreadId = pane ? pane.threadId : mainState.selectedId;
   const activeTurns = pane ? pane.turns : mainState.turns;
@@ -739,6 +741,9 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     updateScrollControl();
     scheduleHistoryLoad();
   }
+  if (typeof observeSendTimingMessages === "function")
+    observeSendTimingMessages(activeThreadId, root, activeRenderedItems,
+      (globalThis.performance?.now?.() ?? Date.now()) - timingRenderStarted);
 }
 export function restoreTranscript(id) {
   const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;

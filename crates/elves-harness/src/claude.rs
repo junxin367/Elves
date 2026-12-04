@@ -3746,6 +3746,8 @@ impl Claude {
                         .get_mut(id)
                         .context("Claude 会话不存在")?;
                     conversation.remote_queue.mark_steer(message_id)?;
+                    // 引导入口没有正文；从刚选中的队列消息补齐诊断计数，不改队列或发送语义。
+                    conversation.remote_queue.record_input_timing(message_id);
                     Ok(())
                 })
                 .await?;

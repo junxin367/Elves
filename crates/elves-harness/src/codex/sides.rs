@@ -1434,6 +1434,10 @@ impl CodexHarness {
                     .and_then(|queue| queue.iter().find(|message| message.id == message_id))
                     .cloned()
                     .ok_or_else(|| error(409, "队列消息已变化"))?;
+                // 侧边引导与主会话、AGY 一致，只观察所选原消息的字数和附件数量。
+                if let Some(timing) = crate::send_timing::current() {
+                    timing.set_input(&message.payload, &message.id);
+                }
                 self.dispatch_side_queued(id, &message, authorization, true)
                     .await?;
                 let mut response = self.queue(id).await;

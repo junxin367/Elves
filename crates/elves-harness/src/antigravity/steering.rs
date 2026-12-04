@@ -41,7 +41,8 @@ impl Antigravity {
         // 用户要求引导收到即结束发送等待：独立任务持有原 RPC，调用方取消等待也不取消原请求或丢失结果。
         // 此处到 spawn 之间不得加入 await；该写操作的通道也不能被后台命名的只读查询覆盖。
         crate::execution::transport("antigravity-acp-stdio", "steerQueued", true);
-        tokio::spawn(async move {
+        let timing = crate::send_timing::current();
+        tokio::spawn(crate::send_timing::optional_scope(timing, async move {
             let (written, write_observed) = oneshot::channel();
             let dispatched_at = now_ms();
             let prompt = runtime.client.session_prompt_observing_write(
@@ -51,16 +52,8 @@ impl Antigravity {
             );
             tokio::pin!(prompt);
             let verify = async {
-                let Some((cursor, expected)) = proof else {
-                    return false;
-                };
                 // 与普通发送共用 15 秒转录观察预算；证据不完整后继续等本条原 RPC，不猜成功或重发。
-                let matched = tokio::time::timeout(Duration::from_secs(15), async {
-                    write_observed.await.is_ok()
-                        && cursor.observe_steering(expected, dispatched_at).await
-                })
-                .await
-                .unwrap_or(false);
+                let matched = input_receipt::verify(proof, write_observed, dispatched_at, true).await;
                 matched
                     && runtime.client.is_live()
                     && service
@@ -119,8 +112,11 @@ impl Antigravity {
             // 已接收后的原生失败属于执行失败，保留已展示输入并交给原轮次汇总；
             // 尚未接收就被拒绝时，只处理本条引导，不能把仍在执行的原任务标为失败。
             service.finish_turn(&id, &turn_id, finish).await;
-        });
-        let result = match received.await {
+        }));
+        let result = match {
+            let _stage = crate::send_timing::stage("agyWaitConfirmationMs");
+            received.await
+        } {
             Ok(result) => result,
             Err(_) => {
                 let mut failure = ApiError::new(503, "引导请求结果待核对，未自动重发");
@@ -144,6 +140,9 @@ impl Antigravity {
         message: &queue::QueuedMessage,
         require_active: bool,
     ) -> anyhow::Result<Value> {
+        let confirm_by = if require_active { "transcript_receipt" } else { "prompt_complete" };
+        crate::send_timing::set_confirm_by(confirm_by);
+        crate::send_timing::checkpoint("agy_confirmation_evidence", json!({"confirmBy":confirm_by}));
         let failure = |text: &str| {
             let mut error = ApiError::new(503, text);
             error.outcome_unknown = true;
@@ -166,7 +165,10 @@ impl Antigravity {
             // 引导消息不属于单条原始用户末轮，保持不可编辑（仅空闲末轮原始用户消息允许经 `/rewind` 编辑）。
             "messageMetadata":{"turnId":turn_id,"messageId":item_id,"editable":false}});
         let inserted = {
-            let mut saved = self.saved.lock().await;
+            let mut saved = {
+                let _stage = crate::send_timing::stage("agyConfirmationLockWaitMs");
+                self.saved.lock().await
+            };
             let c = saved
                 .conversations
                 .get_mut(id)
@@ -190,9 +192,12 @@ impl Antigravity {
                 items.insert(position.min(items.len()), item.clone());
             }
             c.remote_queue.confirm_sent(&message.id);
-            self.persist_locked(&mut saved, Some(id))
-                .await
-                .map_err(|err| failure(&format!("引导已接收，但回执保存失败：{err}")))?;
+            {
+                let _stage = crate::send_timing::stage("agyConfirmationPersistMs");
+                let persisted = self.persist_locked(&mut saved, Some(id)).await;
+                crate::send_timing::checkpoint("agy_confirmation_saved", json!({"ok":persisted.is_ok()}));
+                persisted.map_err(|err| failure(&format!("引导已接收，但回执保存失败：{err}")))?;
+            }
             inserted
         };
         if inserted {
@@ -203,6 +208,7 @@ impl Antigravity {
             }
         }
         self.queue_changed(id).await;
+        crate::send_timing::checkpoint("agy_delivery_confirmed", json!({"confirmBy":confirm_by}));
         Ok(
             json!({"ok":true,"threadId":id,"turnId":turn_id,"steered":true,
             "messageId":message.id,"clientUserMessageId":message.id,"confirmed":true,
@@ -229,6 +235,13 @@ impl Antigravity {
 mod tests {
     use super::super::tests::{AUDIT_ACTION_TIMEOUT, audit_fixture};
     use super::*;
+
+    fn diagnostic_scope() -> (tempfile::TempDir, crate::diagnostic_log::TestDiagnosticLogGuard) {
+        let directory = tempfile::tempdir().unwrap();
+        // 本组非日志断言用例同样会产生日志，全部持同一守卫，避免并发写入其他测试的全局落点。
+        let guard = crate::diagnostic_log::test_log_guard(directory.path().join("steering.jsonl"));
+        (directory, guard)
+    }
 
     const SCRIPT: &str = r#"
         function receive(p) {
@@ -326,7 +339,8 @@ mod tests {
     ) -> tokio::task::JoinHandle<anyhow::Result<Value>> {
         let service = service.clone();
         let auth = auth.clone();
-        tokio::spawn(async move {
+        let timing = crate::send_timing::current();
+        tokio::spawn(crate::send_timing::optional_scope(timing, async move {
             service
                 .command(
                     "steerQueued",
@@ -334,7 +348,7 @@ mod tests {
                     &auth,
                 )
                 .await
-        })
+        }))
     }
 
     async fn finish(service: &Antigravity, runtime: &ActiveRuntime, failure: bool) {
@@ -378,13 +392,30 @@ mod tests {
 
     #[tokio::test]
     async fn steering_ack_returns_on_native_input_and_preserves_later_execution_outcome() {
+        let (_logs, mut log_guard) = diagnostic_scope();
         for failed in [false, true] {
             let (dir, service, auth, runtime, _) = fixture(true).await;
-            let result = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, send(&service, &auth))
+            let log_path = dir.path().join("steering-timing.jsonl");
+            log_guard.set_path(log_path.clone());
+            let timing = crate::send_timing::Collector::new(
+                "req-steering-timing".into(), "steerQueued".into(), "test-device".into(), true,
+                &json!({"threadId":"antigravity-audit","messageId":"queued-1"}), Instant::now());
+            let result = crate::send_timing::scope(timing.clone(), async {
+                tokio::time::timeout(AUDIT_ACTION_TIMEOUT, send(&service, &auth)).await
+            })
                 .await
                 .expect("原生已接收，引导不应等整轮结束")
                 .unwrap()
                 .unwrap();
+            timing.absorb_response("completed", Some(&result), None);
+            timing.emit();
+            let before_finish = std::fs::read_to_string(&log_path).unwrap();
+            assert!(before_finish.contains("agy_prompt_written"));
+            assert!(before_finish.contains("agy_transcript_changed"));
+            assert!(before_finish.contains("agy_transcript_matched"));
+            assert!(before_finish.contains("agy_confirmation_saved"));
+            assert!(!before_finish.contains("agy_prompt_completed"), "收到引导不等于原 RPC 结束");
+            assert!(!before_finish.contains("引导内容"), "诊断不得包含消息正文");
             assert_eq!(result["deliveryState"], "accepted");
             assert_eq!(result["executionTransport"], "antigravity-acp-stdio");
             let current = service.conversation("antigravity-audit").await.unwrap();
@@ -401,6 +432,16 @@ mod tests {
                 .unwrap();
             assert_eq!(state["deliveryState"], "accepted", "接收确认须能跨重启恢复");
             finish(&service, &runtime, failed).await;
+            let after_finish = std::fs::read_to_string(&log_path).unwrap();
+            let records: Vec<Value> = after_finish.lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+            let complete = records.iter().find(|row| row["event"] == "send_timing.checkpoint"
+                && row["detail"]["phase"] == "agy_prompt_completed").expect("原 RPC 结束仍保留原请求关联");
+            assert_eq!(complete["detail"]["requestId"], "req-steering-timing");
+            assert_eq!(complete["detail"]["ok"], !failed);
+            let backend = records.iter().find(|row| row["event"] == "send_timing.backend").unwrap();
+            assert_eq!(backend["detail"]["confirmBy"], "transcript_receipt");
+            assert_eq!(backend["detail"]["messageId"], "queued-1");
+            assert!(backend["detail"]["stages"]["agyTranscriptReadMs"].is_u64());
             let current = service.conversation("antigravity-audit").await.unwrap();
             assert_eq!(
                 current.turns[0]["status"],
@@ -424,6 +465,7 @@ mod tests {
     #[tokio::test]
     async fn steering_ack_does_not_use_original_output_repeated_text_or_another_user_input() {
         use std::io::Write;
+        let (_logs, _log_guard) = diagnostic_scope();
         for case in ["no-record", "repeated", "other-input"] {
             let (_dir, service, auth, runtime, path) = fixture(false).await;
             if case == "repeated" {
@@ -481,6 +523,7 @@ mod tests {
 
     #[tokio::test]
     async fn steering_ack_survives_cancelled_waiter_without_repeating_the_prompt() {
+        let (_logs, _log_guard) = diagnostic_scope();
         let (_dir, service, auth, runtime, _) = fixture(false).await;
         let sending = send(&service, &auth);
         pending(&runtime).await;
@@ -526,6 +569,7 @@ mod tests {
 
     #[tokio::test]
     async fn steering_ack_rejects_a_changed_native_session() {
+        let (_logs, _log_guard) = diagnostic_scope();
         let (_dir, service, auth, runtime, _) = fixture(false).await;
         let sending = send(&service, &auth);
         pending(&runtime).await;
@@ -557,6 +601,7 @@ mod tests {
 
     #[tokio::test]
     async fn steering_ack_idle_fallback_applies_queued_options_without_reopening_the_old_turn() {
+        let (_logs, _log_guard) = diagnostic_scope();
         let (_dir, service, _auth, runtime, _) = fixture(false).await;
         let lifecycle = service.lifecycle_gate.read().await;
         let guard = service.lock("antigravity-audit").await.lock_owned().await;
@@ -605,6 +650,7 @@ mod tests {
 
     #[tokio::test]
     async fn steering_ack_storage_failure_keeps_the_queue_protected() {
+        let (_logs, _log_guard) = diagnostic_scope();
         let (dir, service, auth, runtime, _) = fixture(false).await;
         let sending = send(&service, &auth);
         pending(&runtime).await;

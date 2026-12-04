@@ -5,6 +5,66 @@ use super::store::{Edit, Queued};
 use super::{CodexHarness, error, required, sent_key};
 use crate::codex_service::{attached_parent_id, normalize_session_response, normalize_thread_response};
 
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn steer_queued_timing_counts_selected_main_and_side_message() {
+        for side in [false, true] {
+            let (directory, authorization) = crate::tests::harness_fixture().await;
+            let controller = &authorization.controller;
+            let main = controller.call_authorized("create",
+                json!({"projectId":"project-a","prompt":"wait"}), &authorization).await.unwrap();
+            let thread = if side {
+                let result = controller.call_authorized("createSideThread",
+                    json!({"threadId":main["threadId"]}), &authorization).await.unwrap();
+                controller.call_authorized("send", json!({"threadId":result["threadId"],
+                    "prompt":"wait","clientUserMessageId":"first"}), &authorization).await.unwrap();
+                result["threadId"].as_str().unwrap().to_owned()
+            } else { main["threadId"].as_str().unwrap().to_owned() };
+            let file = directory.path().join("timing-attachment.txt");
+            std::fs::write(&file, b"fixture").unwrap();
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let data_url = format!("data:image/png;base64,{}",
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png.into_inner()));
+            let input = json!({"prompt":"引导🙂A","clientUserMessageId":"selected-client",
+                "images":[{"dataUrl":data_url},{"dataUrl":data_url}],
+                "files":[{"kind":"file","name":"fixture","path":file,"size":7}]});
+            let selected = Queued::new(input.clone(), &authorization);
+            let message_id = selected.id.clone();
+            let sibling = Queued::new(json!({"prompt":"different sibling","clientUserMessageId":"sibling"}), &authorization);
+            if side {
+                controller.harness.projection.write().await.sides.threads.get_mut(&thread).unwrap()
+                    .queue.queues.insert(thread.clone(), vec![sibling, selected]);
+            } else {
+                controller.harness.store.lock().await.commit(|data| {
+                    data.queues.insert(thread.clone(), vec![sibling, selected]);
+                    Ok(())
+                }).unwrap();
+            }
+            let path = directory.path().join("queued-timing.log");
+            let _guard = crate::diagnostic_log::test_log_guard(path.clone());
+            let timing = crate::send_timing::Collector::new("codex-selected".into(), "steerQueued".into(),
+                "test-device".into(), true, &json!({"threadId":thread,"messageId":message_id}), std::time::Instant::now());
+            crate::send_timing::scope(timing.clone(), controller.harness.command("steerQueued",
+                json!({"threadId":thread,"messageId":message_id}), &authorization)).await.unwrap();
+            timing.emit();
+            let raw = std::fs::read_to_string(path).unwrap();
+            let row = raw.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|row| row["event"] == "send_timing.backend" && row["detail"]["requestId"] == "codex-selected").unwrap();
+            assert_eq!(row["detail"]["promptChars"], 4, "side={side}");
+            assert_eq!(row["detail"]["imageCount"], 2);
+            assert_eq!(row["detail"]["fileCount"], 1);
+            assert_eq!(row["detail"]["messageId"], message_id);
+            assert_eq!(row["detail"]["clientUserMessageId"], "selected-client");
+            assert!(!raw.contains("引导🙂A"));
+            controller.harness.release().await;
+        }
+    }
+}
+
 impl CodexHarness {
     pub(super) async fn command(
         &self,
@@ -245,6 +305,10 @@ impl CodexHarness {
                     .and_then(|q| q.iter().find(|q| q.id == message_id))
                     .cloned()
                     .ok_or_else(|| error(409, "队列消息已变化"))?;
+                // 引导请求只带消息 ID；计数必须取选中的原队列输入，诊断不改变派发与确认行为。
+                if let Some(timing) = crate::send_timing::current() {
+                    timing.set_input(&message.payload, &message.id);
+                }
                 if !["queued", "paused"].contains(&message.state.as_str()) {
                     return Err(error(409, "此队列消息当前不能引导"));
                 }

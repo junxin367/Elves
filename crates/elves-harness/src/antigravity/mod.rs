@@ -1405,7 +1405,10 @@ pub(crate) struct Antigravity {
     lifecycle_gate: RwLock<()>,
     epoch: String,
     request_revision: AtomicU64,
-    prompt_confirmations: Mutex<HashMap<String, oneshot::Sender<Result<&'static str, ApiError>>>>,
+    prompt_confirmations: Mutex<HashMap<String, (
+        oneshot::Sender<Result<&'static str, ApiError>>,
+        Option<Arc<crate::send_timing::Collector>>,
+    )>>,
     /// 每个会话的被动唤醒收敛代次（严格在 `saved` 锁内递增并在收敛前复核，消除与新到 `session/update` 的竞态）。
     passive_settle_gen: std::sync::Mutex<HashMap<String, u64>>,
     #[cfg(test)]
@@ -7246,6 +7249,7 @@ impl Antigravity {
                 _ => None,
             }
         };
+        crate::send_timing::checkpoint("agy_receipt_probe_ready", json!({"ready":proof.is_some()}));
         let (confirmation, received) = oneshot::channel();
         {
             let _stage = crate::send_timing::stage("agyPersistTurnMs");
@@ -7272,7 +7276,8 @@ impl Antigravity {
             c.updated_at = now;
             c.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
             self.persist_locked(&mut saved, Some(thread_id)).await?;
-            self.prompt_confirmations.lock().await.insert(turn_id.clone(), confirmation);
+            self.prompt_confirmations.lock().await.insert(
+                turn_id.clone(), (confirmation, crate::send_timing::current()));
             let mut emitted_turn = turn.clone();
             emitted_turn.as_object_mut().unwrap().remove("_pendingUserItem");
             emitted_turn.as_object_mut().unwrap().remove("_pendingPrompts");
@@ -7312,27 +7317,18 @@ impl Antigravity {
         let tid = thread_id.to_owned();
         let active_turn_id = turn_id.clone();
         let rt = runtime.clone();
-        let prompt_started = Instant::now();
         let prompt_timing = crate::send_timing::current();
-        let (raw_written, raw_write_observed) = oneshot::channel();
         let (written, write_observed) = oneshot::channel();
-        tokio::spawn(async move {
-            if raw_write_observed.await.is_ok() {
-                if let Some(t) = prompt_timing {
-                    t.add_stage_duration("agyPromptWriteMs", prompt_started.elapsed());
-                }
-                let _ = written.send(());
-            }
-        });
         let dispatched_at = now_ms();
-        tokio::spawn(async move {
-            let prompt_res = rt.client.session_prompt_observing_write(&rt.native_session_id, blocks, Some(raw_written)).await;
+        // 独立原生任务继承本次计时；收到送达回执后仍保留 RPC 结束事件，不与后续请求串线。
+        tokio::spawn(crate::send_timing::optional_scope(prompt_timing, async move {
+            let prompt_res = rt.client.session_prompt_observing_write(&rt.native_session_id, blocks, Some(written)).await;
             if prompt_res.is_ok() {
                 service.confirm_turn_message(&tid, &active_turn_id, "prompt_complete").await;
             }
             // 无论成功路径因会话变化提前返回还是 RPC 失败，都须结清确认通道，防止等待方挂死；
             // 明确原生拒绝保留 outcome_unknown=false，连接中断等未知终态保持 outcome_unknown=true。
-            if let Some(sender) = service.prompt_confirmations.lock().await.remove(&active_turn_id) {
+            if let Some((sender, _)) = service.prompt_confirmations.lock().await.remove(&active_turn_id) {
                 let api = match &prompt_res {
                     Err(failure) => failure.downcast_ref::<ApiError>().cloned()
                         .unwrap_or_else(|| ApiError::new(503, failure.to_string())),
@@ -7347,7 +7343,7 @@ impl Antigravity {
             service
                 .finish_turn(&tid, &active_turn_id, prompt_res)
                 .await;
-        });
+        }));
 
         // 轮次已持久化并交给原生 ACP：此时才释放会话锁与生命周期锁（pre-commit 失败路径保持持锁供调用方原子回滚）。
         guard.take();
@@ -7358,12 +7354,7 @@ impl Antigravity {
         // 不再把存活连接上的慢首包提前转为 outcome_unknown。
         let mut received = received;
         let verify = async {
-            let Some((cursor, expected)) = proof else { return false };
-            let matched = tokio::time::timeout(Duration::from_secs(15), async {
-                write_observed.await.is_ok() && cursor.observe(expected, dispatched_at).await
-            })
-            .await
-            .unwrap_or(false);
+            let matched = input_receipt::verify(proof, write_observed, dispatched_at, false).await;
             matched
                 && runtime.client.is_live()
                 && self.runtimes.lock().await.get(thread_id)
@@ -7385,6 +7376,7 @@ impl Antigravity {
         match outcome {
             Ok(Ok(confirm_by)) => {
                 crate::send_timing::set_confirm_by(confirm_by);
+                crate::send_timing::checkpoint("agy_delivery_confirmed", json!({"confirmBy":confirm_by}));
             }
             Ok(Err(err)) => {
                 crate::send_timing::set_confirm_by("error");
@@ -7433,18 +7425,31 @@ impl Antigravity {
         native: Option<&str>,
         confirm_by: &'static str,
     ) {
+        let timing = self.prompt_confirmations.lock().await.get(turn_id).and_then(|(_, timing)| timing.clone());
         let item = {
+            let lock_started = Instant::now();
             let mut saved = self.saved.lock().await;
+            if let Some(timing) = &timing {
+                timing.add_stage_duration("agyConfirmationLockWaitMs", lock_started.elapsed());
+            }
             let Some(c) = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted) else { return };
             if native.is_some_and(|id| c.native_id != id || c.active_turn_id.as_deref() != Some(turn_id)) { return; }
             let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) else { return };
             if native.is_some() && (turn["_pendingPrompts"] != 1 || turn["_promptError"].is_object()) { return; }
             let Some(item) = turn.as_object_mut().and_then(|t| t.remove("_pendingUserItem")) else { return };
+            if let Some(timing) = &timing {
+                timing.checkpoint("agy_confirmation_evidence", json!({"confirmBy":confirm_by}));
+            }
             turn["items"].as_array_mut().unwrap().insert(0, item.clone());
             if let Some(client_id) = item["clientId"].as_str() {
                 c.remote_queue.confirm_sent(client_id);
             }
-            let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+            let persist_started = Instant::now();
+            let persisted = self.persist_locked(&mut saved, Some(thread_id)).await.is_ok();
+            if let Some(timing) = &timing {
+                timing.add_stage_duration("agyConfirmationPersistMs", persist_started.elapsed());
+                timing.checkpoint("agy_confirmation_saved", json!({"ok":persisted}));
+            }
             item
         };
         self.publish(json!({"method":"item/updated",
@@ -7456,7 +7461,7 @@ impl Antigravity {
                 &json!({"ok":true,"threadId":thread_id,"clientUserMessageId":item["clientId"],
                     "confirmed":true,"deliveryState":"accepted"}));
         }
-        if let Some(sender) = self.prompt_confirmations.lock().await.remove(turn_id) {
+        if let Some((sender, _)) = self.prompt_confirmations.lock().await.remove(turn_id) {
             let _ = sender.send(Ok(confirm_by));
         }
         self.queue_changed(thread_id).await;
@@ -7746,8 +7751,14 @@ impl Antigravity {
                 return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
             }
             let (runtime, _) = self.ensure_runtime(&c, false).await?;
-            let blocks =
-                projection::build_prompt_blocks_async(&effective_queued_payload, runtime.supports_image).await?;
+            crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
+            if let Some(timing) = crate::send_timing::current() {
+                timing.set_input(&effective_queued_payload, &msg.id);
+            }
+            let blocks = {
+                let _stage = crate::send_timing::stage("agyBuildBlocksMs");
+                projection::build_prompt_blocks_async(&effective_queued_payload, runtime.supports_image).await?
+            };
             // 异步准备后重读当前轮次，不能按点击时的旧状态取消任务或错误引导。
             c = self.conversation(id).await?;
             if self.has_pending_form(id).await {
@@ -7759,9 +7770,12 @@ impl Antigravity {
                 return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
             }
             let proof = if c.active_turn_id.is_some() && allow_steering && runtime.supports_steering {
+                let _stage = crate::send_timing::stage("agyReceiptBaselineMs");
                 self.steering_receipt(&c, &runtime, &blocks, &msg.id).await
             } else { None };
+            crate::send_timing::checkpoint("agy_receipt_probe_ready", json!({"ready":proof.is_some()}));
             let active = {
+                let _stage = crate::send_timing::stage("agyPersistTurnMs");
                 let mut saved = self.saved.lock().await;
                 let c = saved.conversations.get_mut(id).ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
                 let active_turn_idx = if c.active() {
@@ -7795,6 +7809,7 @@ impl Antigravity {
             };
             self.queue_changed(id).await;
             let mut response = if let Some((turn_id, position)) = active {
+                crate::send_timing::set_turn_id(&turn_id);
                 // 用户要求统一引导：收到本条原生输入证据即可返回送达，原 RPC 继续处理执行终态。
                 // 释放会话锁与生命周期锁，等待接收或最终回执期间审批、停止及服务退出仍可使用。
                 guard_slot.take();

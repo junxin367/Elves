@@ -3258,7 +3258,7 @@ impl HarnessController {
         http_started_at: Instant,
         desktop_channel: bool,
     ) -> Result<Value, ApiError> {
-        // 用户要求按阶段统计各实例发送耗时：仅跟踪 send/create/setGoal，且不记录正文或敏感内容。
+        // 用户要求发送与引导都可追踪：统一 requestId 贯穿前后端，不记录正文或敏感内容。
         let timing = send_timing::is_tracked_action(&action).then(|| {
             let collector = send_timing::Collector::new(
                 request_id.clone(),
@@ -3269,6 +3269,7 @@ impl HarnessController {
                 http_started_at,
             );
             collector.add_stage_duration("httpValidateMs", http_started_at.elapsed());
+            collector.checkpoint("request_received", json!({}));
             collector
         });
         let auth_check_started = Instant::now();
@@ -3399,6 +3400,7 @@ impl HarnessController {
             }
             let result = match &task_timing {
                 Some(t) => {
+                    t.checkpoint("backend_dispatch", json!({}));
                     send_timing::scope(
                         t.clone(),
                         controller.call_authorized(&action, payload, &dispatch_authorization),
@@ -3484,6 +3486,7 @@ impl HarnessController {
                     "unknown"
                 };
                 t.absorb_response(final_state, receipt_result_snapshot.as_ref(), timing_error_code);
+                t.checkpoint("receipt_ready", json!({"ok":finalize_ok && final_state == "completed"}));
                 let queued = receipt_result_snapshot.as_ref().is_some_and(|v| {
                     v["queued"] == true || v["deliveryState"] == "queued"
                 });
@@ -3515,6 +3518,7 @@ impl HarnessController {
             _ => {
                 if let Some(t) = &timing {
                     t.mark_returned_pending();
+                    t.checkpoint("response_pending", json!({}));
                 }
                 json!({"requestId":request_id,"state":"pending"})
             }
@@ -8945,15 +8949,8 @@ mod tests {
         }
 
         let (directory, remote) = harness_authorization_fixture(None).await;
-        struct ResetDiagnosticLog;
-        impl Drop for ResetDiagnosticLog {
-            fn drop(&mut self) {
-                crate::diagnostic_log::set_diagnostic_log_path_for_tests(None);
-            }
-        }
         let log_path = directory.path().join("priority-diagnostics.jsonl");
-        crate::diagnostic_log::set_diagnostic_log_path_for_tests(Some(log_path.clone()));
-        let _reset_log = ResetDiagnosticLog;
+        let _log_guard = crate::diagnostic_log::test_log_guard(log_path.clone());
         let controller = &remote.controller;
         let id = "codex-unknown-unread";
         let catalog = Arc::new(HydratingCatalog(std::sync::Mutex::new(json!({
@@ -9672,16 +9669,9 @@ mod tests {
         use futures_util::StreamExt;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-        struct ResetDiagnosticLog;
-        impl Drop for ResetDiagnosticLog {
-            fn drop(&mut self) {
-                crate::diagnostic_log::set_diagnostic_log_path_for_tests(None);
-            }
-        }
         let (directory, state) = login_lock_test_state();
         let log_path = directory.path().join("connection-diagnostics.jsonl");
-        crate::diagnostic_log::set_diagnostic_log_path_for_tests(Some(log_path.clone()));
-        let _reset_log = ResetDiagnosticLog;
+        let mut log_guard = crate::diagnostic_log::test_log_guard(log_path.clone());
         {
             let mut auth = state.controller.auth.lock().await;
             let key_id = auth.access_key.as_ref().unwrap().id.clone();
@@ -9842,7 +9832,7 @@ mod tests {
         assert!(cancelled["status"].is_null());
 
         // An unusable log destination must not change the HTTP response.
-        crate::diagnostic_log::set_diagnostic_log_path_for_tests(Some(directory.path().into()));
+        log_guard.set_path(directory.path().into());
         assert_eq!(
             client
                 .get(format!("http://{address}/api/session?diag=http-log-failed"))

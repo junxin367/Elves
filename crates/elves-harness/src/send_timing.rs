@@ -1,8 +1,8 @@
-//! 会话发送分阶段耗时统计：记录 Codex、Claude、Antigravity 在点击发送（send/create/setGoal）时
+//! 会话发送分阶段耗时统计：记录 Codex、Claude、Antigravity 在发送及队列引导时
 //! 前后端各阶段耗时及首个原生输出延迟，统一写入诊断日志（codex-elves.log）以便后续性能优化分析。
 //! 严禁记录用户消息正文、附件内容、文件路径或凭据等敏感信息，仅记录结构化 ID、枚举、计数与毫秒耗时。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +31,9 @@ struct TimingState {
     instance_id: String,
     thread_id: String,
     turn_id: String,
+    native_session_id: String,
+    message_id: String,
+    client_user_message_id: String,
     device_id: String,
     desktop_channel: bool,
     model: String,
@@ -48,6 +51,8 @@ struct TimingState {
     dispatched_at: Option<Instant>,
     /// 内部以微秒累计，输出时四舍五入为整数毫秒，避免多次短调用截断成 0ms。
     stages_us: BTreeMap<&'static str, u128>,
+    checkpoints: HashSet<&'static str>,
+    checkpoint_identity: BTreeMap<&'static str, String>,
     emitted: bool,
 }
 
@@ -90,6 +95,8 @@ impl Collector {
                 backend,
                 instance_id,
                 thread_id,
+                message_id: payload["messageId"].as_str().unwrap_or("").to_owned(),
+                client_user_message_id: payload["clientUserMessageId"].as_str().unwrap_or("").to_owned(),
                 device_id,
                 desktop_channel,
                 model,
@@ -107,6 +114,64 @@ impl Collector {
         if let Ok(mut state) = self.state.lock() {
             *state.stages_us.entry(name).or_insert(0) += duration.as_micros();
         }
+    }
+
+    pub(crate) fn set_input(&self, payload: &Value, message_id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.prompt_chars = payload["prompt"].as_str().map_or(0, |s| s.chars().count() as u64);
+            state.image_count = payload["images"].as_array().map_or(0, |v| v.len() as u64);
+            state.file_count = payload["files"].as_array().map_or(0, |v| v.len() as u64);
+            if !message_id.is_empty() {
+                state.message_id = message_id.to_owned();
+            }
+            if let Some(id) = payload["clientUserMessageId"].as_str() {
+                state.client_user_message_id = id.to_owned();
+            }
+        }
+    }
+
+    /// 用户要求能拆开“写到 CLI、取得原生证据、保存回执”：里程碑立即落日志，不等任务结束。
+    /// 每个阶段只记一次；附加字段只接收固定枚举、数值和布尔值，不透传正文、路径或原生错误。
+    pub(crate) fn checkpoint(&self, phase: &'static str, fields: Value) {
+        let detail = {
+            let Ok(mut state) = self.state.lock() else { return };
+            if !state.checkpoints.insert(phase) {
+                return;
+            }
+            let mut detail = json!({"requestId":state.request_id,
+                "phase":phase,"sinceRequestStartMs":duration_ms(self.started_at.elapsed())});
+            // 用户要求降低检查点日志量：requestId 与阶段耗时始终保留，身份只写新增/变化值。
+            // 身份在持同一把锁时比较并推进，离线分析按 requestId 合并，清空身份也要显式记录。
+            for (key, value) in [
+                ("action", state.action.clone()), ("backend", state.backend.clone()),
+                ("instanceId", state.instance_id.clone()), ("threadId", state.thread_id.clone()),
+                ("turnId", state.turn_id.clone()), ("nativeSessionId", state.native_session_id.clone()),
+                ("messageId", state.message_id.clone()), ("clientUserMessageId", state.client_user_message_id.clone()),
+            ] {
+                let previous = state.checkpoint_identity.insert(key, value.clone());
+                if previous.as_ref() != Some(&value) && (!value.is_empty() || previous.is_some()) {
+                    detail[key] = json!(value);
+                }
+            }
+            if let Some(at) = state.dispatched_at {
+                detail["sinceDispatchMs"] = json!(duration_ms(at.elapsed()));
+            }
+            for key in ["rpcId", "deltaBytes", "baselineStep", "nativeStep", "nativeCreatedAtMs",
+                "nativeTimestampResolutionMs", "polls", "readMs", "durationMs", "ready", "ok"] {
+                if let Some(value) = fields.get(key).filter(|v| v.is_u64() || v.is_boolean()) {
+                    detail[key] = value.clone();
+                }
+            }
+            for key in ["reason", "confirmBy"] {
+                if let Some(value) = fields[key].as_str().filter(|s| {
+                    s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                }) {
+                    detail[key] = json!(value);
+                }
+            }
+            detail
+        };
+        let _ = diagnostic_log::append_diagnostic_log("send_timing.checkpoint", detail);
     }
 
     pub(crate) fn set_backend(&self, backend: &str) {
@@ -138,6 +203,12 @@ impl Collector {
             && let Ok(mut state) = self.state.lock()
         {
             state.turn_id = turn_id.to_owned();
+        }
+    }
+
+    pub(crate) fn set_native_session_id(&self, native_session_id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.native_session_id = native_session_id.to_owned();
         }
     }
 
@@ -277,6 +348,15 @@ impl Collector {
             if !state.turn_id.is_empty() {
                 detail.insert("turnId".into(), json!(state.turn_id));
             }
+            if !state.native_session_id.is_empty() {
+                detail.insert("nativeSessionId".into(), json!(state.native_session_id));
+            }
+            if !state.message_id.is_empty() {
+                detail.insert("messageId".into(), json!(state.message_id));
+            }
+            if !state.client_user_message_id.is_empty() {
+                detail.insert("clientUserMessageId".into(), json!(state.client_user_message_id));
+            }
             detail.insert("deviceId".into(), json!(state.device_id));
             detail.insert("desktopChannel".into(), json!(state.desktop_channel));
             detail.insert(
@@ -329,11 +409,24 @@ impl Collector {
 }
 
 pub(crate) fn is_tracked_action(action: &str) -> bool {
-    matches!(action, "send" | "create" | "setGoal")
+    matches!(action, "send" | "create" | "setGoal" | "steerQueued")
 }
 
 pub(crate) async fn scope<F: Future>(collector: Arc<Collector>, fut: F) -> F::Output {
     CURRENT.scope(collector, fut).await
+}
+
+pub(crate) async fn optional_scope<F: Future>(collector: Option<Arc<Collector>>, fut: F) -> F::Output {
+    match collector {
+        Some(collector) => scope(collector, fut).await,
+        None => fut.await,
+    }
+}
+
+pub(crate) fn checkpoint(phase: &'static str, fields: Value) {
+    if let Some(collector) = current() {
+        collector.checkpoint(phase, fields);
+    }
 }
 
 pub(crate) fn current() -> Option<Arc<Collector>> {
@@ -787,6 +880,21 @@ fn sanitize_client_report(payload: &Value, device: &Device, desktop_channel: boo
     {
         detail.insert("turnId".into(), json!(turn_id));
     }
+    for field in ["messageId", "clientUserMessageId"] {
+        if let Some(value) = obj.get(field).and_then(Value::as_str).filter(|s| valid_id(s, 160)) {
+            detail.insert(field.into(), json!(value));
+        }
+    }
+    if let Some(phase) = obj.get("reportPhase").and_then(Value::as_str)
+        .filter(|s| matches!(*s, "started" | "receipt" | "rendered" | "expired"))
+    {
+        detail.insert("reportPhase".into(), json!(phase));
+    }
+    if let Some(target) = obj.get("visualTarget").and_then(Value::as_str)
+        .filter(|s| matches!(*s, "message" | "queue"))
+    {
+        detail.insert("visualTarget".into(), json!(target));
+    }
     if let Some(model) = obj
         .get("model")
         .and_then(Value::as_str)
@@ -815,6 +923,9 @@ fn sanitize_client_report(payload: &Value, device: &Device, desktop_channel: boo
         ("errorCode", 999u64),
         ("totalToAcceptedMs", MAX_DURATION_MS),
         ("totalToVisibleMs", MAX_DURATION_MS),
+        ("totalToRenderedMs", MAX_DURATION_MS),
+        ("totalToQueueRemovedMs", MAX_DURATION_MS),
+        ("elapsedMs", MAX_DURATION_MS),
     ] {
         if let Some(v) = obj.get(field).and_then(|val| bounded_u64(val, max)) {
             detail.insert(field.into(), json!(v));
@@ -828,6 +939,8 @@ fn sanitize_client_report(payload: &Value, device: &Device, desktop_channel: boo
             "receiptPersistMs",
             "requestMs",
             "postSyncMs",
+            "renderMs",
+            "queueRenderMs",
         ] {
             if let Some(v) = raw_stages
                 .get(allowed)
@@ -860,11 +973,42 @@ pub(crate) async fn report(
 mod tests {
     use super::*;
 
+    #[test]
+    fn checkpoints_emit_only_identity_changes_but_always_keep_request_phase_and_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("delta.jsonl");
+        let _guard = diagnostic_log::test_log_guard(path.clone());
+        let timing = Collector::new("delta-request".into(), "steerQueued".into(), "device".into(), true,
+            &json!({"backend":"antigravity","threadId":"thread","messageId":"queued"}), Instant::now());
+        timing.checkpoint("received", json!({}));
+        timing.checkpoint("unchanged", json!({"polls":2,"prompt":"never-log-this"}));
+        timing.set_turn_id("turn-2");
+        timing.set_native_session_id("native-1");
+        timing.mark_dispatched();
+        timing.checkpoint("changed", json!({}));
+        timing.checkpoint("changed", json!({}));
+        let raw = std::fs::read_to_string(path).unwrap();
+        let rows: Vec<Value> = raw.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["detail"].clone()).collect();
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert_eq!(row["requestId"], "delta-request");
+            assert!(row["phase"].is_string() && row["sinceRequestStartMs"].is_u64());
+        }
+        assert_eq!(rows[0]["backend"], "antigravity");
+        assert!(rows[1].get("backend").is_none() && rows[1].get("threadId").is_none());
+        assert_eq!(rows[1]["polls"], 2);
+        assert_eq!(rows[2]["turnId"], "turn-2");
+        assert_eq!(rows[2]["nativeSessionId"], "native-1");
+        assert!(rows[2]["sinceDispatchMs"].is_u64());
+        assert!(rows[2].get("messageId").is_none());
+        assert!(!raw.contains("never-log-this"));
+    }
+
     #[tokio::test]
     async fn collector_records_nested_stages_and_first_output_without_sensitive_prompt() {
         let temp = tempfile::tempdir().expect("tempdir");
         let log_path = temp.path().join("send-timing.log");
-        diagnostic_log::set_diagnostic_log_path_for_tests(Some(log_path.clone()));
+        let _log_guard = diagnostic_log::test_log_guard(log_path.clone());
 
         let tracker = FirstOutputTracker::default();
         let collector = Collector::new(
@@ -892,6 +1036,10 @@ mod tests {
             set_turn_id("agy-turn-1");
             tracker.register_current("antigravity-sess-1", Some("agy-turn-1"));
             tracker.bind_turn_and_accepted("antigravity-sess-1", "req-timing-1", Some("agy-turn-1"));
+            collector.checkpoint("agy_prompt_written", json!({
+                "rpcId":7,"ok":true,"prompt":"秘密正文内容","path":"C:/private/input.png"
+            }));
+            collector.checkpoint("agy_prompt_written", json!({"rpcId":7,"ok":true}));
         })
         .await;
         collector.absorb_response(
@@ -929,14 +1077,18 @@ mod tests {
         }));
 
         let raw = std::fs::read_to_string(&log_path).expect("read diagnostic log");
-        diagnostic_log::set_diagnostic_log_path_for_tests(None);
 
         assert!(!raw.contains("秘密正文内容"), "日志中严禁写入用户正文");
         let records: Vec<Value> = raw
             .lines()
             .map(|line| serde_json::from_str(line).expect("valid json line"))
             .collect();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0]["event"], "send_timing.checkpoint");
+        assert_eq!(records[0]["detail"]["rpcId"], 7);
+        assert!(records[0]["detail"].get("prompt").is_none());
+        assert!(records[0]["detail"].get("path").is_none());
+        let records = &records[1..];
         assert_eq!(records[0]["event"], "send_timing.backend");
         assert_eq!(records[0]["detail"]["requestId"], "req-timing-1");
         assert_eq!(records[0]["detail"]["backend"], "antigravity");
@@ -968,7 +1120,7 @@ mod tests {
         let sanitized = sanitize_client_report(
             &json!({
                 "requestId": "req-123",
-                "action": "send",
+                "action": "steerQueued",
                 "backend": "claude",
                 "instanceId": "claude:Ubuntu:root",
                 "threadId": "claude-abc",
@@ -977,11 +1129,16 @@ mod tests {
                 "prompt": "严禁透传的正文",
                 "totalToAcceptedMs": 412,
                 "totalToVisibleMs": 456,
+                "totalToRenderedMs": 444,
+                "totalToQueueRemovedMs": 430,
+                "reportPhase": "rendered",
+                "messageId": "queue-123",
                 "stages": {
                     "precheckMs": 12,
                     "receiptPersistMs": 8,
                     "requestMs": 390,
                     "postSyncMs": 44,
+                    "renderMs": 4,
                     "maliciousStage": 999
                 }
             }),
@@ -993,6 +1150,11 @@ mod tests {
         assert!(sanitized["stages"].get("maliciousStage").is_none());
         assert_eq!(sanitized["stages"]["requestMs"], 390);
         assert_eq!(sanitized["deviceId"], "dev-client");
+        assert_eq!(sanitized["action"], "steerQueued");
+        assert_eq!(sanitized["reportPhase"], "rendered");
+        assert_eq!(sanitized["totalToQueueRemovedMs"], 430);
+        assert_eq!(sanitized["totalToRenderedMs"], 444);
+        assert_eq!(sanitized["stages"]["renderMs"], 4);
 
         assert!(
             sanitize_client_report(
