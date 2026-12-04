@@ -160,7 +160,6 @@ function orderedRoutes(candidates = routes(), measurements = channelMeasurements
 const SECONDARY_UNSUPPORTED_PATHS = new Set([
   "/api/settings/permissions",
   "/api/settings/claude-recap",
-  "/api/settings/prompt-optimization",
   "/api/settings/instance-api",
 ]);
 
@@ -170,7 +169,8 @@ function supportsRequest(route, path, method) {
   if (!route.token) return true;
   if (SECONDARY_UNSUPPORTED_PATHS.has(pathname)
       || pathname.startsWith("/api/desktop/")
-      || pathname === "/api/settings/conversation-naming" && method !== "GET") {
+      || pathname === "/api/settings/conversation-naming" && method !== "GET"
+      || pathname === "/api/settings/prompt-optimization" && method !== "GET") {
     return false;
   }
   if (fullRequestRouting && configuration?.requestRoutingVersion === 2) return true;
@@ -221,7 +221,7 @@ export async function requestRemote(path, options, consume, measurements = chann
     throw notSubmitted("请求参数无效，操作未提交。");
   if (options.signal?.aborted) throw notSubmitted("请求已取消，操作未提交。");
   const pathname = target.pathname;
-  const read = options.method === "GET" && (["/api/session", "/api/channels", "/api/channel-events", "/api/settings/shared", "/api/settings/conversation-naming"].includes(pathname)
+  const read = options.method === "GET" && (["/api/session", "/api/channels", "/api/channel-events", "/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(pathname)
       || /^\/api\/receipts\/[a-zA-Z0-9-]{1,100}$/.test(pathname))
     || options.method === "POST" && (/^\/api\/read\/[a-zA-Z]+$/.test(pathname)
       || ["/api/workspace/context", "/api/workspace/changes", "/api/workspace/change", "/api/workspace/files", "/api/workspace/file", "/api/workspace/preview",
@@ -712,6 +712,7 @@ const WS_SECONDARY_ALLOWED_PREFIX_ACTIONS = new Set([
   "workspace/open-in-targets",
   "settings/shared",
   "settings/conversation-naming",
+  "settings/prompt-optimization",
   "settings/environments",
   "settings/instructions",
   "settings/instance",

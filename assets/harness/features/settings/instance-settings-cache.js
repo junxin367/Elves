@@ -77,7 +77,7 @@ function settingsEntryKey(id, section) {
     settingsEntries.clear(); settingsOwner = owner;
   }
   const instance = availableSessionInstances().find(instance => instance.id === id);
-  if (owner && section === "page:naming-info") return JSON.stringify([owner, section]);
+  if (owner && (section === "page:naming-info" || section === "page:prompt-opt-info")) return JSON.stringify([owner, section]);
   if (!owner || !instance || instance.error) return "";
   // 相同 ID 的 CLI 路径、WSL 用户或发行版变化后不能恢复旧配置，更不能把它当成可写的新目标。
   return JSON.stringify([owner, id, section, instance.backend, instance.environmentId,
@@ -131,7 +131,7 @@ export function cachedInstanceSettings(id, section) {
 export function invalidateInstanceSettings(id) {
   settingsEntryKey(id, "general");
   for (const entry of settingsEntries.values()) {
-    if (entry.section === "page:naming-info") continue;
+    if (entry.section === "page:naming-info" || entry.section === "page:prompt-opt-info") continue;
     if (id && entry.id !== id) continue;
     entry.stale = true; entry.blocked = true;
     entry.request?.controller.abort(); entry.request = null;
@@ -180,7 +180,7 @@ export function readInstanceSettings(id, section, options = {}) {
 }
 // 其他设置页复用相同的授权、实例、版本及在途隔离；权限组件通过注入使用，根目录组件不反向依赖业务模块。
 export function settingsPageCache(name) {
-  if (!["permissions", "instructions", "naming-models", "naming-info"].includes(name))
+  if (!["permissions", "instructions", "naming-models", "naming-info", "prompt-opt-info"].includes(name))
     throw new Error("设置缓存分类无效");
   const section = `page:${name}`;
   return {
@@ -196,15 +196,16 @@ export function settingsPageCache(name) {
     store: (id, value) => storeInstanceSettings(id, section, value),
     read(id, options = {}) {
       const backend = availableSessionInstances().find(instance => instance.id === id)?.backend;
-      const models = name === "naming-models", info = name === "naming-info";
-      const path = models ? "/api/read/models" : info ? "/api/settings/conversation-naming" : `/api/settings/${name}`;
+      const models = name === "naming-models", info = name === "naming-info", optInfo = name === "prompt-opt-info";
+      const path = models ? "/api/read/models" : info ? "/api/settings/conversation-naming" : optInfo ? "/api/settings/prompt-optimization" : `/api/settings/${name}`;
       return readSettingsEntry(id, section, options,
-        (signal, priority, force) => api(path, info ? undefined : models
+        (signal, priority, force) => api(path, (info || optInfo) ? undefined : models
           ? { instanceId: id, backend, includeAvailable: true, ...(force ? { forceReload: true } : {}) }
           : { instanceId: id }, undefined, signal, priority),
         result => models ? result.catalogComplete !== false && Array.isArray(result.data)
             && result.data.every(model => model && typeof model.model === "string")
           : info ? !!result.defaults && typeof result.defaults.systemPrompt === "string"
+          : optInfo ? !!result.defaults && !!result.defaults.prompts && typeof result.defaults.prompts.concise === "string"
           : typeof result.revision === "string" && typeof result.path === "string"
             && (name === "instructions" ? typeof result.content === "string" && typeof result.exists === "boolean"
               && (result.instanceId == null || result.instanceId === id)
@@ -239,7 +240,7 @@ subscribeSharedSettings(change => {
   const epoch = change.epoch || sharedSettingsState.epoch;
   const revision = change.instanceRevision ?? sharedSettingsState.instanceRevision;
   for (const entry of settingsEntries.values()) {
-    if (entry.section === "page:naming-info") continue;
+    if (entry.section === "page:naming-info" || entry.section === "page:prompt-opt-info") continue;
     if (change.instanceId && entry.id !== change.instanceId) continue;
     if (change.instanceId && (entry.section === "page:naming-models" && change.modelCatalogChanged === false
         || entry.section === "page:instructions" && change.instructionsChanged === false)) continue;

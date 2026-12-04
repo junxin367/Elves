@@ -84,6 +84,7 @@ mod frp_tunnel;
 mod image_adapter;
 mod image_preview;
 mod input_files;
+mod isolated_inference;
 mod queue_input;
 mod instance_settings;
 mod instances;
@@ -584,6 +585,8 @@ where
 
 impl HarnessController {
     pub fn new(state_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
+        // 启动时清扫异常退出遗留的隔离推理运行目录（codex / claude）。
+        isolated_inference::cleanup_stale_dirs(&state_dir);
         let storage = storage::Database::open(&state_dir)?;
         let devices = load_devices(&state_dir.join("remote-access-devices.json"));
         let (access_key, login_locked) = (|| -> anyhow::Result<_> {
@@ -4256,7 +4259,11 @@ fn scoped_router(
         )
         .route(
             "/api/settings/shared",
-            get(shared_settings::read).post(shared_settings::write),
+            // 共享设置业务上限为 256 KiB；POST 同时携带全量 base 与 patch 用于多端冲突检测，
+            // 单独放宽 HTTP 请求体至 640 KiB，避免大提示词模板二次保存时被外层 256 KiB DefaultBodyLimit 提前 413 拦截。
+            get(shared_settings::read)
+                .post(shared_settings::write)
+                .layer(DefaultBodyLimit::max(640 * 1024)),
         )
         .route(
             "/api/settings/claude-recap",
@@ -4264,7 +4271,7 @@ fn scoped_router(
         )
         .route(
             "/api/settings/prompt-optimization",
-            post(prompt_optimization::settings),
+            get(prompt_optimization::defaults_endpoint),
         )
         .route("/api/workspace/context", post(workspace::context))
         .route("/api/workspace/changes", post(workspace::changes))
@@ -5529,7 +5536,7 @@ fn ws_rpc_http_mapping(action: &str) -> Option<(axum::http::Method, &'static str
         "settings/instructions" => Some((Method::POST, "/api/settings/instructions")),
         "settings/permissions" => Some((Method::POST, "/api/settings/permissions")),
         "settings/claude-recap" => Some((Method::POST, "/api/settings/claude-recap")),
-        "settings/prompt-optimization" => Some((Method::POST, "/api/settings/prompt-optimization")),
+        "settings/prompt-optimization" => Some((Method::GET, "/api/settings/prompt-optimization")),
         "settings/instance" => Some((Method::POST, "/api/settings/instance")),
         "settings/instance-api" => Some((Method::POST, "/api/settings/instance-api")),
         _ => None,
@@ -5575,7 +5582,7 @@ async fn execute_ws_rpc_value(
                 permissions::claude_recap_read_value(&state, device, payload).await?
             }
             "settings/prompt-optimization" => {
-                prompt_optimization::settings_read_value(&state, device, payload).await?
+                prompt_optimization::defaults_read_value(&state, device).await?
             }
             "settings/instance" => {
                 instance_settings::settings_read_value(&state, device, payload).await?
@@ -17616,6 +17623,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                     Ok(prompt_optimization::OptimizeOutcome {
                         text: "优化结果".into(),
                         total_tokens: Some(23),
+                        isolation_mode: Some("codex_isolated_home"),
                     })
                 })
             }));
@@ -17704,13 +17712,116 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             400
         );
 
-        // 保存选定的 Codex 实例与模型
-        let mut preferences = prompt_optimization::load_preferences(directory.path()).unwrap();
-        assert_eq!(preferences.instance_id, "codex:local");
-        preferences.model = "gpt-optimizer-fixture".into();
-        preferences.reasoning_effort = "high".into();
-        preferences.include_recent_context = true;
-        prompt_optimization::save_preferences(directory.path(), &preferences).unwrap();
+        // 保存选定的 Codex 实例与模型（经统一 /api/settings/shared 写入 promptOptimization）
+        let shared_before = client
+            .get(format!("{base}/api/settings/shared"))
+            .header("Cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            shared_before["snapshot"]["settings"]["promptOptimization"]["instanceId"],
+            "codex:local"
+        );
+        let save_resp = client
+            .post(format!("{base}/api/settings/shared"))
+            .header("Origin", &base)
+            .header("Cookie", cookie)
+            .json(&json!({
+                "operation": "save",
+                "expectedRevision": shared_before["snapshot"]["revision"],
+                "base": shared_before["snapshot"]["settings"],
+                "patch": {
+                    "promptOptimization": {
+                        "instanceId": "codex:local",
+                        "model": "gpt-optimizer-fixture",
+                        "reasoningEffort": "high",
+                        "includeRecentContext": true
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), 200);
+        // 回归验证：大提示词模板（~141 KiB）二次修改时 POST /api/settings/shared 同时携带 base + patch（> 280 KiB），
+        // 不得被 Axum 默认 256 KiB DefaultBodyLimit 413 拒收。
+        let large_a = "优".repeat(16_000);
+        let large_b = "化".repeat(16_000);
+        let snap1 = save_resp.json::<Value>().await.unwrap()["snapshot"].clone();
+        let save_large_1 = client
+            .post(format!("{base}/api/settings/shared"))
+            .header("Origin", &base)
+            .header("Cookie", cookie)
+            .json(&json!({
+                "operation": "save",
+                "expectedRevision": snap1["revision"],
+                "base": snap1["settings"],
+                "patch": {
+                    "promptOptimization": {
+                        "prompts": {
+                            "concise": large_a,
+                            "structured": large_a,
+                            "coding": large_a
+                        }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(save_large_1.status(), 200);
+        let snap2 = save_large_1.json::<Value>().await.unwrap()["snapshot"].clone();
+        let save_large_2 = client
+            .post(format!("{base}/api/settings/shared"))
+            .header("Origin", &base)
+            .header("Cookie", cookie)
+            .json(&json!({
+                "operation": "save",
+                "expectedRevision": snap2["revision"],
+                "base": snap2["settings"],
+                "patch": {
+                    "promptOptimization": {
+                        "prompts": {
+                            "concise": large_b,
+                            "structured": large_b,
+                            "coding": large_b
+                        }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            save_large_2.status(),
+            200,
+            "大提示词二次修改（base+patch > 256 KiB）不得触发 HTTP 413"
+        );
+        // 恢复默认模板供后续优化推理断言使用
+        let snap3 = save_large_2.json::<Value>().await.unwrap()["snapshot"].clone();
+        let restore_resp = client
+            .post(format!("{base}/api/settings/shared"))
+            .header("Origin", &base)
+            .header("Cookie", cookie)
+            .json(&json!({
+                "operation": "save",
+                "expectedRevision": snap3["revision"],
+                "base": snap3["settings"],
+                "patch": {
+                    "promptOptimization": {
+                        "prompts": shared_before["snapshot"]["settings"]["promptOptimization"]["prompts"]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(restore_resp.status(), 200);
+        let _ = &directory;
 
         assert_eq!(
             post(start, "request-1", payload.clone(), "")
@@ -17785,7 +17896,12 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             sent["instructions"]
                 .as_str()
                 .unwrap()
-                .starts_with(preferences.prompts.concise.as_str())
+                .starts_with(
+                    shared_before["snapshot"]["settings"]["promptOptimization"]["prompts"]
+                        ["concise"]
+                        .as_str()
+                        .unwrap()
+                )
         );
         assert!(sent["userInput"].as_str().unwrap().contains("背景输入"));
         assert_eq!(
@@ -22123,6 +22239,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         for (id, action) in [
             ("set-shared", "settings/shared"),
             ("set-naming", "settings/conversation-naming"),
+            ("set-opt", "settings/prompt-optimization"),
         ] {
             ws.send(tokio_tungstenite::tungstenite::Message::Text(
                 json!({ "type": "rpc", "id": id, "action": action, "payload": {} })
@@ -22148,11 +22265,6 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 "w-inst",
                 "settings/instructions",
                 json!({"instanceId": "codex:local", "content": "forbid"}),
-            ),
-            (
-                "w-opt",
-                "settings/prompt-optimization",
-                json!({"settings": {}, "expectedRevision": "x"}),
             ),
             (
                 "w-recap",

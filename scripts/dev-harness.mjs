@@ -142,15 +142,14 @@ function rejectUpgrade(socket, status, message) {
   socket.end(body);
 }
 function allowedApi(method, path) {
-  return method === "GET" && (["/api/session", "/api/events", "/api/settings/shared", "/api/settings/conversation-naming"].includes(path)
+  return method === "GET" && (["/api/session", "/api/events", "/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(path)
     || /^\/api\/(?:receipts|images)\/[a-zA-Z0-9_-]+$/.test(path))
-    // 设置仅转发固定路径，优化配置与环境、指令共用正式后端的登录和写权限校验。
+    // 设置仅转发固定路径，优化配置经 /api/settings/shared 保存，只读默认值经 GET /api/settings/prompt-optimization 读取。
     || method === "POST" && (["/api/connect", "/api/logout", "/api/workspace/context", "/api/workspace/changes", "/api/workspace/change", "/api/workspace/files", "/api/workspace/file", "/api/workspace/open-browser",
       "/api/workspace/open-in-targets", "/api/workspace/open-in",
       "/api/settings/environments", "/api/settings/instructions", "/api/settings/permissions",
       "/api/settings/instance", "/api/settings/claude-recap",
-      "/api/settings/shared",
-      "/api/settings/prompt-optimization"].includes(path)
+      "/api/settings/shared"].includes(path)
       || /^\/api\/(?:read|action|management)\/[a-zA-Z][a-zA-Z0-9_-]*$/.test(path));
 }
 function mappedCookie(req) {

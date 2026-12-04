@@ -12,8 +12,10 @@ use tokio::sync::Mutex;
 
 use super::{ApiError, HarnessAuthorization, HarnessController, WebState, permissions};
 
-const MAX_BYTES: usize = 64 * 1024;
-const MAX_REVISION: u64 = 9_007_199_254_740_991;
+// 用户确认将提示词优化配置并入 shared_settings：3 份风格提示词各最高 20,000 中文字符（UTF-8 最坏约 180 KiB）
+// 叠加会话命名系统提示词与其余共享偏好，原 64 KiB 上限会误拦截合法保存，因此将上限调整为 256 KiB。
+pub(crate) const MAX_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_REVISION: u64 = 9_007_199_254_740_991;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -33,6 +35,8 @@ impl Default for Document {
 pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
     let document: Document = serde_json::from_value(value.clone())?;
     anyhow::ensure!(document.revision <= MAX_REVISION, "共享设置修订号无效");
+    let encoded_len = serde_json::to_vec(&document)?.len();
+    anyhow::ensure!(encoded_len <= MAX_BYTES, "共享设置超过 256 KiB");
     effective(&document.values)?;
     Ok(())
 }
@@ -48,7 +52,8 @@ pub(super) fn defaults() -> Value {
         "sidebar":{"mode":null,"chats":null,"projects":null,"pinned":null,"showPinned":false},
         "newChat":{},
         "notifications":{"enabled":false,"approval":true,"question":true,"completed":true,"failed":false},
-        "conversationNaming":super::conversation_naming::Settings::default()
+        "conversationNaming":super::conversation_naming::Settings::default(),
+        "promptOptimization":super::prompt_optimization::PromptOptimizationSettings::default()
     })
 }
 
@@ -86,6 +91,7 @@ fn validate(value: &Value) -> Result<(), ApiError> {
             "newChat",
             "notifications",
             "conversationNaming",
+            "promptOptimization",
         ],
     ) || !value["conversationWidth"]
         .as_u64()
@@ -110,7 +116,8 @@ fn validate(value: &Value) -> Result<(), ApiError> {
         }
     }
     let filter = &value["sessionFilter"];
-    super::conversation_naming::validate(&value["conversationNaming"])?;
+    super::conversation_naming::validate(&value["conversationNaming"], false)?;
+    super::prompt_optimization::validate_settings(&value["promptOptimization"], false)?;
     if filter != "all"
         && !filter.as_array().is_some_and(|ids| {
             !ids.is_empty()
@@ -244,6 +251,12 @@ fn effective(values: &Value) -> Result<Value, ApiError> {
         result["conversationNaming"]["systemPrompt"] =
             json!(super::conversation_naming::DEFAULT_PROMPT);
     }
+    if let Ok(normalized) =
+        super::prompt_optimization::validate_settings(&result["promptOptimization"], false)
+        && let Ok(encoded) = serde_json::to_value(&normalized)
+    {
+        result["promptOptimization"] = encoded;
+    }
     validate(&result)?;
     Ok(result)
 }
@@ -369,6 +382,11 @@ impl SharedSettings {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> Result<Value, ApiError> {
+        // 必须在执行任何外部实例/环境探测前完成鉴权与动态只读核验，防止撤销令牌或只读态先触发环境扫描或误返回 400/409。
+        authorization
+            .check()
+            .await
+            .map_err(super::authorization_error)?;
         let patch = &payload["patch"];
         if patch["conversationNaming"].get("refreshEveryTurns").is_some() {
             return Err(ApiError::new(409, "命名更新触发阈值已升级，请刷新设置页后重新保存"));
@@ -376,7 +394,7 @@ impl SharedSettings {
         if !patch.as_object().is_some_and(|object| !object.is_empty())
             || serde_json::to_vec(patch).unwrap().len() > MAX_BYTES
         {
-            return Err(ApiError::new(400, "共享设置修改内容无效或超过 64 KiB"));
+            return Err(ApiError::new(400, "共享设置修改内容无效或超过 256 KiB"));
         }
         let initialize = payload["operation"] == "initialize";
         if !initialize && payload["operation"] != "save" {
@@ -385,6 +403,33 @@ impl SharedSettings {
         let expected = payload["expectedRevision"]
             .as_u64()
             .ok_or_else(|| ApiError::new(400, "缺少共享设置版本"))?;
+        // 若本次显式保存提示词优化设置，在持锁前先解析目标实例（patch 显式提供或沿用当前已存实例）并核对可用性，
+        // 避免在 serial 锁内等待环境探测，也防止旧实例失效后仅改 model/style 绕过可用性检查；
+        // 持锁后会复核合并后的最终 instanceId 仍与此处验证值一致，彻底闭合 TOCTOU 窗口。
+        let mut verified_opt_instance: Option<String> = None;
+        if !initialize && let Some(opt_patch) = patch.get("promptOptimization") {
+            let opt_obj = opt_patch
+                .as_object()
+                .ok_or_else(|| ApiError::new(400, "提示词优化设置字段无效"))?;
+            let target_instance = if let Some(raw_id) = opt_obj.get("instanceId") {
+                raw_id
+                    .as_str()
+                    .map(|s| s.trim().to_owned())
+                    .ok_or_else(|| ApiError::new(400, "提示词优化仅支持 Codex 或 Claude 实例"))?
+            } else {
+                let current_snap = self.snapshot().await?;
+                current_snap["settings"]["promptOptimization"]["instanceId"]
+                    .as_str()
+                    .unwrap_or(super::prompt_optimization::DEFAULT_INSTANCE_ID)
+                    .to_owned()
+            };
+            super::prompt_optimization::resolve_target_engine(
+                &authorization.controller,
+                &target_instance,
+            )
+            .await?;
+            verified_opt_instance = Some(target_instance);
+        }
         // 命名配置保存与最终标题写回互斥；锁顺序固定为配置锁、共享文件锁，保存完成后不再落入旧配置结果。
         let _naming_configuration = if patch.get("conversationNaming").is_some() {
             Some(
@@ -414,11 +459,23 @@ impl SharedSettings {
             && ["instanceId", "model"].iter().any(|key| {
                 payload["base"]["conversationNaming"][*key] != current["conversationNaming"][*key]
             });
+        // 提示词优化的实例、模型与思考深度成组关联：防止旧端基于旧版本把另一实例的模型或档位并入新实例。
+        let prompt_opt_target_patch = changes.iter().any(|(path, _)| {
+            path.first().is_some_and(|key| key == "promptOptimization")
+                && path.get(1).is_some_and(|key| {
+                    matches!(key.as_str(), "instanceId" | "model" | "reasoningEffort")
+                })
+        });
+        let prompt_opt_target_conflict = prompt_opt_target_patch
+            && ["instanceId", "model", "reasoningEffort"].iter().any(|key| {
+                payload["base"]["promptOptimization"][*key] != current["promptOptimization"][*key]
+            });
         // 多端仅提交显式修改的叶子字段；旧版本可合并不冲突字段，同一字段被其他端修改时返回冲突，不自动覆盖。
         if expected > document.revision
             || !initialize
                 && expected != document.revision
                 && (naming_target_conflict
+                    || prompt_opt_target_conflict
                     || changes
                         .iter()
                         .any(|(path, _)| at(&payload["base"], path) != at(&current, path)))
@@ -430,11 +487,12 @@ impl SharedSettings {
         }
         let before = document.values.clone();
         for (path, value) in changes {
-            // 空实例映射表示明确关闭全部；模型和等级按实例成对迁移，不能被后来客户端的旧值拆散。
+            // 空实例映射表示明确关闭全部；模型和等级按实例成对迁移，不能被后来客户端的旧值拆散；
+            // promptOptimization 同样作为原子配置组保护，避免 initialize 把另一实例的思考深度混入已有配置。
             let group_initialized = initialize
                 && (matches!(
                     path.first().map(String::as_str),
-                    Some("sessionInstances" | "notifications")
+                    Some("sessionInstances" | "notifications" | "promptOptimization")
                 ) && before.get(&path[0]).is_some()
                     || path.first().is_some_and(|key| key == "newChat")
                         && (path.len() > 1 && at(&before, &path[..2]).is_some()
@@ -445,7 +503,44 @@ impl SharedSettings {
                 put(&mut document.values, &path, value);
             }
         }
-        effective(&document.values)?;
+        let next_effective = effective(&document.values)?;
+        if !initialize && patch.get("conversationNaming").is_some() {
+            // 显式保存会话命名配置时拒绝启用 Antigravity 命名引擎（读取历史存档允许通过以防升级锁死）。
+            super::conversation_naming::validate(&next_effective["conversationNaming"], true)?;
+        }
+        if !initialize && patch.get("promptOptimization").is_some() {
+            // 用户要求保存提示词优化设置时必须显式选定非空模型，并同步落盘规范化后的字段值。
+            let normalized = super::prompt_optimization::validate_settings(
+                &next_effective["promptOptimization"],
+                true,
+            )?;
+            if let Some(verified) = verified_opt_instance.as_deref()
+                && normalized.instance_id != verified
+            {
+                return Err(ApiError::new(
+                    409,
+                    "设置已在其他客户端更新，请重新读取后再修改",
+                ));
+            }
+            if let Some(opt_obj) = document
+                .values
+                .get_mut("promptOptimization")
+                .and_then(Value::as_object_mut)
+            {
+                if opt_obj.contains_key("instanceId") {
+                    opt_obj.insert("instanceId".into(), json!(normalized.instance_id));
+                }
+                if opt_obj.contains_key("model") {
+                    opt_obj.insert("model".into(), json!(normalized.model));
+                }
+                if opt_obj.contains_key("reasoningEffort") {
+                    opt_obj.insert("reasoningEffort".into(), json!(normalized.reasoning_effort));
+                }
+                if opt_obj.contains_key("style") {
+                    opt_obj.insert("style".into(), json!(normalized.style));
+                }
+            }
+        }
         if document.values != before {
             // 网页与 Android 共用整数版本；保持在 JavaScript 可精确表示的 53 位范围内。
             document.revision = document
@@ -455,7 +550,7 @@ impl SharedSettings {
                 .ok_or_else(|| ApiError::new(409, "共享设置版本已达上限"))?;
             let output = serde_json::to_string(&document).unwrap();
             if output.len() > MAX_BYTES {
-                return Err(ApiError::new(413, "共享设置超过 64 KiB"));
+                return Err(ApiError::new(413, "共享设置超过 256 KiB"));
             }
             let permit = authorization
                 .prepare_dispatch()
@@ -842,6 +937,194 @@ mod shared_settings_development {
                 "antigravity:local".to_owned(),
                 "antigravity:wsl:enabled".to_owned(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_optimization_shares_settings_enforces_target_conflicts_and_supports_256kib() {
+        let (_directory, auth) = fixture().await;
+        let settings = &auth.controller.shared_settings;
+        let initial = settings.snapshot().await.unwrap();
+        assert_eq!(
+            initial["settings"]["promptOptimization"]["instanceId"],
+            "codex:local"
+        );
+        assert_eq!(initial["settings"]["promptOptimization"]["model"], "");
+
+        // 1) 空模型或 Antigravity 实例在 save 时被拒绝
+        let empty_model = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": initial["revision"],
+                    "base": initial["settings"],
+                    "patch": {"promptOptimization": {"style": "coding"}}
+                }),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(empty_model.code, 400);
+
+        let agy_rejected = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": initial["revision"],
+                    "base": initial["settings"],
+                    "patch": {"promptOptimization": {"instanceId": "antigravity:local", "model": "gemini-4"}}
+                }),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(agy_rejected.code, 400);
+
+        // 2) 合法 Codex 配置可保存，且无关字段可基于旧修订合并，目标组(instanceId/model/reasoningEffort)冲突返回 409
+        let first = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": initial["revision"],
+                    "base": initial["settings"],
+                    "patch": {
+                        "promptOptimization": {
+                            "instanceId": "codex:local",
+                            "model": "gpt-5.4",
+                            "reasoningEffort": "high"
+                        }
+                    }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["settings"]["promptOptimization"]["model"], "gpt-5.4");
+
+        // 另一端基于 initial 修改 style/includeRecentContext（不冲突）应合并成功
+        let merged = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": initial["revision"],
+                    "base": initial["settings"],
+                    "patch": {
+                        "promptOptimization": {
+                            "style": "coding",
+                            "includeRecentContext": true
+                        }
+                    }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged["settings"]["promptOptimization"]["model"], "gpt-5.4");
+        assert_eq!(merged["settings"]["promptOptimization"]["style"], "coding");
+        assert_eq!(
+            merged["settings"]["promptOptimization"]["includeRecentContext"],
+            true
+        );
+
+        // 旧端修改同组 reasoningEffort 必须触发 409 冲突
+        let conflict = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": initial["revision"],
+                    "base": initial["settings"],
+                    "patch": {"promptOptimization": {"reasoningEffort": "low"}}
+                }),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code, 409);
+
+        // 3) 3 份各 10,000 中文字符（约 90 KiB UTF-8，超过旧 64 KiB 上限）应可在 256 KiB 新上限内正常保存
+        let long_cn = "优".repeat(10_000);
+        let saved_large = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": merged["revision"],
+                    "base": merged["settings"],
+                    "patch": {
+                        "promptOptimization": {
+                            "prompts": {
+                                "concise": long_cn,
+                                "structured": long_cn,
+                                "coding": long_cn
+                            }
+                        }
+                    }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            saved_large["settings"]["promptOptimization"]["prompts"]["coding"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            10_000
+        );
+
+        // 4) 历史已存 enabled && antigravity:* 命名配置必须可读且允许用户切回 Codex 自救，但新保存必须拒绝
+        let legacy_agy_doc = json!({
+            "revision": 10,
+            "values": {
+                "conversationNaming": {
+                    "enabled": true,
+                    "instanceId": "antigravity:local",
+                    "model": "gemini-4-neon"
+                }
+            }
+        });
+        assert!(validate_storage(&legacy_agy_doc).is_ok());
+        crate::storage::test_write(
+            _directory.path(),
+            crate::storage::Domain::SharedSettings,
+            &serde_json::to_vec(&legacy_agy_doc).unwrap(),
+        )
+        .unwrap();
+        let recovered_snap = settings.snapshot().await.unwrap();
+        assert_eq!(
+            recovered_snap["settings"]["conversationNaming"]["instanceId"],
+            "antigravity:local"
+        );
+        // 试图继续以 antigravity:* 启用保存被拒绝（400）
+        let agy_naming_err = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": recovered_snap["revision"],
+                    "base": recovered_snap["settings"],
+                    "patch": {"conversationNaming": {"maxTitleChars": 40}}
+                }),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(agy_naming_err.code, 400);
+        // 用户切回 codex:local 可正常自救保存
+        let fixed_naming = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": recovered_snap["revision"],
+                    "base": recovered_snap["settings"],
+                    "patch": {"conversationNaming": {"instanceId": "codex:local", "model": "gpt-5.4"}}
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fixed_naming["settings"]["conversationNaming"]["instanceId"],
+            "codex:local"
         );
     }
 }

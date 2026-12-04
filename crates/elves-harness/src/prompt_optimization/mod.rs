@@ -1,5 +1,5 @@
-//! 提示词优化：按所选 Codex / Claude 实例独立执行无工具重写，不直连代理管理器、不保留旧格式兼容。
-mod inference;
+//! 提示词优化：按所选 Codex / Claude 实例经统一 `isolated_inference` 引擎独立执行无工具重写；
+//! 配置统一持久化于 SQLite `shared_settings`（`values.promptOptimization`），运行时不保留旧独立文件兼容代码。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -9,18 +9,20 @@ use std::time::{Duration, Instant};
 use futures_util::future::{AbortHandle, Abortable};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
-use super::claude::WslConfig;
+use super::isolated_inference::{self, Caller, Target};
 use super::{ApiError, HarnessAuthorization, HarnessController, WebState};
 
-const PREFERENCES_FILE: &str = "prompt-optimize-settings.json";
 const MAX_REQUESTS: usize = 64;
+const MAX_CONCURRENT_INFERENCES: usize = 4;
 const RETENTION: Duration = Duration::from_secs(600);
 const MAX_MODEL_CHARS: usize = 256;
 const MAX_SYSTEM_PROMPT_CHARS: usize = 20_000;
 const MAX_INPUT_CHARS: usize = 100_000;
 const MAX_RECENT_CONTEXT_CHARS: usize = 100_000;
 const MAX_ERROR_CHARS: usize = 600;
+const MAX_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(crate) const DEFAULT_INSTANCE_ID: &str = "codex:local";
 pub(crate) const ERROR_CODE_MODEL_REQUIRED: &str = "model_required";
@@ -90,7 +92,8 @@ impl PromptTemplates {
     }
 }
 
-/// 提示词优化持久化配置：默认选中本机 Codex（`codex:local`），仅允许 Codex 与 Claude 实例，不保留旧版代理格式兼容。
+/// 提示词优化持久化配置：统一保存在 SQLite `shared_settings`（`values.promptOptimization`），
+/// 默认选中本机 Codex（`codex:local`），仅允许 Codex 与 Claude 实例；历史独立文件由安装器 `storage_upgrade` 迁移。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PromptOptimizationSettings {
@@ -129,26 +132,20 @@ pub(super) struct EffectiveRequest {
 pub(super) struct OptimizeOutcome {
     pub text: String,
     pub total_tokens: Option<u64>,
+    pub isolation_mode: Option<&'static str>,
 }
 
-enum TargetEngine {
-    Codex,
-    Claude(WslConfig),
-}
-
-impl TargetEngine {
-    fn backend_name(&self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Claude(_) => "claude",
-        }
+fn target_backend_name(target: &Target) -> &'static str {
+    match target {
+        Target::Codex => "codex",
+        Target::Claude(_) => "claude",
     }
+}
 
-    fn transport_label(&self) -> &'static str {
-        match self {
-            Self::Codex => "codex-app-server",
-            Self::Claude(_) => "claude-cli",
-        }
+fn target_transport_label(target: &Target) -> &'static str {
+    match target {
+        Target::Codex => "codex-app-server",
+        Target::Claude(_) => "claude-cli",
     }
 }
 
@@ -160,7 +157,7 @@ fn valid_instance_id_format(id: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b":_-".contains(&byte))
 }
 
-fn validate_settings(
+pub(crate) fn validate_settings(
     value: &Value,
     require_model: bool,
 ) -> Result<PromptOptimizationSettings, ApiError> {
@@ -216,37 +213,6 @@ fn validate_settings(
         }
     }
     Ok(settings)
-}
-
-pub(crate) fn load_preferences(directory: &Path) -> anyhow::Result<PromptOptimizationSettings> {
-    match std::fs::read(directory.join(PREFERENCES_FILE)) {
-        Ok(bytes) => {
-            // 不保留旧代理版偏好迁移代码：若文件不符合新 schema，直接回退为默认配置（默认选中 Codex），待下次保存覆盖。
-            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-                return Ok(PromptOptimizationSettings::default());
-            };
-            match validate_settings(&value, false) {
-                Ok(settings) => Ok(settings),
-                Err(_) => Ok(PromptOptimizationSettings::default()),
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(PromptOptimizationSettings::default())
-        }
-        Err(error) => Err(error).map_err(anyhow::Error::from),
-    }
-}
-
-pub(crate) fn save_preferences(
-    directory: &Path,
-    settings: &PromptOptimizationSettings,
-) -> anyhow::Result<()> {
-    let encoded = serde_json::to_vec(settings)?;
-    crate::settings::atomic_write(&directory.join(PREFERENCES_FILE), &encoded)
-}
-
-fn preferences_revision(settings: &PromptOptimizationSettings) -> String {
-    super::hash(&serde_json::to_string(settings).unwrap_or_default())
 }
 
 fn timeout_for_effort(effort: &str) -> Duration {
@@ -362,12 +328,12 @@ fn compact_text(input: &str, max_chars: usize) -> String {
         .collect()
 }
 
-async fn resolve_target_engine(
+pub(crate) async fn resolve_target_engine(
     controller: &HarnessController,
     instance_id: &str,
-) -> Result<TargetEngine, ApiError> {
+) -> Result<Target, ApiError> {
     if instance_id == DEFAULT_INSTANCE_ID {
-        return Ok(TargetEngine::Codex);
+        return Ok(Target::Codex);
     }
     if instance_id.starts_with("claude:") {
         let config = controller
@@ -378,101 +344,36 @@ async fn resolve_target_engine(
                     .downcast::<ApiError>()
                     .unwrap_or_else(|e| ApiError::new(409, e.to_string()))
             })?;
-        return Ok(TargetEngine::Claude(config));
+        return Ok(Target::Claude(config));
     }
     Err(ApiError::new(400, "提示词优化仅支持 Codex 或 Claude 实例"))
 }
 
-async fn settings_inner(
+/// 纯只读端点：返回提示词优化默认模板与默认配置（供“恢复默认”与前端缓存复用），
+/// 读写配置统一走 `/api/settings/shared`（`promptOptimization` 字段）。
+pub(super) async fn defaults_read_value(
     state: &WebState,
     device: crate::Device,
-    payload: Value,
-    read_only_channel: bool,
 ) -> Result<Value, ApiError> {
-    let writing = payload.get("settings").is_some();
-    if writing && read_only_channel {
-        return Err(ApiError::new(400, "只读通道不支持修改提示词优化设置"));
-    }
-    if writing && state.settings.read_only {
-        return Err(ApiError::new(403, "当前为只读访问"));
-    }
-    let object = payload
-        .as_object()
-        .ok_or_else(|| ApiError::new(400, "优化设置参数无效"))?;
-    if object
-        .keys()
-        .any(|key| !["settings", "expectedRevision"].contains(&key.as_str()))
-    {
-        return Err(ApiError::new(400, "优化设置包含不支持的字段"));
-    }
-
-    let directory = &state.controller.state_dir;
-    let mut authorization = state.controller.authorization(device, None);
-    let mut preferences =
-        load_preferences(directory).map_err(|e| ApiError::new(500, e.to_string()))?;
-    let revision = preferences_revision(&preferences);
-
-    if writing {
-        if payload["expectedRevision"].as_str() != Some(revision.as_str()) {
-            return Err(ApiError::new(
-                409,
-                "提示词优化设置已变化，请重新打开设置后保存",
-            ));
-        }
-        let validated = validate_settings(&payload["settings"], true)?;
-        // 保存前核对目标实例可用性（Codex 本机或已就绪的 WSL Claude），杜绝写入无效或不支持实例。
-        resolve_target_engine(&state.controller, &validated.instance_id).await?;
-        authorization.write_action = Some("savePromptOptimizationSettings".into());
-        let permit = authorization
-            .prepare_dispatch()
-            .await
-            .map_err(super::authorization_error)?;
-        permit
-            .commit(|| {
-                if preferences_revision(&load_preferences(directory)?) != revision {
-                    return Err(
-                        ApiError::new(409, "提示词优化设置已变化，请重新打开设置后保存").into(),
-                    );
-                }
-                save_preferences(directory, &validated).map_err(|_| {
-                    ApiError::new(500, "无法保存提示词优化设置，请检查本机配置目录的写入权限")
-                        .into()
-                })
-            })
-            .map_err(super::authorization_error)?;
-        preferences =
-            load_preferences(directory).map_err(|e| ApiError::new(500, e.to_string()))?;
-    }
-
+    let authorization = state.controller.authorization(device, None);
     authorization
         .check()
         .await
         .map_err(super::authorization_error)?;
     Ok(json!({
         "ok": true,
-        "settings": preferences,
-        "revision": preferences_revision(&preferences),
         "defaults": PromptOptimizationSettings::default()
     }))
 }
 
-pub(super) async fn settings_read_value(
-    state: &WebState,
-    device: crate::Device,
-    payload: Value,
-) -> Result<Value, ApiError> {
-    settings_inner(state, device, payload, true).await
-}
-
-pub(super) async fn settings(
+pub(super) async fn defaults_endpoint(
     axum::extract::State(state): axum::extract::State<WebState>,
     headers: axum::http::HeaderMap,
-    axum::Json(payload): axum::Json<Value>,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
 
     let device = super::authorized(&state, &headers).await?;
-    let value = settings_inner(&state, device, payload, false).await?;
+    let value = defaults_read_value(&state, device).await?;
     Ok(([("Cache-Control", "no-store")], axum::Json(value)).into_response())
 }
 
@@ -492,11 +393,22 @@ type TestRunnerFn = Arc<
         + Sync,
 >;
 
-#[derive(Default)]
 pub(super) struct RemotePromptOptimization {
     requests: Mutex<HashMap<String, Request>>,
+    slots: Arc<Semaphore>,
     #[cfg(test)]
     test_runner: Mutex<Option<TestRunnerFn>>,
+}
+
+impl Default for RemotePromptOptimization {
+    fn default() -> Self {
+        Self {
+            requests: Mutex::new(HashMap::new()),
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_INFERENCES)),
+            #[cfg(test)]
+            test_runner: Mutex::new(None),
+        }
+    }
 }
 
 impl RemotePromptOptimization {
@@ -538,6 +450,7 @@ impl RemotePromptOptimization {
                 if let Some(request) = requests.get_mut(id) {
                     if let Some(abort) = request.abort.take() {
                         abort.abort();
+                        request.created_at = Instant::now();
                         request.result = json!({"ok": true, "state": "cancelled"});
                     }
                     return Ok(request.result.clone());
@@ -565,10 +478,17 @@ impl RemotePromptOptimization {
             }
         }
 
-        let preferences = match load_preferences(directory) {
+        let snapshot = match authorization.controller.shared_settings.snapshot().await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return Ok(json!({"ok": false, "code": error.code, "message": error.message}));
+            }
+        };
+        let preferences = match validate_settings(&snapshot["settings"]["promptOptimization"], false)
+        {
             Ok(pref) => pref,
             Err(error) => {
-                return Ok(json!({"ok": false, "code": 500, "message": error.to_string()}));
+                return Ok(json!({"ok": false, "code": error.code, "message": error.message}));
             }
         };
         // 用户要求：首次未手动选择模型时，直接通知前端打开弹窗让用户选择模型，不做隐式兜底执行。
@@ -586,13 +506,15 @@ impl RemotePromptOptimization {
                 return Ok(json!({"ok": false, "code": error.code, "message": error.message}));
             }
         };
-        let target = match resolve_target_engine(&authorization.controller, &effective.instance_id).await {
+        let target = match resolve_target_engine(&authorization.controller, &effective.instance_id)
+            .await
+        {
             Ok(target) => target,
             Err(error) => {
                 return Ok(json!({"ok": false, "code": error.code, "message": error.message}));
             }
         };
-        super::execution::transport(target.transport_label(), action, false);
+        super::execution::transport(target_transport_label(&target), action, false);
 
         let (abort, registration) = AbortHandle::new_pair();
         let result = json!({"ok": true, "state": "pending"});
@@ -620,11 +542,13 @@ impl RemotePromptOptimization {
 
         let state = Arc::downgrade(self);
         let authorization = authorization.clone();
+        let state_dir = directory.to_path_buf();
+        let slots = self.slots.clone();
         let id = id.to_string();
         #[cfg(test)]
         let test_runner = self.test_runner.lock().unwrap().clone();
         super::execution::spawn_inherited(async move {
-            let backend = target.backend_name();
+            let backend = target_backend_name(&target);
             let timeout = timeout_for_effort(&effective.reasoning_effort);
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "prompt_optimize.started",
@@ -645,19 +569,37 @@ impl RemotePromptOptimization {
 
             let outcome = Abortable::new(
                 async {
-                    authorization.check().await?;
+                    let _permit = slots
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| (anyhow::anyhow!("提示词优化并发控制器已关闭"), None))?;
+                    authorization.check().await.map_err(|err| (err, None))?;
                     #[cfg(test)]
                     if let Some(runner) = test_runner {
-                        return runner(effective).await;
+                        return runner(effective).await.map_err(|err| (err, None));
                     }
-                    match target {
-                        TargetEngine::Codex => {
-                            inference::codex(&effective, timeout, &authorization).await
-                        }
-                        TargetEngine::Claude(config) => {
-                            inference::claude(&config, &effective, timeout, &authorization).await
-                        }
-                    }
+                    let iso_request = isolated_inference::Request {
+                        caller: Caller::PromptOptimize,
+                        model: effective.model,
+                        reasoning_effort: (!effective.reasoning_effort.is_empty())
+                            .then_some(effective.reasoning_effort),
+                        system_prompt: effective.instructions,
+                        user_input: effective.user_input,
+                        output_schema: None,
+                        timeout,
+                        max_output_bytes: MAX_OUTPUT_BYTES,
+                    };
+                    isolated_inference::run(&state_dir, &target, &iso_request, &authorization)
+                        .await
+                        .map(|out| OptimizeOutcome {
+                            text: out.text,
+                            total_tokens: out.total_tokens,
+                            isolation_mode: Some(out.isolation_mode.as_str()),
+                        })
+                        .map_err(|dispatch_err| {
+                            let mode = dispatch_err.isolation_mode.map(|m| m.as_str());
+                            (dispatch_err.error, mode)
+                        })
                 },
                 registration,
             )
@@ -688,6 +630,8 @@ impl RemotePromptOptimization {
                                 "backend": backend,
                                 "model": model_for_log,
                                 "reasoningEffort": effort_for_log,
+                                "isolationMode": outcome.isolation_mode,
+                                "error": "优化响应没有可写入的文本",
                             }),
                         );
                         json!({"ok": true, "state": "failed", "message": "优化响应没有可写入的文本"})
@@ -700,6 +644,7 @@ impl RemotePromptOptimization {
                                 "backend": backend,
                                 "model": model_for_log,
                                 "reasoningEffort": effort_for_log,
+                                "isolationMode": outcome.isolation_mode,
                                 "totalTokens": outcome.total_tokens,
                             }),
                         );
@@ -711,7 +656,8 @@ impl RemotePromptOptimization {
                         })
                     }
                 }
-                Ok(Err(error)) => {
+                Ok(Err((error, isolation_mode))) => {
+                    let compact_err = compact_text(&error.to_string(), MAX_ERROR_CHARS);
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "prompt_optimize.failed",
                         json!({
@@ -720,12 +666,14 @@ impl RemotePromptOptimization {
                             "backend": backend,
                             "model": model_for_log,
                             "reasoningEffort": effort_for_log,
+                            "isolationMode": isolation_mode,
+                            "error": compact_err,
                         }),
                     );
                     json!({
                         "ok": true,
                         "state": "failed",
-                        "message": compact_text(&error.to_string(), MAX_ERROR_CHARS)
+                        "message": compact_err
                     })
                 }
             };
@@ -738,6 +686,8 @@ impl RemotePromptOptimization {
                 if let Some(request) = requests.get_mut(&id)
                     && request.abort.take().is_some()
                 {
+                    // 终态落定后刷新保留起点，避免长耗时（排队 + 推理 >= 600s）任务在首次轮询时即被 RETENTION 驱逐返回 404。
+                    request.created_at = Instant::now();
                     request.result = final_result;
                 }
             }
@@ -768,26 +718,11 @@ impl Drop for RemotePromptOptimization {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Json, body::to_bytes, extract::State, http::HeaderMap};
+    use axum::{body::to_bytes, extract::State, http::HeaderMap};
 
     #[tokio::test]
-    async fn prompt_optimization_settings_default_to_codex_reject_antigravity_and_drop_legacy_schema() {
-        let (directory, authorization) = super::super::tests::service_dispatch_fixture().await;
-        // 写入不含 instanceId、带旧 version 的历史文件：不迁移旧字段，直接回退为默认 Codex 配置。
-        std::fs::write(
-            directory.path().join(PREFERENCES_FILE),
-            serde_json::to_vec(&json!({
-                "version": 4,
-                "model": "legacy-relay-model",
-                "reasoningEffort": "medium",
-                "style": "concise",
-                "includeRecentContext": true,
-                "prompts": { "concise": "old", "structured": "old", "coding": "old" }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
+    async fn prompt_optimization_defaults_endpoint_requires_auth_and_returns_templates() {
+        let (_directory, authorization) = super::super::tests::service_dispatch_fixture().await;
         let state = WebState {
             desktop: false,
             controller: authorization.controller.clone(),
@@ -804,17 +739,15 @@ mod tests {
             .unwrap(),
         );
 
-        let response = settings(State(state.clone()), headers.clone(), Json(json!({})))
+        let response = defaults_endpoint(State(state.clone()), headers)
             .await
             .unwrap();
         let value: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 256 * 1024).await.unwrap())
                 .unwrap();
         assert_eq!(value["ok"], true);
-        assert_eq!(value["settings"]["instanceId"], "codex:local");
-        assert_eq!(value["settings"]["model"], "");
-        assert!(value.get("supplier").is_none());
-        assert!(value.get("models").is_none());
+        assert_eq!(value["defaults"]["instanceId"], "codex:local");
+        assert_eq!(value["defaults"]["model"], "");
         assert!(
             value["defaults"]["prompts"]["coding"]
                 .as_str()
@@ -822,185 +755,29 @@ mod tests {
                 .contains("软件工程")
         );
 
-        // 拒绝 Antigravity 实例
-        let mut agy_pref = value["defaults"].clone();
-        agy_pref["instanceId"] = json!("antigravity:local");
-        agy_pref["model"] = json!("gemini-4-neon");
-        let rejected = settings(
-            State(state.clone()),
-            headers.clone(),
-            Json(json!({"settings": agy_pref, "expectedRevision": value["revision"]})),
-        )
-        .await
-        .err()
-        .unwrap();
-        assert_eq!(rejected.code, 400);
-
-        // 拒绝空模型保存
-        let empty_model = value["defaults"].clone();
-        let rejected = settings(
-            State(state.clone()),
-            headers.clone(),
-            Json(json!({"settings": empty_model, "expectedRevision": value["revision"]})),
-        )
-        .await
-        .err()
-        .unwrap();
-        assert_eq!(rejected.code, 400);
-
-        // 合法 Codex 配置可正常保存，版本冲突 409，只读 403，未授权 401
-        let mut preferences = value["defaults"].clone();
-        preferences["instanceId"] = json!("codex:local");
-        preferences["model"] = json!("gpt-6-luna");
-        preferences["reasoningEffort"] = json!("high");
-        preferences["style"] = json!("coding");
-        preferences["includeRecentContext"] = json!(true);
-        let payload = json!({"settings": preferences, "expectedRevision": value["revision"]});
-        let response = settings(State(state.clone()), headers.clone(), Json(payload.clone()))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let saved = load_preferences(directory.path()).unwrap();
-        assert_eq!(saved.instance_id, "codex:local");
-        assert_eq!(saved.model, "gpt-6-luna");
-        assert_eq!(saved.style, "coding");
-        assert!(saved.include_recent_context);
-
-        let stale = settings(State(state.clone()), headers.clone(), Json(payload.clone()))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(stale.code, 409);
-
-        let mut read_only = state.clone();
-        read_only.settings.read_only = true;
-        let denied = settings(State(read_only), headers.clone(), Json(payload))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(denied.code, 403);
-
-        let denied = settings(State(state), HeaderMap::new(), Json(json!({})))
+        let denied = defaults_endpoint(State(state), HeaderMap::new())
             .await
             .err()
             .unwrap();
         assert_eq!(denied.code, 401);
     }
 
-    #[tokio::test]
-    async fn codex_isolated_inference_uses_prompt_optimize_originator_and_strips_tools() {
-        let (_directory, authorization) = super::super::tests::service_dispatch_fixture().await;
-        let script = r#"
-const rl = require('readline').createInterface({ input: process.stdin });
-let captured = {};
-rl.on('line', line => {
-  const msg = JSON.parse(line);
-  if (msg.method === 'initialize') {
-    captured.init = msg.params;
-    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
-  } else if (msg.method === 'config/read') {
-    process.stdout.write(JSON.stringify({ id: msg.id, result: { config: { mcp_servers: { demo: { enabled: true } } } } }) + '\n');
-  } else if (msg.method === 'thread/start') {
-    captured.thread = msg.params;
-    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'opt-thread-1' } } }) + '\n');
-  } else if (msg.method === 'turn/start') {
-    captured.turn = msg.params;
-    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-1', items: [] } } }) + '\n');
-    process.stdout.write(JSON.stringify({ method: 'thread/tokenUsage/updated', params: { threadId: 'opt-thread-1', tokenUsage: { last: { totalTokens: 42 } } } }) + '\n');
-    process.stdout.write(JSON.stringify({ method: 'item/completed', params: { threadId: 'opt-thread-1', item: { type: 'agentMessage', text: '```text\n' + JSON.stringify({
-      client: captured.init.clientInfo.name,
-      source: captured.thread.threadSource,
-      mcpDisabled: captured.thread.config.mcp_servers.demo.enabled === false,
-      effort: captured.turn.effort,
-      hasInstrPrefix: captured.thread.baseInstructions.startsWith('Prompt optimization instructions (rewrite only):\n'),
-      hasInputPrefix: captured.turn.input[0].text.startsWith('Prompt optimization input:\n')
-    }) + '\n```' } } }) + '\n');
-    process.stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: 'opt-thread-1', turn: { status: 'completed' } } }) + '\n');
-  }
-});
-"#;
-        let child = crate::process::hidden_tokio_command("node")
-            .args(["-e", script])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let service = crate::codex_service::RunningService::for_test(child).unwrap();
-        let req = EffectiveRequest {
-            request_id: "r1".into(),
-            instance_id: "codex:local".into(),
-            model: "gpt-6-luna".into(),
-            reasoning_effort: "high".into(),
-            instructions: "你是提示词编辑器".into(),
-            user_input: "帮我改一下这个按钮".into(),
-            recent_context_user_length: 0,
-            recent_context_assistant_length: 0,
-        };
-        let outcome = inference::codex_with_service(
-            service,
-            &req,
-            Duration::from_secs(30),
-            &authorization,
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome.total_tokens, Some(42));
-        let cleaned = strip_outer_markdown_fence(&outcome.text);
-        let parsed: Value = serde_json::from_str(&cleaned).unwrap();
-        assert_eq!(parsed["client"], elves_core::protocol_proxy::PROMPT_OPTIMIZE_CLIENT);
-        assert_eq!(parsed["source"], elves_core::protocol_proxy::PROMPT_OPTIMIZE_THREAD_SOURCE);
-        assert_eq!(parsed["mcpDisabled"], true);
-        assert_eq!(parsed["effort"], "high");
-        assert_eq!(parsed["hasInstrPrefix"], true);
-        assert_eq!(parsed["hasInputPrefix"], true);
-    }
+    #[test]
+    fn prompt_optimization_validate_rejects_antigravity_and_empty_model_when_required() {
+        let defaults = serde_json::to_value(PromptOptimizationSettings::default()).unwrap();
+        assert!(validate_settings(&defaults, false).is_ok());
+        assert_eq!(validate_settings(&defaults, true).unwrap_err().code, 400);
 
-    #[tokio::test]
-    async fn codex_isolated_inference_rejects_tool_calls() {
-        let (_directory, authorization) = super::super::tests::service_dispatch_fixture().await;
-        let script = r#"
-const rl = require('readline').createInterface({ input: process.stdin });
-rl.on('line', line => {
-  const msg = JSON.parse(line);
-  if (msg.method === 'initialize') process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + '\n');
-  else if (msg.method === 'config/read') process.stdout.write(JSON.stringify({ id: msg.id, result: { config: {} } }) + '\n');
-  else if (msg.method === 'thread/start') process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: 'opt-tool-1' } } }) + '\n');
-  else if (msg.method === 'turn/start') {
-    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: 'turn-1', items: [] } } }) + '\n');
-    process.stdout.write(JSON.stringify({ method: 'item/started', params: { threadId: 'opt-tool-1', item: { type: 'commandExecution', command: 'echo hi' } } }) + '\n');
-  }
-});
-"#;
-        let child = crate::process::hidden_tokio_command("node")
-            .args(["-e", script])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let service = crate::codex_service::RunningService::for_test(child).unwrap();
-        let req = EffectiveRequest {
-            request_id: "r2".into(),
-            instance_id: "codex:local".into(),
-            model: "gpt-6-luna".into(),
-            reasoning_effort: "medium".into(),
-            instructions: "只重写不执行".into(),
-            user_input: "运行命令".into(),
-            recent_context_user_length: 0,
-            recent_context_assistant_length: 0,
-        };
-        let err = inference::codex_with_service(
-            service,
-            &req,
-            Duration::from_secs(30),
-            &authorization,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(err.to_string().contains("尝试调用工具"), "{err}");
+        let mut agy = defaults.clone();
+        agy["instanceId"] = json!("antigravity:local");
+        agy["model"] = json!("gemini-4-neon");
+        assert_eq!(validate_settings(&agy, true).unwrap_err().code, 400);
+
+        let mut valid_codex = defaults;
+        valid_codex["model"] = json!("  gpt-5.4  ");
+        valid_codex["reasoningEffort"] = json!(" HIGH ");
+        let normalized = validate_settings(&valid_codex, true).unwrap();
+        assert_eq!(normalized.model, "gpt-5.4");
+        assert_eq!(normalized.reasoning_effort, "high");
     }
 }

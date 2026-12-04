@@ -373,6 +373,7 @@ impl Pending {
                     | "remote-access-receipts.journal"
                     | "remote-claude-sessions.json.pre-sharding"
                     | "claude-public-model-prices.json"
+                    | storage::LEGACY_PROMPT_OPTIMIZATION_FILE
             ) || first.starts_with("quota-snapshot-v1-") && first.ends_with(".json")
                 || Domain::ALL
                     .iter()
@@ -985,6 +986,71 @@ fn validate_database(state: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 将历史独立的 `prompt-optimize-settings.json` 迁入 SQLite `Domain::SharedSettings`（`values.promptOptimization`），
+/// 并通过 `pending.capture` 在安装提交时原子清理旧文件、失败时完整回滚；
+/// 不符合新 schema（例如早期本地代理版 `version: 4`）或 `shared_settings` 已有该配置时，仅清理旧文件并记录为已失效缓存，避免阻塞升级。
+/// 返回 `Ok(true)` 表示已对 `connection` 写入了新的共享设置文档。
+fn migrate_prompt_optimization_into_db(
+    pending: &mut Pending,
+    connection: &mut rusqlite::Connection,
+    report: &mut Report,
+) -> anyhow::Result<bool> {
+    let Some(backup) = pending.capture(storage::LEGACY_PROMPT_OPTIMIZATION_FILE)? else {
+        return Ok(false);
+    };
+    let parsed = json_file(&backup)
+        .ok()
+        .flatten()
+        .and_then(|value| crate::prompt_optimization::validate_settings(&value, false).ok());
+    let Some(validated) = parsed else {
+        report.invalidated_caches += 1;
+        return Ok(false);
+    };
+
+    let mut document = storage::read_document(connection, Domain::SharedSettings)?
+        .unwrap_or_else(|| json!({"revision": 0, "values": {}}));
+    let doc_obj = document
+        .as_object_mut()
+        .context("共享设置文档不是对象")?;
+    let revision = doc_obj
+        .get("revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let values = doc_obj
+        .entry("values")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .context("共享设置 values 不是对象")?;
+    if values.contains_key("promptOptimization") {
+        report.invalidated_caches += 1;
+        return Ok(false);
+    }
+    values.insert("promptOptimization".into(), serde_json::to_value(&validated)?);
+    let next_revision = revision
+        .checked_add(1)
+        .filter(|rev| *rev <= crate::shared_settings::MAX_REVISION)
+        .context("共享设置修订号超出上限")?;
+    doc_obj.insert("revision".into(), json!(next_revision));
+
+    // 合并后若整体文档超过 shared_settings 256 KiB 上限，则不写入会导致后续保存永久 413 的超限文档，
+    // 而是安全丢弃该旧独立文件并记入失效缓存，保障升级后共享设置始终可读写。
+    if serde_json::to_vec(&document)?.len() > crate::shared_settings::MAX_BYTES {
+        report.invalidated_caches += 1;
+        return Ok(false);
+    }
+
+    validate_domain(Domain::SharedSettings, &document)?;
+    storage::replace_document(connection, Domain::SharedSettings, &document, None)?;
+    ensure!(
+        storage::read_document(connection, Domain::SharedSettings)? == Some(document),
+        "提示词优化设置迁入共享设置后回读校验失败"
+    );
+    report
+        .imported_records
+        .insert("prompt-optimization".into(), 1);
+    Ok(true)
+}
+
 fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()> {
     let state = pending.state_directory.clone();
     ensure!(
@@ -994,6 +1060,37 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
     storage::check_format_marker(&state)?;
     if regular(&state.join(storage::FILE))? {
         validate_database(&state)?;
+        // 用户要求：已有 harness.db 但仍遗留旧独立 prompt-optimize-settings.json 时，在安装阶段识别迁入 shared_settings 并删除旧文件。
+        if regular(&state.join(storage::LEGACY_PROMPT_OPTIMIZATION_FILE))? {
+            let staged_db = pending.backup_dir()?.join("database.new");
+            let source_ro = rusqlite::Connection::open_with_flags(
+                state.join(storage::FILE),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            source_ro.execute(
+                "VACUUM INTO ?1",
+                rusqlite::params![staged_db.to_string_lossy().as_ref()],
+            )?;
+            drop(source_ro);
+            let mut connection = storage::open_connection(&staged_db, false)?;
+            let db_updated = migrate_prompt_optimization_into_db(pending, &mut connection, report)?;
+            let check: String =
+                connection.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+            ensure!(check == "ok", "迁移数据库完整性校验失败");
+            connection.close().map_err(|(_, e)| e)?;
+            if db_updated {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&staged_db)?
+                    .sync_all()?;
+                pending.add("state", storage::FILE, Some(&staged_db))?;
+            } else {
+                let _ = std::fs::remove_file(&staged_db);
+            }
+            pending.stage_json(storage::FORMAT_MARKER, &storage::format_marker())?;
+            return Ok(());
+        }
         pending.stage_json(storage::FORMAT_MARKER, &storage::format_marker())?;
         report.already_current = true;
         return Ok(());
@@ -1027,6 +1124,8 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
             storage::record_count(&connection, domain)?,
         );
     }
+    // 将遗留的独立 prompt-optimize-settings.json 一并迁入新建库的 shared_settings。
+    let _ = migrate_prompt_optimization_into_db(pending, &mut connection, report)?;
     for entry in std::fs::read_dir(&state)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -2173,6 +2272,150 @@ mod tests {
             assert!(!is_transient_move_conflict(&WinError::from_hresult(
                 HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
             )));
+        }
+    }
+
+    #[test]
+    fn prompt_optimization_install_migration_handles_existing_db_legacy_v4_and_fresh_db() {
+        // 1) 已有 harness.db + 合法旧 prompt-optimize-settings.json → 迁入 shared_settings 并删除旧文件，再次运行幂等。
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = storage::Database::open(dir.path()).unwrap();
+            db.write(
+                Domain::SharedSettings,
+                &json!({"revision": 2, "values": {"conversationWidth": 1100}}),
+            )
+            .unwrap();
+            drop(db);
+
+            let valid_opt = json!({
+                "instanceId": "codex:local",
+                "model": "gpt-5.4",
+                "reasoningEffort": "high",
+                "style": "coding",
+                "includeRecentContext": true,
+                "prompts": {
+                    "concise": "自定义简洁模板",
+                    "structured": "自定义结构化模板",
+                    "coding": "自定义编程模板"
+                }
+            });
+            std::fs::write(
+                dir.path().join(storage::LEGACY_PROMPT_OPTIMIZATION_FILE),
+                serde_json::to_vec(&valid_opt).unwrap(),
+            )
+            .unwrap();
+
+            let report = run(dir.path(), None).unwrap();
+            assert!(!report.already_current);
+            assert_eq!(report.imported_records.get("prompt-optimization"), Some(&1));
+            assert!(
+                !dir.path()
+                    .join(storage::LEGACY_PROMPT_OPTIMIZATION_FILE)
+                    .exists(),
+                "迁移提交后必须清理旧独立设置文件"
+            );
+
+            let stored = storage::read_only(dir.path(), Domain::SharedSettings)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored["revision"], 3);
+            assert_eq!(stored["values"]["conversationWidth"], 1100);
+            assert_eq!(stored["values"]["promptOptimization"]["model"], "gpt-5.4");
+            assert_eq!(
+                stored["values"]["promptOptimization"]["prompts"]["coding"],
+                "自定义编程模板"
+            );
+
+            // 再次安装升级必须幂等返回 already_current
+            let second = run(dir.path(), None).unwrap();
+            assert!(second.already_current);
+        }
+
+        // 2) 已有 harness.db + 早期本地代理 v4 格式 → 静默丢弃并清理旧文件，不破坏现有 shared_settings。
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = storage::Database::open(dir.path()).unwrap();
+            db.write(
+                Domain::SharedSettings,
+                &json!({"revision": 1, "values": {"projectThreadLimit": 20}}),
+            )
+            .unwrap();
+            drop(db);
+
+            std::fs::write(
+                dir.path().join(storage::LEGACY_PROMPT_OPTIMIZATION_FILE),
+                serde_json::to_vec(&json!({
+                    "version": 4,
+                    "model": "legacy-relay-model",
+                    "reasoningEffort": "medium",
+                    "style": "concise",
+                    "includeRecentContext": true,
+                    "prompts": {"concise": "old", "structured": "old", "coding": "old"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let report = run(dir.path(), None).unwrap();
+            assert_eq!(report.invalidated_caches, 1);
+            assert!(
+                !dir.path()
+                    .join(storage::LEGACY_PROMPT_OPTIMIZATION_FILE)
+                    .exists()
+            );
+            let stored = storage::read_only(dir.path(), Domain::SharedSettings)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored["revision"], 1);
+            assert_eq!(stored["values"]["projectThreadLimit"], 20);
+            assert!(stored["values"].get("promptOptimization").is_none());
+        }
+
+        // 3) 无 harness.db（全新从旧 JSON 迁移）+ remote-shared-settings.json + prompt-optimize-settings.json
+        //    → legacy_present() 拦截直接开空库；安装迁移合并二者并清理旧文件。
+        {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("remote-shared-settings.json"),
+                serde_json::to_vec(&json!({"revision": 4, "values": {"conversationWidth": 1200}}))
+                    .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join(storage::LEGACY_PROMPT_OPTIMIZATION_FILE),
+                serde_json::to_vec(&json!({
+                    "instanceId": "codex:local",
+                    "model": "gpt-5.3-codex",
+                    "reasoningEffort": "medium",
+                    "style": "structured",
+                    "includeRecentContext": false,
+                    "prompts": {"concise": "a", "structured": "b", "coding": "c"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            assert!(storage::legacy_present(dir.path()).unwrap());
+            let report = run(dir.path(), None).unwrap();
+            assert!(!report.already_current);
+            assert_eq!(report.imported_records.get("prompt-optimization"), Some(&1));
+            assert!(!dir.path().join("remote-shared-settings.json").exists());
+            assert!(
+                !dir.path()
+                    .join(storage::LEGACY_PROMPT_OPTIMIZATION_FILE)
+                    .exists()
+            );
+            let stored = storage::read_only(dir.path(), Domain::SharedSettings)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored["revision"], 5);
+            assert_eq!(stored["values"]["conversationWidth"], 1200);
+            assert_eq!(
+                stored["values"]["promptOptimization"]["model"],
+                "gpt-5.3-codex"
+            );
+            assert_eq!(stored["values"]["promptOptimization"]["style"], "structured");
         }
     }
 }

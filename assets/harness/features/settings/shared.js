@@ -19,7 +19,7 @@ import { activeInstanceId, availableSessionInstances } from "../session/instance
 import { projectVisibleThreadCounts } from "../sidebar/list-state.js";
 import { defaultSharedSettings, notifySharedSettings, sharedSettingsState as state } from "./shared-state.js";
 
-let reading = null, nativeNotifications = Promise.resolve(), notificationsReady = false;
+let reading = null, nativeNotifications = Promise.resolve(), notificationsReady = false, observedReadOnly = null;
 let writeQueue = Promise.resolve(), writing = null;
 const generalKeys = ["conversationWidth", "projectThreadLimit", "sessionTypes", "sessionInstances", "sessionFilter"];
 const idPattern = /^[a-z][a-z0-9:_-]{0,159}$/;
@@ -36,7 +36,9 @@ function checkedSnapshot(value) {
         || settings.sessionFilter.some(id => typeof id !== "string" || !idPattern.test(id)))
       || !object(settings.sidebar) || !object(settings.newChat) || !object(settings.notifications)
       || !["enabled", "approval", "question", "completed", "failed"].every(key => typeof settings.notifications[key] === "boolean")
-      || settings.notifications.failed !== false)
+      || settings.notifications.failed !== false
+      || settings.promptOptimization !== undefined
+        && (!object(settings.promptOptimization) || !object(settings.promptOptimization.prompts)))
     throw new Error("共享设置返回格式无效，请重新连接后核对。");
   return value;
 }
@@ -61,6 +63,9 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
   const recovered = !state.ready;
   const changed = reset || snapshot.revision !== state.revision;
   const nativeChanged = reset || snapshot.instanceRevision > state.instanceRevision;
+  const currentReadOnly = Boolean(session?.readOnly);
+  const readOnlyChanged = !reset && observedReadOnly !== null && observedReadOnly !== currentReadOnly;
+  observedReadOnly = currentReadOnly;
   const oldInstances = JSON.stringify(state.settings.sessionInstances);
   const oldChoice = JSON.stringify(state.settings.newChat[activeInstanceId()]);
   const changedInstance = !reset && detail.instanceRevision === snapshot.instanceRevision
@@ -111,10 +116,12 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
         .some(effort => effort.reasoningEffort === choice.reasoningEffort)))
       void loadModels(true, { includeAvailable: true }).catch(() => {});
   }
-  if (changed || nativeChanged || recovered) {
-    notifySharedSettings({ ...detail, preferences: changed, instance: nativeChanged, instanceId: changedInstance });
-    if ($("#sidebar-content")) renderSidebar();
-    if (getMainPaneRef("form")) updateComposer();
+  if (changed || nativeChanged || recovered || readOnlyChanged) {
+    notifySharedSettings({ ...detail, preferences: changed, instance: nativeChanged, instanceId: changedInstance, readOnlyChanged });
+    if (changed || nativeChanged || recovered) {
+      if ($("#sidebar-content")) renderSidebar();
+      if (getMainPaneRef("form")) updateComposer();
+    }
   }
   return true;
 }
@@ -173,7 +180,7 @@ export function syncSharedSettings(value = session) {
   if (!scope || value?.capabilities?.sharedSettings !== true) {
     Object.assign(state, { scope, ready: false, saving: false, notificationsReady: false, revision: -1, epoch: "", instanceRevision: -1,
       settings: defaultSharedSettings(), stored: {}, error: scope ? "当前服务不支持共享设置，请更新服务后修改。" : "" });
-    notificationsReady = false;
+    notificationsReady = false; observedReadOnly = null;
     return;
   }
   const first = scope !== state.scope;

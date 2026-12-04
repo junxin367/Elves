@@ -140,6 +140,7 @@ pub(super) fn read_path(method: &Method, path: &str) -> bool {
                     | "/api/session"
                     | "/api/settings/shared"
                     | "/api/settings/conversation-naming"
+                    | "/api/settings/prompt-optimization"
                     | "/api/events"
                     | "/api/events/ws"
                     | "/api/channel-events"

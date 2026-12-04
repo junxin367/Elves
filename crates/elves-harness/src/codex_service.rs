@@ -98,10 +98,46 @@ pub(crate) async fn spawn_service() -> anyhow::Result<RunningService> {
     spawn_service_with(true).await
 }
 
-/// 会话命名等短时推理只用独立 stdio 进程，不进入 Elves 私有服务：私有服务只承载 Harness 自己的会话，
-/// 避免命名的临时会话常驻服务、混进退出判定，或因服务里有已加载会话而推迟 CLI 版本更新。
-pub(crate) async fn spawn_inference_service() -> anyhow::Result<RunningService> {
-    spawn_service_with(false).await
+/// 为提示词优化、会话命名等一次性隔离无工具推理启动独立的临时 stdio `codex app-server`：
+/// - 必须使用调用方指定的隔离 `CODEX_HOME` 与空工作目录，杜绝读取用户主目录或项目的 `AGENTS.md` / Skills / MCP / Hooks；
+/// - 不附加 `--analytics-default-enabled`，不接入 Elves 私有持久化服务，也不注入编码工具运行时 PATH；
+/// - 返回检测到的 Codex CLI 版本供调用方在遇到旧版内置计划工具泄漏时给出明确升级提示。
+pub(crate) async fn spawn_isolated_inference_service(
+    codex_home: &Path,
+    working_directory: &Path,
+) -> anyhow::Result<(RunningService, Option<crate::cli_wrapper::CodexCliVersion>)> {
+    let candidates = discover_candidates().await;
+    let mut errors = Vec::new();
+    for candidate in candidates {
+        match stdio_isolated_service(&candidate, codex_home, working_directory) {
+            Ok(service) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "remote_access.isolated_inference.codex_started",
+                    json!({
+                        "executable": candidate.path.to_string_lossy(),
+                        "version": candidate.version.as_ref().map(|v| v.raw.as_str()),
+                        "shell": candidate.shell,
+                        "processId": service.child.id(),
+                        "codexHome": codex_home.to_string_lossy(),
+                        "cwd": working_directory.to_string_lossy(),
+                        "hidden": true
+                    }),
+                );
+                return Ok((service, candidate.version));
+            }
+            Err(error) => errors.push(format!("{}: {error}", candidate.path.display())),
+        }
+    }
+    let message = if errors.is_empty() {
+        "未找到 Codex CLI 可执行文件".to_string()
+    } else {
+        format!("无法启动 Codex CLI 隔离推理进程：{}", errors.join("；"))
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "remote_access.isolated_inference.codex_unavailable",
+        json!({ "error": truncate_error(&message) }),
+    );
+    bail!(message)
 }
 
 async fn spawn_service_with(allow_private: bool) -> anyhow::Result<RunningService> {
@@ -277,6 +313,63 @@ fn stdio_service(candidate: &Candidate, codex_home: &Path) -> anyhow::Result<Run
                 }
                 let _ = crate::diagnostic_log::append_diagnostic_log(
                     "remote_access.codex_service.stderr",
+                    json!({
+                        "executable": executable,
+                        "message": truncate_error(&line)
+                    }),
+                );
+            }
+        });
+    }
+    let stdout: Box<dyn AsyncRead + Send + Sync + Unpin> = Box::new(stdout);
+    Ok(RunningService {
+        child,
+        codex_home: Some(codex_home.to_path_buf()),
+        transport: ServiceTransport::Stdio,
+        server: None,
+        stdin,
+        stdout: BufReader::new(stdout),
+    })
+}
+
+fn stdio_isolated_service(
+    candidate: &Candidate,
+    codex_home: &Path,
+    working_directory: &Path,
+) -> anyhow::Result<RunningService> {
+    // 用户要求隔离推理不开启遥测、不进入私有服务，并显式绑定隔离 CODEX_HOME 与独立空 cwd。
+    let mut command = command_with_args(candidate, ["app-server"]);
+    command.env("CODEX_CLI_PATH", &candidate.path);
+    command.env("CODEX_HOME", codex_home);
+    command
+        .current_dir(working_directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("启动 {} 失败", candidate.path.display()))?;
+    let stdin = child
+        .stdin
+        .take()
+        .context("Codex CLI 隔离进程标准输入不可用")?;
+    let (stdin, _writer_task) = service_transport::spawn_writer(stdin, REQUEST_TIMEOUT);
+    let stdout = child
+        .stdout
+        .take()
+        .context("Codex CLI 隔离进程标准输出不可用")?;
+    if let Some(stderr) = child.stderr.take() {
+        let executable = candidate.path.to_string_lossy().to_string();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "remote_access.isolated_inference.codex_stderr",
                     json!({
                         "executable": executable,
                         "message": truncate_error(&line)

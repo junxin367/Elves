@@ -1,30 +1,34 @@
 // 提示词优化设置：按所选 Codex / Claude 实例独立配置模型、思考深度、风格与系统提示词；
+// 配置统一由服务端 shared_settings（promptOptimization 字段）持久化并在多端实时同步，
 // 运行期优化与撤销/恢复统一由 session-send-controller.js 承担。
 
 import { isAndroidContainer } from "../../platform.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
-import { createModalDialog } from "../../ui/dialog.js";
+import { confirmAction, createModalDialog } from "../../ui/dialog.js";
 import { element } from "../../ui/dom.js";
 import { createTextarea } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
 import { closePopup } from "../../ui/popup.js";
-import { selectControl, setSelectOptions } from "../../ui/select.js";
+import { selectControl, setSelectOptions, setSelectValue } from "../../ui/select.js";
 import { createStateBlock } from "../../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
-import { closeComposerMenus } from "../../core/actions.js";
+import { closeComposerMenus, saveSharedSettings } from "../../core/actions.js";
 import { getAllRegisteredConversationPanes } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { api } from "../api.js";
 import { effortLabels } from "./prompt-editor.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { availableSessionInstances } from "../session/instances.js";
+import { refreshSharedSettings } from "../settings/shared.js";
+import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
 
 export let promptOptimizationSettingsDialog = null;
 
 // 用户要求提示词优化仅开放支持独立替换系统提示词的 Codex 与 Claude 实例（不开放 Antigravity），默认选中 codex:local。
 const DEFAULT_OPTIMIZATION_INSTANCE_ID = "codex:local";
 const SUPPORTED_OPTIMIZATION_BACKENDS = new Set(["codex", "claude"]);
+const READ_ONLY_STATUS = "当前设备为只读模式，无法保存修改。";
 const STYLE_DEFINITIONS = [
   { value: "concise", label: "简洁" },
   { value: "structured", label: "结构化" },
@@ -58,6 +62,43 @@ function modelRowEfforts(row, backend) {
   return supported.length ? supported : fallback;
 }
 
+function mergePromptOptimizationSettings(defaults, stored) {
+  const src = stored && typeof stored === "object" ? stored : {};
+  const defPrompts = defaults?.prompts || {};
+  const srcPrompts = src.prompts && typeof src.prompts === "object" ? src.prompts : {};
+  return {
+    instanceId: src.instanceId || defaults?.instanceId || DEFAULT_OPTIMIZATION_INSTANCE_ID,
+    model: typeof src.model === "string" ? src.model : (defaults?.model || ""),
+    reasoningEffort: typeof src.reasoningEffort === "string" && src.reasoningEffort
+      ? src.reasoningEffort
+      : (defaults?.reasoningEffort || "medium"),
+    style: typeof src.style === "string" && src.style ? src.style : (defaults?.style || "concise"),
+    includeRecentContext: typeof src.includeRecentContext === "boolean"
+      ? src.includeRecentContext
+      : Boolean(defaults?.includeRecentContext),
+    prompts: {
+      concise: srcPrompts.concise || defPrompts.concise || "",
+      structured: srcPrompts.structured || defPrompts.structured || "",
+      coding: srcPrompts.coding || defPrompts.coding || "",
+    },
+  };
+}
+
+function diffPromptOptimizationPatch(nextSettings, baseOpt) {
+  const patch = {};
+  for (const key of ["instanceId", "model", "reasoningEffort", "style", "includeRecentContext"]) {
+    if (nextSettings[key] !== baseOpt?.[key]) patch[key] = nextSettings[key];
+  }
+  const promptsPatch = {};
+  for (const style of ["concise", "structured", "coding"]) {
+    if (nextSettings.prompts[style] !== baseOpt?.prompts?.[style]) {
+      promptsPatch[style] = nextSettings.prompts[style];
+    }
+  }
+  if (Object.keys(promptsPatch).length) patch.prompts = promptsPatch;
+  return patch;
+}
+
 export async function openPromptOptimizationSettings({ initialStatus = "" } = {}) {
   // 用户要求仅 PC 网页和 Windows 客户端打开设置弹窗，手机/Android 保持原行为。
   if (isAndroidContainer() || matchMedia("(max-width: 760px)").matches || !session) return;
@@ -68,10 +109,13 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
   if (promptOptimizationSettingsDialog?.isConnected) { promptOptimizationSettingsDialog.focus(); return; }
   closePopup(); closeComposerMenus();
   const scope = privateInputScope(session);
-  let saving = false, loadingModels = false, modelEpoch = 0;
-  let draft = null, revision = "", activeStyle = "", textarea = null;
+  let saving = false, reloading = false, loadingModels = false, modelEpoch = 0, loadEpoch = 0;
+  let userEdited = false, needsReload = false;
+  let defaults = null, base = null, draft = null, revision = -1, epoch = "", activeStyle = "";
+  let textarea = null, promptTitle = null, resetBtn = null;
   let instances = [], modelRows = [];
   let instanceControl = null, modelControl = null, effortControl = null, styleControl = null, contextControl = null;
+  let unsubscribeShared = null;
 
   const modal = createModalDialog({
     id: "prompt-optimization-settings",
@@ -87,7 +131,10 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
     closeMenusOnOpen: false,
     canClose: () => !saving,
     onClose: () => {
+      loadEpoch++;
       modelEpoch++;
+      unsubscribeShared?.();
+      unsubscribeShared = null;
       if (promptOptimizationSettingsDialog === modal.dialog) promptOptimizationSettingsDialog = null;
     },
   });
@@ -135,14 +182,29 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
 
   const status = element("p", "prompt-optimization-settings-status muted");
   status.setAttribute("role", "status");
+  // 发生多端 409 冲突或服务重连 epoch 变化时按需显示「重新读取」，打破冲突死锁而不破坏常态 2 按钮布局。
+  const reloadBtn = createButton({
+    label: "重新读取",
+    accessibleLabel: "重新读取提示词优化设置",
+    variant: "secondary",
+    supportLoading: true,
+    onClick: () => void reloadFromServer(),
+  });
+  reloadBtn.hidden = true;
   const cancel = createButton({ label: "取消", accessibleLabel: "取消修改", variant: "secondary", onClick: () => modal.requestClose("cancel") });
   const save = createButton({ label: "保存", accessibleLabel: "保存提示词优化设置", variant: "primary", supportLoading: true, disabled: true, onClick: () => void persist() });
   const footerActions = element("div", "prompt-optimization-settings-actions");
-  footerActions.append(cancel, save);
+  footerActions.append(reloadBtn, cancel, save);
   footer.append(status, footerActions);
 
-  const current = () => dialog.isConnected && promptOptimizationSettingsDialog === dialog
-    && session && privateInputScope(session) === scope && !session.readOnly;
+  // 将「弹窗与当前授权仍存活（alive）」与「当前可写（writable）」分离：
+  // 避免运行期桌面端开启只读模式时误判弹窗已销毁，导致加载态/保存 Loading 永久卡死。
+  const alive = () => dialog.isConnected && promptOptimizationSettingsDialog === dialog
+    && session && privateInputScope(session) === scope;
+  const writable = () => alive() && !session.readOnly;
+  const closeIfDead = () => {
+    if (!alive() && dialog.isConnected) dialog.close();
+  };
   const setStatus = (text, isError = false) => {
     status.textContent = text;
     status.classList.toggle("error-text", Boolean(isError && text));
@@ -152,19 +214,55 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
     const inst = selectedInstance();
     return Boolean(inst && inst.ready && !inst.error);
   };
+  const updatePromptHeading = () => {
+    if (!promptTitle || !textarea || !activeStyle) return;
+    const styleLabel = STYLE_DEFINITIONS.find(style => style.value === activeStyle)?.label || activeStyle;
+    const title = `${styleLabel}系统提示词`;
+    promptTitle.textContent = title;
+    textarea.setAttribute("aria-label", title);
+  };
+  const clearFormRefs = () => {
+    unsubscribeShared?.();
+    unsubscribeShared = null;
+    defaults = null;
+    base = null;
+    draft = null;
+    revision = -1;
+    epoch = "";
+    activeStyle = "";
+    instanceControl = null;
+    modelControl = null;
+    effortControl = null;
+    styleControl = null;
+    contextControl = null;
+    textarea = null;
+    promptTitle = null;
+    resetBtn = null;
+    modelRows = [];
+  };
   const syncInteractiveState = () => {
+    const readOnly = Boolean(session?.readOnly);
+    const busy = saving || reloading;
     const ready = selectedInstanceReady();
-    if (instanceControl) instanceControl.disabled = saving;
+    if (instanceControl) instanceControl.disabled = busy || readOnly;
     if (modelControl) {
-      modelControl.disabled = saving || loadingModels || !ready;
+      modelControl.disabled = busy || readOnly || loadingModels || !ready;
       modelControl.classList?.toggle("is-loading", loadingModels);
     }
-    if (effortControl) effortControl.disabled = saving || loadingModels || !ready;
-    if (styleControl) styleControl.disabled = saving;
-    if (contextControl) contextControl.disabled = saving;
-    if (textarea) textarea.disabled = saving;
+    if (effortControl) effortControl.disabled = busy || readOnly || loadingModels || !ready;
+    if (styleControl) styleControl.disabled = busy || readOnly;
+    if (contextControl) contextControl.disabled = busy || readOnly;
+    if (textarea) textarea.disabled = busy || readOnly;
+    if (resetBtn) resetBtn.disabled = busy || readOnly || !draft;
+    reloadBtn.hidden = !needsReload && !reloading;
+    setButtonLoading(reloadBtn, reloading, { busyLabel: "正在读取", disabled: saving || reloading });
     if (!saving) {
-      setButtonLoading(save, false, { disabled: !draft || loadingModels || !ready });
+      setButtonLoading(save, false, { disabled: !draft || busy || loadingModels || !ready || readOnly });
+    }
+    if (readOnly) {
+      if (!status.textContent) setStatus(READ_ONLY_STATUS, true);
+    } else if (status.textContent === READ_ONLY_STATUS) {
+      setStatus("");
     }
   };
 
@@ -181,8 +279,41 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
     setSelectOptions(effortControl, values.map(value => ({ value, label: effortLabels[value] || value })), next);
   }
 
+  function applyInstanceSelection(instanceId) {
+    if (!instanceControl) return;
+    const currentOptions = Array.isArray(instanceControl.selectOptions) ? [...instanceControl.selectOptions] : [];
+    if (instanceId && !currentOptions.some(option => option.value === instanceId)) {
+      currentOptions.unshift({
+        value: instanceId,
+        label: `${instanceId}（暂不可用）`,
+        icon: instanceId.startsWith("claude:") ? "claude" : "codex",
+        disabled: true,
+      });
+      setSelectOptions(instanceControl, currentOptions, instanceId);
+      return;
+    }
+    setSelectValue(instanceControl, instanceId);
+  }
+
+  function applyModelSelection(modelId) {
+    if (!modelControl) return;
+    const currentOptions = Array.isArray(modelControl.selectOptions) ? [...modelControl.selectOptions] : [];
+    if (modelId && !currentOptions.some(option => option.value === modelId)) {
+      const hidden = modelRows.find(row => modelRowId(row) === modelId);
+      currentOptions.unshift({
+        value: modelId,
+        label: hidden?.hiddenByInstance === true
+          ? `${modelRowLabel(hidden, modelId)}（已隐藏，保留当前配置）`
+          : modelId,
+      });
+      setSelectOptions(modelControl, currentOptions, modelId);
+      return;
+    }
+    if (modelId) setSelectValue(modelControl, modelId);
+  }
+
   async function loadModelsForInstance(instanceId, { preferredModel = "", preferredEffort = "medium", statusHint = "" } = {}) {
-    const epoch = ++modelEpoch;
+    const epochNow = ++modelEpoch;
     modelRows = [];
     const inst = instances.find(item => item.id === instanceId);
     if (!inst || !inst.ready || inst.error) {
@@ -203,7 +334,8 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
         instanceId: inst.id,
         includeAvailable: true,
       });
-      if (!current() || epoch !== modelEpoch || instanceControl?.value !== instanceId) return;
+      if (!alive()) { closeIfDead(); return; }
+      if (epochNow !== modelEpoch || instanceControl?.value !== instanceId) return;
       loadingModels = false;
       const rows = Array.isArray(result?.data) ? result.data.filter(row => modelRowId(row)) : [];
       modelRows = rows;
@@ -234,19 +366,108 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
       else if (!rows.length) setStatus("所选实例未返回可用模型，可手动输入模型名称或检查该实例 CLI。", false);
       else setStatus("");
     } catch (error) {
-      if (!current() || epoch !== modelEpoch || instanceControl?.value !== instanceId) return;
+      if (!alive()) { closeIfDead(); return; }
+      if (epochNow !== modelEpoch || instanceControl?.value !== instanceId) return;
       loadingModels = false;
       const fallback = preferredModel ? [{ value: preferredModel, label: preferredModel }] : [{ value: "", label: "选择模型或输入名称" }];
       setSelectOptions(modelControl, fallback, preferredModel || "");
       syncEffort(preferredEffort);
       setStatus(error.message || "无法读取所选实例的模型列表", true);
     } finally {
-      if (current() && epoch === modelEpoch) syncInteractiveState();
+      if (alive() && epochNow === modelEpoch) syncInteractiveState();
     }
   }
 
+  async function reloadFromServer() {
+    if (!alive() || saving || reloading) return;
+    if (userEdited && !await confirmAction("重新读取提示词优化设置", "当前未保存的修改将被服务端设置替换。", "重新读取")) {
+      return;
+    }
+    if (!alive()) { closeIfDead(); return; }
+    if (saving || reloading) return;
+    reloading = true;
+    syncInteractiveState();
+    try {
+      await refreshSharedSettings();
+    } catch (error) {
+      // 不静默吞掉刷新错误：防止继续拿旧快照重载后再次保存撞 409。
+      reloading = false;
+      if (alive()) {
+        needsReload = true;
+        setStatus(error?.message || "重新读取共享设置失败，请重试。", true);
+        syncInteractiveState();
+      } else {
+        closeIfDead();
+      }
+      return;
+    }
+    reloading = false;
+    if (!alive()) { closeIfDead(); return; }
+    if (saving) { syncInteractiveState(); return; }
+    await loadSettings({ isReload: true });
+  }
+
+  function applySharedUpdateFromRemote() {
+    if (!alive()) { closeIfDead(); return; }
+    if (saving || reloading || !draft || !base || !defaults) { syncInteractiveState(); return; }
+    if (epoch !== sharedSettingsState.epoch) {
+      needsReload = true;
+      setStatus("服务已重新连接，请点击“重新读取”核对最新设置。", true);
+      syncInteractiveState();
+      return;
+    }
+    const nextRemote = sharedSettingsState.settings?.promptOptimization;
+    if (JSON.stringify(base.promptOptimization) === JSON.stringify(nextRemote)) {
+      syncInteractiveState();
+      return;
+    }
+    if (userEdited) {
+      needsReload = true;
+      setStatus("其他客户端已修改提示词优化设置，当前未保存内容已保留；保存时将核对冲突，也可点击“重新读取”。", false);
+      syncInteractiveState();
+      return;
+    }
+    base = structuredClone(sharedSettingsState.settings);
+    revision = sharedSettingsState.revision;
+    draft = mergePromptOptimizationSettings(defaults, base.promptOptimization);
+    needsReload = false;
+    const instanceChanged = instanceControl && instanceControl.value !== draft.instanceId;
+    if (instanceChanged || loadingModels) {
+      // 同实例尚在异步拉取模型目录时也须递增 modelEpoch 重新绑定最新远端偏好，防止旧回调回滚新值。
+      applyInstanceSelection(draft.instanceId);
+      void loadModelsForInstance(draft.instanceId, {
+        preferredModel: draft.model,
+        preferredEffort: draft.reasoningEffort,
+      });
+    } else if (modelControl) {
+      applyModelSelection(draft.model);
+      syncEffort(draft.reasoningEffort);
+    }
+    if (styleControl) {
+      setSelectValue(styleControl, draft.style);
+      activeStyle = draft.style;
+    }
+    if (textarea && activeStyle) {
+      textarea.value = draft.prompts[activeStyle];
+      updatePromptHeading();
+    }
+    if (contextControl) setSwitchState(contextControl, { checked: Boolean(draft.includeRecentContext) });
+    syncInteractiveState();
+  }
+
   async function persist() {
-    if (!current() || saving || loadingModels || !draft || save.disabled) return;
+    if (!alive() || saving || reloading || loadingModels || !draft || !base || save.disabled) return;
+    if (!writable()) {
+      setStatus(READ_ONLY_STATUS, true);
+      syncInteractiveState();
+      return;
+    }
+    if (epoch !== sharedSettingsState.epoch) {
+      needsReload = true;
+      setStatus("服务已重新连接，请点击“重新读取”核对最新设置。", true);
+      syncInteractiveState();
+      return;
+    }
     draft.prompts[activeStyle] = textarea.value;
     const empty = Object.entries(draft.prompts).find(([, text]) => !text.trim());
     if (!selectedInstanceReady()) {
@@ -271,43 +492,80 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
         coding: draft.prompts.coding,
       },
     };
+    const patch = diffPromptOptimizationPatch(settings, base.promptOptimization);
+    if (!Object.keys(patch).length) {
+      const remoteDiverged = JSON.stringify(base.promptOptimization)
+        !== JSON.stringify(sharedSettingsState.settings?.promptOptimization);
+      if (remoteDiverged) {
+        needsReload = true;
+        setStatus("设置已在其他客户端更新，请点击“重新读取”核对后再修改。", true);
+        syncInteractiveState();
+        return;
+      }
+      dialog.close(); notice("提示词优化设置已保存");
+      return;
+    }
     saving = true; cancel.disabled = close.disabled = true;
     syncInteractiveState();
     setButtonLoading(save, true, { busyLabel: "正在保存", disabled: true });
     setStatus("");
     try {
-      await api("/api/settings/prompt-optimization", { settings, expectedRevision: revision });
-      if (!current()) return;
+      // 经统一 shared_settings 写入 promptOptimization，并携带打开时的基线与修订号以检测多端冲突；
+      // 必须核验回执快照与 epoch 未变化，避免服务重启导致写回被丢弃时误报假成功。
+      const savedSnapshot = await saveSharedSettings({ promptOptimization: patch }, { base, expectedRevision: revision });
+      if (!alive()) { closeIfDead(); return; }
+      if (!savedSnapshot || sharedSettingsState.epoch !== epoch) {
+        needsReload = true;
+        setStatus("服务已重新连接，保存结果未确认，请点击“重新读取”核对最新设置。", true);
+        return;
+      }
       dialog.close(); notice("提示词优化设置已保存");
       for (const pane of getAllRegisteredConversationPanes()) pane.updateComposer?.();
     } catch (error) {
-      if (current()) setStatus(error.message || "保存失败，修改内容已保留", true);
+      if (!alive()) { closeIfDead(); return; }
+      if (error?.code === 409 || sharedSettingsState.epoch !== epoch) {
+        needsReload = true;
+      }
+      setStatus(error.message || "保存失败，修改内容已保留", true);
     } finally {
       saving = false; cancel.disabled = close.disabled = false;
-      if (current()) syncInteractiveState();
+      if (alive()) syncInteractiveState();
+      else closeIfDead();
     }
   }
 
-  async function loadSettings() {
-    if (!current()) return;
+  async function loadSettings({ isReload = false } = {}) {
+    if (!alive()) { closeIfDead(); return; }
+    const loadToken = ++loadEpoch;
     modelEpoch++;
     loadingModels = false;
+    userEdited = false;
+    needsReload = false;
+    // 重载前先注销旧订阅并清空旧基线、activeStyle 与脱离 DOM 的旧控件引用：
+    // 1) 杜绝 switchStyle(false) 把新建空文本框写进 draft.prompts[旧activeStyle] 清空模板；
+    // 2) 杜绝骨架屏/错误块展示期间收到订阅通知时误重新点亮保存按钮。
+    clearFormRefs();
+    reloadBtn.hidden = true;
     body.replaceChildren(skeleton);
     setStatus("");
     setButtonLoading(save, false, { disabled: true });
     try {
       const [data, envResult] = await Promise.all([
-        api("/api/settings/prompt-optimization", {}),
+        api("/api/settings/prompt-optimization"),
         api("/api/settings/environments", {}).catch(() => null),
+        !sharedSettingsState.ready ? refreshSharedSettings() : Promise.resolve(),
       ]);
-      if (!current()) { dialog.close(); return; }
-      revision = data.revision;
-      draft = {
-        ...data.defaults,
-        ...data.settings,
-        prompts: { ...data.defaults.prompts, ...data.settings.prompts },
-      };
-      if (!draft.instanceId) draft.instanceId = DEFAULT_OPTIMIZATION_INSTANCE_ID;
+      if (!alive()) { closeIfDead(); return; }
+      if (loadToken !== loadEpoch) return;
+      if (!data?.defaults?.prompts) throw new Error("提示词优化默认模板返回无效");
+      if (!sharedSettingsState.ready) {
+        throw new Error(sharedSettingsState.error || "共享设置尚未就绪，请重试");
+      }
+      defaults = data.defaults;
+      base = structuredClone(sharedSettingsState.settings);
+      revision = sharedSettingsState.revision;
+      epoch = sharedSettingsState.epoch;
+      draft = mergePromptOptimizationSettings(defaults, base.promptOptimization);
 
       const discovered = supportedInstancesFrom(envResult?.instances);
       instances = discovered.length ? discovered : supportedInstancesFrom(availableSessionInstances());
@@ -362,6 +620,10 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
         checked: Boolean(draft.includeRecentContext),
         ariaLabel: "优化时附带最近一轮上下文",
       });
+      contextControl.onchange = () => {
+        userEdited = true;
+        setSwitchState(contextControl, { checked: Boolean(contextControl.checked) });
+      };
       // 用户要求跨整行开关行使用非交互 div，点击标题与说明文字不误触右侧开关。
       const contextRow = element("div", "prompt-optimization-context-row");
       const contextCopy = element("div", "prompt-optimization-context-copy");
@@ -379,29 +641,36 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
 
       const promptArea = element("div", "prompt-optimization-settings-prompt");
       const promptHeader = element("div", "prompt-optimization-prompt-heading");
-      const promptTitle = element("span");
-      const reset = createButton({
+      promptTitle = element("span");
+      resetBtn = createButton({
         label: "恢复默认",
         accessibleLabel: "恢复当前风格的默认系统提示词",
         variant: "text",
         size: "sm",
-        onClick: () => { textarea.value = data.defaults.prompts[activeStyle]; textarea.focus(); },
+        onClick: () => {
+          if (!writable() || saving || reloading || !defaults || !textarea) return;
+          userEdited = true;
+          textarea.value = defaults.prompts[activeStyle];
+          textarea.focus();
+        },
       });
-      promptHeader.append(promptTitle, reset);
+      promptHeader.append(promptTitle, resetBtn);
       textarea = createTextarea({ mono: true, spellcheck: false, maxLength: 40000 });
-      const switchStyle = () => {
+      textarea.oninput = () => { userEdited = true; };
+      const switchStyle = (fromUser = false) => {
+        if (fromUser) userEdited = true;
         if (activeStyle) draft.prompts[activeStyle] = textarea.value;
         activeStyle = styleControl.value;
         textarea.value = draft.prompts[activeStyle];
-        const title = `${STYLE_DEFINITIONS.find(style => style.value === activeStyle).label}系统提示词`;
-        promptTitle.textContent = title;
-        textarea.setAttribute("aria-label", title);
+        updatePromptHeading();
       };
-      styleControl.onchange = switchStyle;
-      switchStyle();
+      styleControl.onchange = () => switchStyle(true);
+      switchStyle(false);
 
-      modelControl.onchange = () => syncEffort(effortControl.value);
+      effortControl.onchange = () => { userEdited = true; };
+      modelControl.onchange = () => { userEdited = true; syncEffort(effortControl.value); };
       instanceControl.onchange = () => {
+        userEdited = true;
         const nextId = instanceControl.value;
         const nextPreferredModel = nextId === draft.instanceId ? draft.model : "";
         void loadModelsForInstance(nextId, {
@@ -414,14 +683,18 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
       promptArea.append(promptHeader, textarea);
       body.replaceChildren(grid, promptArea);
 
+      unsubscribeShared?.();
+      unsubscribeShared = subscribeSharedSettings(() => applySharedUpdateFromRemote());
+
       await loadModelsForInstance(instanceControl.value, {
         preferredModel: draft.model,
         preferredEffort: draft.reasoningEffort || "medium",
-        statusHint: initialStatus,
+        statusHint: isReload ? "" : initialStatus,
       });
-      if (current()) (modelControl.disabled ? instanceControl : modelControl).focus();
+      if (alive() && loadToken === loadEpoch) (modelControl.disabled ? instanceControl : modelControl).focus();
     } catch (error) {
-      if (current()) {
+      if (alive() && loadToken === loadEpoch) {
+        clearFormRefs();
         // 读取失败时在正文区展示紧凑错误态并提供重试，避免清空 body 触发 :empty 导致弹窗骤然塌陷。
         const reason = error.message || "无法读取优化设置";
         const errorBlock = createStateBlock({
@@ -429,13 +702,16 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
           density: "compact",
           title: "无法读取提示词优化设置",
           description: reason,
-          actions: [{ label: "重试", variant: "primary", onClick: () => void loadSettings() }],
+          actions: [{ label: "重试", variant: "primary", onClick: () => void loadSettings({ isReload }) }],
           role: "alert",
         });
         body.replaceChildren(errorBlock.root);
         setStatus(reason, true);
+        syncInteractiveState();
+      } else if (!alive()) {
+        closeIfDead();
       }
     }
   }
-  await loadSettings();
+  await loadSettings({ isReload: false });
 }

@@ -221,6 +221,7 @@ impl ConversationNaming {
         let snapshot = controller.shared_settings.snapshot().await?;
         Ok(super::validate(
             &snapshot["settings"]["conversationNaming"],
+            false,
         )?)
     }
 

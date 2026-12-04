@@ -58,7 +58,6 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     const isReadOnlySettingsQuery = [
       "/api/settings/permissions",
       "/api/settings/instructions",
-      "/api/settings/prompt-optimization",
       "/api/settings/claude-recap",
       "/api/settings/instance",
       "/api/settings/instance-api",
@@ -93,7 +92,7 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
       ].includes(path)) {
         return path.slice("/api/".length);
       }
-      if (body === undefined && ["/api/settings/shared", "/api/settings/conversation-naming"].includes(path)) {
+      if (body === undefined && ["/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(path)) {
         return path.slice("/api/".length);
       }
       if (body !== undefined && path === "/api/settings/environments") {

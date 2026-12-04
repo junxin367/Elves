@@ -251,8 +251,8 @@ export function mountConversationNaming(page) {
     });
   }
   function renderInstances() {
-    // 用户要求（临时）：Antigravity 的 agy -p 调用容易触发官方风控，命名实例暂不可选 Antigravity；
-    // 电脑端 conversation_naming/inference.rs 的 ANTIGRAVITY_NAMING_BLOCKED 同步屏蔽，官方开放后一起恢复。
+    // Antigravity 实例暂不支持作为自动命名引擎（后端 conversation_naming.rs 同步拒绝 antigravity:*）；
+    // 命名实例下拉项保持禁用并标为“（暂不可用）”，仅开放 Codex 与 Claude 实例。
     const choices = availableSessionInstances().map(instance => {
       const blocked = instance.backend === "antigravity";
       return { value: instance.id, label: blocked ? `${instance.label}（暂不可用）` : instance.label,

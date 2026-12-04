@@ -1,10 +1,10 @@
-//! 所有实例共用一组命名实例和模型；生成过程独立于原会话，不接管 Codex App。
-mod inference;
+//! 所有实例共用一组命名实例和模型；生成过程经统一 `isolated_inference` 引擎独立于原会话运行，不接管 Codex App。
 mod workflow;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use anyhow::Context;
 use axum::extract::State;
@@ -13,7 +13,65 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::isolated_inference::{self, Caller, Target};
 use super::{ApiError, HarnessController, WebState};
+
+const NAMING_TIMEOUT: Duration = Duration::from_secs(60);
+const NAMING_MAX_OUTPUT_BYTES: u64 = 256 * 1024;
+
+/// 会话命名 Codex 模型推理等级选择：按用户要求优先采用中等（`medium`）；
+/// 若目标模型不支持 `medium`，依次兼容回退至模型默认档位（须在受支持列表内）、
+/// 邻近受支持档位（`low` → `high` → `minimal` → `xhigh` → `max` → `none`）或首个受支持档位；
+/// 显式过滤 `codex_service::normalize_model` 合成注入的 `ultra`，避免对非思考 GPT 模型误发 `ultra`。
+fn select_codex_naming_effort(model: &Value) -> Option<String> {
+    let supported: Vec<String> = model["supportedReasoningEfforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            item.get("reasoningEffort")
+                .and_then(Value::as_str)
+                .or_else(|| item.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .filter(|s| s != "ultra")
+        })
+        .collect();
+    let default_effort = model["defaultReasoningEffort"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .filter(|s| s != "ultra");
+    if !supported.is_empty() {
+        if supported.iter().any(|e| e == "medium") {
+            return Some("medium".to_owned());
+        }
+        if let Some(default) = default_effort.filter(|d| supported.iter().any(|e| e == d)) {
+            return Some(default);
+        }
+        for fallback in ["low", "high", "minimal", "xhigh", "max", "none"] {
+            if supported.iter().any(|e| e == fallback) {
+                return Some(fallback.to_owned());
+            }
+        }
+        return supported.into_iter().next();
+    }
+    default_effort
+}
+
+fn naming_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "description": {"type": "string"}
+        },
+        "required": ["title", "description"],
+        "additionalProperties": false
+    })
+}
 
 // 已按旧版本的“恢复默认”保存过的文本仍视为默认；只升级逐字相同的旧值，不覆盖自定义提示词。
 pub(super) const PREVIOUS_DEFAULT_PROMPT: &str = r#"You generate UI metadata for a conversation from the supplied text.
@@ -100,7 +158,9 @@ impl Default for Settings {
     }
 }
 
-pub(super) fn validate(value: &Value) -> Result<Settings, ApiError> {
+/// 校验会话命名设置；`reject_antigravity` 仅在显式保存时为 `true`，读取/安装迁移校验为 `false`，
+/// 避免历史已存 `enabled && antigravity:*` 配置的用户在升级或打开共享设置时被永久锁死（运行期 generate() 仍会拒绝执行）。
+pub(super) fn validate(value: &Value, reject_antigravity: bool) -> Result<Settings, ApiError> {
     let settings: Settings = serde_json::from_value(value.clone())
         .map_err(|_| ApiError::new(400, "会话命名设置字段无效"))?;
     if !(10..=120).contains(&settings.max_title_chars)
@@ -127,6 +187,12 @@ pub(super) fn validate(value: &Value) -> Result<Settings, ApiError> {
         return Err(ApiError::new(
             400,
             "请核对命名实例、命名模型、会话命名提示词、标题长度和触发阈值",
+        ));
+    }
+    if reject_antigravity && settings.enabled && settings.instance_id.starts_with("antigravity:") {
+        return Err(ApiError::new(
+            400,
+            "Antigravity 实例暂不支持作为自动命名引擎，请改选 Codex 或 Claude 实例",
         ));
     }
     Ok(settings)
@@ -299,48 +365,69 @@ impl ConversationNaming {
                 return Ok(fixture.text);
             }
         }
-        if settings.instance_id.starts_with("claude:") {
+        if settings.instance_id.starts_with("antigravity:") {
+            anyhow::bail!(
+                "Antigravity 实例暂不支持作为自动命名引擎，请改选 Codex 或 Claude 实例"
+            );
+        }
+        let (target, effort) = if settings.instance_id.starts_with("claude:") {
             let config = controller
                 .claude_instance_config(&settings.instance_id)
                 .await?;
-            // 后台命名不启动普通 Claude 目录探测进程，避免加载该实例的 Hooks/MCP；显式模型由隔离 CLI 校验。
-            return inference::claude(&config, settings, input, authorization).await;
-        }
-        if settings.instance_id.starts_with("antigravity:") {
-            let config = controller
-                .antigravity_instance_config(&settings.instance_id)
+            // 用户要求：会话命名默认使用中等（`medium`）推理等级；若旧版 CLI、目标模型或上游不支持 `--effort medium`，
+            // 由 claude_runner 识别后自动去掉 `--effort` 重试一次，确保命名流程正常运行。
+            (Target::Claude(config), Some("medium".to_owned()))
+        } else {
+            anyhow::ensure!(
+                settings.instance_id == "codex:local",
+                "所选 Codex 实例尚未接入独立执行能力"
+            );
+            let catalog = controller
+                .call_backend(
+                    "models",
+                    json!({
+                        "backend":"codex","instanceId":settings.instance_id,"includeAvailable":true
+                    }),
+                    authorization,
+                )
                 .await?;
-            return inference::antigravity(&config, settings, input, authorization).await;
+            let model = catalog["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|model| {
+                    model["model"] == settings.model || model["resolvedModel"] == settings.model
+                })
+                .context("命名模型已不在所选实例的可用目录中，请重新选择")?;
+            let effort = select_codex_naming_effort(model);
+            (Target::Codex, effort)
+        };
+
+        let request = isolated_inference::Request {
+            caller: Caller::ConversationNaming,
+            model: settings.model.clone(),
+            reasoning_effort: effort,
+            system_prompt: settings.system_prompt.clone(),
+            user_input: input.to_string(),
+            output_schema: Some(naming_schema()),
+            timeout: NAMING_TIMEOUT,
+            max_output_bytes: NAMING_MAX_OUTPUT_BYTES,
+        };
+        match isolated_inference::run(&controller.state_dir, &target, &request, authorization).await
+        {
+            Ok(outcome) => {
+                anyhow::ensure!(!outcome.text.trim().is_empty(), "命名模型未返回标题");
+                Ok(outcome.text)
+            }
+            Err(dispatch_err) => {
+                // 用户要求明确失败才自动补试；模型已派发后超时、断流等未知结果不能当作失败重新调用。
+                if dispatch_err.outcome_unknown {
+                    Err(workflow::unknown(dispatch_err.error))
+                } else {
+                    Err(dispatch_err.error)
+                }
+            }
         }
-        anyhow::ensure!(
-            settings.instance_id == "codex:local",
-            "所选 Codex 实例尚未接入独立执行能力"
-        );
-        let catalog = controller
-            .call_backend(
-                "models",
-                json!({
-                    "backend":"codex","instanceId":settings.instance_id,"includeAvailable":true
-                }),
-                authorization,
-            )
-            .await?;
-        let model = catalog["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|model| {
-                model["model"] == settings.model || model["resolvedModel"] == settings.model
-            })
-            .context("命名模型已不在所选实例的可用目录中，请重新选择")?;
-        let effort = model["supportedReasoningEfforts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|effort| effort["reasoningEffort"] == "low")
-            .and_then(|effort| effort["reasoningEffort"].as_str())
-            .or_else(|| model["defaultReasoningEffort"].as_str());
-        inference::codex(settings, input, effort, authorization).await
     }
 
     fn log_failure(&self, id: &str, error: &anyhow::Error) {
@@ -788,11 +875,16 @@ mod tests {
         assert_eq!(value["maxTitleChars"], 36);
         assert_eq!(value["refreshEveryMessages"], 10);
         assert_eq!(value["refreshAfterChars"], 200);
-        assert!(validate(&value).is_ok());
+        assert!(validate(&value, false).is_ok());
         value["enabled"] = json!(true);
-        assert!(validate(&value).is_err());
+        assert!(validate(&value, false).is_err());
         value["model"] = json!("fixture-model");
-        assert!(validate(&value).is_ok());
+        assert!(validate(&value, false).is_ok());
+        // 历史存档含 enabled && antigravity:* 时，读取校验允许通过（不锁死升级/共享设置），但显式保存必须拒绝。
+        let mut legacy_agy = value.clone();
+        legacy_agy["instanceId"] = json!("antigravity:local");
+        assert!(validate(&legacy_agy, false).is_ok());
+        assert!(validate(&legacy_agy, true).is_err());
         for valid_patch in [
             json!({"refreshEveryMessages":1,"refreshAfterChars":1}),
             json!({"refreshEveryMessages":1000,"refreshAfterChars":1_000_000}),
@@ -801,7 +893,7 @@ mod tests {
             for (key, entry) in valid_patch.as_object().unwrap() {
                 valid[key] = entry.clone();
             }
-            assert!(validate(&valid).is_ok(), "{valid_patch}");
+            assert!(validate(&valid, false).is_ok(), "{valid_patch}");
         }
         for patch in [
             json!({"maxTitleChars":9}),
@@ -818,7 +910,7 @@ mod tests {
             for (key, entry) in patch.as_object().unwrap() {
                 invalid[key] = entry.clone();
             }
-            assert!(validate(&invalid).is_err(), "{patch}");
+            assert!(validate(&invalid, false).is_err(), "{patch}");
         }
     }
 
@@ -2260,5 +2352,76 @@ mod tests {
             "重启恢复加载记录时必须清零 notify_manual_failure"
         );
         release_engine(&auth).await;
+    }
+
+    #[test]
+    fn select_codex_naming_effort_prefers_medium_and_falls_back_cleanly() {
+        // 1) 支持 medium 时优先选 medium（即使默认是 low）
+        assert_eq!(
+            select_codex_naming_effort(&json!({
+                "defaultReasoningEffort": "low",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "low"},
+                    {"reasoningEffort": "medium"},
+                    {"reasoningEffort": "high"}
+                ]
+            }))
+            .as_deref(),
+            Some("medium")
+        );
+        // 2) 不支持 medium 时优先用受支持的 defaultReasoningEffort
+        assert_eq!(
+            select_codex_naming_effort(&json!({
+                "defaultReasoningEffort": "high",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "low"},
+                    {"reasoningEffort": "high"}
+                ]
+            }))
+            .as_deref(),
+            Some("high")
+        );
+        // 3) 不支持 medium 且无 default 时依次回退 low → high → 其他受支持档位
+        assert_eq!(
+            select_codex_naming_effort(&json!({
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "xhigh"},
+                    {"reasoningEffort": "low"}
+                ]
+            }))
+            .as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            select_codex_naming_effort(&json!({
+                "supportedReasoningEfforts": [{"reasoningEffort": "high"}]
+            }))
+            .as_deref(),
+            Some("high")
+        );
+        // 4) 不支持思考深度目录的模型：有 default 用 default，无则省略 effort
+        assert_eq!(
+            select_codex_naming_effort(&json!({"defaultReasoningEffort": "low"})).as_deref(),
+            Some("low")
+        );
+        assert_eq!(select_codex_naming_effort(&json!({})), None);
+        // 5) 过滤合成注入的 ultra（避免非思考 GPT 模型被误发 ultra），并支持 none 回退
+        assert_eq!(
+            select_codex_naming_effort(&json!({
+                "supportedReasoningEfforts": [{"reasoningEffort": "ultra"}]
+            })),
+            None
+        );
+        assert_eq!(
+            select_codex_naming_effort(&json!({
+                "defaultReasoningEffort": "ultra",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "none"},
+                    {"reasoningEffort": "ultra"}
+                ]
+            }))
+            .as_deref(),
+            Some("none")
+        );
     }
 }

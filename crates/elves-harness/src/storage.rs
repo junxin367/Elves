@@ -23,6 +23,8 @@ pub(crate) const UPGRADE_PENDING: &str = "migrations/harness-storage-upgrade.pen
 pub(crate) const USE_LOCK: &str = "harness-storage.lock";
 pub(crate) const FORMAT_MARKER: &str = "harness-storage-format.json";
 pub(crate) const COMPLETION_MARKER: &str = "migrations/harness-storage-v1.done.json";
+// 用户要求旧独立提示词优化设置仅在安装阶段迁入 shared_settings 并清理，运行时业务代码不做旧文件兼容。
+pub(crate) const LEGACY_PROMPT_OPTIMIZATION_FILE: &str = "prompt-optimize-settings.json";
 
 pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
@@ -363,6 +365,7 @@ pub(crate) fn legacy_present(directory: &Path) -> anyhow::Result<bool> {
     for name in Domain::ALL.iter().filter_map(|d| d.legacy_file()).chain([
         "remote-access-receipts.journal",
         "remote-harness-task-records.json",
+        LEGACY_PROMPT_OPTIMIZATION_FILE,
     ]) {
         if entry_exists(&directory.join(name))? {
             return Ok(true);

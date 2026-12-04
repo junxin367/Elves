@@ -2859,8 +2859,10 @@ test("设置 Select 的调试代理只放行固定设置接口，不扩大到任
   const context = nodeVm.createContext();
   nodeVm.runInContext(devServerSource.slice(devServerSource.indexOf("function allowedApi("),
     devServerSource.indexOf("function mappedCookie(")), context);
-  for (const path of ["/api/settings/environments", "/api/settings/instructions", "/api/settings/prompt-optimization"])
+  for (const path of ["/api/settings/environments", "/api/settings/instructions"])
     assert.equal(context.allowedApi("POST", path), true);
+  assert.equal(context.allowedApi("GET", "/api/settings/prompt-optimization"), true);
+  assert.equal(context.allowedApi("POST", "/api/settings/prompt-optimization"), false);
   for (const [method, path] of [["GET", "/api/settings/instructions"], ["POST", "/api/settings/other"],
     ["POST", "/api/settings/instructions/extra"], ["DELETE", "/api/settings/instructions"], ["POST", "/settings/instructions"]])
     assert.equal(context.allowedApi(method, path), false);
@@ -35219,8 +35221,9 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
       for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {} });
     }
     showModal() { this.open = true; }
-    close() {
+    close(returnValue = "") {
       if (!this.open) return;
+      this.returnValue = returnValue;
       this.open = false;
       this.onclose?.();
       for (const fn of this.listeners.get("close") || []) fn();
@@ -35356,10 +35359,29 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
   await new Promise(resolve => setImmediate(resolve));
   instMounted.dispose();
 
-  // 4) prompt-optimization.js + ui/dialog.js 真实运行时：仅开放 Codex/Claude 实例、4 个 240px Select 骨架、实例联动模型与未选模型自动弹窗
+  // 4) prompt-optimization.js + ui/dialog.js 真实运行时：仅开放 Codex/Claude 实例、4 个 240px Select 骨架、实例联动模型、经 shared_settings 保存与未选模型自动弹窗
   let optSettingsCall = 0;
   let resolveOpt1, rejectOpt2;
   const optModelCalls = [];
+  const optSharedSaves = [];
+  const optSharedListeners = new Set();
+  const optDefaultPrompts = { concise: "简洁模板", structured: "结构化模板", coding: "编程模板" };
+  const optSharedState = {
+    ready: true,
+    revision: 3,
+    epoch: "ep-opt-1",
+    error: "",
+    settings: {
+      promptOptimization: {
+        instanceId: "codex:local",
+        model: "",
+        reasoningEffort: "medium",
+        style: "concise",
+        includeRecentContext: false,
+        prompts: { ...optDefaultPrompts },
+      },
+    },
+  };
   const optDoc = {
     body: el("body"),
     activeElement: null,
@@ -35372,15 +35394,35 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
   optBtnNode.dataset = {};
   const optCtx = rawVm.createContext({
     Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, JSON, Promise, Error, setTimeout, clearTimeout,
+    structuredClone,
     document: optDoc,
     window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
     matchMedia: () => ({ matches: false }),
     element: el,
-    $: selector => selector === "#prompt" ? optPromptNode : selector === "#prompt-optimize" ? optBtnNode : null,
+    $: (selector, root = optDoc.body) => selector === "#prompt" ? optPromptNode : selector === "#prompt-optimize" ? optBtnNode : root?.querySelector?.(selector) ?? null,
     button: btn,
     icon: n => el("span", "ui-icon", n),
     isAndroidContainer: () => false,
-    notice() {}, closeComposerMenus() {}, updateComposer() {},
+    notice() {}, closeComposerMenus() {}, closeAppMenus() {}, updateComposer() {},
+    getAllRegisteredConversationPanes: () => [],
+    sharedSettingsState: optSharedState,
+    subscribeSharedSettings: fn => { optSharedListeners.add(fn); return () => optSharedListeners.delete(fn); },
+    refreshSharedSettings: async () => {},
+    saveSharedSettings: async (patch, options) => {
+      optSharedSaves.push({ patch, options });
+      const nextOpt = {
+        ...optSharedState.settings.promptOptimization,
+        ...(patch.promptOptimization || {}),
+        prompts: {
+          ...optSharedState.settings.promptOptimization.prompts,
+          ...(patch.promptOptimization?.prompts || {}),
+        },
+      };
+      optSharedState.settings.promptOptimization = nextOpt;
+      optSharedState.revision += 1;
+      for (const fn of optSharedListeners) fn({ preferences: true });
+      return { revision: optSharedState.revision, settings: structuredClone(optSharedState.settings) };
+    },
     busy: false, selectionVersion: 1, stopping: false, turns: new Map(),
     session: {
       scope: "local", readOnly: false, device: { id: "dev-opt-1" },
@@ -35397,13 +35439,13 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
     pending: null, messageCopyText: () => "", editingQueuedMessage: null,
     api: (path, body) => {
       if (path === "/api/settings/prompt-optimization") {
+        assert.equal(body, undefined, "提示词优化默认模板端点必须走 GET 只读请求");
         optSettingsCall += 1;
         if (optSettingsCall === 1) return new Promise(resolve => { resolveOpt1 = resolve; });
         if (optSettingsCall === 2) return new Promise((_res, reject) => { rejectOpt2 = reject; });
         return Promise.resolve({
-          revision: "opt-r2",
+          ok: true,
           defaults: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "c", structured: "s", coding: "k" } },
-          settings: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "c", structured: "s", coding: "k" } },
         });
       }
       if (path === "/api/settings/environments") {
@@ -35467,9 +35509,8 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
     assert.equal(ctrl.style.width || "", "", "骨架 Select 占位不写行内 100% 宽度，交由 style.css 240px 规则统一控制");
   }
   resolveOpt1({
-    revision: "opt-r1",
-    defaults: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "简洁模板", structured: "结构化模板", coding: "编程模板" } },
-    settings: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { concise: "简洁模板", structured: "结构化模板", coding: "编程模板" } },
+    ok: true,
+    defaults: { instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false, prompts: { ...optDefaultPrompts } },
   });
   await open1;
   assert.equal(dialog1.querySelector(".prompt-optimization-settings-skeleton"), null, "数据到达后应替换为真实表单");
@@ -35489,7 +35530,16 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
   assert.equal(optModelCalls.at(-1)?.instanceId, "claude:wsl:test");
   assert.equal(modelSel.value, "claude-sonnet-4-6");
   assert.ok(effortSel.selectOptions.some(o => o.value === "max"), "切到 Claude 模型后思考深度应支持 Max");
-  dialog1.close();
+  // 点击保存：应经 saveSharedSettings 提交 promptOptimization 差异 patch 并携带打开时的 revision
+  const saveOptBtn = [...dialog1.querySelectorAll("button")].find(b => b.textContent?.includes("保存"));
+  assert.ok(saveOptBtn && !saveOptBtn.disabled, "选好实例与模型后保存按钮应可用");
+  saveOptBtn.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(optSharedSaves.length, 1, "保存应经统一 saveSharedSettings 写入");
+  assert.equal(optSharedSaves[0].options.expectedRevision, 3);
+  assert.equal(optSharedSaves[0].patch.promptOptimization.instanceId, "claude:wsl:test");
+  assert.equal(optSharedSaves[0].patch.promptOptimization.model, "claude-sonnet-4-6");
+  assert.equal(optSharedListeners.size, 0, "关闭弹窗后必须取消共享设置订阅");
 
   // 失败场景：渲染带「重试」按钮的错误块（不留空 body 塌陷），点重试可恢复表单
   const open2 = optCtx.openPromptOptimizationSettings();
@@ -35503,6 +35553,64 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
   retryOptBtn.click();
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(dialog2.querySelector("textarea"), "点击重试成功后应恢复真实表单");
+  // 多端同步回归（第 1 轮审查修复）：本端未编辑时收到远端更新，必须真正重绘 Select 标签与提示词标题
+  optSharedState.settings.promptOptimization = {
+    ...optSharedState.settings.promptOptimization,
+    model: "custom-remote-model",
+    style: "coding",
+    prompts: { concise: "c", structured: "s", coding: "远端编程模板" },
+  };
+  optSharedState.revision += 1;
+  for (const fn of optSharedListeners) fn({ preferences: true });
+  await new Promise(resolve => setImmediate(resolve));
+  const styleBtn2 = dialog2.querySelector("#prompt-optimization-style");
+  const modelBtn2 = dialog2.querySelector("#prompt-optimization-model");
+  const heading2 = dialog2.querySelector(".prompt-optimization-prompt-heading")?.querySelector("span");
+  assert.equal(styleBtn2.querySelector(".select-label")?.textContent, "编程", "远端切风格必须重绘 Select 按钮显示文案");
+  assert.equal(heading2?.textContent, "编程系统提示词", "远端切风格必须同步更新提示词标题");
+  assert.equal(modelBtn2.querySelector(".select-label")?.textContent, "custom-remote-model", "远端自定义模型必须补入选项并重绘 Select 按钮");
+  assert.equal(dialog2.querySelector("textarea")?.value, "远端编程模板");
+
+  // 409 多端冲突与「重新读取」真流程回归（第 2 轮审查修复）：
+  // 1) 有未保存草稿时远端更新展示「重新读取」按钮且保留本地草稿；
+  // 2) 点击「重新读取」并确认后，必须重置 activeStyle、保留远端全部风格模板而不被新建空文本框清空；
+  // 3) 运行期切只读禁用「恢复默认」与「保存」，切回可写后自动清除只读报错文案。
+  const ta2 = dialog2.querySelector("textarea");
+  ta2.value = "本地未保存草稿";
+  ta2.oninput();
+  optSharedState.settings.promptOptimization = {
+    ...optSharedState.settings.promptOptimization,
+    prompts: { concise: "c", structured: "s", coding: "另一端最新模板" },
+  };
+  optSharedState.revision += 1;
+  for (const fn of optSharedListeners) fn({ preferences: true });
+  const reloadBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("重新读取"));
+  assert.ok(reloadBtn2 && reloadBtn2.hidden === false, "有未保存草稿时远端更新必须展示「重新读取」按钮");
+  assert.equal(ta2.value, "本地未保存草稿", "有未保存草稿时不得自动覆盖本地编辑内容");
+
+  // 触发真实「重新读取」：自动确认 confirmAction 对话框后，校验 coding 模板完整载入而非被置空
+  reloadBtn2.click();
+  await new Promise(resolve => setImmediate(resolve));
+  const confirmDlg = [...optDoc.body.children].find(node => node.id !== "prompt-optimization-settings");
+  const confirmOk = confirmDlg && [...confirmDlg.querySelectorAll("button")].find(b => b.textContent?.includes("重新读取"));
+  assert.ok(confirmOk, "存在未保存改动点击重新读取时必须弹出确认对话框");
+  confirmOk.click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(dialog2.querySelector("textarea")?.value, "另一端最新模板", "重新读取后不得因未重置 activeStyle 清空系统提示词");
+
+  // 运行期切换只读模式：禁用「保存」与「恢复默认」，切回可写后自动清除只读提示
+  optCtx.session.readOnly = true;
+  for (const fn of optSharedListeners) fn({ readOnlyChanged: true });
+  const saveBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("保存"));
+  const resetBtn2 = [...dialog2.querySelectorAll("button")].find(b => b.textContent?.includes("恢复默认"));
+  assert.equal(saveBtn2.disabled, true, "运行期切为只读后保存按钮必须禁用");
+  assert.equal(resetBtn2.disabled, true, "运行期切为只读后恢复默认按钮必须禁用");
+  assert.match(dialog2.querySelector(".prompt-optimization-settings-status")?.textContent || "", /只读/);
+  optCtx.session.readOnly = false;
+  for (const fn of optSharedListeners) fn({ readOnlyChanged: true });
+  assert.equal(resetBtn2.disabled, false, "切回可写后恢复默认按钮应恢复可用");
+  assert.equal(dialog2.querySelector(".prompt-optimization-settings-status")?.textContent || "", "", "切回可写后必须清除只读错误文案");
   dialog2.close();
 
   // 首次未手动选模型时点击优化按钮：收到 model_required 后直接自动打开设置弹窗并展示底栏引导提示，不改动输入草稿
@@ -39505,18 +39613,20 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
   const r1 = await apiCtx.api("/api/workspace/context", { projectId: "p1" });
   const r2 = await apiCtx.api("/api/settings/shared");
   const r3 = await apiCtx.api("/api/settings/conversation-naming");
+  const r3b = await apiCtx.api("/api/settings/prompt-optimization");
   const r4 = await apiCtx.api("/api/settings/environments", {});
   const r5 = await apiCtx.api("/api/settings/permissions", { instanceId: "codex:local" });
   const r6 = await apiCtx.api("/api/settings/instance-api", { instanceId: "codex:local", operation: "read" });
   assert.equal(r1.via, "ws");
   assert.equal(r2.via, "ws");
   assert.equal(r3.via, "ws");
+  assert.equal(r3b.via, "ws");
   assert.equal(r4.via, "ws");
   assert.equal(r5.via, "ws");
   assert.equal(r6.via, "ws");
   assert.deepEqual(
     wsCalls.map(c => c.action),
-    ["workspace/context", "settings/shared", "settings/conversation-naming", "settings/environments", "settings/permissions", "settings/instance-api"]
+    ["workspace/context", "settings/shared", "settings/conversation-naming", "settings/prompt-optimization", "settings/environments", "settings/permissions", "settings/instance-api"]
   );
   // 写操作必须走 HTTP，不得走 WS
   const w1 = await apiCtx.api("/api/settings/permissions", { instanceId: "codex:local", operation: "save", settings: {} });
@@ -39527,7 +39637,7 @@ test("阶段1扩展：WS 6字节二进制 gzip 解码与 Zip Bomb 拦截、FIFO 
   assert.equal(w2.via, "http");
   assert.equal(w3.via, "http");
   assert.equal(w4.via, "http");
-  assert.equal(wsCalls.length, 6, "任何写操作均不得路由至 Read-Over-WS");
+  assert.equal(wsCalls.length, 7, "任何写操作均不得路由至 Read-Over-WS");
 
   // 6) file-preview.js 真实 mountMedia 状态机验证：
   //    (a) 点击全屏先卸载页内 src，且 document.body.classList.add("modal-open") 触发祖先 MutationObserver

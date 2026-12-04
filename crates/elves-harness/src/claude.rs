@@ -106,7 +106,7 @@ pub(super) fn api_error(failure: anyhow::Error) -> anyhow::Error {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct WslConfig {
     pub distribution: String,

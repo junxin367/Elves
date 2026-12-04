@@ -7,7 +7,10 @@ export function defaultSharedSettings() {
     newChat: {}, notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
     // 用户确认触发阈值默认累计 10 条或 200 个用户文字字符；与服务端 conversation_naming.rs 及命名设置页同步。
     conversationNaming: { enabled: false, instanceId: "codex:local", model: "", systemPrompt: "",
-      maxTitleChars: 36, refreshEnabled: true, refreshEveryMessages: 10, refreshAfterChars: 200 }
+      maxTitleChars: 36, refreshEnabled: true, refreshEveryMessages: 10, refreshAfterChars: 200 },
+    // 提示词优化配置与会话命名统一归入共享设置，多端实时同步。
+    promptOptimization: { instanceId: "codex:local", model: "", reasoningEffort: "medium",
+      style: "concise", includeRecentContext: false, prompts: { concise: "", structured: "", coding: "" } }
   };
 }
 export const sharedSettingsState = {
