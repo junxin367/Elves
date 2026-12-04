@@ -398,7 +398,15 @@ body{margin:0;background:var(--bg);color:var(--text);isolation:isolate}
 #remote-background{position:fixed;inset:0;width:100%;height:100%;object-position:50% 50%;pointer-events:none;user-select:none;z-index:-1}
 button,input,textarea,select{font:inherit;color:inherit}
 button,select{cursor:pointer}
-button{appearance:none;-webkit-appearance:none;border:1px solid var(--line);border-radius:8px;background:transparent;padding:8px 12px;touch-action:manipulation}
+/* 用户要求操作控件禁止误拖选文字：按钮覆盖主导航、侧栏会话/项目、工具栏和右侧标签页。
+ * 不对 body、工作区或内容容器禁选，保留聊天、文件、路径、错误详情、Token 统计及输入区的选区。 */
+button{appearance:none;-webkit-appearance:none;border:1px solid var(--line);border-radius:8px;background:transparent;padding:8px 12px;touch-action:manipulation;-webkit-user-select:none;user-select:none}
+/* 用户要求折叠入口只禁选标题；展开正文与不可折叠的活动说明保持可选，错误原文不纳入标题规则。 */
+.tool-item>summary,.command-group-summary,.activity-group.collapsible>.activity-summary,.turn-plan-block>summary,.goal-summary,.appearance-advanced>summary,.settings-prompt-default>summary,.approval-tool-details>summary,.pair-help>summary,.reconnecting-status>summary{-webkit-user-select:none;user-select:none}
+/* 命令是需要复制的数据，折叠行仅操作名称禁选；文件路径所在的变更摘要行保持原有选择能力。 */
+.command-item>summary>.tool-description{-webkit-user-select:text;user-select:text}
+/* 侧栏、设置导航与常驻会话菜单的分组名称属于操作界面，不能连带限制分组中的搜索或只读数据。 */
+.section-label-text,.appearance-nav-group-title,.session-related-menu-heading{-webkit-user-select:none;user-select:none}
 /* 图标按钮保持透明，触屏不继承鼠标悬停底色。 */
 @media(hover:hover) and (pointer:fine){
   :where(button:not(:disabled):not(.icon-button,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.queued-drag-handle,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove,.appearance-theme-button,.workspace-reader-tab-select,.workspace-reader-tab-close,.mermaid-diagram-trigger)):hover{background:var(--hover)}
@@ -461,7 +469,8 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 /* 用户要求 Harness 普通按钮统一收口到公共按钮组件 ui/button.js（.ui-button）：
  * 遵循根 DESIGN.md 普通 Button 规范：宽度按内容自适应居中，最小宽度为高度的 1.5 倍（48px / 54px / 60px）确保紧凑/短字始终宽大于高，
  * 左右内边距通过 --ui-control-pad-x 在 360px～760px 视口连续线性收缩（10px→5px；紧凑模式固定 5px），图标与当前按钮文字等大（1em）且整体水平垂直居中、图文间距 5px，高度档位 32px / 36px（默认）/ 40px；焦点使用 1px 内描边，最外缘与原外框对齐不跳动。 */
-.ui-button{--ui-button-height:36px;--ui-button-pad-x:var(--ui-control-pad-x,10px);position:relative;display:inline-flex;align-items:center;justify-content:center;gap:5px;width:max-content;min-width:calc(var(--ui-button-height) * 1.5);max-width:100%;height:var(--ui-button-height);min-height:var(--ui-button-height);padding:0 var(--ui-button-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--control-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);font-weight:500;line-height:1.2;white-space:nowrap;cursor:pointer;touch-action:manipulation}
+/* 共享按钮单独声明禁选，使独立代理管理器提取组件样式时也遵守同一操作控件规则。 */
+.ui-button{--ui-button-height:36px;--ui-button-pad-x:var(--ui-control-pad-x,10px);position:relative;display:inline-flex;align-items:center;justify-content:center;gap:5px;width:max-content;min-width:calc(var(--ui-button-height) * 1.5);max-width:100%;height:var(--ui-button-height);min-height:var(--ui-button-height);padding:0 var(--ui-button-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--control-bg,var(--bg));color:var(--text);font-size:var(--control-font-size-md);font-weight:500;line-height:1.2;white-space:nowrap;cursor:pointer;touch-action:manipulation;-webkit-user-select:none;user-select:none}
 .ui-button--sm{--ui-button-height:32px;font-size:var(--control-font-size-sm)}
 .ui-button--md{--ui-button-height:36px;font-size:var(--control-font-size-md)}
 .ui-button--lg{--ui-button-height:40px;font-size:var(--control-font-size-lg)}
@@ -1319,6 +1328,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
  * --menu-item-described-height 按当前菜单主字号（1.4 行高）、主副间距（4px）、说明字号（1.5 行高）与上下内边距（各 5px）动态同步。 */
 :root{--menu-item-described-height:calc(var(--menu-font-size) * 1.4 + var(--menu-label-gap) + var(--menu-description-font-size) * 1.5 + var(--menu-item-padding-block) * 2)}
 .ui-menu{padding:var(--menu-padding);background:var(--control-bg,var(--side));color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup);box-shadow:var(--menu-shadow);font-family:var(--ui-font-family);font-size:var(--menu-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;z-index:var(--layer-menu)}
+/* 用户要求模型、权限、右键、＋及 Slash 菜单的操作项和分组标题禁选；仅作用于控件本身，
+ * 不对 .ui-menu / .ui-popup 禁选，菜单搜索框、独立说明和错误原因仍能选中复制。 */
+.menu-item,.menu-button,.menu-title,.menu-help{-webkit-user-select:none;user-select:none}
 .menu-group{min-width:0}
 .menu-item{display:flex;align-items:center;gap:var(--menu-item-gap);flex-shrink:0;width:100%;min-width:0;min-height:var(--menu-item-height);padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border:0;border-radius:var(--radius-control);background:transparent;color:var(--text);font-family:var(--ui-font-family);font-size:var(--menu-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;text-align:left;cursor:pointer}
 :is(.popup-list,.popup-options,.menu-group):has(>.menu-item:not(.popup-option-footer)>.menu-item-label:not(.menu-item-label-inline)>.menu-description)>.menu-item:not(.popup-option-footer){min-height:var(--menu-item-described-height)}
@@ -2276,7 +2288,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .question-options--list{display:flex;flex-direction:column;gap:5px;margin-top:4px}
 .question-options--inline-pair{flex-direction:row;flex-wrap:nowrap}
 .question-options--inline-pair>.question-option{flex:1 1 0;min-width:0}
-.question-card .question-options .question-option,.question-option{position:relative;display:flex;align-items:flex-start;justify-content:flex-start;gap:8px;width:100%;max-width:100%;height:auto;min-height:34px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font-family:inherit;font-size:.85714rem;font-weight:400;line-height:1.45;text-align:left;white-space:normal;cursor:pointer;touch-action:manipulation;box-shadow:none}
+/* 用户要求等待回答时整行可点击的选项禁止文字拖选，兼容 button 与 label 两种结构；
+ * 问题正文、说明及选项之外的自定义回答输入框继续保留原生选择与编辑能力。 */
+.question-card .question-options .question-option,.question-option{position:relative;display:flex;align-items:flex-start;justify-content:flex-start;gap:8px;width:100%;max-width:100%;height:auto;min-height:34px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font-family:inherit;font-size:.85714rem;font-weight:400;line-height:1.45;text-align:left;white-space:normal;cursor:pointer;touch-action:manipulation;box-shadow:none;-webkit-user-select:none;user-select:none}
 @media(hover:hover) and (pointer:fine){.question-card .question-options .question-option:hover:not(:disabled,.is-checked,[aria-pressed=true]),.question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]){background:var(--composer-hover,var(--hover))}}
 /* 禁止把 :has() 与 .is-checked/.is-disabled 混在同一顶层选择器列表，确保不支持 :has() 的旧版 Android WebView 完整生效。 */
 .question-card .question-options .question-option[aria-pressed=true],.question-card .question-options .question-option.is-checked,.question-option[aria-pressed=true],.question-option.is-checked,.async-question-option.is-checked{border-color:var(--accent-text);background:var(--accent-soft);box-shadow:none}
