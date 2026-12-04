@@ -3684,3 +3684,22 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     "mobile.hide() 须同步冲刷进行中的 250ms 变更页退出定时器"
   );
 });
+
+test("方案 B 样式契约：主会话未开标签保留整窗 50vw 居中，开右侧标签改为主会话列内对称居中且支持拖宽收窄", async () => {
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(
+    css,
+    /\.workspace-reader-open>\.conversation\{\s*--content-padding-start:max\(var\(--layout-content-gutter,24px\),calc\(50% - var\(--content-half-width\)\)\);\s*--content-padding-end:max\(var\(--layout-content-gutter,24px\),calc\(50% - var\(--content-half-width\)\)\)\s*\}/,
+    "展开右侧标签页后主会话须按自身列宽 50% - --content-half-width 左右对称居中并受 24px 最小边距约束"
+  );
+  assert.doesNotMatch(
+    css,
+    /100vw - var\(--workspace-reader-width/,
+    "禁止回退到未扣左导航与侧栏宽度的 (100vw - --workspace-reader-width)/2 偏移公式"
+  );
+  assert.match(
+    css,
+    /\.workspace,\.appearance-panels\{\s*--layout-content-limit:var\(--conversation-max-width,950px\);\s*--layout-content-gutter:24px;\s*--content-half-width:min\(calc\(var\(--layout-content-limit\)\/2\),max\(0px,calc\(\(100% - 2 \* var\(--layout-content-gutter\)\)\/2\)\)\);\s*--content-padding-start:max\(var\(--layout-content-gutter\),calc\(100% - 50vw - var\(--content-half-width\)\)\);/,
+    "未开右侧标签页时主会话须保留整窗 50vw 居中及空间不足自动收窄的 --content-half-width 规则"
+  );
+});

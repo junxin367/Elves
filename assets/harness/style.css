@@ -2449,12 +2449,14 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .session-tools-screen{position:fixed;inset:0;z-index:300;display:flex;flex-direction:column;width:100%;height:100dvh;min-width:0;min-height:0;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);background:var(--bg);overflow:hidden;transform:translate3d(100%,0,0);transition:transform .22s ease-out;will-change:transform}
 .session-tools-screen.session-tools-visible{transform:translate3d(0,0,0)}
 /* 用户要求 PC 网页与独立 EXE 的文件/变更在右侧多标签阅读，聊天仍可操作；761px 与工具页的手机断点一致。
-   分栏宽度由 session-tools.js 拖动/键盘调整并记住；正文仍先保留配置宽度，扣除右侧面板后再计算居中留白。 */
+   用户确认（方案 B）：未打开右侧标签页时主会话保持下方 3011 行整窗 50vw 居中逻辑；
+   打开右侧标签页后，主会话在自身可用列（.conversation）内左右对称居中（50% - 半宽），避免按 (100vw - R)/2 计算时在主流桌面宽度下因左侧主导航+侧栏占位而贴靠左侧 24px；
+   拖动加宽右侧标签页导致主会话可用空间不足时，--content-half-width 按 (100% - 48px)/2 自动收窄并保留两侧 24px 最小边距（联动 session-tools.js widthBounds 与 product-behavior.md）。 */
 @media(min-width:761px){
   .workspace.workspace-reader-open{grid-template-columns:var(--sidebar-layout-width) minmax(0,1fr) var(--workspace-reader-width,480px)}
   .workspace-reader-open>.conversation{
-    --content-padding-start:max(var(--layout-content-gutter,24px),calc(100% - (100vw - var(--workspace-reader-width,480px))/2 - var(--content-half-width)));
-    --content-padding-end:max(var(--layout-content-gutter,24px),calc(100% - 2 * var(--content-half-width) - var(--content-padding-start)))
+    --content-padding-start:max(var(--layout-content-gutter,24px),calc(50% - var(--content-half-width)));
+    --content-padding-end:max(var(--layout-content-gutter,24px),calc(50% - var(--content-half-width)))
   }
 }
 /* 用户要求标签内容与主会话共用全窗口底色/底图：面板及嵌入页不再额外铺不透明底色或重复混合图片透明度。 */

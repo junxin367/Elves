@@ -3016,6 +3016,155 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         assert.deepEqual(sideOutcome.send_404_confirmed, mainOutcome.send_404_confirmed, `[${pair.label}][M4-10C] send_404_confirmed 主侧结果必须完全一致`);
       }
     });
+
+    // =========================================================================
+    // [Suite 11] PC 主会话居中方案 B：未开标签页整窗 50vw 居中，开标签页主会话列内对称居中且拖宽自动收窄
+    // =========================================================================
+    if (shouldRun("LAYOUT-11")) await t.test("[Suite-11] PC 主会话未开标签整窗居中、开标签列内对称居中且拖宽右侧标签自动收窄", async () => {
+      mock.resetThreads();
+      const target1920 = { mode: "main", width: 1920, height: 900, mobile: false, label: "PC-1920-Main" };
+      await h.bootPage(target1920);
+      await cdp.eval(`localStorage.removeItem("codexElvesWorkspacePanelWidth")`);
+      await h.openThreadInTarget(target1920, PARENT_ID, "父会话初始正文");
+
+      const measureLayout = () => cdp.eval(`(() => {
+        const ws = document.querySelector(".workspace");
+        const conv = document.querySelector("main.conversation");
+        const msgs = document.querySelector("#messages");
+        const comp = document.querySelector(".composer-area");
+        const anchor = document.querySelector(".composer-anchor");
+        const turn = document.querySelector("#messages .turn");
+        const reader = document.querySelector(".workspace-reader");
+        const r = el => el ? {
+          left: Math.round(el.getBoundingClientRect().left),
+          right: Math.round(el.getBoundingClientRect().right),
+          width: Math.round(el.getBoundingClientRect().width)
+        } : null;
+        const mcs = getComputedStyle(msgs);
+        const acs = getComputedStyle(comp);
+        const cr = r(conv), ar = r(anchor), tr = r(turn), rr = r(reader);
+        return {
+          vw: window.innerWidth,
+          readerOpen: ws?.classList.contains("workspace-reader-open") === true,
+          conv: cr,
+          anchor: ar,
+          turn: tr,
+          reader: rr,
+          msgsPad: { left: parseFloat(mcs.paddingLeft), right: parseFloat(mcs.paddingRight) },
+          compPad: { left: parseFloat(acs.paddingLeft), right: parseFloat(acs.paddingRight) },
+          msgsOverflowX: msgs.scrollWidth > msgs.clientWidth + 1,
+          compOverflowX: comp.scrollWidth > comp.clientWidth + 1,
+          anchorMid: ar ? (ar.left + ar.right) / 2 : null,
+          turnMid: tr ? (tr.left + tr.right) / 2 : null,
+          convMid: cr ? (cr.left + cr.right) / 2 : null,
+          turnLeftGap: cr && tr ? tr.left - cr.left : null,
+          turnRightGap: cr && tr ? cr.right - tr.right : null
+        };
+      })()`);
+
+      // 1) 未开标签页（1920px）：保留整窗 50vw 居中逻辑（左 153px / 右 485px，内容宽 950px，中轴对齐 960px）
+      const closed1920 = await measureLayout();
+      assert.equal(closed1920.readerOpen, false);
+      assert.equal(closed1920.anchor.width, 950, "未开标签页应保留 950px 正文宽度上限");
+      assert.ok(Math.abs(closed1920.anchorMid - 960) <= 1, `未开标签页应以整窗 50vw(960) 居中，实际=${closed1920.anchorMid}`);
+      assert.ok(Math.abs(closed1920.turnMid - 960) <= 1, `未开标签页正文 .turn 中轴应同样对齐 50vw(960)，实际=${closed1920.turnMid}`);
+      assert.ok(Math.abs(closed1920.msgsPad.left - 153) <= 1 && Math.abs(closed1920.msgsPad.right - 485) <= 1,
+        `未开标签页留白不符：${JSON.stringify(closed1920.msgsPad)}`);
+
+      // 2) 点击打开右侧标签页（默认 480px，主会话列 1108px）：在主会话列内左右对称居中（左 79px / 右 79px，不再贴左 24px）
+      await cdp.clickSelector(".workspace-reader-toggle");
+      await h.waitFor(`document.querySelector(".workspace")?.classList.contains("workspace-reader-open") === true`);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const open480 = await measureLayout();
+      assert.equal(open480.readerOpen, true);
+      assert.equal(open480.reader.width, 480);
+      assert.equal(open480.conv.width, 1108);
+      assert.equal(open480.anchor.width, 950, "开标签页且空间充足时应保持 950px 宽度");
+      assert.ok(Math.abs(open480.turnMid - open480.convMid) <= 1 && Math.abs(open480.turnLeftGap - open480.turnRightGap) <= 1,
+        `开标签页后正文 .turn 应在主会话列内左右对称居中（含 scrollbar-gutter: stable both-edges），实际=${JSON.stringify(open480)}`);
+      assert.ok(Math.abs(open480.msgsPad.left - 79) <= 1 && Math.abs(open480.msgsPad.right - 79) <= 1,
+        `开 480px 标签页后主会话应左右各 79px 对称居中，实际=${JSON.stringify(open480.msgsPad)}`);
+      assert.ok(Math.abs(open480.compPad.left - open480.compPad.right) <= 1,
+        `输入区应左右对称居中：${JSON.stringify(open480.compPad)}`);
+      assert.ok(Math.abs(open480.anchorMid - open480.convMid) <= 1,
+        `开标签页后主会话中轴(${open480.anchorMid})应对齐主会话列中轴(${open480.convMid})`);
+
+      // 3) 拖动分隔线收窄右侧标签到最小 320px（Home 键）：主会话列 1268px，左右各 159px 对称居中
+      await cdp.eval(`(() => {
+        const sep = document.querySelector(".workspace-reader-resize");
+        sep.focus();
+        sep.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+      })()`);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const open320 = await measureLayout();
+      assert.equal(open320.reader.width, 320);
+      assert.equal(open320.conv.width, 1268);
+      assert.equal(open320.anchor.width, 950);
+      assert.ok(Math.abs(open320.msgsPad.left - 159) <= 1 && Math.abs(open320.msgsPad.right - 159) <= 1,
+        `右侧标签 320px 时应左右各 159px 对称居中，实际=${JSON.stringify(open320.msgsPad)}`);
+
+      // 4) 拖宽右侧标签至空间不足（按 End 键到最大宽度，给主会话留 360px）：主会话自动兼容收窄并保留左右 24px 边距且无横向溢出
+      await cdp.eval(`(() => {
+        const sep = document.querySelector(".workspace-reader-resize");
+        sep.focus();
+        sep.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+      })()`);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const openMax = await measureLayout();
+      assert.equal(openMax.conv.width, 360, "拖到最宽时主会话列应保留 360px 下限");
+      assert.equal(openMax.anchor.width, 312, "主会话列 360px 时正文应自动收窄为 360 - 48 = 312px");
+      assert.ok(Math.abs(openMax.msgsPad.left - 24) <= 1 && Math.abs(openMax.msgsPad.right - 24) <= 1,
+        `拖宽收窄态应保持左右各 24px 最小边距，实际=${JSON.stringify(openMax.msgsPad)}`);
+      assert.equal(openMax.msgsOverflowX, false, "收窄后正文区不得横向溢出");
+      assert.equal(openMax.compOverflowX, false, "收窄后输入区不得横向溢出");
+
+      // 5) 鼠标拖拽到中间较宽值（例如 900px，主会话列 688px < 998px）：自动收窄为 640px、左右各 24px
+      await cdp.eval(`(() => {
+        const sep = document.querySelector(".workspace-reader-resize");
+        sep.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+      })()`);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      await cdp.eval(`(() => {
+        const sep = document.querySelector(".workspace-reader-resize");
+        const rect = sep.getBoundingClientRect();
+        const startX = rect.left + rect.width / 2;
+        sep.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 1, clientX: startX }));
+        sep.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, cancelable: true, isPrimary: true, pointerId: 1, clientX: startX - 420 }));
+        sep.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true, isPrimary: true, pointerId: 1, clientX: startX - 420 }));
+      })()`);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const open900 = await measureLayout();
+      assert.equal(open900.reader.width, 900, "拖拽向左 420px 后右侧标签应为 900px");
+      assert.equal(open900.conv.width, 688);
+      assert.equal(open900.anchor.width, 640, "主会话列 688px 时应自动收窄为 640px");
+      assert.ok(Math.abs(open900.msgsPad.left - 24) <= 1 && Math.abs(open900.msgsPad.right - 24) <= 1,
+        `900px 标签收窄态应保留左右各 24px 边距，实际=${JSON.stringify(open900.msgsPad)}`);
+      assert.equal(open900.msgsOverflowX, false);
+
+      // 6) 超宽屏 2560px 打开 480px 标签页（主会话列 1748px）：列内左右各 399px 居中
+      await cdp.eval(`document.querySelector(".workspace-reader-resize").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))`);
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 2560, height: 900, deviceScaleFactor: 1, mobile: false });
+      await new Promise(resolve => setTimeout(resolve, 80));
+      const open2560 = await measureLayout();
+      assert.equal(open2560.conv.width, 1748);
+      assert.equal(open2560.anchor.width, 950);
+      assert.ok(Math.abs(open2560.msgsPad.left - 399) <= 1 && Math.abs(open2560.msgsPad.right - 399) <= 1,
+        `2560px 开 480px 标签页应左右各 399px 居中，实际=${JSON.stringify(open2560.msgsPad)}`);
+
+      // 7) 切回 1920px 并收起标签页：恢复未开标签页的整窗 50vw 居中逻辑，清理测试持久化宽度
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1920, height: 900, deviceScaleFactor: 1, mobile: false });
+      await new Promise(resolve => setTimeout(resolve, 80));
+      await cdp.clickSelector(".workspace-reader-toggle");
+      await h.waitFor(`document.querySelector(".workspace")?.classList.contains("workspace-reader-open") === false`);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const restored1920 = await measureLayout();
+      assert.equal(restored1920.readerOpen, false);
+      assert.ok(Math.abs(restored1920.anchorMid - 960) <= 1, `收起标签页后应恢复整窗 50vw(960) 居中，实际=${restored1920.anchorMid}`);
+      assert.ok(Math.abs(restored1920.msgsPad.left - 153) <= 1 && Math.abs(restored1920.msgsPad.right - 485) <= 1,
+        `收起标签页后留白应恢复为 153/485，实际=${JSON.stringify(restored1920.msgsPad)}`);
+      await cdp.eval(`localStorage.removeItem("codexElvesWorkspacePanelWidth")`);
+      assert.equal(cdp.exceptions.length, 0, `[Suite-11] 不得有未捕获运行时异常：${cdp.exceptions.join(" | ")}`);
+    });
   } finally {
     mock?.closeAllWs();
     if (browser) await browser.close();
