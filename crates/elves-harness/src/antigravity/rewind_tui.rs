@@ -8,8 +8,9 @@ use super::acp::EnvConfig;
 #[cfg(windows)]
 use super::quota_tui::ProcessJob;
 use super::quota_tui::{
-    WslTempDirCleanup, cleanup_wsl_dir_path, hidden_conpty_command, run_wsl_file_command,
-    wsl_temp_directory,
+    AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE, WslTempDirCleanup,
+    cleanup_wsl_dir_path, hidden_conpty_command, normalize_trusted_workspace_path,
+    run_wsl_file_command, wsl_temp_directory,
 };
 use anyhow::{Context, bail, ensure};
 use base64::Engine;
@@ -82,10 +83,87 @@ fn run_blocking(
     terminal.execute(native_id, expected_text)
 }
 
-/// 构造 Windows 本机原生 `elves.exe --agy-statusline-sink <mode>` 回调命令。
-/// 目标路径通过既有环境变量（`ELVES_AGY_REWIND_DIR` / `ELVES_AGY_QUOTA_STATUS`）传递，
-/// 命令串仅首段带引号、结尾不带引号，规避 `cmd.exe /c` 剥离首尾成对引号的问题。
-pub(super) fn native_windows_sink_command(mode: &str) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NativeWindowsSinkCommand {
+    /// 传给官方 `agy --settings` 的 `statusLine.command`，严禁包含双引号 `"`：
+    /// 实机反汇编与日志证实 Windows `agy.exe`（Go）直接调用 `exec.CommandContext("cmd", "/c", cmd)`
+    /// 且未设 `SysProcAttr.CmdLine`，Go 会将命令串内的 `"` 转义为 `\"`，导致 `cmd.exe` 解析必败。
+    pub(super) command: String,
+    /// 当安装路径含空格/括号且所在卷未启用 8.3 短路径时，由调用方前置注入到子进程 `PATH` 的可执行文件目录。
+    pub(super) prepend_path_dir: Option<std::path::PathBuf>,
+}
+
+fn is_unquoted_cmd_token_safe(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '^'
+                        | '%'
+                        | '!'
+                        | '('
+                        | ')'
+                        | ';'
+                        | ','
+                        | '='
+                        | '`'
+                )
+        })
+}
+
+#[cfg(windows)]
+fn windows_short_path(path: &Path) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let needed = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), None) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
+    if written == 0 || written as usize >= buf.len() {
+        return None;
+    }
+    buf.truncate(written as usize);
+    let short = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf));
+    short.is_file().then_some(short)
+}
+
+#[cfg(not(windows))]
+fn windows_short_path(_path: &Path) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// 将指定目录前置拼接进子进程 `PATH`，供无引号裸文件名（如 `elves.exe`）在禁用 8.3 短名卷上可靠定位。
+pub(super) fn prepend_env_path(cmd: &mut CommandBuilder, dir: &Path) {
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    if let Ok(joined) = std::env::join_paths(paths) {
+        cmd.env("PATH", joined);
+    }
+}
+
+/// 构造 Windows 本机原生 `elves.exe --agy-statusline-sink <mode>` 无引号回调命令。
+/// 目标路径通过既有环境变量（`ELVES_AGY_REWIND_DIR` / `ELVES_AGY_QUOTA_STATUS`）传递；
+/// 命令串全程禁止出现双引号，依次优先：① 原路径本身无空格与 Shell 元字符；② Win32 8.3 短路径
+/// （如 `C:\PROGRA~2\Elves\elves.exe`）；③ 子进程前置 `PATH` + 裸文件名（并确认工作目录无同名遮蔽）；
+/// 均不满足时返回 `None` 自动退回无引号 `powershell.exe -EncodedCommand` 兜底。
+pub(super) fn native_windows_sink_command(
+    mode: &str,
+    workspace_cwd: Option<&Path>,
+) -> Option<NativeWindowsSinkCommand> {
     if !cfg!(windows) {
         return None;
     }
@@ -93,22 +171,62 @@ pub(super) fn native_windows_sink_command(mode: &str) -> Option<String> {
     if !exe.is_file() {
         return None;
     }
-    native_windows_sink_command_for(&exe, mode)
+    let normalized = normalize_trusted_workspace_path(&exe);
+    let short = windows_short_path(&normalized);
+    native_windows_sink_command_for_with_short(&normalized, mode, short.as_deref(), workspace_cwd)
 }
 
-fn native_windows_sink_command_for(exe: &Path, mode: &str) -> Option<String> {
+fn native_windows_sink_command_for_with_short(
+    exe: &Path,
+    mode: &str,
+    short_path: Option<&Path>,
+    workspace_cwd: Option<&Path>,
+) -> Option<NativeWindowsSinkCommand> {
     if !matches!(mode, "rewind" | "quota") {
         return None;
     }
-    let raw = exe.to_str()?.trim();
-    if raw.is_empty()
-        || raw
+    let normalized = normalize_trusted_workspace_path(exe);
+    let raw = normalized.to_str()?.trim();
+    if is_unquoted_cmd_token_safe(raw) {
+        return Some(NativeWindowsSinkCommand {
+            command: format!("{raw} {AGY_STATUSLINE_SINK_ARG} {mode}"),
+            prepend_path_dir: None,
+        });
+    }
+    if let Some(short) = short_path {
+        let short_normalized = normalize_trusted_workspace_path(short);
+        if let Some(short_raw) = short_normalized
+            .to_str()
+            .map(str::trim)
+            .filter(|s| is_unquoted_cmd_token_safe(s))
+        {
+            return Some(NativeWindowsSinkCommand {
+                command: format!("{short_raw} {AGY_STATUSLINE_SINK_ARG} {mode}"),
+                prepend_path_dir: None,
+            });
+        }
+    }
+    let file_name = normalized
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| is_unquoted_cmd_token_safe(s))?;
+    if workspace_cwd.is_some_and(|dir| dir.join(file_name).exists()) {
+        return None;
+    }
+    let parent = normalized.parent()?;
+    let parent_raw = parent.to_str()?;
+    if parent_raw.is_empty()
+        || parent_raw
             .chars()
-            .any(|c| matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!' | '\r' | '\n'))
+            .any(|c| matches!(c, ';' | '\r' | '\n' | '\0'))
     {
         return None;
     }
-    Some(format!("\"{raw}\" {AGY_STATUSLINE_SINK_ARG} {mode}"))
+    Some(NativeWindowsSinkCommand {
+        command: format!("{file_name} {AGY_STATUSLINE_SINK_ARG} {mode}"),
+        prepend_path_dir: Some(parent.to_path_buf()),
+    })
 }
 
 /// 原生无窗口 Antigravity `statusLine` 回调入口（`elves.exe --agy-statusline-sink rewind|quota`）：
@@ -214,10 +332,13 @@ $dst=Join-Path $dir ('status-'+$id+'.json')
 
 const UNIX_SINK: &str = r#"umask 077; d="$ELVES_AGY_REWIND_DIR"; ts=$(date +%s%3N 2>/dev/null || echo "$(date +%s)000"); rnd=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'); id=$(printf '%016s-%s-%s' "$ts" "$$" "${rnd:-0}"); tmp="$d/.tmp-$id"; dst="$d/status-$id.json"; cat > "$tmp" && mv -f "$tmp" "$dst"; printf elves-rewind"#;
 
-fn rewind_settings_with_kind(windows: bool) -> (String, bool) {
-    let (command, uses_native_sink) = if windows {
-        if let Some(native) = native_windows_sink_command("rewind") {
-            (native, true)
+fn rewind_settings_with_kind(
+    windows: bool,
+    workspace_cwd: Option<&Path>,
+) -> (String, bool, Option<std::path::PathBuf>) {
+    let (command, uses_native_sink, prepend_path_dir) = if windows {
+        if let Some(native) = native_windows_sink_command("rewind", workspace_cwd) {
+            (native.command, true, native.prepend_path_dir)
         } else {
             let bytes: Vec<_> = WINDOWS_SINK
                 .encode_utf16()
@@ -229,10 +350,11 @@ fn rewind_settings_with_kind(windows: bool) -> (String, bool) {
                     base64::engine::general_purpose::STANDARD.encode(bytes)
                 ),
                 false,
+                None,
             )
         }
     } else {
-        (UNIX_SINK.to_owned(), false)
+        (UNIX_SINK.to_owned(), false, None)
     };
     let settings = json!({
         "statusLine": { "type": "command", "enabled": true, "command": command },
@@ -242,12 +364,12 @@ fn rewind_settings_with_kind(windows: bool) -> (String, bool) {
         "showFeedbackSurvey": false
     })
     .to_string();
-    (settings, uses_native_sink)
+    (settings, uses_native_sink, prepend_path_dir)
 }
 
 #[cfg(test)]
 fn rewind_settings(windows: bool) -> String {
-    rewind_settings_with_kind(windows).0
+    rewind_settings_with_kind(windows, None).0
 }
 
 fn build_command(
@@ -258,21 +380,35 @@ fn build_command(
     directory: &Path,
 ) -> anyhow::Result<(CommandBuilder, bool)> {
     config.validate()?;
-    let (settings, uses_native_sink) = rewind_settings_with_kind(cfg!(windows) && config.is_local());
+    let local_cwd = if config.is_local() {
+        if !cwd.trim().is_empty() && Path::new(cwd).is_dir() {
+            Some(std::path::PathBuf::from(cwd))
+        } else {
+            Some(
+                directories::BaseDirs::new()
+                    .context("无法确定 AGY 用户主目录")?
+                    .home_dir()
+                    .to_path_buf(),
+            )
+        }
+    } else {
+        None
+    };
+    let (settings, uses_native_sink, prepend_path_dir) =
+        rewind_settings_with_kind(cfg!(windows) && config.is_local(), local_cwd.as_deref());
     let mut cmd;
     if config.is_local() {
         cmd = hidden_conpty_command(&config.executable);
-        if !cwd.trim().is_empty() && Path::new(cwd).is_dir() {
-            cmd.cwd(cwd);
-        } else {
-            cmd.cwd(
-                directories::BaseDirs::new()
-                    .context("无法确定 AGY 用户主目录")?
-                    .home_dir(),
-            );
+        if let Some(ref resolved_cwd) = local_cwd {
+            cmd.cwd(resolved_cwd);
         }
         cmd.args(["--conversation", native_id, "--settings", &settings]);
         cmd.env(SINK_DIR_ENV, directory);
+        // 同步禁用官方 TUI 自动更新检查，防止 `/rewind` 后台 TUI 触发 `--bg-updater` 弹窗。
+        cmd.env(AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE);
+        if let Some(dir) = prepend_path_dir {
+            prepend_env_path(&mut cmd, &dir);
+        }
     } else {
         ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
         let name = directory
@@ -297,7 +433,7 @@ fn build_command(
             "--exec",
             "/bin/bash",
             "-lc",
-            r#"set -e; umask 077; mkdir -- "$1"; export ELVES_AGY_REWIND_DIR="$1"; shift; exec "$@""#,
+            r#"set -e; umask 077; mkdir -- "$1"; export ELVES_AGY_REWIND_DIR="$1"; export AGY_CLI_DISABLE_AUTO_UPDATE=true; shift; exec "$@""#,
             "--",
             &linux_directory,
             &config.executable,
@@ -955,26 +1091,130 @@ mod tests {
     }
 
     #[test]
-    fn native_sink_command_quotes_spaces_and_rejects_shell_metachars() {
-        let ok = native_windows_sink_command_for(
-            Path::new(r"C:\Program Files\Elves\elves.exe"),
-            "rewind",
+    fn native_sink_command_avoids_quotes_via_direct_short_path_or_path_lookup() {
+        // 1. 本身无空格与元字符的路径（含 \\?\ 前缀）直接无引号使用完整路径。
+        let direct = native_windows_sink_command_for_with_short(
+            Path::new(r"\\?\C:\Elves\elves.exe"),
+            "quota",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(direct.command, r"C:\Elves\elves.exe --agy-statusline-sink quota");
+        assert!(direct.prepend_path_dir.is_none());
+        assert!(!direct.command.contains('"'));
+
+        // 2. 含空格与括号路径（如 Program Files (x86)）优先使用无空格无元字符的 8.3 短路径。
+        let short = native_windows_sink_command_for_with_short(
+            Path::new(r"C:\Program Files (x86)\Elves\elves.exe"),
+            "quota",
+            Some(Path::new(r"C:\PROGRA~2\Elves\elves.exe")),
+            None,
         )
         .unwrap();
         assert_eq!(
-            ok,
-            r#""C:\Program Files\Elves\elves.exe" --agy-statusline-sink rewind"#
+            short.command,
+            r"C:\PROGRA~2\Elves\elves.exe --agy-statusline-sink quota"
+        );
+        assert!(short.prepend_path_dir.is_none());
+        assert!(!short.command.contains('"'));
+
+        // 3. 所在卷禁用 8.3 短路径时，自动回退为子进程前置 PATH + 无引号裸文件名。
+        let via_path = native_windows_sink_command_for_with_short(
+            Path::new(r"C:\Program Files (x86)\Elves\elves.exe"),
+            "rewind",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(via_path.command, "elves.exe --agy-statusline-sink rewind");
+        assert_eq!(
+            via_path.prepend_path_dir.as_deref(),
+            Some(Path::new(r"C:\Program Files (x86)\Elves"))
+        );
+        assert!(!via_path.command.contains('"'));
+
+        // 4. 工作目录中存在同名 elves.exe 遮蔽时拒绝裸文件名，回退到 PowerShell。
+        let shadow_ws = tempfile::tempdir().unwrap();
+        std::fs::write(shadow_ws.path().join("elves.exe"), b"").unwrap();
+        assert!(
+            native_windows_sink_command_for_with_short(
+                Path::new(r"C:\Program Files (x86)\Elves\elves.exe"),
+                "rewind",
+                None,
+                Some(shadow_ws.path()),
+            )
+            .is_none()
+        );
+
+        // 5. 非法模式、文件名含空格/元字符或目录含分号均拒绝。
+        assert!(
+            native_windows_sink_command_for_with_short(
+                Path::new(r"C:\Elves\elves.exe"),
+                "other",
+                None,
+                None,
+            )
+            .is_none()
         );
         assert!(
-            native_windows_sink_command_for(Path::new(r"C:\Elves\elves.exe"), "quota").is_some()
+            native_windows_sink_command_for_with_short(
+                Path::new(r"C:\Program Files\Elves\my elves.exe"),
+                "rewind",
+                None,
+                None,
+            )
+            .is_none()
         );
         assert!(
-            native_windows_sink_command_for(Path::new(r"C:\Elves\elves.exe"), "other").is_none()
+            native_windows_sink_command_for_with_short(
+                Path::new(r"C:\Elves;bad\elves.exe"),
+                "rewind",
+                None,
+                None,
+            )
+            .is_none()
         );
-        assert!(
-            native_windows_sink_command_for(Path::new(r"C:\Elves&calc\elves.exe"), "rewind")
-                .is_none()
+    }
+
+    #[test]
+    fn rewind_command_disables_auto_update_for_local_and_wsl() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_exe = dir.path().join("fake-agy.exe");
+        std::fs::write(&fake_exe, b"").unwrap();
+        let local_cfg = EnvConfig {
+            executable: fake_exe.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let (local_cmd, _) =
+            build_command(&local_cfg, "11111111-1111-1111-1111-111111111111", "", "", dir.path())
+                .unwrap();
+        assert_eq!(
+            local_cmd.get_env(AGY_DISABLE_AUTO_UPDATE_ENV),
+            Some(std::ffi::OsStr::new(AGY_DISABLE_AUTO_UPDATE_VALUE))
         );
+        #[cfg(windows)]
+        {
+            let wsl_cfg = EnvConfig {
+                distribution: "Ubuntu".into(),
+                user: "dev".into(),
+                executable: "/usr/local/bin/agy".into(),
+            };
+            let (wsl_cmd, _) = build_command(
+                &wsl_cfg,
+                "11111111-1111-1111-1111-111111111111",
+                "",
+                "~",
+                dir.path(),
+            )
+            .unwrap();
+            assert!(
+                wsl_cmd
+                    .get_argv()
+                    .iter()
+                    .any(|arg| arg.to_string_lossy().contains("export AGY_CLI_DISABLE_AUTO_UPDATE=true;"))
+            );
+        }
     }
 
     #[test]

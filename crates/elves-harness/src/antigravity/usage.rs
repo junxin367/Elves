@@ -1,10 +1,11 @@
 //! Antigravity 5h/7d 官方额度监控与本地转录窗口消耗统计。
 //!
 //! 边界说明（见 AGENTS.md）：
-//! - 5h/7d 剩余额度比例与重置时间通过目标实例的后台官方 AGY TUI /usage 与 statusLine JSON 获取；
-//! - 同一实例和账号复用独立 TUI，当前可见页面自动按 60 秒刷新，不再要求手动点击，不回退到 -p；
-//! - 账号邮箱与额度由同一 TUI 的官方 statusLine 更新所属实例缓存；
-//! - 订阅等级优先采纳 statusLine 的 plan_tier；实机 CLI（如 agy 1.5.20）未在 statusLine 返回该字段且同账号尚无有效等级缓存时，通过所属实例隔离的官方 `agy acp` 只读登录确认与 `authenticate` 补齐 `_meta.antigravity.tier`，同时复用会话与模型探测返回的官方等级；
+//! - 5h/7d 剩余额度比例与重置时间优先通过目标实例的后台官方 AGY TUI `/usage` 与 `statusLine` JSON 获取；
+//! - 同一实例和账号复用独立 TUI，当前可见页面自动按 60 秒刷新，不再要求手动点击；
+//! - 用户明确要求（2026-12-04）：若当前后台 TUI 方式因启动失败、`statusLine` 异常、超时或响应不完整等原因获取不到完整额度（明确 401 未登录除外），自动通过同一目标实例的无窗口官方 `agy -p "/usage" --output-format json` 兜底获取；
+//! - 账号邮箱与额度由 TUI 官方 `statusLine` 更新所属实例缓存，`-p` 兜底不伪造账号或跨实例借用身份；
+//! - 订阅等级优先采纳 `statusLine` 的 `plan_tier`；实机 CLI（如 agy 1.5.20+）未在 `statusLine` 返回该字段或走 `-p` 兜底且同账号尚无有效等级缓存时，通过所属实例隔离的官方 `agy acp` 只读登录确认与 `authenticate` 补齐 `_meta.antigravity.tier`，同时复用会话与模型探测返回的官方等级；
 //! - 窗口已消耗 Token 与公开价格金额估算仅在用户显式展开弹层（`includeLocal: true`）时只读扫描目标实例本地 `transcript[_full].jsonl`。
 
 use std::collections::HashSet;
@@ -13,6 +14,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use anyhow::Context;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -24,6 +26,9 @@ const USAGE_REFRESH: Duration = crate::cache::QUOTA_REFRESH;
 const FAILURE_RETRY: Duration = crate::cache::QUOTA_FAILURE_RETRY;
 const MANUAL_FAILURE_RETRY: Duration = crate::cache::QUOTA_MANUAL_FAILURE_RETRY;
 const USAGE_RETENTION_MS: u64 = crate::cache::QUOTA_PROFILE_MAX_AGE_MS;
+const CLI_USAGE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_CLI_USAGE_OUTPUT: u64 = 256 * 1024;
+const MAX_CLI_USAGE_STDERR: u64 = 64 * 1024;
 const TIER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const TIER_PROBE_RETRY: Duration = Duration::from_secs(600);
 const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
@@ -453,61 +458,49 @@ impl Antigravity {
                 }
                 let email = raw["email"].as_str().and_then(super::quota_identity::email);
                 let tier = sanitize_subscription_type(raw["plan_tier"].as_str());
-                let renewed = self.update_quota_identity(
-                    config, Some((scope, email.clone(), tier.as_deref(), false)),
-                ).await;
+                let renewed = self
+                    .update_quota_identity(
+                        config,
+                        Some((scope, email.clone(), tier.as_deref(), false)),
+                    )
+                    .await;
                 if renewed.signed_out || renewed.email != email {
                     return Value::Null;
                 }
-                expected = renewed.scope.clone();
-                // 用户明确要求通过两个官方通道分别补齐账号和版本：
-                // - 首次缺等级时同步补齐一次，确保首次弹窗即展示完整等级；
-                // - 已有等级但距上次自然更新超过 24 小时定期复核周期时，先继续返回已有等级不阻塞展示，并在后台静默复核更新。
-                if renewed.tier().is_none() {
-                    let in_cooldown = tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
-                        probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
-                    });
-                    if !in_cooldown {
-                        tier_probe = Some((expected.clone(), Instant::now()));
-                        match probe_quota_tier_acp(config).await {
-                            Ok((acp_email, Some(acp_tier))) => {
-                                if acp_email
-                                    .as_ref()
-                                    .is_none_or(|who| Some(who) == renewed.email.as_ref())
-                                {
-                                    let _ = self
-                                        .update_quota_identity(
-                                            config,
-                                            Some((&expected, acp_email, Some(acp_tier.as_str()), false)),
-                                        )
-                                        .await;
-                                }
-                            }
-                            Ok((_, None)) => {
+                expected = self
+                    .ensure_quota_tier_synced(config, &instance, &renewed, &mut tier_probe)
+                    .await;
+                let mut normalized = normalize_tui_usage(&raw, now_ms(), config.is_local());
+                // 用户要求（2026-12-04）：TUI 获取不到完整额度时自动回退官方 `-p "/usage" --output-format json` 兜底。
+                if !crate::quota_snapshot::complete(&normalized) {
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.quota_p_fallback_triggered",
+                        json!({ "instanceId": instance, "reason": "tui_incomplete" }),
+                    );
+                    match native_cli_usage(config).await {
+                        Ok((doc, _)) => {
+                            let fallback = normalize_cli_usage(&doc, now_ms(), config.is_local());
+                            if crate::quota_snapshot::complete(&fallback) {
                                 let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    "antigravity.quota_tier_probe_empty",
-                                    json!({ "instanceId": instance }),
+                                    "antigravity.quota_p_fallback_succeeded",
+                                    json!({ "instanceId": instance, "reason": "tui_incomplete" }),
                                 );
-                            }
-                            Err(err) => {
+                                normalized = fallback;
+                            } else {
                                 let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    "antigravity.quota_tier_probe_failed",
-                                    json!({ "instanceId": instance, "error": format!("{err:#}") }),
+                                    "antigravity.quota_p_fallback_failed",
+                                    json!({ "instanceId": instance, "reason": "tui_incomplete", "error": "incomplete" }),
                                 );
                             }
                         }
-                    }
-                } else if renewed.needs_tier_revalidate() {
-                    let in_cooldown = tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
-                        probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
-                    });
-                    if !in_cooldown {
-                        tier_probe = Some((expected.clone(), Instant::now()));
-                        self.spawn_tier_revalidate(config, &expected, renewed.email.clone(), false)
-                            .await;
+                        Err(fallback_err) => {
+                            let _ = crate::diagnostic_log::append_diagnostic_log(
+                                "antigravity.quota_p_fallback_failed",
+                                json!({ "instanceId": instance, "reason": "tui_incomplete", "error": format!("{fallback_err:#}") }),
+                            );
+                        }
                     }
                 }
-                let mut normalized = normalize_tui_usage(&raw, now_ms(), config.is_local());
                 if normalized.is_object()
                     && !config.is_local()
                     && let Some(tz) = native_wsl_time_zone(config).await
@@ -516,21 +509,21 @@ impl Antigravity {
                 }
                 normalized
             }
-            Err(e) => {
-                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                let unauthenticated = e
+            Err(tui_err) => {
+                let tui_unauthenticated = tui_err
                     .downcast_ref::<super::ApiError>()
                     .is_some_and(|e| e.code == 401);
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "antigravity.quota_query_failed",
-                    json!({
-                        "instanceId": instance,
-                        "unauthenticated": unauthenticated,
-                        "error": format!("{e:#}"),
-                    }),
-                );
-                failure = crate::cache::failure("query_failed", format!("{e:#}"));
-                if unauthenticated {
+                if tui_unauthenticated {
+                    crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.quota_query_failed",
+                        json!({
+                            "instanceId": instance,
+                            "unauthenticated": true,
+                            "error": format!("{tui_err:#}"),
+                        }),
+                    );
+                    failure = crate::cache::failure("query_failed", format!("{tui_err:#}"));
                     let out = self
                         .update_quota_identity(config, Some((scope, None, None, true)))
                         .await;
@@ -540,8 +533,125 @@ impl Antigravity {
                     expected = out.scope;
                     retain_on_error = false;
                     failure["kind"] = json!("unauthenticated");
+                    Value::Null
+                } else {
+                    // 用户要求（2026-12-04）：后台 TUI 获取额度失败（非 401 未登录）时，
+                    // 自动以同一目标实例的官方无窗口 `agy -p "/usage" --output-format json` 兜底获取，
+                    // 保障额度及时更新；账号与订阅等级仍严守同实例隔离，不伪造或跨环境借用。
+                    let _ = crate::diagnostic_log::append_diagnostic_log(
+                        "antigravity.quota_p_fallback_triggered",
+                        json!({
+                            "instanceId": instance,
+                            "reason": "tui_failed",
+                            "tuiError": format!("{tui_err:#}"),
+                        }),
+                    );
+                    match native_cli_usage(config).await {
+                        Ok((doc, stderr_email)) => {
+                            if self.quota_identity(config).await.scope != *scope {
+                                return Value::Null;
+                            }
+                            let mut normalized =
+                                normalize_cli_usage(&doc, now_ms(), config.is_local());
+                            if crate::quota_snapshot::complete(&normalized) {
+                                let current = if stderr_email.is_some() || owner.signed_out {
+                                    let updated = self
+                                        .update_quota_identity(
+                                            config,
+                                            Some((scope, stderr_email.clone(), None, false)),
+                                        )
+                                        .await;
+                                    if updated.signed_out
+                                        || (stderr_email.is_some()
+                                            && updated.email != stderr_email)
+                                    {
+                                        return Value::Null;
+                                    }
+                                    updated
+                                } else {
+                                    let current = self.quota_identity(config).await;
+                                    if current.scope != *scope {
+                                        return Value::Null;
+                                    }
+                                    current
+                                };
+                                expected = self
+                                    .ensure_quota_tier_synced(
+                                        config,
+                                        &instance,
+                                        &current,
+                                        &mut tier_probe,
+                                    )
+                                    .await;
+                                if !config.is_local()
+                                    && let Some(tz) = native_wsl_time_zone(config).await
+                                {
+                                    normalized["timeZone"] = json!(tz);
+                                }
+                                let _ = crate::diagnostic_log::append_diagnostic_log(
+                                    "antigravity.quota_p_fallback_succeeded",
+                                    json!({
+                                        "instanceId": instance,
+                                        "reason": "tui_failed",
+                                        "tuiError": format!("{tui_err:#}"),
+                                    }),
+                                );
+                                normalized
+                            } else {
+                                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                                let _ = crate::diagnostic_log::append_diagnostic_log(
+                                    "antigravity.quota_query_failed",
+                                    json!({
+                                        "instanceId": instance,
+                                        "unauthenticated": false,
+                                        "error": format!("{tui_err:#}"),
+                                        "fallbackError": "incomplete",
+                                    }),
+                                );
+                                failure = crate::cache::failure(
+                                    "query_failed",
+                                    format!("{tui_err:#}；-p 兜底未返回完整的分组额度"),
+                                );
+                                Value::Null
+                            }
+                        }
+                        Err(fallback_err) => {
+                            crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                            let fallback_unauthenticated = fallback_err
+                                .downcast_ref::<super::ApiError>()
+                                .is_some_and(|e| e.code == 401);
+                            let _ = crate::diagnostic_log::append_diagnostic_log(
+                                "antigravity.quota_query_failed",
+                                json!({
+                                    "instanceId": instance,
+                                    "unauthenticated": fallback_unauthenticated,
+                                    "error": format!("{tui_err:#}"),
+                                    "fallbackError": format!("{fallback_err:#}"),
+                                }),
+                            );
+                            if fallback_unauthenticated {
+                                failure = crate::cache::failure(
+                                    "unauthenticated",
+                                    format!("{fallback_err:#}"),
+                                );
+                                let out = self
+                                    .update_quota_identity(config, Some((scope, None, None, true)))
+                                    .await;
+                                if !out.signed_out {
+                                    return Value::Null;
+                                }
+                                expected = out.scope;
+                                retain_on_error = false;
+                            } else {
+                                failure = crate::cache::failure(
+                                    "query_failed",
+                                    format!("{tui_err:#}（-p 兜底亦失败：{fallback_err:#}）"),
+                                );
+                            }
+                            Value::Null
+                        }
+                    }
                 }
-                Value::Null
             }
         };
         if self.quota_identity(config).await.scope != expected {
@@ -574,6 +684,68 @@ impl Antigravity {
             },
         );
         retained
+    }
+
+    async fn ensure_quota_tier_synced(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        instance: &str,
+        renewed: &Identity,
+        tier_probe: &mut Option<(String, Instant)>,
+    ) -> String {
+        let mut expected = renewed.scope.clone();
+        // 用户明确要求通过两个官方通道分别补齐账号和版本：
+        // - 首次缺等级时同步补齐一次，确保首次弹窗即展示完整等级；
+        // - 已有等级但距上次自然更新超过 24 小时定期复核周期时，先继续返回已有等级不阻塞展示，并在后台静默复核更新。
+        if renewed.tier().is_none() {
+            let in_cooldown = tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
+                probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
+            });
+            if !in_cooldown {
+                *tier_probe = Some((expected.clone(), Instant::now()));
+                match probe_quota_tier_acp(config).await {
+                    Ok((acp_email, Some(acp_tier))) => {
+                        let email_compatible = renewed.email.is_none()
+                            || acp_email
+                                .as_ref()
+                                .is_none_or(|who| Some(who) == renewed.email.as_ref());
+                        if email_compatible {
+                            let updated = self
+                                .update_quota_identity(
+                                    config,
+                                    Some((&expected, acp_email, Some(acp_tier.as_str()), false)),
+                                )
+                                .await;
+                            if !updated.signed_out {
+                                expected = updated.scope;
+                            }
+                        }
+                    }
+                    Ok((_, None)) => {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "antigravity.quota_tier_probe_empty",
+                            json!({ "instanceId": instance }),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "antigravity.quota_tier_probe_failed",
+                            json!({ "instanceId": instance, "error": format!("{err:#}") }),
+                        );
+                    }
+                }
+            }
+        } else if renewed.needs_tier_revalidate() {
+            let in_cooldown = tier_probe.as_ref().is_some_and(|(probed_scope, at)| {
+                probed_scope == &expected && at.elapsed() < TIER_PROBE_RETRY
+            });
+            if !in_cooldown {
+                *tier_probe = Some((expected.clone(), Instant::now()));
+                self.spawn_tier_revalidate(config, &expected, renewed.email.clone(), false)
+                    .await;
+            }
+        }
+        expected
     }
 
     async fn local_quota_usage(
@@ -775,9 +947,14 @@ pub(crate) fn parse_agy_models_stdout(stdout: &str) -> Option<Value> {
 
 fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
     config.validate()?;
-    // 用户要求模型等非交互查询全程无闪窗；额度 TUI 的无窗口入口独立维护于 quota_tui.rs。
+    // 用户要求模型与 -p 额度兜底等非交互查询全程无闪窗，同时显式禁用 CLI 自动更新防止衍生弹窗；
+    // 额度 TUI 的无窗口入口独立维护于 quota_tui.rs。
     if config.is_local() {
         let mut cmd = crate::process::hidden_tokio_command(&config.executable);
+        cmd.env(
+            super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
+            super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE,
+        );
         if let Some(base) = directories::BaseDirs::new() {
             let home = base.home_dir();
             if home.is_dir() {
@@ -798,12 +975,137 @@ fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
             "--exec",
             "/bin/bash",
             "-lc",
-            "exec \"$@\"",
+            "export AGY_CLI_DISABLE_AUTO_UPDATE=true; exec \"$@\"",
             "--",
             &config.executable,
         ]);
         Ok(cmd)
     }
+}
+
+fn is_cli_usage_unauthenticated(doc: Option<&Value>, stderr: &str, exited_ok: bool) -> bool {
+    if let Some(value) = doc {
+        if value["status"] == "SUCCESS" && exited_ok {
+            return false;
+        }
+        if value["status"] != "SUCCESS" {
+            if [
+                value.pointer("/error/code"),
+                value.pointer("/error/status"),
+                value.get("status"),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|code| {
+                code == 401 || code == "UNAUTHENTICATED" || code == "AUTHENTICATION_REQUIRED"
+            }) {
+                return true;
+            }
+            if [
+                value.pointer("/error/message"),
+                value.get("error"),
+                value.get("response"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|msg| {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("not logged into antigravity")
+                    || lower.contains("authentication required")
+                    || lower.contains("unauthenticated")
+            }) {
+                return true;
+            }
+        }
+    }
+    if !exited_ok {
+        let lower = stderr.to_ascii_lowercase();
+        return lower.contains("not logged into antigravity")
+            || lower.contains("authentication required")
+            || lower.contains("unauthenticated");
+    }
+    false
+}
+
+/// 当后台 TUI 额度读取失败或返回不完整数据时，经目标实例官方无窗口 `agy -p "/usage" --output-format json` 兜底获取。
+async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<String>)> {
+    let mut cmd = build_isolated_cli_command(config)?;
+    cmd.args(["-p", "/usage", "--output-format", "json"]);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("无法启动 Antigravity -p /usage 兜底进程")?;
+    // 绑定 Windows Job Object（KILL_ON_JOB_CLOSE），确保超时或取消时连带清理包装器/孙进程，防止管道句柄泄漏挂死。
+    #[cfg(windows)]
+    let job = super::quota_tui::ProcessJob::attach(child.raw_handle()).ok();
+    let outcome = tokio::time::timeout(CLI_USAGE_FALLBACK_TIMEOUT, async {
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("Antigravity -p /usage stdout 不可用")?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .context("Antigravity -p /usage stderr 不可用")?;
+        let read_out = async {
+            let mut buf = Vec::new();
+            (&mut stdout)
+                .take(MAX_CLI_USAGE_OUTPUT + 1)
+                .read_to_end(&mut buf)
+                .await?;
+            Ok::<_, std::io::Error>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            (&mut stderr)
+                .take(MAX_CLI_USAGE_STDERR)
+                .read_to_end(&mut buf)
+                .await?;
+            Ok::<_, std::io::Error>(buf)
+        };
+        let (out_res, err_res) = tokio::join!(read_out, read_err);
+        let stdout_bytes = out_res?;
+        let stderr_bytes = err_res.unwrap_or_default();
+        anyhow::ensure!(
+            stdout_bytes.len() as u64 <= MAX_CLI_USAGE_OUTPUT,
+            "Antigravity -p /usage 输出超过大小限制"
+        );
+        let status = child.wait().await?;
+        let success = status.success();
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let stderr_email = stderr_text
+            .lines()
+            .find_map(super::quota_identity::authenticated_email);
+        let text = String::from_utf8_lossy(&stdout_bytes);
+        let json_slice = text
+            .find('{')
+            .map(|idx| &text[idx..])
+            .unwrap_or(text.as_ref());
+        let doc = serde_json::from_str::<Value>(json_slice.trim());
+        if is_cli_usage_unauthenticated(doc.as_ref().ok(), &stderr_text, success) {
+            return Err(super::error(401, "Antigravity 当前实例未登录"));
+        }
+        anyhow::ensure!(
+            success,
+            "Antigravity -p /usage 进程未成功结束（{status}）"
+        );
+        let doc = doc.context("Antigravity -p /usage 输出 JSON 无效")?;
+        Ok::<_, anyhow::Error>((doc, stderr_email))
+    })
+    .await;
+    if outcome.is_err() {
+        #[cfg(windows)]
+        if let Some(ref job) = job {
+            job.terminate();
+        }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    }
+    outcome.context("Antigravity -p /usage 兜底读取超时")?
 }
 
 fn normalize_tui_usage(raw: &Value, observed_at: u64, host_local: bool) -> Value {
@@ -1763,10 +2065,11 @@ while ($true) {
         set_user("first@example.test");
         set_tier("Google AI Ultra");
         let cli = root.join("fake-agy.cmd");
-        // 隔离夹具分别模拟官方 TUI（只返回 email + quota，不含 plan_tier）与官方 ACP（返回 _meta.antigravity.tier、0 行 stderr）。
+        // 隔离夹具分别模拟官方 TUI（只返回 email + quota，不含 plan_tier）、官方 ACP（返回 _meta.antigravity.tier、0 行 stderr）
+        // 与不可用的 -p 兜底（便于本用例专注验证 TUI 复用与失败退避；-p 兜底成功链路见专用回归测试）。
         std::fs::write(
             &cli,
-            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acp-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
+            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acp-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"-p\" (\r\n  exit /b 1\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
         )
         .unwrap();
         std::fs::write(
@@ -1987,6 +2290,13 @@ while ($true) {
     #[tokio::test]
     #[ignore = "需要本机已登录官方 agy CLI 的真实双通道（TUI 邮箱/额度 + ACP 版本等级）联调验收"]
     async fn live_real_local_agy_dual_channel_quota_email_and_tier() {
+        if let Ok(service_exe) = std::env::var("ELVES_LIVE_AGY_SERVICE_EXE")
+            && !service_exe.trim().is_empty()
+        {
+            let path = std::path::PathBuf::from(service_exe);
+            assert!(path.is_file(), "指定的 elves.exe 不存在: {}", path.display());
+            crate::service::set_service_executable(path);
+        }
         let exe = directories::BaseDirs::new()
             .unwrap()
             .data_local_dir()
@@ -2126,6 +2436,15 @@ while ($true) {
         let command = build_isolated_cli_command(&local).unwrap();
         assert_eq!(command.as_std().get_program(), executable.as_os_str());
         assert_eq!(command.as_std().get_args().count(), 0);
+        assert!(
+            command.as_std().get_envs().any(|(k, v)| {
+                k == super::super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV
+                    && v == Some(std::ffi::OsStr::new(
+                        super::super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE,
+                    ))
+            }),
+            "本机隔离 CLI 命令必须禁用 AGY 自动更新"
+        );
         if let Some(base) = directories::BaseDirs::new() {
             assert_eq!(command.as_std().get_current_dir(), Some(base.home_dir()));
         }
@@ -2142,7 +2461,8 @@ while ($true) {
                 command.as_std().get_args().collect::<Vec<_>>(),
                 [
                     "--distribution", "fixture-distro", "--user", "fixture-user",
-                    "--cd", "~", "--exec", "/bin/bash", "-lc", "exec \"$@\"", "--",
+                    "--cd", "~", "--exec", "/bin/bash", "-lc",
+                    "export AGY_CLI_DISABLE_AUTO_UPDATE=true; exec \"$@\"", "--",
                     "/fixture/bin/agy"
                 ].map(std::ffi::OsStr::new)
             );
@@ -2689,6 +3009,267 @@ while ($true) {
             !crate::public_prices::requested(root),
             "命中本地窗口缓存时不得请求公开价格表"
         );
+
+        service.release().await;
+    }
+
+    #[test]
+    fn cli_usage_unauthenticated_classifier_ignores_boot_warnings_on_success() {
+        let ok = json!({"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}});
+        assert!(
+            !is_cli_usage_unauthenticated(
+                Some(&ok),
+                "W1204 12:52:39 error getting token source: You are not logged into Antigravity.",
+                true,
+            ),
+            "agy 启动初期 stderr 固定会出现登录前告警，状态为 SUCCESS 且正常退出时不得误判未登录"
+        );
+        let err401 = json!({"status":"ERROR","error":{"code":401,"status":"UNAUTHENTICATED"}});
+        assert!(is_cli_usage_unauthenticated(Some(&err401), "", true));
+        let err_msg = json!({"status":"ERROR","error":{"message":"You are not logged into Antigravity."}});
+        assert!(is_cli_usage_unauthenticated(Some(&err_msg), "", false));
+        assert!(is_cli_usage_unauthenticated(
+            None,
+            "error: You are not logged into Antigravity.",
+            false
+        ));
+        assert!(!is_cli_usage_unauthenticated(None, "transient network error", false));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn quota_falls_back_to_print_usage_when_tui_fails_or_returns_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app = root.join("fixture-agy/app_storage.json");
+        std::fs::create_dir(app.parent().unwrap()).unwrap();
+        std::fs::write(
+            &app,
+            json!({"agy.onboarding.lastLoginUsername":"fallback@example.test"}).to_string(),
+        )
+        .unwrap();
+        let cli = root.join("fake-agy.cmd");
+        std::fs::write(
+            &cli,
+            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acp-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"-p\" (\r\n  >>\"%~dp0p-calls.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-p.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\n>>\"%~dp0tui-starts.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fake-acp.ps1"),
+            r#"
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $req = $line | ConvertFrom-Json
+  if ($req.method -eq 'initialize') {
+    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ protocolVersion=1; agentCapabilities=@{ _meta=@{ antigravity=@{ tier=$true } } } } }
+  } elseif ($req.method -eq 'session/list') {
+    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ sessions=@() } }
+  } elseif ($req.method -eq 'authenticate') {
+    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ _meta=@{ antigravity=@{ tier=@{ id='g1-pro'; name='Google AI Pro' } } } } }
+  } else { continue }
+  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 10 -Compress))
+  [Console]::Out.Flush()
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fake-p.ps1"),
+            r#"
+$mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'p-mode.txt'))).Trim()
+if ($mode -eq 'fail') {
+  [Console]::Error.WriteLine('temporary print failure')
+  exit 1
+}
+if ($mode -eq 'unauth') {
+  [Console]::Out.WriteLine('{"status":"ERROR","error":{"code":401,"status":"UNAUTHENTICATED"}}')
+  exit 1
+}
+$payload = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'p-reply.json'))
+[Console]::Out.WriteLine($payload)
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fake-tui.ps1"),
+            r#"
+$script:boot = $true
+function Publish-Tui {
+  $mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tui-mode.txt'))).Trim()
+  if ($mode -eq 'error') { [Console]::WriteLine('Statusline Error'); return }
+  $email = if ($mode -eq 'unauth') { '' } else { 'fallback@example.test' }
+  $quota = if ($mode -eq 'incomplete') {
+    @{ 'gemini-5h' = @{ remaining_fraction = 0.8; reset_time = '1970-01-01T00:00:00Z' } }
+  } else {
+    @{
+      'gemini-5h' = @{ remaining_fraction = 0.6; reset_time = '1970-01-01T00:00:00Z' }
+      'gemini-weekly' = @{ remaining_fraction = 0.5; reset_time = '1970-01-01T00:00:00Z' }
+    }
+  }
+  $data = @{ email = $email; agent_state = 'idle'; conversation_id = ''; quota = $quota }
+  if ($script:boot) { $data.quota = [pscustomobject]@{}; $data.email = ''; $script:boot = $false }
+  [IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, ($data | ConvertTo-Json -Depth 12 -Compress), [Text.UTF8Encoding]::new($false))
+}
+[IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, '{"agent_state":"authenticating"}')
+Start-Sleep -Milliseconds 120
+Publish-Tui
+$text = ''
+while ($true) {
+  $key = [Console]::ReadKey($true)
+  if ([int]$key.KeyChar -eq 3) { exit }
+  if ([int]$key.KeyChar -in 21,27) { $text = ''; continue }
+  if ($key.Key -eq 'Enter') {
+    if ($text -eq '/usage') {
+      Publish-Tui
+      [Console]::WriteLine('Models & Quota')
+    }
+    $text = ''
+  } else { $text += $key.KeyChar }
+}
+"#,
+        )
+        .unwrap();
+
+        let p_valid = json!({
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.72, "reset_time": "2026-12-04T09:00:00Z"},
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.65, "reset_time": "2026-12-10T23:00:00Z"}
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-12-04T06:00:00Z"},
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": "2026-12-10T16:00:00Z"}
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        std::fs::write(root.join("p-reply.json"), p_valid.to_string()).unwrap();
+        let set_tui = |m: &str| std::fs::write(root.join("tui-mode.txt"), m).unwrap();
+        let set_p = |m: &str| std::fs::write(root.join("p-mode.txt"), m).unwrap();
+        let lines = |name: &str| {
+            std::fs::read_to_string(root.join(name))
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        let cfg = EnvConfig {
+            executable: cli.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let service = Antigravity::new(root).unwrap();
+        let wait_settled = || {
+            let service = service.clone();
+            let cfg = cfg.clone();
+            async move {
+                for _ in 0..100 {
+                    let res = service
+                        .subscription_usage(cfg.clone(), true, false, false)
+                        .await
+                        .unwrap();
+                    if res["refreshing"] != true {
+                        return res;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("AGY 后台刷新未在预期时间内完成")
+            }
+        };
+
+        // 1. TUI 报 Statusline Error 时，自动通过 -p "/usage" 兜底成功并补齐 ACP 订阅等级。
+        set_tui("error");
+        set_p("ok");
+        let first = service
+            .subscription_usage(cfg.clone(), true, false, false)
+            .await
+            .unwrap();
+        assert_eq!(first["refreshing"], false);
+        assert!(first["cacheStatus"]["error"].is_null(), "兜底成功后不应残留错误: {first}");
+        assert!((first["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 28.0).abs() < 1e-6);
+        assert_eq!(first["usage"]["accountEmail"], "fallback@example.test");
+        assert_eq!(first["usage"]["subscriptionType"], "Google AI Pro");
+        assert_eq!(lines("p-calls.txt"), vec!["true".to_owned()], "-p 兜底必须触发一次且禁用自动更新");
+        assert_eq!(lines("tui-starts.txt"), vec!["true".to_owned()], "TUI 必须禁用自动更新");
+
+        // 2. TUI 恢复正常后，到期刷新优先走 TUI，不再额外调用 -p。
+        set_tui("ok");
+        service
+            .quota_usage_cache
+            .lock()
+            .await
+            .get_mut(&cfg.instance_id())
+            .unwrap()
+            .checked = Instant::now() - USAGE_REFRESH;
+        let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+        let via_tui = wait_settled().await;
+        assert!(via_tui["cacheStatus"]["error"].is_null());
+        assert!((via_tui["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 40.0).abs() < 1e-6);
+        assert_eq!(lines("p-calls.txt").len(), 1, "TUI 正常时不调用 -p");
+
+        // 3. TUI 返回不完整额度（缺 7d）时，自动用 -p 兜底补齐完整双窗口。
+        set_tui("incomplete");
+        service
+            .quota_usage_cache
+            .lock()
+            .await
+            .get_mut(&cfg.instance_id())
+            .unwrap()
+            .checked = Instant::now() - USAGE_REFRESH;
+        let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+        let supplemented = wait_settled().await;
+        assert!(supplemented["cacheStatus"]["error"].is_null(), "不完整补齐后应成功: {supplemented}");
+        assert!((supplemented["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 28.0).abs() < 1e-6);
+        assert_eq!(lines("p-calls.txt").len(), 2, "TUI 响应不完整时应调用一次 -p 补齐");
+
+        // 4. TUI 与 -p 均非 401 失败时，保留上次完整快照并合并报告错误原因。
+        set_tui("error");
+        set_p("fail");
+        service
+            .quota_usage_cache
+            .lock()
+            .await
+            .get_mut(&cfg.instance_id())
+            .unwrap()
+            .checked = Instant::now() - USAGE_REFRESH;
+        let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+        let both_failed = wait_settled().await;
+        let err_msg = both_failed["cacheStatus"]["error"]["message"]
+            .as_str()
+            .unwrap_or("");
+        assert!(err_msg.contains("statusLine") && err_msg.contains("-p 兜底"), "错误须同时反映 TUI 与 -p 失败: {err_msg}");
+        assert_eq!(both_failed["usage"]["observedAtMs"], supplemented["usage"]["observedAtMs"]);
+        assert_eq!(lines("p-calls.txt").len(), 3);
+
+        // 5. TUI 明确返回 401 未登录时，不回退 -p，直接进入 unauthenticated 并清空快照。
+        set_tui("unauth");
+        set_p("ok");
+        service
+            .quota_usage_cache
+            .lock()
+            .await
+            .get_mut(&cfg.instance_id())
+            .unwrap()
+            .checked = Instant::now() - USAGE_REFRESH;
+        let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+        let unauth = wait_settled().await;
+        assert_eq!(unauth["cacheStatus"]["error"]["kind"], "unauthenticated");
+        assert!(unauth["usage"].is_null());
+        assert_eq!(lines("p-calls.txt").len(), 3, "TUI 已明确 401 未登录时不得再走 -p 兜底");
 
         service.release().await;
     }

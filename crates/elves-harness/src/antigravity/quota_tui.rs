@@ -18,6 +18,12 @@ const TRUST_PROMPT_GRACE: Duration = Duration::from_secs(2);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_OUTPUT: usize = 256 * 1024;
 const SINK_ENV: &str = "ELVES_AGY_QUOTA_STATUS";
+/// 用户要求后台非交互命令全程无弹窗：官方 `agy` TUI 启动时默认按 15 分钟冷却以 `DETACHED_PROCESS`
+/// 拉起 `--bg-updater`，后者再无 `CREATE_NO_WINDOW` 地执行 `agy.exe --version`，会在 Windows 11 下触发
+/// Windows Terminal 弹窗及 `0x800700e8` 报错。实机反汇编确认仅当 `AGY_CLI_DISABLE_AUTO_UPDATE=true`
+/// （精确匹配小写 `"true"`）时 `updater.triggerUpdateShared` 才会跳过后台更新。
+pub(super) const AGY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+pub(super) const AGY_DISABLE_AUTO_UPDATE_VALUE: &str = "true";
 
 #[derive(Default)]
 pub(super) struct Pool {
@@ -319,6 +325,18 @@ mod tests {
         let settings_idx = argv.iter().position(|a| a == "--settings").unwrap();
         let parsed: Value = serde_json::from_str(&argv[settings_idx + 1]).unwrap();
         assert_eq!(parsed["statusLine"]["enabled"], true);
+        assert!(
+            !parsed["statusLine"]["command"]
+                .as_str()
+                .unwrap_or("")
+                .contains('"'),
+            "Windows statusLine 回调严禁包含双引号（Go exec.Command cmd /c 会转义为 \\\" 导致必败）: {parsed}"
+        );
+        assert_eq!(
+            local_cmd.get_env(AGY_DISABLE_AUTO_UPDATE_ENV),
+            Some(std::ffi::OsStr::new(AGY_DISABLE_AUTO_UPDATE_VALUE)),
+            "本机后台额度 TUI 必须显式设置 AGY_CLI_DISABLE_AUTO_UPDATE=true 阻断 --bg-updater 弹窗"
+        );
         assert_eq!(parsed["editorMode"], "default");
         assert_eq!(parsed["showFeedbackSurvey"], false);
         assert_eq!(
@@ -351,8 +369,9 @@ mod tests {
                 wsl_argv
                     .iter()
                     .any(|arg| arg.contains(r#"mkdir -- "$1/workspace""#)
-                        && arg.contains(r#"cd -- "$1/workspace""#)),
-                "WSL 启动脚本须创建并切入隔离空白 workspace 子目录: {wsl_argv:?}"
+                        && arg.contains(r#"cd -- "$1/workspace""#)
+                        && arg.contains("export AGY_CLI_DISABLE_AUTO_UPDATE=true;")),
+                "WSL 启动脚本须创建并切入隔离空白 workspace 子目录并禁用自动更新: {wsl_argv:?}"
             );
             let wsl_settings_idx = wsl_argv.iter().position(|a| a == "--settings").unwrap();
             let wsl_parsed: Value = serde_json::from_str(&wsl_argv[wsl_settings_idx + 1]).unwrap();
@@ -695,24 +714,27 @@ if([IO.File]::Exists($path)){[IO.File]::Replace($tmp,$path,[NullString]::Value)}
 "#;
 const UNIX_SINK: &str = r#"umask 077; p="${ELVES_AGY_QUOTA_STATUS}.$$"; cat > "$p" && mv -f "$p" "$ELVES_AGY_QUOTA_STATUS"; printf elves-quota"#;
 
-fn settings(windows: bool, trusted_workspace: &str) -> String {
-    let command = if windows {
-        if let Some(native) = super::rewind_tui::native_windows_sink_command("quota") {
-            native
+fn settings_with_sink(windows: bool, trusted_workspace: &str) -> (String, Option<PathBuf>) {
+    let (command, prepend_path_dir) = if windows {
+        if let Some(native) = super::rewind_tui::native_windows_sink_command("quota", None) {
+            (native.command, native.prepend_path_dir)
         } else {
             let bytes: Vec<_> = WINDOWS_SINK
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
-            format!(
-                "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
-                base64::engine::general_purpose::STANDARD.encode(bytes)
+            (
+                format!(
+                    "powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                ),
+                None,
             )
         }
     } else {
-        UNIX_SINK.to_owned()
+        (UNIX_SINK.to_owned(), None)
     };
-    json!({
+    let raw = json!({
         "statusLine": {"type": "command", "enabled": true, "command": command},
         // 仅对本次监控自建的空白临时工作区声明会话级信任（不写入用户 settings.json，也不信任用户主目录/项目），
         // 避免主目录未在 trustedWorkspaces 中时被官方工作区信任弹窗卡死在 initializing；
@@ -721,10 +743,11 @@ fn settings(windows: bool, trusted_workspace: &str) -> String {
         "editorMode": "default",
         "showFeedbackSurvey": false
     })
-    .to_string()
+    .to_string();
+    (raw, prepend_path_dir)
 }
 
-fn normalize_trusted_workspace_path(path: &Path) -> PathBuf {
+pub(super) fn normalize_trusted_workspace_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let raw = path.to_string_lossy();
@@ -770,6 +793,7 @@ fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilde
         cmd = hidden_conpty_command(&config.executable);
         cmd.cwd(&workspace);
         cmd.env(SINK_ENV, directory.join("status.json"));
+        cmd.env(AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE);
     } else {
         ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
         let linux_directory = wsl_temp_directory(directory).context("AGY 监控目录无效")?;
@@ -777,6 +801,7 @@ fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilde
         cmd = hidden_conpty_command("wsl.exe");
         // 目标发行版、用户、Home 与登录环境必须一致；WSL 回调也在该环境运行，不借用宿主机的 CLI 或账号。
         // 先经 `--cd ~` 进入登录环境，再切入本次监控新建的空白 workspace 子目录，避免把用户主目录暴露为工作区或触发信任弹窗。
+        // 同时显式注入 `AGY_CLI_DISABLE_AUTO_UPDATE=true`，防止后台 TUI 触发自动更新衍生子进程。
         cmd.args([
             "--distribution",
             &config.distribution,
@@ -787,16 +812,18 @@ fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilde
             "--exec",
             "/bin/bash",
             "-lc",
-            r#"set -e; umask 077; mkdir -- "$1"; mkdir -- "$1/workspace"; export ELVES_AGY_QUOTA_STATUS="$1/status.json"; cd -- "$1/workspace"; shift; exec "$@""#,
+            r#"set -e; umask 077; mkdir -- "$1"; mkdir -- "$1/workspace"; export ELVES_AGY_QUOTA_STATUS="$1/status.json"; export AGY_CLI_DISABLE_AUTO_UPDATE=true; cd -- "$1/workspace"; shift; exec "$@""#,
             "--",
             &linux_directory,
             &config.executable,
         ]);
     }
-    cmd.args([
-        "--settings",
-        &settings(cfg!(windows) && config.is_local(), &trusted_workspace),
-    ]);
+    let (settings, prepend_path_dir) =
+        settings_with_sink(cfg!(windows) && config.is_local(), &trusted_workspace);
+    if let Some(dir) = prepend_path_dir {
+        super::rewind_tui::prepend_env_path(&mut cmd, &dir);
+    }
+    cmd.args(["--settings", &settings]);
     cmd.env("TERM", "xterm-256color");
     Ok(cmd)
 }
