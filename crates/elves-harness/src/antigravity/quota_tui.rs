@@ -23,9 +23,13 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 pub(super) const PTY_READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const PTY_READER_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 const PTY_READER_POLL_INTERVAL: Duration = Duration::from_millis(25);
-// Monitor::close 等待工作线程退出的总上限（8s）：
-// 取值依据 = 读线程收尾上限（T1 2s + T2 1s = 3s）+ WSL 临时目录清理超时（2s）+ 进程退出与调度余量（3s）。
-const MONITOR_CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
+// WSL 后台 TUI 收尾与临时目录清理超时（4s）：
+// 同步终止并等待 WSL 内所属 `agy` 及其子进程彻底退出，避免 Windows 侧 `job.terminate()` 仅结束 `wsl.exe` 后
+// Linux 侧 `agy` 仍短暂持有 `presence/*.lock` 导致多轮 `/rewind` 后重连报 409。
+const WSL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(4);
+// Monitor::close 等待工作线程退出的总上限（10s）：
+// 取值依据 = 读线程收尾上限（T1 2s + T2 1s = 3s）+ WSL 进程收尾与目录清理超时（4s）+ 进程退出与调度余量（3s）。
+const MONITOR_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OUTPUT: usize = 256 * 1024;
 const SINK_ENV: &str = "ELVES_AGY_QUOTA_STATUS";
 /// 用户要求后台非交互命令全程无弹窗：官方 `agy` TUI 启动时默认按 15 分钟冷却以 `DETACHED_PROCESS`
@@ -843,6 +847,20 @@ mod tests {
         assert_eq!(outcome, ReaderShutdownOutcome::Joined);
     }
 
+    #[test]
+    fn wsl_cleanup_script_matches_only_session_temp_markers_and_reaps_pid() {
+        assert!(WSL_CLEANUP_SCRIPT.contains("ELVES_AGY_REWIND_DIR="));
+        assert!(WSL_CLEANUP_SCRIPT.contains("ELVES_AGY_QUOTA_STATUS="));
+        assert!(WSL_CLEANUP_SCRIPT.contains("signal.SIGTERM"));
+        assert!(WSL_CLEANUP_SCRIPT.contains("signal.SIGKILL"));
+        assert!(WSL_CLEANUP_SCRIPT.contains("$1/pid"));
+        assert!(WSL_CLEANUP_SCRIPT.contains("rmdir -- \"$1\""));
+        assert!(
+            MONITOR_CLOSE_TIMEOUT
+                >= PTY_READER_JOIN_TIMEOUT + PTY_READER_CANCEL_TIMEOUT + WSL_CLEANUP_TIMEOUT
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "手工运行：Windows ConPTY + 并发 hidden_command 15 次复现，验证 join_pty_reader_bounded 15/15 在 T1+T2 内收尾"]
@@ -1082,7 +1100,7 @@ fn command(config: &EnvConfig, directory: &Path) -> anyhow::Result<CommandBuilde
             "--exec",
             "/bin/bash",
             "-lc",
-            r#"set -e; umask 077; mkdir -- "$1"; mkdir -- "$1/workspace"; export ELVES_AGY_QUOTA_STATUS="$1/status.json"; export AGY_CLI_DISABLE_AUTO_UPDATE=true; cd -- "$1/workspace"; shift; exec "$@""#,
+            r#"set -e; umask 077; mkdir -- "$1"; printf '%s\n' "$$" > "$1/pid"; mkdir -- "$1/workspace"; export ELVES_AGY_QUOTA_STATUS="$1/status.json"; export AGY_CLI_DISABLE_AUTO_UPDATE=true; cd -- "$1/workspace"; shift; exec "$@""#,
             "--",
             &linux_directory,
             &config.executable,
@@ -1132,6 +1150,15 @@ pub(super) fn wsl_temp_directory(directory: &Path) -> Option<String> {
 }
 
 pub(super) fn run_wsl_file_command(config: &EnvConfig, script: &str, path: &str) -> Option<Vec<u8>> {
+    run_wsl_file_command_with_timeout(config, script, path, Duration::from_secs(2))
+}
+
+fn run_wsl_file_command_with_timeout(
+    config: &EnvConfig,
+    script: &str,
+    path: &str,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
     let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args([
         "--distribution",
@@ -1158,22 +1185,137 @@ pub(super) fn run_wsl_file_command(config: &EnvConfig, script: &str, path: &str)
         .kill_on_drop(true);
     let handle = tokio::runtime::Handle::try_current().ok()?;
     let output = handle
-        .block_on(async { tokio::time::timeout(Duration::from_secs(2), command.output()).await })
+        .block_on(async { tokio::time::timeout(timeout, command.output()).await })
         .ok()?
         .ok()?;
     (output.status.success() && output.stdout.len() <= MAX_OUTPUT + 256).then_some(output.stdout)
 }
 
+// WSL 清理脚本（rewind_tui 与 quota_tui 共用）：
+// 仅按本次运行专属临时目录环境变量（ELVES_AGY_REWIND_DIR / ELVES_AGY_QUOTA_STATUS）精确识别目标 Linux 进程与子进程，
+// 绝不误杀用户终端或无关会话的 agy；先 SIGTERM 再 SIGKILL 并等待彻底离开 /proc（或进入已释放句柄的 Z 态），
+// 确保内核已关闭 .db 与 presence/*.lock 后再删除临时目录。
+const WSL_CLEANUP_SCRIPT: &str = r#"if command -v python3 >/dev/null 2>&1; then python3 -c '
+import os, signal, sys, time
+target = sys.argv[1]
+markers = {
+    ("ELVES_AGY_REWIND_DIR=" + target).encode(),
+    ("ELVES_AGY_QUOTA_STATUS=" + target + "/status.json").encode(),
+}
+self_pids = {os.getpid(), os.getppid()}
+recorded_pid = None
+try:
+    raw_pid = open(os.path.join(target, "pid"), "r", encoding="utf-8").read().strip()
+    if raw_pid.isdigit():
+        recorded_pid = int(raw_pid)
+except OSError:
+    pass
+def is_zombie(pid):
+    try:
+        stat = open(f"/proc/{pid}/stat", "rb").read()
+        rp = stat.rfind(b")")
+        if rp != -1:
+            rest = stat[rp + 2:].split(None, 1)
+            return bool(rest and rest[0] == b"Z")
+    except OSError:
+        return True
+    return False
+def find_pids():
+    matched = set()
+    rec_pgid = None
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return matched
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid in self_pids or is_zombie(pid):
+            continue
+        try:
+            env_b = open(f"/proc/{pid}/environ", "rb").read()
+        except OSError:
+            continue
+        if any(m in env_b.split(b"\x00") for m in markers):
+            matched.add(pid)
+            if pid == recorded_pid:
+                try:
+                    pg = os.getpgid(pid)
+                    if pg == pid:
+                        rec_pgid = pg
+                except OSError:
+                    pass
+    if rec_pgid is not None:
+        for name in entries:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid in self_pids or pid in matched or is_zombie(pid):
+                continue
+            try:
+                if os.getpgid(pid) == rec_pgid:
+                    matched.add(pid)
+            except OSError:
+                pass
+    return matched
+def send_sig(pids, sig):
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+pids = find_pids()
+if pids:
+    send_sig(pids, signal.SIGTERM)
+    end = time.monotonic() + 0.8
+    while time.monotonic() < end:
+        pids = find_pids()
+        if not pids:
+            break
+        time.sleep(0.025)
+    if pids:
+        send_sig(pids, signal.SIGKILL)
+        end = time.monotonic() + 1.2
+        while time.monotonic() < end:
+            pids = find_pids()
+            if not pids:
+                break
+            time.sleep(0.025)
+' "$1" 2>/dev/null || true
+elif [ -f "$1/pid" ]; then
+  pid=$(cat "$1/pid" 2>/dev/null || true)
+  case "$pid" in ''|*[!0-9]*) pid="";; esac
+  match_pid() { [ -n "$pid" ] && [ "$pid" != "$$" ] && [ -r "/proc/$pid/environ" ] && tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -Fqx -e "ELVES_AGY_REWIND_DIR=$1" -e "ELVES_AGY_QUOTA_STATUS=$1/status.json"; }
+  if match_pid; then
+    kill -TERM "$pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 16 ]; do
+      match_pid || break
+      sleep 0.05
+      i=$((i + 1))
+    done
+    if match_pid; then
+      kill -KILL "$pid" 2>/dev/null || true
+      i=0
+      while [ "$i" -lt 24 ]; do
+        match_pid || break
+        sleep 0.05
+        i=$((i + 1))
+      done
+    fi
+  fi
+fi
+rm -f -- "$1/pid" "$1/status.json" "$1"/status.json.* "$1"/status-*.json "$1"/.tmp-*
+rmdir -- "$1/workspace" 2>/dev/null || true
+rmdir -- "$1""#;
+
 pub(super) fn cleanup_wsl_dir_path(config: &EnvConfig, path: &str) {
     if config.is_local() || path.is_empty() {
         return;
     }
-    // 仅清理此监控（及共享此清理逻辑的 /rewind 终端）生成的回调、临时替换文件与空白 workspace 子目录，不递归删除，不触碰用户的原生配置或会话。
-    let _ = run_wsl_file_command(
-        config,
-        r#"rm -f -- "$1/status.json" "$1"/status.json.* "$1"/status-*.json "$1"/.tmp-*; rmdir -- "$1/workspace" 2>/dev/null || true; rmdir -- "$1""#,
-        path,
-    );
+    // 先同步确保 WSL 内本次 TUI 及其子进程已退出并释放 presence 锁，再清理回调、pid 文件与临时目录（不递归删除）。
+    let _ = run_wsl_file_command_with_timeout(config, WSL_CLEANUP_SCRIPT, path, WSL_CLEANUP_TIMEOUT);
 }
 
 struct Terminal {

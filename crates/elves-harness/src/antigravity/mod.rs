@@ -18804,6 +18804,10 @@ rl.on('line',line=>{
         let err_view = err_conv.view(false, "audit", None, None);
         assert!(err_view["editableMessage"].is_null());
         assert_eq!(err_view["messageEditReady"], false);
+        assert_eq!(err_view["lastTurnOutcome"]["status"], "failed");
+        assert_eq!(err_view["lastTurnOutcome"]["kind"], "failed");
+        assert_eq!(err_view["priority"]["attentionState"], "error");
+        assert_eq!(err_view["priority"]["error"], true);
         assert_eq!(
             err_conv.displayed_turn(&err_conv.turns[0])["items"][0]["messageMetadata"]["editable"],
             false
@@ -18854,6 +18858,9 @@ rl.on('line',line=>{
         assert_eq!(ok_view["editableMessage"]["turnId"], "turn-mid-err");
         assert_eq!(ok_view["editableMessage"]["messageId"], "user-mid");
         assert_eq!(ok_view["messageEditReady"], true);
+        assert_eq!(ok_view["lastTurnOutcome"]["status"], "completed");
+        assert_eq!(ok_view["lastTurnOutcome"]["kind"], "completed");
+        assert_eq!(ok_view["priority"]["error"], false);
     }
 
     #[tokio::test]

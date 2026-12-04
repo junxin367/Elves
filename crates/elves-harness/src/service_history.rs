@@ -203,9 +203,34 @@ fn compact_outcome_error(error: &Value) -> Value {
     summary
 }
 
+/// 识别 Antigravity 官方 `agy acp` 拆出的尾部 `error` 项（仅看末项，中途出现 error 但正常收尾的轮次不算失败）。
+/// 与 `antigravity::editable_last_message` / `turn_ended_with_acp_error_key` 保持同一判定口径。
+fn trailing_antigravity_error(turn: &Value) -> Option<Value> {
+    let last_item = turn.get("items")?.as_array()?.last()?;
+    if last_item["type"] != "error" || last_item["source"] != "antigravity" {
+        return None;
+    }
+    let mut summary = json!({ "source": "antigravity" });
+    for field in [
+        "message",
+        "nativeMessage",
+        "statusCode",
+        "statusCodeSource",
+        "upstreamStatusCode",
+        "code",
+        "errorCode",
+    ] {
+        if let Some(val) = last_item.get(field).filter(|v| !v.is_null()) {
+            summary[field] = val.clone();
+        }
+    }
+    Some(summary)
+}
+
 /// 三实例（Codex、Claude、Antigravity）共用的末轮结果投影：
 /// 仅在会话空闲且末轮已退出流式态时返回 `lastTurnOutcome`，用于左侧列表红三角（执行失败/触发流量限制）与顶栏错误标记持久化；
 /// 新一轮开始、活动态或未知终态返回 `Null`；服务重启或用户取消产生的 `interrupted` 轮保留中断语义，不因提示性 `error` 强挂红三角。
+/// 同时识别 Antigravity 末轮由 ACP 错误帧拆出的尾部 `{"type":"error","source":"antigravity"}` 项，避免会话列表误标为“已完成”。
 pub(crate) fn latest_turn_outcome(turns: &[Value], active: bool) -> Value {
     if active {
         return Value::Null;
@@ -220,7 +245,14 @@ pub(crate) fn latest_turn_outcome(turns: &[Value], active: bool) -> Value {
     ) {
         return Value::Null;
     }
-    let has_error = turn.get("error").is_some_and(is_meaningful_error);
+    let turn_error = turn.get("error").filter(|error| is_meaningful_error(error));
+    let trailing_error = if turn_error.is_none() {
+        trailing_antigravity_error(turn)
+    } else {
+        None
+    };
+    let effective_error = turn_error.or(trailing_error.as_ref());
+    let has_error = effective_error.is_some();
     let is_interrupted = matches!(raw_status, "interrupted" | "cancelled" | "canceled");
     let effective_status = if is_interrupted {
         "interrupted"
@@ -233,7 +265,7 @@ pub(crate) fn latest_turn_outcome(turns: &[Value], active: bool) -> Value {
         "interrupted"
     } else if effective_status != "failed" {
         "completed"
-    } else if is_rate_limit_error(&turn["error"]) {
+    } else if effective_error.is_some_and(is_rate_limit_error) {
         "rateLimit"
     } else {
         "failed"
@@ -242,7 +274,11 @@ pub(crate) fn latest_turn_outcome(turns: &[Value], active: bool) -> Value {
         "turnId": turn["id"].as_str().or_else(|| turn["turnId"].as_str()),
         "status": effective_status,
         "kind": kind,
-        "error": if has_error { compact_outcome_error(&turn["error"]) } else { Value::Null },
+        "error": if let Some(error) = effective_error {
+            compact_outcome_error(error)
+        } else {
+            Value::Null
+        },
     });
     if let Some(completed_at_ms) = turn_completed_at_ms(turn) {
         outcome["completedAtMs"] = json!(completed_at_ms);
@@ -885,6 +921,73 @@ mod tests {
         assert_eq!(restarted["status"], "interrupted");
         assert_eq!(restarted["kind"], "interrupted");
         assert!(!turn_outcome_is_failed(&restarted));
+
+        // 4.5) Antigravity 尾部 ACP 错误项投影：尾部 error 标为失败/限流，中途 error 但正常收尾仍为完成，interrupted 保持中断语义。
+        let agy_tail_err = latest_turn_outcome(
+            &[json!({
+                "id": "t-agy-tail-err",
+                "status": "completed",
+                "error": null,
+                "turnCompletedAtMs": 8100,
+                "items": [
+                    { "id": "u1", "type": "userMessage", "content": [{ "type": "text", "text": "hello" }] },
+                    { "id": "agy-error-2", "type": "error", "source": "antigravity", "message": "FAILED_PRECONDITION (code 400): region unsupported" }
+                ]
+            })],
+            false,
+        );
+        assert_eq!(agy_tail_err["status"], "failed");
+        assert_eq!(agy_tail_err["kind"], "failed");
+        assert_eq!(agy_tail_err["completedAtMs"], 8100);
+        assert_eq!(agy_tail_err["error"]["source"], "antigravity");
+        assert!(turn_outcome_is_failed(&agy_tail_err));
+
+        let agy_tail_rl = latest_turn_outcome(
+            &[json!({
+                "id": "t-agy-tail-rl",
+                "status": "completed",
+                "error": null,
+                "items": [
+                    { "id": "agy-error-2", "type": "error", "source": "antigravity", "nativeMessage": "RESOURCE_EXHAUSTED: quota exceeded" }
+                ]
+            })],
+            false,
+        );
+        assert_eq!(agy_tail_rl["status"], "failed");
+        assert_eq!(agy_tail_rl["kind"], "rateLimit");
+        assert!(turn_outcome_is_failed(&agy_tail_rl));
+
+        let agy_mid_err = latest_turn_outcome(
+            &[json!({
+                "id": "t-agy-mid-err",
+                "status": "completed",
+                "error": null,
+                "items": [
+                    { "id": "agy-error-2", "type": "error", "source": "antigravity", "message": "transient" },
+                    { "id": "agy-msg-3", "type": "agentMessage", "status": "completed", "text": "ok" }
+                ]
+            })],
+            false,
+        );
+        assert_eq!(agy_mid_err["status"], "completed");
+        assert_eq!(agy_mid_err["kind"], "completed");
+        assert!(agy_mid_err["error"].is_null());
+        assert!(!turn_outcome_is_failed(&agy_mid_err));
+
+        let agy_interrupted_err = latest_turn_outcome(
+            &[json!({
+                "id": "t-agy-int",
+                "status": "interrupted",
+                "error": null,
+                "items": [
+                    { "id": "agy-error-2", "type": "error", "source": "antigravity", "message": "cancelled" }
+                ]
+            })],
+            false,
+        );
+        assert_eq!(agy_interrupted_err["status"], "interrupted");
+        assert_eq!(agy_interrupted_err["kind"], "interrupted");
+        assert!(!turn_outcome_is_failed(&agy_interrupted_err));
 
         // 5) 挂起请求精确派生审批/回复 activeFlags，未知方法不猜成审批。
         assert_eq!(

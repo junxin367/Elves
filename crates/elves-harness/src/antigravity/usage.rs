@@ -3131,6 +3131,10 @@ while ($true) {
         )
         .unwrap();
 
+        let now_utc = chrono::Utc::now();
+        let future_rfc3339 = |delta: chrono::Duration| {
+            (now_utc + delta).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
         let p_valid = json!({
             "conversation_id": "",
             "status": "SUCCESS",
@@ -3141,15 +3145,15 @@ while ($true) {
                         {
                             "name": "Gemini Models",
                             "buckets": [
-                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.72, "reset_time": "2026-12-04T09:00:00Z"},
-                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.65, "reset_time": "2026-12-10T23:00:00Z"}
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.72, "reset_time": future_rfc3339(chrono::Duration::hours(3))},
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.65, "reset_time": future_rfc3339(chrono::Duration::days(5))}
                             ]
                         },
                         {
                             "name": "Claude and GPT models",
                             "buckets": [
-                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": "2026-12-04T06:00:00Z"},
-                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": "2026-12-10T16:00:00Z"}
+                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 0.9, "reset_time": future_rfc3339(chrono::Duration::hours(2))},
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": future_rfc3339(chrono::Duration::days(4))}
                             ]
                         }
                     ]

@@ -523,7 +523,7 @@ fn build_command(
             "--exec",
             "/bin/bash",
             "-lc",
-            r#"set -e; umask 077; mkdir -- "$1"; export ELVES_AGY_REWIND_DIR="$1"; export AGY_CLI_DISABLE_AUTO_UPDATE=true; shift; exec "$@""#,
+            r#"set -e; umask 077; mkdir -- "$1"; printf '%s\n' "$$" > "$1/pid"; export ELVES_AGY_REWIND_DIR="$1"; export AGY_CLI_DISABLE_AUTO_UPDATE=true; shift; exec "$@""#,
             "--",
             &linux_directory,
             &config.executable,
