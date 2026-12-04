@@ -570,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_task_records_are_archived_only_by_the_installer() {
+    fn legacy_task_records_are_retired_only_after_successful_installation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("remote-harness-state.json");
         let bytes = serde_json::to_vec(&json!({"threadPins":["pinned"],"taskRecords":{"a":[{"id":"old"}]}})).unwrap();
@@ -578,8 +578,8 @@ mod tests {
         assert!(Store::open(directory.path()).is_err());
         let report = crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
         assert!(!path.exists());
-        assert!(std::fs::read_dir(&report.backup_directory).unwrap().filter_map(Result::ok)
-            .any(|entry| std::fs::read(entry.path()).is_ok_and(|value| value == bytes)));
+        assert!(!report.backup_directory.exists());
+        assert!(report.cleanup.warnings.is_empty());
         let mut store = Store::open(directory.path()).unwrap();
         assert!(store.data.thread_pins.contains("pinned"));
         store.commit(|data| { data.thread_pins.insert("new".into()); Ok(()) }).unwrap();
@@ -588,15 +588,15 @@ mod tests {
     }
 
     #[test]
-    fn obsolete_task_archive_is_preserved_without_a_runtime_compatibility_reader() {
+    fn obsolete_task_archive_is_cleaned_after_install_without_a_runtime_compatibility_reader() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("remote-harness-task-records.json");
         std::fs::write(&path, b"{broken").unwrap();
         assert!(Store::open(directory.path()).is_err());
         let report = crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
         assert!(!path.exists());
-        assert!(std::fs::read_dir(report.backup_directory).unwrap().filter_map(Result::ok)
-            .any(|entry| std::fs::read(entry.path()).is_ok_and(|value| value == b"{broken")));
+        assert!(!report.backup_directory.exists());
+        assert!(report.cleanup.warnings.is_empty());
         Store::open(directory.path()).unwrap();
     }
 

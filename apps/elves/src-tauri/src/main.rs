@@ -119,9 +119,15 @@ fn main() {
         let result = (|| -> anyhow::Result<_> {
             let arguments: Vec<_> = std::env::args_os().collect();
             let parameter = |name: &str| -> anyhow::Result<std::path::PathBuf> {
-                let matches: Vec<_> = arguments.iter().enumerate().filter(|(_, arg)| *arg == name).collect();
+                let matches: Vec<_> = arguments
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, arg)| *arg == name)
+                    .collect();
                 anyhow::ensure!(matches.len() == 1, "安装参数 {name} 缺失或重复");
-                let value = arguments.get(matches[0].0 + 1).ok_or_else(|| anyhow::anyhow!("安装参数 {name} 缺少目录"))?;
+                let value = arguments
+                    .get(matches[0].0 + 1)
+                    .ok_or_else(|| anyhow::anyhow!("安装参数 {name} 缺少目录"))?;
                 let path = std::path::PathBuf::from(value);
                 anyhow::ensure!(path.is_absolute(), "安装参数 {name} 必须是绝对目录");
                 Ok(path)
@@ -135,7 +141,28 @@ fn main() {
         match result {
             Ok(report) => {
                 installer_output("Harness 数据校验与程序更新已完成。");
-                installer_output(&format!("数据备份位置：{}", report.backup_directory.display()));
+                // 用户要求成功安装后不积累恢复副本；清理失败单独提示，不把已提交安装报成失败。
+                installer_output(&format!(
+                    "更新 {} 个文件，临时备份 {} 个旧文件；已清理 {} 个安装备份目录，释放 {:.2} MiB。",
+                    report.changed_files,
+                    report.backup_files,
+                    report.cleanup.removed_directories,
+                    report.cleanup.reclaimed_bytes as f64 / (1024.0 * 1024.0),
+                ));
+                for warning in &report.cleanup.warnings {
+                    installer_output(&format!("部分备份已保留：{warning}"));
+                }
+                if let Err(error) = elves_core::diagnostic_log::append_diagnostic_log_sync(
+                    "installer.harness_upgrade_completed",
+                    serde_json::json!({
+                        "alreadyCurrent": report.already_current,
+                        "changedFiles": report.changed_files,
+                        "backupFiles": report.backup_files,
+                        "cleanup": report.cleanup,
+                    }),
+                ) {
+                    installer_output(&format!("安装已完成，但诊断日志写入失败：{error}"));
+                }
                 for (kind, count) in report.imported_records {
                     installer_output(&format!("已核对 {kind}：{count} 条记录"));
                 }
@@ -143,18 +170,22 @@ fn main() {
             Err(error) => {
                 let detail = format!("{error:#}");
                 let log_path = elves_core::diagnostic_log::diagnostic_log_path();
-                installer_output("Harness 升级未完成，已完整保留旧版程序和全部用户数据。");
+                installer_output(
+                    "Harness 升级未完成，请保留现有程序、数据及安装备份并根据失败原因重试。",
+                );
                 installer_output(&format!("失败原因：{detail}"));
                 installer_output(&format!("完整诊断日志：{}", log_path.display()));
-                let _ = elves_core::diagnostic_log::append_diagnostic_log(
+                if let Err(log_error) = elves_core::diagnostic_log::append_diagnostic_log_sync(
                     "installer.harness_upgrade_failed",
                     serde_json::json!({ "message": detail }),
-                );
+                ) {
+                    installer_output(&format!("诊断日志写入失败：{log_error}"));
+                }
                 if let Some(path) = error_file.as_deref() {
                     write_installer_error_file(
                         path,
                         &format!(
-                            "Elves 升级未能完成，已完整保留您的旧版程序和所有数据。\r\n\r\n失败原因：\r\n{detail}\r\n\r\n诊断日志：\r\n{}\r\n\r\n请保留备份并根据上述原因处理后重试安装。",
+                            "Elves 升级未能完成。\r\n\r\n失败原因：\r\n{detail}\r\n\r\n诊断日志：\r\n{}\r\n\r\n请保留现有程序、数据及安装备份，根据上述原因处理后重试安装。",
                             log_path.display()
                         ),
                     );

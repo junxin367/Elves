@@ -1052,8 +1052,8 @@ Section "Install"
   !insertmacro PrepareShutdown "$PLUGINSDIR\elves-shutdown-helper.exe" install "安装" "[2/5] "
   !insertmacro StopElves "$PLUGINSDIR\elves-shutdown-helper.exe" "[3/5] "
   !insertmacro MigrateLegacyData "$PLUGINSDIR\elves-shutdown-helper.exe" "[4/5] "
-  ; 由临时 helper 同时管理数据和两个程序的备份、替换与失败恢复；不先覆盖当前 EXE。
-  DetailPrint "[5/5] 正在备份、校验并更新 Elves 程序与数据…"
+  ; 由临时 helper 按实际变更临时备份并负责失败恢复；提交并校验成功后清理副本，不永久积累。
+  DetailPrint "[5/5] 正在校验并更新 Elves 程序与数据…"
   Delete "$PLUGINSDIR\install-error.txt"
   Push "$INSTDIR"
   Call FormatCliDirArg
@@ -1064,7 +1064,7 @@ Section "Install"
   nsExec::ExecToLog '"$PLUGINSDIR\elves-shutdown-helper.exe" --install-harness-upgrade --install-dir "$CliInstallDir" --package-dir "$CliPluginsDir" --error-file "$PLUGINSDIR\install-error.txt"'
   Pop $0
   ${If} $0 != 0
-    !insertmacro ShowErrorFileAndAbort "$PLUGINSDIR\install-error.txt" "Elves 升级未完成，已完整保留旧版程序和全部用户数据。请保留备份并查看安装详情或诊断日志后重试。" "升级未完成，已保留旧版程序与数据。"
+    !insertmacro ShowErrorFileAndAbort "$PLUGINSDIR\install-error.txt" "Elves 升级未完成，请保留现有程序、数据及安装备份，查看安装详情或诊断日志后重试。" "升级未完成，请保留现场并查看失败原因。"
   ${EndIf}
   SetOutPath "$INSTDIR"
   !insertmacro RemoveObsoleteElvesFiles "$INSTDIR"

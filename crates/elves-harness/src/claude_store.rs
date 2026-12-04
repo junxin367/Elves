@@ -947,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_migrates_inline_turns_and_keeps_the_original_backup() {
+    fn installer_migrates_inline_turns_and_cleans_the_committed_backup() {
         let directory = tempfile::tempdir().unwrap();
         let value = json!({"conversations":{
             format!("claude-{A}"):serde_json::to_value(conversation(A,true,turns("completed"))).unwrap(),
@@ -956,14 +956,20 @@ mod tests {
         std::fs::write(directory.path().join(MAIN_FILE), &bytes).unwrap();
         assert!(crate::storage::Database::open(directory.path()).is_err());
         let report = crate::storage_upgrade::migrate_fixture(directory.path()).unwrap();
-        assert!(std::fs::read_dir(report.backup_directory).unwrap().filter_map(Result::ok)
-            .any(|entry| std::fs::read(entry.path()).is_ok_and(|value| value == bytes)));
+        assert!(!report.backup_directory.exists());
+        assert!(report.cleanup.warnings.is_empty());
         assert!(!directory.path().join(MAIN_FILE).exists());
         assert!(sidecar(directory.path(), A).is_file());
         assert!(!sidecar(directory.path(), B).exists());
         let reloaded = reopen(directory.path());
-        assert_eq!(reloaded.conversations[&format!("claude-{A}")].turns[0]["status"], "completed");
-        assert_eq!(reloaded.conversations[&format!("claude-{B}")].turns[0]["status"], "failed");
+        assert_eq!(
+            reloaded.conversations[&format!("claude-{A}")].turns,
+            turns("completed").as_array().unwrap().clone()
+        );
+        assert_eq!(
+            reloaded.conversations[&format!("claude-{B}")].turns,
+            turns("failed").as_array().unwrap().clone()
+        );
         assert!(crate::storage_upgrade::migrate_fixture(directory.path()).unwrap().already_current);
     }
 

@@ -55,8 +55,7 @@ where
 }
 
 fn is_transient_lock_conflict(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || matches!(error.raw_os_error(), Some(32 | 33))
+    error.kind() == std::io::ErrorKind::WouldBlock || matches!(error.raw_os_error(), Some(32 | 33))
 }
 
 #[cfg(windows)]
@@ -136,6 +135,19 @@ pub struct Report {
     pub backup_directory: PathBuf,
     pub imported_records: BTreeMap<String, usize>,
     pub invalidated_caches: usize,
+    pub changed_files: usize,
+    pub backup_files: usize,
+    // 完成标记先于清理落盘；清理结果通过安装输出和诊断日志报告，不把旧结果写成当前占用。
+    #[serde(skip)]
+    pub cleanup: CleanupReport,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupReport {
+    pub removed_directories: usize,
+    pub reclaimed_bytes: u64,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -407,6 +419,16 @@ impl Pending {
         };
         let target = self.target(&operation)?;
         operation.before = digest(&target)?;
+        operation.after = replacement.map(digest).transpose()?.flatten();
+        ensure!(
+            replacement.is_none() || operation.after.is_some(),
+            "安装暂存文件缺失"
+        );
+        // 用户要求按实际变更备份：相同程序只登记指纹供最终复核，不复制新旧 EXE。
+        if operation.before == operation.after {
+            self.operations.push(operation);
+            return Ok(());
+        }
         let backup_dir = self.backup_dir()?;
         if operation.before.is_some() {
             replace_file(&target, &backup_dir.join(&operation.backup))?;
@@ -417,7 +439,10 @@ impl Pending {
         }
         if let Some(replacement) = replacement {
             replace_file(replacement, &backup_dir.join(&operation.staged))?;
-            operation.after = digest(&backup_dir.join(&operation.staged))?;
+            ensure!(
+                digest(&backup_dir.join(&operation.staged))? == operation.after,
+                "安装暂存来源在复制期间变化"
+            );
         }
         self.operations.push(operation);
         Ok(())
@@ -454,6 +479,7 @@ impl Pending {
     }
 
     fn stage_json(&mut self, relative: &str, value: &Value) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(value)?;
         let index = if let Some(index) = self
             .operations
             .iter()
@@ -465,11 +491,26 @@ impl Pending {
             );
             index
         } else {
+            let index = self.operations.len();
+            let mut operation = Operation {
+                root: "state".into(),
+                relative: relative.into(),
+                before: None,
+                after: Some(format!("{:x}", Sha256::digest(&bytes))),
+                backup: format!("before-{index}"),
+                staged: format!("after-{index}"),
+            };
+            operation.before = digest(&self.target(&operation)?)?;
+            // 当前格式标记没有变化时，也只登记指纹，不生成两份相同的小文件。
+            if operation.before == operation.after {
+                self.operations.push(operation);
+                return Ok(());
+            }
             self.add("state", relative, None)?;
             self.operations.len() - 1
         };
         let staged = self.backup_dir()?.join(&self.operations[index].staged);
-        crate::settings::atomic_write(&staged, &serde_json::to_vec(value)?)?;
+        crate::settings::atomic_write(&staged, &bytes)?;
         self.operations[index].after = digest(&staged)?;
         Ok(())
     }
@@ -516,7 +557,7 @@ impl Pending {
             bytes.len() as u64 <= MAX_JSON,
             "升级恢复清单超过读取上限，未开始启用新版"
         );
-        // 用户要求安装阶段完成迁移：成功后仍保留原路径与前后指纹，备份不能只剩无法识别的编号文件。
+        // 安装期间保留原路径与前后指纹；用户要求成功后清理，失败/中断时必须保留完整恢复材料。
         // 此清单固定描述同一批次；实时阶段只以根目录 pending 为准，不能从备份清单发起自动降级。
         let manifest = self.manifest();
         let path = self.backup_dir()?.join("manifest.json");
@@ -544,6 +585,9 @@ impl Pending {
         let backup = self.backup_dir()?;
         // 用户要求失败保留完整旧组合：先装入能识别 pending 的程序，数据启用后才归档旧源文件。
         for operation in self.activation_order() {
+            if operation.before == operation.after {
+                continue;
+            }
             let target = self.target(operation)?;
             if let Some(expected) = &operation.after {
                 let staged = backup.join(safe_relative(&operation.staged)?);
@@ -649,6 +693,130 @@ fn recover(state: &Path, install: Option<&Path>) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn ensure_no_pending_upgrade(state: &Path) -> anyhow::Result<()> {
+    let marker = state.join(storage::UPGRADE_PENDING);
+    match marker.symlink_metadata() {
+        Ok(_) => anyhow::bail!("仍有未完成安装，未清理任何备份：{}", marker.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("无法核对未完成安装标记：{}", marker.display()))
+        }
+    }
+}
+
+fn installer_backup_file(name: &str) -> bool {
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    let base = |value: &str| {
+        matches!(value, "manifest.json" | "database.new")
+            || value.strip_prefix("before-").is_some_and(digits)
+            || value.strip_prefix("after-").is_some_and(digits)
+            || value
+                .strip_prefix(".elves-upgrade-")
+                .and_then(|value| value.strip_suffix(".tmp"))
+                .is_some_and(|value| !value.is_empty())
+    };
+    base(name)
+        || name
+            .strip_suffix(".tmp")
+            .and_then(|value| value.rsplit_once('.'))
+            .is_some_and(|(name, suffix)| {
+                base(name)
+                    && suffix
+                        .split_once('-')
+                        .is_some_and(|(pid, sequence)| digits(pid) && digits(sequence))
+            })
+}
+
+fn cleanup_backup(
+    state: &Path,
+    directory: &Path,
+    report: &mut CleanupReport,
+) -> anyhow::Result<()> {
+    ensure_no_pending_upgrade(state)?;
+    ensure!(
+        directory.parent() == Some(state.join("migrations").as_path())
+            && directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix("harness-storage-"))
+                .is_some_and(
+                    |id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+                ),
+        "清理目标不在当前用户的安装备份目录"
+    );
+    let metadata = directory.symlink_metadata()?;
+    ensure!(
+        metadata.is_dir() && !storage::is_link(&metadata),
+        "安装备份不是普通目录"
+    );
+    let entries: Vec<_> = std::fs::read_dir(directory)?.collect::<Result<_, _>>()?;
+    // 用户于 2026-12-04 选定方案 B：pending 存在时，所有批次都是恢复材料，一个不删；
+    // 安装成功且 pending 不存在时，所有批次都只是副本，包括仅存于备份的旧数据原件，一起删除。
+    // 不依赖清单、身份或提交凭据，半成品、已回滚及删除中断的批次按同一文件白名单清理。
+    // 必须在删除第一个文件前校验整个目录；不递归、不跟随 junction，也不删除未知附加文件。
+    let mut files = Vec::new();
+    for entry in entries {
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("备份文件名无效"))?;
+        let metadata = entry.path().symlink_metadata()?;
+        ensure!(
+            installer_backup_file(&name) && metadata.is_file() && !storage::is_link(&metadata),
+            "备份目录包含未知文件、子目录或链接，整批保留：{}",
+            entry.path().display()
+        );
+        files.push((entry.path(), metadata.len()));
+    }
+    for (path, bytes) in files {
+        ensure!(regular(&path)?, "待清理备份文件发生变化");
+        std::fs::remove_file(path)?;
+        // 用户要求清理统计反映实际完成量：后续文件或目录删除失败，也不能丢掉已删除文件的字节数。
+        report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+    }
+    std::fs::remove_dir(directory)?;
+    report.removed_directories += 1;
+    sync_parent(directory)?;
+    Ok(())
+}
+
+fn cleanup_completed_backups(state: &Path) -> CleanupReport {
+    let mut report = CleanupReport::default();
+    let result = (|| -> anyhow::Result<()> {
+        // 调用者始终持有服务与数据库独占锁；只在本次成功提交且 pending 已解除后执行。
+        ensure_no_pending_upgrade(state)?;
+        let migrations = state.join("migrations");
+        let metadata = migrations.symlink_metadata()?;
+        ensure!(
+            metadata.is_dir() && !storage::is_link(&metadata),
+            "迁移目录不是普通目录"
+        );
+        for entry in std::fs::read_dir(&migrations)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("harness-storage-"))
+            else {
+                continue;
+            };
+            if !uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
+                continue;
+            }
+            if let Err(error) = cleanup_backup(state, &entry.path(), &mut report) {
+                report
+                    .warnings
+                    .push(format!("{}：{error:#}", entry.path().display()));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        report.warnings.push(format!("{error:#}"));
+    }
+    report
+}
+
 fn read_receipts(pending: &mut Pending) -> anyhow::Result<Option<Value>> {
     let snapshot = pending.json_source("remote-access-receipts.json")?;
     let journal = pending.capture("remote-access-receipts.journal")?;
@@ -748,11 +916,12 @@ fn upgrade_prices(mut value: Value) -> Option<Value> {
     if !current_source && !legacy_litellm {
         return None;
     }
-    // 只转换当前及历史已知版本（无 format 标记或 <= 当前 FORMAT）。不能把未来格式套上当前版本号后继续计价；原件仍由迁移备份保留。
-    if value
-        .get("format")
-        .is_some_and(|format| format.as_u64().is_none_or(|v| v > crate::public_prices::FORMAT))
-    {
+    // 只转换当前及历史已知版本，不能把未来格式冒充当前版本计价；未知格式原件仅在安装事务内临时备份，成功后按方案 B 删除。
+    if value.get("format").is_some_and(|format| {
+        format
+            .as_u64()
+            .is_none_or(|v| v > crate::public_prices::FORMAT)
+    }) {
         return None;
     }
     let models = crate::public_prices::normalize(&value["models"])?;
@@ -802,6 +971,20 @@ fn validate_domain(domain: Domain, value: &Value) -> anyhow::Result<()> {
     }
 }
 
+fn validate_database(state: &Path) -> anyhow::Result<()> {
+    ensure!(regular(&state.join(storage::FILE))?, "Harness 主库缺失");
+    storage::check_format_marker(state)?;
+    let connection = storage::open_connection(&state.join(storage::FILE), false)?;
+    let check: String = connection.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    ensure!(check == "ok", "Harness 数据库完整性校验失败");
+    for domain in Domain::ALL {
+        if let Some(value) = storage::read_document(&connection, domain)? {
+            validate_domain(domain, &value)?;
+        }
+    }
+    Ok(())
+}
+
 fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()> {
     let state = pending.state_directory.clone();
     ensure!(
@@ -810,14 +993,7 @@ fn prepare_data(pending: &mut Pending, report: &mut Report) -> anyhow::Result<()
     );
     storage::check_format_marker(&state)?;
     if regular(&state.join(storage::FILE))? {
-        let connection = storage::open_connection(&state.join(storage::FILE), false)?;
-        let check: String = connection.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        ensure!(check == "ok", "现有 Harness 数据库完整性校验失败");
-        for domain in Domain::ALL {
-            if let Some(value) = storage::read_document(&connection, domain)? {
-                validate_domain(domain, &value)?;
-            }
-        }
+        validate_database(&state)?;
         pending.stage_json(storage::FORMAT_MARKER, &storage::format_marker())?;
         report.already_current = true;
         return Ok(());
@@ -959,10 +1135,21 @@ fn run(state: &Path, package: Option<(&Path, &Path)>) -> anyhow::Result<Report> 
             pending.add("install", name, Some(&staged.join(name)))?;
         }
     }
+    report.changed_files = pending
+        .operations
+        .iter()
+        .filter(|op| op.before != op.after)
+        .count();
+    report.backup_files = pending
+        .operations
+        .iter()
+        .filter(|op| op.before.is_some() && op.before != op.after)
+        .count();
     // 先验证备份和原数据未改变，再写启动阻断标记。直到 committed，任何失败都恢复旧组合。
     pending.verify_sources()?;
     pending.persist()?;
-    if let Err(failure) = pending.apply() {
+    // 用户要求“安装成功且没有问题”后清理：替换校验之外，再用运行时同一规则回读实际主库。
+    if let Err(failure) = pending.apply().and_then(|_| validate_database(&state)) {
         match pending.rollback() {
             Ok(()) => {
                 let marker = state.join(storage::UPGRADE_PENDING);
@@ -981,6 +1168,8 @@ fn run(state: &Path, package: Option<(&Path, &Path)>) -> anyhow::Result<Report> 
     let marker = state.join(storage::UPGRADE_PENDING);
     std::fs::remove_file(&marker)?;
     sync_parent(&marker)?;
+    // 清理是提交后的空间回收；失败只报告并留待下次成功安装重试，不能回滚已提交的新数据。
+    report.cleanup = cleanup_completed_backups(&state);
     Ok(report)
 }
 
@@ -1171,7 +1360,7 @@ mod tests {
     }
 
     #[test]
-    fn boundary_future_price_cache_is_invalidated_and_its_original_is_preserved() {
+    fn boundary_future_price_cache_is_invalidated_and_committed_backup_is_cleaned() {
         let directory = tempfile::tempdir().unwrap();
         let price = json!({"format":999,"source":crate::public_prices::SOURCE,
             "fetchedAtMs":123,"models":{"sample":{"input_cost_per_token":0.00001}}});
@@ -1180,24 +1369,9 @@ mod tests {
         let report = migrate_fixture(directory.path()).unwrap();
         assert_eq!(report.invalidated_caches, 1);
         assert!(!directory.path().join(filename).exists());
-        let manifest = json_file(&report.backup_directory.join("manifest.json"))
-            .unwrap()
-            .unwrap();
-        let operation = manifest["operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|operation| operation["relative"] == filename)
-            .unwrap();
-        assert_eq!(
-            json_file(
-                &report
-                    .backup_directory
-                    .join(operation["backup"].as_str().unwrap())
-            )
-            .unwrap(),
-            Some(price)
-        );
+        assert!(!report.backup_directory.exists());
+        assert_eq!(report.cleanup.removed_directories, 1);
+        assert!(report.cleanup.warnings.is_empty());
     }
 
     fn receipt(state: &str) -> Value {
@@ -1302,29 +1476,20 @@ mod tests {
     }
 
     #[test]
-    fn completed_upgrade_preserves_backup_mapping_and_blocks_missing_database_recreation() {
+    fn completed_upgrade_cleans_backups_but_keeps_missing_database_protection() {
         let directory = tempfile::tempdir().unwrap();
         let original = br#"{"threadPins":["keep"]}"#;
         let filename = "remote-harness-state.json";
         std::fs::write(directory.path().join(filename), original).unwrap();
         let report = migrate_fixture(directory.path()).unwrap();
-        let manifest = json_file(&report.backup_directory.join("manifest.json"))
-            .unwrap()
-            .unwrap();
-        assert!(manifest.get("phase").is_none());
-        let operation = manifest["operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|operation| operation["relative"] == filename)
-            .unwrap();
-        let backup = report
-            .backup_directory
-            .join(operation["backup"].as_str().unwrap());
-        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert!(!report.backup_directory.exists());
+        assert_eq!(report.cleanup.removed_directories, 1);
+        assert!(report.cleanup.warnings.is_empty());
         assert_eq!(
-            digest(&backup).unwrap().unwrap(),
-            operation["before"].as_str().unwrap()
+            storage::read_only(directory.path(), Domain::Codex)
+                .unwrap()
+                .unwrap()["threadPins"],
+            json!(["keep"])
         );
         assert!(directory.path().join(storage::FORMAT_MARKER).is_file());
         assert!(!directory.path().join(storage::UPGRADE_PENDING).exists());
@@ -1336,7 +1501,7 @@ mod tests {
         std::fs::remove_file(directory.path().join(storage::FORMAT_MARKER)).unwrap();
         assert!(migrate_fixture(directory.path()).is_err());
         assert!(!directory.path().join(storage::FILE).exists());
-        assert_eq!(std::fs::read(backup).unwrap(), original);
+        assert!(directory.path().join(DONE).is_file());
     }
 
     #[test]
@@ -1506,7 +1671,7 @@ mod tests {
     }
 
     #[test]
-    fn installation_activates_programs_and_data_and_keeps_backups_after_reinstall() {
+    fn installation_cleans_backups_and_reinstall_does_not_copy_unchanged_files() {
         let directory = tempfile::tempdir().unwrap();
         let state = directory.path().join("state");
         let installed = directory.path().join("installed");
@@ -1524,28 +1689,13 @@ mod tests {
             std::fs::write(package.join(name), format!("new-{name}")).unwrap();
         }
         let report = install(&state, &installed, &package).unwrap();
-        let manifest = json_file(&report.backup_directory.join("manifest.json"))
-            .unwrap()
-            .unwrap();
+        assert!(report.backup_files >= 3);
+        assert!(!report.backup_directory.exists());
+        assert!(report.cleanup.warnings.is_empty());
         for name in ["elves.exe", "elves-manager.exe"] {
             assert_eq!(
                 std::fs::read(installed.join(name)).unwrap(),
                 format!("new-{name}").as_bytes()
-            );
-            let operation = manifest["operations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|operation| operation["root"] == "install" && operation["relative"] == name)
-                .unwrap();
-            assert_eq!(
-                std::fs::read(
-                    report
-                        .backup_directory
-                        .join(operation["backup"].as_str().unwrap())
-                )
-                .unwrap(),
-                format!("old-{name}").as_bytes()
             );
         }
         let database = storage::Database::open(&state).unwrap();
@@ -1557,18 +1707,324 @@ mod tests {
             .write(Domain::Codex, &json!({"threadPins":["new-write"]}))
             .unwrap();
         drop(database);
-        assert!(
-            install(&state, &installed, &package)
-                .unwrap()
-                .already_current
-        );
+        let reinstalled = install(&state, &installed, &package).unwrap();
+        assert!(reinstalled.already_current);
+        assert_eq!(reinstalled.changed_files, 0);
+        assert_eq!(reinstalled.backup_files, 0);
+        assert!(!reinstalled.backup_directory.exists());
+        assert!(reinstalled.cleanup.warnings.is_empty());
         assert_eq!(
             storage::read_only(&state, Domain::Codex).unwrap().unwrap()["threadPins"],
             json!(["new-write"])
         );
-        assert!(report.backup_directory.join("manifest.json").is_file());
+        assert!(!report.backup_directory.exists());
         assert!(state.join(DONE).is_file());
         assert!(!state.join(storage::UPGRADE_PENDING).exists());
+    }
+
+    #[test]
+    fn unchanged_files_are_checked_without_creating_payload_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let installed = directory.path().join("installed");
+        std::fs::create_dir(&installed).unwrap();
+        let program = installed.join("elves.exe");
+        std::fs::write(&program, b"same-program").unwrap();
+        let marker = directory.path().join(storage::FORMAT_MARKER);
+        std::fs::write(
+            &marker,
+            serde_json::to_vec(&storage::format_marker()).unwrap(),
+        )
+        .unwrap();
+        let mut pending = pending(directory.path());
+        pending.install_directory = Some(installed);
+        pending.add("install", "elves.exe", Some(&program)).unwrap();
+        pending
+            .stage_json(storage::FORMAT_MARKER, &storage::format_marker())
+            .unwrap();
+        assert_eq!(
+            std::fs::read_dir(pending.backup_dir().unwrap())
+                .unwrap()
+                .count(),
+            0
+        );
+        pending.apply().unwrap();
+        std::fs::write(&program, b"changed-externally").unwrap();
+        assert!(
+            pending.verify_sources().is_err(),
+            "未复制不等于可以省略并发改动校验"
+        );
+    }
+
+    #[test]
+    fn first_install_stages_new_files_without_backing_up_missing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let installed = directory.path().join("installed");
+        let package = directory.path().join("package");
+        std::fs::create_dir(&package).unwrap();
+        for name in ["elves.exe", "elves-manager.exe"] {
+            std::fs::write(package.join(name), b"new-program").unwrap();
+        }
+        let report = install(&state, &installed, &package).unwrap();
+        assert_eq!(report.backup_files, 0);
+        assert_eq!(report.changed_files, 4);
+        assert!(!report.backup_directory.exists());
+        assert!(storage::Database::open(&state).is_ok());
+    }
+
+    fn legacy_program_backup(state: &Path, installed: &Path) -> Pending {
+        let mut pending = pending(state);
+        pending.install_directory = Some(installed.canonicalize().unwrap());
+        let staged = state.join("package-fixture");
+        std::fs::write(&staged, b"new-program").unwrap();
+        for name in ["elves.exe", "elves-manager.exe"] {
+            std::fs::write(installed.join(name), b"old-program").unwrap();
+            pending.add("install", name, Some(&staged)).unwrap();
+        }
+        std::fs::write(
+            pending.backup_dir().unwrap().join("manifest.json"),
+            serde_json::to_vec(&pending.manifest()).unwrap(),
+        )
+        .unwrap();
+        pending
+    }
+
+    #[test]
+    fn successful_install_reclaims_legacy_program_backups_but_preserves_unknown_data() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let installed = directory.path().join("installed");
+        let package = directory.path().join("package");
+        for path in [&state, &installed, &package] {
+            std::fs::create_dir(path).unwrap();
+        }
+        drop(storage::Database::open(&state).unwrap());
+        let legacy = legacy_program_backup(&state, &installed);
+        let failed = pending(&state);
+        std::fs::write(failed.backup_dir().unwrap().join("unidentified"), b"keep").unwrap();
+        for name in ["elves.exe", "elves-manager.exe"] {
+            std::fs::write(package.join(name), b"next-program").unwrap();
+        }
+        let report = install(&state, &installed, &package).unwrap();
+        assert!(!legacy.backup_dir().unwrap().exists());
+        assert!(!report.backup_directory.exists());
+        assert_eq!(report.cleanup.removed_directories, 2);
+        assert!(report.cleanup.reclaimed_bytes > 0);
+        assert_eq!(report.cleanup.warnings.len(), 1);
+        assert_eq!(
+            std::fs::read(failed.backup_dir().unwrap().join("unidentified")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn cleanup_never_runs_while_an_upgrade_is_pending() {
+        let directory = tempfile::tempdir().unwrap();
+        let active = pending(directory.path());
+        active.persist().unwrap();
+        let unfinished = pending(directory.path());
+        std::fs::write(
+            unfinished.backup_dir().unwrap().join("before-0"),
+            b"only-backup",
+        )
+        .unwrap();
+        let marker = directory.path().join(storage::UPGRADE_PENDING);
+        // 甚至标记损坏或变成目录也属于“存在”，不能推断没有进行中的安装。
+        for marker_is_directory in [false, true] {
+            if marker_is_directory {
+                std::fs::remove_file(&marker).unwrap();
+                std::fs::create_dir(&marker).unwrap();
+            } else {
+                std::fs::write(&marker, b"broken").unwrap();
+            }
+            let report = cleanup_completed_backups(&active.state_directory);
+            assert_eq!(report.removed_directories, 0);
+            assert_eq!(report.warnings.len(), 1);
+            assert!(active.backup_dir().unwrap().join("manifest.json").exists());
+            assert!(unfinished.backup_dir().unwrap().join("before-0").exists());
+        }
+    }
+
+    #[test]
+    fn cleanup_preflights_unknown_entries_and_retries_interrupted_deletion() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("remote-harness-state.json");
+        std::fs::write(&source, b"old").unwrap();
+        let mut pending = pending(directory.path());
+        pending.capture("remote-harness-state.json").unwrap();
+        pending.persist().unwrap();
+        std::fs::remove_file(directory.path().join(storage::UPGRADE_PENDING)).unwrap();
+        let backup = pending.backup_dir().unwrap();
+        std::fs::write(backup.join("after-0"), b"staged").unwrap();
+        std::fs::create_dir(backup.join("unexpected")).unwrap();
+        let mut report = CleanupReport::default();
+        assert!(cleanup_backup(&pending.state_directory, &backup, &mut report).is_err());
+        assert_eq!(
+            report.reclaimed_bytes, 0,
+            "预检不通过时不得删除或计入释放空间"
+        );
+        assert_eq!(std::fs::read(backup.join("before-0")).unwrap(), b"old");
+        std::fs::remove_dir(backup.join("unexpected")).unwrap();
+        // 清理不需要凭据：删除了部分副本和清单后中断，下次仍可删完剩余的 after-0。
+        std::fs::remove_file(backup.join("before-0")).unwrap();
+        std::fs::remove_file(backup.join("manifest.json")).unwrap();
+        assert!(cleanup_backup(&pending.state_directory, &backup, &mut report).is_ok());
+        assert_eq!(report.reclaimed_bytes, b"staged".len() as u64);
+        assert_eq!(report.removed_directories, 1);
+        assert!(!backup.exists());
+        assert_eq!(std::fs::read(source).unwrap(), b"old");
+    }
+
+    #[test]
+    fn cleanup_removes_partial_batches_and_backup_only_originals_without_manifest_identity() {
+        for manifest in [None, Some(b"{broken".as_slice()), Some(b"{}".as_slice())] {
+            let directory = tempfile::tempdir().unwrap();
+            let backup = pending(directory.path());
+            let path = backup.backup_dir().unwrap();
+            for name in [
+                "before-0",
+                "after-123",
+                "database.new",
+                ".elves-upgrade-interrupted.tmp",
+                "manifest.json.123-0.tmp",
+                "before-0.123-1.tmp",
+                "after-1.123-2.tmp",
+                "database.new.123-3.tmp",
+                ".elves-upgrade-part.tmp.123-4.tmp",
+            ] {
+                std::fs::write(path.join(name), b"only-existing-original").unwrap();
+            }
+            if let Some(bytes) = manifest {
+                std::fs::write(path.join("manifest.json"), bytes).unwrap();
+            }
+            let report = cleanup_completed_backups(&backup.state_directory);
+            assert_eq!(report.removed_directories, 1);
+            assert!(report.warnings.is_empty());
+            assert!(!path.exists(), "方案 B 包含仅在备份中存在的原件");
+        }
+    }
+
+    #[test]
+    fn cleanup_removes_rolled_back_batches_after_pending_is_cleared() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("remote-harness-state.json");
+        std::fs::write(&source, b"old").unwrap();
+        let mut batch = pending(directory.path());
+        batch
+            .stage_json("remote-harness-state.json", &json!({"threadPins":[]}))
+            .unwrap();
+        batch.persist().unwrap();
+        batch.apply().unwrap();
+        recover(&batch.state_directory, None).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"old");
+        let report = cleanup_completed_backups(&batch.state_directory);
+        assert_eq!(report.removed_directories, 1);
+        assert!(report.warnings.is_empty());
+        assert!(!batch.backup_dir().unwrap().exists());
+        assert_eq!(std::fs::read(source).unwrap(), b"old");
+    }
+
+    #[test]
+    fn cleanup_preserves_entire_directory_with_unknown_names() {
+        for name in [
+            "user.txt",
+            "before-",
+            "before-abc",
+            "manifest.json.x-1.tmp",
+            "before-0.1-x.tmp",
+            "cleanup-ready.json",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let batch = pending(directory.path());
+            let backup = batch.backup_dir().unwrap();
+            std::fs::write(backup.join("before-0"), b"keep").unwrap();
+            std::fs::write(backup.join(name), b"unknown").unwrap();
+            let report = cleanup_completed_backups(&batch.state_directory);
+            assert_eq!(report.removed_directories, 0, "{name}");
+            assert_eq!(report.warnings.len(), 1);
+            assert!(report.warnings[0].contains(&backup.display().to_string()));
+            assert_eq!(std::fs::read(backup.join("before-0")).unwrap(), b"keep");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cleanup_counts_deleted_files_when_directory_removal_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let batch = pending(directory.path());
+        let backup = batch.backup_dir().unwrap();
+        let files = [
+            ("before-0", b"old".as_slice()),
+            ("after-0", b"staged".as_slice()),
+        ];
+        let expected_bytes: u64 = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+        for (name, bytes) in files {
+            std::fs::write(backup.join(name), bytes).unwrap();
+        }
+        // 只阻止批次目录删除，允许所有子文件正常删除，稳定覆盖“已释放空间但整批收尾失败”。
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&backup)
+            .unwrap();
+        let partial = cleanup_completed_backups(&batch.state_directory);
+        assert!(backup.exists());
+        assert_eq!(std::fs::read_dir(&backup).unwrap().count(), 0);
+        assert_eq!(partial.removed_directories, 0);
+        assert_eq!(partial.warnings.len(), 1);
+        assert_eq!(partial.reclaimed_bytes, expected_bytes);
+        assert!(partial.warnings[0].contains(&backup.display().to_string()));
+
+        drop(held);
+        let retried = cleanup_completed_backups(&batch.state_directory);
+        assert!(!backup.exists());
+        assert_eq!(retried.removed_directories, 1);
+        assert_eq!(retried.reclaimed_bytes, 0, "重试不得重复累计已经删除的文件");
+        assert!(retried.warnings.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_locked_backup_does_not_fail_install_and_is_cleaned_on_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let installed = directory.path().join("installed");
+        let package = directory.path().join("package");
+        for path in [&state, &installed, &package] {
+            std::fs::create_dir(path).unwrap();
+        }
+        drop(storage::Database::open(&state).unwrap());
+        let previous = legacy_program_backup(&state, &installed);
+        let backup = previous.backup_dir().unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(backup.join("before-0"))
+            .unwrap();
+        for name in ["elves.exe", "elves-manager.exe"] {
+            std::fs::write(package.join(name), b"next-program").unwrap();
+        }
+        let installed_report = install(&state, &installed, &package).unwrap();
+        assert_eq!(installed_report.cleanup.warnings.len(), 1);
+        assert!(backup.exists());
+        assert!(!state.join(storage::UPGRADE_PENDING).exists());
+        assert_eq!(
+            std::fs::read(installed.join("elves.exe")).unwrap(),
+            b"next-program"
+        );
+        drop(held);
+        let retried = install(&state, &installed, &package).unwrap();
+        assert!(retried.cleanup.warnings.is_empty());
+        assert!(!backup.exists());
+        assert_eq!(retried.backup_files, 0);
     }
 
     #[test]

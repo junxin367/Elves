@@ -73,6 +73,19 @@ fn skip_unconfigured_test_write() -> bool {
 }
 
 pub fn append_diagnostic_log(event: &str, detail: impl Serialize) -> std::io::Result<()> {
+    append_diagnostic_log_with_mode(event, detail, false)
+}
+
+/// 安装 helper 写完即退出，必须同步写入结果，避免后台日志队列来不及落盘。
+pub fn append_diagnostic_log_sync(event: &str, detail: impl Serialize) -> std::io::Result<()> {
+    append_diagnostic_log_with_mode(event, detail, true)
+}
+
+fn append_diagnostic_log_with_mode(
+    event: &str,
+    detail: impl Serialize,
+    synchronous: bool,
+) -> std::io::Result<()> {
     if skip_unconfigured_test_write() {
         return Ok(());
     }
@@ -101,7 +114,7 @@ pub fn append_diagnostic_log(event: &str, detail: impl Serialize) -> std::io::Re
     });
     let line = bound_diagnostic_line(event, line);
 
-    if test_log_path_is_active() {
+    if synchronous || test_log_path_is_active() {
         return write_log_line(&path, &line);
     }
 

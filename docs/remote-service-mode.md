@@ -96,7 +96,7 @@ Harness 本机入口启动后，异步启动隐藏的 app-server，预热会话�
 | 提示词优化、浏览器隧道 | 沿用已有独立服务，不增加 CDP 依赖 |
 | 通知、断线重连、双线路回放 | 独立事件记录；按设备过滤定向事件，保留连续游标 |
 
-队列、编辑事务与 HTTP 回执已统一落盘到状态目录的 `harness.db`（运行时 `SQLite WAL + NORMAL`，单写线程 + 4 读连接池，见 [Harness 统一存储与共享缓存](harness-architecture.md#harness-统一存储与共享缓存)），不另建第二套请求去重规则。旧 `remote-harness-state.json`、`remote-access-receipts.json` 及 `remote-access-device-runtimes.json` 不再由运行时读取或改写，历史文件按安装迁移规则归档备份。
+队列、编辑事务与 HTTP 回执已统一落盘到状态目录的 `harness.db`（运行时 `SQLite WAL + NORMAL`，单写线程 + 4 读连接池，见 [Harness 统一存储与共享缓存](harness-architecture.md#harness-统一存储与共享缓存)），不另建第二套请求去重规则。旧 `remote-harness-state.json`、`remote-access-receipts.json` 及 `remote-access-device-runtimes.json` 不再由运行时读取或改写；安装迁移中的临时恢复副本遵循[安装备份规则](product-standards/core/product-behavior.md#elves-安装启动与-harness)。
 
 进程中断时，已经派发但未确认的消息恢复为“待核对”，不能自动重发。服务只在历史中找到相同客户端消息标识的接受记录后确认成功。引擎内部错误与参数拒绝分别处理，不能把写入后的内部错误解释为“尚未发送”。
 
