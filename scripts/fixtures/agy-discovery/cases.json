@@ -1,0 +1,169 @@
+{
+  "说明": "Antigravity 会话发现的共享夹具：本机 Rust（antigravity/local_store.rs 的 discover_local_sessions）与 WSL Python（antigravity/wsl_discover.py，经 scripts/agy-discovery.test.py）读同一份，对同一目录必须发现相同的会话集合与相同数量的目录级错误。products 为各产品目录的摘要库（rows 为 [会话 ID, 标题, 步数, 最后修改时间, app_data_dir]，corrupt=true 表示摘要库不是有效 SQLite）；files 为要创建的对话文件；expect.ids 为去重后的会话 ID（排序），errors 为读取失败的目录数。跨库副本的去重与时间取新由 Rust 端完成，脚本输出允许重复，比较时按集合。",
+  "cases": [
+    {
+      "name": "three-products-with-copies-and-stale-rows",
+      "products": {
+        "antigravity-cli": {
+          "rows": [
+            [
+              "cli-a",
+              "CLI 会话",
+              3,
+              "2026-12-02 10:00:00+00:00",
+              "antigravity-cli"
+            ],
+            [
+              "app-b",
+              "App 会话旧副本",
+              2,
+              "2026-12-02 09:00:00+00:00",
+              "antigravity"
+            ],
+            [
+              "stale-c",
+              "残留行",
+              4,
+              "2026-12-02 08:00:00+00:00",
+              "antigravity-cli"
+            ],
+            [
+              "weird-g",
+              "未知目录",
+              4,
+              "2026-12-02 08:00:00+00:00",
+              "somewhere-else"
+            ]
+          ]
+        },
+        "antigravity": {
+          "rows": [
+            [
+              "app-b",
+              "App 会话",
+              5,
+              "2026-12-02 11:00:00+00:00",
+              "antigravity"
+            ],
+            [
+              "app-d",
+              "App 独有",
+              1,
+              "2026-12-02 07:00:00+00:00",
+              ""
+            ],
+            [
+              "stale-e",
+              "App 残留行",
+              6,
+              "2026-12-02 06:00:00+00:00",
+              "antigravity"
+            ]
+          ]
+        },
+        "antigravity-ide": {
+          "rows": [
+            [
+              "ide-f",
+              "IDE 会话",
+              2,
+              "2026-12-02 05:00:00+00:00",
+              ""
+            ]
+          ]
+        }
+      },
+      "files": [
+        "antigravity-cli/conversations/cli-a.db",
+        "antigravity/conversations/app-b.db",
+        "antigravity/conversations/app-d.db",
+        "antigravity-ide/conversations/ide-f.db",
+        "antigravity/conversations/weird-g.db"
+      ],
+      "expect": {
+        "ids": [
+          "app-b",
+          "app-d",
+          "cli-a",
+          "ide-f"
+        ],
+        "errors": 0
+      }
+    },
+    {
+      "name": "corrupt-app-database-keeps-cli-sessions",
+      "products": {
+        "antigravity-cli": {
+          "rows": [
+            [
+              "cli-a",
+              "CLI 会话",
+              3,
+              "2026-12-02 10:00:00+00:00",
+              ""
+            ]
+          ]
+        },
+        "antigravity": {
+          "corrupt": true
+        }
+      },
+      "files": [
+        "antigravity-cli/conversations/cli-a.db"
+      ],
+      "expect": {
+        "ids": [
+          "cli-a"
+        ],
+        "errors": 1
+      }
+    },
+    {
+      "name": "only-database-is-corrupt",
+      "products": {
+        "antigravity-cli": {
+          "corrupt": true
+        }
+      },
+      "files": [],
+      "expect": {
+        "ids": [],
+        "errors": 1
+      }
+    },
+    {
+      "name": "app-only-without-cli-directory",
+      "products": {
+        "antigravity": {
+          "rows": [
+            [
+              "app-d",
+              "App 独有",
+              1,
+              "2026-12-02 07:00:00+00:00",
+              ""
+            ]
+          ]
+        }
+      },
+      "files": [
+        "antigravity/conversations/app-d.pb"
+      ],
+      "expect": {
+        "ids": [
+          "app-d"
+        ],
+        "errors": 0
+      }
+    },
+    {
+      "name": "empty-root",
+      "products": {},
+      "files": [],
+      "expect": {
+        "ids": [],
+        "errors": 0
+      }
+    }
+  ]
+}

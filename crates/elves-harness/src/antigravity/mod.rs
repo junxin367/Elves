@@ -1967,10 +1967,10 @@ impl Antigravity {
     async fn read_only_discover_sessions(
         &self,
         config: &EnvConfig,
-    ) -> anyhow::Result<Vec<Value>> {
+    ) -> anyhow::Result<local_store::DiscoveryOutcome> {
         if config.is_local() {
             let Some(root) = self.resolve_gemini_root(config).await else {
-                return Ok(Vec::new());
+                return Ok(local_store::DiscoveryOutcome::default());
             };
             tokio::task::spawn_blocking(move || local_store::discover_local_sessions(&root))
                 .await
@@ -2040,13 +2040,28 @@ impl Antigravity {
             }
         }
         let started = Instant::now();
-        let sessions = match self.read_only_discover_sessions(config).await {
-            Ok(sessions) => sessions,
+        let outcome = match self.read_only_discover_sessions(config).await {
+            Ok(outcome) => outcome,
             Err(err) => {
                 self.record_discovery_error(&inst_id, err.to_string()).await;
                 return Err(err);
             }
         };
+        // 所有产品目录都读取失败、没有任何会话可用时，与单目录失败一致：整次失败并进入退避冷却。
+        if outcome.sessions.is_empty() && !outcome.errors.is_empty() {
+            let message = outcome.errors.join("；");
+            self.record_discovery_error(&inst_id, message.clone()).await;
+            return Err(anyhow::anyhow!(message));
+        }
+        // 用户要求（AGY-002）：单个产品目录（CLI / 桌面 App / IDE）读取失败时，其余目录的会话照常导入，
+        // 失败原因不能被吞掉：写入发现错误状态（侧栏可见）并记诊断日志；错误文本变化时才记日志，避免固定失败反复刷屏。
+        let partial_error = (!outcome.errors.is_empty()).then(|| {
+            format!(
+                "部分产品目录读取失败，其余会话已正常更新：{}",
+                outcome.errors.join("；")
+            )
+        });
+        let sessions = outcome.sessions;
         // I/O 完成后以非阻塞 try_read 参与 lifecycle_gate 并复核 is_accepting：
         // 绝不阻塞在等待写锁的 release() 上（无死锁风险），同时彻底阻止关停后继续落盘或广播。
         let Ok(_lifecycle) = self.lifecycle_gate.try_read() else {
@@ -2083,13 +2098,26 @@ impl Antigravity {
         } else {
             WSL_DISCOVERY_TTL
         };
-        self.discoveries.lock().await.insert(
-            inst_id.clone(),
-            DiscoveryState {
-                next_allowed_at: Instant::now() + ttl,
-                last_error: None,
-            },
-        );
+        let previous_error = self
+            .discoveries
+            .lock()
+            .await
+            .insert(
+                inst_id.clone(),
+                DiscoveryState {
+                    next_allowed_at: Instant::now() + ttl,
+                    last_error: partial_error.clone(),
+                },
+            )
+            .and_then(|state| state.last_error);
+        if let Some(message) = partial_error
+            && previous_error.as_deref() != Some(message.as_str())
+        {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.discovery_partial_failure",
+                json!({"instanceId": inst_id, "message": message}),
+            );
+        }
         if changed {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "antigravity.discovery",
@@ -15967,6 +15995,86 @@ rl.on('line',line=>{
         assert!(ag.last_discovery_error("antigravity:local").await.is_some());
         // 冷却期内再次调用必须直接短路。
         ag.discover_in(&cfg, &sidebar).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discovery_imports_app_sessions_and_reports_partial_directory_failure() {
+        // AGY-002：桌面 App 目录的会话必须进入列表；某个产品目录读取失败时其余目录照常导入，
+        // 失败原因写入发现错误状态（侧栏可见），目录恢复后错误清除。
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let gemini_root = dir.path().join("fake-gemini");
+        let write_db = |product: &str, id: &str, title: &str| {
+            let product_dir = gemini_root.join(product);
+            std::fs::create_dir_all(product_dir.join("conversations")).unwrap();
+            std::fs::write(
+                product_dir.join("conversations").join(format!("{id}.db")),
+                b"",
+            )
+            .unwrap();
+            let conn =
+                rusqlite::Connection::open(product_dir.join("conversation_summaries.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time DATETIME NOT NULL,
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    app_data_dir TEXT NOT NULL DEFAULT ''
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,'',3,'2026-12-02 10:00:00+00:00','','',0,?3)",
+                rusqlite::params![id, title, product],
+            )
+            .unwrap();
+        };
+        write_db("antigravity-cli", "sess-cli-1", "CLI 会话");
+        write_db("antigravity", "sess-app-1", "App 独有会话");
+        let ide_db = gemini_root.join("antigravity-ide/conversation_summaries.db");
+        std::fs::create_dir_all(ide_db.parent().unwrap()).unwrap();
+        std::fs::write(&ide_db, b"not-a-sqlite-file").unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(gemini_root);
+        let cfg = EnvConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: dir
+                .path()
+                .join("missing-agy.exe")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let sidebar = json!({ "projects": [], "recent": [], "pinnedThreads": [] });
+
+        assert!(ag.discover_in_and_notify(&cfg, &sidebar).await.unwrap());
+        assert_eq!(
+            ag.conversation("antigravity-sess-cli-1")
+                .await
+                .unwrap()
+                .title,
+            "CLI 会话"
+        );
+        let app = ag.conversation("antigravity-sess-app-1").await.unwrap();
+        assert_eq!(app.title, "App 独有会话");
+        assert!(app.discovered);
+        let failure = ag.last_discovery_error("antigravity:local").await.unwrap();
+        assert!(
+            failure.contains("部分产品目录读取失败") && failure.contains("antigravity-ide"),
+            "{failure}"
+        );
+        // 部分失败不进入 60 秒退避冷却，按正常节流周期继续发现。
+        assert!(!ag.should_schedule_discovery("antigravity:local").await);
+
+        // 目录恢复后错误清除。
+        std::fs::remove_file(&ide_db).unwrap();
+        ag.discoveries.lock().await.clear();
+        ag.discover_in_and_notify(&cfg, &sidebar).await.unwrap();
+        assert!(ag.last_discovery_error("antigravity:local").await.is_none());
     }
 
     #[tokio::test]

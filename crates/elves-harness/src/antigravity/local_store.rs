@@ -7,7 +7,7 @@
 //!   以及本地已落盘对话日志（`~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<id>/.system_generated/logs/transcript[_full].jsonl`）
 //!   仅涉及本机/WSL 本地文件，可直接读写，读写时严格校验路径边界与并发版本。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -465,29 +465,84 @@ fn sql_value_to_i64(val: rusqlite::types::ValueRef<'_>) -> i64 {
     }
 }
 
-/// 本机纯只读发现 Antigravity 原生顶层会话：
+/// 会话发现要扫描的产品数据目录，顺序即同一会话重复出现时的优先顺序（与 `detect_session_app_data_dir` 一致）。
+/// 用户要求（AGY-002）：AGY 实例的会话来自 `agy` CLI、桌面 App 与 IDE 三个产品目录，三者都要被发现；
+/// 发现入口改成本地只读索引（2026-12-02）后曾只读 CLI 目录，导致 App 独有的会话进不了列表。
+const DISCOVERY_PRODUCTS: [&str; 3] = ["antigravity-cli", "antigravity", "antigravity-ide"];
+
+/// 一次发现的结果：`sessions` 为已去重的会话，`errors` 为读取失败的目录及原因。
+/// 单个目录读取失败（例如 App 正在运行而锁库）不能让其余目录的会话停止更新，也不能被吞掉：
+/// 调用方须把 `errors` 记入发现错误状态与诊断日志。
+#[derive(Debug, Default)]
+pub(crate) struct DiscoveryOutcome {
+    pub sessions: Vec<Value>,
+    pub errors: Vec<String>,
+}
+
+fn entry_updated_ms(entry: &Value) -> i64 {
+    entry["updatedAt"]
+        .as_str()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map_or(0, |dt| dt.timestamp_millis())
+}
+
+/// 同一会话 ID 出现在多个摘要库（跨产品副本）时只保留一条：更新时间较新的优先，相同则保留先出现的。
+pub(crate) fn merge_discovery_entries(entries: Vec<Value>) -> Vec<Value> {
+    let mut merged: Vec<Value> = Vec::with_capacity(entries.len());
+    let mut position: HashMap<String, usize> = HashMap::new();
+    for entry in entries {
+        let Some(id) = entry["sessionId"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        match position.get(&id) {
+            Some(&index) => {
+                if entry_updated_ms(&entry) > entry_updated_ms(&merged[index]) {
+                    merged[index] = entry;
+                }
+            }
+            None => {
+                position.insert(id, merged.len());
+                merged.push(entry);
+            }
+        }
+    }
+    merged
+}
+
+/// 本机纯只读发现 Antigravity 原生顶层会话（CLI、桌面 App、IDE 三个产品目录）：
 /// 用户要求（2026-12-02）与 Claude 对齐，会话发现仅走本地只读逻辑，绝不冷启动 `agy acp`、不拉起 MCP、不复用任何活跃会话连接。
+/// 每个产品目录的摘要库单独读取，会话的归属目录以摘要行声明的 `app_data_dir` 为准（为空则取所在摘要库的目录），
+/// 并以归属目录下 `conversations/<id>.{db,pb}` 在盘存在为收录条件——摘要库里有大量没有对话文件的残留行，不能只看摘要行。
+pub(crate) fn discover_local_sessions(gemini_root: &Path) -> anyhow::Result<DiscoveryOutcome> {
+    let mut outcome = DiscoveryOutcome::default();
+    if !gemini_root.is_absolute() {
+        return Ok(outcome);
+    }
+    let mut entries = Vec::new();
+    for product in DISCOVERY_PRODUCTS {
+        match discover_product_sessions(gemini_root, product) {
+            Ok(found) => entries.extend(found),
+            Err(err) => outcome.errors.push(format!("{product}：{err:#}")),
+        }
+    }
+    outcome.sessions = merge_discovery_entries(entries);
+    Ok(outcome)
+}
+
+/// 读取单个产品目录的摘要库：
 /// 1. 逐级校验主库与 `-wal`/`-shm` 旁路文件非符号链接/NTFS Junction；无活跃 WAL/SHM 时以 `immutable=1` 打开避免写入或生成 `-shm`；
 /// 2. 先查 `PRAGMA table_info` 适配列演进，将 `COALESCE` 过滤下推至 SQL `WHERE`（在 `LIMIT 2000` 之前），并按行容错解码；
-/// 3. 先查库得到有序候选集，再逐条经 `safe_descendant_path` 核对 `antigravity-cli/conversations/<id>.{db,pb}` 在盘存在，避免无序目录预扫截断丢失最新会话。
-pub(crate) fn discover_local_sessions(gemini_root: &Path) -> anyhow::Result<Vec<Value>> {
-    if !gemini_root.is_absolute() {
-        return Ok(Vec::new());
-    }
+/// 3. 先查库得到有序候选集，再逐条经 `safe_descendant_path` 核对归属目录下的对话文件在盘存在，避免无序目录预扫截断丢失最新会话。
+fn discover_product_sessions(
+    gemini_root: &Path,
+    product: &'static str,
+) -> anyhow::Result<Vec<Value>> {
     let Some((db_path, db_meta)) =
-        safe_descendant_path(gemini_root, &["antigravity-cli", "conversation_summaries.db"])
+        safe_descendant_path(gemini_root, &[product, "conversation_summaries.db"])
     else {
         return Ok(Vec::new());
     };
     if !db_meta.is_file() {
-        return Ok(Vec::new());
-    }
-    let Some((_conv_dir, conv_meta)) =
-        safe_descendant_path(gemini_root, &["antigravity-cli", "conversations"])
-    else {
-        return Ok(Vec::new());
-    };
-    if !conv_meta.is_dir() {
         return Ok(Vec::new());
     }
     // 校验 SQLite WAL 旁路文件（-wal/-shm）：若存在必须是普通文件且非符号链接/Junction，否则拒绝打开。
@@ -496,9 +551,7 @@ pub(crate) fn discover_local_sessions(gemini_root: &Path) -> anyhow::Result<Vec<
         let side_path = db_path.parent().unwrap_or(gemini_root).join(sidecar);
         match std::fs::symlink_metadata(&side_path) {
             Ok(_) => {
-                let Some((_, meta)) =
-                    safe_descendant_path(gemini_root, &["antigravity-cli", sidecar])
-                else {
+                let Some((_, meta)) = safe_descendant_path(gemini_root, &[product, sidecar]) else {
                     return Ok(Vec::new());
                 };
                 if !meta.is_file() {
@@ -555,11 +608,10 @@ pub(crate) fn discover_local_sessions(gemini_root: &Path) -> anyhow::Result<Vec<
     let depth_expr = col_or("nesting_depth", "0");
     let app_dir_expr = col_or("app_data_dir", "''");
     let sql = format!(
-        "SELECT conversation_id, {title_expr}, {preview_expr}, {step_expr}, {lmt_expr}, {uris_expr} \
+        "SELECT conversation_id, {title_expr}, {preview_expr}, {step_expr}, {lmt_expr}, {uris_expr}, {app_dir_expr} \
          FROM conversation_summaries \
          WHERE COALESCE({parent_expr}, '') = '' \
            AND COALESCE({depth_expr}, 0) = 0 \
-           AND COALESCE({app_dir_expr}, '') IN ('', 'antigravity-cli') \
            AND (TRIM(COALESCE({title_expr}, '')) != '' OR TRIM(COALESCE({preview_expr}, '')) != '' OR COALESCE({step_expr}, 0) > 0) \
          ORDER BY {lmt_expr} DESC \
          LIMIT 2000"
@@ -575,11 +627,27 @@ pub(crate) fn discover_local_sessions(gemini_root: &Path) -> anyhow::Result<Vec<
         if !valid_native_id(&cid) {
             continue;
         }
-        // 按需校验对应轨迹文件在盘存在且非符号链接/Junction，彻底消除无序目录预扫截断问题。
-        let on_disk = [format!("{cid}.db"), format!("{cid}.pb")].iter().any(|file| {
-            safe_descendant_path(gemini_root, &["antigravity-cli", "conversations", file])
-                .is_some_and(|(_, meta)| meta.is_file())
-        });
+        // 归属目录：摘要行声明了合法产品目录就以它为准，为空则取所在摘要库的目录；声明了未知目录的行不收录。
+        let declared = row.get_ref(6).map(sql_value_to_string).unwrap_or_default();
+        let owner = if declared.trim().is_empty() {
+            product
+        } else {
+            let Some(owner) = DISCOVERY_PRODUCTS
+                .iter()
+                .copied()
+                .find(|candidate| *candidate == declared.trim())
+            else {
+                continue;
+            };
+            owner
+        };
+        // 按需校验归属目录下的轨迹文件在盘存在且非符号链接/Junction，彻底消除无序目录预扫截断问题。
+        let on_disk = [format!("{cid}.db"), format!("{cid}.pb")]
+            .iter()
+            .any(|file| {
+                safe_descendant_path(gemini_root, &[owner, "conversations", file])
+                    .is_some_and(|(_, meta)| meta.is_file())
+            });
         if !on_disk {
             continue;
         }
@@ -616,13 +684,15 @@ fn valid_wsl_username(user: &str) -> bool {
 }
 
 /// WSL 内纯只读发现 Antigravity 原生顶层会话：
-/// 在目标发行版与用户内经无窗口轻量只读 `python3` 查询 `~/.gemini/antigravity-cli/conversation_summaries.db`，
+/// 在目标发行版与用户内经无窗口轻量只读 `python3` 查询 `~/.gemini/` 下 CLI、桌面 App、IDE 三个产品目录的
+/// `conversation_summaries.db`（归属规则与 `discover_local_sessions` 一致，两处必须同步修改），
 /// 避免 Windows 跨 9P 直接打开 WAL SQLite，同时绝不启动 `agy acp`、不拉起 MCP、不触碰凭据或网络；
-/// 原始 `workspaceUris` 与 `lastModifiedTime` 回传给 Rust 统一解析，并对 stdout/stderr 实施有界读取防 OOM。
+/// 原始 `workspaceUris` 与 `lastModifiedTime` 回传给 Rust 统一解析，并对 stdout/stderr 实施有界读取防 OOM；
+/// 单个产品目录读取失败只记入 `errors`，其余目录的会话照常返回。
 pub(crate) async fn discover_wsl_sessions(
     distribution: &str,
     user: &str,
-) -> anyhow::Result<Vec<Value>> {
+) -> anyhow::Result<DiscoveryOutcome> {
     use tokio::io::AsyncReadExt;
 
     anyhow::ensure!(cfg!(windows), "WSL Antigravity 实例需要 Windows WSL2");
@@ -631,112 +701,7 @@ pub(crate) async fn discover_wsl_sessions(
             && valid_wsl_username(user),
         "Antigravity WSL 配置无效"
     );
-    const SCRIPT: &str = r#"import json, os, pathlib, re, sqlite3
-
-ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-home = os.path.expanduser("~")
-gemini_root = os.path.realpath(os.path.join(home, ".gemini"))
-cli_dir = os.path.join(gemini_root, "antigravity-cli")
-db_path = os.path.join(cli_dir, "conversation_summaries.db")
-conv_dir = os.path.join(cli_dir, "conversations")
-
-def safe_inside(base, target):
-    if os.path.islink(target):
-        return False
-    real = os.path.realpath(target)
-    return real == base or real.startswith(base + os.sep)
-
-if not (safe_inside(gemini_root, cli_dir) and os.path.isdir(cli_dir)
-        and safe_inside(gemini_root, db_path) and os.path.isfile(db_path)
-        and safe_inside(gemini_root, conv_dir) and os.path.isdir(conv_dir)):
-    print("[]")
-    raise SystemExit(0)
-
-has_active_wal_or_shm = False
-for side in ("conversation_summaries.db-wal", "conversation_summaries.db-shm"):
-    sp = os.path.join(cli_dir, side)
-    if os.path.lexists(sp):
-        if not (safe_inside(gemini_root, sp) and os.path.isfile(sp)):
-            print("[]")
-            raise SystemExit(0)
-        if side.endswith("-shm") or os.path.getsize(sp) > 0:
-            has_active_wal_or_shm = True
-
-uri = pathlib.Path(db_path).as_uri() + ("?mode=ro" if has_active_wal_or_shm else "?mode=ro&immutable=1")
-con = sqlite3.connect(uri, uri=True, timeout=0.5)
-try:
-    con.execute("PRAGMA query_only = ON")
-    exists = con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_summaries'"
-    ).fetchone()
-    if not exists:
-        print("[]")
-        raise SystemExit(0)
-    cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall() if len(r) > 1}
-    if "conversation_id" not in cols:
-        print("[]")
-        raise SystemExit(0)
-    col = lambda name, fb: name if name in cols else fb
-    t_col = col("title", "''")
-    p_col = col("preview", "''")
-    s_col = col("step_count", "0")
-    m_col = col("last_modified_time", "''")
-    u_col = col("workspace_uris", "''")
-    par_col = col("parent_conversation_id", "''")
-    dep_col = col("nesting_depth", "0")
-    app_col = col("app_data_dir", "''")
-    sql = (
-        f"SELECT conversation_id, {t_col}, {p_col}, {s_col}, {m_col}, {u_col} "
-        f"FROM conversation_summaries "
-        f"WHERE COALESCE({par_col}, '') = '' "
-        f"  AND COALESCE({dep_col}, 0) = 0 "
-        f"  AND COALESCE({app_col}, '') IN ('', 'antigravity-cli') "
-        f"  AND (TRIM(COALESCE({t_col}, '')) != '' OR TRIM(COALESCE({p_col}, '')) != '' OR COALESCE({s_col}, 0) > 0) "
-        f"ORDER BY {m_col} DESC LIMIT 2000"
-    )
-    rows = con.execute(sql).fetchall()
-finally:
-    con.close()
-
-def to_str(v):
-    if v is None or isinstance(v, (bytes, bytearray)):
-        return ""
-    return v if isinstance(v, str) else str(v)
-
-def to_int(v):
-    if isinstance(v, (int, float)):
-        return int(v)
-    if isinstance(v, str):
-        try:
-            return int(v.strip())
-        except ValueError:
-            return 0
-    return 0
-
-out = []
-for cid, title, preview, steps, lmt, uris in rows:
-    cid = to_str(cid)
-    if not ID_RE.match(cid):
-        continue
-    on_disk = False
-    for ext in (".db", ".pb"):
-        fp = os.path.join(conv_dir, cid + ext)
-        if os.path.lexists(fp) and safe_inside(conv_dir, fp) and os.path.isfile(fp):
-            on_disk = True
-            break
-    if not on_disk:
-        continue
-    t = to_str(title).strip() or to_str(preview).strip()
-    if not t and to_int(steps) <= 0:
-        continue
-    out.append({
-        "sessionId": cid,
-        "workspaceUris": to_str(uris)[:4096],
-        "title": t[:512],
-        "lastModifiedTime": to_str(lmt)[:128],
-    })
-print(json.dumps(out, ensure_ascii=False))
-"#;
+    const SCRIPT: &str = include_str!("wsl_discover.py");
     let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command
         .args([
@@ -803,7 +768,17 @@ print(json.dumps(out, ensure_ascii=False))
             stderr_text.trim().chars().take(240).collect::<String>()
         );
     }
-    let raw_rows: Vec<Value> = serde_json::from_slice(&out_buf)?;
+    let parsed: Value = serde_json::from_slice(&out_buf)?;
+    let raw_rows: Vec<Value> = parsed["sessions"].as_array().cloned().unwrap_or_default();
+    let errors: Vec<String> = parsed["errors"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut sessions = Vec::with_capacity(raw_rows.len());
     for row in raw_rows {
         let Some(cid) = row["sessionId"].as_str().filter(|id| valid_native_id(id)) else {
@@ -819,7 +794,10 @@ print(json.dumps(out, ensure_ascii=False))
             "updatedAt": normalize_summary_timestamp(raw_lmt),
         }));
     }
-    Ok(sessions)
+    Ok(DiscoveryOutcome {
+        sessions: merge_discovery_entries(sessions),
+        errors,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3818,7 +3796,12 @@ mod tests {
         {
             let _conn = rusqlite::Connection::open(&db_path).unwrap();
         }
-        assert!(discover_local_sessions(dir.path()).unwrap().is_empty());
+        assert!(
+            discover_local_sessions(dir.path())
+                .unwrap()
+                .sessions
+                .is_empty()
+        );
 
         // 缺可选列（仅 conversation_id/title/parent_conversation_id=NULL）且已关闭 WAL 库：
         // 应正确读取顶层 NULL 行且不会在原目录生成残留 -shm 文件。
@@ -3836,7 +3819,7 @@ mod tests {
             .unwrap();
         }
         assert!(!cli_dir.join("conversation_summaries.db-shm").exists());
-        let rows = discover_local_sessions(dir.path()).unwrap();
+        let rows = discover_local_sessions(dir.path()).unwrap().sessions;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["sessionId"], "s1");
         assert_eq!(rows[0]["title"], "极简表结构会话");
@@ -3844,6 +3827,252 @@ mod tests {
             !cli_dir.join("conversation_summaries.db-shm").exists(),
             "无活跃 WAL/SHM 时以 immutable=1 只读打开不得残留新建 -shm 文件"
         );
+    }
+
+    fn write_summary_db(dir: &Path, rows: &[(&str, &str, i64, &str, &str)]) {
+        // 行：(会话 ID, 标题, 步数, 最后修改时间, app_data_dir)
+        std::fs::create_dir_all(dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                preview TEXT NOT NULL DEFAULT '',
+                step_count INTEGER NOT NULL DEFAULT 0,
+                last_modified_time DATETIME NOT NULL,
+                workspace_uris TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                app_data_dir TEXT NOT NULL DEFAULT ''
+             );",
+        )
+        .unwrap();
+        for (id, title, steps, lmt, app_dir) in rows {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,'',?3,?4,'','',0,?5)",
+                rusqlite::params![id, title, steps, lmt, app_dir],
+            )
+            .unwrap();
+        }
+    }
+
+    fn touch_conversation(root: &Path, product: &str, id: &str) {
+        let dir = root.join(product).join("conversations");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{id}.db")), b"").unwrap();
+    }
+
+    #[test]
+    fn discover_local_sessions_reads_cli_app_and_ide_products_and_dedupes_copies() {
+        // AGY-002：App 独有会话必须被发现；归属以对话文件所在目录为准，摘要库里的残留行不能收录。
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // CLI 库：自有会话 a、App 会话 b 的副本（时间较旧）、没有对话文件的残留行 c、声明未知目录的行 g。
+        write_summary_db(
+            &root.join("antigravity-cli"),
+            &[
+                (
+                    "cli-a",
+                    "CLI 会话",
+                    3,
+                    "2026-12-02 10:00:00+00:00",
+                    "antigravity-cli",
+                ),
+                (
+                    "app-b",
+                    "App 会话旧副本",
+                    2,
+                    "2026-12-02 09:00:00+00:00",
+                    "antigravity",
+                ),
+                (
+                    "stale-c",
+                    "残留行",
+                    4,
+                    "2026-12-02 08:00:00+00:00",
+                    "antigravity-cli",
+                ),
+                (
+                    "weird-g",
+                    "未知目录",
+                    4,
+                    "2026-12-02 08:00:00+00:00",
+                    "somewhere-else",
+                ),
+            ],
+        );
+        // App 库：b（较新）、App 独有 d、没有对话文件的残留行 e。
+        write_summary_db(
+            &root.join("antigravity"),
+            &[
+                (
+                    "app-b",
+                    "App 会话",
+                    5,
+                    "2026-12-02 11:00:00+00:00",
+                    "antigravity",
+                ),
+                ("app-d", "App 独有", 1, "2026-12-02 07:00:00+00:00", ""),
+                (
+                    "stale-e",
+                    "App 残留行",
+                    6,
+                    "2026-12-02 06:00:00+00:00",
+                    "antigravity",
+                ),
+            ],
+        );
+        // IDE 库：对话文件在 IDE 目录、摘要行未声明归属。
+        write_summary_db(
+            &root.join("antigravity-ide"),
+            &[("ide-f", "IDE 会话", 2, "2026-12-02 05:00:00+00:00", "")],
+        );
+        touch_conversation(root, "antigravity-cli", "cli-a");
+        touch_conversation(root, "antigravity", "app-b");
+        touch_conversation(root, "antigravity", "app-d");
+        touch_conversation(root, "antigravity-ide", "ide-f");
+        // 摘要行声明了未知产品目录时，即使别的目录恰好有同名对话文件也不收录。
+        touch_conversation(root, "antigravity", "weird-g");
+
+        let outcome = discover_local_sessions(root).unwrap();
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        let mut ids: Vec<&str> = outcome
+            .sessions
+            .iter()
+            .map(|entry| entry["sessionId"].as_str().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["app-b", "app-d", "cli-a", "ide-f"]);
+        let shared = outcome
+            .sessions
+            .iter()
+            .find(|entry| entry["sessionId"] == "app-b")
+            .unwrap();
+        assert_eq!(
+            shared["title"], "App 会话",
+            "跨库副本应保留更新时间较新的一条"
+        );
+    }
+
+    #[test]
+    fn discover_local_sessions_keeps_healthy_products_when_one_database_fails() {
+        // AGY-002：单个产品目录读取失败（例如 App 正在运行而损坏或锁库）不能让其余目录停止更新，也不能被吞掉。
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_summary_db(
+            &root.join("antigravity-cli"),
+            &[("cli-a", "CLI 会话", 3, "2026-12-02 10:00:00+00:00", "")],
+        );
+        touch_conversation(root, "antigravity-cli", "cli-a");
+        std::fs::create_dir_all(root.join("antigravity")).unwrap();
+        std::fs::write(
+            root.join("antigravity/conversation_summaries.db"),
+            b"not-a-sqlite-file",
+        )
+        .unwrap();
+
+        let outcome = discover_local_sessions(root).unwrap();
+        assert_eq!(outcome.sessions.len(), 1);
+        assert_eq!(outcome.sessions[0]["sessionId"], "cli-a");
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(
+            outcome.errors[0].starts_with("antigravity："),
+            "{:?}",
+            outcome.errors
+        );
+
+        // 唯一的摘要库损坏时没有任何会话可用，errors 非空由调用方按整次失败处理。
+        let only_broken = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(only_broken.path().join("antigravity-cli")).unwrap();
+        std::fs::write(
+            only_broken
+                .path()
+                .join("antigravity-cli/conversation_summaries.db"),
+            b"not-a-sqlite-file",
+        )
+        .unwrap();
+        let outcome = discover_local_sessions(only_broken.path()).unwrap();
+        assert!(outcome.sessions.is_empty());
+        assert_eq!(outcome.errors.len(), 1);
+    }
+
+    /// 与 `scripts/agy-discovery.test.py` 读同一份夹具：本机（Rust）与 WSL（`wsl_discover.py`）两套实现
+    /// 对同一目录必须发现相同的会话集合与相同数量的目录级错误。
+    /// 修改任一实现的归属规则时必须同步另一套并更新夹具；夹具说明见 JSON 的“说明”字段。
+    #[test]
+    fn discover_local_sessions_matches_shared_fixture() {
+        let spec: Value = serde_json::from_str(include_str!(
+            "../../../../scripts/fixtures/agy-discovery/cases.json"
+        ))
+        .unwrap();
+        for case in spec["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            for (product, product_spec) in case["products"].as_object().unwrap() {
+                if product_spec["corrupt"] == true {
+                    std::fs::create_dir_all(root.join(product)).unwrap();
+                    std::fs::write(
+                        root.join(product).join("conversation_summaries.db"),
+                        b"not-a-sqlite-file",
+                    )
+                    .unwrap();
+                    continue;
+                }
+                let rows: Vec<(String, String, i64, String, String)> = product_spec["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| {
+                        (
+                            row[0].as_str().unwrap().to_owned(),
+                            row[1].as_str().unwrap().to_owned(),
+                            row[2].as_i64().unwrap(),
+                            row[3].as_str().unwrap().to_owned(),
+                            row[4].as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect();
+                let borrowed: Vec<(&str, &str, i64, &str, &str)> = rows
+                    .iter()
+                    .map(|(id, title, steps, lmt, app)| {
+                        (
+                            id.as_str(),
+                            title.as_str(),
+                            *steps,
+                            lmt.as_str(),
+                            app.as_str(),
+                        )
+                    })
+                    .collect();
+                write_summary_db(&root.join(product), &borrowed);
+            }
+            for relative in case["files"].as_array().unwrap() {
+                let path = root.join(relative.as_str().unwrap());
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"").unwrap();
+            }
+            let outcome = discover_local_sessions(root).unwrap();
+            let mut ids: Vec<String> = outcome
+                .sessions
+                .iter()
+                .map(|entry| entry["sessionId"].as_str().unwrap().to_owned())
+                .collect();
+            ids.sort();
+            let expected: Vec<String> = case["expect"]["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(ids, expected, "{name}");
+            assert_eq!(
+                outcome.errors.len() as u64,
+                case["expect"]["errors"].as_u64().unwrap(),
+                "{name}: {:?}",
+                outcome.errors
+            );
+        }
     }
 
     #[test]

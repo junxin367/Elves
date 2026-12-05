@@ -71,3 +71,22 @@ jobs:
       - name: Harness 回归与证据校验测试
         if: ${{ !cancelled() }}
         run: node --test scripts/harness-e2e-evidence.test.mjs scripts/harness-e2e-environment.test.mjs scripts/harness-e2e-receipt-driver.test.mjs scripts/harness-ui-state.test.mjs scripts/workspace-tabs.test.mjs scripts/harness-undeclared-names.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/windows-remote-cache.test.mjs scripts/session-model.test.mjs scripts/conversation-pane.test.mjs scripts/conversation-pane-dom.test.mjs scripts/conversation-pane-parity.test.mjs scripts/hidden-process.test.mjs
+
+  # 用户要求本机（Rust）与 WSL（Python）两套永久删除实现对同一目录给出相同的计划：
+  # WSL 删除器依赖 fcntl 与 /proc，只能在 Linux 运行，所以与 Windows 的 Rust 测试分开成独立任务；
+  # 两边读取同一份夹具 scripts/fixtures/session-deletion/ 与 scripts/fixtures/agy-discovery/（会话发现）。增删测试文件时与另一份工作流同步修改。
+  wsl-deleter-tests:
+    name: WSL 删除器测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: WSL 原生会话删除器测试
+        run: python3 -I -B scripts/session-deletion.test.py
+
+      - name: WSL 会话发现脚本测试
+        run: python3 -I -B scripts/agy-discovery.test.py
