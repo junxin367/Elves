@@ -1099,11 +1099,13 @@ fn task_from_payload(
     if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
         return Err(ApiError::new(400, "必须先选择有效的请求模型"));
     }
+    // 与前端 display-labels.js 及规范对齐：允许空值（模型默认）及合法 ASCII 协议标识（含未来目录扩展档位，上限 32 字节），
+    // 拦截控制字符、空白或中文误传，具体支持范围交由目标实例与模型校验。
     if !reasoning_effort.is_empty()
-        && !matches!(
-            reasoning_effort.as_str(),
-            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-        )
+        && (reasoning_effort.len() > 32
+            || !reasoning_effort
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
     {
         return Err(ApiError::new(400, "思考深度无效"));
     }
