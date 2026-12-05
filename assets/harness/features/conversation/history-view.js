@@ -371,8 +371,13 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const sorted = (pane ? pane.getSortedTurns() : withSentMessageDisplays()).map(visibleTaskTurn);
   const origin = useMainOrigin ? currentThreadDisplay()?.forkedFrom : null;
   if (origin?.threadId && origin.threadId !== activeThreadId) {
-    const source = element("button", "fork-source text-button", `继续自聊天：${origin.title || "原会话"}`);
-    source.type = "button"; source.prepend(icon("fork"));
+    // 遵循 DESIGN.md 第 12.1 / 56.1 条：折行首行居中由独立 .fork-source-icon 槽位容器承载，.ui-icon 仅保留 16px 图形规格。
+    const source = element("button", "fork-source text-button");
+    source.type = "button";
+    const mark = element("span", "fork-source-icon");
+    mark.setAttribute("aria-hidden", "true");
+    mark.append(icon("fork"));
+    source.append(mark, element("span", "fork-source-label", `继续自聊天：${origin.title || "原会话"}`));
     const scope = privateInputScope(session), sourceId = activeThreadId;
     source.onclick = () => {
       if (scope === privateInputScope(session) && readMainSessionState().selectedId === sourceId) void selectThread(origin.threadId);

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import rawVm from "node:vm";
 import { loadHarnessAppSource } from "./harness-source.mjs";
 import { createReadCache, createSidebarPreferenceStore } from "../assets/harness/recovery-store.js";
@@ -21051,17 +21051,22 @@ test("会话报错双级语义直染（方案 A）：样式与正文区分，且
   assert.match(cssText, /\.turn-error-icon\{flex:0 0 16px;width:16px;height:1\.65em;height:1lh;display:inline-flex;align-items:center;justify-content:center;/, "终态错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中，不得硬编码 margin-top");
   assert.match(cssText, /\.activity-error-icon\{flex:0 0 14px;width:14px;height:1\.55em;height:1lh;display:inline-flex;align-items:center;justify-content:center;/, "过程错误图标容器须按首行行高 1lh（回退 1.55em）垂直居中，不得硬编码 margin-top");
   assert.match(cssText, /\.turn>\.activity-error-row>\.activity-error-icon,\.turn>\.activity-error-details>\.activity-error-summary>\.activity-error-icon\{flex:0 0 16px;width:16px;height:1\.65em;height:1lh\}/, "主会话流顶层过程错误图标容器须按首行行高 1lh（回退 1.65em）垂直居中");
-  assert.match(cssText, /\.activity-error-summary>\.reconnecting-chevron\{margin-top:calc\(\(1\.55em - 12px\)\/2\);margin-top:calc\(\(1lh - 12px\)\/2\)\}/, "过程错误折叠箭头须按首行行高居中并保持 12px 图形尺寸");
-  assert.match(cssText, /\.turn>\.activity-error-details>\.activity-error-summary>\.reconnecting-chevron\{margin-top:calc\(\(1\.65em - 12px\)\/2\);margin-top:calc\(\(1lh - 12px\)\/2\)\}/, "主会话流顶层可展开过程错误折叠箭头须按 1.65 行高居中");
+  assert.match(cssText, /\.activity-error-chevron\{flex:0 0 12px;width:12px;height:1\.55em;height:1lh;display:inline-flex;align-items:center;justify-content:center\}/, "过程错误折叠箭头槽位容器须按首行行高 1lh（回退 1.55em）垂直居中，不得在图标本体设 margin-top");
+  assert.match(cssText, /\.turn>\.activity-error-details>\.activity-error-summary>\.activity-error-chevron\{height:1\.65em;height:1lh\}/, "主会话流顶层可展开过程错误折叠箭头槽位须按 1.65 行高居中");
+  assert.match(cssText, /\.activity-error-summary:hover>\.activity-error-chevron>\.reconnecting-chevron\{opacity:1\}/, "过程错误折叠箭头悬停须作用于槽位内图标");
+  assert.match(cssText, /\.activity-error-details\[open\]>summary>\.activity-error-chevron>\.reconnecting-chevron\{transform:rotate\(0deg\)\}/, "过程错误折叠箭头展开旋转须作用于槽位内图标");
   assert.match(cssText, /\.turn-error-retry-inline\{[^}]*vertical-align:middle;/, "终态错误内联重试按钮须使用 vertical-align:middle 避免基线撑高首行导致左侧图标错位");
-  assert.doesNotMatch(cssText, /\.(?:turn-error-icon|activity-error-icon)\{[^}]*margin-top:/, "错误左侧图标容器不得使用固定 margin-top 硬编码偏移");
+  assert.doesNotMatch(cssText, /\.(?:turn-error-icon|activity-error-icon|activity-error-chevron|fork-source-icon)\{[^}]*margin-top:/, "错误与继续自聊天图标槽位容器不得使用固定 margin-top 硬编码偏移");
   assert.match(cssText, /\.tool-state\{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:0 0 14px;line-height:1;text-align:center\}/, "过程明细状态符须在 14px 槽位内水平垂直居中");
   assert.match(cssText, /\.command-group-panel>\.tool-item>summary\{[^}]*line-height:1\.45\}/, "展开过程明细行须使用无单位行高 1.45 适配全字号");
   assert.match(cssText, /\.command-group-panel>\.tool-item>summary>\.ui-icon:not\(\.tool-chevron\):not\(\.command-chevron\)\{width:14px;height:14px;flex:0 0 14px\}/, "展开过程明细前置图标须限定排除折叠箭头并固定 14px 正方形槽位");
   assert.match(cssText, /\.command-group-panel>\.tool-item>summary>\.tool-state\.spinner\{margin-inline:1px\}/, "展开过程明细 12px 旋转环须在 14px 左槽中水平居中");
   assert.match(cssText, /\.command-item>summary>\.command-chevron\{width:12px;height:12px;flex:0 0 12px;/, "命令折叠箭头须锁定 12px 正方形尺寸");
   assert.match(cssText, /\.fork-source\{display:flex;align-items:flex-start;gap:6px;[^}]*line-height:1\.5;text-align:left;/, "继续自聊天入口折行时须顶对齐首行");
-  assert.match(cssText, /\.fork-source>\.ui-icon\{width:16px;height:16px;flex:0 0 16px;margin-top:calc\(\(1\.5em - 16px\)\/2\);margin-top:calc\(\(1lh - 16px\)\/2\)\}/, "继续自聊天左侧图标须按首行行高居中");
+  assert.match(cssText, /\.fork-source-icon\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 16px;width:16px;height:1\.5em;height:1lh\}/, "继续自聊天左侧图标槽位须按首行行高 1lh（回退 1.5em）垂直居中");
+  assert.match(cssText, /\.fork-source-icon>\.ui-icon\{width:16px;height:16px\}/, "继续自聊天左侧 .ui-icon 仅保留 16px 图形尺寸");
+  assert.match(cssText, /\.fork-source-label\{min-width:0\}/, "继续自聊天标题容器须设 min-width:0 避免长无空格标题溢出");
+  assert.doesNotMatch(cssText, /(?:\.fork-source>\.ui-icon|\.reconnecting-chevron)\{[^}]*margin-top:/, "继续自聊天与过程错误折叠图标本体均不得使用 margin-top 承担布局职责");
 
   const loadedThemeSource = await loadHarnessAppSource();
   const themeApi = nodeVm.runInNewContext(
@@ -29509,37 +29514,182 @@ test("Harness 日期时间入口迁移与 CSS 几何契约：定时发送与定�
 });
 
 test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形规格设置，不承担布局、边距、底框或热区职责", async () => {
-  const [css, editedFilesJs, taskViewsJs, dialogJs, apiSettingsJs] = await Promise.all([
+  const [css, editedFilesJs, taskViewsJs, dialogJs, apiSettingsJs, historyViewJs, turnErrorJs] = await Promise.all([
     readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/messages/edited-files.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/task-views.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/turn-error.js", import.meta.url), "utf8"),
   ]);
 
-  // 1. 全量校验 .ui-icon 规则不得叠加非零 padding 或 margin 来凑间距/居中
-  const violations = [];
-  css.split(/\r?\n/).forEach((line, idx) => {
-    const rules = line.match(/[^{}]*\.ui-icon[^{]*\{[^}]*\}/gi) || [];
-    for (const rule of rules) {
-      if (/(padding\s*:\s*(?!0(?:[;\s}]|$))|margin\s*:\s*(?!0(?:[;\s}]|$))|margin-(?:top|right|bottom|left))/i.test(rule)) {
-        violations.push(`L${idx + 1}: ${rule}`);
+  // 1. 全量校验 .ui-icon 及所有附加在 icon() 节点上的扩展图标类不得通过非零 padding / margin（含逻辑属性）承担布局职责；
+  //    去注释后按完整规则块扫描，覆盖单行、多行及媒体查询内规则，防止改用别名类或换行写法绕过门禁。
+  const iconClasses = new Set(["ui-icon"]);
+  async function collectIconClasses(dirUrl) {
+    const entries = await readdir(dirUrl, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (entry.name === "vendor") continue;
+        await collectIconClasses(new URL(`${entry.name}/`, dirUrl));
+      } else if (entry.name.endsWith(".js")) {
+        const src = await readFile(new URL(entry.name, dirUrl), "utf8");
+        for (const match of src.matchAll(/(?:const|let)\s+(\w+)\s*=\s*icon\([^)]*\)\s*;(?:[^\n]*\n){0,4}/g)) {
+          const varName = match[1];
+          const block = match[0];
+          const classAssignRe = new RegExp(`\\b${varName}\\.(?:classList\\.add\\(([^)]+)\\)|className\\s*\\+?=\\s*([^;\\n]+))`, "g");
+          for (const cm of block.matchAll(classAssignRe)) {
+            for (const lit of (cm[1] || cm[2] || "").matchAll(/["']([^"']+)["']/g)) {
+              for (const cls of lit[1].split(/\s+/).filter(Boolean)) iconClasses.add(cls);
+            }
+          }
+        }
       }
     }
-  });
-  assert.deepEqual(violations, [], `禁止在 .ui-icon 上使用 padding/margin 承担布局职责: ${violations.join("; ")}`);
+  }
+  await collectIconClasses(new URL("../assets/harness/", import.meta.url));
+  assert.ok(iconClasses.has("reconnecting-chevron"), "门禁应自动覆盖附加在 icon() 上的扩展图标类");
 
-  // 2. 图标底框与居中槽位由独立容器承载
+  const spacingRe = /(?:^|[\s;])(?:padding(?:-(?:top|right|bottom|left|inline(?:-(?:start|end))?|block(?:-(?:start|end))?))?|margin(?:-(?:top|right|bottom|left|inline(?:-(?:start|end))?|block(?:-(?:start|end))?))?)\s*:\s*(?!0(?:[;\s}]|$))/i;
+  const findIconSpacingViolations = (sourceCss) => {
+    const stripped = sourceCss.replace(/\/\*[\s\S]*?\*\//g, match => match.replace(/[^\n]/g, ""));
+    const found = [];
+    for (const match of stripped.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const rawSelector = match[1].trim();
+      const body = match[2].trim();
+      if (!rawSelector || rawSelector.startsWith("@") || !spacingRe.test(body)) continue;
+      const targetsIcon = rawSelector.split(",").some(part => {
+        // 仅检查复合选择器末段（目标元素自身），避免把外层容器选择器误判为图标本体。
+        const subject = part.trim().split(/[\s>+~]+/).pop() || "";
+        const classTokens = [...subject.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(m => m[1]);
+        return classTokens.some(cls => iconClasses.has(cls));
+      });
+      if (targetsIcon) {
+        const lineNo = stripped.slice(0, match.index).split("\n").length;
+        found.push(`L${lineNo}: ${rawSelector}{${body}}`);
+      }
+    }
+    return found;
+  };
+  // 自检门禁有效性：确保 .ui-icon、icon() 扩展类、多行规则与逻辑边距均会被拦截，且外层容器与显式 0 不误报。
+  assert.equal(findIconSpacingViolations(".fork-source>.ui-icon{margin-top:2px}").length, 1);
+  assert.equal(findIconSpacingViolations(".activity-error-summary>.reconnecting-chevron{\n  margin-block-start:2px\n}").length, 1);
+  assert.equal(findIconSpacingViolations(".fork-source-icon{margin-top:2px}\n.ui-icon{padding:0;margin:0}").length, 0);
+
+  const violations = findIconSpacingViolations(css);
+  assert.deepEqual(violations, [], `禁止在 .ui-icon 及 icon() 扩展图标类上使用 padding/margin 承担布局职责: ${violations.join("; ")}`);
+
+  // 2. 图标底框与首行居中槽位由独立容器承载
   assert.match(editedFilesJs, /element\("span",\s*"edited-files-icon"\)/);
   assert.match(taskViewsJs, /element\("span",\s*"task-detail-state-check"\)/);
   assert.match(dialogJs, /element\("span",\s*"confirmation-icon"\)/);
   assert.match(apiSettingsJs, /createStateBlock\(/);
+  assert.match(historyViewJs, /element\("span",\s*"fork-source-icon"\)/);
+  assert.match(turnErrorJs, /element\("span",\s*"activity-error-chevron"\)/);
   assert.match(css, /\.edited-files-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:40px;height:40px;/);
   assert.match(css, /\.edited-files-icon>\.ui-icon\{width:20px;height:20px\}/);
   assert.match(css, /\.task-detail-state-check\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:12px;height:12px;/);
   assert.match(css, /\.confirmation-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:24px;/);
   assert.match(css, /\.ui-state-icon\{display:inline-grid;place-items:center;width:40px;height:40px;/);
   assert.match(css, /\.ui-state-icon>\.ui-icon,\.ui-state-icon>svg\{width:18px;height:18px\}/);
+  assert.match(css, /\.fork-source-icon\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 16px;width:16px;height:1\.5em;height:1lh\}/);
+  assert.match(css, /\.fork-source-icon>\.ui-icon\{width:16px;height:16px\}/);
+  assert.match(css, /\.activity-error-chevron\{flex:0 0 12px;width:12px;height:1\.55em;height:1lh;display:inline-flex;align-items:center;justify-content:center\}/);
+
+  // 2.1 运行时 DOM 校验：可展开过程错误箭头通过独立 .activity-error-chevron 槽位包裹 .reconnecting-chevron
+  withMockDom(() => {
+    const actNode = renderActivityErrorItem({ message: "错误概要", additionalDetails: "展开明细" });
+    const summaryNode = actNode.children.find(n => n?.className === "activity-error-summary");
+    assert.ok(summaryNode, "可展开过程错误应渲染 .activity-error-summary");
+    const chevronSlot = summaryNode.children.find(n => n?.className === "activity-error-chevron");
+    assert.ok(chevronSlot, "过程错误折叠箭头应包裹在独立 .activity-error-chevron 槽位中");
+    assert.equal(chevronSlot.attrs?.["aria-hidden"] ?? chevronSlot.getAttribute?.("aria-hidden"), "true");
+    assert.ok(chevronSlot.children.some(n => n?.classList?.contains?.("reconnecting-chevron")), "槽位内应保留 .reconnecting-chevron 图标");
+  });
+
+  // 2.2 运行时 DOM 校验：继续自聊天按钮以独立 .fork-source-icon 槽位包裹 .ui-icon，标题位于 .fork-source-label 且点击跳转原会话
+  const historySource = await loadHarnessAppSource();
+  const forkSelected = [];
+  const forkElements = [];
+  const makeForkNode = (tag, className = "", textContent = "") => {
+    const attrs = {};
+    const node = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent,
+      children: [],
+      attrs,
+      dataset: {},
+      style: {},
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] ?? null; },
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+      classList: { contains(c) { return String(node.className).split(/\s+/).includes(c); } },
+    };
+    forkElements.push(node);
+    return node;
+  };
+  const forkRoot = Object.assign(makeForkNode("div", "messages"), { scrollHeight: 0, scrollTop: 0, clientHeight: 400 });
+  const forkPane = {
+    mode: "main",
+    root: forkRoot,
+    threadId: "child-1",
+    turns: new Map(),
+    followMessages: true,
+    sessionPlan: null,
+    creating: false,
+    thread: { id: "child-1", forkedFrom: { threadId: "origin-1", title: "很长的源会话标题用于验证折行首行对齐" } },
+    renderedItems: new Map(),
+    renderedTurns: new Map(),
+    renderedActivities: new Map(),
+    historyCursor: null,
+    historyError: "",
+    historyInitialized: true,
+    backend: "codex",
+    getSortedTurns: () => [],
+    isActiveThread: () => false,
+    compactionLocked: () => false,
+  };
+  const forkCtx = nodeVm.createContext({
+    document: { createElement: tag => makeForkNode(tag) },
+    element: makeForkNode,
+    icon: name => Object.assign(makeForkNode("span", "ui-icon"), { iconName: name }),
+    readMainSessionState: () => ({ selectedId: "child-1" }),
+    currentThreadDisplay: () => ({ id: "child-1", forkedFrom: { threadId: "origin-1", title: "很长的源会话标题用于验证折行首行对齐" } }),
+    privateInputScope: () => "scope-1",
+    session: { id: "s1" },
+    selectThread: id => { forkSelected.push(id); },
+    scheduleMermaidBlocks() {},
+    visibleMessageAnchor: () => null,
+    relatedSessionView: null,
+    visibleTaskTurn: t => t,
+    computeRetryChainState: () => ({ suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() }),
+    loadMessageSkillChoices() {},
+    reconcileChildren: (parent, next) => { parent.children = [...next]; },
+    syncActivityTimer() {},
+    threadInlineErrorNotice: () => null,
+    forkPane,
+  });
+  nodeVm.runInContext(
+    `${historySource.section("function renderMessages(", "function restoreTranscript(")}\nrenderMessages(true, forkPane);`,
+    forkCtx
+  );
+  const forkBtn = forkRoot.children.find(n => n?.classList?.contains?.("fork-source"));
+  assert.ok(forkBtn, "有 forkedFrom 时应渲染 .fork-source 按钮");
+  assert.equal(forkBtn.type, "button");
+  const forkIconSlot = forkBtn.children.find(n => n?.className === "fork-source-icon");
+  const forkLabel = forkBtn.children.find(n => n?.className === "fork-source-label");
+  assert.ok(forkIconSlot, ".fork-source 左侧图标应由独立 .fork-source-icon 槽位包裹");
+  assert.equal(forkIconSlot.getAttribute("aria-hidden"), "true");
+  assert.equal(forkIconSlot.children.length, 1);
+  assert.equal(forkIconSlot.children[0].className, "ui-icon");
+  assert.equal(forkIconSlot.children[0].iconName, "fork");
+  assert.ok(forkLabel, ".fork-source 文案应位于 .fork-source-label 容器内");
+  assert.equal(forkLabel.textContent, "继续自聊天：很长的源会话标题用于验证折行首行对齐");
+  forkBtn.onclick();
+  assert.deepEqual(forkSelected, ["origin-1"], "点击继续自聊天按钮应跳转到原会话");
 
   // 3. 四类带后置图标普通单行输入框统一收口到 ui/input.js（.ui-input-action-wrap + 全高 ≥32px .ui-input-action-btn + 16px 图标规格）
   const [shellCode, instanceSettingsCode, remoteAccessCode] = await Promise.all([

@@ -493,9 +493,13 @@ export function renderActivityErrorItem(item, previous = null) {
   const text = element("span", `activity-error-text${parsed.verbatim ? " is-verbatim" : ""}`);
   if (parsed.displayCode) text.append(element("span", "turn-error-code", parsed.displayCode));
   appendLinkedText(text, parsed.message);
+  // 遵循 DESIGN.md 第 12.1 / 56.1 条：折叠箭头首行居中由独立 .activity-error-chevron 槽位承载，.reconnecting-chevron 仅保留 12px 图形与旋转动效。
+  const chevronSlot = element("span", "activity-error-chevron");
+  chevronSlot.setAttribute("aria-hidden", "true");
   const chevron = icon("chevron");
   chevron.classList.add("reconnecting-chevron");
-  summary.append(mark, text, chevron);
+  chevronSlot.append(chevron);
+  summary.append(mark, text, chevronSlot);
 
   const detailBox = element("div", "activity-error-detail");
   for (const entry of extraDetail) {
