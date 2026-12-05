@@ -653,7 +653,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         if (composing) {
           sendController.rememberDraft();
           updateSessionComposer({ followEnd });
-          menuController.closeSkillMenu();
+          // 用户要求（UI-006）：中文输入法组合字母时实时显示 / 查询，确认键仍由 ProseMirror 的 IME 保护交给输入法。
+          menuController.updateSkillMenu();
           return;
         }
         sendController.rememberDraft();
@@ -661,8 +662,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         menuController.updateSkillMenu();
         if (capabilities?.warmOnInput === true) warmSessionOnInput();
       },
-      onSelectionChanged: ({ composing }) => {
-        if (!composing && !disposed) menuController.updateSkillMenu();
+      onSelectionChanged: () => {
+        if (!disposed) menuController.updateSkillMenu();
       },
       onKeydown: (_view, event) => handlePromptKeydown(event),
       onPaste: (_view, event) => handlePromptPaste(event),
@@ -671,10 +672,14 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         // 用户要求参考 Codex App：输入历史已回到取回基线时，再按 Ctrl+Z 自动将当前排队编辑放回原队列位置。
         if (capabilities?.queuedEdit === true) void undoQueuedMessageEdit();
       },
+      onCompositionStart: () => {
+        menuController.cancelComposedSlashSelection();
+        menuController.updateSkillMenu();
+      },
       onCompositionEnd: () => {
         sendController.rememberDraft();
         updateSessionComposer({ followEnd: true });
-        menuController.updateSkillMenu();
+        if (!menuController.finishComposedSlashSelection()) menuController.updateSkillMenu();
       }
     }
   });
@@ -1070,7 +1075,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (event?.isComposing) {
       sendController.rememberDraft();
       updateSessionComposer({ followEnd });
-      menuController.closeSkillMenu();
+      menuController.updateSkillMenu();
       return;
     }
     syncSelectedSkillsFromPrompt(prompt);

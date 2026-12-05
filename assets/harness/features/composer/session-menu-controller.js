@@ -91,6 +91,7 @@ export function createSessionMenuController({
   // 用户要求对齐 Codex App 的 Slash 抑制机制并防 Claude/Antigravity 原位插入 `/command ` 后复弹：
   // 按面板隔离维护复合抑制容器 { scope, escaped, committed: [...] }；同步核对 composer-rules.js 的 evaluateSlashSuppression / recordSlashSuppression。
   let suppressedSlash = null;
+  let pendingComposedSlash = null;
   const unregisterOverlays = [];
 
   const currentThreadId = () => getThreadId();
@@ -115,7 +116,7 @@ export function createSessionMenuController({
 
   function isSlashContextBlocked() {
     const editingMsg = capabilities.allowEdit === true && !!editingMessage;
-    return isDisposed() || !pane.visible || isReadOnly() || isPromptComposing() || editingMsg || isQueuedSkillBlocked();
+    return isDisposed() || !pane.visible || isReadOnly() || editingMsg || isQueuedSkillBlocked();
   }
 
   function readLiveSlashContext() {
@@ -135,7 +136,8 @@ export function createSessionMenuController({
       boundaryOffsets,
       scope: currentSlashSuppressionScope()
     });
-    suppressedSlash = result.nextSuppressed;
+    // 用户要求（UI-006）：输入法中的 /fai 等字母也要实时显示候选；临时组合预览不能改写 Esc/已插入命令的抑制，取消输入后仍按原状态判断。
+    if (!isPromptComposing()) suppressedSlash = result.nextSuppressed;
     return result.blocked ? null : rawQuery;
   }
 
@@ -178,6 +180,7 @@ export function createSessionMenuController({
 
   function resetSlashSuppression() {
     suppressedSlash = null;
+    pendingComposedSlash = null;
   }
 
   function closeSessionModelMenu() {
@@ -202,6 +205,7 @@ export function createSessionMenuController({
   // 面板隐藏、销毁或进入只读终态时，经 closeOwnedOverlays 按 ownerPaneId 精准清理含全局弹层在内的所有归属浮层。
   // 切标签隐藏（owner-hidden）或瞬时断线（owner-readonly）不清空 suppressedSlash，避免切回后斜杠菜单复弹。
   function closeOwnedOverlays(reason = "owner-hidden", { keepContextUsage = false, keepClaudeUsage = false } = {}) {
+    pendingComposedSlash = null;
     const scheduleDialog = getScheduleDialog?.();
     if (scheduleDialog?.open) {
       closeDateTimePicker({ restoreFocus: false, revert: false });
@@ -273,6 +277,7 @@ export function createSessionMenuController({
       containsPath: path => pathContainsNode(path, skillMenu) || pathContainsNode(path, prompt),
       close: (reason, event) => {
         if (skillMenu.hidden) return false;
+        if (reason === "escape" && isPromptComposing()) return false;
         if (reason === "escape") {
           event?.preventDefault?.();
           // Esc 关闭时记录当前起点抑制与尾部锚定长度（不覆写已有 committed 列表），退格删改原文或切换作用域后自动恢复。
@@ -727,9 +732,19 @@ export function createSessionMenuController({
   }
 
   function applySessionSlashEntry(entry) {
+    if (isSlashContextBlocked() || prompt.disabled) return;
     const live = readLiveSlashContext();
     const query = live.rawQuery;
     if (!entry || !entry.enabled || !query) return;
+    if (isPromptComposing()) {
+      // UI-006 的组合字母候选已可见时，点选须先由浏览器结束输入法，再按原会话和原查询核对，不能直接改写组合文本。
+      pendingComposedSlash = {
+        entry, scope: currentSlashSuppressionScope(), text: live.promptText,
+        start: query.start, end: query.end
+      };
+      prompt.blur();
+      return;
+    }
     const liveSel = live.selection || promptSelection(prompt);
     const pmTo = Number.isInteger(liveSel?.pmFrom) ? liveSel.pmFrom : null;
     const pmFrom = Number.isInteger(pmTo) ? pmTo - (query.end - query.start) : null;
@@ -824,6 +839,26 @@ export function createSessionMenuController({
     }
   }
 
+  function finishComposedSlashSelection() {
+    const pending = pendingComposedSlash;
+    pendingComposedSlash = null;
+    if (!pending || isPromptComposing() || isSlashContextBlocked() || prompt.disabled
+        || pending.scope !== currentSlashSuppressionScope() || !canTakeFocus()) return false;
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && focused !== prompt && !skillMenu.contains(focused)) return false;
+    const { query, promptText } = readActiveSlashState();
+    if (!query || promptText !== pending.text || query.start !== pending.start || query.end !== pending.end) return false;
+    // 组合提交可能伴随目录刷新；重新查找当前可用条目，不执行旧菜单捕获的对象。
+    const entry = collectSlashEntriesForQuery(query, promptText).find(candidate =>
+      candidate.type === pending.entry.type && candidate.enabled
+        && (candidate.type !== "skill" || skillIdentity(candidate.skill) === skillIdentity(pending.entry.skill)));
+    if (!entry) return false;
+    prompt.focus({ preventScroll: true });
+    if (document.activeElement !== prompt) return false;
+    applySessionSlashEntry(entry);
+    return true;
+  }
+
   // 用户要求 Slash 复用菜单视觉时仍由编辑器持有焦点，不能通过菜单按钮抢走光标。
   function renderSessionSkillMenu(errorMessage = "", { query: providedQuery, promptText: providedPromptText, ensureActiveVisible = false } = {}) {
     if (isSlashContextBlocked()) { closeSessionSkillMenu(); return; }
@@ -906,7 +941,7 @@ export function createSessionMenuController({
   }
 
   function updateSessionSkillMenu() {
-    // 失焦、组合输入或禁止态须在调用抑制状态机前拦截，避免无效选区误清 suppressedSlash。
+    // 失焦或禁止态先拦截；组合输入允许预览，但 resolveUnsuppressedSlashQuery 不会提交临时抑制状态。
     if (isSlashContextBlocked() || document.activeElement !== prompt) {
       closeSessionSkillMenu();
       return;
@@ -938,7 +973,8 @@ export function createSessionMenuController({
   }
 
   function handleSlashKeydown(event) {
-    if (skillMenu.hidden || !["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)
+    if (isPromptComposing() || event.isComposing || event.keyCode === 229
+        || skillMenu.hidden || !["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)
         || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
       return false;
     }
@@ -967,11 +1003,20 @@ export function createSessionMenuController({
   }
 
   const handleDocumentSelectionChange = () => {
-    if (!isDisposed() && pane.visible && !isPromptComposing() && document.activeElement === prompt) {
+    if (!isDisposed() && pane.visible && document.activeElement === prompt) {
       updateSessionSkillMenu();
     }
   };
   document.addEventListener("selectionchange", handleDocumentSelectionChange, { signal: lifecycleAbort.signal });
+  const handlePromptFocus = () => {
+    // 用户要求（UI-006）：恢复焦点后 /query 无需补空格就能显示；focus 不保证伴随 selectionchange。
+    // 等同步的焦点/选区恢复结束后读取当前查询，复用只读与 Esc/已插入命令抑制；组合期间只预览。
+    queueMicrotask(() => {
+      if (lifecycleAbort.signal.aborted || isDisposed()) return;
+      updateSessionSkillMenu();
+    });
+  };
+  prompt.addEventListener("focus", handlePromptFocus, { signal: lifecycleAbort.signal });
 
   // ---- `+` 添加菜单 ----
   // 用户要求左侧“+”菜单从上到下固定为定时发送、压缩、目标、文件和文件夹、图片，并按当前会话/面板能力同步禁用与同行说明。
@@ -1070,6 +1115,7 @@ export function createSessionMenuController({
 
   function dispose() {
     suppressedSlash = null;
+    pendingComposedSlash = null;
     closeOwnedOverlays("owner-disposed");
     for (const unregister of unregisterOverlays) unregister();
     unregisterOverlays.length = 0;
@@ -1086,6 +1132,8 @@ export function createSessionMenuController({
     renderSkillMenu: renderSessionSkillMenu,
     updateSkillMenu: updateSessionSkillMenu,
     resetSlashSuppression,
+    cancelComposedSlashSelection: () => { pendingComposedSlash = null; },
+    finishComposedSlashSelection,
     handleSlashKeydown,
     onModelsUpdated: () => {
       if (!modelMenu.hidden) renderSessionModelMenu();

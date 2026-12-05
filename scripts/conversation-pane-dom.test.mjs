@@ -1929,7 +1929,8 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
               { name: "alpha-helper", path: "/workspace/demo/.codex/skills/alpha-helper/SKILL.md", scope: "project", description: "Helper to open item quickly" },
               { name: "open-item-details", path: "/workspace/demo/.codex/skills/open-item-details/SKILL.md", scope: "project", description: "Inspect item details" },
               { name: "open-item", path: "/workspace/demo/.codex/skills/open-item/SKILL.md", scope: "project", description: "Open target item" },
-              { name: "create-readme", path: "/workspace/demo/.codex/skills/create-readme/SKILL.md", scope: "project", description: "Create a README.md file" }
+              { name: "create-readme", path: "/workspace/demo/.codex/skills/create-readme/SKILL.md", scope: "project", description: "Create a README.md file" },
+              { name: "fai-ops", path: "/workspace/demo/.codex/skills/fai-ops/SKILL.md", scope: "project", description: "Faisco operations" }
             ]
           }
         };
@@ -1976,6 +1977,31 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
           await cdp.send("Input.insertText", { text: ch });
         }
       };
+      const refocusPromptWithoutEditing = () => cdp.eval(`(async () => {
+        const p = document.getElementById("prompt");
+        const menu = document.getElementById("skill-menu");
+        p.blur();
+        await new Promise(resolve => setTimeout(resolve, 80));
+        const hiddenWhileBlurred = menu.hidden;
+        let selectionChanges = 0;
+        const onSelectionChange = () => { selectionChanges += 1; };
+        document.addEventListener("selectionchange", onSelectionChange);
+        p.focus();
+        await new Promise(resolve => setTimeout(resolve, 120));
+        document.removeEventListener("selectionchange", onSelectionChange);
+        return {
+          value: p.value,
+          start: p.selectionStart,
+          end: p.selectionEnd,
+          focused: document.activeElement === p,
+          composing: p.editHistory.composing,
+          hiddenWhileBlurred,
+          hidden: menu.hidden,
+          expanded: p.getAttribute("aria-expanded"),
+          selectionChanges,
+          items: [...menu.querySelectorAll(".skill-options .skill-option strong")].map(n => n.textContent)
+        };
+      })()`);
 
       try {
         await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
@@ -1996,7 +2022,24 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
         await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-parent-1"`);
         await cdp.eval(`(() => { const p = document.getElementById("prompt"); p.focus(); })()`);
-        await typeKeys("/open ");
+        // UI-006 新反馈：先停在词尾验证，再独立触发不改选区的焦点恢复，不能靠补空格促成刷新。
+        await typeKeys("/open");
+        await waitFor(`document.getElementById("prompt")?.value === "/open"
+          && document.getElementById("skill-menu")?.hidden === false
+          && [...document.querySelectorAll("#skill-menu .skill-option strong")].some(n => n.textContent === "Open Item")`);
+        const refocusedSlash = await refocusPromptWithoutEditing();
+        assert.deepEqual({
+          value: refocusedSlash.value, start: refocusedSlash.start, end: refocusedSlash.end,
+          focused: refocusedSlash.focused, composing: refocusedSlash.composing,
+          hiddenWhileBlurred: refocusedSlash.hiddenWhileBlurred, selectionChanges: refocusedSlash.selectionChanges
+        }, {
+          value: "/open", start: 5, end: 5, focused: true, composing: false,
+          hiddenWhileBlurred: true, selectionChanges: 0
+        }, "焦点恢复用例必须保留原文及词尾光标，且不能借 selectionchange 触发刷新");
+        assert.equal(refocusedSlash.hidden, false, "恢复输入框焦点后 /open 菜单应自行展开，不依赖追加空格");
+        assert.equal(refocusedSlash.expanded, "true");
+        assert.ok(refocusedSlash.items.includes("Open Item"));
+        await typeKeys(" ");
         const afterSpacePause = await waitFor(`(() => {
           const p = document.getElementById("prompt");
           const menu = document.getElementById("skill-menu");
@@ -2753,6 +2796,10 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
         await pressKey("Escape", "Escape", 27);
         await waitFor(`document.getElementById("skill-menu")?.hidden === true`);
+        const escapedRefocus = await refocusPromptWithoutEditing();
+        assert.equal(escapedRefocus.value, "/open");
+        assert.equal(escapedRefocus.hidden, true, "Esc 主动收起后恢复焦点不得解除同一起点的抑制");
+        assert.equal(escapedRefocus.expanded, "false");
         await insertChars(" item");
         await new Promise(resolve => setTimeout(resolve, 120));
         assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Esc 后继续输入 ` item` 应保持收起");
@@ -2832,6 +2879,10 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         })()`);
         await pressKey("Enter", "Enter", 13);
         await waitFor(`document.getElementById("prompt")?.value === "/open-item " && document.getElementById("skill-menu")?.hidden === true`);
+        const committedRefocus = await refocusPromptWithoutEditing();
+        assert.equal(committedRefocus.value, "/open-item ");
+        assert.equal(committedRefocus.hidden, true, "Claude 已插入命令恢复焦点后不得复弹");
+        assert.equal(committedRefocus.expanded, "false");
         // 触发真实选区事件与输入参数，菜单必须持续保持收起
         await new Promise(resolve => setTimeout(resolve, 120));
         assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Claude 插入 `/open-item ` 后 selectionchange 不得令菜单复弹");
@@ -3040,8 +3091,103 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         })()`);
         assert.equal(afterGoalUndo, "/goal", "P2-4：Slash 激活 /goal 后按一次 Ctrl+Z 须单步恢复原 /goal 文本");
 
+        // UI-006 手机补充：中文输入法的字母仍在组合中时，也须实时显示 /fai 候选。
+        const sendsBeforeIme = mock.apiLog.filter(item => item.path === "/api/action/send").length;
+        for (const width of [1280, 390]) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: width < 600 });
+          await setPromptAndInput("/");
+          for (const text of ["f", "fa", "fai"]) {
+            await cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+          }
+          await waitFor(`document.getElementById("prompt")?.value === "/fai" && document.getElementById("prompt")?.editHistory.composing === true`);
+          await new Promise(resolve => setTimeout(resolve, 80));
+          const composingMenu = await cdp.eval(`(() => {
+            const p = document.getElementById("prompt"), m = document.getElementById("skill-menu");
+            return { value: p.value, composing: p.editHistory.composing, hidden: m.hidden,
+              items: [...m.querySelectorAll(".skill-option strong")].map(n => n.textContent) };
+          })()`);
+          assert.equal(composingMenu.hidden, false, `${width}px：组合中的 /fai 必须显示菜单，实际 ${JSON.stringify(composingMenu)}`);
+          assert.ok(composingMenu.items.includes("Fai Ops"));
+          const keysDuringComposition = await cdp.eval(`(() => {
+            const p = document.getElementById("prompt");
+            return ["Enter", "Tab", "ArrowDown", "Escape"].map(key => {
+              const event = new KeyboardEvent("keydown", { key, isComposing: true, bubbles: true, cancelable: true });
+              p.dispatchEvent(event);
+              return { key, prevented: event.defaultPrevented, chips: p.querySelectorAll(".inline-skill").length, value: p.value };
+            });
+          })()`);
+          for (const result of keysDuringComposition) {
+            assert.equal(result.prevented, false, `${width}px：${result.key} 应交给输入法`);
+            assert.equal(result.chips, 0, "组合确认键不得提前插入 Skill");
+            assert.equal(result.value, "/fai");
+          }
+          await cdp.send("Input.insertText", { text: "fai" });
+          await waitFor(`!document.getElementById("prompt")?.editHistory.composing
+            && document.getElementById("prompt")?.value === "/fai"
+            && document.getElementById("skill-menu")?.hidden === false`);
+          await cdp.clickSelector("#skill-menu .skill-options .skill-option");
+          await waitFor(`document.querySelector('#prompt .inline-skill[data-skill-name="fai-ops"]')
+            && document.getElementById("skill-menu")?.hidden === true`);
+          // 尚未提交时直接点候选：浏览器先完成输入法提交，再插入标签，不与组合文本相互覆盖。
+          await setPromptAndInput("/");
+          await cdp.send("Input.imeSetComposition", { text: "fai", selectionStart: 3, selectionEnd: 3 });
+          await waitFor(`document.getElementById("prompt")?.editHistory.composing
+            && document.getElementById("skill-menu")?.hidden === false
+            && document.querySelector("#skill-menu .skill-option strong")?.textContent === "Fai Ops"`);
+          if (width < 600) {
+            await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 1 });
+            const point = await cdp.eval(`(() => {
+              const r = document.querySelector("#skill-menu .skill-options .skill-option").getBoundingClientRect();
+              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            })()`);
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ ...point, id: 1 }] });
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          } else {
+            await cdp.clickSelector("#skill-menu .skill-options .skill-option");
+          }
+          await waitFor(`!document.getElementById("prompt")?.editHistory.composing
+            && document.querySelector('#prompt .inline-skill[data-skill-name="fai-ops"]')
+            && document.getElementById("skill-menu")?.hidden === true`);
+          await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+          await typeKeys("ok");
+          assert.equal(await cdp.eval(`document.getElementById("prompt").value`), " ok", "组合期间点选后继续输入不能覆盖标签或遗留组合字母");
+
+          await setPromptAndInput("/");
+          await cdp.send("Input.imeSetComposition", { text: "fai", selectionStart: 3, selectionEnd: 3 });
+          await waitFor(`document.getElementById("prompt")?.value === "/fai" && document.getElementById("skill-menu")?.hidden === false`);
+          await cdp.send("Input.imeSetComposition", { text: "", selectionStart: 0, selectionEnd: 0 });
+          await waitFor(`document.getElementById("prompt")?.value === "/" && !document.getElementById("prompt")?.editHistory.composing`);
+          assert.equal(await cdp.eval(`document.querySelectorAll("#prompt .inline-skill").length`), 0, "取消输入法组合只撤回临时字母，不能插入 Skill");
+
+          // 临时组合替换不能清掉用户的 Esc 抑制；最终确认回原查询时仍应保持收起。
+          await setPromptAndInput("/fai");
+          await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+          await pressKey("Escape", "Escape", 27);
+          await cdp.send("Input.imeSetComposition", {
+            text: "open", selectionStart: 4, selectionEnd: 4, replacementStart: 1, replacementEnd: 4
+          });
+          await waitFor(`document.getElementById("prompt")?.value === "/open" && document.getElementById("prompt")?.editHistory.composing`);
+          await cdp.send("Input.insertText", { text: "fai" });
+          await waitFor(`document.getElementById("prompt")?.value === "/fai" && !document.getElementById("prompt")?.editHistory.composing
+            && document.getElementById("skill-menu")?.hidden === true`);
+          assert.equal(await cdp.eval(`document.getElementById("skill-menu").hidden`), true, "组合中的临时查询不能清掉原查询的 Esc 抑制");
+        }
+        await setPromptAndInput("/");
+        await cdp.send("Input.imeSetComposition", { text: "fai", selectionStart: 3, selectionEnd: 3 });
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false
+          && document.querySelector("#skill-menu .skill-option strong")?.textContent === "Fai Ops"`);
+        await cdp.eval(`(() => {
+          document.querySelector("#skill-menu .skill-options .skill-option").click();
+          document.getElementById("prompt").value = "切换后的草稿";
+        })()`);
+        await new Promise(resolve => setTimeout(resolve, 150));
+        assert.equal(await cdp.eval(`document.getElementById("prompt").value`), "切换后的草稿");
+        assert.equal(await cdp.eval(`document.querySelectorAll("#prompt .inline-skill").length`), 0, "输入法结束回调不能把旧候选插入已改变的草稿");
+        assert.equal(mock.apiLog.filter(item => item.path === "/api/action/send").length, sendsBeforeIme, "IME 确认和候选点选均不得发送消息");
+
         assert.equal(cdp.exceptions.length, 0, `UI-006 真实浏览器验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
       } finally {
+        await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: false });
         mock.state.onWorkspaceFile = null;
         mock.state.onReadSkills = null;
         mock.state.claudeSessionsEnabled = false;
