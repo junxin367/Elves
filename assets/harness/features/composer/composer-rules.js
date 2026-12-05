@@ -63,7 +63,10 @@ export function isSideThreadExpired(thread) {
 
 export function supportedModelEffortsFor(model) {
   const raw = Array.isArray(model?.supportedReasoningEfforts) ? model.supportedReasoningEfforts : [];
-  return raw.filter(item => item && item.reasoningEffort && item.reasoningEffort !== "minimal");
+  return raw.filter(item => {
+    const value = typeof item?.reasoningEffort === "string" ? item.reasoningEffort.trim().toLowerCase() : "";
+    return Boolean(value) && value !== "minimal";
+  });
 }
 
 // 用户要求服务模式与注入的 GPT 名称判定一致，不再依赖 API 模型目录声明 Fast；

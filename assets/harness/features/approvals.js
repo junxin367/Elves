@@ -1,6 +1,7 @@
 // 阻塞请求面板：渲染命令/MCP 审批与三实例统一问答卡片；请求的提交、合并与回执恢复在 approval-requests.js，共享状态在 approval-state.js。
 
 import { createButton } from "../ui/button.js";
+import { formatReasoningEffortLabel } from "../display-labels.js";
 import { confirmAction } from "../ui/dialog.js";
 import { $, element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
@@ -272,7 +273,13 @@ function renderApprovalCards(root, activeThread, target = null) {
         : planDialog ? "Claude 已写好计划，等待你确认"
         : rewindDialog ? "原版终端打开了回退菜单（/rewind）" : `切换${kind}需要确认`;
       card.append(element("strong", "approval-title", title));
-      if (nativeDialog.target) card.append(element("p", "approval-reason", `目标${kind}：${nativeDialog.target}`));
+      if (nativeDialog.target) {
+        // 用户要求（UI-004）：思考深度确认卡同步复用共享中文与 Max/Ultra 显示映射，不暴露裸英文 low/xhigh。
+        const targetText = nativeDialog.kind === "effort"
+          ? formatReasoningEffortLabel(nativeDialog.target)
+          : nativeDialog.target;
+        card.append(element("p", "approval-reason", `目标${kind}：${targetText}`));
+      }
       if (rewindDialog) {
         for (const line of claudeRewindDialogText(nativeDialog)) card.append(element("p", "approval-reason", line));
       } else if (planDialog && nativeDialog.description) {
@@ -314,9 +321,9 @@ function renderApprovalCards(root, activeThread, target = null) {
       // 仅使用原生确认框提供的两项决策；未知弹窗和已提交确认不提供猜测按键或重复提交。
       if (nativeDialog.remoteSupported && nativeDialog.state === "waiting"
           && ["model", "effort"].includes(nativeDialog.kind)) {
-        const keep = nativeDialog.kind === "model" ? "保留原模型" : "保留原等级";
+        const keep = nativeDialog.kind === "model" ? "保留原模型" : "保留原思考深度";
         actions.append(
-          createButton({ label: "确认切换", accessibleLabel: "确认原生模型或等级切换，并继续已经收到的消息", variant: "primary", onClick: () => reply("approve", { decision: "accept" }) }),
+          createButton({ label: "确认切换", accessibleLabel: "确认原生模型或思考深度切换，并继续已经收到的消息", variant: "primary", onClick: () => reply("approve", { decision: "accept" }) }),
           createButton({ label: keep, accessibleLabel: keep, variant: "secondary", onClick: () => reply("approve", { decision: "decline" }) })
         );
       } else if (nativeDialog.remoteSupported && nativeDialog.state === "waiting" && nativeDialog.kind === "plan") {

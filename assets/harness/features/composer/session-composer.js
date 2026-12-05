@@ -8,6 +8,7 @@ import {
 } from "../../attachments.js";
 import { normalizeBackgroundTasks } from "../../background-tasks.js";
 import { prepareRemoteTunnelAccess } from "../../channels.js";
+import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { permissionOptions } from "../../permissions.js";
 import { isAndroidContainer } from "../../platform.js";
 import { createWorkspaceBranch } from "../../session-files.js";
@@ -59,7 +60,7 @@ import {
 import { changeComposerPermissions, loadInstancePermissionCatalog } from "./permissions.js";
 import { configurePromptEditor } from "./prompt-edit-history.js";
 import {
-  composerPrompt, effortLabels, focusPromptEnd, forgetPromptCanonicalText, promptDomText, promptPlainText,
+  composerPrompt, focusPromptEnd, forgetPromptCanonicalText, promptDomText, promptPlainText,
   promptSelection, resizeEditorInput, restorePromptCanonicalContent, setPromptSelection,
   syncPromptTrailingBreak, syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
@@ -983,7 +984,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       ? (nativeChange.state === "confirmation" ? "待确认"
         : nativeChange.state === "confirming" ? "确认中" : "待生效")
       : "";
-    const effortText = effort ? effortLabels[effort] || effort : "";
+    const effortText = formatReasoningEffortLabel(effort);
     const modelViewSig = JSON.stringify([modelName, effortText, nativeChangeState]);
     // 展示内容未变时不重建 modelBtn 子节点，避免流式 updateComposer 期间无谓重建 DOM 及干扰悬停提示。
     if (modelBtn.dataset?.modelViewSig !== modelViewSig) {

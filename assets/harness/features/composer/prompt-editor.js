@@ -14,8 +14,8 @@ import { setSelectedGoal } from "../goal/state.js";
 import { scheduledTimeLabel, setSelectedScheduledAt } from "./scheduled-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 
-// 用户要求统一称“思考深度”；设置、输入区、提示词优化与模型切换提示共用此选项名称映射。
-export const effortLabels = { none: "无", minimal: "最低", low: "轻度", medium: "中", high: "高", xhigh: "极高", max: "Max", ultra: "Ultra" };
+// 用户要求（UI-004）：统一称“思考深度”；文案真源已下沉至无 DOM 依赖的根目录模块 display-labels.js，此处保留兼容重导出。
+export { effortLabels } from "../../display-labels.js";
 export const skillIdentity = skill => `${skill.name}\0${skill.path}`;
 export const sameSkills = (left, right) => JSON.stringify(left.map(skillIdentity)) === JSON.stringify(right.map(skillIdentity));
 export const skillNodeKey = skill => encodeURIComponent(skillIdentity(skill));

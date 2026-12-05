@@ -16,7 +16,7 @@ Elves 与 Harness 共用工作区网页，位于 `assets/harness/`。会话工�
 | 功能 | `features/` | 会话、侧栏、输入区、正文、队列、目标、外观、设置等业务功能 | `features/`、`core/`、`ui/`、根目录独立模块 |
 | 基础 | `core/` | 跨功能共享连接/授权状态 `state.js`、存储实例 `stores.js`、工具 `util.js`、上层动作入口 `actions.js`、请求优先级调度与去重 `request-scheduler.js`、同文档多实例面板注册表与主会话单源只读视图 `pane-registry.js`、全局浮层与 Esc 仲裁 `overlay-coordinator.js` | `core/`、`ui/`、根目录独立模块 |
 | 通用组件 | `ui/` | 不含会话业务的界面组件 | `ui/`、根目录独立模块 |
-| 独立模块 | 根目录其余文件 | `channels.js`（双通道选路、Read-Over-WS 与 6 字节二进制 gzip 解码）、`events-client.js` / `events-worker.js`（`SharedWorker elves-events-v4` 事件与只读 RPC 多路复用）、`format.js`、`platform.js`、`pwa.js`、`markdown.js`、`session-menu.js`、`session-files.js`、`session-tools.js` 等既有模块 | 只能依赖根目录独立模块和 `ui/` |
+| 独立模块 | 根目录其余文件 | `channels.js`（双通道选路、Read-Over-WS 与 6 字节二进制 gzip 解码）、`events-client.js` / `events-worker.js`（`SharedWorker elves-events-v4` 事件与只读 RPC 多路复用）、`display-labels.js`（跨页共享业务展示字典与纯格式化，首期承载思考深度统一映射）、`format.js`、`platform.js`、`pwa.js`、`markdown.js`、`session-menu.js`、`session-files.js`、`session-tools.js` 等既有模块 | 只能依赖根目录独立模块和 `ui/` |
 
 ```mermaid
 flowchart TB
@@ -120,6 +120,14 @@ flowchart TB
 | `ui/position.js` | `menuHorizontalLeft` | Select、普通按钮菜单和模型菜单的共享水平对齐；会话主菜单与 Open in 采用[定位例外](../core/product-behavior.md#已有特殊定位规则) |
 
 新增通用组件放在 `ui/`，只依赖 DOM 与其他 `ui/` 模块；需要业务行为时由调用方传入回调或通过注册函数接入。新增工作区普通操作按钮统一复用 `ui/button.js` 的 `createButton` / `applyButton`，不在业务模块内零散拼装按钮外观；显示及豁免见[公共 Button](../core/product-behavior.md#公共-button)。新增工作区日期/时间表单统一复用 `ui/datetime.js` 的 `createDateTimePicker`，不在业务模块内直接使用原生 `datetime-local` 或 `<select>`；显示及交互见[公共 DateTime](../core/product-behavior.md#公共-datetime)。新增工作区普通单行输入、带后置图标动作输入、页面级搜索框与带单位后缀数字输入统一复用 `ui/input.js` 的 `createTextInput` / `applyTextInput`、`createActionInput` / `applyActionInput`、`createSearchInput` / `applySearchInput` 与 `createUnitInput` / `applyUnitInput`，不在业务模块内零散手写输入外框、清除按钮或外置单位文案；显示及宽度档位见[公共单行与带单位输入框](../core/product-behavior.md#公共单行与带单位输入框)。新增工作区下拉表单复用 `selectControl`，通过 `setSelectValue` 和 `setSelectOptions` 同步程序状态，不另建原生下拉或独立弹层。显示及交互见[公共 Select](../core/product-behavior.md#公共-select)。
+
+### 跨页面业务展示字典
+
+通用 UI 组件只承载外观与交互，不内置业务枚举。跨 2 个及以上页面/入口共用的业务展示文案与格式化规则，统一收口在根目录零 DOM/零业务副作用模块中维护（单页私有文案仍就近保留，避免过度集中）：
+
+- `display-labels.js`：统一维护思考深度字段名（`REASONING_EFFORT_FIELD_LABEL`）、标准顺序（`REASONING_EFFORT_ORDER`）、映射字典（`effortLabels`）、单值格式化（`formatReasoningEffortLabel`）与解耦过滤策略的选项构造器（`buildReasoningEffortOptions`）；显示规则与例外以[设置文案与状态口径](../core/product-behavior.md#设置文案与状态口径)为准。
+- 既有专用根目录字典沿用原位置：数值与时间格式在 `format.js`、会话九态在 `session-status.js`、权限模式在 `permissions.js`。
+- **新增功能一致维护要求**：新增页面或控件展示已有业务枚举前，先核对主规范[设置文案与状态口径](../core/product-behavior.md#设置文案与状态口径)及上述真源模块，直接复用导出函数，禁止在业务页面内重建重复映射表；需要差异化过滤可选范围时，通过显式参数传入而不修改共享字典。`node scripts/check-harness-assets.mjs` 静态门禁自动拦截重复思考深度字典、英文思考深度选项表及旧称回流。
 
 ### 菜单内容组件
 

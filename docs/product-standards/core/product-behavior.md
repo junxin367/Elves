@@ -465,7 +465,7 @@ Claude 的“会话实例 → 高级选项”提供同步 Claude.ai Skills、同
 
 | 设置对象 | 统一名称或状态 | 适用边界 |
 | --- | --- | --- |
-| 模型推理强度 | 思考深度 | 设置页、输入区、提示词优化及模型切换提示共用此名称；深度选项共用 `effortLabels`，`Max`、`Ultra` 保留原名。 |
+| 模型推理强度 | 思考深度 | 设置页、会话输入区、新建与编辑定时任务、任务卡片摘要、提示词优化、模型切换行及子智能体元信息（含悬停与无障碍文案）共用此名称，不混用“推理等级”“思路深度”；等级显示统一由 `display-labels.js` 提供（下表），独立代理管理器请求日志属技术观测例外，保留原始协议值。 |
 | 未设置原生配置覆盖 | 使用原生默认 | 实例能力、默认模型、权限及扩展开关的原生默认状态；空值不显示为关闭。 |
 | 未设置模型思考深度覆盖 | 使用模型默认 | 仅指当前模型提供的默认思考深度，与原生配置默认状态区分。 |
 | 实例列表入口 | 显示此实例 | 只控制列表入口，不表示启动或停止实例、会话或任务。 |
@@ -479,6 +479,23 @@ Claude 的“会话实例 → 高级选项”提供同步 Claude.ai Skills、同
 | 执行批准通知 | 需要批准 | 网页设置与 Android 通知名称一致；设备授权、系统通知权限分别说明。 |
 
 非外观设置的共享范围统一表述为“同一 Harness的各客户端共用”。通知页分别展示“接收通知”的共享开关、当前设备的“系统通知权限”和“通知连接”状态；系统权限未开启时保留共享开关的真实状态，不能用“通知已关闭”概括其他客户端的接收情况。
+
+**思考深度显示映射与维护口径**：底层提交与持久化继续使用原始英文协议值，工作区全部业务入口（会话输入区模型菜单与按钮、新建/编辑定时任务表单、定时任务卡片摘要、提示词优化设置、正文模型切换事件行、子智能体顶部元信息）统一复用 `assets/harness/display-labels.js` 输出显示文案；统一展示文案不改变各入口原有的可选能力范围（如会话输入区过滤 `minimal`、提示词优化与定时任务按模型目录声明保留、`ultra` 继续受实例 Ultra 开关约束）。
+
+| 协议值 | 显示文案 | 规则说明 |
+| --- | --- | --- |
+| `none` | 无 | 仅在模型目录显式声明时展示 |
+| `minimal` | 最低 | 会话输入区按既有规则过滤，提示词优化与定时任务按目录保留 |
+| `low` | 轻度 | 已知普通档位统一中文 |
+| `medium` | 中 | 已知普通档位统一中文 |
+| `high` | 高 | 已知普通档位统一中文 |
+| `xhigh` | 极高 | 已知普通档位统一中文 |
+| `max` | Max | 保留英文原名 |
+| `ultra` | Ultra | 保留英文原名，受实例 Ultra 开关约束 |
+| 未知非空等级 | 去空白原样展示 | 按协议原值透传，不静默丢弃、不猜测翻译 |
+| 空值 / 无可选档位 | 按场景显示“默认”或省略 | 定时任务无模型目录选项时显示“默认”，有目录时新建自动选定模型默认/`中`/首项；编辑历史任务原为空值时保留头部“默认”回显，原档位当前不可用时禁用回显并提示，绝不静默覆盖；按钮、卡片摘要及悬停文案中空值省略 |
+
+独立代理管理器（`elves-manager.exe`）的本地代理请求日志页以技术报文观测为目的，直接展示原始 `reasoningEffort` 协议值（空值显示“无推理”），作为明确技术日志例外，不纳入上述业务中文化范围。
 
 ### 会话命名
 
@@ -498,7 +515,7 @@ Codex 主会话没有正式名称时，首条消息预览转为单行纯文本�
 
 首次生成和后续检查分别保存进行中、成功、明确失败、结果待核对状态，不以“尝试过”永久阻止后续命名。明确失败保留原标题和计数，按 30 秒、2 分钟、10 分钟最多补试三次；后台自动命名失败与待核对均静默记入诊断日志而不弹出提醒，用户可按需在会话重命名弹窗中手动重命名或重新生成标题。派发后超时、断流或重启导致的未知推理不自动重发；已保存待写回标题时先只读核对是否写回成功，未确认时由用户核对后重新生成。重启恢复已登记的待处理任务，配置变化重新核对未成功任务，不批量扫描旧会话。任何恢复均不重发原会话消息。
 
-标题生成与提示词优化共用统一的 `isolated_inference` 隔离推理引擎，完全在 CLI 启动与协议层实现目录/配置/工具/MCP/Skills/Hooks 隔离，不依赖本地协议代理（`45221`）做魔术前缀识别或请求清洗，不桥接 Codex App：Codex 优先在 `<state_dir>/isolated-runtime/codex/<uuid>/` 创建隔离 `CODEX_HOME`（仅复制 `auth.json` 与白名单极简 `config.toml`，并关闭自定义 provider 的 WebSocket）和独立空 `cwd`，经临时 stdio `codex app-server`（无 `--analytics-default-enabled`）以 `config/read(includeLayers: true)` 禁用全层 MCP 并关闭 `tools.update_plan`、`tools.experimental_request_user_input`、`skills.include_instructions` 与环境/协作指令（Keyring-only 账号自动回退主 `CODEX_HOME` + 空 `cwd` + 全层 MCP 禁用，不提取系统凭据）；会话命名优先选择 `medium`（中等）推理等级，模型目录不支持时按“模型默认档位 → `low`/`high`/邻近受支持档位 → 省略 `effort`”自动回退，若运行时仍收到明确的 `effort` 不支持拒绝则自动去掉 `effort` 重试一次。Claude 经目标本机或所属 WSL 发行版及用户的原生 CLI 在独立空工作目录（WSL 登录 shell 内 `mktemp -d` + `EXIT` 自动清理）下以 `--print --output-format json --no-session-persistence --safe-mode --disable-slash-commands --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --settings '{"disableAllHooks":true}' --permission-mode dontAsk --permission-prompts none --system-prompt` 执行，会话命名默认附带 `--effort medium`（旧版 CLI、企业托管 MCP 策略或目标模型/上游不支持 `--effort` / `output_config` 时自动按维度做有限单次降级重试）。原生返回工具、计划或交互操作时丢弃命名结果（旧版 Codex CLI `< 0.160` 触发计划事件时附带升级提示）。初始输入最多 2000 字符；命名更新从最近 8 轮按从最新到最旧倒序保底分配总计最多 12000 字符预算（最新 2 轮单条用户文字上限 2000 字符，更早轮次 1200 字符；每轮剥离过程播报，仅保留末条终态助手答复前 300 字符用于消解指代），不发送附件内容，并按上次成功检查后的新增消息数拆分为 `earlierContext` 与 `newTurnsSinceLastCheck` 传给模型；默认提示词明确禁止将“提交/推送/审查/继续/确认”等收尾流程指令独立作为标题。命名记录、消息去重和手动保护由服务持久保存，客户端收到成功事件后刷新侧栏及当前标题。
+标题生成与提示词优化共用统一的 `isolated_inference` 隔离推理引擎，完全在 CLI 启动与协议层实现目录/配置/工具/MCP/Skills/Hooks 隔离，不依赖本地协议代理（`45221`）做魔术前缀识别或请求清洗，不桥接 Codex App：Codex 优先在 `<state_dir>/isolated-runtime/codex/<uuid>/` 创建隔离 `CODEX_HOME`（仅复制 `auth.json` 与白名单极简 `config.toml`，并关闭自定义 provider 的 WebSocket）和独立空 `cwd`，经临时 stdio `codex app-server`（无 `--analytics-default-enabled`）以 `config/read(includeLayers: true)` 禁用全层 MCP 并关闭 `tools.update_plan`、`tools.experimental_request_user_input`、`skills.include_instructions` 与环境/协作指令（Keyring-only 账号自动回退主 `CODEX_HOME` + 空 `cwd` + 全层 MCP 禁用，不提取系统凭据）；会话命名优先选择 `medium`（中等）思考深度，模型目录不支持时按“模型默认档位 → `low`/`high`/邻近受支持档位 → 省略 `effort`”自动回退，若运行时仍收到明确的 `effort` 不支持拒绝则自动去掉 `effort` 重试一次。Claude 经目标本机或所属 WSL 发行版及用户的原生 CLI 在独立空工作目录（WSL 登录 shell 内 `mktemp -d` + `EXIT` 自动清理）下以 `--print --output-format json --no-session-persistence --safe-mode --disable-slash-commands --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --settings '{"disableAllHooks":true}' --permission-mode dontAsk --permission-prompts none --system-prompt` 执行，会话命名默认附带 `--effort medium`（旧版 CLI、企业托管 MCP 策略或目标模型/上游不支持 `--effort` / `output_config` 时自动按维度做有限单次降级重试）。原生返回工具、计划或交互操作时丢弃命名结果（旧版 Codex CLI `< 0.160` 触发计划事件时附带升级提示）。初始输入最多 2000 字符；命名更新从最近 8 轮按从最新到最旧倒序保底分配总计最多 12000 字符预算（最新 2 轮单条用户文字上限 2000 字符，更早轮次 1200 字符；每轮剥离过程播报，仅保留末条终态助手答复前 300 字符用于消解指代），不发送附件内容，并按上次成功检查后的新增消息数拆分为 `earlierContext` 与 `newTurnsSinceLastCheck` 传给模型；默认提示词明确禁止将“提交/推送/审查/继续/确认”等收尾流程指令独立作为标题。命名记录、消息去重和手动保护由服务持久保存，客户端收到成功事件后刷新侧栏及当前标题。
 
 ### 最近会话的优先事项与置顶分组
 

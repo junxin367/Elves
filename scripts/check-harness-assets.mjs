@@ -172,7 +172,8 @@ if (linkCheck.status !== 0) {
 // 静态架构契约门禁：
 // 1. 全仓 icon("...") 字面量必须已在 ui/icons.js 注册，杜绝空白图标回归；
 // 2. 全仓 /api/action/<name> 与 mutate("<name>") 字面量必须在 Rust 后端 lib.rs 白名单内；
-// 3. 禁止已废弃幽灵选择器 .workspace-reader-dock 回归。
+// 3. 禁止已废弃幽灵选择器 .workspace-reader-dock 回归；
+// 4. 禁止在 display-labels.js 之外重复定义思考深度字典或英文思考深度选项表，禁止回流旧称“推理等级”“推理强度”“思路深度”“思考等级”（UI-004）。
 {
   const iconsSource = sources.get("ui/icons.js") || "";
   const iconsPathsBlock = iconsSource.match(/const paths = \{([\s\S]*?)\n\s*\};/)?.[1] || iconsSource;
@@ -211,6 +212,24 @@ if (linkCheck.status !== 0) {
     }
     if (stripped.includes(".workspace-reader-dock")) {
       errors.push(`assets/harness/${file}: 禁止使用不存在的幽灵选择器 .workspace-reader-dock，请统一使用 .workspace-reader`);
+    }
+    if (file !== "display-labels.js") {
+      if (/\b(?:const|let|var)\s+effortLabels\s*=/.test(stripped)) {
+        errors.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义 effortLabels，请直接从 display-labels.js 导入`);
+      }
+      // 同一对象字面量内检测 value/label 双向键序的英文思考深度选项，消除跨对象误报并防止键序反写或模板字符串绕过。
+      const englishEffortOptionPattern = /\{[^{}]{0,120}(?:\bvalue\s*:\s*["'`](?:minimal|low|medium|high|xhigh)["'`][^{}]{0,80}\blabel\s*:\s*["'`](?:Minimal|Low|Medium|High|Xhigh)["'`]|\blabel\s*:\s*["'`](?:Minimal|Low|Medium|High|Xhigh)["'`][^{}]{0,80}\bvalue\s*:\s*["'`](?:minimal|low|medium|high|xhigh)["'`])[^{}]{0,40}\}/;
+      if (englishEffortOptionPattern.test(stripped)) {
+        errors.push(`assets/harness/${file}: 禁止在页面内手写英文思考深度选项表，请统一复用 display-labels.js 的 buildReasoningEffortOptions / formatReasoningEffortLabel`);
+      }
+      // 同一对象字面量内同时出现 xhigh 与 low/medium/high 映射键时视为重复定义思考深度字典（无论变量名）。
+      const duplicateEffortMapPattern = /\{[^{}]{0,300}\bxhigh\s*:\s*["'`][^{}]{0,300}\b(?:low|medium|high)\s*:\s*["'`]|\{[^{}]{0,300}\b(?:low|medium|high)\s*:\s*["'`][^{}]{0,300}\bxhigh\s*:\s*["'`]/;
+      if (duplicateEffortMapPattern.test(stripped)) {
+        errors.push(`assets/harness/${file}: 禁止在 display-labels.js 之外重复定义思考深度映射字典，请统一从 display-labels.js 导入`);
+      }
+    }
+    if (/推理等级|推理强度|思路深度|思考等级/.test(stripped)) {
+      errors.push(`assets/harness/${file}: 界面文案禁止使用旧称“推理等级/推理强度/思路深度/思考等级”，请统一使用“思考深度”`);
     }
   }
 }

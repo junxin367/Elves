@@ -21,6 +21,7 @@ import { createSwitch, setSwitchState } from "../ui/switch.js";
 import { selectThread } from "../core/actions.js";
 import { sidebar } from "../core/state.js";
 import { formatDateTime as formatUnifiedDateTime, formatDateTimeLocalInput } from "../format.js";
+import { buildReasoningEffortOptions, canonicalizeReasoningEffortValue, formatReasoningEffortLabel } from "../display-labels.js";
 import { api } from "./api.js";
 import { showConversationPage } from "./main-navigation.js";
 import {
@@ -30,17 +31,6 @@ import { loadSessionInstances } from "./session/instance-catalog.js";
 
 const SCHEDULED_MAX_NAME_BYTES = 160;
 const SCHEDULED_MAX_PROMPT_BYTES = 128 * 1024;
-
-const SCHEDULED_EFFORT_OPTIONS = [
-  { value: "none", label: "无" },
-  { value: "minimal", label: "Minimal" },
-  { value: "low", label: "Low" },
-  { value: "medium", label: "Medium" },
-  { value: "high", label: "High" },
-  { value: "xhigh", label: "Xhigh" },
-  { value: "max", label: "Max" },
-  { value: "ultra", label: "Ultra" }
-];
 
 const SCHEDULED_STATUS_TABS = [
   { value: "all", label: "全部" },
@@ -359,9 +349,9 @@ function scheduledTaskStatusBucket(task) {
   return "paused";
 }
 
+// 用户要求（UI-004）：新建/编辑任务及任务卡片摘要统一复用 display-labels.js 的中文与 Max/Ultra 映射，不再维护本地英文表。
 function scheduledEffortLabel(value) {
-  if (!value) return "";
-  return SCHEDULED_EFFORT_OPTIONS.find(option => option.value === value)?.label || value;
+  return formatReasoningEffortLabel(value);
 }
 
 function scheduledRunSourceLabel(source) {
@@ -464,6 +454,8 @@ export function mountScheduledTasksPage(root) {
   let instancesReady = false;
   let loadingModels = false;
   let modelRows = [];
+  let modelUltraEnabled = true;
+  let unavailableEffortNoticeActive = false;
   let savedListScrollTop = 0;
   let initialFormFields = null;
   const touchedTargetFields = new Set();
@@ -689,10 +681,19 @@ export function mountScheduledTasksPage(root) {
   modelSelect.selectAllowEmpty = true;
   modelSelect.disabled = true;
 
-  const effortSelect = selectControl("scheduled-effort", "选择思考深度", SCHEDULED_EFFORT_OPTIONS, "",
+  const effortSelect = selectControl("scheduled-effort", "选择思考深度", [{ value: "", label: "默认" }], "",
     "scheduled-select select-trigger--md", selected => [element("span", "select-label", selected?.label || "默认"), icon("chevron")]);
-  effortSelect.selectAllowEmpty = true;
   effortSelect.disabled = true;
+
+  function resetEffortSelect(disabled = true, { clearNotice = true } = {}) {
+    setSelectOptions(effortSelect, [{ value: "", label: "默认" }], "");
+    effortSelect.disabled = disabled;
+    if (clearNotice && unavailableEffortNoticeActive) {
+      unavailableEffortNoticeActive = false;
+      targetNotice.textContent = "";
+      targetNotice.hidden = true;
+    }
+  }
 
   const targetNotice = element("small", "scheduled-field-error");
   targetNotice.hidden = true;
@@ -1188,31 +1189,34 @@ export function mountScheduledTasksPage(root) {
     instanceSelect.disabled = editorOptions.length === 0;
     setSelectOptions(instanceSelect, editorOptions, targetId || editorOptions[0]?.value || "");
     if (targetUnavailable) {
+      unavailableEffortNoticeActive = false;
       targetNotice.textContent = "该任务绑定的会话实例当前未启用或不可用，请重新启用该实例或切换为其他可用实例。";
       targetNotice.hidden = false;
       setSelectOptions(modelSelect, [], "");
       modelSelect.disabled = true;
-      effortSelect.disabled = true;
+      resetEffortSelect(true, { clearNotice: false });
     } else {
+      unavailableEffortNoticeActive = false;
       targetNotice.textContent = "";
       targetNotice.hidden = true;
     }
     if (!instancesReady && !targetUnavailable) {
       setSelectOptions(modelSelect, [], "");
       modelSelect.disabled = true;
-      effortSelect.disabled = true;
+      resetEffortSelect(true, { clearNotice: false });
     }
   }
 
-  async function loadModelsForInstance(instanceId, selectedModel = "") {
+  async function loadModelsForInstance(instanceId, selectedModel = "", { selectedEffort = null, preserveSavedEffort = false } = {}) {
     const epoch = ++modelEpoch;
     modelRows = [];
+    modelUltraEnabled = true;
     const instanceAvailable = availableSessionInstances()
       .some(instance => instance.id === instanceId && instance.ready && sessionInstanceEnabled(instance.id));
     loadingModels = Boolean(instanceId && instancesReady && instanceAvailable);
     setSelectOptions(modelSelect, [], "");
     modelSelect.disabled = true;
-    effortSelect.disabled = true;
+    resetEffortSelect(true, { clearNotice: !targetNotice.hidden && unavailableEffortNoticeActive });
     updateFieldCounters();
     if (!instanceId || !instancesReady || !instanceAvailable) return false;
     // 同行「请求模型」触发器内已展示微旋转环，不在底栏重复写“正在读取模型…”。
@@ -1224,6 +1228,7 @@ export function mountScheduledTasksPage(root) {
       });
       if (disposed || epoch !== modelEpoch || instanceSelect.value !== instanceId) return false;
       loadingModels = false;
+      modelUltraEnabled = result?.ultraReasoningEnabled !== false;
       modelRows = Array.isArray(result?.data)
         ? result.data.filter(row => row.hiddenByInstance !== true) : [];
       const options = modelRows
@@ -1235,28 +1240,71 @@ export function mountScheduledTasksPage(root) {
         .filter(row => row.value && row.label);
       setSelectOptions(modelSelect, options, selectedModel || options[0]?.value || "");
       modelSelect.disabled = options.length === 0;
-      syncEfforts(modelSelect.value);
+      syncEfforts(modelSelect.value, { preferredEffort: selectedEffort, preserveSavedEffort });
       setEditorStatus(options.length ? "" : "该实例未返回可用模型", !options.length);
       return true;
     } catch (error) {
       if (disposed || epoch !== modelEpoch || instanceSelect.value !== instanceId) return false;
       loadingModels = false;
       setSelectOptions(modelSelect, [], "");
+      resetEffortSelect(true);
       setEditorStatus(error.message, true);
       return false;
     }
   }
 
-  function syncEfforts(modelId) {
+  function syncEfforts(modelId, { preferredEffort = null, preserveSavedEffort = false } = {}) {
     const row = modelRows.find(item => (item.id || item.model || item.requestModel) === modelId);
-    const supported = Array.isArray(row?.supportedReasoningEfforts)
-      ? row.supportedReasoningEfforts.map(item => item.reasoningEffort || item.value).filter(Boolean)
-      : [];
-    const options = supported.length
-      ? SCHEDULED_EFFORT_OPTIONS.filter(option => supported.includes(option.value))
-      : [{ value: "", label: "默认" }];
-    setSelectOptions(effortSelect, options, effortSelect.value);
+    // 用户要求（UI-004）：定时任务思考深度统一使用共享展示字典，保留目录声明的可用档位（含未来未知扩展值），
+    // 并遵循实例 Ultra 开关防御；底层 value 保持原始英文协议值不变。
+    // 新建任务在模型有目录时自动选定有效档位（消除“默认/尚未选择”幽灵态）；
+    // 编辑历史任务时保真原保存的空值（显式“默认”）或当前不可用档位（显式禁用回显并提示），杜绝静默降级覆盖。
+    const baseOptions = buildReasoningEffortOptions(row?.supportedReasoningEfforts, {
+      allowUltra: modelUltraEnabled,
+      emptyOption: { value: "", label: "默认" }
+    });
+    const options = baseOptions.map(option => ({ ...option }));
+    const hasCatalogEfforts = options.some(option => option.value !== "");
+    const rawPreferred = preferredEffort === null ? effortSelect.value : preferredEffort;
+    const normalizedPreferred = canonicalizeReasoningEffortValue(rawPreferred);
+    let nextValue = "";
+    let effortUnavailableLabel = "";
+
+    if (preserveSavedEffort && rawPreferred === "" && hasCatalogEfforts) {
+      options.unshift({ value: "", label: "默认" });
+      nextValue = "";
+    } else if (normalizedPreferred && options.some(option => option.value === normalizedPreferred && !option.disabled)) {
+      nextValue = normalizedPreferred;
+    } else if (preserveSavedEffort && normalizedPreferred) {
+      effortUnavailableLabel = formatReasoningEffortLabel(normalizedPreferred);
+      options.unshift({
+        value: normalizedPreferred,
+        label: `${effortUnavailableLabel}（当前不可用）`,
+        disabled: true
+      });
+      nextValue = normalizedPreferred;
+    } else {
+      const modelDefault = canonicalizeReasoningEffortValue(row?.defaultReasoningEffort || "");
+      if (modelDefault && options.some(option => option.value === modelDefault && !option.disabled)) {
+        nextValue = modelDefault;
+      } else if (options.some(option => option.value === "medium" && !option.disabled)) {
+        nextValue = "medium";
+      } else {
+        nextValue = options.find(option => !option.disabled)?.value ?? options[0]?.value ?? "";
+      }
+    }
+
+    setSelectOptions(effortSelect, options, nextValue);
     effortSelect.disabled = modelSelect.disabled || options.length === 0;
+    if (effortUnavailableLabel) {
+      unavailableEffortNoticeActive = true;
+      targetNotice.textContent = `该任务原保存的思考深度「${effortUnavailableLabel}」当前不可用，请切换为其他可用档位后再保存。`;
+      targetNotice.hidden = false;
+    } else if (unavailableEffortNoticeActive) {
+      unavailableEffortNoticeActive = false;
+      targetNotice.textContent = "";
+      targetNotice.hidden = true;
+    }
   }
 
   function renderHistoryCard(task) {
@@ -1311,15 +1359,21 @@ export function mountScheduledTasksPage(root) {
   promptInput.addEventListener?.("input", updateFieldCounters);
   instanceSelect.onchange = () => {
     touchedTargetFields.add("instanceId");
+    unavailableEffortNoticeActive = false;
     targetNotice.hidden = true;
     void loadModelsForInstance(instanceSelect.value);
   };
   modelSelect.onchange = () => {
     touchedTargetFields.add("model");
-    syncEfforts(modelSelect.value);
+    syncEfforts(modelSelect.value, { preferredEffort: effortSelect.value, preserveSavedEffort: false });
   };
   effortSelect.onchange = () => {
     touchedTargetFields.add("effort");
+    if (unavailableEffortNoticeActive) {
+      unavailableEffortNoticeActive = false;
+      targetNotice.textContent = "";
+      targetNotice.hidden = true;
+    }
   };
   runAtInput.addEventListener?.("change", () => {
     setTimeFieldError("");
@@ -1420,6 +1474,7 @@ export function mountScheduledTasksPage(root) {
       setDateTimePresets(runAtInput, scheduledTaskPresets());
     }
     renderProjectOptions(task?.projectId || "");
+    resetEffortSelect(true);
     populateScheduleFields(task, { focusTimeReason });
     renderHistoryCard(task);
 
@@ -1456,16 +1511,18 @@ export function mountScheduledTasksPage(root) {
     if (!touchedTargetFields.has("instanceId") && initialFormFields) {
       initialFormFields.instanceId = instanceId;
     }
-    const loaded = await loadModelsForInstance(instanceId, task?.model || "");
+    const shouldPreserveSavedEffort = Boolean(task) && !touchedTargetFields.has("effort");
+    const desiredEffort = touchedTargetFields.has("effort")
+      ? effortSelect.value
+      : (task ? String(task.reasoningEffort ?? "") : null);
+    const loaded = await loadModelsForInstance(instanceId, task?.model || "", {
+      selectedEffort: desiredEffort,
+      preserveSavedEffort: shouldPreserveSavedEffort
+    });
     if (disposed || !editorOpen || epoch !== editorEpoch) return;
-    if (loaded) {
-      if (!touchedTargetFields.has("effort") && task?.reasoningEffort) {
-        setSelectValue(effortSelect, task.reasoningEffort);
-      }
-      if (initialFormFields) {
-        if (!touchedTargetFields.has("model")) initialFormFields.model = modelSelect.value;
-        if (!touchedTargetFields.has("effort")) initialFormFields.effort = effortSelect.value;
-      }
+    if (loaded && initialFormFields) {
+      if (!touchedTargetFields.has("model")) initialFormFields.model = modelSelect.value;
+      if (!touchedTargetFields.has("effort")) initialFormFields.effort = effortSelect.value;
     }
     updateFieldCounters();
     if (focusTimeReason) {
@@ -1517,6 +1574,7 @@ export function mountScheduledTasksPage(root) {
     editingOriginalIntervalInput = "";
     editingOriginalOnceStartMs = 0;
     editingOriginalOnceInput = "";
+    resetEffortSelect(true);
     setEditorStatus("");
     root.scrollTop = savedListScrollTop;
     return true;
@@ -1559,9 +1617,18 @@ export function mountScheduledTasksPage(root) {
     }
 
     if (!instanceId || !model) {
+      unavailableEffortNoticeActive = false;
       targetNotice.textContent = "请先选择有效的会话实例和请求模型。";
       targetNotice.hidden = false;
       markInvalid(!instanceId ? instanceSelect : modelSelect);
+    } else {
+      const selectedEffortOption = (effortSelect.selectOptions || []).find(option => option.value === effortSelect.value);
+      if (selectedEffortOption?.disabled) {
+        unavailableEffortNoticeActive = true;
+        targetNotice.textContent = "所选思考深度当前不可用，请切换为其他可用档位后再保存。";
+        targetNotice.hidden = false;
+        markInvalid(effortSelect);
+      }
     }
 
     const schedule = buildSchedulePayload();

@@ -35859,7 +35859,8 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
     n.setAttribute("aria-label", label); n.title = label; n.onclick = action;
     return n;
   };
-  const [buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, remoteAccessSrc, sessionFilesSrc, sessionToolsSrc, styleCss] = await Promise.all([
+  const [displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, remoteAccessSrc, sessionFilesSrc, sessionToolsSrc, styleCss] = await Promise.all([
+    readFile(new URL("../assets/harness/display-labels.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/input.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
@@ -35919,7 +35920,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
       return Promise.resolve({});
     },
   });
-  rawVm.runInContext([buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc].map(stripModule).join("\n"), schCtx);
+  rawVm.runInContext([displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc].map(stripModule).join("\n"), schCtx);
   const schRoot = el("div");
   schDoc.body.append(schRoot);
   const disposeSch = schCtx.mountScheduledTasksPage(schRoot);
@@ -36374,7 +36375,8 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
     n.setAttribute("aria-label", label); n.title = label; n.onclick = action;
     return n;
   };
-  const [buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, styleCss] = await Promise.all([
+  const [displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc, styleCss] = await Promise.all([
+    readFile(new URL("../assets/harness/display-labels.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/input.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
@@ -36513,7 +36515,7 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
       return { ok: true };
     },
   });
-  rawVm.runInContext([buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc].map(stripModule).join("\n"), ctx);
+  rawVm.runInContext([displayLabelsSrc, buttonSrc, inputSrc, stateBlockSrc, badgeSrc, switchSrc, segmentedSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, scheduledSrc].map(stripModule).join("\n"), ctx);
 
   const root = el("div");
   doc.body.append(root);
@@ -43851,4 +43853,553 @@ test("UI-006: Slash 抑制状态（Esc 退格恢复与 Claude/Antigravity 插入
     h.prompt.value = input; h.prompt.selectionStart = h.prompt.selectionEnd = input.length;
     assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.type), ["promptOptimize"], `内置命令应命中 ${input}`);
   }
+});
+
+test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含定时任务新建/编辑/卡片、会话输入区、子智能体与模型切换行）", async () => {
+  const labelsMod = await import("../assets/harness/display-labels.js");
+  const {
+    REASONING_EFFORT_FIELD_LABEL,
+    REASONING_EFFORT_ORDER,
+    effortLabels,
+    formatReasoningEffortLabel,
+    buildReasoningEffortOptions
+  } = labelsMod;
+
+  assert.equal(REASONING_EFFORT_FIELD_LABEL, "思考深度");
+  assert.deepEqual(REASONING_EFFORT_ORDER, ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+  assert.deepEqual(effortLabels, {
+    none: "无",
+    minimal: "最低",
+    low: "轻度",
+    medium: "中",
+    high: "高",
+    xhigh: "极高",
+    max: "Max",
+    ultra: "Ultra"
+  });
+
+  // 单值格式化：大小写容错、空值、未知扩展值原样透传
+  assert.equal(formatReasoningEffortLabel("minimal"), "最低");
+  assert.equal(formatReasoningEffortLabel("LOW"), "轻度");
+  assert.equal(formatReasoningEffortLabel(" xhigh "), "极高");
+  assert.equal(formatReasoningEffortLabel("max"), "Max");
+  assert.equal(formatReasoningEffortLabel("ultra"), "Ultra");
+  assert.equal(formatReasoningEffortLabel("turbo"), "turbo");
+  assert.equal(formatReasoningEffortLabel(""), "");
+  assert.equal(formatReasoningEffortLabel("", { emptyLabel: "默认" }), "默认");
+
+  // 同一组完整能力目录（故意打乱顺序并带一个未知扩展档位 turbo）
+  const catalogEfforts = [
+    { reasoningEffort: "max", label: "Max" },
+    { reasoningEffort: "high", label: "High" },
+    { reasoningEffort: "minimal", label: "Minimal" },
+    { reasoningEffort: "xhigh", label: "Xhigh" },
+    { reasoningEffort: "low", label: "Low" },
+    { reasoningEffort: "none", label: "None" },
+    { reasoningEffort: "medium", label: "Medium" },
+    { reasoningEffort: "ultra", label: "Ultra" },
+    { reasoningEffort: "turbo", label: "Turbo" }
+  ];
+
+  // 定时任务口径：保留目录全部受支持项（含 minimal 与未知 turbo），按标准顺序输出中文 + Max/Ultra，且遵守 ultra 开关
+  const taskOptionsAll = buildReasoningEffortOptions(catalogEfforts, { allowUltra: true, emptyOption: { value: "", label: "默认" } });
+  assert.deepEqual(taskOptionsAll, [
+    { value: "none", label: "无" },
+    { value: "minimal", label: "最低" },
+    { value: "low", label: "轻度" },
+    { value: "medium", label: "中" },
+    { value: "high", label: "高" },
+    { value: "xhigh", label: "极高" },
+    { value: "max", label: "Max" },
+    { value: "ultra", label: "Ultra" },
+    { value: "turbo", label: "turbo" }
+  ]);
+  const taskOptionsNoUltra = buildReasoningEffortOptions(catalogEfforts, { allowUltra: false, emptyOption: { value: "", label: "默认" } });
+  assert.equal(taskOptionsNoUltra.some(o => o.value === "ultra"), false, "实例未开放 Ultra 时定时任务不得暴露 ultra");
+  assert.deepEqual(
+    buildReasoningEffortOptions([], { emptyOption: { value: "", label: "默认" } }),
+    [{ value: "", label: "默认" }]
+  );
+
+  // 会话输入区口径：沿用既有过滤 minimal 规则，其余与真源完全同文
+  const composerOptions = buildReasoningEffortOptions(catalogEfforts, { exclude: ["minimal"] });
+  assert.equal(composerOptions.some(o => o.value === "minimal"), false, "会话输入区仍过滤 minimal");
+  for (const opt of composerOptions) {
+    const matched = taskOptionsAll.find(item => item.value === opt.value);
+    assert.equal(opt.label, matched?.label, `协议值 ${opt.value} 在会话输入区与定时任务必须显示相同文案`);
+  }
+
+  // 真实定时任务页 mountScheduledTasksPage 验证：新建下拉、卡片摘要、Ultra 开关防御及提交载荷仍传原始英文协议值
+  const stripModule = src => src
+    .replace(/^import\s[^;]*?from\s*["'][^"']+["'];?[ \t]*$/gms, "")
+    .replace(/^export\s*\{[^}]*\}(?:\s*from\s*["'][^"']+["'])?;?[ \t]*$/gms, "")
+    .replace(/^export (?=(?:async )?function[\s*]|const |let |var |class )/gm, "");
+  class MiniNode {
+    constructor(tag, className = "", text = "") {
+      this.tagName = String(tag).toUpperCase();
+      this.className = className;
+      this.children = [];
+      this.parentNode = null;
+      this.attrs = {};
+      this.dataset = {};
+      this.style = {};
+      this.hidden = false;
+      this.disabled = false;
+      this.value = "";
+      this.checked = false;
+      this.listeners = new Map();
+      this._text = text ? String(text) : "";
+    }
+    get textContent() { return this.children.length ? this.children.map(c => c.textContent || "").join("") : this._text; }
+    set textContent(v) { this.children = []; this._text = v == null ? "" : String(v); }
+    get classList() {
+      const n = this;
+      return {
+        add(...ls) { const s = new Set(n.className.split(/\s+/).filter(Boolean)); ls.forEach(x => x && s.add(x)); n.className = [...s].join(" "); },
+        remove(...ls) { const s = new Set(n.className.split(/\s+/).filter(Boolean)); ls.forEach(x => s.delete(x)); n.className = [...s].join(" "); },
+        toggle(x, f) { const s = new Set(n.className.split(/\s+/).filter(Boolean)); const on = f === undefined ? !s.has(x) : Boolean(f); if (on) s.add(x); else s.delete(x); n.className = [...s].join(" "); return on; },
+        contains(x) { return n.className.split(/\s+/).includes(x); }
+      };
+    }
+    append(...items) {
+      for (const item of items) {
+        if (item == null || item === false) continue;
+        const node = typeof item === "string" || typeof item === "number" ? { nodeType: 3, textContent: String(item) } : item;
+        if (node.parentNode) { const idx = node.parentNode.children.indexOf(node); if (idx >= 0) node.parentNode.children.splice(idx, 1); }
+        node.parentNode = this;
+        this.children.push(node);
+      }
+    }
+    replaceChildren(...items) { this.children = []; this._text = ""; this.append(...items); }
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
+    getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn); }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(ev) {
+      if (ev?.type === "change" && typeof this.onchange === "function") this.onchange(ev);
+      for (const fn of this.listeners.get(ev?.type) || []) fn(ev);
+      return true;
+    }
+    click() { if (!this.disabled && typeof this.onclick === "function") this.onclick({ currentTarget: this, target: this, preventDefault() {}, stopPropagation() {} }); }
+    focus() {}
+    querySelectorAll(sel) {
+      const out = [];
+      const match = node => {
+        if (!node || node.nodeType === 3) return false;
+        if (sel.startsWith("#")) return node.id === sel.slice(1);
+        if (sel.startsWith(".")) return node.classList.contains(sel.slice(1));
+        return node.tagName === sel.toUpperCase();
+      };
+      const walk = node => { for (const c of node.children || []) { if (match(c)) out.push(c); walk(c); } };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+  const el = (tag, cls = "", text = "") => new MiniNode(tag, cls, text);
+  const btn = (text, label, action, cls = "") => { const n = el("button", cls, text); n.setAttribute("aria-label", label); n.onclick = action; return n; };
+
+  const files = await Promise.all([
+    "../assets/harness/display-labels.js",
+    "../assets/harness/ui/button.js",
+    "../assets/harness/ui/input.js",
+    "../assets/harness/ui/state-block.js",
+    "../assets/harness/ui/badge.js",
+    "../assets/harness/ui/switch.js",
+    "../assets/harness/ui/segmented.js",
+    "../assets/harness/ui/menu-parts.js",
+    "../assets/harness/ui/position.js",
+    "../assets/harness/ui/popup.js",
+    "../assets/harness/ui/select.js",
+    "../assets/harness/features/scheduled-tasks.js"
+  ].map(p => readFile(new URL(p, import.meta.url), "utf8")));
+
+  const now = Date.now();
+  let ultraFlag = false;
+  const doc = { body: el("body"), createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+  const ctx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Intl, Promise, Error, TextEncoder,
+    setTimeout, clearTimeout,
+    document: doc,
+    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    element: el, button: btn, icon: n => el("span", "ui-icon", n),
+    confirmAction: async () => true, notice() {},
+    sidebar: { projects: [] }, selectThread() {}, showConversationPage() {},
+    createDateTimePicker: ({ id }) => { const n = el("input", "ui-datetime"); if (id) n.id = id; return n; },
+    setDateTimeValue(n, v) { n.value = v; n.valueMs = Date.parse(v) || 0; },
+    setDateTimeInvalid() {}, setDateTimePresets() {}, closeDateTimePicker() {},
+    formatUnifiedDateTime: () => "2026-12-05 10:00",
+    formatDateTimeLocalInput: () => "2026-12-05T10:00",
+    sessionInstanceEnabled: () => true,
+    availableSessionInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true }],
+    loadSessionInstances: async () => {},
+    api: async path => {
+      if (path === "/api/read/scheduledTasks") {
+        return {
+          ok: true,
+          tasks: [
+            { id: "t-1", name: "巡检任务", prompt: "巡检", backend: "codex", instanceId: "codex:local", model: "kimi-k3.1-pro", reasoningEffort: "xhigh", schedule: { kind: "cron", cron: "0 9 * * *", timezone: "Asia/Shanghai" }, enabled: true, status: "active", nextRunAtMs: now + 3600_000, recentRuns: [] },
+            { id: "t-2", name: "轻检任务", prompt: "轻检", backend: "codex", instanceId: "codex:local", model: "kimi-k3.1-pro", reasoningEffort: "minimal", schedule: { kind: "cron", cron: "0 10 * * *", timezone: "Asia/Shanghai" }, enabled: true, status: "active", nextRunAtMs: now + 7200_000, recentRuns: [] },
+            { id: "t-3", name: "Max任务", prompt: "Max", backend: "codex", instanceId: "codex:local", model: "kimi-k3.1-pro", reasoningEffort: "max", schedule: { kind: "cron", cron: "0 11 * * *", timezone: "Asia/Shanghai" }, enabled: true, status: "active", nextRunAtMs: now + 10800_000, recentRuns: [] }
+          ]
+        };
+      }
+      if (path === "/api/read/models") {
+        return {
+          ok: true,
+          ultraReasoningEnabled: ultraFlag,
+          data: [{ id: "kimi-k3.1-pro", displayName: "Kimi K3.1 Pro", supportedReasoningEfforts: catalogEfforts }]
+        };
+      }
+      if (path === "/api/read/scheduledTaskPreview") {
+        return { ok: true, valid: true, timezone: "Asia/Shanghai", nextRunsMs: [now + 3600_000] };
+      }
+      return { ok: true };
+    }
+  });
+  rawVm.runInContext(files.map(stripModule).join("\n"), ctx);
+  const root = el("div");
+  doc.body.append(root);
+  const dispose = ctx.mountScheduledTasksPage(root);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  // 任务卡片摘要必须显示中文（极高 / 最低）与 Max，而非 Xhigh / Minimal
+  const rowsText = root.querySelectorAll(".scheduled-row").map(r => r.textContent);
+  assert.ok(rowsText[0].includes("极高") && !rowsText[0].includes("Xhigh"), `任务卡片应显示“极高”而非 Xhigh，实得：${rowsText[0]}`);
+  assert.ok(rowsText[1].includes("最低") && !rowsText[1].includes("Minimal"), `任务卡片应显示“最低”而非 Minimal，实得：${rowsText[1]}`);
+  assert.ok(rowsText[2].includes("Max"), `任务卡片应保留英文 Max，实得：${rowsText[2]}`);
+
+  // 点开新建表单：Ultra 开关关闭时不得暴露 ultra；其余档位均为中文 + Max + 未知原样
+  root.querySelector(".scheduled-primary-button").click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const effortSel = root.querySelector("#scheduled-effort");
+  assert.deepEqual(
+    Array.from(effortSel.selectOptions, o => ({ value: o.value, label: o.label })),
+    [
+      { value: "none", label: "无" },
+      { value: "minimal", label: "最低" },
+      { value: "low", label: "轻度" },
+      { value: "medium", label: "中" },
+      { value: "high", label: "高" },
+      { value: "xhigh", label: "极高" },
+      { value: "max", label: "Max" },
+      { value: "turbo", label: "turbo" }
+    ],
+    "新建任务思考深度必须统一显示中文与 Max，且在 ultraReasoningEnabled=false 时隐藏 ultra"
+  );
+
+  // 开启 Ultra 开关并重新加载：Ultra 出现且保留英文
+  ultraFlag = true;
+  root.querySelector(".scheduled-breadcrumb-back").click();
+  await new Promise(resolve => setImmediate(resolve));
+  root.querySelector(".scheduled-primary-button").click();
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  const ultraOpt = Array.from(effortSel.selectOptions).find(o => o.value === "ultra");
+  assert.deepEqual(
+    ultraOpt ? { value: ultraOpt.value, label: ultraOpt.label } : null,
+    { value: "ultra", label: "Ultra" },
+    "实例开启 Ultra 后新建任务应显示英文 Ultra"
+  );
+  dispose();
+
+  // 子智能体顶栏元信息文案统一称“思考深度”
+  const badgeNode = el("span");
+  const tdCtx = rawVm.createContext({
+    JSON, String, $: sel => sel === "#related-session-model" ? badgeNode : null,
+    element: el, selectedId: "sub-1", relatedSessionView: { kind: "subagent", threadId: "sub-1" },
+    normalizeRelatedView: v => v, transcriptModelName: m => m,
+    currentThreadDisplay: () => ({ viewKind: "subagent", model: "kimi-k3.1-pro", reasoningEffort: "xhigh" })
+  });
+  vm.runInContext(sourceSection("function syncRelatedModelDisplay(", "function rememberThreadDisplay("), tdCtx);
+  tdCtx.syncRelatedModelDisplay();
+  assert.match(badgeNode.title, /思考深度：极高/, "子智能体悬停提示必须统一称“思考深度”并显示中文等级");
+  assert.doesNotMatch(badgeNode.title, /推理等级/, "子智能体提示不得残留旧称“推理等级”");
+
+  // 正文模型切换事件行统一复用真源
+  const renderEvent = compactionRenderer();
+  const switchRow = renderEvent({ id: "ev-effort", type: "modelChanged", fromModel: "kimi-k3.1-pro", toModel: "kimi-k3.1-pro", fromEffort: "low", toEffort: "xhigh" });
+  assert.match(switchRow.textContent, /思考深度已从 轻度 更改为 极高/);
+  const maxSwitchRow = renderEvent({ id: "ev-effort-max", type: "modelChanged", fromModel: "kimi-k3.1-pro", toModel: "kimi-k3.1-pro", fromEffort: "minimal", toEffort: "max" });
+  assert.match(maxSwitchRow.textContent, /思考深度已从 最低 更改为 Max/);
+
+  // 静态防回归核查：scheduled-tasks 不再保留独立英文表，thread-display / conversation-pane 不残留“推理等级：”
+  const [scheduledSrc, threadDisplaySrc, paneSrc, checkScriptSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/session/thread-display.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8"),
+    readFile(new URL("./check-harness-assets.mjs", import.meta.url), "utf8")
+  ]);
+  const stripComments = s => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:\\])\/\/.*$/gm, "$1");
+  assert.doesNotMatch(stripComments(scheduledSrc), /SCHEDULED_EFFORT_OPTIONS/, "scheduled-tasks.js 不得再保留独立英文选项表");
+  assert.match(scheduledSrc, /from "\.\.\/display-labels\.js"/, "scheduled-tasks.js 必须直接导入 display-labels.js");
+  assert.doesNotMatch(stripComments(threadDisplaySrc), /推理等级：/);
+  assert.doesNotMatch(stripComments(paneSrc), /推理等级：/);
+  assert.match(checkScriptSrc, /display-labels\.js/, "静态门禁脚本必须包含思考深度字典防分叉检查");
+});
+
+test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真无跨任务污染与不可用历史档位拦截、提示词优化 Ultra 防御与审批卡中文化", async () => {
+  const {
+    canonicalizeReasoningEffortValue,
+    formatReasoningEffortLabel,
+    buildReasoningEffortOptions
+  } = await import("../assets/harness/display-labels.js");
+
+  // 1) display-labels.js 边界入参健壮性（P2-2）
+  assert.equal(formatReasoningEffortLabel("high", null), "高", "显式传 null options 不得抛 TypeError");
+  assert.equal(canonicalizeReasoningEffortValue(" XHIGH "), "xhigh");
+  assert.equal(canonicalizeReasoningEffortValue(" Turbo "), "Turbo");
+  const fallbackRef = { value: "", label: "默认" };
+  const emptyResult = buildReasoningEffortOptions([], { emptyOption: fallbackRef });
+  assert.notEqual(emptyResult[0], fallbackRef, "emptyOption 应返回浅拷贝，不暴露调用方引用");
+  assert.deepEqual(
+    buildReasoningEffortOptions(
+      [{ reasoningEffort: "", value: "high" }, { reasoningEffort: "minimal" }, { reasoningEffort: "low" }],
+      { exclude: new Set(["minimal"]) }
+    ),
+    [{ value: "low", label: "轻度" }, { value: "high", label: "高" }],
+    "exclude 须支持 Set 且对象字段提取须跳过空字符串"
+  );
+  assert.deepEqual(buildReasoningEffortOptions(["low", "high"], null), [
+    { value: "low", label: "轻度" },
+    { value: "high", label: "高" }
+  ]);
+
+  // 2) 定时任务页 P0-1 / P0-2：新建初始无“尚未选择”幽灵态、关闭重开不残留、编辑 "" 不被上次 xhigh 污染、编辑不可用 ultra 显式禁用回显并阻断静默覆盖
+  const stripModule = src => src
+    .replace(/^import\s[^;]*?from\s*["'][^"']+["'];?[ \t]*$/gms, "")
+    .replace(/^export\s*\{[^}]*\}(?:\s*from\s*["'][^"']+["'])?;?[ \t]*$/gms, "")
+    .replace(/^export (?=(?:async )?function[\s*]|const |let |var |class )/gm, "");
+  class TestNode {
+    constructor(tag, className = "", text = "") {
+      this.tagName = String(tag).toUpperCase();
+      this.className = className;
+      this.children = [];
+      this.parentNode = null;
+      this.attrs = {};
+      this.dataset = {};
+      this.style = {};
+      this.hidden = false;
+      this.disabled = false;
+      this.value = "";
+      this.checked = false;
+      this.title = "";
+      this.listeners = new Map();
+      this._text = text ? String(text) : "";
+    }
+    get textContent() { return this.children.length ? this.children.map(c => c.textContent || "").join("") : this._text; }
+    set textContent(v) { this.children = []; this._text = v == null ? "" : String(v); }
+    get classList() {
+      const n = this;
+      return {
+        add(...ls) { const s = new Set(n.className.split(/\s+/).filter(Boolean)); ls.forEach(x => x && s.add(x)); n.className = [...s].join(" "); },
+        remove(...ls) { const s = new Set(n.className.split(/\s+/).filter(Boolean)); ls.forEach(x => s.delete(x)); n.className = [...s].join(" "); },
+        toggle(x, f) { const s = new Set(n.className.split(/\s+/).filter(Boolean)); const on = f === undefined ? !s.has(x) : Boolean(f); if (on) s.add(x); else s.delete(x); n.className = [...s].join(" "); return on; },
+        contains(x) { return n.className.split(/\s+/).includes(x); }
+      };
+    }
+    append(...items) {
+      for (const item of items) {
+        if (item == null || item === false) continue;
+        const node = typeof item === "string" || typeof item === "number" ? { nodeType: 3, textContent: String(item) } : item;
+        if (node.parentNode) { const idx = node.parentNode.children.indexOf(node); if (idx >= 0) node.parentNode.children.splice(idx, 1); }
+        node.parentNode = this;
+        this.children.push(node);
+      }
+    }
+    replaceChildren(...items) { this.children = []; this._text = ""; this.append(...items); }
+    setAttribute(k, v) { this.attrs[k] = String(v); if (k === "id") this.id = String(v); }
+    getAttribute(k) { return Object.hasOwn(this.attrs, k) ? this.attrs[k] : null; }
+    removeAttribute(k) { delete this.attrs[k]; }
+    addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(fn); }
+    removeEventListener(type, fn) { this.listeners.get(type)?.delete(fn); }
+    dispatchEvent(ev) {
+      if (ev?.type === "change" && typeof this.onchange === "function") this.onchange(ev);
+      for (const fn of this.listeners.get(ev?.type) || []) fn(ev);
+      return true;
+    }
+    click() { if (!this.disabled && typeof this.onclick === "function") this.onclick({ currentTarget: this, target: this, preventDefault() {}, stopPropagation() {} }); }
+    focus() {}
+    querySelectorAll(sel) {
+      const out = [];
+      const match = node => {
+        if (!node || node.nodeType === 3) return false;
+        if (sel.startsWith("#")) return node.id === sel.slice(1);
+        if (sel.startsWith(".")) return node.classList.contains(sel.slice(1));
+        return node.tagName === sel.toUpperCase();
+      };
+      const walk = node => { for (const c of node.children || []) { if (match(c)) out.push(c); walk(c); } };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+  const el = (tag, cls = "", text = "") => new TestNode(tag, cls, text);
+  const btn = (text, label, action, cls = "") => { const n = el("button", cls, text); n.setAttribute("aria-label", label); n.onclick = action; return n; };
+
+  const schFiles = await Promise.all([
+    "../assets/harness/display-labels.js",
+    "../assets/harness/ui/button.js",
+    "../assets/harness/ui/input.js",
+    "../assets/harness/ui/state-block.js",
+    "../assets/harness/ui/badge.js",
+    "../assets/harness/ui/switch.js",
+    "../assets/harness/ui/segmented.js",
+    "../assets/harness/ui/menu-parts.js",
+    "../assets/harness/ui/position.js",
+    "../assets/harness/ui/popup.js",
+    "../assets/harness/ui/select.js",
+    "../assets/harness/features/scheduled-tasks.js"
+  ].map(p => readFile(new URL(p, import.meta.url), "utf8")));
+
+  const now = Date.now();
+  const savedPayloads = [];
+  const doc = { body: el("body"), createElement: tag => el(tag), createTextNode: t => ({ nodeType: 3, textContent: String(t) }) };
+  const ctx = rawVm.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Intl, Promise, Error, TextEncoder,
+    setTimeout, clearTimeout,
+    document: doc,
+    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    element: el, button: btn, icon: n => el("span", "ui-icon", n),
+    confirmAction: async () => true, notice() {},
+    sidebar: { projects: [] }, selectThread() {}, showConversationPage() {},
+    createDateTimePicker: ({ id }) => { const n = el("input", "ui-datetime"); if (id) n.id = id; return n; },
+    setDateTimeValue(n, v) { n.value = v; n.valueMs = Date.parse(v) || 0; },
+    setDateTimeInvalid() {}, setDateTimePresets() {}, closeDateTimePicker() {},
+    formatUnifiedDateTime: () => "2026-12-05 10:00",
+    formatDateTimeLocalInput: () => "2026-12-05T10:00",
+    sessionInstanceEnabled: () => true,
+    availableSessionInstances: () => [{ id: "codex:local", backend: "codex", label: "Codex", ready: true }],
+    loadSessionInstances: async () => {},
+    api: async (path, payload) => {
+      if (path === "/api/read/scheduledTasks") {
+        return {
+          ok: true,
+          tasks: [
+            { id: "t-xhigh", name: "任务A", prompt: "执行A", backend: "codex", instanceId: "codex:local", model: "kimi-k3.1-pro", reasoningEffort: "xhigh", schedule: { kind: "cron", cron: "0 9 * * *", timezone: "Asia/Shanghai" }, enabled: true, status: "active", nextRunAtMs: now + 3600_000, recentRuns: [] },
+            { id: "t-default", name: "任务B", prompt: "执行B", backend: "codex", instanceId: "codex:local", model: "kimi-k3.1-pro", reasoningEffort: "", schedule: { kind: "cron", cron: "0 10 * * *", timezone: "Asia/Shanghai" }, enabled: true, status: "active", nextRunAtMs: now + 7200_000, recentRuns: [] },
+            { id: "t-ultra", name: "任务C", prompt: "执行C", backend: "codex", instanceId: "codex:local", model: "kimi-k3.1-pro", reasoningEffort: "ultra", schedule: { kind: "cron", cron: "0 11 * * *", timezone: "Asia/Shanghai" }, enabled: true, status: "active", nextRunAtMs: now + 10800_000, recentRuns: [] }
+          ]
+        };
+      }
+      if (path === "/api/read/models") {
+        return {
+          ok: true,
+          ultraReasoningEnabled: false,
+          data: [
+            { id: "kimi-k3.1-pro", displayName: "Kimi K3.1 Pro", supportedReasoningEfforts: [{ reasoningEffort: "minimal" }, { reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }, { reasoningEffort: "xhigh" }, { reasoningEffort: "ultra" }] },
+            { id: "legacy-no-effort", displayName: "无深度模型", supportedReasoningEfforts: [] }
+          ]
+        };
+      }
+      if (path === "/api/read/scheduledTaskPreview") {
+        return { ok: true, valid: true, timezone: "Asia/Shanghai", nextRunsMs: [now + 3600_000] };
+      }
+      if (path === "/api/action/updateScheduledTask") {
+        savedPayloads.push(payload);
+        return { state: "completed", result: { ok: true } };
+      }
+      return { ok: true };
+    }
+  });
+  rawVm.runInContext(schFiles.map(stripModule).join("\n"), ctx);
+  const root = el("div");
+  doc.body.append(root);
+  const dispose = ctx.mountScheduledTasksPage(root);
+  const tick = async () => { await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r)); };
+  await tick();
+
+  // P0-1a：首次点「新建定时任务」→ 自动选中有效档位（medium / 中），无“尚未选择”幽灵态
+  root.querySelector(".scheduled-primary-button").click();
+  await tick();
+  const effortSel = root.querySelector("#scheduled-effort");
+  const modelSel = root.querySelector("#scheduled-model");
+  assert.equal(effortSel.value, "medium", "新建任务加载有目录模型后应自动选中 medium，不得落入空幽灵态");
+  assert.equal(effortSel.querySelector(".select-label").textContent, "中");
+  assert.equal(effortSel.title, "选择思考深度：中");
+  assert.equal(effortSel.getAttribute("aria-description"), "当前选择：中");
+
+  // P0-1b：无目录模型 ↔ 有目录模型切换无幽灵态
+  const setSel = rawVm.runInContext("(node, val) => setSelectValue(node, val)", ctx);
+  setSel(modelSel, "legacy-no-effort");
+  modelSel.dispatchEvent(new Event("change"));
+  assert.equal(effortSel.value, "");
+  assert.equal(effortSel.querySelector(".select-label").textContent, "默认");
+  assert.equal(effortSel.title, "选择思考深度：默认");
+  setSel(modelSel, "kimi-k3.1-pro");
+  modelSel.dispatchEvent(new Event("change"));
+  assert.equal(effortSel.value, "medium", "无目录模型切回有目录模型应自动选中 medium，不得卡在空幽灵态");
+  assert.equal(effortSel.title, "选择思考深度：中");
+
+  // P0-1c：选择 xhigh 后取消关闭，再次点「新建定时任务」不得残留上次 xhigh
+  setSel(effortSel, "xhigh");
+  effortSel.dispatchEvent(new Event("change"));
+  root.querySelector(".scheduled-breadcrumb-back").click();
+  await tick();
+  root.querySelector(".scheduled-primary-button").click();
+  await tick();
+  assert.equal(effortSel.value, "medium", "重开新建任务表单必须重置思考深度，不得残留上次选择");
+  root.querySelector(".scheduled-breadcrumb-back").click();
+  await tick();
+
+  // P0-2a：先编辑任务 A（xhigh）再编辑任务 B（""），任务 B 必须保留 ""（默认）且改名保存仍提交 ""
+  const rows = root.querySelectorAll(".scheduled-row");
+  rows[0].querySelectorAll("button").find(b => b.getAttribute("aria-label") === "编辑任务").click();
+  await tick();
+  assert.equal(effortSel.value, "xhigh");
+  root.querySelector(".scheduled-breadcrumb-back").click();
+  await tick();
+  rows[1].querySelectorAll("button").find(b => b.getAttribute("aria-label") === "编辑任务").click();
+  await tick();
+  assert.equal(effortSel.value, "", "编辑原思考深度为空的任务不得被上一任务的 xhigh 污染");
+  assert.equal(effortSel.querySelector(".select-label").textContent, "默认");
+  assert.equal(effortSel.title, "选择思考深度：默认");
+  root.querySelector("#scheduled-name").value = "任务B改名";
+  root.querySelectorAll("button").find(b => b.textContent === "保存修改").click();
+  await tick();
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].task.reasoningEffort, "", "仅改名保存空思考深度任务必须保持原 reasoningEffort 为空串");
+
+  // P0-2b：编辑历史 Ultra 任务（当前 ultraReasoningEnabled=false）→ 显式禁用回显并提示，直接保存阻断而非静默降级为 minimal
+  rows[2].querySelectorAll("button").find(b => b.getAttribute("aria-label") === "编辑任务").click();
+  await tick();
+  assert.equal(effortSel.value, "ultra", "历史 Ultra 任务在实例关闭 Ultra 时必须显式回显 ultra，不得静默降级为 minimal");
+  assert.match(effortSel.querySelector(".select-label").textContent, /Ultra（当前不可用）/);
+  const visibleNotice = root.querySelectorAll(".scheduled-field-error").find(n => !n.hidden);
+  assert.ok(visibleNotice, "编辑不可用历史思考深度时必须展示可见错误提示");
+  assert.match(visibleNotice.textContent, /当前不可用/);
+  const beforeCalls = savedPayloads.length;
+  root.querySelectorAll("button").find(b => b.textContent === "保存修改").click();
+  await tick();
+  assert.equal(savedPayloads.length, beforeCalls, "所选思考深度处于当前不可用禁用项时必须阻断保存");
+  dispose();
+
+  // 3) prompt-optimization.js P1-1：ultraReasoningEnabled=false 防御 + 大小写容错 + 手填模型保留原思考深度
+  const optSrc = await readFile(new URL("../assets/harness/features/composer/prompt-optimization.js", import.meta.url), "utf8");
+  const optStart = optSrc.indexOf("const CLAUDE_OPTIMIZATION_EFFORTS");
+  const optEnd = optSrc.indexOf("function mergePromptOptimizationSettings");
+  const optCtx = rawVm.createContext({ Array, Object, String, Boolean, Set });
+  vm.runInContext(optSrc.slice(optStart, optEnd), optCtx);
+  const codexNoUltra = Array.from(optCtx.modelRowEffortOptions(
+    { supportedReasoningEfforts: [{ reasoningEffort: "high" }, { reasoningEffort: "ultra" }, { reasoningEffort: "low" }] },
+    "codex",
+    { allowUltra: false }
+  ), o => ({ value: o.value, label: o.label }));
+  assert.deepEqual(codexNoUltra, [{ value: "low", label: "轻度" }, { value: "high", label: "高" }], "提示词优化须遵守 ultraReasoningEnabled=false 并按标准顺序输出中文");
+  const customModelPreserved = Array.from(optCtx.modelRowEffortOptions(undefined, "codex", { allowUltra: true, preserveEffort: "MAX" }), o => ({ value: o.value, label: o.label }));
+  assert.ok(customModelPreserved.some(o => o.value === "max" && o.label === "Max"), "手填目录外模型应保留原保存的 max 思考深度而不静默重置为 medium");
+
+  // 4) approvals.js P1-2：原生思考深度确认卡必须格式化中文与统一称“保留原思考深度”
+  const approvalsSrc = await readFile(new URL("../assets/harness/features/approvals.js", import.meta.url), "utf8");
+  assert.match(approvalsSrc, /formatReasoningEffortLabel\(nativeDialog\.target\)/, "原生思考深度确认卡必须调用 formatReasoningEffortLabel");
+  assert.match(approvalsSrc, /"保留原思考深度"/, "确认卡取消按钮必须统一称“保留原思考深度”");
+  assert.doesNotMatch(approvalsSrc, /保留原等级|模型或等级切换/, "确认卡不得残留旧称“等级”");
+
+  // 5) check-harness-assets.mjs P1-4：双向键序与重复字典门禁正则有效性
+  const checkSrc = await readFile(new URL("./check-harness-assets.mjs", import.meta.url), "utf8");
+  assert.match(checkSrc, /duplicateEffortMapPattern/, "静态门禁必须拦截任意变量名重复定义思考深度映射字典");
+  assert.match(checkSrc, /推理等级\|推理强度\|思路深度\|思考等级/, "静态门禁必须覆盖四类旧称防回流");
 });

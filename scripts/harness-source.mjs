@@ -15,7 +15,7 @@ const defaultRoot = resolve(import.meta.dirname, "../assets/harness");
 const moduleDirectories = ["ui", "core", "features"];
 
 async function listModules(root) {
-  const files = ["app.js", "format.js", "session-status.js", "background-tasks.js"];
+  const files = ["app.js", "display-labels.js", "format.js", "session-status.js", "background-tasks.js"];
   async function walk(directory) {
     const entries = await readdir(directory, { withFileTypes: true });
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1165,6 +1165,34 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     if (sessionModelParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
       const implementations = runInContext(`(() => {\n${moduleText("features/conversation/session-model.js")}\nreturn { ${sessionModelParts.join(", ")} };\n})()`, context);
       for (const name of sessionModelParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    const displayLabelsParts = [
+      "REASONING_EFFORT_FIELD_LABEL", "REASONING_EFFORT_ORDER", "effortLabels",
+      "normalizeReasoningEffortValue", "canonicalizeReasoningEffortValue",
+      "formatReasoningEffortLabel", "buildReasoningEffortOptions"
+    ];
+    const declaredInCode = name => new RegExp(`\\b(?:function|const|let|var|class)\\s+${name}\\b`).test(code);
+    if (displayLabelsParts.some(name => !Object.hasOwn(context, name) && !declaredInCode(name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const implementations = runInContext(`(() => {\n${moduleText("display-labels.js")}\nreturn { ${displayLabelsParts.join(", ")} };\n})()`, context);
+      const resolveRuntimeLabels = () => (context.effortLabels && typeof context.effortLabels === "object"
+        ? { ...implementations.effortLabels, ...context.effortLabels }
+        : implementations.effortLabels);
+      for (const name of displayLabelsParts) {
+        if (Object.hasOwn(context, name) || declaredInCode(name)) continue;
+        if (name === "formatReasoningEffortLabel") {
+          context[name] = (value, opts) => {
+            const safe = opts && typeof opts === "object" ? opts : {};
+            return implementations.formatReasoningEffortLabel(value, { labels: resolveRuntimeLabels(), ...safe });
+          };
+        } else if (name === "buildReasoningEffortOptions") {
+          context[name] = (supported, opts) => {
+            const safe = opts && typeof opts === "object" ? opts : {};
+            return implementations.buildReasoningEffortOptions(supported, { labels: resolveRuntimeLabels(), ...safe });
+          };
+        } else {
+          context[name] = implementations[name];
+        }
+      }
     }
     const composerRulesParts = [
       "isPersistentSideThread", "supportsSessionGoalComposer", "sessionHasUnfinishedGoal",

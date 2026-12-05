@@ -5,6 +5,7 @@
 // 只读子智能体在视图层与命令/API 层双重拒绝写操作。
 
 import { createWidthScrollAnchor } from "../../markdown.js";
+import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { sessionStatusPresentation } from "../../session-status.js";
 import { button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
@@ -16,7 +17,6 @@ import {
 } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
-import { effortLabels } from "../composer/prompt-editor.js";
 import { sendSyncSatisfied } from "../composer/send-state.js";
 import { replaceAsyncQuestions, replaceBlockingRequests } from "../approval-state.js";
 import { localFileReferenceActions } from "../local-files.js";
@@ -476,9 +476,10 @@ export function createSessionPanel({
         }
       } else {
         const name = transcriptModelName(model);
-        const effortLabel = effortLabels[effort] || effort;
+        const effortLabel = formatReasoningEffortLabel(effort);
+        // 用户要求（UI-004）：可见名称与无障碍/悬停文案统一称“思考深度”，不混用旧称“推理等级”。
         const description = `模型：${model}${name === model ? "" : `（${name}）`}`
-          + `${effortLabel ? ` · 推理等级：${effortLabel}` : ""}`;
+          + `${effortLabel ? ` · 思考深度：${effortLabel}` : ""}`;
         const sig = JSON.stringify([name, effortLabel, description]);
         if (modelSlot.dataset.relatedModelSig !== sig) {
           modelSlot.dataset.relatedModelSig = sig;

@@ -2,11 +2,11 @@
 
 import { button, element } from "../../ui/dom.js";
 import { taskNoticeText } from "../../background-tasks.js";
+import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { formatDateTime, formatDuration, formatDurationMs, formatTokenCount } from "../../format.js";
 import { icon } from "../../ui/icons.js";
 import { composerTooltips } from "../../ui/tooltip.js";
 import { models } from "../composer/options-state.js";
-import { effortLabels } from "../composer/prompt-editor.js";
 import { compactionQueueSendReason } from "../conversation/compaction.js";
 
 export function transcriptModelName(id) {
@@ -115,7 +115,7 @@ export function renderTranscriptEvent(item, previous, ctx = null) {
       && item.fromEffort !== item.toEffort;
     const modelChanged = typeof item.fromModel === "string" && typeof item.toModel === "string"
       && item.fromModel !== item.toModel;
-    const effort = value => effortLabels[value] || value;
+    const effort = value => formatReasoningEffortLabel(value);
     // 用户要求沿用 Codex 的紧凑变更行；只改等级也显示，恢复时同配置重设不冒充新的模型切换。
     label = effortChanged && !modelChanged
       ? `思考深度已从 ${effort(item.fromEffort)} 更改为 ${effort(item.toEffort)}`

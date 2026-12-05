@@ -3,6 +3,7 @@
 // overlay-coordinator 浮层归属注册与 Esc/焦点收起逻辑。
 
 import { composerLocalInputsSupported } from "../../attachments.js";
+import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { closeComposerMenus, loadModels, loadPaneSkillChoices, loadSkillChoices } from "../../core/actions.js";
 import { closeOverlaysForOwner, pathContainsNode, registerOverlay } from "../../core/overlay-coordinator.js";
 import { conversationPaneFromNode } from "../../core/pane-registry.js";
@@ -43,7 +44,7 @@ import {
   defaultModelEffort, modelLoadError, models, modelsLoadedAt, modelsPromise
 } from "./options-state.js";
 import {
-  effortLabels, promptPlainText, promptSelection, promptSkillPlacements, promptSlashSegmentStart,
+  promptPlainText, promptSelection, promptSkillPlacements, promptSlashSegmentStart,
   setPromptSelection, skillIdentity, skillNodeKey, skillVisibleName, syncSelectedSkillsFromPrompt,
   writePromptContent
 } from "./prompt-editor.js";
@@ -365,7 +366,7 @@ export function createSessionMenuController({
       const effortGroup = createMenuGroup("思考深度", "effort-options");
       for (const entry of efforts) {
         const val = entry.reasoningEffort;
-        const label = effortLabels[val] || val;
+        const label = formatReasoningEffortLabel(val);
         const option = createMenuItem({
           label,
           role: "menuitemradio",

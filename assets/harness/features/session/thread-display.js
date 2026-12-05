@@ -1,12 +1,12 @@
 // 会话显示快照：记录当前与后台会话的显示数据，恢复读取视图，同步关联会话的模型显示；缓存结构在 thread-cache.js。
 
 import { $, element } from "../../ui/dom.js";
+import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { session, setSidebar, sidebar } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { contextUsage, normalizeComposerMetrics } from "../composer/metrics.js";
 import { modelCatalogCacheVersion, setModelDefaults, setModels, setModelsLoadedAt } from "../composer/options-state.js";
-import { effortLabels } from "../composer/prompt-editor.js";
 import {
   catalogUsable, setGlobalSkillChoices, setGlobalSkillEpoch, setGlobalSkillsInvalidated,
   setGlobalSkillsLoadedAt, validCachedSkill
@@ -38,9 +38,10 @@ export function syncRelatedModelDisplay(value = currentThreadDisplay()) {
     }
     return;
   }
-  const name = transcriptModelName(model), effortLabel = effortLabels[effort] || effort;
+  const name = transcriptModelName(model), effortLabel = formatReasoningEffortLabel(effort);
+  // 用户要求（UI-004）：可见名称与无障碍/悬停文案统一称“思考深度”，不混用旧称“推理等级”。
   const description = `模型：${model}${name === model ? "" : `（${name}）`}`
-    + `${effortLabel ? ` · 推理等级：${effortLabel}` : ""}`;
+    + `${effortLabel ? ` · 思考深度：${effortLabel}` : ""}`;
   const sig = JSON.stringify([name, effortLabel, description]);
   // 流式 updateComposer 期间顶栏关联模型未变化时不重建子节点，避免干扰原生悬停提示。
   if (node.dataset?.relatedModelSig === sig) return;

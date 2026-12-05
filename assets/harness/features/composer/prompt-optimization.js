@@ -3,6 +3,9 @@
 // 运行期优化与撤销/恢复统一由 session-send-controller.js 承担。
 
 import { isAndroidContainer } from "../../platform.js";
+import {
+  buildReasoningEffortOptions, canonicalizeReasoningEffortValue, formatReasoningEffortLabel
+} from "../../display-labels.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
 import { confirmAction, createModalDialog } from "../../ui/dialog.js";
 import { element } from "../../ui/dom.js";
@@ -17,7 +20,6 @@ import { closeComposerMenus, refreshSharedSettings, saveSharedSettings } from ".
 import { getAllRegisteredConversationPanes } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { api } from "../api.js";
-import { effortLabels } from "./prompt-editor.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { availableSessionInstances } from "../session/instances.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
@@ -48,17 +50,28 @@ function modelRowLabel(row, id) {
   return display && display !== id ? `${display} · ${id}` : id;
 }
 
-function modelRowEfforts(row, backend) {
-  const raw = Array.isArray(row?.supportedReasoningEfforts)
-    ? row.supportedReasoningEfforts.map(item => item?.reasoningEffort || item?.effort || item?.value || item)
-    : [];
-  const fallback = backend === "claude"
-    ? ["low", "medium", "high", "xhigh", "max"]
-    : ["low", "medium", "high", "xhigh"];
-  // 用户要求 Codex 优化直接使用模型目录返回的思考深度，不额外过滤；无目录时的回退与 Claude 规则保持原样。
-  const supported = [...new Set(raw.map(v => typeof v === "string" ? v.trim().toLowerCase() : "")
-    .filter(v => v && (backend !== "claude" || fallback.includes(v))))];
-  return supported.length ? supported : fallback;
+const CLAUDE_OPTIMIZATION_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const CODEX_FALLBACK_OPTIMIZATION_EFFORTS = ["low", "medium", "high", "xhigh"];
+
+function modelRowEffortOptions(row, backend, { allowUltra = true, preserveEffort = "" } = {}) {
+  const raw = Array.isArray(row?.supportedReasoningEfforts) ? row.supportedReasoningEfforts : [];
+  const fallback = backend === "claude" ? CLAUDE_OPTIMIZATION_EFFORTS : CODEX_FALLBACK_OPTIMIZATION_EFFORTS;
+  // 用户要求 Codex 优化沿用模型目录返回的思考深度并遵循实例 Ultra 开关防御；Claude 仍受 Claude 支持集合约束。
+  const fromCatalog = buildReasoningEffortOptions(raw, { allowUltra })
+    .filter(option => backend !== "claude" || CLAUDE_OPTIMIZATION_EFFORTS.includes(option.value));
+  const options = fromCatalog.length
+    ? fromCatalog
+    : buildReasoningEffortOptions(fallback, { allowUltra });
+  // 当用户手填目录外模型或目录读取失败/未命中时，保留已保存的非空思考深度而不静默改写为 medium。
+  const preserved = canonicalizeReasoningEffortValue(preserveEffort);
+  const preservedAllowed = Boolean(preserved)
+    && (!row || !fromCatalog.length)
+    && (allowUltra !== false || preserved !== "ultra")
+    && (backend !== "claude" || CLAUDE_OPTIMIZATION_EFFORTS.includes(preserved));
+  if (preservedAllowed && !options.some(option => option.value === preserved)) {
+    return buildReasoningEffortOptions([...options.map(option => option.value), preserved], { allowUltra });
+  }
+  return options;
 }
 
 function mergePromptOptimizationSettings(defaults, stored) {
@@ -112,7 +125,7 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
   let userEdited = false, needsReload = false;
   let defaults = null, base = null, draft = null, revision = -1, epoch = "", activeStyle = "";
   let textarea = null, promptTitle = null, resetBtn = null;
-  let instances = [], modelRows = [];
+  let instances = [], modelRows = [], modelUltraEnabled = true;
   let instanceControl = null, modelControl = null, effortControl = null, styleControl = null, contextControl = null;
   let unsubscribeShared = null;
 
@@ -273,9 +286,16 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
     const inst = selectedInstance();
     const backend = inst?.backend || (instanceControl?.value?.startsWith("claude:") ? "claude" : "codex");
     const row = modelRows.find(item => modelRowId(item) === modelControl.value);
-    const values = modelRowEfforts(row, backend);
-    const next = values.includes(preferred) ? preferred : values.includes("medium") ? "medium" : values[0];
-    setSelectOptions(effortControl, values.map(value => ({ value, label: effortLabels[value] || value })), next);
+    const normalizedPreferred = canonicalizeReasoningEffortValue(preferred);
+    const options = modelRowEffortOptions(row, backend, {
+      allowUltra: modelUltraEnabled,
+      preserveEffort: normalizedPreferred
+    });
+    const values = options.map(option => option.value);
+    const next = values.includes(normalizedPreferred)
+      ? normalizedPreferred
+      : values.includes("medium") ? "medium" : (values[0] || "medium");
+    setSelectOptions(effortControl, options, next);
   }
 
   function applyInstanceSelection(instanceId) {
@@ -314,11 +334,12 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
   async function loadModelsForInstance(instanceId, { preferredModel = "", preferredEffort = "medium", statusHint = "" } = {}) {
     const epochNow = ++modelEpoch;
     modelRows = [];
+    modelUltraEnabled = true;
     const inst = instances.find(item => item.id === instanceId);
     if (!inst || !inst.ready || inst.error) {
       loadingModels = false;
       setSelectOptions(modelControl, [{ value: "", label: "暂无可用模型", disabled: true }], "");
-      setSelectOptions(effortControl, [{ value: "medium", label: effortLabels.medium || "中" }], "medium");
+      setSelectOptions(effortControl, [{ value: "medium", label: formatReasoningEffortLabel("medium") }], "medium");
       setStatus("所选实例暂不可用，请重新选择 Codex 或 Claude 实例。", true);
       syncInteractiveState();
       return;
@@ -336,6 +357,7 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
       if (!alive()) { closeIfDead(); return; }
       if (epochNow !== modelEpoch || instanceControl?.value !== instanceId) return;
       loadingModels = false;
+      modelUltraEnabled = result?.ultraReasoningEnabled !== false;
       const rows = Array.isArray(result?.data) ? result.data.filter(row => modelRowId(row)) : [];
       modelRows = rows;
       const options = rows
@@ -612,7 +634,7 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
           ? { value, label: value, description: "使用此模型名称" } : null;
       };
 
-      effortControl = selectControl("prompt-optimization-effort", "优化思考深度", [{ value: "medium", label: effortLabels.medium || "中" }], draft.reasoningEffort || "medium");
+      effortControl = selectControl("prompt-optimization-effort", "优化思考深度", [{ value: "medium", label: formatReasoningEffortLabel("medium") }], draft.reasoningEffort || "medium");
       styleControl = selectControl("prompt-optimization-style", "优化风格", STYLE_DEFINITIONS, draft.style || "concise");
 
       contextControl = createSwitch({

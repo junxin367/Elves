@@ -1177,6 +1177,7 @@ async function startRealAppMockServer() {
           authenticated: true,
           readOnly: false,
           serviceConnected: true,
+          ...(state.desktopTransport === true ? { transport: "desktop" } : {}),
           device: { id: "real-app-dev-1", createdAtMs: 1700000000000 },
           capabilities: {
             serviceSideThreads: true,
@@ -1288,6 +1289,7 @@ async function startRealAppMockServer() {
       };
     }
     if (pathname === "/api/read/models") {
+      if (typeof state.onReadModels === "function") return state.onReadModels(body);
       return {
         status: 200,
         body: {
@@ -1295,6 +1297,14 @@ async function startRealAppMockServer() {
           defaults: { model: "gpt-5.4", reasoningEffort: "medium" }
         }
       };
+    }
+    if (pathname === "/api/read/scheduledTasks") {
+      if (typeof state.onReadScheduledTasks === "function") return state.onReadScheduledTasks(body);
+      return { status: 200, body: { ok: true, tasks: [] } };
+    }
+    if (pathname === "/api/read/scheduledTaskPreview") {
+      if (typeof state.onReadScheduledTaskPreview === "function") return state.onReadScheduledTaskPreview(body);
+      return { status: 200, body: { ok: true, valid: true, timezone: "Asia/Shanghai", nextRunsMs: [Date.now() + 3600_000] } };
     }
     if (pathname === "/api/read/skills") {
       if (typeof state.onReadSkills === "function") return state.onReadSkills(body);
@@ -2051,6 +2061,178 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         mock.state.extraInstances = [];
         mock.state.extraRecentThreads = [];
         mock.state.threads.delete(claudeThreadId);
+      }
+    });
+
+    await t.test("真实浏览器验收（UI-004）：同实例同模型在会话输入区、新建定时任务下拉框与任务卡片摘要一致显示中文与 Max/Ultra", async () => {
+      cdp.exceptions.length = 0;
+      const now = Date.now();
+      const sharedEfforts = [
+        { reasoningEffort: "minimal", label: "Minimal" },
+        { reasoningEffort: "low", label: "Low" },
+        { reasoningEffort: "medium", label: "Medium" },
+        { reasoningEffort: "high", label: "High" },
+        { reasoningEffort: "xhigh", label: "Xhigh" },
+        { reasoningEffort: "max", label: "Max" },
+        { reasoningEffort: "ultra", label: "Ultra" }
+      ];
+      mock.state.desktopTransport = true;
+      mock.state.onReadModels = () => ({
+        status: 200,
+        body: {
+          ok: true,
+          ultraReasoningEnabled: true,
+          defaultModel: "kimi-k3.1-pro",
+          defaultReasoningEffort: "medium",
+          data: [
+            {
+              id: "kimi-k3.1-pro",
+              model: "kimi-k3.1-pro",
+              displayName: "Kimi K3.1 Pro",
+              supportedReasoningEfforts: sharedEfforts
+            }
+          ]
+        }
+      });
+      mock.state.onReadScheduledTasks = () => ({
+        status: 200,
+        body: {
+          ok: true,
+          tasks: [
+            {
+              id: "ui004-task-1",
+              name: "定时中文摘要验收",
+              prompt: "验证卡片思考深度显示中文",
+              backend: "codex",
+              instanceId: "codex:local",
+              model: "kimi-k3.1-pro",
+              reasoningEffort: "xhigh",
+              schedule: { kind: "cron", cron: "0 9 * * *", timezone: "Asia/Shanghai" },
+              enabled: true,
+              status: "active",
+              nextRunAtMs: now + 3600_000,
+              recentRuns: []
+            },
+            {
+              id: "ui004-task-2",
+              name: "定时最低档摘要验收",
+              prompt: "验证 minimal 显示最低",
+              backend: "codex",
+              instanceId: "codex:local",
+              model: "kimi-k3.1-pro",
+              reasoningEffort: "minimal",
+              schedule: { kind: "cron", cron: "0 10 * * *", timezone: "Asia/Shanghai" },
+              enabled: true,
+              status: "active",
+              nextRunAtMs: now + 7200_000,
+              recentRuns: []
+            }
+          ]
+        }
+      });
+      const prevParentModel = mock.state.threads.get("thread-parent-1").model;
+      const prevParentEffort = mock.state.threads.get("thread-parent-1").reasoningEffort;
+      mock.state.threads.get("thread-parent-1").model = "kimi-k3.1-pro";
+      mock.state.threads.get("thread-parent-1").reasoningEffort = "xhigh";
+
+      let preloadScriptId = null;
+      try {
+        const added = await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+          source: `window.__ELVES_CLIENT__ = { open() {} };`
+        });
+        preloadScriptId = added?.identifier || null;
+        await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+        await cdp.send("Page.navigate", { url: `${mock.origin}/index.html` });
+        await waitFor(`document.querySelectorAll("#sidebar-content .thread-row").length >= 2`);
+
+        // 1) 同模型（kimi-k3.1-pro）在会话输入区模型菜单中的思考深度文案
+        await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
+        await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-parent-1"`);
+        await waitFor(`(document.getElementById("model-button")?.textContent || "").includes("极高")`);
+        await cdp.clickSelector("#model-button");
+        const composerEffortLabels = await waitFor(`(() => {
+          const menu = document.getElementById("model-settings");
+          if (!menu || menu.hidden) return null;
+          const items = [...menu.querySelectorAll(".effort-options .model-option-label")].map(n => n.textContent.trim());
+          return items.length >= 6 ? items : null;
+        })()`);
+        assert.deepEqual(
+          composerEffortLabels,
+          ["轻度", "中", "高", "极高", "Max", "Ultra"],
+          "会话输入区模型菜单应按真源显示中文与 Max/Ultra（过滤 minimal）"
+        );
+        await cdp.pressEscape();
+        await waitFor(`document.getElementById("model-settings")?.hidden === true`);
+
+        // 2) 切到本机主导航「定时任务」：验证任务列表卡片底栏摘要显示中文（极高 / 最低）而非英文
+        const navScheduledSel = 'nav.main-navigation button[aria-label="定时任务"]';
+        await waitFor(`!!document.querySelector(${JSON.stringify(navScheduledSel)})`);
+        await cdp.clickSelector(navScheduledSel);
+        const cardTexts = await waitFor(`(() => {
+          const rows = [...document.querySelectorAll("#scheduled-workspace .scheduled-row")];
+          if (rows.length < 2) return null;
+          return rows.map(r => r.textContent || "");
+        })()`);
+        assert.ok(cardTexts[0].includes("极高") && !cardTexts[0].includes("Xhigh"), `任务卡片 1 应显示“极高”而非 Xhigh：${cardTexts[0]}`);
+        assert.ok(cardTexts[1].includes("最低") && !cardTexts[1].includes("Minimal"), `任务卡片 2 应显示“最低”而非 Minimal：${cardTexts[1]}`);
+
+        // 3) 打开「新建定时任务」，验证初始即自动选中有效档位（无“默认/尚未选择”幽灵态）且菜单全部中文与 Max/Ultra
+        await cdp.clickSelector("#scheduled-workspace .scheduled-primary-button");
+        await waitFor(`document.getElementById("scheduled-effort")?.disabled === false`);
+        const initialEffortState = await cdp.eval(`(() => {
+          const trigger = document.getElementById("scheduled-effort");
+          return {
+            value: trigger?.value || "",
+            label: trigger?.textContent?.trim() || "",
+            title: trigger?.title || "",
+            ariaDescription: trigger?.getAttribute("aria-description") || ""
+          };
+        })()`);
+        assert.equal(initialEffortState.value, "medium", "新建任务加载有目录模型后应自动选中默认/中档，不得停在空幽灵态");
+        assert.equal(initialEffortState.label, "中", "新建任务初始触发器应显示中文“中”");
+        assert.equal(initialEffortState.title, "选择思考深度：中", "初始悬停提示不得出现“尚未选择”幽灵文案");
+        assert.equal(initialEffortState.ariaDescription, "当前选择：中", "初始无障碍描述不得出现“尚未选择”幽灵文案");
+        await cdp.clickSelector("#scheduled-effort");
+        const scheduledMenuLabels = await waitFor(`(() => {
+          const trigger = document.getElementById("scheduled-effort");
+          const popupId = trigger?.getAttribute("aria-controls");
+          const popup = popupId ? document.getElementById(popupId) : null;
+          if (!popup || popup.hidden) return null;
+          const items = [...popup.querySelectorAll('.menu-item .menu-item-name')].map(n => n.textContent.trim());
+          return items.length >= 7 ? items : null;
+        })()`);
+        assert.deepEqual(
+          scheduledMenuLabels,
+          ["最低", "轻度", "中", "高", "极高", "Max", "Ultra"],
+          "新建定时任务同一模型的思考深度选项必须统一显示中文与 Max/Ultra，不得出现 Minimal/Low/Medium/High/Xhigh"
+        );
+
+        // 点击「极高」后，触发器展示中文“极高”，底层协议 value 仍为原始英文 "xhigh"
+        await cdp.eval(`(() => {
+          const trigger = document.getElementById("scheduled-effort");
+          const popup = document.getElementById(trigger?.getAttribute("aria-controls") || "");
+          const opt = [...(popup?.querySelectorAll('.menu-item') || [])].find(n => n.textContent.trim() === "极高");
+          opt?.click();
+        })()`);
+        const selectedEffortState = await waitFor(`(() => {
+          const trigger = document.getElementById("scheduled-effort");
+          if (!trigger || trigger.value !== "xhigh") return null;
+          return { value: trigger.value, label: trigger.textContent.trim() };
+        })()`);
+        assert.equal(selectedEffortState.value, "xhigh", "底层提交协议值必须保持原始英文 xhigh");
+        assert.equal(selectedEffortState.label, "极高", "触发器可见文案必须显示中文 极高");
+        assert.equal(cdp.exceptions.length, 0, `UI-004 真实浏览器验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+      } finally {
+        if (preloadScriptId) {
+          try { await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: preloadScriptId }); } catch {}
+        }
+        mock.state.desktopTransport = false;
+        mock.state.onReadModels = null;
+        mock.state.onReadScheduledTasks = null;
+        mock.state.onReadScheduledTaskPreview = null;
+        mock.state.threads.get("thread-parent-1").model = prevParentModel;
+        mock.state.threads.get("thread-parent-1").reasoningEffort = prevParentEffort;
       }
     });
   } finally {
