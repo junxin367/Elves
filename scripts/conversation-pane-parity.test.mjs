@@ -517,6 +517,7 @@ async function startParityMockServer() {
     deviceId: "parity-dev-1",
     compactionQueueSend: false,
     sessionPermissions: false,
+    antigravitySessions: false,
     threads: buildInitialThreads(),
     onSendAction: null,
     onStopAction: null,
@@ -533,6 +534,7 @@ async function startParityMockServer() {
     state.authenticated = true;
     state.compactionQueueSend = false;
     state.sessionPermissions = false;
+    state.antigravitySessions = false;
     state.threads = buildInitialThreads();
     state.onSendAction = null;
     state.onStopAction = null;
@@ -584,7 +586,7 @@ async function startParityMockServer() {
             promptOptimization: true,
             promptOptimizationSettings: false,
             claudeSessions: true,
-            antigravitySessions: false,
+            antigravitySessions: state.antigravitySessions === true,
             scheduledMessages: true,
             goalComposer: true,
             claudeSubscriptionUsage: true,
@@ -608,10 +610,15 @@ async function startParityMockServer() {
       return {
         status: 200,
         body: {
-          types: [{ id: "codex", label: "Codex" }, { id: "claude", label: "Claude" }],
+          types: [
+            { id: "codex", label: "Codex" },
+            { id: "claude", label: "Claude" },
+            ...(state.antigravitySessions ? [{ id: "antigravity", label: "Antigravity" }] : [])
+          ],
           instances: [
             { id: "codex:local", backend: "codex", label: "Codex", ready: true, legacyDefault: true },
-            { id: "claude:local", backend: "claude", label: "Claude", ready: true }
+            { id: "claude:local", backend: "claude", label: "Claude", ready: true },
+            ...(state.antigravitySessions ? [{ id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true }] : [])
           ]
         }
       };
@@ -638,7 +645,12 @@ async function startParityMockServer() {
     if (pathname === "/api/read/relatedThreads") {
       const subagents = body.threadId === CLAUDE_PARENT_ID
         ? [{ id: CLAUDE_SUBAGENT_ID, name: "Claude 子代理计划线程", title: "Claude 子代理计划线程", parentThreadId: CLAUDE_PARENT_ID, status: { type: "idle" } }]
-        : [];
+        : [...state.threads.values()]
+            .filter(t => t.viewKind === "subagent" && t.parentThreadId === body.threadId && t.status?.type === "active")
+            .map(t => ({ id: t.id, name: t.agentName || t.title, title: t.title, parentThreadId: t.parentThreadId, status: t.status }));
+      const completedSubagents = [...state.threads.values()]
+        .filter(t => t.viewKind === "subagent" && t.parentThreadId === body.threadId && t.id !== CLAUDE_SUBAGENT_ID && t.status?.type !== "active")
+        .map(t => ({ id: t.id, name: t.agentName || t.title, title: t.title, parentThreadId: t.parentThreadId, status: t.status }));
       const sideThreads = body.threadId === PARENT_ID
         ? [...state.threads.values()].filter(t => t.viewKind === "side").map(t => ({
             id: t.id,
@@ -657,8 +669,8 @@ async function startParityMockServer() {
           ok: true,
           threadId: body.threadId,
           subagents,
-          completedSubagents: [],
-          completedSubagentCount: 0,
+          completedSubagents,
+          completedSubagentCount: completedSubagents.length,
           subagentsComplete: true,
           sideThreadsComplete: true,
           canCreateSideThread: body.threadId === PARENT_ID,
@@ -3164,6 +3176,345 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         `收起标签页后留白应恢复为 153/485，实际=${JSON.stringify(restored1920.msgsPad)}`);
       await cdp.eval(`localStorage.removeItem("codexElvesWorkspacePanelWidth")`);
       assert.equal(cdp.exceptions.length, 0, `[Suite-11] 不得有未捕获运行时异常：${cdp.exceptions.join(" | ")}`);
+    });
+
+    if (shouldRun("Suite-12")) await t.test("Suite-12: AGY 会话正文子智能体卡片点击进入子智能体页面（PC 右侧标签 + 手机整页 + 侧边/子智能体防嵌套）", async () => {
+      const AGY_PARENT_ID = "antigravity-64e5eafd-8976-43c6-99b8-a91a9642b832";
+      const AGY_SUBAGENT_ID = "antigravity-agent-64e5eafd-8976-43c6-99b8-a91a9642b832__17146761-fde2-453f-8ad3-88890abe718d";
+      const AGY_ACTIVE_SUBAGENT_ID = "antigravity-agent-64e5eafd-8976-43c6-99b8-a91a9642b832__33333333-4444-5555-6666-777777777777";
+      const AGY_GRANDCHILD_ID = "antigravity-agent-64e5eafd-8976-43c6-99b8-a91a9642b832__22222222-3333-4444-5555-666666666666";
+
+      mock.resetThreads();
+      try {
+        mock.state.antigravitySessions = true;
+        mock.state.threads.set(AGY_PARENT_ID, {
+          id: AGY_PARENT_ID,
+          title: "AGY 主会话（含子智能体卡片）",
+          backend: "antigravity",
+          instanceId: "antigravity:local",
+          cwd: "/workspace/parity",
+          model: "gemini-4-neon",
+          reasoningEffort: "high",
+          status: { type: "idle" },
+          hasUnreadTurn: false,
+          readOnly: false,
+          ephemeral: false,
+          capabilities: { subagents: true, sideThreads: false, goalComposer: false, compact: false, queue: true },
+          turns: [
+            {
+              id: "agy-turn-1",
+              status: "completed",
+              items: [
+                { id: "agy-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "派发子智能体做排查" }] },
+                {
+                  id: "agy-subcard-1",
+                  type: "collabAgentToolCall",
+                  source: "antigravity",
+                  tool: "spawn_agent",
+                  displayName: "AGY 排查子智能体",
+                  displayStatus: "completed",
+                  status: "completed",
+                  agentThreadId: AGY_SUBAGENT_ID
+                },
+                { id: "agy-a1", type: "agentMessage", status: "completed", text: "AGY 主会话总结完成" }
+              ]
+            },
+            {
+              id: "agy-turn-2",
+              status: "inProgress",
+              items: [
+                { id: "agy-u2", type: "userMessage", status: "completed", content: [{ type: "text", text: "继续派发实时巡检子智能体" }] },
+                {
+                  id: "agy-subcard-active",
+                  type: "collabAgentToolCall",
+                  source: "antigravity",
+                  tool: "spawn_agent",
+                  displayName: "AGY 实时巡检子智能体",
+                  displayStatus: "active",
+                  status: "inProgress",
+                  agentThreadId: AGY_ACTIVE_SUBAGENT_ID
+                }
+              ]
+            }
+          ]
+        });
+        mock.state.threads.set(AGY_SUBAGENT_ID, {
+          id: AGY_SUBAGENT_ID,
+          title: "AGY 排查子智能体",
+          agentName: "AGY 排查子智能体",
+          viewKind: "subagent",
+          parentThreadId: AGY_PARENT_ID,
+          backend: "antigravity",
+          instanceId: "antigravity:local",
+          cwd: "/workspace/parity",
+          model: "gemini-4-neon",
+          reasoningEffort: "high",
+          status: { type: "idle" },
+          hasUnreadTurn: false,
+          readOnly: true,
+          ephemeral: false,
+          capabilities: { subagents: true, sideThreads: false },
+          turns: [{
+            id: "agy-sub-turn-1",
+            status: "completed",
+            items: [
+              { id: "agy-sub-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "子智能体任务指令" }] },
+              {
+                id: "agy-nested-card-1",
+                type: "collabAgentToolCall",
+                source: "antigravity",
+                tool: "spawn_agent",
+                displayName: "孙级嵌套子智能体",
+                displayStatus: "completed",
+                status: "completed",
+                agentThreadId: AGY_GRANDCHILD_ID
+              },
+              { id: "agy-sub-a1", type: "agentMessage", status: "completed", text: "AGY 子智能体真实排查正文" }
+            ]
+          }]
+        });
+        mock.state.threads.set(AGY_ACTIVE_SUBAGENT_ID, {
+          id: AGY_ACTIVE_SUBAGENT_ID,
+          title: "AGY 实时巡检子智能体",
+          agentName: "AGY 实时巡检子智能体",
+          viewKind: "subagent",
+          parentThreadId: AGY_PARENT_ID,
+          backend: "antigravity",
+          instanceId: "antigravity:local",
+          cwd: "/workspace/parity",
+          model: "gemini-4-neon",
+          reasoningEffort: "high",
+          status: { type: "active" },
+          hasUnreadTurn: false,
+          readOnly: true,
+          ephemeral: false,
+          capabilities: { subagents: true, sideThreads: false },
+          turns: [{
+            id: "agy-active-sub-turn-1",
+            status: "inProgress",
+            items: [
+              { id: "agy-active-sub-u1", type: "userMessage", status: "completed", content: [{ type: "text", text: "实时巡检任务" }] },
+              { id: "agy-active-sub-a1", type: "agentMessage", status: "inProgress", text: "AGY 活跃子智能体实时正文" }
+            ]
+          }]
+        });
+        // 同时在 Codex 侧边线程内放一张有效子智能体卡片，验证同文档 side 面板同样禁止嵌套打开
+        const sideThread = mock.state.threads.get(CODEX_PARITY_ID);
+        sideThread.turns[0].items.splice(1, 0, {
+          id: "side-nested-subcard",
+          type: "collabAgentToolCall",
+          tool: "spawn_agent",
+          displayName: "侧边内嵌子智能体",
+          displayStatus: "completed",
+          status: "completed",
+          agentThreadId: CLAUDE_SUBAGENT_ID
+        });
+
+        // 1) PC 宽屏：未折叠活跃卡片经真实键盘 Space 首次打开右侧标签，再点击已完成卡片打开第二标签，验证防嵌套与切回不置灰
+        await h.bootPage(MATRIX_TARGETS[0]);
+        await h.openThreadInTarget(MATRIX_TARGETS[0], AGY_PARENT_ID, "AGY 主会话总结完成");
+        const activeCardSel = 'main.conversation [data-key="agy-turn-2:agy-subcard-active"][role="button"]';
+        await h.waitFor(`Boolean(document.querySelector(${JSON.stringify(activeCardSel)}))`);
+
+        // 首次未展开右侧面板时，通过真实 CDP 键盘 Space 直接激活未折叠活跃子智能体卡片
+        await cdp.eval(`document.querySelector(${JSON.stringify(activeCardSel)})?.focus()`);
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", text: " " });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: " ", code: "Space" });
+        const activeSubPaneSel = `.workspace-reader [data-pane-mode="subagent"][data-thread-id=${JSON.stringify(AGY_ACTIVE_SUBAGENT_ID)}]`;
+        await h.waitFor(`(() => {
+          const pane = document.querySelector(${JSON.stringify(activeSubPaneSel)});
+          return Boolean(pane && (pane.querySelector('.messages')?.textContent || '').includes('AGY 活跃子智能体实时正文'));
+        })()`);
+
+        // 展开首轮折叠活动，验证已完成卡片属性并真实鼠标点击打开第二个只读子智能体标签
+        await cdp.eval(`(() => {
+          const group = document.querySelector('main.conversation .turn[data-turn-id="agy-turn-1"] .activity-group');
+          if (group && !group.open) group.querySelector('summary')?.click();
+        })()`);
+        const completedCardSel = 'main.conversation [data-key="agy-turn-1:agy-subcard-1"][role="button"]';
+        await h.waitFor(`Boolean(document.querySelector(${JSON.stringify(completedCardSel)}))`);
+
+        const pcCardMeta = await cdp.eval(`(() => {
+          const card = document.querySelector(${JSON.stringify(completedCardSel)});
+          if (!card) return null;
+          return {
+            role: card.getAttribute('role'),
+            tabIndex: card.tabIndex,
+            ariaLabel: card.getAttribute('aria-label'),
+            cursor: getComputedStyle(card).cursor
+          };
+        })()`);
+        assert.equal(pcCardMeta?.role, "button", "PC 主会话正文 AGY 子智能体卡片必须具有 role=button");
+        assert.equal(pcCardMeta?.tabIndex, 0);
+        assert.equal(pcCardMeta?.cursor, "pointer");
+        assert.match(pcCardMeta?.ariaLabel || "", /查看会话/);
+
+        const clickRes = await cdp.clickSelector(completedCardSel);
+        assert.equal(clickRes.hitSelf, true, "点击 AGY 主会话正文子智能体卡片必须直接命中卡片");
+
+        const subPaneSel = `.workspace-reader [data-pane-mode="subagent"][data-thread-id=${JSON.stringify(AGY_SUBAGENT_ID)}]`;
+        await h.waitFor(`(() => {
+          const pane = document.querySelector(${JSON.stringify(subPaneSel)});
+          return Boolean(pane && (pane.querySelector('.messages')?.textContent || '').includes('AGY 子智能体真实排查正文'));
+        })()`);
+
+        // 验证右侧只读标签页形态与主会话未切换
+        const pcOpenState = await cdp.eval(`(() => {
+          const main = document.querySelector('main.conversation');
+          const pane = document.querySelector(${JSON.stringify(subPaneSel)});
+          const group = pane?.querySelector('.activity-group');
+          if (group && !group.open) group.querySelector('summary')?.click();
+          return {
+            mainThreadId: main?.dataset.threadId,
+            readerOpen: document.querySelector('.workspace')?.classList.contains('workspace-reader-open'),
+            hasMetaBar: Boolean(pane?.querySelector('.conversation-pane-meta')),
+            hasForm: Boolean(pane?.querySelector('form')),
+            tabCount: document.querySelectorAll('.workspace-reader-tab').length
+          };
+        })()`);
+        assert.equal(pcOpenState.mainThreadId, AGY_PARENT_ID, "打开右侧子智能体标签不得切换主会话");
+        assert.equal(pcOpenState.readerOpen, true);
+        assert.equal(pcOpenState.hasMetaBar, true);
+        assert.equal(pcOpenState.hasForm, false, "只读子智能体标签页不得渲染输入框");
+        assert.equal(pcOpenState.tabCount, 2);
+
+        // 展开子智能体面板中的折叠活动，验证内部孙级子智能体卡片不可点击（防嵌套）
+        await h.waitFor(`Boolean(document.querySelector(${JSON.stringify(`${subPaneSel} .subagent-item`)}))`);
+        const nestedSubCard = await cdp.eval(`(() => {
+          const card = document.querySelector(${JSON.stringify(`${subPaneSel} .subagent-item`)});
+          if (!card) return null;
+          card.click();
+          return {
+            role: card.getAttribute('role'),
+            tabindex: card.getAttribute('tabindex'),
+            hasOnClick: typeof card.onclick === 'function',
+            disabledClass: card.classList.contains('subagent-item-disabled'),
+            ariaDisabled: card.getAttribute('aria-disabled'),
+            tabCountAfterClick: document.querySelectorAll('.workspace-reader-tab').length
+          };
+        })()`);
+        assert.equal(nestedSubCard?.role, null, "只读子智能体标签页内嵌套卡片不得为 button");
+        assert.equal(nestedSubCard?.tabindex, null);
+        assert.equal(nestedSubCard?.hasOnClick, false);
+        assert.equal(nestedSubCard?.disabledClass, false);
+        assert.equal(nestedSubCard?.ariaDisabled, null);
+        assert.equal(nestedSubCard?.tabCountAfterClick, 2, "点击只读子智能体面板内卡片不得嵌套打开新标签");
+
+        // 主会话正文卡片经真实 CDP 键盘 Enter 激活并复用既有右侧标签（不重复开第三个标签）
+        await cdp.eval(`document.querySelector(${JSON.stringify(completedCardSel)})?.focus()`);
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+        await new Promise(resolve => setTimeout(resolve, 80));
+        const tabCountAfterKey = await cdp.eval(`document.querySelectorAll('.workspace-reader-tab').length`);
+        assert.equal(tabCountAfterKey, 2, "真实键盘 Enter 再次打开同一子智能体应复用既有标签");
+
+        // 切到 Codex 主会话并打开侧边会话标签页（mode="side"），验证侧边正文内子智能体卡片真点禁止嵌套打开
+        const sideRootSel = await h.openThreadInTarget(MATRIX_TARGETS[1], CODEX_PARITY_ID, "保留基底消息");
+        await cdp.eval(`(() => {
+          const group = document.querySelector(${JSON.stringify(`${sideRootSel} .activity-group`)});
+          if (group && !group.open) group.querySelector('summary')?.click();
+        })()`);
+        await h.waitFor(`Boolean(document.querySelector(${JSON.stringify(`${sideRootSel} .subagent-item`)}))`);
+        const sideNestedCard = await cdp.eval(`(() => {
+          const card = document.querySelector(${JSON.stringify(`${sideRootSel} .subagent-item`)});
+          if (!card) return null;
+          const beforeTabs = document.querySelectorAll('.workspace-reader-tab').length;
+          card.click();
+          return {
+            role: card.getAttribute('role'),
+            tabindex: card.getAttribute('tabindex'),
+            hasOnClick: typeof card.onclick === 'function',
+            disabledClass: card.classList.contains('subagent-item-disabled'),
+            beforeTabs,
+            afterTabs: document.querySelectorAll('.workspace-reader-tab').length
+          };
+        })()`);
+        assert.equal(sideNestedCard?.role, null, "同文档侧边会话面板内的子智能体卡片不得嵌套打开");
+        assert.equal(sideNestedCard?.tabindex, null);
+        assert.equal(sideNestedCard?.hasOnClick, false);
+        assert.equal(sideNestedCard?.disabledClass, false);
+        assert.equal(sideNestedCard?.afterTabs, sideNestedCard?.beforeTabs, "点击侧边面板内子智能体卡片不得新增标签");
+
+        // 切回 AGY 主会话，验证恢复的右侧子智能体标签页卡片不会被 rebind 暂态空 thread 误置灰残留
+        await h.openThreadInTarget(MATRIX_TARGETS[0], AGY_PARENT_ID, "AGY 主会话总结完成");
+        await h.waitFor(`Boolean(document.querySelector(${JSON.stringify(`${subPaneSel} .subagent-item`)}))`);
+        const restoredSubCard = await cdp.eval(`(() => {
+          const card = document.querySelector(${JSON.stringify(`${subPaneSel} .subagent-item`)});
+          return card ? {
+            disabledClass: card.classList.contains('subagent-item-disabled'),
+            ariaDisabled: card.getAttribute('aria-disabled'),
+            role: card.getAttribute('role')
+          } : null;
+        })()`);
+        assert.equal(restoredSubCard?.disabledClass, false, "切回已有只读子智能体标签的 AGY 主会话时，右侧卡片不得被误置灰");
+        assert.equal(restoredSubCard?.ariaDisabled, null);
+        assert.equal(restoredSubCard?.role, null);
+
+        // 2) 手机窄屏：点击 AGY 主会话正文子智能体卡片 -> 整页进入只读子智能体，内部卡片防嵌套，返回后真实二次点击仍可进入
+        await h.bootPage(MATRIX_TARGETS[2]);
+        await h.openThreadInTarget(MATRIX_TARGETS[2], AGY_PARENT_ID, "AGY 主会话总结完成");
+        await cdp.eval(`(() => {
+          const group = document.querySelector('main.conversation .turn[data-turn-id="agy-turn-1"] .activity-group');
+          if (group && !group.open) group.querySelector('summary')?.click();
+        })()`);
+        await h.waitFor(`Boolean(document.querySelector(${JSON.stringify(completedCardSel)}))`);
+
+        const mobileClick = await cdp.clickSelector(completedCardSel);
+        assert.equal(mobileClick.hitSelf, true);
+
+        const waitMobileSubagentPage = () => h.waitFor(`(() => {
+          const main = document.querySelector('main.conversation');
+          const back = document.getElementById('related-session-back');
+          const dockOpen = !!document.querySelector('.workspace-reader:not([hidden])');
+          return main?.dataset.threadId === ${JSON.stringify(AGY_SUBAGENT_ID)}
+            && back?.hidden === false
+            && !dockOpen
+            && (main.querySelector('.messages')?.textContent || '').includes('AGY 子智能体真实排查正文');
+        })()`);
+        await waitMobileSubagentPage();
+
+        await cdp.eval(`(() => {
+          const group = document.querySelector('main.conversation .activity-group');
+          if (group && !group.open) group.querySelector('summary')?.click();
+        })()`);
+        await h.waitFor(`Boolean(document.querySelector('main.conversation .subagent-item'))`);
+        const mobileNestedCard = await cdp.eval(`(() => {
+          const card = document.querySelector('main.conversation .subagent-item');
+          const composerHidden = document.querySelector('main.conversation form')?.hidden === true;
+          return card ? {
+            role: card.getAttribute('role'),
+            tabindex: card.getAttribute('tabindex'),
+            hasOnClick: typeof card.onclick === 'function',
+            composerHidden
+          } : null;
+        })()`);
+        assert.equal(mobileNestedCard?.composerHidden, true, "手机只读子智能体整页必须隐藏输入区");
+        assert.equal(mobileNestedCard?.role, null, "手机只读子智能体整页内的嵌套卡片不得可点击");
+        assert.equal(mobileNestedCard?.tabindex, null);
+        assert.equal(mobileNestedCard?.hasOnClick, false);
+
+        // 点击返回回到 AGY 主会话，确认卡片恢复后真正执行第二次点击并再次进入 AGY 子智能体整页
+        await cdp.clickSelector("#related-session-back");
+        await h.waitFor(`(() => {
+          const main = document.querySelector('main.conversation');
+          const back = document.getElementById('related-session-back');
+          return main?.dataset.threadId === ${JSON.stringify(AGY_PARENT_ID)}
+            && back?.hidden === true
+            && !document.querySelector('.workspace')?.inert;
+        })()`);
+        await cdp.eval(`(() => {
+          const group = document.querySelector('main.conversation .turn[data-turn-id="agy-turn-1"] .activity-group');
+          if (group && !group.open) group.querySelector('summary')?.click();
+        })()`);
+        await h.waitFor(`Boolean(document.querySelector(${JSON.stringify(completedCardSel)}))`);
+        const secondMobileClick = await cdp.clickSelector(completedCardSel);
+        assert.equal(secondMobileClick.hitSelf, true, "返回主会话后二次点击子智能体卡片必须命中");
+        await waitMobileSubagentPage();
+
+        assert.equal(cdp.exceptions.length, 0, `[Suite-12] 不得有未捕获运行时异常：${cdp.exceptions.join(" | ")}`);
+      } finally {
+        mock.resetThreads();
+      }
     });
   } finally {
     mock?.closeAllWs();

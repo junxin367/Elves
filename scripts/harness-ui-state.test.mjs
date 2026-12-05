@@ -34332,6 +34332,90 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
   assert.equal(node.onclick, null);
   context.relatedSessionView = null;
 
+  // 1b) 主面板 ctx.mode="main" 必须保持可点击与键盘激活；side/subagent/未知 mode 与关联整页必须禁止嵌套打开
+  const grandchildId = "antigravity-agent-parent-1__child-2";
+  const mainCtx = { mode: "main", threadId: parentId };
+  opened.length = 0;
+  const mainNode = context.renderSubagentItem(bound, null, true, mainCtx);
+  assert.equal(typeof mainNode.onclick, "function", "主面板传入 ctx.mode=main 时正文子智能体卡片必须可点击");
+  assert.equal(typeof mainNode.onkeydown, "function");
+  assert.equal(mainNode.tabIndex, 0);
+  assert.equal(mainNode.getAttribute("role"), "button");
+  assert.equal(mainNode.getAttribute("aria-label"), "Frontend Stream Render Auditor，开始工作，查看会话");
+  mainNode.click();
+  let mainPrevented = 0;
+  mainNode.onkeydown({ key: "Enter", preventDefault() { mainPrevented++; } });
+  mainNode.onkeydown({ key: " ", preventDefault() { mainPrevented++; } });
+  assert.equal(mainPrevented, 2);
+  assert.equal(opened.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(opened[0])), {
+    item: { id: childId, name: "Frontend Stream Render Auditor", status: "active", running: true },
+    kind: "subagent",
+    parent: parentId,
+  });
+
+  // 主面板内多目标、自引用或处于手机关联整页（relatedSessionView 非空）时仍须禁止打开
+  const completedBound = { ...bound, displayStatus: "completed", status: "completed" };
+  const multiTargetNode = context.renderSubagentItem(
+    { ...completedBound, receiverThreadIds: [childId, grandchildId] },
+    null,
+    false,
+    mainCtx,
+  );
+  assert.equal(multiTargetNode.onclick, null);
+  assert.equal(multiTargetNode.getAttribute("role"), null);
+  const selfRefNode = context.renderSubagentItem({ ...unbound, agentThreadId: parentId }, null, false, mainCtx);
+  assert.equal(selfRefNode.onclick, null);
+  assert.equal(selfRefNode.getAttribute("role"), "status");
+  // ctx={ mode: "main" } 缺失 threadId 键时须回退 selectedId，仍能过滤对当前主会话的自引用
+  const missingTidSelfRef = context.renderSubagentItem({ ...unbound, agentThreadId: parentId }, null, false, { mode: "main" });
+  assert.equal(missingTidSelfRef.onclick, null);
+  context.relatedSessionView = { kind: "subagent", threadId: childId };
+  context.renderSubagentItem(bound, mainNode, true, mainCtx);
+  assert.equal(mainNode.onclick, null);
+  assert.equal(mainNode.onkeydown, null);
+  assert.equal(mainNode.getAttribute("role"), "status");
+  assert.equal(mainNode.getAttribute("tabindex"), null);
+  context.relatedSessionView = null;
+  // 退出关联整页回到主会话后，同一节点原地重绘必须完整恢复点击、键盘与无障碍属性
+  context.renderSubagentItem(bound, mainNode, true, mainCtx);
+  assert.equal(typeof mainNode.onclick, "function", "退出关联整页后同一主节点须恢复 onclick");
+  assert.equal(typeof mainNode.onkeydown, "function", "退出关联整页后同一主节点须恢复 onkeydown");
+  assert.equal(mainNode.tabIndex, 0);
+  assert.equal(mainNode.getAttribute("role"), "button");
+  assert.equal(mainNode.getAttribute("aria-label"), "Frontend Stream Render Auditor，开始工作，查看会话");
+
+  // 同文档侧边面板（side）、只读子智能体面板（subagent）及缺少 mode 的上下文必须禁止嵌套打开；
+  // 同时即使主会话切换 rebind 期间 thread 暂为 null，非主面板卡片也不得误加 subagent-item-disabled 置灰残留
+  const prevThread = context.thread;
+  context.thread = null;
+  for (const blockedCtx of [
+    { mode: "side", threadId: "side-thread-1" },
+    { mode: "subagent", threadId: childId },
+    { threadId: parentId },
+  ]) {
+    const activeNestedCard = { ...unbound, agentThreadId: grandchildId };
+    const activeBlockedNode = context.renderSubagentItem(activeNestedCard, null, true, blockedCtx);
+    assert.equal(activeBlockedNode.onclick, null, `ctx=${JSON.stringify(blockedCtx)} 不得绑定点击`);
+    assert.equal(activeBlockedNode.onkeydown, null, `ctx=${JSON.stringify(blockedCtx)} 不得绑定键盘打开`);
+    assert.equal(activeBlockedNode.getAttribute("role"), "status");
+    assert.equal(activeBlockedNode.getAttribute("tabindex"), null);
+    assert.equal(activeBlockedNode.classList.contains("subagent-item-disabled"), false, `非主面板 ctx=${JSON.stringify(blockedCtx)} 不得受主会话暂态空 thread 影响而置灰`);
+    assert.equal(activeBlockedNode.getAttribute("aria-disabled"), null);
+    assert.equal(activeBlockedNode.getAttribute("aria-label"), "Frontend Stream Render Auditor，开始工作");
+
+    const completedNestedCard = { ...completedBound, agentThreadId: grandchildId };
+    const completedBlockedNode = context.renderSubagentItem(completedNestedCard, null, false, blockedCtx);
+    assert.equal(completedBlockedNode.onclick, null, `ctx=${JSON.stringify(blockedCtx)} 已完成卡片不得绑定点击`);
+    assert.equal(completedBlockedNode.onkeydown, null);
+    assert.equal(completedBlockedNode.getAttribute("role"), null);
+    assert.equal(completedBlockedNode.getAttribute("tabindex"), null);
+    assert.equal(completedBlockedNode.classList.contains("subagent-item-disabled"), false);
+    assert.equal(completedBlockedNode.getAttribute("aria-disabled"), null);
+    assert.equal(completedBlockedNode.getAttribute("aria-label"), "Frontend Stream Render Auditor，已完成");
+  }
+  context.thread = prevThread;
+
   // 2) completedItem 对 AGY collabAgentToolCall 严格以真实 displayStatus 为准，不受父轮 remoteItemCompleted 或旧 completedAtMs 干扰
   assert.equal(context.completedItem({ ...bound, remoteItemCompleted: true, completedAtMs: 2000 }), false);
   const reconciled = {

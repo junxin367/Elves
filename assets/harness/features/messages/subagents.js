@@ -134,10 +134,14 @@ export function createSubagentIcon(name) {
 }
 export function renderSubagentItem(item, previous, running = false, ctx = null) {
   const node = previous || element("article");
-  const currentThreadId = ctx ? ctx.threadId : readMainSessionState().selectedId;
+  const currentThreadId = ctx && ctx.threadId !== undefined ? ctx.threadId : readMainSessionState().selectedId;
   const name = subagentName(item), presentation = subagentPresentation(item, running);
   const ids = subagentThreadIds(item).filter(id => validRelatedThreadId(id) && id !== currentThreadId);
-  const disabled = !subagentsEnabled();
+  // 用户要求主会话正文的子智能体卡片保持可点击进入对应子智能体页面；
+  // 同文档侧边/子智能体面板（ctx.mode !== "main"）与关联会话整页（relatedSessionView）内禁止嵌套再打开，
+  // 且非主面板本身不可点击，不跨面板读取主会话 subagentsEnabled()，避免切回主会话 rebind 暂态误置灰残留。
+  const isMainPane = !ctx || ctx.mode === "main";
+  const disabled = isMainPane && !subagentsEnabled();
   const nextClass = `subagent-item${presentation.active ? " running" : ""}${presentation.failed ? " failed" : ""}${disabled ? " subagent-item-disabled" : ""}`;
   if (node.className !== nextClass) node.className = nextClass;
   if (node.dataset.status !== presentation.state) node.dataset.status = presentation.state;
@@ -149,12 +153,10 @@ export function renderSubagentItem(item, previous, running = false, ctx = null) 
     const state = element("span", "subagent-state");
     state.textContent = presentation.label;
     node.replaceChildren(icon, element("strong", "subagent-title", name), state);
-    node.setAttribute("aria-label", `${name}，${presentation.label}`);
   }
   if (presentation.active) node.setAttribute("role", "status"); else node.removeAttribute("role");
   if (disabled) node.setAttribute("aria-disabled", "true"); else node.removeAttribute("aria-disabled");
-  // 同文档侧边/子智能体面板内不嵌套再打开子智能体，保持与独立关联页一致。
-  const canOpen = !disabled && !ctx && !relatedSessionView && ids.length === 1, parentThreadId = currentThreadId;
+  const canOpen = !disabled && isMainPane && !relatedSessionView && ids.length === 1, parentThreadId = currentThreadId;
   node.onclick = canOpen ? () => void openRelatedThread(
     { id: ids[0], name, status: presentation.active ? "active" : presentation.state, running: presentation.active },
     "subagent",
