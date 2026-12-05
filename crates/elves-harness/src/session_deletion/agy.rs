@@ -421,6 +421,34 @@ fn rows(root: &Path) -> anyhow::Result<(BTreeMap<String, Vec<Row>>, Vec<String>)
     Ok((rows, databases))
 }
 
+/// 任一产品目录下是否仍有该会话的对话文件（`.db`、`-wal`、`-shm`、`.pb`）。
+/// 有对话文件说明原生会话仍可能存在或运行，不能当作“仅剩残留”处理。
+fn native_data_exists(root: &Path, id: &str) -> anyhow::Result<bool> {
+    for product in PRODUCTS {
+        for suffix in [".db", ".db-wal", ".db-shm", ".pb"] {
+            if safe(root, &format!("{product}/conversations/{id}{suffix}"))?.try_exists()? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// 任一产品目录下是否有该会话的 `brain/<id>` 或 `annotations/<id>.pbtxt` 残留。
+fn residue_exists(root: &Path, id: &str) -> anyhow::Result<bool> {
+    for product in PRODUCTS {
+        for relative in [
+            format!("{product}/brain/{id}"),
+            format!("{product}/annotations/{id}.pbtxt"),
+        ] {
+            if safe(root, &relative)?.try_exists()? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(windows)]
 fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<TreeDigest> {
     use sha2::{Digest, Sha256};
@@ -718,13 +746,27 @@ fn resolve_scope(
     );
     let root = root.canonicalize()?;
     let (rows, databases) = rows(&root)?;
-    ensure!(
-        rows.contains_key(id),
-        "缺少原生会话索引，无法核对关联子会话"
-    );
+    // 「仅剩残留」的原生会话：摘要库已无该 ID 的行，且三个产品目录都没有对话 `.db`/`-wal`/`-shm`/`.pb`，
+    // 只可能剩 `brain/<id>`、`annotations/<id>.pbtxt` 或什么都没有。
+    // 用户要求（AGY-001）：扫描导入的 AGY 会话在原生索引与对话文件已缺失时仍须能被永久删除，
+    // 不能因缺索引永远停在 409。必须保留的约束：
+    // 1) 至少读到一个摘要库才能断言“索引缺失”，否则可能是环境/用户目录错误，仍拒绝；
+    // 2) 仍有对话文件却缺摘要行时无法确认是否在运行，仍拒绝（本分支不覆盖）；
+    // 3) 子会话由其他摘要行的 parent 字段发现，不依赖目标自身的行，仍按下方既有规则逐个核验；
+    // 4) 清理范围只限 `brain/<id>`、`annotations/<id>.pbtxt` 与索引文件中该 ID 的条目，占用以 presence 锁为准。
+    // 同步修改位置：`native_delete.py` 的 `prepare`（WSL 实现须保持同一规则）与产品规范“各实例统一永久删除”。
+    let mut orphans: Vec<String> = Vec::new();
+    if !rows.contains_key(id) {
+        ensure!(
+            !databases.is_empty() && !native_data_exists(&root, id)?,
+            "缺少原生会话索引，无法核对关联子会话"
+        );
+        orphans.push(id.to_owned());
+    }
     let mut ids = vec![id.to_owned()];
-    // 单轮 `/rewind` 清空重建新原生会话后，被替代的旧原生 ID 一并纳入同一删除计划；
-    // 若旧原生会话已被用户从外部删除且磁盘无任何残留文件则跳过，若磁盘仍有残留却缺索引则 Fail-Closed 拦截。
+    // 单轮 `/rewind` 清空重建新原生会话后，被替代的旧原生 ID 一并纳入同一删除计划：
+    // 有索引的按正常会话处理；缺索引时与目标同一规则——仍有对话文件则 Fail-Closed 拦截，
+    // 仅剩 brain/注释残留则按“仅剩残留”一并清理，磁盘上什么都没有则跳过。
     for extra in &normalized_extras {
         if rows.contains_key(extra) {
             if !ids.contains(extra) {
@@ -732,27 +774,15 @@ fn resolve_scope(
                 ids.push(extra.clone());
             }
         } else {
-            let mut residual = false;
-            for product in PRODUCTS {
-                for relative in [
-                    format!("{product}/conversations/{extra}.db"),
-                    format!("{product}/conversations/{extra}.pb"),
-                    format!("{product}/brain/{extra}"),
-                    format!("{product}/annotations/{extra}.pbtxt"),
-                ] {
-                    if safe(&root, &relative)?.try_exists()? {
-                        residual = true;
-                        break;
-                    }
-                }
-                if residual {
-                    break;
-                }
-            }
             ensure!(
-                !residual,
+                !native_data_exists(&root, extra)?,
                 "被替代的旧原生会话缺少索引，无法确认状态，本次未删除"
             );
+            if residue_exists(&root, extra)? && !ids.contains(extra) {
+                ensure!(ids.len() < 4096, "原生子会话关联重复、循环或过多");
+                ids.push(extra.clone());
+                orphans.push(extra.clone());
+            }
         }
     }
     let mut cursor = 0;
@@ -773,6 +803,23 @@ fn resolve_scope(
     let mut paths = Vec::new();
     let mut busy_ids = Vec::new();
     for id in &ids {
+        if orphans.contains(id) {
+            // 仅剩残留没有摘要行与对话库可核验执行状态，只能以 presence 锁判断是否仍被原生客户端持有；
+            // 被占用按忙碌处理，execute 阶段还会再独占一次 presence 锁。
+            let idle = presence_unoccupied(&root, id);
+            if !idle {
+                busy_ids.push(id.clone());
+            }
+            ensure!(!check_idle || idle, "会话或关联子会话仍在执行或状态未知");
+            if include_indexes {
+                // 路径对三个产品目录全部列出（不存在的在 prepare 时跳过），保证 prepare 与 execute 重算结果一致。
+                for product in PRODUCTS {
+                    paths.push(format!("{product}/brain/{id}"));
+                    paths.push(format!("{product}/annotations/{id}.pbtxt"));
+                }
+            }
+            continue;
+        }
         let mut owners = Vec::new();
         for product in PRODUCTS {
             if safe(&root, &format!("{product}/conversations/{id}.db"))?.try_exists()?
@@ -1624,6 +1671,374 @@ mod tests {
                 .join(format!("{}.db", ids[0]))
                 .exists()
         );
+    }
+
+    /// 为“仅剩残留”的会话补 brain、注释和两个索引中的条目；不创建摘要行和对话文件。
+    fn add_residue(data: &Path, id: &str) {
+        let logs = data.join("brain").join(id).join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("transcript.jsonl"), b"{\"ok\":true}\n").unwrap();
+        fs::write(data.join("annotations").join(format!("{id}.pbtxt")), b"a").unwrap();
+        let proto_path = data.join("jetbox_summaries_proto.pb");
+        let mut proto = fs::read(&proto_path).unwrap();
+        proto.extend(make_proto_entry(id));
+        fs::write(&proto_path, proto).unwrap();
+        let cache_path = data.join("cache/conversation_metadata.json");
+        let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        cache["conversations"][id] = json!({"summary":{"ID":id}});
+        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    }
+
+    fn add_summary_row(data: &Path, id: &str, parent: &str) {
+        let db = Connection::open(data.join("conversation_summaries.db")).unwrap();
+        db.execute(
+            "INSERT INTO conversation_summaries VALUES (?,?,0,'CASCADE_RUN_STATUS_IDLE',2,'antigravity-cli')",
+            params![id, parent],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn residue_only_session_without_index_or_conversation_files_can_be_deleted() {
+        // AGY-001：摘要行与对话文件都已缺失、只剩 brain/注释/索引条目的扫描导入会话必须能被永久删除。
+        let (_temp, root, ids) = build_tree_fixture(2, 2, 1);
+        let data = root.join("antigravity-cli");
+        let orphan = uuid::Uuid::new_v4().to_string();
+        add_residue(&data, &orphan);
+
+        let discovered = call(&root, json!({"action":"discover","nativeId":orphan}));
+        assert_eq!(discovered["ok"], true, "{discovered}");
+        assert_eq!(discovered["plan"]["ids"], json!([orphan]));
+        assert_eq!(discovered["plan"]["busyIds"], json!([]));
+
+        let prepared = call(&root, json!({"action":"prepare","nativeId":orphan}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        assert_eq!(prepared["plan"]["ids"], json!([orphan]));
+        let brain_key = format!("antigravity-cli/brain/{orphan}");
+        assert!(prepared["plan"]["brainTrees"].get(&brain_key).is_some());
+        assert!(
+            prepared["plan"]["files"]
+                .get(format!("antigravity-cli/annotations/{orphan}.pbtxt"))
+                .is_some()
+        );
+
+        let deleted = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert_eq!(
+            call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"],
+            true
+        );
+        assert!(!data.join("brain").join(&orphan).exists());
+        assert!(
+            !data
+                .join("annotations")
+                .join(format!("{orphan}.pbtxt"))
+                .exists()
+        );
+        assert!(
+            !fs::read_to_string(data.join("cache/conversation_metadata.json"))
+                .unwrap()
+                .contains(&orphan)
+        );
+        assert!(
+            !String::from_utf8_lossy(&fs::read(data.join("jetbox_summaries_proto.pb")).unwrap())
+                .contains(&orphan)
+        );
+        // 范围外的会话及其摘要行、对话文件、brain 不受影响。
+        for id in &ids {
+            assert!(data.join("conversations").join(format!("{id}.db")).exists());
+            assert!(data.join("brain").join(id).exists());
+        }
+        let db = Connection::open(data.join("conversation_summaries.db")).unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM conversation_summaries", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn session_with_nothing_on_disk_but_readable_index_is_removed_without_file_changes() {
+        let (_temp, root, ids) = build_tree_fixture(1, 1, 1);
+        let gone = uuid::Uuid::new_v4().to_string();
+        let prepared = call(&root, json!({"action":"prepare","nativeId":gone}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        assert_eq!(prepared["plan"]["ids"], json!([gone]));
+        let deleted = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert!(
+            root.join("antigravity-cli/conversations")
+                .join(format!("{}.db", ids[0]))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn missing_index_still_rejected_when_conversation_file_or_summary_database_is_absent() {
+        let (_temp, root, _ids) = build_tree_fixture(1, 1, 1);
+        let data = root.join("antigravity-cli");
+        // 仍有对话文件却没有摘要行：无法确认是否在运行，保持 Fail-Closed。
+        let with_db = uuid::Uuid::new_v4().to_string();
+        add_residue(&data, &with_db);
+        fs::write(
+            data.join("conversations").join(format!("{with_db}.db")),
+            b"db",
+        )
+        .unwrap();
+        for action in ["discover", "prepare"] {
+            let reply = call(&root, json!({"action":action,"nativeId":with_db}));
+            assert_eq!(reply["ok"], false, "{action}: {reply}");
+            assert!(
+                reply["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("缺少原生会话索引"),
+                "{reply}"
+            );
+        }
+        assert!(data.join("brain").join(&with_db).exists());
+
+        // 一个摘要库都读不到时无法断言“索引缺失”（可能是环境或用户目录错误），同样拒绝。
+        let temp = tempfile::tempdir().unwrap();
+        let bare = temp.path().join("gemini");
+        let lone = uuid::Uuid::new_v4().to_string();
+        fs::create_dir_all(bare.join("antigravity-cli/brain").join(&lone)).unwrap();
+        let reply = call(&bare, json!({"action":"prepare","nativeId":lone}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(bare.join("antigravity-cli/brain").join(&lone).exists());
+    }
+
+    #[test]
+    fn residue_only_session_held_by_presence_lock_is_rejected() {
+        let (_temp, root, _ids) = build_tree_fixture(1, 1, 1);
+        let data = root.join("antigravity-cli");
+        let orphan = uuid::Uuid::new_v4().to_string();
+        add_residue(&data, &orphan);
+        fs::create_dir_all(data.join("presence")).unwrap();
+        let held = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(data.join("presence").join(format!("{orphan}.lock")))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&held).unwrap();
+
+        let discovered = call(&root, json!({"action":"discover","nativeId":orphan}));
+        assert_eq!(discovered["ok"], true, "{discovered}");
+        assert_eq!(discovered["plan"]["busyIds"], json!([orphan]));
+        let prepared = call(&root, json!({"action":"prepare","nativeId":orphan}));
+        assert_eq!(prepared["ok"], false, "{prepared}");
+        assert!(data.join("brain").join(&orphan).exists());
+
+        fs2::FileExt::unlock(&held).unwrap();
+        drop(held);
+        let prepared = call(&root, json!({"action":"prepare","nativeId":orphan}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+    }
+
+    #[test]
+    fn residue_only_parent_still_deletes_children_under_existing_rules() {
+        // 子会话由其他摘要行的 parent 发现，不依赖目标自身的摘要行；子会话仍按既有规则整体删除。
+        let (_temp, root, _ids) = build_tree_fixture(1, 1, 1);
+        let data = root.join("antigravity-cli");
+        let orphan = uuid::Uuid::new_v4().to_string();
+        add_residue(&data, &orphan);
+        let child = uuid::Uuid::new_v4().to_string();
+        add_summary_row(&data, &child, &orphan);
+        fs::write(
+            data.join("conversations").join(format!("{child}.db")),
+            b"db",
+        )
+        .unwrap();
+        fs::create_dir_all(data.join("brain").join(&child)).unwrap();
+        fs::write(data.join("brain").join(&child).join("a.txt"), b"x").unwrap();
+
+        let prepared = call(&root, json!({"action":"prepare","nativeId":orphan}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        assert_eq!(prepared["plan"]["ids"], json!([orphan, child]));
+        let deleted = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert!(!data.join("brain").join(&orphan).exists());
+        assert!(!data.join("brain").join(&child).exists());
+        assert!(
+            !data
+                .join("conversations")
+                .join(format!("{child}.db"))
+                .exists()
+        );
+        let db = Connection::open(data.join("conversation_summaries.db")).unwrap();
+        let rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM conversation_summaries WHERE conversation_id=?",
+                [&child],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn superseded_id_with_residue_is_cleaned_but_with_conversation_file_is_rejected() {
+        let (_temp, root, ids) = build_tree_fixture(1, 1, 1);
+        let data = root.join("antigravity-cli");
+        let residue_only = uuid::Uuid::new_v4().to_string();
+        add_residue(&data, &residue_only);
+
+        let prepared = call(
+            &root,
+            json!({"action":"prepare","nativeId":ids[0],"extraNativeIds":[residue_only]}),
+        );
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        assert_eq!(prepared["plan"]["ids"], json!([ids[0], residue_only]));
+        let deleted = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        assert!(!data.join("brain").join(&residue_only).exists());
+        assert!(!data.join("brain").join(&ids[0]).exists());
+
+        let (_temp2, root2, ids2) = build_tree_fixture(1, 1, 1);
+        let data2 = root2.join("antigravity-cli");
+        let with_db = uuid::Uuid::new_v4().to_string();
+        add_residue(&data2, &with_db);
+        fs::write(
+            data2.join("conversations").join(format!("{with_db}.pb")),
+            b"pb",
+        )
+        .unwrap();
+        let rejected = call(
+            &root2,
+            json!({"action":"prepare","nativeId":ids2[0],"extraNativeIds":[with_db]}),
+        );
+        assert_eq!(rejected["ok"], false, "{rejected}");
+        assert!(data2.join("brain").join(&with_db).exists());
+    }
+
+    /// 与 `scripts/session-deletion.test.py` 读同一份夹具：本机（Rust）与 WSL（Python）两套实现
+    /// 对同一目录必须给出相同的计划（ids、单文件、brain 目录）或相同的拒绝原因。
+    /// 修改任一实现的计划规则时必须同步另一套并更新夹具；夹具说明见 JSON 的“说明”字段。
+    #[test]
+    fn prepare_matches_shared_fixture() {
+        let spec: Value = serde_json::from_str(include_str!(
+            "../../../../scripts/fixtures/session-deletion/agy-prepare-cases.json"
+        ))
+        .unwrap();
+        let ids = spec["ids"].as_object().unwrap();
+        let sub = |text: &str| {
+            let mut out = text.to_owned();
+            for (key, value) in ids {
+                out = out.replace(&format!("{{{key}}}"), value.as_str().unwrap());
+            }
+            out
+        };
+        let sorted_keys = |value: &Value| -> Vec<String> {
+            let mut keys: Vec<String> = value
+                .as_object()
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default();
+            keys.sort();
+            keys
+        };
+        for case in spec["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("gemini");
+            fs::create_dir_all(&root).unwrap();
+            for (product, rows) in case["summaries"].as_object().unwrap() {
+                let dir = root.join(product);
+                fs::create_dir_all(&dir).unwrap();
+                let db = Connection::open(dir.join("conversation_summaries.db")).unwrap();
+                db.execute_batch(
+                    "CREATE TABLE conversation_summaries (
+                        conversation_id TEXT PRIMARY KEY,
+                        parent_conversation_id TEXT,
+                        not_fully_idle INTEGER,
+                        status TEXT,
+                        step_count INTEGER,
+                        app_data_dir TEXT
+                    )",
+                )
+                .unwrap();
+                for row in rows.as_array().unwrap() {
+                    let id = ids[row["id"].as_str().unwrap()].as_str().unwrap();
+                    let parent = row["parent"]
+                        .as_str()
+                        .filter(|parent| !parent.is_empty())
+                        .map_or("", |parent| ids[parent].as_str().unwrap());
+                    db.execute(
+                        "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?)",
+                        params![
+                            id,
+                            parent,
+                            row["busy"].as_i64().unwrap(),
+                            row["status"].as_str().unwrap(),
+                            row["steps"].as_i64().unwrap(),
+                            row["source"].as_str().unwrap()
+                        ],
+                    )
+                    .unwrap();
+                }
+            }
+            for relative in case["files"].as_array().unwrap() {
+                let path = root.join(sub(relative.as_str().unwrap()));
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"x").unwrap();
+            }
+            let mut request = json!({
+                "action": "prepare",
+                "nativeId": ids[case["target"].as_str().unwrap()],
+            });
+            if let Some(extra) = case.get("extra").and_then(Value::as_array) {
+                request["extraNativeIds"] = json!(
+                    extra
+                        .iter()
+                        .map(|key| ids[key.as_str().unwrap()].clone())
+                        .collect::<Vec<_>>()
+                );
+            }
+            let reply = call(&root, request);
+            let expect = &case["expect"];
+            if expect["ok"] == true {
+                assert_eq!(reply["ok"], true, "{name}: {reply}");
+                let expected_ids: Vec<Value> = expect["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|key| ids[key.as_str().unwrap()].clone())
+                    .collect();
+                assert_eq!(reply["plan"]["ids"], json!(expected_ids), "{name}");
+                let mut expected_files: Vec<String> = expect["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| sub(item.as_str().unwrap()))
+                    .collect();
+                expected_files.sort();
+                assert_eq!(
+                    sorted_keys(&reply["plan"]["files"]),
+                    expected_files,
+                    "{name}"
+                );
+                let mut expected_trees: Vec<String> = expect["brainTrees"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| sub(item.as_str().unwrap()))
+                    .collect();
+                expected_trees.sort();
+                assert_eq!(
+                    sorted_keys(&reply["plan"]["brainTrees"]),
+                    expected_trees,
+                    "{name}"
+                );
+            } else {
+                assert_eq!(reply["ok"], false, "{name}: {reply}");
+                let expected = expect["message"].as_str().unwrap();
+                assert!(
+                    reply["message"].as_str().unwrap().contains(expected),
+                    "{name}: {reply}"
+                );
+            }
+        }
     }
 
     #[cfg(windows)]

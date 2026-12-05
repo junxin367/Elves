@@ -132,6 +132,13 @@ def filter_index(kind, data, ids):
     return (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
 
 
+def claude_index_mentions(data, sid):
+    # 项目 sessions-index.json 是否记录了该会话；claude-index 过滤会重排格式，不能用“过滤后字节不同”判断。
+    value = json.loads(data)
+    require(isinstance(value.get("entries"), list), "Claude 会话索引格式无效")
+    return any(isinstance(row, dict) and row.get("sessionId") == sid for row in value["entries"])
+
+
 def agy_presence_unoccupied(root, sid):
     for product in PRODUCTS:
         try:
@@ -242,6 +249,24 @@ def agy_rows(root):
     return rows, databases
 
 
+def agy_native_data_exists(root, sid):
+    # 任一产品目录仍有对话文件（.db/-wal/-shm/.pb）时，原生会话仍可能存在或运行，不能当作“仅剩残留”。
+    return any(
+        safe(root, product + "/conversations/" + sid + suffix).exists()
+        for product in PRODUCTS
+        for suffix in (".db", ".db-wal", ".db-shm", ".pb")
+    )
+
+
+def agy_residue_exists(root, sid):
+    # 是否有 brain/<id> 或 annotations/<id>.pbtxt 残留。
+    return any(
+        safe(root, product + tail).exists()
+        for product in PRODUCTS
+        for tail in ("/brain/" + sid, "/annotations/" + sid + ".pbtxt")
+    )
+
+
 def scan_brain_tree(root_dir, file_counter):
     hasher = hashlib.sha256()
     tree_files = 0
@@ -322,45 +347,86 @@ def prepare(backend, root, sid, check_idle=True, extra_ids=None):
     paths, indexes, ids, busy_ids = [], [], [sid], []
     if backend == "claude":
         projects = safe(root, "projects")
+        # 用户要求（AGY-001 扩展到所有实例）：Elves 里仍有记录、原生 `<id>.jsonl` 已被外部清理的 Claude 会话
+        # 仍须能被永久删除，不能因找不到会话文件永远停在“无法唯一定位”。必须保留的约束
+        # （与 Rust 实现 `claude::prepare_in` 保持一致）：
+        # 1) `projects` 目录必须存在，否则可能是环境或用户目录错误，仍拒绝；
+        # 2) 多个项目目录下都有同名 jsonl 仍拒绝（无法确定归属）；
+        # 3) 仅剩残留时清理范围只限各项目目录下的 `<id>` 子代理目录、tasks/file-history/session-env/debug/todos 中该 ID 的残留，
+        #    以及确实记录了该 ID 的项目 `sessions-index.json` 条目和 `history.jsonl` 条目；占用仍由原生进程登记核对。
+        require(projects.is_dir(), "无法唯一定位 Claude 原生会话，未删除")
         logs = list(projects.glob("*/" + sid + ".jsonl"))
-        require(len(logs) == 1, "无法唯一定位 Claude 原生会话，未删除")
-        parent = logs[0].parent
-        paths += [str(logs[0].relative_to(root)), str((parent / sid).relative_to(root))]
+        require(len(logs) <= 1, "无法唯一定位 Claude 原生会话，未删除")
+        project_indexes = []
+        if logs:
+            parent = logs[0].parent
+            paths += [str(logs[0].relative_to(root)), str((parent / sid).relative_to(root))]
+            project_indexes.append(parent / "sessions-index.json")
+        else:
+            for project in sorted(projects.iterdir()):
+                if project.is_symlink() or not project.is_dir():
+                    continue
+                paths.append(str((project / sid).relative_to(root)))
+                index = project / "sessions-index.json"
+                if index.exists() and claude_index_mentions(read(index), sid):
+                    project_indexes.append(index)
         paths += [str((root / name / sid).relative_to(root)) for name in ("tasks", "file-history", "session-env")]
         paths += ["debug/" + sid + ".txt"]
         paths += [str(p.relative_to(root)) for p in safe(root, "todos").glob(sid + "-*.json")]
-        for path, kind in [(parent / "sessions-index.json", "claude-index"), (root / "history.jsonl", "jsonl")]:
+        for path, kind in [(index, "claude-index") for index in project_indexes] + [(root / "history.jsonl", "jsonl")]:
             if path.exists():
                 indexes.append({"path": str(path.relative_to(root)), "kind": kind})
         databases = []
     else:
         rows, databases = agy_rows(root)
-        require(sid in rows, "缺少原生会话索引，无法核对关联子会话")
-        # 单轮 `/rewind` 清空重建新原生会话后，被替代的旧原生 ID 一并纳入同一删除计划；
-        # 若旧原生会话已从外部删除且磁盘无残留文件则跳过，有残留却缺索引则拒绝删除。
+        # 「仅剩残留」的原生会话：摘要库已无该 ID 的行，且三个产品目录都没有对话文件，
+        # 只可能剩 brain/<id>、annotations/<id>.pbtxt 或什么都没有。
+        # 用户要求（AGY-001）：扫描导入的 AGY 会话在原生索引与对话文件已缺失时仍须能被永久删除。
+        # 必须保留的约束（与 Rust 实现 `resolve_scope` 保持一致）：
+        # 1) 至少读到一个摘要库才能断言“索引缺失”，否则可能是环境/用户目录错误，仍拒绝；
+        # 2) 仍有对话文件却缺摘要行时无法确认是否在运行，仍拒绝；
+        # 3) 子会话由其他摘要行的 parent 发现，不依赖目标自身的行，仍逐个核验；
+        # 4) 清理范围只限 brain/<id>、annotations/<id>.pbtxt 与索引文件中该 ID 的条目，占用以 presence 锁为准。
+        orphans = []
+        if sid not in rows:
+            require(
+                bool(databases) and not agy_native_data_exists(root, sid),
+                "缺少原生会话索引，无法核对关联子会话",
+            )
+            orphans.append(sid)
+        # 单轮 `/rewind` 清空重建新原生会话后，被替代的旧原生 ID 一并纳入同一删除计划：
+        # 有索引的按正常会话处理；缺索引时与目标同一规则——仍有对话文件则拒绝，
+        # 仅剩 brain/注释残留则一并清理，磁盘上什么都没有则跳过。
         for extra in normalized_extras:
             if extra in rows:
                 if extra not in ids:
                     require(len(ids) < LIMIT, "原生子会话关联重复、循环或过多")
                     ids.append(extra)
             else:
-                residual = any(
-                    safe(root, product + tail).exists()
-                    for product in PRODUCTS
-                    for tail in (
-                        "/conversations/" + extra + ".db",
-                        "/conversations/" + extra + ".pb",
-                        "/brain/" + extra,
-                        "/annotations/" + extra + ".pbtxt",
-                    )
+                require(
+                    not agy_native_data_exists(root, extra),
+                    "被替代的旧原生会话缺少索引，无法确认状态，本次未删除",
                 )
-                require(not residual, "被替代的旧原生会话缺少索引，无法确认状态，本次未删除")
+                if agy_residue_exists(root, extra) and extra not in ids:
+                    require(len(ids) < LIMIT, "原生子会话关联重复、循环或过多")
+                    ids.append(extra)
+                    orphans.append(extra)
         for current in ids:
             for child, copies in sorted(rows.items()):
                 if any(row["parent"] == current for row in copies):
                     require(child not in ids and len(ids) < LIMIT, "原生子会话关联重复、循环或过多")
                     ids.append(child)
         for current in ids:
+            if current in orphans:
+                # 仅剩残留没有摘要行与对话库可核验执行状态，只能以 presence 锁判断是否仍被原生客户端持有。
+                idle = agy_presence_unoccupied(root, current)
+                if not idle:
+                    busy_ids.append(current)
+                require(not check_idle or idle, "会话或关联子会话仍在执行或状态未知")
+                if check_idle:
+                    for product in PRODUCTS:
+                        paths += [product + "/brain/" + current, product + "/annotations/" + current + ".pbtxt"]
+                continue
             owners = []
             for product in PRODUCTS:
                 if any(safe(root, product + "/conversations/" + current + ext).exists() for ext in (".db", ".pb")):

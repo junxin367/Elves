@@ -181,6 +181,18 @@ fn filter_index(kind: &str, data: &[u8], ids: &HashSet<&str>) -> anyhow::Result<
     bail!("不支持的 Claude 索引类型：{kind}")
 }
 
+/// 项目 `sessions-index.json` 是否记录了该会话；`claude-index` 过滤会重排格式，不能用“过滤后字节不同”判断。
+fn claude_index_mentions(data: &[u8], sid: &str) -> anyhow::Result<bool> {
+    let value: Value = serde_json::from_slice(data).context("Claude 会话索引格式无效")?;
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .context("Claude 会话索引格式无效")?;
+    Ok(entries
+        .iter()
+        .any(|row| row.get("sessionId").and_then(Value::as_str) == Some(sid)))
+}
+
 fn canonical_root(root: &Path) -> anyhow::Result<PathBuf> {
     let meta = fs::symlink_metadata(root).context("原生会话目录不存在，未删除")?;
     ensure!(!is_link_meta(&meta), "原生会话目录是符号链接，未删除");
@@ -241,18 +253,50 @@ pub(crate) fn prepare_in(root: &Path, sid: &str) -> anyhow::Result<Value> {
             }
         }
     }
-    ensure!(logs.len() == 1, "无法唯一定位 Claude 原生会话，未删除");
-    let log_path = &logs[0];
-    let parent = log_path.parent().context("无法定位会话所属项目目录")?;
-
-    let mut paths: Vec<String> = vec![
-        rel_slash(log_path, &root)?,
-        rel_slash(&parent.join(sid), &root)?,
+    // 用户要求（AGY-001 扩展到所有实例）：Elves 里仍有记录、原生 `<id>.jsonl` 已被外部清理的 Claude 会话
+    // 仍须能被永久删除，不能因找不到会话文件永远停在“无法唯一定位”。必须保留的约束
+    // （与 `native_delete.py` 的 Claude 分支保持一致，共享夹具 `scripts/fixtures/session-deletion/claude-prepare-cases.json`）：
+    // 1) `projects` 目录必须存在（上方已校验），否则可能是环境或用户目录错误，仍拒绝；
+    // 2) 多个项目目录下都有同名 jsonl 仍拒绝（无法确定归属）；
+    // 3) 仅剩残留时清理范围只限各项目目录下的 `<id>` 子代理目录、tasks/file-history/session-env/debug/todos 中该 ID 的残留，
+    //    以及确实记录了该 ID 的项目 `sessions-index.json` 条目和 `history.jsonl` 条目；占用仍由原生进程登记核对。
+    ensure!(logs.len() <= 1, "无法唯一定位 Claude 原生会话，未删除");
+    let mut paths: Vec<String> = Vec::new();
+    let mut project_indexes: Vec<PathBuf> = Vec::new();
+    if let Some(log_path) = logs.first() {
+        let parent = log_path.parent().context("无法定位会话所属项目目录")?;
+        paths.push(rel_slash(log_path, &root)?);
+        paths.push(rel_slash(&parent.join(sid), &root)?);
+        project_indexes.push(parent.join("sessions-index.json"));
+    } else {
+        let mut project_dirs: Vec<PathBuf> = fs::read_dir(&projects)?
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        project_dirs.sort();
+        for dir in project_dirs {
+            let Ok(meta) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if is_link_meta(&meta) || !meta.is_dir() {
+                continue;
+            }
+            paths.push(rel_slash(&dir.join(sid), &root)?);
+            let index = dir.join("sessions-index.json");
+            if index.exists() {
+                let checked = safe_path(&root, &rel_slash(&index, &root)?)?;
+                if claude_index_mentions(&read_index(&checked)?, sid)? {
+                    project_indexes.push(index);
+                }
+            }
+        }
+    }
+    paths.extend([
         format!("tasks/{sid}"),
         format!("file-history/{sid}"),
         format!("session-env/{sid}"),
         format!("debug/{sid}.txt"),
-    ];
+    ]);
 
     let todos_dir = safe_path(&root, "todos")?;
     if todos_dir.is_dir() {
@@ -273,12 +317,13 @@ pub(crate) fn prepare_in(root: &Path, sid: &str) -> anyhow::Result<Value> {
     }
 
     let mut indexes: Vec<Value> = Vec::new();
-    let sessions_index = parent.join("sessions-index.json");
-    if sessions_index.exists() {
-        indexes.push(json!({
-            "path": rel_slash(&sessions_index, &root)?,
-            "kind": "claude-index",
-        }));
+    for sessions_index in &project_indexes {
+        if sessions_index.exists() {
+            indexes.push(json!({
+                "path": rel_slash(sessions_index, &root)?,
+                "kind": "claude-index",
+            }));
+        }
     }
     let history_jsonl = root.join("history.jsonl");
     if history_jsonl.exists() {
@@ -599,5 +644,135 @@ mod tests {
         let hist = fs::read_to_string(root.join("history.jsonl")).unwrap();
         assert!(!hist.contains(sid));
         assert!(hist.contains(other));
+    }
+
+    /// 与 `scripts/session-deletion.test.py` 读同一份夹具：本机（Rust）与 WSL（Python）两套实现
+    /// 对同一目录必须给出相同的计划（ids、文件、索引）或相同的拒绝原因。
+    /// 修改任一实现的计划规则时必须同步另一套并更新夹具；夹具说明见 JSON 的“说明”字段。
+    #[test]
+    fn prepare_matches_shared_fixture() {
+        let spec: Value = serde_json::from_str(include_str!(
+            "../../../../scripts/fixtures/session-deletion/claude-prepare-cases.json"
+        ))
+        .unwrap();
+        let ids = spec["ids"].as_object().unwrap();
+        let sub = |text: &str| {
+            let mut out = text.to_owned();
+            for (key, value) in ids {
+                out = out.replace(&format!("{{{key}}}"), value.as_str().unwrap());
+            }
+            out
+        };
+        let sorted = |mut items: Vec<String>| {
+            items.sort();
+            items
+        };
+        for case in spec["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            for item in case["files"].as_array().unwrap() {
+                let (relative, content) = match item.as_str() {
+                    Some(path) => (path, "x"),
+                    None => (
+                        item["path"].as_str().unwrap(),
+                        item["content"].as_str().unwrap(),
+                    ),
+                };
+                let path = root.join(sub(relative));
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, sub(content)).unwrap();
+            }
+            let sid = ids[case["target"].as_str().unwrap()].as_str().unwrap();
+            let outcome = prepare_in(root, sid);
+            let expect = &case["expect"];
+            if expect["ok"] == true {
+                let plan = outcome.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                let expected_ids: Vec<Value> = expect["ids"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|key| ids[key.as_str().unwrap()].clone())
+                    .collect();
+                assert_eq!(plan["ids"], json!(expected_ids), "{name}");
+                let expected = |key: &str| {
+                    sorted(
+                        expect[key]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|item| sub(item.as_str().unwrap()))
+                            .collect(),
+                    )
+                };
+                assert_eq!(
+                    sorted(plan["files"].as_object().unwrap().keys().cloned().collect()),
+                    expected("files"),
+                    "{name}"
+                );
+                assert_eq!(
+                    sorted(
+                        plan["indexes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|index| index["path"].as_str().unwrap().to_owned())
+                            .collect()
+                    ),
+                    expected("indexes"),
+                    "{name}"
+                );
+            } else {
+                let failure = outcome.expect_err(name);
+                let expected = expect["message"].as_str().unwrap();
+                assert!(
+                    format!("{failure:#}").contains(expected),
+                    "{name}: {failure:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn residue_only_claude_session_without_jsonl_can_be_deleted() {
+        // 原生 jsonl 已被外部清理、Elves 里仍有记录的会话：清理残留与索引条目，其他会话与项目文件不受影响。
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let proj = root.join("projects").join("E--demo");
+        fs::create_dir_all(proj.join(sid).join("subagents")).unwrap();
+        fs::create_dir_all(root.join("tasks").join(sid)).unwrap();
+        fs::write(
+            proj.join(sid).join("subagents").join("agent-a1.jsonl"),
+            "{}\n",
+        )
+        .unwrap();
+        fs::write(root.join("tasks").join(sid).join("t.json"), "{}").unwrap();
+        fs::write(proj.join(format!("{other}.jsonl")), "{\"type\":\"user\"}\n").unwrap();
+        fs::write(
+            proj.join("sessions-index.json"),
+            json!({"entries":[{"sessionId":sid},{"sessionId":other,"keep":true}]}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("history.jsonl"),
+            format!("{{\"sessionId\":\"{sid}\"}}\n{{\"sessionId\":\"{other}\"}}\n"),
+        )
+        .unwrap();
+
+        let plan = prepare_in(root, sid).unwrap();
+        let outcome = delete_in(root, &plan);
+        assert_eq!(outcome["ok"], true, "{outcome}");
+        assert!(verify_in(root, &plan).unwrap());
+        assert!(!proj.join(sid).exists());
+        assert!(!root.join("tasks").join(sid).exists());
+        assert!(proj.join(format!("{other}.jsonl")).exists());
+        let index: Value =
+            serde_json::from_str(&fs::read_to_string(proj.join("sessions-index.json")).unwrap())
+                .unwrap();
+        assert_eq!(index["entries"], json!([{"sessionId":other,"keep":true}]));
+        let history = fs::read_to_string(root.join("history.jsonl")).unwrap();
+        assert!(!history.contains(sid) && history.contains(other));
     }
 }

@@ -233,7 +233,7 @@ impl Antigravity {
                 .await?;
         }
         let native_id_count = native_ids.len();
-        let mut record = Record {
+        let record = Record {
             thread_id: c.id.clone(),
             instance_id: c.config.instance_id(),
             thread_ids: affected.iter().map(|c| c.id.clone()).collect(),
@@ -245,50 +245,8 @@ impl Antigravity {
             environment: serde_json::to_value(&c.config)?,
             payload_hash: crate::hash(&json!(["deleteThread", payload]).to_string()),
         };
-        authorization.check().await?;
-        self.deletions
-            .save_async(record.clone())
-            .await
-            .map_err(|e| error(503, format!("无法保存删除意图，本次未删除：{e}")))?;
-        let execute_started = Instant::now();
-        let reply = self
-            .native_delete_call(
-                &c.config,
-                json!({
-                    "backend": "antigravity",
-                    "action": "delete",
-                    "plan": record.plan,
-                    "deferTrashCleanup": c.config.is_local(),
-                }),
-            )
-            .await
-            .map_err(|e| permanent::unknown(format!("原生删除结果未知：{e}")))?;
-        let execute_ms = execute_started.elapsed().as_millis() as u64;
-        if reply["ok"] != true || reply["deleted"] != true {
-            if reply["changed"] == false {
-                self.deletions
-                    .remove_unsent_async(&c.id)
-                    .await
-                    .map_err(|e| permanent::unknown(e.to_string()))?;
-                return Err(error(
-                    409,
-                    reply["message"].as_str().unwrap_or("原生会话未删除"),
-                ));
-            }
-            return Err(permanent::unknown(
-                reply["message"].as_str().unwrap_or("原生删除结果未知"),
-            ));
-        }
-        let deferred_trash = reply["deferredTrash"] == true;
-        record.state = "deleted".into();
-        record.plan = Value::Null;
-        self.deletions
-            .save_async(record.clone())
-            .await
-            .map_err(|e| permanent::unknown(e.to_string()))?;
-        let finish_started = Instant::now();
-        let result = self.finish_permanent_deletion(record).await;
-        let finish_ms = finish_started.elapsed().as_millis() as u64;
+        let done = permanent::run(self.as_ref(), record, authorization).await?;
+        let deferred_trash = done.reply["deferredTrash"] == true;
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "antigravity.permanent_deletion_timing",
             json!({
@@ -299,16 +257,67 @@ impl Antigravity {
                 "discoverLockWaitMs": discover_lock_wait_ms,
                 "closeIdleMs": close_idle_ms,
                 "prepareMs": prepare_ms,
-                "executeMs": execute_ms,
-                "finishMs": finish_ms,
+                "executeMs": done.native_ms,
+                "finishMs": done.finish_ms,
                 "totalMs": total_started.elapsed().as_millis() as u64,
                 "deferredTrash": deferred_trash,
             }),
         );
-        Ok(result)
+        Ok(done.result)
     }
 
-    async fn finish_permanent_deletion(&self, mut record: Record) -> Value {
+    pub(super) async fn reconcile_deletion(&self, record: Record) -> anyhow::Result<Value> {
+        permanent::reconcile(self, record).await
+    }
+
+    pub(crate) async fn recover_delete_receipt(
+        &self,
+        receipt: &crate::Receipt,
+        value: Value,
+    ) -> Value {
+        permanent::recover_receipt(self, receipt, value).await
+    }
+
+    /// 保护记录里保存的环境必须与记录所属实例一致，避免用别的实例的路径执行或核对删除。
+    fn deletion_config(record: &Record) -> anyhow::Result<EnvConfig> {
+        let config: EnvConfig = serde_json::from_value(record.environment.clone())?;
+        anyhow::ensure!(
+            config.instance_id() == record.instance_id,
+            "删除回执所属实例不匹配"
+        );
+        Ok(config)
+    }
+}
+
+impl permanent::Backend for Antigravity {
+    fn store(&self) -> &permanent::Store {
+        &self.deletions
+    }
+
+    async fn native_delete(&self, record: &Record) -> anyhow::Result<Value> {
+        let config = Self::deletion_config(record)?;
+        self.native_delete_call(
+            &config,
+            json!({
+                "backend": "antigravity",
+                "action": "delete",
+                "plan": record.plan,
+                "deferTrashCleanup": config.is_local(),
+            }),
+        )
+        .await
+    }
+
+    async fn native_verify(&self, record: &Record) -> anyhow::Result<Value> {
+        let config = Self::deletion_config(record)?;
+        self.native_delete_call(
+            &config,
+            json!({"backend":"antigravity","action":"verify","plan":record.plan}),
+        )
+        .await
+    }
+
+    async fn clean_local(&self, record: &Record) -> bool {
         let mut saved = self.saved.lock().await;
         let ids: Vec<String> = saved
             .conversations
@@ -348,60 +357,6 @@ impl Antigravity {
             self.subagent_discovery_cache.lock().await.remove(id);
             self.publish(json!({"method":"thread/deleted","params":{"threadId":id}}));
         }
-        if !partial {
-            record.state = "cleaned".into();
-            record.plan = Value::Null;
-            partial = self.deletions.save_async(record.clone()).await.is_err();
-        }
-        permanent::result(&record.thread_id, partial)
-    }
-
-    pub(super) async fn reconcile_deletion(&self, mut record: Record) -> anyhow::Result<Value> {
-        if record.state == "pending" {
-            let config: EnvConfig = serde_json::from_value(record.environment.clone())?;
-            anyhow::ensure!(
-                config.instance_id() == record.instance_id,
-                "删除回执所属实例不匹配"
-            );
-            let value = self
-                .native_delete_call(
-                    &config,
-                    json!({"backend":"antigravity","action":"verify","plan":record.plan}),
-                )
-                .await?;
-            if value["ok"] != true || value["deleted"] != true {
-                return Err(permanent::unknown(
-                    value["message"]
-                        .as_str()
-                        .unwrap_or("原生删除尚未全部确认，请核对原会话；不会重发删除"),
-                ));
-            }
-            record.state = "deleted".into();
-            record.plan = Value::Null;
-            self.deletions.save_async(record.clone()).await?;
-        }
-        Ok(self.finish_permanent_deletion(record).await)
-    }
-
-    pub(crate) async fn recover_delete_receipt(
-        &self,
-        receipt: &crate::Receipt,
-        value: Value,
-    ) -> Value {
-        if self.deletions.receipt_record(receipt).is_none() {
-            return value;
-        }
-        let Ok(_serial) = self.deletions.serial.try_lock() else {
-            return value;
-        };
-        let Some(record) = self.deletions.receipt_record(receipt) else {
-            return value;
-        };
-        match self.reconcile_deletion(record).await {
-            Ok(result) => {
-                json!({"requestId":receipt.request_id,"state":"completed","result":result})
-            }
-            Err(_) => value,
-        }
+        !partial
     }
 }

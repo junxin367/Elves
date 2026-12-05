@@ -207,6 +207,145 @@ impl Store {
     }
 }
 
+/// 原生删除的后端适配。永久删除的事务骨架（落盘意图、应答分类、状态推进、对账、回执恢复）统一在本模块，
+/// 后端只提供与原生数据相关的三件事。新增实例时实现本 trait，不得再复制一份骨架；
+/// Claude 与 Antigravity 已接入，Codex 使用原生 `thread/delete` RPC 与独立的保护记录，不适用本骨架。
+///
+/// 保持的约束（用户要求，见产品规范“各实例统一永久删除”）：先落盘意图再派发唯一一次原生删除；
+/// 结果未知只核对原计划、绝不重发；原生确认删除后才清理 Elves 缓存，缓存清理失败明确报告部分完成。
+pub(crate) trait Backend: Sync {
+    fn store(&self) -> &Store;
+    /// 按已落盘的 `record.plan` 执行原生删除，返回原生回执（`ok / deleted / changed / message`）；
+    /// 返回 Err 一律视为结果未知。
+    fn native_delete(
+        &self,
+        record: &Record,
+    ) -> impl std::future::Future<Output = anyhow::Result<Value>> + Send;
+    /// 只读核对 `record.plan` 描述的原生数据是否已全部删除（`ok / deleted / message`）。
+    fn native_verify(
+        &self,
+        record: &Record,
+    ) -> impl std::future::Future<Output = anyhow::Result<Value>> + Send;
+    /// 原生历史确认删除后清理 Elves 缓存与会话状态并通知前端；返回 false 表示本地状态保存失败（部分完成）。
+    fn clean_local(&self, record: &Record) -> impl std::future::Future<Output = bool> + Send;
+}
+
+/// 一次永久删除的完成结果；`reply` 与耗时供后端写诊断日志。
+pub(crate) struct Completed {
+    pub result: Value,
+    pub reply: Value,
+    pub native_ms: u64,
+    pub finish_ms: u64,
+}
+
+/// 调用方须已持有 `store.serial`，并已完成与后端相关的预检（空闲、占用、关联会话锁）后构造 `record`（state 为 pending）。
+pub(crate) async fn run<B: Backend>(
+    backend: &B,
+    mut record: Record,
+    authorization: &super::HarnessAuthorization,
+) -> anyhow::Result<Completed> {
+    authorization.check().await?;
+    backend
+        .store()
+        .save_async(record.clone())
+        .await
+        .map_err(|e| super::ApiError::new(503, format!("无法保存删除意图，本次未删除：{e}")))?;
+    let native_started = std::time::Instant::now();
+    let reply = backend
+        .native_delete(&record)
+        .await
+        .map_err(|e| unknown(format!("原生删除结果未知：{e}")))?;
+    let native_ms = native_started.elapsed().as_millis() as u64;
+    if reply["ok"] != true || reply["deleted"] != true {
+        if reply["changed"] == false {
+            // 原生端确认尚未改动任何数据：解除本次保护，不留下“待核对”记录。
+            backend
+                .store()
+                .remove_unsent_async(&record.thread_id)
+                .await
+                .map_err(|e| unknown(e.to_string()))?;
+            return Err(super::ApiError::new(
+                409,
+                reply["message"].as_str().unwrap_or("原生会话未删除"),
+            )
+            .into());
+        }
+        return Err(unknown(
+            reply["message"].as_str().unwrap_or("原生删除结果未知"),
+        ));
+    }
+    record.state = "deleted".into();
+    record.plan = Value::Null;
+    backend
+        .store()
+        .save_async(record.clone())
+        .await
+        .map_err(|e| unknown(e.to_string()))?;
+    let finish_started = std::time::Instant::now();
+    let result = finish(backend, record).await;
+    Ok(Completed {
+        result,
+        reply,
+        native_ms,
+        finish_ms: finish_started.elapsed().as_millis() as u64,
+    })
+}
+
+async fn finish<B: Backend>(backend: &B, mut record: Record) -> Value {
+    let mut partial = !backend.clean_local(&record).await;
+    if !partial {
+        record.state = "cleaned".into();
+        record.plan = Value::Null;
+        partial = backend.store().save_async(record.clone()).await.is_err();
+    }
+    result(&record.thread_id, partial)
+}
+
+/// 按原保存的计划只读核对 pending 记录；确认删除后补齐本地清理。不会重发删除。
+pub(crate) async fn reconcile<B: Backend>(
+    backend: &B,
+    mut record: Record,
+) -> anyhow::Result<Value> {
+    if record.state == "pending" {
+        let value = backend.native_verify(&record).await?;
+        if value["ok"] != true || value["deleted"] != true {
+            return Err(unknown(
+                value["message"]
+                    .as_str()
+                    .unwrap_or("原生删除尚未全部确认，请核对原会话；不会重发删除"),
+            ));
+        }
+        record.state = "deleted".into();
+        record.plan = Value::Null;
+        backend.store().save_async(record.clone()).await?;
+    }
+    Ok(finish(backend, record).await)
+}
+
+/// 用同一设备、同一请求和同一摘要的删除记录恢复回执；删除串行锁被占用或记录不存在时原样返回。
+pub(crate) async fn recover_receipt<B: Backend>(
+    backend: &B,
+    receipt: &super::Receipt,
+    value: Value,
+) -> Value {
+    let store = backend.store();
+    if store.receipt_record(receipt).is_none() {
+        return value;
+    }
+    let Ok(_serial) = store.serial.try_lock() else {
+        return value;
+    };
+    let Some(record) = store.receipt_record(receipt) else {
+        return value;
+    };
+    match reconcile(backend, record).await {
+        Ok(result) => {
+            json!({"requestId":receipt.request_id,"state":"completed","result":result})
+        }
+        Err(_) => value,
+    }
+}
+
 pub(crate) fn result(id: &str, partial: bool) -> Value {
     let mut result = json!({"ok":true,"threadId":id,"deleted":true,
         "status":if partial {"partial"} else {"permanently_deleted"}});

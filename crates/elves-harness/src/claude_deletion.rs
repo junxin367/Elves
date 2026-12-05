@@ -93,7 +93,7 @@ impl Claude {
         }
         Self::deletion_idle(&self.conversation(&c.id).await?)?;
         let plan = self.deletion_plan(c).await?;
-        let mut record = Record {
+        let record = Record {
             thread_id: c.id.clone(),
             instance_id: c.config.instance_id(),
             thread_ids: vec![c.id.clone()],
@@ -105,50 +105,73 @@ impl Claude {
             environment: serde_json::to_value(&c.config)?,
             payload_hash: crate::hash(&json!(["deleteThread", payload]).to_string()),
         };
-        authorization.check().await?;
-        self.deletions
-            .save_async(record.clone())
-            .await
-            .map_err(|e| error(503, &format!("无法保存删除意图，本次未删除：{e}")))?;
-        let reply = if c.config.is_local() {
+        Ok(permanent::run(self.as_ref(), record, authorization)
+            .await?
+            .result)
+    }
+
+    pub(super) async fn reconcile_deletion(&self, record: Record) -> anyhow::Result<Value> {
+        permanent::reconcile(self, record).await
+    }
+
+    pub(crate) async fn recover_delete_receipt(
+        &self,
+        receipt: &crate::Receipt,
+        value: Value,
+    ) -> Value {
+        permanent::recover_receipt(self, receipt, value).await
+    }
+
+    /// 保护记录里保存的环境必须与记录所属实例一致，避免用别的实例的路径执行或核对删除。
+    fn deletion_config(record: &Record) -> anyhow::Result<WslConfig> {
+        let config: WslConfig = serde_json::from_value(record.environment.clone())?;
+        config.validate()?;
+        anyhow::ensure!(
+            config.instance_id() == record.instance_id,
+            "删除回执所属实例不匹配"
+        );
+        Ok(config)
+    }
+}
+
+impl permanent::Backend for Claude {
+    fn store(&self) -> &permanent::Store {
+        &self.deletions
+    }
+
+    async fn native_delete(&self, record: &Record) -> anyhow::Result<Value> {
+        let config = Self::deletion_config(record)?;
+        if config.is_local() {
             let plan = record.plan.clone();
-            tokio::task::spawn_blocking(move || permanent::claude::delete(&plan))
-                .await
-                .map_err(|e| permanent::unknown(format!("原生删除结果未知：{e}")))?
+            Ok(tokio::task::spawn_blocking(move || permanent::claude::delete(&plan)).await?)
         } else {
             permanent::wsl(
-                &c.config.distribution,
-                &c.config.user,
+                &config.distribution,
+                &config.user,
                 json!({"backend":"claude","action":"delete","plan":record.plan}),
             )
             .await
-            .map_err(|e| permanent::unknown(format!("原生删除结果未知：{e}")))?
-        };
-        if reply["ok"] != true || reply["deleted"] != true {
-            if reply["changed"] == false {
-                self.deletions
-                    .remove_unsent_async(&c.id)
-                    .await
-                    .map_err(|e| permanent::unknown(e.to_string()))?;
-                return Err(error(
-                    409,
-                    reply["message"].as_str().unwrap_or("原生会话未删除"),
-                ));
-            }
-            return Err(permanent::unknown(
-                reply["message"].as_str().unwrap_or("原生删除结果未知"),
-            ));
         }
-        record.state = "deleted".into();
-        record.plan = Value::Null;
-        self.deletions
-            .save_async(record.clone())
-            .await
-            .map_err(|e| permanent::unknown(e.to_string()))?;
-        Ok(self.finish_permanent_deletion(record).await)
     }
 
-    async fn finish_permanent_deletion(&self, mut record: Record) -> Value {
+    async fn native_verify(&self, record: &Record) -> anyhow::Result<Value> {
+        let config = Self::deletion_config(record)?;
+        if config.is_local() {
+            let plan = record.plan.clone();
+            tokio::task::spawn_blocking(move || permanent::claude::verify(&plan))
+                .await
+                .map_err(|e| permanent::unknown(format!("无法核对原生删除状态：{e}")))
+        } else {
+            permanent::wsl(
+                &config.distribution,
+                &config.user,
+                json!({"backend":"claude","action":"verify","plan":record.plan}),
+            )
+            .await
+        }
+    }
+
+    async fn clean_local(&self, record: &Record) -> bool {
         let ids: Vec<String> = self
             .saved
             .lock()
@@ -188,69 +211,6 @@ impl Claude {
             self.metadata.lock().await.remove(id);
             self.publish(json!({"method":"thread/deleted","params":{"threadId":id}}));
         }
-        let mut partial = !saved;
-        if !partial {
-            record.state = "cleaned".into();
-            record.plan = Value::Null;
-            partial = self.deletions.save_async(record.clone()).await.is_err();
-        }
-        permanent::result(&record.thread_id, partial)
-    }
-
-    pub(super) async fn reconcile_deletion(&self, mut record: Record) -> anyhow::Result<Value> {
-        if record.state == "pending" {
-            let config: WslConfig = serde_json::from_value(record.environment.clone())?;
-            config.validate()?;
-            anyhow::ensure!(
-                config.instance_id() == record.instance_id,
-                "删除回执所属实例不匹配"
-            );
-            let value = if config.is_local() {
-                let plan = record.plan.clone();
-                tokio::task::spawn_blocking(move || permanent::claude::verify(&plan))
-                    .await
-                    .map_err(|e| permanent::unknown(format!("无法核对原生删除状态：{e}")))?
-            } else {
-                permanent::wsl(
-                    &config.distribution,
-                    &config.user,
-                    json!({"backend":"claude","action":"verify","plan":record.plan}),
-                )
-                .await?
-            };
-            if value["ok"] != true || value["deleted"] != true {
-                return Err(permanent::unknown(
-                    value["message"]
-                        .as_str()
-                        .unwrap_or("原生删除尚未全部确认，请核对原会话；不会重发删除"),
-                ));
-            }
-            record.state = "deleted".into();
-            record.plan = Value::Null;
-            self.deletions.save_async(record.clone()).await?;
-        }
-        Ok(self.finish_permanent_deletion(record).await)
-    }
-
-    pub(crate) async fn recover_delete_receipt(
-        &self,
-        receipt: &crate::Receipt,
-        value: Value,
-    ) -> Value {
-        if self.deletions.receipt_record(receipt).is_none() {
-            return value;
-        }
-        let Ok(_serial) = self.deletions.serial.try_lock() else {
-            return value;
-        };
-        let Some(record) = self.deletions.receipt_record(receipt) else {
-            return value;
-        };
-        match self.reconcile_deletion(record).await {
-            Ok(result) => {
-                json!({"requestId":receipt.request_id,"state":"completed","result":result})
-            }
-            Err(_) => value,
-        }
+        saved
     }
 }

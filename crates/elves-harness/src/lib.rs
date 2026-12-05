@@ -584,6 +584,22 @@ where
 }
 
 impl HarnessController {
+    /// 各实例的永久删除保护回执。新增实例时只在此处与 `recover_delete_receipt` 登记，
+    /// 不要在回执淘汰或回执读取处再各写一遍后端列表。
+    async fn protected_delete_receipts(&self) -> std::collections::HashSet<String> {
+        let mut protected = self.harness.protected_delete_receipts().await;
+        protected.extend(self.claude.deletions.protected_receipts());
+        protected.extend(self.antigravity.deletions.protected_receipts());
+        protected
+    }
+
+    /// 用各实例保存的删除记录恢复被淘汰或结果未知的删除回执；与该回执无关的实例原样返回。
+    async fn recover_delete_receipt(&self, receipt: &Receipt, value: Value) -> Value {
+        let value = self.harness.recover_delete_receipt(receipt, value).await;
+        let value = self.claude.recover_delete_receipt(receipt, value).await;
+        self.antigravity.recover_delete_receipt(receipt, value).await
+    }
+
     pub fn new(state_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
         // 启动时清扫异常退出遗留的隔离推理运行目录（codex / claude）。
         isolated_inference::cleanup_stale_dirs(&state_dir);
@@ -3290,9 +3306,7 @@ impl HarnessController {
         let key = format!("{}:{request_id}", device.id);
         let digest = hash(&serde_json::to_string(&json!([action, payload])).unwrap());
         // 未完成删除清理仍依赖原成功回执；换设备或原授权过期不能先淘汰唯一的持久确认。
-        let mut protected_deletions = self.harness.protected_delete_receipts().await;
-        protected_deletions.extend(self.claude.deletions.protected_receipts());
-        protected_deletions.extend(self.antigravity.deletions.protected_receipts());
+        let protected_deletions = self.protected_delete_receipts().await;
         if let Some(t) = &timing {
             t.add_stage_duration("authCheckMs", auth_check_started.elapsed());
         }
@@ -3333,9 +3347,7 @@ impl HarnessController {
                 let receipt = receipt.clone();
                 let value = receipt_value(&receipt);
                 drop(auth);
-                let value = self.harness.recover_delete_receipt(&receipt, value).await;
-                let value = self.claude.recover_delete_receipt(&receipt, value).await;
-                let value = self.antigravity.recover_delete_receipt(&receipt, value).await;
+                let value = self.recover_delete_receipt(&receipt, value).await;
                 self.authorization(device, None)
                     .check()
                     .await
@@ -6919,13 +6931,7 @@ async fn receipt(
     let receipt = receipt.clone();
     let value = receipt_value(&receipt);
     drop(auth);
-    let value = state
-        .controller
-        .harness
-        .recover_delete_receipt(&receipt, value)
-        .await;
-    let value = state.controller.claude.recover_delete_receipt(&receipt, value).await;
-    let value = state.controller.antigravity.recover_delete_receipt(&receipt, value).await;
+    let value = state.controller.recover_delete_receipt(&receipt, value).await;
     state
         .controller
         .authorization(device, None)
