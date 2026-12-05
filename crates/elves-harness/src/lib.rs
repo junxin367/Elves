@@ -8783,14 +8783,25 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    #[ignore = "显式 WSL 传输验收：只读查询独立 Claude 测试实例中不存在的 UUID"]
+    #[ignore = "显式 WSL 传输验收：只读核对独立 Claude 测试实例中缺失会话的清理计划"]
     async fn permanent_deletion_native_wsl_transport() {
-        let reply = session_deletion::wsl("codex-elves-claude-test", "elves-test",
-            json!({"backend":"claude","action":"prepare","nativeId":uuid::Uuid::new_v4().to_string()}))
-            .await.unwrap();
-        assert_eq!(reply["ok"], false, "{reply}");
-        assert_eq!(reply["changed"], false);
-        assert!(reply["message"].as_str().unwrap().contains("无法唯一定位"));
+        // AGY-001 扩展规则：projects 可读且原生 jsonl 已缺失时，允许生成仅清理目标残留的计划。
+        // 真实 WSL 验收只对随机不存在的 UUID 调用 prepare，核对范围且不得执行 delete。
+        let native_id = uuid::Uuid::new_v4().to_string();
+        let reply = session_deletion::wsl(
+            "codex-elves-claude-test",
+            "elves-test",
+            json!({"backend":"claude","action":"prepare","nativeId":native_id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        let plan = &reply["plan"];
+        assert_eq!(plan["backend"], "claude");
+        assert_eq!(plan["ids"], json!([native_id]));
+        assert_eq!(plan["busyIds"], json!([]));
+        assert_eq!(plan["files"], json!({}));
+        assert_eq!(plan["directories"], json!([]));
     }
 
     #[cfg(windows)]
