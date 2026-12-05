@@ -2161,7 +2161,10 @@ export function createSessionPanel({
   });
 
   if (capabilities.writable && capabilities.composer && typeof mountComposer === "function") {
-    composerController = mountComposer(pane, capabilities, { deferInitialUpdate: true });
+    composerController = mountComposer(pane, capabilities, {
+      deferInitialUpdate: true,
+      onOpenFile: (path, line) => callbacks.onOpenFile?.(path, line)
+    });
     if (composerController?.refs && typeof composerController.refs === "object") {
       Object.assign(refs, composerController.refs);
     }

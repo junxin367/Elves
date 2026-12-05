@@ -2,8 +2,14 @@
 // 仅依赖 ui/ 常量与定位辅助，不读取全局 DOM #id 或模块单例状态，
 // 供 model-choice.js / scheduled-message.js / composer-menus.js 与 session-composer 系列复用。
 
+import {
+  SKILL_MD_PATH_RE, canonicalSkillPathKey, decodeLocalSkillUri, isOpenableSkillPath,
+  normalizeSkillFilePath
+} from "../../skill-path.js";
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH } from "../../ui/menu-parts.js";
 import { menuHorizontalLeft } from "../../ui/position.js";
+
+export { canonicalSkillPathKey, isOpenableSkillPath, normalizeSkillFilePath };
 
 export function isPersistentSideThread(thread) {
   return thread?.ephemeral === false;
@@ -150,23 +156,57 @@ export function buildSchedulePresets() {
 }
 
 // 用户要求对齐 Codex App 的 `/` 多词与连写搜索行为（UI-006）：
-// - 允许单行普通空格（如 `/open item`）与连写名称（如 `/openItem`、`/openitem`）；
+// - 允许单行普通空格（含 contenteditable 可能生成的 NBSP `\u00A0`）实现多词搜索（如 `/open item`）与连写搜索（如 `/openItem`、`/openitem`）；
 // - 禁止 `/` 后首字符为空白（屏蔽 `/ `、`1 / 2`）、连续双空格、额外 `/`、换行、标点及超长正文；
+// - 固定上限：查询长度 ≤ 80 字符（覆盖长命名空间技能名，屏蔽普通正文）、词数 ≤ 8 词、词首缩写 DP 长度 ≤ 24 字符；
+// - 名称命中最低分 ≥ 2000，描述连续子串兜底分 < 2000，保证描述绝不抢占名称命中排名；
 // - 通过 minStart 在光标前最后一个内联标签处截断，防止跨 Skill/目标/定时标签误匹配前文 `/`。
-// 同步核对：session-menu-controller.js 的抑制状态与 skill-catalog.js / goal/state.js 的命令匹配。
-const SLASH_QUERY_PATTERN = /(?:^|\s)\/(?:([\p{L}\p{N}\p{M}.:_\\-]+(?: [\p{L}\p{N}\p{M}.:_\\-]+)* ?))?$/u;
+// 同步核对：prompt-editor.js（promptSlashSegmentStart / promptSlashSnapshot）、session-menu-controller.js（抑制状态与渲染）、skill-catalog.js 与 goal/state.js（共享内置命令别名）。
+const SLASH_QUERY_BODY_SOURCE = "\\/(?:([\\p{L}\\p{N}\\p{M}.:_\\\\+-]+(?: [\\p{L}\\p{N}\\p{M}.:_\\\\+-]+)* ?))?$";
+const SLASH_QUERY_PATTERN_BOUNDARY = new RegExp(`(?:^|\\s)${SLASH_QUERY_BODY_SOURCE}`, "u");
+const SLASH_QUERY_PATTERN_MID = new RegExp(`\\s${SLASH_QUERY_BODY_SOURCE}`, "u");
 const SLASH_QUERY_MAX_LENGTH = 80;
 const SLASH_QUERY_MAX_WORDS = 8;
+const SLASH_ACRONYM_MAX_LENGTH = 24;
+const SLASH_DP_MAX_TOKENS = 128;
+const SLASH_NAME_MIN_SCORE = 2000;
+const SLASH_COMMITTED_LIMIT = 16;
+const SLASH_COMMITTED_MAX_POSITIONS = 256;
 const SLASH_SEPARATOR_RE = /[\s_:\-+.\/\\]+/u;
 const SLASH_TOKEN_SPLIT_RE = /[\s_:\-+.\/\\]+/gu;
+// 前导符号、连续多符号或尾部 `+`（如 `/c++`、`/-o`、`/o---`、`/open...`、`/+open`）必须走字面匹配，
+// 防止符号剥离后退化为单字母进而经紧凑/词首规则误命中无关 Skill；单次词间分隔符与输入中途的单尾连字符/冒号不受影响。
+const SLASH_LITERAL_ONLY_SYMBOL_RE = /^[_:\-+.\/\\]|[_:\-+.\/\\]{2}|\+$/u;
+const SLASH_UPPER_RE = /\p{Lu}/u;
+const SLASH_LOWER_RE = /\p{Ll}/u;
+const SLASH_DIGIT_RE = /\p{Nd}/u;
+const SLASH_OTHER_LETTER_RE = /\p{Lo}/u;
+const SLASH_MARK_RE = /\p{M}/u;
+
+export const SLASH_COMMAND_ALIASES = Object.freeze({
+  compact: Object.freeze(["压缩", "compact", "context", "上下文"]),
+  fork: Object.freeze(["fork", "分支到新聊天", "在新聊天中分支"]),
+  goal: Object.freeze(["目标", "goal", "持续追求"]),
+  promptOptimize: Object.freeze(["提示词优化", "优化提示词", "prompt-optimize", "optimize"])
+});
+
+function normalizeSlashSpaces(text) {
+  return String(text ?? "").replace(/\u00A0/g, " ");
+}
 
 export function readSlashQuery(prompt, { minStart = 0 } = {}) {
-  if (!prompt || prompt.selectionStart !== prompt.selectionEnd) return null;
-  const cursor = Number.isInteger(prompt.selectionStart) ? prompt.selectionStart : 0;
+  if (!prompt) return null;
+  const rawStart = prompt.selectionStart;
+  const rawEnd = prompt.selectionEnd;
+  if (rawStart !== rawEnd) return null;
   const value = String(prompt.value ?? "");
+  const cursor = Math.min(value.length, Math.max(0, Number.isInteger(rawStart) ? rawStart : 0));
   const boundary = Math.min(cursor, Math.max(0, Number.isFinite(minStart) ? minStart : 0));
-  const text = value.slice(boundary, cursor);
-  const match = SLASH_QUERY_PATTERN.exec(text);
+  // O(1) 扫描窗口：合法查询最长 80 字符 + `/` + 前导空白 = 82 字符；窗口截断在 boundary 之后时仅允许空白前导。
+  const scanStart = Math.max(boundary, cursor - SLASH_QUERY_MAX_LENGTH - 2);
+  const text = normalizeSlashSpaces(value.slice(scanStart, cursor));
+  const pattern = scanStart === boundary ? SLASH_QUERY_PATTERN_BOUNDARY : SLASH_QUERY_PATTERN_MID;
+  const match = pattern.exec(text);
   if (!match) return null;
   const raw = match[1] ?? "";
   if (raw.length > SLASH_QUERY_MAX_LENGTH) return null;
@@ -183,12 +223,16 @@ export function readSlashQuery(prompt, { minStart = 0 } = {}) {
 }
 
 export function tokenizeSlashText(text) {
-  const source = String(text ?? "").trim();
+  const source = normalizeSlashSpaces(text).normalize("NFC").trim();
   if (!source) return [];
-  const withCamelBreaks = source
-    .replace(/([\p{Ll}\p{Nd}])([\p{Lu}])/gu, "$1 $2")
-    .replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, "$1 $2");
-  return withCamelBreaks
+  const withWordBreaks = source
+    .replace(/([\p{Ll}\p{Nd}]\p{M}*)([\p{Lu}])/gu, "$1 $2")
+    .replace(/((?:[\p{Lu}]\p{M}*)+)([\p{Lu}]\p{M}*[\p{Ll}])/gu, "$1 $2")
+    .replace(/(\p{L}\p{M}*)(\p{Nd})/gu, "$1 $2")
+    .replace(/(\p{Nd})(\p{L})/gu, "$1 $2")
+    .replace(/(\p{Lo}\p{M}*)([\p{Lu}\p{Ll}])/gu, "$1 $2")
+    .replace(/([\p{Lu}\p{Ll}]\p{M}*)(\p{Lo})/gu, "$1 $2");
+  return withWordBreaks
     .toLowerCase()
     .split(SLASH_TOKEN_SPLIT_RE)
     .filter(Boolean);
@@ -201,104 +245,131 @@ export function compactSlashText(text) {
 function isSlashWordStart(text, index) {
   if (index < 0 || index >= text.length) return false;
   const ch = text[index];
-  if (SLASH_SEPARATOR_RE.test(ch)) return false;
+  if (SLASH_SEPARATOR_RE.test(ch) || SLASH_MARK_RE.test(ch)) return false;
   if (index === 0) return true;
   const prev = text[index - 1];
   if (SLASH_SEPARATOR_RE.test(prev)) return true;
-  const isUpper = ch >= "A" && ch <= "Z";
-  const isLower = ch >= "a" && ch <= "z";
-  const isDigit = ch >= "0" && ch <= "9";
-  const prevUpper = prev >= "A" && prev <= "Z";
-  const prevLower = prev >= "a" && prev <= "z";
-  const prevDigit = prev >= "0" && prev <= "9";
+  const isUpper = SLASH_UPPER_RE.test(ch);
+  const isLower = SLASH_LOWER_RE.test(ch);
+  const isDigit = SLASH_DIGIT_RE.test(ch);
+  const prevUpper = SLASH_UPPER_RE.test(prev);
+  const prevLower = SLASH_LOWER_RE.test(prev);
+  const prevDigit = SLASH_DIGIT_RE.test(prev);
   if (isUpper) {
     if (!prevUpper) return true;
     const next = text[index + 1] || "";
-    return next >= "a" && next <= "z";
+    return SLASH_LOWER_RE.test(next);
   }
   if (isDigit) return !prevDigit;
-  if (isLower) return prevDigit || (!prevLower && !prevUpper);
+  if (isLower) return !prevLower && !prevUpper;
+  if (SLASH_OTHER_LETTER_RE.test(ch)) return !SLASH_OTHER_LETTER_RE.test(prev);
   return true;
 }
 
 function scoreOrderedTokenPrefixMatch(targetTokens, queryTokens) {
-  if (!targetTokens.length || !queryTokens.length || queryTokens.length > targetTokens.length) return 0;
-  let best = 0;
-  const search = (qi, ti, firstIdx, skipped, exactCount) => {
-    if (qi === queryTokens.length) {
-      const score = 28000
-        + (firstIdx === 0 ? 4000 : 0)
-        - firstIdx * 100
-        - skipped * 400
-        + exactCount * 200;
-      if (score > best) best = score;
-      return;
+  const tLen = Math.min(targetTokens.length, SLASH_DP_MAX_TOKENS);
+  const qLen = queryTokens.length;
+  if (!tLen || !qLen || qLen > tLen) return 0;
+
+  // 优先检查从首词起零跳过连续前缀命中（如 `/op it` 命中 `Open Item View`），使其高于非首词紧凑子串命中（36000）。
+  let contiguousScore = 0;
+  let contiguous = true;
+  let contiguousExact = 0;
+  for (let i = 0; i < qLen; i++) {
+    if (!targetTokens[i].startsWith(queryTokens[i])) {
+      contiguous = false;
+      break;
     }
-    const remaining = queryTokens.length - qi;
+    if (targetTokens[i] === queryTokens[i]) contiguousExact += 1;
+  }
+  if (contiguous) contiguousScore = 37000 + contiguousExact * 200;
+
+  // O(|Q| * |T|) 自底向上迭代 DP，求全局最优有序多词前缀分，彻底避免超长词列递归栈溢出与错误剪枝。
+  const NEG_INF = -1e12;
+  let nextRow = new Float64Array(tLen + 1);
+  let currRow = new Float64Array(tLen + 1);
+  for (let qi = qLen - 1; qi >= 0; qi--) {
+    currRow.fill(NEG_INF);
     const qToken = queryTokens[qi];
-    for (let idx = ti; idx <= targetTokens.length - remaining; idx++) {
-      const tToken = targetTokens[idx];
-      if (!tToken.startsWith(qToken)) continue;
-      const nextFirst = firstIdx < 0 ? idx : firstIdx;
-      const nextSkipped = firstIdx < 0 ? 0 : skipped + (idx - ti);
-      const nextExact = exactCount + (tToken === qToken ? 1 : 0);
-      search(qi + 1, idx + 1, nextFirst, nextSkipped, nextExact);
-      if (firstIdx >= 0 && idx === ti) break;
+    const maxTi = tLen - (qLen - qi);
+    for (let ti = maxTi; ti >= 0; ti--) {
+      let best = NEG_INF;
+      const skipVal = ti + 1 <= tLen ? currRow[ti + 1] : NEG_INF;
+      if (skipVal > NEG_INF / 2) {
+        best = skipVal - (qi > 0 ? 400 : 0);
+      }
+      const tToken = targetTokens[ti];
+      if (tToken.startsWith(qToken)) {
+        const sub = nextRow[ti + 1];
+        if (sub > NEG_INF / 2) {
+          const startBonus = qi === 0 ? ((ti === 0 ? 4000 : 0) - Math.min(ti * 100, 4000)) : 0;
+          const exactBonus = tToken === qToken ? 200 : 0;
+          const cand = startBonus + exactBonus + sub;
+          if (cand >= best) best = cand;
+        }
+      }
+      currRow[ti] = best;
     }
-  };
-  search(0, 0, -1, 0, 0);
-  return best;
+    const swap = nextRow;
+    nextRow = currRow;
+    currRow = swap;
+  }
+  const dpDelta = nextRow[0];
+  const dpScore = dpDelta > NEG_INF / 2 ? Math.max(SLASH_NAME_MIN_SCORE + 400, 28000 + dpDelta) : 0;
+  return Math.max(contiguousScore, dpScore);
 }
 
 function scoreAcronymTokenMatch(targetTokens, qCompact) {
   // 对齐 Codex App `MinusculeMatcher` 词首跳跃规则：只允许从每个目标词词首匹配前缀（支持 `/oi`、`/cr`、`/opit`），
-  // 禁止在单词内部跨字符随意匹配造成垃圾误命中。
-  if (!targetTokens.length || qCompact.length < 2 || qCompact.length > 24 || targetTokens.length < 2) return 0;
-  const memo = new Map();
-  const solve = (qi, ti, started) => {
-    if (qi === qCompact.length) return { score: 0, fragments: 0, skipped: 0, firstIdx: -1 };
-    if (ti >= targetTokens.length) return null;
-    const key = `${qi}:${ti}:${started ? 1 : 0}`;
-    if (memo.has(key)) return memo.get(key);
-    let best = null;
+  // 禁止在单词内部跨字符随意匹配造成垃圾误命中；使用按词列倒序迭代 DP，零递归且保证全局最优。
+  const tLen = Math.min(targetTokens.length, SLASH_DP_MAX_TOKENS);
+  const qLen = qCompact.length;
+  if (!tLen || qLen < 2 || qLen > SLASH_ACRONYM_MAX_LENGTH || tLen < 2) return 0;
+  const NEG_INF = -1e12;
+  const stride = (qLen + 1) * 3;
+  let nextDp = new Float64Array(stride).fill(NEG_INF);
+  let currDp = new Float64Array(stride);
+  nextDp[qLen * 3 + 2] = 0;
+
+  for (let ti = tLen - 1; ti >= 0; ti--) {
+    currDp.fill(NEG_INF);
+    currDp[qLen * 3 + 2] = 0;
     const token = targetTokens[ti];
-    const skipRes = solve(qi, ti + 1, started);
-    if (skipRes) {
-      best = {
-        score: skipRes.score - (started ? 300 : 0),
-        fragments: skipRes.fragments,
-        skipped: skipRes.skipped + (started ? 1 : 0),
-        firstIdx: skipRes.firstIdx
-      };
+    for (let qi = 0; qi < qLen; qi++) {
+      const maxLen = Math.min(token.length, qLen - qi);
+      for (let fragState = 0; fragState < 3; fragState++) {
+        let best = NEG_INF;
+        const skipVal = nextDp[qi * 3 + fragState];
+        if (skipVal > NEG_INF / 2) {
+          best = skipVal - (fragState > 0 ? 300 : 0);
+        }
+        const startBonus = fragState === 0 ? ((ti === 0 ? 3000 : 0) - Math.min(ti * 100, 3000)) : 0;
+        const nextFrag = fragState < 2 ? fragState + 1 : 2;
+        for (let len = 1; len <= maxLen; len++) {
+          if (token[len - 1] !== qCompact[qi + len - 1]) break;
+          const sub = nextDp[(qi + len) * 3 + nextFrag];
+          if (sub <= NEG_INF / 2) continue;
+          const cand = startBonus + (len === token.length ? 150 : 0) - 50 + sub;
+          // 平局时优先选择更靠前词首（>= 覆盖后方 skip 分支）
+          if (cand >= best) best = cand;
+        }
+        currDp[qi * 3 + fragState] = best;
+      }
     }
-    const maxLen = Math.min(token.length, qCompact.length - qi);
-    for (let len = 1; len <= maxLen; len++) {
-      if (token[len - 1] !== qCompact[qi + len - 1]) break;
-      const sub = solve(qi + len, ti + 1, true);
-      if (!sub) continue;
-      const firstIdx = started ? sub.firstIdx : ti;
-      const candScore = (len === token.length ? 150 : 0) - 50 + sub.score;
-      const cand = {
-        score: candScore,
-        fragments: 1 + sub.fragments,
-        skipped: sub.skipped,
-        firstIdx
-      };
-      if (!best || cand.score > best.score) best = cand;
-    }
-    memo.set(key, best);
-    return best;
-  };
-  const res = solve(0, 0, false);
-  if (!res || res.fragments < 2) return 0;
-  const firstIdx = res.firstIdx >= 0 ? res.firstIdx : 0;
-  return Math.max(1, 22000 + (firstIdx === 0 ? 3000 : 0) - firstIdx * 100 + res.score);
+    const swap = nextDp;
+    nextDp = currDp;
+    currDp = swap;
+  }
+
+  const res = nextDp[0];
+  if (res <= NEG_INF / 2) return 0;
+  return Math.max(SLASH_NAME_MIN_SCORE + 400, 22000 + res);
 }
 
 export function scoreSlashField(target, rawQuery) {
-  const qRaw = String(rawQuery ?? "").trim();
+  const qRaw = normalizeSlashSpaces(rawQuery).normalize("NFC").trim();
   if (!qRaw) return 1;
-  const tRaw = String(target ?? "").trim();
+  const tRaw = normalizeSlashSpaces(target).normalize("NFC").trim();
   if (!tRaw) return 0;
   const tLower = tRaw.toLowerCase();
   const qLower = qRaw.toLowerCase().replace(/\s+/g, " ");
@@ -306,52 +377,86 @@ export function scoreSlashField(target, rawQuery) {
   const tCompact = tTokens.join("");
   const qTokens = tokenizeSlashText(qRaw);
   const qCompact = qTokens.join("");
+  const literalOnly = SLASH_LITERAL_ONLY_SYMBOL_RE.test(qRaw);
   const lenPenalty = Math.min(tRaw.length, 400);
 
   if (tLower === qLower) return 50000 - lenPenalty;
-  if (qCompact && tCompact === qCompact) return 48000 - lenPenalty;
+  if (!literalOnly && qCompact && tCompact === qCompact) return 48000 - lenPenalty;
   if (tLower.startsWith(qLower)) return 45000 - lenPenalty;
-  if (qCompact && tCompact.startsWith(qCompact)) return 43000 - lenPenalty;
+  if (!literalOnly && qCompact && tCompact.startsWith(qCompact)) return 43000 - lenPenalty;
+
+  // 纯分隔符查询（不含任何字母/数字，如 `/-`、`/.`）只做精确与前缀命中，避免匹配全部含连字符或句号条目。
+  if (!qCompact) return 0;
 
   let best = 0;
 
-  const literalIdx = tLower.indexOf(qLower);
-  if (literalIdx >= 0) {
-    best = Math.max(best, isSlashWordStart(tRaw, literalIdx)
-      ? 38000 - Math.min(literalIdx * 10, 5000) - lenPenalty
-      : 12000 - Math.min(literalIdx * 10, 5000) - lenPenalty);
-  }
-  if (qCompact) {
-    const compactIdx = tCompact.indexOf(qCompact);
-    if (compactIdx >= 0) {
-      let pos = 0, wordIndex = -1;
-      for (let i = 0; i < tTokens.length; i++) {
-        if (pos === compactIdx) { wordIndex = i; break; }
-        pos += tTokens[i].length;
-      }
-      best = Math.max(best, wordIndex >= 0
-        ? 36000 - wordIndex * 50 - lenPenalty
-        : 11000 - Math.min(compactIdx * 10, 5000) - lenPenalty);
+  // 若字符小写化导致长度变化（如土耳其字母 `İ` -> `i\u0307`），改为基于 `tLower` 判定词界，防止索引偏移错位。
+  const wordStartSource = tLower.length === tRaw.length ? tRaw : tLower;
+  let firstLiteralIdx = -1;
+  let wordStartLiteralIdx = -1;
+  for (let from = 0; from <= tLower.length - qLower.length;) {
+    const idx = tLower.indexOf(qLower, from);
+    if (idx < 0) break;
+    if (firstLiteralIdx < 0) firstLiteralIdx = idx;
+    if (isSlashWordStart(wordStartSource, idx)) {
+      wordStartLiteralIdx = idx;
+      break;
     }
+    from = idx + 1;
+  }
+  if (wordStartLiteralIdx >= 0) {
+    best = Math.max(best, 38000 - Math.min(wordStartLiteralIdx * 10, 5000) - lenPenalty);
+  } else if (firstLiteralIdx >= 0) {
+    best = Math.max(best, 12000 - Math.min(firstLiteralIdx * 10, 5000) - lenPenalty);
+  }
+
+  if (literalOnly) {
+    return best > 0 ? Math.max(SLASH_NAME_MIN_SCORE, best) : 0;
+  }
+
+  const tokenIndexByCompactPos = new Map();
+  let compactPos = 0;
+  for (let i = 0; i < tTokens.length; i++) {
+    tokenIndexByCompactPos.set(compactPos, i);
+    compactPos += tTokens[i].length;
+  }
+  let firstCompactIdx = -1;
+  let wordStartIndex = -1;
+  for (let from = 0; from <= tCompact.length - qCompact.length;) {
+    const idx = tCompact.indexOf(qCompact, from);
+    if (idx < 0) break;
+    if (firstCompactIdx < 0) firstCompactIdx = idx;
+    if (tokenIndexByCompactPos.has(idx)) {
+      wordStartIndex = tokenIndexByCompactPos.get(idx);
+      break;
+    }
+    from = idx + 1;
+  }
+  if (wordStartIndex >= 0) {
+    best = Math.max(best, 36000 - Math.min(wordStartIndex * 50, 5000) - lenPenalty);
+  } else if (firstCompactIdx >= 0) {
+    best = Math.max(best, 11000 - Math.min(firstCompactIdx * 10, 5000) - lenPenalty);
   }
 
   if (qTokens.length >= 2) {
     const tokenScore = scoreOrderedTokenPrefixMatch(tTokens, qTokens);
-    if (tokenScore > 0) best = Math.max(best, tokenScore - lenPenalty);
+    if (tokenScore > 0) best = Math.max(best, Math.max(SLASH_NAME_MIN_SCORE, tokenScore - lenPenalty));
   }
 
-  if (qCompact && !/\s/.test(qRaw)) {
+  if (!/\s/.test(qRaw)) {
     const acronymScore = scoreAcronymTokenMatch(tTokens, qCompact);
-    if (acronymScore > 0) best = Math.max(best, acronymScore - lenPenalty);
+    if (acronymScore > 0) best = Math.max(best, Math.max(SLASH_NAME_MIN_SCORE, acronymScore - lenPenalty));
   }
 
-  return best;
+  return best > 0 ? Math.max(SLASH_NAME_MIN_SCORE, best) : 0;
 }
 
 export function scoreSlashDescription(description, rawQuery) {
-  const qLower = String(rawQuery ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  const qNormalized = normalizeSlashSpaces(rawQuery).normalize("NFC").trim();
+  const qLower = qNormalized.toLowerCase().replace(/\s+/g, " ");
   if (!qLower) return 1;
-  const dLower = String(description ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!compactSlashText(qNormalized)) return 0;
+  const dLower = normalizeSlashSpaces(description).normalize("NFC").trim().toLowerCase().replace(/\s+/g, " ");
   if (!dLower) return 0;
   const idx = dLower.indexOf(qLower);
   if (idx < 0) return 0;
@@ -359,8 +464,9 @@ export function scoreSlashDescription(description, rawQuery) {
   return 1000 + (idx === 0 ? 200 : 0) - Math.min(idx, 500);
 }
 
+// 名称字段命中保底 >= 2000，仅当全部名称均未命中时再回落描述连续子串兜底（< 2000）。
 export function scoreSlashCandidate(rawQuery, { names = [], description = "" } = {}) {
-  const q = String(rawQuery ?? "").trim();
+  const q = normalizeSlashSpaces(rawQuery).trim();
   if (!q) return 1;
   let best = 0;
   for (const name of names) {
@@ -372,33 +478,393 @@ export function scoreSlashCandidate(rawQuery, { names = [], description = "" } =
   return scoreSlashDescription(description, q);
 }
 
-// 对齐 Codex App `dismissedMatch`（Esc 抑制 + 退格恢复）与 Elves Claude/Antigravity 插入 `/<command> ` 防复弹保护。
-export function evaluateSlashSuppression(suppressed, query, { promptText = "", scope = "" } = {}) {
+function isSlashBoundaryAt(text, index, boundaryOffsets = null) {
+  if (index === 0) return true;
+  if (index < 0 || index > text.length) return false;
+  if (/\s/.test(text[index - 1])) return true;
+  // 非空白正文紧接内联标签（Skill/目标/定时）后起 `/` 时，DOM 文本中标签宽度为 0，由 boundaryOffsets 补足真实起界。
+  return typeof boundaryOffsets?.has === "function" && boundaryOffsets.has(index);
+}
+
+function locateAllSlashPrefixes(text, prefix, boundaryOffsets = null) {
+  const positions = [];
+  if (!prefix) return positions;
+  for (let from = 0; from <= text.length - prefix.length && positions.length < SLASH_COMMITTED_MAX_POSITIONS;) {
+    const idx = text.indexOf(prefix, from);
+    if (idx < 0) break;
+    if (isSlashBoundaryAt(text, idx, boundaryOffsets)) positions.push(idx);
+    from = idx + 1;
+  }
+  return positions;
+}
+
+function assignOrderPreservingMinCost(rows, cols, costFn) {
+  const rLen = rows.length;
+  const cLen = cols.length;
+  if (!rLen || !cLen || rLen > cLen) return [];
+  const INF = 1e15;
+  const dp = Array.from({ length: rLen + 1 }, () => new Float64Array(cLen + 1).fill(INF));
+  const take = Array.from({ length: rLen + 1 }, () => new Uint8Array(cLen + 1));
+  for (let c = 0; c <= cLen; c++) dp[0][c] = 0;
+  for (let r = 1; r <= rLen; r++) {
+    const maxC = cLen - (rLen - r);
+    for (let c = r; c <= maxC; c++) {
+      const skipCost = c > r ? dp[r][c - 1] : INF;
+      const matchCost = dp[r - 1][c - 1] + costFn(rows[r - 1], cols[c - 1]);
+      if (matchCost < skipCost) {
+        dp[r][c] = matchCost;
+        take[r][c] = 1;
+      } else {
+        dp[r][c] = skipCost;
+      }
+    }
+  }
+  const pairs = [];
+  let r = rLen;
+  let c = cLen;
+  while (r > 0 && c > 0) {
+    if (take[r][c]) {
+      pairs.push([r - 1, c - 1]);
+      r -= 1;
+      c -= 1;
+    } else {
+      c -= 1;
+    }
+  }
+  pairs.reverse();
+  return pairs;
+}
+
+function evaluateCommittedList(entries, query, normalizedText, boundaryOffsets = null) {
+  const groups = new Map();
+  for (const entry of entries) {
+    const prefix = normalizeSlashSpaces(entry?.prefix ?? "");
+    if (!prefix) continue;
+    let bucket = groups.get(prefix);
+    if (!bucket) {
+      bucket = [];
+      groups.set(prefix, bucket);
+    }
+    bucket.push(entry);
+  }
+  const nextCommitted = [];
+  let blocked = false;
+  for (const [prefix, rawGroup] of groups) {
+    const positions = locateAllSlashPrefixes(normalizedText, prefix, boundaryOffsets);
+    if (!positions.length) continue;
+    // 同 prefix 的多条已提交命令按原 start 升序做 1-to-1 保序最小偏移配对，避免前文大段粘贴或删除时多条命令碰撞丢弃。
+    const ordered = rawGroup
+      .map((entry, idx) => ({ entry, idx, start: Number.isInteger(entry.start) ? entry.start : 0 }))
+      .sort((a, b) => a.start - b.start || a.idx - b.idx);
+    const deduped = [];
+    for (const item of ordered) {
+      if (deduped.length && deduped[deduped.length - 1].start === item.start) {
+        deduped[deduped.length - 1] = item;
+      } else {
+        deduped.push(item);
+      }
+    }
+    const matched = [];
+    if (deduped.length <= positions.length) {
+      const pairs = assignOrderPreservingMinCost(deduped, positions, (item, pos) => Math.abs(pos - item.start));
+      for (const [entryIdx, posIdx] of pairs) {
+        matched.push({ entry: deduped[entryIdx].entry, activeStart: positions[posIdx] });
+      }
+    } else {
+      const pairs = assignOrderPreservingMinCost(positions, deduped, (pos, item) => Math.abs(pos - item.start));
+      for (const [posIdx, entryIdx] of pairs) {
+        matched.push({ entry: deduped[entryIdx].entry, activeStart: positions[posIdx] });
+      }
+    }
+    for (const { entry, activeStart } of matched) {
+      const nextEntry = activeStart === entry.start ? entry : { ...entry, start: activeStart };
+      nextCommitted.push(nextEntry);
+      // 光标位于已提交命令尾空格及之后才抑制；光标移回命令名内部（query.end < activeStart + prefix.length）时允许重新联想修改。
+      if (query && query.start === activeStart && query.end >= activeStart + prefix.length) {
+        blocked = true;
+      }
+    }
+  }
+  return { nextCommitted, blocked };
+}
+
+function caseInsensitivePrefixLength(text, start, expectedLower) {
+  if (start < 0 || start > text.length) return -1;
+  if (!expectedLower.length) return 0;
+  let matched = "";
+  let idx = start;
+  while (idx < text.length && matched.length < expectedLower.length) {
+    // 按完整 Unicode 码点步进，避免拆分 UTF-16 代理对（如非 BMP 大小写字母 `𐐀`）导致前缀匹配误判。
+    const cp = text.codePointAt(idx);
+    const step = cp > 0xffff ? 2 : 1;
+    const lower = text.slice(idx, idx + step).toLowerCase();
+    if (!expectedLower.startsWith(matched + lower)) return -1;
+    matched += lower;
+    idx += step;
+  }
+  return matched === expectedLower ? idx - start : -1;
+}
+
+function evaluateEscapedEntry(entry, query, normalizedText, hasPromptText, boundaryOffsets = null) {
+  const rawDismissed = normalizeSlashSpaces(entry?.queryRaw ?? "");
+  const dismissedLower = rawDismissed.toLowerCase();
+  if (hasPromptText) {
+    // 在原串坐标系下做大小写无关前缀匹配并计算实际消耗码元数，
+    // 兼顾前文含 `İ`（如 `İ /open`）及查询词内部含 `İ`（如 `/İopen`）两类变长小写化场景，彻底消除起点漂移。
+    const expectedLower = `/${dismissedLower}`;
+    const rawPrefixLen = Number.isInteger(entry.rawLen) && entry.rawLen >= 1 ? entry.rawLen : (1 + rawDismissed.length);
+    const matchAt = pos => {
+      if (pos < 0 || pos >= normalizedText.length || !isSlashBoundaryAt(normalizedText, pos, boundaryOffsets)) return -1;
+      return caseInsensitivePrefixLength(normalizedText, pos, expectedLower);
+    };
+    let activeStart = -1;
+    let matchedLen = -1;
+    if (Number.isInteger(entry.start)) {
+      const len = matchAt(entry.start);
+      if (len >= 0) {
+        activeStart = entry.start;
+        matchedLen = len;
+      }
+    }
+    if (activeStart < 0 && Number.isInteger(entry.tailLen) && entry.tailLen >= 0) {
+      // 仅按“尾部剩余长度”精确重定位（应对前文插删字符或定时前导空格，含空 `/` 场景），
+      // 禁止全文扫描重定位，避免 `/open /open` 退格删改第一条后漂移误抑制第二条。
+      const candidateStart = normalizedText.length - entry.tailLen - rawPrefixLen;
+      const len = matchAt(candidateStart);
+      if (len >= 0) {
+        activeStart = candidateStart;
+        matchedLen = len;
+      }
+    }
+    if (activeStart < 0) return { nextEntry: null, blocked: false };
+    const nextTailLen = Math.max(0, normalizedText.length - (activeStart + matchedLen));
+    const nextEntry = activeStart === entry.start && entry.tailLen === nextTailLen && entry.rawLen === matchedLen
+      ? entry
+      : { ...entry, start: activeStart, tailLen: nextTailLen, rawLen: matchedLen };
+    if (!query || query.start !== activeStart) {
+      // 原文仍在时，临时输入非法字符（如 `,`、`/`、双空格）、框选选区或在后方另起 `/` 均保留原 Esc 抑制。
+      return { nextEntry, blocked: false };
+    }
+    return { nextEntry, blocked: true };
+  }
+  if (!query || query.start !== entry.start) return { nextEntry: null, blocked: false };
+  const currentRaw = normalizeSlashSpaces(query.raw ?? query.query ?? "").toLowerCase();
+  if (!currentRaw.startsWith(dismissedLower)) return { nextEntry: null, blocked: false };
+  return { nextEntry: entry, blocked: true };
+}
+
+export function recordSlashSuppression(suppressed, entry) {
+  if (!entry || (entry.reason !== "escaped" && entry.reason !== "committed")) return suppressed ?? null;
+  const scope = entry.scope ?? "";
+  let state;
+  if (suppressed && suppressed.scope === scope && !suppressed.reason) {
+    state = {
+      scope,
+      escaped: suppressed.escaped || null,
+      committed: Array.isArray(suppressed.committed) ? [...suppressed.committed] : []
+    };
+  } else if (suppressed && suppressed.scope === scope && suppressed.reason) {
+    state = {
+      scope,
+      escaped: suppressed.reason === "escaped" ? suppressed : null,
+      committed: suppressed.reason === "committed" ? [suppressed] : []
+    };
+  } else {
+    state = { scope, escaped: null, committed: [] };
+  }
+  if (entry.reason === "escaped") {
+    state.escaped = entry;
+  } else {
+    state.committed = state.committed.filter(item => !(item.start === entry.start && item.prefix === entry.prefix));
+    state.committed.push(entry);
+    if (state.committed.length > SLASH_COMMITTED_LIMIT) {
+      state.committed = state.committed.slice(-SLASH_COMMITTED_LIMIT);
+    }
+  }
+  return state;
+}
+
+// 对齐 Codex App `dismissedMatch`（Esc 抑制 + 退格恢复）与 Elves Claude/Antigravity 插入 `/<command> ` 防复弹保护；
+// 兼容单条状态对象及复合多命令容器 `{ scope, escaped, committed: [...] }`。
+// 同步核对：session-menu-controller.js（pane-skill Esc 回调、recordCommittedSlash、resolveUnsuppressedSlashQuery、resetSlashSuppression）。
+export function evaluateSlashSuppression(suppressed, query, { promptText, scope = "", boundaryOffsets = null } = {}) {
   if (!suppressed) return { nextSuppressed: null, blocked: false };
   if (suppressed.scope != null && suppressed.scope !== scope) {
     return { nextSuppressed: null, blocked: false };
   }
+  const hasPromptText = typeof promptText === "string";
+  const normalizedText = normalizeSlashSpaces(promptText ?? "");
+
   if (suppressed.reason === "committed") {
-    const text = String(promptText ?? "");
-    const prefix = String(suppressed.prefix ?? "");
-    if (!prefix || !text.slice(suppressed.start).startsWith(prefix)) {
-      return { nextSuppressed: null, blocked: false };
-    }
-    const blocked = !!query && query.start === suppressed.start;
-    return { nextSuppressed: suppressed, blocked };
+    const { nextCommitted, blocked } = evaluateCommittedList([suppressed], query, normalizedText, boundaryOffsets);
+    return { nextSuppressed: nextCommitted[0] || null, blocked };
   }
   if (suppressed.reason === "escaped") {
-    if (!query || query.start !== suppressed.start) {
-      return { nextSuppressed: null, blocked: false };
-    }
-    const currentRaw = String(query.raw ?? query.query ?? "").toLowerCase();
-    const dismissedRaw = String(suppressed.queryRaw ?? "").toLowerCase();
-    if (!currentRaw.startsWith(dismissedRaw)) {
-      return { nextSuppressed: null, blocked: false };
-    }
-    return { nextSuppressed: suppressed, blocked: true };
+    const { nextEntry, blocked } = evaluateEscapedEntry(suppressed, query, normalizedText, hasPromptText, boundaryOffsets);
+    return { nextSuppressed: nextEntry, blocked };
   }
-  return { nextSuppressed: null, blocked: false };
+
+  let blocked = false;
+  let nextEscaped = null;
+  if (suppressed.escaped) {
+    const res = evaluateEscapedEntry(suppressed.escaped, query, normalizedText, hasPromptText, boundaryOffsets);
+    nextEscaped = res.nextEntry;
+    if (res.blocked) blocked = true;
+  }
+  let nextCommitted = [];
+  if (Array.isArray(suppressed.committed) && suppressed.committed.length) {
+    const res = evaluateCommittedList(suppressed.committed, query, normalizedText, boundaryOffsets);
+    nextCommitted = res.nextCommitted;
+    if (res.blocked) blocked = true;
+  }
+  if (!nextEscaped && !nextCommitted.length) {
+    return { nextSuppressed: null, blocked: false };
+  }
+  return {
+    nextSuppressed: { scope: suppressed.scope ?? scope, escaped: nextEscaped, committed: nextCommitted },
+    blocked
+  };
+}
+
+// 用户要求参考 Codex App 优化 Codex 编辑区 Skill 标签体验：
+// - normalizeSkillFilePath / canonicalSkillPathKey / isOpenableSkillPath：已统一收口至根目录单一真源 skill-path.js；
+// - parsePastedCodexSkills：仅接受带本产品 Skill 标记且路径以 `SKILL.md` 结尾的 HTML 节点，或纯文本 `[$name](...SKILL.md)` 链接，仅用于 Codex 实例。
+// 同步核对：skill-path.js、prompt-editor.js、prosemirror-prompt.js、session-composer.js、local-files.js 与 messages/media.js。
+const PASTED_SKILL_NAME_RE = /^[\p{L}_][\p{L}\p{N}_.:/-]*$/u;
+const PASTED_MARKDOWN_SKILL_RE = /\[(\$[\p{L}_][\p{L}\p{N}_.:/-]*)\]\((<[^>\r\n]+?>|[^)\r\n]+?)\)/gu;
+const PASTED_BLOCK_TAGS = new Set(["DIV", "P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"]);
+const PASTED_CONTAINER_BLOCKS = new Set(["BODY", "UL", "OL", "TABLE", "TBODY", "THEAD", "TFOOT", "TR", "BLOCKQUOTE", "DIV", "SECTION", "ARTICLE"]);
+
+function sanitizePastedDisplayName(value) {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 256);
+}
+
+function extractClipboardHtmlFragment(html) {
+  const startMarker = "<!--StartFragment-->";
+  const endMarker = "<!--EndFragment-->";
+  const startIdx = html.indexOf(startMarker);
+  if (startIdx < 0) return html;
+  const bodyStart = startIdx + startMarker.length;
+  const endIdx = html.indexOf(endMarker, bodyStart);
+  return endIdx >= bodyStart ? html.slice(bodyStart, endIdx) : html.slice(bodyStart);
+}
+
+function parsePastedSkillsFromHtml(html) {
+  if (typeof html !== "string" || !html.includes("data-skill-path") || typeof DOMParser !== "function") return null;
+  let doc = null;
+  try {
+    doc = new DOMParser().parseFromString(extractClipboardHtmlFragment(html), "text/html");
+  } catch {
+    return null;
+  }
+  const root = doc?.body;
+  if (!root) return null;
+  let text = "";
+  let hasContent = false;
+  let pendingBlockBreak = false;
+  const skills = [];
+  const appendBlockBreak = () => {
+    if (hasContent && !text.endsWith("\n")) text += "\n";
+    pendingBlockBreak = false;
+  };
+  const visit = (node, parentTag = "BODY", inPre = false) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      const data = String(node.data ?? "").replace(/\r\n?/g, "\n");
+      if (!data) return;
+      // 忽略 marked/浏览器在块级容器边界插入的纯缩进与格式化换行文本节点，防止与 appendBlockBreak() 重复叠加空行。
+      if (!inPre && /^[ \t\n]+$/.test(data) && data.includes("\n")
+          && (!hasContent || pendingBlockBreak || PASTED_CONTAINER_BLOCKS.has(parentTag))) {
+        return;
+      }
+      if (pendingBlockBreak) appendBlockBreak();
+      text += data;
+      hasContent = true;
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    if (node.hasAttribute?.("data-prompt-tail")) return;
+    const cls = node.classList;
+    if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) return;
+    const hasElvesMarker = Boolean(
+      cls?.contains?.("inline-skill")
+      || cls?.contains?.("message-skill")
+      || node.getAttribute?.("data-elves-skill") === "1"
+    );
+    const rawPath = normalizeSkillFilePath(node.getAttribute?.("data-skill-path") || "");
+    const rawName = String(node.getAttribute?.("data-skill-name") || "").trim();
+    // 安全边界：仅还原携带本产品 Skill 标记、通过本地绝对路径白名单且以 SKILL.md 结尾的标签，
+    // 阻断外部网页伪造任意 HTML 诱导读取 ~/.codex/auth.json 等敏感文件。
+    if (hasElvesMarker && rawPath && rawName && PASTED_SKILL_NAME_RE.test(rawName)
+        && isOpenableSkillPath(rawPath)) {
+      const attrDisplay = sanitizePastedDisplayName(node.getAttribute?.("data-skill-display-name") || "");
+      const textContent = sanitizePastedDisplayName(node.textContent || "");
+      // 跨节点拖选仅擦到气泡 Skill 图标或前缘偏移 0 时，浏览器剪贴板会带出空文字外壳，直接跳过以防伪造整枚 Skill。
+      if (!textContent) return;
+      // 若用户仅在气泡中半选了标签名称的一部分文字，则回退按普通文本处理，避免误把残缺选区还原为完整 Skill。
+      const isPartialSelection = !!attrDisplay && textContent !== attrDisplay && textContent !== rawName;
+      if (!isPartialSelection) {
+        if (pendingBlockBreak) appendBlockBreak();
+        const displayName = attrDisplay || textContent;
+        skills.push({
+          name: rawName,
+          path: rawPath,
+          ...(displayName && displayName !== rawName ? { displayName } : {}),
+          _offset: text.length
+        });
+        hasContent = true;
+        return;
+      }
+    }
+    const tag = String(node.tagName || "").toUpperCase();
+    if (tag === "BR") {
+      pendingBlockBreak = false;
+      text += "\n";
+      hasContent = true;
+      return;
+    }
+    if (tag === "STYLE" || tag === "SCRIPT" || tag === "NOSCRIPT" || tag === "TEMPLATE") return;
+    const block = PASTED_BLOCK_TAGS.has(tag);
+    if (block && hasContent) appendBlockBreak();
+    const nextInPre = inPre || tag === "PRE";
+    for (const child of node.childNodes || []) visit(child, tag, nextInPre);
+    if (block && hasContent) pendingBlockBreak = true;
+  };
+  for (const child of root.childNodes || []) visit(child, "BODY", false);
+  if (!skills.length) return null;
+  return { text, skills };
+}
+
+function parsePastedSkillsFromPlain(plain) {
+  const source = String(plain ?? "").replace(/\r\n?/g, "\n");
+  if (!source || !source.includes("[$")) return null;
+  let text = "";
+  let cursor = 0;
+  const skills = [];
+  PASTED_MARKDOWN_SKILL_RE.lastIndex = 0;
+  for (const match of source.matchAll(PASTED_MARKDOWN_SKILL_RE)) {
+    const full = match[0];
+    const index = match.index ?? 0;
+    const name = match[1].slice(1);
+    let rawPath = match[2].trim();
+    if (rawPath.startsWith("<") && rawPath.endsWith(">")) rawPath = rawPath.slice(1, -1).trim();
+    if (/^file:/i.test(rawPath)) rawPath = decodeLocalSkillUri(rawPath);
+    const normalizedPath = normalizeSkillFilePath(rawPath);
+    if (!PASTED_SKILL_NAME_RE.test(name) || !isOpenableSkillPath(normalizedPath)
+        || !SKILL_MD_PATH_RE.test(normalizedPath)) {
+      continue;
+    }
+    text += source.slice(cursor, index);
+    skills.push({ name, path: normalizedPath, _offset: text.length });
+    cursor = index + full.length;
+  }
+  if (!skills.length) return null;
+  text += source.slice(cursor);
+  return { text, skills };
+}
+
+export function parsePastedCodexSkills({ html = "", plain = "" } = {}) {
+  return parsePastedSkillsFromHtml(html) || parsePastedSkillsFromPlain(plain);
 }
 
 export function parseGoalPrefix(value, backend = "codex") {

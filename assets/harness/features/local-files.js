@@ -2,6 +2,7 @@
 
 import { desktopWindowBridge, isAndroidContainer, openAndroidBrowser } from "../platform.js";
 import { localFileReference } from "../file-reference.js";
+import { isOpenableSkillPath, normalizeSkillFilePath } from "../skill-path.js";
 import { openWorkspacePreviewWindow } from "../workspace-preview.js";
 import { notice } from "../ui/notice.js";
 import { copyText } from "../ui/clipboard.js";
@@ -253,7 +254,15 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     if (!resolved) return;
     return openFile?.(resolved.target, resolved.line);
   };
-  return { openFile: preview, getMenuOptions(path, line) {
+  // 气泡中的 Skill 标签路径来自原生目录/消息结构（可能含 `\\?\`、WSL UNC 或字面 `%`/`#`），
+  // 不经过面向 Markdown URL 的 localFileReference，保留完整会话与授权归属校验后走白名单直接打开。
+  const openSkillFile = (path, owner = currentOwner()) => {
+    if (!owns(owner)) return;
+    const normalized = normalizeSkillFilePath(path);
+    if (!isOpenableSkillPath(normalized)) return;
+    return openFile?.(normalized);
+  };
+  return { openFile: preview, openSkillFile, getMenuOptions(path, line) {
     const owner = currentOwner();
     const opening = fileOpenInMenu(path, { getItem: () => owns(owner) ? owner.item : null });
     const showIndependentWindow = independentFileWindowSupported();

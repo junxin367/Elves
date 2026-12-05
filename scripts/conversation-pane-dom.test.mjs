@@ -357,7 +357,7 @@ function buildTestHarnessHtml() {
       activePane.open();
       // 等待首次 thread/history 读取完成
       await new Promise(resolve => setTimeout(resolve, 180));
-      return activePane;
+      return activePane.id;
     }
 
     async function mountExtraPane({ threadId, mode = "side", title = "兄弟面板", ephemeral = false, passComposerEvenIfReadOnly = false } = {}) {
@@ -1185,6 +1185,7 @@ async function startRealAppMockServer() {
             workspaceFilePreview: true,
             workspaceChangesLive: true,
             queueSendRecovery: true,
+            goalComposer: true,
             claudeSessions: state.claudeSessionsEnabled === true,
             antigravitySessions: false
           }
@@ -1309,6 +1310,22 @@ async function startRealAppMockServer() {
     if (pathname === "/api/read/skills") {
       if (typeof state.onReadSkills === "function") return state.onReadSkills(body);
       return { status: 200, body: { skills: [] } };
+    }
+    if (pathname === "/api/workspace/preview" || pathname === "/api/workspace/file") {
+      if (typeof state.onWorkspaceFile === "function") return state.onWorkspaceFile(body, pathname);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          kind: "text",
+          root: "/workspace",
+          path: body.path || "",
+          content: `# Mock File\n${body.path || ""}`,
+          revision: "rev-1",
+          totalLines: 2,
+          lines: ["# Mock File", String(body.path || "")]
+        }
+      };
     }
     if (pathname === "/api/read/scheduledMessages") return { status: 200, body: { messages: [], revision: 0 } };
     if (pathname === "/api/read/backgroundTasks") return { status: 200, body: { items: [], supported: true } };
@@ -1936,6 +1953,24 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk });
         await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk });
       };
+      const typeKeys = async text => {
+        for (const ch of text) {
+          if (ch === " ") {
+            await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: " ", code: "Space", text: " ", unmodifiedText: " ", windowsVirtualKeyCode: 32 });
+            await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: " ", code: "Space", windowsVirtualKeyCode: 32 });
+          } else if (ch === "/") {
+            await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "/", code: "Slash", text: "/", unmodifiedText: "/", windowsVirtualKeyCode: 191 });
+            await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "/", code: "Slash", windowsVirtualKeyCode: 191 });
+          } else {
+            const upper = ch.toUpperCase();
+            const isLetter = upper >= "A" && upper <= "Z";
+            const code = isLetter ? `Key${upper}` : (ch >= "0" && ch <= "9" ? `Digit${ch}` : "");
+            const vk = isLetter || (ch >= "0" && ch <= "9") ? upper.charCodeAt(0) : 0;
+            await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: ch, code, text: ch, unmodifiedText: ch, windowsVirtualKeyCode: vk });
+            await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: ch, code, windowsVirtualKeyCode: vk });
+          }
+        }
+      };
       const insertChars = async text => {
         for (const ch of text) {
           await cdp.send("Input.insertText", { text: ch });
@@ -1957,17 +1992,28 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         })()`);
         await waitFor(`document.querySelectorAll("#sidebar-content .thread-row").length >= 3`);
 
-        // 1) Codex 主会话：验证 /open item、/openItem、/oi 排序与选中插入内联标签、跨标签截断、Esc 抑制与退格恢复
+        // 1) Codex 主会话：真实按键流验证 /open -> Space(停顿不关) -> item、/openItem、/oi、查询变更复位高亮、左侧插芯片顺序、跨标签截断、Esc 精确阈值与 ArrowLeft 不闪弹
         await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
         await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-parent-1"`);
-        await setPromptAndInput("/open item");
+        await cdp.eval(`(() => { const p = document.getElementById("prompt"); p.focus(); })()`);
+        await typeKeys("/open ");
+        const afterSpacePause = await waitFor(`(() => {
+          const p = document.getElementById("prompt");
+          const menu = document.getElementById("skill-menu");
+          if (!p || !menu || menu.hidden || p.value !== "/open ") return null;
+          const items = [...menu.querySelectorAll(".skill-options .skill-option strong")].map(n => n.textContent);
+          return items.length ? items : null;
+        })()`);
+        assert.ok(afterSpacePause.includes("Open Item"), "真实敲击 Space 停在 `/open ` 时菜单必须保持打开且包含 Open Item");
+
+        await typeKeys("item");
         const codexSpaceLabels = await waitFor(`(() => {
           const menu = document.getElementById("skill-menu");
           if (!menu || menu.hidden) return null;
           const items = [...menu.querySelectorAll(".skill-options .skill-option strong")].map(n => n.textContent);
-          return items.length >= 3 ? items : null;
+          return items.length === 3 && items[0] === "Open Item" ? items : null;
         })()`);
-        assert.deepEqual(codexSpaceLabels, ["Open Item", "Open Item Details", "Alpha Helper"], "Codex /open item 应按名称得分优先于描述排序");
+        assert.deepEqual(codexSpaceLabels, ["Open Item", "Open Item Details", "Alpha Helper"], "Codex 真实键入 /open item 应按名称得分优先于描述排序");
 
         await setPromptAndInput("/openItem");
         const codexCamelLabels = await waitFor(`(() => {
@@ -1978,28 +2024,714 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         })()`);
         assert.deepEqual(codexCamelLabels, ["Open Item", "Open Item Details"], "Codex /openItem 应命中连写且不误中仅描述项");
 
-        await setPromptAndInput("/open item");
+        await setPromptAndInput("/oi");
+        const codexAcronymLabels = await waitFor(`(() => {
+          const menu = document.getElementById("skill-menu");
+          if (!menu || menu.hidden) return null;
+          const items = [...menu.querySelectorAll(".skill-options .skill-option strong")].map(n => n.textContent);
+          return items.length === 2 && items[0] === "Open Item" ? items : null;
+        })()`);
+        assert.deepEqual(codexAcronymLabels, ["Open Item", "Open Item Details"], "Codex /oi 词首缩写应按匹配得分排序");
+
+        // 查询变更必须重置高亮索引：先在 `/` 下移两格，再输入 `open item` 按 Enter，仍须选中排首位的 Open Item
+        await setPromptAndInput("/");
         await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("ArrowDown", "ArrowDown", 40);
+        await pressKey("ArrowDown", "ArrowDown", 40);
+        await typeKeys("open item");
+        await waitFor(`document.querySelector('#skill-menu .skill-option.active strong')?.textContent === "Open Item"`);
         await pressKey("Enter", "Enter", 13);
         const afterCodexSelect = await waitFor(`(() => {
           const p = document.getElementById("prompt");
           const menu = document.getElementById("skill-menu");
           const token = p?.querySelector(".inline-skill");
           if (!token || !menu?.hidden) return null;
-          return { text: p.value, label: token.textContent };
+          return {
+            text: p.value,
+            label: token.textContent,
+            name: token.dataset.skillName,
+            path: token.dataset.skillPath,
+            openable: token.dataset.skillOpenable
+          };
         })()`);
-        assert.equal(afterCodexSelect.text, "", "Codex 选中 /open item 应整段替换为内联标签");
+        assert.equal(afterCodexSelect.text, " ", "Codex 选中 /open item 应替换为内联标签并自动补 1 个真实尾空格");
         assert.equal(afterCodexSelect.label, "Open Item");
+        assert.equal(afterCodexSelect.name, "open-item");
+        assert.equal(afterCodexSelect.path, "/workspace/demo/.codex/skills/open-item/SKILL.md");
+        assert.equal(afterCodexSelect.openable, "true");
 
-        // 跨内联标签边界防护：标签前插入 `/old `，光标移回标签后输入 `item`，菜单不得跨芯片触发
+        // Ctrl+Z 一步原子撤回标签与尾空格还原 `/open item`，Ctrl+Y 完整重做恢复
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "z", code: "KeyZ", modifiers: 2, windowsVirtualKeyCode: 90 });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "z", code: "KeyZ", modifiers: 2, windowsVirtualKeyCode: 90 });
+        await waitFor(`document.getElementById("prompt")?.value === "/open item" && document.querySelectorAll("#prompt .inline-skill").length === 0`);
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "y", code: "KeyY", modifiers: 2, windowsVirtualKeyCode: 89 });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "y", code: "KeyY", modifiers: 2, windowsVirtualKeyCode: 89 });
+        await waitFor(`document.getElementById("prompt")?.value === " " && document.querySelectorAll("#prompt .inline-skill").length === 1`);
+
+        // 在已有 [Open Item] 芯片正左侧触发 `/create readme` 并选中：新芯片必须排在原芯片左侧，两标签间自动补真实空格
         await cdp.eval(`(() => {
           const p = document.getElementById("prompt");
           p.focus();
           const token = p.querySelector(".inline-skill");
-          p.insertBefore(document.createTextNode("/old "), token);
           const sel = window.getSelection();
           const range = document.createRange();
-          range.setStartAfter(token);
+          range.setStartBefore(token);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        })()`);
+        await typeKeys("/create readme");
+        await waitFor(`document.querySelector('#skill-menu .skill-option.active strong')?.textContent === "Create Readme"`);
+        await pressKey("Enter", "Enter", 13);
+        const orderedChips = await waitFor(`(() => {
+          const p = document.getElementById("prompt");
+          const menu = document.getElementById("skill-menu");
+          const chips = [...(p?.querySelectorAll(".inline-skill") || [])].map(n => n.textContent);
+          return menu?.hidden && chips.length === 2 ? { chips, text: p.value } : null;
+        })()`);
+        assert.deepEqual(orderedChips.chips, ["Create Readme", "Open Item"], "在已有 Skill 左侧插入新 Skill 必须保持 [新芯片][原芯片] 顺序");
+        assert.equal(orderedChips.text, "  ", "在已有 Skill 左侧插入新 Skill 须在两标签之间自动补 1 个真实空格");
+
+        // 点击编辑区 Skill 标签在右侧文件面板打开 SKILL.md，且复制/粘贴往返无损还原标签
+        const openedSkillFiles = [];
+        mock.state.onWorkspaceFile = body => {
+          openedSkillFiles.push(body.path);
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              kind: "text",
+              root: "/workspace",
+              path: body.path || "",
+              content: "# Open Item Skill\n",
+              revision: "skill-rev-1",
+              totalLines: 1,
+              lines: ["# Open Item Skill"]
+            }
+          };
+        };
+        await cdp.clickSelector('#prompt .inline-skill[data-skill-name="open-item"]');
+        await waitFor(`!!document.querySelector(".workspace-reader:not([hidden])")`);
+        assert.ok(
+          openedSkillFiles.some(p => p.includes("open-item/SKILL.md")),
+          `点击编辑区 Skill 标签应在右侧文件面板请求 SKILL.md，实测：${JSON.stringify(openedSkillFiles)}`
+        );
+
+        // 复制编辑区含 [Open Item] 选区并粘贴还原，以及纯文本 [$create-readme](.../SKILL.md) 粘贴还原
+        const roundtrip = await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.focus();
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(p);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          const copied = {};
+          const copyEvt = new Event("copy", { bubbles: true, cancelable: true });
+          Object.defineProperty(copyEvt, "clipboardData", {
+            value: { setData: (k, v) => { copied[k] = v; } }
+          });
+          p.dispatchEvent(copyEvt);
+          p.value = "";
+          p.focus();
+          const r2 = document.createRange();
+          r2.selectNodeContents(p);
+          r2.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r2);
+          const pasteHtmlEvt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(pasteHtmlEvt, "clipboardData", {
+            value: { getData: k => copied[k] || "", items: [], files: [] }
+          });
+          p.dispatchEvent(pasteHtmlEvt);
+          const afterHtml = [...p.querySelectorAll(".inline-skill")].map(n => n.dataset.skillName);
+
+          // 再测试纯文本 Markdown Skill 链接粘贴还原
+          p.value = "";
+          const r3 = document.createRange();
+          r3.selectNodeContents(p);
+          r3.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r3);
+          const pastePlainEvt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(pastePlainEvt, "clipboardData", {
+            value: {
+              getData: k => k === "text/plain" ? "请用 [$create-readme](/workspace/demo/.codex/skills/create-readme/SKILL.md) 整理" : "",
+              items: [], files: []
+            }
+          });
+          p.dispatchEvent(pastePlainEvt);
+          const afterPlainChips = [...p.querySelectorAll(".inline-skill")].map(n => n.dataset.skillName);
+          const afterPlainText = p.value;
+
+          // 恢复两张芯片供后续跨芯片测试继续使用
+          p.value = "";
+          const r4 = document.createRange();
+          r4.selectNodeContents(p);
+          r4.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r4);
+          const restoreEvt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(restoreEvt, "clipboardData", {
+            value: { getData: k => copied[k] || "", items: [], files: [] }
+          });
+          p.dispatchEvent(restoreEvt);
+          return { copied, afterHtml, afterPlainChips, afterPlainText };
+        })()`);
+        assert.ok(roundtrip.copied["text/plain"]?.includes("Open Item"), "复制纯文本应包含人类可读显示名");
+        assert.ok(roundtrip.copied["text/html"]?.includes('data-skill-name="open-item"'), "复制 HTML 应携带 data-skill-name");
+        assert.deepEqual(roundtrip.afterHtml, ["create-readme", "open-item"], "粘贴复制的 HTML 必须无损还原两枚 Skill 标签");
+        assert.deepEqual(roundtrip.afterPlainChips, ["create-readme"], "粘贴 Markdown [$create-readme](...SKILL.md) 必须还原为 Skill 标签");
+        assert.equal(roundtrip.afterPlainText, "请用  整理");
+
+        // 推送一条含 Skill 的用户消息，验收气泡内 .message-skill[data-skill-interactive=true] 点击打开 SKILL.md 与气泡 HTML 粘贴回编辑区
+        openedSkillFiles.length = 0;
+        mock.pushEvent({
+          method: "item/completed",
+          params: {
+            threadId: "thread-parent-1",
+            turnId: "p-turn-skill-chip",
+            item: {
+              id: "p-u-skill-chip",
+              type: "userMessage",
+              status: "completed",
+              content: [
+                { type: "text", text: "$open-item 检查一下这段实现" },
+                { type: "skill", name: "open-item", path: "/workspace/demo/.codex/skills/open-item/SKILL.md" }
+              ]
+            }
+          }
+        });
+        const bubbleSkillMeta = await waitFor(`(() => {
+          const el = document.querySelector('#messages .user-bubble .message-skill[data-skill-interactive="true"]');
+          if (!el) return null;
+          return {
+            name: el.dataset.skillName,
+            path: el.dataset.skillPath,
+            hasTitle: el.hasAttribute("title"),
+            ariaLabel: el.getAttribute("aria-label"),
+            html: el.outerHTML
+          };
+        })()`);
+        assert.equal(bubbleSkillMeta.name, "open-item");
+        assert.equal(bubbleSkillMeta.path, "/workspace/demo/.codex/skills/open-item/SKILL.md");
+        assert.equal(bubbleSkillMeta.hasTitle, false, "用户气泡 .message-skill 不得保留原生 title");
+        assert.equal(bubbleSkillMeta.ariaLabel, "Skill：Open Item");
+        await cdp.clickSelector('#messages .user-bubble .message-skill[data-skill-interactive="true"]');
+        await waitFor(`!!document.querySelector(".workspace-reader:not([hidden])")`);
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.ok(
+          openedSkillFiles.some(p => p.includes("open-item/SKILL.md")),
+          `点击用户气泡 Skill 标签应打开 SKILL.md，实测：${JSON.stringify(openedSkillFiles)}`
+        );
+
+        // 第 1 轮审查真浏览器回归：P1-5 非末行行尾(\n前)自动补空格、P1-7 纯重复粘贴不误删原选区 & 混合重复不吞字、P1-8 剪切不越过右侧芯片
+        const r1BrowserChecks = await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.focus();
+          const sel = window.getSelection();
+          // (a) 验证当前两枚芯片 [Create Readme] [Open Item] ，选中第一枚芯片及其后空格剪切，光标必须停在 [Open Item] 左侧
+          const chipsBeforeCut = [...p.querySelectorAll(".inline-skill")];
+          const cutRange = document.createRange();
+          cutRange.setStartBefore(chipsBeforeCut[0]);
+          cutRange.setEndBefore(chipsBeforeCut[1]);
+          sel.removeAllRanges();
+          sel.addRange(cutRange);
+          const cutData = {};
+          const cutEvt = new Event("cut", { bubbles: true, cancelable: true });
+          Object.defineProperty(cutEvt, "clipboardData", { value: { setData: (k, v) => { cutData[k] = v; } } });
+          p.dispatchEvent(cutEvt);
+          const remainingChip = p.querySelector(".inline-skill");
+          const afterCutRange = sel.rangeCount ? sel.getRangeAt(0) : null;
+          const caretBeforeRemaining = !!remainingChip && !!afterCutRange
+            && (afterCutRange.comparePoint(remainingChip, 0) >= 0);
+
+          // (b) 保留 [Open Item] 并追加 "keep-me"，选中 "keep-me" 后粘贴纯重复 [Open Item] HTML -> "keep-me" 不得被误删
+          p.setRangeText("keep-me", p.value.length, p.value.length, "end");
+          const firstPara = p.querySelector("p") || p;
+          const textNodeAfter = firstPara.lastChild;
+          const dupSelRange = document.createRange();
+          dupSelRange.setStart(textNodeAfter, textNodeAfter.data.indexOf("keep-me"));
+          dupSelRange.setEnd(textNodeAfter, textNodeAfter.data.length);
+          sel.removeAllRanges();
+          sel.addRange(dupSelRange);
+          const dupHtml = '<span class="inline-skill" data-elves-skill="1" data-skill-name="open-item" data-skill-path="/workspace/demo/.codex/skills/open-item/SKILL.md" data-skill-display-name="Open Item">Open Item</span>';
+          const dupPasteEvt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(dupPasteEvt, "clipboardData", {
+            value: { getData: k => k === "text/html" ? dupHtml : "Open Item", items: [], files: [] }
+          });
+          p.dispatchEvent(dupPasteEvt);
+          const preservedAfterPureDup = p.value;
+
+          // (c) 光标移至末尾粘贴混合重复 "[Open Item] 检查" -> 回填显示名不吞字
+          const endRange = document.createRange();
+          endRange.selectNodeContents(p);
+          endRange.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(endRange);
+          const mixedDupEvt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(mixedDupEvt, "clipboardData", {
+            value: { getData: k => k === "text/html" ? dupHtml + " 检查" : "Open Item 检查", items: [], files: [] }
+          });
+          p.dispatchEvent(mixedDupEvt);
+          const textAfterMixedDup = p.value;
+
+          // 恢复两枚芯片 [Create Readme] [Open Item] 供后续测试使用
+          const rRestore = document.createRange();
+          rRestore.selectNodeContents(p);
+          sel.removeAllRanges();
+          sel.addRange(rRestore);
+          const bothHtml = '<span class="inline-skill" data-elves-skill="1" data-skill-name="create-readme" data-skill-path="/workspace/demo/.codex/skills/create-readme/SKILL.md" data-skill-display-name="Create Readme">Create Readme</span> '
+            + dupHtml + ' ';
+          const restoreBoth = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(restoreBoth, "clipboardData", {
+            value: { getData: k => k === "text/html" ? bothHtml : "Create Readme Open Item ", items: [], files: [] }
+          });
+          p.dispatchEvent(restoreBoth);
+          return { caretBeforeRemaining, preservedAfterPureDup, textAfterMixedDup };
+        })()`);
+        assert.equal(r1BrowserChecks.caretBeforeRemaining, true, "剪切删至紧邻右侧未选中 Skill 时，光标必须停在其左侧而非越过");
+        assert.ok(r1BrowserChecks.preservedAfterPureDup.includes("keep-me"), `纯重复 Skill 粘贴绝不得误删原选中文字，实测：${r1BrowserChecks.preservedAfterPureDup}`);
+        assert.ok(r1BrowserChecks.textAfterMixedDup.includes("Open Item 检查"), `混合正文粘贴重复 Skill 须回填显示名防吞字，实测：${r1BrowserChecks.textAfterMixedDup}`);
+
+        // P1-5 真浏览器验证：多行第一行行尾（右侧为 \n）插入 Skill 必须自动补 1 个真实空格
+        await setPromptAndInput("/open\n第二行");
+        await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.focus();
+          const sel = window.getSelection();
+          const r = document.createRange();
+          const line1Text = (p.querySelector("p") || p).firstChild;
+          r.setStart(line1Text, 5);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+        })()`);
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Enter", "Enter", 13);
+        const multilineRes = await waitFor(`(() => {
+          const p = document.getElementById("prompt");
+          const menu = document.getElementById("skill-menu");
+          return menu?.hidden && p?.querySelector(".inline-skill") ? p.value : null;
+        })()`);
+        assert.equal(multilineRes, " \n第二行", "多行第一行行尾（紧邻 \\n）插入 Codex Skill 必须自动补 1 个真实尾空格");
+
+        // 第 2 轮审查真浏览器回归：历史气泡右键复制富文本 Skill + HTTP 降级右键剪切不丢选区
+        const r2BrowserChecks = await cdp.eval(`(async () => {
+          const bubbleSkill = document.querySelector('#messages .user-bubble .message-skill[data-skill-interactive="true"]');
+          const sel = window.getSelection();
+          const bRange = document.createRange();
+          bRange.selectNode(bubbleSkill);
+          sel.removeAllRanges();
+          sel.addRange(bRange);
+          let writtenRich = null;
+          const origClip = navigator.clipboard;
+          const origClipboardItem = window.ClipboardItem;
+          // 拦截右键菜单复制，验证气泡选区经右键菜单“复制”同时写入 text/plain 与 data-skill-* HTML
+          window.ClipboardItem = class MockClipboardItem {
+            constructor(map) { this.map = map; }
+          };
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: {
+              write: async items => {
+                writtenRich = {
+                  plain: await items[0].map["text/plain"].text(),
+                  html: await items[0].map["text/html"].text()
+                };
+              },
+              writeText: async () => {},
+              read: async () => []
+            }
+          });
+          const rect = bubbleSkill.getBoundingClientRect();
+          bubbleSkill.dispatchEvent(new MouseEvent("contextmenu", {
+            bubbles: true, cancelable: true, clientX: rect.left + 4, clientY: rect.top + 4
+          }));
+          const copyBtn = [...document.querySelectorAll('#active-popup .menu-item')].find(el => el.textContent.includes("复制"));
+          copyBtn?.click();
+          await new Promise(resolve => setTimeout(resolve, 40));
+
+          // 验证 handleContextMenuCut 在 HTTP 降级（textarea 抢走选区）后仍精准删除所选 Skill
+          const p = document.getElementById("prompt");
+          p.focus();
+          const cutSelRange = document.createRange();
+          cutSelRange.selectNodeContents(p);
+          sel.removeAllRanges();
+          sel.addRange(cutSelRange);
+          const snapRange = cutSelRange.cloneRange();
+          // 模拟无 navigator.clipboard.write，触发 copyText 临时 textarea 清空原选区
+          Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+          await p.handleContextMenuCut({ snapshot: { range: snapRange } });
+          const afterHttpCut = { chips: p.querySelectorAll(".inline-skill").length, value: p.value };
+
+          Object.defineProperty(navigator, "clipboard", { configurable: true, value: origClip });
+          window.ClipboardItem = origClipboardItem;
+          return { writtenRich, afterHttpCut };
+        })()`);
+        assert.ok(r2BrowserChecks.writtenRich?.html?.includes('data-skill-name="open-item"'), "历史用户气泡右键菜单复制必须写入带 data-skill-name 的富文本 HTML");
+        assert.equal(r2BrowserChecks.writtenRich?.plain, "Open Item");
+        assert.equal(r2BrowserChecks.afterHttpCut.chips, 0, "HTTP 降级右键剪切（copyText 临时 textarea 破坏原选区后）仍须精准删除选中 Skill");
+        assert.equal(r2BrowserChecks.afterHttpCut.value, "", "HTTP 降级右键剪切后应清空所选文本");
+
+        // 第 3 轮审查真浏览器回归：单气泡内纯文字全选复制保留富文本、半选回退纯文本、0 字符边界擦边不伪造 Skill
+        const r3BrowserChecks = await cdp.eval(`(async () => {
+          const bubbleSkill = document.querySelector('#messages .user-bubble .message-skill[data-skill-interactive="true"]');
+          const nameNode = bubbleSkill?.querySelector(".inline-skill-name")?.firstChild;
+          const afterText = bubbleSkill?.nextSibling;
+          const sel = window.getSelection();
+          const origClip = navigator.clipboard;
+          const origClipboardItem = window.ClipboardItem;
+          window.ClipboardItem = class MockClipboardItem {
+            constructor(map) { this.map = map; }
+          };
+          let lastRich = null;
+          let lastPlain = null;
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: {
+              write: async items => {
+                lastRich = {
+                  plain: await items[0].map["text/plain"].text(),
+                  html: await items[0].map["text/html"].text()
+                };
+              },
+              writeText: async text => { lastPlain = text; },
+              read: async () => []
+            }
+          });
+          const triggerContextCopy = async (range, targetEl = bubbleSkill) => {
+            lastRich = null;
+            lastPlain = null;
+            sel.removeAllRanges();
+            sel.addRange(range);
+            const rects = [...range.getClientRects()].filter(r => r.width > 0 || r.height > 0);
+            const rect = rects[0] || targetEl.getBoundingClientRect();
+            targetEl.dispatchEvent(new MouseEvent("contextmenu", {
+              bubbles: true, cancelable: true, clientX: rect.left + Math.max(2, rect.width / 2), clientY: rect.top + Math.max(2, rect.height / 2)
+            }));
+            const copyBtn = [...document.querySelectorAll('#active-popup .menu-item')].find(el => el.textContent.includes("复制"));
+            copyBtn?.click();
+            await new Promise(resolve => setTimeout(resolve, 40));
+            return { rich: lastRich, plain: lastPlain };
+          };
+
+          // (1) R3 P1-1：仅选中 .inline-skill-name 内部完整文本节点（无外层节点）
+          const rInnerFull = document.createRange();
+          rInnerFull.setStart(nameNode, 0);
+          rInnerFull.setEnd(nameNode, nameNode.data.length);
+          const innerFullCopy = await triggerContextCopy(rInnerFull, bubbleSkill.querySelector(".inline-skill-name"));
+
+          // (2) R3 P1-1 半选保护：仅选中 "Open" 4 字符
+          const rInnerPartial = document.createRange();
+          rInnerPartial.setStart(nameNode, 0);
+          rInnerPartial.setEnd(nameNode, 4);
+          const innerPartialCopy = await triggerContextCopy(rInnerPartial, bubbleSkill.querySelector(".inline-skill-name"));
+
+          // (3) R3 P1-2：从气泡标签尾边界（0 文字）跨选到后续正文 " 检查" -> 绝不伪造整枚 Skill
+          const rGrazed = document.createRange();
+          rGrazed.setStart(bubbleSkill, bubbleSkill.childNodes.length);
+          rGrazed.setEnd(afterText, Math.min(3, afterText.data.length));
+          const grazedCopy = await triggerContextCopy(rGrazed, bubbleSkill.parentElement);
+
+          // (4) R3 P1-2 HTML 粘贴 0 字符空壳不生成芯片
+          const p = document.getElementById("prompt");
+          p.value = "";
+          p.focus();
+          const rEmptyPaste = document.createRange();
+          rEmptyPaste.selectNodeContents(p);
+          rEmptyPaste.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(rEmptyPaste);
+          const grazedHtml = 'hello <span class="inline-skill message-skill" data-skill-name="open-item" data-skill-path="/workspace/demo/.codex/skills/open-item/SKILL.md" data-skill-display-name="Open Item"><span class="inline-skill-icon"></span></span>';
+          const grazedPasteEvt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(grazedPasteEvt, "clipboardData", {
+            value: { getData: k => k === "text/html" ? grazedHtml : "hello ", items: [], files: [] }
+          });
+          p.dispatchEvent(grazedPasteEvt);
+          const afterGrazedPaste = { chips: p.querySelectorAll(".inline-skill").length, value: p.value };
+
+          Object.defineProperty(navigator, "clipboard", { configurable: true, value: origClip });
+          window.ClipboardItem = origClipboardItem;
+          return { innerFullCopy, innerPartialCopy, grazedCopy, afterGrazedPaste };
+        })()`);
+        assert.ok(r3BrowserChecks.innerFullCopy.rich?.html?.includes('data-skill-name="open-item"'), "单气泡内纯文字全选右键复制必须保留富文本 Skill HTML");
+        assert.equal(r3BrowserChecks.innerFullCopy.rich?.plain, "Open Item");
+        assert.equal(r3BrowserChecks.innerPartialCopy.rich, null, "单气泡内半选文字不得写入 Skill 富文本");
+        assert.equal(r3BrowserChecks.innerPartialCopy.plain, "Open");
+        assert.equal(r3BrowserChecks.grazedCopy.rich, null, "跨节点拖选仅擦到标签 0 字符边界不得伪造 Skill 富文本");
+        assert.equal(r3BrowserChecks.grazedCopy.plain?.includes("Open Item"), false, "擦边 0 字符选区纯文本复制不得凭空拼出 Open Item");
+        assert.equal(r3BrowserChecks.afterGrazedPaste.chips, 0, "粘贴 0 字符 .message-skill 图标空壳不得生成 Skill 芯片");
+
+        // 第 4 轮审查真浏览器回归：#prompt 单芯片内层纯文字复制/剪切、半选/0 字符擦边保护、跨芯片替换不漂移、仅框选芯片不误弹 Slash
+        const r4BrowserChecks = await cdp.eval(`(async () => {
+          const p = document.getElementById("prompt");
+          const sel = window.getSelection();
+          const pasteHtmlIntoEmpty = (html, plain) => {
+            p.value = "";
+            p.focus();
+            const r = document.createRange();
+            r.selectNodeContents(p);
+            r.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(r);
+            const evt = new Event("paste", { bubbles: true, cancelable: true });
+            Object.defineProperty(evt, "clipboardData", {
+              value: { getData: k => k === "text/html" ? html : plain, items: [], files: [] }
+            });
+            p.dispatchEvent(evt);
+          };
+          const openItemHtml = '<span class="inline-skill" data-elves-skill="1" data-skill-name="open-item" data-skill-path="/workspace/demo/.codex/skills/open-item/SKILL.md" data-skill-display-name="Open Item">Open Item</span>';
+          const createReadmeHtml = '<span class="inline-skill" data-elves-skill="1" data-skill-name="create-readme" data-skill-path="/workspace/demo/.codex/skills/create-readme/SKILL.md" data-skill-display-name="Create Readme">Create Readme</span>';
+
+          // (1) #prompt 单芯片内层纯文字全选 copy / 半选 copy / 尾缘 0 字符擦边 copy + 单芯片内层全选 cut 删除
+          pasteHtmlIntoEmpty(openItemHtml + " 检查", "Open Item 检查");
+          const chip1 = p.querySelector(".inline-skill");
+          const nameNode1 = chip1.querySelector(".inline-skill-name").firstChild;
+          const afterNode1 = chip1.nextSibling;
+
+          const dispatchClip = (type, range) => {
+            sel.removeAllRanges();
+            sel.addRange(range);
+            const data = {};
+            const evt = new Event(type, { bubbles: true, cancelable: true });
+            Object.defineProperty(evt, "clipboardData", { value: { clearData: () => {}, setData: (k, v) => { data[k] = v; } } });
+            p.dispatchEvent(evt);
+            return { prevented: evt.defaultPrevented, data };
+          };
+
+          const rPromptFull = document.createRange();
+          rPromptFull.setStart(nameNode1, 0);
+          rPromptFull.setEnd(nameNode1, nameNode1.data.length);
+          const promptFullCopy = dispatchClip("copy", rPromptFull);
+
+          const rPromptPartial = document.createRange();
+          rPromptPartial.setStart(nameNode1, 5);
+          rPromptPartial.setEnd(afterNode1, afterNode1.data.length);
+          const promptPartialCopy = dispatchClip("copy", rPromptPartial);
+
+          const rPromptGrazed = document.createRange();
+          rPromptGrazed.setStart(chip1, chip1.childNodes.length);
+          rPromptGrazed.setEnd(afterNode1, afterNode1.data.length);
+          const promptGrazedCopy = dispatchClip("copy", rPromptGrazed);
+
+          // 单芯片内层纯文字全选 cut 必须真实移除芯片
+          const rPromptFullCut = document.createRange();
+          rPromptFullCut.setStart(nameNode1, 0);
+          rPromptFullCut.setEnd(nameNode1, nameNode1.data.length);
+          const promptFullCut = dispatchClip("cut", rPromptFullCut);
+          const afterSingleChipCut = { chips: p.querySelectorAll(".inline-skill").length, value: p.value };
+
+          // (2) 标签尾缘 0 字符擦边替换不得误删芯片
+          pasteHtmlIntoEmpty(openItemHtml + " 检查", "Open Item 检查");
+          const chip2 = p.querySelector(".inline-skill");
+          const afterNode2 = chip2.nextSibling;
+          const rTailGrazeReplace = document.createRange();
+          rTailGrazeReplace.setStart(chip2, chip2.childNodes.length);
+          rTailGrazeReplace.setEnd(afterNode2, afterNode2.data.length);
+          sel.removeAllRanges();
+          sel.addRange(rTailGrazeReplace);
+          p.setRangeText("修改", p.selectionStart, p.selectionEnd, "end");
+          const afterTailGrazeReplace = {
+            chips: [...p.querySelectorAll(".inline-skill")].map(n => n.dataset.skillName),
+            value: p.value
+          };
+
+          // (3) 跨芯片替换：[Create Readme]123456[Open Item]abcdef 从第 1 芯片内选至 "123456" 末尾替换为 "X" -> [Open Item] 停在 X 后、abcdef 前
+          pasteHtmlIntoEmpty(createReadmeHtml + "123456" + openItemHtml + "abcdef", "Create Readme123456Open Itemabcdef");
+          const chips3 = [...p.querySelectorAll(".inline-skill")];
+          const firstChipName = chips3[0].querySelector(".inline-skill-name").firstChild;
+          const midText = chips3[0].nextSibling;
+          const rCrossChip = document.createRange();
+          rCrossChip.setStart(firstChipName, 0);
+          rCrossChip.setEnd(midText, midText.data.length);
+          sel.removeAllRanges();
+          sel.addRange(rCrossChip);
+          p.setRangeText("X", p.selectionStart, p.selectionEnd, "end");
+          const crossPara = p.querySelector("p") || p;
+          const crossChipOrder = [...crossPara.childNodes]
+            .filter(n => n.nodeType === 3 || n.classList?.contains("inline-skill"))
+            .map(n => n.nodeType === 3 ? n.data : "[" + n.dataset.skillName + "]")
+            .join("");
+
+          // (4) 仅框选紧跟 /open 右侧的 [Open Item] 芯片（DOM 非折叠但 start === end === 5）不得误弹 Slash 菜单
+          pasteHtmlIntoEmpty("/open" + openItemHtml, "/openOpen Item");
+          const chip4 = p.querySelector(".inline-skill");
+          const rSelectChipOnly = document.createRange();
+          rSelectChipOnly.selectNode(chip4);
+          sel.removeAllRanges();
+          sel.addRange(rSelectChipOnly);
+          p.dispatchEvent(new Event("select", { bubbles: true }));
+          document.dispatchEvent(new Event("selectionchange"));
+          await new Promise(resolve => setTimeout(resolve, 60));
+          const menuHiddenOnChipSelect = document.getElementById("skill-menu")?.hidden === true;
+
+          return {
+            promptFullCopy,
+            promptPartialCopy,
+            promptGrazedCopy,
+            promptFullCut,
+            afterSingleChipCut,
+            afterTailGrazeReplace,
+            crossChipOrder,
+            menuHiddenOnChipSelect
+          };
+        })()`);
+        assert.ok(r4BrowserChecks.promptFullCopy.prevented && r4BrowserChecks.promptFullCopy.data["text/html"]?.includes('data-skill-name="open-item"'), "#prompt 内单芯片纯文字全选复制必须保留富文本 Skill HTML");
+        assert.equal(r4BrowserChecks.promptFullCopy.data["text/plain"], "Open Item");
+        assert.equal(Boolean(r4BrowserChecks.promptPartialCopy.data["text/html"]?.includes("data-skill-name")), false, "#prompt 内半选芯片跨正文复制不得伪造完整 Skill");
+        assert.equal(Boolean(r4BrowserChecks.promptPartialCopy.data["text/plain"]?.includes("Open Item")), false, "#prompt 内半选芯片跨正文复制纯文本不得伪造 Open Item");
+        assert.equal(Boolean(r4BrowserChecks.promptGrazedCopy.data["text/html"]?.includes("data-skill-name")), false, "#prompt 内尾缘 0 字符擦边复制不得伪造整枚 Skill");
+        assert.equal(Boolean(r4BrowserChecks.promptGrazedCopy.data["text/plain"]?.includes("Open Item")), false, "#prompt 内尾缘 0 字符擦边复制纯文本不得伪造 Open Item");
+        assert.ok(r4BrowserChecks.promptFullCut.prevented && r4BrowserChecks.promptFullCut.data["text/html"]?.includes('data-skill-name="open-item"'), "#prompt 单芯片纯文字全选剪切必须写入富文本 Skill HTML");
+        assert.equal(r4BrowserChecks.afterSingleChipCut.chips, 0, "#prompt 单芯片纯文字全选剪切必须真实删除该芯片");
+        assert.equal(r4BrowserChecks.afterSingleChipCut.value, " 检查");
+        assert.deepEqual(r4BrowserChecks.afterTailGrazeReplace.chips, ["open-item"], "#prompt 标签尾缘 0 字符擦边替换不得误删芯片");
+        assert.equal(r4BrowserChecks.afterTailGrazeReplace.value, "修改");
+        assert.equal(r4BrowserChecks.crossChipOrder, "X[open-item]abcdef", "#prompt 跨芯片选区替换不得污染后续芯片偏移导致漂移进正文中间");
+        assert.equal(r4BrowserChecks.menuHiddenOnChipSelect, true, "仅框选紧跟 /open 右侧的 0 字符内联 Skill 芯片时不得误触发 Slash 菜单");
+
+        // 第 5 轮终审真浏览器回归：芯片半选起/止对称不误删、handleContextMenuCut 同源 cutRange 校验
+        const r5BrowserChecks = await cdp.eval(`(async () => {
+          const p = document.getElementById("prompt");
+          const sel = window.getSelection();
+          const pasteHtmlIntoEmpty = (html, plain) => {
+            p.value = "";
+            p.focus();
+            const r = document.createRange();
+            r.selectNodeContents(p);
+            r.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(r);
+            const evt = new Event("paste", { bubbles: true, cancelable: true });
+            Object.defineProperty(evt, "clipboardData", {
+              value: { getData: k => k === "text/html" ? html : plain, items: [], files: [] }
+            });
+            p.dispatchEvent(evt);
+          };
+          const openItemHtml = '<span class="inline-skill" data-elves-skill="1" data-skill-name="open-item" data-skill-path="/workspace/demo/.codex/skills/open-item/SKILL.md" data-skill-display-name="Open Item">Open Item</span>';
+          const createReadmeHtml = '<span class="inline-skill" data-elves-skill="1" data-skill-name="create-readme" data-skill-path="/workspace/demo/.codex/skills/create-readme/SKILL.md" data-skill-display-name="Create Readme">Create Readme</span>';
+
+          // (1) R5 P1-1a：跨“半选芯片 1 + 完整芯片 2”按 Ctrl+X -> 保留半选芯片 1、仅剪走完整芯片 2
+          pasteHtmlIntoEmpty(openItemHtml + " 检查 " + createReadmeHtml, "Open Item 检查 Create Readme");
+          const chips = [...p.querySelectorAll(".inline-skill")];
+          const firstName = chips[0].querySelector(".inline-skill-name").firstChild;
+          const rHalfCross = document.createRange();
+          rHalfCross.setStart(firstName, 5);
+          rHalfCross.setEndAfter(chips[1]);
+          sel.removeAllRanges();
+          sel.addRange(rHalfCross);
+          const halfCrossClip = {};
+          const cutEvt = new Event("cut", { bubbles: true, cancelable: true });
+          Object.defineProperty(cutEvt, "clipboardData", { value: { setData: (k, v) => { halfCrossClip[k] = v; } } });
+          p.dispatchEvent(cutEvt);
+          const afterHalfCrossCut = {
+            chips: [...p.querySelectorAll(".inline-skill")].map(n => n.dataset.skillName),
+            value: p.value,
+            clipHtml: halfCrossClip["text/html"] || ""
+          };
+
+          // (2) R5 P1-1b：单芯片双击后半词 5..9 执行 setRangeText("") -> 完整保留芯片（与前半词 0..4 对称）
+          pasteHtmlIntoEmpty(openItemHtml + " 检查", "Open Item 检查");
+          const chipOnly = p.querySelector(".inline-skill");
+          const nameOnly = chipOnly.querySelector(".inline-skill-name").firstChild;
+          const rSecondHalf = document.createRange();
+          rSecondHalf.setStart(nameOnly, 5);
+          rSecondHalf.setEnd(nameOnly, nameOnly.data.length);
+          sel.removeAllRanges();
+          sel.addRange(rSecondHalf);
+          p.setRangeText("", p.selectionStart, p.selectionEnd, "start");
+          const afterSecondHalfCut = {
+            chips: [...p.querySelectorAll(".inline-skill")].map(n => n.dataset.skillName),
+            value: p.value
+          };
+
+          // (3) R5 P2-2：handleContextMenuCut 以 snapshot.range 为单一权威源（即使 window.getSelection 已漂移到 "abc"），以及折叠 snapshot 回退活选区
+          const origClip = navigator.clipboard;
+          const origClipboardItem = window.ClipboardItem;
+          window.ClipboardItem = class MockClipboardItem { constructor(map) { this.map = map; } };
+          Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: { write: async () => {}, writeText: async () => {}, read: async () => [] }
+          });
+
+          pasteHtmlIntoEmpty("abc" + openItemHtml + "def", "abcOpen Itemdef");
+          const chip3 = p.querySelector(".inline-skill");
+          const firstText3 = (p.querySelector("p") || p).firstChild;
+          const snapSkill = document.createRange();
+          snapSkill.selectNode(chip3);
+          const driftedSel = document.createRange();
+          driftedSel.setStart(firstText3, 0);
+          driftedSel.setEnd(firstText3, 3);
+          sel.removeAllRanges();
+          sel.addRange(driftedSel);
+          await p.handleContextMenuCut({ snapshot: { range: snapSkill } });
+          const afterSnapshotCut = {
+            chips: p.querySelectorAll(".inline-skill").length,
+            value: p.value
+          };
+
+          pasteHtmlIntoEmpty("abc" + openItemHtml + "def", "abcOpen Itemdef");
+          const chip4 = p.querySelector(".inline-skill");
+          const firstText4 = (p.querySelector("p") || p).firstChild;
+          const collapsedSnap = document.createRange();
+          collapsedSnap.setStart(firstText4, 0);
+          collapsedSnap.collapse(true);
+          const liveSkillSel = document.createRange();
+          liveSkillSel.selectNode(chip4);
+          sel.removeAllRanges();
+          sel.addRange(liveSkillSel);
+          await p.handleContextMenuCut({ snapshot: { range: collapsedSnap } });
+          const afterCollapsedFallbackCut = {
+            chips: p.querySelectorAll(".inline-skill").length,
+            value: p.value
+          };
+
+          Object.defineProperty(navigator, "clipboard", { configurable: true, value: origClip });
+          window.ClipboardItem = origClipboardItem;
+          return { afterHalfCrossCut, afterSecondHalfCut, afterSnapshotCut, afterCollapsedFallbackCut };
+        })()`);
+        assert.deepEqual(r5BrowserChecks.afterHalfCrossCut.chips, ["open-item"], "跨半选芯片 1 + 完整芯片 2 剪切时必须保留未完整选中的芯片 1");
+        assert.ok(r5BrowserChecks.afterHalfCrossCut.clipHtml.includes('data-skill-name="create-readme"'), "剪贴板应保留完整选中的芯片 2");
+        assert.equal(r5BrowserChecks.afterHalfCrossCut.clipHtml.includes('data-skill-name="open-item"'), false, "剪贴板不应伪造半选的芯片 1");
+        assert.deepEqual(r5BrowserChecks.afterSecondHalfCut.chips, ["open-item"], "双击芯片后半词剪切不得静默删除整枚芯片");
+        assert.equal(r5BrowserChecks.afterSnapshotCut.chips, 0, "handleContextMenuCut 须按 snapshot.range 精确删除选中的芯片");
+        assert.equal(r5BrowserChecks.afterSnapshotCut.value, "abcdef", "handleContextMenuCut 不得受漂移的 window.getSelection 影响误删 abc");
+        assert.equal(r5BrowserChecks.afterCollapsedFallbackCut.chips, 0, "snapshot.range 折叠时 handleContextMenuCut 须完整回退活选区并同源删除芯片");
+        assert.equal(r5BrowserChecks.afterCollapsedFallbackCut.value, "abcdef");
+
+        // 恢复两枚芯片 [Create Readme] [Open Item] 供下方跨芯片测试使用
+        await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.focus();
+          const sel = window.getSelection();
+          const r = document.createRange();
+          r.selectNodeContents(p);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          const html = '<span class="inline-skill" data-elves-skill="1" data-skill-name="create-readme" data-skill-path="/workspace/demo/.codex/skills/create-readme/SKILL.md" data-skill-display-name="Create Readme">Create Readme</span> '
+            + '<span class="inline-skill" data-elves-skill="1" data-skill-name="open-item" data-skill-path="/workspace/demo/.codex/skills/open-item/SKILL.md" data-skill-display-name="Open Item">Open Item</span> ';
+          const evt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(evt, "clipboardData", { value: { getData: k => k === "text/html" ? html : "Create Readme Open Item ", items: [], files: [] } });
+          p.dispatchEvent(evt);
+        })()`);
+        mock.state.onWorkspaceFile = null;
+
+        // 跨内联标签边界防护：标签前插入 `/old `，光标移回最后一个标签后输入 `item`，菜单不得跨芯片触发
+        await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.focus();
+          const tokens = [...p.querySelectorAll(".inline-skill")];
+          const sel = window.getSelection();
+          const beforeFirst = document.createRange();
+          beforeFirst.setStartBefore(tokens[0]);
+          beforeFirst.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(beforeFirst);
+          p.setRangeText("/old ", 0, 0, "end");
+          const afterTokens = [...p.querySelectorAll(".inline-skill")];
+          const range = document.createRange();
+          range.setStartAfter(afterTokens[afterTokens.length - 1]);
           range.collapse(true);
           sel.removeAllRanges();
           sel.addRange(range);
@@ -2007,16 +2739,16 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         await insertChars("item");
         await new Promise(resolve => setTimeout(resolve, 120));
         assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "不得跨内联 Skill 标签匹配芯片前的 /old");
-        await insertChars(" /create readme");
+        await insertChars(" /alpha");
         const afterTokenLabels = await waitFor(`(() => {
           const menu = document.getElementById("skill-menu");
           if (!menu || menu.hidden) return null;
           const items = [...menu.querySelectorAll(".skill-options .skill-option strong")].map(n => n.textContent);
-          return items.includes("Create Readme") ? items : null;
+          return items.includes("Alpha Helper") ? items : null;
         })()`);
-        assert.equal(afterTokenLabels[0], "Create Readme");
+        assert.equal(afterTokenLabels[0], "Alpha Helper");
 
-        // Esc 抑制 + 同起点追加不复弹 + 退格删短自动恢复
+        // Esc 抑制 + 同起点追加不复弹 + ArrowLeft 路过不闪弹 + 退格精确临界阈值恢复
         await setPromptAndInput("/open");
         await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
         await pressKey("Escape", "Escape", 27);
@@ -2024,15 +2756,76 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         await insertChars(" item");
         await new Promise(resolve => setTimeout(resolve, 120));
         assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Esc 后继续输入 ` item` 应保持收起");
-        for (let i = 0; i < 6; i++) await pressKey("Backspace", "Backspace", 8);
-        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        // ArrowLeft 移到 `/ope|n item`（未修改原文）不得沿途闪弹
+        for (let i = 0; i < 6; i++) await pressKey("ArrowLeft", "ArrowLeft", 37);
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Esc 后按 ArrowLeft 路过 /ope|n 不得闪弹");
+        for (let i = 0; i < 6; i++) await pressKey("ArrowRight", "ArrowRight", 39);
+        // 退格 5 格回到 `/open`（长度仍 >= dismissedRaw `"open"`）必须继续保持抑制
+        for (let i = 0; i < 5; i++) await pressKey("Backspace", "Backspace", 8);
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(await cdp.eval(`document.getElementById("prompt")?.value === "/open" && document.getElementById("skill-menu")?.hidden === true`), true, "退格回到 /open 边界时仍须保持 Esc 抑制");
+        // 再退 1 格删短为 `/ope`，自动恢复弹出
+        await pressKey("Backspace", "Backspace", 8);
+        await waitFor(`document.getElementById("prompt")?.value === "/ope" && document.getElementById("skill-menu")?.hidden === false`);
         await pressKey("Escape", "Escape", 27);
         await waitFor(`document.getElementById("skill-menu")?.hidden === true`);
 
-        // 2) Claude 主会话：原位插入 `/open-item ` 后 selectionchange 与继续输参数绝不复弹
+        // P1-1 真实浏览器验收：非空白正文紧接内联 Skill 标签后起 `/alpha`，按 Esc 后继续输入须保持抑制不复弹
+        // 先选中插入 Open Item 标签，形成 `请用 [Open Item]`
+        await setPromptAndInput("请用 /open item");
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Enter", "Enter", 13);
+        await waitFor(`document.querySelectorAll("#prompt .inline-skill").length === 1 && document.getElementById("skill-menu")?.hidden === true`);
+        // 删掉 `请用` 与标签之间的空格形成 `请用[Open Item]`，并在标签紧右侧输入 `/alpha`
+        await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          const chip = p.querySelector(".inline-skill");
+          if (chip?.previousSibling?.nodeType === Node.TEXT_NODE) chip.previousSibling.data = "请用";
+          p.focus();
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.setStartAfter(chip);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        })()`);
+        await insertChars("/alpha");
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false && document.querySelector("#skill-menu .skill-options .skill-option strong")?.textContent === "Alpha Helper"`);
+        await pressKey("Escape", "Escape", 27);
+        await waitFor(`document.getElementById("skill-menu")?.hidden === true`);
+        await insertChars(" helper");
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "非空白正文紧接内联标签后起 /alpha 按 Esc 继续追加时必须保持抑制");
+
+        // P1-3 真实浏览器验收：`/open /open` Esc 第一条后退格为 `/ope /open`，第一条恢复且第二条不被误抑制
+        await setPromptAndInput("/open /open");
+        await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.focus();
+          const textNode = (p.querySelector("p") || p).firstChild;
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.setStart(textNode, 5);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        })()`);
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Escape", "Escape", 27);
+        await waitFor(`document.getElementById("skill-menu")?.hidden === true`);
+        await pressKey("Backspace", "Backspace", 8);
+        await waitFor(`document.getElementById("prompt")?.value === "/ope /open" && document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("End", "End", 35);
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false && document.querySelector("#skill-menu .skill-options .skill-option strong")?.textContent === "Open Item"`);
+        await pressKey("Escape", "Escape", 27);
+        await waitFor(`document.getElementById("skill-menu")?.hidden === true`);
+
+        // 2) Claude 主会话：原位插入 `/open-item ` 后防复弹 + 前文补字重定位不复弹 + 同名双命令批量前插防碰撞 + 后方新 `/` 触发 + 删尾空格恢复联想
         await cdp.clickSelector(`#sidebar-content .thread-row[data-thread-id="${claudeThreadId}"] .thread-link`);
         await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "${claudeThreadId}"`);
-        await setPromptAndInput("/open item");
+        await cdp.eval(`(() => { const p = document.getElementById("prompt"); p.focus(); })()`);
+        await typeKeys("/open item");
         await waitFor(`(() => {
           const menu = document.getElementById("skill-menu");
           return menu && !menu.hidden && menu.querySelector(".skill-options .skill-option strong")?.textContent === "Open Item";
@@ -2045,6 +2838,13 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         await insertChars("123");
         await new Promise(resolve => setTimeout(resolve, 120));
         assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Claude 在 `/open-item ` 后继续输入参数不得复弹");
+        // 光标移至开头补写 `"请帮我 "`，再回到末尾继续输参数，committed 自动重定位持续不复弹
+        await pressKey("Home", "Home", 36);
+        await insertChars("请帮我 ");
+        await pressKey("End", "End", 35);
+        await insertChars("4");
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(await cdp.eval(`document.getElementById("prompt")?.value === "请帮我 /open-item 1234" && document.getElementById("skill-menu")?.hidden === true`), true, "前文补字后已提交命令自动重定位，续写参数不得复弹");
         await insertChars(" /createReadme");
         const claudeSecondLabels = await waitFor(`(() => {
           const menu = document.getElementById("skill-menu");
@@ -2053,9 +2853,196 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
           return items.length ? items : null;
         })()`);
         assert.deepEqual(claudeSecondLabels, ["Create Readme"], "Claude 同一输入框后方另起 /createReadme 应正常触发");
+        // 重新插入两条同名 `/open-item ` 后在前文一次性插入长前缀，验证两条命令保序重定位均不复弹（P1-2）
+        await setPromptAndInput("/open item");
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Enter", "Enter", 13);
+        await waitFor(`document.getElementById("prompt")?.value === "/open-item " && document.getElementById("skill-menu")?.hidden === true`);
+        await insertChars("/open item");
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Enter", "Enter", 13);
+        await waitFor(`document.getElementById("prompt")?.value === "/open-item /open-item " && document.getElementById("skill-menu")?.hidden === true`);
+        await pressKey("Home", "Home", 36);
+        await insertChars("批量前文粘贴 ");
+        await pressKey("End", "End", 35);
+        await insertChars("ok");
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(await cdp.eval(`document.getElementById("prompt")?.value === "批量前文粘贴 /open-item /open-item ok" && document.getElementById("skill-menu")?.hidden === true`), true, "同名双命令前文批量插字后第二条续写不得复弹");
+
+        // 重新插入 `/open-item ` 后按 1 次 Backspace 删掉尾空格修改命令本身，菜单应自动恢复联想
+        await setPromptAndInput("/open item");
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Enter", "Enter", 13);
+        await waitFor(`document.getElementById("prompt")?.value === "/open-item " && document.getElementById("skill-menu")?.hidden === true`);
+        await pressKey("Backspace", "Backspace", 8);
+        await waitFor(`document.getElementById("prompt")?.value === "/open-item" && document.getElementById("skill-menu")?.hidden === false`);
+
+        // 实例边界验收：向 Claude 编辑区粘贴 Codex HTML Skill 标签不得生成任何 .inline-skill 芯片，仅保留纯文本
+        const claudePasteRes = await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.value = "";
+          p.focus();
+          const sel = window.getSelection();
+          const r = document.createRange();
+          r.selectNodeContents(p);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          const evt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(evt, "clipboardData", {
+            value: {
+              getData: k => k === "text/html"
+                ? '<span class="inline-skill" data-skill-name="open-item" data-skill-path="/workspace/skills/open-item/SKILL.md" data-skill-display-name="Open Item">Open Item</span> 帮我分析'
+                : 'Open Item 帮我分析',
+              items: [], files: []
+            }
+          });
+          p.dispatchEvent(evt);
+          return { text: p.value, chipCount: p.querySelectorAll(".inline-skill").length };
+        })()`);
+        assert.equal(claudePasteRes.chipCount, 0, "Claude 实例粘贴 Codex Skill HTML 绝不得生成 .inline-skill 标签");
+        assert.equal(claudePasteRes.text, "Open Item 帮我分析");
+
+        // P0-1 真浏览器回归：向 Claude 编辑区拖拽（drop）Codex Skill HTML 同样绝不得生成 .inline-skill 芯片
+        const claudeDropRes = await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.value = "";
+          p.focus();
+          const dt = new DataTransfer();
+          dt.setData("text/html", '<span class="inline-skill" data-elves-skill="1" data-skill-name="open-item" data-skill-path="/workspace/demo/.codex/skills/open-item/SKILL.md" data-skill-display-name="Open Item">Open Item</span> 拖拽测试');
+          dt.setData("text/plain", "Open Item 拖拽测试");
+          const rect = p.getBoundingClientRect();
+          const dropEvt = new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: rect.left + 8, clientY: rect.top + 8 });
+          p.dispatchEvent(dropEvt);
+          return { text: p.value, chipCount: p.querySelectorAll(".inline-skill").length };
+        })()`);
+        assert.equal(claudeDropRes.chipCount, 0, "P0-1：向 Claude 编辑区拖拽 Codex Skill HTML 绝不得生成 .inline-skill 芯片");
+        assert.ok(claudeDropRes.text.includes("拖拽测试"), `P0-1：拖拽后正文文本应保留，实测：${claudeDropRes.text}`);
+
+        // 切回 Codex 会话验证 P1-3（替换粘贴后折叠光标 + selectAllContent）、P1-5（/goal 占位在 trailingBreak 前且单步 Ctrl+Z 撤销）、P2-4（Ctrl+Shift+V 纯文本粘贴）
+        await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
+        await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-parent-1"`);
+        await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.value = "hello";
+          p.focus();
+          p.selectAllContent();
+          const evt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(evt, "clipboardData", {
+            value: {
+              getData: k => k === "text/html"
+                ? '<span class="inline-skill" data-elves-skill="1" data-skill-name="open-item" data-skill-path="/workspace/demo/.codex/skills/open-item/SKILL.md" data-skill-display-name="Open Item">Open Item</span>'
+                : 'Open Item',
+              items: [], files: []
+            }
+          });
+          p.dispatchEvent(evt);
+        })()`);
+        await insertChars("!");
+        const afterReplacePaste = await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          return { chips: p.querySelectorAll(".inline-skill").length, text: p.value };
+        })()`);
+        assert.equal(afterReplacePaste.chips, 1, "P1-3：替换选区粘贴 Skill 后光标必须折叠，继续输入不得覆写删除刚粘贴的 Skill");
+        assert.equal(afterReplacePaste.text, "!");
+
+        // P2-4：Ctrl+Shift+V 纯文本粘贴模式粘贴 [$create-readme](...SKILL.md) 保留原始 Markdown 字面量
+        const shiftPasteRes = await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.value = "";
+          p.focus();
+          p.dispatchEvent(new KeyboardEvent("keydown", { key: "V", code: "KeyV", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+          const evt = new Event("paste", { bubbles: true, cancelable: true });
+          const md = "[$create-readme](/workspace/demo/.codex/skills/create-readme/SKILL.md)";
+          Object.defineProperty(evt, "clipboardData", {
+            value: { getData: k => k === "text/plain" ? md : "", items: [], files: [] }
+          });
+          p.dispatchEvent(evt);
+          return { chips: p.querySelectorAll(".inline-skill").length, text: p.value };
+        })()`);
+        assert.equal(shiftPasteRes.chips, 0, "P2-4：Ctrl+Shift+V 纯文本粘贴模式不得将 Markdown Skill 转成芯片");
+        assert.equal(shiftPasteRes.text, "[$create-readme](/workspace/demo/.codex/skills/create-readme/SKILL.md)");
+
+        // P1-5 & P2-4：/goal 占位 widget 位于 <br class="ProseMirror-trailingBreak"> 之前（保持在第一行），且单次 Ctrl+Z 一步恢复 /goal
+        await setPromptAndInput("/goal");
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Enter", "Enter", 13);
+        const goalLayout = await waitFor(`(() => {
+          const p = document.getElementById("prompt");
+          const badge = p?.querySelector(".inline-goal");
+          const ph = p?.querySelector(".prompt-inline-placeholder");
+          if (!badge || !ph) return null;
+          const firstP = p.querySelector("p");
+          const children = [...(firstP?.childNodes || [])];
+          const phIdx = children.indexOf(ph);
+          const brIdx = children.findIndex(n => n.nodeType === 1 && n.tagName === "BR");
+          return { phIdx, brIdx, sameLine: brIdx < 0 || phIdx < brIdx };
+        })()`);
+        assert.equal(goalLayout.sameLine, true, "P1-5：目标模式占位 widget 必须位于 ProseMirror trailingBreak 之前，保持在首行同行显示");
+        // 新 P0-1 真浏览器回归：目标模式下全选复制（纯文本及含 Skill）不得触发 ProseMirror RangeError，且剪贴板 HTML 不含“目标”文案
+        const goalCopyCheck = await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.focus();
+          // 1) 仅含 goalBadge + 普通文字全选复制
+          p.setRangeText("目标检查", 0, 0, "end");
+          p.selectAllContent();
+          const plainCopyData = {};
+          const plainCopyEvt = new Event("copy", { bubbles: true, cancelable: true });
+          Object.defineProperty(plainCopyEvt, "clipboardData", {
+            value: { clearData: () => {}, setData: (k, v) => { plainCopyData[k] = v; } }
+          });
+          p.dispatchEvent(plainCopyEvt);
+          // 2) 目标模式 + Skill 全选复制
+          const sel = window.getSelection();
+          const endR = document.createRange();
+          endR.selectNodeContents(p);
+          endR.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(endR);
+          const pasteSkillEvt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(pasteSkillEvt, "clipboardData", {
+            value: {
+              getData: k => k === "text/html"
+                ? ' <span class="inline-skill" data-elves-skill="1" data-skill-name="open-item" data-skill-path="/workspace/demo/.codex/skills/open-item/SKILL.md" data-skill-display-name="Open Item">Open Item</span>'
+                : ' Open Item',
+              items: [], files: []
+            }
+          });
+          p.dispatchEvent(pasteSkillEvt);
+          p.selectAllContent();
+          const richCopyData = {};
+          const richCopyEvt = new Event("copy", { bubbles: true, cancelable: true });
+          Object.defineProperty(richCopyEvt, "clipboardData", {
+            value: { clearData: () => {}, setData: (k, v) => { richCopyData[k] = v; } }
+          });
+          p.dispatchEvent(richCopyEvt);
+          return { plainCopyData, richCopyData };
+        })()`);
+        assert.equal(Boolean(goalCopyCheck.plainCopyData["text/html"]?.includes("inline-goal")), false, "目标模式全选复制 HTML 不得包含 goalBadge");
+        assert.equal(Boolean(goalCopyCheck.plainCopyData["text/html"]?.includes("目标模式")), false, "目标模式全选复制 HTML 不得带入目标文案");
+        assert.equal(goalCopyCheck.plainCopyData["text/plain"], "目标检查");
+        assert.ok(goalCopyCheck.richCopyData["text/html"]?.includes('data-skill-name="open-item"'), "目标模式 + Skill 全选复制应保留 Skill HTML");
+        assert.equal(Boolean(goalCopyCheck.richCopyData["text/html"]?.includes("inline-goal")), false, "目标模式 + Skill 全选复制 HTML 须剥离 goalBadge");
+
+        // 重测单步 /goal 撤销：重新激活 /goal 后按一次 Ctrl+Z 一步恢复原 /goal 文本
+        await setPromptAndInput("/goal");
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Enter", "Enter", 13);
+        await waitFor(`!!document.querySelector("#prompt .inline-goal")`);
+        await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.focus();
+          p.dispatchEvent(new KeyboardEvent("keydown", { key: "z", code: "KeyZ", ctrlKey: true, bubbles: true, cancelable: true }));
+        })()`);
+        const afterGoalUndo = await waitFor(`(() => {
+          const p = document.getElementById("prompt");
+          return p && !p.querySelector(".inline-goal") ? p.value : null;
+        })()`);
+        assert.equal(afterGoalUndo, "/goal", "P2-4：Slash 激活 /goal 后按一次 Ctrl+Z 须单步恢复原 /goal 文本");
 
         assert.equal(cdp.exceptions.length, 0, `UI-006 真实浏览器验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
       } finally {
+        mock.state.onWorkspaceFile = null;
         mock.state.onReadSkills = null;
         mock.state.claudeSessionsEnabled = false;
         mock.state.extraInstances = [];

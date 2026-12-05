@@ -238,11 +238,15 @@ export function rememberQueuedMessageEdit(required = false) {
   persistQueuedEdits(required);
 }
 export function matchingDraft(draft, payload) {
-  // Skill 跨过空白时可能得到相同 prompt，回执还需核对提交时的实际位置。
+  // Skill 跨过空白时可能得到相同 prompt，回执还需核对提交时的实际位置；
+  // 发送载荷会剥离 path === "" 的失效 Skill，此处同步过滤后再与 payload.skills 比对，同时对比 submitted.skills 保护发后修改。
   const submitted = submittedDrafts.get(payload);
+  const validDraftSkills = (draft.skills || [])
+    .filter(skill => skill && (skill.path === undefined || Boolean(String(skill.path).trim())));
   return (!submitted || draft.text === submitted.text
-      && JSON.stringify(draft.skills.map(skill => skill._offset ?? 0))
-        === JSON.stringify(submitted.skills.map(skill => skill._offset ?? 0))
+      && sameSkills(draft.skills || [], submitted.skills || [])
+      && JSON.stringify((draft.skills || []).map(skill => skill._offset ?? 0))
+        === JSON.stringify((submitted.skills || []).map(skill => skill._offset ?? 0))
       && (draft.goalMode || null) === (submitted.goalMode || null))
     && (!submitted || draft.scheduledMessage?.withdrawalId === submitted.scheduledMessage?.withdrawalId)
     && !!draft.goalMode === (payload.goalMode === true)
@@ -250,7 +254,7 @@ export function matchingDraft(draft, payload) {
     // 默认或记住的权限由发送阶段补齐；回执仍比较提交时的原草稿，避免误判未修改或清除后来显式选择。
     && (draft.permissionMode || "configured") === ((submitted || payload).permissionMode || "configured")
     && composerPrompt(draft.text, draft.skills, payload.goalMode === true) === payload.prompt
-    && sameSkills(draft.skills, payload.skills || [])
+    && sameSkills(validDraftSkills, payload.skills || [])
     && JSON.stringify((draft.attachments || []).filter(entry => ["inline", "staged-image"].includes(entry.kind))
       .map(({ name, mime, dataUrl, size, staged }) => staged ? { name, mime, size, staged } : { name, mime, dataUrl, size }))
       === JSON.stringify(payload.images || [])

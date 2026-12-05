@@ -20,7 +20,6 @@ import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "..
 import { compactionLocked } from "../conversation/compaction.js";
 import { forkAvailable, forkThread } from "../conversation/fork.js";
 import { receiptActivityForThread } from "../conversation/receipt-context.js";
-import { goalCommandMatches } from "../goal/state.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported, claudeCompactMenuVisible } from "../session/action-capabilities.js";
@@ -32,9 +31,9 @@ import { sessionInstanceEnabled } from "../session/instances.js";
 import { threadDeletionLocked } from "../sidebar/deletion-state.js";
 import { claudeUsageState, closeClaudeUsageTip } from "./claude-usage.js";
 import {
-  buildComposerAddMenuOptions, evaluateSlashSuppression, fitFloatingModelMenu, readSlashQuery,
-  resolveSessionSkillContext, resolveSessionSkillList, scoreSlashCandidate,
-  supportedModelEffortsFor, supportsSessionGoalComposer
+  SLASH_COMMAND_ALIASES, buildComposerAddMenuOptions, evaluateSlashSuppression,
+  fitFloatingModelMenu, readSlashQuery, recordSlashSuppression, resolveSessionSkillContext,
+  resolveSessionSkillList, scoreSlashCandidate, supportedModelEffortsFor, supportsSessionGoalComposer
 } from "./composer-rules.js";
 import { scheduledMessageDrafts } from "./drafts.js";
 import { closeContextUsageTip, compactUsageDescription, contextUsage, contextUsageTip } from "./metrics.js";
@@ -44,14 +43,13 @@ import {
   defaultModelEffort, modelLoadError, models, modelsLoadedAt, modelsPromise
 } from "./options-state.js";
 import {
-  promptPlainText, promptSelection, promptSkillPlacements, promptSlashSegmentStart,
-  setPromptSelection, skillIdentity, skillNodeKey, skillVisibleName, syncSelectedSkillsFromPrompt,
-  writePromptContent
+  insertPmGoalAtSlash, insertPmSkillAtSlash, promptPlainText, promptSelection, promptSlashSnapshot,
+  setPromptSelection, skillIdentity, skillNodeKey, skillVisibleName,
+  syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import {
-  compactCommandIcon, compactCommandMatches, globalSkillChoices, goalComposerIcon,
-  promptOptimizationCommandIcon, promptOptimizationCommandMatches,
+  compactCommandIcon, globalSkillChoices, goalComposerIcon, promptOptimizationCommandIcon,
   skillCatalogUsable, skillCatalogs, skillChoices, skillScope, skillScopeKey
 } from "./skill-catalog.js";
 import { ensureAntigravityCommandCatalog } from "./skills.js";
@@ -91,30 +89,95 @@ export function createSessionMenuController({
   let modelQuery = "";
   let skillIndex = 0;
   // 用户要求对齐 Codex App 的 Slash 抑制机制并防 Claude/Antigravity 原位插入 `/command ` 后复弹：
-  // 按面板隔离维护 { reason: "escaped" | "committed", start, queryRaw/prefix, scope }。
+  // 按面板隔离维护复合抑制容器 { scope, escaped, committed: [...] }；同步核对 composer-rules.js 的 evaluateSlashSuppression / recordSlashSuppression。
   let suppressedSlash = null;
   const unregisterOverlays = [];
 
   const currentThreadId = () => getThreadId();
   const creatingNow = () => capabilities.allowCreating === true && isCreating();
-  const currentSlashSuppressionScope = () => `${getDraftKey?.() ?? ""}|${currentThreadId() ?? ""}|${creatingNow() ? "creating" : "thread"}`;
+  const currentSlashSuppressionScope = () => JSON.stringify([
+    privateInputScope(session) || "",
+    pane?.bindingEpoch ?? 0,
+    getDraftKey?.() ?? "",
+    currentThreadId() ?? "",
+    creatingNow() ? "creating" : "thread",
+    capabilities.queuedEdit === true ? (editingQueuedMessage?.editId || "") : ""
+  ]);
 
-  function resolveUnsuppressedSlashQuery(query) {
-    const result = evaluateSlashSuppression(suppressedSlash, query, {
-      promptText: promptPlainText(prompt),
+  const isPromptComposing = () => Boolean(prompt?.editHistory?.composing);
+
+  function isQueuedSkillBlocked() {
+    const editingQueued = capabilities.queuedEdit === true ? editingQueuedMessage : null;
+    // 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开。
+    return !!editingQueued
+      && !(editingQueued.completeInput && queueCapability("queuedDraftEditing", currentThreadId(), activeThread()));
+  }
+
+  function isSlashContextBlocked() {
+    const editingMsg = capabilities.allowEdit === true && !!editingMessage;
+    return isDisposed() || !pane.visible || isReadOnly() || isPromptComposing() || editingMsg || isQueuedSkillBlocked();
+  }
+
+  function readLiveSlashContext() {
+    const snapshot = promptSlashSnapshot(prompt);
+    if (!snapshot) return { rawQuery: null, promptText: "", boundaryOffsets: null, selection: null };
+    return {
+      rawQuery: snapshot.collapsed === false ? null : readSlashQuery(snapshot, { minStart: snapshot.minStart }),
+      promptText: snapshot.value,
+      boundaryOffsets: snapshot.tokenOffsets || null,
+      selection: snapshot.selection || null
+    };
+  }
+
+  function resolveUnsuppressedSlashQuery(rawQuery, promptText = promptPlainText(prompt), boundaryOffsets = null) {
+    const result = evaluateSlashSuppression(suppressedSlash, rawQuery, {
+      promptText,
+      boundaryOffsets,
       scope: currentSlashSuppressionScope()
     });
     suppressedSlash = result.nextSuppressed;
-    return result.blocked ? null : query;
+    return result.blocked ? null : rawQuery;
+  }
+
+  function readActiveSlashQuery() {
+    return readActiveSlashState().query;
+  }
+
+  function readActiveSlashState() {
+    const { rawQuery, promptText, boundaryOffsets } = readLiveSlashContext();
+    return {
+      query: resolveUnsuppressedSlashQuery(rawQuery, promptText, boundaryOffsets),
+      promptText
+    };
   }
 
   function recordCommittedSlash(start, prefix) {
-    suppressedSlash = {
+    suppressedSlash = recordSlashSuppression(suppressedSlash, {
       reason: "committed",
       start,
       prefix,
       scope: currentSlashSuppressionScope()
-    };
+    });
+  }
+
+  function recordEscapedSlash(activeQuery, promptText = promptPlainText(prompt)) {
+    if (!activeQuery) return;
+    // 保留原始大小写及原串码元长度（rawLen），避免查询词内部含变长小写化字符（如 `/İopen`）时 tailLen 错位。
+    const queryRaw = String(activeQuery.raw ?? activeQuery.query ?? "");
+    const rawLen = 1 + queryRaw.length;
+    const textLen = String(promptText ?? "").length;
+    suppressedSlash = recordSlashSuppression(suppressedSlash, {
+      reason: "escaped",
+      start: activeQuery.start,
+      queryRaw,
+      rawLen,
+      tailLen: Math.max(0, textLen - (activeQuery.start + rawLen)),
+      scope: currentSlashSuppressionScope()
+    });
+  }
+
+  function resetSlashSuppression() {
+    suppressedSlash = null;
   }
 
   function closeSessionModelMenu() {
@@ -127,6 +190,8 @@ export function createSessionMenuController({
   }
 
   function closeSessionSkillMenu() {
+    skillIndex = 0;
+    if (skillMenu.dataset) delete skillMenu.dataset.query;
     if (skillMenu.hidden) return;
     skillMenu.hidden = true;
     prompt.setAttribute("aria-expanded", "false");
@@ -135,6 +200,7 @@ export function createSessionMenuController({
 
   // 普通 closeMenus 仅收起本面板自建菜单（模型/斜杠/用量气泡），严禁越权销毁 activePopup 或 modal dialog（根治 R19 P0）；
   // 面板隐藏、销毁或进入只读终态时，经 closeOwnedOverlays 按 ownerPaneId 精准清理含全局弹层在内的所有归属浮层。
+  // 切标签隐藏（owner-hidden）或瞬时断线（owner-readonly）不清空 suppressedSlash，避免切回后斜杠菜单复弹。
   function closeOwnedOverlays(reason = "owner-hidden", { keepContextUsage = false, keepClaudeUsage = false } = {}) {
     const scheduleDialog = getScheduleDialog?.();
     if (scheduleDialog?.open) {
@@ -147,7 +213,7 @@ export function createSessionMenuController({
     if (keepContextUsage) exceptIds.add(`pane-context-tip:${pane.id}`);
     if (keepClaudeUsage) exceptIds.add(`pane-claude-usage:${pane.id}`);
     closeOverlaysForOwner(pane.id, reason, { exceptIds: exceptIds.size ? exceptIds : null });
-    suppressedSlash = null;
+    if (reason === "owner-disposed") suppressedSlash = null;
     closeSessionModelMenu();
     closeSessionSkillMenu();
     if (!keepContextUsage && contextUsageTip?.trigger === contextInfoBtn) {
@@ -209,15 +275,9 @@ export function createSessionMenuController({
         if (skillMenu.hidden) return false;
         if (reason === "escape") {
           event?.preventDefault?.();
-          const activeQuery = readSlashQuery(prompt, { minStart: promptSlashSegmentStart(prompt) });
-          suppressedSlash = activeQuery
-            ? {
-                reason: "escaped",
-                start: activeQuery.start,
-                queryRaw: String(activeQuery.raw ?? activeQuery.query ?? "").toLowerCase(),
-                scope: currentSlashSuppressionScope()
-              }
-            : null;
+          // Esc 关闭时记录当前起点抑制与尾部锚定长度（不覆写已有 committed 列表），退格删改原文或切换作用域后自动恢复。
+          const live = readLiveSlashContext();
+          recordEscapedSlash(live.rawQuery, live.promptText);
         }
         closeSessionSkillMenu();
         if (reason === "escape") prompt.focus?.({ preventScroll: true });
@@ -554,12 +614,12 @@ export function createSessionMenuController({
   }
 
   function collectSlashEntries() {
-    const rawQuery = readSlashQuery(prompt, {
-      minStart: typeof promptSlashSegmentStart === "function" ? promptSlashSegmentStart(prompt) : 0
-    });
-    const query = typeof resolveUnsuppressedSlashQuery === "function" ? resolveUnsuppressedSlashQuery(rawQuery) : rawQuery;
+    const active = readActiveSlashState();
+    return collectSlashEntriesForQuery(active.query, active.promptText);
+  }
+
+  function collectSlashEntriesForQuery(query, promptText = null) {
     if (!query) return [];
-    const q = query.query;
     const qRaw = String(query.raw ?? query.query ?? "").trim();
     const backend = activePaneBackend();
     const entries = [];
@@ -595,52 +655,56 @@ export function createSessionMenuController({
     for (const item of skillMatches) entries.push(item.entry);
 
     const commandMatches = [];
-    const pushCommand = (entry, aliases) => {
+    // 内置命令单次打分并按需构建展示对象，避免先调 xxxCommandMatches 再重复调用 scoreSlashCandidate。
+    const pushCommand = (buildEntry, aliases) => {
       const score = qRaw ? scoreSlashCandidate(qRaw, { names: aliases }) : 1;
-      commandMatches.push({ score, order: commandMatches.length, entry });
+      if (!qRaw || score > 0) {
+        commandMatches.push({ score, order: commandMatches.length, entry: buildEntry() });
+      }
     };
-    if (compactEntryVisible() && (!q || compactCommandMatches(q))) {
+    if (compactEntryVisible()) {
       pushCommand(
-        { type: "compact", name: "压缩", description: compactUsageDescription(contextUsage(activeThread()?.tokenUsage)), enabled: compactEntryAvailable() },
-        ["压缩", "compact", "context", "上下文"]
+        () => ({ type: "compact", name: "压缩", description: compactUsageDescription(contextUsage(activeThread()?.tokenUsage)), enabled: compactEntryAvailable() }),
+        SLASH_COMMAND_ALIASES.compact
       );
     }
     // 用户要求分支紧接“压缩”并与回复菜单同名；保留旧搜索词，不支持的会话不显示禁用占位。
-    if (capabilities.allowFork === true && !creatingNow() && threadForkAllowed()
-        && (!q || scoreSlashCandidate(qRaw, { names: ["fork", "分支到新聊天", "在新聊天中分支"] }) > 0)) {
-      const text = promptPlainText(prompt);
-      const emptyAroundQuery = !(text.slice(0, query.start) + text.slice(query.end)).trim();
-      const canFork = forkAvailable() && !editingMessage && !editingQueuedMessage
-        && !state.selectedGoal && !state.selectedSkills.length && emptyAroundQuery;
+    if (capabilities.allowFork === true && !creatingNow() && threadForkAllowed()) {
       pushCommand(
-        { type: "fork", name: "分支到新聊天", description: "在当前工作区继续最新会话历史", enabled: canFork },
-        ["fork", "分支到新聊天", "在新聊天中分支"]
+        () => {
+          const text = typeof promptText === "string" ? promptText : promptPlainText(prompt);
+          const emptyAroundQuery = !(text.slice(0, query.start) + text.slice(query.end)).trim();
+          const canFork = forkAvailable() && !editingMessage && !editingQueuedMessage
+            && !state.selectedGoal && !state.selectedScheduledAt && !state.selectedSkills.length && emptyAroundQuery;
+          return { type: "fork", name: "分支到新聊天", description: "在当前工作区继续最新会话历史", enabled: canFork };
+        },
+        SLASH_COMMAND_ALIASES.fork
       );
     }
-    if (goalEntryVisible() && (!q || goalCommandMatches(q))) {
-      const reason = goalComposerReason();
+    if (goalEntryVisible()) {
       pushCommand(
-        {
-          type: "goal",
-          name: "目标",
-          description: reason || "设置要持续追求的目标",
-          enabled: !isReadOnly() && !state.selectedScheduledAt && !reason
+        () => {
+          const reason = goalComposerReason();
+          return {
+            type: "goal",
+            name: "目标",
+            description: reason || "设置要持续追求的目标",
+            enabled: !isReadOnly() && !state.selectedScheduledAt && !reason
+          };
         },
-        ["目标", "goal", "持续追求"]
+        SLASH_COMMAND_ALIASES.goal
       );
     }
     // 用户要求在 / 菜单提供提示词优化；独立优化服务不依赖 Claude 原生压缩或目标能力，服务未开启时以禁用态展示。
-    if (!q || promptOptimizationCommandMatches(q)) {
-      pushCommand(
-        {
-          type: "promptOptimize",
-          name: "提示词优化",
-          description: "使用已配置的模型改写当前输入",
-          enabled: !!optimizeBtn && !optimizeBtn.disabled && !isReadOnly()
-        },
-        ["提示词优化", "优化提示词", "prompt-optimize", "optimize"]
-      );
-    }
+    pushCommand(
+      () => ({
+        type: "promptOptimize",
+        name: "提示词优化",
+        description: "使用已配置的模型改写当前输入",
+        enabled: !!optimizeBtn && !optimizeBtn.disabled && !isReadOnly()
+      }),
+      SLASH_COMMAND_ALIASES.promptOptimize
+    );
     if (qRaw && commandMatches.length > 1) {
       commandMatches.sort((left, right) => right.score - left.score || left.order - right.order);
     }
@@ -663,53 +727,60 @@ export function createSessionMenuController({
   }
 
   function applySessionSlashEntry(entry) {
-    const query = readSlashQuery(prompt, {
-      minStart: typeof promptSlashSegmentStart === "function" ? promptSlashSegmentStart(prompt) : 0
-    });
+    const live = readLiveSlashContext();
+    const query = live.rawQuery;
     if (!entry || !entry.enabled || !query) return;
+    const liveSel = live.selection || promptSelection(prompt);
+    const pmTo = Number.isInteger(liveSel?.pmFrom) ? liveSel.pmFrom : null;
+    const pmFrom = Number.isInteger(pmTo) ? pmTo - (query.end - query.start) : null;
+    const pmRange = Number.isInteger(pmFrom) ? { from: pmFrom, to: pmTo } : null;
     if (entry.type === "compact") {
-      prompt.setRangeText("", query.start, query.end, "end");
+      prompt.setRangeText("", query.start, query.end, "end", { pmRange, separateHistory: true });
       closeSessionSkillMenu();
       rememberDraft();
       updateComposer();
-      prompt.editHistory?.commit();
       void triggerCompaction();
       return;
     }
     if (entry.type === "fork") {
-      prompt.setRangeText("", query.start, query.end, "end");
+      prompt.setRangeText("", query.start, query.end, "end", { pmRange, separateHistory: true });
       closeSessionSkillMenu();
       rememberDraft();
       updateComposer();
-      prompt.editHistory?.commit();
       void forkThread();
       return;
     }
     if (entry.type === "goal") {
       const reason = goalComposerReason();
       if (reason) { notice(reason, true); closeSessionSkillMenu(); return; }
-      prompt.setRangeText("", query.start, query.end, "end");
-      syncSelectedSkillsFromPrompt(prompt);
       state.selectedScheduledAt = null;
       state.selectedGoal = randomId();
-      writePromptContent(prompt, promptPlainText(prompt));
+      const appliedSingleTx = insertPmGoalAtSlash(prompt, {
+        pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
+      });
+      if (!appliedSingleTx) {
+        prompt.setRangeText("", query.start, query.end, "end", { pmRange, separateHistory: true });
+        syncSelectedSkillsFromPrompt(prompt);
+        writePromptContent(prompt, promptPlainText(prompt), state.selectedSkills, true, null);
+        if (canTakeFocus()) {
+          prompt.focus({ preventScroll: true });
+          setPromptSelection(prompt, query.start, query.start, true);
+        }
+        prompt.editHistory?.commit();
+      } else if (canTakeFocus()) {
+        prompt.focus({ preventScroll: true });
+      }
       closeSessionSkillMenu();
       rememberDraft();
       updateComposer();
-      if (canTakeFocus()) {
-        prompt.focus({ preventScroll: true });
-        setPromptSelection(prompt, query.start, query.start, true);
-      }
-      prompt.editHistory?.commit();
       return;
     }
     if (entry.type === "promptOptimize") {
       // 用户要求只移除 / 查询文本，保留其余提示词、Skill 和附件，再复用现有独立优化流程。
-      prompt.setRangeText("", query.start, query.end, "end");
+      prompt.setRangeText("", query.start, query.end, "end", { pmRange, separateHistory: true });
       closeSessionSkillMenu();
       rememberDraft();
       updateComposer();
-      prompt.editHistory?.commit();
       void activateOptimization();
       return;
     }
@@ -719,54 +790,64 @@ export function createSessionMenuController({
         const command = entry.skill?.command;
         // 用户要求 Claude 与 Antigravity 在光标处原位插入原生 /command 文本，不构造 Codex 的 $标记与 skills 字段。
         if (entry.skill?.backend !== backend || typeof command !== "string"
-            || !/^[\p{L}\p{N}_.:-]{1,256}$/u.test(command)) return;
+            || !/^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(command)) return;
         const inserted = `/${command} `;
-        // 必须在 setRangeText 前记录 committed 抑制：放开多词空格后，写入带尾空格的 `/command ` 会触发 selectionchange，
-        // 提前标记可彻底阻止菜单复弹，同时在用户退格删改命令本身时自动恢复联想。
-        if (typeof recordCommittedSlash === "function") recordCommittedSlash(query.start, inserted);
-        prompt.setRangeText(inserted, query.start, query.end, "end");
+        // 必须在 setRangeText 前记录 committed 抑制：放开多词空格后，写入带尾空格的 `/command ` 会触发选区变更，
+        // 提前标记可彻底阻止菜单复弹，同时在用户退格删改命令本身或光标移入命令名内部时自动恢复联想。
+        recordCommittedSlash(query.start, inserted);
+        prompt.setRangeText(inserted, query.start, query.end, "end", { pmRange, separateHistory: true });
         closeSessionSkillMenu();
         rememberDraft();
         updateComposer();
-        if (canTakeFocus()) prompt.focus({ preventScroll: true });
-        prompt.editHistory?.commit();
+        if (canTakeFocus()) {
+          prompt.focus({ preventScroll: true });
+        }
         return;
       }
       if (state.selectedSkills.length >= 16) { notice("最多选择 16 项 Skill", true); return; }
-      prompt.setRangeText("", query.start, query.end, "end");
-      state.selectedSkills.push({ ...entry.skill, _offset: query.start });
-      const offsets = new Map(promptSkillPlacements(prompt).map(item => [item.key, item.offset]));
-      for (const skill of state.selectedSkills) if (offsets.has(skillNodeKey(skill))) skill._offset = offsets.get(skillNodeKey(skill));
-      writePromptContent(prompt, promptPlainText(prompt));
+      // 用户要求参考 Codex App（insertMentionNodeInRange）：单条 ProseMirror 事务完成
+      // 删除 /query + 插入原子 skillMention + 右侧非水平空白自动补 1 个真实空格，Ctrl+Z 一步完整撤回。
+      const inserted = insertPmSkillAtSlash(prompt, {
+        pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
+      }, entry.skill);
       closeSessionSkillMenu();
-      rememberDraft();
-      updateComposer();
-      if (canTakeFocus()) {
+      if (inserted && canTakeFocus()) {
         prompt.focus({ preventScroll: true });
-        setPromptSelection(prompt, query.start, query.start, true);
       }
-      prompt.editHistory?.commit();
+      if (!inserted) {
+        // 无 ProseMirror 视图的极简单测回退。
+        const nextSkill = { ...entry.skill, _offset: query.start };
+        state.selectedSkills.push(nextSkill);
+        rememberDraft();
+        updateComposer();
+      }
     }
   }
 
   // 用户要求 Slash 复用菜单视觉时仍由编辑器持有焦点，不能通过菜单按钮抢走光标。
-  function renderSessionSkillMenu(errorMessage = "") {
-    const rawQuery = readSlashQuery(prompt, {
-      minStart: typeof promptSlashSegmentStart === "function" ? promptSlashSegmentStart(prompt) : 0
-    });
-    const query = typeof resolveUnsuppressedSlashQuery === "function" ? resolveUnsuppressedSlashQuery(rawQuery) : rawQuery;
-    const entries = query ? collectSlashEntries() : [];
-    if (!query || isReadOnly() || (!entries.length && !errorMessage)) { closeSessionSkillMenu(); return; }
+  function renderSessionSkillMenu(errorMessage = "", { query: providedQuery, promptText: providedPromptText, ensureActiveVisible = false } = {}) {
+    if (isSlashContextBlocked()) { closeSessionSkillMenu(); return; }
+    const activeState = providedQuery !== undefined
+      ? { query: providedQuery, promptText: providedPromptText }
+      : readActiveSlashState();
+    const { query, promptText } = activeState;
+    const entries = query ? collectSlashEntriesForQuery(query, promptText) : [];
+    if (!query || (!entries.length && !errorMessage)) { closeSessionSkillMenu(); return; }
     closePopup();
     if (contextUsageTip?.trigger === contextInfoBtn) closeContextUsageTip();
+    if (capabilities.claudeUsage === true && claudeUsageState?.tip) closeClaudeUsageTip();
     closeSessionModelMenu();
-    const queryChanged = skillMenu.dataset?.query !== query.query;
+    const wasHidden = skillMenu.hidden !== false;
+    // 将查询起点纳入 queryKey，避免光标在正文两处相同 `/open` 之间切换时沿用旧高亮与滚动位置。
+    const queryKey = `${query.start}:${String(query.raw ?? query.query ?? "").trim()}`;
+    const queryChanged = wasHidden || skillMenu.dataset?.query !== queryKey;
     const prevList = skillMenu.querySelector?.(".skill-options") || null;
     const prevFooter = skillMenu.querySelector?.(".skill-menu-footer") || null;
     const scrollTop = queryChanged ? 0 : (prevList?.scrollTop || 0);
     // 大字号、软键盘压缩空间时命令分组可独立滚动；后台重绘也须保留该区域的阅读位置。
     const commandScrollTop = queryChanged ? 0 : (prevFooter?.scrollTop || 0);
-    if (skillMenu.dataset) skillMenu.dataset.query = query.query;
+    if (skillMenu.dataset) skillMenu.dataset.query = queryKey;
+    if (queryChanged) skillIndex = 0;
     clampSlashIndex(entries);
     const active = entries[skillIndex]?.enabled ? skillIndex : -1;
     const skills = entries.filter(e => e.type === "skill");
@@ -821,20 +902,17 @@ export function createSessionMenuController({
     if (activeNode) prompt.setAttribute("aria-activedescendant", activeNode.id);
     else prompt.removeAttribute("aria-activedescendant");
     fitSessionSkillMenu();
-    if (queryChanged) activeNode?.scrollIntoView?.({ block: "nearest" });
+    if (queryChanged || ensureActiveVisible) activeNode?.scrollIntoView?.({ block: "nearest" });
   }
 
   function updateSessionSkillMenu() {
-    const rawQuery = readSlashQuery(prompt, {
-      minStart: typeof promptSlashSegmentStart === "function" ? promptSlashSegmentStart(prompt) : 0
-    });
-    const query = typeof resolveUnsuppressedSlashQuery === "function" ? resolveUnsuppressedSlashQuery(rawQuery) : rawQuery;
-    const editingMsg = capabilities.allowEdit === true && !!editingMessage;
-    const editingQueued = capabilities.queuedEdit === true ? editingQueuedMessage : null;
-    // 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开。
-    const queuedSkillBlocked = !!editingQueued
-      && !(editingQueued.completeInput && queueCapability("queuedDraftEditing", currentThreadId(), activeThread()));
-    if (!query || isReadOnly() || editingMsg || queuedSkillBlocked || document.activeElement !== prompt) {
+    // 失焦、组合输入或禁止态须在调用抑制状态机前拦截，避免无效选区误清 suppressedSlash。
+    if (isSlashContextBlocked() || document.activeElement !== prompt) {
+      closeSessionSkillMenu();
+      return;
+    }
+    const active = readActiveSlashState();
+    if (!active.query) {
       closeSessionSkillMenu();
       return;
     }
@@ -842,37 +920,42 @@ export function createSessionMenuController({
     if (skillCtx && !skillCatalogUsable(skillCtx.scope)) {
       const loader = capabilities.allowCreating ? loadSkillChoices : loadPaneSkillChoices;
       const scopeAtLoad = skillCtx.scope;
+      const ownerAtLoad = privateInputScope(session);
+      const epochAtLoad = pane?.bindingEpoch ?? 0;
       void loader(skillCtx.scope, skillCtx.payload).catch(error => {
-        const latestRaw = readSlashQuery(prompt, {
-          minStart: typeof promptSlashSegmentStart === "function" ? promptSlashSegmentStart(prompt) : 0
-        });
-        const latestQuery = typeof resolveUnsuppressedSlashQuery === "function" ? resolveUnsuppressedSlashQuery(latestRaw) : latestRaw;
-        if (!isDisposed() && pane.visible && document.activeElement === prompt
-            && resolveSkillCatalogTarget()?.scope === scopeAtLoad && latestQuery) {
-          renderSessionSkillMenu(error?.message || "读取 Skill 列表失败");
+        if (isSlashContextBlocked() || document.activeElement !== prompt
+            || privateInputScope(session) !== ownerAtLoad
+            || (pane?.bindingEpoch ?? 0) !== epochAtLoad
+            || resolveSkillCatalogTarget()?.scope !== scopeAtLoad
+            || skillCatalogUsable(scopeAtLoad)) return;
+        const latest = readActiveSlashState();
+        if (latest.query) {
+          renderSessionSkillMenu(error?.message || "读取 Skill 列表失败", latest);
         }
       });
     }
-    renderSessionSkillMenu();
+    renderSessionSkillMenu("", active);
   }
 
   function handleSlashKeydown(event) {
-    if (skillMenu.hidden || !["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key) || event.ctrlKey || event.metaKey) {
+    if (skillMenu.hidden || !["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)
+        || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
       return false;
     }
-    const entries = collectSlashEntries();
+    const active = readActiveSlashState();
+    const entries = collectSlashEntriesForQuery(active.query, active.promptText);
     if (!entries.some(entry => entry.enabled)) return false;
     clampSlashIndex(entries);
     if (event.key === "ArrowDown") {
       event.preventDefault();
       moveSlashIndex(entries, 1);
-      renderSessionSkillMenu();
+      renderSessionSkillMenu("", { ...active, ensureActiveVisible: true });
       return true;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
       moveSlashIndex(entries, -1);
-      renderSessionSkillMenu();
+      renderSessionSkillMenu("", { ...active, ensureActiveVisible: true });
       return true;
     }
     if (entries[skillIndex]?.enabled) {
@@ -884,7 +967,9 @@ export function createSessionMenuController({
   }
 
   const handleDocumentSelectionChange = () => {
-    if (!isDisposed() && pane.visible && document.activeElement === prompt) updateSessionSkillMenu();
+    if (!isDisposed() && pane.visible && !isPromptComposing() && document.activeElement === prompt) {
+      updateSessionSkillMenu();
+    }
   };
   document.addEventListener("selectionchange", handleDocumentSelectionChange, { signal: lifecycleAbort.signal });
 
@@ -1000,16 +1085,25 @@ export function createSessionMenuController({
     renderModelMenu: renderSessionModelMenu,
     renderSkillMenu: renderSessionSkillMenu,
     updateSkillMenu: updateSessionSkillMenu,
+    resetSlashSuppression,
     handleSlashKeydown,
     onModelsUpdated: () => {
       if (!modelMenu.hidden) renderSessionModelMenu();
     },
-    onSkillsUpdated: () => {
+    onSkillsUpdated: (scope = "") => {
       if (isDisposed() || !pane.visible) return;
-      const rawQuery = readSlashQuery(prompt, { minStart: promptSlashSegmentStart(prompt) });
-      const activeQuery = resolveUnsuppressedSlashQuery(rawQuery);
-      if (!skillMenu.hidden || (document.activeElement === prompt && activeQuery)) {
-        renderSessionSkillMenu();
+      if (scope) {
+        const targetScope = resolveSkillCatalogTarget()?.scope || "";
+        if (!targetScope || skillScopeKey(targetScope) !== skillScopeKey(scope)) return;
+      }
+      // 后台目录刷新须先校验编辑阻断与焦点归属，失焦时不得触发抑制状态机清除 suppressedSlash。
+      if (isSlashContextBlocked() || document.activeElement !== prompt) {
+        if (!skillMenu.hidden) closeSessionSkillMenu();
+        return;
+      }
+      const active = readActiveSlashState();
+      if (!skillMenu.hidden || active.query) {
+        renderSessionSkillMenu("", active);
       }
     },
     dispose

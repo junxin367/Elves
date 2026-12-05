@@ -26,6 +26,132 @@ export async function copyText(text, { silent = false } = {}) {
   }
 }
 
+export async function copyRichContent({ plain = "", html = "" } = {}, { silent = false } = {}) {
+  const text = String(plain ?? "");
+  const markup = String(html ?? "");
+  if (markup && typeof navigator.clipboard?.write === "function" && typeof globalThis.ClipboardItem === "function") {
+    try {
+      const item = new globalThis.ClipboardItem({
+        "text/plain": new Blob([text], { type: "text/plain" }),
+        "text/html": new Blob([markup], { type: "text/html" })
+      });
+      await navigator.clipboard.write([item]);
+      if (!silent) notice("已复制");
+      return true;
+    } catch {
+      // 浏览器策略或权限限制不支持富文本写入时平滑回退到纯文本复制。
+    }
+  }
+  return await copyText(text, { silent });
+}
+
+function escapeRichClipboardHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+const RICH_CLIPBOARD_BLOCK_TAGS = new Set(["DIV", "P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"]);
+const RICH_CLIPBOARD_CONTAINER_BLOCKS = new Set(["UL", "OL", "TABLE", "TBODY", "THEAD", "TFOOT", "TR", "BLOCKQUOTE", "DIV", "SECTION", "ARTICLE"]);
+
+// 供编辑区与历史用户气泡右键复制共用的 Skill 选区富文本序列化器：
+// 选区包含完整 .inline-skill / .message-skill 时输出可读纯文本与精简 data-skill-* HTML；
+// 不含完整 Skill（含气泡内仅半选部分名称文字或仅擦到图标 0 字符边界）时返回 null，回退普通纯文本复制。
+export function serializeRichSkillSelection(range) {
+  if (!range || range.collapsed || typeof range.cloneContents !== "function") return null;
+  const fragment = range.cloneContents();
+  const buildSkillHtml = (rawName, rawPath, label) =>
+    `<span class="inline-skill" data-elves-skill="1" data-skill-name="${escapeRichClipboardHtml(rawName)}" data-skill-path="${escapeRichClipboardHtml(rawPath)}" data-skill-display-name="${escapeRichClipboardHtml(label)}">${escapeRichClipboardHtml(label)}</span>`;
+  if (!fragment?.querySelector?.(".inline-skill[data-skill-path], .message-skill[data-skill-path]")) {
+    // 单气泡/单标签内部双击或纯文字拖选时，cloneContents() 仅含内层文本而无外层节点，需回查 commonAncestorContainer。
+    const ancestor = range.commonAncestorContainer;
+    const ancestorEl = ancestor?.nodeType === 1 ? ancestor : ancestor?.parentElement;
+    const host = ancestorEl?.closest?.(".inline-skill[data-skill-path], .message-skill[data-skill-path]");
+    if (!host) return null;
+    const rawName = String(host.dataset?.skillName || host.getAttribute?.("data-skill-name") || "").trim();
+    const rawPath = String(host.dataset?.skillPath || host.getAttribute?.("data-skill-path") || "").trim();
+    const attrDisplay = String(host.dataset?.skillDisplayName || host.getAttribute?.("data-skill-display-name") || "").trim();
+    const fullText = String(host.querySelector?.(".inline-skill-name")?.textContent || host.textContent || "").trim();
+    const selectedText = String(fragment?.textContent || range.toString?.() || "").trim();
+    if (!rawName || !rawPath || !selectedText) return null;
+    const expectedDisplay = attrDisplay || fullText;
+    if (selectedText !== rawName && (!expectedDisplay || selectedText !== expectedDisplay)) return null;
+    const label = attrDisplay || selectedText || rawName;
+    return { plain: label, html: buildSkillHtml(rawName, rawPath, label) };
+  }
+  let plain = "";
+  let html = "";
+  let hasContent = false;
+  let hasCompleteSkill = false;
+  let pendingBlockBreak = false;
+  const appendBreak = () => {
+    plain += "\n";
+    html += "<br>";
+    hasContent = true;
+    pendingBlockBreak = false;
+  };
+  const flushBlockBreak = () => {
+    if (hasContent && !plain.endsWith("\n")) appendBreak();
+    else pendingBlockBreak = false;
+  };
+  const visit = (node, parentTag = "", inPre = false) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      const data = String(node.data ?? "").replace(/\r\n?/g, "\n");
+      if (!data) return;
+      if (!inPre && /^[ \t\n]+$/.test(data) && data.includes("\n")
+          && (!hasContent || pendingBlockBreak || RICH_CLIPBOARD_CONTAINER_BLOCKS.has(parentTag))) {
+        return;
+      }
+      if (pendingBlockBreak) flushBlockBreak();
+      plain += data;
+      html += escapeRichClipboardHtml(data).replaceAll("\n", "<br>");
+      hasContent = true;
+      return;
+    }
+    if (node.nodeType !== 1 || node.hasAttribute?.("data-prompt-tail")) return;
+    const cls = node.classList;
+    if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) return;
+    if (cls?.contains?.("inline-skill") || cls?.contains?.("message-skill")) {
+      const rawName = String(node.dataset?.skillName || node.getAttribute?.("data-skill-name") || "").trim();
+      const rawPath = String(node.dataset?.skillPath || node.getAttribute?.("data-skill-path") || "").trim();
+      const attrDisplay = String(node.dataset?.skillDisplayName || node.getAttribute?.("data-skill-display-name") || "").trim();
+      const visibleText = String(node.querySelector?.(".inline-skill-name")?.textContent || node.textContent || "").trim();
+      // 跨节点拖选仅擦到标签前缘图标或偏移 0 时，cloneContents() 会生成空文字外壳，直接跳过以免凭空伪造完整 Skill。
+      if (!visibleText) return;
+      const isPartial = !!attrDisplay && visibleText !== attrDisplay && visibleText !== rawName;
+      if (pendingBlockBreak) flushBlockBreak();
+      const label = isPartial ? visibleText : (attrDisplay || visibleText || rawName);
+      plain += label;
+      if (!isPartial && rawName && rawPath) {
+        hasCompleteSkill = true;
+        html += buildSkillHtml(rawName, rawPath, label);
+      } else {
+        html += escapeRichClipboardHtml(label);
+      }
+      hasContent = true;
+      return;
+    }
+    const tag = String(node.tagName || "").toUpperCase();
+    if (tag === "BR") {
+      appendBreak();
+      return;
+    }
+    if (tag === "STYLE" || tag === "SCRIPT" || tag === "NOSCRIPT" || tag === "TEMPLATE") return;
+    const block = RICH_CLIPBOARD_BLOCK_TAGS.has(tag);
+    if (block && hasContent) flushBlockBreak();
+    const nextInPre = inPre || tag === "PRE";
+    for (const child of node.childNodes || []) visit(child, tag, nextInPre);
+    if (block && hasContent) pendingBlockBreak = true;
+  };
+  for (const child of fragment.childNodes || []) visit(child, "", false);
+  if (!hasCompleteSkill) return null;
+  return { plain, html };
+}
+
 export async function readClipboardText() {
   if (typeof navigator.clipboard?.readText !== "function") {
     return { ok: false, text: "", error: new Error("当前环境不支持读取剪贴板") };
@@ -43,6 +169,7 @@ export async function readClipboardContent() {
     try {
       const items = await navigator.clipboard.read();
       const texts = [];
+      const htmls = [];
       const images = [];
       let index = 0;
       for (const item of items || []) {
@@ -50,6 +177,10 @@ export async function readClipboardContent() {
         if (types.includes("text/plain")) {
           const blob = await item.getType("text/plain");
           texts.push(await blob.text());
+        }
+        if (types.includes("text/html")) {
+          const blob = await item.getType("text/html");
+          htmls.push(await blob.text());
         }
         const imageType = types.find(type => /^image\/(png|jpeg|webp|gif|bmp)$/i.test(type));
         if (imageType) {
@@ -61,16 +192,16 @@ export async function readClipboardContent() {
           images.push(file);
         }
       }
-      if (texts.length || images.length) {
-        return { ok: true, text: texts.join("\n"), images };
+      if (texts.length || htmls.length || images.length) {
+        return { ok: true, text: texts.join("\n"), html: htmls.join(""), images };
       }
-      return { ok: true, text: "", images: [] };
+      return { ok: true, text: "", html: "", images: [] };
     } catch {
       // 部分浏览器或权限策略不支持 clipboard.read() 时回退到纯文本 readText()。
     }
   }
   const fallback = await readClipboardText();
-  return { ok: fallback.ok, text: fallback.text, images: [], error: fallback.error };
+  return { ok: fallback.ok, text: fallback.text, html: "", images: [], error: fallback.error };
 }
 
 function decodeDataUrlBlob(dataUrl) {

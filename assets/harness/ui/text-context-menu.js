@@ -3,7 +3,7 @@
 // 手机/触屏环境保留系统原生选字与复制粘贴气泡，不干扰移动端交互。
 
 import { isAndroidContainer } from "../platform.js";
-import { copyText, readClipboardText } from "./clipboard.js";
+import { copyRichContent, copyText, readClipboardText, serializeRichSkillSelection } from "./clipboard.js";
 import { COMPACT_CONTEXT_MENU_MIN_WIDTH } from "./menu-parts.js";
 import { notice } from "./notice.js";
 import { activePopup, closePopup, openPopup } from "./popup.js";
@@ -98,6 +98,16 @@ function isReadOnlyEditable(element) {
   return element?.readOnly === true || element?.getAttribute?.("aria-readonly") === "true";
 }
 
+function isDisabledEditable(element) {
+  if (!element) return true;
+  if (element.disabled === true || element.getAttribute?.("aria-disabled") === "true") return true;
+  return !isTextFormControl(element) && element.getAttribute?.("contenteditable") === "false";
+}
+
+function isBlockedEditable(element) {
+  return !element?.isConnected || isReadOnlyEditable(element) || isDisabledEditable(element);
+}
+
 function editableHasContent(element) {
   if (isTextFormControl(element)) return String(element.value ?? "").length > 0;
   if (typeof element?.value === "string" && element.value.length > 0) return true;
@@ -132,6 +142,7 @@ function captureEditableSelection(element) {
       hasSelection = !current.collapsed;
     }
   }
+  const pmRange = typeof element.captureSelectionRange === "function" ? element.captureSelectionRange() : null;
   const customRange = typeof element.setRangeText === "function"
     && typeof element.selectionStart === "number" && typeof element.selectionEnd === "number";
   const start = customRange ? element.selectionStart : 0;
@@ -139,8 +150,8 @@ function captureEditableSelection(element) {
   if (!text && customRange && end > start) {
     text = String(element.value ?? "").slice(start, end);
   }
-  hasSelection = hasSelection || (customRange && end > start);
-  return { supportsRange: customRange, start, end, text, hasSelection, range };
+  hasSelection = hasSelection || Boolean(pmRange && !pmRange.collapsed) || (customRange && end > start);
+  return { supportsRange: customRange, start, end, text, hasSelection, range, pmRange };
 }
 
 function restoreEditableSelection(element, snapshot) {
@@ -204,8 +215,16 @@ function applyEditableReplacement(element, snapshot, replacement, selectionMode,
     return;
   }
   if (typeof element.setRangeText === "function" && snapshot?.supportsRange) {
-    element.setRangeText(replacement, snapshot.start, snapshot.end, selectionMode);
-    dispatchInputEvent(element, inputType, { canonicalUpdated: true });
+    const pmRange = snapshot.pmRange && Number.isInteger(snapshot.pmRange.pmFrom)
+      ? { from: snapshot.pmRange.pmFrom, to: snapshot.pmRange.pmTo }
+      : null;
+    element.setRangeText(replacement, snapshot.start, snapshot.end, selectionMode, {
+      pmRange,
+      separateHistory: true,
+      syncSource: "user",
+      inputType
+    });
+    if (!pmRange) dispatchInputEvent(element, inputType, { canonicalUpdated: true });
     return;
   }
   const selection = globalThis.window?.getSelection?.();
@@ -232,6 +251,12 @@ function selectAllEditable(element) {
     if (typeof element.select === "function") element.select();
     else if (typeof element.setSelectionRange === "function") {
       try { element.setSelectionRange(0, String(element.value ?? "").length); } catch {}
+    }
+    return;
+  }
+  if (typeof element.selectAllContent === "function" && element.selectAllContent()) {
+    if (typeof globalThis.Event === "function") {
+      element.dispatchEvent?.(new globalThis.Event("select", { bubbles: true }));
     }
     return;
   }
@@ -331,7 +356,7 @@ export function installTextContextMenu({
     if (editable) {
       event.preventDefault();
       const snapshot = captureEditableSelection(editable);
-      const readOnly = isReadOnlyEditable(editable);
+      const readOnly = isReadOnlyEditable(editable) || isDisabledEditable(editable);
       const password = isPasswordInput(editable);
       const hasContent = editableHasContent(editable);
       const anchor = createContextAnchor(editable, {
@@ -345,11 +370,17 @@ export function installTextContextMenu({
             ariaKeyShortcuts: shortcuts.cutAria,
             disabled: readOnly || password || !snapshot.hasSelection,
             action: async () => {
-              if (!editable.isConnected || isReadOnlyEditable(editable) || isPasswordInput(editable)) return;
+              if (isBlockedEditable(editable) || isPasswordInput(editable)) return;
+              if (typeof editable.handleContextMenuCut === "function") {
+                restoreEditableSelection(editable, snapshot);
+                const result = await editable.handleContextMenuCut({ element: editable, snapshot });
+                if (result?.handled) return;
+              }
               if (snapshot.text) {
                 const copied = await copyText(snapshot.text, { silent: true });
                 if (!copied) return;
               }
+              if (isBlockedEditable(editable) || isPasswordInput(editable)) return;
               applyEditableReplacement(editable, snapshot, "", "start", "deleteByCut");
             }
           },
@@ -361,6 +392,11 @@ export function installTextContextMenu({
             ariaKeyShortcuts: shortcuts.copyAria,
             disabled: password || !snapshot.hasSelection,
             action: async () => {
+              if (typeof editable.handleContextMenuCopy === "function") {
+                restoreEditableSelection(editable, snapshot);
+                const result = await editable.handleContextMenuCopy({ element: editable, snapshot });
+                if (result?.handled) return;
+              }
               if (!snapshot.text) return;
               restoreEditableSelection(editable, snapshot);
               await copyText(snapshot.text);
@@ -374,14 +410,14 @@ export function installTextContextMenu({
             ariaKeyShortcuts: shortcuts.pasteAria,
             disabled: readOnly,
             action: async () => {
-              if (!editable.isConnected || isReadOnlyEditable(editable)) return;
+              if (isBlockedEditable(editable)) return;
               restoreEditableSelection(editable, snapshot);
               const customPaste = typeof editable.handleContextMenuPaste === "function"
                 ? editable.handleContextMenuPaste : onPaste;
               if (typeof customPaste === "function") {
                 const result = await customPaste({ element: editable, snapshot, shortcuts });
                 if (result?.handled) {
-                  if (typeof result.text === "string" && result.text !== "" && editable.isConnected && !isReadOnlyEditable(editable)) {
+                  if (typeof result.text === "string" && result.text !== "" && !isBlockedEditable(editable)) {
                     const normalized = editable.tagName === "INPUT"
                       ? result.text.replace(/[\r\n]+/g, "")
                       : result.text.replace(/\r\n?/g, "\n");
@@ -401,7 +437,7 @@ export function installTextContextMenu({
                 notice(`无法读取剪贴板，请按 ${shortcuts.paste} 粘贴`, true);
                 return;
               }
-              if (clip.text === "" || !editable.isConnected || isReadOnlyEditable(editable)) return;
+              if (clip.text === "" || isBlockedEditable(editable)) return;
               const normalized = editable.tagName === "INPUT"
                 ? clip.text.replace(/[\r\n]+/g, "")
                 : clip.text.replace(/\r\n?/g, "\n");
@@ -442,6 +478,10 @@ export function installTextContextMenu({
     const hasMeaningfulText = rawText.replace(/\u200b/g, "").length > 0;
     if (hasMeaningfulText && selectionContainsPoint(selection, event.clientX, event.clientY, event.target)) {
       event.preventDefault();
+      // 历史用户气泡中的 .message-skill 选区经右键“复制”时同步写入 data-skill-* HTML，保证桌面端粘贴回 Codex 编辑区无损还原。
+      const richSkillCopy = selection?.rangeCount && typeof serializeRichSkillSelection === "function"
+        ? serializeRichSkillSelection(selection.getRangeAt(0))
+        : null;
       const anchor = createContextAnchor(target || document.body, {
         label: "文本操作",
         skipAnchorBounds: true,
@@ -451,7 +491,7 @@ export function installTextContextMenu({
           icon: "copy",
           shortcut: shortcuts.copy,
           ariaKeyShortcuts: shortcuts.copyAria,
-          action: () => void copyText(rawText)
+          action: () => void (richSkillCopy ? copyRichContent(richSkillCopy) : copyText(rawText))
         }]
       });
       const position = keyboardTrigger

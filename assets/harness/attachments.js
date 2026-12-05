@@ -1925,6 +1925,7 @@ export function createComposerAttachmentsController({
       ++pasteShortcutCounter;
       const files = [...event.clipboardData?.files || []];
       const text = event.clipboardData?.getData("text/plain") || "";
+      const html = event.clipboardData?.getData("text/html") || "";
       const fileTransfer = hasTransferFiles(event.clipboardData);
       let captured = [];
       if (fileTransfer) {
@@ -1935,7 +1936,7 @@ export function createComposerAttachmentsController({
       }
       const onlyImages = files.length && files.every(imageInputFile) && captured.every(candidate =>
         !candidate.entry?.isDirectory && !candidate.handle && candidate.file && imageInputFile(candidate.file));
-      if (text && !fileTransfer || onlyImages) return false;
+      if ((text || html) && !fileTransfer || onlyImages) return false;
       if (!composerLocalInputsSupported()) {
         if (!hasTransferFiles(event.clipboardData)) return false;
         event.preventDefault();
@@ -1990,7 +1991,7 @@ export function createComposerAttachmentsController({
         if (shouldFoldText(normalized) && await foldText(normalized)) return { handled: true };
       }
       if (disposed || version !== versionCounter || isDisabled) return { handled: true };
-      return { handled: true, text: clip.text };
+      return { handled: true, text: clip.text, html: clip.html || "" };
     },
     shouldFoldPastedText: shouldFoldText,
     foldPastedTextToAttachment: foldText,

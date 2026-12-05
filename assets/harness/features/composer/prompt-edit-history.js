@@ -1,132 +1,88 @@
-// 输入框装配：Ctrl+Z 编辑历史，以及把输入框 value 的读写接到富文本编辑内容；只由页面骨架创建输入框时调用。
+// 输入框装配：挂载纯 ProseMirror 编辑内核与 prosemirror-history，并将 value / selection / setRangeText / editHistory 桥接到统一接口。
 
-import { readMainComposerState } from "../../core/pane-registry.js";
+import { TextSelection } from "../../vendor/prosemirror.esm.js";
 import { session } from "../../core/state.js";
-import { randomId } from "../../core/util.js";
 import { draftKey } from "./drafts.js";
 import {
-  promptPlainText, promptSelection, replacePromptRange, setPromptSelection, skillIdentity,
+  clampInlinePos, destroyProseMirrorPrompt, getPromptPmView, mountProseMirrorPrompt,
+  promptPlainText, promptSelection, replacePromptRange, resolvePromptSelectionRange,
   writePromptContent
 } from "./prompt-editor.js";
-import { setSelectedSkills } from "./skill-catalog.js";
 import { setSelectedGoal } from "../goal/state.js";
+import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { privateInputScope } from "../session/capabilities.js";
 
-function createPromptEditHistory(prompt, getScope, now = () => Date.now(), editorState = null) {
-  const getSkills = () => editorState ? editorState.getSelectedSkills() : readMainComposerState().selectedSkills;
-  const setSkills = value => editorState ? editorState.setSelectedSkills(value) : setSelectedSkills(value);
-  const getGoal = () => editorState ? editorState.getSelectedGoal() : readMainComposerState().selectedGoal;
-  const setGoal = value => editorState ? editorState.setSelectedGoal(value) : setSelectedGoal(value);
-  const onInput = (event, options) => editorState?.onInput?.(event, options);
-  // 用户要求 Ctrl+Z 撤销编辑内容：DOM 重绘不能依赖浏览器原生历史；只记录文字、Skill、目标与光标，不回滚附件或已发送消息。
-  // 每个草稿独立保留最多 100 次编辑、约 4MiB 快照；连续输入在 1 秒内合并，粘贴、换行、选区替换与输入法提交各自独立。
-  const entries = [], limit = 100, memoryLimit = 4 * 1024 * 1024;
-  let owner = getScope(), index = 0, current = null, pending = null, scheduled = false;
-  let composing = false, applying = false, generation = 0, bytes = 0, canGroup = false;
-  const capture = () => {
-    const selection = promptSelection(prompt);
-    const skills = getSkills().map(skill => ({ ...skill }));
-    const goalMode = !!getGoal();
-    return {
-      text: promptPlainText(prompt), skills, goalMode,
-      signature: JSON.stringify([skills.map(skill => [skillIdentity(skill), skill._offset ?? 0]), goalMode]),
-      selection: { ...selection, startTokens: new Set(selection.startTokens || []), endTokens: new Set(selection.endTokens || []) },
-      scrollTop: prompt.scrollTop || 0, scrollLeft: prompt.scrollLeft || 0
-    };
+function createProseMirrorHistoryBridge(prompt, getScope) {
+  let owner = getScope();
+  const ensureScope = () => {
+    const next = getScope();
+    if (owner === next) return;
+    owner = next;
+    const ctrl = getPromptPmView(prompt);
+    if (ctrl && !ctrl.view.isDestroyed) {
+      ctrl.resetState(ctrl.view.state.doc, { silent: true });
+    }
   };
-  const same = (left, right) => left.text === right.text && left.signature === right.signature;
-  const caret = selection => JSON.stringify([selection.start, selection.end,
-    [...selection.startTokens].sort(), [...selection.endTokens].sort()]);
-  const size = snapshot => snapshot.text.length * 2 + JSON.stringify(snapshot.skills).length * 2 + 128;
-  function reset() {
-    entries.length = 0; index = 0; current = pending = null; bytes = 0;
-    composing = applying = scheduled = canGroup = false; ++generation; owner = getScope();
-  }
-  function ensureScope() {
-    if (owner !== getScope()) reset();
-  }
-  function commit() {
-    ensureScope(); scheduled = false;
-    if (applying || composing) return;
-    const after = capture(), before = pending?.before || current, type = pending?.type || "replace";
-    pending = null;
-    if (!before || same(before, after)) { current = after; return; }
-    const previous = entries[index - 1], time = now(), hasRedo = index < entries.length;
-    const grouped = canGroup && !hasRedo && previous && previous.type === type
-      && ["insertText", "deleteContentBackward", "deleteContentForward"].includes(type)
-      && time - previous.time <= 1000 && before.selection.start === before.selection.end
-      && same(previous.after, before) && caret(previous.after.selection) === caret(before.selection);
-    if (hasRedo) {
-      for (const entry of entries.splice(index)) bytes -= entry.bytes;
-    }
-    if (grouped) {
-      bytes -= previous.bytes; previous.after = after; previous.time = time;
-      previous.bytes = size(previous.before) + size(after); bytes += previous.bytes;
-    } else {
-      const entry = { before, after, type, time, bytes: size(before) + size(after) };
-      entries.push(entry); bytes += entry.bytes; ++index;
-    }
-    while (entries.length > 1 && (entries.length > limit || bytes > memoryLimit)) {
-      bytes -= entries.shift().bytes; --index;
-    }
-    current = after; canGroup = true;
-  }
-  function begin(type = "replace", scheduleCommit = true) {
-    ensureScope();
-    if (applying) return;
-    if (!pending) {
-      const actual = capture();
-      pending = { before: current && !same(current, actual) ? current : actual, type: composing ? "composition" : type };
-    }
-    if (type === "token") pending.type = type;
-    // beforeinput 与浏览器实际改写 DOM 之间可能执行微任务，原生输入必须等 input 后再提交。
-    if (!scheduleCommit || scheduled) return;
-    scheduled = true;
-    const version = generation;
-    queueMicrotask(() => { if (version === generation) commit(); });
-  }
-  function step(direction) {
-    ensureScope();
-    if (applying || composing || prompt.disabled) return false;
-    commit();
-    const entry = direction < 0 ? entries[index - 1] : entries[index];
-    if (!entry) return false;
-    const snapshot = direction < 0 ? entry.before : entry.after;
-    index += direction;
-    applying = true; pending = null; scheduled = false; canGroup = false; ++generation;
-    try {
-      setSkills(snapshot.skills.map(skill => ({ ...skill })));
-      // 恢复目标标签时使用当前/新草稿标识，不复活旧请求的目标标识而让迟到回执清空新输入。
-      setGoal(snapshot.goalMode ? getGoal() || randomId() : null);
-      writePromptContent(prompt, snapshot.text);
-      prompt.focus({ preventScroll: true });
-      setPromptSelection(prompt, snapshot.selection.start, snapshot.selection.end, snapshot.selection);
-      prompt.scrollTop = snapshot.scrollTop; prompt.scrollLeft = snapshot.scrollLeft;
-      onInput({ inputType: direction < 0 ? "historyUndo" : "historyRedo" }, { preserveCanonical: true });
-      current = capture();
-    } finally { applying = false; }
-    return true;
-  }
   return {
-    begin, commit, reset, undo: () => step(-1), redo: () => step(1),
-    startComposition() { commit(); begin("composition", false); composing = true; },
-    endComposition() { composing = false; },
-    get composing() { return composing; }
+    begin(_type = "replace", _scheduleCommit = true) {
+      ensureScope();
+    },
+    commit() {
+      ensureScope();
+      const ctrl = getPromptPmView(prompt);
+      if (ctrl && !ctrl.view.isDestroyed) ctrl.closeHistoryGroup();
+    },
+    reset() {
+      owner = getScope();
+      const ctrl = getPromptPmView(prompt);
+      if (ctrl && !ctrl.view.isDestroyed) ctrl.resetState(ctrl.view.state.doc, { silent: true });
+    },
+    undo() {
+      ensureScope();
+      const ctrl = getPromptPmView(prompt);
+      return ctrl ? ctrl.undo() : false;
+    },
+    redo() {
+      ensureScope();
+      const ctrl = getPromptPmView(prompt);
+      return ctrl ? ctrl.redo() : false;
+    },
+    startComposition() {
+      ensureScope();
+      const ctrl = getPromptPmView(prompt);
+      if (ctrl) ctrl.setComposing(true);
+    },
+    endComposition() {
+      const ctrl = getPromptPmView(prompt);
+      if (ctrl) ctrl.setComposing(false);
+    },
+    get composing() {
+      const ctrl = getPromptPmView(prompt);
+      return ctrl ? ctrl.isComposing() : false;
+    }
   };
 }
+
 export function configurePromptEditor(prompt, editorState = null) {
   if (editorState) prompt._editorState = editorState;
   const setGoal = value => editorState ? editorState.setSelectedGoal(value) : setSelectedGoal(value);
+  const setScheduled = value => editorState ? editorState.setSelectedScheduledAt(value) : setSelectedScheduledAt(value);
+
+  // 仅在具备完整浏览器 DOM 能力的节点上挂载真实 ProseMirror EditorView；纯逻辑单测中的无 DOM 对象安全跳过。
+  if (typeof document !== "undefined" && typeof prompt?.appendChild === "function" && prompt.nodeType === 1) {
+    mountProseMirrorPrompt(prompt, editorState?.pmHooks || {});
+  }
+
   Object.defineProperties(prompt, {
     value: {
       configurable: true,
       get: () => promptPlainText(prompt),
       set: value => {
         setGoal(null);
-        writePromptContent(prompt, String(value ?? ""), [], false);
-        // 载入其他草稿或发送后清空均建立新基线，不能用撤销找回上一会话或已发送的内容。
-        prompt.editHistory?.reset();
+        setScheduled(null);
+        // 载入其他草稿或发送后清空均建立全新 EditorState 基线，不能用撤销找回上一会话或已发送的内容。
+        writePromptContent(prompt, String(value ?? ""), [], false, null, { resetHistory: true });
       }
     },
     selectionStart: { configurable: true, get: () => promptSelection(prompt).start },
@@ -135,32 +91,55 @@ export function configurePromptEditor(prompt, editorState = null) {
       configurable: true,
       get: () => prompt.dataset.placeholder || "",
       set: value => {
-        prompt.dataset.placeholder = String(value ?? "");
-        prompt.setAttribute("aria-placeholder", prompt.dataset.placeholder);
+        const next = String(value ?? "");
+        if (next === (prompt.dataset.placeholder || "") && prompt.getAttribute("aria-placeholder") === next) return;
+        prompt.dataset.placeholder = next;
+        prompt.setAttribute("aria-placeholder", next);
+        getPromptPmView(prompt)?.refreshDecorations();
       }
     },
     disabled: {
       configurable: true,
-      get: () => prompt.getAttribute("contenteditable") !== "true",
+      get: () => {
+        const ctrl = getPromptPmView(prompt);
+        return ctrl ? ctrl.getDisabled() : prompt.getAttribute("contenteditable") !== "true";
+      },
       set: value => {
         const disabled = !!value;
-        prompt.setAttribute("contenteditable", String(!disabled));
-        prompt.setAttribute("aria-disabled", String(disabled));
-        prompt.tabIndex = disabled ? -1 : 0;
-        if (disabled && document.activeElement === prompt) prompt.blur();
+        const ctrl = getPromptPmView(prompt);
+        if (ctrl) {
+          ctrl.setDisabled(disabled);
+        } else {
+          prompt.setAttribute("contenteditable", String(!disabled));
+          prompt.setAttribute("aria-disabled", String(disabled));
+          prompt.tabIndex = disabled ? -1 : 0;
+          if (disabled && document.activeElement === prompt) prompt.blur();
+        }
       }
     }
   });
-  prompt.setRangeText = (replacement, start = prompt.selectionStart, end = prompt.selectionEnd, mode = "preserve") =>
-    replacePromptRange(prompt, replacement, start, end, mode);
-  prompt.editHistory = createPromptEditHistory(
+
+  prompt.setRangeText = (replacement, start = prompt.selectionStart, end = prompt.selectionEnd, mode = "preserve", options = {}) =>
+    replacePromptRange(prompt, replacement, start, end, mode, options);
+
+  prompt.editHistory = createProseMirrorHistoryBridge(
     prompt,
     editorState?.getScope || (() => JSON.stringify([
       privateInputScope(session), draftKey(), editingQueuedMessage?.editId || null
-    ])),
-    undefined,
-    editorState
+    ]))
   );
+  prompt.captureSelectionRange = () => resolvePromptSelectionRange(prompt);
+  prompt.selectAllContent = () => {
+    const ctrl = getPromptPmView(prompt);
+    if (!ctrl || ctrl.view.isDestroyed) return false;
+    const { doc } = ctrl.view.state;
+    const from = clampInlinePos(doc, 1, 1);
+    const to = Math.max(from, clampInlinePos(doc, Math.max(1, doc.content.size - 1), -1));
+    const sel = TextSelection.create(doc, from, to);
+    ctrl.view.dispatch(ctrl.view.state.tr.setSelection(sel).setMeta("addToHistory", false).setMeta("elvesSyncSource", "silent"));
+    return true;
+  };
+  prompt.destroyEditor = () => destroyProseMirrorPrompt(prompt);
   prompt.placeholder = prompt.dataset.placeholder;
   prompt.disabled = false;
 }

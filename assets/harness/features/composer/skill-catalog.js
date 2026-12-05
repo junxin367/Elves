@@ -4,7 +4,7 @@ import { element } from "../../ui/dom.js";
 import { icon, promptOptimizationIcon } from "../../ui/icons.js";
 import { getMainPaneComposer, readMainSessionState } from "../../core/pane-registry.js";
 import { sidebar } from "../../core/state.js";
-import { scoreSlashCandidate } from "./composer-rules.js";
+import { SLASH_COMMAND_ALIASES, scoreSlashCandidate } from "./composer-rules.js";
 
 export const catalogCacheMs = 60 * 60 * 1000;
 export const catalogRefreshAheadMs = 5 * 60 * 1000, catalogRetryMs = 60 * 1000;
@@ -44,10 +44,10 @@ export let skillRenderVersion = 0, messageSkillLoadScope = "";
 export function setSkillRenderVersion(value) { return skillRenderVersion = value; }
 export function setMessageSkillLoadScope(value) { return messageSkillLoadScope = value; }
 export function compactCommandMatches(query) {
-  return scoreSlashCandidate(query, { names: ["压缩", "compact", "context", "上下文"] }) > 0;
+  return scoreSlashCandidate(query, { names: SLASH_COMMAND_ALIASES.compact }) > 0;
 }
 export function promptOptimizationCommandMatches(query) {
-  return scoreSlashCandidate(query, { names: ["提示词优化", "优化提示词", "prompt-optimize", "optimize"] }) > 0;
+  return scoreSlashCandidate(query, { names: SLASH_COMMAND_ALIASES.promptOptimize }) > 0;
 }
 export function compactCommandIcon() {
   const node = icon("compactContext");
@@ -89,7 +89,7 @@ export function validCachedSkill(skill) {
   if (typeof skill?.name !== "string" || typeof skill?.path !== "string") return false;
   if (skill.backend === "claude" || skill.backend === "antigravity") {
     return skill.command === skill.name
-      && /^[\p{L}\p{N}_.:-]{1,256}$/u.test(skill.command)
+      && /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(skill.command)
       && skill.path === `${skill.backend}-skill:${skill.command}`;
   }
   return true;

@@ -18,6 +18,7 @@ import {
   conversationPaneFromNode, getMainConversationPane, notifySidePanesMarkdownRefresh, readMainSessionState
 } from "../../core/pane-registry.js";
 import { api } from "../api.js";
+import { normalizeSkillFilePath } from "../composer/composer-rules.js";
 import { skillToken } from "../composer/prompt-editor.js";
 import { updateScrollControl } from "../conversation/history-state.js";
 import { scheduleHistoryLoad } from "../conversation/history.js";
@@ -349,21 +350,50 @@ function reconcileMediaPreserving(target, source, mediaVersion) {
 }
 
 function bindMarkdownSubtree(container, mediaVersion, options = null) {
-  for (const reference of container.querySelectorAll(".message-skill-reference")) {
-    const skill = skillToken({ name: reference.textContent, path: reference.title, displayName: reference.textContent });
-    skill.classList.add("message-skill");
-    // 正文 Skill 胶囊已直接展示名称，移除原生 title 避免冗余悬停提示，保留 aria-label。
-    skill.removeAttribute("title");
-    reference.replaceWith(skill);
-  }
-  for (const copy of container.querySelectorAll(".copy-code")) {
-    copy.onclick = () => copyText(copy.closest(".code-block").querySelector("code").textContent);
-  }
   const fileActions = typeof options?.fileActions === "function"
     ? options.fileActions()
     : options?.fileActions || localFileReferenceActions({
       openFile: (path, line) => sessionTools?.openFile(path, line)
     });
+  for (const reference of container.querySelectorAll(".message-skill-reference")) {
+    const rawPath = reference.title || "";
+    const displayName = reference.textContent;
+    const rawName = reference.dataset?.skillName || displayName;
+    const skill = skillToken({ name: rawName, path: rawPath, displayName });
+    skill.classList.add("message-skill");
+    // 正文 Skill 胶囊已直接展示名称，移除原生 title 避免冗余悬停提示，保留 aria-label。
+    skill.removeAttribute("title");
+    // 用户要求参考 Codex App：用户气泡中的有效 Codex Skill 标签支持点击打开对应 SKILL.md（PC 打开右侧文件标签，手机打开预览页），
+    // 并通过位移与选区折叠守卫避免划词复制气泡文本时误触打开文件；优先走专用 openSkillFile 通道以兼容 UNC/扩展路径与字面 %/#。
+    const skillOpener = typeof fileActions?.openSkillFile === "function"
+      ? fileActions.openSkillFile
+      : (typeof fileActions?.openFile === "function" ? fileActions.openFile : null);
+    if (skill.dataset?.skillOpenable === "true" && skillOpener
+        && typeof skill.addEventListener === "function") {
+      const targetPath = typeof normalizeSkillFilePath === "function" ? normalizeSkillFilePath(rawPath) : rawPath;
+      skill.dataset.skillInteractive = "true";
+      let pointerDown = null;
+      skill.addEventListener("pointerdown", event => {
+        if (event.isPrimary === false || event.button !== 0) return;
+        pointerDown = { x: event.clientX, y: event.clientY };
+      });
+      skill.addEventListener("click", event => {
+        if (event.button > 0) return;
+        const down = pointerDown;
+        pointerDown = null;
+        if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) return;
+        const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+        if (sel && !sel.isCollapsed) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void skillOpener(targetPath);
+      });
+    }
+    reference.replaceWith(skill);
+  }
+  for (const copy of container.querySelectorAll(".copy-code")) {
+    copy.onclick = () => copyText(copy.closest(".code-block").querySelector("code").textContent);
+  }
   bindLocalFileReferences(container, fileActions);
   bindMessageImages(container, mediaVersion);
   bindMessageVideos(container, prepareRemoteTunnelAccess);

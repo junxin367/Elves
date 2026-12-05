@@ -243,6 +243,9 @@ export async function loadSkillChoices(scope, payload, { force = false } = {}) {
       if (record && version === skillLoadVersion && selection === readMainSessionState().selectionVersion
           && privateInputScope(session) === owner) {
         applySkillCatalog(skillCatalogs.get(skillScopeKey(scope)) || record, scope);
+        // 冷启动命中新鲜 IndexedDB 缓存时不会再触发远端响应广播，此处统一通知已挂载面板及时展开斜杠菜单。
+        if (typeof notifyAllPanesSkillsUpdated === "function") notifyAllPanesSkillsUpdated(scope);
+        else if (typeof notifySidePanesSkillsUpdated === "function") notifySidePanesSkillsUpdated(scope);
       }
     } finally {
       if (skillLoading === loading) { setSkillLoading(null); scheduleCatalogRefresh(); }

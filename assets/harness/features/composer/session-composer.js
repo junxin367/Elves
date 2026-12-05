@@ -16,6 +16,7 @@ import { canPaneTakeFocus } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { createButton } from "../../ui/button.js";
+import { copyRichContent, copyText } from "../../ui/clipboard.js";
 import { button, element } from "../../ui/dom.js";
 import { icon, promptOptimizationIcon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
@@ -41,12 +42,13 @@ import { activeInstanceId, conversationInstanceId, newChatBackendOptions, sessio
 import { relatedSessionView } from "../session/related-state.js";
 import { sideThreadExpired } from "../session/related.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
-import { sessionMenu } from "../shell-state.js";
+import { sessionMenu, sessionTools } from "../shell-state.js";
 import { threadDeletionLocked } from "../sidebar/deletion-state.js";
 import { mountClaudeUsage } from "./claude-usage.js";
 import { mountComposerScroll, syncComposerMetrics } from "./composer.js";
 import {
-  isSideThreadExpired, isThreadOwnedElsewhere, resolveTypedGoalPrefix, supportsSessionGoalComposer
+  isOpenableSkillPath, isSideThreadExpired, isThreadOwnedElsewhere, normalizeSkillFilePath,
+  parsePastedCodexSkills, resolveTypedGoalPrefix, supportsSessionGoalComposer
 } from "./composer-rules.js";
 import { creationInstanceId, creationProject } from "./creation-state.js";
 import { newDraftKey } from "./drafts.js";
@@ -60,13 +62,14 @@ import {
 import { changeComposerPermissions, loadInstancePermissionCatalog } from "./permissions.js";
 import { configurePromptEditor } from "./prompt-edit-history.js";
 import {
-  composerPrompt, focusPromptEnd, forgetPromptCanonicalText, promptDomText, promptPlainText,
-  promptSelection, resizeEditorInput, restorePromptCanonicalContent, setPromptSelection,
-  syncPromptTrailingBreak, syncSelectedSkillsFromPrompt, writePromptContent
+  composerPrompt, focusPromptEnd, getPromptPmView, pastePmCodexSkills, promptPlainText,
+  promptSelection, resizeEditorInput, resolvePromptSelectionRange,
+  serializePromptSelectionForClipboard, setPromptSelection, skillIdentity,
+  syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
-import { removeAdjacentPromptToken } from "./selected-skills.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import { composerDiagnosticState, queuedEditHasOriginalImages, sendSyncSatisfied, setComposerDiagnosticState } from "./send-state.js";
+import { globalSkillChoices, skillCatalogs, skillChoices } from "./skill-catalog.js";
 import { warmSessionOnInput } from "./warm.js";
 import { createSessionAuxController } from "./session-aux-controller.js";
 import { createSessionMenuController } from "./session-menu-controller.js";
@@ -94,7 +97,6 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   let disposed = false;
   const lifecycleAbort = new AbortController();
   let focusPending = false;
-  let suppressHistoryBeforeInputUntil = 0;
   let updatingComposer = false;
   let pendingComposerUpdate = null;
 
@@ -587,7 +589,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     canTakeFocus,
     updateComposer: options => updateSessionComposer(options),
     renderPendingArea: () => auxController.renderPendingArea(),
-    loadScheduledMessages: () => auxController.loadScheduledMessages()
+    loadScheduledMessages: () => auxController.loadScheduledMessages(),
+    onInputReset: () => menuController?.resetSlashSuppression?.()
   });
 
   const menuController = createSessionMenuController({
@@ -626,12 +629,53 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     setSelectedGoal: value => { state.selectedGoal = value || null; },
     getSelectedScheduledAt: () => state.selectedScheduledAt,
     setSelectedScheduledAt: value => { state.selectedScheduledAt = Number.isSafeInteger(value) && value > 0 ? value : null; },
-    getScope: () => JSON.stringify([getOwnerScope(), getDraftKey()]),
+    getScope: () => JSON.stringify([
+      getOwnerScope(), getDraftKey(),
+      capabilities?.queuedEdit === true ? (editingQueuedMessage?.editId || null) : null
+    ]),
     onInput: (event, options) => handleSessionPromptInput(event, options),
     onTokenRemoved: () => {
       sendController.rememberDraft();
       updateSessionComposer();
       menuController.closeSkillMenu();
+    },
+    pmHooks: {
+      isReadOnly: () => isReadOnly(),
+      allowSkills: () => activePaneBackend() === "codex",
+      onDocChanged: ({ extracted, isHistoryStep, inputType, composing, syncSource }) => {
+        state.selectedSkills = extracted.skills;
+        if (!extracted.hasGoal && state.selectedGoal) state.selectedGoal = null;
+        // 撤销恢复目标标签时分配新草稿标识，不复活旧请求标识而让迟到回执清空新输入。
+        else if (extracted.hasGoal && !state.selectedGoal) state.selectedGoal = randomId();
+        state.selectedScheduledAt = extracted.scheduledAtMs;
+        if (syncSource === "programmatic") return;
+        const followEnd = !isHistoryStep && !["historyUndo", "historyRedo"].includes(inputType);
+        if (composing) {
+          sendController.rememberDraft();
+          updateSessionComposer({ followEnd });
+          menuController.closeSkillMenu();
+          return;
+        }
+        sendController.rememberDraft();
+        updateSessionComposer({ followEnd });
+        menuController.updateSkillMenu();
+        if (capabilities?.warmOnInput === true) warmSessionOnInput();
+      },
+      onSelectionChanged: ({ composing }) => {
+        if (!composing && !disposed) menuController.updateSkillMenu();
+      },
+      onKeydown: (_view, event) => handlePromptKeydown(event),
+      onPaste: (_view, event) => handlePromptPaste(event),
+      onDrop: (activeView, event) => handlePromptDrop(activeView, event),
+      onUndoAtEmptyHistory: () => {
+        // 用户要求参考 Codex App：输入历史已回到取回基线时，再按 Ctrl+Z 自动将当前排队编辑放回原队列位置。
+        if (capabilities?.queuedEdit === true) void undoQueuedMessageEdit();
+      },
+      onCompositionEnd: () => {
+        sendController.rememberDraft();
+        updateSessionComposer({ followEnd: true });
+        menuController.updateSkillMenu();
+      }
     }
   });
 
@@ -949,6 +993,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     prompt.disabled = !sessionTypeEnabled || readOnly || closed || deleting || !!editingMsg
       || (editing && (busySending || hasPendingReceipt))
       || editingQueued?.state === "starting" || !!editingQueued?.hydrating || (!creating && !id);
+    if (typeof getPromptPmView === "function") getPromptPmView(prompt)?.syncEditable?.();
 
     // 用户要求主会话和侧边队列编辑时仍可选择后续模型；执行中选择不写进排队消息，后续新发送才应用。
     modelBtn.disabled = !sessionTypeEnabled || readOnly || closed || deleting
@@ -1019,32 +1064,19 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     tryTransferFocus();
   }
 
-  function handleSessionPromptInput(event, { preserveCanonical = false } = {}) {
+  function handleSessionPromptInput(event) {
     // 用户要求末尾输入仍保持光标可见；撤销/重做沿用已恢复的滚动位置，不能当作新输入跟随。
     const followEnd = !["historyUndo", "historyRedo"].includes(event?.inputType);
-    if (!preserveCanonical) forgetPromptCanonicalText(prompt);
-    if (!preserveCanonical && prompt.querySelector("div,p")) {
-      const selection = promptSelection(prompt), text = promptDomText(prompt);
-      syncSelectedSkillsFromPrompt(prompt);
-      writePromptContent(prompt, text);
-      if (document.activeElement === prompt) {
-        setPromptSelection(prompt, selection.start, selection.end, selection);
-      }
-    }
     if (event?.isComposing) {
-      // 中文输入法组合态下仍先持久化当前文本草稿，防止切换/刷新丢字，同时延后 Skill/尾换行规范化。
       sendController.rememberDraft();
       updateSessionComposer({ followEnd });
       menuController.closeSkillMenu();
       return;
     }
-    if (preserveCanonical) restorePromptCanonicalContent(prompt);
     syncSelectedSkillsFromPrompt(prompt);
-    syncPromptTrailingBreak(prompt);
     sendController.rememberDraft();
     updateSessionComposer({ followEnd });
     menuController.updateSkillMenu();
-    prompt.editHistory?.commit();
   }
 
   form.onsubmit = async event => {
@@ -1060,113 +1092,254 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     }
   };
 
+  let skillClickDown = null;
+  prompt.addEventListener("pointerdown", event => {
+    if (event.isPrimary === false || event.button !== 0) {
+      skillClickDown = null;
+      return;
+    }
+    const chip = event.target?.closest?.(".inline-skill[data-skill-openable=true]");
+    skillClickDown = chip ? { chip, x: event.clientX, y: event.clientY } : null;
+  }, { signal: lifecycleAbort.signal });
+
   prompt.addEventListener("click", event => {
-    // 禁用态编辑框不响应点击修改定时时间，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
+    const down = skillClickDown;
+    skillClickDown = null;
+    // 禁用态编辑框不响应点击修改定时时间或打开 Skill，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
     if (event.target?.closest?.(".inline-scheduled") && prompt.getAttribute("aria-disabled") !== "true") {
       auxController.openSchedulePicker();
-    } else {
-      menuController.updateSkillMenu();
+      return;
     }
+    const skillChip = event.target?.closest?.(".inline-skill[data-skill-openable=true]");
+    if (skillChip && prompt.getAttribute("aria-disabled") !== "true") {
+      const moved = down && down.chip === skillChip
+        && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6;
+      const sel = window.getSelection?.();
+      if (!moved && (!sel || sel.isCollapsed)) {
+        const targetPath = normalizeSkillFilePath(skillChip.dataset?.skillPath || "");
+        if (isOpenableSkillPath(targetPath)) {
+          const hasWorkspace = Boolean(getThreadId() || (isCreating() && projectSelect?.value));
+          const openFile = typeof options?.onOpenFile === "function"
+            ? options.onOpenFile
+            : ((path, line) => sessionTools?.openFile?.(path, line));
+          menuController.closeSkillMenu();
+          if (!hasWorkspace) {
+            notice("请先选择项目后再查看 Skill 文件");
+          } else {
+            void openFile(targetPath);
+          }
+          return;
+        }
+      }
+    }
+    menuController.updateSkillMenu();
   }, { signal: lifecycleAbort.signal });
-  prompt.onkeyup = event => {
-    if (event.isComposing) return;
-    if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)
-        || (skillMenu.hidden && ["ArrowUp", "ArrowDown"].includes(event.key))) {
-      menuController.updateSkillMenu();
+
+  function knownCodexSkillsByIdentity() {
+    const map = new Map();
+    const add = list => {
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        if (!item?.name || !item?.path) continue;
+        if (item.backend === "claude" || item.backend === "antigravity") continue;
+        const id = skillIdentity(item);
+        if (!map.has(id)) map.set(id, item);
+      }
+    };
+    add(skillChoices);
+    for (const record of skillCatalogs.values()) {
+      if (record && !["claude", "antigravity"].includes(record.backend)) add(record.data);
     }
+    add(globalSkillChoices);
+    return map;
+  }
+
+  function applyPastedCodexSkills(parsedSkills, rangeOverride = null) {
+    if (!parsedSkills?.skills?.length) return false;
+    const res = pastePmCodexSkills(prompt, parsedSkills, knownCodexSkillsByIdentity(), { rangeOverride });
+    if (!res?.handled) return false;
+    if (res.skippedOnly) {
+      if (res.overflowed) notice("最多选择 16 项 Skill", true);
+      else if (res.duplicateCount > 0) notice("已选择该 Skill");
+      return true;
+    }
+    if (res.overflowed) notice("最多选择 16 项 Skill", true);
+    return true;
+  }
+
+  prompt.onselect = () => {
+    if (prompt.editHistory?.composing) return;
+    menuController.updateSkillMenu();
   };
-  prompt.onselect = () => menuController.updateSkillMenu();
+  prompt.oninput = event => {
+    // 真实浏览器输入统一由 ProseMirror dispatchTransaction -> onDocChanged 在 domObserver 冲刷后单源驱动，
+    // 此处仅接管外部合成 input 事件（如脚本设 prompt.value 后派发 input），防止打断 ProseMirror 输入观察器。
+    if (event?.isTrusted) return;
+    handleSessionPromptInput(event);
+    // 用户要求缩短首条消息的等待：开始输入时提前启动 Claude CLI（见 composer/warm.js）。
+    if (capabilities?.warmOnInput === true) warmSessionOnInput();
+  };
   prompt.onblur = event => {
     if (!event.relatedTarget?.closest?.(".skill-menu")) menuController.closeSkillMenu();
   };
-  prompt.handleContextMenuPaste = async () => isReadOnly() ? { handled: true } : await attachments.pasteFromContextMenu();
-
-  prompt.onkeydown = event => {
-    if (isReadOnly() || prompt.disabled) { event.preventDefault(); return; }
-    if (event.isComposing) return;
-    attachments.handleLocalPasteShortcut(event);
-    if ((event.ctrlKey || event.metaKey) && !event.altKey && !prompt.editHistory?.composing
-        && ["z", "y"].includes(event.key.toLowerCase())) {
-      event.preventDefault();
-      suppressHistoryBeforeInputUntil = Date.now() + 80;
-      const redo = event.key.toLowerCase() === "y" || event.shiftKey;
-      const handled = prompt.editHistory?.[redo ? "redo" : "undo"]();
-      // 用户要求参考 Codex App：输入历史已回到取回基线时，再按 Ctrl+Z 自动将当前排队编辑放回原队列位置；
-      // 长按 repeat 只持续撤销文字，不自动连环放回队列，避免误操作。
-      if (capabilities?.queuedEdit === true && !redo && !handled && !event.repeat) void undoQueuedMessageEdit();
-      return;
+  prompt.handleContextMenuCopy = async ({ snapshot } = {}) => {
+    const copyRange = resolvePromptSelectionRange(prompt, snapshot?.pmRange || snapshot?.range, { requireNonCollapsed: true });
+    const serialized = copyRange ? serializePromptSelectionForClipboard(prompt, copyRange, { includePlainOnly: true }) : null;
+    if (!serialized) return { handled: false };
+    if (serialized.plainOnly) {
+      // 仅选中前置 Goal/Scheduled 徽章而无正文时不覆写用户剪贴板为空串。
+      if (!serialized.plain) return { handled: true };
+      // 多行纯文本直接按 ProseMirror Slice 单换行复制，避免 Chromium selection.toString() 双换行 \n\n。
+      await copyText(serialized.plain);
+    } else {
+      await copyRichContent(serialized);
     }
-    if (menuController.handleSlashKeydown(event)) return;
+    return { handled: true };
+  };
+  prompt.handleContextMenuCut = async ({ snapshot } = {}) => {
+    if (disposed || !prompt.isConnected || isReadOnly() || prompt.disabled) return { handled: true };
+    // 单一权威 ProseMirror 文档区间：不再依赖 DOM Selection 存活，彻底免疫 HTTP 降级 textarea 破坏选区。
+    const cutRange = resolvePromptSelectionRange(prompt, snapshot?.pmRange || snapshot?.range, { requireNonCollapsed: true });
+    const serialized = cutRange ? serializePromptSelectionForClipboard(prompt, cutRange, { includePlainOnly: true }) : null;
+    if (!serialized) return { handled: false };
+    const beforeSel = promptSelection(prompt, cutRange);
+    const beforeValue = promptPlainText(prompt);
+    const beforeSkillSig = JSON.stringify(state.selectedSkills.map(s => [skillIdentity(s), s._offset ?? 0]));
+    const cutEpoch = pane.bindingEpoch;
+    const cutOwner = getOwnerScope();
+    const cutQueued = capabilities?.queuedEdit === true ? editingQueuedMessage : null;
+    const cutEditing = capabilities?.allowEdit === true ? editingMessage : null;
+    const copied = serialized.plainOnly
+      ? (serialized.plain ? await copyText(serialized.plain, { silent: true }) : true)
+      : await copyRichContent(serialized, { silent: true });
+    if (!copied) return { handled: true };
+    if (disposed || !prompt.isConnected || isReadOnly() || prompt.disabled
+        || pane.bindingEpoch !== cutEpoch || getOwnerScope() !== cutOwner
+        || (capabilities?.queuedEdit === true && editingQueuedMessage !== cutQueued)
+        || (capabilities?.allowEdit === true && editingMessage !== cutEditing)) {
+      return { handled: true };
+    }
+    syncSelectedSkillsFromPrompt(prompt);
+    const afterSkillSig = JSON.stringify(state.selectedSkills.map(s => [skillIdentity(s), s._offset ?? 0]));
+    if (promptPlainText(prompt) !== beforeValue || afterSkillSig !== beforeSkillSig) {
+      return { handled: true };
+    }
+    prompt.focus({ preventScroll: true });
+    prompt.setRangeText("", beforeSel.start, beforeSel.end, "start", {
+      pmRange: { from: cutRange.pmFrom, to: cutRange.pmTo },
+      separateHistory: true,
+      syncSource: "user",
+      inputType: "deleteByCut"
+    });
+    return { handled: true };
+  };
+  prompt.handleContextMenuPaste = async ({ snapshot } = {}) => {
+    if (disposed || !prompt.isConnected || isReadOnly() || prompt.disabled) return { handled: true };
+    const pasteEpoch = pane.bindingEpoch;
+    const pasteOwner = getOwnerScope();
+    const pasteBackend = activePaneBackend();
+    const pasteQueued = capabilities?.queuedEdit === true ? editingQueuedMessage : null;
+    const pasteEditing = capabilities?.allowEdit === true ? editingMessage : null;
+    const beforeValue = promptPlainText(prompt);
+    const pasteRange = resolvePromptSelectionRange(prompt, snapshot?.pmRange || snapshot?.range);
+    const beforeSel = promptSelection(prompt, pasteRange);
+    const result = await attachments.pasteFromContextMenu();
+    if (!result?.handled) return result;
+    // 跨 await 守卫：会话/实例/状态失效时直接终止，绝不将 result.text 透传给外层右键菜单绕过禁用态或覆写新草稿。
+    if (disposed || !prompt.isConnected || isReadOnly() || prompt.disabled
+        || pane.bindingEpoch !== pasteEpoch || getOwnerScope() !== pasteOwner
+        || activePaneBackend() !== pasteBackend
+        || (capabilities?.queuedEdit === true && editingQueuedMessage !== pasteQueued)
+        || (capabilities?.allowEdit === true && editingMessage !== pasteEditing)) {
+      return { handled: true };
+    }
+    const rawText = typeof result.text === "string" ? result.text.replace(/\r\n?/g, "\n") : "";
+    const rawHtml = typeof result.html === "string" ? result.html : "";
+    if (!rawText && !rawHtml) return { handled: true };
+    const sameContent = promptPlainText(prompt) === beforeValue;
+    const targetPmRange = sameContent && pasteRange ? { from: pasteRange.pmFrom, to: pasteRange.pmTo } : null;
+    const targetSel = sameContent ? beforeSel : promptSelection(prompt);
+    prompt.focus({ preventScroll: true });
+    if (pasteBackend === "codex") {
+      const parsedSkills = parsePastedCodexSkills({ html: rawHtml, plain: rawText });
+      if (parsedSkills?.skills?.length) {
+        applyPastedCodexSkills(parsedSkills, targetPmRange ? { pmFrom: targetPmRange.from, pmTo: targetPmRange.to } : null);
+        return { handled: true };
+      }
+    }
+    if (!rawText) return { handled: true };
+    prompt.setRangeText(rawText, targetSel.start, targetSel.end, "end", {
+      pmRange: targetPmRange,
+      separateHistory: true,
+      syncSource: "user",
+      inputType: "insertFromPaste"
+    });
+    return { handled: true };
+  };
+
+  let plainTextPasteUntil = 0;
+
+  function handlePromptKeydown(event) {
+    if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey
+        && String(event.key || "").toLowerCase() === "v") {
+      // 对齐 Codex App Shift+Paste 纯文本粘贴模式：短窗期内跳过 Skill Markdown/HTML 还原，按字面纯文本粘贴。
+      plainTextPasteUntil = Date.now() + 250;
+    }
+    attachments.handleLocalPasteShortcut(event);
+    if (menuController.handleSlashKeydown(event)) return true;
     // 用户要求参考 Codex App：空输入框且无弹出菜单打开时，按上方向键快捷取回最后一条可编辑的排队消息。
     if (capabilities?.queuedEdit === true && event.key === "ArrowUp" && !event.repeat
         && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
         && !activePopup && skillMenu.hidden !== false && modelMenu.hidden !== false
         && maybeEditLastQueuedMessageFromKeydown()) {
       event.preventDefault();
-      return;
-    }
-    if (["Backspace", "Delete"].includes(event.key)
-        && removeAdjacentPromptToken(prompt, event.key === "Backspace" ? -1 : 1)) {
-      event.preventDefault();
-      return;
+      return true;
     }
     if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
       event.preventDefault();
+      menuController.closeSkillMenu();
       void pane.sendMessage();
-      return;
+      return true;
     }
-    if (event.key === "Enter") {
-      event.preventDefault();
-      prompt.setRangeText("\n", prompt.selectionStart, prompt.selectionEnd, "end");
-      handleSessionPromptInput(event, { preserveCanonical: true });
-    }
-  };
+    return false;
+  }
 
-  prompt.onbeforeinput = event => {
-    if (isReadOnly() || prompt.disabled) { event.preventDefault(); return; }
-    if (!event.isComposing && !prompt.editHistory?.composing
-        && ["historyUndo", "historyRedo"].includes(event.inputType)) {
-      event.preventDefault();
-      if (Date.now() <= suppressHistoryBeforeInputUntil) return;
-      const undo = event.inputType === "historyUndo";
-      const handled = prompt.editHistory?.[undo ? "undo" : "redo"]();
-      if (capabilities?.queuedEdit === true && undo && !handled) void undoQueuedMessageEdit();
-      return;
-    }
-    prompt.editHistory?.begin(event.inputType, false);
-    const multiline = ["insertText", "insertFromPaste", "insertFromDrop"].includes(event.inputType);
-    const inserted = typeof event.data === "string" ? event.data : event.dataTransfer?.getData("text/plain") || "";
-    if (!event.isComposing && multiline && /[\r\n]/.test(inserted)) {
-      event.preventDefault();
-      prompt.setRangeText(inserted.replace(/\r\n?/g, "\n"), prompt.selectionStart, prompt.selectionEnd, "end");
-      handleSessionPromptInput(event, { preserveCanonical: true });
-      return;
-    }
-    if (!event.isComposing && ["deleteContentBackward", "deleteContentForward"].includes(event.inputType)
-        && removeAdjacentPromptToken(prompt, event.inputType === "deleteContentBackward" ? -1 : 1)) {
-      event.preventDefault();
-      return;
-    }
-    if (!event.isComposing && ["insertParagraph", "insertLineBreak"].includes(event.inputType)) {
-      event.preventDefault();
-      prompt.setRangeText("\n", prompt.selectionStart, prompt.selectionEnd, "end");
-      handleSessionPromptInput(event, { preserveCanonical: true });
-    }
-  };
+  function handlePromptDrop(activeView, event) {
+    const dt = event?.dataTransfer;
+    if (!dt) return false;
+    const html = dt.getData("text/html") || "";
+    const text = (dt.getData("text/plain") || "").replace(/\r\n?/g, "\n");
+    if (!html && !text) return false;
+    // Codex 后端路由到统一 Skill 解析与去重/16 上限/目录补全管线；
+    // Claude/Antigravity 后端交由 ProseMirror transformPasted + invariantsPlugin 强制降级为纯文本显示名。
+    if (activePaneBackend() !== "codex") return false;
+    const parsedSkills = parsePastedCodexSkills({ html, plain: text });
+    if (!parsedSkills?.skills?.length) return false;
+    event.preventDefault();
+    const coords = activeView.posAtCoords({ left: event.clientX, top: event.clientY });
+    const dropRange = coords && Number.isInteger(coords.pos)
+      ? { pmFrom: coords.pos, pmTo: coords.pos }
+      : resolvePromptSelectionRange(prompt);
+    applyPastedCodexSkills(parsedSkills, dropRange);
+    if (canTakeFocus()) prompt.focus({ preventScroll: true });
+    return true;
+  }
 
-  prompt.onpaste = event => {
-    if (isReadOnly() || prompt.disabled) { event.preventDefault(); return; }
+  function handlePromptPaste(event) {
     // 用户要求图片、文件、目录可粘贴；独立客户端补读 CF_HDROP，网页只读取本次剪贴板授予的对象。
-    if (attachments.handleLocalPaste(event)) return;
-    if (attachments.handleImagePaste(event)) return;
+    if (attachments.handleLocalPaste(event)) return true;
+    if (attachments.handleImagePaste(event)) return true;
     event.preventDefault();
     const text = (event.clipboardData?.getData("text/plain") || "").replace(/\r\n?/g, "\n");
+    const html = event.clipboardData?.getData("text/html") || "";
     // 连续快速粘贴超长文本时，若前序附件仍在读取中则提示等待，避免穿透折叠把巨型文本塞入编辑框。
     if (text.length >= LONG_PASTE_TEXT_THRESHOLD && attachments.isLoading()) {
       notice("附件正在读取，请稍后再粘贴长文本", true);
-      return;
+      return true;
     }
-    const start = prompt.selectionStart, end = prompt.selectionEnd;
+    const selectionBeforePaste = promptSelection(prompt);
+    const pastePmRange = resolvePromptSelectionRange(prompt);
+    const start = selectionBeforePaste.start, end = selectionBeforePaste.end;
     const beforeValue = prompt.value;
     const pasteBindingEpoch = pane.bindingEpoch;
     const pasteQueuedEdit = capabilities?.queuedEdit === true ? editingQueuedMessage : null;
@@ -1179,33 +1352,38 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
             || (capabilities?.queuedEdit === true && editingQueuedMessage !== pasteQueuedEdit)
             || (capabilities?.allowEdit === true && editingMessage !== pasteEditingMessage)
             || isReadOnly() || prompt.disabled) return;
-        const insertStart = prompt.value === beforeValue ? start : prompt.selectionStart;
-        const insertEnd = prompt.value === beforeValue ? end : prompt.selectionEnd;
-        prompt.setRangeText(text, Math.min(insertStart, prompt.value.length), Math.min(insertEnd, prompt.value.length), "end");
-        handleSessionPromptInput({ inputType: "insertFromPaste", _elvesCanonicalUpdated: true }, { preserveCanonical: true });
+        const sameText = prompt.value === beforeValue;
+        const insertStart = sameText ? start : prompt.selectionStart;
+        const insertEnd = sameText ? end : prompt.selectionEnd;
+        prompt.setRangeText(text, Math.min(insertStart, prompt.value.length), Math.min(insertEnd, prompt.value.length), "end", {
+          pmRange: sameText && pastePmRange ? { from: pastePmRange.pmFrom, to: pastePmRange.pmTo } : null,
+          separateHistory: true,
+          syncSource: "user",
+          inputType: "insertFromPaste"
+        });
       });
-      return;
+      return true;
     }
-    if (!text) return;
-    prompt.setRangeText(text, start, end, "end");
-    handleSessionPromptInput(event, { preserveCanonical: true });
-  };
-
-  prompt.oninput = event => {
-    // 仅当规范文本已由前置程序化编辑（非组合态 Enter/beforeinput 换行或右键菜单 setRangeText）同步更新时才保留 promptCanonicalText；
-    // 原生 Ctrl+X 剪切（deleteByCut）、未经 onpaste 的原生粘贴及组合态原生换行均直接改写 DOM 而未更新规范文本，必须清除旧缓存，防止还原被删内容。
-    handleSessionPromptInput(event, {
-      preserveCanonical: (!event?.isComposing && ["insertParagraph", "insertLineBreak"].includes(event?.inputType))
-        || event?._elvesCanonicalUpdated === true
+    // 仅 Codex 实例（且非 Ctrl/Cmd+Shift+V 纯文本粘贴）支持从剪贴板 HTML（编辑区/气泡）或纯文本 [$name](...SKILL.md) 无损还原内联 Skill 标签；
+    // Claude 与 Antigravity 严格保持纯文本粘贴，不生成 Codex 内联标签。
+    const forcePlainPaste = Date.now() <= plainTextPasteUntil;
+    plainTextPasteUntil = 0;
+    const parsedSkills = activePaneBackend() === "codex" && !forcePlainPaste
+      ? parsePastedCodexSkills({ html, plain: text })
+      : null;
+    if (parsedSkills?.skills?.length) {
+      applyPastedCodexSkills(parsedSkills, pastePmRange);
+      return true;
+    }
+    if (!text) return true;
+    prompt.setRangeText(text, start, end, "end", {
+      pmRange: pastePmRange ? { from: pastePmRange.pmFrom, to: pastePmRange.pmTo } : null,
+      separateHistory: true,
+      syncSource: "user",
+      inputType: "insertFromPaste"
     });
-    // 用户要求缩短首条消息的等待：开始输入时提前启动 Claude CLI（见 composer/warm.js）。
-    if (capabilities?.warmOnInput === true) warmSessionOnInput();
-  };
-  prompt.addEventListener("compositionstart", () => prompt.editHistory?.startComposition(), { signal: lifecycleAbort.signal });
-  prompt.addEventListener("compositionend", event => {
-    prompt.editHistory?.endComposition();
-    handleSessionPromptInput(event);
-  }, { signal: lifecycleAbort.signal });
+    return true;
+  }
 
   // 初始载入草稿（有绑定键时才恢复，主面板初始处于空欢迎页不覆盖空输入）；
   // 若由 conversation-pane.js 延迟触发首次更新（等待 Object.assign(refs, ...) 完成），此处不提前执行。
@@ -1245,6 +1423,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     syncMetrics: () => auxController.syncMetricsPolling(),
     resetMetrics: () => auxController.resetMetrics(),
     onRebind: () => {
+      menuController.resetSlashSuppression();
       menuController.closeMenus();
       sendController.onRebind();
       auxController.onRebind();
@@ -1270,7 +1449,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       updateSessionComposer();
       menuController.onModelsUpdated();
     },
-    onSkillsUpdated: () => menuController.onSkillsUpdated(),
+    onSkillsUpdated: scope => menuController.onSkillsUpdated(scope),
     onReceiptChanged: () => {
       auxController.renderPendingArea();
       updateSessionComposer();
@@ -1311,6 +1490,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       sendController.dispose();
       attachments.clear({ resetDisabled: true });
       attachments.dispose();
+      prompt.destroyEditor?.();
       composerArea.remove();
     }
   };

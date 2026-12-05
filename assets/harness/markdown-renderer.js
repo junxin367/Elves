@@ -1,5 +1,6 @@
 import { videoPreviewMarkup } from "./attachments.js";
 import { localFileReference } from "./file-reference.js";
+import { isLocalSkillReferenceHref } from "./skill-path.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 
 export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPurify }) {
@@ -244,6 +245,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   const isLocalReference = href => {
     const value = String(href ?? "").trim();
     if (/^file:/iu.test(value) || /^[a-z]:[\\/]/iu.test(value) || /^\\\\/u.test(value)) return true;
+    // 复用根目录单一真源 skill-path.js：仅放行 WSL 正斜杠 UNC 与 Windows 扩展路径前缀，继续拒绝任意 `//host/...` 协议相对链接。
+    if (isLocalSkillReferenceHref(value)) return true;
     return !/^[a-z][a-z\d+.-]*:/iu.test(value) && !value.startsWith("//") && !value.startsWith("#");
   };
 
@@ -273,7 +276,11 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       ? new RegExp(`(^|[^\\p{L}\\p{N}_$])\\$(${[...skillNames.keys()].sort((left, right) => right.length - left.length)
         .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_:./-])`, "gu")
       : null;
-    const skillPlaceholder = skill => `<span class="message-skill-reference" title="${escapeHtml(skill.path)}">${escapeHtml(skill.displayName || skill.name)}</span>`;
+    const skillPlaceholder = skill => {
+      const nameAttr = typeof skill?.name === "string" && /^[\p{L}_][\p{L}\p{N}_.:/-]*$/u.test(skill.name)
+        ? ` data-skill-name="${escapeHtml(skill.name)}"` : "";
+      return `<span class="message-skill-reference"${nameAttr} title="${escapeHtml(skill.path)}">${escapeHtml(skill.displayName || skill.name)}</span>`;
+    };
     let linkDepth = 0, inFileLabel = false, tableDepth = 0;
     const plainBreakHtml = /^(?:\s*<br\s*\/?>\s*)+$/iu;
     const plainBreakTag = /<br\s*\/?>/giu;
@@ -390,13 +397,14 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     ],
     ALLOWED_ATTR: [
       "align", "alt", "checked", "class", "decoding", "disabled", "href", "loading", "rel", "src",
-      "start", "target", "title", "type", "data-remote-media", "data-local-file-path", "data-local-file-line"
+      "start", "target", "title", "type", "data-remote-media", "data-local-file-path", "data-local-file-line", "data-skill-name"
     ],
     ALLOW_ARIA_ATTR: false,
     ALLOW_DATA_ATTR: false,
-    // This attribute is inert file metadata, never a navigable URI. Windows
-    // drive letters must survive the sanitizer's generic URI check.
-    ADD_URI_SAFE_ATTR: ["data-local-file-path"],
+    // These attributes are inert metadata, never navigable URIs. Windows
+    // drive letters and namespaced skill names (e.g. `git:commit`) must survive
+    // the sanitizer's generic URI check.
+    ADD_URI_SAFE_ATTR: ["data-local-file-path", "data-skill-name"],
     ALLOW_UNKNOWN_PROTOCOLS: false,
     FORBID_ATTR: ["style"],
     FORBID_TAGS: [
@@ -405,8 +413,13 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     RETURN_TRUSTED_TYPE: false
   };
 
-  purifier.addHook("uponSanitizeAttribute", (_node, data) => {
+  purifier.addHook("uponSanitizeAttribute", (node, data) => {
     if (data.attrName === "data-local-file-path" && !localFileReference(data.attrValue, true, true)) data.keepAttr = false;
+    if (data.attrName === "data-skill-name"
+        && (!node?.classList?.contains?.("message-skill-reference")
+            || !/^[\p{L}_][\p{L}\p{N}_.:/-]*$/u.test(data.attrValue))) {
+      data.keepAttr = false;
+    }
     if (data.attrName === "href" && safeHref(data.attrValue) === null && safeImagePath(data.attrValue) === null) {
       data.keepAttr = false;
     }

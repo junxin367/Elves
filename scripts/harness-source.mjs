@@ -15,7 +15,7 @@ const defaultRoot = resolve(import.meta.dirname, "../assets/harness");
 const moduleDirectories = ["ui", "core", "features"];
 
 async function listModules(root) {
-  const files = ["app.js", "display-labels.js", "format.js", "session-status.js", "background-tasks.js"];
+  const files = ["app.js", "display-labels.js", "format.js", "session-status.js", "background-tasks.js", "skill-path.js"];
   async function walk(directory) {
     const entries = await readdir(directory, { withFileTypes: true });
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -1194,14 +1194,24 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         }
       }
     }
+    const skillPathParts = [
+      "SKILL_MD_PATH_RE", "WINDOWS_DRIVE_PATH_RE", "WSL_UNC_PATH_RE", "POSIX_ABS_PATH_RE",
+      "normalizeSkillFilePath", "canonicalSkillPathKey", "isOpenableSkillPath",
+      "decodeLocalSkillUri", "resolveMessageSkillPath", "isLocalSkillReferenceHref"
+    ];
+    if (skillPathParts.some(name => !Object.hasOwn(context, name) && !declaredInCode(name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const implementations = runInContext(`(() => {\n${moduleText("skill-path.js")}\nreturn { ${skillPathParts.join(", ")} };\n})()`, context);
+      for (const name of skillPathParts) if (!Object.hasOwn(context, name) && !declaredInCode(name)) context[name] = implementations[name];
+    }
     const composerRulesParts = [
       "isPersistentSideThread", "supportsSessionGoalComposer", "sessionHasUnfinishedGoal",
       "isThreadOwnedElsewhere", "isThreadReleasableElsewhere", "externalHolderLabelFor",
       "isSideThreadExpired", "supportedModelEffortsFor", "resolveFastRequestModel",
+      "isOpenableSkillPath", "normalizeSkillFilePath", "canonicalSkillPathKey", "parsePastedCodexSkills",
       "isFastModelSupported", "evaluateFastModePolicy", "scheduleInputValueMs",
       "minScheduledAtMs", "maxScheduledAtMs", "buildSchedulePresets",
-      "readSlashQuery", "tokenizeSlashText", "compactSlashText", "scoreSlashField",
-      "scoreSlashDescription", "scoreSlashCandidate", "evaluateSlashSuppression",
+      "SLASH_COMMAND_ALIASES", "readSlashQuery", "tokenizeSlashText", "compactSlashText", "scoreSlashField",
+      "scoreSlashDescription", "scoreSlashCandidate", "recordSlashSuppression", "evaluateSlashSuppression",
       "parseGoalPrefix", "resolveTypedGoalPrefix", "resolveSessionSkillContext", "resolveSessionSkillList",
       "classifyInlineSendFailure", "fitFloatingModelMenu", "fitFloatingApprovalArea",
       "buildComposerAddMenuOptions"
@@ -1213,7 +1223,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         const posImpl = runInContext(`(() => {\n${moduleText("ui/position.js")}\nreturn { menuHorizontalLeft };\n})()`, context);
         context.menuHorizontalLeft = posImpl.menuHorizontalLeft;
       }
-      const implementations = runInContext(`(() => {\n${moduleText("features/composer/composer-rules.js")}\nreturn { ${composerRulesParts.join(", ")} };\n})()`, context);
+      const implementations = runInContext(`(() => {\n${moduleText("skill-path.js")}\n${moduleText("features/composer/composer-rules.js")}\nreturn { ${composerRulesParts.join(", ")} };\n})()`, context);
       for (const name of composerRulesParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
     const elicitationParts = [
@@ -1266,7 +1276,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     // 会话切换与侧边聚焦片段共用真实的一次性末尾定位；请求状态在同一 VM 内共享，不用空桩掩盖异步焦点问题。
     const promptFocus = ["focusPromptEnd", "requestPromptEndFocus", "syncRequestedPromptEndFocus"];
     if (promptFocus.some(missing) && !code.includes("function focusPromptEnd(")) {
-      const implementations = runInContext(`(() => {\n${section("function promptHasContent(", "function skillTokenIcon(")}
+      const implementations = runInContext(`(() => {\n${section("function promptHasContent(", "function skillToken(")}
         return { ${promptFocus.join(", ")} };\n})()`, context);
       for (const name of promptFocus) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }

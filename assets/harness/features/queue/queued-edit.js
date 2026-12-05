@@ -420,7 +420,7 @@ export function completeQueuedEditAction(action, payload, result, readVersion) {
         setSelectedModel(setSelectedEffort(""));
       getMainPaneAttachments()?.setAttachments?.(edit.attachments || [],
         { readOnly: edit.imageEditing !== true, removableRemote: edit.imageRemoval === true });
-      renderSelectedSkills();
+      renderSelectedSkills(null, { resetHistory: true });
       // 先完成 DOM 与附件组件规范化再采集基线，确保逆序多 Skill 或组件过滤后的附件与 snapshotDraft 完全一致。
       const baseline = typeof snapshotDraft === "function" ? snapshotDraft() : null;
       if (baseline) {

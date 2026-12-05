@@ -22,7 +22,7 @@ if (typeof globalThis.window === "undefined") {
 if (typeof globalThis.document === "undefined") {
   globalThis.document = {
     hidden: false,
-    documentElement: { dataset: {} },
+    documentElement: { dataset: {}, style: {} },
     head: { append() {} },
     querySelector: () => null,
     querySelectorAll: () => [],

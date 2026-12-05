@@ -267,7 +267,7 @@ export function restoreDraft(key) {
     setSelectedEffort(scheduled.reasoningEffort || "");
   }
   getMainPaneAttachments()?.setAttachments?.(attachmentDrafts.get(key) || []);
-  renderSelectedSkills();
+  renderSelectedSkills(null, { resetHistory: true });
 }
 export function restoreQueuedMessageEdit({ preserveModelVersion = false } = {}) {
   const edit = queuedEdits.get(readMainSessionState().selectedId);
@@ -287,7 +287,7 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false } = {}) 
   getMainPaneAttachments()?.setAttachments?.(display?.attachments || [],
     { readOnly: !!activeEdit && activeEdit.imageEditing !== true,
       removableRemote: !!activeEdit && activeEdit.imageRemoval === true });
-  renderSelectedSkills();
+  renderSelectedSkills(null, { resetHistory: true });
 }
 export function clearSubmittedDraft(payload, current = true) {
   const choice = submittedDrafts.get(payload)?.modelChoice;

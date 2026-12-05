@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 if (typeof globalThis.document === "undefined") {
   globalThis.document = {
     hidden: false,
-    documentElement: { dataset: {} },
+    documentElement: { dataset: {}, style: {} },
     head: { append() {} },
     querySelector: () => null,
     querySelectorAll: () => [],
@@ -1613,9 +1613,9 @@ test("[QA-R3] 回归测试：单轨输入区按钮/停止/压缩锁/非队列 Cl
   assert.match(attSrc, /function focusPromptIfOwned\(\)/);
   assert.match(promptEditorSrc, /export function setPromptSelection[\s\S]*?active !== prompt && !prompt\.contains\?\.\(active\)/);
 
-  // BUG-5: 统一 oninput 保留 preserveCanonical，compositionend 不再提前 commit 污染 Skill 撤销栈
-  assert.match(composerSrc, /prompt\.oninput = event => \{[\s\S]*?handleSessionPromptInput\(event,\s*\{\s*preserveCanonical:/);
-  assert.doesNotMatch(composerSrc, /compositionend[\s\S]{0,120}prompt\.editHistory\?\.commit\(\);\s*handleSessionPromptInput/);
+  // BUG-5: 统一 oninput 同步编辑区状态，ProseMirror 组合态结束后不提前 commit 污染 Skill 撤销栈
+  assert.match(composerSrc, /prompt\.oninput = event => \{[\s\S]*?handleSessionPromptInput\(event\);/);
+  assert.doesNotMatch(composerSrc, /onCompositionEnd[\s\S]{0,120}prompt\.editHistory\?\.commit\(\)/);
 
   // BUG-6/7/8/9: 并发守卫、/goal 预校验、全面板 dryRun 拒收零草稿污染、去重 persistInputDraft
   assert.match(sendCtrlSrc, /isFastWritingNow\(\) \|\| hasPendingReceipt\(\)\s*\|\| compactionLocked\(id\)/);

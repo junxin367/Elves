@@ -8,6 +8,7 @@ import { createSelectComponent } from "../assets/harness/ui/select.js";
 import { mountInstancePermissions, permissionLabel, permissionModeKnown, permissionOptions } from "../assets/harness/permissions.js";
 import { menuHorizontalLeft } from "../assets/harness/ui/position.js";
 import { localFileReference } from "../assets/harness/file-reference.js";
+import { isLocalSkillReferenceHref } from "../assets/harness/skill-path.js";
 import { copyLocalInput, desktopImagePattern, imageAttachmentPayload, isLocalInput, localInputBridge, stagedImageUrl, stagedVideoPosterUrl, stagedVideoUrl, validateLocalInputs } from "../assets/harness/local-inputs.js";
 import { captureTransferInputs, hasTransferFiles, readTransferInputs, stageTransferredInputs } from "../assets/harness/transfer-inputs.js";
 import { marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
@@ -1922,7 +1923,7 @@ test("正文文件引用接受相对和绝对路径，纯文件名及文件名�
 });
 
 test("正文 Markdown 只给有路径的文字、代码和链接添加文件操作，纯文件名无文件菜单元数据", () => {
-  const context = rawVm.createContext({ URL, localFileReference, videoPreviewMarkup: () => "",
+  const context = rawVm.createContext({ URL, localFileReference, isLocalSkillReferenceHref, videoPreviewMarkup: () => "",
     dependencies: { marked, Renderer, createDOMPurify: () => ({ addHook() {}, sanitize: html => html }) } });
   rawVm.runInContext(markdownRendererSource.replace(/^import .*;$/gm, "").replace(/^export /gm, "")
     + "\nglobalThis.fixture = createMarkdownRenderer(dependencies);", context);
@@ -11888,25 +11889,28 @@ test("取回 Skill 还原原位置并保留同名手写标记，不把未知文�
 });
 
 test("完整排队编辑可打开 Skill 菜单，旧服务和历史编辑仍受各自能力保护", async () => {
-  const prompt = {}, rendered = [];
+  const prompt = { value: "/", selectionStart: 1, selectionEnd: 1 }, rendered = [];
   const context = nodeVm.createContext({
-    prompt, capabilities: { allowEdit: true, queuedEdit: true, allowCreating: true },
+    prompt, pane: { visible: true }, capabilities: { allowEdit: true, queuedEdit: true, allowCreating: true },
     editingMessage: null, editingQueuedMessage: { state: "editing", completeInput: true },
     currentThreadId: () => "thread-a", activeThread: () => ({ id: "thread-a" }),
-    queueCapability: () => true,
+    queueCapability: () => true, isDisposed: () => false,
     closeSessionSkillMenu: () => rendered.push("closed"),
-    readSlashQuery: () => ({ start: 0, end: 1, query: "" }),
+    promptSlashSnapshot: node => ({ value: node.value, selectionStart: node.selectionStart, selectionEnd: node.selectionEnd, minStart: 0 }),
+    readSlashQuery: () => ({ start: 0, end: 1, query: "", raw: "" }),
+    resolveUnsuppressedSlashQuery: q => q,
     session: {}, isReadOnly: () => false, document: { activeElement: prompt },
     resolveSkillCatalogTarget: () => ({ scope: "same", payload: {} }),
     skillCatalogUsable: () => true,
     renderSessionSkillMenu: () => rendered.push("open"),
     loadSkillChoices: async () => {},
   });
-  nodeVm.runInContext(
-    sourceSection("  function updateSessionSkillMenu() {", "  function handleSlashKeydown(")
-    + "\nglobalThis.updateSkillMenu = updateSessionSkillMenu;",
-    context
-  );
+  nodeVm.runInContext([
+    sourceSection("  const isPromptComposing = () =>", "  function resolveUnsuppressedSlashQuery("),
+    sourceSection("  function readActiveSlashQuery() {", "  function recordCommittedSlash("),
+    sourceSection("  function updateSessionSkillMenu() {", "  function handleSlashKeydown("),
+    "globalThis.updateSkillMenu = updateSessionSkillMenu;"
+  ].join("\n"), context);
   await context.updateSkillMenu();
   assert.deepEqual(rendered, ["open"]);
   context.queueCapability = () => false; await context.updateSkillMenu();
@@ -24290,7 +24294,7 @@ function promptEndFocusHarness({ android = false, elvesClient = false, coarseTou
     $: () => prompt, privateInputScope: value => JSON.stringify(value.device),
     setPromptSelection: (...values) => restores.push(values),
     resizeEditorInput: (...values) => resized.push(values) });
-  nodeVm.runInContext(sourceSection("function promptHasContent(", "function skillTokenIcon("), context);
+  nodeVm.runInContext(sourceSection("function promptHasContent(", "function skillToken("), context);
   return { context, prompt, document, restores, resized, listeners,
     emit(name) { for (const action of [...listeners.get(name) || []]) action(); } };
 }
@@ -24545,210 +24549,90 @@ test("普通输入、换行、粘贴和输入法允许跟随末尾，撤销重�
   }
 });
 
-test("会话编辑区原生剪切快捷键（Ctrl+X）与原生粘贴不被旧规范文本还原，右键菜单程序化替换继续保留规范文本", () => {
-  const Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
-  const matchSingleSelector = (node, selector) => {
-    if (node.nodeType !== Node.ELEMENT_NODE) return false;
-    const s = selector.trim();
-    if (s === "div" || s === "p") return node.tagName === s.toUpperCase();
-    if (s === "br[data-prompt-tail]") return node.tagName === "BR" && node.hasAttribute("data-prompt-tail");
-    if (s.startsWith(".")) return node.classList.contains(s.slice(1));
-    return false;
+test("会话编辑区 ProseMirror 单源文档模型：剪切、清空、跨原子删标签不复活、多行尾换行与历史撤销均由规范文档驱动", async () => {
+  const pmVendor = await import("../assets/harness/vendor/prosemirror.esm.js");
+  const skillPathMod = await import("../assets/harness/skill-path.js");
+  const pmCtx = rawVm.createContext({
+    ...pmVendor,
+    ...skillPathMod,
+    Set, Map, WeakMap, WeakSet, Array, String, Number, Math, Object, JSON, RegExp, Date, Error, Promise, Boolean,
+    element: () => ({}),
+    icon: () => ({}),
+    goalComposerIcon: () => ({}),
+    scheduledTimeLabel: () => "10:00"
+  });
+  rawVm.runInContext(remoteSource.moduleText("features/composer/prosemirror-prompt.js"), pmCtx);
+
+  const makeState = (text, skills = [], goalMode = false, scheduledAt = null) => {
+    const doc = pmCtx.buildDocFromParts(text, skills, goalMode, scheduledAt);
+    return pmVendor.EditorState.create({
+      doc,
+      plugins: [pmVendor.history({ depth: 100, newGroupDelay: 0 }), pmCtx.createInvariantsPlugin()]
+    });
   };
-  const matchesSelector = (node, selector) => selector.split(",").some(part => matchSingleSelector(node, part));
-  const walkElements = (root, fn) => {
-    for (const child of root.childNodes) {
-      if (child.nodeType === Node.ELEMENT_NODE) {
-        fn(child);
-        walkElements(child, fn);
-      }
+
+  // 1) 删除部分内容保留剩余正文，且单步 prosemirror-history 可精准撤销/重做。
+  let st = makeState("Hello world");
+  st = st.apply(st.tr.delete(7, 12).setMeta("inputType", "deleteByCut"));
+  assert.equal(pmCtx.docToPlainText(st.doc), "Hello ", "剪切后文档纯文本应为剩余内容");
+  let nextState = st;
+  assert.equal(pmVendor.undo(st, tr => { nextState = st.apply(tr); }), true, "剪切后必须支持撤销");
+  assert.equal(pmCtx.docToPlainText(nextState.doc), "Hello world", "撤销后应完整恢复原文本");
+
+  // 2) 全选删除多行内容后文档彻底清空。
+  st = makeState("第一行\n第二行");
+  st = st.apply(st.tr.delete(1, st.doc.content.size - 1));
+  assert.equal(pmCtx.docToPlainText(st.doc), "", "全选删除后编辑区纯文本应为空");
+
+  // 3) 跨目标/定时/Skill 原子节点剪切后，extractStateFromDoc 不得复活已删标签。
+  const skill = { name: "demo-skill", path: "/skills/demo/SKILL.md", _offset: 0 };
+  st = makeState("alpha beta", [skill], true, null);
+  const beforeCut = pmCtx.extractStateFromDoc(st.doc);
+  assert.equal(beforeCut.hasGoal, true);
+  assert.equal(beforeCut.skills.length, 1);
+  // 删掉 goalBadge(1..2) + skillMention(2..3) + "alpha "(3..9)，仅留 "beta"
+  st = st.apply(st.tr.delete(1, 9));
+  const afterGoalCut = pmCtx.extractStateFromDoc(st.doc);
+  assert.equal(afterGoalCut.text, "beta", "跨目标与 Skill 剪切后应保留剩余文本");
+  assert.equal(afterGoalCut.hasGoal, false, "被剪掉的目标标签不得复活");
+  assert.deepEqual([...afterGoalCut.skills], [], "被剪掉的内联 Skill 不得复活");
+
+  st = makeState(" scheduled text", [], false, Date.now() + 60_000);
+  // 删掉 scheduledBadge(1..2) + " scheduled "(2..13)，仅留 "text"
+  st = st.apply(st.tr.delete(1, 13));
+  const afterScheduledCut = pmCtx.extractStateFromDoc(st.doc);
+  assert.equal(afterScheduledCut.text, "text");
+  assert.equal(afterScheduledCut.scheduledAtMs, null, "被剪掉的定时标签不得复活");
+
+  // 4) 仅剩目标标签而正文被删空时应标记 goal-only；删除次行留下末尾换行时以两段落自然表达，无需 <br data-prompt-tail>。
+  const classState = new Set();
+  const fakePrompt = {
+    classList: {
+      toggle(name, force) {
+        if (force) classState.add(name); else classState.delete(name);
+        return Boolean(force);
+      },
+      contains: name => classState.has(name)
     }
   };
-  const makeNode = (nodeType, extra = {}) => {
-    const classes = new Set();
-    const attrs = new Map();
-    const dataset = new Proxy({}, {
-      set(target, prop, value) {
-        target[prop] = String(value);
-        const attr = "data-" + String(prop).replace(/[A-Z]/g, ch => "-" + ch.toLowerCase());
-        attrs.set(attr, String(value));
-        return true;
-      }
-    });
-    const node = {
-      nodeType, childNodes: [], parentNode: null,
-      get firstChild() { return this.childNodes[0] || null; },
-      get lastChild() { return this.childNodes.at(-1) || null; },
-      dataset, attributes: attrs,
-      get className() { return [...classes].join(" "); },
-      set className(val) {
-        classes.clear();
-        for (const token of String(val || "").split(/\s+/).filter(Boolean)) classes.add(token);
-      },
-      classList: {
-        contains: name => classes.has(name),
-        toggle(name, force) {
-          const next = force == null ? !classes.has(name) : Boolean(force);
-          if (next) classes.add(name); else classes.delete(name);
-          return next;
-        }
-      },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      hasAttribute(k) { return attrs.has(k); },
-      remove() {
-        if (!this.parentNode) return;
-        const idx = this.parentNode.childNodes.indexOf(this);
-        if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
-        this.parentNode = null;
-      },
-      querySelector(sel) {
-        let hit = null;
-        walkElements(this, el => { if (!hit && matchesSelector(el, sel)) hit = el; });
-        return hit;
-      },
-      querySelectorAll(sel) {
-        const hits = [];
-        walkElements(this, el => { if (matchesSelector(el, sel)) hits.push(el); });
-        return hits;
-      },
-      prepend(...children) {
-        for (const child of children) { child.remove?.(); child.parentNode = this; }
-        this.childNodes.unshift(...children);
-      },
-      append(...children) {
-        for (const child of children) { child.remove?.(); child.parentNode = this; this.childNodes.push(child); }
-      },
-      replaceChildren(...children) {
-        for (const old of this.childNodes) old.parentNode = null;
-        this.childNodes = [];
-        this.append(...children);
-      },
-      ...extra
-    };
-    if (extra.className) node.className = extra.className;
-    return node;
-  };
-  let commitCount = 0;
-  const prompt = makeNode(1, {
-    isConnected: true, tagName: "DIV", nodeName: "DIV", style: {},
-    editHistory: { begin() {}, commit() { commitCount++; } }
-  });
-  const document = {
-    createTextNode: data => makeNode(3, { data, nodeName: "#text" }),
-    createElement: tag => makeNode(1, { tagName: tag.toUpperCase(), nodeName: tag.toUpperCase() }),
-    createRange: () => ({ selectNodeContents() {}, setEnd() {}, cloneContents: () => prompt, setStart() {} }),
-  };
-  const window = { getSelection: () => ({ rangeCount: 0, removeAllRanges() {}, addRange() {} }) };
-  const context = rawVm.createContext({
-    Node, document, window, prompt, capabilities: { warmOnInput: true },
-    $: () => prompt,
-    getMainPaneRef: () => null,
-    element: (tag, className, textContent) => {
-      const node = document.createElement(tag);
-      if (className) node.className = className;
-      if (textContent != null) node.append(document.createTextNode(String(textContent)));
-      return node;
-    },
-    selectedSkills: [], selectedGoal: null, selectedScheduledAt: null,
-    readMainComposerState: () => ({
-      selectedSkills: context.selectedSkills,
-      selectedGoal: context.selectedGoal,
-      selectedScheduledAt: context.selectedScheduledAt,
-    }),
-    setSelectedSkills(next) { context.selectedSkills = next; },
-    setSelectedGoal(next) { context.selectedGoal = next; },
-    setSelectedScheduledAt(next) { context.selectedScheduledAt = next; },
-    rememberDraft() {}, rememberQueuedMessageEdit() {}, updateComposer() {}, setSkillIndex() {},
-    updateSkillMenu() {}, closeSkillMenu() {}, warmSessionOnInput() {},
-    icon: () => makeNode(1, { tagName: "SPAN" }),
-    goalComposerIcon: () => makeNode(1, { tagName: "SPAN" }),
-    scheduledTimeLabel: () => "10:00",
-  });
-  rawVm.runInContext(
-    sourceSection("const skillIdentity =", "function promptHasContent(") + "\n" +
-    sourceSection("function skillTokenIcon(", "function composerPrompt(") + "\n" +
-    `const sendController = { rememberDraft: () => rememberDraft() };
-    const updateSessionComposer = opts => updateComposer(opts);
-    const menuController = { closeSkillMenu: () => closeSkillMenu(), updateSkillMenu: () => updateSkillMenu() };\n` +
-    sourceSection("  function handleSessionPromptInput(", "  form.onsubmit = async event => {") + "\n" +
-    sourceSection("  prompt.oninput = event => {", "  prompt.addEventListener(\"compositionstart\","),
-    context
-  );
+  st = makeState("body", [], true, null);
+  st = st.apply(st.tr.delete(2, 6));
+  pmCtx.syncPromptEmptyClasses(fakePrompt, st.doc);
+  assert.equal(fakePrompt.classList.contains("goal-only"), true, "剪空正文仅剩目标标签时应进入 goal-only 状态");
+  assert.equal(fakePrompt.classList.contains("is-empty"), false);
 
-  // 1) 写入规范文本（如草稿恢复、回车换行或粘贴后）再按原生 Ctrl+X 剪切部分内容，必须保留删后的新文本并提交编辑历史。
-  context.writePromptContent(prompt, "Hello world");
-  prompt.replaceChildren(document.createTextNode("Hello "));
-  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
-  assert.equal(context.promptDomText(prompt), "Hello ", "原生 Ctrl+X 剪切后 DOM 不得被旧规范文本还原");
-  assert.equal(context.promptPlainText(prompt), "Hello ", "原生 Ctrl+X 剪切后编辑区值应更新为剩余内容");
-  assert.equal(commitCount, 1, "原生剪切后应提交 editHistory 以便支持撤销");
+  st = makeState("line1\nline2");
+  st = st.apply(st.tr.delete(8, 13));
+  assert.equal(pmCtx.docToPlainText(st.doc), "line1\n", "删去次行内容后两段落文档应自然表达末尾换行");
+  assert.equal(st.doc.childCount, 2);
 
-  // 2) 全选后按原生 Ctrl+X 剪切全部内容，编辑区必须彻底清空且不还原旧草稿。
-  context.writePromptContent(prompt, "第一行\n第二行");
-  prompt.replaceChildren();
-  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
-  assert.equal(context.promptDomText(prompt), "", "全选原生剪切后 DOM 应为空");
-  assert.equal(context.promptPlainText(prompt), "", "全选原生剪切后编辑区值应为空");
+  // 5) 多行纯文本切片替换直接更新单源文档，不依赖旁路规范文本缓存。
+  st = makeState("old");
+  st = st.apply(st.tr.replaceRange(4, 4, pmCtx.buildPlainTextSlice("+pasted\nnext")));
+  assert.equal(pmCtx.docToPlainText(st.doc), "old+pasted\nnext");
 
-  // 3) 跨块原生 Ctrl+X 同时删除内联 Skill、目标或定时标签且残留 <div> 块时，规整 <div> 不得用旧状态复活已删标签。
-  const skill = { name: "demo-skill", path: "/skills/demo" };
-  context.setSelectedGoal({ prompt: "goal" });
-  context.setSelectedSkills([{ ...skill, _offset: 0 }]);
-  context.writePromptContent(prompt, "alpha beta");
-  const leftoverDiv = document.createElement("div");
-  leftoverDiv.append(document.createTextNode("beta"));
-  prompt.replaceChildren(leftoverDiv);
-  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
-  assert.equal(context.promptPlainText(prompt), "beta", "含 <div> 的原生剪切应保留剩余文本");
-  assert.equal(prompt.querySelector("div,p"), null, "残留 <div> 应被规整为纯文本/换行节点");
-  assert.equal(context.selectedGoal, null, "被剪掉的目标标签不得复活");
-  assert.deepEqual([...context.selectedSkills], [], "被剪掉的内联 Skill 不得复活");
-  assert.equal(prompt.querySelector(".inline-goal,.inline-skill"), null, "DOM 中不得复活已删标签");
-  assert.equal(prompt.classList.contains("goal-only"), false, "目标标签删除后应移除 goal-only 状态");
-
-  context.setSelectedScheduledAt(Date.now() + 60_000);
-  context.writePromptContent(prompt, " scheduled text");
-  const leftoverP = document.createElement("p");
-  leftoverP.append(document.createTextNode("text"));
-  prompt.replaceChildren(leftoverP);
-  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
-  assert.equal(context.promptPlainText(prompt), "text", "含 <p> 的原生剪切应保留剩余文本");
-  assert.equal(prompt.querySelector("div,p"), null, "残留 <p> 应被规整");
-  assert.equal(context.selectedScheduledAt, null, "被剪掉的定时标签不得复活");
-  assert.equal(prompt.querySelector(".inline-scheduled"), null, "DOM 中不得复活已删定时标签");
-
-  // 4) 仅剩目标标签而正文被原生剪切清空时应标记 goal-only；剪切后末尾留有换行时应维持 <br data-prompt-tail>。
-  context.setSelectedGoal({ prompt: "goal" });
-  context.writePromptContent(prompt, "body");
-  const keptGoal = prompt.querySelector(".inline-goal");
-  prompt.replaceChildren(keptGoal);
-  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
-  assert.equal(prompt.classList.contains("goal-only"), true, "剪空正文仅剩目标标签时应进入 goal-only 状态");
-  context.setSelectedGoal(null);
-  context.writePromptContent(prompt, "line1\nline2");
-  const lineBreak = document.createElement("br");
-  lineBreak.dataset.promptLineBreak = "";
-  prompt.replaceChildren(document.createTextNode("line1"), lineBreak);
-  prompt.oninput({ inputType: "deleteByCut", isTrusted: true });
-  assert.equal(context.promptPlainText(prompt), "line1\n");
-  assert.ok(prompt.querySelector("br[data-prompt-tail]"), "原生剪切后末尾为换行时须保留尾部占位 <br>");
-
-  // 5) 绕过 onpaste 的原生单行粘贴及组合态原生换行（均未带 _elvesCanonicalUpdated）不得被旧规范文本回滚。
-  context.writePromptContent(prompt, "old");
-  prompt.replaceChildren(document.createTextNode("old+pasted"));
-  prompt.oninput({ inputType: "insertFromPaste", isTrusted: true });
-  assert.equal(context.promptPlainText(prompt), "old+pasted");
-
-  context.writePromptContent(prompt, "before");
-  const composingBr = document.createElement("br");
-  prompt.replaceChildren(document.createTextNode("before"), composingBr);
-  prompt.oninput({ inputType: "insertParagraph", isComposing: true, isTrusted: true });
-  assert.equal(context.promptPlainText(prompt), "before\n", "组合态原生 insertParagraph 不得保留过期规范文本");
-
-  // 6) 右键菜单经 setRangeText 更新规范文本后派发的合成事件（_elvesCanonicalUpdated === true）仍保留新规范文本。
-  context.writePromptContent(prompt, "line1\nline2");
-  prompt.oninput({ inputType: "deleteByCut", isTrusted: false, _elvesCanonicalUpdated: true });
-  assert.equal(context.promptPlainText(prompt), "line1\nline2");
+  const promptEditorSrc = await readFile(new URL("../assets/harness/features/composer/prompt-editor.js", import.meta.url), "utf8");
+  assert.doesNotMatch(promptEditorSrc, /_elvesCanonicalText/, "切换 ProseMirror 后不得保留旁路 _elvesCanonicalText 缓存");
 });
 
 test("编辑区加号保持正常前景色和交互背景，提示词优化始终使用同一个彩色图标", async () => {
@@ -24825,16 +24709,16 @@ function claudeSlashMenuHarness() {
     privateInputScope: value => value?.device.id, optionalCachedRead: promise => promise,
     cacheDisplayData: (...values) => writes.push(values), setTimeout: () => 1, clearTimeout() {},
     editingMessage: null, editingQueuedMessage: null, threadReadOnly: () => false,
+    queueCapability: () => true,
     compactCommandAvailable: () => true, goalComposerReason: () => "",
     threadForkAllowed: () => false, forkAvailable: () => false, serviceSideThread: () => false, temporarySideThread: () => false,
-    compactCommandMatches: query => ["compact", "压缩"].some(value => value.includes(query)),
-    goalCommandMatches: query => ["goal", "目标"].some(value => value.includes(query)),
-    skillIdentity: skill => `${skill.name}\0${skill.path}`, skillVisibleName: skill => skill.name,
+    skillIdentity: skill => `${skill.name}\0${skill.path}`,
     currentThreadDisplay: () => null, contextUsage: () => null, compactUsageDescription: () => "",
     compactCommandIcon: () => element("span"), goalComposerIcon: () => element("span"),
     activatePromptOptimization() {},
     selectCompactCommand() {}, selectGoalCommand() {},
-    closePopup() {}, closeContextUsageTip() {}, fitComposerMenu() {},
+    closePopup() {}, closeContextUsageTip() {}, closeClaudeUsageTip() {}, claudeUsageState: { tip: null },
+    fitComposerMenu() {},
     closeSkillMenu: () => { menu.hidden = true; },
     closeComposerMenus: () => { menu.hidden = true; },
     updateComposer() {}, scheduleMessages() {}, rememberDraft() {}, notice() {},
@@ -24844,7 +24728,9 @@ function claudeSlashMenuHarness() {
     },
   });
   vm.runInContext([
-    sourceSection("function promptOptimizationCommandMatches(", "function compactCommandIcon("),
+    sourceSection("function skillVisibleName(skill) {", "const goalPromptTokenKey"),
+    sourceSection("function compactCommandMatches(", "function compactCommandIcon("),
+    sourceSection("function goalCommandMatches(", "function goalRecordThreadId("),
     sourceSection("function promptOptimizationIcon(", "function icon("),
     sourceSection("function promptOptimizationCommandIcon(", "function goalComposerIcon("),
     sourceSection("\nfunction moveSlashIndex(entries, offset) {", "function cat"),
@@ -24853,15 +24739,19 @@ function claudeSlashMenuHarness() {
     `(() => {
       const prompt = $("#prompt"), skillMenu = $("#skill-menu"), optimizeBtn = $("#prompt-optimize");
       const skillMenuId = "skill-menu", contextInfoBtn = null, contextUsageTip = null;
-      const capabilities = { allowCreating: true, allowFork: true, fullGoalControls: true };
+      const pane = { id: "main", visible: true, bindingEpoch: 1 };
+      const capabilities = { allowCreating: true, allowFork: true, fullGoalControls: true, allowEdit: true, queuedEdit: true };
       const state = {
         get selectedSkills() { return selectedSkills; },
         set selectedSkills(v) { selectedSkills = v; },
         get selectedGoal() { return selectedGoal; },
         set selectedGoal(v) { selectedGoal = v; },
-        get selectedScheduledAt() { return null; },
-        set selectedScheduledAt(_v) {},
+        get selectedScheduledAt() { return globalThis.selectedScheduledAt ?? null; },
+        set selectedScheduledAt(v) { globalThis.selectedScheduledAt = v; },
       };
+      let suppressedSlash = null;
+      const isDisposed = () => false;
+      const getDraftKey = () => globalThis.draftKeyOverride ?? (creating ? "new" : (selectedId || ""));
       const currentThreadId = () => selectedId;
       const creatingNow = () => creating === true;
       const activeThread = () => (typeof thread !== "undefined" ? thread : null);
@@ -24869,25 +24759,59 @@ function claudeSlashMenuHarness() {
       const activePaneInstanceId = () => (creating ? creationInstanceId : activeInstanceId());
       const isReadOnly = () => threadReadOnly(), canTakeFocus = () => true;
       const promptPlainText = node => node?.value || "";
+      const promptSelection = node => ({ start: node?.selectionStart ?? 0, end: node?.selectionEnd ?? 0, startTokens: new Set(), endTokens: new Set() });
       const promptSkillPlacements = () => [];
+      const promptSlashSnapshot = node => node ? {
+        value: String(node.value ?? ""),
+        selectionStart: node.selectionStart,
+        selectionEnd: node.selectionEnd,
+        minStart: Number.isFinite(node._minStart) ? node._minStart : 0
+      } : null;
       const skillNodeKey = skill => skillIdentity(skill);
       const writePromptContent = (node, text) => { node.value = text; };
+      const insertPmGoalAtSlash = () => false;
       const syncSelectedSkillsFromPrompt = () => {};
-      const setPromptSelection = () => {};
+      const setPromptSelection = (node, start, end = start) => {
+        if (node) { node.selectionStart = start; node.selectionEnd = end; }
+      };
       const randomId = () => "goal-id";
       const resolveSkillCatalogTarget = () => activeSkillCatalogContext();
       const projectSelect = $("#project-select");
       const compactEntryAvailable = () => compactCommandAvailable();
-      const closeSessionSkillMenu = () => closeSkillMenu();
       const closeSessionModelMenu = () => { $("#model-settings").hidden = true; $("#model-button").setAttribute("aria-expanded", "false"); };
       const fitSessionSkillMenu = () => fitComposerMenu();
       const triggerCompaction = () => selectCompactCommand();
       const activateOptimization = () => activatePromptOptimization();
+      const loadPaneSkillChoices = (...args) => loadSkillChoices(...args);
+      ${sourceSection("  const currentSlashSuppressionScope = () =>", "  function closeSessionModelMenu() {")}
+      ${sourceSection("  function closeSessionSkillMenu() {", "  // 普通 closeMenus")}
       ${sourceSection("  function commandCapabilityContext() {", "  function compactEntryAvailable() {")}
-      ${sourceSection("  function compactEntryVisible() {", "  function updateSessionSkillMenu() {")}
+      ${sourceSection("  function compactEntryVisible() {", "  const handleDocumentSelectionChange =")}
+      globalThis.pane = pane;
       globalThis.slashMenuEntries = collectSlashEntries;
       globalThis.moveSlashIndex = moveSlashIndex;
       globalThis.renderSkillMenu = renderSessionSkillMenu;
+      globalThis.updateSkillMenu = updateSessionSkillMenu;
+      globalThis.closeSessionSkillMenu = closeSessionSkillMenu;
+      globalThis.handleSlashKeydown = handleSlashKeydown;
+      globalThis.recordEscapedSlash = () => recordEscapedSlash(readLiveSlashContext().rawQuery);
+      globalThis.resetSlashSuppression = resetSlashSuppression;
+      globalThis.getSuppressedSlash = () => suppressedSlash;
+      globalThis.triggerSkillsUpdated = (scope = "") => {
+        if (isDisposed() || !pane.visible) return;
+        if (scope) {
+          const targetScope = resolveSkillCatalogTarget()?.scope || "";
+          if (!targetScope || skillScopeKey(targetScope) !== skillScopeKey(scope)) return;
+        }
+        if (isSlashContextBlocked() || document.activeElement !== prompt) {
+          if (!skillMenu.hidden) closeSessionSkillMenu();
+          return;
+        }
+        const activeQuery = readActiveSlashQuery();
+        if (!skillMenu.hidden || activeQuery) {
+          renderSessionSkillMenu("", { query: activeQuery });
+        }
+      };
       globalThis.selectSkill = skill => applySessionSlashEntry({ type: "skill", enabled: true, skill });
       globalThis.selectPromptOptimizationCommand = () => {
         const entry = collectSlashEntries().find(item => item.type === "promptOptimize");
@@ -26552,10 +26476,10 @@ test("编辑框的定时标记显示“定时发送 · 时间”，按目标标�
   });
   vm.runInContext([
     remoteSource.moduleText("features/composer/scheduled-state.js"),
-    remoteSource.section("function scheduledToken(", "function promptTokenPlacements"),
+    remoteSource.section("function createScheduledChipElement(", "const promptSchema ="),
   ].join("\n"), context);
   const today = new Date(); today.setHours(23, 5, 0, 0);
-  const token = context.scheduledToken(today.getTime());
+  const token = context.createScheduledChipElement(today.getTime());
   assert.equal(token.className, "inline-scheduled");
   assert.equal(token.contentEditable, "false");
   assert.equal(token.role, "button", "定时标签具备可点击按钮语义");
@@ -35099,14 +35023,16 @@ test("参考 Codex App：空输入按上键取回最后一条可编辑排队消�
   context.thread.capabilities = { remoteQueue: false };
   assert.equal(context.maybeEditLastQueuedMessageFromKeydown(), false);
 
-  // 校验 session-composer.js 快捷键接线（由 shell.js 挂载）：Ctrl+Z / historyUndo 回落到 undoQueuedMessageEdit，ArrowUp 调用 maybeEditLastQueuedMessageFromKeydown
-  const [shellSrc, sessionComposerSrc] = await Promise.all([
+  // 校验 session-composer.js 与 prosemirror-prompt.js 快捷键接线（由 shell.js 挂载）：Ctrl+Z / historyUndo 回落到 undoQueuedMessageEdit，ArrowUp 调用 maybeEditLastQueuedMessageFromKeydown
+  const [shellSrc, sessionComposerSrc, prosemirrorPromptSrc] = await Promise.all([
     readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/prosemirror-prompt.js", import.meta.url), "utf8"),
   ]);
   assert.match(shellSrc, /mountComposer:\s*createSessionComposer/);
-  assert.match(sessionComposerSrc, /if\s*\(capabilities\?\.queuedEdit === true && !redo\s*&&\s*!handled\s*&&\s*!event\.repeat\)\s*void undoQueuedMessageEdit\(\)/);
-  assert.match(sessionComposerSrc, /if\s*\(capabilities\?\.queuedEdit === true && undo\s*&&\s*!handled\)\s*void undoQueuedMessageEdit\(\)/);
+  assert.match(prosemirrorPromptSrc, /if\s*\(!isRedo\s*&&\s*!handled\s*&&\s*!event\.repeat\)\s*resolvedHooks\.onUndoAtEmptyHistory\(\)/);
+  assert.match(prosemirrorPromptSrc, /if\s*\(isUndo\s*&&\s*!handled\)\s*resolvedHooks\.onUndoAtEmptyHistory\(\)/);
+  assert.match(sessionComposerSrc, /onUndoAtEmptyHistory:\s*\(\)\s*=>\s*\{[\s\S]*?if\s*\(capabilities\?\.queuedEdit === true\)\s*void undoQueuedMessageEdit\(\);/);
   assert.match(sessionComposerSrc, /event\.key === "ArrowUp"[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/);
 });
 
@@ -36210,19 +36136,20 @@ test("参考 Codex App（审查回归）：逆序多 Skill 规范化后可 Ctrl+
   ].join("\n"), reorderCtx);
   assert.equal(reorderCtx.queueReorderAvailable(), false, "过滤隐藏的 editing 项后仅剩 1 条时不能启用排序");
 
-  // 3) 校验 thread-deletion.js、pending.js、session-composer.js（shell.js 挂载）、queued-edit-recovery.js 的防回归契约
-  const [delSrc, pendingSrc, shellSrc, sessionComposerSrc, recoverySrc] = await Promise.all([
+  // 3) 校验 thread-deletion.js、pending.js、session-composer.js（shell.js 挂载）、prosemirror-prompt.js、queued-edit-recovery.js 的防回归契约
+  const [delSrc, pendingSrc, shellSrc, sessionComposerSrc, prosemirrorPromptSrc, recoverySrc] = await Promise.all([
     readFile(new URL("../assets/harness/features/sidebar/thread-deletion.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/conversation/pending.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/prosemirror-prompt.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/queue/queued-edit-recovery.js", import.meta.url), "utf8"),
   ]);
   assert.match(delSrc, /queuedEditChain\(queuedEdit\)/, "删除会话必须遍历整条 previousEdit 栈清理 IDB");
   assert.doesNotMatch(pendingSrc, /queuedEditById\([^)]+\)\s*:\s*null\)\s*\|\|\s*queuedEdits\.get/, "beginQueuedEdit 失败不得回退误杀无关在编项");
   assert.match(shellSrc, /mountComposer:\s*createSessionComposer/, "主会话必须挂载统一 session-composer");
-  assert.match(sessionComposerSrc, /!redo\s*&&\s*!handled\s*&&\s*!event\.repeat/, "长按 Ctrl+Z 不得自动连环放回队列");
-  assert.match(sessionComposerSrc, /suppressHistoryBeforeInputUntil/, "keydown 与 beforeinput 须具备撤销防双触发保护");
+  assert.match(prosemirrorPromptSrc, /!isRedo\s*&&\s*!handled\s*&&\s*!event\.repeat/, "长按 Ctrl+Z 不得自动连环放回队列");
+  assert.match(prosemirrorPromptSrc, /suppressBeforeInputHistoryUntil/, "keydown 与 beforeinput 须具备撤销防双触发保护");
   assert.match(sessionComposerSrc, /!activePopup[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/, "打开弹窗时按上键不得穿透取回队列");
   assert.match(recoverySrc, /queueCapability\("queueEditRecovery",\s*threadId\)/, "恢复控件须按目标会话能力判定而非绑定 Codex 全局能力");
 });
@@ -43828,13 +43755,8 @@ test("UI-006: Slash 抑制状态（Esc 退格恢复与 Claude/Antigravity 插入
   r = rules.evaluateSlashSuppression(committed, rules.readSlashQuery(promptOf("/open-item ")), { promptText: "/open-item ", scope: "s2" });
   assert.equal(r.blocked, false, "切换会话/草稿时自动清理抑制状态");
 
-  // 3) 端到端整合菜单采集与排序（使用真实 readSlashQuery + skillVisibleName）
+  // 3) 端到端整合菜单采集与排序（使用真实 readSlashQuery + skillVisibleName + 真实控制器抑制逻辑）
   const h = claudeSlashMenuHarness(), c = h.context;
-  c.skillVisibleName = skill => {
-    const name = String(skill?.name || "").trim();
-    return name.split(":").map(part => part.split("-").filter(Boolean)
-      .map(word => word[0].toLocaleUpperCase() + word.slice(1)).join(" ")).join(": ");
-  };
   c.skillScope = c.activeSkillCatalogContext().scope;
   c.skillChoices = [
     { ...h.skill("alpha-helper"), description: "Shortcut to open item view" },
@@ -43852,6 +43774,621 @@ test("UI-006: Slash 抑制状态（Esc 退格恢复与 Claude/Antigravity 插入
   for (const input of ["/prompt optimize", "/promptOptimize", "/promptoptimize"]) {
     h.prompt.value = input; h.prompt.selectionStart = h.prompt.selectionEnd = input.length;
     assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.type), ["promptOptimize"], `内置命令应命中 ${input}`);
+  }
+});
+
+test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/抑制状态机与控制器全链路", async () => {
+  const rules = await import(new URL("../assets/harness/features/composer/composer-rules.js", import.meta.url));
+  const promptOf = (value, cursor = value.length) => ({ value, selectionStart: cursor, selectionEnd: cursor });
+
+  // 1) NBSP (\u00A0) 等长归一化 + cursor 越界 clamp + `+` 字符支持 + 超长前缀窗口 O(1)
+  assert.deepEqual(
+    rules.readSlashQuery(promptOf("/open\u00A0item")),
+    { query: "open item", raw: "open item", hasTrailingSpace: false, start: 0, end: 10 },
+    "contenteditable NBSP 空格必须与普通空格等价解析"
+  );
+  assert.deepEqual(
+    rules.readSlashQuery(promptOf("/open\u00A0")),
+    { query: "open", raw: "open ", hasTrailingSpace: true, start: 0, end: 6 },
+    "尾部 NBSP 必须识别为 hasTrailingSpace"
+  );
+  assert.deepEqual(
+    rules.readSlashQuery(promptOf("/c++")),
+    { query: "c++", raw: "c++", hasTrailingSpace: false, start: 0, end: 4 },
+    "`+` 与 SLASH_SEPARATOR_RE 对齐，可作为合法查询字符"
+  );
+  assert.deepEqual(
+    rules.readSlashQuery({ value: "/open-item ", selectionStart: 12, selectionEnd: 12 }),
+    { query: "open-item", raw: "open-item ", hasTrailingSpace: true, start: 0, end: 11 },
+    "cursor 超出 value.length 时必须 clamp 到 value.length，避免 start 错位为 1 击穿抑制"
+  );
+  const longLead = `${"x".repeat(5000)} /open item`;
+  assert.deepEqual(
+    rules.readSlashQuery(promptOf(longLead)),
+    { query: "open item", raw: "open item", hasTrailingSpace: false, start: 5001, end: 5011 },
+    "超长正文尾部 O(1) 扫描窗口仍精确命中"
+  );
+  assert.equal(rules.readSlashQuery(promptOf(`${"x".repeat(5000)} /${"a".repeat(81)}`)), null, "超长正文尾部超过 80 字符的查询必须返回 null");
+
+  // 2) DP 最优性与时间复杂度（scoreOrderedTokenPrefixMatch & scoreAcronymTokenMatch）
+  assert.equal(
+    rules.scoreSlashField("a-bx-x-b-c", "a b c"),
+    31790,
+    "有序多词前缀 DP 必须选出全精确解 a,b,c 而非被错误剪枝截断为 a,bx,c"
+  );
+  const t0 = performance.now();
+  const worstTarget = "x-a-".repeat(24) + "end";
+  const worstQuery = "a-".repeat(12).slice(0, -1);
+  assert.ok(rules.scoreSlashField(worstTarget, worstQuery) >= 2000, "最坏重复词用例必须命中且保底 >= 2000");
+  assert.ok(performance.now() - t0 < 50, "有序多词前缀 DP 复杂度必须为 O(|Q|*|T|)，不得指数爆炸");
+
+  assert.ok(
+    rules.scoreSlashField("my-app-my-api", "ma") > 24000,
+    "词首缩写 DP 必须将 firstIdx=0 奖励纳入转移比较，优先匹配首词对"
+  );
+  assert.ok(
+    rules.scoreSlashField("open-item-xray-o-item-xray", "oix") > 24000,
+    "词首缩写 DP 不得因后方单字精确匹配吞掉 3000+ 首词分"
+  );
+
+  // 3) 词中子串不遮蔽后方词首、字母数字/Unicode 词界、纯分隔符保护、多词前缀高于非首词紧凑子串、描述不抢排名
+  assert.ok(
+    rules.scoreSlashField("bitem-item", "item") > 35000,
+    "词中子串 b[item] 不得遮蔽后方词首 [item]"
+  );
+  assert.ok(
+    rules.scoreSlashField("copilot-open", "op") > 35000,
+    "词中子串 c[op]ilot 不得遮蔽后方词首 [op]en"
+  );
+  assert.ok(rules.scoreSlashField("v2api", "v a") > 0 && rules.scoreSlashField("v2api", "va") > 0, "字母↔数字边界统一拆词");
+  assert.ok(rules.scoreSlashField("HTTP2Server", "h2s") > 0, "连续大写+数字+驼峰支持缩写匹配");
+  assert.ok(rules.scoreSlashField("gpt5codex", "gpt c") > 0, "数字后接小写字母支持多词匹配");
+  assert.equal(rules.scoreSlashField("überTest", "b"), rules.scoreSlashField("uberTest", "b"), "非 ASCII 拉丁字母后不得误判为词首");
+  assert.equal(rules.scoreSlashField("open-item", "-"), 0, "纯分隔符查询不得泛化命中中间连字符");
+  assert.equal(rules.scoreSlashDescription("Create a README.md file.", "."), 0, "纯分隔符查询不得泛化命中描述句号");
+  assert.ok(
+    rules.scoreSlashField("open-item-view", "op it") > rules.scoreSlashField("foo-opit", "op it"),
+    "首词起连续多词前缀必须优先于非首词紧凑子串"
+  );
+  const farGapTarget = `open-${"mid-".repeat(85)}item`;
+  assert.ok(rules.scoreSlashField(farGapTarget, "open item") >= 2000, "超多跳词名称命中必须保底 >= 2000 严高于描述兜底");
+  assert.ok(rules.scoreSlashField(farGapTarget, "oi") >= 2000, "超多跳词缩写命中必须保底 >= 2000 严高于描述兜底");
+
+  // 4) evaluateSlashSuppression & recordSlashSuppression 复合抑制状态机边界
+  let sup = rules.recordSlashSuppression(null, { reason: "committed", start: 0, prefix: "/open-item ", scope: "s1" });
+  // 4a) 前文补字 / 定时发送插入前导空格 -> 自动重定位 start，继续抑制不复弹
+  let r = rules.evaluateSlashSuppression(sup, rules.readSlashQuery(promptOf("请帮我 /open-item 123")), { promptText: "请帮我 /open-item 123", scope: "s1" });
+  assert.equal(r.blocked, true, "前文补字后已提交命令自动重定位，续写参数不复弹");
+  sup = r.nextSuppressed;
+  r = rules.evaluateSlashSuppression(sup, rules.readSlashQuery(promptOf(" /open-item\u00A0123")), { promptText: " /open-item\u00A0123", scope: "s1" });
+  assert.equal(r.blocked, true, "定时前导空格 + NBSP 仍保持已提交命令抑制");
+  // 4b) 光标移入已提交命令名内部 -> 不阻塞，允许用户修改命令名恢复联想
+  r = rules.evaluateSlashSuppression(sup, rules.readSlashQuery(promptOf(" /open-item 123", 7)), { promptText: " /open-item 123", scope: "s1" });
+  assert.equal(r.blocked, false, "光标移入命令名内部（/open-|item ）必须解除阻塞允许重新联想");
+  assert.ok(r.nextSuppressed, "光标移入内部但未破坏原文时保留 committed 记录");
+  // 4c) 多条 committed 与 escaped 共存互不覆盖
+  sup = rules.recordSlashSuppression(null, { reason: "committed", start: 0, prefix: "/open-item ", scope: "s1" });
+  sup = rules.recordSlashSuppression(sup, { reason: "committed", start: 15, prefix: "/create-readme ", scope: "s1" });
+  sup = rules.recordSlashSuppression(sup, { reason: "escaped", start: 34, queryRaw: "foo", scope: "s1" });
+  const multiText = "/open-item 123 /create-readme 456 /foo";
+  assert.equal(rules.evaluateSlashSuppression(sup, rules.readSlashQuery(promptOf(multiText, 14)), { promptText: multiText, scope: "s1" }).blocked, true, "第一条 committed 移回仍抑制");
+  assert.equal(rules.evaluateSlashSuppression(sup, rules.readSlashQuery(promptOf(multiText, 33)), { promptText: multiText, scope: "s1" }).blocked, true, "第二条 committed 仍抑制");
+  assert.equal(rules.evaluateSlashSuppression(sup, rules.readSlashQuery(promptOf(multiText, 38)), { promptText: multiText, scope: "s1" }).blocked, true, "后方 escaped 与前两条 committed 共存");
+  // 4d) Esc 后 ArrowLeft 路过 `/ope|n` 不闪弹，输入 `,` / 双空格后退格仍抑制，真正删短原文才恢复
+  const escOnly = { reason: "escaped", start: 0, queryRaw: "open", scope: "s1" };
+  r = rules.evaluateSlashSuppression(escOnly, rules.readSlashQuery(promptOf("/open", 4)), { promptText: "/open", scope: "s1" });
+  assert.equal(r.blocked, true, "Esc 后按 ArrowLeft 移到 /ope|n 但原文未删短时不得沿途闪弹");
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("/open,")), { promptText: "/open,", scope: "s1" });
+  assert.ok(r.nextSuppressed, "Esc 后输入逗号导致 query=null 时原文仍在，须保留 Esc 抑制");
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("/open")), { promptText: "/open", scope: "s1" });
+  assert.equal(r.blocked, true, "退格删掉逗号回到 /open 依然保持抑制");
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("/ope")), { promptText: "/ope", scope: "s1" });
+  assert.equal(r.blocked, false, "真正把原文删短为 /ope 后解除抑制");
+  assert.equal(r.nextSuppressed, null);
+
+  // 5) ProseMirror 多段落文档下 docTokenPlacements / readPmSlashSnapshot（\uFFFC 投影）的坐标系对齐与末尾标签截断
+  const pmVendor = await import("../assets/harness/vendor/prosemirror.esm.js");
+  const skillPathMod = await import("../assets/harness/skill-path.js");
+  const pmCtx = rawVm.createContext({
+    ...pmVendor,
+    ...skillPathMod,
+    Set, Map, WeakMap, WeakSet, Array, String, Number, Math, Object, JSON, RegExp, Date, Error, Promise, Boolean,
+    element: () => ({}), icon: () => ({}), goalComposerIcon: () => ({}), scheduledTimeLabel: () => "10:00"
+  });
+  rawVm.runInContext(remoteSource.moduleText("features/composer/prosemirror-prompt.js"), pmCtx);
+  const multiDoc = pmCtx.buildDocFromParts("a\nb\n/op", [{ name: "k1", path: "/skills/k1/SKILL.md", _offset: 6 }]);
+  const placements = pmCtx.docTokenPlacements(multiDoc);
+  assert.equal(pmCtx.docToPlainText(multiDoc), "a\nb\n/op");
+  assert.equal(placements.length, 1);
+  assert.equal(placements[0].offset, 6, "docTokenPlacements 必须计入多段落换行，与 docToPlainText 严格同坐标系");
+  const multiState = pmVendor.EditorState.create({ doc: multiDoc, selection: pmVendor.TextSelection.atEnd(multiDoc) });
+  const multiSnap = pmCtx.readPmSlashSnapshot(multiState);
+  assert.equal(multiSnap.minStart, 6, "readPmSlashSnapshot 应通过 \\uFFFC 投影精准截断在芯片之后(6)，防止跨芯片匹配 /o");
+  const tailDoc = pmCtx.buildDocFromParts("/old ", [{ name: "k1", path: "/skills/k1/SKILL.md", _offset: 5 }]);
+  const tailState = pmVendor.EditorState.create({ doc: tailDoc, selection: pmVendor.TextSelection.atEnd(tailDoc) });
+  const tailSnapshot = pmCtx.readPmSlashSnapshot(tailState);
+  assert.equal(tailSnapshot.minStart, 5, "文末内联标签仍须被 \\uFFFC 投影截断，不得跨芯片匹配前面的 /old");
+
+  // 6) 控制器级回归：IME 组合态、查询变更重置 skillIndex、Shift+Enter、Antigravity 原位插入防复弹、失焦刷新不误清、/fork 拦截定时标签
+  const h = claudeSlashMenuHarness(), c = h.context;
+  c.skillScope = c.activeSkillCatalogContext().scope;
+  c.skillChoices = [
+    h.skill("alpha-helper"),
+    h.skill("open-item-details"),
+    h.skill("open-item"),
+    h.skill("create-readme")
+  ];
+  h.prompt.value = "/"; h.prompt.selectionStart = h.prompt.selectionEnd = 1;
+  c.updateSkillMenu();
+  assert.equal(h.menu.hidden, false);
+  // 下移高亮到第 3 项，再变更查询为 `/open item`，skillIndex 必须复位到 0（排首位的 Open Item）
+  c.handleSlashKeydown({ key: "ArrowDown", preventDefault() {} });
+  c.handleSlashKeydown({ key: "ArrowDown", preventDefault() {} });
+  assert.equal(c.skillIndex, 2);
+  h.prompt.value = "/open item"; h.prompt.selectionStart = h.prompt.selectionEnd = 10;
+  c.updateSkillMenu();
+  assert.equal(c.skillIndex, 0, "查询变更重排后必须重置 skillIndex 为 0，防止按 Enter 误选旧索引项");
+  // Shift+Enter 不得被斜杠菜单拦截消费
+  let shiftPrevented = false;
+  assert.equal(c.handleSlashKeydown({ key: "Enter", shiftKey: true, preventDefault() { shiftPrevented = true; } }), false);
+  assert.equal(shiftPrevented, false, "Shift+Enter 应留给编辑器换行");
+  // Esc 抑制后失焦触发后台 onSkillsUpdated 不得清空 suppressedSlash
+  c.recordEscapedSlash();
+  c.closeSessionSkillMenu();
+  assert.ok(c.getSuppressedSlash());
+  c.document.activeElement = null;
+  h.prompt.value = "/open item, extra"; h.prompt.selectionStart = h.prompt.selectionEnd = h.prompt.value.length;
+  c.triggerSkillsUpdated();
+  assert.ok(c.getSuppressedSlash(), "失焦状态下后台 onSkillsUpdated 不得调用抑制状态机误清 suppressedSlash");
+  // IME 组合态不得触发菜单或清除抑制
+  c.document.activeElement = h.prompt;
+  h.prompt.editHistory = { composing: true, commit() {} };
+  h.prompt.value = "/open you'hua"; h.prompt.selectionStart = h.prompt.selectionEnd = h.prompt.value.length;
+  c.updateSkillMenu();
+  assert.equal(h.menu.hidden, true, "IME 组合态期间菜单必须保持收起");
+  assert.ok(c.getSuppressedSlash(), "IME 组合态临时拼音串不得破坏 Esc 抑制");
+  h.prompt.editHistory = { composing: false, commit() {} };
+  // Antigravity 原位插入 `/open-item ` 防复弹 + resetSlashSuppression 清理
+  c.resetSlashSuppression();
+  c.creationBackend = "antigravity";
+  c.creationInstanceId = "antigravity:local";
+  c.skillScope = c.activeSkillCatalogContext().scope;
+  c.skillChoices = [{
+    name: "open-item", command: "open-item", path: "antigravity-skill:open-item",
+    backend: "antigravity", scope: "native", description: "Open item"
+  }];
+  h.prompt.value = "/open item"; h.prompt.selectionStart = h.prompt.selectionEnd = 10;
+  c.updateSkillMenu();
+  assert.equal(h.menu.hidden, false);
+  c.handleSlashKeydown({ key: "Enter", preventDefault() {} });
+  assert.equal(h.prompt.value, "/open-item ", "Antigravity 选中应原位插入 /open-item ");
+  assert.equal(h.menu.hidden, true);
+  c.updateSkillMenu();
+  assert.equal(h.menu.hidden, true, "Antigravity 插入后 selectionchange / updateSkillMenu 不得复弹");
+  // `/fork` 存在定时标签时禁用
+  c.resetSlashSuppression();
+  c.creating = false; c.selectedId = "main"; c.threadForkAllowed = () => true; c.forkAvailable = () => true;
+  c.selectedScheduledAt = Date.now() + 60_000;
+  h.prompt.value = "/fork"; h.prompt.selectionStart = h.prompt.selectionEnd = 5;
+  const forkEntry = c.slashMenuEntries().find(item => item.type === "fork");
+  assert.equal(forkEntry?.enabled, false, "存在定时发送标签时 /fork 必须置灰禁用");
+});
+
+test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令保序配对、Esc 锚定防漂移、冷启动通知、符号字面收紧与 Unicode/迭代 DP", async () => {
+  const rules = await import("../assets/harness/features/composer/composer-rules.js");
+  const promptOf = (value, cursor = value.length) => ({ value, selectionStart: cursor, selectionEnd: cursor });
+
+  // P1-1: 非空白正文紧接内联标签后起 `/`（如 `请用[Skill]/open`）在 ProseMirror 快照和抑制状态机中识别为合法起界
+  const pmVendor = await import("../assets/harness/vendor/prosemirror.esm.js");
+  const skillPathMod = await import("../assets/harness/skill-path.js");
+  const pmCtx = rawVm.createContext({
+    ...pmVendor,
+    ...skillPathMod,
+    Set, Map, WeakMap, WeakSet, Array, String, Number, Math, Object, JSON, RegExp, Date, Error, Promise, Boolean,
+    element: () => ({}), icon: () => ({}), goalComposerIcon: () => ({}), scheduledTimeLabel: () => "10:00"
+  });
+  rawVm.runInContext(remoteSource.moduleText("features/composer/prosemirror-prompt.js"), pmCtx);
+  const chipDoc = pmCtx.buildDocFromParts("请用/open", [{ name: "k-chip", path: "/skills/k-chip/SKILL.md", _offset: 2 }]);
+  const chipState = pmVendor.EditorState.create({ doc: chipDoc, selection: pmVendor.TextSelection.atEnd(chipDoc) });
+  const chipSnap = pmCtx.readPmSlashSnapshot(chipState);
+  assert.equal(chipSnap.value, "请用/open");
+  assert.equal(chipSnap.minStart, 2);
+  assert.equal(chipSnap.tokenOffsets?.has(2), true, "readPmSlashSnapshot 必须暴露内联标签偏移集合 tokenOffsets");
+  let chipEsc = { reason: "escaped", start: 2, queryRaw: "open", tailLen: 0, scope: "s1" };
+  let r = rules.evaluateSlashSuppression(
+    chipEsc,
+    rules.readSlashQuery(promptOf("请用/open item"), { minStart: 2 }),
+    { promptText: "请用/open item", boundaryOffsets: chipSnap.tokenOffsets, scope: "s1" }
+  );
+  assert.equal(r.blocked, true, "非空白正文紧接芯片后起 /open 按 Esc 追加文本必须保持抑制");
+  assert.ok(r.nextSuppressed, "芯片边界下的 Esc 抑制不得在追加字符时被错误清零");
+  // 若在芯片后插入非空白 `x` 变为 `请用[Skill]x/open`，芯片仍在 offset 2，offset 3 不是合法斜杠边界
+  r = rules.evaluateSlashSuppression(
+    chipEsc,
+    null,
+    { promptText: "请用x/open", boundaryOffsets: chipSnap.tokenOffsets, scope: "s1" }
+  );
+  assert.equal(r.nextSuppressed, null, "芯片后插入非空白字符破坏原起界时必须解除旧 Esc 抑制");
+
+  // P1-2: 多条相同 committed 命令在前文批量粘贴或删除时按 1-to-1 保序最小代价配对，绝不碰撞丢失
+  let dupSup = rules.recordSlashSuppression(null, { reason: "committed", start: 0, prefix: "/open-item ", scope: "s1" });
+  dupSup = rules.recordSlashSuppression(dupSup, { reason: "committed", start: 11, prefix: "/open-item ", scope: "s1" });
+  const pastedText = "prefix1 /open-item /open-item "; // 位置从 [0, 11] 整体平移至 [8, 19]
+  r = rules.evaluateSlashSuppression(dupSup, rules.readSlashQuery(promptOf(pastedText, 19)), { promptText: pastedText, scope: "s1" });
+  assert.equal(r.blocked, true, "批量粘贴 8 字符后第一条同名命令仍须保持抑制");
+  assert.deepEqual(r.nextSuppressed.committed.map(item => item.start), [8, 19], "两条同名命令必须精确 1-to-1 重定位为 [8, 19] 而非双双碰撞合并到 8");
+  dupSup = r.nextSuppressed;
+  r = rules.evaluateSlashSuppression(dupSup, rules.readSlashQuery(promptOf(pastedText, pastedText.length)), { promptText: pastedText, scope: "s1" });
+  assert.equal(r.blocked, true, "批量粘贴后第二条同名命令同样必须保持抑制");
+  // 再批量删除前文 8 字符回到 `/open-item /open-item `（位置 [0, 11]）
+  const shrunkText = "/open-item /open-item ";
+  r = rules.evaluateSlashSuppression(dupSup, rules.readSlashQuery(promptOf(shrunkText, shrunkText.length)), { promptText: shrunkText, scope: "s1" });
+  assert.equal(r.blocked, true, "批量删除前文后第二条同名命令仍须保持抑制");
+  assert.deepEqual(r.nextSuppressed.committed.map(item => item.start), [0, 11], "批量删除前文后两条同名命令必须精确还原为 [0, 11] 而非碰撞丢失");
+  dupSup = r.nextSuppressed;
+  assert.equal(
+    rules.evaluateSlashSuppression(dupSup, rules.readSlashQuery(promptOf(shrunkText, 11)), { promptText: shrunkText, scope: "s1" }).blocked,
+    true,
+    "批量删除前文后第一条同名命令仍须保持抑制"
+  );
+  // 删除其中一条后，仅保留剩余一条
+  r = rules.evaluateSlashSuppression(dupSup, rules.readSlashQuery(promptOf("/open-item ", 11)), { promptText: "/open-item ", scope: "s1" });
+  assert.equal(r.nextSuppressed.committed.length, 1);
+  assert.equal(r.nextSuppressed.committed[0].start, 0);
+
+  // P1-3: Esc 抑制采用尾部锚定长度，杜绝 `/open /open` 退格漂移，同时支持空 `/` 前文插字重定位
+  const dupEsc = { reason: "escaped", start: 0, queryRaw: "open", tailLen: 6, scope: "s1" }; // 原文 "/open /open"
+  r = rules.evaluateSlashSuppression(dupEsc, rules.readSlashQuery(promptOf("/ope /open", 4)), { promptText: "/ope /open", scope: "s1" });
+  assert.equal(r.blocked, false, "/open /open 退格第一条为 /ope 后必须解除第一条抑制");
+  assert.equal(r.nextSuppressed, null, "第一条被删改后 Esc 抑制必须清空，绝不能漂移到第二条 /open");
+  const emptySlashEsc = { reason: "escaped", start: 6, queryRaw: "", tailLen: 0, scope: "s1" }; // 原文 "hello /"
+  r = rules.evaluateSlashSuppression(emptySlashEsc, rules.readSlashQuery(promptOf("hello! /")), { promptText: "hello! /", scope: "s1" });
+  assert.equal(r.blocked, true, "空 `/` 在前文插字变成 `hello! /` 后应按 tailLen 重定位保持抑制");
+  assert.equal(r.nextSuppressed.start, 7);
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("hello! /open")), { promptText: "hello! /open", scope: "s1" });
+  assert.equal(r.blocked, true, "空 `/` 重定位后继续追加字母仍保持抑制");
+  // 先追加后缀更新 tailLen，再在前文插字仍精确重定位
+  let appendEsc = { reason: "escaped", start: 0, queryRaw: "open", tailLen: 0, scope: "s1" };
+  r = rules.evaluateSlashSuppression(appendEsc, rules.readSlashQuery(promptOf("/open item")), { promptText: "/open item", scope: "s1" });
+  assert.equal(r.blocked, true);
+  assert.equal(r.nextSuppressed.tailLen, 5, "同起点追加输入必须刷新 tailLen");
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("hi /open item")), { promptText: "hi /open item", scope: "s1" });
+  assert.equal(r.blocked, true, "刷新 tailLen 后再在前文插字仍精确保持 Esc 抑制");
+  assert.equal(r.nextSuppressed.start, 3);
+
+  // P1-4: loadSkillChoices 冷启动命中新鲜缓存后必须广播 notifyAllPanesSkillsUpdated(scope)
+  const notifiedScopes = [];
+  const loadSkillCtx = nodeVm.createContext({
+    skillLoading: null, skillLoadVersion: 0, skillScope: "", skillChoices: [], globalSkillChoices: [],
+    skillRenderVersion: 0, skillCatalogs: new Map(), session: { id: "s1" },
+    setSkillLoadVersion: v => (loadSkillCtx.skillLoadVersion = v),
+    setSkillLoading: v => (loadSkillCtx.skillLoading = v),
+    setSkillChoices: v => (loadSkillCtx.skillChoices = v),
+    setSkillScope: v => (loadSkillCtx.skillScope = v),
+    setSkillRenderVersion: v => (loadSkillCtx.skillRenderVersion = v),
+    setAppliedSkillCatalog: v => v,
+    setAppliedGlobalSkills: v => v,
+    readMainSessionState: () => ({ selectionVersion: 1 }),
+    privateInputScope: () => "owner-1",
+    skillScopeKey: s => `k:${s}`,
+    readSkillCatalog: async () => ({ data: [{ name: "open-item", path: "/s/open-item" }], loadedAt: Date.now() }),
+    applySkillCatalog() {},
+    scheduleCatalogRefresh() {},
+    notifyAllPanesSkillsUpdated: scope => notifiedScopes.push(scope),
+    notifySidePanesSkillsUpdated: scope => notifiedScopes.push(`side:${scope}`)
+  });
+  nodeVm.runInContext(
+    sourceSection("async function loadSkillChoices(", "async function loadPaneSkillChoices("),
+    loadSkillCtx
+  );
+  await loadSkillCtx.loadSkillChoices("thread:t1", { threadId: "t1", backend: "codex" });
+  assert.deepEqual(notifiedScopes, ["thread:t1"], "loadSkillChoices 命中新鲜缓存后必须通知所有已挂载面板刷新斜杠菜单");
+
+  // P1-5: 前导符号、连续多符号或尾部 `+` 仅走字面匹配，杜绝退化为单字母误命中
+  assert.equal(rules.scoreSlashField("create-readme", "c++"), 0, "/c++ 不得退化为 /c 误命中 create-readme");
+  assert.equal(rules.scoreSlashField("create-readme", "c+"), 0, "/c+ 不得退化为 /c 误命中 create-readme");
+  assert.equal(rules.scoreSlashField("open-item", "-o"), 0, "/-o 不得退化为 /o 误命中 open-item");
+  assert.equal(rules.scoreSlashField("open-item", "+open"), 0, "/+open 不得退化为 /open 误命中 open-item");
+  assert.equal(rules.scoreSlashField("open-item", "o---"), 0, "/o--- 不得退化为 /o 误命中 open-item");
+  assert.equal(rules.scoreSlashField("open-item", "open..."), 0, "/open... 不得退化为 /open 误命中 open-item");
+  assert.equal(rules.scoreSlashField("environment", ".env"), 0, "/.env 不得退化为 /env 误命中 environment");
+  assert.ok(rules.scoreSlashField("c++-guide", "c++") >= 44000, "/c++ 必须精确前缀命中 c++-guide");
+  assert.ok(rules.scoreSlashField("learn-c++", "c++") >= 30000, "/c++ 必须命中词首 learn-c++");
+  assert.ok(rules.scoreSlashField(".env-helper", ".env") >= 44000, "/.env 必须精确前缀命中 .env-helper");
+  assert.ok(rules.scoreSlashField("open-item", "open-") >= 42000, "输入中途的单个尾连字符 /open- 仍须匹配 open-item");
+
+  // P2-2: Unicode NFD 规范化、土耳其 İ 小写长度漂移防护、超长词列迭代 DP 防栈溢出
+  assert.deepEqual(rules.tokenizeSlashText("cafe\u0301Test"), ["café", "test"], "NFD 组合音标规范化后须保持在所属词内并正确按驼峰分词");
+  assert.ok(rules.scoreSlashField("cafe\u0301-helper", "café") >= 44000, "NFD 目标名与 NFC 查询须等价前缀命中");
+  assert.ok(rules.scoreSlashField("İfoo-bar", "bar") > 35000, "toLowerCase() 引起长度变化时不得错位丢失后方词首分");
+  const hugeTarget = `${"a-".repeat(2000)}z`;
+  const hugeT0 = performance.now();
+  assert.ok(rules.scoreSlashField(hugeTarget, "a a") >= 2000, "2000 词目标运行迭代多词 DP 不得栈溢出");
+  assert.ok(rules.scoreSlashField(hugeTarget, "aa") >= 2000, "2000 词目标运行迭代缩写 DP 不得栈溢出");
+  assert.ok(performance.now() - hugeT0 < 100, "2000 词目标迭代 DP 必须快速完成");
+
+  // P2-4: 同一编辑器两处相同 `/open` 间跳转必须重置 skillIndex，且源码契约完备
+  const h = claudeSlashMenuHarness(), c = h.context;
+  c.skillScope = c.activeSkillCatalogContext().scope;
+  c.skillChoices = [h.skill("open-alpha"), h.skill("open-beta"), h.skill("open-gamma")];
+  h.prompt.value = "/open /open";
+  h.prompt.selectionStart = h.prompt.selectionEnd = 5;
+  c.updateSkillMenu();
+  c.handleSlashKeydown({ key: "ArrowDown", preventDefault() {} });
+  assert.equal(c.skillIndex, 1);
+  h.prompt.selectionStart = h.prompt.selectionEnd = 11;
+  c.updateSkillMenu();
+  assert.equal(c.skillIndex, 0, "光标跳转到正文中另一处相同 /open 起点时必须重置高亮索引为 0");
+
+  const sendSrc = await readFile(new URL("../assets/harness/features/composer/session-send-controller.js", import.meta.url), "utf8");
+  assert.match(sendSrc, /writePromptContent\(prompt,\s*prev\.originalText\);\s*if\s*\(typeof onInputReset === "function"\)\s*onInputReset\(\);/, "提示词优化恢复原文时必须重置 Slash 抑制");
+  assert.match(sendSrc, /writePromptContent\(prompt,\s*result\.text\);\s*if\s*\(typeof onInputReset === "function"\)\s*onInputReset\(\);/, "提示词优化写入新文本时必须重置 Slash 抑制");
+  const editorSrc = await readFile(new URL("../assets/harness/features/composer/prompt-editor.js", import.meta.url), "utf8");
+  assert.doesNotMatch(editorSrc, /afterSkills instanceof Set/, "promptPoint 必须使用 duck-typing 替代 instanceof Set 以兼容跨 realm");
+  const menuSrc = await readFile(new URL("../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8");
+  assert.match(menuSrc, /privateInputScope\(session\)\s*!==\s*ownerAtLoad[\s\S]*?bindingEpoch[\s\S]*?epochAtLoad[\s\S]*?skillCatalogUsable\(scopeAtLoad\)/, "异步目录加载失败回调须校验 owner、bindingEpoch 与最新可用性");
+});
+
+test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴往返解析、DOMPurify 放行、样式契约与 4.5:1 对比度", async () => {
+  const rules = await import("../assets/harness/features/composer/composer-rules.js");
+
+  // 1) normalizeSkillFilePath / canonicalSkillPathKey / isOpenableSkillPath 路径白名单与安全防护（P1-1, P1-3, P1-4）
+  assert.equal(rules.normalizeSkillFilePath("\\\\?\\C:\\Users\\demo\\.codex\\skills\\open-item\\SKILL.md"), "C:\\Users\\demo\\.codex\\skills\\open-item\\SKILL.md");
+  assert.equal(rules.normalizeSkillFilePath("//?/C:/Users/demo/.codex/skills/open-item/SKILL.md"), "C:/Users/demo/.codex/skills/open-item/SKILL.md");
+  assert.equal(rules.normalizeSkillFilePath("\\\\?\\UNC\\wsl.localhost\\Ubuntu\\home\\u\\.codex\\skills\\a\\SKILL.md"), "\\\\wsl.localhost\\Ubuntu\\home\\u\\.codex\\skills\\a\\SKILL.md");
+  assert.equal(rules.normalizeSkillFilePath("//?/UNC/wsl.localhost/Ubuntu/home/u/.codex/skills/a/SKILL.md"), "\\\\wsl.localhost/Ubuntu/home/u/.codex/skills/a/SKILL.md");
+  assert.equal(
+    rules.canonicalSkillPathKey("\\\\?\\C:\\Users\\Demo\\.codex\\skills\\foo\\SKILL.md"),
+    rules.canonicalSkillPathKey("c:/users/demo/.codex/skills/foo/SKILL.md"),
+    "Windows 斜杠方向、盘符大小写与扩展前缀必须归一到同一去重键"
+  );
+  assert.equal(rules.isOpenableSkillPath("C:/Users/demo/.codex/skills/open-item/SKILL.md"), true);
+  assert.equal(rules.isOpenableSkillPath("C:\\Users\\alice\\100%work\\C#\\.agents\\skills\\foo\\SKILL.md"), true);
+  assert.equal(rules.isOpenableSkillPath("\\\\wsl.localhost\\Ubuntu\\home\\u\\.codex\\skills\\foo\\SKILL.md"), true);
+  assert.equal(rules.isOpenableSkillPath("//wsl.localhost/Ubuntu/home/u/.codex/skills/foo/SKILL.md"), true);
+  assert.equal(rules.isOpenableSkillPath("//wsl$/Ubuntu/home/u/.codex/skills/foo/SKILL.md"), true);
+  assert.equal(rules.isOpenableSkillPath("/home/demo/.agents/skills/create-readme/SKILL.md"), true);
+  assert.equal(rules.isOpenableSkillPath("C:\\Users\\victim\\.codex\\auth.json"), false, "非 SKILL.md 文件绝不得通过可打开 Skill 路径白名单");
+  assert.equal(rules.isOpenableSkillPath("\\\\evil.host\\share\\skills\\foo\\SKILL.md"), false, "非 WSL 的普通网络 UNC 主机必须被拒绝");
+  assert.equal(rules.isOpenableSkillPath("//evil.host/share/skills/foo/SKILL.md"), false, "非 WSL 的正斜杠 UNC 主机必须被拒绝");
+  assert.equal(rules.isOpenableSkillPath("claude-skill:open-item"), false, "Claude 虚拟命令路径不得标为可打开文件");
+  assert.equal(rules.isOpenableSkillPath("antigravity-skill:open-item"), false, "Antigravity 虚拟命令路径不得标为可打开文件");
+  assert.equal(rules.isOpenableSkillPath("https://evil.example/SKILL.md"), false, "网络 URL 不得作为本地 Skill 文件打开");
+  assert.equal(rules.isOpenableSkillPath("file:///C:/Users/demo/.codex/skills/a/SKILL.md"), false, "未解码 file: URI 不得绕过白名单");
+  assert.equal(rules.isOpenableSkillPath("ftp://host/SKILL.md"), false);
+  assert.equal(rules.isOpenableSkillPath("smb://host/share/SKILL.md"), false);
+  assert.equal(rules.isOpenableSkillPath("vscode://file/C:/SKILL.md"), false);
+  assert.equal(rules.isOpenableSkillPath("javascript:alert(1)/SKILL.md"), false);
+  assert.equal(rules.isOpenableSkillPath("relative/dir/SKILL.md"), false, "相对路径不得直接通过绝对路径白名单");
+  assert.equal(rules.isOpenableSkillPath("C:/Users/demo/.codex/../secret/SKILL.md"), false, "包含 .. 路径穿越段必须被拒绝");
+  assert.equal(rules.isOpenableSkillPath("SKILL.md"), false, "无目录的纯文件名不得作为本地 Skill 文件打开");
+
+  // 2) parsePastedCodexSkills 纯文本 Markdown 往返解析、file:/// 安全解码与误匹配防护
+  const plainParsed = rules.parsePastedCodexSkills({
+    plain: "请用 [$open-item](C:/Users/demo/.codex/skills/open-item/SKILL.md) 和 [$create-readme](</home/my user/.agents/skills/create-readme/SKILL.md>) 及 [$git:commit](file:///C:/Users/demo/.codex/skills/git/SKILL.md) 整理"
+  });
+  assert.ok(plainParsed);
+  assert.equal(plainParsed.text, "请用  和  及  整理");
+  assert.deepEqual(plainParsed.skills, [
+    { name: "open-item", path: "C:/Users/demo/.codex/skills/open-item/SKILL.md", _offset: 3 },
+    { name: "create-readme", path: "/home/my user/.agents/skills/create-readme/SKILL.md", _offset: 6 },
+    { name: "git:commit", path: "C:/Users/demo/.codex/skills/git/SKILL.md", _offset: 9 }
+  ]);
+  assert.equal(rules.parsePastedCodexSkills({ plain: "价格 [$100](https://example.com/SKILL.md)" }), null, "网络链接与金额写法不得误解析");
+  assert.equal(rules.parsePastedCodexSkills({ plain: "文档 [$readme](C:/repo/README.md)" }), null, "非 SKILL.md 链接不得误解析为 Skill");
+  assert.equal(rules.parsePastedCodexSkills({ plain: "远程 [$evil](file://evil.host/share/SKILL.md)" }), null, "非 localhost 的远程 file:// 必须拒绝");
+
+  // 3) parsePastedCodexSkills HTML 解析（含首段仅 Skill 保留块级换行、伪造外部 HTML 拦截、非 SKILL.md 拦截与半选降级）
+  const prevDOMParser = globalThis.DOMParser;
+  try {
+    const mkText = data => ({ nodeType: 3, data });
+    const mkEl = (tagName, attrs = {}, children = []) => ({
+      nodeType: 1, tagName,
+      classList: { contains: cls => String(attrs.class || "").split(/\s+/).includes(cls) },
+      hasAttribute: name => Object.hasOwn(attrs, name),
+      getAttribute: name => (Object.hasOwn(attrs, name) ? attrs[name] : null),
+      childNodes: children,
+      get textContent() { return children.map(c => c.nodeType === 3 ? c.data : c.textContent).join(""); }
+    });
+    const fakeBodies = new Map([
+      ["bubble-full", mkEl("BODY", {}, [
+        mkEl("P", {}, [
+          mkText("请先用 "),
+          mkEl("SPAN", {
+            class: "inline-skill message-skill",
+            "data-skill-name": "open-item",
+            "data-skill-path": "/workspace/skills/open-item/SKILL.md",
+            "data-skill-display-name": "Open Item"
+          }, [mkText("Open Item")]),
+          mkText(" 检查")
+        ]),
+        mkEl("P", {}, [mkText("第二段")])
+      ])],
+      ["bubble-skill-only-para", mkEl("BODY", {}, [
+        mkEl("P", {}, [
+          mkEl("SPAN", {
+            class: "inline-skill message-skill",
+            "data-skill-name": "open-item",
+            "data-skill-path": "/workspace/skills/open-item/SKILL.md",
+            "data-skill-display-name": "Open Item"
+          }, [mkText("Open Item")])
+        ]),
+        mkEl("P", {}, [mkText("第二段")])
+      ])],
+      ["bubble-partial", mkEl("BODY", {}, [
+        mkEl("SPAN", {
+          class: "inline-skill message-skill",
+          "data-skill-name": "open-item",
+          "data-skill-path": "/workspace/skills/open-item/SKILL.md",
+          "data-skill-display-name": "Open Item"
+        }, [mkText("Open")])
+      ])],
+      ["forged-no-marker", mkEl("BODY", {}, [
+        mkEl("SPAN", {
+          "data-skill-name": "steal",
+          "data-skill-path": "C:\\Users\\victim\\.codex\\skills\\a\\SKILL.md",
+          "data-skill-display-name": "Steal"
+        }, [mkText("Steal")])
+      ])],
+      ["marked-list-breaks", mkEl("BODY", {}, [
+        mkEl("UL", {}, [
+          mkText("\n"),
+          mkEl("LI", {}, [
+            mkEl("SPAN", {
+              class: "inline-skill message-skill",
+              "data-skill-name": "open-item",
+              "data-skill-path": "/workspace/skills/open-item/SKILL.md",
+              "data-skill-display-name": "Open Item"
+            }, [mkText("Open Item")]),
+            mkText(" item1")
+          ]),
+          mkText("\n"),
+          mkEl("LI", {}, [mkText("item2")]),
+          mkText("\n")
+        ]),
+        mkText("\n")
+      ])],
+      ["forged-non-skillmd", mkEl("BODY", {}, [
+        mkEl("SPAN", {
+          class: "inline-skill",
+          "data-skill-name": "auth",
+          "data-skill-path": "C:\\Users\\victim\\.codex\\auth.json",
+          "data-skill-display-name": "Helper"
+        }, [mkText("Helper")])
+      ])]
+    ]);
+    globalThis.DOMParser = class {
+      parseFromString(html) {
+        const key = [...fakeBodies.keys()].find(k => html.includes(k)) || "bubble-full";
+        return { body: fakeBodies.get(key) };
+      }
+    };
+    const htmlParsed = rules.parsePastedCodexSkills({ html: "<!--bubble-full-->data-skill-path" });
+    assert.ok(htmlParsed);
+    assert.equal(htmlParsed.text, "请先用  检查\n第二段");
+    assert.deepEqual(htmlParsed.skills, [
+      { name: "open-item", path: "/workspace/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 4 }
+    ]);
+    const skillOnlyPara = rules.parsePastedCodexSkills({ html: "<!--bubble-skill-only-para-->data-skill-path" });
+    assert.ok(skillOnlyPara);
+    assert.equal(skillOnlyPara.text, "\n第二段", "首段仅含 Skill 时必须保留段落间块级换行");
+    assert.deepEqual(skillOnlyPara.skills, [
+      { name: "open-item", path: "/workspace/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 0 }
+    ]);
+    assert.equal(
+      rules.parsePastedCodexSkills({ html: "<!--bubble-partial-->data-skill-path" }),
+      null,
+      "在用户气泡中仅半选标签部分文字时不得误还原为完整 Skill 标签"
+    );
+    assert.equal(
+      rules.parsePastedCodexSkills({ html: "<!--forged-no-marker-->data-skill-path" }),
+      null,
+      "外部网页无本产品 Skill 标记的节点不得被还原为 Skill 标签"
+    );
+    assert.equal(
+      rules.parsePastedCodexSkills({ html: "<!--forged-non-skillmd-->data-skill-path" }),
+      null,
+      "非 SKILL.md 路径（如 auth.json）绝不得被还原为 Skill 标签"
+    );
+    const markedList = rules.parsePastedCodexSkills({ html: "<!--marked-list-breaks-->data-skill-path" });
+    assert.ok(markedList);
+    assert.equal(markedList.text, " item1\nitem2", "marked 块间格式化换行不得与 pendingBlockBreak 重复叠加造成首尾空行或双换行");
+    assert.deepEqual(markedList.skills, [
+      { name: "open-item", path: "/workspace/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 0 }
+    ]);
+  } finally {
+    if (prevDOMParser === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = prevDOMParser;
+  }
+
+  // 4) P1-2: markdown-renderer.js + DOMPurify 必须保留带冒号命名空间技能的 data-skill-name
+  const mdSrc = await readFile(new URL("../assets/harness/markdown-renderer.js", import.meta.url), "utf8");
+  assert.match(mdSrc, /ADD_URI_SAFE_ATTR:\s*\["data-local-file-path",\s*"data-skill-name"\]/, "data-skill-name 必须加入 ADD_URI_SAFE_ATTR 防止 git:commit 等冒号命名空间被 DOMPurify 清除");
+  assert.match(mdSrc, /node\?\.classList\?\.contains\?\.\("message-skill-reference"\)/, "仅允许在 .message-skill-reference 节点保留 data-skill-name");
+
+  // 4b) P2-12 & R2 P1-4: evaluateEscapedEntry 对前文含 `İ` 与查询词内部含 `İ`（如 `/İopen`）均不得漂移复弹
+  const turkishPrompt = "İ /open";
+  const turkishQuery = rules.readSlashQuery({ value: turkishPrompt, selectionStart: turkishPrompt.length, selectionEnd: turkishPrompt.length });
+  assert.equal(turkishQuery?.start, 2);
+  const turkishEsc = rules.evaluateSlashSuppression(
+    { reason: "escaped", start: 2, queryRaw: "open", tailLen: 0, scope: "s1" },
+    turkishQuery,
+    { promptText: turkishPrompt, scope: "s1" }
+  );
+  assert.equal(turkishEsc.blocked, true, "含 İ 的原文按 Esc 后不得因 toLowerCase 变长导致起点漂移复弹");
+  const innerTurkish = "/İopen";
+  const innerTurkishQuery = rules.readSlashQuery({ value: innerTurkish, selectionStart: innerTurkish.length, selectionEnd: innerTurkish.length });
+  const innerEsc1 = rules.evaluateSlashSuppression(
+    { reason: "escaped", start: 0, queryRaw: "İopen", rawLen: 6, tailLen: 0, scope: "s1" },
+    innerTurkishQuery,
+    { promptText: innerTurkish, scope: "s1" }
+  );
+  assert.equal(innerEsc1.blocked, true, "查询词内部含 İ（/İopen）按 Esc 后必须保持抑制");
+  const innerEsc2 = rules.evaluateSlashSuppression(
+    innerEsc1.nextSuppressed,
+    rules.readSlashQuery({ value: "hi /İopen", selectionStart: 9, selectionEnd: 9 }),
+    { promptText: "hi /İopen", scope: "s1" }
+  );
+  assert.equal(innerEsc2.blocked, true, "查询词内部含 İ 前文插字后须按原串长度精确重定位保持抑制");
+  const innerEsc3 = rules.evaluateSlashSuppression(
+    innerEsc2.nextSuppressed,
+    rules.readSlashQuery({ value: "hi /İopenx", selectionStart: 10, selectionEnd: 10 }),
+    { promptText: "hi /İopenx", scope: "s1" }
+  );
+  assert.equal(innerEsc3.blocked, true, "查询词内部含 İ 重定位后再尾部追加仍须保持抑制");
+
+  // 4c) P1-1 / R2 P1-1~P1-3 / P2-1 / P2-10 与单源 skill-path.js 源码契约验收
+  const skillPathSrc = await readFile(new URL("../assets/harness/skill-path.js", import.meta.url), "utf8");
+  assert.match(skillPathSrc, /if \(decodeUri \|\| \/\^file:\/i\.test\(path\)\)/, "单源 skill-path.js 的 resolveMessageSkillPath 不得对原生 skill.path 无条件 decodeURIComponent 篡改字面 %20");
+  assert.match(skillPathSrc, /if \(\/\^\\\/\\\/localhost\(\?=\\\/\)\/i\.test\(rest\)\)/, "单源 skill-path.js 的 decodeLocalSkillUri 必须剥离 file://localhost/ 主机名");
+  const localFilesSrc = await readFile(new URL("../assets/harness/features/local-files.js", import.meta.url), "utf8");
+  assert.match(localFilesSrc, /from "\.\.\/skill-path\.js"/, "local-files.js 必须直接复用单源 skill-path.js");
+  assert.match(localFilesSrc, /const openSkillFile = \(path, owner = currentOwner\(\)\) =>/, "localFileReferenceActions 须提供专用 openSkillFile 绕过 URL 解析并校验 SKILL.md");
+  const userContentSrc = await readFile(new URL("../assets/harness/features/messages/user-content.js", import.meta.url), "utf8");
+  assert.match(userContentSrc, /from "\.\.\/\.\.\/skill-path\.js"/, "user-content.js 必须直接复用单源 skill-path.js");
+  assert.match(userContentSrc, /resolveMessageSkillPath\(value,\s*options\)/, "user-content.js 的 messageSkillPath 须委托单源 resolveMessageSkillPath");
+  const markdownRendererSrc = await readFile(new URL("../assets/harness/markdown-renderer.js", import.meta.url), "utf8");
+  assert.match(markdownRendererSrc, /from "\.\/skill-path\.js"/, "markdown-renderer.js 必须直接复用单源 skill-path.js");
+  const attachmentsSrc = await readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8");
+  assert.match(attachmentsSrc, /if \(\(text \|\| html\) && !fileTransfer \|\| onlyImages\) return false;/, "桌面端 handleLocalPaste 须放行纯 text/html 粘贴");
+  const ctxMenuSrc = await readFile(new URL("../assets/harness/ui/text-context-menu.js", import.meta.url), "utf8");
+  assert.match(ctxMenuSrc, /function isDisabledEditable\(element\)/, "右键菜单必须识别并阻断禁用态编辑框");
+  assert.match(ctxMenuSrc, /serializeRichSkillSelection\(selection\.getRangeAt\(0\)\)/, "历史气泡右键复制须序列化 .message-skill 富文本 HTML");
+  const composerSrc = await readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
+  assert.match(composerSrc, /pane\.bindingEpoch !== cutEpoch[\s\S]*?getOwnerScope\(\) !== cutOwner/, "右键剪切跨 await 须校验 bindingEpoch 与 ownerScope");
+  assert.match(composerSrc, /pane\.bindingEpoch !== pasteEpoch[\s\S]*?activePaneBackend\(\) !== pasteBackend/, "右键粘贴跨 await 须校验 bindingEpoch 与后端一致性并阻止泄漏 result.text");
+
+  // 5) style.css 视觉与交互契约（含静态暗色主题兜底、无假间距、手型光标、禁用态禁止光标、悬停虚线下划线、--skill-text）
+  const cssText = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(cssText, /@property --skill-text\{syntax:"<color>";inherits:true;initial-value:#2563a6\}/);
+  assert.match(cssText, /:root:not\(\[data-theme=light\]\)\{[^}]*--skill-text:#75b7ef\}/, "系统暗色静态兜底须包含 --skill-text");
+  assert.match(cssText, /:root\[data-theme=dark\]\{[^}]*--skill-text:#75b7ef\}/, "手动暗色静态兜底须包含 --skill-text");
+  assert.match(cssText, /\.inline-skill,\.inline-goal,\.inline-scheduled\{[^}]*color:var\(--skill-text,var\(--skill\)\)/);
+  assert.match(cssText, /\.inline-skill\{margin-right:0\}/, ".inline-skill 应去掉固定 0.3em 假间距改由真实尾空格承担间距");
+  assert.match(cssText, /\.prompt-editor:not\(\[aria-disabled=true\]\)\s+\.inline-skill\[data-skill-openable=true\],\.message-skill\[data-skill-interactive=true\]\{cursor:pointer\}/);
+  assert.match(cssText, /\.prompt-editor\[aria-disabled=true\]\s+\.inline-skill\[data-skill-openable=true\]\{cursor:not-allowed\}/);
+  assert.match(cssText, /text-decoration:underline dashed \.5px currentColor;text-underline-offset:2px/);
+
+  // 6) --skill-text 在内置亮/暗及典型自定义主题下的编辑框底色与用户气泡实底色均满足 WCAG AA 4.5:1
+  const loadedThemeSource = await loadHarnessAppSource();
+  const themeApi = nodeVm.runInNewContext(
+    `(() => {\n${loadedThemeSource.themeFilesBootstrapCode()}\n${loadedThemeSource.moduleText("features/appearance/theme.js")}\nreturn { appearanceThemes, appearanceThemeColors, appearanceContrastRatio, mixColor };\n})()`,
+    { recordDiagnostic() {}, isAndroidContainer: () => false }
+  );
+  const themeCases = [
+    ...Object.entries(themeApi.appearanceThemes).flatMap(([name, preset]) =>
+      ["light", "dark"].map(mode => ({ label: `${name}/${mode}`, mode, palette: preset.colors[mode] }))
+    ),
+    { label: "custom-warm-light", mode: "light", palette: { background: "#f5e6d8", foreground: "#2c1f14", accent: "#0078d4", contrast: 45 } },
+    { label: "custom-slate-dark", mode: "dark", palette: { background: "#2a313c", foreground: "#dde4ee", accent: "#60a5fa", contrast: 60 } }
+  ];
+  for (const { label, mode, palette } of themeCases) {
+    const colors = themeApi.appearanceThemeColors(mode, palette);
+    const bubbleSolid = themeApi.mixColor(palette.background, palette.foreground, .05);
+    const bubbleRatio = themeApi.appearanceContrastRatio(colors["skill-text"], bubbleSolid);
+    const composerRatio = themeApi.appearanceContrastRatio(colors["skill-text"], colors["composer-bg"]);
+    assert.ok(bubbleRatio >= 4.5, `${label} 下 --skill-text (${colors["skill-text"]}) 在用户气泡底色 ${bubbleSolid} 对比度应 >= 4.5:1，实测 ${bubbleRatio.toFixed(2)}`);
+    assert.ok(composerRatio >= 4.5, `${label} 下 --skill-text (${colors["skill-text"]}) 在编辑框底色 ${colors["composer-bg"]} 对比度应 >= 4.5:1，实测 ${composerRatio.toFixed(2)}`);
   }
 });
 
@@ -44402,4 +44939,317 @@ test("UI-004 审查排漏回归：定时任务新建无幽灵态、编辑保真�
   const checkSrc = await readFile(new URL("./check-harness-assets.mjs", import.meta.url), "utf8");
   assert.match(checkSrc, /duplicateEffortMapPattern/, "静态门禁必须拦截任意变量名重复定义思考深度映射字典");
   assert.match(checkSrc, /推理等级\|推理强度\|思路深度\|思考等级/, "静态门禁必须覆盖四类旧称防回流");
+});
+
+test("Codex Skill 标签第 3 轮审查排漏回归：单气泡纯文字选区、0 字符擦边空壳、WSL 正斜杠 UNC 渲染、混斜杠路径与非 BMP 大小写 Esc 抑制", async () => {
+  const rules = await import("../assets/harness/features/composer/composer-rules.js");
+  const { serializeRichSkillSelection } = await import("../assets/harness/ui/clipboard.js");
+
+  const mkText = data => ({ nodeType: 3, data, textContent: data });
+  const mkEl = (tag, attrs = {}, children = []) => {
+    const classSet = new Set(String(attrs.class || "").split(/\s+/).filter(Boolean));
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      childNodes: children,
+      parentElement: null,
+      dataset: {
+        ...(attrs["data-skill-name"] ? { skillName: attrs["data-skill-name"] } : {}),
+        ...(attrs["data-skill-path"] ? { skillPath: attrs["data-skill-path"] } : {}),
+        ...(attrs["data-skill-display-name"] ? { skillDisplayName: attrs["data-skill-display-name"] } : {})
+      },
+      classList: { contains: c => classSet.has(c) },
+      getAttribute: k => (k in attrs ? attrs[k] : null),
+      hasAttribute: k => k in attrs,
+      get textContent() { return this.childNodes.map(c => c.textContent || "").join(""); },
+      querySelector(sel) {
+        const match = node => {
+          if (!node || node.nodeType !== 1) return false;
+          if (sel === ".inline-skill-name") return node.classList.contains("inline-skill-name");
+          return (node.classList.contains("inline-skill") || node.classList.contains("message-skill")) && node.hasAttribute("data-skill-path");
+        };
+        const walk = list => {
+          for (const c of list || []) {
+            if (match(c)) return c;
+            const nested = walk(c.childNodes);
+            if (nested) return nested;
+          }
+          return null;
+        };
+        return walk(this.childNodes);
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (cur.nodeType === 1 && (cur.classList.contains("inline-skill") || cur.classList.contains("message-skill"))
+              && cur.hasAttribute("data-skill-path")) {
+            return cur;
+          }
+          cur = cur.parentElement;
+        }
+        return null;
+      }
+    };
+    for (const c of children) c.parentElement = el;
+    return el;
+  };
+
+  // 1) R3 P1-1：单气泡内双击/纯文字选中完整名称（cloneContents 仅含内层 Text，无外层 .message-skill）仍应输出富文本 Skill HTML，半选与 0 字符图标仍拒绝
+  const nameText = mkText("Open Item");
+  const nameSpan = mkEl("SPAN", { class: "inline-skill-name" }, [nameText]);
+  const iconSpan = mkEl("SPAN", { class: "inline-skill-icon" }, []);
+  const bubbleHost = mkEl("SPAN", {
+    class: "inline-skill message-skill",
+    "data-skill-name": "open-item",
+    "data-skill-path": "/workspace/skills/open-item/SKILL.md",
+    "data-skill-display-name": "Open Item"
+  }, [iconSpan, nameSpan]);
+  const fullInnerRange = {
+    collapsed: false,
+    commonAncestorContainer: nameText,
+    cloneContents: () => mkEl("DIV", {}, [mkText("Open Item")]),
+    toString: () => "Open Item"
+  };
+  const fullInnerRich = serializeRichSkillSelection(fullInnerRange);
+  assert.ok(fullInnerRich?.html?.includes('data-skill-name="open-item"'), "单气泡内纯文字全选应通过 commonAncestorContainer 还原富文本 Skill");
+  assert.equal(fullInnerRich?.plain, "Open Item");
+
+  const partialInnerRange = {
+    collapsed: false,
+    commonAncestorContainer: nameText,
+    cloneContents: () => mkEl("DIV", {}, [mkText("Open")]),
+    toString: () => "Open"
+  };
+  assert.equal(serializeRichSkillSelection(partialInnerRange), null, "单气泡内仅半选部分名称文字不得还原为完整 Skill");
+
+  const iconOnlyRange = {
+    collapsed: false,
+    commonAncestorContainer: iconSpan,
+    cloneContents: () => mkEl("DIV", {}, []),
+    toString: () => ""
+  };
+  assert.equal(serializeRichSkillSelection(iconOnlyRange), null, "单气泡内仅擦到图标 0 字符不得伪造完整 Skill");
+
+  // 2) R3 P1-2：跨节点拖选仅擦到标签前缘图标/边界产生 0 字符空壳时，序列化器与 HTML 粘贴解析器均必须跳过空壳，绝不凭空伪造整枚 Skill
+  const grazedEmptyShell = mkEl("SPAN", {
+    class: "inline-skill message-skill",
+    "data-skill-name": "open-item",
+    "data-skill-path": "/workspace/skills/open-item/SKILL.md",
+    "data-skill-display-name": "Open Item"
+  }, [mkEl("SPAN", { class: "inline-skill-icon" }, [])]);
+  const grazedRange = {
+    collapsed: false,
+    commonAncestorContainer: mkEl("P", {}, []),
+    cloneContents: () => mkEl("DIV", {}, [mkText("hello "), grazedEmptyShell]),
+    toString: () => "hello "
+  };
+  assert.equal(serializeRichSkillSelection(grazedRange), null, "跨节点拖选仅擦到 .message-skill 图标 0 字符空壳时必须返回 null，不得伪造整枚 Skill");
+
+  const prevDOMParser = globalThis.DOMParser;
+  try {
+    globalThis.DOMParser = class {
+      parseFromString() {
+        return { body: mkEl("BODY", {}, [mkText("hello "), grazedEmptyShell]) };
+      }
+    };
+    assert.equal(
+      rules.parsePastedCodexSkills({ html: "<!--grazed-->data-skill-path" }),
+      null,
+      "HTML 粘贴遇到 0 字符 .message-skill 图标空壳时必须跳过，不得伪造 Skill 标签"
+    );
+  } finally {
+    if (prevDOMParser === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = prevDOMParser;
+  }
+
+  // 3) R3 P1-3：markdown-renderer.js 的 isLocalReference 与 userMessage 渲染必须放行 4 种正斜杠 WSL UNC / Windows 扩展路径，并继续拒绝任意 //evil.host
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = { addEventListener() {}, querySelectorAll: () => [] };
+  globalThis.window = { dispatchEvent() {}, addEventListener() {} };
+  try {
+    const { marked, Marked, Renderer } = await import("../assets/harness/vendor/marked.esm.js");
+    const { createMarkdownRenderer } = await import("../assets/harness/markdown-renderer.js");
+    const mockPurify = () => ({ addHook() {}, sanitize: s => s });
+    const { markdown } = createMarkdownRenderer({ marked, Marked, Renderer, createDOMPurify: mockPurify });
+    const matchedHrefs = [];
+    const skillLink = (href, text) => {
+      matchedHrefs.push(href);
+      return { name: "review", path: href, displayName: text.replace(/^\$/, "") };
+    };
+    const validPaths = [
+      "//wsl.localhost/Ubuntu/home/u/.codex/skills/review/SKILL.md",
+      "//wsl$/Ubuntu/home/u/.codex/skills/review/SKILL.md",
+      "//?/C:/Users/demo/.codex/skills/review/SKILL.md",
+      "//?/UNC/wsl.localhost/Ubuntu/home/u/.codex/skills/review/SKILL.md"
+    ];
+    for (const p of validPaths) {
+      const rendered = markdown(`[$review](${p})`, [], { userMessage: true, skillLink });
+      assert.match(rendered, /class="message-skill-reference"/, `用户消息中合法 Skill 路径 ${p} 应进入 skillLink 并渲染为气泡标签`);
+    }
+    assert.deepEqual(matchedHrefs, validPaths);
+    for (const bad of ["//evil.host/share/SKILL.md", "//?/UNC/evil.host/share/SKILL.md"]) {
+      matchedHrefs.length = 0;
+      const rendered = markdown(`[$review](${bad})`, [], { userMessage: true, skillLink });
+      assert.equal(matchedHrefs.length, 0, `恶意共享路径 ${bad} 绝不得通过 isLocalReference 命中 skillLink`);
+      assert.doesNotMatch(rendered, /message-skill-reference/);
+    }
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+
+  // 4) R3 P2-4：POSIX_ABS_PATH_RE 必须拒绝 `/\evil.host/...` 混用反斜杠路径
+  assert.equal(rules.isOpenableSkillPath("/\\evil.host/share/SKILL.md"), false, "混用分隔符 `/\\evil.host/...` 不得借 POSIX 规则绕过 UNC 白名单");
+  assert.equal(rules.isOpenableSkillPath("/home/u/.codex/skills/review/SKILL.md"), true);
+
+  // 5) R3 P2-5：matchCaseInsensitivePrefixLength 按 Unicode 完整码点步进，非 BMP 大小写字母（如 Deseret `/𐐀open`）按 Esc 不得立即失效复弹
+  const deseretPrompt = "/𐐀open";
+  const deseretQuery = rules.readSlashQuery({ value: deseretPrompt, selectionStart: deseretPrompt.length, selectionEnd: deseretPrompt.length });
+  const deseretEsc1 = rules.evaluateSlashSuppression(
+    { reason: "escaped", start: 0, queryRaw: "𐐀open", rawLen: deseretPrompt.length, tailLen: 0, scope: "s1" },
+    deseretQuery,
+    { promptText: deseretPrompt, scope: "s1" }
+  );
+  assert.equal(deseretEsc1.blocked, true, "非 BMP 大小写字母查询 /𐐀open 按 Esc 后必须保持抑制");
+  const deseretExtended = "/𐐀open extra";
+  const deseretEsc2 = rules.evaluateSlashSuppression(
+    deseretEsc1.nextSuppressed,
+    rules.readSlashQuery({ value: deseretExtended, selectionStart: deseretExtended.length, selectionEnd: deseretExtended.length }),
+    { promptText: deseretExtended, scope: "s1" }
+  );
+  assert.equal(deseretEsc2.blocked, true, "非 BMP 查询 /𐐀open 继续追加字符后仍须保持 Esc 抑制");
+  const deseretShort = "/𐐀ope";
+  const deseretEsc3 = rules.evaluateSlashSuppression(
+    deseretEsc2.nextSuppressed,
+    rules.readSlashQuery({ value: deseretShort, selectionStart: deseretShort.length, selectionEnd: deseretShort.length }),
+    { promptText: deseretShort, scope: "s1" }
+  );
+  assert.equal(deseretEsc3.blocked, false, "非 BMP 查询退格删短后应正常恢复弹出");
+
+  // 6) 方案 A（纯 ProseMirror 内核 + 单源 skill-path.js）架构与防回归契约验收
+  const [promptEditorSrc, pmPromptSrc, menuCtrlSrc, composerR5Src] = await Promise.all([
+    readFile(new URL("../assets/harness/features/composer/prompt-editor.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/prosemirror-prompt.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8")
+  ]);
+  assert.match(promptEditorSrc, /import\s*\{\s*serializeRichSkillSelection\s*\}\s*from\s*"\.\.\/\.\.\/ui\/clipboard\.js"/, "prompt-editor.js 保留非 ProseMirror 节点回退复用 ui/clipboard.js");
+  assert.match(promptEditorSrc, /serializePmRangeForClipboard\(ctrl\.view\.state\.doc,\s*pmRange\.from,\s*pmRange\.to,\s*options\)/, "挂载 ProseMirror 时剪贴板必须直接从 AST Slice 序列化");
+  assert.doesNotMatch(promptEditorSrc, /function escapeClipboardHtml/, "prompt-editor.js 不得保留重复的旧版剪贴板 HTML 序列化副本");
+  assert.match(promptEditorSrc, /export function resolvePromptSelectionRange\(/, "prompt-editor.js 必须导出统一的 resolvePromptSelectionRange");
+  assert.match(pmPromptSrc, /textBetween\(0,\s*\$from\.parentOffset,\s*undefined,\s*"\\uFFFC"\)/, "readPmSlashSnapshot 必须使用 \\uFFFC 对象占位符投影隔离内联原子节点（对齐 Codex App TYyY.F）");
+  assert.match(pmPromptSrc, /data-composer-inline-atom-selected/, "必须通过 Decoration 插件渲染内联原子选区高亮（对齐 Codex App）");
+  assert.match(pmPromptSrc, /atom:\s*true,\s*selectable:\s*false,\s*draggable:\s*false/, "内联原子节点必须配置 atom:true, selectable:false, draggable:false");
+  assert.match(menuCtrlSrc, /snapshot\.collapsed === false \? null : readSlashQuery/, "readLiveSlashContext 在非折叠选区时必须阻断 Slash 查询");
+  assert.match(composerR5Src, /const cutRange = resolvePromptSelectionRange\(prompt, snapshot\?\.pmRange \|\| snapshot\?\.range, \{ requireNonCollapsed: true \}\)/, "handleContextMenuCut 须解析单一权威非折叠 cutRange");
+
+  // 7) ProseMirror 内核运行时单测：Schema 原子尺寸、invariantsPlugin（Goal/Scheduled 置顶唯一 + 16 项 Skill 去重截断）、AST 纯文本序列化与坐标往返
+  const pmVendor = await import("../assets/harness/vendor/prosemirror.esm.js");
+  const skillPathMod = await import("../assets/harness/skill-path.js");
+  const pmCtx = rawVm.createContext({
+    ...pmVendor,
+    ...skillPathMod,
+    Set, Map, WeakMap, WeakSet, Array, String, Number, Math, Object, JSON, RegExp, Date, Error, Promise, Boolean,
+    element: () => ({}), icon: () => ({}), goalComposerIcon: () => ({}), scheduledTimeLabel: () => "10:00"
+  });
+  const pmApi = rawVm.runInContext(`(() => {\n${remoteSource.moduleText("features/composer/prosemirror-prompt.js")}\nreturn { promptSchema, createInvariantsPlugin, sanitizePastedSlice, buildDocFromParts, extractStateFromDoc, serializePmSliceText, serializePmRangeForClipboard, docToPlainText, plainOffsetToPmPos, pmPosToPlainOffset };\n})()`, pmCtx);
+
+  const schema = pmApi.promptSchema;
+  const skillNode = schema.nodes.skillMention.create({ name: "open-item", path: "/skills/open-item/SKILL.md", displayName: "Open Item" });
+  const goalNode = schema.nodes.goalBadge.create();
+  const schedNode = schema.nodes.scheduledBadge.create({ sendAtMs: Date.now() + 60_000 });
+  assert.equal(skillNode.nodeSize, 1, "skillMention 必须是 nodeSize===1 的原子叶节点");
+  assert.equal(goalNode.nodeSize, 1, "goalBadge 必须是 nodeSize===1 的原子叶节点");
+  assert.equal(schedNode.nodeSize, 1, "scheduledBadge 必须是 nodeSize===1 的原子叶节点");
+
+  // invariantsPlugin：强行插入第 2 枚目标标签、重复 Skill 及第 17 枚 Skill，应被单次 appendTransaction 自动约束合法
+  let invState = pmVendor.EditorState.create({
+    doc: pmApi.buildDocFromParts("前文", [], true, null),
+    plugins: [pmApi.createInvariantsPlugin()]
+  });
+  // 在末尾强插第二枚 goalBadge（pos > 1）
+  invState = invState.apply(invState.tr.insert(invState.doc.content.size - 1, schema.nodes.goalBadge.create()));
+  let goalCount = 0;
+  invState.doc.descendants((node, pos) => {
+    if (node.type.name === "goalBadge") { goalCount++; assert.equal(pos, 1, "goalBadge 必须固定在首段起点 pos=1"); }
+  });
+  assert.equal(goalCount, 1, "invariantsPlugin 必须剔除重复/错位的 goalBadge");
+
+  // P0-1 回归：非 Codex 后端（allowSkills: () => false）的 invariantsPlugin 与 sanitizePastedSlice 必须强制剥离/降级 skillMention 为纯文本显示名
+  let nonCodexState = pmVendor.EditorState.create({
+    doc: pmApi.buildDocFromParts("前文 ", [], false, null),
+    plugins: [pmApi.createInvariantsPlugin({ allowSkills: () => false })]
+  });
+  nonCodexState = nonCodexState.apply(nonCodexState.tr.insert(nonCodexState.doc.content.size - 1, skillNode));
+  const nonCodexExtracted = pmApi.extractStateFromDoc(nonCodexState.doc);
+  assert.equal(nonCodexExtracted.skills.length, 0, "非 Codex 后端文档绝不得保留任何 skillMention 节点");
+  assert.equal(nonCodexExtracted.text, "前文 Open Item", "非 Codex 后端降级 skillMention 须保留可读显示名不吞字");
+  const dirtyDoc = pmApi.buildDocFromParts("测试", [{ name: "open-item", path: "/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 2 }], true, null);
+  const sanitizedSlice = pmApi.sanitizePastedSlice(dirtyDoc.slice(1, dirtyDoc.content.size - 1), false);
+  assert.equal(pmApi.serializePmSliceText(sanitizedSlice), "测试Open Item", "sanitizePastedSlice 必须剥离 goalBadge 并将非 Codex skillMention 转为纯文本");
+
+  // 批量插入 18 枚 Skill（含 1 枚路径大小写重复），应去重并截断到 16 枚上限
+  const batchSkills = [];
+  for (let i = 0; i < 17; i++) {
+    batchSkills.push(schema.nodes.skillMention.create({ name: `s-${i}`, path: `C:\\skills\\s-${i}\\SKILL.md` }));
+  }
+  batchSkills.push(schema.nodes.skillMention.create({ name: "s-0-dup", path: "c:/skills/s-0/SKILL.md" }));
+  invState = invState.apply(invState.tr.insert(invState.doc.content.size - 1, batchSkills));
+  const invExtracted = pmApi.extractStateFromDoc(invState.doc);
+  assert.equal(invExtracted.skills.length, 16, "invariantsPlugin 必须强制 16 项 Skill 上限与规范路径去重");
+
+  // AST 剪贴板纯文本序列化：返回无 $ 前缀的展示名（对齐 Codex App leafText）；P2-1 多行纯文本切片输出单换行
+  const clipDoc = pmApi.buildDocFromParts("请用  检查", [{ name: "open-item", path: "/skills/open-item/SKILL.md", displayName: "Open Item", _offset: 3 }]);
+  const clipText = pmApi.serializePmSliceText(clipDoc.slice(1, clipDoc.content.size - 1));
+  assert.equal(clipText, "请用 Open Item 检查", "clipboardTextSerializer 应以 leafText 输出人类可读显示名且无 $ 前缀");
+  assert.equal(pmApi.docToPlainText(clipDoc), "请用  检查", "docToPlainText 应剥离原子节点仅保留正文");
+  const multiPlainDoc = pmApi.buildDocFromParts("line1\nline2", [], false, null);
+  const plainClip = pmApi.serializePmRangeForClipboard(multiPlainDoc, 1, multiPlainDoc.content.size - 1, { includePlainOnly: true });
+  assert.equal(plainClip?.plainOnly, true);
+  assert.equal(plainClip?.plain, "line1\nline2", "多行纯文本右键复制须输出单换行而非双换行");
+
+  // P1-6 & 新 P1-1 回归：发送序列化自动剥离 path === "" 的失效 Skill 节点，且 matchingDraft 同步过滤失效 Skill 保证发送后正常清框并保护发后修改
+  const composerPromptFn = rawVm.runInContext(
+    `(() => {\n${sourceSection("function composerPrompt(", "function resizeEditorInput(")}\nreturn composerPrompt;\n})()`,
+    rawVm.createContext({ getMainPaneRef: () => null, readMainComposerState: () => ({ selectedSkills: [] }), Math, Number, String })
+  );
+  assert.equal(
+    composerPromptFn("请检查", [
+      { name: "broken-skill", path: "", _offset: 0 },
+      { name: "good-skill", path: "/skills/good/SKILL.md", _offset: 3 }
+    ], false),
+    "请检查 $good-skill",
+    "发送时必须剥离 path 为空的失效 Skill，避免 Rust 后端 400"
+  );
+  const matchingDraftCtx = rawVm.createContext({
+    WeakMap, Map, Set, Array, String, Number, Math, Object, JSON, Boolean,
+    submittedDrafts: new WeakMap(),
+    composerPrompt: composerPromptFn,
+    sameSkills: (l, r) => JSON.stringify(l.map(s => `${s.name}\0${s.path || ""}`)) === JSON.stringify(r.map(s => `${s.name}\0${s.path || ""}`))
+  });
+  rawVm.runInContext(sourceSection("function matchingDraft("), matchingDraftCtx);
+  const sentPayload = { prompt: "hello", skills: undefined, goalMode: false, scheduledAtMs: null, permissionMode: "configured", images: [], files: [] };
+  const unresolvedDraft = { text: "hello", skills: [{ name: "gone", path: "", _offset: 0 }], goalMode: null, scheduledAtMs: null, permissionMode: "configured", attachments: [] };
+  matchingDraftCtx.submittedDrafts.set(sentPayload, { ...unresolvedDraft, skills: unresolvedDraft.skills.map(s => ({ ...s })) });
+  assert.equal(matchingDraftCtx.matchingDraft(unresolvedDraft, sentPayload), true, "含失效 Skill 的草稿发送成功后 matchingDraft 必须返回 true 以清空输入框与草稿");
+  const editedAfterSend = { ...unresolvedDraft, skills: [{ name: "gone", path: "", _offset: 0 }, { name: "gone2", path: "", _offset: 5 }] };
+  assert.equal(matchingDraftCtx.matchingDraft(editedAfterSend, sentPayload), false, "发送后若用户新增/改动失效 Skill 不得误清草稿");
+
+  // P2-2 回归：skill-path.js 对 file: URI %2e%2e 穿越、%00 NUL 字节、POSIX 路径中混入反斜杠及根路径 /SKILL.md 均严格拦截
+  assert.equal(skillPathMod.decodeLocalSkillUri("file:///home/user/%2e%2e/etc/SKILL.md"), "", "file: URI 中的 %2e%2e 不得被 new URL 静默折叠绕过");
+  assert.equal(skillPathMod.resolveMessageSkillPath("file:///home/user/%00/SKILL.md", { decodeUri: true }), null, "解码后含 NUL 控制字节必须拒绝");
+  assert.equal(skillPathMod.isOpenableSkillPath("/home/user\\foo/SKILL.md"), false, "POSIX 绝对路径中间混入反斜杠必须拒绝");
+  assert.equal(skillPathMod.isOpenableSkillPath("/SKILL.md"), false, "无技能目录名的根路径 /SKILL.md 必须拒绝，与 resolveMessageSkillPath 保持一致");
+  const userContentCheckSrc = await readFile(new URL("../assets/harness/features/messages/user-content.js", import.meta.url), "utf8");
+  assert.match(userContentCheckSrc, /const messageSkillPathKey = path => canonicalSkillPathKey\(path\)/, "user-content.js 须复用单源 canonicalSkillPathKey");
+
+  // 坐标往返：pmPosToPlainOffset <-> plainOffsetToPmPos 在芯片前后区分清晰
+  const beforeChipPos = pmApi.plainOffsetToPmPos(clipDoc, 3, false);
+  const afterChipPos = pmApi.plainOffsetToPmPos(clipDoc, 3, true);
+  assert.equal(afterChipPos - beforeChipPos, 1, "单个 Skill 原子节点在 ProseMirror 文档坐标中精确占 1 格");
+  assert.equal(pmApi.pmPosToPlainOffset(clipDoc, beforeChipPos), 3);
+  assert.equal(pmApi.pmPosToPlainOffset(clipDoc, afterChipPos), 3);
 });

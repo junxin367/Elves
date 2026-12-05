@@ -4,7 +4,10 @@ import { composerPrompt } from "./prompt-editor.js";
 
 export function composerInputContent(draft, { goalMode = false, queueEdit = false, attachments = null } = {}) {
   const controller = attachments || (typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null);
-  const skills = (draft.skills || []).map(({ name, path }) => ({ name, path }));
+  // 对齐 Codex App：发送载荷过滤失效/无路径 Skill（path === ""），避免后端报缺 path；composerDraft 保留原样。
+  const skills = (draft.skills || [])
+    .filter(skill => Boolean(String(skill?.path || "").trim()))
+    .map(({ name, path }) => ({ name, path }));
   const images = controller?.imagesPayload?.() || [];
   const files = controller?.localInputsPayload?.() || [];
   const retainedImageSources = controller?.remoteAttachmentSources?.() || [];

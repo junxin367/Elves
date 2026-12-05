@@ -1,5 +1,6 @@
 // 用户消息内容：原生用户请求的展示文本、复制文本、消息内 Skill 与可见消息已读标记。
 
+import { canonicalSkillPathKey, resolveMessageSkillPath } from "../../skill-path.js";
 import { loadPaneSkillChoices, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { connected, session } from "../../core/state.js";
@@ -98,19 +99,10 @@ export function messageCopyText(item) {
     ? display.questionReplies.map(reply => `${reply.question.trim()}\n${reply.answer}`).join("\n\n")
     : display.text;
 }
-function messageSkillPath(value) {
-  if (typeof value !== "string") return null;
-  let path = value.trim();
-  if (!path || /[\u0000-\u001f\u007f]/u.test(path)) return null;
-  try { path = decodeURIComponent(path); } catch {}
-  path = path.replace(/\\/g, "/");
-  if (/^file:/i.test(path)) path = path.slice(5).replace(/^\/\/(?=\/|[a-z]:\/)/i, "");
-  path = path.replace(/^\/(?=[a-z]:\/)/i, "");
-  if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:\//i.test(path)) return null;
-  if (!/(?:^|\/)[^/]+\/SKILL\.md$/i.test(path)) return null;
-  return path;
+function messageSkillPath(value, options = {}) {
+  return resolveMessageSkillPath(value, options);
 }
-const messageSkillPathKey = path => /^[a-z]:\//i.test(path) || path.startsWith("//") ? path.toLocaleLowerCase() : path;
+const messageSkillPathKey = path => canonicalSkillPathKey(path);
 export function userMessageHasSkills(item) {
   if (item.type !== "userMessage" || textContent(item).trim().startsWith("<send_user_message_question_reply>")) return false;
   const display = userDisplayContent(item);
@@ -165,7 +157,7 @@ export function userMessageSkillOptions(item, threadId = readMainSessionState().
   return {
     skills: [...candidates.values()].filter(entries => entries.size === 1).map(entries => entries.values().next().value),
     skillLink: (href, label) => {
-      const path = messageSkillPath(href);
+      const path = messageSkillPath(href, { decodeUri: true });
       if (!path) return null;
       const known = byPath.get(messageSkillPathKey(path));
       if (known) return known;

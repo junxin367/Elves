@@ -105,7 +105,8 @@ export function createSessionSendController({
   canTakeFocus,
   updateComposer,
   renderPendingArea,
-  loadScheduledMessages
+  loadScheduledMessages,
+  onInputReset = null
 }) {
   const {
     prompt, optimizeBtn, fastBtn, ownershipRetryBtn, ownershipReleaseBtn,
@@ -203,9 +204,10 @@ export function createSessionSendController({
       state.selectedSkills = [];
       state.selectedGoal = null;
       state.selectedScheduledAt = null;
-      writePromptContent(prompt, "", [], false, null);
+      writePromptContent(prompt, "", [], false, null, { resetHistory: true });
       attachments.clear();
       prompt.editHistory?.reset();
+      onInputReset?.();
       return;
     }
     state.selectedSkills = Array.isArray(saved.skills) ? saved.skills.map(skill => ({ ...skill })) : [];
@@ -216,9 +218,10 @@ export function createSessionSendController({
       state.selectedModel = saved.scheduledMessage.model || "";
       state.selectedEffort = saved.scheduledMessage.reasoningEffort || "";
     }
-    writePromptContent(prompt, saved.text || "", state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt);
+    writePromptContent(prompt, saved.text || "", state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt, { resetHistory: true });
     attachments.setAttachments(Array.isArray(saved.attachments) ? saved.attachments : []);
     prompt.editHistory?.reset();
+    onInputReset?.();
     resizeEditorInput(prompt);
   }
 
@@ -274,6 +277,7 @@ export function createSessionSendController({
     writePromptContent(prompt, "", [], false, null);
     attachments.clear();
     prompt.editHistory?.reset();
+    onInputReset?.();
     resizeEditorInput(prompt);
     updateComposer();
   }
@@ -400,6 +404,7 @@ export function createSessionSendController({
       optimizing = null;
       state.selectedSkills = prev.originalSkills.map(s => ({ ...s }));
       writePromptContent(prompt, prev.originalText);
+      if (typeof onInputReset === "function") onInputReset();
       rememberSessionDraft();
       updateComposer();
       focusPromptEndIfAllowed(true);
@@ -471,6 +476,7 @@ export function createSessionSendController({
         throw new Error(result?.message || "提示词优化失败，原输入未改动");
       }
       writePromptContent(prompt, result.text);
+      if (typeof onInputReset === "function") onInputReset();
       record.state = "optimized";
       record.signature = JSON.stringify([promptPlainText(prompt), state.selectedSkills]);
       rememberSessionDraft();
@@ -1031,7 +1037,13 @@ export function createSessionSendController({
         ? { fastMode: Boolean(computeFastState().supported && selectedDraftFast) }
         : {}),
       ...(modelApplies && effort ? { reasoningEffort: effort } : {}),
-      ...(draft.skills?.length ? { skills: draft.skills.map(({ name, path }) => ({ name, path })) } : {}),
+      // 对齐 Codex App：发送载荷过滤 path 为空的失效 Skill，避免 Rust 后端校验报缺 path。
+      ...(() => {
+        const validSkills = (draft.skills || [])
+          .filter(skill => Boolean(String(skill?.path || "").trim()))
+          .map(({ name, path }) => ({ name, path }));
+        return validSkills.length ? { skills: validSkills } : {};
+      })(),
       ...(!goalMode && session?.capabilities?.queuedDraftEditing === true ? { composerDraft } : {}),
       ...(images.length ? { images } : {}),
       ...(files.length ? { files } : {})

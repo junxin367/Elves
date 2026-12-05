@@ -1,0 +1,100 @@
+// 本地 Skill 路径单一真源（无 DOM 依赖，供编辑区粘贴解析、Markdown 渲染、用户气泡与点击打开共用）：
+// 统一 Windows 扩展路径前缀（\\?\ / //?/）、WSL UNC（仅放行 wsl.localhost / wsl$）、file:// URI 解码、
+// POSIX 绝对路径（拒绝 /\ 混用分隔符）、.. 穿越防护与 SKILL.md 后缀白名单，与 Rust 后端 preferences.rs 保持一致。
+
+export const SKILL_MD_PATH_RE = /(?:^|[/\\])SKILL\.md$/i;
+export const WINDOWS_DRIVE_PATH_RE = /^[a-z]:[\\/]/i;
+export const WSL_UNC_PATH_RE = /^(?:\\\\|\/\/)(?:wsl\.localhost|wsl\$)[\\/][^\\/\s]+[\\/]/i;
+export const POSIX_ABS_PATH_RE = /^\/[^/\\]/;
+const LOCAL_SKILL_REF_SLASH_UNC_RE = /^\/\/(?:(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|\?\/(?:UNC\/(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|[a-z]:\/))/iu;
+
+export function normalizeSkillFilePath(value) {
+  const path = String(value ?? "").trim();
+  if (/^(?:\\\\\?\\|\/\/\?\/)UNC[\\/]/i.test(path)) return `\\\\${path.slice(8)}`;
+  if (/^(?:\\\\\?\\|\/\/\?\/)[a-z]:[\\/]/i.test(path)) return path.slice(4);
+  return path;
+}
+
+export function canonicalSkillPathKey(value) {
+  const normalized = normalizeSkillFilePath(value).replace(/\\/g, "/");
+  return /^[a-z]:\//i.test(normalized) || normalized.startsWith("//")
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+export function isOpenableSkillPath(value) {
+  const path = normalizeSkillFilePath(value);
+  if (!path || path.length > 4096 || /[\u0000-\u001f\u007f]/.test(path)) return false;
+  const isWin = WINDOWS_DRIVE_PATH_RE.test(path);
+  const isWsl = WSL_UNC_PATH_RE.test(path);
+  // POSIX 绝对路径禁止混入反斜杠，避免与 Windows/UNC 路径歧义。
+  const isPosix = POSIX_ABS_PATH_RE.test(path) && !path.includes("\\");
+  if (!isWin && !isWsl && !isPosix) return false;
+  if (!SKILL_MD_PATH_RE.test(path)) return false;
+  const normalized = path.replace(/\\/g, "/");
+  if (!/(?:^|\/)[^/]+\/SKILL\.md$/i.test(normalized)) return false;
+  const segments = normalized.split("/");
+  if (segments.some(seg => seg === "..")) return false;
+  return true;
+}
+
+export function decodeLocalSkillUri(rawPath) {
+  if (!/^file:/i.test(rawPath)) return rawPath;
+  // 先对原始 URI 预解码并拒绝 .. / %2e%2e 穿越片段与控制字符，防止 new URL() 自动折叠 .. 绕过白名单。
+  try {
+    const preDecoded = decodeURIComponent(rawPath);
+    if (!preDecoded || preDecoded.length > 4096 || /[\u0000-\u001f\u007f]/.test(preDecoded)) return "";
+    if (preDecoded.replace(/\\/g, "/").split(/[/?#]/).some(seg => seg === "..")) return "";
+  } catch {
+    return "";
+  }
+  try {
+    const url = new URL(rawPath);
+    const host = (url.hostname || "").toLowerCase();
+    if (host === "wsl.localhost" || host === "wsl$") {
+      const decoded = decodeURIComponent(url.pathname || "");
+      return `//${url.hostname}${decoded}`;
+    }
+    if (host && host !== "localhost") return "";
+    let decoded = decodeURIComponent(url.pathname || "");
+    if (/^\/[a-z]:\//i.test(decoded)) decoded = decoded.slice(1);
+    return decoded;
+  } catch {
+    return "";
+  }
+}
+
+export function resolveMessageSkillPath(value, { decodeUri = false } = {}) {
+  if (typeof value !== "string") return null;
+  let path = value.trim();
+  if (!path || path.length > 4096 || /[\u0000-\u001f\u007f]/u.test(path)) return null;
+  // 仅 Markdown 链接或 file: URI 执行 URL 解码，避免篡改本地原生路径中的字面 `%20` / `100%work`。
+  if (decodeUri || /^file:/i.test(path)) {
+    try { path = decodeURIComponent(path); } catch {}
+    // 解码后必须复检控制字符（如 %00）与长度上限。
+    if (!path || path.length > 4096 || /[\u0000-\u001f\u007f]/u.test(path)) return null;
+  }
+  // 单斜杠 POSIX 路径禁止混入反斜杠。
+  if (path.startsWith("/") && !path.startsWith("//") && path.includes("\\")) return null;
+  path = path.replace(/\\/g, "/");
+  if (/^file:/i.test(path)) {
+    const rest = path.slice(5);
+    // 正确剥离 file://localhost/ 并与 Rust 后端保持一致仅放行 wsl.localhost/wsl$，拒绝远程共享主机。
+    if (/^\/\/localhost(?=\/)/i.test(rest)) path = rest.slice(11);
+    else if (/^\/\/(?:wsl\.localhost|wsl\$)(?=\/)/i.test(rest)) path = rest;
+    else if (/^\/\/[^/]/i.test(rest)) return null;
+    else path = rest.replace(/^\/\/(?=\/|[a-z]:\/)/i, "");
+  }
+  if (/^\/\/\?\/UNC\//i.test(path)) path = `//${path.slice(8)}`;
+  else if (/^\/\/\?\/[a-z]:\//i.test(path)) path = path.slice(4);
+  path = path.replace(/^\/(?=[a-z]:\/)/i, "");
+  if (path.startsWith("//") && !/^\/\/(?:wsl\.localhost|wsl\$)\/[^/\s]+\//i.test(path)) return null;
+  if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:\//i.test(path)) return null;
+  if (!/(?:^|\/)[^/]+\/SKILL\.md$/i.test(path)) return null;
+  if (path.split("/").some(seg => seg === "..")) return null;
+  return path;
+}
+
+export function isLocalSkillReferenceHref(href) {
+  return LOCAL_SKILL_REF_SLASH_UNC_RE.test(String(href ?? "").trim());
+}

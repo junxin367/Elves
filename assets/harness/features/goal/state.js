@@ -5,7 +5,7 @@ import { notice } from "../../ui/notice.js";
 import { formatDuration, formatExactTokenCount, formatTokenCount } from "../../format.js";
 import { getMainPaneComposer, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
-import { scoreSlashCandidate } from "../composer/composer-rules.js";
+import { SLASH_COMMAND_ALIASES, scoreSlashCandidate } from "../composer/composer-rules.js";
 import { isAntigravity } from "../session/capabilities.js";
 
 const antigravityGoalControlHint = "Antigravity 仅支持 /goal <目标内容> 启动原生目标，不支持查看、编辑、暂停、恢复或清除子命令。如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标。";
@@ -244,7 +244,7 @@ export function unfinishedGoal(goal = readMainSessionState().thread?.goal) {
   return !!goal && goal.status !== "complete" && goal.status !== "completed";
 }
 export function goalCommandMatches(query) {
-  return scoreSlashCandidate(query, { names: ["目标", "goal", "持续追求"] }) > 0;
+  return scoreSlashCandidate(query, { names: SLASH_COMMAND_ALIASES.goal }) > 0;
 }
 export function goalRecordThreadId(record) {
   return goalSubmissionState(record?.goalSubmission, record?.action)?.threadId
