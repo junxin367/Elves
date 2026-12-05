@@ -13,14 +13,13 @@ import { closePopup } from "../../ui/popup.js";
 import { selectControl, setSelectOptions, setSelectValue } from "../../ui/select.js";
 import { createStateBlock } from "../../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
-import { closeComposerMenus, saveSharedSettings } from "../../core/actions.js";
+import { closeComposerMenus, refreshSharedSettings, saveSharedSettings } from "../../core/actions.js";
 import { getAllRegisteredConversationPanes } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { api } from "../api.js";
 import { effortLabels } from "./prompt-editor.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { availableSessionInstances } from "../session/instances.js";
-import { refreshSharedSettings } from "../settings/shared.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
 
 export let promptOptimizationSettingsDialog = null;

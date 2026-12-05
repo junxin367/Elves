@@ -21,6 +21,7 @@ export function loadSidebar(...args) { return run("loadSidebar", args); } // fea
 export function loadSkillChoices(...args) { return run("loadSkillChoices", args); } // features/composer/skills.js
 export function loadPaneSkillChoices(...args) { return run("loadPaneSkillChoices", args); } // features/composer/skills.js
 export function refreshSkillCatalog(...args) { return run("refreshSkillCatalog", args); } // features/composer/skills.js
+export function refreshSharedSettings(...args) { return run("refreshSharedSettings", args); }
 export function saveSharedSettings(...args) { return run("saveSharedSettings", args); }
 export function syncSharedSettings(...args) { return run("syncSharedSettings", args); }
 export function receiveSharedSettings(...args) { return run("receiveSharedSettings", args); }
