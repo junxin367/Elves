@@ -1613,7 +1613,7 @@ const handlers = {
     const { spec } = await queueRef(ctx, "C");
     await action(ctx, "remove-C", { kind: "queue-remove", threadId: spec.threadId, queueId: spec.queueId }, async () => {
       await queueMenu(ctx, spec.queueId);
-      await click(ctx, ctx.tab.playwright.getByRole("menuitem", { name: "删除排队消息", exact: true }));
+      await click(ctx, ctx.tab.playwright.getByRole("menuitem", { name: "删除消息", exact: true }));
       await wait(ctx, "指定队列消息消失", value => !value.queue.some(row => row.text.includes(spec.marker)));
       const after = await refreshOwned(ctx, "main");
       invariant(!after.queue.some(row => row.text.includes(spec.marker)) && !userTurn(after, spec), "已删队列消息仍存在或已被执行");
@@ -2549,7 +2549,7 @@ async function queueRace(ctx, kind) {
         requestStage: "Request" } });
     await queueMenu(ctx, queued.queueId);
     const item = ctx.tab.playwright.getByRole("menuitem", {
-      name: kind === "edit" ? "编辑消息" : "删除排队消息", exact: true,
+      name: kind === "edit" ? "编辑消息" : "删除消息", exact: true,
     });
     if (await item.count() !== 1 || !await item.isEnabled())
       block("原 Q 已不再可操作，未派发旧写；不暂停调度或重新入队制造窗口");

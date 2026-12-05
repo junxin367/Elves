@@ -11286,7 +11286,7 @@ test("普通队列仍按待执行显示，保留引导、编辑、删除及排�
     assert.equal(row.children.find(node => node.className === "queued-steer-button").disabled, false);
     const menu = row.children.find(node => node.className === "queued-menu-button");
     assert.equal(menu.menuOptions.find(option => option.label === "编辑消息").disabled, false);
-    assert.equal(menu.menuOptions.find(option => option.value === "remove").label, "删除排队消息");
+    assert.equal(menu.menuOptions.find(option => option.value === "remove").label, "删除消息");
   }
 });
 
@@ -11371,10 +11371,10 @@ test("Claude 远程待发送队列逐条引导并开放编辑删除排序，原�
     assert.equal(action.disabled,false);
     const menu=row.children.find(n=>n.className==="queued-menu-button");
     assert.equal(menu.menuOptions[0].disabled,false);
-    assert.equal(menu.menuOptions[1].label,"暂停排队消息");
+    assert.equal(menu.menuOptions[1].label,"暂停消息");
     assert.equal(menu.menuOptions[1].icon,"pauseMenu");
     assert.equal(menu.menuOptions[1].disabled,false);
-    assert.equal(menu.menuOptions[2].label,"删除排队消息");
+    assert.equal(menu.menuOptions[2].label,"删除消息");
     assert.notEqual(row.children[0].hidden,true);
   }
   queue.children[1].children.find(n=>n.className==="queued-steer-button").action();
@@ -11452,10 +11452,10 @@ test("队列更多菜单在删除项上方提供单条暂停，执行中与空�
 
     const rows = context.renderQueuedMessages([normal, paused, compactPaused]).children;
 
-    // 1) 未暂停消息：更多菜单依次为 编辑消息 -> 暂停排队消息 -> 删除排队消息；引导按钮仍保持正常引导。
+    // 1) 未暂停消息：更多菜单依次为 编辑消息 -> 暂停消息 -> 删除消息；引导按钮仍保持正常引导。
     const normalBtn = rows[0].children.find(n => n.className === "queued-steer-button");
     const normalMenu = rows[0].children.find(n => n.className === "queued-menu-button");
-    assert.deepEqual(Array.from(normalMenu.menuOptions, o => o.label), ["编辑消息", "暂停排队消息", "删除排队消息"]);
+    assert.deepEqual(Array.from(normalMenu.menuOptions, o => o.label), ["编辑消息", "暂停消息", "删除消息"]);
     assert.equal(normalMenu.menuOptions[1].icon, "pauseMenu");
     assert.equal(normalMenu.menuOptions[1].disabled, false);
     assert.equal(normalBtn.children[1].text, "引导");
@@ -11470,16 +11470,16 @@ test("队列更多菜单在删除项上方提供单条暂停，执行中与空�
     assert.equal(pausedBtn.attributes["aria-label"], "重试此队列消息");
     assert.equal(pausedBtn.title, "已暂停自动发送，点击重试恢复");
     assert.equal(pausedBtn.disabled, false);
-    assert.equal(pausedMenu.menuOptions[1].label, "暂停排队消息");
+    assert.equal(pausedMenu.menuOptions[1].label, "暂停消息");
     assert.equal(pausedMenu.menuOptions[1].disabled, true);
     pausedBtn.action();
     assert.deepEqual(resumeCalls, [{ threadId: "main", messageId: "m2" }]);
     assert.deepEqual(steerCalls, [], "手动暂停点击重试必须走 resumeQueued 恢复正常态，不得走 steerQueued 强制引导");
 
-    // 3) 排队压缩项：菜单依次为 暂停排队消息 -> 删除排队消息；手动暂停后在执行中同样可点击“重试”恢复。
+    // 3) 排队压缩项：菜单依次为 暂停消息 -> 删除消息；手动暂停后在执行中同样可点击“重试”恢复。
     const compactBtn = rows[2].children.find(n => n.className === "queued-steer-button");
     const compactMenu = rows[2].children.find(n => n.className === "queued-menu-button");
-    assert.deepEqual(Array.from(compactMenu.menuOptions, o => o.label), ["暂停排队消息", "删除排队消息"]);
+    assert.deepEqual(Array.from(compactMenu.menuOptions, o => o.label), ["暂停消息", "删除消息"]);
     assert.equal(compactBtn.children[1].text, "重试");
     assert.equal(compactBtn.disabled, false);
     compactBtn.action();
@@ -11533,7 +11533,7 @@ test("队列更多菜单在删除项上方提供单条暂停，执行中与空�
   assert.equal(context.thread.queuedMessages[0].manualPaused, false);
   assert.equal(reloaded, 1, "空闲态恢复暂停后应安排刷新以同步自动派发");
 
-  // 5) 系统暂停项在执行态同样禁用“暂停排队消息”；而显式 paused:false（如 Codex recovering 过渡态）即使附带 pausedReason 仍允许暂停。
+  // 5) 系统暂停项在执行态同样禁用“暂停消息”；而显式 paused:false（如 Codex recovering 过渡态）即使附带 pausedReason 仍允许暂停。
   const sysPaused = {
     id: "m-sys", text: "系统暂停项", clientUserMessageId: "c-sys", createdAt: 4,
     paused: true, manualPaused: false, pausedReason: "上一轮执行出错，队列已暂停",
@@ -11548,7 +11548,7 @@ test("队列更多菜单在删除项上方提供单条暂停，执行中与空�
   h5.context.thread.status = { type: "active" };
   const rows5 = h5.context.renderQueuedMessages([sysPaused, normal, recoveringQueued]).children;
   const sysMenu = rows5[0].children.find(n => n.className === "queued-menu-button");
-  assert.equal(sysMenu.menuOptions[1].label, "暂停排队消息");
+  assert.equal(sysMenu.menuOptions[1].label, "暂停消息");
   assert.equal(sysMenu.menuOptions[1].disabled, true, "系统暂停项在执行中也必须禁用暂停菜单");
   const recMenu = rows5[2].children.find(n => n.className === "queued-menu-button");
   assert.equal(recMenu.menuOptions[1].disabled, false, "显式 paused:false 的 recovering 过渡项仍应允许单条暂停");

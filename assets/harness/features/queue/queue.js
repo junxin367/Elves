@@ -477,6 +477,7 @@ function renderQueuedMessages(messages, previous = null) {
     const alreadyPaused = typeof message.paused === "boolean"
       ? message.paused
       : (manualPaused || (typeof message.pausedReason === "string" && !!message.pausedReason.trim()));
+    // 用户要求消息队列菜单使用“暂停消息”“删除消息”，操作仍作用于当前单条消息。
     menu.menuOptions = [
       ...(!compact ? [{
         label: "编辑消息",
@@ -491,7 +492,7 @@ function renderQueuedMessages(messages, previous = null) {
         action: () => beginQueuedMessageEdit(threadId, message)
       }] : []),
       ...(!accepted ? [{
-        label: "暂停排队消息",
+        label: "暂停消息",
         value: "pause",
         icon: "pauseMenu",
         // 用户要求在“消息队列更多”菜单删除项上方提供单条暂停功能；已暂停、待确认或不可操作的消息不再重复暂停。
@@ -499,7 +500,7 @@ function renderQueuedMessages(messages, previous = null) {
         action: () => void pauseQueuedMessage(threadId, messageId)
       }] : []),
       {
-        label: accepted ? "移除已发送记录" : "删除排队消息",
+        label: accepted ? "移除已发送记录" : "删除消息",
         value: "remove",
         icon: "trash",
         danger: true,
