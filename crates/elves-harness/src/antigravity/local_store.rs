@@ -86,6 +86,9 @@ pub(crate) struct LocalTranscript {
     pub token_usage: Value,
     pub mtime_ms: u64,
     pub file_len: u64,
+    /// 被官方 `/rewind` 截掉的失效分支所对应的轮次（仅用于核对 Harness 已保存的轮次是否已被原生回退；
+    /// 绝不展示、不参与正文投影）。仅主会话解析填充，子智能体与测试辅助解析为空。
+    pub(super) rewound_turns: Vec<Value>,
 }
 
 pub(crate) fn valid_native_id(id: &str) -> bool {
@@ -1500,10 +1503,22 @@ pub(super) fn is_user_input_rewind(
         }
 }
 
+/// 追加写入的 Antigravity JSONL 转录按官方 `/rewind` 拆分出的分支：`active` 为当前生效记录，
+/// `rewound` 为每次回退截掉的失效尾部（按截断发生的先后排列，不含生效记录）。
+pub(super) struct TranscriptBranches {
+    pub active: Vec<Option<(usize, Value)>>,
+    pub rewound: Vec<Vec<Option<(usize, Value)>>>,
+}
+
 /// 从追加写入的 Antigravity JSONL 转录中收敛出当前生效分支：
 /// 当官方 `/rewind` 回退后重新发送消息时，`transcript_full.jsonl` 会继续追加且新 `USER_INPUT` 的 `step_index`
 /// 回到被回退的位置（`<=` 既有最大步骤号），此时截断掉该步骤号及之后的失效尾部记录，保留此前有效轮次与损坏行边界。
 pub(super) fn collect_active_transcript_rows(text: &str) -> Vec<Option<(usize, Value)>> {
+    collect_transcript_branches(text).active
+}
+
+/// 与 `collect_active_transcript_rows` 同口径，同时保留被截掉的失效尾部，供 Harness 判定已保存轮次是否已被原生回退。
+pub(super) fn collect_transcript_branches(text: &str) -> TranscriptBranches {
     let parse_ts = |entry: &Value| {
         entry["created_at"]
             .as_str()
@@ -1511,6 +1526,7 @@ pub(super) fn collect_active_transcript_rows(text: &str) -> Vec<Option<(usize, V
             .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
     };
     let mut rows: Vec<Option<(usize, Value)>> = Vec::new();
+    let mut rewound: Vec<Vec<Option<(usize, Value)>>> = Vec::new();
     for (line_idx, raw) in text.lines().enumerate() {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1530,16 +1546,37 @@ pub(super) fn collect_active_transcript_rows(text: &str) -> Vec<Option<(usize, V
         {
             let existing_ts = rows[cut_idx].as_ref().and_then(|(_, e)| parse_ts(e));
             if is_user_input_rewind(step, existing_ts, parse_ts(&entry)) {
-                rows.truncate(cut_idx);
+                rewound.push(rows.split_off(cut_idx));
             }
         }
         rows.push(Some((line_idx, entry)));
     }
-    rows
+    TranscriptBranches {
+        active: rows,
+        rewound,
+    }
 }
 
 fn parse_transcript_jsonl_internal(
     text: &str,
+    native_id: &str,
+    subagent_parent_native_id: Option<&str>,
+) -> LocalTranscript {
+    let branches = collect_transcript_branches(text);
+    let mut parsed = parse_transcript_rows(branches.active, native_id, subagent_parent_native_id);
+    if subagent_parent_native_id.is_none() {
+        // 失效分支按生效分支同一口径解析，只取轮次用于核对已保存轮次是否已被原生回退。
+        parsed.rewound_turns = branches
+            .rewound
+            .into_iter()
+            .flat_map(|rows| parse_transcript_rows(rows, native_id, None).turns)
+            .collect();
+    }
+    parsed
+}
+
+fn parse_transcript_rows(
+    rows: Vec<Option<(usize, Value)>>,
     native_id: &str,
     subagent_parent_native_id: Option<&str>,
 ) -> LocalTranscript {
@@ -1563,7 +1600,7 @@ fn parse_transcript_jsonl_internal(
     }
     let mut pending_ask_batch: Option<PendingAskBatch> = None;
 
-    for row in collect_active_transcript_rows(text) {
+    for row in rows {
         let Some((line_idx, entry)) = row else {
             notices.interrupt();
             subagent_observer.interrupt();
@@ -2056,6 +2093,7 @@ fn parse_transcript_jsonl_internal(
         token_usage: last_token_usage,
         mtime_ms: 0,
         file_len: 0,
+        rewound_turns: Vec::new(),
     }
 }
 
@@ -3719,6 +3757,71 @@ mod tests {
         assert_eq!(parsed.turns[1]["items"][1]["text"], "新第二轮回答");
         // 仅累计生效分支（step 1 + 新 step 3），不含被回退旧 step 3。
         assert_eq!(parsed.token_usage["total"]["outputTokens"], 25);
+        // AGY-008：被截掉的旧分支单独保留为 rewound_turns（仅供核对已保存轮次，不进入正文）。
+        assert_eq!(parsed.rewound_turns.len(), 1);
+        assert_eq!(
+            parsed.rewound_turns[0]["items"][0]["content"][0]["text"],
+            "被回退的旧第二轮"
+        );
+        assert_eq!(parsed.rewound_turns[0]["items"][1]["text"], "旧第二轮回答");
+        // 没有回退的转录不产生失效分支；子智能体解析也不填充。
+        let plain = parse_transcript_jsonl(
+            &serde_json::to_string(&json!({
+                "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-02T00:52:49Z",
+                "content": "<USER_REQUEST>\n只有一轮\n</USER_REQUEST>"
+            }))
+            .unwrap(),
+            "native-plain",
+        );
+        assert!(plain.rewound_turns.is_empty());
+        let sub = parse_transcript_jsonl_internal(&rewound, "child-native", Some("parent-native"));
+        assert!(sub.rewound_turns.is_empty(), "子智能体转录不填充被回退分支");
+    }
+
+    #[test]
+    fn parse_transcript_keeps_every_rewound_branch_in_truncation_order() {
+        // 连续两次 /rewind 到同一步骤：两段失效分支都要保留，且生效分支只剩最后一次输入。
+        let row = |step: u64, ty: &str, ts: &str, content: &str| {
+            let source = if ty == "USER_INPUT" {
+                "USER_EXPLICIT"
+            } else {
+                "MODEL"
+            };
+            let body = if ty == "USER_INPUT" {
+                format!("<USER_REQUEST>\n{content}\n</USER_REQUEST>")
+            } else {
+                content.to_owned()
+            };
+            serde_json::to_string(&json!({
+                "step_index": step, "source": source, "type": ty, "status": "DONE",
+                "created_at": ts, "content": body
+            }))
+            .unwrap()
+        };
+        let text = [
+            row(0, "USER_INPUT", "2026-12-02T00:00:00Z", "保留的第一轮"),
+            row(1, "PLANNER_RESPONSE", "2026-12-02T00:00:01Z", "回答一"),
+            row(2, "USER_INPUT", "2026-12-02T00:01:00Z", "旧第二轮甲"),
+            row(3, "PLANNER_RESPONSE", "2026-12-02T00:01:01Z", "回答甲"),
+            row(2, "USER_INPUT", "2026-12-02T00:02:00Z", "旧第二轮乙"),
+            row(3, "PLANNER_RESPONSE", "2026-12-02T00:02:01Z", "回答乙"),
+            row(2, "USER_INPUT", "2026-12-02T00:03:00Z", "最终第二轮"),
+        ]
+        .join("\n");
+        let parsed = parse_transcript_jsonl(&text, "native-twice");
+        let texts = |turns: &[Value]| -> Vec<String> {
+            turns
+                .iter()
+                .filter_map(|t| {
+                    t["items"][0]["content"][0]["text"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .collect()
+        };
+        assert_eq!(texts(&parsed.turns), ["保留的第一轮", "最终第二轮"]);
+        assert_eq!(texts(&parsed.rewound_turns), ["旧第二轮甲", "旧第二轮乙"]);
     }
 
     #[test]

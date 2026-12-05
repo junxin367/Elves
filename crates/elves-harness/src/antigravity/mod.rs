@@ -912,10 +912,58 @@ impl Conversation {
         turns: Vec<Value>,
         checkpoints: &[checkpoints::Checkpoint],
     ) -> SyncLocalTurnsOutcome {
-        self.sync_local_turns_with_spawns(turns, checkpoints, &[])
+        self.sync_local_turns_with_spawns(turns, checkpoints, &[], &[])
     }
 
+    /// 把原生转录投影同步进已保存的轮次。`rewound` 为解析器确认的、被官方 `/rewind` 截掉的失效分支轮次。
     fn sync_local_turns_with_spawns(
+        &mut self,
+        turns: Vec<Value>,
+        checkpoints: &[checkpoints::Checkpoint],
+        subagent_spawns: &[subagents::SubagentSpawnCandidate],
+        rewound: &[Value],
+    ) -> SyncLocalTurnsOutcome {
+        let reverted = self.retire_rewound_turns(&turns, rewound);
+        let mut outcome = self.merge_local_turns(turns, checkpoints, subagent_spawns);
+        if reverted {
+            // 已移除的旧轮次让视图发生变化，即使尾部合并无增量也要让调用方落盘、广播并释放过期的空闲连接。
+            outcome.tail_changed = true;
+            outcome.reverted = true;
+        }
+        outcome
+    }
+
+    /// AGY-008 用户要求：外部 CLI 执行官方 `/rewind` 并重新发送后，Elves 此前已展示的被回退消息必须随之消失
+    /// （与 Claude 外部回退一致），不得继续留在正文里。
+    /// 只有解析器从转录里亲自确认被截掉的轮次才会被移除：已保存轮次须在失效分支中按文本与时间窗口命中，
+    /// 且在生效分支中没有命中；正在执行的轮次与编辑历史继承轮次一律保留。回退后历史头改为新的唯一值，
+    /// 使依赖旧历史头的并发编辑、续聊校验自然失败，而不是在旧视图上继续写入。
+    fn retire_rewound_turns(&mut self, active: &[Value], rewound: &[Value]) -> bool {
+        if rewound.is_empty() || self.turns.is_empty() {
+            return false;
+        }
+        let running = self
+            .active_turn_id
+            .clone()
+            .or_else(|| self.passive_wakeup.turn_id().map(str::to_owned));
+        let before = self.turns.len();
+        self.turns.retain(|saved| {
+            let protected = is_inherited_turn(saved)
+                || saved["id"]
+                    .as_str()
+                    .is_some_and(|id| running.as_deref() == Some(id));
+            protected
+                || match_saved_turn_by_content(saved, rewound).is_none()
+                || match_saved_turn_by_content(saved, active).is_some()
+        });
+        if self.turns.len() == before {
+            return false;
+        }
+        self.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
+        true
+    }
+
+    fn merge_local_turns(
         &mut self,
         turns: Vec<Value>,
         checkpoints: &[checkpoints::Checkpoint],
@@ -939,6 +987,7 @@ impl Conversation {
             return SyncLocalTurnsOutcome {
                 tail_changed,
                 latest_external_at_ms,
+                reverted: false,
             };
         }
         let protected_len = self
@@ -959,6 +1008,7 @@ impl Conversation {
             return SyncLocalTurnsOutcome {
                 tail_changed,
                 latest_external_at_ms,
+                reverted: false,
             };
         }
         // 只对受保护前缀回填统计、后台命令终态、历史 ask_question 问答气泡、托管子智能体卡片身份与自动压缩标记；外部尾部轮次本身已由本地转录完整投影。
@@ -1006,6 +1056,7 @@ impl Conversation {
         SyncLocalTurnsOutcome {
             tail_changed: true,
             latest_external_at_ms,
+            reverted: false,
         }
     }
 
@@ -3170,7 +3221,7 @@ impl Antigravity {
                 "Antigravity 原生转录中尚未记录可回退的用户消息，已取消 /rewind 编辑",
             ));
         }
-        let tail_changed = {
+        let (tail_changed, reverted) = {
             let mut saved = self.saved.lock().await;
             let conv = saved
                 .conversations
@@ -3193,6 +3244,7 @@ impl Antigravity {
                     parsed.turns,
                     &parsed.checkpoints,
                     &parsed.subagent_spawns,
+                    &parsed.rewound_turns,
                 );
                 if let Some(last) = parsed.checkpoints.last() {
                     conv.observed_checkpoint_step = Some(
@@ -3222,12 +3274,19 @@ impl Antigravity {
                 if outcome.tail_changed && outcome.latest_external_at_ms > conv.updated_at {
                     conv.updated_at = outcome.latest_external_at_ms;
                 }
-                let _ = self.persist_locked(&mut saved, Some(id)).await;
-                outcome.tail_changed
+                let persisted = self.persist_locked(&mut saved, Some(id)).await.is_ok();
+                (outcome.tail_changed, persisted && outcome.reverted)
             } else {
-                false
+                (false, false)
             }
         };
+        if reverted {
+            // 外部 `/rewind` 让已展示的轮次被移除：先通知前端清掉该会话的缓存与待确认展示，再触发重读。
+            self.publish(json!({
+                "method": "remote/threadReverted",
+                "params": { "threadId": id }
+            }));
+        }
         if tail_changed {
             self.publish(json!({
                 "method": "remote/resync",
@@ -3622,6 +3681,7 @@ impl Antigravity {
                         parsed.turns,
                         &parsed.checkpoints,
                         &parsed.subagent_spawns,
+                        &parsed.rewound_turns,
                     );
                     if let Some(last) = parsed.checkpoints.last() {
                         conv.observed_checkpoint_step = Some(
@@ -3693,6 +3753,13 @@ impl Antigravity {
                         } else {
                             None
                         };
+                        if outcome.reverted {
+                            // 外部 `/rewind` 让已展示的轮次被移除：落盘成功后先通知前端清缓存，再由调用方广播重读。
+                            service.publish(json!({
+                                "method": "remote/threadReverted",
+                                "params": { "threadId": thread_id_owned }
+                            }));
+                        }
                         (outcome.tail_changed, stale, usage_ev)
                     } else {
                         (false, None, None)
@@ -10513,6 +10580,8 @@ fn exposed_permission_modes(raw: &[String]) -> Vec<String> {
 struct SyncLocalTurnsOutcome {
     tail_changed: bool,
     latest_external_at_ms: u64,
+    /// 本次同步确认并移除了被原生 `/rewind` 回退的已保存轮次。
+    reverted: bool,
 }
 
 fn is_managed_turn(turn: &Value) -> bool {
@@ -10629,7 +10698,31 @@ fn parsed_turn_step_index(turn: &Value) -> Option<u64> {
 /// - 托管普通轮次按倒序遍历所有 `userMessage`（覆盖首条及同轮引导消息），以归一化文本 + 时间窗口锚定，
 ///   未命中时再回退至已验证的 `_acpUsage.lastStepIndex`。
 fn match_saved_turn_in_parsed(saved: &Value, parsed_turns: &[Value]) -> Option<usize> {
+    match_saved_turn(saved, parsed_turns, true)
+}
+
+/// 只按内容证据（外部轮次的 id + 文本 + 起始时间；托管轮次的文本 + 时间窗口）匹配，不使用
+/// `_acpUsage.lastStepIndex` 的步骤号兜底，供回退判定使用：兜底匹配过宽，会让任何较早的生效轮次都被当作命中。
+fn match_saved_turn_by_content(saved: &Value, parsed_turns: &[Value]) -> Option<usize> {
+    match_saved_turn(saved, parsed_turns, false)
+}
+
+fn match_saved_turn(
+    saved: &Value,
+    parsed_turns: &[Value],
+    allow_step_fallback: bool,
+) -> Option<usize> {
     if is_local_turn(saved) {
+        if !allow_step_fallback {
+            // 外部轮次的 id 按步骤号生成，回退后同一步骤号会被新输入复用，必须连文本与起始时间一并核对。
+            let text = parsed_turn_user_text(saved);
+            let start = turn_start_ms(saved);
+            return parsed_turns.iter().rposition(|pt| {
+                pt["id"] == saved["id"]
+                    && parsed_turn_user_text(pt) == text
+                    && turn_start_ms(pt) == start
+            });
+        }
         return parsed_turns
             .iter()
             .rposition(|pt| pt["id"] == saved["id"]);
@@ -10691,7 +10784,7 @@ fn match_saved_turn_in_parsed(saved: &Value, parsed_turns: &[Value]) -> Option<u
             }
         }
     }
-    if let Some(last_step) = saved["_acpUsage"]["lastStepIndex"].as_u64() {
+    if allow_step_fallback && let Some(last_step) = saved["_acpUsage"]["lastStepIndex"].as_u64() {
         return parsed_turns
             .iter()
             .rposition(|pt| parsed_turn_step_index(pt).is_some_and(|step| step <= last_step));
@@ -14577,6 +14670,104 @@ rl.on('line',line=>{
     }
 
     #[tokio::test]
+    async fn external_rewind_on_disk_removes_displayed_turn_and_publishes_thread_reverted() {
+        // AGY-008：外部 CLI `/rewind` 后重新发送，读取路径必须移除 Elves 已展示的旧轮次，
+        // 并按“先 threadReverted、再由调用方 resync”的顺序通知前端（threadReverted 才会清掉前端缓存与已发送展示）。
+        let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let id = "antigravity-audit";
+        let logs = dir
+            .path()
+            .join("antigravity-cli/brain/audit/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let rows = [
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-02T00:00:00Z","content":"<USER_REQUEST>\n第一轮保留\n</USER_REQUEST>"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T00:00:03Z","model":"gemini-4-neon","content":"回答一"}),
+            json!({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-02T00:01:00Z","content":"<USER_REQUEST>\n被回退的旧第二轮\n</USER_REQUEST>"}),
+            json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T00:01:03Z","model":"gemini-4-neon","content":"旧回答"}),
+            json!({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-02T00:10:00Z","content":"<USER_REQUEST>\n回退后的新第二轮\n</USER_REQUEST>"}),
+            json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T00:10:03Z","model":"gemini-4-neon","content":"新回答"}),
+        ];
+        std::fs::write(
+            logs.join("transcript_full.jsonl"),
+            format!(
+                "{}\n",
+                rows.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        )
+        .unwrap();
+        let ts = |s: &str| {
+            u64::try_from(
+                chrono::DateTime::parse_from_rfc3339(s)
+                    .unwrap()
+                    .timestamp_millis(),
+            )
+            .unwrap()
+        };
+        let old_head;
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(id).unwrap();
+            c.discovered = false;
+            c.history_loaded = true;
+            c.local_transcript_mtime_ms = 0;
+            c.local_transcript_len = 0;
+            c.turns = vec![
+                managed_saved_turn(
+                    "agy-turn-1",
+                    "第一轮保留",
+                    "2026-12-02T00:00:00Z",
+                    "2026-12-02T00:00:05Z",
+                ),
+                managed_saved_turn(
+                    "agy-turn-2",
+                    "被回退的旧第二轮",
+                    "2026-12-02T00:01:00Z",
+                    "2026-12-02T00:01:05Z",
+                ),
+            ]
+            .into();
+            c.updated_at = ts("2026-12-02T00:01:05Z");
+            old_head = c.edit_history_head.clone();
+        }
+        ag.published_events.lock().unwrap().clear();
+        let c0 = ag.conversation(id).await.unwrap();
+        assert!(
+            ag.sync_local_transcript_from_root(id, c0, dir.path().to_path_buf())
+                .await
+        );
+        let c1 = ag.conversation(id).await.unwrap();
+        assert_eq!(turn_user_texts(&c1), ["第一轮保留", "回退后的新第二轮"]);
+        assert_eq!(c1.turns[0]["id"], "agy-turn-1");
+        assert_ne!(c1.edit_history_head, old_head);
+        let reverted_events = ag
+            .published_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e["method"] == "remote/threadReverted" && e["params"]["threadId"] == id)
+            .count();
+        assert_eq!(reverted_events, 1, "回退只通知一次，且必须在落盘之后发出");
+
+        // 同一份转录再读一遍：不再重复通知。
+        ag.published_events.lock().unwrap().clear();
+        let c2 = ag.conversation(id).await.unwrap();
+        ag.sync_local_transcript_from_root(id, c2, dir.path().to_path_buf())
+            .await;
+        assert!(
+            !ag.published_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["method"] == "remote/threadReverted"),
+            "已稳定的会话不得重复发 threadReverted"
+        );
+        rt.client.close().await;
+    }
+
+    #[tokio::test]
     async fn managed_session_appends_and_updates_external_cli_turns_preserving_managed_prefix() {
         let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
         let id = "antigravity-audit";
@@ -14859,6 +15050,315 @@ rl.on('line',line=>{
         assert_eq!(edited_conv.turns[0]["id"], "agy-turn-old");
         assert_eq!(edited_conv.turns[1]["id"], "agy-turn-edited");
         assert_eq!(edited_conv.turns[2]["id"], "agy-local-turn-2");
+    }
+
+    /// AGY-008：用真实解析器处理含 `/rewind` 的转录，再按真实调用口径合并到已保存会话。
+    fn rewind_sync_conversation(turns: Vec<Value>, discovered: bool) -> Conversation {
+        Conversation {
+            backend: antigravity_backend(),
+            id: "antigravity-rewind".into(),
+            native_id: "rewind".into(),
+            project_id: Value::Null,
+            cwd: String::new(),
+            linux_cwd: String::new(),
+            config: EnvConfig::default(),
+            title: String::new(),
+            model: String::new(),
+            effort: String::new(),
+            permission_mode: None,
+            permission_revision: 0,
+            available_modes: vec![],
+            created_at: 1_000,
+            updated_at: 1_000,
+            pinned: false,
+            unread: false,
+            deleted: false,
+            discovered,
+            history_loaded: true,
+            local_transcript_mtime_ms: 0,
+            local_transcript_len: 0,
+            local_projection_version: TRANSCRIPT_PROJECTION_VERSION,
+            observed_checkpoint_step: None,
+            observed_usage_step: None,
+            edit_history_head: "agy-head-0".into(),
+            token_usage: Value::Null,
+            goal: Value::Null,
+            supports_native_goal: None,
+            remote_queue: AntigravityQueue::default(),
+            active_turn_id: None,
+            passive_wakeup: PassiveWakeupState::default(),
+            compaction: json!({"state":"idle"}),
+            compaction_model_restore: None,
+            superseded_native_ids: Vec::new(),
+            rewound_transcript_len: None,
+            turns: turns.into(),
+        }
+    }
+
+    fn rewind_transcript(rows: &[(u64, &str, &str, &str)]) -> local_store::LocalTranscript {
+        let text = rows
+            .iter()
+            .map(|(step, ty, ts, content)| {
+                let user = *ty == "USER_INPUT";
+                serde_json::to_string(&json!({
+                    "step_index": step,
+                    "source": if user { "USER_EXPLICIT" } else { "MODEL" },
+                    "type": ty, "status": "DONE", "created_at": ts,
+                    "content": if user {
+                        format!("<USER_REQUEST>\n{content}\n</USER_REQUEST>")
+                    } else {
+                        (*content).to_owned()
+                    },
+                }))
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        local_store::parse_transcript_jsonl(&text, "rewind")
+    }
+
+    fn rfc_ms(ts: &str) -> u64 {
+        u64::try_from(
+            chrono::DateTime::parse_from_rfc3339(ts)
+                .unwrap()
+                .timestamp_millis(),
+        )
+        .unwrap()
+    }
+
+    fn managed_saved_turn(id: &str, text: &str, started: &str, completed: &str) -> Value {
+        json!({
+            "id": id, "status": "completed",
+            "turnStartedAtMs": rfc_ms(started), "turnCompletedAtMs": rfc_ms(completed),
+            "items": [{
+                "id": format!("{id}-user"), "type": "userMessage", "sentAtMs": rfc_ms(started),
+                "content": [{"type": "text", "text": text}]
+            }]
+        })
+    }
+
+    fn turn_user_texts(conv: &Conversation) -> Vec<String> {
+        conv.turns
+            .iter()
+            .map(|turn| parsed_turn_user_text(turn).unwrap_or_default())
+            .collect()
+    }
+
+    fn sync_parsed(
+        conv: &mut Conversation,
+        parsed: local_store::LocalTranscript,
+    ) -> SyncLocalTurnsOutcome {
+        conv.sync_local_turns_with_spawns(
+            parsed.turns,
+            &parsed.checkpoints,
+            &parsed.subagent_spawns,
+            &parsed.rewound_turns,
+        )
+    }
+
+    #[test]
+    fn external_rewind_retires_displayed_managed_turn_and_appends_new_branch() {
+        // 复现事故形态：Elves 托管会话的第二轮被外部 CLI `/rewind` 回退并改写。
+        let mut conv = rewind_sync_conversation(
+            vec![
+                managed_saved_turn(
+                    "agy-turn-1",
+                    "第一轮保留",
+                    "2026-12-02T00:00:00Z",
+                    "2026-12-02T00:00:05Z",
+                ),
+                managed_saved_turn(
+                    "agy-turn-2",
+                    "被回退的旧第二轮",
+                    "2026-12-02T00:01:00Z",
+                    "2026-12-02T00:01:05Z",
+                ),
+            ],
+            false,
+        );
+        // 真实事故里旧托管轮次带 `_acpUsage.lastStepIndex`：旧逻辑靠它把旧轮次兜底匹配到新分支，外部新轮次因此一直追加不进来。
+        conv.turns[0]["_acpUsage"] = json!({"lastStepIndex": 1});
+        conv.turns[1]["_acpUsage"] = json!({"lastStepIndex": 3});
+        let parsed = rewind_transcript(&[
+            (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
+            (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
+            (2, "USER_INPUT", "2026-12-02T00:01:00Z", "被回退的旧第二轮"),
+            (3, "PLANNER_RESPONSE", "2026-12-02T00:01:03Z", "旧回答"),
+            (2, "USER_INPUT", "2026-12-02T00:10:00Z", "回退后的新第二轮"),
+            (3, "PLANNER_RESPONSE", "2026-12-02T00:10:03Z", "新回答"),
+        ]);
+        let old_head = conv.edit_history_head.clone();
+        let outcome = sync_parsed(&mut conv, parsed);
+        assert!(outcome.reverted && outcome.tail_changed);
+        assert_eq!(turn_user_texts(&conv), ["第一轮保留", "回退后的新第二轮"]);
+        assert_eq!(
+            conv.turns[0]["id"], "agy-turn-1",
+            "未被回退的托管轮次必须原样保留"
+        );
+        assert_ne!(
+            conv.edit_history_head, old_head,
+            "回退后历史头必须换成新的唯一值"
+        );
+
+        // 再次读到同一份转录：已稳定，不再重复判定为回退。
+        let again = rewind_transcript(&[
+            (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
+            (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
+            (2, "USER_INPUT", "2026-12-02T00:01:00Z", "被回退的旧第二轮"),
+            (3, "PLANNER_RESPONSE", "2026-12-02T00:01:03Z", "旧回答"),
+            (2, "USER_INPUT", "2026-12-02T00:10:00Z", "回退后的新第二轮"),
+            (3, "PLANNER_RESPONSE", "2026-12-02T00:10:03Z", "新回答"),
+        ]);
+        let head_after = conv.edit_history_head.clone();
+        let outcome = sync_parsed(&mut conv, again);
+        assert!(!outcome.reverted && !outcome.tail_changed);
+        assert_eq!(conv.edit_history_head, head_after);
+        assert_eq!(turn_user_texts(&conv), ["第一轮保留", "回退后的新第二轮"]);
+    }
+
+    #[test]
+    fn external_rewind_with_same_text_resent_still_retires_old_turn() {
+        // 回退后重新发送同一句话：旧轮次靠时间窗口与新轮次区分，不能因为文本相同而被误当成同一轮保留。
+        let mut conv = rewind_sync_conversation(
+            vec![
+                managed_saved_turn(
+                    "agy-turn-1",
+                    "第一轮保留",
+                    "2026-12-02T00:00:00Z",
+                    "2026-12-02T00:00:05Z",
+                ),
+                managed_saved_turn(
+                    "agy-turn-2",
+                    "同一句话",
+                    "2026-12-02T00:01:00Z",
+                    "2026-12-02T00:01:05Z",
+                ),
+            ],
+            false,
+        );
+        let parsed = rewind_transcript(&[
+            (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
+            (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
+            (2, "USER_INPUT", "2026-12-02T00:01:00Z", "同一句话"),
+            (3, "PLANNER_RESPONSE", "2026-12-02T00:01:03Z", "旧回答"),
+            (2, "USER_INPUT", "2026-12-02T00:10:00Z", "同一句话"),
+            (3, "PLANNER_RESPONSE", "2026-12-02T00:10:03Z", "新回答"),
+        ]);
+        let outcome = sync_parsed(&mut conv, parsed);
+        assert!(outcome.reverted);
+        assert_eq!(conv.turns.len(), 2);
+        assert_eq!(conv.turns[0]["id"], "agy-turn-1");
+        assert_eq!(
+            conv.turns[1]["id"], "agy-local-turn-2",
+            "旧托管轮次被新的原生轮次接替"
+        );
+        assert_eq!(
+            turn_start_ms(&conv.turns[1]),
+            rfc_ms("2026-12-02T00:10:00Z")
+        );
+    }
+
+    #[test]
+    fn external_rewind_keeps_running_and_inherited_turns_and_plain_appends() {
+        // 正在执行的轮次即使内容出现在失效分支中也不移除；继承历史轮次不属于当前转录，永不移除。
+        let mut conv = rewind_sync_conversation(
+            vec![
+                json!({"id":"agy-turn-old","status":"completed","_agyInheritedHistory":true,"turnStartedAtMs":rfc_ms("2026-11-30T00:00:00Z"),"items":[{"id":"uo","type":"userMessage","sentAtMs":rfc_ms("2026-11-30T00:00:00Z"),"content":[{"type":"text","text":"旧历史"}]}]}),
+                managed_saved_turn(
+                    "agy-turn-1",
+                    "第一轮保留",
+                    "2026-12-02T00:00:00Z",
+                    "2026-12-02T00:00:05Z",
+                ),
+                managed_saved_turn(
+                    "agy-turn-2",
+                    "执行中的轮次",
+                    "2026-12-02T00:01:00Z",
+                    "2026-12-02T00:01:05Z",
+                ),
+            ],
+            false,
+        );
+        conv.active_turn_id = Some("agy-turn-2".into());
+        let parsed = rewind_transcript(&[
+            (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
+            (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
+            (2, "USER_INPUT", "2026-12-02T00:01:00Z", "执行中的轮次"),
+            (2, "USER_INPUT", "2026-12-02T00:10:00Z", "另一边的新输入"),
+        ]);
+        let outcome = sync_parsed(&mut conv, parsed);
+        assert!(!outcome.reverted, "正在执行的轮次不得被移除");
+        assert!(conv.turns.iter().any(|t| t["id"] == "agy-turn-old"));
+        assert!(conv.turns.iter().any(|t| t["id"] == "agy-turn-2"));
+
+        // 没有 `/rewind` 的普通外部续聊：已保存轮次一个不少，只追加新轮。
+        let mut plain = rewind_sync_conversation(
+            vec![managed_saved_turn(
+                "agy-turn-1",
+                "第一轮保留",
+                "2026-12-02T00:00:00Z",
+                "2026-12-02T00:00:05Z",
+            )],
+            false,
+        );
+        let outcome = sync_parsed(
+            &mut plain,
+            rewind_transcript(&[
+                (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
+                (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
+                (2, "USER_INPUT", "2026-12-02T00:10:00Z", "外部续聊"),
+            ]),
+        );
+        assert!(!outcome.reverted && outcome.tail_changed);
+        assert_eq!(turn_user_texts(&plain), ["第一轮保留", "外部续聊"]);
+    }
+
+    #[test]
+    fn external_rewind_replaces_longer_external_tail_without_shrink_guard() {
+        // 已展示的尾部含多个外部轮次：回退后新分支更短，也必须以新分支为准，而不是被“不得缩短”保护拦下。
+        let mut conv = rewind_sync_conversation(
+            vec![managed_saved_turn(
+                "agy-turn-1",
+                "第一轮保留",
+                "2026-12-02T00:00:00Z",
+                "2026-12-02T00:00:05Z",
+            )],
+            false,
+        );
+        let before = rewind_transcript(&[
+            (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
+            (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
+            (2, "USER_INPUT", "2026-12-02T00:05:00Z", "外部旧二"),
+            (3, "PLANNER_RESPONSE", "2026-12-02T00:05:03Z", "答二"),
+            (4, "USER_INPUT", "2026-12-02T00:06:00Z", "外部旧三"),
+            (5, "PLANNER_RESPONSE", "2026-12-02T00:06:03Z", "答三"),
+        ]);
+        assert!(sync_parsed(&mut conv, before).tail_changed);
+        assert_eq!(
+            turn_user_texts(&conv),
+            ["第一轮保留", "外部旧二", "外部旧三"]
+        );
+
+        let after = rewind_transcript(&[
+            (0, "USER_INPUT", "2026-12-02T00:00:00Z", "第一轮保留"),
+            (1, "PLANNER_RESPONSE", "2026-12-02T00:00:03Z", "回答一"),
+            (2, "USER_INPUT", "2026-12-02T00:05:00Z", "外部旧二"),
+            (3, "PLANNER_RESPONSE", "2026-12-02T00:05:03Z", "答二"),
+            (4, "USER_INPUT", "2026-12-02T00:06:00Z", "外部旧三"),
+            (5, "PLANNER_RESPONSE", "2026-12-02T00:06:03Z", "答三"),
+            (
+                2,
+                "USER_INPUT",
+                "2026-12-02T00:20:00Z",
+                "回退到第二轮后的新输入",
+            ),
+        ]);
+        let outcome = sync_parsed(&mut conv, after);
+        assert!(outcome.reverted);
+        assert_eq!(
+            turn_user_texts(&conv),
+            ["第一轮保留", "回退到第二轮后的新输入"]
+        );
     }
 
     #[test]
