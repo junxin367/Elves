@@ -43729,3 +43729,126 @@ test("消息队列同时展示图片与文件芯片及多附件计数，编辑�
   assert.equal(appliedCalls.at(-1)?.restored, true, "补全后必须刷新编辑框回显");
   assert.equal(appliedCalls.at(-1)?.opts?.readOnly, false, "补全后附件区不能再停留在只读锁定态");
 });
+
+test("UI-006: Slash 多词查询、CamelHumps 分词打分与内联标签边界对齐 Codex App", async () => {
+  const rules = await import(new URL("../assets/harness/features/composer/composer-rules.js", import.meta.url));
+  const promptOf = (value, cursor = value.length) => ({ value, selectionStart: cursor, selectionEnd: cursor });
+
+  // 1) readSlashQuery 合法触发（单行空格、连写、分隔符、中文、已有前文与尾空格）
+  assert.deepEqual(rules.readSlashQuery(promptOf("/")), { query: "", raw: "", hasTrailingSpace: false, start: 0, end: 1 });
+  assert.deepEqual(rules.readSlashQuery(promptOf("解释 /")), { query: "", raw: "", hasTrailingSpace: false, start: 3, end: 4 });
+  assert.deepEqual(rules.readSlashQuery(promptOf("/open ")), { query: "open", raw: "open ", hasTrailingSpace: true, start: 0, end: 6 });
+  assert.deepEqual(rules.readSlashQuery(promptOf("/open item")), { query: "open item", raw: "open item", hasTrailingSpace: false, start: 0, end: 10 });
+  assert.deepEqual(rules.readSlashQuery(promptOf("/openItem")), { query: "openitem", raw: "openItem", hasTrailingSpace: false, start: 0, end: 9 });
+  assert.deepEqual(rules.readSlashQuery(promptOf("/plugin:open-item")), { query: "plugin:open-item", raw: "plugin:open-item", hasTrailingSpace: false, start: 0, end: 17 });
+  assert.deepEqual(rules.readSlashQuery(promptOf("/提示词 优化")), { query: "提示词 优化", raw: "提示词 优化", hasTrailingSpace: false, start: 0, end: 7 });
+  assert.deepEqual(rules.readSlashQuery(promptOf("请帮我 /open item 然后继续", 14)), { query: "open item", raw: "open item", hasTrailingSpace: false, start: 4, end: 14 });
+
+  // 2) readSlashQuery 拦截边界（/ 后首空白、双空格、额外 /、换行、标点、路径、非折叠选区、超长/超词）
+  for (const invalid of [
+    "/ ", "1 / 2", "A / B", "/open  ", "/open  item", "/open\nitem",
+    "/usr/local/bin", "/review src/app.js", "docs/open item", "https://a.com/open",
+    "/open, hello", "/open（说明）", "/open?", `/${"a".repeat(81)}`, "/a b c d e f g h i"
+  ]) {
+    assert.equal(rules.readSlashQuery(promptOf(invalid)), null, `不应触发 Slash 查询: ${JSON.stringify(invalid)}`);
+  }
+  assert.equal(rules.readSlashQuery({ value: "/open item", selectionStart: 1, selectionEnd: 5 }), null, "非折叠选区不触发");
+
+  // 3) minStart 截断保护（不跨光标前最后一个内联标签误匹配前文 `/`）
+  assert.equal(rules.readSlashQuery(promptOf("/old item"), { minStart: 5 }), null, "不得跨内联标签匹配芯片前的 /old");
+  assert.deepEqual(
+    rules.readSlashQuery(promptOf("前文/open item"), { minStart: 2 }),
+    { query: "open item", raw: "open item", hasTrailingSpace: false, start: 2, end: 12 },
+    "紧跟内联标签后的 /open item 应按新段首正常触发"
+  );
+
+  // 4) CamelHumps 词界匹配与组内得分优先级
+  const openItem = { names: ["Open Item", "open-item", "open-item"], description: "Open selected item" };
+  const openItemDetails = { names: ["Open Item Details", "open-item-details", "open-item-details"], description: "Inspect details" };
+  const descOnly = { names: ["Foo Bar", "foo-bar", "foo-bar"], description: "Helper to open item quickly" };
+  const createReadme = { names: ["Create Readme", "create-readme", "create-readme"], description: "Create a README.md file for the project" };
+  const superpowersDebug = { names: ["Superpowers: Systematic Debugging", "superpowers:systematic-debugging"], description: "Systematic debugging workflow" };
+
+  for (const q of ["open", "OPEN", "open ", "open item", "openItem", "openitem", "open-item", "open_item", "op it", "oi", "opit"]) {
+    const s1 = rules.scoreSlashCandidate(q, openItem);
+    const s2 = rules.scoreSlashCandidate(q, openItemDetails);
+    assert.ok(s1 > 0, `Open Item 必须匹配查询 ${JSON.stringify(q)}`);
+    assert.ok(s1 > s2, `Open Item 应优先于 Open Item Details（query=${q}, s1=${s1}, s2=${s2}）`);
+  }
+  assert.ok(
+    rules.scoreSlashCandidate("open item", openItemDetails) > rules.scoreSlashCandidate("open item", descOnly),
+    "名称命中得分必须高于仅描述连续子串命中"
+  );
+  assert.ok(rules.scoreSlashCandidate("open item", descOnly) > 0, "描述连续子串兜底仍可命中");
+  assert.equal(rules.scoreSlashCandidate("openItem", descOnly), 0, "描述不做去空格跨词模糊匹配");
+  assert.equal(rules.scoreSlashCandidate("open item 无关参数", openItem), 0, "带无关参数时不误匹配名称");
+  for (const q of ["create readme", "createReadme", "createreadme", "cr", "cr re", "README"]) {
+    assert.ok(rules.scoreSlashCandidate(q, createReadme) > 0, `Create Readme 应命中 ${JSON.stringify(q)}`);
+  }
+  assert.ok(rules.scoreSlashCandidate("superpowers debug", superpowersDebug) > 0, "跨冒号命名空间多词前缀匹配");
+  assert.ok(rules.scoreSlashCandidate("ssd", superpowersDebug) > 0, "三词首字母缩写匹配");
+});
+
+test("UI-006: Slash 抑制状态（Esc 退格恢复与 Claude/Antigravity 插入防复弹）及菜单排序", async () => {
+  const rules = await import(new URL("../assets/harness/features/composer/composer-rules.js", import.meta.url));
+  const promptOf = (value, cursor = value.length) => ({ value, selectionStart: cursor, selectionEnd: cursor });
+
+  // 1) Esc 抑制：同起点追加保持收起，退格删短或离开起点自动恢复
+  const esc = { reason: "escaped", start: 0, queryRaw: "open", scope: "s1" };
+  let r = rules.evaluateSlashSuppression(esc, rules.readSlashQuery(promptOf("/open ")), { promptText: "/open ", scope: "s1" });
+  assert.equal(r.blocked, true, "Esc 后继续输入空格应保持抑制");
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("/open item")), { promptText: "/open item", scope: "s1" });
+  assert.equal(r.blocked, true, "Esc 后继续追加单词应保持抑制");
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("/ope")), { promptText: "/ope", scope: "s1" });
+  assert.equal(r.blocked, false, "退格将查询删短时应自动解除 Esc 抑制");
+  assert.equal(r.nextSuppressed, null);
+
+  // 2) Claude / Antigravity committed 抑制：原位插入 `/open-item ` 后防止 selectionchange 和参数输入复弹
+  const committed = { reason: "committed", start: 0, prefix: "/open-item ", scope: "s1" };
+  r = rules.evaluateSlashSuppression(committed, rules.readSlashQuery(promptOf("/open-item ")), { promptText: "/open-item ", scope: "s1" });
+  assert.equal(r.blocked, true, "刚插入 `/open-item ` 触发 selectionchange 不得复弹");
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("/open-item 123")), { promptText: "/open-item 123", scope: "s1" });
+  assert.equal(r.blocked, true, "在已插入命令后继续输入参数不得复弹");
+  // 先输入含 `/` 参数（query=null）再退回 `/open-item ` 依然不复弹
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("/open-item src/a.js")), { promptText: "/open-item src/a.js", scope: "s1" });
+  assert.ok(r.nextSuppressed, "含 `/` 参数期间应保留已提交命令抑制");
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, rules.readSlashQuery(promptOf("/open-item ")), { promptText: "/open-item ", scope: "s1" });
+  assert.equal(r.blocked, true, "删回 `/open-item ` 依然不复弹");
+  // 在后方另起新的 `/` 正常触发
+  const secondSlash = rules.readSlashQuery(promptOf("/open-item 123 /create"));
+  r = rules.evaluateSlashSuppression(r.nextSuppressed, secondSlash, { promptText: "/open-item 123 /create", scope: "s1" });
+  assert.equal(r.blocked, false, "同一输入后续新起的 `/` 不受前一条已提交命令抑制");
+  // 退格破坏 `/open-item ` 前缀后解除抑制
+  r = rules.evaluateSlashSuppression(committed, rules.readSlashQuery(promptOf("/open-item")), { promptText: "/open-item", scope: "s1" });
+  assert.equal(r.blocked, false, "删掉命令尾空格修改命令本身后自动恢复联想");
+  assert.equal(r.nextSuppressed, null);
+  // 切换会话 scope 自动失效
+  r = rules.evaluateSlashSuppression(committed, rules.readSlashQuery(promptOf("/open-item ")), { promptText: "/open-item ", scope: "s2" });
+  assert.equal(r.blocked, false, "切换会话/草稿时自动清理抑制状态");
+
+  // 3) 端到端整合菜单采集与排序（使用真实 readSlashQuery + skillVisibleName）
+  const h = claudeSlashMenuHarness(), c = h.context;
+  c.skillVisibleName = skill => {
+    const name = String(skill?.name || "").trim();
+    return name.split(":").map(part => part.split("-").filter(Boolean)
+      .map(word => word[0].toLocaleUpperCase() + word.slice(1)).join(" ")).join(": ");
+  };
+  c.skillScope = c.activeSkillCatalogContext().scope;
+  c.skillChoices = [
+    { ...h.skill("alpha-helper"), description: "Shortcut to open item view" },
+    { ...h.skill("open-item-details"), description: "Inspect item details" },
+    { ...h.skill("open-item"), description: "Open target item" },
+    { ...h.skill("create-readme"), description: "Create a README.md file for the project" }
+  ];
+  for (const input of ["/open item", "/openItem", "/openitem", "/op it", "/oi"]) {
+    h.prompt.value = input; h.prompt.selectionStart = h.prompt.selectionEnd = input.length;
+    const names = Array.from(c.slashMenuEntries(), entry => entry.skill?.name).filter(Boolean);
+    assert.equal(names[0], "open-item", `输入 ${input} 时 Open Item 必须排首位，实际为 ${JSON.stringify(names)}`);
+    assert.equal(names[1], "open-item-details", `输入 ${input} 时 Open Item Details 应排第二，实际为 ${JSON.stringify(names)}`);
+  }
+  // 提示词优化命令也支持多词空格与连写搜索
+  for (const input of ["/prompt optimize", "/promptOptimize", "/promptoptimize"]) {
+    h.prompt.value = input; h.prompt.selectionStart = h.prompt.selectionEnd = input.length;
+    assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.type), ["promptOptimize"], `内置命令应命中 ${input}`);
+  }
+});

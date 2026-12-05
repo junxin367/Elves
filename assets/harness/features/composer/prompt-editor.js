@@ -341,6 +341,21 @@ export function promptTokenPlacements(prompt = getMainPaneRef("prompt")) {
 export function promptSkillPlacements(prompt = getMainPaneRef("prompt")) {
   return promptTokenPlacements(prompt).filter(placement => placement.key !== goalPromptTokenKey);
 }
+// 用户要求对齐 Codex App：Slash 触发仅在光标前最后一个内联标签（Skill/目标/定时）之后解析，
+// 避免放开多词空格查询后跨已有内联标签误匹配前文 `/`；纯文本测试对象无 childNodes 时返回 0。
+export function promptSlashSegmentStart(prompt = getMainPaneRef("prompt")) {
+  if (!prompt?.childNodes?.length) return 0;
+  const selection = promptSelection(prompt);
+  const cursor = selection.start;
+  let boundary = 0;
+  for (const placement of promptTokenPlacements(prompt)) {
+    if (placement.offset < cursor
+        || (placement.offset === cursor && selection.startTokens?.has?.(placement.key))) {
+      if (placement.offset > boundary) boundary = placement.offset;
+    }
+  }
+  return boundary;
+}
 function appendPromptText(nodes, text) {
   const parts = String(text ?? "").split("\n");
   for (let index = 0; index < parts.length; index++) {

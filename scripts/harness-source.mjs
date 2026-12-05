@@ -1172,7 +1172,9 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       "isSideThreadExpired", "supportedModelEffortsFor", "resolveFastRequestModel",
       "isFastModelSupported", "evaluateFastModePolicy", "scheduleInputValueMs",
       "minScheduledAtMs", "maxScheduledAtMs", "buildSchedulePresets",
-      "readSlashQuery", "parseGoalPrefix", "resolveTypedGoalPrefix", "resolveSessionSkillContext", "resolveSessionSkillList",
+      "readSlashQuery", "tokenizeSlashText", "compactSlashText", "scoreSlashField",
+      "scoreSlashDescription", "scoreSlashCandidate", "evaluateSlashSuppression",
+      "parseGoalPrefix", "resolveTypedGoalPrefix", "resolveSessionSkillContext", "resolveSessionSkillList",
       "classifyInlineSendFailure", "fitFloatingModelMenu", "fitFloatingApprovalArea",
       "buildComposerAddMenuOptions"
     ];

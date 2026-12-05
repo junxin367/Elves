@@ -4,6 +4,7 @@ import { element } from "../../ui/dom.js";
 import { icon, promptOptimizationIcon } from "../../ui/icons.js";
 import { getMainPaneComposer, readMainSessionState } from "../../core/pane-registry.js";
 import { sidebar } from "../../core/state.js";
+import { scoreSlashCandidate } from "./composer-rules.js";
 
 export const catalogCacheMs = 60 * 60 * 1000;
 export const catalogRefreshAheadMs = 5 * 60 * 1000, catalogRetryMs = 60 * 1000;
@@ -43,10 +44,10 @@ export let skillRenderVersion = 0, messageSkillLoadScope = "";
 export function setSkillRenderVersion(value) { return skillRenderVersion = value; }
 export function setMessageSkillLoadScope(value) { return messageSkillLoadScope = value; }
 export function compactCommandMatches(query) {
-  return ["压缩", "compact", "context", "上下文"].some(value => value.includes(query));
+  return scoreSlashCandidate(query, { names: ["压缩", "compact", "context", "上下文"] }) > 0;
 }
 export function promptOptimizationCommandMatches(query) {
-  return ["提示词优化", "优化提示词", "prompt-optimize", "optimize"].some(value => value.includes(query));
+  return scoreSlashCandidate(query, { names: ["提示词优化", "优化提示词", "prompt-optimize", "optimize"] }) > 0;
 }
 export function compactCommandIcon() {
   const node = icon("compactContext");

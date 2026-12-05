@@ -1184,7 +1184,7 @@ async function startRealAppMockServer() {
             workspaceFilePreview: true,
             workspaceChangesLive: true,
             queueSendRecovery: true,
-            claudeSessions: false,
+            claudeSessions: state.claudeSessionsEnabled === true,
             antigravitySessions: false
           }
         }
@@ -1194,14 +1194,28 @@ async function startRealAppMockServer() {
       return { status: 200, body: { serverId: "real-app-srv-1", channels: [] } };
     }
     if (pathname === "/api/settings/shared") {
-      return { status: 200, body: { epoch: 1, settings: {} } };
+      return {
+        status: 200,
+        body: {
+          epoch: 1,
+          settings: state.claudeSessionsEnabled === true
+            ? { sessionInstances: { "codex:local": true, "claude:wsl:test": true } }
+            : {}
+        }
+      };
     }
     if (pathname === "/api/settings/environments") {
       return {
         status: 200,
         body: {
-          types: [{ id: "codex", label: "Codex" }],
-          instances: [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, legacyDefault: true }]
+          types: [
+            { id: "codex", label: "Codex" },
+            ...(state.claudeSessionsEnabled === true ? [{ id: "claude", label: "Claude" }] : [])
+          ],
+          instances: [
+            { id: "codex:local", backend: "codex", label: "Codex", ready: true, legacyDefault: true },
+            ...(Array.isArray(state.extraInstances) ? state.extraInstances : [])
+          ]
         }
       };
     }
@@ -1216,7 +1230,8 @@ async function startRealAppMockServer() {
           pinnedThreads: [],
           recent: [
             { id: parent.id, title: parent.title, backend: "codex", instanceId: "codex:local", cwd: parent.cwd, updatedAt: 2000, status: { type: "idle" } },
-            { id: slow.id, title: slow.title, backend: "codex", instanceId: "codex:local", cwd: slow.cwd, updatedAt: 1000, status: { type: "idle" } }
+            { id: slow.id, title: slow.title, backend: "codex", instanceId: "codex:local", cwd: slow.cwd, updatedAt: 1000, status: { type: "idle" } },
+            ...(Array.isArray(state.extraRecentThreads) ? state.extraRecentThreads : [])
           ],
           hasMoreRecent: false,
           unreadSideThreads: []
@@ -1281,7 +1296,10 @@ async function startRealAppMockServer() {
         }
       };
     }
-    if (pathname === "/api/read/skills") return { status: 200, body: { skills: [] } };
+    if (pathname === "/api/read/skills") {
+      if (typeof state.onReadSkills === "function") return state.onReadSkills(body);
+      return { status: 200, body: { skills: [] } };
+    }
     if (pathname === "/api/read/scheduledMessages") return { status: 200, body: { messages: [], revision: 0 } };
     if (pathname === "/api/read/backgroundTasks") return { status: 200, body: { items: [], supported: true } };
     if (pathname === "/api/action/send") {
@@ -1829,6 +1847,211 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
       await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
       await waitFor(`document.getElementById("model-settings")?.hidden === true`);
       assert.equal(cdp.exceptions.length, 0, `手机宽度真实 index.html 验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+    });
+
+    await t.test("真实浏览器验收（UI-006）：Codex 与 Claude 输入 /open item、/openItem、内联标签边界、Esc 退格恢复与插入防复弹", async () => {
+      cdp.exceptions.length = 0;
+      const claudeThreadId = "claude-11111111-2222-3333-4444-555555555555";
+      mock.state.claudeSessionsEnabled = true;
+      mock.state.extraInstances = [{ id: "claude:wsl:test", backend: "claude", label: "Claude Test", ready: true, enabled: true }];
+      mock.state.extraRecentThreads = [{ id: claudeThreadId, title: "Claude Slash 验收", backend: "claude", instanceId: "claude:wsl:test", cwd: "/workspace/demo", updatedAt: 1500, status: { type: "idle" } }];
+      mock.state.threads.set(claudeThreadId, {
+        id: claudeThreadId,
+        title: "Claude Slash 验收",
+        backend: "claude",
+        instanceId: "claude:wsl:test",
+        cwd: "/workspace/demo",
+        model: "claude-sonnet-4-6",
+        reasoningEffort: "medium",
+        status: { type: "idle" },
+        hasUnreadTurn: false,
+        readOnly: false,
+        ephemeral: false,
+        capabilities: { subagents: false, sideThreads: false, goalComposer: true, compact: true },
+        turns: [{
+          id: "cl-turn-1",
+          status: "completed",
+          items: [{ id: "cl-a1", type: "agentMessage", status: "completed", text: "Claude Slash 就绪" }]
+        }]
+      });
+      mock.state.onReadSkills = body => {
+        if (body.backend === "claude") {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              backend: "claude",
+              instanceId: body.instanceId || "claude:wsl:test",
+              cwd: "/workspace/demo",
+              nativeCapabilities: { compact: true, goal: true },
+              data: [
+                { name: "alpha-helper", command: "alpha-helper", path: "claude-skill:alpha-helper", backend: "claude", scope: "native", description: "Helper to open item quickly" },
+                { name: "open-item-details", command: "open-item-details", path: "claude-skill:open-item-details", backend: "claude", scope: "native", description: "Inspect item details" },
+                { name: "open-item", command: "open-item", path: "claude-skill:open-item", backend: "claude", scope: "native", description: "Open target item" },
+                { name: "create-readme", command: "create-readme", path: "claude-skill:create-readme", backend: "claude", scope: "native", description: "Create a README.md file" }
+              ]
+            }
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            cwd: "/workspace/demo",
+            data: [
+              { name: "alpha-helper", path: "/workspace/demo/.codex/skills/alpha-helper/SKILL.md", scope: "project", description: "Helper to open item quickly" },
+              { name: "open-item-details", path: "/workspace/demo/.codex/skills/open-item-details/SKILL.md", scope: "project", description: "Inspect item details" },
+              { name: "open-item", path: "/workspace/demo/.codex/skills/open-item/SKILL.md", scope: "project", description: "Open target item" },
+              { name: "create-readme", path: "/workspace/demo/.codex/skills/create-readme/SKILL.md", scope: "project", description: "Create a README.md file" }
+            ]
+          }
+        };
+      };
+
+      const setPromptAndInput = async text => {
+        await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.focus();
+          p.value = ${JSON.stringify(text)};
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(p);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+          p.dispatchEvent(new Event("input", { bubbles: true }));
+        })()`);
+      };
+      const pressKey = async (key, code, vk) => {
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode: vk });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode: vk });
+      };
+      const insertChars = async text => {
+        for (const ch of text) {
+          await cdp.send("Input.insertText", { text: ch });
+        }
+      };
+
+      try {
+        await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+        await cdp.send("Page.navigate", { url: `${mock.origin}/index.html` });
+        await waitFor(`document.querySelectorAll("#sidebar-content .thread-row").length >= 2`);
+        await cdp.eval(`(async () => {
+          const theme = await import("/features/appearance/theme.js");
+          const actions = await import("/core/actions.js");
+          theme.appearance.sessionTypes = { ...(theme.appearance.sessionTypes || {}), codex: true, claude: true };
+          theme.appearance.sessionInstances = { ...(theme.appearance.sessionInstances || {}), "codex:local": true, "claude:wsl:test": true };
+          await actions.loadSidebar();
+          actions.renderSidebar();
+        })()`);
+        await waitFor(`document.querySelectorAll("#sidebar-content .thread-row").length >= 3`);
+
+        // 1) Codex 主会话：验证 /open item、/openItem、/oi 排序与选中插入内联标签、跨标签截断、Esc 抑制与退格恢复
+        await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
+        await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-parent-1"`);
+        await setPromptAndInput("/open item");
+        const codexSpaceLabels = await waitFor(`(() => {
+          const menu = document.getElementById("skill-menu");
+          if (!menu || menu.hidden) return null;
+          const items = [...menu.querySelectorAll(".skill-options .skill-option strong")].map(n => n.textContent);
+          return items.length >= 3 ? items : null;
+        })()`);
+        assert.deepEqual(codexSpaceLabels, ["Open Item", "Open Item Details", "Alpha Helper"], "Codex /open item 应按名称得分优先于描述排序");
+
+        await setPromptAndInput("/openItem");
+        const codexCamelLabels = await waitFor(`(() => {
+          const menu = document.getElementById("skill-menu");
+          if (!menu || menu.hidden) return null;
+          const items = [...menu.querySelectorAll(".skill-options .skill-option strong")].map(n => n.textContent);
+          return items.length === 2 ? items : null;
+        })()`);
+        assert.deepEqual(codexCamelLabels, ["Open Item", "Open Item Details"], "Codex /openItem 应命中连写且不误中仅描述项");
+
+        await setPromptAndInput("/open item");
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Enter", "Enter", 13);
+        const afterCodexSelect = await waitFor(`(() => {
+          const p = document.getElementById("prompt");
+          const menu = document.getElementById("skill-menu");
+          const token = p?.querySelector(".inline-skill");
+          if (!token || !menu?.hidden) return null;
+          return { text: p.value, label: token.textContent };
+        })()`);
+        assert.equal(afterCodexSelect.text, "", "Codex 选中 /open item 应整段替换为内联标签");
+        assert.equal(afterCodexSelect.label, "Open Item");
+
+        // 跨内联标签边界防护：标签前插入 `/old `，光标移回标签后输入 `item`，菜单不得跨芯片触发
+        await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.focus();
+          const token = p.querySelector(".inline-skill");
+          p.insertBefore(document.createTextNode("/old "), token);
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.setStartAfter(token);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        })()`);
+        await insertChars("item");
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "不得跨内联 Skill 标签匹配芯片前的 /old");
+        await insertChars(" /create readme");
+        const afterTokenLabels = await waitFor(`(() => {
+          const menu = document.getElementById("skill-menu");
+          if (!menu || menu.hidden) return null;
+          const items = [...menu.querySelectorAll(".skill-options .skill-option strong")].map(n => n.textContent);
+          return items.includes("Create Readme") ? items : null;
+        })()`);
+        assert.equal(afterTokenLabels[0], "Create Readme");
+
+        // Esc 抑制 + 同起点追加不复弹 + 退格删短自动恢复
+        await setPromptAndInput("/open");
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Escape", "Escape", 27);
+        await waitFor(`document.getElementById("skill-menu")?.hidden === true`);
+        await insertChars(" item");
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Esc 后继续输入 ` item` 应保持收起");
+        for (let i = 0; i < 6; i++) await pressKey("Backspace", "Backspace", 8);
+        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Escape", "Escape", 27);
+        await waitFor(`document.getElementById("skill-menu")?.hidden === true`);
+
+        // 2) Claude 主会话：原位插入 `/open-item ` 后 selectionchange 与继续输参数绝不复弹
+        await cdp.clickSelector(`#sidebar-content .thread-row[data-thread-id="${claudeThreadId}"] .thread-link`);
+        await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "${claudeThreadId}"`);
+        await setPromptAndInput("/open item");
+        await waitFor(`(() => {
+          const menu = document.getElementById("skill-menu");
+          return menu && !menu.hidden && menu.querySelector(".skill-options .skill-option strong")?.textContent === "Open Item";
+        })()`);
+        await pressKey("Enter", "Enter", 13);
+        await waitFor(`document.getElementById("prompt")?.value === "/open-item " && document.getElementById("skill-menu")?.hidden === true`);
+        // 触发真实选区事件与输入参数，菜单必须持续保持收起
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Claude 插入 `/open-item ` 后 selectionchange 不得令菜单复弹");
+        await insertChars("123");
+        await new Promise(resolve => setTimeout(resolve, 120));
+        assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Claude 在 `/open-item ` 后继续输入参数不得复弹");
+        await insertChars(" /createReadme");
+        const claudeSecondLabels = await waitFor(`(() => {
+          const menu = document.getElementById("skill-menu");
+          if (!menu || menu.hidden) return null;
+          const items = [...menu.querySelectorAll(".skill-options .skill-option strong")].map(n => n.textContent);
+          return items.length ? items : null;
+        })()`);
+        assert.deepEqual(claudeSecondLabels, ["Create Readme"], "Claude 同一输入框后方另起 /createReadme 应正常触发");
+
+        assert.equal(cdp.exceptions.length, 0, `UI-006 真实浏览器验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+      } finally {
+        mock.state.onReadSkills = null;
+        mock.state.claudeSessionsEnabled = false;
+        mock.state.extraInstances = [];
+        mock.state.extraRecentThreads = [];
+        mock.state.threads.delete(claudeThreadId);
+      }
     });
   } finally {
     mock.closeAllWs();

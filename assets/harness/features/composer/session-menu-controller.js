@@ -31,8 +31,9 @@ import { sessionInstanceEnabled } from "../session/instances.js";
 import { threadDeletionLocked } from "../sidebar/deletion-state.js";
 import { claudeUsageState, closeClaudeUsageTip } from "./claude-usage.js";
 import {
-  buildComposerAddMenuOptions, fitFloatingModelMenu, readSlashQuery, resolveSessionSkillContext,
-  resolveSessionSkillList, supportedModelEffortsFor, supportsSessionGoalComposer
+  buildComposerAddMenuOptions, evaluateSlashSuppression, fitFloatingModelMenu, readSlashQuery,
+  resolveSessionSkillContext, resolveSessionSkillList, scoreSlashCandidate,
+  supportedModelEffortsFor, supportsSessionGoalComposer
 } from "./composer-rules.js";
 import { scheduledMessageDrafts } from "./drafts.js";
 import { closeContextUsageTip, compactUsageDescription, contextUsage, contextUsageTip } from "./metrics.js";
@@ -42,8 +43,9 @@ import {
   defaultModelEffort, modelLoadError, models, modelsLoadedAt, modelsPromise
 } from "./options-state.js";
 import {
-  effortLabels, promptPlainText, promptSelection, promptSkillPlacements, setPromptSelection,
-  skillIdentity, skillNodeKey, skillVisibleName, syncSelectedSkillsFromPrompt, writePromptContent
+  effortLabels, promptPlainText, promptSelection, promptSkillPlacements, promptSlashSegmentStart,
+  setPromptSelection, skillIdentity, skillNodeKey, skillVisibleName, syncSelectedSkillsFromPrompt,
+  writePromptContent
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import {
@@ -87,10 +89,32 @@ export function createSessionMenuController({
   } = dom;
   let modelQuery = "";
   let skillIndex = 0;
+  // 用户要求对齐 Codex App 的 Slash 抑制机制并防 Claude/Antigravity 原位插入 `/command ` 后复弹：
+  // 按面板隔离维护 { reason: "escaped" | "committed", start, queryRaw/prefix, scope }。
+  let suppressedSlash = null;
   const unregisterOverlays = [];
 
   const currentThreadId = () => getThreadId();
   const creatingNow = () => capabilities.allowCreating === true && isCreating();
+  const currentSlashSuppressionScope = () => `${getDraftKey?.() ?? ""}|${currentThreadId() ?? ""}|${creatingNow() ? "creating" : "thread"}`;
+
+  function resolveUnsuppressedSlashQuery(query) {
+    const result = evaluateSlashSuppression(suppressedSlash, query, {
+      promptText: promptPlainText(prompt),
+      scope: currentSlashSuppressionScope()
+    });
+    suppressedSlash = result.nextSuppressed;
+    return result.blocked ? null : query;
+  }
+
+  function recordCommittedSlash(start, prefix) {
+    suppressedSlash = {
+      reason: "committed",
+      start,
+      prefix,
+      scope: currentSlashSuppressionScope()
+    };
+  }
 
   function closeSessionModelMenu() {
     if (modelMenu.hidden) return;
@@ -122,6 +146,7 @@ export function createSessionMenuController({
     if (keepContextUsage) exceptIds.add(`pane-context-tip:${pane.id}`);
     if (keepClaudeUsage) exceptIds.add(`pane-claude-usage:${pane.id}`);
     closeOverlaysForOwner(pane.id, reason, { exceptIds: exceptIds.size ? exceptIds : null });
+    suppressedSlash = null;
     closeSessionModelMenu();
     closeSessionSkillMenu();
     if (!keepContextUsage && contextUsageTip?.trigger === contextInfoBtn) {
@@ -181,7 +206,18 @@ export function createSessionMenuController({
       containsPath: path => pathContainsNode(path, skillMenu) || pathContainsNode(path, prompt),
       close: (reason, event) => {
         if (skillMenu.hidden) return false;
-        if (reason === "escape") event?.preventDefault?.();
+        if (reason === "escape") {
+          event?.preventDefault?.();
+          const activeQuery = readSlashQuery(prompt, { minStart: promptSlashSegmentStart(prompt) });
+          suppressedSlash = activeQuery
+            ? {
+                reason: "escaped",
+                start: activeQuery.start,
+                queryRaw: String(activeQuery.raw ?? activeQuery.query ?? "").toLowerCase(),
+                scope: currentSlashSuppressionScope()
+              }
+            : null;
+        }
         closeSessionSkillMenu();
         if (reason === "escape") prompt.focus?.({ preventScroll: true });
         return true;
@@ -517,9 +553,13 @@ export function createSessionMenuController({
   }
 
   function collectSlashEntries() {
-    const query = readSlashQuery(prompt);
+    const rawQuery = readSlashQuery(prompt, {
+      minStart: typeof promptSlashSegmentStart === "function" ? promptSlashSegmentStart(prompt) : 0
+    });
+    const query = typeof resolveUnsuppressedSlashQuery === "function" ? resolveUnsuppressedSlashQuery(rawQuery) : rawQuery;
     if (!query) return [];
     const q = query.query;
+    const qRaw = String(query.raw ?? query.query ?? "").trim();
     const backend = activePaneBackend();
     const entries = [];
     const skillCtx = resolveSkillCatalogTarget();
@@ -527,47 +567,83 @@ export function createSessionMenuController({
       skillScope, skillChoices, skillCatalogs, globalSkillChoices, skillScopeKey
     });
     const chosenSkillKeys = backend === "codex" ? new Set(state.selectedSkills.map(skillNodeKey)) : null;
-    // 用户要求在已有文字或文件内容后面输入 / 时同样显示 Skill；三端在任意触发 / 菜单的位置均可检索并插入 Skill。
+    // 用户要求在已有文字或文件内容后面输入 / 时同样显示 Skill，并对齐 Codex App 支持多词空格、连写与 CamelHumps 匹配及组内按匹配分排序。
+    const skillMatches = [];
     for (const skill of skills) {
       if (!skill?.name) continue;
       if (chosenSkillKeys?.has(skillNodeKey(skill))) continue;
       if (backend === "codex" && state.selectedSkills.some(item => skillIdentity(item) === skillIdentity(skill))) continue;
       const label = skillVisibleName(skill);
-      const haystack = `${skill.name} ${label} ${skill.description || ""}`.toLowerCase();
-      if (!q || haystack.includes(q)) {
-        entries.push({ type: "skill", skill, name: label, description: skill.description || "", enabled: true });
+      const score = qRaw
+        ? scoreSlashCandidate(qRaw, {
+            names: [label, skill.name, skill.command],
+            description: skill.description || ""
+          })
+        : 1;
+      if (score > 0) {
+        skillMatches.push({
+          score,
+          order: skillMatches.length,
+          entry: { type: "skill", skill, name: label, description: skill.description || "", enabled: true }
+        });
       }
     }
+    if (qRaw && skillMatches.length > 1) {
+      skillMatches.sort((left, right) => right.score - left.score || left.order - right.order);
+    }
+    for (const item of skillMatches) entries.push(item.entry);
+
+    const commandMatches = [];
+    const pushCommand = (entry, aliases) => {
+      const score = qRaw ? scoreSlashCandidate(qRaw, { names: aliases }) : 1;
+      commandMatches.push({ score, order: commandMatches.length, entry });
+    };
     if (compactEntryVisible() && (!q || compactCommandMatches(q))) {
-      entries.push({ type: "compact", name: "压缩", description: compactUsageDescription(contextUsage(activeThread()?.tokenUsage)), enabled: compactEntryAvailable() });
+      pushCommand(
+        { type: "compact", name: "压缩", description: compactUsageDescription(contextUsage(activeThread()?.tokenUsage)), enabled: compactEntryAvailable() },
+        ["压缩", "compact", "context", "上下文"]
+      );
     }
     // 用户要求分支紧接“压缩”并与回复菜单同名；保留旧搜索词，不支持的会话不显示禁用占位。
     if (capabilities.allowFork === true && !creatingNow() && threadForkAllowed()
-        && (!q || ["fork", "分支到新聊天", "在新聊天中分支"].some(v => v.includes(q)))) {
+        && (!q || scoreSlashCandidate(qRaw, { names: ["fork", "分支到新聊天", "在新聊天中分支"] }) > 0)) {
       const text = promptPlainText(prompt);
       const emptyAroundQuery = !(text.slice(0, query.start) + text.slice(query.end)).trim();
       const canFork = forkAvailable() && !editingMessage && !editingQueuedMessage
         && !state.selectedGoal && !state.selectedSkills.length && emptyAroundQuery;
-      entries.push({ type: "fork", name: "分支到新聊天", description: "在当前工作区继续最新会话历史", enabled: canFork });
+      pushCommand(
+        { type: "fork", name: "分支到新聊天", description: "在当前工作区继续最新会话历史", enabled: canFork },
+        ["fork", "分支到新聊天", "在新聊天中分支"]
+      );
     }
     if (goalEntryVisible() && (!q || goalCommandMatches(q))) {
       const reason = goalComposerReason();
-      entries.push({
-        type: "goal",
-        name: "目标",
-        description: reason || "设置要持续追求的目标",
-        enabled: !isReadOnly() && !state.selectedScheduledAt && !reason
-      });
+      pushCommand(
+        {
+          type: "goal",
+          name: "目标",
+          description: reason || "设置要持续追求的目标",
+          enabled: !isReadOnly() && !state.selectedScheduledAt && !reason
+        },
+        ["目标", "goal", "持续追求"]
+      );
     }
     // 用户要求在 / 菜单提供提示词优化；独立优化服务不依赖 Claude 原生压缩或目标能力，服务未开启时以禁用态展示。
     if (!q || promptOptimizationCommandMatches(q)) {
-      entries.push({
-        type: "promptOptimize",
-        name: "提示词优化",
-        description: "使用已配置的模型改写当前输入",
-        enabled: !!optimizeBtn && !optimizeBtn.disabled && !isReadOnly()
-      });
+      pushCommand(
+        {
+          type: "promptOptimize",
+          name: "提示词优化",
+          description: "使用已配置的模型改写当前输入",
+          enabled: !!optimizeBtn && !optimizeBtn.disabled && !isReadOnly()
+        },
+        ["提示词优化", "优化提示词", "prompt-optimize", "optimize"]
+      );
     }
+    if (qRaw && commandMatches.length > 1) {
+      commandMatches.sort((left, right) => right.score - left.score || left.order - right.order);
+    }
+    for (const item of commandMatches) entries.push(item.entry);
     return entries;
   }
 
@@ -586,7 +662,9 @@ export function createSessionMenuController({
   }
 
   function applySessionSlashEntry(entry) {
-    const query = readSlashQuery(prompt);
+    const query = readSlashQuery(prompt, {
+      minStart: typeof promptSlashSegmentStart === "function" ? promptSlashSegmentStart(prompt) : 0
+    });
     if (!entry || !entry.enabled || !query) return;
     if (entry.type === "compact") {
       prompt.setRangeText("", query.start, query.end, "end");
@@ -641,7 +719,11 @@ export function createSessionMenuController({
         // 用户要求 Claude 与 Antigravity 在光标处原位插入原生 /command 文本，不构造 Codex 的 $标记与 skills 字段。
         if (entry.skill?.backend !== backend || typeof command !== "string"
             || !/^[\p{L}\p{N}_.:-]{1,256}$/u.test(command)) return;
-        prompt.setRangeText(`/${command} `, query.start, query.end, "end");
+        const inserted = `/${command} `;
+        // 必须在 setRangeText 前记录 committed 抑制：放开多词空格后，写入带尾空格的 `/command ` 会触发 selectionchange，
+        // 提前标记可彻底阻止菜单复弹，同时在用户退格删改命令本身时自动恢复联想。
+        if (typeof recordCommittedSlash === "function") recordCommittedSlash(query.start, inserted);
+        prompt.setRangeText(inserted, query.start, query.end, "end");
         closeSessionSkillMenu();
         rememberDraft();
         updateComposer();
@@ -668,8 +750,11 @@ export function createSessionMenuController({
 
   // 用户要求 Slash 复用菜单视觉时仍由编辑器持有焦点，不能通过菜单按钮抢走光标。
   function renderSessionSkillMenu(errorMessage = "") {
-    const query = readSlashQuery(prompt);
-    const entries = collectSlashEntries();
+    const rawQuery = readSlashQuery(prompt, {
+      minStart: typeof promptSlashSegmentStart === "function" ? promptSlashSegmentStart(prompt) : 0
+    });
+    const query = typeof resolveUnsuppressedSlashQuery === "function" ? resolveUnsuppressedSlashQuery(rawQuery) : rawQuery;
+    const entries = query ? collectSlashEntries() : [];
     if (!query || isReadOnly() || (!entries.length && !errorMessage)) { closeSessionSkillMenu(); return; }
     closePopup();
     if (contextUsageTip?.trigger === contextInfoBtn) closeContextUsageTip();
@@ -739,7 +824,10 @@ export function createSessionMenuController({
   }
 
   function updateSessionSkillMenu() {
-    const query = readSlashQuery(prompt);
+    const rawQuery = readSlashQuery(prompt, {
+      minStart: typeof promptSlashSegmentStart === "function" ? promptSlashSegmentStart(prompt) : 0
+    });
+    const query = typeof resolveUnsuppressedSlashQuery === "function" ? resolveUnsuppressedSlashQuery(rawQuery) : rawQuery;
     const editingMsg = capabilities.allowEdit === true && !!editingMessage;
     const editingQueued = capabilities.queuedEdit === true ? editingQueuedMessage : null;
     // 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开。
@@ -754,8 +842,12 @@ export function createSessionMenuController({
       const loader = capabilities.allowCreating ? loadSkillChoices : loadPaneSkillChoices;
       const scopeAtLoad = skillCtx.scope;
       void loader(skillCtx.scope, skillCtx.payload).catch(error => {
+        const latestRaw = readSlashQuery(prompt, {
+          minStart: typeof promptSlashSegmentStart === "function" ? promptSlashSegmentStart(prompt) : 0
+        });
+        const latestQuery = typeof resolveUnsuppressedSlashQuery === "function" ? resolveUnsuppressedSlashQuery(latestRaw) : latestRaw;
         if (!isDisposed() && pane.visible && document.activeElement === prompt
-            && resolveSkillCatalogTarget()?.scope === scopeAtLoad && readSlashQuery(prompt)) {
+            && resolveSkillCatalogTarget()?.scope === scopeAtLoad && latestQuery) {
           renderSessionSkillMenu(error?.message || "读取 Skill 列表失败");
         }
       });
@@ -891,6 +983,7 @@ export function createSessionMenuController({
   };
 
   function dispose() {
+    suppressedSlash = null;
     closeOwnedOverlays("owner-disposed");
     for (const unregister of unregisterOverlays) unregister();
     unregisterOverlays.length = 0;
@@ -911,7 +1004,10 @@ export function createSessionMenuController({
       if (!modelMenu.hidden) renderSessionModelMenu();
     },
     onSkillsUpdated: () => {
-      if (!isDisposed() && pane.visible && (!skillMenu.hidden || (document.activeElement === prompt && readSlashQuery(prompt)))) {
+      if (isDisposed() || !pane.visible) return;
+      const rawQuery = readSlashQuery(prompt, { minStart: promptSlashSegmentStart(prompt) });
+      const activeQuery = resolveUnsuppressedSlashQuery(rawQuery);
+      if (!skillMenu.hidden || (document.activeElement === prompt && activeQuery)) {
         renderSessionSkillMenu();
       }
     },

@@ -146,13 +146,256 @@ export function buildSchedulePresets() {
   ];
 }
 
-export function readSlashQuery(prompt) {
+// 用户要求对齐 Codex App 的 `/` 多词与连写搜索行为（UI-006）：
+// - 允许单行普通空格（如 `/open item`）与连写名称（如 `/openItem`、`/openitem`）；
+// - 禁止 `/` 后首字符为空白（屏蔽 `/ `、`1 / 2`）、连续双空格、额外 `/`、换行、标点及超长正文；
+// - 通过 minStart 在光标前最后一个内联标签处截断，防止跨 Skill/目标/定时标签误匹配前文 `/`。
+// 同步核对：session-menu-controller.js 的抑制状态与 skill-catalog.js / goal/state.js 的命令匹配。
+const SLASH_QUERY_PATTERN = /(?:^|\s)\/(?:([\p{L}\p{N}\p{M}.:_\\-]+(?: [\p{L}\p{N}\p{M}.:_\\-]+)* ?))?$/u;
+const SLASH_QUERY_MAX_LENGTH = 80;
+const SLASH_QUERY_MAX_WORDS = 8;
+const SLASH_SEPARATOR_RE = /[\s_:\-+.\/\\]+/u;
+const SLASH_TOKEN_SPLIT_RE = /[\s_:\-+.\/\\]+/gu;
+
+export function readSlashQuery(prompt, { minStart = 0 } = {}) {
   if (!prompt || prompt.selectionStart !== prompt.selectionEnd) return null;
-  const text = prompt.value.slice(0, prompt.selectionStart);
-  const match = /(?:^|\s)\/([^\s/]*)$/.exec(text);
-  return match
-    ? { query: match[1].toLowerCase(), start: prompt.selectionStart - match[1].length - 1, end: prompt.selectionStart }
-    : null;
+  const cursor = Number.isInteger(prompt.selectionStart) ? prompt.selectionStart : 0;
+  const value = String(prompt.value ?? "");
+  const boundary = Math.min(cursor, Math.max(0, Number.isFinite(minStart) ? minStart : 0));
+  const text = value.slice(boundary, cursor);
+  const match = SLASH_QUERY_PATTERN.exec(text);
+  if (!match) return null;
+  const raw = match[1] ?? "";
+  if (raw.length > SLASH_QUERY_MAX_LENGTH) return null;
+  const trimmed = raw.trim();
+  const words = trimmed ? trimmed.split(" ") : [];
+  if (words.length > SLASH_QUERY_MAX_WORDS) return null;
+  return {
+    query: trimmed.toLowerCase(),
+    raw,
+    hasTrailingSpace: raw.length > 0 && raw.endsWith(" "),
+    start: cursor - raw.length - 1,
+    end: cursor
+  };
+}
+
+export function tokenizeSlashText(text) {
+  const source = String(text ?? "").trim();
+  if (!source) return [];
+  const withCamelBreaks = source
+    .replace(/([\p{Ll}\p{Nd}])([\p{Lu}])/gu, "$1 $2")
+    .replace(/([\p{Lu}]+)([\p{Lu}][\p{Ll}])/gu, "$1 $2");
+  return withCamelBreaks
+    .toLowerCase()
+    .split(SLASH_TOKEN_SPLIT_RE)
+    .filter(Boolean);
+}
+
+export function compactSlashText(text) {
+  return tokenizeSlashText(text).join("");
+}
+
+function isSlashWordStart(text, index) {
+  if (index < 0 || index >= text.length) return false;
+  const ch = text[index];
+  if (SLASH_SEPARATOR_RE.test(ch)) return false;
+  if (index === 0) return true;
+  const prev = text[index - 1];
+  if (SLASH_SEPARATOR_RE.test(prev)) return true;
+  const isUpper = ch >= "A" && ch <= "Z";
+  const isLower = ch >= "a" && ch <= "z";
+  const isDigit = ch >= "0" && ch <= "9";
+  const prevUpper = prev >= "A" && prev <= "Z";
+  const prevLower = prev >= "a" && prev <= "z";
+  const prevDigit = prev >= "0" && prev <= "9";
+  if (isUpper) {
+    if (!prevUpper) return true;
+    const next = text[index + 1] || "";
+    return next >= "a" && next <= "z";
+  }
+  if (isDigit) return !prevDigit;
+  if (isLower) return prevDigit || (!prevLower && !prevUpper);
+  return true;
+}
+
+function scoreOrderedTokenPrefixMatch(targetTokens, queryTokens) {
+  if (!targetTokens.length || !queryTokens.length || queryTokens.length > targetTokens.length) return 0;
+  let best = 0;
+  const search = (qi, ti, firstIdx, skipped, exactCount) => {
+    if (qi === queryTokens.length) {
+      const score = 28000
+        + (firstIdx === 0 ? 4000 : 0)
+        - firstIdx * 100
+        - skipped * 400
+        + exactCount * 200;
+      if (score > best) best = score;
+      return;
+    }
+    const remaining = queryTokens.length - qi;
+    const qToken = queryTokens[qi];
+    for (let idx = ti; idx <= targetTokens.length - remaining; idx++) {
+      const tToken = targetTokens[idx];
+      if (!tToken.startsWith(qToken)) continue;
+      const nextFirst = firstIdx < 0 ? idx : firstIdx;
+      const nextSkipped = firstIdx < 0 ? 0 : skipped + (idx - ti);
+      const nextExact = exactCount + (tToken === qToken ? 1 : 0);
+      search(qi + 1, idx + 1, nextFirst, nextSkipped, nextExact);
+      if (firstIdx >= 0 && idx === ti) break;
+    }
+  };
+  search(0, 0, -1, 0, 0);
+  return best;
+}
+
+function scoreAcronymTokenMatch(targetTokens, qCompact) {
+  // 对齐 Codex App `MinusculeMatcher` 词首跳跃规则：只允许从每个目标词词首匹配前缀（支持 `/oi`、`/cr`、`/opit`），
+  // 禁止在单词内部跨字符随意匹配造成垃圾误命中。
+  if (!targetTokens.length || qCompact.length < 2 || qCompact.length > 24 || targetTokens.length < 2) return 0;
+  const memo = new Map();
+  const solve = (qi, ti, started) => {
+    if (qi === qCompact.length) return { score: 0, fragments: 0, skipped: 0, firstIdx: -1 };
+    if (ti >= targetTokens.length) return null;
+    const key = `${qi}:${ti}:${started ? 1 : 0}`;
+    if (memo.has(key)) return memo.get(key);
+    let best = null;
+    const token = targetTokens[ti];
+    const skipRes = solve(qi, ti + 1, started);
+    if (skipRes) {
+      best = {
+        score: skipRes.score - (started ? 300 : 0),
+        fragments: skipRes.fragments,
+        skipped: skipRes.skipped + (started ? 1 : 0),
+        firstIdx: skipRes.firstIdx
+      };
+    }
+    const maxLen = Math.min(token.length, qCompact.length - qi);
+    for (let len = 1; len <= maxLen; len++) {
+      if (token[len - 1] !== qCompact[qi + len - 1]) break;
+      const sub = solve(qi + len, ti + 1, true);
+      if (!sub) continue;
+      const firstIdx = started ? sub.firstIdx : ti;
+      const candScore = (len === token.length ? 150 : 0) - 50 + sub.score;
+      const cand = {
+        score: candScore,
+        fragments: 1 + sub.fragments,
+        skipped: sub.skipped,
+        firstIdx
+      };
+      if (!best || cand.score > best.score) best = cand;
+    }
+    memo.set(key, best);
+    return best;
+  };
+  const res = solve(0, 0, false);
+  if (!res || res.fragments < 2) return 0;
+  const firstIdx = res.firstIdx >= 0 ? res.firstIdx : 0;
+  return Math.max(1, 22000 + (firstIdx === 0 ? 3000 : 0) - firstIdx * 100 + res.score);
+}
+
+export function scoreSlashField(target, rawQuery) {
+  const qRaw = String(rawQuery ?? "").trim();
+  if (!qRaw) return 1;
+  const tRaw = String(target ?? "").trim();
+  if (!tRaw) return 0;
+  const tLower = tRaw.toLowerCase();
+  const qLower = qRaw.toLowerCase().replace(/\s+/g, " ");
+  const tTokens = tokenizeSlashText(tRaw);
+  const tCompact = tTokens.join("");
+  const qTokens = tokenizeSlashText(qRaw);
+  const qCompact = qTokens.join("");
+  const lenPenalty = Math.min(tRaw.length, 400);
+
+  if (tLower === qLower) return 50000 - lenPenalty;
+  if (qCompact && tCompact === qCompact) return 48000 - lenPenalty;
+  if (tLower.startsWith(qLower)) return 45000 - lenPenalty;
+  if (qCompact && tCompact.startsWith(qCompact)) return 43000 - lenPenalty;
+
+  let best = 0;
+
+  const literalIdx = tLower.indexOf(qLower);
+  if (literalIdx >= 0) {
+    best = Math.max(best, isSlashWordStart(tRaw, literalIdx)
+      ? 38000 - Math.min(literalIdx * 10, 5000) - lenPenalty
+      : 12000 - Math.min(literalIdx * 10, 5000) - lenPenalty);
+  }
+  if (qCompact) {
+    const compactIdx = tCompact.indexOf(qCompact);
+    if (compactIdx >= 0) {
+      let pos = 0, wordIndex = -1;
+      for (let i = 0; i < tTokens.length; i++) {
+        if (pos === compactIdx) { wordIndex = i; break; }
+        pos += tTokens[i].length;
+      }
+      best = Math.max(best, wordIndex >= 0
+        ? 36000 - wordIndex * 50 - lenPenalty
+        : 11000 - Math.min(compactIdx * 10, 5000) - lenPenalty);
+    }
+  }
+
+  if (qTokens.length >= 2) {
+    const tokenScore = scoreOrderedTokenPrefixMatch(tTokens, qTokens);
+    if (tokenScore > 0) best = Math.max(best, tokenScore - lenPenalty);
+  }
+
+  if (qCompact && !/\s/.test(qRaw)) {
+    const acronymScore = scoreAcronymTokenMatch(tTokens, qCompact);
+    if (acronymScore > 0) best = Math.max(best, acronymScore - lenPenalty);
+  }
+
+  return best;
+}
+
+export function scoreSlashDescription(description, rawQuery) {
+  const qLower = String(rawQuery ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!qLower) return 1;
+  const dLower = String(description ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!dLower) return 0;
+  const idx = dLower.indexOf(qLower);
+  if (idx < 0) return 0;
+  // 描述仅做连续子串低分兜底（< 2000），避免长描述抢占名称匹配结果。
+  return 1000 + (idx === 0 ? 200 : 0) - Math.min(idx, 500);
+}
+
+export function scoreSlashCandidate(rawQuery, { names = [], description = "" } = {}) {
+  const q = String(rawQuery ?? "").trim();
+  if (!q) return 1;
+  let best = 0;
+  for (const name of names) {
+    if (!name) continue;
+    const score = scoreSlashField(name, q);
+    if (score > best) best = score;
+  }
+  if (best > 0) return best;
+  return scoreSlashDescription(description, q);
+}
+
+// 对齐 Codex App `dismissedMatch`（Esc 抑制 + 退格恢复）与 Elves Claude/Antigravity 插入 `/<command> ` 防复弹保护。
+export function evaluateSlashSuppression(suppressed, query, { promptText = "", scope = "" } = {}) {
+  if (!suppressed) return { nextSuppressed: null, blocked: false };
+  if (suppressed.scope != null && suppressed.scope !== scope) {
+    return { nextSuppressed: null, blocked: false };
+  }
+  if (suppressed.reason === "committed") {
+    const text = String(promptText ?? "");
+    const prefix = String(suppressed.prefix ?? "");
+    if (!prefix || !text.slice(suppressed.start).startsWith(prefix)) {
+      return { nextSuppressed: null, blocked: false };
+    }
+    const blocked = !!query && query.start === suppressed.start;
+    return { nextSuppressed: suppressed, blocked };
+  }
+  if (suppressed.reason === "escaped") {
+    if (!query || query.start !== suppressed.start) {
+      return { nextSuppressed: null, blocked: false };
+    }
+    const currentRaw = String(query.raw ?? query.query ?? "").toLowerCase();
+    const dismissedRaw = String(suppressed.queryRaw ?? "").toLowerCase();
+    if (!currentRaw.startsWith(dismissedRaw)) {
+      return { nextSuppressed: null, blocked: false };
+    }
+    return { nextSuppressed: suppressed, blocked: true };
+  }
+  return { nextSuppressed: null, blocked: false };
 }
 
 export function parseGoalPrefix(value, backend = "codex") {
