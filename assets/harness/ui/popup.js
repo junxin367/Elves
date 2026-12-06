@@ -4,8 +4,9 @@
 import { menuHorizontalLeft } from "./position.js";
 import { element } from "./dom.js";
 import {
-  createMenuButton, createMenuDescription, createMenuEmpty, createMenuGroup, createMenuHelp,
-  createMenuItem, createMenuSearch, createMenuSeparator, createMenuSurface, createMenuTitle, shouldShowMenuSearch
+  createMenuButton, createMenuDescription, createMenuEmpty, createMenuGroup, createMenuGroupLabel,
+  createMenuHelp, createMenuItem, createMenuSearch, createMenuSeparator, createMenuSurface,
+  createMenuTitle, shouldShowMenuSearch
 } from "./menu-parts.js";
 
 export let activePopup = null;
@@ -208,7 +209,8 @@ export function renderPopup({ skipUnchanged = false } = {}) {
       option.description || "", option.descriptionPlacement || "below", option.icon || "",
       option.iconKey ?? null, typeof option.renderIcon === "function", option.shortcut || "",
       option.ariaKeyShortcuts || "", option.disabled === true,
-      option.danger === true, option.separatorBefore === true, option.footer === true,
+      option.danger === true, option.separatorBefore === true, option.groupLabel ?? "",
+      option.role ?? "", option.footer === true,
       option.checkable === true, option.selected === true, option.checkmark ?? null,
       !!option.submenu, option.submenuKey ?? null
     ])
@@ -250,13 +252,21 @@ export function renderPopup({ skipUnchanged = false } = {}) {
     query ? trigger.selectSearchLabel ? "没有匹配的选项，请修改搜索条件" : "没有匹配的项目，请修改搜索条件"
       : trigger.popupEmptyText || (hasFooter ? "本机暂无可用项目" : "暂无可用选项"), "popover-empty"));
   choices.forEach(option => {
+    const target = option.footer ? list : options;
     if (option.separatorBefore) {
-      (option.footer ? list : options).append(createMenuSeparator("popup-separator"));
+      target.append(createMenuSeparator("popup-separator"));
     }
+    if (option.groupLabel) {
+      target.append(createMenuGroupLabel(option.groupLabel, "popup-group-label"));
+    }
+    const itemRole = trigger.selectOptions ? "option"
+      : option.role || (option.checkable ? "menuitemcheckbox" : "menuitem");
+    const itemSelected = trigger.selectOptions ? trigger.value === option.value
+      : option.checkable || itemRole === "menuitemradio" || itemRole === "menuitemcheckbox" ? !!option.selected : null;
     let node;
     node = createMenuItem({
-      ...option, selected: trigger.selectOptions ? trigger.value === option.value : option.checkable ? !!option.selected : null,
-      role: trigger.selectOptions ? "option" : option.checkable ? "menuitemcheckbox" : "menuitem",
+      ...option, selected: itemSelected,
+      role: itemRole,
       submenu: !!option.submenu, labelClassName: "popup-option-label",
       className: `popup-option${option.footer ? " popup-option-footer" : ""}${option.danger ? " popup-option-danger" : ""}`,
       action: () => {

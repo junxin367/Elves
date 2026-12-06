@@ -49,7 +49,8 @@ pub(super) fn defaults() -> Value {
     json!({
         "conversationWidth":950,"projectThreadLimit":5,
         "sessionTypes":{"codex":true,"claude":false,"antigravity":false},"sessionInstances":null,"sessionFilter":"all",
-        "sidebar":{"mode":null,"chats":null,"projects":null,"pinned":null,"showPinned":false},
+        // 用户要求最近会话“优先事项”分组支持跨端共享的排序规则（default=加入顺序，status=状态优先），默认按加入顺序。
+        "sidebar":{"mode":null,"chats":null,"projects":null,"pinned":null,"showPinned":false,"prioritySort":"default"},
         "newChat":{},
         "notifications":{"enabled":false,"approval":true,"question":true,"completed":true,"failed":false},
         "conversationNaming":super::conversation_naming::Settings::default(),
@@ -130,7 +131,14 @@ fn validate(value: &Value) -> Result<(), ApiError> {
     let sidebar = &value["sidebar"];
     if !exact_keys(
         sidebar,
-        &["mode", "chats", "projects", "pinned", "showPinned"],
+        &[
+            "mode",
+            "chats",
+            "projects",
+            "pinned",
+            "showPinned",
+            "prioritySort",
+        ],
     ) || !(sidebar["mode"].is_null()
         || ["project", "list"]
             .iter()
@@ -142,6 +150,9 @@ fn validate(value: &Value) -> Result<(), ApiError> {
                     .any(|mode| sidebar[key] == *mode)
         })
         || !sidebar["showPinned"].is_boolean()
+        || !["default", "status"]
+            .iter()
+            .any(|mode| sidebar["prioritySort"] == *mode)
     {
         return Err(invalid());
     }
@@ -1125,6 +1136,79 @@ mod shared_settings_development {
         assert_eq!(
             fixed_naming["settings"]["conversationNaming"]["instanceId"],
             "codex:local"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_settings_sidebar_priority_sort_defaults_persists_and_validates() {
+        let (directory, auth) = fixture().await;
+        let settings = &auth.controller.shared_settings;
+
+        // 1) 默认值为加入顺序（default），且兼容无 prioritySort 的历史存档
+        let initial = settings.snapshot().await.unwrap();
+        assert_eq!(initial["settings"]["sidebar"]["prioritySort"], "default");
+        let legacy_doc = json!({
+            "revision": 1,
+            "values": {
+                "sidebar": { "showPinned": true }
+            }
+        });
+        assert!(validate_storage(&legacy_doc).is_ok());
+
+        // 2) 保存为状态优先（status）并重开校验持久化
+        let updated = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": initial["revision"],
+                    "base": initial["settings"],
+                    "patch": { "sidebar": { "prioritySort": "status" } }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["settings"]["sidebar"]["prioritySort"], "status");
+        let reopened = SharedSettings::new(directory.path())
+            .snapshot()
+            .await
+            .unwrap();
+        assert_eq!(reopened["settings"]["sidebar"]["prioritySort"], "status");
+
+        // 3) 切回加入顺序（default）
+        let back = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": updated["revision"],
+                    "base": updated["settings"],
+                    "patch": { "sidebar": { "prioritySort": "default" } }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(back["settings"]["sidebar"]["prioritySort"], "default");
+
+        // 4) 非法取值必须被拒绝且不推进 revision
+        for bad in [json!("active"), json!(""), json!(null), json!(true), json!(1)] {
+            let err = settings
+                .update(
+                    &json!({
+                        "operation": "save",
+                        "expectedRevision": back["revision"],
+                        "base": back["settings"],
+                        "patch": { "sidebar": { "prioritySort": bad } }
+                    }),
+                    &auth,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 400);
+        }
+        assert_eq!(
+            settings.snapshot().await.unwrap()["revision"],
+            back["revision"]
         );
     }
 }

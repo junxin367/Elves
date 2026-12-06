@@ -37,6 +37,12 @@ export function createMenuTitle(text, className = "") {
   return element("div", `menu-title ${className}`.trim(), text);
 }
 
+export function createMenuGroupLabel(text, className = "") {
+  const node = element("div", `menu-group-label ${className}`.trim(), text);
+  node.setAttribute("role", "presentation");
+  return node;
+}
+
 export function createMenuEmpty(text, className = "") {
   return createMenuDescription(text, `menu-empty ${className}`.trim(), "p");
 }

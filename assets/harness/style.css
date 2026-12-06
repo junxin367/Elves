@@ -1363,7 +1363,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .ui-menu{padding:var(--menu-padding);background:var(--control-bg,var(--side));color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup);box-shadow:var(--menu-shadow);font-family:var(--ui-font-family);font-size:var(--menu-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;z-index:var(--layer-menu)}
 /* 用户要求模型、权限、右键、＋及 Slash 菜单的操作项和分组标题禁选；仅作用于控件本身，
  * 不对 .ui-menu / .ui-popup 禁选，菜单搜索框、独立说明和错误原因仍能选中复制。 */
-.menu-item,.menu-button,.menu-title,.menu-help{-webkit-user-select:none;user-select:none}
+.menu-item,.menu-button,.menu-title,.menu-group-label,.menu-help{-webkit-user-select:none;user-select:none}
 .menu-group{min-width:0}
 .menu-item{display:flex;align-items:center;gap:var(--menu-item-gap);flex-shrink:0;width:100%;min-width:0;min-height:var(--menu-item-height);padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border:0;border-radius:var(--radius-control);background:transparent;color:var(--text);font-family:var(--ui-font-family);font-size:var(--menu-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;text-align:left;cursor:pointer}
 :is(.popup-list,.popup-options,.menu-group):has(>.menu-item:not(.popup-option-footer)>.menu-item-label:not(.menu-item-label-inline)>.menu-description)>.menu-item:not(.popup-option-footer){min-height:var(--menu-item-described-height)}
@@ -1375,6 +1375,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .menu-item-label-inline>.menu-item-name{flex-shrink:0}
 .menu-item-label-inline>.menu-description{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .menu-title{flex-shrink:0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);font-size:var(--menu-font-size);font-weight:inherit;line-height:1.4}
+/* 公共菜单分组标签：遵循说明文字 78.57% 字号层级，与菜单项左对齐且不可拖选。 */
+.menu-group-label{flex-shrink:0;padding:5px var(--menu-item-padding-inline) 3px;font-size:var(--menu-description-font-size);font-weight:var(--ui-font-weight,400);line-height:1.4;color:var(--muted)}
 .menu-empty{margin:0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline)}
 .menu-search{width:calc(100% - 8px);flex-shrink:0;margin:var(--menu-padding);padding:var(--menu-item-padding-block) 8px;min-height:32px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--side));color:var(--text);font-family:var(--ui-font-family);font-size:var(--menu-search-font-size);font-weight:var(--ui-font-weight,400)}
 .menu-search::placeholder{color:var(--muted)}
@@ -1413,6 +1415,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .composer-permissions-popup .popup-note{flex-shrink:0;margin:var(--menu-padding) 0 0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border-top:1px solid var(--menu-divider,var(--line))}
 .composer-claude-permissions-popup .popup-note,.composer-antigravity-permissions-popup .popup-note{margin:0 8px 4px;border-top:0;border-bottom:1px solid var(--menu-divider,var(--line))}
 .composer-add-popup .popup-option>.ui-icon{color:var(--muted)}
+/* 优先事项“更多功能”菜单采用方案 B（紧凑单行，176px 起自适应）：图标使用次要文字色，主文字单行不折行。 */
+.priority-options-popup .popup-option>.ui-icon{color:var(--muted)}
+.priority-options-popup .popup-option-label>span{white-space:nowrap}
 /* @harness-shared-ui:start popup-submenu */
 .ui-popup.has-submenu{overflow:visible}
 .popup-submenu.ui-popup{animation:none}

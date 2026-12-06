@@ -23,7 +23,7 @@ import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared
 
 export let sidebarBusy = false;
 export function setSidebarBusy(value) { return sidebarBusy = value; }
-export let sidebarFilters = { mode: null, chats: null, projects: null, pinned: null, showPinned: false };
+export let sidebarFilters = { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" };
 export let sidebarPreferenceScope = null;
 export function setSidebarPreferenceScope(value) { return sidebarPreferenceScope = value; }
 // 侧栏偏好与其他非外观设置共用服务快照，不再按设备或浏览器存储。
@@ -136,10 +136,30 @@ export function restoreSidebarPreferences() {
   const scope = privateInputScope(session);
   if (scope === sidebarPreferenceScope) return;
   sidebarPreferenceScope = scope;
-  sidebarFilters = { mode: null, chats: null, projects: null, pinned: null, showPinned: false };
+  sidebarFilters = { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" };
   if (!scope) return;
-  if (sharedSettingsState.scope === scope && sharedSettingsState.ready)
+  if (sharedSettingsState.scope === scope && sharedSettingsState.ready) {
     Object.assign(sidebarFilters, sharedSettingsState.settings.sidebar);
+    sidebarFilters.prioritySort = sidebarFilters.prioritySort === "status" ? "status" : "default";
+  }
+}
+const pendingSidebarTargets = {
+  scope: null, epoch: "", prioritySort: null, showPinned: null, prioritySortToken: 0, showPinnedToken: 0
+};
+function syncPendingSidebarTargets(scope) {
+  const epoch = typeof sharedSettingsState?.epoch === "string" ? sharedSettingsState.epoch : "";
+  if (pendingSidebarTargets.scope !== scope || pendingSidebarTargets.epoch !== epoch) {
+    pendingSidebarTargets.scope = scope;
+    pendingSidebarTargets.epoch = epoch;
+    // token 永不归零，避免切 epoch 或授权 A -> B -> A 切回后旧周期迟到请求误清当前在途目标。
+    pendingSidebarTargets.prioritySort = null;
+    pendingSidebarTargets.showPinned = null;
+  }
+}
+export function hasPendingRecentPrioritySort(scope = privateInputScope(session)) {
+  if (!scope) return false;
+  syncPendingSidebarTargets(scope);
+  return pendingSidebarTargets.prioritySort !== null;
 }
 function saveSidebarPreferences(patch) {
   const scope = privateInputScope(session);
@@ -155,8 +175,57 @@ function changeSidebarView(mode) {
 }
 export function setRecentPinnedVisible(value) {
   if (typeof value !== "boolean") return;
+  const scope = privateInputScope(session);
+  if (!scope || !sidebar) return;
+  restoreSidebarPreferences();
+  syncPendingSidebarTargets(scope);
+  const epoch = pendingSidebarTargets.epoch;
+  const token = ++pendingSidebarTargets.showPinnedToken;
+  pendingSidebarTargets.showPinned = value;
+  const clearPending = () => {
+    if (pendingSidebarTargets.scope === scope && pendingSidebarTargets.epoch === epoch
+        && pendingSidebarTargets.showPinnedToken === token) {
+      pendingSidebarTargets.showPinned = null;
+    }
+  };
   // 用户要求非外观设置跨端共享；只改分组显隐，不派发会话置顶操作。
-  return saveSidebarPreferences({ showPinned: value });
+  const request = saveSidebarPreferences({ showPinned: value });
+  if (typeof request?.finally === "function") return request.finally(clearPending);
+  clearPending();
+  return request;
+}
+export function toggleRecentPinnedVisible() {
+  const scope = privateInputScope(session);
+  if (!scope || !sidebar) return;
+  restoreSidebarPreferences();
+  syncPendingSidebarTargets(scope);
+  const effective = pendingSidebarTargets.showPinned ?? (sidebarFilters.showPinned === true);
+  return setRecentPinnedVisible(!effective);
+}
+export function setRecentPrioritySort(value) {
+  if (!["default", "status"].includes(value)) return;
+  const scope = privateInputScope(session);
+  if (!scope || !sidebar) return;
+  // 用户要求优先事项“更多功能”菜单中“加入顺序”与“状态优先”互斥且跨端共享；
+  // 结合在途目标去重：连点同项不发重复写入，在途反向切回则保留用户最后一次操作并排入串行写队列。
+  restoreSidebarPreferences();
+  syncPendingSidebarTargets(scope);
+  const effectiveCurrent = pendingSidebarTargets.prioritySort
+    ?? (sidebarFilters.prioritySort === "status" ? "status" : "default");
+  if (effectiveCurrent === value) return;
+  const epoch = pendingSidebarTargets.epoch;
+  const token = ++pendingSidebarTargets.prioritySortToken;
+  pendingSidebarTargets.prioritySort = value;
+  const clearPending = () => {
+    if (pendingSidebarTargets.scope === scope && pendingSidebarTargets.epoch === epoch
+        && pendingSidebarTargets.prioritySortToken === token) {
+      pendingSidebarTargets.prioritySort = null;
+    }
+  };
+  const request = saveSidebarPreferences({ prioritySort: value });
+  if (typeof request?.finally === "function") return request.finally(clearPending);
+  clearPending();
+  return request;
 }
 export async function changeSidebar(payload) {
   if (payload.target === "grouping") return changeSidebarView(payload.grouping);

@@ -148,13 +148,16 @@ export function sidebarSnapshot(value) {
   const projectIds = new Set(projects.map(project => project.id));
   const displayThread = item => {
     // 用户要求占用和后台执行均由本次原生读取确认；冷启动缓存不能恢复旧锁、旧后台任务或 iframe 状态投影。
+    // 同时标记 statusUnverified，防止冷启动缓存或 mergeIncompleteSidebar 合并的旧条目在状态优先排序中被误判为空闲已读。
     const { status, priority, hasUnreadTurn, sideThreadAttention, requests, queuedMessages, queuedEdits,
       externalWriter, displayStatus, backgroundTasks, backgroundTaskItems, ...display } = item;
     if (value.nativeBridge === "harness" && display.projectId && !projectIds.has(display.projectId))
       display.projectId = null;
+    display.statusUnverified = true;
     return display;
   };
   return { ...snapshot,
+    statusAuthoritative: false,
     recent: value.recent.map(displayThread),
     pinnedThreads: value.pinnedThreads.map(displayThread),
     projects: projects.map(project => ({ ...project, threads: project.threads.map(displayThread) })) };

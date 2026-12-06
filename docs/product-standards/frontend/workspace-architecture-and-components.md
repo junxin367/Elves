@@ -109,7 +109,7 @@ flowchart TB
 | `ui/state-block.js` | `STATE_BLOCK_KINDS`、`STATE_BLOCK_DENSITIES`、`createStateBlock`、`updateStateBlock` | 统一双密度状态缺省块（`.ui-state-block`，D+E 融合定稿）：支持 `empty`/`no-results`/`error`/`permission`/`loading` 五类与 `default`/`compact` 双密度、径向点阵与局部光晕 |
 | `ui/icons.js` | `icon` | 内置图标 |
 | `ui/file-icons.js` | `workspaceFileIconKind`、`applyWorkspaceFileIcon` | 文件列表与普通文件标签共用的类型图形、浅深配色及文件夹状态；不参与语法高亮或预览能力判断 |
-| `ui/menu-parts.js` | `MODEL_MENU_MIN_WIDTH`、`MODEL_MENU_MAX_WIDTH`、`COMPACT_CONTEXT_MENU_MIN_WIDTH`、`configureModelMenuWidth`、`createMenuSurface`、`createMenuItem`、`createMenuSearch`、`createMenuGroup`、`createMenuDescription`、`createMenuTitle`、`createMenuEmpty`、`createMenuSeparator`、`createMenuButton`、`createMenuHelp`、`shouldShowMenuSearch` | 公共菜单内容、统一模型与紧凑右键菜单宽度配置及搜索显示判断，不持有业务状态 |
+| `ui/menu-parts.js` | `MODEL_MENU_MIN_WIDTH`、`MODEL_MENU_MAX_WIDTH`、`COMPACT_CONTEXT_MENU_MIN_WIDTH`、`configureModelMenuWidth`、`createMenuSurface`、`createMenuItem`、`createMenuSearch`、`createMenuGroup`、`createMenuDescription`、`createMenuTitle`、`createMenuGroupLabel`、`createMenuEmpty`、`createMenuSeparator`、`createMenuButton`、`createMenuHelp`、`shouldShowMenuSearch` | 公共菜单内容、统一模型与紧凑右键菜单宽度配置及搜索显示判断，不持有业务状态 |
 | `ui/popup.js` | `openPopup`、`togglePopup`、`closePopup`、`renderPopup`、`fitPopup`、`activePopup`、`registerAppMenuCloser`、`registerSelectCommitter` | Select 与按钮菜单共用的弹层宿主：定位、搜索、键盘导航、选区保护、自适应子菜单、焦点恢复与 dialog 顶层规则 |
 | `ui/select.js` | `selectControl`、`setSelectValue`、`setSelectOptions`、`commitSelectValue`、`createSelectComponent` | 主题化 Select；页面使用默认实例，`createSelectComponent` 保留依赖注入供测试替换 DOM |
 | `ui/text-context-menu.js` | `installTextContextMenu`、`findEditableTarget`、`selectionContainsPoint`、`platformContextShortcuts` | PC 与桌面端正文选区及可编辑输入框的统一 HTML 方案 B 右键菜单（支持快捷键提示、选区保护与 `#prompt` 自定义粘贴钩子） |
@@ -133,7 +133,7 @@ flowchart TB
 
 菜单的适用范围、字号、尺寸、状态和业务例外统一遵循[统一菜单组件](../core/product-behavior.md#统一菜单组件)。`ui/menu-parts.js` 提供原生 DOM 内容组件，`style.css` 的 `.ui-menu`、`.menu-*` 类提供公共外观。常驻会话菜单保留独立结构和交互，尺寸直接复用 `--menu-padding`、`--menu-item-height`、`--menu-item-padding-block/inline`、`--menu-item-gap`；其他常驻分组菜单和信息浮层不受影响。
 
-- `createMenuSurface` 创建菜单表面；`createMenuGroup`、`createMenuSeparator`、`createMenuTitle`、`createMenuDescription`、`createMenuEmpty` 提供分组和文字结构。
+- `createMenuSurface` 创建菜单表面；`createMenuGroup`、`createMenuSeparator`、`createMenuTitle`、`createMenuGroupLabel`、`createMenuDescription`、`createMenuEmpty` 提供分组和文字结构。
 - `createMenuItem` 接收主文字、说明、`icon` / `renderIcon`、禁用、危险语义、子菜单标记与动作回调。`descriptionPlacement` 默认为 `below`，“＋”定时发送、压缩与目标显式传 `inline`。`role` 与 `selected` 表达选择语义，勾选保留等宽占位；Slash 传 `showCheck: false`，活动项及 `aria-activedescendant` 仍由编辑器管理。
 - `shouldShowMenuSearch(mode, candidateCount, wasVisible)` 是搜索显示的统一判断入口，参数值和数量规则见[菜单搜索框](../core/product-behavior.md#菜单搜索框)。调用方在触发器上显式设置 `searchMode`，普通 Select 默认 `off`；候选数使用查询过滤之前的列表，本次展开状态由弹层宿主管理。
 - `createMenuSearch` 只提供搜索结构与输入事件，输入法组合完成后通知 `onQuery`，合并组合结束及随后的重复输入事件。Popup 在原列表/说明前动态插入搜索框，模型菜单复用相同显示判断；调用方仍须核对输入节点属于当前菜单，避免旧节点更新新的查询。

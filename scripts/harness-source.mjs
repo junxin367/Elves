@@ -1096,7 +1096,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       };
     }
     // 菜单渲染片段复用真实公共内容组件；显式注入的用例桩优先，DOM/图标依赖沿用当前 VM 的提供者。
-    const menuParts = ["createMenuSurface", "createMenuDescription", "createMenuTitle", "createMenuEmpty",
+    const menuParts = ["createMenuSurface", "createMenuDescription", "createMenuTitle", "createMenuGroupLabel", "createMenuEmpty",
       "createMenuGroup", "createMenuSeparator", "createMenuItem", "createMenuSearch", "createMenuButton", "createMenuHelp",
       "shouldShowMenuSearch"];
     if (menuParts.some(missing)) {

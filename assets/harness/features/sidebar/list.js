@@ -23,10 +23,12 @@ import { applicationIcon, projectOpenInExplorer, threadOpenInMenu } from "../ses
 import { syncSideThreadUnread } from "../session/related-state.js";
 import { cacheDisplayData, sidebarSnapshot } from "../session/thread-cache.js";
 import {
-  bindSidebarRowMenu, changeSidebar, filterSideThreadSidebar, independentThreadWindowAvailable,
-  openIndependentThreadWindow, renameSidebarThread, restoreSidebarPreferences, rowMenu,
-  setRecentPinnedVisible, sidebarBusy, sidebarFilters
+  bindSidebarRowMenu, changeSidebar, filterSideThreadSidebar, hasPendingRecentPrioritySort,
+  independentThreadWindowAvailable, openIndependentThreadWindow, renameSidebarThread,
+  restoreSidebarPreferences, rowMenu, setRecentPrioritySort, sidebarBusy, sidebarFilters,
+  toggleRecentPinnedVisible
 } from "./actions.js";
+import { sharedSettingsState } from "../settings/shared-state.js";
 import { filterDeletedSidebar, threadDeletionChecks, threadDeletionKey, threadDeletions } from "./deletion-state.js";
 import { projectTypeVisible, renderSessionFilter, sessionTypeVisible } from "./filters.js";
 import {
@@ -322,10 +324,290 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
   }
 }
 
-export function recentPriorityMenuOptions(showPinned, togglePinnedSection) {
-  // 用户要求勾选后显示“√”，表示显示置顶分组，不是把优先事项中的全部会话设为置顶。
-  return [{ value: "pinned", label: "置顶", icon: "pin", checkable: true,
-    selected: showPinned === true, checkmark: "√", keepOpen: true, action: togglePinnedSection }];
+const PRIORITY_STATUS_SORT_STORAGE_PREFIX = "codex-elves-priority-status-order-v1:";
+const PRIORITY_STATUS_SORT_MAX_IDS = 4096;
+let priorityStatusOrderCache = { scope: null, mode: null, state: null, observedRaw: null };
+let priorityStatusStorageProjectionOnly = false;
+
+function recentPriorityOrderStorageKey(scope) {
+  return typeof scope === "string" && scope && scope.length <= 1024
+    ? `${PRIORITY_STATUS_SORT_STORAGE_PREFIX}${encodeURIComponent(scope)}`
+    : null;
+}
+
+// 严格隐私模式或受限 WebView 访问 globalThis.localStorage getter 本身即可能抛 SecurityError，
+// 必须在函数体 try/catch 内惰性获取，禁止放到参数默认值表达式中绕过捕获。
+function resolvePriorityOrderStorage(storage) {
+  if (storage !== undefined) return storage;
+  try { return globalThis.localStorage; } catch { return null; }
+}
+
+function parsePersistedPriorityStatusOrder(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  try {
+    const record = JSON.parse(raw);
+    if (record?.version !== 1 || !Array.isArray(record.order) || !Array.isArray(record.pending)) return null;
+    const order = [];
+    const seen = new Set();
+    for (const id of record.order) {
+      if (typeof id !== "string" || !id || seen.has(id)) continue;
+      seen.add(id);
+      order.push(id);
+      if (order.length >= PRIORITY_STATUS_SORT_MAX_IDS) break;
+    }
+    const pendingSet = new Set(record.pending.filter(id => typeof id === "string" && seen.has(id)));
+    const pending = new Map(order.map(id => [id, pendingSet.has(id)]));
+    return { order, pending, observedRaw: raw };
+  } catch {
+    return null;
+  }
+}
+
+function readRawPersistedPriorityStatusOrder(scope, storage = undefined) {
+  const target = resolvePriorityOrderStorage(storage);
+  const key = recentPriorityOrderStorageKey(scope);
+  if (!key || typeof target?.getItem !== "function") return { available: false, raw: null };
+  try {
+    return { available: true, raw: target.getItem(key) };
+  } catch {
+    return { available: false, raw: null };
+  }
+}
+
+function writePersistedPriorityStatusOrder(scope, state, observedRaw = null, storage = undefined) {
+  const target = resolvePriorityOrderStorage(storage);
+  const key = recentPriorityOrderStorageKey(scope);
+  if (!key || typeof target?.setItem !== "function") return { serialized: "", persisted: false };
+  const order = state.order.slice(0, PRIORITY_STATUS_SORT_MAX_IDS);
+  const pending = order.filter(id => state.pending.get(id) === true);
+  const serialized = JSON.stringify({ version: 1, order, pending });
+  if (serialized === observedRaw) return { serialized, persisted: true };
+  try {
+    target.setItem(key, serialized);
+    return { serialized, persisted: true };
+  } catch {
+    return { serialized, persisted: false };
+  }
+}
+
+function clearPersistedPriorityStatusOrder(scope, storage = undefined) {
+  const target = resolvePriorityOrderStorage(storage);
+  const key = recentPriorityOrderStorageKey(scope);
+  if (!key || typeof target?.removeItem !== "function") return;
+  try { target.removeItem(key); } catch {}
+}
+
+// 浏览器多标签页/多窗口共享同一授权 scope 时，监听其他页对状态优先序的写入或清空：
+// 严格只做只读投影重绘，绝不在 storage 回调中回写或删写 localStorage，杜绝跨页乒乓循环与陈旧快照覆写新序。
+export function installSidebarPrioritySortSync() {
+  if (typeof window?.addEventListener !== "function") return;
+  window.addEventListener("storage", event => {
+    const scope = privateInputScope(session);
+    const key = recentPriorityOrderStorageKey(scope);
+    if (!key || event.key !== null && event.key !== key) return;
+    priorityStatusOrderCache = { scope: null, mode: null, state: null, observedRaw: null };
+    if (document.hidden || sidebarFilters.prioritySort !== "status" || event.newValue === null) return;
+    if (!$("#sidebar-content")) return;
+    priorityStatusStorageProjectionOnly = true;
+    try { renderSidebar(); }
+    finally { priorityStatusStorageProjectionOnly = false; }
+  });
+}
+
+// 用户要求优先事项“状态优先”按会话状态优先排序，未读会话同样属于待处理状态会话；
+// 口径与现有“清除已读会话”/“移出分组”一致：等待审批/回复、执行中、执行异常、未读为待处理层，
+// 已读空闲（含仅后台任务、仅待定时发送）为已消除层，外部占用（externalWriter）穿透看底层真实状态。
+export function isRecentPriorityPendingState(item) {
+  return !["idle", "scheduled", "background"].includes(
+    sidebarAttentionState({ ...item, externalWriter: false })
+  );
+}
+
+// 用户要求“状态优先”排序不能因某个会话状态变化而挤压状态尚未消除的前置会话：
+// 1. 待处理状态会话始终排在状态已消除（已读空闲）会话之前；
+// 2. 同在待处理层的会话之间发生状态互转（如第 3 个未读变为执行中）时严格保留原位，不向前挤压；
+// 3. 只有前置会话状态消除沉入已消除层顶部（或被移出/删除）后，后方待处理会话才顺次前移；
+// 4. 已消除会话重新激活或新会话首次入组时排入待处理层末尾，绝不挤压上方未消除会话。
+export function reconcileRecentPriorityStatusState(previous, baseIds, pendingById) {
+  const uniqueBaseIds = [];
+  const baseSet = new Set();
+  for (const id of baseIds || []) {
+    if (typeof id !== "string" || !id || baseSet.has(id)) continue;
+    // 尚未加载进目录且历史从未追踪过的 ID 暂不纳入追踪，避免把未加载分页或禁用实例的未读会话伪造为已消除落盘。
+    if (!pendingById.has(id) && !previous?.pending?.has(id)) continue;
+    baseSet.add(id);
+    uniqueBaseIds.push(id);
+  }
+  const nextPending = new Map();
+  for (const id of uniqueBaseIds) {
+    nextPending.set(id, pendingById.has(id) ? pendingById.get(id) === true : previous?.pending?.get(id) === true);
+  }
+  if (!previous || !Array.isArray(previous.order) || !previous.order.length) {
+    const pending = uniqueBaseIds.filter(id => nextPending.get(id));
+    const cleared = uniqueBaseIds.filter(id => !nextPending.get(id));
+    return { order: [...pending, ...cleared], pending: nextPending };
+  }
+  const prevKnown = new Set();
+  const stayPending = [];
+  const reactivated = [];
+  const justCleared = [];
+  const stayCleared = [];
+  for (const id of previous.order) {
+    if (!baseSet.has(id) || prevKnown.has(id)) continue;
+    prevKnown.add(id);
+    const wasPending = previous.pending?.get(id) === true;
+    const nowPending = nextPending.get(id) === true;
+    if (wasPending && nowPending) stayPending.push(id);
+    else if (!wasPending && nowPending) reactivated.push(id);
+    else if (wasPending && !nowPending) justCleared.push(id);
+    else stayCleared.push(id);
+  }
+  const addedPending = [];
+  const addedCleared = [];
+  for (const id of uniqueBaseIds) {
+    if (prevKnown.has(id)) continue;
+    if (nextPending.get(id)) addedPending.push(id);
+    else addedCleared.push(id);
+  }
+  return {
+    order: [...stayPending, ...reactivated, ...addedPending, ...justCleared, ...stayCleared, ...addedCleared],
+    pending: nextPending,
+  };
+}
+
+function resetPriorityStatusOrderForDefault(scope, authoritative) {
+  // 仅在权威确认当前偏好为“加入顺序”时清空持久化缓存；共享设置瞬时未就绪/失联不得擦除已有防挤压序。
+  if (authoritative) {
+    clearPersistedPriorityStatusOrder(scope);
+    priorityStatusOrderCache = { scope, mode: "default", state: null, observedRaw: null };
+  } else if (priorityStatusOrderCache.scope !== scope) {
+    priorityStatusOrderCache = { scope, mode: null, state: null, observedRaw: null };
+  }
+}
+
+// 冷启动展示缓存（sidebarSnapshot）已剥离全部实时状态字段：纯只读投影已保存的状态优先序，
+// 绝不覆写内存状态机或 localStorage，防止首读返回前被单条 SSE/请求挤压前置未消除会话。
+function projectRecentPriorityReadOnly(scope, baseIds) {
+  const uniqueBaseIds = [];
+  const baseSet = new Set();
+  for (const id of baseIds || []) {
+    if (typeof id !== "string" || !id || baseSet.has(id)) continue;
+    baseSet.add(id);
+    uniqueBaseIds.push(id);
+  }
+  const { available, raw } = readRawPersistedPriorityStatusOrder(scope);
+  let knownOrder = null;
+  if (priorityStatusOrderCache.scope === scope && priorityStatusOrderCache.mode === "status"
+      && priorityStatusOrderCache.state && (!available || raw === priorityStatusOrderCache.observedRaw)) {
+    knownOrder = priorityStatusOrderCache.state.order;
+  } else if (available) {
+    knownOrder = parsePersistedPriorityStatusOrder(raw)?.order || null;
+  }
+  if (!knownOrder?.length) return uniqueBaseIds;
+  const placed = new Set();
+  const projected = [];
+  for (const id of knownOrder) {
+    if (baseSet.has(id) && !placed.has(id)) {
+      placed.add(id);
+      projected.push(id);
+    }
+  }
+  for (const id of uniqueBaseIds) {
+    if (!placed.has(id)) projected.push(id);
+  }
+  return projected;
+}
+
+function orderRecentPriorityByStatus(scope, baseIds, pendingById) {
+  const { available, raw } = readRawPersistedPriorityStatusOrder(scope);
+  let previous = null;
+  if (priorityStatusOrderCache.scope === scope && priorityStatusOrderCache.mode === "status"
+      && priorityStatusOrderCache.state && (!available || raw === priorityStatusOrderCache.observedRaw)) {
+    previous = priorityStatusOrderCache.state;
+  } else if (available) {
+    const persisted = parsePersistedPriorityStatusOrder(raw);
+    if (persisted) {
+      previous = { order: persisted.order, pending: persisted.pending };
+      priorityStatusOrderCache = { scope, mode: "status", state: previous, observedRaw: persisted.observedRaw };
+    } else {
+      priorityStatusOrderCache = { scope, mode: "status", state: null, observedRaw: raw };
+    }
+  } else {
+    priorityStatusOrderCache = { scope, mode: "status", state: null, observedRaw: null };
+  }
+  const next = reconcileRecentPriorityStatusState(previous, baseIds, pendingById);
+  const { serialized, persisted } = writePersistedPriorityStatusOrder(scope, next, available ? raw : null);
+  // 配额满导致 setItem 失败时保留本次观察到的磁盘 raw，避免下一帧误判为跨页修改而将内存最新序回滚到旧快照。
+  priorityStatusOrderCache = {
+    scope,
+    mode: "status",
+    state: next,
+    observedRaw: available ? (persisted ? serialized : raw) : null,
+  };
+  return next.order;
+}
+
+export function recentPriorityMenuOptions(
+  showPinned,
+  togglePinnedSection,
+  prioritySort = "default",
+  changePrioritySort = null,
+  { disabled = false, disabledReason = "", allowPendingSortSwitch = false } = {}
+) {
+  const currentSort = prioritySort === "status" ? "status" : "default";
+  const accessible = label => disabled && disabledReason ? `${label}：${disabledReason}` : label;
+  // 用户要求“优先事项”更多功能菜单采用方案 B（紧凑单行，176px 起自适应）：
+  // 1) 上方“分组显示”保留独立开关“置顶”（勾选显示“√”，表示显示置顶分组，不修改会话真实置顶状态）；
+  // 2) 分隔线下方“排序规则”提供互斥单选项“加入顺序”（默认）与“状态优先”，同一时间仅可选中一项。
+  return [
+    {
+      value: "pinned",
+      groupLabel: "分组显示",
+      label: "置顶",
+      accessibleLabel: accessible("置顶"),
+      icon: "pin",
+      checkable: true,
+      selected: showPinned === true,
+      checkmark: "√",
+      keepOpen: true,
+      disabled,
+      action: togglePinnedSection
+    },
+    {
+      value: "prioritySort:default",
+      separatorBefore: true,
+      groupLabel: "排序规则",
+      label: "加入顺序",
+      accessibleLabel: accessible("加入顺序"),
+      icon: "sortOrder",
+      role: "menuitemradio",
+      selected: currentSort === "default",
+      checkmark: "✓",
+      keepOpen: true,
+      disabled,
+      action: () => {
+        const allowPending = typeof allowPendingSortSwitch === "function"
+          ? allowPendingSortSwitch() : allowPendingSortSwitch === true;
+        if (currentSort !== "default" || allowPending) changePrioritySort?.("default");
+      }
+    },
+    {
+      value: "prioritySort:status",
+      label: "状态优先",
+      accessibleLabel: accessible("状态优先"),
+      icon: "sortStatus",
+      role: "menuitemradio",
+      selected: currentSort === "status",
+      checkmark: "✓",
+      keepOpen: true,
+      disabled,
+      action: () => {
+        const allowPending = typeof allowPendingSortSwitch === "function"
+          ? allowPendingSortSwitch() : allowPendingSortSwitch === true;
+        if (currentSort !== "status" || allowPending) changePrioritySort?.("status");
+      }
+    }
+  ];
 }
 export function renderSidebar() {
   renderSessionFilter();
@@ -348,12 +630,14 @@ export function renderSidebar() {
       pointerId: null,
       pressedAnchor: null,
       deferred: false,
+      deferredProjectionOnly: false,
       safetyTimer: null,
       flushTimer: null,
       dispose() {
         clearTimeout(pressGuard.safetyTimer); pressGuard.safetyTimer = null;
         clearTimeout(pressGuard.flushTimer); pressGuard.flushTimer = null;
-        pressGuard.active = false; pressGuard.pointerId = null; pressGuard.pressedAnchor = null; pressGuard.deferred = false;
+        pressGuard.active = false; pressGuard.pointerId = null; pressGuard.pressedAnchor = null;
+        pressGuard.deferred = false; pressGuard.deferredProjectionOnly = false;
         controller?.abort();
       }
     };
@@ -368,8 +652,16 @@ export function renderSidebar() {
       pressGuard.pressedAnchor = null;
       if (!root.isConnected) { pressGuard.dispose(); return; }
       if (!pressGuard.deferred) return;
+      const projectionOnly = pressGuard.deferredProjectionOnly;
       pressGuard.deferred = false;
-      renderSidebar();
+      pressGuard.deferredProjectionOnly = false;
+      if (projectionOnly) {
+        priorityStatusStorageProjectionOnly = true;
+        try { renderSidebar(); }
+        finally { priorityStatusStorageProjectionOnly = false; }
+      } else {
+        renderSidebar();
+      }
     };
     const scheduleFlush = (delay = 0) => {
       if (!pressGuard.active) return;
@@ -425,12 +717,18 @@ export function renderSidebar() {
     if (!root.isConnected) {
       pressGuard.dispose();
     } else {
+      // 若按压期间仅收到跨页 storage 触发的只读投影重绘，松手补绘须保持只读投影防止回写；
+      // 一旦夹杂本页权威刷新则降为 false，松手后执行正常状态演进。
+      pressGuard.deferredProjectionOnly = pressGuard.deferred
+        ? pressGuard.deferredProjectionOnly && priorityStatusStorageProjectionOnly
+        : priorityStatusStorageProjectionOnly;
       pressGuard.deferred = true;
       return;
     }
   }
   if (pressGuard) {
     pressGuard.deferred = false;
+    pressGuard.deferredProjectionOnly = false;
     clearTimeout(pressGuard.flushTimer); pressGuard.flushTimer = null;
   }
   // 用户要求当前主会话收到审批或问答立即提醒；正文里的新请求优先于尚未刷新的目录快照，所以选中会话只借用 thread.requests。
@@ -519,8 +817,19 @@ export function renderSidebar() {
     chats: sidebarFilters.chats ?? sidebar.preferences.chats,
     projects: sidebarFilters.projects ?? sidebar.preferences.projects,
     pinned: sidebarFilters.pinned ?? sidebar.preferences.pinned,
-    showPinned: sidebarFilters.showPinned === true
+    showPinned: sidebarFilters.showPinned === true,
+    prioritySort: sidebarFilters.prioritySort === "status" ? "status" : "default"
   };
+  const scope = privateInputScope(session);
+  const sharedSettingsKnown = typeof sharedSettingsState === "object" && sharedSettingsState !== null;
+  const sharedPreferencesReady = sharedSettingsKnown
+    && sharedSettingsState.ready === true && sharedSettingsState.scope === scope;
+  const authoritativeDefault = sharedSettingsKnown
+    ? sharedPreferencesReady
+    : priorityStatusOrderCache.scope === scope && priorityStatusOrderCache.mode === "status";
+  if (preferences.prioritySort !== "status") {
+    resetPriorityStatusOrderForDefault(scope, authoritativeDefault);
+  }
   const viewToggle = $("#sidebar-view-toggle");
   const viewLabel = preferences.mode === "project" ? "切换到最近会话" : "切换到项目视图";
   viewToggle.title = viewLabel; viewToggle.setAttribute("aria-label", viewLabel);
@@ -833,31 +1142,55 @@ export function renderSidebar() {
     }
     // 用户要求独立客户端、网页和 Android 共用优先事项。冷启动/恢复只投影服务名单；
     // 旧服务没有名单时只显示当前待处理会话，不伪造可写的共享状态。
-    const priorityIds = new Set(Array.isArray(sidebar.recentPriorityIds) ? sidebar.recentPriorityIds
+    const basePriorityIds = Array.isArray(sidebar.recentPriorityIds)
+      ? [...new Set(sidebar.recentPriorityIds)]
       : mergedRecent.filter(item => item.priority?.eligible !== false
-        && !["idle", "scheduled", "background"].includes(sidebarAttentionState({ ...attentionItemFor(item), externalWriter: false }))).map(item => item.id));
+        && isRecentPriorityPendingState(attentionItemFor(item))).map(item => item.id);
+    const priorityIds = new Set(basePriorityIds);
+    const mergedById = new Map(mergedRecent.map(item => [item.id, item]));
+    const pendingById = new Map();
+    let hasUnverifiedPriority = false;
+    for (const id of basePriorityIds) {
+      const item = mergedById.get(id);
+      // 冷启动缓存、mergeIncompleteSidebar 保留的未核验条目，以及 complete:false 目录尚未补齐的缺项，
+      // 均保持只读投影，防止把未加载或剥离状态的待处理会话误落盘为已消除。
+      if (item?.statusUnverified === true || (!item && sidebar.complete === false)) {
+        hasUnverifiedPriority = true;
+      } else if (item) {
+        pendingById.set(id, isRecentPriorityPendingState(attentionItemFor(item)));
+      }
+    }
+    const useReadOnlyStatusProjection = sidebar.statusAuthoritative === false
+      || priorityStatusStorageProjectionOnly
+      || hasUnverifiedPriority;
+    const orderedPriorityIds = preferences.prioritySort === "status"
+      ? (useReadOnlyStatusProjection
+        ? projectRecentPriorityReadOnly(scope, basePriorityIds)
+        : orderRecentPriorityByStatus(scope, basePriorityIds, pendingById))
+      : basePriorityIds;
     // 日期分组始终按原生最近活动展示；仅打开旧会话不重排，也不继承桌面的手动会话顺序。
     const recent = sortThreads(mergedRecent.filter(matches), "updated_at");
     const recentById = new Map(recent.map(item => [item.id, item]));
-    const priority = [...priorityIds].flatMap(id => recentById.has(id) ? [recentById.get(id)] : []);
+    const priority = orderedPriorityIds.flatMap(id => recentById.has(id) ? [recentById.get(id)] : []);
     const knownClearable = new Set(sidebar.recentPriorityClearableIds || []);
     const clearIds = new Set(mergedRecent.filter(item => priorityIds.has(item.id)
       // 定时尚未派发仍是空闲：只增加状态图标，不改变已有“清除已读会话”的服务端判定。
       // 后台图标只改变显示，不替代服务端的优先事项清除资格，也不因图标自动改变名单。
-      && knownClearable.has(item.id) && ["idle", "scheduled", "background"].includes(sidebarAttentionState({
-        ...attentionItemFor(item), externalWriter: false }))).map(item => item.id));
-    const scope = privateInputScope(session);
+      && knownClearable.has(item.id) && !isRecentPriorityPendingState(attentionItemFor(item))).map(item => item.id));
     const clearing = !!scope && priorityClearRequest?.scope === scope;
     if (!domCache.priorityControls) {
       const actions = element("span", "priority-section-actions");
       const clear = button("", "清除已读会话", () => {}, "priority-clear-button");
       clear.id = "clear-recent-priority";
       clear.append(icon("eraser"));
-      const options = button("", "优先事项设置", () => togglePopup(options), "icon-button priority-options-button");
+      const options = button("", "优先事项更多功能", () => togglePopup(options), "icon-button priority-options-button");
       options.id = "recent-priority-options";
       options.setAttribute("aria-haspopup", "menu"); options.setAttribute("aria-expanded", "false");
       options.append(icon("slidersHorizontal"));
-      options.popupWidth = 160;
+      // 方案 B（紧凑单行）：176px 最小宽度并随大字号内容自适应，避免主文字截断。
+      options.popupWidth = 176;
+      options.popupAutoWidth = true;
+      options.popupClassName = "priority-options-popup";
       options.onkeydown = event => {
         if (["ArrowDown", "ArrowUp"].includes(event.key)) {
           event.preventDefault(); openPopup(options, { edge: event.key === "ArrowUp" ? "last" : "first" });
@@ -874,10 +1207,30 @@ export function renderSidebar() {
       clear.onclick = () => clearRecentPriority([...clearIds], scope);
       clear.disabled = clearing || !scope || !connected || session.readOnly;
     }
-    options.menuOptions = recentPriorityMenuOptions(preferences.showPinned, () => {
-      if (!scope || scope !== privateInputScope(session)) return;
-      setRecentPinnedVisible(!preferences.showPinned);
-    });
+    const priorityMenuDisabled = !scope || !connected || !!session.readOnly
+      || (sharedSettingsKnown && !sharedPreferencesReady);
+    const priorityMenuDisabledReason = session.readOnly ? "只读模式下不可修改"
+      : !scope || !connected ? "当前离线，暂不可修改"
+      : (sharedSettingsKnown && !sharedPreferencesReady)
+        ? (sharedSettingsState.error || "共享设置尚未就绪，暂不可修改")
+      : "";
+    const allowPendingSortSwitch = () => typeof hasPendingRecentPrioritySort === "function"
+      && hasPendingRecentPrioritySort(scope);
+    options.menuOptions = recentPriorityMenuOptions(
+      preferences.showPinned,
+      () => {
+        if (!scope || scope !== privateInputScope(session) || !connected || session.readOnly
+            || (sharedSettingsKnown && !sharedPreferencesReady)) return;
+        toggleRecentPinnedVisible();
+      },
+      preferences.prioritySort,
+      nextSort => {
+        if (!scope || scope !== privateInputScope(session) || !connected || session.readOnly
+            || (sharedSettingsKnown && !sharedPreferencesReady)) return;
+        setRecentPrioritySort(nextSort);
+      },
+      { disabled: priorityMenuDisabled, disabledReason: priorityMenuDisabledReason, allowPendingSortSwitch }
+    );
     // 用户要求设置图标固定在最右侧，清除已读在其左侧；空优先事项也保留标题和入口。
     // 内部分组键沿用 list:priority，改名不清除已有折叠及优先事项状态。
     reconcileDomChildren(actions, showClear ? [clear, options] : [options]);

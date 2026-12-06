@@ -3,7 +3,7 @@ export function defaultSharedSettings() {
   return {
     conversationWidth: 950, projectThreadLimit: 5,
     sessionTypes: { codex: true, claude: false, antigravity: false }, sessionInstances: null, sessionFilter: "all",
-    sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false },
+    sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" },
     newChat: {}, notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
     // 用户确认触发阈值默认累计 10 条或 200 个用户文字字符；与服务端 conversation_naming.rs 及命名设置页同步。
     conversationNaming: { enabled: false, instanceId: "codex:local", model: "", systemPrompt: "",

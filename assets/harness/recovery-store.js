@@ -11,6 +11,8 @@ export function createSidebarPreferenceStore({ storage, prefix = "codex-elves-si
       if (["manual", "updated_at"].includes(value[key])) result[key] = value[key];
     // 用户要求最近视图可勾选显示“置顶”分组；仅保存本客户端选择，不改变会话实际置顶状态。
     if (typeof value.showPinned === "boolean") result.showPinned = value.showPinned;
+    // 用户要求最近会话“优先事项”支持在“加入顺序”（default）与“状态优先”（status）之间互斥切换。
+    if (["default", "status"].includes(value.prioritySort)) result.prioritySort = value.prioritySort;
     return result;
   };
   const keyFor = scope => {

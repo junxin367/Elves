@@ -53,6 +53,9 @@ export function icon(name) {
     menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
     // 用户指定优先事项右侧使用参考图中的双横向滑杆：上方滑块靠右、下方靠左。
     slidersHorizontal: '<path d="M3 7h8m6 0h4M3 17h4m6 0h8"/><rect x="11" y="4.5" width="6" height="5" rx="1.5"/><rect x="7" y="14.5" width="6" height="5" rx="1.5"/>',
+    // 优先事项“更多功能”菜单排序规则图标：加入顺序（对称居中顺序列表箭头）与状态优先（间距清晰的双状态圆点列表）。
+    sortOrder: '<path d="M3 7h11M3 12h8M3 17h6"/><path d="m15 14 3 3 3-3M18 7v10"/>',
+    sortStatus: '<circle cx="6" cy="6.5" r="1.7"/><path d="M11 6.5h9"/><circle cx="6" cy="12.5" r="1.7"/><path d="M11 12.5h9"/><path d="M4.5 18.5h15.5"/>',
     folderClosed: '<path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z"/><path d="M2 10h20"/>',
     // 用户要求本地文件与文件夹使用两种简洁图标，预览中心与选择菜单共用。
     document: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>',

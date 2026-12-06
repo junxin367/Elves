@@ -51,7 +51,7 @@ import {
 import { shell } from "./features/shell.js";
 import { installSidebarPreferenceSync } from "./features/sidebar/actions.js";
 import { restoreThreadDeletions } from "./features/sidebar/deletion-state.js";
-import { loadSidebar, renderSidebar } from "./features/sidebar/list.js";
+import { installSidebarPrioritySortSync, loadSidebar, renderSidebar } from "./features/sidebar/list.js";
 
 // 上层动作须在任何安装函数运行前注册：下层模块经 core/actions.js 调用这些实现，见 docs/harness-web-architecture.md。
 registerActions({
@@ -69,6 +69,7 @@ restoreAuthenticationRequirement();
 installPwaCacheStateListener();
 restoreThreadDeletions();
 installSidebarPreferenceSync();
+installSidebarPrioritySortSync();
 restoreQuestionReceipts();
 restoreStoredPending();
 restoreGoalComposerRecoveries();
