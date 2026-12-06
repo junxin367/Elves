@@ -18,6 +18,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::super::ApiError;
+use super::order_barrier::{OrderBarriers, OrderWait};
 use crate::service_transport::{WriteFrame, guarded_write, spawn_writer};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -26,7 +27,6 @@ const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const STDERR_TAIL_LIMIT: usize = 8192;
 const ANTIGRAVITY_AUTH_STDOUT_PREFIX: &str =
     "Open the following link to authenticate the ACP server: ";
-
 /// Antigravity 运行环境配置：支持本机（Windows/Linux/macOS，distribution 为空）与 WSL 发行版实例。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -86,12 +86,37 @@ pub(crate) struct AcpIncomingRequest {
     pub params: Value,
 }
 
+/// 请求通道里的一项：请求本身，加上“排在它之前的通知须先处理完”的等待句柄（通知泵未挂载时为 `None`）。
+/// 用户要求（AGY-009）审批和问答不得早于它所属的工具卡出现，等待只发生在请求一侧，不阻塞通知泵。
+pub(crate) struct OrderedRequest {
+    pub request: AcpIncomingRequest,
+    pub order: Option<OrderWait>,
+}
+
+/// 响应方在等待表里的登记：`ordered` 为真（`session/prompt`）时，收帧任务交付结果前会先发屏障帧，
+/// 并把等待句柄随结果一起交给请求方，请求方等通知泵追上之后才把结果返回给调用者。
+struct PendingReply {
+    tx: oneshot::Sender<ReplyEnvelope>,
+    ordered: bool,
+}
+
+type ReplyEnvelope = (anyhow::Result<Value>, Option<OrderWait>);
+
+/// 把屏障帧排入通知队列并返回等待句柄；通知泵未挂载时返回 `None`（没有可等的顺序）。
+fn enqueue_order_marker(order: &OrderBarriers, updates: &mpsc::UnboundedSender<Value>) -> Option<OrderWait> {
+    order.issue().map(|(marker, wait)| {
+        let _ = updates.send(marker);
+        wait
+    })
+}
+type PendingReplies = Arc<Mutex<HashMap<u64, PendingReply>>>;
+
 /// 单条活跃的 `agy acp` JSON-RPC 2.0 进程连接。
 pub(crate) struct AcpClient {
     writer: mpsc::Sender<WriteFrame>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     next_id: AtomicU64,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<anyhow::Result<Value>>>>>,
+    pending: PendingReplies,
     live: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<String>>,
     login_email: Arc<Mutex<Option<String>>>,
@@ -99,11 +124,13 @@ pub(crate) struct AcpClient {
     pub(crate) initialize_result: Mutex<Value>,
     // 在收帧入口登记表单，防止业务处理/落盘尚未完成时，普通 prompt 抢先成为问题答案。
     elicitations: Arc<Mutex<HashSet<String>>>,
+    // 顺序屏障：保证回执和反向请求不会先于排在它们之前的通知被处理，说明见 `order_barrier.rs`。
+    order: Arc<OrderBarriers>,
 }
 
 pub(crate) struct AcpChannels {
     pub updates: mpsc::UnboundedReceiver<Value>,
-    pub requests: mpsc::UnboundedReceiver<AcpIncomingRequest>,
+    pub requests: mpsc::UnboundedReceiver<OrderedRequest>,
 }
 
 impl AcpClient {
@@ -178,14 +205,15 @@ impl AcpClient {
         let stderr = child.stderr.take().context("Antigravity ACP stderr 不可用")?;
 
         let (writer, writer_task) = spawn_writer(stdin, WRITE_TIMEOUT);
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<anyhow::Result<Value>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
         let live = Arc::new(AtomicBool::new(true));
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let (update_tx, update_rx) = mpsc::unbounded_channel();
         let (request_tx, request_rx) = mpsc::unbounded_channel();
         let elicitations = Arc::new(Mutex::new(HashSet::new()));
         let read_elicitations = elicitations.clone();
+        let order = Arc::new(OrderBarriers::default());
+        let read_order = order.clone();
 
         let stderr_sink = stderr_tail.clone();
         let login_email=Arc::new(Mutex::new(None));
@@ -234,12 +262,15 @@ impl AcpClient {
                     // 未登录环境下 agy acp 收到 authenticate 会打印 OAuth 链接并阻塞等待浏览器回调；
                     // Elves 不在后台探测或普通请求中无限阻塞，立即按 401 返回登录指引。
                     let mut waiters = read_pending.lock().await;
-                    for (_, tx) in waiters.drain() {
-                        let _ = tx.send(Err(ApiError::new(
+                    for (_, reply) in waiters.drain() {
+                        // 合成的失败回包同样要排在已入队的通知之后：此前读到的文字帧可能还在队列里，
+                        // 请求方若先收尾轮次，这些帧会落到已结束的轮次之后。
+                        let order = if reply.ordered { enqueue_order_marker(&read_order, &update_tx) } else { None };
+                        let _ = reply.tx.send((Err(ApiError::new(
                             401,
                             "Antigravity 实例尚未登录，请先在目标环境执行 `agy` 或 `agy acp --login` 完成登录后重试",
                         )
-                        .into()));
+                        .into()), order));
                     }
                     break String::from("Antigravity 实例尚未登录，已停止等待交互式 OAuth");
                 }
@@ -251,9 +282,12 @@ impl AcpClient {
                 if frame["method"] == "$/cancel_request" {
                     if let Some(id) = frame["params"].get("requestId").filter(|id| !id.is_null()) {
                         // 取消与请求走同一有序通道，不能先处理取消、再迟到登记已失效的表单。
-                        let _ = request_tx.send(AcpIncomingRequest {
-                            id: id.clone(), method: "$/cancel_request".into(),
-                            params: frame["params"].clone(),
+                        let _ = request_tx.send(OrderedRequest {
+                            request: AcpIncomingRequest {
+                                id: id.clone(), method: "$/cancel_request".into(),
+                                params: frame["params"].clone(),
+                            },
+                            order: None,
                         });
                     }
                 } else if has_method && has_id {
@@ -263,24 +297,38 @@ impl AcpClient {
                         // 重放可能排在业务答复之后才被消费，收帧处就去重，避免已答问题再次登记。
                         continue;
                     }
-                    let _ = request_tx.send(AcpIncomingRequest {
-                        id: frame["id"].clone(),
-                        method,
-                        params: frame.get("params").cloned().unwrap_or(Value::Null),
+                    // 屏障帧先进通知队列，再交付请求：请求消费者等通知泵处理完排在它之前的通知再登记，
+                    // 审批/问答卡就不会早于它所属的工具卡出现；通知泵本身从不等待请求。
+                    let order = enqueue_order_marker(&read_order, &update_tx);
+                    let _ = request_tx.send(OrderedRequest {
+                        request: AcpIncomingRequest {
+                            id: frame["id"].clone(),
+                            method,
+                            params: frame.get("params").cloned().unwrap_or(Value::Null),
+                        },
+                        order,
                     });
                 } else if has_method {
-                    let _ = update_tx.send(frame);
+                    // Agent 发来的同名帧不是屏障，丢弃，避免它按可猜的编号提前放行真正的屏障。
+                    if !super::order_barrier::is_barrier_method(&frame) {
+                        let _ = update_tx.send(frame);
+                    }
                 } else if has_id {
                     if let Some(id) = frame["id"].as_u64()
-                        && let Some(tx) = read_pending.lock().await.remove(&id)
+                        && let Some(reply) = read_pending.lock().await.remove(&id)
                     {
-                        if let Some(error) = frame.get("error").filter(|v| !v.is_null()) {
+                        // 用户要求（AGY-009）同一条原生回复不得被拆成两条消息：`session/prompt` 的回执与通知帧走不同通道，
+                        // 先在通知队列里追加屏障帧，再把结果连同等待句柄交给请求方；请求方等通知泵追上后才返回，
+                        // 轮次收尾因此不会先于回执之前到达的最后几个文字片段。
+                        let order = if reply.ordered { enqueue_order_marker(&read_order, &update_tx) } else { None };
+                        let result = if let Some(error) = frame.get("error").filter(|v| !v.is_null()) {
                             let code = error["code"].as_i64().unwrap_or(-32603);
                             let msg = error["message"].as_str().unwrap_or("ACP 请求失败");
-                            let _ = tx.send(Err(map_acp_rpc_error(code, msg, error.get("data"))));
+                            Err(map_acp_rpc_error(code, msg, error.get("data")))
                         } else {
-                            let _ = tx.send(Ok(frame.get("result").cloned().unwrap_or(Value::Null)));
-                        }
+                            Ok(frame.get("result").cloned().unwrap_or(Value::Null))
+                        };
+                        let _ = reply.tx.send((result, order));
                     }
                 }
             };
@@ -292,8 +340,11 @@ impl AcpClient {
                 format!("{reason}（{}）", tail.chars().take(240).collect::<String>())
             };
             let mut waiters = read_pending.lock().await;
-            for (_, tx) in waiters.drain() {
-                let _ = tx.send(Err(ApiError::new(503, detail.clone()).into()));
+            for (_, reply) in waiters.drain() {
+                // 断开前已读到的通知还在队列里，合成的 503 也要排在它们之后，否则轮次会先以错误收尾，
+                // 随后才处理的文字帧落成已结束轮次之后的新消息。此处 `update_tx` 仍然存活，屏障帧排在已入队帧之后。
+                let order = if reply.ordered { enqueue_order_marker(&read_order, &update_tx) } else { None };
+                let _ = reply.tx.send((Err(ApiError::new(503, detail.clone()).into()), order));
             }
         });
 
@@ -309,6 +360,7 @@ impl AcpClient {
                 child: Mutex::new(Some(child)),
                 initialize_result: Mutex::new(Value::Null),
                 elicitations,
+                order,
             }),
             AcpChannels {
                 updates: update_rx,
@@ -343,7 +395,13 @@ impl AcpClient {
             child: Mutex::new(None),
             initialize_result: Mutex::new(Value::Null),
             elicitations: Arc::new(Mutex::new(HashSet::new())),
+            order: Arc::new(OrderBarriers::default()),
         })
+    }
+
+    /// 顺序屏障：通知泵挂载/释放、读到屏障帧时放行等待方。
+    pub(super) fn order(&self) -> &Arc<OrderBarriers> {
+        &self.order
     }
 
     pub(crate) async fn close(&self) {
@@ -397,7 +455,8 @@ impl AcpClient {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        // 只有 `session/prompt` 的回执需要排在前面的通知之后；登记必须在写入前完成，收帧任务读到回执时才能看到。
+        self.pending.lock().await.insert(id, PendingReply { tx, ordered: method == "session/prompt" });
         let frame = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -441,8 +500,15 @@ impl AcpClient {
             None => rx.await,
         };
         match reply {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(api_err)) => Err(api_err.into()),
+            Ok((result, order)) => {
+                // 用户要求（AGY-009）：原生回复的最后几个文字帧不能晚于轮次收尾被处理，否则会在已完成的
+                // 助手消息之后新建第二条消息，把同一条 Markdown 链接切成两段。回执（含 RPC 错误回执）
+                // 交给调用方之前，先等通知泵处理完排在它前面的全部通知；连接中断时没有等待句柄，不会白等。
+                if let Some(order) = order {
+                    order.wait("prompt").await;
+                }
+                result.map_err(Into::into)
+            }
             Err(_) => Err(ApiError::new(503, format!("Antigravity ACP 连接已中断（{method}）")).into()),
         }
     }
@@ -833,5 +899,215 @@ mod tests {
         let projected_generic = turn_error(&generic);
         assert_eq!(projected_generic["source"], "antigravity");
         assert_eq!(projected_generic["statusCodeSource"], "localFallback");
+    }
+
+    // ---- 顺序屏障：客户端层（真实 stdout 读取任务 + 自定义消费者）----
+
+    /// 用 node 模拟 agy：收到 `fixture/emit` 就把 `frames` 逐行写到 stdout，再答复空结果。
+    async fn order_fixture() -> (Arc<AcpClient>, AcpChannels) {
+        order_fixture_with("").await
+    }
+
+    /// `extra` 是在默认答复之前执行的脚本片段（可用 `q`），用于模拟进程中途退出等场景。
+    async fn order_fixture_with(extra: &str) -> (Arc<AcpClient>, AcpChannels) {
+        let script = format!("require('readline').createInterface({{input:process.stdin}}).on('line',line=>{{\
+            const q=JSON.parse(line);if(q.id===undefined)return;\
+            if(q.method==='fixture/emit')for(const f of q.params.frames)console.log(JSON.stringify(f));\
+            {extra}\
+            console.log(JSON.stringify({{id:q.id,result:{{}}}}));}});");
+        let mut command = crate::process::hidden_tokio_command("node");
+        command
+            .args(["-e", script.as_str()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let (client, channels) = AcpClient::spawn_command(command).await.unwrap();
+        client.request_with_timeout("fixture/ping", json!({}), Some(Duration::from_secs(10))).await.unwrap();
+        (client, channels)
+    }
+
+    fn chunk_frame(text: &str) -> Value {
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{
+            "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})
+    }
+
+    fn permission_frame(id: &str) -> Value {
+        json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"t"}}})
+    }
+
+    type EventLog = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// 模拟生产里的两个消费者：通知泵按序处理（每帧可人为变慢）并放行屏障；请求消费者先等屏障再记录。
+    fn spawn_consumers(
+        client: &Arc<AcpClient>,
+        channels: AcpChannels,
+        per_update_delay: Duration,
+        log: EventLog,
+    ) {
+        let AcpChannels { mut updates, mut requests } = channels;
+        let guard = client.order().attach();
+        let pump_client = client.clone();
+        let pump_log = log.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            while let Some(frame) = updates.recv().await {
+                if let Some(id) = crate::antigravity::order_barrier::barrier_id(&frame) {
+                    pump_client.order().release(id);
+                } else {
+                    // 延迟为零时不进定时器：Windows 上 sleep(0) 仍按定时器粒度等待，会把 3000 帧的突发用例拖成数十秒。
+                    if !per_update_delay.is_zero() {
+                        tokio::time::sleep(per_update_delay).await;
+                    }
+                    let text = frame["params"]["update"]["content"]["text"].as_str().unwrap_or("?").to_owned();
+                    pump_log.lock().unwrap().push(format!("u:{text}"));
+                }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(OrderedRequest { request, order }) = requests.recv().await {
+                if let Some(order) = order {
+                    order.wait("request").await;
+                }
+                log.lock().unwrap().push(format!("req:{}", request.id.as_str().unwrap_or("?")));
+            }
+        });
+    }
+
+    async fn emit(client: &AcpClient, frames: Vec<Value>) {
+        client.request_with_timeout("fixture/emit", json!({"frames": frames}), Some(Duration::from_secs(10))).await.unwrap();
+    }
+
+    async fn wait_log_len(log: &EventLog, len: usize) {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while log.lock().unwrap().len() < len {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("消费者未在预期时间内处理完");
+    }
+
+    // 用户要求（AGY-009）：审批/问答卡不能早于它所属的工具卡出现。通知泵故意很慢时，
+    // 排在请求之前的两帧通知也必须先处理完，请求才交给登记逻辑。
+    #[tokio::test]
+    async fn request_is_handled_only_after_preceding_updates() {
+        let (client, channels) = order_fixture().await;
+        let log: EventLog = Arc::default();
+        spawn_consumers(&client, channels, Duration::from_millis(200), log.clone());
+        emit(&client, vec![chunk_frame("u1"), chunk_frame("u2"), permission_frame("r1")]).await;
+        wait_log_len(&log, 3).await;
+        assert_eq!(*log.lock().unwrap(), ["u:u1", "u:u2", "req:r1"]);
+        client.close().await;
+    }
+
+    // 响应性：通知泵不等任何请求；请求消费者一直不处理（卡住）时，后续通知照常处理。
+    #[tokio::test]
+    async fn update_pump_keeps_running_while_a_request_is_unhandled() {
+        let (client, channels) = order_fixture().await;
+        let AcpChannels { mut updates, requests } = channels;
+        let guard = client.order().attach();
+        let pump_client = client.clone();
+        let processed = Arc::new(AtomicU64::new(0));
+        let counter = processed.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            while let Some(frame) = updates.recv().await {
+                match crate::antigravity::order_barrier::barrier_id(&frame) {
+                    Some(id) => pump_client.order().release(id),
+                    None => { counter.fetch_add(1, Ordering::AcqRel); }
+                }
+            }
+        });
+        let mut frames = vec![permission_frame("stuck")];
+        frames.extend((0..50).map(|n| chunk_frame(&format!("c{n}"))));
+        emit(&client, frames).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while processed.load(Ordering::Acquire) < 50 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("请求没有被处理时，通知泵不应被卡住");
+        drop(requests);
+        client.close().await;
+    }
+
+    // 响应性：请求前堆了大量通知时，请求在它们全部处理完之后才交付，且不会被饿死。
+    #[tokio::test]
+    async fn request_after_large_burst_is_handled_after_all_updates_without_starvation() {
+        let (client, channels) = order_fixture().await;
+        let log: EventLog = Arc::default();
+        spawn_consumers(&client, channels, Duration::ZERO, log.clone());
+        let mut frames: Vec<Value> = (0..3000).map(|n| chunk_frame(&n.to_string())).collect();
+        frames.push(permission_frame("tail"));
+        let started = std::time::Instant::now();
+        emit(&client, frames).await;
+        wait_log_len(&log, 3001).await;
+        let log = log.lock().unwrap();
+        assert_eq!(log.last().map(String::as_str), Some("req:tail"), "请求必须排在 3000 帧通知之后");
+        assert_eq!(log.iter().filter(|entry| entry.starts_with("u:")).count(), 3000);
+        assert!(started.elapsed() < Duration::from_secs(4), "突发后请求不应被拖慢，实际 {:?}", started.elapsed());
+        drop(log);
+        client.close().await;
+    }
+
+    // 响应性：没有积压时请求立即交付，不会因屏障多等到超时上限。
+    #[tokio::test]
+    async fn request_without_backlog_is_handled_promptly() {
+        let (client, channels) = order_fixture().await;
+        let log: EventLog = Arc::default();
+        spawn_consumers(&client, channels, Duration::ZERO, log.clone());
+        let started = std::time::Instant::now();
+        emit(&client, vec![permission_frame("solo")]).await;
+        wait_log_len(&log, 1).await;
+        assert!(started.elapsed() < Duration::from_millis(1000), "无积压时应立即交付，实际 {:?}", started.elapsed());
+        client.close().await;
+    }
+
+    // 握手阶段通知泵尚未挂载：请求不带等待句柄，原样交付，不能白等超时。
+    #[tokio::test]
+    async fn request_before_pump_attach_carries_no_order_wait() {
+        let (client, channels) = order_fixture().await;
+        let AcpChannels { updates: _updates, mut requests } = channels;
+        emit(&client, vec![permission_frame("early")]).await;
+        let received = tokio::time::timeout(Duration::from_secs(3), requests.recv()).await.unwrap().unwrap();
+        assert!(received.order.is_none());
+        assert_eq!(received.request.id, json!("early"));
+        client.close().await;
+    }
+
+    // 进程在输出最后几帧通知后退出：合成的 503 回包也要排在这些通知之后，
+    // 否则轮次先以错误收尾，随后处理的文字帧会落成已结束轮次之后的新消息。
+    #[tokio::test]
+    async fn disconnect_error_reply_waits_for_updates_queued_before_exit() {
+        let tail = chunk_frame("tail").to_string();
+        let (client, channels) = order_fixture_with(&format!(
+            "if(q.method==='session/prompt'){{console.log({});setTimeout(()=>process.exit(0),150);return;}}",
+            serde_json::to_string(&tail).unwrap()
+        ))
+        .await;
+        let log: EventLog = Arc::default();
+        spawn_consumers(&client, channels, Duration::from_millis(200), log.clone());
+        let result = client.request_with_timeout("session/prompt", json!({}), Some(Duration::from_secs(10))).await;
+        let at_return = log.lock().unwrap().clone();
+        assert!(result.is_err(), "进程退出时未答复的 prompt 应以错误结束");
+        assert_eq!(at_return, ["u:tail"], "错误回包返回时，断开前入队的通知必须已处理");
+        client.close().await;
+    }
+
+    // Agent 发来与屏障帧同名的帧不能进入通知队列，否则可凭递增编号提前放行真正的屏障。
+    #[tokio::test]
+    async fn agent_cannot_forge_a_barrier_frame() {
+        let (client, channels) = order_fixture().await;
+        let AcpChannels { mut updates, requests: _requests } = channels;
+        emit(&client, vec![
+            json!({"jsonrpc":"2.0","method":"$/elves/order_barrier","params":{"barrierId":1}}),
+            chunk_frame("real"),
+        ])
+        .await;
+        let first = tokio::time::timeout(Duration::from_secs(3), updates.recv()).await.unwrap().unwrap();
+        assert_eq!(first["params"]["update"]["content"]["text"], "real", "伪造的屏障帧应被丢弃");
+        client.close().await;
     }
 }

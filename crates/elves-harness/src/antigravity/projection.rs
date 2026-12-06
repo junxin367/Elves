@@ -899,7 +899,7 @@ pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: b
     }
 }
 
-fn extract_content_text(content: &Value) -> String {
+pub(super) fn extract_content_text(content: &Value) -> String {
     if let Some(text) = content.as_str() {
         return text.to_owned();
     }

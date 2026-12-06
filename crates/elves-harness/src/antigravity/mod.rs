@@ -6,6 +6,7 @@ mod checkpoints;
 mod elicitation;
 mod input_receipt;
 pub(crate) mod local_store;
+pub(crate) mod order_barrier;
 pub(crate) mod projection;
 pub(crate) mod queue;
 mod quota_identity;
@@ -30,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, RwLock, oneshot};
 
-use self::acp::{AcpChannels, AcpClient, AcpIncomingRequest, EnvConfig};
+use self::acp::{AcpChannels, AcpClient, AcpIncomingRequest, EnvConfig, OrderedRequest};
 use self::projection::MappedPermission;
 use self::queue::AntigravityQueue;
 use super::{ApiError, HarnessAuthorization, HarnessController, now_ms};
@@ -78,6 +79,8 @@ const PASSIVE_STOP_MAX_DELAY: Duration = Duration::from_millis(220);
 const PASSIVE_POST_STOP_REENTRY_COOLDOWN: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const PASSIVE_POST_STOP_REENTRY_COOLDOWN: Duration = Duration::from_millis(350);
+// 轮次自然完成后多久内出现的文字帧要记“迟到尾帧”诊断（AGY-009）；只用于取证，不改变投影结果。
+const LATE_TAIL_DIAGNOSTIC_WINDOW_MS: u64 = 10_000;
 const PASSIVE_WATCHDOG_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // 被动唤醒中存在进行中非子代理工具且无任何新 ACP 帧时的最大看门狗顺延次数（生产 10×60s=10 分钟），
 // 防止漏发工具完成帧、超长转录尾行或 WSL 无基线场景下永久卡死在 active。
@@ -4746,7 +4749,12 @@ impl Antigravity {
         let weak_updates = Arc::downgrade(self);
         let tid_updates = thread_id.clone();
         let update_runtime = runtime.clone();
+        // 用户要求（AGY-009）：同一条原生回复不得被拆成两条消息，审批/问答卡也不能早于所属工具卡出现。
+        // 泵挂载后，`session/prompt` 回执和 Agent 反向请求要等本泵处理完排在它们之前的全部通知才继续；
+        // 守卫随泵任务释放，泵退出时放行所有等待。通知泵自己从不等待回执或请求（见 order_barrier.rs）。
+        let pump_guard = runtime.client.order().attach();
         tokio::spawn(async move {
+            let _pump_guard = pump_guard;
             for frame in buffered_updates {
                 let Some(service) = weak_updates.upgrade() else {
                     return;
@@ -4758,6 +4766,8 @@ impl Antigravity {
                 if frame["method"] == "session/update" {
                     let update = &frame["params"]["update"];
                     service.handle_session_update(&tid_updates, update).await;
+                } else if let Some(barrier_id) = order_barrier::barrier_id(&frame) {
+                    update_runtime.client.order().release(barrier_id);
                 }
             }
             while let Some(frame) = channels.updates.recv().await {
@@ -4771,6 +4781,8 @@ impl Antigravity {
                 if frame["method"] == "session/update" {
                     let update = &frame["params"]["update"];
                     service.handle_session_update(&tid_updates, update).await;
+                } else if let Some(barrier_id) = order_barrier::barrier_id(&frame) {
+                    update_runtime.client.order().release(barrier_id);
                 }
             }
             if let Some(service) = weak_updates.upgrade() {
@@ -4792,7 +4804,13 @@ impl Antigravity {
         let weak_reqs = Arc::downgrade(self);
         let tid_reqs = thread_id;
         tokio::spawn(async move {
-            while let Some(req) = channels.requests.recv().await {
+            while let Some(OrderedRequest { request, order }) = channels.requests.recv().await {
+                // 先等通知泵处理完排在本请求之前的通知（例如它所属的工具调用卡），再登记审批/问答。
+                // 等待期间不持有服务引用或任何锁，也不影响通知泵继续处理后续通知；通知泵退出会放行等待，
+                // 泵异常卡住时最多等到 5 秒超时，之后仍按原行为登记，不让审批永久挂起。
+                if let Some(order) = order {
+                    order.wait("request").await;
+                }
                 let Some(service) = weak_reqs.upgrade() else {
                     break;
                 };
@@ -4801,7 +4819,7 @@ impl Antigravity {
                     break;
                 }
                 service
-                    .handle_incoming_request(&tid_reqs, &runtime, req)
+                    .handle_incoming_request(&tid_reqs, &runtime, request)
                     .await;
             }
             if let Some(service) = weak_reqs.upgrade() {
@@ -4872,6 +4890,7 @@ impl Antigravity {
         let mut usage_context: Option<(String, String, Value)> = None;
         let mut needs_live_subagent_bind = false;
         let mut passive_settle: Option<(u64, PassiveSettleMode)> = None;
+        let mut late_tail_diag: Option<Value> = None;
         if update["sessionUpdate"] == "available_commands_update"
             && let Some(list) = update["availableCommands"].as_array()
         {
@@ -4898,6 +4917,28 @@ impl Antigravity {
                 && !c.compacting()
                 && !c.passive_wakeup.is_active()
                 && c.passive_wakeup.in_post_stop_cooldown(now);
+            // 用户要求（AGY-009）保留取证线索：连接层已保证“回执之前入队的通知先于轮次收尾处理”，
+            // 因此轮次自然完成后才出现的文字帧，只可能是 CLI 在回执之后才发出（或屏障等待超时，另有诊断）。
+            // 仅在它会接在已完成助手消息之后新建一条消息时记录一次，只含标识、时间差和字数，不含正文。
+            if c.active_turn_id.is_none()
+                && !c.compacting()
+                && !c.passive_wakeup.is_active()
+                && matches!(update["sessionUpdate"].as_str(), Some("agent_message_chunk" | "agent_message"))
+                && c.turns[idx]["status"] == "completed"
+                && c.turns[idx]["items"].as_array().and_then(|items| items.last()).is_some_and(|item| {
+                    item["type"] == "agentMessage" && item["status"] == "completed"
+                })
+                && let Some(since_ms) = c.turns[idx]["turnCompletedAtMs"].as_u64()
+                    .map(|done| now.saturating_sub(done))
+                    .filter(|since| *since <= LATE_TAIL_DIAGNOSTIC_WINDOW_MS)
+            {
+                late_tail_diag = Some(json!({
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "sinceTurnCompletedMs": since_ms,
+                    "textChars": projection::extract_content_text(&update["content"]).chars().count(),
+                }));
+            }
             let mut effect = if in_cooldown {
                 projection::apply_session_update_in_cooldown(&mut c.turns[idx], update, now)
             } else {
@@ -5095,6 +5136,9 @@ impl Antigravity {
             for event in events {
                 self.publish(event);
             }
+        }
+        if let Some(detail) = late_tail_diag {
+            let _ = crate::diagnostic_log::append_diagnostic_log("harness.antigravity_late_text_after_turn", detail);
         }
         if let Some((model, inst_id, merged)) = usage_context {
             let configured_window = self.configured_context_window(&inst_id);
@@ -12492,6 +12536,157 @@ mod tests {
         assert!(result.unwrap().is_ok());
         assert!(c.active());
         assert_eq!(c.turns[0]["items"][0]["clientId"], "direct-1");
+    }
+
+    // 用户要求（AGY-009）：同一条原生回复不得因轮次先收尾而被拆成两条助手消息，否则 Markdown 链接会被切成两段。
+    // 复现方式：占住 saved 锁让通知泵停在第一帧，模拟会话很大时通知处理慢于结束回执；
+    // 修复前结束回执会先拿到锁并收尾，第二帧随后落成新的 agentMessage。
+    #[tokio::test]
+    async fn audit_reply_tail_chunks_are_processed_before_turn_finishes() {
+        let script = r#"if(q.method==="session/prompt"){
+            for(const text of ["前半段 [构建信息](file:///E:/dist/Elves-1.0.0-windows","-x64-build-info.json)"])
+                console.log(JSON.stringify({method:"session/update",params:{sessionId:"audit",update:{
+                    sessionUpdate:"agent_message_chunk",content:{type:"text",text}}}}));
+            console.log(JSON.stringify({id:q.id,result:{stopReason:"end_turn"}}));
+        } else {console.log(JSON.stringify({id:q.id,result:{}}));}"#;
+        let (_dir, ag, _auth, rt) = audit_fixture(script, true, false).await;
+        let held = ag.saved.lock().await;
+        let service = ag.clone();
+        let runtime = rt.clone();
+        let finished = tokio::spawn(async move {
+            let result = runtime.client
+                .session_prompt("audit", vec![json!({"type":"text","text":"go"})]).await;
+            service.finish_turn("antigravity-audit", "turn-1", result).await;
+        });
+        // 给模拟进程足够时间写出两帧通知和回执；此时通知泵被 saved 锁挡在第一帧。
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(held);
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, finished).await.unwrap().unwrap();
+        let c = ag.conversation("antigravity-audit").await.unwrap();
+        rt.client.close().await;
+        let messages: Vec<&Value> = c.turns[0]["items"].as_array().unwrap().iter()
+            .filter(|item| item["type"] == "agentMessage").collect();
+        assert_eq!(messages.len(), 1, "回执前到达的通知必须先于轮次收尾处理，不能另起第二条消息");
+        assert_eq!(messages[0]["text"],
+            "前半段 [构建信息](file:///E:/dist/Elves-1.0.0-windows-x64-build-info.json)");
+        assert_eq!(c.turns[0]["status"], "completed");
+        assert!(!c.passive_wakeup.is_active(), "尾帧不应被当成被动唤醒而让会话重新显示执行中");
+    }
+
+    // 通知泵已退出（例如连接已被新连接替换）时，屏障必须立即放行，不能让发送任务白等 5 秒上限。
+    #[tokio::test]
+    async fn audit_prompt_barrier_is_released_when_update_pump_exits() {
+        let script = r#"console.log(JSON.stringify({id:q.id,result:{stopReason:"end_turn"}}));"#;
+        let (_dir, ag, _auth, rt) = audit_fixture(script, true, false).await;
+        // 摘掉当前连接登记：泵读到屏障帧时发现自己已不是当前连接并退出，由守卫放行等待方。
+        ag.runtimes.lock().await.remove("antigravity-audit");
+        let started = Instant::now();
+        let result = tokio::time::timeout(AUDIT_ACTION_TIMEOUT,
+            rt.client.session_prompt("audit", vec![json!({"type":"text","text":"go"})])).await;
+        rt.client.close().await;
+        assert!(result.unwrap().is_ok());
+        // 阈值必须明显小于屏障上限：守卫放行被删掉时，等待会停在上限处，3 秒这类大于上限的阈值抓不到。
+        let limit = order_barrier::ORDER_BARRIER_TIMEOUT.saturating_sub(Duration::from_millis(500));
+        assert!(started.elapsed() < limit, "泵退出后不应等到屏障超时，实际 {:?}", started.elapsed());
+    }
+
+    // 通知泵被长时间卡住（例如落盘极慢）时，屏障等待到上限就放行并按原行为收尾，不能把整轮结束永久挡住；
+    // 泵恢复后积压的通知仍会被处理，不丢帧、不报错。
+    #[tokio::test]
+    async fn audit_prompt_barrier_times_out_when_update_pump_is_stalled() {
+        let script = r#"if(q.method==="session/prompt"){
+            console.log(JSON.stringify({method:"session/update",params:{sessionId:"audit",update:{
+                sessionUpdate:"agent_message_chunk",content:{type:"text",text:"尾帧"}}}}));
+            console.log(JSON.stringify({id:q.id,result:{stopReason:"end_turn"}}));
+        } else {console.log(JSON.stringify({id:q.id,result:{}}));}"#;
+        let (_dir, ag, _auth, rt) = audit_fixture(script, true, false).await;
+        let held = ag.saved.lock().await;
+        let started = Instant::now();
+        // 外层 8 秒只是防止修复失效时测试挂死；正常应在约 2 秒屏障上限处放行。
+        let result = tokio::time::timeout(Duration::from_secs(8),
+            rt.client.session_prompt("audit", vec![json!({"type":"text","text":"go"})])).await;
+        let waited = started.elapsed();
+        assert!(result.expect("屏障必须有上限").is_ok());
+        assert!(waited >= Duration::from_millis(1800), "泵被卡住时应先等屏障上限，实际 {waited:?}");
+        assert!(waited < Duration::from_secs(6), "放行不应远超屏障上限，实际 {waited:?}");
+        drop(held);
+        // 泵恢复后积压的尾帧照常处理。
+        tokio::time::timeout(AUDIT_ACTION_TIMEOUT, async {
+            loop {
+                let c = ag.conversation("antigravity-audit").await.unwrap();
+                if c.turns[0]["items"].as_array().is_some_and(|items| items.iter()
+                    .any(|item| item["type"] == "agentMessage" && item["text"] == "尾帧")) { break; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        rt.client.close().await;
+    }
+
+    // 同一连接上同时有两个 `session/prompt`（引导场景）时，每个回执各自等自己之前的通知，互不串扰。
+    #[tokio::test]
+    async fn audit_concurrent_prompts_each_wait_for_their_own_preceding_updates() {
+        let script = r#"if(q.method==="session/prompt"){
+            (globalThis.pending??=[]).push(q.id);
+            if(globalThis.pending.length===2){
+                const [first,second]=globalThis.pending;
+                const chunk=text=>console.log(JSON.stringify({method:"session/update",params:{sessionId:"audit",update:{
+                    sessionUpdate:"agent_message_chunk",content:{type:"text",text}}}}));
+                chunk("甲");
+                console.log(JSON.stringify({id:first,result:{stopReason:"end_turn"}}));
+                chunk("乙");
+                console.log(JSON.stringify({id:second,result:{stopReason:"end_turn"}}));
+            }
+        } else {console.log(JSON.stringify({id:q.id,result:{}}));}"#;
+        let (_dir, ag, _auth, rt) = audit_fixture(script, true, true).await;
+        let prompt = |client: Arc<AcpClient>| tokio::spawn(async move {
+            client.session_prompt("audit", vec![json!({"type":"text","text":"go"})]).await
+        });
+        let first = prompt(rt.client.clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let second = prompt(rt.client.clone());
+        // 第二个回执的屏障排在第一个之后，只在两个都返回后断言会掩盖“第一个根本没等”；
+        // 所以第一个回执一返回就核对它之前的通知（“甲”）已经处理。
+        let first = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, first).await.unwrap();
+        assert!(first.unwrap().is_ok());
+        let at_first_return: String = ag.conversation("antigravity-audit").await.unwrap().turns[0]["items"]
+            .as_array().unwrap().iter()
+            .filter(|item| item["type"] == "agentMessage")
+            .map(|item| item["text"].as_str().unwrap_or("")).collect();
+        assert!(at_first_return.starts_with('甲'), "第一个回执返回时，它之前的通知必须已处理，实际 {at_first_return:?}");
+        let second = tokio::time::timeout(AUDIT_ACTION_TIMEOUT, second).await.unwrap();
+        assert!(second.unwrap().is_ok());
+        let c = ag.conversation("antigravity-audit").await.unwrap();
+        rt.client.close().await;
+        let text: String = c.turns[0]["items"].as_array().unwrap().iter()
+            .filter(|item| item["type"] == "agentMessage")
+            .map(|item| item["text"].as_str().unwrap_or("")).collect();
+        assert_eq!(text, "甲乙", "两个回执返回时，各自之前的通知都已处理");
+    }
+
+    // 用户要求（AGY-009 / 同源问题）：审批卡不能早于它所属的工具调用卡出现。
+    // 通知泵被占住的这段时间里请求已经到达；请求必须等通知泵处理完排在它之前的 tool_call 更新后才登记，
+    // 所以一旦审批请求出现，对应的工具卡一定已经在轮次里。
+    #[tokio::test]
+    async fn audit_permission_request_is_registered_after_its_tool_call_item() {
+        let (_dir, ag, _auth, rt) = audit_fixture(ELICITATION_AUDIT, true, false).await;
+        let held = ag.saved.lock().await;
+        emit_elicitation(&rt, vec![
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"audit","update":{
+                "sessionUpdate":"tool_call","toolCallId":"t1","kind":"execute","title":"运行命令","status":"pending"}}}),
+            json!({"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{
+                "sessionId":"audit","toolCall":{"toolCallId":"t1","title":"运行命令"},
+                "options":[{"optionId":"allow","kind":"allow_once","name":"允许"}]}}),
+        ]).await;
+        // 给读取任务足够时间把两帧交付到各自队列，此时通知泵仍被 saved 锁挡着。
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(ag.requests.lock().await.get("antigravity-audit").is_none_or(|map| map.is_empty()),
+            "通知泵尚未处理 tool_call 时，审批请求不能先登记");
+        drop(held);
+        wait_elicitations(&ag, 1).await;
+        let c = ag.conversation("antigravity-audit").await.unwrap();
+        let has_tool = c.turns[0]["items"].as_array().unwrap().iter().any(|item| item["id"] == "agy-tool-t1");
+        rt.client.close().await;
+        assert!(has_tool, "审批请求登记时，所属工具卡必须已经存在");
     }
 
     #[tokio::test]
