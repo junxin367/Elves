@@ -3,9 +3,9 @@
 //! 边界说明（见 AGENTS.md）：
 //! - 5h/7d 剩余额度比例与重置时间优先通过目标实例的后台官方 AGY TUI `/usage` 与 `statusLine` JSON 获取；
 //! - 同一实例和账号复用独立 TUI，当前可见页面自动按 60 秒刷新，不再要求手动点击；
-//! - 用户明确要求（2026-12-04）：若当前后台 TUI 方式因启动失败、`statusLine` 异常、超时或响应不完整等原因获取不到完整额度（明确 401 未登录除外），自动通过同一目标实例的无窗口官方 `agy -p "/usage" --output-format json` 兜底获取；
-//! - 账号邮箱与额度由 TUI 官方 `statusLine` 更新所属实例缓存，`-p` 兜底不伪造账号或跨实例借用身份；
-//! - 订阅等级优先采纳 `statusLine` 的 `plan_tier`；实机 CLI（如 agy 1.5.20+）未在 `statusLine` 返回该字段或走 `-p` 兜底且同账号尚无有效等级缓存时，通过所属实例隔离的官方 `agy acp` 只读登录确认与 `authenticate` 补齐 `_meta.antigravity.tier`，同时复用会话与模型探测返回的官方等级；
+//! - 用户明确要求（2026-12-04）：若当前后台 TUI 方式因启动失败、`statusLine` 异常、超时或响应不完整等原因获取不到完整额度（明确 401 未登录除外），自动通过同一目标实例的无窗口官方 `agy usage --json` 兜底获取（用户于 2026-12-05 决定由原 `agy -p "/usage" --output-format json` 改用官方专用子命令；该子命令自 agy 1.5.22 起提供，输出与原 `-p` 方式同结构，不发模型消息也不新增会话记录）；
+//! - 账号邮箱与额度由 TUI 官方 `statusLine` 更新所属实例缓存，`usage` 兜底不伪造账号或跨实例借用身份；
+//! - 订阅等级优先采纳 `statusLine` 的 `plan_tier`；实机 CLI（如 agy 1.5.20+）未在 `statusLine` 返回该字段或走 `usage` 兜底且同账号尚无有效等级缓存时，通过所属实例隔离的官方 `agy acp` 只读登录确认与 `authenticate` 补齐 `_meta.antigravity.tier`，同时复用会话与模型探测返回的官方等级；
 //! - 窗口已消耗 Token 与公开价格金额估算仅在用户显式展开弹层（`includeLocal: true`）时只读扫描目标实例本地 `transcript[_full].jsonl`。
 
 use std::collections::HashSet;
@@ -471,7 +471,7 @@ impl Antigravity {
                     .ensure_quota_tier_synced(config, &instance, &renewed, &mut tier_probe)
                     .await;
                 let mut normalized = normalize_tui_usage(&raw, now_ms(), config.is_local());
-                // 用户要求（2026-12-04）：TUI 获取不到完整额度时自动回退官方 `-p "/usage" --output-format json` 兜底。
+                // 用户要求（2026-12-04）：TUI 获取不到完整额度时自动回退官方兜底；2026-12-05 起兜底命令为 `agy usage --json`。
                 if !crate::quota_snapshot::complete(&normalized) {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "antigravity.quota_p_fallback_triggered",
@@ -536,7 +536,7 @@ impl Antigravity {
                     Value::Null
                 } else {
                     // 用户要求（2026-12-04）：后台 TUI 获取额度失败（非 401 未登录）时，
-                    // 自动以同一目标实例的官方无窗口 `agy -p "/usage" --output-format json` 兜底获取，
+                    // 自动以同一目标实例的官方无窗口 `agy usage --json` 兜底获取，
                     // 保障额度及时更新；账号与订阅等级仍严守同实例隔离，不伪造或跨环境借用。
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "antigravity.quota_p_fallback_triggered",
@@ -610,7 +610,7 @@ impl Antigravity {
                                 );
                                 failure = crate::cache::failure(
                                     "query_failed",
-                                    format!("{tui_err:#}；-p 兜底未返回完整的分组额度"),
+                                    format!("{tui_err:#}；usage 兜底未返回完整的分组额度"),
                                 );
                                 Value::Null
                             }
@@ -645,7 +645,7 @@ impl Antigravity {
                             } else {
                                 failure = crate::cache::failure(
                                     "query_failed",
-                                    format!("{tui_err:#}（-p 兜底亦失败：{fallback_err:#}）"),
+                                    format!("{tui_err:#}（usage 兜底亦失败：{fallback_err:#}）"),
                                 );
                             }
                             Value::Null
@@ -947,7 +947,7 @@ pub(crate) fn parse_agy_models_stdout(stdout: &str) -> Option<Value> {
 
 fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
     config.validate()?;
-    // 用户要求模型与 -p 额度兜底等非交互查询全程无闪窗，同时显式禁用 CLI 自动更新防止衍生弹窗；
+    // 用户要求模型与 usage 额度兜底等非交互查询全程无闪窗，同时显式禁用 CLI 自动更新防止衍生弹窗；
     // 额度 TUI 的无窗口入口独立维护于 quota_tui.rs。
     if config.is_local() {
         let mut cmd = crate::process::hidden_tokio_command(&config.executable);
@@ -1028,17 +1028,27 @@ fn is_cli_usage_unauthenticated(doc: Option<&Value>, stderr: &str, exited_ok: bo
     false
 }
 
-/// 当后台 TUI 额度读取失败或返回不完整数据时，经目标实例官方无窗口 `agy -p "/usage" --output-format json` 兜底获取。
+/// `agy usage` 子命令的最低 agy 版本：官方参考实现（T3 Code）以 1.5.22 为下限，更早的版本没有这个子命令。
+const CLI_USAGE_MIN_VERSION: &str = "1.5.22";
+
+/// 旧版 agy 不认识 `usage` 子命令时，stderr 形如 `unexpected argument "usage"`。
+fn cli_usage_subcommand_unsupported(stderr: &str) -> bool {
+    stderr.contains("unexpected argument \"usage\"")
+}
+
+/// 当后台 TUI 额度读取失败或返回不完整数据时，经目标实例官方无窗口 `agy usage --json` 兜底获取。
+/// 用户要求（2026-12-05）：兜底由 `agy -p "/usage" --output-format json` 改为官方专用子命令 `agy usage --json`；
+/// 低版本不认识该子命令时明确报告版本要求，不再回退到 `-p` 方式。
 async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<String>)> {
     let mut cmd = build_isolated_cli_command(config)?;
-    cmd.args(["-p", "/usage", "--output-format", "json"]);
+    cmd.args(["usage", "--json"]);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("无法启动 Antigravity -p /usage 兜底进程")?;
+        .context("无法启动 Antigravity usage 兜底进程")?;
     // 绑定 Windows Job Object（KILL_ON_JOB_CLOSE），确保超时或取消时连带清理包装器/孙进程，防止管道句柄泄漏挂死。
     #[cfg(windows)]
     let job = super::quota_tui::ProcessJob::attach(child.raw_handle()).ok();
@@ -1046,11 +1056,11 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
         let mut stdout = child
             .stdout
             .take()
-            .context("Antigravity -p /usage stdout 不可用")?;
+            .context("Antigravity usage stdout 不可用")?;
         let mut stderr = child
             .stderr
             .take()
-            .context("Antigravity -p /usage stderr 不可用")?;
+            .context("Antigravity usage stderr 不可用")?;
         let read_out = async {
             let mut buf = Vec::new();
             (&mut stdout)
@@ -1072,7 +1082,7 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
         let stderr_bytes = err_res.unwrap_or_default();
         anyhow::ensure!(
             stdout_bytes.len() as u64 <= MAX_CLI_USAGE_OUTPUT,
-            "Antigravity -p /usage 输出超过大小限制"
+            "Antigravity usage 输出超过大小限制"
         );
         let status = child.wait().await?;
         let success = status.success();
@@ -1089,11 +1099,16 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
         if is_cli_usage_unauthenticated(doc.as_ref().ok(), &stderr_text, success) {
             return Err(super::error(401, "Antigravity 当前实例未登录"));
         }
+        if !success && cli_usage_subcommand_unsupported(&stderr_text) {
+            anyhow::bail!(
+                "当前 Antigravity CLI 不支持 `agy usage`（需要 {CLI_USAGE_MIN_VERSION} 及以上），请升级后重试"
+            );
+        }
         anyhow::ensure!(
             success,
-            "Antigravity -p /usage 进程未成功结束（{status}）"
+            "Antigravity usage 进程未成功结束（{status}）"
         );
-        let doc = doc.context("Antigravity -p /usage 输出 JSON 无效")?;
+        let doc = doc.context("Antigravity usage 输出 JSON 无效")?;
         Ok::<_, anyhow::Error>((doc, stderr_email))
     })
     .await;
@@ -1105,7 +1120,7 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     }
-    outcome.context("Antigravity -p /usage 兜底读取超时")?
+    outcome.context("Antigravity usage 兜底读取超时")?
 }
 
 fn normalize_tui_usage(raw: &Value, observed_at: u64, host_local: bool) -> Value {
@@ -1966,7 +1981,7 @@ mod tests {
         let cli = root.join("fake-agy.cmd");
         std::fs::write(
             &cli,
-            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acp-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
+            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acusage-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
         )
         .unwrap();
         std::fs::write(
@@ -2066,10 +2081,10 @@ while ($true) {
         set_tier("Google AI Ultra");
         let cli = root.join("fake-agy.cmd");
         // 隔离夹具分别模拟官方 TUI（只返回 email + quota，不含 plan_tier）、官方 ACP（返回 _meta.antigravity.tier、0 行 stderr）
-        // 与不可用的 -p 兜底（便于本用例专注验证 TUI 复用与失败退避；-p 兜底成功链路见专用回归测试）。
+        // 与不可用的 usage 兜底（便于本用例专注验证 TUI 复用与失败退避；usage 兜底成功链路见专用回归测试）。
         std::fs::write(
             &cli,
-            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acp-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"-p\" (\r\n  exit /b 1\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
+            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acusage-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"usage\" (\r\n  exit /b 1\r\n)\r\n>>\"%~dp0starts.txt\" echo start\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake.ps1\"\r\n",
         )
         .unwrap();
         std::fs::write(
@@ -2184,12 +2199,12 @@ while ($true) {
         assert_eq!(first["profile"]["subscriptionType"],"Google AI Ultra");
         assert_eq!(first["refreshing"], false);
         assert_eq!(count("calls.txt"),1,"自动并发请求只采集一次");
-        assert_eq!(count("acp-calls.txt"),1,"缺少 plan_tier 时通过 ACP 补齐一次订阅等级");
+        assert_eq!(count("acusage-calls.txt"),1,"缺少 plan_tier 时通过 ACP 补齐一次订阅等级");
         let cached_hit = query().await.unwrap();
         assert_eq!(cached_hit["refreshing"], false);
         assert!(cached_hit["cacheStatus"]["retryAfterMs"].as_u64().is_some_and(|ms| ms > 0 && ms <= 60_000));
         assert_eq!(count("calls.txt"),1);
-        assert_eq!(count("acp-calls.txt"),1);
+        assert_eq!(count("acusage-calls.txt"),1);
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
         let kick = query().await.unwrap();
         assert_eq!(kick["refreshing"], true, "已有完整缓存到期时应立即返回旧值并转入后台异步刷新");
@@ -2198,7 +2213,7 @@ while ($true) {
         assert_eq!(refreshed["usage"]["subscriptionType"],"Google AI Ultra");
         assert_eq!(count("calls.txt"),2);
         assert_eq!(count("starts.txt"),1,"到期自动查询复用同一 TUI");
-        assert_eq!(count("acp-calls.txt"),1,"同账号等级缓存有效时不重复启动 ACP");
+        assert_eq!(count("acusage-calls.txt"),1,"同账号等级缓存有效时不重复启动 ACP");
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
         std::fs::write(&reply,"error").unwrap();
         let kick_fail = query().await.unwrap();
@@ -2231,7 +2246,7 @@ while ($true) {
         assert_ne!(second["accountScope"],first["accountScope"]);
         assert_eq!(second["usage"]["accountEmail"],"second@example.test");
         assert_eq!(second["usage"]["subscriptionType"],"Google AI Pro");
-        assert_eq!(count("acp-calls.txt"),2,"换号后重新通过 ACP 补齐新账号等级");
+        assert_eq!(count("acusage-calls.txt"),2,"换号后重新通过 ACP 补齐新账号等级");
         assert!(count("starts.txt")>=2,"换号后释放旧 TUI");
         assert!(service.read_quota_account_usage(&cfg,&old).await.is_null());
         // 验证 ACP 等级探测失败时不阻塞额度返回，并在 10 分钟内退避不重复启动 ACP。
@@ -2240,12 +2255,12 @@ while ($true) {
         let third = query().await.unwrap();
         assert_eq!(third["usage"]["accountEmail"],"third@example.test");
         assert!(third["usage"]["subscriptionType"].is_null());
-        assert_eq!(count("acp-calls.txt"),3);
+        assert_eq!(count("acusage-calls.txt"),3);
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
         let _ = query().await.unwrap();
         let third_again = wait_settled().await;
         assert_eq!(third_again["usage"]["accountEmail"],"third@example.test");
-        assert_eq!(count("acp-calls.txt"),3,"ACP 等级探测失败后在退避期内不重复触发");
+        assert_eq!(count("acusage-calls.txt"),3,"ACP 等级探测失败后在退避期内不重复触发");
         service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked = Instant::now()-USAGE_REFRESH;
         let mut signed_out = valid.clone();
         signed_out["status"] = json!("ERROR");
@@ -3036,6 +3051,14 @@ while ($true) {
         assert!(!is_cli_usage_unauthenticated(None, "transient network error", false));
     }
 
+    // 旧版 agy 不认识 `usage` 子命令时要识别出来并给出版本要求，而不是当成普通失败。
+    #[test]
+    fn old_agy_without_usage_subcommand_is_recognized() {
+        assert!(cli_usage_subcommand_unsupported("error: unexpected argument \"usage\" found\n"));
+        assert!(!cli_usage_subcommand_unsupported("temporary print failure"));
+        assert!(!cli_usage_subcommand_unsupported(""));
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn quota_falls_back_to_print_usage_when_tui_fails_or_returns_incomplete() {
@@ -3051,7 +3074,7 @@ while ($true) {
         let cli = root.join("fake-agy.cmd");
         std::fs::write(
             &cli,
-            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acp-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"-p\" (\r\n  >>\"%~dp0p-calls.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-p.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\n>>\"%~dp0tui-starts.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\n",
+            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acusage-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"usage\" (\r\n  >>\"%~dp0usage-calls.txt\" echo %~1 %~2 %AGY_CLI_DISABLE_AUTO_UPDATE%\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\n>>\"%~dp0tui-starts.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\n",
         )
         .unwrap();
         std::fs::write(
@@ -3074,9 +3097,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         )
         .unwrap();
         std::fs::write(
-            root.join("fake-p.ps1"),
+            root.join("fake-usage.ps1"),
             r#"
-$mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'p-mode.txt'))).Trim()
+$mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'usage-mode.txt'))).Trim()
 if ($mode -eq 'fail') {
   [Console]::Error.WriteLine('temporary print failure')
   exit 1
@@ -3085,7 +3108,7 @@ if ($mode -eq 'unauth') {
   [Console]::Out.WriteLine('{"status":"ERROR","error":{"code":401,"status":"UNAUTHENTICATED"}}')
   exit 1
 }
-$payload = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'p-reply.json'))
+$payload = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'usage-reply.json'))
 [Console]::Out.WriteLine($payload)
 exit 0
 "#,
@@ -3160,9 +3183,9 @@ while ($true) {
                 }
             }
         });
-        std::fs::write(root.join("p-reply.json"), p_valid.to_string()).unwrap();
+        std::fs::write(root.join("usage-reply.json"), p_valid.to_string()).unwrap();
         let set_tui = |m: &str| std::fs::write(root.join("tui-mode.txt"), m).unwrap();
-        let set_p = |m: &str| std::fs::write(root.join("p-mode.txt"), m).unwrap();
+        let set_p = |m: &str| std::fs::write(root.join("usage-mode.txt"), m).unwrap();
         let lines = |name: &str| {
             std::fs::read_to_string(root.join(name))
                 .unwrap_or_default()
@@ -3195,7 +3218,7 @@ while ($true) {
             }
         };
 
-        // 1. TUI 报 Statusline Error 时，自动通过 -p "/usage" 兜底成功并补齐 ACP 订阅等级。
+        // 1. TUI 报 Statusline Error 时，自动通过 `agy usage --json` 兜底成功并补齐 ACP 订阅等级。
         set_tui("error");
         set_p("ok");
         let first = service
@@ -3207,10 +3230,10 @@ while ($true) {
         assert!((first["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 28.0).abs() < 1e-6);
         assert_eq!(first["usage"]["accountEmail"], "fallback@example.test");
         assert_eq!(first["usage"]["subscriptionType"], "Google AI Pro");
-        assert_eq!(lines("p-calls.txt"), vec!["true".to_owned()], "-p 兜底必须触发一次且禁用自动更新");
+        assert_eq!(lines("usage-calls.txt"), vec!["usage --json true".to_owned()], "兜底必须以 `usage --json` 触发一次且禁用自动更新");
         assert_eq!(lines("tui-starts.txt"), vec!["true".to_owned()], "TUI 必须禁用自动更新");
 
-        // 2. TUI 恢复正常后，到期刷新优先走 TUI，不再额外调用 -p。
+        // 2. TUI 恢复正常后，到期刷新优先走 TUI，不再额外调用 usage 兜底。
         set_tui("ok");
         service
             .quota_usage_cache
@@ -3223,9 +3246,9 @@ while ($true) {
         let via_tui = wait_settled().await;
         assert!(via_tui["cacheStatus"]["error"].is_null());
         assert!((via_tui["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 40.0).abs() < 1e-6);
-        assert_eq!(lines("p-calls.txt").len(), 1, "TUI 正常时不调用 -p");
+        assert_eq!(lines("usage-calls.txt").len(), 1, "TUI 正常时不调用 usage 兜底");
 
-        // 3. TUI 返回不完整额度（缺 7d）时，自动用 -p 兜底补齐完整双窗口。
+        // 3. TUI 返回不完整额度（缺 7d）时，自动用 usage 兜底补齐完整双窗口。
         set_tui("incomplete");
         service
             .quota_usage_cache
@@ -3238,9 +3261,9 @@ while ($true) {
         let supplemented = wait_settled().await;
         assert!(supplemented["cacheStatus"]["error"].is_null(), "不完整补齐后应成功: {supplemented}");
         assert!((supplemented["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 28.0).abs() < 1e-6);
-        assert_eq!(lines("p-calls.txt").len(), 2, "TUI 响应不完整时应调用一次 -p 补齐");
+        assert_eq!(lines("usage-calls.txt").len(), 2, "TUI 响应不完整时应调用一次 usage 补齐");
 
-        // 4. TUI 与 -p 均非 401 失败时，保留上次完整快照并合并报告错误原因。
+        // 4. TUI 与 usage 兜底均非 401 失败时，保留上次完整快照并合并报告错误原因。
         set_tui("error");
         set_p("fail");
         service
@@ -3255,11 +3278,11 @@ while ($true) {
         let err_msg = both_failed["cacheStatus"]["error"]["message"]
             .as_str()
             .unwrap_or("");
-        assert!(err_msg.contains("statusLine") && err_msg.contains("-p 兜底"), "错误须同时反映 TUI 与 -p 失败: {err_msg}");
+        assert!(err_msg.contains("statusLine") && err_msg.contains("usage 兜底"), "错误须同时反映 TUI 与 usage 兜底失败: {err_msg}");
         assert_eq!(both_failed["usage"]["observedAtMs"], supplemented["usage"]["observedAtMs"]);
-        assert_eq!(lines("p-calls.txt").len(), 3);
+        assert_eq!(lines("usage-calls.txt").len(), 3);
 
-        // 5. TUI 明确返回 401 未登录时，不回退 -p，直接进入 unauthenticated 并清空快照。
+        // 5. TUI 明确返回 401 未登录时，不回退 usage 兜底，直接进入 unauthenticated 并清空快照。
         set_tui("unauth");
         set_p("ok");
         service
@@ -3273,7 +3296,7 @@ while ($true) {
         let unauth = wait_settled().await;
         assert_eq!(unauth["cacheStatus"]["error"]["kind"], "unauthenticated");
         assert!(unauth["usage"].is_null());
-        assert_eq!(lines("p-calls.txt").len(), 3, "TUI 已明确 401 未登录时不得再走 -p 兜底");
+        assert_eq!(lines("usage-calls.txt").len(), 3, "TUI 已明确 401 未登录时不得再走 usage 兜底");
 
         service.release().await;
     }
