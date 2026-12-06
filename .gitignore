@@ -10,6 +10,8 @@ node_modules/
 temp/
 # 用户要求待跟进问题文档及原始附件仅保留本地，不纳入 Git。
 /docs/待跟进/
+# 用户要求架构问题目录仅保留本地，避免纳入 Git 提交。
+/docs/架构问题/
 # 用户要求管理页仅跟踪源码：HTML 与带哈希的 JS/CSS 均由前端构建生成，客户端构建前须先准备。
 /assets/harness/management/
 jdk-17.0.20.1+1/
