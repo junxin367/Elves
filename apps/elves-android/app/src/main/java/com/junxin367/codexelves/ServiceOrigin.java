@@ -118,7 +118,16 @@ final class ServiceOrigin {
                 && ("/api/session".equals(path) || "/api/channels".equals(path) || "/api/channel-events".equals(path)
                     || path != null && path.matches("/api/receipts/[a-zA-Z0-9-]{1,100}"))
                 || "POST".equals(requestedMethod) && path != null
-                    && (path.matches("/api/read/[a-zA-Z]+") || path.matches("/api/workspace/changes?")
+                    && (path.matches("/api/read/[a-zA-Z]+")
+                        || "/api/workspace/context".equals(path)
+                        || "/api/workspace/changes".equals(path)
+                        || "/api/workspace/change".equals(path)
+                        || "/api/workspace/files".equals(path)
+                        || "/api/workspace/file".equals(path)
+                        || "/api/workspace/preview".equals(path)
+                        || "/api/workspace/file-capabilities".equals(path)
+                        || "/api/workspace/paths-exist".equals(path)
+                        || "/api/workspace/open-in-targets".equals(path)
                         || "/api/logout".equals(path) || "/api/diagnostics".equals(path))
                 || messageSend || media;
             if (!allowed) return false;

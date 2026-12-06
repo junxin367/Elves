@@ -193,6 +193,12 @@ const FILE_MENU_LARGE_BINARY_MAX_PREVIEW_BYTES = 64 * 1024 * 1024;
 const FILE_MENU_CAPABILITY_CACHE_TTL_MS = 3000;
 const FILE_MENU_CAPABILITY_CACHE_MAX = 128;
 const FILE_MENU_CAPABILITY_WAIT_MS = 180;
+// 用户选择方案 2：正文隐式文件引用批量存在性探测缓存（15s 短缓存，最多 512 项，单批上限 64 条且受 192 KiB 字节预算约束）。
+const FILE_PATHS_EXIST_CACHE_TTL_MS = 15000;
+const FILE_PATHS_EXIST_CACHE_MAX = 512;
+const FILE_PATHS_EXIST_BATCH_LIMIT = 64;
+const FILE_PATHS_EXIST_MAX_PATH_BYTES = 16 * 1024;
+const FILE_PATHS_EXIST_MAX_BATCH_BYTES = 192 * 1024;
 
 function extractFileMenuExtension(path) {
   const clean = String(path || "").trim()
@@ -283,9 +289,200 @@ function normalizeFileMenuCapabilities(raw) {
 }
 
 const fileMenuCapabilitiesCache = new Map();
+const filePathsExistCache = new Map();
+const filePathsExistBatches = new Map();
+const filePathsExistInFlight = new Map();
+let filePathsExistEpoch = 0;
+
+function utf8ByteLength(value) {
+  const text = String(value ?? "");
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) { bytes += 4; i++; }
+    else bytes += 3;
+  }
+  return bytes;
+}
 
 export function invalidateFileMenuCapabilities() {
   fileMenuCapabilitiesCache.clear();
+  filePathsExistCache.clear();
+  filePathsExistEpoch++;
+  for (const batch of filePathsExistBatches.values()) {
+    for (const waiters of batch.waiters.values()) {
+      for (const resolve of waiters) resolve(null);
+    }
+  }
+  filePathsExistBatches.clear();
+  filePathsExistInFlight.clear();
+}
+
+export function supportsWorkspacePathsExist() {
+  return session?.capabilities?.workspacePathsExist === true && typeof api === "function";
+}
+
+export function peekVerifiedFilePath(ownerKey, path) {
+  if (!ownerKey || !path) return null;
+  const key = JSON.stringify([ownerKey, path]);
+  const hit = filePathsExistCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > FILE_PATHS_EXIST_CACHE_TTL_MS) {
+    filePathsExistCache.delete(key);
+    return null;
+  }
+  return hit.exists;
+}
+
+function storeVerifiedFilePath(ownerKey, path, exists) {
+  const key = JSON.stringify([ownerKey, path]);
+  filePathsExistCache.delete(key);
+  filePathsExistCache.set(key, { exists: exists === true, at: Date.now() });
+  while (filePathsExistCache.size > FILE_PATHS_EXIST_CACHE_MAX) {
+    filePathsExistCache.delete(filePathsExistCache.keys().next().value);
+  }
+}
+
+function hasActiveBatchOwner(batch) {
+  if (!batch?.ownsChecks?.size) return true;
+  for (const check of batch.ownsChecks) {
+    try { if (check()) return true; } catch {}
+  }
+  return false;
+}
+
+function splitWorkspacePathChunks(paths) {
+  const chunks = [];
+  let current = [];
+  let currentBytes = 0;
+  for (const path of paths) {
+    const itemBytes = utf8ByteLength(path) + 8;
+    if (current.length && (current.length >= FILE_PATHS_EXIST_BATCH_LIMIT
+        || currentBytes + itemBytes > FILE_PATHS_EXIST_MAX_BATCH_BYTES)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(path);
+    currentBytes += itemBytes;
+  }
+  if (current.length) chunks.push(current);
+  return chunks;
+}
+
+async function flushWorkspacePathsExistBatch(ownerKey, batch) {
+  // 严格按 batch 对象引用校验后再出队，避免同轮 invalidate 后旧微任务误删并枪毙新批次。
+  if (!batch || filePathsExistBatches.get(ownerKey) !== batch) return;
+  filePathsExistBatches.delete(ownerKey);
+  const paths = [...batch.paths];
+  const resolveAll = (pathList, mapper) => {
+    for (const path of pathList) {
+      const value = mapper(path);
+      const waiters = batch.waiters.get(path);
+      if (waiters) {
+        for (const resolve of waiters) resolve(value);
+      }
+      const flightKey = JSON.stringify([ownerKey, path]);
+      // 仅清理属于本批次的 inFlight 记录，绝不误删新 epoch 创建的在途 Promise。
+      if (filePathsExistInFlight.get(flightKey)?.promise === batch.promises.get(path)) {
+        filePathsExistInFlight.delete(flightKey);
+      }
+    }
+  };
+  if (batch.epoch !== filePathsExistEpoch || !supportsWorkspacePathsExist() || !hasActiveBatchOwner(batch)) {
+    resolveAll(paths, () => null);
+    return;
+  }
+  for (const chunk of splitWorkspacePathChunks(paths)) {
+    if (batch.epoch !== filePathsExistEpoch || !hasActiveBatchOwner(batch)) {
+      resolveAll(chunk, () => null);
+      continue;
+    }
+    try {
+      const raw = await api("/api/workspace/paths-exist", {
+        threadId: batch.threadId,
+        pathBase: "cwd",
+        paths: chunk
+      });
+      if (batch.epoch !== filePathsExistEpoch || !hasActiveBatchOwner(batch)
+          || !raw || raw.ok !== true || !raw.results || typeof raw.results !== "object") {
+        resolveAll(chunk, () => null);
+        continue;
+      }
+      resolveAll(chunk, path => {
+        if (typeof raw.results[path] !== "boolean") return null;
+        storeVerifiedFilePath(ownerKey, path, raw.results[path]);
+        return raw.results[path];
+      });
+    } catch {
+      // 网络失败或超时不写入负缓存，保留原文本/代码展示，避免瞬时抖动永久屏蔽有效本地文件。
+      resolveAll(chunk, () => null);
+    }
+  }
+}
+
+export function probeWorkspacePathsExist({ ownerKey = "", threadId = "", paths = [], owns = null } = {}) {
+  if (!supportsWorkspacePathsExist() || !ownerKey || !threadId || !Array.isArray(paths) || !paths.length) {
+    return Promise.resolve(new Map());
+  }
+  const unique = [...new Set(paths.filter(path => typeof path === "string" && path.length > 0))];
+  if (!unique.length) return Promise.resolve(new Map());
+  const results = new Map();
+  const pendingPromises = [];
+  const epoch = filePathsExistEpoch;
+  for (const path of unique) {
+    if (utf8ByteLength(path) > FILE_PATHS_EXIST_MAX_PATH_BYTES) {
+      results.set(path, false);
+      continue;
+    }
+    const cached = peekVerifiedFilePath(ownerKey, path);
+    if (cached !== null) {
+      results.set(path, cached);
+      continue;
+    }
+    const flightKey = JSON.stringify([ownerKey, path]);
+    let inFlightEntry = filePathsExistInFlight.get(flightKey);
+    let promise = inFlightEntry?.promise;
+    if (!promise) {
+      let batch = filePathsExistBatches.get(ownerKey);
+      if (!batch) {
+        batch = {
+          epoch,
+          threadId,
+          ownsChecks: new Set(),
+          paths: new Set(),
+          waiters: new Map(),
+          promises: new Map(),
+          scheduled: false
+        };
+        filePathsExistBatches.set(ownerKey, batch);
+      }
+      if (typeof owns === "function") batch.ownsChecks.add(owns);
+      batch.paths.add(path);
+      promise = new Promise(resolve => {
+        let set = batch.waiters.get(path);
+        if (!set) { set = new Set(); batch.waiters.set(path, set); }
+        set.add(resolve);
+      });
+      batch.promises.set(path, promise);
+      inFlightEntry = { promise, batch };
+      filePathsExistInFlight.set(flightKey, inFlightEntry);
+      if (!batch.scheduled) {
+        batch.scheduled = true;
+        Promise.resolve().then(() => void flushWorkspacePathsExistBatch(ownerKey, batch));
+      }
+    } else if (typeof owns === "function") {
+      // 直接挂到正在 await 的原 batch 上（即便该 batch 已从 pending map 出队），防止原面板关闭连坐后到活跃面板。
+      inFlightEntry.batch.ownsChecks.add(owns);
+    }
+    pendingPromises.push(promise.then(value => {
+      if (typeof value === "boolean") results.set(path, value);
+    }));
+  }
+  if (!pendingPromises.length) return Promise.resolve(results);
+  return Promise.all(pendingPromises).then(() => results);
 }
 
 export function cancelPendingFileContextMenu() {
@@ -450,7 +647,7 @@ export function buildFileContextMenuOptions({
   return [...openItems, ...copyItems];
 }
 
-export function localFileReferenceActions({ openFile, getThread = null, getThreadId = null } = {}) {
+export function localFileReferenceActions({ openFile, getThread = null, getThreadId = null, getParentThreadId = null } = {}) {
   // 用户要求缓存正文恢复后文件菜单正常可用：渲染时只固定授权和所属会话，完整工作区身份在打开菜单或点击时读取。
   // 不能永久捕获尚未返回的 thread，也不能让旧正文借用切换后的会话；每次打开的菜单仍固定自己的完整身份。
   // 同文档侧边/子智能体面板通过 getThread/getThreadId 显式绑定自身会话身份，切主会话绝不串用。
@@ -475,7 +672,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
   const owns = owner => !!owner && currentOwner()?.key === owner.key;
   const resolvePreviewTarget = (path, line, owner) => {
     if (!owns(owner)) return null;
-    const reference = localFileReference(path, true);
+    const reference = localFileReference(path, true, false, { decode: false });
     if (!reference) return null;
     const normalizedPath = reference.path;
     // 文件页原本按 Git 根目录处理相对路径；正文引用必须相对会话 cwd，先附着明确目录，避免子目录会话打开同名根文件。
@@ -540,15 +737,79 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
       onCopyRelativePath: value => { if (owns(owner)) void copyText(value); }
     });
   };
+  const probeThreadIdFor = owner => {
+    const parentId = (typeof getParentThreadId === "function" ? getParentThreadId() : null)
+      || owner?.item?.openedFromThreadId || owner?.item?.parentThreadId || null;
+    // 侧边会话（含临时/已关闭/空闲释放侧边）与父会话共享工作区；沿用与 currentFileBrowserThreadId 一致的父会话身份探测。
+    if (owner?.item?.viewKind === "side" && parentId) return parentId;
+    return owner?.item?.id || null;
+  };
   return {
     openFile: preview,
     openSkillFile,
+    canVerifyPaths() {
+      return supportsWorkspacePathsExist();
+    },
+    isOwnerReady() {
+      const owner = currentOwner();
+      // 跳过尚未补全 cwd 的初始 stub thread，避免按 cwd="" 发包后因真实 thread 到达产生 owner.key 漂移被丢弃。
+      return !!owner && typeof owner.item?.cwd === "string" && owner.item.cwd.trim().length > 0;
+    },
+    getOwnerKey() {
+      return currentOwner()?.key || null;
+    },
+    ownsKey(expectedKey) {
+      return !!expectedKey && currentOwner()?.key === expectedKey;
+    },
+    peekPathExists(path) {
+      const owner = currentOwner();
+      if (!owner || typeof owner.item?.cwd !== "string" || !owner.item.cwd.trim()) return null;
+      const reference = localFileReference(path, true, false, { decode: false });
+      return reference ? peekVerifiedFilePath(owner.key, reference.path) : false;
+    },
+    probePaths(paths) {
+      const owner = currentOwner();
+      const threadId = probeThreadIdFor(owner);
+      if (!owner || !threadId || typeof owner.item?.cwd !== "string" || !owner.item.cwd.trim()
+          || !supportsWorkspacePathsExist()) return Promise.resolve(null);
+      const rawToNormalized = new Map();
+      const normalizedPaths = [];
+      for (const raw of paths || []) {
+        if (typeof raw !== "string" || !raw) continue;
+        const reference = localFileReference(raw, true, false, { decode: false });
+        if (reference) {
+          rawToNormalized.set(raw, reference.path);
+          normalizedPaths.push(reference.path);
+        } else {
+          rawToNormalized.set(raw, null);
+        }
+      }
+      if (!rawToNormalized.size) return Promise.resolve(new Map());
+      if (!normalizedPaths.length) {
+        const invalidMap = new Map();
+        for (const raw of rawToNormalized.keys()) invalidMap.set(raw, false);
+        return Promise.resolve(invalidMap);
+      }
+      return probeWorkspacePathsExist({
+        ownerKey: owner.key,
+        threadId,
+        paths: normalizedPaths,
+        owns: () => owns(owner)
+      }).then(resolved => {
+        const mapped = new Map();
+        for (const [raw, normalized] of rawToNormalized) {
+          if (normalized === null) mapped.set(raw, false);
+          else if (resolved?.has(normalized)) mapped.set(raw, resolved.get(normalized));
+        }
+        return mapped;
+      });
+    },
     getMenuOptions(path, line, capabilities = null) {
       return buildOptions(path, line, currentOwner(), capabilities);
     },
     openContextMenu(link, path, line, position, onOpen = null) {
       const owner = currentOwner();
-      const reference = owns(owner) ? localFileReference(path, true) : null;
+      const reference = owns(owner) ? localFileReference(path, true, false, { decode: false }) : null;
       // 能力探测接口显式传入 pathBase: "cwd"，由服务端按真实会话 cwd 与仓库边界解析，避免前端拼接宿主机绝对路径。
       const probe = owner && reference
         ? {

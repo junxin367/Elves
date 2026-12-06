@@ -73,6 +73,10 @@ function loadRenderer({ retry = false } = {}) {
   return loading;
 }
 
+export function isMarkdownRendererReady() {
+  return !!renderer;
+}
+
 export function markdown(text, remoteImages = [], options = {}) {
   if (renderer) return renderer.markdown(text, remoteImages, options);
   const source = String(text ?? "");
@@ -754,7 +758,7 @@ function closeLocalFileMenu() {
 }
 
 function showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename }) {
-  const reference = localFileReference(link.dataset.localFilePath, true, allowFilename);
+  const reference = localFileReference(link.dataset.localFilePath, true, allowFilename, { decode: false });
   if (!reference) return;
   closeLocalFileMenu();
   const path = reference.path;
@@ -783,103 +787,109 @@ function showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptio
   openPopup(link, { position });
 }
 
-export function bindLocalFileReferences(root, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename = false } = {}) {
+export function bindLocalFileReferences(root, options = {}) {
   if (!root?.querySelectorAll) return;
   for (const link of root.querySelectorAll("a[data-local-file-path]")) {
-    // 同时拦住缓存或其他渲染入口留下的纯文件名，不能只依赖 Markdown 新渲染结果。
-    if (!localFileReference(link.dataset.localFilePath, true, allowFilename)) continue;
-    if (link.dataset.localFileMenuBound === "true") continue;
-    link.dataset.localFileMenuBound = "true";
-    // 正文使用现有文档图标，清洗后再插入；文件预览文档内的链接沿用原样式。
-    if (link.classList.contains("message-file-reference")) link.prepend(icon("document"));
-    let press = null;
-    let lastLongPressOpenedAt = 0;
-    const cancel = suppress => {
-      if (!press) return;
-      clearTimeout(press.timer);
-      if (suppress || press.opened) link.dataset.localFileClickSuppressedUntil = String(Date.now() + 1200);
-      press = null;
+    bindSingleLocalFileReference(link, options);
+  }
+}
+
+function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename = false } = {}) {
+  // 同时拦住缓存或其他渲染入口留下的纯文件名，不能只依赖 Markdown 新渲染结果。
+  if (!link || !localFileReference(link.dataset?.localFilePath, true, allowFilename, { decode: false })) return false;
+  if (link.dataset.localFileMenuBound === "true") return false;
+  link.dataset.localFileMenuBound = "true";
+  // 正文使用现有文档图标，清洗后再插入；文件预览文档内的链接沿用原样式。
+  if (link.classList.contains("message-file-reference")) link.prepend(icon("document"));
+  let press = null;
+  let lastLongPressOpenedAt = 0;
+  const cancel = suppress => {
+    if (!press) return;
+    clearTimeout(press.timer);
+    if (suppress || press.opened) link.dataset.localFileClickSuppressedUntil = String(Date.now() + 1200);
+    press = null;
+  };
+  link.addEventListener("pointerdown", event => {
+    if (event.isPrimary === false || event.button !== 0) return;
+    cancel(false);
+    // 新的主动点击可以立即打开文件；长按结束后的合成 click 没有新的 pointerdown，仍须抑制。
+    delete link.dataset.localFileClickSuppressedUntil;
+    const current = press = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      opened: false,
+      timer: setTimeout(() => {
+        if (press !== current || !link.isConnected) return;
+        current.opened = true;
+        lastLongPressOpenedAt = Date.now();
+        link.dataset.localFileClickSuppressedUntil = String(lastLongPressOpenedAt + 1200);
+        event.preventDefault();
+        showLocalFileMenu(link, { x: current.x, y: current.y }, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
+      }, 500)
     };
-    link.addEventListener("pointerdown", event => {
-      if (event.isPrimary === false || event.button !== 0) return;
-      cancel(false);
-      // 新的主动点击可以立即打开文件；长按结束后的合成 click 没有新的 pointerdown，仍须抑制。
-      delete link.dataset.localFileClickSuppressedUntil;
-      const current = press = {
-        pointerId: event.pointerId,
-        x: event.clientX,
-        y: event.clientY,
-        opened: false,
-        timer: setTimeout(() => {
-          if (press !== current || !link.isConnected) return;
-          current.opened = true;
-          lastLongPressOpenedAt = Date.now();
-          link.dataset.localFileClickSuppressedUntil = String(lastLongPressOpenedAt + 1200);
-          event.preventDefault();
-          showLocalFileMenu(link, { x: current.x, y: current.y }, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
-        }, 500)
-      };
-    });
-    link.addEventListener("pointermove", event => {
-      if (!press || event.pointerId !== press.pointerId) return;
-      if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancel(true);
-    });
-    link.addEventListener("pointerup", event => {
-      if (!press || event.pointerId !== press.pointerId) return;
-      if (press.opened) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-      }
-      cancel(press.opened);
-    });
-    link.addEventListener("pointercancel", () => cancel(true));
-    link.addEventListener("contextmenu", event => {
-      event.preventDefault();
-      event.stopPropagation();
-      const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;
-      cancel(true);
-      if (alreadyOpened) return;
-      showLocalFileMenu(link, { x: event.clientX, y: event.clientY }, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
-    });
-    link.addEventListener("keydown", event => {
-      if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
-      event.preventDefault();
-      event.stopPropagation();
-      cancel(true);
-      const rect = link.getBoundingClientRect();
-      showLocalFileMenu(link, { x: rect.left, y: rect.bottom + 6 }, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
-    });
-    link.addEventListener("click", event => {
-      if (event.button > 0) return;
-      const suppressedUntil = Number(link.dataset.localFileClickSuppressedUntil) || 0;
-      if (suppressedUntil > Date.now()) {
-        delete link.dataset.localFileClickSuppressedUntil;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        return;
-      }
+  });
+  link.addEventListener("pointermove", event => {
+    if (!press || event.pointerId !== press.pointerId) return;
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancel(true);
+  });
+  link.addEventListener("pointerup", event => {
+    if (!press || event.pointerId !== press.pointerId) return;
+    if (press.opened) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      const reference = localFileReference(link.dataset.localFilePath, true, allowFilename);
-      if (!reference) return;
-      closeLocalFileMenu();
-      const line = Number(link.dataset.localFileLine) || reference.line || null;
-      try {
-        // 用户要求（UI-005 方案 A）：能触发文件右键菜单的引用左键始终尝试“打开文件”；
-        // 若右键菜单返回了 openFile 项，复用其动作与禁用、会话和授权校验；
-        // 若 openFile 仅因格式不可预览被右键菜单隐藏（且菜单非全禁用/归属失效），仍回调 openFile 进入文件页展示“暂不支持预览此文件”提示，避免左键点死。
-        if (getMenuOptions) {
-          const items = getMenuOptions(reference.path, line) || [];
-          const option = items.find(item => item.value === "openFile");
-          if (option) {
-            if (!option.disabled) void option.action?.();
-          } else if (typeof openFile === "function" && items.some(item => !item.disabled)) {
-            void openFile(reference.path, line);
-          }
-        } else void openFile?.(reference.path, line);
-      } catch {}
-    });
-  }
+    }
+    cancel(press.opened);
+  });
+  link.addEventListener("pointercancel", () => cancel(true));
+  link.addEventListener("contextmenu", event => {
+    event.preventDefault();
+    event.stopPropagation();
+    const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;
+    cancel(true);
+    if (alreadyOpened) return;
+    const position = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
+    showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
+  });
+  link.addEventListener("keydown", event => {
+    if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    cancel(true);
+    // 键盘触发文件菜单传 position=null，让弹层按链接锚点自动定位并在 Esc/执行后保留键盘回焦。
+    showLocalFileMenu(link, null, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
+  });
+  link.addEventListener("click", event => {
+    if (event.button > 0) return;
+    const suppressedUntil = Number(link.dataset.localFileClickSuppressedUntil) || 0;
+    if (suppressedUntil > Date.now()) {
+      delete link.dataset.localFileClickSuppressedUntil;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const reference = localFileReference(link.dataset.localFilePath, true, allowFilename, { decode: false });
+    if (!reference) return;
+    closeLocalFileMenu();
+    const line = Number(link.dataset.localFileLine) || reference.line || null;
+    try {
+      // 用户要求（UI-005 方案 A）：能触发文件右键菜单的引用左键始终尝试“打开文件”；
+      // 若右键菜单返回了 openFile 项，复用其动作与禁用、会话和授权校验；
+      // 若 openFile 仅因格式不可预览被右键菜单隐藏（且菜单非全禁用/归属失效），仍回调 openFile 进入文件页展示“暂不支持预览此文件”提示，避免左键点死。
+      if (getMenuOptions) {
+        const items = getMenuOptions(reference.path, line) || [];
+        const option = items.find(item => item.value === "openFile");
+        if (option) {
+          if (!option.disabled) void option.action?.();
+        } else if (typeof openFile === "function" && items.some(item => !item.disabled)) {
+          void openFile(reference.path, line);
+        }
+      } else void openFile?.(reference.path, line);
+    } catch {}
+  });
+  return true;
 }
 
 document.addEventListener("click", event => {
@@ -913,3 +923,39 @@ window.addEventListener("blur", closeLocalFileMenu);
 window.addEventListener("wheel", event => {
   if (!activePopup?.node.contains(event.target)) closeLocalFileMenu();
 }, { capture: true, passive: true });
+
+// 用户选择方案 2：将待校验的正文隐式文件引用节点按服务端存在性结果原位定态。
+// 存在则升级为标准文件引用胶囊并绑定文档图标与交互；不存在则彻底剥离待校验标记恢复纯文本或普通行内代码。
+export function settlePendingFileReference(element, exists, options = {}) {
+  const attached = element?.isConnected || (options?.allowDetached === true && !!element?.parentNode);
+  if (!attached || !element.hasAttribute?.("data-pending-file-path")) return false;
+  if (typeof exists !== "boolean") return false;
+  const rawPath = element.dataset?.pendingFilePath || "";
+  const rawLine = Number(element.dataset?.pendingFileLine) || null;
+  const reference = localFileReference(rawPath, true, false, { decode: false });
+  if (exists && reference) {
+    const link = document.createElement("a");
+    link.className = "local-file-reference message-file-reference";
+    link.href = "#project-file";
+    link.dataset.localFilePath = reference.path;
+    const line = rawLine || reference.line || null;
+    if (line) link.dataset.localFileLine = String(line);
+    link.title = reference.path;
+    const label = document.createElement("span");
+    label.className = "message-file-label";
+    label.textContent = reference.name;
+    link.append(label);
+    element.replaceWith(link);
+    bindSingleLocalFileReference(link, options);
+    return true;
+  }
+  if (element.tagName === "CODE") {
+    element.classList.remove("pending-file-reference");
+    if (!element.classList.length) element.removeAttribute("class");
+    element.removeAttribute("data-pending-file-path");
+    element.removeAttribute("data-pending-file-line");
+  } else {
+    element.replaceWith(document.createTextNode(element.textContent || ""));
+  }
+  return true;
+}

@@ -6,8 +6,8 @@ import {
 import { prepareRemoteTunnelAccess } from "../../channels.js";
 import { desktopImagePattern } from "../../local-inputs.js";
 import {
-  bindLocalFileReferences, markdown, markdownBlocks, prepareMessageImage, settleMessageImage,
-  stabilizeStreamingMarkdown, withStableMessageLayout
+  bindLocalFileReferences, isMarkdownRendererReady, markdown, markdownBlocks, prepareMessageImage,
+  settleMessageImage, settlePendingFileReference, stabilizeStreamingMarkdown, withStableMessageLayout
 } from "../../markdown.js";
 import { copyText } from "../../ui/clipboard.js";
 import { $, element } from "../../ui/dom.js";
@@ -20,6 +20,7 @@ import {
 import { api } from "../api.js";
 import { normalizeSkillFilePath } from "../composer/composer-rules.js";
 import { skillToken } from "../composer/prompt-editor.js";
+import { skillRenderVersion } from "../composer/skill-catalog.js";
 import { updateScrollControl } from "../conversation/history-state.js";
 import { scheduleHistoryLoad } from "../conversation/history.js";
 import { prefersReducedMotion } from "../conversation/stream-pacer.js";
@@ -349,12 +350,144 @@ function reconcileMediaPreserving(target, source, mediaVersion) {
   reconcileChildren(target, children);
 }
 
-function bindMarkdownSubtree(container, mediaVersion, options = null) {
-  const fileActions = typeof options?.fileActions === "function"
+function resolveFileActions(options = null) {
+  return typeof options?.fileActions === "function"
     ? options.fileActions()
     : options?.fileActions || localFileReferenceActions({
       openFile: (path, line) => sessionTools?.openFile(path, line)
     });
+}
+
+function buildMarkdownRenderOptions(options = {}, fileActions = null) {
+  if (options?.inline || options?.fileDocument) return options;
+  if (typeof fileActions?.canVerifyPaths !== "function" || !fileActions.canVerifyPaths()) return options;
+  return {
+    ...options,
+    verifyImplicitFileRefs: true,
+    resolveImplicitFileRef: path => fileActions.peekPathExists?.(path) ?? null
+  };
+}
+
+const scheduledPendingSettles = new Map();
+
+function flushScheduledPendingSettles(scrollKey) {
+  const bucket = scheduledPendingSettles.get(scrollKey);
+  if (!bucket) return;
+  scheduledPendingSettles.delete(scrollKey);
+  const { scrollRoot, pane, items } = bucket;
+  const work = [];
+  for (const entry of items) {
+    if (!entry.el?.isConnected || !entry.el.hasAttribute?.("data-pending-file-path")) continue;
+    if (entry.el.closest?.("[data-streaming-active-block='true']")) continue;
+    if (entry.ownerKey && typeof entry.fileActions?.ownsKey === "function" && !entry.fileActions.ownsKey(entry.ownerKey)) {
+      continue;
+    }
+    work.push(entry);
+  }
+  if (!work.length) return;
+  const apply = () => {
+    for (const entry of work) {
+      settlePendingFileReference(entry.el, entry.exists, entry.fileActions);
+    }
+  };
+  const hasScrollUpgrade = !!(scrollRoot?.isConnected && work.some(entry => entry.exists && scrollRoot.contains(entry.el)));
+  if (hasScrollUpgrade) {
+    withStableMessageLayout(scrollRoot, apply, {
+      follow: pane ? (pane.state.followMessages && !(pane.composerScroll?.collapsed))
+        : readMainSessionState().followMessages && !composerScroll?.collapsed,
+      onScrollChange: (root, beforeTop) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(root, beforeTop)
+    });
+    if (pane) {
+      pane.setHistoryScrollTop?.(scrollRoot.scrollTop);
+      pane.updateScrollControl?.();
+    } else {
+      getMainConversationPane()?.setHistoryScrollTop?.(scrollRoot.scrollTop);
+      updateScrollControl();
+    }
+  } else {
+    apply();
+  }
+}
+
+function enqueueSettledPendingNodes(nodes, verdictOf, fileActions, { ownerKey = null, immediate = false } = {}) {
+  const work = [];
+  for (const el of nodes) {
+    const attached = el?.isConnected || (immediate && !!el?.parentNode);
+    if (!attached || !el.hasAttribute?.("data-pending-file-path")) continue;
+    if (el.closest?.("[data-streaming-active-block='true']")) continue;
+    const verdict = verdictOf(el.dataset?.pendingFilePath || "");
+    if (typeof verdict !== "boolean") continue;
+    work.push({ el, exists: verdict, fileActions, ownerKey });
+  }
+  if (!work.length) return;
+  if (immediate) {
+    // 同步命中缓存分支（含尚未挂载进 document 的新块/气泡）：直接就地定态，避免先落 pending 再异步闪烁。
+    for (const entry of work) {
+      settlePendingFileReference(entry.el, entry.exists, { ...entry.fileActions, allowDetached: true });
+    }
+    return;
+  }
+  for (const entry of work) {
+    const pane = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(entry.el) : null;
+    const candidateScrollRoot = pane ? pane.refs?.messages : $("#messages");
+    // 仅当节点确实位于消息滚动容器内时才归入滚动稳定桶；审批卡片等非 .messages 区域独立成桶，避免与消息区混桶干扰滚动锚定。
+    const scrollRoot = candidateScrollRoot?.contains?.(entry.el) ? candidateScrollRoot : null;
+    const scrollKey = scrollRoot || "__non_scroll__";
+    let bucket = scheduledPendingSettles.get(scrollKey);
+    if (!bucket) {
+      bucket = { scrollRoot, pane: scrollRoot ? pane : null, items: [] };
+      scheduledPendingSettles.set(scrollKey, bucket);
+      Promise.resolve().then(() => flushScheduledPendingSettles(scrollKey));
+    }
+    bucket.items.push(entry);
+  }
+}
+
+function resolvePendingFileReferences(container, fileActions) {
+  if (!container?.querySelectorAll || typeof fileActions?.probePaths !== "function"
+      || !fileActions.canVerifyPaths?.() || !fileActions.isOwnerReady?.()) return;
+  const pendingNodes = [...container.querySelectorAll("[data-pending-file-path]")]
+    .filter(el => !el.closest?.("[data-streaming-active-block='true']"));
+  if (!pendingNodes.length) return;
+  const capturedOwnerKey = fileActions.getOwnerKey?.() || null;
+  const unresolvedNodes = [];
+  const missingPaths = new Set();
+  const cachedVerdicts = new Map();
+  for (const el of pendingNodes) {
+    const path = el.dataset?.pendingFilePath || "";
+    if (!path) continue;
+    const cached = fileActions.peekPathExists?.(path);
+    if (typeof cached === "boolean") cachedVerdicts.set(path, cached);
+    else {
+      unresolvedNodes.push(el);
+      missingPaths.add(path);
+    }
+  }
+  if (cachedVerdicts.size) {
+    enqueueSettledPendingNodes(pendingNodes, path => cachedVerdicts.get(path), fileActions, {
+      ownerKey: capturedOwnerKey,
+      immediate: true
+    });
+  }
+  if (!missingPaths.size) return;
+  void fileActions.probePaths([...missingPaths]).then(results => {
+    if (!results || !(results instanceof Map) || !results.size) return;
+    if (capturedOwnerKey && typeof fileActions.ownsKey === "function" && !fileActions.ownsKey(capturedOwnerKey)) return;
+    enqueueSettledPendingNodes(unresolvedNodes, path => results.get(path), fileActions, {
+      ownerKey: capturedOwnerKey,
+      immediate: false
+    });
+  });
+}
+
+export function resolvePendingFileReferencesInRoot(root, options = null) {
+  if (!root?.querySelector?.("[data-pending-file-path]")) return;
+  const fileActions = resolveFileActions(options);
+  resolvePendingFileReferences(root, fileActions);
+}
+
+function bindMarkdownSubtree(container, mediaVersion, options = null, { fileActions = null, streaming = false } = {}) {
+  const actions = fileActions || resolveFileActions(options);
   for (const reference of container.querySelectorAll(".message-skill-reference")) {
     const rawPath = reference.title || "";
     const displayName = reference.textContent;
@@ -365,9 +498,9 @@ function bindMarkdownSubtree(container, mediaVersion, options = null) {
     skill.removeAttribute("title");
     // 用户要求参考 Codex App：用户气泡中的有效 Codex Skill 标签支持点击打开对应 SKILL.md（PC 打开右侧文件标签，手机打开预览页），
     // 并通过位移与选区折叠守卫避免划词复制气泡文本时误触打开文件；优先走专用 openSkillFile 通道以兼容 UNC/扩展路径与字面 %/#。
-    const skillOpener = typeof fileActions?.openSkillFile === "function"
-      ? fileActions.openSkillFile
-      : (typeof fileActions?.openFile === "function" ? fileActions.openFile : null);
+    const skillOpener = typeof actions?.openSkillFile === "function"
+      ? actions.openSkillFile
+      : (typeof actions?.openFile === "function" ? actions.openFile : null);
     if (skill.dataset?.skillOpenable === "true" && skillOpener
         && typeof skill.addEventListener === "function") {
       const targetPath = typeof normalizeSkillFilePath === "function" ? normalizeSkillFilePath(rawPath) : rawPath;
@@ -394,57 +527,71 @@ function bindMarkdownSubtree(container, mediaVersion, options = null) {
   for (const copy of container.querySelectorAll(".copy-code")) {
     copy.onclick = () => copyText(copy.closest(".code-block").querySelector("code").textContent);
   }
-  bindLocalFileReferences(container, fileActions);
+  bindLocalFileReferences(container, actions);
   bindMessageImages(container, mediaVersion);
   bindMessageVideos(container, prepareRemoteTunnelAccess);
+  if (!streaming) resolvePendingFileReferences(container, actions);
 }
 
 function renderMarkdownBlocksIncremental(node, text, remoteImages, options, mediaVersion, streaming) {
   if (typeof markdownBlocks !== "function") return false;
+  const fileActions = resolveFileActions(options);
+  const renderOptions = buildMarkdownRenderOptions(options, fileActions);
   const displaySource = streaming && typeof stabilizeStreamingMarkdown === "function"
     ? stabilizeStreamingMarkdown(text) : String(text ?? "");
-  const plan = markdownBlocks(displaySource, remoteImages, options);
+  const plan = markdownBlocks(displaySource, remoteImages, renderOptions);
   if (!plan) return false;
   const optionsKey = JSON.stringify([
-    !!options?.userMessage, !!options?.fileDocument,
+    !!renderOptions?.userMessage, !!renderOptions?.fileDocument, !!renderOptions?.verifyImplicitFileRefs,
     (remoteImages || []).map(img => [img?.source || "", img?.url || ""]),
-    (options?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""])
+    (renderOptions?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""])
   ]);
   let cache = node._streamBlockCache;
   let linksChanged = false;
   let optionsChanged = false;
+  let verifyModeChanged = false;
+  const verifyImplicit = !!renderOptions?.verifyImplicitFileRefs;
   if (!cache) {
     // 首次进入增量模式时清空旧静态 DOM 并建立块缓存。
     if (node.childNodes.length) node.replaceChildren();
-    cache = { linksKey: plan.linksKey, mediaVersion, optionsKey, entries: [] };
+    cache = { linksKey: plan.linksKey, mediaVersion, optionsKey, verifyImplicit, entries: [] };
     node._streamBlockCache = cache;
   } else {
     // 增量期间引用定义、媒体版本或选项变化时绝不整树 replaceChildren()，将失效范围精准下沉到受影响的块，
     // 从而保全前置已渲染的 Mermaid SVG、图片与划词选区，并让 nodeHasStaleRetryPlaceholder 局部刷新真正生效。
     linksChanged = cache.linksKey !== plan.linksKey;
     optionsChanged = cache.optionsKey !== optionsKey;
+    verifyModeChanged = cache.verifyImplicit !== verifyImplicit;
     cache.linksKey = plan.linksKey;
     cache.mediaVersion = mediaVersion;
     cache.optionsKey = optionsKey;
+    cache.verifyImplicit = verifyImplicit;
   }
   const blocks = plan.blocks;
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
     const isLast = i === blocks.length - 1;
+    const isActiveStreamingBlock = streaming && isLast;
     const prev = cache.entries[i];
     const blockAffectedByLinks = linksChanged && block.raw.includes("[");
-    const blockAffectedByOptions = optionsChanged
+    const blockAffectedByOptions = verifyModeChanged || (optionsChanged
       && (block.raw.includes("![") || block.raw.includes("](")
         || !!prev?.el?.matches?.(BLOCK_MEDIA_PRESERVE_SELECTOR)
-        || !!prev?.el?.querySelector?.(BLOCK_MEDIA_PRESERVE_SELECTOR));
+        || !!prev?.el?.querySelector?.(BLOCK_MEDIA_PRESERVE_SELECTOR)));
     if (prev && prev.raw === block.raw && prev.el?.parentNode === node
         && !blockAffectedByLinks && !blockAffectedByOptions
         && !nodeHasStaleRetryPlaceholder(prev.el, mediaVersion)) {
       // 稳定前缀块 DOM 冻结零重建：保护划词选区、代码横向滚动与 Mermaid 图表；
-      // 当块从尾部滑入稳定前缀或流式结束时，原位剥离临时渐显 span 保持干净文本节点。
-      if ((!isLast || !streaming) && prev.hasFade) {
-        unwrapStreamFadeSpans(prev.el);
-        prev.hasFade = false;
+      // 当块从尾部滑入稳定前缀或流式结束时，原位剥离临时渐显 span 并补触发待校验路径探测。
+      if (!isActiveStreamingBlock) {
+        if (prev.hasFade) {
+          unwrapStreamFadeSpans(prev.el);
+          prev.hasFade = false;
+        }
+        if (prev.el.dataset?.streamingActiveBlock === "true") {
+          delete prev.el.dataset.streamingActiveBlock;
+          resolvePendingFileReferences(prev.el, fileActions);
+        }
       }
       continue;
     }
@@ -469,6 +616,9 @@ function renderMarkdownBlocksIncremental(node, text, remoteImages, options, medi
       const prevCode = prev.el.querySelector?.("pre code")?.textContent;
       const freshCode = fresh.querySelector?.("pre code")?.textContent;
       if (prevCode != null && prevCode === freshCode) {
+        if (!isActiveStreamingBlock && prev.el.dataset?.streamingActiveBlock === "true") {
+          delete prev.el.dataset.streamingActiveBlock;
+        }
         cache.entries[i] = { raw: block.raw, el: prev.el, plainLen: prev.plainLen, hasFade: false };
         continue;
       }
@@ -478,22 +628,26 @@ function renderMarkdownBlocksIncremental(node, text, remoteImages, options, medi
       && prev.el.querySelector?.(BLOCK_MEDIA_PRESERVE_SELECTOR);
     if (canPreserveMediaInPlace) {
       reconcileMediaPreserving(prev.el, fresh, mediaVersion);
-      bindMarkdownSubtree(prev.el, mediaVersion, options);
+      if (isActiveStreamingBlock) prev.el.dataset.streamingActiveBlock = "true";
+      else delete prev.el.dataset.streamingActiveBlock;
+      bindMarkdownSubtree(prev.el, mediaVersion, options, { fileActions, streaming: isActiveStreamingBlock });
       cache.entries[i] = {
         raw: block.raw, el: prev.el, plainLen: (prev.el.textContent || "").length, hasFade: false
       };
       continue;
     }
-    bindMarkdownSubtree(fresh, mediaVersion, options);
-    const nextPlainLen = (fresh.textContent || "").length;
-    const hasFade = streaming && isLast && nextPlainLen > prevPlainLen
-      ? applyStreamWordFadeIn(fresh, prevPlainLen) : false;
+    if (isActiveStreamingBlock) fresh.dataset.streamingActiveBlock = "true";
+    else delete fresh.dataset.streamingActiveBlock;
     if (prev?.el?.parentNode === node) {
       prev.el.replaceWith(fresh);
     } else {
       const anchor = cache.entries.slice(i + 1).find(entry => entry?.el?.parentNode === node)?.el || null;
       node.insertBefore(fresh, anchor);
     }
+    bindMarkdownSubtree(fresh, mediaVersion, options, { fileActions, streaming: isActiveStreamingBlock });
+    const nextPlainLen = (fresh.textContent || "").length;
+    const hasFade = isActiveStreamingBlock && nextPlainLen > prevPlainLen
+      ? applyStreamWordFadeIn(fresh, prevPlainLen) : false;
     cache.entries[i] = { raw: block.raw, el: fresh, plainLen: nextPlainLen, hasFade };
   }
   while (cache.entries.length > blocks.length) {
@@ -501,13 +655,19 @@ function renderMarkdownBlocksIncremental(node, text, remoteImages, options, medi
     if (removed?.el?.parentNode === node) removed.el.remove();
   }
   if (!streaming) {
-    // 流式收尾：前缀块原位保留无闪烁，同时清理缓存标记与记录稳定签名供静态短路。
+    for (const active of node.querySelectorAll?.("[data-streaming-active-block='true']") || []) {
+      delete active.dataset.streamingActiveBlock;
+    }
+    // 流式收尾：前缀块原位保留无闪烁，同时清理缓存标记与记录稳定签名供静态短路，并补触发尾部待校验路径探测。
     node._streamBlockCache = null;
     node.markdownHtml = null;
-    node._finalizedStreamKey = JSON.stringify([displaySource, mediaVersion, optionsKey]);
+    node._finalizedStreamKey = JSON.stringify([displaySource, mediaVersion, markdownRenderVersion, optionsKey]);
+    node._renderedSourceKey = node._finalizedStreamKey;
+    resolvePendingFileReferences(node, fileActions);
   } else {
     node.markdownHtml = null;
     node._finalizedStreamKey = null;
+    node._renderedSourceKey = null;
   }
   return true;
 }
@@ -522,28 +682,49 @@ export function setMarkdown(node, text, remoteImages = [], options = {}) {
       return;
     }
   }
+  const fileActions = !options?.inline && !options?.fileDocument ? resolveFileActions(options) : null;
+  const renderOptions = fileActions ? buildMarkdownRenderOptions(options, fileActions) : options;
   const finalizedOptionsKey = JSON.stringify([
-    !!options?.userMessage, !!options?.fileDocument,
+    !!renderOptions?.userMessage, !!renderOptions?.fileDocument, !!renderOptions?.verifyImplicitFileRefs,
     (remoteImages || []).map(img => [img?.source || "", img?.url || ""]),
-    (options?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""])
+    (renderOptions?.remoteVideos || []).map(video => [video?.source || "", video?.url || ""])
   ]);
-  const finalizedKey = !options?.inline && !options?.userMessage
-    ? JSON.stringify([String(text ?? ""), mediaVersion, finalizedOptionsKey]) : null;
+  const rendererReady = typeof isMarkdownRendererReady !== "function" || isMarkdownRendererReady();
+  const finalizedKey = rendererReady && !options?.inline && !options?.userMessage
+    ? JSON.stringify([String(text ?? ""), mediaVersion, markdownRenderVersion, finalizedOptionsKey]) : null;
+  const staticSourceKey = rendererReady && !options?.inline && !streaming
+    ? JSON.stringify([
+      String(text ?? ""), mediaVersion, markdownRenderVersion, finalizedOptionsKey,
+      options?.userMessage ? [skillRenderVersion, Boolean(options?.skillLink)] : null,
+      Array.isArray(options?.skills) ? options.skills.map(skill => [skill?.name || "", skill?.path || "", skill?.displayName || ""]) : null
+    ])
+    : null;
   const hasStaleRetryPlaceholder = nodeHasStaleRetryPlaceholder(node, mediaVersion);
-  if (finalizedKey && node._finalizedStreamKey === finalizedKey && !hasStaleRetryPlaceholder) return;
+  if (((finalizedKey && node._finalizedStreamKey === finalizedKey)
+      || (staticSourceKey && node._renderedSourceKey === staticSourceKey))
+      && !hasStaleRetryPlaceholder) {
+    if (!streaming && fileActions) resolvePendingFileReferences(node, fileActions);
+    return;
+  }
   node._streamBlockCache = null;
   node._finalizedStreamKey = null;
+  node._renderedSourceKey = null;
   const fallbackSource = streaming && typeof stabilizeStreamingMarkdown === "function"
     ? stabilizeStreamingMarkdown(text) : text;
-  const html = markdown(fallbackSource, remoteImages, options).trim();
-  if (node.markdownHtml === html && !hasStaleRetryPlaceholder) return;
+  const html = markdown(fallbackSource, remoteImages, renderOptions).trim();
+  if (node.markdownHtml === html && !hasStaleRetryPlaceholder) {
+    if (staticSourceKey) node._renderedSourceKey = staticSourceKey;
+    if (!streaming && fileActions) resolvePendingFileReferences(node, fileActions);
+    return;
+  }
   if (node.querySelector(MEDIA_PRESERVE_SELECTOR)) {
     const template = document.createElement("template");
     template.innerHTML = html;
     reconcileMediaPreserving(node, template.content, mediaVersion);
   } else node.innerHTML = html;
   node.markdownHtml = html;
-  bindMarkdownSubtree(node, mediaVersion, options);
+  node._renderedSourceKey = staticSourceKey;
+  bindMarkdownSubtree(node, mediaVersion, options, { fileActions, streaming });
 }
 function refreshMarkdown() {
   setMarkdownRenderVersion(markdownRenderVersion + 1);
@@ -556,6 +737,8 @@ function refreshMarkdown() {
       if (source) {
         node._streamBlockCache = null;
         node._finalizedStreamKey = null;
+        node._renderedSourceKey = null;
+        node.markdownHtml = null;
         setMarkdown(node, source.text, source.remoteImages, source.options);
       }
     }

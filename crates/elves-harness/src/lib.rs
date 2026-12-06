@@ -555,6 +555,7 @@ pub struct HarnessController {
     workspace_previews: workspace::preview::media::Registry,
     workspace_changes: workspace::live::Registry,
     workspace_preview_slots: Arc<tokio::sync::Semaphore>,
+    workspace_paths_exist_slots: Arc<tokio::sync::Semaphore>,
     image_previews: std::sync::Mutex<image_preview::PreviewCache>,
     image_preview_slots: Arc<tokio::sync::Semaphore>,
     browser_tunnels: browser::Registry,
@@ -707,6 +708,7 @@ impl HarnessController {
             workspace_previews: Default::default(),
             workspace_changes: Default::default(),
             workspace_preview_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            workspace_paths_exist_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             image_previews: std::sync::Mutex::new(image_preview::PreviewCache::default()),
             image_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             browser_tunnels: browser::Registry::new(),
@@ -4311,6 +4313,10 @@ fn scoped_router(
             "/api/workspace/file-capabilities",
             post(workspace::file_capabilities),
         )
+        .route(
+            "/api/workspace/paths-exist",
+            post(workspace::paths_exist),
+        )
         .route("/api/workspace/media/{id}", get(workspace::preview::media::content))
         .route(
             "/api/workspace/media/{id}/poster",
@@ -5248,6 +5254,8 @@ async fn session(
     response["capabilities"]["workspaceFilePreview"] = json!(true);
     // 用户要求（UI-005）：显式声明文件右键菜单真实能力探测接口，兼容连接旧后端时前端回退本地静态规则。
     response["capabilities"]["workspaceFileCapabilities"] = json!(true);
+    // 用户选择方案 2：显式声明正文隐式文件引用批量存在性校验接口，兼容连接旧后端时前端回退静态规则。
+    response["capabilities"]["workspacePathsExist"] = json!(true);
     response["capabilities"]["workspaceChangesLive"] = json!(true);
     // 用户要求 Antigravity 右下角 5h/7d 自动监控，数据经所属实例后台官方 TUI 的 /usage 与 statusLine 获取。
     response["capabilities"]["antigravityUsage"] = json!(true);
@@ -5564,6 +5572,7 @@ fn ws_rpc_http_mapping(action: &str) -> Option<(axum::http::Method, &'static str
         "workspace/file" => Some((Method::POST, "/api/workspace/file")),
         "workspace/preview" => Some((Method::POST, "/api/workspace/preview")),
         "workspace/file-capabilities" => Some((Method::POST, "/api/workspace/file-capabilities")),
+        "workspace/paths-exist" => Some((Method::POST, "/api/workspace/paths-exist")),
         "workspace/open-in-targets" => Some((Method::POST, "/api/workspace/open-in-targets")),
         "settings/shared" => Some((Method::GET, "/api/settings/shared")),
         "settings/conversation-naming" => Some((Method::GET, "/api/settings/conversation-naming")),
@@ -5601,6 +5610,9 @@ async fn execute_ws_rpc_value(
             "workspace/preview" => workspace::preview::read_value(&state, device, payload).await?,
             "workspace/file-capabilities" => {
                 Box::pin(workspace::file_capabilities_value(&state, device, payload)).await?
+            }
+            "workspace/paths-exist" => {
+                Box::pin(workspace::paths_exist_value(&state, device, payload)).await?
             }
             "workspace/open-in-targets" => open_in::targets_value(&state, device, payload).await?,
             "settings/shared" => shared_settings::read_value(&state, device).await?,

@@ -274,6 +274,7 @@ Android 的首次读取、工具栏刷新和页面自身刷新，以及网络诊
 | `POST /api/workspace/files` | `threadId` 或 `projectId`、`path`，可选 `query/ifRevision` | 当前目录或项目搜索的 `root/path/files/truncated/revision` |
 | `POST /api/workspace/file` | `threadId` 或 `projectId`、`path`，可选 `ifRevision` | 文件 `kind/size/text` 或 `mime/dataUrl`，及 `truncated/revision` |
 | `POST /api/workspace/file-capabilities` | `threadId` 或 `projectId`、`path`、`kind`（`file`/`change`），`file` 可选 `pathBase`（`workspace`/`cwd`），变更另加 `section`、可选 `repository` | 只读文件右键能力布尔值：`exists/canPreview/canOpenBrowserDesktop/canOpenBrowserAndroid/canReveal/canOpenIn/openInCategory/size`（不返回正文或本机路径） |
+| `POST /api/workspace/paths-exist` | `threadId` 或 `projectId`、`paths`（最多 64 项待校验路径数组），可选 `pathBase`（`workspace`/`cwd`） | 正文隐式文件引用批量存在性布尔映射：`results[path] = true/false`（仅核验真实可读文件且不越出工作区/所属引擎目录，不返回正文或本机路径） |
 | `GET /api/workspace/view/<threadId>/<path>` | 已有会话和项目内路径 | 经授权的原始文件响应；HTML 使用隔离策略，响应不缓存 |
 | `POST /api/workspace/open-browser` | 已有会话 `threadId` 或新建页 `projectId`，加文件 `path` | 按授权检查后，请求宿主机用系统默认浏览器打开原文件（仅可写端可用） |
 | `POST /api/read/relatedThreads` | 主会话 `threadId` | 子智能体、侧边列表及各自完整性状态；`sideThreadsComplete:false` 不能视为已知持久侧边被删除 |
@@ -282,11 +283,11 @@ Android 的首次读取、工具栏刷新和页面自身刷新，以及网络诊
 | `GET /api/receipts/<id>` | 原操作 ID | 查询 `pending/completed/failed/unknown`，不重复执行原操作 |
 | `GET /api/browser/tunnel` | 当前设备授权及合法的浏览器转发协议消息 | WebSocket 转发电脑网络，不是任意会话操作或磁盘路径读取接口 |
 
-五个工作区只读 POST 接口（`changes/change/files/file/file-capabilities`）属于安全读取。当前传输会按可用线路排序，失败或慢请求在符合条件时顺序尝试另一条授权线路，最多两路；不会把动作写入发到两路竞速。侧边创建、关闭等动作只派发一次，结果不确定后查询原回执。
+全部工作区只读 POST 接口（`context/changes/change/files/file/preview/file-capabilities/paths-exist/open-in-targets`，由前后端单一真源表 1:1 同步）均属于安全读取。当前传输会按可用线路排序，失败或慢请求在符合条件时顺序尝试另一条授权线路，最多两路；不会把动作写入发到两路竞速。侧边创建、关闭等动作只派发一次，结果不确定后查询原回执。
 
 `revision` 是完整可见响应的 SHA-256，包含目录及内容；`ifRevision` 必须为 64 位小写十六进制。相同时返回 HTTP 200 的 `{ok:true,notModified:true,revision,root}`，不附带完整数据。私有响应使用 `Cache-Control: no-store`，展示缓存由客户端显式管理；服务器仍实时读取并检查当前状态。
 
-工作区确定目录后的服务端读取处理上限为 40 秒，单次 Git 命令上限为 10 秒；对应网页读取上限为 45 秒。超时表示本次读取未完成，不证明会话已删除或侧边已过期。
+工作区确定目录后的服务端常规读取处理上限为 40 秒，单次 Git 命令上限为 10 秒；对应网页常规读取上限为 45 秒（其中批量路径存在性接口 `POST /api/workspace/paths-exist` 服务端处理上限为 15 秒、网页超时为 20 秒，保留 5 秒余量避免抢先触发传输层超时熔断）。超时表示本次读取未完成，不证明会话已删除或侧边已过期。
 
 ## 实现定位
 

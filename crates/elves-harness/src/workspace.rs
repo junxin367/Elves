@@ -5,7 +5,8 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::Json;
@@ -28,6 +29,8 @@ pub(super) mod preview;
 
 const MAX_STATUS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILES: usize = 2_000;
+const MAX_PATHS_EXIST_BATCH: usize = 64;
+const PATHS_EXIST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
@@ -806,6 +809,234 @@ pub(super) async fn file_capabilities(
     let device = super::authorized(&state, &headers).await?;
     Ok(no_store(
         file_capabilities_value(&state, device, payload).await?,
+    ))
+}
+
+fn is_absolute_workspace_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    normalized.starts_with('/')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/')
+}
+
+struct CancelGuard(Arc<AtomicBool>);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+enum ClassifiedPathExistTarget {
+    Workspace(String),
+    ExternalAbsolute(String),
+    Invalid,
+}
+
+fn classify_paths_exist_targets(
+    cwd: &Path,
+    workspace_root: &Path,
+    unique_paths: Vec<String>,
+    path_base: PathBase,
+) -> (Vec<(String, ClassifiedPathExistTarget)>, bool) {
+    let mut classified = Vec::with_capacity(unique_paths.len());
+    let mut needs_harness_roots = false;
+    for requested in unique_paths {
+        let effective = match path_base {
+            PathBase::WorkspaceRoot => requested.clone(),
+            PathBase::SessionCwd => resolve_relative_against_cwd(cwd, &requested),
+        };
+        let target = match project_relative_path(workspace_root, &effective, false) {
+            Ok(relative) => ClassifiedPathExistTarget::Workspace(relative),
+            Err(error) if error.code == 403 && is_absolute_workspace_path(&effective) => {
+                needs_harness_roots = true;
+                ClassifiedPathExistTarget::ExternalAbsolute(effective)
+            }
+            Err(_) => ClassifiedPathExistTarget::Invalid,
+        };
+        classified.push((requested, target));
+    }
+    (classified, needs_harness_roots)
+}
+
+fn evaluate_paths_exist_batch(
+    workspace_root: &Path,
+    harness_roots: Vec<PathBuf>,
+    classified: Vec<(String, ClassifiedPathExistTarget)>,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> Result<serde_json::Map<String, Value>, ApiError> {
+    // 对齐 harness_file_target 语义：先保留逻辑 raw_root 用于前缀匹配，再一次性预规范化 canonical_root，
+    // 既避免 64 条循环中重复 canonicalize，又杜绝引擎目录含软链/Junction 时正反双向漂移。
+    let prepared_harness_roots: Vec<(PathBuf, Option<PathBuf>)> = harness_roots
+        .into_iter()
+        .map(|raw_root| {
+            let canonical = std::fs::canonicalize(&raw_root)
+                .ok()
+                .filter(|canon| canon.is_dir() && is_allowed_local_or_same_wsl(&raw_root, canon));
+            (raw_root, canonical)
+        })
+        .collect();
+    let mut map = serde_json::Map::with_capacity(classified.len());
+    for (requested, target) in classified {
+        if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err(ApiError::new(503, "路径存在性校验超时，请稍后重试"));
+        }
+        let exists = match target {
+            ClassifiedPathExistTarget::Workspace(relative) => {
+                open_local(workspace_root, &relative).is_ok_and(|file| file.is_some())
+            }
+            ClassifiedPathExistTarget::ExternalAbsolute(effective) => {
+                let mut matched = false;
+                for (raw_root, canonical_root) in &prepared_harness_roots {
+                    match project_relative_path(raw_root, &effective, false) {
+                        Ok(relative) => {
+                            if let Some(canonical) = canonical_root {
+                                matched = open_local(canonical, &relative)
+                                    .is_ok_and(|file| file.is_some());
+                            }
+                            break;
+                        }
+                        Err(error) if error.code == 403 => continue,
+                        Err(_) => break,
+                    }
+                }
+                matched
+            }
+            ClassifiedPathExistTarget::Invalid => false,
+        };
+        map.insert(requested, Value::Bool(exists));
+    }
+    Ok(map)
+}
+
+// 用户选择方案 2：正文隐式文件引用批量存在性校验接口（只读），避免把无协议网址、示例路径或不存在的外部路径误标为本地文件链接。
+// 严格复用工作区根与所属引擎目录边界及 open_local 重解析点/常规文件校验，仅返回 path -> bool 布尔映射，不返回正文或本机路径；
+// 并通过有界排队信号量（将工作区根、引擎目录探测与阻塞磁盘检查一并限流，避免 429 触发前端 3 倍重试与全站线路熔断）、
+// Drop 取消守卫及 15s deadline 防止大批量或并发取消造成阻塞池放大。
+pub(super) async fn paths_exist_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    let authorization = state.controller.authorization(device, None);
+    authorization
+        .check()
+        .await
+        .map_err(super::authorization_error)?;
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| ApiError::new(400, "路径存在性查询参数无效"))?;
+    if obj
+        .keys()
+        .any(|key| !matches!(key.as_str(), "threadId" | "projectId" | "paths" | "pathBase"))
+    {
+        return Err(ApiError::new(400, "路径存在性查询包含不支持的参数"));
+    }
+    let path_base = parse_path_base(&payload)?;
+    let raw_paths = obj
+        .get("paths")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty() && items.len() <= MAX_PATHS_EXIST_BATCH)
+        .ok_or_else(|| ApiError::new(400, "待校验路径列表无效或超过单次上限"))?;
+    let mut unique_paths = Vec::with_capacity(raw_paths.len());
+    let mut seen = HashSet::with_capacity(raw_paths.len());
+    for item in raw_paths {
+        let path = item
+            .as_str()
+            .filter(|value| {
+                !value.trim().is_empty() && value.len() <= 16 * 1024 && !value.contains('\0')
+            })
+            .ok_or_else(|| ApiError::new(400, "待校验路径包含无效项"))?;
+        if seen.insert(path.to_owned()) {
+            unique_paths.push(path.to_owned());
+        }
+    }
+    let mut identity = serde_json::Map::new();
+    if let Some(value) = obj.get("threadId") {
+        identity.insert("threadId".into(), value.clone());
+    }
+    if let Some(value) = obj.get("projectId") {
+        identity.insert("projectId".into(), value.clone());
+    }
+    let identity = Value::Object(identity);
+    super::workspace_identity(&identity)?;
+
+    let deadline = Instant::now() + PATHS_EXIST_TIMEOUT;
+    let results = tokio::time::timeout(PATHS_EXIST_TIMEOUT, async {
+        // 先获取有界排队许可再执行 git/WSL/磁盘探测；排队超时或通道关闭时返回应用层 503，
+        // 避免返回 429 触发前端 WS->HTTP->次通道 3 倍重试及全站线路 15-60s 熔断。
+        let permit = state
+            .controller
+            .workspace_paths_exist_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ApiError::new(503, "路径存在性校验繁忙，请稍后重试"))?;
+        let (cwd, context) = super::workspace_file_context(state, &identity, &authorization).await?;
+        let workspace_root = match resolve_workspace_root(cwd.clone(), &authorization).await {
+            Ok(root) => root,
+            // 对齐 resolve_file_target_with_base / file_capabilities_value：工作区根不可解析时直接返回全 false，绝不落入引擎目录。
+            Err(error) if matches!(error.code, 403 | 404 | 422) => {
+                let mut map = serde_json::Map::with_capacity(unique_paths.len());
+                for requested in unique_paths {
+                    map.insert(requested, Value::Bool(false));
+                }
+                return Ok::<_, ApiError>(map);
+            }
+            // Git 10s 超时归口为应用层 503，在 HTTP 路径命中 featureReadFailure，避免慢仓库触发次通道重试与全站线路熔断。
+            Err(error) if error.code == 504 => return Err(ApiError::new(503, error.message)),
+            Err(error) => return Err(error),
+        };
+        let (classified, needs_harness_roots) =
+            classify_paths_exist_targets(&cwd, &workspace_root, unique_paths, path_base);
+        // 工作区已解析成功时，引擎目录查询（含 WSL 子进程探测）任意失败均降级为空列表，避免单条外部示例路径毒死整批工作区文件。
+        let harness_roots = if needs_harness_roots {
+            super::preferences::harness_file_roots(&context)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelGuard(cancelled.clone());
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            evaluate_paths_exist_batch(
+                &workspace_root,
+                harness_roots,
+                classified,
+                &cancelled,
+                deadline,
+            )
+        })
+        .await
+        .map_err(|_| ApiError::new(503, "无法确认路径存在性"))?
+    })
+    .await
+    .map_err(|_| ApiError::new(503, "路径存在性校验超时，请稍后重试"))??;
+
+    authorization
+        .check()
+        .await
+        .map_err(super::authorization_error)?;
+    Ok(json!({
+        "ok": true,
+        "results": results,
+    }))
+}
+
+pub(super) async fn paths_exist(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    Ok(no_store(
+        paths_exist_value(&state, device, payload).await?,
     ))
 }
 
@@ -8686,6 +8917,183 @@ mod tests {
             let unix_root = Path::new("/");
             let eff = resolve_relative_against_cwd(unix_root, "src/app.ts");
             assert_eq!(project_relative_path(unix_root, &eff, false).unwrap(), "src/app.ts");
+        }
+    }
+
+    #[tokio::test]
+    async fn paths_exist_batch_checks_regular_files_and_rejects_escape_and_invalid_inputs() {
+        let (_fixture, _state, repo) = fixture_repo().await;
+        let root = &repo.root;
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("packages").join("app")).unwrap();
+        std::fs::write(root.join("src").join("app.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(root.join("README.md"), "# readme\n").unwrap();
+        std::fs::write(root.join("packages").join("app").join("page.md"), "# page\n").unwrap();
+
+        let web_state = WebState {
+            desktop: false,
+            controller: repo.authorization.controller.clone(),
+            settings: super::super::RemoteAccessSettings::default(),
+        };
+        let device = repo.authorization.device.clone();
+
+        // 真实创建工作区外文件与引擎目录文件，验证不泄露工作区外存在性且相对路径绝不落入引擎目录
+        let outside_file = root.parent().unwrap().join("outside-secret-check.md");
+        std::fs::write(&outside_file, "secret\n").unwrap();
+        let outside_abs = display_project_path(&outside_file);
+        let harness_dir = root.parent().unwrap().join("fake-harness-root");
+        std::fs::create_dir_all(&harness_dir).unwrap();
+        std::fs::write(harness_dir.join("config.toml"), "ok = true\n").unwrap();
+        let harness_abs = display_project_path(&harness_dir.join("config.toml"));
+
+        let abs_existing = display_project_path(&root.join("src").join("app.ts"));
+        let res = paths_exist_value(
+            &web_state,
+            device.clone(),
+            json!({
+                "threadId": "thread-1",
+                "pathBase": "cwd",
+                "paths": [
+                    "src/app.ts",
+                    "src/app.ts",
+                    "./README.md",
+                    abs_existing,
+                    outside_abs,
+                    "../outside-secret-check.md",
+                    "antigravity.google/docs/changelog.md",
+                    "path/to/missing.md",
+                    "src",
+                    ".git/config",
+                    "../outside.md"
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        let results = res["results"].as_object().unwrap();
+        assert_eq!(results["src/app.ts"], json!(true));
+        assert_eq!(results["./README.md"], json!(true));
+        assert_eq!(results[&abs_existing], json!(true));
+        assert_eq!(results[&outside_abs], json!(false), "工作区外真实存在的文件必须返回 false 不泄露存在性");
+        assert_eq!(results["../outside-secret-check.md"], json!(false), ".. 穿越到工作区外真实文件必须返回 false");
+        assert_eq!(results["antigravity.google/docs/changelog.md"], json!(false));
+        assert_eq!(results["path/to/missing.md"], json!(false));
+        assert_eq!(results["src"], json!(false), "目录不应被当作可读文件");
+        assert_eq!(results[".git/config"], json!(false), ".git 内部路径必须返回 false");
+        assert_eq!(results["../outside.md"], json!(false), "越界路径在批量探测中返回 false 且不中断其他项");
+
+        // projectId 身份与默认 pathBase="workspace" 查询
+        let project_res = paths_exist_value(
+            &web_state,
+            device.clone(),
+            json!({
+                "projectId": "project-1",
+                "paths": ["src/app.ts", "packages/app/page.md", "does/not/exist.md"]
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(project_res["ok"], true);
+        assert_eq!(project_res["results"]["src/app.ts"], json!(true));
+        assert_eq!(project_res["results"]["packages/app/page.md"], json!(true));
+        assert_eq!(project_res["results"]["does/not/exist.md"], json!(false));
+
+        // 子目录会话与引擎目录测试：直接调用生产核心 classify_paths_exist_targets + evaluate_paths_exist_batch，确保与线上零分叉
+        let sub_cwd = root.join("packages").join("app");
+        let eval_batch = |cwd: &Path, paths: Vec<String>, base: PathBase, roots: Vec<PathBuf>| {
+            let (classified, needs) = classify_paths_exist_targets(cwd, root, paths, base);
+            let cancelled = AtomicBool::new(false);
+            let map = evaluate_paths_exist_batch(
+                root,
+                roots,
+                classified,
+                &cancelled,
+                Instant::now() + PATHS_EXIST_TIMEOUT,
+            )
+            .unwrap();
+            (map, needs)
+        };
+        let (cwd_map, cwd_needs) = eval_batch(
+            &sub_cwd,
+            vec![
+                "./page.md".into(),
+                "./README.md".into(),
+                harness_abs.clone(),
+                "1:foo/bar.md".into(),
+                "a:b/c.md".into(),
+                "C:config.toml".into(),
+            ],
+            PathBase::SessionCwd,
+            vec![harness_dir.clone()],
+        );
+        assert!(cwd_needs, "含引擎绝对路径时须按需加载 harness_roots");
+        assert_eq!(cwd_map["./page.md"], json!(true));
+        assert_eq!(cwd_map["./README.md"], json!(false));
+        assert_eq!(cwd_map[&harness_abs], json!(true), "所属引擎目录内的绝对路径在工作区有效时应正常识别");
+        assert_eq!(cwd_map["1:foo/bar.md"], json!(false));
+        assert_eq!(cwd_map["a:b/c.md"], json!(false));
+        assert_eq!(cwd_map["C:config.toml"], json!(false));
+
+        // 仅含非盘符冒号路径时，不得误判为外部绝对路径去触发 harness_file_roots / wsl.exe
+        assert!(!is_absolute_workspace_path("1:foo/bar.md"));
+        assert!(!is_absolute_workspace_path("a:b/c.md"));
+        assert!(!is_absolute_workspace_path("C:config.toml"));
+        assert!(is_absolute_workspace_path("C:/repo/a.md"));
+        assert!(is_absolute_workspace_path(r"\\?\C:\repo\a.md"));
+        assert!(is_absolute_workspace_path("/home/u/a.md"));
+        let (_, colon_only_needs) = eval_batch(
+            &sub_cwd,
+            vec!["1:foo/bar.md".into(), "a:b/c.md".into(), "C:config.toml".into()],
+            PathBase::WorkspaceRoot,
+            vec![harness_dir.clone()],
+        );
+        assert!(!colon_only_needs, "非盘符冒号路径绝不得触发引擎目录探测");
+
+        let (ws_map, ws_needs) = eval_batch(
+            &sub_cwd,
+            vec!["README.md".into(), "config.toml".into()],
+            PathBase::WorkspaceRoot,
+            vec![harness_dir.clone()],
+        );
+        assert!(!ws_needs);
+        assert_eq!(ws_map["README.md"], json!(true));
+        assert_eq!(ws_map["config.toml"], json!(false), "相对路径绝不能越过工作区落入引擎目录");
+
+        // 引擎目录为符号链接/目录联接时，验证逻辑 raw_root 与 canonical_root 双向对齐 harness_file_target（不反向泄露 canonical 路径）
+        #[cfg(unix)]
+        {
+            let link_root = root.parent().unwrap().join("fake-harness-symlink");
+            if std::os::unix::fs::symlink(&harness_dir, &link_root).is_ok() {
+                let logical_file = display_project_path(&link_root.join("config.toml"));
+                let (sym_map, _) = eval_batch(
+                    &sub_cwd,
+                    vec![logical_file.clone(), harness_abs.clone()],
+                    PathBase::SessionCwd,
+                    vec![link_root.clone()],
+                );
+                assert_eq!(sym_map[&logical_file], json!(true), "逻辑引擎根路径须命中");
+                assert_eq!(sym_map[&harness_abs], json!(false), "绕过逻辑根的 canonical 目标路径须拒绝，与 harness_file_target 一致");
+                let _ = std::fs::remove_file(&link_root);
+            }
+        }
+        let _ = std::fs::remove_file(&outside_file);
+        let _ = std::fs::remove_dir_all(&harness_dir);
+
+        // 校验非法参数：空数组、超上限、含空串、未知字段、非法 pathBase、缺失身份
+        for bad in [
+            json!({"threadId": "thread-1", "paths": []}),
+            json!({"threadId": "thread-1", "paths": (0..=MAX_PATHS_EXIST_BATCH).map(|i| format!("src/f{i}.ts")).collect::<Vec<_>>()}),
+            json!({"threadId": "thread-1", "paths": ["   "]}),
+            json!({"threadId": "thread-1", "paths": ["src/app.ts\0"]}),
+            json!({"threadId": "thread-1", "paths": ["src/app.ts"], "extra": 1}),
+            json!({"threadId": "thread-1", "paths": ["src/app.ts"], "pathBase": "host"}),
+            json!({"paths": ["src/app.ts"]}),
+        ] {
+            let err = paths_exist_value(&web_state, device.clone(), bad)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 400);
         }
     }
 }

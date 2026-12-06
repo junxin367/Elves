@@ -24,6 +24,7 @@ import { registerActivityMap, unregisterActivityMap } from "../messages/activity
 import { renderItem } from "../messages/items.js";
 import { transcriptModelName } from "../messages/item-presentation.js";
 import { abortMessageImageRefreshes, markdownRenderVersion } from "../messages/media-state.js";
+import { resolvePendingFileReferencesInRoot } from "../messages/media.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import {
   reconcileSentMessageDisplays, sentMessageDisplayFor, withSentMessageDisplays
@@ -399,7 +400,8 @@ export function createSessionPanel({
   const fileActionsFactory = () => localFileReferenceActions({
     openFile: (path, line) => callbacks.onOpenFile?.(path, line),
     getThread: () => state.thread,
-    getThreadId: () => currentThreadId()
+    getThreadId: () => currentThreadId(),
+    getParentThreadId: () => parentThreadId || state.relatedView?.openedFromThreadId || state.relatedView?.parentThreadId || null
   });
 
   const markdownOptions = registerMain ? null : { fileActions: fileActionsFactory };
@@ -658,7 +660,14 @@ export function createSessionPanel({
       if (capabilities.presence) releasePaneSidePresence(paneId);
     },
     onSyncSubagentMetaBar: syncSubagentMetaBar,
-    onThreadLoaded: latest => composerController?.onThreadLoaded?.(latest),
+    onThreadLoaded: latest => {
+      composerController?.onThreadLoaded?.(latest);
+      // 会话详情晚于历史/审批事件返回或从无 cwd 的 stub 补全时，主动补探消息区与审批区内挂起的待校验路径。
+      if (typeof resolvePendingFileReferencesInRoot === "function") {
+        if (messagesEl?.isConnected) resolvePendingFileReferencesInRoot(messagesEl, markdownOptions);
+        if (refs.approvalArea?.isConnected) resolvePendingFileReferencesInRoot(refs.approvalArea, markdownOptions);
+      }
+    },
     onUpdateComposer: () => {
       composerController?.updateComposer?.();
       callbacks.onUpdateComposer?.();
@@ -801,6 +810,7 @@ export function createSessionPanel({
       loadHistory: (older = false, itemsTurnId = null) => dataController.loadHistory(older, itemsTurnId),
       scheduleMessages: () => schedulePaneMessages(),
       renderMessages: (keep = true) => doRenderMessages(keep),
+    markdownOptions,
       scheduleHistoryLoad: (visibleItems = false) => schedulePaneHistoryLoad(visibleItems),
       schedulePendingStreamItem,
       syncHistoryButtons,
@@ -1179,6 +1189,10 @@ export function createSessionPanel({
     state.thread = nextThread ?? null;
     if (state.thread && state.thread.id === currentThreadId()) {
       dataController.dispatchLifecycle({ type: "THREAD_LOADED", thread: state.thread });
+      if (typeof resolvePendingFileReferencesInRoot === "function") {
+        if (messagesEl?.isConnected) resolvePendingFileReferencesInRoot(messagesEl, markdownOptions);
+        if (refs.approvalArea?.isConnected) resolvePendingFileReferencesInRoot(refs.approvalArea, markdownOptions);
+      }
     }
     return state.thread;
   }
@@ -1666,6 +1680,7 @@ export function createSessionPanel({
       dataController.abortReads(reason);
     },
     renderMessages: (keep = true) => doRenderMessages(keep),
+    markdownOptions,
     scheduleMessages: (keep = true) => schedulePaneMessages(keep),
     scheduleHistoryLoad: (visibleItems = false) => schedulePaneHistoryLoad(visibleItems),
     scheduleStreamItemUpdate: (turnId, item) => scheduleStreamItemUpdateFor(buildRenderContext(), turnId, item),

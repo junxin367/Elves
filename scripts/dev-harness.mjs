@@ -146,7 +146,7 @@ function allowedApi(method, path) {
     || /^\/api\/(?:receipts|images)\/[a-zA-Z0-9_-]+$/.test(path))
     || ["GET", "HEAD"].includes(method) && /^\/api\/workspace\/media\/[a-fA-F0-9]{64}(?:\/poster)?$/.test(path)
     // 设置仅转发固定路径，优化配置经 /api/settings/shared 保存，只读默认值经 GET /api/settings/prompt-optimization 读取。
-    || method === "POST" && (["/api/connect", "/api/logout", "/api/workspace/context", "/api/workspace/changes", "/api/workspace/change", "/api/workspace/files", "/api/workspace/file", "/api/workspace/preview", "/api/workspace/file-capabilities", "/api/workspace/open-browser",
+    || method === "POST" && (["/api/connect", "/api/logout", "/api/workspace/context", "/api/workspace/changes", "/api/workspace/change", "/api/workspace/files", "/api/workspace/file", "/api/workspace/preview", "/api/workspace/file-capabilities", "/api/workspace/paths-exist", "/api/workspace/open-browser",
       "/api/workspace/open-in-targets", "/api/workspace/open-in",
       "/api/settings/environments", "/api/settings/instructions", "/api/settings/permissions",
       "/api/settings/instance", "/api/settings/claude-recap",

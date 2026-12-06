@@ -35,7 +35,7 @@ import {
 import { claudePlanOptionLabel, claudeRewindDialogText } from "./claude-notices.js";
 import { fitApprovalArea } from "./composer/composer-menus.js";
 import { pendingFeedbackReady } from "./composer/send-state.js";
-import { setMarkdown } from "./messages/media.js";
+import { resolvePendingFileReferencesInRoot, setMarkdown } from "./messages/media.js";
 import { approvalsAllowed, isAntigravity, isClaude, threadReadOnly } from "./session/capabilities.js";
 
 function createSecretQuestionControl({ ariaLabel, value, placeholder, onInput }) {
@@ -202,7 +202,12 @@ export function renderApprovals() {
     [...questionReplyReceipts].filter(([, reply]) => reply.deviceId === session?.device.id && reply.threadId === activeThreadId)
       .map(([key, reply]) => [key, reply.state, pendingFeedbackReady(reply)])]);
   const prevSig = root._paneApprovalSignature ?? null;
-  if (signature === prevSig) return;
+  if (signature === prevSig) {
+    if (typeof resolvePendingFileReferencesInRoot === "function") {
+      resolvePendingFileReferencesInRoot(root, custom && target?.fileActions ? { fileActions: target.fileActions } : null);
+    }
+    return;
+  }
   const hadSignature = prevSig !== null;
   setApprovalSignature(signature, root);
   if (!custom) {
@@ -280,9 +285,10 @@ function renderApprovalCards(root, activeThread, target = null) {
       if (rewindDialog) {
         for (const line of claudeRewindDialogText(nativeDialog)) card.append(element("p", "approval-reason", line));
       } else if (planDialog && nativeDialog.description) {
-        // 计划正文取自原生计划文件，按 Markdown 展示，便于在网页上审阅后再批准。
+        // 计划正文取自原生计划文件，按 Markdown 展示，便于在网页上审阅后再批准；侧边面板须透传所属会话 fileActions 避免串用主会话身份。
         const plan = element("div", "approval-description markdown approval-plan");
-        setMarkdown(plan, nativeDialog.description);
+        const approvalMarkdownOptions = custom && target?.fileActions ? { fileActions: target.fileActions } : {};
+        setMarkdown(plan, nativeDialog.description, [], approvalMarkdownOptions);
         card.append(plan);
       } else if (nativeDialog.description)
         card.append(element("pre", "approval-description", nativeDialog.description));
@@ -624,11 +630,20 @@ function renderApprovalCards(root, activeThread, target = null) {
     if (!custom) fitApprovalArea();
     else target.onFit?.();
   };
+  const approvalMarkdownOptions = custom && target?.fileActions ? { fileActions: target.fileActions } : null;
   applyCompactApprovalDeck(root, cards, requests, {
     onFit: triggerFit,
-    onCardActivated: () => observeApprovalCommands(root),
+    onCardActivated: () => {
+      observeApprovalCommands(root);
+      if (typeof resolvePendingFileReferencesInRoot === "function") {
+        resolvePendingFileReferencesInRoot(root, approvalMarkdownOptions);
+      }
+    },
   });
   root.scrollTop = scrollTop;
   observeApprovalCommands(root);
+  if (typeof resolvePendingFileReferencesInRoot === "function") {
+    resolvePendingFileReferencesInRoot(root, approvalMarkdownOptions);
+  }
   triggerFit();
 }

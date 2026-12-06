@@ -31,6 +31,7 @@ export const WORKSPACE_READ_ENDPOINTS = Object.freeze([
   Object.freeze({ path: "/api/workspace/file", wsAction: "workspace/file", timeoutMs: 0, secondaryAllowed: true }),
   Object.freeze({ path: "/api/workspace/preview", wsAction: "workspace/preview", timeoutMs: 0, secondaryAllowed: true }),
   Object.freeze({ path: "/api/workspace/file-capabilities", wsAction: "workspace/file-capabilities", timeoutMs: 45000, secondaryAllowed: true }),
+  Object.freeze({ path: "/api/workspace/paths-exist", wsAction: "workspace/paths-exist", timeoutMs: 20000, secondaryAllowed: true }),
   Object.freeze({ path: "/api/workspace/open-in-targets", wsAction: "workspace/open-in-targets", timeoutMs: 45000, secondaryAllowed: true }),
 ]);
 export const WORKSPACE_READ_ENDPOINT_BY_PATH = new Map(

@@ -1024,6 +1024,7 @@ export function createSessionAuxController({
     renderApprovals({
       root: approvalArea,
       thread: t,
+      fileActions: pane.markdownOptions?.fileActions || null,
       onRefresh: () => {
         approvalArea._paneApprovalSignature = null;
         renderSessionApprovals();

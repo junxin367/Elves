@@ -254,7 +254,10 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     ? renderer.parser.parseInline(token.tokens)
     : escapeHtml(token.text);
 
-  const createRenderer = (remoteImages, { userMessage = false, skills = [], skillLink, remoteVideos = [], fileDocument = false } = {}) => {
+  const createRenderer = (remoteImages, {
+    userMessage = false, skills = [], skillLink, remoteVideos = [], fileDocument = false,
+    verifyImplicitFileRefs = false, resolveImplicitFileRef = null
+  } = {}) => {
     const registeredVideos = new Map((Array.isArray(remoteVideos) ? remoteVideos : [])
       .filter(video => typeof video?.source === "string").map(video => [video.source, video]));
     const registeredImages = new Map();
@@ -290,14 +293,24 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       const content = fileDocument ? text : `<span class="message-file-label">${text}</span>`;
       return `<a class="local-file-reference${fileDocument ? "" : " message-file-reference"}" href="#project-file" data-local-file-path="${escapeHtml(reference.path)}"${reference.line ? ` data-local-file-line="${reference.line}"` : ""} title="${escapeHtml(reference.path)}">${content}</a>`;
     };
+    // 用户选择方案 2：服务端支持存在性校验时，正文隐式路径（纯文本与行内代码）在确认存在于当前工作区前保持原文本/原代码展示，
+    // 不提前伪装为可点击文件链接或隐藏前缀目录；命中已存在缓存则直接渲染链接，未命中则标记待批量探测节点。
+    const implicitFileLink = (reference, rawText, isCode = false, fallbackHtml = null) => {
+      if (!verifyImplicitFileRefs || fileDocument) return fileLink(reference);
+      const verdict = typeof resolveImplicitFileRef === "function" ? resolveImplicitFileRef(reference.path) : null;
+      if (verdict === true) return fileLink(reference);
+      if (verdict === false) return fallbackHtml ? fallbackHtml() : escapeHtml(rawText);
+      const tag = isCode ? "code" : "span";
+      return `<${tag} class="pending-file-reference" data-pending-file-path="${escapeHtml(reference.path)}"${reference.line ? ` data-pending-file-line="${reference.line}"` : ""}>${escapeHtml(rawText)}</${tag}>`;
+    };
     const renderPaths = text => {
-      const pattern = /(?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*(?::[1-9]\d*(?::[1-9]\d*)?|#L[1-9]\d*(?:C\d+)?)?/giu;
+      const pattern = /(?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*(?::[1-9]\d*(?::[1-9]\d*)?|#L[1-9]\d*(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)?/giu;
       let result = "", start = 0;
       for (const match of text.matchAll(pattern)) {
         const candidate = match[0].replace(/[.,;!?]+$/u, "");
         const reference = localFileReference(candidate, false, fileDocument);
         if (!reference || match.index > 0 && /[\p{L}\p{N}_@:/\\.-]/u.test(text[match.index - 1])) continue;
-        result += escapeHtml(text.slice(start, match.index)) + fileLink(reference);
+        result += escapeHtml(text.slice(start, match.index)) + implicitFileLink(reference, candidate, false);
         start = match.index + candidate.length;
       }
       return result + escapeHtml(text.slice(start));
@@ -313,7 +326,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const renderCodespan = renderer.codespan;
     renderer.codespan = function (token) {
       const reference = !linkDepth && localFileReference(token.text, false, fileDocument);
-      return reference ? fileLink(reference) : renderCodespan.call(this, token);
+      if (!reference) return renderCodespan.call(this, token);
+      return implicitFileLink(reference, token.text, true, () => renderCodespan.call(this, token));
     };
 
     renderer.code = ({ text, lang, raw }) => {
@@ -397,14 +411,15 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     ],
     ALLOWED_ATTR: [
       "align", "alt", "checked", "class", "decoding", "disabled", "href", "loading", "rel", "src",
-      "start", "target", "title", "type", "data-remote-media", "data-local-file-path", "data-local-file-line", "data-skill-name"
+      "start", "target", "title", "type", "data-remote-media", "data-local-file-path", "data-local-file-line",
+      "data-pending-file-path", "data-pending-file-line", "data-skill-name"
     ],
     ALLOW_ARIA_ATTR: false,
     ALLOW_DATA_ATTR: false,
     // These attributes are inert metadata, never navigable URIs. Windows
     // drive letters and namespaced skill names (e.g. `git:commit`) must survive
     // the sanitizer's generic URI check.
-    ADD_URI_SAFE_ATTR: ["data-local-file-path", "data-skill-name"],
+    ADD_URI_SAFE_ATTR: ["data-local-file-path", "data-pending-file-path", "data-skill-name"],
     ALLOW_UNKNOWN_PROTOCOLS: false,
     FORBID_ATTR: ["style"],
     FORBID_TAGS: [
@@ -414,7 +429,14 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   };
 
   purifier.addHook("uponSanitizeAttribute", (node, data) => {
-    if (data.attrName === "data-local-file-path" && !localFileReference(data.attrValue, true, true)) data.keepAttr = false;
+    if ((data.attrName === "data-local-file-path" || data.attrName === "data-pending-file-path")
+        && !localFileReference(data.attrValue, true, true, { decode: false })) {
+      data.keepAttr = false;
+    }
+    if ((data.attrName === "data-local-file-line" || data.attrName === "data-pending-file-line")
+        && !/^[1-9]\d*$/u.test(data.attrValue)) {
+      data.keepAttr = false;
+    }
     if (data.attrName === "data-skill-name"
         && (!node?.classList?.contains?.("message-skill-reference")
             || !/^[\p{L}_][\p{L}\p{N}_.:/-]*$/u.test(data.attrValue))) {
@@ -430,7 +452,10 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     }
   });
 
-  function markdown(text, remoteImages = [], { userMessage = false, skills = [], skillLink, remoteVideos = [], inline = false, fileDocument = false } = {}) {
+  function markdown(text, remoteImages = [], {
+    userMessage = false, skills = [], skillLink, remoteVideos = [], inline = false, fileDocument = false,
+    verifyImplicitFileRefs = false, resolveImplicitFileRef = null
+  } = {}) {
     const source = String(text ?? "");
     if (inline) {
       const renderer = new Renderer();
@@ -447,14 +472,19 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       breaks: userMessage,
       gfm: true,
       pedantic: false,
-      renderer: createRenderer(remoteImages, { userMessage, skills, skillLink, remoteVideos, fileDocument })
+      renderer: createRenderer(remoteImages, {
+        userMessage, skills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs, resolveImplicitFileRef
+      })
     });
     return purifier.sanitize(html, sanitizeOptions);
   }
 
   // 顶层分块延迟渲染：仅对未命中前缀缓存的活动块调用 renderHtml() 与 DOMPurify，
   // 将长回复流式期的单帧 Markdown 复杂度从 O(N) 降至 O(1)，同时保留引用式链接 tokens.links 一致性。
-  function markdownBlocks(text, remoteImages = [], { userMessage = false, skills = [], skillLink, remoteVideos = [], fileDocument = false } = {}) {
+  function markdownBlocks(text, remoteImages = [], {
+    userMessage = false, skills = [], skillLink, remoteVideos = [], fileDocument = false,
+    verifyImplicitFileRefs = false, resolveImplicitFileRef = null
+  } = {}) {
     const source = String(text ?? "");
     const cleaned = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
     const options = { async: false, breaks: userMessage, gfm: true, pedantic: false };
@@ -463,7 +493,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const linksKey = Object.keys(links).length ? JSON.stringify(links) : "";
     let renderer = null;
     const ensureRenderer = () => (renderer ||= createRenderer(remoteImages, {
-      userMessage, skills, skillLink, remoteVideos, fileDocument
+      userMessage, skills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs, resolveImplicitFileRef
     }));
     const blocks = [];
     for (const token of tokens) {

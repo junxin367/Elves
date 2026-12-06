@@ -42,6 +42,7 @@ import { renderActivity } from "../messages/activity.js";
 import { renderEditedFiles } from "../messages/edited-files.js";
 import { reasoningPreviewText, reconcileChildren } from "../messages/item-presentation.js";
 import { itemMediaReadVersion, markdownRenderVersion, scheduleMermaidBlocks } from "../messages/media-state.js";
+import { resolvePendingFileReferencesInRoot } from "../messages/media.js";
 import { beginMessageEdit, editingMessage } from "../messages/message-edit.js";
 import { claudeQuestionReplies } from "../messages/question-reply.js";
 import { isSubagentItem, subagentTool } from "../messages/subagents.js";
@@ -745,6 +746,9 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     if (!activeFollow) activeWidthAnchor?.scheduleRefresh();
     updateScrollControl();
     scheduleHistoryLoad();
+  }
+  if (typeof resolvePendingFileReferencesInRoot === "function") {
+    resolvePendingFileReferencesInRoot(root, pane?.markdownOptions || null);
   }
   if (typeof observeSendTimingMessages === "function")
     observeSendTimingMessages(activeThreadId, root, activeRenderedItems,

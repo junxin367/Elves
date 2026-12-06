@@ -44491,7 +44491,7 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
 
   // 4) P1-2: markdown-renderer.js + DOMPurify 必须保留带冒号命名空间技能的 data-skill-name
   const mdSrc = await readFile(new URL("../assets/harness/markdown-renderer.js", import.meta.url), "utf8");
-  assert.match(mdSrc, /ADD_URI_SAFE_ATTR:\s*\["data-local-file-path",\s*"data-skill-name"\]/, "data-skill-name 必须加入 ADD_URI_SAFE_ATTR 防止 git:commit 等冒号命名空间被 DOMPurify 清除");
+  assert.match(mdSrc, /ADD_URI_SAFE_ATTR:\s*\[[^\]]*"data-local-file-path"[^\]]*"data-skill-name"[^\]]*\]/, "data-skill-name 必须加入 ADD_URI_SAFE_ATTR 防止 git:commit 等冒号命名空间被 DOMPurify 清除");
   assert.match(mdSrc, /node\?\.classList\?\.contains\?\.\("message-skill-reference"\)/, "仅允许在 .message-skill-reference 节点保留 data-skill-name");
 
   // 4b) P2-12 & R2 P1-4: evaluateEscapedEntry 对前文含 `İ` 与查询词内部含 `İ`（如 `/İopen`）均不得漂移复弹
@@ -45806,7 +45806,8 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
   const rustLibSource = await readFile(new URL("../crates/elves-harness/src/lib.rs", import.meta.url), "utf8");
   const rustChannelsSource = await readFile(new URL("../crates/elves-harness/src/channels.rs", import.meta.url), "utf8");
   const devHarnessSource = await readFile(new URL("../scripts/dev-harness.mjs", import.meta.url), "utf8");
-  assert.ok(WORKSPACE_READ_ENDPOINTS.length >= 8);
+  const androidOriginSource = await readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/codexelves/ServiceOrigin.java", import.meta.url), "utf8");
+  assert.ok(WORKSPACE_READ_ENDPOINTS.length >= 9);
   const fcEntry = WORKSPACE_READ_ENDPOINT_BY_PATH.get("/api/workspace/file-capabilities");
   assert.deepEqual(fcEntry, {
     path: "/api/workspace/file-capabilities",
@@ -45822,6 +45823,7 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
     assert.ok(rustLibSource.includes(`"${entry.wsAction}" => Some((Method::POST, "${entry.path}"))`), `lib.rs ws_rpc_http_mapping 缺少 ${entry.wsAction}`);
     assert.ok(rustChannelsSource.includes(`"${entry.path}"`), `channels.rs WORKSPACE_READ_PATHS 缺少 ${entry.path}`);
     assert.ok(devHarnessSource.includes(`"${entry.path}"`), `dev-harness.mjs 缺少 ${entry.path}`);
+    assert.ok(androidOriginSource.includes(`"${entry.path}"`), `Android ServiceOrigin.java 缺少 ${entry.path}`);
   }
 
   // 2. ui/popup.js::openDeferredPopup + core/overlay-coordinator.js 统一等待期取消、Esc 仲裁、scroll 取消与兜底点击保活
@@ -46658,4 +46660,340 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     globalThis.document = prevDoc;
     globalThis.window = prevWinDeck;
   }
+});
+
+test("方案 2：无协议头公网域名不误判为本地路径，且支持正文隐式文件引用批量存在性校验与原位定态", async () => {
+  // 1) 静态域名过滤：拦截省略 http(s):// 的公网域名、www.*、localhost、IPv4 与带端口 host，放行合法相对/绝对/反向包目录
+  for (const rejected of [
+    "antigravity.google/docs/changelog.md",
+    "antigravity.google/docs/changelog.md:12",
+    "Antigravity.Google/docs/changelog.md",
+    "github.com/junxin367/Elves/README.md",
+    "GitHub.com/junxin367/Elves/README.md",
+    "docs.github.com/en/get-started/foo.md",
+    "dev.azure.com/org/repo/README.md",
+    "app.github.com/org/a.md",
+    "cn.vuejs.org/guide/intro.md",
+    "me.github.io/a.md",
+    "org.foo.com/a.md",
+    "docs.rs/tokio/latest/index.html",
+    "crates.io/crates/serde/Cargo.toml",
+    "www.example.test/docs/guide.md",
+    "WWW.Example.com/a.md",
+    "example.com./a.md",
+    "localhost./index.html",
+    "localhost/index.html",
+    "localhost:45222/index.html",
+    "127.0.0.1/api/schema.json",
+    "127.0.0.1:8080/api/schema.json",
+    "api.internal:3000/src/app.ts",
+    "https%3a//evil.com/a.md",
+    "javascript%3aalert(1)/a.md"
+  ]) {
+    assert.equal(localFileReference(rejected, false), null, `隐式路径应拦截无协议域名与编码绕过：${rejected}`);
+    assert.equal(localFileReference(rejected, true), null, `显式链接也应拦截无协议域名与编码绕过：${rejected}`);
+  }
+  for (const [accepted, expectedPath] of [
+    ["./antigravity.google/docs/changelog.md", "./antigravity.google/docs/changelog.md"],
+    ["src/app.ts", "src/app.ts"],
+    [".github/workflows/ci.yml", ".github/workflows/ci.yml"],
+    ["v1.2/notes.md", "v1.2/notes.md"],
+    ["app.config/settings.json", "app.config/settings.json"],
+    ["com.example.app/Main.java", "com.example.app/Main.java"],
+    ["org.acme.io/Client.java", "org.acme.io/Client.java"],
+    ["MyApp.Net/Program.cs", "MyApp.Net/Program.cs"],
+    ["Acme.Cloud/Foo.cs", "Acme.Cloud/Foo.cs"],
+    ["E:/repo/antigravity.google/docs/changelog.md", "E:/repo/antigravity.google/docs/changelog.md"],
+    ["/home/u/example.com/index.html", "/home/u/example.com/index.html"],
+    ["file:///E:/repo/a.md", "E:/repo/a.md"]
+  ]) {
+    assert.equal(localFileReference(accepted, false)?.path, expectedPath, `合法本地路径不应误杀：${accepted}`);
+  }
+  assert.equal(localFileReference("README.md", true, true)?.path, "README.md", "allowFilename=true 时纯文件名不受首段域名检查影响");
+  // 含字面 % / %20 的路径在 decode: false 下保持幂等，不抛 URIError 或二次解码错位
+  const literalPct = localFileReference("docs/100%25.md", false);
+  assert.equal(literalPct?.path, "docs/100%.md");
+  assert.equal(localFileReference(literalPct.path, true, true, { decode: false })?.path, "docs/100%.md");
+  const literalPct20 = localFileReference("docs/a%2520b.md", false);
+  assert.equal(literalPct20?.path, "docs/a%20b.md");
+  assert.equal(localFileReference(literalPct20.path, true, true, { decode: false })?.path, "docs/a%20b.md");
+
+  // 2) Markdown 渲染器：无协议域名保持原样；开启 verifyImplicitFileRefs 时按缓存状态输出 pending / link / 原文本
+  const hooks = [];
+  const context = rawVm.createContext({
+    URL, localFileReference, isLocalSkillReferenceHref, videoPreviewMarkup: () => "",
+    dependencies: {
+      marked, Renderer,
+      createDOMPurify: () => ({
+        addHook(name, fn) { hooks.push([name, fn]); },
+        sanitize: html => html
+      })
+    }
+  });
+  rawVm.runInContext(
+    markdownRendererSource.replace(/^import .*;$/gm, "").replace(/^export /gm, "")
+      + "\nglobalThis.fixture = createMarkdownRenderer(dependencies);",
+    context
+  );
+  const domainHtml = context.fixture.markdown(
+    "`antigravity.google/docs/changelog.md` 与 github.com/a/b/README.md 以及 [变更](antigravity.google/docs/changelog.md)"
+  );
+  assert.doesNotMatch(domainHtml, /data-local-file-path|data-pending-file-path|local-file-reference/);
+  assert.match(domainHtml, /<code>antigravity\.google\/docs\/changelog\.md<\/code>/);
+  assert.match(domainHtml, /github\.com\/a\/b\/README\.md/);
+
+  const verdicts = new Map([["src/exists.ts", true], ["src/missing.ts", false]]);
+  const verifiedHtml = context.fixture.markdown(
+    "`src/exists.ts:9` `src/missing.ts` `src/pending.ts#L5` path/to/pending.md [显式](src/explicit.ts)",
+    [],
+    { verifyImplicitFileRefs: true, resolveImplicitFileRef: path => verdicts.get(path) ?? null }
+  );
+  assert.match(verifiedHtml, /data-local-file-path="src\/exists\.ts" data-local-file-line="9"/, "已存在缓存直接一步渲染文件链接");
+  assert.match(verifiedHtml, /<code>src\/missing\.ts<\/code>/, "已知不存在的行内代码恢复普通 code");
+  assert.match(verifiedHtml, /<code class="pending-file-reference" data-pending-file-path="src\/pending\.ts" data-pending-file-line="5">src\/pending\.ts#L5<\/code>/);
+  assert.match(verifiedHtml, /<span class="pending-file-reference" data-pending-file-path="path\/to\/pending\.md">path\/to\/pending\.md<\/span>/);
+  assert.match(verifiedHtml, /data-local-file-path="src\/explicit\.ts"[^>]*><span class="message-file-label">显式<\/span>/, "显式 Markdown 本地链接仍直接渲染");
+  // 纯文本行号范围 #L12-L20 完整纳入单个候选节点，不被拆碎成 #L12 + -L20
+  const rangeHtml = context.fixture.markdown("查看 src/app.ts#L12-L20 详情", [], {
+    verifyImplicitFileRefs: true, resolveImplicitFileRef: () => null
+  });
+  assert.match(rangeHtml, /<span class="pending-file-reference" data-pending-file-path="src\/app\.ts" data-pending-file-line="12">src\/app\.ts#L12-L20<\/span>/);
+
+  // DOMPurify hook 校验 data-pending-file-path / data-pending-file-line 合法性（含字面 % 文件名不误剥离）
+  const attrHook = hooks.find(([name]) => name === "uponSanitizeAttribute")?.[1];
+  assert.equal(typeof attrHook, "function");
+  const okPathAttr = { attrName: "data-pending-file-path", attrValue: "E:/repo/a.ts", keepAttr: true };
+  attrHook({}, okPathAttr);
+  assert.equal(okPathAttr.keepAttr, true);
+  const okPercentAttr = { attrName: "data-pending-file-path", attrValue: "docs/100%.md", keepAttr: true };
+  attrHook({}, okPercentAttr);
+  assert.equal(okPercentAttr.keepAttr, true, "已解码含字面 % 的路径不得被 DOMPurify 二次解码剥离");
+  const badPathAttr = { attrName: "data-pending-file-path", attrValue: "javascript:alert(1)", keepAttr: true };
+  attrHook({}, badPathAttr);
+  assert.equal(badPathAttr.keepAttr, false);
+  const badLineAttr = { attrName: "data-pending-file-line", attrValue: "0abc", keepAttr: true };
+  attrHook({}, badLineAttr);
+  assert.equal(badLineAttr.keepAttr, false);
+
+  // 3) 批量探测合并、64 条分片、失败不写负缓存、切会话/断连失效保护
+  const apiCalls = [];
+  let ownerActive = true;
+  let apiMode = "ok";
+  let pendingResolve = null;
+  const localCtx = rawVm.createContext({
+    Map, Set, Array, Object, String, Boolean, Number, JSON, Promise, Error, Date, Math,
+    localFileReference,
+    session: { capabilities: { workspacePathsExist: true } },
+    api: async (path, payload) => {
+      apiCalls.push({ path, payload });
+      if (apiMode === "fail") throw new Error("network");
+      if (apiMode === "defer") return new Promise(resolve => { pendingResolve = resolve; });
+      const results = {};
+      for (const item of payload.paths) results[item] = item.startsWith("src/ok");
+      return { ok: true, results };
+    }
+  });
+  nodeVm.runInContext(
+    sourceSection("const FILE_MENU_CAPABILITY_CACHE_TTL_MS =", "async function probeFileMenuCapabilities("),
+    localCtx
+  );
+  // 同一微任务发起两次探测自动合并成单次 POST /api/workspace/paths-exist
+  const [r1, r2] = await Promise.all([
+    localCtx.probeWorkspacePathsExist({
+      ownerKey: "owner-1", threadId: "t-1",
+      paths: ["src/ok-1.ts", "fake/nope.md"], owns: () => ownerActive
+    }),
+    localCtx.probeWorkspacePathsExist({
+      ownerKey: "owner-1", threadId: "t-1",
+      paths: ["src/ok-1.ts", "src/ok-2.ts"], owns: () => ownerActive
+    })
+  ]);
+  assert.equal(apiCalls.length, 1, "同帧多条消息的候选路径应合并为一次批量请求");
+  assert.equal(apiCalls[0].path, "/api/workspace/paths-exist");
+  assert.equal(apiCalls[0].payload.pathBase, "cwd");
+  assert.deepEqual([...apiCalls[0].payload.paths].sort(), ["fake/nope.md", "src/ok-1.ts", "src/ok-2.ts"]);
+  assert.equal(r1.get("src/ok-1.ts"), true);
+  assert.equal(r1.get("fake/nope.md"), false);
+  assert.equal(r2.get("src/ok-2.ts"), true);
+  // 命中缓存不再发请求
+  const rCached = await localCtx.probeWorkspacePathsExist({
+    ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-1.ts"], owns: () => ownerActive
+  });
+  assert.equal(apiCalls.length, 1);
+  assert.equal(rCached.get("src/ok-1.ts"), true);
+  // 超过 64 项自动拆批
+  const bulk = Array.from({ length: 70 }, (_, idx) => `src/ok-${idx + 10}.ts`);
+  const rBulk = await localCtx.probeWorkspacePathsExist({
+    ownerKey: "owner-1", threadId: "t-1", paths: bulk, owns: () => ownerActive
+  });
+  assert.equal(apiCalls.length, 3, "70 条路径应拆分为 64 + 6 两次批量请求");
+  assert.equal(apiCalls[1].payload.paths.length, 64);
+  assert.equal(apiCalls[2].payload.paths.length, 6);
+  assert.equal(rBulk.size, 70);
+  // 失败不写入负缓存
+  apiMode = "fail";
+  const rFail = await localCtx.probeWorkspacePathsExist({
+    ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-retry.ts"], owns: () => ownerActive
+  });
+  assert.equal(rFail.size, 0);
+  assert.equal(localCtx.peekVerifiedFilePath("owner-1", "src/ok-retry.ts"), null, "请求失败不得写入负缓存");
+  // 断连/清空缓存时使在途回调失效；且同轮 invalidate 后新批次不得被旧微任务枪毙、旧在途返回不得误删新 inFlight
+  apiMode = "defer";
+  const inFlight = localCtx.probeWorkspacePathsExist({
+    ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-late.ts"], owns: () => ownerActive
+  });
+  await Promise.resolve();
+  localCtx.invalidateFileMenuCapabilities();
+  const deferredOldResolve = pendingResolve;
+  apiMode = "ok";
+  // 同轮先排队旧 batch -> invalidate -> 立刻排队新 batch（验证旧微任务不枪毙新 batch）
+  const oldSameTick = localCtx.probeWorkspacePathsExist({
+    ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-oldtick.ts"], owns: () => ownerActive
+  });
+  localCtx.invalidateFileMenuCapabilities();
+  const newSameTick = localCtx.probeWorkspacePathsExist({
+    ownerKey: "owner-1", threadId: "t-1", paths: ["src/ok-newtick.ts", "src/ok-late.ts"], owns: () => ownerActive
+  });
+  // 旧在途晚返回，绝不污染缓存或误删新批次
+  deferredOldResolve?.({ ok: true, results: { "src/ok-late.ts": false } });
+  const [rLate, rOldTick, rNewTick] = await Promise.all([inFlight, oldSameTick, newSameTick]);
+  assert.equal(rLate.size, 0);
+  assert.equal(rOldTick.size, 0);
+  assert.equal(rNewTick.get("src/ok-newtick.ts"), true, "同轮 invalidate 后新批次不得被旧微任务枪毙");
+  assert.equal(rNewTick.get("src/ok-late.ts"), true, "旧在途返回不得覆盖或误删新批次结果");
+  // 同 ownerKey 双面板并发：包括“已 flush 在途 await 期间后到面板命中 inFlight，随后先发面板关闭”的跨微任务竞态
+  let paneAActive = true, paneBActive = true;
+  const [rPaneA, rPaneB] = await Promise.all([
+    localCtx.probeWorkspacePathsExist({ ownerKey: "owner-shared", threadId: "t-shared", paths: ["src/ok-shared-a.ts"], owns: () => paneAActive }),
+    localCtx.probeWorkspacePathsExist({ ownerKey: "owner-shared", threadId: "t-shared", paths: ["src/ok-shared-b.ts"], owns: () => paneBActive }),
+    Promise.resolve().then(() => { paneAActive = false; })
+  ]);
+  assert.equal(rPaneB.get("src/ok-shared-b.ts"), true, "同 ownerKey 另一面板仍活跃时不得因关闭方连坐取消");
+  assert.equal(rPaneA.get("src/ok-shared-a.ts"), true);
+  apiMode = "defer";
+  let crossTickA = true, crossTickB = true;
+  const crossP1 = localCtx.probeWorkspacePathsExist({
+    ownerKey: "owner-cross-tick", threadId: "t-cross", paths: ["src/ok-cross.ts"], owns: () => crossTickA
+  });
+  await Promise.resolve(); // batch1 已出队并正在 await api(...)
+  const crossP2 = localCtx.probeWorkspacePathsExist({
+    ownerKey: "owner-cross-tick", threadId: "t-cross", paths: ["src/ok-cross.ts"], owns: () => crossTickB
+  });
+  crossTickA = false; // 先发面板关闭，后到面板仍活跃
+  pendingResolve?.({ ok: true, results: { "src/ok-cross.ts": true } });
+  const [rCross1, rCross2] = await Promise.all([crossP1, crossP2]);
+  assert.equal(rCross2.get("src/ok-cross.ts"), true, "跨微任务命中 inFlight 后原面板关闭不得连坐后到活跃面板");
+  assert.equal(rCross1.get("src/ok-cross.ts"), true);
+  apiMode = "ok";
+  // UTF-8 超 16 KiB 单路径直接判 false 不污染同批，且超 192 KiB 自动按字节预算分批
+  const hugeUtf8Path = `docs/${"汉".repeat(6000)}.md`;
+  const rHuge = await localCtx.probeWorkspacePathsExist({
+    ownerKey: "owner-utf8", threadId: "t-utf8", paths: [hugeUtf8Path, "src/ok-utf8.ts"], owns: () => true
+  });
+  assert.equal(rHuge.get(hugeUtf8Path), false, "超过 16 KiB UTF-8 字节上限的单路径直接判 false 不发往后端");
+  assert.equal(rHuge.get("src/ok-utf8.ts"), true);
+
+  // 4) settlePendingFileReference 原位升级与剥离还原
+  const makeMiniEl = (tag, attrs = {}, text = "") => {
+    const classes = new Set((attrs.class || "").split(/\s+/).filter(Boolean));
+    const attrMap = new Map(Object.entries(attrs));
+    const el = {
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      dataset: {
+        ...(attrs["data-pending-file-path"] ? { pendingFilePath: attrs["data-pending-file-path"] } : {}),
+        ...(attrs["data-pending-file-line"] ? { pendingFileLine: attrs["data-pending-file-line"] } : {})
+      },
+      textContent: text,
+      children: [],
+      events: new Map(),
+      replacedWith: null,
+      classList: {
+        contains: c => classes.has(c),
+        add: c => classes.add(c),
+        remove: c => classes.delete(c),
+        get length() { return classes.size; }
+      },
+      set className(v) { classes.clear(); for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c); },
+      get className() { return [...classes].join(" "); },
+      hasAttribute: k => attrMap.has(k),
+      removeAttribute: k => {
+        attrMap.delete(k);
+        if (k === "data-pending-file-path") delete el.dataset.pendingFilePath;
+        if (k === "data-pending-file-line") delete el.dataset.pendingFileLine;
+      },
+      prepend(child) { this.children.unshift(child); },
+      append(...items) { this.children.push(...items); },
+      addEventListener(name, fn) { this.events.set(name, fn); },
+      replaceWith(next) { this.replacedWith = next; this.isConnected = false; }
+    };
+    return el;
+  };
+  const settleCtx = rawVm.createContext({
+    localFileReference,
+    icon: name => ({ icon: name }),
+    document: {
+      createElement: tag => makeMiniEl(tag),
+      createTextNode: value => ({ nodeType: 3, textContent: value })
+    },
+    window: { addEventListener() {} },
+    Date, setTimeout, clearTimeout
+  });
+  rawVm.runInContext(
+    markdownSource.slice(markdownSource.indexOf("export function bindLocalFileReferences("),
+      markdownSource.indexOf('\ndocument.addEventListener("click"')).replace(/^export /gm, "")
+      + "\n"
+      + markdownSource.slice(markdownSource.indexOf("export function settlePendingFileReference(")).replace(/^export /gm, ""),
+    settleCtx
+  );
+  const codeExist = makeMiniEl("code", { class: "pending-file-reference", "data-pending-file-path": "src/app.ts", "data-pending-file-line": "18" }, "src/app.ts:18");
+  assert.equal(settleCtx.settlePendingFileReference(codeExist, true, { openFile() {} }), true);
+  assert.equal(codeExist.replacedWith?.tagName, "A");
+  assert.equal(codeExist.replacedWith?.dataset.localFilePath, "src/app.ts");
+  assert.equal(codeExist.replacedWith?.dataset.localFileLine, "18");
+  assert.equal(codeExist.replacedWith?.children[0]?.icon, "document");
+  assert.equal(codeExist.replacedWith?.children[1]?.textContent, "app.ts");
+
+  const codeMissing = makeMiniEl("code", { class: "pending-file-reference", "data-pending-file-path": "path/to/nope.md" }, "path/to/nope.md");
+  assert.equal(settleCtx.settlePendingFileReference(codeMissing, false, {}), true);
+  assert.equal(codeMissing.replacedWith, null, "不存在的行内代码原位保留 code 标签");
+  assert.equal(codeMissing.hasAttribute("data-pending-file-path"), false);
+  assert.equal(codeMissing.classList.length, 0);
+
+  const spanMissing = makeMiniEl("span", { class: "pending-file-reference", "data-pending-file-path": "path/to/nope.md" }, "path/to/nope.md");
+  assert.equal(settleCtx.settlePendingFileReference(spanMissing, false, {}), true);
+  assert.equal(spanMissing.replacedWith?.nodeType, 3, "不存在的纯文本候选解包回纯文本节点");
+  assert.equal(spanMissing.replacedWith?.textContent, "path/to/nope.md");
+  // allowDetached 支持尚未挂载 document 但存在 parentNode 的同步缓存命中节点直接定态，且含字面 % 文件正常升级
+  const detachedPct = makeMiniEl("code", { class: "pending-file-reference", "data-pending-file-path": "docs/100%.md" }, "docs/100%25.md");
+  detachedPct.isConnected = false;
+  detachedPct.parentNode = {};
+  assert.equal(settleCtx.settlePendingFileReference(detachedPct, true, { openFile() {}, allowDetached: true }), true);
+  assert.equal(detachedPct.replacedWith?.dataset.localFilePath, "docs/100%.md");
+
+  // 5) 核对 media.js、history-view.js、conversation-pane.js、approvals.js、session-aux-controller.js 全链路接入
+  const mediaSrc = await readFile(new URL("../assets/harness/features/messages/media.js", import.meta.url), "utf8");
+  const historyViewSrc = await readFile(new URL("../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8");
+  const paneSrc = await readFile(new URL("../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8");
+  const approvalsSrc = await readFile(new URL("../assets/harness/features/approvals.js", import.meta.url), "utf8");
+  const auxSrc = await readFile(new URL("../assets/harness/features/composer/session-aux-controller.js", import.meta.url), "utf8");
+  assert.match(mediaSrc, /verifyImplicitFileRefs:\s*true/, "新服务开启 workspacePathsExist 时必须启用隐式文件引用待校验模式");
+  assert.match(mediaSrc, /data-streaming-active-block/, "流式尾部活动块必须打标保护，禁止 renderMessages 越权探测半截路径");
+  assert.match(mediaSrc, /resolvePendingFileReferences\(node,\s*fileActions\)/, "流式收尾与静态短路均须补触发待校验路径探测");
+  assert.match(mediaSrc, /withStableMessageLayout\(scrollRoot,\s*apply/, "原位升级文件链接时须复用 withStableMessageLayout 维持阅读位置");
+  assert.match(mediaSrc, /_renderedSourceKey/, "静态路径须记录源码签名，避免 15s 缓存过期后重建 DOM 闪烁回 pending");
+  assert.match(mediaSrc, /isMarkdownRendererReady/, "Markdown 渲染器未就绪的降级纯文本态不得写入 _renderedSourceKey 锁死缓存会话");
+  assert.match(mediaSrc, /candidateScrollRoot\?\.contains\?\.\(entry\.el\)/, "非 .messages 审批卡节点须独立分桶，不得破坏消息区滚动稳定锚定");
+  assert.match(historyViewSrc, /resolvePendingFileReferencesInRoot\(root,\s*pane\?\.markdownOptions \|\| null\)/,
+    "renderMessages 尾部须补扫待校验节点，兜底缓存正文先于 thread 详情渲染的场景");
+  assert.match(paneSrc, /resolvePendingFileReferencesInRoot\(messagesEl,\s*markdownOptions\)/,
+    "conversation-pane 在 thread 详情提交时须补触发待校验路径探测");
+  assert.match(paneSrc, /resolvePendingFileReferencesInRoot\(refs\.approvalArea,\s*markdownOptions\)/,
+    "conversation-pane 在 thread 补全 cwd 时须同步补探 approvalArea");
+  assert.match(paneSrc, /getParentThreadId:/, "侧边面板须向 localFileReferenceActions 提供父会话身份供存在性探测回落");
+  assert.match(approvalsSrc, /approvalMarkdownOptions/, "审批计划卡片须透传所属会话 fileActions 并在切换卡片激活时补探");
+  assert.match(auxSrc, /fileActions:\s*pane\.markdownOptions\?\.fileActions/, "侧边审批区须向 renderApprovals 透传 pane.markdownOptions.fileActions");
+  const { WORKSPACE_READ_ENDPOINT_BY_PATH } = await import("../assets/harness/channels.js");
+  assert.equal(WORKSPACE_READ_ENDPOINT_BY_PATH.get("/api/workspace/paths-exist")?.timeoutMs, 20000,
+    "paths-exist 网页超时须较服务端 15s 保留 5s 余量，避免抢先触发传输层超时熔断");
 });
