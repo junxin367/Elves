@@ -800,8 +800,16 @@ impl Conversation {
 
     /// 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息通过官方 `/rewind` 编辑。
     /// 仅当会话未删除、历史已加载、空闲、非压缩、无排队/队列编辑且存在有效原生 ID，
-    /// 同时末轮为已完成且无错误（含 ACP 错误帧拆出的尾部 `error` 项）、无未落盘挂起输入、非继承快照、
-    /// 非纯压缩、不含引导消息且仅含单条用户消息时返回 `(turn_id, message_id)`。
+    /// 同时末轮为已完成或已被原生确认取消（用户点“停止”）且无错误（含 ACP 错误帧拆出的尾部 `error` 项）、
+    /// 无未落盘挂起输入、非继承快照、非纯压缩、不含引导消息且仅含单条用户消息时返回 `(turn_id, message_id)`。
+    ///
+    /// 用户要求（AGY-003，2026-12-06）：点击“停止”后的最后一条消息必须仍可编辑。
+    /// 2026-12-06 用隔离目录里的真实 agy 1.5.24 验证过：停止在生成中、停在工具调用中、发出后立即停止，
+    /// 原生都已落盘该用户消息，官方 `/rewind` 面板能列出它并原位回退，回退后原生有效历史只剩此前各轮，可继续对话；
+    /// 因此“中断轮次不可编辑”只是 Elves 自己的限制，不是 AGY 的限制。
+    /// 必须保留的边界：只放行原生确认取消的 `interrupted`，且 `error` 为空——服务重启时把进行中轮次补记为
+    /// `interrupted` 会同时写入 `error`，那种轮次原生是否已落盘用户消息未验证，继续拒绝；`failed` 同样未验证，继续拒绝。
+    /// 目标是否真是原生末条消息仍由 `/rewind` 面板末条文本核对兜底，不一致时在回退前取消。
     fn editable_last_message(&self) -> Option<(String, String)> {
         if self.deleted
             || self.native_id.is_empty()
@@ -815,7 +823,7 @@ impl Conversation {
         }
         let last_idx = self.turns.len().checked_sub(1)?;
         let last = self.turns.get(last_idx)?;
-        if last["status"] != "completed"
+        if !matches!(last["status"].as_str(), Some("completed" | "interrupted"))
             || !last["error"].is_null()
             || turn_ended_with_acp_error_key(last, last_idx).is_some()
             || last.get("_pendingUserItem").is_some()
@@ -14196,10 +14204,11 @@ rl.on('line',line=>{
         assert_eq!(c.displayed_turn_with_edit(&c.turns[1], false)["items"][0]["messageMetadata"]["editable"], false);
         // 存在等待审批时 messageEditReady 必须为 false。
         assert_eq!(c.view(true, "audit", None, None)["messageEditReady"], false);
-        // 失败/中断/未落盘/历史继承轮次一律禁止进入 /rewind 编辑，防止误回退上一轮。
+        // 失败/服务重启补记的中断/未落盘/历史继承轮次一律禁止进入 /rewind 编辑，防止误回退上一轮。
+        // 用户点“停止”后原生确认取消、无 error 的 interrupted 末轮可编辑（AGY-003），见 `editable_last_message_allows_native_cancelled_last_turn`。
         for bad_turn in [
             json!({"id":"t-fail","status":"failed","items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
-            json!({"id":"t-int","status":"interrupted","items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
+            json!({"id":"t-int","status":"interrupted","error":{"source":"antigravity","statusCodeSource":"localFallback","message":"服务曾重启，请核对上下文后继续；未自动重发消息"},"items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
             json!({"id":"t-err","status":"completed","error":{"message":"boom"},"items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
             json!({"id":"t-pend","status":"completed","_pendingUserItem":{"id":"u"},"items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
             json!({"id":"t-cnt","status":"completed","_pendingPrompts":1,"items":[{"id":"u","type":"userMessage","content":[{"type":"text","text":"x"}]}]}),
@@ -19958,6 +19967,117 @@ rl.on('line',line=>{
         assert_eq!(ok_view["lastTurnOutcome"]["status"], "completed");
         assert_eq!(ok_view["lastTurnOutcome"]["kind"], "completed");
         assert_eq!(ok_view["priority"]["error"], false);
+    }
+
+    /// 用户要求（AGY-003，2026-12-06）：点击“停止”后原生确认取消的最后一条消息仍可编辑。
+    /// 真实 agy 1.5.24 隔离验证过停止后的末轮能被官方 `/rewind` 原位回退（见 `editable_last_message` 注释），
+    /// 这里锁定 Elves 侧的边界：只放行无错误的 `interrupted`；服务重启补记的中断（带 error）与 `failed` 继续拒绝。
+    #[tokio::test]
+    async fn editable_last_message_allows_native_cancelled_last_turn() {
+        let (_dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        // editMessage 在门禁前会先同步本地转录，必须有与已保存水位一致的转录文件，否则返回的是“找不到转录”而不是门禁错误。
+        let fake_gemini = tempfile::tempdir().unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+        let native_id = ag.conversation(tid).await.unwrap().native_id;
+        let logs_dir = fake_gemini
+            .path()
+            .join("antigravity-cli")
+            .join("brain")
+            .join(&native_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_row = json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": "2026-12-06T00:00:00Z", "content": "<USER_REQUEST>\n写一篇长文\n</USER_REQUEST>"
+        });
+        std::fs::write(
+            logs_dir.join("transcript_full.jsonl"),
+            format!("{}\n", serde_json::to_string(&transcript_row).unwrap()),
+        )
+        .unwrap();
+        let meta = std::fs::metadata(logs_dir.join("transcript_full.jsonl")).unwrap();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let transcript_len = meta.len();
+        let user = |id: &str| json!({ "id": id, "type": "userMessage", "content": [{ "type": "text", "text": "写一篇长文" }] });
+        let set_last_turn = |turn: Value| {
+            let ag = ag.clone();
+            async move {
+                let mut saved = ag.saved.lock().await;
+                let c = saved.conversations.get_mut(tid).unwrap();
+                c.turns = vec![turn].into();
+                c.edit_history_head = "agy-head-stop".into();
+                c.local_transcript_mtime_ms = mtime_ms;
+                c.local_transcript_len = transcript_len;
+                c.history_loaded = true;
+            }
+        };
+
+        // 1) 用户点“停止”：原生 stopReason=cancelled → 末轮 interrupted、无 error，且保留 _stopRequested 标记。
+        set_last_turn(json!({
+            "id": "turn-stopped", "status": "interrupted", "_stopRequested": true,
+            "items": [user("user-stopped"), { "id": "agy-msg-1", "type": "agentMessage", "status": "interrupted", "text": "第一小节……" }]
+        })).await;
+        let stopped = ag.conversation(tid).await.unwrap();
+        assert_eq!(
+            stopped.editable_last_message(),
+            Some(("turn-stopped".into(), "user-stopped".into())),
+            "原生确认取消的末轮必须开放编辑"
+        );
+        let view = stopped.view(false, "audit", None, None);
+        assert_eq!(view["messageEditReady"], true);
+        assert_eq!(view["editableMessage"]["turnId"], "turn-stopped");
+        assert_eq!(view["editableMessage"]["messageId"], "user-stopped");
+        assert_eq!(stopped.displayed_turn(&stopped.turns[0])["items"][0]["messageMetadata"]["editable"], true);
+        // 等待审批时仍不可编辑，与已完成末轮一致。
+        assert_eq!(stopped.view(true, "audit", None, None)["messageEditReady"], false);
+
+        // 2) 停止时模型还没输出任何内容（只有用户消息）也可编辑。
+        set_last_turn(json!({ "id": "turn-stopped-early", "status": "interrupted", "_stopRequested": true, "items": [user("user-early")] })).await;
+        assert_eq!(
+            ag.conversation(tid).await.unwrap().editable_last_message(),
+            Some(("turn-stopped-early".into(), "user-early".into()))
+        );
+
+        // 3) 其余中断/失败来源继续拒绝，并且 editMessage 在触发 /rewind 前返回 409。
+        let rewind_calls = Arc::new(AtomicU64::new(0));
+        let calls_hook = rewind_calls.clone();
+        *ag.test_rewind_override.lock().unwrap() = Some(Arc::new(move |_, _| {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(rewind_tui::RewindOutcome::RewoundInPlace)
+        }));
+        for (label, turn) in [
+            ("服务重启补记的中断（带 error）", json!({
+                "id": "turn-restart", "status": "interrupted",
+                "error": { "source": "antigravity", "statusCodeSource": "localFallback", "message": "服务曾重启，请核对上下文后继续；未自动重发消息" },
+                "items": [user("user-restart")]
+            })),
+            ("失败轮次", json!({ "id": "turn-failed", "status": "failed", "error": { "message": "boom" }, "items": [user("user-failed")] })),
+            ("仍在进行中", json!({ "id": "turn-running", "status": "inProgress", "items": [user("user-running")] })),
+        ] {
+            let message_id = turn["items"][0]["id"].as_str().unwrap().to_owned();
+            let turn_id = turn["id"].as_str().unwrap().to_owned();
+            set_last_turn(turn).await;
+            let conv = ag.conversation(tid).await.unwrap();
+            assert!(conv.editable_last_message().is_none(), "{label}必须继续禁止编辑");
+            assert_eq!(conv.view(false, "audit", None, None)["messageEditReady"], false, "{label}");
+            let err = ag
+                .command(
+                    "editMessage",
+                    &json!({ "threadId": tid, "turnId": turn_id, "messageId": message_id, "historyHead": "agy-head-stop", "prompt": "改一下" }),
+                    &auth,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.code), Some(409), "{label}应返回 409: {err:#}");
+        }
+        assert_eq!(rewind_calls.load(Ordering::SeqCst), 0, "被拒绝的编辑不得触发 /rewind");
     }
 
     #[tokio::test]
