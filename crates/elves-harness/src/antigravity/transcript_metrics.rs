@@ -1,4 +1,4 @@
-//! AGY 会话统计只读当前原生转录：首次最多尾读 8 MiB，之后只消费完整追加行。
+//! AGY 会话统计只读当前原生转录；最小调用账本与有界费用明细分离。
 //! 不启动 CLI、不改写会话正文，按原生 step_index 去重模型调用，并旁路提取同一份追加记录中的压缩检查点。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -8,15 +8,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::local_store;
 use crate::session_metrics_cost as billing;
 
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_CAPACITY: usize = 64;
+const LEDGER_VERSION: u32 = 1;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
     users: BTreeMap<u64, (u64, String)>,
     checkpoint_origin: super::checkpoints::Origin,
@@ -25,10 +28,6 @@ struct Ledger {
     latest_checkpoint_step: Option<u64>,
     calls: BTreeMap<u64, (Option<u64>, Value)>,
     complete: bool,
-    carried: Value,
-    carried_by_user: BTreeMap<u64, Value>,
-    retired_step: Option<u64>,
-    saw_rewind: bool,
 }
 
 #[derive(Clone)]
@@ -36,18 +35,23 @@ pub(crate) struct Snapshot {
     pub turns: Vec<Value>,
     pub(super) checkpoints: Vec<super::checkpoints::Checkpoint>,
     pub usage: Value,
+    pub unassigned_usage: Value,
     pub last_context_usage: Option<(u64, Value)>,
     pub complete: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Cached {
+    version: u32,
+    identity: (u64, u64, u64),
     len: u64,
     modified: Option<SystemTime>,
     offset: u64,
-    tail: Vec<u8>,
-    ledger: Arc<Ledger>,
-    snapshot: Arc<Snapshot>,
+    prefix_hash: String,
+    skipping_line: bool,
+    ledger: Ledger,
+    #[serde(skip)]
+    snapshot: Option<Arc<Snapshot>>,
 }
 
 fn timestamp(value: &Value) -> u64 {
@@ -75,6 +79,29 @@ pub(crate) fn input(usage: &Value) -> Option<u64> {
                 .or_else(|| usage["cachedInputTokens"].as_u64())?,
         )
     }
+}
+
+/// 全文投影与增量采集共用字段口径：缺字段不补零，输入包含缓存，思考不重复计入输出。
+pub(super) fn planner_usage(entry: &Value) -> Value {
+    let uncached = entry["input_tokens"].as_u64();
+    let cached = entry["cache_read_tokens"].as_u64();
+    let output = entry["output_tokens"].as_u64();
+    let input = uncached.zip(cached).and_then(|(i, c)| i.checked_add(c));
+    let total = input.zip(output).and_then(|(i, o)| i.checked_add(o));
+    let model = entry["model"].as_str().map(local_store::split_model_effort)
+        .map(|(model, _)| model).unwrap_or_default();
+    json!({
+        "inputTokens":input, "uncachedInputTokens":uncached, "cachedReadTokens":cached,
+        "outputTokens":output, "totalTokens":total,
+        "thoughtTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens")),
+        "steps":1, "model":model, "lastObservedAtMs":timestamp(&entry["created_at"]),
+        "lastStepIndex":entry["step_index"], "lastStepTokens":total,
+        "billingParts":[billing::responses_part(&model,
+            &json!({"inputTokens":input,"outputTokens":output,"cachedInputTokens":cached,
+                "reasoningOutputTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens"))}),
+            true, &Value::Null)],
+        "billingComplete":total.is_some(), "source":"transcript",
+    })
 }
 
 /// 输入与缓存互斥；缺失字段保持未知，不能把一次不完整的调用当作零。
@@ -131,6 +158,14 @@ impl Ledger {
             return;
         };
         let kind = entry["type"].as_str().unwrap_or("");
+        if kind == "PLANNER_RESPONSE" && let Some(step) = entry["step_index"].as_u64() {
+            let at = timestamp(&entry["created_at"]);
+            let owner_at = self.users.range(..step).next_back().map(|(_, (at, _))| *at).unwrap_or(0);
+            let previous_at = self.calls.get(&step)
+                .and_then(|(_, u)| u["lastObservedAtMs"].as_u64()).unwrap_or(0);
+            // 回退复用 step 后，旧分支迟到的记录不能覆盖新调用，也不能污染检查点归属。
+            if at > 0 && (at < owner_at || at < previous_at) { return; }
+        }
         // 先于 checkpoint_origin.observe 处理 `/rewind` 后的 USER_INPUT 步骤号倒退：
         // 与 local_store 共用 is_user_input_rewind 口径，完整回卷 users/calls/checkpoints/manual_checkpoints
         // 及 checkpoint_origin.last_checkpoint 水位，确保回退后的新检查点与手动压缩基线均不丢失。
@@ -150,12 +185,10 @@ impl Ledger {
                     .filter(|&ts| ts > 0);
                 let new_ts = Some(timestamp(&entry["created_at"])).filter(|&ts| ts > 0);
                 if local_store::is_user_input_rewind(step, existing_ts, new_ts) {
-                    self.saw_rewind = true;
                     let _ = self.users.split_off(&step);
                     let _ = self.calls.split_off(&step);
                     let _ = self.checkpoints.split_off(&step);
                     let _ = self.manual_checkpoints.split_off(&step);
-                    let _ = self.carried_by_user.split_off(&step);
                     self.latest_checkpoint_step = [
                         self.checkpoints.keys().next_back().copied(),
                         self.manual_checkpoints.iter().next_back().copied(),
@@ -172,15 +205,10 @@ impl Ledger {
             Some(super::checkpoints::Boundary::Automatic(cp)) => {
                 self.latest_checkpoint_step = Some(self.latest_checkpoint_step.unwrap_or(0).max(cp.step));
                 self.checkpoints.insert(cp.step, cp);
-                // 仅用于前台增量刷新，最近 128 个边界与输入账本同限；完整历史不受此上限影响。
-                if self.checkpoints.len() > 128 { self.checkpoints.pop_first(); }
             }
             Some(super::checkpoints::Boundary::Manual) => {
                 if let Some(step) = entry["step_index"].as_u64() {
                     self.manual_checkpoints.insert(step);
-                    if self.manual_checkpoints.len() > 128 {
-                        self.manual_checkpoints.pop_first();
-                    }
                     self.latest_checkpoint_step = Some(self.latest_checkpoint_step.unwrap_or(0).max(step));
                 }
             }
@@ -209,42 +237,10 @@ impl Ledger {
                     )),
                 ),
             );
-            // 输入身份只需保留近期 128 条；旧模型调用继续计入会话累计，不保留旧消息正文。
-            while self.users.len() > 128 {
-                if let Some((old, _)) = self.users.pop_first() {
-                    self.carried_by_user.remove(&old);
-                }
-            }
+            // UI-002：只保存时间与正文指纹，但不能淘汰旧输入身份；回退和迟到补正仍需要它。
             return;
         }
-        if self.retired_step.is_some_and(|retired| step <= retired) {
-            return;
-        }
-        let uncached = entry["input_tokens"].as_u64();
-        let cached = entry["cache_read_tokens"].as_u64();
-        let output = entry["output_tokens"].as_u64();
-        let input = uncached.zip(cached).and_then(|(i, c)| i.checked_add(c));
-        let total = input.zip(output).and_then(|(i, o)| i.checked_add(o));
-        let model = entry["model"]
-            .as_str()
-            .map(local_store::split_model_effort)
-            .map(|(model, _)| model)
-            .unwrap_or_default();
-        let usage = json!({
-            "inputTokens":input, "uncachedInputTokens":uncached, "cachedReadTokens":cached,
-            "outputTokens":output, "totalTokens":total,
-            "thoughtTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens")),
-            "steps":1, "model":model, "lastObservedAtMs":at, "lastStepIndex":step,
-            "billingParts":[billing::responses_part(&model,
-                &json!({
-                    "inputTokens":input,
-                    "outputTokens":output,
-                    "cachedInputTokens":cached,
-                    "reasoningOutputTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens"))
-                }),
-                true, &Value::Null)],
-            "billingComplete":total.is_some(), "source":"transcript",
-        });
+        let usage = planner_usage(&entry);
         // 原生同一步骤的重复/补全记录替换原值，不追加成新的用量或计费项。
         // 旧步骤在新输入之后再次出现时仍保留原归属，不按日志追加顺序转移到新轮次。
         let owner = self
@@ -253,32 +249,30 @@ impl Ledger {
             .and_then(|(owner, _)| *owner)
             .or_else(|| self.users.range(..step).next_back().map(|(step, _)| *step));
         self.calls.insert(step, (owner, usage));
-        // 与费用明细的 2048 项上限一致；更早调用只保留计数，重复日志不再次累计。
-        while self.calls.len() > billing::MAX_PARTS {
-            let (old, (owner, usage)) = self.calls.pop_first().unwrap();
-            self.carried = carry(&self.carried, &usage);
-            if let Some(owner) = owner.filter(|owner| self.users.contains_key(owner)) {
-                let previous = self.carried_by_user.get(&owner).unwrap_or(&Value::Null);
-                self.carried_by_user.insert(owner, carry(previous, &usage));
+        // UI-002：2048 只限制费用明细，不能销毁调用的 step、归属和计数。
+        // 否则超过上限后回退会丢合法前缀，且复用 step 的新调用及旧调用补正会被拒绝。
+        if let Some((&boundary, _)) = self.calls.iter().rev().nth(billing::MAX_PARTS) {
+            let (_, usage) = self.calls.get_mut(&boundary).unwrap();
+            usage.as_object_mut().unwrap().remove("billingParts");
+            usage["billingComplete"] = json!(false);
+            // 补正很早的调用不会移动明细边界，也不能重新突破预算。
+            if step < boundary && let Some((_, usage)) = self.calls.get_mut(&step) {
+                usage.as_object_mut().unwrap().remove("billingParts");
+                usage["billingComplete"] = json!(false);
             }
-            self.retired_step = Some(old);
         }
     }
 
     fn snapshot(&self) -> Snapshot {
-        let mut groups: BTreeMap<u64, Vec<Value>> = self
-            .carried_by_user
-            .iter()
-            .map(|(owner, usage)| (*owner, vec![usage.clone()]))
-            .collect();
+        let mut groups: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
         let mut all = Vec::new();
-        if self.carried.is_object() {
-            all.push(self.carried.clone());
-        }
+        let mut unassigned = Vec::new();
         for (owner, usage) in self.calls.values() {
             all.push(usage.clone());
             if let Some(owner) = owner {
                 groups.entry(*owner).or_default().push(usage.clone());
+            } else {
+                unassigned.push(usage.clone());
             }
         }
         let turns = self
@@ -333,146 +327,343 @@ impl Ledger {
         let complete = self.complete && (self.calls.is_empty() || total(&usage).is_some());
         Snapshot {
             turns,
-            checkpoints: self.checkpoints.values().cloned().collect(),
+            // 展示侧只推最近 128 个检查点；账本保留旧边界，较深回退仍能恢复正确上下文基线。
+            checkpoints: self.checkpoints.values().rev().take(128).cloned()
+                .collect::<Vec<_>>().into_iter().rev().collect(),
             usage,
+            unassigned_usage: combine(&unassigned),
             last_context_usage,
             complete,
         }
     }
 }
 
-fn carry(previous: &Value, usage: &Value) -> Value {
-    let mut combined = combine(&if previous.is_object() {
-        vec![previous.clone(), usage.clone()]
-    } else {
-        vec![usage.clone()]
-    });
-    combined["billingParts"] = Value::Null;
-    combined["billingComplete"] = json!(false);
-    combined
-}
-
+#[cfg(test)]
 pub(crate) fn read(root: &Path, native_id: &str) -> std::io::Result<Option<Arc<Snapshot>>> {
-    let Some((path, _, _)) = local_store::find_metrics_transcript_file(root, native_id) else {
+    let Some((path, _, _)) = local_store::find_metrics_transcript_file_checked(root, native_id)? else {
         return Ok(None);
     };
     read_file(&path).map(Some)
 }
 
+pub(crate) fn read_persisted(
+    root: &Path, native_id: &str, directory: &Path,
+) -> std::io::Result<Option<Arc<Snapshot>>> {
+    let Some((path, _, _)) = local_store::find_metrics_transcript_file_checked(root, native_id)? else {
+        return Ok(None);
+    };
+    // UI-002：账本属于 Elves；绝不改写 CLI 转录。绝对源路径含实例根目录，防止跨实例同 ID 串用。
+    let path = std::fs::canonicalize(path)?;
+    let state = directory.join("antigravity-metrics")
+        .join(format!("{}.json", crate::hash(&path.to_string_lossy())));
+    read_cached(&path, Some(&state)).map(Some)
+}
+
+#[cfg(test)]
 pub(crate) fn read_file(path: &Path) -> std::io::Result<Arc<Snapshot>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    read_cached(path, None)
+}
+
+type CacheKey = (PathBuf, Option<PathBuf>);
+type CacheSlot = Arc<Mutex<Option<Cached>>>;
+type Cache = Mutex<HashMap<CacheKey, CacheSlot>>;
+
+fn cache() -> &'static Cache {
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_cached(path: &Path, state: Option<&Path>) -> std::io::Result<Arc<Snapshot>> {
+    let slot = {
+        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+        let key = (path.to_owned(), state.map(Path::to_owned));
+        if cache.len() >= CACHE_CAPACITY && !cache.contains_key(&key)
+            && let Some(old) = cache.iter().find(|(_, slot)| Arc::strong_count(slot) == 1)
+                .map(|(key, _)| key.clone())
+        {
+            cache.remove(&old);
+        }
+        cache.entry(key).or_insert_with(|| Arc::new(Mutex::new(None))).clone()
+    };
+    // 同源读取串行，跨源互不阻塞；淘汰不移除正在读取的 slot，旧请求不能覆盖较新游标。
+    let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let (next, snapshot) = advance(path, state, cached.as_ref())?;
+    *cached = Some(next);
+    Ok(snapshot)
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File) -> std::io::Result<(u64, u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(std::io::Error::other)?;
+    Ok((info.dwVolumeSerialNumber.into(), info.nFileIndexHigh.into(), info.nFileIndexLow.into()))
+}
+
+#[cfg(not(windows))]
+fn file_identity(file: &File) -> std::io::Result<(u64, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), 0, metadata.ino()))
+}
+
+fn prefix_digest(file: &mut File, len: u64) -> std::io::Result<Sha256> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut digest = Sha256::new();
+    let mut remaining = len;
+    let mut buffer = [0; 64 * 1024];
+    while remaining > 0 {
+        let n = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..n])?;
+        digest.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    Ok(digest)
+}
+
+fn advance(
+    path: &Path, state: Option<&Path>, cached: Option<&Cached>,
+) -> std::io::Result<(Cached, Arc<Snapshot>)> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
+    let identity = file_identity(&file)?;
     let (len, modified) = (metadata.len(), metadata.modified().ok());
-    let cached = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        .cloned();
-    if let Some(entry) = &cached
-        && entry.len == len
-        && entry.modified == modified
+    let restored = if cached.is_none() {
+        // 丢失、损坏或旧版本账本只触发重建，不能把它当成已覆盖整个原生文件。
+        state.and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice::<Cached>(&bytes).ok())
+    } else { None };
+    let previous = cached.or(restored.as_ref())
+        .filter(|c| c.version == LEDGER_VERSION && c.identity == identity && c.offset <= len);
+    let unchanged = previous.is_some_and(|c| c.len == len && c.modified == modified);
+    if unchanged && let Some(c) = cached
+        && c.offset == len && let Some(snapshot) = &c.snapshot
     {
-        return Ok(entry.snapshot.clone());
+        return Ok((c.clone(), snapshot.clone()));
     }
-    let mut offset = len.saturating_sub(MAX_READ_BYTES);
-    let mut used_cache = false;
-    let mut ledger = Arc::new(Ledger {
-        complete: offset == 0,
-        ..Default::default()
-    });
-    if let Some(entry) = cached
-        && len > entry.len
-        && len.saturating_sub(entry.offset) <= MAX_READ_BYTES
-    {
-        file.seek(SeekFrom::Start(
-            entry.offset.saturating_sub(entry.tail.len() as u64),
-        ))?;
-        let mut tail = vec![0; entry.tail.len()];
-        file.read_exact(&mut tail)?;
-        if tail == entry.tail {
-            offset = entry.offset;
-            ledger = entry.ledger;
-            used_cache = true;
+    // 身份、长度、mtime 或末尾指纹都不足以证明旧前缀未变。源改变或从磁盘恢复时
+    // 流式核对完整已消费前缀；只校验字节，不重复解析历史 JSON，也不长期保留正文。
+    let mut digest = if let Some(c) = previous { prefix_digest(&mut file, c.offset)? } else { Sha256::new() };
+    let valid = previous.is_some_and(|c| format!("{:x}", digest.clone().finalize()) == c.prefix_hash);
+    if !valid { digest = Sha256::new(); }
+    let mut next = if valid {
+        previous.unwrap().clone()
+    } else {
+        Cached {
+            version: LEDGER_VERSION, identity, len, modified, offset: 0,
+            prefix_hash: String::new(), skipping_line: false,
+            ledger: Ledger { complete: true, ..Default::default() }, snapshot: None,
         }
-    }
-    let read_window = |file: &mut File,
-                       start_offset: u64,
-                       ledger: &mut Arc<Ledger>|
-     -> std::io::Result<(u64, Vec<u8>)> {
-        let skip_first = if start_offset > 0 {
-            file.seek(SeekFrom::Start(start_offset - 1))?;
-            let mut previous = [0];
-            file.read_exact(&mut previous)?;
-            previous[0] != b'\n'
-        } else {
-            false
-        };
-        file.seek(SeekFrom::Start(start_offset))?;
-        let mut bytes = Vec::new();
-        file.take(len.saturating_sub(start_offset).min(MAX_READ_BYTES))
-            .read_to_end(&mut bytes)?;
-        let start = if skip_first {
-            bytes
-                .iter()
-                .position(|b| *b == b'\n')
-                .map_or(bytes.len(), |i| i + 1)
-        } else {
-            0
-        };
-        let end = bytes
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .map_or(start, |i| i + 1);
-        for line in bytes[start..end].split(|b| *b == b'\n') {
-            Arc::make_mut(ledger).consume(line);
-        }
-        Ok((
-            start_offset + end as u64,
-            bytes[end.saturating_sub(128)..end].to_vec(),
-        ))
     };
-    if used_cache {
-        Arc::make_mut(&mut ledger).saw_rewind = false;
+    next.len = len;
+    next.modified = modified;
+    // 每次后台读取从上次完整行继续，最多解析 8 MiB；文件不再追加也能补齐旧历史。
+    file.seek(SeekFrom::Start(next.offset))?;
+    let mut bytes = Vec::new();
+    (&mut file).take(len.saturating_sub(next.offset).min(MAX_READ_BYTES))
+        .read_to_end(&mut bytes)?;
+    let mut start = 0;
+    if next.skipping_line {
+        start = bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |i| i + 1);
+        next.skipping_line = start == bytes.len() && bytes.last() != Some(&b'\n');
     }
-    let (mut next_offset, mut next_tail) = read_window(&mut file, offset, &mut ledger)?;
-    // 增量消费缓存账本时若检测到 `/rewind` 步骤回退，从当前窗口起点完整重算一次，
-    // 彻底消除被废弃尾部遗留的 retired_step、carried 与 complete=false 脏状态。
-    if used_cache && ledger.saw_rewind {
-        let fresh_offset = len.saturating_sub(MAX_READ_BYTES);
-        ledger = Arc::new(Ledger {
-            complete: fresh_offset == 0,
-            ..Default::default()
-        });
-        (next_offset, next_tail) = read_window(&mut file, fresh_offset, &mut ledger)?;
+    let end = bytes.iter().rposition(|b| *b == b'\n').map_or(start, |i| i + 1);
+    for line in bytes[start..end].split(|b| *b == b'\n') {
+        next.ledger.consume(line);
     }
-    let snapshot = Arc::new(ledger.snapshot());
-    let entry = Cached {
-        len,
-        modified,
-        offset: next_offset,
-        tail: next_tail,
-        ledger,
-        snapshot: snapshot.clone(),
+    let consumed = if end == 0 && bytes.len() as u64 == MAX_READ_BYTES {
+        // 超过单行预算时明确记录缺口并跨段跳到行尾，不能死循环或把截断 JSON 当完整调用。
+        next.ledger.complete = false;
+        next.ledger.checkpoint_origin.invalidate_input();
+        next.skipping_line = true;
+        bytes.len()
+    } else {
+        end
     };
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= CACHE_CAPACITY && !cache.contains_key(path) {
-        cache.clear();
+    next.offset += consumed as u64;
+    digest.update(&bytes[..consumed]);
+    next.prefix_hash = format!("{:x}", digest.finalize());
+    let mut snapshot = next.ledger.snapshot();
+    if next.offset < len || next.skipping_line {
+        // 补扫期间仍提供最新一轮明细，但尾部小计不具有会话全覆盖证明。
+        let tail_start = len.saturating_sub(MAX_READ_BYTES);
+        file.seek(SeekFrom::Start(tail_start))?;
+        let mut tail = Vec::new();
+        (&mut file).take(MAX_READ_BYTES).read_to_end(&mut tail)?;
+        let start = if tail_start > 0 {
+            tail.iter().position(|b| *b == b'\n').map_or(tail.len(), |i| i + 1)
+        } else { 0 };
+        let end = tail.iter().rposition(|b| *b == b'\n').map_or(start, |i| i + 1);
+        let mut partial = Ledger::default();
+        for line in tail[start..end].split(|b| *b == b'\n') { partial.consume(line); }
+        snapshot = partial.snapshot();
+        snapshot.complete = false;
     }
-    // 同一文件并发读取时，先发起的旧快照不能覆盖已经缓存的新文件版本。
-    if cache
-        .get(path)
-        .is_none_or(|current| current.modified <= entry.modified)
+    // 校验解析时实际看到的字节，避免“先解析旧内容，后给新内容做哈希”的并发改写漏洞。
+    // 只在已消费范围外继续追加不撤销本次已确认进度，否则持续输出的大会话可能永远补不完。
+    let verified_hash = format!("{:x}", prefix_digest(&mut file, next.offset)?.finalize());
+    let after = file.metadata()?;
+    if after.len() < len || verified_hash != next.prefix_hash
+        || file_identity(&File::open(path)?)? != identity
     {
-        cache.insert(path.to_owned(), entry);
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "AGY 转录读取期间发生变化，请重试"));
     }
-    Ok(snapshot)
+    let snapshot = Arc::new(snapshot);
+    next.snapshot = Some(snapshot.clone());
+    if let Some(state) = state {
+        let bytes = serde_json::to_vec(&next).map_err(std::io::Error::other)?;
+        crate::settings::atomic_write(state, &bytes).map_err(std::io::Error::other)?;
+    }
+    Ok((next, snapshot))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    fn user(step: u64, text: &str, time: &str) -> Value {
+        json!({"type":"USER_INPUT","step_index":step,"created_at":time,"content":text})
+    }
+
+    fn call(step: u64, input: u64, output: u64) -> Value {
+        json!({"type":"PLANNER_RESPONSE","step_index":step,"created_at":"2026-12-06T00:10:01Z",
+            "model":"gemini-4-neon","input_tokens":input,"cache_read_tokens":0,"output_tokens":output})
+    }
+
+    fn consume(ledger: &mut Ledger, row: Value) {
+        ledger.consume(&serde_json::to_vec(&row).unwrap());
+    }
+
+    #[test]
+    fn ledger_rewind_after_billing_limit_preserves_prefix_and_accepts_reused_steps() {
+        for with_prefix in [false, true] {
+            let mut ledger = Ledger { complete: true, ..Default::default() };
+            consume(&mut ledger, user(0, "前缀", "2026-12-06T00:00:00Z"));
+            let start = if with_prefix {
+                consume(&mut ledger, call(1, 2, 1));
+                consume(&mut ledger, user(2, "旧分支", "2026-12-06T00:01:00Z"));
+                3
+            } else { 1 };
+            for step in start..start + billing::MAX_PARTS as u64 + 2 {
+                consume(&mut ledger, call(step, 2, 1));
+            }
+            assert_eq!(ledger.snapshot().usage["billingComplete"], false);
+            consume(&mut ledger, user(start - 1, "新分支", "2026-12-06T00:02:00Z"));
+            consume(&mut ledger, call(start, 10, 1));
+            let snapshot = ledger.snapshot();
+            assert!(snapshot.complete);
+            assert_eq!(total(&snapshot.usage), Some(if with_prefix { 14 } else { 11 }));
+            assert_eq!(snapshot.usage["steps"], if with_prefix { 2 } else { 1 });
+            // 冷重放和持久化恢复均不再依赖已经销毁的 carried/retired_step。
+            let restored: Ledger = serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+            assert_eq!(restored.snapshot().usage, snapshot.usage);
+        }
+    }
+
+    #[test]
+    fn ledger_old_call_correction_and_old_user_rewind_survive_detail_retirement() {
+        let mut ledger = Ledger { complete: true, ..Default::default() };
+        consume(&mut ledger, user(0, "起点", "2026-12-06T00:00:00Z"));
+        let mut incomplete = call(1, 2, 1);
+        incomplete.as_object_mut().unwrap().remove("cache_read_tokens");
+        consume(&mut ledger, incomplete);
+        for step in 2..billing::MAX_PARTS as u64 + 3 {
+            consume(&mut ledger, call(step, 2, 1));
+        }
+        assert!(!ledger.snapshot().complete);
+        consume(&mut ledger, call(1, 2, 1));
+        let repaired = ledger.snapshot();
+        assert!(repaired.complete, "补正旧调用的缺字段后可以恢复完整累计");
+        assert_eq!(total(&repaired.usage), Some((billing::MAX_PARTS as u64 + 2) * 3));
+        consume(&mut ledger, call(1, 2, 1));
+        assert_eq!(ledger.snapshot().usage, repaired.usage, "重复补正不能双算");
+        for i in 1..=140 {
+            consume(&mut ledger, user(3000 + i * 2, "后续", "2026-12-06T00:01:00Z"));
+            consume(&mut ledger, call(3001 + i * 2, 2, 1));
+        }
+        consume(&mut ledger, user(0, "重新开始", "2026-12-06T00:02:00Z"));
+        consume(&mut ledger, call(1, 10, 1));
+        assert_eq!(total(&ledger.snapshot().usage), Some(11), "超过 128 个输入仍可撤销旧分支");
+    }
+
+    #[test]
+    fn persisted_reader_completes_large_history_without_append_and_resumes_after_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let state = dir.path().join("state.json");
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "{}", user(0, "私密正文不入账本", "2026-12-06T00:00:00Z")).unwrap();
+        writeln!(file, "{}", call(1, 100, 10)).unwrap();
+        // 合法且有界的行跨越首次 8 MiB 解析预算，模拟大量工具/正文历史。
+        let filler = format!("{}\n", " ".repeat(1023));
+        for _ in 0..9 * 1024 { file.write_all(filler.as_bytes()).unwrap(); }
+        writeln!(file, "{}", call(2, 200, 20)).unwrap();
+        drop(file);
+        let (_, partial) = advance(&path, Some(&state), None).unwrap();
+        assert!(!partial.complete);
+        let persisted: Cached = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert!(persisted.offset > 0 && persisted.offset < persisted.len);
+        assert!(!std::fs::read_to_string(&state).unwrap().contains("私密正文不入账本"));
+        // 不携带内存状态，且文件完全不追加，仍按持久化进度继续补齐。
+        let (_, completed) = advance(&path, Some(&state), None).unwrap();
+        assert!(completed.complete);
+        assert_eq!(total(&completed.usage), Some(330));
+        assert_eq!(total(&read_cached(&path, Some(&state)).unwrap().usage), Some(330));
+        for i in 0..CACHE_CAPACITY + 2 {
+            let other = dir.path().join(format!("other-{i}.jsonl"));
+            std::fs::write(&other, b"\n").unwrap();
+            read_file(&other).unwrap();
+        }
+        let restored = read_cached(&path, Some(&state)).unwrap();
+        assert!(restored.complete);
+        assert_eq!(total(&restored.usage), Some(330));
+        let (_, restarted) = advance(&path, Some(&state), None).unwrap();
+        assert!(restarted.complete);
+        assert_eq!(restarted.usage, restored.usage);
+    }
+
+    #[test]
+    fn persisted_reader_detects_old_prefix_rewrite_even_when_tail_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let state = dir.path().join("state.json");
+        let first = format!("{}\n{}\n{}\n", user(0, "a", "2026-12-06T00:00:00Z"),
+            call(1, 100, 10), " ".repeat(1024));
+        std::fs::write(&path, &first).unwrap();
+        let (before, snapshot) = advance(&path, Some(&state), None).unwrap();
+        assert_eq!(total(&snapshot.usage), Some(110));
+        let rewritten = first.replace("\"input_tokens\":100", "\"input_tokens\":200");
+        std::fs::write(&path, format!("{rewritten}{}\n", call(2, 20, 2))).unwrap();
+        let (_, after) = advance(&path, Some(&state), Some(&before)).unwrap();
+        assert!(after.complete);
+        assert_eq!(total(&after.usage), Some(232));
+        let (_, cold) = advance(&path, Some(&state), None).unwrap();
+        assert_eq!(cold.usage, after.usage);
+        // 截断或原子替换均重建，旧全量不能残留。
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, format!("{}\n{}\n", user(0, "b", "2026-12-06T00:01:00Z"), call(1, 3, 1))).unwrap();
+        let (_, replaced) = advance(&path, Some(&state), None).unwrap();
+        assert_eq!(total(&replaced.usage), Some(4));
+    }
+
+    #[test]
+    fn persisted_reader_rebuilds_corrupt_state_and_propagates_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let state = dir.path().join("state.json");
+        std::fs::write(&path, format!("{}\n{}\n", user(0, "a", "2026-12-06T00:00:00Z"), call(1, 4, 1))).unwrap();
+        std::fs::write(&state, b"{broken").unwrap();
+        let (_, rebuilt) = advance(&path, Some(&state), None).unwrap();
+        assert!(rebuilt.complete);
+        assert_eq!(total(&rebuilt.usage), Some(5));
+        let blocked = dir.path().join("directory-not-file");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(advance(&path, Some(&blocked), None).is_err(), "持久化失败须报告，不能静默冒充已保存");
+    }
 
     #[test]
     fn ledger_prunes_rewound_steps_when_user_input_reuses_step_index() {

@@ -6,14 +6,14 @@ use serde_json::{Value, json};
 /// （或实测 ACP `usage_update` 对齐时间）可用来计算接近准确的耗时。超过 30 分钟视为异常跨度不采用。
 const MAX_CALCULATED_DURATION_MS: u64 = 30 * 60 * 1000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct NativeAnchor {
     step: u64,
     at: u64,
     user_hash: Option<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Origin {
     owner: Option<NativeAnchor>,
     manual: bool,
@@ -201,7 +201,7 @@ fn time(row: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Checkpoint {
     pub step: u64,
     at: u64,

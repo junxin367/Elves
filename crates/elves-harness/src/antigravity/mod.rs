@@ -44,7 +44,7 @@ const TURNS_DIR: &str = "antigravity-session-turns";
 //  v8 补齐官方 `/rewind` 后追加转录的 step_index 倒退截断语义，
 //  v9 补齐外部本地转录用户消息附带图片元数据的记录与编辑保留校验，
 //  v10 补齐托管轮次 collabAgentToolCall 子智能体身份与状态从本地转录回填）。
-const TRANSCRIPT_PROJECTION_VERSION: u8 = 10;
+const TRANSCRIPT_PROJECTION_VERSION: u8 = 11;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
@@ -2895,6 +2895,7 @@ impl Antigravity {
         let snapshot = if let Some(root) = root {
             let native_id = c.native_id.clone();
             let rewound_len = c.rewound_transcript_len;
+            let directory = self.directory.clone();
             tokio::task::spawn_blocking(move || {
                 if let Some(min_len) = rewound_len
                     && let Some((_, _, file_len)) =
@@ -2903,12 +2904,11 @@ impl Antigravity {
                 {
                     return Ok(None);
                 }
-                transcript_metrics::read(&root, &native_id)
+                transcript_metrics::read_persisted(&root, &native_id, &directory)
             })
             .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
+            .context("AGY Token 采集任务失败")?
+            .context("读取或保存 AGY Token 账本失败")?
         } else {
             None
         };
@@ -2975,24 +2975,22 @@ impl Antigravity {
             &c.model,
             now_ms(),
         );
-        if metrics.is_object() && let Some(snapshot) = snapshot {
-            if snapshot.complete {
-                if let Some(total) = transcript_metrics::total(&snapshot.usage)
-                    && metrics["totalTokens"].as_u64().is_none_or(|known| total >= known) {
-                    // 最终 ACP 回执可能先于 JSONL 落盘，迟到快照不能回退已经确认的会话累计。
-                    metrics["totalTokens"] = json!(total);
-                    metrics.as_object_mut().unwrap().remove("totalIncomplete");
-                    metrics["sessionTokens"] = json!({
-                        "inputTokens":snapshot.usage["inputTokens"],
-                        "outputTokens":snapshot.usage["outputTokens"],
-                        "cachedInputTokens":snapshot.usage["cachedReadTokens"],
-                        "reasoningTokens":snapshot.usage["thoughtTokens"],
-                    });
-                }
+        if metrics.is_object() {
+            let usage = snapshot.as_ref().filter(|s| s.complete)
+                .map(|s| reconciled_session_usage(&c.turns, s));
+            if let Some((usage, total)) = usage.and_then(|u| transcript_metrics::total(&u).map(|n| (u, n))) {
+                // UI-002：累计以完整有效分支为底，仅在同一输入范围有证据时覆盖实时回执；
+                // 不再对整会话取 max，回退及日志补正都允许累计下降。
+                metrics["totalTokens"] = json!(total);
+                metrics.as_object_mut().unwrap().remove("totalIncomplete");
+                metrics["sessionTokens"] = json!({
+                    "inputTokens":usage["inputTokens"],"outputTokens":usage["outputTokens"],
+                    "cachedInputTokens":usage["cachedReadTokens"],"reasoningTokens":usage["thoughtTokens"],
+                });
             } else {
-                // 首次尾读未覆盖完整会话时，累计量保持未知，不能把尾部小计显示成“总”。
                 metrics["totalTokens"] = Value::Null;
                 metrics["totalIncomplete"] = json!(true);
+                metrics.as_object_mut().unwrap().remove("sessionTokens");
             }
         }
         Ok(metrics)
@@ -5087,6 +5085,7 @@ impl Antigravity {
                     let mut actual = update.clone();
                     actual["lastObservedAtMs"] = json!(now);
                     actual["model"] = json!(c.model);
+                    actual["source"] = json!("usage-update");
                     // 原生缺少缓存字段时保留未知；不能把 normalizer 的占位零写入计费明细。
                     c.turns[idx]["_acpUsage"] = actual;
                 }
@@ -7615,7 +7614,11 @@ impl Antigravity {
                 .and_then(|c| c.turns.iter_mut().find(|t| t["id"] == turn_id)) else { return };
             match result {
                 Ok(value) => {
-                    if value["usage"].is_object() { turn["_promptUsage"] = value["usage"].clone(); }
+                    if value["usage"].is_object() {
+                        turn["_promptUsage"] = value["usage"].clone();
+                        turn["_agyPromptUsageResponses"] = json!(
+                            turn["_agyPromptUsageResponses"].as_u64().unwrap_or(0).saturating_add(1));
+                    }
                     if matches!(value["stopReason"].as_str(), Some("cancelled" | "canceled")) {
                         turn["_promptStop"] = value["stopReason"].clone();
                     }
@@ -7709,6 +7712,14 @@ impl Antigravity {
                 && projection::normalize_usage_update(&u).is_some()
             {
                 u["lastObservedAtMs"] = json!(now);
+                u["source"] = json!("prompt");
+                u["turnId"] = turn["id"].clone();
+                // UI-002：只给已确认单次 prompt 的最终回执授予本轮覆盖，旧存量数字和
+                // 多 prompt 共用轮次均不能靠取最大值冒充全轮；后者等待原生逐调用账本。
+                let single = turn["_agyPromptUsageResponses"].as_u64() == Some(1)
+                    && turn["items"].as_array().into_iter().flatten()
+                        .filter(|i| i["type"] == "userMessage").count() == 1;
+                u["promptScope"] = json!(if single { "single" } else { "unknown" });
                 if !c.model.is_empty() {
                     u["model"] = json!(c.model);
                 }
@@ -10894,7 +10905,7 @@ fn find_external_tail_start(prefix: &[Value], parsed_turns: &[Value]) -> Option<
 }
 
 /// 按原生输入的文本和时间归属匹配统计，不以数组长度或“最后一轮”猜测所属轮次。
-fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Value]) {
+fn match_usage_turns(saved_turns: &[Value], parsed_turns: &[Value]) -> BTreeMap<usize, Vec<usize>> {
     let mut inputs: HashMap<String, Vec<(u64, usize)>> = HashMap::new();
     for (index, turn) in saved_turns.iter().enumerate() {
         for item in turn["items"].as_array().into_iter().flatten().filter(|i| i["type"] == "userMessage") {
@@ -10907,8 +10918,8 @@ fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Va
             inputs.entry(crate::hash(&text)).or_default().push((at / 1000 * 1000, index));
         }
     }
-    let mut matched: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
-    for native in parsed_turns {
+    let mut matched: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (native_index, native) in parsed_turns.iter().enumerate() {
         if !native["_acpUsage"].is_object() { continue; }
         let at = native["turnStartedAtMs"].as_u64().unwrap_or(0);
         // 统计缓存只保留输入指纹，完整历史读取仍使用原生正文；不在 2 秒热路径长期复制用户消息。
@@ -10921,17 +10932,39 @@ fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Va
             crate::hash(text.trim())
         });
         let Some(candidates) = inputs.get(&fingerprint) else { continue };
-        let Some(latest) = candidates.iter().filter(|(start,_)| *start <= at).map(|(start,_)|*start).max() else { continue };
+        // UI-002：文本相同不代表同次输入；最多容忍两分钟 CLI 接收延迟，超过即保持未知。
+        // 也不越过下一轮的已确认输入，避免隔天“继续”等相同正文吸附到旧轮。
+        let Some(latest) = candidates.iter()
+            .filter(|(start,index)| *start <= at && at - *start <= 120_000
+                && saved_turns.get(index + 1).and_then(|t| t["turnStartedAtMs"].as_u64())
+                    .is_none_or(|next| at < next / 1000 * 1000))
+            .map(|(start,_)|*start).max() else { continue };
         let owners: HashSet<_> = candidates.iter().filter(|(start,_)| *start == latest).map(|(_,index)|*index).collect();
         if owners.len() == 1 {
-            matched.entry(*owners.iter().next().unwrap()).or_default().push(native["_acpUsage"].clone());
+            matched.entry(*owners.iter().next().unwrap()).or_default().push(native_index);
         }
     }
-    for (index, usages) in matched {
+    matched
+}
+
+fn usage_can_lead_transcript(turn: &Value) -> bool {
+    let usage = &turn["_acpUsage"];
+    if usage["source"] == "transcript" || usage["source"] == "usage-update"
+        || usage["promptScope"] == "unknown" { return false; }
+    let inputs = turn["items"].as_array().into_iter().flatten()
+        .filter(|i| i["type"] == "userMessage").count();
+    inputs == 1 && (turn["status"] == "inProgress"
+        || (usage["source"] == "prompt" && usage["promptScope"] == "single" && usage["turnId"] == turn["id"]))
+}
+
+fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Value]) {
+    for (index, native_indices) in match_usage_turns(saved_turns, parsed_turns) {
         let turn = &mut saved_turns[index];
-        let mut incoming = transcript_metrics::combine(&usages);
+        let mut incoming = transcript_metrics::combine(&native_indices.iter()
+            .map(|i| parsed_turns[*i]["_acpUsage"].clone()).collect::<Vec<_>>());
         let previous = &turn["_acpUsage"];
-        if let Some(previous_total) = transcript_metrics::total(previous)
+        if usage_can_lead_transcript(turn)
+            && let Some(previous_total) = transcript_metrics::total(previous)
             && transcript_metrics::total(&incoming).is_none_or(|total| total < previous_total) {
             continue;
         }
@@ -10945,6 +10978,28 @@ fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Va
         }
         turn["_acpUsage"] = incoming;
     }
+}
+
+/// 完整原生分支提供会话覆盖；实时用量只能替换匹配输入范围，不能用全会话较大值压住回退。
+fn reconciled_session_usage(saved_turns: &[Value], snapshot: &transcript_metrics::Snapshot) -> Value {
+    let mut replaced = HashSet::new();
+    let mut usages = Vec::new();
+    for (index, native_indices) in match_usage_turns(saved_turns, &snapshot.turns) {
+        let usage = &saved_turns[index]["_acpUsage"];
+        if usage_can_lead_transcript(&saved_turns[index]) && transcript_metrics::total(usage).is_some() {
+            replaced.extend(native_indices);
+            usages.push(usage.clone());
+        }
+    }
+    for (index, turn) in snapshot.turns.iter().enumerate() {
+        if !replaced.contains(&index) && turn["_acpUsage"].is_object() {
+            usages.push(turn["_acpUsage"].clone());
+        }
+    }
+    if snapshot.unassigned_usage.is_object() {
+        usages.push(snapshot.unassigned_usage.clone());
+    }
+    transcript_metrics::combine(&usages)
 }
 
 /// 剥离推送给前端的 item 中的内部 ACP 投影字段，与 `displayed_turn` 保持一致。
@@ -11170,6 +11225,54 @@ mod tests {
         assert!(saved.conversations["antigravity-after-edit"].deleted);
         assert!(!saved.conversations["antigravity-before-edit"].deleted);
         assert_eq!(saved.conversations["antigravity-before-edit"].title, "保留用户标题");
+    }
+
+    #[test]
+    fn agy_metrics_same_text_next_day_and_corrected_transcript_do_not_keep_stale_total() {
+        let mut saved = vec![json!({"id":"managed","turnStartedAtMs":1000,
+            "items":[{"type":"userMessage","content":[{"type":"text","text":"继续"}]}],
+            "_acpUsage":{"source":"transcript","totalTokens":900}})];
+        let mut native = json!({"id":"agy-local-turn-0","turnStartedAtMs":86_401_000,
+            "_metricsUserHash":crate::hash("继续"),
+            "_acpUsage":{"inputTokens":10,"uncachedInputTokens":10,"cachedReadTokens":0,
+                "outputTokens":1,"totalTokens":11,"source":"transcript"}});
+        sync_turn_usage_from_transcript(&mut saved, &[native.clone()]);
+        assert_eq!(saved[0]["_acpUsage"]["totalTokens"], 900, "隔天同文不能匹配旧轮");
+        native["turnStartedAtMs"] = json!(1000);
+        sync_turn_usage_from_transcript(&mut saved, &[native.clone()]);
+        assert_eq!(saved[0]["_acpUsage"]["totalTokens"], 11, "同身份原生补正可以降低错误累计");
+        saved[0]["_acpUsage"] = json!({"totalTokens":900});
+        sync_turn_usage_from_transcript(&mut saved, &[native.clone()]);
+        assert_eq!(saved[0]["_acpUsage"]["totalTokens"], 11, "无来源范围的旧存量数字也不能压住补正");
+        saved[0]["status"] = json!("inProgress");
+        saved[0]["_acpUsage"] = json!({"totalTokens":900,"source":"usage-update"});
+        sync_turn_usage_from_transcript(&mut saved, &[native]);
+        assert_eq!(saved[0]["_acpUsage"]["totalTokens"], 11, "单次通知不能冒充整轮累计");
+    }
+
+    #[tokio::test]
+    async fn agy_metrics_complete_native_branch_overrides_unmatched_old_totals_and_missing_source_is_unknown() {
+        let (dir, ag, _auth, rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let logs = dir.path().join("antigravity-cli/brain/audit/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let rows = [
+            json!({"type":"USER_INPUT","step_index":0,"created_at":"1970-01-01T00:00:01Z","content":"新分支"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"created_at":"1970-01-01T00:00:02Z",
+                "input_tokens":10,"cache_read_tokens":0,"output_tokens":1}),
+        ];
+        std::fs::write(logs.join("transcript_full.jsonl"), format!("{}\n", rows.map(|r| r.to_string()).join("\n"))).unwrap();
+        let mut c = ag.conversation("antigravity-audit").await.unwrap();
+        c.turns = vec![json!({"id":"old","turnStartedAtMs":1000,
+            "items":[{"type":"userMessage","content":[{"type":"text","text":"旧分支"}]}],
+            "_acpUsage":{"inputTokens":800,"cachedReadTokens":0,"outputTokens":100,"totalTokens":900}})].into();
+        let metrics = ag.session_metrics_from_root(c.clone(), Some(dir.path().to_owned())).await.unwrap();
+        assert_eq!(metrics["totalTokens"], 11, "完整有效分支不能被旧分支更大总数压住");
+        assert_ne!(metrics["totalIncomplete"], true);
+        let missing = ag.session_metrics_from_root(c, None).await.unwrap();
+        assert!(missing["totalTokens"].is_null(), "无原生覆盖证据时不把托管数字冒充会话全量");
+        assert_eq!(missing["turnTokens"], 900, "已确认本轮数字仍可单独保留");
+        assert_eq!(missing["totalIncomplete"], true);
+        rt.client.close().await;
     }
 
     #[test]
@@ -11432,10 +11535,17 @@ mod tests {
         completed.turns[0]["_acpUsage"] = json!({
             "inputTokens":210,"cachedReadTokens":45,"outputTokens":25,"totalTokens":280
         });
-        let before_log_flush = ag.session_metrics_from_root(completed, Some(dir.path().to_owned())).await.unwrap();
+        let before_log_flush = ag.session_metrics_from_root(completed.clone(), Some(dir.path().to_owned())).await.unwrap();
         assert_eq!(before_log_flush["turnTokens"], 280);
         assert_eq!(before_log_flush["totalTokens"], 280, "最终回执先于日志落盘时不能回退已确认累计");
         assert_eq!(before_log_flush["sessionTokens"]["inputTokens"], 255);
+        completed.turns[0]["status"] = json!("completed");
+        completed.turns[0]["_acpUsage"]["source"] = json!("prompt");
+        completed.turns[0]["_acpUsage"]["promptScope"] = json!("single");
+        let prompt_turn_id = completed.turns[0]["id"].clone();
+        completed.turns[0]["_acpUsage"]["turnId"] = prompt_turn_id;
+        let final_before_flush = ag.session_metrics_from_root(completed, Some(dir.path().to_owned())).await.unwrap();
+        assert_eq!(final_before_flush["totalTokens"], 280, "已完成且范围已确认的最终回执仍可先于日志");
         let second = "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":3,\"created_at\":\"1970-01-01T00:00:03Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":110,\"cache_read_tokens\":25,\"output_tokens\":15}\n";
         let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(second.as_bytes()).unwrap();

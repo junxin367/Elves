@@ -3039,6 +3039,17 @@ pub(crate) fn compute_session_metrics(
     let mut cumulative_total = Some(0u64);
     let mut has_turn_usage = false;
     for turn in turns {
+        // UI-002：某些轮次有数字不等于覆盖全会话。旧轮缺用量或解析出现缺口时，
+        // 保留可确认的本轮明细，但累计不能跳过缺口后继续宣称完整。
+        if turn["_agyUsageIncomplete"] == true
+            || (!turn["_acpUsage"].is_object() && turn["_agyNoModelUsage"] != true)
+        {
+            cumulative_total = None;
+            total_input = None;
+            total_output = None;
+            total_cached = None;
+            total_thought = None;
+        }
         if let Some(u) = turn.get("_acpUsage").filter(|v| v.is_object()) {
             let step_in = super::transcript_metrics::input(u);
             let cached = u["cachedReadTokens"]
@@ -3073,7 +3084,8 @@ pub(crate) fn compute_session_metrics(
                 "cachedInputTokens":total_cached,"reasoningTokens":total_thought});
         }
     }
-    if has_turn_usage && cumulative_total.is_none() {
+    if cumulative_total.is_none() {
+        metrics["totalTokens"] = Value::Null;
         metrics["totalIncomplete"] = json!(true);
     }
     if let Some(steps) = estimate_turn_steps(turn) {
@@ -3195,21 +3207,26 @@ pub(crate) fn aggregate_instance_acp_tokens(
     conversations: &BTreeMap<String, Value>,
 ) -> Value {
     let mut sessions = 0u64;
-    let mut input = 0u64;
-    let mut output = 0u64;
-    let mut cached = 0u64;
-    let mut thought = 0u64;
+    let mut input = Some(0u64);
+    let mut output = Some(0u64);
+    let mut cached = Some(0u64);
+    let mut thought = Some(0u64);
     for entry in conversations.values() {
         sessions += 1;
         let totals = entry.get("sessionTokens").filter(|value| value.is_object()).unwrap_or(entry);
-        input = input.saturating_add(totals["inputTokens"].as_u64().unwrap_or(0));
-        output = output.saturating_add(totals["outputTokens"].as_u64().unwrap_or(0));
-        cached = cached.saturating_add(totals["cachedInputTokens"].as_u64().unwrap_or(0));
-        thought = thought.saturating_add(totals["reasoningTokens"].as_u64().unwrap_or(0));
+        let add = |sum: Option<u64>, key: &str| {
+            if entry["totalIncomplete"] == true { None }
+            else { sum.zip(totals[key].as_u64()).and_then(|(a,b)| a.checked_add(b)) }
+        };
+        input = add(input, "inputTokens");
+        output = add(output, "outputTokens");
+        cached = add(cached, "cachedInputTokens");
+        thought = add(thought, "reasoningTokens");
     }
     json!({
         "sessions": sessions,
-        "totalTokens": input.saturating_add(output),
+        "totalTokens": input.zip(output).and_then(|(i,o)| i.checked_add(o)),
+        "totalIncomplete": input.is_none() || output.is_none(),
         "inputTokens": input,
         "outputTokens": output,
         "cachedInputTokens": cached,
@@ -3255,6 +3272,20 @@ mod generation_tests {
 #[cfg(test)]
 mod metrics_tests {
     use super::*;
+
+    #[test]
+    fn agy_metrics_missing_old_turn_keeps_current_usage_but_not_false_total() {
+        let turns = vec![json!({"id":"old","items":[{"type":"userMessage"}]}),
+            json!({"id":"current","_acpUsage":{"inputTokens":210,"cachedReadTokens":45,
+                "outputTokens":25,"totalTokens":280}})];
+        let metrics = compute_session_metrics(&turns, &Value::Null, "", 1000);
+        assert_eq!(metrics["turnTokens"], 280);
+        assert!(metrics["totalTokens"].is_null());
+        assert_eq!(metrics["totalIncomplete"], true);
+        let aggregate = aggregate_instance_acp_tokens(&BTreeMap::from([("session".into(), metrics)]));
+        assert!(aggregate["totalTokens"].is_null(), "实例本地汇总不能把未知会话补零");
+        assert_eq!(aggregate["totalIncomplete"], true);
+    }
 
     #[test]
     fn agy_metrics_context_updates_are_not_billable_tokens_or_model_steps() {

@@ -7,7 +7,7 @@
 //!   以及本地已落盘对话日志（`~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/brain/<id>/.system_generated/logs/transcript[_full].jsonl`）
 //!   仅涉及本机/WSL 本地文件，可直接读写，读写时严格校验路径边界与并发版本。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -35,31 +35,46 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 /// 逐级校验目标路径的所有中间目录与末级条目均不是符号链接或 Windows NTFS Junction（重解析点），
 /// 并通过 `canonicalize` 确认最终真实路径严格位于 `root` 之内，防止路径穿越。
 fn safe_descendant_path(root: &Path, components: &[&str]) -> Option<(PathBuf, std::fs::Metadata)> {
+    safe_descendant_path_checked(root, components).ok().flatten()
+}
+
+fn safe_descendant_path_checked(
+    root: &Path, components: &[&str],
+) -> std::io::Result<Option<(PathBuf, std::fs::Metadata)>> {
+    let optional = |result: std::io::Result<_>| match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
     if !root.is_absolute() || components.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon_root = match std::fs::canonicalize(root) {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let mut current = root.to_path_buf();
     let mut last_meta = None;
     for (idx, part) in components.iter().enumerate() {
         if part.is_empty() || matches!(*part, "." | "..") || part.contains(['/', '\\', '\0']) {
-            return None;
+            return Ok(None);
         }
         current.push(part);
-        let meta = std::fs::symlink_metadata(&current).ok()?;
+        let Some(meta) = optional(std::fs::symlink_metadata(&current))? else { return Ok(None); };
         if is_symlink_or_reparse(&meta) {
-            return None;
+            return Ok(None);
         }
         if idx + 1 < components.len() && !meta.is_dir() {
-            return None;
+            return Ok(None);
         }
         last_meta = Some(meta);
     }
-    let canon_target = std::fs::canonicalize(&current).ok()?;
+    let canon_target = std::fs::canonicalize(&current)?;
     if !canon_target.starts_with(&canon_root) {
-        return None;
+        return Ok(None);
     }
-    Some((current, last_meta?))
+    Ok(last_meta.map(|meta| (current, meta)))
 }
 
 /// Antigravity 三个官方产品形态对应的本地数据子目录（见官方 customization hooks 文档）。
@@ -1293,16 +1308,34 @@ pub(super) fn read_local_transcript_tail_state(
 }
 
 fn find_transcript_file(gemini_root: &Path, native_id: &str, max_bytes: Option<u64>) -> Option<(PathBuf, u64, u64)> {
+    find_transcript_file_checked(gemini_root, native_id, max_bytes, false).ok().flatten()
+}
+
+/// 统计采集必须区分没有源文件与权限/IO 失败；不能在无声降级后采信旧托管累计。
+pub(super) fn find_metrics_transcript_file_checked(
+    root: &Path, native_id: &str,
+) -> std::io::Result<Option<(PathBuf, u64, u64)>> {
+    find_transcript_file_checked(root, native_id, None, true)
+}
+
+fn find_transcript_file_checked(
+    gemini_root: &Path, native_id: &str, max_bytes: Option<u64>, report_errors: bool,
+) -> std::io::Result<Option<(PathBuf, u64, u64)>> {
     if !valid_native_id(native_id) || !gemini_root.is_absolute() {
-        return None;
+        return Ok(None);
     }
     let mut best: Option<(PathBuf, u64, u64)> = None;
     for dir in PRODUCT_DATA_DIRS {
         for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
-            let Some((candidate, meta)) = safe_descendant_path(
+            let candidate = safe_descendant_path_checked(
                 gemini_root,
                 &[dir, "brain", native_id, ".system_generated", "logs", filename],
-            ) else {
+            );
+            let Some((candidate, meta)) = (match candidate {
+                Ok(candidate) => candidate,
+                Err(error) if report_errors => return Err(error),
+                Err(_) => continue,
+            }) else {
                 continue;
             };
             if !meta.is_file() || meta.len() == 0 {
@@ -1324,7 +1357,7 @@ fn find_transcript_file(gemini_root: &Path, native_id: &str, max_bytes: Option<u
             break;
         }
     }
-    best
+    Ok(best)
 }
 
 pub(crate) enum LocalTranscriptRead {
@@ -1583,11 +1616,10 @@ fn parse_transcript_rows(
     let mut turns: Vec<Value> = Vec::new();
     let mut last_model = String::new();
     let mut last_effort = String::new();
-    let mut last_token_usage = Value::Null;
-    let mut cumulative_input = 0u64;
-    let mut cumulative_cached = 0u64;
-    let mut cumulative_output = 0u64;
-    let mut cumulative_thought = 0u64;
+    // UI-002：全文与热读共用调用规范化；按真实 step 去重，迟到补正保留第一次确认的轮次归属。
+    let mut usage_calls: BTreeMap<u64, (usize, Value)> = BTreeMap::new();
+    let mut usage_inputs = BTreeMap::new();
+    let mut usage_complete = true;
     let mut notices = super::task_notices::TaskNotices::default();
     let mut subagent_observer = super::subagents::SubagentObserver::default();
     let mut origin = super::checkpoints::Origin::default();
@@ -1602,6 +1634,7 @@ fn parse_transcript_rows(
 
     for row in rows {
         let Some((line_idx, entry)) = row else {
+            usage_complete = false;
             notices.interrupt();
             subagent_observer.interrupt();
             origin.invalidate_input();
@@ -1618,6 +1651,21 @@ fn parse_transcript_rows(
             .unwrap_or(0);
         let entry_type = entry["type"].as_str().unwrap_or("");
         let source = entry["source"].as_str().unwrap_or("");
+        if (entry_type == "USER_INPUT" || entry_type == "PLANNER_RESPONSE" || source == "USER")
+            && !entry["step_index"].is_u64()
+        {
+            usage_complete = false;
+        }
+        if (entry_type == "USER_INPUT" || source == "USER") && entry["step_index"].is_u64() {
+            usage_inputs.insert(step_index, ts_ms);
+        }
+        if entry_type == "PLANNER_RESPONSE" && ts_ms > 0
+            && (usage_inputs.range(..step_index).next_back().is_some_and(|(_, at)| ts_ms < *at)
+                || usage_calls.get(&step_index)
+                    .and_then(|(_, u)| u["lastObservedAtMs"].as_u64()).is_some_and(|at| ts_ms < at))
+        {
+            continue;
+        }
         let boundary = origin.observe(&entry);
         if let Some(super::checkpoints::Boundary::Update(update)) = &boundary
             && let Some(cp) = checkpoints.last_mut().filter(|cp| cp.step == update.step)
@@ -1786,47 +1834,7 @@ fn parse_transcript_rows(
                         last_effort = effort;
                     }
                 }
-                let uncached_input = entry["input_tokens"].as_u64().unwrap_or(0);
-                let cache_read = entry["cache_read_tokens"].as_u64().unwrap_or(0);
-                let output_tokens = entry["output_tokens"].as_u64().unwrap_or(0);
-                let thought_tokens = entry["thinking_tokens"]
-                    .as_u64()
-                    .or_else(|| entry["thought_tokens"].as_u64())
-                    .unwrap_or(0);
-                let step_input = uncached_input.saturating_add(cache_read);
-                let step_total = step_input.saturating_add(output_tokens);
-                if step_total > 0 {
-                    cumulative_input = cumulative_input.saturating_add(step_input);
-                    cumulative_cached = cumulative_cached.saturating_add(cache_read);
-                    cumulative_output = cumulative_output.saturating_add(output_tokens);
-                    cumulative_thought = cumulative_thought.saturating_add(thought_tokens);
-                    let cumulative_total = cumulative_input.saturating_add(cumulative_output);
-                    let mut lu = json!({
-                        "last": {
-                            "totalTokens": step_total,
-                            "inputTokens": step_input,
-                            "uncachedInputTokens": uncached_input,
-                            "cachedInputTokens": cache_read,
-                            "outputTokens": output_tokens,
-                            "reasoningOutputTokens": thought_tokens,
-                        },
-                        "total": {
-                            "totalTokens": cumulative_total,
-                            "inputTokens": cumulative_input,
-                            "cachedInputTokens": cumulative_cached,
-                            "outputTokens": cumulative_output,
-                            "reasoningOutputTokens": cumulative_thought,
-                        }
-                    });
-                    if let Some(window) = known_antigravity_context_window(&last_model) {
-                        lu["modelContextWindow"] = json!(window);
-                        lu["modelContextWindowSource"] = json!({
-                            "kind": "model-default",
-                            "key": last_model,
-                        });
-                    }
-                    last_token_usage = lu;
-                }
+                let call_usage = super::transcript_metrics::planner_usage(&entry);
 
                 let thinking = entry["thinking"]
                     .as_str()
@@ -1839,10 +1847,6 @@ fn parse_transcript_rows(
                 let tool_calls = entry["tool_calls"]
                     .as_array()
                     .filter(|calls| !calls.is_empty());
-
-                if thinking.is_none() && content.is_none() && tool_calls.is_none() && step_total == 0 {
-                    continue;
-                }
 
                 if turns.is_empty() {
                     turns.push(json!({
@@ -1857,55 +1861,19 @@ fn parse_transcript_rows(
                     }));
                 }
                 let turn_idx = turns.len() - 1;
+                if let Some(step) = entry["step_index"].as_u64() {
+                    let owner = usage_calls.get(&step).map_or(turn_idx, |(owner, _)| *owner);
+                    usage_calls.insert(step, (owner, call_usage));
+                } else {
+                    // 物理行号可以作为展示 ID，但不能冒充原生调用身份参与累计。
+                    usage_complete = false;
+                }
                 let turn = turns.last_mut().unwrap();
                 if ts_ms > 0 {
                     // PLANNER_RESPONSE.created_at 是请求开始时间，不能倒推首 Token 或实际完成时间。
                     turn["completedAt"] = json!(ts_ms);
                     turn["turnCompletedAtMs"] = json!(ts_ms);
                 }
-                let prev = turn.get("_acpUsage").cloned().unwrap_or_else(|| json!({}));
-                let prev_steps = prev["steps"].as_u64().unwrap_or(0);
-                let prev_in = prev["inputTokens"].as_u64().unwrap_or(0);
-                let prev_uncached = prev["uncachedInputTokens"].as_u64().unwrap_or(0);
-                let prev_cached = prev["cachedReadTokens"].as_u64().unwrap_or(0);
-                let prev_out = prev["outputTokens"].as_u64().unwrap_or(0);
-                let prev_thought = prev["thoughtTokens"].as_u64().unwrap_or(0);
-                let prev_total = prev["totalTokens"].as_u64().unwrap_or(0);
-                // 用户要求按实际模型拆分本轮费用；保留每次原生调用，不能用最后一次模型覆盖前面的调用。
-                let mut billing_parts = prev["billingParts"].as_array().cloned().unwrap_or_default();
-                let mut billing_complete = prev["billingComplete"] != false;
-                if billing_parts.len() < crate::session_metrics_cost::MAX_PARTS {
-                    let actual_model = entry["model"].as_str()
-                        .map(|model| split_model_effort(model).0).unwrap_or_default();
-                    let input = entry["input_tokens"].as_u64().zip(entry["cache_read_tokens"].as_u64())
-                        .and_then(|(input, cached)| input.checked_add(cached));
-                    billing_parts.push(crate::session_metrics_cost::responses_part(
-                        &actual_model,
-                        &json!({"inputTokens":input,"outputTokens":entry["output_tokens"],
-                            "cachedInputTokens":entry["cache_read_tokens"],
-                            "reasoningOutputTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens"))}),
-                        true,
-                        &Value::Null,
-                    ));
-                } else {
-                    billing_complete = false;
-                }
-                turn["_acpUsage"] = json!({
-                    "steps": prev_steps.saturating_add(1),
-                    "inputTokens": prev_in.saturating_add(step_input),
-                    "uncachedInputTokens": prev_uncached.saturating_add(uncached_input),
-                    "cachedReadTokens": prev_cached.saturating_add(cache_read),
-                    "outputTokens": prev_out.saturating_add(output_tokens),
-                    "thoughtTokens": prev_thought.saturating_add(thought_tokens),
-                    "totalTokens": prev_total.saturating_add(step_total),
-                    "lastObservedAtMs": if ts_ms > 0 { json!(ts_ms) } else { prev["lastObservedAtMs"].clone() },
-                    "lastStepTokens": step_total,
-                    "lastStepIndex": step_index,
-                    "source": "transcript",
-                    "model": if !last_model.is_empty() { json!(last_model) } else { prev["model"].clone() },
-                    "billingParts": billing_parts,
-                    "billingComplete": billing_complete,
-                });
                 let items = turn["items"].as_array_mut().unwrap();
                 if let Some(thought) = thinking {
                     items.push(json!({
@@ -2083,6 +2051,38 @@ fn parse_transcript_rows(
         subagent_observer.observe(native_id, &entry, ts_ms, &mut turns);
     }
 
+    let mut groups: BTreeMap<usize, Vec<Value>> = BTreeMap::new();
+    for (owner, usage) in usage_calls.values() {
+        groups.entry(*owner).or_default().push(usage.clone());
+    }
+    for (index, turn) in turns.iter_mut().enumerate() {
+        if let Some(usages) = groups.get(&index) {
+            turn["_acpUsage"] = super::transcript_metrics::combine(usages);
+        } else if usage_complete {
+            turn["_agyNoModelUsage"] = json!(true);
+        }
+        if !usage_complete { turn["_agyUsageIncomplete"] = json!(true); }
+    }
+    let all = super::transcript_metrics::combine(
+        &usage_calls.values().map(|(_, u)| u.clone()).collect::<Vec<_>>());
+    let mut last_token_usage = Value::Null;
+    if let Some((_, last)) = usage_calls.values().next_back()
+        && let Some(total) = super::transcript_metrics::total(last).filter(|n| *n > 0)
+    {
+        last_token_usage = json!({
+            "last":{"totalTokens":total,"inputTokens":last["inputTokens"],
+                "uncachedInputTokens":last["uncachedInputTokens"],"cachedInputTokens":last["cachedReadTokens"],
+                "outputTokens":last["outputTokens"],"reasoningOutputTokens":last["thoughtTokens"]},
+            "total":{"totalTokens":if usage_complete { all["totalTokens"].clone() } else { Value::Null },
+                "inputTokens":all["inputTokens"],"cachedInputTokens":all["cachedReadTokens"],
+                "outputTokens":all["outputTokens"],"reasoningOutputTokens":all["thoughtTokens"]},
+        });
+    }
+    if let Some(window) = known_antigravity_context_window(&last_model) {
+        if !last_token_usage.is_object() { last_token_usage = json!({}); }
+        last_token_usage["modelContextWindow"] = json!(window);
+        last_token_usage["modelContextWindowSource"] = json!({"kind":"model-default","key":last_model});
+    }
     LocalTranscript {
         turns,
         background_tasks: notices.tasks,
@@ -2937,6 +2937,35 @@ mod tests {
         assert!(trailing.turns[0].get("error").is_none(), "文件末尾有错误记录也不能猜测整轮已失败");
         assert_eq!(trailing.turns[0]["items"][0]["nativeMessage"], raw);
         assert_eq!(trailing.turns[0]["items"][0]["nativeDetails"], json!(["detail"]));
+    }
+
+    #[test]
+    fn agy_metrics_full_history_deduplicates_and_repairs_usage_without_changing_owner() {
+        let rows = [
+            json!({"type":"USER_INPUT","step_index":0,"content":"a"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"input_tokens":100,"output_tokens":10}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"input_tokens":100,"cache_read_tokens":20,"output_tokens":10}),
+            json!({"type":"USER_INPUT","step_index":2,"content":"b"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"input_tokens":200,"cache_read_tokens":20,"output_tokens":10}),
+            json!({"type":"PLANNER_RESPONSE","step_index":3,"input_tokens":10,"cache_read_tokens":0,"output_tokens":1}),
+        ];
+        let parsed = parse_transcript_jsonl(&rows.map(|r| r.to_string()).join("\n"), "test");
+        assert_eq!(parsed.turns[0]["_acpUsage"]["totalTokens"], 230);
+        assert_eq!(parsed.turns[0]["_acpUsage"]["steps"], 1);
+        assert_eq!(parsed.turns[1]["_acpUsage"]["totalTokens"], 11);
+        assert_eq!(parsed.token_usage["total"]["totalTokens"], 241);
+        let incomplete = parse_transcript_jsonl(concat!(
+            "{\"type\":\"USER_INPUT\",\"step_index\":0,\"content\":\"a\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"step_index\":1,\"input_tokens\":100,\"output_tokens\":10}\n",
+        ), "test");
+        assert!(incomplete.turns[0]["_acpUsage"]["totalTokens"].is_null());
+        assert!(incomplete.turns[0]["_acpUsage"]["cachedReadTokens"].is_null());
+        let missing_step = parse_transcript_jsonl(concat!(
+            "{\"type\":\"USER_INPUT\",\"step_index\":0,\"content\":\"a\"}\n",
+            "{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":100,\"cache_read_tokens\":0,\"output_tokens\":10}\n",
+        ), "test");
+        assert_eq!(missing_step.turns[0]["_agyUsageIncomplete"], true);
+        assert!(missing_step.turns[0]["_acpUsage"].is_null(), "物理行号不能用来伪造调用身份");
     }
 
     #[test]
