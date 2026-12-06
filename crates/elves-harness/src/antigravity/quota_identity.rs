@@ -425,6 +425,16 @@ impl Antigravity {
         config: &EnvConfig,
         observation: Option<(&str, Option<String>, Option<&str>, bool)>,
     ) -> Identity {
+        self.observe_quota_identity(config, observation).await.0
+    }
+
+    /// 在持锁协调当前账号后原子应用 `observation`，并返回 `(最新 Identity, observation 的预期 scope 是否命中当前账号)`；
+    /// 供异步额度/等级探测路径区分「本轮观测提升待定 scope」与「探测期间外部并发切号导致观测被拒」。
+    pub(super) async fn observe_quota_identity(
+        &self,
+        config: &EnvConfig,
+        observation: Option<(&str, Option<String>, Option<&str>, bool)>,
+    ) -> (Identity, bool) {
         let id = config.instance_id();
         let gate = self.lock(&format!("quota-identity:{id}")).await;
         let _guard = gate.lock().await;
@@ -547,6 +557,9 @@ impl Antigravity {
             .unwrap_or_else(|_| (Identity::new(config, None), false, false, None, None));
         let prev_scope_before_observe = account.scope.clone();
         let was_signed_out = account.signed_out;
+        let scope_matched = observation
+            .as_ref()
+            .is_some_and(|(scope, ..)| *scope == account.scope);
         let updated = if let Some((scope, who, tier, logout)) = observation
             && scope == account.scope
         {
@@ -628,6 +641,6 @@ impl Antigravity {
                 &serde_json::json!({}),
             );
         }
-        account
+        (account, scope_matched)
     }
 }

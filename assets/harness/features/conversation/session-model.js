@@ -468,7 +468,31 @@ export function isMissingThreadErrorForSession(error, id, mode = "side", thread 
   if (error?.reason === "side_thread_expired") return mode === "side";
   if (code === 404) {
     if (error?.readThreadId !== id && !missing.some(match => match[2] === id)) return false;
-    return missing.some(match => match[2] === id) || message.includes("会话已关闭或不存在");
+    // agy 1.5.20/1.5.23 对未知 sessionId 统一返回 -32002（后端映射为 404）；
+    // 仅在归属当前 antigravity 会话（兼容 rebind 后的 thread.nativeId）且文案未指向其他会话 ID 时判为会话缺失，不误判普通裸 404。
+    let isAntigravityMissing = false;
+    if (id.startsWith("antigravity-")
+      && /(?:session not found|trajectory not found|conversation\s+["']?[^"'\s]+["']?\s+not found)/i.test(message)) {
+      const candidateIds = new Set([id]);
+      if (id.startsWith("antigravity-agent-")) {
+        const sep = id.indexOf("__");
+        if (sep >= 0 && sep + 2 < id.length) candidateIds.add(id.slice(sep + 2));
+      } else {
+        const suffix = id.slice("antigravity-".length);
+        if (suffix) candidateIds.add(suffix);
+      }
+      if (typeof thread?.nativeId === "string" && thread.nativeId.trim()) {
+        candidateIds.add(thread.nativeId.trim());
+      }
+      const mentioned = [
+        ...message.matchAll(/(?:session not found:|trajectory not found:)\s*["']?([^"'\s,;)]+)/gi),
+        ...message.matchAll(/conversation\s+["']?([^"'\s,;)]+)["']?\s+not found/gi),
+      ]
+        .map(match => match[1].replace(/[.:]+$/, ""))
+        .filter(Boolean);
+      isAntigravityMissing = !mentioned.length || mentioned.some(token => candidateIds.has(token));
+    }
+    return missing.some(match => match[2] === id) || message.includes("会话已关闭或不存在") || isAntigravityMissing;
   }
   return false;
 }

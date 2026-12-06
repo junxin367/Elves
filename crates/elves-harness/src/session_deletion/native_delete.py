@@ -1,5 +1,6 @@
 """所属 WSL 用户的原生会话删除器。只处理明确 UUID 及原生关联记录，不删除工作区。"""
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -259,11 +260,17 @@ def agy_native_data_exists(root, sid):
 
 
 def agy_residue_exists(root, sid):
-    # 是否有 brain/<id> 或 annotations/<id>.pbtxt 残留。
+    # 是否有 brain/<id>、annotations/<id>.pbtxt 或 conversations_precompact/<id>.* 残留。
     return any(
         safe(root, product + tail).exists()
         for product in PRODUCTS
-        for tail in ("/brain/" + sid, "/annotations/" + sid + ".pbtxt")
+        for tail in (
+            "/brain/" + sid,
+            "/annotations/" + sid + ".pbtxt",
+            "/conversations_precompact/" + sid + ".db",
+            "/conversations_precompact/" + sid + ".db-wal",
+            "/conversations_precompact/" + sid + ".db-shm",
+        )
     )
 
 
@@ -272,13 +279,14 @@ def scan_brain_tree(root_dir, file_counter):
     tree_files = 0
     tree_dirs = 0
 
-    def walk(current_dir, rel_prefix):
+    def walk(current_dir, rel_prefix, dir_mode):
         nonlocal tree_files, tree_dirs
         tree_dirs += 1
         rel_bytes = rel_prefix.encode("utf-8")
         hasher.update(b"D")
         hasher.update(len(rel_bytes).to_bytes(8, "little"))
         hasher.update(rel_bytes)
+        hasher.update(f":{dir_mode}".encode("ascii"))
 
         child_dirs = []
         child_files = []
@@ -289,13 +297,13 @@ def scan_brain_tree(root_dir, file_counter):
                 require(not entry.is_symlink(), "会话数据包含符号链接，未删除")
                 st = entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(st.st_mode):
-                    child_dirs.append((name, entry.path))
+                    child_dirs.append((name, entry.path, stat.S_IMODE(st.st_mode)))
                 else:
                     require(stat.S_ISREG(st.st_mode), "会话目录包含特殊文件")
-                    child_files.append((name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+                    child_files.append((name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, stat.S_IMODE(st.st_mode)))
 
         child_files.sort(key=lambda item: item[0])
-        for name, dev, ino, size, mtime_ns in child_files:
+        for name, dev, ino, size, mtime_ns, mode in child_files:
             file_counter[0] += 1
             require(file_counter[0] <= 100000, "会话文件数量过多")
             tree_files += 1
@@ -304,34 +312,71 @@ def scan_brain_tree(root_dir, file_counter):
             hasher.update(b"F")
             hasher.update(len(child_bytes).to_bytes(8, "little"))
             hasher.update(child_bytes)
-            hasher.update(f"{dev}:{ino}:{size}:{mtime_ns}".encode("ascii"))
+            hasher.update(f"{dev}:{ino}:{size}:{mtime_ns}:{mode}".encode("ascii"))
 
         child_dirs.sort(key=lambda item: item[0])
-        for name, child_path in child_dirs:
+        for name, child_path, child_mode in child_dirs:
             child_rel = name if not rel_prefix else rel_prefix + "/" + name
-            walk(child_path, child_rel)
+            walk(child_path, child_rel, child_mode)
 
-    walk(str(root_dir), "")
+    root_st = os.lstat(str(root_dir))
+    require(not stat.S_ISLNK(root_st.st_mode) and stat.S_ISDIR(root_st.st_mode), "会话目录状态异常，未删除")
+    walk(str(root_dir), "", stat.S_IMODE(root_st.st_mode))
     return {"files": tree_files, "directories": tree_dirs, "sha256": hasher.hexdigest()}
 
 
-def remove_tree_no_follow(target):
-    require(not target.is_symlink(), "会话数据包含符号链接，未删除")
-    if not target.exists():
-        return
-    if not target.is_dir():
-        target.unlink()
-        return
-    with os.scandir(target) as entries:
-        children = list(entries)
-    for entry in children:
-        require(not entry.is_symlink(), "会话数据包含符号链接，未删除")
-        child = Path(entry.path)
-        if entry.is_dir(follow_symlinks=False):
-            remove_tree_no_follow(child)
+def _open_dir_nofollow(name, dir_fd=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        if dir_fd is None:
+            return os.open(name, flags)
+        return os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("会话数据包含符号链接，未删除") from exc
+        raise
+
+
+def _remove_dir_fd(dir_fd):
+    st = os.fstat(dir_fd)
+    require(stat.S_ISDIR(st.st_mode), "会话目录状态异常，未删除")
+    need_bits = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+    if (st.st_mode & need_bits) != need_bits:
+        os.fchmod(dir_fd, stat.S_IMODE(st.st_mode) | need_bits)
+    for name in os.listdir(dir_fd):
+        child_st = os.lstat(name, dir_fd=dir_fd)
+        require(not stat.S_ISLNK(child_st.st_mode), "会话数据包含符号链接，未删除")
+        if stat.S_ISDIR(child_st.st_mode):
+            child_fd = _open_dir_nofollow(name, dir_fd=dir_fd)
+            try:
+                _remove_dir_fd(child_fd)
+            finally:
+                os.close(child_fd)
+            os.rmdir(name, dir_fd=dir_fd)
         else:
-            child.unlink()
-    target.rmdir()
+            os.unlink(name, dir_fd=dir_fd)
+
+
+def remove_tree_no_follow(target):
+    # Linux/WSL 就地删除必须全程使用 O_NOFOLLOW + dir_fd，彻底消除 lstat/chmod/scandir 间的符号链接 TOCTOU 窗口。
+    path_str = str(target)
+    try:
+        st = os.lstat(path_str)
+    except FileNotFoundError:
+        return
+    require(not stat.S_ISLNK(st.st_mode), "会话数据包含符号链接，未删除")
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(path_str)
+        return
+    try:
+        fd = _open_dir_nofollow(path_str)
+    except FileNotFoundError:
+        return
+    try:
+        _remove_dir_fd(fd)
+    finally:
+        os.close(fd)
+    os.rmdir(path_str)
 
 
 def prepare(backend, root, sid, check_idle=True, extra_ids=None):
@@ -425,7 +470,13 @@ def prepare(backend, root, sid, check_idle=True, extra_ids=None):
                 require(not check_idle or idle, "会话或关联子会话仍在执行或状态未知")
                 if check_idle:
                     for product in PRODUCTS:
-                        paths += [product + "/brain/" + current, product + "/annotations/" + current + ".pbtxt"]
+                        paths += [
+                            product + "/brain/" + current,
+                            product + "/annotations/" + current + ".pbtxt",
+                            product + "/conversations_precompact/" + current + ".db",
+                            product + "/conversations_precompact/" + current + ".db-wal",
+                            product + "/conversations_precompact/" + current + ".db-shm",
+                        ]
                 continue
             owners = []
             for product in PRODUCTS:
@@ -456,6 +507,7 @@ def prepare(backend, root, sid, check_idle=True, extra_ids=None):
             require(not check_idle or idle, "会话或关联子会话仍在执行或状态未知")
             if check_idle:
                 paths += [product + "/conversations/" + current + ext for ext in (".db", ".db-wal", ".db-shm", ".pb")]
+                paths += [product + "/conversations_precompact/" + current + ext for ext in (".db", ".db-wal", ".db-shm")]
                 paths += [product + "/brain/" + current, product + "/annotations/" + current + ".pbtxt"]
         if not check_idle:
             # 轻量 discover 跳过数千个 brain/ 文件遍历与大索引解析，仅返回关联范围与忙闲状态。
@@ -656,7 +708,7 @@ def execute(root, plan, progress, executable=None):
         if plan["backend"] == "antigravity":
             # 清理本进程 BEGIN EXCLUSIVE 在 WAL 模式下新建立的伴随 -wal/-shm，避免主 .db 删除后残留导致 verify 失败。
             for relative in plan["paths"]:
-                if (relative.endswith(".db-wal") or relative.endswith(".db-shm")) and relative not in plan["files"]:
+                if "/conversations/" in relative and (relative.endswith(".db-wal") or relative.endswith(".db-shm")) and relative not in plan["files"]:
                     side = safe(root, relative)
                     if side.exists():
                         side.unlink()

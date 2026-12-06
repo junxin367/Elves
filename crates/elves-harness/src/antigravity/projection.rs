@@ -614,6 +614,10 @@ pub(crate) fn apply_session_update(
                 .as_ref()
                 .and_then(|item| item["_agySubagentNativeId"].as_str())
                 .map(str::to_owned);
+            let prev_tool_status = existing
+                .as_ref()
+                .and_then(|item| item["status"].as_str())
+                .map(str::to_owned);
             let prev_has_question_answers = existing
                 .as_ref()
                 .and_then(|item| item.get("questionAnswers"))
@@ -669,8 +673,12 @@ pub(crate) fn apply_session_update(
                 effect.related_threads_changed = true;
             }
             if projected["type"] == "dynamicToolCall"
-                && matches!(projected["tool"].as_str(), Some("manage_subagents" | "send_message"))
-                && projected["status"] == "completed"
+                && ((matches!(
+                    projected["tool"].as_str(),
+                    Some("manage_subagents" | "send_message")
+                ) && projected["status"] == "completed")
+                    || (projected["tool"].as_str() == Some("run_workflow")
+                        && projected["status"].as_str() != prev_tool_status.as_deref()))
             {
                 effect.related_threads_changed = true;
             }
@@ -1011,7 +1019,10 @@ fn resolve_acp_tool_name(
         return "read_url_content".to_owned();
     }
     if kind == "edit" {
-        if raw_input["Target"].is_string() && raw_input["Replacement"].is_string() {
+        if (raw_input["Target"].is_string() && raw_input["Replacement"].is_string())
+            || raw_input["Edits"].is_array()
+            || raw_input["edits"].is_array()
+        {
             return "edit_file".to_owned();
         }
         if raw_input["TargetContent"].is_string() && raw_input["ReplacementContent"].is_string() {
@@ -2119,6 +2130,8 @@ fn is_explicit_update_tool(tool_name: &str, raw_input: &Value) -> bool {
         "edit_file" | "replace_file_content" | "multi_replace_file_content"
     ) || raw_input["Append"] == true
         || raw_input["Target"].is_string()
+        || raw_input["Edits"].is_array()
+        || raw_input["edits"].is_array()
         || raw_input["TargetContent"].is_string()
         || raw_input["ReplacementChunks"].is_array()
 }
@@ -2129,7 +2142,12 @@ fn extract_tool_diffs(
     raw_input: &Value,
     tool_name: &str,
 ) -> (Vec<Value>, bool) {
-    let mut changes = Vec::new();
+    let mut changes: Vec<Value> = Vec::new();
+    // agy 1.5.22 单次原子多段 `edit_file` 会在 `content` 中为同一文件下发多个 `type: "diff"` 块；
+    // 按归一化路径合并同文件的多个 update hunk，避免 `changes[]` 重复列出同一文件。
+    // 同时单调递增无行号 hunk 的合成基准行号（next_old_base, line_delta），避免同轮多次 fileChange 合并统计时
+    // 因多 hunk 共用 `@@ -1,...` 互相抵消；任一单 hunk 超 512 KiB 时立即标 overflowed 并置空 diff，绝不产出残缺 diff。
+    let mut update_index_by_path: BTreeMap<String, (usize, bool, usize, isize)> = BTreeMap::new();
     for entry in content.as_array().into_iter().flatten() {
         if entry["type"] == "diff"
             && let Some(raw_path) = entry["path"].as_str().filter(|s| !s.is_empty())
@@ -2137,25 +2155,80 @@ fn extract_tool_diffs(
             let path = normalize_acp_file_path(raw_path);
             let old_text = entry["oldText"].as_str().unwrap_or("");
             let new_text = entry["newText"].as_str().unwrap_or("");
+            if let Some((idx, overflowed, next_old_base, line_delta)) =
+                update_index_by_path.get_mut(&path)
+            {
+                if *overflowed {
+                    continue;
+                }
+                let old_base = *next_old_base;
+                let new_base = old_base.saturating_add_signed(*line_delta).max(1);
+                let old_lines_len = split_diff_lines(old_text).0.len();
+                let new_lines_len = split_diff_lines(new_text).0.len();
+                // 预留 1 行未修改原始行作为合成 hunk 间隔，避免同轮多 patch 合并统计时跨 hunk 抵消。
+                *next_old_base = old_base.saturating_add(old_lines_len).saturating_add(1);
+                *line_delta =
+                    line_delta.saturating_add(new_lines_len as isize - old_lines_len as isize);
+                match build_unified_diff_with_starts_checked(old_text, new_text, old_base, new_base)
+                {
+                    UnifiedDiffOutcome::Unchanged => {}
+                    UnifiedDiffOutcome::Overflow => {
+                        *overflowed = true;
+                        changes[*idx]["diff"] = json!("");
+                    }
+                    UnifiedDiffOutcome::Diff(hunk) => {
+                        let prev = changes[*idx]["diff"].as_str().unwrap_or("");
+                        let combined_len = if prev.is_empty() {
+                            hunk.len()
+                        } else {
+                            prev.len() + 1 + hunk.len()
+                        };
+                        if combined_len <= MAX_PROJECTED_DIFF_BYTES {
+                            let merged = if prev.is_empty() {
+                                hunk
+                            } else {
+                                format!("{prev}\n{hunk}")
+                            };
+                            changes[*idx]["diff"] = json!(merged);
+                        } else {
+                            *overflowed = true;
+                            changes[*idx]["diff"] = json!("");
+                        }
+                    }
+                }
+                continue;
+            }
             // 与 Codex/Claude 及前端 edited-files.js 对齐：
             // - 新建文件（add）的 diff 保留原始文件正文，便于前端按真实行数统计并与同轮后续 update 合并；
             // - 更新文件（update）必须输出含标准 `@@ -a,b +c,d @@` 块头的行级 unified diff，避免被误计为 +0 -0。
             let is_add = old_text.is_empty() && !is_explicit_update_tool(tool_name, raw_input);
-            let (kind, diff) = if is_add {
+            let (kind, diff, initial_overflow) = if is_add {
                 let raw = if new_text.len() <= MAX_PROJECTED_DIFF_BYTES {
                     new_text.to_owned()
                 } else {
                     String::new()
                 };
-                ("add", raw)
+                ("add", raw, false)
             } else {
-                ("update", build_unified_diff(old_text, new_text, 1))
+                match build_unified_diff_with_starts_checked(old_text, new_text, 1, 1) {
+                    UnifiedDiffOutcome::Diff(s) => ("update", s, false),
+                    UnifiedDiffOutcome::Unchanged => ("update", String::new(), false),
+                    UnifiedDiffOutcome::Overflow => ("update", String::new(), true),
+                }
             };
+            let idx = changes.len();
             changes.push(json!({
                 "path": path,
                 "kind": kind,
                 "diff": diff,
             }));
+            if kind == "update" {
+                let old_lines_len = split_diff_lines(old_text).0.len();
+                let new_lines_len = split_diff_lines(new_text).0.len();
+                let next_old_base = 1usize.saturating_add(old_lines_len).saturating_add(1);
+                let line_delta = new_lines_len as isize - old_lines_len as isize;
+                update_index_by_path.insert(path, (idx, initial_overflow, next_old_base, line_delta));
+            }
         }
     }
     if !changes.is_empty() {
@@ -2204,6 +2277,74 @@ pub(crate) fn build_changes_from_tool_input(tool_name: &str, input: &Value) -> V
         })];
     }
 
+    // agy 1.5.22 `edit_file` 支持 `Edits: [{ Target, Replacement }]` 单次原子多段编辑，
+    // 供本地转录回放与 ACP >1MB 大文件兜底还原完整多 hunk diff；单调推进合成基准行号并显式传递单 hunk 超限，
+    // 避免多 hunk 错位抵消或静默丢弃超限改动导致错误统计。
+    if let Some(edits) = input["Edits"]
+        .as_array()
+        .or_else(|| input["edits"].as_array())
+        .filter(|arr| !arr.is_empty())
+    {
+        let mut hunks = Vec::new();
+        let mut matched_pair = false;
+        let mut overflowed = false;
+        let mut total_bytes = 0usize;
+        let mut next_old_base = 1usize;
+        let mut line_delta: isize = 0;
+        for edit in edits {
+            let Some(target) = edit["Target"].as_str().or_else(|| edit["target"].as_str()) else {
+                continue;
+            };
+            let Some(replacement) = edit["Replacement"]
+                .as_str()
+                .or_else(|| edit["replacement"].as_str())
+            else {
+                continue;
+            };
+            matched_pair = true;
+            if overflowed {
+                continue;
+            }
+            let old_base = next_old_base;
+            let new_base = old_base.saturating_add_signed(line_delta).max(1);
+            let old_lines_len = split_diff_lines(target).0.len();
+            let new_lines_len = split_diff_lines(replacement).0.len();
+            next_old_base = old_base.saturating_add(old_lines_len).saturating_add(1);
+            line_delta = line_delta.saturating_add(new_lines_len as isize - old_lines_len as isize);
+            match build_unified_diff_with_starts_checked(target, replacement, old_base, new_base) {
+                UnifiedDiffOutcome::Unchanged => {}
+                UnifiedDiffOutcome::Overflow => {
+                    overflowed = true;
+                }
+                UnifiedDiffOutcome::Diff(hunk) => {
+                    let added = if hunks.is_empty() {
+                        hunk.len()
+                    } else {
+                        1 + hunk.len()
+                    };
+                    if total_bytes.saturating_add(added) > MAX_PROJECTED_DIFF_BYTES {
+                        overflowed = true;
+                    } else {
+                        total_bytes += added;
+                        hunks.push(hunk);
+                    }
+                }
+            }
+        }
+        if matched_pair {
+            let diff = if overflowed {
+                String::new()
+            } else {
+                hunks.join("\n")
+            };
+            return vec![json!({
+                "path": path,
+                "kind": "update",
+                "diff": diff,
+            })];
+        }
+    }
+
     if let (Some(target), Some(replacement)) = (
         input["TargetContent"].as_str(),
         input["ReplacementContent"].as_str(),
@@ -2222,6 +2363,7 @@ pub(crate) fn build_changes_from_tool_input(tool_name: &str, input: &Value) -> V
 
     if let Some(chunks) = input["ReplacementChunks"].as_array().filter(|arr| !arr.is_empty()) {
         let mut hunks = Vec::new();
+        let mut overflowed = false;
         let mut line_delta: isize = 0;
         let mut prev_start = 0usize;
         for chunk in chunks {
@@ -2242,19 +2384,29 @@ pub(crate) fn build_changes_from_tool_input(tool_name: &str, input: &Value) -> V
                 old_base
             };
             prev_start = old_base;
-            let chunk_diff = build_unified_diff_with_starts(target, replacement, old_base, new_base);
-            if !chunk_diff.is_empty() {
-                let (old_lines, _) = split_diff_lines(target);
-                let (new_lines, _) = split_diff_lines(replacement);
-                line_delta += new_lines.len() as isize - old_lines.len() as isize;
-                hunks.push(chunk_diff);
+            match build_unified_diff_with_starts_checked(target, replacement, old_base, new_base) {
+                UnifiedDiffOutcome::Unchanged => {}
+                UnifiedDiffOutcome::Overflow => {
+                    overflowed = true;
+                    break;
+                }
+                UnifiedDiffOutcome::Diff(chunk_diff) => {
+                    let (old_lines, _) = split_diff_lines(target);
+                    let (new_lines, _) = split_diff_lines(replacement);
+                    line_delta += new_lines.len() as isize - old_lines.len() as isize;
+                    hunks.push(chunk_diff);
+                }
             }
         }
-        let combined = hunks.join("\n");
-        let diff = if combined.len() <= MAX_PROJECTED_DIFF_BYTES {
-            combined
-        } else {
+        let diff = if overflowed {
             String::new()
+        } else {
+            let combined = hunks.join("\n");
+            if combined.len() <= MAX_PROJECTED_DIFF_BYTES {
+                combined
+            } else {
+                String::new()
+            }
         };
         return vec![json!({
             "path": path,
@@ -2419,19 +2571,28 @@ fn myers_diff_ops(a: &[(String, bool)], b: &[(String, bool)]) -> Vec<DiffOp> {
     rev_ops
 }
 
+enum UnifiedDiffOutcome {
+    Unchanged,
+    Diff(String),
+    Overflow,
+}
+
 /// 生成符合标准 unified diff 语法（带 `@@ -oldStart,oldLines +newStart,newLines @@` 块头与上下文）的差异文本，
 /// 供前端 `edited-files.js` 精确解析增删行数、合并同轮多次修改并展示实际变更片段。
 pub(crate) fn build_unified_diff(old_text: &str, new_text: &str, start_line: usize) -> String {
     let base = start_line.max(1);
-    build_unified_diff_with_starts(old_text, new_text, base, base)
+    match build_unified_diff_with_starts_checked(old_text, new_text, base, base) {
+        UnifiedDiffOutcome::Diff(out) => out,
+        UnifiedDiffOutcome::Unchanged | UnifiedDiffOutcome::Overflow => String::new(),
+    }
 }
 
-fn build_unified_diff_with_starts(
+fn build_unified_diff_with_starts_checked(
     old_text: &str,
     new_text: &str,
     old_base_line: usize,
     new_base_line: usize,
-) -> String {
+) -> UnifiedDiffOutcome {
     let (old_lines, _) = split_diff_lines(old_text);
     let (new_lines, _) = split_diff_lines(new_text);
 
@@ -2447,7 +2608,7 @@ fn build_unified_diff_with_starts(
         new_end -= 1;
     }
     if prefix == old_end && prefix == new_end {
-        return String::new();
+        return UnifiedDiffOutcome::Unchanged;
     }
 
     let mid_ops = myers_diff_ops(&old_lines[prefix..old_end], &new_lines[prefix..new_end]);
@@ -2549,12 +2710,12 @@ fn build_unified_diff_with_starts(
                 }
             }
             if out.len() > MAX_PROJECTED_DIFF_BYTES {
-                // 不截断半个 hunk 破坏 unified diff 语法，超限时安全留空避免产生错误行数。
-                return String::new();
+                // 不截断半个 hunk 破坏 unified diff 语法，超限时显式返回 Overflow 以便多 hunk 合并整份置空。
+                return UnifiedDiffOutcome::Overflow;
             }
         }
     }
-    out
+    UnifiedDiffOutcome::Diff(out)
 }
 
 /// 判定 ACP `available_commands_update` 是否唯一宣告了原生内置 `/goal` 命令。
@@ -2778,13 +2939,14 @@ pub(crate) fn map_permission_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Antigravity 请求确认");
+    let mut seen_option_ids = std::collections::BTreeSet::new();
     let options: Vec<(String, String, String)> = params["options"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|opt| {
             let id = opt["optionId"].as_str()?.trim();
-            if id.is_empty() {
+            if id.is_empty() || !seen_option_ids.insert(id.to_owned()) {
                 return None;
             }
             let kind = opt["kind"].as_str().unwrap_or("").trim().to_owned();
@@ -2829,22 +2991,46 @@ pub(crate) fn map_permission_request(
 
     let raw_input = &tool_call["rawInput"];
     let mut decisions = Vec::new();
-    if options.iter().any(|(_, kind, _)| kind == "allow_once") {
+    if options
+        .iter()
+        .any(|(_, kind, _)| kind.starts_with("allow") && kind != "allow_always")
+    {
         decisions.push("accept");
     }
     if options.iter().any(|(_, kind, _)| kind == "allow_always") {
         decisions.push("acceptForSession");
     }
-    if options.iter().any(|(_, kind, _)| kind == "reject_once" || kind == "reject_always") {
+    if options.iter().any(|(_, kind, _)| kind.starts_with("reject")) {
         decisions.push("decline");
     }
     decisions.push("cancel");
     if decisions.len() == 1 && !options.is_empty() {
         decisions.insert(0, "accept");
     }
+    // agy 1.5.23 对 Ask 规则与 force_ask 钩子收紧了持久授权范围并下发具名选项；
+    // 透传 `nativeOptions` 供前端在确认与按钮提示中展示原生作用域并按精确 `optionId` 回传。
+    let native_options: Vec<Value> = options
+        .iter()
+        .filter_map(|(id, kind, name)| {
+            let mapped_decision = match kind.as_str() {
+                "allow_once" => "accept",
+                "allow_always" => "acceptForSession",
+                "reject_once" | "reject_always" => "decline",
+                _ if kind.starts_with("allow") => "accept",
+                _ if kind.starts_with("reject") => "decline",
+                _ => return None,
+            };
+            Some(json!({
+                "optionId": id,
+                "kind": kind,
+                "name": name,
+                "decision": mapped_decision,
+            }))
+        })
+        .collect();
 
     let is_file_edit = tool_call["kind"].as_str() == Some("edit");
-    let elves_request = if is_file_edit {
+    let mut elves_request = if is_file_edit {
         let raw_path = raw_input["Path"]
             .as_str()
             .or_else(|| raw_input["TargetFile"].as_str())
@@ -2890,6 +3076,9 @@ pub(crate) fn map_permission_request(
             }
         })
     };
+    if !native_options.is_empty() {
+        elves_request["params"]["nativeOptions"] = json!(native_options);
+    }
     MappedPermission {
         elves_request,
         is_user_input: false,
@@ -2929,6 +3118,45 @@ pub(crate) fn build_permission_response(
     }
 
     let decision = payload["decision"].as_str().unwrap_or("cancel");
+    if decision == "cancel" {
+        return json!({ "outcome": { "outcome": "cancelled" } });
+    }
+    // 前端按原生选项回传精确 `optionId` 时优先命中对应原生项，并严格按 `kind` 校验权限边界：
+    // - `accept` 绝不允许命中 `allow_always`（防止单次批准越权升级为持久授权）；
+    // - `acceptForSession` 严格限定为 `allow_always`（防止单次项冒充会话授权）；
+    // - `decline` 当存在 `reject_once` 时禁止静默升级为 `reject_always`。
+    if let Some(requested_opt_id) = payload["optionId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some((opt_id, kind, _)) = mapped
+            .options
+            .iter()
+            .find(|(id, _, _)| id == requested_opt_id)
+    {
+        let direction_ok = match decision {
+            "accept" => {
+                kind == "allow_once"
+                    || (kind.starts_with("allow") && kind != "allow_always")
+                    || (kind.is_empty()
+                        && !mapped
+                            .options
+                            .iter()
+                            .any(|(_, k, _)| k.starts_with("allow") || k.starts_with("reject")))
+            }
+            "acceptForSession" => kind == "allow_always",
+            "decline" => {
+                kind == "reject_once"
+                    || (kind.starts_with("reject")
+                        && (kind != "reject_always"
+                            || !mapped.options.iter().any(|(_, k, _)| k == "reject_once")))
+            }
+            _ => false,
+        };
+        if direction_ok {
+            return json!({ "outcome": { "outcome": "selected", "optionId": opt_id } });
+        }
+    }
     let target_kind = match decision {
         "accept" => Some("allow_once"),
         "acceptForSession" => Some("allow_always"),
@@ -2943,8 +3171,16 @@ pub(crate) fn build_permission_response(
             && let Some((opt_id, _, _)) = mapped
                 .options
                 .iter()
-                .find(|(_, k, _)| k.starts_with("allow"))
-                .or_else(|| mapped.options.first())
+                .find(|(_, k, _)| k.starts_with("allow") && k != "allow_always")
+                .or_else(|| {
+                    // 仅当全部选项均未宣告 allow*/reject* kind 时才回退首项；绝不把 accept 越权升级为 allow_always 或误选 reject*。
+                    (!mapped
+                        .options
+                        .iter()
+                        .any(|(_, k, _)| k.starts_with("allow") || k.starts_with("reject")))
+                    .then(|| mapped.options.first())
+                    .flatten()
+                })
         {
             return json!({ "outcome": { "outcome": "selected", "optionId": opt_id } });
         }
@@ -3588,5 +3824,307 @@ mod metrics_tests {
         assert_eq!(replayed[0]["items"][2]["type"], "error");
         assert_eq!(replayed[0]["items"][2]["message"], err_msg);
         assert!(replayed[0]["items"][2].get("recordedAtMs").is_none());
+    }
+
+    #[test]
+    fn edit_file_multi_edits_and_multi_diff_hunks_merge_per_path() {
+        // 1) agy 1.5.22 `edit_file` Edits 数组兜底/本地转录投影
+        let changes = build_changes_from_tool_input(
+            "edit_file",
+            &json!({
+                "Path": "/repo/src/lib.rs",
+                "Edits": [
+                    { "Target": "let a = 1;\n", "Replacement": "let a = 2;\n" },
+                    { "Target": "let b = 3;\n", "Replacement": "let b = 4;\n" }
+                ]
+            }),
+        );
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["path"], "/repo/src/lib.rs");
+        assert_eq!(changes[0]["kind"], "update");
+        let diff = changes[0]["diff"].as_str().unwrap();
+        assert!(diff.contains("-let a = 1;") && diff.contains("+let a = 2;"), "{diff}");
+        assert!(diff.contains("-let b = 3;") && diff.contains("+let b = 4;"), "{diff}");
+
+        // 2) agy 1.5.22 ACP `content` 为同一路径下发多个 diff hunk 时须合并为单条路径变更
+        let (merged, from_content) = extract_tool_diffs(
+            &json!([
+                { "type": "diff", "path": "/repo/src/lib.rs", "oldText": "foo\n", "newText": "bar\n" },
+                { "type": "diff", "path": "/repo/src/lib.rs", "oldText": "baz\n", "newText": "qux\n" },
+                { "type": "diff", "path": "/repo/src/other.rs", "oldText": "x\n", "newText": "y\n" }
+            ]),
+            &json!([]),
+            &json!({ "Path": "/repo/src/lib.rs", "Edits": [] }),
+            "edit_file",
+        );
+        assert!(from_content);
+        assert_eq!(merged.len(), 2, "同路径多个 diff hunk 应合并为一条变更");
+        assert_eq!(merged[0]["path"], "/repo/src/lib.rs");
+        let merged_diff = merged[0]["diff"].as_str().unwrap();
+        assert!(merged_diff.contains("-foo") && merged_diff.contains("+bar"), "{merged_diff}");
+        assert!(merged_diff.contains("-baz") && merged_diff.contains("+qux"), "{merged_diff}");
+        assert_eq!(merged[1]["path"], "/repo/src/other.rs");
+    }
+
+    #[test]
+    fn permission_request_exposes_native_options_and_honors_explicit_option_id() {
+        let mapped = map_permission_request(
+            "antigravity-t1",
+            "req-1",
+            &json!({
+                "toolCall": {
+                    "toolCallId": "call-1",
+                    "kind": "execute",
+                    "title": "Run git status",
+                    "rawInput": { "CommandLine": "git status" }
+                },
+                "options": [
+                    { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" },
+                    { "optionId": "allow_session", "kind": "allow_always", "name": "Allow for this conversation" },
+                    { "optionId": "allow_rule", "kind": "allow_always", "name": "Always allow git status" },
+                    { "optionId": "reject_once", "kind": "reject_once", "name": "Deny" }
+                ]
+            }),
+        );
+        let native_opts = mapped.elves_request["params"]["nativeOptions"]
+            .as_array()
+            .expect("应透传 nativeOptions");
+        assert_eq!(native_opts.len(), 4);
+        assert_eq!(native_opts[1]["optionId"], "allow_session");
+        assert_eq!(native_opts[2]["name"], "Always allow git status");
+
+        // 指定第二个 allow_always 的 optionId 时应精确返回该项，而非退回第一个 allow_always。
+        let resp = build_permission_response(
+            &mapped,
+            "approve",
+            &json!({ "decision": "acceptForSession", "optionId": "allow_rule" }),
+        );
+        assert_eq!(resp["outcome"]["outcome"], "selected");
+        assert_eq!(resp["outcome"]["optionId"], "allow_rule");
+
+        // 方向冲突时不得误选（例如 decline 带 allow_once 的 optionId）。
+        let mismatched = build_permission_response(
+            &mapped,
+            "approve",
+            &json!({ "decision": "decline", "optionId": "allow_once" }),
+        );
+        assert_eq!(mismatched["outcome"]["optionId"], "reject_once");
+
+        // cancel 必须优先返回 cancelled。
+        let cancelled = build_permission_response(
+            &mapped,
+            "approve",
+            &json!({ "decision": "cancel", "optionId": "allow_once" }),
+        );
+        assert_eq!(cancelled["outcome"]["outcome"], "cancelled");
+
+        // 严禁权限边界越权：accept 携带 allow_always 必须回落到 allow_once；acceptForSession 携带 allow_once 必须回落到 allow_always。
+        let escalated_accept = build_permission_response(
+            &mapped,
+            "approve",
+            &json!({ "decision": "accept", "optionId": "allow_session" }),
+        );
+        assert_eq!(escalated_accept["outcome"]["optionId"], "allow_once");
+        let downgraded_session = build_permission_response(
+            &mapped,
+            "approve",
+            &json!({ "decision": "acceptForSession", "optionId": "allow_once" }),
+        );
+        assert_eq!(downgraded_session["outcome"]["optionId"], "allow_session");
+
+        // reject_always 排在 reject_once 之前且包含重复 optionId 时：去重且 decline 不得静默升级为 reject_always。
+        let mapped_reject_order = map_permission_request(
+            "antigravity-t1",
+            "req-2",
+            &json!({
+                "toolCall": {
+                    "toolCallId": "call-2",
+                    "kind": "execute",
+                    "title": "Run rm",
+                    "rawInput": { "CommandLine": "rm -rf tmp" }
+                },
+                "options": [
+                    { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" },
+                    { "optionId": "allow_once", "kind": "allow_once", "name": "Duplicate" },
+                    { "optionId": "reject_always", "kind": "reject_always", "name": "Always deny" },
+                    { "optionId": "reject_once", "kind": "reject_once", "name": "Deny once" }
+                ]
+            }),
+        );
+        assert_eq!(mapped_reject_order.options.len(), 3, "重复 optionId 必须去重");
+        let safe_decline = build_permission_response(
+            &mapped_reject_order,
+            "approve",
+            &json!({ "decision": "decline", "optionId": "reject_always" }),
+        );
+        assert_eq!(
+            safe_decline["outcome"]["optionId"], "reject_once",
+            "存在 reject_once 时 decline 不得静默升级为 reject_always"
+        );
+
+        // 仅有 allow_always + reject_once（无 allow_once）时，单次 accept 必须取消，绝不得越权落入 allow_always 或误选 reject_once。
+        let only_always = map_permission_request(
+            "antigravity-t1",
+            "req-3",
+            &json!({
+                "toolCall": { "toolCallId": "call-3", "kind": "execute", "title": "Run cmd" },
+                "options": [
+                    { "optionId": "allow_rule", "kind": "allow_always", "name": "Always allow" },
+                    { "optionId": "reject_once", "kind": "reject_once", "name": "Deny" }
+                ]
+            }),
+        );
+        let blocked_escalation = build_permission_response(
+            &only_always,
+            "approve",
+            &json!({ "decision": "accept" }),
+        );
+        assert_eq!(
+            blocked_escalation["outcome"]["outcome"], "cancelled",
+            "缺少 allow_once 时 accept 绝不得回退到 allow_always"
+        );
+        let only_reject = map_permission_request(
+            "antigravity-t1",
+            "req-4",
+            &json!({
+                "toolCall": { "toolCallId": "call-4", "kind": "execute", "title": "Run cmd" },
+                "options": [
+                    { "optionId": "reject_once", "kind": "reject_once", "name": "Deny" }
+                ]
+            }),
+        );
+        let blocked_wrong_dir = build_permission_response(
+            &only_reject,
+            "approve",
+            &json!({ "decision": "accept" }),
+        );
+        assert_eq!(
+            blocked_wrong_dir["outcome"]["outcome"], "cancelled",
+            "仅有 reject_once 时 accept 绝不得回退选中 reject_once"
+        );
+    }
+
+    #[test]
+    fn multi_hunk_diff_overflow_clears_entire_diff_and_advances_line_starts_monotonically() {
+        // 1) 单 hunk 超 512 KiB 时，即使同文件另有 1 行小修改，也不得产出残缺 diff。
+        let huge = "a".repeat(MAX_PROJECTED_DIFF_BYTES + 1024);
+        let (overflow_first, _) = extract_tool_diffs(
+            &json!([
+                { "type": "diff", "path": "/repo/big.txt", "oldText": "old", "newText": huge },
+                { "type": "diff", "path": "/repo/big.txt", "oldText": "x", "newText": "y" }
+            ]),
+            &Value::Null,
+            &json!({ "Path": "/repo/big.txt", "Edits": [] }),
+            "edit_file",
+        );
+        assert_eq!(overflow_first[0]["diff"], "", "首 hunk 超限时整文件 diff 必须安全置空");
+
+        let (overflow_second, _) = extract_tool_diffs(
+            &json!([
+                { "type": "diff", "path": "/repo/big.txt", "oldText": "x", "newText": "y" },
+                { "type": "diff", "path": "/repo/big.txt", "oldText": "old", "newText": huge }
+            ]),
+            &Value::Null,
+            &json!({ "Path": "/repo/big.txt", "Edits": [] }),
+            "edit_file",
+        );
+        assert_eq!(overflow_second[0]["diff"], "", "后续 hunk 超限时整文件 diff 必须安全置空");
+
+        let edits_overflow = build_changes_from_tool_input(
+            "edit_file",
+            &json!({
+                "Path": "/repo/big.txt",
+                "Edits": [
+                    { "Target": "x", "Replacement": "y" },
+                    { "Target": "old", "Replacement": huge }
+                ]
+            }),
+        );
+        assert_eq!(edits_overflow[0]["diff"], "", "Edits 任一 hunk 超限时 diff 必须安全置空");
+
+        // 2) 同文件多段 edit_file 合成基准行号必须单调递增并保留至少 1 行未触及间隔，避免跨 hunk 抵消。
+        let edits_multi = build_changes_from_tool_input(
+            "edit_file",
+            &json!({
+                "Path": "/repo/src/a.rs",
+                "Edits": [
+                    { "Target": "a", "Replacement": "a\nx" },
+                    { "Target": "x", "Replacement": "" }
+                ]
+            }),
+        );
+        let diff_str = edits_multi[0]["diff"].as_str().unwrap();
+        let headers: Vec<&str> = diff_str.lines().filter(|l| l.starts_with("@@ ")).collect();
+        assert_eq!(headers.len(), 2, "{diff_str}");
+        assert!(headers[0].starts_with("@@ -1,"), "{headers:?}");
+        assert!(headers[1].starts_with("@@ -3,"), "第二个 hunk 行号必须预留 1 行未触及原始行间隔：{headers:?}");
+
+        // 3) 失败/中断的多段 edit_file（仅提供 Edits 数组）降级为 dynamicToolCall 时必须保留 edit_file 工具名并归一化路径。
+        let failed_edit = project_tool_call(
+            "agy-tool-edit-fail",
+            None,
+            &json!({
+                "toolCallId": "edit-fail",
+                "kind": "edit",
+                "title": "File /E:/repo/src/a.rs",
+                "status": "failed",
+                "rawInput": {
+                    "Path": "/E:/repo/src/a.rs",
+                    "Edits": [{ "Target": "old", "Replacement": "new" }]
+                }
+            }),
+            1000,
+        );
+        assert_eq!(failed_edit["type"], "dynamicToolCall");
+        assert_eq!(failed_edit["tool"], "edit_file");
+        assert_eq!(failed_edit["arguments"]["Path"], r"E:\repo\src\a.rs");
+    }
+
+    #[test]
+    fn run_workflow_emits_related_threads_changed_on_in_progress_and_terminal_transitions() {
+        let mut turn = json!({ "id": "turn-1", "items": [] });
+        let start_effect = apply_session_update(
+            &mut turn,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "wf-1",
+                "title": "run_workflow",
+                "status": "in_progress",
+                "rawInput": { "Description": "fan out" }
+            }),
+            1000,
+        );
+        assert!(
+            start_effect.related_threads_changed,
+            "run_workflow 进入 inProgress 时必须发出 related_threads_changed"
+        );
+        let dup_effect = apply_session_update(
+            &mut turn,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "wf-1",
+                "title": "run_workflow",
+                "status": "in_progress"
+            }),
+            1100,
+        );
+        assert!(
+            !dup_effect.related_threads_changed,
+            "run_workflow 同状态重复更新不重复刷屏"
+        );
+        let fail_effect = apply_session_update(
+            &mut turn,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "wf-1",
+                "title": "run_workflow",
+                "status": "failed"
+            }),
+            1200,
+        );
+        assert!(
+            fail_effect.related_threads_changed,
+            "run_workflow 转为 failed 终态时也必须发出 related_threads_changed"
+        );
     }
 }

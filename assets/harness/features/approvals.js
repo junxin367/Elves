@@ -374,17 +374,82 @@ function renderApprovalCards(root, activeThread, target = null) {
       }
     } else if (["item/commandExecution/requestApproval", "item/fileChange/requestApproval"].includes(request.method)) {
       const allowed = request.params?.availableDecisions;
-      for (const [label, decision] of [["允许一次", "accept"], ["本会话允许", "acceptForSession"], ["拒绝", "decline"], ["取消本轮", "cancel"]]) {
-        if (Array.isArray(allowed) && !allowed.includes(decision)) continue;
-        actions.append(createButton({
-          label, accessibleLabel: label, variant: decision === "accept" ? "primary" : "secondary",
+      const rawNativeOptions = Array.isArray(request.params?.nativeOptions) ? request.params.nativeOptions : [];
+      const seenOptionIds = new Set();
+      const nativeOptions = [];
+      for (const opt of rawNativeOptions) {
+        const optionId = typeof opt?.optionId === "string" ? opt.optionId.trim() : "";
+        if (!optionId || seenOptionIds.has(optionId)) continue;
+        seenOptionIds.add(optionId);
+        nativeOptions.push({ ...opt, optionId });
+      }
+      // 严格按精确 kind 优先匹配，避免 reject_always 排在 reject_once 前时把「拒绝」静默升级为永久拒绝，
+      // 或让「允许一次」误选 allow_always。
+      const pickSingleNative = decision => {
+        if (decision === "accept") {
+          return nativeOptions.find(opt => opt.kind === "allow_once")
+            || nativeOptions.find(opt => opt.decision === "accept" && opt.kind !== "allow_always")
+            || null;
+        }
+        if (decision === "decline") {
+          return nativeOptions.find(opt => opt.kind === "reject_once")
+            || nativeOptions.find(opt => opt.decision === "decline" && opt.kind !== "reject_always")
+            || nativeOptions.find(opt => opt.decision === "decline")
+            || null;
+        }
+        return null;
+      };
+      const allowAlwaysOptions = nativeOptions.filter(opt => opt.kind === "allow_always");
+      const truncateCodePoints = (text, max) => {
+        const chars = Array.from(text);
+        return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : text;
+      };
+      const isGenericAlwaysAllowName = name =>
+        /^(?:always\s+allow|allow\s+always|allow\s+for\s+(?:this\s+)?session|本会话允许)$/i.test(name);
+      const appendDecisionButton = ({ label, decision, optionId = "", nativeName = "", confirmDetail = "" }) => {
+        const cleanName = typeof nativeName === "string" ? nativeName.trim() : "";
+        const btn = createButton({
+          label,
+          accessibleLabel: cleanName && cleanName !== label ? `${label}（${cleanName}）` : label,
+          variant: decision === "accept" ? "primary" : "secondary",
           onClick: async () => {
             const deviceId = session?.device.id;
-            if (decision === "acceptForSession" && !await confirmAction("本会话允许", "允许此会话后续同类操作，不再逐次询问。请确认已了解该操作范围。", "允许本会话")) return;
+            if (decision === "acceptForSession") {
+              const scopeHint = confirmDetail || cleanName;
+              const promptText = scopeHint
+                ? `原生授权范围：${scopeHint}\n请确认已了解该操作范围。`
+                : "允许此会话后续同类操作，不再逐次询问。请确认已了解该操作范围。";
+              if (!await confirmAction("本会话允许", promptText, "允许本会话")) return;
+            }
             if (!card.isConnected || session?.device.id !== deviceId || threadReadOnly(requestThreadId) || !approvalsAllowed()) return;
-            void reply("approve", { decision });
+            void reply("approve", optionId ? { decision, optionId } : { decision });
           },
-        }));
+        });
+        if (cleanName && cleanName !== label) btn.title = cleanName;
+        actions.append(btn);
+      };
+      for (const [label, decision] of [["允许一次", "accept"], ["本会话允许", "acceptForSession"], ["拒绝", "decline"], ["取消本轮", "cancel"]]) {
+        if (Array.isArray(allowed) && !allowed.includes(decision)) continue;
+        if (decision === "acceptForSession" && allowAlwaysOptions.length >= 1) {
+          // agy 1.5.23 下可能提供单个具名规则或多个 allow_always 选项：
+          // - 多项时逐项渲染并透传精确 optionId；
+          // - 单项且带有非泛化的具体原生规则名时同样在按钮文案中体现作用域，兼容拆分审批菜单只读 textContent 的渲染路径。
+          for (const opt of allowAlwaysOptions) {
+            const scopeName = typeof opt.name === "string" ? opt.name.trim() : "";
+            const showScopeInLabel = scopeName && (allowAlwaysOptions.length > 1 || !isGenericAlwaysAllowName(scopeName));
+            const shortScope = showScopeInLabel ? truncateCodePoints(scopeName, 36) : "";
+            const itemLabel = shortScope ? `本会话允许 · ${shortScope}` : label;
+            appendDecisionButton({ label: itemLabel, decision, optionId: opt.optionId, nativeName: scopeName, confirmDetail: scopeName });
+          }
+          continue;
+        }
+        const matched = decision === "cancel" ? null : pickSingleNative(decision);
+        appendDecisionButton({
+          label,
+          decision,
+          optionId: matched?.optionId || "",
+          nativeName: matched?.name || "",
+        });
       }
       if (!actions.children.length) card.append(element("small", "muted", "当前服务暂不支持此请求的审批方式。"));
     } else if (request.method === "item/tool/requestUserInput" && request.params?.nativeForm === true) {

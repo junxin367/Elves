@@ -367,6 +367,70 @@
         "ok": false,
         "message": "无法唯一定位原生会话数据目录"
       }
+    },
+    {
+      "name": "precompact-backup-is-included-for-normal-and-orphan-sessions",
+      "summaries": {
+        "antigravity-cli": [
+          {
+            "id": "t",
+            "parent": "",
+            "busy": 0,
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "steps": 4,
+            "source": "antigravity-cli"
+          }
+        ]
+      },
+      "files": [
+        "antigravity-cli/conversations/{t}.db",
+        "antigravity-cli/conversations_precompact/{t}.db",
+        "antigravity-cli/brain/{t}/a.txt"
+      ],
+      "target": "t",
+      "expect": {
+        "ok": true,
+        "ids": [
+          "t"
+        ],
+        "files": [
+          "antigravity-cli/conversations/{t}.db",
+          "antigravity-cli/conversations_precompact/{t}.db"
+        ],
+        "brainTrees": [
+          "antigravity-cli/brain/{t}"
+        ]
+      }
+    },
+    {
+      "name": "orphan-precompact-backup-only-is-cleaned-as-residue",
+      "summaries": {
+        "antigravity-cli": [
+          {
+            "id": "o",
+            "parent": "",
+            "busy": 0,
+            "status": "CASCADE_RUN_STATUS_IDLE",
+            "steps": 2,
+            "source": "antigravity-cli"
+          }
+        ]
+      },
+      "files": [
+        "antigravity-cli/conversations/{o}.db",
+        "antigravity-cli/conversations_precompact/{t}.db"
+      ],
+      "target": "t",
+      "expect": {
+        "ok": true,
+        "ids": [
+          "t"
+        ],
+        "files": [
+          "antigravity-cli/conversations_precompact/{t}.db"
+        ],
+        "brainTrees": []
+      }
     }
   ]
 }

@@ -434,12 +434,15 @@ fn native_data_exists(root: &Path, id: &str) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-/// 任一产品目录下是否有该会话的 `brain/<id>` 或 `annotations/<id>.pbtxt` 残留。
+/// 任一产品目录下是否有该会话的 `brain/<id>`、`annotations/<id>.pbtxt` 或 `conversations_precompact/<id>.*` 残留。
 fn residue_exists(root: &Path, id: &str) -> anyhow::Result<bool> {
     for product in PRODUCTS {
         for relative in [
             format!("{product}/brain/{id}"),
             format!("{product}/annotations/{id}.pbtxt"),
+            format!("{product}/conversations_precompact/{id}.db"),
+            format!("{product}/conversations_precompact/{id}.db-wal"),
+            format!("{product}/conversations_precompact/{id}.db-shm"),
         ] {
             if safe(root, &relative)?.try_exists()? {
                 return Ok(true);
@@ -478,6 +481,7 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
     fn walk(
         dir: &Path,
         rel_prefix: &str,
+        dir_readonly: bool,
         hasher: &mut Sha256,
         tree_files: &mut usize,
         tree_dirs: &mut usize,
@@ -487,6 +491,7 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
         hasher.update(b"D");
         hasher.update((rel_prefix.len() as u64).to_le_bytes());
         hasher.update(rel_prefix.as_bytes());
+        hasher.update([u8::from(dir_readonly)]);
 
         let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
         if pattern.last().copied() != Some('\\' as u16) {
@@ -512,8 +517,8 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
             Err(err) => return Err(anyhow::Error::new(err).context("无法扫描会话目录")),
         };
 
-        let mut child_dirs: Vec<String> = Vec::new();
-        let mut child_files: Vec<(String, u64, u64)> = Vec::new();
+        let mut child_dirs: Vec<(String, bool)> = Vec::new();
+        let mut child_files: Vec<(String, u64, u64, bool)> = Vec::new();
 
         loop {
             let name_len = data
@@ -537,17 +542,17 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
                     attrs & FILE_ATTRIBUTE_DEVICE.0 == 0,
                     "会话记录不是可清理的普通文件"
                 );
+                let is_readonly = attrs & FILE_ATTRIBUTE_READONLY.0 != 0;
                 if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-                    child_dirs.push(name);
+                    child_dirs.push((name, is_readonly));
                 } else {
-                    ensure!(
-                        attrs & FILE_ATTRIBUTE_READONLY.0 == 0,
-                        "会话记录不是可清理的普通文件"
-                    );
+                    // 对齐 agy 1.5.24 与 WSL 实现：允许清理 brain/<id> 内既有只读普通 artifact 文件
+                    // （清扫阶段由 remove_isolated_file 解除只读位，仍严禁符号链接/重解析点/设备文件），
+                    // 并将只读标志位计入 TreeDigest 哈希，确保 prepare 至 delete 期间的只读篡改仍触发回滚。
                     let len = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
                     let ft = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
                         | (data.ftLastWriteTime.dwLowDateTime as u64);
-                    child_files.push((name, len, ft));
+                    child_files.push((name, len, ft, is_readonly));
                 }
             }
             if let Err(err) = unsafe { FindNextFileW(handle.0, &mut data) } {
@@ -561,7 +566,7 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
         drop(handle);
 
         child_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (name, len, ft) in child_files {
+        for (name, len, ft, is_readonly) in child_files {
             *total_files += 1;
             ensure!(*total_files < MAX_FILES, "会话文件数量过多");
             *tree_files += 1;
@@ -575,10 +580,11 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
             hasher.update(child_rel.as_bytes());
             hasher.update(len.to_le_bytes());
             hasher.update(ft.to_le_bytes());
+            hasher.update([u8::from(is_readonly)]);
         }
 
-        child_dirs.sort_unstable();
-        for name in child_dirs {
+        child_dirs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, child_readonly) in child_dirs {
             let child_path = dir.join(&name);
             let child_rel = if rel_prefix.is_empty() {
                 name
@@ -588,6 +594,7 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
             walk(
                 &child_path,
                 &child_rel,
+                child_readonly,
                 hasher,
                 tree_files,
                 tree_dirs,
@@ -597,12 +604,17 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
         Ok(())
     }
 
+    let root_meta = fs::symlink_metadata(root_dir)?;
+    ensure!(!link(&root_meta), "会话数据包含链接或重解析点，未删除");
+    ensure!(root_meta.is_dir(), "会话目录状态异常，未删除");
+    let root_readonly = root_meta.permissions().readonly();
     let mut hasher = Sha256::new();
     let mut tree_files = 0usize;
     let mut tree_dirs = 0usize;
     walk(
         root_dir,
         "",
+        root_readonly,
         &mut hasher,
         &mut tree_files,
         &mut tree_dirs,
@@ -628,6 +640,7 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
     fn walk(
         dir: &Path,
         rel_prefix: &str,
+        dir_readonly: bool,
         hasher: &mut Sha256,
         tree_files: &mut usize,
         tree_dirs: &mut usize,
@@ -637,6 +650,7 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
         hasher.update(b"D");
         hasher.update((rel_prefix.len() as u64).to_le_bytes());
         hasher.update(rel_prefix.as_bytes());
+        hasher.update([u8::from(dir_readonly)]);
 
         let mut entries = fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(|entry| entry.file_name());
@@ -659,12 +673,9 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
                 format!("{rel_prefix}/{name}")
             };
             if meta.is_dir() {
-                child_dirs.push((child_path, child_rel));
+                child_dirs.push((child_path, child_rel, meta.permissions().readonly()));
             } else {
-                ensure!(
-                    meta.is_file() && !meta.permissions().readonly(),
-                    "会话记录不是可清理的普通文件"
-                );
+                ensure!(meta.is_file(), "会话记录不是可清理的普通文件");
                 *total_files += 1;
                 ensure!(*total_files < MAX_FILES, "会话文件数量过多");
                 *tree_files += 1;
@@ -674,12 +685,14 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
                 hasher.update(child_rel.as_bytes());
                 hasher.update(s.len.to_le_bytes());
                 hasher.update(s.modified.to_le_bytes());
+                hasher.update([u8::from(meta.permissions().readonly())]);
             }
         }
-        for (child_path, child_rel) in child_dirs {
+        for (child_path, child_rel, child_readonly) in child_dirs {
             walk(
                 &child_path,
                 &child_rel,
+                child_readonly,
                 hasher,
                 tree_files,
                 tree_dirs,
@@ -689,12 +702,17 @@ fn scan_brain_tree(root_dir: &Path, total_files: &mut usize) -> anyhow::Result<T
         Ok(())
     }
 
+    let root_meta = fs::symlink_metadata(root_dir)?;
+    ensure!(!link(&root_meta), "会话数据包含链接或重解析点，未删除");
+    ensure!(root_meta.is_dir(), "会话目录状态异常，未删除");
+    let root_readonly = root_meta.permissions().readonly();
     let mut hasher = Sha256::new();
     let mut tree_files = 0usize;
     let mut tree_dirs = 0usize;
     walk(
         root_dir,
         "",
+        root_readonly,
         &mut hasher,
         &mut tree_files,
         &mut tree_dirs,
@@ -813,9 +831,13 @@ fn resolve_scope(
             ensure!(!check_idle || idle, "会话或关联子会话仍在执行或状态未知");
             if include_indexes {
                 // 路径对三个产品目录全部列出（不存在的在 prepare 时跳过），保证 prepare 与 execute 重算结果一致。
+                // 对齐 agy 1.5.20 `agy conversations compact`：同步清理 `conversations_precompact/` 下的预压缩备份库。
                 for product in PRODUCTS {
                     paths.push(format!("{product}/brain/{id}"));
                     paths.push(format!("{product}/annotations/{id}.pbtxt"));
+                    for suffix in [".db", ".db-wal", ".db-shm"] {
+                        paths.push(format!("{product}/conversations_precompact/{id}{suffix}"));
+                    }
                 }
             }
             continue;
@@ -861,6 +883,10 @@ fn resolve_scope(
         if include_indexes {
             for suffix in [".db", ".db-wal", ".db-shm", ".pb"] {
                 paths.push(format!("{product}/conversations/{id}{suffix}"));
+            }
+            // 对齐 agy 1.5.20 `agy conversations compact`：删除会话时一并清理预压缩备份库，避免残留孤立备份。
+            for suffix in [".db", ".db-wal", ".db-shm"] {
+                paths.push(format!("{product}/conversations_precompact/{id}{suffix}"));
             }
             paths.push(format!("{product}/brain/{id}"));
             paths.push(format!("{product}/annotations/{id}.pbtxt"));
@@ -1089,6 +1115,27 @@ fn remove_isolated_file(path: &Path, meta: &fs::Metadata) -> anyhow::Result<()> 
     Ok(())
 }
 
+/// 解除已隔离非链接目录的只读限制，避免 Windows `RemoveDirectoryW` 对 `FILE_ATTRIBUTE_READONLY` 目录报
+/// `ERROR_ACCESS_DENIED` 或 Unix 对 `0o555` 目录删除子项报 `EACCES` 导致 `.elves-deleting/` 永久残留。
+fn clear_isolated_dir_readonly(dir: &Path, meta: &fs::Metadata) {
+    #[cfg(windows)]
+    {
+        if meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(dir, perms);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if (mode & 0o700) != 0o700 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+        }
+    }
+}
+
 /// 递归删除已隔离暂存目录，绝不跟随符号链接或重解析点。
 fn remove_tree_no_follow(dir: &Path) -> anyhow::Result<()> {
     let meta = match fs::symlink_metadata(dir) {
@@ -1101,6 +1148,7 @@ fn remove_tree_no_follow(dir: &Path) -> anyhow::Result<()> {
         remove_isolated_file(dir, &meta)?;
         return Ok(());
     }
+    clear_isolated_dir_readonly(dir, &meta);
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let child = entry.path();
@@ -2119,6 +2167,38 @@ mod tests {
     }
 
     #[test]
+    fn brain_readonly_artifact_and_precompact_backup_delete_cleanly() {
+        let (_temp, root, ids) = build_tree_fixture(2, 2, 1);
+        let data = root.join("antigravity-cli");
+        let ro_artifact = data
+            .join("brain")
+            .join(&ids[0])
+            .join(".system_generated/steps/0/output.txt");
+        let mut perms = fs::metadata(&ro_artifact).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_artifact, perms).unwrap();
+
+        let precompact_dir = data.join("conversations_precompact");
+        fs::create_dir_all(&precompact_dir).unwrap();
+        let backup_parent = precompact_dir.join(format!("{}.db", ids[0]));
+        let backup_child = precompact_dir.join(format!("{}.db", ids[1]));
+        fs::write(&backup_parent, b"precompact-parent").unwrap();
+        fs::write(&backup_child, b"precompact-child").unwrap();
+
+        let prepared = call(&root, json!({"action":"prepare","nativeId":ids[0]}));
+        assert_eq!(prepared["ok"], true, "含只读 artifact 与预压缩备份的会话应允许准备删除: {prepared}");
+        let del = call(&root, json!({"action":"delete","plan":prepared["plan"]}));
+        assert_eq!(del["ok"], true, "{del}");
+        assert_eq!(
+            call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"],
+            true
+        );
+        assert!(!backup_parent.exists(), "父会话预压缩备份必须同步清理");
+        assert!(!backup_child.exists(), "子会话预压缩备份必须同步清理");
+        assert!(!data.join("brain").join(&ids[0]).exists(), "含只读文件的 brain 目录必须彻底删除");
+    }
+
+    #[test]
     fn defer_trash_cleanup_returns_verified_and_cleans_in_background() {
         let (_temp, root, ids) = build_tree_fixture(3, 25, 5);
         let prepared = call(&root, json!({"action":"prepare","nativeId":ids[0]}));
@@ -2218,6 +2298,39 @@ mod tests {
         drop(guard);
         assert!(lock_path.exists(), "Drop 不得在还原失败后误删批次锁文件");
         assert!(batch_dir.join("tree-0/a.txt").exists());
+    }
+
+    #[test]
+    fn deletes_readonly_brain_artifacts_and_readonly_directories_without_leaving_trash() {
+        let (_temp, root, ids) = build_tree_fixture(1, 1, 1);
+        let id = &ids[0];
+        let data = root.join("antigravity-cli");
+        let precompact_dir = data.join("conversations_precompact");
+        let nested_dir = data.join(format!("brain/{id}/readonly_sub"));
+        fs::create_dir_all(&precompact_dir).unwrap();
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(precompact_dir.join(format!("{id}.db")), b"pre").unwrap();
+        let ro_file = nested_dir.join("report.md");
+        fs::write(&ro_file, b"# readonly artifact").unwrap();
+
+        let mut file_perms = fs::metadata(&ro_file).unwrap().permissions();
+        file_perms.set_readonly(true);
+        fs::set_permissions(&ro_file, file_perms).unwrap();
+
+        let mut dir_perms = fs::metadata(&nested_dir).unwrap().permissions();
+        dir_perms.set_readonly(true);
+        fs::set_permissions(&nested_dir, dir_perms).unwrap();
+
+        let prepared = call(&root, json!({"action": "prepare", "nativeId": id}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let deleted = call(&root, json!({"action": "delete", "plan": prepared["plan"]}));
+        assert_eq!(deleted["ok"], true, "只读 artifact 文件与只读子目录必须完整清理：{deleted}");
+        assert!(!data.join(format!("brain/{id}")).exists());
+        assert!(!precompact_dir.join(format!("{id}.db")).exists());
+        assert!(
+            !root.join(TRASH_ROOT_DIR).exists(),
+            "清理只读目录后不得残留 .elves-deleting 暂存目录"
+        );
     }
 
     #[test]

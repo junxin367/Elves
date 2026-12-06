@@ -950,6 +950,36 @@ test("[M1] 单源侧边过期与缺失错误归属矩阵：中文404/503 119 进
     Object.assign(new Error(`thread not loaded: ${id}`), { code: 503, readThreadId: id, readThreadScope: scopeA }),
     id, "side", { id, ephemeral: true }, scopeA
   ), true);
+  // Antigravity -32002 -> 404 会话不存在识别（校验归属与 ID，防止串会话和裸 404 误判）
+  assert.equal(isMissingThreadErrorForSession(
+    Object.assign(new Error("session not found"), { code: 404, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
+    "antigravity-native-1", "main", { id: "antigravity-native-1" }, scopeA
+  ), true);
+  assert.equal(isMissingThreadErrorForSession(
+    Object.assign(new Error("conversation \"native-1\" not found"), { code: 404, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
+    "antigravity-native-1", "main", { id: "antigravity-native-1" }, scopeA
+  ), true);
+  assert.equal(isMissingThreadErrorForSession(
+    Object.assign(new Error("session not found: other-native"), { code: 404, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
+    "antigravity-native-1", "main", { id: "antigravity-native-1" }, scopeA
+  ), false);
+  assert.equal(isMissingThreadErrorForSession(
+    Object.assign(new Error("session not found"), { code: 503, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
+    "antigravity-native-1", "main", { id: "antigravity-native-1" }, scopeA
+  ), false);
+  // 边界回归：带点号的他人 ID 不得落入空 mentioned 误判；畸形 antigravity-agent-* 不得错切；rebind 后的 thread.nativeId 必须命中
+  assert.equal(isMissingThreadErrorForSession(
+    Object.assign(new Error("conversation \"other.id\" not found"), { code: 404, readThreadId: "antigravity-native-1", readThreadScope: scopeA }),
+    "antigravity-native-1", "main", { id: "antigravity-native-1" }, scopeA
+  ), false);
+  assert.equal(isMissingThreadErrorForSession(
+    Object.assign(new Error("session not found: ntigravity-agent-nounderscore"), { code: 404, readThreadId: "antigravity-agent-nounderscore", readThreadScope: scopeA }),
+    "antigravity-agent-nounderscore", "side", { id: "antigravity-agent-nounderscore", ephemeral: true }, scopeA
+  ), false);
+  assert.equal(isMissingThreadErrorForSession(
+    Object.assign(new Error("session not found: rebound-native-2."), { code: 404, readThreadId: "antigravity-old-1", readThreadScope: scopeA }),
+    "antigravity-old-1", "main", { id: "antigravity-old-1", nativeId: "rebound-native-2" }, scopeA
+  ), true);
   for (const [label, err, mode, thread, expectedScope] of [
     ["503 中文", Object.assign(new Error("会话已关闭或不存在"), { code: 503, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],
     ["503 他人ID", Object.assign(new Error("thread not loaded: other-side"), { code: 503, readThreadId: id }), "side", { id, ephemeral: true }, scopeA],

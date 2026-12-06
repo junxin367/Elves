@@ -1030,6 +1030,27 @@ pub(super) fn needs_login(failure:&anyhow::Error)->bool {
         || failure.downcast_ref::<ApiError>().is_some_and(|e|e.code==401)
 }
 
+/// 识别官方 `agy acp` 返回的会话不存在错误（1.5.20/1.5.23 统一使用标准 JSON-RPC `-32002`，旧版可能返回 `trajectory not found`）。
+/// 绝不将上游模型/资源 HTTP 404（如 `-32603` + `statusCode: 404`）或 401 未认证误判为会话不存在，避免误杀健康连接。
+pub(super) fn is_session_not_found(failure: &anyhow::Error) -> bool {
+    if let Some(e) = failure.downcast_ref::<AcpRpcFailure>() {
+        return e.api.code == 404
+            && (e.code == -32002
+                || e.native_message
+                    .to_ascii_lowercase()
+                    .contains("trajectory not found"));
+    }
+    failure.downcast_ref::<ApiError>().is_some_and(|e| {
+        if e.code != 404 {
+            return false;
+        }
+        let lower = e.message.to_ascii_lowercase();
+        lower.contains("session not found")
+            || lower.contains("trajectory not found")
+            || (lower.contains("conversation") && lower.contains("not found"))
+    })
+}
+
 fn map_acp_api_error(code: i64, upstream_status_code: Option<u16>, message: &str) -> ApiError {
     let lower = message.to_ascii_lowercase();
     if code == -32000
@@ -1041,7 +1062,9 @@ fn map_acp_api_error(code: i64, upstream_status_code: Option<u16>, message: &str
     if lower.contains("subscription_required") {
         return ApiError::new(403, message);
     }
-    if lower.contains("trajectory not found") {
+    // agy 1.5.20/1.5.23 对未知 sessionId 及跨应用会话统一返回标准 JSON-RPC -32002（Resource Not Found），
+    // 明确映射为 404，避免回落为模糊的本地 503 兜底或触发无效的 session/load 重试。
+    if code == -32002 || lower.contains("trajectory not found") {
         return ApiError::new(404, message);
     }
     if code == -32601 {
@@ -1091,6 +1114,49 @@ mod tests {
         let projected_generic = turn_error(&generic);
         assert_eq!(projected_generic["source"], "antigravity");
         assert_eq!(projected_generic["statusCodeSource"], "localFallback");
+
+        // agy 1.5.20/1.5.23 标准 -32002 必须映射为 404 且识别为 session_not_found，同时不伪造上游 HTTP 前缀。
+        let missing_session = map_acp_rpc_error(-32002, "session not found", None);
+        assert!(is_session_not_found(&missing_session));
+        assert_eq!(
+            missing_session.downcast_ref::<ApiError>().map(|e| e.code),
+            Some(404)
+        );
+        let projected_missing = turn_error(&missing_session);
+        assert_eq!(projected_missing["code"], -32002);
+        assert_eq!(projected_missing["statusCode"], 404);
+        assert_eq!(projected_missing["statusCodeSource"], "localFallback");
+        assert!(projected_missing.get("upstreamStatusCode").is_none());
+
+        // 旧版 `trajectory not found` 仍识别为会话缺失。
+        let legacy_missing = map_acp_rpc_error(-32603, "Trajectory not found for id", None);
+        assert!(is_session_not_found(&legacy_missing));
+
+        // 非会话缺失的上游 HTTP 404（如模型不存在）与带认证文案的 -32002 绝不得误判为 session_not_found。
+        let model_404 = map_acp_rpc_error(
+            -32603,
+            "models/foo not found",
+            Some(&json!({"statusCode": 404})),
+        );
+        assert_eq!(model_404.downcast_ref::<ApiError>().map(|e| e.code), Some(404));
+        assert!(
+            !is_session_not_found(&model_404),
+            "上游模型 404 不得被误判为会话不存在"
+        );
+        let raw_http_404 = map_acp_rpc_error(404, "Not Found", None);
+        assert!(!is_session_not_found(&raw_http_404));
+
+        let auth_with_32002 = map_acp_rpc_error(-32002, "Authentication required", None);
+        assert!(needs_login(&auth_with_32002));
+        assert!(
+            !is_session_not_found(&auth_with_32002),
+            "认证错误即使 code=-32002 也不得误判为 session_not_found"
+        );
+
+        let bare_model_404 = anyhow::Error::new(ApiError::new(404, "models/bar not found"));
+        assert!(!is_session_not_found(&bare_model_404));
+        let bare_session_404 = anyhow::Error::new(ApiError::new(404, "conversation \"abc\" not found"));
+        assert!(is_session_not_found(&bare_session_404));
     }
 
     // ---- 更新治理：启动参数与租约（用户要求 2026-12-05，见 agy_update）----

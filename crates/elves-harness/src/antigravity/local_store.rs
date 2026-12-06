@@ -692,6 +692,534 @@ fn discover_product_sessions(
     Ok(sessions)
 }
 
+/// 计算 `conversation_summaries.db` 及 `-wal` 旁路文件的元数据水位签名（仅 `symlink_metadata`，绝不打开 SQLite），
+/// 供子代理发现缓存在父会话空闲后及时感知晚到的 `run_workflow` 摘要库落盘。无摘要库文件时返回 `0`。
+pub(super) fn probe_summary_db_watermark(gemini_root: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if !gemini_root.is_absolute() {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut found_any = false;
+    for product in DISCOVERY_PRODUCTS {
+        for name in ["conversation_summaries.db", "conversation_summaries.db-wal"] {
+            let path = gemini_root.join(product).join(name);
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !is_symlink_or_reparse(&meta)
+                && meta.is_file()
+            {
+                found_any = true;
+                product.hash(&mut hasher);
+                name.hash(&mut hasher);
+                meta.len().hash(&mut hasher);
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|d| u64::try_from(d.as_millis()).ok())
+                    .unwrap_or(0);
+                mtime_ms.hash(&mut hasher);
+            }
+        }
+    }
+    if !found_any {
+        0
+    } else {
+        hasher.finish().max(1)
+    }
+}
+
+fn summary_child_has_on_disk_files(gemini_root: &Path, owner: &str, cid: &str) -> bool {
+    let conv_exists = [format!("{cid}.db"), format!("{cid}.pb")].iter().any(|file| {
+        safe_descendant_path(gemini_root, &[owner, "conversations", file])
+            .is_some_and(|(_, meta)| meta.is_file())
+    });
+    if conv_exists {
+        return true;
+    }
+    ["transcript_full.jsonl", "transcript.jsonl"].iter().any(|file| {
+        safe_descendant_path(
+            gemini_root,
+            &[owner, "brain", cid, ".system_generated", "logs", file],
+        )
+        .is_some_and(|(_, meta)| meta.is_file())
+    })
+}
+
+pub(super) struct SummaryChildrenLookup {
+    pub children: Vec<(String, String, u64)>,
+    pub incomplete: bool,
+}
+
+/// 只读查询本机 `conversation_summaries.db` 中归属于 `parent_native_id` 的直接子会话（供 `agy 1.5.22` `run_workflow` 等
+/// 通过 `parent_conversation_id` 关联到父会话的工作子代理发现使用）。
+/// 绝不修改数据库，严格复用 `discover_product_sessions` 的 `-wal`/`-shm` 旁路安全校验与 `app_data_dir` + 在盘文件校验，
+/// 跳过无本地文件的残留幽灵行；若存在非空摘要库却因锁库或读异常失败，返回 `incomplete = true` 避免不完整结果写入缓存；
+/// WSL 实例必须走 `wsl_find_summary_children`，禁止经 Windows 9P 直接打开 WAL SQLite。
+pub(super) fn find_summary_children(
+    gemini_root: &Path,
+    parent_native_id: &str,
+) -> SummaryChildrenLookup {
+    if !gemini_root.is_absolute() || !valid_native_id(parent_native_id) {
+        return SummaryChildrenLookup {
+            children: Vec::new(),
+            incomplete: false,
+        };
+    }
+    let mut by_id: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    let mut incomplete = false;
+    for product in DISCOVERY_PRODUCTS {
+        let (db_path, meta) = match safe_descendant_path_checked(
+            gemini_root,
+            &[product, "conversation_summaries.db"],
+        ) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(_) => {
+                incomplete = true;
+                continue;
+            }
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        // 与 discover_product_sessions 保持完全一致的 WAL 旁路安全校验：
+        // - 存在 -wal/-shm 且为符号链接/Junction/非普通文件/读取失败时拒绝打开该库；
+        // - 存在 -shm（哪怕 0 字节）或非空 -wal 时一律视为活跃 WAL，不得使用 immutable=1。
+        let mut has_active_wal_or_shm = false;
+        let mut sidecar_unsafe = false;
+        for sidecar in ["conversation_summaries.db-wal", "conversation_summaries.db-shm"] {
+            let side_path = db_path.parent().unwrap_or(gemini_root).join(sidecar);
+            match std::fs::symlink_metadata(&side_path) {
+                Ok(_) => {
+                    let Some((_, m)) = safe_descendant_path(gemini_root, &[product, sidecar]) else {
+                        sidecar_unsafe = true;
+                        break;
+                    };
+                    if !m.is_file() {
+                        sidecar_unsafe = true;
+                        break;
+                    }
+                    if sidecar.ends_with("-shm") || m.len() > 0 {
+                        has_active_wal_or_shm = true;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    sidecar_unsafe = true;
+                    break;
+                }
+            }
+        }
+        if sidecar_unsafe {
+            incomplete = true;
+            continue;
+        }
+        let Ok(uri) = sqlite_discovery_uri(&db_path, !has_active_wal_or_shm) else {
+            incomplete = true;
+            continue;
+        };
+        let Ok(conn) = rusqlite::Connection::open_with_flags(
+            uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            incomplete = true;
+            continue;
+        };
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(300));
+        let _ = conn.pragma_update(None, "query_only", true);
+        let mut cols = std::collections::HashSet::new();
+        let mut pragma_failed = false;
+        match conn.prepare("PRAGMA table_info(conversation_summaries)") {
+            Ok(mut info) => match info.query([]) {
+                Ok(mut rows) => loop {
+                    match rows.next() {
+                        Ok(Some(row)) => {
+                            if let Ok(name) = row.get::<_, String>(1) {
+                                cols.insert(name);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            pragma_failed = true;
+                            break;
+                        }
+                    }
+                },
+                Err(_) => pragma_failed = true,
+            },
+            Err(_) => pragma_failed = true,
+        }
+        if pragma_failed {
+            incomplete = true;
+            continue;
+        }
+        if !cols.contains("conversation_id") || !cols.contains("parent_conversation_id") {
+            continue;
+        }
+        let title_expr = if cols.contains("title") { "title" } else { "''" };
+        let preview_expr = if cols.contains("preview") { "preview" } else { "''" };
+        let lmt_expr = if cols.contains("last_modified_time") {
+            "last_modified_time"
+        } else {
+            "''"
+        };
+        let app_dir_expr = if cols.contains("app_data_dir") {
+            "app_data_dir"
+        } else {
+            "''"
+        };
+        let sql = format!(
+            "SELECT conversation_id, {title_expr}, {preview_expr}, {lmt_expr}, {app_dir_expr} \
+             FROM conversation_summaries \
+             WHERE parent_conversation_id = ?1 \
+             ORDER BY {lmt_expr} DESC \
+             LIMIT 64"
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            incomplete = true;
+            continue;
+        };
+        let Ok(mut rows) = stmt.query(rusqlite::params![parent_native_id]) else {
+            incomplete = true;
+            continue;
+        };
+        loop {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(_) => {
+                    incomplete = true;
+                    break;
+                }
+            };
+            let Ok(cid_ref) = row.get_ref(0) else {
+                continue;
+            };
+            let cid = sql_value_to_string(cid_ref);
+            if !valid_native_id(&cid) || cid == parent_native_id {
+                continue;
+            }
+            let declared = row.get_ref(4).map(sql_value_to_string).unwrap_or_default();
+            let owner = if declared.trim().is_empty() {
+                product
+            } else {
+                let Some(owner) = DISCOVERY_PRODUCTS
+                    .iter()
+                    .copied()
+                    .find(|candidate| *candidate == declared.trim())
+                else {
+                    continue;
+                };
+                owner
+            };
+            // 仅收录在盘仍存在真实会话或转录文件的子会话，过滤摘要库中的已删残留幽灵行。
+            if !summary_child_has_on_disk_files(gemini_root, owner, &cid) {
+                continue;
+            }
+            let raw_title = row.get_ref(1).map(sql_value_to_string).unwrap_or_default();
+            let raw_preview = row.get_ref(2).map(sql_value_to_string).unwrap_or_default();
+            let title = if !raw_title.trim().is_empty() {
+                truncate_chars(&raw_title, MAX_DISCOVERY_TITLE_CHARS)
+            } else {
+                truncate_chars(&raw_preview, MAX_DISCOVERY_TITLE_CHARS)
+            };
+            let lmt = row.get_ref(3).map(sql_value_to_string).unwrap_or_default();
+            let ts_ms = {
+                let norm = normalize_summary_timestamp(&lmt);
+                chrono::DateTime::parse_from_rfc3339(&norm)
+                    .ok()
+                    .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+                    .unwrap_or(0)
+            };
+            by_id
+                .entry(cid)
+                .and_modify(|(existing_title, existing_ts)| {
+                    if ts_ms >= *existing_ts {
+                        *existing_ts = ts_ms;
+                        if !title.is_empty() {
+                            *existing_title = title.clone();
+                        }
+                    } else if existing_title.is_empty() && !title.is_empty() {
+                        *existing_title = title.clone();
+                    }
+                })
+                .or_insert((title, ts_ms));
+        }
+    }
+    let mut out: Vec<(String, String, u64)> = by_id
+        .into_iter()
+        .map(|(cid, (title, ts_ms))| (cid, title, ts_ms))
+        .collect();
+    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    SummaryChildrenLookup {
+        children: out,
+        incomplete,
+    }
+}
+
+/// WSL 内纯只读批量查询 `conversation_summaries.db` 中归属于 `root_parent_native_id` 的后代子会话树
+/// （单次无窗口 `python3` 调用完成最多 4 层 / 64 条 BFS），彻底避免 Windows 跨 9P 直接打开 WAL SQLite。
+/// 返回 `Some((tree, incomplete))`；命令超时/解析失败返回 `None`。
+pub(super) async fn wsl_find_summary_children(
+    distribution: &str,
+    user: &str,
+    root_parent_native_id: &str,
+) -> Option<(BTreeMap<String, Vec<(String, String, u64)>>, bool)> {
+    use tokio::io::AsyncReadExt;
+
+    if !cfg!(windows)
+        || !valid_native_id(root_parent_native_id)
+        || !super::super::preferences::valid_distribution_name(distribution)
+        || !valid_wsl_username(user)
+    {
+        return None;
+    }
+    const SCRIPT: &str = r#"import collections, json, os, pathlib, re, sqlite3, stat, sys
+root_parent = sys.argv[1] if len(sys.argv) > 1 else ""
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+PRODUCTS = ("antigravity-cli", "antigravity", "antigravity-ide")
+if not ID_RE.match(root_parent):
+    print(json.dumps({"children": {}, "incomplete": False}))
+    sys.exit(0)
+home = os.path.expanduser("~")
+gemini_root = os.path.realpath(os.path.join(home, ".gemini"))
+
+def safe_inside(base, target):
+    if os.path.islink(target):
+        return False
+    real = os.path.realpath(target)
+    return real == base or real.startswith(base + os.sep)
+
+def to_str(v):
+    if v is None or isinstance(v, (bytes, bytearray)):
+        return ""
+    return v if isinstance(v, str) else str(v)
+
+def has_on_disk(owner, cid):
+    try:
+        conv_dir = os.path.join(gemini_root, owner, "conversations")
+        for ext in (".db", ".pb"):
+            fp = os.path.join(conv_dir, cid + ext)
+            if os.path.lexists(fp) and safe_inside(conv_dir, fp) and os.path.isfile(fp):
+                return True
+        logs_dir = os.path.join(gemini_root, owner, "brain", cid, ".system_generated", "logs")
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            fp = os.path.join(logs_dir, name)
+            if os.path.lexists(fp) and safe_inside(gemini_root, fp) and os.path.isfile(fp):
+                return True
+    except OSError:
+        return False
+    return False
+
+conns = []
+had_error = False
+try:
+    for product in PRODUCTS:
+        prod_dir = os.path.join(gemini_root, product)
+        db_path = os.path.join(prod_dir, "conversation_summaries.db")
+        try:
+            p_lst = os.lstat(prod_dir)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            had_error = True
+            continue
+        if stat.S_ISLNK(p_lst.st_mode) or not stat.S_ISDIR(p_lst.st_mode):
+            continue
+        try:
+            if not safe_inside(gemini_root, prod_dir):
+                continue
+            d_lst = os.lstat(db_path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            had_error = True
+            continue
+        if stat.S_ISLNK(d_lst.st_mode) or not stat.S_ISREG(d_lst.st_mode) or d_lst.st_size == 0:
+            continue
+        try:
+            if not safe_inside(gemini_root, db_path):
+                continue
+        except OSError:
+            had_error = True
+            continue
+        has_active = False
+        unsafe = False
+        for side in ("conversation_summaries.db-wal", "conversation_summaries.db-shm"):
+            sp = os.path.join(prod_dir, side)
+            try:
+                s_lst = os.lstat(sp)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unsafe = True
+                break
+            try:
+                if stat.S_ISLNK(s_lst.st_mode) or not stat.S_ISREG(s_lst.st_mode) or not safe_inside(gemini_root, sp):
+                    unsafe = True
+                    break
+            except OSError:
+                unsafe = True
+                break
+            if side.endswith("-shm") or s_lst.st_size > 0:
+                has_active = True
+        if unsafe:
+            had_error = True
+            continue
+        uri = pathlib.Path(db_path).as_uri() + ("?mode=ro" if has_active else "?mode=ro&immutable=1")
+        try:
+            con = sqlite3.connect(uri, uri=True, timeout=0.3)
+            con.execute("PRAGMA query_only = ON")
+            cols = {r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)").fetchall() if len(r) > 1}
+            if "conversation_id" not in cols or "parent_conversation_id" not in cols:
+                con.close()
+                continue
+            t_col = "title" if "title" in cols else "''"
+            p_col = "preview" if "preview" in cols else "''"
+            m_col = "last_modified_time" if "last_modified_time" in cols else "''"
+            a_col = "app_data_dir" if "app_data_dir" in cols else "''"
+            sql = (f"SELECT conversation_id, {t_col}, {p_col}, {m_col}, {a_col} "
+                   f"FROM conversation_summaries WHERE parent_conversation_id = ? "
+                   f"ORDER BY {m_col} DESC LIMIT 64")
+            conns.append((product, con, sql))
+        except Exception:
+            had_error = True
+            continue
+
+    tree = {}
+    visited = {root_parent}
+    queue = collections.deque([(root_parent, 0)])
+    total = 0
+    while queue and total < 64:
+        parent_id, depth = queue.popleft()
+        if depth >= 4:
+            continue
+        found = {}
+        for product, con, sql in conns:
+            try:
+                rows = con.execute(sql, (parent_id,)).fetchall()
+            except Exception:
+                had_error = True
+                continue
+            for cid, title, preview, lmt, declared in rows:
+                cid = to_str(cid)
+                if not ID_RE.match(cid) or cid == parent_id:
+                    continue
+                declared = to_str(declared).strip()
+                owner = product if not declared else (declared if declared in PRODUCTS else None)
+                if owner is None or not has_on_disk(owner, cid):
+                    continue
+                t = (to_str(title).strip() or to_str(preview).strip())[:512]
+                m = to_str(lmt)[:128]
+                prev = found.get(cid)
+                if prev is None or m >= prev["lastModifiedTime"]:
+                    found[cid] = {"id": cid, "title": t or (prev["title"] if prev else ""), "lastModifiedTime": m}
+                elif not prev["title"] and t:
+                    prev["title"] = t
+        if found:
+            items = list(found.values())
+            tree[parent_id] = items
+            for item in items:
+                cid = item["id"]
+                if cid not in visited and total < 64:
+                    visited.add(cid)
+                    total += 1
+                    queue.append((cid, depth + 1))
+    print(json.dumps({"children": tree, "incomplete": had_error}, ensure_ascii=False))
+finally:
+    for _, con, _ in conns:
+        try:
+            con.close()
+        except Exception:
+            pass
+"#;
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
+    command
+        .args([
+            "--distribution",
+            distribution,
+            "--user",
+            user,
+            "--cd",
+            "~",
+            "--exec",
+            "python3",
+            "-c",
+            SCRIPT,
+            root_parent_native_id,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let read_io = async {
+        let mut out = Vec::new();
+        let mut overflow = false;
+        let mut chunk = [0u8; 4096];
+        const MAX_BYTES: usize = 512 * 1024;
+        loop {
+            let n = stdout.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            let room = MAX_BYTES.saturating_sub(out.len());
+            if room > 0 {
+                out.extend_from_slice(&chunk[..n.min(room)]);
+            }
+            if n > room {
+                overflow = true;
+            }
+        }
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status, out, overflow))
+    };
+    let (status, out_buf, overflow) =
+        match tokio::time::timeout(std::time::Duration::from_secs(4), read_io).await {
+            Ok(Ok(res)) => res,
+            _ => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return None;
+            }
+        };
+    if overflow || !status.success() {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(&out_buf).ok()?;
+    let obj = parsed.get("children")?.as_object()?;
+    let incomplete = parsed["incomplete"].as_bool().unwrap_or(false);
+    let mut result: BTreeMap<String, Vec<(String, String, u64)>> = BTreeMap::new();
+    for (parent_id, entries) in obj {
+        if !valid_native_id(parent_id) {
+            continue;
+        }
+        let mut list = Vec::new();
+        for item in entries.as_array().into_iter().flatten() {
+            let Some(cid) = item["id"].as_str().filter(|id| valid_native_id(id)) else {
+                continue;
+            };
+            let title = truncate_chars(item["title"].as_str().unwrap_or(""), MAX_DISCOVERY_TITLE_CHARS);
+            let raw_lmt = item["lastModifiedTime"].as_str().unwrap_or("");
+            let ts_ms = {
+                let norm = normalize_summary_timestamp(raw_lmt);
+                chrono::DateTime::parse_from_rfc3339(&norm)
+                    .ok()
+                    .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+                    .unwrap_or(0)
+            };
+            list.push((cid.to_owned(), title, ts_ms));
+        }
+        list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        result.insert(parent_id.clone(), list);
+    }
+    Some((result, incomplete))
+}
+
 fn valid_wsl_username(user: &str) -> bool {
     !user.is_empty()
         && user.len() <= 64
@@ -1067,7 +1595,13 @@ fn read_single_transcript_tail_file(path: &Path) -> SingleTailRead {
     let has_tool_calls = row["tool_calls"]
         .as_array()
         .is_some_and(|calls| !calls.is_empty());
-    let state = if row_type == "PLANNER_RESPONSE" && status == "DONE" && !has_tool_calls {
+    // agy 1.5.22 起被取消/中断的步骤正式写入 transcript[_full].jsonl；
+    // 末行为 PLANNER_RESPONSE(DONE, 无工具) 或被明确取消/中断的 PLANNER_RESPONSE/USER_INPUT 时视为已交回空闲，
+    // 而单条 GENERIC(CANCELED) 仍保守按 ActiveOrPending 处理（防止拒绝单个工具后模型继续回复时提前结束被动唤醒）。
+    let state = if (row_type == "PLANNER_RESPONSE" && status == "DONE" && !has_tool_calls)
+        || (matches!(row_type, "PLANNER_RESPONSE" | "USER_INPUT")
+            && is_canceled_step_status(status))
+    {
         TranscriptTailState::IdleYielded
     } else {
         TranscriptTailState::ActiveOrPending
@@ -1634,6 +2168,124 @@ fn parse_transcript_jsonl_internal(
     parsed
 }
 
+pub(super) fn is_canceled_step_status(status: &str) -> bool {
+    matches!(status, "CANCELED" | "CANCELLED" | "INTERRUPTED")
+}
+
+/// Antigravity 原生 `GENERIC` 步骤的可消费终态/单步后台态分类（`local_store` 与 `subagents` 单一共享源）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GenericBatchStatus {
+    Done,
+    Error,
+    Canceled,
+    Running,
+}
+
+pub(super) fn classify_generic_batch_status(status: &str) -> Option<GenericBatchStatus> {
+    if is_canceled_step_status(status) {
+        Some(GenericBatchStatus::Canceled)
+    } else {
+        match status {
+            "DONE" => Some(GenericBatchStatus::Done),
+            "ERROR" => Some(GenericBatchStatus::Error),
+            // 原生后台 run_command 在转录中仅落一条 RUNNING，后续完成由 SYSTEM_MESSAGE 异步通知，
+            // 必须消费其槽位以保持并行批次游标与后续工具/问答对齐。
+            "RUNNING" => Some(GenericBatchStatus::Running),
+            _ => None,
+        }
+    }
+}
+
+pub(super) enum BatchStepConsume<'a, T> {
+    Matched { slot: &'a T, exhausted: bool },
+    DuplicateOrStale,
+    Overflow,
+}
+
+/// 统一管理 `PLANNER_RESPONSE.tool_calls -> GENERIC` 批次游标推进器，
+/// 由 `local_store` 与 `subagents` 共享，消除双套状态机游标/状态口径漂移。
+/// 同时支持三种原生 `GENERIC(RUNNING)` 轨迹：
+/// 1) 同一步 `step_index` 先 `RUNNING` 后 `DONE/ERROR/CANCELED`：原位复用对应槽位，不推进游标；
+/// 2) 并行多工具交错 `step=2 RUNNING -> step=3 RUNNING -> step=2 DONE -> step=3 DONE`：按 `consumed` 记录完整追踪所有未终态槽位；
+/// 3) 后台 `run_command` 仅落一条 `RUNNING` 后批次槽位已满且后续出现更晚步骤：返回 `Overflow` 以便调用方释放批次走兜底。
+#[derive(Debug)]
+pub(super) struct TranscriptToolBatch<T> {
+    min_step: u64,
+    slots: Vec<T>,
+    cursor: usize,
+    consumed: Vec<(usize, u64, GenericBatchStatus)>,
+}
+
+impl<T> TranscriptToolBatch<T> {
+    pub(super) fn new(planner_step: u64, slots: Vec<T>) -> Option<Self> {
+        (!slots.is_empty()).then_some(Self {
+            min_step: planner_step.saturating_add(1),
+            slots,
+            cursor: 0,
+            consumed: Vec::new(),
+        })
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.cursor >= self.slots.len()
+            && self
+                .consumed
+                .iter()
+                .all(|(_, _, k)| *k != GenericBatchStatus::Running)
+    }
+
+    pub(super) fn consume_step(
+        &mut self,
+        step_index: u64,
+        kind: GenericBatchStatus,
+    ) -> BatchStepConsume<'_, T> {
+        if let Some(entry) = self
+            .consumed
+            .iter_mut()
+            .find(|(_, prev_step, _)| *prev_step == step_index)
+        {
+            if entry.2 == GenericBatchStatus::Running && kind != GenericBatchStatus::Running {
+                let slot_idx = entry.0;
+                entry.2 = kind;
+                let exhausted = self.is_exhausted();
+                return BatchStepConsume::Matched {
+                    slot: &self.slots[slot_idx],
+                    exhausted,
+                };
+            }
+            return BatchStepConsume::DuplicateOrStale;
+        }
+        if step_index < self.min_step {
+            return BatchStepConsume::DuplicateOrStale;
+        }
+        if self.cursor >= self.slots.len() {
+            return BatchStepConsume::Overflow;
+        }
+        let idx = self.cursor;
+        self.cursor += 1;
+        self.min_step = step_index.saturating_add(1);
+        self.consumed.push((idx, step_index, kind));
+        let exhausted = self.is_exhausted();
+        BatchStepConsume::Matched {
+            slot: &self.slots[idx],
+            exhausted,
+        }
+    }
+
+    pub(super) fn consume_generic(
+        &mut self,
+        step_index: u64,
+        source: &str,
+        status: &str,
+    ) -> Option<(BatchStepConsume<'_, T>, GenericBatchStatus)> {
+        if !(source.is_empty() || source == "MODEL") {
+            return None;
+        }
+        let kind = classify_generic_batch_status(status)?;
+        Some((self.consume_step(step_index, kind), kind))
+    }
+}
+
 fn parse_transcript_rows(
     rows: Vec<Option<(usize, Value)>>,
     native_id: &str,
@@ -1651,13 +2303,10 @@ fn parse_transcript_rows(
     let mut origin = super::checkpoints::Origin::default();
     let mut checkpoints: Vec<super::checkpoints::Checkpoint> = Vec::new();
     let mut latest_checkpoint_step: Option<u64> = None;
-    struct PendingAskBatch {
-        min_step: u64,
-        slots: Vec<Option<(usize, usize)>>,
-        cursor: usize,
-        last_consumed_step: Option<u64>,
-    }
-    let mut pending_ask_batch: Option<PendingAskBatch> = None;
+    // 记录每个工具槽位对应的 `(turn_idx, item_idx, is_untruncated_ask)`，
+    // 复用共享 TranscriptToolBatch 游标推进器，既回填未截断 ask_question 答案，
+    // 也精准处理 agy 1.5.22+ GENERIC(CANCELED) 中断与后台 run_command 的 GENERIC(RUNNING) 占位。
+    let mut pending_tool_batch: Option<TranscriptToolBatch<Option<(usize, usize, bool)>>> = None;
 
     for row in rows {
         let Some((line_idx, entry)) = row else {
@@ -1665,7 +2314,7 @@ fn parse_transcript_rows(
             notices.interrupt();
             subagent_observer.interrupt();
             origin.invalidate_input();
-            pending_ask_batch = None;
+            pending_tool_batch = None;
             continue;
         };
         let step_index = entry["step_index"]
@@ -1678,6 +2327,7 @@ fn parse_transcript_rows(
             .unwrap_or(0);
         let entry_type = entry["type"].as_str().unwrap_or("");
         let source = entry["source"].as_str().unwrap_or("");
+        let entry_status = entry["status"].as_str().unwrap_or("");
         if (entry_type == "USER_INPUT" || entry_type == "PLANNER_RESPONSE" || source == "USER")
             && !entry["step_index"].is_u64()
         {
@@ -1712,7 +2362,7 @@ fn parse_transcript_rows(
         notices.observe(native_id, &entry, &mut turns);
         match entry_type {
             "SYSTEM_MESSAGE" if source == "SYSTEM" && subagent_parent_native_id.is_some() => {
-                pending_ask_batch = None;
+                pending_tool_batch = None;
                 // 子智能体详情视图：将所属父会话通过原生 SYSTEM_MESSAGE 派发的任务与续发指令投影为用户轮次。
                 let allow_truncated = super::subagents::entry_content_truncated(&entry);
                 if let Some((env_ts, sender, body)) = super::subagents::parse_system_message_envelope(
@@ -1744,7 +2394,7 @@ fn parse_transcript_rows(
                 }
             }
             "USER_INPUT" => {
-                pending_ask_batch = None;
+                pending_tool_batch = None;
                 let raw_content = entry["content"].as_str().unwrap_or("");
                 let user_text = extract_user_request_text(raw_content);
                 // 提取外部本地转录用户消息自带的 media 元数据（`.user_uploaded/<file>`），供编辑重发时安全保留或 Fail-Closed 拦截静默丢图。
@@ -1792,9 +2442,14 @@ fn parse_transcript_rows(
                 if ts_ms > 0 {
                     user_item["sentAtMs"] = json!(ts_ms);
                 }
+                let initial_turn_status = if is_canceled_step_status(entry_status) {
+                    "interrupted"
+                } else {
+                    "completed"
+                };
                 turns.push(json!({
                     "id": format!("agy-local-turn-{step_index}"),
-                    "status": "completed",
+                    "status": initial_turn_status,
                     "createdAt": ts_ms,
                     "completedAt": ts_ms,
                     "turnStartedAtMs": ts_ms,
@@ -1804,7 +2459,7 @@ fn parse_transcript_rows(
                 }));
             }
             "CHECKPOINT" => {
-                pending_ask_batch = None;
+                pending_tool_batch = None;
                 // 无论自动压缩还是手动 /compact，仅当原生 CHECKPOINT 确认为 DONE 且具备明确 step_index 时
                 // 推进 latest_checkpoint_step（与 checkpoints.rs / transcript_metrics.rs 严格对齐），
                 // 避免失败/取消的压缩或缺失 step_index 的行（回退物理行号）误清空有效上下文环。
@@ -1862,7 +2517,8 @@ fn parse_transcript_rows(
                 }));
             }
             "PLANNER_RESPONSE" => {
-                pending_ask_batch = None;
+                pending_tool_batch = None;
+                let planner_canceled = is_canceled_step_status(entry_status);
                 if let Some(model_raw) = entry["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     let (base, effort) = split_model_effort(model_raw);
                     last_model = base;
@@ -1887,7 +2543,7 @@ fn parse_transcript_rows(
                 if turns.is_empty() {
                     turns.push(json!({
                         "id": format!("agy-local-turn-{step_index}"),
-                        "status": "completed",
+                        "status": if planner_canceled { "interrupted" } else { "completed" },
                         "createdAt": ts_ms,
                         "completedAt": ts_ms,
                         "turnStartedAtMs": ts_ms,
@@ -1905,19 +2561,31 @@ fn parse_transcript_rows(
                     usage_complete = false;
                 }
                 let turn = turns.last_mut().unwrap();
+                // agy 1.5.22 起被取消/中断的 PLANNER_RESPONSE 会直接写入转录；
+                // 还原为 `interrupted`，若后续同轮出现正常 `DONE` 的 PLANNER_RESPONSE 再恢复为 `completed`。
+                if planner_canceled {
+                    turn["status"] = json!("interrupted");
+                } else if entry_status.is_empty() || entry_status == "DONE" {
+                    turn["status"] = json!("completed");
+                }
                 if ts_ms > 0 {
                     // PLANNER_RESPONSE.created_at 是请求开始时间，不能倒推首 Token 或实际完成时间。
                     turn["completedAt"] = json!(ts_ms);
                     turn["turnCompletedAtMs"] = json!(ts_ms);
                 }
                 let items = turn["items"].as_array_mut().unwrap();
+                let item_status = if planner_canceled {
+                    "interrupted"
+                } else {
+                    "completed"
+                };
                 if let Some(thought) = thinking {
                     items.push(json!({
                         "id": format!("agy-local-thought-{step_index}"),
                         "type": "reasoning",
                         "summary": [],
                         "content": [thought],
-                        "status": "completed",
+                        "status": item_status,
                     }));
                 }
                 let mut latest_plan: Option<Vec<Value>> = None;
@@ -1925,9 +2593,10 @@ fn parse_transcript_rows(
                     let tool_calls_truncated = entry["truncated_fields"]
                         .as_array()
                         .is_some_and(|arr| arr.iter().any(|field| field == "tool_calls"));
+                    let initial_tool_status = item_status;
                     // 单个 PLANNER_RESPONSE 可能同批发起多个工具调用（如 [update_steps, ask_question]），
-                    // 按原始顺序记录全部槽位，避免紧随的非问答工具 GENERIC 提前消费掉 ask_question。
-                    let mut batch_slots: Vec<Option<(usize, usize)>> = Vec::with_capacity(calls.len());
+                    // 按原始顺序记录全部槽位，供后续 GENERIC 回填问答或标记被取消的工具。
+                    let mut batch_slots: Vec<Option<(usize, usize, bool)>> = Vec::with_capacity(calls.len());
                     for (idx, call) in calls.iter().enumerate() {
                         if !tool_calls_truncated
                             && call["name"].as_str().map(str::trim) == Some("update_steps")
@@ -1936,26 +2605,23 @@ fn parse_transcript_rows(
                             latest_plan = Some(super::projection::normalize_plan_entries(steps));
                         }
                         let mut slot = None;
-                        if let Some(item) =
-                            project_local_tool_call(step_index, idx, call, tool_calls_truncated)
-                        {
+                        if let Some(item) = project_local_tool_call(
+                            step_index,
+                            idx,
+                            call,
+                            tool_calls_truncated,
+                            initial_tool_status,
+                        ) {
                             let is_untruncated_ask = !tool_calls_truncated
                                 && item["type"] == "dynamicToolCall"
                                 && item["tool"] == "ask_question";
                             items.push(item);
-                            if is_untruncated_ask {
-                                slot = Some((turn_idx, items.len() - 1));
-                            }
+                            slot = Some((turn_idx, items.len() - 1, is_untruncated_ask));
                         }
                         batch_slots.push(slot);
                     }
                     if batch_slots.iter().any(Option::is_some) {
-                        pending_ask_batch = Some(PendingAskBatch {
-                            min_step: step_index.saturating_add(1),
-                            slots: batch_slots,
-                            cursor: 0,
-                            last_consumed_step: None,
-                        });
+                        pending_tool_batch = TranscriptToolBatch::new(step_index, batch_slots);
                     }
                 }
                 if let Some(reply) = content {
@@ -1966,7 +2632,7 @@ fn parse_transcript_rows(
                         "id": format!("agy-local-msg-{step_index}"),
                         "type": "agentMessage",
                         "text": reply,
-                        "status": "completed",
+                        "status": item_status,
                     });
                     if ts_ms > 0 {
                         msg["sentAtMs"] = json!(ts_ms);
@@ -1978,7 +2644,7 @@ fn parse_transcript_rows(
                 }
             }
             "ERROR_MESSAGE" => {
-                pending_ask_batch = None;
+                pending_tool_batch = None;
                 // 用户要求历史错误也逐字保留；原生实际将错误写在 error 字段，部分记录使用 content。
                 // ERROR_MESSAGE.status=DONE 只说明该记录完成，后面仍可能重试成功，不能据此设置 turn.error / failed。
                 let mut texts = Vec::new();
@@ -2024,41 +2690,56 @@ fn parse_transcript_rows(
                 }
             }
             "GENERIC" => {
-                // 用户要求补齐 Antigravity 问答回复气泡：紧随 PLANNER_RESPONSE 工具批次后的 GENERIC 终态记录
-                // 按同批槽位游标一一对应，仅在未截断的 DONE 记录命中 ask_question 槽位时回写 questionAnswers。
+                // 紧随 PLANNER_RESPONSE 工具批次后的 GENERIC 记录通过共享 TranscriptToolBatch 按槽位游标一一对应：
+                // - 未截断 DONE 命中 ask_question 时回写 questionAnswers；
+                // - agy 1.5.22+ 被取消/中断的 GENERIC 记录将对应工具与当前轮次标为 `interrupted`（同轮后续若再产出正常回复会恢复为 `completed`）；
+                // - 后台 run_command 的 RUNNING 记录推进游标但不改写条目状态，并行交错 RUNNING->终态互不覆盖。
                 let status = entry["status"].as_str().unwrap_or("");
-                let is_terminal = matches!(status, "DONE" | "ERROR" | "CANCELLED" | "CANCELED");
-                if is_terminal
-                    && (source.is_empty() || source == "MODEL")
-                    && let Some(batch) = pending_ask_batch.as_mut()
-                    && step_index >= batch.min_step
-                    && batch.cursor < batch.slots.len()
-                    && batch.last_consumed_step != Some(step_index)
+                if let Some(batch) = pending_tool_batch.as_mut()
+                    && let Some((outcome, batch_status)) =
+                        batch.consume_generic(step_index, source, status)
                 {
-                    let slot = batch.slots[batch.cursor];
-                    batch.cursor += 1;
-                    batch.last_consumed_step = Some(step_index);
-                    let exhausted = batch.cursor >= batch.slots.len();
-                    if status == "DONE"
-                        && !super::subagents::entry_content_truncated(&entry)
-                        && let Some((turn_idx, item_idx)) = slot
-                        && let Some(content) = entry["content"].as_str()
-                        && let Some(item) = turns
-                            .get_mut(turn_idx)
-                            .and_then(|t| t["items"].as_array_mut())
-                            .and_then(|items| items.get_mut(item_idx))
-                        && let Some(answers) =
-                            super::elicitation::parse_ask_question_answers(&item["arguments"], content)
-                    {
-                        item["questionAnswers"] = json!(answers);
-                    }
-                    if exhausted {
-                        pending_ask_batch = None;
+                    match outcome {
+                        BatchStepConsume::Matched { slot: &slot, exhausted } => {
+                            if let Some((turn_idx, item_idx, is_untruncated_ask)) = slot {
+                                if batch_status == GenericBatchStatus::Done
+                                    && is_untruncated_ask
+                                    && !super::subagents::entry_content_truncated(&entry)
+                                    && let Some(content) = entry["content"].as_str()
+                                    && let Some(item) = turns
+                                        .get_mut(turn_idx)
+                                        .and_then(|t| t["items"].as_array_mut())
+                                        .and_then(|items| items.get_mut(item_idx))
+                                    && let Some(answers) =
+                                        super::elicitation::parse_ask_question_answers(&item["arguments"], content)
+                                {
+                                    item["questionAnswers"] = json!(answers);
+                                } else if batch_status == GenericBatchStatus::Canceled
+                                    && let Some(turn) = turns.get_mut(turn_idx)
+                                {
+                                    if let Some(item) = turn["items"]
+                                        .as_array_mut()
+                                        .and_then(|items| items.get_mut(item_idx))
+                                        && item["type"] != "collabAgentToolCall"
+                                    {
+                                        item["status"] = json!("interrupted");
+                                    }
+                                    turn["status"] = json!("interrupted");
+                                }
+                            }
+                            if exhausted {
+                                pending_tool_batch = None;
+                            }
+                        }
+                        BatchStepConsume::Overflow => {
+                            pending_tool_batch = None;
+                        }
+                        BatchStepConsume::DuplicateOrStale => {}
                     }
                 }
             }
             _ if source == "USER" => {
-                pending_ask_batch = None;
+                pending_tool_batch = None;
                 let user_text = extract_user_request_text(entry["content"].as_str().unwrap_or(""));
                 if !user_text.is_empty() {
                     let mut user_item = json!({
@@ -2071,7 +2752,7 @@ fn parse_transcript_rows(
                     }
                     turns.push(json!({
                         "id": format!("agy-local-turn-{step_index}"),
-                        "status": "completed",
+                        "status": if is_canceled_step_status(entry_status) { "interrupted" } else { "completed" },
                         "createdAt": ts_ms,
                         "completedAt": ts_ms,
                         "turnStartedAtMs": ts_ms,
@@ -2193,6 +2874,7 @@ fn project_local_tool_call(
     idx: usize,
     call: &Value,
     tool_calls_truncated: bool,
+    initial_status: &str,
 ) -> Option<Value> {
     let name = call["name"].as_str()?.trim();
     if name.is_empty() {
@@ -2210,7 +2892,7 @@ fn project_local_tool_call(
                 "id": id,
                 "type": "commandExecution",
                 "command": cmd,
-                "status": "completed",
+                "status": initial_status,
             }))
         }
         "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "write_to_file" => {
@@ -2230,7 +2912,7 @@ fn project_local_tool_call(
                 "id": id,
                 "type": "fileChange",
                 "changes": changes,
-                "status": "completed",
+                "status": initial_status,
             }))
         }
         "search_web" => {
@@ -2245,7 +2927,7 @@ fn project_local_tool_call(
                 "query": query,
                 "action": { "type": "search", "query": query },
                 "contentItems": [],
-                "status": "completed",
+                "status": initial_status,
             }))
         }
         _ if name.starts_with("mcp__") || name.starts_with("mcp_") => {
@@ -2264,20 +2946,24 @@ fn project_local_tool_call(
                 "server": server,
                 "tool": tool,
                 "arguments": args,
-                "status": "completed",
+                "status": initial_status,
             }))
         }
         "invoke_subagent" => {
             let display_name = super::subagents::display_name_from_args(&args);
-            Some(json!({
+            let mut item = json!({
                 "id": id,
                 "type": "collabAgentToolCall",
                 "source": "antigravity",
                 "tool": "spawn_agent",
                 "displayName": display_name,
                 "arguments": args,
-                "status": "completed",
-            }))
+                "status": initial_status,
+            });
+            if initial_status == "interrupted" {
+                item["displayStatus"] = json!("interrupted");
+            }
+            Some(item)
         }
         // Antigravity 内置工具（如 read_file、grep_search、find_by_name、list_dir 等）
         // 统一投影为 `source: "antigravity"` 的 `dynamicToolCall`，避免在活动折叠行误报为“已使用 antigravity 集成”。
@@ -2292,7 +2978,7 @@ fn project_local_tool_call(
                 "source": "antigravity",
                 "tool": name,
                 "arguments": normalized_args,
-                "status": "completed",
+                "status": initial_status,
             }))
         }
     }
@@ -2326,6 +3012,161 @@ pub(crate) fn valid_slash_command_name(name: &str) -> bool {
             .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | ':' | '-'))
 }
 
+/// 校验技能文件为非符号链接/NTFS Junction 且体积未超限的普通文件。
+fn valid_skill_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        !is_symlink_or_reparse(&meta) && meta.is_file() && meta.len() <= MAX_SKILL_BYTES
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SkillPreIdent {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for SkillPreIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for SkillPreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SkillSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<SkillPreIdent>,
+}
+
+impl Ord for SkillSemver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => self.prerelease.cmp(&other.prerelease),
+            })
+    }
+}
+
+impl PartialOrd for SkillSemver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver_u64(raw: &str) -> Option<u64> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+fn parse_skill_semver(raw: &str) -> Option<SkillSemver> {
+    let trimmed = raw.strip_prefix('v').or_else(|| raw.strip_prefix('V')).unwrap_or(raw);
+    let without_build = trimmed.split_once('+').map_or(trimmed, |(core, _)| core);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        Some(_) => return None,
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parse_semver_u64(parts.next()?)?;
+    let minor = parse_semver_u64(parts.next()?)?;
+    let patch = parse_semver_u64(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let prerelease = match pre {
+        Some(p) => {
+            let mut items = Vec::new();
+            for ident in p.split('.') {
+                if ident.is_empty() {
+                    return None;
+                }
+                if ident.bytes().all(|b| b.is_ascii_digit()) {
+                    items.push(SkillPreIdent::Numeric(parse_semver_u64(ident)?));
+                } else if ident.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    items.push(SkillPreIdent::AlphaNumeric(ident.to_owned()));
+                } else {
+                    return None;
+                }
+            }
+            items
+        }
+        None => Vec::new(),
+    };
+    Some(SkillSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+/// 解析技能目录中的 `SKILL.md`：
+/// 1) 优先读取直接子文件 `<folder>/SKILL.md`；
+/// 2) 对齐 agy 1.5.21 版本化技能目录 `<package>/<version>/SKILL.md`：直接先探测 `stable/SKILL.md`，
+///    否则遍历最多 `MAX_CANDIDATE_SCAN_ENTRIES` 个子目录取最高 SemVer（全面拦截符号链接与 Windows NTFS Junction）。
+fn resolve_skill_entry_file(folder: &Path) -> Option<PathBuf> {
+    let direct = folder.join("SKILL.md");
+    if valid_skill_file(&direct) {
+        return Some(direct);
+    }
+    let stable_dir = folder.join("stable");
+    if let Ok(meta) = std::fs::symlink_metadata(&stable_dir)
+        && !is_symlink_or_reparse(&meta)
+        && meta.is_dir()
+    {
+        let stable_file = stable_dir.join("SKILL.md");
+        if valid_skill_file(&stable_file) {
+            return Some(stable_file);
+        }
+    }
+    let entries = std::fs::read_dir(folder).ok()?;
+    let mut best_semver: Option<(SkillSemver, PathBuf)> = None;
+    for entry in entries.flatten().take(MAX_CANDIDATE_SCAN_ENTRIES) {
+        let sub = entry.path();
+        let Ok(sub_meta) = std::fs::symlink_metadata(&sub) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&sub_meta) || !sub_meta.is_dir() {
+            continue;
+        }
+        let sub_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(ver) = parse_skill_semver(&sub_name) else {
+            continue;
+        };
+        let candidate = sub.join("SKILL.md");
+        if !valid_skill_file(&candidate) {
+            continue;
+        }
+        if best_semver.as_ref().is_none_or(|(best, _)| ver > *best) {
+            best_semver = Some((ver, candidate));
+        }
+    }
+    best_semver.map(|(_, path)| path)
+}
+
 /// 扫描当前会话/工作区及用户级目录下的可用 Skills，格式化为输入区 `/` 菜单条目。
 pub(crate) fn scan_slash_skills(
     gemini_root: &Path,
@@ -2336,6 +3177,8 @@ pub(crate) fn scan_slash_skills(
     if let Some(ws) = workspace_root.filter(|p| p.is_absolute()) {
         dirs.push(ws.join(".gemini").join("skills"));
         dirs.push(ws.join(".agents").join("skills"));
+        // 对齐 agy 1.5.21：兼容单数 `.agent/` 目录中的工作区技能。
+        dirs.push(ws.join(".agent").join("skills"));
     }
     if gemini_root.is_absolute() {
         dirs.push(gemini_root.join("config").join("skills"));
@@ -2356,19 +3199,12 @@ pub(crate) fn scan_slash_skills(
             let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
                 continue;
             };
-            if folder_meta.file_type().is_symlink() || !folder_meta.is_dir() {
+            if is_symlink_or_reparse(&folder_meta) || !folder_meta.is_dir() {
                 continue;
             }
-            let skill_file = folder.join("SKILL.md");
-            let Ok(file_meta) = std::fs::symlink_metadata(&skill_file) else {
+            let Some(skill_file) = resolve_skill_entry_file(&folder) else {
                 continue;
             };
-            if file_meta.file_type().is_symlink()
-                || !file_meta.is_file()
-                || file_meta.len() > MAX_SKILL_BYTES
-            {
-                continue;
-            }
             let Ok(text) = std::fs::read_to_string(&skill_file) else {
                 continue;
             };
@@ -2429,19 +3265,12 @@ pub(crate) fn scan_local_skills(
             let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
                 continue;
             };
-            if folder_meta.file_type().is_symlink() || !folder_meta.is_dir() {
+            if is_symlink_or_reparse(&folder_meta) || !folder_meta.is_dir() {
                 continue;
             }
-            let skill_file = folder.join("SKILL.md");
-            let Ok(file_meta) = std::fs::symlink_metadata(&skill_file) else {
+            let Some(skill_file) = resolve_skill_entry_file(&folder) else {
                 continue;
             };
-            if file_meta.file_type().is_symlink()
-                || !file_meta.is_file()
-                || file_meta.len() > MAX_SKILL_BYTES
-            {
-                continue;
-            }
             let Ok(text) = std::fs::read_to_string(&skill_file) else {
                 continue;
             };
@@ -2488,36 +3317,57 @@ fn parse_skill_frontmatter(text: &str) -> (String, String) {
     };
     let mut name = String::new();
     let mut description = String::new();
-    let mut in_multiline_desc = false;
+    let mut summary = String::new();
+    let mut multiline_target: Option<&str> = None;
     let mut desc_lines: Vec<String> = Vec::new();
+    let mut summary_lines: Vec<String> = Vec::new();
     for line in rest.lines() {
         let stripped = line.trim_end_matches('\r');
         if stripped.trim() == "---" {
             break;
         }
-        if in_multiline_desc {
+        if let Some(target) = multiline_target {
             if stripped.starts_with(' ') || stripped.starts_with('\t') || stripped.trim().is_empty() {
                 let part = stripped.trim();
                 if !part.is_empty() {
-                    desc_lines.push(part.to_owned());
+                    if target == "description" {
+                        desc_lines.push(part.to_owned());
+                    } else {
+                        summary_lines.push(part.to_owned());
+                    }
                 }
                 continue;
             }
-            in_multiline_desc = false;
+            multiline_target = None;
         }
         if let Some(val) = stripped.strip_prefix("name:") {
             name = unquote_yaml_scalar(val);
         } else if let Some(val) = stripped.strip_prefix("description:") {
             let trimmed_val = val.trim();
             if matches!(trimmed_val, ">" | ">-" | "|" | "|-") {
-                in_multiline_desc = true;
+                multiline_target = Some("description");
             } else {
                 description = unquote_yaml_scalar(trimmed_val);
+            }
+        } else if let Some(val) = stripped.strip_prefix("summary:") {
+            // 对齐 agy 1.5.23：支持 frontmatter `summary` 字段作为缺失 `description` 时的摘要回退。
+            let trimmed_val = val.trim();
+            if matches!(trimmed_val, ">" | ">-" | "|" | "|-") {
+                multiline_target = Some("summary");
+            } else {
+                summary = unquote_yaml_scalar(trimmed_val);
             }
         }
     }
     if description.is_empty() && !desc_lines.is_empty() {
         description = desc_lines.join(" ");
+    }
+    if description.is_empty() {
+        description = if !summary.is_empty() {
+            summary
+        } else {
+            summary_lines.join(" ")
+        };
     }
     if description.chars().count() > 260 {
         description = format!("{}…", description.chars().take(259).collect::<String>());
@@ -4583,5 +5433,272 @@ mod tests {
             parsed_failed.token_usage["last"]["totalTokens"], 232_000,
             "ERROR 状态或缺失 step_index 的 CHECKPOINT 不得误清空压缩前有效上下文占用"
         );
+    }
+
+    #[test]
+    fn canceled_steps_project_interrupted_status_and_tail_idle_yielded() {
+        // 1) 末步为 CANCELED 的 PLANNER_RESPONSE：轮次与未完成工具均还原为 interrupted，尾读识别为 IdleYielded。
+        let rows = [
+            json!({"type":"USER_INPUT","step_index":0,"created_at":"2026-12-06T02:00:00Z","content":"修改两个位置"}),
+            json!({
+                "type":"PLANNER_RESPONSE",
+                "step_index":1,
+                "status":"CANCELED",
+                "created_at":"2026-12-06T02:00:02Z",
+                "model":"gemini-4-neon",
+                "tool_calls":[{
+                    "name":"edit_file",
+                    "args":{
+                        "Path":"/repo/a.rs",
+                        "Edits":[
+                            {"Target":"old1\n","Replacement":"new1\n"},
+                            {"Target":"old2\n","Replacement":"new2\n"}
+                        ]
+                    }
+                }]
+            }),
+        ];
+        let text = rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = parse_transcript_jsonl(&text, "cancel-test");
+        assert_eq!(parsed.turns.len(), 1);
+        assert_eq!(parsed.turns[0]["status"], "interrupted");
+        assert_eq!(parsed.turns[0]["items"][1]["type"], "fileChange");
+        assert_eq!(parsed.turns[0]["items"][1]["status"], "interrupted");
+        let diff = parsed.turns[0]["items"][1]["changes"][0]["diff"].as_str().unwrap();
+        assert!(diff.contains("-old1") && diff.contains("+new1") && diff.contains("-old2") && diff.contains("+new2"), "{diff}");
+
+        // 2) GENERIC(CANCELED) 后若同轮无后续回复保持 interrupted；有后续 DONE 回复则工具保持 interrupted、轮次恢复 completed。
+        let recovered_rows = [
+            json!({"type":"USER_INPUT","step_index":0,"created_at":"2026-12-06T02:00:00Z","content":"运行命令"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"2026-12-06T02:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"rm -rf /tmp/x"}}]}),
+            json!({"type":"GENERIC","step_index":2,"status":"CANCELED","source":"MODEL","created_at":"2026-12-06T02:00:02Z","content":"canceled"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":3,"status":"DONE","created_at":"2026-12-06T02:00:03Z","content":"已取消该命令"}),
+        ];
+        let recovered = parse_transcript_jsonl(
+            &recovered_rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"),
+            "cancel-recover-test",
+        );
+        assert_eq!(recovered.turns[0]["items"][1]["status"], "interrupted");
+        assert_eq!(recovered.turns[0]["status"], "completed");
+
+        // 3) 尾读判定：PLANNER_RESPONSE(CANCELED) => IdleYielded；GENERIC(CANCELED) 仍保守为 ActiveOrPending。
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("antigravity-cli/brain/cancel-tail/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), format!("{text}\n")).unwrap();
+        assert_eq!(
+            read_local_transcript_tail_state(dir.path(), "cancel-tail"),
+            TranscriptTailState::IdleYielded
+        );
+        let mid_cancel = [
+            recovered_rows[0].clone(),
+            recovered_rows[1].clone(),
+            recovered_rows[2].clone(),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(logs.join("transcript.jsonl"), format!("{mid_cancel}\n")).unwrap();
+        assert_eq!(
+            read_local_transcript_tail_state(dir.path(), "cancel-tail"),
+            TranscriptTailState::ActiveOrPending
+        );
+    }
+
+    #[test]
+    fn skill_discovery_supports_singular_agent_dir_versioned_packages_and_summary_frontmatter() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join(".gemini");
+        let ws = dir.path().join("repo");
+
+        // 1) 单数 .agent/skills + summary 回退
+        let singular = ws.join(".agent/skills/local-audit");
+        std::fs::create_dir_all(&singular).unwrap();
+        std::fs::write(
+            singular.join("SKILL.md"),
+            "---\nsummary: 审计工作区配置\n---\nbody\n",
+        )
+        .unwrap();
+
+        // 2) 版本化技能目录：stable 优先于更高 SemVer
+        for (ver, desc) in [("1.0.0", "old"), ("2.0.0", "newer"), ("stable", "stable release")] {
+            let p = gemini.join("config/skills/pkg-stable").join(ver);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("SKILL.md"), format!("---\ndescription: {desc}\n---\n")).unwrap();
+        }
+
+        // 3) 无 stable 时取最高 SemVer（忽略非 SemVer 子目录，正式版高于预发布版）
+        for (ver, desc) in [
+            ("v1.9.0", "older"),
+            ("1.10.0-rc.1", "prerelease"),
+            ("1.10.0", "highest"),
+            ("notes", "not-semver"),
+        ] {
+            let p = gemini.join("config/skills/pkg-semver").join(ver);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("SKILL.md"), format!("---\ndescription: {desc}\n---\n")).unwrap();
+        }
+
+        let slash = scan_slash_skills(&gemini, None, Some(&ws));
+        let by_name: BTreeMap<String, String> = slash
+            .iter()
+            .map(|row| {
+                (
+                    row["name"].as_str().unwrap_or("").to_owned(),
+                    row["description"].as_str().unwrap_or("").to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(by_name.get("local-audit").map(String::as_str), Some("审计工作区配置"));
+        assert_eq!(by_name.get("pkg-stable").map(String::as_str), Some("stable release"));
+        assert_eq!(by_name.get("pkg-semver").map(String::as_str), Some("highest"));
+        assert!(!by_name.contains_key("notes"));
+
+        let local = scan_local_skills(&gemini, None).unwrap();
+        let local_names: Vec<&str> = local["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert_eq!(local_names, vec!["pkg-semver", "pkg-stable"]);
+
+        // 4) 超过 128 个子目录时仍能直接命中 stable；前导零数字标识符必须被 SemVer 拒绝，确保 Eq/Ord 一致。
+        let crowded = gemini.join("config/skills/pkg-crowded");
+        for i in 0..140 {
+            let p = crowded.join(format!("a-{i:03}"));
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("SKILL.md"), "---\ndescription: noise\n---\n").unwrap();
+        }
+        let stable_dir = crowded.join("stable");
+        std::fs::create_dir_all(&stable_dir).unwrap();
+        std::fs::write(stable_dir.join("SKILL.md"), "---\ndescription: stable-wins\n---\n").unwrap();
+        let resolved = resolve_skill_entry_file(&crowded).expect("超过 128 个子项仍必须命中 stable");
+        assert!(resolved.ends_with(Path::new("stable").join("SKILL.md")), "{resolved:?}");
+        assert!(parse_skill_semver("01.2.3").is_none(), "前导零版本号应被拒绝");
+        assert!(parse_skill_semver("1.0.0-01").is_none(), "前导零数字预发布标识应被拒绝");
+        assert_eq!(
+            parse_skill_semver("1.0.0-1"),
+            parse_skill_semver("1.0.0-1")
+        );
+    }
+
+    #[test]
+    fn canceled_planner_response_marks_partial_reasoning_and_message_as_interrupted() {
+        let rows = [
+            json!({"type":"USER_INPUT","step_index":0,"created_at":"2026-12-06T01:00:00Z","content":"开始"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"CANCELED","created_at":"2026-12-06T01:00:02Z","thinking":"部分思考","content":"部分输出"}),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let parsed = parse_transcript_jsonl(&rows, "cancel-partial-test");
+        assert_eq!(parsed.turns[0]["status"], "interrupted");
+        let items = parsed.turns[0]["items"].as_array().unwrap();
+        assert_eq!(items[1]["type"], "reasoning");
+        assert_eq!(items[1]["status"], "interrupted", "取消态部分思考不得标为 completed");
+        assert_eq!(items[2]["type"], "agentMessage");
+        assert_eq!(items[2]["status"], "interrupted", "取消态部分回复不得标为 completed");
+
+        // PLANNER_RESPONSE(CANCELED) 中的 invoke_subagent 与 GENERIC(CANCELED / INTERRUPTED) 取消的 invoke_subagent 均必须标为 interrupted。
+        let subagent_cancel_rows = [
+            json!({"type":"USER_INPUT","step_index":0,"source":"USER","created_at":"2026-12-06T01:10:00Z","content":"启动代理"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"source":"MODEL","status":"CANCELED","created_at":"2026-12-06T01:10:01Z","tool_calls":[{"name":"invoke_subagent","args":{"Role":"审计","TypeName":"research","Prompt":"p"}}]}),
+            json!({"type":"USER_INPUT","step_index":2,"source":"USER","created_at":"2026-12-06T01:11:00Z","content":"再次启动代理"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":3,"source":"MODEL","status":"DONE","created_at":"2026-12-06T01:11:01Z","tool_calls":[{"name":"invoke_subagent","args":{"Role":"审计2","TypeName":"research","Prompt":"p2"}}]}),
+            json!({"type":"GENERIC","step_index":4,"source":"MODEL","status":"CANCELED","created_at":"2026-12-06T01:11:02Z","content":"canceled"}),
+            json!({"type":"USER_INPUT","step_index":5,"source":"USER","created_at":"2026-12-06T01:12:00Z","content":"第三次启动代理"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":6,"source":"MODEL","status":"DONE","created_at":"2026-12-06T01:12:01Z","tool_calls":[{"name":"invoke_subagent","args":{"Role":"审计3","TypeName":"research","Prompt":"p3"}}]}),
+            json!({"type":"GENERIC","step_index":7,"source":"MODEL","status":"INTERRUPTED","created_at":"2026-12-06T01:12:02Z","content":"interrupted"}),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let parsed_sub = parse_transcript_jsonl(&subagent_cancel_rows, "cancel-subagent-test");
+        assert_eq!(parsed_sub.turns[0]["items"][1]["type"], "collabAgentToolCall");
+        assert_eq!(parsed_sub.turns[0]["items"][1]["status"], "interrupted");
+        assert_eq!(parsed_sub.turns[0]["items"][1]["displayStatus"], "interrupted");
+        assert_eq!(parsed_sub.turns[1]["items"][1]["type"], "collabAgentToolCall");
+        assert_eq!(parsed_sub.turns[1]["items"][1]["displayStatus"], "interrupted");
+        assert_eq!(parsed_sub.turns[1]["items"][1]["status"], "interrupted");
+        assert_eq!(parsed_sub.turns[2]["items"][1]["type"], "collabAgentToolCall");
+        assert_eq!(parsed_sub.turns[2]["items"][1]["displayStatus"], "interrupted");
+        assert_eq!(parsed_sub.turns[2]["items"][1]["status"], "interrupted");
+
+        // 并行批次包含后台 run_command(RUNNING) + 被取消 edit_file(CANCELED) 时，
+        // 共享 TranscriptToolBatch 必须消费 RUNNING 槽位保持游标对齐，不误标后台命令，准确将 edit_file 标为 interrupted。
+        let parallel_running_rows = [
+            json!({"type":"USER_INPUT","step_index":0,"source":"USER","created_at":"2026-12-06T01:20:00Z","content":"并行执行"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":1,"source":"MODEL","status":"DONE","created_at":"2026-12-06T01:20:01Z",
+                "tool_calls":[
+                    {"name":"run_command","args":{"CommandLine":"npm run dev"}},
+                    {"name":"edit_file","args":{"Path":"/repo/a.rs","Target":"old","Replacement":"new"}}
+                ]
+            }),
+            json!({"type":"GENERIC","step_index":2,"source":"MODEL","status":"RUNNING","created_at":"2026-12-06T01:20:02Z","content":"background started"}),
+            json!({"type":"GENERIC","step_index":3,"source":"MODEL","status":"CANCELED","created_at":"2026-12-06T01:20:03Z","content":"canceled"}),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let parsed_parallel = parse_transcript_jsonl(&parallel_running_rows, "parallel-running-test");
+        assert_eq!(parsed_parallel.turns[0]["items"][1]["type"], "commandExecution");
+        assert_eq!(
+            parsed_parallel.turns[0]["items"][1]["status"], "completed",
+            "后台 run_command(RUNNING) 不得被后续槽位的 CANCELED 错位标为 interrupted"
+        );
+        assert_eq!(parsed_parallel.turns[0]["items"][2]["type"], "fileChange");
+        assert_eq!(
+            parsed_parallel.turns[0]["items"][2]["status"], "interrupted",
+            "槽位 1 被取消的 edit_file 必须准确标为 interrupted"
+        );
+
+        // 并行两工具交错 RUNNING -> 终态（且后槽位先于前槽位结束）时，前槽位终态与问答回填不得丢失。
+        let q_interleaved = serde_json::to_string(&json!([
+            { "question": "交错测试？", "options": ["保留", "丢弃"] }
+        ]))
+        .unwrap();
+        let interleaved_rows = [
+            json!({"type":"USER_INPUT","step_index":0,"source":"USER","created_at":"2026-12-06T01:30:00Z","content":"交错执行"}),
+            json!({
+                "type":"PLANNER_RESPONSE","step_index":1,"source":"MODEL","status":"DONE","created_at":"2026-12-06T01:30:01Z",
+                "tool_calls":[
+                    {"name":"ask_question","args":{"questions": q_interleaved}},
+                    {"name":"edit_file","args":{"Path":"/repo/b.rs","Target":"a","Replacement":"b"}}
+                ]
+            }),
+            json!({"type":"GENERIC","step_index":2,"source":"MODEL","status":"RUNNING","created_at":"2026-12-06T01:30:02Z","content":""}),
+            json!({"type":"GENERIC","step_index":3,"source":"MODEL","status":"RUNNING","created_at":"2026-12-06T01:30:03Z","content":""}),
+            json!({"type":"GENERIC","step_index":3,"source":"MODEL","status":"CANCELED","created_at":"2026-12-06T01:30:04Z","content":"canceled"}),
+            json!({"type":"GENERIC","step_index":2,"source":"MODEL","status":"DONE","created_at":"2026-12-06T01:30:05Z","content":"A1: 1"}),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let parsed_interleaved = parse_transcript_jsonl(&interleaved_rows, "interleaved-test");
+        assert_eq!(
+            parsed_interleaved.turns[0]["items"][1]["questionAnswers"],
+            json!([{ "question": "交错测试？", "answer": "保留" }]),
+            "后槽位先结束后，前槽位迟到的 DONE 仍须准确回填 ask_question 答案"
+        );
+        assert_eq!(parsed_interleaved.turns[0]["items"][2]["status"], "interrupted");
+
+        // find_summary_children 遇到损坏摘要库时必须将 incomplete 置为 true，防止残缺结果写入 15s 缓存。
+        let tmp_corrupt = tempfile::tempdir().unwrap();
+        let prod_dir = tmp_corrupt.path().join("antigravity-cli");
+        std::fs::create_dir_all(&prod_dir).unwrap();
+        std::fs::write(prod_dir.join("conversation_summaries.db"), b"not-a-valid-sqlite-database").unwrap();
+        let corrupt_lookup = find_summary_children(tmp_corrupt.path(), "11111111-1111-4111-8111-111111111111");
+        assert!(
+            corrupt_lookup.incomplete,
+            "损坏摘要库必须向上传播 incomplete = true"
+        );
+        assert!(corrupt_lookup.children.is_empty());
     }
 }

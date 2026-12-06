@@ -1,11 +1,14 @@
 //! Antigravity 5h/7d 官方额度监控与本地转录窗口消耗统计。
 //!
 //! 边界说明（见 AGENTS.md）：
-//! - 5h/7d 剩余额度比例与重置时间优先通过目标实例的后台官方 AGY TUI `/usage` 与 `statusLine` JSON 获取；
-//! - 同一实例和账号复用独立 TUI，当前可见页面自动按 60 秒刷新，不再要求手动点击；
-//! - 用户明确要求（2026-12-04）：若当前后台 TUI 方式因启动失败、`statusLine` 异常、超时或响应不完整等原因获取不到完整额度（明确 401 未登录除外），自动通过同一目标实例的无窗口官方 `agy usage --json` 兜底获取（用户于 2026-12-05 决定由原 `agy -p "/usage" --output-format json` 改用官方专用子命令；该子命令自 agy 1.5.22 起提供，输出与原 `-p` 方式同结构，不发模型消息也不新增会话记录）；
-//! - 账号邮箱与额度由 TUI 官方 `statusLine` 更新所属实例缓存，`usage` 兜底不伪造账号或跨实例借用身份；
-//! - 订阅等级优先采纳 `statusLine` 的 `plan_tier`；实机 CLI（如 agy 1.5.20+）未在 `statusLine` 返回该字段或走 `usage` 兜底且同账号尚无有效等级缓存时，通过所属实例隔离的官方 `agy acp` 只读登录确认与 `authenticate` 补齐 `_meta.antigravity.tier`，同时复用会话与模型探测返回的官方等级；
+//! - 用户明确要求（2026-12-04 / 2026-12-05 / 2026-12-07 升级）：
+//!   - 账号邮箱首次确认、超过 24 小时复核周期、已登出重探或旧版 CLI（`< 1.5.22`）不支持 `usage` 子命令时，
+//!     通过目标实例无窗口官方 AGY TUI `/usage` 与 `statusLine` JSON 同步确认官方邮箱与额度（失败或响应不完整且非 401 时回退 `agy usage --json`）；
+//!   - 邮箱已在 24 小时内确认且支持 `agy usage`（`>= 1.5.22`）时，稳态 60 秒刷新升级为以官方无窗口专用子命令 `agy usage --json` 为主通道
+//!     （成功后立即关闭残留空闲 TUI，避免长期常驻 PTY 与阻塞 `agy update`）；若 `agy usage --json` 返回非 401 失败、不完整或低版本不支持（`unexpected argument "usage"`），自动回退官方 TUI 保障兼容；
+//!   - 明确 401 未登录时两通道均立即标记登出并清空快照，不跨通道误重试；
+//! - 账号邮箱与额度严守所属实例隔离，不伪造账号或跨实例借用身份；
+//! - 订阅等级优先采纳 `statusLine` 的 `plan_tier`；实机 CLI（如 agy 1.5.20+）未在 `statusLine` 返回该字段或走 `usage` 主/兜底通道且同账号尚无有效等级缓存时，通过所属实例隔离的官方 `agy acp` 只读登录确认与 `authenticate` 补齐 `_meta.antigravity.tier`，同时复用会话与模型探测返回的官方等级；
 //! - 窗口已消耗 Token 与公开价格金额估算仅在用户显式展开弹层（`includeLocal: true`）时只读扫描目标实例本地 `transcript[_full].jsonl`。
 
 use std::collections::{BTreeMap, HashMap};
@@ -44,6 +47,9 @@ pub(super) struct CachedQuotaUsage {
     pub(super) retained: Option<Value>,
     failure: Value,
     tier_probe: Option<(String, Instant)>,
+    /// 记录当前 CLI 版本实测不支持 `agy usage`（`< 1.5.22`），避免稳态刷新反复冷启失败子进程；
+    /// CLI 配置变化或 `agy update` 成功后自动清零重新探测。
+    pub(super) cli_usage_unsupported: bool,
 }
 
 pub(super) struct CachedLocalQuotaMetrics {
@@ -387,6 +393,7 @@ impl Antigravity {
                             retained: None,
                             failure: Value::Null,
                             tier_probe: Some((scope.clone(), now)),
+                            cli_usage_unsupported: false,
                         },
                     );
                 }
@@ -474,214 +481,265 @@ impl Antigravity {
         let mut expected = scope.clone();
         let mut retain_on_error = true;
         let mut failure = Value::Null;
-        let mut tier_probe = self
-            .quota_usage_cache
-            .lock()
-            .await
-            .get(&instance)
-            .filter(|entry| entry.config == *config)
-            .and_then(|entry| entry.tier_probe.clone());
+        let (mut tier_probe, mut cli_usage_unsupported, version_epoch) = {
+            let cache = self.quota_usage_cache.lock().await;
+            let epoch = self
+                .quota_version_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            let state = cache
+                .get(&instance)
+                .filter(|entry| entry.config == *config)
+                .map(|entry| (entry.tier_probe.clone(), entry.cli_usage_unsupported))
+                .unwrap_or((None, false));
+            (state.0, state.1, epoch)
+        };
         crate::cache::load(crate::cache::Kind::AntigravityQuota);
-        let usage = match self.quota_tui.read(config, scope).await {
-            Ok(raw) => {
-                // 查询期间账号已切换时丢弃旧 TUI 回调，不将它绑定到新账号。
-                if self.quota_identity(config).await.scope != *scope {
-                    return Value::Null;
+        // 账号邮箱已在 24 小时复核窗口内确认且当前 CLI 未被判定不支持 `agy usage`（>= 1.5.22）时，
+        // 稳态刷新优先走轻量无窗口 `agy usage --json` 主通道并关闭残留常驻 TUI；
+        // 首次确认邮箱、24 小时复核到期、已登出重探或旧版 CLI（< 1.5.22）仍先走官方 TUI `statusLine`。
+        let primary = if !owner.needs_email_revalidate()
+            && !owner.signed_out
+            && !cli_usage_unsupported
+        {
+            QuotaChannel::Cli
+        } else {
+            QuotaChannel::Tui
+        };
+        let secondary = primary.fallback();
+        let usage = match self
+            .probe_quota_channel(
+                primary,
+                config,
+                &instance,
+                &expected,
+                owner.signed_out,
+                &mut tier_probe,
+            )
+            .await
+        {
+            QuotaChannelOutcome::StaleIdentity => return Value::Null,
+            QuotaChannelOutcome::Complete {
+                expected: next_expected,
+                usage,
+            } => {
+                expected = next_expected;
+                if primary == QuotaChannel::Cli {
+                    // `agy usage --json` 稳态主通道成功后释放可能残留的空闲 TUI，避免继续占用进程与阻塞更新。
+                    self.quota_tui.close_instance(&instance).await;
                 }
-                let email = raw["email"].as_str().and_then(super::quota_identity::email);
-                let tier = sanitize_subscription_type(raw["plan_tier"].as_str());
-                let renewed = self
-                    .update_quota_identity(
-                        config,
-                        Some((scope, email.clone(), tier.as_deref(), false)),
-                    )
-                    .await;
-                if renewed.signed_out || renewed.email != email {
-                    return Value::Null;
-                }
-                expected = self
-                    .ensure_quota_tier_synced(config, &instance, &renewed, &mut tier_probe)
-                    .await;
-                let mut normalized = normalize_tui_usage(&raw, now_ms(), config.is_local());
-                // 用户要求（2026-12-04）：TUI 获取不到完整额度时自动回退官方兜底；2026-12-05 起兜底命令为 `agy usage --json`。
-                if !crate::quota_snapshot::complete(&normalized) {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "antigravity.quota_p_fallback_triggered",
-                        json!({ "instanceId": instance, "reason": "tui_incomplete" }),
-                    );
-                    match native_cli_usage(config).await {
-                        Ok((doc, _)) => {
-                            let fallback = normalize_cli_usage(&doc, now_ms(), config.is_local());
-                            if crate::quota_snapshot::complete(&fallback) {
-                                let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    "antigravity.quota_p_fallback_succeeded",
-                                    json!({ "instanceId": instance, "reason": "tui_incomplete" }),
-                                );
-                                normalized = fallback;
-                            } else {
-                                let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    "antigravity.quota_p_fallback_failed",
-                                    json!({ "instanceId": instance, "reason": "tui_incomplete", "error": "incomplete" }),
-                                );
-                            }
-                        }
-                        Err(fallback_err) => {
-                            let _ = crate::diagnostic_log::append_diagnostic_log(
-                                "antigravity.quota_p_fallback_failed",
-                                json!({ "instanceId": instance, "reason": "tui_incomplete", "error": format!("{fallback_err:#}") }),
-                            );
-                        }
-                    }
-                }
-                if normalized.is_object()
-                    && !config.is_local()
-                    && let Some(tz) = native_wsl_time_zone(config).await
-                {
-                    normalized["timeZone"] = json!(tz);
-                }
-                normalized
+                usage
             }
-            Err(tui_err) => {
-                let tui_unauthenticated = tui_err
-                    .downcast_ref::<super::ApiError>()
-                    .is_some_and(|e| e.code == 401);
-                if tui_unauthenticated {
-                    crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "antigravity.quota_query_failed",
-                        json!({
-                            "instanceId": instance,
-                            "unauthenticated": true,
-                            "error": format!("{tui_err:#}"),
-                        }),
-                    );
-                    failure = crate::cache::failure("query_failed", format!("{tui_err:#}"));
-                    let out = self
-                        .update_quota_identity(config, Some((scope, None, None, true)))
-                        .await;
-                    if !out.signed_out {
-                        return Value::Null;
+            QuotaChannelOutcome::Unauthenticated {
+                expected: next_expected,
+                error,
+            } => {
+                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.quota_query_failed",
+                    json!({
+                        "instanceId": instance,
+                        "unauthenticated": true,
+                        "error": format!("{error:#}"),
+                    }),
+                );
+                let Some(out_scope) = self
+                    .mark_quota_unauthenticated(
+                        config,
+                        &next_expected,
+                        format!("{error:#}"),
+                        &mut failure,
+                        &mut retain_on_error,
+                    )
+                    .await
+                else {
+                    return Value::Null;
+                };
+                expected = out_scope;
+                Value::Null
+            }
+            primary_fallback @ (QuotaChannelOutcome::Incomplete { .. }
+            | QuotaChannelOutcome::Failed { .. }) => {
+                let (next_expected, next_signed_out, primary_error, reason) = match primary_fallback {
+                    QuotaChannelOutcome::Incomplete {
+                        expected: next_expected,
+                        expected_signed_out,
+                    } => {
+                        let reason = match primary {
+                            QuotaChannel::Cli => "cli_incomplete",
+                            QuotaChannel::Tui => "tui_incomplete",
+                        };
+                        (next_expected, expected_signed_out, None, reason)
                     }
-                    expected = out.scope;
-                    retain_on_error = false;
-                    failure["kind"] = json!("unauthenticated");
-                    Value::Null
-                } else {
-                    // 用户要求（2026-12-04）：后台 TUI 获取额度失败（非 401 未登录）时，
-                    // 自动以同一目标实例的官方无窗口 `agy usage --json` 兜底获取，
-                    // 保障额度及时更新；账号与订阅等级仍严守同实例隔离，不伪造或跨环境借用。
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "antigravity.quota_p_fallback_triggered",
-                        json!({
-                            "instanceId": instance,
-                            "reason": "tui_failed",
-                            "tuiError": format!("{tui_err:#}"),
-                        }),
-                    );
-                    match native_cli_usage(config).await {
-                        Ok((doc, stderr_email)) => {
-                            if self.quota_identity(config).await.scope != *scope {
-                                return Value::Null;
-                            }
-                            let mut normalized =
-                                normalize_cli_usage(&doc, now_ms(), config.is_local());
-                            if crate::quota_snapshot::complete(&normalized) {
-                                let current = if stderr_email.is_some() || owner.signed_out {
-                                    let updated = self
-                                        .update_quota_identity(
-                                            config,
-                                            Some((scope, stderr_email.clone(), None, false)),
-                                        )
-                                        .await;
-                                    if updated.signed_out
-                                        || (stderr_email.is_some()
-                                            && updated.email != stderr_email)
-                                    {
-                                        return Value::Null;
-                                    }
-                                    updated
-                                } else {
-                                    let current = self.quota_identity(config).await;
-                                    if current.scope != *scope {
-                                        return Value::Null;
-                                    }
-                                    current
-                                };
-                                expected = self
-                                    .ensure_quota_tier_synced(
-                                        config,
-                                        &instance,
-                                        &current,
-                                        &mut tier_probe,
-                                    )
-                                    .await;
-                                if !config.is_local()
-                                    && let Some(tz) = native_wsl_time_zone(config).await
-                                {
-                                    normalized["timeZone"] = json!(tz);
-                                }
-                                let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    "antigravity.quota_p_fallback_succeeded",
-                                    json!({
-                                        "instanceId": instance,
-                                        "reason": "tui_failed",
-                                        "tuiError": format!("{tui_err:#}"),
-                                    }),
-                                );
-                                normalized
-                            } else {
-                                crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                                let _ = crate::diagnostic_log::append_diagnostic_log(
-                                    "antigravity.quota_query_failed",
-                                    json!({
-                                        "instanceId": instance,
-                                        "unauthenticated": false,
-                                        "error": format!("{tui_err:#}"),
-                                        "fallbackError": "incomplete",
-                                    }),
-                                );
-                                failure = crate::cache::failure(
-                                    "query_failed",
-                                    format!("{tui_err:#}；usage 兜底未返回完整的分组额度"),
-                                );
-                                Value::Null
-                            }
+                    QuotaChannelOutcome::Failed {
+                        expected: next_expected,
+                        expected_signed_out,
+                        error,
+                        cli_unsupported,
+                    } => {
+                        if cli_unsupported {
+                            cli_usage_unsupported = true;
                         }
-                        Err(fallback_err) => {
-                            crate::cache::failed(crate::cache::Kind::AntigravityQuota);
-                            let fallback_unauthenticated = fallback_err
-                                .downcast_ref::<super::ApiError>()
-                                .is_some_and(|e| e.code == 401);
+                        let reason = match (primary, cli_unsupported) {
+                            (QuotaChannel::Cli, true) => "cli_unsupported",
+                            (QuotaChannel::Cli, false) => "cli_failed",
+                            (QuotaChannel::Tui, _) => "tui_failed",
+                        };
+                        (next_expected, expected_signed_out, Some(error), reason)
+                    }
+                    _ => unreachable!(),
+                };
+                expected = next_expected;
+                let (trigger_event, success_event, fail_event, primary_err_key) = match secondary {
+                    QuotaChannel::Tui => (
+                        "antigravity.quota_tui_fallback_triggered",
+                        "antigravity.quota_tui_fallback_succeeded",
+                        "antigravity.quota_tui_fallback_failed",
+                        "cliError",
+                    ),
+                    QuotaChannel::Cli => (
+                        "antigravity.quota_p_fallback_triggered",
+                        "antigravity.quota_p_fallback_succeeded",
+                        "antigravity.quota_p_fallback_failed",
+                        "tuiError",
+                    ),
+                };
+                let mut trigger_payload = json!({
+                    "instanceId": instance,
+                    "reason": reason,
+                });
+                if let Some(err) = &primary_error {
+                    trigger_payload[primary_err_key] = json!(format!("{err:#}"));
+                }
+                let _ = crate::diagnostic_log::append_diagnostic_log(trigger_event, trigger_payload);
+
+                // 用户要求（2026-12-04/12-05）：主通道非 401 失败或不完整时，统一对称降级到备选官方通道；
+                // 任一通道明确返回 401 未登录时均立即标记登出并清空快照，不跨通道重试。
+                match self
+                    .probe_quota_channel(
+                        secondary,
+                        config,
+                        &instance,
+                        &expected,
+                        next_signed_out,
+                        &mut tier_probe,
+                    )
+                    .await
+                {
+                    QuotaChannelOutcome::StaleIdentity => return Value::Null,
+                    QuotaChannelOutcome::Complete {
+                        expected: fb_expected,
+                        usage,
+                    } => {
+                        expected = fb_expected;
+                        if secondary == QuotaChannel::Cli {
+                            // 外部手动升级 CLI 后由 TUI 回退到 `agy usage --json` 成功时，自愈清零旧版不支持标记并回收空闲 TUI。
+                            cli_usage_unsupported = false;
+                            self.quota_tui.close_instance(&instance).await;
+                        }
+                        let mut ok_payload = json!({
+                            "instanceId": instance,
+                            "reason": reason,
+                        });
+                        if let Some(err) = &primary_error {
+                            ok_payload[primary_err_key] = json!(format!("{err:#}"));
+                        }
+                        let _ = crate::diagnostic_log::append_diagnostic_log(success_event, ok_payload);
+                        usage
+                    }
+                    QuotaChannelOutcome::Unauthenticated {
+                        expected: fb_expected,
+                        error: fb_err,
+                    } => {
+                        crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                        let primary_desc = primary_error
+                            .as_ref()
+                            .map(|err| format!("{err:#}"))
+                            .unwrap_or_else(|| format!("{} 主通道未返回完整的分组额度", primary.label()));
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "antigravity.quota_query_failed",
+                            json!({
+                                "instanceId": instance,
+                                "unauthenticated": true,
+                                "error": primary_desc,
+                                "fallbackError": format!("{fb_err:#}"),
+                            }),
+                        );
+                        let Some(out_scope) = self
+                            .mark_quota_unauthenticated(
+                                config,
+                                &fb_expected,
+                                format!("{fb_err:#}"),
+                                &mut failure,
+                                &mut retain_on_error,
+                            )
+                            .await
+                        else {
+                            return Value::Null;
+                        };
+                        expected = out_scope;
+                        Value::Null
+                    }
+                    QuotaChannelOutcome::Incomplete {
+                        expected: fb_expected,
+                        ..
+                    } => {
+                        expected = fb_expected;
+                        crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                        if let Some(err) = &primary_error {
                             let _ = crate::diagnostic_log::append_diagnostic_log(
                                 "antigravity.quota_query_failed",
                                 json!({
                                     "instanceId": instance,
-                                    "unauthenticated": fallback_unauthenticated,
-                                    "error": format!("{tui_err:#}"),
-                                    "fallbackError": format!("{fallback_err:#}"),
+                                    "unauthenticated": false,
+                                    "error": format!("{err:#}"),
+                                    "fallbackError": "incomplete",
                                 }),
                             );
-                            if fallback_unauthenticated {
-                                failure = crate::cache::failure(
-                                    "unauthenticated",
-                                    format!("{fallback_err:#}"),
-                                );
-                                let out = self
-                                    .update_quota_identity(config, Some((scope, None, None, true)))
-                                    .await;
-                                if !out.signed_out {
-                                    return Value::Null;
-                                }
-                                expected = out.scope;
-                                retain_on_error = false;
-                            } else {
-                                failure = crate::cache::failure(
-                                    "query_failed",
-                                    format!("{tui_err:#}（usage 兜底亦失败：{fallback_err:#}）"),
-                                );
-                            }
-                            Value::Null
+                            failure = crate::cache::failure(
+                                "query_failed",
+                                format!("{err:#}；{} 兜底未返回完整的分组额度", secondary.label()),
+                            );
+                        } else {
+                            let _ = crate::diagnostic_log::append_diagnostic_log(
+                                fail_event,
+                                json!({
+                                    "instanceId": instance,
+                                    "reason": reason,
+                                    "error": "incomplete",
+                                }),
+                            );
                         }
+                        Value::Null
+                    }
+                    QuotaChannelOutcome::Failed {
+                        expected: fb_expected,
+                        error: fb_err,
+                        cli_unsupported,
+                        ..
+                    } => {
+                        expected = fb_expected;
+                        if cli_unsupported {
+                            cli_usage_unsupported = true;
+                        }
+                        crate::cache::failed(crate::cache::Kind::AntigravityQuota);
+                        let primary_desc = primary_error
+                            .as_ref()
+                            .map(|err| format!("{err:#}"))
+                            .unwrap_or_else(|| format!("{} 未返回完整的分组额度", primary.label()));
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "antigravity.quota_query_failed",
+                            json!({
+                                "instanceId": instance,
+                                "unauthenticated": false,
+                                "error": primary_desc,
+                                "fallbackError": format!("{fb_err:#}"),
+                            }),
+                        );
+                        failure = crate::cache::failure(
+                            "query_failed",
+                            format!("{primary_desc}（{} 兜底亦失败：{fb_err:#}）", secondary.label()),
+                        );
+                        Value::Null
                     }
                 }
             }
@@ -706,24 +764,255 @@ impl Antigravity {
         {
             local_entry.usage_observed_at = 0;
         }
-        // 失败也从本次尝试起退避 60 秒；只保留同账号上次成功的数据，不重写原采集时间。
-        let retained = if usage.is_object() || !retain_on_error || expected != *scope {
+        // 失败或不完整时退避 60 秒；仅完整快照允许覆盖同账号上次保留的数据，不以半残对象覆盖 previous。
+        let retained = if (usage.is_object() && crate::quota_snapshot::complete(&usage))
+            || !retain_on_error
+            || expected != *scope
+        {
             usage
         } else {
             previous
         };
-        self.quota_usage_cache.lock().await.insert(
-            instance,
-            CachedQuotaUsage {
-                config: config.clone(),
-                checked: Instant::now(),
-                scope: expected,
-                retained: retained.is_object().then(|| retained.clone()),
-                failure,
-                tier_probe,
-            },
-        );
+        {
+            let mut cache = self.quota_usage_cache.lock().await;
+            // 刷新在途期间若发生 `agy update -> invalidate_version_caches`，单调 epoch 会推进，
+            // 此时丢弃本次基于旧 CLI 进程产生的 `cli_usage_unsupported`，避免升级后被永久锁回 TUI 路径。
+            let effective_cli_unsupported = if self
+                .quota_version_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != version_epoch
+            {
+                false
+            } else {
+                cli_usage_unsupported
+            };
+            cache.insert(
+                instance,
+                CachedQuotaUsage {
+                    config: config.clone(),
+                    checked: Instant::now(),
+                    scope: expected,
+                    retained: retained.is_object().then(|| retained.clone()),
+                    failure,
+                    tier_probe,
+                    cli_usage_unsupported: effective_cli_unsupported,
+                },
+            );
+        }
         retained
+    }
+
+    async fn mark_quota_unauthenticated(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        scope: &str,
+        message: String,
+        failure: &mut Value,
+        retain_on_error: &mut bool,
+    ) -> Option<String> {
+        *failure = crate::cache::failure("unauthenticated", message);
+        let out = self
+            .update_quota_identity(config, Some((scope, None, None, true)))
+            .await;
+        if !out.signed_out {
+            return None;
+        }
+        *retain_on_error = false;
+        Some(out.scope)
+    }
+
+    async fn apply_tui_usage_snapshot(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        instance: &str,
+        scope: &str,
+        raw: &Value,
+        tier_probe: &mut Option<(String, Instant)>,
+    ) -> Option<(String, Value)> {
+        // 查询期间账号已切换时丢弃旧 TUI 回调，不将它绑定到新账号。
+        if self.quota_identity(config).await.scope != *scope {
+            return None;
+        }
+        let email = raw["email"].as_str().and_then(super::quota_identity::email);
+        let tier = sanitize_subscription_type(raw["plan_tier"].as_str());
+        let renewed = self
+            .update_quota_identity(
+                config,
+                Some((scope, email.clone(), tier.as_deref(), false)),
+            )
+            .await;
+        if renewed.signed_out || renewed.email != email {
+            return None;
+        }
+        let expected = self
+            .ensure_quota_tier_synced(config, instance, &renewed, tier_probe)
+            .await;
+        let mut normalized = normalize_tui_usage(raw, now_ms(), config.is_local());
+        if normalized.is_object()
+            && !config.is_local()
+            && let Some(tz) = native_wsl_time_zone(config).await
+        {
+            normalized["timeZone"] = json!(tz);
+        }
+        Some((expected, normalized))
+    }
+
+    async fn probe_quota_channel(
+        self: &Arc<Self>,
+        channel: QuotaChannel,
+        config: &EnvConfig,
+        instance: &str,
+        expected_scope: &str,
+        expected_signed_out: bool,
+        tier_probe: &mut Option<(String, Instant)>,
+    ) -> QuotaChannelOutcome {
+        match channel {
+            QuotaChannel::Cli => {
+                match native_cli_usage(config).await {
+                    Ok((doc, stderr_email)) => match self
+                        .apply_cli_usage_snapshot(
+                            config,
+                            expected_signed_out,
+                            instance,
+                            expected_scope,
+                            &doc,
+                            stderr_email,
+                            tier_probe,
+                        )
+                        .await
+                    {
+                        None => QuotaChannelOutcome::StaleIdentity,
+                        Some((next_expected, normalized))
+                            if crate::quota_snapshot::complete(&normalized) =>
+                        {
+                            QuotaChannelOutcome::Complete {
+                                expected: next_expected,
+                                usage: normalized,
+                            }
+                        }
+                        Some((next_expected, _)) => QuotaChannelOutcome::Incomplete {
+                            expected: next_expected,
+                            expected_signed_out,
+                        },
+                    },
+                    Err(err) => {
+                        let is_401 = err
+                            .downcast_ref::<super::ApiError>()
+                            .is_some_and(|e| e.code == 401);
+                        if is_401 {
+                            QuotaChannelOutcome::Unauthenticated {
+                                expected: expected_scope.to_owned(),
+                                error: err,
+                            }
+                        } else {
+                            let cli_unsupported =
+                                err.downcast_ref::<CliUsageUnsupportedError>().is_some();
+                            QuotaChannelOutcome::Failed {
+                                expected: expected_scope.to_owned(),
+                                expected_signed_out,
+                                error: err,
+                                cli_unsupported,
+                            }
+                        }
+                    }
+                }
+            }
+            QuotaChannel::Tui => match self.quota_tui.read(config, expected_scope).await {
+                Ok(raw) => match self
+                    .apply_tui_usage_snapshot(
+                        config,
+                        instance,
+                        expected_scope,
+                        &raw,
+                        tier_probe,
+                    )
+                    .await
+                {
+                    None => QuotaChannelOutcome::StaleIdentity,
+                    Some((next_expected, normalized))
+                        if crate::quota_snapshot::complete(&normalized) =>
+                    {
+                        QuotaChannelOutcome::Complete {
+                            expected: next_expected,
+                            usage: normalized,
+                        }
+                    }
+                    Some((next_expected, _)) => QuotaChannelOutcome::Incomplete {
+                        expected: next_expected,
+                        // TUI 回调已验证当前实例邮箱并解除 signed_out，后续 CLI 兜底须按已登录态核对。
+                        expected_signed_out: false,
+                    },
+                },
+                Err(err) => {
+                    let is_401 = err
+                        .downcast_ref::<super::ApiError>()
+                        .is_some_and(|e| e.code == 401);
+                    if is_401 {
+                        QuotaChannelOutcome::Unauthenticated {
+                            expected: expected_scope.to_owned(),
+                            error: err,
+                        }
+                    } else {
+                        QuotaChannelOutcome::Failed {
+                            expected: expected_scope.to_owned(),
+                            expected_signed_out,
+                            error: err,
+                            cli_unsupported: false,
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    async fn apply_cli_usage_snapshot(
+        self: &Arc<Self>,
+        config: &EnvConfig,
+        expected_signed_out: bool,
+        instance: &str,
+        scope: &str,
+        doc: &Value,
+        stderr_email: Option<String>,
+        tier_probe: &mut Option<(String, Instant)>,
+    ) -> Option<(String, Value)> {
+        if self.quota_identity(config).await.scope != *scope {
+            return None;
+        }
+        let mut normalized = normalize_cli_usage(doc, now_ms(), config.is_local());
+        if !crate::quota_snapshot::complete(&normalized) {
+            return Some((scope.to_owned(), Value::Null));
+        }
+        let current = if stderr_email.is_some() || expected_signed_out {
+            let (updated, scope_matched) = self
+                .observe_quota_identity(
+                    config,
+                    Some((scope, stderr_email.clone(), None, false)),
+                )
+                .await;
+            if !scope_matched
+                || updated.signed_out
+                || (stderr_email.is_some() && updated.email != stderr_email)
+                || (stderr_email.is_none() && updated.scope != *scope)
+            {
+                return None;
+            }
+            updated
+        } else {
+            let current = self.quota_identity(config).await;
+            if current.scope != *scope {
+                return None;
+            }
+            current
+        };
+        let expected = self
+            .ensure_quota_tier_synced(config, instance, &current, tier_probe)
+            .await;
+        if !config.is_local()
+            && let Some(tz) = native_wsl_time_zone(config).await
+        {
+            normalized["timeZone"] = json!(tz);
+        }
+        Some((expected, normalized))
     }
 
     async fn ensure_quota_tier_synced(
@@ -750,13 +1039,30 @@ impl Antigravity {
                                 .as_ref()
                                 .is_none_or(|who| Some(who) == renewed.email.as_ref());
                         if email_compatible {
-                            let updated = self
-                                .update_quota_identity(
+                            let (updated, scope_matched) = self
+                                .observe_quota_identity(
                                     config,
-                                    Some((&expected, acp_email, Some(acp_tier.as_str()), false)),
+                                    Some((
+                                        &expected,
+                                        acp_email.clone(),
+                                        Some(acp_tier.as_str()),
+                                        false,
+                                    )),
                                 )
                                 .await;
-                            if !updated.signed_out {
+                            // 必须以原子锁内 `scope_matched == true` 为前置，防止未确认邮箱态在 15s ACP 探测窗口内
+                            // 外部并发切至新账号 B 后误将 `expected` 改写为 B 的 scope 并发布旧账号 A 的额度。
+                            let still_same_identity = scope_matched
+                                && !updated.signed_out
+                                && if let Some(ref confirmed) = renewed.email {
+                                    updated.scope == expected
+                                        && updated.email.as_ref() == Some(confirmed)
+                                } else if let Some(ref discovered) = acp_email {
+                                    updated.email.as_ref() == Some(discovered)
+                                } else {
+                                    updated.scope == expected
+                                };
+                            if still_same_identity {
                                 expected = updated.scope;
                             }
                         }
@@ -1114,47 +1420,171 @@ fn build_isolated_cli_command(config: &EnvConfig) -> anyhow::Result<Command> {
     }
 }
 
+/// 识别 `agy` 启动初期固定打印的登录前 glog 告警行（如 `W1204 12:52:39 ... error getting token source: You are not logged into Antigravity.`），
+/// 避免在已登录账号遇到偶发 503/网络断线时将该启动噪声误判为 401 登出并清空持久化快照。
+fn is_glog_boot_token_warning(line: &str) -> bool {
+    let trimmed = line.trim();
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 6
+        && bytes[0] == b'W'
+        && bytes[1..5].iter().all(u8::is_ascii_digit)
+        && bytes[5] == b' '
+        && trimmed
+            .to_ascii_lowercase()
+            .contains("error getting token source:")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuotaChannel {
+    Cli,
+    Tui,
+}
+
+impl QuotaChannel {
+    fn fallback(self) -> Self {
+        match self {
+            Self::Cli => Self::Tui,
+            Self::Tui => Self::Cli,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cli => "usage",
+            Self::Tui => "TUI",
+        }
+    }
+}
+
+enum QuotaChannelOutcome {
+    Complete {
+        expected: String,
+        usage: Value,
+    },
+    StaleIdentity,
+    Unauthenticated {
+        expected: String,
+        error: anyhow::Error,
+    },
+    Incomplete {
+        expected: String,
+        expected_signed_out: bool,
+    },
+    Failed {
+        expected: String,
+        expected_signed_out: bool,
+        error: anyhow::Error,
+        cli_unsupported: bool,
+    },
+}
+
+/// 单一权威的 `agy usage --json` 结构化错误提取器，由 `is_cli_usage_unauthenticated` 与
+/// `cli_usage_json_error_detail` 共用，杜绝两处 JSON 指针口径漂移。
+struct CliUsageErrorFields<'a> {
+    status: Option<&'a str>,
+    explicit_codes: Vec<&'a Value>,
+    messages: Vec<&'a str>,
+}
+
+fn extract_cli_usage_error_fields(doc: &Value) -> CliUsageErrorFields<'_> {
+    let status = doc
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let explicit_codes = [
+        doc.pointer("/error/code"),
+        doc.pointer("/error/status"),
+        doc.pointer("/command/error/code"),
+        doc.pointer("/command/error/status"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+    .collect();
+    let messages = [
+        doc.pointer("/error/message"),
+        doc.get("error"),
+        doc.get("message"),
+        doc.pointer("/command/error/message"),
+        doc.pointer("/command/error"),
+        doc.get("response"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect();
+    CliUsageErrorFields {
+        status,
+        explicit_codes,
+        messages,
+    }
+}
+
+fn is_unauthenticated_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("not logged into antigravity")
+        || lower.contains("authentication required")
+        || lower.contains("unauthenticated")
+}
+
+fn is_unauthenticated_code_value(code: &Value) -> bool {
+    if code.as_i64() == Some(401) || code.as_u64() == Some(401) {
+        return true;
+    }
+    code.as_str().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "401"
+            || trimmed.eq_ignore_ascii_case("UNAUTHENTICATED")
+            || trimmed.eq_ignore_ascii_case("AUTHENTICATION_REQUIRED")
+    })
+}
+
 fn is_cli_usage_unauthenticated(doc: Option<&Value>, stderr: &str, exited_ok: bool) -> bool {
     if let Some(value) = doc {
         if value["status"] == "SUCCESS" && exited_ok {
             return false;
         }
         if value["status"] != "SUCCESS" {
-            if [
-                value.pointer("/error/code"),
-                value.pointer("/error/status"),
-                value.get("status"),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|code| {
-                code == 401 || code == "UNAUTHENTICATED" || code == "AUTHENTICATION_REQUIRED"
-            }) {
+            let fields = extract_cli_usage_error_fields(value);
+            if fields
+                .explicit_codes
+                .iter()
+                .copied()
+                .chain(value.get("status"))
+                .any(is_unauthenticated_code_value)
+            {
                 return true;
             }
-            if [
-                value.pointer("/error/message"),
-                value.get("error"),
-                value.get("response"),
-            ]
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|msg| {
-                let lower = msg.to_ascii_lowercase();
-                lower.contains("not logged into antigravity")
-                    || lower.contains("authentication required")
-                    || lower.contains("unauthenticated")
-            }) {
+            if fields.messages.iter().any(|msg| is_unauthenticated_message(msg)) {
                 return true;
+            }
+            // 仅当 stdout 包含明确的非 401 结构化错误详情（非空错误码或错误消息，而非裸 `{"status":"ERROR"}`）时，
+            // 才短路 stderr 鉴权检查，防止启动前告警覆盖结构化 503，同时不放过裸错误体 + stderr 401。
+            if fields.status.is_some()
+                && (!fields.explicit_codes.is_empty() || !fields.messages.is_empty())
+            {
+                return false;
             }
         }
     }
-    if !exited_ok {
-        let lower = stderr.to_ascii_lowercase();
-        return lower.contains("not logged into antigravity")
-            || lower.contains("authentication required")
-            || lower.contains("unauthenticated");
+    // 到达此处说明未获得成功的 `SUCCESS` JSON，且无非 401 的结构化错误详情；
+    // 无论进程退出码是否为 0（例如退出码 0 输出裸 `{"status":"ERROR"}` 或 `{}`），均核查过滤后的 stderr。
+    let lines: Vec<&str> = stderr.lines().collect();
+    // 丢弃最后一个 OAuth 成功认证行及之前的内容：若本次进程已完成 OAuth 认证，后续错误必不是未登录。
+    let start_idx = lines
+        .iter()
+        .rposition(|line| super::quota_identity::authenticated_email(line).is_some())
+        .map_or(0, |idx| idx + 1);
+    for line in &lines[start_idx..] {
+        if is_glog_boot_token_warning(line) {
+            continue;
+        }
+        if is_unauthenticated_message(line) {
+            return true;
+        }
     }
     false
 }
@@ -1162,14 +1592,416 @@ fn is_cli_usage_unauthenticated(doc: Option<&Value>, stderr: &str, exited_ok: bo
 /// `agy usage` 子命令的最低 agy 版本：官方参考实现（T3 Code）以 1.5.22 为下限，更早的版本没有这个子命令。
 const CLI_USAGE_MIN_VERSION: &str = "1.5.22";
 
+#[derive(Debug)]
+struct CliUsageUnsupportedError;
+
+impl std::fmt::Display for CliUsageUnsupportedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "当前 Antigravity CLI 不支持 `agy usage`（需要 {CLI_USAGE_MIN_VERSION} 及以上），请升级后重试"
+        )
+    }
+}
+
+impl std::error::Error for CliUsageUnsupportedError {}
+
 /// 旧版 agy 不认识 `usage` 子命令时，stderr 形如 `unexpected argument "usage"`。
 fn cli_usage_subcommand_unsupported(stderr: &str) -> bool {
     stderr.contains("unexpected argument \"usage\"")
 }
 
-/// 当后台 TUI 额度读取失败或返回不完整数据时，经目标实例官方无窗口 `agy usage --json` 兜底获取。
-/// 用户要求（2026-12-05）：兜底由 `agy -p "/usage" --output-format json` 改为官方专用子命令 `agy usage --json`；
-/// 低版本不认识该子命令时明确报告版本要求，不再回退到 `-p` 方式。
+/// 从 `agy usage --json` 失败时的 stderr 提取脱敏、有界（最多 200 字符）的单行诊断摘要，
+/// 优先跳过常规 glog Info 日志并屏蔽常见凭据前缀，避免仅报退出码难以排障。
+fn cli_usage_stderr_summary(stderr: &str) -> Option<String> {
+    let mut fallback: Option<&str> = None;
+    let mut chosen: Option<&str> = None;
+    for raw in stderr.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        fallback = Some(line);
+        let bytes = line.as_bytes();
+        let is_glog_info = bytes.len() >= 6
+            && bytes[0] == b'I'
+            && bytes[1..5].iter().all(u8::is_ascii_digit)
+            && bytes[5] == b' ';
+        if !is_glog_info {
+            chosen = Some(line);
+        }
+    }
+    let picked = chosen.or(fallback)?;
+    let cleaned: String = picked
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let redacted = redact_stderr_tokens(cleaned.trim());
+    if redacted.is_empty() {
+        return None;
+    }
+    let truncated: String = if redacted.chars().count() > 200 {
+        format!("{}…", redacted.chars().take(199).collect::<String>())
+    } else {
+        redacted
+    };
+    Some(truncated)
+}
+
+fn is_redaction_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_redaction_value_end(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'&')
+}
+
+fn is_auth_scheme_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "bearer"
+            | "basic"
+            | "oauth"
+            | "digest"
+            | "sapisidhash"
+            | "negotiate"
+            | "hoba"
+            | "token"
+            | "apikey"
+            | "aws4-hmac-sha256"
+    )
+}
+
+fn starts_with_bearer_space(mut bytes: &[u8]) -> bool {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes.len() > 7 && bytes[..6].eq_ignore_ascii_case(b"bearer") && matches!(bytes[6], b' ' | b'\t')
+}
+
+/// 扫描敏感值的包裹定界符：支持普通引号（`"..."` / `'...'`）、方括号（`[...]`）
+/// 以及 Go `%q`/嵌套 JSON 中的转义引号（`\"...\"` / `\'...\'`）。
+/// 返回 `(open_delim, inner_start, inner_end, close_delim, next_index)`，全程按字节操作避免多字节 UTF-8 切片 panic。
+fn scan_secret_envelope(
+    bytes: &[u8],
+    start: usize,
+) -> Option<(&'static str, usize, usize, Option<&'static str>, usize)> {
+    if start >= bytes.len() {
+        return None;
+    }
+    if bytes[start] == b'\\' && start + 1 < bytes.len() && matches!(bytes[start + 1], b'"' | b'\'') {
+        let quote = bytes[start + 1];
+        let (open_str, close_str, raw_close) = if quote == b'"' {
+            ("\\\"", "\\\"", "\"")
+        } else {
+            ("\\'", "\\'", "'")
+        };
+        let mut j = start + 2;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                let mut k = 1;
+                while j + k < bytes.len() && bytes[j + k] == b'\\' {
+                    k += 1;
+                }
+                if j + k < bytes.len() && bytes[j + k] == quote {
+                    match k % 4 {
+                        // 1, 5, ... 个反斜杠 + quote：外层 `%q` 对内层闭合引号的转义（前可含偶数个字面 `\\`）
+                        1 => {
+                            return Some((
+                                open_str,
+                                start + 2,
+                                j + k - 1,
+                                Some(close_str),
+                                j + k + 1,
+                            ));
+                        }
+                        // 3, 7, ... 个反斜杠 + quote：内层转义引号 `\"`（`%q` 编码为 `\\\"`），尚未闭合
+                        3 => {
+                            j += k + 1;
+                            continue;
+                        }
+                        // 偶数个反斜杠 + quote：按外层裸引号闭合
+                        _ => {
+                            return Some((
+                                open_str,
+                                start + 2,
+                                j + k,
+                                Some(raw_close),
+                                j + k + 1,
+                            ));
+                        }
+                    }
+                }
+                j += k;
+                continue;
+            }
+            if bytes[j] == quote {
+                return Some((open_str, start + 2, j, Some(raw_close), j + 1));
+            }
+            j += 1;
+        }
+        return Some((open_str, start + 2, bytes.len(), None, bytes.len()));
+    }
+    let (open_str, close_byte, close_str) = match bytes[start] {
+        b'"' => ("\"", b'"', "\""),
+        b'\'' => ("'", b'\'', "'"),
+        b'[' => ("[", b']', "]"),
+        _ => return None,
+    };
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if (close_byte == b'"' || close_byte == b'\'') && bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == close_byte {
+            return Some((open_str, start + 1, j, Some(close_str), j + 1));
+        }
+        j += 1;
+    }
+    Some((open_str, start + 1, bytes.len(), None, bytes.len()))
+}
+
+/// 单遍字符/词法级凭据脱敏器（线性 O(n)、纯字节前缀比较避免 UTF-8 切片 panic）：
+/// 1) 任意位置擦除 Google 凭据前缀（`AIza`、`ya29.`、`1//`）；
+/// 2) 擦除独立 `Bearer <token>`（支持裸值、引号及 Go `%q` 转义引号）；
+/// 3) 按敏感键 + 分隔符（`:`/`=`）结构化擦除引号/转义引号/方括号包裹整值或裸值（含双段 HTTP 认证方案），
+///    同时保留外围诊断上下文（如主机名、状态码、超时原因），不误伤普通英文词。
+fn redact_stderr_tokens(input: &str) -> String {
+    const SENSITIVE_KEYS: &[(&str, bool)] = &[
+        ("proxy-authorization", false),
+        ("x-goog-api-key", false),
+        ("authorization", false),
+        ("refresh_token", false),
+        ("client_secret", false),
+        ("access_token", false),
+        ("set-cookie", false),
+        ("x-api-key", false),
+        ("id_token", false),
+        ("api_key", false),
+        ("apikey", false),
+        ("cookie", false),
+        ("token", true),
+        ("key", true),
+    ];
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 1) 无条件识别 Google API Key / OAuth Access / Refresh Token 前缀。
+        let rest_bytes = &bytes[i..];
+        let direct_prefix = rest_bytes.starts_with(b"AIza")
+            || rest_bytes.starts_with(b"ya29.")
+            || (rest_bytes.starts_with(b"1//")
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()));
+        if direct_prefix {
+            let mut j = i;
+            while j < bytes.len() && !is_redaction_value_end(bytes[j]) {
+                j += input[j..].chars().next().map_or(1, char::len_utf8);
+            }
+            out.push_str("[REDACTED]");
+            i = j;
+            continue;
+        }
+
+        // 2) 独立 `Bearer <token>`（不依赖是否带 `Authorization:` 前缀）。
+        if (i == 0 || !is_redaction_word_byte(bytes[i - 1]))
+            && bytes.len() >= i + 6
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && (i + 6 == bytes.len() || !is_redaction_word_byte(bytes[i + 6]))
+        {
+            let mut ws = i + 6;
+            while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+                ws += 1;
+            }
+            if ws > i + 6 && ws < bytes.len() {
+                if let Some((_, _, _, _, next_i)) = scan_secret_envelope(bytes, ws) {
+                    out.push_str("Bearer [REDACTED]");
+                    i = next_i;
+                    continue;
+                } else if !is_redaction_value_end(bytes[ws]) {
+                    let mut end = ws;
+                    while end < bytes.len() && !is_redaction_value_end(bytes[end]) {
+                        end += input[end..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    out.push_str("Bearer [REDACTED]");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        // 3) 敏感键（Header / JSON / Go `%q` 转义 JSON / URL Query）+ `:` 或 `=` 分隔符结构化擦除。
+        if i == 0 || !is_redaction_word_byte(bytes[i - 1]) {
+            let key_was_quoted = i > 0 && matches!(bytes[i - 1], b'"' | b'\'');
+            let matched = SENSITIVE_KEYS.iter().find_map(|&(key, require_eq_unless_quoted)| {
+                let klen = key.len();
+                if bytes.len() >= i + klen
+                    && bytes[i..i + klen].eq_ignore_ascii_case(key.as_bytes())
+                    && (i + klen == bytes.len() || !is_redaction_word_byte(bytes[i + klen]))
+                {
+                    Some((klen, require_eq_unless_quoted))
+                } else {
+                    None
+                }
+            });
+            if let Some((klen, require_eq_unless_quoted)) = matched {
+                let mut p = i + klen;
+                let mut closed_quote = false;
+                if p + 1 < bytes.len()
+                    && bytes[p] == b'\\'
+                    && matches!(bytes[p + 1], b'"' | b'\'')
+                {
+                    p += 2;
+                    closed_quote = true;
+                } else if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
+                    p += 1;
+                    closed_quote = true;
+                }
+                while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+                    p += 1;
+                }
+                if p < bytes.len() && matches!(bytes[p], b':' | b'=') {
+                    let delim = bytes[p];
+                    let delim_allowed = !require_eq_unless_quoted
+                        || delim == b'='
+                        || (key_was_quoted && closed_quote);
+                    if delim_allowed {
+                        p += 1;
+                        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+                            p += 1;
+                        }
+                        if p < bytes.len() {
+                            if let Some((open_str, inner_start, inner_end, close_str, next_i)) =
+                                scan_secret_envelope(bytes, p)
+                            {
+                                out.push_str(&input[i..p]);
+                                out.push_str(open_str);
+                                if starts_with_bearer_space(&bytes[inner_start..inner_end]) {
+                                    out.push_str("Bearer [REDACTED]");
+                                } else {
+                                    out.push_str("[REDACTED]");
+                                }
+                                if let Some(c) = close_str {
+                                    out.push_str(c);
+                                }
+                                i = next_i;
+                                continue;
+                            } else if !is_redaction_value_end(bytes[p]) {
+                                let mut end = p;
+                                while end < bytes.len() && !is_redaction_value_end(bytes[end]) {
+                                    end += input[end..].chars().next().map_or(1, char::len_utf8);
+                                }
+                                let first_word = &input[p..end];
+                                out.push_str(&input[i..p]);
+                                if is_auth_scheme_word(first_word) {
+                                    let mut ws = end;
+                                    while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+                                        ws += 1;
+                                    }
+                                    if ws > end && ws < bytes.len() {
+                                        if let Some((_, _, _, _, next_i)) =
+                                            scan_secret_envelope(bytes, ws)
+                                        {
+                                            if first_word.eq_ignore_ascii_case("bearer") {
+                                                out.push_str("Bearer [REDACTED]");
+                                            } else {
+                                                out.push_str("[REDACTED]");
+                                            }
+                                            i = next_i;
+                                            continue;
+                                        } else if !is_redaction_value_end(bytes[ws]) {
+                                            let mut end2 = ws;
+                                            while end2 < bytes.len()
+                                                && !is_redaction_value_end(bytes[end2])
+                                            {
+                                                end2 += input[end2..]
+                                                    .chars()
+                                                    .next()
+                                                    .map_or(1, char::len_utf8);
+                                            }
+                                            if first_word.eq_ignore_ascii_case("bearer") {
+                                                out.push_str("Bearer [REDACTED]");
+                                            } else {
+                                                out.push_str("[REDACTED]");
+                                            }
+                                            i = end2;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                out.push_str("[REDACTED]");
+                                i = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 有界读取子进程管道并在超限后继续读空至 EOF，防止 OS 管道缓冲区写满导致子进程阻塞在 `write()` 挂满超时。
+async fn read_pipe_bounded(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut overflow = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let room = limit.saturating_sub(out.len());
+        if room > 0 {
+            out.extend_from_slice(&chunk[..n.min(room)]);
+        }
+        if n > room {
+            overflow = true;
+        }
+    }
+    Ok((out, overflow))
+}
+
+fn cli_usage_json_error_detail(doc: &Value) -> Option<String> {
+    let fields = extract_cli_usage_error_fields(doc);
+    let status = fields.status?;
+    if status.eq_ignore_ascii_case("SUCCESS") {
+        return None;
+    }
+    let detail = fields.messages.first().copied().map(|msg| {
+        let cleaned: String = msg
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let redacted = redact_stderr_tokens(cleaned.trim());
+        if redacted.chars().count() > 200 {
+            format!("{}…", redacted.chars().take(199).collect::<String>())
+        } else {
+            redacted
+        }
+    });
+    Some(match detail {
+        Some(msg) if !msg.is_empty() => format!("Antigravity usage 返回错误状态（{status}）：{msg}"),
+        _ => format!("Antigravity usage 返回错误状态（{status}）"),
+    })
+}
+
+/// 经目标实例官方无窗口 `agy usage --json` 获取账户额度（1.5.22+ 稳态主通道及 TUI 失败兜底共用）。
+/// 用户要求（2026-12-05）：不再回退到 `agy -p "/usage"`，低版本不认识该子命令时以 `CliUsageUnsupportedError` 明确标识。
 async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<String>)> {
     // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
     let _lease = super::agy_update::lease_helper(config);
@@ -1186,37 +2018,21 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
     #[cfg(windows)]
     let job = super::quota_tui::ProcessJob::attach(child.raw_handle()).ok();
     let outcome = tokio::time::timeout(CLI_USAGE_FALLBACK_TIMEOUT, async {
-        let mut stdout = child
+        let stdout = child
             .stdout
             .take()
             .context("Antigravity usage stdout 不可用")?;
-        let mut stderr = child
+        let stderr = child
             .stderr
             .take()
             .context("Antigravity usage stderr 不可用")?;
-        let read_out = async {
-            let mut buf = Vec::new();
-            (&mut stdout)
-                .take(MAX_CLI_USAGE_OUTPUT + 1)
-                .read_to_end(&mut buf)
-                .await?;
-            Ok::<_, std::io::Error>(buf)
-        };
-        let read_err = async {
-            let mut buf = Vec::new();
-            (&mut stderr)
-                .take(MAX_CLI_USAGE_STDERR)
-                .read_to_end(&mut buf)
-                .await?;
-            Ok::<_, std::io::Error>(buf)
-        };
-        let (out_res, err_res) = tokio::join!(read_out, read_err);
-        let stdout_bytes = out_res?;
-        let stderr_bytes = err_res.unwrap_or_default();
-        anyhow::ensure!(
-            stdout_bytes.len() as u64 <= MAX_CLI_USAGE_OUTPUT,
-            "Antigravity usage 输出超过大小限制"
+        let (out_res, err_res) = tokio::join!(
+            read_pipe_bounded(stdout, MAX_CLI_USAGE_OUTPUT as usize),
+            read_pipe_bounded(stderr, MAX_CLI_USAGE_STDERR as usize),
         );
+        let (stdout_bytes, stdout_overflow) = out_res?;
+        let (stderr_bytes, _) = err_res.unwrap_or_default();
+        anyhow::ensure!(!stdout_overflow, "Antigravity usage 输出超过大小限制");
         let status = child.wait().await?;
         let success = status.success();
         let stderr_text = String::from_utf8_lossy(&stderr_bytes);
@@ -1229,19 +2045,32 @@ async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<S
             .map(|idx| &text[idx..])
             .unwrap_or(text.as_ref());
         let doc = serde_json::from_str::<Value>(json_slice.trim());
+        // 先判定旧版不支持 `agy usage` 子命令，避免旧版 stderr 夹带登录前告警时被误判为 401 登出。
+        if (!success || doc.is_err()) && cli_usage_subcommand_unsupported(&stderr_text) {
+            return Err(anyhow::Error::new(CliUsageUnsupportedError));
+        }
         if is_cli_usage_unauthenticated(doc.as_ref().ok(), &stderr_text, success) {
             return Err(super::error(401, "Antigravity 当前实例未登录"));
         }
-        if !success && cli_usage_subcommand_unsupported(&stderr_text) {
-            anyhow::bail!(
-                "当前 Antigravity CLI 不支持 `agy usage`（需要 {CLI_USAGE_MIN_VERSION} 及以上），请升级后重试"
-            );
+        if !success {
+            if let Some(summary) = cli_usage_stderr_summary(&stderr_text) {
+                anyhow::bail!("Antigravity usage 进程未成功结束（{status}）：{summary}");
+            }
+            anyhow::bail!("Antigravity usage 进程未成功结束（{status}）");
         }
-        anyhow::ensure!(
-            success,
-            "Antigravity usage 进程未成功结束（{status}）"
-        );
-        let doc = doc.context("Antigravity usage 输出 JSON 无效")?;
+        let doc = match doc {
+            Ok(doc) => doc,
+            Err(parse_err) => {
+                if let Some(summary) = cli_usage_stderr_summary(&stderr_text) {
+                    return Err(anyhow::Error::new(parse_err)
+                        .context(format!("Antigravity usage 输出 JSON 无效（{summary}）")));
+                }
+                return Err(anyhow::Error::new(parse_err).context("Antigravity usage 输出 JSON 无效"));
+            }
+        };
+        if let Some(err_detail) = cli_usage_json_error_detail(&doc) {
+            anyhow::bail!("{err_detail}");
+        }
         Ok::<_, anyhow::Error>((doc, stderr_email))
     })
     .await;
@@ -2820,6 +3649,7 @@ while ($true) {
             retained: None,
             failure,
             tier_probe: None,
+            cli_usage_unsupported: false,
         };
         let healthy = entry(Duration::from_secs(20), Value::Null);
         assert!(cached_quota_usage(Some(&healthy), &cfg, "s1", false).0);
@@ -3301,6 +4131,7 @@ while ($true) {
                 retained: Some(fresh_usage),
                 failure: Value::Null,
                 tier_probe: None,
+                cli_usage_unsupported: false,
             },
         );
         drop(held);
@@ -3322,6 +4153,7 @@ while ($true) {
                 retained: None,
                 failure: crate::cache::failure("query_failed", "tui timeout"),
                 tier_probe: None,
+                cli_usage_unsupported: false,
             },
         );
         let async_retry = tokio::time::timeout(
@@ -3604,6 +4436,16 @@ while ($true) {
         assert!(!cli_usage_subcommand_unsupported(""));
     }
 
+    #[test]
+    fn cli_usage_stderr_summary_prefers_errors_and_redacts_tokens() {
+        let stderr = "I1206 10:00:00.123456 1234 boot.go:10] booting\nE1206 10:00:01.000000 1234 net.go:42] request failed Bearer ya29.secret-token token=abc123\n";
+        let summary = cli_usage_stderr_summary(stderr).unwrap();
+        assert!(summary.contains("net.go:42"), "{summary}");
+        assert!(summary.contains("Bearer [REDACTED]"), "{summary}");
+        assert!(!summary.contains("ya29.secret-token"), "{summary}");
+        assert!(!summary.contains("abc123"), "{summary}");
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn quota_falls_back_to_print_usage_when_tui_fails_or_returns_incomplete() {
@@ -3619,7 +4461,7 @@ while ($true) {
         let cli = root.join("fake-agy.cmd");
         std::fs::write(
             &cli,
-            "@echo off\r\nif /I \"%~1\"==\"acp\" (\r\n  >>\"%~dp0acusage-calls.txt\" echo acp\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\nif /I \"%~1\"==\"usage\" (\r\n  >>\"%~dp0usage-calls.txt\" echo %~1 %~2 %AGY_CLI_DISABLE_AUTO_UPDATE%\r\n  powershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"\r\n  exit /b %ERRORLEVEL%\r\n)\r\n>>\"%~dp0tui-starts.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\n",
+            "@echo off\r\nif /I \"%~1\"==\"acp\" goto :acp\r\nif /I \"%~1\"==\"usage\" goto :usage\r\n>>\"%~dp0tui-starts.txt\" echo %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:acp\r\n>>\"%~dp0acusage-calls.txt\" echo acp\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:usage\r\n>>\"%~dp0usage-calls.txt\" echo %~1 %~2 %AGY_CLI_DISABLE_AUTO_UPDATE%\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"\r\nexit /b %ERRORLEVEL%\r\n",
         )
         .unwrap();
         std::fs::write(
@@ -3778,7 +4620,7 @@ while ($true) {
         assert_eq!(lines("usage-calls.txt"), vec!["usage --json true".to_owned()], "兜底必须以 `usage --json` 触发一次且禁用自动更新");
         assert_eq!(lines("tui-starts.txt"), vec!["true".to_owned()], "TUI 必须禁用自动更新");
 
-        // 2. TUI 恢复正常后，到期刷新优先走 TUI，不再额外调用 usage 兜底。
+        // 2. TUI 恢复正常后，因尚未确认原生邮箱（native_at=0），本次先走 TUI 确认邮箱并落盘 native_at。
         set_tui("ok");
         service
             .quota_usage_cache
@@ -3791,10 +4633,11 @@ while ($true) {
         let via_tui = wait_settled().await;
         assert!(via_tui["cacheStatus"]["error"].is_null());
         assert!((via_tui["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 40.0).abs() < 1e-6);
-        assert_eq!(lines("usage-calls.txt").len(), 1, "TUI 正常时不调用 usage 兜底");
+        assert_eq!(lines("usage-calls.txt").len(), 1, "首次确认邮箱阶段 TUI 正常时不调用 usage 兜底");
 
-        // 3. TUI 返回不完整额度（缺 7d）时，自动用 usage 兜底补齐完整双窗口。
-        set_tui("incomplete");
+        // 3. 邮箱已确认后，稳态到期刷新升级为直接走 `agy usage --json` 主通道（不触发 TUI）。
+        set_tui("error");
+        set_p("ok");
         service
             .quota_usage_cache
             .lock()
@@ -3803,12 +4646,12 @@ while ($true) {
             .unwrap()
             .checked = Instant::now() - USAGE_REFRESH;
         let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
-        let supplemented = wait_settled().await;
-        assert!(supplemented["cacheStatus"]["error"].is_null(), "不完整补齐后应成功: {supplemented}");
-        assert!((supplemented["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 28.0).abs() < 1e-6);
-        assert_eq!(lines("usage-calls.txt").len(), 2, "TUI 响应不完整时应调用一次 usage 补齐");
+        let via_cli_primary = wait_settled().await;
+        assert!(via_cli_primary["cacheStatus"]["error"].is_null(), "稳态 usage 主通道应成功: {via_cli_primary}");
+        assert!((via_cli_primary["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 28.0).abs() < 1e-6);
+        assert_eq!(lines("usage-calls.txt").len(), 2, "邮箱确认后应直接走 usage 主通道");
 
-        // 4. TUI 与 usage 兜底均非 401 失败时，保留上次完整快照并合并报告错误原因。
+        // 4. 稳态 usage 主通道失败（非 401）时，自动回退 TUI；若 TUI 也失败，合并报错并带出脱敏 stderr 摘要。
         set_tui("error");
         set_p("fail");
         service
@@ -3823,13 +4666,16 @@ while ($true) {
         let err_msg = both_failed["cacheStatus"]["error"]["message"]
             .as_str()
             .unwrap_or("");
-        assert!(err_msg.contains("statusLine") && err_msg.contains("usage 兜底"), "错误须同时反映 TUI 与 usage 兜底失败: {err_msg}");
-        assert_eq!(both_failed["usage"]["observedAtMs"], supplemented["usage"]["observedAtMs"]);
+        assert!(
+            err_msg.contains("temporary print failure") && err_msg.contains("TUI 兜底"),
+            "错误须同时反映 usage 主通道 stderr 原因与 TUI 兜底失败: {err_msg}"
+        );
+        assert_eq!(both_failed["usage"]["observedAtMs"], via_cli_primary["usage"]["observedAtMs"]);
         assert_eq!(lines("usage-calls.txt").len(), 3);
 
-        // 5. TUI 明确返回 401 未登录时，不回退 usage 兜底，直接进入 unauthenticated 并清空快照。
-        set_tui("unauth");
-        set_p("ok");
+        // 5. 稳态 usage 主通道明确返回 401 未登录时，立即进入 unauthenticated 并清空快照，不回退 TUI。
+        set_tui("ok");
+        set_p("unauth");
         service
             .quota_usage_cache
             .lock()
@@ -3841,7 +4687,201 @@ while ($true) {
         let unauth = wait_settled().await;
         assert_eq!(unauth["cacheStatus"]["error"]["kind"], "unauthenticated");
         assert!(unauth["usage"].is_null());
-        assert_eq!(lines("usage-calls.txt").len(), 3, "TUI 已明确 401 未登录时不得再走 usage 兜底");
+        assert_eq!(lines("usage-calls.txt").len(), 4, "usage 主通道已明确 401 时不得再回退 TUI");
+
+        // 6. 登出态恢复重探时优先走 TUI；TUI 明确返回 401 未登录时，不回退 usage 兜底。
+        set_tui("unauth");
+        set_p("ok");
+        service
+            .quota_usage_cache
+            .lock()
+            .await
+            .get_mut(&cfg.instance_id())
+            .unwrap()
+            .checked = Instant::now() - USAGE_REFRESH;
+        let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+        let tui_unauth = wait_settled().await;
+        assert_eq!(tui_unauth["cacheStatus"]["error"]["kind"], "unauthenticated");
+        assert!(tui_unauth["usage"].is_null());
+        assert_eq!(lines("usage-calls.txt").len(), 4, "TUI 已明确 401 未登录时不得再走 usage 兜底");
+
+        service.release().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn quota_cli_unsupported_falls_back_to_tui_and_caches_until_version_invalidated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app = root.join("fixture-agy/app_storage.json");
+        std::fs::create_dir(app.parent().unwrap()).unwrap();
+        std::fs::write(
+            &app,
+            json!({"agy.onboarding.lastLoginUsername":"legacy@example.test"}).to_string(),
+        )
+        .unwrap();
+        let cli = root.join("fake-agy.cmd");
+        std::fs::write(
+            &cli,
+            "@echo off\r\nif /I \"%~1\"==\"acp\" goto :acp\r\nif /I \"%~1\"==\"usage\" goto :usage\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-tui.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:acp\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-acp.ps1\"\r\nexit /b %ERRORLEVEL%\r\n:usage\r\n>>\"%~dp0usage-calls.txt\" echo usage\r\npowershell.exe -NoLogo -NoProfile -NonInteractive -File \"%~dp0fake-usage.ps1\"\r\nexit /b %ERRORLEVEL%\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fake-acp.ps1"),
+            r#"
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $req = $line | ConvertFrom-Json
+  if ($req.method -eq 'initialize') {
+    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ protocolVersion=1; agentCapabilities=@{ _meta=@{ antigravity=@{ tier=$true } } } } }
+  } elseif ($req.method -eq 'session/list') {
+    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ sessions=@() } }
+  } elseif ($req.method -eq 'authenticate') {
+    $resp = @{ jsonrpc='2.0'; id=$req.id; result=@{ _meta=@{ antigravity=@{ tier=@{ id='g1-pro'; name='Google AI Pro' } } } } }
+  } else { continue }
+  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Depth 10 -Compress))
+  [Console]::Out.Flush()
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fake-usage.ps1"),
+            r#"
+$mode = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'usage-mode.txt'))).Trim()
+if ($mode -eq 'unsupported') {
+  [Console]::Error.WriteLine('Error: unexpected argument "usage" found')
+  exit 2
+}
+$payload = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'usage-reply.json'))
+[Console]::Out.WriteLine($payload)
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("fake-tui.ps1"),
+            r#"
+$script:boot = $true
+function Publish-Tui {
+  $data = @{
+    email = 'legacy@example.test'
+    agent_state = 'idle'
+    conversation_id = ''
+    quota = @{
+      'gemini-5h' = @{ remaining_fraction = 0.6; reset_time = '1970-01-01T00:00:00Z' }
+      'gemini-weekly' = @{ remaining_fraction = 0.5; reset_time = '1970-01-01T00:00:00Z' }
+    }
+  }
+  if ($script:boot) { $data.quota = [pscustomobject]@{}; $data.email = ''; $script:boot = $false }
+  [IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, ($data | ConvertTo-Json -Depth 12 -Compress), [Text.UTF8Encoding]::new($false))
+}
+[IO.File]::WriteAllText($env:ELVES_AGY_QUOTA_STATUS, '{"agent_state":"authenticating"}')
+Start-Sleep -Milliseconds 120
+Publish-Tui
+$text = ''
+while ($true) {
+  $key = [Console]::ReadKey($true)
+  if ([int]$key.KeyChar -eq 3) { exit }
+  if ([int]$key.KeyChar -in 21,27) { $text = ''; continue }
+  if ($key.Key -eq 'Enter') {
+    if ($text -eq '/usage') {
+      Publish-Tui
+      [Console]::WriteLine('Models & Quota')
+    }
+    $text = ''
+  } else { $text += $key.KeyChar }
+}
+"#,
+        )
+        .unwrap();
+        let now_utc = chrono::Utc::now();
+        let future = |d: chrono::Duration| {
+            (now_utc + d).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        std::fs::write(
+            root.join("usage-reply.json"),
+            json!({
+                "conversation_id": "",
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [{
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.85, "reset_time": future(chrono::Duration::hours(3))},
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.75, "reset_time": future(chrono::Duration::days(5))}
+                            ]
+                        }]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("usage-mode.txt"), "unsupported").unwrap();
+
+        let cfg = EnvConfig {
+            executable: cli.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let service = Antigravity::new(root).unwrap();
+        let wait_settled = || {
+            let service = service.clone();
+            let cfg = cfg.clone();
+            async move {
+                for _ in 0..100 {
+                    let res = service
+                        .subscription_usage(cfg.clone(), true, false, false)
+                        .await
+                        .unwrap();
+                    if res["refreshing"] != true {
+                        return res;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                panic!("AGY 后台刷新未在预期时间内完成")
+            }
+        };
+        let usage_calls = || {
+            std::fs::read_to_string(root.join("usage-calls.txt"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        // 1. 首次走 TUI 确认邮箱（40% 已用）。
+        let first = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+        assert!((first["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 40.0).abs() < 1e-6);
+        assert_eq!(usage_calls(), 0);
+
+        // 2. 第二次尝试 usage 主通道，遇到旧版 `unexpected argument "usage"` 自动回退 TUI 并缓存不支持标记。
+        service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
+            Instant::now() - USAGE_REFRESH;
+        let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+        let second = wait_settled().await;
+        assert!(second["cacheStatus"]["error"].is_null());
+        assert_eq!(usage_calls(), 1);
+
+        // 3. 第三次到期刷新不再浪费冷启 `agy usage`，直接走 TUI。
+        service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
+            Instant::now() - USAGE_REFRESH;
+        let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+        let third = wait_settled().await;
+        assert!(third["cacheStatus"]["error"].is_null());
+        assert_eq!(usage_calls(), 1, "已标记旧版不支持时不应重复调用 `agy usage`");
+
+        // 4. 模拟 `agy update` 升级后失效版本缓存，再次刷新重新切回 `agy usage --json` 主通道（15% 已用）。
+        std::fs::write(root.join("usage-mode.txt"), "ok").unwrap();
+        service.invalidate_version_caches(&cfg.instance_id()).await;
+        service.quota_usage_cache.lock().await.get_mut(&cfg.instance_id()).unwrap().checked =
+            Instant::now() - USAGE_REFRESH;
+        let _ = service.subscription_usage(cfg.clone(), true, false, false).await.unwrap();
+        let fourth = wait_settled().await;
+        assert!(fourth["cacheStatus"]["error"].is_null());
+        assert!((fourth["usage"]["fiveHour"]["usedPercentage"].as_f64().unwrap() - 15.0).abs() < 1e-6);
+        assert_eq!(usage_calls(), 2, "升级清理版本缓存后应恢复 `agy usage --json` 主通道");
 
         service.release().await;
     }
@@ -4550,6 +5590,7 @@ while ($true) {
                 retained: Some(fresh_usage_1),
                 failure: Value::Null,
                 tier_probe: None,
+                cli_usage_unsupported: false,
             },
         );
         drop(held);
@@ -4614,6 +5655,7 @@ while ($true) {
                 retained: Some(fresh_usage_2),
                 failure: Value::Null,
                 tier_probe: None,
+                cli_usage_unsupported: false,
             },
         );
         let synced_2 = service
@@ -4687,6 +5729,7 @@ while ($true) {
                 retained: Some(usage.clone()),
                 failure: Value::Null,
                 tier_probe: None,
+                cli_usage_unsupported: false,
             },
         );
 
@@ -4760,5 +5803,225 @@ while ($true) {
                 .succeeded
         );
         service.release().await;
+    }
+
+    #[test]
+    fn redact_stderr_tokens_hides_embedded_urls_json_and_quoted_credentials() {
+        let url_err = r#"Post "https://generativelanguage.googleapis.com/v1/models?key=AIzaSyD12345Secret": dial tcp timeout"#;
+        let redacted_url = redact_stderr_tokens(url_err);
+        assert!(!redacted_url.contains("AIzaSyD12345Secret"), "{redacted_url}");
+        assert!(redacted_url.contains("dial tcp timeout"), "{redacted_url}");
+
+        let quoted_bearer = r#"Authorization: "Bearer super_secret_token""#;
+        let redacted_bearer = redact_stderr_tokens(quoted_bearer);
+        assert!(!redacted_bearer.contains("super_secret_token"), "{redacted_bearer}");
+        assert!(redacted_bearer.contains("Bearer [REDACTED]"), "{redacted_bearer}");
+
+        let json_tokens = r#"{"access_token":"ya29.a0SecretAccess","refresh_token":"1//0gSecretRefresh"}"#;
+        let redacted_json = redact_stderr_tokens(json_tokens);
+        assert!(!redacted_json.contains("ya29."), "{redacted_json}");
+        assert!(!redacted_json.contains("1//0gSecretRefresh"), "{redacted_json}");
+
+        let spaced_json = r#""access_token": "opaque_secret_val" status=503"#;
+        let redacted_spaced = redact_stderr_tokens(spaced_json);
+        assert!(!redacted_spaced.contains("opaque_secret_val"), "{redacted_spaced}");
+        assert!(redacted_spaced.contains("status=503"), "{redacted_spaced}");
+
+        // 覆盖 `=` 分隔后置值、无空格 authorization、Go http.Header 粘连方案与 Basic/OAuth/SAPISIDHASH 等全部认证方案。
+        for (raw, leak) in [
+            ("access_token= opaque_eq_secret done", "opaque_eq_secret"),
+            ("api_key= secret_after_eq ok", "secret_after_eq"),
+            ("authorization= secret_auth_eq ok", "secret_auth_eq"),
+            (r#"{"authorization":"inline_auth_secret"}"#, "inline_auth_secret"),
+            (r#"{"authorization":"Basic dXNlcjpwYXNzMTIz"}"#, "dXNlcjpwYXNzMTIz"),
+            (r#"Authorization="OAuth oauth_quoted_tok""#, "oauth_quoted_tok"),
+            ("Authorization:[Bearer eyJhbGciOiJIUzI1NiJ9.payload]", "eyJhbGciOiJIUzI1NiJ9"),
+            ("Authorization:[Basic dXNlcjpwYXNzMTIz]", "dXNlcjpwYXNzMTIz"),
+            ("Authorization:[OAuth oauth_secret_999]", "oauth_secret_999"),
+            ("Authorization:[SAPISIDHASH 1700000000_abcdef]", "1700000000_abcdef"),
+            ("Authorization: Basic dXNlcjpwYXNzMTIz timeout", "dXNlcjpwYXNzMTIz"),
+            ("Authorization: OAuth oauth_secret_999 failed", "oauth_secret_999"),
+            (r#"Authorization: Bearer "quoted_second_secret""#, "quoted_second_secret"),
+            (r#"Authorization: Basic "quoted_basic_secret""#, "quoted_basic_secret"),
+            (r#"\"access_token\":\"escaped_json_secret\""#, "escaped_json_secret"),
+            (r#"\"authorization\":\"Basic escaped_basic_secret\""#, "escaped_basic_secret"),
+            (r#"Bearer \"escaped_bearer_secret\""#, "escaped_bearer_secret"),
+            (r#"access_token=\"escaped_eq_secret\""#, "escaped_eq_secret"),
+            (r#"{"token": "json_bare_token_secret"}"#, "json_bare_token_secret"),
+            // 多字节 UTF-8 字符落在第 6 字节边界时绝不能 panic 且须完整脱敏。
+            (r#"authorization="a中文b""#, "中文"),
+            (r#"{"token":"1中文啊"}"#, "中文啊"),
+            ("Authorization:[1234中x]", "1234中x"),
+        ] {
+            let redacted = redact_stderr_tokens(raw);
+            assert!(!redacted.contains(leak), "凭据 `{leak}` 泄漏：{redacted}");
+        }
+
+        let benign = "HTTP 503 upstream overloaded; basic digest invalid key: missing monkey=1";
+        assert_eq!(redact_stderr_tokens(benign), benign);
+    }
+
+    #[test]
+    fn cli_usage_edge_cases_detect_exit0_auth_and_error_json() {
+        // 退出码 0 但 stdout 非 JSON 且 stderr 声明未登录时，必须直接识别为 401。
+        assert!(is_cli_usage_unauthenticated(
+            None,
+            "Error: not logged into antigravity",
+            true
+        ));
+        assert!(!is_cli_usage_unauthenticated(
+            Some(&json!({"status": "SUCCESS"})),
+            "warning: unauthenticated cache ignored",
+            true
+        ));
+        // 已完成 OAuth 认证（含合法 thread_id 字段，确认 authenticated_email 实际命中）后偶发 503/断网退出，
+        // 即使认证行前出现非 glog 未登录文本，也不得误判 401；若认证行后才出现真实未登录则必须判 401。
+        let auth_ok_line = "I1204 12:52:40.000000 12345 server_oauth.go:226] OAuth: authenticated successfully as user@example.test";
+        assert_eq!(
+            crate::antigravity::quota_identity::authenticated_email(auth_ok_line).as_deref(),
+            Some("user@example.test")
+        );
+        let boot_then_503_stderr = format!(
+            "Error: You are not logged into Antigravity.\n{auth_ok_line}\nE1204 12:52:41 rpc error: code = Unavailable desc = upstream 503\n"
+        );
+        assert!(
+            !is_cli_usage_unauthenticated(
+                Some(&json!({"status": "ERROR", "error": {"code": 503, "message": "unavailable"}})),
+                &boot_then_503_stderr,
+                false,
+            ),
+            "结构化 503 错误 JSON 与已完成认证后的偶发断网不得误判 401"
+        );
+        assert!(
+            !is_cli_usage_unauthenticated(None, &boot_then_503_stderr, false),
+            "OAuth 成功认证行之后的非 401 错误不得因认证前文本误判 401"
+        );
+        assert!(
+            is_cli_usage_unauthenticated(
+                None,
+                &format!("{auth_ok_line}\nError: Unauthenticated token revoked\n"),
+                false,
+            ),
+            "OAuth 成功认证行之后若又出现真实 Unauthenticated，必须判 401"
+        );
+        assert!(
+            !is_cli_usage_unauthenticated(
+                None,
+                "W1204 12:52:39 error getting token source: You are not logged into Antigravity.\nE1204 12:52:40 dial tcp timeout\n",
+                false,
+            ),
+            "纯启动前 glog token source 告警 + 网络超时不得误判 401"
+        );
+        // 统一错误提取器必须覆盖 message / command.error.* / 字符串 "401" / 小写 unauthenticated，
+        // 且退出码 0 返回裸 `{"status":"ERROR"}` 配合 stderr 401 也不得被漏判。
+        assert!(is_cli_usage_unauthenticated(
+            Some(&json!({"status": "ERROR", "message": "You are not logged into Antigravity."})),
+            "",
+            false,
+        ));
+        assert!(is_cli_usage_unauthenticated(
+            Some(&json!({"status": "ERROR", "command": {"error": {"code": "401", "status": "unauthenticated"}}})),
+            "",
+            true,
+        ));
+        assert!(is_cli_usage_unauthenticated(
+            Some(&json!({"status": "ERROR"})),
+            "Error: You are not logged into Antigravity.\n",
+            true,
+        ));
+
+        let err_doc = json!({
+            "status": "ERROR",
+            "error": { "message": "upstream failed with key=AIzaSySecret123" }
+        });
+        let detail = cli_usage_json_error_detail(&err_doc).expect("错误 JSON 必须返回诊断错误");
+        assert!(detail.contains("ERROR"), "{detail}");
+        assert!(!detail.contains("AIzaSySecret123"), "错误 JSON 详情同样必须脱敏：{detail}");
+        assert!(cli_usage_json_error_detail(&json!({"status": "SUCCESS"})).is_none());
+    }
+
+    #[test]
+    fn redact_stderr_tokens_handles_nested_go_percent_q_escaped_quotes() {
+        let nested_cookie = r#"\"cookie\":\"sid=\\\"super_secret_cookie\\\"\""#;
+        let out_cookie = redact_stderr_tokens(nested_cookie);
+        assert!(
+            !out_cookie.contains("super_secret_cookie"),
+            "Go %q 嵌套转义引号内的 Cookie 绝不能漏脱敏：{out_cookie}"
+        );
+        let nested_auth = r#"\"authorization\":\"Basic \\\"user:secret_pass\\\"\""#;
+        let out_auth = redact_stderr_tokens(nested_auth);
+        assert!(
+            !out_auth.contains("secret_pass") && !out_auth.contains("user:"),
+            "Go %q 嵌套转义引号内的 Basic 凭据绝不能漏脱敏：{out_auth}"
+        );
+        let nested_secret = r#"\"client_secret\":\"pre\\\"secret_tail\" ok=true"#;
+        let out_secret = redact_stderr_tokens(nested_secret);
+        assert!(
+            !out_secret.contains("secret_tail") && out_secret.contains("ok=true"),
+            "Go %q 内层转义引号后半段须完整脱敏且不吞后续字段：{out_secret}"
+        );
+        // 含字面反斜杠结尾的 %q 字符串（5 个反斜杠 + 引号）须正确闭合且不吞后续文本。
+        let trailing_bs = r#"\"token\":\"val\\\\\" after=ok"#;
+        let out_bs = redact_stderr_tokens(trailing_bs);
+        assert!(
+            !out_bs.contains("val") && out_bs.contains("after=ok"),
+            "5 反斜杠闭合的 %q 字符串须准确闭合：{out_bs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_quota_identity_reports_scope_mismatch_after_concurrent_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = Antigravity::new(tmp.path()).unwrap();
+        let config = EnvConfig {
+            executable: tmp.path().join("agy.exe").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let initial = service.quota_identity(&config).await;
+        // 进入无邮箱待定态（模拟登出或 WSL 尚未确认邮箱态）
+        let pending = service
+            .update_quota_identity(&config, Some((&initial.scope, None, None, true)))
+            .await;
+        let stale_scope = pending.scope.clone();
+        // 模拟外部并发切号至新账号 B
+        let (switched, matched_first) = service
+            .observe_quota_identity(
+                &config,
+                Some((&stale_scope, Some("b@example.com".to_owned()), None, false)),
+            )
+            .await;
+        assert!(matched_first);
+        assert_eq!(switched.email.as_deref(), Some("b@example.com"));
+        assert_ne!(switched.scope, stale_scope);
+        // 随后旧探测持旧 stale_scope 带着同名 b@example.com 回写，必须原子返回 scope_matched == false，防止跨账号污染。
+        let (after, matched_stale) = service
+            .observe_quota_identity(
+                &config,
+                Some((
+                    &stale_scope,
+                    Some("b@example.com".to_owned()),
+                    Some("Google AI Ultra"),
+                    false,
+                )),
+            )
+            .await;
+        assert!(!matched_stale, "旧 scope 回写必须报告 scope_matched = false");
+        assert_eq!(after.scope, switched.scope);
+        assert!(after.tier().is_none(), "被拒绝的旧观测不得写入新账号 tier");
+    }
+
+    #[tokio::test]
+    async fn read_pipe_bounded_drains_oversized_stream_without_deadlock() {
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let payload = vec![b'x'; 128 * 1024];
+        let writer_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            writer.write_all(&payload).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let (buf, overflow) = read_pipe_bounded(reader, 1024).await.unwrap();
+        writer_task.await.unwrap();
+        assert!(overflow);
+        assert_eq!(buf.len(), 1024);
     }
 }

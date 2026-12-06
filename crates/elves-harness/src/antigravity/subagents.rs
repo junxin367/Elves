@@ -197,6 +197,7 @@ pub(crate) struct DiscoveredSubagent {
     pub requested_model: String,
     pub started_at_ms: u64,
     pub last_activation_ms: u64,
+    pub fallback_updated_at_ms: u64,
     pub activation_count: u32,
     pub last_reply_ms: Option<u64>,
     pub reply_count: u32,
@@ -224,6 +225,7 @@ impl DiscoveredSubagent {
         if other.last_activation_ms > self.last_activation_ms {
             self.last_activation_ms = other.last_activation_ms;
         }
+        self.fallback_updated_at_ms = self.fallback_updated_at_ms.max(other.fallback_updated_at_ms);
         self.activation_count = self.activation_count.max(other.activation_count);
         if let Some(reply) = other.last_reply_ms {
             self.last_reply_ms = Some(self.last_reply_ms.map_or(reply, |prev| prev.max(reply)));
@@ -276,18 +278,11 @@ enum BatchCallKind {
     Other,
 }
 
-struct PendingBatch {
-    min_step: u64,
-    calls: Vec<BatchCallKind>,
-    cursor: usize,
-    last_consumed_step: Option<u64>,
-}
-
 /// 在解析 AGY 本地 JSONL 转录时同步追踪 `invoke_subagent` / `send_message` / `manage_subagents`
 /// 与子智能体回信事件，并就地将父会话里的 `invoke_subagent` 工具项升级为可点击的 `collabAgentToolCall`。
 #[derive(Default)]
 pub(crate) struct SubagentObserver {
-    batch: Option<PendingBatch>,
+    batch: Option<local_store::TranscriptToolBatch<BatchCallKind>>,
     order: Vec<String>,
     records: BTreeMap<String, DiscoveredSubagent>,
     item_to_child: Vec<(String, String)>,
@@ -407,30 +402,22 @@ impl SubagentObserver {
                     _ => entries.push(BatchCallKind::Other),
                 }
             }
-            self.batch = Some(PendingBatch {
-                min_step: step.saturating_add(1),
-                calls: entries,
-                cursor: 0,
-                last_consumed_step: None,
-            });
+            self.batch = local_store::TranscriptToolBatch::new(step, entries);
             return;
         }
 
         if kind == "GENERIC" && (source.is_empty() || source == "MODEL") {
             let status = row["status"].as_str().unwrap_or("");
-            // 仅消费已知终态或原生单步后台运行态（background run_command 在转录中仅落一条 RUNNING），
-            // 并拒绝重复 step_index 导致游标错位。
-            let is_consumable_status =
-                matches!(status, "DONE" | "ERROR" | "CANCELLED" | "CANCELED" | "RUNNING");
             let content = row["content"].as_str().unwrap_or("");
-            if is_consumable_status
+            if let Some(batch_status) = local_store::classify_generic_batch_status(status)
                 && let Some(mut batch) = self.batch.take()
             {
-                if step >= batch.min_step
-                    && batch.cursor < batch.calls.len()
-                    && batch.last_consumed_step != Some(step)
-                {
-                    match &batch.calls[batch.cursor] {
+                match batch.consume_step(step, batch_status) {
+                    local_store::BatchStepConsume::Matched {
+                        slot: call,
+                        exhausted,
+                    } => {
+                        match call {
                     BatchCallKind::InvokeSubagent {
                         item_id,
                         name,
@@ -445,10 +432,20 @@ impl SubagentObserver {
                         {
                             let effective_start = if *started_at_ms > 0 {
                                 *started_at_ms
+                            } else if let Some(prev) = self.records.get(&child_native)
+                                && prev.last_activation_ms > 0
+                            {
+                                prev.last_activation_ms
                             } else {
                                 ts_ms
                             };
-                            let display_status = if status == "ERROR" { "failed" } else { "active" };
+                            let display_status = match batch_status {
+                                local_store::GenericBatchStatus::Error => "failed",
+                                local_store::GenericBatchStatus::Canceled => "interrupted",
+                                _ => "active",
+                            };
+                            let completed_at_ms = parse_generic_completed_at_ms(content)
+                                .or((ts_ms > 0).then_some(ts_ms));
                             let rec = DiscoveredSubagent {
                                 native_id: child_native.clone(),
                                 parent_native_id: parent_native_id.to_owned(),
@@ -457,45 +454,124 @@ impl SubagentObserver {
                                 requested_model: requested_model.clone(),
                                 started_at_ms: effective_start,
                                 last_activation_ms: effective_start,
+                                fallback_updated_at_ms: 0,
                                 activation_count: 1,
                                 last_reply_ms: None,
                                 reply_count: 0,
                                 killed_at_ms: None,
-                                spawn_failed: status == "ERROR",
+                                spawn_failed: batch_status == local_store::GenericBatchStatus::Error,
                             };
                             self.record_discovered(rec);
-                            self.item_to_child.push((item_id.clone(), child_native.clone()));
-                            let turn_user_texts = if self.current_user_text.is_empty() {
-                                Vec::new()
+                            // 同一 step 从 RUNNING 升级为 ERROR 时，在同源 observe 路径显式传播 spawn_failed，
+                            // 不在 merge_from 无条件覆盖（防止 collect_from_turns 的回写失败卡片锁死恢复后的子代理）。
+                            if batch_status == local_store::GenericBatchStatus::Error
+                                && let Some(existing) = self.records.get_mut(&child_native)
+                                && existing.last_reply_ms.is_none()
+                            {
+                                existing.spawn_failed = true;
+                            }
+                            let already_replied = self
+                                .records
+                                .get(&child_native)
+                                .is_some_and(|r| parent_reply_covers_latest_activation(r).is_some());
+                            let effective_display_status = if already_replied {
+                                "completed"
                             } else {
-                                vec![self.current_user_text.clone()]
+                                display_status
                             };
-                            self.spawns.push(SubagentSpawnCandidate {
-                                native_id: child_native.clone(),
-                                display_name: name.clone(),
-                                role: role.clone(),
-                                type_name: type_name.clone(),
-                                requested_model: requested_model.clone(),
-                                prompt_raw: prompt_raw.clone(),
-                                turn_user_texts,
-                                turn_started_at_ms: self.current_turn_started_at_ms,
-                                completed_at_ms: parse_generic_completed_at_ms(content)
-                                    .or((ts_ms > 0).then_some(ts_ms)),
-                                display_status: display_status.to_owned(),
-                            });
+                            if !self
+                                .item_to_child
+                                .iter()
+                                .any(|(iid, cid)| iid == item_id && cid == &child_native)
+                            {
+                                self.item_to_child.push((item_id.clone(), child_native.clone()));
+                            }
+                            if let Some(existing_spawn) = self
+                                .spawns
+                                .iter_mut()
+                                .find(|s| s.native_id == child_native)
+                            {
+                                existing_spawn.display_status = effective_display_status.to_owned();
+                                if completed_at_ms.is_some() {
+                                    existing_spawn.completed_at_ms = completed_at_ms;
+                                }
+                            } else {
+                                let turn_user_texts = if self.current_user_text.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![self.current_user_text.clone()]
+                                };
+                                self.spawns.push(SubagentSpawnCandidate {
+                                    native_id: child_native.clone(),
+                                    display_name: name.clone(),
+                                    role: role.clone(),
+                                    type_name: type_name.clone(),
+                                    requested_model: requested_model.clone(),
+                                    prompt_raw: prompt_raw.clone(),
+                                    turn_user_texts,
+                                    turn_started_at_ms: self.current_turn_started_at_ms,
+                                    completed_at_ms,
+                                    display_status: effective_display_status.to_owned(),
+                                });
+                            }
                             upgrade_turn_item(
                                 turns,
                                 item_id,
                                 name,
                                 Some(&child_native),
-                                display_status,
+                                effective_display_status,
                             );
-                        } else if status == "ERROR" {
-                            upgrade_turn_item(turns, item_id, name, None, "failed");
+                        } else if matches!(
+                            batch_status,
+                            local_store::GenericBatchStatus::Error
+                                | local_store::GenericBatchStatus::Canceled
+                        ) {
+                            let next_display = if batch_status == local_store::GenericBatchStatus::Error {
+                                "failed"
+                            } else {
+                                "interrupted"
+                            };
+                            let prior_child = self
+                                .item_to_child
+                                .iter()
+                                .rev()
+                                .find(|(iid, _)| iid == item_id)
+                                .map(|(_, cid)| cid.clone());
+                            let already_replied = prior_child.as_ref().is_some_and(|cid| {
+                                self.records
+                                    .get(cid)
+                                    .is_some_and(|r| parent_reply_covers_latest_activation(r).is_some())
+                            });
+                            let effective_display = if already_replied {
+                                "completed"
+                            } else {
+                                next_display
+                            };
+                            if let Some(ref cid) = prior_child {
+                                for spawn in &mut self.spawns {
+                                    if spawn.native_id == *cid {
+                                        spawn.display_status = effective_display.to_owned();
+                                    }
+                                }
+                                if !already_replied
+                                    && batch_status == local_store::GenericBatchStatus::Error
+                                    && let Some(rec) = self.records.get_mut(cid)
+                                    && rec.last_reply_ms.is_none()
+                                {
+                                    rec.spawn_failed = true;
+                                }
+                            }
+                            upgrade_turn_item(
+                                turns,
+                                item_id,
+                                name,
+                                prior_child.as_deref(),
+                                effective_display,
+                            );
                         }
                     }
                     BatchCallKind::SendMessage { recipient, ts_ms: call_ts } => {
-                        if status == "DONE"
+                        if batch_status == local_store::GenericBatchStatus::Done
                             && let Some(rec) = self.records.get_mut(recipient)
                         {
                             let act = (*call_ts).max(ts_ms);
@@ -503,6 +579,7 @@ impl SubagentObserver {
                                 rec.last_activation_ms = act;
                             }
                             rec.activation_count = rec.activation_count.saturating_add(1);
+                            rec.spawn_failed = false;
                             for (item_id, child_id) in &self.item_to_child {
                                 if child_id == recipient {
                                     set_turn_item_status(turns, item_id, "active");
@@ -520,7 +597,7 @@ impl SubagentObserver {
                         targets,
                         ts_ms: call_ts,
                     } => {
-                        if status == "DONE" {
+                        if batch_status == local_store::GenericBatchStatus::Done {
                             let kill_ts = (*call_ts).max(ts_ms).max(1);
                             if action == "kill_all" {
                                 for rec in self.records.values_mut() {
@@ -566,36 +643,51 @@ impl SubagentObserver {
                         }
                     }
                     BatchCallKind::Other => {}
+                        }
+                        if !exhausted {
+                            self.batch = Some(batch);
+                        }
+                        return;
+                    }
+                    local_store::BatchStepConsume::DuplicateOrStale => {
+                        self.batch = Some(batch);
+                        return;
+                    }
+                    // 批次槽位已满且新 step 严格大于既有步骤时，释放旧批次并落入下方孤立创建回执兜底逻辑。
+                    local_store::BatchStepConsume::Overflow => {}
                 }
-                batch.cursor += 1;
-                batch.min_step = step.saturating_add(1);
-                batch.last_consumed_step = Some(step);
-                if batch.cursor < batch.calls.len() {
-                    self.batch = Some(batch);
-                }
-                return;
-                }
-                self.batch = Some(batch);
-                return;
             }
             // 兜底：若前序 PLANNER_RESPONSE 行损坏/缺失导致批次中断，仍从原生 GENERIC 创建回执中补收子智能体。
             if let Some(child_native) = extract_created_subagent_id(content)
                 && child_native != parent_native_id
             {
+                let effective_start = self
+                    .records
+                    .get(&child_native)
+                    .map(|prev| prev.last_activation_ms)
+                    .filter(|&v| v > 0)
+                    .unwrap_or(ts_ms);
                 self.record_discovered(DiscoveredSubagent {
-                    native_id: child_native,
+                    native_id: child_native.clone(),
                     parent_native_id: parent_native_id.to_owned(),
                     name: "子智能体".to_owned(),
                     type_name: String::new(),
                     requested_model: String::new(),
-                    started_at_ms: ts_ms,
-                    last_activation_ms: ts_ms,
+                    started_at_ms: effective_start,
+                    last_activation_ms: effective_start,
+                    fallback_updated_at_ms: 0,
                     activation_count: 1,
                     last_reply_ms: None,
                     reply_count: 0,
                     killed_at_ms: None,
                     spawn_failed: status == "ERROR",
                 });
+                if status == "ERROR"
+                    && let Some(existing) = self.records.get_mut(&child_native)
+                    && existing.last_reply_ms.is_none()
+                {
+                    existing.spawn_failed = true;
+                }
             }
             return;
         }
@@ -610,6 +702,7 @@ impl SubagentObserver {
                 let reply_ts = env_ts.max(ts_ms);
                 rec.last_reply_ms = Some(rec.last_reply_ms.map_or(reply_ts, |p| p.max(reply_ts)));
                 rec.reply_count = rec.reply_count.saturating_add(1);
+                rec.spawn_failed = false;
                 for (item_id, child_id) in &self.item_to_child {
                     if child_id == &sender {
                         set_turn_item_status(turns, item_id, "completed");
@@ -1252,12 +1345,13 @@ pub(crate) fn bind_managed_turn_subagents(
 
     let pick_nearest = |candidates: &[SubagentSpawnCandidate],
                         used: &[bool],
+                        used_ids: &HashSet<String>,
                         card: &CardMeta,
                         predicate: &dyn Fn(&SubagentSpawnCandidate, PromptMatch, Option<u64>) -> bool|
      -> Option<usize> {
         let mut best: Option<(u64, usize)> = None;
         for (ci, cand) in candidates.iter().enumerate() {
-            if used[ci] {
+            if used[ci] || used_ids.contains(&cand.native_id) {
                 continue;
             }
             let Some(pm) = basic_compatible(card, cand) else {
@@ -1279,11 +1373,17 @@ pub(crate) fn bind_managed_turn_subagents(
 
     // 第一轮：最高置信度匹配（Prompt 精确/截断前缀一致 + 同轮用户输入一致 + 时间窗口 <= 120s），按最小时间差配对。
     for (ui, card) in unbound.iter().enumerate() {
-        if let Some(ci) = pick_nearest(candidates, &used_candidates, card, &|cand, pm, dist| {
-            matches!(pm, PromptMatch::Exact | PromptMatch::TruncatedPrefix)
-                && turn_text_matches(card, cand)
-                && dist.is_some_and(|d| d <= TIME_WINDOW_MS)
-        }) {
+        if let Some(ci) = pick_nearest(
+            candidates,
+            &used_candidates,
+            &used_native_ids,
+            card,
+            &|cand, pm, dist| {
+                matches!(pm, PromptMatch::Exact | PromptMatch::TruncatedPrefix)
+                    && turn_text_matches(card, cand)
+                    && dist.is_some_and(|d| d <= TIME_WINDOW_MS)
+            },
+        ) {
             used_candidates[ci] = true;
             used_native_ids.insert(candidates[ci].native_id.clone());
             assigned[ui] = Some(ci);
@@ -1296,13 +1396,19 @@ pub(crate) fn bind_managed_turn_subagents(
         if assigned[ui].is_some() {
             continue;
         }
-        if let Some(ci) = pick_nearest(candidates, &used_candidates, card, &|cand, pm, dist| {
-            let time_close = dist.is_some_and(|d| d <= TIME_WINDOW_MS);
-            let time_conflict = dist.is_some_and(|d| d > MAX_TIME_GAP_MS);
-            matches!(pm, PromptMatch::Exact | PromptMatch::TruncatedPrefix)
-                && !time_conflict
-                && (turn_text_matches(card, cand) || time_close)
-        }) {
+        if let Some(ci) = pick_nearest(
+            candidates,
+            &used_candidates,
+            &used_native_ids,
+            card,
+            &|cand, pm, dist| {
+                let time_close = dist.is_some_and(|d| d <= TIME_WINDOW_MS);
+                let time_conflict = dist.is_some_and(|d| d > MAX_TIME_GAP_MS);
+                matches!(pm, PromptMatch::Exact | PromptMatch::TruncatedPrefix)
+                    && !time_conflict
+                    && (turn_text_matches(card, cand) || time_close)
+            },
+        ) {
             used_candidates[ci] = true;
             used_native_ids.insert(candidates[ci].native_id.clone());
             assigned[ui] = Some(ci);
@@ -1318,17 +1424,23 @@ pub(crate) fn bind_managed_turn_subagents(
         if assigned[ui].is_some() {
             continue;
         }
-        if let Some(ci) = pick_nearest(candidates, &used_candidates, card, &|cand, pm, dist| {
-            let text_ok = turn_text_matches(card, cand);
-            let time_close = dist.is_some_and(|d| d <= TIME_WINDOW_MS);
-            let time_conflict = dist.is_some_and(|d| d > MAX_TIME_GAP_MS);
-            match pm {
-                PromptMatch::Exact => text_ok || !time_conflict,
-                PromptMatch::TruncatedPrefix => !time_conflict,
-                PromptMatch::Missing => (text_ok && !time_conflict) || time_close,
-                PromptMatch::TooShort | PromptMatch::Mismatch => false,
-            }
-        }) {
+        if let Some(ci) = pick_nearest(
+            candidates,
+            &used_candidates,
+            &used_native_ids,
+            card,
+            &|cand, pm, dist| {
+                let text_ok = turn_text_matches(card, cand);
+                let time_close = dist.is_some_and(|d| d <= TIME_WINDOW_MS);
+                let time_conflict = dist.is_some_and(|d| d > MAX_TIME_GAP_MS);
+                match pm {
+                    PromptMatch::Exact => text_ok || !time_conflict,
+                    PromptMatch::TruncatedPrefix => !time_conflict,
+                    PromptMatch::Missing => (text_ok && !time_conflict) || time_close,
+                    PromptMatch::TooShort | PromptMatch::Mismatch => false,
+                }
+            },
+        ) {
             used_candidates[ci] = true;
             used_native_ids.insert(candidates[ci].native_id.clone());
             assigned[ui] = Some(ci);
@@ -1568,6 +1680,7 @@ pub(crate) fn collect_from_turns(
                     requested_model,
                     started_at_ms: item_ts,
                     last_activation_ms: item_ts,
+                    fallback_updated_at_ms: 0,
                     activation_count: 1,
                     last_reply_ms: None,
                     reply_count: 0,
@@ -1589,6 +1702,7 @@ pub(crate) fn collect_from_turns(
                         rec.last_activation_ms = act;
                     }
                     rec.activation_count = rec.activation_count.saturating_add(1);
+                    rec.spawn_failed = false;
                 }
             } else if item_type == "dynamicToolCall" && tool == "manage_subagents" && item["status"] == "completed" {
                 let action = unwrap_arg_string(&item["arguments"]["Action"])
@@ -1873,7 +1987,10 @@ pub(super) fn turns_subagent_signature(turns: &[Value]) -> u64 {
             let item_type = item["type"].as_str().unwrap_or("");
             let tool = item["tool"].as_str().unwrap_or("");
             let is_subagent_related = item_type == "collabAgentToolCall"
-                || matches!(tool, "invoke_subagent" | "send_message" | "manage_subagents");
+                || matches!(
+                    tool,
+                    "invoke_subagent" | "send_message" | "manage_subagents" | "run_workflow"
+                );
             if !is_subagent_related {
                 continue;
             }
@@ -2071,6 +2188,7 @@ struct ScannedDiscovery {
     entries: Vec<ScannedSubagent>,
     complete: bool,
     error: Option<String>,
+    needs_wsl_workflow_discovery: bool,
 }
 
 fn note_incomplete(complete: &mut bool, error: &mut Option<String>, reason: impl Into<String>) {
@@ -2080,6 +2198,71 @@ fn note_incomplete(complete: &mut bool, error: &mut Option<String>, reason: impl
     }
 }
 
+/// 当父会话同时存在 `/rewind` 已回退分支和生效分支中的 `run_workflow` 调用时，
+/// 结合子会话创建时间与最近前置 `run_workflow` 调用归属判定该 workflow 子会话是否属于已回退分支，避免回退后复活或误杀有效子代理。
+fn is_workflow_child_rewound(child_ts: u64, workflow_events: &[(u64, bool)]) -> bool {
+    if child_ts == 0 || !workflow_events.iter().any(|(_, active)| !active) {
+        return false;
+    }
+    // 若生效分支存在缺时间戳的 run_workflow 事件，无法安全建立时间截断界，保守不排除。
+    if workflow_events.iter().any(|&(ts, active)| active && ts == 0) {
+        return false;
+    }
+    const SLACK_MS: u64 = 2_000;
+    let earliest_active = workflow_events
+        .iter()
+        .filter(|&&(ts, active)| active && ts > 0)
+        .map(|&(ts, _)| ts)
+        .min();
+    if let Some(first_active) = earliest_active
+        && child_ts.saturating_add(SLACK_MS) < first_active
+    {
+        return true;
+    }
+    // 原生 conversation_summaries.db 未记录父分支或触发 step_index，且父内存 startedAtMs（毫秒）
+    // 与原生转录 created_at（秒级）存在天然时钟粒度差；因此同时计算最近前置事件 `best_before` 与
+    // 容差窗内最近后置事件 `earliest_after`：当旧回退事件与刚触发的新生效事件夹住 `child_ts` 时
+    // 按时间距离择近判定，避免几分钟前的历史回退事件架空 2s 容差窗误杀新启动的有效子代理。
+    let mut best_before: Option<(u64, bool)> = None;
+    for &(ts, active) in workflow_events {
+        if ts == 0 || ts > child_ts {
+            continue;
+        }
+        match best_before {
+            None => best_before = Some((ts, active)),
+            Some((best_ts, best_active)) => {
+                if ts > best_ts || (ts == best_ts && active && !best_active) {
+                    best_before = Some((ts, active));
+                }
+            }
+        }
+    }
+    let mut earliest_after: Option<(u64, bool)> = None;
+    for &(ts, active) in workflow_events {
+        if ts <= child_ts || ts > child_ts.saturating_add(SLACK_MS) {
+            continue;
+        }
+        match earliest_after {
+            None => earliest_after = Some((ts, active)),
+            Some((best_ts, best_active)) => {
+                if ts < best_ts || (ts == best_ts && active && !best_active) {
+                    earliest_after = Some((ts, active));
+                }
+            }
+        }
+    }
+    match (best_before, earliest_after) {
+        (Some((_, true)), _) => false,
+        (Some((before_ts, false)), Some((after_ts, true))) => {
+            child_ts.saturating_sub(before_ts) <= after_ts.saturating_sub(child_ts)
+        }
+        (Some((_, false)), _) => true,
+        (None, Some((_, active))) => !active,
+        (None, None) => false,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn scan_parent_subagents(
     root_parent_thread_id: &str,
     root_parent_native_id: &str,
@@ -2087,10 +2270,50 @@ fn scan_parent_subagents(
     gemini_root: Option<&Path>,
     parent_active: bool,
 ) -> ScannedDiscovery {
+    scan_parent_subagents_with_options(
+        root_parent_thread_id,
+        root_parent_native_id,
+        parent_turns,
+        gemini_root,
+        parent_active,
+        true,
+        None,
+    )
+}
+
+fn scan_parent_subagents_with_options(
+    root_parent_thread_id: &str,
+    root_parent_native_id: &str,
+    parent_turns: &[Value],
+    gemini_root: Option<&Path>,
+    parent_active: bool,
+    is_local: bool,
+    preloaded_summary_children: Option<&BTreeMap<String, Vec<(String, String, u64)>>>,
+) -> ScannedDiscovery {
     let mut initial_order: Vec<String> = Vec::new();
     let mut initial_map: BTreeMap<String, DiscoveredSubagent> = BTreeMap::new();
+    let mut rewound_child_ids: HashSet<String> = HashSet::new();
+    let mut workflow_events: Vec<(u64, bool)> = Vec::new();
+    let mut has_run_workflow = false;
+    for turn in parent_turns {
+        let turn_ts = turn["turnStartedAtMs"]
+            .as_u64()
+            .or_else(|| turn["createdAt"].as_u64())
+            .unwrap_or(0);
+        if let Some(items) = turn["items"].as_array() {
+            for item in items {
+                if item["type"] == "dynamicToolCall" && item["tool"].as_str() == Some("run_workflow")
+                {
+                    has_run_workflow = true;
+                    let ts = item["startedAtMs"].as_u64().unwrap_or(turn_ts);
+                    workflow_events.push((ts, true));
+                }
+            }
+        }
+    }
     let mut complete = true;
     let mut error: Option<String> = None;
+    let mut needs_wsl_workflow_discovery = false;
 
     // 先从父会话本地转录提取全历史（含更早轮次），再合并内存实时轮次（覆盖尚未落盘的最新子智能体）。
     match gemini_root {
@@ -2122,8 +2345,10 @@ fn scan_parent_subagents(
                     let mut observer = SubagentObserver::default();
                     let mut dummy_turns = Vec::new();
                     let mut had_corrupt = false;
-                    // 与本地转录历史投影一致采用 collect_active_transcript_rows，/rewind 后不再列出被回退分支的幽灵子代理。
-                    for row in local_store::collect_active_transcript_rows(&text) {
+                    // 与本地转录历史投影一致采用 collect_transcript_branches，/rewind 后不再列出被回退分支的幽灵子代理，
+                    // 同时记录失效分支的子代理 ID 与 run_workflow 时间点，防止后续合并摘要库子会话时把已回退子代理复活。
+                    let branches = local_store::collect_transcript_branches(&text);
+                    for row in branches.active {
                         let Some((_, entry)) = row else {
                             had_corrupt = true;
                             observer.interrupt();
@@ -2134,7 +2359,49 @@ fn scan_parent_subagents(
                             .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
                             .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
                             .unwrap_or(0);
+                        if entry["type"] == "PLANNER_RESPONSE"
+                            && entry["tool_calls"].as_array().is_some_and(|calls| {
+                                calls
+                                    .iter()
+                                    .any(|call| call["name"].as_str().map(str::trim) == Some("run_workflow"))
+                            })
+                        {
+                            has_run_workflow = true;
+                            workflow_events.push((ts_ms, true));
+                        }
                         observer.observe(root_parent_native_id, &entry, ts_ms, &mut dummy_turns);
+                    }
+                    for rewound_branch in branches.rewound {
+                        let mut rewound_obs = SubagentObserver::default();
+                        let mut rewound_dummy = Vec::new();
+                        let mut branch_ts = 0u64;
+                        for row in rewound_branch {
+                            let Some((_, entry)) = row else {
+                                rewound_obs.interrupt();
+                                continue;
+                            };
+                            let ts_ms = entry["created_at"]
+                                .as_str()
+                                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                                .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+                                .unwrap_or(0);
+                            if ts_ms > 0 {
+                                branch_ts = if branch_ts == 0 { ts_ms } else { branch_ts.min(ts_ms) };
+                            }
+                            if entry["type"] == "PLANNER_RESPONSE"
+                                && entry["tool_calls"].as_array().is_some_and(|calls| {
+                                    calls.iter().any(|call| {
+                                        call["name"].as_str().map(str::trim) == Some("run_workflow")
+                                    })
+                                })
+                            {
+                                workflow_events.push((if ts_ms > 0 { ts_ms } else { branch_ts }, false));
+                            }
+                            rewound_obs.observe(root_parent_native_id, &entry, ts_ms, &mut rewound_dummy);
+                        }
+                        for rec in rewound_obs.into_discovered() {
+                            rewound_child_ids.insert(rec.native_id);
+                        }
                     }
                     if had_corrupt {
                         note_incomplete(
@@ -2167,6 +2434,79 @@ fn scan_parent_subagents(
             .or_insert(rec);
     }
 
+    let lookup_summary_children = |parent_id: &str,
+                                   needs_wsl: &mut bool,
+                                   complete: &mut bool,
+                                   error: &mut Option<String>|
+     -> Vec<(String, String, u64)> {
+        if let Some(preloaded) = preloaded_summary_children {
+            return preloaded.get(parent_id).cloned().unwrap_or_default();
+        }
+        if !is_local {
+            *needs_wsl = true;
+            return Vec::new();
+        }
+        match gemini_root {
+            Some(root) => {
+                let res = local_store::find_summary_children(root, parent_id);
+                if res.incomplete {
+                    note_incomplete(
+                        complete,
+                        error,
+                        "部分摘要库暂时不可读，Workflow 子智能体列表可能不完整",
+                    );
+                }
+                res.children
+            }
+            None => Vec::new(),
+        }
+    };
+
+    // agy 1.5.22 将 `run_workflow` 子会话通过 `parent_conversation_id` 关联到父会话摘要库；
+    // 当活跃父会话包含 `run_workflow` 调用时，只读补齐未在 `invoke_subagent` 出现且未被 `/rewind` 回退的 workflow 子会话。
+    // 注意：workflow 子代理的 started_at_ms / last_activation_ms 置 0，仅保留 fallback_updated_at_ms 作为缺转录兜底，
+    // 避免摘要库晚于末步落盘的 last_modified_time 破坏 summary_covers_latest_activation 或令耗时恒为 0ms。
+    if has_run_workflow {
+        for (child_native, title, updated_at_ms) in lookup_summary_children(
+            root_parent_native_id,
+            &mut needs_wsl_workflow_discovery,
+            &mut complete,
+            &mut error,
+        ) {
+            if !valid_segment(&child_native)
+                || child_native == root_parent_native_id
+                || initial_map.contains_key(&child_native)
+                || rewound_child_ids.contains(&child_native)
+            {
+                continue;
+            }
+            let display_name = if !title.trim().is_empty() {
+                title
+            } else {
+                "Workflow 子智能体".to_owned()
+            };
+            initial_order.push(child_native.clone());
+            initial_map.insert(
+                child_native.clone(),
+                DiscoveredSubagent {
+                    native_id: child_native,
+                    parent_native_id: root_parent_native_id.to_owned(),
+                    name: display_name,
+                    type_name: "workflow".to_owned(),
+                    requested_model: String::new(),
+                    started_at_ms: 0,
+                    last_activation_ms: 0,
+                    fallback_updated_at_ms: updated_at_ms,
+                    activation_count: 1,
+                    last_reply_ms: None,
+                    reply_count: 0,
+                    killed_at_ms: None,
+                    spawn_failed: false,
+                },
+            );
+        }
+    }
+
     let mut visited: HashSet<String> = HashSet::new();
     visited.insert(root_parent_native_id.to_owned());
 
@@ -2193,6 +2533,25 @@ fn scan_parent_subagents(
         let mut summary = gemini_root
             .map(|root| inspect_child_transcript(root, &rec.native_id, &rec.parent_native_id))
             .unwrap_or_default();
+
+        if rec.type_name == "workflow" {
+            // 摘要库残留行或空会话在父空闲后若仍无在盘转录文件，点击详情会直接 404，不展示为幽灵子代理。
+            if matches!(summary.probe, ChildTranscriptProbe::NotFound) && !parent_active {
+                continue;
+            }
+            if depth == 0 {
+                let child_ts = if summary.first_step_ts_ms > 0 {
+                    summary.first_step_ts_ms
+                } else if summary.last_step_ts_ms > 0 {
+                    summary.last_step_ts_ms
+                } else {
+                    rec.fallback_updated_at_ms
+                };
+                if is_workflow_child_rewound(child_ts, &workflow_events) {
+                    continue;
+                }
+            }
+        }
 
         match summary.probe {
             ChildTranscriptProbe::TooLarge => {
@@ -2225,6 +2584,42 @@ fn scan_parent_subagents(
                     queue.push_back((nested, depth + 1));
                 }
             }
+            if rec.type_name == "workflow" {
+                for (child_native, title, updated_at_ms) in lookup_summary_children(
+                    &rec.native_id,
+                    &mut needs_wsl_workflow_discovery,
+                    &mut complete,
+                    &mut error,
+                ) {
+                    if valid_segment(&child_native)
+                        && !visited.contains(&child_native)
+                        && !rewound_child_ids.contains(&child_native)
+                    {
+                        queue.push_back((
+                            DiscoveredSubagent {
+                                native_id: child_native,
+                                parent_native_id: rec.native_id.clone(),
+                                name: if !title.trim().is_empty() {
+                                    title
+                                } else {
+                                    "Workflow 子智能体".to_owned()
+                                },
+                                type_name: "workflow".to_owned(),
+                                requested_model: String::new(),
+                                started_at_ms: 0,
+                                last_activation_ms: 0,
+                                fallback_updated_at_ms: updated_at_ms,
+                                activation_count: 1,
+                                last_reply_ms: None,
+                                reply_count: 0,
+                                killed_at_ms: None,
+                                spawn_failed: false,
+                            },
+                            depth + 1,
+                        ));
+                    }
+                }
+            }
         }
         let needs_occupancy = needs_occupancy_check(&rec, &summary, parent_active);
         entries.push(ScannedSubagent {
@@ -2240,6 +2635,7 @@ fn scan_parent_subagents(
         entries,
         complete,
         error,
+        needs_wsl_workflow_discovery,
     }
 }
 
@@ -2264,7 +2660,8 @@ fn finalize_scanned_subagents(
                 .unwrap_or(0)
                 .max(entry.summary.last_step_ts_ms)
                 .max(entry.summary.mtime_ms)
-                .max(started_at_ms);
+                .max(started_at_ms)
+                .max(entry.rec.fallback_updated_at_ms);
             let end_for_elapsed = completed_at_ms.unwrap_or(now);
             let elapsed_ms = if started_at_ms > 0 {
                 end_for_elapsed.saturating_sub(started_at_ms)
@@ -2327,6 +2724,7 @@ impl Antigravity {
         parent_turn_count: usize,
         parent_active: bool,
         transcript_sig: Option<(u64, u64)>,
+        summary_db_sig: u64,
         memory_subagents_sig: u64,
     ) -> Option<ResolvedDiscovery> {
         let mut cache = self.subagent_discovery_cache.lock().await;
@@ -2335,6 +2733,7 @@ impl Antigravity {
             && entry.parent_turn_count == parent_turn_count
             && entry.parent_active == parent_active
             && entry.transcript_sig == transcript_sig
+            && entry.summary_db_sig == summary_db_sig
             && entry.memory_subagents_sig == memory_subagents_sig
             && entry.discovery.complete
         {
@@ -2381,6 +2780,7 @@ impl Antigravity {
         }
 
         let use_cache = gemini_root_override.is_none();
+        let is_local = c.config.is_local() || gemini_root_override.is_some();
         let gemini_root = match gemini_root_override {
             Some(root) => Some(root),
             None => self.resolve_gemini_root(&c.config).await,
@@ -2390,21 +2790,24 @@ impl Antigravity {
         let parent_turn_count = c.turns.len();
         let parent_active = c.active();
         let memory_subagents_sig = turns_subagent_signature(&c.turns);
-        let transcript_sig = if use_cache {
+        let (transcript_sig, summary_db_sig) = if use_cache {
             if let Some(root) = gemini_root.clone() {
                 let native = parent_native_id.clone();
-                tokio::task::spawn_blocking(move || match local_store::probe_local_transcript_file(&root, &native) {
-                    local_store::TranscriptProbe::Found(_, mtime, len) => Some((mtime, len)),
-                    _ => None,
+                tokio::task::spawn_blocking(move || {
+                    let t_sig = match local_store::probe_local_transcript_file(&root, &native) {
+                        local_store::TranscriptProbe::Found(_, mtime, len) => Some((mtime, len)),
+                        _ => None,
+                    };
+                    let db_sig = local_store::probe_summary_db_watermark(&root);
+                    (t_sig, db_sig)
                 })
                 .await
-                .ok()
-                .flatten()
+                .unwrap_or((None, 0))
             } else {
-                None
+                (None, 0)
             }
         } else {
-            None
+            (None, 0)
         };
         let mut _inflight_guard = None;
         if use_cache {
@@ -2415,6 +2818,7 @@ impl Antigravity {
                     parent_turn_count,
                     parent_active,
                     transcript_sig,
+                    summary_db_sig,
                     memory_subagents_sig,
                 )
                 .await
@@ -2460,6 +2864,7 @@ impl Antigravity {
                             parent_turn_count,
                             parent_active,
                             transcript_sig,
+                            summary_db_sig,
                             memory_subagents_sig,
                         )
                         .await
@@ -2479,16 +2884,67 @@ impl Antigravity {
         let scan_started = std::time::Instant::now();
         let parent_turns = c.turns.clone();
         let scan_root = gemini_root.clone();
+        let scan_parent_id = parent_id.clone();
+        let scan_parent_native = parent_native_id.clone();
         let mut scanned = tokio::task::spawn_blocking(move || {
-            scan_parent_subagents(
-                &parent_id,
-                &parent_native_id,
+            scan_parent_subagents_with_options(
+                &scan_parent_id,
+                &scan_parent_native,
                 &parent_turns,
                 scan_root.as_deref(),
                 parent_active,
+                is_local,
+                None,
             )
         })
         .await?;
+
+        // WSL 实例不经 Windows 9P 直接打开 WAL SQLite；仅当父会话确实调用了 `run_workflow` 时，
+        // 经单次只读 `wsl_find_summary_children` 批量取回子会话树再复跑统一过滤逻辑。
+        if scanned.needs_wsl_workflow_discovery {
+            match local_store::wsl_find_summary_children(
+                &c.config.distribution,
+                &c.config.user,
+                &c.native_id,
+            )
+            .await
+            {
+                Some((wsl_children, wsl_incomplete)) => {
+                    if !wsl_children.is_empty() {
+                        let parent_turns = c.turns.clone();
+                        let scan_root = gemini_root.clone();
+                        let scan_parent_id = parent_id.clone();
+                        let scan_parent_native = parent_native_id.clone();
+                        scanned = tokio::task::spawn_blocking(move || {
+                            scan_parent_subagents_with_options(
+                                &scan_parent_id,
+                                &scan_parent_native,
+                                &parent_turns,
+                                scan_root.as_deref(),
+                                parent_active,
+                                false,
+                                Some(&wsl_children),
+                            )
+                        })
+                        .await?;
+                    }
+                    if wsl_incomplete {
+                        note_incomplete(
+                            &mut scanned.complete,
+                            &mut scanned.error,
+                            "部分 WSL 摘要库暂时不可读，Workflow 子智能体列表可能不完整",
+                        );
+                    }
+                }
+                None => {
+                    note_incomplete(
+                        &mut scanned.complete,
+                        &mut scanned.error,
+                        "无法读取 WSL 摘要库中的 Workflow 子智能体，列表可能不完整",
+                    );
+                }
+            }
+        }
 
         let need_ids: Vec<String> = scanned
             .entries
@@ -2541,6 +2997,7 @@ impl Antigravity {
                         parent_turn_count,
                         parent_active,
                         transcript_sig,
+                        summary_db_sig,
                         memory_subagents_sig,
                         discovery: result.clone(),
                     },
@@ -2594,6 +3051,7 @@ impl Antigravity {
                     requested_model: String::new(),
                     started_at_ms: summary.first_step_ts_ms,
                     last_activation_ms: summary.first_step_ts_ms,
+                    fallback_updated_at_ms: 0,
                     activation_count: summary.parent_message_count.max(1),
                     last_reply_ms: None,
                     reply_count: 0,
@@ -4767,5 +5225,314 @@ mod tests {
             assert!(!parsed.turns.is_empty());
             assert_eq!(parsed.turns[0]["items"][0]["type"], "userMessage");
         }
+    }
+
+    #[test]
+    fn discovers_run_workflow_children_from_summary_db_while_excluding_rewound_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let parent_native = "11111111-1111-4111-8111-111111111111";
+        let workflow_child = "22222222-2222-4222-8222-222222222222";
+        let rewound_child = "33333333-3333-4333-8333-333333333333";
+
+        let cli_dir = root.join("antigravity-cli");
+        let parent_logs = cli_dir
+            .join("brain")
+            .join(parent_native)
+            .join(".system_generated/logs");
+        let child_logs = cli_dir
+            .join("brain")
+            .join(workflow_child)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&parent_logs).unwrap();
+        std::fs::create_dir_all(&child_logs).unwrap();
+
+        // 父转录包含一段已 /rewind 的 invoke_subagent 与已 /rewind 的 run_workflow，以及生效分支中的 run_workflow。
+        let rewound_wf_child = "44444444-4444-4444-8444-444444444444";
+        let ghost_wf_child = "55555555-5555-4555-8555-555555555555";
+        let rewound_wf_logs = cli_dir
+            .join("brain")
+            .join(rewound_wf_child)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&rewound_wf_logs).unwrap();
+
+        let parent_jsonl = [
+            json!({"type":"USER_INPUT","step_index":0,"created_at":"2026-12-06T01:00:00Z","content":"旧请求"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"2026-12-06T01:00:01Z","tool_calls":[{"name":"invoke_subagent","args":{"Role":"旧代理","TypeName":"research","Prompt":"x"}},{"name":"run_workflow","args":{"Description":"旧工作流"}}]}),
+            json!({"type":"GENERIC","step_index":2,"status":"DONE","source":"MODEL","created_at":"2026-12-06T01:00:02Z","content":format!("Created the following subagent:\n{{\"conversationId\":\"{rewound_child}\"}}")}),
+            json!({"type":"USER_INPUT","step_index":0,"created_at":"2026-12-06T01:05:00Z","content":"新工作流请求"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"2026-12-06T01:05:01Z","tool_calls":[{"name":"run_workflow","args":{"Description":"并行检查"}}]}),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(parent_logs.join("transcript_full.jsonl"), format!("{parent_jsonl}\n")).unwrap();
+        // 真实时序：子转录 01:05:02 开始、01:05:05.100 完成，摘要库晚 400ms 写为 01:05:05.500；
+        // finalize 后必须正确识别为 completed 且耗时 ~3.1s（绝非 interrupted / active 或 0ms）。
+        std::fs::write(
+            child_logs.join("transcript.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"type":"USER_INPUT","step_index":0,"created_at":"2026-12-06T01:05:02.000Z","content":"执行检查"}),
+                json!({"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"2026-12-06T01:05:05.100Z","model":"gemini-4-neon","content":"工作流节点完成"})
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            rewound_wf_logs.join("transcript.jsonl"),
+            format!(
+                "{}\n",
+                json!({"type":"PLANNER_RESPONSE","step_index":0,"status":"DONE","created_at":"2026-12-06T01:00:05.000Z","content":"已回退的工作流节点"})
+            ),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, title TEXT, preview TEXT, last_modified_time TEXT, app_data_dir TEXT)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+            rusqlite::params![workflow_child, parent_native, "Workflow 检查节点", "2026-12-06T01:05:05.500Z"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+            rusqlite::params![rewound_child, parent_native, "被回退的子代理", "2026-12-06T01:00:03Z"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+            rusqlite::params![rewound_wf_child, parent_native, "被回退的 Workflow", "2026-12-06T01:00:05Z"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, '', ?4, 'antigravity-cli')",
+            rusqlite::params![ghost_wf_child, parent_native, "无盘文件幽灵节点", "2026-12-06T01:05:06Z"],
+        )
+        .unwrap();
+        drop(conn);
+
+        let parent_tid = format!("antigravity-{parent_native}");
+        let scanned = scan_parent_subagents(&parent_tid, parent_native, &[], Some(root), false);
+        assert!(scanned.complete, "{:?}", scanned.error);
+        let ids: Vec<&str> = scanned
+            .entries
+            .iter()
+            .map(|e| e.rec.native_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![workflow_child],
+            "应发现有效 run_workflow 子会话，并排除已 /rewind 的子代理、已 /rewind 的 workflow 与无盘文件幽灵行"
+        );
+        assert_eq!(scanned.entries[0].rec.name, "Workflow 检查节点");
+        assert_eq!(scanned.entries[0].rec.type_name, "workflow");
+
+        let resolved = finalize_scanned_subagents(scanned.entries, false, &BTreeMap::new());
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].status, "idle");
+        assert_eq!(resolved[0].outcome, Some("completed"), "摘要库晚于末步落盘不得误判为 interrupted");
+        assert_eq!(resolved[0].elapsed_ms, 3100, "workflow 子代理耗时应按首末步差计算，不得恒为 0ms");
+
+        // turns_subagent_signature 必须覆盖 run_workflow 状态变更。
+        let sig_empty = turns_subagent_signature(&[]);
+        let sig_wf = turns_subagent_signature(&[json!({
+            "id": "t1",
+            "turnStartedAtMs": 1000,
+            "items": [{ "id": "wf-1", "type": "dynamicToolCall", "tool": "run_workflow", "status": "completed" }]
+        })]);
+        assert_ne!(sig_empty, sig_wf, "turns_subagent_signature 必须感知 run_workflow");
+
+        // 非本地（WSL）扫描不得直开 9P SQLite，须标记 needs_wsl_workflow_discovery 交由异步 WSL 只读查询处理。
+        let wsl_scan = scan_parent_subagents_with_options(
+            &parent_tid,
+            parent_native,
+            &[],
+            Some(root),
+            false,
+            false,
+            None,
+        );
+        assert!(wsl_scan.needs_wsl_workflow_discovery);
+        assert!(wsl_scan.entries.is_empty());
+
+        // 两段式时间窗口边界回归：2 秒内的后续回合事件不得覆盖真正前置事件，零时间戳生效事件须保守放行。
+        assert!(
+            !is_workflow_child_rewound(1100, &[(1000, true), (2900, false)]),
+            "生效 Turn 1 子代理不得被 1.8s 后的已回退 Turn 2 误杀"
+        );
+        assert!(
+            is_workflow_child_rewound(1100, &[(1000, false), (2900, true)]),
+            "已回退 Turn 1 子代理不得被 1.8s 后的新 Turn 2 复活"
+        );
+        assert!(
+            !is_workflow_child_rewound(1500, &[(1000, false), (0, true)]),
+            "生效分支缺少时间戳时应保守不排除有效子代理"
+        );
+        assert!(
+            !is_workflow_child_rewound(100_000, &[(10_000, false), (100_420, true)]),
+            "历史回退事件不得架空 2s 容差窗误杀秒级/毫秒级时钟差下新启动的有效子代理"
+        );
+
+        // 同 step_index 先 RUNNING（带创建回执）后 ERROR 升级：不得重复建 spawns，且必须传递 spawn_failed；
+        // 末槽位停在后台 run_command RUNNING 后出现孤立创建回执时，Overflow 须放行兜底补收。
+        let mut obs = SubagentObserver::default();
+        let mut turns = vec![json!({
+            "id": "t-obs",
+            "items": [{
+                "id": "agy-local-tool-1-0",
+                "type": "collabAgentToolCall",
+                "tool": "spawn_agent",
+                "status": "completed",
+            }]
+        })];
+        obs.observe(
+            parent_native,
+            &json!({"type":"PLANNER_RESPONSE","step_index":1,"source":"MODEL","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"Role":"校验","TypeName":"research","Prompt":"check"}}]}),
+            1000,
+            &mut turns,
+        );
+        let child_dup = "66666666-6666-4666-8666-666666666666";
+        obs.observe(
+            parent_native,
+            &json!({"type":"GENERIC","step_index":2,"source":"MODEL","status":"RUNNING","content":format!("Created the following subagent:\n{{\"conversationId\":\"{child_dup}\"}}")}),
+            1100,
+            &mut turns,
+        );
+        obs.observe(
+            parent_native,
+            &json!({"type":"GENERIC","step_index":2,"source":"MODEL","status":"ERROR","content":format!("Created the following subagent:\n{{\"conversationId\":\"{child_dup}\"}}")}),
+            1200,
+            &mut turns,
+        );
+        // 后台 run_command 占满末槽位停在 RUNNING 后，更晚的孤立创建回执必须能落入兜底。
+        obs.observe(
+            parent_native,
+            &json!({"type":"PLANNER_RESPONSE","step_index":3,"source":"MODEL","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"npm run dev"}}]}),
+            1300,
+            &mut turns,
+        );
+        obs.observe(
+            parent_native,
+            &json!({"type":"GENERIC","step_index":4,"source":"MODEL","status":"RUNNING","content":"background started"}),
+            1400,
+            &mut turns,
+        );
+        let child_orphan = "77777777-7777-4777-8777-777777777777";
+        obs.observe(
+            parent_native,
+            &json!({"type":"GENERIC","step_index":7,"source":"MODEL","status":"DONE","content":format!("Created the following subagent:\n{{\"conversationId\":\"{child_orphan}\"}}")}),
+            1500,
+            &mut turns,
+        );
+        assert_eq!(turns[0]["items"][0]["status"], "failed");
+        assert_eq!(obs.spawns.len(), 1, "同 step RUNNING+ERROR 不得重复 push spawns");
+        assert_eq!(obs.spawns[0].display_status, "failed");
+        let discovered = obs.into_discovered();
+        assert_eq!(discovered.len(), 2, "应同时保留同 step 升级项与 Overflow 兜底项");
+        assert!(discovered.iter().any(|r| r.native_id == child_dup && r.spawn_failed));
+        assert!(discovered.iter().any(|r| r.native_id == child_orphan));
+
+        // 回归：卡片回写 status="failed" 的 collect_from_turns 记录经 merge_from 合并到权威 spawn_failed=false 时，
+        // 绝不得把恢复/续跑的子代理重新锁死为 spawn_failed=true。
+        let mut authoritative = DiscoveredSubagent {
+            native_id: "88888888-8888-4888-8888-888888888888".to_owned(),
+            parent_native_id: parent_native.to_owned(),
+            name: "已恢复子代理".to_owned(),
+            type_name: "research".to_owned(),
+            requested_model: String::new(),
+            started_at_ms: 1000,
+            last_activation_ms: 1000,
+            fallback_updated_at_ms: 0,
+            activation_count: 1,
+            last_reply_ms: None,
+            reply_count: 0,
+            killed_at_ms: None,
+            spawn_failed: false,
+        };
+        let mut stale_failed_card = authoritative.clone();
+        stale_failed_card.spawn_failed = true;
+        authoritative.merge_from(stale_failed_card);
+        assert!(
+            !authoritative.spawn_failed,
+            "回写失败卡片不得经 merge_from 污染权威 spawn_failed=false"
+        );
+
+        // 回归：同 step_index 的 RUNNING 与迟到 DONE/ERROR 之间若已到达该子代理的 SYSTEM_MESSAGE 回信，
+        // 卡片与 spawns 必须保持 completed 且清除 spawn_failed，绝不倒退为 active/failed。
+        let mut obs_reply = SubagentObserver::default();
+        let mut turns_reply = vec![json!({
+            "id": "t-reply-race",
+            "items": [{
+                "id": "agy-local-tool-1-0",
+                "type": "collabAgentToolCall",
+                "tool": "spawn_agent",
+                "status": "inProgress",
+            }]
+        })];
+        let child_reply = "99999999-9999-4999-8999-999999999999";
+        obs_reply.observe(
+            parent_native,
+            &json!({"type":"PLANNER_RESPONSE","step_index":1,"source":"MODEL","status":"DONE","tool_calls":[
+                {"name":"invoke_subagent","args":{"Role":"速回","TypeName":"research","Prompt":"fast"}},
+                {"name":"read_file","args":{"Path":"a.rs"}}
+            ]}),
+            0,
+            &mut turns_reply,
+        );
+        let base_ts = 1_796_515_201_000_u64; // 2026-12-06T00:00:01Z
+        obs_reply.observe(
+            parent_native,
+            &json!({"type":"GENERIC","step_index":2,"source":"MODEL","status":"RUNNING","content":format!("Created the following subagent:\n{{\"conversationId\":\"{child_reply}\"}}")}),
+            base_ts,
+            &mut turns_reply,
+        );
+        obs_reply.observe(
+            parent_native,
+            &json!({"type":"SYSTEM_MESSAGE","step_index":3,"source":"SYSTEM","content":format!("{SYSTEM_ENVELOPE}\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T00:00:02Z sender={child_reply} priority=MESSAGE_PRIORITY_NORMAL content=done\n</SYSTEM_MESSAGE>")}),
+            base_ts + 1_000,
+            &mut turns_reply,
+        );
+        obs_reply.observe(
+            parent_native,
+            &json!({"type":"GENERIC","step_index":2,"source":"MODEL","status":"DONE","content":format!("Created the following subagent:\n{{\"conversationId\":\"{child_reply}\"}}")}),
+            base_ts + 2_000,
+            &mut turns_reply,
+        );
+        assert_eq!(turns_reply[0]["items"][0]["status"], "completed");
+        assert_eq!(turns_reply[0]["items"][0]["displayStatus"], "completed");
+        assert_eq!(obs_reply.spawns[0].display_status, "completed");
+        let reply_disc = obs_reply.into_discovered();
+        assert!(!reply_disc[0].spawn_failed);
+        assert!(parent_reply_covers_latest_activation(&reply_disc[0]).is_some());
+
+        // 孤立兜底分支（无 batch）下同样须复用已有 last_activation_ms，避免迟到 DONE 破坏回信覆盖判定。
+        let mut obs_orphan_reply = SubagentObserver::default();
+        let mut empty_turns = Vec::new();
+        let child_orphan_reply = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        obs_orphan_reply.observe(
+            parent_native,
+            &json!({"type":"GENERIC","step_index":2,"source":"MODEL","status":"RUNNING","content":format!("Created the following subagent:\n{{\"conversationId\":\"{child_orphan_reply}\"}}")}),
+            base_ts,
+            &mut empty_turns,
+        );
+        obs_orphan_reply.observe(
+            parent_native,
+            &json!({"type":"SYSTEM_MESSAGE","step_index":3,"source":"SYSTEM","content":format!("{SYSTEM_ENVELOPE}\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-06T00:00:02Z sender={child_orphan_reply} priority=MESSAGE_PRIORITY_NORMAL content=done\n</SYSTEM_MESSAGE>")}),
+            base_ts + 1_000,
+            &mut empty_turns,
+        );
+        obs_orphan_reply.observe(
+            parent_native,
+            &json!({"type":"GENERIC","step_index":2,"source":"MODEL","status":"DONE","content":format!("Created the following subagent:\n{{\"conversationId\":\"{child_orphan_reply}\"}}")}),
+            base_ts + 2_000,
+            &mut empty_turns,
+        );
+        let orphan_disc = obs_orphan_reply.into_discovered();
+        assert!(parent_reply_covers_latest_activation(&orphan_disc[0]).is_some());
     }
 }

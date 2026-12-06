@@ -82,6 +82,10 @@ impl Antigravity {
                     prompt.await
                 }
             };
+            let steering_session_missing = reply
+                .as_ref()
+                .err()
+                .is_some_and(super::acp::is_session_not_found);
             let finish = if !accepted {
                 let (result, finish) = match reply {
                     Ok(value) => (
@@ -111,7 +115,15 @@ impl Antigravity {
             };
             // 已接收后的原生失败属于执行失败，保留已展示输入并交给原轮次汇总；
             // 尚未接收就被拒绝时，只处理本条引导，不能把仍在执行的原任务标为失败。
-            service.finish_turn(&id, &turn_id, finish).await;
+            // 若主 prompt 或本条引导任一命中 -32002 且本调用为最后一笔收尾，则在轮次空闲后摘除失效运行时。
+            let should_evict = service
+                .finish_turn_checking_missing_session(&id, &turn_id, finish, steering_session_missing)
+                .await;
+            if should_evict {
+                service
+                    .evict_stale_runtime_on_missing_session(&id, &runtime)
+                    .await;
+            }
         }));
         let result = match {
             let _stage = crate::send_timing::stage("agyWaitConfirmationMs");

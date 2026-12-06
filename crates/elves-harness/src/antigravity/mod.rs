@@ -866,19 +866,9 @@ impl Conversation {
             None
         };
         checkpoints::display(&mut value);
+        // 统一剥离全部内部 `_` 前缀运行期/元信息键，避免新增控制字段（如 `_sessionMissing`）遗漏同步导致向前端外泄。
         if let Some(obj) = value.as_object_mut() {
-            obj.remove("_acpUsage");
-            obj.remove("_pendingUserItem");
-            obj.remove("_rejectedInputId");
-            obj.remove("_pendingPrompts");
-            obj.remove("_generationTiming");
-            obj.remove("_promptError");
-            obj.remove("_promptUsage");
-            obj.remove("_promptStop");
-            obj.remove("_acpUsageObservations");
-            obj.remove("_nativeRequestTimestamps");
-            obj.remove("_agyInheritedHistory");
-            obj.remove("_agyReplayedWithoutTimestamps");
+            obj.retain(|key, _| !key.starts_with('_'));
         }
         if let Some(items) = value["items"].as_array_mut() {
             // 明确给前端下一个原生条目的位置；晚到的完成快照也不能把自动压缩推到所有回复之后。
@@ -1531,6 +1521,7 @@ struct CachedSubagentDiscovery {
     parent_turn_count: usize,
     parent_active: bool,
     transcript_sig: Option<(u64, u64)>,
+    summary_db_sig: u64,
     memory_subagents_sig: u64,
     discovery: subagents::ResolvedDiscovery,
 }
@@ -1552,6 +1543,7 @@ pub(crate) struct Antigravity {
     discovery_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
     usage_cache: Mutex<HashMap<String, CachedUsage>>,
     quota_usage_cache: Mutex<HashMap<String, usage::CachedQuotaUsage>>,
+    quota_version_epoch: AtomicU64,
     quota_tui: quota_tui::Pool,
     quota_identities: Mutex<HashMap<String, quota_identity::Identity>>,
     quota_snapshots: crate::quota_snapshot::Snapshots,
@@ -1624,6 +1616,9 @@ impl Antigravity {
             }
             conversation.remote_queue.recover();
             for turn in &mut conversation.turns {
+                if let Some(obj) = turn.as_object_mut() {
+                    obj.remove("_sessionMissing");
+                }
                 crate::generation_metrics::update_turn(turn, |timing| timing.disconnect());
             }
             conversation.active_turn_id = None;
@@ -1694,6 +1689,7 @@ impl Antigravity {
             discovery_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             usage_cache: Mutex::new(HashMap::new()),
             quota_usage_cache: Mutex::new(HashMap::new()),
+            quota_version_epoch: AtomicU64::new(0),
             quota_tui: quota_tui::Pool::default(),
             quota_identities: Mutex::new(HashMap::new()),
             quota_snapshots: crate::quota_snapshot::Snapshots::new(directory),
@@ -1851,13 +1847,21 @@ impl Antigravity {
         agy_update::clamp_wait(earliest)
     }
 
-    /// agy 更新成功后，按版本缓存的模型目录和命令清单作废，下次使用时重新探测。
+    /// agy 更新成功后，按版本缓存的模型目录、命令清单与 `agy usage` 子命令支持标记作废，下次使用时重新探测。
     async fn invalidate_version_caches(&self, instance_id: &str) {
         self.catalogs.lock().await.remove(instance_id);
         self.command_catalogs
             .lock()
             .await
             .retain(|(instance, _), _| instance != instance_id);
+        {
+            let mut cache = self.quota_usage_cache.lock().await;
+            self.quota_version_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if let Some(entry) = cache.get_mut(instance_id) {
+                entry.cli_usage_unsupported = false;
+            }
+        }
     }
 
     /// 返回指定 Antigravity 实例当前正在执行、压缩中、存在未落定后台命令或等待审批/在途 RPC 的活跃会话数量（不含真正空闲进程）。
@@ -4885,6 +4889,11 @@ impl Antigravity {
                 };
                 match resume_res {
                     Ok(res) => res,
+                    // agy 1.5.20/1.5.23 对未知 sessionId 及跨应用会话统一返回标准 -32002（404），
+                    // 登录态失效返回 -32000（401），均无需再发一次注定失败的 session/load。
+                    Err(err) if acp::is_session_not_found(&err) || acp::needs_login(&err) => {
+                        return Err(err);
+                    }
                     Err(_) => {
                         let _stage = crate::send_timing::stage("agyAcpSessionLoadMs");
                         client.session_load(&c.native_id, &effective_cwd).await?
@@ -5299,6 +5308,7 @@ impl Antigravity {
         }
         let now = now_ms();
         let mut events = Vec::new();
+        let mut related_threads_changed = false;
         let mut usage_context: Option<(String, String, Value)> = None;
         let mut needs_live_subagent_bind = false;
         let mut passive_settle: Option<(u64, PassiveSettleMode)> = None;
@@ -5525,10 +5535,7 @@ impl Antigravity {
                 }));
             }
             if effect.related_threads_changed {
-                events.push(json!({
-                    "method": "remote/relatedThreadsChanged",
-                    "params": { "threadId": thread_id }
-                }));
+                related_threads_changed = true;
             }
             if let Some(plan) = effect.plan_changed {
                 events.push(json!({
@@ -5549,6 +5556,14 @@ impl Antigravity {
             for event in events {
                 self.publish(event);
             }
+        }
+        if related_threads_changed {
+            // 先在释放 saved 锁后清空子代理发现缓存再发通知，避免前端立即重查 /api/read/relatedThreads 时命中旧空缓存。
+            self.subagent_discovery_cache.lock().await.remove(thread_id);
+            self.publish(json!({
+                "method": "remote/relatedThreadsChanged",
+                "params": { "threadId": thread_id }
+            }));
         }
         if let Some(detail) = late_tail_diag {
             let _ = crate::diagnostic_log::append_diagnostic_log("harness.antigravity_late_text_after_turn", detail);
@@ -6853,6 +6868,44 @@ impl Antigravity {
         }
     }
 
+    /// 存活 ACP 连接收到 agy 1.5.20/1.5.23 `-32002`（会话不存在）时，在严格 `saved -> requests -> runtimes` 锁序下
+    /// 仅当该连接仍为当前登记句柄且无活跃执行/待处理审批时摘除并关闭，防止失效 sessionId 持续污染后续操作。
+    async fn evict_stale_runtime_on_missing_session(
+        &self,
+        id: &str,
+        runtime: &Arc<ActiveRuntime>,
+    ) {
+        let evicted = {
+            let saved = self.saved.lock().await;
+            let is_active = saved
+                .conversations
+                .get(id)
+                .is_some_and(|conv| conv.active() || conv.compacting());
+            let has_requests = self
+                .requests
+                .lock()
+                .await
+                .get(id)
+                .is_some_and(|map| !map.is_empty());
+            if !is_active && !has_requests {
+                let mut runtimes = self.runtimes.lock().await;
+                if runtimes
+                    .get(id)
+                    .is_some_and(|current| Arc::ptr_eq(current, runtime))
+                {
+                    runtimes.remove(id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(old_rt) = evicted {
+            old_rt.client.close().await;
+        }
+    }
+
     async fn restore_acp_options(
         runtime: &Arc<ActiveRuntime>,
         prev_model: &str,
@@ -6928,7 +6981,13 @@ impl Antigravity {
             c.effort.clone(),
             c.permission_mode.clone(),
         );
-        Self::apply_acp_options(&runtime, &mut c, payload).await?;
+        if let Err(err) = Self::apply_acp_options(&runtime, &mut c, payload).await {
+            if acp::is_session_not_found(&err) {
+                self.evict_stale_runtime_on_missing_session(thread_id, &runtime)
+                    .await;
+            }
+            return Err(err);
+        }
         let mut settings_changed = false;
         let active_after_options = {
             let mut saved = self.saved.lock().await;
@@ -7020,6 +7079,11 @@ impl Antigravity {
                     if let Some(conv) = saved.conversations.get_mut(thread_id) {
                         conv.compaction_model_restore = None;
                         let _ = self.persist_locked(&mut saved, None).await;
+                    }
+                    drop(saved);
+                    if acp::is_session_not_found(&failure) {
+                        self.evict_stale_runtime_on_missing_session(thread_id, &runtime)
+                            .await;
                     }
                     // 压缩准备被原生拒绝时同样返回实例原文，不在错误前后追加说明。
                     return Err(failure);
@@ -7165,6 +7229,10 @@ impl Antigravity {
                     vec![json!({ "type": "text", "text": "/compact" })],
                 )
                 .await;
+            let session_missing = prompt_res
+                .as_ref()
+                .err()
+                .is_some_and(acp::is_session_not_found);
             service
                 .finish_compaction(
                     &tid,
@@ -7177,6 +7245,11 @@ impl Antigravity {
                     prompt_res,
                 )
                 .await;
+            if session_missing {
+                service
+                    .evict_stale_runtime_on_missing_session(&tid, &rt)
+                    .await;
+            }
         });
 
         Ok(json!({
@@ -7875,6 +7948,10 @@ impl Antigravity {
         // 独立原生任务继承本次计时；收到送达回执后仍保留 RPC 结束事件，不与后续请求串线。
         tokio::spawn(crate::send_timing::optional_scope(prompt_timing, async move {
             let prompt_res = rt.client.session_prompt_observing_write(&rt.native_session_id, blocks, Some(written)).await;
+            let session_missing = prompt_res
+                .as_ref()
+                .err()
+                .is_some_and(acp::is_session_not_found);
             if prompt_res.is_ok() {
                 service.confirm_turn_message(&tid, &active_turn_id, "prompt_complete").await;
             }
@@ -7892,9 +7969,14 @@ impl Antigravity {
                 };
                 let _ = sender.send(Err(api));
             }
-            service
-                .finish_turn(&tid, &active_turn_id, prompt_res)
+            let should_evict = service
+                .finish_turn_checking_missing_session(&tid, &active_turn_id, prompt_res, session_missing)
                 .await;
+            if should_evict {
+                service
+                    .evict_stale_runtime_on_missing_session(&tid, &rt)
+                    .await;
+            }
         }));
 
         // 轮次已持久化并交给原生 ACP：此时才释放会话锁与生命周期锁（pre-commit 失败路径保持持锁供调用方原子回滚）。
@@ -8020,12 +8102,31 @@ impl Antigravity {
     }
 
     async fn finish_turn(&self, thread_id: &str, turn_id: &str, result: anyhow::Result<Value>) {
-        if self.deletions.confirmed_thread(thread_id) { return; }
+        let _ = self
+            .finish_turn_checking_missing_session(thread_id, turn_id, result, false)
+            .await;
+    }
+
+    /// 结束一笔在途 prompt 并在最后一个 `_pendingPrompts` 归零时收尾轮次；
+    /// 返回本次收尾后是否曾命中 ACP `-32002`（会话不存在），供调用方在轮次完全空闲后摘除失效运行时。
+    pub(super) async fn finish_turn_checking_missing_session(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        result: anyhow::Result<Value>,
+        session_missing_hint: bool,
+    ) -> bool {
+        if self.deletions.confirmed_thread(thread_id) {
+            return false;
+        }
         // 引导复用原轮次；前一个 prompt 提前返回时仍等待所有在途 prompt，避免把继续执行显示为空闲。
-        let result = {
+        let (result, turn_missing_session) = {
             let mut saved = self.saved.lock().await;
             let Some(turn) = saved.conversations.get_mut(thread_id)
-                .and_then(|c| c.turns.iter_mut().find(|t| t["id"] == turn_id)) else { return };
+                .and_then(|c| c.turns.iter_mut().find(|t| t["id"] == turn_id)) else { return false };
+            if session_missing_hint {
+                turn["_sessionMissing"] = json!(true);
+            }
             match result {
                 Ok(value) => {
                     if value["usage"].is_object() {
@@ -8038,24 +8139,34 @@ impl Antigravity {
                     }
                 }
                 // 原生最终错误连同来源一起保存，重进会话仍显示原文；不把 CLI 内部重试日志投影为失败。
-                Err(err) => { turn["_promptError"] = acp::turn_error(&err); }
+                Err(err) => {
+                    if acp::is_session_not_found(&err) {
+                        turn["_sessionMissing"] = json!(true);
+                    }
+                    turn["_promptError"] = acp::turn_error(&err);
+                }
             }
             let remaining = turn["_pendingPrompts"].as_u64().unwrap_or(1).saturating_sub(1);
             turn["_pendingPrompts"] = json!(remaining);
             if remaining > 0 {
                 let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
-                return;
+                return false;
             }
+            let turn_missing_session = turn
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_sessionMissing"))
+                .is_some_and(|v| v == true);
             // 回执观察期结束后才返回原生拒绝，也要让同一条消息的只读查询结案。已经有接受证据或仅断线均不能据此判拒绝。
             if let Some(pending) = turn.as_object_mut().unwrap().remove("_pendingUserItem")
                 && turn["_promptError"]["source"] == "antigravity" && pending["clientId"].is_string() {
                 turn["_rejectedInputId"] = pending["clientId"].clone();
             }
-            if turn["_promptError"].is_object() {
+            let outcome = if turn["_promptError"].is_object() {
                 Err(turn["_promptError"].clone())
             } else {
                 Ok(json!({"stopReason":turn["_promptStop"].as_str().unwrap_or("end_turn"),"usage":turn["_promptUsage"]}))
-            }
+            };
+            (outcome, turn_missing_session)
         };
         let now = now_ms();
         let ended = result.is_err() || result.as_ref().is_ok_and(|value|
@@ -8085,13 +8196,13 @@ impl Antigravity {
         let (final_turn, token_usage_event, goal_event) = {
             let mut saved = self.saved.lock().await;
             let Some(c) = saved.conversations.get_mut(thread_id).filter(|c| !c.deleted) else {
-                return;
+                return false;
             };
             let Some(turn) = c.turns.iter_mut().find(|t| t["id"] == turn_id) else {
                 if c.active_turn_id.as_deref() == Some(turn_id) {
                     c.active_turn_id = None;
                 }
-                return;
+                return turn_missing_session;
             };
             let (status, error_obj, interrupted, failed, prompt_usage) = match result {
                 Ok(value) => {
@@ -8226,6 +8337,7 @@ impl Antigravity {
         }
         self.spawn_capture_idle_transcript_tail(thread_id);
         self.queue_changed(thread_id).await;
+        turn_missing_session
     }
 
     async fn deliver_queued(
@@ -8428,6 +8540,10 @@ impl Antigravity {
                     return Err(error(409, "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"));
                 }
                 if let Err(err) = Self::apply_acp_options(&runtime, &mut current, &msg.payload).await {
+                    if acp::is_session_not_found(&err) {
+                        self.evict_stale_runtime_on_missing_session(id, &runtime)
+                            .await;
+                    }
                     if err
                         .downcast_ref::<ApiError>()
                         .is_some_and(|e| e.code == 409 && !e.outcome_unknown)
@@ -8832,7 +8948,13 @@ impl Antigravity {
                 if let Some(queued) = self.enqueue_send_if_active(id, payload).await? {
                     return Ok(queued);
                 }
-                Self::apply_acp_options(&runtime, &mut c, payload).await?;
+                if let Err(err) = Self::apply_acp_options(&runtime, &mut c, payload).await {
+                    if acp::is_session_not_found(&err) {
+                        self.evict_stale_runtime_on_missing_session(id, &runtime)
+                            .await;
+                    }
+                    return Err(err);
+                }
                 crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
                 let (queued_mid_flight, prev_queue_before_unpause) = {
                     let _stage = crate::send_timing::stage("agyPersistOptionsMs");
@@ -9170,7 +9292,13 @@ impl Antigravity {
                 if self.conversation(id).await?.active() {
                     return Err(error(409, "请等待 Antigravity 结束当前执行后再创建目标"));
                 }
-                Self::apply_acp_options(&runtime, &mut c, payload).await?;
+                if let Err(err) = Self::apply_acp_options(&runtime, &mut c, payload).await {
+                    if acp::is_session_not_found(&err) {
+                        self.evict_stale_runtime_on_missing_session(id, &runtime)
+                            .await;
+                    }
+                    return Err(err);
+                }
                 let became_active_for_goal = {
                     let mut saved = self.saved.lock().await;
                     let conv = saved
@@ -9504,7 +9632,12 @@ impl Antigravity {
                         let (rt, _) = self
                             .ensure_runtime_with_prewarm(&c, false, prewarmed)
                             .await?;
-                        Self::apply_acp_options(&rt, &mut c, &edited_payload).await?;
+                        if let Err(err) = Self::apply_acp_options(&rt, &mut c, &edited_payload).await {
+                            if acp::is_session_not_found(&err) {
+                                self.evict_stale_runtime_on_missing_session(id, &rt).await;
+                            }
+                            return Err(err);
+                        }
                         self.save_options(&c).await?;
                         rt
                     }
@@ -9654,7 +9787,12 @@ impl Antigravity {
                 {
                     if rt.dangerously_skip_permissions == want_skip {
                         if !want_skip {
-                            Self::set_native_mode(&rt, mode).await?;
+                            if let Err(err) = Self::set_native_mode(&rt, mode).await {
+                                if acp::is_session_not_found(&err) {
+                                    self.evict_stale_runtime_on_missing_session(id, &rt).await;
+                                }
+                                return Err(err);
+                            }
                         }
                         applied_live = true;
                     } else {
@@ -17082,6 +17220,7 @@ rl.on('line',line=>{
                     parent_turn_count: 6,
                     parent_active: false,
                     transcript_sig: None,
+                    summary_db_sig: 0,
                     memory_subagents_sig: mem_sig,
                     discovery: active_discovery,
                 },

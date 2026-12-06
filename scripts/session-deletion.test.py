@@ -405,6 +405,67 @@ class SharedFixtureTests(unittest.TestCase):
                         self.helper["prepare"]("claude", root, ids[case["target"]])
                     self.assertIn(expect["message"], str(caught.exception))
 
+    def test_agy_delete_handles_readonly_brain_dirs_and_rejects_symlinks_without_following(self):
+        import contextlib, sqlite3
+        # 使用原生 Linux 临时目录（避免 WSL /mnt/e DrvFS 忽略 POSIX 权限位），真实校验 0o555 只读目录与 O_NOFOLLOW。
+        with tempfile.TemporaryDirectory(prefix="agy-ro-test-") as td:
+            base = Path(td).resolve()
+            root = base / "agy-ro-dir"
+            sid = "11111111-1111-4111-8111-111111111111"
+            conv_dir = root / "antigravity-cli" / "conversations"
+            precompact_dir = root / "antigravity-cli" / "conversations_precompact"
+            nested_dir = root / "antigravity-cli" / "brain" / sid / "readonly_sub"
+            conv_dir.mkdir(parents=True)
+            precompact_dir.mkdir(parents=True)
+            nested_dir.mkdir(parents=True)
+            with contextlib.closing(sqlite3.connect(root / "antigravity-cli" / "conversation_summaries.db")) as db:
+                db.execute(
+                    "CREATE TABLE conversation_summaries ("
+                    "conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT, "
+                    "not_fully_idle INTEGER, status TEXT, step_count INTEGER, app_data_dir TEXT)"
+                )
+                db.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 'antigravity-cli')",
+                    (sid,),
+                )
+                db.commit()
+            with contextlib.closing(sqlite3.connect(conv_dir / f"{sid}.db")) as native:
+                native.execute("CREATE TABLE body (message TEXT)")
+                native.execute("INSERT INTO body VALUES ('ro-dir-test')")
+                native.commit()
+            (precompact_dir / f"{sid}.db").write_bytes((conv_dir / f"{sid}.db").read_bytes())
+            ro_file = nested_dir / "artifact.md"
+            ro_file.write_bytes(b"# ro")
+            os.chmod(ro_file, 0o444)
+            os.chmod(nested_dir, 0o555)
+            try:
+                self.assertEqual(os.stat(nested_dir).st_mode & 0o777, 0o555)
+                plan = self.helper["prepare"]("antigravity", root, sid)
+                progress = {"changed": False}
+                self.helper["execute"](root, plan, progress)
+                self.assertTrue(self.helper["verify"](root, plan))
+                self.assertFalse((root / "antigravity-cli" / "brain" / sid).exists())
+                self.assertFalse((precompact_dir / f"{sid}.db").exists())
+            finally:
+                if nested_dir.exists():
+                    os.chmod(nested_dir, 0o755)
+                if ro_file.exists():
+                    os.chmod(ro_file, 0o644)
+
+            outside = base / "outside-victim"
+            outside.mkdir()
+            (outside / "keep.txt").write_text("safe", encoding="utf-8")
+            os.chmod(outside, 0o555)
+            link_dir = base / "link-dir"
+            link_dir.symlink_to(outside, target_is_directory=True)
+            try:
+                with self.assertRaises(ValueError):
+                    self.helper["remove_tree_no_follow"](link_dir)
+                self.assertEqual(os.stat(outside).st_mode & 0o777, 0o555)
+                self.assertTrue((outside / "keep.txt").exists())
+            finally:
+                os.chmod(outside, 0o755)
+
 
 if __name__ == "__main__":
     unittest.main()
