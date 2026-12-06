@@ -38,7 +38,11 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
   const actionTimeout = path.startsWith("/api/action/")
     ? Math.min(20 * 60000, 90000 + Math.ceil(new TextEncoder().encode(encodedBody || "").length / 16384) * 1000) : 0;
   const workspaceReadEndpoint = WORKSPACE_READ_ENDPOINT_BY_PATH.get(path) || null;
+  // 手动升级与官方一键安装后端上限 10 分钟，前端超时放宽至 11 分钟，避免长下载被 45 秒设置超时误断。
+  const isInstanceInstall = path === "/api/settings/instance" && body?.operation === "install";
+  const isInstanceUpgrade = path === "/api/settings/instance" && body?.operation === "upgrade";
   const timeout = workspaceReadEndpoint ? workspaceReadEndpoint.timeoutMs
+    : (isInstanceUpgrade || isInstanceInstall) ? 11 * 60000
     : path === "/api/diagnostics" || path.startsWith("/api/settings/") ? 45000
     : path.startsWith("/api/read/") ? 60000
     : path === "/api/session" || path.startsWith("/api/receipts/") ? 15000 : actionTimeout;
@@ -229,7 +233,11 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
       new Error("等待上传或回包已超时，正在核对原请求回执；不会自动重发。"), { outcomeUnknown: true, actionTimedOut: true });
     if (timedOut) throw new Error(path.startsWith("/api/read/")
       ? "会话数据读取超时，请检查线路状态后重试；若刚重启 Codex，请等待主界面就绪。"
-      : "读取超时，请检查网络后重试");
+      : isInstanceInstall
+        ? "实例安装超时，请稍后重新读取确认安装结果。"
+      : isInstanceUpgrade
+        ? "实例升级超时，请稍后重新读取确认当前版本。"
+        : "读取超时，请检查网络后重试");
     throw error;
   } finally {
     clearTimeout(timer);

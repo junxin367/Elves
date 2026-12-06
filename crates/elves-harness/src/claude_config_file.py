@@ -70,6 +70,11 @@ def update(path, changes, expected):
         value = changes["promptCacheTtl"]
         if value is not None and value not in {"5m", "1h"}:
             raise ConfigError(400, "Claude 缓存时间仅支持 5m、1h 或留空使用原生默认")
+    elif set(changes) == {"disableAutoUpdate"}:
+        # 用户要求（2026-12-06）：在「设置 → 会话实例」支持按实例禁用自动升级，
+        # Claude 写入原生 env.DISABLE_AUTOUPDATER = "1"（关闭开关时移除该键恢复原生默认）。
+        if type(changes["disableAutoUpdate"]) is not bool:
+            raise ConfigError(400, "禁用自动升级开关必须为布尔值")
     elif set(changes) == {"apiSettings"}:
         # 用户要求仅本机端可在会话实例 API 设置页更新 Claude 网关、鉴权方式、4 档原生角色槽位及自定义 modelPicker，
         # 同时保留原文件其他设置和权限。
@@ -245,6 +250,21 @@ def update(path, changes, expected):
             if not isinstance(env, dict):
                 raise ConfigError(422, "Claude env 配置格式无效，未覆盖原文件")
             env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = value
+    elif "disableAutoUpdate" in changes:
+        disabled = changes["disableAutoUpdate"]
+        if not disabled:
+            if "env" in document:
+                env = document["env"]
+                if not isinstance(env, dict):
+                    raise ConfigError(422, "Claude env 配置格式无效，未覆盖原文件")
+                env.pop("DISABLE_AUTOUPDATER", None)
+                if not env:
+                    document.pop("env", None)
+        else:
+            env = document.setdefault("env", {})
+            if not isinstance(env, dict):
+                raise ConfigError(422, "Claude env 配置格式无效，未覆盖原文件")
+            env["DISABLE_AUTOUPDATER"] = "1"
     elif "apiSettings" in changes:
         api = changes["apiSettings"]
         env = document.setdefault("env", {})

@@ -1207,7 +1207,8 @@ input:focus,textarea:focus,.prompt-editor:focus,select:focus,button:focus-visibl
 @media(max-width:760px){.composer-toolbar{margin-left:-7px}.composer-toolbar>.composer-controls{gap:2px}.composer-toolbar .model-button{max-width:100%;min-width:0}.context-info{font-size:calc(var(--font-size)*.72)}.conversation-header .icon-button{padding:5px;font-size:18px}.user-bubble{font-size:var(--font-size)}.appearance-font input{max-width:120px}}
 :root{--radius-control:8px;--radius-popup:12px;--layer-sidebar:20;--layer-session-menu:18;--layer-menu:200;--layer-overlay:400;--layer-modal:500;--layer-toast:600;--duration-control:150ms;--duration-popup:200ms}
 button,input,textarea,.prompt-editor{transition:background-color var(--duration-control-color,var(--duration-control)),border-color var(--duration-control-color,var(--duration-control)),opacity var(--duration-control)}
-button:disabled:hover:not(.primary):not(.send-button):not(.accent-button):not(.danger-button):not(.ui-segmented-item){background:transparent}
+/* 基础禁用悬停透明重置经 :where() 降权，避免高特异度 :not(...) 豁免链静默剥离紧凑/状态按钮（如 .instance-version-tag--busy）背景色。 */
+:where(button:disabled:hover:not(.primary):not(.send-button):not(.accent-button):not(.danger-button):not(.instance-version-tag)):not(.ui-segmented-item){background:transparent}
 .primary:disabled:hover{background:var(--surface-button-bg,var(--button-bg));border-color:var(--surface-button-outline,var(--button-outline,transparent))}
 input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
 /* 指针模式下仅抑制非文本输入控件的非 :focus-visible 默认焦点，保留 .ui-input / .ui-textarea 内描边、.ui-segmented-item 选中阴影、已展开触发器及 :focus-visible 键盘焦点。 */
@@ -3291,6 +3292,46 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-entry-btn{height:28px;flex:0 0 auto;padding:0 10px;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg);color:var(--text);font:inherit;font-size:.85714rem;white-space:nowrap;cursor:pointer}
 .instance-api-entry-btn:hover:not(:disabled){background:var(--composer-hover)}
 .instance-api-entry-btn:disabled{opacity:.45;cursor:not-allowed}
+/* 用户要求（2026-12-06）：「会话实例 → 版本与升级」卡片展示当前版本、保尾截断程序路径与禁用自动升级开关；
+ * 「当前版本」行右侧严格保留双元素（版本号 + 单个合并后的 28px 行内紧凑操作标签，或 20px 静态只读状态徽章）；
+ * 28px 高度与上方「接入方式 → 设置」（.instance-api-entry-btn）齐平，手机端通过透明 ::before 外扩至 >=32px 触控热区，
+ * 同步核对下方 line 3571 豁免清单与 @media(max-width:760px) 窄屏重排规则。 */
+.instance-runtime-card{position:relative;overflow:hidden}
+.instance-runtime-card.is-busy>.ui-revalidating-bar{opacity:1}
+.instance-version-control{display:inline-flex;align-items:center;justify-content:flex-end;gap:8px;flex:0 0 auto;min-width:0}
+.instance-version-number{font-family:var(--code-font-family,"Cascadia Code",Consolas,monospace);font-size:var(--control-font-size-md);font-weight:500;font-variant-numeric:tabular-nums;color:var(--text);white-space:nowrap;user-select:text}
+.instance-version-number.is-unknown{font-family:inherit;font-weight:400;color:var(--muted)}
+.instance-version-tag{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:28px;min-height:28px;padding:0 9px;border:1px solid var(--line);border-radius:6px;background:var(--composer-bg);color:var(--text);font:inherit;font-size:var(--control-font-size-sm);font-weight:500;line-height:1;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:pointer;user-select:none;flex-shrink:0;transition:background-color var(--duration-control),border-color var(--duration-control),color var(--duration-control),opacity var(--duration-control)}
+.instance-version-tag>.ui-icon{width:1em;height:1em;flex:0 0 1em}
+.instance-version-tag>.ui-icon>svg{stroke-width:1.9}
+@media(hover:hover) and (pointer:fine){.instance-version-tag--neutral:hover:not(:disabled){background:var(--composer-hover);border-color:color-mix(in srgb,var(--line) 60%,var(--muted))}}
+.instance-version-tag--neutral:active:not(:disabled){background:var(--hover)}
+.instance-version-tag--upgrade{background:color-mix(in srgb,var(--green) 14%,transparent);border-color:color-mix(in srgb,var(--green) 40%,transparent);color:var(--green)}
+:root[data-theme=light] .instance-version-tag--upgrade{background:color-mix(in srgb,var(--green) 9%,transparent);border-color:color-mix(in srgb,var(--green) 36%,transparent)}
+@media(hover:hover) and (pointer:fine){
+  .instance-version-tag--upgrade:hover:not(:disabled){background:color-mix(in srgb,var(--green) 22%,transparent);border-color:color-mix(in srgb,var(--green) 58%,transparent)}
+  :root[data-theme=light] .instance-version-tag--upgrade:hover:not(:disabled){background:color-mix(in srgb,var(--green) 16%,transparent);border-color:color-mix(in srgb,var(--green) 54%,transparent)}
+}
+.instance-version-tag--upgrade:active:not(:disabled){background:color-mix(in srgb,var(--green) 28%,transparent)}
+:root[data-theme=light] .instance-version-tag--upgrade:active:not(:disabled){background:color-mix(in srgb,var(--green) 22%,transparent);border-color:color-mix(in srgb,var(--green) 60%,transparent)}
+.instance-version-tag--retry{background:color-mix(in srgb,var(--danger) 12%,transparent);border-color:color-mix(in srgb,var(--danger) 40%,transparent);color:var(--danger)}
+@media(hover:hover) and (pointer:fine){.instance-version-tag--retry:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 20%,transparent);border-color:color-mix(in srgb,var(--danger) 56%,transparent)}}
+.instance-version-tag--retry:active:not(:disabled){background:color-mix(in srgb,var(--danger) 28%,transparent)}
+.instance-version-tag--busy,.instance-version-tag.instance-version-tag--busy:disabled{background:color-mix(in srgb,var(--info) 12%,transparent);border-color:color-mix(in srgb,var(--info) 34%,transparent);color:var(--info);opacity:1;cursor:default}
+.instance-version-tag:disabled:not(.instance-version-tag--busy){opacity:.45;cursor:not-allowed}
+.instance-version-tag-spinner{display:inline-block;width:11px;height:11px;flex:0 0 11px;border:1.7px solid currentColor;border-right-color:transparent;border-radius:50%;animation:thread-spin .75s linear infinite}
+.instance-version-inline-link{display:inline;height:auto;min-height:0;padding:0 2px;margin-left:4px;border:0;border-radius:4px;background:transparent;color:var(--accent-text);font:inherit;font-size:inherit;line-height:inherit;text-decoration:underline;text-underline-offset:2px;vertical-align:baseline;cursor:pointer}
+.appearance-card .appearance-field.instance-path-row>.appearance-field-copy{flex:1 1 180px}
+.instance-path-control{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex:0 1 62%;min-width:0}
+.instance-path-value{display:inline-flex;align-items:baseline;max-width:100%;min-width:0;padding:4px 8px;border:1px solid color-mix(in srgb,var(--line) 70%,transparent);border-radius:6px;background:color-mix(in srgb,var(--code) 65%,transparent);color:var(--text-secondary);font-family:var(--code-font-family,"Cascadia Code",Consolas,monospace);font-size:var(--code-font-size,.85714rem);line-height:1.5;user-select:text}
+.instance-path-value.is-missing{padding:0;border-color:transparent;background:transparent;color:var(--muted);font-family:inherit;font-size:var(--control-font-size-md)}
+.instance-path-prefix{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.instance-path-tail{flex:0 0 auto;white-space:nowrap;color:var(--text);font-weight:500}
+.instance-path-copy{flex:0 0 32px;width:32px;height:32px;border-radius:6px;color:var(--muted);transition:background-color var(--duration-control),color var(--duration-control)}
+@media(hover:hover) and (pointer:fine){.instance-path-copy:hover:not(:disabled){background:var(--hover);color:var(--text)}.instance-path-copy.is-copied:hover:not(:disabled){color:var(--green)}}
+.instance-path-copy.is-copied{color:var(--green)}
+.instance-upgrade-log-pre{margin:0;padding:12px;max-height:50vh;max-height:50dvh;overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--code);color:var(--text);font-family:var(--code-font-family,"Cascadia Code",Consolas,monospace);font-size:var(--code-font-size,.85714rem);line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;scrollbar-width:thin}
+@media(prefers-reduced-motion:reduce){.instance-version-tag-spinner{animation:none}}
 /* 用户要求 Codex 记忆卡片「删除 Codex 记忆」提供危险红按钮，与普通按钮形成明确视觉区分。 */
 .instance-danger-btn{height:32px;min-height:32px;min-width:48px;padding:0 var(--ui-button-pad-x,10px);border:1px solid color-mix(in srgb,var(--danger) 45%,transparent);border-radius:var(--radius-control);background:color-mix(in srgb,var(--danger) 12%,transparent);color:var(--danger);font:inherit;font-size:var(--control-font-size-sm);font-weight:500;line-height:1.2;white-space:nowrap;cursor:pointer}
 .instance-danger-btn:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 20%,transparent)}
@@ -3567,8 +3608,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .prompt-optimization-settings .prompt-optimization-settings-skeleton .ui-skel--ctrl{
   width:var(--settings-model-width);max-width:100%
 }
-/* 专用尺寸按钮（鉴权紧凑切换、面包屑返回、拖拽把手、接入行设置、危险红按钮）及显式小/大/紧凑公共按钮豁免设置页 36px 通用按钮覆写。 */
-:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item){
+/* 专用尺寸按钮（鉴权紧凑切换、面包屑返回、拖拽把手、接入行设置、版本紧凑操作标签、行内详情链接、危险红按钮）及显式小/大/紧凑公共按钮豁免设置页 36px 通用按钮覆写。 */
+:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-version-tag,.instance-version-inline-link,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item){
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
   width:max-content;max-width:100%;height:var(--settings-control-height);min-height:var(--settings-control-height);
   padding:0 var(--settings-control-padding);border-radius:var(--settings-control-radius);font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap
@@ -3604,6 +3645,25 @@ body{font-weight:var(--ui-font-weight,400)}
   .appearance-screen .instance-settings-content .appearance-card .instance-model-visibility-row{
     flex-direction:column;align-items:stretch;gap:8px
   }
+  .appearance-screen .instance-settings-content .appearance-card .instance-version-row,
+  .appearance-screen .instance-settings-content .appearance-card .instance-path-row{
+    flex-direction:column;align-items:stretch;gap:8px
+  }
+  .appearance-screen .instance-settings-content .instance-version-row>.appearance-field-copy,
+  .appearance-screen .instance-settings-content .instance-path-row>.appearance-field-copy{flex:none}
+  .appearance-screen .instance-settings-content .instance-version-control{
+    width:100%;justify-content:space-between;flex-wrap:wrap;gap:8px
+  }
+  /* 手机端保持 28px 轻巧标签视觉，通过透明外扩伪元素满足 DESIGN.md >=32px 触控热区要求。 */
+  .appearance-screen .instance-settings-content .instance-version-tag::before{content:"";position:absolute;inset:-2px 0}
+  .appearance-screen .instance-settings-content .instance-path-control{
+    flex:none;width:100%;max-width:100%;justify-content:space-between;align-items:flex-start;gap:8px
+  }
+  .appearance-screen .instance-settings-content .instance-path-value{
+    display:block;flex:1 1 auto;white-space:normal;overflow-wrap:anywhere;word-break:break-all
+  }
+  .appearance-screen .instance-settings-content .instance-path-prefix,
+  .appearance-screen .instance-settings-content .instance-path-tail{display:inline;white-space:normal}
   .appearance-screen .instance-settings-content .instance-model-visibility-row>.appearance-field-copy{flex:none}
   .appearance-screen .instance-settings-content .select-trigger.instance-model-visibility-trigger{
     width:100%;max-width:100%

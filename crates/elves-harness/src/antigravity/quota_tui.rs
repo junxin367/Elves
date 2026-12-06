@@ -36,8 +36,8 @@ const SINK_ENV: &str = "ELVES_AGY_QUOTA_STATUS";
 /// 拉起 `--bg-updater`，后者再无 `CREATE_NO_WINDOW` 地执行 `agy.exe --version`，会在 Windows 11 下触发
 /// Windows Terminal 弹窗及 `0x800700e8` 报错。实机反汇编确认仅当 `AGY_CLI_DISABLE_AUTO_UPDATE=true`
 /// （精确匹配小写 `"true"`）时 `updater.triggerUpdateShared` 才会跳过后台更新。
-pub(super) const AGY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
-pub(super) const AGY_DISABLE_AUTO_UPDATE_VALUE: &str = "true";
+pub(crate) const AGY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+pub(crate) const AGY_DISABLE_AUTO_UPDATE_VALUE: &str = "true";
 
 #[derive(Default)]
 pub(super) struct Pool {

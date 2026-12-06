@@ -84,6 +84,8 @@ export function mountInstancePermissions({
   page.append(element("p", "appearance-hint",
     "修改所选实例的全局权限，与原生客户端设置共用。已有会话的单独权限选择保持不变。"), card, footer);
   const instances = selectControl("permission-instance", "权限设置的会话实例", [], "");
+  // 全本机实例均未安装时 selected 为空串；允许空选以显示「尚未选择」，避免触发器回落选中被禁用的未安装项。
+  instances.selectAllowEmpty = true;
   instanceSlot.append(instances);
   const records = new Map(), reading = new Map(), writing = new Set(), readErrors = new Map();
   const fieldControls = new Set();
@@ -102,7 +104,7 @@ export function mountInstancePermissions({
     const saveDisabled = !allowed() || busy || !record || !Object.keys(changes(record)).length;
     setButtonLoading(save, busy, { busyLabel: "正在保存权限", disabled: saveDisabled });
     // 首读骨架期仅禁用「重新读取」避免双重加载动画；已有内容时重读则锁宽转圈；无可用实例时一并禁用。
-    const reloadDisabled = loading || busy || !alive() || !selected || !instance() || !!instance().error;
+    const reloadDisabled = loading || busy || !alive() || !selected || !instance() || !!instance().error || instance().installed === false;
     setButtonLoading(reload, loading && !!record, { busyLabel: "正在重新读取", disabled: reloadDisabled });
     instances.disabled = !getInstances().length;
     for (const control of fieldControls) control.disabled = !allowed() || busy || control.permissionUnsupported;
@@ -300,20 +302,23 @@ export function mountInstancePermissions({
       if (!alive()) return;
       const previous = selected;
       const choices = getInstances().map(instance => ({ value: instance.id, label: instance.label, icon: instance.backend,
-        disabled: !!instance.error }));
-      selected = id || selected || choices.find(option => !option.disabled)?.value || "";
+        ...(instance.installed === false ? { description: "未安装" } : {}),
+        disabled: !!instance.error || instance.installed === false }));
+      const previousValid = selected && choices.some(option => option.value === selected && !option.disabled);
+      selected = id || (previousValid ? selected : "") || choices.find(option => !option.disabled)?.value || "";
       if (selected && !choices.some(option => option.value === selected))
         choices.push({ value: selected, label: selected, disabled: true });
       setSelectOptions(instances, choices, selected);
       setSelectValue(instances, selected);
       if (previous !== selected || !records.has(selected)) render(); else syncButtons();
       if (!selected) status.textContent = "尚未检测到可配置的实例";
+      else if (instance()?.installed === false) status.textContent = "所选实例尚未安装，请先在「会话实例」页完成安装。";
       else if (!instance() || instance().error) status.textContent = "所选实例暂不可用，请重新检测或明确选择其他实例。";
       else await load(selected);
     },
     refreshInstance(id) {
       if (!alive() || id && id !== selected || writing.has(selected)) return;
-      if (selected) void load(selected);
+      if (selected && instance() && !instance().error && instance().installed !== false) void load(selected);
     },
     dispose() { disposed = true; }
   };

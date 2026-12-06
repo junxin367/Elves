@@ -3702,58 +3702,19 @@ async fn prepare_controller_shutdown(reason: &str) -> Value {
     // 执行就留在 Elves 私有服务里继续，下次启动自动接上。release_blockers 最多等 RELEASE_DRAIN_WAIT
     // 让在途请求返回，之后每条原因只决定处理方式和提示，分类见 codex::ShutdownPlan；修改口径时同步核对
     // describe_release_blocker、apps/elves 的安装日志输出和产品规范“Elves 安装、启动与 Harness”。
-    let mut blockers = controller
+    // 用户要求（2026-11-21）：没有执行中的会话时退出要连同 Codex 一起关闭。统一经
+    // `inspect_maintenance_blockers` 核对当前连接及任何未连上/脱离的私有服务（关停与手动升级共用同一口径）。
+    let maintenance = controller
         .harness
-        .release_blockers(codex::RELEASE_DRAIN_WAIT)
+        .inspect_maintenance_blockers(
+            codex::RELEASE_DRAIN_WAIT,
+            "harness.shutdown_server_check_failed",
+        )
         .await;
-    let transport = controller.harness.handoff_status().await;
-    // 用户要求（2026-11-21）：没有执行中的会话时退出要连同 Codex 一起关闭。私有服务当前没有可用连接
-    // （连接断开，或上次留下、本次尚未连上）时直接只读核对它：确认空闲就停止，读取失败才按状态未知保留。
-    let unknown_server = |blocker: &Value| {
-        blocker["kind"] == "server_not_connected"
-            || blocker["kind"] == "engine_disconnected" && blocker["transport"] == "private_server"
-    };
-    let runtime_server = controller
-        .harness
-        .private_server()
-        .await
-        .filter(crate::codex_server::alive);
-    let mut unconnected = None;
-    if transport != codex::HandoffStatus::PrivateServer {
-        // 断开连接对应的服务进程已经不在时，它里面不可能再有任务，不再按状态未知保留。
-        if runtime_server.is_none() {
-            blockers.retain(|blocker| {
-                !(blocker["kind"] == "engine_disconnected"
-                    && blocker["transport"] == "private_server")
-            });
-        }
-        if let Some(server) = runtime_server
-            .clone()
-            .or_else(crate::codex_server::running_for_settings)
-        {
-            match controller
-                .harness
-                .unconnected_server_blockers(&server)
-                .await
-            {
-                Ok(found) => {
-                    blockers.retain(|blocker| !unknown_server(blocker));
-                    blockers.extend(found);
-                }
-                Err(error) => {
-                    let _ = crate::diagnostic_log::append_diagnostic_log(
-                        "harness.shutdown_server_check_failed",
-                        json!({"processId":server.process_id,"error":format!("{error:#}")}),
-                    );
-                    if !blockers.iter().any(unknown_server) {
-                        blockers.push(json!({"kind":"server_not_connected"}));
-                    }
-                }
-            }
-            unconnected = Some(server);
-        }
-    }
-    let plan = codex::ShutdownPlan::new(blockers, transport.preserves_execution());
+    let transport = maintenance.transport;
+    let runtime_server = maintenance.runtime_server;
+    let unconnected = maintenance.unconnected_server;
+    let plan = codex::ShutdownPlan::new(maintenance.blockers, transport.preserves_execution());
     // 诊断日志只记录会话 ID 和状态，不写入会话标题、命令等用户内容；它们只随响应展示给本机用户。
     let redact = |items: &[Value]| -> Vec<Value> {
         items

@@ -128,6 +128,19 @@ impl Drop for CodexHarness {
     }
 }
 
+/// 关停与升级共用的 Codex 维护核对快照：合并当前连接状态与任何未连上/脱离的私有服务状态。
+pub struct MaintenanceSnapshot {
+    pub blockers: Vec<Value>,
+    pub transport: HandoffStatus,
+    pub runtime_server: Option<crate::codex_server::PrivateServer>,
+    pub unconnected_server: Option<crate::codex_server::PrivateServer>,
+}
+
+pub fn is_unknown_private_server_blocker(blocker: &Value) -> bool {
+    blocker["kind"] == "server_not_connected"
+        || (blocker["kind"] == "engine_disconnected" && blocker["transport"] == "private_server")
+}
+
 impl CodexHarness {
     #[cfg(test)]
     pub async fn install_test_process(&self, process: crate::codex_service::RunningService) {
@@ -620,6 +633,58 @@ impl CodexHarness {
         blockers
     }
 
+    /// 统一核对当前连接与任何脱离/未连上的私有 Codex 服务中的活跃任务与阻塞项（供关停与手动升级共用，
+    /// 避免各处各自组合 `release_blockers`、`handoff_status` 与 `running_for_settings` 导致误判或误杀活跃会话）。
+    pub async fn inspect_maintenance_blockers(
+        &self,
+        drain_wait: Duration,
+        check_failed_event: &str,
+    ) -> MaintenanceSnapshot {
+        let mut blockers = self.release_blockers(drain_wait).await;
+        let transport = self.handoff_status().await;
+        let runtime_server = self
+            .private_server()
+            .await
+            .filter(crate::codex_server::alive);
+        let mut unconnected_server = None;
+        if transport != HandoffStatus::PrivateServer {
+            // 断开连接对应的服务进程已经不在时，它里面不可能再有任务，不再按状态未知保留。
+            if runtime_server.is_none() {
+                blockers.retain(|blocker| {
+                    !(blocker["kind"] == "engine_disconnected"
+                        && blocker["transport"] == "private_server")
+                });
+            }
+            if let Some(server) = runtime_server
+                .clone()
+                .or_else(crate::codex_server::running_for_settings)
+            {
+                match self.unconnected_server_blockers(&server).await {
+                    Ok(found) => {
+                        blockers.retain(|blocker| !is_unknown_private_server_blocker(blocker));
+                        blockers.extend(found);
+                    }
+                    Err(error) => {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            check_failed_event,
+                            json!({"processId":server.process_id,"error":format!("{error:#}")}),
+                        );
+                        if !blockers.iter().any(is_unknown_private_server_blocker) {
+                            blockers.push(json!({"kind":"server_not_connected"}));
+                        }
+                    }
+                }
+                unconnected_server = Some(server);
+            }
+        }
+        MaintenanceSnapshot {
+            blockers,
+            transport,
+            runtime_server,
+            unconnected_server,
+        }
+    }
+
     async fn native_execution_blockers(&self) -> Vec<Value> {
         // 沿用上游失败修复的放行条件：原生状态未知但投影已确认最后一轮以失败结束、
         // 且没有活动轮次/压缩/待处理请求时，不视为执行中。
@@ -976,6 +1041,10 @@ impl CodexHarness {
             });
         }
         Ok(blockers)
+    }
+
+    pub async fn clear_retry_after(&self) {
+        self.runtime.clear_retry_after().await;
     }
 
     pub async fn release(&self) {

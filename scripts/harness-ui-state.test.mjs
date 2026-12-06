@@ -694,7 +694,11 @@ test("实例额外设置拒绝无法确认的返回类型，并兼容未提供�
   const fixture = await instanceOptionUiFixture({}, []);
   const start = fixture.module.indexOf("  function checkedResult(");
   const end = fixture.module.indexOf("  async function read()", start);
-  const context = { name: "general", currentInstance: () => ({ backend: "claude" }) };
+  const context = {
+    name: "general",
+    currentInstance: () => ({ backend: "claude" }),
+    availableSessionInstances: () => [{ id: "claude-fixture", backend: "claude" }],
+  };
   rawVm.createContext(context);
   rawVm.runInContext(fixture.module.slice(start, end), context);
   const result = {
@@ -46996,4 +47000,947 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
   const { WORKSPACE_READ_ENDPOINT_BY_PATH } = await import("../assets/harness/channels.js");
   assert.equal(WORKSPACE_READ_ENDPOINT_BY_PATH.get("/api/workspace/paths-exist")?.timeoutMs, 20000,
     "paths-exist 网页超时须较服务端 15s 保留 5s 余量，避免抢先触发传输层超时熔断");
+});
+
+test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操作标签、三端策略与失败详情弹窗", async () => {
+  const [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode, styleCss, apiCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/api.js", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(apiCode, /path === "\/api\/settings\/instance" && body\?\.operation === "upgrade"/,
+    "api.js 必须为手动升级放宽超时，避免长下载被 45 秒设置超时误断");
+  assert.match(styleCss, /\.instance-version-tag,\.instance-version-inline-link/,
+    "28px 合并操作标签与行内详情链接必须豁免设置页 36px 通用按钮规则");
+  assert.match(styleCss, /\.instance-version-tag::before\{content:"";position:absolute;inset:-2px 0\}/,
+    "手机端 28px 操作标签必须通过透明伪元素满足 >=32px 触控热区");
+
+  const stripModule = source => source
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/g, "");
+
+  class FakeNode {
+    constructor(tag, className = "", text = "") {
+      this.tag = tag; this.className = className; this.textContent = String(text);
+      this.children = []; this.attributes = new Map(); this.dataset = {};
+      this.style = { setProperty() {} }; this.parentElement = null;
+      this.isConnected = tag === "body"; this.disabled = false; this.hidden = false;
+      this.value = ""; this.checked = false; this.indeterminate = false; this.id = ""; this.title = "";
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this.className.split(" ").filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          this.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(" ").filter(Boolean));
+          for (const n of names) set.delete(n);
+          this.className = [...set].join(" ");
+        },
+        toggle: (n, force) => {
+          const set = new Set(this.className.split(" ").filter(Boolean));
+          const next = force === undefined ? !set.has(n) : Boolean(force);
+          if (next) set.add(n); else set.delete(n);
+          this.className = [...set].join(" ");
+          return next;
+        },
+        contains: n => this.className.split(" ").filter(Boolean).includes(n),
+      };
+    }
+    setConnected(state) { this.isConnected = state; for (const c of this.children) c.setConnected?.(state); }
+    append(...children) {
+      for (const child of children) {
+        if (!child) continue;
+        if (child.parentElement) child.parentElement.children = child.parentElement.children.filter(c => c !== child);
+        child.parentElement = this;
+        this.children.push(child);
+        child.setConnected?.(this.isConnected);
+      }
+    }
+    replaceChildren(...children) {
+      for (const child of this.children) { child.parentElement = null; child.setConnected?.(false); }
+      this.children = [];
+      this.append(...children);
+    }
+    contains(node) { return this === node || this.children.some(c => c.contains?.(node)); }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    closest() { return null; }
+    focus() {}
+    click() { if (!this.disabled) this.onclick?.(); }
+    remove() {
+      if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+      this.parentElement = null;
+      this.setConnected(false);
+    }
+    querySelectorAll(selector) {
+      const descendants = [];
+      const visit = node => { for (const c of node.children || []) { descendants.push(c); visit(c); } };
+      visit(this);
+      return descendants.filter(node => selector.split(",").some(part => {
+        if (part.startsWith(".")) return (node.className || "").split(" ").includes(part.slice(1));
+        if (part.startsWith("#")) return node.id === part.slice(1);
+        return node.tag === part;
+      }));
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    dispatchEvent(event) { if (event.type === "change") this.onchange?.(event); }
+    fullText() {
+      return this.children.length
+        ? this.children.map(c => (typeof c.fullText === "function" ? c.fullText() : c.textContent || "")).join("")
+        : this.textContent;
+    }
+  }
+  const element = (tag, className = "", text = "") => new FakeNode(tag, className, text);
+  const button = (text, label, action, className = "") => {
+    const node = element("button", className, text);
+    node.setAttribute("aria-label", label);
+    node.title = label;
+    node.onclick = action;
+    return node;
+  };
+  const document = {
+    activeElement: null,
+    body: element("body"),
+    createTextNode: text => ({ textContent: String(text), setConnected() {}, contains: () => false }),
+  };
+
+  const instances = [
+    { id: "codex:local", backend: "codex", label: "Codex", ready: true, environmentId: "local", distribution: "", user: "", home: "C:\\Users\\dev", executable: "C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd" },
+    { id: "claude:wsl:u1", backend: "claude", label: "Claude · Ubuntu", ready: true, environmentId: "wsl:Ubuntu", distribution: "Ubuntu", user: "dev", home: "/home/dev", executable: "/home/dev/.local/bin/claude" },
+    { id: "antigravity:local", backend: "antigravity", label: "Antigravity", ready: true, environmentId: "local", distribution: "", user: "", home: "C:\\Users\\dev", executable: "C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe" },
+  ];
+
+  const copiedTexts = [];
+  const openedDialogs = [];
+  const apiCalls = [];
+  let codexRuntime = {
+    version: "0.170.0",
+    path: "C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd",
+    installSource: "npm 全局安装 · Windows 本机",
+    updateStrategy: "two-step",
+    latestVersion: null,
+    hasUpdate: false,
+    lastCheckedAtMs: null,
+    updating: false,
+    blockedReason: "",
+    externalReason: "",
+    versionError: "",
+    autoUpdateDescription: "写入 config.toml 关闭启动更新检查（check_for_update_on_startup = false），不影响手动升级。",
+  };
+  let codexDisableAuto = false;
+  let nextUpgradeFails = false;
+
+  const makeCodexPayload = (extra = {}) => ({
+    ok: true,
+    instanceId: "codex:local",
+    backend: "codex",
+    settingsEpoch: "ep-1",
+    instanceRevision: 1,
+    path: "C:\\Users\\dev\\.codex\\config.toml",
+    revision: "rev-1",
+    preferenceRevision: "pref-1",
+    readOnly: false,
+    readOnlyReason: "",
+    updated: false,
+    capabilities: {},
+    capabilityError: "",
+    extraSettings: [],
+    models: [],
+    settings: {
+      todo: true, memories: false, memoriesAllowTools: true, multiAgent: true, goals: false,
+      persistentSideThreads: false, ultraReasoningEnabled: false, hiddenModelIds: [],
+      disableAutoUpdate: codexDisableAuto,
+    },
+    connection: { mode: "account", email: "dev@example.com", plan: "Pro", apiName: "", apiUrl: "", canConfigureApi: false },
+    websocket: { state: "official", enabled: true, canToggle: false, message: "" },
+    runtime: { ...codexRuntime },
+    ...extra,
+  });
+
+  const context = rawVm.createContext({
+    AbortController, DOMException, Event, Set, Map, JSON, Date, Object, Array, Number, String, Boolean, Math, Error, Promise,
+    setTimeout, clearTimeout,
+    window: { innerWidth: 1200, innerHeight: 800, visualViewport: null },
+    navigator: { platform: "Win32", userAgent: "" },
+    document, element, button,
+    icon: name => element("span", "ui-icon", name),
+    copyText: async text => { copiedTexts.push(text); return true; },
+    confirmAction: async () => true,
+    openSettingsPrompt: () => null,
+    createModalDialog: opts => {
+      const body = element("div", "ui-modal-body");
+      const foot = element("div", "ui-modal-foot");
+      const dialog = { opts, body, foot, open() { openedDialogs.push(dialog); }, close() { opts.onClose?.(); } };
+      return dialog;
+    },
+    mountInstanceApiSettings: () => ({ dispose() {} }),
+    connected: true, nativeConnectionVersion: 1,
+    session: { scope: "local", readOnly: false },
+    readCache: { remove: async () => {} },
+    loadModels: async () => [], refreshSkillCatalog: async () => {}, updateComposer: () => {},
+    privateInputScope: s => s?.scope || "",
+    activeInstanceId: () => "codex:local",
+    availableSessionInstances: () => instances,
+    sessionInstances: instances,
+    sessionInstanceEnabled: () => true,
+    loadSessionInstances: async () => instances,
+    setInstanceDisplay: async () => {}, invalidateModelSettings: () => {},
+    selectedEffort: "", setSelectedEffort: () => {},
+    readMainComposerState: () => ({ selectedEffort: "" }),
+    sharedSettingsWritable: () => true,
+    sharedSettingsState: { epoch: "ep-1", instanceRevision: 1 },
+    subscribeSharedSettings: () => () => {},
+    notice: () => {},
+    api: async (path, payload) => {
+      apiCalls.push({ path, payload: JSON.parse(JSON.stringify(payload)) });
+      if (payload.instanceId === "codex:local") {
+        if (payload.operation === "checkUpdate") {
+          codexRuntime = { ...codexRuntime, latestVersion: "0.172.0", hasUpdate: true, lastCheckedAtMs: Date.now() };
+          return makeCodexPayload({ updateCheck: { latestVersion: "0.172.0", hasUpdate: true, checkedAtMs: Date.now() } });
+        }
+        if (payload.operation === "upgrade") {
+          if (nextUpgradeFails) {
+            return makeCodexPayload({
+              upgradeResult: { ok: false, upgraded: false, upToDate: false, message: "升级失败：EACCES", output: "npm ERR! code EACCES\npermission denied" },
+            });
+          }
+          codexRuntime = { ...codexRuntime, version: "0.172.0", latestVersion: null, hasUpdate: false };
+          return makeCodexPayload({
+            upgradeResult: { ok: true, upgraded: true, upToDate: false, previousVersion: "0.170.0", currentVersion: "0.172.0", message: "已从 v0.170.0 升级至 v0.172.0，新会话将使用新版本。", output: "" },
+          });
+        }
+        if (payload.operation === "save" && Object.hasOwn(payload.settings || {}, "disableAutoUpdate")) {
+          codexDisableAuto = payload.settings.disableAutoUpdate;
+          return makeCodexPayload({ updated: true });
+        }
+        return makeCodexPayload();
+      }
+      return {
+        ok: true,
+        instanceId: payload.instanceId,
+        backend: payload.instanceId.startsWith("claude") ? "claude" : "antigravity",
+        settingsEpoch: "ep-1", instanceRevision: 1, path: "/home/dev/.claude/settings.json",
+        revision: "r1", preferenceRevision: "p1", readOnly: false, readOnlyReason: "", updated: false,
+        capabilities: {}, capabilityError: "", extraSettings: [], models: [],
+        settings: payload.instanceId.startsWith("claude")
+          ? { awaySummaryEnabled: false, promptSuggestionEnabled: null, hiddenModelIds: [], disableAutoUpdate: false }
+          : { hiddenModelIds: [], disableAutoUpdate: false },
+        runtime: {
+          version: payload.instanceId.startsWith("claude") ? "2.1.336" : "1.5.24",
+          path: payload.instanceId.startsWith("claude") ? "/home/dev/.local/bin/claude" : "C:\\Users\\dev\\AppData\\Local\\agy\\bin\\agy.exe",
+          installSource: "原生安装器", updateStrategy: "one-step",
+          latestVersion: null, hasUpdate: false, lastCheckedAtMs: null, updating: false,
+          blockedReason: payload.instanceId.startsWith("antigravity") ? "当前有 1 个进行中的会话，为避免中断任务请待会话结束后再升级。" : "",
+          externalReason: "", versionError: "", autoUpdateDescription: "停止自动升级",
+        },
+        ...(payload.operation === "upgrade" ? { upgradeResult: { ok: true, upgraded: false, upToDate: true, message: "已是最新版本 v2.1.336。", output: "" } } : {}),
+      };
+    },
+  });
+
+  rawVm.runInContext(
+    [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+    context,
+  );
+
+  const page = element("div", "appearance-settings-page");
+  document.body.append(page);
+  const mounted = context.mountInstanceSettingsPage({ page, section: "general" });
+  await mounted.show();
+
+  // 1) 版本与升级卡片位于显示模型之前，展示当前版本、保尾路径与合并操作标签
+  const headings = page.querySelectorAll(".instance-settings-section-heading").map(n => n.fullText());
+  assert.equal(headings[0], "版本与升级");
+  assert.equal(headings[1], "显示模型");
+  const versionCtrl = page.querySelector(".instance-version-control");
+  assert.equal(versionCtrl.children.length, 2, "当前版本行右侧必须严格只有版本号 + 1 个操作/状态标签");
+  assert.equal(page.querySelector(".instance-version-number").textContent, "v0.170.0");
+  const actionTag = page.querySelector("#settings-general-version-action");
+  assert.equal(actionTag.textContent, "检查更新");
+  assert.equal(page.querySelector(".instance-path-prefix").textContent, "C:\\Users\\dev\\AppData\\Roaming\\npm");
+  assert.equal(page.querySelector(".instance-path-tail").textContent, "\\codex.cmd");
+
+  // 复制路径按钮
+  page.querySelector("#settings-general-copy-path").click();
+  await new Promise(r => setTimeout(r, 0));
+  assert.deepEqual(copiedTexts, ["C:\\Users\\dev\\AppData\\Roaming\\npm\\codex.cmd"]);
+
+  // 2) 点击检查更新 -> 变为合并后的绿色「↑ 升级 v0.172.0」标签
+  actionTag.click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(apiCalls.at(-1).payload.operation, "checkUpdate");
+  const upgradeTag = page.querySelector("#settings-general-version-action");
+  assert.ok(upgradeTag.classList.contains("instance-version-tag--upgrade"));
+  assert.ok(upgradeTag.fullText().includes("升级 v0.172.0"));
+  assert.equal(page.querySelector(".instance-version-control").children.length, 2);
+
+  // 3) 升级失败 -> 展示「查看详情」弹窗与「重试升级」红色标签
+  nextUpgradeFails = true;
+  upgradeTag.click();
+  await new Promise(r => setTimeout(r, 10));
+  const detailLink = page.querySelector(".instance-version-inline-link");
+  assert.ok(detailLink, "升级失败且有输出日志时必须渲染行内「查看详情」按钮");
+  detailLink.click();
+  assert.equal(openedDialogs.length, 1);
+  assert.match(openedDialogs[0].body.querySelector(".instance-upgrade-log-pre").textContent, /EACCES/);
+  const retryTag = page.querySelector("#settings-general-version-action");
+  assert.ok(retryTag.classList.contains("instance-version-tag--retry"));
+  assert.ok(retryTag.fullText().includes("重试升级"));
+
+  // 4) 重试升级成功 -> 更新为 v0.172.0
+  nextUpgradeFails = false;
+  retryTag.click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(page.querySelector(".instance-version-number").textContent, "v0.172.0");
+
+  // 5) 切换「禁用自动升级」开关 -> 提交 { disableAutoUpdate: true }
+  const disableSwitch = page.querySelector("#settings-general-disableAutoUpdate");
+  assert.equal(disableSwitch.checked, false);
+  disableSwitch.checked = true;
+  disableSwitch.onchange();
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(apiCalls.at(-1).payload.settings, { disableAutoUpdate: true });
+  assert.equal(page.querySelector("#settings-general-disableAutoUpdate").checked, true);
+
+  // 6) Codex App 外部托管 -> 渲染静态「外部托管」徽章（无点击升级标签）
+  codexRuntime = { ...codexRuntime, updateStrategy: "external", externalReason: "当前路径由 Codex App 托管，请通过 Codex App 更新。" };
+  await mounted.show(true);
+  assert.equal(page.querySelector("#settings-general-version-action"), null);
+  assert.equal(page.querySelector(".instance-version-control").querySelector(".ui-badge").textContent, "外部托管");
+
+  // 7) 切换到 Claude (one-step) 与 Antigravity (会话占用)
+  const instSelect = page.querySelector("#settings-general-instance");
+  instSelect.value = "claude:wsl:u1";
+  instSelect.onchange();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(page.querySelector("#settings-general-version-action").textContent, "检查并升级");
+  page.querySelector("#settings-general-version-action").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(apiCalls.at(-1).payload.operation, "upgrade");
+
+  instSelect.value = "antigravity:local";
+  instSelect.onchange();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(page.querySelector("#settings-general-version-action"), null);
+  assert.equal(page.querySelector(".instance-version-control").querySelector(".ui-badge").textContent, "会话占用");
+
+  mounted.dispose();
+});
+
+test("会话实例默认提供本机三实例：未安装实例显示安装按钮、失败看日志重试、安装后自动刷新目录并解锁设置与显示开关", async () => {
+  const [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode, apiCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/api.js", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(apiCode, /body\?\.operation === "install"/, "api.js 必须为一键安装放宽 11 分钟超时");
+  const stripModule = source => source
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/g, "");
+
+  class FakeNode {
+    constructor(tag, className = "", text = "") {
+      this.tag = tag; this.className = className; this.textContent = String(text);
+      this.children = []; this.attributes = new Map(); this.dataset = {};
+      this.style = { setProperty() {} }; this.parentElement = null;
+      this.isConnected = tag === "body"; this.disabled = false; this.hidden = false;
+      this.value = ""; this.checked = false; this.indeterminate = false; this.id = ""; this.title = "";
+      this.classList = {
+        add: (...names) => { const s = new Set(this.className.split(" ").filter(Boolean)); for (const n of names) if (n) s.add(n); this.className = [...s].join(" "); },
+        remove: (...names) => { const s = new Set(this.className.split(" ").filter(Boolean)); for (const n of names) s.delete(n); this.className = [...s].join(" "); },
+        toggle: (n, f) => { const s = new Set(this.className.split(" ").filter(Boolean)); const next = f === undefined ? !s.has(n) : Boolean(f); if (next) s.add(n); else s.delete(n); this.className = [...s].join(" "); return next; },
+        contains: n => this.className.split(" ").filter(Boolean).includes(n),
+      };
+    }
+    setConnected(state) { this.isConnected = state; for (const c of this.children) c.setConnected?.(state); }
+    append(...children) {
+      for (const child of children) {
+        if (!child) continue;
+        if (child.parentElement) child.parentElement.children = child.parentElement.children.filter(c => c !== child);
+        child.parentElement = this;
+        this.children.push(child);
+        child.setConnected?.(this.isConnected);
+      }
+    }
+    replaceChildren(...children) {
+      for (const child of this.children) { child.parentElement = null; child.setConnected?.(false); }
+      this.children = [];
+      this.append(...children);
+    }
+    contains(node) { return this === node || this.children.some(c => c.contains?.(node)); }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    closest() { return null; }
+    focus() {}
+    click() { if (!this.disabled) this.onclick?.(); }
+    remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(c => c !== this); this.parentElement = null; this.setConnected(false); }
+    querySelectorAll(selector) {
+      const descendants = [];
+      const visit = node => { for (const c of node.children || []) { descendants.push(c); visit(c); } };
+      visit(this);
+      return descendants.filter(node => selector.split(",").some(part => {
+        if (part.startsWith(".")) return (node.className || "").split(" ").includes(part.slice(1));
+        if (part.startsWith("#")) return node.id === part.slice(1);
+        return node.tag === part;
+      }));
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    dispatchEvent(event) { if (event.type === "change") this.onchange?.(event); }
+    fullText() { return this.children.length ? this.children.map(c => (typeof c.fullText === "function" ? c.fullText() : c.textContent || "")).join("") : this.textContent; }
+  }
+  const element = (tag, className = "", text = "") => new FakeNode(tag, className, text);
+  const button = (text, label, action, className = "") => {
+    const node = element("button", className, text);
+    node.setAttribute("aria-label", label);
+    node.title = label;
+    node.onclick = action;
+    return node;
+  };
+  const document = { activeElement: null, body: element("body"), createTextNode: text => ({ textContent: String(text), setConnected() {}, contains: () => false }) };
+
+  let claudeInstalled = false;
+  let installFailsNext = true;
+  let loadInstancesCalls = 0;
+  const openedDialogs = [];
+  const apiCalls = [];
+  const getCatalog = () => [
+    { id: "codex:local", backend: "codex", label: "Codex", installed: false, ready: false, status: "未安装", environmentId: "local", distribution: "", user: "", home: "C:\\Users\\dev", executable: "" },
+    { id: "claude:local", backend: "claude", label: "Claude", installed: claudeInstalled, ready: claudeInstalled, status: claudeInstalled ? "可接入" : "未安装", environmentId: "local", distribution: "", user: "", home: "C:\\Users\\dev", executable: claudeInstalled ? "C:\\Users\\dev\\.local\\bin\\claude.exe" : "" },
+    { id: "antigravity:local", backend: "antigravity", label: "Antigravity", installed: false, ready: false, status: "未安装", environmentId: "local", distribution: "", user: "", home: "C:\\Users\\dev", executable: "" },
+  ];
+  let liveInstances = getCatalog();
+
+  const makeClaudeResponse = (extra = {}) => ({
+    ok: true,
+    instanceId: "claude:local",
+    backend: "claude",
+    settingsEpoch: "ep-1",
+    instanceRevision: 1,
+    path: "C:\\Users\\dev\\.claude\\settings.json",
+    revision: "rev-1",
+    preferenceRevision: "pref-1",
+    readOnly: false,
+    readOnlyReason: "",
+    updated: false,
+    capabilities: {},
+    capabilityError: "",
+    extraSettings: [],
+    ...(claudeInstalled ? { models: [], connection: { mode: "account", email: "", plan: "", apiName: "", apiUrl: "", canConfigureApi: false } } : {}),
+    settings: { awaySummaryEnabled: false, promptSuggestionEnabled: null, hiddenModelIds: [], disableAutoUpdate: false },
+    runtime: claudeInstalled ? {
+      installed: true, version: "2.1.336", path: "C:\\Users\\dev\\.local\\bin\\claude.exe",
+      installSource: "原生安装器 · Windows 本机", updateStrategy: "one-step",
+      latestVersion: null, hasUpdate: false, lastCheckedAtMs: null, updating: false,
+      blockedReason: "", externalReason: "", versionError: "",
+      autoUpdateDescription: "在原生配置写入 env.DISABLE_AUTOUPDATER = \"1\"", installDescription: "",
+    } : {
+      installed: false, version: null, path: "",
+      installSource: "未安装 · Windows 本机", updateStrategy: "installable",
+      latestVersion: null, hasUpdate: false, lastCheckedAtMs: null, updating: false,
+      blockedReason: "", externalReason: "", versionError: "",
+      autoUpdateDescription: "", installDescription: "本机尚未安装 Claude CLI，点击右侧经 Anthropic 官方安装脚本一键安装（需已安装 Git for Windows）。",
+    },
+    ...extra,
+  });
+
+  const context = rawVm.createContext({
+    AbortController, DOMException, Event, Set, Map, JSON, Date, Object, Array, Number, String, Boolean, Math, Error, Promise,
+    setTimeout, clearTimeout,
+    window: { innerWidth: 1200, innerHeight: 800, visualViewport: null },
+    navigator: { platform: "Win32", userAgent: "" },
+    document, element, button,
+    icon: name => element("span", "ui-icon", name),
+    copyText: async () => true,
+    confirmAction: async () => true,
+    openSettingsPrompt: () => null,
+    createModalDialog: opts => {
+      const body = element("div", "ui-modal-body");
+      const foot = element("div", "ui-modal-foot");
+      const dialog = { opts, body, foot, open() { openedDialogs.push(dialog); }, close() { opts.onClose?.(); } };
+      return dialog;
+    },
+    mountInstanceApiSettings: () => ({ dispose() {} }),
+    connected: true, nativeConnectionVersion: 1,
+    session: { scope: "local", readOnly: false },
+    readCache: { remove: async () => {} },
+    loadModels: async () => [], refreshSkillCatalog: async () => {}, updateComposer: () => {},
+    privateInputScope: s => s?.scope || "",
+    activeInstanceId: () => "codex:local",
+    availableSessionInstances: () => liveInstances,
+    sessionInstances: liveInstances,
+    sessionInstanceEnabled: () => false,
+    loadSessionInstances: async () => { loadInstancesCalls += 1; liveInstances = getCatalog(); return { instances: liveInstances }; },
+    setInstanceDisplay: async () => {}, invalidateModelSettings: () => {},
+    selectedEffort: "", setSelectedEffort: () => {},
+    readMainComposerState: () => ({ selectedEffort: "" }),
+    sharedSettingsWritable: () => true,
+    sharedSettingsState: { epoch: "ep-1", instanceRevision: 1 },
+    subscribeSharedSettings: () => () => {},
+    notice: () => {},
+    api: async (path, payload) => {
+      apiCalls.push({ path, payload: JSON.parse(JSON.stringify(payload)) });
+      if (payload.instanceId === "claude:local") {
+        if (payload.operation === "install") {
+          if (installFailsNext) {
+            return makeClaudeResponse({
+              installResult: { ok: false, installed: false, version: null, path: "", message: "安装失败：网络超时", output: "Invoke-WebRequest: unable to connect" },
+            });
+          }
+          claudeInstalled = true;
+          return makeClaudeResponse({
+            installResult: { ok: true, installed: true, version: "2.1.336", path: "C:\\Users\\dev\\.local\\bin\\claude.exe", message: "已安装 Claude v2.1.336，现可开启「显示此实例」使用。", output: "" },
+          });
+        }
+        return makeClaudeResponse();
+      }
+      return {
+        ok: true, instanceId: payload.instanceId, backend: payload.instanceId.split(":")[0],
+        settingsEpoch: "ep-1", instanceRevision: 1, path: "C:\\Users\\dev\\.codex\\config.toml",
+        revision: "r1", preferenceRevision: "p1", readOnly: false, readOnlyReason: "", updated: false,
+        capabilities: {}, capabilityError: "", extraSettings: [],
+        settings: payload.instanceId.startsWith("codex")
+          ? { todo: null, memories: null, memoriesAllowTools: true, multiAgent: null, goals: null, persistentSideThreads: false, disableAutoUpdate: false }
+          : { hiddenModelIds: [], disableAutoUpdate: false },
+        runtime: {
+          installed: false, version: null, path: "", installSource: "未安装 · Windows 本机",
+          updateStrategy: "installable", latestVersion: null, hasUpdate: false, lastCheckedAtMs: null,
+          updating: false, blockedReason: "", externalReason: "", versionError: "",
+          autoUpdateDescription: "", installDescription: "本机尚未安装，点击右侧一键安装。",
+        },
+      };
+    },
+  });
+
+  rawVm.runInContext(
+    [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+    context,
+  );
+
+  const page = element("div", "appearance-settings-page");
+  document.body.append(page);
+  const mounted = context.mountInstanceSettingsPage({ page, section: "general" });
+  await mounted.show();
+
+  // 1) 默认三实例全部可选（即便均未安装）
+  const instSelect = page.querySelector("#settings-general-instance");
+  assert.deepEqual(instSelect.selectOptions.map(o => o.value), ["codex:local", "claude:local", "antigravity:local"]);
+  assert.ok(instSelect.selectOptions.every(o => !o.disabled), "会话实例页应允许选中所有未安装的本机默认实例");
+  assert.ok(instSelect.selectOptions.every(o => o.description === "未安装"));
+
+  // 切换到未安装的 Claude
+  instSelect.value = "claude:local";
+  instSelect.onchange();
+  await new Promise(r => setTimeout(r, 15));
+
+  // 2) 未安装态：显示此实例禁用、版本显示「未安装」+ 绿色「安装」标签、不渲染下方显示模型/常规设置空卡片
+  const displaySwitch = page.querySelector(".instance-settings-target").querySelector(".ui-switch");
+  assert.equal(displaySwitch.disabled, true, "未安装实例必须禁用「显示此实例」开关");
+  assert.equal(page.querySelector(".instance-version-number").textContent, "未安装");
+  const installBtn = page.querySelector("#settings-general-version-action");
+  assert.ok(installBtn.classList.contains("instance-version-tag--upgrade"));
+  assert.ok(installBtn.fullText().includes("安装"));
+  assert.deepEqual(page.querySelectorAll(".instance-settings-section-heading").map(n => n.fullText()), ["版本与升级"]);
+  assert.equal(page.querySelector("#settings-general-disableAutoUpdate"), null, "未安装时不展示禁用自动升级开关");
+
+  // 3) 安装失败 -> 显示「查看详情」弹窗与「重试安装」红色标签
+  installBtn.click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(apiCalls.at(-1).payload.operation, "install");
+  const detailLink = page.querySelector(".instance-version-inline-link");
+  assert.ok(detailLink);
+  detailLink.click();
+  assert.equal(openedDialogs.length, 1);
+  assert.match(openedDialogs[0].body.querySelector(".instance-upgrade-log-pre").textContent, /Invoke-WebRequest/);
+  const retryBtn = page.querySelector("#settings-general-version-action");
+  assert.ok(retryBtn.classList.contains("instance-version-tag--retry"));
+  assert.ok(retryBtn.fullText().includes("重试安装"));
+
+  // 4) 重试安装成功 -> 自动刷新实例目录、展示真实版本与路径、解锁「显示此实例」与完整配置卡片
+  installFailsNext = false;
+  const callsBefore = loadInstancesCalls;
+  retryBtn.click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.ok(loadInstancesCalls > callsBefore, "安装成功后必须强制刷新全局实例目录");
+  assert.equal(page.querySelector(".instance-version-number").textContent, "v2.1.336");
+  assert.equal(page.querySelector(".instance-path-tail").textContent, "\\claude.exe");
+  assert.equal(page.querySelector(".instance-settings-target").querySelector(".ui-switch").disabled, false, "安装完成后应解锁「显示此实例」开关");
+  assert.ok(page.querySelector("#settings-general-disableAutoUpdate"), "安装完成后应展示禁用自动升级开关");
+  assert.ok(page.querySelectorAll(".instance-settings-section-heading").map(n => n.fullText()).includes("显示模型"), "安装完成后应恢复完整实例配置卡片");
+
+  mounted.dispose();
+});
+
+test("会话实例多轮排查回归：冷启动未安装不持久化误启、安装中切实例不误报错、远程 updating 不锁死重读、命名/优化隐藏未安装槽位及 CSS 优先级", async () => {
+  const [instancesCode, catalogCode, badgeCode, buttonCode, switchCode, stateBlockCode,
+    menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode, styleCss] = await Promise.all([
+    readFile(new URL("../assets/harness/features/session/instances.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/session/instance-catalog.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+  const stripModule = code => code
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|class\b)/g, "");
+
+  // 1) CSS 优先级与交互状态核对（F10 / F11）
+  assert.match(styleCss, /\.instance-version-tag--busy,\.instance-version-tag\.instance-version-tag--busy:disabled\{[^}]*opacity:1;cursor:default\}/,
+    "busy 标签必须以更高优先级覆盖全局 button:disabled 的 opacity:.45");
+  assert.match(styleCss, /:root\[data-theme=light\] \.instance-version-tag--upgrade:active:not\(:disabled\)\{/,
+    "浅色主题绿色升级/安装标签必须具备独立 :active 规则，不被 :hover 覆盖");
+  assert.match(styleCss, /\.instance-path-copy:hover:not\(:disabled\)\{/,
+    "程序路径复制按钮必须提供 :hover 反馈");
+  assert.match(styleCss, /\.appearance-card \.appearance-field\.instance-path-row>\.appearance-field-copy\{flex:1 1 180px\}/,
+    "程序路径左侧说明列 flex-basis 优先级必须高于通用 .appearance-field-copy");
+
+  // 2) 冷启动未安装 Codex 迁移与 sessionInstanceEnabled 隔离（F1）
+  const savedPatches = [];
+  let creationId = "codex:local", creationBackend = "codex";
+  const coldCtx = rawVm.createContext({
+    Map, Set, Array, Object, String, Boolean, Number, JSON, Promise, DOMException,
+    appearance: { sessionTypes: { codex: true, claude: false, antigravity: false }, sessionInstances: null, sessionFilter: "all" },
+    sharedSettingsState: { ready: true, epoch: "ep-cold", settings: { sessionInstances: null } },
+    session: { device: { id: "dev-cold" }, scope: "local" },
+    nativeConnectionVersion: 1,
+    sidebar: null,
+    notice() {},
+    $: () => null,
+    element: () => ({ append() {}, replaceChildren() {}, dataset: {} }),
+    createSwitch: () => ({ dataset: {} }),
+    loadSidebar: async () => {},
+    renderSidebar() {},
+    updateComposer() {},
+    getMainPaneRef: () => null,
+    readMainSessionState: () => ({ creating: false, selectedId: null, thread: null }),
+    currentThreadDisplay: () => null,
+    conversationBackend: () => "codex",
+    privateInputScope: () => "local",
+    get creationInstanceId() { return creationId; },
+    setCreationInstanceId(v) { creationId = v; },
+    assignCreationBackend(v) { creationBackend = v; },
+    setCreationBackend(v) { creationId = v; },
+    sessionFilterValue: () => "all",
+    projectVisibleThreadCounts: new Map(),
+    saveSharedSettings: async patch => { savedPatches.push(patch); coldCtx.sharedSettingsState.settings.sessionInstances = { ...patch.sessionInstances }; coldCtx.appearance.sessionInstances = { ...patch.sessionInstances }; },
+    api: async () => ({
+      types: [{ id: "codex", label: "Codex" }, { id: "claude", label: "Claude" }, { id: "antigravity", label: "Antigravity" }],
+      instances: [
+        { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", distribution: "", user: "", executable: "", installed: false, ready: false, legacyDefault: false, status: "未安装" },
+        { id: "claude:local", backend: "claude", label: "Claude", environmentId: "local", distribution: "", user: "", executable: "C:\\claude.exe", installed: true, ready: true, legacyDefault: false, status: "可接入" },
+        { id: "antigravity:local", backend: "antigravity", label: "Antigravity", environmentId: "local", distribution: "", user: "", executable: "", installed: false, ready: false, legacyDefault: false, status: "未安装" },
+      ],
+    }),
+  });
+  rawVm.runInContext([instancesCode, catalogCode].map(stripModule).join("\n"), coldCtx);
+  // 模拟冷启动先跑了 applySessionPreferences（此时 sessionInstances 为空，触发了回退目录）
+  coldCtx.applySessionPreferences();
+  // 随后 /api/settings/environments 返回：codex:local 实际未安装
+  await coldCtx.loadSessionInstances(false);
+  assert.equal(coldCtx.sessionInstanceEnabled("codex:local"), false, "未安装的 codex:local 不得视为已启用");
+  assert.deepEqual([...coldCtx.enabledInstanceIds()], [], "未安装实例不得进入 enabledInstanceIds");
+  // 开启已安装的 claude:local 后，提交给服务端的 sessionInstances 中 codex:local 必须为 false
+  await coldCtx.setInstanceDisplay("claude:local", true);
+  assert.equal(savedPatches.at(-1).sessionInstances["codex:local"], false, "冷启动未安装 Codex 绝不能被持久化为 true");
+  assert.equal(savedPatches.at(-1).sessionInstances["claude:local"], true);
+  assert.equal(creationId, "claude:local", "新建会话默认目标必须从未安装 codex:local 切到已安装就绪的 claude:local");
+  // 即使历史偏好里强行残留 codex:local=true，未安装时 sessionInstanceEnabled 仍返回 false
+  coldCtx.appearance.sessionInstances["codex:local"] = true;
+  assert.equal(coldCtx.sessionInstanceEnabled("codex:local"), false, "历史偏好残留 true 也不得暴露未安装实例");
+
+  // 3) 安装中途切换实例不误触发 checkedResult 报错、远程 updating 不锁死重读、手动重读清除过期错误（F2 / F3 / F6 / F7）
+  class MiniNode {
+    constructor(tag, className = "", text = "") {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.nodeType = 1;
+      this.className = className;
+      this.children = [];
+      this.childNodes = [];
+      this.attributes = new Map();
+      this.dataset = {};
+      this.style = { setProperty() {}, removeProperty() {} };
+      this.listeners = new Map();
+      this.parentElement = null;
+      this.isConnected = this.tagName === "BODY";
+      this.disabled = false;
+      this.hidden = false;
+      this.value = "";
+      this.checked = false;
+      this.indeterminate = false;
+      this.classList = {
+        add: (...names) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); for (const n of names) if (n) s.add(n); this.className = [...s].join(" "); },
+        remove: (...names) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); for (const n of names) s.delete(n); this.className = [...s].join(" "); },
+        contains: n => this.className.split(/\s+/).filter(Boolean).includes(n),
+        toggle: (n, f) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); if (f ?? !s.has(n)) s.add(n); else s.delete(n); this.className = [...s].join(" "); return s.has(n); },
+      };
+      this._text = String(text ?? "");
+      if (this._text) this.childNodes.push({ nodeType: 3, textContent: this._text, parentElement: this });
+    }
+    get textContent() { return this.childNodes.length ? this.childNodes.map(c => c.textContent ?? "").join("") : this._text; }
+    set textContent(v) { this._text = String(v ?? ""); this.children = []; this.childNodes = this._text ? [{ nodeType: 3, textContent: this._text, parentElement: this }] : []; }
+    setConnected(s) { this.isConnected = s; for (const c of this.children) c.setConnected?.(s); }
+    append(...items) {
+      for (const item of items) {
+        if (item == null) continue;
+        const n = typeof item === "string" ? { nodeType: 3, textContent: item, parentElement: this } : item;
+        if (n.parentElement) { n.parentElement.children = n.parentElement.children.filter(c => c !== n); n.parentElement.childNodes = n.parentElement.childNodes.filter(c => c !== n); }
+        n.parentElement = this; this.childNodes.push(n);
+        if (n.nodeType === 1) { this.children.push(n); n.setConnected?.(this.isConnected); }
+      }
+    }
+    replaceChildren(...items) { for (const c of this.children) { c.parentElement = null; c.setConnected?.(false); } this.children = []; this.childNodes = []; this._text = ""; this.append(...items); }
+    addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, new Set()); this.listeners.get(t).add(fn); }
+    removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
+    dispatchEvent(e) { for (const fn of this.listeners.get(e.type) || []) fn(e); if (e.type === "change") this.onchange?.(e); }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
+    contains(t) { return this === t || this.children.some(c => c.contains?.(t)); }
+    closest() { return null; }
+    focus() {}
+    remove() { if (this.parentElement) { this.parentElement.children = this.parentElement.children.filter(c => c !== this); this.parentElement.childNodes = this.parentElement.childNodes.filter(c => c !== this); } this.parentElement = null; this.setConnected(false); }
+    getBoundingClientRect() { return { left: 0, top: 0, width: 280, height: 36, right: 280, bottom: 36 }; }
+    click() { if (this.disabled) return; this.onclick?.({ currentTarget: this, target: this, preventDefault() {}, stopPropagation() {} }); }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    querySelectorAll(sel) {
+      const out = [];
+      const match = n => sel.startsWith("#") ? n.id === sel.slice(1) : sel.startsWith(".") ? n.classList.contains(sel.slice(1)) : n.tagName.toLowerCase() === sel.toLowerCase();
+      const walk = n => { for (const c of n.children) { if (match(c)) out.push(c); walk(c); } };
+      walk(this);
+      return out;
+    }
+  }
+  const el = (tag, cls = "", text = "") => new MiniNode(tag, cls, text);
+  const btn = (label, title, onClick, cls = "") => { const n = el("button", cls, label); n.type = "button"; if (title) n.title = title; if (onClick) n.onclick = onClick; return n; };
+  const doc = { body: el("body"), activeElement: null, createElement: t => el(t), createTextNode: t => ({ nodeType: 3, textContent: String(t) }), addEventListener() {}, removeEventListener() {} };
+
+  let claudeInstalled = false;
+  let codexRemoteUpdating = true;
+  let readCallsDuringInstall = 0;
+  let installInFlight = false;
+  let resolveInstall = null;
+  const sharedListeners = new Set();
+  const notices = [];
+  const currentInstances = () => [
+    { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", distribution: "", user: "", home: "C:\\Users\\t", executable: "C:\\codex.exe", installed: true, ready: true },
+    { id: "claude:local", backend: "claude", label: "Claude", environmentId: "local", distribution: "", user: "", home: "C:\\Users\\t", executable: claudeInstalled ? "C:\\claude.exe" : "", installed: claudeInstalled, ready: claudeInstalled },
+  ];
+  const regCtx = rawVm.createContext({
+    AbortController, DOMException, Event, Map, Set, Array, Object, String, Boolean, Number, JSON, Promise, Error, Date, Math,
+    setTimeout, clearTimeout,
+    document: doc,
+    window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    element: el, button: btn,
+    icon: name => { const s = el("span", "ui-icon"); s.dataset.icon = name; return s; },
+    applyTextInput: i => i, createSearchInput: () => ({ wrap: el("div"), input: el("input") }), createUnitInput: () => ({ wrap: el("div"), input: el("input") }),
+    confirmAction: async () => true,
+    createModalDialog: () => ({ dialog: el("div"), body: el("div"), close() {} }),
+    openSettingsPrompt: () => ({ sync() {}, close() {} }),
+    copyText: async () => true,
+    getAllRegisteredConversationPanes: () => [], readMainComposerState: () => ({}),
+    connected: true, nativeConnectionVersion: 1,
+    session: { readOnly: false, device: { id: "dev-reg" }, capabilities: { sharedSettings: true } },
+    readCache: { get: async () => null, put: async () => {}, remove: async () => {} },
+    loadModels: async () => {}, refreshSkillCatalog() {}, updateComposer() {},
+    privateInputScope: () => "local",
+    activeInstanceId: () => "codex:local",
+    get sessionInstances() { return currentInstances(); },
+    availableSessionInstances: () => currentInstances(),
+    sessionInstanceEnabled: id => id === "codex:local",
+    loadSessionInstances: async () => ({ environments: [], instances: currentInstances() }),
+    setInstanceDisplay: async () => {},
+    invalidateModelSettings() {}, setSelectedEffort() {},
+    sharedSettingsState: { epoch: "ep-reg", instanceRevision: 1 },
+    sharedSettingsWritable: () => true,
+    subscribeSharedSettings: fn => { sharedListeners.add(fn); return () => sharedListeners.delete(fn); },
+    mountInstanceApiSettings: () => ({ dispose() {} }),
+    notice: (text, err = false) => notices.push({ text, err }),
+    api: async (path, payload = {}) => {
+      if (path !== "/api/settings/instance") return { ok: true };
+      const id = payload.instanceId;
+      const op = payload.operation || "read";
+      if (op === "read" && installInFlight) readCallsDuringInstall += 1;
+      if (op === "install" && id === "claude:local") {
+        installInFlight = true;
+        // 模拟后端在返回前先广播 instance_settings_changed
+        for (const fn of sharedListeners) fn({ instance: true, instanceId: "claude:local", epoch: "ep-reg", instanceRevision: 2 });
+        return new Promise(resolve => { resolveInstall = resolve; });
+      }
+      if (id === "codex:local") {
+        return {
+          ok: true, instanceId: "codex:local", backend: "codex", settingsEpoch: "ep-reg", instanceRevision: 1,
+          path: "C:\\config.toml", revision: "r1", preferenceRevision: "p1", readOnly: false, readOnlyReason: "",
+          settings: { todo: false, memories: false, multiAgent: false, goals: false, ultraReasoningEnabled: false, hiddenModelIds: [], disableAutoUpdate: false },
+          capabilities: {}, capabilityError: "", extraSettings: [],
+          models: [{ model: "gpt-5.4", displayName: "GPT-5.4" }],
+          runtime: {
+            installed: true, version: "0.170.0", path: "C:\\codex.exe", installSource: "npm · Windows 本机",
+            updateStrategy: "two-step", latestVersion: null, hasUpdate: false, lastCheckedAtMs: null,
+            updating: codexRemoteUpdating, blockedReason: "", externalReason: "", versionError: "",
+            autoUpdateDescription: "Codex 自动升级", installDescription: "",
+          },
+        };
+      }
+      return {
+        ok: true, instanceId: "claude:local", backend: "claude", settingsEpoch: "ep-reg", instanceRevision: 2,
+        path: "C:\\settings.json", revision: claudeInstalled ? "rc1" : "", preferenceRevision: "", readOnly: false, readOnlyReason: "",
+        settings: claudeInstalled ? { awaySummaryEnabled: false, promptSuggestionEnabled: null, hiddenModelIds: [], disableAutoUpdate: false } : {},
+        capabilities: {}, capabilityError: "", extraSettings: [],
+        models: claudeInstalled ? [{ model: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6" }] : [],
+        runtime: {
+          installed: claudeInstalled, version: claudeInstalled ? "2.1.336" : null, path: claudeInstalled ? "C:\\claude.exe" : "",
+          installSource: claudeInstalled ? "原生 CLI · Windows 本机" : "未安装 · Windows 本机",
+          updateStrategy: claudeInstalled ? "one-step" : "installable",
+          latestVersion: null, hasUpdate: false, lastCheckedAtMs: null,
+          updating: false, blockedReason: "", externalReason: "", versionError: "",
+          autoUpdateDescription: "", installDescription: "一键安装 Claude CLI。",
+        },
+      };
+    },
+  });
+  rawVm.runInContext(
+    [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+    regCtx,
+  );
+  const page = el("div", "appearance-settings-page");
+  doc.body.append(page);
+  const mounted = regCtx.mountInstanceSettingsPage({ page, section: "general" });
+  await mounted.show();
+
+  // F6: 远程 runtime.updating === true 时，「重新读取」必须保持可用（不死锁）
+  const reloadBtn = page.querySelectorAll("button").find(b => b.textContent.includes("重新读取"));
+  assert.ok(reloadBtn, "应渲染重新读取按钮");
+  assert.equal(reloadBtn.disabled, false, "远程 updating=true 不得禁用「重新读取」导致页面死锁");
+  codexRemoteUpdating = false;
+  reloadBtn.click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(page.querySelector("#settings-general-version-action").textContent, "检查更新");
+
+  // F2 + F3: 切到未安装的 claude:local 点击安装，中途切回 codex:local，安装完成后不得报 backend 不匹配错误，也不得在安装途中触发重复 read()
+  const instSelect = page.querySelector("#settings-general-instance");
+  instSelect.value = "claude:local";
+  instSelect.onchange();
+  await new Promise(r => setTimeout(r, 15));
+  const installBtn = page.querySelector("#settings-general-version-action");
+  installBtn.click();
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(readCallsDuringInstall, 0, "安装中途收到 instance_settings_changed 不得提前并发 read()");
+  // 切回 codex:local
+  instSelect.value = "codex:local";
+  instSelect.onchange();
+  await new Promise(r => setTimeout(r, 10));
+  // 此时 claude:local 安装成功返回
+  claudeInstalled = true;
+  installInFlight = false;
+  resolveInstall({
+    ok: true, instanceId: "claude:local", backend: "claude", settingsEpoch: "ep-reg", instanceRevision: 2,
+    path: "C:\\settings.json", revision: "rc1", preferenceRevision: "p2", readOnly: false, readOnlyReason: "",
+    settings: { awaySummaryEnabled: false, promptSuggestionEnabled: null, hiddenModelIds: [], disableAutoUpdate: false },
+    capabilities: {}, capabilityError: "", extraSettings: [],
+    models: [{ model: "claude-sonnet-4-6", displayName: "Claude Sonnet 4.6" }],
+    installResult: { ok: true, installed: true, version: "2.1.336", path: "C:\\claude.exe", message: "已安装 Claude v2.1.336。", output: "" },
+    runtime: {
+      installed: true, version: "2.1.336", path: "C:\\claude.exe", installSource: "原生 CLI · Windows 本机",
+      updateStrategy: "one-step", latestVersion: null, hasUpdate: false, lastCheckedAtMs: null,
+      updating: false, blockedReason: "", externalReason: "", versionError: "",
+      autoUpdateDescription: "Claude 自动升级", installDescription: "",
+    },
+  });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(notices.some(n => n.err && n.text.includes("无法确认")), false, "安装中途切去其他实例时 checkedResult 不得误报 backend 不匹配");
+  // 切回 claude:local 应已解锁为已安装态，没有假“重试升级”
+  instSelect.value = "claude:local";
+  instSelect.onchange();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(page.querySelector(".instance-version-number").textContent, "v2.1.336");
+  assert.equal(page.querySelector("#settings-general-version-action").textContent, "检查并升级");
+  assert.equal(instSelect.selectOptions.find(o => o.value === "claude:local").description, "v2.1.336");
+
+  mounted.dispose();
+
+  // 4) R2-F1 + R2-F7: dialog.js 悬停预读对 null 免疫；remote-settings.js 在全未安装后安装 claude:local 返回指令页自动切换至已安装项
+  const dialogCode = await readFile(new URL("../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8");
+  assert.match(dialogCode, /Promise\.resolve\(prepare\(\)\)\.catch/, "全未安装时悬停权限/指令入口不得因 null.catch 抛未捕获异常");
+  let instrClaudeInstalled = false;
+  const instrH = instructionSettingsHarness(async (path, body) => {
+    if (path.endsWith("environments")) return {
+      environments: [{ id: "local", user: "", executables: instrClaudeInstalled ? { claude: "C:\\claude.exe" } : {} }],
+      instances: [
+        { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", user: "", installed: false },
+        { id: "claude:local", backend: "claude", label: "Claude", environmentId: "local", user: "", installed: instrClaudeInstalled },
+      ],
+    };
+    assert.equal(body.instanceId, "claude:local");
+    return { content: "Claude 指令\n", revision: "rc-1", exists: true, path: "C:\\CLAUDE.md" };
+  });
+  const instrPage = instrH.mount();
+  await instrPage.settings.show("instructions");
+  assert.equal(instrPage.get("instruction-instance").value, "", "全部未安装时自定义指令实例选择器应为空而非回落禁用 Codex");
+  assert.equal(instrPage.get("instruction-instance").selectOptions.find(o => o.value === "codex:local").disabled, true);
+  assert.equal(instrPage.get("instruction-instance").selectOptions.find(o => o.value === "codex:local").description, "未安装");
+  // 安装 claude:local 后重新进入自定义指令页，自动从未安装的 codex:local 切到刚安装的 claude:local
+  instrClaudeInstalled = true;
+  await instrPage.settings.show("instructions");
+  assert.equal(instrPage.get("instruction-instance").value, "claude:local", "安装 claude:local 后返回自定义指令页应自动切至已安装实例");
+  assert.equal(instrPage.get("instruction-content").value, "Claude 指令\n");
+  instrPage.settings.dispose();
+
+  // 5) 架构收口回归：:where() 禁用悬停降权、select 全禁用空选不回落禁用项、abortInstanceSettingsRead 与 syncInstanceCatalogAndStore
+  assert.match(styleCss, /:where\(button:disabled:hover[^\n{]*:not\(\.instance-version-tag\)\):not\(\.ui-segmented-item\)\{background:transparent\}/,
+    "全局禁用悬停透明规则应经 :where() 降权并排除 .instance-version-tag，避免悬停 busy 标签时背景透明");
+  assert.match(styleCss, /\nbutton:disabled\{opacity:\.45;cursor:not-allowed\}/,
+    "全局 button:disabled 应保持 (0,1,1) 覆盖 button,select{cursor:pointer}，同时由 .instance-version-tag.instance-version-tag--busy:disabled 覆盖");
+  assert.deepEqual(
+    coldCtx.installedSessionInstances([
+      { id: "codex:local", installed: false },
+      { id: "claude:local", installed: true },
+      { id: "claude:wsl:1" },
+    ]).map(item => item.id),
+    ["claude:local", "claude:wsl:1"],
+    "installedSessionInstances 领域视图应统一过滤未安装本机默认槽位",
+  );
+  const selHarness = selectComponentHarness();
+  const emptySel = selHarness.selectControl("all-disabled-select", "全部未安装", [
+    { value: "codex:local", label: "Codex", disabled: true },
+    { value: "claude:local", label: "Claude", disabled: true },
+  ], "");
+  assert.equal(emptySel.value, "", "全部选项均禁用且当前值为空时不得回落选中已禁用项");
+  emptySel.selectAllowEmpty = true;
+  selHarness.setSelectValue(emptySel, "");
+  assert.equal(emptySel.value, "");
+  assert.equal(emptySel.children[0].textContent, "尚未选择");
+  // syncInstanceCatalogAndStore 在目录缺失目标实例或含 error 时必须返回 synced: false
+  const missingSync = await regCtx.syncInstanceCatalogAndStore("missing:local", "general", { ok: true }, { expectedInstalled: true });
+  assert.equal(missingSync.synced, false, "目录同步后目标实例缺失时 synced 必须为 false");
 });

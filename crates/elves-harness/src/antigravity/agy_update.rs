@@ -42,7 +42,7 @@ use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::acp::EnvConfig;
-use super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV;
+pub(crate) use super::quota_tui::{AGY_DISABLE_AUTO_UPDATE_ENV, AGY_DISABLE_AUTO_UPDATE_VALUE};
 
 /// 更新成功或已是最新后，隔多久再检查一次。官方发版以天为单位，每天一次足够，且每次启动程序还会再查一次。
 const RECHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -70,6 +70,8 @@ pub(super) enum Trigger {
     Startup,
     /// 之后到期的空闲检查。
     Idle,
+    /// 用户在「设置 → 会话实例」手动触发的升级。
+    Manual,
 }
 
 impl Trigger {
@@ -77,15 +79,29 @@ impl Trigger {
         match self {
             Self::Startup => "startup",
             Self::Idle => "idle",
+            Self::Manual => "manual",
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum UpdateOutcome {
+pub(crate) enum UpdateOutcome {
     UpToDate,
     Updated,
     Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ManualUpdateOutcome {
+    pub outcome: UpdateOutcome,
+    pub output: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ManualUpdateBlocked {
+    Updating,
+    SessionRunning(usize),
+    Unauthorized(crate::ApiError),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -132,7 +148,7 @@ pub(super) enum LeaseKind {
 
 /// Elves 启动的 agy 进程在其整个生命周期内持有的登记：只计数，不加锁，取得它永远不会等待、不会失败。
 /// 更新据此判断“有没有 agy 在运行”，有就让路。
-pub(super) struct AgyProcessLease {
+pub(crate) struct AgyProcessLease {
     instance_id: String,
     kind: LeaseKind,
 }
@@ -173,9 +189,13 @@ pub(super) fn lease(config: &EnvConfig) -> AgyProcessLease {
     AgyProcessLease::new(config, LeaseKind::Session)
 }
 
-/// 登记一个后台辅助 agy 进程（额度监控与探测、模型目录探测）：不算会话活动。
-pub(super) fn lease_helper(config: &EnvConfig) -> AgyProcessLease {
+/// 登记一个后台辅助 agy 进程（额度监控与探测、模型目录探测、版本探测）：不算会话活动。
+pub(crate) fn lease_helper(config: &EnvConfig) -> AgyProcessLease {
     AgyProcessLease::new(config, LeaseKind::Helper)
+}
+
+pub(crate) fn session_leases_count(instance_id: &str) -> usize {
+    with_state(instance_id, |state| state.session_leases)
 }
 
 fn is_updating(instance_id: &str) -> bool {
@@ -531,40 +551,156 @@ pub(super) fn classify_update_output(output: &str, exited_ok: bool) -> UpdateOut
     })
 }
 
+/// 用户在设置页手动触发的 `agy update`：保留完整命令行输出供失败详情查看，
+/// 仍严格遵守“绝不强杀运行中会话”的租约保护（空闲会话与辅助终端由调用方先行回收），
+/// 并在进程派发点复核动态访问策略与设备授权，避免只读/撤销会话执行本机升级。
+pub(crate) async fn run_manual_update(
+    config: &EnvConfig,
+    authorization: &crate::HarnessAuthorization,
+) -> Result<ManualUpdateOutcome, ManualUpdateBlocked> {
+    authorization
+        .check()
+        .await
+        .map_err(|err| ManualUpdateBlocked::Unauthorized(crate::authorization_error(err)))?;
+    let instance_id = config.instance_id();
+    let check_start = with_state(&instance_id, |state| {
+        if state.updating {
+            return Err(ManualUpdateBlocked::Updating);
+        }
+        if state.session_leases > 0 {
+            return Err(ManualUpdateBlocked::SessionRunning(state.session_leases));
+        }
+        state.updating = true;
+        Ok(())
+    });
+    check_start?;
+    let mut guard = UpdatingGuard {
+        instance_id: &instance_id,
+        finished: false,
+    };
+    let (outcome, raw_output) = match run_update_inner(config, Some(authorization)).await {
+        Ok(pair) => pair,
+        Err(UpdateInnerError::Unauthorized(api_err)) => {
+            // 鉴权/只读拒绝不属于升级命令失败，不累加退避失败次数，交由 UpdatingGuard 复位 updating。
+            return Err(ManualUpdateBlocked::Unauthorized(api_err));
+        }
+        Err(UpdateInnerError::Failed(error)) => {
+            let msg = format!("{error:#}");
+            (UpdateOutcome::Failed(msg.clone()), msg)
+        }
+    };
+    with_state(&instance_id, |state| {
+        let retry_after = if matches!(outcome, UpdateOutcome::Failed(_)) {
+            state.failures += 1;
+            retry_delay(state.failures)
+        } else {
+            state.failures = 0;
+            RECHECK_INTERVAL
+        };
+        state.updating = false;
+        state.next_attempt = Some(Instant::now() + retry_after);
+        state.blocked_since = None;
+        state.blocked_logged = false;
+    });
+    guard.finished = true;
+    let (result, message) = match &outcome {
+        UpdateOutcome::UpToDate => ("upToDate", String::new()),
+        UpdateOutcome::Updated => ("updated", String::new()),
+        UpdateOutcome::Failed(message) => ("failed", message.clone()),
+    };
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "harness.antigravity_update",
+        json!({
+            "instanceId": instance_id,
+            "trigger": Trigger::Manual.label(),
+            "result": result,
+            "message": message,
+        }),
+    );
+    Ok(ManualUpdateOutcome {
+        outcome,
+        output: raw_output,
+    })
+}
+
+enum UpdateInnerError {
+    Unauthorized(crate::ApiError),
+    Failed(anyhow::Error),
+}
+
 async fn run_update(config: &EnvConfig) -> UpdateOutcome {
-    match run_update_inner(config).await {
-        Ok(outcome) => outcome,
-        Err(error) => UpdateOutcome::Failed(format!("{error:#}")),
+    match run_update_inner(config, None).await {
+        Ok((outcome, _)) => outcome,
+        Err(UpdateInnerError::Failed(error)) => UpdateOutcome::Failed(format!("{error:#}")),
+        Err(UpdateInnerError::Unauthorized(err)) => UpdateOutcome::Failed(err.message),
     }
 }
 
-async fn run_update_inner(config: &EnvConfig) -> anyhow::Result<UpdateOutcome> {
-    let mut command = update_command(config)?;
+async fn run_update_inner(
+    config: &EnvConfig,
+    authorization: Option<&crate::HarnessAuthorization>,
+) -> Result<(UpdateOutcome, String), UpdateInnerError> {
+    let mut command = update_command(config).map_err(UpdateInnerError::Failed)?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command.spawn().context("无法启动 agy update")?;
-    let stdout = child.stdout.take().context("agy update stdout 不可用")?;
-    let stderr = child.stderr.take().context("agy update stderr 不可用")?;
+    let mut child = if let Some(auth) = authorization {
+        let permit = auth
+            .prepare_dispatch()
+            .await
+            .map_err(|err| UpdateInnerError::Unauthorized(crate::authorization_error(err)))?;
+        let mut spawn_result: Option<anyhow::Result<tokio::process::Child>> = None;
+        permit
+            .commit(|| {
+                spawn_result = Some(command.spawn().context("无法启动 agy update"));
+                Ok(())
+            })
+            .map_err(|err| UpdateInnerError::Unauthorized(crate::authorization_error(err)))?;
+        spawn_result
+            .expect("permit.commit ran closure")
+            .map_err(UpdateInnerError::Failed)?
+    } else {
+        command
+            .spawn()
+            .context("无法启动 agy update")
+            .map_err(UpdateInnerError::Failed)?
+    };
+    let stdout = child
+        .stdout
+        .take()
+        .context("agy update stdout 不可用")
+        .map_err(UpdateInnerError::Failed)?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("agy update stderr 不可用")
+        .map_err(UpdateInnerError::Failed)?;
     let finished = tokio::time::timeout(UPDATE_TIMEOUT, async {
         let (out, err) = tokio::join!(read_limited(stdout), read_limited(stderr));
         let status = child.wait().await?;
-        anyhow::Ok((format!("{out}\n{err}"), status.success()))
+        let combined = [out.trim(), err.trim()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::Ok((combined, status.success()))
     })
     .await;
     match finished {
         Ok(result) => {
-            let (output, exited_ok) = result?;
-            Ok(classify_update_output(&output, exited_ok))
+            let (output, exited_ok) = result.map_err(UpdateInnerError::Failed)?;
+            let outcome = classify_update_output(&output, exited_ok);
+            Ok((outcome, output))
         }
         Err(_) => {
             let _ = child.start_kill();
-            Ok(UpdateOutcome::Failed(format!(
+            let msg = format!(
                 "agy update 超过 {} 分钟仍未完成，已取消",
                 UPDATE_TIMEOUT.as_secs() / 60
-            )))
+            );
+            Ok((UpdateOutcome::Failed(msg.clone()), msg))
         }
     }
 }

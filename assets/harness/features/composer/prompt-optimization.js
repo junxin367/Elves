@@ -21,7 +21,7 @@ import { getAllRegisteredConversationPanes } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
-import { availableSessionInstances } from "../session/instances.js";
+import { availableSessionInstances, installedSessionInstances } from "../session/instances.js";
 import { readCachedInstanceModels } from "../session/thread-cache.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
 
@@ -38,8 +38,10 @@ const STYLE_DEFINITIONS = [
 ];
 
 function supportedInstancesFrom(list) {
-  return (Array.isArray(list) ? list : [])
-    .filter(item => item && typeof item.id === "string" && SUPPORTED_OPTIMIZATION_BACKENDS.has(item.backend));
+  const installed = typeof installedSessionInstances === "function"
+    ? installedSessionInstances(list)
+    : (Array.isArray(list) ? list : []).filter(item => item && typeof item.id === "string" && item.installed !== false);
+  return installed.filter(item => SUPPORTED_OPTIMIZATION_BACKENDS.has(item.backend));
 }
 
 function modelRowId(row) {
@@ -619,11 +621,15 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
       epoch = sharedSettingsState.epoch;
       draft = mergePromptOptimizationSettings(defaults, base.promptOptimization);
 
+      const hasEnvCatalog = Array.isArray(envResult?.instances);
       const discovered = supportedInstancesFrom(envResult?.instances);
-      instances = discovered.length ? discovered : supportedInstancesFrom(availableSessionInstances());
-      // 若目录接口未返回且尚未发现实例，保留默认 Codex 占位以便明确展示状态。
-      if (!instances.some(item => item.id === DEFAULT_OPTIMIZATION_INSTANCE_ID)) {
-        const cachedCodex = availableSessionInstances().find(item => item.id === DEFAULT_OPTIMIZATION_INSTANCE_ID);
+      instances = hasEnvCatalog ? discovered : supportedInstancesFrom(availableSessionInstances());
+      // 仅在目录接口未返回实例数组时，才允许从本地已安装缓存补充默认 Codex 占位，避免覆盖后端返回的 installed: false。
+      if (!hasEnvCatalog && !instances.some(item => item.id === DEFAULT_OPTIMIZATION_INSTANCE_ID)) {
+        const installedCached = typeof installedSessionInstances === "function"
+          ? installedSessionInstances()
+          : availableSessionInstances().filter(item => item && item.installed !== false);
+        const cachedCodex = installedCached.find(item => item.id === DEFAULT_OPTIMIZATION_INSTANCE_ID);
         if (cachedCodex) instances.unshift(cachedCodex);
       }
 
@@ -634,10 +640,15 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
         disabled: !item.ready || !!item.error,
       }));
       if (draft.instanceId && !instanceChoices.some(option => option.value === draft.instanceId)) {
+        const allCatalog = hasEnvCatalog ? envResult.instances : availableSessionInstances();
+        const known = allCatalog.find(item => item && item.id === draft.instanceId);
+        const fallbackLabel = known?.installed === false
+          ? `${known.label || draft.instanceId}（未安装）`
+          : `${known?.label || draft.instanceId}（暂不可用）`;
         instanceChoices.unshift({
           value: draft.instanceId,
-          label: `${draft.instanceId}（暂不可用）`,
-          icon: draft.instanceId.startsWith("claude:") ? "claude" : "codex",
+          label: fallbackLabel,
+          icon: known?.backend || (draft.instanceId.startsWith("claude:") ? "claude" : "codex"),
           disabled: true,
         });
       }

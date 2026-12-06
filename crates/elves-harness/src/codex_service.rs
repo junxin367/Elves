@@ -476,6 +476,35 @@ async fn discover_candidates() -> Vec<Candidate> {
     candidates
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedCodexRuntime {
+    pub path: PathBuf,
+    pub version: Option<crate::cli_wrapper::CodexCliVersion>,
+}
+
+/// 返回 Codex 引擎实际优先选中的运行时路径与版本（与 `spawn_service` 保持同一候选排序规则，
+/// 避免设置页显示 `PATH` 首项而与实际运行的 `OpenAI\Codex\bin` 或新版 CLI 不一致）。
+pub(crate) async fn selected_runtime() -> Option<SelectedCodexRuntime> {
+    let candidates = discover_candidates().await;
+    if let Some(best) = candidates
+        .into_iter()
+        .find(|candidate| candidate.path.is_file() || candidate.version.is_some())
+    {
+        return Some(SelectedCodexRuntime {
+            path: best.path,
+            version: best.version,
+        });
+    }
+    crate::codex_server::running_for_settings().map(|server| {
+        let version = crate::cli_wrapper::parse_codex_cli_version(&server.cli_version)
+            .or_else(|| crate::cli_wrapper::probe_codex_cli_version(&server.cli_path));
+        SelectedCodexRuntime {
+            path: server.cli_path,
+            version,
+        }
+    })
+}
+
 fn compare_candidates(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
     match (&left.version, &right.version) {
         (Some(left), Some(right)) => crate::cli_wrapper::compare_codex_versions(right, left),

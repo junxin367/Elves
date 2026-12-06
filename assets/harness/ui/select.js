@@ -12,7 +12,8 @@ export function createSelectComponent({ element, icon, button, togglePopup, open
     const selected = node.selectOptions.find(option => option.value === value)
       || (node.selectAllowEmpty && value === "" ? null
         : node.selectOptions.find(option => option.value === "")
-          || node.selectOptions.find(option => !option.disabled) || node.selectOptions[0]);
+          || node.selectOptions.find(option => !option.disabled)
+          || (value === "" ? null : node.selectOptions[0]));
     node.value = selected?.value ?? "";
     const label = selected?.label || (node.selectAllowEmpty ? "尚未选择" : "暂无可用选项");
     node.setAttribute("aria-description", `当前选择：${label}`);

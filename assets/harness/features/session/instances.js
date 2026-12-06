@@ -56,6 +56,12 @@ export function availableSessionInstances() {
   }
   return fallback;
 }
+// 领域视图：除「会话实例」安装管理页外，其余设置与业务入口统一经此 selector 过滤未安装的本机默认槽位。
+export function installedSessionInstances(list = availableSessionInstances()) {
+  return (Array.isArray(list) ? list : []).filter(
+    instance => instance && typeof instance.id === "string" && instance.installed !== false
+  );
+}
 export function conversationInstanceId(value) {
   if (value?.instanceId) return value.instanceId;
   const backend = conversationBackend(value);
@@ -66,8 +72,10 @@ export function conversationInstanceId(value) {
   if (matched) return matched;
   if (backend === "codex") return "codex:local";
   // Antigravity 等无 legacyDefault 的后端，在会话详情尚未加载且缺少显式 instanceId 时，
-  // 优先匹配该后端已启用的实例，避免误判为未启用而阻断模型加载与输入区。
+  // 优先匹配该后端已启用或已安装的实例，避免命中未安装的默认本机槽位而阻断模型加载与输入区。
   return instances.find(instance => instance.backend === backend && sessionInstanceEnabled(instance.id))?.id
+    || instances.find(instance => instance.backend === backend && instance.ready)?.id
+    || instances.find(instance => instance.backend === backend && instance.installed !== false)?.id
     || instances.find(instance => instance.backend === backend)?.id
     || "";
 }
@@ -78,9 +86,11 @@ export function activeInstanceId() {
   return readMainSessionState().creating ? creationInstanceId : conversationInstanceId(display || { id: readMainSessionState().selectedId });
 }
 export function sessionInstanceEnabled(id, preferences = appearance) {
+  const instance = availableSessionInstances().find(value => value.id === id);
+  // 未安装的本机默认槽位不得在侧栏筛选、新建会话或已启用实例列表中透出，即使历史共享设置里曾残留 true。
+  if (instance?.installed === false) return false;
   if (preferences.sessionInstances && typeof preferences.sessionInstances === "object")
     return preferences.sessionInstances[id] === true;
-  const instance = availableSessionInstances().find(value => value.id === id);
   return !!instance?.legacyDefault && preferences.sessionTypes?.[instance.backend] === true;
 }
 export function enabledInstanceIds() {
@@ -91,10 +101,11 @@ function sessionBackendEnabled(backend) {
   return availableSessionInstances().some(instance => instance.backend === backend && sessionInstanceEnabled(instance.id));
 }
 export function migrateSessionInstances(preferences, instances) {
-  // 旧类型开关仅迁移到原默认实例；新发现的同类型实例保持关闭，各实例允许全部关闭。
+  // 旧类型开关仅迁移到原默认实例；新发现的同类型实例与未安装默认槽位保持关闭，各实例允许全部关闭。
   if (preferences.sessionInstances && typeof preferences.sessionInstances === "object") return false;
   preferences.sessionInstances = Object.fromEntries(instances.map(instance =>
-    [instance.id, instance.legacyDefault === true && preferences.sessionTypes?.[instance.backend] === true]));
+    [instance.id, instance.installed !== false && instance.legacyDefault === true
+      && preferences.sessionTypes?.[instance.backend] === true]));
   return true;
 }
 const claudeRecapDefaultWarnings = new Map();

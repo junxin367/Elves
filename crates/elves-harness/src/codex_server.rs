@@ -750,29 +750,51 @@ fn process_identity(_process_id: u32) -> Option<(u64, PathBuf)> {
 
 #[cfg(windows)]
 fn terminate_same_process(process_id: u32, created: u64) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        TerminateProcess,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
+    const STILL_ACTIVE: u32 = 259;
+    const TERMINATE_WAIT_MS: u32 = 5000;
     unsafe {
         let Ok(handle) = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
             false,
             process_id,
         ) else {
-            return false;
+            // 进程已在 OpenProcess 前退出或 PID 被复用为其他进程时视为已停止。
+            return !process_identity(process_id).is_some_and(|(c, _)| c == created);
         };
         let mut start = FILETIME::default();
         let mut end = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
-        let matched = GetProcessTimes(handle, &mut start, &mut end, &mut kernel, &mut user).is_ok()
+        let got_times =
+            GetProcessTimes(handle, &mut start, &mut end, &mut kernel, &mut user).is_ok();
+        let matched = got_times
             && ((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
                 == created;
-        let terminated = matched && TerminateProcess(handle, 0).is_ok();
+        let stopped = if !got_times {
+            false
+        } else if !matched {
+            // PID 已被新进程复用，原目标进程已不在，不误杀新进程。
+            true
+        } else {
+            let mut code = 0u32;
+            let already_exited =
+                GetExitCodeProcess(handle, &mut code).is_ok() && code != STILL_ACTIVE;
+            if already_exited {
+                true
+            } else {
+                // Windows TerminateProcess 是异步的，且对已在退出中的进程可能返回 ACCESS_DENIED；
+                // 经 WaitForSingleObject 等待内核完成退出并释放可执行文件句柄，避免升级 EBUSY 或后续 alive() 误报 409。
+                let _ = TerminateProcess(handle, 0);
+                WaitForSingleObject(handle, TERMINATE_WAIT_MS) == WAIT_OBJECT_0
+            }
+        };
         let _ = CloseHandle(handle);
-        terminated
+        stopped
     }
 }
 

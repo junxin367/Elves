@@ -133,9 +133,26 @@ pub fn default_user_runtime_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if cfg!(windows) {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            // OpenAI 官方 Windows 独立安装脚本（chatgpt.com/codex/install.ps1）默认安装至
+            // %LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe；一并纳入候选，使一键安装后无需重启 Elves 即可识别。
+            candidates.extend(codex_runtime_candidates_from_bin(
+                &local_app_data
+                    .join("Programs")
+                    .join("OpenAI")
+                    .join("Codex")
+                    .join("bin"),
+            ));
             candidates.extend(codex_runtime_candidates_from_bin(
                 &local_app_data.join("OpenAI").join("Codex").join("bin"),
             ));
+        }
+    }
+    if let Some(dirs) = directories::BaseDirs::new() {
+        let local_bin = dirs.home_dir().join(".local").join("bin");
+        if cfg!(windows) {
+            candidates.push(local_bin.join("codex.exe"));
+        } else {
+            candidates.push(local_bin.join("codex"));
         }
     }
     candidates.retain(|path| !is_desktop_codex_path(path));

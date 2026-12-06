@@ -19,6 +19,8 @@ use super::{ApiError, Device, HarnessAuthorization, WebState};
 mod options;
 #[path = "instance_settings_api.rs"]
 mod api_config;
+#[path = "instance_runtime.rs"]
+pub(crate) mod runtime;
 
 pub(crate) use api_config::is_claude_api_mode;
 pub(super) use api_config::{api_settings, api_settings_read_value};
@@ -52,8 +54,6 @@ type HelpCache = BTreeMap<String, (Instant, String)>;
 static CLAUDE_HELP: OnceLock<Mutex<HelpCache>> = OnceLock::new();
 type CapabilityCache = BTreeMap<String, (Instant, Value)>;
 static CLAUDE_OPTIONS: OnceLock<Mutex<CapabilityCache>> = OnceLock::new();
-type AgyVersionCache = BTreeMap<String, (Instant, Result<(u64, u64, u64), String>)>;
-static ANTIGRAVITY_VERSION: OnceLock<Mutex<AgyVersionCache>> = OnceLock::new();
 
 // 用户要求核对真实 Claude 实例；与 WSL 配置写入程序的布尔键白名单保持一致，不探测任意用户键。
 const CLAUDE_BOOLEAN_OPTIONS: &[&str] = &[
@@ -73,6 +73,43 @@ fn preferences(directory: &Path) -> Result<(Value, String), ApiError> {
         return Err(ApiError::new(422, "实例偏好文件格式无效，未覆盖原文件"));
     }
     Ok((value, revision))
+}
+
+/// 返回用户在「设置 → 会话实例」里已开启「禁用自动升级」的实例 ID 集合（用于 Antigravity 后台更新调度跳过）。
+pub(crate) fn disabled_auto_update_instances(directory: &Path) -> std::collections::HashSet<String> {
+    let Ok((value, _)) = preferences(directory) else {
+        return std::collections::HashSet::new();
+    };
+    value["instances"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, entry)| entry["disableAutoUpdate"] == true)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+fn parse_disable_auto_update_pref(value: &Value) -> Result<bool, ApiError> {
+    match value {
+        Value::Null => Ok(false),
+        Value::Bool(disabled) => Ok(*disabled),
+        _ => Err(ApiError::new(422, "禁用自动升级配置无效，请重新读取实例设置")),
+    }
+}
+
+fn parse_claude_disable_auto_updater(document: &Value) -> bool {
+    match &document["env"]["DISABLE_AUTOUPDATER"] {
+        Value::Bool(v) => *v,
+        Value::Number(n) => n.as_i64().is_some_and(|v| v != 0),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+                && !trimmed.eq_ignore_ascii_case("no")
+        }
+        _ => false,
+    }
 }
 
 fn hidden_model_ids(value: &Value) -> Result<Vec<String>, ApiError> {
@@ -569,77 +606,16 @@ pub(super) fn antigravity_auto_compact_override(
     }))
 }
 
+#[cfg(test)]
 fn parse_semver(text: &str) -> Option<(u64, u64, u64)> {
-    for token in text.split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '(' | ')')) {
-        let candidate = token.trim().trim_start_matches(['v', 'V']);
-        let core = candidate.split(['-', '+']).next().unwrap_or("");
-        let mut parts = core.split('.');
-        let (Some(a), Some(b), Some(c), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if let (Ok(major), Ok(minor), Ok(patch)) =
-            (a.parse::<u64>(), b.parse::<u64>(), c.parse::<u64>())
-        {
-            return Some((major, minor, patch));
-        }
-    }
-    None
+    runtime::parse_semver_tuple(text)
 }
 
 async fn antigravity_version(
     config: &super::antigravity::acp::EnvConfig,
-) -> Result<(u64, u64, u64), String> {
-    let key = format!("{}:{}", config.instance_id(), config.executable);
-    let cache = ANTIGRAVITY_VERSION.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Some((at, result)) = cache.lock().await.get(&key)
-        && at.elapsed() < Duration::from_secs(60)
-    {
-        return result.clone();
-    }
-    if let Err(err) = config.validate() {
-        return Err(err.to_string());
-    }
-    #[cfg(test)]
-    if config.executable == "/fixture/agy" {
-        return Ok(ANTIGRAVITY_MIN_AUTO_COMPACT_VERSION);
-    }
-    let command = if config.is_local() {
-        let mut cmd = crate::process::hidden_tokio_command(&config.executable);
-        cmd.arg("--version");
-        cmd
-    } else {
-        let mut cmd = crate::process::hidden_tokio_command("wsl.exe");
-        cmd.args([
-            "--distribution",
-            &config.distribution,
-            "--user",
-            &config.user,
-            "--cd",
-            "~",
-            "--exec",
-            "/bin/bash",
-            "-lc",
-            "exec \"$@\"",
-            "--",
-            &config.executable,
-            "--version",
-        ]);
-        cmd
-    };
-    let result = match super::preferences::output(command).await {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            parse_semver(&text).ok_or_else(|| "Antigravity CLI 版本输出无法识别".to_owned())
-        }
-        Err(err) => Err(err.message),
-    };
-    cache
-        .lock()
-        .await
-        .insert(key, (Instant::now(), result.clone()));
-    result
+    force: bool,
+) -> Result<((u64, u64, u64), String), String> {
+    runtime::probe_antigravity_version(config, force).await
 }
 
 fn parse_env_u64(env: &Value, key: &str) -> Option<u64> {
@@ -1557,17 +1533,21 @@ fn general_view(backend: &str, document: &Value) -> Result<Value, ApiError> {
             Some(disabled) => json!(!disabled),
             None => json!(true),
         };
+        let check_update = optional_bool(&document["check_for_update_on_startup"])?;
+        let disable_auto_update = check_update.as_bool() == Some(false);
         Ok(json!({
             "todo":optional_bool(&document["tools"]["update_plan"]["enabled"])?,
             "memories":optional_bool(&document["features"]["memories"])?,
             "memoriesAllowTools":memories_allow_tools,
             "multiAgent":agents,
-            "goals":optional_bool(&document["features"]["goals"])?
+            "goals":optional_bool(&document["features"]["goals"])?,
+            "disableAutoUpdate":disable_auto_update
         }))
     } else {
         Ok(json!({
             "awaySummaryEnabled":optional_bool(&document["awaySummaryEnabled"])?,
-            "promptSuggestionEnabled":optional_bool(&document["promptSuggestionEnabled"])?
+            "promptSuggestionEnabled":optional_bool(&document["promptSuggestionEnabled"])?,
+            "disableAutoUpdate":parse_claude_disable_auto_updater(document)
         }))
     }
 }
@@ -1645,6 +1625,24 @@ fn updated_native(
                 set_toml(document.as_item_mut(), &["model_context_window"], replacement)?;
                 continue;
             }
+            if section == "general" && key == "disableAutoUpdate" {
+                // 用户要求（2026-12-06）：Codex 禁用自动升级写入原生 check_for_update_on_startup = false，
+                // 关闭开关时移除该键恢复原生默认（true）。
+                let disabled = value
+                    .as_bool()
+                    .ok_or_else(|| ApiError::new(400, "禁用自动升级开关必须为布尔值"))?;
+                let replacement = if disabled {
+                    Some(toml_edit::Value::from(false))
+                } else {
+                    None
+                };
+                set_toml(
+                    document.as_item_mut(),
+                    &["check_for_update_on_startup"],
+                    replacement,
+                )?;
+                continue;
+            }
             if section == "general" && key == "memoriesAllowTools" {
                 // 允许工具聊天生成记忆与 Codex 官方字段 memories.disable_on_external_context 语义相反，
                 // 写入时同步清理旧别名 memories.no_memories_if_mcp_or_web_search，避免双键冲突。
@@ -1703,10 +1701,11 @@ fn updated_native(
         let root = document.as_object_mut().unwrap();
         if (changes.contains_key("autoCompactPercent")
             || changes.contains_key("contextWindow")
-            || changes.contains_key("promptCacheTtl"))
+            || changes.contains_key("promptCacheTtl")
+            || changes.contains_key("disableAutoUpdate"))
             && changes.len() != 1
         {
-            return Err(ApiError::new(400, "该缓存与压缩设置需要单独保存"));
+            return Err(ApiError::new(400, "该实例设置需要单独保存"));
         }
         for (key, value) in changes {
             if !options::claude_boolean(section, key, value) {
@@ -1800,6 +1799,32 @@ fn updated_native(
                                     })?;
                                 env.insert("CLAUDE_CODE_PROMPT_CACHE_TTL".into(), json!(ttl));
                             }
+                        }
+                        continue;
+                    }
+                    ("general", "disableAutoUpdate") => {
+                        let disabled = value
+                            .as_bool()
+                            .ok_or_else(|| ApiError::new(400, "禁用自动升级开关必须为布尔值"))?;
+                        if !disabled {
+                            if let Some(env_value) = root.get_mut("env") {
+                                let env = env_value.as_object_mut().ok_or_else(|| {
+                                    ApiError::new(422, "Claude env 配置格式无效，未覆盖原文件")
+                                })?;
+                                env.remove("DISABLE_AUTOUPDATER");
+                                if env.is_empty() {
+                                    root.remove("env");
+                                }
+                            }
+                        } else {
+                            let env = root
+                                .entry("env")
+                                .or_insert_with(|| json!({}))
+                                .as_object_mut()
+                                .ok_or_else(|| {
+                                    ApiError::new(422, "Claude env 配置格式无效，未覆盖原文件")
+                                })?;
+                            env.insert("DISABLE_AUTOUPDATER".into(), json!("1"));
                         }
                         continue;
                     }
@@ -2083,40 +2108,36 @@ async fn settings_capabilities(
 async fn antigravity_settings(
     state: &WebState,
     target: &ConfigFile,
+    environment: &super::preferences::Environment,
     instance: &str,
     section: &str,
     write: bool,
     allow_account_probe: bool,
     payload: &Value,
     authorization: &HarnessAuthorization,
+    upgrade_result: Option<Value>,
+    install_result: Option<Value>,
+    force_reload: bool,
 ) -> Result<Value, ApiError> {
     let gemini_root = target
         .antigravity_root
         .as_deref()
         .ok_or_else(|| ApiError::new(404, "无法确认该 Antigravity 实例的配置目录"))?;
     let directory = &state.controller.state_dir;
-    let model_settings = matches!(section, "general" | "models");
+    let model_settings = target.installed && matches!(section, "general" | "models");
     let mut capability_error = String::new();
     let (catalog_result, version_result) = tokio::join!(
         async {
             if model_settings {
-                Some(
-                    model_catalog(
-                        state,
-                        instance,
-                        authorization,
-                        payload["forceReload"] == true,
-                    )
-                    .await,
-                )
+                Some(model_catalog(state, instance, authorization, force_reload).await)
             } else {
                 None
             }
         },
         async {
-            if section == "general" {
+            if target.installed && section == "general" {
                 match target.antigravity_config.as_ref() {
-                    Some(config) => Some(antigravity_version(config).await),
+                    Some(config) => Some(antigravity_version(config, force_reload).await),
                     None => Some(Err("未找到当前 Antigravity CLI 可执行路径".to_owned())),
                 }
             } else {
@@ -2124,6 +2145,9 @@ async fn antigravity_settings(
             }
         }
     );
+    let version_tuple: Option<Result<(u64, u64, u64), String>> = version_result
+        .as_ref()
+        .map(|res| res.as_ref().map(|(tuple, _)| *tuple).map_err(Clone::clone));
     let catalog = match catalog_result {
         Some(Ok(value)) => Some(value),
         Some(Err(failure)) if section == "general" => {
@@ -2174,7 +2198,7 @@ async fn antigravity_settings(
                     if section != "general" || changes.len() != 1 {
                         return Err(ApiError::new(400, "上下文大小需要单独保存"));
                     }
-                    let version = version_result
+                    let version = version_tuple
                         .as_ref()
                         .ok_or_else(|| ApiError::new(409, "当前 Antigravity 实例不支持上下文大小"))?;
                     let (blocked, reason) =
@@ -2201,7 +2225,7 @@ async fn antigravity_settings(
                     if section != "general" || changes.len() != 1 {
                         return Err(ApiError::new(400, "自动压缩阈值需要单独保存"));
                     }
-                    let version = version_result
+                    let version = version_tuple
                         .as_ref()
                         .ok_or_else(|| ApiError::new(409, "当前 Antigravity 实例不支持自动压缩阈值"))?;
                     let (blocked, reason) =
@@ -2277,6 +2301,25 @@ async fn antigravity_settings(
                         authorization,
                     )
                     .await?;
+                } else if changes.contains_key("disableAutoUpdate") {
+                    if section != "general" || changes.len() != 1 {
+                        return Err(ApiError::new(400, "禁用自动升级开关需要单独保存"));
+                    }
+                    let disabled = changes["disableAutoUpdate"]
+                        .as_bool()
+                        .ok_or_else(|| ApiError::new(400, "禁用自动升级开关必须为布尔值"))?;
+                    // 用户要求（2026-12-06）：Antigravity 禁用自动升级持久化到实例偏好，调度层跳过启动/空闲自动 agy update。
+                    save_preference(
+                        directory,
+                        instance,
+                        "disableAutoUpdate",
+                        &json!(disabled),
+                        payload["expectedPreferenceRevision"]
+                            .as_str()
+                            .unwrap_or(""),
+                        authorization,
+                    )
+                    .await?;
                 } else {
                     return Err(ApiError::new(400, "不支持的 Antigravity 实例设置"));
                 }
@@ -2339,11 +2382,14 @@ async fn antigravity_settings(
             let mut map = json!({
                 "hiddenModelIds": hidden,
             });
-            if section == "general" {
-                let version = version_result
+            if section == "general" && target.installed {
+                let version = version_tuple
                     .as_ref()
                     .cloned()
                     .unwrap_or_else(|| Err("未检测到 Antigravity CLI 版本".to_owned()));
+                let disable_auto_update = parse_disable_auto_update_pref(
+                    &preference["instances"][instance]["disableAutoUpdate"],
+                )?;
                 let (context_value, context_row) = antigravity_context_window_row(
                     &preference["instances"][instance]["contextWindow"],
                     &version,
@@ -2361,6 +2407,7 @@ async fn antigravity_settings(
                     &preference["instances"][instance]["compactionModelMode"],
                 )?;
                 // 缓存与压缩 5 项顺序统一：上下文大小 → 自动压缩阈值 → 缓存时间 → 手动压缩模型 → 压缩提示词。
+                map["disableAutoUpdate"] = json!(disable_auto_update);
                 map["contextWindow"] = context_value;
                 map["autoCompactPercent"] = value;
                 map["promptCacheTtl"] = Value::Null;
@@ -2435,6 +2482,7 @@ async fn antigravity_settings(
         _ => return Err(ApiError::new(400, "实例设置分类无效")),
     };
 
+    drop(_serial);
     authorization
         .check()
         .await
@@ -2460,24 +2508,68 @@ async fn antigravity_settings(
     if let Some(cat) = catalog {
         let decorated = decorate_antigravity_model_visibility(directory, instance, cat)?;
         response["models"] = decorated["data"].clone();
-    } else if matches!(section, "general" | "models") {
+    } else if target.installed && matches!(section, "general" | "models") {
         response["models"] = json!([]);
     }
     if let Some(inv) = inventory {
         response["inventory"] = inv;
     }
     if section == "general" {
-        response["connection"] = api_config::connection_view(
+        if target.installed {
+            response["connection"] = api_config::connection_view(
+                state,
+                instance,
+                target,
+                &json!({}),
+                &preference["instances"][instance],
+                false,
+                false,
+                allow_account_probe,
+            )
+            .await;
+        }
+        let (probed_version, version_error) = match &version_result {
+            Some(Ok((_, display))) => (Some(display.clone()), String::new()),
+            Some(Err(err)) => (None, err.clone()),
+            None => (None, String::new()),
+        };
+        let probed = runtime::ProbedRuntime {
+            path: if target.installed {
+                target
+                    .antigravity_config
+                    .as_ref()
+                    .map(|c| c.executable.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            version: probed_version,
+            version_error,
+        };
+        let active_sessions = if target.installed {
+            state
+                .controller
+                .antigravity
+                .active_session_count(instance)
+                .await
+        } else {
+            0
+        };
+        response["runtime"] = runtime::build_runtime_view(
             state,
-            instance,
             target,
-            &json!({}),
-            &preference["instances"][instance],
-            false,
-            false,
-            allow_account_probe,
+            environment,
+            instance,
+            probed,
+            active_sessions,
         )
         .await;
+        if let Some(upgrade) = upgrade_result {
+            response["upgradeResult"] = upgrade;
+        }
+        if let Some(install) = install_result {
+            response["installResult"] = install;
+        }
     }
     Ok(response)
 }
@@ -2499,7 +2591,7 @@ async fn settings_inner(
     let operation = payload["operation"].as_str().unwrap_or("read");
     let write = match operation {
         "read" => false,
-        "save" | "resetMemories" => true,
+        "save" | "resetMemories" | "checkUpdate" | "upgrade" | "install" => true,
         _ => return Err(ApiError::new(400, "实例设置操作无效")),
     };
     if write && read_only_channel {
@@ -2514,21 +2606,179 @@ async fn settings_inner(
     let authorization = state
         .controller
         .authorization(device, write.then_some("setInstanceSettings"));
-    let environments = super::preferences::detect(&state.controller.state_dir, false).await;
-    let target = permissions::config_target(&environments, instance)?;
-    if target.backend == "antigravity" {
-        if operation != "read" && operation != "save" {
-            return Err(ApiError::new(400, "Antigravity 实例不支持此操作"));
+    if write {
+        // 必须在任何环境探测、安装脚本、升级或停服操作前完成动态访问策略与设备授权核验，
+        // 防止运行期切换为只读或设备撤销后绕过鉴权执行本机脚本。
+        authorization
+            .check()
+            .await
+            .map_err(super::authorization_error)?;
+    }
+    let mut force_reload = payload["forceReload"] == true;
+    let mut environments =
+        super::preferences::detect(&state.controller.state_dir, force_reload).await;
+    let mut target = permissions::config_target(&environments, instance)?;
+    let resolve_env = |envs: &[super::preferences::Environment]| -> Result<super::preferences::Environment, ApiError> {
+        super::instances::catalog(envs)
+            .into_iter()
+            .find(|item| item.id == instance)
+            .and_then(|item| {
+                envs.iter()
+                    .find(|env| env.id == item.environment_id && env.error.is_none())
+                    .cloned()
+            })
+            .ok_or_else(|| ApiError::new(404, "无法确认该实例的环境信息"))
+    };
+    let mut environment = resolve_env(&environments)?;
+    let mut install_result_json: Option<Value> = None;
+    if operation == "install" {
+        if section != "general" {
+            return Err(ApiError::new(400, "安装实例仅在会话实例常规页支持"));
         }
+        if !environment.distribution.is_empty() {
+            return Err(ApiError::new(400, "一键安装仅支持本机默认实例"));
+        }
+        let exec =
+            runtime::execute_local_install(state, &target.backend, instance, &authorization)
+                .await?;
+        if exec.installed {
+            force_reload = true;
+            environments = super::preferences::detect(&state.controller.state_dir, true).await;
+            target = permissions::config_target(&environments, instance)?;
+            environment = resolve_env(&environments)?;
+            state
+                .controller
+                .shared_settings
+                .instance_changed(&state.controller, instance);
+        }
+        install_result_json = Some(json!({
+            "ok": exec.ok,
+            "installed": exec.installed,
+            "version": exec.version,
+            "path": exec.path,
+            "message": exec.message,
+            "output": exec.output,
+        }));
+    }
+    if !target.installed {
+        if section != "general" {
+            return Err(ApiError::new(
+                409,
+                "该实例尚未安装，请先在「会话实例」页完成安装",
+            ));
+        }
+        if matches!(operation, "save" | "resetMemories" | "checkUpdate" | "upgrade") {
+            return Err(ApiError::new(409, "该实例尚未安装，请先安装后再进行此操作"));
+        }
+        // 未安装实例仅返回运行时与安装视图，跳过读取/解析可能损坏或残留的原生配置文件，避免阻断一键安装。
+        authorization
+            .check()
+            .await
+            .map_err(super::authorization_error)?;
+        let (settings_epoch, instance_revision) =
+            state.controller.shared_settings.instance_version();
+        let runtime_view = runtime::build_runtime_view(
+            state,
+            &target,
+            &environment,
+            instance,
+            runtime::ProbedRuntime {
+                path: String::new(),
+                version: None,
+                version_error: String::new(),
+            },
+            0,
+        )
+        .await;
+        let empty_settings = match target.backend.as_str() {
+            "codex" => json!({
+                "todo": Value::Null,
+                "memories": Value::Null,
+                "multiAgent": Value::Null,
+                "goals": Value::Null,
+            }),
+            "claude" => json!({
+                "awaySummaryEnabled": Value::Null,
+                "promptSuggestionEnabled": Value::Null,
+            }),
+            _ => json!({}),
+        };
+        let mut response = json!({
+            "ok": true,
+            "instanceId": instance,
+            "backend": target.backend,
+            "settingsEpoch": settings_epoch,
+            "instanceRevision": instance_revision,
+            "path": target.display,
+            "revision": "",
+            "preferenceRevision": "",
+            "settings": empty_settings,
+            "capabilities": {},
+            "capabilityError": "",
+            "extraSettings": [],
+            "readOnly": state.settings.read_only,
+            "readOnlyReason": "",
+            "updated": false,
+            "runtime": runtime_view,
+        });
+        if let Some(install) = install_result_json {
+            response["installResult"] = install;
+        }
+        return Ok(response);
+    }
+    if target.backend == "antigravity" {
+        let upgrade_result = match operation {
+            "read" | "save" | "install" => None,
+            "checkUpdate" => {
+                return Err(ApiError::new(
+                    400,
+                    "Antigravity 仅支持通过「检查并升级」直接经官方 agy update 检查并更新",
+                ));
+            }
+            "upgrade" => {
+                if section != "general" {
+                    return Err(ApiError::new(400, "手动升级仅在实例常规页支持"));
+                }
+                let exec = runtime::execute_manual_upgrade(
+                    state,
+                    &target,
+                    &environment,
+                    instance,
+                    &authorization,
+                )
+                .await?;
+                if exec.upgraded {
+                    force_reload = true;
+                    state
+                        .controller
+                        .shared_settings
+                        .instance_changed(&state.controller, instance);
+                }
+                Some(json!({
+                    "ok": exec.ok,
+                    "previousVersion": exec.previous_version,
+                    "currentVersion": exec.current_version,
+                    "upgraded": exec.upgraded,
+                    "upToDate": exec.up_to_date,
+                    "message": exec.message,
+                    "output": exec.output,
+                }))
+            }
+            _ => return Err(ApiError::new(400, "Antigravity 实例不支持此操作")),
+        };
         return antigravity_settings(
             state,
             &target,
+            &environment,
             instance,
             section,
-            write,
+            operation == "save",
             allow_account_probe,
             &payload,
             &authorization,
+            upgrade_result,
+            install_result_json,
+            force_reload,
         )
         .await;
     }
@@ -2548,20 +2798,137 @@ async fn settings_inner(
             "该 Codex 实例的独立执行适配器尚未接入，未改投本机实例",
         ));
     }
-    // 模型默认值并入会话实例，读取和保存共用当前实例及同一原生配置版本；models 仅保留兼容入口。
-    let model_settings = matches!(section, "general" | "models") && !adapter_read_only;
-    // 用户要求设置操作减少等待：能力与目录独立并行准备，普通读取/非模型保存复用原生目录缓存。
-    // 只有用户明确重新读取时强制查目录；模型默认值写入后仍在下方重新取得已生效目录。
-    let ((capabilities, native_features, mut capability_error), catalog_result) = tokio::join!(
-        settings_capabilities(state, &target, instance, section),
-        async {
-            if model_settings {
-                Some(model_catalog(state, instance, &authorization, payload["forceReload"] == true).await)
-            } else {
-                None
-            }
+    let mut update_check_json: Option<Value> = None;
+    let mut upgrade_result_json: Option<Value> = None;
+    if operation == "checkUpdate" {
+        if section != "general" {
+            return Err(ApiError::new(400, "检查更新仅在实例常规页支持"));
         }
-    );
+        if target.backend != "codex" {
+            return Err(ApiError::new(
+                400,
+                "该实例需通过「检查并升级」直接经官方 CLI 检查并更新",
+            ));
+        }
+        let fallback_exec = environment
+            .executables
+            .get("codex")
+            .map(String::as_str)
+            .unwrap_or("");
+        let probed = runtime::probe_local_codex_runtime(fallback_exec, true).await;
+        let (latest, has_update, checked_at_ms) = runtime::check_codex_update(
+            instance,
+            &probed.path,
+            probed.version.as_deref(),
+            &authorization,
+        )
+        .await?;
+        update_check_json = Some(json!({
+            "latestVersion": latest,
+            "hasUpdate": has_update,
+            "checkedAtMs": checked_at_ms,
+        }));
+    } else if operation == "upgrade" {
+        if section != "general" {
+            return Err(ApiError::new(400, "手动升级仅在实例常规页支持"));
+        }
+        let exec = runtime::execute_manual_upgrade(
+            state,
+            &target,
+            &environment,
+            instance,
+            &authorization,
+        )
+        .await?;
+        if exec.upgraded {
+            force_reload = true;
+            state
+                .controller
+                .shared_settings
+                .instance_changed(&state.controller, instance);
+        }
+        upgrade_result_json = Some(json!({
+            "ok": exec.ok,
+            "previousVersion": exec.previous_version,
+            "currentVersion": exec.current_version,
+            "upgraded": exec.upgraded,
+            "upToDate": exec.up_to_date,
+            "message": exec.message,
+            "output": exec.output,
+        }));
+    }
+    // 模型默认值并入会话实例，读取和保存共用当前实例及同一原生配置版本；models 仅保留兼容入口。
+    let model_settings = target.installed && matches!(section, "general" | "models") && !adapter_read_only;
+    // 用户要求设置操作减少等待：能力、目录与版本探测独立并行准备，普通读取/非模型保存复用缓存。
+    // 只有用户明确重新读取或刚升级/安装成功时强制刷新；未安装实例跳过能力与模型目录探测，避免无意义报错。
+    let ((capabilities, native_features, mut capability_error), catalog_result, probed_runtime) =
+        tokio::join!(
+            async {
+                if target.installed {
+                    settings_capabilities(state, &target, instance, section).await
+                } else {
+                    (json!({}), json!({}), String::new())
+                }
+            },
+            async {
+                if model_settings {
+                    Some(model_catalog(state, instance, &authorization, force_reload).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if section != "general" {
+                    return None;
+                }
+                if !target.installed {
+                    return Some(runtime::ProbedRuntime {
+                        path: String::new(),
+                        version: None,
+                        version_error: String::new(),
+                    });
+                }
+                match target.backend.as_str() {
+                    "codex" if !adapter_read_only => {
+                        let fallback_exec = environment
+                            .executables
+                            .get("codex")
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        Some(runtime::probe_local_codex_runtime(fallback_exec, force_reload).await)
+                    }
+                    "codex" => Some(runtime::ProbedRuntime {
+                        path: environment
+                            .executables
+                            .get("codex")
+                            .cloned()
+                            .unwrap_or_default(),
+                        version: None,
+                        version_error: String::new(),
+                    }),
+                    "claude" => match target.claude_config.as_ref() {
+                        Some(config) => match runtime::probe_claude_version(config, force_reload).await {
+                            Ok(version) => Some(runtime::ProbedRuntime {
+                                path: config.executable.clone(),
+                                version: Some(version),
+                                version_error: String::new(),
+                            }),
+                            Err(err) => Some(runtime::ProbedRuntime {
+                                path: config.executable.clone(),
+                                version: None,
+                                version_error: err,
+                            }),
+                        },
+                        None => Some(runtime::ProbedRuntime {
+                            path: String::new(),
+                            version: None,
+                            version_error: "未检测到 Claude CLI 可执行文件".into(),
+                        }),
+                    },
+                    _ => None,
+                }
+            }
+        );
     let mut catalog = match catalog_result {
         Some(result) => match result {
             Ok(value) => Some(value),
@@ -2597,7 +2964,7 @@ async fn settings_inner(
             .await
             .map_err(super::authorization_error)?;
         updated = true;
-    } else if write {
+    } else if operation == "save" {
         let changes = payload["settings"]
             .as_object()
             .filter(|changes| !changes.is_empty())
@@ -2894,18 +3261,22 @@ async fn settings_inner(
         values["hiddenModelIds"] = json!(hidden_model_ids(
             &preference["instances"][instance]["hiddenModelIds"])?);
     }
-    let mut extra_settings = options::append_view(
-        &target.backend,
-        section,
-        &document,
-        &mut values,
-        if target.backend == "codex" {
-            &native_features
-        } else {
-            &capabilities["extraSettings"]
-        },
-    );
-    if section == "general" {
+    let mut extra_settings = if target.installed {
+        options::append_view(
+            &target.backend,
+            section,
+            &document,
+            &mut values,
+            if target.backend == "codex" {
+                &native_features
+            } else {
+                &capabilities["extraSettings"]
+            },
+        )
+    } else {
+        Vec::new()
+    };
+    if section == "general" && target.installed {
         let ((context_value, context_row), (compact_value, compact_row), (cache_ttl_value, cache_ttl_row)) =
             if target.backend == "codex" {
                 let ctx = codex_context_window_row(&document, adapter_read_only);
@@ -2964,14 +3335,14 @@ async fn settings_inner(
         ordered_cache.extend(other_rows);
         extra_settings = ordered_cache;
     }
-    let websocket_view = if target.backend == "codex" && section == "general" {
+    let websocket_view = if target.installed && target.backend == "codex" && section == "general" {
         let view = api_config::codex_websocket_view(&document, adapter_read_only);
         values["responsesWebsocketEnabled"] = view["enabled"].clone();
         Some(view)
     } else {
         None
     };
-    let connection = if section == "general" {
+    let connection = if target.installed && section == "general" {
         Some(
             api_config::connection_view(
                 &state,
@@ -3027,6 +3398,19 @@ async fn settings_inner(
         response["models"] = catalog["data"].clone();
     }
     drop(_serial);
+    if let Some(probed) = probed_runtime {
+        response["runtime"] =
+            runtime::build_runtime_view(state, &target, &environment, instance, probed, 0).await;
+    }
+    if let Some(check) = update_check_json {
+        response["updateCheck"] = check;
+    }
+    if let Some(upgrade) = upgrade_result_json {
+        response["upgradeResult"] = upgrade;
+    }
+    if let Some(install) = install_result_json {
+        response["installResult"] = install;
+    }
     if ["skills", "mcp", "hooks"].contains(&section) {
         let mut inventory = extension_view(section, &target.backend, &document)?;
         if target.backend == "codex" && ["skills", "hooks"].contains(&section) {
@@ -4398,5 +4782,95 @@ mod tests {
         assert_eq!(agy_ttl["readOnly"], true);
         assert_eq!(agy_ttl["cliPreview"], "不支持");
         assert_eq!(agy_ttl["readOnlyReason"], "");
+    }
+
+    #[test]
+    fn disable_auto_update_persists_per_backend_without_corrupting_other_keys() {
+        // 1. Codex 读写原生 config.toml 的 check_for_update_on_startup（保留注释与其他配置）
+        let codex_initial = "# 用户自定义注释\nmodel = \"gpt-5.4\"\n";
+        let codex_doc0 = native_document("codex", codex_initial).unwrap();
+        assert_eq!(general_view("codex", &codex_doc0).unwrap()["disableAutoUpdate"], false);
+
+        let codex_disabled = updated_native(
+            "codex",
+            "general",
+            codex_initial,
+            &json!({"disableAutoUpdate": true}),
+        )
+        .unwrap();
+        assert!(codex_disabled.contains("# 用户自定义注释"));
+        assert!(codex_disabled.contains("check_for_update_on_startup = false"));
+        let codex_doc1 = native_document("codex", &codex_disabled).unwrap();
+        assert_eq!(general_view("codex", &codex_doc1).unwrap()["disableAutoUpdate"], true);
+
+        let codex_enabled = updated_native(
+            "codex",
+            "general",
+            &codex_disabled,
+            &json!({"disableAutoUpdate": false}),
+        )
+        .unwrap();
+        assert!(codex_enabled.contains("# 用户自定义注释"));
+        assert!(!codex_enabled.contains("check_for_update_on_startup"));
+        let codex_doc2 = native_document("codex", &codex_enabled).unwrap();
+        assert_eq!(general_view("codex", &codex_doc2).unwrap()["disableAutoUpdate"], false);
+
+        // 2. Claude 读写原生 settings.json 的 env.DISABLE_AUTOUPDATER = "1"（保留其他 env 并在清空时移除空 env）
+        let claude_initial = "{\n  \"env\": {\n    \"FOO\": \"bar\"\n  }\n}\n";
+        assert_eq!(
+            general_view("claude", &native_document("claude", claude_initial).unwrap()).unwrap()
+                ["disableAutoUpdate"],
+            false
+        );
+        let claude_disabled = updated_native(
+            "claude",
+            "general",
+            claude_initial,
+            &json!({"disableAutoUpdate": true}),
+        )
+        .unwrap();
+        let claude_doc1 = native_document("claude", &claude_disabled).unwrap();
+        assert_eq!(claude_doc1["env"]["DISABLE_AUTOUPDATER"], "1");
+        assert_eq!(claude_doc1["env"]["FOO"], "bar");
+        assert_eq!(general_view("claude", &claude_doc1).unwrap()["disableAutoUpdate"], true);
+
+        let claude_enabled = updated_native(
+            "claude",
+            "general",
+            &claude_disabled,
+            &json!({"disableAutoUpdate": false}),
+        )
+        .unwrap();
+        let claude_doc2 = native_document("claude", &claude_enabled).unwrap();
+        assert!(claude_doc2["env"]["DISABLE_AUTOUPDATER"].is_null());
+        assert_eq!(claude_doc2["env"]["FOO"], "bar");
+        assert_eq!(general_view("claude", &claude_doc2).unwrap()["disableAutoUpdate"], false);
+
+        let claude_only_flag = "{\n  \"env\": {\n    \"DISABLE_AUTOUPDATER\": \"1\"\n  }\n}\n";
+        let claude_cleaned = updated_native(
+            "claude",
+            "general",
+            claude_only_flag,
+            &json!({"disableAutoUpdate": false}),
+        )
+        .unwrap();
+        assert!(native_document("claude", &claude_cleaned).unwrap()["env"].is_null());
+        assert!(
+            updated_native("claude", "general", claude_initial, &json!({"disableAutoUpdate": "1"}))
+                .is_err()
+        );
+
+        // 3. Antigravity 禁用自动升级持久化在 InstancePreferences，并供后台调度跳过查询
+        let dir = tempfile::tempdir().unwrap();
+        assert!(disabled_auto_update_instances(dir.path()).is_empty());
+        crate::storage::test_write(
+            dir.path(),
+            crate::storage::Domain::InstancePreferences,
+            r#"{"instances":{"antigravity:local":{"disableAutoUpdate":true},"antigravity:wsl:abc":{"disableAutoUpdate":false}}}"#,
+        )
+        .unwrap();
+        let disabled = disabled_auto_update_instances(dir.path());
+        assert!(disabled.contains("antigravity:local"));
+        assert!(!disabled.contains("antigravity:wsl:abc"));
     }
 }

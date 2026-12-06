@@ -40,7 +40,7 @@ import { pruneLiveThreadStores } from "../conversation/live-store.js";
 import { rememberInstancePermissionCatalog } from "../composer/options-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { renderSessionInstances } from "../session/instance-catalog.js";
-import { availableSessionInstances } from "../session/instances.js";
+import { availableSessionInstances, installedSessionInstances } from "../session/instances.js";
 import { mountRemoteSettings } from "../settings/remote-settings.js";
 import { mountConversationNaming } from "../settings/conversation-naming.js";
 import { settingsEnvironments, settingsPageCache } from "../settings/instance-settings-cache.js";
@@ -629,7 +629,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     if (!showAppearancePage(page, "权限", find("#appearance-permissions-entry"))) return;
     try {
       await settingsEnvironments();
-      if (isOpen() && !page.hidden) await instancePermissions.show(preferredSettingsInstance());
+      if (isOpen() && !page.hidden) await instancePermissions.show(preferredInstalledSettingsInstance());
     } catch (error) {
       if (isOpen() && !page.hidden) notice(error.message, true);
     }
@@ -1044,17 +1044,19 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   sync.lightReading = syncAutomaticLightSetting.lightReading;
   setSyncAppearanceThemeControls(sync);
   let settingsInstance = "";
-  // 用户要求进入设置页不再按当前选中会话所属实例定位，优先使用本次或上次在设置页选择的实例，无记忆时取首个可用实例。
-  const preferredSettingsInstance = () => {
-    if (settingsInstance) return settingsInstance;
-    const available = availableSessionInstances();
+  // 权限、自定义指令等仅支持已安装实例的子页与悬停预读统一经 installedSessionInstances() 过滤未安装默认槽位。
+  const preferredInstalledSettingsInstance = () => {
+    const installed = installedSessionInstances();
+    if (settingsInstance && installed.some(item => item.id === settingsInstance && !item.error))
+      return settingsInstance;
     const remembered = readRememberedSettingsInstance();
-    if (remembered && available.some(item => item.id === remembered && !item.error)) return remembered;
-    return available.find(item => !item.error)?.id || "";
+    if (remembered && installed.some(item => item.id === remembered && !item.error))
+      return remembered;
+    return installed.find(item => !item.error)?.id || "";
   };
   const permissionCache = settingsPageCache("permissions"), instructionCache = settingsPageCache("instructions");
   const remoteSettings = mountRemoteSettings(screen, { cache: instructionCache, loadInstances: settingsEnvironments,
-    preferredInstance: preferredSettingsInstance });
+    preferredInstance: preferredInstalledSettingsInstance });
   const instancePermissions = mountInstancePermissions({
     page: find("#instance-permissions"), element, selectControl, setSelectOptions, setSelectValue, api,
     getInstances: availableSessionInstances, readOnly: () => !session || session.readOnly || !connected,
@@ -1109,23 +1111,26 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   // 用户要求可提前准备的设置按操作意图预读：只在导航悬停或聚焦时准备目标，不因打开设置扫描全部 CLI。
   for (const [id, prepare] of [
     ["permissions", () => {
-      const target = preferredSettingsInstance();
+      const target = preferredInstalledSettingsInstance();
       return target ? permissionCache.read(target, { background: true }) : null;
     }],
     ["instructions", () => {
-      const target = preferredSettingsInstance();
+      const target = preferredInstalledSettingsInstance();
       return target ? instructionCache.read(target, { background: true }) : null;
     }],
     ["naming", () => {
       const id = sharedSettingsState.settings.conversationNaming?.instanceId;
+      const namingReady = !!id && installedSessionInstances().some(
+        item => item.id === id && item.ready && !item.error
+      );
       return Promise.all([settingsPageCache("naming-info").read("", { background: true }),
-        id ? settingsPageCache("naming-models").read(id, { background: true }) : null]);
+        namingReady ? settingsPageCache("naming-models").read(id, { background: true }) : null]);
     }]
   ]) {
     const entry = find(`#appearance-${id}-entry`);
     entry.onpointerenter = entry.onfocus = () => {
       if (isOpen() && connected && session && privateInputScope(session) === sharedSettingsState.scope)
-        void prepare().catch(() => {});
+        void Promise.resolve(prepare()).catch(() => {});
     };
   }
   sync();

@@ -1065,15 +1065,19 @@ impl Claude {
         let default = self.config().ok().map(|config| config.instance_id());
         let conversations = self.saved.read_snapshot();
         for c in conversations.values().filter(|c| !c.deleted) {
-            if c.config.validate().is_err()
-                || instances
-                    .iter()
-                    .any(|value| value.id == c.config.instance_id())
-            {
+            if c.config.validate().is_err() {
+                continue;
+            }
+            let inst_id = c.config.instance_id();
+            if let Some(existing) = instances.iter_mut().find(|value| value.id == inst_id) {
+                // 本机默认槽位暂未检测到可执行文件但存在历史会话时，保留未安装状态以允许一键安装，并标注历史会话提示。
+                if !existing.installed {
+                    existing.status = "已有会话，环境暂未检测到".into();
+                }
                 continue;
             }
             instances.push(super::instances::Instance {
-                id: c.config.instance_id(),
+                id: inst_id,
                 backend: "claude".into(),
                 // 历史保留实例与已检测实例共用简化显示名，用户信息仍用于执行路由。
                 label: super::instances::label("claude", &c.config.distribution, &c.config.user),
@@ -1085,6 +1089,8 @@ impl Claude {
                 distribution: c.config.distribution.clone(),
                 user: c.config.user.clone(),
                 executable: c.config.executable.clone(),
+                // 非本机（如暂未启动的 WSL）已有历史会话保留项并非未安装默认槽位，保持 installed=true 以便查看历史或关闭显示。
+                installed: !c.config.is_local(),
                 ready: false,
                 status: "已有会话，环境暂未检测到".into(),
                 legacy_default: default.as_deref() == Some(c.config.instance_id().as_str()),

@@ -135,10 +135,11 @@ fn native_environment() -> Environment {
                         vec![path.join(kind.command)]
                     }
                 })
-                .chain([
-                    home.join(format!(".local/bin/{}.exe", kind.command)),
-                    home.join(format!(".local/bin/{}", kind.command)),
-                ])
+                .chain(if cfg!(windows) {
+                    vec![home.join(format!(".local/bin/{}.exe", kind.command))]
+                } else {
+                    vec![home.join(format!(".local/bin/{}", kind.command))]
+                })
                 .chain(if kind.id == "antigravity" && cfg!(windows) {
                     // 官方 Antigravity Windows CLI 默认安装至 %LOCALAPPDATA%\agy\bin\agy.exe。
                     directories::BaseDirs::new()
@@ -148,11 +149,19 @@ fn native_environment() -> Environment {
                     vec![]
                 })
                 .chain(if kind.id == "codex" {
-                    crate::cli_wrapper::default_user_runtime_candidates()
+                    let mut paths = crate::cli_wrapper::default_user_runtime_candidates();
+                    if let Some(server) = crate::codex_server::running_for_settings() {
+                        paths.push(server.cli_path);
+                    }
+                    paths
                 } else {
                     vec![]
                 })
-                .find(|path| path.is_file());
+                .find(|path| {
+                    path.is_file()
+                        && (kind.id != "codex"
+                            || !crate::cli_wrapper::is_desktop_codex_path(path))
+                });
             executable.map(|path| (kind.id.to_owned(), path.to_string_lossy().into_owned()))
         })
         .collect();
@@ -687,7 +696,7 @@ fn instruction_target(
         .ok_or_else(|| ApiError::new(400, "请选择会话实例"))?;
     let instance = super::instances::catalog(environments)
         .into_iter()
-        .find(|item| item.id == id)
+        .find(|item| item.id == id && item.installed)
         .ok_or_else(|| ApiError::new(404, "会话实例暂不可用"))?;
     let environment = environments
         .iter()
@@ -956,15 +965,26 @@ mod tests {
             environment("WSL3", &["codex"], false),
         ];
         let instances = super::super::instances::catalog(&environments);
-        assert_eq!(instances.len(), 5);
+        // 本机默认始终包含 Codex、Claude、Antigravity 三个实例（此处 Antigravity 未安装），外加 3 个 WSL 实例共 6 项。
+        assert_eq!(instances.len(), 6);
         let local_claude = instances
             .iter()
             .find(|value| value.id == "claude:local")
             .expect("应识别本机 Claude 实例");
+        assert!(local_claude.installed);
         assert!(local_claude.ready);
         assert!(!local_claude.legacy_default);
         assert_eq!(local_claude.connection_modes, vec!["native"]);
         assert_eq!(local_claude.label, "Claude");
+        let local_agy = instances
+            .iter()
+            .find(|value| value.id == "antigravity:local")
+            .expect("本机未安装 Antigravity 时也应默认提供该实例以便在设置页安装");
+        assert!(!local_agy.installed);
+        assert!(!local_agy.ready);
+        assert!(!local_agy.legacy_default);
+        assert_eq!(local_agy.status, "未安装");
+        assert!(local_agy.connection_modes.is_empty());
         assert_eq!(
             instances
                 .iter()
@@ -988,7 +1008,15 @@ mod tests {
             2
         );
         let ids: std::collections::HashSet<_> = instances.iter().map(|value| &value.id).collect();
-        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.len(), 6);
+        // 本机完全未安装任何 CLI 时，目录仍默认提供 codex:local / claude:local / antigravity:local 三个未安装项。
+        let empty_local = environment("", &[], false);
+        let default_three = super::super::instances::catalog(&[empty_local]);
+        assert_eq!(
+            default_three.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            vec!["codex:local", "claude:local", "antigravity:local"]
+        );
+        assert!(default_three.iter().all(|v| !v.installed && !v.ready && !v.legacy_default && v.status == "未安装"));
         let id = super::super::instances::id;
         assert_eq!(id("claude", "WSL1", "user"), id("claude", "wsl1", "user"));
         assert_ne!(id("claude", "WSL1", "other"), id("claude", "WSL1", "user"));
@@ -1060,7 +1088,7 @@ mod tests {
             user: String::new(),
             home: temporary.path().to_string_lossy().into_owned(),
             claude_executable: String::new(),
-            executables: BTreeMap::new(),
+            executables: BTreeMap::from([("codex".into(), "/fixture/bin/codex".into())]),
             configured: false,
             error: None,
             codex_home: temporary
@@ -1120,6 +1148,16 @@ mod tests {
                 ]
             );
         }
+        let uninstalled_local = Environment {
+            executables: BTreeMap::new(),
+            ..local.clone()
+        };
+        assert_eq!(
+            instruction_target(&[uninstalled_local], &json!({"instanceId":"codex:local"}))
+                .unwrap_err()
+                .code,
+            404
+        );
         for payload in [
             json!({"instanceId":"codex:local","scope":"project","projectId":"fixture"}),
             json!({"instanceId":"codex:local","projectId":"fixture"}),

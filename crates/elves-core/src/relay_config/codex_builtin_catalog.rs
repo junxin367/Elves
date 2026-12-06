@@ -216,12 +216,7 @@ fn codex_executable_candidates(preferred: Option<&Path>) -> Vec<PathBuf> {
     if let Some(executable) = preferred {
         candidates.push(executable.to_path_buf());
     }
-    #[cfg(windows)]
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        candidates.extend(codex_runtime_candidates_from_bin(
-            &local_app_data.join("OpenAI").join("Codex").join("bin"),
-        ));
-    }
+    candidates.extend(crate::cli_wrapper::default_user_runtime_candidates());
     candidates.push(PathBuf::from("codex"));
 
     let mut seen = HashSet::new();
@@ -229,6 +224,7 @@ fn codex_executable_candidates(preferred: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
+#[cfg(test)]
 fn codex_runtime_candidates_from_bin(bin: &Path) -> Vec<PathBuf> {
     let executable_name = if cfg!(windows) { "codex.exe" } else { "codex" };
     let mut candidates = vec![bin.join(executable_name)];
@@ -260,6 +256,7 @@ fn candidate_key(path: &Path) -> String {
     }
 }
 
+#[cfg(test)]
 fn file_modified_time(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path)
         .ok()

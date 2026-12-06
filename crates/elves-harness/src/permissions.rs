@@ -133,6 +133,7 @@ pub(super) struct ConfigFile {
     pub path: PathBuf,
     pub display: String,
     pub backend: String,
+    pub installed: bool,
     pub claude_config: Option<super::claude::WslConfig>,
     pub antigravity_config: Option<super::antigravity::acp::EnvConfig>,
     pub antigravity_root: Option<PathBuf>,
@@ -187,6 +188,7 @@ pub(super) fn config_target(
         path: root.join(name),
         display: format!("{}/{name}", home.trim_end_matches(['/', '\\'])),
         backend: instance.backend.clone(),
+        installed: instance.installed,
         home: environment.home.clone(),
         antigravity_root: (instance.backend == "antigravity").then_some(root),
         antigravity_home_root,
@@ -664,6 +666,12 @@ async fn settings_inner(
         .authorization(device, write.then_some("setPermissions"));
     let environments = super::preferences::detect(&state.controller.state_dir, false).await;
     let target = config_target(&environments, instance)?;
+    if !target.installed {
+        return Err(ApiError::new(
+            409,
+            "该实例尚未安装，请先在「会话实例」页完成安装",
+        ));
+    }
     if target.backend == "antigravity" {
         // Antigravity 默认权限模式按实例保存在 Elves 偏好文件，新会话创建时经官方 ACP session/set_mode 应用，
         // 不向谷歌原生 settings.json 写入未定义字段。
@@ -913,6 +921,12 @@ async fn claude_recap_settings_inner(
     let target = config_target(&environments, instance)?;
     if target.backend != "claude" {
         return Err(ApiError::new(400, "离开期间回顾仅支持 Claude 会话实例"));
+    }
+    if !target.installed {
+        return Err(ApiError::new(
+            409,
+            "该实例尚未安装，请先在「会话实例」页完成安装",
+        ));
     }
     // 与权限设置共用文件锁及版本检查，防止两个设置页互相覆盖同一实例的 settings.json。
     let _serial = CONFIG_WRITE.get_or_init(|| Mutex::new(())).lock().await;

@@ -31,8 +31,21 @@ function persistSettingsSnapshot(id, section, value) {
   const scope = privateInputScope(session);
   const key = persistedSettingsKey(id, section);
   if (!scope || !key || typeof readCache?.put !== "function") return;
+  // 若安装状态已变化但本地实例目录尚未同步（仍挂着旧 executable 键），或当前处于瞬时 updating 中，绝不写入持久缓存。
+  if (section === "general" && value?.runtime?.updating === true) return;
+  const instance = availableSessionInstances().find(item => item.id === id);
+  if (section === "general" && instance && value?.runtime != null
+      && (instance.installed !== false) !== (value.runtime.installed !== false)) return;
   try {
     void readCache.put(scope, "instance-settings", key, value, { maxAge: persistedSettingsMaxAgeMs }).catch(() => {});
+  } catch {}
+}
+function removePersistedInstanceSettings(id, section) {
+  const scope = privateInputScope(session);
+  const key = persistedSettingsKey(id, section);
+  if (!scope || !key || typeof readCache?.remove !== "function") return;
+  try {
+    void readCache.remove(scope, "instance-settings", key)?.catch?.(() => {});
   } catch {}
 }
 export async function hydratePersistedInstanceSettings(id, section, { signal = null, validate = null } = {}) {
@@ -137,6 +150,13 @@ export function invalidateInstanceSettings(id) {
     entry.request?.controller.abort(); entry.request = null;
   }
 }
+export function abortInstanceSettingsRead(id, section) {
+  const entry = settingsEntry(id, section);
+  if (!entry?.request) return;
+  // 仅中止在途后台读取，不标记 blocked，避免运行时写操作（检查更新/升级/安装）失败时被旧读失败反向锁死重试按钮。
+  entry.request.controller.abort();
+  entry.request = null;
+}
 export function storeInstanceSettings(id, section, value) {
   const entry = settingsEntry(id, section);
   // 保存期间重开窗口也可能启动读取；成功回执再次撤销它，迟到旧快照不能覆盖已确认的新值。
@@ -144,11 +164,27 @@ export function storeInstanceSettings(id, section, value) {
   if (entry) entry.request = null;
   return entry ? rememberSettingsEntry(entry, value) : value;
 }
-async function readSettingsEntry(id, section, { force = false, background = false } = {}, read, validate) {
+// 统一事务：处理实例安装态翻转（本机一键安装或外部安装/卸载），收敛 refresh() 与 runLocalInstall() 的重复目录同步逻辑。
+// 先移除旧 executable 键持久化快照并失效旧缓存，再强制同步目录，仅在目标实例无 error 且 installed 对齐后才按新键入库。
+export async function syncInstanceCatalogAndStore(id, section, value, { expectedInstalled }) {
+  removePersistedInstanceSettings(id, section);
+  invalidateInstanceSettings(id);
+  let synced = false;
+  try {
+    await settingsEnvironments(true);
+    const instance = availableSessionInstances().find(item => item.id === id);
+    synced = Boolean(instance && !instance.error && (instance.installed !== false) === expectedInstalled);
+  } catch {}
+  return {
+    synced,
+    record: synced ? storeInstanceSettings(id, section, value) : value,
+  };
+}
+async function readSettingsEntry(id, section, { force = false, bypassFresh = false, background = false } = {}, read, validate) {
   const entry = settingsEntry(id, section), owner = settingsOwner, key = settingsEntryKey(id, section);
   if (!entry) throw new Error("所选实例暂不可用，请重新检测或明确选择其他实例。");
   if (entry.request && (!force || entry.request.force)) return entry.request.promise;
-  if (!force && entry.value && !entry.stale && Date.now() - entry.loadedAt < settingsFreshMs) return entry.value;
+  if (!force && !bypassFresh && entry.value && !entry.stale && Date.now() - entry.loadedAt < settingsFreshMs) return entry.value;
   entry.request?.controller.abort();
   const request = { force, controller: new AbortController(), promise: null };
   entry.request = request;

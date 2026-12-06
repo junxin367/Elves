@@ -25,18 +25,29 @@ function applySessionCatalog(result) {
   setSessionTypes(result.types.filter(kind => typeof kind.id === "string" && typeof kind.label === "string"));
   setSessionInstances(result.instances.filter(instance => typeof instance.id === "string"
     && typeof instance.label === "string" && sessionTypes.some(kind => kind.id === instance.backend)));
+  // 若冷启动阶段在 /api/settings/environments 返回前仅基于回退目录做过预迁移，且服务端仍未保存 sessionInstances，
+  // 收到真实目录后须按真实 installed/legacyDefault 重新迁移，防止未安装 Codex 被持久化为 true，
+  // 同时绝不抹除已存在的本地或共享实例开关。
+  if (applySessionPreferences.migratedFromFallback && sharedSettingsState.settings.sessionInstances === null) {
+    appearance.sessionInstances = null;
+  }
+  applySessionPreferences.migratedFromFallback = false;
   applySessionPreferences();
   renderSessionInstances();
   if (getMainPaneRef("form")) { renderSidebar(); updateComposer(); }
 }
 export function applySessionPreferences() {
-  migrateSessionInstances(appearance, availableSessionInstances());
+  const fromFallback = !sessionInstances.length;
+  if (migrateSessionInstances(appearance, availableSessionInstances())) {
+    applySessionPreferences.migratedFromFallback = fromFallback;
+  }
   const filter = sessionFilterValue();
   if (JSON.stringify(appearance.sessionFilter) !== JSON.stringify(filter)) {
     appearance.sessionFilter = filter;
   }
-  if (!sessionInstanceEnabled(creationInstanceId)) {
-    const next = newChatBackendOptions()[0];
+  const readyOptions = newChatBackendOptions();
+  if (!readyOptions.some(option => option.value === creationInstanceId)) {
+    const next = readyOptions[0];
     if (next && readMainSessionState().creating) setCreationBackend(next.value);
     else if (next) { setCreationInstanceId(next.value); assignCreationBackend(next.backend); }
   }
@@ -69,9 +80,11 @@ export async function loadSessionInstances(force = false) {
   return request;
 }
 export async function setInstanceDisplay(id, enabled) {
-  if (typeof enabled !== "boolean" || !availableSessionInstances().some(instance => instance.id === id)) return;
+  const target = availableSessionInstances().find(instance => instance.id === id);
+  if (typeof enabled !== "boolean" || !target || (enabled && target.installed === false)) return;
   // 用户要求实例显示设置跨端共享；只改显示入口，不停止任一实例的原生任务。
   migrateSessionInstances(appearance, availableSessionInstances());
+  applySessionPreferences.migratedFromFallback = false;
   const next = { ...appearance.sessionInstances, [id]: enabled };
   const patch = { sessionInstances: sharedSettingsState.settings.sessionInstances === null ? next : { [id]: enabled } };
   const filter = sessionFilterValue();
@@ -98,8 +111,10 @@ export function renderSessionInstances() {
       const copy = element("span", "appearance-environment-copy");
       copy.append(element("strong", "", instance.label), element("small", "muted", instance.status || "可接入"));
       if (instance.executable) copy.append(element("small", "muted session-instance-path", instance.executable));
+      const uninstalled = instance.installed === false;
       const control = createSwitch({
-        checked: sessionInstanceEnabled(instance.id),
+        checked: !uninstalled && sessionInstanceEnabled(instance.id),
+        disabled: uninstalled,
         ariaLabel: `显示此实例：${instance.label}`,
       });
       control.dataset.instanceId = instance.id;

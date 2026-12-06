@@ -19,6 +19,8 @@ export function mountRemoteSettings(dialog, {
 } = {}) {
   const find = id => $("#" + id, dialog);
   const instance = find("instruction-instance"), input = find("instruction-content"), skeleton = find("instruction-skeleton");
+  // 全本机实例均未安装时允许空选以展示「尚未选择」，与权限页/会话实例页保持一致。
+  if (instance) instance.selectAllowEmpty = true;
   const status = find("instruction-status"), save = find("instruction-save"), reload = find("instruction-reload");
   applyButton(reload, { variant: "secondary" });
   applyButton(save, { variant: "primary" });
@@ -36,10 +38,13 @@ export function mountRemoteSettings(dialog, {
   const ownerKey = id => cache?.identity(id) ?? id;
   // 用户要求正常读取后不显示“已读取”；检测、读取及撤销编辑恢复原文时显示默认描述。
   const dirty = () => current && input.value !== current.content;
-  // 历史会话保留的已卸载实例不能冒充当前安装；本机 Codex 通过独立远程服务管理全局指令。
-  const instanceAvailable = id => instances.some(value => value.id === id && environments?.some(environment =>
-    environment.id === value.environmentId && environment.user === value.user && !environment.error
-      && (value.id === "codex:local" || !!environment.executables?.[value.backend])));
+  // 历史会话保留的已卸载实例及未安装的本机默认槽位均不可用于编辑全局指令。
+  const instanceAvailable = id => instances.some(value => value.id === id && value.installed !== false
+    && environments?.some(environment =>
+      environment.id === value.environmentId && environment.user === value.user && !environment.error
+        && (value.id === "codex:local"
+          ? (!environment.executables || !!environment.executables.codex)
+          : !!environment.executables?.[value.backend])));
   const update = () => {
     const initialReading = Boolean((reading || detection || entering) && !current);
     const saveDisabled = saving || !!detection || !current || !instanceAvailable(current.instanceId)
@@ -56,15 +61,27 @@ export function mountRemoteSettings(dialog, {
   };
   const renderInstances = () => {
     const old = instance.value;
-    const options = instances.map(value => ({ value: value.id, label: value.label, icon: value.backend,
-      disabled: !instanceAvailable(value.id) }));
+    const options = instances.map(value => ({
+      value: value.id,
+      label: value.label,
+      icon: value.backend,
+      ...(value.installed === false ? { description: "未安装" } : {}),
+      disabled: !instanceAvailable(value.id),
+    }));
     if (old && !instances.some(value => value.id === old)) {
       // 实例暂不可用时保留原目标，不能把旧指令和草稿悄悄配给另一个本机/WSL 文件。
       const previous = instance.selectOptions.find(option => option.value === old);
       options.push({ value: old, label: previous?.label || old, icon: previous?.icon || old.split(":")[0],
         description: "暂不可用", disabled: true });
     }
-    setSelectOptions(instance, options, old || preferredInstance() || "codex:local");
+    const keepOld = Boolean(old) && (
+      instanceAvailable(old)
+      || current?.instanceId === old
+      || instructionDrafts.has(keyFor({ instanceId: old }))
+    );
+    const preferred = preferredInstance();
+    const fallback = options.find(option => !option.disabled)?.value || "";
+    setSelectOptions(instance, options, (keepOld ? old : "") || (preferred && instanceAvailable(preferred) ? preferred : "") || fallback);
   };
   async function detect(force = false) {
     if (detection) return detection;
@@ -218,7 +235,20 @@ export function mountRemoteSettings(dialog, {
       const enteringInstructions = page === "instructions";
       if (enteringInstructions) { entering = true; update(); }
       try {
-        if (!environments) await detect();
+        if (!environments) {
+          await detect();
+        } else {
+          // 在「会话实例」完成一键安装或外部环境变化后，复用 settingsEnvironments 同步最新目录快照（命中缓存时 0 网络请求）。
+          try {
+            const latest = await loadInstances(false);
+            if (alive() && Array.isArray(latest?.environments) && Array.isArray(latest?.instances)
+                && (latest.environments !== environments || latest.instances !== instances)) {
+              environments = latest.environments;
+              instances = latest.instances;
+              renderInstances();
+            }
+          } catch {}
+        }
         if (!environments) return;
         if (enteringInstructions && alive()) await read();
       } finally {

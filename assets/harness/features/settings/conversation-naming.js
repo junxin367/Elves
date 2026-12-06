@@ -11,7 +11,7 @@ import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
 import { saveSharedSettings } from "../../core/actions.js";
 import { connected, session } from "../../core/state.js";
 import { privateInputScope } from "../session/capabilities.js";
-import { availableSessionInstances } from "../session/instances.js";
+import { availableSessionInstances, installedSessionInstances } from "../session/instances.js";
 import { sharedSettingsState, sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import { settingsEnvironments, settingsPageCache } from "./instance-settings-cache.js";
 
@@ -252,16 +252,24 @@ export function mountConversationNaming(page) {
   }
   function renderInstances() {
     // Antigravity 实例暂不支持作为自动命名引擎（后端 conversation_naming.rs 同步拒绝 antigravity:*）；
-    // 命名实例下拉项保持禁用并标为“（暂不可用）”，仅开放 Codex 与 Claude 实例。
-    const choices = availableSessionInstances().map(instance => {
+    // 未安装的本机默认槽位不在「会话命名」下拉中透出，已保存的旧配置单独保留为禁用项供用户核对。
+    const allInstances = availableSessionInstances();
+    const installed = typeof installedSessionInstances === "function"
+      ? installedSessionInstances(allInstances)
+      : allInstances.filter(instance => instance && instance.installed !== false);
+    const choices = installed.map(instance => {
       const blocked = instance.backend === "antigravity";
       return { value: instance.id, label: blocked ? `${instance.label}（暂不可用）` : instance.label,
         icon: instance.backend, disabled: blocked || !instance.ready || !!instance.error };
     });
     if (draft?.instanceId && !choices.some(option => option.value === draft.instanceId)) {
+      const known = allInstances.find(instance => instance.id === draft.instanceId);
       const previous = instances.selectOptions.find(option => option.value === draft.instanceId);
-      choices.push({ value: draft.instanceId, label: previous?.label || draft.instanceId,
-        icon: previous?.icon || draft.instanceId.split(":")[0], disabled: true });
+      const fallbackLabel = known?.installed === false
+        ? `${known.label}（未安装）`
+        : previous?.label || draft.instanceId;
+      choices.push({ value: draft.instanceId, label: fallbackLabel,
+        icon: known?.backend || previous?.icon || draft.instanceId.split(":")[0], disabled: true });
     }
     setSelectOptions(instances, choices, draft?.instanceId || "");
   }

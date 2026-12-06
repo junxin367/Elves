@@ -1,7 +1,7 @@
 //! Antigravity 会话执行后端：调用官方运行时与上游在线能力严格经官方 CLI 的 ACP（Agent Client Protocol）协议处理；
 //! 本地用户配置文件与本地已落盘对话转录按本机或所属 WSL 实例直接只读/安全写入（见 AGENTS.md）。
 
-mod agy_update;
+pub(crate) mod agy_update;
 pub(crate) mod acp;
 mod checkpoints;
 mod elicitation;
@@ -1249,15 +1249,20 @@ fn apply_waiting_requests(view: &mut Value, requests: Vec<Value>) {
     view["requests"] = json!(requests);
 }
 
-/// 参与自动更新的实例：已识别可接入，并且用户在「设置 → 会话实例」里显式启用。
-/// Antigravity 实例默认关闭，没启用的实例不替用户更新。
-fn update_targets(instances: &[super::instances::Instance], enabled: &[String]) -> Vec<EnvConfig> {
+/// 参与自动更新的实例：已识别可接入、在「设置 → 会话实例」里显式启用，且未开启「禁用自动升级」。
+/// Antigravity 实例默认关闭，没启用或用户已禁用自动升级的实例不替用户自动更新。
+fn update_targets(
+    instances: &[super::instances::Instance],
+    enabled: &[String],
+    disabled_auto_update: &HashSet<String>,
+) -> Vec<EnvConfig> {
     instances
         .iter()
         .filter(|instance| {
             instance.backend == "antigravity"
                 && instance.ready
                 && enabled.iter().any(|id| *id == instance.id)
+                && !disabled_auto_update.contains(&instance.id)
         })
         .map(|instance| EnvConfig {
             distribution: instance.distribution.clone(),
@@ -1281,6 +1286,7 @@ mod update_target_tests {
             distribution: distribution.into(),
             user: user.into(),
             executable: "/usr/bin/agy".into(),
+            installed: true,
             ready,
             status: String::new(),
             legacy_default: false,
@@ -1302,15 +1308,38 @@ mod update_target_tests {
             claude.id.clone(),
         ];
         let targets = update_targets(
-            &[enabled_local, enabled_wsl, disabled, not_ready, claude],
+            &[
+                enabled_local.clone(),
+                enabled_wsl.clone(),
+                disabled,
+                not_ready,
+                claude,
+            ],
             &enabled_ids,
+            &HashSet::new(),
         );
         assert_eq!(
             targets.iter().map(|config| config.distribution.as_str()).collect::<Vec<_>>(),
             vec!["", "enabled-distro"],
             "默认关闭（未启用）、尚未就绪和其他后端的实例都不能被更新"
         );
-        assert!(update_targets(&[instance("antigravity", "", true)], &[]).is_empty());
+        let suppressed = HashSet::from([enabled_wsl.id.clone()]);
+        let after_disable = update_targets(
+            &[enabled_local, enabled_wsl],
+            &enabled_ids,
+            &suppressed,
+        );
+        assert_eq!(
+            after_disable
+                .iter()
+                .map(|config| config.distribution.as_str())
+                .collect::<Vec<_>>(),
+            vec![""],
+            "用户在设置中禁用自动升级的 Antigravity 实例必须被后台更新调度跳过"
+        );
+        assert!(
+            update_targets(&[instance("antigravity", "", true)], &[], &HashSet::new()).is_empty()
+        );
     }
 }
 
@@ -1773,7 +1802,15 @@ impl Antigravity {
             return agy_update::clamp_wait(None);
         }
         let environments = super::preferences::detect(&controller.state_dir, false).await;
-        let configs = update_targets(&super::instances::catalog(&environments), &enabled);
+        // 用户要求（2026-12-06）：支持在「设置 → 会话实例」按实例禁用自动升级；
+        // 开启后跳过该实例的启动与空闲自动更新调度，子进程仍保留 AGY_CLI_DISABLE_AUTO_UPDATE=true 防止弹窗。
+        let disabled_auto_update =
+            super::instance_settings::disabled_auto_update_instances(&controller.state_dir);
+        let configs = update_targets(
+            &super::instances::catalog(&environments),
+            &enabled,
+            &disabled_auto_update,
+        );
         // 只有存在到期的 WSL 实例时才查询运行中的发行版，避免白白启动 wsl.exe。
         let running = if configs
             .iter()
@@ -1797,6 +1834,10 @@ impl Antigravity {
                     Some(outcome) => {
                         if outcome == agy_update::UpdateOutcome::Updated {
                             self.invalidate_version_caches(&instance_id).await;
+                            crate::instance_settings::runtime::invalidate_antigravity_version_cache(
+                                &instance_id,
+                            )
+                            .await;
                         }
                         // 更新（或失败退避）已经改写了下次时间，下一轮再看。
                         wake = agy_update::clamp_wait(None);
@@ -1811,13 +1852,175 @@ impl Antigravity {
     }
 
     /// agy 更新成功后，按版本缓存的模型目录和命令清单作废，下次使用时重新探测。
-    #[cfg(not(test))]
     async fn invalidate_version_caches(&self, instance_id: &str) {
         self.catalogs.lock().await.remove(instance_id);
         self.command_catalogs
             .lock()
             .await
             .retain(|(instance, _), _| instance != instance_id);
+    }
+
+    /// 返回指定 Antigravity 实例当前正在执行、压缩中、存在未落定后台命令或等待审批/在途 RPC 的活跃会话数量（不含真正空闲进程）。
+    /// 使用无锁 `read_snapshot()`，避免在设置页读取路径上被持久化写锁阻塞。
+    pub(crate) async fn active_session_count(&self, instance_id: &str) -> usize {
+        let waiting_ids: HashSet<String> = self
+            .requests
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, map)| !map.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let runtime_snapshot: HashMap<String, Arc<ActiveRuntime>> = self
+            .runtimes
+            .lock()
+            .await
+            .iter()
+            .map(|(id, rt)| (id.clone(), rt.clone()))
+            .collect();
+        let saved = self.saved.read_snapshot();
+        let mut active = 0usize;
+        for c in saved
+            .conversations
+            .values()
+            .filter(|c| !c.deleted && c.config.instance_id() == instance_id)
+        {
+            if c.active() || c.compacting() || waiting_ids.contains(&c.id) {
+                active += 1;
+                continue;
+            }
+            // 未落定后台命令、待答询问与在途 RPC 仅在存在存活的 ACP 运行时进程时才占用可执行文件；
+            // 已过期回收或进程重启后残留的历史 turns 不能永久锁死后续升级（与 runtime_reclaim.rs 一致）。
+            if let Some(rt) = runtime_snapshot.get(&c.id)
+                && rt.client.is_live()
+            {
+                let has_unsettled = !c.native_id.is_empty()
+                    && c.turns
+                        .iter()
+                        .any(|turn| task_notices::has_unsettled_command(turn, &c.native_id));
+                if has_unsettled
+                    || rt.client.has_pending_elicitation().await
+                    || rt.client.has_in_flight_requests().await
+                {
+                    active += 1;
+                }
+            }
+        }
+        active
+    }
+
+    /// 手动升级前安全回收真正空闲的 ACP 进程与额度监控终端（遵循 `runtime_reclaim` 的锁序与优雅退出流程，
+    /// 绝不强杀活跃、等待审批、有在途 RPC 或存在未落定后台命令的会话），并短暂等待已关闭进程的 stdout
+    /// 读取任务释放 `AgyProcessLease`，避免假性 409 竞态。
+    pub(crate) async fn prepare_manual_upgrade(&self, instance_id: &str) -> Result<(), usize> {
+        self.quota_tui.close_instance(instance_id).await;
+        let waiting_ids: HashSet<String> = self
+            .requests
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, map)| !map.is_empty())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let runtime_snapshot: Vec<(String, Arc<ActiveRuntime>)> = self
+            .runtimes
+            .lock()
+            .await
+            .iter()
+            .map(|(id, rt)| (id.clone(), rt.clone()))
+            .collect();
+        let idle_candidates: Vec<(String, Arc<ActiveRuntime>)> = {
+            let saved = self.saved.read_snapshot();
+            runtime_snapshot
+                .into_iter()
+                .filter(|(id, rt)| {
+                    rt.client.is_live()
+                        && saved.conversations.get(id).is_some_and(|c| {
+                            let has_unsettled = !c.native_id.is_empty()
+                                && c.turns.iter().any(|turn| {
+                                    task_notices::has_unsettled_command(turn, &c.native_id)
+                                });
+                            !c.deleted
+                                && c.config.instance_id() == instance_id
+                                && !c.active()
+                                && !c.compacting()
+                                && !waiting_ids.contains(id)
+                                && !has_unsettled
+                        })
+                })
+                .collect()
+        };
+        for (id, candidate_rt) in idle_candidates {
+            let Ok(_lifecycle) = self.lifecycle_gate.try_read() else {
+                continue;
+            };
+            let lock = self.lock(&id).await;
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            let runtime = {
+                let saved = self.saved.lock().await;
+                let idle = saved.conversations.get(&id).is_some_and(|c| {
+                    let has_unsettled = !c.native_id.is_empty()
+                        && c.turns
+                            .iter()
+                            .any(|turn| task_notices::has_unsettled_command(turn, &c.native_id));
+                    !c.deleted && !c.active() && !c.compacting() && !has_unsettled
+                });
+                let has_request = self
+                    .requests
+                    .lock()
+                    .await
+                    .get(&id)
+                    .is_some_and(|map| !map.is_empty());
+                let quiet = !candidate_rt.client.has_pending_elicitation().await
+                    && !candidate_rt.client.has_in_flight_requests().await;
+                if !idle || has_request || !quiet {
+                    None
+                } else {
+                    let mut runtimes = self.runtimes.lock().await;
+                    if runtimes
+                        .get(&id)
+                        .is_some_and(|current| Arc::ptr_eq(current, &candidate_rt))
+                    {
+                        runtimes.remove(&id)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(rt) = runtime {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    rt.client.session_close(&rt.native_session_id),
+                )
+                .await;
+                rt.client
+                    .close_gracefully(std::time::Duration::from_secs(5))
+                    .await;
+            }
+        }
+        // `AgyProcessLease` 由 ACP stdout 读取任务持有，在进程退出后读到 EOF 才异步释放；
+        // 无活跃会话但租约尚未归零时短暂轮询等待，避免刚回收空闲进程就被误判为占用。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let active = self.active_session_count(instance_id).await;
+            let leases = agy_update::session_leases_count(instance_id);
+            let blocking = active.max(leases);
+            if blocking == 0 {
+                return Ok(());
+            }
+            if active > 0 || std::time::Instant::now() >= deadline {
+                return Err(blocking);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    pub(crate) async fn finish_manual_upgrade(&self, instance_id: &str, upgraded: bool) {
+        if upgraded {
+            self.invalidate_version_caches(instance_id).await;
+        }
     }
 
     fn is_accepting(&self) -> bool {
@@ -2040,8 +2243,15 @@ impl Antigravity {
     pub(crate) async fn add_known_instances(&self, instances: &mut Vec<super::instances::Instance>) {
         let saved = self.saved.read_snapshot();
         for c in saved.conversations.values().filter(|c| !c.deleted) {
+            if c.config.validate().is_err() {
+                continue;
+            }
             let inst_id = c.config.instance_id();
-            if c.config.validate().is_err() || instances.iter().any(|item| item.id == inst_id) {
+            if let Some(existing) = instances.iter_mut().find(|item| item.id == inst_id) {
+                // 本机默认槽位暂未检测到可执行文件但存在历史会话时，保留未安装状态以允许一键安装，并标注历史会话提示。
+                if !existing.installed {
+                    existing.status = "已有会话，环境暂未检测到".into();
+                }
                 continue;
             }
             instances.push(super::instances::Instance {
@@ -2060,6 +2270,8 @@ impl Antigravity {
                 distribution: c.config.distribution.clone(),
                 user: c.config.user.clone(),
                 executable: c.config.executable.clone(),
+                // 非本机（如暂未启动的 WSL）已有历史会话保留项并非未安装默认槽位，保持 installed=true 以便查看历史或关闭显示。
+                installed: !c.config.is_local(),
                 ready: false,
                 status: "已有会话，环境暂未检测到".into(),
                 legacy_default: false,

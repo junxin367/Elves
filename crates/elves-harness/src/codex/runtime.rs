@@ -152,6 +152,11 @@ impl Runtime {
         if let Some(connection) = current.as_ref().filter(|c| c.alive.load(Ordering::Acquire)) {
             return Ok(connection.clone());
         }
+        // 本机 Codex 正在执行一键安装或手动升级时，阻止并发健康检查/侧栏请求在升级中途重新拉起 app-server 占用可执行文件，
+        // 且不写入 30s retry_after 退避，升级或安装完成后立即恢复可用。
+        if crate::instance_settings::runtime::is_upgrading("codex:local") {
+            bail!("Codex CLI 正在升级或安装中，请稍后重试");
+        }
         if current.take().is_some() {
             *self.retry_after.lock().await = Some(Instant::now() + Duration::from_secs(3));
         }
@@ -505,6 +510,10 @@ impl Runtime {
             .await
     }
 
+    pub async fn clear_retry_after(&self) {
+        *self.retry_after.lock().await = None;
+    }
+
     pub async fn shutdown(&self) {
         let connection = self.connection.lock().await.take();
         // 用户要求断开后能独立恢复；即使旧请求仍持有连接，也须先结束旧引擎，防止两个写入者并存。
@@ -518,6 +527,7 @@ impl Runtime {
         }
         self.reads.clear().await;
         self.health.lock().await.take();
+        *self.retry_after.lock().await = None;
     }
 
     pub async fn connection_state(&self) -> ConnectionState {

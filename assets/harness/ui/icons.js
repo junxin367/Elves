@@ -99,6 +99,7 @@ export function icon(name) {
     // 会话内统一无边框错误提示图标：空心感叹圆，颜色随 neutral / warning / danger 语义自动继承。
     errorCircle: '<circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16.25" r=".75" fill="currentColor" stroke="none"/>',
     arrowUp: '<path d="M12 19V5m-6 6 6-6 6 6"/>',
+    download: '<path d="M12 4v11m-5-4 5 5 5-5M5 20h14"/>',
     steer: '<path d="M4 5v5a4 4 0 0 0 4 4h12m-5-5 5 5-5 5"/>',
     retry: '<path d="M3 10a9 9 0 1 1 2.4 8"/><path d="M3 4v6h6"/>',
     terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/>',

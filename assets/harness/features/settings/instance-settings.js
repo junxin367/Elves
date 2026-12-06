@@ -3,8 +3,9 @@
 // 本机端在 API 接入行提供独立 API 设置页入口，远程网页/PWA/Android 隐藏且后端拒绝。
 import { createBadge } from "../../ui/badge.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
+import { copyText } from "../../ui/clipboard.js";
 import { button, element } from "../../ui/dom.js";
-import { confirmAction, openSettingsPrompt } from "../../ui/dialog.js";
+import { confirmAction, createModalDialog, openSettingsPrompt } from "../../ui/dialog.js";
 import { icon } from "../../ui/icons.js";
 import { applyTextInput, createSearchInput, createUnitInput } from "../../ui/input.js";
 import { configureModelMenuWidth } from "../../ui/menu-parts.js";
@@ -19,12 +20,13 @@ import { loadModels, refreshSkillCatalog, updateComposer } from "../../core/acti
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, availableSessionInstances, sessionInstanceEnabled, sessionInstances } from "../session/instances.js";
-import { loadSessionInstances, setInstanceDisplay } from "../session/instance-catalog.js";
+import { setInstanceDisplay } from "../session/instance-catalog.js";
 import { invalidateModelSettings, setSelectedEffort } from "../composer/options-state.js";
 import { sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import {
-  cachedInstanceSettings, hydratePersistedInstanceSettings, instanceSettingsIdentity,
-  invalidateInstanceSettings, readInstanceSettings, storeInstanceSettings
+  abortInstanceSettingsRead, cachedInstanceSettings, hydratePersistedInstanceSettings,
+  instanceSettingsIdentity, invalidateInstanceSettings, readInstanceSettings,
+  settingsEnvironments, storeInstanceSettings, syncInstanceCatalogAndStore
 } from "./instance-settings-cache.js";
 import { mountInstanceApiSettings } from "./instance-api-settings.js";
 import { notice } from "../../ui/notice.js";
@@ -89,7 +91,7 @@ export const settingsNavigation = [
   ] }
 ];
 export const instanceSettingPages = [
-  { id: "types", label: "会话实例", section: "general", description: "按实例管理接入方式、显示模型、缓存压缩、连接推理与高级选项。" },
+  { id: "types", label: "会话实例", section: "general", description: "按实例管理版本升级、接入方式、显示模型、缓存压缩、连接推理与高级选项。" },
   { id: "skills", label: "Skills", section: "skills", description: "查看和管理所选实例的 Skills。" },
   { id: "mcp", label: "MCP", section: "mcp", description: "查看和管理所选实例的 MCP 服务。" },
   { id: "hooks", label: "钩子", section: "hooks", description: "查看和管理所选实例的原生钩子。" }
@@ -106,6 +108,28 @@ function maskAccountEmail(account) {
   const at = email.lastIndexOf("@");
   // 与额度弹窗保持同一脱敏规则：@ 前保留前 3 个字符并固定追加 ***，域名完整保留。
   return at < 0 ? email : `${[...email.slice(0, at)].slice(0, 3).join("")}***${email.slice(at)}`;
+}
+// 用户要求（2026-12-06）：程序路径在桌面端采用保尾截断，前置目录过长省略、尾部文件名始终可见，划词复制保留完整原始路径。
+function splitExecutablePath(raw) {
+  const value = typeof raw === "string" ? raw : "";
+  const sepIndex = Math.max(value.lastIndexOf("\\"), value.lastIndexOf("/"));
+  if (sepIndex <= 0 || sepIndex >= value.length - 1) return { prefix: "", tail: value };
+  return { prefix: value.slice(0, sepIndex), tail: value.slice(sepIndex) };
+}
+function formatVersionText(version) {
+  const text = typeof version === "string" ? version.trim() : "";
+  if (!text) return "未检测到";
+  return /^[vV]/.test(text) ? text : `v${text}`;
+}
+function formatRelativeCheckTime(checkedAtMs) {
+  if (!Number.isFinite(checkedAtMs) || checkedAtMs <= 0) return "";
+  const deltaSec = Math.max(0, Math.floor((Date.now() - checkedAtMs) / 1000));
+  if (deltaSec < 60) return "刚刚已检查";
+  const deltaMin = Math.floor(deltaSec / 60);
+  if (deltaMin < 60) return `${deltaMin} 分钟前已检查`;
+  const deltaHour = Math.floor(deltaMin / 60);
+  if (deltaHour < 24) return `${deltaHour} 小时前已检查`;
+  return `${Math.floor(deltaHour / 24)} 天前已检查`;
 }
 function fieldCopy(label, description) {
   const copy = element("span", "appearance-field-copy");
@@ -146,7 +170,29 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   let resettingMemories = false, emailRevealed = false;
   let savingHidden = false, pendingHidden = null, queuedHidden = null, recordIdentity = "", promptEditor = null;
   let generation = 0, message = "", externalRefresh = false, inventoryQuery = "";
-  let apiSettingsView = null, apiReturnFocus = null;
+  let apiSettingsView = null, apiReturnFocus = null, upgradeLogDialog = null, remoteUpdatingTimer = null;
+  const runtimeOpByInstance = new Map();
+  const clearRemoteUpdatingTimer = () => {
+    if (remoteUpdatingTimer != null) { clearTimeout(remoteUpdatingTimer); remoteUpdatingTimer = null; }
+  };
+  const scheduleRemoteUpdatingCheck = () => {
+    if (remoteUpdatingTimer != null || !alive() || name !== "general") return;
+    remoteUpdatingTimer = setTimeout(() => {
+      remoteUpdatingTimer = null;
+      if (!alive() || name !== "general" || page.closest?.(".appearance-settings-page")?.hidden) return;
+      if (record?.runtime?.updating === true && !loading && !detecting && !saving && !resettingMemories) {
+        // 绕过 60 秒热缓存检查后端实时 updating 标志，但不传 forceReload 以免触发慢探测。
+        void refresh(false, { bypassFresh: true });
+      }
+    }, 4000);
+  };
+  const getRuntimeOp = (id = selected) => runtimeOpByInstance.get(id)
+    || { phase: "idle", message: "", output: "", failedAction: "" };
+  const setRuntimeOp = (id, next) => {
+    if (!id) return;
+    if (!next || next.phase === "idle") runtimeOpByInstance.delete(id);
+    else runtimeOpByInstance.set(id, next);
+  };
   const inventoryControls = new Set();
   const alive = () => !disposed && page.isConnected && scope === privateInputScope(session);
   // 过期缓存后台核对时可继续编辑；已知跨端变化或服务、CLI 身份变化后，旧记录只供查看。
@@ -192,15 +238,19 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     name === "general" ? "当前会话实例" : `${sections[name]}的会话实例`, [], "", "",
     option => [option?.icon ? brand(option.icon) : icon("allSessions"),
       element("span", "select-label", option?.label || "请选择会话实例"), icon("chevron")]);
+  // 无可选实例时允许空选以展示「请选择会话实例」，避免触发器回落选中已禁用的未安装槽位。
+  instances.selectAllowEmpty = true;
   targetRow.append(element("span", "", "会话实例"), instances); head.append(targetRow);
   const display = switchControl("显示此实例", false);
+  const displayCopy = fieldCopy("显示此实例", "所有客户端共用，不影响运行中的任务。");
+  const displayCopyHint = displayCopy.children?.[1] || null;
   const identityRow = element("div", "appearance-field instance-identity-row");
   const identityLabel = element("span", "instance-identity-label", "接入方式");
   const identityValue = element("div", "instance-identity-value");
   if (name === "general") {
     // 用户要求设置行标题与说明不通过 <label> 转发点击触发右侧开关或控件；控件本体已具备完整 aria-label。
     const row = element("div", "appearance-field");
-    row.append(fieldCopy("显示此实例", "所有客户端共用，不影响运行中的任务。"), display);
+    row.append(displayCopy, display);
     head.append(row);
     // 用户要求在「显示此实例」下方新增「接入方式」行，统一展示当前实例账号/订阅或 API 名称/地址。
     identityRow.append(identityLabel, identityValue);
@@ -386,30 +436,48 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   }
 
   function sync() {
+    const runtimeOp = getRuntimeOp(selected);
+    const localRuntimeBusy = runtimeOp.phase === "checking" || runtimeOp.phase === "upgrading"
+      || runtimeOp.phase === "installing";
+    const remoteRuntimeUpdating = !localRuntimeBusy && record?.runtime?.updating === true;
+    const runtimeBusy = localRuntimeBusy || remoteRuntimeUpdating;
+    if (remoteRuntimeUpdating && alive() && name === "general" && !page.closest?.(".appearance-settings-page")?.hidden) {
+      scheduleRemoteUpdatingCheck();
+    } else {
+      clearRemoteUpdatingTimer();
+    }
+    const isUninstalled = currentInstance()?.installed === false || record?.runtime?.installed === false;
     instances.disabled = !alive() || detecting || saving || resettingMemories
       || !availableSessionInstances().length;
-    const reloadDisabled = !alive() || detecting || saving || resettingMemories || loading
-      || !session || !connected || !currentInstance() || !!currentInstance().error;
+    // 跨标签页看到的远程 updating 状态不得锁定「重新读取」按钮，否则对方无变更结束时本页无法恢复。
+    const reloadDisabled = !alive() || detecting || saving || resettingMemories || loading || localRuntimeBusy
+      || !session || !connected || !currentInstance() || !!currentInstance().error
+      || (name !== "general" && currentInstance().installed === false);
     // 手动重新读取且已有内容时保留原卡片不清空，按钮原位锁宽转圈并展示顶部 2px 扫描进度线；
     // 无缓存首读骨架期仅禁用按钮，避免与骨架屏双重加载动画叠加。
     const showManualReload = manualReloading && loading && !!record;
     setButtonLoading(reload, showManualReload, { busyLabel: "正在重新读取", disabled: reloadDisabled });
     contentHost.classList?.toggle?.("is-revalidating", showManualReload);
-    contentHost.setAttribute("aria-busy", String(Boolean(loading || detecting)));
-    // 显示开关来自服务端共享偏好，不等待原生配置读取；实例检测或保存期间仍锁定目标。
+    contentHost.setAttribute("aria-busy", String(Boolean(loading || detecting || runtimeBusy)));
+    // 显示开关来自服务端共享偏好，不等待原生配置读取；未安装实例禁用显示开关并提示先安装。
     // 统一经 setSwitchState 同步 checked / indeterminate / disabled 与 role / aria-checked。
+    if (displayCopyHint) {
+      displayCopyHint.textContent = isUninstalled
+        ? "尚未安装，请先在下方「版本与升级」安装后开启。"
+        : "所有客户端共用，不影响运行中的任务。";
+    }
     setSwitchState(display, {
-      checked: sessionInstanceEnabled(selected),
+      checked: !isUninstalled && sessionInstanceEnabled(selected),
       indeterminate: !currentInstance(),
       disabled: !alive() || detecting || saving || resettingMemories || !currentInstance()
-        || !connected || !sharedSettingsWritable(session),
+        || isUninstalled || !connected || !sharedSettingsWritable(session),
     });
     // 用户要求：已有零跳动骨架、持久化缓存静默更新或锁宽重读按钮时，底栏不再重复显示“正在读取实例设置…”文案；
     // 仅保留明确的业务状态反馈（保存、删除记忆、只读提示与错误说明）。
     status.textContent = resettingMemories ? "正在删除 Codex 记忆…"
       : saving ? "正在保存…"
       : message;
-    const canWrite = writable();
+    const canWrite = writable() && !runtimeBusy;
     // 仅本次显示模型保存（savingHidden）飞行中忽略自身 invalidateInstanceSettings() 导致的 blocked，
     // 保留全部身份、授权、只读与错误状态校验；非本保存期或保存其他设置时仍与 canWrite 一致。
     const canWriteVisibility = savingHidden ? identityWritable() : canWrite;
@@ -822,6 +890,530 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       }
     ];
   }
+  function buildInstanceSelectOptions(extraUnavailableId = "") {
+    const list = availableSessionInstances();
+    const runtimeById = new Map();
+    let anyMeta = false;
+    if (name === "general") {
+      for (const inst of list) {
+        const rt = inst.id === selected && record?.runtime
+          ? record.runtime
+          : cachedInstanceSettings(inst.id, "general")?.value?.runtime;
+        if (rt) runtimeById.set(inst.id, rt);
+        if (rt?.version || inst.installed === false || rt?.installed === false) anyMeta = true;
+      }
+    } else if (list.some(inst => inst.installed === false)) {
+      anyMeta = true;
+    }
+    const choices = list.map(instance => {
+      const rt = runtimeById.get(instance.id);
+      const uninstalled = instance.installed === false || rt?.installed === false;
+      let description = "";
+      if (anyMeta) {
+        if (instance.error) {
+          description = "暂不可用";
+        } else if (uninstalled) {
+          description = "未安装";
+        } else if (name === "general" && rt?.version) {
+          description = rt.hasUpdate && rt.latestVersion
+            ? `${formatVersionText(rt.version)} · 发现新版本 ${formatVersionText(rt.latestVersion)}`
+            : formatVersionText(rt.version);
+        } else if (name === "general") {
+          description = "选中后查看版本";
+        } else {
+          description = "已安装";
+        }
+      }
+      return {
+        value: instance.id,
+        label: instance.label,
+        icon: instance.backend,
+        ...(description ? { description } : {}),
+        // 用户要求（2026-12-06）：会话实例常规页始终允许选中本机未安装的 Codex / Claude / Antigravity 以触发一键安装；
+        // 扩展页（Skills / MCP / 钩子）仅允许选择已安装实例。
+        disabled: !!instance.error || (name !== "general" && uninstalled),
+      };
+    });
+    if (extraUnavailableId && !choices.some(option => option.value === extraUnavailableId)) {
+      const previous = instances.selectOptions.find(option => option.value === extraUnavailableId);
+      choices.push({
+        value: extraUnavailableId,
+        label: previous?.label || extraUnavailableId,
+        icon: previous?.icon || extraUnavailableId.split(":")[0],
+        ...(anyMeta ? { description: "暂不可用" } : {}),
+        disabled: true,
+      });
+    }
+    return choices;
+  }
+
+  function openUpgradeLogDialog(title, errorMessage, output, returnFocusEl) {
+    if (typeof createModalDialog !== "function") return;
+    upgradeLogDialog?.close?.();
+    const modal = createModalDialog({
+      id: "instance-upgrade-log-dialog",
+      title: title || "升级失败详情",
+      subtitle: errorMessage || "",
+      className: "instance-upgrade-log-dialog",
+      closeOnBackdrop: true,
+      returnFocus: () => (returnFocusEl?.isConnected && !returnFocusEl.disabled ? returnFocusEl : null),
+      onClose: () => { if (upgradeLogDialog === modal) upgradeLogDialog = null; },
+    });
+    const pre = element("pre", "instance-upgrade-log-pre", output || errorMessage || "无详细输出");
+    modal.body.append(pre);
+    const copyBtn = createButton({
+      label: "复制日志",
+      accessibleLabel: "复制升级输出日志",
+      variant: "secondary",
+      onClick: async () => {
+        if (typeof copyText !== "function") return;
+        const copied = await copyText(output || errorMessage || "", { silent: true });
+        if (copied) notice("已复制升级日志");
+      },
+    });
+    const closeBtn = createButton({
+      label: "关闭",
+      accessibleLabel: "关闭升级失败详情弹窗",
+      variant: "primary",
+      onClick: () => modal.close(),
+    });
+    modal.foot?.append(copyBtn, closeBtn);
+    upgradeLogDialog = modal;
+    modal.open({ initialFocus: closeBtn });
+  }
+
+  async function runVersionCheck() {
+    const id = selected, before = record, identity = instanceSettingsIdentity(id, name);
+    const currentOp = getRuntimeOp(id);
+    if (!writable() || !before?.runtime || ["checking", "upgrading", "installing"].includes(currentOp.phase)) return;
+    // 撤销页面读取代次并中止缓存层在途后台读取，防止旧读取失败把 entry.blocked 置 true 锁死新显露的操作/重试按钮。
+    retireRead();
+    abortInstanceSettingsRead(id, name);
+    setRuntimeOp(id, { phase: "checking", message: "", output: "", failedAction: "" });
+    message = "";
+    render();
+    try {
+      const result = await api("/api/settings/instance", {
+        instanceId: id,
+        section: "general",
+        operation: "checkUpdate",
+      });
+      if (scope !== privateInputScope(session)) return;
+      if (identity !== instanceSettingsIdentity(id, name)) {
+        setRuntimeOp(id, { phase: "idle" });
+        if (alive() && selected === id) render();
+        return;
+      }
+      const checked = storeInstanceSettings(id, name, checkedResult(result, id));
+      if (selected === id) {
+        record = checked;
+        needsRead = false;
+        message = "";
+      }
+      const rt = checked.runtime;
+      if (rt?.hasUpdate && rt.latestVersion) {
+        setRuntimeOp(id, { phase: "idle" });
+        if (alive() && selected === id) notice(`发现新版本 ${formatVersionText(rt.latestVersion)}`);
+      } else {
+        const latestText = rt?.version ? `已是最新版本 ${formatVersionText(rt.version)}` : "已是最新版本";
+        // 已是最新时回退到 idle，由 runtime.lastCheckedAtMs 动态计算相对检查时间，避免“刚刚已检查”永久冻结并遮蔽后续状态。
+        setRuntimeOp(id, { phase: "idle" });
+        if (alive() && selected === id) notice(latestText);
+      }
+      if (selected === id && cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
+    } catch (error) {
+      const reason = error?.message || "检查新版本失败，请稍后重试。";
+      setRuntimeOp(id, { phase: "error", message: reason, output: "", failedAction: "check" });
+      if (alive() && selected === id) notice(reason, true);
+    } finally {
+      if (alive()) {
+        if (name === "general") setSelectOptions(instances, buildInstanceSelectOptions(), selected);
+        if (selected === id) {
+          render();
+          if (externalRefresh) { externalRefresh = false; void read(); }
+        }
+      }
+    }
+  }
+
+  async function runManualUpgrade() {
+    const id = selected, before = record, identity = instanceSettingsIdentity(id, name);
+    const currentOp = getRuntimeOp(id);
+    if (!writable() || !before?.runtime || ["checking", "upgrading", "installing"].includes(currentOp.phase)) return;
+    retireRead();
+    abortInstanceSettingsRead(id, name);
+    setRuntimeOp(id, { phase: "upgrading", message: "", output: "", failedAction: "" });
+    message = "";
+    render();
+    try {
+      const result = await api("/api/settings/instance", {
+        instanceId: id,
+        section: "general",
+        operation: "upgrade",
+      });
+      if (scope !== privateInputScope(session)) return;
+      if (identity !== instanceSettingsIdentity(id, name)) {
+        setRuntimeOp(id, { phase: "idle" });
+        if (alive() && selected === id) render();
+        return;
+      }
+      const checked = storeInstanceSettings(id, name, checkedResult(result, id));
+      if (selected === id) {
+        record = checked;
+        needsRead = false;
+        message = "";
+      }
+      const upgrade = result.upgradeResult;
+      if (upgrade && upgrade.ok === false) {
+        const failMsg = upgrade.message || "升级失败，请查看详情后重试。";
+        setRuntimeOp(id, {
+          phase: "error",
+          message: failMsg,
+          output: typeof upgrade.output === "string" ? upgrade.output : "",
+          failedAction: "upgrade",
+        });
+        if (alive() && selected === id) notice(failMsg, true);
+      } else {
+        const okMsg = upgrade?.message
+          || (checked.runtime?.version ? `当前版本 ${formatVersionText(checked.runtime.version)}。` : "升级已完成。");
+        setRuntimeOp(id, { phase: "success", message: okMsg, output: "", failedAction: "" });
+        if (alive() && selected === id) notice(okMsg);
+        if (upgrade?.upgraded) {
+          const removed = readCache.remove(scope, "models", id === "codex:local" ? "global" : id).catch(() => {});
+          if (id === activeInstanceId()) {
+            invalidateModelSettings(); updateComposer();
+            void removed.then(() => {
+              if (scope === privateInputScope(session) && id === activeInstanceId()) return loadModels(true);
+            }).catch(() => {});
+          }
+        }
+      }
+      if (selected === id && cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
+    } catch (error) {
+      const reason = error?.message || "升级失败，请稍后重试。";
+      setRuntimeOp(id, { phase: "error", message: reason, output: "", failedAction: "upgrade" });
+      if (alive() && selected === id) notice(reason, true);
+    } finally {
+      if (alive()) {
+        if (name === "general") setSelectOptions(instances, buildInstanceSelectOptions(), selected);
+        if (selected === id) {
+          render();
+          if (externalRefresh) { externalRefresh = false; void read(); }
+        }
+      }
+    }
+  }
+
+  async function runLocalInstall() {
+    const id = selected, before = record;
+    const currentOp = getRuntimeOp(id);
+    if (!writable() || !before?.runtime || ["checking", "upgrading", "installing"].includes(currentOp.phase)) return;
+    retireRead();
+    abortInstanceSettingsRead(id, name);
+    setRuntimeOp(id, { phase: "installing", message: "", output: "", failedAction: "" });
+    message = "";
+    render();
+    try {
+      const result = await api("/api/settings/instance", {
+        instanceId: id,
+        section: "general",
+        operation: "install",
+      });
+      if (scope !== privateInputScope(session)) return;
+      const install = result.installResult;
+      const becameInstalled = install?.installed === true || result.runtime?.installed === true;
+      if (becameInstalled) {
+        const validated = checkedResult(result, id);
+        const { synced: envSynced, record: checked } = await syncInstanceCatalogAndStore(
+          id, name, validated, { expectedInstalled: true }
+        );
+        if (scope !== privateInputScope(session)) return;
+        if (selected === id) {
+          record = checked;
+          if (envSynced) {
+            recordIdentity = instanceSettingsIdentity(id, name);
+            needsRead = false;
+            message = "";
+            if (cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
+          } else {
+            needsRead = true;
+            message = "安装已完成，但实例目录同步失败，请点击「重新读取」重试。";
+          }
+        }
+        if (install && install.ok === false) {
+          const failMsg = install.message || "安装脚本退出异常，但已检测到可执行文件，请查看详情确认。";
+          setRuntimeOp(id, {
+            phase: "error",
+            message: failMsg,
+            output: typeof install.output === "string" ? install.output : "",
+            failedAction: "install",
+          });
+          if (alive() && selected === id) notice(failMsg, true);
+        } else {
+          const okMsg = install?.message
+            || (checked.runtime?.version ? `已安装 ${formatVersionText(checked.runtime.version)}。` : "安装已完成。");
+          setRuntimeOp(id, { phase: "success", message: okMsg, output: "", failedAction: "" });
+          if (alive() && selected === id) notice(okMsg);
+        }
+      } else if (install && install.ok === false) {
+        const failMsg = install.message || "安装失败，请查看详情后重试。";
+        setRuntimeOp(id, {
+          phase: "error",
+          message: failMsg,
+          output: typeof install.output === "string" ? install.output : "",
+          failedAction: "install",
+        });
+        if (alive() && selected === id) notice(failMsg, true);
+      } else {
+        const checked = storeInstanceSettings(id, name, checkedResult(result, id));
+        if (selected === id) {
+          record = checked;
+          needsRead = false;
+          message = "";
+          if (cachedInstanceSettings(id, name)?.fresh) externalRefresh = false;
+        }
+        setRuntimeOp(id, { phase: "idle" });
+      }
+    } catch (error) {
+      const reason = error?.message || "安装失败，请稍后重试。";
+      setRuntimeOp(id, { phase: "error", message: reason, output: "", failedAction: "install" });
+      if (alive() && selected === id) notice(reason, true);
+    } finally {
+      if (alive()) {
+        if (name === "general") setSelectOptions(instances, buildInstanceSelectOptions(), selected);
+        if (selected === id) {
+          render();
+          if (externalRefresh) { externalRefresh = false; void read(); }
+        }
+      }
+    }
+  }
+
+  function renderRuntimeSection() {
+    // 用户要求（2026-12-06）：在「设置 → 会话实例」顶部实例栏下方展示「版本与升级」卡片，包含：
+    // 1) 当前版本：版本号（未安装显示“未安装”）+ 单个合并后的 28px 紧凑操作标签（安装/检查更新/升级/检查并升级）或 20px 静态只读状态徽章；
+    // 2) 程序路径：桌面端双段保尾截断（完整可选中复制）+ 32×32 复制按钮；
+    // 3) 禁用自动升级：已安装时展示，按三端实际配置/调度分别持久化与说明，不影响手动升级。
+    const runtime = record?.runtime;
+    if (!runtime) return;
+    const op = getRuntimeOp(selected);
+    const isReadOnly = Boolean(record.readOnly || session?.readOnly);
+    const isUninstalled = runtime.installed === false || runtime.updateStrategy === "installable";
+    const isChecking = op.phase === "checking";
+    const isInstalling = op.phase === "installing" || (isUninstalled && runtime.updating === true);
+    const isUpgrading = op.phase === "upgrading" || (!isUninstalled && !isInstalling && runtime.updating === true);
+    const isBusy = isChecking || isUpgrading || isInstalling;
+    const isInstallable = isUninstalled && runtime.updateStrategy === "installable";
+    const isExternal = !isUninstalled && runtime.updateStrategy === "external";
+    const isMissing = !isUninstalled && (!runtime.path || runtime.updateStrategy === "unsupported");
+    const isBlocked = !isUninstalled && !isExternal && !isMissing && Boolean(runtime.blockedReason);
+    const hasUpdate = !isUninstalled && !isExternal && !isMissing && !isBlocked && !isReadOnly
+      && runtime.hasUpdate === true && Boolean(runtime.latestVersion);
+    const hasMatchingRetryError = op.phase === "error"
+      && (isUninstalled ? op.failedAction === "install" : op.failedAction === "check" || op.failedAction === "upgrade");
+
+    const card = section(content, "版本与升级");
+    card.classList.add("instance-runtime-card");
+    if (isBusy) card.classList.add("is-busy");
+    const scanBar = element("div", "ui-revalidating-bar");
+    scanBar.setAttribute("aria-hidden", "true");
+    card.append(scanBar);
+
+    const versionRow = element("div", "appearance-field instance-version-row");
+    const versionCopy = element("span", "appearance-field-copy");
+    versionCopy.append(element("span", "", "当前版本"));
+    const sub = element("small", "");
+    if (isChecking) {
+      sub.classList.add("is-info");
+      sub.textContent = "正在查询新版本…";
+    } else if (isInstalling) {
+      sub.classList.add("is-info");
+      sub.textContent = record.backend === "claude"
+        ? "正在经 Anthropic 官方脚本下载并安装 Claude CLI…"
+        : record.backend === "antigravity"
+          ? "正在经 Google 官方脚本下载并安装 Antigravity CLI…"
+          : "正在经 OpenAI 官方脚本下载并安装 Codex CLI…";
+    } else if (isUpgrading) {
+      sub.classList.add("is-info");
+      sub.textContent = record.backend === "claude"
+        ? "正在运行官方 claude update 检查并升级…"
+        : record.backend === "antigravity"
+          ? "正在运行官方 agy update 检查并升级…"
+          : "正在升级，完成后新会话将使用新版本…";
+    } else if (op.phase === "error") {
+      sub.classList.add("is-error");
+      sub.append(document.createTextNode(op.message || "操作失败，请稍后重试。"));
+      if (op.output) {
+        const failTitle = op.failedAction === "install" ? "安装失败" : "升级失败";
+        const detailBtn = button("查看详情", `查看${failTitle}详细输出`, null, "text-button instance-version-inline-link");
+        detailBtn.onclick = () => openUpgradeLogDialog(
+          `${currentInstance()?.label || "实例"} ${failTitle}`,
+          op.message || `${failTitle}，请查看下方命令输出`,
+          op.output,
+          detailBtn
+        );
+        sub.append(detailBtn);
+      }
+    } else if (isUninstalled) {
+      if (isReadOnly) {
+        sub.textContent = record.readOnlyReason || "当前为只读访问，无法执行安装。";
+      } else {
+        sub.textContent = runtime.installDescription || "本机尚未安装此 CLI，点击右侧一键安装。";
+      }
+    } else if (isExternal) {
+      sub.textContent = runtime.externalReason || "当前路径由外部托管，请通过原安装方式更新。";
+    } else if (isMissing) {
+      sub.classList.add("is-warning");
+      sub.textContent = runtime.versionError || "未检测到可用的 CLI 可执行文件，请先安装对应 CLI。";
+    } else if (isBlocked) {
+      sub.classList.add("is-warning");
+      sub.textContent = runtime.blockedReason;
+    } else if (isReadOnly) {
+      sub.textContent = record.readOnlyReason || "当前为只读访问，仅支持查看版本信息。";
+    } else if (hasUpdate) {
+      sub.classList.add("is-success");
+      sub.textContent = `发现新版本 ${formatVersionText(runtime.latestVersion)}，点击右侧标签开始升级。`;
+    } else if (runtime.versionError) {
+      sub.classList.add("is-warning");
+      sub.textContent = runtime.versionError;
+    } else if (op.phase === "success" && op.message) {
+      sub.classList.add("is-success");
+      sub.textContent = op.message;
+    } else if (runtime.updateStrategy === "two-step") {
+      const rel = formatRelativeCheckTime(runtime.lastCheckedAtMs);
+      sub.textContent = rel ? `已是最新版本 · ${rel}` : "点击右侧检查新版本并手动升级。";
+    } else {
+      sub.textContent = "点击右侧经官方 CLI 直接检查并升级。";
+    }
+    versionCopy.append(sub);
+
+    const versionControl = element("span", "instance-version-control");
+    const versionNum = element(
+      "span",
+      !isUninstalled && runtime.version ? "instance-version-number" : "instance-version-number is-unknown",
+      isUninstalled ? "未安装" : formatVersionText(runtime.version)
+    );
+    versionControl.append(versionNum);
+
+    if (isChecking || isUpgrading || isInstalling) {
+      const busyText = isChecking ? "检查中…" : isInstalling ? "安装中…" : "升级中…";
+      const busyTag = button("", isChecking ? "正在检查更新" : isInstalling ? "正在安装" : "正在升级",
+        null, "instance-version-tag instance-version-tag--busy");
+      busyTag.id = `settings-${name}-version-action`;
+      busyTag.disabled = true;
+      busyTag.setAttribute("aria-busy", "true");
+      const spinner = element("span", "instance-version-tag-spinner");
+      spinner.setAttribute("aria-hidden", "true");
+      busyTag.append(spinner, document.createTextNode(busyText));
+      versionControl.append(busyTag);
+    } else if (isUninstalled) {
+      if (isReadOnly) {
+        versionControl.append(createBadge({ label: "只读", size: "sm", variant: "neutral" }));
+      } else if (isInstallable && hasMatchingRetryError) {
+        const retryInstall = button("", "重试安装", () => { void runLocalInstall(); },
+          "instance-version-tag instance-version-tag--retry");
+        retryInstall.id = `settings-${name}-version-action`;
+        retryInstall.replaceChildren(icon("retry"), document.createTextNode("重试安装"));
+        controls.add(retryInstall);
+        versionControl.append(retryInstall);
+      } else if (isInstallable) {
+        const installTag = button("", `安装 ${currentInstance()?.label || "CLI"}`, () => { void runLocalInstall(); },
+          "instance-version-tag instance-version-tag--upgrade");
+        installTag.id = `settings-${name}-version-action`;
+        installTag.replaceChildren(icon("download"), document.createTextNode("安装"));
+        controls.add(installTag);
+        versionControl.append(installTag);
+      } else {
+        versionControl.append(createBadge({ label: "未安装", size: "sm", variant: "warning" }));
+      }
+    } else if (isExternal) {
+      versionControl.append(createBadge({ label: "外部托管", size: "sm", variant: "neutral" }));
+    } else if (isMissing) {
+      versionControl.append(createBadge({ label: "未就绪", size: "sm", variant: "warning" }));
+    } else if (isBlocked) {
+      versionControl.append(createBadge({ label: "会话占用", size: "sm", variant: "warning" }));
+    } else if (isReadOnly) {
+      versionControl.append(createBadge({ label: "只读", size: "sm", variant: "neutral" }));
+    } else if (hasMatchingRetryError) {
+      const isCheckRetry = op.failedAction === "check";
+      const retryLabel = isCheckRetry ? "重试检查" : "重试升级";
+      const retryTag = button("", retryLabel, () => {
+        if (isCheckRetry) void runVersionCheck();
+        else void runManualUpgrade();
+      }, "instance-version-tag instance-version-tag--retry");
+      retryTag.id = `settings-${name}-version-action`;
+      retryTag.replaceChildren(icon("retry"), document.createTextNode(retryLabel));
+      controls.add(retryTag);
+      versionControl.append(retryTag);
+    } else if (hasUpdate) {
+      const targetVer = formatVersionText(runtime.latestVersion);
+      const upgradeTag = button("", `升级至 ${targetVer}`, () => { void runManualUpgrade(); },
+        "instance-version-tag instance-version-tag--upgrade");
+      upgradeTag.id = `settings-${name}-version-action`;
+      upgradeTag.replaceChildren(icon("arrowUp"), document.createTextNode(`升级 ${targetVer}`));
+      controls.add(upgradeTag);
+      versionControl.append(upgradeTag);
+    } else if (runtime.updateStrategy === "two-step") {
+      const checkTag = button("检查更新", "检查当前实例的新版本", () => { void runVersionCheck(); },
+        "instance-version-tag instance-version-tag--neutral");
+      checkTag.id = `settings-${name}-version-action`;
+      controls.add(checkTag);
+      versionControl.append(checkTag);
+    } else {
+      const oneStepTag = button("检查并升级", "经官方 CLI 检查并升级当前实例", () => { void runManualUpgrade(); },
+        "instance-version-tag instance-version-tag--neutral");
+      oneStepTag.id = `settings-${name}-version-action`;
+      controls.add(oneStepTag);
+      versionControl.append(oneStepTag);
+    }
+    versionRow.append(versionCopy, versionControl);
+    card.append(versionRow);
+
+    const pathRow = element("div", "appearance-field instance-path-row");
+    pathRow.append(fieldCopy("程序路径", runtime.installSource || ""));
+    const pathControl = element("span", "instance-path-control");
+    if (runtime.path) {
+      const { prefix, tail } = splitExecutablePath(runtime.path);
+      const pathValue = element("span", "instance-path-value");
+      pathValue.title = runtime.path;
+      if (prefix) pathValue.append(element("span", "instance-path-prefix", prefix));
+      pathValue.append(element("span", "instance-path-tail", tail));
+      let copyResetTimer = null;
+      const copyBtn = button("", "复制程序路径", async () => {
+        if (typeof copyText !== "function") return;
+        const copied = await copyText(runtime.path, { silent: true });
+        if (!copied || !copyBtn.isConnected) return;
+        notice("已复制程序路径");
+        copyBtn.classList?.add?.("is-copied");
+        copyBtn.replaceChildren(icon("check"));
+        if (copyResetTimer != null) clearTimeout(copyResetTimer);
+        copyResetTimer = setTimeout(() => {
+          copyResetTimer = null;
+          if (!copyBtn.isConnected) return;
+          copyBtn.classList?.remove?.("is-copied");
+          copyBtn.replaceChildren(icon("copy"));
+        }, 1500);
+      }, "icon-button instance-path-copy");
+      copyBtn.id = `settings-${name}-copy-path`;
+      copyBtn.append(icon("copy"));
+      pathControl.append(pathValue, copyBtn);
+    } else {
+      pathControl.append(element("span", "instance-path-value is-missing", "未检测到可执行文件"));
+    }
+    pathRow.append(pathControl);
+    card.append(pathRow);
+
+    if (!isUninstalled && typeof record.settings.disableAutoUpdate === "boolean") {
+      addSwitch(
+        card,
+        "disableAutoUpdate",
+        "禁用自动升级",
+        runtime.autoUpdateDescription || "开启后停止自动升级，仅保留手动升级。",
+        record.settings.disableAutoUpdate
+      );
+    }
+  }
+
   function renderModelVisibility() {
     // 用户要求所有会话实例统一提供「显示模型」且使用多选菜单，避免长列表占满页面；
     // 手机端（<=760px）与数值/手动压缩模型行一致改为纵向排列，防止 240px 触发器将左侧文案挤成单字竖排。
@@ -1012,6 +1604,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         if (spec.sub) copy.append(skelLine("sub", spec.sub));
         const right = spec.kind === "switch"
           ? skelBox("34px", "20px", "ui-skel--switch")
+          : spec.kind === "version"
+            ? (() => { const wrap = element("span", "instance-version-control"); wrap.append(skelBox("62px", "14px"), skelBox("78px", "28px")); return wrap; })()
+          : spec.kind === "path"
+            ? (() => { const wrap = element("span", "instance-path-control"); wrap.append(skelBox("200px", "28px"), skelBox("32px", "32px")); return wrap; })()
           : spec.kind === "readonly"
             ? (() => { const wrap = element("span", "instance-setting-readonly-value"); wrap.append(skelBox(spec.ctrl || "48px", "14px")); return wrap; })()
             : skelBox(spec.ctrl || "120px", "", "ui-skel--ctrl");
@@ -1022,6 +1618,13 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       content.append(group);
     };
     if (name === "general" || name === "models") {
+      if (name === "general") {
+        appendSkeletonCard("72px", [
+          { title: "58px", sub: "168px", kind: "version", rowClass: "instance-version-row" },
+          { title: "58px", sub: "124px", kind: "path", rowClass: "instance-path-row" },
+          { title: "86px", sub: "228px", kind: "switch" },
+        ]);
+      }
       appendSkeletonCard("58px", [
         { title: "140px", sub: "220px", ctrl: "210px", rowClass: "instance-model-visibility-row" },
       ]);
@@ -1050,25 +1653,32 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     renderIdentity();
     if (record) {
       if (name === "general") {
-        // 用户确认的最终 7 区块顺序（含顶部实例栏）：
+        // 用户确认的最终 8 区块顺序（含顶部实例栏）：
         // 1. 顶部实例栏（会话实例、显示此实例、接入方式）
-        // 2. 显示模型
-        // 3. 缓存与压缩（Codex 6 项含 Remote Compaction V2 / Claude 5 项 / AGY 5 项）
-        // 4. 连接与模型推理（仅 Codex：WebSocket、开放 Ultra 思考深度、思考摘要、默认服务档位）
-        // 5. 子智能体与常规设置（Codex 子智能体 / Claude 常规）
-        // 6. 记忆（仅 Codex：启用记忆功能、允许从使用工具的聊天中生成记忆、删除 Codex 记忆）
-        // 7. 高级选项（Codex：Todo、目标模式、持久侧边会话、压缩本地聊天历史 / Claude 5 项）
-        renderModelVisibility();
-        renderExtraSettings({ onlyGroup: "缓存与压缩", showCapabilityError: false });
-        renderCodexConnectionAndReasoning();
-        renderSubagentsAndGeneral();
-        renderCodexMemory();
-        renderAdvancedOptions();
-        renderExtraSettings({
-          excludeGroups: ["缓存与压缩", "连接与模型推理", "子智能体与常规设置", "高级选项"],
-          showCapabilityError: false
-        });
-        content.append(element("p", "appearance-hint", "项目设置、启动参数和组织策略仍按原生优先级生效。"));
+        // 2. 版本与升级（当前版本 + 合并紧凑操作标签/安装按钮、程序路径 + 复制、禁用自动升级）
+        // 3. 显示模型
+        // 4. 缓存与压缩（Codex 6 项含 Remote Compaction V2 / Claude 5 项 / AGY 5 项）
+        // 5. 连接与模型推理（仅 Codex：WebSocket、开放 Ultra 思考深度、思考摘要、默认服务档位）
+        // 6. 子智能体与常规设置（Codex 子智能体 / Claude 常规）
+        // 7. 记忆（仅 Codex：启用记忆功能、允许从使用工具的聊天中生成记忆、删除 Codex 记忆）
+        // 8. 高级选项（Codex：Todo、目标模式、持久侧边会话、压缩本地聊天历史 / Claude 5 项）
+        renderRuntimeSection();
+        if (record.runtime?.installed === false) {
+          content.append(element("p", "appearance-hint",
+            "安装完成后即可在此配置接入方式、显示模型与实例选项，并开启「显示此实例」使用。"));
+        } else {
+          renderModelVisibility();
+          renderExtraSettings({ onlyGroup: "缓存与压缩", showCapabilityError: false });
+          renderCodexConnectionAndReasoning();
+          renderSubagentsAndGeneral();
+          renderCodexMemory();
+          renderAdvancedOptions();
+          renderExtraSettings({
+            excludeGroups: ["缓存与压缩", "连接与模型推理", "子智能体与常规设置", "高级选项"],
+            showCapabilityError: false
+          });
+          content.append(element("p", "appearance-hint", "项目设置、启动参数和组织策略仍按原生优先级生效。"));
+        }
       }
       else if (name === "models") {
         renderModelVisibility();
@@ -1090,7 +1700,8 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     }
   }
   function checkedResult(result, id) {
-    if (!result || result.ok === false || result.instanceId !== id || result.backend !== currentInstance()?.backend
+    const target = availableSessionInstances().find(instance => instance.id === id);
+    if (!result || result.ok === false || result.instanceId !== id || result.backend !== target?.backend
         || typeof result.readOnly !== "boolean"
         || typeof result.revision !== "string" || typeof result.preferenceRevision !== "string"
         || !result.settings || Array.isArray(result.settings) || typeof result.settings !== "object")
@@ -1109,6 +1720,15 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           || typeof ws.enabled !== "boolean"
           || typeof ws.canToggle !== "boolean")
         throw new Error("实例 WebSocket 状态返回格式无效，请重新读取。");
+    }
+    if (result.runtime != null) {
+      const rt = result.runtime;
+      if (typeof rt !== "object" || Array.isArray(rt)
+          || typeof rt.path !== "string"
+          || typeof rt.updateStrategy !== "string"
+          || (rt.version != null && typeof rt.version !== "string")
+          || (rt.latestVersion != null && typeof rt.latestVersion !== "string"))
+        throw new Error("实例版本信息返回格式无效，请重新读取。");
     }
     if (values.hiddenModelIds != null
         && (!Array.isArray(values.hiddenModelIds) || values.hiddenModelIds.length > 512
@@ -1151,7 +1771,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
                     || option.defaultValue != null && typeof option.defaultValue !== "string"
                 : true))))
       throw new Error("实例额外设置字段无法确认，请重新读取。");
-    if (name === "general") {
+    if (name === "general" && result.runtime?.installed !== false) {
       const keys = result.backend === "codex" ? ["todo", "memories", "multiAgent", "goals"]
         : result.backend === "claude" ? ["awaySummaryEnabled", "promptSuggestionEnabled"] : [];
       if (keys.some(key => !Object.hasOwn(values, key) || values[key] !== null && typeof values[key] !== "boolean"))
@@ -1162,6 +1782,9 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       if (result.backend === "codex" && Object.hasOwn(values, "persistentSideThreads")
           && typeof values.persistentSideThreads !== "boolean")
         throw new Error("持久侧边开关字段无效，请重新读取。");
+      if (Object.hasOwn(values, "disableAutoUpdate")
+          && typeof values.disableAutoUpdate !== "boolean")
+        throw new Error("禁用自动升级开关字段无效，请重新读取。");
     }
     if (name === "models" || name === "general" && result.models != null) {
       if (!Array.isArray(result.models) || result.models.some(model => !model || typeof model.model !== "string"
@@ -1229,13 +1852,17 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   async function read() {
     return refresh();
   }
-  async function refresh(force = false) {
+  async function refresh(force = false, { bypassFresh = false } = {}) {
     if (!alive() || saving || resettingMemories || detecting) return;
     const id = selected, version = retireRead(), previous = record;
     needsRead = false;
     if (!id || !currentInstance() || currentInstance().error) {
       record = null;
       message = "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。"; render(); return;
+    }
+    if (name !== "general" && currentInstance().installed === false) {
+      record = null;
+      message = "所选实例尚未安装，请先在「会话实例」页完成安装。"; render(); return;
     }
     if (!session || !connected) {
       record = null;
@@ -1245,8 +1872,9 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     try { record = cached ? checkedResult(cached.value, id) : null; }
     catch { invalidateInstanceSettings(id); record = null; }
     recordIdentity = instanceSettingsIdentity(id, name);
+    const skipFreshCache = force || bypassFresh || record?.runtime?.updating === true;
     needsRead = force || cached?.blocked === true;
-    if (!force && cached?.fresh && record) {
+    if (!skipFreshCache && cached?.fresh && record) {
       if (record !== previous) render(); else sync();
       return;
     }
@@ -1254,8 +1882,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     loading = true; manualReloading = Boolean(force && record); message = "";
     // 立即发起后端核对请求；若内存中无缓存且本地持久缓存可用，并行快速回填持久化展示快照（优先秒开缓存、静默更新），
     // 未命中持久缓存时才渲染 1:1 等高骨架屏兜底。
-    const requestPromise = readInstanceSettings(id, name, { force, background: !!record
-      || page.closest?.(".appearance-settings-page")?.hidden === true });
+    const requestPromise = readInstanceSettings(id, name, {
+      force,
+      bypassFresh: skipFreshCache && !force,
+      background: !!record || page.closest?.(".appearance-settings-page")?.hidden === true,
+    });
     // 先挂载静默 catch，避免持久化缓存 60ms 竞态等待期间后端快失败触发未处理拒绝告警。
     requestPromise.catch(() => {});
     let showingSkeleton = false;
@@ -1301,10 +1932,38 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     try {
       const result = await requestPromise;
       if (!alive() || selected !== id || generation !== version) return;
-      changed = record !== result || showingSkeleton;
-      record = checkedResult(result, id);
+      const catalogInstalled = currentInstance()?.installed !== false;
+      const validated = checkedResult(result, id);
+      const runtimeInstalled = validated.runtime?.installed !== false;
+      const installStateFlipped = name === "general" && validated.runtime != null
+        && catalogInstalled !== runtimeInstalled;
+      changed = record !== validated || showingSkeleton || installStateFlipped;
+      record = validated;
       recordIdentity = instanceSettingsIdentity(id, name);
       needsRead = false;
+      const existingOp = getRuntimeOp(id);
+      if ((force || installStateFlipped) && (existingOp.phase === "error" || existingOp.phase === "success")) {
+        setRuntimeOp(id, { phase: "idle" });
+        changed = true;
+      }
+      if (name === "general" && record.runtime) {
+        if (installStateFlipped) {
+          const { synced: envSynced, record: syncedRecord } = await syncInstanceCatalogAndStore(
+            id, name, record, { expectedInstalled: runtimeInstalled }
+          );
+          if (!alive() || selected !== id || generation !== version) return;
+          record = syncedRecord;
+          if (envSynced) {
+            recordIdentity = instanceSettingsIdentity(id, name);
+          } else {
+            needsRead = true;
+            message = "实例安装状态已变化，但实例目录同步失败，请点击「重新读取」重试。";
+          }
+          setSelectOptions(instances, buildInstanceSelectOptions(), selected);
+        } else {
+          setSelectOptions(instances, buildInstanceSelectOptions(), selected);
+        }
+      }
     } catch (error) {
       if (alive() && selected === id && generation === version && error.name !== "AbortError") {
         needsRead = true;
@@ -1397,6 +2056,14 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       }
       if (alive()) message = Object.hasOwn(settings, "hiddenModelIds")
         ? "模型显示设置已保存，已有会话继续使用当前模型。"
+        : Object.hasOwn(settings, "disableAutoUpdate")
+          ? (record.backend === "antigravity"
+            ? (settings.disableAutoUpdate
+              ? "已禁用自动升级，Elves 将不再在启动与空闲时自动运行 agy update。"
+              : "已开启自动升级，Elves 将在空闲时按计划自动更新 Antigravity CLI。")
+            : (settings.disableAutoUpdate
+              ? "已禁用自动升级，不影响手动升级。"
+              : "已恢复自动升级，新会话生效。"))
         : Object.hasOwn(settings, "compactionModelEnabled")
             || Object.hasOwn(settings, "compactionModel")
             || Object.hasOwn(settings, "compactionModelMode")
@@ -1440,11 +2107,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     try {
       if (detecting) {
         if (force) invalidateInstanceSettings(selected || getSelectedInstance() || readRememberedSettingsInstance(scope));
-        await loadSessionInstances(force);
+        await settingsEnvironments(force || !sessionInstances.length);
       }
       if (!alive() || generation !== version) return;
-      const choices = availableSessionInstances().map(instance =>
-        ({ value: instance.id, label: instance.label, icon: instance.backend, disabled: !!instance.error }));
+      const choices = buildInstanceSelectOptions();
       // 用户要求进入设置页不再按当前选中会话所属实例展示，而是恢复上一次在设置页选择的实例；
       // 页面内已显式选中的目标在目录刷新中失效时仍保留原目标并停止写入，不悄悄改投其他实例；
       // 首次进入设置页时读取上次记忆的实例，若已不可用或无记忆则回退列表首个可用实例。
@@ -1453,16 +2119,21 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       const explicitChoice = explicitTarget ? choices.find(option => option.value === explicitTarget) : null;
       detecting = false;
       if (explicitTarget && (!explicitChoice || explicitChoice.disabled)) {
-        if (!explicitChoice) {
-          const previous = instances.selectOptions.find(option => option.value === explicitTarget);
-          choices.push({ value: explicitTarget, label: previous?.label || explicitTarget,
-            icon: previous?.icon || explicitTarget.split(":")[0], disabled: true });
-        }
-        selected = explicitTarget; emailRevealed = false; setSelectOptions(instances, choices, selected);
-        record = null; message = "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。"; render(); return;
+        const unavailableChoices = buildInstanceSelectOptions(explicitTarget);
+        selected = explicitTarget; emailRevealed = false; setSelectOptions(instances, unavailableChoices, selected);
+        record = null;
+        const explicitInst = availableSessionInstances().find(item => item.id === explicitTarget);
+        message = explicitInst && !explicitInst.error && explicitInst.installed === false
+          ? "所选实例尚未安装，请先在「会话实例」页完成安装。"
+          : "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。";
+        render(); return;
       }
       const rememberedChoice = rememberedTarget ? choices.find(option => option.value === rememberedTarget && !option.disabled) : null;
-      const nextSelected = explicitTarget || rememberedChoice?.value || choices.find(option => !option.disabled)?.value || "";
+      // 初次无记忆时优先选中首个已安装可用实例，全部未安装时仍选中本机首个默认实例（Codex）。
+      const firstInstalledChoice = choices.find(option => !option.disabled
+        && availableSessionInstances().find(item => item.id === option.value)?.installed !== false);
+      const nextSelected = explicitTarget || rememberedChoice?.value || firstInstalledChoice?.value
+        || choices.find(option => !option.disabled)?.value || "";
       if (nextSelected !== selected) emailRevealed = false;
       selected = nextSelected;
       setSelectedInstance(selected);
@@ -1497,8 +2168,14 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     sync();
     if (change.instance && (!change.instanceId || change.instanceId === selected)
         && !page.closest?.(".appearance-settings-page")?.hidden && !apiSettingsView) {
-      if (saving || resettingMemories || detecting || loading) externalRefresh = true;
-      else void read();
+      const op = getRuntimeOp(selected);
+      const opBusy = op.phase === "checking" || op.phase === "upgrading" || op.phase === "installing";
+      if (saving || resettingMemories || detecting || loading || opBusy) externalRefresh = true;
+      else if (name !== "general" && currentInstance()?.installed === false) {
+        // 扩展页若当前停在未安装实例上，仅在收到该实例的明确变更事件（如另一标签页完成了安装）时重扫目录，
+        // 全局重连事件（无 instanceId）不向未安装实例发起必然 409 的读取请求。
+        if (change.instanceId === selected) void show(true);
+      } else void read();
     }
   });
   const confirmLeaveApiSettings = async () => {
@@ -1518,8 +2195,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     handleApiSettingsEscape,
     dispose() {
       disposed = true;
+      clearRemoteUpdatingTimer();
       closeApiSettings({ restoreFocus: false });
       pendingHidden = null; queuedHidden = null;
+      upgradeLogDialog?.close?.(); upgradeLogDialog = null;
       if (activePopup?.trigger && (activePopup.trigger === visibilityTrigger || controls.has(activePopup.trigger))) closePopup();
       promptEditor?.close(); retireRead(); unsubscribe();
     }

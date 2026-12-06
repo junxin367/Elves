@@ -60,6 +60,7 @@ pub(super) struct Instance {
     pub distribution: String,
     pub user: String,
     pub executable: String,
+    pub installed: bool,
     pub ready: bool,
     pub status: String,
     pub legacy_default: bool,
@@ -104,11 +105,14 @@ pub(super) fn catalog(environments: &[Environment]) -> Vec<Instance> {
                     .get(kind.id)
                     .cloned()
                     .unwrap_or_default();
-                // 本机 Codex 保留固定实例标识；CLI 的实际发现和连接结果由会话服务报告。
-                if executable.is_empty() && !(local && kind.id == "codex") {
+                let installed = !executable.is_empty();
+                // 用户要求（2026-12-06）：本机默认始终提供 Codex、Claude、Antigravity 三个实例，
+                // 未安装时仍可在「设置 → 会话实例」中选中并一键安装；WSL 实例仍按实际检测到可执行文件展示。
+                if !installed && !local {
                     return None;
                 }
-                let ready = environment.error.is_none()
+                let ready = installed
+                    && environment.error.is_none()
                     && if local {
                         kind.local_adapter
                     } else {
@@ -122,17 +126,20 @@ pub(super) fn catalog(environments: &[Environment]) -> Vec<Instance> {
                     distribution: environment.distribution.clone(),
                     user: environment.user.clone(),
                     executable,
+                    installed,
                     ready,
-                    status: if ready {
+                    status: if !installed {
+                        "未安装"
+                    } else if ready {
                         "可接入"
                     } else {
                         "已检测，执行接入尚未支持"
                     }
                     .into(),
-                    // 用户要求本机 Claude 识别后默认关闭（legacy_default = false），由用户在「设置 → 会话实例」手动开启；
-                    // 仅保留本机 Codex 与原有已配置的 WSL Claude 作为默认兼容实例。
-                    legacy_default: local && kind.id == "codex"
-                        || !local && environment.configured && kind.id == "claude",
+                    // 用户要求本机 Claude / Antigravity 默认关闭（legacy_default = false），由用户手动开启；
+                    // 本机 Codex 仅在已安装时作为默认开启实例，避免未安装时在侧栏或新建会话误启用。
+                    legacy_default: (local && kind.id == "codex" && installed)
+                        || (!local && environment.configured && kind.id == "claude"),
                     // 用户要求 Codex 实例仅保留服务模式；Antigravity 严格通过官方 ACP 协议接入。
                     connection_modes: if ready && kind.id == "codex" {
                         vec!["service"]

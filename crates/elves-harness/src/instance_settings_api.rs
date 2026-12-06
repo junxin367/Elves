@@ -1334,6 +1334,12 @@ async fn api_settings_inner(
     if target.backend == "antigravity" {
         return Err(ApiError::new(400, "Antigravity 实例不支持自定义 API 设置"));
     }
+    if !target.installed {
+        return Err(ApiError::new(
+            409,
+            "该实例尚未安装，请先在「会话实例」页完成安装",
+        ));
+    }
     if target.backend == "codex" && instance != "codex:local" {
         return Err(ApiError::new(
             409,
