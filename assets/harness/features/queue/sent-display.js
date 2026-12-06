@@ -169,8 +169,18 @@ export function reconcileConfirmedInputOrder(turn, orderedItems, threadId = read
   return changed;
 }
 
-export function withSentMessageDisplays(source = [...readMainSessionState().turns.values()], targetThreadId = readMainSessionState().selectedId) {
+export function withSentMessageDisplays(source = [...readMainSessionState().turns.values()], targetThreadId = readMainSessionState().selectedId, { knownTurnIds } = {}) {
   if (!targetThreadId || !session) return source;
+  // 用户要求（AGY-010，2026-12-06）：持续上翻后返回底部，不能出现一批只有提问、没有 AI 回复的旧消息。
+  // 后端给出权威全量轮次顺序（AGY、Claude）时，已被原生正文接替的发送副本只负责“原生尚未同步”的桥接；
+  // 它所属的原生轮次若在权威顺序里、只是没在当前历史窗口内（例如最新页刷新按连续后缀把空洞前的旧轮次移出窗口），
+  // 就不再单独补回提问，上翻重新加载该轮次时再整轮显示。没有权威顺序（Codex）、窗口里没有任何已知轮次（迟到空快照）、
+  // 或原生正文尚未到达时仍保持桥接，继续遵守“已确认的消息不因空快照或历史暂未同步而消失”。
+  const mainState = readMainSessionState();
+  const authoritativeOrder = Array.isArray(knownTurnIds) ? knownTurnIds
+    : targetThreadId === mainState.selectedId && Array.isArray(mainState.claudeHistoryOrder) ? mainState.claudeHistoryOrder : null;
+  const knownTurnIdSet = authoritativeOrder ? new Set(authoritativeOrder) : null;
+  const windowIsKnown = Boolean(knownTurnIdSet) && source.some(turn => knownTurnIdSet.has(turn.id));
   const nativeIds = new Set(source.flatMap(turn => (turn.items || [])
     .filter(item => item.type === "userMessage" && !item.remotePendingInput)
     .flatMap(sentMessageIdentities)));
@@ -244,6 +254,8 @@ export function withSentMessageDisplays(source = [...readMainSessionState().turn
     // 此前视图已接替的记录只在所在轮次已加载时补回缺项；轮次属于未加载的更早历史时不再按旧位置补插，
     // 避免切换会话后旧消息出现在正文末尾或执行中轮次之前。本视图内接替或刚确认的消息仍按下方原规则保持可见。
     if (!turn && record.settled) continue;
+    // 原生正文已接替、所属轮次在权威顺序里却不在当前窗口：属于窗口退出，不是原生未同步，不补插孤立提问。
+    if (!turn && record.nativeItem && windowIsKnown && knownTurnIdSet.has(record.turnId)) continue;
     if (!turn) {
       turn = { id: record.turnId || `remote-confirmed-turn:${record.clientId}`, status: "completed", items: [] };
       const next = displayed.findIndex(turn => turn.id === record.nextTurnId);

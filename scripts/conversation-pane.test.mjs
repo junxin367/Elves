@@ -967,6 +967,108 @@ test("[B3] 行为契约（AGENTS.md 远程会话发送与显示约束）：发�
   }
 });
 
+test("[B3b] AGY-010：原生轮次只是退出历史窗口时，已被原生接替的发送副本不得把旧提问单独补回（没有对应 AI 回复）", async () => {
+  const sentDisplay = await import(new URL("../assets/harness/features/queue/sent-display.js", import.meta.url).href);
+  const stateMod = await import(new URL("../assets/harness/core/state.js", import.meta.url).href);
+  const prevSession = stateMod.session;
+  stateMod.setSession({ device: { id: "b3b-dev", createdAtMs: 1 } });
+  sentDisplay.sentMessageDisplays.clear();
+  try {
+    const threadId = "thread-agy010";
+    // 本视图内连续发送 6 条消息；每轮都有原生提问与 AI 回复。
+    const turnOf = index => ({
+      id: `t${index}`, status: "completed",
+      items: [
+        { id: `u${index}`, type: "userMessage", clientUserMessageId: `c${index}`, content: [{ type: "text", text: `提问 ${index}` }] },
+        { id: `a${index}`, type: "agentMessage", content: [{ type: "text", text: `回复 ${index}` }] }
+      ]
+    });
+    const all = [1, 2, 3, 4, 5, 6].map(turnOf);
+    const order = all.map(turn => turn.id);
+    for (const turn of all) {
+      const payload = { threadId, clientUserMessageId: `c${turn.id.slice(1)}`, prompt: `提问 ${turn.id.slice(1)}` };
+      sentDisplay.confirmSendDisplay(payload, { ok: true, threadId, turnId: turn.id, clientUserMessageId: payload.clientUserMessageId, deliveryState: "accepted" });
+    }
+    // 原生正文到达，记录被原生消息接替，但此前视图尚未切换，记录不会被 settle。
+    sentDisplay.withSentMessageDisplays(all, threadId, { knownTurnIds: order });
+    const shape = turns => turns.map(turn => `${turn.id}:${turn.items.map(item => item.type[0]).join("")}`).join(" ");
+
+    // 历史窗口只保留连续的 t3..t6（t1、t2 退出窗口，权威顺序仍然包含它们）。
+    const windowed = all.slice(2);
+    const displayed = sentDisplay.withSentMessageDisplays(windowed, threadId, { knownTurnIds: order });
+    assert.equal(shape(displayed), "t3:ua t4:ua t5:ua t6:ua",
+      "已退出窗口的完整轮次不得只剩提问被补回，更不能显示在回复之前或正文末尾");
+
+    // 反事实 1：不知道权威顺序时保持原行为，继续桥接，守住“空快照/历史未同步不消失”。
+    const unknownOrder = sentDisplay.withSentMessageDisplays(windowed, threadId);
+    assert.ok(unknownOrder.some(turn => turn.id === "t1"), "没有权威顺序时不能凭空丢弃已确认消息");
+    // 反事实 2：窗口为空（迟到空快照）时同样保持桥接。
+    const emptyWindow = sentDisplay.withSentMessageDisplays([], threadId, { knownTurnIds: order });
+    assert.ok(emptyWindow.flatMap(turn => turn.items).some(item => item.clientId === "c1" || item.clientUserMessageId === "c1"),
+      "迟到空快照不得让已确认消息消失");
+    // 反事实 3：原生正文尚未到达的新发送，所属轮次虽已出现在权威顺序，仍须桥接显示。
+    const fresh = { threadId, clientUserMessageId: "c7", prompt: "提问 7" };
+    sentDisplay.confirmSendDisplay(fresh, { ok: true, threadId, turnId: "t7", clientUserMessageId: "c7", deliveryState: "accepted" });
+    const withFresh = sentDisplay.withSentMessageDisplays(windowed, threadId, { knownTurnIds: [...order, "t7"] });
+    assert.ok(withFresh.flatMap(turn => turn.items).some(item => item.clientId === "c7"), "原生未同步的新发送必须继续显示");
+    // 反事实 4：用户上翻把 t1 重新加载进窗口后，提问与回复一起出现，且只出现一次。
+    const reloaded = sentDisplay.withSentMessageDisplays([all[0], all[1], ...windowed], threadId, { knownTurnIds: order });
+    assert.equal(shape(reloaded.slice(0, 2)), "t1:ua t2:ua");
+    assert.equal(reloaded.flatMap(turn => turn.items).filter(item => item.type === "userMessage"
+      && (item.clientUserMessageId === "c1" || item.clientId === "c1")).length, 1);
+  } finally {
+    sentDisplay.sentMessageDisplays.clear();
+    stateMod.setSession(prevSession);
+  }
+});
+
+test("[B3c] AGY-010：最新页按连续后缀裁掉空洞前的旧轮次后，经 claudeOrder 传给发送副本，不再留下只有提问的旧轮次", async () => {
+  const sentDisplay = await import(new URL("../assets/harness/features/queue/sent-display.js", import.meta.url).href);
+  const history = await import(new URL("../assets/harness/features/conversation/history.js", import.meta.url).href);
+  const stateMod = await import(new URL("../assets/harness/core/state.js", import.meta.url).href);
+  const prevSession = stateMod.session;
+  stateMod.setSession({ device: { id: "b3c-dev", createdAtMs: 1 } });
+  sentDisplay.sentMessageDisplays.clear();
+  try {
+    const threadId = "antigravity-agy010-chain";
+    const turnOf = index => ({
+      id: `t${index}`, status: "completed",
+      items: [
+        { id: `u${index}`, type: "userMessage", clientUserMessageId: `c${index}`, content: [{ type: "text", text: `提问 ${index}` }] },
+        { id: `a${index}`, type: "agentMessage", content: [{ type: "text", text: `回复 ${index}` }] }
+      ]
+    });
+    const state = {
+      threadId, thread: { id: threadId, backend: "antigravity" }, turns: new Map(), turnVersions: new Map(),
+      turnFieldVersions: new Map(), itemVersions: new Map(), partialItems: new Map(), transcriptEvents: new Map(),
+      historyInitialized: true, messageVersion: 1, historyCursor: null, claudeOrder: null
+    };
+    // 本视图里已经读过并发送确认过第 1 轮；之后服务端又增加到 6 轮，期间的 t2 没有读到（空洞）。
+    state.turns.set("t1", turnOf(1));
+    const payload = { threadId, clientUserMessageId: "c1", prompt: "提问 1" };
+    sentDisplay.confirmSendDisplay(payload, { ok: true, threadId, turnId: "t1", clientUserMessageId: "c1", deliveryState: "accepted" });
+    sentDisplay.withSentMessageDisplays([...state.turns.values()], threadId, { knownTurnIds: ["t1"] });
+    const shape = turns => turns.map(turn => `${turn.id}:${turn.items.map(item => item.type[0]).join("")}`).join(" ");
+
+    // 最新页（上限 4 轮）返回 t3..t6 与权威全量顺序；真实合并函数按连续后缀把空洞前的 t1 移出窗口。
+    const order = [1, 2, 3, 4, 5, 6].map(index => `t${index}`);
+    history.applyHistoryPageToState({
+      data: [6, 5, 4, 3].map(turnOf), turnIds: order, nextCursor: "2", backend: "antigravity"
+    }, { threadId, older: false, latestPage: true, readVersion: 1, initialIds: new Set(["t1"]), state });
+    assert.deepEqual([...state.turns.keys()], ["t3", "t4", "t5", "t6"], "最新页合并应按连续后缀移出 t1");
+    assert.deepEqual(state.claudeOrder, order, "权威顺序必须保存到 pane state，供发送副本判断“只是退出窗口”");
+
+    // 与 conversation-pane.js 的 getSortedTurns 同一调用：传入 state.claudeOrder 后只显示完整轮次。
+    assert.equal(shape(sentDisplay.withSentMessageDisplays([...state.turns.values()], threadId, { knownTurnIds: state.claudeOrder })),
+      "t3:ua t4:ua t5:ua t6:ua");
+    // 修复前的调用方式（不传权威顺序）会补回只有提问的 t1，证明上面的断言确实依赖这条链。
+    assert.equal(shape(sentDisplay.withSentMessageDisplays([...state.turns.values()], threadId)).startsWith("t1:u t3:ua"), true);
+  } finally {
+    sentDisplay.sentMessageDisplays.clear();
+    stateMod.setSession(prevSession);
+  }
+});
+
 test("[B4] 静态与行为契约：global-input 仅保留单一 overlay-coordinator 路径，统一 Esc 优先级、同级焦点面板优先与失焦收起", async () => {
   const [globalInputSrc, overlaySrc] = await Promise.all([
     readFile(path.join(repoRoot, "assets/harness/features/global-input.js"), "utf8"),

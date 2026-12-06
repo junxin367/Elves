@@ -789,7 +789,7 @@ export function createSessionPanel({
       compactionLocked: isPaneCompactionLocked,
       hasPendingRenderFrame: () => messageFrame != null,
       getSortedTurns: () => capabilities.writable
-        ? withSentMessageDisplays([...state.turns.values()], id)
+        ? withSentMessageDisplays([...state.turns.values()], id, { knownTurnIds: state.claudeOrder })
         : [...state.turns.values()],
       reconcileSentDisplays: () => {
         if (capabilities.writable && reconcileSentMessageDisplays(id, state.thread?.queuedMessages)) {
