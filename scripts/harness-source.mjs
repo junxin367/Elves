@@ -1256,6 +1256,16 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       const implementations = runInContext(`(() => {\n${moduleText("features/elicitation-form.js")}\nreturn { ${elicitationParts.join(", ")} };\n})()`, context);
       for (const name of elicitationParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
     }
+    const approvalDeckParts = [
+      "closeApprovalDeckOverlays", "closeAllApprovalDeckOverlays", "restoreAllComposerFocusApprovalDecks",
+      "expandComposerForApprovalEditing", "getApprovalPanelMode", "hasActiveApprovalRequests",
+      "setApprovalPanelMode", "collectExistingApprovalCards", "resetApprovalPanelState",
+      "applyCompactApprovalDeck"
+    ];
+    if (approvalDeckParts.some(name => !Object.hasOwn(context, name) && !declaredInCode(name) && new RegExp(`\\b${name}\\b`).test(code))) {
+      const implementations = runInContext(`(() => {\n${moduleText("features/approval-deck.js")}\nreturn { ${approvalDeckParts.join(", ")} };\n})()`, context);
+      for (const name of approvalDeckParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
     if (needsDialog) {
       const implementations = runInContext(`(() => {\n${moduleText("ui/dialog.js")}\nreturn { ${dialogParts.join(", ")} };\n})()`, context);
       for (const name of dialogParts) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
@@ -1279,6 +1289,15 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       const implementations = runInContext(`(() => {\n${section("function promptHasContent(", "function skillToken(")}
         return { ${promptFocus.join(", ")} };\n})()`, context);
       for (const name of promptFocus) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+    }
+    const promptArbitrator = ["focusPromptEditor", "blurPromptForApproval"];
+    if (promptArbitrator.some(missing) && !code.includes("function focusPromptEditor(")) {
+      const promptEditorText = moduleText("features/composer/prompt-editor.js");
+      const startIdx = promptEditorText.indexOf("function focusPromptEditor(");
+      if (startIdx >= 0) {
+        const implementations = runInContext(`(() => {\n${promptEditorText.slice(startIdx)}\nreturn { ${promptArbitrator.join(", ")} };\n})()`, context);
+        for (const name of promptArbitrator) if (!Object.hasOwn(context, name)) context[name] = implementations[name];
+      }
     }
     const definitions = [];
     if (missing("applySidebarThreadOwnership")) {

@@ -10,7 +10,7 @@ import { recoverQuestionReceipts } from "../approval-requests.js";
 import { resetClaudeUsage, syncClaudeUsage } from "../composer/claude-usage.js";
 import { syncComposerMetrics } from "../composer/composer.js";
 import { closeContextUsageTip, resetComposerMetrics } from "../composer/metrics.js";
-import { promptSelection, setPromptSelection } from "../composer/prompt-editor.js";
+import { focusPromptEditor, promptSelection } from "../composer/prompt-editor.js";
 import { stopCatalogRefresh } from "../composer/skill-catalog.js";
 import { refreshCachedCatalogs } from "../composer/skills.js";
 import { flushPendingTranscriptPersists, rememberTranscript } from "../conversation/transcript.js";
@@ -39,7 +39,14 @@ let promptFocusSnapshot = null;
 function rememberPromptFocus(target = document.activeElement) {
   if (!session) { promptFocusSnapshot = null; return; }
   const prompt = getMainPaneRef("prompt");
-  if (prompt && target === prompt) promptFocusSnapshot = {
+  if (!prompt) return;
+  // 审批/问答状态机主动踢焦（_approvalBlurring）或输入区已进入两行紧凑态时，绝不写入后台焦点快照，
+  // 避免切回窗口后把光标强塞进 24px 紧凑框或在键盘模式下静默压扁正在展开的审批/问答卡。
+  if (prompt._approvalBlurring || prompt.closest?.(".composer.is-compact-for-approval")) {
+    promptFocusSnapshot = null;
+    return;
+  }
+  if (target === prompt) promptFocusSnapshot = {
     prompt, selection: promptSelection(prompt), threadId: readMainSessionState().selectedId, selectionToken: readMainSessionState().selectionToken, scope: privateInputScope(session)
   };
 }
@@ -51,19 +58,21 @@ function restorePromptFocus() {
   if (!session || snapshot.prompt !== prompt || snapshot.threadId !== readMainSessionState().selectedId
       || snapshot.selectionToken !== readMainSessionState().selectionToken
       || snapshot.scope !== privateInputScope(session) || !prompt?.isConnected || prompt.disabled
+      || prompt.closest?.(".composer.is-compact-for-approval")
       || prompt.closest?.("[inert]") || document.querySelector?.("dialog[open]")
       || (typeof canMainPaneTakeFocus === "function" && !canMainPaneTakeFocus(prompt))
       || active && active !== prompt && active !== document.body && active !== document.documentElement) {
     promptFocusSnapshot = null;
     return;
   }
-  // 用户要求独立客户端切回前台后继续编辑；只恢复后台前确实位于编辑框的焦点和选区。
-  prompt.focus({ preventScroll: true });
-  // WebView 尚未拿到原生键盘焦点时 focus 可能无效；不能先消费快照，后续真实 focus 仍须恢复。
-  if (document.activeElement !== prompt) return;
+  // 用户要求独立客户端切回前台后继续编辑；经单一焦点门面以 passive-restore 恢复焦点与选区，
+  // WebView 尚未拿到原生键盘焦点时 requireActiveAfterFocus 返回 false，保留快照等待后续真实聚焦。
+  if (!focusPromptEditor(prompt, {
+    intent: "passive-restore",
+    selection: snapshot.selection,
+    requireActiveAfterFocus: true
+  })) return;
   promptFocusSnapshot = null;
-  const selection = snapshot.selection;
-  setPromptSelection(prompt, selection.start, selection.end, selection);
 }
 function installPromptFocusTracking() {
   // 用户反馈 Alt+Tab、系统复制后无法续写：编辑框 focusout 可能早于 window.blur，须在目标丢失前保存选区。

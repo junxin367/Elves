@@ -6,6 +6,7 @@ import { icon } from "../ui/icons.js";
 import { closePopup, openPopup, togglePopup } from "../ui/popup.js";
 import { session } from "../core/state.js";
 import { isAndroidContainer } from "../platform.js";
+import { closeAllApprovalDeckOverlays, restoreAllComposerFocusApprovalDecks } from "./approval-deck.js";
 
 export const mainNavigationItems = Object.freeze([
   { id: "conversation", label: "会话", icon: "chat" },
@@ -62,6 +63,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   const performChoose = id => {
     if (current === id || !canChoose(id)) return;
     closePopup();
+    if (typeof closeAllApprovalDeckOverlays === "function") closeAllApprovalDeckOverlays();
     if (current === "settings") {
       // 数值框失焦时保存有效值；主动切页时先失焦，再卸载设置，不能吞掉最后一次编辑。
       if (settingsPage.contains(document.activeElement)) document.activeElement.blur();
@@ -77,6 +79,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
       disposeRemoteAccess = null;
     }
     if (current === "conversation") {
+      if (typeof restoreAllComposerFocusApprovalDecks === "function") restoreAllComposerFocusApprovalDecks();
       const messages = workspace.querySelector("#messages");
       savedPosition = messages ? { node: messages, top: messages.scrollTop } : null;
     }

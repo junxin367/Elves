@@ -448,7 +448,7 @@ async function checkOriginalReceipt(current) {
       updateComposer(); return;
     }
     if (current.action === "withdrawScheduledMessage") {
-      if (receipt.state === "completed") await applyScheduledMessageWithdrawal(current, receipt.result);
+      if (receipt.state === "completed") await applyScheduledMessageWithdrawal(current, receipt.result, { interactive: false });
       if (!stillCurrent()) return;
       savePending(null, current);
       if (receipt.state === "failed") notice(receipt.result?.message || "定时消息未撤回", true);

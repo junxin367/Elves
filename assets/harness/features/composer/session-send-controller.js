@@ -70,7 +70,7 @@ import {
 import { catalogUsable } from "./skill-catalog.js";
 import { loadInstancePermissionCatalog } from "./permissions.js";
 import {
-  promptPlainText, resizeEditorInput, sameSkills, setPromptSelection,
+  focusPromptEditor, promptPlainText, resizeEditorInput, sameSkills,
   syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { openPromptOptimizationSettings } from "./prompt-optimization.js";
@@ -106,7 +106,8 @@ export function createSessionSendController({
   updateComposer,
   renderPendingArea,
   loadScheduledMessages,
-  onInputReset = null
+  onInputReset = null,
+  onSubmittedCleared = null
 }) {
   const {
     prompt, optimizeBtn, fastBtn, ownershipRetryBtn, ownershipReleaseBtn,
@@ -132,9 +133,11 @@ export function createSessionSendController({
 
   function focusPromptEndIfAllowed(selectEnd = true) {
     if (!canTakeFocus()) return false;
-    prompt.focus({ preventScroll: true });
-    if (selectEnd) setPromptSelection(prompt, prompt.value.length);
-    return true;
+    return focusPromptEditor(prompt, {
+      intent: "passive-restore",
+      selectEnd,
+      canTakeFocus
+    });
   }
 
   function draftSnapshot() {
@@ -278,6 +281,7 @@ export function createSessionSendController({
     attachments.clear();
     prompt.editHistory?.reset();
     onInputReset?.();
+    onSubmittedCleared?.();
     resizeEditorInput(prompt);
     updateComposer();
   }
@@ -839,7 +843,18 @@ export function createSessionSendController({
     // 用户要求未启用类型不可发起新输入；打开旧深链仍可查看历史，不会因此停止原生正在执行的任务。
     if (instanceId && !sessionInstanceEnabled(instanceId)) return;
     if (!wasCreating && (threadDeletionLocked(id) || threadDeleted(id))) return;
-    if (capabilities.queuedEdit === true && editingQueuedMessage) return submitQueuedMessageEdit();
+    if (capabilities.queuedEdit === true && editingQueuedMessage) {
+      const startEpoch = pane.bindingEpoch;
+      const startThreadId = id;
+      const cleared = await submitQueuedMessageEdit();
+      // 仅当本次提交确已成功清空编辑态且仍停留在同一会话绑定周期时，才恢复审批/问答展开，杜绝在途切会话跨会话误伤
+      if (cleared === true && !isDisposed()
+          && pane.bindingEpoch === startEpoch && currentThreadId() === startThreadId
+          && !editingQueuedMessage) {
+        onSubmittedCleared?.();
+      }
+      return;
+    }
     if (capabilities.allowEdit === true && editingMessage) return;
     const activity = id ? receiptActivityForThread(id) : null;
     if ((!wasCreating && !t) || isReadOnly() || state.sending || state.stopping

@@ -1300,7 +1300,7 @@ export function renderMessageFileAttachment(content, previous = null) {
 export function createComposerAttachmentsController({
   form, prompt, onChange, notice, onPreview, allowDesktopImages, canReadDesktopImages,
   allowUnifiedStagedInputs, allowStagedVideoPreview, allowFileInputs, prepareAccess,
-  canFocus = null, rootId = "", inputId = ""
+  canFocus = null, focusPrompt = null, rootId = "", inputId = ""
 } = {}) {
   if (!form || !prompt)
     throw new Error("图片附件组件缺少编辑框");
@@ -1618,6 +1618,11 @@ export function createComposerAttachmentsController({
   }
 
   function focusPromptIfOwned() {
+    if (typeof focusPrompt === "function") {
+      focusPrompt({ intent: "passive-restore" });
+      return;
+    }
+    if (prompt?.closest?.(".composer.is-compact-for-approval")) return;
     if (typeof canFocus === "function") {
       if (canFocus(prompt)) prompt.focus?.({ preventScroll: true });
       return;
@@ -1881,6 +1886,11 @@ export function createComposerAttachmentsController({
     form.classList?.remove("composer-image-dragover");
     if (!hasTransferFiles(event.dataTransfer)) return;
     event.preventDefault();
+    // 用户主动向输入区拖入文件/图片时先按 user-edit 展开审批紧凑态（跨面板/从搜索框外拖放不受旧 focusedPane 拦截），
+    // 避免拖入完成后光标卡入 24px 紧凑框；异步读取结束再经 passive-restore 回焦，读取期间新审批不被误压扁。
+    if (!disposed && !isDisabled && !isLocked && !isReading && typeof focusPrompt === "function") {
+      focusPrompt({ intent: "user-edit", requireFocusGuard: false });
+    }
     // 用户要求拖入图片、文件及完整目录；在回调内取得入口，不能等异步操作后再读取受保护的 DataTransfer。
     try { void addTransferred(captureTransferInputs(event.dataTransfer)); }
     catch (error) { reportNotice(error?.message || "无法读取拖入的附件", true); }
@@ -1965,8 +1975,9 @@ export function createComposerAttachmentsController({
           const local = await pasteLocal();
           if (disposed || version !== versionCounter || isDisabled) return { handled: true };
           if (Array.isArray(local) && local.length) {
+            const beforeLen = list.length;
             if (canAttachNow()) await addLocal(() => Promise.resolve(local), null, true);
-            return { handled: true };
+            return { handled: true, attached: list.length > beforeLen };
           }
         } catch (error) {
           if (!disposed && version === versionCounter) {
@@ -1979,8 +1990,9 @@ export function createComposerAttachmentsController({
       if (disposed || version !== versionCounter || isDisabled) return { handled: true };
       if (!clip.ok) return { handled: false, failed: true };
       if (clip.images.length && !clip.text) {
+        const beforeLen = list.length;
         if (canAttachNow()) await addImageFiles(clip.images);
-        return { handled: true };
+        return { handled: true, attached: list.length > beforeLen };
       }
       if (!isLocked && clip.text) {
         const normalized = clip.text.replace(/\r\n?/g, "\n");
@@ -1988,7 +2000,8 @@ export function createComposerAttachmentsController({
           reportNotice("附件正在读取，请稍后再粘贴长文本", true);
           return { handled: true };
         }
-        if (shouldFoldText(normalized) && await foldText(normalized)) return { handled: true };
+        const beforeLen = list.length;
+        if (shouldFoldText(normalized) && await foldText(normalized)) return { handled: true, attached: list.length > beforeLen };
       }
       if (disposed || version !== versionCounter || isDisabled) return { handled: true };
       return { handled: true, text: clip.text, html: clip.html || "" };

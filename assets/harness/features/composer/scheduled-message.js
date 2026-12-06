@@ -23,7 +23,7 @@ import { failedInputRecoveries, inputDraftEmpty, persistInputDraft, recoveryGene
   snapshotDraft, storeDraft, storedDraft } from "./drafts.js";
 import { restoreDraft } from "./draft-restore.js";
 import { queuedMessageInputDraft } from "./input-content.js";
-import { ensureScheduledPromptSpacing, promptSelection, setPromptSelection } from "./prompt-editor.js";
+import { ensureScheduledPromptSpacing, focusPromptEditor, promptSelection } from "./prompt-editor.js";
 import { pending, reportMutationError } from "../conversation/pending-state.js";
 import { beginReceiptActivity, captureReceiptOwner } from "../conversation/receipt-context.js";
 import { editingMessage } from "../messages/message-edit.js";
@@ -92,16 +92,17 @@ function ensureDialog() {
       dialogPromptSelection = null; dialogRestorePrompt = false;
       if (!sameScope) return true;
       const mainPrompt = getMainPaneRef("prompt");
-      if (restore?.prompt && restore.prompt === mainPrompt && canMainPaneTakeFocus(restore.prompt)) {
-        // 用户要求空输入时光标在定时标签后，有内容时标签置顶且保留原编辑位置；复用目标的正文/Skill 边界换算。
-        // 等原生 dialog 关闭并完成默认焦点恢复后再还原选区，避免 focus 把光标重新放到标签前。
-        restore.prompt.focus({ preventScroll: true });
-        const selection = restore.selection;
-        setPromptSelection(restore.prompt, selection.start, selection.end, selection);
-      } else if (dialogTrigger?.isConnected && canMainPaneTakeFocus(mainPrompt)) {
+      if (restore?.prompt && restore.prompt === mainPrompt) {
+        // 用户要求空输入时光标在定时标签后，有内容时标签置顶且保留原编辑位置；经单一焦点门面按 user-edit 展开审批紧凑态并还原选区。
+        focusPromptEditor(restore.prompt, {
+          intent: "user-edit",
+          selection: restore.selection
+        });
+      } else if (dialogTrigger?.isConnected && dialogTrigger !== mainPrompt && canMainPaneTakeFocus(mainPrompt)
+          && !mainPrompt?.closest?.(".composer.is-compact-for-approval")) {
         dialogTrigger.focus({ preventScroll: true });
-      } else if (mainPrompt && canMainPaneTakeFocus(mainPrompt)) {
-        mainPrompt.focus({ preventScroll: true });
+      } else if (mainPrompt) {
+        focusPromptEditor(mainPrompt, { intent: "passive-restore" });
       }
       return true;
     },
@@ -231,14 +232,14 @@ function validScheduledWithdrawal(payload, result) {
     && Number.isSafeInteger(result.sendAtMs) && result.sendAtMs > 0;
 }
 const applyingWithdrawals = new WeakMap();
-export async function applyScheduledMessageWithdrawal(record, result) {
+export async function applyScheduledMessageWithdrawal(record, result, { interactive = true } = {}) {
   if (applyingWithdrawals.has(record)) return applyingWithdrawals.get(record);
-  const operation = restoreScheduledWithdrawal(record, result);
+  const operation = restoreScheduledWithdrawal(record, result, { interactive });
   applyingWithdrawals.set(record, operation);
   try { await operation; }
   catch (error) { applyingWithdrawals.delete(record); throw error; }
 }
-async function restoreScheduledWithdrawal(record, result) {
+async function restoreScheduledWithdrawal(record, result, { interactive = true } = {}) {
   if (!validScheduledWithdrawal(record.payload, result))
     throw new Error("定时消息撤回回执不完整或身份不匹配，原请求已保留，请核对回执");
   const scope = record.operationScope || record.recoveryScope, generation = recoveryGeneration;
@@ -292,9 +293,12 @@ async function restoreScheduledWithdrawal(record, result) {
   if (visible()) {
     restoreDraft(key);
     const mainPrompt = getMainPaneRef("prompt");
-    if (mainPrompt && canMainPaneTakeFocus(mainPrompt)) {
-      mainPrompt.focus({ preventScroll: true });
-      setPromptSelection(mainPrompt, draft.text.length);
+    if (mainPrompt) {
+      // 直接交互撤回按 user-edit 展开输入区；后台轮询迟到结案按 passive-restore 避免压扁用户正在填写的审批/问答卡
+      focusPromptEditor(mainPrompt, {
+        intent: interactive ? "user-edit" : "passive-restore",
+        selection: { start: draft.text.length, end: draft.text.length }
+      });
     }
   }
   await persistInputDraft(key);

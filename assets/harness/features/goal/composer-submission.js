@@ -7,7 +7,7 @@ import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { loadSidebar, reloadThread, resolvePending, selectThread, updateComposer } from "../../core/actions.js";
 import {
-  canMainPaneTakeFocus, getConversationPanesForThread, getMainPaneRef,
+  getConversationPanesForThread, getMainPaneRef,
   readMainSessionState
 } from "../../core/pane-registry.js";
 import { busy, connected, session } from "../../core/state.js";
@@ -19,6 +19,7 @@ import {
   storeDraft
 } from "../composer/drafts.js";
 import { selectCreatedThread } from "../composer/new-chat-settings.js";
+import { focusPromptEditor } from "../composer/prompt-editor.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
 import { pending } from "../conversation/pending-state.js";
 import { installReceipt, receiptById } from "../conversation/receipt-registry.js";
@@ -249,8 +250,7 @@ export function renderGoalComposerRecovery(root) {
         notice("当前输入已有其他草稿，请先保留该草稿，再恢复本次目标。", true); return;
       }
       storeDraft(readMainSessionState().selectedId, record.draft); restoreDraft(readMainSessionState().selectedId); updateComposer();
-      const prompt = getMainPaneRef("prompt");
-      if (prompt && canMainPaneTakeFocus(prompt)) prompt.focus({ preventScroll: true });
+      focusPromptEditor(getMainPaneRef("prompt"), { intent: "user-edit" });
     },
   });
   box.append(restore);

@@ -5,7 +5,7 @@ import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
 import { applyQueuedSendResult, closeComposerMenus, mutate, updateComposer } from "../../core/actions.js";
 import {
-  canMainPaneTakeFocus, getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
+  getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
   readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";
@@ -19,7 +19,7 @@ import {
   rememberQueuedMessageEdit, snapshotDraft
 } from "../composer/drafts.js";
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
-import { requestPromptEndFocus, resizeComposerInput, setPromptSelection } from "../composer/prompt-editor.js";
+import { focusPromptEditor, requestPromptEndFocus, resizeComposerInput } from "../composer/prompt-editor.js";
 import { renderSelectedSkills } from "../composer/selected-skills.js";
 import { setSelectedSkills } from "../composer/skill-catalog.js";
 import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
@@ -232,16 +232,14 @@ export async function beginQueuedMessageEdit(threadId, message) {
   // 仅在历史消息编辑中、取回进行中、附件补全中或目标消息已在编辑栈中时拦截。
   if (editingMessage || editingQueuedMessage?.state === "starting" || editingQueuedMessage?.hydrating
       || (typeof queuedEditContainsMessage === "function" && queuedEditContainsMessage(editingQueuedMessage, messageId))) {
-    const promptEl = getMainPaneRef("prompt");
-    if (canMainPaneTakeFocus(promptEl)) promptEl.focus();
+    focusPromptEditor(getMainPaneRef("prompt"), { intent: "user-edit" });
     return;
   }
   const priorEdit = editingQueuedMessage?.threadId === threadId && editingQueuedMessage.state === "editing"
     ? editingQueuedMessage : null;
   if (priorEdit && typeof queuedEditChain === "function" && queuedEditChain(priorEdit).length >= 32) {
     notice("同时编辑的排队消息数量已达上限，请先发送或撤销当前编辑", true);
-    const promptEl = getMainPaneRef("prompt");
-    if (canMainPaneTakeFocus(promptEl)) promptEl.focus();
+    focusPromptEditor(getMainPaneRef("prompt"), { intent: "user-edit" });
     return;
   }
   if (priorEdit) rememberQueuedMessageEdit();
@@ -332,10 +330,7 @@ async function requestQueuedMessageEdit(edit) {
   } finally { finishActivity(); updateComposer(); }
   if (editingQueuedMessage === edit && edit.state === "editing") {
     const promptEl = getMainPaneRef("prompt");
-    if (canMainPaneTakeFocus(promptEl)) {
-      promptEl.focus({ preventScroll: true });
-      setPromptSelection(promptEl, promptEl.value.length);
-    }
+    focusPromptEditor(promptEl, { intent: "user-edit", selectEnd: true });
     if (typeof resizeComposerInput === "function") resizeComposerInput({ followEnd: true });
   }
 }
@@ -507,20 +502,25 @@ export async function submitQueuedMessageEdit() {
       ? { skills: content.skills, composerDraft: content.composerDraft, retainedFileSources: content.retainedFileSources,
         files: content.files } : {})
   };
+  let submittedCleared = false;
   try {
     // 继续使用取回时的 editId，让服务端按原队列位置提交，不能作为一条新消息追加。
     const request = mutate("editQueued", payload, { reliable: true });
     updateComposer();
     const result = await request;
     completeQueuedEditAction("editQueued", payload, result, readVersion);
+    submittedCleared = editingQueuedMessage !== edit && !editingQueuedMessage;
     const promptEl = getMainPaneRef("prompt");
-    if (readMainSessionState().selectedId === threadId && canMainPaneTakeFocus(promptEl)) promptEl.focus({ preventScroll: true });
+    if (readMainSessionState().selectedId === threadId) {
+      focusPromptEditor(promptEl, { intent: "passive-restore" });
+    }
   } catch (error) {
     reportMutationError(error, owner);
   } finally {
     queuedActionBusy.delete(key);
     finishActivity(); updateComposer();
   }
+  return submittedCleared;
 }
 function sameQueuedSkills(left = [], right = []) {
   if (left.length !== right.length) return false;
@@ -571,10 +571,7 @@ export async function undoQueuedMessageEdit() {
     receiptNotice(owner, "排队消息已放回队列");
     const promptEl = getMainPaneRef("prompt");
     if (readMainSessionState().selectedId === threadId && promptEl) {
-      if (canMainPaneTakeFocus(promptEl)) {
-        promptEl.focus({ preventScroll: true });
-        setPromptSelection(promptEl, promptEl.value.length);
-      }
+      focusPromptEditor(promptEl, { intent: "passive-restore", selectEnd: true });
       if (typeof resizeComposerInput === "function") resizeComposerInput({ followEnd: true });
     }
     return true;

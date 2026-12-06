@@ -43,8 +43,8 @@ import {
   defaultModelEffort, modelLoadError, models, modelsLoadedAt, modelsPromise
 } from "./options-state.js";
 import {
-  insertPmGoalAtSlash, insertPmSkillAtSlash, promptPlainText, promptSelection, promptSlashSnapshot,
-  setPromptSelection, skillIdentity, skillNodeKey, skillVisibleName,
+  focusPromptEditor, insertPmGoalAtSlash, insertPmSkillAtSlash, promptPlainText, promptSelection,
+  promptSlashSnapshot, skillIdentity, skillNodeKey, skillVisibleName,
   syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
@@ -285,7 +285,7 @@ export function createSessionMenuController({
           recordEscapedSlash(live.rawQuery, live.promptText);
         }
         closeSessionSkillMenu();
-        if (reason === "escape") prompt.focus?.({ preventScroll: true });
+        if (reason === "escape") focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
         return true;
       }
     })
@@ -372,7 +372,7 @@ export function createSessionMenuController({
       if (key && scheduledMessageDrafts.has(key)) rememberDraft();
       closeSessionModelMenu();
       updateComposer();
-      if (canTakeFocus()) prompt.focus({ preventScroll: true });
+      focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
     };
     const group = createMenuGroup("模型", "model-options");
     for (const item of filtered) {
@@ -777,13 +777,14 @@ export function createSessionMenuController({
         prompt.setRangeText("", query.start, query.end, "end", { pmRange, separateHistory: true });
         syncSelectedSkillsFromPrompt(prompt);
         writePromptContent(prompt, promptPlainText(prompt), state.selectedSkills, true, null);
-        if (canTakeFocus()) {
-          prompt.focus({ preventScroll: true });
-          setPromptSelection(prompt, query.start, query.start, true);
-        }
+        focusPromptEditor(prompt, {
+          intent: "user-edit",
+          selection: { start: query.start, end: query.start, afterSkills: true },
+          canTakeFocus
+        });
         prompt.editHistory?.commit();
-      } else if (canTakeFocus()) {
-        prompt.focus({ preventScroll: true });
+      } else {
+        focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
       }
       closeSessionSkillMenu();
       rememberDraft();
@@ -814,9 +815,7 @@ export function createSessionMenuController({
         closeSessionSkillMenu();
         rememberDraft();
         updateComposer();
-        if (canTakeFocus()) {
-          prompt.focus({ preventScroll: true });
-        }
+        focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
         return;
       }
       if (state.selectedSkills.length >= 16) { notice("最多选择 16 项 Skill", true); return; }
@@ -826,8 +825,8 @@ export function createSessionMenuController({
         pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
       }, entry.skill);
       closeSessionSkillMenu();
-      if (inserted && canTakeFocus()) {
-        prompt.focus({ preventScroll: true });
+      if (inserted) {
+        focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
       }
       if (!inserted) {
         // 无 ProseMirror 视图的极简单测回退。
@@ -853,8 +852,7 @@ export function createSessionMenuController({
       candidate.type === pending.entry.type && candidate.enabled
         && (candidate.type !== "skill" || skillIdentity(candidate.skill) === skillIdentity(pending.entry.skill)));
     if (!entry) return false;
-    prompt.focus({ preventScroll: true });
-    if (document.activeElement !== prompt) return false;
+    if (!focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false, requireActiveAfterFocus: true })) return false;
     applySessionSlashEntry(entry);
     return true;
   }
@@ -1063,10 +1061,7 @@ export function createSessionMenuController({
         writePromptContent(prompt, promptPlainText(prompt));
         rememberDraft();
         updateComposer();
-        if (canTakeFocus()) {
-          prompt.focus({ preventScroll: true });
-          setPromptSelection(prompt, selection.start, selection.end, selection);
-        }
+        focusPromptEditor(prompt, { intent: "user-edit", selection, canTakeFocus });
       },
       localFilesSupported: composerLocalInputsSupported() && (capabilities.allowCreating ? true : session?.capabilities?.localFileInput === true),
       localFilesDisabled: deleting || !attachments.canAddLocalInputs() || session?.capabilities?.localFileInput !== true,

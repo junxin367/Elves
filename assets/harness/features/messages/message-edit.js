@@ -9,7 +9,7 @@ import {
   updateComposer
 } from "../../core/actions.js";
 import {
-  canMainPaneTakeFocus, getMainConversationPane, getMainPaneRef,
+  getMainConversationPane, getMainPaneRef,
   readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";
@@ -17,7 +17,7 @@ import { readCache, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { rememberDraft } from "../composer/drafts.js";
 import { currentModelId } from "../composer/model-choice.js";
-import { promptPlainText, resizeEditorInput, writePromptContent } from "../composer/prompt-editor.js";
+import { focusPromptEditor, promptPlainText, resizeEditorInput, writePromptContent } from "../composer/prompt-editor.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import {
   clearThreadInlineError, currentClaudeHistoryOrder, setRecentHistoryPage
@@ -545,7 +545,8 @@ export function beginMessageEdit(threadId, item) {
       || threadReadOnly(threadId) || !threadSentMessageEditAllowed(threadId)
       || !connected || busy || stopping || pending || compactionLocked() || isActiveThread()) return;
   if (editingMessage || editingQueuedMessage) {
-    (editingMessage?.input || getMainPaneRef("prompt"))?.focus();
+    if (editingMessage?.input) editingMessage.input.focus();
+    else focusPromptEditor(getMainPaneRef("prompt"), { intent: "user-edit" });
     return;
   }
   rememberDraft();
@@ -576,8 +577,7 @@ export function cancelMessageEdit({ focus = true } = {}) {
   editingMessage = null;
   updateComposer(); scheduleMessages();
   if (focus) {
-    const prompt = getMainPaneRef("prompt");
-    if (prompt && canMainPaneTakeFocus(prompt)) prompt.focus({ preventScroll: true });
+    focusPromptEditor(getMainPaneRef("prompt"), { intent: "passive-restore" });
   }
 }
 function editProgressText(stage) {

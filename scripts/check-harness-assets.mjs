@@ -231,6 +231,13 @@ if (linkCheck.status !== 0) {
     if (/推理等级|推理强度|思路深度|思考等级/.test(stripped)) {
       errors.push(`assets/harness/${file}: 界面文案禁止使用旧称“推理等级/推理强度/思路深度/思考等级”，请统一使用“思考深度”`);
     }
+    // 编辑器焦点架构边界门禁：所有业务模块聚焦 .prompt-editor 须统一经 features/composer/prompt-editor.js 的 focusPromptEditor，
+    // 禁止散落裸调 prompt.focus() / prompt.focus?.() 绕过审批紧凑态仲裁与后台焦点快照保护。
+    if (file.startsWith("features/") && file !== "features/composer/prompt-editor.js") {
+      if (/(?:\b(?:prompt|mainPrompt|promptEl)\s*(?:\(\s*\))?|\bgetMainPaneRef\s*\(\s*["']prompt["']\s*\)|\brefs\s*\??\.\s*prompt)\s*\??\.\s*focus\s*(?:\?\.\s*)?\(/.test(stripped)) {
+        errors.push(`assets/harness/${file}: 禁止直接裸调编辑器 .focus()，请统一使用 features/composer/prompt-editor.js 的 focusPromptEditor(prompt, { intent })`);
+      }
+    }
   }
 }
 

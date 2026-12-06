@@ -23,7 +23,7 @@ import {
   composerMetricsContext, composerMetricsHasTurn, composerMetricsLatestTurn, composerMetricsState,
   normalizeComposerMetrics, renderComposerMetrics, resetComposerMetrics, setComposerMetricsState
 } from "./metrics.js";
-import { resizeComposerInput } from "./prompt-editor.js";
+import { focusPromptEditor, resizeComposerInput } from "./prompt-editor.js";
 import {
   claudeGiveUpDelayMs, clearPendingFeedbackTimer, pendingFeedbackReady, setPendingFeedbackTimer
 } from "./send-state.js";
@@ -78,6 +78,7 @@ export function mountComposerScroll(refs = null) {
     const prompt = promptEl(), skillMenu = skillMenuEl(), modelMenu = modelMenuEl();
     if (!mobile.matches || !delta || !readMainSessionState().selectedId || readMainSessionState().creating
         || editingMessage || editingQueuedMessage
+        || form.classList?.contains("is-compact-for-approval")
         || document.activeElement === prompt || (skillMenu && !skillMenu.hidden) || (modelMenu && !modelMenu.hidden)
         || activePopup || document.querySelector("dialog[open]") || $(".workspace")?.classList.contains("sidebar-open")) return;
     for (let node = target instanceof Element ? target : target.parentElement; node && node !== messages; node = node.parentElement) {
@@ -109,7 +110,8 @@ export function mountComposerScroll(refs = null) {
   const onTouchEnd = () => { touch = null; };
   const onFormClick = event => {
     if (reveal < 1 && event.target === form) {
-      expand(); promptEl()?.focus({ preventScroll: true });
+      expand();
+      focusPromptEditor(promptEl(), { intent: "user-edit", requireFocusGuard: false });
     }
   };
   const onMediaChange = () => { touch = null; expand(); resizeComposerInput(); };

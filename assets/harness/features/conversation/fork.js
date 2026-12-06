@@ -1,9 +1,10 @@
 // 持久主会话分支：两个入口共用原生分支和可靠回执，不自动发送消息。
 import { closeComposerMenus, loadSidebar, mutate, selectThread, updateComposer } from "../../core/actions.js";
-import { canMainPaneTakeFocus, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";
 import { pending } from "./pending-state.js";
 import { receiptNotice } from "./receipt-context.js";
+import { focusPromptEditor } from "../composer/prompt-editor.js";
 import { privateInputScope, threadForkAllowed, validRelatedThreadId } from "../session/capabilities.js";
 
 export function forkAvailable(id = readMainSessionState().selectedId) {
@@ -26,8 +27,7 @@ export async function openForkResult(record, result) {
   if (readMainSessionState().selectedId === record.payload.threadId && readMainSessionState().selectionToken === record.selectionToken) {
     await selectThread(result.threadId);
     if (scope === privateInputScope(session) && readMainSessionState().selectedId === result.threadId) {
-      const prompt = getMainPaneRef("prompt");
-      if (prompt && canMainPaneTakeFocus(prompt)) prompt.focus({ preventScroll: true });
+      focusPromptEditor(getMainPaneRef("prompt"), { intent: "passive-restore" });
     }
   }
   if (scope === privateInputScope(session)) {

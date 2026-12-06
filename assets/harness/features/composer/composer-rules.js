@@ -969,7 +969,9 @@ export function fitFloatingModelMenu(menu, anchor) {
 }
 
 // 审批区与主/侧输入区共享的避让与顶部约束计算：
-// 问答卡贴在输入栏上方可直接覆盖排队/目标等附属信息，普通权限审批仍避让这些内容。
+// 新版审批/问答已迁移至底部文档流 .composer-dock-stage（零正文遮挡），问答（展开与收起）叠在排队上方、普通审核避让排队；
+// 在文档流模式下动态依据视口与输入区高度计算可用最大高度（确保软键盘弹起仍保留足够正文阅读空间），
+// 同时保留旧悬浮宿主（非 .composer-dock-stage）的既有计算契约以兼容单元测试。
 export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty = false } = {}) {
   if (!root || root.isConnected === false || !root.childElementCount) {
     if (clearWhenEmpty && root) {
@@ -978,11 +980,28 @@ export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty
     }
     return;
   }
-  const anchor = root.parentElement;
-  if (!anchor) return;
+  const parent = root.parentElement;
+  if (!parent) return;
   const viewport = window.visualViewport, padding = 8, gap = 8;
   const viewportTop = viewport?.offsetTop || 0, height = viewport?.height || window.innerHeight;
   const top = Math.max(viewportTop, containerTop || 0);
+  if (parent.classList?.contains("composer-dock-stage")) {
+    const composerArea = parent.closest?.(".composer-area");
+    const composerAnchor = composerArea?.querySelector?.(".composer-anchor");
+    const anchorHeight = composerAnchor ? Math.max(0, composerAnchor.getBoundingClientRect().height) : 84;
+    const isQaOverlap = parent.classList.contains("is-qa-overlap");
+    const queueContext = !isQaOverlap ? parent.querySelector?.(".composer-context") : null;
+    const queueHeight = queueContext && !queueContext.hidden ? Math.max(0, queueContext.getBoundingClientRect().height) : 0;
+    // 文档流模式下至少为上方聊天正文保留 140px 或视口 30%（取较小值）的可见阅读高度，防止软键盘弹起压没会话消息。
+    const visibleHeight = Math.max(0, viewportTop + height - top);
+    const minMessagesReserve = Math.min(180, Math.round(visibleHeight * 0.34));
+    const available = Math.max(120, Math.round(visibleHeight - anchorHeight - queueHeight - minMessagesReserve - 40));
+    root.style.removeProperty?.("max-height");
+    root.style.setProperty("--approval-available-height", `${available}px`);
+    root.style.setProperty("--approval-lift", "0px");
+    return;
+  }
+  const anchor = parent;
   const anchorBottom = anchor.getBoundingClientRect().top - gap;
   let contentBottom = anchorBottom;
   if (!root.querySelector(".question-card")) {

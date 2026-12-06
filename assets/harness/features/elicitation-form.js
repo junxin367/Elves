@@ -213,10 +213,10 @@ export function elicitationContent(questions, draft) {
       && (question.kind === "number" || question.kind === "integer" || question.kind === "string" && !question.required)
       || Array.isArray(value) && !value.length && !question.required;
     if (empty) {
-      if (question.required) throw new Error(`请回答：${question.question}`);
+      if (question.required) throw Object.assign(new Error(`请回答：${question.question}`), { questionId: question.id });
       continue;
     }
-    const fail = () => { throw new Error(`请检查「${question.question}」的回答`); };
+    const fail = () => { throw Object.assign(new Error(`请检查「${question.question}」的回答`), { questionId: question.id }); };
     const values = (question.options || []).map(option => option.value);
     if (question.kind === "multiSelect") {
       if (!Array.isArray(value) || new Set(value).size !== value.length || value.some(item => !values.includes(item))) fail();
@@ -356,7 +356,14 @@ export function renderElicitationForm(card, actions, request, draft, reply) {
     onClick: () => {
       let content;
       try { content = elicitationContent(questions, draft); }
-      catch (error) { notice(error.message, true); return; }
+      catch (error) {
+        if (error?.questionId && typeof card._jumpToQuestionIndex === "function") {
+          const badIdx = pairedEntries.findIndex(entry =>
+            entry.question?.id === error.questionId || entry.otherQuestion?.id === error.questionId);
+          if (badIdx >= 0) card._jumpToQuestionIndex(badIdx);
+        }
+        notice(error.message, true); return;
+      }
       return reply("answer", { response: { action: "accept", content } });
     },
   });

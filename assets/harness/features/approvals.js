@@ -11,6 +11,7 @@ import { getMainPaneRef, readMainSessionState } from "../core/pane-registry.js";
 import { connected, session } from "../core/state.js";
 import { renderQueueArea, renderSidebar } from "../core/actions.js";
 import { submitAsyncQuestion, submitBlockingRequest } from "./approval-requests.js";
+import { applyCompactApprovalDeck, collectExistingApprovalCards } from "./approval-deck.js";
 import {
   appendQuestionHeader,
   appendQuestionOptionLabel,
@@ -34,7 +35,6 @@ import {
 import { claudePlanOptionLabel, claudeRewindDialogText } from "./claude-notices.js";
 import { fitApprovalArea } from "./composer/composer-menus.js";
 import { pendingFeedbackReady } from "./composer/send-state.js";
-import { reconcileChildren } from "./messages/item-presentation.js";
 import { setMarkdown } from "./messages/media.js";
 import { approvalsAllowed, isAntigravity, isClaude, threadReadOnly } from "./session/capabilities.js";
 
@@ -224,8 +224,7 @@ function renderApprovalCards(root, activeThread, target = null) {
   const activeThreadId = activeThread?.id || null;
   const readOnly = activeThreadId ? threadReadOnly(activeThreadId) : threadReadOnly();
   const requests = activeThread?.requests || [];
-  const previousCards = new Map([...root.children].filter(card => card.remoteRequestSignature)
-    .map(card => [card.remoteRequestSignature, card]));
+  const previousCards = collectExistingApprovalCards(root);
   const cards = [];
   const draftKeys = new Set(activeThreadId ? requests.map(request => blockingApprovalDraftKey(activeThreadId, request)) : []);
   for (const [key, record] of approvalDrafts) {
@@ -233,14 +232,9 @@ function renderApprovalCards(root, activeThread, target = null) {
       approvalDrafts.delete(key);
   }
   root.classList.toggle("multiple-requests", requests.length > 1);
-  // 同步 .has-question-card 降级类，确保不支持 CSS :has() 的旧版 Android WebView 同样应用 55dvh 问答区高度。
+  // 同步 .has-question-card 降级类，确保不支持 CSS :has() 的旧版 Android WebView 同样应用问答区规则。
   root.classList.toggle("has-question-card", requests.some(request =>
     request.method === "remote/requestUserInputAsync" || request.method === "item/tool/requestUserInput"));
-  if (requests.length > 1) {
-    const summary = root.querySelector(".approval-queue-summary") || element("div", "approval-queue-summary muted");
-    summary.textContent = `${requests.length} 项待处理，请逐项处理`;
-    cards.push(summary);
-  }
   for (const [index, request] of requests.entries()) {
     const requestThreadId = activeThread.id;
     const asyncQuestion = request.method === "remote/requestUserInputAsync";
@@ -250,8 +244,10 @@ function renderApprovalCards(root, activeThread, target = null) {
       readOnly, approvalsAllowed(), connected,
       asyncQuestion ? [questionReplyReceipts.get(questionKey)?.state,
         pendingFeedbackReady(questionReplyReceipts.get(questionKey))] : null]);
+    const stableRequestKey = JSON.stringify([requestThreadId, request.method, request.id]);
     const previous = previousCards.get(requestSignature);
     if (previous) {
+      previous.remoteRequestKey = stableRequestKey;
       if (!asyncQuestion) updateBlockingApprovalControls(previous, approvalReplyKey(requestThreadId, request),
         custom ? { onReload: target.onReload } : undefined);
       previous.setAttribute("aria-label", `第 ${index + 1} 项待处理请求，共 ${requests.length} 项`);
@@ -259,6 +255,7 @@ function renderApprovalCards(root, activeThread, target = null) {
     }
     const questionCard = asyncQuestion || request.method === "item/tool/requestUserInput";
     const card = element("section", `approval-card${questionCard ? " question-card" : ""}`);
+    card.remoteRequestKey = stableRequestKey;
     card.remoteRequestSignature = requestSignature;
     card.setAttribute("aria-label", `第 ${index + 1} 项待处理请求，共 ${requests.length} 项`);
     if (asyncQuestion) { renderAsyncQuestion(card, request, requestThreadId, custom ? target : null); cards.push(card); continue; }
@@ -543,7 +540,9 @@ function renderApprovalCards(root, activeThread, target = null) {
         onClick: () => {
           const targetIsClaude = (typeof custom !== "undefined" && custom) ? activeThread?.backend === "claude" : isClaude();
           const values = fields.map(([id, getAnswer, question]) => [id, getAnswer(), question]);
-          if (values.some(([, answer, question]) => (targetIsClaude || question.optionsOnly) && !String(answer || "").trim())) {
+          const missingIndex = values.findIndex(([, answer, question]) => (targetIsClaude || question.optionsOnly) && !String(answer || "").trim());
+          if (missingIndex >= 0) {
+            card._jumpToQuestionIndex?.(missingIndex);
             notice("请回答所有问题", true); return;
           }
           return reply("answer", {
@@ -621,12 +620,15 @@ function renderApprovalCards(root, activeThread, target = null) {
     cards.push(card);
   }
   const scrollTop = root.scrollTop;
-  reconcileChildren(root, cards);
+  const triggerFit = () => {
+    if (!custom) fitApprovalArea();
+    else target.onFit?.();
+  };
+  applyCompactApprovalDeck(root, cards, requests, {
+    onFit: triggerFit,
+    onCardActivated: () => observeApprovalCommands(root),
+  });
   root.scrollTop = scrollTop;
   observeApprovalCommands(root);
-  if (!custom) {
-    fitApprovalArea();
-  } else {
-    target.onFit?.();
-  }
+  triggerFit();
 }

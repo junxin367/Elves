@@ -37,6 +37,16 @@ function syncDialogModalOpenState() {
   document.body?.classList?.toggle("modal-open", hasOpenModal);
 }
 
+function restoreDialogReturnFocus(target) {
+  if (!target?.isConnected || target.disabled) return;
+  if (target.closest?.(".composer.is-compact-for-approval")) return;
+  if (typeof target.focusForContextMenu === "function") {
+    target.focusForContextMenu({ intent: "passive-restore" });
+    return;
+  }
+  target.focus?.({ preventScroll: true });
+}
+
 /**
  * 遵循 DESIGN.md 第 88 条：只有单个主指针左键在无展开子浮层时完成遮罩按压与抬起序列（且全程未进入弹窗内容区）才触发关闭，
  * 避免拖选文本滑出边界、右键/中键点击、多指触控或点击收起子浮层时连带误关弹窗。
@@ -238,7 +248,7 @@ export function createModalDialog({
     const handledFocus = onClose?.({ trigger, returnValue: dialog.returnValue });
     if (handledFocus !== true && typeof document !== "undefined" && document.activeElement === document.body) {
       const target = typeof returnFocus === "function" ? returnFocus(trigger) : trigger;
-      if (target?.isConnected && !target.disabled) target.focus?.({ preventScroll: true });
+      restoreDialogReturnFocus(target);
     }
   };
   if (typeof dialog.addEventListener === "function") dialog.addEventListener("close", handleClose);
@@ -306,7 +316,7 @@ export function confirmAction(title, message, action, danger = false, className 
     dialog.onclose = () => {
       const confirmed = dialog.returnValue === "confirm";
       dialog.remove(); syncDialogModalOpenState();
-      if (trigger?.isConnected && document.activeElement === document.body) trigger.focus();
+      if (document.activeElement === document.body) restoreDialogReturnFocus(trigger);
       resolve(confirmed);
     };
     document.body.classList.add("modal-open");

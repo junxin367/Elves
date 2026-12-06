@@ -3737,3 +3737,117 @@ body{font-weight:var(--ui-font-weight,400)}
 @keyframes stream-token-fade-in{from{opacity:0}to{opacity:1}}
 .stream-token-fade{display:inline;animation:stream-token-fade-in var(--duration-stream-fade,350ms) cubic-bezier(.37,.55,.86,.88) both}
 @media(prefers-reduced-motion:reduce){.stream-token-fade{animation:none;opacity:1}}
+/* =====================================================================
+ * 用户确认（2026-12-06）问答与审核流程双端重构（PC + 手机 + 侧边会话通用）：
+ * 1) 审批/问答迁移至底部文档流 .composer-dock-stage，彻底消除悬空遮挡正文；
+ * 2) 问答无论展开还是收起为 38px 胶囊均直接叠压在消息队列上方（grid-area:1/1，贴近输入栏 8px，不叠加队列高度）；
+ *    普通审核保留避让在消息队列上方 8px；
+ * 3) 弹窗展开时下方原有 .composer 收紧为两行紧凑态（单行 24px 编辑区 + 原有完整工具栏按钮与外侧 20px 统计/额度）；
+ *    点击输入框或手动点右上角收起按钮时均平滑恢复 80px 完整编辑区，点击输入区触发的收起在点击他处时自动恢复弹窗；
+ * 4) 所有降级与联动状态均通过显式类名控制，不依赖 :has()，兼容旧版 Android WebView。
+ * 同步核对：approvals.js、approval-deck.js、session-composer.js、prompt-editor.js、composer-rules.js。
+ * ===================================================================== */
+.composer-dock-stage{position:relative;display:flex;flex-direction:column;min-width:0}
+.composer-dock-stage>.approval-area{position:relative;left:auto;right:auto;bottom:auto;z-index:6;width:100%;max-height:none;margin:0;padding:0;overflow:visible;border-radius:0;background:transparent;box-shadow:none}
+.composer-dock-stage>.approval-area:empty{display:none}
+/* 问答模式（展开与收起态均叠在排队上方）：同占 1/1 网格单元并底边贴齐输入栏顶边；
+ * 用 !important 压过 style.css:2148 含 ID 权重的 :has(>:is(#queued-area,...)) overflow:auto，杜绝底侧滚条与高队列探头。 */
+.composer-dock-stage.is-qa-overlap{display:grid;grid-template-columns:minmax(0,1fr);align-items:end}
+.composer-dock-stage.is-qa-overlap>.approval-area,.composer-dock-stage.is-qa-overlap>.composer-context{grid-area:1/1;min-width:0}
+.composer-dock-stage.is-qa-overlap>.composer-context{z-index:2;max-height:36px!important;overflow:hidden!important;pointer-events:none;border-color:var(--line)}
+.composer-dock-stage.is-qa-overlap>.composer-context>*{opacity:0;transition:opacity 150ms ease}
+/* 问答收起为 38px 胶囊时，将底层排队卡座进一步收束为 <=24px 且加大水平内缩至 18px，严丝合缝藏于半圆胶囊底弧内 */
+.composer-dock-stage.is-qa-overlap.is-approval-collapsed>.composer-context{max-height:24px!important;margin-inline:18px!important}
+.composer-dock-stage.is-qa-overlap>.approval-area .approval-card{box-shadow:0 6px 20px #00000024}
+/* 展开态卡片与收起态 38px 胶囊的 240ms 平滑网格行高过渡 */
+.approval-expanded-wrap{display:grid;grid-template-rows:1fr;opacity:1;margin-bottom:8px;transition:grid-template-rows 240ms cubic-bezier(.22,1,.36,1),opacity 180ms ease,margin-bottom 240ms cubic-bezier(.22,1,.36,1)}
+.approval-expanded-wrap.is-collapsed{grid-template-rows:0fr;opacity:0;margin-bottom:0;pointer-events:none}
+.approval-expanded-inner{min-height:0;overflow:hidden}
+.approval-pill-wrap{display:grid;grid-template-rows:0fr;opacity:0;margin-bottom:0;pointer-events:none;transition:grid-template-rows 240ms cubic-bezier(.22,1,.36,1),opacity 180ms ease,margin-bottom 240ms cubic-bezier(.22,1,.36,1)}
+.approval-pill-wrap.is-visible{grid-template-rows:1fr;opacity:1;margin-bottom:8px;pointer-events:auto}
+.approval-pill-inner{min-height:0;overflow:hidden}
+/* 精简卡片视觉（对齐 Codex App 紧凑密度并沿用 Elves 主题表面令牌） */
+.composer-dock-stage .approval-card{margin-bottom:0;padding:10px 12px;border:1px solid var(--line);border-radius:20px;background:var(--side);max-height:min(360px,46vh,var(--approval-available-height,46vh));max-height:min(360px,46dvh,var(--approval-available-height,46dvh));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.composer-dock-stage .approval-card.question-card{padding:10px 12px;border-color:var(--line);max-height:min(400px,50vh,var(--approval-available-height,50vh));max-height:min(400px,50dvh,var(--approval-available-height,50dvh))}
+.composer-dock-stage .approval-card .approval-title{display:block;font-size:.92857rem;font-weight:500;line-height:1.45;margin-bottom:4px}
+.composer-dock-stage .approval-card .approval-reason{margin:0 0 6px;font-size:.78571rem;line-height:1.45}
+.composer-dock-stage .approval-card .approval-identity{margin-bottom:0}
+.approval-deck-top-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;margin-bottom:4px}
+.approval-deck-top-row>.approval-title{margin-bottom:0;min-width:0;flex:1}
+.approval-deck-fallback-row{justify-content:flex-end}
+.approval-deck-controls{display:inline-flex;align-items:center;gap:2px;flex-shrink:0;color:var(--muted);font-size:.78571rem;font-variant-numeric:tabular-nums}
+.approval-deck-nav-label{padding:0 2px;font-size:.71429rem;color:var(--muted);white-space:nowrap}
+.approval-deck-counter{padding:0 3px;white-space:nowrap}
+.approval-deck-sep{width:1px;height:12px;margin:0 3px;background:var(--line)}
+.approval-deck-icon-btn,.approval-deck-collapse-btn{display:inline-grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted);cursor:pointer}
+.approval-deck-collapse-btn{width:26px;height:26px;border-radius:7px}
+.approval-deck-icon-btn>.ui-icon,.approval-deck-collapse-btn>.ui-icon{width:14px;height:14px}
+.approval-deck-icon-btn:disabled{opacity:.32;cursor:not-allowed}
+@media(hover:hover) and (pointer:fine){.approval-deck-icon-btn:hover:not(:disabled),.approval-deck-collapse-btn:hover:not(:disabled){background:var(--hover);color:var(--text)}}
+/* 极简无外框选项行与防压扁叠字（权重严格压过 2344/2346 旧规则，三实例视觉统一，且不混写 :has() 以兼容旧版 WebView） */
+.composer-dock-stage .question-card-header{margin-bottom:4px}
+.composer-dock-stage .question-card-title{font-size:.78571rem;font-weight:500;color:var(--muted)}
+.composer-dock-stage .question-field{margin-top:4px;padding-top:6px}
+.composer-dock-stage .question-card-header+.question-field,.composer-dock-stage .question-card-lead+.question-field,.composer-dock-stage .async-question-form>.question-field:first-child,.composer-dock-stage .question-card.is-multi-question .question-field{margin-top:2px;padding-top:0;border-top:0}
+.composer-dock-stage .question-field.is-step-hidden{display:none}
+.composer-dock-stage .question-options--list,.composer-dock-stage .async-question-options{gap:3px;margin-top:4px}
+.composer-dock-stage .question-card .question-options .question-option,.composer-dock-stage .question-option,.composer-dock-stage .async-question-option{flex-shrink:0;min-height:32px;padding:6px 8px;border-color:transparent;border-radius:10px;background:transparent}
+@media(hover:hover) and (pointer:fine){.composer-dock-stage .question-card .question-options .question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]),.composer-dock-stage .question-option:hover:not(:disabled,.is-disabled,.is-checked,[aria-pressed=true]),.composer-dock-stage .async-question-option:hover:not(.is-disabled,.is-checked){background:var(--hover);background:color-mix(in srgb,var(--text) 6%,transparent)}}
+.composer-dock-stage .question-card .question-options .question-option.is-checked,.composer-dock-stage .question-card .question-options .question-option[aria-pressed=true],.composer-dock-stage .question-option.is-checked,.composer-dock-stage .question-option[aria-pressed=true],.composer-dock-stage .async-question-option.is-checked{border-color:transparent;background:var(--hover);background:color-mix(in srgb,var(--text) 10%,transparent)}
+.composer-dock-stage .async-question-footer,.composer-dock-stage .question-footer{margin-top:6px;padding-top:6px;border-top:0}
+/* 收起态 38px 极简胶囊条 */
+.approval-collapsed-pill{display:flex;align-items:center;gap:8px;height:38px;min-width:0;padding:0 6px 0 12px;border:1px solid var(--line);border-radius:999px;background:var(--side);cursor:pointer;transition:background-color 140ms ease,border-color 140ms ease}
+@media(hover:hover) and (pointer:fine){.approval-collapsed-pill:hover{background:var(--hover);border-color:var(--accent-solid)}}
+.approval-collapsed-dot{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:var(--accent-solid)}
+.approval-collapsed-dot.is-warn{background:var(--warning,#e3b35e)}
+.approval-collapsed-text{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.85714rem;font-weight:500;color:var(--text)}
+.approval-collapsed-badge{flex:0 0 auto;font-size:.78571rem;color:var(--muted);font-variant-numeric:tabular-nums}
+.approval-collapsed-expand{display:inline-flex;align-items:center;justify-content:center;gap:3px;flex:0 0 auto;height:26px;padding:0 10px;border:0;border-radius:999px;background:var(--primary-bg);color:var(--primary-text);font-size:.78571rem;font-weight:600;line-height:1;cursor:pointer}
+.approval-collapsed-expand>.ui-icon{width:13px;height:13px}
+@media(hover:hover) and (pointer:fine){.approval-collapsed-expand:hover{background:var(--primary-hover)}}
+/* 审核卡片 PC 顶层 fixed 拆分主按钮 & 手机 body 挂载单行底栏 + 底部操作表 */
+.approval-actions.approval-actions--split{justify-content:flex-end;align-items:center;gap:7px;margin-top:6px}
+.approval-split-source-btn{display:none!important}
+.approval-mobile-more-btn{display:none}
+.approval-split-wrap{position:relative;display:inline-flex;align-items:stretch}
+.approval-split-main{border-top-right-radius:0!important;border-bottom-right-radius:0!important;border-right:1px solid #ffffff38!important;border-right:1px solid color-mix(in srgb,var(--primary-text) 22%,transparent)!important}
+.approval-split-caret{min-width:26px!important;width:26px;padding:0!important;border-top-left-radius:0!important;border-bottom-left-radius:0!important;border-left:0!important}
+.approval-split-caret>.ui-icon{width:14px;height:14px}
+.approval-split-menu{position:fixed;z-index:var(--layer-overlay,400);display:flex;flex-direction:column;gap:2px;min-width:228px;max-width:min(320px,calc(100vw - 16px));padding:4px;border:1px solid var(--line);border-radius:12px;background:var(--control-bg,var(--side));box-shadow:0 8px 26px #00000038}
+.approval-split-item{display:flex;flex-direction:column;gap:2px;width:100%;padding:6px 10px;border:0;border-radius:8px;background:transparent;color:var(--text);text-align:left;cursor:pointer}
+.approval-split-item:disabled{opacity:.45;cursor:not-allowed}
+@media(hover:hover) and (pointer:fine){.approval-split-item:hover:not(:disabled){background:var(--control-hover,var(--hover))}}
+.approval-split-item-title{font-size:var(--control-font-size-md);font-weight:500;line-height:1.35}
+.approval-split-item-desc{font-size:var(--menu-description-font-size,.78571rem);color:var(--muted);line-height:1.35}
+.approval-split-item.is-danger .approval-split-item-title,.approval-mobile-sheet-opt.is-danger .approval-split-item-title{color:var(--danger)}
+.approval-mobile-sheet-backdrop{position:fixed;inset:0;z-index:var(--layer-modal,500);display:flex;align-items:flex-end;background:#0007}
+.approval-mobile-sheet{width:100%;max-height:70vh;max-height:70dvh;overflow:auto;padding:12px 12px max(16px,env(safe-area-inset-bottom));border-top:1px solid var(--line);border-radius:18px 18px 0 0;background:var(--control-bg,var(--side));display:flex;flex-direction:column;gap:6px;box-shadow:0 -8px 28px #0005}
+.approval-mobile-sheet-title{padding:2px 4px 4px;font-size:.78571rem;font-weight:600;color:var(--muted)}
+.approval-mobile-sheet-list{display:flex;flex-direction:column;gap:6px}
+.approval-mobile-sheet-opt{display:flex;flex-direction:column;gap:2px;width:100%;padding:10px 12px;border:0;border-radius:10px;background:var(--hover);color:var(--text);text-align:left;cursor:pointer}
+.approval-mobile-sheet-opt:disabled{opacity:.45;cursor:not-allowed}
+.approval-mobile-sheet-cancel{width:100%;margin-top:4px}
+/* Elves 输入框两行紧凑态（弹窗展开时：上 1 行按 max(24px,1.7em) 适配 10~20px 字号不裁字 + 下 1 行原有全部按钮） */
+.composer-input-content{position:relative}
+.composer .prompt-editor{transition:height 240ms cubic-bezier(.22,1,.36,1),min-height 240ms cubic-bezier(.22,1,.36,1),max-height 240ms cubic-bezier(.22,1,.36,1)}
+.composer.is-compact-for-approval{border-radius:20px}
+.composer.is-compact-for-approval .prompt-editor{height:max(24px,1.7em);min-height:max(24px,1.7em);max-height:max(24px,1.7em);overflow:hidden}
+.composer.is-compact-for-approval .composer-toolbar{margin-top:4px}
+/* 锚定到底部右侧（而非顶部），确保上方存在 .composer-attachments 附件条时徽标仍贴齐底部编辑器单行 */
+.composer-draft-badge{position:absolute;bottom:2px;right:4px;z-index:1;padding:1px 6px;border:1px solid var(--line);border-radius:999px;background:var(--control-bg,var(--side));color:var(--muted);font-size:.71429rem;line-height:1.4;pointer-events:none;opacity:0;transition:opacity 150ms ease}
+.composer.is-compact-for-approval .composer-draft-badge.visible{opacity:1}
+@media(max-width:760px),(hover:none) and (pointer:coarse){
+  .composer-dock-stage .approval-card{padding:9px 10px;border-radius:18px;max-height:min(300px,44vh,var(--approval-available-height,44vh));max-height:min(300px,44dvh,var(--approval-available-height,44dvh))}
+  .composer-dock-stage .approval-card.question-card{padding:9px 10px;max-height:min(320px,46vh,var(--approval-available-height,46vh));max-height:min(320px,46dvh,var(--approval-available-height,46dvh))}
+  .approval-deck-collapse-btn{width:28px;height:28px}
+  .approval-actions.approval-actions--split{flex-wrap:nowrap;justify-content:stretch;gap:7px}
+  .approval-actions.approval-actions--split .approval-mobile-more-btn{display:inline-grid;place-items:center;flex:0 0 34px;width:34px;min-width:34px!important;height:34px;min-height:34px;padding:0!important;color:var(--muted)}
+  .approval-mobile-more-btn>.ui-icon{width:16px;height:16px}
+  .approval-split-caret{display:none!important}
+  .approval-actions.approval-actions--split .approval-split-decline{flex:1 1 0;height:34px;min-height:34px}
+  .approval-split-wrap{flex:1.35 1 0;min-width:0}
+  .approval-actions.approval-actions--split .approval-split-main{width:100%;height:34px;min-height:34px;border-radius:var(--radius-control)!important;border-right-color:transparent!important}
+}
+@media(prefers-reduced-motion:reduce){
+  .approval-expanded-wrap,.approval-pill-wrap,.composer .prompt-editor,.composer-dock-stage.is-qa-overlap>.composer-context>*{transition:none}
+}

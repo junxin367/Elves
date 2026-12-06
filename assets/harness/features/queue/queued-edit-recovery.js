@@ -6,9 +6,10 @@ import { confirmAction } from "../../ui/dialog.js";
 import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { mutate, updateComposer } from "../../core/actions.js";
-import { canMainPaneTakeFocus, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { busy, connected, session } from "../../core/state.js";
 import { api } from "../api.js";
+import { focusPromptEditor } from "../composer/prompt-editor.js";
 import { pending } from "../conversation/pending-state.js";
 import { savePending } from "../conversation/pending-store.js";
 import { receiptForPayload, receiptById } from "../conversation/receipt-registry.js";
@@ -122,8 +123,7 @@ async function resumePendingQueuedMessageEdit(threadId, editId) {
   if (pending !== current || session?.device.id !== deviceId || readMainSessionState().selectedId !== threadId
       || editingQueuedMessage?.editId !== editId || !result?.canResume || !connected || threadReadOnly(threadId) || busy) return;
   savePending(null); updateComposer();
-  const prompt = getMainPaneRef("prompt");
-  if (prompt && canMainPaneTakeFocus(prompt)) prompt.focus({ preventScroll: true });
+  focusPromptEditor(getMainPaneRef("prompt"), { intent: "user-edit" });
 }
 async function dismissQueuedMessageEdit(threadId, editId) {
   const deviceId = session?.device.id, check = queuedEditChecks.get(editId);

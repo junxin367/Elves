@@ -154,8 +154,16 @@ function captureEditableSelection(element) {
   return { supportsRange: customRange, start, end, text, hasSelection, range, pmRange };
 }
 
-function restoreEditableSelection(element, snapshot) {
-  element.focus?.({ preventScroll: true });
+function focusEditableTarget(element, intent = "user-edit") {
+  if (typeof element?.focusForContextMenu === "function") {
+    return element.focusForContextMenu({ intent }) !== false;
+  }
+  element?.focus?.({ preventScroll: true });
+  return true;
+}
+
+function restoreEditableSelection(element, snapshot, { intent = "user-edit" } = {}) {
+  if (!focusEditableTarget(element, intent)) return;
   if (isTextFormControl(element)) {
     if (snapshot?.supportsRange && typeof element.setSelectionRange === "function") {
       try { element.setSelectionRange(snapshot.start, snapshot.end); } catch {}
@@ -246,7 +254,7 @@ function applyEditableReplacement(element, snapshot, replacement, selectionMode,
 }
 
 function selectAllEditable(element) {
-  element.focus?.({ preventScroll: true });
+  if (!focusEditableTarget(element, "user-edit")) return;
   if (isTextFormControl(element)) {
     if (typeof element.select === "function") element.select();
     else if (typeof element.setSelectionRange === "function") {
@@ -330,7 +338,9 @@ function createContextAnchor(target, { label, menuOptions, skipAnchorBounds = fa
     getBoundingClientRect: () => hostElement?.getBoundingClientRect?.() || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
     // 右键菜单打开后左键点击正文或输入框自身应立即收起弹层，因此锚点不吞掉外部点击检测。
     contains: () => false,
-    focus: options => hostElement?.focus?.(options)
+    focus: options => (typeof hostElement?.focusForContextMenu === "function"
+      ? hostElement.focusForContextMenu({ intent: "passive-restore" })
+      : hostElement?.focus?.(options))
   };
 }
 
@@ -372,7 +382,6 @@ export function installTextContextMenu({
             action: async () => {
               if (isBlockedEditable(editable) || isPasswordInput(editable)) return;
               if (typeof editable.handleContextMenuCut === "function") {
-                restoreEditableSelection(editable, snapshot);
                 const result = await editable.handleContextMenuCut({ element: editable, snapshot });
                 if (result?.handled) return;
               }
@@ -393,12 +402,11 @@ export function installTextContextMenu({
             disabled: password || !snapshot.hasSelection,
             action: async () => {
               if (typeof editable.handleContextMenuCopy === "function") {
-                restoreEditableSelection(editable, snapshot);
                 const result = await editable.handleContextMenuCopy({ element: editable, snapshot });
                 if (result?.handled) return;
               }
               if (!snapshot.text) return;
-              restoreEditableSelection(editable, snapshot);
+              restoreEditableSelection(editable, snapshot, { intent: "passive-restore" });
               await copyText(snapshot.text);
             }
           },
@@ -411,9 +419,9 @@ export function installTextContextMenu({
             disabled: readOnly,
             action: async () => {
               if (isBlockedEditable(editable)) return;
-              restoreEditableSelection(editable, snapshot);
-              const customPaste = typeof editable.handleContextMenuPaste === "function"
-                ? editable.handleContextMenuPaste : onPaste;
+              const hasElementHandler = typeof editable.handleContextMenuPaste === "function";
+              if (!hasElementHandler) restoreEditableSelection(editable, snapshot, { intent: "user-edit" });
+              const customPaste = hasElementHandler ? editable.handleContextMenuPaste : onPaste;
               if (typeof customPaste === "function") {
                 const result = await customPaste({ element: editable, snapshot, shortcuts });
                 if (result?.handled) {

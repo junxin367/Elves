@@ -66,7 +66,7 @@ import {
   composerMetricsTurnTimings, normalizeComposerMetrics
 } from "./metrics.js";
 import {
-  ensureScheduledPromptSpacing, promptPlainText, promptSelection, setPromptSelection,
+  ensureScheduledPromptSpacing, focusPromptEditor, promptPlainText, promptSelection,
   writePromptContent
 } from "./prompt-editor.js";
 import {
@@ -155,10 +155,12 @@ export function createSessionAuxController({
         const restore = scheduleDialogRestorePrompt ? scheduleDialogPromptSelection : null;
         scheduleDialogPromptSelection = null;
         scheduleDialogRestorePrompt = false;
-        if (canTakeFocus()) {
-          prompt.focus({ preventScroll: true });
-          if (restore) setPromptSelection(prompt, restore.start, restore.end, restore);
-        }
+        // 确认保存定时发送时主动展开编辑区（user-edit）并还原选区；取消关闭走 passive-restore，不抢审批紧凑框焦点
+        focusPromptEditor(prompt, {
+          intent: restore ? "user-edit" : "passive-restore",
+          selection: restore,
+          canTakeFocus
+        });
         return true;
       }
     });
@@ -863,7 +865,9 @@ export function createSessionAuxController({
               restoringRecoveryIds.delete(recId);
               if (!isDisposed()) updateComposer();
             }
-            if (canTakeFocus()) prompt.focus({ preventScroll: true });
+            if (!isDisposed() && isScopeValid() && currentKey() === key) {
+              focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
+            }
           }
         }));
         if (!capabilities.allowCreating) {

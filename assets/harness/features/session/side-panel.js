@@ -8,7 +8,7 @@ import { randomId } from "../../core/util.js";
 import { desktopWindowBridge } from "../../platform.js";
 import { api } from "../api.js";
 import { privateInputScope, threadReadOnly } from "./capabilities.js";
-import { focusPromptEnd } from "../composer/prompt-editor.js";
+import { focusPromptEditor, focusPromptEnd } from "../composer/prompt-editor.js";
 
 // 按页面地址标记独立会话窗口模式，样式据此隐藏侧栏等区域。
 export function applyWorkspaceWindowMode() {
@@ -55,6 +55,7 @@ function sideComposerEditor(id) {
       || readMainSessionState().thread.sideThreadExpired || readMainSessionState().thread.sideThreadClosed) return null;
   const prompt = getMainPaneRef("prompt");
   return prompt?.isConnected && !prompt.disabled && prompt.isContentEditable
+    && !prompt.closest?.(".composer.is-compact-for-approval")
     && !prompt.closest("[hidden],[inert]") && !document.querySelector("dialog[open]") ? prompt : null;
 }
 let requestedSideInput = null;
@@ -66,8 +67,10 @@ export function requestSideComposerFocus(id) {
 export function syncRequestedSideInput() {
   const request = requestedSideInput;
   if (!request) return;
+  const currentPrompt = getMainPaneRef("prompt");
   if (request.id !== readMainSessionState().selectedId || request.version !== readMainSessionState().selectionVersion || request.scope !== privateInputScope(session)
       || pageLeaving || document.hidden || document.hasFocus?.() === false
+      || currentPrompt?.closest?.(".composer.is-compact-for-approval")
       || readMainSessionState().thread?.id === readMainSessionState().selectedId && (readMainSessionState().thread.viewKind !== "side" || threadReadOnly() || readMainSessionState().thread.sideThreadExpired || readMainSessionState().thread.sideThreadClosed)) {
     requestedSideInput = null;
     return;
@@ -77,7 +80,7 @@ export function syncRequestedSideInput() {
   if (!prompt) return;
   requestedSideInput = null;
   if (!canMainPaneTakeFocus(prompt)) return;
-  if (!focusPromptEnd(prompt)) prompt.focus({ preventScroll: true });
+  if (!focusPromptEnd(prompt)) focusPromptEditor(prompt, { intent: "passive-restore", requireFocusGuard: false });
 }
 // 页面可见性与离开事件：结束主页面与所有同文档侧边会话面板的查看租约，并取消待消费的手机侧边聚焦请求。
 export function installSidePanelMessageListener() {

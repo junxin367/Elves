@@ -12,6 +12,7 @@ import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { permissionOptions } from "../../permissions.js";
 import { isAndroidContainer } from "../../platform.js";
 import { createWorkspaceBranch } from "../../session-files.js";
+import { registerOverlay } from "../../core/overlay-coordinator.js";
 import { canPaneTakeFocus } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
@@ -23,6 +24,10 @@ import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup } from "../../ui/popup.js";
 import { selectControl, setSelectValue } from "../../ui/select.js";
 import { composerTooltips, installComposerTooltips, setComposerTooltips } from "../../ui/tooltip.js";
+import {
+  closeApprovalDeckOverlays, expandComposerForApprovalEditing, getApprovalPanelMode,
+  hasActiveApprovalRequests, resetApprovalPanelState, setApprovalPanelMode
+} from "../approval-deck.js";
 import { compactionInProgress, compactionLocked, compactionQueueSendReason, currentCompaction } from "../conversation/compaction.js";
 import { receiptActivityForThread } from "../conversation/receipt-context.js";
 import { isSessionMissing, resolveSessionComposerMode } from "../conversation/session-model.js";
@@ -62,10 +67,10 @@ import {
 import { changeComposerPermissions, loadInstancePermissionCatalog } from "./permissions.js";
 import { configurePromptEditor } from "./prompt-edit-history.js";
 import {
-  composerPrompt, focusPromptEnd, getPromptPmView, pastePmCodexSkills, promptPlainText,
-  promptSelection, resizeEditorInput, resolvePromptSelectionRange,
-  serializePromptSelectionForClipboard, setPromptSelection, skillIdentity,
-  syncSelectedSkillsFromPrompt, writePromptContent
+  blurPromptForApproval, composerPrompt, focusPromptEditor, focusPromptEnd, getPromptPmView,
+  pastePmCodexSkills, promptPlainText, promptSelection, resizeEditorInput,
+  resolvePromptSelectionRange, serializePromptSelectionForClipboard, setPromptSelection,
+  skillIdentity, syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import { composerDiagnosticState, queuedEditHasOriginalImages, sendSyncSatisfied, setComposerDiagnosticState } from "./send-state.js";
@@ -149,6 +154,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
   // 构建可写会话输入区统一同构 DOM（main 与 side 共享完全一致的容器与控件层次，按 capabilities 条件装配专属控件）
   const composerArea = element("div", "composer-area");
+  // 用户要求问答与审核弹窗迁移至底部文档流避免遮挡正文，且问答（展开与收起）叠在消息队列上方、审核避让消息队列；
+  // .composer-dock-stage 统一承接审批/问答区与队列附属区，便于在问答态以 CSS Grid 同格叠放、审核态纵向避让。
+  const composerDockStage = element("div", "composer-dock-stage");
   const composerContext = element("div", "composer-context");
   const composerAnchor = element("div", "composer-anchor");
 
@@ -287,7 +295,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   prompt.setAttribute("aria-controls", skillMenuId);
   prompt.setAttribute("aria-expanded", "false");
   prompt.dataset.placeholder = capabilities?.promptPlaceholder || "给 Codex 发送消息，输入 / 选择命令或 Skill…";
-  composerInputContent.append(prompt);
+  const draftLineBadge = element("span", "composer-draft-badge");
+  draftLineBadge.setAttribute("aria-hidden", "true");
+  composerInputContent.append(prompt, draftLineBadge);
   composerInput.append(composerInputContent);
 
   const toolbar = element("div", "composer-toolbar");
@@ -417,12 +427,13 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (claudeUsageBtn) claudeUsageBtn.id = "claude-usage";
   }
 
+  composerDockStage.append(approvalArea, composerContext);
   composerAnchor.append(
-    approvalArea, expiredBanner, ownershipBanner, form, metricsNode,
+    expiredBanner, ownershipBanner, form, metricsNode,
     ...(claudeUsageBtn ? [claudeUsageBtn] : [])
   );
   composerArea.append(
-    composerContext, pendingArea,
+    composerDockStage, pendingArea,
     ...(projectSelectSlot ? [projectSelectSlot] : []),
     composerAnchor
   );
@@ -441,6 +452,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     allowDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true && activePaneBackend() === "codex",
     canReadDesktopImages: () => session?.capabilities?.desktopCodexImageInput === true,
     canFocus: canTakeFocus,
+    focusPrompt: ({ intent = "passive-restore", requireFocusGuard = true } = {}) =>
+      focusPromptEditor(prompt, { intent, canTakeFocus, requireFocusGuard }),
     rootId: semanticIds ? "composer-attachments" : "",
     inputId: semanticIds ? "composer-image-input" : ""
   });
@@ -452,6 +465,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
   const refs = {
     composerArea,
+    composerDockStage,
     composerContext,
     composerAnchor,
     composerInput,
@@ -518,8 +532,12 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   function tryTransferFocus() {
     if (!focusPending || !isComposerReady()) return;
     cancelPendingFocus();
+    // 当前面板存在展开态问答/审核弹窗时，不得因切换会话/侧边标签程序性抢焦把刚加载的卡片压扁成胶囊。
+    if (form.classList.contains("is-compact-for-approval")) return;
     if (!canTakeFocus()) return;
-    if (!focusPromptEnd(prompt, { allowEmpty: true })) prompt.focus({ preventScroll: true });
+    if (!focusPromptEnd(prompt, { allowEmpty: true })) {
+      focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
+    }
   }
 
   function focusSessionComposer({ allowEmpty = true } = {}) {
@@ -590,7 +608,13 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     updateComposer: options => updateSessionComposer(options),
     renderPendingArea: () => auxController.renderPendingArea(),
     loadScheduledMessages: () => auxController.loadScheduledMessages(),
-    onInputReset: () => menuController?.resetSlashSuppression?.()
+    onInputReset: () => menuController?.resetSlashSuppression?.(),
+    onSubmittedCleared: () => {
+      if (hasActiveApprovalRequests(approvalArea) && getApprovalPanelMode(approvalArea) === "composer-focus") {
+        blurPromptForApproval(prompt);
+        setApprovalPanelMode(approvalArea, "card");
+      }
+    }
   });
 
   const menuController = createSessionMenuController({
@@ -700,6 +724,219 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   const composerScroll = capabilities?.composerScroll === true
     ? mountComposerScroll({ form, prompt, messages: pane.refs?.messages, skillMenu, modelMenu })
     : null;
+
+  // 同步多行草稿提示徽标（仅在两行紧凑态下存在多行草稿时轻量提示）
+  function syncDraftLineBadge() {
+    const raw = promptPlainText(prompt);
+    const lines = raw ? raw.split(/\r?\n/).length : 0;
+    const visible = form.classList.contains("is-compact-for-approval") && lines > 1;
+    draftLineBadge.textContent = visible ? `${lines} 行草稿` : "";
+    draftLineBadge.classList.toggle("visible", visible);
+  }
+
+  // 用户要求问答/审核与输入区三态联动：
+  // 1) 弹窗展开（card）时，输入框收紧为两行紧凑态（单行 max(24px,1.7em) 编辑区 + 原有完整按钮栏）；
+  // 2) 点击输入框聚焦或手动点右上角收起时，弹窗收为 38px 胶囊，输入框均平滑恢复原有 80px 完整编辑区；
+  // 3) 问答无论展开还是收起均叠在消息队列上方（is-qa-overlap），普通审核避让在消息队列上方。
+  let compactExpandTimer = null;
+  let compactExpandEndHandler = null;
+  const finishCompactExpandTransition = ({ resize = true } = {}) => {
+    clearTimeout(compactExpandTimer);
+    compactExpandTimer = null;
+    if (compactExpandEndHandler) {
+      prompt.removeEventListener("transitionend", compactExpandEndHandler);
+      compactExpandEndHandler = null;
+    }
+    if (prompt._approvalTransitioning) {
+      prompt._approvalTransitioning = false;
+      if (resize && !disposed && !form.classList.contains("is-compact-for-approval")) {
+        resizeEditorInput(prompt, { followEnd: document.activeElement === prompt });
+      }
+    }
+  };
+
+  function syncApprovalDockState({
+    hasRequests = hasActiveApprovalRequests(approvalArea),
+    isQuestion = approvalArea.classList.contains("has-active-question"),
+    mode = getApprovalPanelMode(approvalArea),
+  } = {}) {
+    // 若编辑区已隐藏（占用/过期/子代理）或切入只读，解除滞留的 composer-focus 态，避免只读会话误留在 38px 胶囊
+    if (hasRequests && mode === "composer-focus" && (form.hidden || isReadOnly())) {
+      setApprovalPanelMode(approvalArea, "card", { silent: true });
+      mode = "card";
+    }
+    const collapsed = hasRequests && mode !== "card";
+    const wasCompact = form.classList.contains("is-compact-for-approval");
+    const compactComposer = hasRequests && !collapsed && !form.hidden;
+    const expandingFromCompact = wasCompact && !compactComposer;
+    const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
+    let expandFromHeight = 24;
+    let expandTargetHeight = 80;
+    if (expandingFromCompact && !reducedMotion && prompt.isConnected) {
+      // 在移除紧凑类前一次性读完起点高度与内容目标高度（80px~180px），再锁定起点启动单段 240ms 过渡，
+      // 避免切类瞬间与 ResizeObserver 反复 height=auto 打断过渡或引发多帧重排。
+      expandFromHeight = Math.max(24, Math.round(prompt.getBoundingClientRect?.().height || 24));
+      const maxH = parseFloat(getComputedStyle(prompt).getPropertyValue("--prompt-editor-max-height")) || 180;
+      expandTargetHeight = Math.round(Math.min(maxH, Math.max(80, prompt.scrollHeight || 80)));
+      prompt.style.height = `${expandFromHeight}px`;
+      prompt.style.overflowY = "hidden";
+    }
+
+    composerDockStage.classList.toggle("has-active-approval", hasRequests);
+    composerDockStage.classList.toggle("is-qa-overlap", hasRequests && isQuestion);
+    composerDockStage.classList.toggle("is-approval-collapsed", collapsed);
+    form.classList.toggle("is-compact-for-approval", compactComposer);
+    syncDraftLineBadge();
+
+    if (compactComposer) {
+      finishCompactExpandTransition({ resize: false });
+      menuController.closeSkillMenu();
+      composerScroll?.expand?.();
+      blurPromptForApproval(prompt);
+      resizeEditorInput(prompt);
+    } else if (expandingFromCompact) {
+      finishCompactExpandTransition({ resize: false });
+      if (reducedMotion || !prompt.isConnected) {
+        prompt.style.height = "";
+        resizeEditorInput(prompt, { followEnd: document.activeElement === prompt });
+      } else {
+        prompt._approvalTransitioning = true;
+        void prompt.offsetHeight;
+        prompt.style.height = `${expandTargetHeight}px`;
+        compactExpandEndHandler = event => {
+          if (event.target === prompt && event.propertyName === "height") {
+            finishCompactExpandTransition({ resize: true });
+          }
+        };
+        prompt.addEventListener("transitionend", compactExpandEndHandler);
+        compactExpandTimer = setTimeout(() => finishCompactExpandTransition({ resize: true }), 280);
+      }
+    }
+    auxController.fitApprovalArea();
+    pane.updateScrollControl?.();
+  }
+
+  approvalArea._onApprovalPanelChange = payload => syncApprovalDockState(payload);
+
+  // 将点击输入框触发的收起态（composer-focus）接入统一 overlay-coordinator Esc 仲裁（escPriority: 55，
+  // 严格排在 tooltip 10 / approval-menu 15 / popup 20 / datetime 30 / model 40 / skill 45 之后、主会话中断/返回之前），
+  // 无论焦点在编辑框还是工具栏按钮上均能按层级单次消费 Esc 恢复弹窗展开，同时礼让模态框 dialog[open]。
+  const unregisterComposerFocusOverlay = typeof registerOverlay === "function"
+    ? registerOverlay({
+      id: `approval-composer-focus-${pane.id || randomId()}`,
+      kind: "approval-composer-focus",
+      escPriority: 55,
+      getOwnerPaneId: () => pane.id || null,
+      isOpen: () => !disposed && pane.visible
+        && !composerArea.closest?.("[hidden],[inert]")
+        && !document.querySelector?.("dialog[open]")
+        && hasActiveApprovalRequests(approvalArea)
+        && getApprovalPanelMode(approvalArea) === "composer-focus",
+      containsPath: (path, target) => Boolean(target && composerArea.contains(target))
+        || (Array.isArray(path) && path.includes(composerArea)),
+      close: (reason = "escape", event = null, options = {}) => {
+        const ownerCleanup = reason === "owner-hidden" || reason === "owner-readonly";
+        if (disposed || (!ownerCleanup && (!pane.visible || composerArea.closest?.("[hidden],[inert]")))
+          || !hasActiveApprovalRequests(approvalArea)
+          || getApprovalPanelMode(approvalArea) !== "composer-focus") {
+          return false;
+        }
+        // 外部点击由本模块带正文拖选保护的监听统一处理，避免通用 dismissOverlaysOutside 打断划词复制
+        if (reason === "outside") return false;
+        if (reason === "escape") {
+          if (document.querySelector?.("dialog[open]")) return false;
+          event?.preventDefault?.();
+          if (options?.capture) event?.stopImmediatePropagation?.();
+          else event?.stopPropagation?.();
+        }
+        blurPromptForApproval(prompt);
+        setApprovalPanelMode(approvalArea, "card");
+        return true;
+      },
+    })
+    : () => {};
+
+  // 点击或用户主动键盘导航聚焦输入框时，若当前有展开的问答/审核弹窗（card），自动恢复编辑区高度并收起弹窗（composer-focus）；
+  // 手动收起态（manual-collapse）保持手动锁定，不改为自动弹回态；程序性自动聚焦不误收起弹窗。
+  let recentFormPointerAt = 0;
+  const expandComposerFromApproval = (target, { focusPrompt = false } = {}) => {
+    if (disposed || !hasActiveApprovalRequests(approvalArea)) return;
+    if (target?.closest?.(".context-info, .fast-button, .send-button[data-action=stop]")) return;
+    if (getApprovalPanelMode(approvalArea) === "card") {
+      setApprovalPanelMode(approvalArea, "composer-focus");
+    }
+    if (focusPrompt && !isReadOnly() && !prompt.disabled && document.activeElement !== prompt) {
+      requestAnimationFrame(() => {
+        if (!disposed && !isReadOnly() && !prompt.disabled) {
+          // 同步步骤已将 card -> composer-focus；延迟帧用 passive-restore，防止中途新到审批被二次压扁
+          focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
+        }
+      });
+    }
+  };
+
+  form.addEventListener("pointerdown", event => {
+    if (event.isPrimary === false || event.button !== 0) return;
+    recentFormPointerAt = Date.now();
+    const isControlBtn = Boolean(event.target?.closest?.(
+      ".composer-add-button, .permission-button, .prompt-optimize-button, .context-info, .fast-button, .model-button, .send-button, .composer-popover, .composer-attachments"
+    ));
+    expandComposerFromApproval(event.target, { focusPrompt: !isControlBtn });
+  }, { signal: lifecycleAbort.signal });
+
+  form.addEventListener("focusin", event => {
+    // 仅允许用户主动指针点击、单一门面显式 user-edit 授权或键盘导航聚焦触发 card -> composer-focus，
+    // 拦截右键/中键/切会话/侧边打开/后台切回等未授权聚焦；若原生焦点已落入 24px 紧凑框，立即兜底踢出防止首字踢焦。
+    const now = Date.now();
+    const userInitiated = (now - recentFormPointerAt <= 250)
+      || (now - (prompt._authorizedEditFocusAt || 0) <= 250)
+      || document.documentElement?.dataset?.inputModality === "keyboard";
+    if (!userInitiated) {
+      if (event.target === prompt && form.classList.contains("is-compact-for-approval")) {
+        blurPromptForApproval(prompt);
+      }
+      return;
+    }
+    expandComposerFromApproval(event.target, { focusPrompt: false });
+  }, { signal: lifecycleAbort.signal });
+
+  // 点击输入框及其附属区/弹出菜单以外的其他区域时，若处于点击输入框进入的收起态（composer-focus），自动恢复弹窗展开与两行紧凑态。
+  // 正文区（.messages）延后至非拖选 click 恢复，避免鼠标按下瞬间展开卡片引起跳滚打断用户划词复制代码。
+  const OUTSIDE_EXEMPT_SELECTOR = ".ui-popup, .composer-popover, .composer-tooltip, .ui-datetime-popover, .approval-split-menu, .approval-mobile-sheet, .approval-mobile-sheet-backdrop, dialog[open], .image-preview-dialog, .video-preview-dialog";
+  let pendingMessageClick = null;
+  const restoreFromOutside = () => {
+    if (disposed || !pane.visible || !hasActiveApprovalRequests(approvalArea)) return;
+    if (getApprovalPanelMode(approvalArea) !== "composer-focus") return;
+    blurPromptForApproval(prompt);
+    setApprovalPanelMode(approvalArea, "card");
+  };
+
+  document.addEventListener("pointerdown", event => {
+    pendingMessageClick = null;
+    if (disposed || !pane.visible || !hasActiveApprovalRequests(approvalArea)) return;
+    if (getApprovalPanelMode(approvalArea) !== "composer-focus") return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (composerArea.contains(target) || target.closest(OUTSIDE_EXEMPT_SELECTOR)) return;
+    if (pane.refs?.messages?.contains?.(target)) {
+      pendingMessageClick = { x: event.clientX, y: event.clientY };
+      return;
+    }
+    restoreFromOutside();
+  }, { signal: lifecycleAbort.signal });
+
+  document.addEventListener("click", event => {
+    const down = pendingMessageClick;
+    pendingMessageClick = null;
+    if (!down || disposed || !pane.visible || !hasActiveApprovalRequests(approvalArea)) return;
+    if (getApprovalPanelMode(approvalArea) !== "composer-focus") return;
+    if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6) return;
+    const sel = window.getSelection?.();
+    if (sel && !sel.isCollapsed) return;
+    const target = event.target;
+    if (!(target instanceof Element) || composerArea.contains(target) || target.closest(OUTSIDE_EXEMPT_SELECTOR)) return;
+    restoreFromOutside();
+  }, { signal: lifecycleAbort.signal });
 
   if (permissionsBtn) {
     permissionsBtn.onchange = () => void changeComposerPermissions();
@@ -1061,7 +1298,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     menuController.refitMenus();
     auxController.renderPendingArea();
     auxController.renderApprovals();
-    auxController.fitApprovalArea();
+    syncApprovalDockState();
     auxController.syncMetricsPolling();
 
     pane.callbacks?.onAfterComposerUpdate?.({ pane, refs, state });
@@ -1229,7 +1466,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (promptPlainText(prompt) !== beforeValue || afterSkillSig !== beforeSkillSig) {
       return { handled: true };
     }
-    prompt.focus({ preventScroll: true });
+    focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
     prompt.setRangeText("", beforeSel.start, beforeSel.end, "start", {
       pmRange: { from: cutRange.pmFrom, to: cutRange.pmTo },
       separateHistory: true,
@@ -1238,6 +1475,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     });
     return { handled: true };
   };
+  // 为 ui/text-context-menu.js 提供受控聚焦钩子，避免右键全选/复制/粘贴/剪切绕过单一焦点门面直接塞焦进 24px 紧凑框
+  prompt.focusForContextMenu = ({ intent = "user-edit" } = {}) =>
+    focusPromptEditor(prompt, { intent, requireFocusGuard: false });
+
   prompt.handleContextMenuPaste = async ({ snapshot } = {}) => {
     if (disposed || !prompt.isConnected || isReadOnly() || prompt.disabled) return { handled: true };
     const pasteEpoch = pane.bindingEpoch;
@@ -1258,13 +1499,17 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         || (capabilities?.allowEdit === true && editingMessage !== pasteEditing)) {
       return { handled: true };
     }
+    if (result.attached === true) {
+      focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
+      return { handled: true };
+    }
     const rawText = typeof result.text === "string" ? result.text.replace(/\r\n?/g, "\n") : "";
     const rawHtml = typeof result.html === "string" ? result.html : "";
     if (!rawText && !rawHtml) return { handled: true };
     const sameContent = promptPlainText(prompt) === beforeValue;
     const targetPmRange = sameContent && pasteRange ? { from: pasteRange.pmFrom, to: pasteRange.pmTo } : null;
     const targetSel = sameContent ? beforeSel : promptSelection(prompt);
-    prompt.focus({ preventScroll: true });
+    focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
     if (pasteBackend === "codex") {
       const parsedSkills = parsePastedCodexSkills({ html: rawHtml, plain: rawText });
       if (parsedSkills?.skills?.length) {
@@ -1315,6 +1560,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const html = dt.getData("text/html") || "";
     const text = (dt.getData("text/plain") || "").replace(/\r\n?/g, "\n");
     if (!html && !text) return false;
+    // 用户向紧凑态输入框拖入任何文本/Skill 内容时，先将 card 切至 composer-focus 恢复 80px 编辑区，
+    // 防止写入后触发 onDocChanged -> syncApprovalDockState 把焦点踢出。
+    if (!isReadOnly() && !prompt.disabled) expandComposerForApprovalEditing(approvalArea);
     // Codex 后端路由到统一 Skill 解析与去重/16 上限/目录补全管线；
     // Claude/Antigravity 后端交由 ProseMirror transformPasted + invariantsPlugin 强制降级为纯文本显示名。
     if (activePaneBackend() !== "codex") return false;
@@ -1326,7 +1574,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       ? { pmFrom: coords.pos, pmTo: coords.pos }
       : resolvePromptSelectionRange(prompt);
     applyPastedCodexSkills(parsedSkills, dropRange);
-    if (canTakeFocus()) prompt.focus({ preventScroll: true });
+    // 拖放本身即显式用户编辑手势，跨面板或从外部搜索框拖入时不受旧 focusedPane 门卫拦截
+    focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
     return true;
   }
 
@@ -1400,7 +1649,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     attachments,
     refs,
     composerScroll,
-    observeNodes: () => [form, composerArea],
+    observeNodes: () => [form, composerDockStage, composerArea],
     isComposerReady,
     focusComposer: focusSessionComposer,
     updateComposer: updateSessionComposer,
@@ -1413,7 +1662,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     clearSubmittedInput: (payload, options) => sendController.clearSubmittedInput(payload, options),
     restoreDraftFromRecovery: (payload, options) => sendController.restoreDraftFromRecovery(payload, options),
     updateContextUsage: () => updateContextUsageFor(contextInfoBtn, activeThread()?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null)),
-    closeMenus: options => menuController.closeMenus(options),
+    closeMenus: options => {
+      closeApprovalDeckOverlays(approvalArea);
+      menuController.closeMenus(options);
+    },
     closeModelMenu: () => menuController.closeModelMenu(),
     closeSkillMenu: () => menuController.closeSkillMenu(),
     refitMenus: () => menuController.refitMenus(),
@@ -1430,6 +1682,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     onRebind: () => {
       menuController.resetSlashSuppression();
       menuController.closeMenus();
+      resetApprovalPanelState(approvalArea, { notify: true });
       sendController.onRebind();
       auxController.onRebind();
     },
@@ -1470,6 +1723,12 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     },
     onHidden: () => {
       cancelPendingFocus();
+      closeApprovalDeckOverlays(approvalArea);
+      // pane.setVisible(false) 在调用 onHidden 前已将 visible 置 false，此处须显式复位 composer-focus，
+      // 避免切回侧边会话标签后卡片滞留在 38px 胶囊态。
+      if (hasActiveApprovalRequests(approvalArea) && getApprovalPanelMode(approvalArea) === "composer-focus") {
+        setApprovalPanelMode(approvalArea, "card");
+      }
       menuController.closeOwnedOverlays("owner-hidden");
       auxController.resetMetrics();
     },
@@ -1487,7 +1746,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      finishCompactExpandTransition({ resize: false });
       cancelPendingFocus();
+      unregisterComposerFocusOverlay();
+      resetApprovalPanelState(approvalArea, { notify: false, dispose: true });
       menuController.dispose();
       lifecycleAbort.abort();
       composerScroll?.dispose?.();

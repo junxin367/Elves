@@ -11,6 +11,7 @@ import {
 } from "../../core/pane-registry.js";
 import { pageLeaving, session } from "../../core/state.js";
 import { isElvesClient } from "../main-navigation.js";
+import { expandComposerForApprovalEditing } from "../approval-deck.js";
 import { setSelectedSkills } from "./skill-catalog.js";
 import { setSelectedGoal } from "../goal/state.js";
 import { setSelectedScheduledAt } from "./scheduled-state.js";
@@ -284,6 +285,7 @@ function canAutoFocusPrompt(prompt, { allowEmpty = false } = {}) {
 
 export function focusPromptEnd(prompt = getMainPaneRef("prompt"), { allowEmpty = false } = {}) {
   if (!prompt?.isConnected || prompt.disabled || !canAutoFocusPrompt(prompt, { allowEmpty })
+      || prompt.closest?.(".composer.is-compact-for-approval")
       || prompt.closest?.("[hidden],[inert]") || document.querySelector?.("dialog[open]")) return false;
   // 用户要求切换会话后有内容从末尾续写、无内容在 PC 端也将光标放入编辑区；数值末尾还须越过尾部 Skill/目标/定时标签，不改写草稿。
   prompt.focus({ preventScroll: true });
@@ -326,6 +328,7 @@ export function syncRequestedPromptEndFocus() {
   if (request.prompt !== prompt || !prompt?.isConnected || request.threadId !== readMainSessionState().selectedId
       || request.version !== readMainSessionState().selectionVersion || request.scope !== privateInputScope(session)
       || pageLeaving || document.hidden || document.hasFocus?.() === false
+      || prompt.closest?.(".composer.is-compact-for-approval")
       || prompt.closest?.("[hidden],[inert]")
       || document.querySelector?.("dialog[open]") || !canAutoFocusPrompt(prompt, { allowEmpty: true })) {
     request.cancel();
@@ -536,6 +539,21 @@ export function composerPrompt(text = getMainPaneRef("prompt")?.value || "", ski
 
 export function resizeEditorInput(input, { followEnd = false } = {}) {
   if (!input?.isConnected) return;
+  // 用户要求问答/审核弹窗展开时输入区收紧为两行紧凑态（编辑区固定单行 24px + 下方原有按钮行）；
+  // 处于紧凑态时不写死内联高度，交由 CSS 精准控制并在展开恢复 80px 时保留 240ms 平滑高度过渡，同时归零滚动位置露出第一行草稿。
+  if (input.closest?.(".composer.is-compact-for-approval")) {
+    input._approvalTransitioning = false;
+    input.style.height = "";
+    input.style.overflowY = "hidden";
+    input.scrollTop = 0;
+    return;
+  }
+  // 从两行紧凑态向 80px+ 展开的 240ms CSS 过渡期间，被动 ResizeObserver/刷新不得写 height=auto 打断过渡；
+  // 仅当用户主动输入（followEnd）时立刻解除过渡锁并实时跟手重算。
+  if (input._approvalTransitioning) {
+    if (!followEnd) return;
+    input._approvalTransitioning = false;
+  }
   const scrollTop = input.scrollTop;
   const followCaret = followEnd && document.activeElement === input && input.selectionStart === input.selectionEnd
     && input.selectionEnd === String(input.value ?? "").length;
@@ -569,4 +587,66 @@ export function serializePromptSelectionForClipboard(prompt = getMainPaneRef("pr
   if (typeof serializeRichSkillSelection !== "function") return null;
   const range = resolvePromptSelectionRange(prompt, rangeOverride, { requireNonCollapsed: true });
   return range ? serializeRichSkillSelection(range) : null;
+}
+
+// 编辑器焦点单一仲裁门面（架构边界：所有业务模块聚焦 .prompt-editor 必须经由此入口并显式声明意图，禁止裸调 prompt.focus()）：
+// - intent: "user-edit"（用户主动点击输入区、编辑排队/定时消息、恢复草稿、右键剪切/粘贴、拖拽入框、菜单选择、定时弹窗确认）：
+//     若当前面板存在展开态审批/问答卡（card）将输入区压紧为两行，先统一将 card -> composer-focus 恢复 80px 编辑区（保留 manual-collapse），再聚焦；
+// - intent: "passive-restore"（默认；切会话、侧边打开、前台切回、异步提示词优化/撤销放回、取消弹窗、分支切入或退出历史编辑）：
+//     凡输入区处于审批紧凑态（.composer.is-compact-for-approval），直接静默拒焦，避免光标塞进 24px 截断框或误压扁审批卡。
+export function focusPromptEditor(prompt = getMainPaneRef("prompt"), {
+  intent = "passive-restore",
+  preventScroll = true,
+  selection = null,
+  selectEnd = false,
+  resize = false,
+  requireFocusGuard = true,
+  requireActiveAfterFocus = false,
+  canTakeFocus = null,
+} = {}) {
+  if (!prompt || prompt.isConnected === false || prompt.disabled) return false;
+  const openDialog = typeof document !== "undefined" ? document.querySelector?.("dialog[open]") : null;
+  if (prompt.closest?.("[hidden],[inert]") || openDialog) return false;
+  if (requireFocusGuard) {
+    const allowed = typeof canTakeFocus === "function"
+      ? canTakeFocus(prompt)
+      : (typeof canMainPaneTakeFocus === "function" ? canMainPaneTakeFocus(prompt) : true);
+    if (!allowed) return false;
+  }
+  const approvalArea = prompt.closest?.(".composer-area")?.querySelector?.(".approval-area") || null;
+  if (intent === "user-edit") {
+    if (approvalArea && typeof expandComposerForApprovalEditing === "function") {
+      expandComposerForApprovalEditing(approvalArea);
+    }
+  } else if (prompt.closest?.(".composer.is-compact-for-approval")) {
+    return false;
+  }
+  // 二次校验：若受只读/隐藏等约束仍处于紧凑态，绝不把焦点塞入单行截断框
+  if (prompt.closest?.(".composer.is-compact-for-approval")) return false;
+  prompt._authorizedEditFocusAt = intent === "user-edit" ? Date.now() : 0;
+  prompt.focus({ preventScroll });
+  if (requireActiveAfterFocus && typeof document !== "undefined" && document.activeElement !== prompt) return false;
+  if (selection && Number.isFinite(selection.start)) {
+    const end = Number.isFinite(selection.end) ? selection.end : selection.start;
+    const afterSkills = selection.afterSkills !== undefined ? selection.afterSkills : selection;
+    setPromptSelection(prompt, selection.start, end, afterSkills);
+  } else if (selectEnd) {
+    const len = (typeof prompt.value === "string" ? prompt.value : promptPlainText(prompt)).length;
+    setPromptSelection(prompt, len, len, true);
+  }
+  if (resize) resizeEditorInput(prompt, { followEnd: true });
+  return true;
+}
+
+// 审批/问答状态机主动移出编辑器焦点时统一调用此入口：
+// 标记程序性失焦，防止 page-lifecycle.js 的 focusout 监听把审批踢焦误记为后台焦点快照并在切回窗口后抢焦/误压扁卡片。
+export function blurPromptForApproval(prompt) {
+  if (!prompt || (typeof document !== "undefined" && document.activeElement !== prompt)) return false;
+  prompt._approvalBlurring = true;
+  try {
+    prompt.blur();
+  } finally {
+    prompt._approvalBlurring = false;
+  }
+  return true;
 }
