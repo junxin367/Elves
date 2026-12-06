@@ -15,7 +15,7 @@ import {
 } from "../composer/skill-catalog.js";
 import { recentHistoryPage, visibleMessageAnchor } from "../conversation/history-state.js";
 import { normalizeRelatedView, privateInputScope } from "./capabilities.js";
-import { relatedSessionView, relatedThreadViews } from "./related-state.js";
+import { relatedSessionView, relatedThreadViews, threadSubagentCapabilities } from "./related-state.js";
 
 export const threadDisplays = new Map();
 export let readScope = null, readGeneration = 0, readingPositionTimer = null;
@@ -163,6 +163,7 @@ export function clearReadViews() {
   const previousScope = readScope;
   readScope = null; readGeneration++;
   threadDisplays.clear();
+  threadSubagentCapabilities.clear();
   clearTimeout(readingPositionTimer); readingPositionTimer = null;
   skillCatalogs.clear(); skillScopeAliases.clear();
   for (const request of skillCatalogRequests.values()) request?.controller?.abort();

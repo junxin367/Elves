@@ -625,8 +625,8 @@ export function mountPreviewControlsScroll({ body, controls, isActive = () => tr
 }
 
 export function mountSessionFiles({
-  workspace, trigger, getContext, beforeOpen, onUnauthorized, openImagePreview, openVideoPreview, copyText,
-  onFileContextMenu,
+  workspace, trigger, getContext, beforeOpen, beforeShow = null, onUnauthorized, openImagePreview, openVideoPreview, copyText,
+  onFileContextMenu, onOverlayChange = null,
   embedded = null, isAvailable = () => true, request = requestRemote
 }) {
   const historyKey = "codexElvesFiles";
@@ -634,7 +634,12 @@ export function mountSessionFiles({
   const screens = [], controllers = new Set(), inertState = new Map();
   const responses = new Map(), views = new Map();
   const pendingDirectories = new Map();
-  let disposed = false, contextKey = "", authorizationKey = "", target = null, route = null;
+  let disposed = false, contextKey = "", authorizationKey = "", target = null, route = null, overlayActive = false;
+  const setOverlay = active => {
+    if (embedded || overlayActive === active) return;
+    overlayActive = active;
+    onOverlayChange?.(active);
+  };
   let listEpoch = 0, fileEpoch = 0, listController = null, fileController = null;
   let listResponse = null, contentResponse = null, currentDirectory = "", renderedFile = "", lastKnownRoot = "";
   const activePressCleanups = new Set();
@@ -643,7 +648,7 @@ export function mountSessionFiles({
     activePressCleanups.clear();
   };
   let expanded = new Set(), searchMatches = null, searchEpoch = 0, searchController = null, searchTimer = null;
-  let sourceMode = false, wrap = false, richView = {}, returnView = null, exitTimer = null;
+  let sourceMode = false, wrap = false, richView = {}, returnView = null, exitTimer = null, pendingRestoreFocus = true;
   let releasePreview = null;
   const createScreen = (id, title) => {
     const screen = node("section", "session-tools-screen session-files-screen");
@@ -918,18 +923,31 @@ export function mountSessionFiles({
   }
   function prepare(next, recordHistory) {
     // 切换列表或另一文件前先关闭当前预览弹窗，确保非嵌入式模式切页/后退时先回写最新播放进度再保存视图。
-    updateContext(); beforeOpen?.(); releasePreview?.closePreview?.(); saveView(); clearTimeout(exitTimer);
+    updateContext(); beforeOpen?.(); if (!embedded) beforeShow?.(); releasePreview?.closePreview?.(); saveView(); clearTimeout(exitTimer);
     if (!route) {
       const messages = workspace.querySelector("#messages");
       returnView = { messages, scroll: messages?.scrollTop || 0, key: contextKey };
     }
     route = next;
-    for (const element of embedded ? [] : workspace.querySelectorAll(":scope > .conversation, :scope > .sidebar")) {
-      if (!inertState.has(element)) inertState.set(element, element.inert);
-      element.inert = true;
+    if (!embedded) {
+      const lockTargets = [...workspace.querySelectorAll(":scope > .conversation, :scope > .sidebar")];
+      const mainNav = workspace.parentElement?.querySelector?.(":scope > .main-navigation");
+      if (mainNav) lockTargets.push(mainNav);
+      for (const element of lockTargets) {
+        if (!inertState.has(element)) inertState.set(element, element.inert);
+        element.inert = true;
+      }
     }
-    if (recordHistory && !embedded) history.pushState({ ...history.state,
-      [historyKey]: { owner: navigationOwner, context: contextKey, ...next } }, "", location.href);
+    pendingRestoreFocus = true;
+    setOverlay(true);
+    if (recordHistory && !embedded) {
+      const state = { ...(history.state || {}) };
+      delete state.codexElvesTools;
+      delete state.elvesTaskView;
+      delete state.elvesSubagentsView;
+      state[historyKey] = { owner: navigationOwner, context: contextKey, ...next };
+      history.pushState(state, "", location.href);
+    }
   }
   function show(screen) {
     screen.hidden = false; screen.inert = false;
@@ -1439,23 +1457,38 @@ export function mountSessionFiles({
     if (next) { next.scrollTop = top; next.scrollLeft = left; }
     saveView();
   }
-  function finishExit() {
+  function finishExit({ restoreFocus = pendingRestoreFocus } = {}) {
     if (route || disposed) return;
     const returning = !!returnView;
     for (const { screen } of [listing, content]) screen.hidden = true;
     for (const [element, previous] of inertState) element.inert = previous;
     inertState.clear();
+    setOverlay(false);
     if (returnView?.key === contextKey && returnView.messages?.isConnected) returnView.messages.scrollTop = returnView.scroll;
     returnView = null;
-    if (!embedded && returning && trigger?.isConnected) trigger.focus({ preventScroll: true });
+    if (!embedded && returning && restoreFocus && isAvailable() && trigger?.isConnected) trigger.focus({ preventScroll: true });
   }
-  function hideAll(immediate = false) {
+  function clearCurrentFileRoute() {
+    if (embedded || history.state?.[historyKey]?.owner !== navigationOwner) return;
+    const state = { ...history.state };
+    delete state[historyKey];
+    if (state.codexElvesRelatedSession && typeof state.codexElvesRelatedSession === "object") {
+      const { returnToParent: _drop, ...rest } = state.codexElvesRelatedSession;
+      state.codexElvesRelatedSession = rest;
+    }
+    try { history.replaceState(state, "", location.href); } catch {}
+  }
+  function hideAll(immediate = false, { restoreFocus = !immediate } = {}) {
     // 先关闭预览弹窗触发 onStop 回写最新媒体进度，再保存视图状态，避免丢失弹窗内观看进度。
     releasePreview?.closePreview?.(); saveView(); cancelSearch(); clearActiveLongPresses(); route = null; ++fileEpoch; ++listEpoch;
     fileController?.abort(); listController?.abort();
     for (const screen of screens) hide(screen);
     clearTimeout(exitTimer);
-    if (immediate) finishExit(); else exitTimer = setTimeout(finishExit, 250);
+    pendingRestoreFocus = restoreFocus;
+    if (immediate) {
+      clearCurrentFileRoute();
+      finishExit({ restoreFocus });
+    } else exitTimer = setTimeout(() => finishExit({ restoreFocus }), 250);
   }
   function back() {
     if (!route || disposed) return;
@@ -1529,7 +1562,8 @@ export function mountSessionFiles({
   window.addEventListener("codex-elves-markdown-ready", markdownReady);
   updateContext();
   return {
-    open: () => openDirectory(currentDirectory), openFile, updateContext, close: () => hideAll(true),
+    open: () => openDirectory(currentDirectory), openFile, updateContext,
+    close: ({ restoreFocus = false } = {}) => hideAll(true, { restoreFocus }),
     // 切换右侧标签、收起面板或切走会话时关闭该文件标签打开的预览弹窗，但保留已加载的图片标签状态。
     setVisible(value) { if (!value) { clearActiveLongPresses(); releasePreview?.closePreview?.(); } },
     dispose() {
@@ -1539,7 +1573,7 @@ export function mountSessionFiles({
       controlsScroll.dispose();
       searchControl.dispose();
       releasePreview?.(); releasePreview = null;
-      hideAll(true); disposed = true;
+      hideAll(true); setOverlay(false); disposed = true;
       clearActiveLongPresses();
       for (const controller of controllers) controller.abort();
       document.removeEventListener("keydown", key, true);

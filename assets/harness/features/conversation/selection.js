@@ -232,11 +232,16 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (focusRelatedInput) requestSideComposerFocus(id);
   // 用户反馈切换会话后旧消息被补插、时序错乱：清空旧轮次后，之前已被原生接替的成功记录以本次读取的历史为准。
   settleSentMessageDisplays(id);
-  setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
+  // 用户要求（UI-007/UI-008）：先落位 relatedSessionView 与覆盖布局，再调用 setConnection -> updateComposer，
+  // 避免在 threadId 已切到子会话但 relatedSessionView 仍为空的中间态误销毁挂起的手机子智能体列表整页，
+  // 或将底层会话菜单 owner 切到子会话清空原有子智能体列表。
   setRelatedSessionView(nextRelatedView);
   if (preparedView) $(".workspace")?.classList.add("related-session-prepared");
   syncRelatedSessionLayout();
   sessionTools?.updateContext();
+  // 非退出动画导航（如进入子智能体或侧边详情）同步写入历史路由，消除 #related-session-back 显示后 50ms 内早点返回缺失 history.state 的竞态。
+  if (!exitTransition) syncThreadHash(id, { replace: replaceHistory });
+  setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
   restoreDraft(id); resetComposerOptions(); restoreQueuedMessageEdit();
   mainPane?.resetNotifiedSnapshots?.();
   if (!initialSide && typeof setPendingOpenReadVersion === "function") setPendingOpenReadVersion(version);
@@ -362,7 +367,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
       return;
     }
   }
-  syncThreadHash(id, { replace: replaceHistory });
+  syncThreadHash(id, { replace: exitTransition ? replaceHistory : true });
   onViewReady?.();
   syncRequestedPromptEndFocus();
   if (focusRelatedInput) syncRequestedSideInput();

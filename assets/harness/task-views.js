@@ -437,25 +437,39 @@ export function mountMobileTaskView(workspace,options) {
   const head=element("header","session-tools-heading"), label=element("h1","");
   const backButton=createButton({label:"返回",ariaLabel:"返回",variant:"text",size:"md",className:"session-tools-back",onClick:back});
   head.append(label,backButton);const body=element("div","task-mobile-body");panel.append(head,body);
-  const inert=[...workspace.children].map(n=>[n,n.inert]);inert.forEach(([n])=>{n.inert=true;});workspace.append(panel);
+  // 排除 .workspace-reader（桌面标签栏由 syncLayout 独立管理）并锁定同级 .main-navigation，避免拉宽窗口回写锁死或焦点穿透。
+  const inertTargets=[...workspace.children].filter(n=>n!==panel && !n.classList?.contains("workspace-reader"));
+  const mainNav=workspace.parentElement?.querySelector?.(":scope > .main-navigation");
+  if(mainNav && mainNav!==panel) inertTargets.push(mainNav);
+  const inert=inertTargets.map(n=>[n,n.inert]);inert.forEach(([n])=>{n.inert=true;});workspace.append(panel);
+  options.onOverlayChange?.(true);
   let stack=[],view=null,gone=false;
-  function paint(){const item=stack.at(-1);if(!item){dispose();return;}
+  function paint(){const item=stack.at(-1);if(!item){dispose({restoreFocus:true});return;}
     // 手机只保留“任务详情”或“后台任务”和返回；原生名称在内容区，不能挤压外层返回按钮。
     view?.dispose();body.replaceChildren();label.textContent=item.taskId?"任务详情":"后台任务";
     view=mountTaskView(body,{...options,item,openTask:t=>open({kind:"task",taskId:t.id,title:t.name})});
     view.setVisible(true);backButton.focus({preventScroll:true});
   }
-  function open(item){if(gone)return; stack.push(item);history.pushState({...history.state,[route]:{owner,depth:stack.length}},"");paint();}
-  function back(){if(history.state?.[route]?.owner===owner)history.back();else dispose();}
+  function open(item){if(gone)return; stack.push(item);const state={...(history.state||{})};delete state.codexElvesTools;delete state.codexElvesFiles;delete state.elvesSubagentsView;state[route]={owner,depth:stack.length};history.pushState(state,"");paint();}
+  function back(){if(history.state?.[route]?.owner===owner)history.back();else dispose({restoreFocus:true});}
   function pop(e){if(gone)return;
     const target=e.state?.[route];if(target?.owner!==owner)stack=[];else stack=stack.slice(0,target.depth);
     paint();
   }
   function native(e){if(!gone){e.preventDefault();back();}}
   function escape(e){if(!gone&&e.key==="Escape"&&!e.defaultPrevented){e.preventDefault();e.stopPropagation();back();}}
-  function dispose(){if(gone)return;gone=true;view?.dispose();panel.remove();inert.forEach(([n,old])=>{n.inert=old;});
+  function dispose({restoreFocus=false}={}){if(gone)return;gone=true;view?.dispose();panel.remove();inert.forEach(([n,old])=>{n.inert=old;});
     window.removeEventListener("popstate",pop);window.removeEventListener("codex-elves-native-back",native);document.removeEventListener("keydown",escape,true);
-    options.onClose?.();}
+    if(history.state?.[route]?.owner===owner){
+      const nextState={...history.state};delete nextState[route];
+      if(nextState.codexElvesRelatedSession && typeof nextState.codexElvesRelatedSession==="object"){
+        const {returnToParent:_drop,...rest}=nextState.codexElvesRelatedSession;
+        nextState.codexElvesRelatedSession=rest;
+      }
+      try{history.replaceState(nextState,"",location.href);}catch{}
+    }
+    options.onOverlayChange?.(false);
+    options.onClose?.({restoreFocus});}
   window.addEventListener("popstate",pop);window.addEventListener("codex-elves-native-back",native);document.addEventListener("keydown",escape,true);
   return {open,back,dispose,updateContext(){view?.updateContext();}};
 }

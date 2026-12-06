@@ -34,10 +34,23 @@ export function syncThreadHash(id, { replace = false } = {}) {
   hash.set("thread", id);
   const state = { ...(history.state || {}) };
   state[conversationHistoryKey] = conversationHistoryPosition(state) + (previousId !== id && !replace ? 1 : 0);
-  if (relatedSessionView?.threadId === id) state[relatedHistoryKey] = normalizeRelatedView(relatedSessionView, id);
-  else delete state[relatedHistoryKey];
+  if (relatedSessionView?.threadId === id) {
+    const nextView = normalizeRelatedView(relatedSessionView, id);
+    // 同历史条目 replaceState 写回时，若该条目此前因 H3 嵌套工具路由被跨断点/被动清理而显式失效 returnToParent，
+    // 不得由 2s 轮询 reloadThread 重新复活 returnToParent: true，避免后续点击返回退回 H2 造成 relatedBackPending 永久死锁。
+    const existingHistoryView = previousId === id ? history.state?.[relatedHistoryKey] : null;
+    if (nextView && existingHistoryView?.threadId === id && existingHistoryView.returnToParent !== true) {
+      delete nextView.returnToParent;
+    }
+    state[relatedHistoryKey] = nextView;
+  } else delete state[relatedHistoryKey];
   // 只在新会话条目中清除旧工具与子智能体列表路由，保留此前工具页的历史条目。
-  if (previousId !== id) { delete state.codexElvesTools; delete state.elvesSubagentsView; }
+  if (previousId !== id) {
+    delete state.codexElvesTools;
+    delete state.codexElvesFiles;
+    delete state.elvesTaskView;
+    delete state.elvesSubagentsView;
+  }
   const url = `${location.pathname}${location.search}#${hash}`;
   if (!replace && previousId !== id) history.pushState(state, "", url);
   else history.replaceState(state, "", url);

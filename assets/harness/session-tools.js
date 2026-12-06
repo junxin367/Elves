@@ -138,7 +138,11 @@ export function mountSessionTools(options) {
   const owner = `workspace-reader-${Math.random().toString(36).slice(2)}`;
   const widthKey = "codexElvesWorkspacePanelWidth";
   let disposed = false, mobile = null, sequence = 0, contextKey = "", authorizationKey = "", drag = null;
-  let currentContext = null, displayedContext = null, mobileTasks = null, mobileSubagents = null, mobileOverlayActive = false;
+  let currentContext = null, displayedContext = null, mobileTasks = null, mobileSubagents = null;
+  // 统一追踪手机全屏覆盖层（子智能体列表、后台任务、变更/文件），保证覆盖期间主会话菜单冻结、退出后精确恢复。
+  let mobileSubagentsOverlayActive = false, mobileTasksOverlayActive = false, mobileToolsOverlayActive = false;
+  const hasActiveMobileOverlay = () => !disposed
+    && (mobileSubagentsOverlayActive || mobileTasksOverlayActive || mobileToolsOverlayActive);
   const stopRequests = new Map();
   // 默认 480px 便于并排阅读；仅用户拖动或键盘调整才保存，窗口临时变窄不能覆盖偏好。
   let preferredWidth = 480;
@@ -193,7 +197,19 @@ export function mountSessionTools(options) {
     return JSON.stringify([context.deviceId || "", context.cacheScope || ""]);
   }
   function mobilePages() {
-    mobile ||= mountSessionToolPages({ ...options, isAvailable: () => !desktop() });
+    mobile ||= mountSessionToolPages({
+      ...options,
+      isAvailable: () => !desktop(),
+      beforeOverlayOpen: () => {
+        disposeActiveMobileSubagents();
+        mobileTasks?.dispose();
+        mobileTasks = null;
+      },
+      onOverlayChange: active => {
+        mobileToolsOverlayActive = active === true;
+        options.onMobileOverlayChange?.(hasActiveMobileOverlay());
+      }
+    });
     return mobile;
   }
   function widthBounds() {
@@ -236,8 +252,12 @@ export function mountSessionTools(options) {
         const selected = context === currentContext && record.key === context.active;
         if (!(visible && selected)) record.renderer.setVisible?.(false);
       }
-      // 先在切换桌面面板可见性前释放非挂起的移动端列表整页，避免 unlockWorkspace 回写旧 inert 锁死桌面面板。
+      // 先在切换桌面面板可见性前释放非挂起的移动端全屏整页，避免 unlockWorkspace 回写旧 inert 锁死桌面面板。
       if (desktop() && mobileSubagents && !mobileSubagents.isSuspended?.()) { mobileSubagents.dispose(); mobileSubagents = null; }
+      if (desktop() && mobileTasks) { mobileTasks.dispose(); mobileTasks = null; }
+      if (desktop() && mobile && mobileToolsOverlayActive) { mobile.hide(); }
+      // 窄屏停留在子智能体详情 H2 并跨断点缩放时，同步刷新相关返回按钮无障碍文案（返回子智能体列表 <-> 返回主会话）。
+      if (mobileSubagents?.isSuspended?.()) options.onMobileOverlayChange?.(hasActiveMobileOverlay());
       dock.hidden = !visible; dock.inert = !visible;
       views.hidden = !tabs?.size; empty.hidden = !!tabs?.size;
       workspace.classList.toggle("workspace-reader-open", visible);
@@ -378,7 +398,10 @@ export function mountSessionTools(options) {
     // 会话/新建项目分别保留标签、内容、选中项、显隐、宽度及标签滚动；注销或更换授权才释放全部页面与请求。
     if (nextAuthorization !== authorizationKey) {
       mobileTasks?.dispose();mobileTasks=null;
-      mobileSubagents?.dispose();mobileSubagents=null;mobileOverlayActive=false;
+      mobileSubagents?.dispose();mobileSubagents=null;
+      // 授权变更时同步收起移动端变更/文件整页，确保 inertState 恢复且内部 lastOverlayActive 归零不失步。
+      mobile?.hide?.();
+      mobileSubagentsOverlayActive=false;mobileTasksOverlayActive=false;mobileToolsOverlayActive=false;
       stopRequests.clear();
       clearContexts({ sync: false }); authorizationKey = nextAuthorization;
     }
@@ -711,7 +734,7 @@ export function mountSessionTools(options) {
     if (mobileSubagents && !mobileSubagents.isSuspended?.()) {
       mobileSubagents.dispose();
       mobileSubagents = null;
-      mobileOverlayActive = false;
+      mobileSubagentsOverlayActive = false;
     }
   }
   function open(name) {
@@ -720,6 +743,8 @@ export function mountSessionTools(options) {
     if (desktop()) openTab({ kind: name });
     else {
       disposeActiveMobileSubagents();
+      mobileTasks?.dispose();
+      mobileTasks = null;
       mobilePages().open(name);
     }
   }
@@ -728,10 +753,21 @@ export function mountSessionTools(options) {
     updateContext();
     if(!currentContext?.value.threadId || currentContext.value.creating)return;
     if(desktop())return openTab(item);
+    // 先释放互斥覆盖层并经 beforeOpen 关闭侧栏/弹层，再挂载后台任务页并锁工作区，避免侧栏被 hasMobileOverlay 挡住或备份脏 inert。
     disposeActiveMobileSubagents();
-    mobileTasks ||= mountMobileTaskView(workspace,{getContext:() => getContext() || {},read:options.readTasks,
-      stop:options.stopTask,pending:stopRequests,onClose:()=>{mobileTasks=null;trigger.focus?.();}});
+    mobile?.hide?.();
     beforeOpen?.();
+    mobileTasks ||= mountMobileTaskView(workspace,{getContext:() => getContext() || {},read:options.readTasks,
+      stop:options.stopTask,pending:stopRequests,
+      onOverlayChange: active => {
+        mobileTasksOverlayActive = active === true;
+        options.onMobileOverlayChange?.(hasActiveMobileOverlay());
+      },
+      onClose: ({ restoreFocus = false } = {}) => {
+        mobileTasks = null;
+        mobileTasksOverlayActive = false;
+        if (restoreFocus && !desktop() && !disposed) trigger.focus?.();
+      }});
     mobileTasks.open(item);
   }
   function openTask(task){
@@ -756,6 +792,7 @@ export function mountSessionTools(options) {
       getCachedSnapshot: options.getCachedSubagents,
       renderSubagentIcon: options.renderSubagentIcon,
       openSubagent: (agent, parentThreadId) => options.openSubagent?.(agent, parentThreadId),
+      canResume: () => !desktop(),
       beforeResume: () => {
         // 从只读详情恢复列表整页前同步冲刷残留的后台任务/文件/变更退出定时器，防止 250ms 后误还原 inert 或抢焦点。
         mobileTasks?.dispose();
@@ -763,12 +800,12 @@ export function mountSessionTools(options) {
         mobile?.hide?.();
       },
       onOverlayChange: (active, { notify = true } = {}) => {
-        mobileOverlayActive = active === true;
-        if (notify) options.onMobileOverlayChange?.(mobileOverlayActive);
+        mobileSubagentsOverlayActive = active === true;
+        if (notify) options.onMobileOverlayChange?.(hasActiveMobileOverlay());
       },
       onClose: ({ restoreFocus = false } = {}) => {
         mobileSubagents = null;
-        mobileOverlayActive = false;
+        mobileSubagentsOverlayActive = false;
         if (restoreFocus && !desktop() && !disposed) trigger.focus?.();
       },
     });
@@ -779,6 +816,8 @@ export function mountSessionTools(options) {
     if (desktop()) openTab({ kind: "file", path, line });
     else {
       disposeActiveMobileSubagents();
+      mobileTasks?.dispose();
+      mobileTasks = null;
       mobilePages().openFile(path, line);
     }
   }
@@ -908,7 +947,19 @@ export function mountSessionTools(options) {
   return {
     open, openFile, openSideThread, openSubagent, openSubagents, openSideCreation, updateContext,
     openTask,openTaskRecords:()=>taskPageFor({kind:"records"}),
-    hasMobileOverlay: () => !disposed && mobileOverlayActive,
+    hasMobileOverlay: hasActiveMobileOverlay,
+    hasSuspendedMobileSubagents: (parentThreadId = null) => !disposed && !desktop()
+      && Boolean(mobileSubagents?.isSuspended?.()
+        && (!parentThreadId || mobileSubagents.parentThreadId === parentThreadId)),
+    hideMobileOverlays() {
+      if (disposed) return;
+      mobileTasks?.dispose();
+      mobileTasks = null;
+      mobile?.hide?.();
+    },
+    preparePopState(event) {
+      if (!disposed) mobileSubagents?.handlePopState?.(event);
+    },
     onRelatedExitFinished() {
       if (!disposed) mobileSubagents?.onExitTransitionFinished?.();
     },
@@ -983,7 +1034,7 @@ export function mountSessionTools(options) {
       if (mobileSubagents && (mobileSubagents.parentThreadId === threadId || affectedCurrent)) {
         mobileSubagents.dispose();
         mobileSubagents = null;
-        mobileOverlayActive = false;
+        mobileSubagentsOverlayActive = false;
       }
       if (affectedCurrent) {
         mobileTasks?.dispose();
@@ -998,7 +1049,8 @@ export function mountSessionTools(options) {
       if (disposed) return;
       finishDrag(false); endHostWidthDrag();
       mobileTasks?.dispose();mobileTasks=null;
-      mobileSubagents?.dispose();mobileSubagents=null;mobileOverlayActive=false;
+      mobileSubagents?.dispose();mobileSubagents=null;
+      mobileSubagentsOverlayActive=false;mobileTasksOverlayActive=false;mobileToolsOverlayActive=false;
       stopRequests.clear();clearContexts(options); mobile?.dispose(); disposed = true;
       observer?.disconnect(); desktopMedia.removeEventListener("change", syncLayout);
       toggle.remove(); dock.remove(); workspace.classList.remove("workspace-reader-open", "workspace-reader-resizing");
@@ -1036,13 +1088,21 @@ export function mountWorkspacePreview(options, target) {
   return { dispose: () => renderer.dispose(), refresh: open };
 }
 
-function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onUnauthorized, openImagePreview, openVideoPreview, copyText, cache, onFileContextMenu, embedded = null, isAvailable = () => true, request: transport = requestRemote }) {
+function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, beforeOverlayOpen = null, onUnauthorized, openImagePreview, openVideoPreview, copyText, cache, onFileContextMenu, onOverlayChange = null, embedded = null, isAvailable = () => true, request: transport = requestRemote }) {
   let projectFiles = null, activeImagePreview = null;
   const closeImagePreview = () => { activeImagePreview?.close?.(); activeImagePreview = null; };
   let disposed = false, opened = false, activePage = "changes", detailVisible = false, contextKey = "";
+  let changesOverlayActive = false, filesOverlayActive = false, lastOverlayActive = false;
+  const emitOverlay = () => {
+    if (embedded) return;
+    const next = changesOverlayActive || filesOverlayActive;
+    if (next === lastOverlayActive) return;
+    lastOverlayActive = next;
+    onOverlayChange?.(next);
+  };
   let changesEpoch = 0, detailEpoch = 0, changesController = null, detailController = null;
   let files = [], selectedFile = null, changesLoaded = false, changesBusy = false;
-  let returnView = null, wrapDiff = false, pageExitTimer = null, detailExitTimer = null;
+  let returnView = null, wrapDiff = false, pageExitTimer = null, detailExitTimer = null, restoreFocusOnPageExit = true;
   let project = null, displayedProject = null, detailRecord = null, authorized = true, projectSequence = 0;
   let legacyChangesUntil = 0;
   let visible = !embedded, online = getContext()?.connected !== false, suspended = false;
@@ -1600,7 +1660,12 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     if (key === contextKey) return;
     stopLive(); closeImagePreview(); clearActiveLongPresses(); watchId = ""; liveInterval = 5000;
     saveCurrentView(true);
-    if (detailVisible) hideDetail({ focus: false });
+    if (!embedded && contextKey && (opened || pageExitTimer || !panel.hidden || !detailPanel.hidden)) {
+      // 移动端切会话或退回欢迎页时同步收起变更页，防止旧变更页滞留遮挡并维持 inert/covered。
+      hideChangesImmediate({ restoreFocus: false });
+    } else if (detailVisible) {
+      hideDetail({ focus: false });
+    }
     ++changesEpoch; ++detailEpoch; changesController?.abort(); detailController?.abort();
     changesController = null; detailController = null; changesBusy = false;
     const oldScope = project?.scope;
@@ -2266,26 +2331,57 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   }
   function suspendConversation() {
     if (embedded) return;
-    for (const element of workspace.querySelectorAll(":scope > .conversation, :scope > .sidebar")) {
+    const lockTargets = [...workspace.querySelectorAll(":scope > .conversation, :scope > .sidebar")];
+    const mainNav = workspace.parentElement?.querySelector?.(":scope > .main-navigation");
+    if (mainNav) lockTargets.push(mainNav);
+    for (const element of lockTargets) {
       if (!inertState.has(element)) inertState.set(element, element.inert);
       element.inert = true;
     }
   }
+  function clearCurrentToolRoute() {
+    if (embedded || history.state?.[historyKey]?.owner !== navigationOwner) return;
+    const state = { ...history.state };
+    delete state[historyKey];
+    // 若该工具条目压在关联会话 H2 之上，清除工具路由时同步失效其 returnToParent，防止跨断点后返回退到 H2 死锁。
+    if (state.codexElvesRelatedSession && typeof state.codexElvesRelatedSession === "object") {
+      const { returnToParent: _drop, ...rest } = state.codexElvesRelatedSession;
+      state.codexElvesRelatedSession = rest;
+    }
+    try { history.replaceState(state, "", location.href); } catch {}
+  }
+  function hideChangesImmediate({ restoreFocus = false } = {}) {
+    if (!opened && !pageExitTimer && !detailExitTimer && !returnView && panel.hidden && detailPanel.hidden
+        && !inertState.size && !changesOverlayActive) return;
+    restoreFocusOnPageExit = restoreFocus;
+    if (opened) { hidePage(); finishPageExit(); }
+    else finishPageExit();
+  }
   function recordRoute(route, file = null) {
     if (embedded) return;
-    history.pushState({
-      ...(history.state || {}),
-      [historyKey]: { owner: navigationOwner, route, page: activePage, context: contextKey,
-        ...(file ? { path: file.path, section: file.section, repository: file.repository || "" } : {}) }
-    }, "", location.href);
+    const state = { ...(history.state || {}) };
+    // 剔除其他互斥全屏工具路由键，防止单条历史记录同时携带多个工具键在 popstate 中互相触发。
+    delete state.codexElvesFiles;
+    delete state.elvesTaskView;
+    delete state.elvesSubagentsView;
+    state[historyKey] = { owner: navigationOwner, route, page: activePage, context: contextKey,
+      ...(file ? { path: file.path, section: file.section, repository: file.repository || "" } : {}) };
+    history.pushState(state, "", location.href);
   }
   function openPage(name, options = {}) {
     if (disposed || !pageTitles[name]) return;
+    updateContext();
     beforeOpen?.();
     showPage(name, options);
   }
   function showPage(name, { recordHistory = true, refresh = true } = {}) {
     if (disposed || !pageTitles[name]) return;
+    // 打开移动端变更页前先静默冲刷后台任务、子智能体与文件页及其 250ms 退出定时器，防止备份脏 inert=true 或延迟解锁与抢焦。
+    if (!embedded) {
+      beforeOverlayOpen?.();
+      projectFiles?.close?.({ restoreFocus: false });
+    }
+    restoreFocusOnPageExit = true;
     const wasOpened = opened;
     const enteringChanges = name === "changes" && (!wasOpened || activePage !== "changes");
     if (!wasOpened && !returnView) {
@@ -2300,6 +2396,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     for (const [key, body] of pageBodies) body.hidden = key !== name;
     panel.hidden = false; panel.inert = false;
     suspendConversation();
+    changesOverlayActive = true; emitOverlay();
     if (!wasOpened) panel.getBoundingClientRect();
     panel.classList.add("session-tools-visible");
     if (recordHistory) recordRoute(name);
@@ -2310,14 +2407,21 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   }
   function finishPageExit() {
     if (disposed || opened) return;
+    if (!pageExitTimer && !detailExitTimer && !returnView && panel.hidden && detailPanel.hidden
+        && !inertState.size && !changesOverlayActive) return;
+    const returning = !!returnView;
     clearTimeout(pageExitTimer); pageExitTimer = null;
+    clearTimeout(detailExitTimer); detailExitTimer = null;
     panel.hidden = true;
     detailPanel.hidden = true;
     restoreInert();
+    changesOverlayActive = false; emitOverlay();
     if (returnView?.context === contextKey && returnView.messages?.isConnected)
       returnView.messages.scrollTop = returnView.scrollTop;
     returnView = null;
-    if (!embedded && isAvailable() && trigger?.isConnected) trigger.focus({ preventScroll: true });
+    const shouldFocus = restoreFocusOnPageExit;
+    restoreFocusOnPageExit = true;
+    if (!embedded && returning && shouldFocus && isAvailable() && trigger?.isConnected) trigger.focus({ preventScroll: true });
   }
   function hidePage() {
     if (disposed || !opened) return;
@@ -2442,8 +2546,11 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
   for (let parent = workspace; parent; parent = parent.parentElement)
     visibilityObserver?.observe(parent, { attributes: true, attributeFilter: ["hidden", "inert"] });
   if (!embedded) projectFiles = mountSessionFiles({
-    workspace, trigger, getContext, beforeOpen, onUnauthorized, openImagePreview, openVideoPreview, copyText,
-    request: transport, isAvailable, onFileContextMenu
+    workspace, trigger, getContext, beforeOpen,
+    beforeShow: () => { beforeOverlayOpen?.(); hideChangesImmediate({ restoreFocus: false }); },
+    onUnauthorized, openImagePreview, openVideoPreview, copyText,
+    request: transport, isAvailable, onFileContextMenu,
+    onOverlayChange: active => { filesOverlayActive = active === true; emitOverlay(); }
   });
   updateContext();
 
@@ -2464,8 +2571,18 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
       if (id && id !== watchId) return;
       scheduleLive();
     },
-    open: name => name === "files" ? projectFiles?.open() : openPage(name),
-    openFile: (path, line) => projectFiles?.openFile(path, line),
+    open: name => {
+      if (name === "files") {
+        // 打开移动端文件页前先静默冲刷变更页及其 250ms 退出定时器，防止备份脏 inert=true 或延迟回调解锁主会话与抢焦。
+        if (!embedded) hideChangesImmediate({ restoreFocus: false });
+        return projectFiles?.open();
+      }
+      return openPage(name);
+    },
+    openFile: (path, line) => {
+      if (!embedded) hideChangesImmediate({ restoreFocus: false });
+      return projectFiles?.openFile(path, line);
+    },
     async openChange(file, snapshot) {
       showPage("changes", { recordHistory: false, refresh: false });
       selectedFile = file;
@@ -2493,9 +2610,13 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
     },
     hide() {
       projectFiles?.close();
-      if (detailExitTimer) { clearTimeout(detailExitTimer); detailExitTimer = null; }
+      clearCurrentToolRoute();
+      if (!opened && !pageExitTimer && !detailExitTimer && !returnView && panel.hidden && detailPanel.hidden
+          && !inertState.size && !changesOverlayActive) return;
+      restoreFocusOnPageExit = false;
       if (opened) { hidePage(); finishPageExit(); }
       else if (pageExitTimer || !panel.hidden || !detailPanel.hidden) finishPageExit();
+      else finishPageExit();
     },
     close: requestBack,
     dispose() {
@@ -2511,6 +2632,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, onU
       changesController?.abort(); detailController?.abort();
       for (const controller of controllers) controller.abort();
       clearTimeout(pageExitTimer); clearTimeout(detailExitTimer); restoreInert();
+      changesOverlayActive = false; filesOverlayActive = false; emitOverlay();
       for (const finish of [...cacheReads]) finish(null);
       for (const p of projects.values()) {
         clearTimeout(p.saveTimer);

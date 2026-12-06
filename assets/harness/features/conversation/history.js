@@ -56,7 +56,7 @@ import {
 } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
-import { sessionTools } from "../shell-state.js";
+import { sessionMenu, sessionTools } from "../shell-state.js";
 
 export async function loadHistory(older = false, version = readMainSessionState().selectionVersion, itemsTurnId = null) {
   const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
@@ -725,6 +725,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       const mainPane = getMainConversationPane();
       mainPane?.setThreadReadState?.({ failed: true });
       sessionTools?.updateContext?.();
+      sessionMenu?.updateContext?.();
       if (error?.code === 404) retireMissingEphemeralTranscript(threadId, error);
       if (initialSelection) {
         if (!recoveryErrorSilenceDepth && (error?.code === 404 || !currentThreadDisplay())) {

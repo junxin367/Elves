@@ -728,6 +728,7 @@ export function mountMobileSubagentsView(workspace, options) {
   let backPending = false;
   let pendingFocusRestore = false;
   let ignoringFocusIn = false;
+  const handledPopEvents = typeof WeakSet === "function" ? new WeakSet() : null;
 
   const isInertBlocked = () => Boolean(workspace.inert || panel.inert || panel.closest?.("[inert]"));
   const currentHashThreadId = () => {
@@ -857,7 +858,12 @@ export function mountMobileSubagentsView(workspace, options) {
   workspace.append(panel);
   panel.getBoundingClientRect?.();
   panel.classList.add("session-tools-visible");
-  history.pushState({ ...(history.state || {}), [route]: { owner, parentThreadId } }, "", location.href);
+  const nextRouteState = { ...(history.state || {}) };
+  delete nextRouteState.codexElvesTools;
+  delete nextRouteState.codexElvesFiles;
+  delete nextRouteState.elvesTaskView;
+  nextRouteState[route] = { owner, parentThreadId };
+  history.pushState(nextRouteState, "", location.href);
   options.onOverlayChange?.(true, { notify: true });
   view.setVisible(true);
   backButton.focus?.({ preventScroll: true });
@@ -884,7 +890,14 @@ export function mountMobileSubagentsView(workspace, options) {
         panel.inert = false;
         backButton.disabled = false;
       }
-      if (suspended) resumeFromDetail();
+      if (suspended) {
+        // 窄屏在子智能体详情 H2 拉宽到桌面后再点返回：桌面端不瞬时挂载移动端列表整页，直接清理。
+        if (options.canResume?.() === false) {
+          dispose({ restoreFocus: false });
+          return;
+        }
+        resumeFromDetail();
+      }
       return;
     }
     // 从列表页点浏览器“前进”回到本父会话所属只读子智能体详情（H1 -> H2）时挂起而非销毁，
@@ -940,6 +953,15 @@ export function mountMobileSubagentsView(workspace, options) {
     }
   }
 
+  function handlePopState(event) {
+    if (gone) return;
+    if (event && typeof event === "object" && handledPopEvents) {
+      if (handledPopEvents.has(event)) return;
+      handledPopEvents.add(event);
+    }
+    onPopState(event);
+  }
+
   function dispose({ restoreFocus = false } = {}) {
     if (gone) return;
     gone = true;
@@ -950,7 +972,7 @@ export function mountMobileSubagentsView(workspace, options) {
     panel.removeEventListener?.("focusin", onPanelFocusIn);
     panel.remove();
     unlockWorkspace();
-    window.removeEventListener("popstate", onPopState, true);
+    window.removeEventListener("popstate", handlePopState, true);
     window.removeEventListener("codex-elves-native-back", onNativeBack);
     document.removeEventListener("keydown", onKeyDown, true);
     // 非 popstate 被动销毁（切换会话、授权变化、拉宽等）同步清除当前历史路由键，防止残留无效路由项。
@@ -963,15 +985,17 @@ export function mountMobileSubagentsView(workspace, options) {
     options.onClose?.({ restoreFocus });
   }
 
-  // 捕获阶段优先于 page-lifecycle.js 的冒泡 popstate 执行：从只读子智能体详情整页返回 H1 时先解除挂起，
-  // 随后主页面恢复父会话并触发 updateContext 刷新列表，避免误判为绕过历史栈而销毁列表页。
-  window.addEventListener("popstate", onPopState, true);
+  // popstate 的事件目标即为 window（AT_TARGET 阶段按注册顺序执行，capture:true 无法反超启动时已注册的 page-lifecycle.js）；
+  // 除保留独立监听器外，由 page-lifecycle.js 经 sessionTools.preparePopState(event) 在 selectThread 之前显式先调用 handlePopState 并按事件对象去重，
+  // 确保 H2 -> H1 返回与 H1 -> H2 前进都在主会话切换前完成挂起/恢复（UI-008）。
+  window.addEventListener("popstate", handlePopState, true);
   window.addEventListener("codex-elves-native-back", onNativeBack);
   document.addEventListener("keydown", onKeyDown, true);
 
   return {
     parentThreadId,
     isSuspended: () => suspended,
+    handlePopState,
     onExitTransitionFinished() {
       if (!gone && !suspended && pendingFocusRestore) restoreBackFocus();
     },

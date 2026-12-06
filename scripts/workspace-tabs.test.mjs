@@ -3703,3 +3703,376 @@ test("方案 B 样式契约：主会话未开标签保留整窗 50vw 居中，�
     "未开右侧标签页时主会话须保留整窗 50vw 居中及空间不足自动收窄的 --content-half-width 规则"
   );
 });
+
+test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔离、跨后端能力判定、菜单 pending 防空覆写与弱网退避", async () => {
+  const makeNode = (tag, cls = "") => {
+    const classes = new Set(cls.split(/\s+/).filter(Boolean));
+    const listeners = new Map();
+    const attrs = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      get className() { return [...classes].join(" "); },
+      set className(value) { classes.clear(); for (const c of String(value || "").split(/\s+/).filter(Boolean)) classes.add(c); },
+      children: [],
+      parentElement: null,
+      inert: false,
+      hidden: false,
+      disabled: false,
+      isConnected: true,
+      tabIndex: 0,
+      scrollTop: 0,
+      style: {},
+      dataset: {},
+      textContent: "",
+      innerHTML: "",
+      classList: {
+        add(...names) { names.forEach(n => classes.add(n)); },
+        remove(...names) { names.forEach(n => classes.delete(n)); },
+        contains: n => classes.has(n),
+        toggle(n, force) { const next = force === undefined ? !classes.has(n) : !!force; next ? classes.add(n) : classes.delete(n); }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      focus() { el._focused = (el._focused || 0) + 1; },
+      blur() {},
+      contains(target) {
+        if (!target) return false;
+        let cur = target;
+        while (cur) { if (cur === el) return true; cur = cur.parentElement; }
+        return false;
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (sel === "[hidden]" && cur.hidden) return cur;
+          if (sel === "[inert]" && cur.inert) return cur;
+          if (sel === ".conversation" && cur.classList.contains("conversation")) return cur;
+          if (sel === ".conversation-header" && cur.classList.contains("conversation-header")) return cur;
+          if (sel === ".related-session-view" && cur.classList.contains("related-session-view")) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      getBoundingClientRect: () => ({ left: 20, top: 20, right: 320, bottom: 52, width: 300, height: 32 }),
+      getClientRects: () => [{ width: 300, height: 32 }],
+      get childElementCount() { return el.children.length; },
+      querySelector(sel) {
+        if (sel === ":scope > .main-navigation") return el.children.find(c => c.classList.contains("main-navigation")) || null;
+        return el.querySelectorAll(sel)[0] || null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = node => {
+          for (const child of node.children || []) {
+            if (sel.includes(".session-related-menu-group-header") && child.classList.contains("session-related-menu-group-header")) out.push(child);
+            else if (sel.includes(".session-related-menu-status") && child.classList.contains("session-related-menu-status")) out.push(child);
+            else if (sel.includes("button:not(:disabled)") && child.tagName === "BUTTON" && !child.disabled) out.push(child);
+            walk(child);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (n && typeof n === "object") {
+            if (n.parentElement) n.parentElement.children = n.parentElement.children.filter(c => c !== n);
+            n.parentElement = el;
+            el.children.push(n);
+          }
+        }
+      },
+      insertBefore(n, ref) {
+        if (n.parentElement) n.parentElement.children = n.parentElement.children.filter(c => c !== n);
+        n.parentElement = el;
+        const idx = ref ? el.children.indexOf(ref) : -1;
+        if (idx >= 0) el.children.splice(idx, 0, n); else el.children.push(n);
+      },
+      removeChild(n) { el.children = el.children.filter(c => c !== n); if (n) n.parentElement = null; },
+      replaceChildren(...nodes) { el.children.forEach(c => { if (c) c.parentElement = null; }); el.children = []; el.append(...nodes); },
+      remove() { if (el.parentElement) { el.parentElement.children = el.parentElement.children.filter(c => c !== el); el.parentElement = null; } },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      dispatch(type, event = { preventDefault() {}, stopPropagation() {} }) { for (const fn of listeners.get(type) || []) fn(event); }
+    };
+    return el;
+  };
+
+  // 1) mountMobileTaskView：锁定工作区排除 .workspace-reader、锁定 .main-navigation、区分被动销毁与主动返回焦点恢复
+  const shell = makeNode("div", "remote-shell");
+  const mainNav = makeNode("nav", "main-navigation");
+  const workspace = makeNode("div", "workspace");
+  const conv = makeNode("main", "conversation");
+  const reader = makeNode("aside", "workspace-reader");
+  reader.inert = true;
+  workspace.append(conv, reader);
+  shell.append(mainNav, workspace);
+  const overlays = [], closeEvents = [];
+  const taskCtx = vm.createContext({
+    crypto: { randomUUID: () => "task-owner-1" },
+    setTimeout, clearTimeout,
+    document: { createElement: tag => makeNode(tag), addEventListener() {}, removeEventListener() {} },
+    window: { addEventListener() {}, removeEventListener() {} },
+    history: { state: {}, pushState(s) { this.state = s; }, back() {} },
+    element: (tag, cls, text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
+    createButton: ({ label, className, onClick }) => {
+      const btn = Object.assign(makeNode("button", className), { textContent: label });
+      if (onClick) btn.addEventListener("click", onClick);
+      return btn;
+    },
+    icon: () => makeNode("span", "ui-icon"),
+    formatDurationMs: () => "0s",
+    taskLabel: () => "任务",
+    normalizeTaskRecord: x => x,
+    notice() {},
+  });
+  vm.runInContext(taskViewSource.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), taskCtx);
+  const mobileTask = taskCtx.mountMobileTaskView(workspace, {
+    getContext: () => ({ threadId: "t-1", connected: true }),
+    read: async () => ({ items: [] }),
+    onOverlayChange: active => overlays.push(active),
+    onClose: detail => closeEvents.push(detail),
+  });
+  assert.deepEqual(overlays, [true], "打开移动端后台任务整页时须通知 onOverlayChange(true)");
+  assert.equal(conv.inert, true);
+  assert.equal(mainNav.inert, true, "移动端后台任务整页须锁定同级 .main-navigation");
+  reader.inert = false;
+  mobileTask.dispose();
+  assert.deepEqual(overlays, [true, false]);
+  assert.equal(closeEvents[0]?.restoreFocus, false, "被动 dispose 不得恢复主会话按钮焦点");
+  assert.equal(conv.inert, false);
+  assert.equal(mainNav.inert, false);
+  assert.equal(reader.inert, false, "移动端后台任务销毁不得把 .workspace-reader 回写为旧 inert=true");
+  const mobileTask2 = taskCtx.mountMobileTaskView(workspace, {
+    getContext: () => ({ threadId: "t-1", connected: true }),
+    read: async () => ({ items: [] }),
+    onOverlayChange: active => overlays.push(active),
+    onClose: detail => closeEvents.push(detail),
+  });
+  mobileTask2.back();
+  assert.equal(closeEvents[1]?.restoreFocus, true, "用户主动返回关闭后台任务页应允许恢复焦点");
+
+  // 2) capabilities.js subagentsEnabled(id)：显式传跨后端 id 时严格按目标后端与同授权能力缓存判定
+  const [capabilitiesSrc, sessionMenuSrc, subagentViewsSrc, selectionSrc, pageLifecycleSrc, relatedSrc, shellSrc, historySrc, threadDisplaySrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/session/capabilities.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/selection.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/session/page-lifecycle.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/session/related.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/history.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/session/thread-display.js", import.meta.url), "utf8"),
+  ]);
+  const capState = { selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } };
+  const capCache = new Map();
+  const capCtx = vm.createContext({
+    readMainSessionState: () => capState,
+    getConversationPanesForThread: () => [],
+    session: { device: { id: "dev-1", createdAtMs: 100 }, capabilities: { serviceSubagents: true, serviceSideThreads: true } },
+    creationBackend: "codex",
+    relatedNavigationOwner: "own-1",
+    relatedSessionView: null,
+    relatedThreadViews: new Map(),
+    threadSubagentCapabilities: capCache,
+  });
+  vm.runInContext(capabilitiesSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), capCtx);
+  const agyId = "antigravity-11111111-2222-3333-4444-555555555555";
+  const claudeId = "claude-11111111-2222-3333-4444-555555555555";
+  const scopeKey = JSON.stringify([capCtx.privateInputScope(capCtx.session), agyId]);
+  assert.equal(capCtx.subagentsEnabled(), true, "当前 Codex 会话走 serviceSubagents");
+  assert.equal(capCtx.subagentsEnabled(agyId), false, "Codex 活跃态下传 AGY id 不得误走 Codex serviceSubagents");
+  capCache.set(scopeKey, true);
+  assert.equal(capCtx.subagentsEnabled(agyId), true, "AGY id 命中同授权能力缓存应返回 true");
+  assert.equal(capCtx.subagentsEnabled(claudeId), false, "未缓存的 Claude id 应返回 false");
+  assert.equal(capCtx.subagentsEnabled(null), false, "显式传 null 不得静默回退 selectedId");
+  capState.selectedId = agyId;
+  capState.thread = null;
+  assert.equal(capCtx.subagentsEnabled("codex-other"), true, "AGY 活跃态下显式传 Codex id 应按 Codex serviceSubagents 返回 true");
+  capState.creating = true;
+  assert.equal(capCtx.subagentsEnabled(), false, "新建会话态无参查询应返回 false");
+
+  // 3) session-menu.js 运行时行为：keepPendingSubagents 暂停刷新防假空覆写 + 四分支恢复/退出 + visibilitychange 覆盖守卫
+  const docListeners = new Map(), winListeners = new Map();
+  let intervalCb = null, rafCount = 0;
+  const menuBody = makeNode("body");
+  const menuTrigger = makeNode("button", "session-tools-trigger");
+  const menuConv = makeNode("main", "conversation");
+  const menuHeader = makeNode("header", "conversation-header");
+  menuHeader.append(menuTrigger);
+  menuConv.append(menuHeader);
+  menuBody.append(menuConv);
+  let menuCtxState = {
+    deviceId: "dev-1", cacheScope: "scope-1", threadId: agyId, readOnly: false,
+    connected: true, subagentsEnabled: true, subagentsPending: false, sideThreadsEnabled: false,
+    relatedScope: "dev-1:1", sideThreadView: false, taskRecordsAvailable: true, createPending: false,
+  };
+  let loadCalls = 0;
+  const menuDocument = {
+    hidden: false, activeElement: null, body: menuBody,
+    createElement: tag => makeNode(tag),
+    querySelector: () => null, querySelectorAll: () => [],
+    addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, new Set()); docListeners.get(type).add(fn); },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn); },
+  };
+  const menuWindow = {
+    innerWidth: 390, innerHeight: 844,
+    matchMedia: () => ({ matches: true }),
+    requestAnimationFrame: () => ++rafCount,
+    cancelAnimationFrame() {},
+    addEventListener(type, fn) { if (!winListeners.has(type)) winListeners.set(type, new Set()); winListeners.get(type).add(fn); },
+    removeEventListener(type, fn) { winListeners.get(type)?.delete(fn); },
+  };
+  const menuVm = vm.createContext({
+    document: menuDocument, window: menuWindow, globalThis: {},
+    setTimeout, clearTimeout,
+    setInterval: fn => { intervalCb = fn; return 1; },
+    clearInterval: () => { intervalCb = null; },
+    performance: { now: () => 1000 },
+    isAndroidContainer: () => false,
+    menuHorizontalLeft: () => 12,
+    icon: () => makeNode("span", "ui-icon"),
+    formatDurationMs: () => "1s",
+    normalizeSessionStatus: () => null,
+    sessionStatusPresentation: () => ({ state: "idle", label: "" }),
+    backgroundTaskCount: () => 0,
+    normalizeBackgroundTasks: () => [],
+    updateSessionMenuAria() {},
+  });
+  menuVm.globalThis = menuVm;
+  vm.runInContext(sessionMenuSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), menuVm);
+  const menuApi = menuVm.mountSessionMenu({
+    trigger: menuTrigger,
+    getContext: () => ({ ...menuCtxState }),
+    getBackgroundTasks: () => ({ scope: "", connected: true, items: [], summary: "" }),
+    load: async tid => {
+      loadCalls += 1;
+      return {
+        ok: true, threadId: tid,
+        subagents: [{ id: "sub-run-1", name: "运行中子代理", status: "active", elapsedMs: 1000 }],
+        completedSubagents: [], completedSubagentCount: 0, subagentsComplete: true,
+        sideThreads: [], sideThreadsComplete: true, canCreateSideThread: false,
+      };
+    },
+    renderSubagentIcon: () => makeNode("span", "subagent-icon"),
+    openChanges() {}, openFiles() {}, openBrowser() {}, openSubagent() {}, openSubagents() {},
+    createSideThread() {}, openSideThread() {}, closeSideThread() {}, renameSideThread() {},
+    onData() {}, onError() {},
+  });
+  await menuApi.open({ focus: false });
+  assert.equal(loadCalls, 1, "首次打开应拉取一次关联列表");
+  // 进入 rebind 暂态：subagentsEnabled=false + subagentsPending=true，必须保住原列表且 0 次触发 load()
+  menuCtxState = { ...menuCtxState, subagentsEnabled: false, subagentsPending: true };
+  menuApi.invalidate(agyId);
+  menuApi.updateContext();
+  await menuApi.refresh();
+  intervalCb?.();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(loadCalls, 1, "keepPendingSubagents 生效期间 updateContext/refresh/ticker 均不得调用 load()");
+  const layerNode = menuBody.children.find(c => c.classList.contains("session-related-menu-layer"));
+  assert.equal(layerNode.querySelectorAll("button:not(:disabled)").some(b => b.dataset.menuKey === "subagent:sub-run-1"), true, "pending 期间原子智能体列表按钮必须保持在场不清空");
+  // 退出 pending 且后端确认 true -> 恢复正常拉取
+  menuCtxState = { ...menuCtxState, subagentsEnabled: true, subagentsPending: false };
+  menuApi.updateContext();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(loadCalls, 2, "退出 pending 并确认 subagentsEnabled=true 后应立即恢复拉取");
+  // covered 态下收到 visibilitychange 切回前台，不得恢复位置跟踪
+  menuApi.setCovered(true);
+  const rafBeforeVis = rafCount;
+  menuDocument.hidden = false;
+  for (const fn of docListeners.get("visibilitychange") || []) fn();
+  assert.equal(rafCount, rafBeforeVis, "covered 冻结期间切回前台不得启动位置跟踪");
+  menuApi.setCovered(false);
+  // 退出 pending 且后端确认 false（或失败）-> 正确切回禁用态
+  menuCtxState = { ...menuCtxState, subagentsEnabled: false, subagentsPending: false };
+  menuApi.updateContext();
+  assert.equal(layerNode.querySelectorAll("button:not(:disabled)").some(b => b.dataset.menuKey === "subagent:sub-run-1"), false, "确认 subagentsEnabled=false 后应退出保留态");
+  menuApi.dispose();
+
+  // 4) subagent-views.js：handlePopState 同事件去重 + canResume()===false 桌面隔离行为测试
+  const subWinListeners = new Map();
+  let canResumeFlag = true;
+  let subOverlayCalls = [];
+  const subWorkspace = makeNode("div", "workspace");
+  const subConv = makeNode("main", "conversation");
+  subWorkspace.append(subConv);
+  const subHistory = { state: {}, pushState(s) { this.state = s; }, replaceState(s) { this.state = s; }, back() {} };
+  const subVm = vm.createContext({
+    crypto: { randomUUID: () => "sub-owner-1" },
+    setTimeout, clearTimeout, queueMicrotask, WeakSet,
+    location: { hash: "#thread=parent-1", href: "http://127.0.0.1/#thread=parent-1" },
+    history: subHistory,
+    document: { createElement: tag => makeNode(tag), activeElement: null, hidden: false, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    window: {
+      addEventListener(type, fn, cap) { if (!subWinListeners.has(type)) subWinListeners.set(type, []); subWinListeners.get(type).push({ fn, cap: !!cap }); },
+      removeEventListener(type, fn) { if (subWinListeners.has(type)) subWinListeners.set(type, subWinListeners.get(type).filter(x => x.fn !== fn)); },
+    },
+    element: (tag, cls, text = "") => Object.assign(makeNode(tag, cls), { textContent: text }),
+    createButton: ({ label, className, onClick }) => {
+      const btn = Object.assign(makeNode("button", className), { textContent: label });
+      if (onClick) btn.addEventListener("click", onClick);
+      return btn;
+    },
+    icon: () => makeNode("span", "ui-icon"),
+    formatDurationMs: () => "0s",
+  });
+  vm.runInContext(subagentViewsSrc.replace(/^import[\s\S]*?;\s*$/gm, "").replace(/^export /gm, ""), subVm);
+  let subCtx = { threadId: "parent-1", connected: true, subagentsEnabled: true };
+  let openPromiseResolve = null;
+  const subMobile = subVm.mountMobileSubagentsView(subWorkspace, {
+    getContext: () => ({ ...subCtx }),
+    read: async () => ({ ok: true, threadId: "parent-1", subagents: [], completedSubagents: [{ id: "sub-1", name: "子代理1", status: "completed" }], completedSubagentCount: 1, subagentsComplete: true }),
+    getCachedSnapshot: () => ({ data: { ok: true, threadId: "parent-1", subagents: [], completedSubagents: [{ id: "sub-1", name: "子代理1", status: "completed" }], completedSubagentCount: 1, subagentsComplete: true }, loadedAtMs: Date.now() }),
+    canResume: () => canResumeFlag,
+    openSubagent: () => new Promise(r => { openPromiseResolve = r; }),
+    onOverlayChange: (active, opts) => subOverlayCalls.push({ active, notify: opts?.notify !== false }),
+  });
+  const listRouteState = { ...subHistory.state };
+  // 点击行挂起进入 H2，再以同一 popEvent 对象依次调用 handlePopState + window 监听器验证严格去重
+  const firstRow = subWorkspace.children[1].querySelectorAll("button:not(:disabled)").find(b => b.dataset.subagentId === "sub-1");
+  firstRow.dispatch("click");
+  subCtx = { threadId: "sub-1", connected: true, subagentsEnabled: true, relatedViewKind: "subagent", relatedParentThreadId: "parent-1" };
+  openPromiseResolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(subMobile.isSuspended(), true);
+  const overlayCountBeforeDedup = subOverlayCalls.length;
+  const samePopEvent = { state: listRouteState };
+  subMobile.handlePopState(samePopEvent);
+  for (const { fn } of subWinListeners.get("popstate") || []) fn(samePopEvent);
+  assert.equal(subMobile.isSuspended(), false, "handlePopState 应恢复列表页");
+  assert.equal(subOverlayCalls.length, overlayCountBeforeDedup + 1, "同一 popstate 事件对象只允许消费一次");
+  // 模拟返回 H1 后主会话恢复到 parent-1，再次进入 H2 后切到桌面态（canResume=false）返回：必须直接销毁而不恢复显形/锁工作区
+  subCtx = { threadId: "parent-1", connected: true, subagentsEnabled: true };
+  firstRow.dispatch("click");
+  subCtx = { threadId: "sub-1", connected: true, subagentsEnabled: true, relatedViewKind: "subagent", relatedParentThreadId: "parent-1" };
+  openPromiseResolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(subMobile.isSuspended(), true);
+  canResumeFlag = false;
+  subMobile.handlePopState({ state: listRouteState });
+  assert.equal(subConv.inert, false, "桌面态 canResume=false 返回时不得瞬时锁定底层对话区");
+  assert.equal(subWorkspace.children.length, 1, "桌面态 canResume=false 返回时应直接销毁移动端列表页");
+
+  // 5) 关键全链路协同顺序与防回流契约（仅保留架构顺序不变量）
+  const idxSetView = selectionSrc.indexOf("setRelatedSessionView(nextRelatedView);");
+  const idxSyncLayout = selectionSrc.indexOf("syncRelatedSessionLayout();", idxSetView);
+  const idxUpdateTools = selectionSrc.indexOf("sessionTools?.updateContext();", idxSyncLayout);
+  const idxEarlyHash = selectionSrc.indexOf("if (!exitTransition) syncThreadHash(id, { replace: replaceHistory });", idxUpdateTools);
+  const idxSetConn = selectionSrc.indexOf("setConnection(backendAvailable()", idxSetView);
+  assert.ok(idxSetView > 0 && idxSyncLayout > idxSetView && idxUpdateTools > idxSyncLayout && idxEarlyHash > idxUpdateTools && idxSetConn > idxEarlyHash,
+    "UI-007/UI-008：selectThread 必须先落位 relatedSessionView、同步覆盖布局、更新 sessionTools 并同步写入历史路由，再调用 setConnection");
+  assert.match(pageLifecycleSrc, /sessionTools\?\.preparePopState\?\.\(event\);[\s\S]*?selectThread\(/,
+    "UI-008：page-lifecycle.js 的 popstate 必须在 selectThread 前先驱动 sessionTools.preparePopState(event)");
+  assert.match(shellSrc, /const parentThreadId = relatedSessionView\s*\?\s*relatedSessionView\.openedFromThreadId \|\| relatedSessionView\.parentThreadId : null;/,
+    "UI-007：sessionMenu.getContext 须同时为 subagent 与 side 关联视图保留父会话 threadId");
+  assert.match(historySrc, /onThreadReadError[\s\S]*?sessionTools\?\.updateContext\?\.\(\);\s*sessionMenu\?\.updateContext\?\.\(\);/,
+    "onThreadReadError 须同步通知 sessionMenu 退出 subagentsPending 状态");
+  assert.match(threadDisplaySrc, /else if \(value\.capabilities && typeof value\.capabilities === "object"\) \{[\s\S]*?threadSubagentCapabilities\.delete\(key\);/,
+    "capabilities 对象不再包含布尔 subagents 时须清除旧能力缓存");
+  assert.match(relatedSrc, /resetRelatedSessions\(\{\s*disposeMenu:\s*false,\s*threadId:\s*id\s*\}\);[\s\S]*?sessionTools\?\.removeThreadContext\?\.\(id\);[\s\S]*?showWelcome\(\{\s*startNew:\s*false,\s*clearHash:\s*true\s*\}\);[\s\S]*?sessionMenu\?\.removeThread\?\.\(id\);/,
+    "缺失主会话退回欢迎页须定点清理、释放 sessionTools 上下文，且在 showWelcome 之后再 removeThread 避免复活");
+  assert.match(relatedSrc, /const hasNestedToolRoute = Boolean\([\s\S]*?codexElvesFiles[\s\S]*?codexElvesTools[\s\S]*?elvesTaskView[\s\S]*?\);[\s\S]*?if \(!hasNestedToolRoute && historyView\?\.owner === relatedNavigationOwner/,
+    "returnToParentSession 检测到 H3 工具覆盖路由时必须直返父会话，防止 relatedBackPending 永久死锁");
+});

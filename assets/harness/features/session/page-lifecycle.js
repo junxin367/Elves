@@ -32,6 +32,7 @@ import { handleInitialConnectionError, showConnectionRecovery } from "./login.js
 import { relatedExitTransition, relatedHistoryKey, relatedSessionView } from "./related-state.js";
 import { scheduleRelatedOperationCheck, scheduleRelatedSessionCheck } from "./related.js";
 import { rememberReadingPosition } from "./thread-cache.js";
+import { sessionTools } from "../shell-state.js";
 import { startClientUnreadBadgePolling, stopClientUnreadBadgePolling, syncClientUnreadBadge } from "../sidebar/list.js";
 
 let promptFocusSnapshot = null;
@@ -169,6 +170,9 @@ export function installPageLifecycle() {
   window.addEventListener("pageshow", resumePage);
   window.addEventListener("popstate", event => {
     if (!session) return;
+    // 用户要求（UI-008）：popstate 在 window 上按注册顺序触发，先同步手机子智能体列表整页的挂起/恢复状态，
+    // 再由 selectThread 切换会话与触发 sessionTools.updateContext()，避免返回 H1 或前进 H2 时误销毁列表页。
+    sessionTools?.preparePopState?.(event);
     const id = new URLSearchParams(location.hash.slice(1)).get("thread");
     const view = normalizeRelatedView(event.state?.[relatedHistoryKey], id);
     if (id && (relatedExitTransition || id !== readMainSessionState().selectedId || JSON.stringify(view) !== JSON.stringify(relatedSessionView)))

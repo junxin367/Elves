@@ -120,6 +120,7 @@ export function mountSessionMenu({
     return { deviceId, cacheScope, threadId, readOnly: value.readOnly === true,
       relatedEnabled: value.relatedEnabled !== false,
       subagentsEnabled: value.subagentsEnabled ?? value.relatedEnabled !== false,
+      subagentsPending: value.subagentsPending === true,
       sideThreadsEnabled: value.sideThreadsEnabled ?? value.relatedEnabled !== false,
       sideThreadView: value.sideThreadView === true,
       taskRecordsAvailable: value.taskRecordsAvailable !== false,
@@ -132,11 +133,28 @@ export function mountSessionMenu({
   }
   function syncContext() {
     if (suspended) return context;
-    const next = readContext();
-    const changed = next.owner !== owner;
-    const authorizationChanged = next.authorization !== authorization;
+    const rawNext = readContext();
+    const authorizationChanged = rawNext.authorization !== authorization;
     // 用户要求关联整页叠在原菜单上；被覆盖时保留主会话身份，不能改成子页菜单，授权变化仍立即清理。
     if (covered && !authorizationChanged && context) return context;
+    // 同一会话返回或切回后等待 /api/read/thread 返回能力声明期间，保留已确认开启的 subagentsEnabled，
+    // 防止短暂回落为禁用态导致菜单子智能体列表闪现置灰/清空（UI-007）。
+    const keepPendingSubagents = Boolean(
+      !authorizationChanged && context && context.threadId
+      && context.threadId === rawNext.threadId
+      && context.subagentsEnabled === true
+      && rawNext.subagentsEnabled === false
+      && rawNext.subagentsPending === true
+    );
+    const next = keepPendingSubagents
+      ? {
+          ...rawNext,
+          subagentsEnabled: true,
+          owner: JSON.stringify([rawNext.deviceId, rawNext.cacheScope, rawNext.threadId,
+            true, rawNext.sideThreadsEnabled, rawNext.relatedScope])
+        }
+      : rawNext;
+    const changed = next.owner !== owner;
     if (authorizationChanged) {
       authorization = next.authorization;
       entries.clear();
@@ -897,6 +915,9 @@ export function mountSessionMenu({
     if (disposed) return Promise.resolve(null);
     const value = syncContext();
     if (covered) return Promise.resolve(cached?.data || null);
+    // 等待 /api/read/thread 确认 Claude/Antigravity 子智能体能力期间暂停主动拉取，
+    // 防止 loadRelatedThreads() 按尚未就绪的 subagentsEnabled() 返回空列表覆写原有菜单与缓存。
+    if (value.subagentsPending) return Promise.resolve(cached?.data || null);
     if (!opened && !background) return Promise.resolve(null);
     const entry = entryFor(value);
     restore(entry);
@@ -976,7 +997,7 @@ export function mountSessionMenu({
       if (opened && !covered) {
         syncBackgroundTasks();
         updatePermissions(); updateTimes();
-        if (context?.connected && !document.hidden && !suspended
+        if (context?.connected && !document.hidden && !suspended && !context.subagentsPending
             && (typeof canRead !== "function" || canRead(context)))
           void refresh({ background: true });
       }
@@ -1162,7 +1183,7 @@ export function mountSessionMenu({
   });
   listen(document, "visibilitychange", () => {
     if (document.hidden) { stopPositionTracking(); close(); }
-    else if (opened && !suspended) { fit(); startPositionTracking(); }
+    else if (opened && !suspended && !covered) { fit(); startPositionTracking(); }
   });
   // 关联整页或 PC 侧边 iframe 处于 covered 状态时，主菜单节点须冻结保留原父会话内容；
   // 此时输入框仍归属当前可见会话，需独立跟踪当前会话的实时后台任务并防止断线/切换前的旧快照复燃。
@@ -1234,7 +1255,7 @@ export function mountSessionMenu({
       syncBackgroundTasks();
       syncActiveBackgroundTasks();
       restore(entry);
-      if (entry && value.connected && (!entry.snapshot || entry.dirty
+      if (entry && value.connected && !value.subagentsPending && (!entry.snapshot || entry.dirty
           || Date.now() - entry.snapshot.loadedAtMs >= refreshAgeMs))
         void refresh({ background: true });
     },

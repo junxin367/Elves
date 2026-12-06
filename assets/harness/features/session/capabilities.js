@@ -3,7 +3,9 @@
 import { getConversationPanesForThread, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { creationBackend } from "../composer/creation-state.js";
-import { relatedNavigationOwner, relatedSessionView, relatedThreadViews } from "./related-state.js";
+import {
+  relatedNavigationOwner, relatedSessionView, relatedThreadViews, threadSubagentCapabilities
+} from "./related-state.js";
 
 export function claudeThreadId(id) {
   // 子代理 ID 绑定远程主会话及原生 agentId，仍走 Claude 读取路由，不能误投 Codex。
@@ -73,9 +75,32 @@ export function normalizeRelatedView(value, id = value?.threadId) {
       ...(value.returnToParent === true ? { returnToParent: true } : {}),
       ...(value.owner === relatedNavigationOwner ? { owner: value.owner } : {}) } : null;
 }
-export function subagentsEnabled() {
+export function subagentsEnabled(id = undefined) {
+  const state = readMainSessionState();
+  const explicitId = id !== undefined;
+  const targetId = explicitId ? (typeof id === "string" ? id : "") : state.selectedId;
+  if (state.creating && (!explicitId || !targetId)) return false;
+  const matchedThread = state.thread && (!targetId || state.thread.id === targetId) ? state.thread : null;
+  const fallbackBackend = typeof activeBackend === "function"
+    ? activeBackend()
+    : (isClaude() ? "claude" : isAntigravity() ? "antigravity" : "codex");
+  const targetBackend = explicitId
+    ? (targetId && typeof conversationBackend === "function"
+        ? conversationBackend(matchedThread || { id: targetId }, targetId)
+        : fallbackBackend)
+    : fallbackBackend;
   // 用户选择开放 Antigravity 本地转录只读子智能体：与 Claude 一致，仅在当前后台明确声明读取能力时复用子代理列表与只读详情。
-  if (isClaude() || isAntigravity()) return readMainSessionState().thread?.capabilities?.subagents === true;
+  if (targetBackend === "claude" || targetBackend === "antigravity") {
+    if (matchedThread) return matchedThread.capabilities?.subagents === true;
+    // 切回已确认支持子智能体的 Claude/Antigravity 会话时，rebind 暂态下 thread 为 null；
+    // 复用同授权缓存，避免等待 /api/read/thread 期间会话菜单先清空置灰再重现（UI-007 及 PC 切换稳定性）。
+    const scope = typeof privateInputScope === "function" ? privateInputScope(session) : null;
+    if (scope && targetId && typeof threadSubagentCapabilities !== "undefined" && threadSubagentCapabilities) {
+      return threadSubagentCapabilities.get(JSON.stringify([scope, targetId])) === true;
+    }
+    return false;
+  }
+  if (explicitId && !targetId) return false;
   // 子智能体与侧边会话使用独立能力字段，兼容旧后台并分别约束只读与写入入口。
   return session?.capabilities?.serviceSubagents === true;
 }

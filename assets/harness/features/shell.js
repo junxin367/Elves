@@ -502,18 +502,26 @@ export function shell() {
     openTask:task=>sessionTools?.openTask(task),openTaskRecords:()=>sessionTools?.openTaskRecords(),disposeTasks:()=>taskList.dispose(),
     getContext: () => {
       const id = mainThreadId(), cur = mainThread(), isCreating = mainCreating();
-      const parentThreadId = relatedSessionView?.kind === "side"
+      // 关联会话（含侧边与只读子智能体）整页覆盖期间，底层主会话菜单始终绑定原父会话身份，
+      // 不因切入子会话而改用子会话 ID 重建或清空原菜单列表（UI-007）。
+      const parentThreadId = relatedSessionView
         ? relatedSessionView.openedFromThreadId || relatedSessionView.parentThreadId : null;
+      const effectiveThreadId = !isCreating ? parentThreadId || id : null;
+      const subagentsAwaitingThread = Boolean(
+        !isCreating && effectiveThreadId && !relatedSessionView
+        && (isClaude() || isAntigravity()) && cur?.id !== effectiveThreadId
+      );
       return { deviceId: session?.device.id, cacheScope: privateInputScope(session),
         taskRecordsAvailable:cur?.viewKind!=="subagent" && cur?.ephemeral!==true,
-        threadId: !isCreating ? parentThreadId || id : null, readOnly: threadReadOnly(), connected,
-        subagentsEnabled: subagentsEnabled(),
+        threadId: effectiveThreadId, readOnly: threadReadOnly(), connected,
+        subagentsEnabled: subagentsEnabled(effectiveThreadId),
+        subagentsPending: subagentsAwaitingThread && connected && !mainPane.state.threadReadFailed,
         sideThreadsEnabled: sideThreadsEnabled(),
         sideThreadView: relatedSessionView?.kind === "side",
         // Claude 和 Codex 的关联列表均由服务读取，菜单打开时沿用每秒只读核对。
         relatedScope: JSON.stringify([session?.device.id, nativeConnectionVersion]),
         createPending: [...relatedThreadOperations.values()].some(record => ownsRelatedOperation(record)
-          && record.parentThreadId === (parentThreadId || id) && record.action === "createSideThread") };
+          && record.parentThreadId === effectiveThreadId && record.action === "createSideThread") };
     },
     cache: relatedMenuCache,
     onData: adoptRelatedMenu,

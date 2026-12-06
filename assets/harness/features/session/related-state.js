@@ -28,6 +28,8 @@ export let transientHistoryView = null, restoringTransientHistory = null;
 export function setTransientHistoryView(value) { return transientHistoryView = value; }
 export function setRestoringTransientHistory(value) { return restoringTransientHistory = value; }
 export const relatedThreadViews = new Map(), relatedThreadOperations = new Map();
+// 缓存同授权下已确认的 Claude/Antigravity 会话子智能体能力，避免 rebind 暂态下菜单与正文卡片闪现禁用态（UI-007）。
+export const threadSubagentCapabilities = new Map();
 export const relatedHistoryKey = "codexElvesRelatedSession", relatedOperationStorageKey = "codex-elves-related-operations";
 export const sideCreationHistoryKey = "codexElvesSideCreation";
 export const conversationHistoryKey = "codexElvesConversationPosition";

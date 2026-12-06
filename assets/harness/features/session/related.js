@@ -38,7 +38,7 @@ import {
   setRelatedExitTransition, setRelatedOperationTimer, setRelatedSessionCheckTimer,
   setRelatedSessionView, setRestoringTransientHistory, setSideCreationView, setTransientHistoryView,
   sideCreationHistoryKey, sideCreationView, stopRelatedSessionTimers, syncSideThreadUnread,
-  transientHistoryView
+  threadSubagentCapabilities, transientHistoryView
 } from "./related-state.js";
 import { syncSideThreadPresence } from "./side-panel.js";
 import { discardPersistentThreadDisplay, readScope, threadDisplayKey, threadDisplays } from "./thread-cache.js";
@@ -46,6 +46,17 @@ import { syncRelatedModelDisplay } from "./thread-display.js";
 import { sessionMenu, sessionTools, setSessionMenu, syncRelatedSidebarLayout } from "../shell-state.js";
 import { filterSideThreadSidebar } from "../sidebar/actions.js";
 import { applySidebarThreadOwnership, markSidebarThreadReadLocally, sidebarReadRefreshSuppressions } from "../sidebar/list-state.js";
+
+let sideCreationExitHandle = null;
+
+function finishSideCreationExit({ sync = true } = {}) {
+  const exiting = sideCreationExitHandle;
+  if (!exiting) return;
+  sideCreationExitHandle = null;
+  clearTimeout(exiting.timer);
+  exiting.panel.remove();
+  if (sync) syncRelatedSessionLayout();
+}
 
 function rememberRelatedView(id, kind, parentThreadId, name = "", { openedFromThreadId = null, ephemeral } = {}) {
   const known = normalizeRelatedView(relatedThreadViews.get(id), id);
@@ -84,12 +95,23 @@ export function syncRelatedSessionLayout() {
   }
   const sessionMenuTrigger = $("#open-session-tools");
   if (sessionMenuTrigger) sessionMenuTrigger.hidden = false;
-  // 用户要求关联整页及手机子智能体列表整页覆盖期间冻结主会话菜单，返回时直接露出原菜单；退出快照移走前保持下层不可交互。
-  // PC 右侧标签不切换主会话视图，因此不会覆盖外层菜单。
+  // 用户要求关联整页、手机新建侧边等待页及文件/变更/后台任务/子智能体列表整页覆盖期间冻结主会话菜单，
+  // 返回时直接露出原菜单；退出快照移走前保持下层不可交互。PC 右侧标签不切换主会话视图，因此不会覆盖外层菜单。
   sessionMenu?.setCovered?.(!!view || !!relatedExitTransition
+    || Boolean(sideCreationView && !sideCreationView.dock) || Boolean(sideCreationExitHandle)
     || (typeof sessionTools !== "undefined" && sessionTools?.hasMobileOverlay?.() === true));
   const back = $("#related-session-back");
-  if (back) { back.hidden = !view; back.disabled = relatedBackPending; }
+  if (back) {
+    back.hidden = !view;
+    back.disabled = relatedBackPending;
+    const returnParentId = view?.openedFromThreadId || view?.parentThreadId || "";
+    const returnsToSubagentList = Boolean(
+      view?.kind === "subagent"
+      && typeof sessionTools !== "undefined"
+      && sessionTools?.hasSuspendedMobileSubagents?.(returnParentId) === true
+    );
+    back.setAttribute("aria-label", returnsToSubagentList ? "返回子智能体列表" : "返回主会话");
+  }
   // 手机/Android 整页关联子代理保留原顶栏与返回按钮，隐藏只读徽章（PC 右侧只读子代理徽章由同文档 ConversationPane 元信息条渲染）。
   const readonlyBadge = $("#related-session-readonly-badge");
   if (readonlyBadge) readonlyBadge.hidden = true;
@@ -130,7 +152,9 @@ export function finishRelatedSessionExit() {
   transition.conversation.removeEventListener("animationend", transition.onAnimation);
   transition.conversation.removeEventListener("animationcancel", transition.onAnimation);
   transition.layer.remove();
-  transition.workspace.inert = transition.wasInert;
+  // 按工作区当前真实状态计算 inert，避免与新建侧边等待页或主导航切页交叉时回写过期的 wasInert 造成永久锁死。
+  transition.workspace.inert = transition.workspace.hidden === true
+    || Boolean(sideCreationView && !sideCreationView.dock);
   setRelatedBackPending(false);
   syncRelatedSessionLayout();
   sessionTools?.onRelatedExitFinished?.();
@@ -345,31 +369,69 @@ export async function clearMissingThreadSelection(id) {
     return retireExpiredSideThread(id);
   if (normalizeRelatedView(relatedSessionView, id)?.kind === "subagent") {
     if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
-    // 只读子智能体已释放时回到原主会话，不能为查看历史重新运行或遗留可编辑输入框。
+    const parentId = current?.openedFromThreadId || current?.parentThreadId || "";
+    const hasNestedToolRoute = Boolean(
+      history?.state?.codexElvesFiles || history?.state?.codexElvesTools || history?.state?.elvesTaskView
+    );
+    const backToList = !hasNestedToolRoute
+      && typeof sessionTools !== "undefined"
+      && sessionTools?.hasSuspendedMobileSubagents?.(parentId) === true;
+    // 只读子智能体已释放时按进入来源回到子智能体列表或原主会话，不能为查看历史重新运行或遗留可编辑输入框。
     await returnToParentSession();
-    notice("子智能体已不可读取，已返回主会话", true);
+    notice(backToList ? "子智能体已不可读取，已返回子智能体列表" : "子智能体已不可读取，已返回主会话", true);
     return true;
   }
   setSuppressAutomaticNewChat(true);
-  resetRelatedSessions();
+  // 缺失主会话退回欢迎页时保留已挂载的 shell 与 sessionMenu，仅定点清理该失联会话的关联状态与上下文，
+  // 避免误删其他正常会话的在途回执/能力缓存，也不让变更整页滞留遮挡欢迎页；
+  // sessionMenu.removeThread(id) 放在 showWelcome rebind(null) 之后，防止失联 ID 立即复活回 entries。
+  resetRelatedSessions({ disposeMenu: false, threadId: id });
+  sessionTools?.removeThreadContext?.(id);
   showWelcome({ startNew: false, clearHash: true });
+  sessionMenu?.removeThread?.(id);
   transcriptCache.remove(session.device.id, id);
   if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
   threadDisplays.delete(threadDisplayKey(id));
+  threadSubagentCapabilities.delete(threadDisplayKey(id));
   discardPersistentThreadDisplay(id);
   notice("当前会话已不存在，已返回会话列表，请重新选择会话。", true);
   retryConnectionRecovery();
   return true;
 }
-export function resetRelatedSessions({ persisted = false } = {}) {
+export function resetRelatedSessions({ persisted = false, disposeMenu = true, threadId = null } = {}) {
   dismissSideCreation({ canceled: true });
   setRelatedSelectionVersion(relatedSelectionVersion + 1);
   finishRelatedSessionExit();
   stopRelatedSessionTimers();
-  sessionMenu?.dispose(); setSessionMenu(null);
+  if (disposeMenu) {
+    sessionMenu?.dispose(); setSessionMenu(null);
+  } else {
+    sessionMenu?.close?.(false, true);
+  }
   setRelatedSessionView(null); setRelatedReturnTranscript(null); setRelatedBackPending(false);
   setTransientHistoryView(setRestoringTransientHistory(null));
-  relatedThreadViews.clear(); relatedThreadOperations.clear();
+  finishSideCreationExit({ sync: false });
+  if (threadId) {
+    for (const [key, view] of [...relatedThreadViews.entries()]) {
+      if (key === threadId || view?.threadId === threadId
+          || view?.parentThreadId === threadId || view?.openedFromThreadId === threadId) {
+        relatedThreadViews.delete(key);
+      }
+    }
+    let removedOperation = false;
+    for (const [key, record] of [...relatedThreadOperations.entries()]) {
+      if (record?.parentThreadId === threadId || record?.threadId === threadId) {
+        relatedThreadOperations.delete(key);
+        removedOperation = true;
+      }
+    }
+    if (removedOperation) persistRelatedOperations();
+    threadSubagentCapabilities.delete(threadDisplayKey(threadId));
+    scheduleRelatedOperationCheck();
+  } else {
+    relatedThreadViews.clear(); relatedThreadOperations.clear();
+    threadSubagentCapabilities.clear();
+  }
   if (persisted) try { sessionStorage.removeItem(relatedOperationStorageKey); } catch {}
 }
 export async function loadRelatedThreads(parentThreadId, signal) {
@@ -477,14 +539,24 @@ export async function returnToParentSession() {
   if (!view || relatedBackPending) return;
   const parentThreadId = view.openedFromThreadId || view.parentThreadId;
   if (!validRelatedThreadId(parentThreadId)) return;
+  // 若存在打开的媒体预览弹窗（如异步缺失/关闭回调触发返回），先关闭预览避免 handleTransientHistoryPop 截停并弹回 H2 造成死锁。
+  const openPreview = typeof document !== "undefined"
+    ? document.querySelector?.("#image-preview-dialog[open], #video-preview-dialog[open]") : null;
+  if (openPreview) openPreview.close?.();
   const historyView = normalizeRelatedView(history.state?.[relatedHistoryKey], readMainSessionState().selectedId);
-  // 重载后的 owner 已失效，旧历史上一项不一定是父会话；只有本页创建的路由才可直接后退。
-  if (historyView?.owner === relatedNavigationOwner && view.owner === relatedNavigationOwner
+  // 若当前历史指针停在 H2 之上的工具覆盖条目（如 H2 打开文件 H3 后拉宽到桌面，或停在 H3 期间异步失联），
+  // 一次 history.back() 只会退到 H2 而不会离开当前会话，必须改走直返父会话，防止 relatedBackPending 永久死锁。
+  const hasNestedToolRoute = Boolean(
+    history.state?.codexElvesFiles || history.state?.codexElvesTools || history.state?.elvesTaskView
+  );
+  // 重载后的 owner 已失效，旧历史上一项不一定是父会话；只有本页创建的纯 H2 路由才可直接后退。
+  if (!hasNestedToolRoute && historyView?.owner === relatedNavigationOwner && view.owner === relatedNavigationOwner
       && historyView.returnToParent && view.returnToParent) {
     setRelatedBackPending(true); syncRelatedSessionLayout();
     history.back();
     return;
   }
+  sessionTools?.hideMobileOverlays?.();
   await selectThread(parentThreadId,
     { closeSidebar: false, relatedView: null, replaceHistory: true });
 }
@@ -540,11 +612,15 @@ export function showSideCreation(record, { recordHistory = true } = {}) {
   status.setAttribute("role", "status");
   status.append(element("span", "spinner"), element("p", "", "正在创建侧边会话…"));
   panel.append(header, status);
-  setSideCreationView({ record, workspace, panel, status, wasInert: workspace.inert });
+  // 挂载等待页前先冲刷在途的关联退出动画与旧等待页退出句柄，防止与 relatedExitTransition 交叉锁死 workspace.inert。
+  finishRelatedSessionExit();
+  finishSideCreationExit({ sync: false });
+  setSideCreationView({ record, workspace, panel, status });
   workspace.inert = true;
   document.body.append(panel);
   panel.getBoundingClientRect();
   panel.classList.add("session-tools-visible");
+  syncRelatedSessionLayout();
   if (recordHistory) history.pushState({ ...(history.state || {}), [sideCreationHistoryKey]: {
       owner: relatedNavigationOwner, requestId: record.id
     } }, "", location.href);
@@ -567,12 +643,22 @@ export function dismissSideCreation({ canceled = false, animate = false } = {}) 
     if (ownsRelatedOperation(view.record)) persistRelatedOperations();
   }
   if (view.dock) { view.dock.close(); return; }
-  view.workspace.inert = view.wasInert;
-  if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) { view.panel.remove(); return; }
+  // 按工作区当前真实状态计算 inert，避免与退出动画或主导航切页交叉时回写过期快照把可见工作区永久锁死。
+  view.workspace.inert = view.workspace.hidden === true || Boolean(relatedExitTransition);
+  finishSideCreationExit({ sync: false });
+  if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    view.panel.remove();
+    syncRelatedSessionLayout();
+    return;
+  }
   view.panel.inert = true;
   view.panel.classList.remove("session-tools-visible");
-  const finish = () => { clearTimeout(timer); view.panel.remove(); };
-  const timer = setTimeout(finish, 250);
+  const handle = { panel: view.panel, timer: null };
+  sideCreationExitHandle = handle;
+  const finish = () => {
+    if (sideCreationExitHandle === handle) finishSideCreationExit({ sync: true });
+  };
+  handle.timer = setTimeout(finish, 250);
   view.panel.addEventListener("transitionend", event => {
     if (event.target === view.panel && event.propertyName === "transform") finish();
   });

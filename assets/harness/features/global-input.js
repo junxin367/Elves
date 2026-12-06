@@ -122,7 +122,8 @@ export function installBackNavigationHandlers() {
     if (sideCreationView && (target?.owner !== relatedNavigationOwner
         || target.requestId !== sideCreationView.record.id))
       dismissSideCreation({ canceled: true, animate: true });
-    if (!sideCreationView && target?.owner === relatedNavigationOwner && !relatedSessionView) {
+    if (!sideCreationView && target?.owner === relatedNavigationOwner && !relatedSessionView
+        && !document.querySelector(".workspace[hidden]")) {
       const record = [...relatedThreadOperations.values()].find(record => record.id === target.requestId
         && ownsRelatedOperation(record) && record.parentThreadId === readMainSessionState().selectedId);
       if (record) {

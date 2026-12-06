@@ -15,7 +15,7 @@ import { transcriptModelName } from "../messages/item-presentation.js";
 import { evaluateQueueSnapshot } from "../conversation/session-model.js";
 import { reconcileSentMessageDisplays } from "../queue/sent-display.js";
 import { conversationBackend, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "./capabilities.js";
-import { relatedHistoryKey, relatedSessionView } from "./related-state.js";
+import { relatedHistoryKey, relatedSessionView, threadSubagentCapabilities } from "./related-state.js";
 import {
   cacheDisplayData, currentThreadDisplay, discardPersistentThreadDisplay,
   optionalCachedRead, persistentThreadDisplayAllowed, readGeneration, readScope, setReadGeneration,
@@ -81,10 +81,22 @@ export function rememberThreadDisplay(value = readMainSessionState().thread, { p
     ...(Array.isArray(value.queuedMessages) ? { queuedMessages: value.queuedMessages } : {}),
     ...(Object.hasOwn(value, "queueSnapshotVersion") ? { queueSnapshotVersion: value.queueSnapshotVersion } : {}),
     ...(typeof ephemeral === "boolean" ? { ephemeral } : {}),
+    ...(typeof value.capabilities?.subagents === "boolean"
+      ? { capabilities: { subagents: value.capabilities.subagents } } : {}),
     ...(["side", "subagent"].includes(value.viewKind) ? { viewKind: value.viewKind } : {})
   };
   threadDisplays.delete(key); threadDisplays.set(key, display);
   while (threadDisplays.size > 32) threadDisplays.delete(threadDisplays.keys().next().value);
+  if (typeof display.capabilities?.subagents === "boolean") {
+    threadSubagentCapabilities.delete(key);
+    threadSubagentCapabilities.set(key, display.capabilities.subagents);
+    while (threadSubagentCapabilities.size > 64) {
+      threadSubagentCapabilities.delete(threadSubagentCapabilities.keys().next().value);
+    }
+  } else if (value.capabilities && typeof value.capabilities === "object") {
+    // 若后端最新返回的 capabilities 对象不再声明布尔 subagents，显式清掉旧缓存防止残留 true。
+    threadSubagentCapabilities.delete(key);
+  }
   if (value.id === readMainSessionState().selectedId) syncRelatedModelDisplay(display);
   if (persist) cacheDisplayData("thread", value.id, display);
   return display;
