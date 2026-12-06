@@ -192,6 +192,22 @@ pub(super) async fn output(mut command: Command) -> Result<Vec<u8>, ApiError> {
     Ok(output.stdout)
 }
 
+/// 当前已在运行的 WSL 发行版名称。只用于“不为更新 agy 而唤醒未运行的发行版”；
+/// 读取失败（含没有任何发行版在运行时 `wsl.exe` 的非零退出）一律按都未运行处理。
+// 唯一调用方是后台更新循环，该循环在测试构建中不启动。
+#[cfg_attr(test, allow(dead_code))]
+pub(super) async fn running_wsl_distributions() -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let mut command = crate::process::hidden_tokio_command("wsl.exe");
+    command.args(["--list", "--running", "--quiet"]);
+    output(command)
+        .await
+        .map(|bytes| wsl_names(&bytes))
+        .unwrap_or_default()
+}
+
 fn wsl_names(bytes: &[u8]) -> Vec<String> {
     let text = if bytes.contains(&0) {
         let units: Vec<_> = bytes

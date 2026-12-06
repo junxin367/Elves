@@ -858,7 +858,7 @@ async fn probe_quota_tier_acp(
         String::new()
     };
     let (client, _channels) =
-        super::acp::AcpClient::spawn(config, &home_cwd, "~", None, false, None).await?;
+        super::acp::AcpClient::spawn_helper(config, &home_cwd, "~", None, false, None).await?;
     let outcome = tokio::time::timeout(TIER_PROBE_TIMEOUT, async {
         let _init = client.initialize().await?;
         let _sessions = client.session_list().await?;
@@ -878,6 +878,8 @@ async fn probe_quota_tier_acp(
 
 /// 当 ACP `setup` 意外未返回模型列表时，通过官方 `agy models` 命令兜底解析可用模型。
 pub(super) async fn probe_models_cli(config: &EnvConfig) -> Option<Value> {
+    // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
+    let _lease = super::agy_update::lease_helper(config);
     let mut cmd = build_isolated_cli_command(config).ok()?;
     cmd.arg("models");
     let mut child = cmd
@@ -1040,6 +1042,8 @@ fn cli_usage_subcommand_unsupported(stderr: &str) -> bool {
 /// 用户要求（2026-12-05）：兜底由 `agy -p "/usage" --output-format json` 改为官方专用子命令 `agy usage --json`；
 /// 低版本不认识该子命令时明确报告版本要求，不再回退到 `-p` 方式。
 async fn native_cli_usage(config: &EnvConfig) -> anyhow::Result<(Value, Option<String>)> {
+    // 登记到命令结束：`agy update` 看到有进程在运行就让路；登记不加锁、不等待，不会拖住这次查询。
+    let _lease = super::agy_update::lease_helper(config);
     let mut cmd = build_isolated_cli_command(config)?;
     cmd.args(["usage", "--json"]);
     let mut child = cmd

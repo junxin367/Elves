@@ -113,6 +113,7 @@
 ## Antigravity 实例协议约束（强制）
 
 - Antigravity 实例涉及**调用官方运行时与上游在线能力**的场景（包括对话执行与流式输出、模型与思考深度能力发现、会话权限模式切换、审批与提问交互、会话创建/恢复/中断，以及官方订阅/额度查询与隔离命名调用等），必须通过目标本机或所属 WSL 实例的官方 `agy` CLI 公开接口（`agy acp` 协议，以及官方无状态查询命令 `agy usage --json`、`agy models` 等）处理；禁止绕过官方 CLI 提取或复用凭据、直连非官方内部端口、抓取网页或直接请求 Google / Antigravity 私有上游接口。
+- Antigravity 官方 CLI 的更新只经官方 `agy update` 完成：Elves 启动的所有 `agy` 进程必须带 `AGY_CLI_DISABLE_AUTO_UPDATE=true`（值必须是 `true`，`1` 仍会自更新；自带更新会无隐藏窗口地拉起子进程弹窗），禁用自更新不等于不更新，Elves 在启动后及空闲时经 `agy update` 主动更新（只更新用户启用的实例，成功后 24 小时内不再检查，失败按 1～12 小时退避），且只在该实例没有会话进程在运行并安静一段时间后执行，不强杀运行中的会话。用户要求：更新对用户完全无感，不得向界面输出任何更新提示（含更新中、成功、失败），只写诊断日志；启动会话任何情况下都不能被更新拖住，更新不得持有锁或让会话等待。新增启动 `agy` 的代码路径时必须同时设置该变量并登记进程（`antigravity/agy_update.rs` 的 `lease` / `lease_helper`），不得手写绕过。
 - 本地非敏感状态与用户配置文件（如 `~/.gemini/google_accounts.json` 登录展示邮箱记录、`~/.gemini/GEMINI.md`、`~/.gemini/config/mcp_config.json`、`~/.gemini/config/hooks.json`、`~/.gemini/config/skills/`、`~/.gemini/antigravity/skills/` 及 Elves 实例偏好文件）和本地已落盘会话转录读取/清理不涉及调用 Google 上游能力，允许按本机或所属 WSL 实例直接安全读写（绝不读取 `oauth_creds.json` 等凭据文件），读写时须校验路径范围、保留原文件无关内容并防范并发覆盖。
 - 开发中的 Antigravity 实例不做任何特殊旧状态回退兼容逻辑（如已移除模式的自动迁移或历史开发期缺陷补丁）；涉及官方 CLI 或 ACP 暂不支持的能力（如原生会话分支、手动 `/compact`、工作区文件回退等），明确告知用户缺失的能力、原因及影响范围，不得绕过官方 CLI 偷偷补齐。
 

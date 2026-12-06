@@ -111,6 +111,46 @@ fn enqueue_order_marker(order: &OrderBarriers, updates: &mpsc::UnboundedSender<V
 }
 type PendingReplies = Arc<Mutex<HashMap<u64, PendingReply>>>;
 
+/// 整棵 `agy acp` 进程树的终止句柄。
+/// 只杀根进程会留下 agy 自己拉起的子进程（实测：非读 stdin 的 MCP 子进程在根进程被强杀或 stdin 关闭后仍然存活），
+/// 它们会长期占用内存、端口和文件。Windows 上把根进程放进带 `KILL_ON_JOB_CLOSE` 的作业对象，
+/// 终止或丢弃句柄时整棵树一起结束；其他平台暂沿用只结束根进程的原行为（未实现进程组，见 product-behavior 的进程回收条目）。
+#[derive(Default)]
+struct ProcessTree {
+    #[cfg(windows)]
+    job: Option<super::quota_tui::ProcessJob>,
+}
+
+impl ProcessTree {
+    #[cfg(windows)]
+    fn attach(child: &Child) -> Self {
+        match super::quota_tui::ProcessJob::attach(child.raw_handle()) {
+            Ok(job) => Self { job: Some(job) },
+            Err(error) => {
+                // 绑定失败不影响会话本身，退回只结束根进程；写诊断日志，不静默。
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.antigravity_process_tree",
+                    json!({ "result": "attachFailed", "message": error.to_string() }),
+                );
+                Self::default()
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn attach(_child: &Child) -> Self {
+        Self::default()
+    }
+
+    /// 结束整棵进程树；未绑定作业对象时什么也不做（调用方仍需自行结束根进程）。
+    fn terminate(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+    }
+}
+
 /// 单条活跃的 `agy acp` JSON-RPC 2.0 进程连接。
 pub(crate) struct AcpClient {
     writer: mpsc::Sender<WriteFrame>,
@@ -126,6 +166,9 @@ pub(crate) struct AcpClient {
     elicitations: Arc<Mutex<HashSet<String>>>,
     // 顺序屏障：保证回执和反向请求不会先于排在它们之前的通知被处理，说明见 `order_barrier.rs`。
     order: Arc<OrderBarriers>,
+    // 最近一次收到或发出任何帧的时间（毫秒），空闲回收据此判断该进程是否还有动静。
+    activity_ms: Arc<AtomicU64>,
+    tree: ProcessTree,
 }
 
 pub(crate) struct AcpChannels {
@@ -137,6 +180,8 @@ impl AcpClient {
     /// 启动指定本机或 WSL 环境中的 `agy acp` 进程；恢复桌面 App/IDE 历史会话时可传官方 `--app-data-dir` 参数，
     /// 选择“无限制模式”时传递官方 `--dangerously-skip-permissions` 参数，
     /// 自动压缩阈值通过官方 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 环境变量传入（已设上下文大小时传换算后的精确 Token 数如 `570000`，否则传百分比默认 `95%`，需 agy >= 1.5.15）。
+    /// 用户要求（2026-12-05）：运行期间一律禁用 agy 自带的后台自动更新（`AGY_CLI_DISABLE_AUTO_UPDATE=true`，值必须是 `true`），
+    /// 更新由 `agy_update` 在启动时和实例空闲时用官方 `agy update` 完成；进程存活期间在 `agy_update` 里登记（只计数，更新据此让路，不会让启动等待）。
     pub(crate) async fn spawn(
         config: &EnvConfig,
         cwd: &str,
@@ -145,10 +190,87 @@ impl AcpClient {
         dangerously_skip_permissions: bool,
         auto_compact_override: Option<&str>,
     ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
+        Self::spawn_with_kind(
+            super::agy_update::LeaseKind::Session,
+            config,
+            cwd,
+            linux_cwd,
+            app_data_dir,
+            dangerously_skip_permissions,
+            auto_compact_override,
+        )
+        .await
+    }
+
+    /// 后台辅助探测（订阅等级、模型目录）用的 `agy acp`：不算会话活动（见 `agy_update::LeaseKind::Helper`）。
+    pub(crate) async fn spawn_helper(
+        config: &EnvConfig,
+        cwd: &str,
+        linux_cwd: &str,
+        app_data_dir: Option<&str>,
+        dangerously_skip_permissions: bool,
+        auto_compact_override: Option<&str>,
+    ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
+        Self::spawn_with_kind(
+            super::agy_update::LeaseKind::Helper,
+            config,
+            cwd,
+            linux_cwd,
+            app_data_dir,
+            dangerously_skip_permissions,
+            auto_compact_override,
+        )
+        .await
+    }
+
+    async fn spawn_with_kind(
+        kind: super::agy_update::LeaseKind,
+        config: &EnvConfig,
+        cwd: &str,
+        linux_cwd: &str,
+        app_data_dir: Option<&str>,
+        dangerously_skip_permissions: bool,
+        auto_compact_override: Option<&str>,
+    ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
         config.validate()?;
+        // 登记这个 agy 进程，更新据此让路。登记只是计数：用户要求启动会话任何情况下都不能被更新拖住，
+        // 所以这里既不加锁也不等待，更新进行中也立即往下启动。
+        let lease = match kind {
+            super::agy_update::LeaseKind::Session => super::agy_update::lease(config),
+            super::agy_update::LeaseKind::Helper => super::agy_update::lease_helper(config),
+        };
+        let mut command = Self::acp_command(
+            config,
+            cwd,
+            linux_cwd,
+            app_data_dir,
+            dangerously_skip_permissions,
+            auto_compact_override,
+        )?;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        Self::spawn_command_leased(command, Some(lease)).await
+    }
+
+    /// 构造 `agy acp` 启动命令（不含管道与 kill_on_drop）；独立成函数以便核对参数与环境变量。
+    fn acp_command(
+        config: &EnvConfig,
+        cwd: &str,
+        linux_cwd: &str,
+        app_data_dir: Option<&str>,
+        dangerously_skip_permissions: bool,
+        auto_compact_override: Option<&str>,
+    ) -> anyhow::Result<Command> {
         let verified_data_dir = app_data_dir.filter(|dir| super::local_store::valid_app_data_dir(dir));
-        let mut command = if config.is_local() {
+        let command = if config.is_local() {
             let mut cmd = crate::process::hidden_tokio_command(&config.executable);
+            cmd.env(
+                super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
+                super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE,
+            );
             cmd.arg("acp");
             if dangerously_skip_permissions {
                 cmd.arg("--dangerously-skip-permissions");
@@ -177,8 +299,16 @@ impl AcpClient {
             }
             // 用户与系统时区及 PATH 须来自目标 WSL 登录环境，避免绕过 /etc/profile。
             cmd.args(["--exec", "/bin/bash", "-lc", "exec \"$@\"", "--"]);
+            cmd.args([
+                "env",
+                &format!(
+                    "{}={}",
+                    super::quota_tui::AGY_DISABLE_AUTO_UPDATE_ENV,
+                    super::quota_tui::AGY_DISABLE_AUTO_UPDATE_VALUE
+                ),
+            ]);
             if let Some(value) = auto_compact_override {
-                cmd.args(["env", &format!("AGY_CLI_AUTO_COMPACT_OVERRIDE={value}")]);
+                cmd.arg(format!("AGY_CLI_AUTO_COMPACT_OVERRIDE={value}"));
             }
             cmd.arg(&config.executable);
             cmd.arg("acp");
@@ -190,16 +320,34 @@ impl AcpClient {
             }
             cmd
         };
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        Self::spawn_command(command).await
+        Ok(command)
     }
 
-    pub(crate) async fn spawn_command(mut command: Command) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
-        let mut child = command.spawn().context("无法启动 Antigravity ACP CLI")?;
+    /// 仅测试用：用夹具命令代替真实 agy，不登记更新租约。
+    #[cfg(test)]
+    pub(crate) async fn spawn_command(command: Command) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
+        Self::spawn_command_leased(command, None).await
+    }
+
+    /// `lease` 由读帧任务持有，进程退出（stdout 关闭）后随任务结束释放，期间 `agy update` 不会执行。
+    async fn spawn_command_leased(
+        mut command: Command,
+        lease: Option<super::agy_update::AgyProcessLease>,
+    ) -> anyhow::Result<(Arc<Self>, AcpChannels)> {
+        // 更新进行中替换 agy 的瞬间，可执行文件路径可能短暂不存在或被占用，启动会失败：只在更新进行中、
+        // 且只对启动失败重试几次（每次 1 秒），不让用户因此看到一次失败的会话启动；没有更新时一次失败就如实返回。
+        let mut attempts = 0u8;
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(_) if attempts < 3 && lease.as_ref().is_some_and(|l| l.update_in_flight()) => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => return Err(error).context("无法启动 Antigravity ACP CLI"),
+            }
+        };
+        let tree = ProcessTree::attach(&child);
         let stdin = child.stdin.take().context("Antigravity ACP stdin 不可用")?;
         let stdout = child.stdout.take().context("Antigravity ACP stdout 不可用")?;
         let stderr = child.stderr.take().context("Antigravity ACP stderr 不可用")?;
@@ -233,10 +381,13 @@ impl AcpClient {
             }
         });
 
+        let activity_ms = Arc::new(AtomicU64::new(crate::now_ms()));
+        let read_activity = activity_ms.clone();
         let read_pending = pending.clone();
         let read_live = live.clone();
         let read_stderr = stderr_tail.clone();
         tokio::spawn(async move {
+            let _lease = lease;
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
             let reason = loop {
@@ -258,6 +409,7 @@ impl AcpClient {
                 if trimmed.is_empty() {
                     continue;
                 }
+                read_activity.store(crate::now_ms(), Ordering::Relaxed);
                 if trimmed.starts_with(ANTIGRAVITY_AUTH_STDOUT_PREFIX) {
                     // 未登录环境下 agy acp 收到 authenticate 会打印 OAuth 链接并阻塞等待浏览器回调；
                     // Elves 不在后台探测或普通请求中无限阻塞，立即按 401 返回登录指引。
@@ -361,6 +513,8 @@ impl AcpClient {
                 initialize_result: Mutex::new(Value::Null),
                 elicitations,
                 order,
+                activity_ms,
+                tree,
             }),
             AcpChannels {
                 updates: update_rx,
@@ -371,6 +525,18 @@ impl AcpClient {
 
     pub(crate) fn is_live(&self) -> bool {
         self.live.load(Ordering::Acquire)
+    }
+
+    /// 距最近一次收发任何帧过去了多久；空闲回收用它判断进程是否还有动静（含被动唤醒推送的帧）。
+    pub(super) fn idle_for(&self) -> Duration {
+        Duration::from_millis(
+            crate::now_ms().saturating_sub(self.activity_ms.load(Ordering::Relaxed)),
+        )
+    }
+
+    /// 是否还有已发出但未收到回执的请求（如正在加载会话、切换模式）；有则不能当作空闲。
+    pub(super) async fn has_in_flight_requests(&self) -> bool {
+        !self.pending.lock().await.is_empty()
     }
 
     pub(super) async fn has_pending_elicitation(&self) -> bool {
@@ -396,6 +562,8 @@ impl AcpClient {
             initialize_result: Mutex::new(Value::Null),
             elicitations: Arc::new(Mutex::new(HashSet::new())),
             order: Arc::new(OrderBarriers::default()),
+            activity_ms: Arc::new(AtomicU64::new(crate::now_ms())),
+            tree: ProcessTree::default(),
         })
     }
 
@@ -406,10 +574,31 @@ impl AcpClient {
 
     pub(crate) async fn close(&self) {
         self.live.store(false, Ordering::Release);
+        // 先结束整棵进程树，再收尾根进程；未绑定作业对象时只结束根进程。
+        self.tree.terminate();
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
         }
+    }
+
+    /// 空闲回收用的优雅关闭：关闭 stdin 让原生 CLI 自己落盘并退出（直接强杀会留下过期的 RUNNING 摘要），
+    /// 等待至多 `wait`；超时则退回强制结束整棵进程树。根进程退出后仍会清理它遗留的子进程。
+    pub(crate) async fn close_gracefully(&self, wait: Duration) {
+        self.live.store(false, Ordering::Release);
+        if let Some(task) = self.writer_task.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(mut child) = self.child.lock().await.take() {
+            if tokio::time::timeout(wait, child.wait()).await.is_err() {
+                self.tree.terminate();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            }
+        }
+        // 根进程已退出：清理它遗留的 MCP 等子进程，避免成为孤儿长期占用资源。
+        self.tree.terminate();
     }
 
     /// 删除只用于已确认空闲的连接。实测 session/close 回执后磁盘摘要仍可能是 RUNNING，
@@ -427,10 +616,13 @@ impl AcpClient {
                 .await.context("原生空闲连接未确认退出，本次未删除")??;
         }
         slot.take();
+        // 根进程已按原生流程退出并落盘：再清理它遗留的子进程。
+        self.tree.terminate();
         Ok(())
     }
 
     async fn write_frame(&self, frame: &Value) -> anyhow::Result<()> {
+        self.activity_ms.store(crate::now_ms(), Ordering::Relaxed);
         let mut bytes = serde_json::to_vec(frame)?;
         bytes.push(b'\n');
         guarded_write(&self.writer, bytes, None, WRITE_TIMEOUT).await
@@ -899,6 +1091,259 @@ mod tests {
         let projected_generic = turn_error(&generic);
         assert_eq!(projected_generic["source"], "antigravity");
         assert_eq!(projected_generic["statusCodeSource"], "localFallback");
+    }
+
+    // ---- 更新治理：启动参数与租约（用户要求 2026-12-05，见 agy_update）----
+
+    fn command_args(command: &Command) -> Vec<String> {
+        command.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn command_env(command: &Command, key: &str) -> Option<Option<String>> {
+        command
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn acp_command_disables_auto_update_but_keeps_the_other_launch_options() {
+        let local = EnvConfig {
+            executable: std::env::temp_dir().join("agy.exe").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let plain = AcpClient::acp_command(&local, "", "", None, false, None).unwrap();
+        // 值必须是 `true`：T3 Code 的实机注释指出 `1` 仍会让 agy 自更新。
+        assert_eq!(command_env(&plain, "AGY_CLI_DISABLE_AUTO_UPDATE"), Some(Some("true".into())));
+        assert_eq!(command_env(&plain, "AGY_CLI_AUTO_COMPACT_OVERRIDE"), None);
+        assert_eq!(command_args(&plain), vec!["acp"]);
+
+        let full = AcpClient::acp_command(&local, "", "", Some("antigravity-cli"), true, Some("570000")).unwrap();
+        assert_eq!(command_env(&full, "AGY_CLI_DISABLE_AUTO_UPDATE"), Some(Some("true".into())));
+        assert_eq!(command_env(&full, "AGY_CLI_AUTO_COMPACT_OVERRIDE"), Some(Some("570000".into())));
+        assert_eq!(
+            command_args(&full),
+            vec!["acp", "--dangerously-skip-permissions", "--app-data-dir", "antigravity-cli"]
+        );
+
+        if cfg!(windows) {
+            let wsl = EnvConfig {
+                distribution: "acp-cmd-test".into(),
+                user: "tester".into(),
+                executable: "/home/tester/.local/bin/agy".into(),
+            };
+            let args = command_args(&AcpClient::acp_command(&wsl, "", "/work", None, true, Some("95%")).unwrap());
+            let env_at = args.iter().position(|a| a == "env").expect("WSL 命令必须经 env 传递环境变量");
+            assert_eq!(
+                &args[env_at..],
+                [
+                    "env",
+                    "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+                    "AGY_CLI_AUTO_COMPACT_OVERRIDE=95%",
+                    "/home/tester/.local/bin/agy",
+                    "acp",
+                    "--dangerously-skip-permissions",
+                ]
+            );
+            // 没有压缩阈值时也必须带禁用变量（此前只有设了阈值才会经 env）。
+            let bare = command_args(&AcpClient::acp_command(&wsl, "", "", None, false, None).unwrap());
+            let env_at = bare.iter().position(|a| a == "env").unwrap();
+            assert_eq!(
+                &bare[env_at..],
+                ["env", "AGY_CLI_DISABLE_AUTO_UPDATE=true", "/home/tester/.local/bin/agy", "acp"]
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn fixture_command(path: &std::path::Path) -> Command {
+        let mut command = crate::process::hidden_tokio_command(path);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
+
+    /// 注意必须用真正的 `.exe`：Windows 下 `.cmd` 会经 `cmd.exe` 启动，文件不存在时 `spawn` 照样成功，测不到启动失败。
+    #[cfg(windows)]
+    fn copy_of_cmd_exe(target: &std::path::Path) {
+        let cmd_exe = std::env::var_os("ComSpec").expect("Windows 总有 ComSpec");
+        std::fs::copy(cmd_exe, target).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawn_retries_briefly_while_an_update_replaces_the_executable() {
+        // 用户要求启动会话不能被更新影响：更新替换 agy 的瞬间可执行文件短暂不存在，启动会失败，
+        // 此时应在更新进行中重试几次，而不是把一次失败的会话启动交给用户。
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("late-agy.exe");
+        let config = EnvConfig {
+            distribution: "spawn-retry-test".into(),
+            user: "tester".into(),
+            executable: "/home/tester/.local/bin/agy".into(),
+        };
+        super::super::agy_update::set_updating_for_test(&config, true);
+        let lease = super::super::agy_update::lease(&config);
+        let writer = tokio::spawn({
+            let exe = exe.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                copy_of_cmd_exe(&exe);
+            }
+        });
+        let mut command = fixture_command(&exe);
+        command.args(["/c", "ping", "-n", "20", "127.0.0.1"]);
+        let started = std::time::Instant::now();
+        let (client, _channels) = AcpClient::spawn_command_leased(command, Some(lease))
+            .await
+            .expect("更新进行中的启动失败应被重试");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(500),
+            "文件出现之前启动是失败的，能成功说明确实重试过：{elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(4), "重试要有上限，不能拖住会话启动");
+        client.close().await;
+        writer.await.unwrap();
+        super::super::agy_update::set_updating_for_test(&config, false);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawn_failure_without_an_update_is_reported_immediately() {
+        // 没有更新时的启动失败是真故障（路径错误、被删除），必须立刻如实返回，不能靠重试掩盖。
+        let dir = tempfile::tempdir().unwrap();
+        let config = EnvConfig {
+            distribution: "spawn-no-retry-test".into(),
+            user: "tester".into(),
+            executable: "/home/tester/.local/bin/agy".into(),
+        };
+        let lease = super::super::agy_update::lease(&config);
+        let started = std::time::Instant::now();
+        let result = AcpClient::spawn_command_leased(
+            fixture_command(&dir.path().join("missing-agy.exe")),
+            Some(lease),
+        )
+        .await;
+        assert!(result.is_err(), "不存在的可执行文件必须启动失败");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "没有更新时不应等待重试"
+        );
+    }
+
+    #[tokio::test]
+    async fn running_acp_process_holds_the_update_lease_until_it_exits() {
+        let config = EnvConfig {
+            distribution: "acp-lease-test".into(),
+            user: "tester".into(),
+            executable: "/home/tester/.local/bin/agy".into(),
+        };
+        let lease = super::super::agy_update::lease(&config);
+        let mut command = crate::process::hidden_tokio_command("node");
+        command
+            .args(["-e", "process.stdin.resume();"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let (client, _channels) = AcpClient::spawn_command_leased(command, Some(lease)).await.unwrap();
+        assert!(super::super::agy_update::in_use(&config), "进程存活期间不能更新");
+        client.close().await;
+        // 进程被结束后读帧任务收到 EOF 并释放租约。
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while super::super::agy_update::in_use(&config) {
+            assert!(std::time::Instant::now() < deadline, "进程退出后租约应释放");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // ---- 整棵进程树终止（用户要求 2026-12-05：回收或关闭 agy 时不能留下它拉起的子进程）----
+    // Windows 没有进程树概念：实测只结束根进程时，agy 的 MCP 子进程（不读 stdin）会继续存活，
+    // 因此用作业对象整树结束。用 node 子进程模拟“根进程再拉起一个不读 stdin 的子进程”。
+    // 注意：libuv 在 Windows 上会把 `child_process.spawn` 的子进程放进自己的 KILL_ON_JOB_CLOSE 作业，
+    // 根进程一死就被它自己清掉；必须用 `detached: true` 让子进程脱离，才能像真实 agy 的 MCP 子进程那样遗留，
+    // 否则即使关闭逻辑什么都不做测试也会通过（已用“临时禁用 terminate”的反向验证确认过这一点）。
+
+    #[cfg(windows)]
+    async fn process_alive(pid: u64) -> bool {
+        let mut command = crate::process::hidden_tokio_command("node");
+        command.args([
+            "-e",
+            &format!("try{{process.kill({pid},0);console.log('alive')}}catch(e){{console.log('dead')}}"),
+        ]);
+        let output = command.output().await.unwrap();
+        String::from_utf8_lossy(&output.stdout).trim() == "alive"
+    }
+
+    #[cfg(windows)]
+    async fn wait_until_dead(pid: u64) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if !process_alive(pid).await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// 根进程拉起一个长期存活且不读 stdin 的子进程，并通过通知帧告知其 PID。
+    #[cfg(windows)]
+    async fn spawn_process_tree_fixture(exit_when_stdin_ends: bool) -> (Arc<AcpClient>, u64) {
+        let exit = if exit_when_stdin_ends { "process.stdin.on('end',()=>process.exit(0));" } else { "" };
+        let script = format!(
+            "const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{{}},1000)'],{{stdio:'ignore',detached:true}});\
+             console.log(JSON.stringify({{jsonrpc:'2.0',method:'fixture/child',params:{{pid:c.pid}}}}));\
+             process.stdin.resume();{exit}"
+        );
+        let mut command = crate::process::hidden_tokio_command("node");
+        command
+            .args(["-e", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let (client, mut channels) = AcpClient::spawn_command(command).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(10), channels.updates.recv())
+            .await
+            .expect("应收到子进程 PID 通知")
+            .unwrap();
+        let pid = frame["params"]["pid"].as_u64().unwrap();
+        assert!(process_alive(pid).await, "关闭前子进程应在运行");
+        (client, pid)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn close_terminates_the_whole_process_tree() {
+        let (client, child_pid) = spawn_process_tree_fixture(false).await;
+        client.close().await;
+        assert!(wait_until_dead(child_pid).await, "强制关闭后根进程拉起的子进程也必须结束");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn graceful_close_waits_for_the_root_then_cleans_leftover_children() {
+        let (client, child_pid) = spawn_process_tree_fixture(true).await;
+        client.close_gracefully(Duration::from_secs(10)).await;
+        assert!(!client.is_live());
+        assert!(wait_until_dead(child_pid).await, "根进程自行退出后遗留的子进程必须被清理");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn graceful_close_falls_back_to_killing_the_tree_when_the_root_ignores_stdin_eof() {
+        // 根进程不会因 stdin 结束而退出：超时后必须强制结束整棵进程树，而不是一直挂着。
+        let (client, child_pid) = spawn_process_tree_fixture(false).await;
+        let started = std::time::Instant::now();
+        client.close_gracefully(Duration::from_millis(300)).await;
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert!(wait_until_dead(child_pid).await, "超时回退强杀后，子进程也必须结束");
     }
 
     // ---- 顺序屏障：客户端层（真实 stdout 读取任务 + 自定义消费者）----

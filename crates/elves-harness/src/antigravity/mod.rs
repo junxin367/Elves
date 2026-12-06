@@ -1,6 +1,7 @@
 //! Antigravity 会话执行后端：调用官方运行时与上游在线能力严格经官方 CLI 的 ACP（Agent Client Protocol）协议处理；
 //! 本地用户配置文件与本地已落盘对话转录按本机或所属 WSL 实例直接只读/安全写入（见 AGENTS.md）。
 
+mod agy_update;
 pub(crate) mod acp;
 mod checkpoints;
 mod elicitation;
@@ -12,6 +13,7 @@ pub(crate) mod queue;
 mod quota_identity;
 mod quota_tui;
 mod rewind_tui;
+mod runtime_reclaim;
 pub use rewind_tui::{AGY_STATUSLINE_SINK_ARG, run_agy_statusline_sink};
 mod steering;
 pub(crate) mod subagents;
@@ -48,6 +50,13 @@ const TRANSCRIPT_PROJECTION_VERSION: u8 = 11;
 const MAX_MAINTENANCE_BACKUPS: usize = 50;
 const MAX_MAINTENANCE_REASON_CHARS: usize = 256;
 const CATALOG_TTL: Duration = Duration::from_secs(300);
+// agy 更新（用户要求 2026-12-05：启动程序时更新一次，之后空闲时更新）：服务启动后延迟 20 秒开始；
+// 之后不再固定间隔轮询，由 `agy_update` 按各实例的下次到期时间决定休眠多久（检查间隔与空闲规则见该模块文档）。
+#[cfg(not(test))]
+const UPDATE_STARTUP_DELAY: Duration = Duration::from_secs(20);
+// 空闲会话进程回收（用户确认 2026-12-05：空闲 5 分钟、每实例最多 8 个，参数见 `runtime_reclaim::ReclaimPolicy`）：每 30 秒扫描一轮。
+#[cfg(not(test))]
+const RECLAIM_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 // 探测等待 available_commands_update 超时时仅短退避，不将假阴性固化 300s。
 const COMMAND_TIMEOUT_TTL: Duration = Duration::from_secs(15);
 // 用户要求（2026-12-02）：对齐 Claude 架构，Antigravity 会话发现改为纯本地只读逻辑（只读 `conversation_summaries.db`），
@@ -1230,6 +1239,71 @@ fn apply_waiting_requests(view: &mut Value, requests: Vec<Value>) {
     view["requests"] = json!(requests);
 }
 
+/// 参与自动更新的实例：已识别可接入，并且用户在「设置 → 会话实例」里显式启用。
+/// Antigravity 实例默认关闭，没启用的实例不替用户更新。
+fn update_targets(instances: &[super::instances::Instance], enabled: &[String]) -> Vec<EnvConfig> {
+    instances
+        .iter()
+        .filter(|instance| {
+            instance.backend == "antigravity"
+                && instance.ready
+                && enabled.iter().any(|id| *id == instance.id)
+        })
+        .map(|instance| EnvConfig {
+            distribution: instance.distribution.clone(),
+            user: instance.user.clone(),
+            executable: instance.executable.clone(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod update_target_tests {
+    use super::*;
+
+    fn instance(backend: &str, distribution: &str, ready: bool) -> super::super::instances::Instance {
+        let user = if distribution.is_empty() { "" } else { "tester" };
+        super::super::instances::Instance {
+            id: super::super::instances::id(backend, distribution, user),
+            backend: backend.into(),
+            label: String::new(),
+            environment_id: String::new(),
+            distribution: distribution.into(),
+            user: user.into(),
+            executable: "/usr/bin/agy".into(),
+            ready,
+            status: String::new(),
+            legacy_default: false,
+            connection_modes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_enabled_ready_antigravity_instances_are_updated() {
+        let enabled_local = instance("antigravity", "", true);
+        let enabled_wsl = instance("antigravity", "enabled-distro", true);
+        let disabled = instance("antigravity", "disabled-distro", true);
+        let not_ready = instance("antigravity", "broken-distro", false);
+        let claude = instance("claude", "", true);
+        let enabled_ids = vec![
+            enabled_local.id.clone(),
+            enabled_wsl.id.clone(),
+            not_ready.id.clone(),
+            claude.id.clone(),
+        ];
+        let targets = update_targets(
+            &[enabled_local, enabled_wsl, disabled, not_ready, claude],
+            &enabled_ids,
+        );
+        assert_eq!(
+            targets.iter().map(|config| config.distribution.as_str()).collect::<Vec<_>>(),
+            vec!["", "enabled-distro"],
+            "默认关闭（未启用）、尚未就绪和其他后端的实例都不能被更新"
+        );
+        assert!(update_targets(&[instance("antigravity", "", true)], &[]).is_empty());
+    }
+}
+
 struct ActiveRuntime {
     client: Arc<AcpClient>,
     native_session_id: String,
@@ -1631,6 +1705,109 @@ impl Antigravity {
                 service.drain_queues().await;
             }
         });
+        #[cfg(not(test))]
+        self.spawn_runtime_reclaimer(&runtime);
+        // 用户要求（2026-12-05）：启动程序时自动更新一次 agy，之后在实例空闲时再更新（详见 `agy_update`）。
+        // 单元测试里不启动，避免在开发机上真的执行 `agy update`；运维可设 `ELVES_AGY_UPDATE=off` 整体关闭。
+        #[cfg(not(test))]
+        if !std::env::var("ELVES_AGY_UPDATE").is_ok_and(|value| value.eq_ignore_ascii_case("off")) {
+            let weak = Arc::downgrade(self);
+            runtime.spawn(async move {
+                // 让服务先完成启动，不与启动期的探测争抢。
+                tokio::time::sleep(UPDATE_STARTUP_DELAY).await;
+                loop {
+                    let Some(service) = weak.upgrade() else {
+                        break;
+                    };
+                    if !service.is_accepting() {
+                        break;
+                    }
+                    let wait = service.run_update_pass().await;
+                    drop(service);
+                    tokio::time::sleep(wait).await;
+                }
+            });
+        }
+    }
+
+    /// 周期回收空闲的会话进程；单元测试里不启动，测试直接调用 `reclaim_runtimes`。
+    #[cfg(not(test))]
+    fn spawn_runtime_reclaimer(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
+        let weak = Arc::downgrade(self);
+        runtime.spawn(async move {
+            let policy = runtime_reclaim::ReclaimPolicy::default();
+            loop {
+                tokio::time::sleep(RECLAIM_SWEEP_INTERVAL).await;
+                let Some(service) = weak.upgrade() else {
+                    break;
+                };
+                if !service.is_accepting() {
+                    break;
+                }
+                service.reclaim_runtimes(&policy).await;
+            }
+        });
+    }
+
+    /// 一轮 agy 更新检查，返回调度器下次再看的等待时间。
+    /// 逐个实例用 `agy_update::check` 判断：没到期就记下剩余时间；到期但被挡住（有会话进程、刚用过、WSL 没运行）
+    /// 就稍后本地复查；可以更新的，先关闭该实例的额度监控（它会一直挡着更新）再执行 `agy update`。
+    #[cfg(not(test))]
+    async fn run_update_pass(self: &Arc<Self>) -> Duration {
+        let Some(controller) = self.controller.get().and_then(Weak::upgrade) else {
+            return agy_update::clamp_wait(None);
+        };
+        // 只更新用户在「设置 → 会话实例」里显式启用的实例，默认关闭的不替用户更新。
+        let enabled = controller.shared_settings.enabled_antigravity_instance_ids().await;
+        if enabled.is_empty() {
+            return agy_update::clamp_wait(None);
+        }
+        let environments = super::preferences::detect(&controller.state_dir, false).await;
+        let configs = update_targets(&super::instances::catalog(&environments), &enabled);
+        // 只有存在到期的 WSL 实例时才查询运行中的发行版，避免白白启动 wsl.exe。
+        let running = if configs
+            .iter()
+            .any(|config| !config.is_local() && agy_update::is_due(config))
+        {
+            super::preferences::running_wsl_distributions().await
+        } else {
+            Vec::new()
+        };
+        let mut earliest: Option<Duration> = None;
+        for config in &configs {
+            if !self.is_accepting() {
+                break;
+            }
+            let gate = agy_update::check(config, &running);
+            let mut wake = gate.wake_after();
+            if let agy_update::Gate::Ready(trigger) = gate {
+                let instance_id = config.instance_id();
+                self.quota_tui.close_instance(&instance_id).await;
+                match agy_update::try_update(config, trigger).await {
+                    Some(outcome) => {
+                        if outcome == agy_update::UpdateOutcome::Updated {
+                            self.invalidate_version_caches(&instance_id).await;
+                        }
+                        // 更新（或失败退避）已经改写了下次时间，下一轮再看。
+                        wake = agy_update::clamp_wait(None);
+                    }
+                    // 辅助进程恰好占着租约，没抢到写租约，稍后重试。
+                    None => {}
+                }
+            }
+            earliest = Some(earliest.map_or(wake, |current| current.min(wake)));
+        }
+        agy_update::clamp_wait(earliest)
+    }
+
+    /// agy 更新成功后，按版本缓存的模型目录和命令清单作废，下次使用时重新探测。
+    #[cfg(not(test))]
+    async fn invalidate_version_caches(&self, instance_id: &str) {
+        self.catalogs.lock().await.remove(instance_id);
+        self.command_catalogs
+            .lock()
+            .await
+            .retain(|(instance, _), _| instance != instance_id);
     }
 
     fn is_accepting(&self) -> bool {
@@ -1644,6 +1821,11 @@ impl Antigravity {
 
     pub(crate) async fn release(self: &Arc<Self>) {
         self.accepting.store(false, Ordering::Release);
+        // 正在执行的 `agy update` 随服务退出会被结束；给它有限的时间收尾，避免恰好在替换文件时被打断。
+        // 单元测试里不等：更新状态是进程级全局的，并行用例的假更新会把无关的关停用例拖慢；
+        // 等待逻辑本身由 `agy_update` 的单测覆盖。
+        #[cfg(not(test))]
+        let _ = agy_update::wait_for_running_updates(Duration::from_secs(10)).await;
         self.quota_tui.close().await;
         let _gate = self.lifecycle_gate.write().await;
         let active: Vec<Arc<ActiveRuntime>> =
@@ -1874,6 +2056,8 @@ impl Antigravity {
                 connection_modes: vec![],
             });
         }
+        // 用户要求（2026-12-05）：agy 更新不向用户显示任何提示（更新中、成功、失败都不显示），只写诊断日志，
+        // 所以这里不要把更新状态拼进实例状态；后续如需交互由用户另行设计。
     }
 
     async fn linux_cwd(config: &EnvConfig, cwd: &str) -> anyhow::Result<String> {
@@ -2491,7 +2675,7 @@ impl Antigravity {
         tokio::spawn(async move {
             let _guard = guard;
             let (client, mut channels) =
-                AcpClient::spawn(&config_owned, &probe_cwd, &linux_cwd, None, false, None).await?;
+                AcpClient::spawn_helper(&config_owned, &probe_cwd, &linux_cwd, None, false, None).await?;
             let mut temp_session_id: Option<String> = None;
             let outcome = async {
                 let init = client.initialize().await?;

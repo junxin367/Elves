@@ -550,6 +550,8 @@ struct RewindTerminal {
     directory: tempfile::TempDir,
     #[cfg(windows)]
     job: ProcessJob,
+    /// 回退终端存活期间登记在 `agy_update` 里，`agy update` 看到它在运行就让路（见 `agy_update`）。
+    _lease: super::agy_update::AgyProcessLease,
 }
 
 impl RewindTerminal {
@@ -560,6 +562,7 @@ impl RewindTerminal {
         cwd: &str,
         linux_cwd: &str,
     ) -> anyhow::Result<Self> {
+        let lease = super::agy_update::lease(config);
         let directory = tempfile::Builder::new()
             .prefix("elves-agy-rewind-")
             .tempdir()?;
@@ -653,6 +656,7 @@ impl RewindTerminal {
             directory,
             #[cfg(windows)]
             job,
+            _lease: lease,
         })
     }
 

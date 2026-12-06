@@ -202,6 +202,18 @@ impl Pool {
         }
     }
 
+    /// 只关闭指定实例的额度监控，不影响池本身：下一次刷新会按需重建。
+    /// 监控终端是长期存活的 agy 进程（页面可见时每分钟刷新，空闲 3 分钟才退出），会一直让 `agy update` 让路，
+    /// 所以 `agy update` 前要先关掉它；它只是只读额度的辅助进程，重建不丢任何用户状态。
+    pub(super) async fn close_instance(&self, instance_id: &str) {
+        let monitor = self.monitors.lock().await.remove(instance_id);
+        if let Some(monitor) = monitor {
+            monitor.stop.store(true, Ordering::Release);
+            let _ = monitor.sender.send(Request::Stop);
+            monitor.close().await;
+        }
+    }
+
     pub(super) async fn close(&self) {
         self.closed.store(true, Ordering::Release);
         let monitors = std::mem::take(&mut *self.monitors.lock().await);
@@ -267,6 +279,59 @@ fn start(config: EnvConfig, scope: String) -> anyhow::Result<Monitor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 造一个只登记 agy 进程、收到停止请求才退出的监控，模拟真实监控终端对更新的挡路。
+    fn fake_monitor(config: &EnvConfig) -> Monitor {
+        let lease = super::super::agy_update::lease_helper(config);
+        let (sender, receiver) = mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let thread_alive = alive.clone();
+        let thread = std::thread::spawn(move || {
+            let _lease = lease;
+            let _alive = WorkerAlive(thread_alive);
+            while let Ok(request) = receiver.recv() {
+                if matches!(request, Request::Stop) {
+                    break;
+                }
+            }
+        });
+        Monitor {
+            config: config.clone(),
+            scope: String::new(),
+            sender,
+            stop: Arc::new(AtomicBool::new(false)),
+            alive,
+            thread: Some(thread),
+        }
+    }
+
+    #[tokio::test]
+    async fn close_instance_releases_only_that_instances_update_lease() {
+        let target = EnvConfig {
+            distribution: "quota-close-target".into(),
+            user: "tester".into(),
+            executable: "/home/tester/.local/bin/agy".into(),
+        };
+        let other = EnvConfig {
+            distribution: "quota-close-other".into(),
+            ..target.clone()
+        };
+        let pool = Pool::default();
+        pool.monitors.lock().await.insert(target.instance_id(), fake_monitor(&target));
+        pool.monitors.lock().await.insert(other.instance_id(), fake_monitor(&other));
+        assert!(super::super::agy_update::in_use(&target), "额度监控登记着 agy 进程，更新会让路");
+
+        pool.close_instance(&target.instance_id()).await;
+
+        assert!(!super::super::agy_update::in_use(&target), "关闭后该实例可以更新");
+        assert!(super::super::agy_update::in_use(&other), "其他实例的监控不受影响");
+        assert!(!pool.closed.load(Ordering::Acquire), "不是整体关闭，池仍然可用");
+        // 重复关闭、关闭不存在的实例都不能出错。
+        pool.close_instance(&target.instance_id()).await;
+        pool.close_instance("antigravity:wsl:never-created").await;
+        pool.close().await;
+        assert!(!super::super::agy_update::in_use(&other));
+    }
 
     #[test]
     fn quota_terminal_accepts_only_authenticated_idle_empty_sessions() {
@@ -1329,9 +1394,13 @@ struct Terminal {
     ready: bool,
     #[cfg(windows)]
     job: ProcessJob,
+    /// 额度终端存活期间登记在 `agy_update` 里，`agy update` 看到它在运行就让路（见 `agy_update`）。
+    _lease: super::agy_update::AgyProcessLease,
 }
 impl Terminal {
     fn start(config: &EnvConfig) -> anyhow::Result<Self> {
+        // 额度监控是后台辅助进程：不算会话活动，更新前由调度器关闭它。
+        let lease = super::agy_update::lease_helper(config);
         let builder = tempfile::Builder::new()
             .prefix("elves-agy-quota-")
             .to_owned();
@@ -1426,6 +1495,7 @@ impl Terminal {
             ready: false,
             #[cfg(windows)]
             job,
+            _lease: lease,
         })
     }
 
@@ -1828,6 +1898,10 @@ pub(super) struct ProcessJob(windows::Win32::Foundation::HANDLE);
 // SAFETY: Windows Job Object 内核句柄无线程亲和性，且由 ProcessJob 独占所有权并在 Drop 中统一关闭。
 #[cfg(windows)]
 unsafe impl Send for ProcessJob {}
+// SAFETY: 句柄只通过 `&self` 调用 `TerminateJobObject`（内核保证可被多个线程并发调用）；创建只发生在 `attach`，关闭只发生在 `Drop`。
+// `AcpClient` 放在 `Arc` 里跨线程共享并持有该句柄，需要 `Sync`。
+#[cfg(windows)]
+unsafe impl Sync for ProcessJob {}
 #[cfg(windows)]
 impl ProcessJob {
     pub(super) fn attach(process: Option<std::os::windows::io::RawHandle>) -> anyhow::Result<Self> {
