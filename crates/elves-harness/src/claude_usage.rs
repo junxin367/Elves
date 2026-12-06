@@ -96,6 +96,56 @@ fn sanitize_subscription_type(raw: Option<&str>) -> Option<String> {
     }
 }
 
+/// 用户要求（CLAUDE-001，2026-12-06）：底栏没有额度时必须能查清原因，而前台按 12-01 的约定继续静默。
+/// 产品规范要求把异常详情写入后台诊断日志，此前只有 CLI 调用失败（`claude.quota_query_failed`）会写，
+/// “CLI 明确不提供额度”与“CLI 返回了订阅却没有完整窗口”两种成功返回都不留痕，无法区分。
+/// 这里只提取判断所需的形状：不含邮箱、百分比、重置时间，也不含原始 CLI 返回。
+fn quota_state_diagnostic(value: &Value, account_email_known: bool, local: bool) -> Value {
+    let limits = &value["rate_limits"];
+    let has_window = |key: &str| {
+        limits[key]
+            .get("used_percentage")
+            .or_else(|| limits[key].get("utilization"))
+            .and_then(Value::as_f64)
+            .is_some()
+    };
+    json!({
+        "rateLimitsAvailable": value["rate_limits_available"],
+        "subscriptionType": sanitize_subscription_type(value["subscription_type"].as_str()),
+        "rateLimits": if limits.is_null() { "null" } else if limits.is_object() { "object" } else { "other" },
+        "hasFiveHour": has_window("five_hour"),
+        "hasSevenDay": has_window("seven_day"),
+        "accountEmailKnown": account_email_known,
+        "local": local,
+    })
+}
+
+/// 每个实例同一种状态只记录一次（状态或形状变化才再记），恢复完整额度后清除，下次再出现会重新记录；
+/// 否则 60 秒一次的自动刷新会把同一条日志写满。
+fn log_quota_state_change(instance: &str, query_error: &Value, diagnostic: &Value) {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    let last = LAST.get_or_init(Default::default);
+    let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let event = match query_error["kind"].as_str() {
+        Some("unsupported") => "claude.quota_unsupported",
+        Some("incomplete") => "claude.quota_incomplete",
+        // 没有成功返回的状态（查询失败）已由调用处记录；成功且完整时清除，使下次异常重新留痕。
+        _ => {
+            last.remove(instance);
+            return;
+        }
+    };
+    let signature = format!("{event}:{diagnostic}");
+    if last.get(instance) == Some(&signature) {
+        return;
+    }
+    last.insert(instance.to_owned(), signature);
+    let mut detail = diagnostic.clone();
+    detail["instanceId"] = json!(instance);
+    let _ = crate::diagnostic_log::append_diagnostic_log(event, detail);
+}
+
 fn account_scope_from_value(account: &Value) -> (Option<String>, Option<String>) {
     let email = normalize_account_email(account["email"].as_str()).map(|s| s.to_lowercase());
     let scope = email.as_ref().map(|e| {
@@ -789,6 +839,7 @@ impl Claude {
         let mut observed_ok = false;
         let mut observed_email = None;
         let mut observed_tier = None;
+        let mut state_diagnostic = Value::Null;
         crate::cache::load(crate::cache::Kind::ClaudeQuota);
         let usage = match native_usage(config, |account| {
             scope = Some(self.bind_quota_account(config, account, early));
@@ -800,6 +851,8 @@ impl Claude {
                 observed_email = account_email.clone();
                 observed_tier = sanitize_subscription_type(value["subscription_type"].as_str());
                 unavailable = value["rate_limits_available"] == false;
+                state_diagnostic =
+                    quota_state_diagnostic(&value, account_email.is_some(), config.is_local());
                 if unavailable { query_error = crate::cache::failure("unsupported", "所属 Claude CLI 未提供当前授权的额度信息"); }
                 let mut usage =
                     normalize_usage_with_account(&value, now_ms(), account_email.as_deref());
@@ -833,6 +886,10 @@ impl Claude {
         };
         if query_error.is_null() && !crate::quota_snapshot::complete(&usage) {
             query_error = crate::cache::failure("incomplete", "所属 Claude CLI 没有返回同次完整的 5h / 7d 额度，已保留上次记录");
+        }
+        // 只在 CLI 成功返回时记录“不提供/不完整”；调用失败已在上面的 Err 分支写 `claude.quota_query_failed`。
+        if observed_ok {
+            log_quota_state_change(&instance, &query_error, &state_diagnostic);
         }
         Ok(self
             .finalize_account_usage(
@@ -1040,21 +1097,53 @@ impl Claude {
         }
         // 公开价格表由 public_prices.rs 统一下载与缓存（24 小时刷新，失败沿用旧表并 5 分钟后重试）。
         let prices = crate::public_prices::load(&self.directory).await;
-        let metrics = local_metrics(config, active_windows, &prices)
-            .await
-            .unwrap_or(Value::Null);
+        let metrics = match local_metrics(config, active_windows, &prices).await {
+            Ok(value) => value,
+            Err(failure) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "claude.local_usage_stats_failed",
+                    json!({ "instanceId": instance, "error": format!("{failure:#}") }),
+                );
+                Value::Null
+            }
+        };
         // 失败只让详情显示未知；不清空原生额度，不阻断会话或反复启动扫描，也不覆盖同窗口已保留的统计。
         let succeeded = ["fiveHour", "sevenDay"]
             .iter()
             .any(|key| metrics[*key].is_object());
         let mut cache = self.local_usage_cache.lock().await;
-        let retained = if succeeded {
-            Some((now_ms(), metrics.clone()))
+        let previous = cache
+            .get(&instance)
+            .filter(|cached| cached.config == *config && cached.windows == cache_key)
+            .and_then(|cached| cached.retained.clone());
+        let retained_previous = previous
+            .as_ref()
+            .filter(|(collected, _)| within_retention(Some(*collected)))
+            .and_then(|(collected, old)| {
+                filter_retained_local_metrics(old).map(|filtered| (*collected, filtered))
+            });
+        let merged_metrics = if succeeded {
+            // 当 5h 过期仅重扫 7d 时，将新结果并入仍在留存期内的同 cache_key 保留对象，避免擦除旧 5h 记录，
+            // 同时逐窗口校验 observedAtMs 留存期，绝不为超 72h 的旧窗口无限续命。
+            let mut merged = retained_previous
+                .as_ref()
+                .map(|(_, old)| old.clone())
+                .unwrap_or_else(|| json!({}));
+            if let (Some(dst), Some(src)) = (merged.as_object_mut(), metrics.as_object()) {
+                for (k, v) in src {
+                    if v.is_object() {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            merged
         } else {
-            cache
-                .get(&instance)
-                .filter(|cached| cached.config == *config && cached.windows == cache_key)
-                .and_then(|cached| cached.retained.clone())
+            Value::Null
+        };
+        let retained = if succeeded {
+            Some((now_ms(), merged_metrics.clone()))
+        } else {
+            retained_previous
         };
         cache.insert(
             instance,
@@ -1066,7 +1155,7 @@ impl Claude {
             },
         );
         if succeeded {
-            metrics
+            merged_metrics
         } else {
             retained.map_or(Value::Null, |(_, metrics)| metrics)
         }
@@ -1076,11 +1165,30 @@ impl Claude {
         let cache = self.local_usage_cache.lock().await;
         let cached = cache.get(&config.instance_id())?;
         let (collected, metrics) = cached.retained.as_ref()?;
-        (cached.config == *config
-            && cached.windows == metrics_scope(usage,&local_windows(usage))
-            && within_retention(Some(*collected)))
-        .then(|| metrics.clone())
+        if cached.config != *config
+            || cached.windows != metrics_scope(usage, &local_windows(usage))
+            || !within_retention(Some(*collected))
+        {
+            return None;
+        }
+        // 逐窗口复核 observedAtMs 留存期，避免 7d 刷新抬高外层 collected 后把已超 72h 的旧 5h 续命。
+        filter_retained_local_metrics(metrics)
     }
+}
+
+fn filter_retained_local_metrics(metrics: &Value) -> Option<Value> {
+    let map = metrics.as_object()?;
+    let filtered: serde_json::Map<String, Value> = map
+        .iter()
+        .filter(|(_, v)| {
+            v.is_object()
+                && v["observedAtMs"]
+                    .as_u64()
+                    .is_none_or(|at| within_retention(Some(at)))
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!filtered.is_empty()).then_some(Value::Object(filtered))
 }
 
 fn claude_cache_cooldown(cached: &CachedUsage, manual_refresh: bool) -> Duration {
@@ -1209,30 +1317,84 @@ async fn local_metrics(
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
     let mut writer = child.stdin.take().context("本地额度采集输入不可用")?;
     let mut reader = child.stdout.take().context("本地额度采集输出不可用")?;
+    let mut stderr = child.stderr.take().context("本地额度采集错误流不可用")?;
     let value = tokio::time::timeout(Duration::from_secs(16), async {
-        let request = json!({"nowMs":now_ms(),"windows":windows,"prices":prices});
-        writer.write_all(&serde_json::to_vec(&request)?).await?;
-        writer.shutdown().await?;
-        drop(writer);
-        let mut bytes = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(
-            &mut tokio::io::AsyncReadExt::take(&mut reader, 32 * 1024 + 1),
-            &mut bytes,
-        )
-        .await?;
-        anyhow::ensure!(bytes.len() <= 32 * 1024, "本地额度采集响应过大");
-        anyhow::ensure!(child.wait().await?.success(), "本地额度采集未完成");
-        let value: Value = serde_json::from_slice(&bytes)?;
+        let request_bytes = serde_json::to_vec(&json!({
+            "nowMs": now_ms(),
+            "windows": windows,
+            "prices": prices,
+        }))?;
+        // 并发驱动 stdin 写入、stdout 读取与 stderr 排空：
+        // - 避免 WSL 登录脚本打印 >4 KiB 横幅时与数 MB prices 写入互相阻塞引发 16s 管道死锁；
+        // - write_in 容忍 BrokenPipe 以继续收集子进程 stderr 诊断与退出码；
+        // - read_out 一旦超过 64 KiB 立即返回 Err 触发 try_join! 取消其他分支并通过 kill_on_drop 结束子进程。
+        let write_in = async move {
+            match writer.write_all(&request_bytes).await {
+                Ok(()) => {
+                    let _ = writer.shutdown().await;
+                    Ok::<(), anyhow::Error>(())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                Err(err) => Err(err.into()),
+            }
+        };
+        let read_out = async move {
+            let mut bytes = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(
+                &mut tokio::io::AsyncReadExt::take(&mut reader, 64 * 1024 + 1),
+                &mut bytes,
+            )
+            .await?;
+            anyhow::ensure!(bytes.len() <= 64 * 1024, "本地额度采集响应过大");
+            Ok::<Vec<u8>, anyhow::Error>(bytes)
+        };
+        let read_err = async move {
+            let mut bytes = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(
+                &mut tokio::io::AsyncReadExt::take(&mut stderr, 4 * 1024),
+                &mut bytes,
+            )
+            .await;
+            // 读完前 4 KiB 诊断文本后继续排空剩余 stderr 至 EOF，避免子进程写满 OS 管道缓冲区阻塞 wait。
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            Ok::<Vec<u8>, anyhow::Error>(bytes)
+        };
+        let (_, bytes, err_bytes) = tokio::try_join!(write_in, read_out, read_err)?;
+        let status = child.wait().await?;
+        anyhow::ensure!(
+            status.success(),
+            "本地额度采集未完成（{status}）：{}",
+            String::from_utf8_lossy(&err_bytes).trim()
+        );
+        let value = parse_local_metrics_stdout(&bytes)?;
         anyhow::ensure!(value.is_object(), "本地额度采集响应无效");
         Ok::<Value, anyhow::Error>(value)
     })
     .await??;
     Ok(value)
+}
+
+const LOCAL_METRICS_SENTINEL: &str = "__CODEX_ELVES_CLAUDE_USAGE_STATS__";
+
+/// 按哨兵前缀解析 WSL Python 额度账本输出，免疫登录 Shell `.profile` / 无换行横幅及非 UTF-8 噪声；
+/// 兼容直接输出纯 JSON 的旧测试夹具。
+fn parse_local_metrics_stdout(bytes: &[u8]) -> anyhow::Result<Value> {
+    let text = String::from_utf8_lossy(bytes);
+    let parsed: Value = if let Some((_, after)) = text.rsplit_once(LOCAL_METRICS_SENTINEL) {
+        let line = after.lines().next().unwrap_or("").trim();
+        serde_json::from_str(line).context("本地额度采集哨兵 JSON 解析失败")?
+    } else {
+        serde_json::from_str(text.trim()).context("本地额度采集 JSON 解析失败")?
+    };
+    if !parsed.is_object() {
+        anyhow::bail!("本地额度采集输出不是 JSON 对象");
+    }
+    Ok(parsed)
 }
 
 async fn native_usage(config: &WslConfig,on_identity:impl FnOnce(&Value)) -> anyhow::Result<(Value, Option<String>)> {
@@ -2470,5 +2632,61 @@ mod tests {
         assert_eq!(recovered["accountScope"].as_str(), Some(scope.as_str()));
         assert_eq!(recovered["usage"]["accountEmail"], "persist2@example.test");
         assert_eq!(recovered["usage"]["subscriptionType"], "max");
+    }
+
+    #[test]
+    fn parse_local_metrics_stdout_skips_profile_noise_via_sentinel() {
+        let noisy = "Welcome to Ubuntu 24.04\nproxy enabled\n__CODEX_ELVES_CLAUDE_USAGE_STATS__{\"fiveHour\":{\"usedTokens\":420,\"usedCostUsd\":0.12}}\n";
+        let parsed = parse_local_metrics_stdout(noisy.as_bytes()).expect("哨兵后的 JSON 应能穿透登录横幅解析");
+        assert_eq!(parsed["fiveHour"]["usedTokens"], 420);
+        assert_eq!(parsed["fiveHour"]["usedCostUsd"], 0.12);
+
+        // 无哨兵但为纯 JSON 对象时仍兼容旧输出格式。
+        let legacy = "{\"sevenDay\":{\"usedTokens\":100}}\n";
+        let legacy_parsed = parse_local_metrics_stdout(legacy.as_bytes()).unwrap();
+        assert_eq!(legacy_parsed["sevenDay"]["usedTokens"], 100);
+
+        // 损坏输出返回 Err，不得伪造 0。
+        assert!(parse_local_metrics_stdout(b"banner only\nnot json\n").is_err());
+        assert!(parse_local_metrics_stdout(b"__CODEX_ELVES_CLAUDE_USAGE_STATS__[1,2,3]\n").is_err());
+    }
+
+    /// 用户要求（CLAUDE-001）：额度缺失的两种“成功返回”要能在诊断日志里区分，且日志不含账号、比例和重置时间。
+    #[test]
+    fn quota_state_diagnostic_distinguishes_unsupported_from_incomplete_without_sensitive_values() {
+        // 1) CLI 明确不提供额度（API Key / 第三方中转等认证方式）。
+        let unsupported = quota_state_diagnostic(
+            &json!({"rate_limits_available":false,"subscription_type":null,"rate_limits":null}),
+            false,
+            false,
+        );
+        assert_eq!(unsupported["rateLimitsAvailable"], false);
+        assert_eq!(unsupported["rateLimits"], "null");
+        assert!(unsupported["subscriptionType"].is_null());
+        // 2) 有订阅、声明可用，但窗口为空——截图里“有订阅却没有额度”的形状，必须能与上一种区分。
+        let empty = quota_state_diagnostic(
+            &json!({"rate_limits_available":true,"subscription_type":"pro","rate_limits":null}),
+            true,
+            false,
+        );
+        assert_eq!(empty["rateLimitsAvailable"], true);
+        assert_eq!(empty["subscriptionType"], "pro");
+        assert_eq!(empty["rateLimits"], "null");
+        assert_eq!(empty["hasFiveHour"], false);
+        assert_eq!(empty["hasSevenDay"], false);
+        // 3) 只有一个窗口：记录缺的是哪个。
+        let one = quota_state_diagnostic(
+            &json!({"rate_limits_available":true,"subscription_type":"max",
+                "rate_limits":{"five_hour":{"utilization":37,"resets_at":"2026-12-06T14:00:00+00:00"},"seven_day":null}}),
+            true,
+            true,
+        );
+        assert_eq!(one["rateLimits"], "object");
+        assert_eq!(one["hasFiveHour"], true);
+        assert_eq!(one["hasSevenDay"], false);
+        assert_eq!(one["local"], true);
+        // 4) 不泄露：不含比例、重置时间、邮箱。
+        let text = one.to_string();
+        assert!(!text.contains("37") && !text.contains("2026-12-06") && !text.contains('@'), "{text}");
     }
 }

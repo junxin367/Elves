@@ -141,6 +141,15 @@ impl CodexHarness {
             })
     }
 
+    /// 只读获取当前活跃 Codex 连接实际使用的 `CODEX_HOME`（绝不冷启动引擎）。
+    /// 未连接时的 `settings.json` 回退解析放在阻塞池中执行，避免阻塞异步线程或扩大调用方 async 状态机栈帧。
+    pub async fn live_codex_home_dir(&self) -> Option<PathBuf> {
+        self.runtime
+            .existing_task_connection()
+            .await
+            .and_then(|connection| connection.codex_home.clone())
+    }
+
     async fn manual_compaction_cache_valid(&self, id: &str, current_model: &str) -> bool {
         let first_token = self.session_first_token(id).await;
         let attached = self.any_side(id).await;

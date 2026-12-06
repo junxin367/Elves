@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -110,6 +110,9 @@ pub(super) struct SideThread {
     naming_prompt: Option<String>,
     default_title: bool,
     pub metrics: CodexSideMetrics,
+    // 有界 FIFO 记录压缩轮次 ID（含独立 /compact 与仅含 contextCompaction 的新版轮次），
+    // 使压缩触发的 tokenUsage 推进侧边基线且不覆写聊天轮 round 或误判为 usage gap。
+    standalone_compaction_turns: VecDeque<String>,
     pub closed: bool,
     pub expired: bool,
     pub closing: bool,
@@ -138,6 +141,7 @@ mod tests {
             naming_prompt: None,
             default_title: true,
             metrics: CodexSideMetrics::default(),
+            standalone_compaction_turns: VecDeque::new(),
             closed: false,
             expired: false,
             closing: false,
@@ -430,6 +434,203 @@ mod tests {
             assert!(projection.sides.threads["side"].closed);
         }
     }
+
+    #[test]
+    fn harness_service_side_standalone_compaction_late_usage_and_extra_model_items() {
+        let mut side = side();
+        // 1. 首轮产生正常输出（通过新增识别的 imageView 条目），随后 turn/completed 到达，
+        //    再收到同一轮迟到的最终 tokenUsage，必须被正常接收并保留 turnStartedAtMs / turnCompletedAtMs。
+        side.observe(&json!({
+            "method": "turn/started",
+            "params": {"threadId": "side", "turn": {"id": "turn-1", "status": "inProgress", "turnStartedAtMs": 1000}}
+        }));
+        side.observe(&json!({
+            "method": "item/completed",
+            "params": {"threadId": "side", "turnId": "turn-1", "item": {"id": "img-1", "type": "imageView"}}
+        }));
+        side.observe(&json!({
+            "method": "turn/completed",
+            "params": {"threadId": "side", "turn": {"id": "turn-1", "status": "completed", "turnCompletedAtMs": 2000}}
+        }));
+        assert_eq!(side.turns[0]["turnStartedAtMs"], 1000);
+        assert_eq!(side.turns[0]["turnCompletedAtMs"], 2000);
+        side.observe(&json!({
+            "method": "thread/tokenUsage/updated",
+            "emittedAtMs": 2050,
+            "params": {
+                "threadId": "side",
+                "turnId": "turn-1",
+                "tokenUsage": {
+                    "total": {"inputTokens": 1000, "cachedInputTokens": 200, "outputTokens": 100, "totalTokens": 1100},
+                    "last": {"inputTokens": 1000, "cachedInputTokens": 200, "outputTokens": 100, "totalTokens": 1100}
+                }
+            }
+        }));
+        let m1 = side.metrics.value(&side.turns, None);
+        assert_eq!(m1["turnTokens"], 1100);
+        assert_eq!(m1["totalTokens"], 1100);
+
+        // 2. 独立 /compact 轮次（不在 side.turns 中）发出 contextCompaction 及 tokenUsage：
+        //    必须通过 observe_standalone_compaction 推进基线，绝不导致下一轮出现永久 usage gap。
+        side.observe(&json!({
+            "method": "item/started",
+            "params": {"threadId": "side", "turnId": "compact-turn", "item": {"id": "c1", "type": "contextCompaction"}}
+        }));
+        side.observe(&json!({
+            "method": "thread/tokenUsage/updated",
+            "emittedAtMs": 3000,
+            "params": {
+                "threadId": "side",
+                "turnId": "compact-turn",
+                "tokenUsage": {
+                    "total": {"inputTokens": 1300, "cachedInputTokens": 200, "outputTokens": 150, "totalTokens": 1450},
+                    "last": {"inputTokens": 300, "cachedInputTokens": 0, "outputTokens": 50, "totalTokens": 350}
+                }
+            }
+        }));
+
+        // 3. 压缩后新轮使用 collabToolCall 触发模型输出并上报 tokenUsage，totalTokens 必须连续完整（1450 + 500 = 1950）。
+        side.observe(&json!({
+            "method": "turn/started",
+            "params": {"threadId": "side", "turn": {"id": "turn-2", "status": "inProgress"}}
+        }));
+        side.observe(&json!({
+            "method": "item/completed",
+            "params": {"threadId": "side", "turnId": "turn-2", "item": {"id": "co-1", "type": "collabToolCall"}}
+        }));
+        side.observe(&json!({
+            "method": "thread/tokenUsage/updated",
+            "emittedAtMs": 4000,
+            "params": {
+                "threadId": "side",
+                "turnId": "turn-2",
+                "tokenUsage": {
+                    "total": {"inputTokens": 1700, "cachedInputTokens": 300, "outputTokens": 250, "totalTokens": 1950},
+                    "last": {"inputTokens": 400, "cachedInputTokens": 100, "outputTokens": 100, "totalTokens": 500}
+                }
+            }
+        }));
+        let m2 = side.metrics.value(&side.turns, None);
+        assert_eq!(m2["turnTokens"], 500);
+        assert_eq!(m2["totalTokens"], 1950);
+        assert!(m2["totalIncomplete"].is_null());
+
+        // 4. 新版 Codex 带 turn/started 的纯压缩轮次不得覆写聊天轮 round。
+        side.observe(&json!({
+            "method": "turn/started",
+            "params": {"threadId": "side", "turn": {"id": "compact-v2", "status": "inProgress"}}
+        }));
+        side.observe(&json!({
+            "method": "item/started",
+            "params": {"threadId": "side", "turnId": "compact-v2", "item": {"id": "c2", "type": "contextCompaction"}}
+        }));
+        side.observe(&json!({
+            "method": "thread/tokenUsage/updated",
+            "emittedAtMs": 4500,
+            "params": {
+                "threadId": "side",
+                "turnId": "compact-v2",
+                "tokenUsage": {
+                    "total": {"inputTokens": 1800, "cachedInputTokens": 300, "outputTokens": 270, "totalTokens": 2070},
+                    "last": {"inputTokens": 100, "cachedInputTokens": 0, "outputTokens": 20, "totalTokens": 120}
+                }
+            }
+        }));
+        let m_after_cp2 = side.metrics.value(&side.turns, None);
+        assert_eq!(m_after_cp2["turnId"], "turn-2", "纯压缩轮不得覆写聊天轮 round");
+        assert_eq!(m_after_cp2["totalTokens"], 2070);
+
+        // 5. turn-2 完成并立即排队切入 turn-3 后，turn-3 尚无 tokenUsage 时 turn-2 的迟到帧应补全 turn-2 明细；
+        //    待 turn-3 产出 tokenUsage 切换 round 后，turn-2 再迟到则仅推进基线不覆写 turn-3。
+        side.observe(&json!({
+            "method": "turn/completed",
+            "params": {"threadId": "side", "turn": {"id": "turn-2", "status": "completed"}}
+        }));
+        side.observe(&json!({
+            "method": "turn/started",
+            "params": {"threadId": "side", "turn": {"id": "turn-3", "status": "inProgress"}}
+        }));
+        side.observe(&json!({
+            "method": "item/completed",
+            "params": {"threadId": "side", "turnId": "turn-3", "item": {"id": "m3", "type": "agentMessage"}}
+        }));
+        side.observe(&json!({
+            "method": "thread/tokenUsage/updated",
+            "emittedAtMs": 4800,
+            "params": {
+                "threadId": "side",
+                "turnId": "turn-2",
+                "tokenUsage": {
+                    "total": {"inputTokens": 1900, "cachedInputTokens": 300, "outputTokens": 300, "totalTokens": 2200},
+                    "last": {"inputTokens": 100, "cachedInputTokens": 0, "outputTokens": 30, "totalTokens": 130}
+                }
+            }
+        }));
+        let m2_before_t3 = side.metrics.value(&side.turns, None);
+        assert_eq!(m2_before_t3["turnId"], "turn-2");
+        assert_eq!(m2_before_t3["turnTokens"], 630, "新轮尚无用量时上一轮迟到步须补全本轮明细");
+        assert_eq!(m2_before_t3["totalTokens"], 2200);
+        side.observe(&json!({
+            "method": "thread/tokenUsage/updated",
+            "emittedAtMs": 5000,
+            "params": {
+                "threadId": "side",
+                "turnId": "turn-3",
+                "tokenUsage": {
+                    "total": {"inputTokens": 2200, "cachedInputTokens": 350, "outputTokens": 400, "totalTokens": 2600},
+                    "last": {"inputTokens": 300, "cachedInputTokens": 50, "outputTokens": 100, "totalTokens": 400}
+                }
+            }
+        }));
+        // turn-3 已建立 round 后，turn-2 若再迟到一帧，仅推进基线不覆写 turn-3。
+        side.observe(&json!({
+            "method": "thread/tokenUsage/updated",
+            "emittedAtMs": 5100,
+            "params": {
+                "threadId": "side",
+                "turnId": "turn-2",
+                "tokenUsage": {
+                    "total": {"inputTokens": 2250, "cachedInputTokens": 350, "outputTokens": 420, "totalTokens": 2670},
+                    "last": {"inputTokens": 50, "cachedInputTokens": 0, "outputTokens": 20, "totalTokens": 70}
+                }
+            }
+        }));
+        let m3 = side.metrics.value(&side.turns, None);
+        assert_eq!(m3["turnId"], "turn-3");
+        assert_eq!(m3["turnTokens"], 400);
+        assert_eq!(m3["totalTokens"], 2670);
+        assert!(m3["totalIncomplete"].is_null());
+
+        // 6. retry_side 无 userMessage 但触发自动压缩后再产出 agentMessage 时，仍须作为正常聊天轮更新 round。
+        side.observe(&json!({
+            "method": "turn/started",
+            "params": {"threadId": "side", "turn": {"id": "retry-4", "status": "inProgress"}}
+        }));
+        side.observe(&json!({
+            "method": "item/started",
+            "params": {"threadId": "side", "turnId": "retry-4", "item": {"id": "c4", "type": "contextCompaction"}}
+        }));
+        side.observe(&json!({
+            "method": "item/completed",
+            "params": {"threadId": "side", "turnId": "retry-4", "item": {"id": "m4", "type": "agentMessage"}}
+        }));
+        side.observe(&json!({
+            "method": "thread/tokenUsage/updated",
+            "emittedAtMs": 5500,
+            "params": {
+                "threadId": "side",
+                "turnId": "retry-4",
+                "tokenUsage": {
+                    "total": {"inputTokens": 2450, "cachedInputTokens": 350, "outputTokens": 520, "totalTokens": 2970},
+                    "last": {"inputTokens": 200, "cachedInputTokens": 0, "outputTokens": 100, "totalTokens": 300}
+                }
+            }
+        }));
+        let m4 = side.metrics.value(&side.turns, None);
+        assert_eq!(m4["turnId"], "retry-4", "无 userMessage 的重试轮含模型输出时不得被误判为纯压缩轮");
+        assert_eq!(m4["turnTokens"], 300);
+        assert_eq!(m4["totalTokens"], 2970);
+    }
 }
 
 #[derive(Default)]
@@ -604,30 +805,105 @@ impl SideThread {
         }
     }
 
+    fn record_compaction_turn(&mut self, id: &str) {
+        if id.is_empty() || self.standalone_compaction_turns.iter().any(|seen| seen == id) {
+            return;
+        }
+        if self.standalone_compaction_turns.len() >= 128 {
+            self.standalone_compaction_turns.pop_front();
+        }
+        self.standalone_compaction_turns.push_back(id.to_owned());
+    }
+
+    fn is_turn_compaction_only(&self, turn: &Value) -> bool {
+        let Some(turn_id) = turn["id"].as_str().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        if !self.standalone_compaction_turns.iter().any(|seen| seen == turn_id) {
+            return false;
+        }
+        // 对齐 side_settings.rs：仅当轮次内不含任何非 contextCompaction 条目时才视作纯压缩轮；
+        // retry_side（input: []）等无 userMessage 的聊天轮一旦产出模型输出条目，立即按正常聊天轮记账。
+        turn["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|item| item["type"] == "contextCompaction")
+    }
+
     fn observe(&mut self, frame: &Value) {
         let params = &frame["params"];
         if frame["method"] == "thread/tokenUsage/updated" {
-            let Some(turn) = self
+            let turn_id = params["turnId"].as_str().unwrap_or("");
+            let observed_at = frame["emittedAtMs"].as_u64().unwrap_or_else(now_ms);
+            let model = self.metadata["model"].as_str().unwrap_or("");
+            let mut usage = params["tokenUsage"].clone();
+            if let Some(fields) = usage.as_object_mut() {
+                fields.insert("serviceTier".into(), self.metadata["serviceTier"].clone());
+            }
+            let matched_turn = self
                 .turns
-                .last()
-                .filter(|turn| turn["id"] == params["turnId"] && turn["status"] == "inProgress")
-            else {
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, turn)| turn["id"] == params["turnId"]);
+            // 独立 /compact（未进 turns）以及新版 Codex 仅含 contextCompaction 的纯压缩轮次
+            // 统一路由至 observe_standalone_compaction，避免覆写聊天轮 round 或因缺 has_model_output 丢弃。
+            let is_compaction_only_turn = !turn_id.is_empty()
+                && self.standalone_compaction_turns.iter().any(|seen| seen == turn_id)
+                && matched_turn.is_none_or(|(_, turn)| self.is_turn_compaction_only(turn));
+            if is_compaction_only_turn {
+                self.metrics
+                    .observe_standalone_compaction(&usage, model, observed_at);
+                return;
+            }
+            let Some((turn_idx, turn)) = matched_turn.filter(|(_, turn)| {
+                matches!(
+                    turn["status"].as_str(),
+                    Some("inProgress" | "completed" | "interrupted" | "failed")
+                )
+            }) else {
                 return;
             };
             let Some(id) = turn["id"].as_str() else { return; };
             // 首次通知可能仅复述 fork 带入的用量。等侧边收到模型条目，不能把刚写入的用户消息当作模型输出。
             let has_model_output = turn["items"].as_array().into_iter().flatten().any(|item| {
-                matches!(item["type"].as_str(), Some("agentMessage" | "reasoning" | "plan"
-                    | "dynamicToolCall" | "mcpToolCall" | "commandExecution" | "webSearch"
-                    | "fileChange" | "imageGeneration" | "collabAgentToolCall"))
+                matches!(
+                    item["type"].as_str(),
+                    Some(
+                        "agentMessage"
+                            | "reasoning"
+                            | "plan"
+                            | "dynamicToolCall"
+                            | "mcpToolCall"
+                            | "commandExecution"
+                            | "webSearch"
+                            | "fileChange"
+                            | "imageView"
+                            | "imageGeneration"
+                            | "collabAgentToolCall"
+                            | "collabToolCall"
+                            | "sleep"
+                    )
+                )
             });
-            let observed_at = frame["emittedAtMs"].as_u64().unwrap_or_else(now_ms);
-            let mut usage = params["tokenUsage"].clone();
-            if let Some(fields) = usage.as_object_mut() {
-                fields.insert("serviceTier".into(), self.metadata["serviceTier"].clone());
+            // 仅当后续存在更新的非纯压缩轮次且当前展示 round 已切换到其他轮次时，
+            // 才走 observe_late_turn_usage（推进基线且不覆写新轮 round）；
+            // 若新轮尚未产生 tokenUsage（round 仍为空或指向本轮）或后面仅跟纯压缩轮，照常走 observe 补全本轮明细。
+            let superseded_by_newer_chat_turn = self.turns[turn_idx + 1..]
+                .iter()
+                .any(|later| !self.is_turn_compaction_only(later))
+                && self
+                    .metrics
+                    .current_round_id()
+                    .is_some_and(|rid| rid != id);
+            if superseded_by_newer_chat_turn {
+                self.metrics
+                    .observe_late_turn_usage(&usage, model, observed_at, has_model_output);
+                return;
             }
-            self.metrics.observe(id, &usage, self.metadata["model"].as_str().unwrap_or(""),
-                observed_at, has_model_output);
+            self.metrics
+                .observe(id, &usage, model, observed_at, has_model_output);
             return;
         }
         match frame["method"].as_str().unwrap_or("") {
@@ -637,6 +913,7 @@ impl SideThread {
                     self.closing = false;
                     self.turns.clear();
                     self.metrics = CodexSideMetrics::default();
+                    self.standalone_compaction_turns.clear();
                     self.sent.clear();
                     self.clear_queue();
                 } else {
@@ -708,7 +985,15 @@ impl SideThread {
                     .then(|| turn["error"].clone());
                 // turn/completed 在当前协议只带摘要 items，不能覆盖已接收的首条输入和工具记录；
                 // 若先前已由终态 error 帧记下错误，缺失 error 的 turn/completed 也不得擦除失败状态。
-                for key in ["status", "error", "startedAt", "completedAt", "durationMs"] {
+                for key in [
+                    "status",
+                    "error",
+                    "startedAt",
+                    "completedAt",
+                    "turnStartedAtMs",
+                    "turnCompletedAtMs",
+                    "durationMs",
+                ] {
                     if let Some(value) = raw.get(key) {
                         turn[key] = value.clone();
                     }
@@ -745,7 +1030,11 @@ impl SideThread {
             }
             "item/started" | "item/completed" => {
                 if let Some(id) = params["turnId"].as_str() {
-                    // 手动压缩可能只有独立原生轮次 ID；由投影保存其压缩事件，不能误判侧边历史缺失并阻断后续队列。
+                    // 手动压缩可能只有独立原生轮次 ID，也可能由新版 Codex 先发 turn/started 再发 contextCompaction；
+                    // 均登记至有界压缩轮次表，且不在 turns 中的独立压缩不向 turns 插入伪轮次。
+                    if params["item"]["type"] == "contextCompaction" {
+                        self.record_compaction_turn(id);
+                    }
                     if params["item"]["type"] != "contextCompaction"
                         || self.turns.iter().any(|turn| turn["id"] == id)
                     {
@@ -1315,6 +1604,7 @@ impl CodexHarness {
             naming_prompt: None,
             default_title: true,
             metrics: CodexSideMetrics::default(),
+            standalone_compaction_turns: VecDeque::new(),
             closed: false,
             expired: false,
             closing: false,
@@ -1628,10 +1918,15 @@ impl CodexHarness {
         let mut projection = self.projection.write().await;
         if let Some(side) = projection.sides.threads.get_mut(id) {
             if !applied_tier.is_null() {
-                side.metadata["serviceTier"] = applied_tier;
+                side.metadata["serviceTier"] = applied_tier.clone();
             }
             side.queue.wait_queue(id, Some(turn_id.clone()), false);
             side.queue_revision += 1;
+        }
+        if !applied_tier.is_null()
+            && let Some(snapshot) = projection.threads.get_mut(id)
+        {
+            snapshot["serviceTier"] = applied_tier;
         }
         projection.started(id, &turn_id);
         projection.side_changed(id);
@@ -1918,9 +2213,6 @@ impl CodexHarness {
         if side.closed || side.expired || side.generation != generation {
             return Ok(result);
         }
-        if method == "turn/start" && !applied_tier.is_null() {
-            side.metadata["serviceTier"] = applied_tier;
-        }
         if let Some(sent) = side.sent.get_mut(client) {
             sent.1 = result.clone();
         }
@@ -1933,6 +2225,10 @@ impl CodexHarness {
                 }
             }
         }
+        // 已由 apply_fast_to_turn 归一后的实际出站档位（applied_tier）优先于客户端原始 payload["serviceTier"]。
+        if method == "turn/start" && !applied_tier.is_null() {
+            side.metadata["serviceTier"] = applied_tier.clone();
+        }
         if active.is_none()
             && let Some(snapshot) = projection.threads.get_mut(id)
         {
@@ -1940,6 +2236,9 @@ impl CodexHarness {
                 if payload[key].is_string() {
                     snapshot[key] = payload[key].clone();
                 }
+            }
+            if method == "turn/start" && !applied_tier.is_null() {
+                snapshot["serviceTier"] = applied_tier;
             }
         }
         projection.started(id, &turn);

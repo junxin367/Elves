@@ -1650,6 +1650,94 @@ class LocalUsageLedgerTests(unittest.TestCase):
         self.request["windows"] = [{"key": "expired", "durationMs": 18000000, "resetsAt": self.now - 1}]
         self.assertEqual(self.collect(), {})
 
+    def test_token_001_advisor_null_cache_unmetered_nonstandard_id_geo_and_historical_bad_line(self):
+        self.request["prices"] = {
+            "claude-sonnet-5-5": {
+                "input_cost_per_token": 3e-6,
+                "output_cost_per_token": 1.5e-5,
+                "cache_read_input_token_cost": 3e-7,
+                "cache_creation_input_token_cost": 3.75e-6,
+                "input_cost_per_token_priority": 6e-6,
+                "output_cost_per_token_priority": 3e-5,
+                "regional_processing_uplift_multiplier_us": 1.1,
+            }
+        }
+        # 7 小时前的损坏日志文件（在 7d 窗口内、早于 5h 窗口起点）：不得污染 5h，同时诚实标 7d 未知。
+        old_bad = self.root / "old-bad.jsonl"
+        old_bad.write_text('{"type":"assistant", corrupted\n', encoding="utf-8")
+        old_sec = (self.now - 25_000_000) / 1000.0
+        os.utime(old_bad, (old_sec, old_sec))
+
+        rows = [
+            {
+                "type": "assistant", "uuid": "u-unmetered", "timestamp": self.now - 5000, "isUnmetered": True,
+                "message": {"id": "req-unmetered", "model": "claude-sonnet-5-5",
+                            "usage": {"input_tokens": 9999, "output_tokens": 999}},
+            },
+            # 非标准 message.id 分块流式行：按字段取 max（100+25=125）并套用 fast + us 区域加成
+            {
+                "type": "assistant", "uuid": "u-split-1", "timestamp": self.now - 4000,
+                "message": {"id": "custom-req-42", "model": "anthropic.claude-sonnet-5-5-v1:0",
+                            "usage": {"input_tokens": 100, "output_tokens": 5, "service_tier": "fast", "inference_geo": "us"}},
+            },
+            {
+                "type": "assistant", "uuid": "u-split-2", "timestamp": self.now - 3000,
+                "message": {"id": "custom-req-42", "model": "anthropic.claude-sonnet-5-5-v1:0",
+                            "usage": {"input_tokens": 0, "output_tokens": 25, "cache_read_input_tokens": None,
+                                      "cache_creation_input_tokens": None, "service_tier": "fast", "inference_geo": "us"}},
+            },
+            # advisor_message / fallback_message 纳入；未知辅助类型忽略
+            {
+                "type": "assistant", "uuid": "u-iter", "timestamp": self.now - 2000,
+                "message": {"id": "req-iter", "model": "claude-sonnet-5-5",
+                            "usage": {"input_tokens": 999999, "output_tokens": 999, "iterations": [
+                                {"type": "advisor_message", "input_tokens": 50, "output_tokens": 10},
+                                {"type": "fallback_message", "input_tokens": 40, "output_tokens": 5, "cache_read_input_tokens": 20},
+                                {"type": "unknown_aux", "input_tokens": 777, "output_tokens": 77},
+                            ]}},
+            },
+        ]
+        self.write(*rows)
+        out = self.collect()
+        self.assertEqual(out["fiveHour"]["usedTokens"], 250)
+        expected_cost = ((100 * 6e-6 + 25 * 3e-5) * 1.1
+                         + (50 * 3e-6 + 10 * 1.5e-5)
+                         + (40 * 3e-6 + 5 * 1.5e-5 + 20 * 3e-7))
+        self.assertAlmostEqual(out["fiveHour"]["usedCostUsd"], expected_cost, places=12)
+        self.assertIsNone(out["sevenDay"]["usedTokens"])
+        self.assertIsNone(out["sevenDay"]["usedCostUsd"])
+
+    def test_token_001_parse_time_accepts_pre_py311_fractional_seconds_and_lowercase_z(self):
+        parse_time = usage_namespace["timestamp"]
+        base = parse_time("2026-12-06T01:02:03Z")
+        self.assertIsNotNone(base)
+        self.assertEqual(parse_time("2026-12-06T01:02:03z"), base)
+        self.assertEqual(parse_time("2026-12-06T01:02:03.5z"), base + 500)
+        self.assertEqual(parse_time("2026-12-06T01:02:03.12345Z"), base + 123)
+        self.assertEqual(parse_time("2026-12-06T01:02:03.123456789+00:00"), base + 123)
+
+    def test_token_001_price_candidates_align_with_models_dev_claude_4_0_and_kimi(self):
+        candidates = usage_namespace["_price_candidates"]
+        self.assertIn("anthropic/claude-sonnet-4-0", candidates("claude-sonnet-4-20250514"))
+        self.assertIn("anthropic/claude-sonnet-4-0", candidates("claude-sonnet-4[1m]"))
+        self.assertIn("anthropic/claude-opus-4-0", candidates("us.anthropic.claude-opus-4-20250514-v1:0"))
+        self.assertIn("anthropic/claude-sonnet-4-0", candidates("us.anthropic.claude-sonnet-4-20250514-v1:0[1m]"))
+        self.assertIn("anthropic/claude-opus-4-0", candidates("global.anthropic.claude-opus-4-20250514-v1:0[1m]"))
+        self.assertIn("anthropic/claude-sonnet-4-0", candidates("us.anthropic.claude-sonnet-4-20250514-v1:0-thinking"))
+        self.assertIn("claude-sonnet-4", candidates("claude-sonnet-4-0-20250514"))
+        self.assertIn("anthropic/claude-3-5-sonnet", candidates("claude-sonnet-3-5"))
+        self.assertIn("moonshot/kimi-k3", candidates("k3"))
+
+        # 删除窗口内的损坏文件后，SQLite 账本仍应保留其 bad_at 避免窗口伪“痊愈”。
+        bad = self.root / "deleted-bad.jsonl"
+        bad.write_text('{"type":"assistant", broken\n', encoding="utf-8")
+        self.write(self.row())
+        first = self.collect()
+        self.assertIsNone(first["fiveHour"]["usedTokens"])
+        bad.unlink()
+        after_delete = self.collect()
+        self.assertIsNone(after_delete["fiveHour"]["usedTokens"])
+
 
 class HistoryEditTests(unittest.TestCase):
     def read(self, rows):

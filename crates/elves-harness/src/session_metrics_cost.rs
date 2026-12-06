@@ -55,10 +55,22 @@ pub(super) fn claude_parts(message: &Value) -> Value {
         }) {
             continue;
         }
+        let is_compaction = part["type"].as_str() == Some("compaction");
         let input = count(&part["input_tokens"]);
         let output = count(&part["output_tokens"]);
-        let read = count(&part["cache_read_input_tokens"]);
-        let created = count(&part["cache_creation_input_tokens"]);
+        // 与 session_metrics::observe_claude 保持双向一致：
+        // - compaction 迭代协议允许省略/置空 0 值缓存读写字段，按 0 计价；
+        // - 普通消息省略/null 的 cache_read_input_tokens 保持未知（None），不伪造确定 0 影响长上下文阶梯与计费；
+        // - 未发生缓存写入时 Anthropic 常省略/置空 cache_creation_input_tokens，按 0 处理。
+        let read = match part.get("cache_read_input_tokens") {
+            None | Some(Value::Null) if is_compaction => Some(0),
+            None | Some(Value::Null) => None,
+            Some(value) => count(value),
+        };
+        let created = match part.get("cache_creation_input_tokens") {
+            None | Some(Value::Null) => Some(0),
+            Some(value) => count(value),
+        };
         let creation = &part["cache_creation"];
         let five = count(&creation["ephemeral_5m_input_tokens"]);
         let hour = count(&creation["ephemeral_1h_input_tokens"]);
@@ -189,7 +201,8 @@ fn part_rate(row: &Value, part: &Value, key: &str) -> Option<f64> {
     let tier = match part["serviceTier"].as_str() {
         None if part["serviceTier"].is_null() => "",
         Some("standard" | "default" | "auto") => "",
-        Some("priority") => "_priority",
+        // 与 public_prices.rs 保持一致：Codex Fast 档位可能携带 "priority" 或 "fast"，统一查 `_priority` 价目。
+        Some("priority" | "fast") => "_priority",
         Some("flex") => "_flex",
         Some("batch") => "_batches",
         Some("ultrafast") => "_ultrafast",
@@ -732,5 +745,44 @@ mod tests {
         let mut codex = json!({"source":"codex-rollout","turnId":"turn","turnTokens":1100});
         attach(&mut codex, json!([part]), true);
         assert!(with_prices(codex, &prices)["billing"]["totalCostUsd"].is_null());
+    }
+
+    #[test]
+    fn claude_parts_compaction_omitting_cache_keys_and_fast_tier_pricing() {
+        let prices = json!({
+            "claude-sonnet-5-5": {
+                "input_cost_per_token": 3e-6,
+                "output_cost_per_token": 1.5e-5,
+                "cache_read_input_token_cost": 3e-7,
+                "cache_creation_input_token_cost": 3.75e-6,
+                "input_cost_per_token_priority": 6e-6,
+                "output_cost_per_token_priority": 3e-5,
+                "cache_read_input_token_cost_priority": 6e-7,
+                "cache_creation_input_token_cost_priority": 7.5e-6
+            }
+        });
+        // compaction 迭代省略 cache_read / cache_creation 键时视为 0，不得破坏 contextTokens 与整次计费。
+        let parts = claude_parts(&json!({
+            "model": "claude-sonnet-5-5",
+            "usage": {
+                "service_tier": "fast",
+                "iterations": [
+                    {"type": "compaction", "input_tokens": 500, "output_tokens": 50},
+                    {"type": "message", "input_tokens": 200, "output_tokens": 20, "cache_read_input_tokens": 100, "cache_creation_input_tokens": null}
+                ]
+            }
+        }));
+        assert_eq!(parts.as_array().unwrap().len(), 2);
+        assert_eq!(parts[0]["contextTokens"], 500);
+        assert_eq!(parts[1]["contextTokens"], 300);
+        assert_eq!(parts[0]["serviceTier"], "fast");
+        let mut value = json!({"turnTokens": 870});
+        attach(&mut value, parts, true);
+        let billed = with_prices(value, &prices);
+        // fast 档走 _priority 单价：input(700)*6e-6 + output(70)*3e-5 + cache_read(100)*6e-7
+        close(
+            &billed["billing"]["totalCostUsd"],
+            700.0 * 6e-6 + 70.0 * 3e-5 + 100.0 * 6e-7,
+        );
     }
 }

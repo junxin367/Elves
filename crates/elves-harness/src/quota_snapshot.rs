@@ -43,19 +43,32 @@ pub(crate) fn binding(backend: &str, config: &impl Serialize) -> String {
     crate::hash(&json!([backend, config]).to_string())
 }
 fn reset(v: &Value) -> Option<i64> {
-    v.as_i64()
-        .and_then(|n| {
-            if n > 0 && n < 1_000_000_000_000 {
-                n.checked_mul(1000)
-            } else {
-                Some(n)
+    if let Some(n) = v.as_i64() {
+        return if n > 0 && n < 1_000_000_000_000 {
+            n.checked_mul(1000)
+        } else {
+            Some(n)
+        };
+    }
+    // 兼容原生 CLI 输出 JSON 浮点时间戳（如 1794618000.0 / 1794618000.5），与上下游解析口径保持一致。
+    // 亚毫秒正浮点（如 0.0005）截断为 0 时视为无效而非已过期。
+    if let Some(f) = v.as_f64().filter(|n| n.is_finite() && *n > 0.0 && *n <= 9_007_199_254_740_991.0) {
+        let ms = if f < 1_000_000_000_000.0 {
+            f * 1000.0
+        } else {
+            f
+        };
+        if ms.is_finite() && ms <= 9_007_199_254_740_991.0 {
+            let ms_i64 = ms as i64;
+            if ms_i64 > 0 {
+                return Some(ms_i64);
             }
-        })
-        .or_else(|| {
-            chrono::DateTime::parse_from_rfc3339(v.as_str()?)
-                .ok()
-                .map(|t| t.timestamp_millis())
-        })
+        }
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(v.as_str()?)
+        .ok()
+        .map(|t| t.timestamp_millis())
 }
 fn pair(v: &Value, at: u64) -> bool {
     at > 0
@@ -834,5 +847,20 @@ mod tests {
             "sevenDay": {"usedPercentage": 0.0, "resetsAt": null}
         });
         assert!(!has_active_window(&unstarted, now));
+    }
+
+    #[test]
+    fn reset_parses_floating_point_unix_seconds_and_keeps_active_window() {
+        let future_sec = (crate::now_ms() / 1000) as f64 + 3600.5;
+        let past_sec = (crate::now_ms() / 1000) as f64 - 120.25;
+        let usage = json!({
+            "fiveHour": {"usedPercentage": 15.0, "resetsAt": future_sec},
+            "sevenDay": {"usedPercentage": 5.0, "resetsAt": past_sec}
+        });
+        let parsed = reset(&usage["fiveHour"]["resetsAt"]).expect("浮点 Unix 秒应可解析");
+        assert!((parsed as f64 - (future_sec * 1000.0).round()).abs() <= 1.0);
+        assert!(window_active(&usage["fiveHour"], crate::now_ms()));
+        assert!(!window_active(&usage["sevenDay"], crate::now_ms()));
+        assert!(has_active_window(&usage, crate::now_ms()));
     }
 }

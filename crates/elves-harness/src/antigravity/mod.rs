@@ -979,6 +979,8 @@ impl Conversation {
         if self.turns.len() == before {
             return false;
         }
+        // 外部回退后 step_index 可能倒退，重置 observed_usage_step 避免上下文环被旧高位步号永久锁死。
+        self.observed_usage_step = None;
         self.edit_history_head = format!("agy-head-{}", uuid::Uuid::new_v4());
         true
     }
@@ -2959,6 +2961,14 @@ impl Antigravity {
             && cached.at.elapsed() < USAGE_TTL
         {
             let mut response = cached.response;
+            response["usage"]["sessionTokens"] = json!({
+                "sessionCount": token_stats["sessions"],
+                "totalTokens": token_stats["totalTokens"],
+                "inputTokens": token_stats["inputTokens"],
+                "outputTokens": token_stats["outputTokens"],
+                "cachedInputTokens": token_stats["cachedInputTokens"],
+                "reasoningTokens": token_stats["reasoningTokens"],
+            });
             response["usage"]["acpSessionTokens"] = token_stats;
             return Ok(response);
         }
@@ -11097,7 +11107,11 @@ fn find_external_tail_start(prefix: &[Value], parsed_turns: &[Value]) -> Option<
 }
 
 /// 按原生输入的文本和时间归属匹配统计，不以数组长度或“最后一轮”猜测所属轮次。
-fn match_usage_turns(saved_turns: &[Value], parsed_turns: &[Value]) -> BTreeMap<usize, Vec<usize>> {
+fn match_usage_turns(
+    saved_turns: &[Value],
+    parsed_turns: &[Value],
+    include_empty_native: bool,
+) -> BTreeMap<usize, Vec<usize>> {
     let mut inputs: HashMap<String, Vec<(u64, usize)>> = HashMap::new();
     for (index, turn) in saved_turns.iter().enumerate() {
         for item in turn["items"].as_array().into_iter().flatten().filter(|i| i["type"] == "userMessage") {
@@ -11110,10 +11124,32 @@ fn match_usage_turns(saved_turns: &[Value], parsed_turns: &[Value]) -> BTreeMap<
             inputs.entry(crate::hash(&text)).or_default().push((at / 1000 * 1000, index));
         }
     }
+    // 预计算每个托管轮次的前序/后继有效起始秒（跳过 turnStartedAtMs == 0 的缺时间戳轮次，避免误封杀前序轮）。
+    let prev_saved_sec = |index: usize| -> Option<u64> {
+        saved_turns[..index]
+            .iter()
+            .rev()
+            .find_map(|t| t["turnStartedAtMs"].as_u64().filter(|&ms| ms > 0))
+            .map(|ms| ms / 1000 * 1000)
+    };
+    let next_saved_sec = |index: usize| -> Option<u64> {
+        saved_turns[index + 1..]
+            .iter()
+            .find_map(|t| t["turnStartedAtMs"].as_u64().filter(|&ms| ms > 0))
+            .map(|ms| ms / 1000 * 1000)
+    };
+    // 为每个同指纹托管输入槽位记录占用标记，实现保序分配：
+    // 1) 优先未占用正向槽（*start <= at 且延迟 <= 2 分钟、不越过下一有效轮）；
+    // 2) 否则优先未占用负向槽（at < *start 且 <= 10 秒 WSL 滞后、不早于前序有效轮、不越过下一有效轮）；
+    // 3) 兜底已占用正向槽（仅当不落入任何未占用后继同文槽的 10 秒负向容差时），兼顾单轮重复输入与 WSL 连续同文不串账。
+    let mut used_slots: HashMap<String, Vec<bool>> = inputs
+        .iter()
+        .map(|(fp, list)| (fp.clone(), vec![false; list.len()]))
+        .collect();
     let mut matched: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (native_index, native) in parsed_turns.iter().enumerate() {
-        if !native["_acpUsage"].is_object() { continue; }
         let at = native["turnStartedAtMs"].as_u64().unwrap_or(0);
+        if at == 0 { continue; }
         // 统计缓存只保留输入指纹，完整历史读取仍使用原生正文；不在 2 秒热路径长期复制用户消息。
         let fingerprint = native["_metricsUserHash"].as_str().map(str::to_owned).unwrap_or_else(|| {
             let text = native["items"].as_array().into_iter().flatten()
@@ -11124,16 +11160,60 @@ fn match_usage_turns(saved_turns: &[Value], parsed_turns: &[Value]) -> BTreeMap<
             crate::hash(text.trim())
         });
         let Some(candidates) = inputs.get(&fingerprint) else { continue };
-        // UI-002：文本相同不代表同次输入；最多容忍两分钟 CLI 接收延迟，超过即保持未知。
-        // 也不越过下一轮的已确认输入，避免隔天“继续”等相同正文吸附到旧轮。
-        let Some(latest) = candidates.iter()
-            .filter(|(start,index)| *start <= at && at - *start <= 120_000
-                && saved_turns.get(index + 1).and_then(|t| t["turnStartedAtMs"].as_u64())
-                    .is_none_or(|next| at < next / 1000 * 1000))
-            .map(|(start,_)|*start).max() else { continue };
-        let owners: HashSet<_> = candidates.iter().filter(|(start,_)| *start == latest).map(|(_,index)|*index).collect();
+        let used = used_slots.get_mut(&fingerprint).unwrap();
+
+        let forward_ok = |start: u64, index: usize| -> bool {
+            start <= at
+                && at.saturating_sub(start) <= 120_000
+                && next_saved_sec(index).is_none_or(|next| at < next)
+        };
+        let backward_ok = |start: u64, index: usize| -> bool {
+            at < start
+                && start.saturating_sub(at) <= 10_000
+                && prev_saved_sec(index).is_none_or(|prev| at >= prev)
+                && next_saved_sec(index).is_none_or(|next| at < next)
+        };
+
+        let chosen_start = candidates
+            .iter()
+            .enumerate()
+            .filter(|(slot, (start, index))| !used[*slot] && forward_ok(*start, *index))
+            .map(|(_, (start, _))| *start)
+            .max()
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(slot, (start, index))| !used[*slot] && backward_ok(*start, *index))
+                    .map(|(_, (start, _))| *start)
+                    .min()
+            })
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .filter(|(start, index)| forward_ok(*start, *index))
+                    .map(|(start, _)| *start)
+                    .max()
+            });
+        let Some(chosen_start) = chosen_start else { continue };
+        let owners: HashSet<_> = candidates
+            .iter()
+            .filter(|(start, _)| *start == chosen_start)
+            .map(|(_, index)| *index)
+            .collect();
         if owners.len() == 1 {
-            matched.entry(*owners.iter().next().unwrap()).or_default().push(native_index);
+            // 无论是否导出空用量原生轮，统一标记其占用的托管输入槽位，
+            // 确保 sync_turn_usage_from_transcript 与 reconciled_session_usage 的保序归属完全一致。
+            if let Some(slot) = candidates
+                .iter()
+                .enumerate()
+                .position(|(slot, (start, _))| *start == chosen_start && !used[slot])
+            {
+                used[slot] = true;
+            }
+            if include_empty_native || native["_acpUsage"].is_object() {
+                matched.entry(*owners.iter().next().unwrap()).or_default().push(native_index);
+            }
         }
     }
     matched
@@ -11150,7 +11230,7 @@ fn usage_can_lead_transcript(turn: &Value) -> bool {
 }
 
 fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Value]) {
-    for (index, native_indices) in match_usage_turns(saved_turns, parsed_turns) {
+    for (index, native_indices) in match_usage_turns(saved_turns, parsed_turns, false) {
         let turn = &mut saved_turns[index];
         let mut incoming = transcript_metrics::combine(&native_indices.iter()
             .map(|i| parsed_turns[*i]["_acpUsage"].clone()).collect::<Vec<_>>());
@@ -11176,7 +11256,8 @@ fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Va
 fn reconciled_session_usage(saved_turns: &[Value], snapshot: &transcript_metrics::Snapshot) -> Value {
     let mut replaced = HashSet::new();
     let mut usages = Vec::new();
-    for (index, native_indices) in match_usage_turns(saved_turns, &snapshot.turns) {
+    // 纳入 USER_INPUT 已落盘但 PLANNER_RESPONSE 尚未刷盘的原生轮次，避免已确认的 PromptResponse.usage 被遗漏而出现 turnTokens > totalTokens。
+    for (index, native_indices) in match_usage_turns(saved_turns, &snapshot.turns, true) {
         let usage = &saved_turns[index]["_acpUsage"];
         if usage_can_lead_transcript(&saved_turns[index]) && transcript_metrics::total(usage).is_some() {
             replaced.extend(native_indices);
@@ -11480,6 +11561,184 @@ mod tests {
         sync_turn_usage_from_transcript(&mut saved, &parsed);
         assert_eq!(saved[0]["_acpUsage"]["totalTokens"], 110);
         assert!(saved[1]["_acpUsage"].is_null(), "迟到的上一轮日志不能填进本轮");
+    }
+
+    #[test]
+    fn token_001_rewound_resets_observed_step_and_reconciled_handles_empty_native_and_wsl_clock_lag() {
+        // 1. retire_rewound_turns 回退时必须清空 observed_usage_step，避免新分支步号倒退被忽略。
+        let mut conv = edited_discovery_store(&EnvConfig::default())
+            .conversations
+            .remove("antigravity-before-edit")
+            .unwrap();
+        conv.observed_usage_step = Some(9);
+        conv.turns = vec![
+            json!({"id":"t0","turnStartedAtMs":1000,"items":[{"type":"userMessage","content":[{"type":"text","text":"Q0"}]}]}),
+            json!({"id":"t1","turnStartedAtMs":2000,"items":[{"type":"userMessage","content":[{"type":"text","text":"Q1"}]}]}),
+        ]
+        .into();
+        let active = vec![json!({"id":"agy-local-turn-0","turnStartedAtMs":1000,"items":[{"type":"userMessage","content":[{"type":"text","text":"Q0"}]}]})];
+        let rewound = vec![json!({"id":"agy-local-turn-1","turnStartedAtMs":2000,"items":[{"type":"userMessage","content":[{"type":"text","text":"Q1"}]}]})];
+        assert!(conv.retire_rewound_turns(&active, &rewound));
+        assert_eq!(
+            conv.observed_usage_step, None,
+            "原生回退清空后续轮次后必须重置 observed_usage_step"
+        );
+
+        // 2. reconciled_session_usage：USER_INPUT 已落盘但 PLANNER_RESPONSE 尚未落盘（空原生轮）时，
+        //    允许通过 include_empty_native 匹配并保留 ACP PromptResponse.usage，同时容忍 2 秒负向 WSL 时钟偏差。
+        let saved_turns = vec![json!({
+            "id": "managed-1",
+            "turnStartedAtMs": 100_000,
+            "items": [{"type": "userMessage", "content": [{"type": "text", "text": "wsl clock test"}]}],
+            "_acpUsage": {
+                "inputTokens": 300,
+                "uncachedInputTokens": 200,
+                "cachedReadTokens": 100,
+                "outputTokens": 50,
+                "totalTokens": 350,
+                "source": "prompt",
+                "promptScope": "single",
+                "turnId": "managed-1"
+            }
+        })];
+        let snapshot = transcript_metrics::Snapshot {
+            turns: vec![json!({
+                "id": "agy-local-turn-0",
+                // 比宿主机 turnStartedAtMs 早 2 秒（模拟 WSL 时钟偏移）
+                "turnStartedAtMs": 98_000,
+                "_metricsUserHash": crate::hash("wsl clock test"),
+                "_acpUsage": null
+            })],
+            checkpoints: Vec::new(),
+            usage: Value::Null,
+            unassigned_usage: Value::Null,
+            last_context_usage: None,
+            complete: true,
+        };
+        let reconciled = reconciled_session_usage(&saved_turns, &snapshot);
+        assert_eq!(
+            reconciled["totalTokens"], 350,
+            "原生空轮且 WSL 时钟早 2s 时应能匹配并带出托管 PromptResponse 用量"
+        );
+
+        // 超出 10s 负向容差（如早 20s）不得误匹配历史轮。
+        let too_old = transcript_metrics::Snapshot {
+            turns: vec![json!({
+                "id": "agy-local-turn-0",
+                "turnStartedAtMs": 80_000,
+                "_metricsUserHash": crate::hash("wsl clock test"),
+                "_acpUsage": {"totalTokens": 999, "source": "transcript"}
+            })],
+            checkpoints: Vec::new(),
+            usage: Value::Null,
+            unassigned_usage: Value::Null,
+            last_context_usage: None,
+            complete: true,
+        };
+        let mut copy = saved_turns.clone();
+        sync_turn_usage_from_transcript(&mut copy, &too_old.turns);
+        assert_eq!(
+            copy[0]["_acpUsage"]["totalTokens"], 350,
+            "早于 turnStartedAtMs 20s 的历史记录不能误匹配新轮"
+        );
+
+        // 3. 无时钟偏差时 5 秒内连发两条相同文本，第 1 轮原生转录必须精准命中第 1 轮而非被负向容差吸给第 2 轮。
+        let mut two_same = vec![
+            json!({
+                "id": "m-1",
+                "turnStartedAtMs": 100_000,
+                "items": [{"type": "userMessage", "content": [{"type": "text", "text": "继续"}]}]
+            }),
+            json!({
+                "id": "m-2",
+                "status": "inProgress",
+                "turnStartedAtMs": 105_000,
+                "items": [{"type": "userMessage", "content": [{"type": "text", "text": "继续"}]}],
+                "_acpUsage": {
+                    "inputTokens": 250, "uncachedInputTokens": 250, "cachedReadTokens": 0,
+                    "outputTokens": 50, "totalTokens": 300, "source": "prompt",
+                    "promptScope": "single", "turnId": "m-2"
+                }
+            }),
+        ];
+        let first_native = vec![json!({
+            "id": "agy-local-turn-0",
+            "turnStartedAtMs": 100_000,
+            "_metricsUserHash": crate::hash("继续"),
+            "_acpUsage": {
+                "inputTokens": 4500, "uncachedInputTokens": 4500, "cachedReadTokens": 0,
+                "outputTokens": 500, "totalTokens": 5000, "source": "transcript"
+            }
+        })];
+        sync_turn_usage_from_transcript(&mut two_same, &first_native);
+        assert_eq!(two_same[0]["_acpUsage"]["totalTokens"], 5000, "第 1 轮必须拿到 5000");
+        assert_eq!(two_same[1]["_acpUsage"]["totalTokens"], 300, "第 2 轮不得抢占第 1 轮用量");
+        let snap_two = transcript_metrics::Snapshot {
+            turns: first_native,
+            checkpoints: Vec::new(),
+            usage: Value::Null,
+            unassigned_usage: Value::Null,
+            last_context_usage: None,
+            complete: true,
+        };
+        let combined_two = reconciled_session_usage(&two_same, &snap_two);
+        assert_eq!(combined_two["totalTokens"], 5000, "第 2 轮不得通过错配把第 1 轮 5000 覆盖成 300");
+
+        // 4. WSL -2s 时钟滞后下 5 秒内连发两轮同文（98s 与 103s 对应 100s 与 105s）：
+        //    必须一对一精准归属第 1 轮与第 2 轮，不得将两轮合并进第 1 轮或吞掉第 2 轮。
+        let mut wsl_two = vec![
+            json!({"id":"w1","turnStartedAtMs":100_000,"items":[{"type":"userMessage","content":[{"type":"text","text":"继续"}]}]}),
+            json!({"id":"w2","turnStartedAtMs":105_000,"items":[{"type":"userMessage","content":[{"type":"text","text":"继续"}]}]}),
+        ];
+        let wsl_native = vec![
+            json!({"id":"n0","turnStartedAtMs":98_000,"_metricsUserHash":crate::hash("继续"),
+                "_acpUsage":{"inputTokens":4500,"uncachedInputTokens":4500,"cachedReadTokens":0,"outputTokens":500,"totalTokens":5000,"source":"transcript"}}),
+            json!({"id":"n1","turnStartedAtMs":103_000,"_metricsUserHash":crate::hash("继续"),
+                "_acpUsage":{"inputTokens":250,"uncachedInputTokens":250,"cachedReadTokens":0,"outputTokens":50,"totalTokens":300,"source":"transcript"}}),
+        ];
+        sync_turn_usage_from_transcript(&mut wsl_two, &wsl_native);
+        assert_eq!(wsl_two[0]["_acpUsage"]["totalTokens"], 5000);
+        assert_eq!(wsl_two[1]["_acpUsage"]["totalTokens"], 300);
+
+        // 4b. WSL -2s 滞后下第 1 轮为空用量原生轮（如取消/无回复），5 秒后同文重发第 2 轮成功：
+        //     空用量原生轮也必须占用第 1 轮槽位，确保第 2 轮的 300 Token 精准归属第 2 轮而非串账进第 1 轮。
+        let mut wsl_empty_then_retry = vec![
+            json!({"id":"e1","turnStartedAtMs":100_000,"items":[{"type":"userMessage","content":[{"type":"text","text":"继续"}]}]}),
+            json!({"id":"e2","turnStartedAtMs":105_000,"items":[{"type":"userMessage","content":[{"type":"text","text":"继续"}]}]}),
+        ];
+        let wsl_empty_native = vec![
+            json!({"id":"ne0","turnStartedAtMs":98_000,"_metricsUserHash":crate::hash("继续"),"_acpUsage":null}),
+            json!({"id":"ne1","turnStartedAtMs":103_000,"_metricsUserHash":crate::hash("继续"),
+                "_acpUsage":{"inputTokens":250,"uncachedInputTokens":250,"cachedReadTokens":0,"outputTokens":50,"totalTokens":300,"source":"transcript"}}),
+        ];
+        sync_turn_usage_from_transcript(&mut wsl_empty_then_retry, &wsl_empty_native);
+        assert!(wsl_empty_then_retry[0]["_acpUsage"].is_null(), "第 2 轮用量不得串账进空用量第 1 轮");
+        assert_eq!(wsl_empty_then_retry[1]["_acpUsage"]["totalTokens"], 300);
+
+        // 5. 负向容差不得越过前序不同文本轮次吸附早于前序轮的旧原生记录；且后续 turnStartedAtMs == 0 不封杀前序轮。
+        let saved_with_prev = vec![
+            json!({"id":"p0","turnStartedAtMs":100_000,"items":[{"type":"userMessage","content":[{"type":"text","text":"问题A"}]}]}),
+            json!({"id":"p1","status":"inProgress","turnStartedAtMs":105_000,"items":[{"type":"userMessage","content":[{"type":"text","text":"继续"}]}],
+                "_acpUsage":{"inputTokens":250,"uncachedInputTokens":250,"cachedReadTokens":0,"outputTokens":50,"totalTokens":300,"source":"prompt","promptScope":"single","turnId":"p1"}}),
+            json!({"id":"p2","turnStartedAtMs":0,"items":[{"type":"userMessage","content":[{"type":"text","text":"无时间戳轮"}]}]}),
+        ];
+        let snap_prev = transcript_metrics::Snapshot {
+            turns: vec![
+                json!({"id":"n-old","turnStartedAtMs":97_000,"_metricsUserHash":crate::hash("继续"),
+                    "_acpUsage":{"inputTokens":4500,"uncachedInputTokens":4500,"cachedReadTokens":0,"outputTokens":500,"totalTokens":5000,"source":"transcript"}}),
+                json!({"id":"n-a","turnStartedAtMs":100_000,"_metricsUserHash":crate::hash("问题A"),
+                    "_acpUsage":{"inputTokens":90,"uncachedInputTokens":90,"cachedReadTokens":0,"outputTokens":10,"totalTokens":100,"source":"transcript"}}),
+                json!({"id":"n-b","turnStartedAtMs":105_000,"_metricsUserHash":crate::hash("继续"),
+                    "_acpUsage":{"inputTokens":250,"uncachedInputTokens":250,"cachedReadTokens":0,"outputTokens":50,"totalTokens":300,"source":"transcript"}}),
+            ],
+            checkpoints: Vec::new(),
+            usage: Value::Null,
+            unassigned_usage: Value::Null,
+            last_context_usage: None,
+            complete: true,
+        };
+        let combined_prev = reconciled_session_usage(&saved_with_prev, &snap_prev);
+        assert_eq!(combined_prev["totalTokens"], 5400, "97s 旧记录不得越过 100s 前序轮被 105s 吞掉，且 0 时间戳后继轮不得封杀 105s");
     }
 
     #[tokio::test]

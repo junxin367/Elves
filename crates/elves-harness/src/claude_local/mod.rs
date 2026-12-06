@@ -98,12 +98,75 @@ pub(super) fn normalized_path_key(path: &Path) -> String {
     }
 }
 
-/// 检查路径本身是否为符号链接或 Windows 重解析点（junction/symlink）。
-pub(super) fn is_reparse_or_symlink(path: &Path) -> bool {
+/// 检查路径本身是否为符号链接或 Windows 危险重解析点（symlink/junction/LX_SYMLINK/AppExecLink 等）。
+/// Windows 下采用严格白名单：通过 `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` + `FileAttributeTagInfo`
+/// 仅放行透明云盘/压缩重解析点（`IO_REPARSE_TAG_CLOUD*` / `WOF` / `DEDUP`），保留 `\\?\` 长路径支持，
+/// 其余重解析点及查询失败均保守拦截，避免安全门禁回退或长路径 OneDrive 用户统计全空。
+pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    is_reparse_metadata(&meta)
+    if !is_reparse_metadata(&meta) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        is_windows_disallowed_reparse_point(path)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_disallowed_reparse_point(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+
+    const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+    const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+    // Microsoft 分配给 OneDrive / Cloud Files 的 16 个连续云文件重解析标签（0x9000_001A .. 0x9000_F01A）。
+    fn is_safe_transparent_reparse_tag(tag: u32) -> bool {
+        (tag & !0x0000_F000) == 0x9000_001A
+            || matches!(tag, IO_REPARSE_TAG_WOF | IO_REPARSE_TAG_DEDUP)
+    }
+
+    // 经由 std::fs::OpenOptions 打开重解析点本身（dwDesiredAccess = 0，无需读写权限），
+    // 自动复用 Rust std 的 maybe_verbatim 处理 >260 字符无 `\\?\` 的 OneDrive 长路径与 UNC 路径，并由 RAII 自动释放句柄。
+    let Ok(file) = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+    else {
+        // 无法打开重解析点读取标签时保守拦截，不放宽符号链接安全边界。
+        return true;
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    let queried = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileAttributeTagInfo,
+            (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast::<c_void>(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if queried.is_err() {
+        return true;
+    }
+    if (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        return false;
+    }
+    !is_safe_transparent_reparse_tag(info.ReparseTag)
 }
 
 pub(super) fn is_reparse_metadata(meta: &fs::Metadata) -> bool {

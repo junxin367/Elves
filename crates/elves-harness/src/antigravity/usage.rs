@@ -8,8 +8,9 @@
 //! - 订阅等级优先采纳 `statusLine` 的 `plan_tier`；实机 CLI（如 agy 1.5.20+）未在 `statusLine` 返回该字段或走 `usage` 兜底且同账号尚无有效等级缓存时，通过所属实例隔离的官方 `agy acp` 只读登录确认与 `authenticate` 补齐 `_meta.antigravity.tier`，同时复用会话与模型探测返回的官方等级；
 //! - 窗口已消耗 Token 与公开价格金额估算仅在用户显式展开弹层（`includeLocal: true`）时只读扫描目标实例本地 `transcript[_full].jsonl`。
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -31,7 +32,7 @@ const MAX_CLI_USAGE_OUTPUT: u64 = 256 * 1024;
 const MAX_CLI_USAGE_STDERR: u64 = 64 * 1024;
 const TIER_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const TIER_PROBE_RETRY: Duration = Duration::from_secs(600);
-const MAX_TRANSCRIPT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
 const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
 const TIMEZONE_PROBE: &str = r#"printf '__CODEX_ELVES_TZ__%s\n' "${TZ-}"; printf '__CODEX_ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__CODEX_ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
@@ -783,7 +784,8 @@ impl Antigravity {
                 .await
                 .unwrap_or(Value::Null);
         }
-        let Some(gemini_root) = self.quota_gemini_root(config).await else {
+        // 与 session_metrics 统一复用 resolve_gemini_root，避免 WSL 冷启动未缓存 $HOME 时硬猜 /home/<user> 错位。
+        let Some(gemini_root) = self.resolve_gemini_root(config).await else {
             return Value::Null;
         };
         // 公开价格表由 public_prices.rs 统一下载与缓存，与 Claude 额度详情、会话费用共用同一份。
@@ -802,7 +804,9 @@ impl Antigravity {
             cache
                 .get(&instance)
                 .filter(|c| c.config == *config && &c.scope == scope && c.windows == windows_sig)
-                .and_then(|c| c.retained.clone())
+                .and_then(|c| c.retained.as_ref())
+                .filter(|(collected, _)| within_retention(Some(*collected)))
+                .cloned()
         };
         cache.insert(
             instance,
@@ -1183,17 +1187,36 @@ pub(crate) fn classify_group_id_and_label(name: &str) -> (String, String) {
     }
 }
 
-pub(crate) fn classify_model_group(model: &str) -> &'static str {
-    let lower = model.trim().to_ascii_lowercase();
+pub(crate) fn classify_model_group(model: &str) -> Option<&'static str> {
+    let mut lower = model.trim().to_ascii_lowercase();
+    // 兼容 models/gemini-*、providers/anthropic/*、us.anthropic.claude-* 等路由与 Bedrock 前缀。
+    if let Some((_, tail)) = lower.rsplit_once('/') {
+        lower = tail.to_owned();
+    }
+    for prefix in [
+        "us.anthropic.",
+        "eu.anthropic.",
+        "apac.anthropic.",
+        "global.anthropic.",
+        "anthropic.",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            lower = rest.to_owned();
+            break;
+        }
+    }
     if lower.starts_with("claude-")
         || lower.starts_with("gpt-")
         || lower.starts_with("o1")
         || lower.starts_with("o3")
         || lower.starts_with("o4")
     {
-        "thirdParty"
+        Some("thirdParty")
+    } else if lower.starts_with("gemini-") {
+        Some("gemini")
     } else {
-        "gemini"
+        // 空模型或未识别内部调用不强行归入 gemini 分组，避免污染整个 Gemini 窗口的金额统计。
+        None
     }
 }
 
@@ -1431,50 +1454,170 @@ fn attach_group_metrics(usage: &mut Value, metrics: &Value) {
     }
 }
 
+fn read_bounded_jsonl_line(
+    reader: &mut BufReader<std::fs::File>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > MAX_TRANSCRIPT_LINE_BYTES {
+                let keep = (MAX_TRANSCRIPT_LINE_BYTES + 1)
+                    .saturating_sub(buf.len())
+                    .min(take);
+                buf.extend_from_slice(&available[..keep]);
+                reader.consume(take);
+                too_long = true;
+            } else {
+                buf.extend_from_slice(&available[..take]);
+                reader.consume(take);
+            }
+            return Ok(Some(too_long));
+        }
+        let len = available.len();
+        if buf.len() + len > MAX_TRANSCRIPT_LINE_BYTES {
+            let keep = (MAX_TRANSCRIPT_LINE_BYTES + 1)
+                .saturating_sub(buf.len())
+                .min(len);
+            buf.extend_from_slice(&available[..keep]);
+            reader.consume(len);
+            loop {
+                let rest = reader.fill_buf()?;
+                if rest.is_empty() {
+                    break;
+                }
+                if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                    reader.consume(nl + 1);
+                    break;
+                }
+                let rlen = rest.len();
+                reader.consume(rlen);
+            }
+            return Ok(Some(true));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    if buf.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(too_long))
+    }
+}
+
+fn safe_regular_dir(path: &Path) -> Result<bool, std::io::Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(!meta.file_type().is_symlink()
+            && meta.is_dir()
+            && !crate::claude::local::is_reparse_or_symlink(path)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn scan_local_transcript_windows(
     gemini_root: &Path,
     specs: &[ActiveWindowSpec],
     prices: &Value,
     observed_at_ms: u64,
 ) -> Value {
-    if !gemini_root.is_absolute() || specs.is_empty() {
+    if !gemini_root.is_absolute()
+        || specs.is_empty()
+        || !safe_regular_dir(gemini_root).unwrap_or(false)
+    {
         return Value::Null;
     }
     let earliest_start = specs.iter().map(|s| s.start_ms).min().unwrap_or(0);
 
-    #[derive(Default)]
-    struct Accumulator {
-        tokens: u64,
-        cost_usd: f64,
-        missing_price: bool,
-    }
-
-    let mut acc: Vec<Accumulator> = specs.iter().map(|_| Accumulator::default()).collect();
-    let mut seen_convs = HashSet::new();
+    // 1. 先跨三个产品目录按 conv_id 选出最新有效转录文件，再统一扫描：
+    //    避免旧/空的 antigravity 目录提前抢注 seen_convs 导致活跃 antigravity-cli 转录被丢弃；
+    //    全程核对中间目录与文件均非符号链接或 Windows Junction，严格区分 NotFound 与 I/O 错误，绝不伪造 0。
+    let mut best_files: HashMap<String, (PathBuf, u64)> = HashMap::new();
+    let mut had_io_error = false;
     for product_dir in ["antigravity", "antigravity-cli", "antigravity-ide"] {
-        let brain_dir = gemini_root.join(product_dir).join("brain");
-        let Ok(entries) = std::fs::read_dir(&brain_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let conv_id = entry.file_name().to_string_lossy().into_owned();
-            if !local_store::valid_native_id(&conv_id) || !seen_convs.insert(conv_id) {
+        let product_path = gemini_root.join(product_dir);
+        match safe_regular_dir(&product_path) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => {
+                had_io_error = true;
                 continue;
             }
-            let Ok(dir_meta) = std::fs::symlink_metadata(entry.path()) else {
+        }
+        let brain_dir = product_path.join("brain");
+        match safe_regular_dir(&brain_dir) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => {
+                had_io_error = true;
+                continue;
+            }
+        }
+        let entries = match std::fs::read_dir(&brain_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                had_io_error = true;
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                had_io_error = true;
                 continue;
             };
-            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            let conv_id = entry.file_name().to_string_lossy().into_owned();
+            if !local_store::valid_native_id(&conv_id) {
                 continue;
             }
-            let logs_dir = entry.path().join(".system_generated").join("logs");
-            let mut chosen = None;
+            let conv_dir = entry.path();
+            match safe_regular_dir(&conv_dir) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    had_io_error = true;
+                    continue;
+                }
+            }
+            let sys_dir = conv_dir.join(".system_generated");
+            match safe_regular_dir(&sys_dir) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    had_io_error = true;
+                    continue;
+                }
+            }
+            let logs_dir = sys_dir.join("logs");
+            match safe_regular_dir(&logs_dir) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    had_io_error = true;
+                    continue;
+                }
+            }
             for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
                 let candidate = logs_dir.join(filename);
-                let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
-                    continue;
+                let meta = match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) => meta,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        had_io_error = true;
+                        continue;
+                    }
                 };
-                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_TRANSCRIPT_BYTES {
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.len() == 0
+                    || crate::claude::local::is_reparse_or_symlink(&candidate)
+                {
                     continue;
                 }
                 let mtime_ms = meta
@@ -1483,64 +1626,254 @@ fn scan_local_transcript_windows(
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .and_then(|d| u64::try_from(d.as_millis()).ok())
                     .unwrap_or(0);
-                // 文件最后修改时间早于最早活跃窗口起点时直接跳过，不读取正文。
-                if mtime_ms > 0 && mtime_ms < earliest_start {
-                    chosen = None;
-                    break;
+                // 同目录优先 transcript_full.jsonl；跨目录取最新 mtime，避免旧副本盖住活跃转录。
+                let replace = best_files
+                    .get(&conv_id)
+                    .is_none_or(|(_, prev_mtime)| mtime_ms > *prev_mtime);
+                if replace {
+                    best_files.insert(conv_id.clone(), (candidate, mtime_ms));
                 }
-                chosen = Some(candidate);
                 break;
             }
-            let Some(path) = chosen else {
+        }
+    }
+    if had_io_error {
+        return Value::Null;
+    }
+
+    #[derive(Default)]
+    struct Accumulator {
+        tokens: u64,
+        cost_usd: f64,
+        missing_price: bool,
+        incomplete: bool,
+    }
+
+    struct ObservedCall {
+        ts_ms: u64,
+        group_id: &'static str,
+        step_tokens: u64,
+        step_cost: Option<f64>,
+    }
+
+    enum CallEntry {
+        Valid(ObservedCall),
+        Invalid { ts_ms: u64 },
+    }
+
+    let mut acc: Vec<Accumulator> = specs.iter().map(|_| Accumulator::default()).collect();
+    let mut line_buf = Vec::new();
+    for (path, mtime_ms) in best_files.into_values() {
+        // 文件最后修改时间早于最早活跃窗口起点时直接跳过，不读取正文。
+        if mtime_ms > 0 && mtime_ms < earliest_start {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            return Value::Null;
+        };
+        let mut reader = BufReader::new(file);
+        // 同一会话内按 (branch_generation, step_index) 去重：
+        // - 同分支重复写出的同一步（流式补全/状态刷新）仅按更新时间戳/更大值覆盖，绝不双算，
+        //   且先落盘的不完整流式半行可被同 step_index 后续完整行治愈，不再误杀整个活跃窗口；
+        // - 发生 /rewind 时推进 branch_generation，保留回退前已实际消耗的物理 API 调用且不与新分支复用步号碰撞；
+        // - 损坏行或超长行按时间上界 file_bad_at_ms 仅隔离受影响窗口，不让历史旧坏行毒化今日活跃 5h 窗口。
+        let mut active_steps: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+        let mut branch_generation = 0u64;
+        let mut calls: BTreeMap<(u64, u64), CallEntry> = BTreeMap::new();
+        let mut line_idx = 0u64;
+        let mut bad_pending = false;
+        let mut file_bad_at_ms = 0u64;
+        loop {
+            let too_long = match read_bounded_jsonl_line(&mut reader, &mut line_buf) {
+                Ok(Some(too_long)) => too_long,
+                Ok(None) => break,
+                Err(_) => return Value::Null,
+            };
+            line_idx += 1;
+            let contains_bytes = |needle: &[u8]| line_buf.windows(needle.len()).any(|w| w == needle);
+            if too_long {
+                // 在完整已读缓冲内检查：若超长行属于 PLANNER_RESPONSE / CHECKPOINT / USER_INPUT（或无法排除），
+                // 标记坏行待结算时间上界，避免漏算用量或破坏 /rewind 分支切分。
+                let is_benign_non_usage = !contains_bytes(b"PLANNER_RESPONSE")
+                    && !contains_bytes(b"CHECKPOINT")
+                    && !contains_bytes(b"USER_INPUT")
+                    && (contains_bytes(b"\"GENERIC\"") || contains_bytes(b"\"SYSTEM_MESSAGE\""));
+                if !is_benign_non_usage {
+                    bad_pending = true;
+                }
+                continue;
+            }
+            let has_user = contains_bytes(b"USER_INPUT");
+            let has_planner = contains_bytes(b"PLANNER_RESPONSE");
+            let has_checkpoint = contains_bytes(b"CHECKPOINT");
+            if !has_user && !has_planner && !has_checkpoint {
+                if bad_pending
+                    && contains_bytes(b"created_at")
+                    && let Ok(row) = serde_json::from_slice::<Value>(&line_buf)
+                    && let Some(ts) = row["created_at"]
+                        .as_str()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+                        .filter(|&ms| ms > 0)
+                {
+                    file_bad_at_ms = file_bad_at_ms.max(ts);
+                    bad_pending = false;
+                }
+                continue;
+            }
+            let Ok(row) = serde_json::from_slice::<Value>(&line_buf) else {
+                if has_planner || has_checkpoint || has_user {
+                    bad_pending = true;
+                }
                 continue;
             };
-            let Ok(text) = std::fs::read_to_string(&path) else {
+            let parsed_ts_ms = row["created_at"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+                .filter(|&ms| ms > 0);
+            if bad_pending && let Some(ts) = parsed_ts_ms {
+                file_bad_at_ms = file_bad_at_ms.max(ts);
+                bad_pending = false;
+            }
+            let row_type = row["type"].as_str().unwrap_or("");
+            if row_type == "USER_INPUT" {
+                let Some(step) = row["step_index"].as_u64() else {
+                    continue;
+                };
+                if let Some((_, &existing_ts)) = active_steps.range(step..).next()
+                    && local_store::is_user_input_rewind(step, existing_ts, parsed_ts_ms)
+                {
+                    branch_generation += 1;
+                    active_steps.split_off(&step);
+                }
+                active_steps.insert(step, parsed_ts_ms);
+                continue;
+            }
+            let is_billable_checkpoint =
+                row_type == "CHECKPOINT" && row["status"].as_str() == Some("DONE");
+            if row_type != "PLANNER_RESPONSE" && !is_billable_checkpoint {
+                continue;
+            }
+            if let Some(step) = row["step_index"].as_u64() {
+                active_steps.entry(step).or_insert(parsed_ts_ms);
+            }
+            let has_any_token_field = row.get("input_tokens").is_some()
+                || row.get("cache_read_tokens").is_some()
+                || row.get("output_tokens").is_some();
+            if !has_any_token_field {
+                continue;
+            }
+            // 携带计费 token 字段却缺失或为零纪元占位 created_at 时不得静默丢弃，标记坏行待结算时间上界。
+            let Some(ts_ms) = parsed_ts_ms else {
+                bad_pending = true;
                 continue;
             };
-            for line in text.lines() {
-                if !line.contains("PLANNER_RESPONSE") {
-                    continue;
+            if ts_ms < earliest_start || ts_ms > observed_at_ms.saturating_add(30_000) {
+                continue;
+            }
+            // 一旦出现用量字段，要求 input_tokens 与 output_tokens 为合法非负整数（cache_read_tokens 允许省略/null 视为 0），
+            // 缺失或非法类型若带 step_index 则按同 key 暂记为 Invalid（可被后续同 step_index 完整行治愈），
+            // 无 step_index 无法去重时直接推进 file_bad_at_ms，绝不静默补零。
+            let parse_opt_zero = |key: &str| -> Option<u64> {
+                match row.get(key) {
+                    None | Some(Value::Null) => Some(0),
+                    Some(v) => v.as_u64(),
                 }
-                let Ok(row) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
-                if row["type"] != "PLANNER_RESPONSE" {
-                    continue;
+            };
+            let step_index_opt = row["step_index"].as_u64();
+            let (Some(uncached_in), Some(cache_read), Some(out)) = (
+                row.get("input_tokens").and_then(Value::as_u64),
+                parse_opt_zero("cache_read_tokens"),
+                row.get("output_tokens").and_then(Value::as_u64),
+            ) else {
+                if let Some(step) = step_index_opt {
+                    let call_key = (branch_generation, step);
+                    let should_mark_invalid = match calls.get(&call_key) {
+                        None => true,
+                        Some(CallEntry::Invalid { ts_ms: prev_ts }) => ts_ms >= *prev_ts,
+                        Some(CallEntry::Valid(prev)) => ts_ms > prev.ts_ms,
+                    };
+                    if should_mark_invalid {
+                        calls.insert(call_key, CallEntry::Invalid { ts_ms });
+                    }
+                } else {
+                    file_bad_at_ms = file_bad_at_ms.max(ts_ms);
                 }
-                let Some(ts_ms) = row["created_at"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
-                else {
-                    continue;
-                };
-                if ts_ms < earliest_start || ts_ms > observed_at_ms.saturating_add(30_000) {
-                    continue;
+                continue;
+            };
+            let step_tokens = uncached_in.saturating_add(cache_read).saturating_add(out);
+            if step_tokens == 0 {
+                continue;
+            }
+            let model_raw = row["model"].as_str().unwrap_or("");
+            let (base_model, _) = local_store::split_model_effort(model_raw.trim());
+            let Some(group_id) = classify_model_group(&base_model) else {
+                continue;
+            };
+            let reasoning = row
+                .get("thinking_tokens")
+                .or_else(|| row.get("thought_tokens"))
+                .and_then(Value::as_u64);
+            let step_cost = estimate_step_cost_usd(
+                prices,
+                &base_model,
+                uncached_in,
+                cache_read,
+                out,
+                reasoning,
+            );
+            let call_key = match step_index_opt {
+                Some(step) => (branch_generation, step),
+                None => (u64::MAX, line_idx),
+            };
+            let replace_call = match calls.get(&call_key) {
+                None => true,
+                Some(CallEntry::Invalid { .. }) => true,
+                Some(CallEntry::Valid(prev)) => {
+                    ts_ms > prev.ts_ms || (ts_ms == prev.ts_ms && step_tokens >= prev.step_tokens)
                 }
-                let uncached_in = row["input_tokens"].as_u64().unwrap_or(0);
-                let cache_read = row["cache_read_tokens"].as_u64().unwrap_or(0);
-                let out = row["output_tokens"].as_u64().unwrap_or(0);
-                let step_tokens = uncached_in.saturating_add(cache_read).saturating_add(out);
-                if step_tokens == 0 {
-                    continue;
-                }
-                let model_raw = row["model"].as_str().unwrap_or("");
-                let (base_model, _) = local_store::split_model_effort(model_raw.trim());
-                let group_id = classify_model_group(&base_model);
-                let step_cost = estimate_step_cost_usd(
-                    prices,
-                    &base_model,
-                    uncached_in,
-                    cache_read,
-                    out,
+            };
+            if replace_call {
+                calls.insert(
+                    call_key,
+                    CallEntry::Valid(ObservedCall {
+                        ts_ms,
+                        group_id,
+                        step_tokens,
+                        step_cost,
+                    }),
                 );
-                for (idx, spec) in specs.iter().enumerate() {
-                    if spec.group_id == group_id && ts_ms >= spec.start_ms && ts_ms <= spec.end_ms {
-                        acc[idx].tokens = acc[idx].tokens.saturating_add(step_tokens);
-                        match step_cost {
-                            Some(cost) => acc[idx].cost_usd += cost,
-                            None => acc[idx].missing_price = true,
-                        }
+            }
+        }
+        if bad_pending {
+            file_bad_at_ms = file_bad_at_ms.max(if mtime_ms > 0 { mtime_ms } else { observed_at_ms });
+        }
+        for entry in calls.values() {
+            if let CallEntry::Invalid { ts_ms } = entry {
+                file_bad_at_ms = file_bad_at_ms.max(*ts_ms);
+            }
+        }
+        if file_bad_at_ms > 0 {
+            for (idx, spec) in specs.iter().enumerate() {
+                if spec.start_ms <= file_bad_at_ms {
+                    acc[idx].incomplete = true;
+                }
+            }
+        }
+        for entry in calls.into_values() {
+            let CallEntry::Valid(call) = entry else {
+                continue;
+            };
+            for (idx, spec) in specs.iter().enumerate() {
+                if spec.group_id == call.group_id
+                    && call.ts_ms >= spec.start_ms
+                    && call.ts_ms <= spec.end_ms
+                {
+                    acc[idx].tokens = acc[idx].tokens.saturating_add(call.step_tokens);
+                    match call.step_cost {
+                        Some(cost) => acc[idx].cost_usd += cost,
+                        None => acc[idx].missing_price = true,
                     }
                 }
             }
@@ -1550,6 +1883,9 @@ fn scan_local_transcript_windows(
     let mut out = serde_json::Map::new();
     for (idx, spec) in specs.iter().enumerate() {
         let item = &acc[idx];
+        if item.incomplete {
+            continue;
+        }
         let cost_val = if item.tokens == 0 {
             Some(0.0)
         } else if !item.missing_price && item.cost_usd.is_finite() && item.cost_usd >= 0.0 {
@@ -1580,6 +1916,7 @@ fn estimate_step_cost_usd(
     uncached_input: u64,
     cache_read: u64,
     output: u64,
+    reasoning_tokens: Option<u64>,
 ) -> Option<f64> {
     if model.is_empty() || !prices.is_object() {
         return None;
@@ -1631,11 +1968,25 @@ fn estimate_step_cost_usd(
         total += (uncached_input as f64) * rate("input_cost_per_token")?;
     }
     if cache_read > 0 {
-        let cache_rate = rate("cache_read_input_token_cost").or_else(|| rate("input_cost_per_token"))?;
+        // 对齐 session_metrics_cost.rs：缺缓存读单价时保持未知，绝不回退全价 input_cost_per_token 虚算 10 倍费用。
+        let cache_rate = rate("cache_read_input_token_cost")?;
         total += (cache_read as f64) * cache_rate;
     }
     if output > 0 {
-        total += (output as f64) * rate("output_cost_per_token")?;
+        // 对齐 session_metrics_cost.rs：推理单价与输出单价一致时按总输出计价，异价且缺拆分时保持未知。
+        let output_rate = rate("output_cost_per_token")?;
+        if row.get("output_cost_per_reasoning_token").is_some() {
+            let reasoning_rate = rate("output_cost_per_reasoning_token")?;
+            if (output_rate - reasoning_rate).abs() <= 1e-15 {
+                total += (output as f64) * output_rate;
+            } else {
+                let reasoning = reasoning_tokens.filter(|count| *count <= output)?;
+                total += ((output - reasoning) as f64) * output_rate
+                    + (reasoning as f64) * reasoning_rate;
+            }
+        } else {
+            total += (output as f64) * output_rate;
+        }
     }
     total.is_finite().then_some(total)
 }
@@ -3303,5 +3654,243 @@ while ($true) {
         assert_eq!(lines("usage-calls.txt").len(), 3, "TUI 已明确 401 未登录时不得再走 usage 兜底");
 
         service.release().await;
+    }
+
+    #[tokio::test]
+    async fn token_001_first_email_discovery_keeps_changed_at_zero_while_real_switch_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let cfg = EnvConfig {
+            distribution: "wsl-test".into(),
+            user: "tester".into(),
+            executable: "/usr/bin/agy".into(),
+        };
+        // 1. WSL / 纯 CLI 实例无桌面邮箱文件，首次由 CLI 确认邮箱（None -> Some）不应视作换号，changed_at 保持 0。
+        let initial = ag.quota_identity(&cfg).await;
+        let first = ag
+            .update_quota_identity(
+                &cfg,
+                Some((
+                    initial.scope.as_str(),
+                    Some("wsl@example.test".into()),
+                    Some("Google AI Pro"),
+                    false,
+                )),
+            )
+            .await;
+        assert_eq!(first.email.as_deref(), Some("wsl@example.test"));
+        assert_eq!(
+            first.changed_at, 0,
+            "首次确认登录邮箱不能设置 changed_at，否则长达 7 天的活跃窗口全被过滤"
+        );
+        let five_reset = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let seven_reset = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        let usage = json!({
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 10.0, "resetsAt": five_reset},
+                "sevenDay": {"usedPercentage": 20.0, "resetsAt": seven_reset}
+            }]
+        });
+        assert_eq!(local_windows(&usage, first.changed_at).len(), 2);
+
+        // 2. 真正切换到另一账号时，changed_at 必须刷新到当前时间以过滤旧账号历史窗口。
+        let switched = ag
+            .update_quota_identity(
+                &cfg,
+                Some((
+                    first.scope.as_str(),
+                    Some("other@example.test".into()),
+                    Some("Google AI Pro"),
+                    false,
+                )),
+            )
+            .await;
+        assert!(switched.changed_at > 0);
+        assert!(local_windows(&usage, switched.changed_at).is_empty());
+
+        // 3. 显式登出并重新登录同一账号时，changed_at 仍必须刷新。
+        let logged_out = ag
+            .update_quota_identity(&cfg, Some((switched.scope.as_str(), None, None, true)))
+            .await;
+        assert!(logged_out.signed_out);
+        assert!(logged_out.changed_at > 0);
+        let relogin = ag
+            .update_quota_identity(
+                &cfg,
+                Some((
+                    logged_out.scope.as_str(),
+                    Some("other@example.test".into()),
+                    Some("Google AI Pro"),
+                    false,
+                )),
+            )
+            .await;
+        assert!(!relogin.signed_out);
+        assert!(relogin.changed_at >= logged_out.changed_at);
+    }
+
+    #[test]
+    fn token_001_local_transcript_window_scan_dedup_rewind_stale_dir_unreachable_and_pricing() {
+        let dir = tempfile::tempdir().unwrap();
+        let end_ms = chrono::DateTime::parse_from_rfc3339("2026-11-26T17:00:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-26T15:00:00Z")
+            .unwrap()
+            .timestamp_millis() as u64;
+        let specs = vec![
+            ActiveWindowSpec {
+                group_id: "gemini".into(),
+                window_key: "fiveHour".into(),
+                start_ms: end_ms - 5 * 3600 * 1000,
+                end_ms,
+            },
+            ActiveWindowSpec {
+                group_id: "thirdParty".into(),
+                window_key: "fiveHour".into(),
+                start_ms: end_ms - 5 * 3600 * 1000,
+                end_ms,
+            },
+        ];
+        let prices = json!({
+            "gemini/gemini-4-neon": {
+                "input_cost_per_token": 3e-6,
+                "output_cost_per_token": 1.5e-5,
+                "output_cost_per_reasoning_token": 1.5e-5,
+                "cache_read_input_token_cost": 1.5e-7
+            },
+            "claude-no-cache-price": {
+                "input_cost_per_token": 3e-6,
+                "output_cost_per_token": 1.5e-5
+            }
+        });
+
+        // 1. 不可达根目录绝不能伪造 0 Token / $0.00。
+        let missing_root = dir.path().join("unreachable-gemini");
+        assert!(scan_local_transcript_windows(&missing_root, &specs, &prices, now).is_null());
+
+        // 2. 旧/空的 antigravity 目录不能遮盖较新的 antigravity-cli 转录；
+        //    同分支重复 step_index 覆写去重，/rewind 后复用的 step_index 分别计入物理消耗；
+        //    空/未知模型不归入 gemini 污染计费。
+        let gemini = dir.path().join(".gemini");
+        let stale_logs = gemini
+            .join("antigravity")
+            .join("brain")
+            .join("sess-dup")
+            .join(".system_generated")
+            .join("logs");
+        let cli_logs = gemini
+            .join("antigravity-cli")
+            .join("brain")
+            .join("sess-dup")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&stale_logs).unwrap();
+        std::fs::create_dir_all(&cli_logs).unwrap();
+        let stale_path = stale_logs.join("transcript_full.jsonl");
+        std::fs::write(&stale_path, "{\"type\":\"USER_INPUT\",\"step_index\":0,\"content\":\"old\"}\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now - 3_600_000))
+            .unwrap();
+
+        let cli_path = cli_logs.join("transcript_full.jsonl");
+        let cli_rows = [
+            // 首轮：step 1 先落盘流式半行（缺 output_tokens），再落盘完整终态行（1000+2000+100=3100），
+            // 后行必须能治愈先行，绝不误杀整个 5h/7d 活跃窗口；再重放更小流式快照也不得覆盖。
+            r#"{"type":"USER_INPUT","step_index":0,"created_at":"2026-11-26T14:00:00Z","content":"hi"}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:00:01Z","model":"gemini-4-neon-high","input_tokens":1000}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:00:02Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":10}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:00:03Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":2000,"output_tokens":100}"#,
+            // /rewind 回到 step 0 后重发：新分支的 step 1 是独立物理 API 调用（500+0+50=550），不能覆盖旧分支 step 1
+            r#"{"type":"USER_INPUT","step_index":0,"created_at":"2026-11-26T14:05:00Z","content":"hi edited"}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-11-26T14:05:02Z","model":"google/gemini-4-neon-high","input_tokens":500,"cache_read_tokens":0,"output_tokens":50}"#,
+            // 空/未知模型不得误归 gemini 组
+            r#"{"type":"PLANNER_RESPONSE","step_index":2,"created_at":"2026-11-26T14:06:00Z","model":"","input_tokens":9999,"cache_read_tokens":0,"output_tokens":1}"#,
+            r#"{"type":"PLANNER_RESPONSE","step_index":3,"created_at":"2026-11-26T14:06:05Z","model":"unknown-model-x","input_tokens":9999,"cache_read_tokens":0,"output_tokens":1}"#,
+            // 缺失 cache_read_input_token_cost 的模型带 cache_read>0 时，计费必须返回 null（绝不按 input 单价 10 倍高估）
+            r#"{"type":"PLANNER_RESPONSE","step_index":4,"created_at":"2026-11-26T14:07:00Z","model":"claude-no-cache-price","input_tokens":100,"cache_read_tokens":500,"output_tokens":20}"#,
+        ];
+        std::fs::write(&cli_path, cli_rows.join("\n") + "\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cli_path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now))
+            .unwrap();
+
+        let scanned = scan_local_transcript_windows(&gemini, &specs, &prices, now);
+        assert_eq!(scanned["gemini:fiveHour"]["usedTokens"], 3100 + 550);
+        let expected_gemini_cost =
+            (1000.0 * 3e-6 + 2000.0 * 1.5e-7 + 100.0 * 1.5e-5) + (500.0 * 3e-6 + 50.0 * 1.5e-5);
+        let actual_gemini_cost = scanned["gemini:fiveHour"]["usedCostUsd"].as_f64().unwrap();
+        assert!((actual_gemini_cost - expected_gemini_cost).abs() < 1e-12);
+        // thirdParty 仅计入 claude-no-cache-price 的 620 Token，且因缺失 cache_read 单价，费用必须为 null
+        assert_eq!(scanned["thirdParty:fiveHour"]["usedTokens"], 620);
+        assert!(scanned["thirdParty:fiveHour"]["usedCostUsd"].is_null());
+
+        // 3. 路由与 Bedrock 前缀分类、CHECKPOINT 摘要计入，以及历史坏行仅隔离 7d 而不毒化 5h。
+        assert_eq!(classify_model_group("models/gemini-4-neon"), Some("gemini"));
+        assert_eq!(classify_model_group("us.anthropic.claude-sonnet-4-5-v1:0"), Some("thirdParty"));
+        let bad_old_logs = gemini
+            .join("antigravity-cli")
+            .join("brain")
+            .join("sess-old-bad")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&bad_old_logs).unwrap();
+        let bad_old_path = bad_old_logs.join("transcript_full.jsonl");
+        std::fs::write(&bad_old_path, "{\"type\":\"PLANNER_RESPONSE\", corrupted\n").unwrap();
+        // 坏文件 mtime 设为 2 天前（在 7d 窗口内、早于 5h 窗口起点）
+        let two_days_ago = now - 2 * 24 * 3600 * 1000;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&bad_old_path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(two_days_ago))
+            .unwrap();
+        let seven_end = end_ms + 3 * 24 * 3600 * 1000;
+        let specs_both = vec![
+            ActiveWindowSpec {
+                group_id: "gemini".into(),
+                window_key: "fiveHour".into(),
+                start_ms: end_ms - 5 * 3600 * 1000,
+                end_ms,
+            },
+            ActiveWindowSpec {
+                group_id: "gemini".into(),
+                window_key: "sevenDay".into(),
+                start_ms: seven_end - 7 * 24 * 3600 * 1000,
+                end_ms: seven_end,
+            },
+        ];
+        // 在 cli_path 追加一条 DONE CHECKPOINT（200 input + 50 output = 250）
+        let mut appended = std::fs::OpenOptions::new().append(true).open(&cli_path).unwrap();
+        use std::io::Write as _;
+        writeln!(
+            appended,
+            r#"{{"type":"CHECKPOINT","step_index":5,"status":"DONE","created_at":"2026-11-26T14:08:00Z","model":"models/gemini-4-neon","input_tokens":200,"cache_read_tokens":0,"output_tokens":50}}"#
+        )
+        .unwrap();
+        drop(appended);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&cli_path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now))
+            .unwrap();
+        let scanned_both = scan_local_transcript_windows(&gemini, &specs_both, &prices, now);
+        assert_eq!(
+            scanned_both["gemini:fiveHour"]["usedTokens"],
+            3100 + 550 + 250,
+            "2 天前的旧坏文件不得毒化今日 5h 窗口，且 DONE CHECKPOINT 应纳入统计"
+        );
+        assert!(
+            scanned_both["gemini:sevenDay"].is_null(),
+            "包含 2 天前坏文件的 7d 窗口仍必须诚实返回未知"
+        );
     }
 }

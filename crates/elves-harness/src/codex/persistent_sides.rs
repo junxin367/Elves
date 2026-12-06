@@ -61,6 +61,24 @@ impl CodexHarness {
         {
             return true;
         }
+        {
+            let projection = self.projection.read().await;
+            if projection.persistent_sides.contains_key(id) {
+                return true;
+            }
+            if let Some(thread) = projection.threads.get(id) {
+                if attached_parent_id(thread).is_some() {
+                    return true;
+                }
+                // 仅当投影对象是完整归一化后的线程元数据（含 id 与 path/cwd）时，才可确认是普通主会话并短路；
+                // 轻量通知写入的局部补丁对象（仅含 status / tokenUsage 等）必须继续走 thread/read 权威核验。
+                if thread["id"].as_str() == Some(id)
+                    && (thread["path"].is_string() || thread["cwd"].is_string())
+                {
+                    return false;
+                }
+            }
+        }
         self.runtime
             .read("thread/read", json!({"threadId":id,"includeTurns":false}))
             .await

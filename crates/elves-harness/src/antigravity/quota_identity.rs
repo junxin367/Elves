@@ -127,13 +127,21 @@ impl Identity {
     fn reconcile(&mut self, config: &EnvConfig, desktop: Option<String>) -> bool {
         // 账号与版本仅在实例配置变更或桌面登录账号切换时重置，不因超过 72 小时自动清空已有邮箱与等级。
         if self.config != *config || self.desktop != desktop || self.scope.is_empty() {
-            let changed_at = if self.email != desktop || self.config != *config {
+            // 仅在真正发生已知账号切换、显式登出后重登或配置变更时推进 changed_at，
+            // 首次从未确认邮箱(None)补齐到登录邮箱不视为换号，避免屏蔽长达 7 天的本地额度窗口统计。
+            let same_config = self.config == *config;
+            let keep_signed_out = same_config && self.signed_out && desktop.is_none();
+            let switched_account = (self.email.is_some() && self.email != desktop)
+                || (self.signed_out && desktop.is_some())
+                || !same_config;
+            let changed_at = if switched_account {
                 now_ms()
             } else {
                 self.changed_at
             };
             *self = Self::new(config, desktop);
             self.changed_at = changed_at;
+            self.signed_out = keep_signed_out;
             true
         } else {
             false
@@ -168,7 +176,12 @@ impl Identity {
             && self.tier_at >= self.changed_at;
         if email_changed {
             self.scope = uuid::Uuid::new_v4().to_string();
-            self.changed_at = now_ms();
+            // 仅在已知邮箱换号或显式登出后重新登录时推进 changed_at；
+            // WSL / 纯 CLI 实例无 app_storage.json，首次由 TUI/CLI 确认邮箱（None -> Some）不是换号，
+            // 若误设 changed_at = now_ms() 会导致长达 5h~7d 的活跃窗口全部被 local_windows 过滤。
+            if switched_known_email || self.signed_out {
+                self.changed_at = now_ms();
+            }
             if !preserve_unattributed_tier {
                 self.tier = None;
                 self.tier_at = 0;
@@ -423,12 +436,16 @@ impl Antigravity {
                             .and_then(|record| identity_from_account_record(&record, &cfg))
                             .map(|mut restored| {
                                 restored.desktop = desktop.clone();
-                                if previous
-                                    .as_ref()
-                                    .is_some_and(|prev| prev.email != restored.email)
-                                {
-                                    // 多账号切回历史账号时刷新 changed_at 并持久化，防止切换前其他账号的本地转录混入当前窗口消耗预测。
-                                    restored.changed_at = now_ms();
+                                if let Some(prev) = previous.as_ref() {
+                                    if (prev.email.is_some() && prev.email != restored.email)
+                                        || prev.signed_out
+                                    {
+                                        // 多账号切回历史账号时刷新 changed_at 并持久化，防止切换前其他账号的本地转录混入当前窗口消耗预测。
+                                        restored.changed_at = now_ms();
+                                    } else {
+                                        // 即便经由未确认邮箱中间态切回历史存档，changed_at 水位也绝不倒退，防止跨账号污染。
+                                        restored.changed_at = restored.changed_at.max(prev.changed_at);
+                                    }
                                 }
                                 restored
                             })

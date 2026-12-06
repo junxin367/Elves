@@ -1998,21 +1998,50 @@ impl HarnessController {
         if let Some(thread_id) = context_thread_id
             && context_usage::needs_usage(&value, &thread_id)
         {
-            let settings_path = self.state_dir.join("settings.json");
-            let fallback = value.clone();
-            let value = tokio::task::spawn_blocking(move || {
-                let Ok(settings) = SettingsStore::new(settings_path).load() else {
-                    return value;
-                };
-                let home = crate::codex_home::codex_home_dir_for_settings(&settings);
-                context_usage::fill_missing(&home, &thread_id, value)
-            })
-            .await
-            .unwrap_or(fallback);
+            let value = Box::pin(self.fill_context_usage_missing(thread_id, value)).await;
             authorization.check().await?;
             return Ok(value);
         }
         Ok(value)
+    }
+
+    async fn fill_context_usage_missing(&self, thread_id: String, value: Value) -> Value {
+        let live_home = self.harness.live_codex_home_dir().await;
+        let settings_path = self.state_dir.join("settings.json");
+        let fallback = value.clone();
+        tokio::task::spawn_blocking(move || {
+            let home = live_home.unwrap_or_else(|| {
+                let settings = SettingsStore::new(settings_path)
+                    .load()
+                    .unwrap_or_default();
+                crate::codex_home::codex_home_dir_for_settings(&settings)
+            });
+            context_usage::fill_missing(&home, &thread_id, value)
+        })
+        .await
+        .unwrap_or(fallback)
+    }
+
+    async fn codex_session_metrics_fallback(&self, id: String) -> Value {
+        let live_home = self.harness.live_codex_home_dir().await;
+        let settings_path = self.state_dir.join("settings.json");
+        let first_token = self.harness.session_first_token(&id).await;
+        let attached = self.harness.any_side(&id).await;
+        tokio::task::spawn_blocking(move || {
+            let home = live_home.unwrap_or_else(|| {
+                let settings = SettingsStore::new(settings_path)
+                    .load()
+                    .unwrap_or_default();
+                crate::codex_home::codex_home_dir_for_settings(&settings)
+            });
+            if attached {
+                session_metrics::codex_thread(&home, &id, first_token, true)
+            } else {
+                session_metrics::codex(&home, &id, first_token)
+            }
+        })
+        .await
+        .unwrap_or(Value::Null)
     }
 
     async fn harness_diagnostics(
@@ -2327,20 +2356,7 @@ impl HarnessController {
             } else if let Some(metrics) = self.harness.side_session_metrics(&id).await {
                 metrics
             } else {
-                let settings_path = self.state_dir.join("settings.json");
-                let first_token = self.harness.session_first_token(&id).await;
-                let attached = self.harness.any_side(&id).await;
-                let id = id.to_owned();
-                tokio::task::spawn_blocking(move || {
-                    let Ok(settings) = SettingsStore::new(settings_path).load() else {
-                        return Value::Null;
-                    };
-                    let home = crate::codex_home::codex_home_dir_for_settings(&settings);
-                    if attached { session_metrics::codex_thread(&home, &id, first_token, true) }
-                    else { session_metrics::codex(&home, &id, first_token) }
-                })
-                .await
-                .unwrap_or(Value::Null)
+                Box::pin(self.codex_session_metrics_fallback(id.to_owned())).await
             };
             if !claude_thread && !antigravity_thread {
                 self.harness.apply_generation_metrics(id, &mut metrics).await;

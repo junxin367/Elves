@@ -51,7 +51,7 @@ pub(crate) fn local_process_identity_created(pid: u32) -> Option<u64> {
 
 // 本机 Windows Claude 原生文件系统、历史读取、占用检测与目录信任实现，零 Python / WSL 依赖。
 #[path = "claude_local/mod.rs"]
-mod local;
+pub(crate) mod local;
 
 // 会话存档的分文件持久化与改动追踪，见模块文档。
 #[path = "claude_store.rs"]
@@ -284,6 +284,30 @@ fn is_displayed_claude_item(item: &Value) -> bool {
                     && item["event"].is_string())
 }
 
+/// 合并单条已退役请求用量：同一请求 ID 多次写入时按分项取较大值，避免旧流式小快照阻断完整快照。
+fn merge_spent_request(spent: &mut BTreeMap<String, Value>, id: &str, incoming: &Value) {
+    let Some(existing) = spent.get_mut(id) else {
+        spent.insert(id.to_owned(), incoming.clone());
+        return;
+    };
+    let mut merged = existing.clone();
+    if let (Some(dst), Some(src)) = (merged.as_object_mut(), incoming.as_object()) {
+        for key in ["inputTokens", "outputTokens", "steps", "cachedInputTokens"] {
+            let old = dst.get(key).and_then(Value::as_u64);
+            let new = src.get(key).and_then(Value::as_u64);
+            if let Some(best) = match (old, new) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            } {
+                dst.insert(key.to_owned(), json!(best));
+            }
+        }
+        *existing = merged;
+    }
+}
+
 impl Conversation {
     fn apply_native_settings(&mut self, settings: &Value) {
         if !settings.is_object() {
@@ -349,7 +373,8 @@ impl Conversation {
             super::session_metrics::claude(&self.turns)
         } else {
             let mut turns = self.turns.clone();
-            turns.push(json!({"_metricsRequests":self.spent_requests}));
+            // 标记为已退役伪轮次：计入总消费去重，但不参与活跃分支缓存倒计时。
+            turns.push(json!({"_metricsRetired":true,"_metricsRequests":self.spent_requests}));
             super::session_metrics::claude(&turns)
         };
         super::session_metrics::with_cache_expiry(metrics, &self.native_id)
@@ -2412,7 +2437,11 @@ impl Claude {
                 .get(id)
                 .filter(|c| !c.deleted)
                 .ok_or_else(|| error(404, "Claude 会话不存在"))?;
-            if !c.shared || c.turns.iter().all(|turn| turn["_metricsVersion"] == 2) {
+            // 空 turns 场景（如已发现但尚未打开历史，或 sidecar 缺失/损坏）不能因 `.all(...)` 空真直接跳过补读。
+            let needs_backfill = c.shared
+                && !c.native_id.is_empty()
+                && (c.turns.is_empty() || c.turns.iter().any(|turn| turn["_metricsVersion"] != 2));
+            if !needs_backfill {
                 return Ok(c.metrics());
             }
             (
@@ -2436,12 +2465,24 @@ impl Claude {
             "Claude 统计原生身份不匹配"
         );
         let projected = project_shared_history(&frame, "metrics-readonly");
+        let retired_requests = frame["retired_usage"]
+            .as_array()
+            .filter(|rows| !rows.is_empty())
+            .map(|rows| {
+                let mut ledger = json!({"_metricsRequests":{}});
+                for usage in rows {
+                    super::session_metrics::observe_claude(&mut ledger, usage);
+                }
+                ledger["_metricsRequests"].clone()
+            });
+        // 仅收录实际包含非空用量对象的轮次，避免 user 行已落盘但 assistant 用量未落盘的进行中轮次
+        // 以 Value::Null 命中 by_id 并提前封顶 _metricsVersion = 2。
         let by_id: HashMap<_, _> = projected
             .iter()
             .filter_map(|turn| {
-                turn["id"]
-                    .as_str()
-                    .map(|id| (id, turn["_metricsRequests"].clone()))
+                let id = turn["id"].as_str()?;
+                let requests = turn["_metricsRequests"].is_object().then(|| turn["_metricsRequests"].clone())?;
+                Some((id, requests))
             })
             .collect();
         let mut saved = self.saved.lock().await;
@@ -2451,14 +2492,46 @@ impl Claude {
             .filter(|c| !c.deleted && c.native_id == backfill.1)
             .ok_or_else(|| error(404, "Claude 会话不存在"))?;
         // 补读期间原生快照或另一页可能已补齐数字，不能让较早的只读结果覆盖新统计。
-        if c.turns.iter().all(|turn| turn["_metricsVersion"] == 2) {
+        if !c.turns.is_empty() && c.turns.iter().all(|turn| turn["_metricsVersion"] == 2) {
             return Ok(c.metrics());
         }
-        for turn in c.turns.untracked() {
+        // 同步吸收本次只读补读中的 retired_usage 到内存 spent_requests（仅补全缺失或更大值，不改动正文与未读状态）。
+        if let Some(retired) = retired_requests.as_ref().and_then(Value::as_object) {
+            for (req_id, usage) in retired {
+                merge_spent_request(&mut c.spent_requests, req_id, usage);
+            }
+        }
+        if c.turns.is_empty() {
+            // 正文尚未加载进内存时，直接基于只读投影与退役账本返回统计，不改写正文、未读或回执状态。
+            let mut readonly_turns = projected;
+            if !c.spent_requests.is_empty() {
+                readonly_turns.push(json!({"_metricsRetired":true,"_metricsRequests":c.spent_requests}));
+            }
+            return Ok(super::session_metrics::with_cache_expiry(
+                super::session_metrics::claude(&readonly_turns),
+                &c.native_id,
+            ));
+        }
+        let last_index = c.turns.len().saturating_sub(1);
+        for (idx, turn) in c.turns.untracked().iter_mut().enumerate() {
+            // 已为 v2 的轮次（包括正在流式写入的最新轮）直接跳过，避免滞后磁盘快照覆写实时统计。
+            if turn["_metricsVersion"] == 2 {
+                continue;
+            }
             if let Some(requests) = turn["id"].as_str().and_then(|id| by_id.get(id)) {
                 turn["_metricsRequests"] = requests.clone();
+                turn["_metricsVersion"] = json!(2);
+            } else {
+                // 仅对执行中/待定轮次（或缺少状态的末轮）保持未封顶等待日志落盘；
+                // 已终态（completed/failed/interrupted）的历史未命中旧轮封顶标记，杜绝 2 秒全量重读风暴。
+                let still_pending = matches!(
+                    turn["status"].as_str(),
+                    Some("inProgress" | "pending" | "unknown")
+                ) || (idx == last_index && turn["status"].is_null());
+                if !still_pending {
+                    turn["_metricsVersion"] = json!(2);
+                }
             }
-            turn["_metricsVersion"] = json!(2);
         }
         // 只补内存数字，不持久化整份正文、不发布历史更新，也不改变未读、执行或回执状态。
         Ok(c.metrics())
@@ -4477,9 +4550,7 @@ impl Claude {
                         for (request, usage) in
                             old["_metricsRequests"].as_object().into_iter().flatten()
                         {
-                            c.spent_requests
-                                .entry(request.clone())
-                                .or_insert_with(|| usage.clone());
+                            merge_spent_request(&mut c.spent_requests, request, usage);
                         }
                     }
                 }

@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use elves_core::cache_expiry::{CacheExpiry, SessionCacheExpiry, infer_cache_expiry};
 use serde_json::{Value, json};
@@ -175,12 +175,18 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
     }
     if frame["type"] != "assistant"
         || frame["isApiErrorMessage"] == true
+        || frame["isUnmetered"] == true
         || frame["message"]["model"] == "<synthetic>"
     {
         return;
     }
     let message = &frame["message"];
-    let Some(id) = message["id"].as_str().or_else(|| frame["uuid"].as_str()) else {
+    // 过滤空字符串 ID，避免多个无 ID 请求碰撞在同一 "" 键下导致步数塌缩与漏算。
+    let Some(id) = message["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| frame["uuid"].as_str().filter(|s| !s.is_empty()))
+    else {
         return;
     };
     let raw = &message["usage"];
@@ -208,14 +214,19 @@ pub(super) fn observe_claude(turn: &mut Value, frame: &Value) {
         else {
             return;
         };
-        let cached = part.get("cache_read_input_tokens").map_or(Some(0), count);
+        let is_compaction = part["type"].as_str() == Some("compaction");
+        let cached_field = part.get("cache_read_input_tokens").filter(|v| !v.is_null());
+        let cached = cached_field.map_or(Some(0), count);
         let created = part
             .get("cache_creation_input_tokens")
+            .filter(|v| !v.is_null())
             .map_or(Some(0), count);
         let (Some(cached), Some(created)) = (cached, created) else {
             return;
         };
-        if part.get("cache_read_input_tokens").is_some() {
+        // compaction 迭代协议允许省略 0 值缓存字段，与 session_metrics_cost::claude_parts 保持双向一致；
+        // 普通消息缺失 cache_read_input_tokens 时仍将 cacheHitRate 标为未知。
+        if cached_field.is_some() || is_compaction {
             cached_input = cached_input.saturating_add(cached);
         } else {
             cache_known = false;
@@ -348,13 +359,14 @@ pub(super) fn claude(turns: &[Value]) -> Value {
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["type"] == "userMessage"))
     });
-    let mut total = 0_u64;
-    let mut seen = HashSet::new();
-    let mut any_usage = false;
+    let mut by_id: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut latest_cache = None;
     for turn in turns {
+        let retired = turn["_metricsRetired"] == true;
         for (id, usage) in turn["_metricsRequests"].as_object().into_iter().flatten() {
-            if let Some(at) = timestamp(&usage["cacheObservedAtMs"])
+            // 已回退分支的退役请求计入累计消费，但不得覆盖活跃分支的缓存模型与倒计时。
+            if !retired
+                && let Some(at) = timestamp(&usage["cacheObservedAtMs"])
                 && latest_cache.as_ref().is_none_or(|(old, _, _)| at >= *old)
             {
                 latest_cache = Some((
@@ -363,15 +375,22 @@ pub(super) fn claude(turns: &[Value]) -> Value {
                     usage["cacheModel"].as_str().unwrap_or(""),
                 ));
             }
-            if seen.insert(id)
-                && let (Some(input), Some(output)) =
-                    (count(&usage["inputTokens"]), count(&usage["outputTokens"]))
+            if let (Some(input), Some(output)) =
+                (count(&usage["inputTokens"]), count(&usage["outputTokens"]))
             {
-                total = total.saturating_add(input).saturating_add(output);
-                any_usage = true;
+                // 跨轮去重按同一请求 ID 取各分项较大值，避免旧流式小快照盖住完整记录。
+                let entry = by_id.entry(id.as_str()).or_insert((0, 0));
+                entry.0 = entry.0.max(input);
+                entry.1 = entry.1.max(output);
             }
         }
     }
+    let any_usage = !by_id.is_empty();
+    let total = by_id
+        .values()
+        .fold(0_u64, |sum, (input, output)| {
+            sum.saturating_add(*input).saturating_add(*output)
+        });
     let mut input = 0_u64;
     let mut output = 0_u64;
     let mut steps = 0_u64;
@@ -478,6 +497,102 @@ struct CodexSideRound {
 }
 
 impl CodexSideMetrics {
+    pub(super) fn observe_standalone_compaction(&mut self, usage: &Value, model: &str, at: u64) {
+        let last = &usage["last"];
+        let (Some(native_total), Some(tokens), Some(input), Some(output)) = (
+            count(&usage["total"]["totalTokens"]),
+            count(&last["totalTokens"]),
+            count(&last["inputTokens"]),
+            count(&last["outputTokens"]),
+        ) else {
+            return;
+        };
+        // 独立 /compact 不新建聊天轮次，但真实模型调用会推进原生累计；
+        // 仅拦截无输入输出的纯估测帧（允许非标中转站 total != input+output 也能推进基线），
+        // 避免下一正常轮次被误判为 usage gap 永久清零总计。
+        if tokens == 0 || (input == 0 && output == 0) {
+            return;
+        }
+        let Some(base) = native_total.checked_sub(tokens) else {
+            return;
+        };
+        if self.native_total.is_some_and(|previous| base < previous) {
+            return;
+        }
+        let gap = self.native_total.is_some_and(|previous| base > previous);
+        let had_baseline = self.native_total.is_some();
+        self.native_total = Some(native_total);
+        // 首次聊天前若尚未建立侧边基线且原生累计大于本次压缩（含父会话历史），
+        // 无法完全排除复述父快照的可能：保守只定基线、不刷新侧边缓存倒计时并显式标 total_incomplete，
+        // 避免伪造侧边缓存倒计时或静默输出漏算压缩消耗的假完整总量。
+        if !had_baseline && base > 0 {
+            self.total_incomplete = true;
+            return;
+        }
+        self.total_incomplete |= gap;
+        self.total = self.total.saturating_add(tokens);
+        if !model.is_empty() {
+            let previous = self
+                .cache
+                .as_ref()
+                .filter(|(_, name, _)| name == model)
+                .and_then(|(_, _, expiry)| *expiry);
+            let expiry = infer_cache_expiry("responses", model, &Value::Null, last, at, previous);
+            self.cache = Some((at, model.to_owned(), expiry));
+        }
+    }
+
+    pub(super) fn current_round_id(&self) -> Option<&str> {
+        self.round.as_ref().map(|round| round.id.as_str())
+    }
+
+    /// 排队续发下一轮且新轮已切换 round 后，上一轮迟到的最终 tokenUsage 仍须推进侧边基线与总消耗，
+    /// 不覆写新轮次的 round 视图，避免下一轮因 base > previous 触发永久 usage gap；
+    /// 已通过 has_model_output 确认产生模型输出后，直接累加本步增量 tokens（不含父基线 base）。
+    pub(super) fn observe_late_turn_usage(
+        &mut self,
+        usage: &Value,
+        model: &str,
+        at: u64,
+        has_model_output: bool,
+    ) {
+        let last = &usage["last"];
+        let (Some(native_total), Some(tokens), Some(input), Some(output)) = (
+            count(&usage["total"]["totalTokens"]),
+            count(&last["totalTokens"]),
+            count(&last["inputTokens"]),
+            count(&last["outputTokens"]),
+        ) else {
+            return;
+        };
+        if tokens == 0 || (input == 0 && output == 0) {
+            return;
+        }
+        let Some(base) = native_total.checked_sub(tokens) else {
+            return;
+        };
+        if self.native_total.is_none() && !has_model_output {
+            self.native_total = self.native_total.max(Some(native_total));
+            return;
+        }
+        if self.native_total.is_some_and(|previous| base < previous) {
+            return;
+        }
+        let gap = self.native_total.is_some_and(|previous| base > previous);
+        self.native_total = Some(native_total);
+        self.total_incomplete |= gap;
+        self.total = self.total.saturating_add(tokens);
+        if !model.is_empty() {
+            let previous = self
+                .cache
+                .as_ref()
+                .filter(|(_, name, _)| name == model)
+                .and_then(|(_, _, expiry)| *expiry);
+            let expiry = infer_cache_expiry("responses", model, &Value::Null, last, at, previous);
+            self.cache = Some((at, model.to_owned(), expiry));
+        }
+    }
+
     pub(super) fn observe(&mut self, turn_id: &str, usage: &Value, model: &str, at: u64, has_model_output: bool) {
         let last = &usage["last"];
         let (Some(native_total), Some(tokens), Some(input), Some(output)) = (
@@ -487,11 +602,13 @@ impl CodexSideMetrics {
             count(&last["outputTokens"]),
         ) else { return; };
         // 用户要求独立记账：只累加侧边当前轮次的请求用量；含父历史的原生累计值仅用于判重和检查缺口。
-        // 压缩后的上下文估算只有 totalTokens，没有相加匹配的输入/输出，不算模型调用。
-        if tokens == 0 || input + output != tokens { return; }
+        // 压缩后的上下文估算只有 totalTokens（input=0, output=0），不算模型调用；
+        // 对非标中转站（total != input + output）仍计入步数与总计，仅在计费拆分处严格校验相加一致。
+        if tokens == 0 || (input == 0 && output == 0) { return; }
         let Some(base) = native_total.checked_sub(tokens) else { return; };
-        if self.round.is_none() && !has_model_output {
-            // 首次真实模型输出前的用量可能是 fork 继承快照，先作基线，不能记为侧边用量。
+        // 仅在尚未建立任何侧边基线且无模型输出时，将首帧视作 fork 继承快照定基线；
+        // 基线一旦确立（如先收到继承快照或先执行 /compact），后续新增调用（base >= previous）即使早于 item 帧也不得静默吞掉。
+        if self.native_total.is_none() && !has_model_output {
             self.native_total = self.native_total.max(Some(native_total));
             return;
         }
@@ -510,11 +627,13 @@ impl CodexSideMetrics {
         round.output = round.output.saturating_add(output);
         round.tokens = round.tokens.saturating_add(tokens);
         round.steps += 1;
-        round.cached_input = round.cached_input.zip(count(&last["cachedInputTokens"]))
+        round.cached_input = round
+            .cached_input
+            .zip(count(&last["cachedInputTokens"]).filter(|cached| *cached <= input))
             .map(|(total, cached)| total.saturating_add(cached));
         round.observed_at = at;
         round.incomplete |= gap;
-        if round.billing_parts.len() < billing::MAX_PARTS {
+        if input.checked_add(output) == Some(tokens) && round.billing_parts.len() < billing::MAX_PARTS {
             round.billing_parts.push(billing::responses_part(model, last, true, &usage["serviceTier"]));
         } else {
             round.billing_incomplete = true;
@@ -646,28 +765,40 @@ impl CodexMetrics {
                 }
             }
             Some("task_complete" | "task_completed" | "task_aborted" | "turn_aborted") => {
-                if payload["turn_id"]
-                    .as_str()
-                    .is_none_or(|id| id == self.turn_id)
+                if let Some(at) = at
+                    && payload["turn_id"]
+                        .as_str()
+                        .is_none_or(|id| id == self.turn_id)
                 {
-                    self.ended = at;
+                    self.ended = Some(at);
                 }
             }
             Some("token_count") => {
                 let info = &payload["info"];
-                let cumulative = count(&info["total_token_usage"]["total_tokens"]);
-                if let Some(cumulative) = cumulative {
-                    self.total = Some(cumulative);
-                    if self.previous_total == Some(cumulative) {
-                        return;
-                    }
-                    self.previous_total = Some(cumulative);
-                } else {
+                let Some(cumulative) = count(&info["total_token_usage"]["total_tokens"]) else {
+                    return;
+                };
+                let last = &info["last_token_usage"];
+                // 先识别并过滤纯上下文估测帧（如 input=0, output=0, total=887 或缺 input/output），
+                // 放在更新 self.total / self.previous_total 之前，防止估测帧污染总计或占用去重槽位吞掉紧随其后的真实调用帧。
+                // 对非标中转站（total != input+output）仍保留步数与累计，仅在计费拆分处严格校验相加一致。
+                let real_call = count(&last["input_tokens"])
+                    .zip(count(&last["output_tokens"]))
+                    .zip(count(&last["total_tokens"]))
+                    .and_then(|((input, output), tokens)| {
+                        (tokens > 0 && (input > 0 || output > 0))
+                            .then_some((input, output, tokens))
+                    });
+                let Some((input, output, tokens)) = real_call else {
+                    return;
+                };
+                self.total = Some(cumulative);
+                if self.previous_total == Some(cumulative) {
                     return;
                 }
-                let last = &info["last_token_usage"];
+                self.previous_total = Some(cumulative);
                 // 用户要求持久侧边统计不含父会话累计值；只累加此侧边原生 rollout 的实际模型调用。
-                if !self.turn_id.is_empty() && let Some(tokens) = count(&last["total_tokens"]) {
+                if !self.turn_id.is_empty() {
                     self.own_total = Some(self.own_total.unwrap_or(0).saturating_add(tokens));
                 }
                 if let Some(at) = at {
@@ -681,24 +812,21 @@ impl CodexMetrics {
                         self.cache_expiry,
                     );
                 }
-                if !self.turn_id.is_empty()
-                    && let (Some(input), Some(output), Some(tokens)) = (
-                        count(&last["input_tokens"]),
-                        count(&last["output_tokens"]),
-                        count(&last["total_tokens"]),
-                    )
-                    && tokens > 0
-                {
+                // 与 codex/sides.rs 保持一致：同轮在 task_complete/turn_aborted 后异步落盘的最终 token_count
+                // 仍须计入本轮，直到下一次 task_started 才切换轮次。
+                if !self.turn_id.is_empty() {
                     self.input = self.input.saturating_add(input);
                     self.output = self.output.saturating_add(output);
                     self.cached_input = self
                         .cached_input
-                        .zip(count(&last["cached_input_tokens"]))
+                        .zip(count(&last["cached_input_tokens"]).filter(|cached| *cached <= input))
                         .map(|(total, cached)| total.saturating_add(cached));
                     self.tokens = self.tokens.saturating_add(tokens);
                     self.steps += 1;
                     self.observed = at;
-                    if self.billing_parts.len() < billing::MAX_PARTS && input.checked_add(output) == Some(tokens) {
+                    if input.checked_add(output) == Some(tokens)
+                        && self.billing_parts.len() < billing::MAX_PARTS
+                    {
                         self.billing_parts.push(billing::responses_part(
                             &self.model, last, false, &self.service_tier,
                         ));
@@ -754,7 +882,11 @@ impl CodexMetrics {
             value["source"] = json!("codex-side");
             value["totalTokens"] = if self.own_complete {
                 json!(self.own_total.filter(|total| *total <= SAFE_INTEGER))
-            } else { Value::Null };
+            } else {
+                // 持久侧边仅覆盖尾部历史时显式标 totalIncomplete，防止前端保留旧缓存总量。
+                value["totalIncomplete"] = json!(true);
+                Value::Null
+            };
         }
         value
     }
@@ -767,6 +899,7 @@ struct Cached {
     offset: u64,
     tail: Vec<u8>,
     parser: CodexMetrics,
+    accessed: Instant,
 }
 
 pub(super) fn codex(home: &Path, id: &str, first_token: Option<(String, u64)>) -> Value {
@@ -802,11 +935,20 @@ fn read_codex_kind(path: &Path, first_token: Option<(String, u64)>, attached: bo
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
     let (len, modified) = (metadata.len(), metadata.modified().ok());
-    let cached = cache
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(path)
-        .cloned();
+    let cached = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = guard.get_mut(path) {
+            entry.accessed = Instant::now();
+            Some(entry.clone())
+        } else {
+            None
+        }
+    };
+    let base_snapshot = cached
+        .as_ref()
+        .map(|entry| (entry.len, entry.modified, entry.offset));
     if let Some(entry) = &cached
         && entry.len == len
         && entry.modified == modified
@@ -816,9 +958,11 @@ fn read_codex_kind(path: &Path, first_token: Option<(String, u64)>, attached: bo
     let mut parser = CodexMetrics::default();
     let mut offset = len.saturating_sub(MAX_READ_BYTES);
     parser.own_complete = offset == 0;
+    let mut previous_tail = Vec::new();
     if let Some(entry) = cached
         && len > entry.len
         && len.saturating_sub(entry.offset) <= MAX_READ_BYTES
+        && (entry.offset == 0 || !entry.tail.is_empty())
     {
         file.seek(SeekFrom::Start(
             entry.offset.saturating_sub(entry.tail.len() as u64),
@@ -828,6 +972,7 @@ fn read_codex_kind(path: &Path, first_token: Option<(String, u64)>, attached: bo
         if tail == entry.tail {
             offset = entry.offset;
             parser = entry.parser;
+            previous_tail = entry.tail;
         }
     }
     let skip_first = if offset > 0 {
@@ -840,7 +985,9 @@ fn read_codex_kind(path: &Path, first_token: Option<(String, u64)>, attached: bo
     };
     file.seek(SeekFrom::Start(offset))?;
     let mut bytes = Vec::new();
-    file.take(MAX_READ_BYTES).read_to_end(&mut bytes)?;
+    // 按本次观测的 len 截顶读取，避免并发追加造成 entry.offset > entry.len 破坏后续增量判断。
+    let read_limit = len.saturating_sub(offset).min(MAX_READ_BYTES);
+    file.take(read_limit).read_to_end(&mut bytes)?;
     let start = if skip_first {
         bytes
             .iter()
@@ -857,22 +1004,52 @@ fn read_codex_kind(path: &Path, first_token: Option<(String, u64)>, attached: bo
         parser.consume(line);
     }
     let parsed = offset + end as u64;
-    let tail = bytes[end.saturating_sub(128)..end].to_vec();
+    // 末尾仅有未换行半行（end == 0）时保留原有尾部校验字节，避免覆写为空切片导致后续重写检测失效。
+    let tail = if end == 0 {
+        previous_tail
+    } else if end >= 128 {
+        bytes[end - 128..end].to_vec()
+    } else {
+        let mut combined = previous_tail;
+        combined.extend_from_slice(&bytes[..end]);
+        let keep_from = combined.len().saturating_sub(128);
+        combined[keep_from..].to_vec()
+    };
     let result = parser.value_for_thread(first_token, attached);
     let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
-    if cache.len() >= CACHE_CAPACITY && !cache.contains_key(path) {
-        cache.clear();
+    if cache.len() >= CACHE_CAPACITY
+        && !cache.contains_key(path)
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.accessed)
+            .map(|(path, _)| path.clone())
+    {
+        cache.remove(&oldest);
     }
-    cache.insert(
-        path.to_owned(),
-        Cached {
-            len,
-            modified,
-            offset: parsed,
-            tail,
-            parser,
-        },
-    );
+    // 乐观并发写回：若本次读盘期间无其他线程更新该 key，无论文件变长、截断或重写均须写回新条目；
+    // 仅当期间已被其他线程改写时，才按更新的 modified / len / offset 避免旧读覆盖新读。
+    let current_snapshot = cache
+        .get(path)
+        .map(|existing| (existing.len, existing.modified, existing.offset));
+    let should_store = current_snapshot == base_snapshot
+        || cache.get(path).is_none_or(|existing| {
+            modified > existing.modified
+                || (modified == existing.modified
+                    && (existing.len < len || (existing.len == len && existing.offset <= parsed)))
+        });
+    if should_store {
+        cache.insert(
+            path.to_owned(),
+            Cached {
+                len,
+                modified,
+                offset: parsed,
+                tail,
+                parser,
+                accessed: Instant::now(),
+            },
+        );
+    }
     Ok(result)
 }
 
@@ -1436,5 +1613,278 @@ mod tests {
             "gemini-4-neon",
             5_000
         ));
+    }
+
+    #[test]
+    fn token_001_codex_compaction_estimate_post_end_and_invalid_cache_guards() {
+        let mut parser = CodexMetrics::default();
+        let ctx = json!({"type": "turn_context", "timestamp": "2026-11-13T00:00:00Z", "payload": {"model": "gpt-5.4"}});
+        let started = event("task_started", "2026-11-13T00:00:00Z", json!({"turn_id": "t1"}));
+        let real_call = event(
+            "token_count",
+            "2026-11-13T00:00:02Z",
+            json!({
+                "info": {
+                    "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 100, "total_tokens": 1100},
+                    "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 100, "total_tokens": 1100}
+                }
+            }),
+        );
+        // 压缩后常见上下文估测帧（即使携带增长后的 total_token_usage=1650）：
+        // 绝不能当作模型调用步、污染 totalTokens、擦除缓存倒计时，或占用 previous_total 槽位吞掉紧随其后的真实调用帧！
+        let estimate_frame = event(
+            "token_count",
+            "2026-11-13T00:00:03Z",
+            json!({
+                "info": {
+                    "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 100, "total_tokens": 1650},
+                    "last_token_usage": {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "total_tokens": 887}
+                }
+            }),
+        );
+        let ended = event("task_complete", "2026-11-13T00:00:04Z", json!({}));
+        // 同轮 task_complete 后异步落盘的最终真实 token_count（total_tokens 恰与前面估测帧相同=1650）：
+        // 必须被正常接收计入本轮，不被估测帧吞掉也不被 task_complete 拦掉。
+        let late_real_call = event(
+            "token_count",
+            "2026-11-13T00:00:05Z",
+            json!({
+                "info": {
+                    "total_token_usage": {"input_tokens": 1500, "cached_input_tokens": 500, "output_tokens": 150, "total_tokens": 1650},
+                    "last_token_usage": {"input_tokens": 500, "cached_input_tokens": 100, "output_tokens": 50, "total_tokens": 550}
+                }
+            }),
+        );
+        for row in [&ctx, &started, &real_call, &estimate_frame] {
+            parser.consume(&serde_json::to_vec(row).unwrap());
+        }
+        let mid = parser.value();
+        assert_eq!(mid["steps"], 1);
+        assert_eq!(mid["totalTokens"], 1100, "估测帧不得污染会话 totalTokens");
+        assert_eq!(mid["turnTokens"], 1100);
+        assert_eq!(mid["cacheHitRate"], 0.4);
+        assert!(
+            mid["cacheExpiresAtMs"].is_u64(),
+            "上下文估测帧不得擦除已有 cacheExpiresAtMs"
+        );
+        for row in [&ended, &late_real_call] {
+            parser.consume(&serde_json::to_vec(row).unwrap());
+        }
+        let value = parser.value();
+        assert_eq!(value["steps"], 2, "同轮迟到真实帧不应被估测帧或 task_complete 吞掉");
+        assert_eq!(value["totalTokens"], 1650);
+        assert_eq!(value["turnTokens"], 1650);
+
+        // 单步 cached > input 时必须标记缓存未知，不得产出 >100% 或虚假命中率。
+        let mut bad_cache = CodexMetrics::default();
+        let bad_step = event(
+            "token_count",
+            "2026-11-13T00:00:02Z",
+            json!({
+                "info": {
+                    "total_token_usage": {"input_tokens": 100, "cached_input_tokens": 150, "output_tokens": 20, "total_tokens": 120},
+                    "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 150, "output_tokens": 20, "total_tokens": 120}
+                }
+            }),
+        );
+        for row in [&started, &bad_step] {
+            bad_cache.consume(&serde_json::to_vec(row).unwrap());
+        }
+        assert!(bad_cache.value()["cacheHitRate"].is_null());
+
+        let mut side = CodexSideMetrics::default();
+        side.observe(
+            "t1",
+            &json!({
+                "total": {"inputTokens": 100, "cachedInputTokens": 150, "outputTokens": 20, "totalTokens": 120},
+                "last": {"inputTokens": 100, "cachedInputTokens": 150, "outputTokens": 20, "totalTokens": 120}
+            }),
+            "gpt-5.4",
+            1_000,
+            true,
+        );
+        let side_val = side.value(&[json!({"id": "t1"})], None);
+        assert_eq!(side_val["turnTokens"], 120);
+        assert!(side_val["cachedInputTokens"].is_null());
+        assert!(side_val["cacheHitRate"].is_null());
+
+        // 1) 非空父会话 fork 首轮前执行无基线独立压缩（base > 0）：保守定基线、标 totalIncomplete 且不伪造缓存倒计时；
+        //    随后首轮 tokenUsage 早于 item 到达（has_model_output == false）因基线已建立仍须正常入账，不静默吞步。
+        let mut forked_side = CodexSideMetrics::default();
+        forked_side.observe_standalone_compaction(
+            &json!({
+                "total": {"inputTokens": 102_500, "outputTokens": 500, "totalTokens": 103_000},
+                "last": {"inputTokens": 2_500, "outputTokens": 500, "totalTokens": 3_000}
+            }),
+            "gpt-5.4",
+            10_000,
+        );
+        assert!(forked_side.cache.is_none(), "无基线且 base > 0 的首帧独立压缩不得伪造缓存倒计时");
+        assert!(forked_side.total_incomplete);
+        forked_side.observe(
+            "t1",
+            &json!({
+                "total": {"inputTokens": 102_900, "outputTokens": 600, "totalTokens": 103_500},
+                "last": {"inputTokens": 400, "cachedInputTokens": 100, "outputTokens": 100, "totalTokens": 500}
+            }),
+            "gpt-5.4",
+            12_000,
+            false,
+        );
+        let forked_val = forked_side.value(&[json!({"id": "t1"})], None);
+        assert_eq!(forked_val["turnTokens"], 500, "已建基线后首轮早于 item 的 tokenUsage 不得被静默吞掉");
+
+        // 2) 非空父会话 fork 首轮有模型输出但迟到（observe_late_turn_usage）必须计入本步增量 tokens（不含父基线）。
+        let mut late_fork = CodexSideMetrics::default();
+        late_fork.observe_late_turn_usage(
+            &json!({
+                "total": {"inputTokens": 101_200, "outputTokens": 300, "totalTokens": 101_500},
+                "last": {"inputTokens": 1_200, "cachedInputTokens": 200, "outputTokens": 300, "totalTokens": 1_500}
+            }),
+            "gpt-5.4",
+            20_000,
+            true,
+        );
+        late_fork.observe(
+            "t2",
+            &json!({
+                "total": {"inputTokens": 101_600, "outputTokens": 400, "totalTokens": 102_000},
+                "last": {"inputTokens": 400, "cachedInputTokens": 100, "outputTokens": 100, "totalTokens": 500}
+            }),
+            "gpt-5.4",
+            25_000,
+            true,
+        );
+        let late_val = late_fork.value(&[json!({"id": "t1"}), json!({"id": "t2"})], None);
+        assert_eq!(late_val["totalTokens"], 2_000, "非空父会话 fork 首轮迟到不得静默吞掉 1500 tokens");
+        assert!(late_val["totalIncomplete"].is_null());
+    }
+
+    #[test]
+    fn token_001_codex_partial_tail_anchor_and_attached_incomplete_flag() {
+        // 持久侧边未观测到父链边界（own_complete=false）时，必须明确返回 totalIncomplete=true 且不输出伪总数。
+        let mut attached_parser = CodexMetrics::default();
+        attached_parser.consume(
+            &serde_json::to_vec(&event(
+                "task_started",
+                "2026-11-13T00:00:00Z",
+                json!({"turn_id": "t1"}),
+            ))
+            .unwrap(),
+        );
+        attached_parser.consume(&serde_json::to_vec(&usage(1200, 200)).unwrap());
+        let attached_val = attached_parser.value_for_thread(None, true);
+        assert!(attached_val["totalTokens"].is_null());
+        assert_eq!(attached_val["totalIncomplete"], true);
+
+        // read_codex_kind 在文件尾部出现未换行半行后，必须保留原 tail 锚点以便后续重写仍能被检测到。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial-rewrite.jsonl");
+        let started = event("task_started", "2026-11-13T00:00:00Z", json!({"turn_id": "t1"}));
+        let first_line = usage(1200, 200);
+        std::fs::write(&path, format!("{started}\n{first_line}\n")).unwrap();
+        assert_eq!(read_codex(&path).unwrap()["totalTokens"], 1200);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"{\"type\":\"event_msg\"").unwrap();
+        drop(f);
+        assert_eq!(read_codex(&path).unwrap()["totalTokens"], 1200);
+        // 覆写为更长但开头变化的新内容（长度更大避免仅靠 len < offset 触发，依赖 tail 字节比对）。
+        let alt_started = event("task_started", "2026-11-13T00:00:00Z", json!({"turn_id": "t2"}));
+        let alt_line = usage(3400, 400);
+        std::fs::write(
+            &path,
+            format!("{alt_started}\n{alt_line}\n{}\n", usage(3600, 200)),
+        )
+        .unwrap();
+        let reread = read_codex(&path).unwrap();
+        assert_eq!(reread["totalTokens"], 3600);
+        assert_eq!(reread["steps"], 2);
+    }
+
+    #[test]
+    fn token_001_claude_unmetered_null_cache_empty_id_retired_and_cross_turn_max() {
+        let live_ts = 1_794_528_660_000_u64;
+        let retired_ts = live_ts + 3_600_000;
+        let mut retired_turn = json!({"id": "retired", "_metricsRetired": true, "items": []});
+        observe_claude(
+            &mut retired_turn,
+            &json!({
+                "type": "assistant",
+                "uuid": "u-ret",
+                "timestampMs": retired_ts,
+                "message": {
+                    "id": "shared-req",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 10,
+                        "cache_read_input_tokens": 50,
+                        "cache_creation_input_tokens": 20,
+                        "cache_creation": {"ephemeral_5m_input_tokens": 20}
+                    }
+                }
+            }),
+        );
+        let mut live_turn = json!({
+            "id": "live",
+            "items": [{"type": "userMessage", "content": [{"type": "text", "text": "hello"}]}]
+        });
+        // isUnmetered 必须跳过
+        observe_claude(
+            &mut live_turn,
+            &json!({
+                "type": "assistant",
+                "uuid": "u-unmetered",
+                "isUnmetered": true,
+                "timestampMs": live_ts - 60_000,
+                "message": {
+                    "id": "unmetered-1",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {"input_tokens": 9999, "output_tokens": 999}
+                }
+            }),
+        );
+        // message.id 为空串时回退 uuid；显式 null 缓存字段视为缺失而不丢弃整步（放在带缓存请求之前，保留最新缓存校验）
+        observe_claude(
+            &mut live_turn,
+            &json!({
+                "type": "assistant",
+                "uuid": "fallback-uuid-1",
+                "timestampMs": live_ts - 30_000,
+                "message": {
+                    "id": "",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {"input_tokens": 200, "output_tokens": 30, "cache_read_input_tokens": null, "cache_creation_input_tokens": null}
+                }
+            }),
+        );
+        // 与 retired 同 id，但 output 更新为 40，应跨轮合并取 max（总和 100+50+20+40=210，不双算）
+        observe_claude(
+            &mut live_turn,
+            &json!({
+                "type": "assistant",
+                "uuid": "u-live-1",
+                "timestampMs": live_ts,
+                "message": {
+                    "id": "shared-req",
+                    "model": "claude-sonnet-5-5",
+                    "usage": {
+                        "input_tokens": 100,
+                        "output_tokens": 40,
+                        "cache_read_input_tokens": 50,
+                        "cache_creation_input_tokens": 20,
+                        "cache_creation": {"ephemeral_5m_input_tokens": 20}
+                    }
+                }
+            }),
+        );
+        let turns = vec![retired_turn, live_turn];
+        let out = claude(&turns);
+        // shared-req (210) + fallback-uuid-1 (230) = 440；unmetered 被忽略
+        assert_eq!(out["totalTokens"], 440);
+        assert_eq!(out["turnTokens"], 440);
+        assert_eq!(out["steps"], 2);
+        // cacheExpiresAtMs 必须来自 live 轮次（live_ts + 5m），而不是 retired 更晚的 retired_ts
+        assert_eq!(out["cacheExpiresAtMs"], live_ts + 300_000);
     }
 }

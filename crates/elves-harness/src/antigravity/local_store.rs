@@ -1325,6 +1325,8 @@ fn find_transcript_file_checked(
         return Ok(None);
     }
     let mut best: Option<(PathBuf, u64, u64)> = None;
+    let mut first_err: Option<std::io::Error> = None;
+    let mut transient_io_err: Option<std::io::Error> = None;
     for dir in PRODUCT_DATA_DIRS {
         for filename in ["transcript_full.jsonl", "transcript.jsonl"] {
             let candidate = safe_descendant_path_checked(
@@ -1333,8 +1335,24 @@ fn find_transcript_file_checked(
             );
             let Some((candidate, meta)) = (match candidate {
                 Ok(candidate) => candidate,
-                Err(error) if report_errors => return Err(error),
-                Err(_) => continue,
+                Err(error) => {
+                    // 单个产品目录权限错误不得阻断后续产品目录（如 antigravity-cli）的查找；
+                    // 但非权限类瞬时 I/O 错误在 report_errors=true 时必须保留上报，避免静默降级到旧目录陈旧副本。
+                    if report_errors {
+                        if error.kind() != std::io::ErrorKind::PermissionDenied
+                            && transient_io_err.is_none()
+                        {
+                            transient_io_err = Some(std::io::Error::new(
+                                error.kind(),
+                                error.to_string(),
+                            ));
+                        }
+                        if first_err.is_none() {
+                            first_err = Some(error);
+                        }
+                    }
+                    continue;
+                }
             }) else {
                 continue;
             };
@@ -1356,6 +1374,14 @@ fn find_transcript_file_checked(
             // 同目录下优先选 transcript_full.jsonl，命中即不再降级读紧凑版。
             break;
         }
+    }
+    if let Some(err) = transient_io_err {
+        return Err(err);
+    }
+    if best.is_none()
+        && let Some(err) = first_err
+    {
+        return Err(err);
     }
     Ok(best)
 }
@@ -1624,6 +1650,7 @@ fn parse_transcript_rows(
     let mut subagent_observer = super::subagents::SubagentObserver::default();
     let mut origin = super::checkpoints::Origin::default();
     let mut checkpoints: Vec<super::checkpoints::Checkpoint> = Vec::new();
+    let mut latest_checkpoint_step: Option<u64> = None;
     struct PendingAskBatch {
         min_step: u64,
         slots: Vec<Option<(usize, usize)>>,
@@ -1778,6 +1805,15 @@ fn parse_transcript_rows(
             }
             "CHECKPOINT" => {
                 pending_ask_batch = None;
+                // 无论自动压缩还是手动 /compact，仅当原生 CHECKPOINT 确认为 DONE 且具备明确 step_index 时
+                // 推进 latest_checkpoint_step（与 checkpoints.rs / transcript_metrics.rs 严格对齐），
+                // 避免失败/取消的压缩或缺失 step_index 的行（回退物理行号）误清空有效上下文环。
+                if entry["status"].as_str() == Some("DONE")
+                    && let Some(cp_step) = entry["step_index"].as_u64()
+                {
+                    latest_checkpoint_step =
+                        Some(latest_checkpoint_step.unwrap_or(0).max(cp_step));
+                }
                 let Some(boundary) = boundary else { continue; };
                 if let super::checkpoints::Boundary::Automatic(cp) = boundary {
                     // 用户要求在发生处看见自动压缩：已有轮次时插在前后内容之间，不另起一轮或挪到最终回复后。
@@ -2065,8 +2101,15 @@ fn parse_transcript_rows(
     }
     let all = super::transcript_metrics::combine(
         &usage_calls.values().map(|(_, u)| u.clone()).collect::<Vec<_>>());
+    let latest_checkpoint_step = checkpoints
+        .iter()
+        .map(|cp| cp.step)
+        .chain(latest_checkpoint_step)
+        .max();
     let mut last_token_usage = Value::Null;
-    if let Some((_, last)) = usage_calls.values().next_back()
+    // 对齐 transcript_metrics.rs：若检查点晚于末次 PLANNER_RESPONSE，则不把压缩前的上下文占用写回上下文环。
+    if let Some((last_step, (_, last))) = usage_calls.iter().next_back()
+        && latest_checkpoint_step.is_none_or(|cp_step| *last_step >= cp_step)
         && let Some(total) = super::transcript_metrics::total(last).filter(|n| *n > 0)
     {
         last_token_usage = json!({
@@ -4484,6 +4527,61 @@ mod tests {
             same_ms_ws_snap.state,
             TranscriptTailState::Unknown,
             "同毫秒对端返回 EmptyOrUnreadable 时必须返回 Unknown，不得携带新 canonical 长度误判推进"
+        );
+    }
+
+    #[test]
+    fn token_001_parse_local_transcript_does_not_keep_pre_checkpoint_context_usage() {
+        let rows = [
+            json!({"type":"USER_INPUT","step_index":0,"created_at":"2026-12-06T01:00:00Z","content":"大上下文问题"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"created_at":"2026-12-06T01:00:05Z","model":"gemini-4-neon","input_tokens":180_000,"cache_read_tokens":50_000,"output_tokens":2_000,"content":"回复"}),
+            json!({"type":"CHECKPOINT","step_index":2,"created_at":"2026-12-06T01:00:10Z","status":"DONE"}),
+        ];
+        let parsed = parse_transcript_jsonl(
+            &rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"),
+            "cp-ctx-test",
+        );
+        assert!(
+            parsed.token_usage["last"].is_null(),
+            "最新 CHECKPOINT 之后尚无新的 PLANNER_RESPONSE 时，不得将压缩前的旧上下文占用写回 tokenUsage.last: {}",
+            parsed.token_usage
+        );
+
+        let after_cp_rows = [
+            rows[0].clone(),
+            rows[1].clone(),
+            rows[2].clone(),
+            json!({"type":"USER_INPUT","step_index":3,"created_at":"2026-12-06T01:01:00Z","content":"压缩后继续"}),
+            json!({"type":"PLANNER_RESPONSE","step_index":4,"created_at":"2026-12-06T01:01:05Z","model":"gemini-4-neon","input_tokens":12_000,"cache_read_tokens":3_000,"output_tokens":500,"content":"压缩后回复"}),
+        ];
+        let parsed_after = parse_transcript_jsonl(
+            &after_cp_rows
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "cp-ctx-test",
+        );
+        assert_eq!(parsed_after.token_usage["last"]["totalTokens"], 15_500);
+
+        // 失败/取消的 CHECKPOINT 或缺少 step_index 的异常行不得误清空有效上下文环。
+        let failed_cp_rows = [
+            rows[0].clone(),
+            rows[1].clone(),
+            json!({"type":"CHECKPOINT","step_index":2,"created_at":"2026-12-06T01:00:10Z","status":"ERROR"}),
+            json!({"type":"CHECKPOINT","created_at":"2026-12-06T01:00:11Z","status":"DONE"}),
+        ];
+        let parsed_failed = parse_transcript_jsonl(
+            &failed_cp_rows
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            "cp-failed-test",
+        );
+        assert_eq!(
+            parsed_failed.token_usage["last"]["totalTokens"], 232_000,
+            "ERROR 状态或缺失 step_index 的 CHECKPOINT 不得误清空压缩前有效上下文占用"
         );
     }
 }
