@@ -22,6 +22,7 @@ import { session } from "../../core/state.js";
 import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { availableSessionInstances } from "../session/instances.js";
+import { readCachedInstanceModels } from "../session/thread-cache.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
 
 export let promptOptimizationSettingsDialog = null;
@@ -331,6 +332,43 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
     if (modelId) setSelectValue(modelControl, modelId);
   }
 
+  // 用户要求（OPT-001）：已有模型目录优先展示，更新在后台静默完成，不打断选择。
+  // 与会话输入区共用同一份按实例保存的目录缓存：有缓存时模型与思考深度立即可选、保存按钮不因读取而禁用，
+  // 随后仍向服务端核对，回包只替换选项并保留用户此刻选择的模型与思考深度；所选模型已不在目录里才按原规则回退。
+  // 没有缓存（该实例从未读过目录）时保持原先的“正在读取模型…”并禁用；已有缓存时刷新失败不清空、不弹错误。
+  function applyModelCatalog(rows, { ultraEnabled, defaultModel, preferredModel, preferredEffort, statusHint, preferCurrent }) {
+    modelUltraEnabled = ultraEnabled;
+    rows = Array.isArray(rows) ? rows.filter(row => modelRowId(row)) : [];
+    modelRows = rows;
+    const options = rows
+      .filter(row => row.hiddenByInstance !== true)
+      .map(row => {
+        const id = modelRowId(row);
+        return { value: id, label: modelRowLabel(row, id) };
+      });
+    const defaultId = typeof defaultModel === "string" && defaultModel.trim() ? defaultModel.trim() : "";
+    const current = preferCurrent ? modelControl.value : "";
+    const selected = (current && options.some(option => option.value === current) ? current : "")
+      || preferredModel
+      || (defaultId && options.some(o => o.value === defaultId) ? defaultId : "")
+      || options[0]?.value || "";
+    if (selected && !options.some(option => option.value === selected)) {
+      const hidden = rows.find(row => modelRowId(row) === selected);
+      options.unshift({
+        value: selected,
+        label: hidden?.hiddenByInstance === true
+          ? `${modelRowLabel(hidden, selected)}（已隐藏，保留当前配置）`
+          : selected,
+      });
+    }
+    if (!options.length) options.push({ value: "", label: "选择模型或输入名称" });
+    setSelectOptions(modelControl, options, selected);
+    syncEffort(preferCurrent ? effortControl.value : preferredEffort);
+    if (statusHint) setStatus(statusHint, false);
+    else if (!rows.length) setStatus("所选实例未返回可用模型，可手动输入模型名称或检查该实例 CLI。", false);
+    else setStatus("");
+  }
+
   async function loadModelsForInstance(instanceId, { preferredModel = "", preferredEffort = "medium", statusHint = "" } = {}) {
     const epochNow = ++modelEpoch;
     modelRows = [];
@@ -348,52 +386,45 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
     setSelectOptions(modelControl, [{ value: "", label: "正在读取模型…" }], "");
     if (!statusHint) setStatus("");
     syncInteractiveState();
+    // 网络请求先发出，读本机缓存最多再等 50ms，两者并行；提前返回时也不能留下未处理的拒绝。
+    const request = api("/api/read/models", {
+      backend: inst.backend,
+      instanceId: inst.id,
+      includeAvailable: true,
+    });
+    request.catch(() => {});
+    let fromCache = false;
     try {
-      const result = await api("/api/read/models", {
-        backend: inst.backend,
-        instanceId: inst.id,
-        includeAvailable: true,
-      });
+      const cached = await readCachedInstanceModels(instanceId);
+      if (!alive()) { closeIfDead(); return; }
+      if (epochNow !== modelEpoch || instanceControl?.value !== instanceId) return;
+      if (cached) {
+        fromCache = true;
+        loadingModels = false;
+        applyModelCatalog(cached.models, {
+          ultraEnabled: true, defaultModel: cached.defaults?.model, preferredModel, preferredEffort, statusHint, preferCurrent: false
+        });
+        syncInteractiveState();
+      }
+      const result = await request;
       if (!alive()) { closeIfDead(); return; }
       if (epochNow !== modelEpoch || instanceControl?.value !== instanceId) return;
       loadingModels = false;
-      modelUltraEnabled = result?.ultraReasoningEnabled !== false;
-      const rows = Array.isArray(result?.data) ? result.data.filter(row => modelRowId(row)) : [];
-      modelRows = rows;
-      const options = rows
-        .filter(row => row.hiddenByInstance !== true)
-        .map(row => {
-          const id = modelRowId(row);
-          return { value: id, label: modelRowLabel(row, id) };
-        });
-      const defaultModel = typeof result?.defaultModel === "string" && result.defaultModel.trim()
-        ? result.defaultModel.trim() : "";
-      const selected = preferredModel
-        || (defaultModel && options.some(o => o.value === defaultModel) ? defaultModel : "")
-        || options[0]?.value || "";
-      if (selected && !options.some(option => option.value === selected)) {
-        const hidden = rows.find(row => modelRowId(row) === selected);
-        options.unshift({
-          value: selected,
-          label: hidden?.hiddenByInstance === true
-            ? `${modelRowLabel(hidden, selected)}（已隐藏，保留当前配置）`
-            : selected,
-        });
-      }
-      if (!options.length) options.push({ value: "", label: "选择模型或输入名称" });
-      setSelectOptions(modelControl, options, selected);
-      syncEffort(preferredEffort);
-      if (statusHint) setStatus(statusHint, false);
-      else if (!rows.length) setStatus("所选实例未返回可用模型，可手动输入模型名称或检查该实例 CLI。", false);
-      else setStatus("");
+      applyModelCatalog(result?.data, {
+        ultraEnabled: result?.ultraReasoningEnabled !== false, defaultModel: result?.defaultModel,
+        preferredModel, preferredEffort, statusHint, preferCurrent: fromCache
+      });
     } catch (error) {
       if (!alive()) { closeIfDead(); return; }
       if (epochNow !== modelEpoch || instanceControl?.value !== instanceId) return;
       loadingModels = false;
-      const fallback = preferredModel ? [{ value: preferredModel, label: preferredModel }] : [{ value: "", label: "选择模型或输入名称" }];
-      setSelectOptions(modelControl, fallback, preferredModel || "");
-      syncEffort(preferredEffort);
-      setStatus(error.message || "无法读取所选实例的模型列表", true);
+      // 已经在用缓存目录时，后台刷新失败不清空、不报错。
+      if (!fromCache) {
+        const fallback = preferredModel ? [{ value: preferredModel, label: preferredModel }] : [{ value: "", label: "选择模型或输入名称" }];
+        setSelectOptions(modelControl, fallback, preferredModel || "");
+        syncEffort(preferredEffort);
+        setStatus(error.message || "无法读取所选实例的模型列表", true);
+      }
     } finally {
       if (alive() && epochNow === modelEpoch) syncInteractiveState();
     }

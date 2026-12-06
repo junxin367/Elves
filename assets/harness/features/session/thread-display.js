@@ -6,7 +6,6 @@ import { readMainSessionState } from "../../core/pane-registry.js";
 import { session, setSidebar, sidebar } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import { contextUsage, normalizeComposerMetrics } from "../composer/metrics.js";
-import { modelCatalogCacheVersion, setModelDefaults, setModels, setModelsLoadedAt } from "../composer/options-state.js";
 import {
   catalogUsable, setGlobalSkillChoices, setGlobalSkillEpoch, setGlobalSkillsInvalidated,
   setGlobalSkillsLoadedAt, validCachedSkill
@@ -17,9 +16,9 @@ import { reconcileSentMessageDisplays } from "../queue/sent-display.js";
 import { conversationBackend, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "./capabilities.js";
 import { relatedHistoryKey, relatedSessionView, threadSubagentCapabilities } from "./related-state.js";
 import {
-  cacheDisplayData, currentThreadDisplay, discardPersistentThreadDisplay,
+  applyCachedModelCatalog, cacheDisplayData, currentThreadDisplay, discardPersistentThreadDisplay,
   optionalCachedRead, persistentThreadDisplayAllowed, readGeneration, readScope, setReadGeneration,
-  setReadScope, sidebarSnapshot, threadDisplayKey, threadDisplays, threadEphemeralState
+  setReadScope, sidebarSnapshot, threadDisplayKey, threadDisplays, threadEphemeralState, validModelCatalogSnapshot
 } from "./thread-cache.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 
@@ -157,21 +156,8 @@ export async function restoreReadViews(value) {
       && saved.savedSidebar.projects.every(project => validSummary(project) && Array.isArray(project.threads)
         && project.threads.every(validSummary)))
     setSidebar(sidebarSnapshot(saved.savedSidebar));
-  // 用户要求模型能力共用目录；缺失 Fast 元数据或未过滤 Ultra 的旧缓存必须重新读取。
-  if (saved.modelCatalog?.version === modelCatalogCacheVersion && Array.isArray(saved.modelCatalog.models)
-      && saved.modelCatalog.models.every(model => model && typeof model.model === "string"
-        && (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean")
-        && (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)))
-      && catalogUsable(saved.modelCatalog)) {
-    setModels(saved.modelCatalog.models);
-    setModelDefaults({ model: saved.modelCatalog.defaults?.model || "",
-      reasoningEffort: saved.modelCatalog.defaults?.reasoningEffort || "",
-      nativeCapabilities: saved.modelCatalog.defaults?.nativeCapabilities,
-      fastModeAvailability: saved.modelCatalog.defaults?.fastModeAvailability,
-      fastModeOwner: saved.modelCatalog.defaults?.fastModeOwner,
-      fastModelAliases: saved.modelCatalog.defaults?.fastModelAliases });
-    setModelsLoadedAt(saved.modelCatalog.loadedAt);
-  }
+  // 模型目录校验与恢复和切换实例时共用（thread-cache.js 的 validModelCatalogSnapshot / applyCachedModelCatalog）。
+  if (validModelCatalogSnapshot(saved.modelCatalog)) applyCachedModelCatalog(saved.modelCatalog);
   if (saved.globalSkills && Array.isArray(saved.globalSkills.data)
       && saved.globalSkills.data.every(validCachedSkill)
       && catalogUsable(saved.globalSkills)) {

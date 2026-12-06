@@ -28,6 +28,7 @@ import {
   availableSessionInstances, sessionInstanceEnabled
 } from "./session/instances.js";
 import { loadSessionInstances } from "./session/instance-catalog.js";
+import { readCachedInstanceModels } from "./session/thread-cache.js";
 
 const SCHEDULED_MAX_NAME_BYTES = 160;
 const SCHEDULED_MAX_PROMPT_BYTES = 128 * 1024;
@@ -1207,6 +1208,30 @@ export function mountScheduledTasksPage(root) {
     }
   }
 
+  // 用户要求（OPT-001）：已有模型目录优先展示，更新在后台静默完成，不打断选择。
+  // 与会话输入区共用同一份按实例保存的目录缓存；有缓存时下拉立即可选（不显示“等待目录…”），随后仍向服务端核对：
+  // 回包只替换选项，保留用户此刻选择的模型与思考深度，所选模型已不在目录里才回到原有的回退规则。
+  // 没有缓存（该实例从未读过目录）时保持原先的禁用等待；刷新失败且已有缓存时保留缓存内容，不弹错误。
+  function applyModelCatalog(rows, { ultraEnabled, preferredModel, preferredEffort, preserveSavedEffort, preferCurrent }) {
+    modelUltraEnabled = ultraEnabled;
+    modelRows = Array.isArray(rows) ? rows.filter(row => row.hiddenByInstance !== true) : [];
+    const options = modelRows
+      .map(row => ({
+        value: row.id || row.model || row.requestModel || "",
+        label: row.displayName || row.label || row.id || row.model || "",
+        description: row.description || ""
+      }))
+      .filter(row => row.value && row.label);
+    const current = preferCurrent ? modelSelect.value : "";
+    const wanted = current && options.some(option => option.value === current) ? current : preferredModel;
+    setSelectOptions(modelSelect, options, wanted || options[0]?.value || "");
+    modelSelect.disabled = options.length === 0;
+    syncEfforts(modelSelect.value, {
+      preferredEffort: preferCurrent ? effortSelect.value : preferredEffort, preserveSavedEffort
+    });
+    return options;
+  }
+
   async function loadModelsForInstance(instanceId, selectedModel = "", { selectedEffort = null, preserveSavedEffort = false } = {}) {
     const epoch = ++modelEpoch;
     modelRows = [];
@@ -1221,31 +1246,36 @@ export function mountScheduledTasksPage(root) {
     if (!instanceId || !instancesReady || !instanceAvailable) return false;
     // 同行「请求模型」触发器内已展示微旋转环，不在底栏重复写“正在读取模型…”。
     setEditorStatus("");
-    try {
-      const backend = instanceId.split(":")[0];
-      const result = await api("/api/read/models", {
-        backend, instanceId, includeAvailable: true
+    const backend = instanceId.split(":")[0];
+    // 网络请求先发出，读本机缓存最多再等 50ms，两者并行；提前返回时也不能留下未处理的拒绝。
+    const request = api("/api/read/models", { backend, instanceId, includeAvailable: true });
+    request.catch(() => {});
+    let fromCache = false;
+    const cached = await readCachedInstanceModels(instanceId);
+    if (disposed || epoch !== modelEpoch || instanceSelect.value !== instanceId) return false;
+    if (cached) {
+      fromCache = true;
+      loadingModels = false;
+      // 缓存只保存了过滤后的思考深度，Ultra 是否开启以缓存里是否带 Ultra 档位为准，不需要另行判断。
+      applyModelCatalog(cached.models, {
+        ultraEnabled: true, preferredModel: selectedModel, preferredEffort: selectedEffort, preserveSavedEffort, preferCurrent: false
       });
+    }
+    try {
+      const result = await request;
       if (disposed || epoch !== modelEpoch || instanceSelect.value !== instanceId) return false;
       loadingModels = false;
-      modelUltraEnabled = result?.ultraReasoningEnabled !== false;
-      modelRows = Array.isArray(result?.data)
-        ? result.data.filter(row => row.hiddenByInstance !== true) : [];
-      const options = modelRows
-        .map(row => ({
-          value: row.id || row.model || row.requestModel || "",
-          label: row.displayName || row.label || row.id || row.model || "",
-          description: row.description || ""
-        }))
-        .filter(row => row.value && row.label);
-      setSelectOptions(modelSelect, options, selectedModel || options[0]?.value || "");
-      modelSelect.disabled = options.length === 0;
-      syncEfforts(modelSelect.value, { preferredEffort: selectedEffort, preserveSavedEffort });
+      const options = applyModelCatalog(result?.data, {
+        ultraEnabled: result?.ultraReasoningEnabled !== false,
+        preferredModel: selectedModel, preferredEffort: selectedEffort, preserveSavedEffort, preferCurrent: fromCache
+      });
       setEditorStatus(options.length ? "" : "该实例未返回可用模型", !options.length);
       return true;
     } catch (error) {
       if (disposed || epoch !== modelEpoch || instanceSelect.value !== instanceId) return false;
       loadingModels = false;
+      // 已经在用缓存目录时，后台刷新失败不清空、不报错，下次打开表单再核对。
+      if (fromCache) return true;
       setSelectOptions(modelSelect, [], "");
       resetEffortSelect(true);
       setEditorStatus(error.message, true);

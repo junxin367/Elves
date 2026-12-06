@@ -5,10 +5,10 @@ import { readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import {
-  modelsPromise, setModelDefaults, setModels, setModelsLoadedAt, setModelsPromise, setModelsRetryAt
+  modelCatalogCacheVersion, modelsPromise, setModelDefaults, setModels, setModelsLoadedAt, setModelsPromise, setModelsRetryAt
 } from "../composer/options-state.js";
 import {
-  setAppliedGlobalSkills, setAppliedSkillCatalog, setGlobalSkillChoices, setGlobalSkillEpoch,
+  catalogUsable, setAppliedGlobalSkills, setAppliedSkillCatalog, setGlobalSkillChoices, setGlobalSkillEpoch,
   setGlobalSkillsInvalidated, setGlobalSkillsLoadedAt, setSkillCatalogRevision,
   skillCatalogRequests, skillCatalogRetryAt, skillCatalogRevision, skillCatalogs, skillScopeAliases,
   stopCatalogRefresh
@@ -108,6 +108,38 @@ export const relatedMenuCache = {
       ? readCache.remove(scope, "session-menu", id) : Promise.resolve();
   }
 };
+// 用户要求模型能力共用目录；缺失 Fast 元数据或未过滤 Ultra 的旧缓存必须重新读取。
+// 启动恢复（thread-display.js）与切换实例时先读已有目录（OPT-001）共用这一份校验，避免两处标准分叉。
+export function validModelCatalogSnapshot(saved) {
+  return saved?.version === modelCatalogCacheVersion && Array.isArray(saved.models)
+    && saved.models.every(model => model && typeof model.model === "string"
+      && (model.hiddenByInstance == null || typeof model.hiddenByInstance === "boolean")
+      && (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)))
+    && catalogUsable(saved);
+}
+export function applyCachedModelCatalog(saved) {
+  setModels(saved.models);
+  setModelDefaults({ model: saved.defaults?.model || "",
+    reasoningEffort: saved.defaults?.reasoningEffort || "",
+    nativeCapabilities: saved.defaults?.nativeCapabilities,
+    fastModeAvailability: saved.defaults?.fastModeAvailability,
+    fastModeOwner: saved.defaults?.fastModeOwner,
+    fastModelAliases: saved.defaults?.fastModelAliases });
+  setModelsLoadedAt(saved.loadedAt);
+}
+// 读取某个实例上次成功保存的模型目录（codex 本机用 global 键）。只返回通过校验、仍在可用期内的快照；
+// 缓存损坏、读缓存被旧标签页锁住或超过 50ms 都当作没有，调用方继续走网络，不能因此阻塞选择或发送。
+export async function readCachedModelCatalog(contextKey) {
+  const owner = privateInputScope(session), generation = readGeneration;
+  if (!owner || owner !== readScope) return null;
+  const saved = await optionalCachedRead(readCache.get(owner, "models", contextKey === "codex" ? "global" : contextKey), 50);
+  return generation === readGeneration && owner === readScope && owner === privateInputScope(session)
+    && validModelCatalogSnapshot(saved) ? saved : null;
+}
+// 表单类入口（定时任务、提示词优化设置）按实例 ID 取同一份目录；本机 Codex 的缓存键与输入区一致（codex → global）。
+export function readCachedInstanceModels(instanceId) {
+  return readCachedModelCatalog(instanceId === "codex:local" ? "codex" : instanceId);
+}
 export async function optionalCachedRead(task, timeout = 250) {
   let timer;
   try {

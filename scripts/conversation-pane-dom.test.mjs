@@ -1187,7 +1187,8 @@ async function startRealAppMockServer() {
             queueSendRecovery: true,
             goalComposer: true,
             claudeSessions: state.claudeSessionsEnabled === true,
-            antigravitySessions: false
+            antigravitySessions: false,
+            promptOptimizationSettings: state.promptOptimizationSettings === true
           }
         }
       };
@@ -1286,6 +1287,18 @@ async function startRealAppMockServer() {
           nextCursor: null,
           ...(entry.sideHistoryVersion === 1 ? { sideHistoryVersion: 1 } : {}),
           ephemeral: entry.ephemeral === true
+        }
+      };
+    }
+    if (pathname === "/api/settings/prompt-optimization") {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          defaults: {
+            instanceId: "codex:local", model: "", reasoningEffort: "medium", style: "concise", includeRecentContext: false,
+            prompts: { concise: "简洁模板", structured: "结构化模板", coding: "编程模板" }
+          }
         }
       };
     }
@@ -3366,6 +3379,209 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         mock.state.onReadScheduledTaskPreview = null;
         mock.state.threads.get("thread-parent-1").model = prevParentModel;
         mock.state.threads.get("thread-parent-1").reasoningEffort = prevParentEffort;
+      }
+    });
+
+    await t.test("真实浏览器验收（OPT-001）：新建会话切换实例后先用已有模型目录，不再清空等待网络；Claude 无需等加载即可发送", async () => {
+      cdp.exceptions.length = 0;
+      const claudeInstance = "claude:wsl:test";
+      const modelRequests = [];
+      mock.state.claudeSessionsEnabled = true;
+      mock.state.extraInstances = [{ id: claudeInstance, backend: "claude", label: "Claude Test", ready: true, enabled: true }];
+      mock.state.modelsDelayMs = 0;
+      mock.state.onReadModels = async body => {
+        modelRequests.push({ backend: body.backend, instanceId: body.instanceId, at: Date.now() });
+        if (mock.state.modelsDelayMs) await new Promise(resolve => setTimeout(resolve, mock.state.modelsDelayMs));
+        const claude = body.backend === "claude";
+        return {
+          status: 200,
+          body: {
+            ok: true, catalogComplete: true, ultraReasoningEnabled: true,
+            defaultModel: claude ? "claude-opus-x" : "gpt-5.4", defaultReasoningEffort: "medium",
+            data: [{
+              id: claude ? "claude-opus-x" : "gpt-5.4", model: claude ? "claude-opus-x" : "gpt-5.4",
+              displayName: claude ? "Claude Opus X" : "GPT-5.4",
+              supportedReasoningEfforts: [{ reasoningEffort: "medium", label: "Medium" }]
+            }]
+          }
+        };
+      };
+      const modelLabel = () => cdp.eval(`document.querySelector("#model-button .model-name")?.textContent || ""`);
+      const switchInstance = id => cdp.eval(`(async () => {
+        (await import("/features/composer/new-chat.js")).setCreationBackend(${JSON.stringify(id)});
+      })()`);
+      try {
+        await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+        await cdp.send("Page.navigate", { url: `${mock.origin}/index.html` });
+        await waitFor(`!!document.querySelector("main.conversation")?.dataset.paneId && document.querySelectorAll("#sidebar-content .thread-row").length >= 1`);
+        // 与 UI-006 验收相同：在页面里启用 Claude 实例并重载侧栏，让新建会话的实例选择器出现它。
+        await cdp.eval(`(async () => {
+          const theme = await import("/features/appearance/theme.js");
+          const actions = await import("/core/actions.js");
+          theme.appearance.sessionTypes = { ...(theme.appearance.sessionTypes || {}), codex: true, claude: true };
+          theme.appearance.sessionInstances = { ...(theme.appearance.sessionInstances || {}), "codex:local": true, ${JSON.stringify(claudeInstance)}: true };
+          await actions.loadSidebar();
+          actions.renderSidebar();
+        })()`);
+        await cdp.eval(`(async () => { await (await import("/features/conversation/selection.js")).startNewChat(); })()`);
+        await waitFor(`(async () => (await import("/core/pane-registry.js")).readMainSessionState().creating === true)()`);
+
+        // 1) 首次使用 Claude 实例：没有已有数据，必须等网络返回（这是必要的加载，不属于本次放宽）。
+        await switchInstance(claudeInstance);
+        await waitFor(`document.querySelector("#model-button .model-name")?.textContent === "Claude Opus X"`, 8000);
+        // 目录写入读缓存是异步的；等它落盘后，后面“切走再切回”才有已有数据可用。
+        await new Promise(resolve => setTimeout(resolve, 500));
+
+        // 2) 切到 Codex 再回到 Claude；此时让服务端的模型接口变慢 3 秒，模拟 agy / Claude CLI 冷启动。
+        await switchInstance("codex:local");
+        await waitFor(`(() => {
+          const label = document.querySelector("#model-button .model-name")?.textContent || "";
+          return label && label !== "Claude Opus X" && label !== "正在读取模型…";
+        })()`, 8000);
+        mock.state.modelsDelayMs = 3000;
+        const claudeRequestsBefore = modelRequests.filter(item => item.backend === "claude").length;
+        const switchedAt = Date.now();
+        await switchInstance(claudeInstance);
+        await waitFor(`document.querySelector("#model-button .model-name")?.textContent === "Claude Opus X"`, 1500);
+        const shownAfterMs = Date.now() - switchedAt;
+        assert.ok(shownAfterMs < 1500, `切回已用过的实例应立即显示已有模型，实际等待 ${shownAfterMs}ms`);
+        assert.equal(await modelLabel(), "Claude Opus X", "模型按钮不得停在“正在读取模型…”");
+
+        // 3) 已有数据期间模型菜单可直接选择，不出现“正在读取可用模型…”占位。
+        await cdp.clickSelector("#model-button");
+        await waitFor(`document.getElementById("model-settings")?.hidden === false`);
+        const menu = await cdp.eval(`(() => {
+          const root = document.getElementById("model-settings");
+          return { text: root.textContent || "", options: root.querySelectorAll(".model-option").length };
+        })()`);
+        assert.ok(menu.options >= 1, `已有目录时菜单应直接列出模型：${menu.text}`);
+        assert.ok(!menu.text.includes("正在读取可用模型"), "已有目录时菜单不得显示加载占位");
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+        await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+        await waitFor(`document.getElementById("model-settings")?.hidden === true`);
+
+        // 4) Claude 新会话不再因目录未加载而禁用发送（原先返回 claude-models）。
+        await cdp.eval(`(() => {
+          const prompt = document.getElementById("prompt");
+          prompt.focus();
+          prompt.value = "OPT-001 验收消息";
+          prompt.dispatchEvent(new Event("input", { bubbles: true }));
+        })()`);
+        await waitFor(`document.getElementById("send")?.disabled === false`, 1500);
+
+        // 5) 目录仍在有效期内，不应为这次切换再发起一次模型目录请求。
+        assert.equal(modelRequests.filter(item => item.backend === "claude").length, claudeRequestsBefore,
+          "已有新鲜目录时切回实例不需要重新请求模型目录");
+        assert.equal(cdp.exceptions.length, 0, `OPT-001 真实浏览器验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+      } finally {
+        mock.state.modelsDelayMs = 0;
+        mock.state.onReadModels = null;
+        mock.state.claudeSessionsEnabled = false;
+        mock.state.extraInstances = [];
+      }
+    });
+
+    await t.test("真实浏览器验收（OPT-001）：定时任务表单与提示词优化设置先用已有模型目录，后台核对不覆盖用户选择", async () => {
+      cdp.exceptions.length = 0;
+      const modelRequests = { started: 0, finished: 0 };
+      mock.state.desktopTransport = true;
+      mock.state.promptOptimizationSettings = true;
+      mock.state.modelsDelayMs = 0;
+      const efforts = [
+        { reasoningEffort: "medium", label: "Medium" },
+        { reasoningEffort: "high", label: "High" },
+        { reasoningEffort: "xhigh", label: "Xhigh" }
+      ];
+      mock.state.onReadModels = async () => {
+        modelRequests.started += 1;
+        if (mock.state.modelsDelayMs) await new Promise(resolve => setTimeout(resolve, mock.state.modelsDelayMs));
+        modelRequests.finished += 1;
+        return {
+          status: 200,
+          body: {
+            ok: true, catalogComplete: true, ultraReasoningEnabled: true,
+            defaultModel: "kimi-k3.1-pro", defaultReasoningEffort: "medium",
+            data: [
+              { id: "kimi-k3.1-pro", model: "kimi-k3.1-pro", displayName: "Kimi K3.1 Pro", supportedReasoningEfforts: efforts },
+              { id: "kimi-k3.1-fast", model: "kimi-k3.1-fast", displayName: "Kimi K3.1 Fast", supportedReasoningEfforts: efforts }
+            ]
+          }
+        };
+      };
+      let preloadScriptId = null;
+      try {
+        const added = await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__ELVES_CLIENT__ = { open() {} };` });
+        preloadScriptId = added?.identifier || null;
+        await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+        await cdp.send("Page.navigate", { url: `${mock.origin}/index.html` });
+        await waitFor(`document.querySelectorAll("#sidebar-content .thread-row").length >= 2`);
+        // 1) 先让会话输入区读一次目录，写入本机缓存；之后两个表单才有“已有数据”。
+        await cdp.clickSelector('#sidebar-content .thread-row[data-thread-id="thread-parent-1"] .thread-link');
+        await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "thread-parent-1"`);
+        await waitFor(`(() => !!document.querySelector("#model-button .model-name")?.textContent)()`);
+        await new Promise(resolve => setTimeout(resolve, 800));
+
+        // 2) 服务端模型接口变慢 3 秒，模拟 CLI 冷启动。
+        mock.state.modelsDelayMs = 3000;
+        const finishedBefore = modelRequests.finished;
+
+        // 3) 定时任务新建表单：模型与思考深度应在 1.5 秒内可选，不停在“等待目录…”。
+        const navScheduledSel = 'nav.main-navigation button[aria-label="定时任务"]';
+        await waitFor(`!!document.querySelector(${JSON.stringify(navScheduledSel)})`);
+        await cdp.clickSelector(navScheduledSel);
+        await waitFor(`!!document.querySelector("#scheduled-workspace .scheduled-primary-button")`);
+        await cdp.clickSelector("#scheduled-workspace .scheduled-primary-button");
+        await waitFor(`(() => {
+          const model = document.getElementById("scheduled-model");
+          const effort = document.getElementById("scheduled-effort");
+          return model && !model.disabled && effort && !effort.disabled
+            && (model.textContent || "").includes("Kimi K3.1 Pro") && !(model.textContent || "").includes("等待目录");
+        })()`, 1500);
+        // 4) 刷新期间用户把思考深度改成“极高”；服务端回包后必须保留，不被默认值覆盖。
+        await cdp.clickSelector("#scheduled-effort");
+        await cdp.eval(`(() => {
+          const trigger = document.getElementById("scheduled-effort");
+          const popup = document.getElementById(trigger?.getAttribute("aria-controls") || "");
+          [...(popup?.querySelectorAll(".menu-item") || [])].find(n => n.textContent.trim() === "极高")?.click();
+        })()`);
+        await waitFor(`document.getElementById("scheduled-effort")?.value === "xhigh"`);
+        const deadline = Date.now() + 5000;
+        while (modelRequests.finished <= finishedBefore && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+        assert.ok(modelRequests.finished > finishedBefore, "定时任务表单应在后台向服务端核对模型目录");
+        await new Promise(resolve => setTimeout(resolve, 300));
+        const afterRefresh = await cdp.eval(`(() => ({
+          effort: document.getElementById("scheduled-effort")?.value,
+          model: document.getElementById("scheduled-model")?.textContent?.trim(),
+          modelDisabled: document.getElementById("scheduled-model")?.disabled
+        }))()`);
+        assert.equal(afterRefresh.effort, "xhigh", "后台核对返回后不得覆盖用户刚选的思考深度");
+        assert.ok(afterRefresh.model.includes("Kimi K3.1 Pro") && afterRefresh.modelDisabled === false, `模型选择应保持可用：${afterRefresh.model}`);
+
+        // 5) 提示词优化设置：同样在 1.5 秒内可选，保存按钮不因读取而禁用。
+        // 会话能力在页面启动时已读取，这里直接在页面内打开“提示词优化设置”能力后再进入弹窗。
+        await cdp.eval(`(async () => {
+          const { session } = await import("/core/state.js");
+          session.capabilities = { ...(session.capabilities || {}), promptOptimizationSettings: true };
+          // mock 不提供共享设置快照；这里只让弹窗读取设置时视为已就绪，模型目录路径仍走真实实现。
+          const { sharedSettingsState } = await import("/features/settings/shared-state.js");
+          Object.assign(sharedSettingsState, { ready: true, error: "" });
+          (await import("/features/composer/prompt-optimization.js")).openPromptOptimizationSettings();
+        })()`);
+        await waitFor(`(() => {
+          const model = document.getElementById("prompt-optimization-model");
+          return model && !model.disabled && (model.textContent || "").includes("Kimi") && !(model.textContent || "").includes("正在读取模型");
+        })()`, 1500);
+        assert.equal(cdp.exceptions.length, 0, `OPT-001 表单验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+      } finally {
+        if (preloadScriptId) {
+          try { await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: preloadScriptId }); } catch {}
+        }
+        mock.state.modelsDelayMs = 0;
+        mock.state.desktopTransport = false;
+        mock.state.promptOptimizationSettings = false;
+        mock.state.onReadModels = null;
       }
     });
   } finally {

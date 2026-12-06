@@ -16,7 +16,7 @@ import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogUsable }
 import { scheduleCatalogRefresh } from "./skills.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
-import { cacheDisplayData } from "../session/thread-cache.js";
+import { applyCachedModelCatalog, cacheDisplayData, readCachedModelCatalog } from "../session/thread-cache.js";
 
 export async function loadModels(force = false, { includeAvailable = false } = {}) {
   if (!sessionInstanceEnabled(activeInstanceId())) return [];
@@ -27,6 +27,19 @@ export async function loadModels(force = false, { includeAvailable = false } = {
   const current = () => scope && privateInputScope(session) === scope
     && nativeConnectionVersion === connectionGeneration && modelContextKey() === contextKey
     && modelSettingsVersion === settingsVersion;
+  // 用户要求（OPT-001）：新建会话等入口的模型选择优先读取已有数据，更新在后台静默完成，不能因加载把选择和发送卡住。
+  // 本视图还没有目录（切换实例后被清空、重启后首次使用非 Codex 实例）时，先恢复该实例上次成功保存的完整目录，
+  // 接着走下面原有的新鲜度判断：目录仍新鲜就不再请求；已过期则只在后台刷新，期间选择器与发送不受阻。
+  // 恢复前后都必须确认仍是同一授权、实例与设置版本；已被设置变更作废的缓存在读取侧已被删除。
+  // 没有缓存（首次使用该实例）仍须等待网络，这是必要的加载，不属于本次放宽范围。
+  if (!force && !modelsLoadedAt && !modelsPromise) {
+    const cached = await readCachedModelCatalog(contextKey);
+    if (cached && current() && !modelsLoadedAt && !modelsPromise) {
+      applyCachedModelCatalog(cached);
+      updateComposer();
+      if (typeof notifyAllPanesModelsUpdated === "function") notifyAllPanesModelsUpdated();
+    }
+  }
   // 缓存只保存实例的完整目录；打开选择器复用新鲜目录，过期时才显式读取可用模型。
   if (!force && catalogUsable({ loadedAt: modelsLoadedAt })
       && (!includeAvailable || !catalogNeedsRefresh({ loadedAt: modelsLoadedAt }))
