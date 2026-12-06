@@ -445,7 +445,13 @@ export function fileOpenInMenu(path, { getItem, getProject } = {}) {
     return context && typeof path === "string" && path.trim()
       ? { ...context, path, key: JSON.stringify([context.key, path]) } : null;
   };
-  return createWorkspaceOpenInMenu(current(), current);
+  const context = current();
+  const menu = createWorkspaceOpenInMenu(context, current);
+  const owns = expected => !!expected && current()?.key === expected.key;
+  // 用户确认 UI-005 精简口径：文件级「打开方式」子菜单已去除与一级菜单重复的 File Explorer，
+  // 因此一级「在 File Explorer 打开」直接派发 fileManager（与项目右键一致），不再依赖 open-in-targets 返回 fileManager。
+  menu.revealFile = () => performWorkspaceOpenIn(context, { target: "fileManager" }, owns, { rememberPreference: false });
+  return menu;
 }
 
 function projectOpenInContext(project) {

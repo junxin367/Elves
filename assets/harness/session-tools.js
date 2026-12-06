@@ -7,7 +7,7 @@ import { icon } from "./ui/icons.js";
 import { createSearchInput } from "./ui/input.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { activeDateTimePicker } from "./ui/datetime.js";
-import { activePopup, closePopup, openPopup } from "./ui/popup.js";
+import { activePopup, cancelPendingPopup, closePopup, openPopup, pendingPopup } from "./ui/popup.js";
 import { normalizeSessionStatus, sessionStatusPresentation } from "./session-status.js";
 import { mountMobileTaskView, mountTaskLauncher, mountTaskView } from "./task-views.js";
 import { mountMobileSubagentsView, mountSubagentsView } from "./subagent-views.js";
@@ -286,11 +286,30 @@ export function mountSessionTools(options) {
     });
   }
   function closePanelPopup(target = null) {
-    const popupTrigger = activePopup?.trigger;
-    if (!popupTrigger) return;
-    const owned = popupTrigger.workspaceReaderTabMenu === owner || dock.contains?.(popupTrigger) === true;
-    if (!owned) return;
-    if (!target || popupTrigger === target) closePopup();
+    const isOwnedTrigger = trigger => !!trigger
+      && (trigger.workspaceReaderTabMenu === owner || dock.contains?.(trigger) === true);
+    const pendingTrigger = typeof pendingPopup !== "undefined" ? pendingPopup?.trigger : null;
+    const pendingOwned = isOwnedTrigger(pendingTrigger) && (!target || pendingTrigger === target);
+    if (pendingOwned && typeof cancelPendingPopup === "function") {
+      cancelPendingPopup();
+    }
+    const popupTrigger = typeof activePopup !== "undefined" ? activePopup?.trigger : null;
+    if (!isOwnedTrigger(popupTrigger)) return;
+    if ((!target || popupTrigger === target) && typeof closePopup === "function") {
+      closePopup(false, pendingOwned || !pendingTrigger ? undefined : { exceptTrigger: pendingTrigger });
+    }
+  }
+  // 仅关闭归属正在移除的标签（tab 或其 view 子树）的弹层与待展开探测，避免后台标签关闭越权打断当前激活标签的菜单操作。
+  function closeRecordsPopup(records) {
+    const ownsTrigger = trigger => !!trigger && records.some(record =>
+      record.tab === trigger || record.tab?.contains?.(trigger) === true || record.view?.contains?.(trigger) === true);
+    const pendingTrigger = typeof pendingPopup !== "undefined" ? pendingPopup?.trigger : null;
+    const pendingOwned = ownsTrigger(pendingTrigger);
+    if (pendingOwned && typeof cancelPendingPopup === "function") cancelPendingPopup();
+    const popupTrigger = typeof activePopup !== "undefined" ? activePopup?.trigger : null;
+    if (ownsTrigger(popupTrigger) && typeof closePopup === "function") {
+      closePopup(false, pendingOwned || !pendingTrigger ? undefined : { exceptTrigger: pendingTrigger });
+    }
   }
   function hidePanel() {
     // 用户要求隐藏后恢复原页面：只收起容器，保留标签 DOM、iframe、滚动和草稿，不调用 dispose 或重载。
@@ -327,7 +346,7 @@ export function mountSessionTools(options) {
   function closeTab(key, focus = true, context = currentContext) {
     const tabs = context?.tabs, record = tabs?.get(key);
     if (!record) return;
-    closePanelPopup();
+    if (context === currentContext) closeRecordsPopup([record]);
     const order = [...tabs.keys()], index = order.indexOf(key);
     record.renderer.dispose(); record.tab.remove(); record.view.remove(); tabs.delete(key);
     if (!tabs.size) context.expanded = false;
@@ -348,7 +367,7 @@ export function mountSessionTools(options) {
       if (record) targets.push(record);
     }
     if (!targets.length) return;
-    closePanelPopup();
+    if (context === currentContext) closeRecordsPopup(targets);
     const activeClosed = targets.some(record => record.key === context.active);
     for (const record of targets) {
       record.renderer.dispose();
@@ -1011,6 +1030,7 @@ export function mountSessionTools(options) {
       for (const [key, context] of [...contexts.entries()]) {
         if (authorizationIdentity(context.value) !== authorizationKey) continue;
         if (context.value.threadId === threadId) {
+          if (currentContext === context) closePanelPopup();
           context.active = null;
           context.expanded = false;
           for (const record of context.tabs.values()) {
@@ -1967,6 +1987,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
                 onFileContextMenu(event, {
                   kind: "change",
                   path: currentFile.path,
+                  status: currentFile.status || "",
                   section: currentFile.section,
                   repository: repo,
                   root: p.list?.root || "",
@@ -2423,8 +2444,20 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     restoreFocusOnPageExit = true;
     if (!embedded && returning && shouldFocus && isAvailable() && trigger?.isConnected) trigger.focus({ preventScroll: true });
   }
+  function closeOwnedChangePopup() {
+    const isOwned = trigger => !!trigger
+      && (panel?.contains?.(trigger) === true || detailPanel?.contains?.(trigger) === true);
+    const pendingTrigger = typeof pendingPopup !== "undefined" ? pendingPopup?.trigger : null;
+    const pendingOwned = isOwned(pendingTrigger);
+    if (pendingOwned && typeof cancelPendingPopup === "function") cancelPendingPopup();
+    if (typeof activePopup !== "undefined" && isOwned(activePopup?.trigger)
+        && typeof closePopup === "function") {
+      closePopup(false, pendingOwned || !pendingTrigger ? undefined : { exceptTrigger: pendingTrigger });
+    }
+  }
   function hidePage() {
     if (disposed || !opened) return;
+    closeOwnedChangePopup();
     saveCurrentView(true);
     opened = false;
     stopLive();
@@ -2440,6 +2473,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
   }
   function showDetail({ recordHistory = true } = {}) {
     const wasVisible = detailVisible;
+    closeOwnedChangePopup();
     clearActiveLongPresses();
     clearTimeout(detailExitTimer); detailExitTimer = null;
     detailVisible = true;
@@ -2509,6 +2543,10 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
   function handleKey(event) {
     if (!opened || disposed || embedded || !isAvailable() || document.querySelector("dialog[open]")) return;
     if (event.key === "Escape") {
+      if (typeof activePopup !== "undefined" && activePopup) return;
+      if (typeof cancelPendingPopup === "function" && cancelPendingPopup()) {
+        event.preventDefault(); event.stopImmediatePropagation(); return;
+      }
       event.preventDefault(); event.stopImmediatePropagation(); requestBack();
     } else if (event.key === "Tab") {
       const currentPanel = detailVisible ? detailPanel : panel;
@@ -2560,7 +2598,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       if (visible === value) return;
       visible = value;
       if (value) scheduleLive(0, true);
-      else { stopLive(); closeImagePreview(); clearActiveLongPresses(); }
+      else { closeOwnedChangePopup(); stopLive(); closeImagePreview(); clearActiveLongPresses(); }
     },
     setConnection(value) {
       if (online === value) return;
@@ -2621,6 +2659,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     close: requestBack,
     dispose() {
       if (disposed) return;
+      closeOwnedChangePopup();
       stopLive();
       closeImagePreview();
       visibilityObserver?.disconnect();

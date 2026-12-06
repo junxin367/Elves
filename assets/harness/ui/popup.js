@@ -11,6 +11,136 @@ import {
 
 export let activePopup = null;
 export function setActivePopup(value) { return activePopup = value; }
+// 待展开的异步菜单状态统一收口在弹层宿主内部（供 overlay-coordinator 与 global-input 参与单一 Esc/失焦仲裁），
+// 不再由业务模块各自挂载全局键盘/指针监听或反注册回调。
+export let pendingPopup = null;
+let pendingPopupEpoch = 0;
+export function hasPendingPopup() { return pendingPopup?.waiting === true; }
+export function cancelPendingPopup(exceptTrigger = null) {
+  const current = pendingPopup;
+  if (!current) return false;
+  if (exceptTrigger && current.trigger === exceptTrigger) return false;
+  const wasWaiting = current.waiting === true;
+  pendingPopupEpoch += 1;
+  pendingPopup = null;
+  clearTimeout(current.waitTimer);
+  current.waitController?.abort();
+  current.loadController?.abort();
+  return wasWaiting;
+}
+// 异步能力探测菜单统一宿主：快速返回（<= waitMs）单帧弹出，慢网超窗先以静态兜底展开并待返回后原位刷新；
+// 启动前先关闭既有弹层/业务菜单消除双态共存；若用户已展开二级子菜单则冻结迟到刷新，避免改写父菜单误关当前子菜单。
+export function openDeferredPopup({
+  trigger, position = null, waitMs = 180, cancelOnScroll = true, owns = () => true, load, buildOptions, onOpen = null
+} = {}) {
+  if (!trigger || typeof buildOptions !== "function" || typeof load !== "function") return () => {};
+  if (typeof closePopup === "function") closePopup(false);
+  else cancelPendingPopup();
+  if (typeof closeAppMenus === "function") closeAppMenus();
+  const epoch = pendingPopupEpoch;
+  const loadController = typeof AbortController === "function" ? new AbortController() : null;
+  const waitController = typeof AbortController === "function" ? new AbortController() : null;
+  const entry = {
+    epoch,
+    trigger,
+    waiting: true,
+    openedFallback: false,
+    settled: false,
+    waitTimer: null,
+    waitController,
+    loadController
+  };
+  pendingPopup = entry;
+
+  const showNow = value => {
+    trigger.menuOptions = buildOptions(value);
+    openPopup(trigger, { position });
+    if (activePopup?.trigger !== trigger) return false;
+    onOpen?.(trigger);
+    return true;
+  };
+
+  const stillEligible = () => {
+    if (epoch !== pendingPopupEpoch || !owns() || trigger.disabled || trigger.hidden
+        || trigger.isConnected === false || trigger.closest?.("[hidden],[inert]")) return false;
+    const openDialog = typeof document !== "undefined" && typeof document.querySelector === "function"
+      ? document.querySelector("dialog[open]") : null;
+    if (openDialog && !trigger.closest?.("dialog[open]")) return false;
+    if (!entry.openedFallback && activePopup) return false;
+    return true;
+  };
+
+  const cancelOnViewportShift = () => {
+    if (pendingPopup === entry && entry.waiting) cancelPendingPopup();
+  };
+  // 捕获期 scroll 仅在文档根或包含当前触发器的滚动容器滚动时取消；
+  // 正文文件引用（cancelOnScroll: false）遵循 markdown.js 既有防误关约束，避免流式输出 .messages 自动滚屏吞掉右键菜单。
+  const cancelOnContainerScroll = event => {
+    if (pendingPopup !== entry || !entry.waiting) return;
+    const target = event?.target;
+    if (!target || target === document || target === document.documentElement || target === document.body
+        || target.contains?.(trigger)) {
+      cancelPendingPopup();
+    }
+  };
+  // 等待 <= waitMs 期间捕获指针按下与视口变化（可选滚动/滚轮/缩放/失焦）立即取消；
+  // Escape 统一交由 core/overlay-coordinator.js（global-popup）集中仲裁；一旦慢网兜底弹出即解绑等待期监听。
+  if (waitController && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("pointerdown", cancelOnViewportShift, { capture: true, once: true, signal: waitController.signal });
+    if (cancelOnScroll !== false) {
+      document.addEventListener("scroll", cancelOnContainerScroll, { capture: true, passive: true, signal: waitController.signal });
+    }
+  }
+  if (waitController && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("wheel", cancelOnViewportShift, { capture: true, passive: true, signal: waitController.signal });
+    window.addEventListener("resize", cancelOnViewportShift, { once: true, signal: waitController.signal });
+    window.addEventListener("blur", cancelOnViewportShift, { once: true, signal: waitController.signal });
+  }
+
+  entry.waitTimer = setTimeout(() => {
+    if (entry.settled || pendingPopup !== entry) return;
+    if (!stillEligible()) {
+      cancelPendingPopup();
+      return;
+    }
+    entry.waiting = false;
+    entry.openedFallback = true;
+    entry.waitController?.abort();
+    entry.waitController = null;
+    if (!showNow(null)) cancelPendingPopup();
+  }, waitMs);
+
+  let loadPromise;
+  try {
+    loadPromise = Promise.resolve(load(loadController?.signal || null));
+  } catch {
+    loadPromise = Promise.resolve(null);
+  }
+  loadPromise
+    .catch(() => null)
+    .then(result => {
+      entry.settled = true;
+      entry.waiting = false;
+      clearTimeout(entry.waitTimer);
+      entry.waitController?.abort();
+      entry.waitController = null;
+      if (pendingPopup === entry) pendingPopup = null;
+      if (!stillEligible()) return;
+      if (!entry.openedFallback) {
+        showNow(result);
+        return;
+      }
+      // 若用户已在慢网兜底菜单上展开二级子菜单（如「打开方式」），冻结迟到原位刷新，防止打断子菜单导航。
+      if (result && activePopup?.trigger === trigger && !activePopup.submenu) {
+        trigger.menuOptions = buildOptions(result);
+        renderPopup({ skipUnchanged: true });
+      }
+    });
+
+  return () => {
+    if (pendingPopup === entry) cancelPendingPopup();
+  };
+}
 // 打开通用弹层或确认框前先收起业务浮层（输入区模型/Skill 菜单）；具体实现由入口启动时注册，
 // 组件本身不依赖业务模块。注册前为空操作，入口须在任何弹层打开前完成注册。
 export let closeAppMenus = () => {};
@@ -18,7 +148,8 @@ export function registerAppMenuCloser(close) { closeAppMenus = close; }
 // Select 选项的提交由 ui/select.js 在加载时注册；弹层只负责展示、搜索与键盘导航，不反向依赖 Select 实现。
 let commitSelection = (_trigger, _value) => false;
 export function registerSelectCommitter(commit) { commitSelection = commit; }
-export function closePopup(restoreFocus = false) {
+export function closePopup(restoreFocus = false, { exceptTrigger = null } = {}) {
+  cancelPendingPopup(exceptTrigger);
   if (!activePopup) return;
   if (activePopup.submenuTimer) clearTimeout(activePopup.submenuTimer);
   if (activePopup.submenu) closePopupSubmenu();
@@ -43,7 +174,7 @@ export function openPopup(trigger, {
 } = {}) {
   if (trigger.disabled || !trigger.isConnected || trigger.hidden
       || trigger.closest?.("[hidden]") || trigger.closest?.("[inert]")) return;
-  closePopup(); closeAppMenus();
+  closePopup(false, { exceptTrigger: trigger }); closeAppMenus();
   const node = createMenuSurface(`ui-popup${trigger.popupClassName ? ` ${trigger.popupClassName}` : ""}`);
   node.id = "active-popup";
   const selecting = !!trigger.selectOptions;
@@ -238,8 +369,10 @@ export function renderPopup({ skipUnchanged = false } = {}) {
     return;
   }
   const listScroll = list.scrollTop, optionsScroll = list.querySelector(".popup-options")?.scrollTop;
-  const restoreFocus = searchFocusRemoved || list.contains(document.activeElement);
-  const focused = restoreFocus ? document.activeElement.dataset.value : null;
+  const focusInList = list.contains(document.activeElement);
+  const focusInSubmenu = !!submenu?.node?.contains?.(document.activeElement);
+  const restoreFocus = searchFocusRemoved || focusInList || focusInSubmenu;
+  const focused = focusInList ? document.activeElement.dataset.value : null;
   activePopup.choices = choices;
   activePopup.renderSignature = renderSignature;
   const choiceNodes = [];
@@ -271,7 +404,8 @@ export function renderPopup({ skipUnchanged = false } = {}) {
       className: `popup-option${option.footer ? " popup-option-footer" : ""}${option.danger ? " popup-option-danger" : ""}`,
       action: () => {
         const current = node._popupOption || option;
-        if (trigger.disabled || trigger.isConnected === false || node.disabled || activePopup?.trigger !== trigger || !list.contains(node)) return;
+        if (trigger.disabled || trigger.isConnected === false || trigger.closest?.("[hidden],[inert]")
+            || node.disabled || activePopup?.trigger !== trigger || !list.contains(node)) return;
         if (current.submenu) { openPopupSubmenu(node, current, true); return; }
         // 实例多选菜单允许连续选择；旧菜单节点的迟到点击不能覆盖重绘后的选择状态。
         if (trigger.selectOptions || !current.keepOpen) closePopup(true);
@@ -314,8 +448,9 @@ export function renderPopup({ skipUnchanged = false } = {}) {
     }
   });
   if (submenu && activePopup.submenu === submenu && !list.contains(submenu.source)) closePopupSubmenu();
-  if (restoreFocus && !list.contains(document.activeElement)) {
-    // 动态环境列表变化时只移动键盘焦点，不改选中值，也不启用已失效的目标。
+  const focusStillInSubmenu = !!activePopup.submenu?.node?.contains?.(document.activeElement);
+  if (restoreFocus && !list.contains(document.activeElement) && !focusStillInSubmenu) {
+    // 动态环境列表变化时只移动键盘焦点，不改选中值，也不启用已失效的目标；若二级子菜单仍存活且焦点仍在其中，不得抢回父菜单导致子菜单关闭。
     (list.querySelector('button[aria-selected="true"]:not(:disabled),button[aria-checked="true"]:not(:disabled)')
       || list.querySelector("button:not(:disabled)"))?.focus({ preventScroll: true });
   }

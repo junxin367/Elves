@@ -20,20 +20,111 @@ pub(super) fn available(state: &WebState, device: &super::Device) -> bool {
     state.desktop && device.key_id == super::desktop::DEVICE_KEY_ID
 }
 
-const TARGETS: &[(&str, &str)] = &[
-    ("vscode", "VS Code"),
-    ("visualStudio", "Visual Studio"),
+// 用户确认 UI-005 精简口径：将全部工作区应用收敛为单一声明式能力表，
+// 统一驱动目录/会话级列表、文件级「打开方式」过滤、open-in 校验与 WSL 会话探测，避免分散硬编码漂移。
+// - DirOnly：仅用于目录/会话/项目菜单（GitHub Desktop / 终端 / WSL），拒绝带 path 的单文件 open-in；
+// - FileReveal：一级菜单「在 File Explorer 打开」定位文件，不重复出现在「打开方式」子菜单；
+// - FileTextEditor：文本类文件「打开方式」编辑器，允许带 path 直接打开单文件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileTargetMode {
+    DirOnly,
+    FileReveal,
+    FileTextEditor,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TargetSpec {
+    id: &'static str,
+    label: &'static str,
+    file_mode: FileTargetMode,
+    requires_wsl_session: bool,
+    export_native_icon: bool,
+}
+
+const TARGET_SPECS: &[TargetSpec] = &[
+    TargetSpec {
+        id: "vscode",
+        label: "VS Code",
+        file_mode: FileTargetMode::FileTextEditor,
+        requires_wsl_session: false,
+        export_native_icon: false,
+    },
+    TargetSpec {
+        id: "visualStudio",
+        label: "Visual Studio",
+        file_mode: FileTargetMode::FileTextEditor,
+        requires_wsl_session: false,
+        export_native_icon: false,
+    },
     // 用户要求补齐本机 Codex 菜单中的 IDEA、WSL 和 PowerShell；前端应用 ID 列表须同步维护。
-    ("intellij", "IntelliJ IDEA"),
-    ("sublimeText", "Sublime Text"),
-    ("githubDesktop", "GitHub Desktop"),
-    ("fileManager", "File Explorer"),
-    ("gitBash", "Git Bash"),
-    ("cmder", "Cmder"),
-    ("rider", "Rider"),
-    ("powershell", "PowerShell"),
-    ("wsl", "WSL"),
+    TargetSpec {
+        id: "intellij",
+        label: "IntelliJ IDEA",
+        file_mode: FileTargetMode::FileTextEditor,
+        requires_wsl_session: false,
+        export_native_icon: false,
+    },
+    TargetSpec {
+        id: "sublimeText",
+        label: "Sublime Text",
+        file_mode: FileTargetMode::FileTextEditor,
+        requires_wsl_session: false,
+        export_native_icon: false,
+    },
+    TargetSpec {
+        id: "githubDesktop",
+        label: "GitHub Desktop",
+        file_mode: FileTargetMode::DirOnly,
+        requires_wsl_session: false,
+        export_native_icon: false,
+    },
+    TargetSpec {
+        id: "fileManager",
+        label: "File Explorer",
+        file_mode: FileTargetMode::FileReveal,
+        requires_wsl_session: false,
+        export_native_icon: false,
+    },
+    TargetSpec {
+        id: "gitBash",
+        label: "Git Bash",
+        file_mode: FileTargetMode::DirOnly,
+        requires_wsl_session: false,
+        export_native_icon: true,
+    },
+    TargetSpec {
+        id: "cmder",
+        label: "Cmder",
+        file_mode: FileTargetMode::DirOnly,
+        requires_wsl_session: false,
+        export_native_icon: false,
+    },
+    TargetSpec {
+        id: "rider",
+        label: "Rider",
+        file_mode: FileTargetMode::FileTextEditor,
+        requires_wsl_session: false,
+        export_native_icon: false,
+    },
+    TargetSpec {
+        id: "powershell",
+        label: "PowerShell",
+        file_mode: FileTargetMode::DirOnly,
+        requires_wsl_session: false,
+        export_native_icon: false,
+    },
+    TargetSpec {
+        id: "wsl",
+        label: "WSL",
+        file_mode: FileTargetMode::DirOnly,
+        requires_wsl_session: true,
+        export_native_icon: true,
+    },
 ];
+
+fn target_spec(id: &str) -> Option<&'static TargetSpec> {
+    TARGET_SPECS.iter().find(|spec| spec.id == id)
+}
 
 #[derive(Debug)]
 struct Application {
@@ -124,21 +215,9 @@ fn default_app_requires_file() -> ApiError {
     ApiError::new(400, "Default app 仅支持打开已指定路径的工作区文件")
 }
 
+#[cfg(test)]
 fn file_reference_path(cwd: &Path, requested: &str) -> String {
-    let path = requested.replace('\\', "/");
-    if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
-        return path;
-    }
-    // 文件树以 Git 根目录展开，但正文相对引用必须以会话 cwd 为起点；保留 .. 交由既有越界规则拒绝。
-    let relative = path
-        .split('/')
-        .filter(|part| *part != ".")
-        .collect::<Vec<_>>()
-        .join("/");
-    format!(
-        "{}/{relative}",
-        display_path(cwd).trim_end_matches(['/', '\\'])
-    )
+    super::workspace::resolve_relative_against_cwd(cwd, requested)
 }
 
 async fn resolve_file(
@@ -150,13 +229,13 @@ async fn resolve_file(
     let Some(requested) = requested_file(payload)? else {
         return Ok(None);
     };
-    // 相对路径以当前会话工作目录解析；绝对路径及 WSL 映射沿用文件预览的项目/所属引擎范围，不允许越界。
-    let resolved = file_reference_path(root, requested);
-    let (root, relative) = super::workspace::resolve_file_target(
+    // 相对路径统一经 workspace::PathBase::SessionCwd 以当前会话工作目录解析；绝对路径及 WSL 映射沿用项目/所属引擎边界。
+    let (root, relative) = super::workspace::resolve_file_target_with_base(
         root.to_owned(),
         metadata,
-        &resolved,
+        requested,
         false,
+        super::workspace::PathBase::SessionCwd,
         authorization,
     )
     .await?;
@@ -188,16 +267,19 @@ fn application_for(
     target: &str,
     wsl_session: Option<&WslSession>,
 ) -> Option<Application> {
-    let &(target, label) = TARGETS.iter().find(|&&(id, _)| id == target)?;
+    let spec = target_spec(target)?;
     // 用户要求 WSL 菜单只属于实际由 WSL 实例执行且可恢复的当前对话，不能靠项目目录或本机装有 wsl.exe 判定。
-    if target == "wsl" && wsl_session.is_none() {
+    if spec.requires_wsl_session && wsl_session.is_none() {
         return None;
     }
-    windows::find_application(target, root).map(|executable| Application {
-        target,
-        label,
+    windows::find_application(spec.id, root).map(|executable| Application {
+        target: spec.id,
+        label: spec.label,
         executable,
-        wsl_session: (target == "wsl").then(|| wsl_session.cloned()).flatten(),
+        wsl_session: spec
+            .requires_wsl_session
+            .then(|| wsl_session.cloned())
+            .flatten(),
         file: None,
     })
 }
@@ -209,16 +291,17 @@ fn applications(_: &Path, _: Option<&WslSession>) -> Vec<Application> {
 
 #[cfg(windows)]
 fn applications(root: &Path, wsl_session: Option<&WslSession>) -> Vec<Application> {
-    TARGETS
+    TARGET_SPECS
         .iter()
-        .filter_map(|&(target, _)| application_for(root, target, wsl_session))
+        .filter_map(|spec| application_for(root, spec.id, wsl_session))
         .collect()
 }
 
 #[cfg(windows)]
 fn application_icon(application: &Application) -> Option<String> {
     // 用户要求 Git 与 WSL 显示已安装程序自身图标；仅传 PNG 数据，不公开安装路径。
-    matches!(application.target, "gitBash" | "wsl")
+    target_spec(application.target)
+        .is_some_and(|spec| spec.export_native_icon)
         .then(|| windows::icon_data(&application.executable))
         .flatten()
 }
@@ -262,6 +345,38 @@ async fn wsl_session(
     Ok(session)
 }
 
+fn build_file_target_entries(apps: Vec<Application>, is_text_like: bool, include_default_app: bool) -> Vec<Value> {
+    let mut targets: Vec<Value> = if is_text_like {
+        apps.into_iter()
+            .filter(|app| {
+                target_spec(app.target)
+                    .is_some_and(|spec| spec.file_mode == FileTargetMode::FileTextEditor)
+            })
+            .map(|app| {
+                let mut value = json!({"target": app.target, "label": app.label, "available": true});
+                if let Some(icon) = application_icon(&app) {
+                    value["icon"] = json!(icon);
+                }
+                value
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if include_default_app {
+        // 用户要求仅在正文/文件/变更右键的打开方式添加此项；按 Codex App 放在 VS Code 之后，缺少 VS Code（或非文本文件）时置于首项。
+        let index = targets
+            .iter()
+            .position(|item| item["target"] == "vscode")
+            .map_or(0, |index| index + 1);
+        targets.insert(
+            index,
+            json!({"target": DEFAULT_FILE_APP, "label": "Default app", "available": true}),
+        );
+    }
+    targets
+}
+
 pub(super) async fn targets_value(
     state: &WebState,
     device: crate::Device,
@@ -280,48 +395,49 @@ pub(super) async fn targets_value(
     let file = resolve_file(&root, &metadata, &payload, &authorization).await?;
     // 用户要求文件/变更列表与会话正文共用同款右键菜单，新建页按 projectId 指定文件时同样经 resolve_file 校验边界后提供 Default app。
     let include_default_app = cfg!(windows) && file.is_some();
-    let (wsl_session, occupancy) = match wsl_session(state, &identity, &metadata).await? {
-        Some((session, occupancy)) => (Some(session), Some(occupancy)),
-        None => (None, None),
-    };
-    let result = tokio::task::spawn_blocking(move || {
-        let mut targets: Vec<_> = applications(&root, wsl_session.as_ref())
-            .into_iter()
-            .map(|app| {
-                let mut value =
-                    json!({"target": app.target, "label": app.label, "available": true});
-                if let Some(icon) = application_icon(&app) {
-                    value["icon"] = json!(icon);
-                }
-                if app.target == "wsl"
-                    && let Some(occupancy) = occupancy
-                {
-                    // 网页据此决定直接打开、先弹窗确认关闭 Elves 的占用，还是提示已被其他应用占用；启动时服务端会再次核对。
-                    value["occupancy"] = json!(occupancy.as_str());
-                }
-                value
-            })
-            .collect();
-        if include_default_app {
-            // 用户要求仅在正文文件的打开方式添加此项；按 Codex App 放在 VS Code 之后，缺少 VS Code 时置于首项。
-            let index = targets
-                .iter()
-                .position(|item| item["target"] == "vscode")
-                .map_or(0, |index| index + 1);
-            targets.insert(
-                index,
-                json!({"target": DEFAULT_FILE_APP, "label": "Default app", "available": true}),
-            );
+    // 文件级「打开方式」已去除 WSL 终端入口，仅目录/会话级菜单才探测 WSL 占用状态，避免 WSL 会话波动阻断文件打开方式。
+    let (wsl_session, occupancy) = if file.is_none() {
+        match wsl_session(state, &identity, &metadata).await? {
+            Some((session, occupancy)) => (Some(session), Some(occupancy)),
+            None => (None, None),
         }
+    } else {
+        (None, None)
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let targets: Vec<_> = if let Some(file_target) = file.as_ref() {
+            // 文件右键菜单：按真实内容区分文本类与非文本类，只列适用打开程序；目录/会话/项目菜单走下方 else 保持全量应用不变。
+            let is_text_like =
+                super::workspace::file_open_in_is_text(&file_target.root, &file_target.relative)?;
+            build_file_target_entries(applications(&root, None), is_text_like, include_default_app)
+        } else {
+            applications(&root, wsl_session.as_ref())
+                .into_iter()
+                .map(|app| {
+                    let mut value =
+                        json!({"target": app.target, "label": app.label, "available": true});
+                    if let Some(icon) = application_icon(&app) {
+                        value["icon"] = json!(icon);
+                    }
+                    if target_spec(app.target).is_some_and(|spec| spec.requires_wsl_session)
+                        && let Some(occupancy) = occupancy
+                    {
+                        // 网页据此决定直接打开、先弹窗确认关闭 Elves 的占用，还是提示已被其他应用占用；启动时服务端会再次核对。
+                        value["occupancy"] = json!(occupancy.as_str());
+                    }
+                    value
+                })
+                .collect()
+        };
         // 只公开应用 ID、名称、程序图标 PNG 和原生确认的目录，不向网页暴露安装路径。
         let mut value = json!({"ok": true, "root": display_path(&root), "targets": targets});
         if let Some(file) = file {
             value["path"] = json!(file.requested);
         }
-        value
+        Ok(value)
     })
     .await
-    .map_err(|_| ApiError::new(503, "无法检测可用的工作区应用"))?;
+    .map_err(|_| ApiError::new(503, "无法检测可用的工作区应用"))??;
     authorization
         .check()
         .await
@@ -374,14 +490,23 @@ pub(super) async fn open(
 
 fn validate_open(payload: &Value) -> Result<Value, ApiError> {
     let identity = identity(payload, true)?;
+    let is_file = requested_file(payload)?.is_some();
     match payload["target"].as_str() {
         Some(DEFAULT_FILE_APP) => {
-            if requested_file(payload)?.is_none() {
+            if !is_file {
                 return Err(default_app_requires_file());
             }
         }
-        Some(target) if TARGETS.iter().any(|(id, _)| *id == target) => {}
-        _ => return Err(ApiError::new(400, "请选择可用的工作区应用")),
+        Some(target) => {
+            let Some(spec) = target_spec(target) else {
+                return Err(ApiError::new(400, "请选择可用的工作区应用"));
+            };
+            // 用户确认 UI-005 文件级收口：按单一能力表放行 FileReveal / FileTextEditor，拒绝 DirOnly 目录/仓库/终端目标。
+            if is_file && spec.file_mode == FileTargetMode::DirOnly {
+                return Err(ApiError::new(400, "所选应用不支持直接打开单个文件"));
+            }
+        }
+        None => return Err(ApiError::new(400, "请选择可用的工作区应用")),
     }
     Ok(identity)
 }
@@ -412,12 +537,18 @@ pub(super) async fn dispatch(
         // 文件关联由 Windows 在打开原文件时决定，不探测其他应用，也不涉及 WSL 会话恢复。
         (root, None)
     } else {
-        let (wsl_session, occupancy) = match wsl_session(&state, &identity, &metadata).await? {
-            Some((session, occupancy)) => (Some(session), Some(occupancy)),
-            None => (None, None),
+        // 仅声明 requires_wsl_session 的目标探测 WSL 会话身份与外部占用，避免其他目标被 WSL 会话波动误拦 409。
+        let needs_wsl_session = target_spec(target).is_some_and(|spec| spec.requires_wsl_session);
+        let (wsl_session, occupancy) = if needs_wsl_session {
+            match wsl_session(&state, &identity, &metadata).await? {
+                Some((session, occupancy)) => (Some(session), Some(occupancy)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
         };
         let mut release = false;
-        if target == "wsl"
+        if needs_wsl_session
             && let Some(occupancy) = occupancy
         {
             // 用户要求：已被其他应用打开的会话不能抢占；Elves 自己占用时必须先经用户确认再关闭，旧网页不带确认也不会被静默释放。
@@ -580,6 +711,23 @@ mod tests {
         ] {
             assert!(validate_open(&payload).is_err(), "{payload}");
         }
+        for payload in [
+            json!({"threadId":"main","path":"src/app.ts","target":"wsl"}),
+            json!({"threadId":"main","path":"src/app.ts","target":"githubDesktop"}),
+            json!({"threadId":"main","path":"src/app.ts","target":"powershell"}),
+            json!({"threadId":"main","path":"src/app.ts","target":"gitBash"}),
+            json!({"threadId":"main","path":"src/app.ts","target":"cmder"}),
+        ] {
+            assert!(
+                validate_open(&payload).is_err(),
+                "文件级打开方式须拒绝目录/仓库/终端目标：{payload}"
+            );
+        }
+        assert!(
+            validate_open(&json!({"threadId":"main","path":"src/app.ts","target":"fileManager"}))
+                .is_ok(),
+            "一级在 File Explorer 打开须放行 fileManager"
+        );
         assert!(validate_open(&json!({"threadId":"main","target":"vscode"})).is_ok());
         assert_eq!(
             validate_open(&json!({"projectId":"project-1","target":"fileManager"})).unwrap(),
@@ -636,5 +784,65 @@ mod tests {
             file_reference_path(cwd, "../private.txt").contains("/../"),
             "不能抹掉 .. 绕过现有文件边界检查"
         );
+    }
+
+    #[test]
+    fn file_open_in_targets_keep_only_editors_for_text_and_only_default_app_for_non_text() {
+        let all_apps = || -> Vec<Application> {
+            TARGET_SPECS
+                .iter()
+                .map(|spec| Application {
+                    target: spec.id,
+                    label: spec.label,
+                    executable: PathBuf::from("nonexistent.exe"),
+                    wsl_session: None,
+                    file: None,
+                })
+                .collect()
+        };
+
+        let text_targets = build_file_target_entries(all_apps(), true, true);
+        let text_ids: Vec<&str> = text_targets
+            .iter()
+            .map(|item| item["target"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            text_ids,
+            vec![
+                "vscode",
+                DEFAULT_FILE_APP,
+                "visualStudio",
+                "intellij",
+                "sublimeText",
+                "rider"
+            ],
+            "文本文件仅保留文本编辑器与紧随 VS Code 后的 Default app，去除 File Explorer 与仓库/终端工具"
+        );
+        for excluded in ["fileManager", "githubDesktop", "gitBash", "cmder", "powershell", "wsl"] {
+            assert!(!text_ids.contains(&excluded), "文件打开方式不应包含 {excluded}");
+        }
+
+        // 无 VS Code 时 Default app 置于首项
+        let without_vscode: Vec<Application> = all_apps()
+            .into_iter()
+            .filter(|app| app.target != "vscode")
+            .collect();
+        let text_no_vscode = build_file_target_entries(without_vscode, true, true);
+        let no_vscode_ids: Vec<&str> = text_no_vscode
+            .iter()
+            .map(|item| item["target"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            no_vscode_ids,
+            vec![DEFAULT_FILE_APP, "visualStudio", "intellij", "sublimeText", "rider"]
+        );
+
+        // 非文本文件仅保留 Default app
+        let non_text = build_file_target_entries(all_apps(), false, true);
+        let non_text_ids: Vec<&str> = non_text
+            .iter()
+            .map(|item| item["target"].as_str().unwrap())
+            .collect();
+        assert_eq!(non_text_ids, vec![DEFAULT_FILE_APP]);
     }
 }

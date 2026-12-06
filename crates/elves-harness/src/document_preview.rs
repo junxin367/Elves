@@ -743,6 +743,9 @@ fn cell_text(value: &DataRef<'_>) -> String {
 }
 
 fn delimited(bytes: &[u8], delimiter: u8) -> PreviewResult<Value> {
+    if bytes.contains(&0) {
+        return Err("CSV / TSV 包含非法空字节，暂不支持在线查看");
+    }
     let text = std::str::from_utf8(bytes).map_err(|_| "CSV / TSV 请使用 UTF-8 编码后在线查看")?;
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)

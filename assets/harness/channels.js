@@ -20,6 +20,22 @@ const probeInterval = 15000, maximumProbeBackoff = 60000;
 const primaryOrigin = () => globalThis.location.origin;
 const messageActions = new Set(["send", "create", "setGoal"]);
 const mediaPath = /^\/api\/(?:images\/[A-Za-z0-9_-]{20,128}(?:\/thumbnail)?|videos\/[a-f0-9]{64}(?:\/poster)?|input-files\/[0-9a-f-]{36}\/(?:[0-9]|1[0-5])\/(?:image(?:\/thumbnail)?|video(?:\/poster)?))$/;
+// 工作区只读端点单一真源表：集中维护路径、Read-Over-WS 动作名、超时与次通道资格，
+// 供 channels.js（HTTP/WS 白名单）与 features/api.js（超时/非写操作判定/WS 复用）共同消费，
+// 并由测试校验与后端 lib.rs / channels.rs / dev-harness.mjs 1:1 同步。
+export const WORKSPACE_READ_ENDPOINTS = Object.freeze([
+  Object.freeze({ path: "/api/workspace/context", wsAction: "workspace/context", timeoutMs: 45000, secondaryAllowed: true }),
+  Object.freeze({ path: "/api/workspace/changes", wsAction: "workspace/changes", timeoutMs: 0, secondaryAllowed: true }),
+  Object.freeze({ path: "/api/workspace/change", wsAction: "workspace/change", timeoutMs: 0, secondaryAllowed: true }),
+  Object.freeze({ path: "/api/workspace/files", wsAction: "workspace/files", timeoutMs: 0, secondaryAllowed: true }),
+  Object.freeze({ path: "/api/workspace/file", wsAction: "workspace/file", timeoutMs: 0, secondaryAllowed: true }),
+  Object.freeze({ path: "/api/workspace/preview", wsAction: "workspace/preview", timeoutMs: 0, secondaryAllowed: true }),
+  Object.freeze({ path: "/api/workspace/file-capabilities", wsAction: "workspace/file-capabilities", timeoutMs: 45000, secondaryAllowed: true }),
+  Object.freeze({ path: "/api/workspace/open-in-targets", wsAction: "workspace/open-in-targets", timeoutMs: 45000, secondaryAllowed: true }),
+]);
+export const WORKSPACE_READ_ENDPOINT_BY_PATH = new Map(
+  WORKSPACE_READ_ENDPOINTS.map(entry => [entry.path, entry])
+);
 let fullRequestRouting = !isAndroidContainer();
 if (!fullRequestRouting) void getAndroidAppInfo().then(info => {
   fullRequestRouting = info?.requestRoutingVersion === 2;
@@ -224,9 +240,8 @@ export async function requestRemote(path, options, consume, measurements = chann
   const read = options.method === "GET" && (["/api/session", "/api/channels", "/api/channel-events", "/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(pathname)
       || /^\/api\/receipts\/[a-zA-Z0-9-]{1,100}$/.test(pathname))
     || options.method === "POST" && (/^\/api\/read\/[a-zA-Z]+$/.test(pathname)
-      || ["/api/workspace/context", "/api/workspace/changes", "/api/workspace/change", "/api/workspace/files", "/api/workspace/file", "/api/workspace/preview",
-        "/api/workspace/open-in-targets",
-        "/api/settings/environments"].includes(pathname));
+      || WORKSPACE_READ_ENDPOINT_BY_PATH.has(pathname)
+      || pathname === "/api/settings/environments");
   let candidates = orderedRoutes(routes().filter(route => supportsRequest(route, path, options.method)), measurements);
   if (!candidates.length) throw notSubmitted("当前没有可用的请求线路，请等待连接恢复后重试。");
   const observedGeneration = generation;
@@ -703,13 +718,7 @@ const MAX_WS_BINARY_INFLATED_BYTES = 8 * 1024 * 1024;
 // 与后端 crates/elves-harness/src/channels.rs::request_path 对齐的次通道允许动作集合：
 // 不支持的设置只读接口在次通道 WS 上直接返回 null 回落主通道 HTTP，避免浪费一次 403 往返。
 const WS_SECONDARY_ALLOWED_PREFIX_ACTIONS = new Set([
-  "workspace/context",
-  "workspace/changes",
-  "workspace/change",
-  "workspace/files",
-  "workspace/file",
-  "workspace/preview",
-  "workspace/open-in-targets",
+  ...WORKSPACE_READ_ENDPOINTS.filter(entry => entry.secondaryAllowed).map(entry => entry.wsAction),
   "settings/shared",
   "settings/conversation-naming",
   "settings/prompt-optimization",

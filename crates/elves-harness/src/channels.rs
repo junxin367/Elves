@@ -128,6 +128,18 @@ pub(super) fn media_authorization(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.starts_with("Media "))
 }
 
+// 工作区只读 POST 端点单表：与 lib.rs HTTP/WS 路由及前端 assets/harness/channels.js::WORKSPACE_READ_ENDPOINTS 保持 1:1 同步。
+pub(super) const WORKSPACE_READ_PATHS: &[&str] = &[
+    "/api/workspace/context",
+    "/api/workspace/changes",
+    "/api/workspace/change",
+    "/api/workspace/files",
+    "/api/workspace/file",
+    "/api/workspace/preview",
+    "/api/workspace/file-capabilities",
+    "/api/workspace/open-in-targets",
+];
+
 pub(super) fn read_path(method: &Method, path: &str) -> bool {
     if media_path(method, path) {
         return true;
@@ -148,17 +160,8 @@ pub(super) fn read_path(method: &Method, path: &str) -> bool {
         }
         &Method::POST => {
             path.starts_with("/api/read/")
-                || matches!(
-                    path,
-                    "/api/workspace/context"
-                        | "/api/workspace/changes"
-                        | "/api/workspace/change"
-                        | "/api/workspace/files"
-                        | "/api/workspace/file"
-                        | "/api/workspace/preview"
-                        | "/api/workspace/open-in-targets"
-                        | "/api/settings/environments"
-                )
+                || WORKSPACE_READ_PATHS.contains(&path)
+                || path == "/api/settings/environments"
         }
         _ => false,
     }

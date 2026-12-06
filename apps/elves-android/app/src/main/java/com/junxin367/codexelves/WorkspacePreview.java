@@ -4,6 +4,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -28,11 +29,18 @@ final class WorkspacePreview {
     final String owner;
     final String origin;
     private final String host;
+    private final String threadId;
+    private final String leading;
+    private final List<String> directorySegments;
     private final String sourceRoot;
 
-    private WorkspacePreview(String serviceOrigin, String owner, String sourceRoot) throws Exception {
+    private WorkspacePreview(String serviceOrigin, String owner, String threadId, String leading,
+        List<String> directorySegments, String sourceRoot) throws Exception {
         this.serviceOrigin = serviceOrigin;
         this.owner = owner;
+        this.threadId = threadId;
+        this.leading = leading;
+        this.directorySegments = directorySegments;
         this.sourceRoot = sourceRoot;
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(
             (owner + "\n" + serviceOrigin + "\n" + sourceRoot).getBytes(StandardCharsets.UTF_8));
@@ -44,13 +52,33 @@ final class WorkspacePreview {
     }
 
     static WorkspacePreview create(String serviceOrigin, String owner, String sourceUrl) {
-        if (owner == null || owner.isEmpty()
-            || !WorkspaceDocumentClient.isWorkspaceDocument(serviceOrigin, sourceUrl)) return null;
+        if (owner == null || owner.isEmpty()) return null;
+        WorkspaceDocumentClient.ParsedWorkspacePath parsed =
+            WorkspaceDocumentClient.parseWorkspaceUrl(serviceOrigin, sourceUrl);
+        if (parsed == null) return null;
         try {
-            String path = new URI(sourceUrl).getPath();
-            if (!Set.of("html", "htm", "xhtml").contains(extension(path))) return null;
-            return new WorkspacePreview(serviceOrigin, owner, path.substring(0, path.lastIndexOf('/') + 1));
+            List<String> segments = parsed.segments();
+            String fileName = segments.get(segments.size() - 1);
+            if (!Set.of("html", "htm", "xhtml").contains(extension(fileName))) return null;
+            List<String> dirSegments = segments.subList(0, segments.size() - 1);
+            // 统一将目录段规范编码后再与规范化前导（"" / "%2F" / "%2F%2F"）拼接，确保等价编码路径与根路径 /index.html 产出稳定虚拟来源。
+            return new WorkspacePreview(serviceOrigin, owner, parsed.threadId(), parsed.leading(),
+                dirSegments, canonicalDirectoryRoot(parsed));
         } catch (Exception invalid) { return null; }
+    }
+
+    private static String canonicalDirectoryRoot(WorkspaceDocumentClient.ParsedWorkspacePath parsed) {
+        StringBuilder root = new StringBuilder("/api/workspace/view/")
+            .append(parsed.threadId()).append('/').append(parsed.leading());
+        List<String> segments = parsed.segments();
+        if (segments.size() > 1) {
+            for (int index = 0; index < segments.size() - 1; index++) {
+                if (index > 0) root.append('/');
+                root.append(encodeSegment(segments.get(index)));
+            }
+            root.append('/');
+        }
+        return root.toString();
     }
 
     static boolean isPreviewUrl(String address) {
@@ -62,13 +90,18 @@ final class WorkspacePreview {
     }
 
     String browserUrl(String sourceUrl) {
-        if (!WorkspaceDocumentClient.isWorkspaceDocument(serviceOrigin, sourceUrl)) return null;
+        WorkspaceDocumentClient.ParsedWorkspacePath parsed =
+            WorkspaceDocumentClient.parseWorkspaceUrl(serviceOrigin, sourceUrl);
+        if (parsed == null || !threadId.equals(parsed.threadId()) || !leading.equals(parsed.leading())) return null;
+        List<String> segments = parsed.segments();
+        if (segments.size() <= directorySegments.size()) return null;
+        for (int index = 0; index < directorySegments.size(); index++) {
+            if (!directorySegments.get(index).equals(segments.get(index))) return null;
+        }
+        String relative = String.join("/", segments.subList(directorySegments.size(), segments.size()));
+        if (!allowedPath(relative)) return null;
         try {
             URI source = new URI(sourceUrl);
-            String path = source.getPath();
-            if (!path.startsWith(sourceRoot)) return null;
-            String relative = path.substring(sourceRoot.length());
-            if (!allowedPath(relative)) return null;
             return new URI("https", null, host, -1, "/" + relative, null, source.getFragment()).toASCIIString();
         } catch (Exception invalid) { return null; }
     }
@@ -78,13 +111,56 @@ final class WorkspacePreview {
             URI target = new URI(browserUrl);
             if (!"https".equalsIgnoreCase(target.getScheme()) || !host.equalsIgnoreCase(target.getHost())
                 || target.getRawUserInfo() != null || target.getPort() != -1 && target.getPort() != 443) return null;
-            String path = target.getPath();
-            if (path == null || !path.startsWith("/") || !allowedPath(path.substring(1))) return null;
+            // 基于 getRawPath() 逐段解码，拦截单重编码分隔符 %2F / %2f 绕过。
+            String rawPath = target.getRawPath();
+            if (rawPath == null || !rawPath.startsWith("/")) return null;
+            String relative = decodeRelativePath(rawPath.substring(1));
+            if (relative == null || !allowedPath(relative)) return null;
             URI service = new URI(serviceOrigin);
-            // 查询参数只用于静态文件的缓存标识，不传给 Harness；路径始终拼接在原生批准的目录下。
-            return new URI(service.getScheme(), null, service.getHost(), service.getPort(),
-                sourceRoot + path.substring(1), null, null).toASCIIString();
+            String encodedRelative = encodeRelativePath(relative);
+            String authority = service.getRawAuthority();
+            if (authority == null) return null;
+            // 查询参数只用于静态文件的缓存标识，不传给 Harness；保留 sourceRoot 的规范编码（含 %2F / %2F%2F）。
+            return new URI(service.getScheme() + "://" + authority + sourceRoot + encodedRelative).toASCIIString();
         } catch (Exception invalid) { return null; }
+    }
+
+    private static String decodeRelativePath(String rawRelative) {
+        if (rawRelative == null || rawRelative.isEmpty()) return null;
+        StringBuilder decoded = new StringBuilder();
+        String[] parts = rawRelative.split("/", -1);
+        for (int index = 0; index < parts.length; index++) {
+            String segment = WorkspaceDocumentClient.decodeSegment(parts[index]);
+            if (segment == null || segment.isEmpty() || segment.indexOf('/') >= 0) return null;
+            if (index > 0) decoded.append('/');
+            decoded.append(segment);
+        }
+        return decoded.toString();
+    }
+
+    private static String encodeSegment(String segment) {
+        StringBuilder encoded = new StringBuilder();
+        byte[] bytes = segment.getBytes(StandardCharsets.UTF_8);
+        for (byte b : bytes) {
+            int v = b & 0xff;
+            if ((v >= 'A' && v <= 'Z') || (v >= 'a' && v <= 'z') || (v >= '0' && v <= '9')
+                || v == '-' || v == '_' || v == '.' || v == '~') {
+                encoded.append((char) v);
+            } else {
+                encoded.append(String.format(Locale.ROOT, "%%%02X", v));
+            }
+        }
+        return encoded.toString();
+    }
+
+    private static String encodeRelativePath(String relative) {
+        StringBuilder encoded = new StringBuilder();
+        String[] parts = relative.split("/", -1);
+        for (int index = 0; index < parts.length; index++) {
+            if (index > 0) encoded.append('/');
+            encoded.append(encodeSegment(parts[index]));
+        }
+        return encoded.toString();
     }
 
     boolean accepts(String browserUrl, String method) {

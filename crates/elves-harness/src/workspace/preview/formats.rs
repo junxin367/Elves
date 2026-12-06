@@ -3,120 +3,17 @@ use std::io::{BufReader, Cursor};
 
 mod pdf;
 const PAGE: usize = 50;
-fn unsupported(s: &str) -> Value {
+pub(super) fn unsupported(s: &str) -> Value {
     json!({"kind":"unsupported","message":s})
 }
-pub(super) fn inspect(
-    f: &mut File,
-    size: u64,
-    ext: &str,
-    head: &[u8],
-    w: &Window,
-    desktop: bool,
-) -> Result<Option<Value>, ApiError> {
-    if let Some(mime) = raster_mime(head) {
-        f.rewind().map_err(io_error)?;
-        // 限量读取图片头；文件很小不代表解码后的像素和内存也很小。SVG 不进入原件资源路由。
-        let mut info = Vec::new();
-        Read::by_ref(f)
-            .take(256 * 1024)
-            .read_to_end(&mut info)
-            .map_err(io_error)?;
-        let format =
-            image::guess_format(&info).map_err(|_| ApiError::new(422, "图片格式无法识别"))?;
-        let Ok((width, height)) =
-            image::ImageReader::with_format(Cursor::new(info), format).into_dimensions()
-        else {
-            return Ok(Some(unsupported(
-                "无法在有限的文件头内确认图片尺寸，未加载原图",
-            )));
-        };
-        if width == 0
-            || height == 0
-            || width > 16384
-            || height > 16384
-            || u64::from(width) * u64::from(height) > 16_000_000
-            || size > 64 * 1024 * 1024
-        {
-            return Ok(Some(unsupported(
-                "图片超过安全解码预算（1600 万像素、单边 16384 或原件 64 MiB），未加载原图",
-            )));
-        }
-        let thumbnail = if desktop {
-            None
-        } else {
-            crate::image_preview::workspace_thumbnail(f, format, size)
-                .map(|im| format!("data:{};base64,{}", im.mime, STANDARD.encode(im.bytes)))
-        };
-        return Ok(Some(
-            json!({"kind":"picture","mime":mime,"width":width,"height":height,"thumbnail":thumbnail,"localOriginal":desktop}),
-        ));
-    }
-    if ext == "svg" && size > MAX_IMAGE_BYTES as u64 {
-        return Ok(Some(unsupported("SVG 超出安全校验预算，未作为图像加载")));
-    }
-    if ext == "pdf" {
-        if !head.starts_with(b"%PDF-") {
-            return Ok(Some(unsupported("文件不是可识别的 PDF")));
-        }
-        if w.representation.as_deref() == Some("text") && size <= MAX_TEXT_BYTES as u64 {
-            return Ok(None);
-        }
-        let mut value = pdf::page(f, size, w.page.unwrap_or(0)).unwrap_or_else(|e| unsupported(&e));
-        if value["kind"] == "unsupported" && size <= MAX_TEXT_BYTES as u64 {
-            value["pdfTextAvailable"] = json!(true);
-        }
-        return Ok(Some(value));
-    }
-    if matches!(
+pub(super) fn is_explicitly_unsupported_extension(ext: &str) -> bool {
+    matches!(
         ext,
-        "zip" | "xlsx" | "xlsm" | "xltx" | "ods" | "docx" | "odt" | "pptx"
-    ) {
-        // 先校验中央目录自身的尺寸和实际条目数，再让 ZIP 解析器建立索引；不按声明分配无界内存。
-        let admission = zip_admission(f, size);
-        if let Err(err) = admission {
-            return Ok(Some(unsupported(&err)));
-        }
-        f.rewind().map_err(io_error)?;
-        if ext == "zip" {
-            let Ok(mut z) = zip::ZipArchive::new(BufReader::new(f)) else {
-                return Ok(Some(unsupported("压缩包目录无法解析")));
-            };
-            let page = w.page.unwrap_or(0);
-            let pages = z.len().div_ceil(PAGE).max(1);
-            if page >= pages {
-                return Err(ApiError::new(400, "压缩包目录页无效"));
-            }
-            let mut items = Vec::new();
-            for i in page * PAGE..((page + 1) * PAGE).min(z.len()) {
-                let e = z
-                    .by_index_raw(i)
-                    .map_err(|_| ApiError::new(422, "压缩包条目无法读取"))?;
-                items.push(json!({"name":e.name().chars().filter(|c|!c.is_control()).take(512).collect::<String>(),"size":e.size(),"directory":e.is_dir()}));
-            }
-            return Ok(Some(
-                json!({"kind":"archive","items":items,"page":page,"pages":pages,"count":z.len()}),
-            ));
-        }
-        return Ok(Some(
-            crate::document_preview::file_window(
-                f,
-                size,
-                ext,
-                w.sheet.unwrap_or(0),
-                w.page.unwrap_or(0),
-            )
-            .unwrap_or_else(unsupported),
-        ));
-    }
-    if matches!(ext, "xls" | "doc" | "ppt") {
-        return Ok(Some(unsupported(
-            "旧版 Office 二进制文件请另存为 XLSX、DOCX 或 PPTX 后查看",
-        )));
-    }
-    if matches!(
-        ext,
-        "7z" | "rar"
+        "xls"
+            | "doc"
+            | "ppt"
+            | "7z"
+            | "rar"
             | "tar"
             | "gz"
             | "dwg"
@@ -127,15 +24,250 @@ pub(super) fn inspect(
             | "exe"
             | "dll"
             | "msi"
-    ) {
-        return Ok(Some(unsupported(
-            "仅提供文件信息，不展开或执行此类型的文件",
-        )));
-    }
-    Ok(None)
+    )
 }
 
-fn zip_admission(f: &mut File, size: u64) -> Result<(), String> {
+pub(super) enum RasterProbe {
+    Allowed {
+        format: image::ImageFormat,
+        width: u32,
+        height: u32,
+    },
+    BudgetExceeded(&'static str),
+    HeaderIncomplete(&'static str),
+    Unsupported(&'static str),
+}
+
+// 直接从前 30 字节按 WebP 容器规范解析画布宽高（VP8X / VP8L / VP8），
+// 避免 >256 KiB 含尾部 EXIF/XMP 的合法 Extended WebP 因 image-webp 全 chunk 扫描截断报错。
+fn webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 25 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    let chunk_size = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
+    match &data[12..16] {
+        b"VP8X" => {
+            if data.len() < 30 || chunk_size != 10 {
+                return None;
+            }
+            let w = (u32::from(data[24])
+                | (u32::from(data[25]) << 8)
+                | (u32::from(data[26]) << 16))
+                + 1;
+            let h = (u32::from(data[27])
+                | (u32::from(data[28]) << 8)
+                | (u32::from(data[29]) << 16))
+                + 1;
+            Some((w, h))
+        }
+        b"VP8L" => {
+            if chunk_size < 5 || data[20] != 0x2f {
+                return None;
+            }
+            let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
+            if (bits >> 29) != 0 {
+                return None;
+            }
+            let w = (bits & 0x3fff) + 1;
+            let h = ((bits >> 14) & 0x3fff) + 1;
+            Some((w, h))
+        }
+        b"VP8 " => {
+            if data.len() < 30
+                || chunk_size < 10
+                || (data[20] & 1) != 0
+                || &data[23..26] != [0x9d, 0x01, 0x2a]
+            {
+                return None;
+            }
+            let w = u32::from(u16::from_le_bytes([data[26], data[27]]) & 0x3fff);
+            let h = u32::from(u16::from_le_bytes([data[28], data[29]]) & 0x3fff);
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn probe_raster(f: &mut File, size: u64) -> Result<RasterProbe, ApiError> {
+    const HEADER_CAP: usize = 256 * 1024;
+    f.rewind().map_err(io_error)?;
+    // 限量读取图片头；文件很小不代表解码后的像素和内存也很小。SVG 不进入原件资源路由。
+    let mut info = Vec::new();
+    Read::by_ref(f)
+        .take(HEADER_CAP as u64)
+        .read_to_end(&mut info)
+        .map_err(io_error)?;
+    let Ok(format) = image::guess_format(&info) else {
+        return Ok(RasterProbe::Unsupported("图片格式无法识别"));
+    };
+    // WebP 三种 RFC 9649 格式（VP8X/VP8L/VP8 ）宽高均在前 30 字节内，直接校验避免 image-webp 忽略畸形 chunk_size 或截断 EXIF。
+    let dimensions = if format == image::ImageFormat::WebP {
+        webp_dimensions(&info)
+    } else {
+        image::ImageReader::with_format(Cursor::new(&info), format)
+            .into_dimensions()
+            .ok()
+    };
+    let Some((width, height)) = dimensions else {
+        // 文件超过 256 KiB 采样窗时可能是合法大 EXIF/XMP 头导致截断，与真正畸形小图区分：
+        // 仍拒绝内置预览解码，但不阻断浏览器直接打开原文件。
+        if size > HEADER_CAP as u64 {
+            return Ok(RasterProbe::HeaderIncomplete(
+                "无法在有限的文件头内确认图片尺寸，未加载原图",
+            ));
+        }
+        return Ok(RasterProbe::Unsupported(
+            "无法在有限的文件头内确认图片尺寸，未加载原图",
+        ));
+    };
+    if width == 0 || height == 0 {
+        return Ok(RasterProbe::Unsupported(
+            "图片超过安全解码预算（1600 万像素、单边 16384 或原件 64 MiB），未加载原图",
+        ));
+    }
+    if width > 16384
+        || height > 16384
+        || u64::from(width) * u64::from(height) > 16_000_000
+        || size > 64 * 1024 * 1024
+    {
+        return Ok(RasterProbe::BudgetExceeded(
+            "图片超过安全解码预算（1600 万像素、单边 16384 或原件 64 MiB），未加载原图",
+        ));
+    }
+    Ok(RasterProbe::Allowed {
+        format,
+        width,
+        height,
+    })
+}
+
+pub(super) fn render_raster(
+    f: &mut File,
+    size: u64,
+    mime: &'static str,
+    probe: RasterProbe,
+    desktop: bool,
+) -> Result<Value, ApiError> {
+    let (format, width, height) = match probe {
+        RasterProbe::Allowed {
+            format,
+            width,
+            height,
+        } => (format, width, height),
+        RasterProbe::Unsupported("图片格式无法识别") => {
+            return Err(ApiError::new(422, "图片格式无法识别"));
+        }
+        RasterProbe::BudgetExceeded(msg)
+        | RasterProbe::HeaderIncomplete(msg)
+        | RasterProbe::Unsupported(msg) => {
+            return Ok(unsupported(msg));
+        }
+    };
+    let thumbnail = if desktop {
+        None
+    } else {
+        crate::image_preview::workspace_thumbnail(f, format, size)
+            .map(|im| format!("data:{};base64,{}", im.mime, STANDARD.encode(im.bytes)))
+    };
+    Ok(json!({
+        "kind": "picture",
+        "mime": mime,
+        "width": width,
+        "height": height,
+        "thumbnail": thumbnail,
+        "localOriginal": desktop,
+    }))
+}
+
+pub(super) fn render_pdf(f: &mut File, size: u64, w: &Window) -> Value {
+    let mut value = pdf::page(f, size, w.page.unwrap_or(0)).unwrap_or_else(|e| unsupported(&e));
+    if value["kind"] == "unsupported" && size <= MAX_TEXT_BYTES as u64 {
+        value["pdfTextAvailable"] = json!(true);
+    }
+    value
+}
+
+pub(super) fn render_zip(f: &mut File, w: &Window) -> Result<Value, ApiError> {
+    f.rewind().map_err(io_error)?;
+    let Ok(mut z) = zip::ZipArchive::new(BufReader::new(f)) else {
+        return Ok(unsupported("压缩包目录无法解析"));
+    };
+    let page = w.page.unwrap_or(0);
+    let pages = z.len().div_ceil(PAGE).max(1);
+    if page >= pages {
+        return Err(ApiError::new(400, "压缩包目录页无效"));
+    }
+    let mut items = Vec::new();
+    for i in page * PAGE..((page + 1) * PAGE).min(z.len()) {
+        let e = z
+            .by_index_raw(i)
+            .map_err(|_| ApiError::new(422, "压缩包条目无法读取"))?;
+        items.push(json!({
+            "name": e.name().chars().filter(|c| !c.is_control()).take(512).collect::<String>(),
+            "size": e.size(),
+            "directory": e.is_dir(),
+        }));
+    }
+    Ok(json!({
+        "kind": "archive",
+        "items": items,
+        "page": page,
+        "pages": pages,
+        "count": z.len(),
+    }))
+}
+
+pub(super) fn render_office(
+    f: &mut File,
+    size: u64,
+    ext: &str,
+    w: &Window,
+) -> Result<Value, ApiError> {
+    f.rewind().map_err(io_error)?;
+    Ok(crate::document_preview::file_window(
+        f,
+        size,
+        ext,
+        w.sheet.unwrap_or(0),
+        w.page.unwrap_or(0),
+    )
+    .unwrap_or_else(unsupported))
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ZipAdmissionSummary {
+    pub max_uncompressed: u64,
+    pub total_uncompressed: u64,
+    pub has_zip64_entry_size: bool,
+    pub has_rels: bool,
+    pub has_docx_main: bool,
+    pub has_odf_content: bool,
+    pub has_pptx_main: bool,
+    pub has_pptx_rels: bool,
+}
+
+impl ZipAdmissionSummary {
+    // 对齐 document_preview::checked_zip 与 file_window 的预算和核心入口校验，零额外 IO。
+    pub(super) fn supports_office(&self, ext: &str) -> bool {
+        const OFFICE_MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+        const OFFICE_MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+        if self.has_zip64_entry_size
+            || self.max_uncompressed > OFFICE_MAX_ENTRY_BYTES
+            || self.total_uncompressed > OFFICE_MAX_TOTAL_BYTES
+        {
+            return false;
+        }
+        match ext {
+            "xlsx" | "xlsm" | "xltx" => self.has_rels,
+            "docx" => self.has_docx_main,
+            "ods" | "odt" => self.has_odf_content,
+            "pptx" => self.has_pptx_main && self.has_pptx_rels,
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn zip_admission(f: &mut File, size: u64) -> Result<ZipAdmissionSummary, String> {
     let bad = || "压缩包目录无效、格式不支持或超过安全预算".to_string();
     let tail_len = size.min(65_557);
     f.seek(SeekFrom::Start(size - tail_len))
@@ -174,6 +306,7 @@ fn zip_admission(f: &mut File, size: u64) -> Result<(), String> {
     f.seek(SeekFrom::Start(offset as u64))
         .and_then(|_| f.read_exact(&mut dir))
         .map_err(|_| bad())?;
+    let mut summary = ZipAdmissionSummary::default();
     let mut at = 0;
     for _ in 0..count {
         if at + 46 > dir.len() || dir[at..at + 4] != *b"PK\x01\x02" {
@@ -182,10 +315,37 @@ fn zip_admission(f: &mut File, size: u64) -> Result<(), String> {
         if u16at(&dir, at + 8) & 1 != 0 {
             return Err("压缩包已加密，暂不提供预览".into());
         }
-        at += 46 + u16at(&dir, at + 28) + u16at(&dir, at + 30) + u16at(&dir, at + 32);
+        let comp = u32at(&dir, at + 20) as u64;
+        let uncomp = u32at(&dir, at + 24) as u64;
+        if comp == u32::MAX as u64 || uncomp == u32::MAX as u64 {
+            summary.has_zip64_entry_size = true;
+        }
+        summary.max_uncompressed = summary.max_uncompressed.max(uncomp);
+        summary.total_uncompressed = summary.total_uncompressed.saturating_add(uncomp);
+        let name_len = u16at(&dir, at + 28);
+        let extra_len = u16at(&dir, at + 30);
+        let comment_len = u16at(&dir, at + 32);
+        let next = at
+            .checked_add(46)
+            .and_then(|v| v.checked_add(name_len))
+            .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(bad)?;
+        if next > dir.len() {
+            return Err(bad());
+        }
+        match &dir[at + 46..at + 46 + name_len] {
+            b"_rels/.rels" => summary.has_rels = true,
+            b"word/document.xml" => summary.has_docx_main = true,
+            b"content.xml" => summary.has_odf_content = true,
+            b"ppt/presentation.xml" => summary.has_pptx_main = true,
+            b"ppt/_rels/presentation.xml.rels" => summary.has_pptx_rels = true,
+            _ => {}
+        }
+        at = next;
     }
     if at != dir.len() {
         return Err(bad());
     }
-    Ok(())
+    Ok(summary)
 }

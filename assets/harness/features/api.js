@@ -1,6 +1,9 @@
 // 远程接口调用：只读/删除保护、设备授权校验、线路选择与读取优先级。
 
-import { activateRemoteChannels, raceRemoteRead, requestReadOverWs, requestRemote, validateRemoteReceipt } from "../channels.js";
+import {
+  WORKSPACE_READ_ENDPOINT_BY_PATH, activateRemoteChannels, raceRemoteRead, requestReadOverWs, requestRemote,
+  validateRemoteReceipt
+} from "../channels.js";
 import { receiveDiagnosticRequest } from "../diagnostics.js";
 import { beginPwaForegroundWork } from "../pwa.js";
 import { requireAuthentication } from "../core/actions.js";
@@ -34,7 +37,10 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
   // 16 KiB/s 包含 base64 上传；12 MiB 图片可等待约 18 分钟，仍有有限上限。
   const actionTimeout = path.startsWith("/api/action/")
     ? Math.min(20 * 60000, 90000 + Math.ceil(new TextEncoder().encode(encodedBody || "").length / 16384) * 1000) : 0;
-  const timeout = ["/api/diagnostics", "/api/workspace/context", "/api/workspace/open-in-targets"].includes(path) || path.startsWith("/api/settings/") ? 45000 : path.startsWith("/api/read/") ? 60000
+  const workspaceReadEndpoint = WORKSPACE_READ_ENDPOINT_BY_PATH.get(path) || null;
+  const timeout = workspaceReadEndpoint ? workspaceReadEndpoint.timeoutMs
+    : path === "/api/diagnostics" || path.startsWith("/api/settings/") ? 45000
+    : path.startsWith("/api/read/") ? 60000
     : path === "/api/session" || path.startsWith("/api/receipts/") ? 15000 : actionTimeout;
   const controller = timeout ? new AbortController() : null;
   const abort = () => controller?.abort(signal?.reason);
@@ -69,10 +75,8 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     isMutatingRequest = body !== undefined
       && !path.startsWith("/api/read/")
       && !isReadOnlySettingsQuery
-      && !["/api/workspace/context", "/api/workspace/changes", "/api/workspace/change",
-        "/api/workspace/files", "/api/workspace/file", "/api/workspace/preview",
-        "/api/workspace/open-in-targets", "/api/diagnostics",
-        "/api/desktop/remote-access/status", "/api/desktop/remote-access/credentials"].includes(path)
+      && !workspaceReadEndpoint
+      && !["/api/diagnostics", "/api/desktop/remote-access/status", "/api/desktop/remote-access/credentials"].includes(path)
       && !(path === "/api/settings/environments" && body?.force !== true);
     if (isMutatingRequest && typeof bumpReadMutationEpoch === "function") bumpReadMutationEpoch();
     const mutationEpoch = typeof getReadMutationEpoch === "function" ? getReadMutationEpoch() : 0;
@@ -81,16 +85,8 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     const wsReadAction = (() => {
       if (id) return null;
       if (readAction && readAction !== "harnessDiagnostics") return readAction;
-      if (body !== undefined && [
-        "/api/workspace/context",
-        "/api/workspace/changes",
-        "/api/workspace/change",
-        "/api/workspace/files",
-        "/api/workspace/file",
-        "/api/workspace/preview",
-        "/api/workspace/open-in-targets",
-      ].includes(path)) {
-        return path.slice("/api/".length);
+      if (body !== undefined && workspaceReadEndpoint) {
+        return workspaceReadEndpoint.wsAction;
       }
       if (body === undefined && ["/api/settings/shared", "/api/settings/conversation-naming", "/api/settings/prompt-optimization"].includes(path)) {
         return path.slice("/api/".length);

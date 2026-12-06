@@ -6,7 +6,7 @@
 
 在 Elves Windows 本机客户端，从左侧会话列表的[行菜单](../core/product-behavior.md#会话列表右键菜单)选择“独立窗口打开”。新窗口沿用本机登录授权并定位到所选会话，隐藏左侧会话列表，保留主会话、编辑区、会话菜单和右侧多标签面板。各窗口的标签和阅读位置分别维护，草稿沿用现有恢复机制，操作仍指向同一原生会话，不创建会话副本。关闭独立窗口不停止后台会话。
 
-“文件”和“变更”列表中的文件均通过右键、手机触屏长按或 `ContextMenu` / `Shift+F10` 弹出与[正文文件引用右键菜单](../core/product-behavior.md#正文文件引用右键菜单)同款的菜单；目录和不支持预览的文件不增加入口。其中“独立窗口打开”仅在 Elves 本机客户端宽屏显示：文件条目打开现有文件预览，变更条目打开对应仓库及暂存分区的差异预览；新建页已选择项目时也可打开文件窗口。窗口通过原会话或项目接口重新读取内容，共用原有授权和预览组件，不启动聊天、不恢复输入回执，也不影响原会话和标签页。读取发现授权失效后清除窗口内容，用户可在原窗口重新登录后重试。独立预览沿用打开来源的主题、字体及文件字号。远程 PC、手机网页、PWA 和 Android 不显示“独立窗口打开”与本机应用项，保留“打开文件”“浏览器打开”“复制路径”“复制相对路径”与页面内预览。
+“文件”和“变更”列表中的文件均通过右键、手机触屏长按或 `ContextMenu` / `Shift+F10` 弹出与[正文文件引用右键菜单](../core/product-behavior.md#正文文件引用右键菜单)同款的菜单；目录保持原有展开/折叠交互，所有文件条目（含不可预览或已删除文件）均按真实能力动态隐藏不适用项、不留禁用占位。其中“独立窗口打开”仅在 Elves 本机客户端宽屏且当前入口支持预览时显示：文件条目打开现有文件预览，变更条目打开对应仓库及暂存分区的差异预览；新建页已选择项目时也可打开文件窗口。窗口通过原会话或项目接口重新读取内容，共用原有授权和预览组件，不启动聊天、不恢复输入回执，也不影响原会话和标签页。读取发现授权失效后清除窗口内容，用户可在原窗口重新登录后重试。独立预览沿用打开来源的主题、字体及文件字号。远程 PC、手机网页、PWA 和 Android 不显示“独立窗口打开”与本机应用项，按文件能力与平台限制动态裁剪“打开文件”“浏览器打开”与“复制相对路径”。
 
 会话右上角的“会话菜单”按以下顺序组织：
 
@@ -222,7 +222,7 @@ Git 项目以当前 worktree 根目录为边界；非 Git 项目以会话实际�
 
 短按打开文件页；长按、右键打开文件菜单。`:行号`、`#L行号` 等已识别行号带入源码定位。远程端没有 Explorer 和“打开方式”，本机入口见主规范。
 
-“浏览器打开”需要已有会话。Android 原生通过授权下的 `/api/workspace/view/<threadId>/<path>` 读取文件，并将 HTML 及其目录资源交给独立虚拟 HTTPS 来源渲染；其他端调用 `/api/workspace/open-browser`，由已授权服务经统一的宿主机桌面唤醒逻辑（`elves_core::desktop_launch`，与 Open in、Default app、FRP 目录及桌面外链共用启动与前台激活管线）用宿主机系统默认浏览器打开原文件并激活浏览器窗口到前台（保留授权、只读、重解析点与不采集无关应用窗口内容的安全边界）。该入口不执行通用“浏览器”菜单的 FRP 前置检查；从侧边打开使用其来源主会话身份。资源类型、外链、存储及隔离边界遵循[正文文件引用右键菜单](../core/product-behavior.md#正文文件引用右键菜单)，与文件页的源码查看不同。服务端最终 HTTP 响应仍保留原文件专用 CSP；仅在原生已确认的虚拟来源内设置预览 CSP，不能改写真实服务来源的策略。
+“浏览器打开”按端区分身份范围：Android 原生通过授权下的 `/api/workspace/view/<threadId>/<path>` 读取文件（须已有会话，新建页无 `threadId` 隐藏该项），并将 HTML 及其目录资源交给独立虚拟 HTTPS 来源渲染；其他可写端调用 `/api/workspace/open-browser`（支持已有会话 `threadId` 或新建页已选项目 `projectId`），由已授权服务经统一的宿主机桌面唤醒逻辑（`elves_core::desktop_launch`，与 Open in、Default app、FRP 目录及桌面外链共用启动与前台激活管线）用宿主机系统默认浏览器打开原文件并激活浏览器窗口到前台（保留授权、只读、重解析点与不采集无关应用窗口内容的安全边界）。该入口不执行通用“浏览器”菜单的 FRP 前置检查；从侧边打开使用其来源主会话身份。资源类型、外链、存储及隔离边界遵循[正文文件引用右键菜单](../core/product-behavior.md#正文文件引用右键菜单)，与文件页的源码查看不同。服务端最终 HTTP 响应仍保留原文件专用 CSP；仅在原生已确认的虚拟来源内设置预览 CSP，不能改写真实服务来源的策略。
 
 Android 的首次读取、工具栏刷新和页面自身刷新，以及网络诊断中的失败与“未确认”状态，统一遵循上述主规范。验收须分别检查两种刷新；原生读取链路修改需要更新 APK，网页资源更新不能替代手机验证。实现验证同时检查完整正文与 CSP、授权失效、取消后重读及旧请求结果隔离。
 
@@ -273,15 +273,16 @@ Android 的首次读取、工具栏刷新和页面自身刷新，以及网络诊
 | `POST /api/workspace/change` | 同上，另加 `path/section` | `kind/diff/before/after/truncated/revision`；`kind` 为 `text/image/binary/unsupported` |
 | `POST /api/workspace/files` | `threadId` 或 `projectId`、`path`，可选 `query/ifRevision` | 当前目录或项目搜索的 `root/path/files/truncated/revision` |
 | `POST /api/workspace/file` | `threadId` 或 `projectId`、`path`，可选 `ifRevision` | 文件 `kind/size/text` 或 `mime/dataUrl`，及 `truncated/revision` |
+| `POST /api/workspace/file-capabilities` | `threadId` 或 `projectId`、`path`、`kind`（`file`/`change`），`file` 可选 `pathBase`（`workspace`/`cwd`），变更另加 `section`、可选 `repository` | 只读文件右键能力布尔值：`exists/canPreview/canOpenBrowserDesktop/canOpenBrowserAndroid/canReveal/canOpenIn/openInCategory/size`（不返回正文或本机路径） |
 | `GET /api/workspace/view/<threadId>/<path>` | 已有会话和项目内路径 | 经授权的原始文件响应；HTML 使用隔离策略，响应不缓存 |
-| `POST /api/workspace/open-browser` | 已有会话 `threadId` 和文件 `path` | 按会话授权检查后，请求宿主机用系统默认浏览器打开原文件 |
+| `POST /api/workspace/open-browser` | 已有会话 `threadId` 或新建页 `projectId`，加文件 `path` | 按授权检查后，请求宿主机用系统默认浏览器打开原文件（仅可写端可用） |
 | `POST /api/read/relatedThreads` | 主会话 `threadId` | 子智能体、侧边列表及各自完整性状态；`sideThreadsComplete:false` 不能视为已知持久侧边被删除 |
 | `POST /api/action/createSideThread` | 主会话 `threadId`、可选 `model/reasoningEffort`，稳定 `Idempotency-Key`；权限由服务端继承 | 操作回执；成功结果包含新 `threadId/parentThreadId`，可包含首屏 `thread` |
 | `POST /api/action/closeSideThread` | 侧边 `threadId/parentThreadId`，稳定 `Idempotency-Key` | 操作回执；临时分支确认关闭后返回 `closed=true`，持久侧边还返回 `ephemeral=false` 和 `historyRetained=true` |
 | `GET /api/receipts/<id>` | 原操作 ID | 查询 `pending/completed/failed/unknown`，不重复执行原操作 |
 | `GET /api/browser/tunnel` | 当前设备授权及合法的浏览器转发协议消息 | WebSocket 转发电脑网络，不是任意会话操作或磁盘路径读取接口 |
 
-四个工作区 POST 接口属于安全读取。当前传输会按可用线路排序，失败或慢请求在符合条件时顺序尝试另一条授权线路，最多两路；不会把动作写入发到两路竞速。侧边创建、关闭等动作只派发一次，结果不确定后查询原回执。
+五个工作区只读 POST 接口（`changes/change/files/file/file-capabilities`）属于安全读取。当前传输会按可用线路排序，失败或慢请求在符合条件时顺序尝试另一条授权线路，最多两路；不会把动作写入发到两路竞速。侧边创建、关闭等动作只派发一次，结果不确定后查询原回执。
 
 `revision` 是完整可见响应的 SHA-256，包含目录及内容；`ifRevision` 必须为 64 位小写十六进制。相同时返回 HTTP 200 的 `{ok:true,notModified:true,revision,root}`，不附带完整数据。私有响应使用 `Cache-Control: no-store`，展示缓存由客户端显式管理；服务器仍实时读取并检查当前状态。
 

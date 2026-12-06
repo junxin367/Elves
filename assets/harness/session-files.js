@@ -4,6 +4,7 @@ import { safeInlineImageSource } from "./attachments.js";
 import { createButton } from "./ui/button.js";
 import { createSearchInput } from "./ui/input.js";
 import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
+import { activePopup, cancelPendingPopup, closePopup, pendingPopup } from "./ui/popup.js";
 import { validFileWindow, renderTextWindow, virtualSource, validResource, mountFileMedia,
   validFormat, formatNav, mountPicture, renderArchive, renderUnavailableFile } from "./file-preview.js";
 
@@ -1051,7 +1052,7 @@ export function mountSessionFiles({
     const isFolder = file.kind === "directory";
     const isExpanded = expanded.has(file.path);
     const selected = !isFolder && renderedFile === file.path;
-    const key = `${searchResult ? "search" : "tree"}:${file.path}:${isFolder ? "d" : "f"}`;
+    const key = `${searchResult ? "search" : "tree"}:${file.path}:${file.kind}`;
     const rowSig = JSON.stringify([
       file.path, file.name, file.kind, file.size ?? null, depth, isExpanded, searchResult,
       isFolder ? file.repository ?? null : null
@@ -1092,6 +1093,7 @@ export function mountSessionFiles({
           {
             kind: "file",
             path: state.file.path,
+            size: Number.isFinite(state.file.size) ? state.file.size : null,
             root: (typeof listResponse !== "undefined" && listResponse?.root)
               || (typeof lastKnownRoot !== "undefined" ? lastKnownRoot : ""),
             open: openFileItem
@@ -1248,8 +1250,19 @@ export function mountSessionFiles({
       if (epoch === searchEpoch && typeof searchSpinner !== "undefined" && searchSpinner) searchSpinner.hidden = true;
     }
   }
+  function closeOwnedFilePopup() {
+    const isOwned = trigger => !!trigger && screens.some(screen => screen?.contains?.(trigger));
+    const pendingTrigger = typeof pendingPopup !== "undefined" ? pendingPopup?.trigger : null;
+    const pendingOwned = isOwned(pendingTrigger);
+    if (pendingOwned && typeof cancelPendingPopup === "function") cancelPendingPopup();
+    if (typeof activePopup !== "undefined" && isOwned(activePopup?.trigger)
+        && typeof closePopup === "function") {
+      closePopup(false, pendingOwned || !pendingTrigger ? undefined : { exceptTrigger: pendingTrigger });
+    }
+  }
   async function openFile(path, line = null, { recordHistory = true } = {}) {
     if (disposed || typeof path !== "string") return;
+    closeOwnedFilePopup();
     prepare({ kind: "file", path, line: Number.isSafeInteger(line) && line > 0 ? line : null }, recordHistory);
     cancelSearch();
     clearActiveLongPresses();
@@ -1480,6 +1493,7 @@ export function mountSessionFiles({
   }
   function hideAll(immediate = false, { restoreFocus = !immediate } = {}) {
     // 先关闭预览弹窗触发 onStop 回写最新媒体进度，再保存视图状态，避免丢失弹窗内观看进度。
+    closeOwnedFilePopup();
     releasePreview?.closePreview?.(); saveView(); cancelSearch(); clearActiveLongPresses(); route = null; ++fileEpoch; ++listEpoch;
     fileController?.abort(); listController?.abort();
     for (const screen of screens) hide(screen);
@@ -1508,7 +1522,13 @@ export function mountSessionFiles({
   }
   function key(event) {
     if (!route || disposed || embedded || !isAvailable() || event.isComposing || document.querySelector("dialog[open]")) return;
-    if (event.key === "Escape") { event.preventDefault(); event.stopImmediatePropagation(); back(); }
+    if (event.key === "Escape") {
+      if (typeof activePopup !== "undefined" && activePopup) return;
+      if (typeof cancelPendingPopup === "function" && cancelPendingPopup()) {
+        event.preventDefault(); event.stopImmediatePropagation(); return;
+      }
+      event.preventDefault(); event.stopImmediatePropagation(); back();
+    }
     if (event.key === "Tab") {
       const screen = route.kind === "file" ? content.screen : listing.screen;
       const controls = [...screen.querySelectorAll("button:not(:disabled),input,[tabindex='0'],a[href]")]
@@ -1565,7 +1585,7 @@ export function mountSessionFiles({
     open: () => openDirectory(currentDirectory), openFile, updateContext,
     close: ({ restoreFocus = false } = {}) => hideAll(true, { restoreFocus }),
     // 切换右侧标签、收起面板或切走会话时关闭该文件标签打开的预览弹窗，但保留已加载的图片标签状态。
-    setVisible(value) { if (!value) { clearActiveLongPresses(); releasePreview?.closePreview?.(); } },
+    setVisible(value) { if (!value) { closeOwnedFilePopup(); clearActiveLongPresses(); releasePreview?.closePreview?.(); } },
     dispose() {
       if (disposed) return;
       cancelSearch();

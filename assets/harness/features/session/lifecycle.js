@@ -65,6 +65,7 @@ import { applyWorkspaceWindowMode, installSessionWindowTitleSync, syncSideThread
 import { rememberReadingPosition } from "./thread-cache.js";
 import { restoreReadViews } from "./thread-display.js";
 import { sessionMenu, sessionTools, setSessionTools } from "../shell-state.js";
+import { cancelPendingFileContextMenu, invalidateFileMenuCapabilities } from "../local-files.js";
 import { setSidebarPreferenceScope } from "../sidebar/actions.js";
 import {
   setSidebarRequest, setSidebarVersion,
@@ -75,6 +76,8 @@ import { stopClientUnreadBadgePolling } from "../sidebar/list.js";
 export function disconnect() {
   retireScheduledMessageRead();
   stopClientUnreadBadgePolling(true);
+  cancelPendingFileContextMenu();
+  invalidateFileMenuCapabilities();
   resetClaudeUsage({ clearCache: true });
   resetComposerMetrics();
   clearPendingFeedbackTimer();
@@ -256,6 +259,7 @@ export function retireForegroundReads(reason = "页面进入后台") {
 }
 export function suspendPage() {
   if (pageLeaving) return;
+  cancelPendingFileContextMenu();
   stopActivityTimer();
   stopGoalLiveTimer();
   finishQueueDrag();

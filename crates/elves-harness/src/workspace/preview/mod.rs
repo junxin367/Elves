@@ -78,6 +78,411 @@ fn sample(file: &mut File, size: u64) -> Result<Vec<u8>, ApiError> {
     Ok(buf)
 }
 
+// 用户要求（UI-005）：文件右键菜单按真实文件能力隐藏不适用项，而非仅靠扩展名猜测。
+// probe_disk_file() 与 inspect() 共用唯一的 classify_disk_file() 真源分类，
+// 避免探测逻辑与实际预览分支长期并行产生漂移；探测模式仍仅做轻量校验，不执行 PDF 页渲染或全量文档解析。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiskFileCapabilities {
+    pub size: u64,
+    pub can_preview: bool,
+    pub can_open_browser_desktop: bool,
+    pub can_open_browser_android: bool,
+    pub is_text_like: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassifyMode {
+    Probe,
+    Inspect,
+}
+
+enum TextClassification {
+    InspectSmall(Vec<u8>),
+    InspectLarge(Option<text::Encoding>),
+    Probed {
+        can_preview: bool,
+        is_text_like: bool,
+    },
+}
+
+enum DiskFileClass {
+    Media {
+        mime: &'static str,
+    },
+    MediaUnsupported,
+    Raster {
+        mime: &'static str,
+        probe: formats::RasterProbe,
+    },
+    RasterInvalid,
+    Svg {
+        oversized: bool,
+        safe: bool,
+        bytes: Option<Vec<u8>>,
+        is_text_like: bool,
+    },
+    Pdf {
+        valid: bool,
+        within_preview_budget: bool,
+    },
+    Archive {
+        admission: Result<formats::ZipAdmissionSummary, String>,
+    },
+    Office {
+        admission: Result<formats::ZipAdmissionSummary, String>,
+    },
+    LegacyOffice,
+    BlockedBinary,
+    Delimited(TextClassification),
+    TextLike {
+        is_html: bool,
+        text: TextClassification,
+    },
+}
+
+fn read_all_bytes(file: &mut File, size: u64) -> Result<Vec<u8>, ApiError> {
+    file.rewind().map_err(io_error)?;
+    let mut bytes = vec![0; size as usize];
+    file.read_exact(&mut bytes).map_err(io_error)?;
+    Ok(bytes)
+}
+
+fn file_content_from_side_bytes(
+    root: &Path,
+    path: &str,
+    size: u64,
+    log: bool,
+    bytes: Vec<u8>,
+) -> Result<Value, ApiError> {
+    file_content_from_side(
+        root,
+        path,
+        log,
+        Side {
+            exists: true,
+            size,
+            bytes,
+            truncated: false,
+            unsupported: false,
+            stamp: None,
+        },
+    )
+}
+
+fn is_valid_utf16_bom_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 2
+        && (bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]))
+        && (bytes.len() - 2) % 2 == 0
+        && log_preview_text(bytes, false).is_some()
+}
+
+fn is_valid_utf16_bom_file(
+    file: &mut File,
+    size: u64,
+    prefix: &[u8],
+    ext: &str,
+) -> Result<bool, ApiError> {
+    if size < 2
+        || !(prefix.starts_with(&[0xff, 0xfe]) || prefix.starts_with(&[0xfe, 0xff]))
+        || (size - 2) % 2 != 0
+    {
+        return Ok(false);
+    }
+    if size > MAX_TEXT_BYTES as u64 {
+        let Some(enc) = text::encoding_for(prefix, ext) else {
+            return Ok(false);
+        };
+        return text::can_read_initial_window(file, size, enc, ext);
+    }
+    if size <= SAMPLE as u64 {
+        return Ok(is_valid_utf16_bom_bytes(prefix));
+    }
+    let bytes = read_all_bytes(file, size)?;
+    Ok(is_valid_utf16_bom_bytes(&bytes))
+}
+
+fn disk_is_valid_text(
+    file: &mut File,
+    size: u64,
+    prefix: &[u8],
+    ext: &str,
+) -> Result<bool, ApiError> {
+    if size == 0 {
+        return Ok(true);
+    }
+    if size > MAX_TEXT_BYTES as u64 {
+        let Some(enc) = text::encoding_for(prefix, ext) else {
+            return Ok(false);
+        };
+        // 对齐 text::window 实际首窗（普通文本前 256 KiB、.log 末尾 256 KiB）与 UTF-16 奇偶/解码校验。
+        return text::can_read_initial_window(file, size, enc, ext);
+    }
+    if ext == "log" {
+        // <= 4 MiB .log 实际走 log_preview_text，允许 ANSI 控制字符（如 ESC 0x1b），不能先被 text::encoding 拦截。
+        let utf16 = prefix.starts_with(&[0xff, 0xfe]) || prefix.starts_with(&[0xfe, 0xff]);
+        if utf16 {
+            return is_valid_utf16_bom_file(file, size, prefix, ext);
+        }
+        if prefix.contains(&0)
+            || std::str::from_utf8(prefix).is_err_and(|e| e.error_len().is_some())
+        {
+            return Ok(false);
+        }
+        if size <= SAMPLE as u64 {
+            return Ok(log_preview_text(prefix, false).is_some());
+        }
+        let bytes = read_all_bytes(file, size)?;
+        return Ok(log_preview_text(&bytes, false).is_some());
+    }
+    if prefix.contains(&0)
+        || std::str::from_utf8(prefix).is_err_and(|e| e.error_len().is_some())
+    {
+        return Ok(false);
+    }
+    if size <= SAMPLE as u64 {
+        return Ok(is_text(prefix));
+    }
+    let bytes = read_all_bytes(file, size)?;
+    Ok(is_text(&bytes))
+}
+
+fn classify_disk_file(
+    file: &mut File,
+    path: &str,
+    size: u64,
+    prefix: &[u8],
+    ext: &str,
+    mode: ClassifyMode,
+) -> Result<DiskFileClass, ApiError> {
+    // 唯一分支优先级：先音视频，再光栅位图，再 SVG/PDF/ZIP/Office/显式不支持/分隔符表格/HTML 与通用文本。
+    // 1. 音视频：仅支持容器签名命中的媒体预览；浏览器打开按确认口径统一隐藏。
+    if let Some(mime) = media::mime(ext, prefix) {
+        return Ok(DiskFileClass::Media { mime });
+    }
+    if media::extension(ext) {
+        return Ok(DiskFileClass::MediaUnsupported);
+    }
+
+    // 2. 光栅位图（PNG/JPEG/GIF/WebP）：复用同一份 256 KiB 文件头与尺寸预算校验。
+    if let Some(mime) = raster_mime(prefix) {
+        let probe = formats::probe_raster(file, size)?;
+        return Ok(DiskFileClass::Raster { mime, probe });
+    }
+    if raster_extension(path) {
+        return Ok(DiskFileClass::RasterInvalid);
+    }
+
+    // 3. SVG 必须全量通过安全校验（<= 4 MiB 且不含脚本/外链/NUL），不能仅按 .svg 后缀放行。
+    if ext == "svg" {
+        if size == 0 {
+            return Ok(DiskFileClass::Svg {
+                oversized: false,
+                safe: false,
+                bytes: (mode == ClassifyMode::Inspect).then(Vec::new),
+                is_text_like: true,
+            });
+        }
+        if size > MAX_IMAGE_BYTES as u64 {
+            let is_text_like = if mode == ClassifyMode::Probe {
+                disk_is_valid_text(file, size, prefix, ext)?
+            } else {
+                false
+            };
+            return Ok(DiskFileClass::Svg {
+                oversized: true,
+                safe: false,
+                bytes: None,
+                is_text_like,
+            });
+        }
+        let bytes = read_all_bytes(file, size)?;
+        let safe = svg_preview_bytes(path, &bytes).is_some();
+        let is_text_like = is_text(&bytes) || is_valid_utf16_bom_bytes(&bytes);
+        return Ok(DiskFileClass::Svg {
+            oversized: false,
+            safe,
+            bytes: (mode == ClassifyMode::Inspect).then_some(bytes),
+            is_text_like,
+        });
+    }
+
+    // 4. PDF：须匹配 %PDF- 头；桌面系统浏览器支持内置阅读，Android WebView 不内联渲染 PDF 故隐藏。
+    if ext == "pdf" {
+        let valid = prefix.starts_with(b"%PDF-");
+        let preview_limit = if cfg!(windows) {
+            32 * 1024 * 1024
+        } else {
+            MAX_TEXT_BYTES as u64
+        };
+        return Ok(DiskFileClass::Pdf {
+            valid,
+            within_preview_budget: valid && size <= preview_limit,
+        });
+    }
+
+    // 5. ZIP（只读目录浏览）与现代 Office（表格/文档/幻灯片）：共用中央目录准入、解压体积预算与核心 XML 入口检查。
+    if ext == "zip" {
+        return Ok(DiskFileClass::Archive {
+            admission: formats::zip_admission(file, size),
+        });
+    }
+    if matches!(ext, "xlsx" | "xlsm" | "xltx" | "ods" | "docx" | "odt" | "pptx") {
+        return Ok(DiskFileClass::Office {
+            admission: formats::zip_admission(file, size),
+        });
+    }
+
+    // 6. 旧版 Office 及明确拒绝展开/执行的二进制格式。
+    if matches!(ext, "xls" | "doc" | "ppt") {
+        return Ok(DiskFileClass::LegacyOffice);
+    }
+    if formats::is_explicitly_unsupported_extension(ext) {
+        return Ok(DiskFileClass::BlockedBinary);
+    }
+
+    // 7. 分隔符表格（CSV/TSV）：<= 4 MiB 对齐 document_preview::delimited（全文有效无 NUL UTF-8）或有效 UTF-16 文本窗口；
+    // > 4 MiB 对齐 text::window 首窗可读性；浏览器打开隐藏，编辑器可用。
+    if matches!(ext, "csv" | "tsv") {
+        let text = match mode {
+            ClassifyMode::Inspect => {
+                if size <= MAX_TEXT_BYTES as u64 {
+                    TextClassification::InspectSmall(read_all_bytes(file, size)?)
+                } else {
+                    TextClassification::InspectLarge(text::encoding_for(prefix, ext))
+                }
+            }
+            ClassifyMode::Probe => {
+                let valid_text = if size == 0 {
+                    true
+                } else if size > MAX_TEXT_BYTES as u64
+                    || prefix.starts_with(&[0xff, 0xfe])
+                    || prefix.starts_with(&[0xfe, 0xff])
+                {
+                    match text::encoding_for(prefix, ext) {
+                        Some(enc) => text::can_read_initial_window(file, size, enc, ext)?,
+                        None => false,
+                    }
+                } else if prefix.contains(&0)
+                    || std::str::from_utf8(prefix).is_err_and(|e| e.error_len().is_some())
+                {
+                    false
+                } else if size <= SAMPLE as u64 {
+                    std::str::from_utf8(prefix).is_ok()
+                } else {
+                    let bytes = read_all_bytes(file, size)?;
+                    !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok()
+                };
+                TextClassification::Probed {
+                    can_preview: valid_text,
+                    is_text_like: valid_text,
+                }
+            }
+        };
+        return Ok(DiskFileClass::Delimited(text));
+    }
+
+    // 8. HTML 网页与普通代码/文本/日志/未知扩展名：统一按真实文本编码校验分流（有效 UTF-16 BOM 归入文本编辑器类）。
+    let is_html = matches!(ext, "html" | "htm" | "xhtml");
+    let text = match mode {
+        ClassifyMode::Inspect => {
+            if size <= MAX_TEXT_BYTES as u64 {
+                TextClassification::InspectSmall(read_all_bytes(file, size)?)
+            } else {
+                TextClassification::InspectLarge(text::encoding_for(prefix, ext))
+            }
+        }
+        ClassifyMode::Probe => {
+            let can_preview = disk_is_valid_text(file, size, prefix, ext)?;
+            let is_text_like = can_preview
+                || (size <= MAX_TEXT_BYTES as u64
+                    && ext != "log"
+                    && is_valid_utf16_bom_file(file, size, prefix, ext)?);
+            TextClassification::Probed {
+                can_preview,
+                is_text_like,
+            }
+        }
+    };
+    Ok(DiskFileClass::TextLike { is_html, text })
+}
+
+pub(crate) fn probe_disk_file(file: &mut File, path: &str) -> Result<DiskFileCapabilities, ApiError> {
+    let size = file.metadata().map_err(io_error)?.len();
+    let prefix = sample(file, size)?;
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (can_preview, can_open_browser_desktop, can_open_browser_android, is_text_like) =
+        match classify_disk_file(file, path, size, &prefix, &ext, ClassifyMode::Probe)? {
+            DiskFileClass::Media { .. } => (true, false, false, false),
+            DiskFileClass::MediaUnsupported
+            | DiskFileClass::RasterInvalid
+            | DiskFileClass::LegacyOffice
+            | DiskFileClass::BlockedBinary => (false, false, false, false),
+            DiskFileClass::Raster { probe, .. } => {
+                // - 内置预览受 16MP / 16384 边长 / 64 MiB 解码预算约束；
+                // - 桌面 file:// 浏览器打开要求真图头且匹配位图扩展名（超 16MP 的相机高分原图仍允许浏览器打开）；
+                // - Android /api/workspace/view 按签名下发 image/* 且硬限 4 MiB（不走后端像素解码）。
+                let (can_preview, valid_image) = match probe {
+                    formats::RasterProbe::Allowed { .. } => (true, true),
+                    formats::RasterProbe::BudgetExceeded(_)
+                    | formats::RasterProbe::HeaderIncomplete(_) => (false, true),
+                    formats::RasterProbe::Unsupported(_) => (false, false),
+                };
+                (
+                    can_preview,
+                    valid_image && raster_extension(path),
+                    valid_image && size <= MAX_IMAGE_BYTES as u64,
+                    false,
+                )
+            }
+            DiskFileClass::Svg {
+                safe, is_text_like, ..
+            } => (safe, safe, safe, is_text_like),
+            DiskFileClass::Pdf {
+                valid,
+                within_preview_budget,
+            } => (within_preview_budget, valid, false, false),
+            DiskFileClass::Archive { admission } => (admission.is_ok(), false, false, false),
+            DiskFileClass::Office { admission } => {
+                let admitted = matches!(
+                    admission,
+                    Ok(summary) if size <= 64 * 1024 * 1024 && summary.supports_office(&ext)
+                );
+                (admitted, false, false, false)
+            }
+            DiskFileClass::Delimited(TextClassification::Probed {
+                can_preview,
+                is_text_like,
+            }) => (can_preview, false, false, is_text_like),
+            DiskFileClass::TextLike {
+                is_html,
+                text:
+                    TextClassification::Probed {
+                        can_preview,
+                        is_text_like,
+                    },
+            } => (
+                can_preview,
+                is_html && is_text_like,
+                is_html && is_text_like && size <= MAX_TEXT_BYTES as u64,
+                is_text_like,
+            ),
+            DiskFileClass::Delimited(_) | DiskFileClass::TextLike { .. } => unreachable!(),
+        };
+
+    Ok(DiskFileCapabilities {
+        size,
+        can_preview,
+        can_open_browser_desktop,
+        can_open_browser_android,
+        is_text_like,
+    })
+}
+
 fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, ApiError> {
     let mut file =
         open_local(root, path)?.ok_or_else(|| ApiError::new(404, "文件不存在或已被删除"))?;
@@ -98,45 +503,88 @@ fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, 
             let enc = text::encoding(&prefix)
                 .ok_or_else(|| ApiError::new(422, "表格不是可识别的文本编码"))?;
             text::window(&mut file, size, enc, &ext, w)?
-        } else if let Some(mime) = media::mime(&ext, &prefix) {
-            let mut value = json!({"kind":"media","mime":mime});
-            // 用户要求文件打开视频时读取视频真实信息并按真实宽高比例显示（而非默认横屏 16:9）；
-            // 仅按容器元数据偏移解析尺寸与时长，不读取整段视频正文。
-            if mime.starts_with("video/")
-                && let Some(meta) = media::probe_video_metadata(&mut file, size, mime)
-            {
-                value["width"] = json!(meta.width);
-                value["height"] = json!(meta.height);
-                if let Some(duration) = meta.duration {
-                    value["duration"] = json!(duration);
+        } else {
+            match classify_disk_file(&mut file, path, size, &prefix, &ext, ClassifyMode::Inspect)? {
+                DiskFileClass::Media { mime } => {
+                    let mut value = json!({"kind":"media","mime":mime});
+                    // 用户要求文件打开视频时读取视频真实信息并按真实宽高比例显示（而非默认横屏 16:9）；
+                    // 仅按容器元数据偏移解析尺寸与时长，不读取整段视频正文。
+                    if mime.starts_with("video/")
+                        && let Some(meta) = media::probe_video_metadata(&mut file, size, mime)
+                    {
+                        value["width"] = json!(meta.width);
+                        value["height"] = json!(meta.height);
+                        if let Some(duration) = meta.duration {
+                            value["duration"] = json!(duration);
+                        }
+                    }
+                    value
+                }
+                DiskFileClass::MediaUnsupported => {
+                    formats::unsupported("音视频格式无法识别或文件已损坏")
+                }
+                DiskFileClass::Raster { mime, probe } => {
+                    formats::render_raster(&mut file, size, mime, probe, desktop)?
+                }
+                DiskFileClass::RasterInvalid => {
+                    formats::unsupported("文件内容不是受支持的 PNG、JPEG、GIF 或 WebP 图片")
+                }
+                DiskFileClass::Svg {
+                    oversized, bytes, ..
+                } => {
+                    if oversized {
+                        formats::unsupported("SVG 超出安全校验预算，未作为图像加载")
+                    } else {
+                        file_content_from_side_bytes(
+                            root,
+                            path,
+                            size,
+                            false,
+                            bytes.unwrap_or_default(),
+                        )?
+                    }
+                }
+                DiskFileClass::Pdf { valid, .. } => {
+                    if !valid {
+                        formats::unsupported("文件不是可识别的 PDF")
+                    } else if w.representation.as_deref() == Some("text")
+                        && size <= MAX_TEXT_BYTES as u64
+                    {
+                        let bytes = read_all_bytes(&mut file, size)?;
+                        file_content_from_side_bytes(root, path, size, false, bytes)?
+                    } else {
+                        formats::render_pdf(&mut file, size, w)
+                    }
+                }
+                DiskFileClass::Archive { admission } => match admission {
+                    Ok(_) => formats::render_zip(&mut file, w)?,
+                    Err(err) => formats::unsupported(&err),
+                },
+                DiskFileClass::Office { admission } => match admission {
+                    Ok(_) => formats::render_office(&mut file, size, &ext, w)?,
+                    Err(err) => formats::unsupported(&err),
+                },
+                DiskFileClass::LegacyOffice => {
+                    formats::unsupported("旧版 Office 二进制文件请另存为 XLSX、DOCX 或 PPTX 后查看")
+                }
+                DiskFileClass::BlockedBinary => {
+                    formats::unsupported("仅提供文件信息，不展开或执行此类型的文件")
+                }
+                DiskFileClass::Delimited(text) | DiskFileClass::TextLike { text, .. } => {
+                    match text {
+                        TextClassification::InspectSmall(bytes) => {
+                            file_content_from_side_bytes(root, path, size, ext == "log", bytes)?
+                        }
+                        TextClassification::InspectLarge(Some(enc)) => {
+                            text::window(&mut file, size, enc, &ext, w)?
+                        }
+                        TextClassification::InspectLarge(None) => {
+                            formats::unsupported("此文件类型暂不支持内容预览")
+                        }
+                        TextClassification::Probed { .. } => unreachable!(),
+                    }
                 }
             }
-            value
-        } else if media::extension(&ext) {
-            json!({"kind":"unsupported","message":"音视频格式无法识别或文件已损坏"})
-        } else if let Some(value) = formats::inspect(&mut file, size, &ext, &prefix, w, desktop)? {
-            value
-        } else if size <= MAX_TEXT_BYTES as u64 {
-            file.rewind().map_err(io_error)?;
-            let mut bytes = vec![0; size as usize];
-            file.read_exact(&mut bytes).map_err(io_error)?;
-            file_content_from_side(
-                root,
-                path,
-                ext == "log",
-                Side {
-                    exists: true,
-                    size,
-                    bytes,
-                    truncated: false,
-                    unsupported: false,
-                    stamp: None,
-                },
-            )?
-        } else if let Some(enc) = text::encoding(&prefix) {
-            text::window(&mut file, size, enc, &ext, w)?
-        } else {
-            json!({"kind":"unsupported","message":"此文件类型暂不支持内容预览"})
         };
     if version(&file)? != ver {
         return Err(changed());
@@ -161,7 +609,8 @@ fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, 
     if delimited
         && matches!(result["kind"].as_str(), Some("spreadsheet" | "unsupported"))
         && (result["truncated"] == true || result["kind"] == "unsupported")
-        && text::encoding(&prefix).is_some()
+        && let Some(enc) = text::encoding(&prefix)
+        && text::can_read_initial_window(&mut file, size, enc, &ext).unwrap_or(false)
     {
         result["tableTextAvailable"] = json!(true);
     }
@@ -169,6 +618,15 @@ fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, 
         result["truncated"] = json!(false);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+pub(super) fn inspect_default_for_test(
+    root: &Path,
+    path: &str,
+    desktop: bool,
+) -> Result<Value, ApiError> {
+    inspect(root, path, &Window::default(), desktop)
 }
 
 pub(in crate::workspace) async fn resolve(
@@ -180,8 +638,15 @@ pub(in crate::workspace) async fn resolve(
         .as_str()
         .filter(|p| !p.is_empty() && p.len() <= 16 * 1024)
         .ok_or_else(|| ApiError::new(400, "文件路径无效"))?;
-    let (cwd, ctx) = crate::workspace_file_context(state, base, auth).await?;
-    resolve_file_target(cwd, &ctx, path, false, auth).await
+    let path_base = parse_path_base(base)?;
+    // 剥离 pathBase 后再进入 workspace_file_context -> workspace_identity：
+    // 既让 lease.identity 保留 pathBase 供 media.rs 复用，又不放宽全局 workspace_identity 键白名单。
+    let mut identity = base.clone();
+    if let Some(obj) = identity.as_object_mut() {
+        obj.remove("pathBase");
+    }
+    let (cwd, ctx) = crate::workspace_file_context(state, &identity, auth).await?;
+    resolve_file_target_with_base(cwd, &ctx, path, false, path_base, auth).await
 }
 
 pub(crate) async fn read_value(
@@ -198,7 +663,7 @@ pub(crate) async fn read_value(
         .map_err(|_| ApiError::new(400, "文件预览范围无效"))?;
     if obj
         .keys()
-        .any(|k| !matches!(k.as_str(), "path" | "threadId" | "projectId" | "ifRevision"))
+        .any(|k| !matches!(k.as_str(), "path" | "pathBase" | "threadId" | "projectId" | "ifRevision"))
         || w.direction
             .as_deref()
             .is_some_and(|s| !matches!(s, "head" | "tail" | "next" | "prev"))

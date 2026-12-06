@@ -4307,6 +4307,10 @@ fn scoped_router(
         .route("/api/workspace/files", post(workspace::files))
         .route("/api/workspace/file", post(workspace::file))
         .route("/api/workspace/preview", post(workspace::preview::read))
+        .route(
+            "/api/workspace/file-capabilities",
+            post(workspace::file_capabilities),
+        )
         .route("/api/workspace/media/{id}", get(workspace::preview::media::content))
         .route(
             "/api/workspace/media/{id}/poster",
@@ -5242,6 +5246,8 @@ async fn session(
     response["antigravityAllowApprovals"] = json!(policy.allow_approvals);
     response["capabilities"]["antigravitySessions"] = json!(true);
     response["capabilities"]["workspaceFilePreview"] = json!(true);
+    // 用户要求（UI-005）：显式声明文件右键菜单真实能力探测接口，兼容连接旧后端时前端回退本地静态规则。
+    response["capabilities"]["workspaceFileCapabilities"] = json!(true);
     response["capabilities"]["workspaceChangesLive"] = json!(true);
     // 用户要求 Antigravity 右下角 5h/7d 自动监控，数据经所属实例后台官方 TUI 的 /usage 与 statusLine 获取。
     response["capabilities"]["antigravityUsage"] = json!(true);
@@ -5557,6 +5563,7 @@ fn ws_rpc_http_mapping(action: &str) -> Option<(axum::http::Method, &'static str
         "workspace/files" => Some((Method::POST, "/api/workspace/files")),
         "workspace/file" => Some((Method::POST, "/api/workspace/file")),
         "workspace/preview" => Some((Method::POST, "/api/workspace/preview")),
+        "workspace/file-capabilities" => Some((Method::POST, "/api/workspace/file-capabilities")),
         "workspace/open-in-targets" => Some((Method::POST, "/api/workspace/open-in-targets")),
         "settings/shared" => Some((Method::GET, "/api/settings/shared")),
         "settings/conversation-naming" => Some((Method::GET, "/api/settings/conversation-naming")),
@@ -5592,6 +5599,9 @@ async fn execute_ws_rpc_value(
             "workspace/files" => workspace::files_value(&state, device, payload).await?,
             "workspace/file" => workspace::file_value(&state, device, payload).await?,
             "workspace/preview" => workspace::preview::read_value(&state, device, payload).await?,
+            "workspace/file-capabilities" => {
+                Box::pin(workspace::file_capabilities_value(&state, device, payload)).await?
+            }
             "workspace/open-in-targets" => open_in::targets_value(&state, device, payload).await?,
             "settings/shared" => shared_settings::read_value(&state, device).await?,
             "settings/conversation-naming" => {

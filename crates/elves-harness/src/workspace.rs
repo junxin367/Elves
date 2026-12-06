@@ -165,6 +165,93 @@ impl Side {
     }
 }
 
+struct ChangeSides {
+    before_blob: Option<Blob>,
+    after_blob: Option<Blob>,
+    tracked_file: bool,
+    before: Side,
+    after: Side,
+}
+
+// 用户要求（UI-005）：变更右键菜单与变更详情页共用同一套变更两侧分类真源，
+// 确保“可否打开差异预览”的探测与实际 Git 差异渲染永不漂移。
+enum ChangeDiffClass {
+    Unsupported(&'static str),
+    ImagePreview,
+    ImageUnsupported(&'static str),
+    Binary(&'static str),
+    TextTooLarge(&'static str),
+    TextDiff,
+}
+
+impl ChangeDiffClass {
+    fn can_preview(&self) -> bool {
+        matches!(self, Self::ImagePreview | Self::TextDiff)
+    }
+}
+
+fn classify_change_sides(
+    before: &Side,
+    after: &Side,
+    old_path: &str,
+    path: &str,
+) -> ChangeDiffClass {
+    let image = [(before, old_path), (after, path)]
+        .iter()
+        .any(|(side, p)| raster_mime(&side.bytes).is_some() || raster_extension(p));
+    let svg = [(before, old_path), (after, path)]
+        .iter()
+        .any(|(side, p)| svg_preview_bytes(p, &side.bytes).is_some());
+    let unsafe_svg = [(before, old_path), (after, path)]
+        .iter()
+        .any(|(side, p)| {
+            is_svg_path(p)
+                && side.exists
+                && !side.truncated
+                && !side.unsupported
+                && svg_preview_bytes(p, &side.bytes).is_none()
+        });
+    let truncated = before.truncated || after.truncated;
+    if !before.exists && !after.exists {
+        ChangeDiffClass::Unsupported("该变更两侧均不存在可预览的文件内容。")
+    } else if before.unsupported || after.unsupported {
+        ChangeDiffClass::Unsupported(
+            "符号链接、目录和子模块不提供内容预览，避免读取仓库之外的文件。",
+        )
+    } else if unsafe_svg {
+        ChangeDiffClass::Unsupported("SVG 包含不安全内容，暂不提供预览。")
+    } else if svg {
+        if truncated {
+            ChangeDiffClass::ImageUnsupported("图片超过每侧 4 MiB 的预览上限，仅显示类型和大小。")
+        } else {
+            ChangeDiffClass::ImagePreview
+        }
+    } else if image {
+        if truncated {
+            ChangeDiffClass::ImageUnsupported("图片超过每侧 4 MiB 的预览上限，仅显示类型和大小。")
+        } else if [before, after]
+            .iter()
+            .any(|side| side.exists && raster_mime(&side.bytes).is_none())
+        {
+            ChangeDiffClass::ImageUnsupported("文件内容不是受支持的 PNG、JPEG、GIF 或 WebP 图片。")
+        } else {
+            ChangeDiffClass::ImagePreview
+        }
+    } else if truncated {
+        ChangeDiffClass::Unsupported(
+            "文件超过每侧 4 MiB 的读取上限，不生成内容预览，仅显示类型和大小；请在电脑端查看完整差异。",
+        )
+    } else if !is_text(&before.bytes) || !is_text(&after.bytes) {
+        ChangeDiffClass::Binary("该资源为二进制文件，无法显示文本差异。")
+    } else if before.size > MAX_TEXT_BYTES as u64 || after.size > MAX_TEXT_BYTES as u64 {
+        ChangeDiffClass::TextTooLarge(
+            "文本超过每侧 4 MiB 的差异上限，不生成文本差异，仅显示类型和大小；请在电脑端查看完整差异。",
+        )
+    } else {
+        ChangeDiffClass::TextDiff
+    }
+}
+
 pub(super) async fn context_value(
     state: &WebState,
     device: crate::Device,
@@ -459,10 +546,22 @@ pub(super) async fn open_browser(
         .filter(|path| !path.trim().is_empty() && path.len() <= 16 * 1024)
         .ok_or_else(|| ApiError::new(400, "文件路径无效"))?
         .to_owned();
-    let (cwd, context) = super::workspace_file_context(&state, &payload, &authorization).await?;
+    let path_base = parse_path_base(&payload)?;
+    let mut identity = payload.clone();
+    if let Some(obj) = identity.as_object_mut() {
+        obj.remove("pathBase");
+    }
+    let (cwd, context) = super::workspace_file_context(&state, &identity, &authorization).await?;
     let target = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (root, path) =
-            resolve_file_target(cwd, &context, &requested, false, &authorization).await?;
+        let (root, path) = resolve_file_target_with_base(
+            cwd,
+            &context,
+            &requested,
+            false,
+            path_base,
+            &authorization,
+        )
+        .await?;
         tokio::task::spawn_blocking(move || local_browser_file_url(&root, &path))
             .await
             .map_err(|_| ApiError::new(503, "无法确认项目文件路径"))?
@@ -488,8 +587,22 @@ pub(super) async fn open_browser(
 fn local_browser_file_url(root: &Path, requested: &str) -> Result<reqwest::Url, ApiError> {
     let relative = project_relative_path(root, requested, false)?;
     // 复用文件预览的根目录、符号链接和重解析点校验；只取原文件地址，不写临时副本或受 4 MiB 预览限制。
-    let _file =
+    let mut file =
         open_local(root, &relative)?.ok_or_else(|| ApiError::new(404, "文件不存在或已被删除"))?;
+    // 服务端二次兜底：禁止慢网兜底菜单或 Markdown 预览页右键通过 file:// 拉起含脚本/外链的不安全 SVG。
+    if is_svg_path(&relative) {
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(MAX_IMAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ApiError::new(503, "无法读取 SVG 文件"))?;
+        if bytes.len() > MAX_IMAGE_BYTES || svg_preview_bytes(&relative, &bytes).is_none() {
+            return Err(ApiError::new(
+                422,
+                "SVG 包含不安全内容或超出安全预算，暂不支持在浏览器中打开",
+            ));
+        }
+    }
     reqwest::Url::from_file_path(root.join(relative))
         .map_err(|_| ApiError::new(422, "无法转换本地文件地址"))
 }
@@ -499,6 +612,201 @@ pub(super) fn open_in_file_path(root: &Path, relative: &str) -> Result<PathBuf, 
     let _file =
         open_local(root, relative)?.ok_or_else(|| ApiError::new(404, "文件不存在或已被删除"))?;
     Ok(root.join(relative))
+}
+
+// 用户要求（UI-005）：文件级「打开方式」按真实内容区分文本类与非文本类，复用同一份能力探测，不另写后缀表。
+pub(super) fn file_open_in_is_text(root: &Path, relative: &str) -> Result<bool, ApiError> {
+    let mut file =
+        open_local(root, relative)?.ok_or_else(|| ApiError::new(404, "文件不存在或已被删除"))?;
+    Ok(preview::probe_disk_file(&mut file, relative)?.is_text_like)
+}
+
+fn empty_file_capabilities() -> Value {
+    json!({
+        "ok": true,
+        "exists": false,
+        "canPreview": false,
+        "canOpenBrowserDesktop": false,
+        "canOpenBrowserAndroid": false,
+        "canReveal": false,
+        "canOpenIn": false,
+        "openInCategory": "none",
+        "size": null,
+    })
+}
+
+fn probe_disk_capabilities_json(root: &Path, relative: &str) -> Result<Value, ApiError> {
+    match open_local(root, relative) {
+        Ok(Some(mut file)) => {
+            let caps = preview::probe_disk_file(&mut file, relative)?;
+            Ok(json!({
+                "ok": true,
+                "exists": true,
+                "canPreview": caps.can_preview,
+                "canOpenBrowserDesktop": caps.can_open_browser_desktop,
+                "canOpenBrowserAndroid": caps.can_open_browser_android,
+                "canReveal": true,
+                "canOpenIn": true,
+                "openInCategory": if caps.is_text_like { "text" } else { "nonText" },
+                "size": caps.size,
+            }))
+        }
+        Ok(None) => Ok(empty_file_capabilities()),
+        Err(error) if matches!(error.code, 403 | 404 | 422) => Ok(empty_file_capabilities()),
+        Err(error) => Err(error),
+    }
+}
+
+// 用户要求（UI-005）：会话、文件与变更三处右键菜单按真实能力隐藏不适用项。
+// 本只读接口返回对象能力布尔值（不返回正文或本机路径），变更项同时区分“Git 差异预览能力”与“磁盘原件访问能力”。
+pub(super) async fn file_capabilities_value(
+    state: &WebState,
+    device: crate::Device,
+    payload: Value,
+) -> Result<Value, ApiError> {
+    let authorization = state.controller.authorization(device, None);
+    authorization
+        .check()
+        .await
+        .map_err(super::authorization_error)?;
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| ApiError::new(400, "文件能力查询参数无效"))?;
+    if obj.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "threadId" | "projectId" | "path" | "kind" | "section" | "repository" | "pathBase"
+        )
+    }) {
+        return Err(ApiError::new(400, "文件能力查询包含不支持的参数"));
+    }
+    let kind = match obj.get("kind") {
+        None => "file",
+        Some(Value::String(value)) if matches!(value.as_str(), "file" | "change") => value.as_str(),
+        Some(_) => return Err(ApiError::new(400, "文件能力查询类型无效")),
+    };
+    if kind == "file" && (obj.contains_key("section") || obj.contains_key("repository")) {
+        return Err(ApiError::new(400, "文件能力查询包含不支持的参数"));
+    }
+    if kind == "change" && obj.contains_key("pathBase") {
+        return Err(ApiError::new(400, "变更能力查询不支持 pathBase 参数"));
+    }
+    let path_base = parse_path_base(&payload)?;
+    let requested = obj
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.trim().is_empty() && path.len() <= 16 * 1024 && !path.contains('\0'))
+        .ok_or_else(|| ApiError::new(400, "文件路径无效"))?
+        .to_owned();
+    let mut identity = serde_json::Map::new();
+    if let Some(value) = obj.get("threadId") {
+        identity.insert("threadId".into(), value.clone());
+    }
+    if let Some(value) = obj.get("projectId") {
+        identity.insert("projectId".into(), value.clone());
+    }
+    let identity = Value::Object(identity);
+    // 统一在 kind 分流前先核验会话/项目身份参数，避免 kind=change + 非法相对路径跳过身份校验返回 200。
+    super::workspace_identity(&identity)?;
+
+    let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        if kind == "change" {
+            let section = obj
+                .get("section")
+                .and_then(Value::as_str)
+                .filter(|value| matches!(*value, "staged" | "unstaged" | "untracked"))
+                .ok_or_else(|| ApiError::new(400, "变更分区无效"))?
+                .to_owned();
+            let repository = match obj.get("repository") {
+                None => None,
+                Some(Value::String(value)) if value.is_empty() || safe_relative_path(value) => {
+                    Some(value.clone())
+                }
+                Some(_) => return Err(ApiError::new(400, "仓库路径无效")),
+            };
+            if !safe_relative_path(&requested) {
+                return Ok::<_, ApiError>(empty_file_capabilities());
+            }
+            let cwd = super::workspace_context(state, &identity, &authorization).await?;
+            let repo = match async {
+                if let Some(repo_path) = &repository {
+                    let workspace_root = resolve_workspace_root(cwd, &authorization).await?;
+                    repository_in_workspace(&workspace_root, repo_path, &authorization).await
+                } else {
+                    Repository::discover(cwd, authorization.clone()).await
+                }
+            }
+            .await
+            {
+                Ok(repo) => repo,
+                Err(error) if matches!(error.code, 403 | 404 | 409 | 422) => {
+                    return Ok::<_, ApiError>(empty_file_capabilities());
+                }
+                Err(error) => return Err(error),
+            };
+            let can_preview = match repo.change_can_preview(&requested, &section).await {
+                Ok(value) => value,
+                Err(error) if matches!(error.code, 403 | 404 | 409 | 422) => false,
+                Err(error) => return Err(error),
+            };
+            let repo_root = repo.root.clone();
+            let rel = requested.clone();
+            let mut disk = tokio::task::spawn_blocking(move || {
+                probe_disk_capabilities_json(&repo_root, &rel)
+            })
+            .await
+            .map_err(|_| ApiError::new(503, "无法确认文件能力"))??;
+            // 变更列表的「打开文件 / 独立窗口打开」取决于 Git 差异可读性（文本或图片 <= 4 MiB），
+            // 与磁盘原件是否存在及原件自身格式能力分开计算。
+            disk["canPreview"] = json!(can_preview);
+            return Ok(disk);
+        }
+
+        let (cwd, context) = super::workspace_file_context(state, &identity, &authorization).await?;
+        let (root, relative) = match resolve_file_target_with_base(
+            cwd,
+            &context,
+            &requested,
+            false,
+            path_base,
+            &authorization,
+        )
+        .await
+        {
+            Ok(target) => target,
+            // 含 .. 越界、.git、工作区根路径、WSL 越界等均统一返回无可用磁盘能力，避免前端回退到乐观静态规则。
+            Err(error) if matches!(error.code, 400 | 403 | 404 | 422) => {
+                return Ok(empty_file_capabilities());
+            }
+            Err(error) => return Err(error),
+        };
+        tokio::task::spawn_blocking(move || probe_disk_capabilities_json(&root, &relative))
+            .await
+            .map_err(|_| ApiError::new(503, "无法确认文件能力"))?
+    })
+    .await
+    .map_err(|_| ApiError::new(504, "确认文件能力超时"))??;
+    let mut result = result;
+    // Android 内置浏览器读取路由 GET /api/workspace/view/{threadId}/{path} 仅支持已有会话，新建页（无 threadId）不可用。
+    if identity.get("threadId").is_none() {
+        result["canOpenBrowserAndroid"] = json!(false);
+    }
+    authorization
+        .check()
+        .await
+        .map_err(super::authorization_error)?;
+    Ok(result)
+}
+
+pub(super) async fn file_capabilities(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, ApiError> {
+    let device = super::authorized(&state, &headers).await?;
+    Ok(no_store(
+        file_capabilities_value(&state, device, payload).await?,
+    ))
 }
 
 fn start_system_browser(
@@ -608,6 +916,19 @@ pub(super) async fn view(
                  base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
             ),
         );
+    } else if content_type == "image/svg+xml" {
+        // 非 HTML 的可激活文档（SVG/XML）必须显式带无脚本沙箱 CSP，杜绝回落到含 script-src 'self' 的全局应用策略触发同源 XSS。
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            ),
+        );
+    } else {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'; frame-ancestors 'none'"),
+        );
     }
     Ok(response)
 }
@@ -684,13 +1005,54 @@ fn display_project_path(path: &Path) -> String {
         .replace('\\', "/")
 }
 
+// 统一校验本机磁盘路径与同一 WSL 发行版 UNC 路径，禁止普通 SMB/网络路径或跨发行版越界。
+fn is_allowed_local_or_same_wsl(anchor: &Path, candidate: &Path) -> bool {
+    super::canonical_path_is_local(candidate)
+        || super::preferences::wsl_distribution(anchor).is_some_and(|distribution| {
+            super::preferences::wsl_distribution(candidate)
+                .is_some_and(|name| name.eq_ignore_ascii_case(&distribution))
+        })
+}
+
 fn workspace_root_matches(cwd: &Path, root: &Path) -> bool {
-    cwd.starts_with(root)
-        && (super::canonical_path_is_local(root)
-            || super::preferences::wsl_distribution(root).is_some_and(|distribution| {
-                super::preferences::wsl_distribution(cwd)
-                    .is_some_and(|name| name.eq_ignore_ascii_case(&distribution))
-            }))
+    cwd.starts_with(root) && is_allowed_local_or_same_wsl(cwd, root)
+}
+
+// 显式区分相对路径的解析基准：文件树/变更默认基于工作区根（workspace），正文文件引用基于会话当前工作目录（cwd）；
+// 两种基准最终都经过同一套 workspace_root / harness_file_roots 边界与符号链接检查，不再依赖前端拼装宿主机绝对路径。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PathBase {
+    WorkspaceRoot,
+    SessionCwd,
+}
+
+pub(in crate::workspace) fn parse_path_base(payload: &Value) -> Result<PathBase, ApiError> {
+    match payload.get("pathBase") {
+        None => Ok(PathBase::WorkspaceRoot),
+        Some(Value::String(value)) if value == "workspace" => Ok(PathBase::WorkspaceRoot),
+        Some(Value::String(value)) if value == "cwd" => Ok(PathBase::SessionCwd),
+        Some(_) => Err(ApiError::new(400, "文件路径基准参数无效")),
+    }
+}
+
+pub(super) fn resolve_relative_against_cwd(cwd: &Path, requested: &str) -> String {
+    let path = requested.replace('\\', "/");
+    if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') {
+        return path;
+    }
+    // 保留 .. 交由既有越界规则拒绝，只折叠无害的 . 段。
+    let relative = path
+        .split('/')
+        .filter(|part| *part != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    let base = display_project_path(cwd);
+    let base = base.trim_end_matches(['/', '\\']);
+    if relative.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}/{relative}")
+    }
 }
 
 pub(super) async fn resolve_file_target(
@@ -700,16 +1062,38 @@ pub(super) async fn resolve_file_target(
     allow_root: bool,
     authorization: &HarnessAuthorization,
 ) -> Result<(PathBuf, String), ApiError> {
+    resolve_file_target_with_base(
+        cwd,
+        context,
+        requested,
+        allow_root,
+        PathBase::WorkspaceRoot,
+        authorization,
+    )
+    .await
+}
+
+pub(super) async fn resolve_file_target_with_base(
+    cwd: PathBuf,
+    context: &Value,
+    requested: &str,
+    allow_root: bool,
+    base: PathBase,
+    authorization: &HarnessAuthorization,
+) -> Result<(PathBuf, String), ApiError> {
+    let effective = match base {
+        PathBase::WorkspaceRoot => requested.to_owned(),
+        PathBase::SessionCwd => resolve_relative_against_cwd(&cwd, requested),
+    };
     let root = resolve_workspace_root(cwd, authorization).await?;
-    match project_relative_path(&root, requested, allow_root) {
+    match project_relative_path(&root, &effective, allow_root) {
         Ok(path) => return Ok((root, path)),
         // 文件树仍以会话项目为根；仅外部文件引用扩展到所属引擎目录。
         Err(error) if error.code == 403 && !allow_root => {}
         Err(error) => return Err(error),
     }
     let roots = super::preferences::harness_file_roots(context).await?;
-    let requested = requested.to_owned();
-    tokio::task::spawn_blocking(move || harness_file_target(&roots, &requested))
+    tokio::task::spawn_blocking(move || harness_file_target(&roots, &effective))
         .await
         .map_err(|_| ApiError::new(503, "无法确认会话引擎文件路径"))?
 }
@@ -723,13 +1107,7 @@ fn harness_file_target(roots: &[PathBuf], requested: &str) -> Result<(PathBuf, S
         };
         let canonical = std::fs::canonicalize(root)
             .map_err(|_| ApiError::new(404, "会话引擎目录不存在或无法读取"))?;
-        if !canonical.is_dir()
-            || !(super::canonical_path_is_local(&canonical)
-                || super::preferences::wsl_distribution(root).is_some_and(|distribution| {
-                    super::preferences::wsl_distribution(&canonical)
-                        .is_some_and(|name| name.eq_ignore_ascii_case(&distribution))
-                }))
-        {
+        if !canonical.is_dir() || !is_allowed_local_or_same_wsl(root, &canonical) {
             return Err(ApiError::new(403, "会话引擎目录不可访问"));
         }
         // 用户要求扩展 harness 文件访问，但继续逐级拒绝符号链接、重解析点和路径穿越。
@@ -872,22 +1250,35 @@ fn project_relative_path(
             path = format!("{}:/{}", &path[5..6], &path[7..]);
         }
     }
-    if cfg!(windows)
-        && let Some(distribution) = super::preferences::wsl_distribution(root)
-        && let Some(request_distribution) = super::preferences::wsl_distribution(Path::new(&path))
-        && distribution.eq_ignore_ascii_case(&request_distribution)
-    {
+    let normalize_wsl_unc = |candidate: &str, distribution: &str| -> Result<String, ApiError> {
         let linux = format!(
             "/{}",
-            path.trim_start_matches('/')
+            candidate
+                .trim_start_matches('/')
                 .split('/')
                 .skip(2)
                 .collect::<Vec<_>>()
                 .join("/")
         );
-        path = display_project_path(&super::preferences::wsl_path(&distribution, &linux)?);
+        Ok(display_project_path(&super::preferences::wsl_path(
+            distribution,
+            &linux,
+        )?))
+    };
+    if cfg!(windows)
+        && let Some(distribution) = super::preferences::wsl_distribution(root)
+        && let Some(request_distribution) = super::preferences::wsl_distribution(Path::new(&path))
+        && distribution.eq_ignore_ascii_case(&request_distribution)
+    {
+        path = normalize_wsl_unc(&path, &distribution)?;
     }
-    let root_name = display_project_path(root);
+    let mut root_name = display_project_path(root);
+    // 同步归一化 \\wsl$\<distro>\... 与大小写不同的 WSL UNC 根，避免同发行版根目录前缀比较失配误返 403。
+    if cfg!(windows)
+        && let Some(distribution) = super::preferences::wsl_distribution(root)
+    {
+        root_name = normalize_wsl_unc(&root_name, &distribution)?;
+    }
     let absolute = path.starts_with('/') || path.as_bytes().get(1) == Some(&b':');
     if absolute {
         let equal = |left: &str, right: &str| {
@@ -899,9 +1290,17 @@ fn project_relative_path(
         };
         if equal(&path, &root_name) {
             path.clear();
-        } else if path
-            .get(..root_name.len())
-            .is_some_and(|prefix| equal(prefix, &root_name))
+        } else if root_name.ends_with('/')
+            && path
+                .get(..root_name.len())
+                .is_some_and(|prefix| equal(prefix, &root_name))
+        {
+            // 盘符根目录（E:/）、Unix 根目录（/）与 WSL 根目录已带尾斜杠，不再额外要求下一个字符为 '/'。
+            path = path[root_name.len()..].to_owned();
+        } else if !root_name.ends_with('/')
+            && path
+                .get(..root_name.len())
+                .is_some_and(|prefix| equal(prefix, &root_name))
             && path.as_bytes().get(root_name.len()) == Some(&b'/')
         {
             path = path[root_name.len() + 1..].to_owned();
@@ -1122,6 +1521,8 @@ fn file_content_from_side(
         ));
     } else if is_svg_path(path) {
         result["message"] = json!("SVG 包含不安全内容，暂不提供预览");
+    } else if raster_extension(path) {
+        result["message"] = json!("文件内容不是受支持的 PNG、JPEG、GIF 或 WebP 图片");
     } else if let Some(preview) = super::document_preview::preview(path, &side.bytes) {
         // 用户要求表格、文档可在线读取；复用相同的目录边界、4 MiB 限额和授权复核，不上传第三方。
         for (key, value) in preview.as_object().expect("document preview object") {
@@ -1819,7 +2220,7 @@ impl Repository {
         .map_err(|_| ApiError::new(503, "无法读取工作目录文件"))?
     }
 
-    async fn detail(&self, entry: &ChangeEntry) -> Result<Value, ApiError> {
+    async fn load_change_sides(&self, entry: &ChangeEntry) -> Result<ChangeSides, ApiError> {
         let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);
         let conflict = entry.status == "U";
         let before_blob = match entry.section.as_str() {
@@ -1844,102 +2245,109 @@ impl Repository {
         } else {
             self.read_worktree(&entry.path, tracked_file).await?
         };
-        let image = [(&before, old_path), (&after, entry.path.as_str())]
-            .iter()
-            .any(|(side, path)| raster_mime(&side.bytes).is_some() || raster_extension(path));
-        let svg = [(&before, old_path), (&after, entry.path.as_str())]
-            .iter()
-            .any(|(side, path)| svg_preview_bytes(path, &side.bytes).is_some());
-        let unsafe_svg = [(&before, old_path), (&after, entry.path.as_str())]
-            .iter()
-            .any(|(side, path)| {
-                is_svg_path(path)
-                    && side.exists
-                    && !side.truncated
-                    && !side.unsupported
-                    && svg_preview_bytes(path, &side.bytes).is_none()
-            });
+        Ok(ChangeSides {
+            before_blob,
+            after_blob,
+            tracked_file,
+            before,
+            after,
+        })
+    }
+
+    async fn change_can_preview(&self, path: &str, section: &str) -> Result<bool, ApiError> {
+        let snapshot = self.snapshot().await?;
+        let Some(entry) = snapshot
+            .files
+            .into_iter()
+            .find(|entry| entry.path == path && entry.section == section)
+        else {
+            return Ok(false);
+        };
+        let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);
+        let sides = self.load_change_sides(&entry).await?;
+        Ok(classify_change_sides(&sides.before, &sides.after, old_path, &entry.path).can_preview())
+    }
+
+    async fn detail(&self, entry: &ChangeEntry) -> Result<Value, ApiError> {
+        let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);
+        let conflict = entry.status == "U";
+        let ChangeSides {
+            before_blob,
+            after_blob,
+            tracked_file,
+            before,
+            after,
+        } = self.load_change_sides(entry).await?;
         let mut truncated = before.truncated || after.truncated;
         let mut message: Option<&str> = None;
         let mut diff = String::new();
-        let kind = if before.unsupported || after.unsupported {
-            message = Some("符号链接、目录和子模块不提供内容预览，避免读取仓库之外的文件。");
-            "unsupported"
-        } else if unsafe_svg {
-            message = Some("SVG 包含不安全内容，暂不提供预览。");
-            "unsupported"
-        } else if svg {
-            "image"
-        } else if image {
-            if truncated {
-                message = Some("图片超过每侧 4 MiB 的预览上限，仅显示类型和大小。");
-            } else if [&before, &after]
-                .iter()
-                .any(|side| side.exists && raster_mime(&side.bytes).is_none())
-            {
-                message = Some("文件内容不是受支持的 PNG、JPEG、GIF 或 WebP 图片。");
+        let kind = match classify_change_sides(&before, &after, old_path, &entry.path) {
+            ChangeDiffClass::Unsupported(msg) => {
+                message = Some(msg);
+                "unsupported"
             }
-            "image"
-        } else if truncated {
-            message = Some(
-                "文件超过每侧 4 MiB 的读取上限，不生成内容预览，仅显示类型和大小；请在电脑端查看完整差异。",
-            );
-            "unsupported"
-        } else if !is_text(&before.bytes) || !is_text(&after.bytes) {
-            message = Some("该资源为二进制文件，无法显示文本差异。");
-            "binary"
-        } else if before.size > MAX_TEXT_BYTES as u64 || after.size > MAX_TEXT_BYTES as u64 {
-            truncated = true;
-            message = Some(
-                "文本超过每侧 4 MiB 的差异上限，不生成文本差异，仅显示类型和大小；请在电脑端查看完整差异。",
-            );
-            "text"
-        } else {
-            let output = if entry.section == "untracked" || (conflict && before_blob.is_none()) {
-                // A delete/modify conflict can have no ours (stage 2). The
-                // selected before side is absent, so the worktree is an addition.
-                added_diff(&entry.path, &after.bytes)
-            } else {
-                let mut args = vec![
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                    "--ignore-submodules=all",
-                    "--find-renames=50%",
-                    "--src-prefix=a/",
-                    "--dst-prefix=b/",
-                ];
-                if entry.section == "staged" {
-                    args.push("--cached");
-                    if let Some(head) = self.head.as_deref() {
-                        args.push(head);
+            ChangeDiffClass::ImagePreview => "image",
+            ChangeDiffClass::ImageUnsupported(msg) => {
+                message = Some(msg);
+                "image"
+            }
+            ChangeDiffClass::Binary(msg) => {
+                message = Some(msg);
+                "binary"
+            }
+            ChangeDiffClass::TextTooLarge(msg) => {
+                truncated = true;
+                message = Some(msg);
+                "text"
+            }
+            ChangeDiffClass::TextDiff => {
+                let output = if entry.section == "untracked" || (conflict && before_blob.is_none())
+                {
+                    // A delete/modify conflict can have no ours (stage 2). The
+                    // selected before side is absent, so the worktree is an addition.
+                    added_diff(&entry.path, &after.bytes)
+                } else {
+                    let mut args = vec![
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--no-color",
+                        "--ignore-submodules=all",
+                        "--find-renames=50%",
+                        "--src-prefix=a/",
+                        "--dst-prefix=b/",
+                    ];
+                    if entry.section == "staged" {
+                        args.push("--cached");
+                        if let Some(head) = self.head.as_deref() {
+                            args.push(head);
+                        }
+                    } else if conflict {
+                        // Match index_blob's stage-2 selection with a regular
+                        // two-sided patch. --cc produces @@@ hunks which cannot be
+                        // rendered as the standard @@ line-numbered diff contract.
+                        args.push("--ours");
                     }
-                } else if conflict {
-                    // Match index_blob's stage-2 selection with a regular
-                    // two-sided patch. --cc produces @@@ hunks which cannot be
-                    // rendered as the standard @@ line-numbered diff contract.
-                    args.push("--ours");
+                    args.extend(["--", &entry.path]);
+                    if old_path != entry.path {
+                        args.push(old_path);
+                    }
+                    let output = git(&self.root, &args, MAX_DIFF_BYTES, &self.authorization).await?;
+                    if !output.success && !output.truncated {
+                        return Err(ApiError::new(
+                            409,
+                            "文件状态已变化或无法生成差异，请刷新后重试",
+                        ));
+                    }
+                    output
+                };
+                diff = String::from_utf8_lossy(&output.bytes).into_owned();
+                truncated |= output.truncated;
+                if truncated {
+                    message = Some("差异超过 4 MiB，已截断；请在电脑端查看完整差异。");
                 }
-                args.extend(["--", &entry.path]);
-                if old_path != entry.path {
-                    args.push(old_path);
-                }
-                let output = git(&self.root, &args, MAX_DIFF_BYTES, &self.authorization).await?;
-                if !output.success && !output.truncated {
-                    return Err(ApiError::new(
-                        409,
-                        "文件状态已变化或无法生成差异，请刷新后重试",
-                    ));
-                }
-                output
-            };
-            diff = String::from_utf8_lossy(&output.bytes).into_owned();
-            truncated |= output.truncated;
-            if truncated {
-                message = Some("差异超过 4 MiB，已截断；请在电脑端查看完整差异。");
+                "text"
             }
-            "text"
         };
         // Reject stale selections and changing source identities rather than returning a
         // preview from a different section or a mixture of two index versions.
@@ -2792,7 +3200,8 @@ fn tracked_local_target(root: &Path, relative: &str) -> Result<Option<PathBuf>, 
     }
     let target = std::fs::canonicalize(path)
         .map_err(|_| ApiError::new(409, "文件路径在读取期间更新，请刷新后重试"))?;
-    if !super::canonical_path_is_local(&target)
+    // 允许本机磁盘路径以及与仓库根属于同一 WSL 发行版的 UNC 路径，避免 WSL 仓库所有未暂存变更被误拦 403。
+    if !is_allowed_local_or_same_wsl(root, &target)
         || target.components().any(|component| {
             component
                 .as_os_str()
@@ -2881,38 +3290,275 @@ fn is_svg_path(path: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
 }
 
+fn css_compact_has_unsafe_marker(compact: &str) -> bool {
+    if [
+        "javascript:",
+        "vbscript:",
+        "expression(",
+        "@import",
+        "behavior:",
+        "-moz-binding",
+        "data:text/html",
+        "data:image/svg",
+        "image-set(",
+        "-webkit-image-set(",
+    ]
+    .iter()
+    .any(|marker| compact.contains(marker))
+    {
+        return true;
+    }
+    // 仅允许指向当前文档内部锚点的完整 url(#id) / url('#id') / url("#id")；
+    // 校验至闭合 ')'，对带引号与无引号分支均禁止 '('/';'/'{'/'}'/'/'/'\\' 等结构字符，且不跳段扫描。
+    let valid_fragment_id = |body: &str| {
+        body.len() >= 2
+            && body.starts_with('#')
+            && !body[1..].contains(['"', '\'', '(', ')', ';', '{', '}', '/', '\\', ':'])
+    };
+    let mut search = compact;
+    while let Some(idx) = search.find("url(") {
+        let after = &search[idx + 4..];
+        let Some(close) = after.find(')') else {
+            return true;
+        };
+        let inside = &after[..close];
+        if let Some(rest) = inside.strip_prefix('"') {
+            let Some(body) = rest.strip_suffix('"') else {
+                return true;
+            };
+            if !valid_fragment_id(body) {
+                return true;
+            }
+        } else if let Some(rest) = inside.strip_prefix('\'') {
+            let Some(body) = rest.strip_suffix('\'') else {
+                return true;
+            };
+            if !valid_fragment_id(body) {
+                return true;
+            }
+        } else if !valid_fragment_id(inside) {
+            return true;
+        }
+        search = after;
+    }
+    false
+}
+
+fn decode_css_compact(value: &str, strip_comments: bool) -> Option<String> {
+    // 遵循 CSS Syntax Level 3：解码反斜杠转义（含 \HHHHHH 与转义续行 \CRLF），
+    // 遇 DEL(0x7f) / C1 控制字符(U+0080..=U+009F) fail-closed，
+    // 且仅裁剪 ASCII 空白与 C0 控制字符，防止与 WHATWG URL 规范差异绕过 '#' 锚点校验。
+    let chars: Vec<char> = value.chars().collect();
+    let mut compact = String::with_capacity(value.len());
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if strip_comments
+            && quote.is_none()
+            && ch == '/'
+            && i + 1 < chars.len()
+            && chars[i + 1] == '*'
+        {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < chars.len() {
+                if chars[i] == '*' && chars[i + 1] == '/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        if ch == '\\' {
+            i += 1;
+            if i >= chars.len() {
+                return None;
+            }
+            if chars[i] == '\r' && i + 1 < chars.len() && chars[i + 1] == '\n' {
+                i += 2;
+                continue;
+            }
+            if chars[i].is_ascii_hexdigit() {
+                let mut hex_val: u32 = 0;
+                let mut count = 0;
+                while i < chars.len() && count < 6 && chars[i].is_ascii_hexdigit() {
+                    hex_val = (hex_val << 4) | chars[i].to_digit(16).unwrap_or(0);
+                    i += 1;
+                    count += 1;
+                }
+                if i < chars.len()
+                    && chars[i] == '\r'
+                    && i + 1 < chars.len()
+                    && chars[i + 1] == '\n'
+                {
+                    i += 2;
+                } else if i < chars.len() && matches!(chars[i], ' ' | '\t' | '\n' | '\r' | '\x0c')
+                {
+                    i += 1;
+                }
+                let decoded = char::from_u32(hex_val)?;
+                if decoded == '\0' || decoded == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&decoded) {
+                    return None;
+                }
+                if !decoded.is_ascii_whitespace() && !decoded.is_ascii_control() {
+                    compact.push(decoded.to_ascii_lowercase());
+                }
+            } else {
+                let escaped = chars[i];
+                i += 1;
+                if escaped == '\0' || escaped == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&escaped) {
+                    return None;
+                }
+                if !escaped.is_ascii_whitespace() && !escaped.is_ascii_control() {
+                    compact.push(escaped.to_ascii_lowercase());
+                }
+            }
+            continue;
+        }
+        if ch == '\x7f' || ('\u{0080}'..='\u{009f}').contains(&ch) {
+            return None;
+        }
+        if let Some(q) = quote {
+            if ch == q || matches!(ch, '\n' | '\r' | '\x0c') {
+                quote = None;
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        }
+        if !ch.is_ascii_whitespace() && !ch.is_ascii_control() {
+            compact.push(ch.to_ascii_lowercase());
+        }
+        i += 1;
+    }
+    Some(compact)
+}
+
+fn svg_text_has_unsafe_uri(value: &str) -> bool {
+    // 双通道校验：去注释态防 u/**/rl(...) / @im/**/port 拆分绕过，保留原文态杜绝任何引号极性反转吞噬外链。
+    let Some(stripped) = decode_css_compact(value, true) else {
+        return true;
+    };
+    let Some(unstripped) = decode_css_compact(value, false) else {
+        return true;
+    };
+    css_compact_has_unsafe_marker(&stripped) || css_compact_has_unsafe_marker(&unstripped)
+}
+
 fn svg_preview_bytes<'a>(path: &str, bytes: &'a [u8]) -> Option<&'a [u8]> {
-    if !is_svg_path(path) || bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+    if !is_svg_path(path) || bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES || bytes.contains(&0)
+    {
         return None;
     }
     let text = std::str::from_utf8(bytes).ok()?;
-    let lower = text.to_ascii_lowercase();
-    if !lower.contains("<svg")
-        || [
-            "<!doctype",
-            "<!entity",
-            "<script",
-            "<foreignobject",
-            "<iframe",
-            "<object",
-            "<embed",
-            "javascript:",
-            "onload=",
-            "onclick=",
-            "onerror=",
-            "onmouseover=",
-            "href=\"http",
-            "href='http",
-            "xlink:href=\"http",
-            "xlink:href='http",
-            "src=\"http",
-            "src='http",
-            "url(http",
-        ]
-        .iter()
-        .any(|marker| lower.contains(marker))
+    // 使用真实 XML 解析器（禁用 DTD/实体展开），彻底防御命名空间前缀（如 <s:script>）、
+    // 字符实体、属性空格（onload =）以及未列举事件属性（onbegin/onfocusin 等）绕过。
+    let doc = roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions {
+            allow_dtd: false,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    let root_el = doc.root_element();
+    if !root_el.tag_name().name().eq_ignore_ascii_case("svg")
+        || root_el
+            .tag_name()
+            .namespace()
+            .is_some_and(|ns| !ns.eq_ignore_ascii_case("http://www.w3.org/2000/svg"))
     {
         return None;
+    }
+    for node in doc.descendants() {
+        if node.is_pi() {
+            return None;
+        }
+        if !node.is_element() {
+            continue;
+        }
+        // 拒绝 XHTML / MathML / XUL 等非 SVG 可激活命名空间元素（如 <h:img srcset=...>）。
+        if node.tag_name().namespace().is_some_and(|ns| {
+            ns.eq_ignore_ascii_case("http://www.w3.org/1999/xhtml")
+                || ns.eq_ignore_ascii_case("http://www.w3.org/1998/Math/MathML")
+                || ns.eq_ignore_ascii_case("http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul")
+        }) {
+            return None;
+        }
+        let tag = node.tag_name().name().to_ascii_lowercase();
+        if matches!(
+            tag.as_str(),
+            "script"
+                | "foreignobject"
+                | "iframe"
+                | "object"
+                | "embed"
+                | "applet"
+                | "frame"
+                | "frameset"
+                | "meta"
+                | "link"
+                | "base"
+                | "audio"
+                | "video"
+                | "handler"
+                | "listener"
+                | "animate"
+                | "set"
+                | "animatetransform"
+                | "animatemotion"
+                | "animatecolor"
+                | "mpath"
+        ) {
+            return None;
+        }
+        if tag == "style" {
+            // roxmltree::Node::text() 在 Comment 节点上也会返回值；仅合并真正文本子节点，跳过注释，拒绝嵌套元素。
+            let mut combined = String::new();
+            for child in node.children() {
+                if child.is_text() {
+                    if let Some(css) = child.text() {
+                        combined.push_str(css);
+                    }
+                } else if child.is_comment() {
+                    continue;
+                } else {
+                    return None;
+                }
+            }
+            if svg_text_has_unsafe_uri(&combined) {
+                return None;
+            }
+        }
+        for attr in node.attributes() {
+            let name = attr.name().to_ascii_lowercase();
+            let val = attr.value();
+            if name.starts_with("on") {
+                return None;
+            }
+            if matches!(
+                name.as_str(),
+                "src" | "srcset" | "imagesrcset" | "ping" | "action" | "formaction" | "data" | "poster"
+            ) {
+                return None;
+            }
+            // 仅 href / xlink:href 允许页内 # 锚点，且按 WHATWG URL 规范仅裁剪首尾 ASCII C0 与 0x20，不裁剪 U+00A0 等非 ASCII 空白。
+            if name == "href"
+                && !val
+                    .trim_matches(|c: char| (c as u32) <= 0x20)
+                    .starts_with('#')
+            {
+                return None;
+            }
+            if svg_text_has_unsafe_uri(val) {
+                return None;
+            }
+        }
     }
     Some(bytes)
 }
@@ -7321,6 +7967,725 @@ mod tests {
             if let Ok(expected_branch) = std::env::var("ELVES_LIVE_EXPECT_BRANCH") {
                 assert_eq!(branch, expected_branch);
             }
+        }
+    }
+
+    #[test]
+    fn ui005_probe_disk_capabilities_distinguishes_formats_sizes_and_content() {
+        let dir = fixture_dir();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        // 最小合法 1×1 PNG
+        let valid_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+            0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T',
+            0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+            0x18, 0xDD, 0x8D, 0xB4,
+            0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let valid_zip = office_fixture(&[("hello.txt", "world")]);
+        let valid_xlsx = office_fixture(&[
+            ("_rels/.rels", "<Relationships/>"),
+            ("[Content_Types].xml", "<Types/>"),
+            ("xl/workbook.xml", "<workbook/>"),
+        ]);
+        let fake_xlsx = office_fixture(&[("[Content_Types].xml", "<Types/>")]);
+        // 合法 5000×4000（2000 万像素 > 16MP 解码预算，但文件头与 IHDR CRC 有效且体积很小）的 PNG
+        let mut highres_png = valid_png.to_vec();
+        highres_png[16..20].copy_from_slice(&5000u32.to_be_bytes());
+        highres_png[20..24].copy_from_slice(&4000u32.to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(&highres_png[12..29]);
+        highres_png[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+        // 合法 ZIP 封装但单成员解压超过 16 MiB 办公预算的 .docx
+        let huge_docx = office_fixture(&[("word/document.xml", &"x".repeat(16 * 1024 * 1024 + 1))]);
+
+        // 合法 >256 KiB 且带 EXIF 标志的 Extended WebP (VP8X，图像数据后才是 EXIF，截断前 256 KiB 仍可从前 30 字节读出宽高)
+        let mut ext_webp = vec![0u8; 300 * 1024];
+        let riff_len = (ext_webp.len() - 8) as u32;
+        ext_webp[0..4].copy_from_slice(b"RIFF");
+        ext_webp[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        ext_webp[8..12].copy_from_slice(b"WEBP");
+        ext_webp[12..16].copy_from_slice(b"VP8X");
+        ext_webp[16..20].copy_from_slice(&10u32.to_le_bytes());
+        ext_webp[20] = 0x08; // EXIF flag
+        // 800x600 -> width-1=799 (0x031f), height-1=599 (0x0257)
+        ext_webp[24..27].copy_from_slice(&[0x1f, 0x03, 0x00]);
+        ext_webp[27..30].copy_from_slice(&[0x57, 0x02, 0x00]);
+        // >4 MiB 含 ANSI ESC 的大日志
+        let mut big_ansi_log = b"\x1b[32mINFO\x1b[0m start\n".to_vec();
+        big_ansi_log.resize(MAX_TEXT_BYTES + 256, b'a');
+        // <=4 MiB 有效 UTF-16LE BOM HTML 与 TXT
+        let mut utf16_html = vec![0xff, 0xfe];
+        for unit in "<!doctype html><p>hi</p>".encode_utf16() {
+            utf16_html.extend_from_slice(&unit.to_le_bytes());
+        }
+        // 含 NUL 字节的伪 CSV 与伪 SVG
+        let nul_csv = b"a,b\n1,\x002\n";
+        let nul_svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\">\x00</svg>";
+
+        std::fs::write(root.join("app.ts"), "export const x = 1;\n").unwrap();
+        std::fs::write(root.join("build.log"), "\x1b[32mINFO\x1b[0m build ok\n").unwrap();
+        std::fs::write(root.join("big_ansi.log"), &big_ansi_log).unwrap();
+        std::fs::write(root.join("index.html"), "<!doctype html><h1>ok</h1>").unwrap();
+        std::fs::write(root.join("utf16.html"), &utf16_html).unwrap();
+        std::fs::write(root.join("ok.png"), valid_png).unwrap();
+        std::fs::write(root.join("bad.png"), b"not a real png").unwrap();
+        std::fs::write(root.join("camera.png"), &highres_png).unwrap();
+        std::fs::write(root.join("photo_exif.webp"), &ext_webp).unwrap();
+        // 畸形 WebP：VP8L chunk_size=0 与 VP8L version_number!=0 均须被拒绝
+        let mut bad_vp8l_size = vec![0u8; 40];
+        bad_vp8l_size[0..4].copy_from_slice(b"RIFF");
+        bad_vp8l_size[4..8].copy_from_slice(&32u32.to_le_bytes());
+        bad_vp8l_size[8..12].copy_from_slice(b"WEBP");
+        bad_vp8l_size[12..16].copy_from_slice(b"VP8L");
+        bad_vp8l_size[20] = 0x2f;
+        let mut bad_vp8l_ver = bad_vp8l_size.clone();
+        bad_vp8l_ver[16..20].copy_from_slice(&12u32.to_le_bytes());
+        bad_vp8l_ver[21..25].copy_from_slice(&(1u32 << 29).to_le_bytes());
+        std::fs::write(root.join("bad_vp8l_size.webp"), &bad_vp8l_size).unwrap();
+        std::fs::write(root.join("bad_vp8l_ver.webp"), &bad_vp8l_ver).unwrap();
+        std::fs::write(root.join("nul.csv"), nul_csv).unwrap();
+        std::fs::write(root.join("nul.svg"), nul_svg).unwrap();
+        std::fs::write(root.join("png_as_txt.txt"), valid_png).unwrap();
+        std::fs::write(root.join("png_as_svg.svg"), valid_png).unwrap();
+        std::fs::write(root.join("png_as_mp4.mp4"), valid_png).unwrap();
+        let mut big_png = valid_png.to_vec();
+        big_png.resize(MAX_IMAGE_BYTES + 32, 0);
+        std::fs::write(root.join("big.png"), &big_png).unwrap();
+        std::fs::write(
+            root.join("safe.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("xss.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("spec.pdf"), b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n").unwrap();
+        std::fs::write(root.join("bad.pdf"), b"not a pdf").unwrap();
+        std::fs::write(root.join("report.xlsx"), &valid_xlsx).unwrap();
+        std::fs::write(root.join("fake.xlsx"), &fake_xlsx).unwrap();
+        std::fs::write(root.join("huge.docx"), &huge_docx).unwrap();
+        std::fs::write(root.join("bundle.zip"), &valid_zip).unwrap();
+        std::fs::write(root.join("bad.zip"), b"broken zip").unwrap();
+        std::fs::write(root.join("demo.mp4"), b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00").unwrap();
+        std::fs::write(root.join("utf8.csv"), "a,b\n1,2\n").unwrap();
+        let mut gbk_csv = vec![b'a'; 4100];
+        gbk_csv.extend_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]); // 4 KiB 之后出现非法 UTF-8 (GBK)
+        std::fs::write(root.join("gbk.csv"), &gbk_csv).unwrap();
+        std::fs::write(root.join("bad_utf16.csv"), &[0xff, 0xfe, b'a', 0x00, b'b']).unwrap(); // 奇数长度 UTF-16
+        std::fs::write(root.join("old.doc"), b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1").unwrap();
+        std::fs::write(root.join("archive.7z"), b"7z\xBC\xAF\x27\x1C\x00\x04").unwrap();
+        std::fs::write(root.join("setup.exe"), b"MZ\x90\x00\x03\x00\x00\x00").unwrap();
+        std::fs::write(root.join("Makefile"), "all:\n\techo hi\n").unwrap();
+        std::fs::write(root.join("rawbin"), b"\x00\x01\x02\x03\x04\x00").unwrap();
+
+        let probe = |name: &str| probe_disk_capabilities_json(&root, name).unwrap();
+
+        let ts = probe("app.ts");
+        assert_eq!(ts["exists"], true);
+        assert_eq!(ts["canPreview"], true);
+        assert_eq!(ts["canOpenBrowserDesktop"], false);
+        assert_eq!(ts["canOpenBrowserAndroid"], false);
+        assert_eq!(ts["openInCategory"], "text");
+
+        let ansi_log = probe("build.log");
+        assert_eq!(ansi_log["canPreview"], true, "含 ANSI ESC 的 .log 应可预览");
+        assert_eq!(ansi_log["openInCategory"], "text", "含 ANSI ESC 的 .log 应归为文本类");
+
+        let big_log = probe("big_ansi.log");
+        assert_eq!(big_log["canPreview"], true, "> 4 MiB 含 ANSI ESC 的 .log 应与小日志一致可预览");
+        assert_eq!(big_log["openInCategory"], "text", "> 4 MiB 含 ANSI ESC 的 .log 应归为文本类");
+
+        let html = probe("index.html");
+        assert_eq!(html["canPreview"], true);
+        assert_eq!(html["canOpenBrowserDesktop"], true);
+        assert_eq!(html["canOpenBrowserAndroid"], true);
+        assert_eq!(html["openInCategory"], "text");
+
+        let u16_html = probe("utf16.html");
+        assert_eq!(u16_html["canPreview"], false, "<= 4 MiB UTF-16 HTML 暂不在线源码预览，与 file_content_from_side 一致");
+        assert_eq!(u16_html["canOpenBrowserDesktop"], true, "UTF-16 BOM HTML 允许浏览器打开");
+        assert_eq!(u16_html["openInCategory"], "text", "UTF-16 BOM HTML 归为文本编辑器类");
+
+        let ext_webp_caps = probe("photo_exif.webp");
+        assert_eq!(ext_webp_caps["canPreview"], true, "> 256 KiB 含 EXIF 的 Extended WebP 应可预览");
+        assert_eq!(ext_webp_caps["canOpenBrowserDesktop"], true);
+        assert_eq!(ext_webp_caps["canOpenBrowserAndroid"], true);
+        assert_eq!(probe("bad_vp8l_size.webp")["canPreview"], false, "chunk_size=0 的畸形 VP8L 须拒判");
+        assert_eq!(probe("bad_vp8l_ver.webp")["canPreview"], false, "version_number!=0 的畸形 VP8L 须拒判");
+
+        assert_eq!(probe("nul.csv")["canPreview"], false, "含 NUL 的 CSV 不可预览");
+        assert_eq!(probe("nul.csv")["openInCategory"], "nonText", "含 NUL 的 CSV 不归为文本类");
+        assert_eq!(probe("nul.svg")["canPreview"], false, "含 NUL 的 SVG 不可预览");
+        assert_eq!(probe("nul.svg")["canOpenBrowserDesktop"], false);
+
+        let ok_png = probe("ok.png");
+        assert_eq!(ok_png["canPreview"], true);
+        assert_eq!(ok_png["canOpenBrowserDesktop"], true);
+        assert_eq!(ok_png["canOpenBrowserAndroid"], true);
+        assert_eq!(ok_png["openInCategory"], "nonText");
+
+        let bad_png = probe("bad.png");
+        assert_eq!(bad_png["canPreview"], false);
+        assert_eq!(bad_png["canOpenBrowserDesktop"], false);
+        assert_eq!(bad_png["canOpenBrowserAndroid"], false);
+
+        let camera_png = probe("camera.png");
+        assert_eq!(camera_png["canPreview"], false, "超 16MP 图片内置解码受限");
+        assert_eq!(camera_png["canOpenBrowserDesktop"], true, "超 16MP 真图仍允许桌面浏览器打开");
+        assert_eq!(camera_png["canOpenBrowserAndroid"], true, "超 16MP 但 <= 4 MiB 真图仍允许 Android 浏览器打开");
+
+        let png_txt = probe("png_as_txt.txt");
+        assert_eq!(png_txt["canPreview"], true);
+        assert_eq!(png_txt["canOpenBrowserDesktop"], false, "非图片后缀桌面 file:// 不误开放浏览器打开");
+        assert_eq!(png_txt["canOpenBrowserAndroid"], true, "Android 按签名下发 image/png");
+
+        let png_svg = probe("png_as_svg.svg");
+        assert_eq!(png_svg["canPreview"], true, "PNG 内容 + .svg 后缀与 inspect() 顺序对齐");
+
+        let png_mp4 = probe("png_as_mp4.mp4");
+        assert_eq!(png_mp4["canPreview"], false, "媒体扩展名优先于位图签名，与 inspect() 顺序对齐");
+        assert_eq!(png_mp4["canOpenBrowserDesktop"], false);
+
+        let over_png = probe("big.png");
+        assert_eq!(over_png["canPreview"], true);
+        assert_eq!(over_png["canOpenBrowserDesktop"], true);
+        assert_eq!(over_png["canOpenBrowserAndroid"], false, "Android 超过 4 MiB 隐藏浏览器打开");
+
+        let safe_svg = probe("safe.svg");
+        assert_eq!(safe_svg["canPreview"], true);
+        assert_eq!(safe_svg["canOpenBrowserDesktop"], true);
+        assert_eq!(safe_svg["canOpenBrowserAndroid"], true);
+        assert_eq!(safe_svg["openInCategory"], "text");
+
+        let xss_svg = probe("xss.svg");
+        assert_eq!(xss_svg["canPreview"], false);
+        assert_eq!(xss_svg["canOpenBrowserDesktop"], false);
+        assert_eq!(xss_svg["canOpenBrowserAndroid"], false);
+        assert_eq!(xss_svg["openInCategory"], "text");
+
+        let pdf = probe("spec.pdf");
+        assert_eq!(pdf["canPreview"], true);
+        assert_eq!(pdf["canOpenBrowserDesktop"], true);
+        assert_eq!(pdf["canOpenBrowserAndroid"], false, "Android WebView 不支持内联 PDF");
+        assert_eq!(pdf["openInCategory"], "nonText");
+
+        let bad_pdf = probe("bad.pdf");
+        assert_eq!(bad_pdf["canPreview"], false);
+        assert_eq!(bad_pdf["canOpenBrowserDesktop"], false);
+
+        let xlsx = probe("report.xlsx");
+        assert_eq!(xlsx["canPreview"], true);
+        assert_eq!(xlsx["canOpenBrowserDesktop"], false);
+        assert_eq!(xlsx["openInCategory"], "nonText");
+
+        let fake_xlsx_caps = probe("fake.xlsx");
+        assert_eq!(fake_xlsx_caps["canPreview"], false, "缺少 _rels/.rels 的伪装 xlsx 应隐藏预览");
+        assert_eq!(probe("huge.docx")["canPreview"], false, "单成员解压超 16 MiB 的 docx 应隐藏预览");
+
+        let utf8_csv = probe("utf8.csv");
+        assert_eq!(utf8_csv["canPreview"], true);
+        assert_eq!(utf8_csv["openInCategory"], "text");
+        assert_eq!(probe("gbk.csv")["canPreview"], false, "4 KiB 后出现非 UTF-8 的 GBK CSV 应隐藏预览");
+        assert_eq!(probe("bad_utf16.csv")["canPreview"], false, "奇数长度坏 UTF-16 CSV 应隐藏预览");
+
+        let zip = probe("bundle.zip");
+        assert_eq!(zip["canPreview"], true);
+        assert_eq!(zip["canOpenBrowserDesktop"], false);
+        assert_eq!(zip["openInCategory"], "nonText");
+
+        let bad_zip = probe("bad.zip");
+        assert_eq!(bad_zip["canPreview"], false);
+
+        let mp4 = probe("demo.mp4");
+        assert_eq!(mp4["canPreview"], true);
+        assert_eq!(mp4["canOpenBrowserDesktop"], false);
+        assert_eq!(mp4["openInCategory"], "nonText");
+
+        for unsupported in ["old.doc", "archive.7z", "setup.exe", "rawbin"] {
+            let caps = probe(unsupported);
+            assert_eq!(caps["exists"], true, "{unsupported}");
+            assert_eq!(caps["canPreview"], false, "{unsupported}");
+            assert_eq!(caps["canOpenBrowserDesktop"], false, "{unsupported}");
+            assert_eq!(caps["canOpenBrowserAndroid"], false, "{unsupported}");
+            assert_eq!(caps["canReveal"], true, "{unsupported}");
+            assert_eq!(caps["canOpenIn"], true, "{unsupported}");
+            assert_eq!(caps["openInCategory"], "nonText", "{unsupported}");
+        }
+
+        let makefile = probe("Makefile");
+        assert_eq!(makefile["canPreview"], true);
+        assert_eq!(makefile["canOpenBrowserDesktop"], false);
+        assert_eq!(makefile["openInCategory"], "text");
+
+        let missing = probe("does-not-exist.html");
+        assert_eq!(missing["exists"], false);
+        assert_eq!(missing["canPreview"], false);
+        assert_eq!(missing["canReveal"], false);
+        assert_eq!(missing["canOpenIn"], false);
+        assert_eq!(missing["openInCategory"], "none");
+    }
+
+    #[tokio::test]
+    async fn ui005_change_can_preview_separates_git_diff_from_disk_presence() {
+        let (_fixture, _state, repo) = fixture_repo().await;
+        let root = &repo.root;
+        let valid_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+            0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T',
+            0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+            0x18, 0xDD, 0x8D, 0xB4,
+            0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let valid_xlsx = office_fixture(&[
+            ("_rels/.rels", "<Relationships/>"),
+            ("[Content_Types].xml", "<Types/>"),
+        ]);
+
+        std::fs::write(root.join("code.ts"), "const a = 1;\n").unwrap();
+        std::fs::write(root.join("logo.png"), valid_png).unwrap();
+        std::fs::write(
+            root.join("icon.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("removed.ts"), "old text\n").unwrap();
+        std::fs::write(root.join("removed.bin"), b"\x00\x01\x02\x03").unwrap();
+        assert!(
+            git_unchecked(root, &["add", "."], 16 * 1024)
+                .await
+                .unwrap()
+                .success
+        );
+        assert!(
+            git_unchecked(
+                root,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "init",
+                ],
+                16 * 1024,
+            )
+            .await
+            .unwrap()
+            .success
+        );
+
+        // 修改文本、把小 SVG 改成超过 4 MiB 的超大 SVG、新增 Office 二进制、删除文本与删除二进制
+        std::fs::write(root.join("code.ts"), "const a = 2;\n").unwrap();
+        std::fs::write(root.join("index.html"), "<!doctype html><p>hi</p>").unwrap();
+        let mut huge_svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg">"#);
+        huge_svg.push_str(&" ".repeat(MAX_IMAGE_BYTES + 64));
+        huge_svg.push_str("</svg>");
+        std::fs::write(root.join("icon.svg"), huge_svg).unwrap();
+        std::fs::write(root.join("sheet.xlsx"), &valid_xlsx).unwrap();
+        std::fs::remove_file(root.join("removed.ts")).unwrap();
+        std::fs::remove_file(root.join("removed.bin")).unwrap();
+
+        assert_eq!(repo.change_can_preview("code.ts", "unstaged").await.unwrap(), true);
+        assert_eq!(
+            repo.change_can_preview("icon.svg", "unstaged").await.unwrap(),
+            false,
+            "SVG 一侧超过 4 MiB 时变更差异预览应返回 false"
+        );
+        assert_eq!(
+            repo.change_can_preview("sheet.xlsx", "untracked").await.unwrap(),
+            false,
+            "变更列表对 Office 二进制不提供差异预览"
+        );
+        assert_eq!(
+            probe_disk_capabilities_json(root, "sheet.xlsx").unwrap()["canPreview"],
+            true,
+            "同一 Office 文件在文件列表中仍可预览"
+        );
+        assert_eq!(
+            repo.change_can_preview("removed.ts", "unstaged").await.unwrap(),
+            true,
+            "已删除文本变更仍可预览 Git 旧侧差异"
+        );
+        assert_eq!(
+            probe_disk_capabilities_json(root, "removed.ts").unwrap()["exists"],
+            false,
+            "已删除文本变更磁盘原件不存在，隐藏 Explorer 与打开方式"
+        );
+        assert_eq!(
+            repo.change_can_preview("removed.bin", "unstaged").await.unwrap(),
+            false,
+            "已删除二进制变更不可预览"
+        );
+
+        // 直接核验 file_capabilities_value 的越界 400 归一化、projectId 屏蔽 Android 浏览器及互斥参数拒绝
+        let web_state = WebState {
+            desktop: false,
+            controller: repo.authorization.controller.clone(),
+            settings: super::super::RemoteAccessSettings::default(),
+        };
+        let device = repo.authorization.device.clone();
+        for bad_path in ["../escape.html", ".git/config"] {
+            let res = file_capabilities_value(
+                &web_state,
+                device.clone(),
+                json!({"threadId": "thread-1", "kind": "file", "path": bad_path}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res["ok"], true, "{bad_path} 应返回 200 空能力避免前端兜底亮出菜单");
+            assert_eq!(res["exists"], false, "{bad_path}");
+            assert_eq!(res["canPreview"], false, "{bad_path}");
+            assert_eq!(res["canOpenBrowserDesktop"], false, "{bad_path}");
+        }
+        let thread_html = file_capabilities_value(
+            &web_state,
+            device.clone(),
+            json!({"threadId": "thread-1", "kind": "file", "path": "index.html"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(thread_html["canOpenBrowserDesktop"], true);
+        assert_eq!(thread_html["canOpenBrowserAndroid"], true);
+        let project_html = file_capabilities_value(
+            &web_state,
+            device.clone(),
+            json!({"projectId": "project-1", "kind": "file", "path": "index.html"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(project_html["canOpenBrowserDesktop"], true);
+        assert_eq!(
+            project_html["canOpenBrowserAndroid"],
+            false,
+            "新建页无 threadId 必须声明 canOpenBrowserAndroid=false"
+        );
+        let bad_param = file_capabilities_value(
+            &web_state,
+            device.clone(),
+            json!({"threadId": "thread-1", "kind": "file", "path": "index.html", "section": "unstaged"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_param.code, 400, "kind=file 不应接受 section 参数");
+        let missing_identity = file_capabilities_value(
+            &web_state,
+            device.clone(),
+            json!({"kind": "change", "section": "unstaged", "path": "../escape.ts"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_identity.code, 400, "缺失 threadId/projectId 时须先于路径校验返回 400");
+
+        // 核验 pathBase="cwd"：支持 file-capabilities 以会话 cwd 为基准解析相对路径，拒绝非法值与 kind="change" 混用
+        let sub_dir = root.join("packages").join("app");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("page.html"), "<!doctype html><p>sub</p>").unwrap();
+        let (resolved_root, resolved_rel) = resolve_file_target_with_base(
+            sub_dir.clone(),
+            &json!({}),
+            "./page.html",
+            false,
+            PathBase::SessionCwd,
+            &repo.authorization,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved_root, *root);
+        assert_eq!(resolved_rel, "packages/app/page.html");
+        let escaped = resolve_file_target_with_base(
+            sub_dir,
+            &json!({}),
+            "../../../outside.html",
+            false,
+            PathBase::SessionCwd,
+            &repo.authorization,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(escaped.code, 400, "pathBase=cwd 仍须拒绝 .. 路径穿越");
+        let cwd_caps = file_capabilities_value(
+            &web_state,
+            device.clone(),
+            json!({"threadId": "thread-1", "kind": "file", "path": "./index.html", "pathBase": "cwd"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cwd_caps["exists"], true);
+        assert_eq!(cwd_caps["canOpenBrowserDesktop"], true);
+        // 同步核验 /api/workspace/preview 与 preview::resolve 剥离 pathBase 后能正常通过 workspace_identity 校验
+        let preview_cwd = preview::read_value(
+            &web_state,
+            device.clone(),
+            json!({"threadId": "thread-1", "path": "./index.html", "pathBase": "cwd"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview_cwd["ok"], true);
+        assert_eq!(preview_cwd["path"], "index.html");
+        let bad_base = file_capabilities_value(
+            &web_state,
+            device.clone(),
+            json!({"threadId": "thread-1", "kind": "file", "path": "index.html", "pathBase": "host"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_base.code, 400, "未知 pathBase 须返回 400");
+        let change_with_base = file_capabilities_value(
+            &web_state,
+            device,
+            json!({"threadId": "thread-1", "kind": "change", "section": "unstaged", "path": "code.ts", "pathBase": "cwd"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(change_with_base.code, 400, "kind=change 不应接受 pathBase");
+    }
+
+    #[test]
+    fn ui005_probe_and_inspect_agree_across_disk_formats() {
+        let dir = fixture_dir();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let valid_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+            0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T',
+            0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+            0x18, 0xDD, 0x8D, 0xB4,
+            0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let mut highres_png = valid_png.to_vec();
+        highres_png[16..20].copy_from_slice(&5000u32.to_be_bytes());
+        highres_png[20..24].copy_from_slice(&4000u32.to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(&highres_png[12..29]);
+        highres_png[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+
+        let mut ext_webp = vec![0u8; 300 * 1024];
+        let riff_len = (ext_webp.len() - 8) as u32;
+        ext_webp[0..4].copy_from_slice(b"RIFF");
+        ext_webp[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        ext_webp[8..12].copy_from_slice(b"WEBP");
+        ext_webp[12..16].copy_from_slice(b"VP8X");
+        ext_webp[16..20].copy_from_slice(&10u32.to_le_bytes());
+        ext_webp[20] = 0x08;
+        ext_webp[24..27].copy_from_slice(&[0x1f, 0x03, 0x00]);
+        ext_webp[27..30].copy_from_slice(&[0x57, 0x02, 0x00]);
+
+        let mut big_ansi_log = b"\x1b[32mINFO\x1b[0m start\n".to_vec();
+        big_ansi_log.resize(MAX_TEXT_BYTES + 256, b'a');
+        let mut utf16_html = vec![0xff, 0xfe];
+        for unit in "<!doctype html><p>hi</p>".encode_utf16() {
+            utf16_html.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut utf16_csv = vec![0xff, 0xfe];
+        for unit in "a,b\n1,2\n".encode_utf16() {
+            utf16_csv.extend_from_slice(&unit.to_le_bytes());
+        }
+        let valid_zip = office_fixture(&[("hello.txt", "world")]);
+        let fake_xlsx = office_fixture(&[("[Content_Types].xml", "<Types/>")]);
+        let huge_docx = office_fixture(&[("word/document.xml", &"x".repeat(16 * 1024 * 1024 + 1))]);
+
+        let cases: &[(&str, &[u8])] = &[
+            ("app.ts", b"export const x = 1;\n"),
+            ("build.log", b"\x1b[32mINFO\x1b[0m ok\n"),
+            ("big_ansi.log", &big_ansi_log),
+            ("index.html", b"<!doctype html><h1>ok</h1>"),
+            ("utf16.html", &utf16_html),
+            ("ok.png", valid_png),
+            ("bad.png", b"not a png"),
+            ("camera.png", &highres_png),
+            ("photo_exif.webp", &ext_webp),
+            ("png_as_txt.txt", valid_png),
+            ("png_as_svg.svg", valid_png),
+            ("png_as_mp4.mp4", valid_png),
+            ("safe.svg", br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>"#),
+            ("xss.svg", br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#),
+            ("nul.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\">\x00</svg>"),
+            ("bad.pdf", b"not a pdf"),
+            ("bundle.zip", &valid_zip),
+            ("bad.zip", b"broken zip"),
+            ("fake.xlsx", &fake_xlsx),
+            ("huge.docx", &huge_docx),
+            ("demo.mp4", b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00"),
+            ("utf8.csv", b"a,b\n1,2\n"),
+            ("utf16.csv", &utf16_csv),
+            ("nul.csv", b"a,b\n1,\x002\n"),
+            ("bad_utf16.csv", &[0xff, 0xfe, b'a', 0x00, b'b']),
+            ("old.doc", b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"),
+            ("setup.exe", b"MZ\x90\x00\x03\x00\x00\x00"),
+            ("Makefile", b"all:\n\techo hi\n"),
+            ("rawbin", b"\x00\x01\x02\x03\x04\x00"),
+        ];
+        for (name, bytes) in cases {
+            std::fs::write(root.join(name), bytes).unwrap();
+            let probed = probe_disk_capabilities_json(&root, name).unwrap();
+            let inspected = preview::inspect_default_for_test(&root, name, true);
+            let inspect_can_preview = match inspected {
+                Ok(value) => {
+                    let kind = value["kind"].as_str().unwrap_or("unsupported");
+                    !matches!(kind, "unsupported" | "binary")
+                        || value["tableTextAvailable"] == true
+                }
+                Err(_) => false,
+            };
+            assert_eq!(
+                probed["canPreview"].as_bool().unwrap(),
+                inspect_can_preview,
+                "probe 与 inspect 结论必须一致: {name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ui005_p0_svg_xml_sandbox_csp_media_path_base_and_root_paths() {
+        // 1. P0：svg_preview_bytes 经真实 XML 解析拦截命名空间脚本、空白事件、动画事件、PI、DTD、外链与恶意样式，同时放行合法 SVG 与官方 logo
+        for malicious in [
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg"><s:script href="pwn.js"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" onload = "alert(1)"><rect width="1" height="1"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><animate onbegin="alert(1)"/></svg>"#,
+            r#"<?xml-stylesheet type="text/xsl" href="evil.xsl"?><svg xmlns="http://www.w3.org/2000/svg"/>"#,
+            r#"<!DOCTYPE svg><svg xmlns="http://www.w3.org/2000/svg"/>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><a href="pwn.html"><rect width="1" height="1"/></a></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.test/a.css);</style></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>@im<!-- -->port "https://evil.test/a.css"; rect{fill:u<!-- -->rl(https://evil.test/x)}</style><rect width="1" height="1"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style><!-- /* -->@import "https://evil.test/a.css"; rect{fill:url(https://evil.test/x)}<!-- */ --></style><rect width="1" height="1"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>@im<!--x-->port "https://evil.test/a.css"; rect{fill:u<!--x-->rl(https://evil.test/x)}</style><rect width="1" height="1"/></svg>"#,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>a{--x:\"\n}b{--y:\"/*\";}rect{fill:url(https://evil.test/leak);}c{--z:\"*/\";}</style><rect width=\"1\" height=\"1\"/></svg>",
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" style='x:url(#");--y:"/*";fill:url(https://evil.test/leak);--z:"*/"'/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:h="http://www.w3.org/1999/xhtml"><h:img srcset="https://evil.test/leak 1x"/></svg>"#,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><style>a{--x:'url("#';}svg{background-image:url(https://evil.test/leak#\");}</style></svg>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><a href="#top" ping="#a https://evil.test/ping-leak"><rect width="1" height="1"/></a></svg>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><style>svg{background-image:url("\80 #x");}</style></svg>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><image href="&#xa0;#x" width="10" height="10"/></svg>"##,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1" style='--a:"/*"; background:url(https://evil.test/leak); --b:"*/"'/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:\75rl(https://evil.test/x)"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>@\69mport "https://evil.test/a.css";</style><rect/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>rect{background-image:image-set("https://evil.test/x.png" 1x)}</style><rect/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.test/x)"/></svg>"#,
+        ] {
+            assert!(
+                svg_preview_bytes("evil.svg", malicious.as_bytes()).is_none(),
+                "恶意 SVG 必须被拦截: {malicious}"
+            );
+        }
+        let xml_decl_svg = br#"<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g"/></defs><rect fill="url(#g)"/></svg>"#;
+        assert!(svg_preview_bytes("ok.svg", xml_decl_svg).is_some());
+        let logo_bytes = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/harness/icons/elves-logo.svg"),
+        )
+        .unwrap();
+        assert!(
+            svg_preview_bytes("elves-logo.svg", &logo_bytes).is_some(),
+            "官方 elves-logo.svg 须通过安全校验"
+        );
+
+        // 2. P0：/api/workspace/view 对 SVG 与 XML 下发严格无脚本 sandbox CSP（不回落至 script-src 'self' 全局策略）
+        let (_dir, _state_dir, repo) = fixture_repo().await;
+        let (state, headers) = fixture_web_state(&repo);
+        let root = &repo.root;
+        std::fs::write(root.join("safe.svg"), xml_decl_svg).unwrap();
+        std::fs::write(
+            root.join("unsafe.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+        )
+        .unwrap();
+        assert!(local_browser_file_url(root, "safe.svg").is_ok(), "安全 SVG 允许桌面浏览器打开");
+        assert_eq!(
+            local_browser_file_url(root, "unsafe.svg").unwrap_err().code,
+            422,
+            "local_browser_file_url 须在服务端二次拦截含脚本的不安全 SVG"
+        );
+        std::fs::write(
+            root.join("doc.xml"),
+            r#"<html xmlns="http://www.w3.org/1999/xhtml"><script src="pwn.js"/></html>"#,
+        )
+        .unwrap();
+        for (file, expected_mime) in [("safe.svg", "image/svg+xml"), ("doc.xml", "application/xml; charset=utf-8")] {
+            let resp = view(
+                State(state.clone()),
+                headers.clone(),
+                AxumPath(("thread-1".to_owned(), file.to_owned())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), axum::http::StatusCode::OK);
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], expected_mime);
+            let csp = resp.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap();
+            assert!(csp.starts_with("sandbox;"), "{file} 必须返回 sandbox CSP: {csp}");
+            assert!(!csp.contains("allow-scripts"), "{file} 严禁 allow-scripts: {csp}");
+            assert!(!csp.contains("allow-same-origin"), "{file} 严禁 allow-same-origin: {csp}");
+            assert!(!csp.contains("script-src"), "{file} 严禁 script-src: {csp}");
+        }
+
+        // 3. P1：带 pathBase="cwd" 预览光栅图并回查注册的 media 资源不返 400/409
+        let valid_png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R',
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+            0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T',
+            0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00,
+            0x18, 0xDD, 0x8D, 0xB4,
+            0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(root.join("shot.png"), valid_png).unwrap();
+        let preview_png = preview::read_value(
+            &state,
+            repo.authorization.device.clone(),
+            json!({"threadId": "thread-1", "path": "./shot.png", "pathBase": "cwd"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview_png["ok"], true);
+        assert_eq!(preview_png["kind"], "picture");
+        let resource = preview_png["resource"].as_str().unwrap();
+        let media_id = resource.strip_prefix("/api/workspace/media/").unwrap().to_owned();
+        let media_resp = preview::media::content(
+            State(state.clone()),
+            AxumPath(media_id),
+            axum::http::Method::GET,
+            headers.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(media_resp.status(), axum::http::StatusCode::OK);
+
+        // 4. P2：盘符根目录与 \\wsl$\ 仓库根在 project_relative_path 下不误返 403
+        #[cfg(windows)]
+        {
+            let drive_root = Path::new(r"\\?\E:\");
+            let eff = resolve_relative_against_cwd(drive_root, "src/app.ts");
+            assert_eq!(project_relative_path(drive_root, &eff, false).unwrap(), "src/app.ts");
+            let wsl_dollar_root = Path::new(r"\\wsl$\Ubuntu\home\alice\repo");
+            let eff_wsl = resolve_relative_against_cwd(wsl_dollar_root, "src/main.rs");
+            assert_eq!(
+                project_relative_path(wsl_dollar_root, &eff_wsl, false).unwrap(),
+                "src/main.rs"
+            );
+            let wsl_root_only = Path::new(r"\\wsl$\Ubuntu\");
+            assert_eq!(
+                project_relative_path(wsl_root_only, "/index.html", false).unwrap(),
+                "index.html"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let unix_root = Path::new("/");
+            let eff = resolve_relative_against_cwd(unix_root, "src/app.ts");
+            assert_eq!(project_relative_path(unix_root, &eff, false).unwrap(), "src/app.ts");
         }
     }
 }

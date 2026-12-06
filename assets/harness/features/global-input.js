@@ -3,7 +3,7 @@
 import { activeDateTimePicker, closeDateTimePicker } from "../ui/datetime.js";
 import { $ } from "../ui/dom.js";
 import { notice } from "../ui/notice.js";
-import { activePopup, closePopup } from "../ui/popup.js";
+import { activePopup, closePopup, hasPendingPopup } from "../ui/popup.js";
 import {
   WORKSPACE_READER_SELECTOR, dismissOverlaysOutside, dismissUnfocusedOverlays, eventPathNodes,
   handleOverlayEscape, pathMatchesSelector, resolvePaneFromEvent
@@ -106,7 +106,7 @@ export function installBackNavigationHandlers() {
     if (event.defaultPrevented) return;
     const preview = document.querySelector("#image-preview-dialog[open], #video-preview-dialog[open]");
     if (preview) { event.preventDefault(); preview.close(); return; }
-    if (activePopup) { event.preventDefault(); closePopup(true); return; }
+    if (activePopup || hasPendingPopup()) { event.preventDefault(); closePopup(true); return; }
     if (activeDateTimePicker) { event.preventDefault(); closeDateTimePicker({ restoreFocus: true, revert: true }); return; }
     if (sideCreationView && !document.querySelector("dialog[open]")) {
       event.preventDefault(); requestSideCreationBack(); return;

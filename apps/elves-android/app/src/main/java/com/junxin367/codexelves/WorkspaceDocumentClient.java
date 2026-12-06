@@ -6,9 +6,15 @@ import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.net.Proxy;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -62,33 +68,94 @@ final class WorkspaceDocumentClient implements AutoCloseable {
             .callTimeout(60, TimeUnit.SECONDS).build();
     }
 
-    static boolean isWorkspaceDocument(String serviceOrigin, String target) {
+    record ParsedWorkspacePath(String threadId, String leading, List<String> segments) {
+        String displayFilePath() {
+            String prefix = "%2F%2F".equals(leading) ? "//" : "%2F".equals(leading) ? "/" : "";
+            return prefix + String.join("/", segments);
+        }
+    }
+
+    static ParsedWorkspacePath parseWorkspaceRawPath(String rawPath) {
+        String prefix = "/api/workspace/view/";
+        if (rawPath == null || !rawPath.startsWith(prefix)) return null;
+        String rest = rawPath.substring(prefix.length());
+        int slash = rest.indexOf('/');
+        if (slash <= 0 || slash == rest.length() - 1) return null;
+        String threadId = rest.substring(0, slash);
+        if (!threadId.matches("[A-Za-z0-9_-]{1,120}")) return null;
+        String rawTail = rest.substring(slash + 1);
+        // 保留 WSL UNC（%2F%2F）与 Linux 绝对路径（%2F）的前导编码斜杠，避免 URI.getPath() 先解码产生空段而被误拒。
+        String leading = "";
+        if (rawTail.regionMatches(true, 0, "%2F%2F", 0, 6)) {
+            leading = "%2F%2F";
+            rawTail = rawTail.substring(6);
+        } else if (rawTail.regionMatches(true, 0, "%2F", 0, 3)) {
+            leading = "%2F";
+            rawTail = rawTail.substring(3);
+        }
+        if (rawTail.isEmpty()) return null;
+        String[] parts = rawTail.split("/", -1);
+        List<String> segments = new ArrayList<>(parts.length);
+        for (String part : parts) {
+            String decoded = decodeSegment(part);
+            if (decoded == null || decoded.isEmpty() || ".".equals(decoded) || "..".equals(decoded)
+                || decoded.indexOf('/') >= 0 || decoded.indexOf('\\') >= 0
+                || decoded.matches("(?s).*[\\x00-\\x1f\\x7f].*")) return null;
+            segments.add(decoded);
+        }
+        return new ParsedWorkspacePath(threadId, leading, Collections.unmodifiableList(segments));
+    }
+
+    static ParsedWorkspacePath parseWorkspaceUrl(String serviceOrigin, String target) {
         try {
             URI origin = new URI(serviceOrigin), uri = new URI(target);
-            String prefix = "/api/workspace/view/", path = uri.getPath();
-            if (!sameOrigin(origin, uri) || uri.getRawUserInfo() != null || uri.getRawQuery() != null
-                || path == null || !path.startsWith(prefix)) return false;
-            String rest = path.substring(prefix.length());
-            int slash = rest.indexOf('/');
-            if (slash <= 0 || slash == rest.length() - 1
-                || !rest.substring(0, slash).matches("[A-Za-z0-9_-]{1,120}")) return false;
-            for (String part : rest.substring(slash + 1).split("/", -1)) {
-                if (part.isEmpty() || ".".equals(part) || "..".equals(part)
-                    || part.matches("(?s).*[\\\\\\x00-\\x1f\\x7f].*")) return false;
+            if (!sameOrigin(origin, uri) || uri.getRawUserInfo() != null || uri.getRawQuery() != null) return null;
+            return parseWorkspaceRawPath(uri.getRawPath());
+        } catch (Exception invalid) { return null; }
+    }
+
+    static String decodeSegment(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        ByteArrayOutputStream out = new ByteArrayOutputStream(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (ch == '%') {
+                if (i + 2 >= raw.length()) return null;
+                int hi = Character.digit(raw.charAt(i + 1), 16);
+                int lo = Character.digit(raw.charAt(i + 2), 16);
+                if (hi < 0 || lo < 0) return null;
+                out.write((hi << 4) | lo);
+                i += 2;
+            } else {
+                // 按码点编码未转义字符，避免拆断增补平面 Unicode（如 Emoji 代理对）。
+                int cp = raw.codePointAt(i);
+                byte[] utf8 = new String(Character.toChars(cp)).getBytes(StandardCharsets.UTF_8);
+                out.write(utf8, 0, utf8.length);
+                i += Character.charCount(cp) - 1;
             }
-            return true;
-        } catch (Exception invalid) { return false; }
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(out.toByteArray()))
+                .toString();
+        } catch (CharacterCodingException invalid) {
+            return null;
+        }
+    }
+
+    static boolean isWorkspaceDocument(String serviceOrigin, String target) {
+        return parseWorkspaceUrl(serviceOrigin, target) != null;
     }
 
     static boolean matches(String serviceOrigin, String approvedUrl, String target,
         String method, boolean mainFrame) {
-        if (!mainFrame || !"GET".equals(method) || approvedUrl == null
-            || !isWorkspaceDocument(serviceOrigin, approvedUrl)
-            || !isWorkspaceDocument(serviceOrigin, target)) return false;
-        try {
-            // 片段不参与 HTTP 文件身份；百分号编码的等价路径仍是同一原生批准的文件。
-            return new URI(approvedUrl).getPath().equals(new URI(target).getPath());
-        } catch (Exception invalid) { return false; }
+        if (!mainFrame || !"GET".equals(method) || approvedUrl == null) return false;
+        ParsedWorkspacePath approved = parseWorkspaceUrl(serviceOrigin, approvedUrl);
+        ParsedWorkspacePath actual = parseWorkspaceUrl(serviceOrigin, target);
+        // 片段不参与 HTTP 文件身份；直接按 (threadId, leading, segments) 结构化比对，避免段内 %2F 与前导 %2F 拼接碰撞。
+        return approved != null && approved.equals(actual);
     }
 
     private static boolean sameOrigin(URI first, URI second) {
@@ -170,9 +237,13 @@ final class WorkspaceDocumentClient implements AutoCloseable {
                     headers.put(name, String.join(", ", response.headers(name)));
                 }
                 stage = "document-policy";
-                if ("text/html".equals(mime)
-                    && !hasIsolatedHtmlPolicy(response.headers("Content-Security-Policy")))
+                List<String> cspHeaders = response.headers("Content-Security-Policy");
+                if (("text/html".equals(mime) || "application/xhtml+xml".equals(mime))
+                    && !hasIsolatedHtmlPolicy(cspHeaders))
                     throw new IOException("电脑端尚未提供工作区 HTML 隔离策略，请更新后重试");
+                if (("image/svg+xml".equals(mime) || "application/xml".equals(mime) || "text/xml".equals(mime))
+                    && !hasSandboxedNonScriptPolicy(cspHeaders))
+                    throw new IOException("电脑端尚未提供工作区 SVG/XML 无脚本隔离策略，请更新后重试");
                 stage = "document-authorization";
                 checkCurrent(expected, stillAuthorized);
                 return new Document(response.code(), response.message().isEmpty() ? "Response" : response.message(),
@@ -198,6 +269,21 @@ final class WorkspaceDocumentClient implements AutoCloseable {
             Thread.currentThread().interrupt();
             throw new InterruptedIOException("文件资源读取已中断");
         }
+    }
+
+    private static boolean hasSandboxedNonScriptPolicy(java.util.List<String> values) {
+        for (String value : values) {
+            for (String policy : value.split(",")) {
+                for (String directive : policy.split(";")) {
+                    String normalized = directive.trim().toLowerCase(Locale.ROOT);
+                    if (!normalized.matches("sandbox(?:\\s.*)?")) continue;
+                    List<String> tokens = java.util.Arrays.asList(normalized.split("\\s+"));
+                    if (!tokens.contains("allow-same-origin") && !tokens.contains("allow-scripts")) return true;
+                    break;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean hasIsolatedHtmlPolicy(java.util.List<String> values) {

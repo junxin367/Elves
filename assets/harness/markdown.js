@@ -744,25 +744,21 @@ export function settleMessageImage(image) {
 }
 
 let localFileMenuTrigger = null;
+let cancelPendingLocalFileMenu = null;
 
 function closeLocalFileMenu() {
+  cancelPendingLocalFileMenu?.();
+  cancelPendingLocalFileMenu = null;
   if (localFileMenuTrigger && activePopup?.trigger === localFileMenuTrigger) closePopup();
   localFileMenuTrigger = null;
 }
 
-function showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptions, allowFilename }) {
+function showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename }) {
   const reference = localFileReference(link.dataset.localFilePath, true, allowFilename);
   if (!reference) return;
   closeLocalFileMenu();
   const path = reference.path;
   const line = Number(link.dataset.localFileLine) || reference.line || null;
-  // 正文菜单由所属会话提供文件操作，复用通用弹层的 Open in 子菜单、键盘与边缘避让；文件预览页保留原操作。
-  link.menuOptions = getMenuOptions ? getMenuOptions(path, line) : [
-    { value: "openFile", label: "文件", icon: "folder", disabled: typeof openFile !== "function",
-      action: () => openFile(path, line) },
-    { value: "openBrowser", label: "浏览器", icon: "globe", disabled: typeof openBrowser !== "function",
-      action: () => openBrowser(path, line) }
-  ];
   link.popupClassName = "local-file-reference-popup thread-row-popup";
   // 按方案 B 统一紧凑右键下限 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH）并按内容自适应：
   // 本机含“在 File Explorer 打开”自然撑开容纳，远程端仅 3 项不再被 240px 下限空拉；打开方式子菜单沿用 178px。
@@ -770,11 +766,24 @@ function showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptio
   link.popupAutoWidth = true;
   const label = link.querySelector(".message-file-label")?.textContent.trim();
   link.setAttribute("aria-label", `文件引用操作：${label ? `${label}（${path}）` : path}`);
+  // 正文菜单由所属会话提供文件操作，支持异步探测文件能力后再展开（不闪现不适用项）；文件预览页保留原操作。
+  if (typeof openContextMenu === "function") {
+    cancelPendingLocalFileMenu = openContextMenu(link, path, line, position, () => {
+      localFileMenuTrigger = link;
+    }) || null;
+    return;
+  }
+  link.menuOptions = getMenuOptions ? getMenuOptions(path, line) : [
+    { value: "openFile", label: "文件", icon: "folder", disabled: typeof openFile !== "function",
+      action: () => openFile(path, line) },
+    { value: "openBrowser", label: "浏览器", icon: "globe", disabled: typeof openBrowser !== "function",
+      action: () => openBrowser(path, line) }
+  ];
   localFileMenuTrigger = link;
   openPopup(link, { position });
 }
 
-export function bindLocalFileReferences(root, { openFile, openBrowser, getMenuOptions, allowFilename = false } = {}) {
+export function bindLocalFileReferences(root, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename = false } = {}) {
   if (!root?.querySelectorAll) return;
   for (const link of root.querySelectorAll("a[data-local-file-path]")) {
     // 同时拦住缓存或其他渲染入口留下的纯文件名，不能只依赖 Markdown 新渲染结果。
@@ -784,6 +793,7 @@ export function bindLocalFileReferences(root, { openFile, openBrowser, getMenuOp
     // 正文使用现有文档图标，清洗后再插入；文件预览文档内的链接沿用原样式。
     if (link.classList.contains("message-file-reference")) link.prepend(icon("document"));
     let press = null;
+    let lastLongPressOpenedAt = 0;
     const cancel = suppress => {
       if (!press) return;
       clearTimeout(press.timer);
@@ -803,9 +813,10 @@ export function bindLocalFileReferences(root, { openFile, openBrowser, getMenuOp
         timer: setTimeout(() => {
           if (press !== current || !link.isConnected) return;
           current.opened = true;
-          link.dataset.localFileClickSuppressedUntil = String(Date.now() + 1200);
+          lastLongPressOpenedAt = Date.now();
+          link.dataset.localFileClickSuppressedUntil = String(lastLongPressOpenedAt + 1200);
           event.preventDefault();
-          showLocalFileMenu(link, { x: current.x, y: current.y }, { openFile, openBrowser, getMenuOptions, allowFilename });
+          showLocalFileMenu(link, { x: current.x, y: current.y }, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
         }, 500)
       };
     });
@@ -825,8 +836,10 @@ export function bindLocalFileReferences(root, { openFile, openBrowser, getMenuOp
     link.addEventListener("contextmenu", event => {
       event.preventDefault();
       event.stopPropagation();
+      const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;
       cancel(true);
-      showLocalFileMenu(link, { x: event.clientX, y: event.clientY }, { openFile, openBrowser, getMenuOptions, allowFilename });
+      if (alreadyOpened) return;
+      showLocalFileMenu(link, { x: event.clientX, y: event.clientY }, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
     });
     link.addEventListener("keydown", event => {
       if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
@@ -834,7 +847,7 @@ export function bindLocalFileReferences(root, { openFile, openBrowser, getMenuOp
       event.stopPropagation();
       cancel(true);
       const rect = link.getBoundingClientRect();
-      showLocalFileMenu(link, { x: rect.left, y: rect.bottom + 6 }, { openFile, openBrowser, getMenuOptions, allowFilename });
+      showLocalFileMenu(link, { x: rect.left, y: rect.bottom + 6 }, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
     });
     link.addEventListener("click", event => {
       if (event.button > 0) return;
@@ -852,10 +865,17 @@ export function bindLocalFileReferences(root, { openFile, openBrowser, getMenuOp
       closeLocalFileMenu();
       const line = Number(link.dataset.localFileLine) || reference.line || null;
       try {
-        // 用户要求能触发文件右键菜单的引用左键默认“打开文件”；点击时复用同一菜单动作及禁用、会话和授权校验。
+        // 用户要求（UI-005 方案 A）：能触发文件右键菜单的引用左键始终尝试“打开文件”；
+        // 若右键菜单返回了 openFile 项，复用其动作与禁用、会话和授权校验；
+        // 若 openFile 仅因格式不可预览被右键菜单隐藏（且菜单非全禁用/归属失效），仍回调 openFile 进入文件页展示“暂不支持预览此文件”提示，避免左键点死。
         if (getMenuOptions) {
-          const option = getMenuOptions(reference.path, line)?.find(option => option.value === "openFile");
-          if (option && !option.disabled) void option.action?.();
+          const items = getMenuOptions(reference.path, line) || [];
+          const option = items.find(item => item.value === "openFile");
+          if (option) {
+            if (!option.disabled) void option.action?.();
+          } else if (typeof openFile === "function" && items.some(item => !item.disabled)) {
+            void openFile(reference.path, line);
+          }
         } else void openFile?.(reference.path, line);
       } catch {}
     });

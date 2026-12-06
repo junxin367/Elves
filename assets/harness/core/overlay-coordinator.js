@@ -5,7 +5,7 @@
 // 3. 统一 Esc 消费优先级与右侧容器常量，避免多处硬编码选择器与 stopPropagation 治标。
 
 import { activeDateTimePicker, closeDateTimePicker, isDateTimeOwnedPopup } from "../ui/datetime.js";
-import { activePopup, closePopup } from "../ui/popup.js";
+import { activePopup, cancelPendingPopup, closePopup, hasPendingPopup, pendingPopup } from "../ui/popup.js";
 import { conversationPaneFromNode } from "./pane-registry.js";
 
 export const WORKSPACE_READER_SELECTOR = ".workspace-reader";
@@ -179,27 +179,52 @@ export function getOpenOverlaySnapshot() {
   return list;
 }
 
-// 注册内建的 document.body 级全局弹层与日期选择器，归属按触发器动态推导，杜绝面板普通 closeMenus 误杀。
+// 注册内建的 document.body 级全局弹层与日期选择器，归属按触发器动态推导，杜绝面板普通 closeMenus 误杀；
+// 同时纳入 pendingPopup（<=180ms 能力探测等待窗），使 Esc 与外部点击由本协调器单一仲裁。
 registerOverlay({
   id: "global-popup",
   kind: "popup",
   escPriority: 20,
-  getOwnerPaneId: () => resolveOverlayOwnerPaneId(activePopup?.trigger),
-  isOpen: () => !!activePopup,
-  containsPath: path => pathContainsNode(path, activePopup?.node) || pathContainsNode(path, activePopup?.trigger),
+  getOwnerPaneId: () => resolveOverlayOwnerPaneId(activePopup?.trigger || pendingPopup?.trigger),
+  isOpen: () => !!activePopup || hasPendingPopup(),
+  containsPath: path => (!!activePopup
+    && (pathContainsNode(path, activePopup.node) || pathContainsNode(path, activePopup.trigger)))
+    || (hasPendingPopup() && pathContainsNode(path, pendingPopup?.trigger)),
   close: (reason, event, options = {}) => {
-    if (!activePopup) return false;
-    if (reason === "escape") {
-      // 展开二级子菜单且按键落在当前弹层内时放行给 ui/popup.js 仅关闭子菜单，保留父菜单。
-      if (activePopup.submenu && activePopup.node?.contains?.(event?.target)) return false;
-      event?.preventDefault?.();
-      if (options?.capture) event?.stopImmediatePropagation?.();
-      else event?.stopPropagation?.();
-      closePopup(true);
+    if (activePopup) {
+      if (reason === "escape") {
+        // 展开二级子菜单且按键落在当前弹层内时放行给 ui/popup.js 仅关闭子菜单，保留父菜单。
+        if (activePopup.submenu && activePopup.node?.contains?.(event?.target)) return false;
+        event?.preventDefault?.();
+        if (options?.capture) event?.stopImmediatePropagation?.();
+        else event?.stopPropagation?.();
+        closePopup(true);
+        return true;
+      }
+      closePopup(false);
       return true;
     }
-    closePopup(false);
-    return true;
+    if (hasPendingPopup()) {
+      const trigger = pendingPopup?.trigger;
+      if (reason === "escape") {
+        const openDialog = typeof document !== "undefined" && typeof document.querySelector === "function"
+          ? document.querySelector("dialog[open]") : null;
+        const occludedByExternalDialog = !!openDialog && !trigger?.closest?.("dialog[open]");
+        cancelPendingPopup();
+        // 等待窗内按 Esc 只取消待展开菜单并消费本次事件，避免穿透收起右侧面板或退出关联会话；
+        // 若已被外部模态框遮挡则放行给模态框自身。
+        if (!occludedByExternalDialog) {
+          event?.preventDefault?.();
+          if (options?.capture) event?.stopImmediatePropagation?.();
+          else event?.stopPropagation?.();
+          return true;
+        }
+        return false;
+      }
+      cancelPendingPopup();
+      return true;
+    }
+    return false;
   }
 });
 

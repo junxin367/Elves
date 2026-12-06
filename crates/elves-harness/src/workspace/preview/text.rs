@@ -6,13 +6,22 @@ pub(super) enum Encoding {
     Utf16(bool),
 }
 pub(super) fn encoding(prefix: &[u8]) -> Option<Encoding> {
+    encoding_for(prefix, "")
+}
+
+pub(super) fn encoding_for(prefix: &[u8], ext: &str) -> Option<Encoding> {
     if prefix.starts_with(&[0xff, 0xfe]) {
         return Some(Encoding::Utf16(true));
     }
     if prefix.starts_with(&[0xfe, 0xff]) {
         return Some(Encoding::Utf16(false));
     }
-    if prefix.iter().any(|&b| b < 0x20 && !matches!(b, 9..=13)) {
+    // 构建/运行日志常见 ANSI 颜色转义（0x1b ESC），> 4 MiB .log 须与 <= 4 MiB log_preview_text 一致放行 ESC。
+    let allow_esc = ext.eq_ignore_ascii_case("log");
+    if prefix
+        .iter()
+        .any(|&b| b < 0x20 && !matches!(b, 9..=13) && !(allow_esc && b == 0x1b))
+    {
         return None;
     }
     if std::str::from_utf8(prefix).is_err_and(|e| e.error_len().is_some()) {
@@ -23,6 +32,20 @@ pub(super) fn encoding(prefix: &[u8]) -> Option<Encoding> {
     } else {
         0
     }))
+}
+
+pub(super) fn can_read_initial_window(
+    f: &mut File,
+    size: u64,
+    enc: Encoding,
+    ext: &str,
+) -> Result<bool, ApiError> {
+    let default_window = Window::default();
+    match window(f, size, enc, ext, &default_window) {
+        Ok(_) => Ok(true),
+        Err(error) if error.code == 422 => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 // 用户要求大文本不按总大小拒读；前进用上一段 end，后退用 start，避免跨字符重复或遗漏。

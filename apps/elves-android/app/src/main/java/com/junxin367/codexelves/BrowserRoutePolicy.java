@@ -161,6 +161,8 @@ final class BrowserRoutePolicy {
         String text = input.trim();
         return text.matches("(?i)^[a-z]:[\\\\/].*")
             || text.startsWith("\\\\")
+            || text.startsWith("//")
+            || (text.startsWith("/") && text.length() > 1)
             || text.matches("(?i)^file:(//)?[^\\s].*");
     }
 
@@ -189,21 +191,35 @@ final class BrowserRoutePolicy {
         String path = input.trim().replace('\\', '/');
         if (path.matches("(?i)^file:(//)?[^\\s].*")) {
             Uri uri = Uri.parse(path);
-            if (uri.getHost() != null && !"localhost".equalsIgnoreCase(uri.getHost()))
+            String host = uri.getHost();
+            // AOSP Uri.parse("file:///...") 会将空 authority 解析为 ""（非 null），仅拒绝显式非 localhost 主机。
+            if (host != null && !host.isEmpty() && !"localhost".equalsIgnoreCase(host))
                 throw new IllegalArgumentException("本地文件地址无效");
-            path = uri.getPath() == null ? "" : uri.getPath();
+            path = uri.isOpaque()
+                ? (uri.getSchemeSpecificPart() == null ? "" : uri.getSchemeSpecificPart())
+                : (uri.getPath() == null ? "" : uri.getPath());
         }
         if (path.startsWith("/") && path.length() > 2 && path.charAt(2) == ':')
             path = path.substring(1);
-        String[] segments = path.split("/");
+        // 与前端 localFileBrowserUrl 一致：保留 WSL UNC（// -> %2F%2F）与 Linux 绝对路径（/ -> %2F）的前导编码。
+        String leading = "";
+        if (path.startsWith("//")) {
+            leading = "%2F%2F";
+            path = path.substring(2);
+        } else if (path.startsWith("/")) {
+            leading = "%2F";
+            path = path.substring(1);
+        }
+        String[] segments = path.split("/", -1);
         if (segments.length == 0 || path.isEmpty()) throw new IllegalArgumentException("本地文件地址无效");
         StringBuilder encoded = new StringBuilder(origin)
-            .append("/api/workspace/view/").append(encodeSegment(threadId));
+            .append("/api/workspace/view/").append(encodeSegment(threadId)).append('/').append(leading);
         boolean hasSegment = false;
         for (String segment : segments) {
             if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment))
                 throw new IllegalArgumentException("本地文件地址无效");
-            encoded.append('/').append(encodeSegment(segment));
+            if (hasSegment) encoded.append('/');
+            encoded.append(encodeSegment(segment));
             hasSegment = true;
         }
         if (!hasSegment) throw new IllegalArgumentException("本地文件地址无效");
@@ -216,19 +232,11 @@ final class BrowserRoutePolicy {
         if (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme()))
             return null;
         if (uri.getQuery() != null || uri.getFragment() != null) return null;
-        String path = uri.getPath();
-        String prefix = "/api/workspace/view/";
-        if (path == null || !path.startsWith(prefix)) return null;
-        String rest = path.substring(prefix.length());
-        int separator = rest.indexOf('/');
-        if (separator <= 0 || separator == rest.length() - 1) return null;
-        String threadId = rest.substring(0, separator);
-        String file = rest.substring(separator + 1);
-        if (!threadId.matches("[A-Za-z0-9_-]{1,120}")
-            || file.isEmpty() || file.contains("\\")
-            || java.util.Arrays.stream(file.split("/"))
-                .anyMatch(part -> part.isEmpty() || ".".equals(part) || "..".equals(part))) return null;
-        return new String[]{threadId, file};
+        // 与 WorkspaceDocumentClient 共用原始编码路径解析，支持前导 %2F / %2F%2F（WSL/Linux 绝对路径）。
+        WorkspaceDocumentClient.ParsedWorkspacePath parsed =
+            WorkspaceDocumentClient.parseWorkspaceRawPath(uri.getEncodedPath());
+        if (parsed == null) return null;
+        return new String[]{parsed.threadId(), parsed.displayFilePath()};
     }
 
     private static String encodeSegment(String value) {

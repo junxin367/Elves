@@ -13,7 +13,9 @@ import { closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import { closeComposerMenus, loadSidebar, mutate, reloadThread, renderSidebar, saveSharedSettings } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { connected, session, sidebar } from "../../core/state.js";
-import { buildFileContextMenuOptions, openLocalFileInBrowser, resolveFileCopyPaths } from "../local-files.js";
+import {
+  buildFileContextMenuOptions, openLocalFileInBrowser, openPopupWithFileCapabilities, resolveFileCopyPaths
+} from "../local-files.js";
 import { recoveryGeneration } from "../composer/drafts.js";
 import { normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { fileOpenInMenu } from "../session/open-in.js";
@@ -258,8 +260,9 @@ export async function changeSidebar(payload) {
   }
 }
 export function openWorkspaceFileContextMenu(event, preview, context) {
-  // 用户要求文件、变更右键菜单使用会话同款右键菜单（本机桌面端含“独立窗口打开”和本机应用项；远程 PC、手机、PWA 与 Android 仅保留打开文件、浏览器打开、复制路径、复制相对路径，无独立窗口）。
-  const { root = "", repositoryRoot = "", open: openItem = null, ...previewTarget } = preview || {};
+  // 用户要求（UI-005）：文件、变更与会话正文共用同款右键菜单，按真实文件能力与场景隐藏不适用项（不置灰占位）；
+  // 本机桌面端含“独立窗口打开”和本机应用项；远程 PC、手机、PWA 与 Android 移除独立窗口、Explorer 与打开方式。
+  const { root = "", repositoryRoot = "", status = "", size = null, open: openItem = null, ...previewTarget } = preview || {};
   const target = normalizeWorkspacePreview({ ...previewTarget, ...(context?.threadId ? { threadId: context.threadId }
     : context?.creating && context?.projectId ? { projectId: context.projectId } : {}) });
   const trigger = event?.currentTarget;
@@ -316,9 +319,14 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
   trigger.popupClassName = "workspace-file-context-popup local-file-reference-popup thread-row-popup";
   trigger.popupWidth = 112;
   trigger.popupAutoWidth = true;
-  trigger.menuOptions = typeof buildFileContextMenuOptions === "function"
+  const buildOptions = capabilities => (typeof buildFileContextMenuOptions === "function"
     ? buildFileContextMenuOptions({
       valid: owns(),
+      path: target.path,
+      kind: target.kind,
+      status,
+      size: Number.isFinite(size) ? size : null,
+      capabilities,
       canOpenFile: typeof openItem === "function",
       onOpenFile: () => { if (owns()) openItem?.(); },
       showIndependentWindow,
@@ -331,7 +339,10 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
       canOpenBrowser,
       onOpenBrowser: () => {
         if (!owns() || !canOpenBrowser || typeof openLocalFileInBrowser !== "function") return;
-        void openLocalFileInBrowser(servicePath, target.threadId || null, target.projectId || null);
+        // Android 内置浏览器直接走 /api/workspace/view/<threadId>/<path>；文件树与变更列表的 relativePath 已相对工作区根，
+        // 避免 WSL 下拼接 //wsl.localhost/... 产生前导 %2F%2F。
+        const browserPath = isAndroidContainer() ? (relativePath || target.path) : servicePath;
+        void openLocalFileInBrowser(browserPath, target.threadId || null, target.projectId || null);
       },
       opening,
       fullPath,
@@ -352,8 +363,33 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
         action: () => { if (owns() && typeof copyText === "function") void copyText(fullPath); } },
       { value: "copyRelativePath", label: "复制相对路径", icon: "copy", disabled: !relativePath,
         action: () => { if (owns() && typeof copyText === "function") void copyText(relativePath); } }
-    ];
-  openPopup(trigger, { position: event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null });
+    ]);
+  const position = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
+  const probePath = target.kind === "change" ? target.path : servicePath;
+  const probe = (target.threadId || target.projectId) && probePath
+    ? {
+      cacheKey: JSON.stringify([
+        context.cacheScope || "", context.deviceId || "",
+        target.threadId || "", target.projectId || "",
+        target.kind, target.repository || "", target.section || "",
+        status, Number.isFinite(size) ? size : null, probePath
+      ]),
+      payload: {
+        ...(target.threadId ? { threadId: target.threadId } : { projectId: target.projectId }),
+        kind: target.kind,
+        path: probePath,
+        ...(target.kind === "change"
+          ? { section: target.section, ...(target.repository ? { repository: target.repository } : {}) }
+          : {})
+      }
+    }
+    : null;
+  if (typeof openPopupWithFileCapabilities === "function") {
+    openPopupWithFileCapabilities({ trigger, position, owns, buildOptions, probe });
+  } else {
+    trigger.menuOptions = buildOptions(null);
+    openPopup(trigger, { position });
+  }
 }
 function independentWindowAvailable(method) {
   // 会话行与文件／变更菜单都只接受已获服务端确认的本机工作区，不以浏览器弹窗代替原生窗口。

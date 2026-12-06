@@ -203,7 +203,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   const navigationVersion = setRelatedSelectionVersion(relatedSelectionVersion + 1);
   stopGoalLiveTimer();
   cancelMessageEdit({ focus: false });
-  if (closeSidebar) closePopup();
+  closePopup();
   rememberDraft();
   if (!force) rememberTranscript({ retainView: true, deferPersist: true,
     retainRelatedParent: !!nextRelatedView
@@ -383,6 +383,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (mainReadPromise) await mainReadPromise;
 }
 export function showWelcome({ startNew = true, clearHash = false } = {}) {
+  closePopup();
   setRelatedSelectionVersion(relatedSelectionVersion + 1);
   finishRelatedSessionExit();
   setRelatedSessionView(null); setRelatedReturnTranscript(null); sessionMenu?.close(); syncRelatedSessionLayout();

@@ -532,8 +532,17 @@ pub(super) fn register(
     scope: (PathBuf, String),
     value: &Value,
 ) -> Result<String, ApiError> {
-    let mut identity = crate::workspace_identity(base)?;
+    // 剥离 pathBase 后经 workspace_identity 核验身份键白名单，再将其回填到 lease.identity，
+    // 确保子目录会话带 pathBase="cwd" 预览图片/视频时不会触发 400，且后续 /media 与 /poster 回查不返 409。
+    let mut cleaned = base.clone();
+    if let Some(obj) = cleaned.as_object_mut() {
+        obj.remove("pathBase");
+    }
+    let mut identity = crate::workspace_identity(&cleaned)?;
     identity["path"] = base["path"].clone();
+    if let Some(path_base) = base.get("pathBase") {
+        identity["pathBase"] = path_base.clone();
+    }
     let key = Lease {
         owner: owner(auth),
         desktop: state.desktop,

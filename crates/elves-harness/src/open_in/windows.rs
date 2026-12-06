@@ -901,10 +901,8 @@ mod tests {
             .unwrap_or_else(|_| "fileManager".into());
         let root =
             std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
-        let &(target, label) = super::super::TARGETS
-            .iter()
-            .find(|(id, _)| *id == target)
-            .unwrap();
+        let spec = super::super::target_spec(&target).unwrap();
+        let (target, label) = (spec.id, spec.label);
         let executable = find_application(target, &root).expect("目标应用必须已安装");
         eprintln!("检测到 {label}: {}", executable.display());
         let outcome = start_launch(
