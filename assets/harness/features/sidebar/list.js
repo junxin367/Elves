@@ -6,17 +6,18 @@ import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, fitPopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { setSelectOptions } from "../../ui/select.js";
-import { mutate, selectThread } from "../../core/actions.js";
-import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { mutate, reloadThread, selectThread } from "../../core/actions.js";
+import { getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session, setSidebar, sidebar } from "../../core/state.js";
 import { api, promoteReadPriority } from "../api.js";
 import { appearance } from "../appearance/theme.js";
 import { newChatProjectOptions } from "../composer/creation-state.js";
 import { changeCreationProject } from "../composer/new-chat.js";
+import { selectionController } from "../conversation/selection-state.js";
 import { startNewChat } from "../conversation/selection.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope, threadOwnedElsewhere, threadReadOnly } from "../session/capabilities.js";
-import { foregroundReadGeneration, initialAuthenticationRequired } from "../session/connection-state.js";
+import { foregroundReadGeneration, initialAuthenticationRequired, recordRuntimeDiagnostic } from "../session/connection-state.js";
 import { enabledInstanceIds } from "../session/instances.js";
 import { applicationIcon, projectOpenInExplorer, threadOpenInMenu } from "../session/open-in.js";
 import { syncSideThreadUnread } from "../session/related-state.js";
@@ -36,10 +37,33 @@ import {
   setSidebarVersion, sidebarAttentionState, sidebarFilterDeviceId, sidebarReadRefreshSuppressions,
   sidebarRecentDateGroups, sidebarRequest, sidebarTimestamp, sidebarUpdatedAt, sidebarVersion
 } from "./list-state.js";
+import { createSelectedThreadReconciler } from "./selected-thread-reconcile.js";
 import { checkThreadDeletion, deleteSidebarThread, threadDeletionConflict } from "./thread-deletion.js";
 import { sessionStatusPresentation } from "../../session-status.js";
 
 let priorityClearRequest = null;
+const selectedThreadReconciler = createSelectedThreadReconciler();
+
+// 用户要求（AGY-007）：先打开会话、之后才被 CLI 占用时，列表已显示占用，内容区输入区也要同步提示；释放同理，
+// 所有实例共用。用户要求（AGY-008 遗留）：外部 CLI 在已打开的 AGY 会话里继续或回退后，也要静默重读详情，
+// 否则后端不会同步原生转录。内容过期重读目前只开放给 Antigravity：只有它在读取详情时才惰性同步原生转录，
+// 外部变化语义已核对；Codex、Claude 另有各自的变化通道，未验证前不扩大，避免无谓重读。
+// 每次侧栏刷新后调用；判定规则（含防重复重读）见 selected-thread-reconcile.js。
+function reconcileSelectedThread(row) {
+  const state = readMainSessionState(), thread = state.thread;
+  if (!row || !thread || state.creating || state.selectedId !== row.id || thread.id !== row.id) return;
+  const decision = selectedThreadReconciler.evaluate({
+    scope: session?.device.id, id: row.id,
+    row: { externalWriter: row.externalWriter, updatedAt: sidebarTimestamp(row.updatedAt) || null },
+    thread: { id: thread.id, externalWriter: thread.externalWriter },
+    active: isActiveThread(),
+    busy: !!selectionController || !!getMainConversationPane()?.hasInFlightRead?.(),
+    contentReconcile: antigravityThreadId(row.id)
+  });
+  if (!decision.reload) return;
+  recordRuntimeDiagnostic("sidebar.reconcileSelectedThread", { reason: decision.reason });
+  void reloadThread().catch(() => {});
+}
 
 function clientUnreadBadgeAvailable() {
   return typeof window.__CODEX_ELVES_UNREAD_BADGE__?.setCount === "function";
@@ -231,6 +255,7 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
         ...sidebar.pinnedThreads,
         ...(sidebar.projects || []).flatMap(project => project.threads || [])
       ].find(item => item.id === readMainSessionState().selectedId);
+      reconcileSelectedThread(selected);
       if (selected?.hasUnreadTurn && !isActiveThread())
         void markVisibleThreadRead().catch(error => notice(error.message, true));
     } while (request.again && deviceId === session?.device.id && version === sidebarVersion);
