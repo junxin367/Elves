@@ -114,6 +114,9 @@ struct EnvironmentStatus {
 struct ZrokName {
     name: String,
     namespace_token: String,
+    // 用户要求修复名称列表解析：zrok 2 的 reserved 使用 omitempty，缺失表示 false；
+    // 仅对该布尔字段补默认值，仍只允许 reserved=true 的公网名称被复用。
+    #[serde(default)]
     reserved: bool,
 }
 
@@ -1844,7 +1847,10 @@ mod tests {
             (
                 "list",
                 command_success(
-                    r#"[{"name":"codex-elves-test","namespaceToken":"public","reserved":true}]"#,
+                    r#"[
+                        {"name":"temporary-share","namespaceToken":"public"},
+                        {"name":"codex-elves-test","namespaceToken":"public","reserved":true}
+                    ]"#,
                 ),
             ),
         ]);
@@ -1880,6 +1886,14 @@ mod tests {
         for reply in [
             command_failure("permission denied"),
             command_success("invalid json"),
+            command_success(
+                r#"[{"name":"codex-elves-test","namespaceToken":"public","reserved":"true"}]"#,
+            ),
+            command_success(
+                r#"[{"name":"codex-elves-test","namespaceToken":"public","reserved":null}]"#,
+            ),
+            command_success(r#"[{"namespaceToken":"public","reserved":true}]"#),
+            command_success(r#"[{"name":"codex-elves-test","reserved":true}]"#),
             Err(anyhow::anyhow!("无法执行 zrok 命令")),
         ] {
             let commands = ScriptedCommands::new([("list", reply)]);
@@ -1891,6 +1905,44 @@ mod tests {
             );
             commands.assert_calls(&["list"]);
         }
+    }
+
+    #[tokio::test]
+    async fn reserved_name_query_does_not_reuse_or_recreate_non_reserved_name() {
+        for payload in [
+            r#"[{"name":"codex-elves-test","namespaceToken":"public"}]"#,
+            r#"[{"name":"codex-elves-test","namespaceToken":"public","reserved":false}]"#,
+        ] {
+            let commands = ScriptedCommands::new([("list", command_success(payload))]);
+
+            let error =
+                ensure_reserved_name(Path::new("unused-zrok.exe"), "codex-elves-test", &commands)
+                    .await
+                    .unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "该固定公网名称已存在但不是可复用的保留名称"
+            );
+            commands.assert_calls(&["list"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_name_registration_accepts_unrelated_non_reserved_names() {
+        let commands = ScriptedCommands::new([
+            (
+                "list",
+                command_success(r#"[{"name":"temporary-share","namespaceToken":"public"}]"#),
+            ),
+            ("create", command_success("")),
+        ]);
+
+        ensure_reserved_name(Path::new("unused-zrok.exe"), "codex-elves-test", &commands)
+            .await
+            .unwrap();
+
+        commands.assert_calls(&["list", "create"]);
     }
 
     #[tokio::test]
@@ -2569,23 +2621,18 @@ mod tests {
 
     #[test]
     fn selects_only_reserved_codex_elves_public_name() {
-        let names = vec![
-            ZrokName {
-                name: "unrelated".into(),
-                namespace_token: "public".into(),
-                reserved: true,
-            },
-            ZrokName {
-                name: "codex-elves-preview".into(),
-                namespace_token: "private".into(),
-                reserved: true,
-            },
-            ZrokName {
-                name: "codex-elves-junxin367".into(),
-                namespace_token: "public".into(),
-                reserved: true,
-            },
-        ];
+        let names: Vec<ZrokName> = serde_json::from_str(
+            r#"[
+                {"name":"unrelated","namespaceToken":"public","reserved":true},
+                {"name":"codex-elves-preview","namespaceToken":"private","reserved":true},
+                {"name":"codex-elves-temporary","namespaceToken":"public"},
+                {"name":"codex-elves-explicit-false","namespaceToken":"public","reserved":false},
+                {"name":"codex-elves-junxin367","namespaceToken":"public","reserved":true}
+            ]"#,
+        )
+        .unwrap();
+        assert!(!names[2].reserved);
+        assert!(!names[3].reserved);
         assert_eq!(
             select_reserved_name(&names).as_deref(),
             Some("codex-elves-junxin367")
