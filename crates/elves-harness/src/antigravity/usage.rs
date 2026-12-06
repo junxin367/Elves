@@ -51,7 +51,15 @@ pub(super) struct CachedLocalQuotaMetrics {
     scope: String,
     pub(super) checked: Instant,
     pub(super) windows: Value,
+    pub(super) usage_observed_at: u64,
+    pub(super) succeeded: bool,
     pub(super) retained: Option<(u64, Value)>,
+}
+
+struct LocalScanOutcome {
+    metrics: Value,
+    failure_reason: Option<&'static str>,
+    incomplete_windows: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -196,7 +204,10 @@ impl Antigravity {
         let scope = &owner.scope;
         let mut usage = self.quota_snapshots.get(&binding, scope);
         if usage.is_object() {
-            let metrics = if include_local {
+            // 用户确认（AGY-006）：后台正在刷新官方额度（refreshing=true）时，当前 usage 仍为陈旧百分比快照；
+            // 此时仅复用已有缓存明细，避免拿最新转录除以旧百分比污染 lastForecast 并锁死 60 秒本地缓存；
+            // 待后台发布新官方快照后自动失效旧本地缓存，由 5 秒复查以新百分比精确重算。
+            let metrics = if include_local && !refreshing {
                 self.local_quota_usage(&config, &owner, &usage, allow_probe)
                     .await
             } else {
@@ -222,7 +233,7 @@ impl Antigravity {
             usage["accountEmail"] = profile["accountEmail"].clone();
             usage["subscriptionType"] = profile["subscriptionType"].clone();
         }
-        let (failure, retry_after) = {
+        let (failure, official_retry_after) = {
             let cache = self.quota_usage_cache.lock().await;
             cache
                 .get(&instance)
@@ -232,6 +243,26 @@ impl Antigravity {
                     (entry.failure.clone(), retry)
                 })
                 .unwrap_or((Value::Null, None))
+        };
+        // 展开弹层时若本地转录扫盘瞬时失败（官方查询仍成功，不污染 cacheStatus.error），
+        // 将 15 秒本地失败自动退避并入 retryAfterMs，避免弹层保持打开时被迫空等官方 60 秒轮询。
+        let local_retry_after = if include_local && !refreshing && usage.is_object() {
+            self.local_quota_cache
+                .lock()
+                .await
+                .get(&instance)
+                .filter(|entry| {
+                    entry.config == config
+                        && entry.scope == current.scope
+                        && !entry.succeeded
+                })
+                .and_then(local_quota_retry_after_ms)
+        } else {
+            None
+        };
+        let retry_after = match (official_retry_after, local_retry_after) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         };
         let storage_error = self.quota_snapshots.error(&binding);
         let failure = if failure.is_null() { &storage_error } else { &failure };
@@ -667,6 +698,14 @@ impl Antigravity {
             &usage,
             false,
         );
+        // 新完整官方额度快照发布后，令本地消耗缓存的 usage_observed_at 失效（保留 retained 兜底值），
+        // 确保随后的展开或 5 秒复查立即用最新官方百分比重算，不被旧的 60 秒本地缓存锁死。
+        if usage.is_object()
+            && crate::quota_snapshot::complete(&usage)
+            && let Some(local_entry) = self.local_quota_cache.lock().await.get_mut(&instance)
+        {
+            local_entry.usage_observed_at = 0;
+        }
         // 失败也从本次尝试起退避 60 秒；只保留同账号上次成功的数据，不重写原采集时间。
         let retained = if usage.is_object() || !retain_on_error || expected != *scope {
             usage
@@ -758,13 +797,24 @@ impl Antigravity {
     ) -> Value {
         let instance = config.instance_id();
         let scope = &owner.scope;
+        let now = now_ms();
+        let usage_observed_at = usage["observedAtMs"].as_u64().unwrap_or(0);
         // AGY 转录未逐调用标注账号；跨越已知换号/退出时间的窗口不拿旧账号消耗推算新账号额度。
         // 仅跳过已过重置时间的过期窗口；TUI 瞬时超时导致的 historical=true 不应冻结当前活跃窗口的本地消耗统计。
-        let specs = active_local_window_specs(usage, owner.changed_at, now_ms());
-        let windows_sig = serialize_window_specs(&specs);
-        if specs.is_empty() {
-            return Value::Null;
+        let all_unexpired: Vec<ActiveWindowSpec> = collect_active_windows(usage)
+            .into_iter()
+            .filter(|s| s.end_ms > now)
+            .collect();
+        let mut specs = Vec::with_capacity(all_unexpired.len());
+        let mut filtered_windows = Vec::new();
+        for spec in all_unexpired {
+            if spec.start_ms >= owner.changed_at {
+                specs.push(spec);
+            } else {
+                filtered_windows.push(format!("{}:{}", spec.group_id, spec.window_key));
+            }
         }
+        let windows_sig = serialize_window_specs(&specs);
         let lock = self.lock(&format!("quota-local:{instance}")).await;
         let _guard = lock.lock().await;
         let recent = self
@@ -776,27 +826,100 @@ impl Antigravity {
                 cached.config == *config
                     && &cached.scope == scope
                     && cached.windows == windows_sig
-                    && cached.checked.elapsed() < USAGE_REFRESH
+                    && cached.usage_observed_at == usage_observed_at
+                    && cached.checked.elapsed() < local_quota_cache_cooldown(cached)
             });
+        if specs.is_empty() {
+            if !filtered_windows.is_empty() && allow_probe && !recent {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "antigravity.quota_local_windows_filtered",
+                    json!({
+                        "instanceId": instance,
+                        "isWsl": !config.is_local(),
+                        "changedReason": owner.changed_reason.map(|reason| reason.as_str()),
+                        "windows": filtered_windows,
+                        "remainingCount": 0,
+                    }),
+                );
+                self.local_quota_cache.lock().await.insert(
+                    instance,
+                    CachedLocalQuotaMetrics {
+                        config: config.clone(),
+                        scope: scope.to_owned(),
+                        checked: Instant::now(),
+                        windows: windows_sig,
+                        usage_observed_at,
+                        succeeded: true,
+                        retained: None,
+                    },
+                );
+            }
+            return Value::Null;
+        }
         if recent || !allow_probe {
             return self
                 .cached_local_quota_usage(config, owner, usage)
                 .await
                 .unwrap_or(Value::Null);
         }
+        if !filtered_windows.is_empty() {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.quota_local_windows_filtered",
+                json!({
+                    "instanceId": instance,
+                    "isWsl": !config.is_local(),
+                    "changedReason": owner.changed_reason.map(|reason| reason.as_str()),
+                    "windows": filtered_windows,
+                    "remainingCount": specs.len(),
+                }),
+            );
+        }
         // 与 session_metrics 统一复用 resolve_gemini_root，避免 WSL 冷启动未缓存 $HOME 时硬猜 /home/<user> 错位。
-        let Some(gemini_root) = self.resolve_gemini_root(config).await else {
-            return Value::Null;
+        let outcome = if let Some(gemini_root) = self.resolve_gemini_root(config).await {
+            // 公开价格表由 public_prices.rs 统一下载与缓存，与 Claude 额度详情、会话费用共用同一份。
+            let prices = crate::public_prices::load(&self.directory).await;
+            let scan_now = now_ms();
+            let specs_for_scan = specs.clone();
+            tokio::task::spawn_blocking(move || {
+                scan_local_transcript_windows_detailed(&gemini_root, &specs_for_scan, &prices, scan_now)
+            })
+            .await
+            .unwrap_or_else(|_| LocalScanOutcome {
+                metrics: Value::Null,
+                failure_reason: Some("scan_task_failed"),
+                incomplete_windows: Vec::new(),
+            })
+        } else {
+            LocalScanOutcome {
+                metrics: Value::Null,
+                failure_reason: Some("gemini_root_missing"),
+                incomplete_windows: Vec::new(),
+            }
         };
-        // 公开价格表由 public_prices.rs 统一下载与缓存，与 Claude 额度详情、会话费用共用同一份。
-        let prices = crate::public_prices::load(&self.directory).await;
-        let now = now_ms();
-        let metrics = tokio::task::spawn_blocking(move || {
-            scan_local_transcript_windows(&gemini_root, &specs, &prices, now)
-        })
-        .await
-        .unwrap_or(Value::Null);
-        let succeeded = metrics.as_object().is_some_and(|map| !map.is_empty());
+        if let Some(reason) = outcome.failure_reason {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.quota_local_scan_failed",
+                json!({
+                    "instanceId": instance,
+                    "isWsl": !config.is_local(),
+                    "reason": reason,
+                    "windowCount": specs.len(),
+                }),
+            );
+        }
+        if !outcome.incomplete_windows.is_empty() {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "antigravity.quota_local_windows_incomplete",
+                json!({
+                    "instanceId": instance,
+                    "isWsl": !config.is_local(),
+                    "windows": outcome.incomplete_windows,
+                }),
+            );
+        }
+        let metrics = outcome.metrics;
+        let succeeded = outcome.failure_reason.is_none()
+            && metrics.as_object().is_some_and(|map| !map.is_empty());
         let mut cache = self.local_quota_cache.lock().await;
         let retained = if succeeded {
             Some((now_ms(), metrics.clone()))
@@ -815,6 +938,8 @@ impl Antigravity {
                 scope: scope.to_owned(),
                 checked: Instant::now(),
                 windows: windows_sig,
+                usage_observed_at,
+                succeeded,
                 retained: retained.clone(),
             },
         );
@@ -1318,6 +1443,26 @@ pub(crate) fn normalize_cli_usage(
     result
 }
 
+fn local_quota_cache_cooldown(cached: &CachedLocalQuotaMetrics) -> Duration {
+    // 成功扫描按 60 秒缓存；瞬时扫盘失败（如 WSL UNC 冷唤醒或 I/O 失败）以 5 秒作为重扫防抖底限，
+    // 兼顾用户手动关闭再展开弹层 5 秒快速恢复，同时由 local_quota_retry_after_ms 控制弹层打开态自动复查间隔为 15 秒。
+    if cached.succeeded {
+        USAGE_REFRESH
+    } else {
+        MANUAL_FAILURE_RETRY
+    }
+}
+
+fn local_quota_retry_after_ms(cached: &CachedLocalQuotaMetrics) -> Option<u64> {
+    if cached.succeeded {
+        return None;
+    }
+    FAILURE_RETRY
+        .checked_sub(cached.checked.elapsed())
+        .map(|remaining| remaining.as_millis().min(u64::MAX as u128) as u64)
+        .filter(|&ms| ms > 0)
+}
+
 fn quota_cache_cooldown(cached: &CachedQuotaUsage, manual_refresh: bool) -> Duration {
     if cached.failure.is_null() {
         return USAGE_REFRESH;
@@ -1521,17 +1666,35 @@ fn safe_regular_dir(path: &Path) -> Result<bool, std::io::Error> {
     }
 }
 
+#[cfg(test)]
 fn scan_local_transcript_windows(
     gemini_root: &Path,
     specs: &[ActiveWindowSpec],
     prices: &Value,
     observed_at_ms: u64,
 ) -> Value {
+    scan_local_transcript_windows_detailed(gemini_root, specs, prices, observed_at_ms).metrics
+}
+
+fn scan_local_transcript_windows_detailed(
+    gemini_root: &Path,
+    specs: &[ActiveWindowSpec],
+    prices: &Value,
+    observed_at_ms: u64,
+) -> LocalScanOutcome {
     if !gemini_root.is_absolute()
         || specs.is_empty()
         || !safe_regular_dir(gemini_root).unwrap_or(false)
     {
-        return Value::Null;
+        return LocalScanOutcome {
+            metrics: Value::Null,
+            failure_reason: if specs.is_empty() {
+                None
+            } else {
+                Some("invalid_gemini_root")
+            },
+            incomplete_windows: Vec::new(),
+        };
     }
     let earliest_start = specs.iter().map(|s| s.start_ms).min().unwrap_or(0);
 
@@ -1638,7 +1801,11 @@ fn scan_local_transcript_windows(
         }
     }
     if had_io_error {
-        return Value::Null;
+        return LocalScanOutcome {
+            metrics: Value::Null,
+            failure_reason: Some("directory_io_error"),
+            incomplete_windows: Vec::new(),
+        };
     }
 
     #[derive(Default)]
@@ -1669,7 +1836,11 @@ fn scan_local_transcript_windows(
             continue;
         }
         let Ok(file) = std::fs::File::open(&path) else {
-            return Value::Null;
+            return LocalScanOutcome {
+                metrics: Value::Null,
+                failure_reason: Some("transcript_open_failed"),
+                incomplete_windows: Vec::new(),
+            };
         };
         let mut reader = BufReader::new(file);
         // 同一会话内按 (branch_generation, step_index) 去重：
@@ -1687,7 +1858,13 @@ fn scan_local_transcript_windows(
             let too_long = match read_bounded_jsonl_line(&mut reader, &mut line_buf) {
                 Ok(Some(too_long)) => too_long,
                 Ok(None) => break,
-                Err(_) => return Value::Null,
+                Err(_) => {
+                    return LocalScanOutcome {
+                        metrics: Value::Null,
+                        failure_reason: Some("transcript_read_failed"),
+                        incomplete_windows: Vec::new(),
+                    };
+                }
             };
             line_idx += 1;
             let contains_bytes = |needle: &[u8]| line_buf.windows(needle.len()).any(|w| w == needle);
@@ -1881,9 +2058,11 @@ fn scan_local_transcript_windows(
     }
 
     let mut out = serde_json::Map::new();
+    let mut incomplete_windows = Vec::new();
     for (idx, spec) in specs.iter().enumerate() {
         let item = &acc[idx];
         if item.incomplete {
+            incomplete_windows.push(format!("{}:{}", spec.group_id, spec.window_key));
             continue;
         }
         let cost_val = if item.tokens == 0 {
@@ -1907,7 +2086,11 @@ fn scan_local_transcript_windows(
         }
         out.insert(format!("{}:{}", spec.group_id, spec.window_key), metric);
     }
-    Value::Object(out)
+    LocalScanOutcome {
+        metrics: Value::Object(out),
+        failure_reason: None,
+        incomplete_windows,
+    }
 }
 
 fn estimate_step_cost_usd(
@@ -3350,6 +3533,7 @@ while ($true) {
                 "usedCostUsd": 0.42
             }
         });
+        let usage_observed_at = usage["observedAtMs"].as_u64().unwrap();
         service.local_quota_cache.lock().await.insert(
             cfg.instance_id(),
             CachedLocalQuotaMetrics {
@@ -3357,6 +3541,8 @@ while ($true) {
                 scope: owner.scope.clone(),
                 checked: Instant::now(),
                 windows: serialize_window_specs(&active_specs),
+                usage_observed_at,
+                succeeded: true,
                 retained: Some((now, metrics.clone())),
             },
         );
@@ -3367,12 +3553,16 @@ while ($true) {
             "5h 已过期、7d 仍活跃时 cached_local_quota_usage 必须命中活跃窗口签名缓存"
         );
         assert_eq!(
-            service.local_quota_usage(&cfg, &owner, &usage, true).await,
+            service
+                .local_quota_usage(&cfg, &owner, &usage, true)
+                .await,
             metrics,
-            "60 秒内再次调用 local_quota_usage 必须命中缓存而不触发重扫"
+            "60 秒内且官方快照未推进时再次调用 local_quota_usage 必须命中缓存而不触发重扫"
         );
         assert_eq!(
-            service.local_quota_usage(&cfg, &owner, &usage, false).await,
+            service
+                .local_quota_usage(&cfg, &owner, &usage, false)
+                .await,
             metrics
         );
         assert!(
@@ -3892,5 +4082,683 @@ while ($true) {
             scanned_both["gemini:sevenDay"].is_null(),
             "包含 2 天前坏文件的 7d 窗口仍必须诚实返回未知"
         );
+    }
+
+    #[tokio::test]
+    async fn agy_006_changed_reason_persists_and_legacy_single_wsl_profile_heals_without_weakening_isolation() {
+        let now = now_ms();
+        let legacy_changed_at = now.saturating_sub(2 * 24 * 3600 * 1000);
+        let five_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            (now + 2 * 3600 * 1000) as i64,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let seven_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            (now + 4 * 24 * 3600 * 1000) as i64,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let usage = json!({
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 10.0, "resetsAt": five_reset},
+                "sevenDay": {"usedPercentage": 25.0, "resetsAt": seven_reset}
+            }]
+        });
+
+        // 1. 存量旧库唯一 WSL 活跃档案（desktop=null、无 changedReason、changedAt>0）：冷启动加载时自动归零并持久化。
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let wsl_cfg = EnvConfig {
+            distribution: "claude-us".into(),
+            user: "junes".into(),
+            executable: "/home/junes/.local/bin/agy".into(),
+        };
+        let scope_only = format!("agy:{}:email:only@example.test", wsl_cfg.instance_id());
+        crate::account_profile::upsert_active_account(
+            legacy_dir.path(),
+            crate::account_profile::AccountProfileRecord {
+                profile_id: crate::account_profile::account_profile_id(
+                    &wsl_cfg.instance_id(),
+                    &scope_only,
+                ),
+                backend: "antigravity".to_owned(),
+                instance_id: wsl_cfg.instance_id(),
+                account_scope: scope_only,
+                email: Some("only@example.test".to_owned()),
+                plan: Some("Ultra".to_owned()),
+                subscription_type: Some("Google AI Ultra".to_owned()),
+                status: "active".to_owned(),
+                observed_at: legacy_changed_at,
+                rpc_verified_at: legacy_changed_at,
+                last_used_at: legacy_changed_at,
+                metadata: json!({
+                    "config": wsl_cfg,
+                    "desktop": null,
+                    "scope": "legacy-wsl-scope-1",
+                    "nativeAt": legacy_changed_at,
+                    "tier": "Google AI Ultra",
+                    "tierAt": legacy_changed_at,
+                    "changedAt": legacy_changed_at
+                }),
+            },
+        )
+        .unwrap();
+        let legacy_service = Antigravity::new(legacy_dir.path()).unwrap();
+        let healed = legacy_service.quota_identity(&wsl_cfg).await;
+        assert_eq!(healed.email.as_deref(), Some("only@example.test"));
+        assert_eq!(
+            healed.changed_at, 0,
+            "旧版单账号 WSL 档案首次发现邮箱误写的 changedAt 须保守自愈归零"
+        );
+        assert!(healed.changed_reason.is_none());
+        assert_eq!(
+            local_windows(&usage, healed.changed_at).len(),
+            2,
+            "自愈后早于旧 changedAt 开始的 7d 窗口须恢复可统计"
+        );
+        let persisted_healed =
+            crate::account_profile::read_active_account(legacy_dir.path(), &wsl_cfg.instance_id())
+                .unwrap()
+                .unwrap();
+        assert_eq!(persisted_healed.metadata["changedAt"].as_u64(), Some(0));
+
+        // 2. 真实换号与显式登出必须写入结构化 changedReason，且重启加载后不得被误清。
+        let switched = legacy_service
+            .update_quota_identity(
+                &wsl_cfg,
+                Some((
+                    healed.scope.as_str(),
+                    Some("second@example.test".into()),
+                    Some("Google AI Ultra"),
+                    false,
+                )),
+            )
+            .await;
+        assert!(switched.changed_at > 0);
+        assert_eq!(
+            switched.changed_reason,
+            Some(super::super::quota_identity::ChangedReason::Switch)
+        );
+        let persisted_switched =
+            crate::account_profile::read_active_account(legacy_dir.path(), &wsl_cfg.instance_id())
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            persisted_switched.metadata["changedReason"].as_str(),
+            Some("switch")
+        );
+
+        let logged_out = legacy_service
+            .update_quota_identity(&wsl_cfg, Some((switched.scope.as_str(), None, None, true)))
+            .await;
+        assert!(logged_out.signed_out);
+        assert_eq!(
+            logged_out.changed_reason,
+            Some(super::super::quota_identity::ChangedReason::Logout)
+        );
+        let relogin = legacy_service
+            .update_quota_identity(
+                &wsl_cfg,
+                Some((
+                    logged_out.scope.as_str(),
+                    Some("second@example.test".into()),
+                    Some("Google AI Ultra"),
+                    false,
+                )),
+            )
+            .await;
+        assert!(!relogin.signed_out);
+        assert!(relogin.changed_at >= logged_out.changed_at);
+        assert_eq!(
+            relogin.changed_reason,
+            Some(super::super::quota_identity::ChangedReason::Logout)
+        );
+        legacy_service.release().await;
+
+        // 3. 存量旧库若同实例已有多个历史账号档案（曾换号），即使无 changedReason 也绝不能清空 changedAt。
+        let multi_dir = tempfile::tempdir().unwrap();
+        let scope_old = format!("agy:{}:email:old@example.test", wsl_cfg.instance_id());
+        let scope_new = format!("agy:{}:email:new@example.test", wsl_cfg.instance_id());
+        crate::account_profile::upsert_active_account(
+            multi_dir.path(),
+            crate::account_profile::AccountProfileRecord {
+                profile_id: crate::account_profile::account_profile_id(
+                    &wsl_cfg.instance_id(),
+                    &scope_old,
+                ),
+                backend: "antigravity".to_owned(),
+                instance_id: wsl_cfg.instance_id(),
+                account_scope: scope_old,
+                email: Some("old@example.test".to_owned()),
+                plan: Some("Pro".to_owned()),
+                subscription_type: Some("Google AI Pro".to_owned()),
+                status: "active".to_owned(),
+                observed_at: legacy_changed_at.saturating_sub(3600_000),
+                rpc_verified_at: legacy_changed_at.saturating_sub(3600_000),
+                last_used_at: legacy_changed_at.saturating_sub(3600_000),
+                metadata: json!({
+                    "config": wsl_cfg,
+                    "desktop": null,
+                    "scope": "legacy-multi-1",
+                    "nativeAt": legacy_changed_at.saturating_sub(3600_000),
+                    "tier": "Google AI Pro",
+                    "tierAt": legacy_changed_at.saturating_sub(3600_000),
+                    "changedAt": 0
+                }),
+            },
+        )
+        .unwrap();
+        crate::account_profile::upsert_active_account(
+            multi_dir.path(),
+            crate::account_profile::AccountProfileRecord {
+                profile_id: crate::account_profile::account_profile_id(
+                    &wsl_cfg.instance_id(),
+                    &scope_new,
+                ),
+                backend: "antigravity".to_owned(),
+                instance_id: wsl_cfg.instance_id(),
+                account_scope: scope_new,
+                email: Some("new@example.test".to_owned()),
+                plan: Some("Ultra".to_owned()),
+                subscription_type: Some("Google AI Ultra".to_owned()),
+                status: "active".to_owned(),
+                observed_at: legacy_changed_at,
+                rpc_verified_at: legacy_changed_at,
+                last_used_at: legacy_changed_at,
+                metadata: json!({
+                    "config": wsl_cfg,
+                    "desktop": null,
+                    "scope": "legacy-multi-2",
+                    "nativeAt": legacy_changed_at,
+                    "tier": "Google AI Ultra",
+                    "tierAt": legacy_changed_at,
+                    "changedAt": legacy_changed_at
+                }),
+            },
+        )
+        .unwrap();
+        let multi_service = Antigravity::new(multi_dir.path()).unwrap();
+        let kept_multi = multi_service.quota_identity(&wsl_cfg).await;
+        assert_eq!(
+            kept_multi.changed_at, legacy_changed_at,
+            "存在多账号历史档案时必须保留旧 changedAt，严禁削弱跨账号隔离"
+        );
+        multi_service.release().await;
+
+        // 4. 即使仅有单一档案，只要携带显式 changedReason（如 logout），重启后绝不得归零。
+        let logout_dir = tempfile::tempdir().unwrap();
+        let scope_logout = format!("agy:{}:email:relogin@example.test", wsl_cfg.instance_id());
+        crate::account_profile::upsert_active_account(
+            logout_dir.path(),
+            crate::account_profile::AccountProfileRecord {
+                profile_id: crate::account_profile::account_profile_id(
+                    &wsl_cfg.instance_id(),
+                    &scope_logout,
+                ),
+                backend: "antigravity".to_owned(),
+                instance_id: wsl_cfg.instance_id(),
+                account_scope: scope_logout,
+                email: Some("relogin@example.test".to_owned()),
+                plan: Some("Ultra".to_owned()),
+                subscription_type: Some("Google AI Ultra".to_owned()),
+                status: "active".to_owned(),
+                observed_at: legacy_changed_at,
+                rpc_verified_at: legacy_changed_at,
+                last_used_at: legacy_changed_at,
+                metadata: json!({
+                    "config": wsl_cfg,
+                    "desktop": null,
+                    "scope": "single-logout-scope",
+                    "nativeAt": legacy_changed_at,
+                    "tier": "Google AI Ultra",
+                    "tierAt": legacy_changed_at,
+                    "changedAt": legacy_changed_at,
+                    "changedReason": "logout"
+                }),
+            },
+        )
+        .unwrap();
+        let logout_service = Antigravity::new(logout_dir.path()).unwrap();
+        let kept_logout = logout_service.quota_identity(&wsl_cfg).await;
+        assert_eq!(
+            kept_logout.changed_at, legacy_changed_at,
+            "带显式 changedReason=logout 的单账号档案重启后必须保留 changedAt"
+        );
+        assert_eq!(
+            kept_logout.changed_reason,
+            Some(super::super::quota_identity::ChangedReason::Logout)
+        );
+        logout_service.release().await;
+
+        // 5. 旧库 signed_out 且无 changedReason 的单账号档案，经无邮箱通道（native=None，如 ACP 等级或无 stderr 邮箱 usage 兜底）
+        //    恢复登录再由 TUI 补齐原邮箱后，必须推进 changed_at 并写入 changedReason="logout"，重启后不得被误自愈归零。
+        let legacy_signed_out_dir = tempfile::tempdir().unwrap();
+        let scope_so = format!("agy:{}:email:only@example.test", wsl_cfg.instance_id());
+        let old_logout_at = now.saturating_sub(24 * 3600 * 1000);
+        crate::account_profile::upsert_active_account(
+            legacy_signed_out_dir.path(),
+            crate::account_profile::AccountProfileRecord {
+                profile_id: crate::account_profile::account_profile_id(
+                    &wsl_cfg.instance_id(),
+                    &scope_so,
+                ),
+                backend: "antigravity".to_owned(),
+                instance_id: wsl_cfg.instance_id(),
+                account_scope: scope_so,
+                email: None,
+                plan: None,
+                subscription_type: None,
+                status: "signed_out".to_owned(),
+                observed_at: old_logout_at,
+                rpc_verified_at: 0,
+                last_used_at: old_logout_at,
+                metadata: json!({
+                    "config": wsl_cfg,
+                    "desktop": null,
+                    "scope": "legacy-so-scope",
+                    "nativeAt": 0,
+                    "tier": null,
+                    "tierAt": 0,
+                    "changedAt": old_logout_at
+                }),
+            },
+        )
+        .unwrap();
+        crate::account_profile::mark_active_account_signed_out(
+            legacy_signed_out_dir.path(),
+            &wsl_cfg.instance_id(),
+            "antigravity",
+            json!({
+                "config": wsl_cfg,
+                "desktop": null,
+                "scope": "legacy-so-scope",
+                "nativeAt": 0,
+                "tier": null,
+                "tierAt": 0,
+                "changedAt": old_logout_at
+            }),
+        )
+        .unwrap();
+        let so_service = Antigravity::new(legacy_signed_out_dir.path()).unwrap();
+        let so_loaded = so_service.quota_identity(&wsl_cfg).await;
+        assert!(so_loaded.signed_out);
+        assert_eq!(so_loaded.changed_at, old_logout_at);
+        let before_relogin = now_ms();
+        let so_recovered = so_service
+            .update_quota_identity(
+                &wsl_cfg,
+                Some((so_loaded.scope.as_str(), None, Some("Google AI Ultra"), false)),
+            )
+            .await;
+        assert!(!so_recovered.signed_out);
+        assert!(
+            so_recovered.changed_at >= before_relogin && so_recovered.changed_at > old_logout_at,
+            "无邮箱通道退出 signed_out 时须将 changed_at 推进至重登时刻"
+        );
+        assert_eq!(
+            so_recovered.changed_reason,
+            Some(super::super::quota_identity::ChangedReason::Logout)
+        );
+        let so_confirmed = so_service
+            .update_quota_identity(
+                &wsl_cfg,
+                Some((
+                    so_recovered.scope.as_str(),
+                    Some("only@example.test".into()),
+                    None,
+                    false,
+                )),
+            )
+            .await;
+        assert_eq!(so_confirmed.email.as_deref(), Some("only@example.test"));
+        assert_eq!(so_confirmed.tier(), Some("Google AI Ultra"));
+        assert_eq!(
+            so_confirmed.changed_reason,
+            Some(super::super::quota_identity::ChangedReason::Logout)
+        );
+        so_service.release().await;
+
+        let so_restarted = Antigravity::new(legacy_signed_out_dir.path()).unwrap();
+        let so_after_restart = so_restarted.quota_identity(&wsl_cfg).await;
+        assert_eq!(
+            so_after_restart.changed_at, so_confirmed.changed_at,
+            "带 Logout 原因的重登档案重启后绝不得被存量自愈误清"
+        );
+        assert_eq!(
+            so_after_restart.changed_reason,
+            Some(super::super::quota_identity::ChangedReason::Logout)
+        );
+        so_restarted.release().await;
+    }
+
+    #[tokio::test]
+    async fn agy_006_refreshing_skips_stale_local_scan_and_new_snapshot_invalidates_local_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let gemini = root.join("gemini-root");
+        let conv_id = "0ca20056-4ad5-4157-b61e-f47ca84d9cd4";
+        let logs_dir = gemini
+            .join("antigravity-cli/brain")
+            .join(conv_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript_full.jsonl");
+
+        let cfg = EnvConfig {
+            distribution: "claude-us".into(),
+            user: "junes".into(),
+            executable: "/home/junes/.local/bin/agy".into(),
+        };
+        let service = Antigravity::new(root).unwrap();
+        *service.test_gemini_root.lock().unwrap() = Some(gemini.clone());
+        let initial = service.quota_identity(&cfg).await;
+        let owner = service
+            .update_quota_identity(
+                &cfg,
+                Some((
+                    initial.scope.as_str(),
+                    Some("wsl@example.test".into()),
+                    Some("Google AI Ultra"),
+                    false,
+                )),
+            )
+            .await;
+        assert_eq!(owner.changed_at, 0);
+
+        let now = now_ms();
+        let step_ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            (now.saturating_sub(60_000)) as i64,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let five_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            (now + 4 * 3600 * 1000) as i64,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let seven_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            (now + 6 * 24 * 3600 * 1000) as i64,
+        )
+        .unwrap()
+        .to_rfc3339();
+        std::fs::write(
+            &transcript,
+            format!(
+                r#"{{"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"{step_ts}","model":"gemini-4-neon-xhigh","input_tokens":49000,"cache_read_tokens":0,"output_tokens":1000}}"#
+            ) + "\n",
+        )
+        .unwrap();
+
+        let binding = crate::quota_snapshot::binding("antigravity", &cfg);
+        let instance = cfg.instance_id();
+
+        // 1. 后台官方刷新在途（持锁模拟 refreshing=true）且现有快照为陈旧百分比 0.05%：
+        //    展开弹层（include_local=true）不得用新转录 50,000 去除以旧 0.05% 污染 lastForecast，也不得写本地 60s 缓存。
+        let stale_obs = now.saturating_sub(180_000);
+        let stale_usage = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": stale_obs,
+            "hostLocal": false,
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 0.05, "resetsAt": five_reset},
+                "sevenDay": {"usedPercentage": 0.50, "resetsAt": seven_reset}
+            }]
+        });
+        service
+            .quota_snapshots
+            .publish(&binding, &owner.scope, &stale_usage, false);
+        let usage_lock = service.lock(&format!("quota-usage:{instance}")).await;
+        let held = usage_lock.clone().lock_owned().await;
+        let during_refresh = service
+            .subscription_usage(cfg.clone(), true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(during_refresh["refreshing"], true);
+        assert!(
+            during_refresh["usage"]["groups"][0]["fiveHour"]["metrics"].is_null(),
+            "refreshing=true 时不得拿最新转录去配对陈旧百分比"
+        );
+        assert!(
+            during_refresh["usage"]["groups"][0]["fiveHour"]["lastForecast"].is_null(),
+            "refreshing=true 时不得生成基于旧百分比的失真 lastForecast"
+        );
+        assert!(service.local_quota_cache.lock().await.get(&instance).is_none());
+
+        // 2. 后台刷新发布新官方快照（1.0%），释放锁后前端 5 秒复查带 include_local=true：
+        //    立刻按最新 1.0% 配对 50,000 Token，得到准确预估 5,000,000。
+        let fresh_obs_1 = now.saturating_sub(1_000);
+        let fresh_usage_1 = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": fresh_obs_1,
+            "hostLocal": false,
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 1.0, "resetsAt": five_reset},
+                "sevenDay": {"usedPercentage": 1.5, "resetsAt": seven_reset}
+            }]
+        });
+        service
+            .quota_snapshots
+            .publish(&binding, &owner.scope, &fresh_usage_1, false);
+        service.quota_usage_cache.lock().await.insert(
+            instance.clone(),
+            CachedQuotaUsage {
+                config: cfg.clone(),
+                scope: owner.scope.clone(),
+                checked: Instant::now(),
+                retained: Some(fresh_usage_1),
+                failure: Value::Null,
+                tier_probe: None,
+            },
+        );
+        drop(held);
+
+        let synced_1 = service
+            .subscription_usage(cfg.clone(), true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(synced_1["refreshing"], false);
+        assert_eq!(
+            synced_1["usage"]["groups"][0]["fiveHour"]["metrics"]["usedTokens"],
+            50_000
+        );
+        assert_eq!(
+            synced_1["usage"]["groups"][0]["fiveHour"]["metrics"]["tokensUsedPercentage"],
+            1.0
+        );
+        let forecast_1 = synced_1["usage"]["groups"][0]["fiveHour"]["lastForecast"]["tokens"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (forecast_1 - 5_000_000.0).abs() < 1.0,
+            "刷新后预估应基于新 1.0% 计算为 5,000,000，实际 {forecast_1}"
+        );
+
+        // 3. 60 秒内官方快照再次推进（相同 resetsAt、observedAtMs 增大且比例升至 2.0%）并新增 50,000 Token：
+        //    必须自动失效本地缓存立刻重算，不再被旧 60 秒本地缓存锁死。
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"PLANNER_RESPONSE","step_index":2,"status":"DONE","created_at":"{step_ts}","model":"gemini-4-neon-xhigh","input_tokens":49000,"cache_read_tokens":0,"output_tokens":1000}}"#
+        )
+        .unwrap();
+        drop(f);
+
+        let fresh_obs_2 = now_ms();
+        assert!(fresh_obs_2 > fresh_obs_1);
+        let fresh_usage_2 = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": fresh_obs_2,
+            "hostLocal": false,
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 2.0, "resetsAt": five_reset},
+                "sevenDay": {"usedPercentage": 2.5, "resetsAt": seven_reset}
+            }]
+        });
+        service
+            .quota_snapshots
+            .publish(&binding, &owner.scope, &fresh_usage_2, false);
+        service.quota_usage_cache.lock().await.insert(
+            instance.clone(),
+            CachedQuotaUsage {
+                config: cfg.clone(),
+                scope: owner.scope.clone(),
+                checked: Instant::now(),
+                retained: Some(fresh_usage_2),
+                failure: Value::Null,
+                tier_probe: None,
+            },
+        );
+        let synced_2 = service
+            .subscription_usage(cfg.clone(), true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            synced_2["usage"]["groups"][0]["fiveHour"]["metrics"]["usedTokens"],
+            100_000,
+            "新官方快照发布后即使在 60 秒内也须立刻重扫最新转录"
+        );
+        assert_eq!(
+            synced_2["usage"]["groups"][0]["fiveHour"]["metrics"]["tokensUsedPercentage"],
+            2.0
+        );
+
+        service.release().await;
+    }
+
+    #[tokio::test]
+    async fn agy_006_local_scan_transient_failure_uses_short_backoff_instead_of_60s() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let gemini = root.join("wsl-gemini-transient");
+        let cfg = EnvConfig {
+            distribution: "claude-us".into(),
+            user: "junes".into(),
+            executable: "/home/junes/.local/bin/agy".into(),
+        };
+        let service = Antigravity::new(root).unwrap();
+        *service.test_gemini_root.lock().unwrap() = Some(gemini.clone());
+        let initial = service.quota_identity(&cfg).await;
+        let owner = service
+            .update_quota_identity(
+                &cfg,
+                Some((
+                    initial.scope.as_str(),
+                    Some("wsl@example.test".into()),
+                    Some("Google AI Ultra"),
+                    false,
+                )),
+            )
+            .await;
+        let now = now_ms();
+        let five_reset = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            (now + 4 * 3600 * 1000) as i64,
+        )
+        .unwrap()
+        .to_rfc3339();
+        let usage = json!({
+            "source": "antigravity-native-usage",
+            "observedAtMs": now,
+            "hostLocal": false,
+            "groups": [{
+                "id": "gemini",
+                "fiveHour": {"usedPercentage": 5.0, "resetsAt": five_reset},
+                "sevenDay": {"usedPercentage": 5.0, "resetsAt": null}
+            }]
+        });
+        let binding = crate::quota_snapshot::binding("antigravity", &cfg);
+        let instance = cfg.instance_id();
+        service
+            .quota_snapshots
+            .publish(&binding, &owner.scope, &usage, false);
+        service.quota_usage_cache.lock().await.insert(
+            instance.clone(),
+            CachedQuotaUsage {
+                config: cfg.clone(),
+                scope: owner.scope.clone(),
+                checked: Instant::now(),
+                retained: Some(usage.clone()),
+                failure: Value::Null,
+                tier_probe: None,
+            },
+        );
+
+        // 1. 首次通过真实 subscription_usage 展开（includeLocal=true、manualRefresh=false）时目录尚未就绪：
+        //    官方查询仍成功（cacheStatus.error=null），但 retryAfterMs 收敛为 <=15s（本地失败自动复查），而非 60s。
+        let first_resp = service
+            .subscription_usage(cfg.clone(), true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(first_resp["refreshing"], false);
+        assert!(first_resp["cacheStatus"]["error"].is_null());
+        let retry_ms = first_resp["cacheStatus"]["retryAfterMs"]
+            .as_u64()
+            .expect("本地扫盘瞬时失败时须回传 <=15s 的 retryAfterMs 驱动弹层自动复查");
+        assert!(
+            retry_ms > 0 && retry_ms <= FAILURE_RETRY.as_millis() as u64,
+            "retryAfterMs 应控制在 15 秒失败退避内，实际 {retry_ms}"
+        );
+        {
+            let cache = service.local_quota_cache.lock().await;
+            let entry = cache.get(&instance).expect("失败后应写入短退避缓存");
+            assert!(!entry.succeeded);
+            assert_eq!(local_quota_cache_cooldown(entry), MANUAL_FAILURE_RETRY);
+        }
+
+        // 2. 构造合法目录与转录：5 秒防抖期内重开弹层仍命中失败缓存；超过 5 秒后无需 manualRefresh=true 即立即恢复。
+        let logs_dir = gemini
+            .join("antigravity-cli/brain/0ca20056-4ad5-4157-b61e-f47ca84d9cd4/.system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let step_ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            (now.saturating_sub(30_000)) as i64,
+        )
+        .unwrap()
+        .to_rfc3339();
+        std::fs::write(
+            logs_dir.join("transcript_full.jsonl"),
+            format!(
+                r#"{{"type":"PLANNER_RESPONSE","step_index":1,"status":"DONE","created_at":"{step_ts}","model":"gemini-4-neon-xhigh","input_tokens":12000,"cache_read_tokens":0,"output_tokens":345}}"#
+            ) + "\n",
+        )
+        .unwrap();
+        let within_debounce = service
+            .subscription_usage(cfg.clone(), true, true, false)
+            .await
+            .unwrap();
+        assert!(
+            within_debounce["usage"]["groups"][0]["fiveHour"]["metrics"].is_null(),
+            "5 秒防抖期内不得重复扫盘"
+        );
+
+        {
+            let mut cache = service.local_quota_cache.lock().await;
+            let entry = cache.get_mut(&instance).unwrap();
+            entry.checked = Instant::now() - MANUAL_FAILURE_RETRY - Duration::from_secs(1);
+        }
+        let recovered = service
+            .subscription_usage(cfg.clone(), true, true, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered["usage"]["groups"][0]["fiveHour"]["metrics"]["usedTokens"], 12_345,
+            "超过 5 秒后用户再次展开弹层（真实前端不带 manualRefresh）须立即恢复扫描，无需苦等 60 秒"
+        );
+        assert!(
+            service
+                .local_quota_cache
+                .lock()
+                .await
+                .get(&instance)
+                .unwrap()
+                .succeeded
+        );
+        service.release().await;
     }
 }
