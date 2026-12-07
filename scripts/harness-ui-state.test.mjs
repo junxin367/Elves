@@ -7193,7 +7193,7 @@ test("open-in 右键菜单共享同身份 30 秒短缓存供 peekSubmenu 即时�
   assert.equal(context.threadOpenInMenu(item).peekSubmenu(), null, "拉取失败后必须清除旧缓存");
 });
 
-test("二级菜单按实际视口向右或向左避让，窄屏提供返回并保留八像素边距", () => {
+test("二级菜单按实际视口向右或向左避让，窄屏重叠保留八像素边距且不显示返回按钮", () => {
   const h = sessionFilterPopupHarness();
   h.trigger.menuOptions = [{ value: "copy", label: "复制", submenuWidth: 200,
     submenu: [{ value: "id", label: "复制会话 ID", action() {} }] }];
@@ -7201,23 +7201,41 @@ test("二级菜单按实际视口向右或向左避让，窄屏提供返回并�
   const popup = h.context.activePopup, submenu = popup.submenu;
   assert.equal(submenu.node.dataset.direction, "right");
   assert.equal(submenu.node.style.left, "327px");
+  assert.equal(submenu.back, undefined);
+  assert.equal(submenu.node.querySelector(".popup-submenu-back"), null);
   popup.node.rect = { left: 960, right: 1184, top: 100, bottom: 420, width: 224, height: 320 };
   submenu.source.rect = { left: 965, right: 1179, top: 230, bottom: 266 };
   h.context.fitPopupSubmenu();
   assert.equal(submenu.node.dataset.direction, "left");
   assert.equal(submenu.node.style.left, "757px");
-  assert.equal(submenu.back.hidden, true);
+  assert.equal(submenu.node.querySelector(".popup-submenu-back"), null);
   h.context.window.visualViewport = { offsetLeft: 50, offsetTop: 30, width: 360, height: 700 };
   popup.node.rect = { left: 100, right: 324, top: 100, bottom: 710 };
   submenu.source.rect = { left: 105, right: 319, top: 660, bottom: 696 };
   h.context.fitPopupSubmenu();
   assert.equal(submenu.node.dataset.direction, "overlap");
-  assert.equal(submenu.back.hidden, false);
+  assert.equal(submenu.node.querySelector(".popup-submenu-back"), null, "窄屏重叠展开子菜单不得额外渲染返回按钮");
   assert.ok(Number.parseFloat(submenu.node.style.left) >= 58);
   assert.ok(Number.parseFloat(submenu.node.style.left) + 200 <= 402);
   assert.ok(Number.parseFloat(submenu.node.style.top) >= 38);
   assert.ok(Number.parseFloat(submenu.node.style.top) + 320 <= 722);
-  submenu.source.rect = { left: 105, right: 319, top: 0, bottom: 36 };
+  // 点击露出的父菜单空白区域仅关闭子菜单，保留父菜单
+  popup.node.onclick({ target: popup.list });
+  assert.equal(popup.submenu, null, "点击父菜单非按钮区域应收起子菜单");
+  assert.equal(h.context.activePopup, popup, "收起子菜单后保留父菜单");
+  // 触屏再次点击已展开子菜单的同一父项应收起子菜单（含旧版 WebView 经 pointerdown 捕获触控类型），桌面鼠标顺手点击仍保持展开
+  const parentBtn = popup.list.querySelector("button");
+  popup.node.onpointerdown({ pointerType: "touch", target: parentBtn });
+  parentBtn.onclick({ detail: 1 });
+  assert.ok(popup.submenu);
+  popup.node.onpointerdown({ pointerType: "mouse", target: parentBtn });
+  parentBtn.onclick({ pointerType: "mouse", detail: 1 });
+  assert.ok(popup.submenu, "桌面鼠标点击已展开父项保持子菜单展开");
+  popup.node.onpointerdown({ pointerType: "touch", target: parentBtn });
+  parentBtn.onclick({ detail: 1 });
+  assert.equal(popup.submenu, null, "触屏再次点击已展开父项应收起子菜单");
+  parentBtn.click();
+  popup.submenu.source.rect = { left: 105, right: 319, top: 0, bottom: 36 };
   h.context.fitPopupSubmenu();
   assert.equal(popup.submenu, null, "父项滚出菜单后关闭子菜单");
 });
@@ -49616,7 +49634,7 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
     "Harness 全局 tabindex 兜底须排除 tabindex=-1");
   assert.match(r2HarnessCss, /:where\(\[tabindex="-1"\]:not\(button,a,summary,/,
     "Harness 须为非交互 tabindex=-1 语义标题/容器提供零权重去框规则");
-  assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) :is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\(\.popup-option,\.popup-submenu-back,\.ui-input-action-btn,\.ui-datetime-icon-btn\):focus-visible/,
+  assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) :is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\(\.popup-option,\.ui-input-action-btn,\.ui-datetime-icon-btn\):focus-visible/,
     "设置页通用按钮焦点规则须豁免 .ui-input-action-btn 与 .ui-datetime-icon-btn 防止覆写再现双层套框");
   assert.match(r2HarnessCss, /\.thread-row\.selected\{background:var\(--sidebar-row-highlight\)\}/,
     ".thread-row.selected 须与 :has() 拆分为独立规则兼容旧版 WebView");

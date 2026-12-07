@@ -4,7 +4,7 @@
 import { menuHorizontalLeft } from "./position.js";
 import { element } from "./dom.js";
 import {
-  createMenuButton, createMenuDescription, createMenuEmpty, createMenuGroup, createMenuGroupLabel,
+  createMenuDescription, createMenuEmpty, createMenuGroup, createMenuGroupLabel,
   createMenuHelp, createMenuItem, createMenuSearch, createMenuSeparator, createMenuSurface,
   createMenuTitle, dismissMenuNode, flushClosingMenus, shouldShowMenuSearch
 } from "./menu-parts.js";
@@ -267,15 +267,19 @@ export function openPopup(trigger, {
     preserveSelection: resolvedPreserveSelection, restoreFocusOnClose: resolvedRestoreFocus,
     searchBefore: note && trigger.popupNotePosition === "top" ? note : list,
     index: Math.max(0, choices.findIndex(option => option.value === trigger.value)), choices: [],
-    submenuPreloads: new Map() };
+    submenuPreloads: new Map(), lastPointerType: "" };
+  // 记录最近一次指针按下类型（兼容旧版 Android WebView / Safari 下 click 事件缺少 pointerType）；
+  // 若需保持选区，同步在 pointerdown 与 mousedown 上阻止抢焦。
+  node.onpointerdown = event => {
+    if (activePopup?.node === node) activePopup.lastPointerType = event?.pointerType || "";
+    if (resolvedPreserveSelection && event?.target?.tagName !== "INPUT") event.preventDefault();
+  };
   if (resolvedPreserveSelection) {
     // 正文选区与输入框右键菜单点击选项时不抢焦点，避免指针按下瞬间清除高亮选区或触发输入框 focusout；
     // 同步绑定 pointerdown 与 mousedown 以兼容 Firefox / Safari。
-    const keepSelection = event => {
-      if (event.target?.tagName !== "INPUT") event.preventDefault();
+    node.onmousedown = event => {
+      if (event?.target?.tagName !== "INPUT") event.preventDefault();
     };
-    node.onpointerdown = keepSelection;
-    node.onmousedown = keepSelection;
   }
   if (resolvedManagesAria) {
     trigger.setAttribute("aria-expanded", "true"); trigger.setAttribute("aria-controls", node.id);
@@ -312,8 +316,18 @@ export function openPopup(trigger, {
     } else target?.focus();
   }
   fitPopup();
+  // 用户要求手机端/窄屏进入二级子菜单时保留浮层且不再额外显示“返回”按钮；
+  // 点击露出的父菜单非按钮区域（如分隔线、边距）时直接收起子菜单保留父菜单，点击其他父项或菜单外空白按原逻辑执行或关闭。
+  node.onclick = event => {
+    if (activePopup?.node !== node || !activePopup.submenu) return;
+    const target = event?.target;
+    if (!target || activePopup.submenu.node.contains?.(target)) return;
+    if (target.closest?.("button")) return;
+    closePopupSubmenu(false);
+  };
   node.onkeydown = event => {
     if (event.isComposing || activePopup?.node !== node) return;
+    activePopup.lastPointerType = "";
     const input = activePopup.input;
     if (activePopup.submenu?.node.contains(event.target)) return;
     if (activePopup.submenu && ["Escape", "ArrowLeft"].includes(event.key)) {
@@ -469,7 +483,18 @@ export function renderPopup({ skipUnchanged = false } = {}) {
         const current = node._popupOption || option;
         if (trigger.disabled || trigger.isConnected === false || trigger.closest?.("[hidden],[inert]")
             || node.disabled || activePopup?.trigger !== trigger || !list.contains(node)) return;
-        if (current.submenu) { openPopupSubmenu(node, current, true); return; }
+        if (current.submenu) {
+          // 触屏再次点击已展开子菜单的同一父项时收起子菜单（替代原“返回”按钮），桌面鼠标 hover 后顺手点击仍保持展开；
+          // 优先读取事件自身 pointerType，缺失时回退到 pointerdown 捕获值以兼容旧版 Android WebView。
+          const pointerType = event?.pointerType || activePopup.lastPointerType;
+          activePopup.lastPointerType = "";
+          if (activePopup.submenu?.value === node.dataset.value && pointerType === "touch") {
+            closePopupSubmenu(false);
+            return;
+          }
+          openPopupSubmenu(node, current, true);
+          return;
+        }
         // 实例多选菜单允许连续选择；旧菜单节点的迟到点击不能覆盖重绘后的选择状态。
         // 用户反馈（UI-003）：鼠标/触控点选动作菜单项后不得强行将焦点回推给触发器（如仅悬停显示的侧栏“…”按钮），
         // 避免紧随打开的删除确认或重命名弹窗在按回车/Esc 关闭时把键盘 :focus-visible 描边泄漏到原菜单按钮并使其滞留可见；
@@ -693,13 +718,11 @@ function openPopupSubmenu(source, option, focus = false) {
   if (typeof flushClosingMenus === "function") flushClosingMenus(source);
   const node = createMenuSurface(`ui-popup popup-submenu${popup.trigger.popupClassName ? ` ${popup.trigger.popupClassName}` : ""}${option.submenuClassName ? ` ${option.submenuClassName}` : ""}`);
   node.id = `${popup.node.id}-submenu`; node.setAttribute("aria-label", option.label);
-  const back = createMenuButton({ label: option.label, accessibleLabel: `返回，${option.label}`,
-    icon: "back", action: () => closePopupSubmenu(true), className: "popup-submenu-back" });
-  back.hidden = true;
   const list = createMenuGroup("", "popup-list");
   list.setAttribute("role", "menu"); list.setAttribute("aria-label", option.label);
-  node.append(back, list);
-  const submenu = { node, list, back, source, option, value: source.dataset.value,
+  // 用户要求窄屏/手机端进入二级子菜单保留浮层但不再额外渲染“返回”按钮（点击父菜单区域/空白关闭或切换，键盘 Esc/ArrowLeft 返回）。
+  node.append(list);
+  const submenu = { node, list, source, option, value: source.dataset.value,
     key: option.submenuKey, controller: null, focusWhenLoaded: focus };
   popup.submenu = submenu; popup.node.classList.add("has-submenu");
   source.setAttribute("aria-expanded", "true"); source.setAttribute("aria-controls", node.id);
@@ -826,7 +849,7 @@ function fitPopupSubmenu() {
   const width = viewport?.width || window.innerWidth, height = viewport?.height || window.innerHeight;
   const source = submenu.source.getBoundingClientRect(), parent = popup.node.getBoundingClientRect();
   if (source.bottom <= parent.top || source.top >= parent.bottom) { closePopupSubmenu(); return; }
-  // 用户要求会话右键使用两级菜单；子菜单贴父菜单优先向右，空间不足向左，窄屏重叠时提供返回入口。
+  // 用户要求会话右键使用两级菜单；子菜单贴父菜单优先向右，空间不足向左，窄屏无法并排时重叠展示且不额外显示返回按钮。
   // 四边沿用通用弹层的 8px 留白，父子间的 3px 间隔配合悬停延迟，便于移入子菜单；
   // 开启 submenuAutoWidth 时按内容紧凑撑开（默认下限 112px，与 COMPACT_CONTEXT_MENU_MIN_WIDTH 一致）。
   const padding = 8, gap = 3, availableWidth = Math.max(0, width - padding * 2);
@@ -848,7 +871,6 @@ function fitPopupSubmenu() {
   const leftSpace = parent.left - gap - left - padding;
   const overlap = Math.max(rightSpace, leftSpace) < menuWidth;
   const rightward = rightSpace >= menuWidth || rightSpace >= leftSpace;
-  submenu.back.hidden = !overlap;
   submenu.node.style.maxHeight = `${Math.max(0, height - padding * 2)}px`;
   submenu.node.dataset.direction = overlap ? "overlap" : rightward ? "right" : "left";
   const x = overlap ? parent.left : rightward ? parent.right + gap : parent.left - gap - menuWidth;

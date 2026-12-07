@@ -1537,8 +1537,6 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* @harness-shared-ui:start popup-submenu */
 .ui-popup.has-submenu{overflow:visible}
 .popup-submenu.ui-popup{animation:none}
-.popup-submenu-back{display:flex;flex-shrink:0;width:100%;margin-bottom:var(--menu-padding);border-radius:0;border-bottom:1px solid var(--menu-divider,var(--line))}
-.popup-submenu-back[hidden]{display:none}
 /* @harness-shared-ui:end popup-submenu */
 /* 会话右键保留 list.js 的 224px 宽、分组与子菜单；文字、图标、容器和行尺寸统一由公共菜单处理。 */
 .thread-row-popup .popup-option>.ui-icon{color:var(--muted)}
@@ -3791,7 +3789,7 @@ body{font-weight:var(--ui-font-weight,400)}
   width:var(--settings-model-width);max-width:100%
 }
 /* 专用尺寸按钮（鉴权紧凑切换、面包屑返回、拖拽把手、接入行设置、版本紧凑操作标签、行内详情链接、危险红按钮）及显式小/大/紧凑公共按钮豁免设置页 36px 通用按钮覆写。 */
-:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.ui-datetime-trigger,.ui-datetime-icon-btn,.ui-datetime-preset,.ui-datetime-nav-btn,.ui-datetime-day,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-version-tag,.instance-version-inline-link,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item,.mcp-inst-pill){
+:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.ui-datetime-trigger,.ui-datetime-icon-btn,.ui-datetime-preset,.ui-datetime-nav-btn,.ui-datetime-day,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-version-tag,.instance-version-inline-link,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item,.mcp-inst-pill){
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
   width:max-content;max-width:100%;height:var(--settings-control-height);min-height:var(--settings-control-height);
   padding:0 var(--settings-control-padding);border-radius:var(--settings-control-radius);font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap
@@ -3803,7 +3801,7 @@ body{font-weight:var(--ui-font-weight,400)}
 }
 /* 焦点和错误只保留一圈内描边，最外缘不改变，避免设置页控件尺寸跳动。 */
 :is(.appearance-screen,.settings-prompt-dialog) :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.ui-datetime-input),textarea,select):focus,
-:root:not([data-input-modality=pointer]) :is(.appearance-screen,.settings-prompt-dialog) button:not(.popup-option,.popup-submenu-back,.ui-input-action-btn,.ui-datetime-icon-btn):focus-visible,
+:root:not([data-input-modality=pointer]) :is(.appearance-screen,.settings-prompt-dialog) button:not(.popup-option,.ui-input-action-btn,.ui-datetime-icon-btn):focus-visible,
 .appearance-screen .select-trigger[aria-expanded=true]:not(:disabled){
   outline:1px solid var(--settings-outline,var(--settings-field-focus,var(--focus-ring)));
   outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity
