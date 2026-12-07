@@ -382,11 +382,106 @@ impl Data {
         json!({"ok":true,"threadId":thread_id,"queueEpoch":epoch,"queueRevision":revision,
             "queuedMessages":messages,"queuedEdits":edits})
     }
+
+    // 用户要求优先事项“状态优先”排序在会话处理排队消息的轮次切换空窗期不跳位：
+    // 仅当存在正在派发（sending）或门控未暂停且队头（跳过编辑草稿与直发记录）为待自动派发 queued 时返回 true；
+    // 单条手动暂停、系统暂停或送达待核对均不视为活跃队列。
+    pub(super) fn has_active_queue(&self, thread_id: &str) -> bool {
+        let Some(queue) = self.queues.get(thread_id) else {
+            return false;
+        };
+        let gate_paused = self
+            .queue_gates
+            .get(thread_id)
+            .is_some_and(|gate| gate.phase == "paused");
+        let mut next_visible = None;
+        for message in queue {
+            if message.state == "editing" || message.state.starts_with("direct-") {
+                continue;
+            }
+            if message.state == "sending" {
+                return true;
+            }
+            if next_visible.is_none() {
+                next_visible = Some(message.state.as_str());
+            }
+        }
+        !gate_paused && next_visible == Some("queued")
+    }
+
+    pub(super) fn active_queue_thread_ids(&self) -> std::collections::HashSet<String> {
+        self.queues
+            .keys()
+            .filter(|id| self.has_active_queue(id))
+            .cloned()
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn has_active_queue_distinguishes_auto_dispatch_from_paused_editing_and_unknown() {
+        let make = |id: &str, state: &str, manual_paused: bool| Queued {
+            id: id.into(),
+            payload: json!({"prompt": id, "clientUserMessageId": id}),
+            compact: false,
+            created_at: 1,
+            device_id: "device".into(),
+            key_id: "key".into(),
+            state: state.into(),
+            manual_paused,
+            request_id: None,
+        };
+        let mut data = Data::default();
+        assert!(!data.has_active_queue("t-empty"));
+
+        // 仅编辑草稿与直发记录不算活跃队列
+        data.queues.insert(
+            "t-editing".into(),
+            vec![make("e1", "editing", false), make("d1", "direct-sending", false)],
+        );
+        assert!(!data.has_active_queue("t-editing"));
+
+        // 跳过队头 editing 后下一条为 queued -> true
+        data.queues.insert(
+            "t-queued".into(),
+            vec![make("e1", "editing", false), make("q1", "queued", false)],
+        );
+        assert!(data.has_active_queue("t-queued"));
+        assert!(data.active_queue_thread_ids().contains("t-queued"));
+
+        // 队头手动暂停阻塞后续 queued -> false；但若有 sending 仍为 true
+        data.queues.insert(
+            "t-manual-paused".into(),
+            vec![make("p1", "paused", true), make("q2", "queued", false)],
+        );
+        assert!(!data.has_active_queue("t-manual-paused"));
+        data.queues
+            .get_mut("t-manual-paused")
+            .unwrap()
+            .push(make("s1", "sending", false));
+        assert!(data.has_active_queue("t-manual-paused"));
+
+        // 队头送达未知 -> false；门控系统暂停 -> false
+        data.queues.insert(
+            "t-unknown".into(),
+            vec![make("u1", "unknown", false), make("q3", "queued", false)],
+        );
+        assert!(!data.has_active_queue("t-unknown"));
+        data.queue_gates.insert(
+            "t-queued".into(),
+            QueueGate {
+                turn_id: None,
+                kind: "turn".into(),
+                phase: "paused".into(),
+                reason: "失败暂停".into(),
+            },
+        );
+        assert!(!data.has_active_queue("t-queued"));
+    }
 
     #[test]
     fn release_ignores_history_and_editing_drafts_but_keeps_pending_work_blocked() {

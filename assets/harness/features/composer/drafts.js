@@ -99,6 +99,19 @@ export function inputDraftEmpty(draft) {
   return !draft?.text && !draft?.skills?.length && !draft?.attachments?.length && !draft?.goalMode
     && !draft?.scheduledAtMs && !draft?.permissionMode;
 }
+// 供侧栏“状态优先”排序切离缓冲判断会话是否存在未发送草稿（含非空文本、Skill、附件、目标、定时及排队编辑草稿）。
+export function threadHasUnsentDraft(id) {
+  if (typeof id !== "string" || !id) return false;
+  if (queuedEdits.has(id)) return true;
+  const mainState = readMainSessionState();
+  const draft = !mainState.creating && mainState.selectedId === id ? snapshotDraft() : storedDraft(id);
+  return !!(String(draft?.text || "").trim()
+    || draft?.skills?.length
+    || draft?.attachments?.length
+    || draft?.goalMode
+    || (Number.isSafeInteger(draft?.scheduledAtMs) && draft.scheduledAtMs > 0)
+    || draft?.scheduledMessage);
+}
 export function persistInputDraft(key, remove = false) {
   if (!recoveryScope || !session) return Promise.resolve();
   const scope = recoveryScope, generation = recoveryGeneration;

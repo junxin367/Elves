@@ -51,8 +51,8 @@ import { relatedMenuTimer, relatedSessionView, setRelatedMenuTimer } from "../se
 import { retireNativeSideThreads } from "../session/related.js";
 import { readScope, threadDisplayKey, threadDisplays } from "../session/thread-cache.js";
 import {
-  applySidebarThreadOutcome, applySidebarThreadReadState, applySidebarThreadStarted, applySidebarThreadStatus,
-  applySidebarThreadTitle, sidebarReadRefreshSuppressions
+  applySidebarThreadOutcome, applySidebarThreadQueue, applySidebarThreadReadState, applySidebarThreadStarted,
+  applySidebarThreadStatus, applySidebarThreadTitle, sidebarReadRefreshSuppressions
 } from "../sidebar/list-state.js";
 import { rememberBackgroundThreadDisplay } from "../session/thread-display.js";
 import { sessionMenu, sessionTools } from "../shell-state.js";
@@ -616,6 +616,9 @@ export function receive(event) {
   }
   if (event.method === "thread/queue/changed") {
     if (typeof params.threadId === "string") {
+      if (typeof applySidebarThreadQueue === "function" && applySidebarThreadQueue(params.threadId, params)) {
+        renderSidebar();
+      }
       ingestForThread(privateInputScope(session), params.threadId, event, params);
       dispatchBusEvent(params.threadId, {
         kind: "queueChanged",

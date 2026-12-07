@@ -294,6 +294,22 @@ impl AntigravityQueue {
             .cloned()
     }
 
+    // 用户要求优先事项“状态优先”排序在会话处理排队消息的轮次切换空窗期不跳位：
+    // 仅当存在正在派发（sending）或整队未暂停且队头（跳过编辑草稿）为待自动派发 queued 时返回 true；
+    // 单条手动暂停、系统暂停或送达未知均不视为活跃队列。
+    pub(crate) fn has_active_queue(&self) -> bool {
+        if self.messages.iter().any(|m| m.state == "sending") {
+            return true;
+        }
+        if self.paused {
+            return false;
+        }
+        self.messages
+            .iter()
+            .find(|m| m.state != "editing")
+            .is_some_and(|m| matches!(m.state.as_str(), "" | "queued"))
+    }
+
     pub(crate) fn ready_by_id(&self, id: &str) -> Result<QueuedMessage, ApiError> {
         let msg = self.messages.iter().find(|m| m.id == id)
             .ok_or_else(|| ApiError::new(404, "待发送消息已不在队列中"))?;
@@ -898,5 +914,41 @@ mod tests {
         eq.pause("");
         assert!(!eq.messages[0].manual_paused);
         assert_eq!(eq.messages[0].reason, "队列已暂停，请核对后手动重试");
+    }
+
+    #[test]
+    fn has_active_queue_tracks_ready_and_sending_items_while_excluding_paused_and_unknown() {
+        let mut queue = AntigravityQueue::default();
+        assert!(!queue.has_active_queue());
+
+        let m1 = queue.enqueue(json!({"prompt":"第一条","clientUserMessageId":"a1"}), 1);
+        let m2 = queue.enqueue(json!({"prompt":"第二条","clientUserMessageId":"a2"}), 2);
+        assert!(queue.has_active_queue());
+
+        // 队头手动暂停阻塞自动派发 -> false
+        queue.pause_item(&m1.id).unwrap();
+        assert!(!queue.has_active_queue());
+
+        // 恢复队头后恢复 true；标记 sending 即使整队 paused 也为 true
+        queue.resume_item(&m1.id).unwrap();
+        assert!(queue.has_active_queue());
+        queue.mark_sending(&m1.id).unwrap();
+        queue.paused = true;
+        assert!(queue.has_active_queue());
+
+        // sending 转 unknown 且整队暂停 -> false
+        queue.messages[0].state = "unknown".into();
+        assert!(!queue.has_active_queue());
+
+        // 仅编辑草稿 -> false；编辑后存在未暂停 queued -> true
+        let mut edit_only = AntigravityQueue::default();
+        let e1 = edit_only.enqueue(json!({"prompt":"草稿","clientUserMessageId":"e1"}), 1);
+        edit_only
+            .begin_edit(&e1.id, "ed1", &json!({"originalText":"草稿","clientUserMessageId":"e1","createdAt":1}))
+            .unwrap();
+        assert!(!edit_only.has_active_queue());
+        let _ = m2;
+        edit_only.enqueue(json!({"prompt":"后续","clientUserMessageId":"e2"}), 2);
+        assert!(edit_only.has_active_queue());
     }
 }

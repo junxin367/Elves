@@ -1220,6 +1220,7 @@ impl Conversation {
             "queueEpoch": queue["queueEpoch"],
             "queueRevision": queue["queueRevision"],
             "queuePaused": queue["queuePaused"],
+            "hasActiveQueue": self.remote_queue.has_active_queue(),
         });
         view
     }

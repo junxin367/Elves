@@ -9,7 +9,7 @@ import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, openPopup, togglePopup } from "../../ui/popup.js";
 import {
   closeComposerMenus, mutate, reloadThread, renderMessages, renderQueuedEditRecoveryControls,
-  updateComposer
+  renderSidebar, updateComposer
 } from "../../core/actions.js";
 import {
   getConversationPanesForThread, getMainConversationPane, getMainPaneRef, readMainSessionState
@@ -39,6 +39,7 @@ import {
 import { isActiveThread, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { conversationInstanceId } from "../session/instances.js";
+import { applySidebarThreadQueue } from "../sidebar/list-state.js";
 
 function hiddenQueuedEditingIds(threadId = readMainSessionState().selectedId) {
   if (typeof editingQueuedMessage === "undefined" || editingQueuedMessage?.threadId !== threadId) return null;
@@ -225,6 +226,10 @@ function targetPanesForQueue(id, pane = null) {
 }
 export function applyQueueSnapshot(id, messages, edits, snapshot = null, { authoritative = false, readVersion = null, pane = null, broadcast = undefined } = {}) {
   if (!id || !Array.isArray(messages)) return false;
+  if (typeof applySidebarThreadQueue === "function"
+      && applySidebarThreadQueue(id, { queuedMessages: messages, queuePaused: snapshot?.queuePaused })) {
+    try { if (typeof renderSidebar === "function") renderSidebar(); } catch {}
+  }
   const panes = targetPanesForQueue(id, pane);
   if (!panes.length) return false;
   let ok = true;

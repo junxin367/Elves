@@ -390,7 +390,11 @@ export function shell() {
   };
   mountMainNavigation({
     workspace,
-    onConversationVisibility: syncReceiptNotices,
+    onConversationVisibility: () => {
+      syncReceiptNotices();
+      // 切离或切回主会话页时同步刷新侧栏状态优先焦点保位与切离缓冲计时。
+      if (sidebar) renderSidebar();
+    },
     openSettings: mountSettingsPage,
     openScheduledTasks: mountScheduledTasksPage,
     openRemoteAccess: mountRemoteAccessPage,

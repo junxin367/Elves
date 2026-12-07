@@ -230,6 +230,46 @@ export function applySidebarThreadBackgroundTasks(id, items) {
     return previousSig !== nextSig;
   });
 }
+// 跟踪各侧边会话的活跃待派发队列状态，供主会话聚合 sideThreadAttention.activeQueue（按设备切换清空）。
+export const sidebarSideActiveQueues = new Map();
+// 与三端后端 has_active_queue 口径一致：存在正在派发（sending）或整队未暂停且队头为待自动派发排队消息时返回 true；
+// 手动暂停、系统暂停或送达待核对均不视为活跃队列。
+export function sidebarActiveQueueFromSnapshot(snapshot) {
+  const messages = Array.isArray(snapshot?.queuedMessages) ? snapshot.queuedMessages : [];
+  if (!messages.length) return false;
+  if (messages.some(message => message?.submission?.status === "sending")) return true;
+  if (snapshot?.queuePaused === true) return false;
+  const head = messages[0];
+  return !!head
+    && head.paused !== true
+    && head.manualPaused !== true
+    && head.remoteDeliveryState !== "outcome-unknown"
+    && head.submission?.status !== "outcome-unknown";
+}
+export function applySidebarThreadQueue(id, snapshot) {
+  if (!sidebar || typeof id !== "string" || !id || !Array.isArray(snapshot?.queuedMessages)) return false;
+  const nextActive = sidebarActiveQueueFromSnapshot(snapshot);
+  const directChanged = updateSidebarThread(id, item => {
+    const previous = item.hasActiveQueue === true;
+    item.hasActiveQueue = nextActive;
+    return previous !== nextActive;
+  });
+  const parentId = sidebar.sideThreadParents?.[id];
+  if (typeof parentId === "string" && parentId && parentId !== id) {
+    if (nextActive) sidebarSideActiveQueues.set(id, true);
+    else sidebarSideActiveQueues.delete(id);
+    const parentHasActiveQueue = Object.entries(sidebar.sideThreadParents || {})
+      .some(([sideId, ownerId]) => ownerId === parentId && sidebarSideActiveQueues.get(sideId) === true);
+    const parentChanged = updateSidebarThread(parentId, item => {
+      const previous = item.sideThreadAttention?.activeQueue === true;
+      if (previous === parentHasActiveQueue) return false;
+      item.sideThreadAttention = { ...(item.sideThreadAttention || {}), activeQueue: parentHasActiveQueue };
+      return true;
+    });
+    return directChanged || parentChanged;
+  }
+  return directChanged;
+}
 export let clientUnreadBadgeTimer = null, clientUnreadBadgeRequest = null;
 export function setClientUnreadBadgeTimer(value) { return clientUnreadBadgeTimer = value; }
 export function setClientUnreadBadgeRequest(value) { return clientUnreadBadgeRequest = value; }

@@ -12,6 +12,7 @@ import { connected, pageLeaving, session, setSidebar, sidebar } from "../../core
 import { api, promoteReadPriority } from "../api.js";
 import { appearance } from "../appearance/theme.js";
 import { newChatProjectOptions } from "../composer/creation-state.js";
+import { threadHasUnsentDraft } from "../composer/drafts.js";
 import { changeCreationProject } from "../composer/new-chat.js";
 import { selectionController } from "../conversation/selection-state.js";
 import { startNewChat } from "../conversation/selection.js";
@@ -20,7 +21,7 @@ import { antigravityThreadId, claudeThreadId, isActiveThread, privateInputScope,
 import { foregroundReadGeneration, initialAuthenticationRequired, recordRuntimeDiagnostic } from "../session/connection-state.js";
 import { enabledInstanceIds } from "../session/instances.js";
 import { applicationIcon, projectOpenInExplorer, threadOpenInMenu } from "../session/open-in.js";
-import { syncSideThreadUnread } from "../session/related-state.js";
+import { relatedSessionView, syncSideThreadUnread } from "../session/related-state.js";
 import { cacheDisplayData, sidebarSnapshot } from "../session/thread-cache.js";
 import {
   bindSidebarRowMenu, changeSidebar, filterSideThreadSidebar, hasPendingRecentPrioritySort,
@@ -37,7 +38,7 @@ import {
   projectVisibleThreadCounts, recentLimit, search,
   setClientUnreadBadgeRequest, setClientUnreadBadgeTimer, setRecentLimit, setSidebarFilterDeviceId, setSidebarRequest,
   setSidebarVersion, sidebarAttentionState, sidebarFilterDeviceId, sidebarReadRefreshSuppressions,
-  sidebarRecentDateGroups, sidebarRequest, sidebarTimestamp, sidebarUpdatedAt, sidebarVersion
+  sidebarRecentDateGroups, sidebarRequest, sidebarSideActiveQueues, sidebarTimestamp, sidebarUpdatedAt, sidebarVersion
 } from "./list-state.js";
 import { createSelectedThreadReconciler } from "./selected-thread-reconcile.js";
 import { checkThreadDeletion, deleteSidebarThread, threadDeletionConflict } from "./thread-deletion.js";
@@ -204,6 +205,7 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
     setSidebarFilterDeviceId(deviceId);
     restoreSidebarPreferences();
     sidebarReadRefreshSuppressions.clear();
+    sidebarSideActiveQueues.clear();
     projectVisibleThreadCounts.clear(); collapsedSidebarSections.clear();
   }
   const request = { deviceId, generation, controller: new AbortController(), cursor, nextCursor: cursor, again: false, resourcePriority,
@@ -326,8 +328,190 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
 
 const PRIORITY_STATUS_SORT_STORAGE_PREFIX = "elves-priority-status-order-v1:";
 const PRIORITY_STATUS_SORT_MAX_IDS = 4096;
+// 用户要求“状态优先”排序避免当前查看会话未读变已读或处理排队消息时立即下沉跳位：
+// 1. 当前正在查看的主会话变为已读空闲后持续原地保位，不启动下沉倒计时，直到切离会话或离开会话页；
+// 2. 切离无草稿会话后保留 4000ms 短缓冲（3～5 秒区间），存在未发送草稿时延长至 10000ms；
+// 3. 非当前会话从待处理变为已消除统一保留 3000ms 防抖宽限（吸收三端 750ms 队列出队到 turn/started 空窗与审批恢复间隙）；
+// 4. 倒计时到期时若指针悬停在优先事项区、正在按压或侧栏弹层展开，延后到交互结束后结算，避免在指针下跳行。
+const PRIORITY_DEMOTION_LEAVE_DELAY_MS = 4_000;
+const PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS = 10_000;
+const PRIORITY_DEMOTION_IDLE_GRACE_MS = 3_000;
+const PRIORITY_DEMOTION_POPUP_RECHECK_MS = 250;
 let priorityStatusOrderCache = { scope: null, mode: null, state: null, observedRaw: null };
 let priorityStatusStorageProjectionOnly = false;
+let priorityDemotionState = { scope: null, entries: new Map(), popupRecheckTimer: null };
+
+function clearPriorityDemotionState(nextScope = null) {
+  for (const entry of priorityDemotionState.entries.values()) {
+    if (entry.timer != null) clearTimeout(entry.timer);
+  }
+  priorityDemotionState.entries.clear();
+  if (priorityDemotionState.popupRecheckTimer != null) {
+    clearTimeout(priorityDemotionState.popupRecheckTimer);
+    priorityDemotionState.popupRecheckTimer = null;
+  }
+  priorityDemotionState.scope = nextScope;
+}
+
+function focusedRecentPriorityThreadId() {
+  const workspace = typeof document?.querySelector === "function"
+    ? document.querySelector(".workspace")
+    : typeof document?.body?.querySelector === "function"
+      ? document.body.querySelector(".workspace")
+      : null;
+  if (workspace?.hidden === true) return null;
+  const mainState = typeof readMainSessionState === "function" ? readMainSessionState() : null;
+  if (mainState?.creating === true) return null;
+  // 手机/整页进入当前主会话的侧边会话或子智能体时，仍视为正在处理所属主会话，避免误触发主会话切离下沉。
+  const related = typeof relatedSessionView !== "undefined" ? relatedSessionView : null;
+  const relatedOwner = related?.parentThreadId || related?.openedFromThreadId;
+  if (typeof relatedOwner === "string" && relatedOwner) return relatedOwner;
+  return typeof mainState?.selectedId === "string" && mainState.selectedId ? mainState.selectedId : null;
+}
+
+function isPriorityDemotionBlocked() {
+  const root = typeof $ === "function" ? $("#sidebar-content") : null;
+  if (!root) return false;
+  if (root._sidebarPressGuard?.active === true) return true;
+  if (root._priorityHoverGuard?.hovering === true) return true;
+  if (typeof activePopup !== "undefined" && activePopup && root.contains?.(activePopup.trigger)) return true;
+  return false;
+}
+
+function hasExpiredPriorityDemotion(now = Date.now()) {
+  for (const entry of priorityDemotionState.entries.values()) {
+    if (entry.mode === "grace" && Number.isFinite(entry.dueAt) && now >= entry.dueAt) return true;
+  }
+  return false;
+}
+
+function schedulePriorityDemotionPopupRecheck() {
+  if (priorityDemotionState.popupRecheckTimer != null || typeof setTimeout !== "function") return;
+  priorityDemotionState.popupRecheckTimer = setTimeout(() => {
+    priorityDemotionState.popupRecheckTimer = null;
+    triggerPriorityDemotionCheck();
+  }, PRIORITY_DEMOTION_POPUP_RECHECK_MS);
+}
+
+function triggerPriorityDemotionCheck() {
+  if (sidebarFilters.prioritySort !== "status" || !sidebar) return;
+  const root = typeof $ === "function" ? $("#sidebar-content") : null;
+  if (!root || !root.isConnected) return;
+  if (!hasExpiredPriorityDemotion()) return;
+  if (isPriorityDemotionBlocked()) {
+    // 悬停与按压结束会主动唤醒；若仅因侧栏弹层菜单开启而延后，使用轻量短轮询在菜单关闭后自动补绘。
+    if (root._sidebarPressGuard?.active !== true && root._priorityHoverGuard?.hovering !== true) {
+      schedulePriorityDemotionPopupRecheck();
+    }
+    return;
+  }
+  if (priorityDemotionState.popupRecheckTimer != null) {
+    clearTimeout(priorityDemotionState.popupRecheckTimer);
+    priorityDemotionState.popupRecheckTimer = null;
+  }
+  renderSidebar();
+}
+
+function schedulePriorityDemotionTimer(entry, now) {
+  if (typeof setTimeout !== "function") return;
+  if (entry.timer != null) clearTimeout(entry.timer);
+  const delay = Math.max(0, (entry.dueAt ?? now) - now);
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    triggerPriorityDemotionCheck();
+  }, delay);
+}
+
+function resolveEffectivePriorityPending(scope, previous, baseIds, pendingById) {
+  if (priorityDemotionState.scope !== scope) {
+    clearPriorityDemotionState(scope);
+  }
+  // 首次切入“状态优先”尚无上一帧演进态时，按当前真实状态一次性分层，不人为把已读旧会话滞留在待处理层。
+  if (!previous || !Array.isArray(previous.order) || !previous.order.length) {
+    clearPriorityDemotionState(scope);
+    return pendingById;
+  }
+  const baseSet = new Set(baseIds || []);
+  for (const [id, entry] of [...priorityDemotionState.entries.entries()]) {
+    if (!baseSet.has(id)) {
+      if (entry.timer != null) clearTimeout(entry.timer);
+      priorityDemotionState.entries.delete(id);
+    }
+  }
+  const now = Date.now();
+  const focusedId = focusedRecentPriorityThreadId();
+  const blocked = isPriorityDemotionBlocked();
+  const effectivePending = new Map();
+  let needsPopupRecheck = false;
+  for (const id of baseIds || []) {
+    if (!pendingById.has(id)) continue;
+    const rawPending = pendingById.get(id) === true;
+    const wasPending = previous.pending?.get(id) === true;
+    const existing = priorityDemotionState.entries.get(id) || null;
+    if (rawPending) {
+      if (existing) {
+        if (existing.timer != null) clearTimeout(existing.timer);
+        priorityDemotionState.entries.delete(id);
+      }
+      effectivePending.set(id, true);
+      continue;
+    }
+    if (!wasPending) {
+      if (existing) {
+        if (existing.timer != null) clearTimeout(existing.timer);
+        priorityDemotionState.entries.delete(id);
+      }
+      effectivePending.set(id, false);
+      continue;
+    }
+    // 以下为 wasPending === true && rawPending === false 的状态消除过渡期：
+    if (focusedId === id) {
+      if (existing?.timer != null) clearTimeout(existing.timer);
+      priorityDemotionState.entries.set(id, { mode: "focus-hold", dueAt: null, timer: null });
+      effectivePending.set(id, true);
+      continue;
+    }
+    if (!existing) {
+      const entry = { mode: "grace", dueAt: now + PRIORITY_DEMOTION_IDLE_GRACE_MS, timer: null };
+      priorityDemotionState.entries.set(id, entry);
+      schedulePriorityDemotionTimer(entry, now);
+      effectivePending.set(id, true);
+      continue;
+    }
+    if (existing.mode === "focus-hold") {
+      const hasDraft = typeof threadHasUnsentDraft === "function" && threadHasUnsentDraft(id);
+      const delay = hasDraft ? PRIORITY_DEMOTION_DRAFT_LEAVE_DELAY_MS : PRIORITY_DEMOTION_LEAVE_DELAY_MS;
+      existing.mode = "grace";
+      existing.dueAt = now + delay;
+      schedulePriorityDemotionTimer(existing, now);
+      effectivePending.set(id, true);
+      continue;
+    }
+    if (Number.isFinite(existing.dueAt) && now < existing.dueAt) {
+      if (existing.timer == null) schedulePriorityDemotionTimer(existing, now);
+      effectivePending.set(id, true);
+      continue;
+    }
+    if (blocked) {
+      const root = typeof $ === "function" ? $("#sidebar-content") : null;
+      if (root?._sidebarPressGuard?.active !== true && root?._priorityHoverGuard?.hovering !== true) {
+        needsPopupRecheck = true;
+      }
+      effectivePending.set(id, true);
+      continue;
+    }
+    if (existing.timer != null) clearTimeout(existing.timer);
+    priorityDemotionState.entries.delete(id);
+    effectivePending.set(id, false);
+  }
+  if (needsPopupRecheck) {
+    schedulePriorityDemotionPopupRecheck();
+  } else if (!hasExpiredPriorityDemotion(now) && priorityDemotionState.popupRecheckTimer != null) {
+    clearTimeout(priorityDemotionState.popupRecheckTimer);
+    priorityDemotionState.popupRecheckTimer = null;
+  }
+  return effectivePending;
+}
 
 function recentPriorityOrderStorageKey(scope) {
   return typeof scope === "string" && scope && scope.length <= 1024
@@ -406,6 +590,7 @@ export function installSidebarPrioritySortSync() {
     const key = recentPriorityOrderStorageKey(scope);
     if (!key || event.key !== null && event.key !== key) return;
     priorityStatusOrderCache = { scope: null, mode: null, state: null, observedRaw: null };
+    if (event.newValue === null) clearPriorityDemotionState(null);
     if (document.hidden || sidebarFilters.prioritySort !== "status" || event.newValue === null) return;
     if (!$("#sidebar-content")) return;
     priorityStatusStorageProjectionOnly = true;
@@ -414,20 +599,22 @@ export function installSidebarPrioritySortSync() {
   });
 }
 
-// 用户要求优先事项“状态优先”按会话状态优先排序，未读会话同样属于待处理状态会话；
-// 口径与现有“清除已读会话”/“移出分组”一致：等待审批/回复、执行中、执行异常、未读为待处理层，
+// 用户要求优先事项“状态优先”按会话状态优先排序，未读会话与正在处理排队消息的会话同样属于待处理状态会话；
+// 等待审批/回复、执行中、执行异常、未读以及存在未暂停待自动派发队列（含侧边聚合）为待处理层，
 // 已读空闲（含仅后台任务、仅待定时发送）为已消除层，外部占用（externalWriter）穿透看底层真实状态。
 export function isRecentPriorityPendingState(item) {
+  if (item?.hasActiveQueue === true || item?.sideThreadAttention?.activeQueue === true) return true;
   return !["idle", "scheduled", "background"].includes(
     sidebarAttentionState({ ...item, externalWriter: false })
   );
 }
 
-// 用户要求“状态优先”排序不能因某个会话状态变化而挤压状态尚未消除的前置会话：
+// 用户要求“状态优先”排序规则：
 // 1. 待处理状态会话始终排在状态已消除（已读空闲）会话之前；
-// 2. 同在待处理层的会话之间发生状态互转（如第 3 个未读变为执行中）时严格保留原位，不向前挤压；
-// 3. 只有前置会话状态消除沉入已消除层顶部（或被移出/删除）后，后方待处理会话才顺次前移；
-// 4. 已消除会话重新激活或新会话首次入组时排入待处理层末尾，绝不挤压上方未消除会话。
+// 2. 新会话首次加入优先事项且待处理，以及已消除会话重新激活为待处理时，排入待处理层最前面；
+// 3. 同在待处理层的会话之间发生状态互转（如第 3 个未读变为执行中、等待审批或执行异常）时严格保留原位，不互相挤压；
+// 4. 只有前置会话正式状态消除沉入已消除层顶部（或被移出/删除）后，后方待处理会话才顺次前移；
+// 5. 首次加入但当前已消除的会话（如分支出的空闲会话）排入已消除层最前面，仍位于全部待处理会话之后。
 export function reconcileRecentPriorityStatusState(previous, baseIds, pendingById) {
   const uniqueBaseIds = [];
   const baseSet = new Set();
@@ -470,7 +657,7 @@ export function reconcileRecentPriorityStatusState(previous, baseIds, pendingByI
     else addedCleared.push(id);
   }
   return {
-    order: [...stayPending, ...reactivated, ...addedPending, ...justCleared, ...stayCleared, ...addedCleared],
+    order: [...addedPending, ...reactivated, ...stayPending, ...addedCleared, ...justCleared, ...stayCleared],
     pending: nextPending,
   };
 }
@@ -478,9 +665,11 @@ export function reconcileRecentPriorityStatusState(previous, baseIds, pendingByI
 function resetPriorityStatusOrderForDefault(scope, authoritative) {
   // 仅在权威确认当前偏好为“加入顺序”时清空持久化缓存；共享设置瞬时未就绪/失联不得擦除已有防挤压序。
   if (authoritative) {
+    clearPriorityDemotionState(null);
     clearPersistedPriorityStatusOrder(scope);
     priorityStatusOrderCache = { scope, mode: "default", state: null, observedRaw: null };
   } else if (priorityStatusOrderCache.scope !== scope) {
+    clearPriorityDemotionState(null);
     priorityStatusOrderCache = { scope, mode: null, state: null, observedRaw: null };
   }
 }
@@ -535,7 +724,8 @@ function orderRecentPriorityByStatus(scope, baseIds, pendingById) {
   } else {
     priorityStatusOrderCache = { scope, mode: "status", state: null, observedRaw: null };
   }
-  const next = reconcileRecentPriorityStatusState(previous, baseIds, pendingById);
+  const effectivePending = resolveEffectivePriorityPending(scope, previous, baseIds, pendingById);
+  const next = reconcileRecentPriorityStatusState(previous, baseIds, effectivePending);
   const { serialized, persisted } = writePersistedPriorityStatusOrder(scope, next, available ? raw : null);
   // 配额满导致 setItem 失败时保留本次观察到的磁盘 raw，避免下一帧误判为跨页修改而将内存最新序回滚到旧快照。
   priorityStatusOrderCache = {
@@ -649,7 +839,10 @@ export function renderSidebar() {
       pressGuard.pointerId = null;
       pressGuard.pressedAnchor = null;
       if (!root.isConnected) { pressGuard.dispose(); return; }
-      if (!pressGuard.deferred) return;
+      if (!pressGuard.deferred) {
+        if (hasExpiredPriorityDemotion()) triggerPriorityDemotionCheck();
+        return;
+      }
       const projectionOnly = pressGuard.deferredProjectionOnly;
       pressGuard.deferred = false;
       pressGuard.deferredProjectionOnly = false;
@@ -692,6 +885,7 @@ export function renderSidebar() {
         pressGuard.pointerId = null;
         pressGuard.pressedAnchor = null;
         if (pressGuard.deferred) pressGuard.flushTimer = setTimeout(flushDeferred, 0);
+        else if (hasExpiredPriorityDemotion()) pressGuard.flushTimer = setTimeout(triggerPriorityDemotionCheck, 0);
       }
     }, listenerOpts(true));
     const onPointerRelease = event => {
@@ -710,6 +904,56 @@ export function renderSidebar() {
       if (pressGuard.active) scheduleFlush();
     }, listenerOpts(false));
     root._sidebarPressGuard = pressGuard;
+  }
+  // 指针悬停在“优先事项”分组标题或列表体期间挂起到期沉降，离开后立即结算，防止用户准备点击时在指针底下跳行；
+  // 仅跟踪 mouse/pen 指针，排除 touch 防止触屏点击后缺少 pointerleave 导致长期卡死不沉降。
+  let hoverGuard = root._priorityHoverGuard;
+  if (!hoverGuard && typeof root.addEventListener === "function") {
+    const hoverController = typeof AbortController === "function" ? new AbortController() : null;
+    const hoverOpts = hoverController ? { signal: hoverController.signal } : false;
+    hoverGuard = {
+      hovering: false,
+      dispose() {
+        hoverGuard.hovering = false;
+        hoverController?.abort();
+      }
+    };
+    const inPriorityArea = target => {
+      const node = target?.nodeType === 1 ? target : target?.parentElement;
+      if (!node) return false;
+      const sec = root._sidebarDomCache?.sections?.get("list:priority");
+      if (sec) return sec.heading.contains?.(node) === true || sec.body.contains?.(node) === true;
+      return node.id === "sidebar-section-list%3Apriority" || !!node.closest?.(".priority-section-label");
+    };
+    const setHovering = next => {
+      if (hoverGuard.hovering === next) return;
+      hoverGuard.hovering = next;
+      if (!next && hasExpiredPriorityDemotion()) triggerPriorityDemotionCheck();
+    };
+    const onPointerTrack = event => {
+      if (!root.isConnected) { hoverGuard.dispose(); return; }
+      if (event.pointerType === "touch") return;
+      setHovering(inPriorityArea(event.target));
+    };
+    root.addEventListener("pointermove", onPointerTrack, hoverOpts);
+    root.addEventListener("pointerover", onPointerTrack, hoverOpts);
+    root.addEventListener("pointerleave", () => {
+      if (!root.isConnected) { hoverGuard.dispose(); return; }
+      setHovering(false);
+    }, hoverOpts);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("blur", () => {
+        if (!root.isConnected) { hoverGuard.dispose(); return; }
+        setHovering(false);
+      }, hoverOpts);
+    }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", () => {
+        if (!root.isConnected) { hoverGuard.dispose(); return; }
+        if (document.hidden) setHovering(false);
+      }, hoverOpts);
+    }
+    root._priorityHoverGuard = hoverGuard;
   }
   if (pressGuard?.active) {
     if (!root.isConnected) {

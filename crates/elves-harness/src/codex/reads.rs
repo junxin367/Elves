@@ -186,13 +186,14 @@ impl CodexHarness {
         )?;
         // 用户要求 App 添加的项目也进入目录；只合并明确保存的项目，不从会话 cwd 合成。
         let mut projects = self.merge_local_projects(desktop.merge(project_rows)).await;
-        // 侧栏只需要置顶与排序，不能复制整份消息队列、图片和历史回执。
+        // 侧栏只需要置顶、排序与轻量活跃队列标识，不能复制整份消息队列、图片和历史回执。
         let (
             mut thread_pins,
             project_pins,
             project_pin_overrides,
             project_pin_revisions,
             preferences,
+            active_queue_threads,
         ) = {
             // 先走无锁只读快照检查是否存在过期 desktop revision；绝大多数侧栏读取无需抢 store 写锁。
             let snap = self.store_read();
@@ -231,6 +232,7 @@ impl CodexHarness {
                     store.data.project_pin_overrides.clone(),
                     store.data.project_pin_desktop_revisions.clone(),
                     store.data.preferences.clone(),
+                    store.data.active_queue_thread_ids(),
                 )
             } else {
                 (
@@ -239,6 +241,7 @@ impl CodexHarness {
                     snap.0.project_pin_overrides.clone(),
                     snap.0.project_pin_desktop_revisions.clone(),
                     snap.0.preferences.clone(),
+                    snap.0.active_queue_thread_ids(),
                 )
             }
         };
@@ -301,6 +304,7 @@ impl CodexHarness {
             flags["unread"] = json!(flags["unread"] == true || unread);
             flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
             flags["background"] = json!(flags["background"] == true || has_background);
+            flags["activeQueue"] = json!(flags["activeQueue"] == true || active_queue_threads.contains(id));
         }
         for (id, side) in &projection.sides.threads {
             if side.closed {
@@ -310,6 +314,7 @@ impl CodexHarness {
             let active = summary["priority"]["active"] == true;
             let waiting = summary["priority"]["attentionState"] == "waiting";
             let unread = side.unread && !active && !waiting;
+            let has_active_queue = !side.expired && !side.closing && side.queue.has_active_queue(id);
             side_ids.push(id.clone());
             side_parents.insert(id.clone(), json!(side.parent));
             if unread {
@@ -323,6 +328,7 @@ impl CodexHarness {
             merge_side_waiting_kinds(flags, &summary, waiting);
             flags["unread"] = json!(flags["unread"] == true || unread);
             flags["error"] = json!(flags["error"] == true || summary["priority"]["attentionState"] == "error");
+            flags["activeQueue"] = json!(flags["activeQueue"] == true || has_active_queue);
         }
         for row in rows {
             if projection.is_deleted(row["id"].as_str().unwrap_or("")) {
@@ -337,12 +343,14 @@ impl CodexHarness {
                 .unwrap_or(Value::Null);
             thread["pinned"] = json!(thread_pins.contains(thread["id"].as_str().unwrap_or("")));
             thread = projection.thread(thread["id"].as_str().unwrap_or(""), thread.clone());
+            let thread_id = thread["id"].as_str().unwrap_or("").to_owned();
             // 仅后台已核对的外部写入者显示锁；核对失败为 null，不阻断整个目录，也不当作确认释放。
-            thread["externalWriter"] = json!(ownership.get(thread["id"].as_str().unwrap_or("")));
-            if let Some(items) = background_tasks.get(thread["id"].as_str().unwrap_or("")) {
+            thread["externalWriter"] = json!(ownership.get(thread_id.as_str()));
+            thread["hasActiveQueue"] = json!(active_queue_threads.contains(thread_id.as_str()));
+            if let Some(items) = background_tasks.get(thread_id.as_str()) {
                 thread["backgroundTaskItems"] = json!(items);
             }
-            if let Some(attention) = side_attention.get(thread["id"].as_str().unwrap_or("")) {
+            if let Some(attention) = side_attention.get(thread_id.as_str()) {
                 thread["sideThreadAttention"] = attention.clone();
             }
             if let Some(index) = project_index {

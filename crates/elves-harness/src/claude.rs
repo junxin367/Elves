@@ -459,7 +459,7 @@ impl Conversation {
             },
             "error": failed,
         });
-        json!({"id":self.id,"backend":self.backend,"title":self.title,"cwd":self.cwd,
+        let mut view = json!({"id":self.id,"backend":self.backend,"title":self.title,"cwd":self.cwd,
             "projectId":self.project_id,"model":self.model,"reasoningEffort":self.effort,
             "createdAt":self.created_at,"updatedAt":self.updated_at,"recencyAt":self.updated_at,
             "pinned":self.pinned,"hasUnreadTurn":self.unread,"hostId":"local","ephemeral":false,
@@ -493,7 +493,10 @@ impl Conversation {
             "instanceId":self.config.instance_id(),
             "instanceLabel":super::instances::label("claude",&self.config.distribution,&self.config.user),
             "wslUser":if self.config.is_local() { Value::Null } else { json!(self.config.user) },
-            "capabilities":capabilities})
+            "capabilities":capabilities});
+        view["hasActiveQueue"] =
+            json!(self.shared && self.remote_queue.has_active_queue(&self.queued_messages));
+        view
     }
 }
 

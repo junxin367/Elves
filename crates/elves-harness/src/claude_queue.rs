@@ -206,6 +206,28 @@ impl RemoteQueue {
     pub(super) fn is_awaiting_compaction(&self) -> bool {
         self.awaiting_compaction.is_some()
     }
+    // 用户要求优先事项“状态优先”排序在会话处理排队消息的轮次切换空窗期不跳位：
+    // 仅当存在原生队列项、正在派发的非直发排队消息，或整队未暂停且队头（跳过编辑草稿与直发记录）为待自动派发 queued 时返回 true；
+    // 单条手动暂停、系统暂停或送达未知均不视为活跃队列。
+    pub(super) fn has_active_queue(&self, native_queued: &[Value]) -> bool {
+        if !native_queued.is_empty() {
+            return true;
+        }
+        if self
+            .messages
+            .iter()
+            .any(|m| !m.direct && m.state == "sending")
+        {
+            return true;
+        }
+        if self.paused {
+            return false;
+        }
+        self.messages
+            .iter()
+            .find(|m| m.state != "editing" && !m.direct)
+            .is_some_and(|m| m.state == "queued")
+    }
 
     pub(super) fn observe_compaction(&mut self, control: &Value) {
         let confirmed: Vec<_> = self
@@ -3116,6 +3138,52 @@ mod tests {
             editing_queue.messages[0].state, "paused",
             "编辑期间发生错误暂停后，取消编辑必须恢复为 paused 而非 queued"
         );
+    }
+
+    #[test]
+    fn remote_queue_has_active_queue_covers_native_sending_and_fifo_pause_boundaries() {
+        let make = |id: &str, state: &str, direct: bool| Message {
+            id: id.into(),
+            payload: json!({"prompt": id, "clientUserMessageId": id}),
+            compact: false,
+            created_at: 100,
+            device_id: "dev".into(),
+            key_id: "key".into(),
+            state: state.into(),
+            direct,
+            steer: false,
+            reason: String::new(),
+            manual_paused: state == "paused",
+            native_intent: None,
+            native_edit: None,
+            native_command_id: None,
+            since: 0,
+        };
+        let mut q = RemoteQueue::default();
+        assert!(!q.has_active_queue(&[]));
+        // 原生队列有待执行项 -> true
+        assert!(q.has_active_queue(&[json!({"id": "native-1"})]));
+
+        // 仅直发或编辑草稿不算活跃队列
+        q.messages.push(make("d1", "sending", true));
+        q.messages.push(make("e1", "editing", false));
+        assert!(!q.has_active_queue(&[]));
+
+        // 队头 queued -> true；整队暂停 -> false；非直发 sending 优先返回 true
+        q.messages.push(make("q1", "queued", false));
+        assert!(q.has_active_queue(&[]));
+        q.paused = true;
+        assert!(!q.has_active_queue(&[]));
+        q.messages.push(make("s1", "sending", false));
+        assert!(q.has_active_queue(&[]));
+
+        // 队头 paused 或 unknown 阻塞后续 queued -> false
+        let mut blocked = RemoteQueue::default();
+        blocked.messages.push(make("p1", "paused", false));
+        blocked.messages.push(make("q2", "queued", false));
+        assert!(!blocked.has_active_queue(&[]));
+        blocked.messages[0].state = "unknown".into();
+        assert!(!blocked.has_active_queue(&[]));
     }
 
     #[test]
