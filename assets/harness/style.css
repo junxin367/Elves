@@ -715,7 +715,8 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-trigger[aria-invalid=true]{border-color:var(--danger)}
 :root:not([data-input-modality=pointer]) .ui-datetime-trigger[aria-invalid=true]:focus-visible,:root:not([data-input-modality=pointer]) .ui-datetime-trigger--mode-icon[aria-invalid=true]:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger--mode-icon[aria-invalid=true][data-input-focused=true]:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger[aria-invalid=true][aria-expanded=true]{outline-color:var(--danger);border-color:transparent}
 .ui-datetime-trigger:disabled,.ui-datetime-trigger[data-disabled=true]{opacity:.45;cursor:not-allowed}
-.ui-datetime-popover{--dt-cell-w:38px;--dt-cell-h:28px;--dt-col-gap:6px;--dt-row-gap:3px;position:fixed;inset:auto;margin:0;display:flex;flex-direction:column;width:max-content;max-width:calc(100vw - 16px);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--control-bg,var(--side));color:var(--text);box-shadow:var(--menu-shadow,0 8px 28px #0002);z-index:var(--layer-menu);overflow:hidden;font-variant-numeric:tabular-nums;animation:popup-appear var(--duration-popup) ease-out}
+/* 用户要求日期时间浮层打开直接显示（无入场渐显），仅关闭时经 .ui-menu-closing 淡出 120ms。 */
+.ui-datetime-popover{--dt-cell-w:38px;--dt-cell-h:28px;--dt-col-gap:6px;--dt-row-gap:3px;position:fixed;inset:auto;margin:0;display:flex;flex-direction:column;width:max-content;max-width:calc(100vw - 16px);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--control-bg,var(--side));color:var(--text);box-shadow:var(--menu-shadow,0 8px 28px #0002);z-index:var(--layer-menu);overflow:hidden;font-variant-numeric:tabular-nums}
 .ui-datetime-popover[popover]:not(:popover-open){display:none}
 .ui-datetime-body{display:flex;align-items:stretch}
 .ui-datetime-presets{width:118px;padding:12px 8px;border-right:1px solid var(--line);background:color-mix(in srgb,var(--side) 60%,var(--bg));display:flex;flex-direction:column;gap:3px;flex-shrink:0}
@@ -1409,7 +1410,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .mobile-sidebar-footer .footer-button{min-height:var(--control-menu-height)}
 #appearance-button{font-weight:500}
 /* @harness-shared-ui:start popup-menu */
-.ui-popup{position:fixed;inset:auto;margin:0;display:flex;flex-direction:column;max-width:calc(100vw - 16px);max-height:var(--popup-max-height);min-width:0;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup);padding:4px;box-shadow:var(--menu-shadow);z-index:var(--layer-menu);overflow:hidden;animation:popup-appear var(--duration-popup) ease-out}
+/* 用户要求全部菜单组件打开时立即直接显示（不播放入场渐显），仅在关闭时统一 120ms 淡出。 */
+.ui-popup{position:fixed;inset:auto;margin:0;display:flex;flex-direction:column;max-width:calc(100vw - 16px);max-height:var(--popup-max-height);min-width:0;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup);padding:4px;box-shadow:var(--menu-shadow);z-index:var(--layer-menu);overflow:hidden}
 .ui-popup[popover]:not(:popover-open){display:none}
 /* 用户要求控件与九类弹出菜单视觉层级对齐 Codex App；常驻分组菜单、额度、用量及取色器不接入 ui-menu。
  * 默认字号对应界面 14px；实际整数结果由 appearance/apply.js 按 100% / 92.86% / 85.71% / 78.57% 一次四舍五入写入，
@@ -1646,7 +1648,6 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .model-effort{color:var(--muted);flex-shrink:0}
 /* @harness-shared-ui:start keyframes */
 @keyframes thread-spin{to{transform:rotate(360deg)}}
-@keyframes popup-appear{from{opacity:0}to{opacity:1}}
 @keyframes menu-fade-out{from{opacity:1}to{opacity:0}}
 @keyframes ui-pulse{50%{opacity:.9}}
 @keyframes ui-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
@@ -2958,11 +2959,11 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-related-menu-layer[hidden],.session-related-menu-context[hidden]{display:none}
 .session-related-menu-suspended,.ui-menu-no-exit{transition:none!important}
 .session-related-menu-suspended{display:none!important;pointer-events:none!important}
-/* 用户要求（OPT-002）：常驻复用 DOM 的 [hidden] 切换类菜单（输入区模型/斜杠菜单、会话菜单及侧边右键菜单、实例 API 模型下拉）
- * 通过 allow-discrete 在 hidden=true 瞬间立即逻辑关闭并禁交互，视觉上保持原层平滑淡出 120ms（--duration-menu-exit），
- * 旧版浏览器不支持 allow-discrete 时自动无损回退为立即隐藏。 */
-.composer-popover.ui-menu,.session-related-menu-layer,.session-related-menu-context,.instance-api-model-menu{opacity:1;transition:opacity var(--duration-menu-exit,120ms) ease-out,display var(--duration-menu-exit,120ms) allow-discrete,overlay var(--duration-menu-exit,120ms) allow-discrete}
-.composer-popover.ui-menu[hidden],.session-related-menu-layer[hidden],.session-related-menu-context[hidden],.instance-api-model-menu[hidden]{opacity:0;pointer-events:none}
+/* 用户要求（OPT-002）：全部菜单打开立即直接显示（无入场渐显），仅关闭时平滑淡出 120ms（--duration-menu-exit）；
+ * 常驻复用 DOM 的 [hidden] 切换类菜单（输入区模型/斜杠菜单、会话菜单及侧边右键菜单、实例 API 模型下拉）将 allow-discrete 过渡仅写在 [hidden] 关闭态，
+ * 避免关闭中途快速重开时反向淡入，旧版浏览器不支持 allow-discrete 时自动无损回退为立即隐藏。 */
+.composer-popover.ui-menu,.session-related-menu-layer,.session-related-menu-context,.instance-api-model-menu{opacity:1;transition:none}
+.composer-popover.ui-menu[hidden],.session-related-menu-layer[hidden],.session-related-menu-context[hidden],.instance-api-model-menu[hidden]{opacity:0;pointer-events:none;transition:opacity var(--duration-menu-exit,120ms) ease-out,display var(--duration-menu-exit,120ms) allow-discrete,overlay var(--duration-menu-exit,120ms) allow-discrete}
 .session-related-menu-layer[hidden]>*{pointer-events:none}
 .session-related-menu-layer::backdrop{background:transparent}
 /* 会话菜单复用统一 --menu-shadow（方案 A 克制双层浮影），确保深色主题与背景图压盖正文气泡时层次清晰。 */
@@ -3541,7 +3542,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .instance-api-status{margin:0;flex:1 1 auto;min-width:0}
 .instance-api-footer-actions{display:flex;align-items:center;gap:12px;margin-left:auto}
 /* 实际请求模型内联下拉菜单挂在 body 顶层，遵循统一菜单层级 var(--layer-menu) 与弹层圆角/阴影/字号变量。 */
-.instance-api-model-menu{position:fixed;z-index:var(--layer-menu);max-height:220px;overflow-y:auto;padding:var(--menu-padding);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--control-bg,var(--side));color:var(--text);box-shadow:var(--menu-shadow);scrollbar-width:thin;animation:popup-appear var(--duration-popup) ease-out}
+.instance-api-model-menu{position:fixed;z-index:var(--layer-menu);max-height:220px;overflow-y:auto;padding:var(--menu-padding);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--control-bg,var(--side));color:var(--text);box-shadow:var(--menu-shadow);scrollbar-width:thin}
 .instance-api-model-menu[hidden]{display:none}
 .instance-api-model-option{display:block;width:100%;min-height:var(--menu-item-height);padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border:0;border-radius:var(--radius-control);background:transparent;color:var(--text);font:inherit;font-size:var(--menu-font-size);line-height:1.4;text-align:left;overflow-wrap:anywhere;cursor:pointer}
 .instance-api-model-option:hover,.instance-api-model-option[aria-selected=true],.instance-api-model-option.is-highlighted{background:var(--control-hover,var(--hover))}

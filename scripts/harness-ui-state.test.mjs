@@ -49035,9 +49035,11 @@ test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms
 
   assert.match(popupBlock[1], /--duration-menu-exit:120ms/, "共享弹窗变量必须定义 --duration-menu-exit:120ms");
   assert.match(popupBlock[1], /\.ui-menu-closing\.ui-menu-closing\[data-menu-closing=true\]\{animation:menu-fade-out var\(--duration-menu-exit,120ms\) ease-out forwards;pointer-events:none\}/);
+  assert.doesNotMatch(styleCss, /popup-appear/, "所有菜单与日期时间浮层打开须立即显示，不得保留 popup-appear 渐显动画");
   assert.match(keyframesBlock[1], /@keyframes menu-fade-out\{from\{opacity:1\}to\{opacity:0\}\}/);
-  assert.match(styleCss, /\.composer-popover\.ui-menu,\.session-related-menu-layer,\.session-related-menu-context,\.instance-api-model-menu\{opacity:1;transition:opacity var\(--duration-menu-exit,120ms\) ease-out,display var\(--duration-menu-exit,120ms\) allow-discrete,overlay var\(--duration-menu-exit,120ms\) allow-discrete\}/);
-  assert.match(styleCss, /\.composer-popover\.ui-menu\[hidden\],\.session-related-menu-layer\[hidden\],\.session-related-menu-context\[hidden\],\.instance-api-model-menu\[hidden\]\{opacity:0;pointer-events:none\}/);
+  assert.match(styleCss, /\.composer-popover\.ui-menu,\.session-related-menu-layer,\.session-related-menu-context,\.instance-api-model-menu\{opacity:1;transition:none\}/,
+    "复用类菜单打开态必须禁用 transition，避免关闭中途快速重开反向淡入");
+  assert.match(styleCss, /\.composer-popover\.ui-menu\[hidden\],\.session-related-menu-layer\[hidden\],\.session-related-menu-context\[hidden\],\.instance-api-model-menu\[hidden\]\{opacity:0;pointer-events:none;transition:opacity var\(--duration-menu-exit,120ms\) ease-out,display var\(--duration-menu-exit,120ms\) allow-discrete,overlay var\(--duration-menu-exit,120ms\) allow-discrete\}/);
   assert.match(styleCss, /\.session-related-menu-suspended,\.ui-menu-no-exit\{transition:none!important\}/);
   assert.match(styleCss, /\.session-related-menu-layer\.session-menu-pinned:not\(\[hidden\]\)>\.session-related-menu:not\(\[hidden\]\)\{pointer-events:auto\}/,
     "固定会话菜单的 pointer-events:auto 必须限定在 :not([hidden])，防止关闭 120ms 淡出期间拦截点击");

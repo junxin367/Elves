@@ -5182,10 +5182,16 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
     assert.equal(await waitUntil(`window.__opt002Ready === true`), true,
       `OPT-002 测试页应加载成功：${cdp.exceptions.join(" | ")}`);
 
-    // 1. 通用弹层 .ui-popup：关闭瞬间 #active-popup 归零且 pointer-events:none，中段 0<opacity<1 且时长 0.12s，180ms 后彻底移除
+    // 1. 通用弹层 .ui-popup：打开瞬间必须立即以 opacity=1 显示（无入场动画）；关闭瞬间 #active-popup 归零且 pointer-events:none，中段 0<opacity<1 且时长 0.12s，180ms 后彻底移除
     const popupCheck = await cdp.eval(`(async () => {
       window.__opt002.openPopup();
-      await new Promise(r => setTimeout(r, 230));
+      const openNode = document.getElementById("active-popup");
+      const openImmediate = {
+        exists: Boolean(openNode),
+        opacity: openNode ? Number(getComputedStyle(openNode).opacity) : -1,
+        animName: openNode ? getComputedStyle(openNode).animationName : "",
+        animCount: openNode ? openNode.getAnimations().length : -1,
+      };
       const beforeId = Boolean(document.getElementById("active-popup"));
       window.__opt002.closePopup();
       const immediate = {
@@ -5202,8 +5208,12 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
       const midOpacity = midEl ? Number(getComputedStyle(midEl).opacity) : -1;
       await new Promise(r => setTimeout(r, 150));
       const afterNodes = document.querySelectorAll(".ui-popup").length;
-      return { beforeId, immediate, midOpacity, afterNodes };
+      return { openImmediate, beforeId, immediate, midOpacity, afterNodes };
     })()`);
+    assert.equal(popupCheck.openImmediate.exists, true);
+    assert.equal(popupCheck.openImmediate.opacity, 1, ".ui-popup 打开瞬间必须立即 opacity=1，不得渐显");
+    assert.equal(popupCheck.openImmediate.animName, "none", ".ui-popup 打开时不得附带入场动画");
+    assert.equal(popupCheck.openImmediate.animCount, 0, ".ui-popup 打开瞬间不得有运行中的动画");
     assert.equal(popupCheck.beforeId, true);
     assert.equal(popupCheck.immediate.activePopup, false, "关闭瞬间逻辑态 activePopup 应立即清空");
     assert.equal(popupCheck.immediate.byId, false, "关闭瞬间 #active-popup id 应立即剥离");
@@ -5267,10 +5277,15 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
     assert.equal(submenuAndFlush.closingBoth, 2, "关闭父菜单时父子菜单应同步进入淡出态");
     assert.equal(submenuAndFlush.afterFlush, 0, "模态弹窗打开前 flushClosingMenus 必须立刻清理所有淡出中的 top-layer 浮层");
 
-    // 3. 日期时间浮层 .ui-datetime-popover 与审批拆分菜单 .approval-split-menu 同样 0.12s 淡出并干净移除
+    // 3. 日期时间浮层 .ui-datetime-popover 与审批拆分菜单 .approval-split-menu：打开瞬间直接显示，关闭 0.12s 淡出并干净移除
     const dtAndSplit = await cdp.eval(`(async () => {
       window.__opt002.openDateTime();
-      await new Promise(r => setTimeout(r, 230));
+      const dtOpenNode = document.querySelector(".ui-datetime-popover");
+      const dtOpen = {
+        opacity: dtOpenNode ? Number(getComputedStyle(dtOpenNode).opacity) : -1,
+        animName: dtOpenNode ? getComputedStyle(dtOpenNode).animationName : "",
+        animCount: dtOpenNode ? dtOpenNode.getAnimations().length : -1,
+      };
       window.__opt002.closeDateTime();
       const dtClosing = document.querySelector(".ui-datetime-popover.ui-menu-closing");
       const dtDur = dtClosing ? getComputedStyle(dtClosing).animationDuration : "";
@@ -5281,6 +5296,11 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
       const dtAfter = document.querySelectorAll(".ui-datetime-popover").length;
 
       const splitNode = window.__opt002.openApprovalSplit();
+      const splitOpen = {
+        opacity: Number(getComputedStyle(splitNode).opacity),
+        animName: getComputedStyle(splitNode).animationName,
+        animCount: splitNode.getAnimations().length,
+      };
       window.__opt002.closeApprovalSplit(splitNode);
       const splitDur = getComputedStyle(splitNode).animationDuration;
       await new Promise(r => setTimeout(r, 45));
@@ -5288,8 +5308,14 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
       await new Promise(r => setTimeout(r, 150));
       const splitAfter = document.querySelectorAll(".approval-split-menu").length;
 
-      return { dtDur, dtPe, dtMid, dtAfter, splitDur, splitMid, splitAfter };
+      return { dtOpen, dtDur, dtPe, dtMid, dtAfter, splitOpen, splitDur, splitMid, splitAfter };
     })()`);
+    assert.equal(dtAndSplit.dtOpen.opacity, 1, ".ui-datetime-popover 打开瞬间必须立即 opacity=1");
+    assert.equal(dtAndSplit.dtOpen.animName, "none", ".ui-datetime-popover 打开时不得附带入场动画");
+    assert.equal(dtAndSplit.dtOpen.animCount, 0);
+    assert.equal(dtAndSplit.splitOpen.opacity, 1, ".approval-split-menu 打开瞬间必须立即 opacity=1");
+    assert.equal(dtAndSplit.splitOpen.animName, "none");
+    assert.equal(dtAndSplit.splitOpen.animCount, 0);
     assert.equal(dtAndSplit.dtDur, "0.12s");
     assert.equal(dtAndSplit.dtPe, "none");
     assert.ok(dtAndSplit.dtMid > 0 && dtAndSplit.dtMid < 1, `日期浮层淡出中段应半透明，实际=${dtAndSplit.dtMid}`);
@@ -5298,7 +5324,8 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
     assert.ok(dtAndSplit.splitMid > 0 && dtAndSplit.splitMid < 1, `审批拆分菜单淡出中段应半透明，实际=${dtAndSplit.splitMid}`);
     assert.equal(dtAndSplit.splitAfter, 0);
 
-    // 4. 常驻 [hidden] 菜单（model-settings、skill-menu、session-related-menu-layer、session-related-menu-context、instance-api-model-menu）
+    // 4. 常驻 [hidden] 菜单（model-settings、skill-menu、session-related-menu-layer、session-related-menu-context、instance-api-model-menu）：
+    // 首次打开与关闭中途快速重开都必须立即 opacity=1 且无入场/反向过渡，关闭仍保留 120ms 淡出
     const hiddenMenus = await cdp.eval(`(async () => {
       const m = document.getElementById("model-menu");
       const s = document.getElementById("skill-menu");
@@ -5306,12 +5333,42 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
       const card = document.getElementById("session-card");
       const c = document.getElementById("session-context");
       const a = document.getElementById("api-menu");
+      const readOpenState = (el) => ({
+        op: Number(getComputedStyle(el).opacity),
+        animName: getComputedStyle(el).animationName,
+        animCount: el.getAnimations().length,
+      });
       m.hidden = false; m.showPopover();
       s.hidden = false;
       l.hidden = false; l.showPopover();
       c.hidden = false;
       a.hidden = false;
-      await new Promise(r => setTimeout(r, 230));
+      const coldOpen = {
+        m: readOpenState(m),
+        s: readOpenState(s),
+        l: readOpenState(l),
+        c: readOpenState(c),
+        a: readOpenState(a),
+      };
+      // 先触发一次关闭，在淡出 30ms 中途立即重开，验证不会反向淡入
+      m.hidePopover(); m.hidden = true;
+      s.hidden = true;
+      l.hidePopover(); l.hidden = true;
+      c.hidden = true;
+      a.hidden = true;
+      await new Promise(r => setTimeout(r, 30));
+      m.hidden = false; m.showPopover();
+      s.hidden = false;
+      l.hidden = false; l.showPopover();
+      c.hidden = false;
+      a.hidden = false;
+      const rapidOpen = {
+        m: readOpenState(m),
+        s: readOpenState(s),
+        l: readOpenState(l),
+        c: readOpenState(c),
+        a: readOpenState(a),
+      };
       const openPe = { cardPe: getComputedStyle(card).pointerEvents, ctxPe: getComputedStyle(c).pointerEvents };
       // 先单独隐藏右键子菜单 c，确认在 pinned 展开态下 c 立即变为 pointer-events:none 而主卡片仍可点击
       c.hidden = true;
@@ -5338,8 +5395,17 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
         cDisp: getComputedStyle(c).display,
         aDisp: getComputedStyle(a).display,
       };
-      return { openPe, ctxOnlyHiddenPe, mid, end };
+      return { coldOpen, rapidOpen, openPe, ctxOnlyHiddenPe, mid, end };
     })()`);
+    for (const [key, label] of [
+      ["m", "模型菜单"], ["s", "斜杠菜单"], ["l", "会话菜单"], ["c", "会话右键菜单"], ["a", "实例 API 模型下拉"],
+    ]) {
+      assert.equal(hiddenMenus.coldOpen[key].op, 1, `${label} 首次打开瞬间必须立即 opacity=1`);
+      assert.equal(hiddenMenus.coldOpen[key].animName, "none", `${label} 首次打开不得附带入场动画`);
+      assert.equal(hiddenMenus.coldOpen[key].animCount, 0, `${label} 首次打开不得触发运行中的动画或过渡`);
+      assert.equal(hiddenMenus.rapidOpen[key].op, 1, `${label} 淡出中途快速重开必须立即 opacity=1，不得反向淡入`);
+      assert.equal(hiddenMenus.rapidOpen[key].animCount, 0, `${label} 淡出中途快速重开不得存在反向过渡`);
+    }
     assert.equal(hiddenMenus.openPe.cardPe, "auto");
     assert.equal(hiddenMenus.openPe.ctxPe, "auto");
     assert.equal(hiddenMenus.ctxOnlyHiddenPe.cardPe, "auto");
@@ -5378,7 +5444,7 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
     assert.equal(reducedCheck.skillDisp, "none", "prefers-reduced-motion:reduce 下关闭斜杠菜单必须立即 display:none");
     assert.equal(reducedCheck.sessionDisp, "none", "prefers-reduced-motion:reduce 下关闭会话菜单必须立即 display:none");
 
-    // 6. 独立代理管理器共享样式区块（@harness-shared-ui）同样具备 0.12s 淡出
+    // 6. 独立代理管理器共享样式区块（@harness-shared-ui）同样打开立即显示且关闭具备 0.12s 淡出
     await cdp.send("Emulation.setEmulatedMedia", {
       features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
     });
@@ -5386,15 +5452,23 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
     assert.equal(await waitUntil(`window.__mgrReady === true`), true);
     const mgrCheck = await cdp.eval(`(async () => {
       window.__mgr.open();
-      await new Promise(r => setTimeout(r, 230));
+      const openEl = document.querySelector(".ui-popup");
+      const openState = {
+        op: openEl ? Number(getComputedStyle(openEl).opacity) : -1,
+        animName: openEl ? getComputedStyle(openEl).animationName : "",
+        animCount: openEl ? openEl.getAnimations().length : -1,
+      };
       window.__mgr.close();
       const closing = document.querySelector(".ui-popup.ui-menu-closing");
       const dur = closing ? getComputedStyle(closing).animationDuration : "";
       await new Promise(r => setTimeout(r, 45));
       const midOp = closing ? Number(getComputedStyle(closing).opacity) : -1;
       await new Promise(r => setTimeout(r, 150));
-      return { dur, midOp, after: document.querySelectorAll(".ui-popup").length };
+      return { openState, dur, midOp, after: document.querySelectorAll(".ui-popup").length };
     })()`);
+    assert.equal(mgrCheck.openState.op, 1, "代理管理器菜单打开瞬间必须立即 opacity=1");
+    assert.equal(mgrCheck.openState.animName, "none", "代理管理器菜单打开不得附带入场动画");
+    assert.equal(mgrCheck.openState.animCount, 0);
     assert.equal(mgrCheck.dur, "0.12s", "代理管理器共享样式区块中的菜单淡出时长应为 0.12s");
     assert.ok(mgrCheck.midOp > 0 && mgrCheck.midOp < 1, `代理管理器菜单淡出中段应半透明，实际=${mgrCheck.midOp}`);
     assert.equal(mgrCheck.after, 0);
