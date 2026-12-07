@@ -27,7 +27,7 @@ import { privateInputScope } from "../session/capabilities.js";
 import {
   MCP_NARROW_CONTAINER_PX, distroIconName, distroKey, enabledCountForInstance, enabledCountForServer,
   filterMcpServers, formatServerTargetPreview, groupInstancesByEnv, instanceColumnWidth,
-  instanceDisplayLabel, isIconOnlyHeader, serverRequiresWslOverride,
+  instanceDisplayLabel, isIconOnlyHeader,
 } from "./mcp-header-model.js";
 import { openMcpEditModal, openMcpImportModal, openMcpPreviewModal } from "./mcp-modals.js";
 import { subscribeSharedSettings } from "./shared-state.js";
@@ -694,11 +694,10 @@ export function mountMcpSettings(host) {
     }
     thead.append(groupRow, instRow);
 
-    const describeCellTooltip = (inst, { checked, winWslWarn }) => {
+    const describeCellTooltip = (inst, { checked }) => {
       if (!inst.available) return inst.error || "实例不可同步";
       if (localState.conflictPending) return "配置文件已在外部变化，请先重新读取核对";
       if (readOnly) return "当前为只读访问，无法修改开关";
-      if (winWslWarn) return "此服务使用 Windows 路径，请先填写「WSL 覆盖命令」后再勾选 WSL 实例";
       if (checked) {
         return remote ? "已开启 · 点击关闭同步" : `已开启 · 点击取消并从 ${inst.configPath || "原生配置"} 移除`;
       }
@@ -710,7 +709,6 @@ export function mountMcpSettings(host) {
     for (const server of list) {
       const activeCount = enabledCountForServer(server, instances);
       const preview = formatServerTargetPreview(server, remote);
-      const winNeedsWsl = serverRequiresWslOverride(server);
       const hasDrift = Array.isArray(server.driftedInstances) && server.driftedInstances.length > 0;
       const isConflictRow = localState.conflictPending && (!localState.conflictInstanceId
         || Boolean(server.enabled?.[localState.conflictInstanceId]));
@@ -749,13 +747,12 @@ export function mountMcpSettings(host) {
         const cellKey = `${server.id}::${inst.id}`;
         const busy = localState.busyCells.has(cellKey);
         const checked = Boolean(server.enabled?.[inst.id]);
-        const winWslWarn = inst.isWsl && winNeedsWsl && !checked;
         const disabled = readOnly || !inst.available || busy || localState.conflictPending;
         const instLabel = instanceDisplayLabel(inst);
-        const tipText = describeCellTooltip(inst, { checked, winWslWarn });
+        const tipText = describeCellTooltip(inst, { checked });
 
         const td = element("td", `mcp-cell-toggle${groupStarts.has(inst.id) ? " mcp-group-start" : ""}`);
-        const hit = element("label", `mcp-check-hit${disabled ? " is-disabled" : ""}${winWslWarn ? " is-wsl-warn" : ""}`);
+        const hit = element("label", `mcp-check-hit${disabled ? " is-disabled" : ""}`);
         hit.setAttribute("data-tip-title", `${server.id} · ${instLabel}`);
         hit.setAttribute("data-tip-text", tipText);
         if (busy) {
@@ -826,7 +823,6 @@ export function mountMcpSettings(host) {
     for (const server of list) {
       const activeCount = enabledCountForServer(server, instances);
       const preview = formatServerTargetPreview(server, remote);
-      const winNeedsWsl = serverRequiresWslOverride(server);
       const hasDrift = Array.isArray(server.driftedInstances) && server.driftedInstances.length > 0;
       const isConflictRow = localState.conflictPending && (!localState.conflictInstanceId
         || Boolean(server.enabled?.[localState.conflictInstanceId]));
@@ -891,16 +887,15 @@ export function mountMcpSettings(host) {
           const cellKey = `${server.id}::${inst.id}`;
           const busy = localState.busyCells.has(cellKey);
           const checked = Boolean(server.enabled?.[inst.id]);
-          const winWslWarn = inst.isWsl && winNeedsWsl && !checked;
           const disabled = readOnly || !inst.available || busy || localState.conflictPending;
           const label = instanceDisplayLabel(inst);
           const focusKey = `pill:${server.id}::${inst.id}`;
           const pillWrap = element("span", "mcp-tip-wrap");
           pillWrap.setAttribute("data-tip-title", `${server.id} · ${label}`);
-          pillWrap.setAttribute("data-tip-text", describeCellTooltip(inst, { checked, winWslWarn }));
+          pillWrap.setAttribute("data-tip-text", describeCellTooltip(inst, { checked }));
           const pill = button("", `${label}：${checked ? "已开启" : "已关闭"}`, () => {
             void handleToggleCell(server, inst, !checked, null, focusKey, pill);
-          }, `mcp-inst-pill is-icon-only${winWslWarn ? " is-wsl-warn" : ""}`);
+          }, "mcp-inst-pill is-icon-only");
           pill.removeAttribute("title");
           pill.setAttribute("data-mcp-focus", focusKey);
           pill.setAttribute("aria-pressed", String(checked));
@@ -1121,7 +1116,7 @@ export function mountMcpSettings(host) {
     localState.conflictMessage = error?.message || fallbackMsg;
   }
 
-  function openEditFlow(mode, server, { trigger = null, focusWslOverride = false } = {}) {
+  function openEditFlow(mode, server, { trigger = null } = {}) {
     if (!canDesktopManage() || localState.conflictPending) return;
     const existingIds = new Set(currentServers().map(s => s.id));
     const expectedScope = currentScopeKey();
@@ -1130,7 +1125,6 @@ export function mountMcpSettings(host) {
       server,
       instances: currentInstances(),
       existingIds,
-      focusWslOverride,
       returnFocus: trigger,
       onClose: () => releaseModal(modal),
       onSave: ({ mode: saveMode, server: payloadServer, enabledInstances }) => enqueueMutation(async () => {
@@ -1224,18 +1218,7 @@ export function mountMcpSettings(host) {
     const cellKey = `${server.id}::${inst.id}`;
     if (localState.busyCells.has(cellKey)) return;
 
-    // 桌面端前置拦截 Windows 路径勾选 WSL，直接弹出编辑窗并聚焦 WSL 命令覆盖输入框
-    if (nextChecked && inst.isWsl && serverRequiresWslOverride(server)) {
-      if (checkboxEl) checkboxEl.checked = false;
-      if (canDesktopManage() && !localState.conflictPending) {
-        notice(`「${server.id}」使用 Windows 路径，请先补充 WSL 覆盖命令`, true);
-        openEditFlow("update", server, { focusWslOverride: true });
-      } else {
-        notice(`「${server.id}」需要本机端先补充 WSL 覆盖命令后才能在 WSL 实例开启`, true);
-      }
-      return;
-    }
-
+    // 用户要求（2026-12-07）：Windows ↔ WSL 跨系统命令由服务端自动适配，勾选 WSL 实例直接同步，不再拦截弹窗。
     if (focusKey && typeof document !== "undefined" && document.activeElement === triggerEl) {
       pendingFocusKey = focusKey;
     }
@@ -1273,12 +1256,6 @@ export function mountMcpSettings(host) {
             `${instanceDisplayLabel(inst)} 配置文件已在外部变化，已暂停写入，请点击右侧「重新读取」核对。`,
           );
           notice(localState.conflictMessage, true);
-        } else if (error?.code === 422 && error?.errorCode === "wslCommandRequired") {
-          notice(error.message, true);
-          if (canDesktopManage() && !localState.conflictPending) {
-            const latestServer = currentServers().find(s => s.id === server.id) || server;
-            openEditFlow("update", latestServer, { focusWslOverride: true });
-          }
         } else {
           notice(error?.message || "切换 MCP 开关失败，请重试", true);
         }

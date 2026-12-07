@@ -32,20 +32,6 @@ impl McpError {
         }
     }
 
-    pub fn with_code(
-        code: u16,
-        error_code: &'static str,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            error_code: Some(error_code),
-            conflict_instance_id: None,
-            outcome_unknown: false,
-        }
-    }
-
     pub fn revision_conflict(
         instance_id: Option<String>,
         message: impl Into<String>,
@@ -114,10 +100,6 @@ pub(crate) struct StdioSpec {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wsl_command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wsl_args: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -277,20 +259,6 @@ pub(crate) fn validate_server(server: &McpServer) -> Result<(), McpError> {
             if let Some(cwd) = &stdio.cwd {
                 validate_plain_text(cwd, "工作目录", false)?;
             }
-            if let Some(wsl_cmd) = &stdio.wsl_command {
-                validate_plain_text(wsl_cmd, "WSL 覆盖命令", false)?;
-            }
-            if let Some(wsl_args) = &stdio.wsl_args {
-                if wsl_args.len() > MAX_ARGS {
-                    return Err(McpError::new(
-                        400,
-                        format!("WSL 覆盖参数最多支持 {MAX_ARGS} 项"),
-                    ));
-                }
-                for arg in wsl_args {
-                    validate_plain_text(arg, "WSL 覆盖参数", true)?;
-                }
-            }
         }
         McpTransport::Http | McpTransport::Sse => {
             let remote = server
@@ -346,20 +314,6 @@ pub(crate) fn parse_server_input(value: &Value) -> Result<McpServer, McpError> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let wsl_command = obj
-                .get("wslCommand")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            let wsl_args = if wsl_command.is_some() {
-                obj.get("wslArgs")
-                    .filter(|v| !v.is_null())
-                    .map(|v| parse_string_array(Some(v)))
-                    .transpose()?
-            } else {
-                None
-            };
             McpServer {
                 id,
                 transport,
@@ -368,8 +322,6 @@ pub(crate) fn parse_server_input(value: &Value) -> Result<McpServer, McpError> {
                     args,
                     env,
                     cwd,
-                    wsl_command,
-                    wsl_args,
                 }),
                 remote: None,
                 backend_extras: BackendExtras::default(),
@@ -453,14 +405,14 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// 跨平台工具白名单：Windows 侧若写作 `cmd /c npx ...`，投影至 WSL 时可自动剥离 `cmd /c`。
+/// 跨平台工具白名单：Windows 侧若写作 `cmd /c npx ...`，投影至 WSL 时可自动剥离 `cmd /c` 改用 WSL 原生工具。
 const PORTABLE_WRAPPED_TOOLS: &[&str] = &[
     "npx", "uvx", "node", "npm", "pnpm", "bun", "bunx", "python", "python3", "uv", "docker",
     "deno",
 ];
 
-/// 判断 `cmd /c <tool> ...` 是否为可自动剥离的跨平台包装命令。
-pub(crate) fn unwrap_windows_cmd_wrapper(command: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+/// 解析 `cmd /c [call] <inner> ...` 包装，返回内部命令与参数（不限工具白名单）。
+pub(crate) fn unwrap_cmd_c_inner(command: &str, args: &[String]) -> Option<(String, Vec<String>)> {
     let base = command
         .trim()
         .rsplit(['\\', '/'])
@@ -471,10 +423,12 @@ pub(crate) fn unwrap_windows_cmd_wrapper(command: &str, args: &[String]) -> Opti
         return None;
     }
     let mut idx = 0;
+    let mut saw_c = false;
     while idx < args.len() {
         let lower = args[idx].to_ascii_lowercase();
         if lower == "/c" {
             idx += 1;
+            saw_c = true;
             break;
         }
         if lower.starts_with('/') {
@@ -483,8 +437,27 @@ pub(crate) fn unwrap_windows_cmd_wrapper(command: &str, args: &[String]) -> Opti
         }
         return None;
     }
+    if !saw_c {
+        return None;
+    }
+    if args
+        .get(idx)
+        .is_some_and(|tok| tok.eq_ignore_ascii_case("call"))
+        && idx + 1 < args.len()
+    {
+        idx += 1;
+    }
     let inner_cmd = args.get(idx)?.trim();
-    if inner_cmd.is_empty() || is_windows_only_command(inner_cmd) {
+    if inner_cmd.is_empty() {
+        return None;
+    }
+    Some((inner_cmd.to_owned(), args[idx + 1..].to_vec()))
+}
+
+/// 判断 `cmd /c <tool> ...` 是否为可自动剥离的跨平台包装命令。
+pub(crate) fn unwrap_windows_cmd_wrapper(command: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+    let (inner_cmd, inner_args) = unwrap_cmd_c_inner(command, args)?;
+    if is_windows_only_command(&inner_cmd) {
         return None;
     }
     let inner_lower = inner_cmd.to_ascii_lowercase();
@@ -492,7 +465,7 @@ pub(crate) fn unwrap_windows_cmd_wrapper(command: &str, args: &[String]) -> Opti
         return None;
     }
     // WSL Linux 区分大小写，解包可移植工具名统一转为小写（如 `cmd /c NPX` -> `npx`）。
-    Some((inner_lower, args[idx + 1..].to_vec()))
+    Some((inner_lower, inner_args))
 }
 
 /// 判断路径文本是否为 Windows 专有路径（盘符、UNC 或反斜杠）。
@@ -506,8 +479,54 @@ pub(crate) fn is_windows_path(value: &str) -> bool {
     has_drive || trimmed.contains('\\')
 }
 
+/// 将 Windows 盘符路径（如 `C:\nvm4w\nodejs\node.exe` 或 `E:/code/app`）转为 WSL `/mnt/<盘符>/...` 路径。
+pub(crate) fn windows_drive_path_to_wsl(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let rest = trimmed[2..]
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_owned();
+    if rest.is_empty() {
+        Some(format!("/mnt/{drive}"))
+    } else {
+        Some(format!("/mnt/{drive}/{rest}"))
+    }
+}
+
+/// 将 WSL 挂载路径（如 `/mnt/c/nvm4w/nodejs/node.exe`）还原为 Windows 盘符路径（`C:\nvm4w\nodejs\node.exe`）。
+pub(crate) fn wsl_mnt_path_to_windows(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let rest = trimmed.strip_prefix("/mnt/")?;
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_uppercase();
+    if bytes.len() == 1 {
+        return Some(format!("{drive}:\\"));
+    }
+    if bytes[1] != b'/' {
+        return None;
+    }
+    let tail = rest[2..].trim_start_matches('/').replace('/', "\\");
+    if tail.is_empty() {
+        Some(format!("{drive}:\\"))
+    } else {
+        Some(format!("{drive}:\\{tail}"))
+    }
+}
+
 /// 判断命令是否为 Windows 专有路径、可执行后缀或裸 Windows Shell（如 `cmd` / `powershell`）。
-fn is_windows_only_command(cmd: &str) -> bool {
+pub(crate) fn is_windows_only_command(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     let lower = trimmed.to_ascii_lowercase();
     let base = trimmed
@@ -521,23 +540,6 @@ fn is_windows_only_command(cmd: &str) -> bool {
         || lower.ends_with(".cmd")
         || lower.ends_with(".ps1")
         || matches!(base.as_str(), "cmd" | "powershell" | "wscript" | "cscript")
-}
-
-/// 判断该 `stdio` 服务是否包含 Windows 专有命令/路径且无法直接投影至 WSL。
-pub(crate) fn requires_wsl_override(server: &McpServer) -> bool {
-    if server.transport != McpTransport::Stdio {
-        return false;
-    }
-    let Some(stdio) = &server.stdio else {
-        return false;
-    };
-    if stdio.wsl_command.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        return false;
-    }
-    if unwrap_windows_cmd_wrapper(&stdio.command, &stdio.args).is_some() {
-        return false;
-    }
-    is_windows_only_command(&stdio.command)
 }
 
 /// 将 URL 查询参数值脱敏用于列表预览（如 `mcp.exa.ai/mcp?exaApiKey=•••`）。

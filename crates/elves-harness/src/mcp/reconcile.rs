@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use super::driver::{project_cwd_for_target, project_stdio_for_target};
+use super::driver::project_stdio_spec;
 use super::model::{
     McpServer, McpTransport, NativeInstanceSnapshot, RegistryDocument, mask_url_preview,
-    requires_wsl_override, validate_server,
+    validate_server,
 };
 
 fn format_target_preview(server: &McpServer) -> String {
@@ -47,20 +47,16 @@ pub(crate) fn entry_drifted_from_registry(
     }
     match managed.transport {
         McpTransport::Stdio => {
-            let Ok((expected_cmd, expected_args)) = project_stdio_for_target(managed, is_wsl) else {
-                return true;
-            };
-            let Some(managed_stdio) = &managed.stdio else {
+            let Ok(projected) = project_stdio_spec(managed, is_wsl) else {
                 return true;
             };
             let Some(native_stdio) = &native.stdio else {
                 return true;
             };
-            let expected_cwd = project_cwd_for_target(managed_stdio.cwd.as_deref(), is_wsl);
-            expected_cmd != native_stdio.command
-                || expected_args != native_stdio.args
-                || managed_stdio.env != native_stdio.env
-                || expected_cwd != native_stdio.cwd
+            projected.command != native_stdio.command
+                || projected.args != native_stdio.args
+                || projected.env != native_stdio.env
+                || projected.cwd != native_stdio.cwd
         }
         McpTransport::Http | McpTransport::Sse => {
             let Some(managed_remote) = &managed.remote else {
@@ -78,7 +74,7 @@ pub(crate) fn entry_drifted_from_registry(
 /// 合并统一仓库与全部实例的实时快照，生成最终接口响应。
 ///
 /// 安全红线（见 product-behavior.md）：当 `redact_sensitive == true`（远程网页 / PWA / Android）时，
-/// 严格剥离 `command`、`args`、`env`、`cwd`、`wslCommand`、`url`、`headers`、`configPath`、`targetPreview`
+/// 严格剥离 `command`、`args`、`env`、`cwd`、`url`、`headers`、`configPath`、`targetPreview`
 /// 与 `discovered`，确保任何凭据或命令原文绝不下发到网络端。
 pub(crate) fn build_matrix_response(
     registry: &RegistryDocument,
@@ -161,22 +157,11 @@ pub(crate) fn build_matrix_response(
                     drifted.push(snap.target.id.clone());
                 }
             }
-            let has_wsl_override = server
-                .stdio
-                .as_ref()
-                .and_then(|s| s.wsl_command.as_deref())
-                .is_some_and(|s| !s.trim().is_empty());
-
             let mut row = Map::new();
             row.insert("id".into(), json!(server.id));
             row.insert("transport".into(), json!(server.transport.as_str()));
             row.insert("enabled".into(), Value::Object(enabled_map));
             row.insert("driftedInstances".into(), json!(drifted));
-            row.insert(
-                "requiresWslOverride".into(),
-                json!(requires_wsl_override(server)),
-            );
-            row.insert("hasWslOverride".into(), json!(has_wsl_override));
 
             if !redact_sensitive {
                 row.insert("targetPreview".into(), json!(format_target_preview(server)));
@@ -189,12 +174,6 @@ pub(crate) fn build_matrix_response(
                             row.insert("env".into(), json!(stdio.env));
                             if let Some(cwd) = &stdio.cwd {
                                 row.insert("cwd".into(), json!(cwd));
-                            }
-                            if let Some(wsl_cmd) = &stdio.wsl_command {
-                                row.insert("wslCommand".into(), json!(wsl_cmd));
-                            }
-                            if let Some(wsl_args) = &stdio.wsl_args {
-                                row.insert("wslArgs".into(), json!(wsl_args));
                             }
                         }
                     }

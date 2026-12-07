@@ -650,7 +650,7 @@ pub(super) async fn endpoint(
                         }
                     }
                 }
-                // 覆盖已纳管差异项时保留既有 WSL 覆盖配置与离线/未开启后端的专有 extras。
+                // 覆盖已纳管差异项时保留离线/未开启后端的专有 extras。
                 if let Some(prev) = existing_doc.servers.get(id) {
                     if srv.backend_extras.codex.is_empty() {
                         srv.backend_extras.codex = prev.backend_extras.codex.clone();
@@ -660,17 +660,6 @@ pub(super) async fn endpoint(
                     }
                     if srv.backend_extras.antigravity.is_empty() {
                         srv.backend_extras.antigravity = prev.backend_extras.antigravity.clone();
-                    }
-                    if !source_snap.target.is_wsl
-                        && let (Some(srv_stdio), Some(prev_stdio)) =
-                            (srv.stdio.as_mut(), prev.stdio.as_ref())
-                    {
-                        if srv_stdio.wsl_command.is_none() {
-                            srv_stdio.wsl_command = prev_stdio.wsl_command.clone();
-                        }
-                        if srv_stdio.wsl_args.is_none() {
-                            srv_stdio.wsl_args = prev_stdio.wsl_args.clone();
-                        }
                     }
                 }
                 model::validate_server(&srv)?;

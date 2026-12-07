@@ -67,21 +67,17 @@ export function openMcpEditModal({
   server = null,
   instances = [],
   existingIds = new Set(),
-  focusWslOverride = false,
   onSave,
   onClose = null,
   returnFocus = null,
 }) {
   const isEdit = mode === "update" && Boolean(server);
-  const hasWslInstances = instances.some(inst => inst.isWsl);
   const draft = {
     id: isEdit ? String(server.id || "") : "",
     transport: isEdit ? String(server.transport || "stdio") : "stdio",
     command: isEdit ? String(server.command || "") : "",
     argsText: isEdit ? formatArgsText(server.args || []) : "",
     cwd: isEdit ? String(server.cwd || "") : "",
-    wslCommand: isEdit ? String(server.wslCommand || "") : "",
-    wslArgsText: isEdit ? formatArgsText(server.wslArgs || []) : "",
     envRows: isEdit ? objectToRows(server.env) : [],
     url: isEdit ? String(server.url || "") : "",
     headerRows: isEdit ? objectToRows(server.headers) : [],
@@ -258,50 +254,12 @@ export function openMcpEditModal({
   renderKvList(envList, draft.envRows, "变量名（如 API_KEY）", "变量值", true);
   envSection.append(envHead, envList, envError);
 
-  // WSL 命令覆盖区（仅在检测到 WSL 实例或已有覆盖值时展示）
-  const wslSection = element("div", `mcp-wsl-override-box${focusWslOverride ? " is-highlighted" : ""}`);
-  const wslCmdError = createReservedError();
-  const wslCmdInput = bindInputValue(createTextInput({
-    value: draft.wslCommand,
-    placeholder: "Linux 可执行路径或命令（如 /usr/local/bin/gitnest-mcp）",
-    ariaLabel: "WSL 覆盖命令",
-    spellcheck: false,
-    autocomplete: "off",
-    className: "mcp-input-mono",
-  }), value => {
-    draft.wslCommand = value;
-    clearFieldError(wslCmdInput, wslCmdError);
-  });
-  const wslArgsInput = bindInputValue(createTextInput({
-    value: draft.wslArgsText,
-    placeholder: "留空复用上方启动参数",
-    ariaLabel: "WSL 覆盖参数",
-    spellcheck: false,
-    autocomplete: "off",
-    className: "mcp-input-mono",
-  }), value => {
-    draft.wslArgsText = value;
-    clearFieldError(wslCmdInput, wslCmdError);
-  });
-  const wslHead = element("div", "mcp-wsl-override-head");
-  wslHead.append(
-    element("span", "mcp-form-label", "WSL 环境命令覆盖（可选）"),
-    createBadge({ label: "跨系统适配", variant: focusWslOverride ? "warning" : "neutral", size: "sm" }),
-  );
-  wslSection.append(
-    wslHead,
-    element("p", "mcp-wsl-override-desc", "npx / uvx 等跨平台命令会自动适配；若上方使用了 Windows 盘符路径或 .exe，请在此填写 WSL 内对应的 Linux 命令。"),
-    createFieldSlot({ label: "WSL 启动命令", control: wslCmdInput, errorNode: wslCmdError }),
-    createFieldSlot({ label: "WSL 启动参数（可选）", control: wslArgsInput }),
-  );
-  wslSection.hidden = !hasWslInstances && !draft.wslCommand && !focusWslOverride;
-
+  // 用户要求（2026-12-07）：Windows ↔ WSL 跨系统适配由服务端自动处理，不在弹窗中要求用户手动填写 WSL 覆盖命令。
   stdioPanel.append(
     createFieldSlot({ label: "启动命令", required: true, control: cmdInput, errorNode: cmdError }),
     createFieldSlot({ label: "启动参数", hint: "留空表示无参数", control: argsInput }),
     createFieldSlot({ label: "工作目录（可选）", control: cwdInput }),
     envSection,
-    wslSection,
   );
 
   // HTTP / SSE 配置区
@@ -415,7 +373,6 @@ export function openMcpEditModal({
       const check = validateMcpDraft(draft, { mode: isEdit ? "update" : "create", existingIds });
       setFieldError(idInput, idError, check.errors.id);
       setFieldError(cmdInput, cmdError, check.errors.command);
-      setFieldError(wslCmdInput, wslCmdError, check.errors.wslCommand);
       setFieldError(urlInput, urlError, check.errors.url);
       envError.textContent = draft.transport === "stdio" ? check.errors.kv : "";
       headerError.textContent = draft.transport !== "stdio" ? check.errors.kv : "";
@@ -433,10 +390,6 @@ export function openMcpEditModal({
           args: parseArgsText(draft.argsText),
           env: rowsToObject(draft.envRows),
           ...(draft.cwd.trim() ? { cwd: draft.cwd.trim() } : {}),
-          ...(draft.wslCommand.trim() ? {
-            wslCommand: draft.wslCommand.trim(),
-            ...(draft.wslArgsText.trim() ? { wslArgs: parseArgsText(draft.wslArgsText) } : {}),
-          } : {}),
         }
         : {
           id: draft.id.trim(),
@@ -469,7 +422,7 @@ export function openMcpEditModal({
 
   modal.foot.append(cancelBtn, saveBtn);
   modal.open({
-    initialFocus: focusWslOverride ? wslCmdInput : (isEdit ? (draft.transport === "stdio" ? cmdInput : urlInput) : idInput),
+    initialFocus: isEdit ? (draft.transport === "stdio" ? cmdInput : urlInput) : idInput,
   });
   return modal;
 }

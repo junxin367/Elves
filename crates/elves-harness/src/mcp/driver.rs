@@ -7,57 +7,270 @@ use serde_json::{Map, Value, json};
 
 use super::model::{
     BackendExtras, McpError, McpServer, McpTransport, NativeServerEntry, RemoteSpec, StdioSpec,
-    is_windows_path, now_ms, requires_wsl_override, unwrap_windows_cmd_wrapper,
+    is_windows_only_command, is_windows_path, now_ms, unwrap_cmd_c_inner,
+    unwrap_windows_cmd_wrapper, windows_drive_path_to_wsl, wsl_mnt_path_to_windows,
 };
 
-/// 将规范 `cwd` 投影至目标环境：WSL 侧自动省略 Windows 盘符/反斜杠路径，防止 Linux 启动时 `chdir` 报 ENOENT；
+const WSL_CMD_EXE: &str = "/mnt/c/Windows/System32/cmd.exe";
+const WSL_POWERSHELL_EXE: &str = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+
+/// 经 Windows ↔ WSL 自动跨系统投影后的完整 stdio 落盘参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectedStdio {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<String>,
+}
+
+/// 将规范 `cwd` 投影至目标环境：
+/// - 投影至 WSL：Windows 盘符路径自动转为 `/mnt/<盘符>/...`，无法映射的 UNC/反斜杠路径省略；
+/// - 投影至 Windows：WSL `/mnt/<盘符>/...` 自动还原为盘符路径，纯 Linux 路径省略，防止 `chdir` 报 ENOENT。
 /// 真实写入与 `entry_drifted_from_registry` 共用此函数，确保预览、落盘与漂移判定完全一致。
 pub(crate) fn project_cwd_for_target(cwd: Option<&str>, is_wsl: bool) -> Option<String> {
     let trimmed = cwd?.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if is_wsl && is_windows_path(trimmed) {
+    if is_wsl {
+        if let Some(wsl_path) = windows_drive_path_to_wsl(trimmed) {
+            return Some(wsl_path);
+        }
+        if is_windows_path(trimmed) {
+            return None;
+        }
+        return Some(trimmed.to_owned());
+    }
+    if let Some(win_path) = wsl_mnt_path_to_windows(trimmed) {
+        return Some(win_path);
+    }
+    if trimmed.starts_with('/') {
         return None;
     }
     Some(trimmed.to_owned())
 }
 
-/// 将规范 `StdioSpec` 投影为目标环境（Windows 本机或 WSL）实际落盘的 `(command, args)`。
-pub(crate) fn project_stdio_for_target(
+fn convert_arg_win_paths_to_wsl(arg: &str) -> String {
+    if let Some(wsl) = windows_drive_path_to_wsl(arg) {
+        return wsl;
+    }
+    if let Some((flag, value)) = arg.split_once('=')
+        && !flag.is_empty()
+        && let Some(wsl) = windows_drive_path_to_wsl(value)
+    {
+        return format!("{flag}={wsl}");
+    }
+    arg.to_owned()
+}
+
+/// 当 WSL 通过跨系统互操作调用 Windows `.exe` / `.cmd` / `.bat` / `.ps1` 时，
+/// 自动把 `env` 中的全部变量名补齐到 `WSLENV`，确保环境变量（如 API Key）真实传入宿主机 Windows 进程。
+fn merge_wslenv(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    if env.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut out = env.clone();
+    let existing_key = out
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("WSLENV"))
+        .cloned();
+    let mut entries: Vec<String> = existing_key
+        .as_deref()
+        .and_then(|k| out.get(k))
+        .map(|raw| {
+            raw.split(':')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> = entries
+        .iter()
+        .map(|e| e.split('/').next().unwrap_or(e).to_ascii_lowercase())
+        .collect();
+    let mut added = false;
+    for key in env.keys() {
+        if key.eq_ignore_ascii_case("WSLENV") || key.contains(':') || key.contains('/') {
+            continue;
+        }
+        if seen.insert(key.to_ascii_lowercase()) {
+            entries.push(key.clone());
+            added = true;
+        }
+    }
+    if added {
+        let target_key = existing_key.unwrap_or_else(|| "WSLENV".to_owned());
+        out.insert(target_key, entries.join(":"));
+    }
+    out
+}
+
+fn project_windows_command_to_wsl(cmd: &str, args: &[String]) -> (String, Vec<String>) {
+    let trimmed = cmd.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let base = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        // WSL binfmt_misc 仅直接执行 PE .exe，.cmd/.bat 经 cmd.exe /d /c call 转发，
+        // 使用 call 可避免路径与参数同时带空格时触发 cmd.exe 首尾引号剥离缺陷。
+        let mut out_args = Vec::with_capacity(args.len() + 4);
+        out_args.push("/d".to_owned());
+        out_args.push("/c".to_owned());
+        out_args.push("call".to_owned());
+        out_args.push(trimmed.to_owned());
+        out_args.extend(args.iter().cloned());
+        return (WSL_CMD_EXE.to_owned(), out_args);
+    }
+    if lower.ends_with(".ps1") {
+        let mut out_args = Vec::with_capacity(args.len() + 5);
+        out_args.push("-NoProfile".to_owned());
+        out_args.push("-ExecutionPolicy".to_owned());
+        out_args.push("Bypass".to_owned());
+        out_args.push("-File".to_owned());
+        out_args.push(trimmed.to_owned());
+        out_args.extend(args.iter().cloned());
+        return (WSL_POWERSHELL_EXE.to_owned(), out_args);
+    }
+    if matches!(base.as_str(), "cmd" | "cmd.exe") {
+        let resolved =
+            windows_drive_path_to_wsl(trimmed).unwrap_or_else(|| WSL_CMD_EXE.to_owned());
+        return (resolved, args.to_vec());
+    }
+    if matches!(base.as_str(), "powershell" | "powershell.exe") {
+        let resolved =
+            windows_drive_path_to_wsl(trimmed).unwrap_or_else(|| WSL_POWERSHELL_EXE.to_owned());
+        return (resolved, args.to_vec());
+    }
+    if matches!(base.as_str(), "cscript" | "cscript.exe" | "wscript" | "wscript.exe") {
+        let exe = if base.ends_with(".exe") {
+            base
+        } else {
+            format!("{base}.exe")
+        };
+        let resolved = windows_drive_path_to_wsl(trimmed)
+            .unwrap_or_else(|| format!("/mnt/c/Windows/System32/{exe}"));
+        return (resolved, args.to_vec());
+    }
+    if let Some(wsl_path) = windows_drive_path_to_wsl(trimmed) {
+        return (wsl_path, args.to_vec());
+    }
+    (trimmed.to_owned(), args.to_vec())
+}
+
+/// 将规范 `StdioSpec` 自动投影为目标环境（Windows 本机或 WSL）实际落盘的 `(command, args, env, cwd)`。
+///
+/// 用户要求（2026-12-07）：跨系统适配由程序自动处理，不要求用户手动填写 WSL 覆盖命令：
+/// - Windows -> WSL：跨平台 `cmd /c npx/uvx/...` 剥离包装走 WSL 原生命令并转换参数盘符路径；
+///   Windows `.exe` / `.cmd` / `.bat` / `.ps1` 自动通过 WSL 互操作（`/mnt/<盘符>/...` 或 `cmd.exe /d /c call`）
+///   执行，并自动补齐 `WSLENV` 转发环境变量；
+/// - WSL -> Windows：若命令源自 `/mnt/<盘符>/...` 或 `cmd.exe /d /c call <win>`，自动还原为原生 Windows 路径。
+pub(crate) fn project_stdio_spec(
     server: &McpServer,
     is_wsl: bool,
-) -> Result<(String, Vec<String>), McpError> {
+) -> Result<ProjectedStdio, McpError> {
     let stdio = server
         .stdio
         .as_ref()
         .ok_or_else(|| McpError::new(400, "stdio 传输缺少启动命令"))?;
+    let cwd = project_cwd_for_target(stdio.cwd.as_deref(), is_wsl);
     if !is_wsl {
-        return Ok((stdio.command.clone(), stdio.args.clone()));
+        // WSL -> Windows 反向还原：若仓库中存的是 WSL 互操作命令，同步到 Windows 时自动还原为原生命令。
+        if stdio.command.trim().eq_ignore_ascii_case(WSL_CMD_EXE)
+            && let Some((inner_cmd, inner_args)) = unwrap_cmd_c_inner(&stdio.command, &stdio.args)
+            && is_windows_only_command(&inner_cmd)
+        {
+            let mut env = stdio.env.clone();
+            env.retain(|k, _| !k.eq_ignore_ascii_case("WSLENV"));
+            return Ok(ProjectedStdio {
+                command: inner_cmd,
+                args: inner_args,
+                env,
+                cwd,
+            });
+        }
+        if let Some(win_cmd) = wsl_mnt_path_to_windows(&stdio.command) {
+            let mut env = stdio.env.clone();
+            env.retain(|k, _| !k.eq_ignore_ascii_case("WSLENV"));
+            return Ok(ProjectedStdio {
+                command: win_cmd,
+                args: stdio.args.clone(),
+                env,
+                cwd,
+            });
+        }
+        return Ok(ProjectedStdio {
+            command: stdio.command.clone(),
+            args: stdio.args.clone(),
+            env: stdio.env.clone(),
+            cwd,
+        });
     }
-    if let Some(wsl_cmd) = stdio.wsl_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let args = stdio
-            .wsl_args
-            .clone()
-            .unwrap_or_else(|| stdio.args.clone());
-        return Ok((wsl_cmd.to_owned(), args));
-    }
+
+    // 1. `cmd /c npx ...` 等跨平台工具包装 -> 剥离包装，使用 WSL 原生工具并转换 Windows 盘符参数。
     if let Some((unwrapped_cmd, unwrapped_args)) =
         unwrap_windows_cmd_wrapper(&stdio.command, &stdio.args)
     {
-        return Ok((unwrapped_cmd, unwrapped_args));
+        let converted_args = unwrapped_args
+            .iter()
+            .map(|a| convert_arg_win_paths_to_wsl(a))
+            .collect();
+        return Ok(ProjectedStdio {
+            command: unwrapped_cmd,
+            args: converted_args,
+            env: stdio.env.clone(),
+            cwd,
+        });
     }
-    if requires_wsl_override(server) {
-        return Err(McpError::with_code(
-            422,
-            "wslCommandRequired",
-            format!(
-                "「{}」使用 Windows 专有路径，请先在编辑弹窗中填写「WSL 覆盖命令」后再勾选 WSL 实例",
-                server.id
-            ),
-        ));
+
+    // 2. `cmd /c <win.exe | win.cmd | win.bat | win.ps1> ...` -> 剥离外层冗余 cmd /c 后统一按 Windows 命令投影。
+    if let Some((inner_cmd, inner_args)) = unwrap_cmd_c_inner(&stdio.command, &stdio.args)
+        && is_windows_only_command(&inner_cmd)
+    {
+        let (command, args) = project_windows_command_to_wsl(&inner_cmd, &inner_args);
+        return Ok(ProjectedStdio {
+            command,
+            args,
+            env: merge_wslenv(&stdio.env),
+            cwd,
+        });
     }
-    Ok((stdio.command.clone(), stdio.args.clone()))
+
+    // 3. Windows 专有命令（盘符路径、.exe、.cmd、.bat、.ps1、powershell/cmd 等）-> WSL 互操作自动执行 + WSLENV。
+    if is_windows_only_command(&stdio.command) {
+        let (command, args) = project_windows_command_to_wsl(&stdio.command, &stdio.args);
+        return Ok(ProjectedStdio {
+            command,
+            args,
+            env: merge_wslenv(&stdio.env),
+            cwd,
+        });
+    }
+
+    // 4. 已经是原生可移植命令（如 npx / uvx / codegraph / /usr/local/bin/node）：保留命令，仅转换参数中的盘符路径。
+    let converted_args = stdio
+        .args
+        .iter()
+        .map(|a| convert_arg_win_paths_to_wsl(a))
+        .collect();
+    Ok(ProjectedStdio {
+        command: stdio.command.clone(),
+        args: converted_args,
+        env: stdio.env.clone(),
+        cwd,
+    })
+}
+
+/// 兼容旧调用点：仅返回投影后的 `(command, args)`。
+pub(crate) fn project_stdio_for_target(
+    server: &McpServer,
+    is_wsl: bool,
+) -> Result<(String, Vec<String>), McpError> {
+    let projected = project_stdio_spec(server, is_wsl)?;
+    Ok((projected.command, projected.args))
 }
 
 /* ============================================================================
@@ -122,8 +335,6 @@ pub(crate) fn parse_codex_toml(text: &str) -> Result<BTreeMap<String, NativeServ
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned),
-                    wsl_command: None,
-                    wsl_args: None,
                 }),
                 remote: None,
                 backend_extras: BackendExtras {
@@ -205,25 +416,21 @@ fn build_codex_toml_table(server: &McpServer) -> Result<toml_edit::Table, McpErr
     let mut table = toml_edit::Table::new();
     match server.transport {
         McpTransport::Stdio => {
-            let (command, args) = project_stdio_for_target(server, false)?;
-            let stdio = server
-                .stdio
-                .as_ref()
-                .ok_or_else(|| McpError::new(400, "stdio 传输缺少启动命令"))?;
-            table.insert("command", toml_edit::value(command));
-            if !args.is_empty() {
+            let projected = project_stdio_spec(server, false)?;
+            table.insert("command", toml_edit::value(projected.command));
+            if !projected.args.is_empty() {
                 let mut arr = toml_edit::Array::new();
-                for arg in args {
+                for arg in projected.args {
                     arr.push(arg);
                 }
                 table.insert("args", toml_edit::Item::Value(toml_edit::Value::Array(arr)));
             }
-            if let Some(cwd) = stdio.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(cwd) = projected.cwd {
                 table.insert("cwd", toml_edit::value(cwd));
             }
-            if !stdio.env.is_empty() {
+            if !projected.env.is_empty() {
                 let mut env_tbl = toml_edit::Table::new();
-                for (k, v) in &stdio.env {
+                for (k, v) in &projected.env {
                     env_tbl.insert(k, toml_edit::value(v.clone()));
                 }
                 table.insert("env", toml_edit::Item::Table(env_tbl));
@@ -354,8 +561,6 @@ pub(crate) fn parse_claude_servers_map(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned),
-                    wsl_command: None,
-                    wsl_args: None,
                 }),
                 remote: None,
                 backend_extras: BackendExtras {
@@ -407,21 +612,17 @@ pub(crate) fn build_claude_entry(server: &McpServer, is_wsl: bool) -> Result<Val
     let mut obj = Map::new();
     match server.transport {
         McpTransport::Stdio => {
-            let (command, args) = project_stdio_for_target(server, is_wsl)?;
-            let stdio = server
-                .stdio
-                .as_ref()
-                .ok_or_else(|| McpError::new(400, "stdio 传输缺少启动命令"))?;
+            let projected = project_stdio_spec(server, is_wsl)?;
             obj.insert("type".into(), json!("stdio"));
-            obj.insert("command".into(), json!(command));
-            if !args.is_empty() {
-                obj.insert("args".into(), json!(args));
+            obj.insert("command".into(), json!(projected.command));
+            if !projected.args.is_empty() {
+                obj.insert("args".into(), json!(projected.args));
             }
-            if let Some(cwd) = project_cwd_for_target(stdio.cwd.as_deref(), is_wsl) {
+            if let Some(cwd) = projected.cwd {
                 obj.insert("cwd".into(), json!(cwd));
             }
-            if !stdio.env.is_empty() {
-                obj.insert("env".into(), json!(stdio.env));
+            if !projected.env.is_empty() {
+                obj.insert("env".into(), json!(projected.env));
             }
         }
         McpTransport::Http | McpTransport::Sse => {
@@ -539,8 +740,6 @@ pub(crate) fn parse_antigravity_servers_map(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned),
-                    wsl_command: None,
-                    wsl_args: None,
                 }),
                 remote: None,
                 backend_extras: BackendExtras {
@@ -587,20 +786,16 @@ pub(crate) fn build_antigravity_entry(server: &McpServer, is_wsl: bool) -> Resul
     let mut obj = Map::new();
     match server.transport {
         McpTransport::Stdio => {
-            let (command, args) = project_stdio_for_target(server, is_wsl)?;
-            let stdio = server
-                .stdio
-                .as_ref()
-                .ok_or_else(|| McpError::new(400, "stdio 传输缺少启动命令"))?;
-            obj.insert("command".into(), json!(command));
-            if !args.is_empty() {
-                obj.insert("args".into(), json!(args));
+            let projected = project_stdio_spec(server, is_wsl)?;
+            obj.insert("command".into(), json!(projected.command));
+            if !projected.args.is_empty() {
+                obj.insert("args".into(), json!(projected.args));
             }
-            if let Some(cwd) = project_cwd_for_target(stdio.cwd.as_deref(), is_wsl) {
+            if let Some(cwd) = projected.cwd {
                 obj.insert("cwd".into(), json!(cwd));
             }
-            if !stdio.env.is_empty() {
-                obj.insert("env".into(), json!(stdio.env));
+            if !projected.env.is_empty() {
+                obj.insert("env".into(), json!(projected.env));
             }
         }
         McpTransport::Http | McpTransport::Sse => {

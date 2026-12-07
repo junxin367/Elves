@@ -15,7 +15,6 @@ import {
   isIconOnlyHeader,
   maskUrlQuery,
   parseArgsText,
-  serverRequiresWslOverride,
   validateMcpDraft,
 } from "../assets/harness/features/settings/mcp-header-model.js";
 
@@ -66,33 +65,7 @@ test("方案 B+ 表头阈值：<=3 宽桌面带名称，>=4 多实例及窄桌�
   assert.equal(distroIconName("claude-us"), "wsl");
 });
 
-test("Windows 路径与 cmd /c 包装检测、URL 脱敏及参数引号解析", () => {
-  assert.equal(
-    serverRequiresWslOverride({ transport: "stdio", command: "cmd", args: ["/c", "npx", "-y", "context7-mcp"] }),
-    false,
-  );
-  assert.equal(
-    serverRequiresWslOverride({ transport: "stdio", command: "cmd", args: ["/c", "E:\\tools\\my.exe"] }),
-    true,
-  );
-  assert.equal(
-    serverRequiresWslOverride({ transport: "stdio", command: "powershell", args: ["-File", "run.ps1"] }),
-    true,
-  );
-  assert.equal(
-    serverRequiresWslOverride({ transport: "stdio", command: "E:\\Tools\\gitnest.exe", args: ["--stdio"] }),
-    true,
-  );
-  assert.equal(
-    serverRequiresWslOverride({
-      transport: "stdio",
-      command: "E:\\Tools\\gitnest.exe",
-      args: ["--stdio"],
-      wslCommand: "/usr/local/bin/gitnest",
-    }),
-    false,
-  );
-
+test("URL 脱敏及参数引号解析", () => {
   assert.equal(
     maskUrlQuery("https://mcp.exa.ai/mcp?exaApiKey=secret123&lang=zh"),
     "mcp.exa.ai/mcp?exaApiKey=•••&lang=•••",
@@ -131,13 +104,6 @@ test("筛选计数与表单校验", () => {
   );
   assert.equal(badUrl.valid, false);
   assert.match(badUrl.errors.url, /http/);
-
-  const wslArgsOnly = validateMcpDraft(
-    { id: "my-wsl", transport: "stdio", command: "npx", wslCommand: "", wslArgsText: "-y demo", envRows: [] },
-    { mode: "create", existingIds: new Set() },
-  );
-  assert.equal(wslArgsOnly.valid, false);
-  assert.match(wslArgsOnly.errors.wslCommand, /WSL 启动命令/);
 
   const ok = validateMcpDraft(
     { id: "my-http", transport: "http", url: "https://mcp.example.com/mcp", headerRows: [{ key: "Authorization", value: "Bearer x" }] },

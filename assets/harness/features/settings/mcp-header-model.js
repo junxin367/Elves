@@ -28,10 +28,6 @@ export {
 
 export const MCP_ID_PATTERN = /^[a-zA-Z0-9._@-]{1,128}$/;
 
-const PORTABLE_WRAPPED_TOOLS = new Set([
-  "npx", "uvx", "node", "npm", "pnpm", "bun", "bunx", "python", "python3", "uv", "docker", "deno",
-]);
-
 export function maskUrlQuery(rawUrl = "") {
   const text = String(rawUrl || "").trim();
   if (!text) return "";
@@ -62,42 +58,6 @@ export function formatServerTargetPreview(server, remoteMasked = false) {
   }
   const args = Array.isArray(server.args) ? server.args.join(" ") : "";
   return [server.command || "", args].filter(Boolean).join(" ").trim();
-}
-
-function isWindowsOnlyCommand(command = "") {
-  const trimmed = String(command || "").trim();
-  const base = trimmed.split(/[\\/]/).pop()?.toLowerCase() || "";
-  return /^[a-zA-Z]:[\\/]/.test(trimmed)
-    || /\.(exe|bat|cmd|ps1)$/i.test(trimmed)
-    || trimmed.includes("\\")
-    || base === "cmd"
-    || base === "powershell"
-    || base === "wscript"
-    || base === "cscript";
-}
-
-function isPortableCmdWrapper(command = "", args = []) {
-  const base = String(command || "").trim().split(/[\\/]/).pop()?.toLowerCase() || "";
-  if (base !== "cmd" && base !== "cmd.exe") return false;
-  let idx = 0;
-  while (idx < args.length) {
-    const token = String(args[idx] || "").toLowerCase();
-    if (token === "/c") { idx += 1; break; }
-    if (token.startsWith("/")) { idx += 1; continue; }
-    return false;
-  }
-  const inner = String(args[idx] || "").trim().toLowerCase();
-  return Boolean(inner) && !isWindowsOnlyCommand(inner) && PORTABLE_WRAPPED_TOOLS.has(inner);
-}
-
-export function serverRequiresWslOverride(server) {
-  if (!server || server.transport !== "stdio") return false;
-  if (typeof server.requiresWslOverride === "boolean") return server.requiresWslOverride;
-  if (String(server.wslCommand || "").trim()) return false;
-  const cmd = String(server.command || "").trim();
-  const args = Array.isArray(server.args) ? server.args : [];
-  if (isPortableCmdWrapper(cmd, args)) return false;
-  return isWindowsOnlyCommand(cmd);
 }
 
 export function filterMcpServers(servers = [], instances = [], { query = "", filter = "all", remoteMasked = false } = {}) {
@@ -165,7 +125,7 @@ export function formatArgsText(args = []) {
 }
 
 export function validateMcpDraft(draft, { mode = "create", existingIds = new Set() } = {}) {
-  const errors = { id: "", command: "", url: "", wslCommand: "", kv: "" };
+  const errors = { id: "", command: "", url: "", kv: "" };
   const id = String(draft?.id || "").trim();
   if (!id) errors.id = "请输入 MCP 服务名称";
   else if (id === "." || id === ".." || !MCP_ID_PATTERN.test(id)) {
@@ -178,11 +138,6 @@ export function validateMcpDraft(draft, { mode = "create", existingIds = new Set
   if (transport === "stdio") {
     const cmd = String(draft?.command || "").trim();
     if (!cmd) errors.command = "请输入启动命令（例如 npx、uvx 或可执行文件路径）";
-    const wslCmd = String(draft?.wslCommand || "").trim();
-    const wslArgs = String(draft?.wslArgsText || "").trim();
-    if (wslArgs && !wslCmd) {
-      errors.wslCommand = "填写 WSL 启动参数时请同时填写 WSL 启动命令";
-    }
     const envRows = Array.isArray(draft?.envRows) ? draft.envRows : [];
     const seen = new Set();
     for (const row of envRows) {

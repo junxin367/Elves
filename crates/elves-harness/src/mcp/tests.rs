@@ -4,11 +4,12 @@ use serde_json::{Value, json};
 
 use super::driver::{
     apply_antigravity_json, apply_claude_json, apply_codex_toml, parse_antigravity_json,
-    parse_claude_json, parse_codex_toml, project_stdio_for_target, render_native_previews,
+    parse_claude_json, parse_codex_toml, project_stdio_for_target, project_stdio_spec,
+    render_native_previews,
 };
 use super::model::{
     BackendExtras, InstanceTarget, McpServer, McpTransport, NativeInstanceSnapshot, RemoteSpec,
-    StdioSpec, mask_url_preview, requires_wsl_override,
+    StdioSpec, mask_url_preview,
 };
 use super::reconcile::{build_matrix_response, entry_drifted_from_registry};
 use super::registry;
@@ -24,8 +25,6 @@ fn sample_stdio(id: &str, cmd: &str, args: &[&str]) -> McpServer {
             args: args.iter().map(|s| (*s).to_owned()).collect(),
             env: BTreeMap::from([("API_SECRET".into(), "super-secret-env-val".into())]),
             cwd: None,
-            wsl_command: None,
-            wsl_args: None,
         }),
         remote: None,
         backend_extras: BackendExtras::default(),
@@ -150,10 +149,9 @@ fn antigravity_json_uses_server_url_without_type_and_preserves_timeout() {
 }
 
 #[test]
-fn windows_to_wsl_stdio_projection_unwraps_cmd_and_guards_windows_paths() {
-    // 1. cmd /c npx ...：Windows 保持原样，WSL 自动剥离 cmd /c
+fn windows_to_wsl_stdio_projection_auto_adapts_cross_platform_and_windows_commands() {
+    // 1. cmd /c npx ...：Windows 保持原样，WSL 自动剥离 cmd /c 并转换参数中的盘符路径
     let wrapped = sample_stdio("context7", "cmd", &["/c", "npx", "-y", "@upstash/context7-mcp"]);
-    assert!(!requires_wsl_override(&wrapped));
     let (win_cmd, win_args) = project_stdio_for_target(&wrapped, false).unwrap();
     assert_eq!(win_cmd, "cmd");
     assert_eq!(win_args, vec!["/c", "npx", "-y", "@upstash/context7-mcp"]);
@@ -161,49 +159,83 @@ fn windows_to_wsl_stdio_projection_unwraps_cmd_and_guards_windows_paths() {
     assert_eq!(wsl_cmd, "npx");
     assert_eq!(wsl_args, vec!["-y", "@upstash/context7-mcp"]);
 
-    // 2. Windows 盘符 exe 路径未填覆盖：阻止同步到 WSL 并返回结构化 wslCommandRequired
-    let mut win_only = sample_stdio(
-        "gitnest",
-        "E:\\Program Files\\GitNest\\gitnest-mcp.exe",
-        &["--stdio"],
+    // 2. Windows 盘符 .exe 路径（如 uv.exe / gitnest-mcp.exe）：WSL 自动转 /mnt/<drive>/... + WSLENV
+    let mut win_exe = sample_stdio(
+        "pal",
+        "C:\\Users\\junes\\.local\\bin\\uv.exe",
+        &["run", "--directory", "E:\\code\\junes\\github\\pal-mcp-server", "pal-mcp-server"],
     );
-    assert!(requires_wsl_override(&win_only));
-    let err = project_stdio_for_target(&win_only, true).unwrap_err();
-    assert_eq!(err.code, 422);
-    assert_eq!(err.error_code, Some("wslCommandRequired"));
-
-    // 3. 填写 wslCommand 后：WSL 走覆盖命令，Windows 保持原路径
-    win_only.stdio.as_mut().unwrap().wsl_command = Some("/usr/local/bin/gitnest-mcp".into());
-    assert!(!requires_wsl_override(&win_only));
-    let (wsl_cmd2, wsl_args2) = project_stdio_for_target(&win_only, true).unwrap();
-    assert_eq!(wsl_cmd2, "/usr/local/bin/gitnest-mcp");
-    assert_eq!(wsl_args2, vec!["--stdio"]);
-    let (win_cmd2, _) = project_stdio_for_target(&win_only, false).unwrap();
-    assert_eq!(win_cmd2, "E:\\Program Files\\GitNest\\gitnest-mcp.exe");
-
-    // 4. 裸 Windows shell（cmd / powershell）与包装 Windows 专有命令不可穿透到 WSL
-    let bare_cmd = sample_stdio("win-cmd", "cmd", &["/c", "E:\\tools\\my.exe"]);
-    assert!(requires_wsl_override(&bare_cmd));
+    win_exe.stdio.as_mut().unwrap().env.insert("OPENAI_API_KEY".into(), "sk-test".into());
+    win_exe.stdio.as_mut().unwrap().cwd = Some("E:\\code\\junes\\github\\pal-mcp-server".into());
+    let projected_exe = project_stdio_spec(&win_exe, true).unwrap();
+    assert_eq!(projected_exe.command, "/mnt/c/Users/junes/.local/bin/uv.exe");
     assert_eq!(
-        project_stdio_for_target(&bare_cmd, true).unwrap_err().error_code,
-        Some("wslCommandRequired")
+        projected_exe.args,
+        vec!["run", "--directory", "E:\\code\\junes\\github\\pal-mcp-server", "pal-mcp-server"]
     );
-    let bare_ps = sample_stdio("win-ps", "powershell", &["-File", "script.ps1"]);
-    assert!(requires_wsl_override(&bare_ps));
+    assert_eq!(projected_exe.env.get("OPENAI_API_KEY").map(String::as_str), Some("sk-test"));
+    assert_eq!(projected_exe.env.get("WSLENV").map(String::as_str), Some("API_SECRET:OPENAI_API_KEY"));
+    assert_eq!(projected_exe.cwd.as_deref(), Some("/mnt/e/code/junes/github/pal-mcp-server"));
+    // 落盘后反解析与漂移检测严格一致（零假漂移）
+    let wsl_pal_json = apply_claude_json("", "pal", Some(&win_exe), true).unwrap();
+    let reparsed_pal = parse_claude_json(&wsl_pal_json).unwrap();
+    assert!(!entry_drifted_from_registry(&win_exe, &reparsed_pal["pal"].server, "claude", true));
 
-    // 5. 大写可移植命令（cmd /c NPX）投影到 WSL 应转小写避免 Linux ENOENT
+    // 3. Windows .cmd / .bat（含空格与中文路径）：经 cmd.exe /d /c call 自动转发，支持参数带空格
+    let win_cmd_shim = sample_stdio(
+        "wechat-devtools",
+        "E:\\Program Files (x86)\\Tencent\\微信web开发者工具\\wechatide.cmd",
+        &["mcp", "--flag with space"],
+    );
+    let projected_cmd = project_stdio_spec(&win_cmd_shim, true).unwrap();
+    assert_eq!(projected_cmd.command, "/mnt/c/Windows/System32/cmd.exe");
+    assert_eq!(
+        projected_cmd.args,
+        vec![
+            "/d",
+            "/c",
+            "call",
+            "E:\\Program Files (x86)\\Tencent\\微信web开发者工具\\wechatide.cmd",
+            "mcp",
+            "--flag with space",
+        ]
+    );
+    // 反向投影回 Windows 时自动解包还原为原生 .cmd 路径
+    let wsl_wechat_json = apply_antigravity_json("", "wechat-devtools", Some(&win_cmd_shim), true).unwrap();
+    let parsed_wsl_wechat = parse_antigravity_json(&wsl_wechat_json).unwrap();
+    let restored_win = project_stdio_spec(&parsed_wsl_wechat["wechat-devtools"].server, false).unwrap();
+    assert_eq!(restored_win.command, "E:\\Program Files (x86)\\Tencent\\微信web开发者工具\\wechatide.cmd");
+    assert_eq!(restored_win.args, vec!["mcp", "--flag with space"]);
+
+    // 4. cmd /c E:\tools\my.exe 与 powershell / .ps1 自动适配
+    let wrapped_exe = sample_stdio("win-cmd", "cmd", &["/c", "E:\\tools\\my.exe", "--port", "9000"]);
+    let (wsl_wrapped_exe, wsl_wrapped_args) = project_stdio_for_target(&wrapped_exe, true).unwrap();
+    assert_eq!(wsl_wrapped_exe, "/mnt/e/tools/my.exe");
+    assert_eq!(wsl_wrapped_args, vec!["--port", "9000"]);
+    let bare_ps = sample_stdio("win-ps", "powershell", &["-File", "script.ps1"]);
+    let (wsl_ps, wsl_ps_args) = project_stdio_for_target(&bare_ps, true).unwrap();
+    assert_eq!(wsl_ps, "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+    assert_eq!(wsl_ps_args, vec!["-File", "script.ps1"]);
+    let direct_ps1 = sample_stdio("win-ps1", "E:\\scripts\\run.ps1", &["--serve"]);
+    let (wsl_ps1, wsl_ps1_args) = project_stdio_for_target(&direct_ps1, true).unwrap();
+    assert_eq!(wsl_ps1, "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+    assert_eq!(
+        wsl_ps1_args,
+        vec!["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "E:\\scripts\\run.ps1", "--serve"]
+    );
+
+    // 6. 大写可移植命令（cmd /c NPX）投影到 WSL 应转小写避免 Linux ENOENT
     let upper_wrapped = sample_stdio("upper-npx", "cmd", &["/c", "NPX", "-y", "demo-mcp"]);
-    assert!(!requires_wsl_override(&upper_wrapped));
     let (wsl_upper_cmd, wsl_upper_args) = project_stdio_for_target(&upper_wrapped, true).unwrap();
     assert_eq!(wsl_upper_cmd, "npx");
     assert_eq!(wsl_upper_args, vec!["-y", "demo-mcp"]);
 
-    // 6. Windows 盘符 cwd 在 Windows 保留、投影至 WSL 时自动省略，且不误判漂移
+    // 7. Windows 盘符 cwd 在 WSL 自动转为 /mnt/<drive>/...，纯 UNC 路径省略，且不误判漂移
     let mut with_win_cwd = sample_stdio("cwd-demo", "uvx", &["mcp-server-fetch"]);
     with_win_cwd.stdio.as_mut().unwrap().cwd = Some("E:\\Projects\\mcp".into());
     let wsl_json = apply_claude_json("", "cwd-demo", Some(&with_win_cwd), true).unwrap();
     let wsl_doc: Value = serde_json::from_str(&wsl_json).unwrap();
-    assert!(wsl_doc["mcpServers"]["cwd-demo"].get("cwd").is_none());
+    assert_eq!(wsl_doc["mcpServers"]["cwd-demo"]["cwd"], "/mnt/e/Projects/mcp");
     let reparsed_wsl = parse_claude_json(&wsl_json).unwrap();
     assert!(!entry_drifted_from_registry(
         &with_win_cwd,
@@ -211,8 +243,13 @@ fn windows_to_wsl_stdio_projection_unwraps_cmd_and_guards_windows_paths() {
         "claude",
         true
     ));
+    let mut with_unc_cwd = sample_stdio("unc-demo", "uvx", &["mcp-server-fetch"]);
+    with_unc_cwd.stdio.as_mut().unwrap().cwd = Some("\\\\server\\share\\mcp".into());
+    let unc_json = apply_claude_json("", "unc-demo", Some(&with_unc_cwd), true).unwrap();
+    let unc_doc: Value = serde_json::from_str(&unc_json).unwrap();
+    assert!(unc_doc["mcpServers"]["unc-demo"].get("cwd").is_none());
 
-    // 7. Claude 严格区分 http vs sse 漂移，而 Codex/Antigravity 容忍远程 http/sse 差异
+    // 8. Claude 严格区分 http vs sse 漂移，而 Codex/Antigravity 容忍远程 http/sse 差异
     let http_srv = sample_http("remote-proto", "https://demo.example/mcp");
     let mut sse_srv = http_srv.clone();
     sse_srv.transport = McpTransport::Sse;
