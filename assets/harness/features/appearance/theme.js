@@ -473,17 +473,58 @@ function appearanceContrast(theme, value) {
   return setting <= baseline ? scaled : baseline / 100 + (scaled - baseline / 100) * 2;
 }
 function appearanceAlphaColor(color, alpha) {
+  if (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)) {
+    return `rgba(128, 128, 128, ${Math.min(1, Math.max(0, alpha)).toFixed(3)})`;
+  }
   const channels = [1, 3, 5].map(index => parseInt(color.slice(index, index + 2), 16));
   return `rgba(${channels.join(", ")}, ${Math.min(1, Math.max(0, alpha)).toFixed(3)})`;
 }
-export function appearanceTextColors(theme, { foreground, contrast: setting }) {
+function appearanceMinAlphaForContrast(foreground, backgrounds, minimum, baseAlpha) {
+  const isHex = value => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
+  const validSurfaces = (backgrounds || []).filter(isHex);
+  // 与 appearanceAlphaColor 的三位小数输出对齐，先量化基准 alpha 再校验，避免边界值向下舍入跌破 4.5:1。
+  const base = Number(Math.min(1, Math.max(0, baseAlpha)).toFixed(3));
+  if (!validSurfaces.length || !isHex(foreground)) return base;
+  const clears = alpha => validSurfaces.every(surface =>
+    appearanceContrastRatio(mixColor(surface, foreground, alpha), surface) >= minimum
+  );
+  if (clears(base)) return base;
+  if (!clears(1)) return 1;
+  let low = base, high = 1;
+  // 按 16 次二分求最小满足 WCAG 对比度门槛的三位 alpha，保留原透明混色层次且不改写用户配置的 HEX。
+  for (let index = 0; index < 16; index++) {
+    const middle = (low + high) / 2;
+    if (clears(middle)) high = middle;
+    else low = middle;
+  }
+  const rounded = Math.min(1, Math.ceil(high * 1000) / 1000);
+  return clears(rounded) ? rounded : Math.min(1, Number((rounded + .001).toFixed(3)));
+}
+export function appearanceTextColors(theme, { background, foreground, contrast: setting }, surfaces = null, secondarySurfaces = null) {
   const dark = theme === "dark", contrast = appearanceContrast(theme, setting);
-  // 用户要求会话栏参考 Codex：主标题仍由前景色控制，项目名、分组等辅助文字按对比度派生；
-  // 使用原生三位 alpha，使背景图片与各层表面自然透出，style.css 的 thread-project 同步使用 muted。
-  // 侧栏高亮与 appearanceSurfaceColors 的 hover 比例保持一致，但不让透明文字覆盖实色表面。
+  // 用户确认方案 B（2026-12-07）遵循 DESIGN.md 第 14 条：--muted 与 --text-secondary 继续使用前景色三位 alpha
+  // 保持各层表面与背景图自然透出，但均按真实页面表面集合兜底 ≥ 4.5:1 对比度；
+  // 当 --muted 为满足 4.5:1 上调时，--text-secondary 保持 >= mutedAlpha 且尽量维持 +0.09 alpha 阶差。
+  const checkSurfaces = Array.isArray(surfaces) && surfaces.length
+    ? surfaces
+    : (typeof background === "string" && /^#[0-9a-f]{6}$/i.test(background) ? [background] : []);
+  const checkSecondarySurfaces = Array.isArray(secondarySurfaces) && secondarySurfaces.length
+    ? secondarySurfaces
+    : checkSurfaces;
+  const baseMuted = dark ? .42 + .13 * contrast : .45 + .1 * contrast;
+  const baseSecondary = .65 + .1 * contrast;
+  const mutedAlpha = appearanceMinAlphaForContrast(foreground, checkSurfaces, 4.5, baseMuted);
+  const secondaryAlpha = Math.min(
+    1,
+    Math.max(
+      mutedAlpha,
+      appearanceMinAlphaForContrast(foreground, checkSecondarySurfaces, 4.5, baseSecondary),
+      Math.min(1, Number((mutedAlpha + .09).toFixed(3)))
+    )
+  );
   return {
-    "text-secondary": appearanceAlphaColor(foreground, .65 + .1 * contrast),
-    muted: appearanceAlphaColor(foreground, dark ? .42 + .13 * contrast : .45 + .1 * contrast),
+    "text-secondary": appearanceAlphaColor(foreground, secondaryAlpha),
+    muted: appearanceAlphaColor(foreground, mutedAlpha),
     "sidebar-row-highlight": appearanceAlphaColor(foreground, dark ? .06 + .03 * contrast : .04 + .03 * contrast),
   };
 }
@@ -626,10 +667,27 @@ export function appearanceThemeColors(theme, palette) {
       : { bg: foreground, text: primaryText, hover: primaryHover, active: primaryActive, outline: "transparent" };
     for (const [part, value] of Object.entries(colors)) buttons[`${prefix}-${part}`] = value;
   }
+  const code = mixColor(background, dark ? foreground : "#ffffff", dark ? .07 : .12);
+  const skill = dark ? "#75b7ef" : "#3f86c7";
+  const sideHoverSolid = mixColor(side, foreground, sidebarHighlight);
+  // 架构分层（2026-12-07）：--muted 负责基底与常规悬停表面，--text-secondary 额外兜底 appearanceSurfaceColors 的全部抬升悬停表面
+  // （composer-hover / control-hover）以及选中/定位高亮底，避免抬升悬停态绑架全站 --muted 压平三层视觉层次。
+  const elevatedSurfaceBgs = Object.entries(surfaces)
+    .filter(([key]) => key !== "tooltip-bg" && (key.endsWith("-bg") || key.endsWith("-hover")))
+    .map(([, value]) => value);
+  const textSurfaces = [background, side, code, surfaces["control-bg"], card, surfaces["composer-bg"], hoverSolid, sideHoverSolid];
+  const secondaryTextSurfaces = [
+    ...textSurfaces,
+    ...elevatedSurfaceBgs,
+    mixColor(side, skill, .18),
+    mixColor(side, skill, .24),
+    mixColor(background, "#3b82f6", .16),
+  ];
+  const semanticTextSurfaces = [side, background, card, surfaces["control-bg"], surfaces["control-hover"], hoverSolid, sideHoverSolid];
   return {
     bg: background, text: foreground, accent, "on-accent": onAccent,
-    ...appearanceTextColors(theme, palette), ...surfaces,
-    side, "side-tint": sideTint, "appearance-card-bg": card, "appearance-card-translucent": cardTranslucent, code: mixColor(background, dark ? foreground : "#ffffff", dark ? .07 : .12),
+    ...appearanceTextColors(theme, palette, textSurfaces, secondaryTextSurfaces), ...surfaces,
+    side, "side-tint": sideTint, "appearance-card-bg": card, "appearance-card-translucent": cardTranslucent, code,
     hover: appearanceAlphaColor(foreground, dark ? .06 + .03 * contrast : .04 + .03 * contrast),
     line: appearanceAlphaColor(foreground, .06 + .04 * contrast),
     "line-heavy": appearanceAlphaColor(foreground, dark ? .12 + .06 * contrast : .09 + .06 * contrast),
@@ -658,17 +716,34 @@ export function appearanceThemeColors(theme, palette) {
     // 用户确认状态语义色：审批琥珀、占用紫红、回复深色偏白/浅色中灰、定时蓝紫、后台青绿。
     // 不改已认可的执行圈、未读蓝点和异常红；各入口及自定义主题共用至少 3:1 的图标对比度。
     warning: appearanceSettingsStroke(dark ? "#f4bb4f" : "#a56200", [side, background, surfaces["control-bg"]], 3),
-    // 用户确认（2026-12-02）：小号警告文字（如编辑框“提交会回退本轮已修改的文件”）与会话限流/过载报错须满足 DESIGN.md 4.5:1 对比度，
-    // 在浅色/自定义主题下同时按 side、background、control-bg 与编辑框 hover 实底色校验，深色保持 #f4bb4f。
-    "warning-text": appearanceSettingsStroke(dark ? "#f4bb4f" : "#8a5000", [side, background, surfaces["control-bg"], hoverSolid], 4.5),
-    // 用户确认（2026-12-03）：会话终态与过程错误采用双级语义直染（方案 A），失败类正文使用经 4.5:1 校验的错误红语义变量，
-    // 浅色默认 #b42318、深色默认 #ff9c97，自定义主题同步校验各表面对比度；与 style.css 及 turn-error.js 同步核对。
-    "danger-text": appearanceSettingsStroke(danger, [side, background, surfaces["control-bg"], hoverSolid], 4.5),
-    // 参考 Codex App 与 DESIGN.md 第 14 条：编辑区与用户消息气泡中的内联 Skill/目标/定时文字须同时满足 4.5:1 对比度，
-    // 浅色默认 #2563a6、深色默认 #75b7ef，按编辑框表面、用户气泡实底色（5% 前景混色）、侧栏与页面底色共同校验。
+    // 用户确认（2026-12-02 / 2026-12-07）：小号警告文字、会话限流/过载报错及阅读页等待态文字须满足 DESIGN.md 4.5:1 对比度，
+    // 在浅色/自定义主题下同时按 semanticTextSurfaces（含 bg/side 悬停）校验，深色保持 #f4bb4f。
+    "warning-text": appearanceSettingsStroke(dark ? "#f4bb4f" : "#8a5000", semanticTextSurfaces, 4.5),
+    // 用户确认（2026-12-03 / 2026-12-07）：会话终态、过程错误及变更页删除/冲突状态文字统一使用经 4.5:1 校验的 --danger-text，
+    // 同时覆盖 10% 语义徽章轻底色，浅色默认 #b42318、深色默认 #ff9c97，自定义主题同步校验各表面对比度。
+    "danger-text": appearanceSettingsStroke(
+      danger,
+      [...semanticTextSurfaces, mixColor(background, danger, .10)],
+      4.5
+    ),
+    // 用户确认（2026-12-07 方案 B）：变更页新增徽章、增行统计与阅读页运行/完成态文字统一使用经 4.5:1 校验的 --green-text，
+    // 同时覆盖主背景、侧栏、控件底、悬停态及不透明 10% 绿底徽章表面（color-mix 基准为 --green 混 --bg）。
+    "green-text": appearanceSettingsStroke(
+      dark ? "#77c7a0" : "#126e42",
+      [...semanticTextSurfaces, mixColor(background, dark ? "#77c7a0" : "#168350", .10)],
+      4.5
+    ),
+    // 参考 Codex App 与 DESIGN.md 第 14 条：编辑区/气泡内联 Skill、变更页修改/重命名徽章及表格激活工作表标签须同时满足 4.5:1 对比度，
+    // 浅色默认 #2563a6、深色默认 #75b7ef；--skill 由主题显式输出并与 10%/12% 轻底色同源校验，消除跨 OS 深浅模式偏差。
     "skill-text": appearanceSettingsStroke(
       dark ? "#75b7ef" : "#2563a6",
-      [surfaces["composer-bg"], mixColor(background, foreground, .05), side, background],
+      [
+        surfaces["composer-bg"],
+        mixColor(background, foreground, .05),
+        ...semanticTextSurfaces,
+        mixColor(background, skill, .10),
+        mixColor(background, skill, .12),
+      ],
       4.5
     ),
     ...Object.fromEntries(Object.entries({
@@ -679,6 +754,7 @@ export function appearanceThemeColors(theme, palette) {
     }).map(([name, color]) => [`session-status-${name}`, appearanceSettingsStroke(color, sessionStatusSurfaces, 3)])),
     danger, "on-danger": dark ? "#171717" : "#ffffff",
     green: dark ? "#77c7a0" : "#168350",
+    skill,
   };
 }
 export function appearanceSurfaceColors(theme, { background, foreground, contrast: setting }) {

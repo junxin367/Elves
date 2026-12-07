@@ -48776,6 +48776,247 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
     "代理管理器浅色主题应桥接与 Codex App 默认浅色对比度一致的悬停滚动条色");
 });
 
+test("文件与变更页非主要文字对比度（方案 B）与三道架构门禁：表面分层、语义文字防误用、四端令牌单一真源", async () => {
+  const [{ appearanceThemeColors, appearanceSurfaceColors, appearanceContrastRatio, mixColor }, styleCss, previewSource] = await Promise.all([
+    import("../assets/harness/features/appearance/theme.js"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
+  ]);
+  const parseRgba = value => {
+    const match = String(value || "").match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)$/);
+    assert.ok(match, `应返回合法 rgb/rgba 色值: ${value}`);
+    const hex = "#" + [match[1], match[2], match[3]].map(n => Number(n).toString(16).padStart(2, "0")).join("");
+    return { hex, alpha: match[4] === undefined ? 1 : Number(match[4]) };
+  };
+
+  // 门禁 1：表面全覆盖校验（自动枚举 appearanceSurfaceColors 全部背景/悬停表面，禁止漏检 composer-hover / control-hover 等抬升表面）
+  const verifyPaletteSurfaces = (label, mode, palette) => {
+    const colors = appearanceThemeColors(mode, palette);
+    const derivedSurfaces = appearanceSurfaceColors(mode, palette);
+    const muted = parseRgba(colors.muted);
+    const secondary = parseRgba(colors["text-secondary"]);
+    assert.ok(
+      secondary.alpha >= muted.alpha,
+      `${label}: --text-secondary (${secondary.alpha}) 不得低于 --muted (${muted.alpha})`
+    );
+    assert.equal(colors.skill, mode === "dark" ? "#75b7ef" : "#3f86c7", `${label} 应显式输出对应模式的 --skill`);
+    const hover = parseRgba(colors.hover);
+    const bgHover = mixColor(colors.bg, hover.hex, hover.alpha);
+    const sideHover = mixColor(colors.side, hover.hex, hover.alpha);
+    for (const [surfaceName, surfaceHex] of [
+      ["bg", colors.bg],
+      ["side", colors.side],
+      ["code", colors.code],
+      ["control-bg", colors["control-bg"]],
+      ["appearance-card-bg", colors["appearance-card-bg"]],
+      ["composer-bg", colors["composer-bg"]],
+      ["bg-hover", bgHover],
+      ["side-hover", sideHover],
+    ]) {
+      const mutedRatio = appearanceContrastRatio(mixColor(surfaceHex, muted.hex, muted.alpha), surfaceHex);
+      const secRatio = appearanceContrastRatio(mixColor(surfaceHex, secondary.hex, secondary.alpha), surfaceHex);
+      assert.ok(mutedRatio >= 4.5, `${label} --muted 在 ${surfaceName} 上应 >= 4.5:1，实测 ${mutedRatio.toFixed(2)}`);
+      assert.ok(secRatio >= 4.5, `${label} --text-secondary 在 ${surfaceName} 上应 >= 4.5:1，实测 ${secRatio.toFixed(2)}`);
+    }
+    // 自动遍历 appearanceSurfaceColors 产出的全部 *-bg / *-hover 表面（tooltip-bg 除外），以及选中/定位高亮底
+    const elevatedSurfaces = Object.entries(derivedSurfaces)
+      .filter(([key]) => key !== "tooltip-bg" && (key.endsWith("-bg") || key.endsWith("-hover")));
+    assert.ok(elevatedSurfaces.some(([k]) => k === "composer-hover"), "surface 枚举应包含 composer-hover");
+    assert.ok(elevatedSurfaces.some(([k]) => k === "control-hover"), "surface 枚举应包含 control-hover");
+    for (const [surfaceName, surfaceHex] of [
+      ...elevatedSurfaces,
+      ["selected", mixColor(colors.side, colors.skill, 0.18)],
+      ["selected-hover", mixColor(colors.side, colors.skill, 0.24)],
+      ["selected-line", mixColor(colors.bg, "#3b82f6", 0.16)],
+    ]) {
+      const secRatio = appearanceContrastRatio(mixColor(surfaceHex, secondary.hex, secondary.alpha), surfaceHex);
+      assert.ok(secRatio >= 4.5, `${label} --text-secondary 在抬升表面 ${surfaceName} 上应 >= 4.5:1，实测 ${secRatio.toFixed(2)}`);
+    }
+    // 四组语义文字色在基底、卡片、控件底、控件悬停与 bg/side 悬停表面，以及 10%/12% 语义轻底上均须满足 4.5:1
+    for (const token of ["warning-text", "danger-text", "green-text", "skill-text"]) {
+      for (const [surfaceName, surfaceHex] of [
+        ["bg", colors.bg],
+        ["side", colors.side],
+        ["appearance-card-bg", colors["appearance-card-bg"]],
+        ["control-bg", colors["control-bg"]],
+        ["control-hover", colors["control-hover"]],
+        ["bg-hover", bgHover],
+        ["side-hover", sideHover],
+      ]) {
+        const ratio = appearanceContrastRatio(colors[token], surfaceHex);
+        assert.ok(ratio >= 4.5, `${label} --${token} (${colors[token]}) 在 ${surfaceName} 上应 >= 4.5:1，实测 ${ratio.toFixed(2)}`);
+      }
+    }
+    assert.ok(appearanceContrastRatio(colors["green-text"], mixColor(colors.bg, colors.green, 0.10)) >= 4.5, `${label} --green-text 徽章对比度应 >= 4.5:1`);
+    assert.ok(appearanceContrastRatio(colors["skill-text"], mixColor(colors.bg, colors.skill, 0.10)) >= 4.5, `${label} --skill-text 徽章对比度应 >= 4.5:1`);
+    assert.ok(appearanceContrastRatio(colors["skill-text"], mixColor(colors.bg, colors.skill, 0.12)) >= 4.5, `${label} --skill-text 激活工作表标签对比度应 >= 4.5:1`);
+    assert.ok(appearanceContrastRatio(colors["danger-text"], mixColor(colors.bg, colors.danger, 0.10)) >= 4.5, `${label} --danger-text 徽章对比度应 >= 4.5:1`);
+    return { colors, muted, secondary };
+  };
+
+  for (const themeFile of ["elver.json", "chatgpt.json", "vscode-plus.json"]) {
+    const doc = JSON.parse(await readFile(new URL(`../assets/harness/themes/${themeFile}`, import.meta.url), "utf8"));
+    for (const mode of ["light", "dark"]) {
+      const basePalette = doc.colors[mode];
+      for (const contrastOverride of [basePalette.contrast, 0]) {
+        const { muted, secondary } = verifyPaletteSurfaces(
+          `${themeFile} ${mode} contrast=${contrastOverride}`,
+          mode,
+          { ...basePalette, contrast: contrastOverride }
+        );
+        assert.ok(
+          secondary.alpha > muted.alpha,
+          `${themeFile} ${mode} contrast=${contrastOverride}: --text-secondary (${secondary.alpha}) 应严格高于 --muted (${muted.alpha})`
+        );
+      }
+    }
+  }
+
+  // 极端与边界自定义主题：mutedAlpha > 0.86 时不得层级倒挂；三位小数舍入边界不得跌破 4.5:1；中等灰底（浅/深）全表面均达标
+  const extreme = appearanceThemeColors("dark", { background: "#000000", foreground: "#777777", accent: "#0078d4", contrast: 0 });
+  assert.ok(parseRgba(extreme["text-secondary"]).alpha >= parseRgba(extreme.muted).alpha, "极端低对比自定义主题下 --text-secondary 不得低于 --muted");
+  for (let contrastStep = 0; contrastStep <= 100; contrastStep += 1) {
+    const sample = appearanceThemeColors("light", { background: "#f5f5f5", foreground: "#1f1f1f", accent: "#0078d4", contrast: contrastStep });
+    const parsedMuted = parseRgba(sample.muted);
+    const ratio = appearanceContrastRatio(mixColor(sample.bg, parsedMuted.hex, parsedMuted.alpha), sample.bg);
+    assert.ok(ratio >= 4.5, `contrast=${contrastStep} 量化后 --muted (${sample.muted}) 在主背景上应 >= 4.5:1，实测 ${ratio.toFixed(3)}`);
+  }
+  for (const [label, mode, bgHex, fgHex] of [
+    ["浅蓝灰", "light", "#b8c7d9", "#111111"],
+    ["暖灰", "light", "#c8c4be", "#111111"],
+    ["Nord 深灰蓝", "dark", "#3b4252", "#eceff4"],
+  ]) {
+    verifyPaletteSurfaces(`${label} 自定义主题`, mode, {
+      background: bgHex, foreground: fgHex, accent: "#0078d4", contrast: mode === "dark" ? 60 : 45
+    });
+  }
+
+  // 门禁 2：语义文字防误用门禁（扫描工作区阅读页全区及区外文件预览/不可预览区块，禁止文字 color 裸用或复合引用未校验的 --green/--warning/--danger/--skill）
+  const stripComments = text => text.replace(/\/\*[\s\S]*?\*\//g, "");
+  const readerStart = styleCss.indexOf(".workspace-reader{");
+  const readerEnd = styleCss.indexOf(".composer-anchor>.side-thread-expired-banner");
+  const filePreviewStart = styleCss.indexOf(".file-preview-paging:not([hidden])");
+  const filePreviewEnd = styleCss.indexOf("@keyframes stream-token-fade-in");
+  const metaBarSlice = (styleCss.match(/\.session-files-meta-bar[^{]*\{[^}]*\}/g) || []).join("\n");
+  assert.ok(readerStart >= 0 && readerEnd > readerStart, "应能在 style.css 中定位工作区阅读页样式区块");
+  assert.ok(filePreviewStart >= 0 && filePreviewEnd > filePreviewStart, "应能在 style.css 中定位文件预览与不可预览样式区块");
+  const workspaceAuditCss = stripComments(
+    styleCss.slice(readerStart, readerEnd) + "\n" + metaBarSlice + "\n" + styleCss.slice(filePreviewStart, filePreviewEnd)
+  );
+  const iconOnlyBareSemanticAllowlist = new Set([
+    ".workspace-reader-tab-icon.approval",
+    ".workspace-reader-tab-icon.error",
+    ".session-related-menu-state.approval",
+    ".session-related-menu-state.error",
+    ".conversation-pane--side .queued-delete:hover:not(:disabled)",
+  ]);
+  const bareSemanticViolations = [];
+  for (const match of workspaceAuditCss.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
+    const selector = match[1].trim().replace(/\s+/g, " ");
+    const body = match[2];
+    for (const decl of body.matchAll(/(?:^|;)\s*color\s*:\s*([^;]+)/g)) {
+      const normalizedValue = decl[1].replace(/var\(--(green|warning|danger|skill)-text\s*,\s*var\(--\1(?:\s*,[^)]+)?\)\)/g, "var(--$1-text)");
+      if (/var\(--(?:green|warning|danger|skill)(?!-text)(?:\s*[,)])/.test(normalizedValue) && !iconOnlyBareSemanticAllowlist.has(selector)) {
+        bareSemanticViolations.push(`${selector} -> color:${decl[1].trim()}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    bareSemanticViolations,
+    [],
+    `工作区阅读页与文件预览文字规则禁止裸用或复合引用未校验的 --green/--warning/--danger/--skill，发现违规：\n${bareSemanticViolations.join("\n")}`
+  );
+
+  // 门禁 3：四端语义令牌单一真源对齐（精确 token 集合 + 完整暗色 @media 括号解析 + 浅色/深色静态回退 + workspace-preview.js colorTokens 精确切片）
+  const extractDarkMediaBlocks = css => {
+    const blocks = [];
+    const header = /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{/g;
+    let m;
+    while ((m = header.exec(css))) {
+      let depth = 1, i = m.index + m[0].length;
+      while (i < css.length && depth > 0) {
+        if (css[i] === "{") depth += 1;
+        else if (css[i] === "}") depth -= 1;
+        i += 1;
+      }
+      blocks.push({ start: m.index, end: i, inner: css.slice(m.index + m[0].length, i - 1) });
+    }
+    return blocks;
+  };
+  const parseDefinedTokens = cssFragment => new Set([...cssFragment.matchAll(/(--[a-z0-9-]+)\s*:/g)].map(m => m[1]));
+  const cssNoComments = stripComments(styleCss);
+  const darkMediaBlocks = extractDarkMediaBlocks(cssNoComments);
+  assert.ok(darkMediaBlocks.length >= 2, "style.css 应包含系统暗色媒体查询块");
+  let cssOutsideDarkMedia = cssNoComments;
+  for (let i = darkMediaBlocks.length - 1; i >= 0; i -= 1) {
+    cssOutsideDarkMedia = cssOutsideDarkMedia.slice(0, darkMediaBlocks[i].start) + cssOutsideDarkMedia.slice(darkMediaBlocks[i].end);
+  }
+  const lightRootTokens = parseDefinedTokens([...cssOutsideDarkMedia.matchAll(/(?:^|[}\s]):root\s*\{([^}]*)\}/g)].map(m => m[1]).join(";"));
+  const systemDarkGuardedTokens = parseDefinedTokens(
+    darkMediaBlocks.flatMap(b => [...b.inner.matchAll(/:root:not\(\[data-theme=light\]\)\s*\{([^}]*)\}/g)].map(m => m[1])).join(";")
+  );
+  const systemDarkUnguardedTokens = parseDefinedTokens(
+    darkMediaBlocks.flatMap(b => [...b.inner.matchAll(/(?:^|[}\s]):root\s*\{([^}]*)\}/g)].map(m => m[1])).join(";")
+  );
+  const manualDarkTokens = parseDefinedTokens([...cssNoComments.matchAll(/:root\[data-theme=dark\]\s*\{([^}]*)\}/g)].map(m => m[1]).join(";"));
+  const transitionBlock = cssNoComments.match(/html\.theme-transition\s*\{([\s\S]*?)\}/)?.[1] || "";
+  const transitionTokens = new Set([...transitionBlock.matchAll(/--[a-z0-9-]+/g)].map(m => m[0]));
+  const previewTokensSlice = previewSource.match(/const colorTokens = new Set\(\[([\s\S]*?)\]\);/)?.[1] || "";
+  const previewColorTokenSet = new Set([...previewTokensSlice.matchAll(/"([a-z0-9-]+)"/g)].map(m => m[1]));
+  const semanticPairs = ["warning", "danger", "green", "skill"];
+  const allSemanticTokens = semanticPairs.flatMap(name => [name, `${name}-text`]);
+  const sampleThemeColors = appearanceThemeColors("dark", { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", contrast: 60 });
+  for (const token of allSemanticTokens) {
+    assert.ok(typeof sampleThemeColors[token] === "string" && sampleThemeColors[token].startsWith("#"), `theme.js 应输出 --${token}`);
+    assert.match(cssNoComments, new RegExp(`@property --${token}\\{syntax:"<color>";inherits:true;initial-value:#[0-9a-f]{6}\\}`), `style.css 应注册 @property --${token}`);
+    assert.ok(transitionTokens.has(`--${token}`), `html.theme-transition 应精确包含 --${token}`);
+    assert.ok(lightRootTokens.has(`--${token}`), `浅色 :root 静态回退应包含 --${token}`);
+    assert.ok(systemDarkGuardedTokens.has(`--${token}`), `系统暗色 :root:not([data-theme=light]) 静态回退应包含 --${token}`);
+    assert.ok(manualDarkTokens.has(`--${token}`), `手动暗色 :root[data-theme=dark] 静态回退应包含 --${token}`);
+    assert.ok(!systemDarkUnguardedTokens.has(`--${token}`), `禁止在任意无 :not([data-theme=light]) 守卫的暗色裸 :root 中定义 --${token}`);
+    assert.ok(previewColorTokenSet.has(token), `workspace-preview.js colorTokens 集合应精确包含 "${token}"`);
+  }
+  assert.ok(typeof sampleThemeColors["text-secondary"] === "string", "theme.js 应输出 --text-secondary");
+  assert.match(cssNoComments, /@property --text-secondary\{syntax:"<color>";inherits:true;initial-value:#[0-9a-f]{6}\}/, "style.css 应注册 @property --text-secondary");
+  assert.ok(transitionTokens.has("--text-secondary"), "html.theme-transition 应精确包含 --text-secondary");
+  assert.ok(lightRootTokens.has("--text-secondary"), "浅色 :root 静态回退应包含 --text-secondary");
+  assert.ok(previewColorTokenSet.has("text-secondary"), 'workspace-preview.js colorTokens 集合应精确包含 "text-secondary"');
+
+  // CSS 关键规则契约校验（含悬停/展开抬升控件占位符与描述、菜单危险项及工作区阅读页/后台任务/子智能体状态文字）
+  assert.match(styleCss, /\.ui-input:hover:not\(:disabled,:focus\)::placeholder\{color:var\(--text-secondary,var\(--muted\)\)\}/);
+  assert.match(styleCss, /\.ui-input-action-wrap:hover:not\(:has\(>\.ui-input-action-field:disabled\),:focus-within\)>\.ui-input-action-field::placeholder\{color:var\(--text-secondary,var\(--muted\)\)\}/);
+  assert.match(styleCss, /\.ui-input-unit:hover:not\(:has\(>\.ui-input-unit-field:disabled\),:focus-within\)>\.ui-input-unit-field::placeholder,\.ui-input-unit:hover:not\(:has\(>\.ui-input-unit-field:disabled\),:focus-within\)>\.ui-input-unit-suffix\{color:var\(--text-secondary,var\(--muted\)\)\}/);
+  assert.match(styleCss, /\.ui-textarea:hover:not\(:disabled,:focus\)::placeholder\{color:var\(--text-secondary,var\(--muted\)\)\}/);
+  assert.match(styleCss, /\.ui-datetime-trigger--mode-trigger\[data-empty=true\]:hover:not\(:disabled\)>\.ui-datetime-value,\.ui-datetime-trigger--mode-icon:hover:not\(\[data-disabled=true\],:focus-within\)>\.ui-datetime-input::placeholder\{color:var\(--text-secondary,var\(--muted\)\)\}/);
+  assert.match(styleCss, /\.ui-datetime-trigger--mode-trigger\[aria-expanded=true\]\[data-empty=true\]>\.ui-datetime-value\{color:var\(--text-secondary,var\(--muted\)\)\}/);
+  assert.match(styleCss, /\.menu-item:not\(:disabled\):hover :is\(\.menu-description,\.menu-shortcut\)\{color:var\(--text-secondary,var\(--muted\)\)\}/);
+  assert.match(styleCss, /\.thread-row-popup \.popup-option-danger,\.thread-row-popup \.popup-option-danger>\.ui-icon\{color:var\(--danger-text,var\(--danger\)\)\}/);
+  assert.match(styleCss, /\.session-related-menu-item:hover \.session-related-menu-time,:root:not\(\[data-input-modality=pointer\]\) \.session-related-menu-item:focus-visible \.session-related-menu-time\{color:var\(--text-secondary,var\(--muted\)\)\}/);
+  assert.match(styleCss, /\.appearance-screen input:not\(\[type=range\],\[type=checkbox\],\[type=radio\],\[type=file\],\[type=color\],\[type=hidden\]\):hover:not\(:disabled,:active\)::placeholder\{\s*color:var\(--text-secondary,var\(--muted\)\)\s*\}/);
+  assert.match(styleCss, /\.approval-split-item:hover:not\(:disabled\) \.approval-split-item-desc\{color:var\(--text-secondary,var\(--muted\)\)\}/);
+  assert.match(styleCss, /\.task-running,\.task-completed\{color:var\(--green-text,var\(--green\)\)\}\.task-failed\{color:var\(--danger-text,var\(--danger\)\)\}/);
+  assert.match(styleCss, /\.subagent-list-row-status\.is-active\{color:var\(--green-text,var\(--green\)\)\}/);
+  assert.match(styleCss, /\.subagent-list-row-status\.is-waiting\{color:var\(--warning-text,var\(--warning\)\)\}/);
+  assert.match(styleCss, /\.subagent-list-row-status\.is-failed\{color:var\(--danger-text,var\(--danger\)\)\}/);
+  assert.match(styleCss, /\.session-related-menu-danger\{color:var\(--danger-text,var\(--danger\)\)\}/);
+  assert.match(styleCss, /\.workspace-reader-tab\{[^}]*color:var\(--text-secondary\)\}/);
+  assert.match(styleCss, /\.session-tools-heading-path\{color:var\(--text-secondary\);/);
+  assert.match(styleCss, /\.session-tools-file-group h3\{[^}]*color:var\(--text-secondary\)\}/);
+  assert.match(styleCss, /\.session-tools-file-directory\{[^}]*color:var\(--text-secondary\)\}/);
+  assert.match(styleCss, /\.session-files-meta-bar\{[^}]*color:var\(--text-secondary\);/);
+  assert.match(styleCss, /\.session-files-tree-status\.error-text\{color:var\(--danger-text,var\(--danger\)\)\}/);
+  assert.match(styleCss, /\.session-tools-diff-line\.meta\{color:var\(--text-secondary\)\}/);
+  assert.match(styleCss, /\.session-files-list \.session-tools-file\.session-files-selected \.session-files-metadata\{color:var\(--text-secondary\)\}/);
+  assert.match(styleCss, /\.session-files-selected-line>\.session-tools-line-number,\.session-files-selected-line \.session-files-token-comment\{color:var\(--text-secondary\)\}/);
+  assert.match(styleCss, /\.session-files-sheet-tabs>button\[aria-selected=true\]\{background:color-mix\(in srgb,var\(--skill\) 12%,var\(--bg\)\);color:var\(--skill-text,var\(--skill\)\);border-color:var\(--skill\)\}/);
+  assert.match(styleCss, /\.file-unavailable-copy p\{[^}]*color:var\(--text-secondary\);/);
+  assert.match(styleCss, /\.session-tools-file-status\[data-status=A\],\.session-tools-file-status\[data-status="\?"\]\{color:var\(--green-text,var\(--green\)\);background:color-mix\(in srgb,var\(--green\) 10%,var\(--bg\)\)\}/);
+  assert.match(styleCss, /\.session-tools-file-status\[data-status=M\],\.session-tools-file-status\[data-status=R\]\{color:var\(--skill-text,var\(--skill\)\);background:color-mix\(in srgb,var\(--skill\) 10%,var\(--bg\)\)\}/);
+  assert.match(styleCss, /\.session-tools-file-status\[data-status=D\],\.session-tools-file-status\[data-status=U\]\{color:var\(--danger-text,var\(--danger\)\);background:color-mix\(in srgb,var\(--danger\) 10%,var\(--bg\)\)\}/);
+  assert.match(styleCss, /\.session-tools-additions\{color:var\(--green-text,var\(--green\)\)\}/);
+  assert.match(styleCss, /\.session-tools-deletions\{color:var\(--danger-text,var\(--danger\)\)\}/);
+});
+
 test("会话菜单与弹出菜单统一使用方案 A 双层阴影 --menu-shadow 且按深浅主题四象限生效", async () => {
   const [styleCss, bridgeCss] = await Promise.all([
     readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),

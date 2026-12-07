@@ -10,8 +10,9 @@ import { activePopup, closePopup } from "./ui/popup.js";
 import { installTextContextMenu } from "./ui/text-context-menu.js";
 
 const appearanceKey = "elves-preview-appearance";
-const colorTokens = new Set(["bg", "text", "accent", "on-accent", "muted", "side", "code", "hover", "line", "line-heavy",
-  "composer-bg", "composer-hover", "control-bg", "control-hover", "menu-divider", "tooltip-bg", "tooltip-text", "danger", "green"]);
+const colorTokens = new Set(["bg", "text", "text-secondary", "accent", "on-accent", "muted", "side", "code", "hover", "line", "line-heavy",
+  "composer-bg", "composer-hover", "control-bg", "control-hover", "menu-divider", "tooltip-bg", "tooltip-text",
+  "warning", "warning-text", "danger", "danger-text", "green", "green-text", "skill", "skill-text"]);
 const sizeTokens = new Set(["font-size", "code-font-size", "file-reading-font-size"]);
 const fontTokens = new Set(["ui-font-family", "code-font-family", "ui-font-weight", "code-font-weight"]);
 
