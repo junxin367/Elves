@@ -1848,6 +1848,7 @@ mod tests {
             channel: channel.clone(),
             shared: true,
             stateless_reader: false,
+            catalog_epoch: 0,
             initialization: json!({"models":[{"value":"test-model","supportedEffortLevels":["low","max"]}],
                 "commands":[{"name":"compact"}]}),
         });

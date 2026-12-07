@@ -111,7 +111,9 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
   }
   if (changed && getMainPaneRef("form") && oldChoice !== JSON.stringify(state.settings.newChat[activeInstanceId()])) {
     const choice = state.settings.newChat[activeInstanceId()];
-    const model = choice?.model && models.find(model => model.model === choice.model || model.resolvedModel === choice.model);
+    // equivalentModels：服务端合并只差 `[1m]` 后缀的同名行时保留的原生 id（见 model-identity.js）。
+    const model = choice?.model && models.find(model => model.model === choice.model || model.resolvedModel === choice.model
+      || Array.isArray(model.equivalentModels) && model.equivalentModels.includes(choice.model));
     if (choice?.model && (!model || choice.reasoningEffort && !(model.supportedReasoningEfforts || [])
         .some(effort => effort.reasoningEffort === choice.reasoningEffort)))
       void loadModels(true, { includeAvailable: true }).catch(() => {});

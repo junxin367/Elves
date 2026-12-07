@@ -309,14 +309,31 @@ def update(path, changes, expected):
             def _strip_1m(val):
                 s = val.strip()
                 return s[:-4].strip() if len(s) >= 4 and s[-4:].lower() == "[1m]" else s
-            if fallback:
-                for legacy_key in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL"):
-                    existing = env.get(legacy_key)
-                    if isinstance(existing, str) and _strip_1m(existing).lower() not in avail_lower:
-                        env[legacy_key] = fallback
-                existing_top = document.get("model")
-                if isinstance(existing_top, str) and _strip_1m(existing_top).lower() not in avail_lower:
-                    document["model"] = fallback
+            # 用户要求（2026-12-06）：「显示模型」列表中同一模型只出现一次。与 Rust 端 update_claude_api_config_text 保持一致：
+            # 默认模型不在新白名单内时换成兜底模型；仍在白名单内但与 modelPicker 里同一模型的 `[1m]` 写法不一致时，
+            # 对齐到 picker 精确 id，否则 CLI 会把裸 id 当作额外的 Custom 模型多出一条。
+            picker_exact = {}
+            for opt in api.get("pickerOptions") or []:
+                raw = opt["model"].strip()
+                picker_exact[_strip_1m(raw).lower()] = raw
+
+            def _reconcile_default(existing):
+                if _strip_1m(existing).lower() not in avail_lower:
+                    return fallback or None
+                exact = picker_exact.get(_strip_1m(existing).lower())
+                return exact if exact and exact != existing.strip() else None
+
+            for legacy_key in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL"):
+                existing = env.get(legacy_key)
+                if isinstance(existing, str):
+                    replacement = _reconcile_default(existing)
+                    if replacement is not None:
+                        env[legacy_key] = replacement
+            existing_top = document.get("model")
+            if isinstance(existing_top, str):
+                replacement = _reconcile_default(existing_top)
+                if replacement is not None:
+                    document["model"] = replacement
             document["availableModels"] = avail_clean
         picker_options = api.get("pickerOptions")
         if isinstance(picker_options, list):

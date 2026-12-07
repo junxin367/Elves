@@ -880,6 +880,19 @@ pub(super) fn resolve_claude_api_plan(
         });
     }
 
+    // 用户要求（2026-12-06）：「显示模型」列表中同一模型只出现一次。回退模型会写入原生 `model` / `ANTHROPIC_MODEL`，
+    // 必须与 modelPicker 里该模型的精确 id（含 `[1m]` 后缀）完全一致；写成裸 id 会让 Claude CLI 因 `model`
+    // 不在 picker 选项内而额外追加一条同一模型的 Custom 行。
+    let fallback_model = picker_options
+        .iter()
+        .filter_map(|option| option["model"].as_str())
+        .find(|exact| {
+            strip_1m_suffix(exact)
+                .0
+                .eq_ignore_ascii_case(&fallback.request)
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| format_claude_model_with_1m(&fallback.request, fallback.supports_1m));
     let change_payload = json!({
         "url": config.url,
         "key": config.key,
@@ -887,7 +900,7 @@ pub(super) fn resolve_claude_api_plan(
         "roles": roles,
         "pickerOptions": picker_options,
         "availableModels": available_models,
-        "fallbackModel": fallback.request,
+        "fallbackModel": fallback_model,
     });
     let mapping_meta = if inherited_roles.is_empty() {
         Value::Null
@@ -1231,6 +1244,28 @@ pub(super) fn update_claude_api_config_text(
         let lowered = base.to_lowercase();
         !base.is_empty() && available.iter().any(|item| item.to_lowercase() == lowered)
     };
+    // 基础模型名（小写）到 modelPicker 精确 id 的映射；用于把已有默认模型对齐成 picker 的写法。
+    let picker_exact: std::collections::BTreeMap<String, String> = change_payload["pickerOptions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|option| option["model"].as_str())
+        .map(|raw| (strip_1m_suffix(raw).0.to_lowercase(), raw.trim().to_owned()))
+        .collect();
+    // 返回应改写成的新值；None 表示保持原值。
+    // 1. 不在新白名单内：改为有效兜底模型，避免启动被 availableModels 拒绝；
+    // 2. 仍在白名单内，但与 picker 里同一模型的 `[1m]` 写法不一致：对齐到 picker 精确 id，
+    //    否则 CLI 会把裸 id 当作额外的 Custom 模型，「显示模型」里出现两条同一个模型。
+    let reconcile_default = |existing: &str| -> Option<String> {
+        if !in_available(existing) {
+            return (!fallback_model.is_empty()).then(|| fallback_model.to_owned());
+        }
+        let lowered = strip_1m_suffix(existing).0.to_lowercase();
+        picker_exact
+            .get(&lowered)
+            .filter(|exact| exact.as_str() != existing.trim())
+            .cloned()
+    };
 
     let env = root
         .entry("env")
@@ -1272,22 +1307,23 @@ pub(super) fn update_claude_api_config_text(
             }
         }
     }
-    // 若已有旧默认模型 env 不在新白名单内，同步更新为有效兜底模型，避免启动被 availableModels 拒绝。
-    if !fallback_model.is_empty() {
-        for legacy_key in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL"] {
-            if let Some(existing) = env.get(legacy_key).and_then(Value::as_str)
-                && !in_available(existing)
-            {
-                env.insert(legacy_key.to_owned(), json!(fallback_model));
-            }
+    // 已有默认模型 env：不在新白名单内则换成兜底模型，与 picker 写法不一致则对齐（见 reconcile_default）。
+    for legacy_key in ["ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL"] {
+        if let Some(next) = env
+            .get(legacy_key)
+            .and_then(Value::as_str)
+            .and_then(|existing| reconcile_default(existing))
+        {
+            env.insert(legacy_key.to_owned(), json!(next));
         }
     }
 
-    if let Some(existing) = root.get("model").and_then(Value::as_str)
-        && !fallback_model.is_empty()
-        && !in_available(existing)
+    if let Some(next) = root
+        .get("model")
+        .and_then(Value::as_str)
+        .and_then(|existing| reconcile_default(existing))
     {
-        root.insert("model".to_owned(), json!(fallback_model));
+        root.insert("model".to_owned(), json!(next));
     }
 
     root.insert(

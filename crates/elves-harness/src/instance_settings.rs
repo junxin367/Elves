@@ -183,22 +183,47 @@ pub(super) fn decorate_claude_model_visibility_for_mode(
             } else {
                 spec.alias.clone()
             };
-            if let Some((idx, existing)) = native_rows.iter().enumerate().find(|(idx, row)| {
-                if used[*idx] {
-                    return false;
-                }
+            let matches_spec = |row: &Value| {
                 let matches = |value: &str| {
                     let (base, _) = api_config::strip_1m_suffix(value);
                     base.to_lowercase() == target_lower
                 };
                 row["model"].as_str().is_some_and(matches)
                     || row["resolvedModel"].as_str().is_some_and(matches)
-            }) {
+            };
+            if let Some((idx, existing)) = native_rows
+                .iter()
+                .enumerate()
+                .find(|(idx, row)| !used[*idx] && matches_spec(row))
+            {
                 used[idx] = true;
                 let mut row = existing.clone();
                 row["displayName"] = json!(display_name);
                 if row.get("contextWindow").and_then(Value::as_u64).is_none() {
                     row["contextWindow"] = json!(spec.context_window);
+                }
+                // 用户要求（2026-12-06）：「显示模型」与会话模型菜单中，同一个 Elves 已保存的模型只出现一次。
+                // 原生 CLI 会因 settings.json 的 `model` 与 modelPicker 的 `[1m]` 写法不一致，额外返回一条只差
+                // `[1m]` 后缀的同名行；这里合并进已确定的那一行，只保留它的原生 id，被合并的 id 记入
+                // `equivalentModels`，让仍以裸 id 运行的已有会话能对上这一行。发送时的精确校验使用原生目录，不受影响。
+                // `default` 别名行指向 CLI 的当前默认模型，不是一个独立的 `[1m]` 变体，保持原有展示不参与合并。
+                let mut equivalent = Vec::new();
+                if existing["model"].as_str() != Some("default") {
+                    for (other_idx, other) in native_rows.iter().enumerate() {
+                        let Some(id) = other["model"].as_str() else {
+                            continue;
+                        };
+                        let same_base =
+                            api_config::strip_1m_suffix(id).0.to_lowercase() == target_lower;
+                        if used[other_idx] || id == "default" || !same_base {
+                            continue;
+                        }
+                        used[other_idx] = true;
+                        equivalent.push(json!(id));
+                    }
+                }
+                if !equivalent.is_empty() {
+                    row["equivalentModels"] = json!(equivalent);
                 }
                 merged.push(row);
             }
@@ -4198,8 +4223,9 @@ mod tests {
         assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"], "Opus 4.7");
         assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "gpt-6.1-sol[1m]");
         assert_eq!(doc["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "gpt-6.1-sol[1m]");
-        assert_eq!(doc["env"]["ANTHROPIC_MODEL"], "gpt-6.1-sol");
-        assert_eq!(doc["model"], "gpt-6.1-sol");
+        // 回退模型必须与 modelPicker 的精确 id（含 [1m]）一致，写成裸 id 会让 CLI 多追加一条同名 Custom 行。
+        assert_eq!(doc["env"]["ANTHROPIC_MODEL"], "gpt-6.1-sol[1m]");
+        assert_eq!(doc["model"], "gpt-6.1-sol[1m]");
         assert_eq!(doc["modelPicker"]["replaceBuiltInOptions"], true);
         let options = doc["modelPicker"]["options"].as_array().unwrap();
         assert_eq!(options.len(), 3);
@@ -4300,6 +4326,135 @@ mod tests {
         let broken_err =
             api_config::prepare_codex_auth_api_key_bytes(broken_home.path(), "sk-new").unwrap_err();
         assert_eq!(broken_err.code, 422);
+    }
+
+    #[test]
+    fn claude_api_save_aligns_default_model_ids_with_picker_so_catalog_has_no_duplicate() {
+        // 复现截图：model / ANTHROPIC_MODEL 为裸 gpt-6.1-sol，modelPicker 里同一模型是 gpt-6.1-sol[1m]，
+        // 原生 CLI 会因此多返回一条裸 id 的 Custom 行。重新保存 API 设置时必须把默认模型对齐到 picker 精确 id。
+        let before = r#"{"model":"gpt-6.1-sol","availableModels":["gpt-6.1-sol","gpt-6-astra"],
+            "env":{"ANTHROPIC_MODEL":"gpt-6.1-sol","ANTHROPIC_DEFAULT_MODEL":"GPT-6.1-SOL",
+            "CLAUDE_CODE_SUBAGENT_MODEL":"gpt-6.1-sol","ANTHROPIC_API_KEY":"old"}}"#;
+        let payload = |sol_1m: bool| {
+            let cfg = api_config::ClaudeApiConfigPayload {
+                url: "https://relay.example.com".into(),
+                key: "sk-new".into(),
+                auth_mode: "auth_token".into(),
+                mappings: vec![
+                    api_config::ClaudeMappingRow {
+                        role: "sonnet".into(),
+                        alias: "gpt 6.1 sol".into(),
+                        request: "gpt-6.1-sol".into(),
+                        supports_1m: sol_1m,
+                    },
+                    api_config::ClaudeMappingRow {
+                        role: "opus".into(),
+                        alias: String::new(),
+                        request: "gpt-6-astra".into(),
+                        supports_1m: true,
+                    },
+                    api_config::ClaudeMappingRow {
+                        role: "fable".into(),
+                        alias: String::new(),
+                        request: String::new(),
+                        supports_1m: false,
+                    },
+                    api_config::ClaudeMappingRow {
+                        role: "haiku".into(),
+                        alias: String::new(),
+                        request: String::new(),
+                        supports_1m: false,
+                    },
+                ],
+            };
+            api_config::resolve_claude_api_plan(&cfg).unwrap().0
+        };
+        let on = payload(true);
+        assert_eq!(on["fallbackModel"], "gpt-6.1-sol[1m]");
+        let aligned = native_document(
+            "claude",
+            &api_config::update_claude_api_config_text(before, &on).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(aligned["model"], "gpt-6.1-sol[1m]");
+        assert_eq!(aligned["env"]["ANTHROPIC_MODEL"], "gpt-6.1-sol[1m]");
+        assert_eq!(aligned["env"]["ANTHROPIC_DEFAULT_MODEL"], "gpt-6.1-sol[1m]");
+        // 不属于 Elves 管理的子代理模型保持用户原值。
+        assert_eq!(aligned["env"]["CLAUDE_CODE_SUBAGENT_MODEL"], "gpt-6.1-sol");
+        // 取消 1M 后反向对齐：已有 [1m] 的默认模型改回 picker 的裸 id。
+        let off = payload(false);
+        assert_eq!(off["fallbackModel"], "gpt-6.1-sol");
+        let reverted = native_document(
+            "claude",
+            &api_config::update_claude_api_config_text(
+                &serde_json::to_string(&aligned).unwrap(),
+                &off,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reverted["model"], "gpt-6.1-sol");
+        assert_eq!(reverted["env"]["ANTHROPIC_MODEL"], "gpt-6.1-sol");
+        // 已一致的默认模型不被改写，不在 picker 内的自定义默认模型（白名单内）保持原样。
+        let untouched =
+            r#"{"model":"gpt-6-astra[1m]","availableModels":["gpt-6.1-sol","gpt-6-astra"]}"#;
+        let same = native_document(
+            "claude",
+            &api_config::update_claude_api_config_text(untouched, &on).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(same["model"], "gpt-6-astra[1m]");
+    }
+
+    #[test]
+    fn claude_api_model_rows_differing_only_by_1m_suffix_are_listed_once() {
+        // 复现截图：原生目录同时有 4 个 [1m] 的 picker 行和 1 个裸 id 的 Custom 行，显示模型列表必须只有 4 条，
+        // 被合并的裸 id 记入 equivalentModels，原生 id 与能力字段保持不变。
+        let directory = tempfile::tempdir().unwrap();
+        crate::storage::test_write(
+            directory.path(),
+            crate::storage::Domain::InstancePreferences,
+            serde_json::to_string(&json!({"instances":{"claude:wsl:dup":{
+                "apiModels":[
+                    {"request":"gpt-6.1-sol","alias":"gpt 6.1 sol","context":1000000},
+                    {"request":"gpt-6-astra","alias":"gpt-6-astra","context":1000000}],
+                "hiddenModelIds":["gpt-6.1-sol"]}}}))
+            .unwrap(),
+        )
+        .unwrap();
+        let efforts = json!([{"reasoningEffort":"high"},{"reasoningEffort":"max"}]);
+        let native = json!({"data":[
+            {"id":"gpt-6.1-sol[1m]","model":"gpt-6.1-sol[1m]","resolvedModel":"gpt-6.1-sol[1m]",
+             "displayName":"gpt 6.1 sol","supportedReasoningEfforts":efforts},
+            {"id":"gpt-6-astra[1m]","model":"gpt-6-astra[1m]","resolvedModel":"gpt-6-astra[1m]",
+             "displayName":"gpt-6-astra","supportedReasoningEfforts":efforts},
+            {"id":"gpt-6.1-sol","model":"gpt-6.1-sol","resolvedModel":"gpt-6.1-sol",
+             "displayName":"gpt-6.1-sol","supportedReasoningEfforts":efforts}]});
+        let shown = decorate_claude_model_visibility_for_mode(
+            directory.path(),
+            "claude:wsl:dup",
+            native.clone(),
+            true,
+        )
+        .unwrap();
+        let rows = shown["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "同一个模型不能因 [1m] 写法不同列两次");
+        assert_eq!(rows[0]["model"], "gpt-6.1-sol[1m]");
+        assert_eq!(rows[0]["displayName"], "gpt 6.1 sol");
+        assert_eq!(rows[0]["equivalentModels"], json!(["gpt-6.1-sol"]));
+        assert_eq!(rows[0]["supportedReasoningEfforts"], efforts);
+        assert!(rows[1].get("equivalentModels").is_none());
+        // 旧的“隐藏裸 id”偏好只对精确 id 生效，不会把保留下来的 [1m] 行隐藏。
+        assert_eq!(rows[0]["hiddenByInstance"], false);
+        // 非 API 模式（账号登录）下 Sonnet 与 Sonnet[1m] 是两个不同选择，保持原生目录不合并。
+        let official = decorate_claude_model_visibility_for_mode(
+            directory.path(),
+            "claude:wsl:dup",
+            native,
+            false,
+        )
+        .unwrap();
+        assert_eq!(official["data"].as_array().unwrap().len(), 3);
     }
 
     #[test]

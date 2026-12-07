@@ -558,6 +558,8 @@ struct Process {
     /// 仅无状态只读读取器/探测进程为 true：控制超时时允许标记失活触发自愈重建，
     /// 有状态活跃会话宿主进程严禁超时盲置 live=false，避免误伤正在运行的任务停止与终端释放。
     stateless_reader: bool,
+    /// 启动时的 `Claude::catalog_epoch`；小于当前值说明实例配置在它启动后改过，其初始化目录已过期，不得写入共享缓存。
+    catalog_epoch: u64,
 }
 
 impl Process {
@@ -745,6 +747,9 @@ pub(super) struct Claude {
     // 记录最近一次发现会话同步完成的时刻，合并同一次切换会话并发进入的 thread/history 双重全量 read_history。
     discovered_synced_at: std::sync::Mutex<HashMap<String, Instant>>,
     metadata: Mutex<HashMap<String, (Instant, Value)>>,
+    // 实例原生配置（API 设置等）改变模型目录的代数：在代数变化之前开始的探测、启动的 CLI 进程，其目录结果已过期，
+    // 不能再写入 metadata / sdk_catalogs 共享缓存，否则保存 API 设置后旧模型列表会被重新缓存。
+    catalog_epoch: AtomicU64,
     // SDK 传输用的原生初始化目录（模型、命令等）；按实例和项目目录缓存，避免每个会话启动都拉起一次探测进程。
     sdk_catalogs: Mutex<HashMap<String, (Instant, Value)>>,
     // 正在后台重新探测的目录键，避免同一目录同时起多个探测进程。
@@ -860,6 +865,7 @@ impl Claude {
             locks: Mutex::new(HashMap::new()),
             discovered_synced_at: std::sync::Mutex::new(HashMap::new()),
             metadata: Mutex::new(HashMap::new()),
+            catalog_epoch: AtomicU64::new(0),
             sdk_catalogs: Mutex::new(HashMap::new()),
             sdk_catalog_refreshing: Mutex::new(std::collections::HashSet::new()),
             queue_wakeups: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -2918,11 +2924,14 @@ impl Claude {
         if let Some((_, catalog)) = self.sdk_catalogs.lock().await.get(&key) {
             return Ok(catalog.clone());
         }
+        let epoch = self.catalog_epoch.load(Ordering::Acquire);
         let catalog = self.probe_sdk_catalog(c).await?;
-        self.sdk_catalogs
-            .lock()
-            .await
-            .insert(key, (Instant::now(), catalog.clone()));
+        if self.catalog_epoch.load(Ordering::Acquire) == epoch {
+            self.sdk_catalogs
+                .lock()
+                .await
+                .insert(key, (Instant::now(), catalog.clone()));
+        }
         Ok(catalog)
     }
 
@@ -2953,9 +2962,13 @@ impl Claude {
             {
                 return;
             }
+            let epoch = service.catalog_epoch.load(Ordering::Acquire);
             let probed = service.probe_sdk_catalog(&conversation).await;
             service.sdk_catalog_refreshing.lock().await.remove(&key);
-            if let Ok(catalog) = probed {
+            // 探测开始后实例配置被改写（保存 API 设置）：这份目录已过期，丢弃，下次启动会话时重新探测。
+            if let Ok(catalog) = probed
+                && service.catalog_epoch.load(Ordering::Acquire) == epoch
+            {
                 service
                     .sdk_catalogs
                     .lock()
@@ -3133,6 +3146,7 @@ impl Claude {
             initialization: Value::Null,
             shared: shared_catalog.is_some(),
             stateless_reader: c.id.is_empty(),
+            catalog_epoch: self.catalog_epoch.load(Ordering::Acquire),
         };
         process.initialization = process
             .control(if let Some(catalog) = shared_catalog {
@@ -3149,8 +3163,18 @@ impl Claude {
         Ok(Arc::new(process))
     }
 
+    /// 实例的 API 设置等原生配置已改写：丢弃该实例全部模型目录缓存。
+    /// 除 `metadata` 外还必须清掉 `sdk_catalogs`（会话启动时交给 CLI 宿主的目录，按“实例\n项目目录”缓存）：
+    /// 它过期后仍会先返回旧结果，不清除则保存 API 设置后新启动的会话仍用旧模型列表，新增模型发送时被判为不在可用列表。
+    /// 同时推进代数，使保存前已开始的探测与已启动的 CLI 进程不会再把旧目录写回共享缓存。
     pub async fn invalidate_models_cache(&self, instance_id: &str) {
+        self.catalog_epoch.fetch_add(1, Ordering::AcqRel);
         self.metadata.lock().await.remove(instance_id);
+        let prefix = format!("{instance_id}\n");
+        self.sdk_catalogs
+            .lock()
+            .await
+            .retain(|key, _| !key.starts_with(&prefix));
     }
 
     pub async fn models(self: &Arc<Self>, cwd: &str, force: bool) -> anyhow::Result<Value> {
@@ -3175,16 +3199,20 @@ impl Claude {
         {
             return self.model_visibility(&key, data.clone()).await;
         }
+        let epoch = self.catalog_epoch.load(Ordering::Acquire);
         let process = self.catalog_process(config, cwd).await?;
         let data = normalize_models(&process.initialization);
         anyhow::ensure!(
             data["data"].as_array().is_some_and(|m| !m.is_empty()),
             "Claude 未返回可用模型"
         );
-        self.metadata
-            .lock()
-            .await
-            .insert(key.clone(), (Instant::now(), data.clone()));
+        // 探测期间实例配置又被改写时，这次结果只返回给本次调用，不写入缓存，下一次读取重新探测。
+        if self.catalog_epoch.load(Ordering::Acquire) == epoch {
+            self.metadata
+                .lock()
+                .await
+                .insert(key.clone(), (Instant::now(), data.clone()));
+        }
         self.model_visibility(&key, data).await
     }
 
@@ -3281,10 +3309,14 @@ impl Claude {
         if let Some(process) = process {
             let data = normalize_models(&process.initialization);
             if data["data"].as_array().is_some_and(|rows| !rows.is_empty()) {
-                self.metadata
-                    .lock()
-                    .await
-                    .insert(key.clone(), (Instant::now(), data.clone()));
+                // 进程在实例配置（API 设置）改写之前启动时，它的目录仍是旧的：本会话继续按它自己的目录展示与校验，
+                // 但不能写成实例共享目录，否则新建会话和设置页会在五分钟内读到已被替换的旧模型。
+                if process.catalog_epoch == self.catalog_epoch.load(Ordering::Acquire) {
+                    self.metadata
+                        .lock()
+                        .await
+                        .insert(key.clone(), (Instant::now(), data.clone()));
+                }
                 return self.model_visibility(&key, data).await;
             }
         }
@@ -7011,6 +7043,7 @@ mod tests {
                 writer,
                 shared,
                 stateless_reader: false,
+                catalog_epoch: 0,
                 initialization: Value::Null,
                 channel: Arc::new(Channel {
                     live: AtomicBool::new(true),
@@ -7150,6 +7183,7 @@ mod tests {
             shared: true,
             initialization: json!({}),
             stateless_reader: false,
+            catalog_epoch: 0,
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
         let record = calls.clone();
@@ -7559,6 +7593,7 @@ mod tests {
             shared: true,
             initialization: json!({}),
             stateless_reader: false,
+            catalog_epoch: 0,
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
         let record = calls.clone();
@@ -8659,6 +8694,7 @@ mod tests {
                 shared: true,
                 initialization: json!({}),
                 stateless_reader: false,
+                catalog_epoch: 0,
             })
         };
         service
@@ -8895,6 +8931,7 @@ mod tests {
                 shared: true,
                 initialization: json!({}),
                 stateless_reader: false,
+                catalog_epoch: 0,
                 channel: Arc::new(Channel {
                     live: AtomicBool::new(true),
                     generation: "preview-fixture".into(),
@@ -9158,6 +9195,7 @@ mod tests {
                 writer,
                 shared: true,
                 stateless_reader: false,
+                catalog_epoch: 0,
                 initialization: json!({}),
                 channel: Arc::new(Channel {
                     live: AtomicBool::new(true),
@@ -11223,6 +11261,87 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn api_settings_save_invalidates_sdk_catalogs_and_stale_process_catalogs() {
+        // 用户要求保存 API 设置后模型列表及时更新：除实例目录缓存外，启动会话用的 SDK 目录缓存也必须一并失效，
+        // 保存前启动的 CLI 进程目录是旧的，不能再把它写成实例共享目录。
+        let (_directory, service, mut c) = fixture();
+        c.turns[0]["status"] = json!("completed");
+        service
+            .change(|saved| {
+                saved.conversations.insert(c.id.clone(), c.clone());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let key = c.config.instance_id();
+        let old = json!({"models":[{"value":"old-model","supportedEffortLevels":["high"]}]});
+        let new = json!({"models":[{"value":"new-model","supportedEffortLevels":["high"]}]});
+        let other = "claude:wsl:another-instance\n/mnt/e/a";
+        {
+            let mut sdk = service.sdk_catalogs.lock().await;
+            sdk.insert(format!("{key}\n/mnt/e/a"), (Instant::now(), old.clone()));
+            sdk.insert(format!("{key}\n/mnt/e/b"), (Instant::now(), old.clone()));
+            sdk.insert(other.into(), (Instant::now(), old.clone()));
+        }
+        service
+            .metadata
+            .lock()
+            .await
+            .insert(key.clone(), (Instant::now(), normalize_models(&old)));
+        let process_with = |service: &Arc<Claude>, initialization: Value, epoch: u64| {
+            let (writer_end, _host_end) = tokio::io::duplex(1 << 16);
+            let (writer, _) = spawn_writer(writer_end, WRITE_TIMEOUT);
+            let _ = service;
+            Arc::new(Process {
+                _child: Mutex::new(None),
+                writer,
+                channel: Arc::new(Channel {
+                    live: AtomicBool::new(true),
+                    generation: "fake".into(),
+                    pending: Mutex::new(HashMap::new()),
+                }),
+                shared: true,
+                initialization,
+                stateless_reader: false,
+                catalog_epoch: epoch,
+            })
+        };
+        service
+            .processes
+            .lock()
+            .await
+            .insert(c.id.clone(), process_with(&service, old.clone(), 0));
+
+        service.invalidate_models_cache(&key).await;
+        assert!(!service.metadata.lock().await.contains_key(&key));
+        {
+            let sdk = service.sdk_catalogs.lock().await;
+            assert_eq!(sdk.len(), 1, "该实例所有项目目录的 SDK 目录都要丢弃");
+            assert!(sdk.contains_key(other), "其他实例的目录缓存不受影响");
+        }
+        // 保存之前启动的进程：本会话仍按它启动时的目录展示，但不写入实例共享目录。
+        let stale = service.session_models(&c.id, true, false).await.unwrap();
+        assert_eq!(stale["data"][0]["model"], "old-model");
+        assert!(
+            !service.metadata.lock().await.contains_key(&key),
+            "旧进程的目录不能重新写成实例共享目录"
+        );
+        // 保存之后启动的进程才代表新配置，可以写入共享目录供新建会话和设置页复用。
+        let epoch = service.catalog_epoch.load(Ordering::Acquire);
+        service
+            .processes
+            .lock()
+            .await
+            .insert(c.id.clone(), process_with(&service, new.clone(), epoch));
+        let fresh = service.session_models(&c.id, true, false).await.unwrap();
+        assert_eq!(fresh["data"][0]["model"], "new-model");
+        assert_eq!(
+            service.metadata.lock().await.get(&key).unwrap().1["data"][0]["model"],
+            "new-model"
+        );
+    }
+
     /// 一个假的已连接进程：收到控制请求就按 `reply` 应答，并记下收到的请求。
     async fn fake_process(
         service: &Arc<Claude>,
@@ -11243,6 +11362,7 @@ mod tests {
             shared: true,
             initialization: json!({}),
             stateless_reader: false,
+            catalog_epoch: 0,
         });
         service.processes.lock().await.insert(id.into(), process);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
