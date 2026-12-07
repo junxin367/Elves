@@ -353,7 +353,12 @@ pub(super) fn retain_claude_generation_timings(turns: &mut [Value], previous: &[
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn claude(turns: &[Value]) -> Value {
+    claude_at(turns, None)
+}
+
+pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
     let latest = turns.iter().rev().find(|turn| {
         turn["items"]
             .as_array()
@@ -457,7 +462,7 @@ pub(super) fn claude(turns: &[Value]) -> Value {
             billing_complete = false;
         }
     }
-    let duration = latest.and_then(|turn| {
+    let speed_duration = latest.and_then(|turn| {
         count(&turn["durationMs"]).or_else(|| {
             let start =
                 timestamp(&turn["turnStartedAtMs"]).or_else(|| timestamp(&turn["startedAt"]))?;
@@ -467,13 +472,28 @@ pub(super) fn claude(turns: &[Value]) -> Value {
             end.checked_sub(start)
         })
     });
+    // 用户要求“本轮耗时”与“速度分母”解耦：运行中在已知实时时钟时按墙钟 now - start 计算本轮耗时，
+    // 终态沿用原生 durationMs 或起止时间；速度回退口径仍用 speed_duration，避免轮询拉长分母。
+    let live_duration = live_now_ms.and_then(|now| {
+        let turn = latest?;
+        // 仅对明确进行中且尚无终态耗时的轮次推进墙钟，防止已结束但缺终态时间戳的旧轮次被误算为数小时。
+        if turn["status"] != "inProgress"
+            || count(&turn["durationMs"]).is_some()
+            || timestamp(&turn["turnCompletedAtMs"]).is_some()
+            || timestamp(&turn["completedAt"]).is_some()
+        {
+            return None;
+        }
+        let start = timestamp(&turn["turnStartedAtMs"]).or_else(|| timestamp(&turn["startedAt"]))?;
+        now.checked_sub(start).filter(|&ms| ms > 0)
+    });
     // 用户确认“步”为模型调用次数，“总”为当前原生会话累计；不把工具数量或子代理汇总混入。
     let mut metrics = summary(
         "claude-native",
         latest.and_then(|turn| turn["id"].as_str()).unwrap_or(""),
         (any_usage && total <= SAFE_INTEGER).then_some(total),
         (steps > 0).then_some((input, output, input.saturating_add(output), steps)),
-        duration,
+        speed_duration,
         latest.and_then(|turn| {
             let start =
                 timestamp(&turn["turnStartedAtMs"]).or_else(|| timestamp(&turn["startedAt"]))?;
@@ -481,16 +501,23 @@ pub(super) fn claude(turns: &[Value]) -> Value {
         }),
         (steps > 0 && cache_known).then_some(cached_input),
     );
+    if let Some(ms) = live_duration {
+        metrics["durationMs"] = json!(ms);
+    }
     if let Some(ms) = latest.and_then(|turn| count(&turn["_metricsLlmDurationMs"])) {
         metrics["llmDurationMs"] = json!(ms);
     }
     // 用户要求汇总本轮各次模型生成区间；缺任一次首尾输出证据就隐藏，不用旧 API 总耗时替代。
+    // 同时速度优先按已结算生成耗时计算；若生成耗时缺失或为 0ms，保留上方回退速度，绝不隐藏速度数据。
     if let Some(turn) = latest
         && let Some(requests) = turn["_metricsRequests"].as_object().filter(|requests| !requests.is_empty())
         && let Some(ms) = requests.keys().try_fold(0_u64, |sum, id|
             sum.checked_add(count(&turn["_metricsGenerationRequests"][id])?).filter(|n| *n <= SAFE_INTEGER))
     {
         metrics["generationDurationMs"] = json!(ms);
+        if let Some(speed) = crate::generation_metrics::compute_speed(output, ms) {
+            metrics["tokensPerSecond"] = json!(speed);
+        }
     }
     if let Some((at, expiry, model)) = latest_cache {
         add_native_cache_expiry(&mut metrics, Some(at), model, expiry);
@@ -712,17 +739,38 @@ impl CodexSideMetrics {
         self.cache = Some((at, model.to_owned(), expiry));
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn value(&self, turns: &[Value], first_token: Option<(String, u64)>) -> Value {
+        self.value_at(turns, first_token, None)
+    }
+
+    pub(super) fn value_at(
+        &self,
+        turns: &[Value],
+        first_token: Option<(String, u64)>,
+        live_now_ms: Option<u64>,
+    ) -> Value {
         let Some(round) = &self.round else { return Value::Null; };
         let Some(turn) = turns.iter().rev().find(|turn| turn["id"] == round.id) else {
             return Value::Null;
         };
         let start = codex_side_time(&turn["turnStartedAtMs"]).or_else(|| codex_side_time(&turn["startedAt"]));
-        let duration = count(&turn["durationMs"]).or_else(|| {
+        let speed_duration = count(&turn["durationMs"]).or_else(|| {
             let end = codex_side_time(&turn["turnCompletedAtMs"])
                 .or_else(|| codex_side_time(&turn["completedAt"]))
                 .unwrap_or(round.observed_at);
             end.checked_sub(start?)
+        });
+        // 临时侧边在明确活跃且当前轮次未终态时按实时墙钟推进本轮耗时，同时保留 speed_duration 作回退速度分母。
+        let live_duration = live_now_ms.and_then(|now| {
+            if turn["status"] != "inProgress"
+                || count(&turn["durationMs"]).is_some()
+                || codex_side_time(&turn["turnCompletedAtMs"]).is_some()
+                || codex_side_time(&turn["completedAt"]).is_some()
+            {
+                return None;
+            }
+            now.checked_sub(start?).filter(|&ms| ms > 0)
         });
         let first_token = first_token.filter(|(id, _)| id == &round.id)
             .and_then(|(_, observed)| start.and_then(|start| observed.checked_sub(start)));
@@ -731,8 +779,11 @@ impl CodexSideMetrics {
             (!self.total_incomplete && self.total <= SAFE_INTEGER).then_some(self.total),
             (!round.incomplete && round.tokens <= SAFE_INTEGER)
                 .then_some((round.input, round.output, round.tokens, round.steps)),
-            duration, first_token, round.cached_input,
+            speed_duration, first_token, round.cached_input,
         );
+        if let Some(ms) = live_duration {
+            metrics["durationMs"] = json!(ms);
+        }
         if self.total_incomplete {
             // 覆盖先前已显示的合计；缺口不能沿用之前的数字当作当前总量。
             metrics["totalIncomplete"] = json!(true);
@@ -929,11 +980,25 @@ impl CodexMetrics {
         self.value_with_first_token(None)
     }
 
-    fn value_with_first_token(&self, first_token: Option<(String, u64)>) -> Value {
-        let duration = self
+    fn value_with_first_token_at(
+        &self,
+        first_token: Option<(String, u64)>,
+        live_turn: Option<&(String, u64)>,
+    ) -> Value {
+        let speed_duration = self
             .started
             .zip(self.ended.or(self.observed))
             .and_then(|(start, end)| end.checked_sub(start));
+        // 仅当活跃连接确认当前轮次正在运行且尚未 task_complete 时，才用墙钟推进本轮耗时；
+        // 绝不对崩溃残留 rollout 误算墙钟，同时保持 speed_duration 作为回退速度分母。
+        let live_duration = if self.ended.is_none() {
+            live_turn
+                .filter(|(turn_id, _)| turn_id == &self.turn_id)
+                .and_then(|(_, now)| self.started.and_then(|start| now.checked_sub(start)))
+                .filter(|&ms| ms > 0)
+        } else {
+            None
+        };
         let first_token = first_token
             .filter(|(turn_id, _)| turn_id == &self.turn_id)
             .and_then(|(_, observed)| self.started.and_then(|start| observed.checked_sub(start)));
@@ -947,10 +1012,13 @@ impl CodexMetrics {
                 self.tokens,
                 self.steps,
             )),
-            duration,
+            speed_duration,
             first_token,
             self.cached_input,
         );
+        if let Some(ms) = live_duration {
+            metrics["durationMs"] = json!(ms);
+        }
         add_native_cache_expiry(
             &mut metrics,
             self.cache_observed_at,
@@ -966,8 +1034,23 @@ impl CodexMetrics {
         metrics
     }
 
+    #[cfg(test)]
+    fn value_with_first_token(&self, first_token: Option<(String, u64)>) -> Value {
+        self.value_with_first_token_at(first_token, None)
+    }
+
+    #[cfg(test)]
     fn value_for_thread(&self, first_token: Option<(String, u64)>, attached: bool) -> Value {
-        let mut value = self.value_with_first_token(first_token);
+        self.value_for_thread_at(first_token, attached, None)
+    }
+
+    fn value_for_thread_at(
+        &self,
+        first_token: Option<(String, u64)>,
+        attached: bool,
+        live_turn: Option<&(String, u64)>,
+    ) -> Value {
+        let mut value = self.value_with_first_token_at(first_token, live_turn);
         if attached {
             value["source"] = json!("codex-side");
             value["totalTokens"] = if self.own_complete {
@@ -997,16 +1080,28 @@ struct Cached {
     accessed: Instant,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn codex(home: &Path, id: &str, first_token: Option<(String, u64)>) -> Value {
-    codex_thread(home, id, first_token, false)
+    codex_thread_live(home, id, first_token, false, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn codex_thread(home: &Path, id: &str, first_token: Option<(String, u64)>, attached: bool) -> Value {
+    codex_thread_live(home, id, first_token, attached, None)
+}
+
+pub(super) fn codex_thread_live(
+    home: &Path,
+    id: &str,
+    first_token: Option<(String, u64)>,
+    attached: bool,
+    live_turn: Option<(String, u64)>,
+) -> Value {
     let Some(path) = super::context_usage::rollout_path(home, id) else {
         return Value::Null;
     };
     with_cache_expiry(
-        read_codex_kind(&path, first_token, attached).unwrap_or(Value::Null),
+        read_codex_kind(&path, first_token, attached, live_turn.as_ref()).unwrap_or(Value::Null),
         id,
     )
 }
@@ -1021,10 +1116,15 @@ fn read_codex_with_first_token(
     path: &Path,
     first_token: Option<(String, u64)>,
 ) -> std::io::Result<Value> {
-    read_codex_kind(path, first_token, false)
+    read_codex_kind(path, first_token, false, None)
 }
 
-fn read_codex_kind(path: &Path, first_token: Option<(String, u64)>, attached: bool) -> std::io::Result<Value> {
+fn read_codex_kind(
+    path: &Path,
+    first_token: Option<(String, u64)>,
+    attached: bool,
+    live_turn: Option<&(String, u64)>,
+) -> std::io::Result<Value> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, Cached>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut file = File::open(path)?;
@@ -1048,7 +1148,7 @@ fn read_codex_kind(path: &Path, first_token: Option<(String, u64)>, attached: bo
         && entry.len == len
         && entry.modified == modified
     {
-        return Ok(entry.parser.value_for_thread(first_token, attached));
+        return Ok(entry.parser.value_for_thread_at(first_token, attached, live_turn));
     }
     let mut parser = CodexMetrics::default();
     let mut offset = len.saturating_sub(MAX_READ_BYTES);
@@ -1111,7 +1211,7 @@ fn read_codex_kind(path: &Path, first_token: Option<(String, u64)>, attached: bo
         let keep_from = combined.len().saturating_sub(128);
         combined[keep_from..].to_vec()
     };
-    let result = parser.value_for_thread(first_token, attached);
+    let result = parser.value_for_thread_at(first_token, attached, live_turn);
     let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
     if cache.len() >= CACHE_CAPACITY
         && !cache.contains_key(path)
@@ -1192,6 +1292,102 @@ mod tests {
         let mut backwards = GenerationTiming::new("turn");
         backwards.token(3000); backwards.token(2000); backwards.finish();
         assert_eq!(backwards.duration(), None);
+    }
+
+    #[test]
+    fn generation_timing_apply_prefers_settled_speed_and_preserves_fallback_when_unavailable() {
+        use crate::generation_metrics::GenerationTiming;
+        let mut timing = GenerationTiming::new("turn");
+        timing.token(1_000);
+        timing.token(2_000);
+        timing.boundary();
+        // 活跃未封口段拉长到 10s，但已封口段仍为 1s，与已结算 outputTokens=100 严格匹配。
+        timing.token(50_000);
+        timing.token(60_000);
+        let mut metrics = json!({"turnId":"turn","outputTokens":100,"tokensPerSecond":5.0});
+        timing.apply(&mut metrics);
+        assert_eq!(metrics["generationDurationMs"], 11_000);
+        assert_eq!(metrics["tokensPerSecond"], 100.0);
+
+        // 生成耗时为 0ms（单帧输出）或断线失效时，绝不隐藏已有回退速度。
+        let mut zero_timing = GenerationTiming::new("turn");
+        zero_timing.token(1_000);
+        zero_timing.finish();
+        let mut preserved = json!({"turnId":"turn","outputTokens":100,"tokensPerSecond":12.5});
+        zero_timing.apply(&mut preserved);
+        assert_eq!(preserved["generationDurationMs"], 0);
+        assert_eq!(preserved["tokensPerSecond"], 12.5);
+
+        // R1-P1-1：第 1 步单分片封口（completed_ms=0）后第 2 步正在流式输出 5000ms 未结算，
+        // 不得拿第 2 步活跃流式段充当第 1 步已结算 outputTokens 的分母，应保留回退速度。
+        let mut single_chunk_then_stream = GenerationTiming::new("turn");
+        single_chunk_then_stream.token(1_000);
+        single_chunk_then_stream.boundary();
+        single_chunk_then_stream.token(10_000);
+        single_chunk_then_stream.token(15_000);
+        let mut m1 = json!({"turnId":"turn","outputTokens":50,"tokensPerSecond":25.0});
+        single_chunk_then_stream.apply(&mut m1);
+        assert_eq!(m1["generationDurationMs"], 5_000);
+        assert_eq!(m1["tokensPerSecond"], 25.0);
+
+        // R1-P1-1：第 1 步纯工具无文本分片（segments=0）后第 2 步流式 5000ms 未结算，同样保留回退速度。
+        let mut tool_only_then_stream = GenerationTiming::new("turn");
+        tool_only_then_stream.token(10_000);
+        tool_only_then_stream.token(15_000);
+        let mut m2 = json!({"turnId":"turn","outputTokens":50,"tokensPerSecond":25.0});
+        tool_only_then_stream.apply(&mut m2);
+        assert_eq!(m2["generationDurationMs"], 5_000);
+        assert_eq!(m2["tokensPerSecond"], 25.0);
+    }
+
+    #[test]
+    fn claude_speed_uses_generation_duration_and_live_duration_advances_with_wall_clock() {
+        let mut live = json!({"id":"t1","status":"inProgress","turnStartedAtMs":1_000,
+            "_nativeUserId":"u1","items":[{"type":"userMessage"}]});
+        observe_claude(&mut live, &request("req-1", 100, 50));
+        // 无生成耗时时：运行中 durationMs 随实时墙钟推进，回退速度仍使用 observed - start (2000 - 1000 = 1s -> 50tk/s)。
+        let fallback = claude_at(&[live.clone()], Some(61_000));
+        assert_eq!(fallback["durationMs"], 60_000);
+        assert_eq!(fallback["tokensPerSecond"], 50.0);
+
+        // R1-P1-3：已结束/中断但缺终态时间戳的旧轮次，即使传入 live_now_ms 也绝不能覆写为墙钟。
+        let mut stopped = live.clone();
+        stopped["status"] = json!("interrupted");
+        let stopped_metrics = claude_at(&[stopped], Some(999_000));
+        assert_eq!(stopped_metrics["durationMs"], 1_000);
+
+        // 有完整生成耗时（500ms）时：速度升级为 50 / 0.5s = 100tk/s，且本轮耗时仍为 60s。
+        let receipt = json!({"session_id":"s1","messages":[{"message_id":"req-1","duration_ms":500}]});
+        let mut with_gen = vec![live];
+        observe_claude_generation_timings(&mut with_gen, &receipt, "s1");
+        let upgraded = claude_at(&with_gen, Some(61_000));
+        assert_eq!(upgraded["durationMs"], 60_000);
+        assert_eq!(upgraded["generationDurationMs"], 500);
+        assert_eq!(upgraded["tokensPerSecond"], 100.0);
+    }
+
+    #[test]
+    fn codex_live_duration_requires_active_turn_gate_and_preserves_fallback_speed() {
+        // R1-P1-5：Codex rollout 主会话仅在 live_turn 匹配且未 ended 时推进墙钟；崩溃残留（None）绝不误算。
+        let mut parser = CodexMetrics::default();
+        parser.consume(br#"{"type":"event_msg","timestamp":"1970-01-01T00:00:01Z","payload":{"type":"task_started","turn_id":"t-live"}}"#);
+        parser.consume(br#"{"type":"event_msg","timestamp":"1970-01-01T00:00:03Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":150},"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":50,"total_tokens":150}}}}"#);
+        let crashed = parser.value_with_first_token_at(None, None);
+        assert_eq!(crashed["durationMs"], 2_000);
+        assert_eq!(crashed["tokensPerSecond"], 25.0);
+        let live = parser.value_with_first_token_at(None, Some(&("t-live".into(), 61_000)));
+        assert_eq!(live["durationMs"], 60_000);
+        assert_eq!(live["tokensPerSecond"], 25.0, "墙钟推进不得稀释回退速度分母");
+
+        // Codex 临时侧边仅在 live_now_ms=Some 且 status==inProgress 时推进墙钟。
+        let mut side = CodexSideMetrics::default();
+        side.observe("st1", &json!({"total":{"totalTokens":150},"last":{"inputTokens":100,"cachedInputTokens":0,"outputTokens":50,"totalTokens":150}}), "gpt-5", 3_000, true);
+        let turns = vec![json!({"id":"st1","status":"inProgress","turnStartedAtMs":1_000})];
+        let side_live = side.value_at(&turns, None, Some(61_000));
+        assert_eq!(side_live["durationMs"], 60_000);
+        assert_eq!(side_live["tokensPerSecond"], 25.0);
+        let side_idle = side.value_at(&turns, None, None);
+        assert_eq!(side_idle["durationMs"], 2_000);
     }
 
     #[test]

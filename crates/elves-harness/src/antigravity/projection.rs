@@ -715,7 +715,12 @@ pub(crate) fn apply_session_update(
             }
         }
         "usage_update" => {
-            if update["inputTokens"].is_u64() || update["outputTokens"].is_u64() {
+            // ACP usage_update 常仅携带 {used, size} 标志前序模型步骤刚结算；
+            // 同步切开输出区间使该步生成耗时落入 completed_ms，避免随后长工具或后台任务等待时未封口。
+            if update["inputTokens"].is_u64()
+                || update["outputTokens"].is_u64()
+                || update["used"].is_u64()
+            {
                 crate::generation_metrics::update_turn(turn, |timing| timing.boundary());
             }
             if let Some(usage) = normalize_usage_update(update) {
@@ -3306,6 +3311,18 @@ pub(crate) fn compute_session_metrics(
     fallback_model: &str,
     now_ms: u64,
 ) -> Value {
+    compute_session_metrics_with_passive(turns, token_usage, fallback_model, now_ms, None)
+}
+
+/// 在 `compute_session_metrics` 基础上支持传入当前活跃的被动唤醒 `(turn_id, started_at_ms)`，
+/// 使被动唤醒期间的 `durationMs` 按本次唤醒墙钟实时推进（与正文活动耗时同口径），避免冻结在唤醒前旧终态。
+pub(crate) fn compute_session_metrics_with_passive(
+    turns: &[Value],
+    token_usage: &Value,
+    fallback_model: &str,
+    now_ms: u64,
+    passive_wakeup: Option<(&str, u64)>,
+) -> Value {
     let mut total_input = Some(0u64);
     let mut total_output = Some(0u64);
     let mut total_cached = Some(0u64);
@@ -3405,10 +3422,20 @@ pub(crate) fn compute_session_metrics(
     let first_ms = turn["firstTokenAtMs"].as_u64().filter(|&t| t > 0 && !historical);
     let observed = last_usage.and_then(|u| u["lastResponseObservedAtMs"].as_u64()
         .or_else(|| (u["source"] != "transcript").then(|| u["lastObservedAtMs"].as_u64()).flatten()));
-    let end_ms = turn["turnCompletedAtMs"]
+    let completed_ms = turn["turnCompletedAtMs"]
         .as_u64()
         .or_else(|| turn["completedAt"].as_u64())
-        .filter(|&t| t > 0 && !historical)
+        .filter(|&t| t > 0 && !historical);
+    // 用户要求“本轮耗时”与“速度分母”解耦：
+    // - 本轮耗时在执行中按真实墙钟 now_ms 推进（不再停留在末次模型响应时刻），完成后冻结为终态；
+    // - 速度优先由下方 apply_turn 按生成耗时计算，缺失可靠生成耗时时回退至 completed_ms.or(observed) 跨度，不随轮询延长分母且不隐藏速度。
+    let speed_end_ms = completed_ms.or(observed);
+    let duration_end_ms = completed_ms
+        .or_else(|| {
+            (turn["status"] == "inProgress" && !historical)
+                .then_some(now_ms)
+                .filter(|&now| start_ms.is_some_and(|start| now > start))
+        })
         .or(observed);
 
     if let (Some(start), Some(first)) = (start_ms, first_ms)
@@ -3416,23 +3443,25 @@ pub(crate) fn compute_session_metrics(
     {
         metrics["firstTokenMs"] = json!(first - start);
     }
-    if let (Some(start), Some(end)) = (start_ms, end_ms)
+    if let Some((_, started)) = passive_wakeup.filter(|(tid, started)| *tid == turn_id && *started > 0) {
+        // 独占被动唤醒分支：时钟回拨时绝不穿透回唤醒前旧主轮耗时，仅 > 0ms 输出与常规分支一致。
+        if now_ms > started {
+            metrics["durationMs"] = json!(now_ms - started);
+        }
+    } else if let (Some(start), Some(end)) = (start_ms, duration_end_ms)
         && end >= start
     {
         let duration = end - start;
         if duration > 0 {
             metrics["durationMs"] = json!(duration);
         }
-        if turn_out_for_speed > 0 {
-            // 与共享统计同口径：输出量除以轮次开始至用量实际观测/结束的耗时，轮询不推进分母。
-            let gen_ms = duration;
-            if gen_ms > 0 {
-                let speed = (turn_out_for_speed as f64) * 1000.0 / (gen_ms as f64);
-                if speed.is_finite() && speed > 0.0 {
-                    metrics["tokensPerSecond"] = json!(speed);
-                }
-            }
-        }
+    }
+    if let (Some(start), Some(end)) = (start_ms, speed_end_ms)
+        && end > start
+        && turn_out_for_speed > 0
+        && let Some(speed) = crate::generation_metrics::compute_speed(turn_out_for_speed, end - start)
+    {
+        metrics["tokensPerSecond"] = json!(speed);
     }
     crate::generation_metrics::apply_turn(turn, &mut metrics);
 
@@ -3443,7 +3472,7 @@ pub(crate) fn compute_session_metrics(
             .filter(|s| !s.is_empty())
             .unwrap_or(fallback_model);
         // 与速度使用同一次真实用量观测；原生请求开始时间不能充当缓存完成时间。
-        let observed_at = observed.or(end_ms).filter(|&t| t > 0 && !historical);
+        let observed_at = observed.or(speed_end_ms).filter(|&t| t > 0 && !historical);
         if let Some(at) = observed_at
             && !model.is_empty()
         {
@@ -3608,6 +3637,76 @@ mod metrics_tests {
         let claude_metrics = compute_session_metrics(&[claude_turn], &Value::Null, "", 4000);
         assert_eq!(claude_metrics["cacheTtlMs"], 300_000, "AGY Claude 缓存倒计时保持 5 分钟不变");
         assert_eq!(claude_metrics["cacheExpiresAtMs"], 3000 + 300_000);
+    }
+
+    #[test]
+    fn agy_metrics_live_duration_advances_during_wait_and_speed_prefers_generation_time() {
+        let mut turn = json!({
+            "id": "current",
+            "status": "inProgress",
+            "turnStartedAtMs": 1_000_000,
+            "_acpUsage": {
+                "inputTokens": 100_000,
+                "outputTokens": 20_000,
+                "cachedReadTokens": 90_000,
+                "lastObservedAtMs": 1_673_000,
+                "model": "gemini-4-neon",
+                "steps": 26
+            },
+            "_generationTiming": crate::generation_metrics::GenerationTiming::new("current"),
+            "items": []
+        });
+        let chunk = |text| json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}});
+        apply_session_update(&mut turn, &chunk("part1"), 1_010_000);
+        apply_session_update(&mut turn, &chunk("part2"), 1_210_000);
+        // 仅携带 {used, size} 的 usage_update 也应封口本步生成耗时（200s），避免后续等待影响速度。
+        apply_session_update(&mut turn, &json!({"sessionUpdate":"usage_update","used":120_000,"size":1_000_000}), 1_673_000);
+        // 30 分钟后台等待后（总已运行 41m03s = 2_463_000ms）：
+        let metrics = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 3_463_000);
+        assert_eq!(metrics["durationMs"], 2_463_000, "运行中本轮耗时应跟随墙钟推进，而非冻结在 11m13s");
+        assert_eq!(metrics["generationDurationMs"], 200_000);
+        assert_eq!(metrics["tokensPerSecond"], 100.0, "速度应按纯生成耗时 20000 / 200s = 100tk/s 计算");
+
+        // 若新步正在流式输出但尚未结算 outputTokens，速度仍以已封口段（200s）计算，不产生临时稀释。
+        apply_session_update(&mut turn, &chunk("streaming"), 3_464_000);
+        apply_session_update(&mut turn, &chunk("more"), 3_564_000);
+        let during_stream = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 3_564_000);
+        assert_eq!(during_stream["tokensPerSecond"], 100.0);
+
+        // R1-P1-4：主轮终态后进入被动唤醒，durationMs 应按被动唤醒墙钟推进，且 invalidate() 防止用旧生成耗时除以合并 outputTokens 虚高速度。
+        turn["status"] = json!("completed");
+        turn["turnCompletedAtMs"] = json!(3_600_000);
+        finalize_turn_items(&mut turn, false, false, 3_600_000);
+        crate::generation_metrics::update_turn(&mut turn, |timing| timing.invalidate());
+        turn["_acpUsage"]["outputTokens"] = json!(52_000);
+        let passive = compute_session_metrics_with_passive(
+            &[turn.clone()],
+            &Value::Null,
+            "gemini-4-neon",
+            4_030_000,
+            Some(("current", 4_000_000)),
+        );
+        assert_eq!(passive["durationMs"], 30_000, "被动唤醒期间应按本次唤醒起点推进墙钟");
+        assert!(passive["generationDurationMs"].is_null(), "被动唤醒追加输出后旧生成计时应失效隐藏");
+        assert_eq!(passive["tokensPerSecond"], 20.0, "应安全回退至 52000 / 2600s = 20tk/s，绝不隐藏速度");
+
+        // R2-P2-2：被动唤醒时刻相同（0ms）或时钟回拨（now_ms < started）绝不穿透回唤醒前旧主轮耗时。
+        let passive_zero = compute_session_metrics_with_passive(
+            &[turn.clone()],
+            &Value::Null,
+            "gemini-4-neon",
+            4_000_000,
+            Some(("current", 4_000_000)),
+        );
+        assert!(passive_zero["durationMs"].is_null());
+        let passive_skew = compute_session_metrics_with_passive(
+            &[turn],
+            &Value::Null,
+            "gemini-4-neon",
+            3_999_000,
+            Some(("current", 4_000_000)),
+        );
+        assert!(passive_skew["durationMs"].is_null(), "时钟回拨不得穿透回旧主轮耗时");
     }
 
     #[test]

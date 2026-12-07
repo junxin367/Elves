@@ -73,6 +73,12 @@ impl GenerationTiming {
         }
     }
 
+    /// 无条件使当前轮次生成计时失效（包括已 `finished` 的终态轮次在被动唤醒追加新输出后不再完整覆盖全轮的场景），
+    /// 避免合并后的 `outputTokens` 除以仅唤醒前的旧生成耗时导致速度虚高。
+    pub fn invalidate(&mut self) {
+        self.invalid = true;
+    }
+
     pub fn duration(&self) -> Option<u64> {
         if self.invalid || self.segments == 0 && self.first_ms.is_none() {
             return None;
@@ -87,13 +93,40 @@ impl GenerationTiming {
             .filter(|n| *n <= SAFE_INTEGER)
     }
 
+    /// 返回已封口模型输出区间的累计耗时（不含当前仍在流式输出的未结算活跃段），
+    /// 用于与已结算 `outputTokens` 匹配计算真实模型输出速度。
+    pub fn settled_duration(&self) -> Option<u64> {
+        if self.invalid || self.segments == 0 {
+            return None;
+        }
+        Some(self.completed_ms)
+    }
+
     pub fn apply(&self, metrics: &mut Value) {
         if metrics["turnId"] == self.turn_id {
             if let Some(ms) = self.duration() {
                 metrics["generationDurationMs"] = json!(ms);
             }
+            // 用户要求 tk 速度优先按已封口生成耗时计算，避免工具、审批或后台任务等待拉低速度；
+            // 仅使用已封口段（settled_duration）与已结算 outputTokens 匹配（终态 finish() 必先封口，
+            // 避免第 1 步单分片/纯工具步导致第 2 步未结算流式段混入分母）；缺失或为 0ms 时保留既有回退速度，绝不隐藏数据。
+            if let Some(output) = metrics["outputTokens"].as_u64()
+                && let Some(ms) = self.settled_duration().filter(|&ms| ms > 0)
+                && let Some(speed) = compute_speed(output, ms)
+            {
+                metrics["tokensPerSecond"] = json!(speed);
+            }
         }
     }
+}
+
+/// 按输出 Token 数与毫秒耗时计算输出速度（tokens/sec）。
+pub(crate) fn compute_speed(output_tokens: u64, duration_ms: u64) -> Option<f64> {
+    if output_tokens == 0 || duration_ms == 0 {
+        return None;
+    }
+    let speed = (output_tokens as f64) * 1000.0 / (duration_ms as f64);
+    (speed.is_finite() && speed > 0.0).then_some(speed)
 }
 
 pub(crate) fn update_turn(turn: &mut Value, change: impl FnOnce(&mut GenerationTiming)) {

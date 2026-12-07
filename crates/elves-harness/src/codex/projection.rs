@@ -1098,8 +1098,13 @@ impl Projection {
                         self.completed.contains(&format!("{id}:{turn_id}"));
                     self.started(&id, turn_id);
                     if !already_completed {
-                        self.threads.entry(id.clone()).or_insert_with(|| json!({}))
-                            ["lastTurnOutcome"] = Value::Null;
+                        let thread = self.threads.entry(id.clone()).or_insert_with(|| json!({}));
+                        thread["lastTurnOutcome"] = Value::Null;
+                        // 报错/失败/中断（如 systemError）后重试或续发时同样切回活跃态，
+                        // 与 session_live_turn 共用 is_live_status 口径且不覆盖带 activeFlags 的 active/waiting。
+                        if !Self::is_live_status(&thread["status"]) {
+                            thread["status"] = json!({"type": "active"});
+                        }
                     }
                 }
             }
@@ -1280,6 +1285,7 @@ impl Projection {
             }
             "harness/disconnected" => {
                 self.pending_compaction_models.clear();
+                self.active.clear();
                 self.priority_runtime_changed();
                 let sides: Vec<_> = self.sides.threads.keys().cloned().collect();
                 for id in sides {
@@ -1318,12 +1324,38 @@ impl Projection {
             .and_then(|(turn_id, observed)| observed.map(|observed| (turn_id.clone(), observed)))
     }
 
+    fn is_live_status(status: &Value) -> bool {
+        matches!(
+            status.as_str().or_else(|| status["type"].as_str()),
+            Some("active" | "inProgress" | "running" | "waiting")
+        )
+    }
+
+    /// 仅当当前活跃连接确认该会话正处于执行态时，返回 `(active_turn_id, now_ms)` 供 rollout 统计推进实时本轮耗时；
+    /// 连接断开或线程非活跃时返回 `None`，防止崩溃残留 rollout 被误算为无限增长耗时。
+    pub fn session_live_turn(&self, thread_id: &str) -> Option<(String, u64)> {
+        let turn_id = self.active.get(thread_id)?;
+        if self
+            .threads
+            .get(thread_id)
+            .is_some_and(|thread| !Self::is_live_status(&thread["status"]))
+        {
+            return None;
+        }
+        Some((turn_id.clone(), now_ms()))
+    }
+
     pub fn side_session_metrics(&self, thread_id: &str) -> Option<Value> {
         let side = self.sides.threads.get(thread_id)?;
+        let live_now = (!side.closed
+            && !side.expired
+            && Self::is_live_status(&side.metadata["status"]))
+            .then(now_ms);
         // 用户要求侧边统计只使用侧边自己的响应和首 Token，不能回退到父会话 rollout。
-        Some(side.metrics.value(
+        Some(side.metrics.value_at(
             &side.turns,
             self.session_first_token(thread_id),
+            live_now,
         ))
     }
 
@@ -1873,6 +1905,32 @@ mod tests {
         projection.ingest(json!({"method":"item/plan/delta","params":{
             "threadId":"main","turnId":"turn-b","delta":"新轮次"}}));
         assert_eq!(projection.session_first_token("main").unwrap().0, "turn-b");
+    }
+
+    #[test]
+    fn session_live_turn_tracks_active_status_and_clears_on_disconnect() {
+        let mut p = Projection::default();
+        p.ingest(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"t1"}}}));
+        assert_eq!(p.session_live_turn("main").map(|(id, _)| id), Some("t1".into()));
+        // 审批等待态仍属活跃轮次。
+        p.ingest(json!({"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"waiting"}}}));
+        assert_eq!(p.session_live_turn("main").map(|(id, _)| id), Some("t1".into()));
+        // 完成后立即退出活跃。
+        p.ingest(json!({"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t1","status":"completed"}}}));
+        assert!(p.session_live_turn("main").is_none());
+        // 下一轮 turn/started 即使早于 thread/status/changed 也能恢复活跃。
+        p.ingest(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"t2"}}}));
+        assert_eq!(p.session_live_turn("main").map(|(id, _)| id), Some("t2".into()));
+        // 报错进入 systemError 后重试/续发，turn/started 早于 thread/status/changed 时同样恢复活跃。
+        p.ingest(json!({"method":"thread/status/changed","params":{"threadId":"main","status":{"type":"systemError"}}}));
+        p.ingest(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"t3"}}}));
+        assert_eq!(p.session_live_turn("main").map(|(id, _)| id), Some("t3".into()));
+        // 未进入 threads 表的会话在断连后同样必须清除 active，防止 rollout 耗时无限增长。
+        p.started("persistent-side", "ps-1");
+        assert_eq!(p.session_live_turn("persistent-side").map(|(id, _)| id), Some("ps-1".into()));
+        p.ingest(json!({"method":"harness/disconnected","params":{}}));
+        assert!(p.session_live_turn("main").is_none());
+        assert!(p.session_live_turn("persistent-side").is_none());
     }
 
     #[test]

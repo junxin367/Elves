@@ -392,13 +392,16 @@ impl Conversation {
     }
 
     fn metrics(&self) -> Value {
+        // 共享 Claude 会话在审批/提问等待态（tempo == "blocked"）仍属于活跃轮次；
+        // 使用 self.active() 而非 running_for_send()，避免等待审批时 durationMs 倒退冻结。
+        let live_now = self.active().then(now_ms);
         let metrics = if self.spent_requests.is_empty() {
-            super::session_metrics::claude(&self.turns)
+            super::session_metrics::claude_at(&self.turns, live_now)
         } else {
             let mut turns = self.turns.clone();
             // 标记为已退役伪轮次：计入总消费去重，但不参与活跃分支缓存倒计时。
             turns.push(json!({"_metricsRetired":true,"_metricsRequests":self.spent_requests}));
-            super::session_metrics::claude(&turns)
+            super::session_metrics::claude_at(&turns, live_now)
         };
         super::session_metrics::with_cache_expiry(metrics, &self.native_id)
     }
@@ -2546,7 +2549,7 @@ impl Claude {
                 readonly_turns.push(json!({"_metricsRetired":true,"_metricsRequests":c.spent_requests}));
             }
             return Ok(super::session_metrics::with_cache_expiry(
-                super::session_metrics::claude(&readonly_turns),
+                super::session_metrics::claude_at(&readonly_turns, c.active().then(now_ms)),
                 &c.native_id,
             ));
         }

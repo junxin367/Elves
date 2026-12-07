@@ -556,6 +556,10 @@ impl CodexHarness {
         self.projection.read().await.session_first_token(thread_id)
     }
 
+    pub async fn session_live_turn(&self, thread_id: &str) -> Option<(String, u64)> {
+        self.projection.read().await.session_live_turn(thread_id)
+    }
+
     pub async fn apply_generation_metrics(&self, thread_id: &str, metrics: &mut Value) {
         // 只向同一轮统计附加原生流式计时，账号登录与 API Key 实例使用同一路径，不依赖协议代理。
         let current = self.projection.read().await.generation_timings.get(thread_id).cloned();

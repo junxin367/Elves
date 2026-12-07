@@ -2033,6 +2033,7 @@ impl HarnessController {
         let live_home = self.harness.live_codex_home_dir().await;
         let settings_path = self.state_dir.join("settings.json");
         let first_token = self.harness.session_first_token(&id).await;
+        let live_turn = self.harness.session_live_turn(&id).await;
         let attached = self.harness.any_side(&id).await;
         tokio::task::spawn_blocking(move || {
             let home = live_home.unwrap_or_else(|| {
@@ -2041,11 +2042,7 @@ impl HarnessController {
                     .unwrap_or_default();
                 crate::codex_home::codex_home_dir_for_settings(&settings)
             });
-            if attached {
-                session_metrics::codex_thread(&home, &id, first_token, true)
-            } else {
-                session_metrics::codex(&home, &id, first_token)
-            }
+            session_metrics::codex_thread_live(&home, &id, first_token, attached, live_turn)
         })
         .await
         .unwrap_or(Value::Null)

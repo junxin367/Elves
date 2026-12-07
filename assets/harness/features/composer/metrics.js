@@ -7,9 +7,10 @@ import { closeComposerMenus } from "../../core/actions.js";
 import {
   formatDuration, formatDurationMs, formatExactTokenCount, formatTokenCount
 } from "../../format.js";
-import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
+import { getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
-import { activeBackend, privateInputScope } from "../session/capabilities.js";
+import { compactionLocked } from "../conversation/compaction.js";
+import { activeBackend, isActiveThread, privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 
@@ -68,6 +69,13 @@ export function normalizeComposerMetrics(value, previous = null) {
         && result.cacheTtlMs === previous.cacheTtlMs && result.cacheExpirySource === previous.cacheExpirySource
         && Number.isSafeInteger(previous.cacheExpiresAtMs) && result.cacheExpiresAtMs != null)
       result.cacheExpiresAtMs = Math.min(result.cacheExpiresAtMs, previous.cacheExpiresAtMs);
+  }
+  // 用户要求不能隐藏已有统计数据（例如 tk 速度，没有最新数据时显示之前的数据）：
+  // 同一会话同源已有实测轮次数据时，若新快照暂缺 tokensPerSecond，则沿用上一次有效速度；
+  // 全空/不完整缺口重置（无本轮统计）不受此保留影响。
+  if (result.tokensPerSecond == null && composerMetricsHasTurn(result)
+      && previous?.source === result.source && composerMetricsNumber(previous.tokensPerSecond)) {
+    result.tokensPerSecond = previous.tokensPerSecond;
   }
   // 用户要求无数据时不显示；只有原生实际返回的可展示数值才算统计，零值仍是有效数据。
   return composerMetricsHasTurn(result) || composerMetricsNumber(result.totalTokens) || result.totalIncomplete ? result : null;
@@ -204,6 +212,7 @@ export function resetComposerMetrics() {
   if (composerMetricsState) {
     clearTimeout(composerMetricsState.timer);
     clearTimeout(composerMetricsState.cacheTimer);
+    clearTimeout(composerMetricsState.durationTimer);
     composerMetricsState.controller?.abort();
     for (const record of composerMetricsState.metricNumbers?.values() || []) record.dispose?.();
   }
@@ -298,6 +307,52 @@ export function composerMetricsTurnTimings(turn, source) {
     compaction: compactions.size && Number.isSafeInteger(compaction) ? compaction : null,
     compactionObserved: [...compactions.values()].some(entry => entry.evidence === 0) };
 }
+// 用户要求“本轮耗时”与正文“已处理 / 用时”统一口径：
+// 运行中按已知轮次起点（含 AGY 被动唤醒起点）实时计算墙钟 now - start，不再停滞在末次模型响应时刻；
+// 结束后冻结为终态耗时（优先原生 turn.durationMs，其次后端 metrics.durationMs，再其次可靠起止时间），缺失起点时保留后端数据绝不隐藏。
+export function composerMetricsTurnDuration(turn, metrics, { running = false, passiveActive = false, passiveStartedAtMs = null, now = Date.now() } = {}) {
+  const ts = (value, ms = false) => typeof value === "number" && Number.isFinite(value) && value > 0
+    ? (ms || value >= 100_000_000_000 ? value : value * 1000) : null;
+  const hasFinalText = item => typeof item?.text === "string" && item.text.trim().length > 0
+    || Array.isArray(item?.content) && item.content.some(part => typeof part?.text === "string" && part.text.trim().length > 0);
+  const final = Array.isArray(turn?.items)
+    ? turn.items.findLast(item => item?.type === "agentMessage" && item.phase === "final_answer"
+      && item.delivery !== "async" && item.requestUserInputAsync == null && hasFinalText(item))
+    : null;
+  // 仅明确命中 AGY 被动唤醒（passiveActive === true）时才按被动唤醒起点计时；
+  // 防止普通会话发送新轮或触发压缩时，把上一条已完成末轮误判为被动唤醒导致耗时消失或倒退。
+  const passiveRunning = Boolean(running && turn && turn.status !== "inProgress" && passiveActive);
+  const completedAt = turn ? (ts(turn.turnCompletedAtMs, true) ?? ts(turn.completedAt)) : null;
+  const live = Boolean(running && turn && !final && (passiveRunning || (turn.status === "inProgress" && completedAt == null)));
+  if (live) {
+    const started = passiveRunning
+      ? ts(passiveStartedAtMs, true)
+      : (ts(turn.turnStartedAtMs, true) ?? ts(turn.startedAt));
+    if (started != null) return { durationMs: Math.max(now - started, 0), live: true };
+    if (composerMetricsNumber(metrics?.durationMs)) return { durationMs: metrics.durationMs, live: false };
+    return null;
+  }
+  if (composerMetricsNumber(turn?.durationMs)) return { durationMs: turn.durationMs, live: false };
+  // 与正文 activityPresentation 一致：终态或已开始输出 final_answer 时优先取精确毫秒起止，
+  // 防止 Codex 流式输出 final_answer 期间回跳到滞后的 metrics.durationMs。
+  const exactStart = turn ? ts(turn.turnStartedAtMs, true) : null;
+  const exactEnd = turn
+    ? (ts(turn.turnCompletedAtMs, true)
+      ?? ts(final?.startedAtMs ?? final?.sentAtMs ?? final?.messageMetadata?.sentAtMs, true))
+    : null;
+  if (exactStart != null && exactEnd != null && exactEnd >= exactStart) {
+    return { durationMs: exactEnd - exactStart, live: false };
+  }
+  if (composerMetricsNumber(metrics?.durationMs)) return { durationMs: metrics.durationMs, live: false };
+  if (turn) {
+    const started = exactStart ?? ts(turn.startedAt);
+    const completed = completedAt ?? ts(final?.startedAtMs ?? final?.sentAtMs ?? final?.messageMetadata?.sentAtMs, true);
+    if (started != null && completed != null && completed >= started) {
+      return { durationMs: completed - started, live: false };
+    }
+  }
+  return null;
+}
 const composerMetricsUsd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD",
   minimumFractionDigits: 2, maximumFractionDigits: 2 });
 function composerMetricsFee(value) {
@@ -346,8 +401,21 @@ export function composerMetricsDetail(metrics, timings) {
   if (!fields.length && !totals.length && !timingFields.length) return null;
   const accessible = (label, row) => `${label} ${Number.isSafeInteger(row?.tokens) ? formatExactTokenCount(row.tokens) : "—"} Token，费用 ${composerMetricsFee(row?.costUsd)}`;
   const model = billing.models.join(" · ") || "Token 统计";
+  const structureKey = JSON.stringify([
+    metrics.turnId, model, fields, totals,
+    timingFields.map(([label, value]) => [label, label === "本轮耗时" ? null : value])
+  ]);
+  const turnDurationText = timingValues.get("本轮耗时") ?? null;
   return {
     key: JSON.stringify([metrics.turnId, model, fields, totals, timingFields]),
+    structureKey,
+    patch(node, previous) {
+      if (!previous || previous.structureKey !== structureKey || turnDurationText == null) return false;
+      const valueNode = node?.querySelector?.('[data-metric-timing="本轮耗时"] b');
+      if (!valueNode) return false;
+      if (valueNode.textContent !== turnDurationText) valueNode.textContent = turnDurationText;
+      return true;
+    },
     label: [model, ...fields.map(([label, row]) => accessible(label, row)),
       ...totals.map(([label, row]) => accessible(label, row))].join("。"),
     render(node) {
@@ -388,6 +456,7 @@ export function composerMetricsDetail(metrics, timings) {
         // 保持既有阅读顺序，但缺项后从左到右补位，不再保留固定左右列和成对行的空容器。
         for (const [label, value] of timingFields) {
           const item = element("span", "composer-metrics-detail-timing-item");
+          item.dataset.metricTiming = label;
           item.append(element("span", "composer-metrics-detail-label", label), element("b", "", value));
           details.append(item);
         }
@@ -399,7 +468,10 @@ export function composerMetricsDetail(metrics, timings) {
 }
 export function renderComposerMetrics() {
   const node = getMainPaneRef("metricsNode"), state = composerMetricsState;
-  if (state) { clearTimeout(state.cacheTimer); state.cacheTimer = null; }
+  if (state) {
+    clearTimeout(state.cacheTimer); state.cacheTimer = null;
+    clearTimeout(state.durationTimer); state.durationTimer = null;
+  }
   if (!node) return;
   const value = state?.value;
   node.hidden = !value;
@@ -457,8 +529,27 @@ export function renderComposerMetrics() {
   // 用户要求工具和压缩耗时只进入当前轮的 Token hover，不改底栏及其他页面；未返回字段整项省略。
   // 弹窗与纯文本 title 共用 formatDurationMs / formatDuration 紧凑英文耗时格式，避免中英混杂。
   const details = [], timingData = [];
+  const activeThreadDisplay = currentThreadDisplay();
+  const matchedTurn = sameTurn && latest && (!value.turnId || latest.id === value.turnId) ? latest : null;
+  const passiveActive = Boolean(
+    matchedTurn?.id
+    && activeThreadDisplay?.passiveActiveTurnId === matchedTurn.id
+    && !(typeof compactionLocked === "function" && compactionLocked())
+  );
+  const passiveStartedAtMs = passiveActive ? activeThreadDisplay.passiveStartedAtMs ?? null : null;
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  // 优先读取主面板权威 isActiveThread（覆盖 AGY 被动唤醒 waiting 审批态），与正文及侧边面板同口径。
+  const running = typeof mainPane?.isActiveThread === "function"
+    ? mainPane.isActiveThread()
+    : (typeof isActiveThread === "function" ? isActiveThread() : false);
+  const turnDuration = sameTurn
+    ? composerMetricsTurnDuration(matchedTurn, metrics, {
+      running,
+      passiveActive,
+      passiveStartedAtMs
+    }) : null;
   if (sameTurn && composerMetricsNumber(metrics?.firstTokenMs)) timingData.push(["首 Token", formatDurationMs(metrics.firstTokenMs)]);
-  if (sameTurn && composerMetricsNumber(metrics?.durationMs)) timingData.push(["本轮耗时", formatDuration(metrics.durationMs / 1000)]);
+  if (sameTurn && composerMetricsNumber(turnDuration?.durationMs)) timingData.push(["本轮耗时", formatDuration(turnDuration.durationMs / 1000)]);
   if (sameTurn && composerMetricsNumber(metrics?.cacheHitRate)) timingData.push(["缓存命中", `${Number((metrics.cacheHitRate * 100).toFixed(1))}%`]);
   if (sameTurn && composerMetricsNumber(metrics?.tokensPerSecond)) timingData.push(["速度", `${Math.round(metrics.tokensPerSecond)}tk/s`]);
   // 用户明确生成耗时为每次模型首个有效输出至最后一个输出的累计；只在 Token 弹窗显示，不混入工具/首字等待。
@@ -468,7 +559,7 @@ export function renderComposerMetrics() {
     details.push(`生成耗时 ${composerMetricsDuration(metrics.generationDurationMs)}（各次模型首 Token 至最后一个 Token，不含工具间隔）`);
   }
   if (sameTurn && composerMetricsNumber(metrics?.firstTokenMs)) details.push(`首 Token 时间 ${composerMetricsDuration(metrics.firstTokenMs)}`);
-  if (sameTurn && composerMetricsNumber(metrics?.durationMs)) details.push(`本轮耗时 ${formatDuration(metrics.durationMs / 1000)}`);
+  if (sameTurn && composerMetricsNumber(turnDuration?.durationMs)) details.push(`本轮耗时 ${formatDuration(turnDuration.durationMs / 1000)}`);
   if (sameTurn && composerMetricsNumber(metrics?.cacheHitRate)) details.push(`缓存命中率 ${Number((metrics.cacheHitRate * 100).toFixed(1))}%`);
   if (latest && latest.id === value.turnId) {
     const turn = readMainSessionState().turns.get(latest.id);
@@ -496,8 +587,31 @@ export function renderComposerMetrics() {
   node.setAttribute("role", "button");
   node.setAttribute("aria-haspopup", "dialog");
   node.setAttribute("aria-label", [labels.join("，"), content?.label, description].filter(Boolean).join("。"));
+  composerTooltips?.setHooks?.(node, {
+    beforeOpen() {
+      if (composerMetricsState === state && node.isConnected) renderComposerMetrics();
+    },
+    onOpen() {
+      if (composerMetricsState === state && node.isConnected) renderComposerMetrics();
+    },
+    onClose() {
+      if (composerMetricsState === state) {
+        clearTimeout(state.durationTimer); state.durationTimer = null;
+      }
+    }
+  });
   composerTooltips?.update?.(node, description, content);
   fitComposerMetrics();
+  if (connected && !document.hidden && !pageLeaving && node.isConnected
+      && turnDuration?.live && composerTooltips?.isOpen?.(node)) {
+    // 仅在弹窗展开且本轮运行中时本地每秒刷新“本轮耗时”，不发起额外统计请求。
+    const nextTickMs = Math.max(50, 1000 - (turnDuration.durationMs % 1000) + 1);
+    state.durationTimer = setTimeout(() => {
+      if (connected && composerMetricsState === state && composerMetricsContext()?.key === state.key
+          && node.isConnected && composerTooltips?.isOpen?.(node))
+        renderComposerMetrics();
+    }, nextTickMs);
+  }
   if (connected && cache?.nextUpdateMs) {
     state.cacheTimer = setTimeout(() => {
       if (connected && composerMetricsState === state && composerMetricsContext()?.key === state.key && node.isConnected)

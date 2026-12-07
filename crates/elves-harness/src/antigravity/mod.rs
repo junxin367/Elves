@@ -3917,11 +3917,13 @@ impl Antigravity {
             &c.model,
             self.configured_context_window(&c.config.instance_id()),
         );
-        let mut metrics = projection::compute_session_metrics(
+        let passive = c.passive_wakeup.turn_id().zip(c.passive_wakeup.started_at_ms);
+        let mut metrics = projection::compute_session_metrics_with_passive(
             &c.turns,
             &effective_usage,
             &c.model,
             now_ms(),
+            passive,
         );
         if metrics.is_object() {
             let usage = snapshot.as_ref().filter(|s| s.complete)
@@ -6237,6 +6239,7 @@ impl Antigravity {
                 projection::apply_session_update(&mut c.turns[idx], update, now)
             };
             c.updated_at = now;
+            let mut passive_generation_invalidated = false;
             if c.active_turn_id.is_none() && !c.compacting() {
                 let has_error_chunk = effect.changed_items.iter().any(|item| item["type"] == "error");
                 let is_active_passive_update = match update["sessionUpdate"].as_str() {
@@ -6255,6 +6258,8 @@ impl Antigravity {
                     // 才进入被动活跃态并广播 active；冷却期内的残余尾帧就地合并定稿，绝不复活被动活跃态或遗留 inProgress 项。
                     if is_active_passive_update {
                         if in_cooldown {
+                            // 停止冷却期内若原生仍输出新内容，同样使旧主轮 _generationTiming 失效，防止与迟到 transcript 用量错配虚高速度。
+                            crate::generation_metrics::update_turn(&mut c.turns[idx], |timing| timing.invalidate());
                             for finalized in finalize_lingering_passive_items(&mut c.turns[idx], now) {
                                 if let Some(slot) = effect
                                     .changed_items
@@ -6267,6 +6272,10 @@ impl Antigravity {
                                 }
                             }
                         } else if let Some(tid_str) = turn_id.as_str().filter(|s| !s.is_empty()) {
+                            // 已终态轮次被被动唤醒继续追加输出时，旧主轮 _generationTiming 不再覆盖后续新增的 outputTokens，
+                            // 必须显式失效并同步落盘（每波仅触发一次），防止关停或崩溃重启后旧计时复活导致速度虚高。
+                            crate::generation_metrics::update_turn(&mut c.turns[idx], |timing| timing.invalidate());
+                            passive_generation_invalidated = true;
                             c.passive_wakeup.on_enter_passive_wave();
                             c.passive_wakeup.turn_id = Some(tid_str.to_owned());
                             c.passive_wakeup.started_at_ms = Some(now);
@@ -6413,9 +6422,9 @@ impl Antigravity {
                     "params": { "threadId": thread_id, "turnId": turn_id, "plan": plan }
                 }));
             }
-            // 空闲态收到的孤立错误帧、迟到工具完成更新或停止冷却期残余条目不会再走 settle_passive_active，
-            // 此处同步落盘 turns/<id>.json，确保用户已看到的内容跨服务重启不丢失。
-            if should_persist_idle_turn
+            // 空闲态收到的孤立错误帧、迟到工具完成更新、停止冷却期残余条目或被动唤醒首波失效标记，
+            // 此处同步落盘 turns/<id>.json，确保内容及生成计时失效标记跨服务关停/重启不丢失。
+            if (should_persist_idle_turn || passive_generation_invalidated)
                 && self.is_accepting()
                 && let Ok(_gate) = self.lifecycle_gate.try_read()
             {
@@ -7481,6 +7490,9 @@ impl Antigravity {
                         if !c.passive_wakeup.in_post_stop_cooldown(fresh_now)
                             && let Some(tid_str) = turn_id.as_deref().filter(|s| !s.is_empty())
                         {
+                            if let Some(turn) = c.turns.iter_mut().rev().find(|t| t["id"].as_str() == Some(tid_str)) {
+                                crate::generation_metrics::update_turn(turn, |timing| timing.invalidate());
+                            }
                             c.passive_wakeup.on_enter_passive_wave();
                             c.passive_wakeup.turn_id = Some(tid_str.to_owned());
                             c.passive_wakeup.started_at_ms = Some(fresh_now);
@@ -7491,6 +7503,11 @@ impl Antigravity {
                                 c.local_transcript_mtime_ms,
                                 c.local_transcript_len,
                             );
+                            if self.is_accepting()
+                                && let Ok(_gate) = self.lifecycle_gate.try_read()
+                            {
+                                let _ = self.persist_locked(&mut saved, Some(thread_id)).await;
+                            }
                             let settle_gen = self.bump_passive_settle_gen(thread_id);
                             let ev = json!({
                                 "method": "thread/status/changed",

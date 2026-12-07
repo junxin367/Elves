@@ -28289,6 +28289,91 @@ test("Token 明细按当前轮次更新，切换会话和等待新轮统计时�
   assert.equal(cleared.at(-1), h.node);
 });
 
+test("Token 弹窗本轮耗时在执行中按真实墙钟每秒原地刷新，且缺新速度时保留之前速度不隐藏", async () => {
+  const h = composerMetricsHarness(), c = h.context;
+  let open = false, currentContent = null, hooks = null, patchTarget = null;
+  c.composerTooltips = {
+    isOpen: target => open && target === h.node,
+    setHooks(target, entry) { if (target === h.node) hooks = entry; },
+    update(target, text, content) {
+      if (target !== h.node) return;
+      if (open && currentContent && content?.patch?.(patchTarget, currentContent)) {
+        currentContent = content;
+      } else {
+        currentContent = content;
+      }
+      h.latestText = text;
+    },
+    clearContent(target) { if (target === h.node) { open = false; currentContent = null; hooks = null; } },
+  };
+  // 模拟会话已运行 41分3秒（2463s），而后端旧观测耗时仅 11m13s（673s）。
+  h.advance(3_000_000);
+  const startMs = c.Date.now() - 2_463_000;
+  c.turns.set("turn-current", { id: "turn-current", status: "inProgress", turnStartedAtMs: startMs, items: [] });
+  c.syncComposerMetrics();
+  h.complete(0, { durationMs: 673_000, tokensPerSecond: 99, generationDurationMs: 207_000 });
+  await h.flush();
+  assert.match(h.latestText, /本轮耗时 41m3s/, "执行中本轮耗时应与正文已处理墙钟一致，而非停留在 11m13s");
+  assert.equal(c.composerMetricsState.durationTimer, null, "弹窗未展开时不启动每秒计时器");
+
+  // 模拟点击展开弹窗：触发 beforeOpen + onOpen，并验证每秒仅原地更新 <b> 不重建弹窗。
+  const durationBold = { textContent: "41m3s" };
+  patchTarget = { querySelector: sel => sel === '[data-metric-timing="本轮耗时"] b' ? durationBold : null };
+  hooks.beforeOpen();
+  open = true;
+  hooks.onOpen();
+  assert.ok(c.composerMetricsState.durationTimer != null, "弹窗展开且运行中应启动每秒读秒计时器");
+  const tickId = c.composerMetricsState.durationTimer;
+  const tickTask = h.timers.get(tickId);
+  h.timers.delete(tickId);
+  h.advance(tickTask.delay);
+  tickTask.callback();
+  assert.equal(durationBold.textContent, "41m4s", "每秒推进应通过 patch 原地更新本轮耗时");
+  assert.equal(h.requests.length, 1, "弹窗本地读秒不触发额外统计请求");
+
+  // 关闭弹窗立即停止本地读秒计时器。
+  open = false;
+  hooks.onClose();
+  assert.equal(c.composerMetricsState.durationTimer, null);
+
+  // 新快照若本轮已有步数但暂缺最新 tk 速度，保留此前已确认速度，绝不隐藏。
+  h.advance(2001); c.syncComposerMetrics();
+  h.complete(1, { steps: 27, turnTokens: 3_900_000, tokensPerSecond: null, durationMs: 673_000 });
+  await h.flush();
+  assert.equal(c.composerMetricsState.value.tokensPerSecond, 99, "缺少最新 tk 速度时应保留之前的数据");
+  assert.match(h.text(), /^99tk\/s/);
+
+  // 轮次完成后冻结为终态耗时（不会倒退回旧 metrics.durationMs）；
+  // 普通会话转活跃（如发送下一轮或压缩）但未命中 AGY 被动唤醒时，已完成末轮仍保持终态耗时不消失不倒退。
+  c.active = false;
+  c.turns.set("turn-current", { id: "turn-current", status: "completed", turnStartedAtMs: startMs, turnCompletedAtMs: startMs + 2_500_000, items: [] });
+  ++c.messageVersion;
+  c.renderComposerMetrics();
+  assert.match(h.latestText, /本轮耗时 41m40s/, "轮次完成后应优先使用精确终态起止，不倒退回旧观测耗时");
+  c.active = true;
+  c.thread = { id: "thread-a" };
+  c.renderComposerMetrics();
+  assert.match(h.latestText, /本轮耗时 41m40s/, "非被动唤醒时线程转活跃不得抹掉或倒退已完成轮次耗时");
+  assert.equal(c.composerMetricsState.durationTimer, null, "已完成轮次在非被动唤醒时不得启动读秒");
+
+  // AGY 被动唤醒复用旧终态末轮时按 passiveStartedAtMs 计时，不沿用旧起点。
+  c.thread = { id: "thread-a", passiveActiveTurnId: "turn-current", passiveStartedAtMs: c.Date.now() - 12_000 };
+  c.renderComposerMetrics();
+  assert.match(h.latestText, /本轮耗时 12s/, "被动唤醒只按 passiveStartedAtMs 计时，不沿用旧 turnStartedAtMs");
+
+  // Codex 流式输出 final_answer 期间（尚无 turnCompletedAtMs），应冻结在 final.startedAtMs - turnStartedAtMs，不回跳到滞后 metrics.durationMs。
+  c.thread = { id: "thread-a" };
+  c.turns.set("turn-current", {
+    id: "turn-current",
+    status: "inProgress",
+    turnStartedAtMs: startMs,
+    items: [{ id: "final-1", type: "agentMessage", phase: "final_answer", text: "最终答复", startedAtMs: startMs + 2_463_000 }],
+  });
+  ++c.messageVersion;
+  c.renderComposerMetrics();
+  assert.match(h.latestText, /本轮耗时 41m3s/, "final_answer 流式输出期间应按其起点冻结，不回跳到 11m13s");
+});
+
 function taskPlanScrollHarness() {
   class Node {
     constructor(parent = null) {

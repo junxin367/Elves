@@ -7,7 +7,7 @@ export function installComposerTooltips() {
   // 压缩信息沿用同一提示层并支持点击固定；其他提示和已有独立上下文提示的触屏交互不变。
   const scope = ".composer-area,.composer-popover,.composer-add-popup,.queued-message-popup,.context-compaction";
   let pending = null, timer = null, closeTimer = null, node = null, observer = null;
-  const contents = new WeakMap(), titles = new WeakMap();
+  const contents = new WeakMap(), titles = new WeakMap(), hooks = new WeakMap();
   const isMetrics = trigger => trigger?.id === "session-metrics" || trigger?.classList?.contains?.("composer-metrics") === true;
   const available = trigger => trigger.isConnected && !trigger.closest("[hidden],[inert]");
   const pinnedCompaction = () => pending?.pinned && pending.trigger.closest(".context-compaction");
@@ -78,13 +78,15 @@ export function installComposerTooltips() {
     if (pending?.trigger !== trigger) return;
     // Fast 等异步状态变化时更新同一提示，含 300ms 等待期间；移开鼠标后也恢复最新文案。
     pending.title = text;
+    const prevContent = pending.content;
     const nextContent = contents.get(trigger);
-    const contentChanged = nextContent?.key !== pending.content?.key;
+    const contentChanged = nextContent?.key !== prevContent?.key;
     pending.content = nextContent;
     trigger.removeAttribute("title");
     if (!pending.title && !pending.content) { close(); return; }
     if (node && pending.content) {
-      if (contentChanged) renderContent();
+      // 仅本轮耗时每秒读秒更新时支持原地局部刷新，避免重建 DOM 打断用户在弹窗内的文本选中。
+      if (contentChanged && pending.content.patch?.(node, prevContent) !== true) renderContent();
       position();
     } else if (node && node.textContent !== pending.title) {
       node.textContent = pending.title;
@@ -95,6 +97,7 @@ export function installComposerTooltips() {
     clearTimeout(timer); timer = null;
     clearTimeout(closeTimer); closeTimer = null;
     observer?.disconnect(); observer = null;
+    const closedTrigger = pending?.trigger ?? null;
     if (pending) {
       const { trigger, title, pinned } = pending;
       // Token 统计仅点击打开，关闭时不向 DOM 回写 title，防止后续悬停弹出浏览器原生提示。
@@ -106,6 +109,7 @@ export function installComposerTooltips() {
       else trigger.removeAttribute("aria-describedby");
     }
     node?.remove(); node = null; pending = null;
+    if (closedTrigger) hooks.get(closedTrigger)?.onClose?.();
   }
   function target(event) {
     const trigger = event.target?.closest?.("[title]") || pending?.trigger;
@@ -116,6 +120,7 @@ export function installComposerTooltips() {
   function prepare(trigger) {
     if (pending?.trigger === trigger) return true;
     close();
+    hooks.get(trigger)?.beforeOpen?.();
     const rawTitle = trigger.getAttribute("title")?.trim();
     const title = isMetrics(trigger) ? (rawTitle || titles.get(trigger) || "") : (rawTitle || "");
     const content = contents.get(trigger);
@@ -146,6 +151,7 @@ export function installComposerTooltips() {
       if (!repositionCompaction() && !available(trigger)) close();
     });
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "inert"] });
+    hooks.get(trigger)?.onOpen?.();
   }
   function schedule(trigger, point = null) {
     if (pending?.trigger === trigger || pending?.pinned || !prepare(trigger)) return;
@@ -238,8 +244,15 @@ export function installComposerTooltips() {
   window.visualViewport?.addEventListener("resize", viewportChanged);
   window.visualViewport?.addEventListener("scroll", viewportChanged);
   return { close, update, toggleCompaction, togglePinned,
+    isOpen(trigger) { return Boolean(node && pending?.trigger === trigger); },
+    setHooks(trigger, entry) {
+      if (!trigger) return;
+      if (entry) hooks.set(trigger, entry);
+      else hooks.delete(trigger);
+    },
     clearContent(trigger) {
       contents.delete(trigger);
+      hooks.delete(trigger);
       if (isMetrics(trigger)) {
         titles.delete(trigger);
         trigger?.removeAttribute?.("title");
