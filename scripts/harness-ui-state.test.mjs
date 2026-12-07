@@ -25889,6 +25889,274 @@ test("分支回执串会话时保留原请求，不导航、不重新创建", as
   }
 });
 
+test("AGY 主会话按 ACP session/fork 能力开放分支，受运行/压缩/审批门控并按实例同步能力", () => {
+  const mainPane = {
+    mode: "main",
+    state: {
+      thread: {
+        id: "antigravity-main-1",
+        nativeId: "native-1",
+        backend: "antigravity",
+        instanceId: "antigravity:local",
+        viewKind: "main",
+        capabilities: { forkThread: false, forkHistory: false },
+        nativeCapabilities: { goal: false, compact: true, fork: null }
+      }
+    }
+  };
+  const c = vm.createContext({
+    selectedId: "antigravity-main-1",
+    creating: false,
+    get thread() { return mainPane.state.thread; },
+    set thread(v) { mainPane.state.thread = v; },
+    relatedSessionView: null,
+    relatedThreadViews: new Map(),
+    normalizeRelatedView: value => value,
+    isClaude: () => false,
+    threadReadOnly: () => false,
+    getConversationPanesForThread: id => (id === mainPane.state.thread?.id ? [mainPane] : []),
+    readMainSessionState: () => ({
+      selectedId: c.selectedId,
+      creating: c.creating,
+      thread: mainPane.state.thread,
+      turns: c.turns
+    }),
+    connected: true,
+    busy: false,
+    stopping: false,
+    pending: null,
+    turns: new Map([["t1", { id: "t1", status: "completed" }]])
+  });
+  vm.runInContext([
+    sourceSection("function threadForkAllowed(", "function threadOwnedElsewhere("),
+    sourceSection("function forkAvailable(", "function validForkResult(")
+  ].join("\n"), c);
+
+  // 1) 未宣告 fork 能力时不开放；收到同实例探测结果后同步启用且保持 forkHistory=false
+  assert.equal(c.threadForkAllowed(), false);
+  assert.equal(c.threadForkHistoryAllowed(), false);
+  assert.equal(c.syncAntigravityForkCapability("antigravity:wsl:other", true), false, "跨实例探测结果不得串改当前实例");
+  assert.equal(c.threadForkAllowed(), false);
+  assert.equal(c.syncAntigravityForkCapability("antigravity:local", true), true);
+  assert.equal(c.threadForkAllowed(), true);
+  assert.equal(c.forkAvailable(), true);
+  assert.equal(c.threadForkHistoryAllowed(), false, "AGY 始终禁止较早历史轮次分支");
+
+  // 2) AGY 运行中、被动唤醒、压缩中、存在审批或存在进行中轮次时，forkAvailable 必须返回 false
+  mainPane.state.thread = { ...mainPane.state.thread, status: { type: "active" } };
+  assert.equal(c.forkAvailable(), false);
+  mainPane.state.thread = { ...mainPane.state.thread, status: { type: "idle" }, passiveActiveTurnId: "t2" };
+  assert.equal(c.forkAvailable(), false);
+  mainPane.state.thread = { ...mainPane.state.thread, passiveActiveTurnId: null, compaction: { state: "running" } };
+  assert.equal(c.forkAvailable(), false);
+  mainPane.state.thread = { ...mainPane.state.thread, compaction: { state: "idle" }, requests: [{ id: "req-1" }] };
+  assert.equal(c.forkAvailable(), false);
+  mainPane.state.thread = { ...mainPane.state.thread, requests: [] };
+  c.turns = new Map([["t1", { id: "t1", status: "inProgress" }]]);
+  assert.equal(c.forkAvailable(), false);
+  c.turns = new Map([["t1", { id: "t1", status: "completed" }]]);
+  assert.equal(c.forkAvailable(), true);
+
+  // 3) 子智能体、外部占用只读、无 nativeId 或 nativeId 为 undefined 时禁止开放分支
+  mainPane.state.thread = { ...mainPane.state.thread, nativeId: "", capabilities: { forkThread: false, forkHistory: false }, nativeCapabilities: { fork: null } };
+  assert.equal(c.syncAntigravityForkCapability("antigravity:local", true), true);
+  assert.equal(mainPane.state.thread.capabilities.forkThread, false, "尚无 nativeId 时不得误开 forkThread");
+  mainPane.state.thread = { id: "antigravity-main-1", backend: "antigravity", instanceId: "antigravity:local", viewKind: "main", capabilities: { forkThread: false, forkHistory: false }, nativeCapabilities: { fork: null } };
+  assert.equal(c.syncAntigravityForkCapability("antigravity:local", true), true);
+  assert.equal(mainPane.state.thread.capabilities.forkThread, false, "缺失 nativeId（undefined）时不得误开 forkThread");
+  mainPane.state.thread = { ...mainPane.state.thread, nativeId: "native-1", viewKind: "subagent", capabilities: { forkThread: true, forkHistory: false } };
+  assert.equal(c.threadForkAllowed(), false);
+});
+
+test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复生成 ⋯ 分支菜单，较早历史与运行中不生成", () => {
+  const makeNode = (tag = "div", className = "", text = "") => {
+    const attrs = {};
+    const node = {
+      tag, className, textContent: text == null ? "" : String(text),
+      children: [], dataset: {}, style: {},
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] ?? null; },
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      classList: {
+        add(c) { node.className = `${node.className} ${c}`.trim(); },
+        contains(c) { return String(node.className).split(/\s+/).includes(c); }
+      }
+    };
+    return node;
+  };
+
+  const runScenario = ({ backend, capabilities, turns, active = false }) => {
+    const root = Object.assign(makeNode("div", "messages"), { scrollHeight: 0, scrollTop: 0, clientHeight: 400 });
+    const actionsByItem = new Map();
+    const forkCalls = [];
+    const threadId = backend === "antigravity" ? "antigravity-render-fork" : "codex-render-fork";
+    const thread = { id: threadId, backend, viewKind: "main", capabilities };
+    const turnMap = new Map(turns.map(t => [t.id, t]));
+    const pane = {
+      mode: "main",
+      root,
+      threadId,
+      turns: turnMap,
+      followMessages: true,
+      sessionPlan: null,
+      creating: false,
+      thread,
+      capabilities: { allowFork: true, allowEdit: true },
+      renderedItems: new Map(),
+      renderedTurns: new Map(),
+      renderedActivities: new Map(),
+      historyCursor: null,
+      historyError: "",
+      historyInitialized: true,
+      backend,
+      getSortedTurns: () => turns,
+      isActiveThread: () => active,
+      compactionLocked: () => false,
+      isReadOnly: () => false,
+    };
+    const ctx = vm.createContext({
+      document: { createElement: tag => makeNode(tag) },
+      element: makeNode,
+      icon: name => makeNode("span", `ui-icon icon-${name}`),
+      readMainSessionState: () => ({ selectedId: threadId, creating: false, thread }),
+      currentThreadDisplay: () => thread,
+      privateInputScope: () => "scope-fork",
+      session: { device: { id: "dev-1", createdAtMs: 1 } },
+      selectThread() {},
+      scheduleMermaidBlocks() {},
+      visibleMessageAnchor: () => null,
+      relatedSessionView: null,
+      visibleTaskTurn: t => t,
+      computeRetryChainState: () => ({ suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() }),
+      loadMessageSkillChoices() {},
+      reconcileChildren: (parent, next) => { parent.children = [...next]; },
+      syncActivityTimer() {},
+      threadInlineErrorNotice: () => null,
+      finalMessageIndex: t => {
+        for (let i = (t.items || []).length - 1; i >= 0; i--) {
+          if (t.items[i].type === "agentMessage") return i;
+        }
+        return -1;
+      },
+      historyGapIndex: () => -1,
+      userMessageHasSkills: () => false,
+      subagentsEnabled: () => false,
+      itemMediaReadVersion: () => 0,
+      markdownRenderVersion: 0,
+      skillRenderVersion: 0,
+      renderItem: item => makeNode("div", `item-${item.type}`),
+      renderMessageActions(_node, item, options, callbacks) {
+        actionsByItem.set(item.id, { options, callbacks });
+      },
+      renderEditedFiles: () => null,
+      renderTurnPlan: () => null,
+      renderActivity: () => makeNode("div", "activity"),
+      isSubagentItem: () => false,
+      subagentTool: () => "",
+      reasoningPreviewText: () => "",
+      textContent: item => item?.text || "",
+      claudeQuestionReplies: () => null,
+      claudeTurnAwaitingStart: () => false,
+      activityPresentation: () => ({ live: false }),
+      resolvePendingFileReferencesInRoot() {},
+      resizeEditorInput() {},
+      compactionAfterTurn: () => false,
+      transcriptEventTypes: new Set(),
+      threadForkAllowed: () => thread.capabilities?.forkThread === true,
+      threadForkHistoryAllowed: () => thread.capabilities?.forkHistory !== false,
+      threadSentMessageEditAllowed: () => false,
+      forkAvailable: () => !active,
+      forkThread: (turnId, tid) => forkCalls.push({ turnId, tid }),
+      editingMessage: null,
+      editingQueuedMessage: null,
+      connected: true,
+      busy: false,
+      stopping: false,
+      pending: null,
+      copyText() {},
+      notice() {},
+      beginMessageEdit() {},
+      messageCopyText: () => "",
+      pane,
+    });
+    vm.runInContext(
+      `${sourceSection("function renderMessages(", "function restoreTranscript(")}\nrenderMessages(true, pane);`,
+      ctx
+    );
+    return { actionsByItem, forkCalls };
+  };
+
+  const twoCompletedTurns = [
+    {
+      id: "turn-1",
+      status: "completed",
+      items: [
+        { id: "u1", type: "userMessage", content: [{ type: "text", text: "q1" }] },
+        { id: "a1", type: "agentMessage", status: "completed", text: "r1" }
+      ]
+    },
+    {
+      id: "turn-2",
+      status: "completed",
+      items: [
+        { id: "u2", type: "userMessage", content: [{ type: "text", text: "q2" }] },
+        { id: "a2", type: "agentMessage", status: "completed", text: "r2" }
+      ]
+    }
+  ];
+
+  // 1) AGY 空闲两轮：仅最后一轮 turn-2 回复开放 forkSupported，较早 turn-1 不开放
+  const agyIdle = runScenario({
+    backend: "antigravity",
+    capabilities: { forkThread: true, forkHistory: false },
+    turns: twoCompletedTurns,
+    active: false
+  });
+  assert.equal(agyIdle.actionsByItem.get("a1").options.forkSupported, false, "AGY 较早历史回复不得开放分支按钮");
+  assert.equal(agyIdle.actionsByItem.get("a2").options.forkSupported, true, "AGY 最后一条已结束回复必须开放分支按钮");
+  assert.equal(agyIdle.actionsByItem.get("a2").options.forkDisabled, false);
+  agyIdle.actionsByItem.get("a2").callbacks.fork("turn-2");
+  assert.deepEqual(agyIdle.forkCalls, [{ turnId: "turn-2", tid: "antigravity-render-fork" }]);
+
+  // 2) AGY 出现运行中新轮次 turn-3：前一轮 turn-2 不再是最新进度，必须隐藏分支入口
+  const agyRunning = runScenario({
+    backend: "antigravity",
+    capabilities: { forkThread: true, forkHistory: false },
+    turns: [
+      ...twoCompletedTurns,
+      { id: "turn-3", status: "inProgress", items: [{ id: "u3", type: "userMessage", content: [{ type: "text", text: "q3" }] }] }
+    ],
+    active: true
+  });
+  assert.equal(agyRunning.actionsByItem.get("a1").options.forkSupported, false);
+  assert.equal(agyRunning.actionsByItem.get("a2").options.forkSupported, false, "AGY 新轮运行中时，上一轮已结束回复不得开放分支");
+
+  // 2b) AGY 末轮为纯压缩轮次（无 agentMessage）：较早的 turn-2 不再是最后一轮，不得开放分支入口
+  const agyTrailingCompact = runScenario({
+    backend: "antigravity",
+    capabilities: { forkThread: true, forkHistory: false },
+    turns: [
+      ...twoCompletedTurns,
+      { id: "agy-compact-turn-3", status: "completed", items: [{ id: "cmp-1", type: "contextCompaction", status: "completed", source: "manual" }] }
+    ],
+    active: false
+  });
+  assert.equal(agyTrailingCompact.actionsByItem.get("a2").options.forkSupported, false, "AGY 末轮为压缩轮次时，前一轮回复不得开放分支按钮");
+
+  // 3) Codex 保持任意历史已结束回复均可分支
+  const codexIdle = runScenario({
+    backend: "codex",
+    capabilities: { forkThread: true },
+    turns: twoCompletedTurns,
+    active: false
+  });
+  assert.equal(codexIdle.actionsByItem.get("a1").options.forkSupported, true);
+  assert.equal(codexIdle.actionsByItem.get("a2").options.forkSupported, true);
+});
+
 // 用户要求（2026-11-25）：Claude 消息的送达结果由 Harness 自己判定，不再让用户“查回执”或“已人工确认”。
 function claudeSendReceiptHarness() {
   const h = queuedReceiptHarness(), { context } = h, recovered = [];

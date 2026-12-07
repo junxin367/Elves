@@ -1626,3 +1626,217 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
     liveStoreMod.clearLiveThreadStores(scope);
   }
 });
+
+test("[AGY 分支到新聊天] thread/settings/updated 携带 nativeCapabilities.fork 时，session-model 与 live-ingest 同步更新 capabilities.forkThread", async () => {
+  const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
+  const baseThread = {
+    id: "antigravity-fork-meta-1",
+    nativeId: "native-fork-1",
+    backend: "antigravity",
+    capabilities: { forkThread: false, forkHistory: false },
+    nativeCapabilities: { goal: false, compact: true, fork: null }
+  };
+
+  // 1) session-model mergeThreadMetaEvent
+  const updated = mergeThreadMetaEvent(baseThread, "thread/settings/updated", {
+    threadId: baseThread.id,
+    nativeCapabilities: { fork: true }
+  });
+  assert.equal(updated.nativeCapabilities.fork, true);
+  assert.equal(updated.capabilities.forkThread, true);
+  assert.equal(updated.capabilities.forkHistory, false);
+
+  const withoutNativeId = mergeThreadMetaEvent({ ...baseThread, nativeId: "" }, "thread/settings/updated", {
+    threadId: baseThread.id,
+    nativeCapabilities: { fork: true }
+  });
+  assert.equal(withoutNativeId.capabilities.forkThread, false, "尚无 nativeId 时不得误开 forkThread");
+
+  // 2) live-ingest ingestBackgroundThreadEvent
+  const scope = JSON.stringify(["dev-fork-meta", 1]);
+  try {
+    liveStoreMod.putLiveThreadStore(scope, baseThread.id, {
+      thread: { ...baseThread },
+      turns: new Map(),
+      hydrated: true
+    });
+    const store = liveStoreMod.getLiveThreadStore(scope, baseThread.id);
+    ingestBackgroundThreadEvent(scope, { method: "thread/settings/updated" }, {
+      threadId: baseThread.id,
+      nativeCapabilities: { fork: true }
+    }, { selectedId: baseThread.id, allowSelected: true });
+    assert.equal(store.thread.nativeCapabilities.fork, true);
+    assert.equal(store.thread.capabilities.forkThread, true);
+
+    ingestBackgroundThreadEvent(scope, { method: "thread/settings/updated" }, {
+      threadId: baseThread.id,
+      nativeCapabilities: { fork: false }
+    }, { selectedId: baseThread.id, allowSelected: true });
+    assert.equal(store.thread.nativeCapabilities.fork, false);
+    assert.equal(store.thread.capabilities.forkThread, false);
+  } finally {
+    liveStoreMod.clearLiveThreadStores(scope);
+  }
+});
+
+test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThread 同步 liveStore 防 SSE 覆写，且 skills/models 缓存短路后均补同步", async () => {
+  const { registerMainConversationPane, unregisterMainConversationPane } = await import("../assets/harness/core/pane-registry.js");
+  const { syncAntigravityForkCapability, threadForkAllowed } = await import("../assets/harness/features/session/capabilities.js");
+  const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
+  const { ensureAntigravityCommandCatalog } = await import("../assets/harness/features/composer/skills.js");
+  const { loadModels } = await import("../assets/harness/features/composer/models.js");
+  const { appearance } = await import("../assets/harness/features/appearance/theme.js");
+  const { sessionInstances, setSessionInstances } = await import("../assets/harness/features/session/instances.js");
+  const optionsState = await import("../assets/harness/features/composer/options-state.js");
+  const {
+    skillCatalogs, skillScopeKey, setSkillScope, setAppliedSkillCatalog
+  } = await import("../assets/harness/features/composer/skill-catalog.js");
+  const { registerActions } = await import("../assets/harness/core/actions.js");
+
+  const prevSession = stateMod.session;
+  const prevConnected = stateMod.connected;
+  const prevSessionInstancesPref = appearance.sessionInstances;
+  const prevInstancesList = sessionInstances;
+  const prevModels = optionsState.models;
+  const prevModelsLoadedAt = optionsState.modelsLoadedAt;
+  const prevModelDefaults = optionsState.modelDefaults;
+  const threadId = "antigravity-r1-sync-1";
+  appearance.sessionInstances = { ...(prevSessionInstancesPref || {}), "antigravity:local": true };
+  setSessionInstances([{ id: "antigravity:local", backend: "antigravity", installed: true }]);
+  stateMod.setSession({
+    device: { id: "dev-agy-fork-r1", createdAtMs: 1 },
+    readOnly: false,
+    serviceConnected: true,
+    capabilities: { antigravitySessions: true }
+  });
+  stateMod.setConnected(true);
+  const scope = privateInputScope(stateMod.session);
+
+  let composerUpdates = 0;
+  let messageSchedules = 0;
+  registerActions({
+    updateComposer() { composerUpdates += 1; },
+    scheduleMessages() { messageSchedules += 1; },
+    loadModels: async () => []
+  });
+
+  const initialThread = {
+    id: threadId,
+    nativeId: "native-r1-1",
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    viewKind: "main",
+    capabilities: { forkThread: false, forkHistory: false },
+    nativeCapabilities: { goal: false, compact: true, fork: null }
+  };
+  const state = {
+    threadId,
+    creating: false,
+    historyInitialized: true,
+    thread: { ...initialThread },
+    turns: new Map()
+  };
+  liveStoreMod.putLiveThreadStore(scope, threadId, {
+    thread: { ...initialThread },
+    turns: new Map(),
+    hydrated: true
+  });
+  const pane = {
+    id: "main-agy-fork-r1",
+    mode: "main",
+    get threadId() { return state.threadId; },
+    state,
+    disposed: false,
+    patchThread(patch) {
+      state.thread = { ...state.thread, ...patch };
+      const liveStore = liveStoreMod.getLiveThreadStore(scope, threadId);
+      if (liveStore?.thread) liveStore.thread = { ...liveStore.thread, ...patch };
+      return true;
+    },
+    scheduleMessages() { messageSchedules += 1; }
+  };
+  registerMainConversationPane(pane);
+
+  try {
+    // 1) syncAntigravityForkCapability 经 patchThread 同时更新 state.thread 与 liveStore.thread
+    assert.equal(threadForkAllowed(threadId), false);
+    assert.equal(syncAntigravityForkCapability("antigravity:local", true), true);
+    assert.equal(state.thread.capabilities.forkThread, true);
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId).thread.capabilities.forkThread, true);
+
+    // 后续 SSE（如 thread/tokenUsage/updated）从 liveStore 回拉不得冲掉 forkThread=true
+    ingestBackgroundThreadEvent(scope, { method: "thread/tokenUsage/updated" }, {
+      threadId,
+      tokenUsage: { total: { totalTokens: 1234 } }
+    }, { selectedId: threadId, allowSelected: true });
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId).thread.capabilities.forkThread, true);
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId).thread.nativeCapabilities.fork, true);
+
+    // 2) 模拟切会话 rebind 期间 syncBackendSkills 先占用了 (scope, record) 去重键，
+    //    随后详情提交并调用 ensureAntigravityCommandCatalog 仍必须补做 syncAntigravityForkCapability 并触发重绘。
+    state.thread = {
+      ...initialThread,
+      capabilities: { forkThread: false, forkHistory: false },
+      nativeCapabilities: { goal: false, compact: true, fork: null }
+    };
+    liveStoreMod.getLiveThreadStore(scope, threadId).thread = { ...state.thread };
+    const catalogScope = `antigravity:antigravity:local:thread:${threadId}`;
+    const catalogKey = skillScopeKey(catalogScope);
+    const record = {
+      backend: "antigravity",
+      instanceId: "antigravity:local",
+      data: [],
+      globalPaths: [],
+      loadedAt: Date.now(),
+      nativeCapabilities: { goal: false, compact: true, fork: true }
+    };
+    skillCatalogs.set(catalogKey, record);
+    setSkillScope(catalogScope);
+    setAppliedSkillCatalog(record);
+    const beforeUpdates = composerUpdates;
+    const beforeSchedules = messageSchedules;
+    ensureAntigravityCommandCatalog();
+    assert.equal(state.thread.capabilities.forkThread, true, "命中同 scope/record 去重键时仍须补同步 AGY fork 能力");
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId).thread.capabilities.forkThread, true);
+    assert.ok(composerUpdates > beforeUpdates, "补同步后必须刷新 composer");
+    assert.ok(messageSchedules > beforeSchedules, "补同步后必须调度正文重绘");
+
+    // 3) nativeId 缺失（undefined）时，session-model 与 live-ingest 均不得误开 forkThread
+    const undefThread = mergeThreadMetaEvent({ id: threadId, backend: "antigravity", capabilities: { forkThread: false } }, "thread/settings/updated", {
+      threadId,
+      nativeCapabilities: { fork: true }
+    });
+    assert.equal(undefThread.capabilities.forkThread, false);
+
+    // 4) R2 回归：切会话后 loadModels 命中 canReuseLoaded() 早退分支时，仍须把已就绪实例目录的 nativeCapabilities.fork 同步给新主会话。
+    state.thread = {
+      ...initialThread,
+      capabilities: { forkThread: false, forkHistory: false },
+      nativeCapabilities: { goal: false, compact: true, fork: null }
+    };
+    liveStoreMod.getLiveThreadStore(scope, threadId).thread = { ...state.thread };
+    optionsState.setModels([{ id: "gemini-4-neon" }]);
+    optionsState.setModelsLoadedAt(Date.now());
+    optionsState.setModelDefaults({ nativeCapabilities: { goal: false, compact: true, fork: true } });
+    const beforeModelUpdates = composerUpdates;
+    const beforeModelSchedules = messageSchedules;
+    await loadModels(false);
+    assert.equal(state.thread.capabilities.forkThread, true, "loadModels canReuseLoaded 早退时仍须补同步 AGY fork 能力");
+    assert.equal(liveStoreMod.getLiveThreadStore(scope, threadId).thread.capabilities.forkThread, true);
+    assert.ok(composerUpdates > beforeModelUpdates, "loadModels 补同步后必须刷新 composer");
+    assert.ok(messageSchedules > beforeModelSchedules, "loadModels 补同步后必须调度正文重绘");
+  } finally {
+    optionsState.setModels(prevModels);
+    optionsState.setModelsLoadedAt(prevModelsLoadedAt);
+    optionsState.setModelDefaults(prevModelDefaults);
+    appearance.sessionInstances = prevSessionInstancesPref;
+    setSessionInstances(prevInstancesList);
+    skillCatalogs.delete(skillScopeKey(`antigravity:antigravity:local:thread:${threadId}`));
+    setSkillScope("");
+    setAppliedSkillCatalog(null);
+    liveStoreMod.clearLiveThreadStores(scope);
+    unregisterMainConversationPane(pane);
+    stateMod.setSession(prevSession);
+    stateMod.setConnected(prevConnected);
+  }
+});

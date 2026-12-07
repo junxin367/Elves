@@ -288,6 +288,12 @@ struct Conversation {
     /// 该会话 ACP `available_commands_update` 实测是否唯一宣告了内置 `/goal` 命令。
     #[serde(default)]
     supports_native_goal: Option<bool>,
+    /// 该会话 ACP `initialize` 实测是否宣告了标准 `sessionCapabilities.fork` 能力。
+    #[serde(default)]
+    supports_native_fork: Option<bool>,
+    /// 由“分支到新聊天”创建时保存的来源聊天信息（与 Codex `forkedFrom` 对齐）。
+    #[serde(default)]
+    forked_from: Option<Value>,
     #[serde(default)]
     remote_queue: AntigravityQueue,
     #[serde(default)]
@@ -1023,20 +1029,29 @@ impl Conversation {
                 reverted: false,
             };
         }
-        // 只对受保护前缀回填统计、后台命令终态、历史 ask_question 问答气泡、托管子智能体卡片身份与自动压缩标记；外部尾部轮次本身已由本地转录完整投影。
-        sync_turn_usage_from_transcript(&mut self.turns[..protected_len], &turns);
-        sync_turn_question_answers_from_transcript(&mut self.turns[..protected_len], &turns);
-        subagents::sync_managed_turns_from_transcript(
-            &self.native_id,
-            &mut self.turns[..protected_len],
-            &turns,
-            subagent_spawns,
-            self.active_turn_id
-                .as_deref()
-                .or(self.passive_wakeup.turn_id()),
-        );
-        task_notices::merge_managed(&mut self.turns[..protected_len], &turns);
-        checkpoints::merge(&mut self.turns[..protected_len], checkpoints);
+        // 只对受保护前缀中属于当前会话自身（跳过 `_agyInheritedHistory` 继承历史）的轮次回填统计、
+        // 后台命令终态、历史 ask_question 问答气泡、托管子智能体卡片身份与自动压缩标记；
+        // 防止分支会话新增的独立 transcript.jsonl 误匹配并污染继承自源会话的历史轮次。
+        let own_prefix_start = self.turns[..protected_len]
+            .iter()
+            .rposition(is_inherited_turn)
+            .map_or(0, |idx| idx + 1);
+        if own_prefix_start < protected_len {
+            let own_prefix = &mut self.turns[own_prefix_start..protected_len];
+            sync_turn_usage_from_transcript(own_prefix, &turns);
+            sync_turn_question_answers_from_transcript(own_prefix, &turns);
+            subagents::sync_managed_turns_from_transcript(
+                &self.native_id,
+                own_prefix,
+                &turns,
+                subagent_spawns,
+                self.active_turn_id
+                    .as_deref()
+                    .or(self.passive_wakeup.turn_id()),
+            );
+            task_notices::merge_managed(own_prefix, &turns);
+            checkpoints::merge(own_prefix, checkpoints);
+        }
 
         let Some(tail_start) = find_external_tail_start(&self.turns[..protected_len], &turns)
         else {
@@ -1079,6 +1094,23 @@ impl Conversation {
         configured_context_window: Option<u64>,
         catalog_supports_goal: Option<bool>,
     ) -> Value {
+        self.view_with_capabilities(
+            has_waiting_request,
+            queue_epoch,
+            configured_context_window,
+            catalog_supports_goal,
+            None,
+        )
+    }
+
+    fn view_with_capabilities(
+        &self,
+        has_waiting_request: bool,
+        queue_epoch: &str,
+        configured_context_window: Option<u64>,
+        catalog_supports_goal: Option<bool>,
+        catalog_supports_fork: Option<bool>,
+    ) -> Value {
         let instance_id = self.config.instance_id();
         let instance_label = super::instances::label(
             "antigravity",
@@ -1089,6 +1121,12 @@ impl Conversation {
         // 且原生 agy acp 仅支持单轮 `/goal <objective>`，不支持暂停、恢复、编辑或清除，不能在宿主侧伪造。
         let known_goal_support = self.supports_native_goal.or(catalog_supports_goal);
         let supports_native_goal = known_goal_support.unwrap_or(false);
+        // 用户要求（2026-12-07）：Antigravity 接入标准 ACP `session/fork`，按 `initialize` 宣告的
+        // `sessionCapabilities.fork` 动态开放最后一条已结束回复的 `⋯ → 分支到新聊天`（输入区 `/fork` 已统一移除）；
+        // 实时实例级 `catalog_supports_fork` 优先于单会话历史落盘值，确保手动升级 CLI 后立即生效，
+        // 且官方 ACP 仅支持从最新进度分支（不支持早期历史轮次截断），因此 `forkHistory` 固定为 false。
+        let known_fork_support = catalog_supports_fork.or(self.supports_native_fork);
+        let supports_native_fork = known_fork_support.unwrap_or(false) && !self.native_id.is_empty();
         let editable_target = if has_waiting_request {
             None
         } else {
@@ -1117,7 +1155,8 @@ impl Conversation {
             "queuedImageRemoval": true,
             "compact": true,
             "sessionPermissions": true,
-            "forkThread": false,
+            "forkThread": supports_native_fork,
+            "forkHistory": false,
         });
         let active = self.active();
         let status = if has_waiting_request {
@@ -1159,7 +1198,7 @@ impl Conversation {
             Value::Null
         };
         let queue = self.remote_queue.snapshot(&self.id, queue_epoch);
-        let view = json!({
+        let mut view = json!({
             "id": self.id,
             "nativeId": self.native_id,
             "backend": self.backend,
@@ -1210,17 +1249,19 @@ impl Conversation {
                 configured_context_window,
             ),
             "capabilities": capabilities,
-            // 显式透传当前会话/工作区作用域的已确认能力（未探测时 goal 为 null），供前端按项目隔离判断，避免同实例其他项目缓存串用。
-            "nativeCapabilities": {
-                "goal": known_goal_support,
-                "compact": true,
-            },
             "queuedMessages": queue["queuedMessages"],
             "queuedEdits": queue["queuedEdits"],
             "queueEpoch": queue["queueEpoch"],
             "queueRevision": queue["queueRevision"],
             "queuePaused": queue["queuePaused"],
             "hasActiveQueue": self.remote_queue.has_active_queue(),
+        });
+        view["forkedFrom"] = self.forked_from.clone().unwrap_or(Value::Null);
+        // 显式透传当前会话/工作区作用域的已确认能力（未探测时 goal/fork 为 null），供前端按项目/实例隔离判断。
+        view["nativeCapabilities"] = json!({
+            "goal": known_goal_support,
+            "compact": true,
+            "fork": known_fork_support,
         });
         view
     }
@@ -1457,6 +1498,7 @@ struct CachedCatalog {
     models: Value,
     tier: Option<Value>,
     agent_info: Value,
+    supports_session_fork: bool,
 }
 
 /// 按 `(instance_id, cwd_key)` 隔离缓存 ACP `available_commands_update` 结果，
@@ -1540,6 +1582,8 @@ pub(crate) struct Antigravity {
     requests: Mutex<HashMap<String, BTreeMap<String, PendingRequest>>>,
     catalogs: Mutex<HashMap<String, CachedCatalog>>,
     command_catalogs: Mutex<HashMap<(String, String), CachedCommands>>,
+    /// 按实例记录 `agy acp` `initialize` 实测是否宣告 `sessionCapabilities.fork`，用于会话视图快速回填。
+    fork_support: Mutex<HashMap<String, bool>>,
     discoveries: Mutex<HashMap<String, DiscoveryState>>,
     discovery_inflight: Arc<std::sync::Mutex<HashSet<String>>>,
     usage_cache: Mutex<HashMap<String, CachedUsage>>,
@@ -1686,6 +1730,7 @@ impl Antigravity {
             requests: Mutex::new(HashMap::new()),
             catalogs: Mutex::new(HashMap::new()),
             command_catalogs: Mutex::new(HashMap::new()),
+            fork_support: Mutex::new(HashMap::new()),
             discoveries: Mutex::new(HashMap::new()),
             discovery_inflight: Arc::new(std::sync::Mutex::new(HashSet::new())),
             usage_cache: Mutex::new(HashMap::new()),
@@ -1855,6 +1900,15 @@ impl Antigravity {
             .lock()
             .await
             .retain(|(instance, _), _| instance != instance_id);
+        self.fork_support.lock().await.remove(instance_id);
+        {
+            let mut saved = self.saved.lock().await;
+            for conv in saved.conversations.values_mut() {
+                if !conv.deleted && conv.config.instance_id() == instance_id {
+                    conv.supports_native_fork = None;
+                }
+            }
+        }
         {
             let mut cache = self.quota_usage_cache.lock().await;
             self.quota_version_epoch
@@ -2702,6 +2756,8 @@ impl Antigravity {
             token_usage: Value::Null,
             goal: Value::Null,
             supports_native_goal: None,
+            supports_native_fork: None,
+            forked_from: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
             passive_wakeup: PassiveWakeupState::default(),
@@ -2732,6 +2788,20 @@ impl Antigravity {
             .filter(|(_, cmds)| cmds.at.elapsed() < CATALOG_TTL)
             .filter_map(|(key, cmds)| cmds.supports_native_goal.map(|val| (key.clone(), val)))
             .collect();
+        let instance_fork_support: HashMap<String, bool> = {
+            let mut map: HashMap<String, bool> = self
+                .catalogs
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, cat)| cat.at.elapsed() < CATALOG_TTL)
+                .map(|(inst, cat)| (inst.clone(), cat.supports_session_fork))
+                .collect();
+            for (inst, supported) in self.fork_support.lock().await.iter() {
+                map.entry(inst.clone()).or_insert(*supported);
+            }
+            map
+        };
         // 先完成无锁/读盘准备，再紧凑读取 requests 与 saved 缩小两者状态竞态窗口。
         let waiting: HashMap<String, Vec<Value>> = self
             .requests
@@ -2759,11 +2829,12 @@ impl Antigravity {
                 }
                 let inst_id = c.config.instance_id();
                 let cmd_key = (inst_id.clone(), Self::command_catalog_cwd_key(&c.config, &c.cwd));
-                let mut view = c.view(
+                let mut view = c.view_with_capabilities(
                     waiting.contains_key(&c.id),
                     &self.epoch,
                     configured_windows.get(&inst_id).copied(),
                     command_goal_support.get(&cmd_key).copied(),
+                    instance_fork_support.get(&inst_id).copied(),
                 );
                 apply_waiting_requests(&mut view, waiting.get(&c.id).cloned().unwrap_or_default());
                 view
@@ -2951,6 +3022,7 @@ impl Antigravity {
                 {
                     models = fallback;
                 }
+                let supports_session_fork = projection::supports_session_fork(&init);
                 let now = Instant::now();
                 Ok::<_, anyhow::Error>((
                     CachedCatalog {
@@ -2958,6 +3030,7 @@ impl Antigravity {
                         models,
                         tier,
                         agent_info: init["agentInfo"].clone(),
+                        supports_session_fork,
                     },
                     CachedCommands {
                         at: now,
@@ -2997,16 +3070,31 @@ impl Antigravity {
             service
                 .remember_quota_login(&config_owned, &account.scope, &client, catalog.tier.as_ref())
                 .await;
+            let probed_fork_support = catalog.supports_session_fork;
+            service
+                .fork_support
+                .lock()
+                .await
+                .insert(inst_id.clone(), probed_fork_support);
             service
                 .catalogs
                 .lock()
                 .await
-                .insert(inst_id, catalog.clone());
+                .insert(inst_id.clone(), catalog.clone());
             service
                 .command_catalogs
                 .lock()
                 .await
                 .insert(cmd_cache_key, cmds.clone());
+            // 同步更新同实例已加载会话的内存能力标记，避免手动升级 CLI 后旧落盘的 Some(false) 继续压制分支入口。
+            {
+                let mut saved = service.saved.lock().await;
+                for conv in saved.conversations.values_mut() {
+                    if !conv.deleted && conv.config.instance_id() == inst_id {
+                        conv.supports_native_fork = Some(probed_fork_support);
+                    }
+                }
+            }
             Ok((catalog, cmds))
         })
         .await
@@ -3024,6 +3112,54 @@ impl Antigravity {
             .get(&key)
             .filter(|c| c.at.elapsed() < CATALOG_TTL)
             .and_then(|c| c.supports_native_goal)
+    }
+
+    async fn cached_fork_support(&self, config: &EnvConfig) -> Option<bool> {
+        let inst_id = config.instance_id();
+        if let Some(supported) = self
+            .catalogs
+            .lock()
+            .await
+            .get(&inst_id)
+            .filter(|c| c.at.elapsed() < CATALOG_TTL)
+            .map(|c| c.supports_session_fork)
+        {
+            return Some(supported);
+        }
+        self.fork_support.lock().await.get(&inst_id).copied()
+    }
+
+    async fn record_fork_support(&self, instance_id: &str, thread_id: Option<&str>, supported: bool) {
+        self.fork_support
+            .lock()
+            .await
+            .insert(instance_id.to_owned(), supported);
+        if let Some(cat) = self.catalogs.lock().await.get_mut(instance_id) {
+            cat.supports_session_fork = supported;
+        }
+        if let Some(tid) = thread_id.filter(|s| !s.is_empty() && !s.starts_with("antigravity-pending-")) {
+            let changed = {
+                let mut saved = self.saved.lock().await;
+                if let Some(conv) = saved.conversations.get_mut(tid).filter(|c| !c.deleted) {
+                    let changed = conv.supports_native_fork != Some(supported);
+                    conv.supports_native_fork = Some(supported);
+                    changed
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.publish(json!({
+                    "method": "thread/settings/updated",
+                    "params": {
+                        "threadId": tid,
+                        "nativeCapabilities": {
+                            "fork": supported,
+                        }
+                    }
+                }));
+            }
+        }
     }
 
     /// 判定目标实例在指定工作区 `cwd` 下是否确认支持原生 `/goal`：
@@ -3061,6 +3197,7 @@ impl Antigravity {
         decorated["nativeCapabilities"] = json!({
             "goal": cmds.supports_native_goal,
             "compact": true,
+            "fork": catalog.supports_session_fork,
         });
         Ok(decorated)
     }
@@ -3084,7 +3221,7 @@ impl Antigravity {
         cwd: &str,
         force: bool,
     ) -> anyhow::Result<Value> {
-        let (_, cmds) = self.probe_catalog(&config, cwd, force).await?;
+        let (catalog, cmds) = self.probe_catalog(&config, cwd, force).await?;
         let inst_id = config.instance_id();
         let gemini_root = self.resolve_gemini_root(&config).await;
         let trimmed_cwd = cwd.trim();
@@ -3118,7 +3255,11 @@ impl Antigravity {
             "cwd": cwd,
             "globalPaths": [],
             "data": merged,
-            "nativeCapabilities": { "goal": supports_native_goal, "compact": true },
+            "nativeCapabilities": {
+                "goal": supports_native_goal,
+                "compact": true,
+                "fork": catalog.supports_session_fork,
+            },
         }))
     }
 
@@ -3163,8 +3304,19 @@ impl Antigravity {
                     &c.model,
                     configured_window,
                 );
+                // 实例级累计统计跳过 `_agyInheritedHistory` 继承前缀，避免源会话历史 Token 在每个分支会话中被重复累计；
+                // 尚未产生自有新轮次的分支会话（全部轮次均为继承历史）直接跳过，避免 `Value::Null` 污染整个实例的 `totalIncomplete`。
+                let own_turns: Vec<Value> = c
+                    .turns
+                    .iter()
+                    .filter(|t| !is_inherited_turn(t))
+                    .cloned()
+                    .collect();
+                if own_turns.is_empty() && !c.turns.is_empty() {
+                    continue;
+                }
                 let metrics = projection::compute_session_metrics(
-                    &c.turns,
+                    &own_turns,
                     &effective_usage,
                     &c.model,
                     now_ms(),
@@ -4491,7 +4643,14 @@ impl Antigravity {
                     .collect();
             }
             if conv.turns.is_empty() && !replay_turns.is_empty() {
-                conv.turns = replay_turns.into();
+                // 分叉自未加载历史的外部会话在后续补回放时，必须将分支前历史标为 `_agyInheritedHistory`，
+                // 防止外部 CLI 在新分支续聊后 `merge_local_turns` 用新转录覆盖丢失分支前历史。
+                let next_turns = if conv.forked_from.is_some() {
+                    prepare_inherited_turns(&replay_turns)
+                } else {
+                    replay_turns
+                };
+                conv.turns = next_turns.into();
                 conv.edit_history_head = format!("agy-head-{}", conv.turns.len());
                 updated_any = true;
             }
@@ -4537,11 +4696,13 @@ impl Antigravity {
         };
         let has_waiting = !req_list.is_empty();
         let catalog_goal_support = self.cached_goal_support(&c.config, &c.cwd).await;
-        let mut thread = c.view(
+        let catalog_fork_support = self.cached_fork_support(&c.config).await;
+        let mut thread = c.view_with_capabilities(
             has_waiting,
             &self.epoch,
             self.configured_context_window(&c.config.instance_id()),
             catalog_goal_support,
+            catalog_fork_support,
         );
         apply_waiting_requests(&mut thread, req_list);
         thread["requestsKnown"] = json!(true);
@@ -4838,17 +4999,26 @@ impl Antigravity {
         }
         .await;
         match handshake {
-            Ok((init, auth)) => Ok(PrewarmedAcpClient {
-                client,
-                channels,
-                init,
-                auth,
-                gemini_root,
-                app_data_dir,
-                account,
-                dangerously_skip_permissions,
-                effective_cwd,
-            }),
+            Ok((init, auth)) => {
+                let supports_fork = projection::supports_session_fork(&init);
+                self.record_fork_support(
+                    &c.config.instance_id(),
+                    (!c.id.starts_with("antigravity-pending-")).then_some(c.id.as_str()),
+                    supports_fork,
+                )
+                .await;
+                Ok(PrewarmedAcpClient {
+                    client,
+                    channels,
+                    init,
+                    auth,
+                    gemini_root,
+                    app_data_dir,
+                    account,
+                    dangerously_skip_permissions,
+                    effective_cwd,
+                })
+            }
             Err(err) => {
                 if let Some(account) = &account
                     && acp::needs_login(&err)
@@ -4956,12 +5126,13 @@ impl Antigravity {
             .unwrap_or_else(|| c.native_id.clone());
         let supports_image = init["agentCapabilities"]["promptCapabilities"]["image"] == true;
         let supports_steering = projection::supports_prompt_steering(&init);
+        let has_own_turns = c.turns.iter().any(|t| !is_inherited_turn(t));
         let receipt_source = gemini_root.and_then(|root| {
             input_receipt::Source::new(
                 root,
                 app_data_dir.unwrap_or("antigravity-cli"),
                 &native_session_id,
-                create_new || c.native_id.is_empty(),
+                create_new || c.native_id.is_empty() || (!has_own_turns && c.local_transcript_len == 0),
             )
         });
         let runtime = Arc::new(ActiveRuntime {
@@ -7579,6 +7750,8 @@ impl Antigravity {
             token_usage: Value::Null,
             goal: Value::Null,
             supports_native_goal: None,
+            supports_native_fork: None,
+            forked_from: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
             passive_wakeup: PassiveWakeupState::new_without_transcript(),
@@ -7690,6 +7863,8 @@ impl Antigravity {
         if confirmed_goal_support.is_some() {
             c.supports_native_goal = confirmed_goal_support;
         }
+        let confirmed_fork_support = projection::supports_session_fork(&runtime.initialize_result);
+        c.supports_native_fork = Some(confirmed_fork_support);
 
         {
             let _stage = crate::send_timing::stage("agyPersistCreateMs");
@@ -7715,11 +7890,12 @@ impl Antigravity {
             buffered_updates,
         );
 
-        let thread_view = c.view(
+        let thread_view = c.view_with_capabilities(
             false,
             &self.epoch,
             self.configured_context_window(&c.config.instance_id()),
             confirmed_goal_support,
+            Some(confirmed_fork_support),
         );
         self.publish(json!({
             "method": "thread/started",
@@ -7861,7 +8037,7 @@ impl Antigravity {
             if c.active() {
                 return Err(error(409, "Antigravity 当前轮次仍在执行，请等待结束或使用队列引导"));
             }
-            let first = c.turns.is_empty();
+            let first = !c.turns.iter().any(|t| !is_inherited_turn(t));
             let allow_rewind_step_reset = c.rewound_transcript_len.is_some();
             let expected = runtime.receipt_source.as_ref().filter(|_| c.native_id == runtime.native_session_id)
                 .and_then(|_| input_receipt::matchable_input(&blocks, &c.turns))
@@ -8899,6 +9075,7 @@ impl Antigravity {
                 | "setGoal"
                 | "editMessage"
                 | "setPermissions"
+                | "forkThread"
                 | "deleteThread"
         ) {
             let _stage = crate::send_timing::stage("agyExternalOccupiedCheckMs");
@@ -9677,6 +9854,7 @@ impl Antigravity {
                             conv.token_usage = Value::Null;
                             conv.goal = Value::Null;
                             conv.supports_native_goal = None;
+            conv.supports_native_fork = None;
                             conv.compaction_model_restore = None;
                             conv.history_loaded = true;
                             conv.permission_mode = c.permission_mode.clone();
@@ -10172,6 +10350,7 @@ impl Antigravity {
                 }));
                 Ok(json!({ "ok": true, "threadId": id, "requestId": req_id }))
             }
+            "forkThread" => self.fork_thread(id, payload, authorization).await,
             "deleteThread" => self.delete_permanently(&c, payload, authorization).await,
             "warmSession" => Ok(json!({ "ok": true, "threadId": id, "warm": false })),
             "compact" => {
@@ -10183,6 +10362,442 @@ impl Antigravity {
             }
             _ => Err(error(409, "此操作暂不支持 Antigravity 会话")),
         }
+    }
+
+    /// 用户要求（2026-12-07）：通过官方 `agy acp` 标准 `session/fork` 在当前工作区从最新进度分支出新会话。
+    /// - 只允许源会话当前工作区，拒绝客户端指定 cwd/worktree/destination/beforeTurnId 等字段；
+    /// - 官方 `agy acp` 仅支持从最新进度分支（不支持从较早历史回复截断），因此传入 `turnId` 时必须核对为当前最后一轮且已结束，
+    ///   较早历史轮次或运行中轮次明确返回 409；
+    /// - 创建成功后的模型/权限同步失败仅记为 warning，绝不把已创建的分支报失败诱发重复创建。
+    async fn fork_thread(
+        self: &Arc<Self>,
+        id: &str,
+        payload: &Value,
+        _authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        if [
+            "cwd",
+            "workspaceRoots",
+            "worktree",
+            "destination",
+            "ephemeral",
+            "beforeTurnId",
+        ]
+        .iter()
+        .any(|key| payload.get(key).is_some())
+        {
+            return Err(error(400, "分支只支持源会话的当前工作区"));
+        }
+        let turn_id = match payload.get("turnId") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .filter(|value| !value.is_empty() && value.len() <= 120)
+                    .ok_or_else(|| error(400, "分支轮次无效"))?
+                    .to_owned(),
+            ),
+        };
+        let initial = self.conversation(id).await?;
+        self.deletions
+            .barrier(&initial.config.instance_id(), &initial.native_id)?;
+        if initial.native_id.is_empty() {
+            return Err(error(409, "当前 Antigravity 会话尚未建立原生会话，暂不能分支"));
+        }
+        if initial.active() {
+            return Err(error(409, "当前 Antigravity 会话正在执行中，请等待本轮结束或停止后再分支"));
+        }
+        if initial.compacting() {
+            return Err(error(409, "当前 Antigravity 会话正在压缩上下文，请在压缩完成后再分支"));
+        }
+        if self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|map| !map.is_empty())
+        {
+            return Err(error(409, "当前 Antigravity 会话存在待处理审批或问答，请先处理后再分支"));
+        }
+
+        // 先同步源会话最新本地转录，保证分支继承的历史与末轮核对基于磁盘最新状态。
+        self.sync_local_transcript_before_write(id).await;
+        let c = self.conversation(id).await?;
+        self.deletions.barrier(&c.config.instance_id(), &c.native_id)?;
+        if c.native_id.is_empty() {
+            return Err(error(409, "当前 Antigravity 会话尚未建立原生会话，暂不能分支"));
+        }
+        if c.active() {
+            return Err(error(409, "当前 Antigravity 会话正在执行中，请等待本轮结束或停止后再分支"));
+        }
+        if c.compacting() {
+            return Err(error(409, "当前 Antigravity 会话正在压缩上下文，请在压缩完成后再分支"));
+        }
+        if self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|map| !map.is_empty())
+        {
+            return Err(error(409, "当前 Antigravity 会话存在待处理审批或问答，请先处理后再分支"));
+        }
+        if let Some(target) = turn_id.as_deref() {
+            let Some(idx) = c.turns.iter().position(|turn| turn["id"] == target) else {
+                return Err(error(409, "分支回复已不在源会话中，请重新读取后操作"));
+            };
+            if !matches!(
+                c.turns[idx]["status"].as_str(),
+                Some("completed" | "failed" | "interrupted")
+            ) {
+                return Err(error(409, "该回复所属轮次尚未结束，暂不能从此处分支"));
+            }
+            if idx + 1 != c.turns.len() {
+                return Err(error(
+                    409,
+                    "当前 Antigravity ACP 仅支持从最新进度分支，暂不支持从较早历史回复分支",
+                ));
+            }
+        }
+
+        // 为新分支启动独立 `agy acp` 进程，绝不与源会话共享进程或影响源会话生命周期。
+        let prewarmed = self.prewarm_acp_client(&c, false).await?;
+        if !projection::supports_session_fork(&prewarmed.init) {
+            prewarmed.client.close().await;
+            return Err(error(
+                409,
+                "当前 Antigravity CLI 版本不支持 ACP session/fork，请先升级 agy CLI 后再试",
+            ));
+        }
+        let PrewarmedAcpClient {
+            client,
+            mut channels,
+            init,
+            auth,
+            gemini_root,
+            app_data_dir,
+            account,
+            dangerously_skip_permissions,
+            effective_cwd,
+        } = prewarmed;
+        // 与本实例后台发现互斥（沿用 deletion.rs 的 conv_lock -> discover:<inst_id> -> saved 锁序），
+        // 防止 `session/fork` 在磁盘落盘新会话后、`saved.conversations.insert` 完成前被 `discover_in_core`
+        // 并发抢注为空壳会话并导致此处误报身份冲突。
+        let discovery_gate = self
+            .lock(&format!("discover:{}", c.config.instance_id()))
+            .await;
+        let _discovery_guard = discovery_gate.lock().await;
+        let setup = match client.session_fork(&c.native_id, &effective_cwd).await {
+            Ok(setup) => setup,
+            Err(err) => {
+                if let Some(account) = &account
+                    && acp::needs_login(&err)
+                {
+                    self.update_quota_identity(&c.config, Some((&account.scope, None, None, true)))
+                        .await;
+                }
+                client.close().await;
+                return Err(err);
+            }
+        };
+        let tier = projection::extract_tier(&auth).or_else(|| projection::extract_tier(&setup));
+        if let Some(account) = &account {
+            self.remember_quota_login(&c.config, &account.scope, &client, tier.as_ref())
+                .await;
+        }
+        let mut initial_commands: Option<(Vec<Value>, bool)> = None;
+        while let Ok(frame) = channels.updates.try_recv() {
+            if frame["method"] == "session/update" {
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == "available_commands_update"
+                    && let Some(list) = update["availableCommands"].as_array()
+                {
+                    initial_commands = Some((
+                        projection::normalize_available_commands(list),
+                        projection::has_native_goal_command(list),
+                    ));
+                }
+            }
+        }
+        let Some(new_native_id) = setup["sessionId"]
+            .as_str()
+            .filter(|s| local_store::valid_native_id(s))
+            .map(str::to_owned)
+        else {
+            client.close().await;
+            return Ok(json!({
+                "ok": false,
+                "outcomeUnknown": true,
+                "message": "原生分支未返回新会话身份，请核对会话列表；不要重复创建",
+            }));
+        };
+        if new_native_id == c.native_id {
+            client.close().await;
+            return Ok(json!({
+                "ok": false,
+                "outcomeUnknown": true,
+                "message": "原生分支返回身份无效，请核对会话列表；不要重复创建",
+            }));
+        }
+        let new_id = format!("antigravity-{new_native_id}");
+        if new_id == id || self.saved.read_snapshot().conversations.contains_key(&new_id) {
+            client.close().await;
+            return Ok(json!({
+                "ok": false,
+                "outcomeUnknown": true,
+                "message": "原生分支返回身份与已有会话冲突，请核对会话列表；不要重复创建",
+            }));
+        }
+
+        let supports_image = init["agentCapabilities"]["promptCapabilities"]["image"] == true;
+        let supports_steering = projection::supports_prompt_steering(&init);
+        let receipt_source = gemini_root.and_then(|root| {
+            input_receipt::Source::new(
+                root,
+                app_data_dir.unwrap_or("antigravity-cli"),
+                &new_native_id,
+                // 实测 `agy acp` `session/fork` 创建的新会话在发出首条新消息前尚未生成 `transcript_full.jsonl`。
+                true,
+            )
+        });
+        let runtime = Arc::new(ActiveRuntime {
+            client: client.clone(),
+            native_session_id: new_native_id.clone(),
+            receipt_source,
+            initialize_result: init,
+            supports_image,
+            supports_steering,
+            dangerously_skip_permissions,
+        });
+
+        let source_title = {
+            let trimmed = c.title.trim();
+            if trimmed.is_empty() {
+                "Antigravity 会话".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let base_title = c
+            .forked_from
+            .as_ref()
+            .and_then(|origin| origin["baseTitle"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&source_title)
+            .to_owned();
+        let existing_titles: Vec<String> = self
+            .saved
+            .read_snapshot()
+            .conversations
+            .values()
+            .filter(|conv| !conv.deleted)
+            .map(|conv| conv.title.clone())
+            .collect();
+        let title = antigravity_fork_title(&base_title, &existing_titles);
+        let origin = json!({
+            "threadId": id,
+            "title": source_title,
+            "baseTitle": base_title,
+            "turnId": turn_id,
+        });
+
+        let models_view = projection::normalize_models_from_setup(&setup);
+        let setup_model = models_view["defaultModel"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let setup_effort = models_view["defaultReasoningEffort"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let available_modes = models_view["permissionModes"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| c.available_modes.clone());
+        let inherited_turns = prepare_inherited_turns(&c.turns);
+        let needs_replay_sync = c.discovered && !c.history_loaded && inherited_turns.is_empty();
+        let now = now_ms();
+        let confirmed_goal_support = initial_commands
+            .as_ref()
+            .map(|(_, supports_goal)| *supports_goal)
+            .or(c.supports_native_goal);
+        let mut new_conv = Conversation {
+            backend: antigravity_backend(),
+            id: new_id.clone(),
+            native_id: new_native_id.clone(),
+            project_id: c.project_id.clone(),
+            cwd: c.cwd.clone(),
+            linux_cwd: c.linux_cwd.clone(),
+            config: c.config.clone(),
+            title,
+            // 调用 `apply_acp_options` 前暂不把 `setup` 默认模型/思考深度填入 `new_conv`，
+            // 防止源会话未显式配置模型（`c.model == ""`）时对默认模型发出多余 `set_config_option` RPC。
+            model: String::new(),
+            effort: String::new(),
+            permission_mode: c.permission_mode.clone(),
+            permission_revision: 0,
+            available_modes,
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+            unread: false,
+            deleted: false,
+            discovered: needs_replay_sync,
+            history_loaded: !needs_replay_sync,
+            local_transcript_mtime_ms: 0,
+            local_transcript_len: 0,
+            local_projection_version: c.local_projection_version,
+            observed_checkpoint_step: None,
+            observed_usage_step: None,
+            edit_history_head: format!("agy-head-{}", inherited_turns.len()),
+            token_usage: c.token_usage.clone(),
+            goal: Value::Null,
+            supports_native_goal: confirmed_goal_support,
+            supports_native_fork: Some(true),
+            forked_from: Some(origin.clone()),
+            remote_queue: AntigravityQueue::default(),
+            active_turn_id: None,
+            passive_wakeup: PassiveWakeupState::new_without_transcript(),
+            compaction: json!({ "state": "idle" }),
+            compaction_model_restore: None,
+            superseded_native_ids: Vec::new(),
+            rewound_transcript_len: None,
+            turns: inherited_turns.into(),
+        };
+
+        // 独立进程 `session/fork` 返回的新会话使用默认模型和默认模式；尝试立即同步继承源会话的模型、思考深度与权限模式。
+        // 创建成功之后的选项同步失败仅作附加 warning 并关闭热连接（待下次发送再重连应用），绝不报失败诱发重复创建。
+        let mut warnings = Vec::new();
+        let mut inherit_payload = serde_json::Map::new();
+        if !c.model.is_empty() {
+            inherit_payload.insert("model".into(), json!(c.model));
+        }
+        if !c.effort.is_empty() {
+            inherit_payload.insert("reasoningEffort".into(), json!(c.effort));
+        }
+        let setup_mode = setup["modes"]["currentModeId"].as_str().unwrap_or("");
+        if let Some(mode) = c.permission_mode.as_deref()
+            && (mode == "bypassPermissions" || mode != setup_mode)
+        {
+            inherit_payload.insert("permissionMode".into(), json!(mode));
+        }
+        let mut keep_runtime = true;
+        if !inherit_payload.is_empty()
+            && let Err(err) =
+                Self::apply_acp_options(&runtime, &mut new_conv, &Value::Object(inherit_payload))
+                    .await
+        {
+            warnings.push(format!("分支已创建，模型或权限同步未确认：{err}"));
+            if !c.model.is_empty() {
+                new_conv.model = c.model.clone();
+            }
+            if !c.effort.is_empty() {
+                new_conv.effort = c.effort.clone();
+            }
+            new_conv.permission_mode = c.permission_mode.clone();
+            new_conv.permission_revision = u64::from(c.permission_mode.is_some());
+            keep_runtime = false;
+        }
+        if new_conv.model.is_empty() {
+            new_conv.model = setup_model;
+            if new_conv.effort.is_empty() {
+                new_conv.effort = setup_effort;
+            }
+        }
+        if new_conv.permission_revision == 0 && new_conv.permission_mode.is_some() {
+            new_conv.permission_revision = 1;
+        }
+
+        if let Some((commands, supports_goal)) = initial_commands {
+            let cache_key = (
+                c.config.instance_id(),
+                Self::command_catalog_cwd_key(&c.config, &c.cwd),
+            );
+            self.command_catalogs.lock().await.insert(
+                cache_key,
+                CachedCommands {
+                    at: Instant::now(),
+                    commands,
+                    supports_native_goal: Some(supports_goal),
+                },
+            );
+        }
+
+        {
+            let mut saved = self.saved.lock().await;
+            if saved.conversations.contains_key(&new_id) {
+                drop(saved);
+                runtime.client.close().await;
+                return Ok(json!({
+                    "ok": false,
+                    "outcomeUnknown": true,
+                    "message": "原生分支返回身份与已有会话冲突，请核对会话列表；不要重复创建",
+                }));
+            }
+            // 在写锁内用最新会话列表再核一次标题去重，防止并发分支产生同名标题。
+            let live_titles: Vec<String> = saved
+                .conversations
+                .values()
+                .filter(|conv| !conv.deleted)
+                .map(|conv| conv.title.clone())
+                .collect();
+            new_conv.title = antigravity_fork_title(&base_title, &live_titles);
+            saved.conversations.insert(new_id.clone(), new_conv.clone());
+            if let Err(err) = self.persist_locked(&mut saved, Some(&new_id)).await {
+                saved.conversations.remove(&new_id);
+                drop(saved);
+                runtime.client.close().await;
+                return Ok(json!({
+                    "ok": false,
+                    "outcomeUnknown": true,
+                    "message": format!("分支已由原生创建，但本地会话保存失败：{err}；请核对会话列表，不要重复创建"),
+                }));
+            }
+        }
+        drop(_discovery_guard);
+        if keep_runtime {
+            self.runtimes
+                .lock()
+                .await
+                .insert(new_id.clone(), runtime.clone());
+            self.spawn_runtime_pumps(new_id.clone(), runtime.clone(), channels);
+        } else {
+            runtime.client.close().await;
+        }
+
+        let catalog_goal_support = self.cached_goal_support(&new_conv.config, &new_conv.cwd).await;
+        let thread_view = new_conv.view_with_capabilities(
+            false,
+            &self.epoch,
+            self.configured_context_window(&new_conv.config.instance_id()),
+            catalog_goal_support,
+            Some(true),
+        );
+        self.publish(json!({
+            "method": "thread/started",
+            "params": { "threadId": new_id, "thread": thread_view },
+        }));
+        self.publish(json!({
+            "method": "remote/sidebarChanged",
+            "params": { "threadId": new_id, "reason": "fork" },
+        }));
+
+        Ok(json!({
+            "ok": true,
+            "status": "created",
+            "threadId": new_id,
+            "conversationId": new_id,
+            "sourceThreadId": id,
+            "forkedFrom": origin,
+            "warning": warnings.join("；"),
+        }))
     }
 
     async fn change_metadata(
@@ -10927,6 +11542,7 @@ impl Antigravity {
             conv.effort.clear();
             conv.compaction_model_restore = None;
             conv.supports_native_goal = None;
+            conv.supports_native_fork = None;
             conv.goal = Value::Null;
             conv.token_usage = Value::Null;
             conv.observed_usage_step = None;
@@ -11214,6 +11830,55 @@ fn is_inherited_turn(turn: &Value) -> bool {
     turn["_agyInheritedHistory"] == true
 }
 
+/// 为“分支到新聊天”准备继承历史轮次：标记 `_agyInheritedHistory: true` 并清理运行期瞬态键，
+/// 防止后续新会话独立 `transcript.jsonl` 覆写继承历史，或将继承末轮误判为可 `/rewind` 目标。
+fn prepare_inherited_turns(source_turns: &[Value]) -> Vec<Value> {
+    source_turns
+        .iter()
+        .map(|turn| {
+            let mut copy = turn.clone();
+            if let Some(obj) = copy.as_object_mut() {
+                obj.insert("_agyInheritedHistory".into(), json!(true));
+                obj.remove("_stopRequested");
+                obj.remove("_pendingUserItem");
+                obj.remove("_pendingPrompts");
+                obj.remove("_sessionMissing");
+            }
+            if let Some(items) = copy["items"].as_array_mut() {
+                for item in items.iter_mut() {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("pendingSteering");
+                    }
+                }
+            }
+            copy
+        })
+        .collect()
+}
+
+/// 与 Codex 分支标题编号规则保持一致：同一基础标题从 `(2)` 递增，总长最多 60 字符（含省略号与编号）。
+fn antigravity_fork_title(base: &str, existing_titles: &[String]) -> String {
+    for number in 2.. {
+        let suffix = format!(" ({number})");
+        let remaining = 60_usize.saturating_sub(suffix.chars().count());
+        let prefix = if base.chars().count() > remaining {
+            format!(
+                "{}…",
+                base.chars()
+                    .take(remaining.saturating_sub(1))
+                    .collect::<String>()
+            )
+        } else {
+            base.to_owned()
+        };
+        let title = format!("{prefix}{suffix}");
+        if !existing_titles.iter().any(|existing| existing == &title) {
+            return title;
+        }
+    }
+    unreachable!()
+}
+
 fn is_manual_compact_turn(turn: &Value) -> bool {
     turn["id"].as_str().is_some_and(|id| {
         id.starts_with("agy-compact-turn-") || id.starts_with("agy-local-compact-turn-")
@@ -11471,6 +12136,9 @@ fn match_usage_turns(
 ) -> BTreeMap<usize, Vec<usize>> {
     let mut inputs: HashMap<String, Vec<(u64, usize)>> = HashMap::new();
     for (index, turn) in saved_turns.iter().enumerate() {
+        if is_inherited_turn(turn) {
+            continue;
+        }
         for item in turn["items"].as_array().into_iter().flatten().filter(|i| i["type"] == "userMessage") {
             let at = item["sentAtMs"].as_u64().or_else(|| turn["turnStartedAtMs"].as_u64())
                 .or_else(|| turn["createdAt"].as_u64()).unwrap_or(0);
@@ -15459,6 +16127,8 @@ rl.on('line',line=>{
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
                     passive_wakeup: PassiveWakeupState::default(),
@@ -15577,6 +16247,8 @@ rl.on('line',line=>{
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
                     passive_wakeup: PassiveWakeupState::default(),
@@ -15672,6 +16344,8 @@ rl.on('line',line=>{
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-1".into()),
                     passive_wakeup: PassiveWakeupState::default(),
@@ -16091,6 +16765,8 @@ rl.on('line',line=>{
             token_usage: Value::Null,
             goal: Value::Null,
             supports_native_goal: None,
+            supports_native_fork: None,
+            forked_from: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
             passive_wakeup: PassiveWakeupState::default(),
@@ -16198,6 +16874,8 @@ rl.on('line',line=>{
             token_usage: Value::Null,
             goal: Value::Null,
             supports_native_goal: None,
+            supports_native_fork: None,
+            forked_from: None,
             remote_queue: AntigravityQueue::default(),
             active_turn_id: None,
             passive_wakeup: PassiveWakeupState::default(),
@@ -16640,6 +17318,8 @@ rl.on('line',line=>{
                     }),
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: Some(turn_id.into()),
                     passive_wakeup: PassiveWakeupState::default(),
@@ -16757,6 +17437,8 @@ rl.on('line',line=>{
                     }),
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-active".into()),
                     passive_wakeup: PassiveWakeupState::default(),
@@ -16868,6 +17550,8 @@ rl.on('line',line=>{
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
                     passive_wakeup: PassiveWakeupState::default(),
@@ -16982,6 +17666,8 @@ rl.on('line',line=>{
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
                     passive_wakeup: PassiveWakeupState::default(),
@@ -17116,6 +17802,8 @@ rl.on('line',line=>{
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
                     passive_wakeup: PassiveWakeupState::default(),
@@ -17358,6 +18046,8 @@ rl.on('line',line=>{
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: AntigravityQueue::default(),
                     active_turn_id: None,
                     passive_wakeup: PassiveWakeupState::default(),
@@ -20728,5 +21418,451 @@ rl.on('line',line=>{
         tx_ok.send(()).unwrap();
         assert_eq!(task.await.unwrap().unwrap(), 7);
         assert_eq!(calls_ok.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fork_thread_supports_acp_session_fork_and_enforces_latest_turn_and_inheritance() {
+        // 1) 校验 ACP initialize 能力判定（支持 camelCase 与 snake_case，拒绝未宣告或 false）。
+        assert!(projection::supports_session_fork(&json!({
+            "agentCapabilities": { "sessionCapabilities": { "fork": {} } }
+        })));
+        assert!(projection::supports_session_fork(&json!({
+            "agentCapabilities": { "session_capabilities": { "fork": {} } }
+        })));
+        assert!(!projection::supports_session_fork(&json!({
+            "agentCapabilities": { "sessionCapabilities": { "load": {} } }
+        })));
+        assert!(!projection::supports_session_fork(&json!({
+            "agentCapabilities": { "sessionCapabilities": { "fork": false } }
+        })));
+
+        let (_dir, ag, auth, _rt) = audit_fixture(AUDIT_ACCEPT, false, true).await;
+        let tid = "antigravity-audit";
+        let fake_gemini = tempfile::tempdir().unwrap();
+        *ag.test_gemini_root.lock().unwrap() = Some(fake_gemini.path().to_path_buf());
+        let calls_log = fake_gemini.path().join("acp-calls.jsonl");
+        let mode_file = fake_gemini.path().join("acp-mode.txt");
+        std::fs::write(&mode_file, "ok").unwrap();
+        let fake_acp_js = fake_gemini.path().join("fake-fork-acp.js");
+        std::fs::write(
+            &fake_acp_js,
+            format!(
+                r#"
+const fs = require('fs');
+const readline = require('readline');
+const callsPath = {calls_path};
+const modePath = {mode_path};
+const statePath = {state_path};
+function nextCounter() {{
+  let n = 0;
+  try {{ n = parseInt(fs.readFileSync(statePath, 'utf8'), 10) || 0; }} catch {{}}
+  n += 1;
+  fs.writeFileSync(statePath, String(n));
+  return n;
+}}
+readline.createInterface({{ input: process.stdin }}).on('line', line => {{
+  let q;
+  try {{ q = JSON.parse(line); }} catch {{ return; }}
+  if (q.id === undefined) return;
+  fs.appendFileSync(callsPath, JSON.stringify({{ method: q.method, params: q.params }}) + '\n');
+  const mode = fs.readFileSync(modePath, 'utf8').trim();
+  if (q.method === 'initialize') {{
+    const sessionCapabilities = mode === 'unsupported'
+      ? {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}} }}
+      : {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}}, fork: {{}} }};
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        protocolVersion: 1,
+        agentCapabilities: {{ sessionCapabilities }},
+        agentInfo: {{ name: 'Antigravity ACP Server', version: '1.5.25' }}
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'authenticate') {{
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+    return;
+  }}
+  if (q.method === 'session/fork') {{
+    if (mode === 'disconnect-on-fork') {{
+      process.exit(0);
+    }}
+    if (mode === 'rpc-error-on-fork') {{
+      console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, error: {{ code: -32602, message: 'session fork rejected' }} }}));
+      return;
+    }}
+    const n = nextCounter();
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        sessionId: 'forked-native-' + n,
+        models: {{ currentModelId: 'gemini-4-neon-high', availableModels: [] }},
+        modes: {{ currentModeId: 'default', availableModes: [{{ id: 'default' }}, {{ id: 'accept-edits' }}, {{ id: 'auto' }}] }},
+        configOptions: [
+          {{ id: 'model', category: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }}, {{ value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }}] }},
+          {{ id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{{ value: 'low', name: 'Low' }}, {{ value: 'high', name: 'High' }}] }},
+          {{ id: 'mode', category: 'mode', type: 'select', currentValue: 'default', options: [{{ value: 'default' }}, {{ value: 'accept-edits' }}, {{ value: 'auto' }}] }}
+        ]
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'session/set_config_option') {{
+    if (mode === 'fail-option') {{
+      console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, error: {{ code: -32602, message: 'option rejected' }} }}));
+      return;
+    }}
+    console.log(JSON.stringify({{
+      jsonrpc: '2.0', id: q.id,
+      result: {{
+        configOptions: [
+          {{ id: 'model', category: 'model', currentValue: q.params.configId === 'model' ? q.params.value : 'gemini-4-carbon' }},
+          {{ id: 'thought_level', category: 'thought_level', currentValue: q.params.configId === 'thought_level' ? q.params.value : 'low' }}
+        ]
+      }}
+    }}));
+    return;
+  }}
+  if (q.method === 'session/set_mode') {{
+    console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+    return;
+  }}
+  console.log(JSON.stringify({{ jsonrpc: '2.0', id: q.id, result: {{}} }}));
+}});
+"#,
+                calls_path = serde_json::to_string(&calls_log.to_string_lossy().into_owned()).unwrap(),
+                mode_path = serde_json::to_string(&mode_file.to_string_lossy().into_owned()).unwrap(),
+                state_path = serde_json::to_string(&fake_gemini.path().join("fork-counter.txt").to_string_lossy().into_owned()).unwrap(),
+            ),
+        )
+        .unwrap();
+        #[cfg(windows)]
+        let fake_exe = {
+            let cmd = fake_gemini.path().join("fake-fork-agy.cmd");
+            std::fs::write(&cmd, format!("@echo off\r\nnode \"{}\"\r\n", fake_acp_js.display())).unwrap();
+            cmd
+        };
+        #[cfg(not(windows))]
+        let fake_exe = {
+            use std::os::unix::fs::PermissionsExt;
+            let sh = fake_gemini.path().join("fake-fork-agy.sh");
+            std::fs::write(&sh, format!("#!/bin/sh\nexec node \"{}\"\n", fake_acp_js.display())).unwrap();
+            std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            sh
+        };
+
+        // 准备含 2 轮已完成历史的源会话，设置非默认模型/思考深度/权限模式与上下文用量。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.config.executable = fake_exe.to_string_lossy().into_owned();
+            c.model = "gemini-4-carbon".into();
+            c.effort = "low".into();
+            c.permission_mode = Some("accept-edits".into());
+            c.supports_native_fork = Some(true);
+            c.token_usage = json!({ "total": { "totalTokens": 20000 }, "modelContextWindow": 1000000 });
+            c.turns = vec![
+                json!({
+                    "id": "turn-1",
+                    "status": "completed",
+                    "turnStartedAtMs": 1_700_000_001_000u64,
+                    "turnCompletedAtMs": 1_700_000_002_000u64,
+                    "items": [
+                        { "id": "u1", "type": "userMessage", "sentAtMs": 1_700_000_001_000u64, "content": [{ "type": "text", "text": "第一轮问题" }] },
+                        { "id": "a1", "type": "agentMessage", "status": "completed", "text": "第一轮回复" }
+                    ]
+                }),
+                json!({
+                    "id": "turn-2",
+                    "status": "completed",
+                    "turnStartedAtMs": 1_700_000_010_000u64,
+                    "turnCompletedAtMs": 1_700_000_012_000u64,
+                    "items": [
+                        { "id": "u2", "type": "userMessage", "sentAtMs": 1_700_000_010_000u64, "content": [{ "type": "text", "text": "第二轮问题" }] },
+                        { "id": "a2", "type": "agentMessage", "status": "completed", "text": "第二轮回复" }
+                    ]
+                }),
+            ]
+            .into();
+        }
+
+        // 2) 参数边界：拒绝 worktree / cwd 等目的地字段（400），拒绝较早轮次 turn-1（409），拒绝未知轮次（409）。
+        for bad_payload in [
+            json!({ "threadId": tid, "cwd": "C:\\other" }),
+            json!({ "threadId": tid, "worktree": true }),
+            json!({ "threadId": tid, "beforeTurnId": "turn-2" }),
+            json!({ "threadId": tid, "turnId": "" }),
+        ] {
+            let err = ag.command("forkThread", &bad_payload, &auth).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<ApiError>().map(|e| e.code), Some(400), "非法载荷应返回 400: {bad_payload}");
+        }
+        let early_err = ag
+            .command("forkThread", &json!({ "threadId": tid, "turnId": "turn-1" }), &auth)
+            .await
+            .unwrap_err();
+        assert_eq!(early_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+        assert!(early_err.to_string().contains("仅支持从最新进度分支"));
+
+        let missing_err = ag
+            .command("forkThread", &json!({ "threadId": tid, "turnId": "turn-missing" }), &auth)
+            .await
+            .unwrap_err();
+        assert_eq!(missing_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+
+        // 3) 运行中与压缩中必须返回 409 拒绝分支。
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.get_mut(tid).unwrap().active_turn_id = Some("turn-2".into());
+        }
+        let active_err = ag.command("forkThread", &json!({ "threadId": tid }), &auth).await.unwrap_err();
+        assert_eq!(active_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.active_turn_id = None;
+            c.compaction = json!({ "state": "running" });
+        }
+        let compact_err = ag.command("forkThread", &json!({ "threadId": tid }), &auth).await.unwrap_err();
+        assert_eq!(compact_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.get_mut(tid).unwrap().compaction = json!({ "state": "idle" });
+        }
+
+        // 4) 从最后一条已结束回复（turn-2）分支成功：继承历史、模型、思考深度、权限模式、上下文占用并设置递增标题与 forkedFrom。
+        let forked1 = ag
+            .command("forkThread", &json!({ "threadId": tid, "turnId": "turn-2" }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(forked1["ok"], true);
+        assert_eq!(forked1["status"], "created");
+        assert_eq!(forked1["sourceThreadId"], tid);
+        let fork1_id = forked1["threadId"].as_str().unwrap().to_owned();
+        assert_eq!(fork1_id, "antigravity-forked-native-1");
+        assert_eq!(forked1["conversationId"], fork1_id);
+        assert_eq!(forked1["forkedFrom"]["threadId"], tid);
+        assert_eq!(forked1["forkedFrom"]["baseTitle"], "隔离协议验证");
+        assert_eq!(forked1["forkedFrom"]["turnId"], "turn-2");
+        assert_eq!(forked1["warning"], "");
+
+        let fork1_conv = ag.conversation(&fork1_id).await.unwrap();
+        assert_eq!(fork1_conv.title, "隔离协议验证 (2)");
+        assert_eq!(fork1_conv.model, "gemini-4-carbon");
+        assert_eq!(fork1_conv.effort, "low");
+        assert_eq!(fork1_conv.permission_mode.as_deref(), Some("accept-edits"));
+        assert_eq!(fork1_conv.turns.len(), 2);
+        assert!(fork1_conv.turns.iter().all(is_inherited_turn), "分支继承历史必须全部标为 _agyInheritedHistory");
+        assert!(fork1_conv.editable_last_message().is_none(), "刚分支未发新消息前，继承末轮不得开放 /rewind 编辑");
+        let fork1_view = fork1_conv.view_with_capabilities(false, "audit", None, None, None);
+        assert_eq!(fork1_view["capabilities"]["forkThread"], true);
+        assert_eq!(fork1_view["capabilities"]["forkHistory"], false);
+        assert_eq!(fork1_view["forkedFrom"]["threadId"], tid);
+
+        // 验证发给 ACP 的请求包含 session/fork 及继承选项设置。
+        let logged: Vec<Value> = std::fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(logged.iter().any(|c| c["method"] == "session/fork" && c["params"]["sessionId"] == "audit"));
+        assert!(logged.iter().any(|c| c["method"] == "session/set_config_option" && c["params"]["configId"] == "model" && c["params"]["value"] == "gemini-4-carbon"));
+        assert!(logged.iter().any(|c| c["method"] == "session/set_config_option" && c["params"]["configId"] == "thought_level" && c["params"]["value"] == "low"));
+        assert!(logged.iter().any(|c| c["method"] == "session/set_mode" && c["params"]["modeId"] == "accept-edits"));
+
+        // 5) 在新分支上继续二次分支（不传 turnId，等价 /fork）：标题递增为 (3) 且保留原 baseTitle，不产生 (2) (2)。
+        let forked2 = ag
+            .command("forkThread", &json!({ "threadId": fork1_id }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(forked2["ok"], true);
+        let fork2_id = forked2["threadId"].as_str().unwrap().to_owned();
+        let fork2_conv = ag.conversation(&fork2_id).await.unwrap();
+        assert_eq!(fork2_conv.title, "隔离协议验证 (3)");
+        assert_eq!(fork2_conv.forked_from.as_ref().unwrap()["threadId"], fork1_id);
+        assert_eq!(fork2_conv.forked_from.as_ref().unwrap()["baseTitle"], "隔离协议验证");
+
+        // 6) 新分支后续产生仅包含分支点后新步骤的独立 transcript.jsonl 时，merge_local_turns 必须保留 2 轮继承历史并追加新轮次。
+        let mut fork1_sync = fork1_conv.clone();
+        let new_branch_turns = vec![json!({
+            "id": "agy-local-turn-4",
+            "status": "completed",
+            "turnStartedAtMs": 1_700_000_099_000u64,
+            "turnCompletedAtMs": 1_700_000_100_000u64,
+            "items": [
+                { "id": "u-new", "type": "userMessage", "sentAtMs": 1_700_000_099_000u64, "content": [{ "type": "text", "text": "分支后的新消息" }] },
+                { "id": "a-new", "type": "agentMessage", "status": "completed", "text": "分支后的新回复" }
+            ]
+        })];
+        let sync_outcome = fork1_sync.merge_local_turns(new_branch_turns, &[], &[]);
+        assert!(sync_outcome.tail_changed);
+        assert_eq!(fork1_sync.turns.len(), 3, "必须完整保留 2 轮继承历史并追加新分支轮次");
+        assert_eq!(fork1_sync.turns[0]["id"], "turn-1");
+        assert_eq!(fork1_sync.turns[1]["id"], "turn-2");
+        assert_eq!(fork1_sync.turns[2]["id"], "agy-local-turn-4");
+
+        // 7) 创建成功但模型同步失败：不得报整次失败诱发重复创建，应返回 ok:true + warning 且不挂载坏热连接。
+        std::fs::write(&mode_file, "fail-option").unwrap();
+        let forked_warn = ag
+            .command("forkThread", &json!({ "threadId": tid }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(forked_warn["ok"], true);
+        let warn_id = forked_warn["threadId"].as_str().unwrap();
+        assert!(forked_warn["warning"].as_str().unwrap().contains("模型或权限同步未确认"));
+        assert!(!ag.runtimes.lock().await.contains_key(warn_id), "选项同步失败时应关闭热连接待下次发送重连");
+
+        // 8) 源会话 model/effort 为空且 permissionMode 为 default（与 setup 默认一致）时，不得多发 session/set_config_option / set_mode RPC。
+        std::fs::write(&mode_file, "ok").unwrap();
+        let before_empty_model_calls = std::fs::read_to_string(&calls_log).unwrap().lines().count();
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.model.clear();
+            c.effort.clear();
+            c.permission_mode = Some("default".into());
+        }
+        let forked_default = ag
+            .command("forkThread", &json!({ "threadId": tid }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(forked_default["ok"], true);
+        let default_fork_id = forked_default["threadId"].as_str().unwrap().to_owned();
+        let default_fork_conv = ag.conversation(&default_fork_id).await.unwrap();
+        assert_eq!(default_fork_conv.model, "gemini-4-neon", "空模型源会话分支后应回填 setup 默认模型");
+        assert_eq!(default_fork_conv.effort, "high");
+        assert_eq!(default_fork_conv.permission_mode.as_deref(), Some("default"));
+        let added_calls: Vec<Value> = std::fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .skip(before_empty_model_calls)
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            !added_calls.iter().any(|c| matches!(c["method"].as_str(), Some("session/set_config_option" | "session/set_mode"))),
+            "空模型且默认权限源会话分支不应多发 set_config_option / set_mode: {added_calls:?}"
+        );
+
+        // 9) 源会话为 bypassPermissions 时正确继承无限制模式，且热连接以 dangerously_skip_permissions=true 启动。
+        {
+            let mut saved = ag.saved.lock().await;
+            let c = saved.conversations.get_mut(tid).unwrap();
+            c.permission_mode = Some("bypassPermissions".into());
+        }
+        let forked_bypass = ag
+            .command("forkThread", &json!({ "threadId": tid }), &auth)
+            .await
+            .unwrap();
+        assert_eq!(forked_bypass["ok"], true);
+        let bypass_id = forked_bypass["threadId"].as_str().unwrap().to_owned();
+        assert_eq!(ag.conversation(&bypass_id).await.unwrap().permission_mode.as_deref(), Some("bypassPermissions"));
+        assert_eq!(
+            ag.runtimes.lock().await.get(&bypass_id).map(|rt| rt.dangerously_skip_permissions),
+            Some(true)
+        );
+
+        // 10) 旧版 CLI 未宣告 sessionCapabilities.fork：返回 409 并自动将源会话 supports_native_fork 更新为 Some(false)；
+        //     随后实时实例级 catalog_supports_fork 变为 Some(true)（如用户手动升级 CLI）时，视图必须优先采用新探测结果。
+        std::fs::write(&mode_file, "unsupported").unwrap();
+        let unsup_err = ag
+            .command("forkThread", &json!({ "threadId": tid }), &auth)
+            .await
+            .unwrap_err();
+        assert_eq!(unsup_err.downcast_ref::<ApiError>().map(|e| e.code), Some(409));
+        let downgraded = ag.conversation(tid).await.unwrap();
+        assert_eq!(downgraded.supports_native_fork, Some(false));
+        assert_eq!(
+            downgraded.view_with_capabilities(false, "audit", None, None, Some(true))["capabilities"]["forkThread"],
+            true,
+            "实时实例级 catalog_supports_fork=true 必须优先于会话历史落盘的 Some(false)"
+        );
+
+        // 11) account_usage 实例汇总跳过 _agyInheritedHistory 继承轮次与尚未产生自有轮次的分支会话：
+        //     既不重复计入源会话历史 Token，也不被空自有轮的新分支污染为 totalIncomplete。
+        let cfg_for_usage = ag.conversation(tid).await.unwrap().config;
+        let inst_id_for_usage = cfg_for_usage.instance_id();
+        {
+            let mut saved = ag.saved.lock().await;
+            for conv_id in [tid, fork1_id.as_str()] {
+                if let Some(c) = saved.conversations.get_mut(conv_id) {
+                    c.turns[0]["_acpUsage"] = json!({
+                        "inputTokens": 1000, "outputTokens": 100, "cachedReadTokens": 0, "thoughtTokens": 0, "totalTokens": 1100
+                    });
+                    c.turns[1]["_acpUsage"] = json!({
+                        "inputTokens": 500, "outputTokens": 50, "cachedReadTokens": 0, "thoughtTokens": 0, "totalTokens": 550
+                    });
+                }
+            }
+            // fork1 新增一条自有轮次（200 in + 20 out = 220），其余新分支保持 0 条自有轮次。
+            if let Some(c) = saved.conversations.get_mut(fork1_id.as_str()) {
+                c.turns.push(json!({
+                    "id": "fork1-own-turn-3",
+                    "status": "completed",
+                    "_acpUsage": {
+                        "inputTokens": 200, "outputTokens": 20, "cachedReadTokens": 0, "thoughtTokens": 0, "totalTokens": 220
+                    },
+                    "items": [
+                        { "id": "u3", "type": "userMessage", "content": [{ "type": "text", "text": "分支新问题" }] },
+                        { "id": "a3", "type": "agentMessage", "status": "completed", "text": "分支新答复" }
+                    ]
+                }));
+            }
+        }
+        ag.usage_cache.lock().await.insert(
+            inst_id_for_usage.clone(),
+            CachedUsage {
+                at: Instant::now(),
+                response: json!({
+                    "ok": true,
+                    "backend": "antigravity",
+                    "instanceId": inst_id_for_usage,
+                    "usage": { "source": "antigravity-acp" }
+                }),
+            },
+        );
+        let usage_res = ag.account_usage(cfg_for_usage, false).await.unwrap();
+        assert_eq!(usage_res["ok"], true);
+        assert_eq!(
+            usage_res["usage"]["acpSessionTokens"]["totalIncomplete"], false,
+            "仅有继承历史的空自有轮分支会话不得把实例汇总污染为 totalIncomplete"
+        );
+        assert_eq!(
+            usage_res["usage"]["acpSessionTokens"]["sessions"], 2,
+            "仅统计存在自有轮次的源会话 tid 与 fork1，跳过无自有轮次的其余分支"
+        );
+        assert_eq!(
+            usage_res["usage"]["acpSessionTokens"]["totalTokens"], 1870,
+            "实例总 Token 应仅计入 tid(1650) + fork1自有轮(220)，不重复计入继承历史"
+        );
+
+        // 12) R2 回归：`session/fork` 写出后子进程断开连接（503）必须标记 outcome_unknown=true，防止幂等回执被判未发送而放行重复分支。
+        std::fs::write(&mode_file, "disconnect-on-fork").unwrap();
+        let disc_err = ag
+            .command("forkThread", &json!({ "threadId": tid }), &auth)
+            .await
+            .unwrap_err();
+        let disc_api = disc_err.downcast_ref::<ApiError>().expect("应返回 ApiError");
+        assert_eq!(disc_api.code, 503);
+        assert!(
+            disc_api.outcome_unknown,
+            "session/fork 写出后断连必须标记 outcome_unknown=true，阻止重复创建"
+        );
+
+        // 13) R2 回归：`session/fork` 收到明确原生 JSON-RPC 拒绝时必须保持 outcome_unknown=false（确认未创建，允许修复后重试）。
+        std::fs::write(&mode_file, "rpc-error-on-fork").unwrap();
+        let rpc_err = ag
+            .command("forkThread", &json!({ "threadId": tid }), &auth)
+            .await
+            .unwrap_err();
+        let rpc_api = rpc_err.downcast_ref::<ApiError>().expect("应返回 ApiError");
+        assert!(
+            !rpc_api.outcome_unknown,
+            "明确的原生 JSON-RPC 错误拒绝不得误标为 outcome_unknown"
+        );
+
+        // 清理新创建的测试热连接。
+        for rt in ag.runtimes.lock().await.drain().map(|(_, rt)| rt) {
+            rt.client.close().await;
+        }
     }
 }

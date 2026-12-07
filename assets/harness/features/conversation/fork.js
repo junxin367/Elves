@@ -8,7 +8,23 @@ import { focusPromptEditor } from "../composer/prompt-editor.js";
 import { privateInputScope, threadForkAllowed, validRelatedThreadId } from "../session/capabilities.js";
 
 export function forkAvailable(id = readMainSessionState().selectedId) {
-  return threadForkAllowed(id) && connected && !busy && !stopping && !pending;
+  if (!threadForkAllowed(id) || !connected || busy || stopping || pending) return false;
+  const main = readMainSessionState();
+  const thread = main.thread;
+  if (!thread || thread.id !== id || thread.backend !== "antigravity") return true;
+  // 用户要求（2026-12-07）：Antigravity `session/fork` 由独立 ACP 进程从磁盘快照分支，
+  // 运行中、压缩中或存在待处理审批/问答时不可分支，保持与服务端 409 校验一致。
+  const statusType = typeof thread.status === "string" ? thread.status : thread.status?.type;
+  if (["active", "inProgress", "running", "waiting"].includes(statusType)) return false;
+  if (thread.passiveActiveTurnId) return false;
+  if (["pending", "running", "unknown"].includes(thread.compaction?.state)) return false;
+  if (Array.isArray(thread.requests) && thread.requests.length > 0) return false;
+  if (main.turns && typeof main.turns.values === "function") {
+    for (const turn of main.turns.values()) {
+      if (turn?.status === "inProgress") return false;
+    }
+  }
+  return true;
 }
 export function validForkResult(result, sourceId) {
   return result?.ok === true && result.status === "created" && result.sourceThreadId === sourceId

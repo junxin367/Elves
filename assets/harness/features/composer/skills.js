@@ -26,7 +26,7 @@ import {
   stopCatalogRefresh, validCachedSkill
 } from "./skill-catalog.js";
 import {
-  backendCapability, isAntigravity, isClaude, privateInputScope, threadReadOnly
+  backendCapability, isAntigravity, isClaude, privateInputScope, syncAntigravityForkCapability, threadReadOnly
 } from "../session/capabilities.js";
 import { activeInstanceId } from "../session/instances.js";
 import { cacheDisplayData, optionalCachedRead, readScope } from "../session/thread-cache.js";
@@ -78,18 +78,41 @@ export function refreshCachedCatalogs() {
   scheduleCatalogRefresh();
 }
 
+function syncSkillRecordCapabilities(record) {
+  if (record?.backend === "claude" && isClaude() && modelsScope === modelContextKey() && record.nativeCapabilities) {
+    // 同次原生探测也确认压缩/目标能力；历史会话没有完整模型目录时也能按真实探测结果更新菜单底部入口。
+    const changed = JSON.stringify(modelDefaults.nativeCapabilities) !== JSON.stringify(record.nativeCapabilities);
+    if (changed) {
+      setModelDefaults({ ...modelDefaults, nativeCapabilities: record.nativeCapabilities });
+      updateComposer();
+    }
+    return changed;
+  }
+  if (record?.backend === "antigravity" && isAntigravity() && record.nativeCapabilities) {
+    // Antigravity 原生能力按当前会话/项目工作区保留在 skillCatalogs 中，不写入同实例共享的 modelDefaults，避免跨项目串味；
+    // 其中 `fork` 为实例级 ACP `initialize` 能力，同步到当前同实例主会话后随 scheduleMessages 刷新最后一条回复的分支入口。
+    const forkChanged = typeof syncAntigravityForkCapability === "function"
+      && syncAntigravityForkCapability(record.instanceId, record.nativeCapabilities.fork) === true;
+    if (forkChanged) {
+      updateComposer();
+      scheduleMessages();
+    }
+    return forkChanged;
+  }
+  return false;
+}
+
 function applySkillCatalog(record, scope) {
-  if (skillScope === scope && appliedSkillCatalog === record && appliedGlobalSkills === globalSkillChoices) return;
+  if (skillScope === scope && appliedSkillCatalog === record && appliedGlobalSkills === globalSkillChoices) {
+    // 切会话期间可能先占用去重键，详情或模型上下文就绪后再次调用须补同步 nativeCapabilities（含 AGY fork 与 Claude 能力）。
+    syncSkillRecordCapabilities(record);
+    return;
+  }
   const allowedGlobals = new Set(record.globalPaths);
   setSkillChoices(["claude", "antigravity"].includes(record.backend) ? [...record.data]
     : [...globalSkillChoices.filter(skill => allowedGlobals.has(skill.path)), ...record.data]);
-  if (record.backend === "claude" && isClaude() && modelsScope === modelContextKey() && record.nativeCapabilities) {
-    // 同次原生探测也确认压缩/目标能力；历史会话没有完整模型目录时也能按真实探测结果更新菜单底部入口。
-    const changed = JSON.stringify(modelDefaults.nativeCapabilities) !== JSON.stringify(record.nativeCapabilities);
-    setModelDefaults({ ...modelDefaults, nativeCapabilities: record.nativeCapabilities });
-    if (changed) updateComposer();
-  } else if (record.backend === "antigravity" && isAntigravity() && record.nativeCapabilities) {
-    // Antigravity 原生能力按当前会话/项目工作区保留在 skillCatalogs 中，不写入同实例共享的 modelDefaults，避免跨项目串味。
+  const capChanged = syncSkillRecordCapabilities(record);
+  if (!capChanged && record.backend === "antigravity" && isAntigravity() && record.nativeCapabilities) {
     updateComposer();
   }
   setSkillScope(scope);
@@ -174,7 +197,10 @@ async function refreshSkillCatalogRecord(scope, payload, force, { paneScope = fa
     const loadedAt = Date.now();
     const record = {
       cwd: result.cwd, loadedAt, epoch: globalSkillEpoch,
-      ...(isolated ? { backend: payload.backend, instanceId: result.instanceId, nativeCapabilities: result.nativeCapabilities } : {}),
+      ...(isolated ? {
+        backend: payload.backend, instanceId: result.instanceId, nativeCapabilities: result.nativeCapabilities,
+        ...(antigravity ? { forkProbed: true } : {})
+      } : {}),
       globalPaths: globals.map(skill => skill.path),
       data: isolated ? data : data.filter(skill => !["user", "system", "admin"].includes(skill.scope))
     };
@@ -288,12 +314,19 @@ export async function refreshSkillCatalog({ reload = true } = {}) {
 export function ensureAntigravityCommandCatalog({ interactive = false } = {}) {
   if (!isAntigravity() || !session || !connected || threadReadOnly()) return;
   if (!readMainSessionState().creating && readMainSessionState().thread?.id === readMainSessionState().selectedId
-      && typeof readMainSessionState().thread?.nativeCapabilities?.goal === "boolean") return;
+      && typeof readMainSessionState().thread?.nativeCapabilities?.goal === "boolean"
+      && typeof readMainSessionState().thread?.nativeCapabilities?.fork === "boolean") return;
   const context = activeSkillCatalogContext();
   if (!context) return;
   const key = skillScopeKey(context.scope);
+  const cached = skillCatalogs.get(key);
   if (skillCatalogUsable(context.scope)) {
-    applySkillCatalog(skillCatalogs.get(key), context.scope);
+    applySkillCatalog(cached, context.scope);
+    if (typeof cached?.nativeCapabilities?.fork === "boolean" || cached?.forkProbed === true) return;
+    // 升级前落盘的旧缓存缺少布尔型 fork 能力时，先沿用旧目录，再在后台受退避保护补刷一次。
+    if (skillCatalogRequests.has(key)) return;
+    if (!interactive && Date.now() < (skillCatalogRetryAt.get(key) || 0)) return;
+    void loadSkillChoices(context.scope, context.payload, { force: true }).catch(() => {});
     return;
   }
   if (skillCatalogRequests.has(key)) return;

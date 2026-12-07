@@ -448,7 +448,10 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, {
         next.capabilities = {
           ...(next.capabilities || {}),
           ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal } : {}),
-          ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {})
+          ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
+          ...(typeof params.nativeCapabilities.fork === "boolean"
+            ? { forkThread: params.nativeCapabilities.fork && typeof next.nativeId === "string" && next.nativeId !== "" }
+            : {})
         };
       }
       store.thread = next;

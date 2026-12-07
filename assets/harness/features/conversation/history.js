@@ -704,7 +704,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       updateComposer();
       renderApprovals();
       if (initialSelection && latest.backend === "antigravity" && latest.viewKind !== "subagent"
-          && typeof latest.nativeCapabilities?.goal !== "boolean") {
+          && (typeof latest.nativeCapabilities?.goal !== "boolean" || typeof latest.nativeCapabilities?.fork !== "boolean")) {
         ensureAntigravityCommandCatalog?.();
       }
       if (initialSelection && mainPane?.state?.historyInitialized) {
@@ -799,8 +799,12 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         renderSidebar();
       }
       if (method === "thread/settings/updated"
-          && (typeof params?.model === "string" || typeof params?.reasoningEffort === "string")) {
+          && (typeof params?.model === "string" || typeof params?.reasoningEffort === "string"
+            || typeof params?.nativeCapabilities?.fork === "boolean")) {
         rememberThreadDisplay();
+        if (typeof params?.nativeCapabilities?.fork === "boolean" && pane.state?.historyInitialized) {
+          scheduleMessages();
+        }
       }
       if (method === "thread/status/changed") {
         const raw = params?.status?.status || params?.status;

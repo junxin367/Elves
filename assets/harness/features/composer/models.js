@@ -1,6 +1,6 @@
 // 模型目录加载：按实例/协议读取模型目录并广播全部会话面板；选项状态在 options-state.js，当前选择在 model-choice.js，目录查询与 Fast 偏好在 model-catalog.js。
 
-import { updateComposer } from "../../core/actions.js";
+import { scheduleMessages, updateComposer } from "../../core/actions.js";
 import {
   getAllRegisteredConversationPanes, notifyAllPanesModelsUpdated, notifySidePanesModelsUpdated,
   readMainComposerState, readMainSessionState
@@ -15,7 +15,7 @@ import {
 } from "./options-state.js";
 import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogUsable } from "./skill-catalog.js";
 import { scheduleCatalogRefresh } from "./skills.js";
-import { privateInputScope } from "../session/capabilities.js";
+import { privateInputScope, syncAntigravityForkCapability } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import {
   applyCachedModelCatalog, cacheDisplayData, hasPersistentModelCatalogReader,
@@ -39,16 +39,27 @@ export async function loadModels(force = false, { includeAvailable = false, sync
     const memoryCached = peekCachedModelCatalog(contextKey);
     if (memoryCached && current()) {
       applyCachedModelCatalog(memoryCached);
+      const forkSynced = context.backend === "antigravity" && typeof syncAntigravityForkCapability === "function"
+        && syncAntigravityForkCapability(context.instanceId, memoryCached.defaults?.nativeCapabilities?.fork);
       if (!syncFromComposer) {
         updateComposer();
         if (typeof notifyAllPanesModelsUpdated === "function") notifyAllPanesModelsUpdated();
-      } else if (typeof notifySidePanesModelsUpdated === "function") {
-        notifySidePanesModelsUpdated();
+        if (forkSynced && typeof scheduleMessages === "function") scheduleMessages();
+      } else {
+        if (typeof notifySidePanesModelsUpdated === "function") notifySidePanesModelsUpdated();
+        if (forkSynced && typeof scheduleMessages === "function") scheduleMessages();
       }
     }
   }
   // 缓存只保存实例的完整目录；打开选择器复用新鲜目录，过期时才显式读取可用模型。
   if (canReuseLoaded()) {
+    // 切会话 rebind 期间内存目录可能先于 thread 就绪加载，复用早退时补做一次 AGY 原生分支能力同步。
+    const forkSynced = context.backend === "antigravity" && typeof syncAntigravityForkCapability === "function"
+      && syncAntigravityForkCapability(context.instanceId, modelDefaults?.nativeCapabilities?.fork);
+    if (forkSynced) {
+      if (!syncFromComposer) updateComposer();
+      if (typeof scheduleMessages === "function") scheduleMessages();
+    }
     if (catalogNeedsRefresh({ loadedAt: modelsLoadedAt }) && Date.now() >= modelsRetryAt)
       void loadModels(true, { background: true }).catch(() => {});
     scheduleCatalogRefresh();
@@ -88,6 +99,11 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       if (controller?.signal?.aborted || !current()) return [];
       if (cached && !modelsLoadedAt) {
         applyCachedModelCatalog(cached);
+        if (context.backend === "antigravity" && typeof syncAntigravityForkCapability === "function"
+            && syncAntigravityForkCapability(context.instanceId, cached.defaults?.nativeCapabilities?.fork)
+            && typeof scheduleMessages === "function") {
+          scheduleMessages();
+        }
         if (canReuseLoaded()) {
           triggerBackgroundRefresh = catalogNeedsRefresh({ loadedAt: modelsLoadedAt }) && Date.now() >= modelsRetryAt;
           return models;
@@ -136,6 +152,11 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       fastModeAvailability: result.fastModeAvailability, fastModelAliases: result.fastModelAliases,
       fastModeOwner: JSON.stringify([scope, context.instanceId, connectionGeneration])
     });
+    if (context.backend === "antigravity" && typeof syncAntigravityForkCapability === "function"
+        && syncAntigravityForkCapability(context.instanceId, result.nativeCapabilities?.fork)
+        && typeof scheduleMessages === "function") {
+      scheduleMessages();
+    }
     setModelsLoadedAt(Date.now());
     setModelsRetryAt(result.fastModeAvailability?.available === null ? modelsLoadedAt + catalogRetryMs : 0);
     setModelLoadError("");

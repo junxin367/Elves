@@ -58,7 +58,7 @@ import { editingQueuedMessage } from "../queue/state.js";
 import { threadSentMessageEditAllowed } from "../session/action-capabilities.js";
 import {
   activeBackend, claudeThreadId, isActiveThread, normalizeRelatedView, privateInputScope, subagentsEnabled,
-  threadForkAllowed, threadReadOnly
+  threadForkAllowed, threadForkHistoryAllowed, threadReadOnly
 } from "../session/capabilities.js";
 import { relatedSessionView, relatedThreadViews, setRelatedSessionView } from "../session/related-state.js";
 import { syncRelatedSessionLayout } from "../session/related.js";
@@ -446,6 +446,13 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const { suppressedErrorTurnIds, hiddenTurnIds, continuationTurnIds } = typeof computeRetryChainState === "function"
     ? computeRetryChainState(sorted, currentBackend)
     : { suppressedErrorTurnIds: new Set(), hiddenTurnIds: new Set(), continuationTurnIds: new Set() };
+  let lastVisibleTurn = null;
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    if (!hiddenTurnIds.has(sorted[i].id)) {
+      lastVisibleTurn = sorted[i];
+      break;
+    }
+  }
   // Claude 通过原生轮次标记或会话级快照识别；任务展示仍以各轮次自己的 plan 快照为准。
   const claudeSession = sorted.some(turn => turn?._nativeUserId) || Array.isArray(activeSessionPlan);
   loadMessageSkillChoices(sorted.flatMap(turn => turn.items || []), { threadId: activeThreadId, backend: currentBackend });
@@ -556,6 +563,13 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       else if (item.type === "userMessage" || item.type === "agentMessage") {
         const threadId = activeThreadId;
         const paneReadOnly = pane ? pane.isReadOnly() : threadReadOnly(threadId);
+        // 用户要求（2026-12-07）：Antigravity ACP `session/fork` 仅支持从最新进度分支（`forkHistory: false`），
+        // 因此仅在最后一条已结束回复下方提供 ⋯ → 分支到新聊天，较早历史回复不渲染该入口。
+        const forkHistoryAllowed = typeof threadForkHistoryAllowed === "function"
+          ? threadForkHistoryAllowed(threadId)
+          : activeThread?.capabilities?.forkHistory !== false;
+        const turnForkEligible = forkHistoryAllowed
+          || (turn === lastVisibleTurn && turn === lastRealTurn && !isThreadRunning());
         renderMessageActions(node, item, {
           threadId, inActivity,
           readOnly: !allowEdit ? true : (paneReadOnly || !threadSentMessageEditAllowed(threadId)),
@@ -566,7 +580,8 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
           completed: !turnRunning || item.status === "completed",
           turnId: turn.id,
           forkSupported: allowFork && threadForkAllowed(threadId) && !inActivity
-            && ["completed", "failed", "interrupted"].includes(turn.status),
+            && ["completed", "failed", "interrupted"].includes(turn.status)
+            && turnForkEligible,
           forkDisabled: !allowFork ? true : (!forkAvailable(threadId) || !!editingMessage || !!editingQueuedMessage)
         }, {
           icon,

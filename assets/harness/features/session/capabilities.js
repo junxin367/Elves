@@ -117,11 +117,47 @@ export function temporarySideThread() {
   return serviceSideThread() && readMainSessionState().thread.ephemeral !== false;
 }
 export function threadForkAllowed(id = readMainSessionState().selectedId) {
-  // 用户要求不支持的侧边直接移除分支入口；能力必须来自当前持久 Codex 主会话（Antigravity ACP 不支持 session/fork）。
-  return !!id && !readMainSessionState().creating && readMainSessionState().thread?.id === id && !isClaude() && !isAntigravity() && !threadReadOnly(id)
+  // 用户要求（2026-12-07）：支持持久 Codex 与宣告了 ACP `session/fork` 能力的 Antigravity 主会话；
+  // Claude、侧边会话、只读设备及子智能体仍移除分支入口。
+  return !!id && !readMainSessionState().creating && readMainSessionState().thread?.id === id && !isClaude() && !threadReadOnly(id)
     && readMainSessionState().thread.capabilities?.forkThread === true && readMainSessionState().thread.ephemeral !== true
     && !["side", "subagent"].includes(readMainSessionState().thread.viewKind) && !normalizeRelatedView(relatedThreadViews.get(id), id)
     && relatedSessionView?.threadId !== id;
+}
+export function threadForkHistoryAllowed(id = readMainSessionState().selectedId) {
+  // 用户要求（2026-12-07）：Antigravity ACP 仅支持从最新进度分支（服务端声明 `forkHistory: false`），
+  // 较早历史回复不提供分支入口；Codex 保持支持任意已结束历史轮次分支。
+  const thread = readMainSessionState().thread;
+  return thread?.id === id && thread.capabilities?.forkHistory !== false;
+}
+export function syncAntigravityForkCapability(instanceId, supported) {
+  if (typeof supported !== "boolean") return false;
+  const main = readMainSessionState();
+  const thread = main.thread;
+  if (!thread || main.creating || thread.backend !== "antigravity" || thread.viewKind === "subagent") return false;
+  if (instanceId && thread.instanceId && thread.instanceId !== instanceId) return false;
+  const hasNativeId = typeof thread.nativeId === "string" && thread.nativeId !== "";
+  const nextFork = supported && hasNativeId;
+  if (thread.nativeCapabilities?.fork === supported && thread.capabilities?.forkThread === nextFork) return false;
+  const patch = {
+    nativeCapabilities: { ...(thread.nativeCapabilities || {}), fork: supported },
+    capabilities: { ...(thread.capabilities || {}), forkThread: nextFork }
+  };
+  let updated = false;
+  if (typeof getConversationPanesForThread === "function") {
+    for (const pane of getConversationPanesForThread(thread.id, { includeMain: true })) {
+      if (pane?.mode !== "main" || pane.state?.thread?.id !== thread.id) continue;
+      if (typeof pane.patchThread === "function") {
+        // 经统一单源 patchThread 增量写入 state.thread 与 liveStore.thread，防止后续 SSE pullStateFromLiveStore 冲掉新探测的分支能力。
+        pane.patchThread(patch, { threadId: thread.id, syncLive: true, broadcast: false });
+      } else {
+        pane.state.thread = { ...thread, ...patch };
+        pane.syncLiveStore?.({ broadcast: false });
+      }
+      updated = true;
+    }
+  }
+  return updated;
 }
 export function threadOwnedElsewhere(id = readMainSessionState().selectedId) {
   // 用户要求 Claude 与 Codex 一样：会话被别的应用（终端里的 claude、旧版 Elves 的后台任务等）持有时，

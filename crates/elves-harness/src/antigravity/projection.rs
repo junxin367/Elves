@@ -227,6 +227,18 @@ pub(crate) fn supports_prompt_steering(init: &Value) -> bool {
     (major, minor) >= (1, 5)
 }
 
+/// 判断 `agy acp` 在 `initialize` 握手中是否宣告了标准 ACP `session/fork` 能力（`sessionCapabilities.fork`）。
+/// 只依据官方协议宣告判断，不按版本号猜测，旧版 CLI 未宣告时自动关闭分支入口。
+pub(crate) fn supports_session_fork(init: &Value) -> bool {
+    let caps = &init["agentCapabilities"];
+    let session_caps = caps
+        .get("sessionCapabilities")
+        .or_else(|| caps.get("session_capabilities"));
+    session_caps
+        .and_then(|s| s.get("fork"))
+        .is_some_and(|v| v.is_object() || v.as_bool() == Some(true))
+}
+
 /// 从 ACP `session/new` 或 `session/load` 的 `configOptions` 与 `models` 构造 Elves 模型目录。
 pub(crate) fn normalize_models_from_setup(setup: &Value) -> Value {
     let config_options = setup["configOptions"]

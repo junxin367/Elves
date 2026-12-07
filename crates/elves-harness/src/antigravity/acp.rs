@@ -827,6 +827,28 @@ impl AcpClient {
         .await
     }
 
+    /// 标准 ACP `session/fork`：从源会话当前最新进度创建独立新会话（原会话与工作区文件不变）。
+    /// 该请求会实际创建原生会话并落盘：写入后发生超时（504）或断连（503）必须标记 `outcome_unknown = true`，
+    /// 防止可靠回执误判为“未发送失败”并放行前端重复创建分支；明确的 JSON-RPC 拒绝与写前失败保持 `outcome_unknown = false`。
+    pub(crate) async fn session_fork(
+        &self,
+        session_id: &str,
+        cwd: &str,
+    ) -> anyhow::Result<Value> {
+        let result = self
+            .request_with_timeout(
+                "session/fork",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": cwd,
+                    "mcpServers": [],
+                }),
+                Some(RPC_TIMEOUT),
+            )
+            .await;
+        result.map_err(map_mutating_rpc_error)
+    }
+
     pub(crate) async fn session_close(&self, session_id: &str) -> anyhow::Result<Value> {
         self.request_with_timeout(
             "session/close",
@@ -897,29 +919,36 @@ impl AcpClient {
         .await;
         crate::send_timing::checkpoint("agy_prompt_completed", json!({"ok":result.is_ok()}));
         // 写入后连接中断不能等同于未发送。保留未知回执，阻止队列自动重发同一消息。
-        result.map_err(|failure| {
-            // 用户要求只展示原生最终提示；明确的 RPC 拒绝不是断线，不能按映射后的 503 标成送达未知。
-            if failure.is::<AcpRpcFailure>() {
-                return failure;
-            }
-            if let Some(dispatch) = failure.downcast_ref::<crate::service_transport::DispatchFailure>() {
-                let mut mapped = ApiError::new(503, failure.to_string());
-                mapped.outcome_unknown = dispatch.dispatched;
-                return mapped.into();
-            }
-            if let Some(api) = failure.downcast_ref::<ApiError>().filter(|e| matches!(e.code, 503 | 504)) {
-                let mut mapped = api.clone();
-                mapped.outcome_unknown = true;
-                return mapped.into();
-            }
-            failure
-        })
+        result.map_err(map_mutating_rpc_error)
     }
 
     pub(crate) async fn session_cancel(&self, session_id: &str) -> anyhow::Result<()> {
         self.notify("session/cancel", json!({ "sessionId": session_id }))
             .await
     }
+}
+
+/// 将有副作用 ACP RPC（`session/prompt`、`session/fork`）的传输异常映射为准确的 `outcome_unknown` 语义：
+/// 明确的原生 JSON-RPC 拒绝与写前失败（`dispatched == false`）保持 `outcome_unknown = false`；
+/// 写后断连或超时（`dispatched == true` / 503 / 504）可能已落盘生效，标记 `outcome_unknown = true` 阻止重复提交。
+fn map_mutating_rpc_error(failure: anyhow::Error) -> anyhow::Error {
+    if failure.is::<AcpRpcFailure>() {
+        return failure;
+    }
+    if let Some(dispatch) = failure.downcast_ref::<crate::service_transport::DispatchFailure>() {
+        let mut mapped = ApiError::new(503, failure.to_string());
+        mapped.outcome_unknown = dispatch.dispatched;
+        return mapped.into();
+    }
+    if let Some(api) = failure
+        .downcast_ref::<ApiError>()
+        .filter(|e| matches!(e.code, 503 | 504))
+    {
+        let mut mapped = api.clone();
+        mapped.outcome_unknown = true;
+        return mapped.into();
+    }
+    failure
 }
 
 #[derive(Debug)]

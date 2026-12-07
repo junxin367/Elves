@@ -1876,7 +1876,10 @@ impl HarnessController {
             && payload["backend"] != "antigravity"
             && !payload["instanceId"]
                 .as_str()
-                .is_some_and(|id| id.starts_with("claude:") || id.starts_with("antigravity:"));
+                .is_some_and(|id| id.starts_with("claude:") || id.starts_with("antigravity:"))
+            && !payload["threadId"].as_str().is_some_and(|id| {
+                claude::Claude::owns_id(id) || antigravity::Antigravity::owns_id(id)
+            });
         let creation_mode = codex_creation
             .then(|| payload.get("permissionMode").cloned())
             .flatten();
@@ -3493,6 +3496,17 @@ impl HarnessController {
                             },
                         );
                         json!({"ok":false,"outcomeUnknown":true,"message":message})
+                    } else if action == "forkThread" {
+                        // 分支创建属于有副作用的创建操作：结果未确认时明确提示核对会话列表、不要重复创建，不套用通用“不要重复发送”。
+                        let detail = error
+                            .downcast_ref::<ApiError>()
+                            .map(|error| format!("：{}", error.message))
+                            .unwrap_or_default();
+                        json!({
+                            "ok": false,
+                            "outcomeUnknown": true,
+                            "message": format!("分支创建结果尚未确认{detail}，请核对会话列表，不要重复创建"),
+                        })
                     } else if action == "stop" {
                         // 停止可以重复提交，没有重复执行的风险：如实说明没有得到确认并允许再点一次。
                         // 不能沿用“请查看原生会话”——那是让用户替 Harness 去原生客户端核对结果。

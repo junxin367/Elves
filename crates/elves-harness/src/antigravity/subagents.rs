@@ -3242,6 +3242,7 @@ impl Antigravity {
             "compact": false,
             "sessionPermissions": false,
             "forkThread": false,
+            "forkHistory": false,
         });
         let subagent_active = resolved.status == "active";
         let subagent_status = json!({ "type": if subagent_active { "active" } else { "idle" } });
@@ -3286,6 +3287,12 @@ impl Antigravity {
             "requestsKnown": true,
             "requestsEpoch": self.epoch,
             "requestsRevision": 0,
+            "forkedFrom": Value::Null,
+            "nativeCapabilities": {
+                "goal": false,
+                "compact": false,
+                "fork": false,
+            },
             "capabilities": capabilities,
         });
         for (key, value) in overrides.as_object().unwrap() {
@@ -3778,6 +3785,8 @@ mod tests {
                 token_usage: Value::Null,
                 goal: Value::Null,
                 supports_native_goal: None,
+                supports_native_fork: None,
+                forked_from: None,
                 remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                 // 模拟父会话正在执行中，使 mid-turn 的 active_child 呈现 active 状态
                 active_turn_id: Some("agy-turn-live".to_owned()),
@@ -4197,6 +4206,8 @@ mod tests {
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-live".to_owned()),
                     passive_wakeup: Default::default(),
@@ -4505,6 +4516,8 @@ mod tests {
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-live".to_owned()),
                     passive_wakeup: Default::default(),
@@ -4890,6 +4903,8 @@ mod tests {
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: None,
                     passive_wakeup: Default::default(),
@@ -5080,6 +5095,8 @@ mod tests {
                     token_usage: Value::Null,
                     goal: Value::Null,
                     supports_native_goal: None,
+                    supports_native_fork: None,
+                    forked_from: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: None,
                     passive_wakeup: Default::default(),
