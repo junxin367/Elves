@@ -4,12 +4,13 @@ import { canonicalSkillPathKey, resolveMessageSkillPath } from "../../skill-path
 import { loadPaneSkillChoices, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { connected, session } from "../../core/state.js";
+import { resolveSessionSkillList } from "../composer/composer-rules.js";
 import { skillVisibleName } from "../composer/prompt-editor.js";
 import {
   globalSkillChoices, messageSkillLoadScope, setMessageSkillLoadScope, skillCatalogUsable,
   skillCatalogs, skillChoices, skillScope, skillScopeKey
 } from "../composer/skill-catalog.js";
-import { isAntigravity, isClaude, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, isAntigravity, isClaude, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 import { syncSideThreadUnread } from "../session/related-state.js";
 import { sessionMenu } from "../shell-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
@@ -112,25 +113,16 @@ export function userMessageHasSkills(item) {
 const paneSkillLoadScopes = new Set();
 export function userMessageSkillOptions(item, threadId = readMainSessionState().selectedId) {
   if (!userMessageHasSkills(item)) return {};
-  const scope = `thread:${threadId}`;
-  let catalog = [];
-  if (skillScope === scope) {
-    catalog = skillChoices;
-  } else if (typeof skillCatalogs !== "undefined") {
-    const key = typeof skillScopeKey === "function" ? skillScopeKey(scope) : scope;
-    const record = skillCatalogs.get(key);
-    if (record && Array.isArray(record.data)) {
-      if (["claude", "antigravity"].includes(record.backend)) {
-        catalog = record.data;
-      } else {
-        const globals = typeof globalSkillChoices !== "undefined" && Array.isArray(globalSkillChoices) ? globalSkillChoices : [];
-        const allowedGlobals = Array.isArray(record.globalPaths) ? new Set(record.globalPaths) : null;
-        catalog = [...(allowedGlobals ? globals.filter(skill => allowedGlobals.has(skill.path)) : globals), ...record.data];
-      }
-    } else if (typeof globalSkillChoices !== "undefined" && Array.isArray(globalSkillChoices)) {
-      catalog = globalSkillChoices;
-    }
-  }
+  // 与 loadMessageSkillChoices 保持一致：Claude/Antigravity 历史消息（含无 threadId 时活跃非 Codex 后端）绝不借用 Codex 目录或全局 Skill，防跨后端串味。
+  if (threadId ? (claudeThreadId(threadId) || antigravityThreadId(threadId)) : (isClaude() || isAntigravity())) return {};
+  const scope = threadId ? `thread:${threadId}` : "";
+  const catalog = scope ? resolveSessionSkillList(scope, {
+    skillScope,
+    skillChoices,
+    skillCatalogs: typeof skillCatalogs !== "undefined" ? skillCatalogs : null,
+    globalSkillChoices: typeof globalSkillChoices !== "undefined" ? globalSkillChoices : [],
+    skillScopeKey: typeof skillScopeKey === "function" ? skillScopeKey : value => value
+  }) : [];
   const byPath = new Map();
   for (const skill of catalog) {
     const path = messageSkillPath(skill?.path);

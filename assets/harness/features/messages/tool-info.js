@@ -3,7 +3,7 @@
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { skillVisibleName } from "../composer/prompt-editor.js";
-import { skillChoices } from "../composer/skill-catalog.js";
+import { readSkillsForScope, skillChoices, skillScope } from "../composer/skill-catalog.js";
 
 export function commandText(item) {
   return [...item.commandActions || []].reverse().find(action => typeof action.command === "string"
@@ -15,7 +15,10 @@ function skillPathInfo(value, displayName = "") {
   const path = value.trim(), normalized = path.replace(/\\/g, "/");
   const match = normalized.match(/(?:^|\/)skills\/(?:[^/]+\/)*([^/]+)\/SKILL\.md$/i);
   if (!match) return null;
-  const catalog = skillChoices.find(skill => typeof skill?.path === "string"
+  const skills = typeof readSkillsForScope === "function" && skillScope
+    ? readSkillsForScope(skillScope)
+    : skillChoices;
+  const catalog = skills.find(skill => typeof skill?.path === "string"
     && skill.path.replace(/\\/g, "/").toLocaleLowerCase() === normalized.toLocaleLowerCase());
   const name = String(displayName || (catalog ? skillVisibleName(catalog) : "") || skillVisibleName({ name: match[1] })).trim()
     .replace(/\s+(?:skill|技能)$/i, "");

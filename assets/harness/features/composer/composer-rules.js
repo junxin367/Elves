@@ -916,7 +916,8 @@ export function resolveSessionSkillList(scope, {
   skillScopeKey = value => value
 } = {}) {
   if (!scope) return Array.isArray(globalSkillChoices) ? globalSkillChoices : [];
-  if (skillScope === scope && Array.isArray(skillChoices) && skillChoices.length) return skillChoices;
+  // 单一真相源：优先读取共享 skillCatalogs，避免主面板平行镜像 skillChoices 过时时遮挡最新目录；
+  // 仅当共享目录尚无记录时，兼容回退调用方传入的 skillChoices（如未填充 skillCatalogs 的既有测试夹具）。
   const record = skillCatalogs?.get?.(skillScopeKey(scope));
   if (record && Array.isArray(record.data)) {
     if (["claude", "antigravity"].includes(record.backend)) return record.data;
@@ -926,8 +927,41 @@ export function resolveSessionSkillList(scope, {
       : [];
     return [...globals, ...record.data];
   }
+  if (skillScope === scope && Array.isArray(skillChoices) && skillChoices.length) return skillChoices;
   if (scope.startsWith("claude:") || scope.startsWith("antigravity:")) return [];
   return Array.isArray(globalSkillChoices) ? globalSkillChoices : [];
+}
+
+// 显式 `/` 菜单视图状态机（idle | loading | ready | error）：
+// 统一由显式状态对象驱动渲染，不再反向读写 DOM dataset 属性或到处传递 preserveError 补丁标记。
+export function deriveSlashMenuViewState(prev, {
+  queryKey = "",
+  hasEntries = false,
+  hasSkills = false,
+  catalogUsable = false,
+  catalogPending = false,
+  explicitError = "",
+  reason = "interactive"
+} = {}) {
+  if (!queryKey) return { phase: "idle", queryKey: "", errorMessage: "" };
+  const prevState = prev && typeof prev === "object" ? prev : { phase: "idle", queryKey: "", errorMessage: "" };
+  const normalizedError = typeof explicitError === "string" ? explicitError : "";
+  const isPassive = reason === "passive";
+  const keepPrevError = !normalizedError && isPassive
+    && prevState.phase === "error" && prevState.queryKey === queryKey
+    && !catalogUsable && !catalogPending;
+  const effectiveError = normalizedError || (keepPrevError ? (prevState.errorMessage || "读取 Skill 列表失败") : "");
+  if (effectiveError) {
+    return { phase: "error", queryKey, errorMessage: effectiveError };
+  }
+  const loading = !catalogUsable && catalogPending;
+  if (loading && !hasSkills) {
+    return { phase: "loading", queryKey, errorMessage: "" };
+  }
+  if (!hasEntries && !loading) {
+    return { phase: "idle", queryKey: "", errorMessage: "" };
+  }
+  return { phase: "ready", queryKey, errorMessage: "" };
 }
 
 export function classifyInlineSendFailure(action, threadId, error) {

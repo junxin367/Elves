@@ -22,14 +22,14 @@ import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported, claudeCompactMenuVisible } from "../session/action-capabilities.js";
 import {
-  backendCapability, claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread
+  claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread
 } from "../session/capabilities.js";
-import { sessionInstanceEnabled, threadInstanceConfirmed } from "../session/instances.js";
+import { sessionInstanceEnabled } from "../session/instances.js";
 import { threadDeletionLocked } from "../sidebar/deletion-state.js";
 import { claudeUsageState, closeClaudeUsageTip } from "./claude-usage.js";
 import {
-  SLASH_COMMAND_ALIASES, buildComposerAddMenuOptions, evaluateSlashSuppression,
-  fitFloatingModelMenu, readSlashQuery, recordSlashSuppression, resolveSessionSkillContext,
+  SLASH_COMMAND_ALIASES, buildComposerAddMenuOptions, deriveSlashMenuViewState,
+  evaluateSlashSuppression, fitFloatingModelMenu, readSlashQuery, recordSlashSuppression,
   resolveSessionSkillList, scoreSlashCandidate, supportedModelEffortsFor, supportsSessionGoalComposer
 } from "./composer-rules.js";
 import { scheduledMessageDrafts } from "./drafts.js";
@@ -49,6 +49,7 @@ import {
   compactCommandIcon, globalSkillChoices, goalComposerIcon, promptOptimizationCommandIcon,
   skillCatalogPending, skillCatalogUsable, skillCatalogs, skillChoices, skillScope, skillScopeKey
 } from "./skill-catalog.js";
+import { isSkillTargetWritable, resolveSkillTargetContext } from "./skill-context.js";
 import { ensureAntigravityCommandCatalog, syncPaneSkills } from "./skills.js";
 
 export function createSessionMenuController({
@@ -180,6 +181,10 @@ export function createSessionMenuController({
     pendingComposedSlash = null;
   }
 
+  // `/` 菜单显式视图状态机（idle | loading | ready | error）：由 deriveSlashMenuViewState 驱动，
+  // DOM dataset.state 仅作单向只读镜像输出，不再从 DOM 反读业务状态或传递 preserveError 补丁。
+  let skillMenuViewState = { phase: "idle", queryKey: "", errorMessage: "" };
+
   function closeSessionModelMenu() {
     if (modelMenu.hidden) return;
     if (modelMenu.hasAttribute("popover") && modelMenu.matches?.(":popover-open")) modelMenu.hidePopover();
@@ -193,10 +198,10 @@ export function createSessionMenuController({
 
   function closeSessionSkillMenu() {
     skillIndex = 0;
+    skillMenuViewState = { phase: "idle", queryKey: "", errorMessage: "" };
     if (skillMenu.dataset) {
       delete skillMenu.dataset.query;
       delete skillMenu.dataset.state;
-      delete skillMenu.dataset.errorMessage;
     }
     if (skillMenu.hidden) return;
     skillMenu.inert = true;
@@ -551,24 +556,14 @@ export function createSessionMenuController({
 
   // ---- 斜杠与 Skill 菜单 ----
   function resolveSkillCatalogTarget() {
-    const id = currentThreadId();
-    const backend = activePaneBackend();
-    const instanceId = activePaneInstanceId();
-    if (creatingNow()) {
-      const projectId = projectSelect?.value || "";
-      const baseScope = projectId ? `project:${projectId}` : (backendCapability("projectlessCreation") ? "projectless" : "");
-      if (!baseScope) return null;
-      const payload = { projectId };
-      if (backend !== "claude" && backend !== "antigravity") return { scope: baseScope, payload };
-      return instanceId ? { scope: `${backend}:${instanceId}:${baseScope}`, payload: { ...payload, backend, instanceId } } : null;
-    }
-    if (!id) return null;
-    if (["claude", "antigravity"].includes(backend)
-        && typeof threadInstanceConfirmed === "function"
-        && !threadInstanceConfirmed(id, backend, activeThread())) {
-      return null;
-    }
-    return resolveSessionSkillContext(id, backend, instanceId);
+    return resolveSkillTargetContext({
+      creating: creatingNow(),
+      threadId: currentThreadId(),
+      thread: activeThread(),
+      backend: activePaneBackend(),
+      instanceId: activePaneInstanceId(),
+      projectId: projectSelect?.value || ""
+    });
   }
 
   function commandCapabilityContext() {
@@ -854,36 +849,50 @@ export function createSessionMenuController({
   }
 
   // 用户要求 Slash 复用菜单视觉时仍由编辑器持有焦点，不能通过菜单按钮抢走光标。
-  function renderSessionSkillMenu(errorMessage = "", { query: providedQuery, promptText: providedPromptText, ensureActiveVisible = false, preserveError = false } = {}) {
+  function renderSessionSkillMenu(errorMessage = "", {
+    query: providedQuery,
+    promptText: providedPromptText,
+    ensureActiveVisible = false,
+    reason = "interactive",
+    preserveError = false
+  } = {}) {
     if (isSlashContextBlocked()) { closeSessionSkillMenu(); return; }
     const activeState = providedQuery !== undefined
       ? { query: providedQuery, promptText: providedPromptText }
       : readActiveSlashState();
     const { query, promptText } = activeState;
     const entries = query ? collectSlashEntriesForQuery(query, promptText) : [];
+    const skills = entries.filter(e => e.type === "skill");
+    const commands = entries.filter(e => e.type !== "skill");
     const skillCtx = query ? resolveSkillCatalogTarget() : null;
     // 将查询起点纳入 queryKey，避免光标在正文两处相同 `/open` 之间切换时沿用旧高亮与滚动位置。
     const queryKey = query ? `${query.start}:${String(query.raw ?? query.query ?? "").trim()}` : "";
-    // 用户要求 Skill 缓存优先且静默更新：有可用缓存（含后台静默刷新）时绝不显示加载占位；
+    const catalogUsable = Boolean(skillCtx && skillCatalogUsable(skillCtx.scope));
+    const catalogPending = Boolean(
+      skillCtx && typeof skillCatalogPending === "function" && skillCatalogPending(skillCtx.scope)
+    );
+    const prevState = skillMenu.hidden === false
+      ? skillMenuViewState
+      : { phase: "idle", queryKey: "", errorMessage: "" };
+    // 用户要求 Skill 缓存优先且静默更新：有可用缓存（含后台静默刷新）时绝不进入 loading 阶段；
     // 仅在首次完全无可用缓存且冷加载真正在途时展示轻量读取提示，避免输入 /关键词 时菜单被提前关闭。
-    const skillsLoading = Boolean(
-      !errorMessage && skillCtx && !skillCatalogUsable(skillCtx.scope)
-      && typeof skillCatalogPending === "function" && skillCatalogPending(skillCtx.scope)
-    );
-    const effectiveError = errorMessage || (
-      preserveError && skillMenu.hidden === false
-      && skillMenu.dataset?.state === "error" && skillMenu.dataset?.query === queryKey
-      && (!skillCtx || (!skillCatalogUsable(skillCtx.scope) && !skillsLoading))
-        ? (skillMenu.dataset.errorMessage || "读取 Skill 列表失败")
-        : ""
-    );
-    if (!query || (!entries.length && !effectiveError && !skillsLoading)) { closeSessionSkillMenu(); return; }
+    const nextViewState = deriveSlashMenuViewState(prevState, {
+      queryKey,
+      hasEntries: entries.length > 0,
+      hasSkills: skills.length > 0,
+      catalogUsable,
+      catalogPending,
+      explicitError: errorMessage,
+      reason: preserveError ? "passive" : reason
+    });
+    if (nextViewState.phase === "idle") { closeSessionSkillMenu(); return; }
     closePopup();
     if (contextUsageTip?.trigger === contextInfoBtn) closeContextUsageTip();
     if (capabilities.claudeUsage === true && claudeUsageState?.tip) closeClaudeUsageTip();
     closeSessionModelMenu();
     const wasHidden = skillMenu.hidden !== false;
-    const queryChanged = wasHidden || skillMenu.dataset?.query !== queryKey;
+    const queryChanged = wasHidden || prevState.queryKey !== queryKey;
+    skillMenuViewState = nextViewState;
     const prevList = skillMenu.querySelector?.(".skill-options") || null;
     const prevFooter = skillMenu.querySelector?.(".skill-menu-footer") || null;
     const scrollTop = queryChanged ? 0 : (prevList?.scrollTop || 0);
@@ -893,8 +902,6 @@ export function createSessionMenuController({
     if (queryChanged) skillIndex = 0;
     clampSlashIndex(entries);
     const active = entries[skillIndex]?.enabled ? skillIndex : -1;
-    const skills = entries.filter(e => e.type === "skill");
-    const commands = entries.filter(e => e.type !== "skill");
     const list = createMenuGroup("", "skill-options");
     let activeNode = null;
     const appendOption = (entry, idx, container) => {
@@ -925,26 +932,17 @@ export function createSessionMenuController({
       node.onmousedown = event => event.preventDefault();
       container.append(node);
     };
-    if (effectiveError) {
-      list.append(createMenuEmpty(effectiveError, "popover-empty"));
-      if (skillMenu.dataset) {
-        skillMenu.dataset.state = "error";
-        skillMenu.dataset.errorMessage = effectiveError;
-      }
-    } else if (skillsLoading && !skills.length) {
+    if (nextViewState.phase === "error") {
+      list.append(createMenuEmpty(nextViewState.errorMessage, "popover-empty"));
+      if (skillMenu.dataset) skillMenu.dataset.state = "error";
+    } else if (nextViewState.phase === "loading") {
       list.append(createMenuEmpty("正在读取 Skill…", "popover-empty"));
-      if (skillMenu.dataset) {
-        skillMenu.dataset.state = "loading";
-        delete skillMenu.dataset.errorMessage;
-      }
+      if (skillMenu.dataset) skillMenu.dataset.state = "loading";
     } else {
       if (!skills.length && !commands.length) {
         list.append(createMenuEmpty("没有匹配的可用 Skill", "popover-empty"));
       }
-      if (skillMenu.dataset) {
-        delete skillMenu.dataset.state;
-        delete skillMenu.dataset.errorMessage;
-      }
+      if (skillMenu.dataset) delete skillMenu.dataset.state;
     }
     for (const entry of skills) appendOption(entry, entries.indexOf(entry), list);
     const parts = [list];
@@ -1012,13 +1010,13 @@ export function createSessionMenuController({
     if (event.key === "ArrowDown") {
       event.preventDefault();
       moveSlashIndex(entries, 1);
-      renderSessionSkillMenu("", { ...active, ensureActiveVisible: true, preserveError: true });
+      renderSessionSkillMenu("", { ...active, ensureActiveVisible: true, reason: "passive" });
       return true;
     }
     if (event.key === "ArrowUp") {
       event.preventDefault();
       moveSlashIndex(entries, -1);
-      renderSessionSkillMenu("", { ...active, ensureActiveVisible: true, preserveError: true });
+      renderSessionSkillMenu("", { ...active, ensureActiveVisible: true, reason: "passive" });
       return true;
     }
     if (entries[skillIndex]?.enabled) {
@@ -1109,8 +1107,8 @@ export function createSessionMenuController({
       return;
     }
     const skillCtx = resolveSkillCatalogTarget();
-    if (skillCtx && !skillCatalogUsable(skillCtx.scope)) {
-      void loadPaneSkillChoices(skillCtx.scope, skillCtx.payload).catch(() => {});
+    if (skillCtx && typeof syncPaneSkills === "function") {
+      syncPaneSkills(skillCtx.scope, skillCtx.payload, { interactive: true });
     }
   }
 
@@ -1138,9 +1136,10 @@ export function createSessionMenuController({
   };
 
   function syncPaneSkillCatalog() {
-    if (!capabilities.fixedThread || !capabilities.writable || isDisposed() || !pane.visible || isReadOnly()) return;
+    if (!capabilities.fixedThread || !capabilities.writable || isDisposed() || !pane.visible) return;
     const id = currentThreadId();
     if (!id) return;
+    if (!isSkillTargetWritable({ creating: false, threadId: id, thread: activeThread(), pane, readOnly: isReadOnly() })) return;
     const skillCtx = resolveSkillCatalogTarget();
     if (skillCtx && typeof syncPaneSkills === "function") {
       syncPaneSkills(skillCtx.scope, skillCtx.payload);
@@ -1191,12 +1190,8 @@ export function createSessionMenuController({
         updateSessionSkillMenu();
         return;
       }
-      if (skillMenu.dataset?.state === "error" && targetScope && !skillCatalogUsable(targetScope)
-          && !(typeof skillCatalogPending === "function" && skillCatalogPending(targetScope))) {
-        return;
-      }
       if (!skillMenu.hidden || active.query) {
-        renderSessionSkillMenu("", active);
+        renderSessionSkillMenu("", { ...active, reason: "passive" });
       }
     },
     dispose

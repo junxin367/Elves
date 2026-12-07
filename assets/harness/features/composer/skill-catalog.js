@@ -4,13 +4,14 @@ import { element } from "../../ui/dom.js";
 import { icon, promptOptimizationIcon } from "../../ui/icons.js";
 import { getConversationPanesForThread, getMainPaneComposer, readMainSessionState } from "../../core/pane-registry.js";
 import { sidebar } from "../../core/state.js";
-import { SLASH_COMMAND_ALIASES, scoreSlashCandidate } from "./composer-rules.js";
+import { SLASH_COMMAND_ALIASES, resolveSessionSkillList, scoreSlashCandidate } from "./composer-rules.js";
 
 export const catalogCacheMs = 60 * 60 * 1000;
 export const catalogRefreshAheadMs = 5 * 60 * 1000, catalogRetryMs = 60 * 1000;
 export const catalogFallbackMs = 7 * 24 * 60 * 60 * 1000;
 export const skillCatalogs = new Map(), skillScopeAliases = new Map(), skillCatalogRequests = new Map();
 export const skillCatalogHydrating = new Map();
+export const skillCatalogPendingPromotions = new Set();
 export const skillCatalogRetryAt = new Map();
 // 用户要求减少无效请求：目录读取连续失败时按次数退避重试（catalogRetryMs 起逐次翻倍，30 分钟封顶），
 // 成功、用户显式刷新或目录失效后归零。以前固定每分钟重试，会话已读不到时会一直请求服务端并在日志里留下失败记录
@@ -166,11 +167,29 @@ export function skillCatalogNeedsRefresh(scope) {
   return !skillCatalogFresh(scope) || catalogNeedsRefresh(skillCatalogs.get(skillScopeKey(scope)))
     || !isolatedSkillBackend(scope) && catalogNeedsRefresh({ loadedAt: globalSkillsLoadedAt });
 }
+export function projectSkillCatalogRecord(record, globals = globalSkillChoices) {
+  if (!record || !Array.isArray(record.data)) return [];
+  if (["claude", "antigravity"].includes(record.backend)) return [...record.data];
+  const allowedGlobals = Array.isArray(record.globalPaths) ? new Set(record.globalPaths) : null;
+  const list = Array.isArray(globals) ? globals : [];
+  return [...(allowedGlobals ? list.filter(skill => allowedGlobals.has(skill.path)) : list), ...record.data];
+}
+export function readSkillsForScope(scope, { fallbackScope = skillScope, fallbackChoices = skillChoices } = {}) {
+  return resolveSessionSkillList(scope, {
+    skillScope: fallbackScope,
+    skillChoices: fallbackChoices,
+    skillCatalogs,
+    globalSkillChoices,
+    skillScopeKey
+  });
+}
 export function skillCatalogPending(scope) {
   if (!scope) return false;
   const key = skillScopeKey(scope);
-  if (skillCatalogRequests.has(key)) return true;
-  if (typeof skillCatalogHydrating !== "undefined" && skillCatalogHydrating.has(key)) return true;
+  const contextKey = `context:${scope}`;
+  if (skillCatalogRequests.has(key) || (contextKey !== key && skillCatalogRequests.has(contextKey))) return true;
+  if (typeof skillCatalogHydrating !== "undefined"
+      && (skillCatalogHydrating.has(key) || (contextKey !== key && skillCatalogHydrating.has(contextKey)))) return true;
   if (skillLoading?.scope) {
     return skillLoading.scope === scope || skillScopeKey(skillLoading.scope) === key;
   }

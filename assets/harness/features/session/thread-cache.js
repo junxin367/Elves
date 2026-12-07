@@ -4,15 +4,18 @@ import { $ } from "../../ui/dom.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
+import { createTimestampedMemoryCache } from "../composer/catalog-resource.js";
 import {
   modelCatalogCacheVersion, modelsPromise, setModelDefaults, setModelLoadError, setModels,
   setModelsLoadedAt, setModelsPromise, setModelsRetryAt, setModelsScope
 } from "../composer/options-state.js";
 import {
   catalogFallbackMs, catalogUsable, setAppliedGlobalSkills, setAppliedSkillCatalog, setGlobalSkillChoices, setGlobalSkillEpoch,
-  setGlobalSkillsInvalidated, setGlobalSkillsLoadedAt, setSkillCatalogRevision,
-  skillCatalogFailures, skillCatalogHydrating, skillCatalogRequests, skillCatalogRetryAt,
-  skillCatalogRevision, skillCatalogs, skillScopeAliases, stopCatalogRefresh
+  setGlobalSkillsInvalidated, setGlobalSkillsLoadedAt, setMessageSkillLoadScope, setSkillCatalogRevision,
+  setSkillChoices, setSkillLoadVersion, setSkillLoading, setSkillRenderVersion, setSkillScope,
+  skillCatalogFailures, skillCatalogHydrating, skillCatalogPendingPromotions, skillCatalogRequests,
+  skillCatalogRetryAt, skillCatalogRevision, skillCatalogs, skillLoadVersion, skillRenderVersion,
+  skillScopeAliases, stopCatalogRefresh
 } from "../composer/skill-catalog.js";
 import { recentHistoryPage, visibleMessageAnchor } from "../conversation/history-state.js";
 import { normalizeRelatedView, privateInputScope } from "./capabilities.js";
@@ -20,8 +23,7 @@ import { relatedSessionView, relatedThreadViews, threadSubagentCapabilities } fr
 
 export const threadDisplays = new Map();
 export const cachedModelCatalogs = new Map();
-const modelCatalogEvictVersions = new Map();
-let modelCatalogGlobalEvictVersion = 0;
+const modelCatalogMemoryCache = createTimestampedMemoryCache({ store: cachedModelCatalogs });
 export let readScope = null, readGeneration = 0, readingPositionTimer = null;
 export function setReadScope(value) { return readScope = value; }
 export function setReadGeneration(value) { return readGeneration = value; }
@@ -146,40 +148,28 @@ export function peekCachedModelCatalog(contextKey) {
   const owner = privateInputScope(session);
   if (!owner || owner !== readScope || typeof contextKey !== "string" || !contextKey) return null;
   const cacheId = modelCatalogCacheKey(contextKey);
-  const memKey = modelCatalogMemoryKey(owner, cacheId);
-  const saved = cachedModelCatalogs.get(memKey);
-  if (!saved) return null;
-  if (!validModelCatalogSnapshot(saved)) {
-    cachedModelCatalogs.delete(memKey);
-    return null;
-  }
-  return saved;
+  return modelCatalogMemoryCache.peek(modelCatalogMemoryKey(owner, cacheId), validModelCatalogSnapshot);
 }
 export function rememberCachedModelCatalog(contextKey, snapshot, { persist = true, maxAge = catalogFallbackMs } = {}) {
   if (typeof contextKey !== "string" || !contextKey) return;
   const cacheId = modelCatalogCacheKey(contextKey);
   const owner = privateInputScope(session);
   if (owner && owner === readScope && validModelCatalogSnapshot(snapshot)) {
-    cachedModelCatalogs.set(modelCatalogMemoryKey(owner, cacheId), snapshot);
+    modelCatalogMemoryCache.put(modelCatalogMemoryKey(owner, cacheId), snapshot, { force: true });
   }
   if (persist) cacheDisplayData("models", cacheId, snapshot, { maxAge });
 }
 export function removeCachedModelCatalog(scope, targetId) {
   if (!scope || typeof targetId !== "string" || !targetId) return Promise.resolve();
   const cacheId = modelCatalogCacheKey(targetId);
-  const memKey = modelCatalogMemoryKey(scope, cacheId);
-  modelCatalogEvictVersions.set(memKey, (modelCatalogEvictVersions.get(memKey) || 0) + 1);
-  cachedModelCatalogs.delete(memKey);
+  modelCatalogMemoryCache.evict(modelCatalogMemoryKey(scope, cacheId));
   return readCache.remove(scope, "models", cacheId);
 }
 export function clearCachedModelCatalogs(scope, fallbackTargets = []) {
   if (!scope) return Promise.resolve();
-  modelCatalogGlobalEvictVersion++;
-  for (const key of [...cachedModelCatalogs.keys()]) {
-    try {
-      if (JSON.parse(key)[0] === scope) cachedModelCatalogs.delete(key);
-    } catch {}
-  }
+  modelCatalogMemoryCache.evictByPredicate(key => {
+    try { return JSON.parse(key)[0] === scope; } catch { return false; }
+  });
   if (typeof readCache?.invalidate === "function") {
     return readCache.invalidate(scope, "models");
   }
@@ -191,22 +181,15 @@ export function clearCachedModelCatalogs(scope, fallbackTargets = []) {
 export async function readCachedModelCatalog(contextKey) {
   const owner = privateInputScope(session), generation = readGeneration;
   if (!owner || owner !== readScope || typeof contextKey !== "string" || !contextKey) return null;
-  const memoryCached = peekCachedModelCatalog(contextKey);
-  if (memoryCached) return memoryCached;
   const cacheId = modelCatalogCacheKey(contextKey);
-  const memKey = modelCatalogMemoryKey(owner, cacheId);
-  const evictVersion = modelCatalogEvictVersions.get(memKey) || 0;
-  const globalEvictVersion = modelCatalogGlobalEvictVersion;
-  const saved = await optionalCachedRead(readCache.get(owner, "models", cacheId), 50);
-  if (generation !== readGeneration || owner !== readScope || owner !== privateInputScope(session)
-      || (modelCatalogEvictVersions.get(memKey) || 0) !== evictVersion
-      || modelCatalogGlobalEvictVersion !== globalEvictVersion
-      || !validModelCatalogSnapshot(saved)) return null;
-  // 避免慢速后台预热读盘回包覆盖期间已由网络写入内存热缓存的更新鲜目录。
-  const existing = peekCachedModelCatalog(contextKey);
-  if (existing && existing.loadedAt >= saved.loadedAt) return existing;
-  cachedModelCatalogs.set(memKey, saved);
-  return saved;
+  return modelCatalogMemoryCache.readThroughDisk(
+    modelCatalogMemoryKey(owner, cacheId),
+    () => optionalCachedRead(readCache.get(owner, "models", cacheId), 50),
+    {
+      validator: validModelCatalogSnapshot,
+      isCurrent: () => generation === readGeneration && owner === readScope && owner === privateInputScope(session)
+    }
+  );
 }
 // 启动首读与实例列表就绪后静默把各已启用实例的持久模型目录预热进内存热缓存（仅本地只读，不发网络、不阻塞首屏），
 // 使新建会话切到 Claude / Antigravity 时同步帧即可直接展示历史缓存。
@@ -282,20 +265,24 @@ export function clearReadViews() {
   const previousScope = readScope;
   readScope = null; readGeneration++;
   threadDisplays.clear();
-  cachedModelCatalogs.clear();
-  modelCatalogEvictVersions.clear();
-  modelCatalogGlobalEvictVersion++;
+  modelCatalogMemoryCache.clear();
   threadSubagentCapabilities.clear();
   clearTimeout(readingPositionTimer); readingPositionTimer = null;
   skillCatalogs.clear(); skillScopeAliases.clear();
   for (const request of skillCatalogRequests.values()) request?.controller?.abort();
   skillCatalogRequests.clear(); setSkillCatalogRevision(skillCatalogRevision + 1);
   if (typeof skillCatalogHydrating !== "undefined") skillCatalogHydrating.clear();
+  if (typeof skillCatalogPendingPromotions !== "undefined") skillCatalogPendingPromotions.clear();
   if (typeof skillCatalogFailures !== "undefined") skillCatalogFailures.clear();
   skillCatalogRetryAt.clear(); stopCatalogRefresh();
   setGlobalSkillChoices([]); setGlobalSkillsLoadedAt(0);
   setGlobalSkillEpoch(""); setGlobalSkillsInvalidated(false);
   setAppliedSkillCatalog(setAppliedGlobalSkills(null));
+  // 换授权后同步重置主面板 Skill 镜像、加载态与历史消息加载标记，防止授权 B 复用授权 A 已作废的 skillLoading 或回退读到残留 skillChoices。
+  setSkillChoices([]); setSkillScope(""); setSkillLoading(null);
+  setSkillLoadVersion(skillLoadVersion + 1);
+  setSkillRenderVersion(skillRenderVersion + 1);
+  setMessageSkillLoadScope("");
   setModelsRetryAt(0);
   modelsPromise?.controller?.abort();
   setModels([]); setModelsPromise(null); setModelsLoadedAt(0);

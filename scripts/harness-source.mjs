@@ -1364,6 +1364,37 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       if (!Object.hasOwn(context, "sidebar")) context.sidebar = null;
       definitions.push(section("function sidebarSummaryForId(", "function availableSessionInstances("));
     }
+    const catalogResourceHelpers = [
+      "awaitCatalogReplacement", "createTimestampedMemoryCache",
+      "createCatalogBackoff", "createSingleFlightTracker"
+    ];
+    if (catalogResourceHelpers.some(missing)) {
+      const resourceImpl = runInContext(
+        `(() => {\n${moduleText("features/composer/catalog-resource.js")}\nreturn { ${catalogResourceHelpers.join(", ")} };\n})()`,
+        context
+      );
+      for (const name of catalogResourceHelpers) {
+        if (!Object.hasOwn(context, name)) context[name] = resourceImpl[name];
+      }
+    }
+    if (missing("deriveSlashMenuViewState")) {
+      definitions.push(section("function deriveSlashMenuViewState(", "function classifyInlineSendFailure("));
+    }
+    if (missing("projectSkillCatalogRecord")) {
+      definitions.push(section("function projectSkillCatalogRecord(", "function readSkillsForScope("));
+    }
+    if (missing("readSkillsForScope")) {
+      definitions.push(section("function readSkillsForScope(", "function skillCatalogPending("));
+    }
+    const skillContextHelpers = [
+      "isSkillTargetWritable", "resolveSkillTargetContext", "readSkillCatalogRecordForContext"
+    ];
+    if (skillContextHelpers.some(missing)) {
+      if (!Object.hasOwn(context, "resolveSessionSkillContext") && !code.includes("function resolveSessionSkillContext(")) {
+        definitions.push(section("function resolveSessionSkillContext(", "function resolveSessionSkillList("));
+      }
+      definitions.push(moduleText("features/composer/skill-context.js"));
+    }
     const modelCatalogHelpers = [
       "validModelCatalogSnapshot", "modelCatalogCacheKey", "hasPersistentModelCatalogReader",
       "applyCachedModelCatalog", "peekCachedModelCatalog", "rememberCachedModelCatalog",
@@ -1383,7 +1414,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
         .replace(/\breadScope\b/g, '(typeof readScope !== "undefined" ? readScope : null)')
         .replace(/\breadGeneration\b/g, '(typeof readGeneration !== "undefined" ? readGeneration : 0)');
       const helperImpl = runInContext(
-        `(() => {\nconst cachedModelCatalogs = typeof globalThis.cachedModelCatalogs !== "undefined" ? globalThis.cachedModelCatalogs : new Map();\nconst modelCatalogEvictVersions = typeof globalThis.modelCatalogEvictVersions !== "undefined" ? globalThis.modelCatalogEvictVersions : new Map();\nlet modelCatalogGlobalEvictVersion = typeof globalThis.modelCatalogGlobalEvictVersion === "number" ? globalThis.modelCatalogGlobalEvictVersion : 0;\n${helperSource}\nreturn { ${modelCatalogHelpers.join(", ")} };\n})()`,
+        `(() => {\n${moduleText("features/composer/catalog-resource.js")}\nconst cachedModelCatalogs = typeof globalThis.cachedModelCatalogs !== "undefined" ? globalThis.cachedModelCatalogs : new Map();\nconst modelCatalogMemoryCache = createTimestampedMemoryCache({ store: cachedModelCatalogs });\n${helperSource}\nreturn { ${modelCatalogHelpers.join(", ")} };\n})()`,
         context
       );
       const customReadCached = Object.hasOwn(context, "readCachedModelCatalog");

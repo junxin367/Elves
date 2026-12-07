@@ -7,6 +7,7 @@ import {
 } from "../../core/pane-registry.js";
 import { nativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
+import { awaitCatalogReplacement } from "./catalog-resource.js";
 import { modelContext, modelContextKey } from "./model-catalog.js";
 import {
   modelCatalogCacheVersion, modelDefaults, modelSettingsVersion, models, modelsLoadedAt, modelsPromise, modelsRetryAt,
@@ -34,29 +35,33 @@ export async function loadModels(force = false, { includeAvailable = false, sync
   const canReuseLoaded = () => !force && catalogUsable({ loadedAt: modelsLoadedAt })
     && (!includeAvailable || allowStaleCache || !catalogNeedsRefresh({ loadedAt: modelsLoadedAt }))
     && !(modelDefaults.fastModeAvailability?.available === null && Date.now() >= modelsRetryAt);
+  const syncModelsForkCapability = forkValue => (
+    context.backend === "antigravity" && typeof syncAntigravityForkCapability === "function"
+      && syncAntigravityForkCapability(context.instanceId, forkValue) === true
+  );
+  const followReplacement = prev => {
+    const next = prev?.replacedBy || (modelsPromise && modelsPromise !== prev ? modelsPromise : null);
+    return next && next.contextKey === contextKey && next.scope === scope && current() ? next : null;
+  };
   // 用户要求（OPT-001）：新建会话等入口的模型选择优先同步命中已有内存目录，更新在后台静默完成，不闪加载占位也不卡住选择和发送。
   if (!force && !modelsLoadedAt && !modelsPromise && typeof peekCachedModelCatalog === "function") {
     const memoryCached = peekCachedModelCatalog(contextKey);
     if (memoryCached && current()) {
       applyCachedModelCatalog(memoryCached);
-      const forkSynced = context.backend === "antigravity" && typeof syncAntigravityForkCapability === "function"
-        && syncAntigravityForkCapability(context.instanceId, memoryCached.defaults?.nativeCapabilities?.fork);
+      const forkSynced = syncModelsForkCapability(memoryCached.defaults?.nativeCapabilities?.fork);
       if (!syncFromComposer) {
         updateComposer();
         if (typeof notifyAllPanesModelsUpdated === "function") notifyAllPanesModelsUpdated();
-        if (forkSynced && typeof scheduleMessages === "function") scheduleMessages();
-      } else {
-        if (typeof notifySidePanesModelsUpdated === "function") notifySidePanesModelsUpdated();
-        if (forkSynced && typeof scheduleMessages === "function") scheduleMessages();
+      } else if (typeof notifySidePanesModelsUpdated === "function") {
+        notifySidePanesModelsUpdated();
       }
+      if (forkSynced && typeof scheduleMessages === "function") scheduleMessages();
     }
   }
   // 缓存只保存实例的完整目录；打开选择器复用新鲜目录，过期时才显式读取可用模型。
   if (canReuseLoaded()) {
     // 切会话 rebind 期间内存目录可能先于 thread 就绪加载，复用早退时补做一次 AGY 原生分支能力同步。
-    const forkSynced = context.backend === "antigravity" && typeof syncAntigravityForkCapability === "function"
-      && syncAntigravityForkCapability(context.instanceId, modelDefaults?.nativeCapabilities?.fork);
-    if (forkSynced) {
+    if (syncModelsForkCapability(modelDefaults?.nativeCapabilities?.fork)) {
       if (!syncFromComposer) updateComposer();
       if (typeof scheduleMessages === "function") scheduleMessages();
     }
@@ -71,7 +76,13 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       const upgradingForce = force && !modelsPromise.force;
       const upgradingToNewChat = !context.threadId && !!modelsPromise.threadId;
       if (!upgradingForce && !upgradingToNewChat) {
-        if (!includeAvailable || modelsPromise.includeAvailable) return modelsPromise;
+        if (!includeAvailable || modelsPromise.includeAvailable) {
+          return awaitCatalogReplacement(modelsPromise, {
+            isCurrent: current,
+            getLatest: followReplacement,
+            fallbackValue: []
+          });
+        }
         // 自动历史读取尚未结束时补读完整目录；切换实例后不能替另一环境发起探测。
         await modelsPromise.catch(() => {});
         return current() ? loadModels(force, { includeAvailable: true, allowStaleCache }) : [];
@@ -99,8 +110,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       if (controller?.signal?.aborted || !current()) return [];
       if (cached && !modelsLoadedAt) {
         applyCachedModelCatalog(cached);
-        if (context.backend === "antigravity" && typeof syncAntigravityForkCapability === "function"
-            && syncAntigravityForkCapability(context.instanceId, cached.defaults?.nativeCapabilities?.fork)
+        if (syncModelsForkCapability(cached.defaults?.nativeCapabilities?.fork)
             && typeof scheduleMessages === "function") {
           scheduleMessages();
         }
@@ -152,8 +162,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       fastModeAvailability: result.fastModeAvailability, fastModelAliases: result.fastModelAliases,
       fastModeOwner: JSON.stringify([scope, context.instanceId, connectionGeneration])
     });
-    if (context.backend === "antigravity" && typeof syncAntigravityForkCapability === "function"
-        && syncAntigravityForkCapability(context.instanceId, result.nativeCapabilities?.fork)
+    if (syncModelsForkCapability(result.nativeCapabilities?.fork)
         && typeof scheduleMessages === "function") {
       scheduleMessages();
     }
@@ -178,10 +187,6 @@ export async function loadModels(force = false, { includeAvailable = false, sync
   if (replacedRequest) replacedRequest.replacedBy = request;
   setModelsPromise(request);
   if (!syncFromComposer && !modelsLoadedAt) updateComposer();
-  const followReplacement = prev => {
-    const next = prev?.replacedBy || (modelsPromise && modelsPromise !== prev ? modelsPromise : null);
-    return next && next.contextKey === contextKey && next.scope === scope && current() ? next : null;
-  };
   let loaded = [], replacement = null;
   try {
     loaded = await request;
@@ -216,20 +221,12 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       scheduleCatalogRefresh();
     }
   }
-  while (replacement) {
-    const target = replacement;
-    replacement = null;
-    try {
-      loaded = await target;
-      if (target.controller?.signal?.aborted) replacement = followReplacement(target);
-    } catch (error) {
-      if (target.controller?.signal?.aborted || error?.name === "AbortError") {
-        replacement = followReplacement(target);
-        if (!replacement) return [];
-        continue;
-      }
-      throw error;
-    }
+  if (replacement) {
+    return awaitCatalogReplacement(replacement, {
+      isCurrent: current,
+      getLatest: followReplacement,
+      fallbackValue: []
+    });
   }
   return loaded;
 }

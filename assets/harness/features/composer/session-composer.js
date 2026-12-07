@@ -1314,7 +1314,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
     sendController.updateOptimizationButton();
     updateContextUsageFor(contextInfoBtn, t?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null));
-    if (!skillMenu.hidden) menuController.renderSkillMenu("", { preserveError: true });
+    if (!skillMenu.hidden) menuController.renderSkillMenu("", { reason: "passive" });
     // 宽限期内 connected === true 保持所有浮层与弹窗不中断；
     // 一旦超过宽限期进入真正硬离线（!connected）或业务只读（promptReadOnly），统一收起联机浮层避免残留无法点击的僵尸菜单；
     // 仅硬离线（!promptReadOnly）时保留 approval-composer-focus，防止审批卡片存在时每敲一字被踢焦收键盘。

@@ -1,12 +1,10 @@
 // 会话动作能力：已发送消息能否编辑、Claude 原生命令是否可用；依赖关联会话视图与模型目录，因此不放在 capabilities.js。
 
-import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
-import { creationProject } from "../composer/creation-state.js";
+import { readMainSessionState } from "../../core/pane-registry.js";
 import { modelContextKey } from "../composer/model-catalog.js";
 import { modelDefaults, modelsScope } from "../composer/options-state.js";
-import { skillCatalogs, skillScopeKey } from "../composer/skill-catalog.js";
-import { antigravityThreadId, backendCapability, claudeThreadId, threadReadOnly } from "./capabilities.js";
-import { activeInstanceId } from "./instances.js";
+import { readSkillCatalogRecordForContext } from "../composer/skill-context.js";
+import { antigravityThreadId, claudeThreadId, threadReadOnly } from "./capabilities.js";
 import { relatedViewForThread } from "./related.js";
 
 export function claudeCommandSupported(name, context = null) {
@@ -36,17 +34,7 @@ export function claudeCompactMenuVisible(context = null) {
   return claudeCommandSupported("compact", context);
 }
 function antigravitySkillCatalogRecord(context = null) {
-  const instanceId = context ? context.instanceId : activeInstanceId();
-  if (!instanceId) return null;
-  const mainState = context ? null : readMainSessionState();
-  const creating = context ? context.creating === true : mainState.creating;
-  const threadId = context ? (context.threadId || "") : mainState.selectedId;
-  const projectId = creating ? (context ? (context.projectId || "") : (getMainPaneRef("projectSelect")?.value || creationProject)) : "";
-  const baseScope = threadId ? `thread:${threadId}` : projectId ? `project:${projectId}`
-    : creating && backendCapability("projectlessCreation", "antigravity") ? "projectless" : "";
-  if (!baseScope) return null;
-  const record = skillCatalogs.get(skillScopeKey(`antigravity:${instanceId}:${baseScope}`));
-  return record?.backend === "antigravity" ? record : null;
+  return readSkillCatalogRecordForContext(context, { expectedBackend: "antigravity" });
 }
 export function antigravityCommandSupported(name, context = null) {
   const mainState = context ? null : readMainSessionState();

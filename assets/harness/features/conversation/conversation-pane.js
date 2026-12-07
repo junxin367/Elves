@@ -21,6 +21,7 @@ import {
 import { connected, pageLeaving, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { sendSyncSatisfied } from "../composer/send-state.js";
+import { skillScopeKey } from "../composer/skill-catalog.js";
 import { replaceAsyncQuestions, replaceBlockingRequests } from "../approval-state.js";
 import { localFileReferenceActions } from "../local-files.js";
 import { registerActivityMap, unregisterActivityMap } from "../messages/activity-state.js";
@@ -2191,7 +2192,9 @@ export function createSessionPanel({
     handleSkillsUpdated: scope => {
       const id = currentThreadId();
       composerController?.onSkillsUpdated?.(scope);
-      if (visible && id && state.turns.size && (!scope || scope === `thread:${id}` || scope.endsWith(`:thread:${id}`))) {
+      const matchesThread = !scope || scope === `thread:${id}` || scope.endsWith(`:thread:${id}`)
+        || skillScopeKey(scope) === skillScopeKey(`thread:${id}`);
+      if (visible && id && state.turns.size && matchesThread) {
         schedulePaneMessages();
       }
     },
