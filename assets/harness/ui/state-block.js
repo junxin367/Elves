@@ -195,3 +195,28 @@ export function createStateBlock({
     customRole,
   };
 }
+
+// 用户要求独占主内容区的缺省效果统一置于页面高度 4/6 线（上方留白 4、下方留白 6）；
+// 通过显式切换 .ui-state-stage 类名控制而不依赖 :has()，兼容旧版 Android WebView。
+export const STATE_STAGE_CLASS = "ui-state-stage";
+
+export function syncStateStage(container, active) {
+  if (!container?.classList?.toggle) return false;
+  const enabled = Boolean(active);
+  container.classList.toggle(STATE_STAGE_CLASS, enabled);
+  return enabled;
+}
+
+export function syncExclusiveEmptyStage(container) {
+  if (!container?.classList?.toggle) return false;
+  const children = container.children;
+  const sole = children?.length === 1 ? children[0] : null;
+  const active = Boolean(
+    sole && (
+      sole.classList?.contains("welcome")
+      || sole.classList?.contains("empty-conversation")
+      || (sole.classList?.contains("ui-state-block") && !sole.classList?.contains("ui-state-block--compact"))
+    )
+  );
+  return syncStateStage(container, active);
+}

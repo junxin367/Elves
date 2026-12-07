@@ -32,7 +32,7 @@ import { setPendingOpenReadVersion } from "./event-sync.js";
 import {
   clearThreadInlineError, setRecentHistoryPage
 } from "./history-state.js";
-import { restoreTranscript } from "./history-view.js";
+import { restoreTranscript, syncMessagesEmptyState } from "./history-view.js";
 import { historyPlaceholder } from "./history.js";
 import { removeLiveThreadStore } from "./live-store.js";
 import {
@@ -253,7 +253,9 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   renderApprovals();
   const projectSlotEl = getMainPaneRef("projectSelectSlot");
   if (projectSlotEl) projectSlotEl.hidden = true;
-  $("#messages").replaceChildren();
+  const messagesRoot = $("#messages");
+  messagesRoot.replaceChildren();
+  if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(messagesRoot);
   let cached = force || initialSide || preparedView ? null : restoreTranscript(id);
   const liveHit = cached?._fromLiveStore === true;
   const liveFresh = liveHit && cached._liveSyncState === "live";
@@ -270,7 +272,10 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
     reconcileCompaction(id, mainState.thread.compaction);
     if (mainPane) mainPane.syncLiveStore({ markFresh: true, broadcast: true });
     renderMessages();
-  } else if (!cached) $("#messages").replaceChildren(historyPlaceholder());
+  } else if (!cached) {
+    messagesRoot.replaceChildren(historyPlaceholder());
+    if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(messagesRoot);
+  }
   const hadCachedDisplay = !!currentThreadDisplay();
   const readDisplay = !hadCachedDisplay && nextRelatedView?.kind !== "side";
   // 用户明确要求：首次阅读会话（含重启/刷新后首次打开）在线时直接从「加载中」过渡到服务端最新内容，
@@ -418,7 +423,9 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
   $("#thread-title").textContent = "远程会话"; $("#thread-path").textContent = "";
   const projectSlotEl = getMainPaneRef("projectSelectSlot");
   if (projectSlotEl) projectSlotEl.hidden = true;
-  $("#messages").replaceChildren(welcomeNode());
+  const messagesRoot = $("#messages");
+  messagesRoot.replaceChildren(welcomeNode());
+  if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(messagesRoot);
   renderSelectedSkills(); renderApprovals(); renderSidebar(); updateComposer();
   rememberReadingPosition();
 }

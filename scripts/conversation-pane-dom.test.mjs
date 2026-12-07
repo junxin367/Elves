@@ -4657,3 +4657,372 @@ test("真实浏览器验证：全局滚动条配色对齐 Codex App，会话栏�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test("真实浏览器验证：主内容区独占缺省效果按 4:6 视觉重心定位、矮视口不裁切且非空态仍贴顶", async (t) => {
+  const browserExe = await findChromiumExecutable();
+  if (!browserExe) {
+    t.skip("本机未检测到 Chromium/Chrome/Edge，跳过缺省定位真实浏览器验证");
+    return;
+  }
+
+  const [managerStylesCss, harnessStyleCss] = await Promise.all([
+    readFile(path.join(repoRoot, "apps/elves-management/src/styles.css"), "utf8"),
+    readFile(path.join(repoRoot, "assets/harness/style.css"), "utf8"),
+  ]);
+  const sharedBlocks = [];
+  const sharedPattern = /\/\*\s*@harness-shared-ui:start\s+([a-z0-9-]+)\s*\*\/([\s\S]*?)\/\*\s*@harness-shared-ui:end\s+\1\s*\*\//g;
+  let sharedMatch;
+  while ((sharedMatch = sharedPattern.exec(harnessStyleCss)) !== null) {
+    sharedBlocks.push(sharedMatch[2].trim());
+  }
+  const extractedSharedCss = `${sharedBlocks.join("\n\n")}\n`;
+
+  const harnessHtml = `<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <title>Empty State 4:6 Positioning Test</title>
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    html, body { margin: 0; height: 100%; }
+    .stage-box { position: relative; width: 100%; height: 900px; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <section id="conv-host" class="stage-box">
+    <div class="workspace" style="height:100%">
+      <aside class="sidebar"></aside>
+      <main class="conversation">
+        <div class="messages-shell">
+          <div id="messages" class="messages"></div>
+        </div>
+      </main>
+    </div>
+  </section>
+
+  <section id="sched-host" class="stage-box">
+    <div class="remote-shell" style="height:100%">
+      <nav class="main-navigation"></nav>
+      <section class="scheduled-workspace">
+        <div class="scheduled-list-view">
+          <header class="scheduled-heading">
+            <div class="scheduled-title-group">
+              <div class="scheduled-title"><h1>定时任务</h1></div>
+              <p class="scheduled-summary">本机时区 Asia/Shanghai</p>
+            </div>
+          </header>
+          <div id="sched-list-host" class="ui-revalidating-host scheduled-list-host">
+            <section id="sched-list" class="scheduled-list ui-revalidating-body ui-state-stage">
+              <div id="sched-empty" class="ui-state-block ui-state-block--empty scheduled-empty">
+                <div class="ui-state-main"><span class="ui-state-icon"></span><div class="ui-state-copy"><strong class="ui-state-title">暂无定时任务</strong><p class="ui-state-desc">创建一个定时任务。</p></div></div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <section id="file-host" class="stage-box" style="display:flex;flex-direction:column">
+    <div id="file-content" class="session-files-content session-files-unavailable-content" style="flex:1;min-height:0">
+      <div id="file-unavailable" class="file-unavailable-preview">
+        <div id="file-icon" class="file-unavailable-icon"></div>
+        <div id="file-copy" class="file-unavailable-copy"><h2>暂不支持预览</h2><p>请使用对应应用打开。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="reader-host" class="stage-box" style="display:flex;flex-direction:column">
+    <div id="reader-empty" class="workspace-reader-empty"><span id="reader-empty-text">暂无打开的标签页</span></div>
+  </section>
+
+  <section id="init-host" class="stage-box">
+    <main id="init-loading" class="initial-loading" style="min-height:100%">
+      <p id="init-status">正在加载工作区…</p>
+    </main>
+  </section>
+
+  <script type="module">
+    import { createStateBlock, syncExclusiveEmptyStage } from "/ui/state-block.js";
+    window.__createStateBlock = createStateBlock;
+    window.__syncMessagesEmptyState = syncExclusiveEmptyStage;
+    window.__emptyStageReady = true;
+  </script>
+</body>
+</html>`;
+
+  const managerHtml = `<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <title>Manager Empty State 4:6 Test</title>
+  <link rel="stylesheet" href="/manager-styles.css">
+  <link rel="stylesheet" href="/manager-shared.css">
+  <style>
+    html, body { margin: 0; height: 100%; display: flex; flex-direction: column; }
+  </style>
+</head>
+<body>
+  <section id="manager-screen" class="screen ui-state-stage" style="height:800px">
+    <div id="manager-state" class="ui-state-block ui-state-block--loading">
+      <div class="ui-state-main"><span class="ui-state-spinner-slot"><span class="ui-spinner"></span></span><div class="ui-state-copy"><strong class="ui-state-title">正在读取本地配置…</strong></div></div>
+    </div>
+  </section>
+</body>
+</html>`;
+
+  const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+    if (urlPath === "/" || urlPath === "/test.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(harnessHtml);
+      return;
+    }
+    if (urlPath === "/manager.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(managerHtml);
+      return;
+    }
+    if (urlPath === "/manager-styles.css") {
+      res.writeHead(200, { "content-type": "text/css; charset=utf-8" });
+      res.end(managerStylesCss);
+      return;
+    }
+    if (urlPath === "/manager-shared.css") {
+      res.writeHead(200, { "content-type": "text/css; charset=utf-8" });
+      res.end(extractedSharedCss);
+      return;
+    }
+    const safeRel = path.normalize(urlPath.replace(/^\/+/, ""));
+    if (!safeRel || safeRel.startsWith("..")) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    const filePath = path.join(repoRoot, "assets/harness", safeRel);
+    try {
+      const content = await readFile(filePath);
+      const ext = path.extname(filePath).toLowerCase();
+      const mime = ext === ".css" ? "text/css; charset=utf-8"
+        : ext === ".js" ? "text/javascript; charset=utf-8"
+        : "application/octet-stream";
+      res.writeHead(200, { "content-type": mime });
+      res.end(content);
+    } catch {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const browser = await launchHeadlessBrowser(browserExe);
+  const { cdp } = browser;
+
+  const assertRatio46 = (label, metrics) => {
+    assert.ok(metrics.totalSpace > 100, `${label}: 容器应存在足够纵向留白，实际=${JSON.stringify(metrics)}`);
+    assert.ok(metrics.ratio >= 0.36 && metrics.ratio <= 0.44,
+      `${label}: 上下留白比例应约为 4:6 (0.40±0.04)，实际 ratio=${metrics.ratio.toFixed(3)} (${JSON.stringify(metrics)})`);
+  };
+
+  const waitUntil = async (expr, timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await cdp.eval(expr)) return true;
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    return Boolean(await cdp.eval(expr));
+  };
+
+  try {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
+    });
+    await cdp.send("Page.navigate", { url: `${baseUrl}/test.html` });
+    assert.equal(await waitUntil(`window.__emptyStageReady === true`), true,
+      `缺省定位测试页应加载成功：${cdp.exceptions.join(" | ")}`);
+
+    // 1. 会话区 .messages：欢迎页、空会话、default State Block 均进入 4:6；骨架屏与消息轮次贴顶
+    const convResults = await cdp.eval(`(() => {
+      const msgs = document.getElementById("messages");
+      const measure = (child) => {
+        const pr = msgs.getBoundingClientRect();
+        const cr = child.getBoundingClientRect();
+        const topSpace = cr.top - pr.top;
+        const bottomSpace = pr.bottom - cr.bottom;
+        const totalSpace = topSpace + bottomSpace;
+        return {
+          hasStage: msgs.classList.contains("ui-state-stage"),
+          topSpace, bottomSpace, totalSpace,
+          ratio: totalSpace > 0 ? topSpace / totalSpace : 0,
+        };
+      };
+
+      const welcome = document.createElement("div");
+      welcome.className = "welcome";
+      welcome.innerHTML = "<h1>继续本机的工作</h1><p>选择左侧会话，发送会话。</p><small>说明</small>";
+      msgs.replaceChildren(welcome);
+      window.__syncMessagesEmptyState(msgs);
+      const welcomeMetrics = measure(welcome);
+
+      const emptyConv = document.createElement("div");
+      emptyConv.className = "empty-conversation";
+      emptyConv.textContent = "此会话暂无消息。";
+      msgs.replaceChildren(emptyConv);
+      window.__syncMessagesEmptyState(msgs);
+      const emptyMetrics = measure(emptyConv);
+
+      const errorBlock = document.createElement("div");
+      errorBlock.className = "ui-state-block ui-state-block--error";
+      errorBlock.innerHTML = '<div class="ui-state-main"><span class="ui-state-icon"></span><div class="ui-state-copy"><strong class="ui-state-title">最新消息加载失败</strong><p class="ui-state-desc">网络中断</p></div></div>';
+      msgs.replaceChildren(errorBlock);
+      window.__syncMessagesEmptyState(msgs);
+      const errorMetrics = measure(errorBlock);
+
+      const skel = document.createElement("div");
+      skel.className = "conversation-pane-skeleton";
+      skel.innerHTML = '<div style="height:80px"></div>';
+      msgs.replaceChildren(skel);
+      window.__syncMessagesEmptyState(msgs);
+      const skelMetrics = measure(skel);
+
+      const turn = document.createElement("section");
+      turn.className = "turn";
+      turn.innerHTML = '<div style="height:80px"></div>';
+      msgs.replaceChildren(turn);
+      window.__syncMessagesEmptyState(msgs);
+      const turnMetrics = measure(turn);
+
+      // 矮视口下验证不裁切顶部且可滚动
+      const convHost = document.getElementById("conv-host");
+      convHost.style.height = "160px";
+      msgs.replaceChildren(errorBlock);
+      window.__syncMessagesEmptyState(msgs);
+      const prShort = msgs.getBoundingClientRect();
+      const crShort = errorBlock.getBoundingClientRect();
+      const shortMetrics = {
+        topClipped: crShort.top < prShort.top,
+        scrollHeight: msgs.scrollHeight,
+        clientHeight: msgs.clientHeight,
+      };
+      convHost.style.height = "900px";
+
+      return { welcomeMetrics, emptyMetrics, errorMetrics, skelMetrics, turnMetrics, shortMetrics };
+    })()`);
+
+    assert.equal(convResults.welcomeMetrics.hasStage, true);
+    assertRatio46("会话欢迎页 .welcome", convResults.welcomeMetrics);
+    assert.equal(convResults.emptyMetrics.hasStage, true);
+    assertRatio46("空会话 .empty-conversation", convResults.emptyMetrics);
+    assert.equal(convResults.errorMetrics.hasStage, true);
+    assertRatio46("会话历史错误 State Block", convResults.errorMetrics);
+
+    assert.equal(convResults.skelMetrics.hasStage, false, "会话骨架屏不应启用 .ui-state-stage");
+    assert.ok(convResults.skelMetrics.topSpace <= 34, `会话骨架屏应保持顶部起排，实际 topSpace=${convResults.skelMetrics.topSpace}`);
+    assert.equal(convResults.turnMetrics.hasStage, false, "正常会话轮次不应启用 .ui-state-stage");
+    assert.ok(convResults.turnMetrics.topSpace <= 34, `正常会话轮次应保持顶部起排，实际 topSpace=${convResults.turnMetrics.topSpace}`);
+    assert.equal(convResults.shortMetrics.topClipped, false, "矮视口下会话缺省块不得被顶部裁切");
+    assert.ok(convResults.shortMetrics.scrollHeight >= convResults.shortMetrics.clientHeight);
+
+    // 2. 定时任务空态、文件不可预览、阅读器空标签、启动加载页
+    const otherResults = await cdp.eval(`(() => {
+      const ratioOf = (container, firstEl, lastEl = firstEl) => {
+        const pr = container.getBoundingClientRect();
+        const fr = firstEl.getBoundingClientRect();
+        const lr = lastEl.getBoundingClientRect();
+        const topSpace = fr.top - pr.top;
+        const bottomSpace = pr.bottom - lr.bottom;
+        const totalSpace = topSpace + bottomSpace;
+        return { topSpace, bottomSpace, totalSpace, ratio: totalSpace > 0 ? topSpace / totalSpace : 0 };
+      };
+      const schedMetrics = ratioOf(
+        document.getElementById("sched-list-host"),
+        document.getElementById("sched-empty")
+      );
+      // 定时任务矮视口验证不裁切
+      const schedHost = document.getElementById("sched-host");
+      schedHost.style.height = "260px";
+      const schedShort = {
+        topClipped: document.getElementById("sched-empty").getBoundingClientRect().top
+          < document.getElementById("sched-list-host").getBoundingClientRect().top,
+      };
+      schedHost.style.height = "900px";
+
+      const fileMetrics = ratioOf(
+        document.getElementById("file-content"),
+        document.getElementById("file-icon"),
+        document.getElementById("file-copy")
+      );
+      const readerMetrics = ratioOf(
+        document.getElementById("reader-empty"),
+        document.getElementById("reader-empty-text")
+      );
+      const initMetrics = ratioOf(
+        document.getElementById("init-loading"),
+        document.getElementById("init-status")
+      );
+      return { schedMetrics, schedShort, fileMetrics, readerMetrics, initMetrics };
+    })()`);
+
+    assertRatio46("定时任务空态", otherResults.schedMetrics);
+    assert.equal(otherResults.schedShort.topClipped, false, "矮视口下定时任务空态不得被顶部裁切");
+    assertRatio46("文件不可预览空态", otherResults.fileMetrics);
+    assertRatio46("工作区阅读器空标签态", otherResults.readerMetrics);
+    assertRatio46("启动加载页", otherResults.initMetrics);
+
+    // 3. 手机端断点（390x844）验证 .welcome 不被 @media(max-width:760px) 的 16vh 覆盖
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+    });
+    const mobileWelcome = await cdp.eval(`(() => {
+      const convHost = document.getElementById("conv-host");
+      convHost.style.height = "844px";
+      const msgs = document.getElementById("messages");
+      const welcome = document.createElement("div");
+      welcome.className = "welcome";
+      welcome.innerHTML = "<h1>继续本机的工作</h1><p>选择左侧会话，发送会话。</p>";
+      msgs.replaceChildren(welcome);
+      window.__syncMessagesEmptyState(msgs);
+      const pr = msgs.getBoundingClientRect();
+      const cr = welcome.getBoundingClientRect();
+      const topSpace = cr.top - pr.top;
+      const bottomSpace = pr.bottom - cr.bottom;
+      return {
+        marginTop: getComputedStyle(welcome).marginTop,
+        topSpace, bottomSpace, totalSpace: topSpace + bottomSpace,
+        ratio: (topSpace + bottomSpace) > 0 ? topSpace / (topSpace + bottomSpace) : 0,
+      };
+    })()`);
+    assert.equal(mobileWelcome.marginTop, "0px", `手机端 .welcome 不应叠加 16vh 顶距，实际=${mobileWelcome.marginTop}`);
+    assertRatio46("手机端会话欢迎页", mobileWelcome);
+
+    // 4. 代理管理器整页初始态 .screen.ui-state-stage
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200, height: 800, deviceScaleFactor: 1, mobile: false,
+    });
+    await cdp.send("Page.navigate", { url: `${baseUrl}/manager.html` });
+    assert.equal(await waitUntil(`Boolean(document.getElementById("manager-state"))`), true,
+      `代理管理器缺省测试页应加载成功：${cdp.exceptions.join(" | ")}`);
+    const managerMetrics = await cdp.eval(`(() => {
+      const screen = document.getElementById("manager-screen");
+      const block = document.getElementById("manager-state");
+      const pr = screen.getBoundingClientRect();
+      const cr = block.getBoundingClientRect();
+      const topSpace = cr.top - pr.top;
+      const bottomSpace = pr.bottom - cr.bottom;
+      return {
+        display: getComputedStyle(screen).display,
+        topSpace, bottomSpace, totalSpace: topSpace + bottomSpace,
+        ratio: (topSpace + bottomSpace) > 0 ? topSpace / (topSpace + bottomSpace) : 0,
+      };
+    })()`);
+    assert.equal(managerMetrics.display, "flex", "代理管理器 .screen.ui-state-stage 应由 @harness-shared-ui 切换为 flex");
+    assertRatio46("代理管理器整页初始态", managerMetrics);
+
+    assert.equal(cdp.exceptions.length, 0, `4:6 缺省定位验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

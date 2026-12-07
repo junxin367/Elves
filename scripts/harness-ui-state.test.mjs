@@ -48797,3 +48797,53 @@ test("会话菜单与弹出菜单统一使用方案 A 双层阴影 --menu-shadow
   assert.match(bridgeCss, /--menu-shadow:\s*0 10px 28px rgb\(15 23 42 \/ 0\.12\),\s*0 2px 6px rgb\(15 23 42 \/ 0\.06\);/,
     "代理管理器浅色主题应同步方案 A 双层菜单阴影");
 });
+
+test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式类名切换不依赖 :has()", async () => {
+  const [styleCss, historyViewJs, shellJs, selectionJs, scheduledTasksJs, managementAppTsx] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/selection.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/ManagementApp.tsx", import.meta.url), "utf8"),
+  ]);
+
+  const sharedBlockMatch = styleCss.match(
+    /\/\*\s*@harness-shared-ui:start\s+button-input-datetime\s*\*\/([\s\S]*?)\/\*\s*@harness-shared-ui:end\s+button-input-datetime\s*\*\//
+  );
+  assert.ok(sharedBlockMatch, "style.css 必须包含 @harness-shared-ui button-input-datetime 区块");
+  const sharedCss = sharedBlockMatch[1];
+
+  assert.match(sharedCss, /\.ui-state-stage\{display:flex;flex-direction:column;gap:0\}/,
+    ".ui-state-stage 应定义在 @harness-shared-ui 中供 Harness 与代理管理器共用");
+  assert.match(sharedCss, /\.ui-state-stage::before\{content:"";display:block;flex:4 0 0\}/,
+    ".ui-state-stage 上方留白伪元素比例应为 4");
+  assert.match(sharedCss, /\.ui-state-stage::after\{content:"";display:block;flex:6 0 0\}/,
+    ".ui-state-stage 下方留白伪元素比例应为 6");
+  assert.match(sharedCss, /\.ui-state-stage>\*\{flex-shrink:0\}/,
+    ".ui-state-stage 直接子项在矮视口不得被压扁");
+  assert.doesNotMatch(styleCss, /\.ui-state-stage:has\(/,
+    "主区缺省态定位不得依赖 :has() 以兼容旧版 Android WebView");
+
+  assert.match(styleCss, /\.scheduled-list-view\{flex:1 0 auto\}/);
+  assert.match(styleCss, /\.scheduled-list-host\{display:flex;flex-direction:column;flex:1 0 auto\}/);
+  assert.match(styleCss, /\.scheduled-list\.ui-state-stage\{flex:1 0 auto\}/);
+  assert.match(styleCss, /\.messages\.ui-state-stage>\.welcome\{margin:0 auto\}/);
+  assert.match(styleCss, /\.messages\.ui-state-stage>\.empty-conversation\{padding:16px\}/);
+  assert.match(styleCss, /\.initial-loading::before\{content:"";display:block;flex:4 0 0\}/);
+  assert.match(styleCss, /\.initial-loading::after\{content:"";display:block;flex:6 0 0\}/);
+  assert.match(styleCss, /\.workspace-reader-empty::before\{content:"";display:block;flex:4 0 0\}/);
+  assert.match(styleCss, /\.workspace-reader-empty::after\{content:"";display:block;flex:6 0 0\}/);
+  assert.match(styleCss, /\.file-unavailable-preview::before\{content:"";display:block;flex:4 0 0\}/);
+  assert.match(styleCss, /\.file-unavailable-preview::after\{content:"";display:block;flex:6 0 0\}/);
+  assert.doesNotMatch(styleCss, /\.file-unavailable-preview\{[^}]*justify-content:center/,
+    "不可预览缺省态应改为 4:6 伪元素弹簧，不再使用 50/50 justify-content:center");
+
+  assert.match(historyViewJs, /export function syncMessagesEmptyState\(root\)/);
+  assert.match(historyViewJs, /reconcileChildren\(root, children\);\s*if \(typeof syncMessagesEmptyState === "function"\) syncMessagesEmptyState\(root\);/);
+  assert.match(shellJs, /syncMessagesEmptyState\(mainPane\.refs\.messages\)/);
+  assert.match(selectionJs, /syncMessagesEmptyState\(messagesRoot\)/);
+  assert.match(scheduledTasksJs, /function setListEmptyStage\(active\)/);
+  assert.match(scheduledTasksJs, /syncStateStage\(list, active\)/);
+  assert.match(managementAppTsx, /className=\{initialized \? "screen" : "screen ui-state-stage"\}/);
+});

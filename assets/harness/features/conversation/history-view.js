@@ -6,6 +6,7 @@ import { copyText } from "../../ui/clipboard.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
+import { syncExclusiveEmptyStage } from "../../ui/state-block.js";
 import { renderItem, renderQueueArea, selectThread } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";
@@ -333,6 +334,22 @@ function historyGapIndex(turn) {
   if (index < 0) index = items.length;
   while (index > 0 && transcriptEventTypes.has(items[index - 1].type) && !items[index - 1].remoteHistoryContext) index--;
   return index;
+}
+// 用户要求会话区独占缺省态（欢迎页、空会话、历史/缺失错误 State Block）统一置于页面高度 4/6 线；
+// 通过显式类名 .ui-state-stage 控制而不依赖 :has()，兼容旧版 Android WebView；骨架屏与真实消息轮次保持顶部起排。
+export function syncMessagesEmptyState(root) {
+  if (typeof syncExclusiveEmptyStage === "function") return syncExclusiveEmptyStage(root);
+  if (!root?.classList?.toggle) return false;
+  const sole = root.children?.length === 1 ? root.children[0] : null;
+  const active = Boolean(
+    sole && (
+      sole.classList?.contains("welcome")
+      || sole.classList?.contains("empty-conversation")
+      || (sole.classList?.contains("ui-state-block") && !sole.classList?.contains("ui-state-block--compact"))
+    )
+  );
+  root.classList.toggle("ui-state-stage", active);
+  return active;
 }
 export function renderMessages(keepScroll = true, paneCtx = null) {
   const mainPane = !paneCtx && typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
@@ -695,6 +712,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     }
   }
   reconcileChildren(root, children);
+  if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(root);
   if (allowEdit) resizeEditorInput(editingMessage?.input);
   for (const key of activeRenderedItems.keys()) if (!itemKeys.has(key)) {
     activeRenderedItems.get(key).node.messageActionBinding?.dispose(); activeRenderedItems.delete(key);

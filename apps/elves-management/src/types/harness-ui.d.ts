@@ -545,6 +545,9 @@ declare module "@harness-ui/state-block.js" {
   export type HarnessStateBlockDensity = "default" | "compact";
   export const STATE_BLOCK_KINDS: readonly HarnessStateBlockKind[];
   export const STATE_BLOCK_DENSITIES: readonly HarnessStateBlockDensity[];
+  export const STATE_STAGE_CLASS: "ui-state-stage";
+  export function syncStateStage(container: Element | null | undefined, active: boolean): boolean;
+  export function syncExclusiveEmptyStage(container: Element | null | undefined): boolean;
   export interface StateBlockHandle {
     root: HTMLElement;
     iconWrap: HTMLSpanElement;

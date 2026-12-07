@@ -42,6 +42,7 @@ import { ensureAntigravityCommandCatalog } from "./composer/skills.js";
 import { createSessionComposer } from "./composer/session-composer.js";
 import { createSessionPanel } from "./conversation/conversation-pane.js";
 import { createMainSessionPanelCallbacks } from "./conversation/history.js";
+import { syncMessagesEmptyState } from "./conversation/history-view.js";
 import { savePending } from "./conversation/pending-store.js";
 import { syncReceiptNotices } from "./conversation/receipt-context.js";
 import { syncReceiptSelection } from "./conversation/receipt-registry.js";
@@ -222,6 +223,7 @@ export function shell() {
   const mainCreating = () => mainPane.creating;
   announceAppReady();
   mainPane.refs.messages.append(welcomeNode());
+  if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(mainPane.refs.messages);
   $("#sidebar-search-toggle").append(icon("search"));
   const workspace = $(".workspace"), sidebarPanel = $("#session-sidebar");
   const compactSidebarMedia = matchMedia("(max-width: 760px)");

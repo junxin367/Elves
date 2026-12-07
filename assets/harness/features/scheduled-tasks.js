@@ -16,7 +16,7 @@ import { configureModelMenuWidth } from "../ui/menu-parts.js";
 import { notice } from "../ui/notice.js";
 import { createSegmented } from "../ui/segmented.js";
 import { selectControl, setSelectOptions, setSelectValue } from "../ui/select.js";
-import { createStateBlock } from "../ui/state-block.js";
+import { createStateBlock, syncStateStage } from "../ui/state-block.js";
 import { createSwitch, setSwitchState } from "../ui/switch.js";
 import { selectThread } from "../core/actions.js";
 import { sidebar } from "../core/state.js";
@@ -1787,6 +1787,12 @@ export function mountScheduledTasksPage(root) {
   }
 
   const taskNodes = new Map();
+  // 用户要求定时任务主列表独占缺省态（空态/无结果/错误）置于页面 4/6 线；
+  // 通过显式类名 .ui-state-stage 切换而不依赖 :has()，骨架屏与任务卡片行保持顶部起排。
+  function setListEmptyStage(active) {
+    if (typeof syncStateStage === "function") syncStateStage(list, active);
+    else list.classList?.toggle?.("ui-state-stage", Boolean(active));
+  }
   function renderTasks() {
     updateSummaryAndCounts();
     if (!tasks.length) {
@@ -1800,6 +1806,7 @@ export function mountScheduledTasksPage(root) {
         actions: [{ label: "新建任务", variant: "primary", onClick: () => openEditor() }],
         className: "scheduled-empty",
       });
+      setListEmptyStage(true);
       list.replaceChildren(empty.root);
       return;
     }
@@ -1815,9 +1822,12 @@ export function mountScheduledTasksPage(root) {
         actions: [{ label: "清除筛选", variant: "secondary", onClick: clearFilters }],
         className: "scheduled-no-results",
       });
+      setListEmptyStage(true);
       list.replaceChildren(noResults.root);
       return;
     }
+
+    setListEmptyStage(false);
 
     // 按任务 id 原位复用定时任务行与操作按钮，后台事件刷新时不销毁正在悬停的按钮节点。
     const desired = [];
@@ -2095,6 +2105,7 @@ export function mountScheduledTasksPage(root) {
       row.append(head, body, meta);
       return row;
     });
+    setListEmptyStage(false);
     list.replaceChildren(...rows);
   }
 
@@ -2138,6 +2149,7 @@ export function mountScheduledTasksPage(root) {
       if (disposed || epoch !== refreshEpoch) return;
       if (!silent && !hasLoaded) {
         taskNodes.clear();
+        setListEmptyStage(true);
         list.replaceChildren(createStateBlock({
           kind: "error",
           density: "default",
@@ -2240,6 +2252,7 @@ export function mountScheduledTasksPage(root) {
           notice(error.message, true);
         } else {
           taskNodes.clear();
+          setListEmptyStage(true);
           list.replaceChildren(createStateBlock({
             kind: "error",
             density: "default",

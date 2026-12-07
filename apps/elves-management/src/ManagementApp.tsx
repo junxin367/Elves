@@ -854,7 +854,8 @@ export function App() {
             </HarnessButton>
           </div>
         </header>
-        <section className="screen" key={`${page}-${reloadEpoch}`}>
+        {/* 用户要求整页独占缺省态（首次读取/配置读取失败）复用 Harness 共享 .ui-state-stage 置于主内容区 4/6 线，卡片内嵌缺省态保持原位。 */}
+        <section className={initialized ? "screen" : "screen ui-state-stage"} key={`${page}-${reloadEpoch}`}>
           {!initialized ? (
             <HarnessStateBlock
               density="default"

@@ -108,9 +108,11 @@ html.theme-transition{
    不再使用 order:-1 列表上方挤压式表单或右侧抽屉，并移除曾导致表单错位的固定 240px 模型框宽度。
    涉及覆盖后置共享组件规则的选择器均采用复合类（如 .ui-segmented.scheduled-* / .ui-input.scheduled-* / .ui-button.scheduled-*）确保级联特指度稳定。 */
 .scheduled-workspace{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:auto;padding:28px clamp(20px,4vw,56px) 44px;background:var(--bg);color:var(--text)}
+/* 用户要求定时任务主列表独占缺省态置于页面 4/6 线：列表视图与宿主纵向弹性铺满剩余高度，不改编辑表单页自然流高度。 */
 .scheduled-list-view,.scheduled-editor{width:min(100%,1000px);margin-inline:auto;display:flex;flex-direction:column;min-width:0}
+.scheduled-list-view{flex:1 0 auto}
 .scheduled-list-view[hidden],.scheduled-editor[hidden]{display:none}
-.scheduled-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin:0 0 18px}
+.scheduled-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin:0 0 18px;flex-shrink:0}
 .scheduled-title-group{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
 .scheduled-title{display:flex;align-items:center;gap:8px;min-width:0}
 .scheduled-title h1{margin:0;font-size:1.5rem;line-height:1.3}
@@ -119,7 +121,7 @@ html.theme-transition{
 .scheduled-primary-button,.scheduled-editor-actions .primary-button{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:36px;padding:0 var(--ui-button-pad-x,10px);border:1px solid var(--surface-button-outline,var(--button-outline,transparent));border-radius:var(--radius-control);background:var(--surface-button-bg,var(--button-bg,var(--primary-bg)));color:var(--surface-button-text,var(--button-text,var(--primary-text)));font-size:var(--control-font-size-md);font-weight:500;cursor:pointer}
 .scheduled-primary-button:hover:not(:disabled),.scheduled-editor-actions .primary-button:hover:not(:disabled){background:var(--surface-button-hover,var(--button-hover,var(--primary-hover)))}
 .scheduled-primary-button:active:not(:disabled),.scheduled-editor-actions .primary-button:active:not(:disabled){background:var(--surface-button-active,var(--button-active,var(--primary-active)))}
-.scheduled-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 16px;flex-wrap:wrap}
+.scheduled-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 16px;flex-wrap:wrap;flex-shrink:0}
 .scheduled-toolbar[hidden]{display:none}
 .ui-segmented.scheduled-status-tabs{min-height:36px;max-width:100%;overflow-x:auto;scrollbar-width:none}
 .ui-segmented.scheduled-status-tabs::-webkit-scrollbar{display:none}
@@ -129,7 +131,9 @@ html.theme-transition{
 .scheduled-filter-select{min-width:136px;max-width:220px;height:36px;min-height:36px;border:1px solid var(--line);background:var(--composer-bg,var(--bg));padding:0 var(--ui-control-pad-x,10px);font-size:var(--control-font-size-md)}
 .scheduled-filter-select>.select-label,.scheduled-select>.select-label{flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scheduled-list-host,.scheduled-list{width:100%}
+.scheduled-list-host{display:flex;flex-direction:column;flex:1 0 auto}
 .scheduled-list{display:flex;flex-direction:column;gap:10px}
+.scheduled-list.ui-state-stage{flex:1 0 auto}
 .scheduled-row{display:flex;flex-direction:column;gap:10px;padding:16px 18px;border:1px solid var(--line);border-radius:12px;background:var(--appearance-card-bg,var(--side));transition:border-color var(--duration-control),background-color var(--duration-control-color,var(--duration-control));--surface-button-bg:var(--button-card-bg,var(--button-bg));--surface-button-text:var(--button-card-text,var(--button-text));--surface-button-hover:var(--button-card-hover,var(--button-hover));--surface-button-active:var(--button-card-active,var(--button-active));--surface-button-outline:var(--button-card-outline,var(--button-outline,transparent))}
 .scheduled-row.has-error{border-color:color-mix(in srgb,var(--danger,#c83b32) 48%,var(--line))}
 .scheduled-row.is-running{border-color:color-mix(in srgb,var(--info,#2563eb) 48%,var(--line))}
@@ -666,6 +670,15 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-state-block--compact .ui-state-title{font-size:var(--control-font-size-md,13px);line-height:1.35}
 .ui-state-block--compact .ui-state-desc{max-width:none;font-size:var(--control-font-size-sm,12px);line-height:1.45}
 .ui-state-block--compact .ui-state-actions{margin-top:0;justify-content:flex-end;flex:0 0 auto}
+/* 用户要求全站独占主内容区的缺省效果统一置于页面高度 4/6 线（上方留白占 4、下方留白占 6），不再默认贴顶或机械 50/50 居中；
+ * 仅作用于独立页面或主内容区独占缺省态（会话空态/欢迎态/历史错误态、定时任务列表空态、代理管理器整页初始态、文件不可预览空态、启动加载页等），
+ * 卡片/表格/弹窗内的 compact 缺省块保持紧凑原位；
+ * 采用 Flex 4:6 伪元素弹簧（::before flex:4 0 0 / ::after flex:6 0 0），窄矮视口下两端留白自动归零并允许容器安全滚动不裁切顶部；
+ * 状态联动一律使用显式类名（.ui-state-stage），不依赖 :has() 以兼容旧版 Android WebView。 */
+.ui-state-stage{display:flex;flex-direction:column;gap:0}
+.ui-state-stage::before{content:"";display:block;flex:4 0 0}
+.ui-state-stage::after{content:"";display:block;flex:6 0 0}
+.ui-state-stage>*{flex-shrink:0}
 /* 用户要求 Harness 日期时间选择统一收口到公共组件 ui/datetime.js（.ui-datetime-trigger / .ui-datetime-popover）：
  * 触发器支持两种触发方式并默认采用 icon 触发方式（triggerMode="icon"：左侧文本直接编辑、仅点右侧日历图标触发；triggerMode="trigger"：点击整块触发）；
  * 触发器遵循 DESIGN.md：三档高度 32/36（默认）/40px，最小宽 60px，左右内边距与间距在 360px～760px 视口连续线性收缩（10px→5px、8px→4px；紧凑模式固定 5px），右侧 1em 主题线性日历图标，单圈 1px 内描边；
@@ -831,8 +844,13 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 }
 ::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
 /* @harness-shared-ui:end scrollbar */
-.initial-loading{display:grid;align-content:center;gap:12px;min-height:100dvh;max-width:480px;margin:0 auto;padding:24px;color:var(--muted);line-height:1.6}
+/* 用户要求启动加载页缺省状态同步置于页面高度 4/6 线（4:6 视觉重心），窄矮视口下两端留白自动归零不裁切。 */
+.initial-loading{display:flex;flex-direction:column;min-height:100dvh;max-width:480px;margin:0 auto;padding:24px;color:var(--muted);line-height:1.6}
+.initial-loading::before{content:"";display:block;flex:4 0 0}
+.initial-loading::after{content:"";display:block;flex:6 0 0}
+.initial-loading>*{flex-shrink:0}
 .initial-loading p{margin:0}
+.initial-loading>#initial-loading-recovery{margin-top:12px}
 .pair-page{display:flex;flex-direction:column;min-height:100vh;min-height:100dvh;padding:max(48px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) max(32px,env(safe-area-inset-bottom)) max(24px,env(safe-area-inset-left));overflow-y:auto}
 .pair-page::before,.pair-page::after{content:"";flex:3 0 0}
 .pair-page::after{flex-grow:7}
@@ -1674,6 +1692,11 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 :root:not([data-input-modality=pointer]) .appearance-screen .select-trigger:focus-visible,.appearance-screen .select-trigger[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
 @media(hover:hover) and (pointer:fine){.appearance-screen .select-trigger:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
 .messages{overflow-anchor:none}
+/* 用户要求会话区独占缺省态（欢迎页、空会话、历史读取/缺失错误块）复用 .ui-state-stage 置于 4/6 线；
+ * 清除 .welcome 原桌面 22vh / 手机 16vh 外边距与 .empty-conversation 原 12vh 顶距，避免与 4:6 伪元素弹簧叠加偏移。 */
+.messages.ui-state-stage>.welcome{margin:0 auto}
+.messages.ui-state-stage>.welcome>:first-child{margin-top:0}
+.messages.ui-state-stage>.empty-conversation{padding:16px}
 @media(min-width:761px){.messages{scrollbar-gutter:stable both-edges}}
 .messages-shell{position:relative;display:flex;flex:1;min-width:0;min-height:0}
 /* 用户要求按钮对齐消息列/输入框的内容中轴：(容器宽 + 左留白 - 右留白) / 2；
@@ -2601,7 +2624,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 @media(hover:hover) and (pointer:fine){.workspace-reader-tab-close:hover{color:var(--text)}}
 .workspace-reader-tab-select:focus-visible,.workspace-reader-tab-close:focus-visible,.workspace-reader-toggle:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .workspace-reader-views{position:relative;flex:1;min-width:0;min-height:0;overflow:hidden}
-.workspace-reader-empty{display:grid;place-content:center;flex:1;min-width:0;padding:24px;color:var(--muted);font-size:.85714rem;text-align:center;line-height:1.6}
+/* 用户要求工作区阅读器空标签缺省态置于面板高度 4/6 线，窄矮面板下两端留白自动归零并允许安全滚动。 */
+.workspace-reader-empty{display:flex;flex-direction:column;align-items:center;flex:1;min-width:0;min-height:0;overflow:auto;padding:24px;color:var(--muted);font-size:.85714rem;text-align:center;line-height:1.6}
+.workspace-reader-empty::before{content:"";display:block;flex:4 0 0}
+.workspace-reader-empty::after{content:"";display:block;flex:6 0 0}
 .workspace-reader-toolbar .workspace-reader-tabs{flex:0 1 auto}
 .workspace-reader-toolbar .workspace-reader-toggle{margin-inline-start:auto}
 .workspace-reader-new{flex:none;width:32px;height:32px;padding:0;color:var(--text-secondary);font-size:1.3rem}
@@ -3849,11 +3875,14 @@ body{font-weight:var(--ui-font-weight,400)}
 .session-files-directory-entry:focus-visible{position:relative;z-index:1;outline:1px solid var(--focus-ring);outline-offset:-1px}
 .session-files-directory-entry:disabled{cursor:not-allowed;opacity:.58}
 .session-files-directory-parent .session-tools-file-name{color:var(--muted)}
-/* 用户确认不支持预览使用内容区居中的图标、标题和原因，顶部文件名、路径与大小保留。
-   72px 图标底、16px 间距与 24px 留白沿用确认稿；220px 最小高度容纳状态组，窄矮面板允许滚动。
+/* 用户确认不支持预览使用内容区 4/6 线视觉居中的图标、标题和原因，顶部文件名、路径与大小保留。
+   72px 图标底、16px 间距与 24px 留白沿用确认稿；220px 最小高度容纳状态组，窄矮面板允许滚动（4:6 伪元素留白自动归零不裁切）。
    标题和说明随页面字号缩放，14px 基准下约为 16px / 13px；调整字号、行高时同步核对最小占高。 */
 .session-files-content.session-files-unavailable-content{display:flex;flex-direction:column;min-width:0;overflow:auto}
-.file-unavailable-preview{display:flex;flex:1 0 auto;min-width:0;min-height:220px;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center}
+.file-unavailable-preview{display:flex;flex:1 0 auto;min-width:0;min-height:220px;flex-direction:column;align-items:center;padding:24px;text-align:center}
+.file-unavailable-preview::before{content:"";display:block;flex:4 0 0}
+.file-unavailable-preview::after{content:"";display:block;flex:6 0 0}
+.file-unavailable-preview>*{flex-shrink:0}
 .file-unavailable-icon{display:grid;place-items:center;width:72px;height:72px;flex-shrink:0;margin-bottom:16px;border-radius:20px;background:color-mix(in srgb,var(--muted) 7%,transparent);color:var(--muted)}
 .file-unavailable-icon svg{display:block;width:48px;height:56px}
 .file-unavailable-copy{width:100%;max-width:320px;min-width:0}
