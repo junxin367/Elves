@@ -9,7 +9,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
-$workspace = Get-Content -LiteralPath (Join-Path $RepoRoot "Cargo.toml") -Raw
+$workspace = Get-Content -LiteralPath (Join-Path $RepoRoot "Cargo.toml") -Raw -Encoding UTF8
 $versionMatch = [regex]::Match($workspace, '(?m)^\s*version\s*=\s*"([^"]+)"')
 if (!$versionMatch.Success) { throw "Unable to resolve workspace version." }
 $WorkspaceVersion = $versionMatch.Groups[1].Value

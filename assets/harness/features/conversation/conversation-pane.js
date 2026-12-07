@@ -810,7 +810,6 @@ export function createSessionPanel({
       loadHistory: (older = false, itemsTurnId = null) => dataController.loadHistory(older, itemsTurnId),
       scheduleMessages: () => schedulePaneMessages(),
       renderMessages: (keep = true) => doRenderMessages(keep),
-    markdownOptions,
       scheduleHistoryLoad: (visibleItems = false) => schedulePaneHistoryLoad(visibleItems),
       schedulePendingStreamItem,
       syncHistoryButtons,

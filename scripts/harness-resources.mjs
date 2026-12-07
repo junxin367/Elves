@@ -33,7 +33,8 @@ function extension(file) {
 
 export function harnessResourceForFile(file) {
   const contentType = harnessResourceContentTypes[extension(file)];
-  if (!contentType || separatelyServedResources.includes(file)) return null;
+  // 代理管理器拥有独立 Tauri 资源（dist/manager/），与 crates/elves-assets/build.rs 一致排除遗留的 management/ 目录。
+  if (!contentType || separatelyServedResources.includes(file) || file === "management" || file.startsWith("management/")) return null;
   return { route: file === "index.html" ? "/" : `/${file}`, file, contentType };
 }
 
@@ -42,9 +43,11 @@ export async function listHarnessUiResources(root = harnessUiRoot) {
   async function walk(directory) {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name);
+      const rel = relative(root, path).split(sep).join("/");
+      if (rel === "management" || rel.startsWith("management/")) continue;
       if (entry.isDirectory()) await walk(path);
       else {
-        const resource = harnessResourceForFile(relative(root, path).split(sep).join("/"));
+        const resource = harnessResourceForFile(rel);
         if (resource) resources.push(resource);
       }
     }

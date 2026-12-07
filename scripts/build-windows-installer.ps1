@@ -22,7 +22,7 @@ function Resolve-WorkspaceVersion {
     }
 
     $cargoToml = Join-Path $RepoRoot "Cargo.toml"
-    $content = Get-Content -LiteralPath $cargoToml -Raw
+    $content = Get-Content -LiteralPath $cargoToml -Raw -Encoding UTF8
     $match = [regex]::Match($content, '(?m)^\s*version\s*=\s*"([^"]+)"')
     if (!$match.Success) {
         throw "Failed to read workspace version from Cargo.toml"
