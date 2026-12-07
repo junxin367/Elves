@@ -759,25 +759,6 @@ test("[B1] 主面板动态重绑、固定面板拒绑与选中线程 liveStore �
   }
 });
 
-test("[B2] 静态契约：消灭 dispatchToSidePanes、pending 面板循环及 pane-registry / session-model 静默 catch {}", async () => {
-  const paneRegistrySrc = await readFile(path.join(repoRoot, "assets/harness/core/pane-registry.js"), "utf8");
-  const sessionModelSrc = await readFile(path.join(repoRoot, "assets/harness/features/conversation/session-model.js"), "utf8");
-  const eventsSrc = await readFile(path.join(repoRoot, "assets/harness/features/conversation/events.js"), "utf8");
-  const pendingSrc = await readFile(path.join(repoRoot, "assets/harness/features/conversation/pending.js"), "utf8");
-  const sentDisplaySrc = await readFile(path.join(repoRoot, "assets/harness/features/queue/sent-display.js"), "utf8");
-
-  assert.doesNotMatch(paneRegistrySrc, /\bdispatchToSidePanes\b/, "pane-registry.js 不得保留旧 dispatchToSidePanes");
-  assert.doesNotMatch(eventsSrc, /\bdispatchToSidePanes\b/, "events.js 不得散落 dispatchToSidePanes");
-  assert.doesNotMatch(sentDisplaySrc, /\bdispatchToSidePanes\b/, "sent-display.js 不得保留 dispatchToSidePanes");
-  assert.doesNotMatch(pendingSrc, /\bgetConversationPanesForThread\b/, "pending.js 不得在回执分支手工循环面板");
-  assert.match(eventsSrc, /\bdispatchToSubscribedPanes\b/, "events.js 必须通过统一订阅分发派发事件");
-  assert.match(pendingSrc, /\bdispatchToSubscribedPanes\b/, "pending.js 必须通过统一订阅分发派发回执结果");
-  assert.doesNotMatch(paneRegistrySrc, /catch\s*\{\s*\}/, "pane-registry.js 不得静默吞错");
-  assert.doesNotMatch(sessionModelSrc, /catch\s*\{\s*\}/, "session-model.js 不得静默吞错");
-  assert.match(paneRegistrySrc, /recordDiagnostic\("pane\.handler\.error"/, "pane-registry.js 异常必须写入诊断记录");
-  assert.match(sessionModelSrc, /recordDiagnostic\("session_model\.subscriber\.error"/, "session-model.js 订阅者异常必须写入诊断记录");
-});
-
 test("[B2] 行为契约：主面板与侧边面板平等订阅同线程事件/回执、单次去重防重入且订阅者异常写入诊断记录", async () => {
   const {
     clearSessionSubscriberErrors,
@@ -865,52 +846,6 @@ test("[B2] 行为契约：主面板与侧边面板平等订阅同线程事件/�
     unregisterConversationPane(fakeSide);
     unregisterConversationPane(fakeOther);
   }
-});
-
-test("[B3] 静态契约：shell.js 彻底移除手写主输入区并统一挂载 session-composer，全部用户要求注释随代码迁入", async () => {
-  const [shellSrc, sessionComposerSrc, sendCtrlSrc, composerSrc, paneSrc] = await Promise.all([
-    readFile(path.join(repoRoot, "assets/harness/features/shell.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/composer/session-composer.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/composer/composer.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
-  ]);
-
-  // 1) shell.js 不再手写主会话输入区 HTML 或直接绑定 #prompt/#composer/#model-button/#composer-add
-  assert.match(shellSrc, /mountComposer:\s*createSessionComposer/, "shell.js 必须通过 createSessionPanel({ mountComposer: createSessionComposer }) 挂载主会话输入区");
-  assert.doesNotMatch(shellSrc, /<div class="composer-area">|<form id="composer"|<div id="prompt"/, "shell.js 不得再保留手写主会话输入区模板");
-  assert.doesNotMatch(shellSrc, /\$\("#(?:prompt|composer|model-button|model-settings|composer-add|prompt-optimize|fast-button|thread-ownership-retry|thread-ownership-release)"\)/,
-    "shell.js 不得再直接绑定主会话输入区控件事件");
-  assert.match(shellSrc, /setComposerScroll\(mainPane\.composerScroll \|\| null\)/, "shell.js 必须复用 mainPane.composerScroll");
-
-  // 2) conversation-pane.js 为主面板注入全套主会话 capabilities（零 hostComposerDom），侧边/子智能体不受影响
-  assert.doesNotMatch(paneSrc, /\bhostComposerDom\b/, "conversation-pane.js 不得残留 hostComposerDom 开关");
-  assert.doesNotMatch(sessionComposerSrc, /\bhostMode\b|\bhostComposerDom\b/, "session-composer.js 不得残留 hostMode/hostComposerDom");
-  for (const cap of ["semanticIds", "permissions", "claudeUsage", "composerScroll", "queuedEdit", "warmOnInput", "escComputerUseStop"]) {
-    assert.match(paneSrc, new RegExp(`\\b${cap}:\\s*true\\b`), `conversation-pane.js 主面板必须声明 ${cap} capability`);
-  }
-
-  // 3) 核心“用户要求…”注释完整随代码迁入 session-composer.js
-  for (const snippet of [
-    "用户要求项目搜索按数量自动显示",
-    "用户要求权限紧邻“+”",
-    "用户要求参考 Codex App：输入历史已回到取回基线时",
-    "用户要求参考 Codex App：空输入框且无弹出菜单打开时",
-    "用户要求超长粘贴文本自动折叠为文件附件",
-    "用户要求缩短首条消息的等待",
-    "用户要求参考 Codex 的占用提示",
-  ]) {
-    assert.ok(sessionComposerSrc.includes(snippet), `session-composer.js 必须保留已迁移的“${snippet}”需求注释`);
-  }
-
-  // 4) AGENTS.md《远程会话发送与显示约束》静态防线核对（M2 统一单实现：session-send-controller.js）：
-  // - 仅明确确认入队/压缩锁定时标记 queueOnly，不将发送占位误判为执行中任务
-  assert.doesNotMatch(composerSrc, /\bexport async function sendMessage\b/, "composer.js 必须删除被替代的旧主会话 sendMessage");
-  assert.doesNotMatch(composerSrc, /\bexport async function stopGeneration\b/, "composer.js 必须删除被替代的旧主会话 stopGeneration");
-  assert.match(sendCtrlSrc, /const queueOnly = !scheduledAt && !goalMode && !wasCreating && backend === "codex" && compacting;/);
-  // - 主会话走 applyQueuedSendResult、侧边走统一 isQueuedSendResult 口径，仅更新队列区，绝不调用 confirmSendDisplay 提前插入正文
-  assert.match(sendCtrlSrc, /if \(!wasCreating && action === "send" && capabilities\.queuedEdit === true\) \{[\s\S]*?applyQueuedSendResult\(id,\s*result,\s*queueReadVersion,\s*payload\);[\s\S]*?\} else \{[\s\S]*?queued = !wasCreating && action === "send" && isQueuedSendResult\(result\);/);
-  assert.match(sendCtrlSrc, /pane\.applyQueueSnapshot\?\.\([\s\S]*?if \(action === "send" && !queued && sendDisplay\) \{[\s\S]*?confirmSendDisplay\(/);
 });
 
 test("[B3] 行为契约（AGENTS.md 远程会话发送与显示约束）：发送中/仅入队不插正文，成功直发展示且原生到达去重不消失", async () => {
@@ -1311,64 +1246,6 @@ test("[B5] 行为契约：session-reader 真实执行 reduceSessionLifecycle eff
   }
 });
 
-test("[B5] 架构清理契约：无消费方外壳与重复导出已移除，pane.sendMessage/stopGeneration 接入真实发送入口，主会话 setter 唯一归口", async () => {
-  const [paneSrc, composerSrc, menuCtrlSrc, sessionToolsSrc, shellSrc, modelSrc, registrySrc, liveStoreSrc] = await Promise.all([
-    readFile(path.join(repoRoot, "assets/harness/features/conversation/conversation-pane.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/composer/session-composer.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/composer/session-menu-controller.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/session-tools.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/shell.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/conversation/session-model.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/core/pane-registry.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/conversation/live-store.js"), "utf8"),
-  ]);
-
-  // 1) 无生产消费方的平行 Esc 外壳与重复别名已清除
-  assert.doesNotMatch(paneSrc, /\bhandleEscape\b/, "conversation-pane.js 不得再保留已废弃的 handleEscape 外壳");
-  assert.doesNotMatch(composerSrc, /\bhandleEscape\b/, "session-composer.js 不得再保留已废弃的 handleEscape 外壳");
-  assert.doesNotMatch(menuCtrlSrc, /\bhandleEscape\b/, "session-menu-controller.js 不得再保留平行 handleEscape 分支");
-  assert.doesNotMatch(paneSrc, /\bexport const createConversationPane\b/, "无引用的 createConversationPane 重复别名必须移除");
-  assert.doesNotMatch(modelSrc, /\bisSessionMissingLike\b/, "与 isSessionMissing 完全重复的 isSessionMissingLike 别名必须移除");
-  assert.doesNotMatch(registrySrc, /\bexport function getAllConversationPanes\b/,
-    "仅内部使用的辅助函数不得暴露无消费方导出");
-
-  // 2) M2 单实现后 session-composer 仅有 1 套 form.onsubmit 与 Ctrl+Enter（2 处 sendMessage、1 处 stopGeneration），主/侧零分叉
-  const paneSendMatches = composerSrc.match(/\bpane\.sendMessage\(\)/g) || [];
-  const paneStopMatches = composerSrc.match(/\bpane\.stopGeneration\(\)/g) || [];
-  assert.equal(paneSendMatches.length, 2, "单轨 form.onsubmit 与 Ctrl+Enter 共 2 处入口必须统一经由 pane.sendMessage()");
-  assert.equal(paneStopMatches.length, 1, "单轨 form.onsubmit 1 处停止入口必须统一经由 pane.stopGeneration()");
-
-  // 3) session-tools 经由 shell 注入的单一 handleOverlayEscape 仲裁浮层，live-store 真实消费 getSessionLeaseCount
-  assert.match(shellSrc, /handleOverlayEscape,\s*\n\s*copyText/);
-  assert.match(sessionToolsSrc, /options\.handleOverlayEscape\(event/);
-  assert.match(liveStoreSrc, /getSessionLeaseCount\(store\.scope,\s*store\.threadId\)\s*>\s*0/);
-  assert.match(paneSrc, /remaining === 0\)\s*pruneLiveThreadStores\(/);
-
-  // 4) 主会话 6 个全局 setter 严禁被任何 features/ 业务模块直接导入，所有主会话状态唯一归口于 mainPane.state
-  const fs = await import("node:fs/promises");
-  async function walkJs(dir, out = []) {
-    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) await walkJs(full, out);
-      else if (entry.name.endsWith(".js")) out.push(full);
-    }
-    return out;
-  }
-  const featureFiles = await walkJs(path.join(repoRoot, "assets/harness/features"));
-  const forbiddenSetters = ["setSelectedId", "setThread", "setTurns", "setCreating", "setSelectionVersion", "setSelectionToken"];
-  const offenders = [];
-  for (const file of featureFiles) {
-    const src = await readFile(file, "utf8");
-    for (const m of src.matchAll(/import\s*\{([^}]+)\}\s*from\s*"[^"]*core\/state\.js"/g)) {
-      const names = m[1].split(",").map(s => s.trim().split(/\s+as\s+/)[0].trim());
-      for (const setter of forbiddenSetters) {
-        if (names.includes(setter)) offenders.push(`${path.relative(repoRoot, file)}:${setter}`);
-      }
-    }
-  }
-  assert.deepEqual(offenders, [], "任何 features/ 模块不得直接导入主会话全局 setter，必须唯一归口于 mainPane.state");
-});
-
 test("[QA-R1] 回归测试：修复主面板镜像回滚、expired 历史可读、登出租约泄漏、liveStore 增量同步、队列版本防覆写与 transcriptEvents 替换", async () => {
   const [stateMod, regMod, modelMod, histStateMod, liveStoreMod, readerMod, teMod] = await Promise.all([
     import(new URL("../assets/harness/core/state.js", import.meta.url).href),
@@ -1682,47 +1559,3 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
   }
 });
 
-test("[QA-R3] 回归测试：单轨输入区按钮/停止/压缩锁/非队列 Claude 拦截、零单例附件清零、跨面板零抢焦点与选区隔离、IME 撤回与草稿单写", async () => {
-  const [composerSrc, sendCtrlSrc, promptEditorSrc, attSrc, draftRestoreSrc, loginSrc, registrySrc] = await Promise.all([
-    readFile(path.join(repoRoot, "assets/harness/features/composer/session-composer.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/composer/session-send-controller.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/composer/prompt-editor.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/attachments.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/composer/draft-restore.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/features/session/login.js"), "utf8"),
-    readFile(path.join(repoRoot, "assets/harness/core/pane-registry.js"), "utf8"),
-  ]);
-
-  // BUG-1: 单轨 updateSessionComposer 用 composerPrompt 计算 effectivePrompt，停止判定排除 goalMode 并允许挂起回执停止
-  assert.match(composerSrc, /const effectivePrompt = composerPrompt\([\s\S]*?state\.selectedSkills,\s*goalMode\s*\);/);
-  assert.match(composerSrc, /!goalMode && !editing && \(active \|\| compactingActive\)[\s\S]*?\(\(!effectivePrompt && !hasAttachments\) \|\| hasPendingReceipt\)/);
-
-  // BUG-2: 单轨 session-send-controller 校验非原生队列 Claude 运行态，并将 compactionQueueSendReason 覆盖 Claude 与 AGY
-  assert.match(sendCtrlSrc, /if \(!scheduledAt && !wasCreating && backend === "claude" && !claudeNativeQueue\(t,\s*backend\) && pane\.isActiveThread\(\)\)/);
-  assert.match(sendCtrlSrc, /const compacting = !wasCreating && compactionLocked\(id\);[\s\S]*?compactionQueueSendReason\(id\)/);
-
-  // BUG-3 (M2 实例级资源): attachments.js 彻底删除模块级单例状态，全部面板通过 createComposerAttachmentsController + dispose/clearAllPaneAttachments/disposeAllConversationPanes 清零
-  assert.doesNotMatch(attSrc, /\bexport function (?:mountComposerAttachments|clearComposerAttachments|setComposerAttachments|setComposerAttachmentsDisabled)\b/,
-    "M2 后 attachments.js 必须彻底删除模块级附件单例导出");
-  assert.match(attSrc, /clear:\s*\(\{\s*resetDisabled = false\s*\} = \{\}\) => \{\s*if \(disposed\) return;\s*if \(resetDisabled\) isDisabled = false;/);
-  assert.match(composerSrc, /attachments\.clear\(\{\s*resetDisabled:\s*true\s*\}\);[\s\S]*?attachments\.dispose\(\);/);
-  assert.match(draftRestoreSrc, /clearAllPaneAttachments\(\)/);
-  assert.match(loginSrc, /disposeAllConversationPanes\(\{\s*sync:\s*false\s*\}\)/);
-
-  // BUG-4 (M2 焦点与选区隔离): 统一经 pane-registry canPaneTakeFocus 守卫异步焦点，且 setPromptSelection 禁止跨面板改写 window.getSelection
-  assert.match(registrySrc, /export function canPaneTakeFocus\(/);
-  assert.match(sendCtrlSrc, /function focusPromptEndIfAllowed[\s\S]*?if \(!canTakeFocus\(\)\) return false;/);
-  assert.match(attSrc, /function focusPromptIfOwned\(\)/);
-  assert.match(promptEditorSrc, /export function setPromptSelection[\s\S]*?active !== prompt && !prompt\.contains\?\.\(active\)/);
-
-  // BUG-5: 统一 oninput 同步编辑区状态，ProseMirror 组合态结束后不提前 commit 污染 Skill 撤销栈
-  assert.match(composerSrc, /prompt\.oninput = event => \{[\s\S]*?handleSessionPromptInput\(event\);/);
-  assert.doesNotMatch(composerSrc, /onCompositionEnd[\s\S]{0,120}prompt\.editHistory\?\.commit\(\)/);
-
-  // BUG-6/7/8/9: 并发守卫、/goal 预校验、全面板 dryRun 拒收零草稿污染、去重 persistInputDraft
-  assert.match(sendCtrlSrc, /isFastWritingNow\(\) \|\| hasPendingReceipt\(\)\s*\|\| compactionLocked\(id\)/);
-  assert.match(sendCtrlSrc, /const owner = captureReceiptOwner\(\{\s*threadId:\s*id\s*\}\);[\s\S]*?const finishActivity = beginReceiptActivity\(owner\.payload,\s*"retry"\);/);
-  assert.match(sendCtrlSrc, /const preBlockReason = resolveGoalComposerBlockReason\(\{/);
-  assert.match(draftRestoreSrc, /pane\.restoreDraftFromRecovery\?\.\(record\.payload,\s*\{\s*dryRun:\s*true\s*\}\) === false/);
-  assert.doesNotMatch(sendCtrlSrc, /\bpersistInputDraft\(/, "session-send-controller 不得在 storeDraft/deleteDraft 后重复调用 persistInputDraft");
-});

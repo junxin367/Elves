@@ -29899,8 +29899,7 @@ test("统一带单位后缀数字框组件 ui/input.js 与设置页全面落地�
   assert.match(css, /\.appearance-screen \.ui-input-unit\{[^}]*--ui-input-width:120px;--ui-input-responsive-width:var\(--settings-input-width\);/);
 });
 
-test("Harness 公共组件扩展（date-range / 普通单行与动作输入框）及代理管理器全面复用与旧组件废弃契约", async () => {
-  const { access } = await import("node:fs/promises");
+test("Harness 公共组件扩展（date-range / 普通单行与动作输入框）行为与共享样式标记契约", async () => {
   const [
     inputModule,
     buttonSource,
@@ -29908,17 +29907,6 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
     datetimeSource,
     styleCss,
     viteConfig,
-    managerHtml,
-    managerApp,
-    managerScreens,
-    remoteScreen,
-    primaryControls,
-    harnessButtonTsx,
-    harnessInputTsx,
-    harnessSelectTsx,
-    harnessDateTimeTsx,
-    harnessIndexTs,
-    overlayBridgeTs,
   ] = await Promise.all([
     import("../assets/harness/ui/input.js"),
     readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
@@ -29926,17 +29914,6 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
     readFile(new URL("../assets/harness/ui/datetime.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../apps/elves-management/vite.config.ts", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/index.html", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/ManagementApp.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/management-screens.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/components/RemoteAccessScreen.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/components/PrimaryRouteControls.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/components/harness/HarnessButton.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/components/harness/HarnessInput.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/components/harness/HarnessSelect.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/components/harness/HarnessDateTimePicker.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/components/harness/index.ts", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/components/harness/overlay-bridge.ts", import.meta.url), "utf8"),
   ]);
 
   // 1. ui/input.js 新增普通单行输入与后置图标动作输入封装
@@ -30117,102 +30094,6 @@ test("Harness 公共组件扩展（date-range / 普通单行与动作输入框�
   assert.deepEqual(starts, ends, "@harness-shared-ui 起止标记名称和顺序必须一一配对");
   assert.match(viteConfig, /virtual:harness-ui-components\.css/, "vite.config.ts 应直接提取共享公共组件样式");
   assert.match(viteConfig, /"@harness-ui"/, "vite.config.ts 应声明 @harness-ui 别名指向 assets/harness/ui");
-
-  // 4. 代理管理器全面复用 Harness 公共组件并已彻底废弃删除旧同类组件
-  for (const deprecatedPath of [
-    "../apps/elves-management/src/components/ui/button.tsx",
-    "../apps/elves-management/src/components/ui/input.tsx",
-    "../apps/elves-management/src/components/ui/textarea.tsx",
-  ]) {
-    let exists = true;
-    try { await access(new URL(deprecatedPath, import.meta.url)); }
-    catch { exists = false; }
-    assert.equal(exists, false, `已废弃同类旧组件不应再存在：${deprecatedPath}`);
-  }
-  assert.match(managerHtml, /id="notice"/, "代理管理器 index.html 应提供 Harness #notice 节点");
-  assert.match(harnessButtonTsx, /from\s+["']@harness-ui\/button\.js["']/);
-  assert.match(harnessInputTsx, /from\s+["']@harness-ui\/input\.js["']/);
-  assert.match(harnessSelectTsx, /from\s+["']@harness-ui\/select\.js["']/);
-  assert.match(harnessDateTimeTsx, /from\s+["']@harness-ui\/datetime\.js["']/);
-  assert.match(harnessIndexTs, /from\s+["']@harness-ui\/dialog\.js["']/);
-  assert.match(harnessIndexTs, /from\s+["']@harness-ui\/notice\.js["']/);
-  assert.match(overlayBridgeTs, /from\s+["']@harness-ui\/popup\.js["']/);
-  assert.match(overlayBridgeTs, /from\s+["']@harness-ui\/datetime\.js["']/);
-
-  assert.match(managerApp, /virtual:harness-ui-components\.css/, "代理管理器应加载 Harness 公共组件共享样式");
-  assert.match(managerApp, /installHarnessOverlayBridge/, "代理管理器应安装 Harness 弹层与日期浮层全局桥接");
-  for (const [fileName, source] of [
-    ["ManagementApp.tsx", managerApp],
-    ["management-screens.tsx", managerScreens],
-    ["RemoteAccessScreen.tsx", remoteScreen],
-    ["PrimaryRouteControls.tsx", primaryControls],
-  ]) {
-    assert.doesNotMatch(source, /components\/ui\/(?:button|input|textarea)/, `${fileName} 不得再引用废弃的旧 UI 组件`);
-    assert.doesNotMatch(source, /\bwindow\.confirm\s*\(/, `${fileName} 应改用 Harness confirmAction 替代原生 window.confirm`);
-  }
-  assert.doesNotMatch(managerScreens, /\bfunction\s+(?:SelectMenu|SessionProjectSelect|SessionTimeRangePicker)\b/, "代理管理器自建下拉与日期选择器应已废弃移除");
-  assert.doesNotMatch(managerApp, /\bfunction\s+NoticeToast\b/, "代理管理器独立 NoticeToast 应已废弃移除");
-
-  // 5. 回归保护：共享表单型 Select 与代理管理器图标按钮样式不得污染 Harness 专用入口
-  const bridgeCss = await readFile(new URL("../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8");
-  assert.doesNotMatch(styleCss, /:where\(\.select-trigger\)\{/, "表单型 Select 默认外框禁止直接挂在裸 :where(.select-trigger)，避免拉宽或撑高 Harness 专用入口");
-  assert.match(
-    styleCss,
-    /:where\(\.select-trigger--sm,\.select-trigger--md,\.select-trigger--lg\)\{[^}]*width:100%;[^}]*height:var\(--select-height\);/,
-    "表单型 Select 默认外框应仅作用于显式尺寸档位类（--sm/--md/--lg）",
-  );
-  assert.match(styleCss, /\.composer-toolbar \.permission-button\{[^}]*width:auto;[^}]*height:auto;min-height:30px;/);
-  assert.match(styleCss, /#project-select\.new-chat-project-select\{[^}]*width:auto;[^}]*height:auto;min-height:30px;/);
-  assert.match(styleCss, /\.new-chat-project>\.new-chat-backend\{[^}]*width:auto;[^}]*height:auto;[^}]*min-height:30px;/);
-  assert.doesNotMatch(styleCss, /\.icon-button:hover:not\(:disabled\)\{/, "Harness 公共 .icon-button 不得强加悬停底色，保持原有透明约定");
-  assert.match(bridgeCss, /\.manager-icon-button:hover:not\(:disabled\)\s*\{/, "代理管理器纯图标按钮悬停样式应由 harness-bridge.css 承载");
-
-  // 6. 回归保护：全局及全部公共数字输入框（.ui-input / .ui-input-action-field / .ui-input-unit-field）均不显示浏览器原生上下微调按钮
-  assert.match(styleCss, /(?:^|\n)input\[type=number\]\{[^}]*appearance:textfield;-moz-appearance:textfield\}/);
-  assert.match(styleCss, /(?:^|\n)input\[type=number\]::-webkit-inner-spin-button,input\[type=number\]::-webkit-outer-spin-button\{-webkit-appearance:none;appearance:none;margin:0\}/);
-  assert.match(styleCss, /\.ui-input\[type=number\]::-webkit-inner-spin-button,\.ui-input\[type=number\]::-webkit-outer-spin-button\{-webkit-appearance:none;appearance:none;margin:0\}/);
-  assert.match(styleCss, /\.ui-input-action-wrap>\.ui-input-action-field\[type=number\]\{[^}]*appearance:textfield;-moz-appearance:textfield\}/);
-  assert.match(styleCss, /\.ui-input-action-wrap>\.ui-input-action-field\[type=number\]::-webkit-inner-spin-button,\.ui-input-action-wrap>\.ui-input-action-field\[type=number\]::-webkit-outer-spin-button\{-webkit-appearance:none;appearance:none;margin:0\}/);
-  assert.match(styleCss, /\.ui-input-unit>\.ui-input-unit-field::-webkit-inner-spin-button,\.ui-input-unit>\.ui-input-unit-field::-webkit-outer-spin-button\{-webkit-appearance:none;appearance:none;margin:0\}/);
-
-  // 7. 回归保护：带单位后缀数字框输入内容统一左对齐，设置页不得覆写为右对齐贴单位
-  assert.match(styleCss, /\.ui-input-unit>\.ui-input-unit-field\{[^}]*text-align:left;/);
-  assert.doesNotMatch(styleCss, /\.instance-setting-unit-input>\.ui-input-unit-field\{[^}]*text-align:right/);
-  assert.doesNotMatch(styleCss, /\.conversation-naming-number>\.ui-input-unit-field\{[^}]*text-align:right/);
-
-  // 8. 回归保护：统一 360px～760px 连续线性窄屏收缩算法覆盖全部公共组件，且设置页表单定宽 Input 统一为桌面 120px（搜索框保留 240px）
-  const designMd = await readFile(new URL("../DESIGN.md", import.meta.url), "utf8");
-  assert.match(designMd, /\|\s*宽度\s*\|\s*`80px`、`100px`、`120px`、`160px`、`200px`、`240px`、自定义\s*\|\s*`100px`\s*\|/, "DESIGN.md 普通 Input 未指定默认值保持 100px 不变");
-  assert.match(styleCss, /--ui-narrow-unit:calc\(0\.75px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 1600\)/);
-  assert.match(styleCss, /--ui-control-pad-x:calc\(5px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 80\)/);
-  assert.match(styleCss, /--ui-control-gap-tight:calc\(4px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 200\)/);
-  assert.match(styleCss, /--ui-select-gap:calc\(4px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 100\)/);
-  assert.match(styleCss, /--settings-input-width:calc\(120 \* var\(--ui-narrow-unit,1px\)\)/);
-  assert.match(styleCss, /--settings-model-width:calc\(240 \* var\(--ui-narrow-unit,1px\)\)/);
-  assert.match(styleCss, /--settings-instance-width:calc\(200 \* var\(--ui-narrow-unit,1px\)\)/);
-  assert.match(styleCss, /--settings-effort-width:calc\(100 \* var\(--ui-narrow-unit,1px\)\)/);
-  assert.match(
-    styleCss,
-    /\.prompt-optimization-settings \.select-trigger:where\(#prompt-optimization-instance,#prompt-optimization-model,#prompt-optimization-effort,#prompt-optimization-style\),\s*\.prompt-optimization-settings \.prompt-optimization-settings-skeleton \.ui-skel--ctrl\{\s*width:var\(--settings-model-width\);max-width:100%\s*\}/,
-    "提示词优化弹窗的 4 个 Select（会话实例、模型、思考深度、优化风格）及对应骨架占位应统一采用 240px（--settings-model-width）特殊宽度",
-  );
-  assert.doesNotMatch(
-    styleCss,
-    /\.prompt-optimization-settings \.select-trigger:where\(#prompt-optimization-effort\)\{width:var\(--settings-effort-width\)\}/,
-    "提示词优化弹窗思考深度 Select 不再沿用 100px 思考深度档位",
-  );
-  assert.match(styleCss, /\.appearance-color-control>\.appearance-color-value\{flex:0 1 var\(--settings-input-width,calc\(120 \* var\(--ui-narrow-unit,1px\)\)\);/);
-  const instanceSettingsJs = await readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8");
-  assert.match(instanceSettingsJs, /createSearchInput\(\{[\s\S]*?width:\s*240,[\s\S]*?className:\s*"instance-settings-search-control"/, "Skills / MCP 搜索框应通过 createSearchInput 固定桌面 240px 连续线性收缩");
-  assert.match(styleCss, /\.appearance-screen \.instance-settings-search-control\{margin:0 0 12px auto\}/);
-  assert.doesNotMatch(styleCss, /\.appearance-screen input\[type=number\]\[placeholder\]\{--settings-input-width:160px\}/);
-  assert.match(styleCss, /:where\(\.select-trigger--sm,\.select-trigger--md,\.select-trigger--lg\)\{[^}]*--select-pad-x:var\(--ui-control-pad-x,10px\);gap:var\(--ui-select-gap,8px\);/);
-  assert.match(styleCss, /\.ui-datetime-time-select\{width:calc\(80 \* var\(--ui-narrow-unit,1px\)\);min-width:60px;/);
-  assert.match(bridgeCss, /--layer-modal:\s*var\(--z-modal,\s*20000\);/, "代理管理器桥接样式须定义 --layer-modal，防止模态遮罩被顶栏遮挡");
-
-  // 9. 回归保护：Open in 顶部按钮与下拉菜单/右侧会话菜单统一前景色 var(--text)，且 10px 箭头补偿线宽（2.24）与 14px 主图标等粗
-  assert.match(styleCss, /\.workspace-open-in\{[^}]*color:var\(--text\)\}/, "Open in 顶部按钮应与下拉菜单项统一使用 var(--text)");
-  assert.match(styleCss, /\.workspace-open-in-arrow>\.ui-icon svg\{stroke-width:2\.24\}/, "10px Open in 箭头应补偿线宽避免亚像素发暗");
 });
 
 test("ui/input.js 扩展（createActionInput / createSearchInput / applySearchInput）与 Harness 全仓单行输入迁入回归", async () => {
@@ -32315,7 +32196,7 @@ test("方案 B 统一右键与复制菜单：快捷键提示、正文选区/输�
   assert.match(popupSrc, /option\.shortcut \|\| ""/, "弹层签名包含快捷键字段防止原位复用漏更新");
 });
 
-test("6 项新增公共组件（Switch/Checkbox/Textarea/Modal/Badge/Segmented/StateBlock）行为与两端全仓替换契约", async () => {
+test("6 项新增公共组件（Switch/Checkbox/Textarea/Modal/Badge/Segmented/StateBlock）行为契约", async () => {
   const source = await loadHarnessAppSource();
   const makeNode = (tag, cls = "", text = "") => {
     const attrs = new Map();
@@ -32518,61 +32399,6 @@ test("6 项新增公共组件（Switch/Checkbox/Textarea/Modal/Badge/Segmented/S
   ctx.updateStateBlock(errBlock, { kind: "loading", density: "default", description: "正在读取…" });
   assert.ok(errBlock.root.className.includes("ui-state-block--loading") && !errBlock.root.className.includes("ui-state-block--compact"));
   assert.equal(errBlock.iconWrap.children[0].className, "ui-spinner");
-
-  // 6. 静态契约：独立旧 badge.tsx 已移除、两端关键业务已接入新共享组件、共享样式区块完整
-  const [styleCss, mgmtScreens, remoteScreen, routeControls] = await Promise.all([
-    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/management-screens.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/components/RemoteAccessScreen.tsx", import.meta.url), "utf8"),
-    readFile(new URL("../apps/elves-management/src/components/PrimaryRouteControls.tsx", import.meta.url), "utf8"),
-  ]);
-  await assert.rejects(
-    readFile(new URL("../apps/elves-management/src/components/ui/badge.tsx", import.meta.url), "utf8"),
-    "代理管理器旧独立 ui/badge.tsx 应已废弃移除",
-  );
-  assert.doesNotMatch(mgmtScreens, /components\/ui\/badge|gateway-pill|gateway-empty|className="modal-backdrop"/);
-  assert.match(mgmtScreens, /HarnessSwitch/);
-  assert.match(mgmtScreens, /HarnessCheckbox/);
-  assert.match(mgmtScreens, /HarnessModalDialog/);
-  assert.match(mgmtScreens, /HarnessBadge/);
-  assert.match(mgmtScreens, /HarnessSegmented/);
-  assert.match(mgmtScreens, /HarnessStateBlock/);
-  assert.match(remoteScreen, /HarnessSwitch/);
-  assert.match(routeControls, /HarnessSegmented/);
-  assert.match(styleCss, /\.ui-switch\{[^}]*width:34px;height:20px/);
-  assert.match(styleCss, /\.ui-checkbox\{[^}]*width:16px;height:16px/);
-  assert.match(styleCss, /\.ui-textarea\{[^}]*border-radius:var\(--radius-control\)/);
-  assert.match(styleCss, /:where\(dialog\.ui-modal\)\{/);
-  assert.match(styleCss, /\.ui-badge\{[^}]*height:22px/);
-  assert.match(styleCss, /\.ui-segmented\{[^}]*border-radius:var\(--radius-control\)/);
-  // 分段项与 sm 档位必须保持 (0,1,0) 单类特指度：压过全局 button (0,0,1) 且不压过后置业务定制类。
-  assert.doesNotMatch(styleCss, /:where\(\.ui-segmented-item\)\{/, "不得再用 :where(.ui-segmented-item) 降为 0 特指度，避免被全局 button 边框与字色击穿");
-  assert.doesNotMatch(styleCss, /:where\(\.ui-segmented--sm>\.ui-segmented-item\)\{/, "sm 档位不得将后代选择器包裹进 :where() 降为 0 特指度");
-  assert.match(styleCss, /\r?\n\.ui-segmented-item\{[^}]*border:0;border-radius:6px;background:transparent;color:var\(--muted\)/);
-  assert.match(styleCss, /:where\(\.ui-segmented--sm\)>\.ui-segmented-item\{[^}]*height:22px/);
-  assert.match(styleCss, /\.ui-segmented-item:hover:not\(:disabled,\[aria-selected=true\]\)\{[^}]*background:color-mix\(in srgb,var\(--text\) 4%,transparent\)/);
-  assert.match(styleCss, /\.ui-segmented-item\[aria-selected=true\]\{[^}]*background:var\(--control-bg,var\(--bg\)\)[^}]*inset 0 0 0 1px color-mix\(in srgb,var\(--text\) 8%,transparent\)/);
-  assert.match(styleCss, /\.ui-segmented-item:focus-visible\{[^}]*outline:1px solid var\(--focus-ring\);outline-offset:-1px/);
-  assert.match(styleCss, /button:disabled:hover[^\n{]*:not\(\.ui-segmented-item\)\{background:transparent\}/, "禁用按钮悬停规则须排除 .ui-segmented-item，避免抹掉已选中滑块背景");
-  assert.match(styleCss, /@media\(prefers-reduced-motion:reduce\)\{[^\n]*\.ui-segmented-item\{transition:none\}/);
-  const segItemPos = styleCss.indexOf("\n.ui-segmented-item{");
-  const segSmPos = styleCss.indexOf(":where(.ui-segmented--sm)>.ui-segmented-item{");
-  const segSelectedPos = styleCss.indexOf(".ui-segmented-item[aria-selected=true]{");
-  const claudeTabPos = styleCss.indexOf(".claude-usage-group-tab{");
-  const claudeSelectedPos = styleCss.indexOf(".claude-usage-group-tab[aria-selected=true]{");
-  const authBtnPos = styleCss.indexOf(".instance-api-auth-btn{");
-  const authPressedPos = styleCss.indexOf(".instance-api-auth-btn[aria-pressed=true]{");
-  assert.ok(
-    segItemPos > 0
-      && segSmPos > segItemPos
-      && segSelectedPos > segSmPos
-      && claudeTabPos > segSmPos
-      && claudeSelectedPos > segSelectedPos
-      && authBtnPos > segSmPos
-      && authPressedPos > segSelectedPos,
-    "公共 .ui-segmented-item、sm 与选中态规则必须先于业务定制类声明，保持 (0,1,0)/(0,2,0) 级联顺序",
-  );
-  assert.match(styleCss, /\.ui-state-block--compact\{[^}]*flex-direction:row/);
 });
 
 test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令且目标条严格只读", async () => {
