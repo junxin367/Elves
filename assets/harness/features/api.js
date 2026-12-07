@@ -76,9 +76,13 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
         key === "instanceId" || key === "section" || key === "backend" || key === "scope"
         || key === "forceReload" || (key === "operation" && body.operation === "read")
       );
+    const isReadOnlyMcpQuery = path === "/api/settings/mcp"
+      && body && typeof body === "object" && !Array.isArray(body)
+      && (body.action === "read" || body.action === "preview");
     isMutatingRequest = body !== undefined
       && !path.startsWith("/api/read/")
       && !isReadOnlySettingsQuery
+      && !isReadOnlyMcpQuery
       && !workspaceReadEndpoint
       && !["/api/diagnostics", "/api/desktop/remote-access/status", "/api/desktop/remote-access/credentials"].includes(path)
       && !(path === "/api/settings/environments" && body?.force !== true);
@@ -116,6 +120,8 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
           && /(?:^|\/|\+)json(?:\s*;|$)/i.test(contentType || ""),
         ...(path.startsWith("/api/action/") && payloadResult?.notSent === true && payloadResult?.outcomeUnknown !== true
           ? { notSubmitted: true } : {}),
+        ...(typeof payloadResult?.errorCode === "string" ? { errorCode: payloadResult.errorCode } : {}),
+        ...(typeof payloadResult?.conflictInstanceId === "string" ? { conflictInstanceId: payloadResult.conflictInstanceId } : {}),
         ...(payloadResult?.outcomeUnknown === true ? { outcomeUnknown: true } : {})
       }
     );

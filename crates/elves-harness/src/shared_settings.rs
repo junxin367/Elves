@@ -277,6 +277,7 @@ pub(super) struct SharedSettings {
     serial: Mutex<()>,
     epoch: String,
     instance_revision: AtomicU64,
+    mcp_revision: AtomicU64,
 }
 
 impl SharedSettings {
@@ -286,6 +287,7 @@ impl SharedSettings {
             serial: Mutex::new(()),
             epoch: uuid::Uuid::new_v4().to_string(),
             instance_revision: AtomicU64::new(0),
+            mcp_revision: AtomicU64::new(0),
         }
     }
 
@@ -345,6 +347,20 @@ impl SharedSettings {
 
     pub fn instance_changed(&self, controller: &HarnessController, instance: &str) {
         self.publish_instance_change(controller, instance, None);
+    }
+
+    /// 跨实例统一 MCP 写入完成后定向广播，使用独立 mcp_revision，绝不递增 instance_revision，
+    /// 避免后续 /api/session 轮询误触发模型与 Skills 目录全量重探。
+    pub fn mcp_settings_changed(&self, controller: &HarnessController) {
+        let revision = self.mcp_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        controller.publish_event(json!({
+            "method": "remote/settingsChanged",
+            "params": {
+                "kind": "mcp",
+                "epoch": self.epoch,
+                "mcpRevision": revision
+            }
+        }));
     }
 
     pub fn instance_settings_changed(

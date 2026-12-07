@@ -1,0 +1,251 @@
+"""在所选 WSL 用户内安全读写 Claude (.claude.json) 与 Antigravity (mcp_config.json) 用户级 MCP 配置。
+
+安全与原子性边界：
+- 严格白名单目标路径，拒绝符号链接、非普通文件及非当前 WSL 用户拥有的文件；
+- 读取仅返回 `mcpServers` 子对象与文件 SHA-256 修订号，绝不透传 `.claude.json` 的账号/项目/凭据等其他键；
+- 写入 Claude 时复用原生 `.claude.json.lock` 目录锁（5s 超时，不强删他人持有的锁）；
+- 写入前复核 `expectedRevision` 并在替换前核对 `(st_ino, st_mtime_ns, st_size)`，保留 Linux 文件权限（默认 0600）。
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import time
+
+MAX_REQUEST_BYTES = 1024 * 1024
+MAX_CLAUDE_BYTES = 16 * 1024 * 1024
+MAX_ANTIGRAVITY_BYTES = 2 * 1024 * 1024
+LOCK_WAIT_SECONDS = 5.0
+
+
+class McpFileError(Exception):
+    def __init__(self, code, message, error_code=None):
+        self.code = code
+        self.message = message
+        self.error_code = error_code
+
+
+def resolve_target(target, claude_config_dir):
+    if target == "claude":
+        # 若调用方显式传入了 claudeConfigDir（含空字符串表示默认 $HOME/.claude.json），严格按入参解析；
+        # 仅当调用方省略该字段（None）时才回退环境变量，保证与 Rust 侧显示路径完全一致。
+        if claude_config_dir is None:
+            override = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+        else:
+            override = str(claude_config_dir).strip()
+        if override:
+            root = Path(override).expanduser()
+            if not root.is_absolute() or ".." in root.parts:
+                raise McpFileError(400, "Claude 配置目录必须为不含相对跳转的绝对路径")
+            return root / ".claude.json", MAX_CLAUDE_BYTES, True, "Claude .claude.json"
+        return Path.home() / ".claude.json", MAX_CLAUDE_BYTES, True, "Claude .claude.json"
+    if target == "antigravity":
+        return (
+            Path.home() / ".gemini" / "config" / "mcp_config.json",
+            MAX_ANTIGRAVITY_BYTES,
+            False,
+            "Antigravity mcp_config.json",
+        )
+    raise McpFileError(400, "不支持的 WSL MCP 目标类型")
+
+
+def compute_revision(exists, raw_bytes):
+    inner = hashlib.sha256(raw_bytes).hexdigest()
+    return hashlib.sha256(f"{str(exists).lower()}:{inner}".encode("utf-8")).hexdigest()
+
+
+def read_raw(path, max_bytes, label, check_owner):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return b"", "", None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise McpFileError(403, f"{label} 必须为普通文件，未读取或修改符号链接")
+    if check_owner and info.st_uid != os.getuid():
+        raise McpFileError(403, f"{label} 必须归属当前 WSL 用户")
+    if info.st_size > max_bytes:
+        raise McpFileError(413, f"{label} 超出大小上限")
+    raw = path.read_bytes()
+    if len(raw) > max_bytes:
+        raise McpFileError(413, f"{label} 超出大小上限")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise McpFileError(422, f"{label} 需要使用 UTF-8 编码") from None
+    return raw, text, info
+
+
+def parse_document(text, label):
+    clean = text.lstrip("\ufeff")
+    if not clean.strip():
+        return {}
+    try:
+        doc = json.loads(clean)
+    except ValueError:
+        raise McpFileError(422, f"{label} 格式无效，未覆盖原文件") from None
+    if not isinstance(doc, dict):
+        raise McpFileError(422, f"{label} 必须为 JSON 对象")
+    servers = doc.get("mcpServers")
+    if servers is not None and not isinstance(servers, dict):
+        raise McpFileError(422, f"{label} 中的 mcpServers 必须为对象")
+    return doc
+
+
+def preserve_style(original, rendered):
+    out = rendered
+    if "\r\n" in original:
+        out = out.replace("\r\n", "\n").replace("\n", "\r\n")
+    if original.startswith("\ufeff") and not out.startswith("\ufeff"):
+        out = "\ufeff" + out
+    return out
+
+
+def handle_read(target, claude_config_dir):
+    path, max_bytes, _, label = resolve_target(target, claude_config_dir)
+    raw, text, info = read_raw(path, max_bytes, label, check_owner=False)
+    doc = parse_document(text, label)
+    servers = doc.get("mcpServers")
+    if servers is None:
+        servers = {}
+    return {
+        "ok": True,
+        "exists": info is not None,
+        "revision": compute_revision(info is not None, raw),
+        "mcpServers": servers,
+    }
+
+
+def acquire_lock_dir(path, label):
+    lock_dir = Path(f"{path}.lock")
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            lock_dir.mkdir(mode=0o700)
+            return lock_dir
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise McpFileError(409, f"{label} 正在被其他进程更新，请稍后重试", "revisionConflict")
+            time.sleep(0.05)
+
+
+def handle_write(target, claude_config_dir, expected_revision, server_id, entry):
+    if not isinstance(server_id, str) or not server_id or len(server_id) > 128:
+        raise McpFileError(400, "MCP 服务名称无效")
+    if entry is not None and not isinstance(entry, dict):
+        raise McpFileError(400, "MCP 配置条目必须为 JSON 对象或 null")
+    path, max_bytes, use_lock, label = resolve_target(target, claude_config_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_dir = acquire_lock_dir(path, label) if use_lock else None
+    temporary = None
+    try:
+        raw, text, info = read_raw(path, max_bytes, label, check_owner=True)
+        current_rev = compute_revision(info is not None, raw)
+        if current_rev != expected_revision:
+            raise McpFileError(
+                409,
+                f"{label} 已在外部变化，请重新读取核对后再修改",
+                "revisionConflict",
+            )
+        if info is not None and not (stat.S_IMODE(info.st_mode) & 0o222):
+            raise McpFileError(403, f"{label} 为只读文件，未修改原文件")
+        doc = parse_document(text, label)
+        if entry is None:
+            servers = doc.get("mcpServers")
+            if isinstance(servers, dict):
+                servers.pop(server_id, None)
+        else:
+            servers = doc.get("mcpServers")
+            if servers is None:
+                servers = {}
+                doc["mcpServers"] = servers
+            servers[server_id] = entry
+        rendered = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+        output = preserve_style(text, rendered)
+        out_bytes = output.encode("utf-8")
+        if len(out_bytes) > max_bytes:
+            raise McpFileError(413, f"{label} 超出大小上限")
+        fd, temporary = tempfile.mkstemp(prefix=".elves-mcp-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode) if info is not None else 0o600)
+                stream.write(out_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except Exception:
+            if temporary:
+                Path(temporary).unlink(missing_ok=True)
+                temporary = None
+            raise
+        try:
+            current_stat = path.lstat()
+        except FileNotFoundError:
+            current_stat = None
+        if current_stat is not None and (
+            stat.S_ISLNK(current_stat.st_mode) or not stat.S_ISREG(current_stat.st_mode)
+        ):
+            raise McpFileError(403, f"{label} 必须为普通文件，未读取或修改符号链接")
+        if (info is None) != (current_stat is None) or (
+            info is not None
+            and current_stat is not None
+            and (info.st_ino, info.st_mtime_ns, info.st_size)
+            != (current_stat.st_ino, current_stat.st_mtime_ns, current_stat.st_size)
+        ):
+            raise McpFileError(
+                409,
+                f"{label} 在保存期间被其他进程修改，请重新读取核对",
+                "revisionConflict",
+            )
+        os.replace(temporary, path)
+        temporary = None
+        return {
+            "ok": True,
+            "revision": compute_revision(True, out_bytes),
+        }
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+        if lock_dir is not None:
+            try:
+                lock_dir.rmdir()
+            except OSError:
+                pass
+
+
+def main():
+    try:
+        raw_req = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
+        if len(raw_req) > MAX_REQUEST_BYTES:
+            raise McpFileError(413, "请求体超过上限")
+        req = json.loads(raw_req.decode("utf-8"))
+        if not isinstance(req, dict):
+            raise McpFileError(400, "请求体必须为 JSON 对象")
+        op = req.get("op")
+        target = req.get("target")
+        claude_dir = req.get("claudeConfigDir")
+        if op == "read":
+            result = handle_read(target, claude_dir)
+        elif op == "write":
+            result = handle_write(
+                target,
+                claude_dir,
+                req.get("expectedRevision", ""),
+                req.get("serverId"),
+                req.get("entry"),
+            )
+        else:
+            raise McpFileError(400, "不支持的操作类型")
+    except McpFileError as err:
+        result = {"ok": False, "code": err.code, "message": err.message}
+        if err.error_code:
+            result["errorCode"] = err.error_code
+    except (OSError, ValueError):
+        result = {"ok": False, "code": 503, "message": "无法安全读写 WSL MCP 配置文件，请核对后重试"}
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+if __name__ == "__main__":
+    main()

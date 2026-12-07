@@ -258,3 +258,158 @@ export function sideTooltipPoint(event, trigger) {
 export const HOVER_POPUP_DELAY_MS = 300;
 export let composerTooltips = null;
 export function setComposerTooltips(value) { return composerTooltips = value; }
+
+/**
+ * 面向设置页矩阵与复杂列表的可复用主题化富文本悬停提示（DESIGN.md 第 57 条：悬停 350ms 延迟、键盘聚焦即显、视口防裁切）。
+ * 仅依赖 ui/ 层，支持 data-tip-title / data-tip-mono / data-tip-text 三个结构化属性。
+ */
+export function installRichHoverTooltip(root, { delayMs = 350 } = {}) {
+  if (!root || typeof document === "undefined") return { close() {}, dispose() {} };
+  let timer = null;
+  let activeTrigger = null;
+  let node = null;
+  let pinned = false;
+
+  const findTrigger = target => {
+    const el = target?.closest?.("[data-tip-title],[data-tip-mono],[data-tip-text]");
+    return el && root.contains(el) ? el : null;
+  };
+
+  const close = () => {
+    clearTimeout(timer);
+    timer = null;
+    pinned = false;
+    if (activeTrigger) {
+      const desc = (activeTrigger.getAttribute("aria-describedby") || "")
+        .split(/\s+/).filter(id => id && id !== "ui-rich-hover-tooltip");
+      if (desc.length) activeTrigger.setAttribute("aria-describedby", desc.join(" "));
+      else activeTrigger.removeAttribute("aria-describedby");
+      if (activeTrigger.getAttribute("data-tip-toggle") === "click") {
+        activeTrigger.setAttribute("aria-expanded", "false");
+      }
+      activeTrigger = null;
+    }
+    node?.remove();
+    node = null;
+  };
+
+  const show = (trigger, { pin = false } = {}) => {
+    clearTimeout(timer);
+    timer = null;
+    if (!trigger?.isConnected || trigger.closest("[hidden],[inert]")) { close(); return; }
+    const title = (trigger.getAttribute("data-tip-title") || "").trim();
+    const mono = (trigger.getAttribute("data-tip-mono") || "").trim();
+    const text = (trigger.getAttribute("data-tip-text") || "").trim();
+    if (!title && !mono && !text) { close(); return; }
+    close();
+    activeTrigger = trigger;
+    pinned = Boolean(pin);
+    node = element("div", "composer-tooltip ui-rich-tooltip");
+    node.id = "ui-rich-hover-tooltip";
+    node.setAttribute("role", "tooltip");
+    if (title) node.append(element("div", "ui-rich-tooltip-title", title));
+    if (mono) node.append(element("div", "ui-rich-tooltip-mono", mono));
+    if (text) node.append(element("div", "ui-rich-tooltip-text", text));
+    const desc = (trigger.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+    trigger.setAttribute("aria-describedby", [...new Set([...desc, node.id])].join(" "));
+    if (trigger.getAttribute("data-tip-toggle") === "click") {
+      trigger.setAttribute("aria-expanded", "true");
+    }
+    if (typeof node.showPopover === "function") node.setAttribute("popover", "manual");
+    document.body.append(node);
+    if (node.hasAttribute("popover")) {
+      try { node.showPopover(); } catch {}
+    }
+    const anchor = trigger.getBoundingClientRect();
+    const view = window.visualViewport;
+    const vw = view?.width || window.innerWidth;
+    const vh = view?.height || window.innerHeight;
+    const ox = view?.offsetLeft || 0;
+    const oy = view?.offsetTop || 0;
+    const box = node.getBoundingClientRect();
+    const left = Math.max(ox + 8, Math.min(anchor.left + anchor.width / 2 - box.width / 2, ox + vw - box.width - 8));
+    const below = anchor.bottom + 6;
+    const above = anchor.top - box.height - 6;
+    const top = below + box.height <= oy + vh - 8 ? below : Math.max(oy + 8, above);
+    node.style.left = `${Math.round(left)}px`;
+    node.style.top = `${Math.round(top)}px`;
+  };
+
+  const onPointerOver = event => {
+    if (event.pointerType !== "mouse" || pinned) return;
+    const trigger = findTrigger(event.target);
+    if (!trigger) return;
+    if (activeTrigger === trigger && node) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => show(trigger, { pin: false }), Math.max(HOVER_POPUP_DELAY_MS, delayMs));
+  };
+  const onPointerOut = event => {
+    if (event.pointerType !== "mouse" || pinned) return;
+    const trigger = findTrigger(event.target);
+    if (!trigger) return;
+    if (event.relatedTarget && trigger.contains(event.relatedTarget)) return;
+    close();
+  };
+  const onFocusIn = event => {
+    if (document.documentElement.dataset.inputModality !== "keyboard") return;
+    const trigger = findTrigger(event.target);
+    if (trigger) show(trigger, { pin: false });
+  };
+  const onFocusOut = () => {
+    if (!pinned) close();
+  };
+  const onScroll = () => close();
+  const onClick = event => {
+    const trigger = findTrigger(event.target);
+    if (!trigger || trigger.getAttribute("data-tip-toggle") !== "click") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (activeTrigger === trigger && node && pinned) close();
+    else show(trigger, { pin: true });
+  };
+  const onPointerDown = event => {
+    const trigger = findTrigger(event.target);
+    if (trigger?.getAttribute("data-tip-toggle") === "click") return;
+    if (node && node.contains(event.target)) return;
+    close();
+  };
+  const onKeyDown = event => {
+    const trigger = findTrigger(event.target);
+    if (trigger?.getAttribute("data-tip-toggle") === "click" && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      if (activeTrigger === trigger && node && pinned) close();
+      else show(trigger, { pin: true });
+      return;
+    }
+    if (event.key === "Escape" || !pinned) close();
+  };
+
+  root.addEventListener("pointerover", onPointerOver);
+  root.addEventListener("pointerout", onPointerOut);
+  root.addEventListener("focusin", onFocusIn);
+  root.addEventListener("focusout", onFocusOut);
+  root.addEventListener("click", onClick);
+  // 监听 document 捕获阶段滚动，确保祖先滚动容器（如 #appearance-mcp-page）纵滚时立即关闭浮层，避免悬空残留。
+  document.addEventListener("scroll", onScroll, true);
+  document.addEventListener("pointerdown", onPointerDown, true);
+  document.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("resize", onScroll);
+  window.addEventListener("blur", onScroll);
+
+  return {
+    close,
+    dispose() {
+      close();
+      root.removeEventListener("pointerover", onPointerOver);
+      root.removeEventListener("pointerout", onPointerOut);
+      root.removeEventListener("focusin", onFocusIn);
+      root.removeEventListener("focusout", onFocusOut);
+      root.removeEventListener("click", onClick);
+      document.removeEventListener("scroll", onScroll, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onScroll);
+      window.removeEventListener("blur", onScroll);
+    },
+  };
+}

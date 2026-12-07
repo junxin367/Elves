@@ -3642,7 +3642,7 @@ body{font-weight:var(--ui-font-weight,400)}
   width:var(--settings-model-width);max-width:100%
 }
 /* 专用尺寸按钮（鉴权紧凑切换、面包屑返回、拖拽把手、接入行设置、版本紧凑操作标签、行内详情链接、危险红按钮）及显式小/大/紧凑公共按钮豁免设置页 36px 通用按钮覆写。 */
-:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.ui-datetime-trigger,.ui-datetime-icon-btn,.ui-datetime-preset,.ui-datetime-nav-btn,.ui-datetime-day,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-version-tag,.instance-version-inline-link,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item){
+:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.ui-datetime-trigger,.ui-datetime-icon-btn,.ui-datetime-preset,.ui-datetime-nav-btn,.ui-datetime-day,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-version-tag,.instance-version-inline-link,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item,.mcp-inst-pill){
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
   width:max-content;max-width:100%;height:var(--settings-control-height);min-height:var(--settings-control-height);
   padding:0 var(--settings-control-padding);border-radius:var(--settings-control-radius);font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap
@@ -3950,6 +3950,219 @@ body{font-weight:var(--ui-font-weight,400)}
 }
 
 /* ==========================================================================
+   跨实例统一 MCP 设置页（方案 B+ 恒定 48px 表头 + 零位移状态槽）
+   ========================================================================== */
+.ui-rich-tooltip{max-width:min(310px,calc(100vw - 16px));padding:8px 10px;text-align:left;white-space:normal;line-height:1.45}
+/* 继承 .composer-tooltip 反色底（--tooltip-bg / --tooltip-text），确保浅色/深色主题均有高对比度 */
+.ui-rich-tooltip-title{font-size:var(--control-font-size-sm,12px);font-weight:600;color:var(--tooltip-text)}
+.ui-rich-tooltip-mono{margin-top:2px;font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:var(--menu-description-font-size,11px);color:color-mix(in srgb,var(--tooltip-text) 86%,var(--tooltip-bg));word-break:break-all}
+.ui-rich-tooltip-text{margin-top:2px;font-size:var(--menu-description-font-size,11px);color:color-mix(in srgb,var(--tooltip-text) 80%,var(--tooltip-bg))}
+
+.mcp-settings-root{display:flex;flex-direction:column;min-width:0}
+.mcp-page-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:16px}
+.mcp-page-heading{flex:1 1 auto;min-width:0}
+.mcp-title-row{display:flex;align-items:center;gap:8px;min-height:32px}
+.mcp-title-row>.appearance-panel-title{margin:0}
+.mcp-title-info{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:6px;color:var(--muted);cursor:help;flex-shrink:0}
+.mcp-title-info>.ui-icon{width:15px;height:15px}
+.mcp-title-info:hover{color:var(--text);background:var(--hover)}
+.mcp-title-info:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.mcp-title-badge[hidden]{display:none}
+.mcp-page-subtitle{margin:6px 0 0}
+.mcp-header-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+.mcp-import-btn{position:relative;overflow:visible}
+/* 遵循 DESIGN.md #30：发现未导入角标绝对定位悬浮于按钮右上角，切态不改变按钮宽度。 */
+.mcp-button-dot{position:absolute;top:-6px;right:-4px;display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--accent-solid);color:var(--on-accent);border:2px solid var(--bg);font-size:var(--menu-description-font-size,11px);font-weight:600;line-height:1;font-variant-numeric:tabular-nums;pointer-events:none}
+.mcp-button-dot[hidden]{display:none}
+
+/* 筛选工具栏：全行 36px 等高对齐 */
+.mcp-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin-bottom:12px}
+.mcp-toolbar>.ui-input-search.mcp-search-box{flex:0 0 auto;width:240px;max-width:100%}
+.ui-segmented.mcp-filter-segmented{min-height:var(--settings-control-height,36px);padding:2px}
+.ui-segmented.mcp-filter-segmented>.ui-segmented-item{height:30px;padding:0 10px;gap:5px}
+.mcp-seg-count{font-size:var(--menu-description-font-size,11px);color:var(--muted);font-variant-numeric:tabular-nums}
+.mcp-toolbar-meta{flex:1 1 auto;min-width:0;display:flex;align-items:center;justify-content:flex-end;gap:12px;color:var(--muted);font-size:var(--control-font-size-sm,12px);user-select:none}
+.mcp-count-text{white-space:nowrap;font-variant-numeric:tabular-nums;flex-shrink:0}
+.mcp-overwrite-note{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:help}
+
+/* 矩阵卡片与 0 占高重读扫描线 */
+.mcp-card-host{position:relative;border:1px solid var(--line);border-radius:16px;background:var(--appearance-card-bg);overflow:hidden}
+.mcp-card-host>.ui-revalidating-bar{position:absolute;top:0;left:0;right:0;height:2px;z-index:4;overflow:hidden;opacity:0;pointer-events:none;transition:opacity var(--duration-control,150ms)}
+.mcp-card-host.is-revalidating>.ui-revalidating-bar{opacity:1}
+.mcp-card-host>.ui-revalidating-bar::after{content:"";display:block;width:34%;height:100%;background:linear-gradient(90deg,transparent,var(--accent-solid),transparent);animation:mcp-scan 1.15s linear infinite}
+
+.mcp-table-scroll{width:100%;overflow-x:auto;overflow-y:visible;scrollbar-width:thin}
+.mcp-table{width:100%;border-collapse:separate;border-spacing:0;table-layout:fixed}
+.mcp-table thead th{position:relative;background:color-mix(in srgb,var(--side) 76%,var(--bg));color:var(--muted);font-size:var(--control-font-size-sm,12px);font-weight:500;vertical-align:middle;user-select:none;white-space:nowrap}
+.mcp-table thead th.mcp-col-name{text-align:left;padding:10px 16px;border-bottom:1px solid var(--line)}
+.mcp-table thead th.mcp-col-actions{text-align:left;padding:10px 12px 10px 16px;border-bottom:1px solid var(--line)}
+
+/* 方案 B+ 恒定 48px 表头（Row 1 21px 环境图标分组条默认常驻 + Row 2 27px 实例列头） */
+.mcp-table thead th.mcp-group-start,.mcp-table tbody td.mcp-group-start{border-left:1px solid var(--line)}
+.mcp-table thead th.mcp-col-group{height:21px;padding:4px 5px 1px;border-bottom:0;text-align:center;line-height:1}
+.mcp-group-pill{display:flex;align-items:center;justify-content:center;width:100%;height:16px;border-radius:4px;background:color-mix(in srgb,var(--text) 4.5%,transparent);color:var(--muted);cursor:default}
+.mcp-group-pill[data-env=wsl]{background:color-mix(in srgb,var(--info) 11%,transparent);color:var(--info)}
+.mcp-group-pill[data-distro=ubuntu]{background:color-mix(in srgb,#e95420 14%,transparent);color:#e95420}
+.mcp-group-pill[data-distro=debian]{background:color-mix(in srgb,#d70a53 14%,transparent);color:#d70a53}
+:root[data-theme=light] .mcp-group-pill[data-distro=ubuntu]{color:#c84416}
+:root[data-theme=light] .mcp-group-pill[data-distro=debian]{color:#b80d48}
+.mcp-group-pill>.ui-icon{width:11px;height:11px}
+
+.mcp-table thead th.mcp-col-inst{height:27px;text-align:center;padding:1px 4px 5px;border-bottom:1px solid var(--line);line-height:1}
+.mcp-inst-head{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:20px;max-width:100%;padding:0 5px;border-radius:6px;cursor:default;line-height:1;transition:background-color var(--duration-control,150ms)}
+@media(hover:hover) and (pointer:fine){.mcp-inst-head:hover{background:var(--hover)}}
+.mcp-inst-head.is-error{opacity:.58}
+.mcp-inst-head>.ui-icon{width:16px;height:16px}
+:is(.mcp-inst-head,.mcp-inst-pill,.mcp-modal-inst-chip,.mcp-import-source-chip)>.ui-icon[data-backend=claude]{color:#d97757}
+:is(.mcp-inst-head,.mcp-inst-pill,.mcp-modal-inst-chip,.mcp-import-source-chip)>.ui-icon[data-backend=antigravity]{color:#3186ff}
+:is(.mcp-inst-head,.mcp-inst-pill,.mcp-modal-inst-chip,.mcp-import-source-chip)>.ui-icon[data-backend=codex]{color:var(--text)}
+.mcp-inst-head-name{font-size:var(--control-font-size-sm,12px);font-weight:600;color:var(--text);line-height:1;max-width:96px;overflow:hidden;text-overflow:ellipsis}
+.mcp-inst-head-count{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:16px;padding:0 5px;border-radius:999px;background:color-mix(in srgb,var(--text) 6%,transparent);font-size:var(--menu-description-font-size,11px);font-weight:600;line-height:1;color:var(--muted);font-variant-numeric:tabular-nums}
+.mcp-inst-head-count.has-active{background:color-mix(in srgb,var(--accent-solid) 13%,transparent);color:var(--accent-text)}
+.mcp-inst-head-count.is-err{background:color-mix(in srgb,var(--warning) 15%,transparent);color:var(--warning-text,var(--warning))}
+.mcp-inst-head.is-icon-only .mcp-inst-head-count{min-width:0;height:auto;padding:0;border-radius:0;background:transparent}
+.mcp-inst-head.is-icon-only .mcp-inst-head-count.has-active{background:transparent;color:var(--text-secondary)}
+.mcp-inst-head.is-icon-only .mcp-inst-head-count.is-err{background:transparent;color:var(--warning-text,var(--warning))}
+
+/* 横向滚动首末列固定 */
+.mcp-table .is-sticky-left{position:sticky;left:0;z-index:2}
+.mcp-table thead .is-sticky-left{z-index:3;background:color-mix(in srgb,var(--side) 76%,var(--bg))}
+.mcp-table tbody .is-sticky-left{background:var(--appearance-card-bg)}
+.mcp-table .is-sticky-right{position:sticky;right:0;z-index:2}
+.mcp-table thead .is-sticky-right{z-index:3;background:color-mix(in srgb,var(--side) 76%,var(--bg))}
+.mcp-table tbody .is-sticky-right{background:var(--appearance-card-bg)}
+.mcp-table-scroll.is-scrolled-left .is-sticky-left::after{content:"";position:absolute;top:0;right:-8px;bottom:0;width:8px;pointer-events:none;background:linear-gradient(90deg,rgba(0,0,0,.16),transparent)}
+.mcp-table-scroll.is-scrolled-right .is-sticky-right::before{content:"";position:absolute;top:0;left:-8px;bottom:0;width:8px;pointer-events:none;background:linear-gradient(270deg,rgba(0,0,0,.16),transparent)}
+
+.mcp-table tbody td{padding:11px 8px;border-bottom:1px solid color-mix(in srgb,var(--line) 68%,transparent);vertical-align:middle}
+.mcp-table tbody tr:last-child td{border-bottom:0}
+@media(hover:hover) and (pointer:fine){
+  .mcp-table tbody tr:hover td{background:var(--hover)}
+  .mcp-table tbody tr:hover td.is-sticky-left,.mcp-table tbody tr:hover td.is-sticky-right{background:linear-gradient(var(--hover),var(--hover)),var(--appearance-card-bg)}
+}
+.mcp-table tbody tr.is-inactive .mcp-server-name{color:var(--text-secondary)}
+/* 不在 td 上设 overflow:hidden，确保 .is-sticky-left::after 右侧滚动阴影贯穿整张表格高度；文本省略由内部容器负责 */
+.mcp-table tbody td.mcp-cell-name{padding:11px 16px}
+.mcp-name-main{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:nowrap}
+.mcp-status-dot{width:6px;height:6px;border-radius:50%;flex:0 0 6px;background:var(--muted);opacity:.55}
+.mcp-status-dot.is-active{background:var(--green);opacity:1}
+.mcp-status-dot.is-conflict{background:var(--warning);opacity:1}
+.mcp-server-name{font-size:var(--control-font-size-md,13px);font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.mcp-badge-mono{font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace)}
+.mcp-target-sub{margin-top:3px;padding-left:14px;font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:var(--control-font-size-sm,12px);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;user-select:text}
+
+.mcp-table tbody td.mcp-cell-toggle{text-align:center;padding:6px 4px}
+.mcp-check-hit{position:relative;display:inline-grid;place-items:center;width:32px;height:32px;border-radius:var(--radius-control,8px);cursor:pointer;transition:background-color var(--duration-control,150ms)}
+@media(hover:hover) and (pointer:fine){.mcp-check-hit:hover:not(.is-disabled){background:var(--hover)}}
+.mcp-check-hit.is-disabled{cursor:not-allowed}
+.mcp-check-hit.is-wsl-warn::after{content:"";position:absolute;top:5px;right:5px;width:5px;height:5px;border-radius:50%;background:var(--warning);pointer-events:none}
+.mcp-cell-spinner{display:inline-block;width:16px;height:16px;border:2px solid color-mix(in srgb,var(--accent-solid) 25%,transparent);border-top-color:var(--accent-solid);border-radius:50%;animation:mcp-spin .7s linear infinite}
+.mcp-cell-spinner--sm{width:14px;height:14px}
+.mcp-tip-wrap{display:inline-flex;align-items:center}
+
+.mcp-table tbody td.mcp-cell-actions{padding:6px 12px;text-align:right}
+.mcp-row-actions{display:inline-flex;align-items:center;gap:2px}
+.mcp-skel-line{display:flex;align-items:center;gap:8px}
+.mcp-skel-sub{padding-left:14px;margin-top:6px}
+
+/* 底部固定状态槽 */
+.mcp-footer-status-inline{display:inline-flex;align-items:center;gap:8px}
+.mcp-footer-status-inline>.ui-icon{width:16px;height:16px;flex-shrink:0}
+.mcp-footer-status-inline.is-warning{color:var(--warning-text,var(--warning))}
+.mcp-footer-status-inline.is-info{color:var(--info)}
+
+/* 移动端卡片流 */
+.mcp-mobile-list{display:none}
+.mcp-mobile-item{padding:14px 16px;border-bottom:1px solid color-mix(in srgb,var(--line) 68%,transparent)}
+.mcp-mobile-item:last-child{border-bottom:0}
+.mcp-mobile-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.mcp-mobile-info{min-width:0;flex:1 1 auto}
+.mcp-mobile-pills{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin-top:10px}
+/* 手机端按环境图标轻分组，每个实例胶囊仅保留勾选框与品牌图标（不显示实例名称与环境文字）。 */
+.mcp-mobile-env-group{display:inline-flex;align-items:center;gap:6px;padding:3px 6px 3px 5px;border:1px solid color-mix(in srgb,var(--line) 75%,transparent);border-radius:10px;background:color-mix(in srgb,var(--side) 55%,var(--bg))}
+.mcp-mobile-env-glyph{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:4px;color:var(--muted);flex-shrink:0}
+.mcp-mobile-env-glyph[data-env=wsl]{color:var(--info)}
+.mcp-mobile-env-glyph[data-distro=ubuntu]{color:#e95420}
+.mcp-mobile-env-glyph[data-distro=debian]{color:#d70a53}
+:root[data-theme=light] .mcp-mobile-env-glyph[data-distro=ubuntu]{color:#c84416}
+:root[data-theme=light] .mcp-mobile-env-glyph[data-distro=debian]{color:#b80d48}
+.mcp-mobile-env-glyph>.ui-icon{width:11px;height:11px}
+.mcp-inst-pill{position:relative;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 9px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--composer-bg,var(--bg));color:var(--text-secondary);font-size:var(--control-font-size-sm,12px);cursor:pointer;transition:background-color var(--duration-control,150ms),border-color var(--duration-control,150ms),color var(--duration-control,150ms)}
+.mcp-inst-pill.is-icon-only{gap:5px;padding:0 8px}
+.mcp-inst-pill.is-wsl-warn::after{content:"";position:absolute;top:3px;right:3px;width:5px;height:5px;border-radius:50%;background:var(--warning);pointer-events:none}
+.mcp-inst-pill>.ui-icon{width:15px;height:15px}
+.mcp-inst-pill[aria-pressed=true]{border-color:color-mix(in srgb,var(--accent-solid) 52%,var(--line));background:color-mix(in srgb,var(--accent-solid) 12%,var(--composer-bg,var(--bg)));color:var(--text)}
+.mcp-inst-pill:disabled{opacity:.45;cursor:not-allowed}
+.mcp-pill-box{width:14px;height:14px;border-radius:4px;border:1px solid color-mix(in srgb,var(--line) 75%,var(--muted));display:inline-grid;place-items:center;flex-shrink:0}
+.mcp-inst-pill[aria-pressed=true] .mcp-pill-box{background:var(--accent-solid);border-color:var(--accent-solid)}
+.mcp-inst-pill[aria-pressed=true] .mcp-pill-box::after{content:"";width:7px;height:4px;margin-top:-1px;border-left:1.6px solid var(--on-accent);border-bottom:1.6px solid var(--on-accent);transform:rotate(-45deg)}
+
+/* 弹窗内部表单、导入与预览样式 */
+.ui-modal.mcp-modal-dialog{width:min(620px,calc(100vw - 24px))}
+.mcp-modal-body{display:flex;flex-direction:column;gap:12px}
+.mcp-form-field{display:flex;flex-direction:column;gap:6px}
+.mcp-form-label-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.mcp-form-label{font-size:var(--control-font-size-sm,12px);font-weight:600;color:var(--text)}
+.mcp-form-required{color:var(--danger-text,var(--danger))}
+.mcp-form-hint{font-size:var(--menu-description-font-size,11px);color:var(--muted)}
+.mcp-input-mono{font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace)}
+/* 预留 18px 校验错误槽，校验切换 0px 跳动 */
+.mcp-field-error{min-height:18px;font-size:var(--menu-description-font-size,11px);line-height:18px;color:var(--danger-text,var(--danger))}
+.mcp-modal-submit-error{margin-top:2px}
+.mcp-transport-panel{display:flex;flex-direction:column;gap:8px}
+.mcp-kv-section{display:flex;flex-direction:column;gap:8px;margin-top:2px}
+.mcp-kv-list{display:flex;flex-direction:column;gap:8px}
+.mcp-kv-row{display:flex;align-items:center;gap:6px}
+.mcp-kv-key{flex:0 0 38%;min-width:0}
+.mcp-kv-val{flex:1 1 auto;min-width:0}
+.mcp-kv-icon{flex-shrink:0}
+.mcp-wsl-override-box{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--line);border-radius:var(--radius-popup,12px);background:color-mix(in srgb,var(--side) 55%,var(--bg))}
+.mcp-wsl-override-box.is-highlighted{border-color:color-mix(in srgb,var(--warning) 55%,var(--line));background:color-mix(in srgb,var(--warning) 7%,var(--bg))}
+.mcp-wsl-override-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.mcp-wsl-override-desc{margin:0;font-size:var(--menu-description-font-size,11px);line-height:1.5;color:var(--muted)}
+.mcp-modal-inst-grid{display:flex;flex-wrap:wrap;gap:8px}
+.mcp-modal-inst-chip{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--composer-bg,var(--bg));font-size:var(--control-font-size-sm,12px);cursor:pointer;user-select:none}
+.mcp-modal-inst-chip.is-disabled{opacity:.45;cursor:not-allowed}
+.mcp-modal-brand-icon{width:14px;height:14px}
+
+.mcp-import-list{display:flex;flex-direction:column;gap:8px}
+.mcp-import-empty{display:flex;align-items:center;gap:8px;padding:16px;border:1px solid var(--line);border-radius:var(--radius-popup,12px);color:var(--text-secondary);font-size:var(--control-font-size-md,13px)}
+.mcp-import-empty>.ui-icon{width:16px;height:16px;color:var(--green);flex-shrink:0}
+.mcp-import-item{display:flex;align-items:flex-start;gap:10px;padding:12px;border:1px solid var(--line);border-radius:var(--radius-popup,12px);background:var(--composer-bg,var(--bg));cursor:pointer}
+.mcp-import-item.is-conflict{border-color:color-mix(in srgb,var(--warning) 45%,var(--line))}
+.mcp-import-item-copy{flex:1 1 auto;min-width:0}
+.mcp-import-item-top{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.mcp-import-preview{margin-top:4px;font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:var(--control-font-size-sm,12px);color:var(--muted);word-break:break-all}
+.mcp-import-conflict-note{margin-top:4px;font-size:var(--menu-description-font-size,11px);color:var(--warning-text,var(--warning))}
+.mcp-import-sources{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+.mcp-import-source-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border:1px solid var(--line);border-radius:999px;font-size:var(--menu-description-font-size,11px);color:var(--text-secondary)}
+.mcp-import-source-chip>.ui-icon{width:12px;height:12px}
+.mcp-modal-foot--split{justify-content:space-between;align-items:center}
+.mcp-modal-foot-actions{display:flex;align-items:center;gap:8px}
+.mcp-import-foot-count{font-size:var(--control-font-size-sm,12px);color:var(--muted);font-variant-numeric:tabular-nums}
+
+.mcp-preview-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
+.mcp-preview-wsl-toggle{display:inline-flex;align-items:center;gap:6px;font-size:var(--control-font-size-sm,12px);color:var(--text-secondary);cursor:pointer;user-select:none}
+.mcp-code-preview{margin:0;padding:12px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--code);color:var(--text);font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:var(--control-font-size-sm,12px);line-height:1.6;overflow-x:auto;user-select:text;white-space:pre}
+
+@keyframes mcp-scan{0%{transform:translateX(-120%)}100%{transform:translateX(360%)}}
+@keyframes mcp-spin{to{transform:rotate(360deg)}}
+
+@media(max-width:760px){
+  .mcp-page-header{flex-direction:column;gap:12px}
+  .mcp-header-actions{width:100%}
+  .mcp-header-actions>.ui-button{flex:1 1 0}
+  .mcp-toolbar>.ui-input-search.mcp-search-box{width:100%}
+  .mcp-toolbar-meta{width:100%;justify-content:space-between}
+  .mcp-table-scroll{display:none}
+  .mcp-mobile-list{display:block}
+}
+@media(prefers-reduced-motion:reduce){
+  .mcp-card-host>.ui-revalidating-bar::after,.mcp-cell-spinner{animation:none}
+  .mcp-inst-head,.mcp-check-hit,.mcp-inst-pill{transition:none}
+}
+
+/* ==========================================================================
    背景图片全工作区生效规则（仅在存在背景图片 data-has-background="true" 时启用）
    用户要求背景图片同时作用于设置页、定时任务/远程会话等功能页与会话栏（含主导航与侧边标签顶栏）：
    - 无背景图片时完整保留原有不透明 --bg / --side / --appearance-card-bg，外观与对比度零变化；
@@ -4000,7 +4213,7 @@ body{font-weight:var(--ui-font-weight,400)}
 :root[data-has-background=true] .mcp-table-scroll.is-scrolled-right .mcp-table tbody .is-sticky-right{background:var(--appearance-card-bg)}
 @media(hover:hover) and (pointer:fine){
   :root[data-has-background=true] .mcp-table-scroll.is-scrolled-left .mcp-table tbody tr:hover td.is-sticky-left,
-  :root[data-has-background=true] .mcp-table-scroll.is-scrolled-right .mcp-table tbody tr:hover td.is-sticky-right{background:color-mix(in srgb,var(--hover) 100%,var(--appearance-card-bg))}
+  :root[data-has-background=true] .mcp-table-scroll.is-scrolled-right .mcp-table tbody tr:hover td.is-sticky-right{background:linear-gradient(var(--hover),var(--hover)),var(--appearance-card-bg)}
 }
 /* 移动端关联会话整页与独立工具整页覆盖底层页面，通过不透明 var(--bg) 遮挡底层并启用内部镜像底图；PC 右侧标签内工具页保持透明不重复绘制。 */
 :root[data-has-background=true] .workspace.related-session-view>.conversation>.remote-background-layer,

@@ -133,7 +133,12 @@ export function icon(name) {
     // 用户要求新标签页与子智能体列表提供统一“子智能体”入口图标：主节点派生子节点的简洁拓扑图。
     subagents: '<circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5V12M12 12H8.5A2.5 2.5 0 0 0 6 14.5v1M12 12h3.5a2.5 2.5 0 0 1 2.5 2.5v1"/>',
     // 本机 API 设置页模型列表拖拽排序把手，沿用六点垂直握持样式。
-    grip: '<g fill="currentColor" stroke="none"><circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/></g>'
+    grip: '<g fill="currentColor" stroke="none"><circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/></g>',
+    // 跨实例 MCP 矩阵方案 B+ 顶层环境分组图形与原生映射预览图标（零环境文字）。
+    win: '<path d="M3 4.5 10.5 3.5V11H3ZM12 3.3 21 2V11H12ZM3 12.5H10.5V20L3 19ZM12 12.5H21V21.5L12 20.2Z" fill="currentColor" stroke="none"/>',
+    ubuntu: '<circle cx="12" cy="12" r="6" stroke-width="2"/><circle cx="12" cy="4.5" r="2" fill="currentColor" stroke="none"/><circle cx="5.5" cy="16" r="2" fill="currentColor" stroke="none"/><circle cx="18.5" cy="16" r="2" fill="currentColor" stroke="none"/>',
+    debian: '<path d="M12 4a8 8 0 1 1-6.5 12.6A5.2 5.2 0 1 1 15 11.2a2.6 2.6 0 1 1-4.5 1.8" stroke-width="2.1"/>',
+    code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>'
   };
   const node = element("span", "ui-icon");
   node.setAttribute("aria-hidden", "true");

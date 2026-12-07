@@ -43,6 +43,7 @@ import { renderSessionInstances } from "../session/instance-catalog.js";
 import { availableSessionInstances, installedSessionInstances } from "../session/instances.js";
 import { mountRemoteSettings } from "../settings/remote-settings.js";
 import { mountConversationNaming } from "../settings/conversation-naming.js";
+import { mountMcpSettings } from "../settings/mcp-settings.js";
 import { settingsEnvironments, settingsPageCache } from "../settings/instance-settings-cache.js";
 import {
   instanceSettingPages, mountInstanceSettingsPage, mountShortcuts,
@@ -402,6 +403,9 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <p class="appearance-hint">同一 Harness 的所有实例（Codex、Claude、Antigravity）主会话共用下方命名实例与模型，无需按实例单独选择。</p>
     <div id="appearance-naming-settings"></div>
     </section>
+    <section id="appearance-mcp-page" class="appearance-body appearance-settings-page" hidden>
+    <div id="appearance-mcp-settings"></div>
+    </section>
     <section id="appearance-shortcuts-page" class="appearance-body appearance-settings-page" hidden>
     <h3 class="appearance-panel-title">快捷键</h3>
     <div id="appearance-shortcuts-settings"></div>
@@ -583,6 +587,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     notificationPage.remove();
     notificationPage = null;
   };
+  let mcpSettings = null;
   const showAppearancePage = (page, pageTitle, entry) => {
     if (!isOpen() || !page?.isConnected) return false;
     wrapSettingsPage(page);
@@ -590,6 +595,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     if (page !== notificationPage) clearNotificationPage();
     for (const panel of panelHost.querySelectorAll(".appearance-settings-page"))
       panel.hidden = panel !== page;
+    if (page !== find("#appearance-mcp-page")) mcpSettings?.hide();
     for (const item of screen.querySelectorAll(".appearance-nav-item")) {
       if (item === entry) item.setAttribute("aria-current", "page");
       else item.removeAttribute("aria-current");
@@ -624,6 +630,10 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   find("#appearance-naming-entry").onclick = () => guardSubpageLeave(() => {
     if (showAppearancePage(find("#appearance-naming-page"), "会话命名", find("#appearance-naming-entry")))
       void namingSettings.show();
+  });
+  find("#appearance-mcp-entry").onclick = () => guardSubpageLeave(() => {
+    if (showAppearancePage(find("#appearance-mcp-page"), "MCP", find("#appearance-mcp-entry")))
+      mcpSettings.show();
   });
   find("#appearance-permissions-entry").onclick = () => guardSubpageLeave(async () => {
     const page = find("#appearance-permissions-page");
@@ -1109,6 +1119,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     })]));
   mountShortcuts(find("#appearance-shortcuts-settings"));
   const namingSettings = mountConversationNaming(find("#appearance-naming-settings"));
+  mcpSettings = mountMcpSettings(find("#appearance-mcp-settings"));
   // 用户要求可提前准备的设置按操作意图预读：只在导航悬停或聚焦时准备目标，不因打开设置扫描全部 CLI。
   for (const [id, prepare] of [
     ["permissions", () => {
@@ -1126,7 +1137,8 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       );
       return Promise.all([settingsPageCache("naming-info").read("", { background: true }),
         namingReady ? settingsPageCache("naming-models").read(id, { background: true }) : null]);
-    }]
+    }],
+    ["mcp", () => mcpSettings.preload()]
   ]) {
     const entry = find(`#appearance-${id}-entry`);
     entry.onpointerenter = entry.onfocus = () => {
@@ -1304,6 +1316,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     unsubscribeShared();
     remoteSettings.dispose();
     namingSettings.dispose();
+    mcpSettings.dispose();
     instancePermissions.dispose();
     for (const page of instancePages.values()) page.dispose();
     if (syncAppearanceThemeControls === sync) setSyncAppearanceThemeControls(null);

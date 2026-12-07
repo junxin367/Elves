@@ -11,7 +11,7 @@ import { sharedSettingsState, subscribeSharedSettings } from "./shared-state.js"
 
 // 与原生能力检查的 60 秒窗口一致；命中、失败和重新展示都不能延长原采集时间。
 const settingsFreshMs = 60000;
-const persistedSettingsSections = new Set(["general", "skills", "mcp", "hooks"]);
+const persistedSettingsSections = new Set(["general", "skills", "hooks"]);
 const persistedSettingsMaxAgeMs = 7 * 24 * 60 * 60 * 1000;
 const settingsEntries = new Map();
 let settingsOwner = "";

@@ -1,0 +1,714 @@
+//! 跨实例统一 MCP 管理子系统入口（`POST /api/settings/mcp`）。
+//!
+//! 职责边界：
+//! - 统一仓库（`<state_dir>/mcp-registry.json`）仅存规范服务定义，与 `harness.db` 隔离；
+//! - 各已安装且 `ready` 实例的原生配置文件作为启停状态、修订号与未纳管发现的活态真源；
+//! - 严格区分本机可写管理、远程脱敏切换与只读访问，写操作完成后广播 `remote/settingsChanged(kind:"mcp")`。
+use std::collections::{BTreeMap, HashSet};
+use std::sync::OnceLock;
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use super::{RejectReason, WebState, authorized, preferences};
+
+pub(crate) mod driver;
+pub(crate) mod model;
+pub(crate) mod reconcile;
+pub(crate) mod registry;
+pub(crate) mod transport;
+#[cfg(test)]
+mod tests;
+
+use driver::render_native_previews;
+use model::{McpError, McpServer, parse_server_input, validate_server_id};
+use reconcile::build_matrix_response;
+use transport::{read_all_snapshots, resolve_targets, write_instance_entry};
+
+static MCP_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
+
+impl IntoResponse for McpError {
+    fn into_response(self) -> Response {
+        let mut payload = json!({
+            "ok": false,
+            "message": self.message,
+        });
+        if let Some(code) = self.error_code {
+            payload["errorCode"] = json!(code);
+        }
+        if let Some(instance_id) = self.conflict_instance_id {
+            payload["conflictInstanceId"] = json!(instance_id);
+        }
+        if self.outcome_unknown {
+            payload["outcomeUnknown"] = json!(true);
+        } else {
+            payload["notSent"] = json!(true);
+        }
+        let mut response = (
+            StatusCode::from_u16(self.code).unwrap_or(StatusCode::BAD_REQUEST),
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(payload),
+        )
+            .into_response();
+        response.extensions_mut().insert(RejectReason(self.message));
+        response
+    }
+}
+
+fn no_store(value: Value) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+pub(super) fn desktop_management_allowed(
+    state: &WebState,
+    device: &super::Device,
+    read_only: bool,
+) -> bool {
+    state.desktop && device.key_id == super::desktop::DEVICE_KEY_ID && !read_only
+}
+
+async fn enabled_sidebar_ids(state: &WebState) -> Option<HashSet<String>> {
+    let snapshot = state.controller.shared_settings.snapshot().await.ok()?;
+    let instances = snapshot["settings"]["sessionInstances"].as_object()?;
+    Some(
+        instances
+            .iter()
+            .filter_map(|(id, enabled)| (enabled.as_bool() == Some(true)).then_some(id.clone()))
+            .collect(),
+    )
+}
+
+async fn load_live_state(
+    state: &WebState,
+    force_env: bool,
+) -> Result<(model::RegistryDocument, String, Vec<model::NativeInstanceSnapshot>), McpError> {
+    let (doc, rev) = registry::read(&state.controller.state_dir)?;
+    let environments = preferences::detect(&state.controller.state_dir, force_env).await;
+    let sidebar_ids = enabled_sidebar_ids(state).await;
+    let targets = resolve_targets(&environments, sidebar_ids.as_ref());
+    let snapshots = read_all_snapshots(&targets).await;
+    Ok((doc, rev, snapshots))
+}
+
+fn post_commit_read_error(_: McpError) -> McpError {
+    McpError::outcome_unknown("MCP 配置已写入，但重新读取最新状态失败，请点击重新读取核对")
+}
+
+fn require_registry_revision(payload: &Value) -> Result<&str, McpError> {
+    payload["expectedRegistryRevision"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| McpError::new(400, "缺少统一 MCP 仓库版本号，请重新读取后重试"))
+}
+
+/// 统一 MCP 管理 HTTP 端点：`POST /api/settings/mcp`。
+pub(super) async fn endpoint(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Response, McpError> {
+    let device = authorized(&state, &headers).await?;
+    let policy = *state
+        .controller
+        .access_policy
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let is_desktop = state.desktop && device.key_id == super::desktop::DEVICE_KEY_ID;
+    let read_only = !state.desktop && policy.read_only;
+    let action = payload["action"].as_str().unwrap_or("read");
+
+    match action {
+        "read" => {
+            let force = payload["force"].as_bool().unwrap_or(false);
+            let (doc, rev, snapshots) = load_live_state(&state, force).await?;
+            // 慢速环境探测完成后返回前再次校验设备授权，防止已吊销设备拿到活态快照。
+            state
+                .controller
+                .authorization(device, None)
+                .check()
+                .await
+                .map_err(super::authorization_error)?;
+            Ok(no_store(build_matrix_response(
+                &doc,
+                &rev,
+                &snapshots,
+                is_desktop,
+                read_only,
+            )))
+        }
+        "preview" => {
+            if !is_desktop {
+                return Err(McpError::new(
+                    403,
+                    "远程访问不支持查看原生配置文件映射，请在 Elves 本机端操作",
+                ));
+            }
+            let is_wsl_preview = payload["wsl"].as_bool().unwrap_or(false);
+            let server = if let Some(draft) = payload.get("server").filter(|v| v.is_object()) {
+                parse_server_input(draft)?
+            } else {
+                let id = payload["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                validate_server_id(id)?;
+                let (doc, _) = registry::read(&state.controller.state_dir)?;
+                doc.servers
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| McpError::new(404, "未找到指定的 MCP 服务"))?
+            };
+            state
+                .controller
+                .authorization(device, None)
+                .check()
+                .await
+                .map_err(super::authorization_error)?;
+            Ok(no_store(json!({
+                "ok": true,
+                "id": server.id,
+                "previews": render_native_previews(&server, is_wsl_preview),
+            })))
+        }
+        "toggle" => {
+            if read_only {
+                return Err(McpError::new(403, "当前为只读访问，无法修改 MCP 开关"));
+            }
+            let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
+            validate_server_id(id)?;
+            let instance_id = payload["instanceId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| McpError::new(400, "缺少目标会话实例 ID"))?;
+            let enabled = payload["enabled"]
+                .as_bool()
+                .ok_or_else(|| McpError::new(400, "开关状态必须为布尔值"))?;
+            let expected_registry_rev = require_registry_revision(&payload)?;
+            let expected_instance_rev = payload["expectedInstanceRevision"]
+                .as_str()
+                .ok_or_else(|| McpError::new(400, "缺少目标实例配置文件版本号"))?;
+
+            let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let authorization = state
+                .controller
+                .authorization(device, Some("mcpSettings"));
+            authorization
+                .check()
+                .await
+                .map_err(super::authorization_error)?;
+
+            let (doc, current_registry_rev) = registry::read(&state.controller.state_dir)?;
+            if current_registry_rev != expected_registry_rev {
+                return Err(McpError::revision_conflict(
+                    None,
+                    "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
+                ));
+            }
+            let server = doc
+                .servers
+                .get(id)
+                .ok_or_else(|| McpError::new(404, "该 MCP 服务已不在统一列表中，请重新读取"))?;
+
+            let environments = preferences::detect(&state.controller.state_dir, false).await;
+            let sidebar_ids = enabled_sidebar_ids(&state).await;
+            let targets = resolve_targets(&environments, sidebar_ids.as_ref());
+            let target = targets
+                .iter()
+                .find(|t| t.id == instance_id)
+                .ok_or_else(|| McpError::new(404, "目标会话实例当前不可用，请重新读取"))?;
+
+            write_instance_entry(
+                target,
+                id,
+                enabled.then_some(server),
+                expected_instance_rev,
+                &authorization,
+            )
+            .await?;
+
+            state
+                .controller
+                .shared_settings
+                .mcp_settings_changed(&state.controller);
+
+            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+                .await
+                .map_err(post_commit_read_error)?;
+            Ok(no_store(build_matrix_response(
+                &doc_after,
+                &rev_after,
+                &snapshots_after,
+                is_desktop,
+                read_only,
+            )))
+        }
+        "upsert" => {
+            if !desktop_management_allowed(&state, &device, read_only) {
+                return Err(McpError::new(
+                    403,
+                    "仅 Elves 本机可写端支持新增或编辑 MCP 服务",
+                ));
+            }
+            let mode = payload["mode"].as_str().unwrap_or("create");
+            if !matches!(mode, "create" | "update") {
+                return Err(McpError::new(400, "保存模式仅支持 create 或 update"));
+            }
+            let mut server = parse_server_input(&payload["server"])?;
+            let expected_registry_rev = require_registry_revision(&payload)?;
+            let expected_instance_revs: BTreeMap<String, String> = payload
+                .get("expectedInstanceRevisions")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let requested_instances: Option<Vec<String>> = payload
+                .get("enabledInstances")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                });
+
+            let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let authorization = state
+                .controller
+                .authorization(device, Some("mcpSettings"));
+            authorization
+                .check()
+                .await
+                .map_err(super::authorization_error)?;
+
+            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
+            if existing_rev != expected_registry_rev {
+                return Err(McpError::revision_conflict(
+                    None,
+                    "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
+                ));
+            }
+            if mode == "create" && existing_doc.servers.contains_key(&server.id) {
+                return Err(McpError::new(
+                    409,
+                    format!("已存在名为「{}」的 MCP 服务，请更换名称或直接编辑", server.id),
+                ));
+            }
+            if mode == "update" {
+                let Some(prev) = existing_doc.servers.get(&server.id) else {
+                    return Err(McpError::new(
+                        404,
+                        format!("MCP 服务「{}」已不存在，请重新读取", server.id),
+                    ));
+                };
+                // 保留之前导入留存的原生后端扩展键，防止编辑基础字段时丢弃未知原生配置。
+                if server.backend_extras.codex.is_empty() {
+                    server.backend_extras.codex = prev.backend_extras.codex.clone();
+                }
+                if server.backend_extras.claude.is_empty() {
+                    server.backend_extras.claude = prev.backend_extras.claude.clone();
+                }
+                if server.backend_extras.antigravity.is_empty() {
+                    server.backend_extras.antigravity = prev.backend_extras.antigravity.clone();
+                }
+            }
+
+            // 写入仓库前先预校验所有在线待同步目标实例的 revision 与 WSL 路径兼容，尽量避免半成功：
+            // - create：按前端勾选的 enabledInstances（去重，防重复写入引发假 409）；
+            // - update：自动同步更新该 MCP 当前已勾选且在线的实例，所有离线实例记录到 skippedOffline 明示用户。
+            let mut online_targets = Vec::new();
+            let mut skipped_offline = Vec::new();
+            match mode {
+                "create" => {
+                    let mut seen_ids = HashSet::new();
+                    for inst_id in requested_instances.unwrap_or_default() {
+                        if !seen_ids.insert(inst_id.clone()) {
+                            continue;
+                        }
+                        let Some(snap) = snapshots.iter().find(|s| s.target.id == inst_id) else {
+                            continue;
+                        };
+                        if !snap.available {
+                            skipped_offline.push(json!({
+                                "instanceId": snap.target.id,
+                                "label": snap.target.label,
+                                "reason": snap.error.clone().unwrap_or_else(|| "实例当前离线".into()),
+                            }));
+                            continue;
+                        }
+                        if let Some(exp) = expected_instance_revs.get(&inst_id)
+                            && !exp.is_empty()
+                            && exp != &snap.revision
+                        {
+                            return Err(McpError::revision_conflict(
+                                Some(snap.target.id.clone()),
+                                format!(
+                                    "{} 配置文件已在外部变化，请重新读取核对后再保存",
+                                    snap.target.label
+                                ),
+                            ));
+                        }
+                        if snap.target.is_wsl && server.transport == model::McpTransport::Stdio {
+                            let _ = driver::project_stdio_for_target(&server, true)?;
+                        }
+                        online_targets.push(snap.clone());
+                    }
+                }
+                _ => {
+                    for snap in &snapshots {
+                        if !snap.available {
+                            skipped_offline.push(json!({
+                                "instanceId": snap.target.id,
+                                "label": snap.target.label,
+                                "reason": snap.error.clone().unwrap_or_else(|| "实例当前离线".into()),
+                            }));
+                            continue;
+                        }
+                        if !snap
+                            .entries
+                            .get(&server.id)
+                            .is_some_and(|entry| entry.enabled)
+                        {
+                            continue;
+                        }
+                        if let Some(exp) = expected_instance_revs.get(&snap.target.id)
+                            && !exp.is_empty()
+                            && exp != &snap.revision
+                        {
+                            return Err(McpError::revision_conflict(
+                                Some(snap.target.id.clone()),
+                                format!(
+                                    "{} 配置文件已在外部变化，请重新读取核对后再保存",
+                                    snap.target.label
+                                ),
+                            ));
+                        }
+                        if snap.target.is_wsl && server.transport == model::McpTransport::Stdio {
+                            let _ = driver::project_stdio_for_target(&server, true)?;
+                        }
+                        online_targets.push(snap.clone());
+                    }
+                }
+            }
+
+            let server_clone = server.clone();
+            registry::mutate_checked(
+                &state.controller.state_dir,
+                &existing_rev,
+                &authorization,
+                move |doc| {
+                    doc.servers.insert(server_clone.id.clone(), server_clone);
+                    Ok(())
+                },
+            )
+            .await?;
+
+            let mut synced_instances = Vec::new();
+            let mut failed_instances = Vec::new();
+            for snap in &online_targets {
+                match write_instance_entry(
+                    &snap.target,
+                    &server.id,
+                    Some(&server),
+                    &snap.revision,
+                    &authorization,
+                )
+                .await
+                {
+                    Ok(_) => synced_instances.push(snap.target.id.clone()),
+                    Err(err) => failed_instances.push(json!({
+                        "instanceId": snap.target.id,
+                        "label": snap.target.label,
+                        "message": err.message,
+                    })),
+                }
+            }
+
+            state
+                .controller
+                .shared_settings
+                .mcp_settings_changed(&state.controller);
+
+            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+                .await
+                .map_err(post_commit_read_error)?;
+            let mut body = build_matrix_response(
+                &doc_after,
+                &rev_after,
+                &snapshots_after,
+                is_desktop,
+                read_only,
+            );
+            body["syncReport"] = json!({
+                "synced": synced_instances,
+                "skippedOffline": skipped_offline,
+                "failed": failed_instances,
+            });
+            Ok(no_store(body))
+        }
+        "delete" => {
+            if !desktop_management_allowed(&state, &device, read_only) {
+                return Err(McpError::new(
+                    403,
+                    "仅 Elves 本机可写端支持删除 MCP 服务",
+                ));
+            }
+            let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
+            validate_server_id(id)?;
+            let expected_registry_rev = require_registry_revision(&payload)?;
+            let expected_instance_revs: BTreeMap<String, String> = payload
+                .get("expectedInstanceRevisions")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let authorization = state
+                .controller
+                .authorization(device, Some("mcpSettings"));
+            authorization
+                .check()
+                .await
+                .map_err(super::authorization_error)?;
+
+            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
+            if existing_rev != expected_registry_rev {
+                return Err(McpError::revision_conflict(
+                    None,
+                    "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
+                ));
+            }
+            if !existing_doc.servers.contains_key(id) {
+                return Err(McpError::new(404, "该 MCP 服务已不存在，请重新读取"));
+            }
+
+            // 两阶段删除：先完成全部目标实例 revision 预校验，全部通过后再先提交统一仓库删除、
+            // 再清理各实例原生配置（与 upsert 顺序一致，杜绝原生已删但仓库提交失败引发假 notSent: true）。
+            let mut to_clean = Vec::new();
+            let mut skipped_offline = Vec::new();
+            for snap in &snapshots {
+                if !snap.available {
+                    skipped_offline.push(json!({
+                        "instanceId": snap.target.id,
+                        "label": snap.target.label,
+                        "reason": snap.error.clone().unwrap_or_else(|| "实例当前离线".into()),
+                    }));
+                    continue;
+                }
+                if !snap.entries.contains_key(id) {
+                    continue;
+                }
+                if let Some(exp) = expected_instance_revs.get(&snap.target.id)
+                    && !exp.is_empty()
+                    && exp != &snap.revision
+                {
+                    return Err(McpError::revision_conflict(
+                        Some(snap.target.id.clone()),
+                        format!("{} 配置文件已在外部变化，请重新读取核对后再删除", snap.target.label),
+                    ));
+                }
+                to_clean.push(snap);
+            }
+
+            let id_owned = id.to_owned();
+            registry::mutate_checked(
+                &state.controller.state_dir,
+                &existing_rev,
+                &authorization,
+                move |doc| {
+                    doc.servers.remove(&id_owned);
+                    Ok(())
+                },
+            )
+            .await?;
+
+            let mut cleaned = Vec::new();
+            let mut failed = Vec::new();
+            for snap in to_clean {
+                match write_instance_entry(&snap.target, id, None, &snap.revision, &authorization)
+                    .await
+                {
+                    Ok(_) => cleaned.push(snap.target.id.clone()),
+                    Err(err) => failed.push(json!({
+                        "instanceId": snap.target.id,
+                        "label": snap.target.label,
+                        "message": err.message,
+                    })),
+                }
+            }
+
+            state
+                .controller
+                .shared_settings
+                .mcp_settings_changed(&state.controller);
+
+            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+                .await
+                .map_err(post_commit_read_error)?;
+            let mut body = build_matrix_response(
+                &doc_after,
+                &rev_after,
+                &snapshots_after,
+                is_desktop,
+                read_only,
+            );
+            body["syncReport"] = json!({
+                "synced": cleaned,
+                "skippedOffline": skipped_offline,
+                "failed": failed,
+            });
+            Ok(no_store(body))
+        }
+        "import" => {
+            if !desktop_management_allowed(&state, &device, read_only) {
+                return Err(McpError::new(
+                    403,
+                    "仅 Elves 本机可写端支持从实例导入 MCP 服务",
+                ));
+            }
+            let items = payload["items"]
+                .as_array()
+                .filter(|arr| !arr.is_empty() && arr.len() <= model::MAX_SERVERS)
+                .ok_or_else(|| McpError::new(400, "请选择至少 1 个待导入的 MCP 服务"))?;
+            let expected_registry_rev = require_registry_revision(&payload)?;
+
+            let _write_guard = MCP_WRITE.get_or_init(|| Mutex::new(())).lock().await;
+            let authorization = state
+                .controller
+                .authorization(device, Some("mcpSettings"));
+            authorization
+                .check()
+                .await
+                .map_err(super::authorization_error)?;
+
+            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
+            if existing_rev != expected_registry_rev {
+                return Err(McpError::revision_conflict(
+                    None,
+                    "统一 MCP 仓库已被其他窗口更新，请重新读取核对",
+                ));
+            }
+
+            let mut imported: Vec<McpServer> = Vec::new();
+            for item in items {
+                let id = item["id"].as_str().map(str::trim).unwrap_or_default();
+                validate_server_id(id)?;
+                let source_id = item["sourceInstanceId"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                // 仅当调用方未指定 sourceInstanceId 时才自动回退任意在线实例；指定源失效时必须报 409，绝不悄悄换源。
+                let source_snap = if source_id.is_empty() {
+                    snapshots
+                        .iter()
+                        .find(|s| s.available && s.entries.contains_key(id))
+                } else {
+                    snapshots
+                        .iter()
+                        .find(|s| s.available && s.target.id == source_id && s.entries.contains_key(id))
+                }
+                .ok_or_else(|| {
+                    McpError::revision_conflict(
+                        (!source_id.is_empty()).then(|| source_id.to_owned()),
+                        format!("源实例中已无法读取「{id}」，请重新读取核对"),
+                    )
+                })?;
+                let mut srv = source_snap.entries[id].server.clone();
+                // 若同时在多个后端存在同名原生配置，合并各后端专有 extras 避免丢失未知扩展字段。
+                for snap in &snapshots {
+                    if !snap.available {
+                        continue;
+                    }
+                    if let Some(other) = snap.entries.get(id) {
+                        if srv.backend_extras.codex.is_empty()
+                            && !other.server.backend_extras.codex.is_empty()
+                        {
+                            srv.backend_extras.codex = other.server.backend_extras.codex.clone();
+                        }
+                        if srv.backend_extras.claude.is_empty()
+                            && !other.server.backend_extras.claude.is_empty()
+                        {
+                            srv.backend_extras.claude = other.server.backend_extras.claude.clone();
+                        }
+                        if srv.backend_extras.antigravity.is_empty()
+                            && !other.server.backend_extras.antigravity.is_empty()
+                        {
+                            srv.backend_extras.antigravity =
+                                other.server.backend_extras.antigravity.clone();
+                        }
+                    }
+                }
+                // 覆盖已纳管差异项时保留既有 WSL 覆盖配置与离线/未开启后端的专有 extras。
+                if let Some(prev) = existing_doc.servers.get(id) {
+                    if srv.backend_extras.codex.is_empty() {
+                        srv.backend_extras.codex = prev.backend_extras.codex.clone();
+                    }
+                    if srv.backend_extras.claude.is_empty() {
+                        srv.backend_extras.claude = prev.backend_extras.claude.clone();
+                    }
+                    if srv.backend_extras.antigravity.is_empty() {
+                        srv.backend_extras.antigravity = prev.backend_extras.antigravity.clone();
+                    }
+                    if !source_snap.target.is_wsl
+                        && let (Some(srv_stdio), Some(prev_stdio)) =
+                            (srv.stdio.as_mut(), prev.stdio.as_ref())
+                    {
+                        if srv_stdio.wsl_command.is_none() {
+                            srv_stdio.wsl_command = prev_stdio.wsl_command.clone();
+                        }
+                        if srv_stdio.wsl_args.is_none() {
+                            srv_stdio.wsl_args = prev_stdio.wsl_args.clone();
+                        }
+                    }
+                }
+                model::validate_server(&srv)?;
+                imported.push(srv);
+            }
+
+            let imported_count = imported.len();
+            registry::mutate_checked(
+                &state.controller.state_dir,
+                &existing_rev,
+                &authorization,
+                move |doc| {
+                    for srv in imported {
+                        doc.servers.insert(srv.id.clone(), srv);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+
+            state
+                .controller
+                .shared_settings
+                .mcp_settings_changed(&state.controller);
+
+            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+                .await
+                .map_err(post_commit_read_error)?;
+            let mut body = build_matrix_response(
+                &doc_after,
+                &rev_after,
+                &snapshots_after,
+                is_desktop,
+                read_only,
+            );
+            body["importedCount"] = json!(imported_count);
+            Ok(no_store(body))
+        }
+        _ => Err(McpError::new(400, "不支持的 MCP 操作类型")),
+    }
+}

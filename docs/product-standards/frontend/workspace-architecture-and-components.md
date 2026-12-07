@@ -55,7 +55,7 @@ flowchart TB
 | `queue/` | 排队消息 `queue.js`、队列共享状态 `state.js`、排队编辑 `queued-edit.js` 与恢复 `queued-edit-recovery.js`、发送显示 `sent-display.js` |
 | `goal/` | 目标输入 `composer.js` 与提交确认 `composer-submission.js`、目标状态 `status.js`、共享状态 `state.js` |
 | `appearance/` | 主题文件协议与动态加载 `theme-files.js`（读取 `assets/harness/themes/index.json` 与各主题 `.json`）、外观模型与派生色 `theme.js`、外观应用 `apply.js`、设置页面 `dialog.js` |
-| `settings/` | 环境、指令与回顾设置 `remote-settings.js` |
+| `settings/` | 环境、指令与回顾设置 `remote-settings.js`；会话命名 `conversation-naming.js`；会话实例与单实例 API 设置 `instance-settings.js` / `instance-api-settings.js` / `instance-settings-cache.js`；跨实例统一 MCP 管理 `mcp-settings.js` / `mcp-modals.js` / `mcp-header-model.js`；共享设置状态与同步 `shared-state.js` / `shared.js` |
 | 根 | 接口调用 `api.js`、主导航 `main-navigation.js`、定时任务 `scheduled-tasks.js`、远程会话 `remote-access.js`、页面骨架 `shell.js` 与共享引用 `shell-state.js`、审批面板 `approvals.js`、审批请求 `approval-requests.js` 与状态 `approval-state.js`、通知 `notifications.js`、Claude 控制提示 `claude-notices.js`、全局输入 `global-input.js`、本机文件 `local-files.js` |
 
 `node scripts/check-harness-assets.mjs` 检查分层，出现反向依赖（如 `ui/` 引用 `features/`）即失败；同时用 V8 只链接、不执行全部模块，具名导入在目标模块中不存在时报告出错的模块，避免页面上线后整页无法加载。`features/` 之间允许互相引用，但全部静态 `import` 不得成环：检查脚本发现环即失败，并给出一条最短的具体环（如 `a.js → b.js → a.js`）。动态 `import()` 的可选模块不参与求值顺序，不计入。
@@ -116,7 +116,7 @@ flowchart TB
 | `ui/dialog.js` | `confirmAction`、`openSettingsPrompt`、`createModalDialog`、`bindDialogBackdropClose` | 确认对话框、提示词编辑弹窗与标准容器弹窗壳（固定头、滚动正文、可选右对齐底栏、完整遮罩指针序列防拖选误关、背景滚动锁定与回焦） |
 | `ui/notice.js` | `notice` | 页面提示条 |
 | `ui/clipboard.js` | `copyText`、`copyImage`、`readClipboardText`、`readClipboardContent` | 复制文本/图片与受控剪贴板读取 |
-| `ui/tooltip.js` | `HOVER_POPUP_DELAY_MS`、`installComposerTooltips`、`composerTooltips`、`sideTooltipPoint` | 输入区与悬停气泡统一延迟（300ms）及主题化工具提示 |
+| `ui/tooltip.js` | `HOVER_POPUP_DELAY_MS`、`installComposerTooltips`、`composerTooltips`、`sideTooltipPoint`、`installRichHoverTooltip` | 输入区与悬停气泡统一延迟（300ms / 设置页富文本 350ms）及主题化工具提示 |
 | `ui/position.js` | `menuHorizontalLeft` | Select、普通按钮菜单和模型菜单的共享水平对齐；会话主菜单与 Open in 采用[定位例外](../core/product-behavior.md#已有特殊定位规则) |
 
 新增通用组件放在 `ui/`，只依赖 DOM 与其他 `ui/` 模块；需要业务行为时由调用方传入回调或通过注册函数接入。新增工作区普通操作按钮统一复用 `ui/button.js` 的 `createButton` / `applyButton`，不在业务模块内零散拼装按钮外观；显示及豁免见[公共 Button](../core/product-behavior.md#公共-button)。新增工作区日期/时间表单统一复用 `ui/datetime.js` 的 `createDateTimePicker`，不在业务模块内直接使用原生 `datetime-local` 或 `<select>`；显示及交互见[公共 DateTime](../core/product-behavior.md#公共-datetime)。新增工作区普通单行输入、带后置图标动作输入、页面级搜索框与带单位后缀数字输入统一复用 `ui/input.js` 的 `createTextInput` / `applyTextInput`、`createActionInput` / `applyActionInput`、`createSearchInput` / `applySearchInput` 与 `createUnitInput` / `applyUnitInput`，不在业务模块内零散手写输入外框、清除按钮或外置单位文案；显示及宽度档位见[公共单行与带单位输入框](../core/product-behavior.md#公共单行与带单位输入框)。新增工作区下拉表单复用 `selectControl`，通过 `setSelectValue` 和 `setSelectOptions` 同步程序状态，不另建原生下拉或独立弹层。显示及交互见[公共 Select](../core/product-behavior.md#公共-select)。

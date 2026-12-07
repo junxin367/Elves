@@ -217,6 +217,13 @@ export async function refreshSharedSettings(detail = {}) {
 }
 export function receiveSharedSettings(params = {}) {
   const scope = privateInputScope(session);
+  if (params.kind === "mcp") {
+    // 跨实例统一 MCP 写入定向通知，不触发无关的模型/Skills 目录重探或整份共享设置拉取。
+    if (scope && (!params.epoch || !state.epoch || params.epoch === state.epoch)) {
+      notifySharedSettings({ mcpChanged: true, epoch: params.epoch, mcpRevision: params.mcpRevision });
+    }
+    return;
+  }
   void refreshSharedSettings(params.kind === "instance"
     ? { instanceId: params.instanceId, instanceRevision: params.instanceRevision, epoch: params.epoch,
       // 用户要求按实际影响刷新；事件入口必须保留服务端的布尔标记，不能在转发时丢失后退回全量探测。

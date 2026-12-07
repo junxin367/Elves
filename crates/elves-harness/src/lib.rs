@@ -89,6 +89,7 @@ mod queue_input;
 mod instance_settings;
 mod instances;
 mod local_proof;
+mod mcp;
 mod memory_report;
 mod ngrok_tunnel;
 mod open_in;
@@ -4245,6 +4246,10 @@ fn scoped_router(
             post(instance_settings::api_settings),
         )
         .route(
+            "/api/settings/mcp",
+            post(mcp::endpoint).layer(DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
             "/api/settings/conversation-naming",
             get(conversation_naming::status),
         )
@@ -5249,6 +5254,11 @@ async fn session(
     // 用户要求会话实例独立 API 设置页（含 API Key 与模型列表）仅在 Elves 本机端开放；远程网页、PWA 与 Android 始终为 false。
     response["capabilities"]["desktopInstanceApiSettings"] =
         json!(state.desktop && device.key_id == desktop::DEVICE_KEY_ID && !policy.read_only);
+    // 用户要求「设置 → 扩展 → MCP」升级为跨实例统一管理矩阵：显式声明统一 MCP 接口能力，
+    // 本机端开放完整增删改导入与原生映射查看（desktopMcpManagement），远程网页/PWA/Android 仅脱敏展示并切换已纳管开关。
+    response["capabilities"]["unifiedMcp"] = json!(true);
+    response["capabilities"]["desktopMcpManagement"] =
+        json!(mcp::desktop_management_allowed(&state, &device, !state.desktop && policy.read_only));
     Ok(Json(response))
 }
 
