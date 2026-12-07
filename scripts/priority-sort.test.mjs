@@ -419,11 +419,11 @@ test("方案 B 优先事项更多功能菜单结构：分组显示(置顶) + 分
   assert.equal(afterStatus[1].querySelector(".choice-check").textContent, "");
   assert.equal(afterStatus[2].querySelector(".choice-check").textContent, "✓");
 
-  // 独立开关「置顶」与排序规则互不干扰
+  // 独立开关「置顶」与排序规则互不干扰，且统一使用公共菜单勾号 ✓
   afterStatus[0].click();
   const afterPin = popup.list.querySelectorAll("button");
   assert.deepEqual(afterPin.map(b => b.getAttribute("aria-checked")), ["true", "false", "true"]);
-  assert.equal(afterPin[0].querySelector(".choice-check").textContent, "√");
+  assert.equal(afterPin[0].querySelector(".choice-check").textContent, "✓");
 
   // 确认图标均已在 ui/icons.js 注册，且 style.css 配置了分组标签与 priority-options-popup
   const iconsSource = await readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8");

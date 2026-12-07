@@ -557,8 +557,9 @@ export function recentPriorityMenuOptions(
   const currentSort = prioritySort === "status" ? "status" : "default";
   const accessible = label => disabled && disabledReason ? `${label}：${disabledReason}` : label;
   // 用户要求“优先事项”更多功能菜单采用方案 B（紧凑单行，176px 起自适应）：
-  // 1) 上方“分组显示”保留独立开关“置顶”（勾选显示“√”，表示显示置顶分组，不修改会话真实置顶状态）；
-  // 2) 分隔线下方“排序规则”提供互斥单选项“加入顺序”（默认）与“状态优先”，同一时间仅可选中一项。
+  // 1) 上方“分组显示”保留独立开关“置顶”（表示显示置顶分组，不修改会话真实置顶状态）；
+  // 2) 分隔线下方“排序规则”提供互斥单选项“加入顺序”（默认）与“状态优先”，同一时间仅可选中一项；
+  // 3) 全部菜单项的选中勾号统一复用公共菜单默认“✓”，避免“置顶”与其他选项勾号效果不统一。
   return [
     {
       value: "pinned",
@@ -568,7 +569,6 @@ export function recentPriorityMenuOptions(
       icon: "pin",
       checkable: true,
       selected: showPinned === true,
-      checkmark: "√",
       keepOpen: true,
       disabled,
       action: togglePinnedSection
@@ -582,7 +582,6 @@ export function recentPriorityMenuOptions(
       icon: "sortOrder",
       role: "menuitemradio",
       selected: currentSort === "default",
-      checkmark: "✓",
       keepOpen: true,
       disabled,
       action: () => {
@@ -598,7 +597,6 @@ export function recentPriorityMenuOptions(
       icon: "sortStatus",
       role: "menuitemradio",
       selected: currentSort === "status",
-      checkmark: "✓",
       keepOpen: true,
       disabled,
       action: () => {

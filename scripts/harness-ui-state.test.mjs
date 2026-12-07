@@ -7112,7 +7112,7 @@ test("实例多选菜单连续选择并显示勾选，全部会话同步清除�
   h.outside(); assert.equal(h.context.activePopup, null);
 });
 
-test("优先事项菜单连续切换置顶并显示用户指定的√，不关闭或改动实际会话置顶", () => {
+test("优先事项菜单连续切换置顶并统一显示✓，不关闭或改动实际会话置顶", () => {
   const h = sessionFilterPopupHarness();
   vm.runInContext(sourceSection("function recentPriorityMenuOptions(", "function renderSidebar("), h.context);
   let selected = false;
@@ -7130,7 +7130,7 @@ test("优先事项菜单连续切换置顶并显示用户指定的√，不关�
   const checked = popup.list.querySelector("button");
   assert.equal(h.context.activePopup, popup);
   assert.equal(checked.getAttribute("aria-checked"), "true");
-  assert.equal(checked.children.find(node => node.className.split(" ").includes("choice-check")).textContent, "√");
+  assert.equal(checked.children.find(node => node.className.split(" ").includes("choice-check")).textContent, "✓");
   before.click();
   assert.equal(selected, true, "重绘前选项的迟到点击不重复切换");
   checked.click();

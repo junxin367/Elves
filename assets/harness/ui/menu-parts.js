@@ -183,7 +183,7 @@ export function createMenuItem({
     node.append(hint);
   }
   if (showCheck) {
-    // 用户要求勾号与文字等大，并保留未选中时的占位；优先事项仍可传入既有“√”符号。
+    // 用户要求全项目菜单选中勾号统一使用“✓”并与文字等大，未选中时保留等宽占位。
     const check = element("span", "choice-check menu-check", selected ? checkmark || "✓" : "");
     check.setAttribute("aria-hidden", "true");
     node.append(check);
