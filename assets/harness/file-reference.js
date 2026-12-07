@@ -68,7 +68,7 @@ export function localFileReference(value, explicit = false, allowFilename = fals
   if (!hasExplicitLocalPrefix && path.includes("/") && isBarePublicHostSegment(path.split("/")[0])) return null;
   const name = path.split("/").at(-1);
   if (!name || name === "." || name === "..") return null;
-  if (!explicit && !/\.(?:md|mdx|txt|rst|log|json|jsonl|ya?ml|toml|xml|ini|conf|config|csv|tsv|js|mjs|cjs|jsx|ts|tsx|vue|svelte|css|scss|less|html?|rs|py|java|kt|kts|go|c|cc|cpp|h|hpp|cs|swift|sh|ps1|bat|sql|proto|gradle|properties|png|jpe?g|gif|webp|svg|pdf)$/iu.test(name)
+  if (!explicit && !/\.(?:md|mdx|txt|rst|log|json|jsonl|ya?ml|toml|xml|ini|conf|config|csv|tsv|js|mjs|cjs|jsx|ts|tsx|vue|svelte|css|scss|less|html?|rs|py|java|kt|kts|go|c|cc|cpp|h|hpp|cs|swift|sh|ps1|bat|sql|proto|gradle|properties|png|jpe?g|gif|webp|ico|svg|pdf)$/iu.test(name)
       && !/^(?:README|LICENSE|Dockerfile|Makefile|Cargo\.lock|\.gitignore|\.env)$/u.test(name)) return null;
   return { path, name, line: Number.isSafeInteger(line) && line <= 1000000 ? line : null };
 }

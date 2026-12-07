@@ -256,7 +256,7 @@ fn classify_disk_file(
         return Ok(DiskFileClass::MediaUnsupported);
     }
 
-    // 2. 光栅位图（PNG/JPEG/GIF/WebP）：复用同一份 256 KiB 文件头与尺寸预算校验。
+    // 2. 光栅位图（PNG/JPEG/GIF/WebP/ICO）：复用同一份 256 KiB 文件头与尺寸预算校验。
     if let Some(mime) = raster_mime(prefix) {
         let probe = formats::probe_raster(file, size)?;
         return Ok(DiskFileClass::Raster { mime, probe });
@@ -530,7 +530,7 @@ fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, 
                     formats::render_raster(&mut file, size, mime, probe, desktop)?
                 }
                 DiskFileClass::RasterInvalid => {
-                    formats::unsupported("文件内容不是受支持的 PNG、JPEG、GIF 或 WebP 图片")
+                    formats::unsupported("文件内容不是受支持的 PNG、JPEG、GIF、WebP 或 ICO 图片")
                 }
                 DiskFileClass::Svg {
                     oversized, bytes, ..

@@ -85,7 +85,8 @@ const posterPattern=/^\/api\/workspace\/media\/[a-f0-9]{64}\/poster$/u;
 export const validResource=v=>typeof v.resource==="string" && resourcePattern.test(v.resource);
 const rasterData=s=>typeof s==="string" && s.length<=12*1024*1024 && /^data:image\/(?:webp|png|jpeg);base64,[a-zA-Z0-9+/=]+$/u.test(s);
 export function validFormat(v) {
-  if(v.kind==="picture")return validResource(v)&&/^image\/(?:png|jpeg|webp|gif)$/u.test(v.mime)&&
+  // 用户要求文件预览增加 ICO 格式支持；浏览器原生渲染 image/x-icon（含多尺寸帧）。
+  if(v.kind==="picture")return validResource(v)&&/^image\/(?:png|jpeg|webp|gif|x-icon|vnd\.microsoft\.icon)$/u.test(v.mime)&&
     uint(v.width)&&uint(v.height)&&v.width>0&&v.height>0&&v.width*v.height<=16000000&&
     typeof v.localOriginal==="boolean"&&(v.thumbnail==null||rasterData(v.thumbnail));
   if(v.kind==="pdfPage")return uint(v.page)&&uint(v.pages)&&v.page<v.pages&&rasterData(v.dataUrl);

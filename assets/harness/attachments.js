@@ -1025,13 +1025,16 @@ function safeInlineSvgSource(source, maxBytes = 4 * 1024 * 1024) {
   }
 }
 
-export function safeInlineImageSource(source, { allowSvg = false } = {}) {
+export function safeInlineImageSource(source, { allowSvg = false, allowIco = allowSvg } = {}) {
   if (typeof source !== "string" || source.length > Math.ceil(25 * 1024 * 1024 / 3) * 4 + 64) return null;
   if (allowSvg) {
     const svg = safeInlineSvgSource(source);
     if (svg) return svg;
   }
-  const header = /^data:(image\/(?:png|jpeg|webp|gif));base64,/iu.exec(source);
+  // 用户要求文件与变更预览支持 ICO：仅在预览场景（allowIco）放行 image/x-icon，聊天附件继续保持原格式白名单。
+  const header = allowIco
+    ? /^data:(image\/(?:png|jpeg|webp|gif|x-icon|vnd\.microsoft\.icon));base64,/iu.exec(source)
+    : /^data:(image\/(?:png|jpeg|webp|gif));base64,/iu.exec(source);
   if (!header) return null;
   const encoded = source.slice(header[0].length);
   if (!encoded.length || encoded.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(encoded)) return null;
@@ -1039,7 +1042,9 @@ export function safeInlineImageSource(source, { allowSvg = false } = {}) {
   if (encoded.length / 4 * 3 - padding > 25 * 1024 * 1024) return null;
   try {
     const bytes = Uint8Array.from(atob(encoded.slice(0, 16)), character => character.charCodeAt(0));
-    return detectImageMime(bytes) === header[1].toLowerCase() ? source : null;
+    const declared = header[1].toLowerCase();
+    const expected = declared === "image/vnd.microsoft.icon" ? "image/x-icon" : declared;
+    return detectImageMime(bytes) === expected ? source : null;
   } catch {
     return null;
   }

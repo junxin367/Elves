@@ -88,6 +88,52 @@ fn webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
+// 逐帧校验 ICO 容器目录与载荷头（支持 PNG 压缩帧与传统 DIB 帧），返回最大有效图标帧的宽高。
+// 不开启 image crate 的 ico/bmp 特性，避免改变其他图片转码路径的解码能力边界。
+fn ico_dimensions(f: &mut File, info: &[u8], size: u64) -> Option<(u32, u32)> {
+    if info.len() < 22 || info[0..4] != [0x00, 0x00, 0x01, 0x00] {
+        return None;
+    }
+    let count = u16::from_le_bytes([info[4], info[5]]) as usize;
+    if count == 0 || count > 256 {
+        return None;
+    }
+    let dir_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if dir_end as u64 > size || dir_end > info.len() {
+        return None;
+    }
+    let mut best: Option<(u64, u16, u64, u32, u32)> = None;
+    for index in 0..count {
+        let entry = &info[6 + index * 16..6 + (index + 1) * 16];
+        let bit_count = u16::from_le_bytes([entry[6], entry[7]]);
+        let res_size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as u64;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as u64;
+        if res_size < 24 || offset < dir_end as u64 || offset.checked_add(res_size)? > size {
+            return None;
+        }
+        let head_len = res_size.min(40) as usize;
+        let mut buf = [0u8; 40];
+        let head = if offset
+            .checked_add(head_len as u64)
+            .is_some_and(|end| end <= info.len() as u64)
+        {
+            let start = offset as usize;
+            &info[start..start + head_len]
+        } else {
+            f.seek(SeekFrom::Start(offset)).ok()?;
+            f.read_exact(&mut buf[..head_len]).ok()?;
+            &buf[..head_len]
+        };
+        let (w, h) = ico_payload_dimensions(head)?;
+        let area = u64::from(w).saturating_mul(u64::from(h));
+        let candidate = (area, bit_count, res_size, w, h);
+        if best.is_none_or(|cur| (candidate.0, candidate.1, candidate.2) > (cur.0, cur.1, cur.2)) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, _, w, h)| (w, h))
+}
+
 pub(super) fn probe_raster(f: &mut File, size: u64) -> Result<RasterProbe, ApiError> {
     const HEADER_CAP: usize = 256 * 1024;
     f.rewind().map_err(io_error)?;
@@ -97,18 +143,28 @@ pub(super) fn probe_raster(f: &mut File, size: u64) -> Result<RasterProbe, ApiEr
         .take(HEADER_CAP as u64)
         .read_to_end(&mut info)
         .map_err(io_error)?;
-    let Ok(format) = image::guess_format(&info) else {
+    let format = if is_ico_prefix(&info) {
+        image::ImageFormat::Ico
+    } else if let Ok(format) = image::guess_format(&info) {
+        format
+    } else {
         return Ok(RasterProbe::Unsupported("图片格式无法识别"));
     };
     // WebP 三种 RFC 9649 格式（VP8X/VP8L/VP8 ）宽高均在前 30 字节内，直接校验避免 image-webp 忽略畸形 chunk_size 或截断 EXIF。
     let dimensions = if format == image::ImageFormat::WebP {
         webp_dimensions(&info)
+    } else if format == image::ImageFormat::Ico {
+        ico_dimensions(f, &info, size)
     } else {
         image::ImageReader::with_format(Cursor::new(&info), format)
             .into_dimensions()
             .ok()
     };
     let Some((width, height)) = dimensions else {
+        // ICO 已直接按目录偏移定界校验，失败说明文件损坏而非 EXIF 截断。
+        if format == image::ImageFormat::Ico {
+            return Ok(RasterProbe::Unsupported("ICO 图标格式无效或已损坏，未加载原图"));
+        }
         // 文件超过 256 KiB 采样窗时可能是合法大 EXIF/XMP 头导致截断，与真正畸形小图区分：
         // 仍拒绝内置预览解码，但不阻断浏览器直接打开原文件。
         if size > HEADER_CAP as u64 {

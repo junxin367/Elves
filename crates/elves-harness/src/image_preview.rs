@@ -104,8 +104,8 @@ fn thumbnail_from<R: BufRead + Seek>(
     original_size: u64,
     workspace: bool,
 ) -> Option<LoadedImage> {
-    // 动图继续使用原始内容，避免把 GIF、APNG 或动画 WebP 静默变成首帧。
-    if format == ImageFormat::Gif
+    // 动图与多帧 ICO 继续使用原始内容：避免把 GIF、APNG 或动画 WebP 静默变成首帧，也保持 ICO 原生多尺寸由浏览器直出。
+    if matches!(format, ImageFormat::Gif | ImageFormat::Ico)
         || format == ImageFormat::Png && PngDecoder::new(open()?).ok()?.is_apng().ok()?
         || format == ImageFormat::WebP && WebPDecoder::new(open()?).ok()?.has_animation()
     {

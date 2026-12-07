@@ -175,7 +175,8 @@ function independentFileWindowSupported() {
 // 保持菜单顺序不变，且复制区上方所有打开项都隐藏时不留悬空分隔线。
 // 优先采用后端 /api/workspace/file-capabilities 的内容与存在性实测结果；仅在旧服务或慢网兜底时使用本地推断表。
 const FILE_MENU_HTML_EXTS = new Set(["html", "htm", "xhtml"]);
-const FILE_MENU_RASTER_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp"]);
+// 用户要求文件预览增加 ICO 格式支持，本地兜底能力推断表同步将 ico 归入光栅图片而非不支持二进制。
+const FILE_MENU_RASTER_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "ico"]);
 const FILE_MENU_OFFICE_PREVIEW_EXTS = new Set(["xlsx", "xlsm", "xltx", "ods", "docx", "odt", "pptx"]);
 const FILE_MENU_MEDIA_PREVIEW_EXTS = new Set([
   "mp4", "m4v", "mov", "webm", "ogv", "ogg", "oga", "opus", "mp3", "m4a", "aac", "wav", "flac"
@@ -184,7 +185,7 @@ const FILE_MENU_UNSUPPORTED_BINARY_EXTS = new Set([
   "xls", "doc", "ppt", "7z", "rar", "tar", "gz", "bz2", "xz",
   "dwg", "dxf", "psd", "ai", "sketch", "fig",
   "sqlite", "sqlite3", "db", "exe", "dll", "msi",
-  "mkv", "avi", "wmv", "bmp", "ico", "avif",
+  "mkv", "avi", "wmv", "bmp", "avif",
   "wasm", "pyc", "so", "dylib", "bin", "apk", "ipa", "dmg", "iso"
 ]);
 const FILE_MENU_ANDROID_MAX_BROWSER_BYTES = 4 * 1024 * 1024;

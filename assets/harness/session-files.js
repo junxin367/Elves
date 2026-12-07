@@ -81,8 +81,9 @@ export function createWorkspaceLocation(initialPath = "") {
 const parentPath = path => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
 const fileName = path => path.replaceAll("\\", "/").split("/").at(-1) || "文件";
 const revisionValid = value => typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+// 用户要求文件与变更预览支持 ICO 图标；允许后端返回的 image/x-icon data URL。
 const imageValid = value => typeof value === "string"
-  && /^data:image\/(?:png|jpeg|gif|webp|svg\+xml);base64,[a-zA-Z0-9+/=]+$/u.test(value);
+  && /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[a-zA-Z0-9+/=]+$/u.test(value);
 // 与 document_preview.rs 同步：只接收结构化文字，不把办公文档的 HTML、宏或链接作为可执行内容。
 export function validRichFilePreview(value) {
   let characters = 0, cells = 0, blocks = 0;

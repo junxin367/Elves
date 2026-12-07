@@ -331,7 +331,7 @@ fn classify_change_sides(
             .iter()
             .any(|side| side.exists() && raster_mime(side.bytes()).is_none())
         {
-            ChangeDiffClass::ImageUnsupported("文件内容不是受支持的 PNG、JPEG、GIF 或 WebP 图片。")
+            ChangeDiffClass::ImageUnsupported("文件内容不是受支持的 PNG、JPEG、GIF、WebP 或 ICO 图片。")
         } else {
             ChangeDiffClass::ImagePreview
         }
@@ -2028,7 +2028,7 @@ fn file_content_from_side(
     } else if is_svg_path(path) {
         result["message"] = json!("SVG 包含不安全内容，暂不提供预览");
     } else if raster_extension(path) {
-        result["message"] = json!("文件内容不是受支持的 PNG、JPEG、GIF 或 WebP 图片");
+        result["message"] = json!("文件内容不是受支持的 PNG、JPEG、GIF、WebP 或 ICO 图片");
     } else if let Some(preview) = super::document_preview::preview(path, bytes) {
         // 用户要求表格、文档可在线读取；复用相同的目录边界、4 MiB 限额和授权复核，不上传第三方。
         for (key, value) in preview.as_object().expect("document preview object") {
@@ -3662,6 +3662,52 @@ fn tracked_local_stamp(root: &Path, relative: &str) -> Result<Option<FileStamp>,
     Ok(stamp)
 }
 
+// 校验 ICO 容器帧载荷头（PNG 帧读 IHDR，DIB 帧读 BITMAPINFOHEADER 且高度为 2×图标高）。
+fn ico_payload_dimensions(head: &[u8]) -> Option<(u32, u32)> {
+    if head.len() >= 24 && head.starts_with(b"\x89PNG\r\n\x1a\n") && &head[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
+        let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if head.len() >= 40 {
+        let bi_size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let bi_width = i32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        let bi_height = i32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+        let bi_planes = u16::from_le_bytes([head[12], head[13]]);
+        if matches!(bi_size, 40 | 52 | 56 | 108 | 124) && bi_width > 0 && bi_planes == 1 {
+            let h = bi_height.unsigned_abs() / 2;
+            if h > 0 {
+                return Some((bi_width as u32, h));
+            }
+        }
+    }
+    None
+}
+
+// 仅接受 Windows ICO（idType=1，拒绝 .cur）且目录项偏移合法；首帧头落在采样窗内时一并核验 PNG/DIB 载荷签名。
+fn is_ico_prefix(bytes: &[u8]) -> bool {
+    if bytes.len() < 22 || bytes[0..4] != [0x00, 0x00, 0x01, 0x00] {
+        return false;
+    }
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    if count == 0 || count > 256 {
+        return false;
+    }
+    let dir_end = 6usize.saturating_add(count.saturating_mul(16));
+    let res_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]) as usize;
+    let offset = u32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]) as usize;
+    if res_size < 24 || offset < dir_end {
+        return false;
+    }
+    if let Some(payload) = bytes.get(offset..) {
+        let avail = payload.len().min(res_size);
+        if avail >= 40 || (avail >= 24 && payload.starts_with(b"\x89PNG\r\n\x1a\n")) {
+            return ico_payload_dimensions(&payload[..avail]).is_some();
+        }
+    }
+    true
+}
+
 fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -3671,6 +3717,9 @@ fn raster_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/gif")
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         Some("image/webp")
+    } else if is_ico_prefix(bytes) {
+        // 用户要求文件预览增加 ICO 格式支持，复用位图预览与浏览器原图链路。
+        Some("image/x-icon")
     } else {
         None
     }
@@ -3969,6 +4018,7 @@ fn raster_extension_mime(path: &str) -> Option<&'static str> {
             "jpg" | "jpeg" => Some("image/jpeg"),
             "gif" => Some("image/gif"),
             "webp" => Some("image/webp"),
+            "ico" => Some("image/x-icon"),
             _ => None,
         })
 }
@@ -3989,7 +4039,7 @@ fn browser_file_mime(path: &str, bytes: &[u8]) -> (&'static str, bool) {
         Some("svg") if svg_preview_bytes(path, bytes).is_some() => ("image/svg+xml", false),
         Some("xml") => ("application/xml; charset=utf-8", false),
         Some("pdf") => ("application/pdf", false),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp") => ("application/octet-stream", false),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "ico") => ("application/octet-stream", false),
         _ if is_text(bytes) => ("text/plain; charset=utf-8", false),
         _ => ("application/octet-stream", false),
     }
@@ -7446,6 +7496,88 @@ mod tests {
         );
         assert!(svg_preview_bytes("safe.txt", br#"<svg></svg>"#).is_none());
         assert!(!is_text(b"a\0b"));
+    }
+
+    #[test]
+    fn workspace_ico_preview_supports_png_and_dib_frames_and_rejects_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. 真实多帧 PNG 压缩 ICO（官方 elves-app-icon.ico，含 16..256 八档）
+        let app_ico = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../apps/elves/src-tauri/icons/elves-app-icon.ico"),
+        )
+        .unwrap();
+        std::fs::write(root.join("app.ico"), &app_ico).unwrap();
+        assert_eq!(raster_mime(&app_ico), Some("image/x-icon"));
+        assert_eq!(browser_file_mime("app.ico", &app_ico), ("image/x-icon", false));
+        let mut f = File::open(root.join("app.ico")).unwrap();
+        let caps = preview::probe_disk_file(&mut f, "app.ico").unwrap();
+        assert!(caps.can_preview);
+        assert!(caps.can_open_browser_desktop);
+        assert!(caps.can_open_browser_android);
+        assert!(!caps.is_text_like);
+        let inspected = preview::inspect_default_for_test(root, "app.ico", true).unwrap();
+        assert_eq!(inspected["kind"], "picture");
+        assert_eq!(inspected["mime"], "image/x-icon");
+        assert_eq!(inspected["width"], 256);
+        assert_eq!(inspected["height"], 256);
+
+        // 2. 传统 BMP/DIB 帧 ICO（32×32，DIB biHeight=64）
+        let mut dib_ico = vec![0u8; 6 + 16 + 40];
+        dib_ico[2] = 1; // idType = ICO
+        dib_ico[4] = 1; // idCount = 1
+        dib_ico[6] = 32; // width
+        dib_ico[7] = 32; // height
+        dib_ico[12..14].copy_from_slice(&32u16.to_le_bytes()); // bpp
+        dib_ico[14..18].copy_from_slice(&40u32.to_le_bytes()); // dwBytesInRes
+        dib_ico[18..22].copy_from_slice(&22u32.to_le_bytes()); // dwImageOffset
+        dib_ico[22..26].copy_from_slice(&40u32.to_le_bytes()); // biSize
+        dib_ico[26..30].copy_from_slice(&32i32.to_le_bytes()); // biWidth
+        dib_ico[30..34].copy_from_slice(&64i32.to_le_bytes()); // biHeight = 2*32
+        dib_ico[34..36].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+        std::fs::write(root.join("classic.ico"), &dib_ico).unwrap();
+        let mut df = File::open(root.join("classic.ico")).unwrap();
+        let dcaps = preview::probe_disk_file(&mut df, "classic.ico").unwrap();
+        assert!(dcaps.can_preview);
+        let dinspected = preview::inspect_default_for_test(root, "classic.ico", false).unwrap();
+        assert_eq!(dinspected["kind"], "picture");
+        assert_eq!(dinspected["mime"], "image/x-icon");
+        assert_eq!(dinspected["width"], 32);
+        assert_eq!(dinspected["height"], 32);
+        assert!(dinspected["thumbnail"].is_null());
+
+        // 3. Git 变更两侧支持 ICO 图片差异预览与 data:image/x-icon;base64,...
+        let before = Side::absent();
+        let after = Side::regular(dib_ico.len() as u64, dib_ico.clone(), false, None);
+        assert!(matches!(
+            classify_change_sides(&before, &after, "classic.ico", "classic.ico"),
+            ChangeDiffClass::ImagePreview
+        ));
+        let side_json = after.public(true, "classic.ico");
+        assert_eq!(side_json["mime"], "image/x-icon");
+        assert!(
+            side_json["dataUrl"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("data:image/x-icon;base64,"))
+        );
+
+        // 4. 拒绝损坏/伪造 ICO 与 .cur 光标头
+        std::fs::write(root.join("fake.ico"), b"not an icon").unwrap();
+        assert_eq!(browser_file_mime("fake.ico", b"not an icon"), ("application/octet-stream", false));
+        let mut ff = File::open(root.join("fake.ico")).unwrap();
+        assert!(!preview::probe_disk_file(&mut ff, "fake.ico").unwrap().can_preview);
+
+        let mut oob_ico = dib_ico.clone();
+        oob_ico[14..18].copy_from_slice(&9999u32.to_le_bytes());
+        std::fs::write(root.join("oob.ico"), &oob_ico).unwrap();
+        let mut of = File::open(root.join("oob.ico")).unwrap();
+        assert!(!preview::probe_disk_file(&mut of, "oob.ico").unwrap().can_preview);
+
+        let mut cur = dib_ico.clone();
+        cur[2] = 2; // CUR
+        assert_eq!(raster_mime(&cur), None);
     }
 
     #[test]
