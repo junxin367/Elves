@@ -7,6 +7,7 @@ import { closePopup, openPopup, togglePopup } from "../ui/popup.js";
 import { session } from "../core/state.js";
 import { isAndroidContainer } from "../platform.js";
 import { closeAllApprovalDeckOverlays, restoreAllComposerFocusApprovalDecks } from "./approval-deck.js";
+import { mountDesktopUpdateControl } from "./desktop-update.js";
 
 export const mainNavigationItems = Object.freeze([
   { id: "conversation", label: "会话", icon: "chat" },
@@ -223,6 +224,11 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   };
   mobileMedia.addEventListener("change", syncMobileNavigation);
   syncMobileNavigation();
+  // 用户要求（2026-12-07）：仅 PC 独立客户端主工作区（排除独立会话窗口）在左侧主导航「设置」按钮正上方提供无弹窗直触自动更新入口。
+  const isSessionWindow = typeof document !== "undefined" && document.documentElement?.dataset?.sessionWindow === "true";
+  const disposeDesktopUpdate = desktopHost && !isSessionWindow
+    ? mountDesktopUpdateControl({ container: settingsArea, beforeNode: settings })
+    : () => {};
   chooseNavigation = choose;
   navigation.append(pages, settingsArea);
   workspace.before(shell);
@@ -231,6 +237,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     pendingLeave = null;
     ++leaveGuardEpoch;
     mobileMedia.removeEventListener("change", syncMobileNavigation);
+    disposeDesktopUpdate();
     footer.remove();
     disposeSettings?.();
     disposeScheduled?.();

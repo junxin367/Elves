@@ -39,6 +39,11 @@ description = "仅本机主工作区可读取和确认原生菜单已登记的�
 commands.allow = ["client_project_navigation"]
 
 [[permission]]
+identifier = "remote-desktop-updates"
+description = "仅本机主工作区可查询桌面自动更新状态、触发官方发行版下载/打开已下载安装包及检查更新，不可传入任意 URL 或本机路径。"
+commands.allow = ["client_update_state", "client_update_action", "client_update_check"]
+
+[[permission]]
 identifier = "about-close"
 description = "仅内置关于页可以关闭自身，不允许指定或操作其他窗口。"
 commands.allow = ["client_close_about"]

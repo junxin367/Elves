@@ -14,6 +14,7 @@ use url::Url;
 
 use crate::app_bar;
 use crate::appearance::{ThemeSnapshot, TitlebarTheme};
+use crate::desktop_updates::{self, DesktopUpdateCoordinator, DesktopUpdateSnapshot};
 use crate::resource_cache::{CacheInfo, ResourceCache};
 use crate::settings::{self, Settings, WindowState};
 
@@ -195,6 +196,8 @@ struct ClientState {
     project_navigation: Mutex<Option<ProjectNavigation>>,
     // 本机凭据仅留在原生内存，串行恢复并复用仍有效的令牌，避免多个窗口互相撤销授权。
     desktop_identity: tokio::sync::Mutex<Option<DesktopIdentity>>,
+    // PC 独立客户端自动更新状态机（GitHub Latest Release 检测、圆环进度下载、本地安装包复用与旧包清理）。
+    desktop_updates: Arc<DesktopUpdateCoordinator>,
 }
 
 struct DesktopIdentity {
@@ -236,6 +239,61 @@ fn client_project_navigation(
         *pending = None;
     }
     Ok(pending.clone())
+}
+
+fn ensure_main_workspace_caller(
+    webview: &tauri::Webview,
+    state: &ClientState,
+) -> Result<(), String> {
+    if webview.label() != CONTENT_LABEL
+        || webview.window().label() != WINDOW_LABEL
+        || !allows_service_url(
+            state,
+            WINDOW_LABEL,
+            &webview.url().map_err(|error| error.to_string())?,
+        )
+    {
+        return Err("只有 Elves 本机主工作区可以访问桌面自动更新功能。".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn client_update_state(
+    webview: tauri::Webview,
+    state: tauri::State<'_, ClientState>,
+) -> Result<DesktopUpdateSnapshot, String> {
+    ensure_main_workspace_caller(&webview, &state)?;
+    Ok(state.desktop_updates.snapshot())
+}
+
+#[tauri::command]
+fn client_update_action(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    state: tauri::State<'_, ClientState>,
+) -> Result<DesktopUpdateSnapshot, String> {
+    ensure_main_workspace_caller(&webview, &state)?;
+    Ok(desktop_updates::trigger_user_action(
+        app,
+        CONTENT_LABEL,
+        state.desktop_updates.clone(),
+    ))
+}
+
+#[tauri::command]
+fn client_update_check(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    state: tauri::State<'_, ClientState>,
+) -> Result<DesktopUpdateSnapshot, String> {
+    ensure_main_workspace_caller(&webview, &state)?;
+    let coordinator = state.desktop_updates.clone();
+    let current = coordinator.snapshot();
+    tauri::async_runtime::spawn(async move {
+        let _ = desktop_updates::run_check(app, CONTENT_LABEL, coordinator, true).await;
+    });
+    Ok(current)
 }
 
 struct SessionWindow {
@@ -1129,12 +1187,21 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     let maximize = MenuItem::with_id(app, "maximize", "最大化 / 还原", true, None::<&str>)?;
 
     let refresh = MenuItem::with_id(app, "refresh", "刷新页面", true, None::<&str>)?;
+    // 用户要求（2026-12-07）在系统托盘补充手动“检查更新”入口，主导航平时无更新隐藏保持极简。
+    let check_update = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
-            &show, &manager, &hide, &maximize, &refresh, &separator, &quit,
+            &show,
+            &manager,
+            &hide,
+            &maximize,
+            &refresh,
+            &check_update,
+            &separator,
+            &quit,
         ],
     )?;
     let icon = app
@@ -2297,6 +2364,14 @@ pub(crate) fn dispatch_app_menu_action(app: &tauri::AppHandle, action_id: &str) 
                 let _ = webview.reload();
             }
         }
+        "check_update" => {
+            show_window(app);
+            let coordinator = app.state::<ClientState>().desktop_updates.clone();
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = desktop_updates::run_check(app_handle, CONTENT_LABEL, coordinator, true).await;
+            });
+        }
         "quit" => quit_app(app),
         _ => {}
     }
@@ -2894,6 +2969,9 @@ pub fn run(
             client_choose_inputs,
             client_paste_inputs,
             client_project_navigation,
+            client_update_state,
+            client_update_action,
+            client_update_check,
             client_close_about
         ])
         .on_menu_event(handle_menu_event)
@@ -2907,6 +2985,7 @@ pub fn run(
             let settings = settings::load(&directory.join("settings.json"))?;
             let cache = ResourceCache::new(directory.join("web-resources"))?;
             let (cache_ready_tx, cache_ready_rx) = tokio::sync::watch::channel(false);
+            let desktop_updates = Arc::new(DesktopUpdateCoordinator::new(directory.clone()));
             app.manage(ClientState {
                 directory: directory.clone(),
                 settings: Mutex::new(settings.clone()),
@@ -2931,6 +3010,7 @@ pub fn run(
                 adding_folder: AtomicBool::new(false),
                 project_navigation: Mutex::new(None),
                 desktop_identity: tokio::sync::Mutex::new(None),
+                desktop_updates: desktop_updates.clone(),
             });
             // Windows Tauri 本地资源默认 Origin；先完成原生缓存接管，再打开内置启动页并准备本机 Harness。
             let home = Url::parse("http://tauri.localhost/index.html")?;
@@ -2954,6 +3034,14 @@ pub fn run(
             tauri::async_runtime::spawn(async move {
                 let _ = open_workspace(startup_app).await;
             });
+            let update_app = app.handle().clone();
+            let exit_probe_app = app.handle().clone();
+            desktop_updates::spawn_background_tasks(
+                update_app,
+                CONTENT_LABEL,
+                desktop_updates,
+                move || exit_probe_app.state::<ClientState>().lifecycle.is_exiting(),
+            );
             Ok(())
         })
         .build(tauri::generate_context!())?;

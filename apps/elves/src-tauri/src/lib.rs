@@ -16,6 +16,9 @@ pub mod app_menu;
 pub mod desktop;
 
 #[cfg(windows)]
+pub mod desktop_updates;
+
+#[cfg(windows)]
 pub mod devtools_debug;
 
 #[cfg(windows)]
