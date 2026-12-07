@@ -3217,6 +3217,9 @@ body{font-weight:var(--ui-font-weight,400)}
 .appearance-card .appearance-field>.appearance-field-copy{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
 .appearance-field-copy>small{color:var(--text-secondary);font-size:.85714rem;font-weight:400}
 .appearance-field-copy>small.is-error{color:var(--settings-error-text,var(--danger))}
+.appearance-field-copy>small.is-warning{color:var(--warning-text,var(--warning))}
+.appearance-field-copy>small.is-success{color:var(--green)}
+.appearance-field-copy>small.is-info{color:var(--info)}
 .appearance-field-copy--compact{justify-content:center;gap:2px;min-height:var(--settings-control-height,36px)}
 .appearance-field-copy--compact>.appearance-field-title{line-height:18px}
 .appearance-field-copy--compact>.settings-input-error{font-size:.85714rem;line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
@@ -3306,7 +3309,7 @@ body{font-weight:var(--ui-font-weight,400)}
 /* 用户要求在「显示此实例」下方增加「接入方式」行：账号模式显示脱敏邮箱+显隐眼睛+20px紫色计划标签；
  * API 模式优先显示设置的名称，留空回退等宽 URL，且仅本机桌面端右侧显示「设置」按钮。 */
 .instance-identity-row{gap:16px}
-.instance-identity-label{flex:0 0 auto}
+.instance-identity-label{flex:0 0 auto;white-space:nowrap}
 .instance-identity-value{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0;flex:1 1 auto}
 .instance-identity-email,.instance-identity-api-name,.instance-identity-url{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;user-select:text}
 .instance-identity-email,.instance-identity-api-name{flex:0 1 auto;color:var(--text)}
