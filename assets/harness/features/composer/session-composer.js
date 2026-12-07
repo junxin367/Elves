@@ -13,7 +13,7 @@ import { permissionOptions } from "../../permissions.js";
 import { isAndroidContainer } from "../../platform.js";
 import { createWorkspaceBranch } from "../../session-files.js";
 import { registerOverlay } from "../../core/overlay-coordinator.js";
-import { canPaneTakeFocus } from "../../core/pane-registry.js";
+import { canPaneTakeFocus, setFocusedConversationPane } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
 import { createButton } from "../../ui/button.js";
@@ -527,11 +527,16 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     return t?.reasoningEffort || defaultModelEffort(model, modelDefaults.reasoningEffort) || "";
   }
 
+  const PENDING_FOCUS_DOC_EVENTS = ["pointerdown", "keydown", "beforeinput", "compositionstart", "visibilitychange"];
+  const PENDING_FOCUS_WIN_EVENTS = ["blur", "pagehide"];
+
   function cancelPendingFocus() {
     if (!focusPending) return;
     focusPending = false;
-    document.removeEventListener("pointerdown", cancelPendingFocus, true);
-    document.removeEventListener("keydown", cancelPendingFocus, true);
+    for (const name of PENDING_FOCUS_DOC_EVENTS) document.removeEventListener(name, cancelPendingFocus, true);
+    if (typeof window !== "undefined") {
+      for (const name of PENDING_FOCUS_WIN_EVENTS) window.removeEventListener?.(name, cancelPendingFocus);
+    }
   }
 
   function tryTransferFocus() {
@@ -539,9 +544,13 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     cancelPendingFocus();
     // 当前面板存在展开态问答/审核弹窗时，不得因切换会话/侧边标签程序性抢焦把刚加载的卡片压扁成胶囊。
     if (form.classList.contains("is-compact-for-approval")) return;
-    if (!canTakeFocus()) return;
-    if (!focusPromptEnd(prompt, { allowEmpty: true })) {
-      focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
+    if (document.hasFocus?.() === false) return;
+    // 用户要求通过快捷键创建、菜单打开、点击侧边标签或重新展开侧边面板时，输入框就绪后自动切入侧边编辑区；
+    // PC 端主/侧会话并排可见，此处属于显式跨面板切焦，不能沿用被动防抢焦守卫 canPaneTakeFocus 拦截原主面板焦点。
+    // 可见/可编辑/无弹窗/非审批紧凑态由 isComposerReady() 与上方判断校验，等待期间的新交互由 cancelPendingFocus() 取消。
+    if (focusPromptEnd(prompt, { allowEmpty: true })
+        || focusPromptEditor(prompt, { intent: "passive-restore", requireFocusGuard: false, requireActiveAfterFocus: true })) {
+      if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(pane);
     }
   }
 
@@ -550,9 +559,12 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (!fixedThread) {
       return canTakeFocus() ? focusPromptEnd(prompt, { allowEmpty }) : false;
     }
+    cancelPendingFocus();
     focusPending = true;
-    document.addEventListener("pointerdown", cancelPendingFocus, true);
-    document.addEventListener("keydown", cancelPendingFocus, true);
+    for (const name of PENDING_FOCUS_DOC_EVENTS) document.addEventListener(name, cancelPendingFocus, true);
+    if (typeof window !== "undefined") {
+      for (const name of PENDING_FOCUS_WIN_EVENTS) window.addEventListener?.(name, cancelPendingFocus);
+    }
     tryTransferFocus();
     return true;
   }

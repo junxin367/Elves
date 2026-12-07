@@ -2266,6 +2266,164 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
       assert.equal(tipInteraction.stillOpenAfterInsideClick, true, "[M2-P0-7] 点击 Claude 用量浮层内部元素不得误关闭浮层");
       assert.equal(tipInteraction.closedAfterEsc, true, "[M2-P0-7] 按 Escape 应关闭 Claude 用量浮层");
       assert.equal(tipInteraction.focusReturned, true, "[M2-P0-7] 按 Escape 关闭后焦点应归还至 #claude-usage");
+
+      // --- 9F. PC 快捷键 Ctrl+Alt+S 创建侧边会话 & 点击侧边标签自动切换焦点 + 加载期间交互取消不迟到抢焦 ---
+      await h.openThreadInTarget(MATRIX_TARGETS[0], PARENT_ID, "父会话初始正文");
+      const createdSideId = "side-shortcut-focus-1";
+      const canceledSideId = "side-shortcut-cancel-2";
+      let createSeq = 0;
+      let releaseDelayedSideRead = null;
+      let delayedSideReadReached = null;
+      const delayedSideReadReachedPromise = new Promise(resolve => { delayedSideReadReached = resolve; });
+      const holdDelayedSideRead = new Promise(resolve => { releaseDelayedSideRead = resolve; });
+      mock.state.onAction = async (actionName, body, requestId) => {
+        if (actionName !== "createSideThread") return null;
+        createSeq += 1;
+        const nextId = createSeq === 1 ? createdSideId : canceledSideId;
+        const entry = {
+          id: nextId,
+          title: "新建侧边会话",
+          viewKind: "side",
+          parentThreadId: body.threadId || PARENT_ID,
+          backend: "codex",
+          instanceId: "codex:local",
+          cwd: "/workspace/parity",
+          model: body.model || "gpt-5.4",
+          reasoningEffort: body.reasoningEffort || "medium",
+          status: { type: "idle" },
+          hasUnreadTurn: false,
+          readOnly: false,
+          ephemeral: true,
+          sideHistoryVersion: 1,
+          capabilities: { subagents: false, sideThreads: true, goalComposer: false, compact: true },
+          turns: [],
+        };
+        mock.state.threads.set(nextId, entry);
+        return {
+          status: 200,
+          body: {
+            requestId,
+            state: "completed",
+            result: {
+              ok: true,
+              parentThreadId: entry.parentThreadId,
+              threadId: nextId,
+              thread: { id: nextId, title: entry.title, ephemeral: true, viewKind: "side", parentThreadId: entry.parentThreadId },
+            },
+          },
+        };
+      };
+      mock.state.onReadThread = async body => {
+        if (body?.threadId === canceledSideId) {
+          delayedSideReadReached?.();
+          await holdDelayedSideRead;
+        }
+        return null;
+      };
+      try {
+        // 1) 主会话编辑区获焦时按 Ctrl+Alt+S，创建完成并加载就绪后焦点自动切入新建侧边编辑区
+        await cdp.clickSelector("main.conversation .prompt-editor");
+        await h.waitFor(`document.activeElement === document.querySelector("main.conversation .prompt-editor")`);
+        await cdp.send("Input.dispatchKeyEvent", {
+          type: "keyDown",
+          modifiers: 3, // Alt (1) + Ctrl (2)
+          key: "s",
+          code: "KeyS",
+          windowsVirtualKeyCode: 83,
+          nativeVirtualKeyCode: 83,
+        });
+        await cdp.send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          modifiers: 3,
+          key: "s",
+          code: "KeyS",
+          windowsVirtualKeyCode: 83,
+          nativeVirtualKeyCode: 83,
+        });
+        const createdSideSel = `.workspace-reader-views .conversation-pane[data-pane-mode="side"][data-thread-id=${JSON.stringify(createdSideId)}]`;
+        await h.waitFor(`(() => {
+          const prompt = document.querySelector(${JSON.stringify(`${createdSideSel} .prompt-editor`)});
+          return Boolean(prompt && !prompt.disabled && document.activeElement === prompt);
+        })()`);
+        const afterShortcut = await cdp.eval(`(async () => {
+          const reg = await import("/core/pane-registry.js");
+          const sidePrompt = document.querySelector(${JSON.stringify(`${createdSideSel} .prompt-editor`)});
+          const focused = reg.getFocusedConversationPane();
+          return {
+            activeIsSidePrompt: document.activeElement === sidePrompt,
+            focusedMode: focused?.mode || "",
+            focusedThreadId: focused?.threadId || "",
+          };
+        })()`);
+        assert.equal(afterShortcut.activeIsSidePrompt, true, "[9F] Ctrl+Alt+S 创建侧边会话后焦点必须自动落入侧边编辑区");
+        assert.equal(afterShortcut.focusedMode, "side", "[9F] 侧边编辑区获焦后活动面板必须同步为 side");
+        assert.equal(afterShortcut.focusedThreadId, createdSideId, "[9F] 活动面板 threadId 必须指向新建侧边会话");
+
+        // 2) 在侧边输入草稿后点回主会话编辑区，再点击该侧边标签，焦点必须切回侧边编辑区且光标位于末尾
+        await h.setPromptText(createdSideSel, "继续编辑草稿");
+        await cdp.clickSelector("main.conversation .prompt-editor");
+        await h.waitFor(`document.activeElement === document.querySelector("main.conversation .prompt-editor")`);
+        await cdp.clickSelector(".workspace-reader-tabs .workspace-reader-tab.selected .workspace-reader-tab-select");
+        await h.waitFor(`(() => {
+          const prompt = document.querySelector(${JSON.stringify(`${createdSideSel} .prompt-editor`)});
+          return Boolean(prompt && document.activeElement === prompt);
+        })()`);
+        const afterTabClick = await cdp.eval(`(async () => {
+          const reg = await import("/core/pane-registry.js");
+          const editor = await import("/features/composer/prompt-editor.js");
+          const sidePrompt = document.querySelector(${JSON.stringify(`${createdSideSel} .prompt-editor`)});
+          const sel = editor.promptSelection(sidePrompt);
+          return {
+            activeIsSidePrompt: document.activeElement === sidePrompt,
+            focusedThreadId: reg.getFocusedConversationPane()?.threadId || "",
+            start: sel?.start ?? -1,
+            end: sel?.end ?? -1,
+            len: editor.promptPlainText(sidePrompt).length,
+          };
+        })()`);
+        assert.equal(afterTabClick.activeIsSidePrompt, true, "[9F] 主会话聚焦时点击侧边标签必须切焦至侧边编辑区");
+        assert.equal(afterTabClick.focusedThreadId, createdSideId, "[9F] 点击侧边标签后活动面板应更新为对应侧边");
+        assert.equal(afterTabClick.start, afterTabClick.len, "[9F] 侧边编辑区含草稿时切焦后光标必须位于末尾");
+        assert.equal(afterTabClick.end, afterTabClick.len, "[9F] 侧边编辑区含草稿时切焦后应保持折叠末尾光标");
+
+        // 3) 侧边加载等待期间用户主动点回主会话编辑区，取消延迟聚焦后不得迟到抢焦
+        await cdp.clickSelector("main.conversation .prompt-editor");
+        await h.waitFor(`document.activeElement === document.querySelector("main.conversation .prompt-editor")`);
+        await cdp.send("Input.dispatchKeyEvent", {
+          type: "keyDown",
+          modifiers: 3,
+          key: "s",
+          code: "KeyS",
+          windowsVirtualKeyCode: 83,
+          nativeVirtualKeyCode: 83,
+        });
+        await cdp.send("Input.dispatchKeyEvent", {
+          type: "keyUp",
+          modifiers: 3,
+          key: "s",
+          code: "KeyS",
+          windowsVirtualKeyCode: 83,
+          nativeVirtualKeyCode: 83,
+        });
+        await delayedSideReadReachedPromise;
+        await cdp.clickSelector("main.conversation .prompt-editor");
+        releaseDelayedSideRead?.();
+        const canceledSideSel = `.workspace-reader-views .conversation-pane[data-pane-mode="side"][data-thread-id=${JSON.stringify(canceledSideId)}]`;
+        await h.waitFor(`(() => {
+          const prompt = document.querySelector(${JSON.stringify(`${canceledSideSel} .prompt-editor`)});
+          return Boolean(prompt && !prompt.disabled);
+        })()`);
+        const afterCancelWait = await cdp.eval(`(async () => {
+          await new Promise(r => setTimeout(r, 60));
+          const mainPrompt = document.querySelector("main.conversation .prompt-editor");
+          return { activeStillMain: document.activeElement === mainPrompt };
+        })()`);
+        assert.equal(afterCancelWait.activeStillMain, true, "[9F] 等待侧边加载期间用户点击主编辑区后，侧边就绪不得迟到抢焦");
+      } finally {
+        releaseDelayedSideRead?.();
+        mock.state.onAction = null;
+        mock.state.onReadThread = null;
+      }
       assert.equal(cdp.exceptions.length, 0, `[M2] Suite 9 不得有异常：${cdp.exceptions.join(" | ")}`);
     });
 
