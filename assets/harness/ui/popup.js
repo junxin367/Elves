@@ -152,6 +152,7 @@ export function closePopup(restoreFocus = false, { exceptTrigger = null, immedia
   if (typeof cancelPendingPopup === "function") cancelPendingPopup(exceptTrigger);
   if (!activePopup) return;
   if (activePopup.submenuTimer) clearTimeout(activePopup.submenuTimer);
+  cancelPopupSubmenuPreloads(activePopup);
   if (activePopup.submenu) closePopupSubmenu(false, { immediate });
   const { node, trigger, dismiss, managesAria, restoreFocusOnClose } = activePopup;
   activePopup = null;
@@ -265,7 +266,8 @@ export function openPopup(trigger, {
   activePopup = { node, trigger, list, input: null, query, position, managesAria: resolvedManagesAria,
     preserveSelection: resolvedPreserveSelection, restoreFocusOnClose: resolvedRestoreFocus,
     searchBefore: note && trigger.popupNotePosition === "top" ? note : list,
-    index: Math.max(0, choices.findIndex(option => option.value === trigger.value)), choices: [] };
+    index: Math.max(0, choices.findIndex(option => option.value === trigger.value)), choices: [],
+    submenuPreloads: new Map() };
   if (resolvedPreserveSelection) {
     // 正文选区与输入框右键菜单点击选项时不抢焦点，避免指针按下瞬间清除高亮选区或触发输入框 focusout；
     // 同步绑定 pointerdown 与 mousedown 以兼容 Firefox / Safari。
@@ -392,6 +394,7 @@ export function renderPopup({ skipUnchanged = false } = {}) {
     option.footer || !query || `${option.label} ${option.description || ""} ${option.searchText || ""}`.toLowerCase().includes(query.trim().toLowerCase()));
   const custom = trigger.selectCustomOption?.(query);
   if (custom && !trigger.selectOptions.some(option => option.value === custom.value)) choices.push(custom);
+  preloadPopupSubmenus(activePopup, choices);
   const hasFooter = choices.some(option => option.footer);
   const renderSignature = JSON.stringify([
     !!activePopup.input, query, trigger.value ?? null, trigger.popupEmptyText || "", hasFooter,
@@ -586,7 +589,9 @@ function closePopupSubmenu(restoreFocus = false, { immediate = false } = {}) {
   const popup = activePopup, submenu = popup?.submenu;
   if (!submenu) return;
   clearTimeout(popup.submenuTimer); popup.submenu = null;
-  submenu.controller?.abort();
+  // 仅当子菜单持有独立控制器且不属于父菜单仍在复用的预加载时才中止；关闭父菜单时由 cancelPopupSubmenuPreloads 统一中止。
+  if (submenu.controller && submenu.controller !== submenu.loadEntry?.controller) submenu.controller.abort();
+  submenu.loadEntry = null;
   submenu.source.setAttribute("aria-expanded", "false");
   submenu.source.removeAttribute("aria-controls");
   popup.node.classList.remove("has-submenu");
@@ -597,6 +602,80 @@ function closePopupSubmenu(restoreFocus = false, { immediate = false } = {}) {
     submenu.node.remove();
   }
   if (restoreFocus && submenu.source.isConnected) submenu.source.focus({ preventScroll: true });
+}
+
+function submenuPreloadKey(option) {
+  return JSON.stringify([option?.value ?? option?.label ?? "", option?.submenuKey ?? null]);
+}
+function cancelPopupSubmenuPreloads(popup) {
+  if (!popup?.submenuPreloads) return;
+  for (const entry of popup.submenuPreloads.values()) entry.controller?.abort();
+  popup.submenuPreloads.clear();
+}
+// 用户要求右键菜单的「打开方式」等异步二级菜单在父菜单打开时提前预加载，
+// 避免点开或悬停展开时再临时请求、从“正在加载…”跳变为实际列表；父菜单关闭或项失效时统一取消。
+function startPopupSubmenuPreload(popup, option) {
+  if (!popup || typeof option?.submenu !== "function" || option.disabled) return null;
+  if (!popup.submenuPreloads) popup.submenuPreloads = new Map();
+  const key = submenuPreloadKey(option);
+  const previous = popup.submenuPreloads.get(key);
+  if (previous && previous.status === "pending") previous.controller?.abort();
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const entry = {
+    key,
+    submenuKey: option.submenuKey,
+    controller,
+    status: "pending",
+    choices: null,
+    error: null,
+    promise: null
+  };
+  popup.submenuPreloads.set(key, entry);
+  let request;
+  try {
+    request = Promise.resolve(option.submenu({ signal: controller?.signal }));
+  } catch (error) {
+    request = Promise.reject(error);
+  }
+  entry.promise = request.then(
+    choices => {
+      if (activePopup !== popup || controller?.signal?.aborted || popup.submenuPreloads.get(key) !== entry) return;
+      entry.status = "resolved";
+      entry.choices = Array.isArray(choices) ? choices : [];
+    },
+    error => {
+      if (activePopup !== popup || controller?.signal?.aborted || popup.submenuPreloads.get(key) !== entry) return;
+      entry.status = "rejected";
+      entry.error = error;
+    }
+  );
+  return entry;
+}
+function preloadPopupSubmenus(popup, choices) {
+  if (!popup?.submenuPreloads || !Array.isArray(choices)) return;
+  const activeKeys = new Set();
+  for (const option of choices) {
+    if (!option || option.disabled || typeof option.submenu !== "function" || option.preloadSubmenu === false) continue;
+    const key = submenuPreloadKey(option);
+    activeKeys.add(key);
+    if (!popup.submenuPreloads.has(key)) startPopupSubmenuPreload(popup, option);
+  }
+  for (const [key, entry] of popup.submenuPreloads) {
+    if (activeKeys.has(key)) continue;
+    entry.controller?.abort();
+    popup.submenuPreloads.delete(key);
+  }
+}
+function renderPopupSubmenuError(popup, submenu, error) {
+  // 文件已不存在时直接显示简短状态，不再把“重新加载打开方式”与删除提示叠加在同一行。
+  const message = error?.message || "";
+  if (/文件不存在或已(?:被)?删除/u.test(message)) {
+    renderPopupSubmenu(popup, submenu, [{ label: "文件不存在或已删除", disabled: true }]);
+    return;
+  }
+  renderPopupSubmenu(popup, submenu, [{ label: "重新加载打开方式",
+    description: message || "读取失败，请重试", keepOpen: true,
+    action: () => loadPopupSubmenu(popup, submenu, { force: true }) }]);
 }
 
 function openPopupSubmenu(source, option, focus = false) {
@@ -649,28 +728,40 @@ function openPopupSubmenu(source, option, focus = false) {
   else void loadPopupSubmenu(popup, submenu);
 }
 
-async function loadPopupSubmenu(popup, submenu) {
-  submenu.controller?.abort();
-  const controller = new AbortController(); submenu.controller = controller;
-  submenu.node.setAttribute("aria-busy", "true");
-  renderPopupSubmenu(popup, submenu, [{ label: "正在加载打开方式…", disabled: true }]);
-  try {
-    const choices = await submenu.option.submenu({ signal: controller.signal });
-    if (activePopup !== popup || popup.submenu !== submenu || controller.signal.aborted) return;
-    renderPopupSubmenu(popup, submenu, choices);
-  } catch (error) {
-    if (activePopup !== popup || popup.submenu !== submenu || controller.signal.aborted) return;
-    // 文件已不存在时直接显示简短状态，不再把“重新加载打开方式”与删除提示叠加在同一行。
-    const message = error?.message || "";
-    if (/文件不存在或已(?:被)?删除/u.test(message)) {
-      renderPopupSubmenu(popup, submenu, [{ label: "文件不存在或已删除", disabled: true }]);
-      return;
-    }
-    renderPopupSubmenu(popup, submenu, [{ label: "重新加载打开方式",
-      description: message || "读取失败，请重试", keepOpen: true,
-      action: () => loadPopupSubmenu(popup, submenu) }]);
-  } finally {
-    if (submenu.controller === controller) submenu.node.removeAttribute("aria-busy");
+async function loadPopupSubmenu(popup, submenu, { force = false } = {}) {
+  const option = submenu.option;
+  const key = submenuPreloadKey(option);
+  let entry = !force ? popup.submenuPreloads?.get(key) || null : null;
+  if (!entry) entry = startPopupSubmenuPreload(popup, option);
+  if (!entry) return;
+  submenu.loadEntry = entry;
+  submenu.controller = entry.controller;
+  if (entry.status === "resolved") {
+    submenu.node.removeAttribute("aria-busy");
+    renderPopupSubmenu(popup, submenu, entry.choices);
+    return;
+  }
+  if (entry.status === "rejected") {
+    submenu.node.removeAttribute("aria-busy");
+    renderPopupSubmenuError(popup, submenu, entry.error);
+    return;
+  }
+  // 预加载尚在途中但已有同身份近期缓存时，先同步渲染缓存项避免出现“正在加载…”闪跳，待预加载完成后静默原位核对。
+  const cachedChoices = !force && typeof option.peekSubmenu === "function" ? option.peekSubmenu() : null;
+  if (Array.isArray(cachedChoices)) {
+    submenu.node.removeAttribute("aria-busy");
+    renderPopupSubmenu(popup, submenu, cachedChoices);
+  } else {
+    submenu.node.setAttribute("aria-busy", "true");
+    renderPopupSubmenu(popup, submenu, [{ label: "正在加载打开方式…", disabled: true }]);
+  }
+  await entry.promise;
+  if (activePopup !== popup || popup.submenu !== submenu || submenu.loadEntry !== entry || entry.controller?.signal?.aborted) return;
+  submenu.node.removeAttribute("aria-busy");
+  if (entry.status === "resolved") {
+    renderPopupSubmenu(popup, submenu, entry.choices, { skipUnchanged: Array.isArray(cachedChoices) });
+  } else if (entry.status === "rejected") {
+    renderPopupSubmenuError(popup, submenu, entry.error);
   }
 }
 

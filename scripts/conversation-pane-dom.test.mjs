@@ -5081,6 +5081,29 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
 
     window.__opt002 = {
       openPopup: () => openPopup(popupTrigger),
+      openPreloadPopup: () => {
+        let loads = 0;
+        const asyncTrigger = document.getElementById("popup-trigger");
+        const prev = asyncTrigger.menuOptions;
+        asyncTrigger.menuOptions = [
+          { value: "rename", label: "重命名", action: () => {} },
+          {
+            value: "openIn",
+            label: "打开方式",
+            submenuKey: "preload-demo",
+            submenu: async () => {
+              loads += 1;
+              await new Promise(r => setTimeout(r, 15));
+              return [
+                { value: "vscode", label: "VS Code", action: () => {} },
+                { value: "powershell", label: "PowerShell", action: () => {} },
+              ];
+            }
+          }
+        ];
+        openPopup(asyncTrigger);
+        return { getLoads: () => loads, restore: () => { asyncTrigger.menuOptions = prev; } };
+      },
       closePopup: (immediate = false) => closePopup(true, { immediate }),
       flushClosing: () => flushClosingMenus(),
       hasActivePopup: () => Boolean(activePopup),
@@ -5276,6 +5299,32 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
     assert.equal(submenuAndFlush.parentStillOpen, true);
     assert.equal(submenuAndFlush.closingBoth, 2, "关闭父菜单时父子菜单应同步进入淡出态");
     assert.equal(submenuAndFlush.afterFlush, 0, "模态弹窗打开前 flushClosingMenus 必须立刻清理所有淡出中的 top-layer 浮层");
+
+    // 2c. 异步“打开方式”子菜单：父菜单打开时即提前预加载，点击“打开方式”同帧直接显示真实应用列表而非“正在加载打开方式…”
+    const preloadSubmenu = await cdp.eval(`(async () => {
+      const handle = window.__opt002.openPreloadPopup();
+      const loadsRightAfterParentOpen = handle.getLoads();
+      await new Promise(r => setTimeout(r, 40));
+      const openInBtn = [...document.querySelectorAll("#active-popup button")].find(b => b.dataset.value === "openIn");
+      openInBtn.click();
+      const subNode = document.querySelector(".popup-submenu");
+      const immediate = {
+        loadsAfterClick: handle.getLoads(),
+        ariaBusy: subNode ? subNode.getAttribute("aria-busy") : "missing",
+        opacity: subNode ? Number(getComputedStyle(subNode).opacity) : -1,
+        values: subNode ? [...subNode.querySelectorAll(".popup-list button")].map(b => b.dataset.value) : [],
+        labels: subNode ? [...subNode.querySelectorAll(".popup-list button")].map(b => b.textContent.trim()) : [],
+      };
+      window.__opt002.closePopup(true);
+      handle.restore();
+      return { loadsRightAfterParentOpen, immediate };
+    })()`);
+    assert.equal(preloadSubmenu.loadsRightAfterParentOpen, 1, "父菜单展开时必须已触发打开方式预加载");
+    assert.equal(preloadSubmenu.immediate.loadsAfterClick, 1, "点击已预加载的打开方式不得重复请求");
+    assert.equal(preloadSubmenu.immediate.ariaBusy, null, "点击预加载就绪的打开方式不得出现 aria-busy 加载态");
+    assert.equal(preloadSubmenu.immediate.opacity, 1, "打开方式子菜单展开瞬间必须立即以 opacity=1 显示");
+    assert.deepEqual(preloadSubmenu.immediate.values, ["vscode", "powershell"]);
+    assert.deepEqual(preloadSubmenu.immediate.labels, ["VS Code", "PowerShell"]);
 
     // 3. 日期时间浮层 .ui-datetime-popover 与审批拆分菜单 .approval-split-menu：打开瞬间直接显示，关闭 0.12s 淡出并干净移除
     const dtAndSplit = await cdp.eval(`(async () => {

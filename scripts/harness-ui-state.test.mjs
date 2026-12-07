@@ -7055,6 +7055,144 @@ test("文件不存在时打开方式只显示简短删除提示，不提供重�
   assert.equal(option.title, "文件不存在或已删除");
 });
 
+test("打开方式二级菜单在父菜单打开时提前预加载，就绪后点击直接同步显示且不重复请求", async () => {
+  const h = sessionFilterPopupHarness();
+  let reads = 0, resolveFirst, firstSignal;
+  h.trigger.menuOptions = [
+    { value: "rename", label: "重命名", action() {} },
+    { value: "openIn", label: "打开方式", submenuKey: "thread-1",
+      submenu: ({ signal }) => {
+        reads += 1;
+        firstSignal = signal;
+        return new Promise(resolve => { resolveFirst = resolve; });
+      } }
+  ];
+  // 1) 父菜单打开瞬间即开始预加载，无需等待点击“打开方式”
+  h.context.openPopup(h.trigger);
+  assert.equal(reads, 1, "父菜单展开时必须立即触发异步子菜单预加载");
+  assert.equal(firstSignal.aborted, false);
+  // 2) 预加载完成后点击“打开方式”，须在同一同步帧内直接渲染真实列表，无“正在加载打开方式…”占位
+  resolveFirst([
+    { value: "vscode", label: "VS Code", action() {} },
+    { value: "powershell", label: "PowerShell", action() {} }
+  ]);
+  await new Promise(setImmediate);
+  h.click("openIn");
+  const submenu = h.context.activePopup.submenu;
+  assert.equal(submenu.node.getAttribute("aria-busy"), null, "预加载已就绪时不应进入 aria-busy 加载态");
+  assert.deepEqual(
+    submenu.list.querySelectorAll("button").map(node => node.dataset.value),
+    ["vscode", "powershell"],
+    "点击打开方式须同步直接呈现完整应用列表，而非先显示加载占位"
+  );
+  assert.equal(reads, 1, "点击已预加载子菜单不得重复请求");
+  // 3) 仅收起二级子菜单再重新展开同一父菜单下的“打开方式”，仍直接复用预加载结果
+  submenu.node.onkeydown({ key: "Escape", preventDefault() {}, stopPropagation() {} });
+  assert.equal(h.context.activePopup.submenu, null);
+  assert.equal(firstSignal.aborted, false, "仅收起子菜单不应中止父菜单预加载");
+  h.click("openIn");
+  assert.deepEqual(
+    h.context.activePopup.submenu.list.querySelectorAll("button").map(node => node.dataset.value),
+    ["vscode", "powershell"]
+  );
+  assert.equal(reads, 1);
+  // 4) 父菜单在预加载尚未完成时直接关闭，必须自动中止在途预加载
+  h.context.closePopup();
+  let pendingSignal;
+  h.trigger.menuOptions = [{ value: "openIn", label: "打开方式", submenuKey: "thread-2",
+    submenu: ({ signal }) => { pendingSignal = signal; return new Promise(() => {}); } }];
+  h.context.openPopup(h.trigger);
+  assert.equal(pendingSignal.aborted, false);
+  h.context.closePopup();
+  assert.equal(pendingSignal.aborted, true, "关闭父菜单必须取消未完成的子菜单预加载");
+});
+
+test("打开方式预加载在途时通过同身份短缓存零闪现渲染，预加载返回后静默核对且失败清空缓存", async () => {
+  const h = sessionFilterPopupHarness();
+  let resolveFresh, rejectFresh;
+  const cachedItems = [{ value: "vscode", label: "VS Code", action() {} }];
+  h.trigger.menuOptions = [{
+    value: "openIn", label: "打开方式", submenuKey: "cached-1",
+    peekSubmenu: () => cachedItems,
+    submenu: () => new Promise((resolve, reject) => { resolveFresh = resolve; rejectFresh = reject; })
+  }];
+  h.context.openPopup(h.trigger);
+  // 预加载尚在途中就立刻点击“打开方式”，须直接展示缓存项而非“正在加载打开方式…”
+  h.click("openIn");
+  const submenu = h.context.activePopup.submenu;
+  assert.equal(submenu.node.getAttribute("aria-busy"), null);
+  assert.deepEqual(submenu.list.querySelectorAll("button").map(node => node.dataset.value), ["vscode"]);
+  const cachedBtn = submenu.list.querySelector("button");
+  // 预加载返回相同列表时原位保留按钮节点（skipUnchanged），不闪烁重建
+  resolveFresh([{ value: "vscode", label: "VS Code", action() {} }]);
+  await new Promise(setImmediate);
+  assert.equal(submenu.list.querySelector("button"), cachedBtn, "预加载结果与缓存一致时应原位保留按钮节点");
+  h.context.closePopup();
+
+  // 若预加载返回文件已删除，必须覆盖先展示的缓存并显示删除提示
+  h.trigger.menuOptions = [{
+    value: "openIn", label: "打开方式", submenuKey: "cached-deleted",
+    peekSubmenu: () => cachedItems,
+    submenu: () => new Promise((_, reject) => { rejectFresh = reject; })
+  }];
+  h.context.openPopup(h.trigger);
+  h.click("openIn");
+  assert.deepEqual(h.context.activePopup.submenu.list.querySelectorAll("button").map(node => node.dataset.value), ["vscode"]);
+  rejectFresh(new Error("文件不存在或已被删除"));
+  await new Promise(setImmediate);
+  const errBtn = h.context.activePopup.submenu.list.querySelector("button");
+  assert.equal(errBtn.title, "文件不存在或已删除");
+  assert.equal(errBtn.disabled, true);
+});
+
+test("open-in 右键菜单共享同身份 30 秒短缓存供 peekSubmenu 即时返回，切换授权或失败后自动失效", async () => {
+  const item = { id: "right-clicked", cwd: "E:\\项目", instanceId: "codex:local" };
+  let failNext = false;
+  const context = rawVm.createContext({
+    nativeConnectionVersion: 1, pageLeaving: false,
+    sidebar: { recent: [item] },
+    session: { transport: "desktop", device: { id: "dev-1" }, capabilities: { workspaceOpenIn: true } },
+    privateInputScope: value => value.device.id,
+    threadReadOnlyApartFromOwnership: () => false,
+    element: (_tag, className) => ({ className, setAttribute() {}, append() {} }),
+    icon: () => ({}),
+    AbortController, setTimeout, clearTimeout, notice() {},
+    api: async () => {
+      if (failNext) throw new Error("文件不存在或已被删除");
+      return {
+        ok: true, root: item.cwd,
+        targets: [
+          { target: "vscode", label: "VS Code", available: true },
+          { target: "powershell", label: "PowerShell", available: true }
+        ]
+      };
+    }
+  });
+  rawVm.runInContext(
+    workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("const applicationIds ="),
+      workspaceOpenInSource.indexOf("export function clientOpenInContext("))
+    + workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("function applicationIcon("),
+      workspaceOpenInSource.indexOf("function preferenceKey("))
+    + workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("function sidebarOpenInContext("))
+      .replace(/^export /gm, ""), context);
+  const firstMenu = context.threadOpenInMenu(item);
+  assert.equal(firstMenu.preloadSubmenu, true);
+  assert.equal(firstMenu.peekSubmenu(), null, "首次未拉取前 peekSubmenu 为空");
+  await firstMenu.submenu({});
+  const secondMenu = context.threadOpenInMenu(item);
+  assert.deepEqual(Array.from(secondMenu.peekSubmenu(), entry => entry.value), ["vscode", "powershell"]);
+  // 授权范围变更后不得跨授权复用旧缓存
+  context.session.device.id = "dev-2";
+  assert.equal(secondMenu.peekSubmenu(), null, "授权变化后原菜单 peekSubmenu 必须返回空");
+  assert.equal(context.threadOpenInMenu(item).peekSubmenu(), null, "新授权不得命中旧授权缓存");
+  // 拉取失败后必须清理缓存，避免残留已失效项
+  await context.threadOpenInMenu(item).submenu({});
+  assert.equal(context.threadOpenInMenu(item).peekSubmenu().length, 2);
+  failNext = true;
+  await assert.rejects(context.threadOpenInMenu(item).submenu({}), /文件不存在或已被删除/);
+  assert.equal(context.threadOpenInMenu(item).peekSubmenu(), null, "拉取失败后必须清除旧缓存");
+});
+
 test("二级菜单按实际视口向右或向左避让，窄屏提供返回并保留八像素边距", () => {
   const h = sessionFilterPopupHarness();
   h.trigger.menuOptions = [{ value: "copy", label: "复制", submenuWidth: 200,

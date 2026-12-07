@@ -297,6 +297,7 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
       undefined, request.controller.signal).then(value => {
       const result = normalizeTargets(value, context);
       rememberTargetsCache(context, result);
+      if (typeof rememberWorkspaceOpenInTargets === "function") rememberWorkspaceOpenInTargets(context, result);
       if (owns(context) && pending === request) {
         loaded = { ...result, key: context.key, at: Date.now() };
         setPrimary(preferredTarget(context, result)); syncDisabled();
@@ -386,6 +387,7 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
     close(); cancelRead(); loaded = null;
     if (lastScope && context?.scope && lastScope !== context.scope) {
       targetsCache.clear();
+      if (typeof clearWorkspaceOpenInTargetsCache === "function") clearWorkspaceOpenInTargetsCache();
       lastPrimary = null;
     }
     if (context) lastScope = context.scope;
@@ -480,15 +482,70 @@ export function projectOpenInExplorer(project) {
   };
 }
 
+// 用户要求右键菜单的「打开方式」二级菜单提前加载、点击即可直接显示：
+// 顶部 Open in 与右键「打开方式」共享按完整上下文键（授权范围/会话或项目/连接代次/目录/实例/文件路径）隔离的 30 秒短缓存，
+// 供父菜单刚打开且后台预加载尚在途中时零闪现渲染，预加载返回与点击启动前复核仍始终请求服务端真实结果。
+const OPEN_IN_SUBMENU_CACHE_TTL_MS = 30000;
+const OPEN_IN_SUBMENU_CACHE_MAX = 64;
+const workspaceOpenInTargetsCache = new Map();
+let workspaceOpenInCacheScope = null;
+
+function clearWorkspaceOpenInTargetsCache() {
+  workspaceOpenInTargetsCache.clear();
+}
+function rememberWorkspaceOpenInTargets(context, result) {
+  if (!context?.key || !context?.scope || !result) return;
+  if (workspaceOpenInCacheScope && workspaceOpenInCacheScope !== context.scope) {
+    workspaceOpenInTargetsCache.clear();
+  }
+  workspaceOpenInCacheScope = context.scope;
+  workspaceOpenInTargetsCache.delete(context.key);
+  workspaceOpenInTargetsCache.set(context.key, {
+    key: context.key,
+    scope: context.scope,
+    result,
+    at: Date.now()
+  });
+  while (workspaceOpenInTargetsCache.size > OPEN_IN_SUBMENU_CACHE_MAX) {
+    workspaceOpenInTargetsCache.delete(workspaceOpenInTargetsCache.keys().next().value);
+  }
+}
+function forgetWorkspaceOpenInTargets(context) {
+  if (context?.key) workspaceOpenInTargetsCache.delete(context.key);
+}
+function peekWorkspaceOpenInTargets(context) {
+  if (!context?.key || !context?.scope) return null;
+  if (workspaceOpenInCacheScope && workspaceOpenInCacheScope !== context.scope) {
+    workspaceOpenInTargetsCache.clear();
+    workspaceOpenInCacheScope = context.scope;
+    return null;
+  }
+  const entry = workspaceOpenInTargetsCache.get(context.key);
+  if (!entry) return null;
+  if (Date.now() - entry.at >= OPEN_IN_SUBMENU_CACHE_TTL_MS) {
+    workspaceOpenInTargetsCache.delete(context.key);
+    return null;
+  }
+  return entry.result;
+}
+
 function createWorkspaceOpenInMenu(context, current) {
   const owns = expected => !!expected && current()?.key === expected.key;
   const read = async signal => {
     if (!owns(context)) throw new Error("会话已变化，请重新打开菜单。");
     const identityPayload = context.projectId ? { projectId: context.projectId } : { threadId: context.threadId };
-    const value = await api("/api/workspace/open-in-targets",
-      { ...identityPayload, ...(context.path ? { path: context.path } : {}) }, undefined, signal);
+    let value;
+    try {
+      value = await api("/api/workspace/open-in-targets",
+        { ...identityPayload, ...(context.path ? { path: context.path } : {}) }, undefined, signal);
+    } catch (error) {
+      if (error?.name !== "AbortError") forgetWorkspaceOpenInTargets(context);
+      throw error;
+    }
     if (!owns(context)) throw new Error("会话已变化，请重新打开菜单。");
-    return normalizeTargets(value, context);
+    const normalized = normalizeTargets(value, context);
+    rememberWorkspaceOpenInTargets(context, normalized);
+    return normalized;
   };
   const activate = async target => {
     try {
@@ -502,14 +559,18 @@ function createWorkspaceOpenInMenu(context, current) {
       if (owns(context) && error.name !== "AbortError") notice(error.message || "无法打开工作区", true);
     }
   };
+  const buildChoices = result => (result.targets.length ? result.targets.map(target => ({
+    value: target.target, label: target.label, renderIcon: () => applicationIcon(target),
+    action: () => activate(target)
+  })) : [{ label: "未检测到可用应用", disabled: true }]);
   return { disabled: !context, submenuKey: context?.key, submenuWidth: 178, openTarget: activate,
     submenuClassName: "workspace-open-in-menu",
-    submenu: async ({ signal }) => {
-      const result = await read(signal);
-      return result.targets.length ? result.targets.map(target => ({
-        value: target.target, label: target.label, renderIcon: () => applicationIcon(target),
-        action: () => activate(target)
-      })) : [{ label: "未检测到可用应用", disabled: true }];
-    }
+    preloadSubmenu: true,
+    peekSubmenu: () => {
+      if (!owns(context)) return null;
+      const cached = peekWorkspaceOpenInTargets(context);
+      return cached ? buildChoices(cached) : null;
+    },
+    submenu: async ({ signal }) => buildChoices(await read(signal))
   };
 }
