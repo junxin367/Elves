@@ -19,7 +19,12 @@ const DEFAULT_CAPTURED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const CAPTURE_HEAD_BYTES: usize = 64 * 1024;
 const FULL_CAPTURE_ENV: &str = "ELVES_FULL_PROXY_CAPTURE";
 pub const RUNTIME_RETAINED_RECORDS: usize = 500;
+const PROXY_INDEX_FORMAT: &str = "elves-proxy-index";
+/// 历史已发版写入 `~/.elves/proxy-requests.jsonl` 的 v1 索引头；只读兼容并在下次写入时单向升级为
+/// `PROXY_INDEX_FORMAT`，不重新写出旧头，避免升级后历史代理日志不可读且阻断新日志写入。
+const LEGACY_PROXY_INDEX_FORMAT: &str = "codex-elves-proxy-index";
 const PROXY_INDEX_HEADER: &str = r#"{"format":"elves-proxy-index","version":1}"#;
+const LEGACY_PROXY_INDEX_HEADER: &str = r#"{"format":"codex-elves-proxy-index","version":1}"#;
 const PROXY_INDEX_COMPACT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PROXY_INDEX_UPDATES: usize = RUNTIME_RETAINED_RECORDS * 3;
 const LARGE_LOG_RECORD_SAFETY_BYTES: usize = 1024;
@@ -1205,6 +1210,7 @@ fn append_records_at_path(path: &Path, records: &[ProxyRequestRecord]) -> std::i
             index.size_bytes.saturating_add(appended.len() as u64) > PROXY_INDEX_COMPACT_BYTES;
         let updates_triggered = update_count > MAX_PROXY_INDEX_UPDATES;
         let after_bytes = if index.needs_repair
+            || index.needs_header_upgrade
             || !removed.is_empty()
             || size_triggered
             || updates_triggered
@@ -1265,7 +1271,12 @@ fn confirmed_response_models_at(path: &Path, thread: &str) -> BTreeMap<(String, 
     let Ok(file) = fs::File::open(path) else { return out };
     use std::io::{BufRead, BufReader};
     let mut lines = BufReader::new(file.take(PROXY_INDEX_COMPACT_BYTES * 2)).lines();
-    if !lines.next().is_some_and(|l| l.is_ok_and(|s| s.trim() == PROXY_INDEX_HEADER)) { return out; }
+    if !lines
+        .next()
+        .is_some_and(|l| l.is_ok_and(|s| is_supported_index_header_line(&s)))
+    {
+        return out;
+    }
     let mut rows = Vec::new();
     for line in lines {
         // 先以请求 ID 去重，再检查成功；后续没有型号或失败的记录也能否决旧证据。
@@ -1556,10 +1567,41 @@ fn open_index_lock(path: &Path) -> std::io::Result<fs::File> {
         .open(path.with_extension("lock"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyIndexHeaderKind {
+    Current,
+    LegacyV1,
+}
+
+fn parse_proxy_index_header(header: &Value) -> Option<ProxyIndexHeaderKind> {
+    if header.get("version").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    match header.get("format").and_then(Value::as_str) {
+        Some(PROXY_INDEX_FORMAT) => Some(ProxyIndexHeaderKind::Current),
+        Some(LEGACY_PROXY_INDEX_FORMAT) => Some(ProxyIndexHeaderKind::LegacyV1),
+        _ => None,
+    }
+}
+
+fn is_supported_index_header_line(line: &str) -> bool {
+    let trimmed = line.trim().trim_start_matches('\u{feff}');
+    if trimmed == PROXY_INDEX_HEADER || trimmed == LEGACY_PROXY_INDEX_HEADER {
+        return true;
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .as_ref()
+        .and_then(parse_proxy_index_header)
+        .is_some()
+}
+
 struct ProxyIndex {
     updates: Vec<ProxyRequestSummary>,
     legacy_records: Vec<ProxyRequestRecord>,
     needs_repair: bool,
+    /// 索引记录完整但仍使用改名前的 v1 头；读取时不触发全量详情目录扫描，下次写入时原子重写为新版头。
+    needs_header_upgrade: bool,
     size_bytes: u64,
 }
 
@@ -1573,6 +1615,7 @@ fn read_proxy_index(path: &Path) -> std::io::Result<ProxyIndex> {
         updates: Vec::new(),
         legacy_records: Vec::new(),
         needs_repair: bytes.is_empty(),
+        needs_header_upgrade: false,
         size_bytes: bytes.len() as u64,
     };
     let mut has_header = false;
@@ -1588,17 +1631,23 @@ fn read_proxy_index(path: &Path) -> std::io::Result<ProxyIndex> {
         if !has_header {
             if let Ok(header) = serde_json::from_str::<Value>(line) {
                 if header.get("format").is_some() || header.get("version").is_some() {
-                    if header.get("format").and_then(Value::as_str)
-                        != Some("elves-proxy-index")
-                        || header.get("version").and_then(Value::as_u64) != Some(1)
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "代理日志索引格式或版本不受支持，原文件已保留",
-                        ));
+                    match parse_proxy_index_header(&header) {
+                        Some(ProxyIndexHeaderKind::Current) => {
+                            has_header = true;
+                            continue;
+                        }
+                        Some(ProxyIndexHeaderKind::LegacyV1) => {
+                            has_header = true;
+                            index.needs_header_upgrade = true;
+                            continue;
+                        }
+                        None => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "代理日志索引格式或版本不受支持，原文件已保留",
+                            ));
+                        }
                     }
-                    has_header = true;
-                    continue;
                 }
             }
         }
@@ -3160,6 +3209,72 @@ data: [DONE]
             old_detail
         );
         assert!(!super::detail_record_path(&path, "fresh").exists());
+        remove_proxy_log_artifacts(&path);
+    }
+
+    #[test]
+    fn legacy_v1_index_header_reads_cleanly_and_upgrades_on_write() {
+        let path = temp_proxy_log_path("legacy-v1-header");
+        let mut old = sample_proxy_record("old");
+        old.timestamp_ms = 100;
+        old.audit.outcome = Some(super::ProxyRequestOutcome::Succeeded);
+        old.audit.thread_id = Some("thread-1".to_string());
+        old.audit.turn_id = Some("turn-1".to_string());
+        old.audit.confirmed_response_model =
+            Some(("resp-1".to_string(), "gpt-6.2-astra".to_string()));
+        append_record_at_path(&path, &old).unwrap();
+
+        let legacy_index = std::fs::read_to_string(&path).unwrap().replacen(
+            super::PROXY_INDEX_HEADER,
+            super::LEGACY_PROXY_INDEX_HEADER,
+            1,
+        );
+        std::fs::write(&path, &legacy_index).unwrap();
+        // 放一个不在索引中的详情文件，验证合法旧版头读取不会误触发全量详情目录扫描。
+        super::write_detail_record(&path, &sample_proxy_record("orphan")).unwrap();
+
+        let summaries = read_summaries_at_path(&path, 10).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, "old");
+        assert!(find_record_at_path(&path, "old").unwrap().is_some());
+        assert_eq!(
+            super::confirmed_response_models_at(&path, "thread-1")
+                .get(&("turn-1".to_string(), "resp-1".to_string())),
+            Some(&Some("gpt-6.2-astra".to_string()))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy_index);
+
+        let mut fresh = sample_proxy_record("fresh");
+        fresh.timestamp_ms = 200;
+        append_record_at_path(&path, &fresh).unwrap();
+
+        let upgraded = std::fs::read_to_string(&path).unwrap();
+        assert!(upgraded.starts_with(&format!("{}\n", super::PROXY_INDEX_HEADER)));
+        let summaries = read_summaries_at_path(&path, 10).unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fresh", "old"]
+        );
+        remove_proxy_log_artifacts(&path);
+    }
+
+    #[test]
+    fn legacy_index_header_with_unsupported_version_preserves_files() {
+        let path = temp_proxy_log_path("legacy-v2-header");
+        append_record_at_path(&path, &sample_proxy_record("old")).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap().replacen(
+            super::PROXY_INDEX_HEADER,
+            r#"{"format":"codex-elves-proxy-index","version":2}"#,
+            1,
+        );
+        std::fs::write(&path, &original).unwrap();
+
+        assert!(read_summaries_at_path(&path, 10).is_err());
+        assert!(append_record_at_path(&path, &sample_proxy_record("fresh")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         remove_proxy_log_artifacts(&path);
     }
 
