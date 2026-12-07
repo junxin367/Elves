@@ -898,13 +898,16 @@ export function mountSessionFiles({
           || kind === "files" && (!Array.isArray(value.files) || value.files.length > 2000
             || value.files.some(file => !file || typeof file.name !== "string" || typeof file.path !== "string"
               || !["directory", "file", "unsupported"].includes(file.kind)))
-          || kind === "file" && (!(["text", "image", "binary", "unsupported", "spreadsheet", "document"].includes(value.kind)
+          || kind === "file" && (!(["text", "image", "binary", "unsupported", "spreadsheet", "document", "directory"].includes(value.kind)
               || enhanced && revisionValid(value.fileVersion) && (validFormat(value) || value.kind === "textWindow" && validFileWindow(value)
                 || value.kind === "media" && validResource(value) && /^(video|audio)\/[a-z0-9.+-]+$/u.test(value.mime)))
             || value.paging != null && (!Number.isSafeInteger(value.paging.page) || value.paging.page<0
               || !Number.isSafeInteger(value.paging.sheet) || typeof value.paging.more!=="boolean"
               || !Array.isArray(value.paging.names) || value.paging.names.length>20
               || value.paging.names.some(n=>typeof n!=="string" || n.length>512))
+            || value.kind === "directory" && (!Array.isArray(value.files) || value.files.length > 2000
+              || value.files.some(file => !file || typeof file.name !== "string" || typeof file.path !== "string"
+                || !["directory", "file", "unsupported"].includes(file.kind)))
             || value.kind === "text" && (typeof value.text !== "string" || value.text.length > 4 * 1024 * 1024)
             || ["spreadsheet", "document"].includes(value.kind) && !validRichFilePreview(value)
             || value.kind === "image" && !imageValid(value.dataUrl))) throw new Error("文件响应格式无效");
@@ -1350,8 +1353,10 @@ export function mountSessionFiles({
     modeButton.title = sourceMode ? "切换到预览" : "切换到源码";
     wrapButton.setAttribute("aria-pressed", String(isSpreadsheet ? richView.wrap === true : wrap));
     if (!value) return;
-    metadata.textContent = [bytesLabel(value.size), value.format,
-      value.width > 0 && value.height > 0 ? `${value.width}×${value.height}` : ""].filter(Boolean).join(" · ");
+    metadata.textContent = value.kind === "directory"
+      ? [`${value.files.length} 项${value.truncated ? "+" : ""}`, "目录"].join(" · ")
+      : [bytesLabel(value.size), value.format,
+          value.width > 0 && value.height > 0 ? `${value.width}×${value.height}` : ""].filter(Boolean).join(" · ");
     message(fileStatus, unavailable ? "" : value.message);
     const invalidatePreview = status => {
       if (contentResponse !== value) return;
@@ -1364,6 +1369,56 @@ export function mountSessionFiles({
       renderUnavailableFile(value, body, {
         legacyLargeFile: !getContext()?.workspaceFilePreview && value.truncated && value.size > 4 * 1024 * 1024
       });
+    } else if (value.kind === "directory") {
+      // 用户要求直接预览目录路径（含符号链接目录）时展示目录列表；沿用文件树排序、图标与条目样式，
+      // 子目录在当前预览区进入，文件沿用既有打开入口，并按当前响应真实根目录解析以兼容引擎目录。
+      const resolveEntryTarget = relativePath => {
+        if (!value.root) return relativePath;
+        return value.root.endsWith("/") || value.root.endsWith("\\")
+          ? `${value.root}${relativePath}`
+          : `${value.root}/${relativePath}`;
+      };
+      const panel = node("div", "session-files-directory-preview");
+      panel.setAttribute("role", "group");
+      panel.setAttribute("aria-label", `目录列表：${value.path || value.root || ""}`);
+      const parent = parentPath(value.path);
+      if (parent) {
+        const upButton = control("", () => void openFile(resolveEntryTarget(parent)), "session-tools-file session-files-directory-entry session-files-directory-parent");
+        upButton.title = displayWorkspacePath(parent);
+        const copy = node("span", "session-tools-file-copy");
+        copy.append(node("strong", "session-tools-file-name", ".."));
+        upButton.append(fileIcon(parent, true, false), copy, node("span", "session-files-metadata", "上级目录"));
+        panel.append(upButton);
+      }
+      const entries = sortedFiles(value.files);
+      if (!entries.length) {
+        panel.append(node("p", "session-tools-status", "此目录为空。"));
+      } else {
+        for (const entry of entries) {
+          const isFolder = entry.kind === "directory";
+          const targetPath = resolveEntryTarget(entry.path);
+          const itemButton = control("", () => {
+            if (isFolder) void openFile(targetPath);
+            else if (embedded?.onOpenFile) embedded.onOpenFile(targetPath);
+            else void openFile(targetPath);
+          }, "session-tools-file session-files-directory-entry");
+          itemButton.title = displayWorkspacePath(entry.path);
+          itemButton.disabled = entry.kind === "unsupported";
+          const copy = node("span", "session-tools-file-copy");
+          copy.append(node("strong", "session-tools-file-name", displayWorkspaceName(entry.name)));
+          itemButton.append(
+            fileIcon(entry.path, isFolder, false),
+            copy,
+            node("span", "session-files-metadata",
+              isFolder ? "文件夹" : entry.kind === "unsupported" ? "不支持预览" : bytesLabel(entry.size))
+          );
+          panel.append(itemButton);
+        }
+      }
+      if (value.truncated) {
+        panel.append(node("p", "session-tools-status", "目录条目较多，仅展示前 2000 项。"));
+      }
+      body.append(panel);
     } else if (value.kind === "archive") {
       renderArchive(value,body);
     } else if (value.kind === "picture" || value.kind === "pdfPage") {

@@ -3819,6 +3819,13 @@ body{font-weight:var(--ui-font-weight,400)}
 .file-archive-list{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px}
 .file-archive-list dt{overflow-wrap:anywhere}
 .file-archive-list dd{margin:0;text-align:end;color:var(--muted)}
+/* 用户要求直接预览目录路径（含符号链接目录）时展示目录列表，复用文件树条目风格与 1px 内描边焦点规范。 */
+.session-files-directory-preview{display:flex;flex-direction:column;gap:2px;padding:8px 12px}
+.session-files-directory-entry{min-height:32px;height:32px;padding:2px 8px;border-radius:6px;gap:6px;font-size:.82143rem;line-height:1.25;background:transparent;color:var(--text);cursor:pointer;transition:background-color var(--duration-control),color var(--duration-control)}
+@media(hover:hover) and (pointer:fine){.session-files-directory-entry:hover:not(:disabled){background:var(--hover)}}
+.session-files-directory-entry:focus-visible{position:relative;z-index:1;outline:1px solid var(--focus-ring);outline-offset:-1px}
+.session-files-directory-entry:disabled{cursor:not-allowed;opacity:.58}
+.session-files-directory-parent .session-tools-file-name{color:var(--muted)}
 /* 用户确认不支持预览使用内容区居中的图标、标题和原因，顶部文件名、路径与大小保留。
    72px 图标底、16px 间距与 24px 留白沿用确认稿；220px 最小高度容纳状态组，窄矮面板允许滚动。
    标题和说明随页面字号缩放，14px 基准下约为 16px / 13px；调整字号、行高时同步核对最小占高。 */

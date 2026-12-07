@@ -48521,3 +48521,212 @@ test("背景图片作用范围覆盖设置页、功能页与会话栏：主题�
   assert.match(styleCss, /@media\(max-width:760px\)\{[\s\S]*?:root\[data-has-background=true\] \.sidebar\{background:var\(--bg\);overflow:hidden\}[\s\S]*?:root\[data-has-background=true\] \.sidebar>\.remote-background-layer\{display:block;top:0;left:calc\(0px - var\(--main-nav-width,0px\)\);right:auto;width:100vw;height:100%;z-index:-2\}/);
   assert.match(styleCss, /:root\[data-has-background=true\] \.workspace-reader-view>\.session-tools-screen>\.remote-background-layer\{display:none\}/);
 });
+
+test("session-files directory preview renders entries, supports drilldown, and matches style contract", async () => {
+  const [sessionFilesSrc, styleCss, buttonSrc, inputSrc, stateBlockSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/session-files.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/input.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(styleCss, /\.session-files-directory-preview\{display:flex;flex-direction:column;/);
+  assert.match(styleCss, /\.session-files-directory-entry:focus-visible\{position:relative;z-index:1;outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/);
+
+  const vmMod = await import("node:vm");
+  const strip = src => src
+    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^\s*export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b|class\b)/gm, "");
+  const makeEl = (tag, cls = "", text = "") => {
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      className: cls,
+      textContent: text,
+      style: { setProperty() {}, removeProperty() {} },
+      dataset: {},
+      attributes: new Map(),
+      children: [],
+      listeners: new Map(),
+      hidden: false,
+      disabled: false,
+      parentElement: null,
+      classList: {
+        add(...cs) { const s = new Set(String(node.className || "").split(/\s+/).filter(Boolean)); cs.forEach(c => s.add(c)); node.className = [...s].join(" "); },
+        remove(...cs) { const s = new Set(String(node.className || "").split(/\s+/).filter(Boolean)); cs.forEach(c => s.delete(c)); node.className = [...s].join(" "); },
+        toggle(c, force) { const s = new Set(String(node.className || "").split(/\s+/).filter(Boolean)); const on = force === undefined ? !s.has(c) : Boolean(force); if (on) s.add(c); else s.delete(c); node.className = [...s].join(" "); return on; },
+        contains(c) { return String(node.className || "").split(/\s+/).includes(c); },
+      },
+      setAttribute(k, v) { this.attributes.set(k, String(v)); },
+      getAttribute(k) { return this.attributes.get(k) ?? null; },
+      removeAttribute(k) { this.attributes.delete(k); },
+      append(...items) {
+        for (const item of items) {
+          if (item == null) continue;
+          const child = typeof item === "string" ? { nodeType: 3, textContent: item, children: [] } : item;
+          child.parentElement = this;
+          this.children.push(child);
+        }
+      },
+      before(...items) {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx < 0) return;
+        const nodes = items.filter(x => x != null).map(item => {
+          const child = typeof item === "string" ? { nodeType: 3, textContent: item, children: [] } : item;
+          child.parentElement = this.parentElement;
+          return child;
+        });
+        this.parentElement.children.splice(idx, 0, ...nodes);
+      },
+      after(...items) {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx < 0) return;
+        const nodes = items.filter(x => x != null).map(item => {
+          const child = typeof item === "string" ? { nodeType: 3, textContent: item, children: [] } : item;
+          child.parentElement = this.parentElement;
+          return child;
+        });
+        this.parentElement.children.splice(idx + 1, 0, ...nodes);
+      },
+      remove() {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx >= 0) this.parentElement.children.splice(idx, 1);
+        this.parentElement = null;
+      },
+      replaceWith(...items) {
+        if (!this.parentElement) return;
+        const idx = this.parentElement.children.indexOf(this);
+        if (idx < 0) return;
+        const nodes = items.filter(x => x != null).map(item => {
+          const child = typeof item === "string" ? { nodeType: 3, textContent: item, children: [] } : item;
+          child.parentElement = this.parentElement;
+          return child;
+        });
+        this.parentElement.children.splice(idx, 1, ...nodes);
+        this.parentElement = null;
+      },
+      contains(target) {
+        if (target === this) return true;
+        return (this.children || []).some(c => c === target || c.contains?.(target));
+      },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      addEventListener(type, fn) { if (!this.listeners.has(type)) this.listeners.set(type, []); this.listeners.get(type).push(fn); },
+      removeEventListener() {},
+      dispatchEvent(ev) { for (const fn of (this.listeners.get(ev.type) || [])) fn(ev); },
+      click() { this.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} }); },
+      focus() {},
+      getBoundingClientRect() { return { width: 400, height: 300, top: 0, left: 0 }; },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = n => {
+          for (const c of (n.children || [])) {
+            if (sel.startsWith(".") && c.classList?.contains(sel.slice(1))) out.push(c);
+            else if (c.tagName === sel.toUpperCase()) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  };
+  const makeBtn = (label, onClick, cls = "") => {
+    const b = makeEl("button", cls, label);
+    if (onClick) b.addEventListener("click", onClick);
+    return b;
+  };
+  const doc = {
+    body: makeEl("body"),
+    documentElement: makeEl("html"),
+    createElement: tag => makeEl(tag),
+    createTextNode: t => ({ nodeType: 3, textContent: String(t), children: [] }),
+    addEventListener() {}, removeEventListener() {},
+    querySelector: () => null,
+  };
+  const ctx = vmMod.createContext({
+    Event, Set, Map, WeakMap, Array, Object, String, Boolean, Number, Date, Math, JSON, Promise, Error, AbortController, DOMException,
+    setTimeout, clearTimeout,
+    document: doc,
+    window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {}, location: { origin: "http://127.0.0.1" } },
+    history: { state: null, pushState() {}, replaceState() {}, back() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    element: makeEl, button: makeBtn,
+    requestRemote: async () => ({}),
+    bindLocalFileReferences() {}, markdown: t => makeEl("div", "", t),
+    renderMermaidBlocks() {}, releaseMermaidBlocks() {},
+    withStableMessageLayout: (_b, fn) => fn(),
+    safeInlineImageSource: s => s,
+    applyWorkspaceFileIcon() {},
+    validFileWindow: () => false, renderTextWindow() {}, virtualSource: () => () => {},
+    validResource: () => true, validFormat: () => false, formatNav: () => "",
+    mountFileMedia: () => () => {}, mountPicture: () => () => {},
+    renderArchive() {}, renderUnavailableFile() {},
+    icon: n => makeEl("span", "ui-icon", n),
+  });
+  vmMod.runInContext([buttonSrc, inputSrc, stateBlockSrc, sessionFilesSrc].map(strip).join("\n"), ctx);
+  const host = makeEl("div");
+  doc.body.append(host);
+  const openedExternal = [];
+  const requestedPaths = [];
+  const sf = ctx.mountSessionFiles({
+    workspace: host,
+    embedded: { id: "dir-test", onClose() {}, onOpenFile(p) { openedExternal.push(p); } },
+    getContext: () => ({ threadId: "t-dir", deviceId: "d1", cacheScope: "s1", workspaceFilePreview: true }),
+    request: async (endpoint, init) => {
+      const payload = JSON.parse(init?.body || "{}");
+      if (endpoint === "/api/workspace/preview") {
+        requestedPaths.push(payload.path);
+        if (payload.path === "skills/demo" || payload.path === "/home/u/.agents/skills/demo") {
+          return {
+            ok: true,
+            revision: "c".repeat(64),
+            fileVersion: "d".repeat(64),
+            root: "/home/u/.agents",
+            path: "skills/demo",
+            kind: "directory",
+            size: 0,
+            format: "目录",
+            count: 2,
+            truncated: false,
+            files: [
+              { name: "SKILL.md", path: "skills/demo/SKILL.md", kind: "file", size: 128 },
+              { name: "sub", path: "skills/demo/sub", kind: "directory", size: null },
+            ],
+          };
+        }
+        return {
+          ok: true,
+          revision: "e".repeat(64),
+          fileVersion: "f".repeat(64),
+          root: "/home/u/.agents",
+          path: "skills/demo/sub",
+          kind: "directory",
+          size: 0,
+          format: "目录",
+          count: 0,
+          truncated: false,
+          files: [],
+        };
+      }
+      return { ok: true, revision: "a".repeat(64), root: "/proj", path: "", files: [], truncated: false };
+    },
+  });
+  await sf.openFile("skills/demo");
+  const panel = host.querySelector(".session-files-directory-preview");
+  assert.ok(panel, "目录预览必须渲染 .session-files-directory-preview 列表");
+  const rows = panel.querySelectorAll(".session-files-directory-entry");
+  assert.equal(rows.length, 3, "应包含上级目录项、sub 子目录与 SKILL.md 文件");
+  // 点击文件项 -> 经 embedded.onOpenFile 按响应真实 root 解析路径打开
+  rows[2].click();
+  assert.deepEqual(openedExternal, ["/home/u/.agents/skills/demo/SKILL.md"]);
+  // 点击子目录项 -> 在当前预览区钻取并渲染空目录提示
+  rows[1].click();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(requestedPaths.at(-1), "/home/u/.agents/skills/demo/sub");
+  assert.ok(host.querySelector(".session-files-directory-preview")?.querySelectorAll(".session-tools-status").some(n => n.textContent === "此目录为空。"));
+  sf.dispose();
+});

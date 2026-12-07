@@ -824,8 +824,8 @@ pub(crate) async fn poster(
         let target = safe_local_path(&root, &path)?;
         let canonical_root = std::fs::canonicalize(&root).map_err(io_error)?;
         let canonical = std::fs::canonicalize(&target).map_err(io_error)?;
-        // 仅越出当前工作区根目录视为 403；合法工作区内的 WSL/可移动磁盘返回 None，统一降级 204 由前端解码首帧。
-        if !canonical.starts_with(&canonical_root) {
+        // 允许指向本机或同 WSL 且非 .git 的真实目标；非固定本机磁盘（如 WSL/可移动盘）返回 None 降级 204 由前端解码首帧。
+        if !canonical_target_allowed(&canonical_root, &canonical) {
             return Err(ApiError::new(403, "视频封面不在当前允许的本地目录内"));
         }
         if !crate::canonical_path_is_local(&canonical) {

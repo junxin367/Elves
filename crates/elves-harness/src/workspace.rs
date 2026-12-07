@@ -1,7 +1,7 @@
 //! 根据会话后端确认的工作目录，提供只读文件和多仓库 Git 视图。
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -24,8 +24,14 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::{ApiError, HarnessAuthorization, WebState};
 
+mod fs_policy;
 pub(super) mod live;
 pub(super) mod preview;
+
+use fs_policy::{
+    EntryTarget, canonical_target_allowed, classify_entry, is_link, open_local, resolve_branch_dir,
+    safe_local_path, tracked_local_target,
+};
 
 const MAX_STATUS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILES: usize = 2_000;
@@ -45,6 +51,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 const MAX_REPOSITORIES: usize = 256;
 const MAX_REPOSITORY_DIRECTORIES: usize = 20_000;
 const MAX_REPOSITORY_ENTRIES: usize = 100_000;
+const MAX_SEARCH_DIRECTORIES: usize = 20_000;
+const MAX_SEARCH_ENTRIES: usize = 200_000;
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_WORKSPACE_FILES: usize = 10_000;
 const REPOSITORY_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const REPOSITORY_LIST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -116,52 +125,134 @@ struct FileStamp {
     resolved_path: Option<PathBuf>,
 }
 
+/// 变更或文件单侧内容的强类型分类：将普通文件字节、Git 120000 符号链接目标路径文本、
+/// 缺失与不支持对象在类型层隔离，避免扩展名检测误把符号链接目标当图片/SVG 解析。
+enum SideKind {
+    Absent,
+    RegularFile { bytes: Vec<u8>, truncated: bool },
+    SymlinkTarget { target: Vec<u8>, truncated: bool },
+    Unsupported,
+}
+
 struct Side {
-    exists: bool,
     size: u64,
-    bytes: Vec<u8>,
-    truncated: bool,
-    unsupported: bool,
+    kind: SideKind,
     stamp: Option<FileStamp>,
 }
 
 impl Side {
     fn absent() -> Self {
         Self {
-            exists: false,
             size: 0,
-            bytes: Vec::new(),
-            truncated: false,
-            unsupported: false,
+            kind: SideKind::Absent,
             stamp: None,
         }
     }
 
-    fn public(&self, image: bool, path: &str) -> Value {
-        let svg = svg_preview_bytes(path, &self.bytes);
-        let mime = raster_mime(&self.bytes)
-            .or_else(|| raster_extension_mime(path))
-            .or_else(|| svg.map(|_| "image/svg+xml"))
-            .unwrap_or(if !self.truncated && is_text(&self.bytes) {
-                "text/plain"
-            } else {
-                "application/octet-stream"
-            });
-        let data_url = if image && self.exists && !self.truncated && !self.unsupported {
-            if let Some(mime) = raster_mime(&self.bytes) {
-                Some(format!(
-                    "data:{mime};base64,{}",
-                    STANDARD.encode(&self.bytes)
-                ))
-            } else {
-                svg.map(|bytes| format!("data:image/svg+xml;base64,{}", STANDARD.encode(bytes)))
+    fn unsupported() -> Self {
+        Self {
+            size: 0,
+            kind: SideKind::Unsupported,
+            stamp: None,
+        }
+    }
+
+    fn regular(size: u64, bytes: Vec<u8>, truncated: bool, stamp: Option<FileStamp>) -> Self {
+        Self {
+            size,
+            kind: SideKind::RegularFile { bytes, truncated },
+            stamp,
+        }
+    }
+
+    fn symlink_target(size: u64, target: Vec<u8>, truncated: bool) -> Self {
+        Self {
+            size,
+            kind: SideKind::SymlinkTarget { target, truncated },
+            stamp: None,
+        }
+    }
+
+    fn exists(&self) -> bool {
+        !matches!(self.kind, SideKind::Absent)
+    }
+
+    fn is_truncated(&self) -> bool {
+        matches!(
+            self.kind,
+            SideKind::RegularFile {
+                truncated: true,
+                ..
+            } | SideKind::SymlinkTarget {
+                truncated: true,
+                ..
             }
-        } else {
-            None
+        )
+    }
+
+    fn is_unsupported(&self) -> bool {
+        matches!(self.kind, SideKind::Unsupported)
+    }
+
+    fn is_symlink_target(&self) -> bool {
+        matches!(self.kind, SideKind::SymlinkTarget { .. })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match &self.kind {
+            SideKind::RegularFile { bytes, .. } => bytes,
+            SideKind::SymlinkTarget { target, .. } => target,
+            SideKind::Absent | SideKind::Unsupported => &[],
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        match self.kind {
+            SideKind::RegularFile { bytes, .. } => bytes,
+            SideKind::SymlinkTarget { target, .. } => target,
+            SideKind::Absent | SideKind::Unsupported => Vec::new(),
+        }
+    }
+
+    fn public(&self, image: bool, path: &str) -> Value {
+        let (mime, data_url) = match &self.kind {
+            SideKind::Absent => (None, None),
+            SideKind::Unsupported => (Some("application/octet-stream"), None),
+            SideKind::SymlinkTarget { target, truncated } => {
+                let mime = if !*truncated && is_text(target) {
+                    "text/plain"
+                } else {
+                    "application/octet-stream"
+                };
+                (Some(mime), None)
+            }
+            SideKind::RegularFile { bytes, truncated } => {
+                let svg = svg_preview_bytes(path, bytes);
+                let mime = raster_mime(bytes)
+                    .or_else(|| raster_extension_mime(path))
+                    .or_else(|| svg.map(|_| "image/svg+xml"))
+                    .unwrap_or(if !*truncated && is_text(bytes) {
+                        "text/plain"
+                    } else {
+                        "application/octet-stream"
+                    });
+                let data_url = if image && !*truncated {
+                    if let Some(mime) = raster_mime(bytes) {
+                        Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+                    } else {
+                        svg.map(|raw| {
+                            format!("data:image/svg+xml;base64,{}", STANDARD.encode(raw))
+                        })
+                    }
+                } else {
+                    None
+                };
+                (Some(mime), data_url)
+            }
         };
         json!({
-            "exists": self.exists,
-            "mime": self.exists.then_some(mime),
+            "exists": self.exists(),
+            "mime": mime,
             "size": self.size,
             "dataUrl": data_url,
         })
@@ -199,28 +290,32 @@ fn classify_change_sides(
     old_path: &str,
     path: &str,
 ) -> ChangeDiffClass {
-    let image = [(before, old_path), (after, path)]
-        .iter()
-        .any(|(side, p)| raster_mime(&side.bytes).is_some() || raster_extension(p));
-    let svg = [(before, old_path), (after, path)]
-        .iter()
-        .any(|(side, p)| svg_preview_bytes(p, &side.bytes).is_some());
-    let unsafe_svg = [(before, old_path), (after, path)]
-        .iter()
-        .any(|(side, p)| {
+    // Git 120000 符号链接侧在类型上属于 SideKind::SymlinkTarget，不按图片/SVG 扩展名做魔数或 SVG 安全校验。
+    let symlink_diff = before.is_symlink_target() || after.is_symlink_target();
+    let image = !symlink_diff
+        && [(before, old_path), (after, path)]
+            .iter()
+            .any(|(side, p)| raster_mime(side.bytes()).is_some() || raster_extension(p));
+    let svg = !symlink_diff
+        && [(before, old_path), (after, path)]
+            .iter()
+            .any(|(side, p)| svg_preview_bytes(p, side.bytes()).is_some());
+    let unsafe_svg = !symlink_diff
+        && [(before, old_path), (after, path)].iter().any(|(side, p)| {
             is_svg_path(p)
-                && side.exists
-                && !side.truncated
-                && !side.unsupported
-                && svg_preview_bytes(p, &side.bytes).is_none()
+                && matches!(
+                    &side.kind,
+                    SideKind::RegularFile {
+                        bytes,
+                        truncated: false
+                    } if svg_preview_bytes(p, bytes).is_none()
+                )
         });
-    let truncated = before.truncated || after.truncated;
-    if !before.exists && !after.exists {
+    let truncated = before.is_truncated() || after.is_truncated();
+    if !before.exists() && !after.exists() {
         ChangeDiffClass::Unsupported("该变更两侧均不存在可预览的文件内容。")
-    } else if before.unsupported || after.unsupported {
-        ChangeDiffClass::Unsupported(
-            "符号链接、目录和子模块不提供内容预览，避免读取仓库之外的文件。",
-        )
+    } else if before.is_unsupported() || after.is_unsupported() {
+        ChangeDiffClass::Unsupported("目录、子模块和操作系统特殊文件不提供差异预览。")
     } else if unsafe_svg {
         ChangeDiffClass::Unsupported("SVG 包含不安全内容，暂不提供预览。")
     } else if svg {
@@ -234,7 +329,7 @@ fn classify_change_sides(
             ChangeDiffClass::ImageUnsupported("图片超过每侧 4 MiB 的预览上限，仅显示类型和大小。")
         } else if [before, after]
             .iter()
-            .any(|side| side.exists && raster_mime(&side.bytes).is_none())
+            .any(|side| side.exists() && raster_mime(side.bytes()).is_none())
         {
             ChangeDiffClass::ImageUnsupported("文件内容不是受支持的 PNG、JPEG、GIF 或 WebP 图片。")
         } else {
@@ -244,7 +339,7 @@ fn classify_change_sides(
         ChangeDiffClass::Unsupported(
             "文件超过每侧 4 MiB 的读取上限，不生成内容预览，仅显示类型和大小；请在电脑端查看完整差异。",
         )
-    } else if !is_text(&before.bytes) || !is_text(&after.bytes) {
+    } else if !is_text(before.bytes()) || !is_text(after.bytes()) {
         ChangeDiffClass::Binary("该资源为二进制文件，无法显示文本差异。")
     } else if before.size > MAX_TEXT_BYTES as u64 || after.size > MAX_TEXT_BYTES as u64 {
         ChangeDiffClass::TextTooLarge(
@@ -589,7 +684,7 @@ pub(super) async fn open_browser(
 
 fn local_browser_file_url(root: &Path, requested: &str) -> Result<reqwest::Url, ApiError> {
     let relative = project_relative_path(root, requested, false)?;
-    // 复用文件预览的根目录、符号链接和重解析点校验；只取原文件地址，不写临时副本或受 4 MiB 预览限制。
+    // 复用文件预览的根目录与本机/同 WSL 目标校验；只取原文件地址，不写临时副本或受 4 MiB 预览限制。
     let mut file =
         open_local(root, &relative)?.ok_or_else(|| ApiError::new(404, "文件不存在或已被删除"))?;
     // 服务端二次兜底：禁止慢网兜底菜单或 Markdown 预览页右键通过 file:// 拉起含脚本/外链的不安全 SVG。
@@ -611,7 +706,7 @@ fn local_browser_file_url(root: &Path, requested: &str) -> Result<reqwest::Url, 
 }
 
 pub(super) fn open_in_file_path(root: &Path, relative: &str) -> Result<PathBuf, ApiError> {
-    // 正文 Open in 只使用同一会话允许读取的原文件；复用逐级链接检查和已打开句柄校验，不读取或复制正文。
+    // 正文 Open in 只使用同一会话允许读取的原文件；复用已打开句柄与本机/同 WSL 目标校验，不读取或复制正文。
     let _file =
         open_local(root, relative)?.ok_or_else(|| ApiError::new(404, "文件不存在或已被删除"))?;
     Ok(root.join(relative))
@@ -639,6 +734,23 @@ fn empty_file_capabilities() -> Value {
 }
 
 fn probe_disk_capabilities_json(root: &Path, relative: &str) -> Result<Value, ApiError> {
+    // 用户要求直接预览目录路径时展示目录列表：目录（含符号链接目录）支持预览，但不开放浏览器/应用打开或按文件定位。
+    if let Ok(resolved) = safe_local_path(root, relative)
+        && let Ok(metadata) = std::fs::metadata(&resolved)
+        && metadata.is_dir()
+    {
+        return Ok(json!({
+            "ok": true,
+            "exists": true,
+            "canPreview": true,
+            "canOpenBrowserDesktop": false,
+            "canOpenBrowserAndroid": false,
+            "canReveal": false,
+            "canOpenIn": false,
+            "openInCategory": "none",
+            "size": null,
+        }));
+    }
     match open_local(root, relative) {
         Ok(Some(mut file)) => {
             let caps = preview::probe_disk_file(&mut file, relative)?;
@@ -1095,16 +1207,16 @@ pub(super) async fn view(
             resolve_file_target(cwd, &context, &requested, false, &authorization).await?;
         tokio::task::spawn_blocking(move || {
             let side = read_local(&root, &path)?;
-            if !side.exists {
+            if !side.exists() {
                 return Err(ApiError::new(404, "文件不存在或已被删除"));
             }
-            if side.unsupported {
-                return Err(ApiError::new(422, "符号链接和特殊文件不能在浏览器中打开"));
+            if side.is_unsupported() {
+                return Err(ApiError::new(422, "目录或操作系统特殊文件不能在浏览器中打开"));
             }
-            if side.truncated {
+            if side.is_truncated() {
                 return Err(ApiError::new(413, "文件超过 4 MiB，暂不提供浏览器打开"));
             }
-            Ok((path, side.bytes))
+            Ok((path, side.into_bytes()))
         })
         .await
         .map_err(|_| ApiError::new(503, "读取项目文件失败"))?
@@ -1200,12 +1312,9 @@ async fn browse_workspace_value(
             } else {
                 project_directory(&root, &path)?
             };
-            // 文件可能属于独立子仓库，预览显示文件所在仓库的分支，不能借用外层项目分支。
-            let branch_directory = if content {
-                root.join(&path).parent().unwrap_or(&root).to_owned()
-            } else {
-                root.join(&path)
-            };
+            // 复用 fs_policy::resolve_branch_dir 统一计算文件/目录的 Git 分支解析物理目录。
+            let branch_directory =
+                resolve_branch_dir(&root, &path, !content || value["kind"] == "directory");
             Ok::<_, ApiError>((value, root, branch_directory))
         })
         .await
@@ -1341,9 +1450,10 @@ fn harness_file_target(roots: &[PathBuf], requested: &str) -> Result<(PathBuf, S
         if !canonical.is_dir() || !is_allowed_local_or_same_wsl(root, &canonical) {
             return Err(ApiError::new(403, "会话引擎目录不可访问"));
         }
-        // 用户要求扩展 harness 文件访问，但继续逐级拒绝符号链接、重解析点和路径穿越。
+        // 用户要求扩展 harness 文件访问并放开符号链接/重解析点预览：允许链接指向本机或同 WSL 真实目标，
+        // 仍继续拒绝路径穿越（..）、网络路径与 .git 内部文件；返回匹配到的逻辑根以避免向前端暴露不可二次请求的 canonical 路径。
         safe_local_path(&canonical, &path)?;
-        return Ok((canonical, path));
+        return Ok((root.to_path_buf(), path));
     }
     Err(ApiError::new(
         403,
@@ -1578,26 +1688,22 @@ fn project_directory(root: &Path, relative: &str) -> Result<Value, ApiError> {
             truncated = true;
             break;
         }
-        let metadata = std::fs::symlink_metadata(entry.path())
+        let entry_path = entry.path();
+        let target = classify_entry(root, &entry_path, false)
             .map_err(|_| ApiError::new(409, "目录内容已更新，请重新打开"))?;
-        let kind = if is_link(&metadata) {
-            "unsupported"
-        } else if metadata.is_dir() {
-            "directory"
-        } else if metadata.is_file() {
-            "file"
-        } else {
-            "unsupported"
+        let (kind, size, is_symlink_entry) = match target {
+            EntryTarget::Directory { is_symlink, .. } => ("directory", None, is_symlink),
+            EntryTarget::File { size, is_symlink } => ("file", Some(size), is_symlink),
+            EntryTarget::Unsupported => ("unsupported", None, false),
         };
-        let mut file = json!({"name": name, "path": child, "kind": kind,
-            "size": metadata.is_file().then_some(metadata.len())});
-        // 普通文件夹继续显示“文件夹”；.git 目录或文件才表示独立仓库，目录联接不参与识别。
-        if kind == "directory" && has_repository_marker(&entry.path()) {
+        let mut file = json!({"name": name, "path": child, "kind": kind, "size": size});
+        // 普通文件夹继续显示“文件夹”；.git 目录或文件才表示独立仓库，符号链接/目录联接不参与子仓库识别。
+        if kind == "directory" && !is_symlink_entry && has_repository_marker(&entry_path) {
             file["repository"] = json!({"name": name});
         }
         files.push(file);
     }
-    // Reject a directory replaced by a junction while it was being read.
+    // 复核目录解析目标未在读取期间被替换为网络路径或 .git 内部目录。
     if !relative.is_empty() {
         safe_local_path(root, relative)?;
     }
@@ -1607,17 +1713,92 @@ fn project_directory(root: &Path, relative: &str) -> Result<Value, ApiError> {
     )
 }
 
+pub(super) fn project_directory_preview(
+    root: &Path,
+    relative: &str,
+) -> Result<Option<Value>, ApiError> {
+    let resolved = safe_local_path(root, relative)?;
+    match std::fs::metadata(&resolved) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Ok(None),
+    }
+    let listing = project_directory(root, relative)?;
+    let files = listing["files"].clone();
+    let count = files.as_array().map_or(0, Vec::len);
+    let truncated = listing["truncated"].as_bool().unwrap_or(false);
+    let root_display = listing["root"].clone();
+    let version_payload = json!({
+        "root": &root_display,
+        "path": relative,
+        "files": &files,
+        "truncated": truncated,
+    });
+    let file_version = format!(
+        "{:x}",
+        Sha256::digest(version_payload.to_string().as_bytes())
+    );
+    Ok(Some(json!({
+        "ok": true,
+        "root": root_display,
+        "path": relative,
+        "kind": "directory",
+        "size": 0,
+        "format": "目录",
+        "fileVersion": file_version,
+        "files": files,
+        "count": count,
+        "truncated": truncated,
+    })))
+}
+
 fn project_search(root: &Path, query: &str) -> Result<Value, ApiError> {
     let query = query.trim().to_lowercase();
+    let started = Instant::now();
     let mut files = Vec::new();
-    let mut pending = vec![PathBuf::new()];
+    // 常规目录与符号链接目录分队列遍历，仅在出栈准备 read_dir 时登记 visited_dirs：
+    // 确保任意深度的项目常规目录严格优先于浅层符号链接（避免 latest -> releases/v2 抢占原路径搜索结果）。
+    let mut regular_pending = vec![(PathBuf::new(), std::fs::canonicalize(root).ok())];
+    let mut linked_pending: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut visited_dirs = HashSet::new();
+    let mut directories_scanned = 0usize;
+    let mut entries_scanned = 0usize;
     let mut truncated = false;
-    while let Some(relative) = pending.pop() {
+    'search: while let Some((relative, canonical_self)) =
+        regular_pending.pop().or_else(|| linked_pending.pop())
+    {
+        if let Some(canonical) = canonical_self
+            && !visited_dirs.insert(canonical)
+        {
+            continue;
+        }
+        if directories_scanned >= MAX_SEARCH_DIRECTORIES || started.elapsed() >= SEARCH_TIMEOUT {
+            truncated = true;
+            break;
+        }
+        directories_scanned += 1;
         let directory = root.join(&relative);
-        let entries = std::fs::read_dir(directory)
-            .map_err(|_| ApiError::new(404, "项目目录不存在或无法读取"))?;
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(_) if relative.as_os_str().is_empty() => {
+                return Err(ApiError::new(404, "项目目录不存在或无法读取"));
+            }
+            Err(_) => continue,
+        };
         for entry in entries {
-            let entry = entry.map_err(|_| ApiError::new(403, "无法读取项目目录"))?;
+            entries_scanned += 1;
+            if entries_scanned > MAX_SEARCH_ENTRIES || started.elapsed() >= SEARCH_TIMEOUT {
+                truncated = true;
+                break 'search;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) if relative.as_os_str().is_empty() => {
+                    return Err(ApiError::new(403, "无法读取项目目录"));
+                }
+                Err(_) => continue,
+            };
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
@@ -1629,42 +1810,45 @@ fn project_search(root: &Path, query: &str) -> Result<Value, ApiError> {
             if !safe_relative_path(&child) {
                 continue;
             }
-            let file_type = entry
-                .file_type()
-                .map_err(|_| ApiError::new(409, "项目目录已更新，请重新搜索"))?;
-            if file_type.is_symlink() {
-                continue;
-            }
-            if file_type.is_dir() {
-                if is_search_skipped_directory(&name) {
-                    continue;
+            let entry_path = entry.path();
+            // 复用 fs_policy::classify_entry 统一归类普通项与符号链接/重解析点，保持与文件树完全同源的安全边界。
+            match classify_entry(root, &entry_path, true) {
+                Ok(EntryTarget::Directory {
+                    canonical: canonical_dir,
+                    is_symlink,
+                }) => {
+                    if is_search_skipped_directory(&name) {
+                        continue;
+                    }
+                    if canonical_dir
+                        .as_ref()
+                        .is_some_and(|canonical| visited_dirs.contains(canonical))
+                    {
+                        continue;
+                    }
+                    if is_symlink {
+                        linked_pending.push((PathBuf::from(&child), canonical_dir));
+                    } else {
+                        regular_pending.push((PathBuf::from(&child), canonical_dir));
+                    }
                 }
-                pending.push(PathBuf::from(&child));
-                continue;
+                Ok(EntryTarget::File { size, .. }) => {
+                    if !child.to_ascii_lowercase().contains(&query) {
+                        continue;
+                    }
+                    if files.len() == MAX_FILES {
+                        truncated = true;
+                        break 'search;
+                    }
+                    files.push(json!({
+                        "name": name,
+                        "path": child,
+                        "kind": "file",
+                        "size": size
+                    }));
+                }
+                Ok(EntryTarget::Unsupported) | Err(_) => continue,
             }
-            if !file_type.is_file() {
-                continue;
-            }
-            if !child.to_ascii_lowercase().contains(&query) {
-                continue;
-            }
-            if files.len() == MAX_FILES {
-                truncated = true;
-                break;
-            }
-            let size = entry
-                .metadata()
-                .map_err(|_| ApiError::new(409, "项目目录已更新，请重新搜索"))?
-                .len();
-            files.push(json!({
-                "name": name,
-                "path": child,
-                "kind": "file",
-                "size": size
-            }));
-        }
-        if truncated {
-            break;
         }
     }
     Ok(json!({
@@ -1693,6 +1877,10 @@ fn is_search_skipped_directory(name: &str) -> bool {
 }
 
 fn project_file_content(root: &Path, path: &str) -> Result<Value, ApiError> {
+    // 用户要求直接预览目录路径时返回目录列表（含符号链接目录），与文件预览接口保持一致。
+    if let Some(directory) = project_directory_preview(root, path)? {
+        return Ok(directory);
+    }
     let log = Path::new(path)
         .extension()
         .and_then(|value| value.to_str())
@@ -1707,22 +1895,24 @@ fn file_content_from_side(
     log: bool,
     side: Side,
 ) -> Result<Value, ApiError> {
-    if !side.exists {
+    if !side.exists() {
         return Err(ApiError::new(404, "文件不存在或已被删除"));
     }
+    let side_truncated = side.is_truncated();
+    let bytes = side.bytes();
     let mut result = json!({"ok": true, "root": display_project_path(root), "path": path,
-        "size": side.size, "kind": "unsupported", "truncated": side.truncated});
-    if side.unsupported {
-        result["message"] = json!("符号链接和特殊文件不提供内容预览");
+        "size": side.size, "kind": "unsupported", "truncated": side_truncated});
+    if side.is_unsupported() {
+        result["message"] = json!("设备、管道等操作系统特殊文件不提供内容预览");
     } else if log {
         // 用户要求 .log 可读取预览：沿用目录边界和 4 MiB 读取上限，大日志仅取前缀，
         // 兼容 UTF-8 与带 BOM 的 UTF-16；不能仅因日志扩展名就把二进制强制当正文。
-        if let Some(text) = log_preview_text(&side.bytes, side.truncated) {
+        if let Some(text) = log_preview_text(bytes, side_truncated) {
             let mut end = text.len().min(MAX_TEXT_BYTES);
             while !text.is_char_boundary(end) {
                 end -= 1;
             }
-            let truncated = side.truncated || end < text.len();
+            let truncated = side_truncated || end < text.len();
             result["kind"] = json!("text");
             result["text"] = json!(&text[..end]);
             result["truncated"] = json!(truncated);
@@ -1734,33 +1924,27 @@ fn file_content_from_side(
             result["message"] =
                 json!("日志内容无法按文本读取，请使用 UTF-8 或带 BOM 的 UTF-16 编码");
         }
-    } else if side.truncated {
+    } else if side_truncated {
         result["message"] = json!("文件超过 4 MiB，暂不提供内容预览");
-    } else if let Some(mime) = raster_mime(&side.bytes) {
+    } else if let Some(mime) = raster_mime(bytes) {
         result["kind"] = json!("image");
         result["mime"] = json!(mime);
-        result["dataUrl"] = json!(format!(
-            "data:{mime};base64,{}",
-            STANDARD.encode(&side.bytes)
-        ));
-    } else if let Some(svg) = svg_preview_bytes(path, &side.bytes) {
+        result["dataUrl"] = json!(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
+    } else if let Some(svg) = svg_preview_bytes(path, bytes) {
         result["kind"] = json!("image");
         result["mime"] = json!("image/svg+xml");
-        result["dataUrl"] = json!(format!(
-            "data:image/svg+xml;base64,{}",
-            STANDARD.encode(svg)
-        ));
+        result["dataUrl"] = json!(format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg)));
     } else if is_svg_path(path) {
         result["message"] = json!("SVG 包含不安全内容，暂不提供预览");
     } else if raster_extension(path) {
         result["message"] = json!("文件内容不是受支持的 PNG、JPEG、GIF 或 WebP 图片");
-    } else if let Some(preview) = super::document_preview::preview(path, &side.bytes) {
+    } else if let Some(preview) = super::document_preview::preview(path, bytes) {
         // 用户要求表格、文档可在线读取；复用相同的目录边界、4 MiB 限额和授权复核，不上传第三方。
         for (key, value) in preview.as_object().expect("document preview object") {
             result[key] = value.clone();
         }
-    } else if is_text(&side.bytes) {
-        let text = std::str::from_utf8(&side.bytes).expect("validated UTF-8");
+    } else if is_text(bytes) {
+        let text = std::str::from_utf8(bytes).expect("validated UTF-8");
         let mut end = text.len().min(MAX_TEXT_BYTES);
         while !text.is_char_boundary(end) {
             end -= 1;
@@ -2404,16 +2588,22 @@ impl Repository {
         let Some(blob) = blob else {
             return Ok(Side::absent());
         };
-        let mut side = Side {
-            exists: true,
-            size: blob.size,
-            bytes: Vec::new(),
-            truncated: blob.size > MAX_IMAGE_BYTES as u64,
-            unsupported: !matches!(blob.mode.as_str(), "100644" | "100755"),
-            stamp: None,
-        };
-        if side.truncated || side.unsupported {
-            return Ok(side);
+        // 用户要求放开符号链接预览限制：允许读取 Git 120000 符号链接对象，仅保留 160000 子模块等非文件对象为 unsupported。
+        if !matches!(blob.mode.as_str(), "100644" | "100755" | "120000") {
+            return Ok(Side {
+                size: blob.size,
+                kind: SideKind::Unsupported,
+                stamp: None,
+            });
+        }
+        let is_symlink = blob.mode == "120000";
+        let truncated = blob.size > MAX_IMAGE_BYTES as u64;
+        if truncated {
+            return Ok(if is_symlink {
+                Side::symlink_target(blob.size, Vec::new(), true)
+            } else {
+                Side::regular(blob.size, Vec::new(), true, None)
+            });
         }
         let output = git(
             &self.root,
@@ -2423,17 +2613,25 @@ impl Repository {
         )
         .await?;
         require_complete(&output)?;
-        side.bytes = output.bytes;
-        if side.bytes.len() as u64 != blob.size {
+        if output.bytes.len() as u64 != blob.size {
             return Err(ApiError::new(
                 409,
                 "Git 文件在读取期间发生变化，请刷新后重试",
             ));
         }
-        Ok(side)
+        Ok(if is_symlink {
+            Side::symlink_target(blob.size, output.bytes, false)
+        } else {
+            Side::regular(blob.size, output.bytes, false, None)
+        })
     }
 
-    async fn read_worktree(&self, path: &str, tracked_file: bool) -> Result<Side, ApiError> {
+    async fn read_worktree(
+        &self,
+        path: &str,
+        tracked_file: bool,
+        git_symlink: bool,
+    ) -> Result<Side, ApiError> {
         self.authorization
             .check()
             .await
@@ -2441,7 +2639,9 @@ impl Repository {
         let root = self.root.clone();
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
-            if tracked_file {
+            if git_symlink {
+                read_symlink_or_local(&root, &path)
+            } else if tracked_file {
                 read_tracked_local(&root, &path)
             } else {
                 read_local(&root, &path)
@@ -2464,17 +2664,22 @@ impl Repository {
         } else {
             None
         };
-        // 用户要求预览目录联接内的已跟踪文件；仅放行 index 中仍为普通文件的准确路径。
+        // 用户要求放开符号链接与目录联接预览：普通文件变更按真实目标读取，已跟踪 120000 符号链接变更优先按链接目标文本与 Git 差异对齐。
         let tracked_file = entry.section == "unstaged"
             && old_path == entry.path
             && before_blob
                 .as_ref()
                 .is_some_and(|blob| matches!(blob.mode.as_str(), "100644" | "100755"));
+        let git_symlink = entry.section == "unstaged"
+            && before_blob
+                .as_ref()
+                .is_some_and(|blob| blob.mode == "120000");
         let before = self.read_blob(before_blob.as_ref()).await?;
         let after = if entry.section == "staged" {
             self.read_blob(after_blob.as_ref()).await?
         } else {
-            self.read_worktree(&entry.path, tracked_file).await?
+            self.read_worktree(&entry.path, tracked_file, git_symlink)
+                .await?
         };
         Ok(ChangeSides {
             before_blob,
@@ -2509,7 +2714,7 @@ impl Repository {
             before,
             after,
         } = self.load_change_sides(entry).await?;
-        let mut truncated = before.truncated || after.truncated;
+        let mut truncated = before.is_truncated() || after.is_truncated();
         let mut message: Option<&str> = None;
         let mut diff = String::new();
         let kind = match classify_change_sides(&before, &after, old_path, &entry.path) {
@@ -2536,7 +2741,7 @@ impl Repository {
                 {
                     // A delete/modify conflict can have no ours (stage 2). The
                     // selected before side is absent, so the worktree is an addition.
-                    added_diff(&entry.path, &after.bytes)
+                    added_diff(&entry.path, after.bytes())
                 } else {
                     let mut args = vec![
                         "diff",
@@ -3224,117 +3429,6 @@ async fn bounded_read(
     Ok((bytes, truncated))
 }
 
-fn safe_local_path(root: &Path, relative: &str) -> Result<PathBuf, ApiError> {
-    if !safe_relative_path(relative) {
-        return Err(ApiError::new(400, "文件路径无效"));
-    }
-    let mut path = root.to_path_buf();
-    for component in relative.split('/') {
-        path.push(component);
-        match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if is_link(&metadata) => {
-                return Err(ApiError::new(422, "不读取符号链接或 Windows 重解析点"));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(_) => return Err(ApiError::new(403, "无法安全访问该文件路径")),
-        }
-    }
-    // Build the complete path even when an intermediate directory was deleted.
-    let path = root.join(relative);
-    if let Ok(canonical) = std::fs::canonicalize(&path) {
-        if !canonical.starts_with(root) {
-            return Err(ApiError::new(403, "文件路径已越出当前 Git 仓库"));
-        }
-    }
-    Ok(path)
-}
-
-fn is_link(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
-fn open_local(root: &Path, relative: &str) -> Result<Option<File>, ApiError> {
-    let path = safe_local_path(root, relative)?;
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if is_link(&metadata) || !metadata.is_file() => {
-            return Err(ApiError::new(422, "符号链接、目录和特殊文件不提供内容预览"));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(ApiError::new(403, "文件属性无法安全读取")),
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let file = match options.open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(ApiError::new(403, "文件无法读取，请确认文件权限及变更状态")),
-    };
-    let metadata = file
-        .metadata()
-        .map_err(|_| ApiError::new(503, "无法读取文件属性"))?;
-    if is_link(&metadata) {
-        return Err(ApiError::new(422, "不读取符号链接或 Windows 重解析点"));
-    }
-    verify_open_file(&file, &path, root)?;
-    Ok(Some(file))
-}
-
-#[cfg(windows)]
-fn verify_open_file(file: &File, _: &Path, root: &Path) -> Result<(), ApiError> {
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};
-    let mut buffer = vec![0u16; 32_768];
-    let length = unsafe {
-        GetFinalPathNameByHandleW(
-            HANDLE(file.as_raw_handle()),
-            &mut buffer,
-            FILE_NAME_NORMALIZED,
-        )
-    } as usize;
-    if length == 0 || length >= buffer.len() {
-        return Err(ApiError::new(403, "无法确认文件实际路径"));
-    }
-    let actual = PathBuf::from(OsString::from_wide(&buffer[..length]));
-    // GetFinalPathNameByHandleW returns a verbatim path (for example
-    // `\\?\E:\repo\file`) while `canonicalize` commonly returns the
-    // regular drive path (`E:\repo`). Compare the same namespace so
-    // every ordinary local file is not rejected as outside the workspace.
-    // WSL 句柄也会返回 \\?\UNC\ 前缀；与 canonicalize 使用同一 UNC 表示，不能把 UNC\ 当相对路径。
-    let actual = PathBuf::from(display_project_path(&actual));
-    let root = PathBuf::from(display_project_path(root));
-    if !actual.starts_with(&root) {
-        return Err(ApiError::new(403, "文件实际路径已越出当前 Git 仓库"));
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn verify_open_file(_: &File, path: &Path, root: &Path) -> Result<(), ApiError> {
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|_| ApiError::new(409, "文件路径在读取期间更新，请刷新后重试"))?;
-    if !canonical.starts_with(root) {
-        return Err(ApiError::new(403, "文件实际路径已越出当前 Git 仓库"));
-    }
-    Ok(())
-}
-
 fn stamp(metadata: &Metadata) -> FileStamp {
     FileStamp {
         size: metadata.len(),
@@ -3354,16 +3448,7 @@ fn read_local_with_prefix(
 ) -> Result<Side, ApiError> {
     let file = match open_local(root, relative) {
         Ok(file) => file,
-        Err(error) if error.code == 422 => {
-            return Ok(Side {
-                exists: true,
-                size: 0,
-                bytes: Vec::new(),
-                truncated: false,
-                unsupported: true,
-                stamp: None,
-            });
-        }
+        Err(error) if error.code == 422 => return Ok(Side::unsupported()),
         Err(error) => return Err(error),
     };
     let Some(mut file) = file else {
@@ -3372,27 +3457,28 @@ fn read_local_with_prefix(
     let metadata = file
         .metadata()
         .map_err(|_| ApiError::new(503, "无法读取文件属性"))?;
-    let mut side = Side {
-        exists: true,
-        size: metadata.len(),
-        bytes: Vec::new(),
-        truncated: metadata.len() > MAX_IMAGE_BYTES as u64,
-        unsupported: !metadata.is_file(),
-        stamp: Some(stamp(&metadata)),
-    };
-    if (!side.truncated || allow_prefix) && !side.unsupported {
-        let limit = if side.truncated {
+    if !metadata.is_file() {
+        return Ok(Side {
+            size: metadata.len(),
+            kind: SideKind::Unsupported,
+            stamp: Some(stamp(&metadata)),
+        });
+    }
+    let truncated = metadata.len() > MAX_IMAGE_BYTES as u64;
+    let mut bytes = Vec::new();
+    if !truncated || allow_prefix {
+        let limit = if truncated {
             MAX_IMAGE_BYTES
         } else {
             MAX_IMAGE_BYTES + 1
         };
         file.by_ref()
             .take(limit as u64)
-            .read_to_end(&mut side.bytes)
+            .read_to_end(&mut bytes)
             .map_err(|_| ApiError::new(503, "无法读取工作目录文件内容"))?;
-        if side.bytes.len() > MAX_IMAGE_BYTES
-            || side.bytes.len() as u64
-                != if side.truncated {
+        if bytes.len() > MAX_IMAGE_BYTES
+            || bytes.len() as u64
+                != if truncated {
                     MAX_IMAGE_BYTES as u64
                 } else {
                     metadata.len()
@@ -3406,7 +3492,12 @@ fn read_local_with_prefix(
             return Err(ApiError::new(409, "文件在读取期间更新，请刷新后重试"));
         }
     }
-    Ok(side)
+    Ok(Side::regular(
+        metadata.len(),
+        bytes,
+        truncated,
+        Some(stamp(&metadata)),
+    ))
 }
 
 fn local_stamp(root: &Path, relative: &str) -> Result<Option<FileStamp>, ApiError> {
@@ -3416,33 +3507,26 @@ fn local_stamp(root: &Path, relative: &str) -> Result<Option<FileStamp>, ApiErro
         .map_err(|_| ApiError::new(503, "无法校验文件属性"))
 }
 
-fn tracked_local_target(root: &Path, relative: &str) -> Result<Option<PathBuf>, ApiError> {
-    if !safe_relative_path(relative) {
-        return Err(ApiError::new(400, "文件路径无效"));
-    }
-    let path = root.join(relative);
+fn read_symlink_or_local(root: &Path, relative: &str) -> Result<Side, ApiError> {
+    let path = safe_local_path(root, relative)?;
     match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if is_link(&metadata) || !metadata.is_file() => {
-            return Err(ApiError::new(422, "符号链接、目录和特殊文件不提供内容预览"));
+        Ok(metadata) if is_link(&metadata) => {
+            if let Ok(target) = std::fs::read_link(&path) {
+                let bytes = target.to_string_lossy().into_owned().into_bytes();
+                let size = bytes.len() as u64;
+                let truncated = bytes.len() > MAX_IMAGE_BYTES;
+                return Ok(Side::symlink_target(
+                    size,
+                    if truncated { Vec::new() } else { bytes },
+                    truncated,
+                ));
+            }
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(ApiError::new(403, "无法读取已跟踪文件属性")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Side::absent()),
+        Err(_) => return Err(ApiError::new(403, "无法读取已跟踪符号链接属性")),
     }
-    let target = std::fs::canonicalize(path)
-        .map_err(|_| ApiError::new(409, "文件路径在读取期间更新，请刷新后重试"))?;
-    // 允许本机磁盘路径以及与仓库根属于同一 WSL 发行版的 UNC 路径，避免 WSL 仓库所有未暂存变更被误拦 403。
-    if !is_allowed_local_or_same_wsl(root, &target)
-        || target.components().any(|component| {
-            component
-                .as_os_str()
-                .to_str()
-                .is_some_and(|value| value.eq_ignore_ascii_case(".git"))
-        })
-    {
-        return Err(ApiError::new(403, "不预览网络路径或 Git 内部文件"));
-    }
-    Ok(Some(target))
+    read_local(root, relative)
 }
 
 fn tracked_target_parts(target: &Path) -> Result<(&Path, &str), ApiError> {
@@ -3456,16 +3540,7 @@ fn read_tracked_local(root: &Path, relative: &str) -> Result<Side, ApiError> {
     let target = match tracked_local_target(root, relative) {
         Ok(Some(target)) => target,
         Ok(None) => return Ok(Side::absent()),
-        Err(error) if error.code == 422 => {
-            return Ok(Side {
-                exists: true,
-                size: 0,
-                bytes: Vec::new(),
-                truncated: false,
-                unsupported: true,
-                stamp: None,
-            });
-        }
+        Err(error) if error.code == 422 => return Ok(Side::unsupported()),
         Err(error) => return Err(error),
     };
     // 目录联接可以指向本机共享目录，但只读取 index 已确认的单个普通文件。
@@ -3868,6 +3943,8 @@ fn added_diff(path: &str, bytes: &[u8]) -> GitOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs_policy::ResolvedWorkspacePath;
+    use std::fs::OpenOptions;
 
     #[test]
     #[cfg(windows)]
@@ -6421,7 +6498,7 @@ mod tests {
             result["text"].as_str().unwrap().len(),
             MAX_TEXT_BYTES / 3 * 3
         );
-        assert!(read_local(&root, "large.log").unwrap().bytes.is_empty());
+        assert!(read_local(&root, "large.log").unwrap().bytes().is_empty());
     }
 
     #[test]
@@ -7117,14 +7194,14 @@ mod tests {
     fn workspace_local_reads_are_bounded_and_detect_missing_files() {
         let fixture = fixture_dir();
         let root = std::fs::canonicalize(fixture.path()).unwrap();
-        assert!(!read_local(&root, "missing.txt").unwrap().exists);
+        assert!(!read_local(&root, "missing.txt").unwrap().exists());
         std::fs::write(root.join("small.txt"), b"content").unwrap();
-        assert_eq!(read_local(&root, "small.txt").unwrap().bytes, b"content");
+        assert_eq!(read_local(&root, "small.txt").unwrap().bytes(), b"content");
         let file = File::create(root.join("large.bin")).unwrap();
         file.set_len(MAX_IMAGE_BYTES as u64 + 1).unwrap();
         let side = read_local(&root, "large.bin").unwrap();
-        assert!(side.truncated);
-        assert!(side.bytes.is_empty());
+        assert!(side.is_truncated());
+        assert!(side.bytes().is_empty());
     }
 
     #[test]
@@ -7388,8 +7465,8 @@ mod tests {
         let index = String::from_utf8(index.bytes).unwrap();
         let oid = index.split_whitespace().nth(1).unwrap();
         assert!(valid_oid(oid));
-        // An index symlink requires no OS symlink privilege and its target blob
-        // must remain unreadable through this preview API.
+        // 用户要求放开符号链接预览限制：Git 120000 符号链接暂存变更可按文本差异预览，
+        // 而被替换为目录的工作树文件在差异视图仍显式标为不支持并保留“目录”原因说明。
         let link = format!("120000,{oid},staged-link");
         assert!(
             git_unchecked(
@@ -7402,13 +7479,338 @@ mod tests {
             .success
         );
         let symlink = fixture_detail(&repo, "staged-link", "staged").await;
-        assert_eq!(symlink["kind"], "unsupported");
+        assert_eq!(symlink["kind"], "text");
+        assert!(symlink["diff"].as_str().unwrap().contains("index content"));
         assert!(symlink["after"]["dataUrl"].is_null());
+        // 带图片/SVG 扩展名的 Git 120000 符号链接同样按链接目标文本差异预览，不误报损坏图片或不安全 SVG。
+        for image_link in ["staged-logo.png", "staged-icon.svg"] {
+            let entry = format!("120000,{oid},{image_link}");
+            assert!(
+                git_unchecked(
+                    &repo.root,
+                    &["update-index", "--add", "--cacheinfo", &entry],
+                    16 * 1024
+                )
+                .await
+                .unwrap()
+                .success
+            );
+            let detail = fixture_detail(&repo, image_link, "staged").await;
+            assert_eq!(detail["kind"], "text", "{image_link} 应按文本差异预览");
+            assert_eq!(detail["after"]["mime"], "text/plain");
+            assert!(detail["diff"].as_str().unwrap().contains("index content"));
+        }
         std::fs::remove_file(repo.root.join("replaced.txt")).unwrap();
         std::fs::create_dir(repo.root.join("replaced.txt")).unwrap();
         let detail = fixture_detail(&repo, "replaced.txt", "unstaged").await;
         assert_eq!(detail["kind"], "unsupported");
         assert!(detail["message"].as_str().unwrap().contains("目录"));
+    }
+
+    #[test]
+    fn workspace_symlinks_and_directory_preview_follow_allowed_targets_and_block_unsafe() {
+        let fixture = fixture_dir();
+        let root = std::fs::canonicalize(fixture.path()).unwrap();
+        let external_fixture = fixture_dir();
+        let external = std::fs::canonicalize(external_fixture.path()).unwrap();
+
+        std::fs::create_dir_all(root.join("docs/sub")).unwrap();
+        std::fs::write(root.join("docs/readme.md"), "# 内部文档\n").unwrap();
+        std::fs::write(root.join("docs/sub/note.txt"), "nested").unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+
+        std::fs::create_dir_all(external.join("shared-dir/inner")).unwrap();
+        std::fs::write(external.join("outside.txt"), "external file content").unwrap();
+        std::fs::write(external.join("shared-dir/guide.md"), "# 共享目录文档\n").unwrap();
+        std::fs::write(external.join("shared-dir/inner/deep.txt"), "deep text").unwrap();
+
+        // 1. 普通目录可直接按目录列表预览（兼容 legacy 与 preview 两套入口），能力探测标记为可预览但不可按文件打开。
+        let dir_preview = preview::inspect_default_for_test(&root, "docs", true).unwrap();
+        assert_eq!(dir_preview["kind"], "directory");
+        assert_eq!(dir_preview["format"], "目录");
+        assert_eq!(dir_preview["count"], 2);
+        assert!(dir_preview["fileVersion"].as_str().is_some_and(|v| v.len() == 64));
+        let legacy_dir = project_file_content(&root, "docs").unwrap();
+        assert_eq!(legacy_dir["kind"], "directory");
+        assert_eq!(legacy_dir["count"], 2);
+        let dir_caps = probe_disk_capabilities_json(&root, "docs").unwrap();
+        assert_eq!(dir_caps["exists"], true);
+        assert_eq!(dir_caps["canPreview"], true);
+        assert_eq!(dir_caps["canOpenIn"], false);
+        assert_eq!(dir_caps["canReveal"], false);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(external.join("outside.txt"), root.join("link-file.txt")).unwrap();
+            symlink(external.join("shared-dir"), root.join("link-dir")).unwrap();
+            symlink(root.join("docs"), root.join("link-loop-dir")).unwrap();
+            symlink(root.join(".git/config"), root.join("link-git-config")).unwrap();
+            symlink(external.join("does-not-exist.txt"), root.join("link-broken.txt")).unwrap();
+            // 在外部共享目录内构造指向项目根的循环链接，验证 project_search 防环不死循环。
+            symlink(&root, external.join("shared-dir/back-to-root")).unwrap();
+
+            // 2. 文件树将合法符号链接按真实目标归类为 file / directory，将 .git 与断链归类为 unsupported。
+            let listing = project_directory(&root, "").unwrap();
+            let entries = listing["files"].as_array().unwrap();
+            let find_entry = |name: &str| {
+                entries
+                    .iter()
+                    .find(|item| item["name"] == name)
+                    .unwrap_or_else(|| panic!("missing entry {name}"))
+            };
+            assert_eq!(find_entry("link-file.txt")["kind"], "file");
+            assert_eq!(
+                find_entry("link-file.txt")["size"],
+                "external file content".len()
+            );
+            assert_eq!(find_entry("link-dir")["kind"], "directory");
+            assert_eq!(find_entry("link-git-config")["kind"], "unsupported");
+            assert_eq!(find_entry("link-broken.txt")["kind"], "unsupported");
+
+            // 3. 符号链接文件（指向项目外本机文件）支持内容预览、preview、浏览器与 Open in。
+            let linked_legacy = project_file_content(&root, "link-file.txt").unwrap();
+            assert_eq!(linked_legacy["kind"], "text");
+            assert_eq!(linked_legacy["text"], "external file content");
+            let linked_preview =
+                preview::inspect_default_for_test(&root, "link-file.txt", true).unwrap();
+            assert_eq!(linked_preview["kind"], "text");
+            assert_eq!(linked_preview["text"], "external file content");
+            assert!(open_in_file_path(&root, "link-file.txt").is_ok());
+            assert!(local_browser_file_url(&root, "link-file.txt").is_ok());
+
+            // 4. 符号链接目录支持展开、目录列表预览与子文件预览。
+            let linked_dir_list = project_directory(&root, "link-dir").unwrap();
+            assert!(
+                linked_dir_list["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["name"] == "guide.md" && item["kind"] == "file")
+            );
+            let linked_dir_preview =
+                preview::inspect_default_for_test(&root, "link-dir", true).unwrap();
+            assert_eq!(linked_dir_preview["kind"], "directory");
+            let linked_child =
+                preview::inspect_default_for_test(&root, "link-dir/inner/deep.txt", true).unwrap();
+            assert_eq!(linked_child["kind"], "text");
+            assert_eq!(linked_child["text"], "deep text");
+
+            // 5. project_search 跟随合法符号链接并防环，且任意深度常规目录均优先于浅层符号链接（避免 latest -> docs/sub 抢占原路径）。
+            symlink(root.join("docs/sub"), root.join("latest-sub")).unwrap();
+            let search = project_search(&root, "deep.txt").unwrap();
+            assert!(
+                search["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["path"] == "link-dir/inner/deep.txt")
+            );
+            let regular_search = project_search(&root, "docs/sub/note.txt").unwrap();
+            assert!(
+                regular_search["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["path"] == "docs/sub/note.txt"),
+                "浅层符号链接不得抢占深层常规目录的搜索路径"
+            );
+            // 引擎目录根本身为符号链接时，harness_file_target 返回逻辑根，保证目录预览二次钻取不触发 403。
+            let logical_harness_root = root.join("link-dir");
+            let requested = display_project_path(&logical_harness_root.join("inner"));
+            let (resolved_root, resolved_rel) =
+                harness_file_target(&[logical_harness_root.clone()], &requested).unwrap();
+            assert_eq!(resolved_root, logical_harness_root);
+            assert_eq!(resolved_rel, "inner");
+            let preview =
+                preview::inspect_default_for_test(&resolved_root, &resolved_rel, true).unwrap();
+            assert_eq!(preview["root"], display_project_path(&logical_harness_root));
+            let drill_target = format!(
+                "{}/{}",
+                preview["root"].as_str().unwrap(),
+                preview["files"][0]["path"].as_str().unwrap()
+            );
+            assert!(harness_file_target(&[logical_harness_root], &drill_target).is_ok());
+
+            // 6. 指向 .git 的符号链接仍严格 403，断链返回 404。
+            assert_eq!(
+                open_local(&root, "link-git-config").unwrap_err().code,
+                403
+            );
+            assert_eq!(
+                preview::inspect_default_for_test(&root, "link-git-config", true)
+                    .unwrap_err()
+                    .code,
+                403
+            );
+            assert_eq!(
+                preview::inspect_default_for_test(&root, "link-broken.txt", true)
+                    .unwrap_err()
+                    .code,
+                404
+            );
+
+            // 7. Unix 管道（FIFO）等 OS 特殊文件继续以 422 拦截，不阻塞打开。
+            let fifo_path = root.join("test.fifo");
+            if elves_core::process::hidden_command("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert_eq!(open_local(&root, "test.fifo").unwrap_err().code, 422);
+                assert_eq!(
+                    preview::inspect_default_for_test(&root, "test.fifo", true)
+                        .unwrap_err()
+                        .code,
+                    422
+                );
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            // Windows 目录联接（重解析点 0x400）无需管理员权限，可真实覆盖重解析点目录展开、目录预览、文件预览、防环搜索与 .git 拦截。
+            let link_dir = root.join("link-dir");
+            let link_git = root.join("link-git-dir");
+            let back_loop = external.join("shared-dir").join("back-to-root");
+            let make_junction = |link: &Path, target: &Path| {
+                elves_core::process::hidden_command("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &link.to_string_lossy(),
+                        &target.to_string_lossy(),
+                    ])
+                    .status()
+                    .is_ok_and(|status| status.success())
+            };
+            if make_junction(&link_dir, &external.join("shared-dir")) {
+                let _ = make_junction(&back_loop, &root);
+                let listing = project_directory(&root, "").unwrap();
+                let entries = listing["files"].as_array().unwrap();
+                let entry = entries
+                    .iter()
+                    .find(|item| item["name"] == "link-dir")
+                    .expect("missing link-dir");
+                assert_eq!(entry["kind"], "directory");
+
+                let linked_dir_preview =
+                    preview::inspect_default_for_test(&root, "link-dir", true).unwrap();
+                assert_eq!(linked_dir_preview["kind"], "directory");
+
+                let linked_child =
+                    preview::inspect_default_for_test(&root, "link-dir/inner/deep.txt", true)
+                        .unwrap();
+                assert_eq!(linked_child["kind"], "text");
+                assert_eq!(linked_child["text"], "deep text");
+                assert!(open_in_file_path(&root, "link-dir/inner/deep.txt").is_ok());
+
+                let search = project_search(&root, "deep.txt").unwrap();
+                assert!(
+                    search["files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["path"] == "link-dir/inner/deep.txt")
+                );
+                // 引擎目录根本身为目录联接时，harness_file_target 返回逻辑根，保证目录预览二次钻取不触发 403。
+                let logical_harness_root = root.join("link-dir");
+                let requested = display_project_path(&logical_harness_root.join("inner"));
+                let (resolved_root, resolved_rel) =
+                    harness_file_target(&[logical_harness_root.clone()], &requested).unwrap();
+                assert_eq!(resolved_root, logical_harness_root);
+                assert_eq!(resolved_rel, "inner");
+                let preview =
+                    preview::inspect_default_for_test(&resolved_root, &resolved_rel, true).unwrap();
+                assert_eq!(preview["root"], display_project_path(&logical_harness_root));
+                let drill_target = format!(
+                    "{}/{}",
+                    preview["root"].as_str().unwrap(),
+                    preview["files"][0]["path"].as_str().unwrap()
+                );
+                assert!(harness_file_target(&[logical_harness_root], &drill_target).is_ok());
+
+                let _ = std::fs::remove_dir(&back_loop);
+                let _ = std::fs::remove_dir(&link_dir);
+            }
+            // 浅层目录联接指向深层常规目录 docs/sub，验证搜索优先返回常规路径 docs/sub/note.txt 而非被浅层联接抢占。
+            let shallow_junction = root.join("latest-sub");
+            if make_junction(&shallow_junction, &root.join("docs/sub")) {
+                let regular_search = project_search(&root, "docs/sub/note.txt").unwrap();
+                assert!(
+                    regular_search["files"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["path"] == "docs/sub/note.txt"),
+                    "浅层目录联接不得抢占深层常规目录的搜索路径"
+                );
+                let _ = std::fs::remove_dir(&shallow_junction);
+            }
+            if make_junction(&link_git, &root.join(".git")) {
+                let listing = project_directory(&root, "").unwrap();
+                let entries = listing["files"].as_array().unwrap();
+                let git_entry = entries
+                    .iter()
+                    .find(|item| item["name"] == "link-git-dir")
+                    .expect("missing link-git-dir");
+                assert_eq!(git_entry["kind"], "unsupported");
+                assert_eq!(
+                    open_local(&root, "link-git-dir/config").unwrap_err().code,
+                    403
+                );
+                let _ = std::fs::remove_dir(&link_git);
+            }
+        }
+
+        // 8. 统一路径策略与 SideKind 强类型原语测试：
+        // 核对逻辑/物理路径分离、目录与文件分支解析基准、以及图片/SVG 扩展名的 SymlinkTarget 永不走图片魔数分支。
+        let resolved_doc = ResolvedWorkspacePath::resolve(&root, "docs/readme.md").unwrap();
+        assert_eq!(resolved_doc.logical_root(), root.as_path());
+        assert_eq!(resolved_doc.relative(), "docs/readme.md");
+        assert_eq!(
+            resolved_doc.physical_path(),
+            Some(std::fs::canonicalize(root.join("docs/readme.md")).unwrap().as_path())
+        );
+        assert_eq!(
+            resolve_branch_dir(&root, "docs/readme.md", false),
+            std::fs::canonicalize(root.join("docs")).unwrap()
+        );
+        assert_eq!(
+            resolve_branch_dir(&root, "docs", true),
+            std::fs::canonicalize(root.join("docs")).unwrap()
+        );
+        assert!(matches!(
+            classify_entry(&root, &root.join("docs"), true).unwrap(),
+            EntryTarget::Directory {
+                canonical: Some(_),
+                is_symlink: false
+            }
+        ));
+        let symlink_png = Side::symlink_target(14, b"../assets/a.png".to_vec(), false);
+        assert!(matches!(
+            classify_change_sides(&Side::absent(), &symlink_png, "logo.png", "logo.png"),
+            ChangeDiffClass::TextDiff
+        ));
+        assert_eq!(symlink_png.public(true, "logo.png")["mime"], "text/plain");
+        assert!(symlink_png.public(true, "logo.png")["dataUrl"].is_null());
+        let symlink_svg = Side::symlink_target(14, b"../assets/a.svg".to_vec(), false);
+        assert!(matches!(
+            classify_change_sides(&Side::absent(), &symlink_svg, "icon.svg", "icon.svg"),
+            ChangeDiffClass::TextDiff
+        ));
+        assert_eq!(symlink_svg.public(true, "icon.svg")["mime"], "text/plain");
+
+        #[cfg(target_os = "linux")]
+        {
+            // Linux 下字面以 " (deleted)" 结尾的未删除普通文件应经 (dev, ino) 核对放行，不误报 409。
+            std::fs::write(root.join("notes (deleted)"), "literal deleted suffix").unwrap();
+            let literal = project_file_content(&root, "notes (deleted)").unwrap();
+            assert_eq!(literal["kind"], "text");
+            assert_eq!(literal["text"], "literal deleted suffix");
+        }
     }
 
     #[tokio::test]

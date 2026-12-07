@@ -158,14 +158,7 @@ fn file_content_from_side_bytes(
         root,
         path,
         log,
-        Side {
-            exists: true,
-            size,
-            bytes,
-            truncated: false,
-            unsupported: false,
-            stamp: None,
-        },
+        Side::regular(size, bytes, false, None),
     )
 }
 
@@ -484,6 +477,16 @@ pub(crate) fn probe_disk_file(file: &mut File, path: &str) -> Result<DiskFileCap
 }
 
 fn inspect(root: &Path, path: &str, w: &Window, desktop: bool) -> Result<Value, ApiError> {
+    // 用户要求直接预览目录路径（含符号链接目录）时展示目录列表，不再返回 422 拒绝。
+    if let Some(directory) = project_directory_preview(root, path)? {
+        if w.version
+            .as_ref()
+            .is_some_and(|v| Some(v.as_str()) != directory["fileVersion"].as_str())
+        {
+            return Err(changed());
+        }
+        return Ok(directory);
+    }
     let mut file =
         open_local(root, path)?.ok_or_else(|| ApiError::new(404, "文件不存在或已被删除"))?;
     let size = file.metadata().map_err(io_error)?.len();
@@ -686,7 +689,6 @@ pub(crate) async fn read_value(
     let revision = requested_revision(&base)?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let (root, path) = resolve(state, &base, &auth).await?;
-        let branch_dir = root.join(&path).parent().unwrap_or(&root).to_path_buf();
         let scope = (root.clone(), path.clone());
         // 取消等待不会杀掉已进入阻塞线程的解析；将许可随解析任务持有，避免远程反复取消堆积解码。
         let permit = state
@@ -696,13 +698,14 @@ pub(crate) async fn read_value(
             .try_acquire_owned()
             .map_err(|_| ApiError::new(429, "文件预览繁忙，请稍后重试"))?;
         let desktop = state.desktop;
-        let value = tokio::task::spawn_blocking(move || {
+        let (mut value, branch_dir) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            inspect(&root, &path, &w, desktop)
+            let value = inspect(&root, &path, &w, desktop)?;
+            let branch_dir = resolve_branch_dir(&root, &path, value["kind"] == "directory");
+            Ok::<_, ApiError>((value, branch_dir))
         })
         .await
         .map_err(|_| ApiError::new(503, "文件预览任务失败"))??;
-        let mut value = value;
         if matches!(value["kind"].as_str(), Some("media" | "picture")) {
             let id = media::register(state, &auth, &base, scope, &value)?;
             value["resource"] = json!(format!("/api/workspace/media/{id}"));
