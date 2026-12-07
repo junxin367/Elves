@@ -699,7 +699,14 @@ export function settleScrollAfterContentChange(root, baseline, { follow = false,
     }
   }
   const topBeforeAssign = root.scrollTop;
-  if (follow) root.scrollTop = root.scrollHeight;
+  if (follow) {
+    // 已处于底部且本次未发生高度增长/缓冲变化/浏览器钳制时不再重复写入 scrollTop，
+    // 避免 60fps 同行流式吐字频繁覆盖合成器线程刚启动的鼠标滚轮平滑滚动动画。
+    const maxScrollTop = Math.max(0, (Number.isFinite(root.scrollHeight) ? root.scrollHeight : 0) - clientHeight);
+    if (maxScrollTop - topBeforeAssign >= 0.5 || clampedByShrink) {
+      root.scrollTop = root.scrollHeight;
+    }
+  }
   return clampedByShrink || bufferChanged || Math.abs(root.scrollTop - topBeforeAssign) >= 0.5;
 }
 

@@ -5751,3 +5751,195 @@ test("真实浏览器验证：隐式文件路径定态保持原长 inline 折行
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test("真实浏览器验证：流式输出期间真实鼠标滚轮上滚立即退出贴底不被拉回，下滚回底后自然恢复跟随", async () => {
+  const browserExe = await findChromiumExecutable();
+  assert.ok(browserExe, "本机未找到 Edge/Chrome 浏览器可执行文件，无法执行真实 Chromium 验证");
+  const { server, origin } = await startHarnessServer();
+  const browser = await launchHeadlessBrowser(browserExe);
+  const { cdp } = browser;
+  try {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200, height: 800, deviceScaleFactor: 1, mobile: false
+    });
+    await cdp.send("Page.navigate", { url: `${origin}/__test__/pane-dom-harness.html` });
+    for (let i = 0; i < 60; i++) {
+      if (await cdp.eval("Boolean(window.__paneTest)")) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+
+    // 在真实 createSessionPanel 面板中构建可滚动消息列表 + 嵌套可滚动代码块，并持续以 16ms 模拟流式吐字增长
+    const setup = await cdp.eval(`(async () => {
+      const { createSessionPanel } = await import("/features/conversation/conversation-pane.js");
+      const { noteScrollShrinkBaseline, settleScrollAfterContentChange } = await import("/markdown.js");
+      const host = document.createElement("div");
+      host.style.cssText = "position:fixed;inset:0;z-index:9999;background:#fff;display:flex;flex-direction:column";
+      const messages = document.createElement("div");
+      messages.className = "messages";
+      messages.style.cssText = "flex:1;min-height:0;overflow:auto;height:400px;max-height:400px;padding:16px;box-sizing:border-box";
+      const scrollBtn = document.createElement("button");
+      scrollBtn.type = "button";
+      scrollBtn.hidden = true;
+      host.append(messages, scrollBtn);
+      document.body.append(host);
+
+      const pane = createSessionPanel({
+        mode: "side",
+        paneId: "wheel-follow-test",
+        attachElements: { root: host, messages, scrollToBottom: scrollBtn },
+        threadId: "thread-wheel-stream",
+        capabilities: { writable: false, poll: false, readReceipts: false },
+        callbacks: {}
+      });
+      pane.setVisible(true);
+
+      // 填充初始长对话（含一个可纵向滚动的内层代码块）
+      for (let i = 0; i < 18; i++) {
+        const p = document.createElement("p");
+        p.style.cssText = "margin:0 0 18px;line-height:24px;font-size:14px";
+        p.textContent = "历史消息第 " + i + " 行，用于支撑纵向滚动测试。";
+        messages.append(p);
+      }
+      const nestedPre = document.createElement("pre");
+      nestedPre.id = "nested-scroll-pre";
+      nestedPre.style.cssText = "height:120px;overflow-y:auto;margin:0 0 18px;padding:8px;border:1px solid #ccc;font-size:13px;line-height:20px";
+      nestedPre.textContent = Array.from({ length: 24 }, (_, idx) => "code line " + idx).join("\\n");
+      messages.append(nestedPre);
+      nestedPre.scrollTop = nestedPre.scrollHeight;
+
+      const live = document.createElement("div");
+      live.id = "live-stream-box";
+      live.style.cssText = "line-height:24px;font-size:14px";
+      live.textContent = "流式输出开始…";
+      messages.append(live);
+
+      messages.scrollTop = messages.scrollHeight;
+      pane.setHistoryScrollTop(messages.scrollTop);
+      pane.setFollowMessages(true);
+
+      let ticks = 0;
+      let streaming = true;
+      const runTick = () => {
+        if (!streaming) return;
+        ticks += 1;
+        const follow = pane.state.followMessages;
+        const oldTop = messages.scrollTop;
+        const base = follow ? noteScrollShrinkBaseline(messages) : null;
+        // 模拟高频 16ms 吐字：偶数帧同行追加字符（不增高），奇数帧换行增高 24px
+        if (ticks % 2 === 1 || !live.lastElementChild) {
+          const line = document.createElement("div");
+          line.textContent = "流式新增第 " + ticks + " 行内容持续输出中";
+          live.append(line);
+        } else {
+          live.lastElementChild.textContent += "…";
+        }
+        if (follow) {
+          const mutated = settleScrollAfterContentChange(messages, base, { follow: true, allowAbsorb: true });
+          pane.widthAnchor?.noteProgrammaticScroll?.(messages, oldTop, { force: mutated });
+          pane.setHistoryScrollTop(messages.scrollTop);
+        }
+      };
+      const timer = setInterval(runTick, 16);
+      window.__wheelTest = {
+        pane, messages, nestedPre,
+        stop: () => { streaming = false; clearInterval(timer); },
+        dispose: () => { streaming = false; clearInterval(timer); pane.dispose(); host.remove(); },
+        snapshot: () => ({
+          ticks,
+          followMessages: pane.state.followMessages,
+          scrollTop: Math.round(messages.scrollTop),
+          maxScrollTop: Math.round(messages.scrollHeight - messages.clientHeight),
+          distanceFromBottom: Math.round(messages.scrollHeight - messages.scrollTop - messages.clientHeight),
+          nestedScrollTop: Math.round(nestedPre.scrollTop)
+        })
+      };
+      const mRect = messages.getBoundingClientRect();
+      const nRect = nestedPre.getBoundingClientRect();
+      return {
+        msgPoint: { x: Math.round(mRect.left + mRect.width / 2), y: Math.round(mRect.top + 80) },
+        nestedPoint: { x: Math.round(nRect.left + nRect.width / 2), y: Math.round(nRect.top + nRect.height / 2) },
+        nestedVisible: nRect.top >= mRect.top && nRect.bottom <= mRect.bottom
+      };
+    })()`);
+
+    // 先等待数帧确认流式输出正在自动贴底跟随
+    await new Promise(r => setTimeout(r, 80));
+    const beforeWheel = await cdp.eval(`window.__wheelTest.snapshot()`);
+    assert.equal(beforeWheel.followMessages, true, "流式启动初期应处于自动贴底跟随");
+    assert.ok(beforeWheel.distanceFromBottom <= 4, `流式初期应紧贴底部，实际距底=${beforeWheel.distanceFromBottom}`);
+
+    // 1) 在仍可内部上滚的嵌套 <pre> 上用真实鼠标滚轮上滚，不得误退外层会话贴底跟随（显式断言命中，禁止静默跳过）
+    const nestedBox = await cdp.eval(`(() => {
+      const m = window.__wheelTest.messages.getBoundingClientRect();
+      const n = window.__wheelTest.nestedPre.getBoundingClientRect();
+      return {
+        visible: n.top >= m.top + 24 && n.bottom <= m.bottom - 4,
+        x: Math.round(n.left + n.width / 2),
+        y: Math.round(n.top + n.height / 2),
+        beforeNestedTop: Math.round(window.__wheelTest.nestedPre.scrollTop)
+      };
+    })()`);
+    assert.ok(nestedBox.visible && nestedBox.beforeNestedTop > 10,
+      `嵌套可滚代码块应处于可视区域且可向上滚动: ${JSON.stringify(nestedBox)}`);
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel", x: nestedBox.x, y: nestedBox.y, deltaX: 0, deltaY: -40
+    });
+    await new Promise(r => setTimeout(r, 60));
+    const afterNested = await cdp.eval(`window.__wheelTest.snapshot()`);
+    assert.equal(afterNested.followMessages, true, `鼠标在仍可内部上滚的代码块内滚动时，外层会话应继续保持自动跟随: ${JSON.stringify(afterNested)}`);
+    assert.ok(afterNested.nestedScrollTop < nestedBox.beforeNestedTop, "内层代码块自身应响应滚轮向上滚动");
+
+    // 2) 在普通流式正文区域（非嵌套可滚容器）派发真实鼠标滚轮小幅上滚（仅 -60px，远小于旧 100px 阈值！）
+    const livePoint = await cdp.eval(`(() => {
+      const m = window.__wheelTest.messages.getBoundingClientRect();
+      return { x: Math.round(m.left + m.width / 2), y: Math.round(m.bottom - 30) };
+    })()`);
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel", x: livePoint.x, y: livePoint.y, deltaX: 0, deltaY: -60
+    });
+    await new Promise(r => setTimeout(r, 80));
+    const rightAfterWheelUp = await cdp.eval(`window.__wheelTest.snapshot()`);
+    assert.equal(rightAfterWheelUp.followMessages, false, `小幅鼠标滚轮上滚后必须立即退出贴底跟随: ${JSON.stringify(rightAfterWheelUp)}`);
+
+    // 3) 继续流式输出 200ms（产生 10+ 行、>240px 新内容），验证页面绝不自动拉回底部
+    await new Promise(r => setTimeout(r, 200));
+    const afterMoreStreaming = await cdp.eval(`window.__wheelTest.snapshot()`);
+    assert.equal(afterMoreStreaming.followMessages, false, "后续持续流式输出期间必须保持非跟随状态");
+    assert.ok(afterMoreStreaming.ticks >= rightAfterWheelUp.ticks + 6, "期间应有持续流式新行写入");
+    assert.ok(Math.abs(afterMoreStreaming.scrollTop - rightAfterWheelUp.scrollTop) <= 4,
+      `手动上滚后页面不得被流式输出拉回底部：afterWheel=${rightAfterWheelUp.scrollTop}, afterStream=${afterMoreStreaming.scrollTop}, max=${afterMoreStreaming.maxScrollTop}`);
+    assert.ok(afterMoreStreaming.distanceFromBottom > 150,
+      `新内容应自然生长在视口下方而非拉动视口，当前距底=${afterMoreStreaming.distanceFromBottom}`);
+
+    // 4) 向下小幅滚动但仍距底 > 24px，不得提前触发自动贴底
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel", x: livePoint.x, y: livePoint.y, deltaX: 0, deltaY: 60
+    });
+    await new Promise(r => setTimeout(r, 80));
+    const midDown = await cdp.eval(`window.__wheelTest.snapshot()`);
+    assert.equal(midDown.followMessages, false, `下滚后仍距底 ${midDown.distanceFromBottom}px (>24px) 时不得提前拉回底部`);
+
+    // 5) 连续向下滚轮滚回真实底部（模拟真实用户把滚轮滚到底），验证自然恢复自动贴底跟随并继续跟随后续新行
+    for (let i = 0; i < 6; i++) {
+      await cdp.send("Input.dispatchMouseEvent", {
+        type: "mouseWheel", x: livePoint.x, y: livePoint.y, deltaX: 0, deltaY: 600
+      });
+      await new Promise(r => setTimeout(r, 60));
+      const snap = await cdp.eval(`window.__wheelTest.snapshot()`);
+      if (snap.followMessages) break;
+    }
+    const backAtBottom = await cdp.eval(`window.__wheelTest.snapshot()`);
+    assert.equal(backAtBottom.followMessages, true, `手动滚回真实底部后应自动恢复贴底跟随: ${JSON.stringify(backAtBottom)}`);
+    await new Promise(r => setTimeout(r, 100));
+    const followingAgain = await cdp.eval(`window.__wheelTest.snapshot()`);
+    assert.equal(followingAgain.followMessages, true, "恢复贴底跟随后应持续保持跟随状态");
+    assert.ok(followingAgain.ticks > backAtBottom.ticks + 2, "恢复跟随后应有新的流式输出继续追加");
+    assert.ok(followingAgain.distanceFromBottom <= 24, `恢复跟随后应持续紧贴最新内容，实际距底=${followingAgain.distanceFromBottom}`);
+
+    await cdp.eval(`window.__wheelTest.dispose()`);
+    assert.equal(cdp.exceptions.length, 0, `真实浏览器验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

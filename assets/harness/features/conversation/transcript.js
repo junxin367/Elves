@@ -35,7 +35,7 @@ export function resetMessages() {
   }
   if (typeof abortMessageImageRefreshes === "function") abortMessageImageRefreshes({ mainOnly: true });
   clearPendingFeedbackTimer();
-  composerScroll?.expand();
+  composerScroll?.expand({ recheckFollow: false });
   stopActivityTimer();
   finishQueueDrag({ render: false });
   selectionController?.abort(); setSelectionController(null);

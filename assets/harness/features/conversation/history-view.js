@@ -801,8 +801,11 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     }
     else {
       const node = anchor?.key ? activeRenderedItems.get(anchor.key)?.node : anchor?.node;
-      if (node?.isConnected && node.getBoundingClientRect().height)
-        root.scrollTop += node.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
+      if (node?.isConnected && node.getBoundingClientRect().height) {
+        const delta = node.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
+        // 仅当锚点实际发生纵向位移时才写 scrollTop，避免无位移的 scrollTop += 0 打断浏览器平滑滚轮动画。
+        if (Math.abs(delta) >= 0.5) root.scrollTop += delta;
+      }
       else if (!keepScroll) root.scrollTop = oldTop + root.scrollHeight - oldHeight;
     }
     activeWidthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });

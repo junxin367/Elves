@@ -971,6 +971,137 @@ export function createSessionPanel({
     }
   });
 
+  // 用户要求流式输出期间手动滚动（尤其鼠标滚轮上滚）立即接管阅读位置，不再被自动拉回最新内容：
+  // 将自动跟随重吸附阈值（24px，约 1 行正文高度，吸收向下回底平滑滚动期间新换 1 行的位移）
+  // 与“回到底部”悬浮按钮显现阈值（100px）解耦，避免 1～99px 上滚或平滑滚轮首帧被误判贴底回拽。
+  const FOLLOW_REENGAGE_THRESHOLD_PX = 24;
+  const USER_SCROLL_UP_HOLD_MS = 250;
+  let userScrollHoldUntil = 0;
+  let lastTouchX = null;
+  let lastTouchY = null;
+
+  const nestedVerticalScrollCanConsume = (target, deltaY) => {
+    if (!deltaY || !messagesEl) return false;
+    for (let node = target instanceof Element ? target : target?.parentElement;
+      node && node !== messagesEl; node = node.parentElement) {
+      if (!(node.scrollHeight > node.clientHeight + 1)) continue;
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+      if (!style || !/auto|scroll/.test(style.overflowY || "")) continue;
+      const canScrollInDir = deltaY < 0
+        ? node.scrollTop > 0.5
+        : node.scrollTop + node.clientHeight < node.scrollHeight - 0.5;
+      if (canScrollInDir || style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none") {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const disengageFollowByUser = ({ holdUpward = true } = {}) => {
+    state.followMessages = false;
+    if (holdUpward) {
+      userScrollHoldUntil = (typeof performance !== "undefined" ? performance.now() : Date.now()) + USER_SCROLL_UP_HOLD_MS;
+    } else {
+      userScrollHoldUntil = 0;
+    }
+    widthAnchor.onUserScroll();
+    decayScrollShrinkBufferOnUserScroll(messagesEl);
+    updateScrollControl();
+  };
+
+  const tryReengageFollowAtBottom = ({ extraTolerance = 0 } = {}) => {
+    const collapsed = callbacks.isComposerCollapsed?.() === true;
+    if (collapsed || state.followMessages || !(messagesEl?.clientHeight > 0)) return;
+    const distanceFromBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+    if (distanceFromBottom > FOLLOW_REENGAGE_THRESHOLD_PX + extraTolerance) return;
+    state.followMessages = true;
+    updateScrollControl();
+    const id = currentThreadId();
+    if (capabilities.readReceipts && visible && id && !isPaneActiveThread()) {
+      if (callbacks.onReachedBottomRead) callbacks.onReachedBottomRead(id);
+      else void markVisibleThreadRead(id, { pane }).catch(() => {});
+    }
+  };
+
+  if (typeof messagesEl.addEventListener === "function") {
+    messagesEl.addEventListener("wheel", event => {
+      if (disposed || !visible || event.defaultPrevented || event.ctrlKey || event.metaKey) return;
+      if (!Number.isFinite(event.deltaY) || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      if (messagesEl.scrollHeight <= messagesEl.clientHeight + 1) return;
+      if (nestedVerticalScrollCanConsume(event.target, event.deltaY)) return;
+      if (event.deltaY < 0) {
+        // 在浏览器首帧平滑滚轮动画与异步 scroll 事件之前同步退出跟随并清除 80ms 程序滚动抑制窗口，
+        // 彻底阻断下一帧流式吐字写入 scrollTop 取消用户平滑滚动并将页面拉回底部。
+        disengageFollowByUser({ holdUpward: true });
+      } else {
+        userScrollHoldUntil = 0;
+        tryReengageFollowAtBottom();
+      }
+    }, { passive: true, signal: lifecycleAbort.signal });
+
+    messagesEl.addEventListener("pointerdown", event => {
+      if (disposed || !visible || messagesEl.scrollHeight <= messagesEl.clientHeight + 1) return;
+      // 点击或拖拽原生纵向滚动条轨道/滑块时立即解除自动跟随与抑制窗口，避免流式输出把滑块从鼠标下拉走；
+      // 结合书写方向仅命中真正滚动条一侧（排除 scrollbar-gutter: stable both-edges 左侧对称留白槽）。
+      const isRtl = typeof getComputedStyle === "function" && getComputedStyle(messagesEl).direction === "rtl";
+      const onVerticalScrollbar = event.target === messagesEl
+        && event.offsetY >= 0 && event.offsetY < messagesEl.clientHeight
+        && (isRtl ? event.offsetX < 0 : event.offsetX >= messagesEl.clientWidth);
+      if (onVerticalScrollbar) {
+        disengageFollowByUser({ holdUpward: false });
+      }
+    }, { passive: true, signal: lifecycleAbort.signal });
+
+    messagesEl.addEventListener("touchstart", event => {
+      if (event.touches?.length === 1) {
+        lastTouchX = event.touches[0].clientX;
+        lastTouchY = event.touches[0].clientY;
+      } else {
+        lastTouchX = null;
+        lastTouchY = null;
+      }
+    }, { passive: true, signal: lifecycleAbort.signal });
+
+    messagesEl.addEventListener("touchmove", event => {
+      if (disposed || !visible || event.touches?.length !== 1 || lastTouchY == null || lastTouchX == null) return;
+      const nextX = event.touches[0].clientX;
+      const nextY = event.touches[0].clientY;
+      const dx = nextX - lastTouchX;
+      const dy = nextY - lastTouchY;
+      if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+      lastTouchX = nextX;
+      lastTouchY = nextY;
+      // 过滤横向主手势，防止移动端横滑代码块/表格伴随轻微纵向抖动时误退会话贴底跟随。
+      if (Math.abs(dx) > Math.abs(dy)) return;
+      if (messagesEl.scrollHeight <= messagesEl.clientHeight + 1) return;
+      // 手指向下划动（dy > 0）对应向上翻阅历史消息，立即退出贴底跟随；向上划动（dy < 0）在已处底部时恢复跟随。
+      if (dy > 0) {
+        if (!nestedVerticalScrollCanConsume(event.target, -1)) disengageFollowByUser({ holdUpward: true });
+      } else if (dy < 0 && !nestedVerticalScrollCanConsume(event.target, 1)) {
+        userScrollHoldUntil = 0;
+        tryReengageFollowAtBottom();
+      }
+    }, { passive: true, signal: lifecycleAbort.signal });
+
+    const clearTouchTracking = () => { lastTouchX = null; lastTouchY = null; };
+    messagesEl.addEventListener("touchend", clearTouchTracking, { passive: true, signal: lifecycleAbort.signal });
+    messagesEl.addEventListener("touchcancel", clearTouchTracking, { passive: true, signal: lifecycleAbort.signal });
+
+    messagesEl.addEventListener("keydown", event => {
+      if (disposed || !visible || event.defaultPrevented) return;
+      if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
+      if (messagesEl.scrollHeight <= messagesEl.clientHeight + 1) return;
+      if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home"
+          || (event.key === " " && event.shiftKey)) {
+        disengageFollowByUser({ holdUpward: true });
+      } else if (event.key === "ArrowDown" || event.key === "PageDown" || event.key === "End"
+          || (event.key === " " && !event.shiftKey)) {
+        userScrollHoldUntil = 0;
+        tryReengageFollowAtBottom();
+      }
+    }, { passive: true, signal: lifecycleAbort.signal });
+  }
+
   messagesEl.onscroll = () => {
     if (disposed || !visible || (messagesEl.clientHeight === 0 && messagesEl.scrollHeight === 0)) return;
     // 宽度变化触发的锚点回补会引发一次程序滚动事件；跳过本次判底与加载更早历史，避免误改 followMessages 或误触发已读。
@@ -980,11 +1111,36 @@ export function createSessionPanel({
       return;
     }
     const wasFollowing = state.followMessages;
-    const scrollingUp = messagesEl.scrollTop < state.historyScrollTop;
+    const maxScrollTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
+    // 将比较基准钳制到合法滚动区间 [0, maxScrollTop]，防止 macOS/iOS 底部弹性越界回弹被误判为 scrollingUp 退出跟随。
+    const prevClamped = Math.max(0, Math.min(maxScrollTop, state.historyScrollTop));
+    const nextTop = messagesEl.scrollTop;
+    const nextClamped = Math.max(0, Math.min(maxScrollTop, nextTop));
+    const scrollingUp = nextClamped < prevClamped - 0.5;
+    const scrollingDown = nextClamped > prevClamped + 0.5;
     if (scrollingUp) decayScrollShrinkBufferOnUserScroll(messagesEl);
-    state.historyScrollTop = messagesEl.scrollTop;
+    state.historyScrollTop = nextClamped;
     const collapsed = callbacks.isComposerCollapsed?.() === true;
-    state.followMessages = !collapsed && messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 100;
+    const distanceFromBottom = Math.max(0, maxScrollTop - nextClamped);
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    // 方向感知贴底判定：任意上滚立即退出跟随；退出后仅当用户主动下滚回到真实底部（<= 24px）且不在刚触发的上滚保护期内才恢复自动跟随。
+    if (scrollingUp) {
+      state.followMessages = false;
+    } else if (collapsed) {
+      if (scrollingDown && now >= userScrollHoldUntil && distanceFromBottom <= FOLLOW_REENGAGE_THRESHOLD_PX
+          && typeof callbacks.onExpandComposerAtBottom === "function") {
+        // 移动端松手惯性滑到底部时已确认到达底边阈值；展开输入区同步增加 --composer-toolbar-gap(6px) 时
+        // 不应因额外 6px 视口缩窄反推回非跟随，直接恢复贴底跟随并由本次 onscroll 尾部统一上报一次已读。
+        callbacks.onExpandComposerAtBottom();
+        state.followMessages = !(callbacks.isComposerCollapsed?.() === true);
+      } else {
+        state.followMessages = false;
+      }
+    } else if (wasFollowing) {
+      state.followMessages = distanceFromBottom <= FOLLOW_REENGAGE_THRESHOLD_PX;
+    } else if (scrollingDown && now >= userScrollHoldUntil && distanceFromBottom <= FOLLOW_REENGAGE_THRESHOLD_PX) {
+      state.followMessages = true;
+    }
     widthAnchor.onUserScroll();
     updateScrollControl();
     schedulePaneHistoryLoad(scrollingUp);
@@ -1000,6 +1156,7 @@ export function createSessionPanel({
     scrollToBottomBtn.onclick = () => {
       if (disposed) return;
       callbacks.onBeforeScrollToBottom?.();
+      userScrollHoldUntil = 0;
       state.followMessages = true;
       clearScrollShrinkBuffer(messagesEl);
       widthAnchor.invalidate();
@@ -1018,12 +1175,19 @@ export function createSessionPanel({
 
   taskPlanScroll = mountTaskPlanScroll(messagesEl, {
     getScope: () => JSON.stringify([activeScope(), currentThreadId(), capabilities.fixedThread ? paneId : state.bindingEpoch]),
-    onConversationScroll: delta => {
+    onConversationScroll: (delta, meta) => {
       if (delta < 0) {
-        state.followMessages = false;
+        disengageFollowByUser({ holdUpward: true });
+      } else if (delta > 0 || meta?.atBottomDown) {
+        userScrollHoldUntil = 0;
       }
-      if (callbacks.onScrollConversation) callbacks.onScrollConversation(delta);
-      else messagesEl.scrollTop += delta;
+      const forwardDelta = delta || (meta?.atBottomDown ? (meta.remaining || 0) : 0);
+      if (forwardDelta && callbacks.onScrollConversation) {
+        callbacks.onScrollConversation(forwardDelta);
+      } else if (delta) {
+        messagesEl.scrollTop += delta;
+      }
+      if (meta?.atBottomDown) tryReengageFollowAtBottom();
     }
   });
 
@@ -1054,7 +1218,9 @@ export function createSessionPanel({
           && Math.abs(messagesEl.scrollTop - maxScrollTop) <= 1;
         if (state.followMessages && !(callbacks.isComposerCollapsed?.() === true)) {
           const beforeTop = messagesEl.scrollTop;
-          messagesEl.scrollTop = messagesEl.scrollHeight;
+          if (maxScrollTop - beforeTop >= 0.5 || bufferChanged || clampedToBottomBeforeCallback) {
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          }
           // 浏览器在 ResizeObserver 回调前可能已同步 clamp scrollTop 到新底部并排队异步 scroll 事件；
           // 此时 beforeTop 已等于新底部，必须按 clamp/缓冲变化强制武装抑制窗口，避免误判为用户上滑。
           widthAnchor.noteProgrammaticScroll(messagesEl, beforeTop, { force: clampedToBottomBeforeCallback || bufferChanged });
@@ -1099,6 +1265,9 @@ export function createSessionPanel({
   function resetPaneTransientFields({ clearVersions = true } = {}) {
     clearPendingStreamItems();
     clearScrollShrinkBuffer(messagesEl);
+    userScrollHoldUntil = 0;
+    lastTouchX = null;
+    lastTouchY = null;
     lastObservedClientHeight = messagesEl?.isConnected && messagesEl.clientHeight > 0 ? messagesEl.clientHeight : 0;
     if (messageFrame != null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(messageFrame);
@@ -1252,6 +1421,7 @@ export function createSessionPanel({
   function setFollowMessages(value) {
     if (disposed) return state.followMessages;
     state.followMessages = value !== false;
+    if (state.followMessages) userScrollHoldUntil = 0;
     return state.followMessages;
   }
 
@@ -1698,6 +1868,13 @@ export function createSessionPanel({
     setThread,
     setTurns,
     setFollowMessages,
+    recheckFollowAtBottom() {
+      if (disposed || !visible || !messagesEl?.isConnected || !(messagesEl.clientHeight > 0)) return false;
+      const wasFollowing = state.followMessages;
+      // 输入区展开（reveal -> 1）会同步恢复 6px 的 --composer-toolbar-gap，额外放宽 6px 容差避免临界距底漏吸附。
+      tryReengageFollowAtBottom({ extraTolerance: 6 });
+      return !wasFollowing && state.followMessages;
+    },
     setHistoryScrollTop,
     setSessionPlan,
     setClaudeOrder,
@@ -2101,6 +2278,9 @@ export function createSessionPanel({
         dataController.stopPolling();
         clearPendingStreamItems();
         clearScrollShrinkBuffer(messagesEl);
+        userScrollHoldUntil = 0;
+        lastTouchX = null;
+        lastTouchY = null;
         if (messageFrame != null && typeof cancelAnimationFrame === "function") {
           cancelAnimationFrame(messageFrame);
           messageFrame = null;

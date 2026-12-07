@@ -30,6 +30,9 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
       if (node === messages) onConversationScroll(used);
       node.scrollTop = after;
       scrollPositions.set(node, { desired: after, actual: boundedTop(node) });
+    } else if (node === messages && delta > 0) {
+      // 任务清单与外层会话均已到达底部时，将剩余向下位移交由外层同步展开折叠输入区并尝试恢复贴底跟随。
+      onConversationScroll(0, { atBottomDown: true, remaining: delta });
     }
     return used;
   };

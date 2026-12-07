@@ -65,15 +65,22 @@ export function mountComposerScroll(refs = null) {
   }
   const mobile = matchMedia("(max-width: 760px)");
   let reveal = 1, touch = null;
-  const setReveal = value => {
+  const setReveal = (value, { recheckFollow = true } = {}) => {
+    const wasCollapsed = mobile.matches && reveal < 1;
     reveal = Math.max(0, Math.min(1, value));
     if (reveal === 1) input.style.removeProperty("--composer-rows");
     else input.style.setProperty("--composer-rows", `${reveal}fr`);
     input.style.setProperty("--composer-reveal", String(reveal));
     form.style.setProperty("--composer-toolbar-gap", `${Math.round(6 * reveal)}px`);
     input.style.pointerEvents = reveal === 0 ? "none" : "";
+    // 输入区从折叠态恢复完全展开（reveal: <1 -> 1）时通知主会话面板复核是否已处于底部并恢复贴底跟随，
+    // 解决 conversation-pane.js 监听先于 composer.js 执行导致最后一步展开漏恢复跟随的问题；
+    // 切会话 resetMessages / 显式回底路径传 recheckFollow: false 避免对旧会话或重复触发已读。
+    if (recheckFollow && wasCollapsed && reveal === 1) {
+      getMainConversationPane()?.recheckFollowAtBottom?.();
+    }
   };
-  const expand = () => setReveal(1);
+  const expand = options => setReveal(1, options);
   const scroll = (delta, target) => {
     const prompt = promptEl(), skillMenu = skillMenuEl(), modelMenu = modelMenuEl();
     if (!mobile.matches || !delta || !readMainSessionState().selectedId || readMainSessionState().creating
@@ -81,9 +88,12 @@ export function mountComposerScroll(refs = null) {
         || form.classList?.contains("is-compact-for-approval")
         || document.activeElement === prompt || (skillMenu && !skillMenu.hidden) || (modelMenu && !modelMenu.hidden)
         || activePopup || document.querySelector("dialog[open]") || $(".workspace")?.classList.contains("sidebar-open")) return;
-    for (let node = target instanceof Element ? target : target.parentElement; node && node !== messages; node = node.parentElement) {
-      if (node.scrollHeight > node.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(node).overflowY)
-          && (delta < 0 ? node.scrollTop > 0 : node.scrollTop + node.clientHeight < node.scrollHeight - 1)) return;
+    for (let node = target instanceof Element ? target : target?.parentElement; node && node !== messages; node = node.parentElement) {
+      if (!(node.scrollHeight > node.clientHeight + 1)) continue;
+      const style = getComputedStyle(node);
+      if (!/auto|scroll/.test(style.overflowY || "")) continue;
+      const canScrollInDir = delta < 0 ? node.scrollTop > 0 : node.scrollTop + node.clientHeight < node.scrollHeight - 1;
+      if (canScrollInDir || style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none") return;
     }
     if (delta < 0) {
       if (messages.scrollTop <= 0 || messages.scrollHeight <= messages.clientHeight + 1) return;

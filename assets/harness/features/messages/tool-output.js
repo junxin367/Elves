@@ -49,19 +49,169 @@ function renderGenericToolOutput(body, item) {
   };
   update(); body.append(more);
 }
+function applyOutputScrollRestore(output, scrollState) {
+  if (!output?.isConnected || !(output.clientHeight > 0)) return;
+  const maxTop = Math.max(0, output.scrollHeight - output.clientHeight);
+  if (scrollState.follow) {
+    output.scrollTop = output.scrollHeight;
+    scrollState.lastTop = Math.max(0, Math.min(maxTop, output.scrollTop));
+  } else if (scrollState.lastTop > 0) {
+    output.scrollTop = Math.min(maxTop, scrollState.lastTop);
+    scrollState.lastTop = Math.max(0, Math.min(maxTop, output.scrollTop));
+  }
+}
+
+function disposeOutputScrollObserver(body) {
+  const output = body?.querySelector?.(":scope > .tool-output");
+  if (output?._streamScrollObserver) {
+    output._streamScrollObserver.disconnect();
+    output._streamScrollObserver = null;
+  }
+}
+
+function ensureOutputScrollState(output, { initialFollow = true } = {}) {
+  if (output._streamScrollState) return output._streamScrollState;
+  const maxTop = Math.max(0, (Number.isFinite(output.scrollHeight) ? output.scrollHeight : 0) - (Number.isFinite(output.clientHeight) ? output.clientHeight : 0));
+  const initialTop = Math.max(0, Math.min(maxTop, Number.isFinite(output.scrollTop) ? output.scrollTop : 0));
+  const scrollState = {
+    follow: initialFollow !== false,
+    lastTop: initialTop,
+    pendingRestore: output.isConnected === false || !(output.clientHeight > 0),
+    wasHidden: output.isConnected === false || !(output.clientHeight > 0)
+  };
+  output._streamScrollState = scrollState;
+  if (typeof output.addEventListener === "function") {
+    let touchX = null;
+    let touchY = null;
+    output.addEventListener("wheel", event => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey) return;
+      if (!Number.isFinite(event.deltaY) || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+      if (output.scrollHeight <= output.clientHeight + 1) return;
+      if (event.deltaY < 0) {
+        scrollState.follow = false;
+      } else if (output.scrollHeight - output.scrollTop - output.clientHeight <= 8) {
+        scrollState.follow = true;
+      }
+    }, { passive: true });
+    output.addEventListener("pointerdown", event => {
+      if (output.scrollHeight <= output.clientHeight + 1) return;
+      const isRtl = typeof getComputedStyle === "function" && getComputedStyle(output).direction === "rtl";
+      const onVerticalScrollbar = event.target === output
+        && event.offsetY >= 0 && event.offsetY < output.clientHeight
+        && (isRtl ? event.offsetX < 0 : event.offsetX >= output.clientWidth);
+      if (onVerticalScrollbar) scrollState.follow = false;
+    }, { passive: true });
+    output.addEventListener("touchstart", event => {
+      if (event.touches?.length === 1) {
+        touchX = event.touches[0].clientX;
+        touchY = event.touches[0].clientY;
+      } else {
+        touchX = null;
+        touchY = null;
+      }
+    }, { passive: true });
+    output.addEventListener("touchmove", event => {
+      if (event.touches?.length !== 1 || touchX == null || touchY == null) return;
+      const nextX = event.touches[0].clientX;
+      const nextY = event.touches[0].clientY;
+      const dx = nextX - touchX;
+      const dy = nextY - touchY;
+      if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+      touchX = nextX;
+      touchY = nextY;
+      if (Math.abs(dx) > Math.abs(dy) || output.scrollHeight <= output.clientHeight + 1) return;
+      if (dy > 0) scrollState.follow = false;
+      else if (output.scrollHeight - output.scrollTop - output.clientHeight <= 8) scrollState.follow = true;
+    }, { passive: true });
+    const resetTouch = () => { touchX = null; touchY = null; };
+    output.addEventListener("touchend", resetTouch, { passive: true });
+    output.addEventListener("touchcancel", resetTouch, { passive: true });
+    output.addEventListener("scroll", () => {
+      if (output.isConnected === false || (output.clientHeight === 0 && output.scrollHeight === 0)) return;
+      const limit = Math.max(0, output.scrollHeight - output.clientHeight);
+      const prevClamped = Math.max(0, Math.min(limit, scrollState.lastTop));
+      const nextClamped = Math.max(0, Math.min(limit, output.scrollTop));
+      const scrollingUp = nextClamped < prevClamped - 0.5;
+      const scrollingDown = nextClamped > prevClamped + 0.5;
+      scrollState.lastTop = nextClamped;
+      const dist = Math.max(0, limit - nextClamped);
+      if (scrollingUp) scrollState.follow = false;
+      else if (scrollingDown && dist <= 8) scrollState.follow = true;
+    }, { passive: true });
+    if (typeof ResizeObserver === "function" && !output._streamScrollObserver) {
+      // 节点脱离 DOM（如切会话保留视图）、外层活动组折叠或工作区隐藏后复显时，
+      // 浏览器会把 scrollTop 清零；在 clientHeight 从 0 恢复为 >0 时自动按原 follow / lastTop 还原位置。
+      const observer = new ResizeObserver(() => {
+        if (!output.isConnected || !(output.clientHeight > 0)) {
+          scrollState.wasHidden = true;
+          return;
+        }
+        if (scrollState.pendingRestore || scrollState.wasHidden) {
+          scrollState.pendingRestore = false;
+          scrollState.wasHidden = false;
+          applyOutputScrollRestore(output, scrollState);
+        }
+      });
+      observer.observe(output);
+      output._streamScrollObserver = observer;
+    }
+  }
+  return scrollState;
+}
 function scrollOutputWithFollow(output, streaming, update) {
-  const atBottom = output.scrollHeight - output.scrollTop - output.clientHeight <= 24;
+  const scrollState = ensureOutputScrollState(output);
+  // 节点脱离 DOM 或处于 0x0 隐藏布局（如外层活动/工作分组被收起）时仅执行内容更新并标记待恢复，
+  // 保留原 follow 与 lastTop，避免将阅读位置或贴底状态覆写为 0。
+  if (output.isConnected === false || (output.clientHeight === 0 && output.scrollHeight === 0)) {
+    scrollState.pendingRestore = true;
+    scrollState.wasHidden = true;
+    update();
+    return;
+  }
+  if (scrollState.pendingRestore || scrollState.wasHidden) {
+    scrollState.pendingRestore = false;
+    scrollState.wasHidden = false;
+    applyOutputScrollRestore(output, scrollState);
+  }
+  const atBottom = scrollState.follow && (output.scrollHeight - output.scrollTop - output.clientHeight <= 24);
   const prevTop = output.scrollTop;
   const prevHeight = output.scrollHeight;
   update();
-  // 贴底态在流式更新或终态新增末包输出时自然跟随到底部；用户上滑阅读则严格保持原 scrollTop。
-  if (atBottom && (streaming || output.scrollHeight > prevHeight)) output.scrollTop = output.scrollHeight;
-  else output.scrollTop = prevTop;
+  // 贴底态在流式更新或终态新增末包输出时自然跟随到底部；用户滚轮/滚动上滑阅读则严格保持原位，
+  // 且未发生位移时不重设 scrollTop，避免打断浏览器平滑滚轮滚动动画。
+  if (atBottom && (streaming || output.scrollHeight > prevHeight)) {
+    const maxTop = Math.max(0, output.scrollHeight - output.clientHeight);
+    if (maxTop - output.scrollTop >= 0.5) {
+      output.scrollTop = output.scrollHeight;
+    }
+    // 即使本次因内容高度收缩触发浏览器同步 clamp 而未重写 scrollTop，也须同步刷新 lastTop，
+    // 防止紧随其后的异步 scroll 事件被误判为 scrollingUp 而关闭自动跟随。
+    scrollState.lastTop = Math.max(0, Math.min(maxTop, output.scrollTop));
+  } else if (Math.abs(output.scrollTop - prevTop) >= 0.5) {
+    output.scrollTop = prevTop;
+    const maxTop = Math.max(0, output.scrollHeight - output.clientHeight);
+    scrollState.lastTop = Math.max(0, Math.min(maxTop, output.scrollTop));
+  }
+}
+
+export function restoreOutputScrollPosition(output, { streaming = false } = {}) {
+  if (!output) return;
+  const scrollState = ensureOutputScrollState(output, { initialFollow: Boolean(streaming) });
+  if (!output.isConnected || !(output.clientHeight > 0)) {
+    scrollState.pendingRestore = true;
+    scrollState.wasHidden = true;
+    return;
+  }
+  scrollState.pendingRestore = false;
+  scrollState.wasHidden = false;
+  applyOutputScrollRestore(output, scrollState);
 }
 
 export function renderToolOutput(details, item, { streaming = false, streamKey = "", markdownOptions = null } = {}) {
   if (!details.open) {
-    details.querySelector(":scope > .tool-body")?.remove();
+    const removed = details.querySelector(":scope > .tool-body");
+    disposeOutputScrollObserver(removed);
+    removed?.remove();
     if (streamKey && typeof dropStreamPacerKey === "function") dropStreamPacerKey(streamKey);
     return;
   }
@@ -69,6 +219,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
   // Claude 与 Antigravity 网页搜索带原生结果正文，展开时按通用结果显示，不输出条目 JSON。
   if (["mcpToolCall", "dynamicToolCall"].includes(item.type)
       || item.type === "webSearch" && ["claude", "antigravity"].includes(item.source)) {
+    disposeOutputScrollObserver(existingBody);
     existingBody?.remove();
     const body = element("div", "tool-body");
     renderGenericToolOutput(body, item);
@@ -101,6 +252,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
       });
       return;
     }
+    disposeOutputScrollObserver(existingBody);
     existingBody?.remove();
     const body = element("div", "tool-body");
     const output = element("div", "tool-output reasoning-output markdown");
@@ -124,6 +276,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     body.append(output, more);
     details.append(body);
     if (paced.streaming) output.scrollTop = output.scrollHeight;
+    ensureOutputScrollState(output, { initialFollow: Boolean(paced.streaming) });
     return;
   }
 
@@ -163,6 +316,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
       }
       return;
     }
+    disposeOutputScrollObserver(existingBody);
     existingBody?.remove();
     const body = element("div", "tool-body command-shell");
     const output = element("pre", "tool-output command-output");
@@ -202,6 +356,7 @@ export function renderToolOutput(details, item, { streaming = false, streamKey =
     body._toolOutputState = newState;
     details.append(body);
     if (streaming) output.scrollTop = output.scrollHeight;
+    ensureOutputScrollState(output, { initialFollow: Boolean(streaming) });
     return;
   }
 

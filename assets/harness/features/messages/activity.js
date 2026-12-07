@@ -14,7 +14,7 @@ import {
 import { reconcileChildren } from "./item-presentation.js";
 import { renderImageViewGroup, setMarkdown } from "./media.js";
 import { skillReadInfo } from "./tool-info.js";
-import { renderToolOutput } from "./tool-output.js";
+import { renderToolOutput, restoreOutputScrollPosition } from "./tool-output.js";
 import { textContent } from "./user-content.js";
 
 const COMMAND_GROUP_TITLE_CLEANUP_MS = 200;
@@ -280,19 +280,35 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
         if (panel.childElementCount) state.openItems = new Set(
           [...panel.querySelectorAll(":scope > details[data-command-group-item][open]")]
             .map(node => node.dataset.commandGroupItem));
+        const pendingReopen = [];
+        const pendingRestore = [];
         const children = state.items.map((item, index) => {
           const key = String(item.id ?? index);
           const node = state.renderMessage(item, true);
+          const wasConnected = Boolean(node?.isConnected);
           node.dataset.commandGroupItem = key;
-          if (state.openItems.has(key) && node instanceof HTMLDetailsElement
-              && (!node.open || !node.querySelector(":scope > .tool-body"))) {
-            node.open = true;
-            renderToolOutput(node, item, node._toolOutputOptions);
+          if (state.openItems.has(key) && node instanceof HTMLDetailsElement) {
+            if (!node.open || !node.querySelector(":scope > .tool-body")) {
+              pendingReopen.push({ node, item });
+            } else if (!wasConnected) {
+              // 此前脱离 DOM 后保留 .tool-body（或离屏期间已重建 .tool-body）的展开项，
+              // 挂载进 DOM 后需按原 follow / lastTop 恢复贴底或手动阅读位置，避免浏览器清零 scrollTop 卡顶。
+              pendingRestore.push(node);
+            }
           }
           return node;
         });
         if (state.historyLoad) children.unshift(state.historyLoad);
         reconcileChildren(panel, children);
+        // 先完成 DOM 挂载再展开并调用 renderToolOutput，确保 output 拥有真实布局尺寸，流式输出初始定位不会在离屏时写 0 卡顶。
+        for (const { node, item } of pendingReopen) {
+          node.open = true;
+          renderToolOutput(node, item, node._toolOutputOptions);
+        }
+        for (const node of pendingRestore) {
+          const output = node.querySelector(":scope > .tool-body > .tool-output");
+          if (output) restoreOutputScrollPosition(output, { streaming: Boolean(node._toolOutputOptions?.streaming) });
+        }
         panel.scrollTop = scrollTop;
       },
       clearBody() {

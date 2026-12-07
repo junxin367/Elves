@@ -147,8 +147,9 @@ export function shell() {
     callbacks: {
       ...createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalog }),
       isComposerCollapsed: () => composerScroll?.collapsed === true,
+      onExpandComposerAtBottom: () => composerScroll?.expand?.({ recheckFollow: false }),
       onBeforeScrollToBottom: () => {
-        composerScroll?.expand();
+        composerScroll?.expand({ recheckFollow: false });
         mainPane?.refs?.composerInput?.getAnimations?.().forEach(animation => animation.finish());
       },
       onUserScroll: () => scheduleReadingPosition(),
