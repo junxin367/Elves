@@ -433,16 +433,22 @@ export function receiveCompactionLifecycle(event, params) {
   const turnId = params.turnId || params.turn?.id || null;
   const items = params.item?.type === "contextCompaction" ? [params.item]
     : (params.turn?.items || []).filter(item => item?.type === "contextCompaction");
-  let current = compactions.get(id), changed = false, completed = false;
+  const isTurnCompleted = event.method === "turn/completed";
+  let current = compactions.get(id), changed = false, completed = false, failed = false;
   for (const item of items) {
+    const status = typeof item.status === "string" ? item.status : item.status?.type;
     const itemCompleted = event.method === "item/completed" || item.completed === true
-      || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(item.status);
-    if (!itemCompleted && current?.state === "idle" && current.itemId === item.id
-        && (!current.turnId || current.turnId === turnId)) continue;
+      || ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(status);
+    const sameSettledItem = current?.state === "idle" && current.itemId === item.id
+      && (!current.turnId || current.turnId === turnId);
+    if (!itemCompleted && sameSettledItem) continue;
+    // 普通轮次结束时，turn.items 可能携带该轮早先已结算或刚由 item/completed 结算过的同项压缩记录，避免重复结算与重复提示。
+    if (isTurnCompleted && itemCompleted && sameSettledItem) continue;
     if (!compactionEventMatches(current, item, turnId, itemCompleted)) continue;
     if (itemCompleted) {
       setCompactionState(id, { state: "idle", turnId, itemId: item.id });
       current = compactions.get(id); changed = true; completed = true;
+      if (status === "failed") failed = true;
     } else if (event.method === "item/started" || item.completed === false) {
       current = setCompactionState(id, { ...current, state: "running", nativeConfirmed: true,
         turnId, itemId: item.id, liveItemId: item.id, independentLifecycle: item.remoteCompactionLifecycle === true });
@@ -450,18 +456,20 @@ export function receiveCompactionLifecycle(event, params) {
     }
   }
   // Claude 手动压缩可挂在已经回复完的轮次后；结束正文轮次本身不是独立压缩操作的终态。
-  if (!completed && event.method === "turn/completed" && current?.state === "running" && !current.independentLifecycle
+  if (!completed && isTurnCompleted && current?.state === "running" && !current.independentLifecycle
       && current.turnId && current.turnId === turnId) {
     setCompactionState(id, { state: "idle", turnId, itemId: current.itemId });
     changed = true; completed = true;
+    // 仅当进行中且尚未收到条目终态的压缩随所属轮次失败结束时，才按 turn.status 判压缩失败；
+    // 轮次内早先已完成的自动/手动压缩项（如 AGY 自动压缩后同轮因 ACP 退出失败）不得因整轮失败误报“上下文压缩失败”。
+    if (params.turn?.status === "failed") failed = true;
   }
   if (changed && typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
   if (changed && readMainSessionState().selectedId === id) {
     updateComposer();
-    if (completed) {
-      const failed = items.some(item => item.status === "failed") || params.turn?.status === "failed";
+    if (completed && failed) {
       // 实时事件与回执保持一致：成功结束静默更新，失败仍显示错误，不能因去掉完成提示而隐藏异常。
-      if (failed) notice("上下文压缩失败，请查看原生会话。", true);
+      notice("上下文压缩失败，请查看原生会话。", true);
     }
   }
 }

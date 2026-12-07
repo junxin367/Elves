@@ -20145,6 +20145,53 @@ test("压缩完成的回执和实时事件静默解除锁定，失败仍给出�
     item: { type: "contextCompaction", id: "compact", completed: true, status: "failed" },
   });
   assert.deepEqual(h.notices, [{ message: "上下文压缩失败，请查看原生会话。", error: true }]);
+  // 同一失败压缩紧接着随 turn/completed 到达时，不得重复弹出第二次失败提示。
+  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, {
+    threadId: "main",
+    turn: {
+      id: "turn", status: "failed",
+      items: [{ type: "contextCompaction", id: "compact", completed: true, status: "failed" }],
+    },
+  });
+  assert.equal(h.notices.length, 1);
+
+  // 普通轮次内早先已完成的自动压缩，在同轮后续因其他原因（如 ACP 进程退出）失败时，不得误报压缩失败。
+  h.notices.length = 0;
+  h.context.compactions.delete("main");
+  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, {
+    threadId: "main",
+    turn: {
+      id: "agy-turn-1", status: "failed",
+      items: [
+        { type: "userMessage", id: "u-1" },
+        { type: "contextCompaction", id: "agy-local-compact-2123", source: "automatic", status: "completed", completed: true },
+        { type: "commandExecution", id: "cmd-1", status: "completed" },
+      ],
+    },
+  });
+  assert.equal(h.context.compactionLocked("main"), false);
+  assert.deepEqual(h.notices, []);
+
+  // 进行中且尚未收到条目终态的压缩随所属轮次失败结束时，仍须提示压缩失败。
+  h.context.compactions.set("main", { state: "running", turnId: "compact-turn", itemId: "compact-in-flight" });
+  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, {
+    threadId: "main",
+    turn: { id: "compact-turn", status: "failed", items: [] },
+  });
+  assert.equal(h.context.compactionLocked("main"), false);
+  assert.deepEqual(h.notices, [{ message: "上下文压缩失败，请查看原生会话。", error: true }]);
+
+  // 漏掉 item/completed 时，turn/completed 中明确 status:"failed" 的压缩项仍须提示失败。
+  h.notices.length = 0;
+  h.context.compactions.delete("main");
+  h.context.receiveCompactionLifecycle({ method: "turn/completed" }, {
+    threadId: "main",
+    turn: {
+      id: "compact-turn-2", status: "failed",
+      items: [{ type: "contextCompaction", id: "compact-missed", completed: true, status: "failed" }],
+    },
+  });
+  assert.deepEqual(h.notices, [{ message: "上下文压缩失败，请查看原生会话。", error: true }]);
 });
 
 test("手动压缩入队回执解除请求占位，迟到回执不覆盖已确认的真实压缩", async () => {
