@@ -135,17 +135,20 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     ? newDraftKey(creationProject, activePaneBackend(), activePaneInstanceId())
     : (getThreadId() || "");
   const isMissing = () => isSessionMissing(pane.state.lifecycle);
-  const isReadOnly = () => {
-    if (isCreating()) return !connected || !session || session.readOnly === true || threadReadOnly("");
+  // 业务只读（不含短暂/持续断网）：用户要求手机端 Wi-Fi 切换和断线波动不能直接踢焦收起软键盘
+  // 或将断线误显示为“当前会话仅支持只读查看”；发送、停止、审批及联机写入仍由 isReadOnly() 与 !connected 严格保护。
+  const isPromptReadOnly = () => {
+    if (isCreating()) return !session || session.readOnly === true || threadReadOnly("");
     const id = getThreadId();
-    if (!id) return !connected || threadReadOnly("");
+    if (!id) return !session || threadReadOnly("");
     const t = activeThread();
-    return !connected || isMissing() || (fixedThread && !t) || t?.sideThreadClosed === true
+    return isMissing() || (fixedThread && !t) || t?.sideThreadClosed === true
       || (t?.ephemeral !== false && isSideThreadExpired(t))
       || isThreadOwnedElsewhere(t) || threadReadOnly(id);
   };
+  const isReadOnly = () => !connected || isPromptReadOnly();
   const isComposerReady = () => {
-    if (disposed || !pane.visible || document.hidden || pageLeaving || isMissing() || isReadOnly()) return false;
+    if (disposed || !pane.visible || document.hidden || pageLeaving || isMissing() || isPromptReadOnly()) return false;
     if (!isCreating() && !getThreadId()) return false;
     return prompt.isConnected && !prompt.disabled
       && !prompt.closest("[hidden],[inert]") && !document.querySelector("dialog[open]");
@@ -664,7 +667,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       menuController.closeSkillMenu();
     },
     pmHooks: {
-      isReadOnly: () => isReadOnly(),
+      isReadOnly: () => isPromptReadOnly(),
       allowSkills: () => activePaneBackend() === "codex",
       onDocChanged: ({ extracted, isHistoryStep, inputType, composing, syncSource }) => {
         state.selectedSkills = extracted.skills;
@@ -760,8 +763,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     isQuestion = approvalArea.classList.contains("has-active-question"),
     mode = getApprovalPanelMode(approvalArea),
   } = {}) {
-    // 若编辑区已隐藏（占用/过期/子代理）或切入只读，解除滞留的 composer-focus 态，避免只读会话误留在 38px 胶囊
-    if (hasRequests && mode === "composer-focus" && (form.hidden || isReadOnly())) {
+    // 若编辑区已隐藏（占用/过期/子代理）或切入业务只读，解除滞留的 composer-focus 态，避免只读会话误留在 38px 胶囊；
+    // 短暂或持续断网期间仍允许编辑草稿，不强行压扁正在输入中的编辑区。
+    if (hasRequests && mode === "composer-focus" && (form.hidden || isPromptReadOnly())) {
       setApprovalPanelMode(approvalArea, "card", { silent: true });
       mode = "card";
     }
@@ -865,9 +869,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (getApprovalPanelMode(approvalArea) === "card") {
       setApprovalPanelMode(approvalArea, "composer-focus");
     }
-    if (focusPrompt && !isReadOnly() && !prompt.disabled && document.activeElement !== prompt) {
+    if (focusPrompt && !isPromptReadOnly() && !prompt.disabled && document.activeElement !== prompt) {
       requestAnimationFrame(() => {
-        if (!disposed && !isReadOnly() && !prompt.disabled) {
+        if (!disposed && !isPromptReadOnly() && !prompt.disabled) {
           // 同步步骤已将 card -> composer-focus；延迟帧用 passive-restore，防止中途新到审批被二次压扁
           focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
         }
@@ -1058,6 +1062,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     }
     const busySending = state.sending || !!activity?.busy;
     const busyStopping = state.stopping || !!activity?.stopping;
+    const promptReadOnly = isPromptReadOnly();
     const readOnly = isReadOnly();
     const deleting = id ? threadDeletionLocked(id) : false;
     const editingMsg = capabilities?.allowEdit === true ? editingMessage : null;
@@ -1219,6 +1224,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       : !creating && (!id || t?.id !== id) ? "thread-not-loaded"
       : "ready";
     sendBtn.disabled = blockedBy !== "ready";
+    if (blockedBy === "offline") sendBtn.title = "连接中断，恢复连接后可发送";
 
     if (capabilities?.recordDiagnostics === true) {
       const diagnosticState = JSON.stringify([getOwnerScope(), id || null, blockedBy, pageLeaving, connected, stream?.readyState]);
@@ -1232,7 +1238,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       }
     }
 
-    prompt.disabled = !sessionTypeEnabled || readOnly || closed || deleting || !!editingMsg
+    prompt.disabled = !sessionTypeEnabled || (typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly) || closed || deleting || !!editingMsg
       || (editing && (busySending || hasPendingReceipt))
       || editingQueued?.state === "starting" || !!editingQueued?.hydrating || (!creating && !id);
     if (typeof getPromptPmView === "function") getPromptPmView(prompt)?.syncEditable?.();
@@ -1246,7 +1252,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
     // 用户要求当前会话存在后台任务时，编辑区内所有提示文字（只读、压缩、目标及各实例运行/空闲提示）统一加上“后台任务执行中，”前缀。
     prompt.placeholder = withBackgroundTaskPlaceholder(
-      readOnly ? threadReadOnlyMessage(t)
+      (typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly) ? threadReadOnlyMessage(t)
+        : !connected ? "连接已中断，可继续编辑草稿，恢复连接后发送…"
         : compacting && !editing && !goalMode
           ? (queueOnly ? "继续输入，发送后会排队等待压缩完成…" : "可继续编辑草稿，压缩期间暂不能发送…")
         : goalMode && goalAllowed ? goalComposerPlaceholder
@@ -1291,9 +1298,16 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     sendController.updateOptimizationButton();
     updateContextUsageFor(contextInfoBtn, t?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null));
     if (!skillMenu.hidden) menuController.renderSkillMenu();
+    // 宽限期内 connected === true 保持所有浮层与弹窗不中断；
+    // 一旦超过宽限期进入真正硬离线（!connected）或业务只读（promptReadOnly），统一收起联机浮层避免残留无法点击的僵尸菜单；
+    // 仅硬离线（!promptReadOnly）时保留 approval-composer-focus，防止审批卡片存在时每敲一字被踢焦收键盘。
     if (readOnly) {
       const keepReadOnlyTips = !ownedElsewhere && !expired && !closed;
-      menuController.closeOwnedOverlays("owner-readonly", { keepContextUsage: keepReadOnlyTips, keepClaudeUsage: keepReadOnlyTips });
+      menuController.closeOwnedOverlays("owner-readonly", {
+        keepContextUsage: keepReadOnlyTips,
+        keepClaudeUsage: keepReadOnlyTips,
+        keepApprovalComposerFocus: !(typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly)
+      });
     }
     menuController.refitMenus();
     auxController.renderPendingArea();
@@ -1349,6 +1363,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     skillClickDown = null;
     // 禁用态编辑框不响应点击修改定时时间或打开 Skill，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
     if (event.target?.closest?.(".inline-scheduled") && prompt.getAttribute("aria-disabled") !== "true") {
+      if (!connected) {
+        notice("连接已中断，恢复连接后可修改定时发送", true);
+        return;
+      }
       auxController.openSchedulePicker();
       return;
     }
@@ -1439,7 +1457,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     return { handled: true };
   };
   prompt.handleContextMenuCut = async ({ snapshot } = {}) => {
-    if (disposed || !prompt.isConnected || isReadOnly() || prompt.disabled) return { handled: true };
+    if (disposed || !prompt.isConnected || isPromptReadOnly() || prompt.disabled) return { handled: true };
     // 单一权威 ProseMirror 文档区间：不再依赖 DOM Selection 存活，彻底免疫 HTTP 降级 textarea 破坏选区。
     const cutRange = resolvePromptSelectionRange(prompt, snapshot?.pmRange || snapshot?.range, { requireNonCollapsed: true });
     const serialized = cutRange ? serializePromptSelectionForClipboard(prompt, cutRange, { includePlainOnly: true }) : null;
@@ -1455,7 +1473,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       ? (serialized.plain ? await copyText(serialized.plain, { silent: true }) : true)
       : await copyRichContent(serialized, { silent: true });
     if (!copied) return { handled: true };
-    if (disposed || !prompt.isConnected || isReadOnly() || prompt.disabled
+    if (disposed || !prompt.isConnected || isPromptReadOnly() || prompt.disabled
         || pane.bindingEpoch !== cutEpoch || getOwnerScope() !== cutOwner
         || (capabilities?.queuedEdit === true && editingQueuedMessage !== cutQueued)
         || (capabilities?.allowEdit === true && editingMessage !== cutEditing)) {
@@ -1480,7 +1498,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     focusPromptEditor(prompt, { intent, requireFocusGuard: false });
 
   prompt.handleContextMenuPaste = async ({ snapshot } = {}) => {
-    if (disposed || !prompt.isConnected || isReadOnly() || prompt.disabled) return { handled: true };
+    if (disposed || !prompt.isConnected || isPromptReadOnly() || prompt.disabled) return { handled: true };
+    // 硬离线时附件上传已禁用，右键粘贴直接交由 text-context-menu.js 原生纯文本剪贴板路径完成本地草稿粘贴，避免被 attachments.pasteFromContextMenu() 静默吞掉。
+    if (!connected) return { handled: false };
     const pasteEpoch = pane.bindingEpoch;
     const pasteOwner = getOwnerScope();
     const pasteBackend = activePaneBackend();
@@ -1492,7 +1512,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const result = await attachments.pasteFromContextMenu();
     if (!result?.handled) return result;
     // 跨 await 守卫：会话/实例/状态失效时直接终止，绝不将 result.text 透传给外层右键菜单绕过禁用态或覆写新草稿。
-    if (disposed || !prompt.isConnected || isReadOnly() || prompt.disabled
+    if (disposed || !prompt.isConnected || isPromptReadOnly() || prompt.disabled
         || pane.bindingEpoch !== pasteEpoch || getOwnerScope() !== pasteOwner
         || activePaneBackend() !== pasteBackend
         || (capabilities?.queuedEdit === true && editingQueuedMessage !== pasteQueued)
@@ -1562,7 +1582,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (!html && !text) return false;
     // 用户向紧凑态输入框拖入任何文本/Skill 内容时，先将 card 切至 composer-focus 恢复 80px 编辑区，
     // 防止写入后触发 onDocChanged -> syncApprovalDockState 把焦点踢出。
-    if (!isReadOnly() && !prompt.disabled) expandComposerForApprovalEditing(approvalArea);
+    if (!isPromptReadOnly() && !prompt.disabled) expandComposerForApprovalEditing(approvalArea);
     // Codex 后端路由到统一 Skill 解析与去重/16 上限/目录补全管线；
     // Claude/Antigravity 后端交由 ProseMirror transformPasted + invariantsPlugin 强制降级为纯文本显示名。
     if (activePaneBackend() !== "codex") return false;
@@ -1605,7 +1625,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         if (folded || disposed || pasteBindingEpoch !== pane.bindingEpoch
             || (capabilities?.queuedEdit === true && editingQueuedMessage !== pasteQueuedEdit)
             || (capabilities?.allowEdit === true && editingMessage !== pasteEditingMessage)
-            || isReadOnly() || prompt.disabled) return;
+            || isPromptReadOnly() || prompt.disabled) return;
         const sameText = prompt.value === beforeValue;
         const insertStart = sameText ? start : prompt.selectionStart;
         const insertEnd = sameText ? end : prompt.selectionEnd;

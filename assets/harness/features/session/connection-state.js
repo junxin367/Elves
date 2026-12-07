@@ -106,38 +106,177 @@ export function renderConnectionIndicator() {
     const measurement = currentMeasurements.find(measurement => measurement.origin === route.origin);
     return { name: route.name, measurement: measurement?.status === "unknown" ? null : measurement };
   }) : [];
-  const probing = connectionRecoveryRequest?.scope === privateInputScope(session);
+  const probing = connectionRecoveryRequest?.scope === privateInputScope(session)
+    && connectionRecoveryRequest?.quiet !== true;
+  const reconnecting = typeof connectionReconnecting === "boolean" && connectionReconnecting;
   node.disabled = probing;
   node.setAttribute("aria-busy", String(probing));
-  renderConnectionLatency(node, { connected, measured, measurements, dual, probing });
+  renderConnectionLatency(node, { connected, measured, measurements, dual, probing, reconnecting });
 }
-function renderConnectionLatency(node, { connected, measured, measurements, dual, probing = false }) {
+function renderConnectionLatency(node, { connected, measured, measurements, dual, probing = false, reconnecting = false }) {
   const ready = measurement => measurement?.status === "ready"
     && Number.isFinite(measurement.milliseconds) && measurement.milliseconds >= 0;
   if (dual) {
     const rows = measurements.map(({ name, measurement }) => {
       const row = document.createElement("span");
-      const status = !connected ? probing ? "正在探测…" : "连接中断" : ready(measurement) ? formatDurationMs(measurement.milliseconds)
+      // 软重连宽限期内双通道统一以中性 pending 展示“重连中…”/“正在探测…”，避免残留过期绿色延迟掩盖重连状态。
+      const status = !connected ? probing ? "正在探测…" : "连接中断"
+        : reconnecting ? (probing ? "正在探测…" : "重连中…")
+        : ready(measurement) ? formatDurationMs(measurement.milliseconds)
         : measurement?.status === "unavailable" ? "暂不可用" : "测量中…";
-      row.className = `connection-route ${ready(measurement) ? "online" : measurement?.status === "unavailable" || !connected ? "unavailable" : "pending"}`;
+      const cls = !connected ? "unavailable"
+        : reconnecting ? "pending"
+        : ready(measurement) ? "online" : measurement?.status === "unavailable" ? "unavailable" : "pending";
+      row.className = `connection-route ${cls}`;
       row.textContent = `${name} ${status}`;
       return row;
     });
     node.replaceChildren(...rows);
   } else {
     node.textContent = !connected ? probing ? "正在探测…" : "连接中断 · 自动重连"
+      : reconnecting ? (probing ? "正在探测…" : "重连中…")
       : measured ? formatDurationMs(measured.milliseconds) : "连接中…";
   }
-  const online = dual ? connected && measurements.some(({ measurement }) => ready(measurement)) : !!measured;
+  const online = !reconnecting && (dual ? connected && measurements.some(({ measurement }) => ready(measurement)) : !!measured);
   node.classList.toggle("dual-channel", dual);
   node.title = connectionRttDescription;
   node.setAttribute("aria-label", `${dual ? measurements.map((_, index) => node.children[index].textContent).join("；") : node.textContent}。${connectionRttDescription}`);
   node.classList.toggle("online", online);
-  node.classList.toggle("pending", connected && !online);
+  node.classList.toggle("pending", connected && (!online || reconnecting));
 }
 
 export let stream = null;
 export function setStream(value) { return stream = value; }
+// 短暂网络波动/Wi-Fi 切换软重连宽限态：宽限期内保持界面交互不断流，超时仍未恢复才降级为硬离线。
+export let connectionReconnecting = false;
+export function setConnectionReconnecting(value) { return connectionReconnecting = Boolean(value); }
+export let connectionOfflineGraceTimer = null;
+export function setConnectionOfflineGraceTimer(value) { return connectionOfflineGraceTimer = value; }
+export let connectionGraceDeadline = 0;
+export function setConnectionGraceDeadline(value) { return connectionGraceDeadline = value; }
+export let connectionGraceExpireHandler = null;
+export function setConnectionGraceExpireHandler(value) { return connectionGraceExpireHandler = value; }
+export let connectionFastProbeTimer = null;
+export function setConnectionFastProbeTimer(value) { return connectionFastProbeTimer = value; }
+export let connectionFastProbeStep = 0;
+export function setConnectionFastProbeStep(value) { return connectionFastProbeStep = value; }
+export let connectionOfflinePending = false;
+export function setConnectionOfflinePending(value) { return connectionOfflinePending = Boolean(value); }
+export let foregroundReadsRetired = false;
+export function setForegroundReadsRetired(value) { return foregroundReadsRetired = Boolean(value); }
+export let connectionWasReconnectingBeforeHide = false;
+export function setConnectionWasReconnectingBeforeHide(value) { return connectionWasReconnectingBeforeHide = Boolean(value); }
+// 单一网络环境权威事实源（Single Source of Truth）：
+// 将两种语义正交拆离：
+// 1) 1500ms 瞬时原生保护窗（nativeHoldUntil / nativeHoldOnline）：屏蔽切网瞬间 WebView 滞后 50~500ms 到达的反向 window.offline/online，到期自动失效绝不粘滞；
+// 2) 滞后覆盖（overrideOnline）：仅在原生/HTTP 判定与当前 navigator.onLine 确实矛盾时置位，一旦 navigator.onLine 追平在 isNetworkOnline() 读取时即刻自动卸载。
+export const networkAuthority = {
+  overrideOnline: null,
+  nativeHoldOnline: null,
+  nativeHoldUntil: 0,
+  priority: 0,
+  generation: 0,
+  reason: "",
+  updatedAt: 0,
+};
+const NATIVE_AUTHORITY_HOLD_MS = 1500;
+let pendingNetworkProbeCancel = null;
+export function setPendingNetworkProbeCancel(cancel) {
+  pendingNetworkProbeCancel = typeof cancel === "function" ? cancel : null;
+}
+export function cancelPendingNetworkProbeTimer({ minPriority = Infinity } = {}) {
+  pendingNetworkProbeCancel?.(minPriority);
+}
+export function isNativeAuthorityProtected(now = Date.now()) {
+  return typeof networkAuthority.nativeHoldOnline === "boolean"
+    && networkAuthority.nativeHoldUntil > now;
+}
+export function syncNativeHoldOverride(now = Date.now()) {
+  // 双向精确对齐：
+  // - 保护窗内若滞后反向事件导致 navigator.onLine 与原生结论矛盾，立即补写 overrideOnline = nativeHoldOnline；
+  // - 一旦 navigator.onLine 追平（含保护窗内或退后台前静默追平），立即清零 overrideOnline 为 null，杜绝退后台切网脑裂。
+  const navOnline = globalThis.navigator?.onLine !== false;
+  if (isNativeAuthorityProtected(now)) {
+    networkAuthority.overrideOnline = networkAuthority.nativeHoldOnline !== navOnline
+      ? networkAuthority.nativeHoldOnline
+      : null;
+    return;
+  }
+  if (typeof networkAuthority.overrideOnline === "boolean" && networkAuthority.overrideOnline === navOnline) {
+    networkAuthority.overrideOnline = null;
+  }
+}
+export function isNetworkOnline() {
+  const now = Date.now();
+  const navOnline = globalThis.navigator?.onLine !== false;
+  if (isNativeAuthorityProtected(now)) {
+    syncNativeHoldOverride(now);
+    return networkAuthority.nativeHoldOnline;
+  }
+  // 浏览器 navigator.onLine 一旦追平覆盖态，立刻自检卸载冗余 overrideOnline，彻底消除粘滞脑裂。
+  if (typeof networkAuthority.overrideOnline === "boolean" && networkAuthority.overrideOnline === navOnline) {
+    networkAuthority.overrideOnline = null;
+  }
+  if (typeof networkAuthority.overrideOnline === "boolean") {
+    return networkAuthority.overrideOnline;
+  }
+  return navOnline;
+}
+export function setNetworkAuthority({ online = null, priority = 0, reason = "", force = false } = {}) {
+  const now = Date.now();
+  if (!force && priority < 3 && isNativeAuthorityProtected(now)) {
+    syncNativeHoldOverride(now);
+    return networkAuthority.generation;
+  }
+  const navOnline = globalThis.navigator?.onLine !== false;
+  if (priority >= 3 && typeof online === "boolean") {
+    networkAuthority.nativeHoldOnline = online;
+    networkAuthority.nativeHoldUntil = now + NATIVE_AUTHORITY_HOLD_MS;
+    // 仅当原生结论与浏览器当前 navigator.onLine 矛盾时才记录滞后覆盖；正常已一致时保持 null 避免退后台粘滞。
+    networkAuthority.overrideOnline = online !== navOnline ? online : null;
+  } else {
+    if (force || !isNativeAuthorityProtected(now)) {
+      networkAuthority.nativeHoldOnline = null;
+      networkAuthority.nativeHoldUntil = 0;
+    }
+    networkAuthority.overrideOnline = typeof online === "boolean" && online !== navOnline ? online : null;
+  }
+  networkAuthority.priority = priority;
+  networkAuthority.generation += 1;
+  networkAuthority.reason = reason;
+  networkAuthority.updatedAt = now;
+  return networkAuthority.generation;
+}
+// 清除已记录的网络权威覆盖，回归浏览器实时在线态。
+export function clearNetworkAuthority() {
+  return setNetworkAuthority({ online: null, priority: 0, reason: "reset", force: true });
+}
+export function noteHttpNetworkReachable(requestGeneration = undefined, { manual = false } = {}) {
+  // 若该 HTTP 请求发出后网络权威代次已切入离线（含浏览器 window.offline 与原生断网），
+  // 则此迟到响应属于断网前在途请求，绝不得反杀离线态或写入滞后覆盖。
+  if (requestGeneration !== undefined && requestGeneration !== networkAuthority.generation
+      && !isNetworkOnline()) {
+    return;
+  }
+  if (isNativeAuthorityProtected() && networkAuthority.nativeHoldOnline === false) {
+    // 仅当用户在当前代次显式手动探测且真实收到 HTTP 200 OK 时，解除已过时的原生离线保护窗避免死锁；
+    // 自动轮询/后台请求仍尊重 1500ms 原生离线保护窗。
+    if (!manual) return;
+    networkAuthority.nativeHoldOnline = null;
+    networkAuthority.nativeHoldUntil = 0;
+  }
+  const navOnline = globalThis.navigator?.onLine !== false;
+  if (!navOnline) {
+    if (networkAuthority.overrideOnline !== true) {
+      networkAuthority.overrideOnline = true;
+      networkAuthority.priority = Math.max(networkAuthority.priority, 2);
+      networkAuthority.reason = "http-ok";
+      networkAuthority.updatedAt = Date.now();
+    }
+  } else if (networkAuthority.overrideOnline !== null) {
+    networkAuthority.overrideOnline = null;
+  }
+}
 export let sidebarTimer = null, refreshTimer = null;
 export function setSidebarTimer(value) { return sidebarTimer = value; }
 export function setRefreshTimer(value) { return refreshTimer = value; }

@@ -26,6 +26,7 @@ final class NotificationStreamClient implements Runnable {
     private final Set<HttpURLConnection> connections = new HashSet<>();
     private volatile boolean closed;
     private volatile boolean resyncRequested;
+    private int networkResetEpoch;
     private long sharedSettingsReadAt;
     private String routeOrigin;
     private volatile String routeToken;
@@ -35,7 +36,7 @@ final class NotificationStreamClient implements Runnable {
     private volatile Thread discoveryThread;
     private volatile boolean primaryConnected;
     private volatile boolean secondaryConnected;
-    private long nextDiscoveryAt;
+    private volatile long nextDiscoveryAt;
     private String channelDeviceId;
     private volatile int secondaryGeneration;
 
@@ -73,6 +74,7 @@ final class NotificationStreamClient implements Runnable {
             while (!closed && callback.active()) {
                 HttpURLConnection stream = null;
                 long connectedAt = 0;
+                int attemptNetworkEpoch = currentNetworkResetEpoch();
                 try {
                     deliveryState("connecting");
                     synchronizeSnapshot();
@@ -117,15 +119,26 @@ final class NotificationStreamClient implements Runnable {
                         return;
                     }
                     deliveryState("disconnected");
-                    if (connectedAt != 0 && System.nanoTime() - connectedAt > 60_000_000_000L) {
+                    if (currentNetworkResetEpoch() != attemptNetworkEpoch) {
                         failures = 0;
+                    } else {
+                        if (connectedAt != 0 && System.nanoTime() - connectedAt > 60_000_000_000L) {
+                            failures = 0;
+                        }
+                        failures = Math.min(failures + 1, 6);
                     }
-                    failures = Math.min(failures + 1, 6);
                 } finally {
                     release(stream);
                 }
-                if (!backoff(backoffMillis(failures))) {
+                if (currentNetworkResetEpoch() != attemptNetworkEpoch) {
+                    failures = 0;
+                    continue;
+                }
+                if (!backoff(backoffMillis(failures), attemptNetworkEpoch)) {
                     return;
+                }
+                if (currentNetworkResetEpoch() != attemptNetworkEpoch) {
+                    failures = 0;
                 }
             }
         } finally {
@@ -138,6 +151,35 @@ final class NotificationStreamClient implements Runnable {
         resyncRequested = true;
         NotificationStreamClient other = secondary;
         if (other != null) other.resyncRequested = true;
+    }
+
+    void onNetworkChanged() {
+        resyncRequested = true;
+        ArrayList<HttpURLConnection> active;
+        synchronized (this) {
+            if (closed) return;
+            // 用单调递增代次代替共享布尔位：主连接循环与 discovery 线程各自按本地快照 epoch 判断是否需要立刻重连/重新发现，
+            // 互不干扰，避免布尔位未及时清零时 discovery 线程在 backoff 中空转自旋。
+            networkResetEpoch++;
+            nextDiscoveryAt = 0;
+            active = new ArrayList<>(connections);
+            notifyAll();
+        }
+        // 在独立守护线程中断开可能阻塞在旧网卡半开 TCP 的活跃连接（避免主线程/回调线程执行网络断开），
+        // 迫使 readSseData 立刻退出并在新网络无退避重连。
+        if (!active.isEmpty()) {
+            Thread breaker = new Thread(() -> {
+                for (HttpURLConnection connection : active) {
+                    try {
+                        connection.disconnect();
+                    } catch (RuntimeException ignored) { }
+                }
+            }, "elves-notifications-reset");
+            breaker.setDaemon(true);
+            breaker.start();
+        }
+        NotificationStreamClient other = secondary;
+        if (other != null) other.onNetworkChanged();
     }
 
     void close() {
@@ -167,9 +209,13 @@ final class NotificationStreamClient implements Runnable {
     private synchronized void startDiscovery() {
         if (routeOrigin != null || closed || discoveryThread != null) return;
         discoveryThread = new Thread(() -> {
+            int lastHandledEpoch = currentNetworkResetEpoch();
             while (!closed && callback.active()) {
-                refreshSecondary();
-                if (!backoff(60_000)) return;
+                int epoch = currentNetworkResetEpoch();
+                boolean forcedByNetwork = epoch != lastHandledEpoch;
+                lastHandledEpoch = epoch;
+                refreshSecondary(forcedByNetwork);
+                if (!backoff(60_000, epoch)) return;
             }
         }, "elves-notifications-discovery");
         discoveryThread.setDaemon(true);
@@ -212,8 +258,9 @@ final class NotificationStreamClient implements Runnable {
         }
     }
 
-    private void refreshSecondary() {
-        if (routeOrigin != null || closed || System.currentTimeMillis() < nextDiscoveryAt) return;
+    private void refreshSecondary(boolean force) {
+        if (routeOrigin != null || closed) return;
+        if (!force && System.currentTimeMillis() < nextDiscoveryAt) return;
         nextDiscoveryAt = System.currentTimeMillis() + 60_000;
         try {
             JSONObject discovery;
@@ -494,16 +541,25 @@ final class NotificationStreamClient implements Runnable {
         connection.disconnect();
     }
 
-    private boolean backoff(long delay) {
+    private synchronized int currentNetworkResetEpoch() {
+        return networkResetEpoch;
+    }
+
+    private boolean backoff(long delay, int observedEpoch) {
         synchronized (this) {
             if (closed) {
                 return false;
             }
-            try {
-                wait(delay);
-            } catch (InterruptedException error) {
-                Thread.currentThread().interrupt();
-                return false;
+            // 仅在网络代次未变化时挂起等待；切网发生则直接跳出同步块，
+            // 严禁在持有 client monitor 时调用 callback.active()（其内部申请 IDENTITY_LOCK），
+            // 避免与主线程 IDENTITY_LOCK -> client 锁序反转造成 AB-BA 死锁/ANR。
+            if (networkResetEpoch == observedEpoch) {
+                try {
+                    wait(delay);
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
             }
         }
         return !closed && callback.active();

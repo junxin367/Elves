@@ -204,7 +204,11 @@ export function createSessionMenuController({
   // 普通 closeMenus 仅收起本面板自建菜单（模型/斜杠/用量气泡），严禁越权销毁 activePopup 或 modal dialog（根治 R19 P0）；
   // 面板隐藏、销毁或进入只读终态时，经 closeOwnedOverlays 按 ownerPaneId 精准清理含全局弹层在内的所有归属浮层。
   // 切标签隐藏（owner-hidden）或瞬时断线（owner-readonly）不清空 suppressedSlash，避免切回后斜杠菜单复弹。
-  function closeOwnedOverlays(reason = "owner-hidden", { keepContextUsage = false, keepClaudeUsage = false } = {}) {
+  function closeOwnedOverlays(reason = "owner-hidden", {
+    keepContextUsage = false,
+    keepClaudeUsage = false,
+    keepApprovalComposerFocus = false
+  } = {}) {
     pendingComposedSlash = null;
     const scheduleDialog = getScheduleDialog?.();
     if (scheduleDialog?.open) {
@@ -216,6 +220,7 @@ export function createSessionMenuController({
     const exceptIds = new Set();
     if (keepContextUsage) exceptIds.add(`pane-context-tip:${pane.id}`);
     if (keepClaudeUsage) exceptIds.add(`pane-claude-usage:${pane.id}`);
+    if (keepApprovalComposerFocus) exceptIds.add(`approval-composer-focus-${pane.id}`);
     closeOverlaysForOwner(pane.id, reason, { exceptIds: exceptIds.size ? exceptIds : null });
     if (reason === "owner-disposed") suppressedSlash = null;
     closeSessionModelMenu();

@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -35,6 +36,7 @@ public final class NotificationService extends Service {
     private static NotificationService running;
     private static String stateIdentity;
     private static String delivery = "disconnected";
+    private static long lastNotifiedNetworkHandle = -1L;
 
     private final ExecutorService network = Executors.newSingleThreadExecutor(
         runnable -> new Thread(runnable, "elves-notifications")
@@ -44,6 +46,9 @@ public final class NotificationService extends Service {
     private NotificationStreamClient client;
     private long activeGeneration;
     private boolean systemReceiverRegistered;
+    private ConnectivityManager.NetworkCallback serviceNetworkCallback;
+    private Runnable pendingServiceNetworkDispatch;
+    private long lastServiceNetworkHandle = -1L;
     private final BroadcastReceiver systemNotificationSettings = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -87,6 +92,25 @@ public final class NotificationService extends Service {
     static boolean isAppVisible() {
         synchronized (IDENTITY_LOCK) {
             return !VISIBLE_ACTIVITIES.isEmpty();
+        }
+    }
+
+    // MainActivity 与 NotificationService 各自注册默认网络回调，前台期间可能先后上报同一新网络；
+    // 按最近已触发的 networkHandle 去重，避免重复拆断刚刚在新网卡上建立好的通知流；断网（-1L）仅重置基线不触发重连。
+    static void onNetworkChanged(long networkHandle) {
+        synchronized (IDENTITY_LOCK) {
+            if (running == null || running.client == null) {
+                return;
+            }
+            if (networkHandle == -1L) {
+                lastNotifiedNetworkHandle = -1L;
+                return;
+            }
+            if (networkHandle == lastNotifiedNetworkHandle) {
+                return;
+            }
+            lastNotifiedNetworkHandle = networkHandle;
+            running.client.onNetworkChanged();
         }
     }
 
@@ -159,6 +183,7 @@ public final class NotificationService extends Service {
                 active.client.close();
                 active.client = null;
             }
+            lastNotifiedNetworkHandle = -1L;
             context.stopService(new Intent(context, NotificationService.class));
             NotificationPublisher.clearAll(context);
             if (clearJournal || "permission-required".equals(nextState)) {
@@ -187,6 +212,75 @@ public final class NotificationService extends Service {
             }
             systemReceiverRegistered = true;
         }
+        registerServiceNetworkMonitor();
+    }
+
+    // 后台通知服务独立监听系统默认网络切换：即使 MainActivity 已退后台注销回调，
+    // Wi-Fi ↔ 蜂窝切换仍能立即打断旧网卡半开 SSE 连接并唤醒退避重连。
+    private void registerServiceNetworkMonitor() {
+        if (serviceNetworkCallback != null) return;
+        try {
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            if (manager == null) return;
+            android.net.Network active = manager.getActiveNetwork();
+            long activeHandle = active != null ? active.getNetworkHandle() : -1L;
+            lastServiceNetworkHandle = activeHandle;
+            synchronized (IDENTITY_LOCK) {
+                if (lastNotifiedNetworkHandle == -1L) {
+                    lastNotifiedNetworkHandle = activeHandle;
+                }
+            }
+            ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(android.net.Network network) {
+                    scheduleServiceNetworkWakeup();
+                }
+
+                @Override
+                public void onLost(android.net.Network network) {
+                    scheduleServiceNetworkWakeup();
+                }
+            };
+            manager.registerDefaultNetworkCallback(callback);
+            serviceNetworkCallback = callback;
+        } catch (RuntimeException ignored) {
+            serviceNetworkCallback = null;
+        }
+    }
+
+    private void unregisterServiceNetworkMonitor() {
+        if (pendingServiceNetworkDispatch != null) {
+            MAIN.removeCallbacks(pendingServiceNetworkDispatch);
+            pendingServiceNetworkDispatch = null;
+        }
+        ConnectivityManager.NetworkCallback callback = serviceNetworkCallback;
+        serviceNetworkCallback = null;
+        if (callback == null) return;
+        try {
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            if (manager != null) manager.unregisterNetworkCallback(callback);
+        } catch (RuntimeException ignored) { }
+    }
+
+    private void scheduleServiceNetworkWakeup() {
+        MAIN.post(() -> {
+            if (serviceNetworkCallback == null || pendingServiceNetworkDispatch != null) return;
+            Runnable task = () -> {
+                pendingServiceNetworkDispatch = null;
+                if (serviceNetworkCallback == null) return;
+                try {
+                    ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+                    if (manager == null) return;
+                    android.net.Network active = manager.getActiveNetwork();
+                    long nextHandle = active != null ? active.getNetworkHandle() : -1L;
+                    if (nextHandle == lastServiceNetworkHandle) return;
+                    lastServiceNetworkHandle = nextHandle;
+                    onNetworkChanged(nextHandle);
+                } catch (RuntimeException ignored) { }
+            };
+            pendingServiceNetworkDispatch = task;
+            MAIN.postDelayed(task, 250L);
+        });
     }
 
     @Override
@@ -250,9 +344,21 @@ public final class NotificationService extends Service {
                 identity, events, publisher,
                 callback(connectionIdentity, connectionGeneration), IDENTITY_LOCK
             );
+            lastNotifiedNetworkHandle = readActiveNetworkHandle();
             publish(identity.digest, "connecting");
             network.execute(client);
             return START_NOT_STICKY;
+        }
+    }
+
+    private long readActiveNetworkHandle() {
+        try {
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            if (manager == null) return -1L;
+            android.net.Network active = manager.getActiveNetwork();
+            return active != null ? active.getNetworkHandle() : -1L;
+        } catch (RuntimeException ignored) {
+            return -1L;
         }
     }
 
@@ -386,6 +492,7 @@ public final class NotificationService extends Service {
 
     @Override
     public void onDestroy() {
+        unregisterServiceNetworkMonitor();
         if (systemReceiverRegistered) {
             unregisterReceiver(systemNotificationSettings);
             systemReceiverRegistered = false;
@@ -397,6 +504,7 @@ public final class NotificationService extends Service {
             }
             if (running == this) {
                 running = null;
+                lastNotifiedNetworkHandle = -1L;
                 if (activeGeneration == generation) {
                     generation++;
                     publish(identity == null ? null : identity.digest, "disconnected");

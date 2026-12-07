@@ -52,7 +52,7 @@ import {
   privateInputScope, validRelatedThreadId
 } from "../session/capabilities.js";
 import { stream, streamBackoff, streamRetry } from "../session/connection-state.js";
-import { setConnection } from "../session/connection.js";
+import { setConnection, syncConnectionForActiveBackend } from "../session/connection.js";
 import { newChatBackendOptions, threadLocation } from "../session/instances.js";
 import {
   relatedMenuTimer, relatedNavigationOwner, relatedSessionView, setRelatedBackPending,
@@ -103,7 +103,8 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   syncReceiptSelection(); renderMessages();
   const backendSelectEl = getMainPaneRef("backendSelect");
   if (backendSelectEl) setSelectValue(backendSelectEl, creationInstanceId);
-  setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
+  if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
+  else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
   syncNewChatHash();
   sessionTools?.updateContext();
   restoreDraft(draftKey()); resetComposerOptions(); renderApprovals();
@@ -241,7 +242,8 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   sessionTools?.updateContext();
   // 非退出动画导航（如进入子智能体或侧边详情）同步写入历史路由，消除 #related-session-back 显示后 50ms 内早点返回缺失 history.state 的竞态。
   if (!exitTransition) syncThreadHash(id, { replace: replaceHistory });
-  setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
+  if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
+  else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
   restoreDraft(id); resetComposerOptions(); restoreQueuedMessageEdit();
   mainPane?.resetNotifiedSnapshots?.();
   if (!initialSide && typeof setPendingOpenReadVersion === "function") setPendingOpenReadVersion(version);

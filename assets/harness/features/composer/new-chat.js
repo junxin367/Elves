@@ -24,7 +24,7 @@ import { ensureAntigravityCommandCatalog, scheduleCatalogRefresh } from "./skill
 import { setSelectedGoal } from "../goal/state.js";
 import { backendAvailable, isAntigravity, isClaude } from "../session/capabilities.js";
 import { stream } from "../session/connection-state.js";
-import { setConnection } from "../session/connection.js";
+import { setConnection, syncConnectionForActiveBackend } from "../session/connection.js";
 import { availableSessionInstances, newChatBackendOptions, sessionInstanceEnabled } from "../session/instances.js";
 import { sessionTools } from "../shell-state.js";
 
@@ -67,7 +67,8 @@ export function setCreationBackend(instanceId) {
   const select = getMainPaneRef("backendSelect");
   if (select) setSelectOptions(select, newChatBackendOptions(), instance.id);
   renderMessages();
-  setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
+  if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
+  else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
   updateComposer(); renderApprovals();
   if (typeof ensureAntigravityCommandCatalog === "function") ensureAntigravityCommandCatalog();
 }

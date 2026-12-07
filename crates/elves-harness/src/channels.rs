@@ -354,9 +354,10 @@ pub(super) fn replay(controller: &HarnessController, uri: &Uri) -> Value {
             .cloned()
             .collect()
     };
+    // 声明支持客户端轻量应用层 ping/pong 探活（pingSupported），便于手机端切网或半开静默时快速验活且不误杀旧服务端。
     json!({"method":"remote/streamReady","channelEpoch":controller.channels.epoch,
         "cursor":if reset { journal.sequence } else { after.unwrap() },"reset":reset,
-        "events":entries,"latest":journal.sequence})
+        "events":entries,"latest":journal.sequence,"pingSupported":true})
 }
 
 pub(super) async fn catch_up(

@@ -8,6 +8,9 @@ const portRpcs = new Map();
 const portConfigs = new Set();
 const portMeasured = new Set();
 let stream = null;
+let lastNetworkWakeStream = null;
+let lastNetworkWakeReason = "";
+let lastNetworkWakeAt = 0;
 
 function broadcast(message) {
   for (const port of subscribers.keys()) {
@@ -41,8 +44,10 @@ function update() {
   if (stream) return;
   const currentStream = createChannelEventStream();
   stream = currentStream;
-  currentStream.onopen = () => broadcast({ type: "open" });
+  currentStream.onopen = () => broadcast({ type: "open", continuous: currentStream.hasContinuousCursor === true });
   currentStream.onmessage = event => broadcast({ type: "event", data: event.data });
+  currentStream.onfluctuation = event => broadcast({ type: "fluctuation", reason: event?.reason });
+  currentStream.oncursor = info => broadcast({ type: "cursor", continuous: info?.continuous === true });
   // 延后两轮 microtask 再广播 error，确保 rejectRpcPending 与空闲半开判死产生的 rpcResult（携带次通道 origin）
   // 严格先于 { type: "error" } 抵达客户端，避免 events-client 提前清空 pendingRpcs 丢弃故障源透传。
   currentStream.onerror = event => Promise.resolve().then(() => queueMicrotask(() => {
@@ -89,8 +94,8 @@ self.onconnect = event => {
       }
     } else if (data?.type === "subscribe") {
       subscribers.set(port, data.online !== false);
-      port.postMessage({ type: "ready", rpc: true });
-      if (stream?.readyState === 1) port.postMessage({ type: "open" });
+      port.postMessage({ type: "ready", rpc: true, networkChange: true });
+      if (stream?.readyState === 1) port.postMessage({ type: "open", continuous: stream.hasContinuousCursor === true });
       update();
     } else if (data?.type === "unsubscribe") unsubscribe(port);
     else if (data?.type === "rpc" && typeof data.id === "string" && typeof data.action === "string") {
@@ -141,12 +146,48 @@ self.onconnect = event => {
         rpcs.delete(data.id);
         controller.abort();
       }
-    } else if (["network", "resume", "ping"].includes(data?.type) && subscribers.has(port)) {
-      subscribers.set(port, data.online !== false);
+    } else if (["network", "network-change", "resume", "ping"].includes(data?.type) && subscribers.has(port)) {
+      const portOnline = data.online !== false;
+      subscribers.set(port, portOnline);
       port.postMessage({ type: "pong" });
-      if (data.type === "resume" && data.online !== false) stream?.noteResume?.();
+      const anyOnline = [...subscribers.values()].some(Boolean);
+      // 先调用 update()：全标签离线时销毁共享流；从全标签离线恢复上线时先建好新 stream，
+      // 再将本次 network-change 投递给新流，避免对 null 落空丢失 explicitOnlineOverride。
+      const hadStreamBeforeUpdate = Boolean(stream);
       update();
-      if (stream?.readyState === 1) port.postMessage({ type: "open" });
+      if (data.type === "network-change") {
+        // 多标签共享单条 WS：单标签报告离线时只要仍有其他在线标签，不得拆毁共享流；仅在线恢复或全标签离线才驱动底层流。
+        if (portOnline) {
+          const reason = data.reason || "route-change";
+          const now = Date.now();
+          // 同一次 window.online 会被同标签 page-lifecycle + events-client 及多个并行标签在数毫秒内连发 2N 次；
+          // 300ms 内对同一活跃 stream 的重复真实切网/在线唤醒合并为一次，防止递推 networkEpoch 掐死刚发起的 WS 握手。
+          const isDuplicateWake = reason !== "resume-open"
+            && hadStreamBeforeUpdate
+            && lastNetworkWakeStream === stream
+            && lastNetworkWakeReason === reason
+            && now >= lastNetworkWakeAt
+            && (now - lastNetworkWakeAt) < 300;
+          if (!isDuplicateWake) {
+            if (reason !== "resume-open") {
+              lastNetworkWakeStream = stream;
+              lastNetworkWakeReason = reason;
+              lastNetworkWakeAt = now;
+            }
+            // SharedWorker 与主线程分属独立模块实例，收不到主线程 connectionProbe 的 recoveryVersion，
+            // 因此不能透传 deferOpen:true 跳过 update()，直接由 Worker 侧按真实切网/恢复语义立即验活或重连。
+            stream?.noteNetworkChange?.({
+              reason,
+              online: true
+            });
+          }
+        }
+      } else if (data.type === "resume" && portOnline && hadStreamBeforeUpdate) {
+        stream?.noteResume?.();
+      }
+      if (portOnline && anyOnline && stream?.readyState === 1) {
+        port.postMessage({ type: "open", continuous: stream.hasContinuousCursor === true });
+      }
     }
   };
   port.onmessageerror = () => unsubscribe(port);

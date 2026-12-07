@@ -1889,6 +1889,163 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
       assert.equal(cdp.exceptions.length, 0, `手机宽度真实 index.html 验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
     });
 
+    await t.test("真实浏览器验收（网络探测）：手机端 Wi-Fi 切换与短暂波动保持输入焦点和模型菜单不中断，硬离线仍可编辑本地草稿", async () => {
+      cdp.exceptions.length = 0;
+      await cdp.eval(`(() => {
+        const p = document.getElementById("prompt");
+        p.focus();
+        p.value = "手机切网测试草稿";
+        p.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await waitFor(`document.activeElement?.id === "prompt" && document.getElementById("send")?.disabled === false`);
+
+      // 1) 模拟 Wi-Fi 切换瞬时 offline：进入宽限态，顶栏柔和显示“重连中…”，输入框不失焦、不禁用，发送按钮不闪烁锁死
+      await cdp.eval(`window.dispatchEvent(new Event("offline"))`);
+      const duringFluctuation = await waitFor(`(() => {
+        const indicator = document.getElementById("connection-state");
+        const prompt = document.getElementById("prompt");
+        const send = document.getElementById("send");
+        if (!indicator || indicator.textContent.trim() !== "重连中…") return null;
+        return {
+          text: indicator.textContent.trim(),
+          isPending: indicator.classList.contains("pending"),
+          isOnline: indicator.classList.contains("online"),
+          promptFocused: document.activeElement === prompt,
+          promptDisabled: prompt.disabled === true,
+          sendDisabled: send.disabled === true,
+          draftValue: prompt.value
+        };
+      })()`);
+      assert.equal(duringFluctuation.text, "重连中…");
+      assert.equal(duringFluctuation.isPending, true);
+      assert.equal(duringFluctuation.isOnline, false);
+      assert.equal(duringFluctuation.promptFocused, true, "短暂网络波动期间绝不能把输入框 blur 踢焦收起手机键盘");
+      assert.equal(duringFluctuation.promptDisabled, false, "短暂波动期间编辑框必须保持可编辑");
+      assert.equal(duringFluctuation.sendDisabled, false, "短暂波动宽限期内控件不得瞬间置灰跳闪");
+      assert.equal(duringFluctuation.draftValue, "手机切网测试草稿");
+
+      // 2) 打开模型菜单期间收到切网与 online 恢复事件：浮层保持打开不被强关，顶栏平滑恢复在线
+      await cdp.clickSelector("#model-button");
+      await waitFor(`document.getElementById("model-settings")?.hidden === false`);
+      await cdp.eval(`(() => {
+        window.dispatchEvent(new CustomEvent("elves-network-changed", {
+          detail: { transport: "cellular", connected: true, changed: true, reason: "route-change" }
+        }));
+        window.dispatchEvent(new Event("online"));
+      })()`);
+      const afterRecovery = await waitFor(`(() => {
+        const indicator = document.getElementById("connection-state");
+        const menu = document.getElementById("model-settings");
+        if (!indicator || !indicator.classList.contains("online")) return null;
+        return {
+          text: indicator.textContent.trim(),
+          menuStillOpen: menu?.hidden === false
+        };
+      })()`);
+      assert.equal(afterRecovery.menuStillOpen, true, "Wi-Fi 切换恢复期间不得强行关闭用户已打开的模型菜单");
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+      await waitFor(`document.getElementById("model-settings")?.hidden === true`);
+
+      // 3) 模拟持续离线超宽限后进入硬离线：编辑框仍保持可编辑草稿不踢焦、文案准确、联机浮层干净收起，仅发送按钮禁用
+      await cdp.clickSelector("#model-button");
+      await waitFor(`document.getElementById("model-settings")?.hidden === false`);
+      const hardOffline = await cdp.eval(`(async () => {
+        const conn = await import("/features/session/connection.js");
+        const prompt = document.getElementById("prompt");
+        prompt.focus();
+        conn.setConnection(false);
+        const send = document.getElementById("send");
+        const indicator = document.getElementById("connection-state");
+        const modelMenu = document.getElementById("model-settings");
+        const pasteRes = await prompt.handleContextMenuPaste?.({ snapshot: null });
+        return {
+          promptFocused: document.activeElement === prompt,
+          promptDisabled: prompt.disabled === true,
+          placeholder: prompt.placeholder || prompt.dataset.placeholder || "",
+          sendDisabled: send.disabled === true,
+          sendTitle: send.title || "",
+          indicatorText: indicator?.textContent?.trim() || "",
+          modelMenuHidden: modelMenu?.hidden === true,
+          offlinePasteDelegatedToTextMenu: pasteRes?.handled === false
+        };
+      })()`);
+      assert.equal(hardOffline.promptFocused, true, "硬离线时仍不得踢掉输入焦点收起键盘");
+      assert.equal(hardOffline.promptDisabled, false, "硬离线时仍应允许继续编辑本地草稿");
+      assert.match(hardOffline.placeholder, /连接已中断，可继续编辑草稿/);
+      assert.equal(hardOffline.sendDisabled, true, "硬离线时必须禁用联机发送按钮");
+      assert.equal(hardOffline.sendTitle, "连接中断，恢复连接后可发送");
+      assert.equal(hardOffline.indicatorText, "连接中断 · 自动重连");
+      assert.equal(hardOffline.modelMenuHidden, true, "进入硬离线后应干净收起联机浮层，避免残留僵尸菜单");
+      assert.equal(hardOffline.offlinePasteDelegatedToTextMenu, true, "硬离线右键粘贴应放行给原生纯文本剪贴板路径");
+
+      // 4) 第 2 轮回归（P1-2）：硬离线状态下存在真实活跃审批卡片（composer-focus）时，在编辑框持续输入草稿绝不触发 blur 踢焦
+      try {
+        mock.pushEvent({
+          method: "remote/requestsChanged",
+          params: {
+            threadId: "thread-parent-1",
+            requestsEpoch: "req-epoch-r2",
+            requests: [
+              {
+                id: "req-r2-1",
+                method: "item/commandExecution/requestApproval",
+                params: {
+                  threadId: "thread-parent-1",
+                  turnId: "turn-r2-1",
+                  itemId: "item-r2-1",
+                  command: "echo test"
+                }
+              }
+            ]
+          }
+        });
+        await waitFor(`document.querySelector(".composer-dock-stage")?.classList.contains("has-active-approval") === true`);
+        await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerType: "touch" }));
+          p.focus();
+        })()`);
+        await waitFor(`document.querySelector(".composer-dock-stage")?.classList.contains("is-approval-collapsed") === true`);
+        const hardOfflineApprovalTyping = await cdp.eval(`(() => {
+          const dock = document.querySelector(".composer-dock-stage");
+          const form = document.getElementById("composer");
+          const prompt = document.getElementById("prompt");
+          prompt.focus();
+          prompt.value = "离线审批期间持续打字草稿";
+          prompt.dispatchEvent(new Event("input", { bubbles: true }));
+          return {
+            promptFocused: document.activeElement === prompt,
+            approvalCollapsed: dock?.classList.contains("is-approval-collapsed") === true,
+            composerCompacted: form?.classList.contains("is-compact-for-approval") === true,
+            draftValue: prompt.value
+          };
+        })()`);
+        assert.equal(hardOfflineApprovalTyping.promptFocused, true, "硬离线且处于审批 composer-focus 时持续输入草稿绝不能触发 prompt.blur() 踢焦");
+        assert.equal(hardOfflineApprovalTyping.approvalCollapsed, true, "硬离线刷新 composer 时应保持审批收起态 composer-focus");
+        assert.equal(hardOfflineApprovalTyping.composerCompacted, false, "硬离线刷新 composer 时不得压扁编辑区");
+        assert.equal(hardOfflineApprovalTyping.draftValue, "离线审批期间持续打字草稿");
+      } finally {
+        mock.pushEvent({
+          method: "remote/requestsChanged",
+          params: {
+            threadId: "thread-parent-1",
+            requestsEpoch: "req-epoch-r2-clear",
+            requests: []
+          }
+        });
+        await cdp.eval(`(async () => {
+          const conn = await import("/features/session/connection.js");
+          conn.setConnection(true);
+          const p = document.getElementById("prompt");
+          p.value = "";
+          p.dispatchEvent(new Event("input", { bubbles: true }));
+        })()`);
+        await waitFor(`document.querySelector(".composer-dock-stage")?.classList.contains("has-active-approval") === false`);
+      }
+      assert.equal(cdp.exceptions.length, 0, `手机端网络波动真实浏览器验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+    });
+
     await t.test("真实浏览器验收（UI-006）：Codex 与 Claude 输入 /open item、/openItem、内联标签边界、Esc 退格恢复与插入防复弹", async () => {
       cdp.exceptions.length = 0;
       const claudeThreadId = "claude-11111111-2222-3333-4444-555555555555";

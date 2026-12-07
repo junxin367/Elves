@@ -118,6 +118,12 @@ public final class MainActivity extends Activity {
     private AmbientLightController ambientLight;
     private int ambientLightSubscriptions;
     private String ambientLightOrigin;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private Runnable pendingNetworkDispatch;
+    private boolean networkBaselineReady;
+    private volatile long lastObservedNetworkHandle = -1L;
+    private volatile String lastObservedNetworkTransport = "unknown";
+    private volatile boolean lastObservedNetworkConnected = true;
     private long ambientLightGeneration;
 
     @Override
@@ -1142,6 +1148,7 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         NotificationService.setAppVisible(notificationVisibility, true);
+        registerNetworkMonitor();
         diagnostic("native.lifecycle", DiagnosticsPolicy.fields(
             "phase", "start", "visible", true, "network", diagnosticsNetwork()));
     }
@@ -1183,6 +1190,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        unregisterNetworkMonitor();
         diagnostic("native.lifecycle", DiagnosticsPolicy.fields("phase", "stop", "visible", false));
         NotificationService.setAppVisible(notificationVisibility, false);
         super.onStop();
@@ -1635,6 +1643,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        unregisterNetworkMonitor();
         invalidateBrowser();
         diagnostic("native.lifecycle", DiagnosticsPolicy.fields("phase", "destroy"));
         NotificationService.setAppVisible(notificationVisibility, false);
@@ -2025,20 +2034,168 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private static final class NetworkSnapshot {
+        final long handle;
+        final boolean connected;
+        final String transport;
+
+        NetworkSnapshot(long handle, boolean connected, String transport) {
+            this.handle = handle;
+            this.connected = connected;
+            this.transport = transport;
+        }
+    }
+
+    // 监听 Android 默认网络切换（Wi-Fi ↔ 蜂窝 / 双 Wi-Fi AP 漫游）：
+    // WebView 在网络接口切换时往往不会触发浏览器 offline/online，且旧 TCP 容易进入半开静默；
+    // 通过 250ms 合并窗口（不因高频 onCapabilitiesChanged 无限推迟）按单次采样快照比对活跃网络句柄与传输类型变化，
+    // 跨后台切回前台时亦保留旧基线以第一时间补发切网探测，并唤醒后台通知流。
+    private void registerNetworkMonitor() {
+        if (networkCallback != null) return;
+        try {
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            if (manager == null) return;
+            boolean hadBaseline = networkBaselineReady;
+            if (!hadBaseline) {
+                NetworkSnapshot initial = readNetworkSnapshot(manager);
+                if (initial != null) {
+                    lastObservedNetworkHandle = initial.handle;
+                    lastObservedNetworkTransport = initial.transport;
+                    lastObservedNetworkConnected = initial.connected;
+                    networkBaselineReady = true;
+                }
+            }
+            ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(android.net.Network network) {
+                    scheduleNetworkChangeDispatch();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(
+                    android.net.Network network,
+                    NetworkCapabilities capabilities
+                ) {
+                    // 仅当传输类型可能变化时调度，避免纯信号强度波动频繁触发主线程任务。
+                    String transport = transportForCapabilities(capabilities);
+                    if (!transport.equals(lastObservedNetworkTransport)
+                        || network.getNetworkHandle() != lastObservedNetworkHandle) {
+                        scheduleNetworkChangeDispatch();
+                    }
+                }
+
+                @Override
+                public void onLost(android.net.Network network) {
+                    scheduleNetworkChangeDispatch();
+                }
+            };
+            manager.registerDefaultNetworkCallback(callback);
+            networkCallback = callback;
+            // 后台停留期间网络已切换时，回到前台立即比对旧基线并通知 WebView 穿透 resume 20s 宽限主动验活。
+            if (hadBaseline) {
+                scheduleNetworkChangeDispatch();
+            }
+        } catch (RuntimeException ignored) {
+            networkCallback = null;
+        }
+    }
+
+    private void unregisterNetworkMonitor() {
+        if (pendingNetworkDispatch != null) {
+            mainHandler.removeCallbacks(pendingNetworkDispatch);
+            pendingNetworkDispatch = null;
+        }
+        ConnectivityManager.NetworkCallback callback = networkCallback;
+        networkCallback = null;
+        if (callback == null) return;
+        try {
+            ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+            if (manager != null) manager.unregisterNetworkCallback(callback);
+        } catch (RuntimeException ignored) { }
+    }
+
+    private void scheduleNetworkChangeDispatch() {
+        mainHandler.post(() -> {
+            if (networkCallback == null || isFinishing()) return;
+            // 固定 250ms 合并窗口：既合并 onLost+onAvailable，又不被高频 onCapabilitiesChanged 无限推迟。
+            if (pendingNetworkDispatch != null) return;
+            Runnable task = () -> {
+                pendingNetworkDispatch = null;
+                if (networkCallback == null || isFinishing()) return;
+                dispatchObservedNetworkChange();
+            };
+            pendingNetworkDispatch = task;
+            mainHandler.postDelayed(task, 250L);
+        });
+    }
+
+    private void dispatchObservedNetworkChange() {
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        if (manager == null) return;
+        NetworkSnapshot snapshot = readNetworkSnapshot(manager);
+        if (snapshot == null) return;
+        boolean changed = snapshot.handle != lastObservedNetworkHandle
+            || snapshot.connected != lastObservedNetworkConnected
+            || !snapshot.transport.equals(lastObservedNetworkTransport);
+        if (!changed) return;
+        lastObservedNetworkHandle = snapshot.handle;
+        lastObservedNetworkConnected = snapshot.connected;
+        lastObservedNetworkTransport = snapshot.transport;
+        String reason = snapshot.connected ? "route-change" : "offline";
+        diagnostic("native.network", DiagnosticsPolicy.fields(
+            "network", snapshot.transport,
+            "reason", reason,
+            "online", snapshot.connected
+        ));
+        NotificationService.onNetworkChanged(snapshot.connected ? snapshot.handle : -1L);
+        WebView view = webView;
+        if (view != null && pageReady) {
+            try {
+                JSONObject detail = new JSONObject()
+                    .put("transport", snapshot.transport)
+                    .put("connected", snapshot.connected)
+                    .put("changed", true)
+                    .put("reason", reason);
+                String script = "window.dispatchEvent(new CustomEvent('elves-network-changed',{detail:"
+                    + detail.toString() + "}))";
+                view.evaluateJavascript(script, null);
+            } catch (JSONException | RuntimeException ignored) { }
+        }
+    }
+
+    private NetworkSnapshot readNetworkSnapshot(ConnectivityManager manager) {
+        try {
+            android.net.Network active = manager.getActiveNetwork();
+            if (active == null) {
+                return new NetworkSnapshot(-1L, false, "none");
+            }
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(active);
+            return new NetworkSnapshot(
+                active.getNetworkHandle(),
+                true,
+                transportForCapabilities(capabilities)
+            );
+        } catch (SecurityException ignored) {
+            return null;
+        }
+    }
+
+    private static String transportForCapabilities(NetworkCapabilities capabilities) {
+        if (capabilities == null) return "unknown";
+        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return "vpn";
+        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
+        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "cellular";
+        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "ethernet";
+        return "other";
+    }
+
     private String diagnosticsNetwork() {
         try {
             ConnectivityManager manager = getSystemService(ConnectivityManager.class);
             if (manager == null) return "unknown";
-            android.net.Network network = manager.getActiveNetwork();
-            if (network == null) return "none";
-            NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
-            if (capabilities == null) return "unknown";
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return "vpn";
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "cellular";
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "ethernet";
-            return "other";
-        } catch (SecurityException ignored) {
+            NetworkSnapshot snapshot = readNetworkSnapshot(manager);
+            return snapshot != null ? snapshot.transport : "unknown";
+        } catch (RuntimeException ignored) {
             return "unknown";
         }
     }

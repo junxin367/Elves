@@ -28719,15 +28719,15 @@ test("会话存在后台任务时点亮对应编辑框强调色发光描边，�
   assert.equal(ctx.withBackgroundTaskPlaceholder("", true), "");
   hasTasks = true;
   Object.assign(ctx, { readOnly: false, compacting: false, goalMode: false, active: false, backend: "codex" });
-  for (const [reason, patch] of [
-    ["断线", { connected: false }],
-    ["新建会话", { connected: true, creating: true }],
-    ["会话切换未加载完", { connected: true, creating: false, selectedId: "t-2" }],
+  for (const [reason, patch, expectedPlaceholder] of [
+    ["断线", { connected: false }, "连接已中断，可继续编辑草稿，恢复连接后发送…"],
+    ["新建会话", { connected: true, creating: true }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
+    ["会话切换未加载完", { connected: true, creating: false, selectedId: "t-2" }, "给 Codex 发送消息，输入 / 选择命令或 Skill…"],
   ]) {
     Object.assign(ctx, patch);
     ctx.syncBackgroundUi();
     assert.equal(composerClasses.has("has-background-tasks"), false, `${reason} 时应熄灭描边`);
-    assert.equal(promptEl.placeholder, "给 Codex 发送消息，输入 / 选择命令或 Skill…", `${reason} 时应恢复原提示`);
+    assert.equal(promptEl.placeholder, expectedPlaceholder, `${reason} 时应恢复对应原提示`);
   }
 
   // 2. sessionMenu.hasBackgroundTasks() 在主视图与 covered 侧边视图间各自独立，且防止断线/切换前旧快照复燃

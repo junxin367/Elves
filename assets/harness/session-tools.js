@@ -1299,14 +1299,29 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       if (liveActive()) scheduleLive(livePending ? 350 : liveInterval);
     }
   }
+  let offlineStopTimer = null;
+  function clearOfflineStopTimer() {
+    if (offlineStopTimer !== null) {
+      clearTimeout(offlineStopTimer);
+      offlineStopTimer = null;
+    }
+  }
   function resumeLive() {
+    clearOfflineStopTimer();
     suspended = false;
     if (liveActive()) scheduleLive(0, true);
     else stopLive();
   }
   function visibilityChanged() { if (document.hidden) stopLive(); else resumeLive(); }
-  function pageHidden() { suspended = true; stopLive(); }
-  function networkOffline() { stopLive(); }
+  function pageHidden() { clearOfflineStopTimer(); suspended = true; stopLive(); }
+  // 手机端 Wi-Fi 切换常触发短于 1s 的瞬时 offline；防抖 1.2s，避免正在查看文件变更时被立即中止读取。
+  function networkOffline() {
+    if (offlineStopTimer !== null) return;
+    offlineStopTimer = setTimeout(() => {
+      offlineStopTimer = null;
+      if (!disposed && globalThis.navigator?.onLine === false) stopLive();
+    }, 1200);
+  }
   function selectionChanged() {
     if (!liveActive() || readingSelection()) return;
     if (deferredList) {
@@ -2672,6 +2687,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       saveCurrentView(true);
       disposed = true; opened = false; detailVisible = false; ++changesEpoch; ++detailEpoch;
       clearActiveLongPresses();
+      clearOfflineStopTimer();
       changesController?.abort(); detailController?.abort();
       for (const controller of controllers) controller.abort();
       clearTimeout(pageExitTimer); clearTimeout(detailExitTimer); restoreInert();

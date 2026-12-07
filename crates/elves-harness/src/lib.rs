@@ -7280,6 +7280,7 @@ async fn stream_websocket_events(
     // 通过单调 seq 隔离同名 req_id 复用防串包，有界通道防内存堆积，>=4 KiB 支持 6 字节头二进制 gzip，超限回 413 引导改走 HTTP。
     let mut inflight_rpc = AbortMapGuard(HashMap::new());
     let mut next_rpc_seq: u64 = 0;
+    let mut last_ping_at: Option<tokio::time::Instant> = None;
     let (rpc_tx, mut rpc_rx) = tokio::sync::mpsc::channel::<(String, u64, WsOutboundFrame)>(64);
     let heartbeat = tokio::time::sleep(Duration::from_secs(15));
     tokio::pin!(heartbeat);
@@ -7354,6 +7355,61 @@ async fn stream_websocket_events(
                     Some(Ok(WebSocketMessage::Text(text))) => {
                         if let Ok(frame) = serde_json::from_str::<Value>(&text) {
                             match frame["type"].as_str() {
+                                Some("ping") => {
+                                    // 手机端 Wi-Fi 切换或半开静默探测：轻量应用层 ping 立即回复 remote/pong 并校验授权状态，
+                                    // 不进入事件序号或日志、不阻塞业务锁；单连接按 250ms 最小间隔节流（前端另有 1000ms 间隔/延迟补发留 4 倍余量），
+                                    // 既防止高频 ping 放大磁盘 stat 与全局 auth 锁争用，又杜绝节流误杀健康探测。
+                                    let now = tokio::time::Instant::now();
+                                    if last_ping_at.is_some_and(|prev| {
+                                        now.saturating_duration_since(prev)
+                                            < Duration::from_millis(250)
+                                    }) {
+                                        continue 'ws_loop;
+                                    }
+                                    last_ping_at = Some(now);
+                                    if !controller.device_active(&id).await {
+                                        let _ = socket
+                                            .send(WebSocketMessage::Text(
+                                                r#"{"method":"remote/unauthorized"}"#.into(),
+                                            ))
+                                            .await;
+                                        close("authorization_inactive", None);
+                                        let _ = socket.close().await;
+                                        break 'ws_loop;
+                                    }
+                                    if !controller.accepting_requests() {
+                                        let _ = socket
+                                            .send(WebSocketMessage::Text(
+                                                r#"{"method":"remote/disconnected"}"#.into(),
+                                            ))
+                                            .await;
+                                        close("server_stopped", None);
+                                        let _ = socket.close().await;
+                                        break 'ws_loop;
+                                    }
+                                    let ping_id = frame["id"]
+                                        .as_str()
+                                        .filter(|s| {
+                                            !s.is_empty()
+                                                && s.len() <= 64
+                                                && s.bytes().all(|b| b.is_ascii_graphic())
+                                        });
+                                    let pong = match ping_id {
+                                        Some(pid) => json!({ "method": "remote/pong", "id": pid }),
+                                        None => json!({ "method": "remote/pong" }),
+                                    };
+                                    if socket
+                                        .send(WebSocketMessage::Text(pong.to_string().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        close("send_failed", None);
+                                        break 'ws_loop;
+                                    }
+                                    heartbeat.as_mut().reset(
+                                        tokio::time::Instant::now() + Duration::from_secs(15),
+                                    );
+                                }
                                 Some("rpcCancel") => {
                                     if let Some(req_id) = frame["id"].as_str()
                                         && let Some((_, handle, cancelled)) =
@@ -21966,6 +22022,23 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let ready: Value =
             serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(ready["method"], "remote/streamReady");
+        assert_eq!(ready["pingSupported"], true);
+
+        // 轻量应用层 ping/pong 探测：立刻回带同 id 的 remote/pong；500ms 内连续重复 ping 被静默节流且不中断后续 RPC。
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "ping", "id": "probe-1" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let pong_reply: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(pong_reply["method"], "remote/pong");
+        assert_eq!(pong_reply["id"], "probe-1");
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "ping", "id": "probe-throttled" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
 
         ws.send(tokio_tungstenite::tungstenite::Message::Text(
             json!({

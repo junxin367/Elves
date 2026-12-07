@@ -13,6 +13,7 @@ const WORKER_RESPONSE_TIMEOUT = 90000;
 const WATCH_INTERVAL = 5000;
 const TIMER_SUSPENSION = 30000;
 const RESUME_GRACE = 20000;
+const WORKER_OFFLINE_DEBOUNCE_MS = 1200;
 
 // 在静态导入期抢先记录页面切回可见代次（早于 page-lifecycle / side-panel 等业务监听），
 // 确保 SharedWorker 模式下回前台首个同步读请求必先通过 MessagePort FIFO 投递 { type: "resume" } 再投递 { type: "rpc" }。
@@ -36,8 +37,15 @@ function sharedStream() {
   let closed = false;
   let fallback = null;
   let watchTimer = null;
+  let offlineTimer = null;
+  let explicitOffline = false;
+  let explicitOfflineAt = 0;
+  let explicitOnlineOverride = false;
+  let explicitOnlineOverrideAt = 0;
   let workerReady = false;
   let workerRpcSupported = false;
+  let workerNetworkChangeSupported = false;
+  let workerContinuousCursor = false;
   let lastResumeVersion = visibleResumeVersion;
   let syncedChannelConfig = false;
   const stopConfiguration = observeChannelConfiguration((channels, meta) => {
@@ -66,21 +74,24 @@ function sharedStream() {
     : (typeof DOMException === "function"
       ? new DOMException(String(reason || "请求已取消"), "AbortError")
       : Object.assign(new Error(String(reason || "请求已取消")), { name: "AbortError" }));
-  const rejectPendingRpcs = reason => {
+  const rejectPendingRpcs = (reason, { cancelInWorker = false } = {}) => {
     if (!pendingRpcs.size) return;
     const error = Object.assign(new Error(reason || "SharedWorker WS 读通道已断开"), { wsTransportUnavailable: true });
-    const items = [...pendingRpcs.values()];
+    const items = [...pendingRpcs.entries()];
     pendingRpcs.clear();
-    for (const item of items) {
+    for (const [id, item] of items) {
+      if (cancelInWorker) {
+        try { port.postMessage({ type: "rpcCancel", id }); } catch {}
+      }
       if (item.signal && item.onAbort) item.signal.removeEventListener("abort", item.onAbort);
       item.reject(error);
     }
   };
   // PC / WebView2 / 侧边 iframe 在 SharedWorker 模式下通过 MessagePort 复用单一 /api/events/ws 承载只读查询，
-  // 断连、离线或回落直连时立即撤销桥接并把在途请求平滑回落 HTTP。
+  // 断连、离线（含离线防抖期）或回落直连时立即撤销桥接并把在途请求平滑回落 HTTP。
   const unregisterRpcBridge = typeof setReadOverWsBridge === "function"
     ? setReadOverWsBridge((action, payload, signal) => {
-      if (closed || fallback || !online || !workerRpcSupported || readyState !== READY_STATE.OPEN) {
+      if (closed || fallback || !online || offlineTimer != null || !workerRpcSupported || readyState !== READY_STATE.OPEN) {
         return Promise.resolve(null);
       }
       if (signal?.aborted) return Promise.reject(makeAbortError(signal.reason));
@@ -123,12 +134,97 @@ function sharedStream() {
     requestId, readyState, visible: !document.hidden, online: navigator.onLine !== false, ...fields
   });
   diagnostic("worker.create", { phase: "create" });
+  const enterOffline = (reason = "offline") => {
+    if (closed || fallback) return;
+    if (offlineTimer != null) {
+      clearTimeout(offlineTimer);
+      offlineTimer = null;
+    }
+    online = false;
+    clearTimeout(watchTimer);
+    watchTimer = null;
+    readyState = READY_STATE.CONNECTING;
+    workerContinuousCursor = false;
+    rejectPendingRpcs("网络已离线", { cancelInWorker: true });
+    post({ type: "network", online: false });
+    reportError({ type: "error", reason });
+  };
+  const scheduleOffline = (reason = "offline", { explicit = false } = {}) => {
+    if (closed || fallback) return;
+    if (explicit) explicitOffline = true;
+    stream.onfluctuation?.({ reason });
+    if (offlineTimer != null) return;
+    offlineTimer = setTimeout(() => {
+      offlineTimer = null;
+      if (closed || fallback) return;
+      if (!explicitOffline && navigator.onLine !== false) {
+        stream.noteNetworkChange({ reason: "online", online: true });
+        return;
+      }
+      enterOffline(reason);
+    }, WORKER_OFFLINE_DEBOUNCE_MS);
+  };
   const stream = {
     get transport() { return fallback ? "fallback" : "shared-worker"; },
     onopen: null,
     onmessage: null,
     onerror: null,
+    onfluctuation: null,
     get readyState() { return fallback ? fallback.readyState : readyState; },
+    get hasContinuousCursor() { return fallback ? fallback.hasContinuousCursor === true : workerContinuousCursor; },
+    noteNetworkChange(options = {}) {
+      if (closed) return;
+      if (fallback) {
+        fallback.noteNetworkChange?.(options);
+        return;
+      }
+      const requestedOffline = options.online === false
+        || (options.online === undefined && navigator.onLine === false);
+      if (requestedOffline) {
+        explicitOnlineOverride = false;
+        explicitOnlineOverrideAt = 0;
+        const isExplicit = options.online === false && options.explicit !== false;
+        if (isExplicit) {
+          explicitOffline = true;
+          explicitOfflineAt = Date.now();
+        }
+        if (options.immediate === true) {
+          enterOffline(options.reason || "offline");
+        } else {
+          scheduleOffline(options.reason || "offline", { explicit: isExplicit });
+        }
+        return;
+      }
+      // 仍处于离线防抖或显式原生离线且非权威/已证实恢复（如 15s 轮询或未经 HTTP 证实的 manual）时，
+      // 保留防抖落地与显式离线，绝不误清计时器或写脏 explicitOnlineOverride 引发纯离线无限重连。
+      if ((options.reason === "poll" || options.reason === "manual")
+          && (explicitOffline || (offlineTimer != null && navigator.onLine === false))) {
+        return;
+      }
+      explicitOffline = false;
+      explicitOfflineAt = 0;
+      if (navigator.onLine === false && ["online", "route-change", "resume-open"].includes(options.reason || "route-change")) {
+        explicitOnlineOverride = true;
+        explicitOnlineOverrideAt = Date.now();
+      } else if (navigator.onLine !== false) {
+        explicitOnlineOverride = false;
+        explicitOnlineOverrideAt = 0;
+      }
+      if (offlineTimer != null) {
+        clearTimeout(offlineTimer);
+        offlineTimer = null;
+      }
+      lastResumeVersion = Math.max(lastResumeVersion, visibleResumeVersion);
+      online = true;
+      const now = Date.now();
+      graceUntil = now + RESUME_GRACE;
+      startedAt = lastWatchAt = now;
+      // 兼容升级过渡期仍存活的旧版 elves-events-v4 SharedWorker：旧 worker 未声明 networkChange:true 时回落发送 resume。
+      post(workerNetworkChangeSupported
+        ? { type: "network-change", online: true, reason: options.reason || "route-change", deferOpen: options.deferOpen === true }
+        : { type: "resume", online: true });
+      if (!closed && !fallback && !document.hidden && online && watchTimer === null) watchTimer = setTimeout(watch, WATCH_INTERVAL);
+    },
     close() {
       if (closed) return;
       closed = true;
@@ -144,13 +240,15 @@ function sharedStream() {
     stopConfiguration();
     clearTimeout(watchTimer);
     watchTimer = null;
+    clearTimeout(offlineTimer);
+    offlineTimer = null;
     try { port.postMessage({ type: "unsubscribe" }); } catch {}
     worker.onerror = null;
     port.onmessage = null;
     port.onmessageerror = null;
     try { port.close(); } catch {}
     window.removeEventListener("offline", offline);
-    window.removeEventListener("online", restore);
+    window.removeEventListener("online", handleOnline);
     window.removeEventListener("pagehide", stream.close);
     document.removeEventListener("visibilitychange", visibility);
   };
@@ -173,6 +271,7 @@ function sharedStream() {
     };
     fallback.onmessage = event => { if (!closed) stream.onmessage?.(event); };
     fallback.onerror = event => { if (!closed) stream.onerror?.(event); };
+    fallback.onfluctuation = event => { if (!closed) stream.onfluctuation?.(event); };
     reportError(event);
   };
   const post = message => {
@@ -200,24 +299,49 @@ function sharedStream() {
     }
     if (!fallback && !closed) watchTimer = setTimeout(watch, WATCH_INTERVAL);
   };
+  // 与直连通道一致对瞬时 offline 做 1.2s 防抖：手机切网闪断时不立即杀掉在途 RPC 或取消 Worker 订阅；
+  // 若原生权威联网刚在 1500ms 保护窗内覆盖滞后的 navigator.onLine=false，不让旧网卡滞后 window.offline 破坏新连接。
   const offline = () => {
-    online = false;
-    clearTimeout(watchTimer);
-    watchTimer = null;
-    readyState = READY_STATE.CONNECTING;
-    rejectPendingRpcs("网络已离线");
-    post({ type: "network", online: false });
-    reportError({ type: "error", reason: "offline" });
+    const now = Date.now();
+    if (explicitOnlineOverride && now >= explicitOnlineOverrideAt && (now - explicitOnlineOverrideAt) < 1500) {
+      return;
+    }
+    explicitOnlineOverride = false;
+    explicitOnlineOverrideAt = 0;
+    scheduleOffline("offline");
+  };
+  const handleOnline = () => {
+    if (closed || fallback) return;
+    const now = Date.now();
+    // 对称保护窗：Android 原生刚在 1500ms 内宣告断网时，忽略滞后 window.online 避免提前撤销 1.2s 防抖。
+    if (explicitOffline && now >= explicitOfflineAt && (now - explicitOfflineAt) < 1500) return;
+    stream.noteNetworkChange({ reason: "online", online: true });
   };
   const restore = () => {
     if (closed || fallback) return;
     lastResumeVersion = Math.max(lastResumeVersion, visibleResumeVersion);
-    online = navigator.onLine !== false;
+    if (explicitOnlineOverride && navigator.onLine !== false) {
+      explicitOnlineOverride = false;
+      explicitOnlineOverrideAt = 0;
+    }
+    // 与 channels.js resume() 对称：经手动/HTTP 在滞后 navigator.onLine=false 下恢复在线后，
+    // 切换标签页回前台不得因滞后 navigator.onLine 误踢离线。
+    const nowOnline = !explicitOffline && (explicitOnlineOverride || navigator.onLine !== false);
+    if (!nowOnline) {
+      // 防抖期内切回前台且仍离线：保留既有 offlineTimer 自然落地，或已离线时维持离线，绝不清掉防抖留下假 OPEN 死锁。
+      if (online && offlineTimer == null) enterOffline("offline");
+      return;
+    }
+    if (offlineTimer != null) {
+      clearTimeout(offlineTimer);
+      offlineTimer = null;
+    }
+    online = true;
     const now = Date.now();
     graceUntil = now + RESUME_GRACE;
     diagnostic("worker.resume", { phase: "resume", reason: "page-resume", delayMs: RESUME_GRACE });
     startedAt = lastWatchAt = now;
-    post({ type: "resume", online });
+    post({ type: "resume", online: true });
     if (!closed && !fallback && !document.hidden && online && watchTimer === null) watchTimer = setTimeout(watch, WATCH_INTERVAL);
   };
   const visibility = () => {
@@ -239,6 +363,7 @@ function sharedStream() {
     lastActivityAt = Date.now();
     if (event.data?.type === "ready") {
       if (event.data.rpc === true) workerRpcSupported = true;
+      if (event.data.networkChange === true) workerNetworkChangeSupported = true;
       return;
     }
     if (event.data?.type === "rpcResult" && typeof event.data.id === "string") {
@@ -258,7 +383,9 @@ function sharedStream() {
       return;
     }
     if (event.data?.type === "open") {
-      if (!online || readyState === READY_STATE.OPEN) return;
+      if (!online) return;
+      workerContinuousCursor = event.data.continuous === true;
+      if (readyState === READY_STATE.OPEN) return;
       readyState = READY_STATE.OPEN;
       errorReported = false;
       diagnostic("worker.open", { phase: "open" });
@@ -266,8 +393,15 @@ function sharedStream() {
     } else if (event.data?.type === "event") {
       if (!online) return;
       stream.onmessage?.({ data: event.data.data });
+    } else if (event.data?.type === "cursor") {
+      if (!online) return;
+      workerContinuousCursor = event.data.continuous === true;
+    } else if (event.data?.type === "fluctuation") {
+      if (!online) return;
+      stream.onfluctuation?.({ type: "fluctuation", reason: event.data.reason });
     } else if (event.data?.type === "error") {
       readyState = READY_STATE.CONNECTING;
+      workerContinuousCursor = false;
       rejectPendingRpcs(event.data.reason || "SharedWorker 事件流断开");
       reportError({ type: "error", reason: event.data.reason, originalEvent: event });
     } else if (event.data?.type === "closed") {
@@ -283,7 +417,7 @@ function sharedStream() {
     throw error;
   }
   window.addEventListener("offline", offline);
-  window.addEventListener("online", restore);
+  window.addEventListener("online", handleOnline);
   window.addEventListener("pagehide", stream.close);
   document.addEventListener("visibilitychange", visibility);
   if (!document.hidden && online) watchTimer = setTimeout(watch, WATCH_INTERVAL);
