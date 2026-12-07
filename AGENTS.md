@@ -15,6 +15,7 @@
 - 默认工具：运行项目代码、脚本、构建、测试、依赖安装、服务启动和 Git 操作（含提交前核对作者与提交者身份）时，一律使用 Windows 宿主机上安装的工具。只有用户在当前对话中明确要求，或本文件明确要求在目标 WSL 内执行时（如下文 Claude、Antigravity 的 WSL 实例测试与官方信息获取），才使用 WSL 中的 Linux 工具。
 - 例外：为查看、搜索、文本处理和路径转换执行的命令（如 `ls`、`rg`、`sed`、`find`、`wslpath`）可直接使用当前 shell 自带的命令。
 - 写法：WSL 中（环境变量 `WSL_DISTRO_NAME` 非空）程序用 `cmd.exe /c <命令>`；参数含 `&`、`|`、`<`、`>`、`^`、`%` 时，改为直接调用 `.exe` 完整路径，路径用 `cmd.exe /c where <命令>` 查出后经 `wslpath -u` 转换。`.ps1` 脚本在脚本所在目录执行 `powershell.exe -NoProfile -File <脚本>`。仓库内文件用相对路径和 `/`，给 Windows 程序传绝对路径时用 `wslpath -w` 转换。
+- 防挂起（非交互调用）：调用 Windows `git.exe` 一律带 `--no-pager`（或 `-c core.pager=cat`）并重定向 `< /dev/null`，其他非交互 Windows `.exe` / `cmd.exe` / `powershell.exe` 同样附加 `< /dev/null`，防止在 WSL PTY 下拉起分页器或阻塞等待标准输入（如 `"$WIN_GIT" --no-pager branch --show-current < /dev/null`）。不得将多条命令用 `&&` 拼进单次 `cmd.exe /c "..."`；Git 查询、状态核对与提交等短命令必须设置超时提醒，超时无输出立即终止排查，不得长时间空等。
 - 仓库位置：WSL 下仓库必须位于 `/mnt/<盘符>/` 下；位于 `~/` 等 WSL 文件系统时，`cmd.exe` 的工作目录会退回 `C:\Windows`，此时停止并向用户确认。
 - 禁止：不擅自安装 Linux 版工具链，不擅自修改 `/etc/wsl.conf` 和 `.wslconfig`。宿主机工具不可用或执行失败时，如实报告缺失的工具和实际报错，不改用 WSL 中的同名工具。
 
