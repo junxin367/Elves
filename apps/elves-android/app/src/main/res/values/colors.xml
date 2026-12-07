@@ -1,6 +1,6 @@
 <resources>
-    <!-- 用户指定 SVG 的画布背景色，需与品牌源文件和前景安全区域外的底色一致。 -->
-    <color name="launcher_background">#F6F4FA</color>
+    <!-- 与方案 A 深色主版（elves-logo.svg）深邃靛青底色一致，用于补齐 108dp 自适应图标 66dp 安全区域外围。 -->
+    <color name="launcher_background">#0B1026</color>
     <color name="login_background">#FFFFFF</color>
     <color name="login_text">#1F1F1F</color>
     <color name="login_muted">#7D7D7D</color>

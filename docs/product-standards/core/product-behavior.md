@@ -12,11 +12,11 @@
 
 ## 产品 logo 与图标
 
-产品统一使用用户提供的 `03-neon-separated.svg`，仓库唯一源文件为 `assets/harness/icons/elves-logo.svg`。网页、启动页及 README 直接使用 SVG；Windows 应用、托盘和安装程序使用多尺寸 ICO，PWA、Apple touch 及 Android 原生资源使用所需尺寸的 PNG。项目及 Codex、Claude 实例图标保留原值。
+产品采用**双主题星翼终端（方案 A）**纯矢量品牌标识：深色主版源文件为 `assets/harness/icons/elves-logo.svg`（深邃靛青），浅色配对源文件为 `assets/harness/icons/elves-logo-light.svg`（方案 A2 晴空琉璃）。网页工作区、Favicon、桌面启动页、关于页、独立代理管理器及 README 按当前浅/深主题自动切换对应 SVG；Windows 应用（`elves.exe` 与 `elves-manager.exe`）、托盘和安装程序的多尺寸 ICO，以及 PWA、Apple touch 和 Android 桌面图标统一以深色主版为默认单图标源派生；Android 原生登录页（白色底）使用浅色配对版派生。项目及 Codex、Claude、Antigravity 实例图标保留原值。
 
-资源名称须反映实际用途：`elves-app-icon`、`elves-startup-logo`、`elves-about-logo`、`elves-pwa-192`、`elves-pwa-512`、`elves-apple-touch-icon`，以及 Android 的 `elves_login_logo`、`elves_launcher_foreground`、`elves_launcher_monochrome`。使用 `npm --prefix apps/elves-management run assets:brand` 从唯一 SVG 源重建派生资源，不手工修改各端副本。
+资源名称须反映实际用途：`elves-app-icon`（及代理管理器 `icon`）、`elves-startup-logo` / `elves-startup-logo-light`、`elves-about-logo` / `elves-about-logo-light`、`elves-pwa-192`、`elves-pwa-512`、`elves-apple-touch-icon`，以及 Android 的 `elves_login_logo`、`elves_launcher_foreground`、`elves_launcher_monochrome`。使用 `npm --prefix apps/elves-management run assets:brand` 从源 SVG 重建派生资源，不手工修改各端副本。
 
-Android 前景采用 75% 缩放，使原图约 78% 的图案在 108dp 画布内占约 63dp，保留 66dp 安全区域；背景色保持源 SVG 的 `#F6F4FA`，普通、圆形和单色图标共用这一边界。公开 SVG 与其他网页资源使用同一清单、MIME 和摘要校验。
+Android 前景采用去圆角底框并 75% 缩放的主图形，落在 108dp 画布的 66dp 安全区域内；背景色保持与深色主版一致的 `#0B1026`，普通、圆形和单色图标共用这一边界。公开 SVG 与其他网页资源使用同一清单、MIME 和摘要校验。
 
 ## 远程项目视图
 

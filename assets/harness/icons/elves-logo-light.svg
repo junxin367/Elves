@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img">
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FAFCFF"/><stop offset="52%" stop-color="#EFF4FF"/><stop offset="100%" stop-color="#E6E9FB"/></linearGradient>
+<linearGradient id="upper" x1="0.08" y1="0.05" x2="0.95" y2="0.95"><stop offset="0%" stop-color="#22D3EE"/><stop offset="46%" stop-color="#3B82F6"/><stop offset="100%" stop-color="#6366F1"/></linearGradient>
+<linearGradient id="lower" x1="0.1" y1="0.95" x2="0.9" y2="0.1"><stop offset="0%" stop-color="#818CF8"/><stop offset="54%" stop-color="#6366F1"/><stop offset="100%" stop-color="#4338CA"/></linearGradient>
+<linearGradient id="mid" x1="0" y1="0.5" x2="1" y2="0.5"><stop offset="0%" stop-color="#14B8A6"/><stop offset="100%" stop-color="#0EA5E9"/></linearGradient>
+</defs>
+<g id="bg-plate">
+<rect x="0" y="0" width="1024" height="1024" rx="224" fill="url(#bg)"/>
+<rect x="12" y="12" width="1000" height="1000" rx="212" fill="none" stroke="#C7D2FE" stroke-opacity="0.85" stroke-width="6"/>
+</g>
+<path id="mark-lower" d="M 264 662 L 500 662 L 664 498 C 686 476 722 476 744 498 L 764 518 C 784 538 784 570 764 590 L 584 770 C 564 790 538 800 510 800 L 264 800 C 231 800 204 773 204 740 L 204 722 C 204 689 231 662 264 662 Z" fill="url(#lower)"/>
+<path id="mark-fold" d="M 616 546 L 732 488 L 768 524 L 680 612 Z" fill="#312E81" opacity="0.2"/>
+<path id="mark-upper" d="M 264 224 L 510 224 C 538 224 564 234 584 254 L 774 444 C 802 472 802 518 774 546 L 748 572 C 728 592 696 592 676 572 L 500 362 L 264 362 C 231 362 204 335 204 302 L 204 284 C 204 251 231 224 264 224 Z" fill="url(#upper)"/>
+<path id="mark-mid" d="M 262 454 L 494 454 C 510 454 525 460 536 472 L 566 502 C 572 508 572 518 566 524 L 536 554 C 525 566 510 572 494 572 L 262 572 C 230 572 204 546 204 514 L 204 512 C 204 480 230 454 262 454 Z" fill="url(#mid)"/>
+<path id="mark-star" d="M 762 208 C 770 250 774 254 816 262 C 774 270 770 274 762 316 C 754 274 750 270 708 262 C 750 254 754 250 762 208 Z" fill="#4F46E5"/>
+</svg>

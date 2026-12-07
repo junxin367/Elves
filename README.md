@@ -1,6 +1,12 @@
 # Elves
 
-<p align="center"><img src="assets/harness/icons/elves-logo.svg" alt="Elves 图标" width="128"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="assets/harness/icons/elves-logo-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/harness/icons/elves-logo.svg">
+    <img src="assets/harness/icons/elves-logo.svg" alt="Elves 图标" width="128">
+  </picture>
+</p>
 <p align="center">中文 · <a href="README_EN.md">English</a></p>
 
 **在一个工作区中使用 Codex、Claude，管理项目、会话和本地协议代理。**

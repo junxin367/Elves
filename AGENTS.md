@@ -86,7 +86,7 @@
 - 独立代理管理器固定三页结构（渠道管理、本地代理、上下文压缩），不提供会话管理页；会话删除由 Elves 工作区侧栏直接完成。
 - 各端设置与退出入口遵循[产品规范的主导航约定](docs/product-standards/core/product-behavior.md#统一左侧主导航)。
 - 快捷入口中文不能乱码；NSIS 编译必须使用 `/INPUTCHARSET UTF8`。
-- 产品 logo 以 `assets/harness/icons/elves-logo.svg` 为唯一源，网页和文档优先直接使用 SVG；原生图标用 `npm --prefix apps/elves-management run assets:brand` 生成，资源按实际用途命名。项目及 Codex、Claude 实例图标继续使用原有资源。
+- 产品 logo 以 `assets/harness/icons/elves-logo.svg`（深色主版）与 `assets/harness/icons/elves-logo-light.svg`（浅色配对）为源，网页、桌面界面与文档按当前主题自动切换 SVG；原生单图标（Windows ICO / PWA / Android 桌面图标默认使用深色主版）用 `npm --prefix apps/elves-management run assets:brand` 生成，资源按实际用途命名。项目及 Codex、Claude、Antigravity 实例图标继续使用原有资源。
 
 ## 协议代理和模型配置约束
 

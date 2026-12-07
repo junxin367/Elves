@@ -2,6 +2,7 @@
 
 import { isAndroidContainer, subscribeAndroidAmbientLight, syncAndroidSystemBars } from "../../platform.js";
 import { $, element } from "../../ui/dom.js";
+import { syncProductLogos } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
 import {
   ambientLightStatus, appearance, appearanceButtonColor, appearanceThemeColors,
@@ -272,6 +273,7 @@ export function applyAppearance(save = false) {
   for (const [name, value] of Object.entries(values)) root.style.setProperty(`--${name}`, value);
   if (themeChanged || appearanceTransition) settleAppearanceTransition(root);
   $('meta[name="theme-color"]')?.setAttribute("content", background);
+  syncProductLogos(appearance.theme);
   if (typeof syncAndroidSystemBars === "function") syncAndroidSystemBars(background);
   syncRemoteBackground();
   if (save) {
@@ -308,6 +310,7 @@ export function startAppearance() {
     const root = document.documentElement;
     root.dataset.theme = appearance.theme;
     root.style.colorScheme = appearance.theme;
+    syncProductLogos(appearance.theme);
     if (typeof syncAndroidSystemBars === "function") syncAndroidSystemBars(appearance.colors[appearance.theme]?.background);
   } else {
     applyAppearance(consumeRepairedThemeFallback());

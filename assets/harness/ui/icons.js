@@ -2,10 +2,33 @@
 
 import { element } from "./dom.js";
 
+export function productLogoSrc(theme) {
+  // 用户指定双主题品牌 Logo：浅色模式用 A2 晴空琉璃（elves-logo-light.svg），深色模式用方案 A 主版（elves-logo.svg）。
+  const resolved = theme === "light" || theme === "dark"
+    ? theme
+    : typeof document !== "undefined" && (document.documentElement?.dataset?.theme === "light" || document.documentElement?.dataset?.theme === "dark")
+      ? document.documentElement.dataset.theme
+      : typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches
+        ? "light"
+        : "dark";
+  return resolved === "light" ? "/icons/elves-logo-light.svg" : "/icons/elves-logo.svg";
+}
+
+export function syncProductLogos(theme) {
+  if (typeof document === "undefined") return;
+  const src = productLogoSrc(theme);
+  for (const node of document.querySelectorAll?.('img[data-brand-logo="elves"]') || []) {
+    if (node.getAttribute?.("src") !== src) node.src = src;
+  }
+  const favicon = document.querySelector?.('link#app-favicon[rel="icon"]');
+  if (favicon && favicon.getAttribute?.("href") !== src) favicon.setAttribute("href", src);
+}
+
 export function productLogo() {
-  // 用户指定产品标识直接使用 SVG；Codex、Claude 的实例图标仍沿用下方原有路径。
+  // 用户指定产品标识按当前主题切换深/浅双色 SVG；Codex、Claude、Antigravity 实例图标仍沿用下方原有路径。
   const node = element("img", "brand-mark");
-  node.src = "/icons/elves-logo.svg";
+  node.dataset.brandLogo = "elves";
+  node.src = productLogoSrc();
   node.alt = "";
   node.setAttribute("aria-hidden", "true");
   return node;

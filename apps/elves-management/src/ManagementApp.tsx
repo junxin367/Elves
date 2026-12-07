@@ -40,6 +40,7 @@ import "virtual:harness-ui-components.css";
 import "./components/harness/harness-bridge.css";
 import "./management.css";
 import elvesLogoUrl from "../../../assets/harness/icons/elves-logo.svg";
+import elvesLogoLightUrl from "../../../assets/harness/icons/elves-logo-light.svg";
 
 // 用户要求独立代理管理器删除会话管理，改为三页结构：渠道管理、本地代理、上下文压缩（恢复自定义上下文压缩功能）。
 type Page = "relay" | "localProxy" | "compaction";
@@ -769,7 +770,8 @@ export function App() {
     <div className={`shell ${theme}`}>
       <aside className="sidebar">
         <div className="brand">
-          <img className="brand-mark" src={elvesLogoUrl} alt="" aria-hidden="true" />
+          {/* 用户指定双主题品牌 Logo：浅色用 A2 晴空琉璃，深色用方案 A 主版。 */}
+          <img className="brand-mark" src={theme === "light" ? elvesLogoLightUrl : elvesLogoUrl} alt="" aria-hidden="true" />
           <div className="brand-copy">
             <div className="brand-title">Elves</div>
             <div className="brand-subtitle">代理管理器</div>
