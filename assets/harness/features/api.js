@@ -79,10 +79,14 @@ export async function api(path, body, id, signal, { resourcePriority = "foregrou
     const isReadOnlyMcpQuery = path === "/api/settings/mcp"
       && body && typeof body === "object" && !Array.isArray(body)
       && (body.action === "read" || body.action === "preview");
+    const isReadOnlySkillsQuery = path === "/api/settings/skills"
+      && body && typeof body === "object" && !Array.isArray(body)
+      && (body.action === "read" || body.action === "detail");
     isMutatingRequest = body !== undefined
       && !path.startsWith("/api/read/")
       && !isReadOnlySettingsQuery
       && !isReadOnlyMcpQuery
+      && !isReadOnlySkillsQuery
       && !workspaceReadEndpoint
       && !["/api/diagnostics", "/api/desktop/remote-access/status", "/api/desktop/remote-access/credentials"].includes(path)
       && !(path === "/api/settings/environments" && body?.force !== true);

@@ -4043,9 +4043,9 @@ body{font-weight:var(--ui-font-weight,400)}
 @media(hover:hover) and (pointer:fine){.mcp-inst-head:hover{background:var(--hover)}}
 .mcp-inst-head.is-error{opacity:.58}
 .mcp-inst-head>.ui-icon{width:16px;height:16px}
-:is(.mcp-inst-head,.mcp-inst-pill,.mcp-modal-inst-chip,.mcp-import-source-chip)>.ui-icon[data-backend=claude]{color:#d97757}
-:is(.mcp-inst-head,.mcp-inst-pill,.mcp-modal-inst-chip,.mcp-import-source-chip)>.ui-icon[data-backend=antigravity]{color:#3186ff}
-:is(.mcp-inst-head,.mcp-inst-pill,.mcp-modal-inst-chip,.mcp-import-source-chip)>.ui-icon[data-backend=codex]{color:var(--text)}
+:is(.mcp-inst-head,.mcp-inst-pill,.mcp-modal-inst-chip,.mcp-import-source-chip,.skill-detail-row-label)>.ui-icon[data-backend=claude]{color:#d97757}
+:is(.mcp-inst-head,.mcp-inst-pill,.mcp-modal-inst-chip,.mcp-import-source-chip,.skill-detail-row-label)>.ui-icon[data-backend=antigravity]{color:#3186ff}
+:is(.mcp-inst-head,.mcp-inst-pill,.mcp-modal-inst-chip,.mcp-import-source-chip,.skill-detail-row-label)>.ui-icon[data-backend=codex]{color:var(--text)}
 .mcp-inst-head-name{font-size:var(--control-font-size-sm,12px);font-weight:600;color:var(--text);line-height:1;max-width:96px;overflow:hidden;text-overflow:ellipsis}
 .mcp-inst-head-count{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:16px;padding:0 5px;border-radius:999px;background:color-mix(in srgb,var(--text) 6%,transparent);font-size:var(--menu-description-font-size,11px);font-weight:600;line-height:1;color:var(--muted);font-variant-numeric:tabular-nums}
 .mcp-inst-head-count.has-active{background:color-mix(in srgb,var(--accent-solid) 13%,transparent);color:var(--accent-text)}
@@ -4073,7 +4073,11 @@ body{font-weight:var(--ui-font-weight,400)}
 .mcp-table tbody tr.is-inactive .mcp-server-name{color:var(--text-secondary)}
 /* 不在 td 上设 overflow:hidden，确保 .is-sticky-left::after 右侧滚动阴影贯穿整张表格高度；文本省略由内部容器负责 */
 .mcp-table tbody td.mcp-cell-name{padding:11px 16px}
-.mcp-name-main{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:nowrap}
+.mcp-name-main{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:nowrap;overflow:hidden}
+.mcp-name-main>.ui-badge{flex-shrink:0}
+/* 仅针对 Skills 长目录标识（.skill-id-badge）启用截断，避免影响 MCP 传输协议徽章（stdio/http/sse），同时遵循 DESIGN.md #65 不越过列边界。 */
+.mcp-name-main>.ui-badge.skill-id-badge{display:block;flex:0 2 auto;min-width:0;max-width:140px;overflow:hidden;text-overflow:ellipsis;line-height:18px}
+.mcp-import-item-top>.ui-badge.skill-id-badge{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;line-height:18px}
 .mcp-status-dot{width:6px;height:6px;border-radius:50%;flex:0 0 6px;background:var(--muted);opacity:.55}
 .mcp-status-dot.is-active{background:var(--green);opacity:1}
 .mcp-status-dot.is-conflict{background:var(--warning);opacity:1}
@@ -4175,6 +4179,25 @@ body{font-weight:var(--ui-font-weight,400)}
 .mcp-preview-wsl-toggle{display:inline-flex;align-items:center;gap:6px;font-size:var(--control-font-size-sm,12px);color:var(--text-secondary);cursor:pointer;user-select:none}
 .mcp-code-preview{margin:0;padding:12px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--code);color:var(--text);font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:var(--control-font-size-sm,12px);line-height:1.6;overflow-x:auto;user-select:text;white-space:pre}
 
+/* 跨实例统一 Skills 扩展补充样式（复用 .mcp-* 矩阵、表头与弹窗容器） */
+.skill-desc-sub{font-family:inherit}
+.skill-modal-dialog{width:min(680px,calc(100vw - 32px))}
+.skill-modal-meta-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.skill-body-textarea{width:100%;min-height:220px;resize:vertical;line-height:1.55}
+.skill-extra-files-hint{display:flex;align-items:flex-start;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:color-mix(in srgb,var(--info) 8%,transparent);color:var(--text-secondary);font-size:var(--control-font-size-sm,12px);line-height:1.5}
+.skill-extra-files-hint[hidden]{display:none}
+.skill-extra-files-hint>.ui-icon{width:15px;height:15px;color:var(--info);flex-shrink:0;margin-top:2px}
+.skill-detail-section{display:flex;flex-direction:column;gap:6px}
+.skill-detail-list{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--composer-bg,var(--bg))}
+.skill-detail-row{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:var(--control-font-size-sm,12px)}
+.skill-detail-row-label{display:inline-flex;align-items:center;gap:6px;color:var(--text);font-weight:500;flex-shrink:0}
+.skill-detail-row-label>.ui-icon{width:14px;height:14px}
+.skill-detail-row-path{font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);font-size:var(--menu-description-font-size,11px);color:var(--muted);word-break:break-all;text-align:right;user-select:text}
+.skill-detail-files{display:flex;flex-wrap:wrap;gap:6px}
+.skill-detail-file-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--composer-bg,var(--bg));font-size:var(--menu-description-font-size,11px);color:var(--text-secondary)}
+.skill-detail-file-chip>code{font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);color:var(--text)}
+.skill-detail-file-size{color:var(--muted);font-variant-numeric:tabular-nums}
+
 @keyframes mcp-scan{0%{transform:translateX(-120%)}100%{transform:translateX(360%)}}
 @keyframes mcp-spin{to{transform:rotate(360deg)}}
 
@@ -4186,6 +4209,9 @@ body{font-weight:var(--ui-font-weight,400)}
   .mcp-toolbar-meta{width:100%;justify-content:space-between}
   .mcp-table-scroll{display:none}
   .mcp-mobile-list{display:block}
+  .skill-modal-meta-grid{grid-template-columns:1fr}
+  .skill-detail-row{flex-direction:column;align-items:flex-start;gap:2px}
+  .skill-detail-row-path{text-align:left}
 }
 @media(prefers-reduced-motion:reduce){
   .mcp-card-host>.ui-revalidating-bar::after,.mcp-cell-spinner{animation:none}

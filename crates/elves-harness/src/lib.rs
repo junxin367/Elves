@@ -108,6 +108,7 @@ mod session_deletion;
 mod generation_metrics;
 mod session_metrics_cost;
 mod shared_settings;
+mod skills;
 mod storage;
 pub mod storage_upgrade;
 
@@ -4250,6 +4251,10 @@ fn scoped_router(
             post(mcp::endpoint).layer(DefaultBodyLimit::max(512 * 1024)),
         )
         .route(
+            "/api/settings/skills",
+            post(skills::endpoint).layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route(
             "/api/settings/conversation-naming",
             get(conversation_naming::status),
         )
@@ -5259,6 +5264,11 @@ async fn session(
     response["capabilities"]["unifiedMcp"] = json!(true);
     response["capabilities"]["desktopMcpManagement"] =
         json!(mcp::desktop_management_allowed(&state, &device, !state.desktop && policy.read_only));
+    // 用户要求「设置 → 扩展 → Skills」采用与 MCP 相同的跨实例统一管理矩阵设计：
+    // 本机端开放完整新建/编辑/导入/目录详情查看/删除（desktopSkillsManagement），远程端脱敏展示并切换已纳管开关。
+    response["capabilities"]["unifiedSkills"] = json!(true);
+    response["capabilities"]["desktopSkillsManagement"] =
+        json!(skills::desktop_management_allowed(&state, &device, !state.desktop && policy.read_only));
     Ok(Json(response))
 }
 

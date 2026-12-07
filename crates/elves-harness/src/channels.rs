@@ -179,8 +179,9 @@ pub(super) fn request_path(method: &Method, path: &str) -> bool {
                     | "/api/settings/instructions"
                     // 实例设置包含写操作，只能走提交通道，不能按只读请求自动重试。
                     | "/api/settings/instance"
-                    // 跨实例统一 MCP 同样包含开关与配置写入，放行双通道但保持在提交通道而非可自动重试的 read_path。
+                    // 跨实例统一 MCP / Skills 同样包含开关与配置写入，放行双通道但保持在提交通道而非可自动重试的 read_path。
                     | "/api/settings/mcp"
+                    | "/api/settings/skills"
                     | "/api/settings/shared"
                     // 打开本机浏览器有副作用，不能归入允许自动重试的文件读取。
                     | "/api/workspace/open-browser"

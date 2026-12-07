@@ -77,6 +77,10 @@ impl CodexHarness {
         self.runtime.invalidate_read("account/read").await;
     }
 
+    pub(crate) async fn invalidate_skills_cache(&self) {
+        self.runtime.invalidate_read("skills").await;
+    }
+
     pub(crate) async fn settings_skills(
         &self,
         home: &str,

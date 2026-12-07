@@ -92,7 +92,6 @@ export const settingsNavigation = [
 ];
 export const instanceSettingPages = [
   { id: "types", label: "会话实例", section: "general", description: "按实例管理版本升级、接入方式、显示模型、缓存压缩、连接推理与高级选项。" },
-  { id: "skills", label: "Skills", section: "skills", description: "查看和管理所选实例的 Skills。" },
   { id: "hooks", label: "钩子", section: "hooks", description: "查看和管理所选实例的原生钩子。" }
 ];
 function brand(backend) {

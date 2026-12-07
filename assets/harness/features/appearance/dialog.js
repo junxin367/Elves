@@ -17,6 +17,7 @@ import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, fitPopup, setActivePopup } from "../../ui/popup.js";
 import { selectControl, setSelectOptions, setSelectValue } from "../../ui/select.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
+import { dismissPinnedRichTooltip } from "../../ui/tooltip.js";
 import { closeComposerMenus, loadSidebar, renderSidebar, saveSharedSettings, updateComposer } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { connected, session } from "../../core/state.js";
@@ -44,6 +45,7 @@ import { availableSessionInstances, installedSessionInstances } from "../session
 import { mountRemoteSettings } from "../settings/remote-settings.js";
 import { mountConversationNaming } from "../settings/conversation-naming.js";
 import { mountMcpSettings } from "../settings/mcp-settings.js";
+import { mountSkillsSettings } from "../settings/skills-settings.js";
 import { settingsEnvironments, settingsPageCache } from "../settings/instance-settings-cache.js";
 import {
   instanceSettingPages, mountInstanceSettingsPage, mountShortcuts,
@@ -406,6 +408,9 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <section id="appearance-mcp-page" class="appearance-body appearance-settings-page" hidden>
     <div id="appearance-mcp-settings"></div>
     </section>
+    <section id="appearance-skills-page" class="appearance-body appearance-settings-page" hidden>
+    <div id="appearance-skills-settings"></div>
+    </section>
     <section id="appearance-shortcuts-page" class="appearance-body appearance-settings-page" hidden>
     <h3 class="appearance-panel-title">快捷键</h3>
     <div id="appearance-shortcuts-settings"></div>
@@ -588,6 +593,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     notificationPage = null;
   };
   let mcpSettings = null;
+  let skillsSettings = null;
   const showAppearancePage = (page, pageTitle, entry) => {
     if (!isOpen() || !page?.isConnected) return false;
     wrapSettingsPage(page);
@@ -596,6 +602,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     for (const panel of panelHost.querySelectorAll(".appearance-settings-page"))
       panel.hidden = panel !== page;
     if (page !== find("#appearance-mcp-page")) mcpSettings?.hide();
+    if (page !== find("#appearance-skills-page")) skillsSettings?.hide();
     for (const item of screen.querySelectorAll(".appearance-nav-item")) {
       if (item === entry) item.setAttribute("aria-current", "page");
       else item.removeAttribute("aria-current");
@@ -634,6 +641,10 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   find("#appearance-mcp-entry").onclick = () => guardSubpageLeave(() => {
     if (showAppearancePage(find("#appearance-mcp-page"), "MCP", find("#appearance-mcp-entry")))
       mcpSettings.show();
+  });
+  find("#appearance-skills-entry").onclick = () => guardSubpageLeave(() => {
+    if (showAppearancePage(find("#appearance-skills-page"), "Skills", find("#appearance-skills-entry")))
+      skillsSettings.show();
   });
   find("#appearance-permissions-entry").onclick = () => guardSubpageLeave(async () => {
     const page = find("#appearance-permissions-page");
@@ -870,17 +881,34 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     }
     event.preventDefault();
     if (activePopup) closePopup(true);
+    else if (dismissPinnedRichTooltip()) return;
     else returnFromSettings();
   };
   const onAppearanceEscape = event => {
-    // 设置是普通页面；其上的确认弹窗优先处理返回，设置内先退出组合框/编辑子页或下拉，再返回原页面。
+    // 设置是普通页面；其上的确认弹窗优先处理返回，设置内先退出下拉/固定说明浮层/编辑子页或非空搜索框，再返回原页面。
     if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || !isOpen() || $("dialog[open]")) return;
     // 外观输入先恢复未确认的 HEX/数值；捕获阶段不能抢在输入框的 Escape 处理前关闭整个设置页。
     if (event.target?.getAttribute?.("data-appearance-escape") === "restore") return;
+    if (activePopup) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closePopup(true);
+      return;
+    }
+    if (dismissPinnedRichTooltip()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (instancePages?.get("types")?.handleApiSettingsEscape?.()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
+    // 非空搜索输入框交由公共 createSearchInput 在冒泡阶段先清空，不直接关闭设置页。
+    if (event.target?.classList?.contains?.("ui-input-search-field") && String(event.target.value || "").length > 0) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (activePopup) { closePopup(true); return; }
-    if (instancePages?.get("types")?.handleApiSettingsEscape?.()) return;
     returnFromSettings();
   };
   if (androidContainer) {
@@ -1120,6 +1148,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   mountShortcuts(find("#appearance-shortcuts-settings"));
   const namingSettings = mountConversationNaming(find("#appearance-naming-settings"));
   mcpSettings = mountMcpSettings(find("#appearance-mcp-settings"));
+  skillsSettings = mountSkillsSettings(find("#appearance-skills-settings"));
   // 用户要求可提前准备的设置按操作意图预读：只在导航悬停或聚焦时准备目标，不因打开设置扫描全部 CLI。
   for (const [id, prepare] of [
     ["permissions", () => {
@@ -1138,7 +1167,8 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
       return Promise.all([settingsPageCache("naming-info").read("", { background: true }),
         namingReady ? settingsPageCache("naming-models").read(id, { background: true }) : null]);
     }],
-    ["mcp", () => mcpSettings.preload()]
+    ["mcp", () => mcpSettings.preload()],
+    ["skills", () => skillsSettings.preload()]
   ]) {
     const entry = find(`#appearance-${id}-entry`);
     entry.onpointerenter = entry.onfocus = () => {
@@ -1317,6 +1347,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     remoteSettings.dispose();
     namingSettings.dispose();
     mcpSettings.dispose();
+    skillsSettings.dispose();
     instancePermissions.dispose();
     for (const page of instancePages.values()) page.dispose();
     if (syncAppearanceThemeControls === sync) setSyncAppearanceThemeControls(null);

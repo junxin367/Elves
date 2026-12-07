@@ -278,6 +278,7 @@ pub(super) struct SharedSettings {
     epoch: String,
     instance_revision: AtomicU64,
     mcp_revision: AtomicU64,
+    skills_revision: AtomicU64,
 }
 
 impl SharedSettings {
@@ -288,6 +289,7 @@ impl SharedSettings {
             epoch: uuid::Uuid::new_v4().to_string(),
             instance_revision: AtomicU64::new(0),
             mcp_revision: AtomicU64::new(0),
+            skills_revision: AtomicU64::new(0),
         }
     }
 
@@ -359,6 +361,20 @@ impl SharedSettings {
                 "kind": "mcp",
                 "epoch": self.epoch,
                 "mcpRevision": revision
+            }
+        }));
+    }
+
+    /// 跨实例统一 Skills 写入完成后定向广播，使用独立 skills_revision 触发输入区 `/` 目录与 Skills 页刷新，
+    /// 绝不递增 instance_revision，避免误触发无关模型目录全量重探。
+    pub fn skills_settings_changed(&self, controller: &HarnessController) {
+        let revision = self.skills_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        controller.publish_event(json!({
+            "method": "remote/settingsChanged",
+            "params": {
+                "kind": "skills",
+                "epoch": self.epoch,
+                "skillsRevision": revision
             }
         }));
     }

@@ -980,7 +980,7 @@ export function mountMcpSettings(host) {
     if (!servers.length) {
       countLabel.textContent = "0 个 MCP";
       const actions = [];
-      if (canDesktopManage()) {
+      if (canDesktopManage() && !localState.conflictPending) {
         actions.push(
           createButton({
             label: "从实例导入",
@@ -1122,7 +1122,7 @@ export function mountMcpSettings(host) {
   }
 
   function openEditFlow(mode, server, { trigger = null, focusWslOverride = false } = {}) {
-    if (!canDesktopManage()) return;
+    if (!canDesktopManage() || localState.conflictPending) return;
     const existingIds = new Set(currentServers().map(s => s.id));
     const expectedScope = currentScopeKey();
     const modal = openMcpEditModal({
@@ -1135,6 +1135,9 @@ export function mountMcpSettings(host) {
       onClose: () => releaseModal(modal),
       onSave: ({ mode: saveMode, server: payloadServer, enabledInstances }) => enqueueMutation(async () => {
         if (localState.disposed) return;
+        if (localState.conflictPending) {
+          throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
+        }
         if (currentScopeKey() !== expectedScope) {
           throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再保存");
         }
@@ -1173,7 +1176,7 @@ export function mountMcpSettings(host) {
   }
 
   function openImportFlow(trigger = null) {
-    if (!canDesktopManage()) return;
+    if (!canDesktopManage() || localState.conflictPending) return;
     const expectedScope = currentScopeKey();
     const modal = openMcpImportModal({
       discovered: currentDiscovered(),
@@ -1182,6 +1185,9 @@ export function mountMcpSettings(host) {
       onClose: () => releaseModal(modal),
       onImport: items => enqueueMutation(async () => {
         if (localState.disposed) return;
+        if (localState.conflictPending) {
+          throw new Error(localState.conflictMessage || "外部变化或结果待核对，已暂停写入，请关闭弹窗并点击「重新读取」核对");
+        }
         if (currentScopeKey() !== expectedScope) {
           throw new Error("当前访问权限或会话状态已变化，请关闭弹窗并重新读取后再导入");
         }
@@ -1221,7 +1227,7 @@ export function mountMcpSettings(host) {
     // 桌面端前置拦截 Windows 路径勾选 WSL，直接弹出编辑窗并聚焦 WSL 命令覆盖输入框
     if (nextChecked && inst.isWsl && serverRequiresWslOverride(server)) {
       if (checkboxEl) checkboxEl.checked = false;
-      if (canDesktopManage()) {
+      if (canDesktopManage() && !localState.conflictPending) {
         notice(`「${server.id}」使用 Windows 路径，请先补充 WSL 覆盖命令`, true);
         openEditFlow("update", server, { focusWslOverride: true });
       } else {
@@ -1269,7 +1275,7 @@ export function mountMcpSettings(host) {
           notice(localState.conflictMessage, true);
         } else if (error?.code === 422 && error?.errorCode === "wslCommandRequired") {
           notice(error.message, true);
-          if (canDesktopManage()) {
+          if (canDesktopManage() && !localState.conflictPending) {
             const latestServer = currentServers().find(s => s.id === server.id) || server;
             openEditFlow("update", latestServer, { focusWslOverride: true });
           }
@@ -1469,6 +1475,11 @@ export function mountMcpSettings(host) {
     show() {
       localState.visible = true;
       localState.compactHeader = detectCompactHeader();
+      if (localState.conflictPending && localState.snapshot) {
+        // 冲突锁定时保留既有快照与禁用告警，避免切换页面后被热缓存绕过重新读取核对。
+        renderBody();
+        return;
+      }
       const cached = readHotCache();
       if (cached?.snapshot) {
         localState.snapshot = cached.snapshot;
@@ -1480,7 +1491,7 @@ export function mountMcpSettings(host) {
       void loadSnapshot({ force: false, silent: false });
     },
     preload() {
-      if (localState.disposed || pendingMutations > 0 || readHotCache()?.fresh || localState.loading || localState.revalidating) return;
+      if (localState.disposed || localState.conflictPending || pendingMutations > 0 || readHotCache()?.fresh || localState.loading || localState.revalidating) return;
       if (!connected || session?.capabilities?.unifiedMcp !== true) return;
       const scopeKey = currentScopeKey();
       const startEpoch = hotCacheEpoch;

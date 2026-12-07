@@ -65,6 +65,10 @@ fn normalize_skills(response: &Value, initialization: &Value) -> anyhow::Result<
 }
 
 impl Claude {
+    pub(crate) async fn invalidate_skills_cache(&self) {
+        self.skill_metadata.lock().await.clear();
+    }
+
     pub async fn session_skills(self: &Arc<Self>, id: &str, force: bool) -> anyhow::Result<Value> {
         if Self::is_subagent_id(id) {
             return Ok(json!({"ok":true,"backend":"claude","data":[],"errors":[]}));

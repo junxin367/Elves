@@ -230,7 +230,7 @@ export function receiveSharedSettings(params = {}) {
     // 跨实例统一 Skills 写入定向通知：刷新统一 Skills 页热缓存与输入区 `/` Skill 目录，不触发无关模型重探。
     if (scope && (!params.epoch || !state.epoch || params.epoch === state.epoch)) {
       notifySharedSettings({ skillsChanged: true, epoch: params.epoch, skillsRevision: params.skillsRevision });
-      try { refreshSkillCatalog({ reload: Boolean(getMainPaneRef("form")) }); } catch {}
+      try { void Promise.resolve(refreshSkillCatalog({ reload: Boolean(getMainPaneRef("form")) })).catch(() => {}); } catch {}
     }
     return;
   }

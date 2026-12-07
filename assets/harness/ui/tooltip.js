@@ -259,6 +259,17 @@ export const HOVER_POPUP_DELAY_MS = 300;
 export let composerTooltips = null;
 export function setComposerTooltips(value) { return composerTooltips = value; }
 
+let activePinnedRichTooltipClose = null;
+
+/** 若当前存在点击固定（pinned）的富文本提示浮层则关闭并返回 true，供设置页 Escape / 返回键优先消费。 */
+export function dismissPinnedRichTooltip() {
+  if (typeof activePinnedRichTooltipClose !== "function") return false;
+  const fn = activePinnedRichTooltipClose;
+  activePinnedRichTooltipClose = null;
+  fn();
+  return true;
+}
+
 /**
  * 面向设置页矩阵与复杂列表的可复用主题化富文本悬停提示（DESIGN.md 第 57 条：悬停 350ms 延迟、键盘聚焦即显、视口防裁切）。
  * 仅依赖 ui/ 层，支持 data-tip-title / data-tip-mono / data-tip-text 三个结构化属性。
@@ -279,6 +290,7 @@ export function installRichHoverTooltip(root, { delayMs = 350 } = {}) {
     clearTimeout(timer);
     timer = null;
     pinned = false;
+    if (activePinnedRichTooltipClose === close) activePinnedRichTooltipClose = null;
     if (activeTrigger) {
       const desc = (activeTrigger.getAttribute("aria-describedby") || "")
         .split(/\s+/).filter(id => id && id !== "ui-rich-hover-tooltip");
@@ -304,6 +316,12 @@ export function installRichHoverTooltip(root, { delayMs = 350 } = {}) {
     close();
     activeTrigger = trigger;
     pinned = Boolean(pin);
+    if (pinned) {
+      if (activePinnedRichTooltipClose && activePinnedRichTooltipClose !== close) {
+        activePinnedRichTooltipClose();
+      }
+      activePinnedRichTooltipClose = close;
+    }
     node = element("div", "composer-tooltip ui-rich-tooltip");
     node.id = "ui-rich-hover-tooltip";
     node.setAttribute("role", "tooltip");
