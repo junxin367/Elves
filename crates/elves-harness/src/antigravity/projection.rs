@@ -3274,6 +3274,8 @@ pub(crate) fn compute_session_metrics(
     let mut total_thought = Some(0u64);
     let mut cumulative_total = Some(0u64);
     let mut has_turn_usage = false;
+    let mut session_billing_parts = Vec::new();
+    let mut session_billing_complete = true;
     for turn in turns {
         // UI-002：某些轮次有数字不等于覆盖全会话。旧轮缺用量或解析出现缺口时，
         // 保留可确认的本轮明细，但累计不能跳过缺口后继续宣称完整。
@@ -3285,6 +3287,7 @@ pub(crate) fn compute_session_metrics(
             total_output = None;
             total_cached = None;
             total_thought = None;
+            session_billing_complete = false;
         }
         if let Some(u) = turn.get("_acpUsage").filter(|v| v.is_object()) {
             let step_in = super::transcript_metrics::input(u);
@@ -3298,6 +3301,15 @@ pub(crate) fn compute_session_metrics(
             total_output = add(total_output, u["outputTokens"].as_u64());
             total_cached = add(total_cached, cached);
             total_thought = add(total_thought, u["thoughtTokens"].as_u64());
+            if session_billing_complete
+                && u["billingComplete"] != false
+                && let Some(items) = u["billingParts"].as_array()
+                && session_billing_parts.len() + items.len() <= crate::session_metrics_cost::MAX_PARTS
+            {
+                session_billing_parts.extend(items.iter().cloned());
+            } else {
+                session_billing_complete = false;
+            }
         }
     }
     // 新轮次只返回已确认的数据；共享前端在尚无本轮实测值时保留上一轮显示及其原 turnId。
@@ -3435,6 +3447,11 @@ pub(crate) fn compute_session_metrics(
             &mut metrics, usage["billingParts"].clone(), usage["billingComplete"] != false,
         );
     }
+    crate::session_metrics_cost::attach_session(
+        &mut metrics,
+        json!(session_billing_parts),
+        has_turn_usage && cumulative_total.is_some() && session_billing_complete,
+    );
     metrics
 }
 

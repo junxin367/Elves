@@ -284,7 +284,8 @@ fn is_displayed_claude_item(item: &Value) -> bool {
                     && item["event"].is_string())
 }
 
-/// 合并单条已退役请求用量：同一请求 ID 多次写入时按分项取较大值，避免旧流式小快照阻断完整快照。
+/// 合并单条已退役请求用量：同一请求 ID 多次写入时按分项取较大值，避免旧流式小快照阻断完整快照，
+/// 并同步合并 `billingParts` 且按合并后总 Token 校验一致性，防止退役/回退补读后整会话费用退化为未知。
 fn merge_spent_request(spent: &mut BTreeMap<String, Value>, id: &str, incoming: &Value) {
     let Some(existing) = spent.get_mut(id) else {
         spent.insert(id.to_owned(), incoming.clone());
@@ -304,6 +305,28 @@ fn merge_spent_request(spent: &mut BTreeMap<String, Value>, id: &str, incoming: 
                 dst.insert(key.to_owned(), json!(best));
             }
         }
+        let old_parts = dst.get("billingParts").filter(|v| v.is_array()).cloned();
+        let new_parts = src.get("billingParts").filter(|v| v.is_array()).cloned();
+        let merged_parts = match (old_parts, new_parts) {
+            (Some(old), Some(new)) => crate::session_metrics_cost::merge_claude_parts(&old, new),
+            (Some(old), None) => old,
+            (None, Some(new)) => new,
+            (None, None) => Value::Null,
+        };
+        let expected = dst
+            .get("inputTokens")
+            .and_then(Value::as_u64)
+            .zip(dst.get("outputTokens").and_then(Value::as_u64))
+            .and_then(|(input, output)| input.checked_add(output));
+        let valid_parts = if expected
+            .zip(crate::session_metrics_cost::parts_total(&merged_parts))
+            .is_some_and(|(expected, total)| expected == total)
+        {
+            merged_parts
+        } else {
+            Value::Null
+        };
+        dst.insert("billingParts".to_owned(), valid_parts);
         *existing = merged;
     }
 }
@@ -11641,5 +11664,77 @@ mod tests {
             crate::storage::test_changes(directory.path()) > after_unread,
             "未读会话 markRead 必须落盘清除未读"
         );
+    }
+
+    #[test]
+    fn merge_spent_request_merges_billing_parts_and_clears_mismatched_snapshots() {
+        let prices = json!({
+            "claude-sonnet-5-5": {
+                "input_cost_per_token": 3e-6,
+                "output_cost_per_token": 1.5e-5,
+                "cache_read_input_token_cost": 3e-7,
+                "cache_creation_input_token_cost": 3.75e-6
+            }
+        });
+        let early_parts = crate::session_metrics_cost::claude_parts(&json!({
+            "model": "claude-sonnet-5-5",
+            "usage": {"input_tokens": 100, "output_tokens": 0, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 0}
+        }));
+        let final_parts = crate::session_metrics_cost::claude_parts(&json!({
+            "model": "claude-sonnet-5-5",
+            "usage": {"input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 0}
+        }));
+        let mut spent = BTreeMap::new();
+        merge_spent_request(
+            &mut spent,
+            "req-1",
+            &json!({"inputTokens": 150, "outputTokens": 0, "steps": 1, "cachedInputTokens": 50, "billingParts": early_parts}),
+        );
+        merge_spent_request(
+            &mut spent,
+            "req-1",
+            &json!({"inputTokens": 150, "outputTokens": 40, "steps": 1, "cachedInputTokens": 50, "billingParts": final_parts}),
+        );
+        assert_eq!(spent["req-1"]["outputTokens"], 40);
+        assert_eq!(
+            crate::session_metrics_cost::parts_total(&spent["req-1"]["billingParts"]),
+            Some(190),
+            "合并退役请求时必须同步合并 billingParts 并匹配最新总 Token"
+        );
+
+        // 与后续活跃轮次合算整会话累计费用时，退役请求须完整计入不退化为 null。
+        let retired_turn = json!({
+            "id": "retired",
+            "_metricsRetired": true,
+            "_metricsRequests": { "req-1": spent["req-1"].clone() }
+        });
+        let mut live_turn = json!({"id": "live", "items": [{"type": "userMessage", "content": [{"type": "text", "text": "next"}]}]});
+        crate::session_metrics::observe_claude(
+            &mut live_turn,
+            &json!({
+                "type": "assistant", "uuid": "u-live", "timestampMs": 2000,
+                "message": {
+                    "id": "req-2", "model": "claude-sonnet-5-5",
+                    "usage": {"input_tokens": 200, "output_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+                }
+            }),
+        );
+        let billed = crate::session_metrics_cost::with_prices(
+            crate::session_metrics::claude(&[retired_turn, live_turn]),
+            &prices,
+        );
+        let c1 = 100.0 * 3e-6 + 40.0 * 1.5e-5 + 50.0 * 3e-7;
+        let c2 = 200.0 * 3e-6 + 20.0 * 1.5e-5;
+        assert!((billed["billing"]["totalCostUsd"].as_f64().unwrap() - c2).abs() < 1e-10);
+        assert!((billed["billing"]["sessionTotalCostUsd"].as_f64().unwrap() - (c1 + c2)).abs() < 1e-10);
+
+        // 传入更高 outputTokens 却无匹配 billingParts 时，不得保留过期旧数组。
+        merge_spent_request(
+            &mut spent,
+            "req-1",
+            &json!({"inputTokens": 150, "outputTokens": 99, "steps": 1}),
+        );
+        assert_eq!(spent["req-1"]["outputTokens"], 99);
+        assert!(spent["req-1"]["billingParts"].is_null());
     }
 }

@@ -360,6 +360,7 @@ pub(super) fn claude(turns: &[Value]) -> Value {
             .is_some_and(|items| items.iter().any(|item| item["type"] == "userMessage"))
     });
     let mut by_id: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut by_id_parts: HashMap<&str, Value> = HashMap::new();
     let mut latest_cache = None;
     for turn in turns {
         let retired = turn["_metricsRetired"] == true;
@@ -382,6 +383,19 @@ pub(super) fn claude(turns: &[Value]) -> Value {
                 let entry = by_id.entry(id.as_str()).or_insert((0, 0));
                 entry.0 = entry.0.max(input);
                 entry.1 = entry.1.max(output);
+                if usage["billingParts"].is_array() {
+                    let next_parts = usage["billingParts"].clone();
+                    match by_id_parts.get(id.as_str()) {
+                        Some(existing) if existing.is_array() => {
+                            let merged = billing::merge_claude_parts(existing, next_parts);
+                            by_id_parts.insert(id.as_str(), merged);
+                        }
+                        None => {
+                            by_id_parts.insert(id.as_str(), next_parts);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -391,6 +405,28 @@ pub(super) fn claude(turns: &[Value]) -> Value {
         .fold(0_u64, |sum, (input, output)| {
             sum.saturating_add(*input).saturating_add(*output)
         });
+    let mut session_billing_parts = Vec::new();
+    let mut session_billing_complete = any_usage && total <= SAFE_INTEGER;
+    if session_billing_complete {
+        for (id, (req_in, req_out)) in &by_id {
+            let expected = req_in.saturating_add(*req_out);
+            let Some(parts_val) = by_id_parts.get(id) else {
+                session_billing_complete = false;
+                break;
+            };
+            let Some(parts) = parts_val.as_array() else {
+                session_billing_complete = false;
+                break;
+            };
+            if billing::parts_total(parts_val) != Some(expected)
+                || session_billing_parts.len() + parts.len() > billing::MAX_PARTS
+            {
+                session_billing_complete = false;
+                break;
+            }
+            session_billing_parts.extend(parts.iter().cloned());
+        }
+    }
     let mut input = 0_u64;
     let mut output = 0_u64;
     let mut steps = 0_u64;
@@ -460,6 +496,11 @@ pub(super) fn claude(turns: &[Value]) -> Value {
         add_native_cache_expiry(&mut metrics, Some(at), model, expiry);
     }
     billing::attach(&mut metrics, json!(billing_parts), billing_complete);
+    billing::attach_session(
+        &mut metrics,
+        json!(session_billing_parts),
+        session_billing_complete,
+    );
     metrics
 }
 
@@ -480,6 +521,8 @@ pub(super) struct CodexSideMetrics {
     total_incomplete: bool,
     round: Option<CodexSideRound>,
     cache: Option<(u64, String, Option<CacheExpiry>)>,
+    session_billing_parts: Vec<Value>,
+    session_billing_incomplete: bool,
 }
 
 #[derive(Default)]
@@ -497,6 +540,28 @@ struct CodexSideRound {
 }
 
 impl CodexSideMetrics {
+    fn record_session_billing(
+        &mut self,
+        model: &str,
+        last: &Value,
+        service_tier: &Value,
+        input: u64,
+        output: u64,
+        tokens: u64,
+        gap: bool,
+    ) {
+        if !gap
+            && !model.is_empty()
+            && input.checked_add(output) == Some(tokens)
+            && self.session_billing_parts.len() < billing::MAX_PARTS
+        {
+            self.session_billing_parts
+                .push(billing::responses_part(model, last, true, service_tier));
+        } else {
+            self.session_billing_incomplete = true;
+        }
+    }
+
     pub(super) fn observe_standalone_compaction(&mut self, usage: &Value, model: &str, at: u64) {
         let last = &usage["last"];
         let (Some(native_total), Some(tokens), Some(input), Some(output)) = (
@@ -531,6 +596,7 @@ impl CodexSideMetrics {
         }
         self.total_incomplete |= gap;
         self.total = self.total.saturating_add(tokens);
+        self.record_session_billing(model, last, &usage["serviceTier"], input, output, tokens, gap);
         if !model.is_empty() {
             let previous = self
                 .cache
@@ -582,6 +648,7 @@ impl CodexSideMetrics {
         self.native_total = Some(native_total);
         self.total_incomplete |= gap;
         self.total = self.total.saturating_add(tokens);
+        self.record_session_billing(model, last, &usage["serviceTier"], input, output, tokens, gap);
         if !model.is_empty() {
             let previous = self
                 .cache
@@ -617,6 +684,7 @@ impl CodexSideMetrics {
         self.native_total = Some(native_total);
         self.total_incomplete |= gap;
         self.total = self.total.saturating_add(tokens);
+        self.record_session_billing(model, last, &usage["serviceTier"], input, output, tokens, gap);
         if self.round.as_ref().is_none_or(|round| round.id != turn_id) {
             self.round = Some(CodexSideRound {
                 id: turn_id.to_owned(), cached_input: Some(0), ..Default::default()
@@ -673,6 +741,11 @@ impl CodexSideMetrics {
             add_native_cache_expiry(&mut metrics, Some(*at), model, *expiry);
         }
         billing::attach(&mut metrics, json!(round.billing_parts), !round.incomplete && !round.billing_incomplete);
+        billing::attach_session(
+            &mut metrics,
+            json!(self.session_billing_parts),
+            !self.total_incomplete && !self.session_billing_incomplete,
+        );
         metrics
     }
 }
@@ -683,6 +756,9 @@ struct CodexMetrics {
     service_tier: Value,
     billing_parts: Vec<Value>,
     billing_complete: bool,
+    session_billing_parts: Vec<Value>,
+    session_billing_incomplete: bool,
+    tail_skipped: bool,
     cache_request: Value,
     cache_expiry: Option<CacheExpiry>,
     cache_observed_at: Option<u64>,
@@ -827,12 +903,21 @@ impl CodexMetrics {
                     if input.checked_add(output) == Some(tokens)
                         && self.billing_parts.len() < billing::MAX_PARTS
                     {
-                        self.billing_parts.push(billing::responses_part(
+                        let part = billing::responses_part(
                             &self.model, last, false, &self.service_tier,
-                        ));
+                        );
+                        self.billing_parts.push(part.clone());
+                        if self.session_billing_parts.len() < billing::MAX_PARTS {
+                            self.session_billing_parts.push(part);
+                        } else {
+                            self.session_billing_incomplete = true;
+                        }
                     } else {
                         self.billing_complete = false;
+                        self.session_billing_incomplete = true;
                     }
+                } else {
+                    self.session_billing_incomplete = true;
                 }
             }
             _ => {}
@@ -873,6 +958,11 @@ impl CodexMetrics {
             self.cache_expiry,
         );
         billing::attach(&mut metrics, json!(self.billing_parts), self.billing_complete);
+        billing::attach_session(
+            &mut metrics,
+            json!(self.session_billing_parts),
+            !self.tail_skipped && !self.session_billing_incomplete,
+        );
         metrics
     }
 
@@ -887,6 +977,11 @@ impl CodexMetrics {
                 value["totalIncomplete"] = json!(true);
                 Value::Null
             };
+            billing::attach_session(
+                &mut value,
+                json!(self.session_billing_parts),
+                self.own_complete && !self.session_billing_incomplete,
+            );
         }
         value
     }
@@ -958,6 +1053,7 @@ fn read_codex_kind(path: &Path, first_token: Option<(String, u64)>, attached: bo
     let mut parser = CodexMetrics::default();
     let mut offset = len.saturating_sub(MAX_READ_BYTES);
     parser.own_complete = offset == 0;
+    parser.tail_skipped = offset > 0;
     let mut previous_tail = Vec::new();
     if let Some(entry) = cached
         && len > entry.len
@@ -1886,5 +1982,125 @@ mod tests {
         assert_eq!(out["steps"], 2);
         // cacheExpiresAtMs 必须来自 live 轮次（live_ts + 5m），而不是 retired 更晚的 retired_ts
         assert_eq!(out["cacheExpiresAtMs"], live_ts + 300_000);
+    }
+
+    #[test]
+    fn session_billing_aggregates_across_turns_for_codex_side_and_claude() {
+        let prices = json!({
+            "model-a": {
+                "input_cost_per_token": 2e-6,
+                "output_cost_per_token": 1e-5,
+                "cache_read_input_token_cost": 2e-7
+            },
+            "claude-sonnet-5-5": {
+                "input_cost_per_token": 3e-6,
+                "output_cost_per_token": 1.5e-5,
+                "cache_read_input_token_cost": 3e-7,
+                "cache_creation_input_token_cost": 3.75e-6
+            }
+        });
+
+        // 1) Codex 主会话 rollout 跨两轮累计费用
+        let mut codex = CodexMetrics::default();
+        for line in [
+            json!({"type":"turn_context","payload":{"model":"model-a"}}),
+            json!({"type":"event_msg","timestamp":1000,"payload":{"type":"task_started","turn_id":"t1"}}),
+            json!({"type":"event_msg","timestamp":1100,"payload":{"type":"token_count","info":{
+                "total_token_usage":{"total_tokens":1100},
+                "last_token_usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":100,"total_tokens":1100}
+            }}}),
+            json!({"type":"event_msg","timestamp":2000,"payload":{"type":"task_started","turn_id":"t2"}}),
+            json!({"type":"event_msg","timestamp":2100,"payload":{"type":"token_count","info":{
+                "total_token_usage":{"total_tokens":3300},
+                "last_token_usage":{"input_tokens":2000,"cached_input_tokens":1500,"output_tokens":200,"total_tokens":2200}
+            }}}),
+        ] {
+            codex.consume(line.to_string().as_bytes());
+        }
+        let codex_billed = billing::with_prices(codex.value(), &prices);
+        let c1 = 600.0 * 2e-6 + 100.0 * 1e-5 + 400.0 * 2e-7;
+        let c2 = 500.0 * 2e-6 + 200.0 * 1e-5 + 1500.0 * 2e-7;
+        assert!((codex_billed["billing"]["totalCostUsd"].as_f64().unwrap() - c2).abs() < 1e-10);
+        assert!((codex_billed["billing"]["sessionTotalCostUsd"].as_f64().unwrap() - (c1 + c2)).abs() < 1e-10);
+
+        // 2) Codex 临时侧边多轮 + 独立 /compact 均计入整会话累计费用
+        let mut side = CodexSideMetrics::default();
+        side.observe(
+            "s1",
+            &json!({"total":{"totalTokens":1100},"last":{"inputTokens":1000,"cachedInputTokens":400,"outputTokens":100,"totalTokens":1100}}),
+            "model-a",
+            1000,
+            true,
+        );
+        side.observe_standalone_compaction(
+            &json!({"total":{"totalTokens":1600},"last":{"inputTokens":450,"cachedInputTokens":0,"outputTokens":50,"totalTokens":500}}),
+            "model-a",
+            1500,
+        );
+        side.observe(
+            "s2",
+            &json!({"total":{"totalTokens":3800},"last":{"inputTokens":2000,"cachedInputTokens":1500,"outputTokens":200,"totalTokens":2200}}),
+            "model-a",
+            2000,
+            true,
+        );
+        let side_turns = [
+            json!({"id":"s1","turnStartedAtMs":900}),
+            json!({"id":"s2","turnStartedAtMs":1900}),
+        ];
+        let side_billed = billing::with_prices(side.value(&side_turns, None), &prices);
+        let c_compact = 450.0 * 2e-6 + 50.0 * 1e-5;
+        assert!((side_billed["billing"]["totalCostUsd"].as_f64().unwrap() - c2).abs() < 1e-10);
+        assert!(
+            (side_billed["billing"]["sessionTotalCostUsd"].as_f64().unwrap() - (c1 + c_compact + c2)).abs()
+                < 1e-10
+        );
+
+        // 3) Claude 跨轮累计（含跨轮同 id 请求去重，不重复计费）
+        let mut t1 = json!({"id":"c1","items":[{"type":"userMessage","content":[{"type":"text","text":"hi"}]}]});
+        observe_claude(
+            &mut t1,
+            &json!({"type":"assistant","uuid":"u1","timestampMs":1000,"message":{
+                "id":"req-1","model":"claude-sonnet-5-5",
+                "usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":50,"cache_creation_input_tokens":0}
+            }}),
+        );
+        let mut t2 = json!({"id":"c2","items":[{"type":"userMessage","content":[{"type":"text","text":"next"}]}]});
+        observe_claude(
+            &mut t2,
+            &json!({"type":"assistant","uuid":"u2","timestampMs":2000,"message":{
+                "id":"req-2","model":"claude-sonnet-5-5",
+                "usage":{"input_tokens":200,"output_tokens":40,"cache_read_input_tokens":100,"cache_creation_input_tokens":10,
+                    "cache_creation":{"ephemeral_5m_input_tokens":10}}
+            }}),
+        );
+        let claude_billed = billing::with_prices(claude(&[t1, t2]), &prices);
+        let cl1 = 100.0 * 3e-6 + 20.0 * 1.5e-5 + 50.0 * 3e-7;
+        let cl2 = 200.0 * 3e-6 + 40.0 * 1.5e-5 + 100.0 * 3e-7 + 10.0 * 3.75e-6;
+        assert!((claude_billed["billing"]["totalCostUsd"].as_f64().unwrap() - cl2).abs() < 1e-10);
+        assert!((claude_billed["billing"]["sessionTotalCostUsd"].as_f64().unwrap() - (cl1 + cl2)).abs() < 1e-10);
+
+        // 4) Codex rollout 发生尾部跳读（tail_skipped=true）及持久侧边（attached=true & own_complete=false）时：
+        // 保留本轮 totalCostUsd，整会话 sessionTotalCostUsd 必须诚实置 null。
+        let mut partial = CodexMetrics::default();
+        partial.tail_skipped = true;
+        partial.own_complete = false;
+        for line in [
+            json!({"type":"turn_context","payload":{"model":"model-a"}}),
+            json!({"type":"event_msg","timestamp":2000,"payload":{"type":"task_started","turn_id":"t2"}}),
+            json!({"type":"event_msg","timestamp":2100,"payload":{"type":"token_count","info":{
+                "total_token_usage":{"total_tokens":3300},
+                "last_token_usage":{"input_tokens":2000,"cached_input_tokens":1500,"output_tokens":200,"total_tokens":2200}
+            }}}),
+        ] {
+            partial.consume(line.to_string().as_bytes());
+        }
+        let partial_main = billing::with_prices(partial.value_for_thread(None, false), &prices);
+        assert!((partial_main["billing"]["totalCostUsd"].as_f64().unwrap() - c2).abs() < 1e-10);
+        assert!(partial_main["billing"]["sessionTotalCostUsd"].is_null());
+        let partial_side = billing::with_prices(partial.value_for_thread(None, true), &prices);
+        assert_eq!(partial_side["totalIncomplete"], true);
+        assert!((partial_side["billing"]["totalCostUsd"].as_f64().unwrap() - c2).abs() < 1e-10);
+        assert!(partial_side["billing"]["sessionTotalCostUsd"].is_null());
     }
 }

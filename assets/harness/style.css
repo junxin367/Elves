@@ -1136,16 +1136,22 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .composer-tooltip.composer-metrics-detail{width:max-content;max-width:calc(100vw - 16px);padding:0;border:1px solid var(--line);border-radius:12px;background:var(--control-bg,var(--side));color:var(--text);font-size:var(--menu-description-font-size);line-height:1.6;white-space:normal;overflow:auto;overscroll-behavior:contain;pointer-events:auto;user-select:text;scrollbar-width:thin;--detail-pad:12px;--detail-gutter:16px;--detail-gap:8px}
 .composer-metrics-detail-header{position:sticky;top:0;z-index:1;contain:inline-size;padding:10px var(--detail-pad) 7px;display:flex;align-items:center;background:var(--control-bg,var(--side))}
 .composer-metrics-detail-header strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:inherit;font-weight:600}
-/* 用户要求 Token 弹窗除标题、分隔线和合计等明确要求独占整行的元素外，所有用量与耗时指标项严格保持一行两列等宽均分结构：
- * 通过 repeat(2, minmax(0, 1fr)) + subgrid 让上下两区共用同一对等宽列轨道，禁止奇数末尾项跨列占满整行；
+/* 用户要求 Token 弹窗除标题、分隔线和仅剩单侧汇总等明确跨列元素外，所有用量、双列汇总与耗时指标项严格保持一行两列等宽均分结构：
+ * 通过 repeat(2, minmax(0, 1fr)) + subgrid 让分项明细、汇总行（左“本轮”、右“累计”）与下方耗时区共用同一对等宽列轨道，禁止奇数末尾项跨列占满整行；
  * 所有标签在列内左对齐、数值在列内右对齐，并限定 min-width:0 / max-width:100% 防止长文本或长数值撑破网格。 */
 .composer-metrics-detail-body{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:var(--detail-gutter);padding:0 var(--detail-pad) 11px}
 .composer-metrics-detail-usage,.composer-metrics-detail-timings{display:grid;grid-column:1/-1;grid-template-columns:subgrid;row-gap:3px}
 .composer-metrics-detail-field,.composer-metrics-detail-timing-item{display:flex;align-items:baseline;align-content:start;justify-content:space-between;flex-wrap:wrap;gap:0 var(--detail-gap);min-width:0}
 .composer-metrics-detail-label,.composer-metrics-detail-fee{color:var(--muted)}
 .composer-metrics-detail-label{white-space:nowrap;flex:0 0 auto}
-.composer-metrics-detail-field[data-slot=total]{grid-column:1/-1;margin-top:3px;font-weight:600}
-.composer-metrics-detail-field[data-slot=total] :is(.composer-metrics-detail-label,.composer-metrics-detail-fee){color:inherit}
+/* 用户确认方案 A（2026-12-07）：原单行“合计”改为同排双列汇总行（左“本轮”、右“累计”），上方以 1px 淡虚线区分明细与汇总；
+ * 金额与 Token 同色加粗强调，不可见占位伪元素保持常规字重（400）避免加粗撑宽卡片；仅剩一项汇总时跨满整行不留空洞。 */
+.composer-metrics-detail-totals{grid-column:1/-1;display:grid;grid-template-columns:subgrid;margin-top:4px;padding-top:5px;border-top:1px dashed color-mix(in srgb,var(--line) 72%,transparent)}
+.composer-metrics-detail-totals:first-child{margin-top:0;padding-top:0;border-top:0}
+.composer-metrics-detail-totals>.composer-metrics-detail-field{font-weight:600}
+.composer-metrics-detail-totals>.composer-metrics-detail-field :is(.composer-metrics-detail-label,.composer-metrics-detail-fee){color:inherit}
+.composer-metrics-detail-totals>.composer-metrics-detail-field .composer-metrics-detail-value::before,.composer-metrics-detail-totals>.composer-metrics-detail-field .composer-metrics-detail-value::after{font-weight:400}
+.composer-metrics-detail-totals.is-single>.composer-metrics-detail-field{grid-column:1/-1}
 /* 仅给整串留位；实际数值不拆列，数量、一个空格、斜杠、一个空格和美元金额仍是连续的可复制文字；
  * 隐藏占位使用 overflow:clip 避免改变 baseline 对齐并在极窄列内裁切防越界，真实数值允许在极窄列内折行而不截断或撞列。 */
 .composer-metrics-detail-value{display:inline-grid;justify-items:end;text-align:right;margin-inline-start:auto;min-width:0;max-width:100%}

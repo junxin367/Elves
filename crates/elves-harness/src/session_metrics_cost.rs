@@ -162,6 +162,14 @@ pub(super) fn attach(metrics: &mut Value, parts: Value, complete: bool) {
     }
 }
 
+/// 附加整会话累计计费明细；由 `with_prices` 统一核算为 `billing.sessionTotalCostUsd` 并清除临时字段。
+pub(super) fn attach_session(metrics: &mut Value, parts: Value, complete: bool) {
+    if metrics.is_object() {
+        metrics["_sessionBillingParts"] = parts;
+        metrics["_sessionBillingComplete"] = json!(complete);
+    }
+}
+
 pub(super) fn parts_total(parts: &Value) -> Option<u64> {
     parts.as_array()?.iter().try_fold(0_u64, |total, part| {
         FIELDS.iter().try_fold(total, |total, (field, _)| {
@@ -301,6 +309,20 @@ fn component_cost(
     (cost.is_finite() && cost >= 0.0).then_some(cost)
 }
 
+fn parts_cost_usd(prices: &Value, parts: &[Value], antigravity: bool) -> Option<f64> {
+    let mut total_cost = 0.0;
+    for (field, kind) in FIELDS {
+        for part in parts {
+            let value = component_cost(prices, part, field, kind, antigravity)?;
+            total_cost += value;
+            if !total_cost.is_finite() || total_cost < 0.0 {
+                return None;
+            }
+        }
+    }
+    Some(total_cost)
+}
+
 pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
     let antigravity = antigravity_metrics(&metrics);
     let Some(object) = metrics.as_object_mut() else {
@@ -308,6 +330,9 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
     };
     let raw = object.remove("_billingParts").unwrap_or(Value::Null);
     let complete = object.remove("_billingComplete") != Some(json!(false));
+    let session_raw = object.remove("_sessionBillingParts").unwrap_or(Value::Null);
+    // 须显式声明 _sessionBillingComplete == true 才允许核算整会话费用，避免未调用 attach_session 的空快照意外放行 0 费用。
+    let session_complete = object.remove("_sessionBillingComplete") == Some(json!(true));
     let parts = raw
         .as_array()
         .filter(|parts| !parts.is_empty() && parts.len() <= MAX_PARTS);
@@ -370,9 +395,30 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
         }
         total_cost = None;
     }
+    // 整会话累计费用须同时满足：整会话总量完整已知、未超明细上限、明细 Token 之和与 totalTokens 严格相等且每步单价已知；
+    // 任一历史调用缺失或无单价时保持 null，前端诚实显示“—”，不以局部历史伪造整会话费用。
+    let session_total_cost = if session_complete && metrics["totalIncomplete"] != true {
+        count(&metrics["totalTokens"]).and_then(|session_tokens| {
+            let session_parts = session_raw.as_array()?;
+            if session_parts.len() > MAX_PARTS {
+                return None;
+            }
+            if session_tokens == 0 {
+                return (session_parts.is_empty() || parts_total(&session_raw) == Some(0))
+                    .then_some(0.0);
+            }
+            if session_parts.is_empty() || parts_total(&session_raw) != Some(session_tokens) {
+                return None;
+            }
+            parts_cost_usd(prices, session_parts, antigravity)
+        })
+    } else {
+        None
+    };
     metrics["billing"] = json!({"models":models,"rows":rows,
         "totalTokens":count(&metrics["turnTokens"]),
-        "totalCostUsd":total_cost.filter(|cost| cost.is_finite() && *cost >= 0.0)});
+        "totalCostUsd":total_cost.filter(|cost| cost.is_finite() && *cost >= 0.0),
+        "sessionTotalCostUsd":session_total_cost.filter(|cost| cost.is_finite() && *cost >= 0.0)});
     metrics
 }
 
@@ -381,15 +427,17 @@ pub(super) fn with_prices(mut metrics: Value, prices: &Value) -> Value {
 pub(super) fn enrich(metrics: Value, directory: &Path) -> Value {
     let prices = crate::public_prices::snapshot(directory);
     let antigravity = antigravity_metrics(&metrics);
-    if prices.is_object()
-        && let Some(parts) = metrics["_billingParts"].as_array()
-    {
-        for part in parts {
-            // 与计价使用同一匹配规则：AGY 服务标签变体已能按基础型号计价时，不再反复触发无效的补刷。
-            if let Some(model) = part["model"].as_str().filter(|m| !m.is_empty())
-                && model_price(&prices, model, antigravity).is_none()
-            {
-                crate::public_prices::notify_missing(directory, model);
+    if prices.is_object() {
+        for key in ["_billingParts", "_sessionBillingParts"] {
+            if let Some(parts) = metrics[key].as_array() {
+                for part in parts {
+                    // 与计价使用同一匹配规则：AGY 服务标签变体已能按基础型号计价时，不再反复触发无效的补刷。
+                    if let Some(model) = part["model"].as_str().filter(|m| !m.is_empty())
+                        && model_price(&prices, model, antigravity).is_none()
+                    {
+                        crate::public_prices::notify_missing(directory, model);
+                    }
+                }
             }
         }
     }
@@ -784,5 +832,143 @@ mod tests {
             &billed["billing"]["totalCostUsd"],
             700.0 * 6e-6 + 70.0 * 3e-5 + 100.0 * 6e-7,
         );
+    }
+
+    #[test]
+    fn session_total_cost_aggregates_all_turns_and_honestly_degrades_when_incomplete() {
+        let first_turn = responses_part(
+            "model-a",
+            &json!({"input_tokens": 1000, "output_tokens": 100, "cached_input_tokens": 200}),
+            false,
+            &Value::Null,
+        );
+        let second_turn = responses_part(
+            "model-b",
+            &json!({"input_tokens": 2000, "output_tokens": 200, "cached_input_tokens": 500}),
+            false,
+            &Value::Null,
+        );
+        let mut metrics = json!({"turnId": "t2", "turnTokens": 2200, "totalTokens": 3300});
+        attach(&mut metrics, json!([second_turn.clone()]), true);
+        attach_session(
+            &mut metrics,
+            json!([first_turn.clone(), second_turn.clone()]),
+            true,
+        );
+        let billed = with_prices(metrics, &prices());
+        assert!(
+            billed.get("_sessionBillingParts").is_none()
+                && billed.get("_sessionBillingComplete").is_none(),
+            "临时会话计费字段不得泄露到对外 JSON"
+        );
+        let first_expected = 800.0 * 2e-6 + 100.0 * 1e-5 + 200.0 * 2e-7;
+        let second_expected = 1500.0 * 3e-6 + 200.0 * 1.5e-5 + 500.0 * 3e-7;
+        close(&billed["billing"]["totalCostUsd"], second_expected);
+        close(
+            &billed["billing"]["sessionTotalCostUsd"],
+            first_expected + second_expected,
+        );
+
+        // 1) 任一历史轮次缺价时，本轮费用不受影响，但整会话累计费用必须为 null。
+        let unknown_turn = responses_part(
+            "unknown-model",
+            &json!({"input_tokens": 500, "output_tokens": 50, "cached_input_tokens": 0}),
+            false,
+            &Value::Null,
+        );
+        let mut missing_price = json!({"turnId": "t2", "turnTokens": 2200, "totalTokens": 2750});
+        attach(&mut missing_price, json!([second_turn.clone()]), true);
+        attach_session(
+            &mut missing_price,
+            json!([unknown_turn, second_turn.clone()]),
+            true,
+        );
+        let missing_billed = with_prices(missing_price, &prices());
+        close(&missing_billed["billing"]["totalCostUsd"], second_expected);
+        assert!(missing_billed["billing"]["sessionTotalCostUsd"].is_null());
+
+        // 2) totalTokens 与明细合计不一致或 totalIncomplete=true 时，严禁返回半截整会话费用。
+        let mut mismatched = json!({"turnId": "t2", "turnTokens": 2200, "totalTokens": 4000});
+        attach(&mut mismatched, json!([second_turn.clone()]), true);
+        attach_session(&mut mismatched, json!([first_turn.clone(), second_turn.clone()]), true);
+        assert!(with_prices(mismatched, &prices())["billing"]["sessionTotalCostUsd"].is_null());
+
+        let mut incomplete = json!({"turnId": "t2", "turnTokens": 2200, "totalTokens": 3300, "totalIncomplete": true});
+        attach(&mut incomplete, json!([second_turn.clone()]), true);
+        attach_session(&mut incomplete, json!([first_turn.clone(), second_turn.clone()]), true);
+        assert!(with_prices(incomplete, &prices())["billing"]["sessionTotalCostUsd"].is_null());
+
+        // 3) 未显式声明 _sessionBillingComplete == true（即使 totalTokens == 0 且带空数组）绝不放行 0 费用。
+        let zero_without_flag = json!({
+            "turnId": "t0", "turnTokens": 0, "totalTokens": 0, "_sessionBillingParts": []
+        });
+        assert!(with_prices(zero_without_flag, &prices())["billing"]["sessionTotalCostUsd"].is_null());
+
+        // 4) 整会话明细超出 MAX_PARTS (2048) 上限时，整会话累计费用必须诚实降级为 null。
+        let unit = responses_part(
+            "model-a",
+            &json!({"input_tokens": 1, "output_tokens": 1, "cached_input_tokens": 0}),
+            false,
+            &Value::Null,
+        );
+        let over_limit: Vec<Value> = std::iter::repeat_n(unit, MAX_PARTS + 1).collect();
+        let mut over_metrics = json!({
+            "turnId": "t2",
+            "turnTokens": 2200,
+            "totalTokens": (MAX_PARTS as u64 + 1) * 2
+        });
+        attach(&mut over_metrics, json!([second_turn]), true);
+        attach_session(&mut over_metrics, json!(over_limit), true);
+        let over_billed = with_prices(over_metrics, &prices());
+        close(&over_billed["billing"]["totalCostUsd"], second_expected);
+        assert!(over_billed["billing"]["sessionTotalCostUsd"].is_null());
+    }
+
+    #[test]
+    fn antigravity_multi_turn_session_cost_aggregates_all_turns_and_blocks_gap() {
+        let prices = json!({"gemini-4-neon":{"input_cost_per_token":2e-6,
+            "output_cost_per_token":1e-5,"cache_read_input_token_cost":2e-7}});
+        let part1 = responses_part(
+            "gemini-4-neon",
+            &json!({"inputTokens":1000,"outputTokens":100,"cachedInputTokens":500}),
+            true,
+            &Value::Null,
+        );
+        let part2 = responses_part(
+            "gemini-4-neon",
+            &json!({"inputTokens":2000,"outputTokens":200,"cachedInputTokens":1500}),
+            true,
+            &Value::Null,
+        );
+        let turns = [
+            json!({"id":"t1","_acpUsage":{"inputTokens":1000,"uncachedInputTokens":500,
+                "cachedReadTokens":500,"outputTokens":100,"totalTokens":1100,
+                "billingParts":[part1],"billingComplete":true}}),
+            json!({"id":"t2","_acpUsage":{"inputTokens":2000,"uncachedInputTokens":500,
+                "cachedReadTokens":1500,"outputTokens":200,"totalTokens":2200,
+                "billingParts":[part2.clone()],"billingComplete":true}}),
+        ];
+        let metrics = crate::antigravity::projection::compute_session_metrics(
+            &turns, &Value::Null, "gemini-4-neon", 1000,
+        );
+        let billed = with_prices(metrics, &prices);
+        let cost1 = 500.0 * 2e-6 + 100.0 * 1e-5 + 500.0 * 2e-7;
+        let cost2 = 500.0 * 2e-6 + 200.0 * 1e-5 + 1500.0 * 2e-7;
+        close(&billed["billing"]["totalCostUsd"], cost2);
+        close(&billed["billing"]["sessionTotalCostUsd"], cost1 + cost2);
+
+        // 前一轮缺失用量时保留本轮费用，但整会话费用置空。
+        let gap_turns = [
+            json!({"id":"t1"}),
+            json!({"id":"t2","_acpUsage":{"inputTokens":2000,"uncachedInputTokens":500,
+                "cachedReadTokens":1500,"outputTokens":200,"totalTokens":2200,
+                "billingParts":[part2],"billingComplete":true}}),
+        ];
+        let gap_metrics = crate::antigravity::projection::compute_session_metrics(
+            &gap_turns, &Value::Null, "gemini-4-neon", 1000,
+        );
+        let gap_billed = with_prices(gap_metrics, &prices);
+        close(&gap_billed["billing"]["totalCostUsd"], cost2);
+        assert!(gap_billed["billing"]["sessionTotalCostUsd"].is_null());
     }
 }

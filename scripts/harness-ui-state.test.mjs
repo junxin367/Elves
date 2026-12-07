@@ -27713,14 +27713,14 @@ test("设置页会话实例按上次选择记忆恢复，不再跟随当前选�
   otherScope.mounted.dispose();
 });
 
-test("Token 明细按双列显示整串数量与金额，合计单独一行，悬停与固定均不提供关闭按钮", async () => {
+test("Token 明细按双列显示整串数量与金额，汇总行同排显示本轮与累计，悬停与固定均不提供关闭按钮", async () => {
   const h = composerMetricsHarness(), c = h.context;
   const billing = { models: ["model-a"], rows: [
     { kind: "input", tokens: 18400, costUsd: .0368 },
     { kind: "output", tokens: 4800, costUsd: .048 },
     { kind: "cacheRead", tokens: 63200, costUsd: .01264 },
-  ], totalTokens: 86400, totalCostUsd: .09744 };
-  const value = c.normalizeComposerMetrics(h.value({ billing }));
+  ], totalTokens: 86400, totalCostUsd: .09744, sessionTotalCostUsd: 3.84 };
+  const value = c.normalizeComposerMetrics(h.value({ billing, totalTokens: 20_000_000 }));
   const content = c.composerMetricsDetail(value, [
     ["首 Token", "420ms"], ["本轮耗时", "32s"], ["缓存命中", "77.5%"],
     ["速度", "150tk/s"], ["工具耗时", "31.2s"],
@@ -27728,45 +27728,79 @@ test("Token 明细按双列显示整串数量与金额，合计单独一行，�
   const root = c.element("div", "");
   content.render(root, false, () => {});
   assert.match(root.textContent, /model-a输入18\.4k \/ \$0\.04输出4\.8k \/ \$0\.05缓存读取63\.2k \/ \$0\.01/);
-  assert.match(root.textContent, /合计86\.4k \/ \$0\.10/);
-  assert.doesNotMatch(root.textContent, /类型|费用 \$|单价|公式|口径|未缓存|其中|每百万|会话累计/);
+  assert.match(root.textContent, /本轮86\.4k \/ \$0\.10累计20M \/ \$3\.84/);
+  assert.doesNotMatch(root.textContent, /类型|费用 \$|单价|公式|口径|未缓存|其中|每百万|合计/);
   const flatten = node => [node, ...node.children.flatMap(flatten)];
   const nodes = flatten(root);
   assert.ok(nodes.every(node => !["table", "thead", "tbody", "tfoot", "tr", "td", "th"].includes(node.tag)));
-  assert.equal(nodes.filter(node => node.attributes.role === "listitem").length, 4);
+  assert.equal(nodes.filter(node => node.attributes.role === "listitem").length, 5);
   assert.deepEqual(nodes.filter(node => node.className === "composer-metrics-detail-timing-item")
     .map(node => node.textContent), ["速度150tk/s", "首 Token420ms", "缓存命中77.5%", "本轮耗时32s", "工具耗时31.2s"]);
-  assert.deepEqual(nodes.filter(node => node.dataset.slot).map(node => node.dataset.slot), ["input", "output", "read", "total"]);
+  assert.deepEqual(nodes.filter(node => node.dataset.slot).map(node => node.dataset.slot),
+    ["input", "output", "read", "turn-total", "session-total"]);
+  const totalsRow = nodes.find(node => node.className === "composer-metrics-detail-totals");
+  assert.ok(totalsRow, "双列汇总行应由 composer-metrics-detail-totals 容器包裹");
   assert.match(nodes.find(node => node.dataset.slot === "input").attributes["aria-label"], /18,400 Token/);
+  assert.match(nodes.find(node => node.dataset.slot === "session-total").attributes["aria-label"], /累计 20,000,000 Token，费用 \$3\.84/);
   assert.equal(nodes.filter(node => node.tag === "button").length, 0, "悬停不显示关闭按钮");
   const pinned = c.element("div", "");
   content.render(pinned, true);
   assert.equal(pinned.textContent, root.textContent);
   assert.equal(flatten(pinned).filter(node => node.tag === "button").length, 0);
-  // 校验两列等宽网格布局与禁止非合计项跨列，确保奇数末尾项（如无缓存写入时的“缓存读取”）严格留在左列垂直对齐。
+  // 校验两列等宽网格布局、方案 A 双列汇总行（左本轮/右累计）与单侧汇总跨列回退。
   const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
   assert.match(css, /\.composer-metrics-detail-body\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
   assert.match(css, /\.composer-metrics-detail-usage,\.composer-metrics-detail-timings\{[^}]*grid-template-columns:subgrid/);
-  assert.match(css, /\.composer-metrics-detail-field\[data-slot=total\]\{[^}]*grid-column:1\/-1/);
+  assert.match(css, /\.composer-metrics-detail-totals\{[^}]*grid-column:1\/-1;display:grid;grid-template-columns:subgrid/);
+  assert.match(css, /\.composer-metrics-detail-totals:first-child\{[^}]*border-top:0/);
+  assert.match(css, /\.composer-metrics-detail-totals>\.composer-metrics-detail-field :is\(\.composer-metrics-detail-label,\.composer-metrics-detail-fee\)\{color:inherit\}/);
+  assert.match(css, /\.composer-metrics-detail-totals>\.composer-metrics-detail-field \.composer-metrics-detail-value::before,\.composer-metrics-detail-totals>\.composer-metrics-detail-field \.composer-metrics-detail-value::after\{font-weight:400\}/);
+  assert.match(css, /\.composer-metrics-detail-totals\.is-single>\.composer-metrics-detail-field\{[^}]*grid-column:1\/-1/);
+  assert.match(css, /@media\(max-width:340px\)\{\.composer-tooltip\.composer-metrics-detail\{--detail-pad:7px;--detail-gutter:8px;--detail-gap:5px\}\}/);
   assert.doesNotMatch(css, /\.composer-metrics-detail-(?:field:nth-child|timing-item:last-child)[^{]*\{[^}]*grid-column:1\/-1/);
   assert.match(css, /\.composer-metrics-detail-value\{[^}]*min-width:0;max-width:100%/);
   assert.match(css, /\.composer-anchor>\.composer-metrics\{[^}]*cursor:pointer/);
 });
 
-test("Token 明细保留未知费用，极小非零费用不显示免费，非法快照不能补齐合计", () => {
+test("Token 明细保留未知费用，极小非零费用不显示免费，非法或缺失累计时不伪造整会话费用", () => {
   const h = composerMetricsHarness(), c = h.context;
   const billing = { models: ["model-a"], rows: [
     { kind: "input", tokens: 10, costUsd: .000001 },
     { kind: "output", tokens: 5, costUsd: null },
     { kind: "cacheRead", tokens: 20, costUsd: .00001 },
-  ], totalTokens: 35, totalCostUsd: .000011 };
+  ], totalTokens: 35, totalCostUsd: .000011, sessionTotalCostUsd: null };
   const value = c.normalizeComposerMetrics(h.value({ billing }));
   assert.equal(value.billing.totalCostUsd, null);
+  assert.equal(value.billing.sessionTotalCostUsd, null);
   const root = c.element("div", "");
   c.composerMetricsDetail(value, []).render(root, false, () => {});
   assert.match(root.textContent, /<\$0\.01/);
   assert.match(root.textContent, /输出5 \/ —/);
-  assert.match(root.textContent, /合计35 \/ —/);
+  assert.match(root.textContent, /本轮35 \/ —累计5M \/ —/);
+  // totalIncomplete=true 时隐藏累计列并清掉整会话费用，单列本轮回退为 is-single 占满整行。
+  const incomplete = c.normalizeComposerMetrics(h.value({
+    source: "antigravity-acp",
+    totalIncomplete: true,
+    totalTokens: 5_000_000,
+    billing: { ...billing, sessionTotalCostUsd: 9.99 },
+  }));
+  assert.equal(incomplete.billing.sessionTotalCostUsd, null);
+  const incompleteRoot = c.element("div", "");
+  c.composerMetricsDetail(incomplete, []).render(incompleteRoot, false, () => {});
+  assert.match(incompleteRoot.textContent, /本轮35 \/ —/);
+  assert.doesNotMatch(incompleteRoot.textContent, /累计/);
+  const flatten = node => [node, ...node.children.flatMap(flatten)];
+  assert.ok(flatten(incompleteRoot).some(n => n.className === "composer-metrics-detail-totals is-single"));
+  // 整会话累计刷新时详情缓存键必须同步变化，驱动已展开浮层原位更新。
+  const prevKey = c.composerMetricsDetail(c.normalizeComposerMetrics(h.value({
+    billing: { models: ["model-a"], rows: [{ kind: "input", tokens: 10, costUsd: .01 }], totalTokens: 10, totalCostUsd: .01, sessionTotalCostUsd: 1.2 },
+    totalTokens: 1000,
+  })), []).key;
+  const nextKey = c.composerMetricsDetail(c.normalizeComposerMetrics(h.value({
+    billing: { models: ["model-a"], rows: [{ kind: "input", tokens: 10, costUsd: .01 }], totalTokens: 10, totalCostUsd: .01, sessionTotalCostUsd: 1.5 },
+    totalTokens: 1000,
+  })), []).key;
+  assert.notEqual(prevKey, nextKey);
   const invalid = structuredClone(billing);
   invalid.rows.push(invalid.rows[0]);
   assert.equal(c.normalizeComposerMetrics(h.value({ billing: invalid })).billing, null);
@@ -27777,7 +27811,7 @@ test("Token 明细保留未知费用，极小非零费用不显示免费，非�
   const legacyRoot = c.element("div", "");
   c.composerMetricsDetail(oldClaude, []).render(legacyRoot, false, () => {});
   assert.doesNotMatch(legacyRoot.textContent, /输入/, "没有缓存写入明细时不能把含写入的 Token 当成普通输入");
-  const cacheWrites = c.normalizeComposerMetrics(h.value({ billing: {
+  const cacheWrites = c.normalizeComposerMetrics(h.value({ totalTokens: null, billing: {
     models: [], rows: [
       { kind: "cacheWrite5m", tokens: 0, costUsd: 0 },
       { kind: "cacheWrite1h", tokens: 2, costUsd: .00001 },
@@ -27786,8 +27820,37 @@ test("Token 明细保留未知费用，极小非零费用不显示免费，非�
   } }));
   const cacheRoot = c.element("div", "");
   c.composerMetricsDetail(cacheWrites, []).render(cacheRoot, false, () => {});
-  assert.match(cacheRoot.textContent, /缓存写入5 \/ —合计5 \/ —/);
-  assert.doesNotMatch(cacheRoot.textContent, /输入|输出|缓存读取|5m|1h/, "有缓存写入也不能为缺失项目补占位");
+  assert.match(cacheRoot.textContent, /缓存写入5 \/ —本轮5 \/ —/);
+  assert.doesNotMatch(cacheRoot.textContent, /输入|输出|缓存读取|5m|1h|累计/, "有缓存写入也不能为缺失项目补占位");
+  // 仅有整会话累计且无分项明细行时，汇总行应为 usage 首子元素并跨满整行（is-single），且正确保留 0 Token / $0.00 与 0 / —。
+  const sessionOnlyZero = c.normalizeComposerMetrics(h.value({
+    inputTokens: null, outputTokens: null, cachedInputTokens: null, turnTokens: null,
+    totalTokens: 0,
+    billing: { models: ["model-a"], rows: [], totalTokens: null, totalCostUsd: null, sessionTotalCostUsd: 0 },
+  }));
+  const sessionOnlyRoot = c.element("div", "");
+  c.composerMetricsDetail(sessionOnlyZero, []).render(sessionOnlyRoot, false, () => {});
+  const usageChildren = sessionOnlyRoot.children[1].children[0].children;
+  assert.equal(usageChildren.length, 1);
+  assert.equal(usageChildren[0].className, "composer-metrics-detail-totals is-single");
+  assert.equal(usageChildren[0].textContent, "累计0 / $0.00");
+  const sessionOnlyUnknownCost = c.normalizeComposerMetrics(h.value({
+    inputTokens: null, outputTokens: null, cachedInputTokens: null, turnTokens: null,
+    totalTokens: 0,
+    billing: { models: ["model-a"], rows: [], totalTokens: null, totalCostUsd: null, sessionTotalCostUsd: null },
+  }));
+  const sessionUnknownRoot = c.element("div", "");
+  c.composerMetricsDetail(sessionOnlyUnknownCost, []).render(sessionUnknownRoot, false, () => {});
+  assert.equal(sessionUnknownRoot.children[1].children[0].children[0].textContent, "累计0 / —");
+  // 非两源（codex-rollout）上报 totalIncomplete=true 时归一化阶段同样清零整会话费用并隐藏累计列。
+  const codexIncomplete = c.normalizeComposerMetrics(h.value({
+    source: "codex-rollout",
+    totalIncomplete: true,
+    totalTokens: 5_000_000,
+    billing: { ...billing, sessionTotalCostUsd: 12.34 },
+  }));
+  assert.equal(codexIncomplete.totalIncomplete, true);
+  assert.equal(codexIncomplete.billing.sessionTotalCostUsd, null);
 });
 
 test("Token 详情各类指标缺项后保持既有顺序，空指标不产生空容器", () => {
@@ -27821,7 +27884,7 @@ test("Token 详情只排列有数据的用量项，保留零值、未知费用�
   const rows = root.children[1].children[0].children;
   assert.deepEqual(rows.map(row => row.dataset.slot), ["output", "read", "write"]);
   assert.match(root.textContent, /输出0 \/ —缓存读取0 \/ \$0\.00缓存写入5 \/ —/);
-  assert.doesNotMatch(root.textContent, /输入|合计/);
+  assert.doesNotMatch(root.textContent, /输入|本轮|累计|合计/);
   assert.equal(root.children[1].children.length, 1, "没有指标时不生成下方空区");
 });
 
@@ -27834,19 +27897,20 @@ test("缓存写入的三种计价档只显示一格，先合计原始费用再�
     { kind: "output", tokens: 0, costUsd: 0 },
     { kind: "cacheWrite5m", tokens: 100_000, costUsd: .0041 },
   ];
+  const flatten = node => [node, ...node.children.flatMap(flatten)];
   const render = (rows, tokens) => {
-    const billing = {rows, totalTokens: tokens, totalCostUsd: rows.reduce((a,r) => a+r.costUsd, 0)};
-    const detail = c.composerMetricsDetail(c.normalizeComposerMetrics(h.value({billing, cachedInputTokens:0})), []);
+    const billing = {rows, totalTokens: tokens, totalCostUsd: rows.reduce((a,r) => a+r.costUsd, 0), sessionTotalCostUsd: 80};
+    const detail = c.composerMetricsDetail(c.normalizeComposerMetrics(h.value({billing, cachedInputTokens:0, totalTokens: 25_000_000})), []);
     const root = c.element("div"); detail.render(root);
-    return root.children[1].children[0].children.map(r => [r.dataset.slot, r.textContent]);
+    return flatten(root.children[1].children[0]).filter(r => r.dataset.slot).map(r => [r.dataset.slot, r.textContent]);
   };
   assert.deepEqual(render(rows, 12_903_000), [
     ["input","输入12.8M / $38.40"], ["output","输出0 / $0.00"], ["read","缓存读取0 / $0.00"],
-    ["write","缓存写入103k / $0.01"], ["total","合计12.9M / $38.41"]
+    ["write","缓存写入103k / $0.01"], ["turn-total","本轮12.9M / $38.41"], ["session-total","累计25M / $80.00"]
   ]);
   const zero = rows.filter(r => !r.kind.startsWith("cacheWrite"));
   zero.push({kind:"cacheWrite5m",tokens:0,costUsd:0});
-  assert.deepEqual(render(zero,12_800_000).map(([k]) => k), ["input","output","read","total"]);
+  assert.deepEqual(render(zero,12_800_000).map(([k]) => k), ["input","output","read","turn-total","session-total"]);
   assert.equal(c.composerMetricsFee(.00499), "<$0.01");
   assert.equal(c.composerMetricsFee(.005), "$0.01");
   assert.equal(c.composerMetricsCompact(999950), "1M");

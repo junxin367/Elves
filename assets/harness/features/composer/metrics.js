@@ -39,19 +39,24 @@ function normalizeComposerBilling(value) {
   return { models: Array.isArray(value.models) ? [...new Set(value.models.filter(model =>
     typeof model === "string" && model.trim() && model.length <= 256))].slice(0, 16) : [],
     rows, totalTokens,
-    totalCostUsd: complete && composerMetricsNumber(value.totalCostUsd) ? value.totalCostUsd : null };
+    totalCostUsd: complete && composerMetricsNumber(value.totalCostUsd) ? value.totalCostUsd : null,
+    sessionTotalCostUsd: composerMetricsNumber(value.sessionTotalCostUsd) ? value.sessionTotalCostUsd : null };
 }
 export function normalizeComposerMetrics(value, previous = null) {
   if (!value || !["codex-rollout", "codex-side", "claude-native", "antigravity-acp"].includes(value.source)
       || typeof value.turnId !== "string" || value.turnId.length > 120) return null;
   const result = { source: value.source, turnId: value.turnId };
-  if (["codex-side", "antigravity-acp"].includes(value.source) && value.totalIncomplete === true)
+  if (value.totalIncomplete === true)
     result.totalIncomplete = true;
   for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "turnTokens", "steps", "totalTokens", "durationMs", "generationDurationMs", "tokensPerSecond", "firstTokenMs", "cacheExpiresAtMs", "cacheObservedAtMs", "cacheTtlMs"])
     result[key] = composerMetricsNumber(value[key])
       && (key === "tokensPerSecond" || Number.isSafeInteger(value[key])) ? value[key] : null;
   result.cacheHitRate = composerMetricsNumber(value.cacheHitRate) && value.cacheHitRate <= 1 ? value.cacheHitRate : null;
   result.billing = normalizeComposerBilling(value.billing);
+  // 整会话累计 Token 未知或不完整时，禁止保留孤立的整会话累计费用。
+  if (result.billing && (result.totalIncomplete === true || !Number.isSafeInteger(result.totalTokens))) {
+    result.billing.sessionTotalCostUsd = null;
+  }
   result.cacheExpirySource = ["response", "request", "model-default"].includes(value.cacheExpirySource) ? value.cacheExpirySource : null;
   if (Object.hasOwn(value, "cacheRemainingMs")) {
     // 允许最长 24h 的已知 TTL；接收时折算为本机截止时间，避免手机与服务端时钟偏差，存档仅保留截止时间。
@@ -311,7 +316,7 @@ export function composerMetricsDetail(metrics, timings) {
       rows.push({ kind: "output", tokens: metrics.outputTokens, costUsd: null });
     if (Number.isSafeInteger(metrics.cachedInputTokens))
       rows.push({ kind: "cacheRead", tokens: metrics.cachedInputTokens, costUsd: metrics.cachedInputTokens === 0 ? 0 : null });
-    billing = { models: [], rows, totalTokens: metrics.turnTokens, totalCostUsd: null };
+    billing = { models: [], rows, totalTokens: metrics.turnTokens, totalCostUsd: null, sessionTotalCostUsd: null };
   }
   const byKind = new Map(billing.rows.map(row => [row.kind, row]));
   const writes = ["cacheWrite5m", "cacheWrite1h", "cacheWrite"].map(kind => byKind.get(kind)).filter(row => row?.tokens > 0);
@@ -324,19 +329,27 @@ export function composerMetricsDetail(metrics, timings) {
   // 用户要求无内容的项目不留空位：先过滤，再按输入、输出、读取、写入的顺序连续排列；已知零值仍保留。
   const fields = [["输入", byKind.get("input"), "input"], ["输出", byKind.get("output"), "output"],
     ["缓存读取", read, "read"], ["缓存写入", write, "write"]].filter(([, row]) => row);
-  const hasTotal = Number.isSafeInteger(billing.totalTokens) && billing.totalTokens >= 0;
-  if (hasTotal) fields.push(["合计", { tokens: billing.totalTokens, costUsd: billing.totalCostUsd }, "total"]);
+  // 用户确认方案 A：原单行“合计”改为同排双列汇总行（左“本轮”、右“累计”），复用等宽两列 subgrid 轨道；
+  // 任一侧总量缺失时省略对应项，仅剩一项时跨满整行不留空洞；费用未知时保留 Token 并将费用显示为“—”。
+  const totals = [];
+  if (Number.isSafeInteger(billing.totalTokens) && billing.totalTokens >= 0) {
+    totals.push(["本轮", { tokens: billing.totalTokens, costUsd: billing.totalCostUsd }, "turn-total"]);
+  }
+  if (metrics.totalIncomplete !== true && Number.isSafeInteger(metrics.totalTokens) && metrics.totalTokens >= 0) {
+    totals.push(["累计", { tokens: metrics.totalTokens, costUsd: billing.sessionTotalCostUsd ?? null }, "session-total"]);
+  }
   const timingValues = new Map(timings);
   const timingFields = ["速度", "首 Token", "缓存命中", "本轮耗时", "生成耗时", "工具耗时", "压缩耗时"]
     .map(label => [label, timingValues.get(label)])
     .filter(([, value]) => typeof value === "string" ? value.trim().length > 0
       : typeof value === "number" && Number.isFinite(value));
-  if (!fields.length && !timingFields.length) return null;
+  if (!fields.length && !totals.length && !timingFields.length) return null;
   const accessible = (label, row) => `${label} ${Number.isSafeInteger(row?.tokens) ? formatExactTokenCount(row.tokens) : "—"} Token，费用 ${composerMetricsFee(row?.costUsd)}`;
   const model = billing.models.join(" · ") || "Token 统计";
   return {
-    key: JSON.stringify([metrics.turnId, model, fields, timingFields]),
-    label: [model, ...fields.map(([label, row]) => accessible(label, row))].join("。"),
+    key: JSON.stringify([metrics.turnId, model, fields, totals, timingFields]),
+    label: [model, ...fields.map(([label, row]) => accessible(label, row)),
+      ...totals.map(([label, row]) => accessible(label, row))].join("。"),
     render(node) {
       // 点击固定和悬停使用同一张无表头的详情卡；用户不需要右上关闭按钮，原触发器、外部点击和 Esc 收起。
       const header = element("div", "composer-metrics-detail-header");
@@ -345,11 +358,11 @@ export function composerMetricsDetail(metrics, timings) {
       header.append(title);
       node.append(header);
       const body = element("div", "composer-metrics-detail-body");
-      if (fields.length) {
+      if (fields.length || totals.length) {
         const usage = element("div", "composer-metrics-detail-usage");
         usage.setAttribute("role", "list");
-        usage.setAttribute("aria-label", "本轮 Token 和估算费用");
-        for (const [label, field, slot] of fields) {
+        usage.setAttribute("aria-label", "Token 和估算费用");
+        const buildField = ([label, field, slot]) => {
           const row = element("div", "composer-metrics-detail-field");
           row.dataset.slot = slot;
           row.setAttribute("role", "listitem");
@@ -359,7 +372,14 @@ export function composerMetricsDetail(metrics, timings) {
           text.append(element("span", "composer-metrics-detail-fee", ` / ${composerMetricsFee(field?.costUsd)}`));
           value.append(text);
           row.append(element("span", "composer-metrics-detail-label", label), value);
-          usage.append(row);
+          return row;
+        };
+        for (const entry of fields) usage.append(buildField(entry));
+        if (totals.length) {
+          const totalsRow = element("div", `composer-metrics-detail-totals${totals.length === 1 ? " is-single" : ""}`);
+          totalsRow.setAttribute("role", "presentation");
+          for (const entry of totals) totalsRow.append(buildField(entry));
+          usage.append(totalsRow);
         }
         body.append(usage);
       }
