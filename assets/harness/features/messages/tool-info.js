@@ -161,8 +161,10 @@ export function renderSkillReadItem(item, previous, info) {
   node.className = `skill-read-item${running ? " running" : ""}${interrupted ? " interrupted" : ""}${failed ? " failed" : ""}`;
   const label = running ? `正在读取 ${info.name} 技能` : interrupted ? `已中断读取 ${info.name} 技能`
     : failed ? `读取 ${info.name} 技能失败` : `已读取 ${info.name} 技能`;
-  const visual = running ? element("span", "spinner skill-read-icon") : icon("wrench");
+  // 用户确认技能读取进行中同步采用微缩星轨彗星（sessionActive）。
+  const visual = icon(running ? "sessionActive" : "wrench");
   visual.classList.add("skill-read-icon");
+  if (running) visual.classList.add("is-active");
   node.replaceChildren(visual, element("span", "skill-read-label", label));
   node.setAttribute("role", "status");
   node.setAttribute("aria-label", label);

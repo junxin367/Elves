@@ -822,9 +822,10 @@ export function renderImageViewGroup(records, previous) {
   const failed = groupRecords.some(record => record?.status === "failed");
   details.className = `tool-item image-view-item${running ? " running" : ""}${failed ? " failed" : ""}`;
   if (state.running !== running) {
-    state.visual.className = running ? "spinner" : "image-view-icon";
+    // 用户确认查看图像进行中同步采用微缩星轨彗星（sessionActive），保留 .image-view-icon 避免命中 .image-view-summary>.ui-icon 箭头旋转规则。
+    state.visual.className = running ? "image-view-icon is-active" : "image-view-icon";
     state.visual.setAttribute("aria-hidden", "true");
-    state.visual.innerHTML = running ? "" : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 15-5-5L5 20"/></svg>';
+    state.visual.innerHTML = running ? icon("sessionActive").innerHTML : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="m21 15-5-5L5 20"/></svg>';
     state.running = running;
   }
   const title = running ? "正在查看图像" : failed ? "图像查看失败" : entries.length > 1 ? `已查看 ${entries.length} 张图像` : "已查看图像";

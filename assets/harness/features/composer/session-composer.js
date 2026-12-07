@@ -1195,7 +1195,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (sendBtn.dataset.action !== action || sendBtn.dataset.loading !== String(sendLoading)) {
       sendBtn.dataset.action = action;
       sendBtn.dataset.loading = String(sendLoading);
-      const indicator = sendLoading ? element("span", "spinner") : icon(action === "stop" ? "stop" : "arrowUp");
+      // 用户要求编辑区发送中状态同步采用方案 B 星轨彗星（sessionActive），替代旧 CSS 边框转圈。
+      const indicator = sendLoading ? icon("sessionActive") : icon(action === "stop" ? "stop" : "arrowUp");
+      if (sendLoading) indicator.classList.add("send-sending-icon");
       indicator.setAttribute("aria-hidden", "true");
       sendBtn.replaceChildren(indicator);
     }

@@ -14114,10 +14114,11 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
     label: "正在运行",
     icon: "sessionActive",
   });
-  const [iconsJs, styleCss, sessionMenuJs] = await Promise.all([
+  const [iconsJs, styleCss, sessionMenuJs, composerJs] = await Promise.all([
     readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
   ]);
   assert.match(iconsJs, /sessionActive:\s*'[^']*session-active-track[^']*session-active-rotor[^']*pathLength="100"[^']*session-active-halo/);
   assert.match(styleCss, /@property --session-status-active\{syntax:"<color>";inherits:true;initial-value:#0078d4\}/);
@@ -14131,6 +14132,50 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
   assert.match(styleCss, /\.session-related-menu-state\.active\{color:var\(--session-status-active\)\}/);
   assert.match(styleCss, /\.thread-state\.active \.session-active-rotor,\.workspace-reader-tab-icon\.active \.session-active-rotor\{animation:session-active-orbit 1\.4s linear infinite!important\}/);
   assert.doesNotMatch(sessionMenuJs, /mark\.classList\.add\("spinner",\s*"session-related-menu-running"\)/);
+  assert.match(composerJs, /const indicator = sendLoading \? icon\("sessionActive"\) : icon\(action === "stop" \? "stop" : "arrowUp"\);/);
+  assert.match(composerJs, /if \(sendLoading\) indicator\.classList\.add\("send-sending-icon"\);/);
+  assert.match(styleCss, /\.send-button>\.send-sending-icon\{width:16px;height:16px;color:var\(--primary-text\)\}/);
+  assert.match(styleCss, /\.send-button>\.send-sending-icon \.session-active-track\{stroke:var\(--primary-text\);stroke-opacity:\.24\}/);
+});
+
+test("会话内容过程图标升级（星轨进行中、方案 A 无框终态微符、运行态微动效与回底流体三点）契约", async () => {
+  const [iconsJs, styleCss, itemsJs, toolInfoJs, mediaJs, activityStateJs, itemPresJs] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/items.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/tool-info.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/media.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/activity-state.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/item-presentation.js", import.meta.url), "utf8"),
+  ]);
+
+  // 1. icons.js 注册全部新增与升级 SVG 图标
+  for (const name of ["toolModules", "toolDone", "toolFailed", "toolInterrupted", "toolUnknown"]) {
+    assert.match(iconsJs, new RegExp(`\\b${name}:\\s*'`), `ui/icons.js 必须注册 ${name}`);
+  }
+  assert.match(iconsJs, /thinking-bulb-core[\s\S]*thinking-bulb-spark/);
+  assert.match(iconsJs, /compaction-arrow-top[\s\S]*compaction-mid-bar[\s\S]*compaction-arrow-bottom/);
+  assert.match(iconsJs, /terminal-cursor/);
+  assert.match(iconsJs, /globe-meridian/);
+  assert.match(iconsJs, /search-lens-glint/);
+
+  // 2. 正文渲染模块接入新图标（进行中统一 sessionActive，终态方案 A 无框矢量，通用工具 toolModules）
+  assert.match(itemsJs, /const stateIcon = active \? "sessionActive" : failed \? "toolFailed" : interrupted \? "toolInterrupted" : unknown \? "toolUnknown" : "toolDone";/);
+  assert.match(toolInfoJs, /const visual = icon\(running \? "sessionActive" : "wrench"\);/);
+  assert.match(mediaJs, /state\.visual\.className = running \? "image-view-icon is-active" : "image-view-icon";/);
+  assert.match(mediaJs, /running \? icon\("sessionActive"\)\.innerHTML/);
+  assert.match(activityStateJs, /tools\.length \? "toolModules"/);
+  assert.match(itemPresJs, /icon:\s*"toolModules"/);
+
+  // 3. style.css 动效与静态收敛契约（含回底优化 A 流体弹性波浪三点）
+  assert.match(styleCss, /\.scroll-working-dots\{display:flex;align-items:center;gap:3\.5px;color:var\(--text-secondary,var\(--muted\)\)\}/);
+  assert.match(styleCss, /\.scroll-working-dots>span\{width:3\.5px;height:3\.5px;border-radius:50%;background:currentColor;animation:scroll-working-dot 1\.32s cubic-bezier\(\.36,\.07,\.19,\.97\) infinite\}/);
+  assert.match(styleCss, /\.tool-state\.is-active\{color:var\(--session-status-active\)\}/);
+  assert.match(styleCss, /\.tool-state\.is-failed\{color:var\(--danger-text,var\(--danger\)\)\}/);
+  assert.match(styleCss, /\.thinking-bulb-core,\.thinking-bulb-spark,\.search-lens-glint\{opacity:0\}/);
+  assert.match(styleCss, /\.context-compaction\[role=status\] \.compaction-arrow-top\{animation:compaction-converge-top/);
+  assert.match(styleCss, /\.subagent-item\.running>\.subagent-icon>svg\{animation:thread-spin 6s linear infinite\}/);
+  assert.match(styleCss, /\.subagent-item\.running>\.subagent-icon::after\{[^}]*animation:subagent-live-ping/);
 });
 
 test("会话列表定时时钟位于未读之后，保留更高状态并随摘要清除", () => {

@@ -204,7 +204,7 @@ export function claudeToolPresentation(item) {
     case "SendMessage": return { icon: "chat", description: join("发送消息", clip(input.to)) };
     case "EnterWorktree": return { icon: "folderClosed", description: "进入工作树" };
     case "ExitWorktree": return { icon: "folderClosed", description: "离开工作树" };
-    default: return { icon: "tools", description: readableToolName(item) };
+    default: return { icon: "toolModules", description: readableToolName(item) };
   }
 }
 export function antigravityToolPresentation(item) {
@@ -232,11 +232,11 @@ export function antigravityToolPresentation(item) {
     case "read_url_content":
       return { icon: "globe", description: join("读取网页", input.Url ? host(input.Url) : "") };
     case "invoke_subagent":
-      return { icon: "tools", description: join("调用子代理", clip(input.Role || input.TypeName)) };
+      return { icon: "toolModules", description: join("调用子代理", clip(input.Role || input.TypeName)) };
     case "send_message":
       return { icon: "chat", description: join("发送子代理消息", clip(input.Recipient)) };
     case "manage_subagents":
-      return { icon: "tools", description: "管理子代理" };
+      return { icon: "toolModules", description: "管理子代理" };
     case "manage_task":
       return { icon: "terminal", description: join("管理后台任务", clip(input.Action)) };
     case "ask_question":
@@ -248,7 +248,7 @@ export function antigravityToolPresentation(item) {
     default: {
       const title = typeof input.title === "string" ? clip(input.title) : "";
       const explore = /^(?:read|view|list|find|grep|search)\b/i.test(tool);
-      return { icon: explore ? "eye" : "tools", description: title || readableToolName(item), explore };
+      return { icon: explore ? "eye" : "toolModules", description: title || readableToolName(item), explore };
     }
   }
 }
@@ -265,7 +265,7 @@ export function genericToolPresentation(item) {
     || /(?:^|[\s_-])(?:browser|chrome|cua)(?:$|[\s_-])/i.test(`${item.server || ""} ${item.tool || ""}`);
   const title = typeof item.arguments?.title === "string"
     ? Array.from(item.arguments.title.replace(/\s+/g, " ").trim()).slice(0, 80).join("") : "";
-  return { icon: browser ? "globe" : "tools", description: title || readableToolName(item) };
+  return { icon: browser ? "globe" : "toolModules", description: title || readableToolName(item) };
 }
 export function reasoningPreviewText(item) {
   return [item.summary, item.content].flatMap(value => Array.isArray(value) ? value : [value])

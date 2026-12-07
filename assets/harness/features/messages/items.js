@@ -210,9 +210,17 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       unknown: "后台结果未知" }[background] || "";
     const label = element("strong", "", item.type === "reasoning" ? active ? "正在思考" : unknown || failed || interrupted ? "思考" : "已完成思考"
       : item.type === "commandExecution" ? active && !background ? "正在运行" : backgroundLabel || (unknown || failed || interrupted ? "执行命令" : "已运行") : titles[item.type] || item.type);
-    summary.append(!active && !failed && !interrupted && !unknown && ["commandExecution", "fileChange"].includes(item.type)
+    // 用户确认过程明细进行中统一采用同源微缩星轨彗星（sessionActive），终态采用方案 A 无框精绘线性微符。
+    const stateNode = !active && !failed && !interrupted && !unknown && ["commandExecution", "fileChange"].includes(item.type)
       ? icon(item.type === "commandExecution" ? "terminal" : "fileChange")
-      : element("span", `tool-state${active ? " spinner" : ""}`, active ? "" : failed ? "!" : interrupted ? "■" : unknown ? "?" : "✓"),
+      : (() => {
+        const stateIcon = active ? "sessionActive" : failed ? "toolFailed" : interrupted ? "toolInterrupted" : unknown ? "toolUnknown" : "toolDone";
+        const stateKind = active ? "is-active" : failed ? "is-failed" : interrupted ? "is-interrupted" : unknown ? "is-unknown" : "is-done";
+        const node = icon(stateIcon);
+        node.classList.add("tool-state", stateKind);
+        return node;
+      })();
+    summary.append(stateNode,
       label, element("span", "tool-description", name),
       element("small", "muted", active && !background ? "进行中" : item.exitCode != null && item.exitCode !== 0 ? `退出码 ${item.exitCode}`
         : failed ? "失败" : interrupted ? "已中断" : unknown ? "状态未知" : ""));

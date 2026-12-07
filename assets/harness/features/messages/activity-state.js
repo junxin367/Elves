@@ -210,6 +210,6 @@ export function workGroupSummary(items, running = false) {
   return {
     text, thinking, active: Boolean(running), kind, itemId, description: counts.join("，"),
     icon: runningIcon || currentTool?.icon || (names.length === 1 && ["Chrome", "Edge"].includes(name) || !tools.length && searches.length
-      ? "globe" : tools.length ? "tools" : changes.length ? "fileChange" : "terminal")
+      ? "globe" : tools.length ? "toolModules" : changes.length ? "fileChange" : "terminal")
   };
 }

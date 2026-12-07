@@ -59,7 +59,7 @@ export function icon(name) {
     chevronRight: '<path d="m9 6 6 6-6 6"/>',
     calendar: '<rect x="3" y="4.5" width="18" height="16.5" rx="2.5"/><path d="M8 2.5v4M16 2.5v4M3 9.5h18"/>',
     folder: '<path d="M3 9V5a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v2"/><path d="M3 10h18l-3 10H3a1 1 0 0 1-1-1Z"/>',
-    search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+    search: '<circle cx="10.5" cy="10.5" r="6.5"/><circle class="search-lens-glint" cx="10.5" cy="10.5" r="2.6" fill="currentColor" stroke="none"/><path d="m16 16 5 5"/>',
     chat: '<path d="M20 11.5a8.5 8.5 0 0 1-8.5 8.5 9 9 0 0 1-4-.9L3 21l1.9-4.5A9 9 0 0 1 4 12.5 8.5 8.5 0 0 1 12.5 4h.5a8.5 8.5 0 0 1 7 7.5Z"/>',
     // 通用问号气泡；会话等待状态按下方 chatMore / textCheck 区分回复与审批。
     chatQuestion: '<path d="M12 3a9 9 0 0 0-7.8 13.5L3 21l4.5-1.2A9 9 0 1 0 12 3Z"/><path d="M9.5 9a2.5 2.5 0 0 1 5 .5c0 1.5-2.5 1.5-2.5 3M12 16h.01"/>',
@@ -129,11 +129,18 @@ export function icon(name) {
     download: '<path d="M12 4v11m-5-4 5 5 5-5M5 20h14"/>',
     steer: '<path d="M4 5v5a4 4 0 0 0 4 4h12m-5-5 5 5-5 5"/>',
     retry: '<path d="M3 10a9 9 0 1 1 2.4 8"/><path d="M3 4v6h6"/>',
-    terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/>',
-    // 用户确认方案 A：折叠过程行运行中思考态保留柔化图标槽，消除与操作态切换时的 22px 水平跳动；
+    terminal: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3"/><path class="terminal-cursor" d="M13 15h4"/>',
+    // 用户确认方案 A（过程行）+ 柔光呼吸思考灯泡：静态态隐藏内芯微光，仅在运行态（.command-group.running）柔和呼吸；
     // 路径纵坐标居中于 24×24 画布（y=3.5..20.5，中点 12），与同行文字中轴对齐。
-    thinking: '<path d="M12 3.5a6.5 6.5 0 0 0-3.8 11.77c.53.4.8.95.8 1.56V17.5h6v-.67c0-.61.27-1.16.8-1.56A6.5 6.5 0 0 0 12 3.5Z"/><path d="M9.5 20.5h5"/>',
-    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/>',
+    thinking: '<circle class="thinking-bulb-core" cx="12" cy="10" r="3.6" fill="currentColor" stroke="none"/><path d="M12 3.5a6.5 6.5 0 0 0-3.8 11.77c.53.4.8.95.8 1.56V17.5h6v-.67c0-.61.27-1.16.8-1.56A6.5 6.5 0 0 0 12 3.5Z"/><path d="M9.5 20.5h5"/><path class="thinking-bulb-spark" d="M12 8.2v3.6M10.2 10h3.6" stroke-width="1.5"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18" opacity=".68"/><path class="globe-meridian" d="M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/>',
+    // 用户确认正文通用工具与右上角四格工具栏区隔：采用三层叠放模块图标，运行态上下错峰轻呼吸。
+    toolModules: '<path class="tool-mod-a" d="M12 3 4.5 7.2 12 11.4l7.5-4.2Z"/><path class="tool-mod-b" d="M4.5 12 12 16.2l7.5-4.2"/><path class="tool-mod-a" d="M4.5 16.8 12 21l7.5-4.2"/>',
+    // 用户确认过程明细终态符采用方案 A（无框精绘线性微符），以统一 24px 矢量替代系统 Unicode 字符，避免跨平台字重与基线漂移。
+    toolDone: '<path d="m6 12.5 4 4 8-8.5" stroke-width="2"/>',
+    toolFailed: '<path d="M12 5.5v8.2" stroke-width="2.2"/><circle cx="12" cy="17.8" r="1.35" fill="currentColor" stroke="none"/>',
+    toolInterrupted: '<rect x="7.5" y="7.5" width="9" height="9" rx="2.2" fill="currentColor" stroke="none"/>',
+    toolUnknown: '<path d="M9.2 9a3 3 0 0 1 5.6 1.2c0 1.8-2.8 2.2-2.8 3.8" stroke-width="1.95"/><circle cx="12" cy="17.8" r="1.25" fill="currentColor" stroke="none"/>',
     // 用户确认右上格换为后台命令图标并柔和呼吸；9/24 的缩放只作用于该格，左下侧边未读独立保留。
     tools: '<rect x="3" y="3" width="6" height="6" rx="2"/><rect class="session-tools-upper-right" x="15" y="3" width="6" height="6" rx="2"/><g class="session-tools-background-task"><g transform="translate(13.5 1.5) scale(.375)" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></g></g><rect class="session-tools-lower-left" x="3" y="15" width="6" height="6" rx="2"/><rect x="15" y="15" width="6" height="6" rx="2"/><circle class="session-tools-unread-dot" cx="6" cy="18" r="3"/>',
     laptop: '<path d="M5 4h14v12H5ZM2 20h20l-3-4H5Z"/>',
@@ -150,7 +157,8 @@ export function icon(name) {
     fileChange: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6M8 14h8m-4-4v8"/>',
     stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>',
     model: '<path d="m12 3 7.5 4.3v8.7L12 20.3 4.5 16V7.3Z"/><path d="m4.5 7.3 7.5 4.4 7.5-4.4M12 11.7v8.6"/>',
-    compaction: '<path d="M5 7h14M7 12h10M9 17h6"/>',
+    // 用户确认上下文压缩图标采用上下收敛箭头 + 中央摘要线，压缩进行中上下箭头向中央轻盈收拢呼吸。
+    compaction: '<g class="compaction-arrow-top"><path d="M12 2.5v5.5m-3-2.5 3 2.5 3-2.5"/></g><path class="compaction-mid-bar" d="M4.5 12h15"/><g class="compaction-arrow-bottom"><path d="M12 21.5V16m-3 2.5 3-2.5 3 2.5"/></g>',
     compactContext: '<path d="m4 4 5 5m-4 0h4V5m11-1-5 5m4 0h-4V5M4 20l5-5m-4 0h4v4m11 1-5-5m4 0h-4v4"/>',
     fullscreen: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
     volume: '<path d="M11 5 6 9H3v6h3l5 4Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/>',
