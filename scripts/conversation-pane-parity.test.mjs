@@ -3854,9 +3854,39 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           return Boolean(panel && row && Math.abs(panel.getBoundingClientRect().left) < 1);
         })()`);
 
-        // 从列表整页点击已完成子智能体进入详情
+        // 从列表整页点击已完成子智能体进入详情：校验入场过渡期间列表保持在 z-index:200 垫底（hidden=false + inert=true），
+        // 避免先隐藏列表露出下层主会话背景与常驻会话菜单，待 170ms 动画结束后自动隐藏。
+        await cdp.eval(`(() => {
+          const panel = document.querySelector('.subagents-mobile');
+          window.__subagentEntrySamples = [];
+          const sample = (phase) => {
+            const conv = document.querySelector('main.conversation');
+            const rect = panel?.getBoundingClientRect?.();
+            window.__subagentEntrySamples.push({
+              phase,
+              panelHidden: panel?.hidden ?? null,
+              panelInert: panel?.inert ?? null,
+              panelSuspendedClass: Boolean(panel?.classList?.contains('subagents-mobile-suspended')),
+              panelLeft: rect ? Math.round(rect.left) : null,
+              convThreadId: conv?.dataset?.threadId || '',
+              relatedView: Boolean(document.querySelector('.workspace.related-session-view')),
+            });
+          };
+          panel?.addEventListener('click', () => {
+            queueMicrotask(() => sample('microtask'));
+            requestAnimationFrame(() => sample('raf-1'));
+          }, { once: true });
+        })()`);
         await cdp.clickSelector(`.subagents-mobile .subagent-list-row[data-subagent-id="${AGY_DONE_SUB_ID}"]`);
-        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(AGY_DONE_SUB_ID)} && document.getElementById('related-session-back')?.hidden === false && (document.querySelector('#messages')?.textContent || '').includes('已完成 AGY 子代理详情正文')`);
+        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(AGY_DONE_SUB_ID)} && document.getElementById('related-session-back')?.hidden === false && (document.querySelector('#messages')?.textContent || '').includes('已完成 AGY 子代理详情正文') && document.querySelector('.subagents-mobile')?.hidden === true`);
+        const entrySamples = await cdp.eval(`window.__subagentEntrySamples`);
+        const microSample = entrySamples.find(item => item.phase === "microtask");
+        assert.ok(microSample, "应采到点击子代理列表项后的同步过渡采样");
+        assert.equal(microSample.relatedView, true, "点击后应立即进入关联子代理详情视图");
+        assert.equal(microSample.panelHidden, false, `进入详情过渡期子代理列表不得提前隐藏露出主会话，实际=${JSON.stringify(entrySamples)}`);
+        assert.equal(microSample.panelInert, true, "进入详情过渡期垫底列表须立即置 inert 禁交互");
+        assert.equal(microSample.panelSuspendedClass, true, "进入详情过渡期垫底列表须挂载 subagents-mobile-suspended 类");
+        assert.equal(microSample.panelLeft, 0, "进入详情过渡期垫底列表须留在视口 left=0 处覆盖下层");
 
         const detailBackAria = await cdp.eval(`document.getElementById('related-session-back')?.getAttribute('aria-label')`);
         assert.equal(detailBackAria, "返回子智能体列表", "从子智能体列表整页进入详情时，返回按钮无障碍名称应为返回子智能体列表");
@@ -3898,7 +3928,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         // 2) 手机窄屏入口 2（会话菜单运行中条目直接进详情）：进入与返回过程菜单不清空、返回直接落回主会话（不误开列表页）
         await installMenuWatch();
         await cdp.clickSelector(`.session-related-menu [data-menu-key="subagent:${AGY_ACTIVE_SUB_ID}"]`);
-        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(AGY_ACTIVE_SUB_ID)} && document.getElementById('related-session-back')?.hidden === false`);
+        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(AGY_ACTIVE_SUB_ID)} && document.getElementById('related-session-back')?.hidden === false && getComputedStyle(document.querySelector('main.conversation')).transform === 'none'`);
         const directBackAria = await cdp.eval(`document.getElementById('related-session-back')?.getAttribute('aria-label')`);
         assert.equal(directBackAria, "返回主会话");
         await cdp.clickSelector("#related-session-back");
@@ -3917,7 +3947,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         })()`);
         await h.waitFor(`Boolean(document.querySelector('main.conversation .subagent-item'))`);
         await cdp.clickSelector("main.conversation .subagent-item");
-        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(AGY_DONE_SUB_ID)} && document.getElementById('related-session-back')?.hidden === false`);
+        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(AGY_DONE_SUB_ID)} && document.getElementById('related-session-back')?.hidden === false && getComputedStyle(document.querySelector('main.conversation')).transform === 'none'`);
         await cdp.clickSelector("#related-session-back");
         await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(AGY_PARENT_ID)} && !document.querySelector('.related-session-exit-layer')`);
         assert.equal(await cdp.eval(`Boolean(document.querySelector('.subagents-mobile'))`), false, "从正文卡片进详情返回后不得误弹出列表页");
@@ -3932,7 +3962,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         // 4a) 手机进入侧边会话再返回，原主会话菜单的侧边/子智能体条目不得清空
         await installMenuWatch();
         await cdp.clickSelector(`.session-related-menu [data-menu-key="side:${CODEX_PARITY_ID}"]`);
-        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(CODEX_PARITY_ID)} && document.getElementById('related-session-back')?.hidden === false`);
+        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(CODEX_PARITY_ID)} && document.getElementById('related-session-back')?.hidden === false && getComputedStyle(document.querySelector('main.conversation')).transform === 'none'`);
         await cdp.clickSelector("#related-session-back");
         await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(PARENT_ID)} && !document.querySelector('.related-session-exit-layer') && document.querySelector('.session-related-menu-layer')?.inert === false`);
         const sideFlowDrops = await cdp.eval(`window.__menuDrops`);
@@ -3992,13 +4022,25 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         })()`);
         await cdp.clickSelector(`.subagents-mobile .subagent-list-row[data-subagent-id="${CODEX_DONE_SUB_ID}"]`);
         await h.waitFor(`document.getElementById('related-session-back')?.hidden === false && document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(CODEX_DONE_SUB_ID)}`);
-        await cdp.clickSelector("#related-session-back");
+        // 170ms 入场动画尚未完成、260ms 慢读尚未结束时立即触发原生返回：须取消待隐藏定时器且准确回到列表整页，跨过 260ms 后列表不得被残留定时器误隐藏
+        await cdp.eval(`window.dispatchEvent(new CustomEvent('elves-native-back', { cancelable: true }))`);
         await h.waitFor(`Boolean(document.querySelector('.subagents-mobile:not([hidden]).session-tools-visible') && !document.querySelector('.related-session-exit-layer'))`, 8000);
+        await new Promise(resolve => setTimeout(resolve, 260));
+        assert.deepEqual(await cdp.eval(`(() => {
+          const panel = document.querySelector('.subagents-mobile');
+          return {
+            hidden: panel?.hidden ?? null,
+            inert: panel?.inert ?? null,
+            suspendedClass: Boolean(panel?.classList?.contains('subagents-mobile-suspended')),
+            visibleClass: Boolean(panel?.classList?.contains('session-tools-visible')),
+            wsScrollLeft: document.querySelector('.workspace')?.scrollLeft ?? null,
+          };
+        })()`), { hidden: false, inert: false, suspendedClass: false, visibleClass: true, wsScrollLeft: 0 }, "动画中段快速返回后，列表须保持可见可交互、不被残留 220ms 定时器误隐藏，且 .workspace 不发生横向偏移");
 
         // 4d) 完整 H1 -> H2 -> H3（子智能体详情打开文件）-> 返回 H2 -> 返回 H1 -> 再进 H2/H3 后拉宽到桌面，点击返回不得死锁
         mock.state.onReadThread = null;
         await cdp.clickSelector(`.subagents-mobile .subagent-list-row[data-subagent-id="${CODEX_DONE_SUB_ID}"]`);
-        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(CODEX_DONE_SUB_ID)} && Boolean(document.querySelector('main.conversation a.local-file-reference'))`);
+        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(CODEX_DONE_SUB_ID)} && Boolean(document.querySelector('main.conversation a.local-file-reference')) && getComputedStyle(document.querySelector('main.conversation')).transform === 'none'`);
         await cdp.clickSelector("main.conversation a.local-file-reference");
         await h.waitFor(`(() => {
           const panel = document.querySelector('.session-tools-file-screen.session-tools-visible');
@@ -4013,7 +4055,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
 
         // 4e) H1 -> H2 -> H3（文件页）后拉宽窗口到桌面 1280x860：隐藏文件页、aria-label 切为“返回主会话”，点击返回不得卡死 relatedBackPending，且不挂载 .subagents-mobile
         await cdp.clickSelector(`.subagents-mobile .subagent-list-row[data-subagent-id="${CODEX_DONE_SUB_ID}"]`);
-        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(CODEX_DONE_SUB_ID)} && Boolean(document.querySelector('main.conversation a.local-file-reference'))`);
+        await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(CODEX_DONE_SUB_ID)} && Boolean(document.querySelector('main.conversation a.local-file-reference')) && getComputedStyle(document.querySelector('main.conversation')).transform === 'none'`);
         await cdp.clickSelector("main.conversation a.local-file-reference");
         await h.waitFor(`(() => {
           const panel = document.querySelector('.session-tools-file-screen.session-tools-visible');

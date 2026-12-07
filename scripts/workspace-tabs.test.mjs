@@ -3196,6 +3196,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     }
     remove() { if (this.parent) this.parent.removeChild(this); }
     setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    removeAttribute(k) { this.attributes.delete(k); }
     getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
     addEventListener(k, fn) { if (!this.listeners.has(k)) this.listeners.set(k, []); this.listeners.get(k).push(fn); }
     removeEventListener(k, fn) { this.listeners.set(k, (this.listeners.get(k) || []).filter(item => item !== fn)); }
@@ -3255,14 +3256,17 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     disconnect() { this.disconnected = true; this.targets.clear(); }
     trigger() { if (!this.disconnected) this.cb([]); }
   }
+  const timeouts = [];
+  let reducedMotionMatches = false;
   const ctxState = { deviceId: "d1", cacheScope: "s1", threadId: "thread-a", connectionVersion: 1, connected: true, subagentsEnabled: true, relatedViewKind: "" };
   const sandbox = vm.createContext({
     Date: class extends Date { static now() { return fakeNow; } },
     MutationObserver: FakeMutationObserver,
     crypto: { randomUUID: () => "uuid-subagents-1" },
     AbortController,
-    setTimeout: () => 1,
-    clearTimeout() {},
+    matchMedia: q => ({ matches: q === "(prefers-reduced-motion: reduce)" ? reducedMotionMatches : false }),
+    setTimeout: (fn, ms) => { const item = { fn, ms, cleared: false }; timeouts.push(item); return item; },
+    clearTimeout: item => { if (item) item.cleared = true; },
     setInterval: (fn, ms) => { const item = { fn, ms, cleared: false }; intervals.push(item); return item; },
     clearInterval: item => { if (item) item.cleared = true; },
     location: { href: "http://127.0.0.1:45222/#thread=thread-a", hash: "#thread=thread-a" },
@@ -3712,14 +3716,28 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   sandbox.history.back = origBackForOverlayCheck;
   dockEl.hidden = false;
 
-  // 点击某子智能体进入详情：挂起时仅置覆盖标记为 false（notify: false），不抖动唤醒下层会话菜单
+  // 点击某子智能体进入详情：挂起时保留 z-index:200 列表页作为 170ms 入场底衬（置 inert + aria-hidden + 过渡类），
+  // 待详情页 related-session-enter 动画结束后再真正隐藏，避免切换瞬间暴露主会话背景与常驻会话菜单；
+  // 同时仅置覆盖标记为 false（notify: false），不抖动唤醒下层会话菜单。
   panel.findAll("subagent-list-row")[0].click();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(mobile.isSuspended(), true);
-  assert.equal(panel.hidden, true);
+  assert.equal(panel.hidden, false, "详情页 170ms 滑入动画完成前，子代理列表须保持可见垫底，不得先隐藏露出下层主会话");
+  assert.equal(panel.inert, true, "挂起垫底期间子代理列表须立即置 inert 禁用交互");
+  assert.equal(panel.getAttribute("aria-hidden"), "true");
+  assert.equal(panel.classList.contains("subagents-mobile-suspended"), true);
+  assert.equal(panel.classList.contains("session-tools-visible"), true);
   assert.equal(mainConv.inert, false, "挂起进入只读详情页时应立即释放下层 inert");
   assert.equal(overlayEvents.at(-1).active, false);
   assert.equal(overlayEvents.at(-1).notify, false, "进入只读详情瞬间不得先 notify 解除会话菜单覆盖造成抖动");
+  // 无关动画结束不得提前隐藏底衬
+  mainConv.dispatch("animationend", { target: mainConv, animationName: "unrelated-anim" });
+  assert.equal(panel.hidden, false, "无关动画结束不得提前隐藏挂起中的子代理列表");
+  // 详情页 related-session-enter 动画结束后自动隐藏并移除过渡类
+  mainConv.dispatch("animationend", { target: mainConv, animationName: "related-session-enter" });
+  assert.equal(panel.hidden, true, "详情页滑入动画结束后应隐藏子代理列表释出合成层");
+  assert.equal(panel.classList.contains("session-tools-visible"), false);
+  assert.equal(panel.classList.contains("subagents-mobile-suspended"), false);
 
   // 详情页点返回触发 history.back() 回到 H1：严格按真实浏览器时序——捕获期 popstate 触发时 ctxState.threadId 仍为 "sa-run"，
   // 此时不得把 snapshot 和既有行 DOM 当作 identityChanged 清空；随后冒泡期 selectThread 切回 thread-a 再刷新！
@@ -3735,6 +3753,9 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   assert.equal(pendingFileExitLock, false);
   assert.equal(mobile.isSuspended(), false, "从只读详情页返回应恢复子智能体列表整页");
   assert.equal(panel.hidden, false);
+  assert.equal(panel.inert, false, "恢复列表整页时须解除挂起期间的 inert");
+  assert.equal(panel.getAttribute("aria-hidden"), null);
+  assert.equal(panel.classList.contains("subagents-mobile-suspended"), false);
   assert.equal(mainConv.inert, true);
   assert.equal(closedEvents.length, 0);
   assert.strictEqual(panel.findAll("subagent-list-row")[0], rowBeforeBack, "捕获期全局 threadId 尚未切回时不得清空已有列表与行节点");
@@ -3762,8 +3783,34 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   }));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(mobile.isSuspended(), true, "浏览器前进回到所属子智能体详情时应挂起保留列表整页");
+  assert.equal(panel.hidden, false, "浏览器前进 H1 -> H2 在详情滑入完成前同样保留列表底衬");
+  assert.equal(panel.inert, true);
   assert.equal(closedEvents.length, 0);
-  // 再回到 H1 可继续恢复
+  const forwardHideTimer = timeouts.filter(item => item.ms === 220).at(-1);
+  assert.ok(forwardHideTimer && !forwardHideTimer.cleared, "前进进入详情应注册 220ms 兜底隐藏定时器");
+  // 在 170ms 动画结束前快速返回 H1：应取消待隐藏定时器且后续超时不得误隐藏已恢复的列表
+  sandbox.location.hash = "#thread=thread-a";
+  ctxState.threadId = "thread-a";
+  ctxState.relatedViewKind = "";
+  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({ state: historyStack[historyIdx].state }));
+  assert.equal(mobile.isSuspended(), false);
+  assert.equal(forwardHideTimer.cleared, true, "快速返回列表时必须取消未触发的 220ms 隐藏定时器");
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.inert, false);
+  assert.equal(panel.classList.contains("subagents-mobile-suspended"), false);
+
+  // prefers-reduced-motion: reduce 下进入详情无需等待动画，应立即隐藏底衬
+  reducedMotionMatches = true;
+  sandbox.location.hash = "#thread=sa-run";
+  ctxState.threadId = "sa-run";
+  ctxState.relatedViewKind = "subagent";
+  (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({
+    state: { elvesRelatedSession: { kind: "subagent", threadId: "sa-run", openedFromThreadId: "thread-a" } }
+  }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mobile.isSuspended(), true);
+  assert.equal(panel.hidden, true, "prefers-reduced-motion: reduce 时应立即隐藏挂起列表");
+  reducedMotionMatches = false;
   sandbox.location.hash = "#thread=thread-a";
   ctxState.threadId = "thread-a";
   ctxState.relatedViewKind = "";
@@ -3839,7 +3886,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   const shellSource = await readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8");
   assert.match(
     shellSource,
-    /const mobileOverlay = typeof sessionTools !== "undefined" && sessionTools\?\.hasMobileOverlay\?\.\(\) === true;[\s\S]*?sidebarPanel\.inert = mobileOverlay \|\| !open;[\s\S]*?\$\("\.conversation"\)\.inert = mobileOverlay \|\| \(compact && open\);/,
+    /const mobileOverlay = typeof sessionTools !== "undefined" && sessionTools\?\.hasMobileOverlay\?\.\(\) === true;[\s\S]*?sidebarPanel\.inert = mobileOverlay \|\| !open;[\s\S]*?(?:\$\("\.conversation"\)\.inert = mobileOverlay \|\| \(compact && open\);|const conversationInert = mobileOverlay \|\| \(compact && open\);\s*\$\("\.conversation"\)\.inert = conversationInert;)/,
     "syncSidebarLayout 在 mobileOverlay 期间须保持底层侧栏与主会话 inert"
   );
   assert.match(
@@ -4019,7 +4066,7 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
   assert.equal(closeEvents[1]?.restoreFocus, true, "用户主动返回关闭后台任务页应允许恢复焦点");
 
   // 2) capabilities.js subagentsEnabled(id)：显式传跨后端 id 时严格按目标后端与同授权能力缓存判定
-  const [capabilitiesSrc, sessionMenuSrc, subagentViewsSrc, selectionSrc, pageLifecycleSrc, relatedSrc, shellSrc, historySrc, threadDisplaySrc] = await Promise.all([
+  const [capabilitiesSrc, sessionMenuSrc, subagentViewsSrc, selectionSrc, pageLifecycleSrc, relatedSrc, shellSrc, historySrc, threadDisplaySrc, globalInputSrc, quotesToolbarSrc] = await Promise.all([
     readFile(new URL("../assets/harness/features/session/capabilities.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8"),
@@ -4029,6 +4076,8 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/conversation/history.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/session/thread-display.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/global-input.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/quotes/toolbar.js", import.meta.url), "utf8").catch(() => null),
   ]);
   const capState = { selectedId: "codex-main", creating: false, thread: { id: "codex-main", backend: "codex" } };
   const capCache = new Map();
@@ -4229,6 +4278,14 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     "UI-007/UI-008：selectThread 必须先落位 relatedSessionView、同步覆盖布局、更新 sessionTools 并同步写入历史路由，再调用 setConnection");
   assert.match(pageLifecycleSrc, /sessionTools\?\.preparePopState\?\.\(event\);[\s\S]*?selectThread\(/,
     "UI-008：page-lifecycle.js 的 popstate 必须在 selectThread 前先驱动 sessionTools.preparePopState(event)");
+  assert.match(globalInputSrc, /\.session-tools-screen\.session-tools-visible:not\(\[inert\]\):not\(\.subagents-mobile-suspended\)/,
+    "挂起垫底中的移动端子智能体列表不得拦截详情页原生返回键");
+  if (quotesToolbarSrc != null) {
+    assert.match(quotesToolbarSrc, /\.session-tools-screen:not\(\[hidden\]\):not\(\[inert\]\):not\(\.subagents-mobile-suspended\)/,
+      "挂起垫底中的移动端子智能体列表不得误触发移动端全屏引用返回条");
+  }
+  assert.match(sessionMenuSrc, /\.session-tools-screen:not\(\[hidden\]\):not\(\[inert\]\):not\(\.subagents-mobile-suspended\)/,
+    "会话菜单外部点击守卫应与挂起垫底态保持一致");
   assert.match(shellSrc, /const parentThreadId = relatedSessionView\s*\?\s*relatedSessionView\.openedFromThreadId \|\| relatedSessionView\.parentThreadId : null;/,
     "UI-007：sessionMenu.getContext 须同时为 subagent 与 side 关联视图保留父会话 threadId");
   assert.match(historySrc, /onThreadReadError[\s\S]*?sessionTools\?\.updateContext\?\.\(\);\s*sessionMenu\?\.updateContext\?\.\(\);/,

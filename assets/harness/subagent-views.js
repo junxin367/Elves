@@ -728,7 +728,16 @@ export function mountMobileSubagentsView(workspace, options) {
   let backPending = false;
   let pendingFocusRestore = false;
   let ignoringFocusIn = false;
+  let suspendHideTimer = null;
+  let suspendEnterNode = null;
+  let suspendEnterListener = null;
   const handledPopEvents = typeof WeakSet === "function" ? new WeakSet() : null;
+
+  const findConversationNode = () =>
+    [...(workspace.children || [])].find(node => node?.classList?.contains?.("conversation"))
+    || workspace.querySelector?.(":scope > .conversation")
+    || workspace.querySelector?.(".conversation")
+    || null;
 
   const isInertBlocked = () => Boolean(workspace.inert || panel.inert || panel.closest?.("[inert]"));
   const currentHashThreadId = () => {
@@ -793,24 +802,76 @@ export function mountMobileSubagentsView(workspace, options) {
     focusBackSilently();
   }
 
+  function cancelPendingSuspendHide() {
+    if (suspendHideTimer != null) {
+      clearTimeout(suspendHideTimer);
+      suspendHideTimer = null;
+    }
+    if (suspendEnterNode && suspendEnterListener) {
+      suspendEnterNode.removeEventListener?.("animationend", suspendEnterListener);
+      suspendEnterNode.removeEventListener?.("animationcancel", suspendEnterListener);
+    }
+    suspendEnterNode = null;
+    suspendEnterListener = null;
+  }
+
+  function finishSuspendHide() {
+    cancelPendingSuspendHide();
+    if (gone || !suspended) return;
+    panel.classList.remove("session-tools-visible", "subagents-mobile-suspended");
+    panel.hidden = true;
+  }
+
+  function scheduleSuspendHide() {
+    cancelPendingSuspendHide();
+    const reducedMotion = typeof globalThis.matchMedia === "function"
+      && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
+    const conversation = findConversationNode();
+    // 用户要求手机端从子代理列表进入子代理详情时不得先隐藏列表露出下层主会话：
+    // 保留 z-index:200 的列表页作入场底衬（置 inert + aria-hidden 禁用交互），等待详情页（z-index:201）
+    // 170ms related-session-enter 滑入结束后再隐藏（220ms 兜底覆盖首帧调度抖动，减少动效时立即隐藏）。
+    // 需同步核对 style.css（.subagents-mobile-suspended 与 .workspace.related-session-view>.conversation 170ms）、
+    // global-input.js、quotes/toolbar.js 与 session-menu.js 对挂起态覆盖层的排除逻辑。
+    if (reducedMotion || !conversation || typeof conversation.addEventListener !== "function") {
+      finishSuspendHide();
+      return;
+    }
+    const onAnimationDone = event => {
+      if (event?.target && event.target !== conversation) return;
+      if (event?.animationName && event.animationName !== "related-session-enter") return;
+      finishSuspendHide();
+    };
+    suspendEnterNode = conversation;
+    suspendEnterListener = onAnimationDone;
+    conversation.addEventListener("animationend", onAnimationDone);
+    conversation.addEventListener("animationcancel", onAnimationDone);
+    suspendHideTimer = setTimeout(finishSuspendHide, 220);
+  }
+
   function suspendForDetail({ notifyOverlay = false } = {}) {
     if (gone || suspended) return;
     suspended = true;
     pendingFocusRestore = false;
     view.setVisible(false);
-    panel.classList.remove("session-tools-visible");
-    panel.hidden = true;
+    panel.inert = true;
+    panel.setAttribute?.("aria-hidden", "true");
+    panel.classList.add("subagents-mobile-suspended");
     unlockWorkspace();
     // 挂起进入只读详情页时仅关闭自身覆盖标记、不立即唤醒下层会话菜单，由紧随其后的详情页同步接管 covered，避免瞬间抖动。
     options.onOverlayChange?.(false, { notify: notifyOverlay });
+    scheduleSuspendHide();
   }
 
   function resumeFromDetail() {
     if (gone || !suspended) return;
+    cancelPendingSuspendHide();
     suspended = false;
     // 在备份并锁定工作区前先冲刷可能仍在 250ms 退出动画中的文件/变更/后台任务整页，避免 inertBackup 互锁与焦点被抢。
     options.beforeResume?.();
     lockWorkspace();
+    panel.classList.remove("subagents-mobile-suspended");
+    panel.removeAttribute?.("aria-hidden");
+    panel.inert = false;
     panel.hidden = false;
     panel.classList.add("session-tools-visible");
     options.onOverlayChange?.(true, { notify: true });
@@ -965,6 +1026,7 @@ export function mountMobileSubagentsView(workspace, options) {
   function dispose({ restoreFocus = false } = {}) {
     if (gone) return;
     gone = true;
+    cancelPendingSuspendHide();
     suspended = false;
     backPending = false;
     pendingFocusRestore = false;

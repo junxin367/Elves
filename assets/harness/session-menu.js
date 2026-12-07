@@ -1107,7 +1107,7 @@ export function mountSessionMenu({
     if (!conversation || conversation.inert || conversation.closest?.("[inert], .related-session-view")) return false;
     if (typeof document !== "undefined" && typeof document.querySelector === "function") {
       // 变更、文件、后台任务、新建侧边等待页等手机全屏子页或模态弹窗覆盖期间，不关闭下层会话菜单。
-      const screens = document.querySelectorAll?.(".session-tools-screen:not([hidden])") || [];
+      const screens = document.querySelectorAll?.(".session-tools-screen:not([hidden]):not([inert]):not(.subagents-mobile-suspended)") || [];
       for (const screen of screens) {
         if (!screen.closest?.(".workspace-reader-view")) return false;
       }
