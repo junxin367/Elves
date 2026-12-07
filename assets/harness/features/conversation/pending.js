@@ -94,9 +94,15 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
         ...(!goalAction && (action === "send" && antigravityThreadId(payload.threadId)
           || action === "create" && payload.backend === "antigravity") ? { agySending: true } : {}),
         ...(["send", "create", "setGoal", "editMessage", "withdrawScheduledMessage"].includes(action) ? {
-          // 历史回退事件会重新加载正文；先保存编辑文字，失败或刷新后不能随旧消息节点一起丢失。
+          // 历史回退事件会重新加载正文；先保存编辑文字与引用，失败或刷新后不能随旧消息节点一起丢失。
           draft: action === "editMessage"
-            ? { text: payload.prompt, skills: [], attachments: [], goalMode: null }
+            ? {
+              text: payload.prompt,
+              skills: [],
+              attachments: [],
+              quotes: Array.isArray(payload.quotes) ? payload.quotes.map(entry => ({ ...entry })) : [],
+              goalMode: null
+            }
             : action === "withdrawScheduledMessage" && recoveryDraft ? recoveryDraft : submittedDrafts.get(payload) || snapshotDraft(),
           ...(goalAction && (!payload?.threadId || readMainSessionState().selectedId === payload.threadId)
             ? { goalReadVersion: readMainSessionState().goalVersion } : {}),
@@ -537,6 +543,7 @@ async function checkOriginalReceipt(current) {
             turnId: current.payload.turnId,
             messageId: current.payload.messageId,
             prompt: current.payload.prompt,
+            quotes: current.payload.quotes ?? current.draft?.quotes ?? null,
             clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
             result: receipt.result
           });
@@ -665,6 +672,7 @@ async function checkOriginalReceipt(current) {
                   turnId: current.payload.turnId,
                   messageId: current.payload.messageId,
                   prompt: current.payload.prompt,
+                  quotes: current.payload.quotes ?? current.draft?.quotes ?? null,
                   clientUserMessageId: current.payload.clientUserMessageId ?? current.confirmationClientUserMessageId,
                   result: confirmed
                 })

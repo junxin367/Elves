@@ -16,10 +16,13 @@ import {
 import {
   attachmentDrafts, deleteDraft, draftKey, draftKeyBackend, draftWrites, drafts, failedInputRecoveries, goalDrafts,
   inputDraftEmpty, matchingDraft, newDraftKey, ordinaryInputRecord, persistInputDraft,
-  persistSmallInputRecoveries, recoveryGeneration, recoveryScope, scheduledAtDrafts, scheduledMessageDrafts, setRecoveryGeneration,
+  persistSmallInputRecoveries, quoteDrafts, recoveryGeneration, recoveryScope, scheduledAtDrafts, scheduledMessageDrafts, setRecoveryGeneration,
   setRecoveryScope, skillDrafts, smallInputStorageRecord, snapshotDraft, storeDraft, storedDraft,
   submittedDrafts
 } from "./drafts.js";
+import { normalizeQuoteInput } from "../quotes/model.js";
+import { closeQuotePreviewPopover } from "../quotes/render.js";
+import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { resetComposerMetrics } from "./metrics.js";
 import {
   draftPermissionChoices, instancePermissionCatalogs, instancePermissionReads,
@@ -70,7 +73,9 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   instancePermissionCatalogs.clear(); instancePermissionReads.clear();
   setSessionInstances([]); setSessionInstanceRequest(null);
   resetRelatedSessions({ persisted: true });
-  drafts.clear(); skillDrafts.clear(); attachmentDrafts.clear(); goalDrafts.clear(); scheduledAtDrafts.clear();
+  drafts.clear(); skillDrafts.clear(); attachmentDrafts.clear();
+  if (typeof quoteDrafts !== "undefined") quoteDrafts.clear();
+  goalDrafts.clear(); scheduledAtDrafts.clear();
   scheduledMessageDrafts.clear();
   draftWrites.clear(); failedInputRecoveries.clear(); goalComposerRecoveries.clear();
   queuedEdits.clear(); questionDrafts.clear(); questionReplyReceipts.clear(); questionReceiptChecks.clear(); compactions.clear();
@@ -80,6 +85,13 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   assignGoalEditPending(null);
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); transcriptCache.clear();
   if (typeof clearAllPaneAttachments === "function") clearAllPaneAttachments();
+  if (typeof getSubscribedConversationPanes === "function") {
+    for (const pane of getSubscribedConversationPanes(null, { includeMain: true })) {
+      pane.composer?.clearQuotes?.({ remember: false });
+    }
+  }
+  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
+  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
   if (typeof clearLiveThreadStores === "function") clearLiveThreadStores();
   void clearReadViews();
   clearStoredReceipts(previousScope);
@@ -167,6 +179,12 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
     }
     drafts.set(id, draft.text); skillDrafts.set(id, draft.skills || []);
     attachmentDrafts.set(id, draft.attachments);
+    if (typeof quoteDrafts !== "undefined" && Array.isArray(draft.quotes) && draft.quotes.length) {
+      const validQuotes = draft.quotes
+        .map(entry => (typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(entry) : entry))
+        .filter(Boolean);
+      if (validQuotes.length) quoteDrafts.set(id, validQuotes);
+    }
     if (draft.goalMode) goalDrafts.set(id, draft.goalMode);
     if (Number.isSafeInteger(draft.scheduledAtMs) && draft.scheduledAtMs > 0)
       scheduledAtDrafts.set(id, draft.scheduledAtMs);
@@ -194,7 +212,9 @@ export async function recoverFailedInput(record) {
   const key = record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
   const draft = record.draft || { text: record.payload.prompt || "", skills: record.payload.skills || [],
     attachments: [...(record.payload.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
-      ...(record.payload.files || [])], goalMode: null };
+      ...(record.payload.files || [])],
+    quotes: Array.isArray(record.payload.quotes) ? record.payload.quotes.map(entry => ({ ...entry })) : [],
+    goalMode: null };
   const recovery = { ...record, draft, recoveryScope: scope };
   try { await recoveryStore.put(scope, [{ kind: "failed", id: record.id, value: recovery }]); }
   catch (error) {
@@ -267,6 +287,9 @@ export function restoreDraft(key) {
     setSelectedEffort(scheduled.reasoningEffort || "");
   }
   getMainPaneAttachments()?.setAttachments?.(attachmentDrafts.get(key) || []);
+  if (typeof getMainPaneComposer === "function" && typeof quoteDrafts !== "undefined") {
+    getMainPaneComposer()?.setQuotes?.(quoteDrafts.get(key) || [], { remember: false });
+  }
   renderSelectedSkills(null, { resetHistory: true });
 }
 export function restoreQueuedMessageEdit({ preserveModelVersion = false } = {}) {
@@ -287,6 +310,9 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false } = {}) 
   getMainPaneAttachments()?.setAttachments?.(display?.attachments || [],
     { readOnly: !!activeEdit && activeEdit.imageEditing !== true,
       removableRemote: !!activeEdit && activeEdit.imageRemoval === true });
+  if (typeof getMainPaneComposer === "function") {
+    getMainPaneComposer()?.setQuotes?.(Array.isArray(display?.quotes) ? display.quotes : [], { remember: false });
+  }
   renderSelectedSkills(null, { resetHistory: true });
 }
 export function clearSubmittedDraft(payload, current = true) {
@@ -319,6 +345,7 @@ export function clearSubmittedDraft(payload, current = true) {
       if (promptEl) promptEl.value = "";
       setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null);
       getMainPaneAttachments()?.clear?.();
+      if (typeof getMainPaneComposer === "function") getMainPaneComposer()?.clearQuotes?.({ remember: false });
       renderSelectedSkills();
     }
   }

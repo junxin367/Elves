@@ -2974,7 +2974,8 @@ pub(super) fn extract_user_request_text(raw: &str) -> String {
     if let Some(start) = raw.find("<USER_REQUEST>") {
         let after = &raw[start + "<USER_REQUEST>".len()..];
         let body = after
-            .find("</USER_REQUEST>")
+            // 使用 rfind 匹配闭合标签，防止用户引用内容（如本仓库代码/日志）包含字面量 `</USER_REQUEST>` 时被提前截断。
+            .rfind("</USER_REQUEST>")
             .map(|end| &after[..end])
             .unwrap_or(after);
         return body.trim().to_owned();

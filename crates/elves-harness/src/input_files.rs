@@ -302,7 +302,7 @@ pub(super) fn mentioned_file_attachments(text: &str) -> Vec<Value> {
     attachments
 }
 
-fn bridged_paths(text: &str) -> Option<(&str, Vec<String>)> {
+pub(crate) fn bridged_paths(text: &str) -> Option<(&str, Vec<String>)> {
     let (prompt, tail) = text.rsplit_once(PATH_BLOCK_PREFIX)?;
     let paths: Vec<String> = tail.lines()
         .map(serde_json::from_str::<String>)

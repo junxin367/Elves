@@ -7,6 +7,21 @@ pub(crate) fn prompt(payload: &Value) -> &Value {
     payload.get("inputPrompt").unwrap_or(&payload["prompt"])
 }
 
+/// 供会话默认标题（侧边 15 字 / Claude 30 字 / AGY 36 字）使用的纯净源文本：
+/// 含引用时优先取纯提问（空正文仅引用时取首条引用脱壳摘要），避免首行 `> [AI]` 污染标题。
+pub(crate) fn title_prompt(payload: &Value) -> &Value {
+    payload
+        .get("_quoteTitleSource")
+        .unwrap_or_else(|| prompt(payload))
+}
+
+/// 供 AI 自动命名使用的源文本：纯提问置于最前避免被截断，末尾附极简引用出处摘要。
+pub(crate) fn naming_prompt(payload: &Value) -> &Value {
+    payload
+        .get("_quoteNamingSource")
+        .unwrap_or_else(|| title_prompt(payload))
+}
+
 pub(crate) fn file_source(file: &Value) -> String {
     super::hash(&serde_json::to_string(file).unwrap_or_default())
 }
@@ -57,7 +72,7 @@ pub(crate) fn fingerprint(action: &str, payload: &Value) -> String {
             .any(|image| image.get("staged").is_some() || image.get("localPath").is_some())
     });
     if has_staged_or_local_images
-        || ["skills", "files", "retainedFileSources", "composerDraft"]
+        || ["skills", "files", "retainedFileSources", "composerDraft", "quotes"]
             .iter()
             .any(|key| payload.get(key).is_some())
     {
@@ -66,6 +81,7 @@ pub(crate) fn fingerprint(action: &str, payload: &Value) -> String {
             "files": payload["files"],
             "retainedFileSources": payload["retainedFileSources"],
             "composerDraft": payload["composerDraft"],
+            "quotes": payload["quotes"],
             "stagedImages": payload["images"]
                 .as_array()
                 .into_iter()
@@ -107,10 +123,16 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
             }
         }
     }
+    if let Some(quotes) = payload.get("quotes") {
+        crate::quote_refs::validate_draft_quotes(quotes)?;
+    }
     if let Some(draft) = payload.get("composerDraft") {
         if draft
             .as_object()
-            .is_none_or(|o| o.keys().any(|k| !["text", "skills"].contains(&k.as_str())))
+            .is_none_or(|o| {
+                o.keys()
+                    .any(|k| !["text", "skills", "quotes"].contains(&k.as_str()))
+            })
             || draft["text"].as_str().is_none_or(|s| s.len() > 128 * 1024)
             || draft["skills"].as_array().is_none_or(|skills| {
                 skills.len() > 16
@@ -126,6 +148,17 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
             })
         {
             return Err(ApiError::new(400, "输入草稿格式无效"));
+        }
+        if let Some(quotes) = draft.get("quotes") {
+            crate::quote_refs::validate_draft_quotes(quotes)?;
+            if quotes.as_array().is_some_and(|l| !l.is_empty())
+                && !crate::quote_refs::has_quotes(payload)
+            {
+                return Err(ApiError::new(
+                    400,
+                    "携带引用的请求必须同时提供顶层 quotes 字段",
+                ));
+            }
         }
     }
     if let Some(sources) = payload.get("retainedFileSources") {
@@ -156,9 +189,51 @@ pub(crate) fn edit_content(
     let mut updated = original.clone();
     updated["prompt"] = prompt(edit).clone();
     updated.as_object_mut().unwrap().remove("inputPrompt");
-    // 用户要求明确增删 Skill/文件；新协议的空数组表示清空，旧客户端省略字段仍保留原内容。
+    // 用户要求明确增删 Skill/文件/引用；新协议的空数组表示清空，旧客户端省略字段仍保留原内容。
     if let Some(skills) = edit.get("skills") {
         updated["skills"] = skills.clone();
+    }
+    if let Some(quotes) = edit.get("quotes") {
+        if quotes.as_array().is_some_and(|list| !list.is_empty()) {
+            updated["quotes"] = quotes.clone();
+        } else {
+            if crate::quote_refs::has_composer_draft_quotes(edit) {
+                return Err(ApiError::new(
+                    400,
+                    "编辑排队消息时顶层 quotes 与 composerDraft.quotes 不一致",
+                )
+                .into());
+            }
+            updated.as_object_mut().unwrap().remove("quotes");
+        }
+    } else {
+        // 严禁省略顶层 quotes 仅通过 composerDraft.quotes 写入引用（避免绕过顶层组装、斜杠命令拒绝与 128 KiB 校验）。
+        if crate::quote_refs::has_composer_draft_quotes(edit) {
+            return Err(ApiError::new(
+                400,
+                "编辑含引用的排队消息时必须同时提供顶层 quotes 字段",
+            )
+            .into());
+        }
+        // 无论是否携带旧版 composerDraft（如 OPT-011 前支持 queuedDraftEditing 但不知 quotes 的旧客户端），
+        // 省略顶层 quotes 时绝不允许静默清空或撕裂原排队消息的引用与原生 mention，一律返回 409。
+        if crate::quote_refs::has_quotes(original) {
+            return Err(ApiError::new(
+                409,
+                "该排队消息包含引用内容，请更新客户端或撤回后重新编辑",
+            )
+            .into());
+        }
+        if edit.get("composerDraft").is_some() {
+            updated.as_object_mut().unwrap().remove("quotes");
+        }
+    }
+    let updated_obj = updated.as_object_mut().unwrap();
+    for internal_key in ["_workspaceMentions", "_quoteTitleSource", "_quoteNamingSource"] {
+        updated_obj.remove(internal_key);
+        if let Some(value) = edit.get(internal_key) {
+            updated_obj.insert(internal_key.into(), value.clone());
+        }
     }
     updated.as_object_mut().unwrap().remove("composerDraft");
     if let Some(draft) = edit.get("composerDraft") {

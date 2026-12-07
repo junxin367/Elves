@@ -662,15 +662,24 @@ impl SideThread {
         } else {
             None
         };
+        // 当 initial 且已记录净化后的 self.naming_prompt 时无需再读取原始 turns，保持首次受理输入稳定；
+        // 回退读取历史或手动重生成（!initial）时附带未截断首条原文供 workflow 统一经 QuoteStore 净化。
+        let first_raw = (!initial || self.naming_prompt.is_none())
+            .then(|| crate::conversation_naming::first_user_message_raw(&self.turns))
+            .flatten();
         let recent = &self.turns[self.turns.len().saturating_sub(8)..];
         let refresh = (!initial).then(|| crate::conversation_naming::refresh_context(recent));
-        Ok(json!({
+        let mut out = json!({
             "title":self.view()?["title"],"expectedName":self.metadata["name"],
             "eligible":self.default_title,"titleSource":if self.default_title {"default"} else {"external"},
             "side":true,"firstUserMessage":first,
             "messages":refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
             "contextStats":refresh.as_ref().map(|ctx| ctx.stats_json())
-        }))
+        });
+        if let Some(raw) = first_raw {
+            out["firstUserMessageRaw"] = json!(raw);
+        }
+        Ok(out)
     }
 
     pub fn view(&self) -> anyhow::Result<Value> {
@@ -2216,8 +2225,8 @@ impl CodexHarness {
         if let Some(sent) = side.sent.get_mut(client) {
             sent.1 = result.clone();
         }
-        // 首条已接受的有效文字取 15 个 Unicode 码点；仅在送达确认后登记，不依赖正文事件到达顺序。
-        side.accept_naming_input(crate::queue_input::prompt(payload).as_str().unwrap_or(""));
+        // 首条已接受的有效文字取 15 个 Unicode 码点；含引用时取纯提问（空正文回退首条引用摘要），仅在送达确认后登记。
+        side.accept_naming_input(crate::queue_input::title_prompt(payload).as_str().unwrap_or(""));
         if active.is_none() {
             for key in ["model", "reasoningEffort", "serviceTier"] {
                 if payload[key].is_string() {

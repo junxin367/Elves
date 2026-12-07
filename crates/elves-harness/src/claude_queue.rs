@@ -193,6 +193,7 @@ impl Message {
                 "sending"=>"sending","unknown"=>"outcome-unknown",_=>"queued"}},
             "context":{"prompt":crate::queue_input::prompt(&self.payload),"imageAttachments":images,
                 "fileAttachments":crate::queue_input::files(&self.payload),"skills":self.payload["skills"],
+                "quotes":self.payload["quotes"],
                 "composerDraft":self.payload["composerDraft"],"completeInput":true},
             "submissionOptions":{"clientUserMessageId":self.payload["clientUserMessageId"],
                 "model":self.payload["model"],"reasoningEffort":self.payload["reasoningEffort"]}})

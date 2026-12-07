@@ -457,9 +457,17 @@ impl ScheduledMessages {
             .is_some_and(|images| !images.is_empty())
             || payload["files"]
                 .as_array()
-                .is_some_and(|files| !files.is_empty());
+                .is_some_and(|files| !files.is_empty())
+            || super::quote_refs::has_quotes(payload);
         if prompt.trim().is_empty() && !has_attachments || prompt.len() > MAX_PROMPT_BYTES {
             return Err(ApiError::new(400, "消息不能为空或超过 128 KiB").into());
+        }
+        if let Some(quotes) = payload.get("quotes") {
+            let parsed = super::quote_refs::parse_and_validate_quotes(quotes)?;
+            if !parsed.is_empty() {
+                // 预检引用组装后不超 128 KiB 且不与斜杠命令冲突，避免定时到期才失败。
+                let _ = super::quote_refs::assemble_message(prompt, parsed, None)?;
+            }
         }
         // 用户确认方案 A（2026-12-01）：Antigravity 定时消息创建阶段前置拦截非法 /goal 控制子命令，避免到期派发才报错。
         if thread_id.starts_with("antigravity-") {
@@ -555,6 +563,13 @@ impl ScheduledMessages {
             .ok_or_else(|| ApiError::new(404, "定时消息不存在"))?;
         if let Some(reason) = edit_block(message) {
             return Err(ApiError::new(409, reason));
+        }
+        // OPT-011：含引用内容的定时消息必须走新版完整撤回编辑（withdrawScheduledMessage），禁止旧版原位只改 prompt 造成与 quotes 撕裂。
+        if super::quote_refs::has_quotes(&message.payload) {
+            return Err(ApiError::new(
+                409,
+                "含引用内容的定时消息请刷新页面后重新编辑",
+            ));
         }
         // 保留旧版页面的原位更新接口；新版页面走完整撤回。两条路径均核对版本并与到期认领共用锁。
         if payload["expectedUpdatedAtMs"].as_u64() != Some(message.updated_at_ms) {
@@ -848,7 +863,8 @@ fn public_message(message: &ScheduledMessage) -> Value {
         "canEdit":edit_block(message).is_none(),
         "editDisabledReason":edit_block(message),
         "canCancel":!(message.status == "running" || message.status == "scheduled" && message.dispatch_started),
-        "attachmentCount":attachment_count
+        "attachmentCount":attachment_count,
+        "quoteCount":super::quote_refs::quote_count(&message.payload)
     })
 }
 

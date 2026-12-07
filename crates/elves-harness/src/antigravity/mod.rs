@@ -5568,6 +5568,7 @@ impl Antigravity {
         anyhow::ensure!(!Self::is_subagent_id(id), "子智能体会话不参与自动命名");
         let c = self.conversation(id).await?;
         let first = super::conversation_naming::first_user_message(&c.turns);
+        let first_raw = super::conversation_naming::first_user_message_raw(&c.turns);
         let fallback = first
             .as_deref()
             .unwrap_or("")
@@ -5580,7 +5581,11 @@ impl Antigravity {
         let eligible = c.title.is_empty()
             || c.title == "Antigravity 会话"
             || c.title == "新会话"
-            || (!fallback.is_empty() && c.title == fallback);
+            || (!fallback.is_empty() && c.title == fallback)
+            || first_raw
+                .as_deref()
+                .or(first.as_deref())
+                .is_some_and(|raw| super::quote_refs::matches_default_title(&c.title, raw, 36));
         let first_assistant_summary = if initial {
             super::conversation_naming::first_turn_assistant_summary(&c.turns)
         } else {
@@ -5597,6 +5602,7 @@ impl Antigravity {
             "eligible": eligible,
             "titleSource": if eligible { "preview" } else if first.is_none() { "unknown" } else { "external" },
             "firstUserMessage": if initial { first } else { None },
+            "firstUserMessageRaw": first_raw,
             "firstAssistantSummary": first_assistant_summary,
             "messages": refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
             "contextStats": refresh.as_ref().map(|ctx| ctx.stats_json()),
@@ -8431,8 +8437,8 @@ impl Antigravity {
             Self::linux_cwd(&config, &resolved_cwd).await?
         };
         let now = now_ms();
-        // 用户要求附件路径不进入会话标题；默认标题只使用暂存路径拼接前的用户原文。
-        let prompt_preview = crate::queue_input::prompt(payload)
+        // 用户要求附件路径与引用前缀不进入会话标题；默认标题取纯提问（空正文回退首条引用摘要）。
+        let prompt_preview = crate::queue_input::title_prompt(payload)
             .as_str()
             .unwrap_or("")
             .split_whitespace()
@@ -8771,7 +8777,7 @@ impl Antigravity {
         });
         if payload["_namingInput"] == true {
             // 取回编辑后按本次真正派发的原文统计，不能沿用入队时的旧文字。
-            user_item["_namingPrompt"] = crate::queue_input::prompt(payload).clone();
+            user_item["_namingPrompt"] = crate::queue_input::naming_prompt(payload).clone();
         }
         let turn = json!({
             "id": turn_id,

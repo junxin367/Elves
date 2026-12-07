@@ -71,6 +71,7 @@ export function installGlobalInputHandlers() {
       : (typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(event.target) : null);
     if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(targetPane);
     dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu", "skill-menu"] });
+    dismissOverlaysOutside(event, { kinds: ["quote-preview"] });
   });
   document.addEventListener("focusin", event => {
     const targetPane = typeof resolvePaneFromEvent === "function"
@@ -78,6 +79,7 @@ export function installGlobalInputHandlers() {
       : (typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(event.target) : null);
     if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(targetPane);
     dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu"] });
+    dismissOverlaysOutside(event, { kinds: ["quote-preview"] });
   });
   document.addEventListener("focusout", event => {
     if (event.target?.closest?.(".model-button,.model-settings")
@@ -147,6 +149,8 @@ export function installBackNavigationHandlers() {
     const preview = document.querySelector("#image-preview-dialog[open], #video-preview-dialog[open]");
     if (preview) { event.preventDefault(); preview.close(); return; }
     if (activePopup || hasPendingPopup()) { event.preventDefault(); closePopup(true); return; }
+    // Android 原生返回键统一接入 overlay-coordinator 优先关闭引用预览 Popover 与划词工具条，避免穿透退页。
+    if (handleOverlayEscape(event, { kinds: ["quote-preview", "quote-toolbar"] })) return;
     if (activeDateTimePicker) { event.preventDefault(); closeDateTimePicker({ restoreFocus: true, revert: true }); return; }
     if (sideCreationView && !document.querySelector("dialog[open]")) {
       event.preventDefault(); requestSideCreationBack(); return;

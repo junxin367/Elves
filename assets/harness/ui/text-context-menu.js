@@ -366,14 +366,15 @@ function isKeyboardContextMenu(event) {
 export function installTextContextMenu({
   root = document,
   isDesktopClient = defaultIsDesktopClient,
-  onPaste = null
+  onPaste = null,
+  getQuoteAction = null
 } = {}) {
   const handleContextMenu = event => {
     if (event.defaultPrevented) return;
     if (isTouchOnlyContext(event, isDesktopClient)) return;
     const target = resolveElement(event.target);
-    // 已打开的公共菜单或会话菜单内部不再嵌套打开新的上下文弹层，避免顶掉当前菜单。
-    if (target?.closest?.(".ui-popup, .ui-menu, .session-related-menu")) {
+    // 已打开的公共菜单、会话菜单或划词引用浮层内部不再嵌套打开新的上下文弹层，避免顶掉当前浮层。
+    if (target?.closest?.(".ui-popup, .ui-menu, .session-related-menu, .quote-selection-toolbar, .quote-mobile-bar, .quote-preview-popover")) {
       if (isDesktopClient()) event.preventDefault();
       return;
     }
@@ -510,17 +511,27 @@ export function installTextContextMenu({
       const richSkillCopy = selection?.rangeCount && typeof serializeRichSkillSelection === "function"
         ? serializeRichSkillSelection(selection.getRangeAt(0))
         : null;
-      const anchor = createContextAnchor(target || document.body, {
-        label: "文本操作",
-        skipAnchorBounds: true,
-        menuOptions: [{
+      const quoteAction = typeof getQuoteAction === "function" ? getQuoteAction({ selection, target, rawText }) : null;
+      const menuOptions = [
+        ...(quoteAction && typeof quoteAction.action === "function" ? [{
+          value: "quote",
+          label: quoteAction.label || "引用到输入框",
+          icon: quoteAction.icon || "quote",
+          action: () => quoteAction.action()
+        }] : []),
+        {
           value: "copy",
           label: "复制",
           icon: "copy",
           shortcut: shortcuts.copy,
           ariaKeyShortcuts: shortcuts.copyAria,
           action: () => void (richSkillCopy ? copyRichContent(richSkillCopy) : copyText(rawText))
-        }]
+        }
+      ];
+      const anchor = createContextAnchor(target || document.body, {
+        label: "文本操作",
+        skipAnchorBounds: true,
+        menuOptions
       });
       const position = keyboardTrigger
         ? selectionFallbackPosition(selection, target)

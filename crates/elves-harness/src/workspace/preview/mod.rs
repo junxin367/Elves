@@ -632,11 +632,11 @@ pub(super) fn inspect_default_for_test(
     inspect(root, path, &Window::default(), desktop)
 }
 
-pub(in crate::workspace) async fn resolve(
+async fn resolve_with_scope(
     state: &WebState,
     base: &Value,
     auth: &HarnessAuthorization,
-) -> Result<(PathBuf, String), ApiError> {
+) -> Result<(PathBuf, String, bool), ApiError> {
     let path = base["path"]
         .as_str()
         .filter(|p| !p.is_empty() && p.len() <= 16 * 1024)
@@ -649,7 +649,16 @@ pub(in crate::workspace) async fn resolve(
         obj.remove("pathBase");
     }
     let (cwd, ctx) = crate::workspace_file_context(state, &identity, auth).await?;
-    resolve_file_target_with_base(cwd, &ctx, path, false, path_base, auth).await
+    resolve_file_target_with_scope(cwd, &ctx, path, false, path_base, auth).await
+}
+
+pub(in crate::workspace) async fn resolve(
+    state: &WebState,
+    base: &Value,
+    auth: &HarnessAuthorization,
+) -> Result<(PathBuf, String), ApiError> {
+    let (root, path, _) = resolve_with_scope(state, base, auth).await?;
+    Ok((root, path))
 }
 
 pub(crate) async fn read_value(
@@ -688,7 +697,7 @@ pub(crate) async fn read_value(
     }
     let revision = requested_revision(&base)?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (root, path) = resolve(state, &base, &auth).await?;
+        let (root, path, outside_workspace) = resolve_with_scope(state, &base, &auth).await?;
         let scope = (root.clone(), path.clone());
         // 取消等待不会杀掉已进入阻塞线程的解析；将许可随解析任务持有，避免远程反复取消堆积解码。
         let permit = state
@@ -700,7 +709,11 @@ pub(crate) async fn read_value(
         let desktop = state.desktop;
         let (mut value, branch_dir) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let value = inspect(&root, &path, &w, desktop)?;
+            let mut value = inspect(&root, &path, &w, desktop)?;
+            if let Some(obj) = value.as_object_mut() {
+                // OPT-011 隐私边界：由后端权威告知前端目标是否位于当前项目工作区外。
+                obj.insert("outsideWorkspace".into(), json!(outside_workspace));
+            }
             let branch_dir = resolve_branch_dir(&root, &path, value["kind"] == "directory");
             Ok::<_, ApiError>((value, branch_dir))
         })

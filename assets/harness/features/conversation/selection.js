@@ -9,7 +9,7 @@ import {
   loadSidebar, reloadThread, renderApprovals, renderMessages, renderSidebar, updateComposer
 } from "../../core/actions.js";
 import {
-  canMainPaneTakeFocus, getMainConversationPane, getMainPaneAttachments, getMainPaneRef, readMainSessionState
+  canMainPaneTakeFocus, getMainConversationPane, getMainPaneAttachments, getMainPaneComposer, getMainPaneRef, readMainSessionState
 } from "../../core/pane-registry.js";
 import {
   connected, pageLeaving, session, sidebar
@@ -30,6 +30,8 @@ import { renderSelectedSkills } from "../composer/selected-skills.js";
 import { setSelectedSkills } from "../composer/skill-catalog.js";
 import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
 import { reloadScheduledMessages } from "../composer/scheduled-message.js";
+import { closeQuotePreviewPopover } from "../quotes/render.js";
+import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { reconcileCompaction } from "./compaction.js";
 import { setPendingOpenReadVersion } from "./event-sync.js";
 import {
@@ -91,6 +93,8 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   }
   const project = projectId === undefined ? selectedThreadProjectId() : projectId;
   closePopup();
+  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
+  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
   if (readMainSessionState().selectedId || readMainSessionState().creating) { rememberDraft(); rememberTranscript({ retainView: true }); }
   if (readMainSessionState().selectedId && typeof clearThreadInlineError === "function") clearThreadInlineError(readMainSessionState().selectedId);
   resetMessages();
@@ -155,6 +159,10 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   if (!validRelatedThreadId(id) || !session) return;
   const mainState = readMainSessionState();
   const switchedThread = mainState.selectedId !== id || mainState.creating;
+  if (switchedThread) {
+    if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
+    if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+  }
   setSuppressAutomaticNewChat(false);
   const nextRelatedView = relatedView === undefined ? relatedViewForThread(id) : normalizeRelatedView(relatedView, id);
   const focusRelatedInput = focusSideInput && nextRelatedView?.kind === "side";
@@ -432,7 +440,11 @@ export function showWelcome({ startNew = true, clearHash = false } = {}) {
   const promptEl = getMainPaneRef("prompt");
   if (promptEl) promptEl.value = "";
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null);
-  getMainPaneAttachments()?.clear?.(); resetComposerOptions();
+  getMainPaneAttachments()?.clear?.();
+  getMainPaneComposer()?.clearQuotes?.({ remember: false });
+  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
+  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+  resetComposerOptions();
   void reloadScheduledMessages(null);
   $("#thread-title").textContent = "远程会话"; $("#thread-path").textContent = "";
   const projectSlotEl = getMainPaneRef("projectSelectSlot");

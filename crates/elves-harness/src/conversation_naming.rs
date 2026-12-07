@@ -1051,6 +1051,16 @@ pub(super) fn first_user_message(turns: &[Value]) -> Option<String> {
         .find_map(|item| first_user_text(&item_text(item)))
 }
 
+/// 提取未做 `FIRST_INPUT_CHARS` 截断的首条有效用户消息全文，专供 `quote_refs::matches_default_title`
+/// 在首条携带长引用（≥ 2,000 字，仍在合法 12,000 字上限内）时完整跳过前置引用块比对后置纯提问。
+pub(super) fn first_user_message_raw(turns: &[Value]) -> Option<String> {
+    turns
+        .iter()
+        .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+        .filter(|item| item["type"] == "userMessage")
+        .find_map(|item| ordinary_text(&item_text(item)).map(str::to_owned))
+}
+
 pub(super) fn first_side_user_message(turns: &[Value]) -> Option<String> {
     first_user_message(turns)
 }

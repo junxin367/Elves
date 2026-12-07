@@ -72,7 +72,8 @@ impl Queued {
             "remoteDeliveryState":if self.state=="unknown" {"outcome-unknown"} else {"queued"},
             "submission":{"status":match self.state.as_str(){"unknown"=>"outcome-unknown","sending"=>"sending",_=>"queued"}},
             "context":{"prompt":self.payload["prompt"],"imageAttachments":images,"fileAttachments":files,
-                "skills":self.payload["skills"],"composerDraft":self.payload["composerDraft"],"completeInput":true},
+                "skills":self.payload["skills"],"quotes":self.payload["quotes"],
+                "composerDraft":self.payload["composerDraft"],"completeInput":true},
             "submissionOptions":{"clientUserMessageId":self.payload["clientUserMessageId"],
                 "model":self.payload["model"],"reasoningEffort":self.payload["reasoningEffort"]}})
     }

@@ -13,6 +13,8 @@ import { genericToolPresentation, reconcileChildren, renderTranscriptEvent } fro
 import { messageImage, renderImageViewItem, setMarkdown } from "./media.js";
 import { editingMessage } from "./message-edit.js";
 import { claudeQuestionReplies, renderClaudeQuestionReply, renderQuestionReplyPairs } from "./question-reply.js";
+import { isMentionOwnedByWorkspaceQuotes } from "../quotes/model.js";
+import { renderMessageQuotesBar } from "../quotes/render.js";
 import { isSubagentItem, renderSubagentItem } from "./subagents.js";
 import { commandText, renderSkillReadItem, skillReadInfo } from "./tool-info.js";
 import { renderToolOutput } from "./tool-output.js";
@@ -24,6 +26,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
   const mdBase = ctx?.markdownOptions || null;
   if (item.type === "userMessage") {
     const node = previous || element("article", "message user-message");
+    if (item.id && node.dataset) node.dataset.itemId = String(item.id);
     const editing = (!ctx || ctx.mode === "main") && editingMessage?.threadId === currentThreadId && editingMessage.messageId === item.id;
     node.className = `message user-message${editing ? " editing-message" : ""}`;
     if (editing && editingMessage.form && node.contains(editingMessage.form)) return node;
@@ -38,6 +41,15 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       bubble.classList.add("markdown");
       setMarkdown(bubble, display.text, item.remoteImages, { ...(mdBase || {}), userMessage: true, ...userMessageSkillOptions(item, currentThreadId), remoteVideos: item.remoteVideos });
     }
+    const quotedRefs = Array.isArray(item.quotedReferences) ? item.quotedReferences : [];
+    // 用户拍板 OPT-011（第 2 项）：工作区原位整文件/目录引用归入紧凑静态引用条展示，
+    // 复用 quotes/model.js 单一去重真源（优先命中后端 resolvedPath，兼容 Git 子目录、软链接与 WSL UNC，绝不误删上传附件）。
+    const activeThreadCwd = String(
+      ctx?.pane?.state?.thread?.cwd
+      ?? ctx?.pane?.thread?.cwd
+      ?? (!ctx?.pane || ctx?.mode === "main" ? readMainSessionState()?.thread?.cwd : "")
+      ?? ""
+    ).trim();
     const attachments = $(".user-attachments", node) || element("div", "user-attachments");
     const previousImages = [...attachments.children], images = [];
     const fileContents = [
@@ -46,6 +58,10 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     ];
     const seenFiles = new Set();
     for (const content of fileContents) if (content.type === "mention") {
+      if (quotedRefs.length && typeof isMentionOwnedByWorkspaceQuotes === "function"
+          && isMentionOwnedByWorkspaceQuotes(content.path || "", quotedRefs, activeThreadCwd)) {
+        continue;
+      }
       const key = `${content.path || ""}\u0000${content.name || ""}`;
       if (seenFiles.has(key)) continue;
       seenFiles.add(key);
@@ -73,12 +89,33 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     }
     reconcileChildren(attachments, images);
     bindMessageVideos(attachments, prepareRemoteTunnelAccess);
-    reconcileChildren(node, [...(images.length ? [attachments] : []),
-      ...(editing ? [messageEditor()] : display.text.trim() || display.questionReplies ? [bubble] : [])]);
+    // 用户拍板 OPT-011（第 3 项）：已发送气泡引用条严格静态、不允许展开，独立挂在正文气泡上方，
+    // 兼顾空正文仅引用（方案 B）不产生空气泡，且编辑态由行内编辑器顶部胶囊接管不重复展示；
+    // 按内容签名原位复用节点，避免流式/刷新期反复重建打断按钮焦点。
+    let quotesBar = null;
+    if (!editing && quotedRefs.length && typeof renderMessageQuotesBar === "function") {
+      const prevQuotesBar = $(".message-quotes-bar", node);
+      const quoteSig = JSON.stringify(quotedRefs.map(q => [
+        q?.id || "", q?.kind || "", q?.role || "", q?.label || "", q?.path || "",
+        q?.lineStart || 0, q?.lineEnd || 0, q?.section || "", q?.location || "", q?.preview || ""
+      ]));
+      if (prevQuotesBar && prevQuotesBar.dataset?.quoteSignature === quoteSig) {
+        quotesBar = prevQuotesBar;
+      } else {
+        quotesBar = renderMessageQuotesBar(item, { pane: ctx?.pane || null });
+        if (quotesBar?.dataset) quotesBar.dataset.quoteSignature = quoteSig;
+      }
+    }
+    reconcileChildren(node, [
+      ...(images.length ? [attachments] : []),
+      ...(quotesBar ? [quotesBar] : []),
+      ...(editing ? [messageEditor()] : display.text.trim() || display.questionReplies ? [bubble] : [])
+    ]);
     return node;
   }
   if (item.type === "agentMessage" || item.type === "plan") {
     const node = previous || element("article");
+    if (item.id && node.dataset) node.dataset.itemId = String(item.id);
     node.className = `message agent-message${inActivity || item.phase === "commentary" ? " commentary" : ""}`;
     const body = $(".markdown", node) || element("div", "markdown");
     // 经由 StreamTextPacer 获取展示层游标切片（绝不改写 item.text 真源），流式期开启增量分块与 0.35s 词元渐显。
@@ -90,7 +127,12 @@ export function renderItem(item, previous, inActivity = false, running = false, 
   }
   if (isSubagentItem(item)) return renderSubagentItem(item, previous, running, ctx);
   const questionReplies = claudeQuestionReplies(item);
-  if (questionReplies) return renderClaudeQuestionReply(questionReplies, previous, item.source);
+  if (questionReplies) {
+    const replyNode = renderClaudeQuestionReply(questionReplies, previous, item.source);
+    // 补齐 Claude/Antigravity 问答回答气泡稳定锚点，与 Codex 问答气泡对齐以支持 OPT-011 引用回跳定位。
+    if (item.id && replyNode?.dataset) replyNode.dataset.itemId = String(item.id);
+    return replyNode;
+  }
   if (transcriptEventTypes.has(item.type)) return renderTranscriptEvent(item, previous, ctx);
   const reconnect = item.type === "error" && typeof item.message === "string"
     ? item.message.trim().match(/^Reconnecting(?:\.{3}|…)?\s+(\d+)\s*\/\s*(\d+)$/i) : null;
@@ -99,12 +141,14 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     if (!description) {
       const row = previous?.tagName === "DIV" && previous.classList.contains("reconnecting-status")
         ? previous : element("div", "reconnecting-status muted");
+      if (item.id && row.dataset) row.dataset.itemId = String(item.id);
       row.className = "reconnecting-status muted is-plain";
       row.textContent = `正在重新连接 ${reconnect[1]}/${reconnect[2]}`;
       return row;
     }
     const node = previous?.tagName === "DETAILS" && previous.classList.contains("reconnecting-status")
       ? previous : element("details");
+    if (item.id && node.dataset) node.dataset.itemId = String(item.id);
     node.className = "reconnecting-status muted";
     const summaryText = `正在重新连接 ${reconnect[1]}/${reconnect[2]}`;
     const existingSummary = node.querySelector?.(":scope > summary") || null;
@@ -151,6 +195,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
     collabAgentToolCall: "协作任务", error: "执行出错"
   };
   const details = previous?.tagName === "DETAILS" ? previous : element("details");
+  if (item.id && details.dataset) details.dataset.itemId = String(item.id);
   const unknown = item.status === "unknown";
   const active = running && !unknown;
   const genericTool = ["mcpToolCall", "dynamicToolCall"].includes(item.type);

@@ -31,7 +31,8 @@ import {
 } from "./sent-display.js";
 import {
   editingQueuedMessage, moveQueueDrag, moveQueueItem, pendingSteer, queueDrag,
-  queueMessageIdentity, queueMessageText, queueReorder, queueSnapshotIsVersioned,
+  queueMessageDisplayPrompt, queueMessageIdentity, queueMessageQuotes, queueMessageText,
+  queueReorder, queueSnapshotIsVersioned,
   queuedActionBusy, queuedEditActions, queuedEditChain, queuedEditCheckVersion,
   queuedEditContainsMessage, queuedEdits, sameQueueOrder, scrollQueueDrag,
   setPendingSteer, setQueueDrag, setQueueReorder
@@ -342,10 +343,18 @@ export function confirmQueuedSteerDisplay(id, messageId, result) {
     // 刷新后查询原回执也不能把压缩操作恢复成一条用户消息。
     if (message?.action === "compact") return;
     if (message) {
+      const quotes = typeof queueMessageQuotes === "function"
+        ? queueMessageQuotes(message)
+        : (message.context?.quotes || message.context?.composerDraft?.quotes || []);
+      const prompt = typeof queueMessageDisplayPrompt === "function"
+        ? queueMessageDisplayPrompt(message)
+        : queueMessageText(message);
       record = rememberSendDisplay({
         threadId: id, clientUserMessageId: queueMessageIdentity(message) || messageId,
-        prompt: queueMessageText(message), images: message.context?.imageAttachments || message.images || [],
-        skills: message.context?.skills || message.skills || []
+        prompt, images: message.context?.imageAttachments || message.images || [],
+        files: message.context?.fileAttachments || message.files || [],
+        skills: message.context?.skills || message.skills || [],
+        quotes
       }, paneTurns);
       if (record) record.messageId = messageId;
     }
@@ -438,8 +447,20 @@ function renderQueuedMessages(messages, previous = null) {
       ? previousAttachment : typeof renderQueuedMessageAttachments === "function"
         ? renderQueuedMessageAttachments(message) : null;
     if (attachments) attachments.remoteAttachmentSignature = attachmentSignature;
-    row.append(queueIcon, ...(attachments ? [attachments] : []),
-      element("p", "queued-message-text", queueMessageText(message) || "待执行消息"));
+    const quotedList = Array.isArray(message.context?.quotes) ? message.context.quotes
+      : (Array.isArray(message.context?.composerDraft?.quotes) ? message.context.composerDraft.quotes : []);
+    const quoteBadge = quotedList.length
+      ? (() => {
+          const badge = element("span", "queued-quote-badge");
+          badge.append(icon("quote"), element("span", "", `${quotedList.length} 处引用`));
+          return badge;
+        })()
+      : null;
+    const displayPrompt = (quotedList.length && typeof message.context?.composerDraft?.text === "string"
+      ? message.context.composerDraft.text.trim()
+      : queueMessageText(message)) || (quotedList.length ? `含 ${quotedList.length} 处引用` : "待执行消息");
+    row.append(queueIcon, ...(attachments ? [attachments] : []), ...(quoteBadge ? [quoteBadge] : []),
+      element("p", "queued-message-text", displayPrompt));
     const unavailable = !threadId || !messageId || readMainSessionState().thread?.id !== threadId
       || !Array.isArray(readMainSessionState().thread.queuedMessages) || threadReadOnly(threadId) || !connected
       || busy || stopping || !!pending || queuedActionBusy.has(key)
@@ -732,19 +753,26 @@ async function steerQueuedMessage(threadId, messageId) {
     instanceId: conversationInstanceId(readMainSessionState().thread) || "", threadId,
     isCurrent: currentAuthorization, viewRoot: getMainConversationPane()?.root || null
   }) : null;
+  const queuedQuotes = typeof queueMessageQuotes === "function"
+    ? queueMessageQuotes(queuedMessage)
+    : (queuedMessage?.context?.quotes || queuedMessage?.context?.composerDraft?.quotes || []);
+  const queuedDisplayPrompt = typeof queueMessageDisplayPrompt === "function"
+    ? queueMessageDisplayPrompt(queuedMessage)
+    : queueMessageText(queuedMessage);
   const preview = {
     threadId,
     messageId,
     clientId: queuedMessage?.clientUserMessageId
       ?? queuedMessage?.submissionOptions?.clientUserMessageId
       ?? null,
-    text: queueMessageText(queuedMessage)
+    text: queuedDisplayPrompt
   };
   const sendDisplay = compact ? null : rememberSendDisplay({
     threadId, clientUserMessageId: preview.clientId || messageId, prompt: preview.text,
     images: queuedMessage?.context?.imageAttachments || queuedMessage?.images || [],
     files: queuedMessage?.context?.fileAttachments || queuedMessage?.files || [],
-    skills: queuedMessage?.context?.skills || queuedMessage?.skills || []
+    skills: queuedMessage?.context?.skills || queuedMessage?.skills || [],
+    quotes: queuedQuotes
   });
   timing?.setContext({ messageId, clientUserMessageId: preview.clientId || messageId,
     promptChars: preview.text?.length || 0,

@@ -43,7 +43,9 @@ import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
 import {
   confirmSendDisplay, confirmedSendDisplayFor, finishSendDisplay, rememberSendDisplay
 } from "../queue/sent-display.js";
-import { editingQueuedMessage, queueMessageText, queuedEditActions } from "../queue/state.js";
+import {
+  editingQueuedMessage, queueMessageDisplayPrompt, queueMessageQuotes, queueMessageText, queuedEditActions
+} from "../queue/state.js";
 import { antigravityThreadId, claudeThreadId, conversationBackend, privateInputScope } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { renderRelatedOperationStatus } from "../session/related.js";
@@ -271,13 +273,20 @@ export function createSessionAuxController({
     let sendDisplay = null;
     if (action === "steerQueued" && msg?.action !== "compact") {
       const clientId = msg.clientUserMessageId ?? msg.submissionOptions?.clientUserMessageId ?? null;
+      const quotes = typeof queueMessageQuotes === "function"
+        ? queueMessageQuotes(msg)
+        : (msg.context?.quotes || msg.context?.composerDraft?.quotes || []);
+      const displayPrompt = typeof queueMessageDisplayPrompt === "function"
+        ? queueMessageDisplayPrompt(msg)
+        : queueMessageText(msg);
       sendDisplay = rememberSendDisplay({
         threadId: id,
         clientUserMessageId: clientId || messageId,
-        prompt: queueMessageText(msg),
+        prompt: displayPrompt,
         images: msg.context?.imageAttachments || msg.images || [],
         files: msg.context?.fileAttachments || msg.files || [],
-        skills: msg.context?.skills || msg.skills || []
+        skills: msg.context?.skills || msg.skills || [],
+        quotes
       }, pane.state.turns);
       if (sendDisplay) sendDisplay.messageId = messageId;
     }
@@ -362,7 +371,17 @@ export function createSessionAuxController({
       const body = element("div", "queued-message-body");
       const preview = renderQueuedMessageAttachments(msg);
       if (preview) body.append(preview);
-      body.append(element("span", "queued-message-text", queueMessageText(msg) || "（仅附件）"));
+      const quotedList = Array.isArray(msg.context?.quotes) ? msg.context.quotes
+        : (Array.isArray(msg.context?.composerDraft?.quotes) ? msg.context.composerDraft.quotes : []);
+      if (quotedList.length) {
+        const badge = element("span", "queued-quote-badge");
+        badge.append(icon("quote"), element("span", "", `${quotedList.length} 处引用`));
+        body.append(badge);
+      }
+      const displayPrompt = (quotedList.length && typeof msg.context?.composerDraft?.text === "string"
+        ? msg.context.composerDraft.text.trim()
+        : queueMessageText(msg)) || (quotedList.length ? `含 ${quotedList.length} 处引用` : "（仅附件）");
+      body.append(element("span", "queued-message-text", displayPrompt));
       const actions = element("div", "queued-message-actions");
       const busyItem = queuedBusyIds.has(msg.id);
       const accepted = msg.remoteDeliveryState === "accepted";
@@ -487,9 +506,11 @@ export function createSessionAuxController({
     for (const item of scheduledMessages) {
       const row = element("div", "scheduled-message-row");
       const info = element("div", "scheduled-message-info");
+      const quoteCount = Number.isInteger(item.quoteCount) && item.quoteCount > 0 ? item.quoteCount : 0;
       info.append(
         element("span", "scheduled-message-time", scheduledTimeLabel(item.sendAtMs || item.scheduledAtMs)),
-        element("span", "scheduled-message-text", item.prompt || "（仅附件）")
+        ...(quoteCount ? [element("span", "scheduled-quote-badge", `${quoteCount} 处引用`)] : []),
+        element("span", "scheduled-message-text", item.prompt || (quoteCount ? `含 ${quoteCount} 处引用` : "（仅附件）"))
       );
       const actions = element("div", "scheduled-message-actions");
       if (!isReadOnly()) {

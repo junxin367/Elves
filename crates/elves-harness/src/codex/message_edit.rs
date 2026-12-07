@@ -277,6 +277,89 @@ impl CodexHarness {
                 json!({"type":"text","text":payload["prompt"],"text_elements":[]}),
             );
         }
+        // OPT-011：历史原地编辑时，先按 `_previousQuoteWorkspacePaths`（含 lib.rs 基于 Git 仓库根与 canonicalize 解析出的绝对路径
+        // 及相对路径兜底）精准移除旧工作区整文件引用 mention（绝不误删位于应用暂存目录的用户上传附件），再追加本次编辑保留的 `_workspaceMentions`。
+        // 统一先转换 `\\?\UNC\` → `//` 再剥 `\\?\`，兼容 WSL UNC、符号链接 cwd 与 Git 子目录工作区。
+        let normalize_cmp_path = |raw: &str| -> String {
+            let trimmed = raw.trim();
+            let stripped = if let Some(unc) = trimmed
+                .strip_prefix(r"\\?\UNC\")
+                .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+                .or_else(|| trimmed.strip_prefix("//?/UNC/"))
+                .or_else(|| trimmed.strip_prefix("//?/unc/"))
+            {
+                format!("//{unc}")
+            } else if let Some(rest) = trimmed
+                .strip_prefix(r"\\?\")
+                .or_else(|| trimmed.strip_prefix("//?/"))
+            {
+                rest.to_owned()
+            } else {
+                trimmed.to_owned()
+            };
+            let unified = stripped.replace('\\', "/").trim_end_matches('/').to_owned();
+            if cfg!(windows) {
+                unified.to_ascii_lowercase()
+            } else {
+                unified
+            }
+        };
+        let is_abs_normalized = |p: &str| -> bool {
+            let bytes = p.as_bytes();
+            p.starts_with('/')
+                || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/')
+        };
+        let cwd_norm = identity["thread"]["cwd"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(normalize_cmp_path);
+        let prev_quote_targets: HashSet<String> = payload["_previousQuoteWorkspacePaths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|entry| {
+                let norm = normalize_cmp_path(entry);
+                if norm.is_empty() {
+                    return None;
+                }
+                if is_abs_normalized(&norm) {
+                    return Some(norm);
+                }
+                let rel_clean = norm.trim_start_matches('/');
+                let cwd_prefix = cwd_norm.as_deref()?;
+                let full = format!("{cwd_prefix}/{rel_clean}");
+                Some(if cfg!(windows) {
+                    full.to_ascii_lowercase()
+                } else {
+                    full
+                })
+            })
+            .collect();
+        if !prev_quote_targets.is_empty() {
+            input.retain(|item| {
+                if item["type"] != "mention" {
+                    return true;
+                }
+                let Some(path) = item["path"].as_str() else {
+                    return true;
+                };
+                !prev_quote_targets.contains(&normalize_cmp_path(path))
+            });
+        }
+        let mut existing_mentions: HashSet<String> = input
+            .iter()
+            .filter(|item| item["type"] == "mention")
+            .filter_map(|item| item["path"].as_str())
+            .map(normalize_cmp_path)
+            .collect();
+        for mention in payload["_workspaceMentions"].as_array().into_iter().flatten() {
+            if let (Some(name), Some(path)) = (mention["name"].as_str(), mention["path"].as_str())
+                && existing_mentions.insert(normalize_cmp_path(path))
+            {
+                input.push(json!({"type":"mention","name":name,"path":path}));
+            }
+        }
         // 先持久保存同一客户端消息 ID，异常退出或新请求重试均不能再次回退历史。
         let mut intent = Queued::new(followup.clone(), authorization);
         intent.state = "direct-sending".into();

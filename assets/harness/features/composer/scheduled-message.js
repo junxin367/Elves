@@ -259,6 +259,7 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
     skills: input.skills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + shift })),
     attachments: [...(source.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
       ...(source.files || [])],
+    quotes: Array.isArray(input.quotes) ? input.quotes.map(entry => ({ ...entry })) : [],
     goalMode: null, scheduledAtMs: result.sendAtMs,
     scheduledMessage: { withdrawalId: record.id, model: source.model || "", reasoningEffort: source.reasoningEffort || "",
       ...(source.permissionMode ? { permissionMode: source.permissionMode } : {}) } };
@@ -411,7 +412,7 @@ export function renderScheduledMessages(rootOverride = null) {
     scope, readMainSessionState().selectedId, connected, readOnly, locked,
     current.map(message => [
       message.id || "", message.status || "scheduled", message.sendAtMs ?? null,
-      message.prompt || "", message.lastError || "", message.canCancel !== false, editBlock(message) || ""
+      message.prompt || "", message.quoteCount || 0, message.lastError || "", message.canCancel !== false, editBlock(message) || ""
     ])
   ]);
   const rowsCache = root._scheduledRows || (root._scheduledRows = new Map());
@@ -447,7 +448,9 @@ export function renderScheduledMessages(rootOverride = null) {
     let entry = canReuse ? rowsCache.get(key) : null;
     const headingTitle = `定时发送 · ${scheduledTimeLabel(message.sendAtMs)}`;
     const statusText = statusLabels[message.status] || "";
-    const promptText = message.prompt || "定时消息";
+    const quoteCount = Number.isInteger(message.quoteCount) && message.quoteCount > 0 ? message.quoteCount : 0;
+    const quoteLabel = quoteCount ? `${quoteCount} 处引用` : "";
+    const promptText = message.prompt || (quoteCount ? `含 ${quoteCount} 处引用` : "定时消息");
     const errorText = message.lastError || "";
     const blocked = editBlock(message);
     if (!entry) {
@@ -458,10 +461,11 @@ export function renderScheduledMessages(rootOverride = null) {
       const copy = element("div", "scheduled-message-copy");
       const heading = element("div", "scheduled-message-heading-line");
       const titleNode = element("strong", "", headingTitle);
+      const quoteNode = element("span", "scheduled-quote-badge", quoteLabel);
       const statusNode = element("span", "scheduled-message-status", statusText);
       const textNode = element("p", "scheduled-message-text", promptText);
       const reasonNode = element("small", "scheduled-message-reason", errorText);
-      heading.append(titleNode, ...(statusText ? [statusNode] : []));
+      heading.append(titleNode, ...(quoteLabel ? [quoteNode] : []), ...(statusText ? [statusNode] : []));
       copy.append(heading, textNode, ...(errorText ? [reasonNode] : []));
       // 用户要求与排队消息一致：更多图标展开“编辑 / 删除”，不再把删除作为单击入口。
       const menu = button("", "定时消息操作", () => togglePopup(menu), "queued-menu-button scheduled-message-menu");
@@ -478,11 +482,21 @@ export function renderScheduledMessages(rootOverride = null) {
         }
       };
       row.append(glyph, copy, menu);
-      entry = { row, copy, heading, titleNode, statusNode, textNode, reasonNode, menu, message };
+      entry = { row, copy, heading, titleNode, quoteNode, statusNode, textNode, reasonNode, menu, message };
       if (canReuse) rowsCache.set(key, entry);
     } else {
       entry.message = message;
       if (entry.titleNode.textContent !== headingTitle) entry.titleNode.textContent = headingTitle;
+      if (quoteLabel) {
+        if (entry.quoteNode.textContent !== quoteLabel) entry.quoteNode.textContent = quoteLabel;
+        if (!entry.heading.contains?.(entry.quoteNode)) {
+          if (entry.heading.contains?.(entry.statusNode) && typeof entry.heading.insertBefore === "function") {
+            entry.heading.insertBefore(entry.quoteNode, entry.statusNode);
+          } else {
+            entry.heading.append(entry.quoteNode);
+          }
+        }
+      } else entry.quoteNode.remove?.();
       if (statusText) {
         if (entry.statusNode.textContent !== statusText) entry.statusNode.textContent = statusText;
         if (!entry.heading.contains?.(entry.statusNode)) entry.heading.append(entry.statusNode);

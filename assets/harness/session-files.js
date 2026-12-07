@@ -332,7 +332,8 @@ function previewTable(rows, columnCount, {
           content.style.justifyContent = vertical === "middle" ? "center" : vertical === "bottom" ? "flex-end" : "flex-start";
           cell.append(content);
           cell.setAttribute("data-row", String(value.number));
-          cell.setAttribute("data-column", String(column));
+          // OPT-011：单元格列号采用表格真实字母列标（A/B/...），与表头一致供引用位置直接展示如 `Sheet1!A1:B3`。
+          cell.setAttribute("data-column", spreadsheetColumn(column));
         }
         row.append(cell);
       }
@@ -365,6 +366,9 @@ export function renderRichFilePreview(value, state = {}, onNavigate = null, { on
       });
       const sheet = value.sheets[state.sheet];
       panel.setAttribute("aria-label", displayWorkspaceName(sheet.name || "工作表"));
+      if (root.dataset) root.dataset.quoteSheetName = String(sheet.name || "");
+      const detailHost = root.closest?.(".session-files-content");
+      if (detailHost?.dataset) detailHost.dataset.quoteSheetName = String(sheet.name || "");
       if (sheet.truncated) panel.append(node("p", "session-files-empty", "此工作表仅显示限额内的内容"));
       panel.append(previewTable(sheet.rows, sheet.columnCount, {
         numbered: true, page: state.page, merges: sheet.merges || [], columnWidths: sheet.columnWidths || [],
@@ -379,7 +383,10 @@ export function renderRichFilePreview(value, state = {}, onNavigate = null, { on
     if (!value.sections.length) root.append(node("p", "session-files-empty", "此文档没有可读取的正文"));
     for (const section of value.sections) {
       const page = node("section", "session-files-document-section");
-      if (section.title) page.append(node("h2", "", section.title));
+      if (section.title) {
+        if (page.dataset) page.dataset.sectionTitle = String(section.title);
+        page.append(node("h2", "", section.title));
+      }
       for (const block of section.blocks) {
         if (block.kind === "table")
           page.append(previewTable(block.rows, Math.max(0, ...block.rows.map(row => row.length))));
@@ -624,6 +631,52 @@ export function mountPreviewControlsScroll({ body, controls, isActive = () => tr
       shell.replaceWith(controls);
     }
   };
+}
+
+// OPT-011：将文件名扩展名映射为标准 Markdown 代码围栏语言标签（避免误用内部语法高亮分组名如 "c"）。
+function markdownQuoteLanguage(path) {
+  const base = String(path || "").replaceAll("\\", "/").split("/").at(-1) || "";
+  const lower = base.toLowerCase();
+  if (lower === "dockerfile") return "dockerfile";
+  if (lower === "makefile") return "makefile";
+  if (lower === "cmakelists.txt") return "cmake";
+  const dot = lower.lastIndexOf(".");
+  if (dot < 0) return "";
+  const ext = lower.slice(dot + 1);
+  const map = {
+    rs: "rust", ts: "ts", tsx: "tsx", mts: "ts", cts: "ts",
+    js: "js", jsx: "jsx", mjs: "js", cjs: "js",
+    py: "python", go: "go", java: "java", kt: "kotlin", kts: "kotlin",
+    swift: "swift", c: "c", h: "c", cc: "cpp", cpp: "cpp", cxx: "cpp", hpp: "cpp", hxx: "cpp",
+    cs: "csharp", rb: "ruby", php: "php",
+    sh: "bash", bash: "bash", zsh: "zsh", fish: "fish",
+    ps1: "powershell", psm1: "powershell", bat: "bat", cmd: "bat",
+    sql: "sql", html: "html", htm: "html", css: "css", scss: "scss", less: "less",
+    json: "json", jsonc: "jsonc", yaml: "yaml", yml: "yaml", toml: "toml",
+    xml: "xml", svg: "xml", ini: "ini", env: "dotenv",
+    md: "markdown", mdx: "mdx", vue: "vue", svelte: "svelte",
+    proto: "protobuf", graphql: "graphql", gql: "graphql", lua: "lua",
+    dart: "dart", zig: "zig", scala: "scala", r: "r", tf: "hcl",
+    gradle: "groovy", groovy: "groovy", diff: "diff", patch: "diff"
+  };
+  return map[ext] || "";
+}
+
+function focusFileSourceLine(body, line) {
+  if (!Number.isSafeInteger(line) || line <= 0) return;
+  const highlight = () => {
+    const row = body.querySelector(`[data-line="${line}"]`);
+    if (!row) return false;
+    row.scrollIntoView?.({ block: "center" });
+    row.classList.remove("quote-locate-pulse");
+    void row.offsetWidth;
+    row.classList.add("quote-locate-pulse");
+    window.setTimeout(() => row.classList.remove("quote-locate-pulse"), 1600);
+    return true;
+  };
+  if (!highlight()) {
+    window.requestAnimationFrame?.(() => { highlight(); });
+  }
 }
 
 export function mountSessionFiles({
@@ -1282,7 +1335,10 @@ export function mountSessionFiles({
     content.location.set(contentResponse ? `${contentResponse.root}/${contentResponse.path}` : path, contentResponse?.git);
     if (contentResponse) {
       renderContent();
-      if (!["picture", "image", "media"].includes(contentResponse?.kind)) body.scrollTop = saved?.scroll || 0;
+      if (!["picture", "image", "media"].includes(contentResponse?.kind)) {
+        if (route?.line) focusFileSourceLine(body, route.line);
+        else body.scrollTop = saved?.scroll || 0;
+      }
     } else {
       // 先调用 renderContent() 彻底释放上一个文件的媒体播放/虚拟滚动/Mermaid 并隐藏旧顶部工具栏，再渲染纯骨架，防止跨文件混搭。
       renderContent();
@@ -1296,14 +1352,14 @@ export function mountSessionFiles({
       const scroll = body.scrollTop;
       if (value !== contentResponse) {
         contentResponse = value; renderContent();
-        if (!["picture", "image", "media"].includes(value?.kind)) body.scrollTop = scroll;
+        if (!["picture", "image", "media"].includes(value?.kind) && !route?.line) body.scrollTop = scroll;
       }
       content.location.set(`${value.root}/${value.path}`, value.git);
       // 与 renderContent 的缺省分支一致：异步读取完成后不能再把同一原因补回顶部，造成重复提示。
       if (!["unsupported", "binary"].includes(value.kind))
         message(fileStatus, !getContext()?.workspaceFilePreview && value.truncated && value.size>4*1024*1024
           ? `${value.message || "仅显示部分内容"}；更新 Harness 后可使用分块预览。` : value.message);
-      if (line) body.querySelector(`[data-line="${line}"]`)?.scrollIntoView({ block: "center" });
+      if (route?.line) focusFileSourceLine(body, route.line);
     } catch (error) {
       if (epoch !== fileEpoch || error.name === "AbortError") return;
       if ([401, 403, 404, 409, 422].includes(error.code) || !contentResponse) {
@@ -1353,7 +1409,29 @@ export function mountSessionFiles({
     modeButton.textContent = sourceMode ? "预览" : "源码";
     modeButton.title = sourceMode ? "切换到预览" : "切换到源码";
     wrapButton.setAttribute("aria-pressed", String(isSpreadsheet ? richView.wrap === true : wrap));
-    if (!value) return;
+    if (!value) {
+      if (body.dataset) {
+        delete body.dataset.quoteFilePath;
+        delete body.dataset.quoteFileOutside;
+        delete body.dataset.quoteFileLang;
+        delete body.dataset.quoteSheetName;
+        delete body.dataset.quoteSourceThreadId;
+      }
+      return;
+    }
+    // OPT-011：向文件预览主容器写入来源元数据，供划词提取器精确识别路径、语言、来源会话，
+    // 当打开项目外绝对路径（无工作区相对路径或外部 root）时标为 outside，降级为纯文本引用防止泄漏本机路径。
+    const ctx = getContext?.() || {};
+    const rawRelPath = typeof value.path === "string" ? value.path : "";
+    const isAbsoluteTarget = /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(rawRelPath);
+    const isOutside = isAbsoluteTarget || Boolean(value.outsideWorkspace);
+    if (body.dataset) {
+      body.dataset.quoteFilePath = isOutside ? "" : rawRelPath;
+      body.dataset.quoteFileOutside = isOutside ? "true" : "false";
+      body.dataset.quoteFileLang = markdownQuoteLanguage(rawRelPath);
+      body.dataset.quoteSourceThreadId = typeof ctx.threadId === "string" ? ctx.threadId : "";
+      if (value.kind !== "spreadsheet") delete body.dataset.quoteSheetName;
+    }
     metadata.textContent = value.kind === "directory"
       ? [`${value.files.length} 项${value.truncated ? "+" : ""}`, "目录"].join(" · ")
       : [bytesLabel(value.size), value.format,
@@ -1434,6 +1512,10 @@ export function mountSessionFiles({
       });
       if(value.paging) rich.querySelector(".session-files-sheet-tabs")?.remove();
       body.append(rich);
+      // renderRichFilePreview 首次 draw() 发生在挂入 body 前，挂入后立即把工作表名同步到 body.dataset 供划词引用读取。
+      if (value.kind === "spreadsheet" && rich.dataset?.quoteSheetName && body.dataset) {
+        body.dataset.quoteSheetName = rich.dataset.quoteSheetName;
+      }
     } else if (value.kind === "text" && !sourceMode) {
       const document = node("div", "markdown session-files-markdown");
       // 用户此次只限制会话正文；文件预览中的 README.md 等文档相对链接继续按当前文档目录导航。
@@ -1580,6 +1662,8 @@ export function mountSessionFiles({
     if (!route || disposed || embedded || !isAvailable() || event.isComposing || document.querySelector("dialog[open]")) return;
     if (event.key === "Escape") {
       if (typeof activePopup !== "undefined" && activePopup) return;
+      // OPT-011：划词浮动条、移动端选区条或活跃引用预览浮层打开时，礼让全局 Esc 仲裁先关闭浮层，不直接退出文件全屏页（均排除 120ms .is-closing 淡出态防吞键）。
+      if (document.querySelector(".quote-preview-popover:not(.is-closing), .quote-selection-toolbar:not([hidden]):not(.is-closing), .quote-mobile-bar:not([hidden])")) return;
       if (typeof cancelPendingPopup === "function" && cancelPendingPopup()) {
         event.preventDefault(); event.stopImmediatePropagation(); return;
       }

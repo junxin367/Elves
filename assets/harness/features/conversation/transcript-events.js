@@ -281,6 +281,16 @@ export function mergeItemProjection(previous, item, options = null) {
   if (!Object.hasOwn(item, "displayText") && typeof previous?.displayText === "string"
       && sameFileInput)
     projection.displayText = previous.displayText;
+  // OPT-011：后续轻量状态更新或不含旁路投影字段的事件不能抹除同一条用户消息已解析的 quotedReferences / quotePromptText。
+  if (sameFileInput) {
+    if (!Object.hasOwn(item, "quotedReferences") && Array.isArray(previous?.quotedReferences)
+        && previous.quotedReferences.length) {
+      projection.quotedReferences = previous.quotedReferences;
+    }
+    if (!Object.hasOwn(item, "quotePromptText") && typeof previous?.quotePromptText === "string") {
+      projection.quotePromptText = previous.quotePromptText;
+    }
+  }
   // ACP 的“工具已返回”可能晚于后台终态到达。仅同一命令保留已核对的终态，不覆盖新错误或不同任务。
   if (previous?.type === "commandExecution" && item.type === previous.type && previous.id === item.id
       && previous.backgroundTaskId && (!item.backgroundTaskId || item.backgroundTaskId === previous.backgroundTaskId)

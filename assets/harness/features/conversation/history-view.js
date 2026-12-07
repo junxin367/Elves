@@ -275,7 +275,8 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
     mode: pane.mode,
     threadId: pane.threadId,
     streamKeyPrefix: prefix,
-    markdownOptions: pane.markdownOptions || null
+    markdownOptions: pane.markdownOptions || null,
+    pane
   };
   let needsFullRender = false;
   for (const fullKey of dirtyKeys) {
@@ -474,8 +475,15 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     mode: pane.mode,
     threadId: activeThreadId,
     streamKeyPrefix,
-    markdownOptions: pane.markdownOptions || null
-  } : null;
+    markdownOptions: pane.markdownOptions || null,
+    pane: pane.paneRef || pane
+  } : {
+    mode: "main",
+    threadId: activeThreadId,
+    streamKeyPrefix,
+    markdownOptions: null,
+    pane: typeof getMainConversationPane === "function" ? getMainConversationPane() : null
+  };
   const activityCtx = pane ? {
     renderedActivities: activeRenderedActivities,
     thread: activeThread,
@@ -695,6 +703,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
           nativeTexts: nativeErrorTexts,
           canRetry,
           retrying,
+          itemId: turn.id ? `turn-error:${turn.id}` : "",
           onRetry: canRetry ? () => void retryPane.retryFailedTurn?.(turn.id) : null
         }));
       }
@@ -749,7 +758,10 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     } else {
       const inlineSection = existingInlineSection || element("section", "turn turn-inline-error");
       inlineSection.dataset.inlineError = "true";
-      inlineSection.replaceChildren(renderTurnErrorNotice(inlineError, { canRetry: false }));
+      inlineSection.replaceChildren(renderTurnErrorNotice(inlineError, {
+        canRetry: false,
+        itemId: "inline-error"
+      }));
       children.push(inlineSection);
     }
   }

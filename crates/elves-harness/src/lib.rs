@@ -98,6 +98,7 @@ mod preferences;
 mod primary_route;
 mod prompt_optimization;
 mod public_prices;
+mod quote_refs;
 mod receipts;
 mod recent_priority;
 mod scheduled_messages;
@@ -526,6 +527,7 @@ pub struct HarnessController {
     shared_settings: shared_settings::SharedSettings,
     scheduled_tasks: Arc<scheduled_tasks::ScheduledTasks>,
     scheduled_messages: Arc<scheduled_messages::ScheduledMessages>,
+    quote_refs: Arc<quote_refs::QuoteStore>,
     conversation_naming: Arc<conversation_naming::ConversationNaming>,
     harness_connected: AtomicBool,
     prompt_optimization: Arc<prompt_optimization::RemotePromptOptimization>,
@@ -650,6 +652,7 @@ impl HarnessController {
         let permissions = permissions::SessionPermissions::open(&state_dir)?;
         // 用户要求 Codex 实例仅保留服务模式；旧设备模式文件不再读取，也不能恢复桌面注入路由。
         harness.enabled.store(true, Ordering::Release);
+        let quote_refs = Arc::new(quote_refs::QuoteStore::new(storage.clone()));
         let controller = Arc::new(Self {
             _storage: storage,
             #[cfg(test)]
@@ -661,6 +664,7 @@ impl HarnessController {
             shared_settings: shared_settings::SharedSettings::new(&state_dir),
             scheduled_tasks: Arc::new(scheduled_tasks::ScheduledTasks::new(&state_dir)?),
             scheduled_messages: Arc::new(scheduled_messages::ScheduledMessages::new(&state_dir)?),
+            quote_refs,
             conversation_naming: conversation_naming::ConversationNaming::new(&state_dir)?,
             harness_connected: AtomicBool::new(false),
             prompt_optimization: Arc::new(prompt_optimization::RemotePromptOptimization::default()),
@@ -721,6 +725,14 @@ impl HarnessController {
         controller
             .conversation_naming
             .attach(Arc::downgrade(&controller));
+        // 启动后异步预热最近活跃会话的引用旁路索引（纯后台 blocking，不阻塞启动与 Tokio worker），
+        // 避免重启后未打开历史即自动派发持久化队列项时首次事件漏投影。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let quote_refs_warm = controller.quote_refs.clone();
+            handle.spawn_blocking(move || {
+                quote_refs_warm.warmup_recent();
+            });
+        }
         Ok(controller)
     }
 
@@ -752,9 +764,12 @@ impl HarnessController {
             })
     }
 
-    fn attach_item_images(&self, item: &mut Value) {
+    fn attach_item_images_for_thread(&self, item: &mut Value, thread_id: Option<&str>) {
         video::attach_item(self, item);
         self.attach_item_files(item);
+        // OPT-011：在内存 LRU 缓存中按 (threadId, 规范化正文 sha256) 投影轻量引用元数据，
+        // 绝不阻塞热路径查 SQLite，且严禁覆写旧前端消费的 `displayText`。
+        self.quote_refs.attach_item(thread_id, item);
         let sources = canonical_item_image_sources(item);
         if let Some(object) = item.as_object_mut() {
             object.remove("remoteImages");
@@ -906,28 +921,47 @@ impl HarnessController {
     }
 
     fn attach_history_images(&self, value: &mut Value) {
+        let inferred = value["threadId"].as_str().map(str::to_owned);
+        self.attach_history_images_for_thread(inferred.as_deref(), value);
+    }
+
+    fn attach_history_images_for_thread(&self, thread_id: Option<&str>, value: &mut Value) {
+        let resolved = thread_id
+            .filter(|id| !id.is_empty())
+            .or_else(|| value["threadId"].as_str().filter(|id| !id.is_empty()))
+            .map(str::to_owned);
+        if let Some(tid) = resolved.as_deref() {
+            // 仅在 blocking 历史读取路径按需将目标会话的旁路引用索引懒加载到内存 LRU 缓存。
+            self.quote_refs.ensure_thread_loaded(tid);
+        }
         if value.get("scope").and_then(Value::as_str) == Some("items") {
             for item in value["data"].as_array_mut().into_iter().flatten() {
-                self.attach_item_images(item);
+                self.attach_item_images_for_thread(item, resolved.as_deref());
             }
             return;
         }
         for turn in value["data"].as_array_mut().into_iter().flatten() {
             for item in turn["items"].as_array_mut().into_iter().flatten() {
-                self.attach_item_images(item);
+                self.attach_item_images_for_thread(item, resolved.as_deref());
             }
         }
     }
 
     fn attach_event_images(&self, event: &mut Value) {
         self.attach_queue_images(event);
+        let event_thread_id = event
+            .pointer("/params/threadId")
+            .and_then(Value::as_str)
+            .or_else(|| event.pointer("/params/turn/threadId").and_then(Value::as_str))
+            .or_else(|| event.pointer("/params/thread/id").and_then(Value::as_str))
+            .map(str::to_owned);
         for item in event
             .pointer_mut("/params/turn/items")
             .and_then(Value::as_array_mut)
             .into_iter()
             .flatten()
         {
-            self.attach_item_images(item);
+            self.attach_item_images_for_thread(item, event_thread_id.as_deref());
         }
         if event.pointer("/params/preview") != Some(&Value::Bool(true)) {
             for turn in event
@@ -937,7 +971,7 @@ impl HarnessController {
                 .flatten()
             {
                 for item in turn["items"].as_array_mut().into_iter().flatten() {
-                    self.attach_item_images(item);
+                    self.attach_item_images_for_thread(item, event_thread_id.as_deref());
                 }
             }
         }
@@ -948,19 +982,25 @@ impl HarnessController {
             return;
         }
         if let Some(item) = event.pointer_mut("/params/item") {
-            self.attach_item_images(item);
+            self.attach_item_images_for_thread(item, event_thread_id.as_deref());
         }
     }
 
     fn attach_response_images(&self, value: &mut Value) {
         self.attach_queue_images(value);
+        let response_thread_id = value["threadId"]
+            .as_str()
+            .or_else(|| value["conversationId"].as_str())
+            .or_else(|| value.pointer("/result/threadId").and_then(Value::as_str))
+            .or_else(|| value.pointer("/result/conversationId").and_then(Value::as_str))
+            .map(str::to_owned);
         if let Some(item) = value.get_mut("item") {
-            self.attach_item_images(item);
+            self.attach_item_images_for_thread(item, response_thread_id.as_deref());
         }
         if let Some(result) = value.get_mut("result") {
             self.attach_queue_images(result);
             if let Some(item) = result.get_mut("item") {
-                self.attach_item_images(item);
+                self.attach_item_images_for_thread(item, response_thread_id.as_deref());
             }
         }
     }
@@ -1617,9 +1657,26 @@ impl HarnessController {
     async fn call_authorized(
         &self,
         action: &str,
+        payload: Value,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        // 将大型状态机转移至堆帧执行，保证 `call_authorized` 外层 Future 体积恒为指针级，
+        // 避免单函数连续多次 `.await`（及嵌套 Axum handler）在 Windows debug 1 MiB 线程栈下触发栈溢出。
+        Box::pin(self.call_authorized_inner(action, payload, authorization)).await
+    }
+
+    async fn call_authorized_inner(
+        &self,
+        action: &str,
         mut payload: Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
+        // 安全防线：剥离客户端不得伪造的服务端内部下划线控制字段（如 _workspaceMentions / _queueEditFingerprint）。
+        quote_refs::strip_internal_fields(&mut payload);
+        if action == "editQueued" {
+            // 必须在组装引用改写 prompt/quotes 前基于客户端原始输入预计算指纹，保证与浏览器只读核对一致。
+            payload["_queueEditFingerprint"] = json!(queue_input::fingerprint(action, &payload));
+        }
         if action == "nameConversation" {
             return self.conversation_naming.request(&payload, authorization).await;
         }
@@ -1907,14 +1964,49 @@ impl HarnessController {
         let detail_id = (action == "thread")
             .then(|| payload["threadId"].as_str().map(str::to_owned))
             .flatten();
+        // OPT-011：前端分传纯提问 `prompt` + 结构化 `quotes`，由后端单一真源完成校验与「引用在前、提问在后」纯净 Markdown 组装，
+        // 同步生成隔离的默认标题与自动命名源文本；写前仅纯内存暂存旁路索引，确认接受后再经 blocking 池落盘。
+        // 全部辅助异步分支均通过 `Box::pin(...)` 在堆帧执行，避免内联叠加进 `call_authorized` 状态机撑爆 Windows 栈帧。
+        if codex_request
+            && action == "editMessage"
+            && let Some(tid) = payload["threadId"].as_str().filter(|s| !s.is_empty())
+            && let Some(prev_targets) =
+                Box::pin(self.prepare_edit_previous_quote_paths(tid, authorization)).await
+        {
+            payload["_previousQuoteWorkspacePaths"] = prev_targets;
+        }
+        let pending_quote_commit = Box::pin(self.prepare_quote_submission(
+            action,
+            &mut payload,
+            codex_request,
+            authorization,
+        ))
+        .await?;
+        let fork_source_thread = (action == "forkThread")
+            .then(|| payload["threadId"].as_str().map(str::to_owned))
+            .flatten();
+        let fork_turn_id = (action == "forkThread")
+            .then(|| {
+                payload["turnId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten();
         let naming_input = matches!(action, "create" | "send")
-            .then(|| json!({"threadId":payload["threadId"],"prompt":queue_input::prompt(&payload),
+            .then(|| json!({"threadId":payload["threadId"],"prompt":queue_input::naming_prompt(&payload),
                 "clientUserMessageId":payload["clientUserMessageId"]}));
         if naming_input.is_some() && let Some(id) = payload["threadId"].as_str().filter(|s| !s.is_empty()) {
             self.conversation_naming.remember_owner(id, &authorization.device.id);
         }
-        if naming_input.is_some() && (payload["backend"] == "antigravity"
-            || payload["threadId"].as_str().is_some_and(antigravity::Antigravity::owns_id))
+        if naming_input.is_some()
+            && (payload["backend"] == "antigravity"
+                || payload["instanceId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("antigravity:"))
+                || payload["threadId"]
+                    .as_str()
+                    .is_some_and(antigravity::Antigravity::owns_id))
         {
             // 只标记用户的普通输入；ACP 后续确认不能把自主目标续跑或历史编辑重放计入命名。
             payload["_namingInput"] = json!(true);
@@ -1925,7 +2017,65 @@ impl HarnessController {
         let closing_side = (action == "closeSideThread")
             .then(|| payload["threadId"].as_str().map(str::to_owned))
             .flatten();
-        let mut value = self.call_backend(action, payload, authorization).await?;
+        let mut value = match self.call_backend(action, payload, authorization).await {
+            Ok(value) => value,
+            Err(error) => {
+                if let Some((pending_key, target_tid, entry)) = pending_quote_commit {
+                    // 仅明确拒绝（!outcome_unknown）或新建会话无已知 threadId 时丢弃暂存；
+                    // 已有会话在“结果未知”（如传输断连/确认通道关闭）时须同 Ok(outcomeUnknown) 一样落盘，
+                    // 防止实际已写入原生历史的消息永久丢失旁路引用索引。
+                    let definite_reject = error
+                        .downcast_ref::<ApiError>()
+                        .is_some_and(|api_err| !api_err.outcome_unknown);
+                    if !definite_reject && let Some(tid) = target_tid {
+                        let quote_refs_commit = self.quote_refs.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            quote_refs_commit.commit_pending(&pending_key, &tid, entry);
+                        })
+                        .await;
+                    } else {
+                        self.quote_refs.discard_pending(&pending_key);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if let Some((pending_key, target_tid, entry)) = pending_quote_commit {
+            let committed_tid = value["conversationId"]
+                .as_str()
+                .or_else(|| value["threadId"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(target_tid);
+            if (value["ok"] == true || value["outcomeUnknown"] == true)
+                && let Some(tid) = committed_tid
+            {
+                let quote_refs_commit = self.quote_refs.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    quote_refs_commit.commit_pending(&pending_key, &tid, entry);
+                })
+                .await;
+            } else {
+                self.quote_refs.discard_pending(&pending_key);
+            }
+        }
+        if action == "forkThread"
+            && value["ok"] == true
+            && let Some(source_id) = fork_source_thread.as_deref()
+            && let Some(new_id) = value["conversationId"]
+                .as_str()
+                .or_else(|| value["threadId"].as_str())
+                .filter(|s| !s.is_empty())
+        {
+            Box::pin(self.copy_forked_thread_quotes(
+                source_id,
+                new_id,
+                fork_turn_id.as_deref(),
+                &value,
+                authorization,
+            ))
+            .await;
+        }
         let _post_accept_stage = send_timing::stage("postAcceptMs");
         let removed_thread = if action == "deleteThread" && value["deleted"] == true {
             value["threadId"].as_str().map(str::to_owned)
@@ -1934,6 +2084,12 @@ impl HarnessController {
         };
         if let Some(id) = removed_thread {
             self.scheduled_messages.remove_thread(&id).await;
+            let quote_refs_rm = self.quote_refs.clone();
+            let id_rm = id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                quote_refs_rm.remove_thread(&id_rm);
+            })
+            .await;
         }
         if let Some(observed) = observed_priority
             && value["ok"] == true
@@ -2170,6 +2326,272 @@ impl HarnessController {
         }))
     }
 
+    /// 为 Codex `editMessage` 预取需要剥离的旧工作区整文件 mention 目标路径集合：
+    /// 优先直接消费 `QuoteSummary.resolved_path` 单一真源，并对尚无 `resolved_path` 的老记录经 Git 工作区根与
+    /// 文件本体 `canonicalize`（校验结果仍在 `canon_root` 内）补全，覆盖 Git 子目录、软链接文件与 WSL UNC。
+    async fn prepare_edit_previous_quote_paths(
+        &self,
+        tid: &str,
+        authorization: &HarnessAuthorization,
+    ) -> Option<Value> {
+        let quote_refs_lookup = self.quote_refs.clone();
+        let tid_owned = tid.to_owned();
+        let (resolved_saved, legacy_rel_paths) = tokio::task::spawn_blocking(move || {
+            quote_refs_lookup.workspace_file_targets_for_thread(&tid_owned)
+        })
+        .await
+        .ok()?;
+        if resolved_saved.is_empty() && legacy_rel_paths.is_empty() {
+            return None;
+        }
+        let mut resolved_targets = resolved_saved;
+        if !legacy_rel_paths.is_empty() {
+            if let Ok(ctx_res) = self
+                .call_codex_backend("workspaceContext", json!({"threadId": tid}), authorization)
+                .await
+                && let Ok(ctx) = native_result(ctx_res)
+                && ctx["hostId"] == "local"
+                && let Some(cwd_str) = ctx["cwd"].as_str().filter(|s| !s.is_empty())
+            {
+                let cwd = PathBuf::from(cwd_str);
+                if cwd.is_absolute()
+                    && let Ok(ws_root) = workspace::resolve_workspace_root(cwd, authorization).await
+                {
+                    let rels_for_fs = legacy_rel_paths.clone();
+                    let extra = tokio::task::spawn_blocking(move || {
+                        let mut paths = Vec::new();
+                        let canon_root = std::fs::canonicalize(&ws_root).ok();
+                        for rel in &rels_for_fs {
+                            let joined = ws_root.join(rel);
+                            paths.push(joined.to_string_lossy().into_owned());
+                            if let Some(canon) = &canon_root {
+                                paths.push(canon.join(rel).to_string_lossy().into_owned());
+                                // 对工作区内软链接文件本体同步做 canonicalize，匹配写入时解析出的真实物理目标路径。
+                                if let Ok(canon_target) = std::fs::canonicalize(&joined)
+                                    && canon_target.starts_with(canon)
+                                {
+                                    paths.push(canon_target.to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                        paths
+                    })
+                    .await
+                    .unwrap_or_default();
+                    resolved_targets.extend(extra);
+                }
+            }
+            // 同时附带相对路径作为无 workspaceContext 时的兜底匹配。
+            resolved_targets.extend(legacy_rel_paths);
+        }
+        (!resolved_targets.is_empty()).then(|| json!(resolved_targets))
+    }
+
+    /// 校验、组装带引用的发送/编辑载荷，解析 Codex 原位整文件 mention 并回填单源 `resolved_path`，随后暂存旁路索引。
+    async fn prepare_quote_submission(
+        &self,
+        action: &str,
+        payload: &mut Value,
+        codex_request: bool,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Option<(String, Option<String>, quote_refs::MessageQuoteEntry)>> {
+        if !matches!(action, "send" | "create" | "editMessage" | "editQueued")
+            || !quote_refs::has_quotes(payload)
+        {
+            return Ok(None);
+        }
+        if payload["goalMode"] == true {
+            return Err(ApiError::new(400, "目标模式暂不支持携带引用内容").into());
+        }
+        let parsed_quotes = quote_refs::parse_and_validate_quotes(&payload["quotes"])?;
+        let raw_prompt = payload["prompt"].as_str().unwrap_or("");
+        let client_msg_id = payload["clientUserMessageId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut assembled = quote_refs::assemble_message(
+            raw_prompt,
+            parsed_quotes,
+            client_msg_id.clone(),
+        )?;
+        let title_source =
+            quote_refs::default_title_source(&assembled.pure_prompt, &assembled.quotes);
+        let naming_source =
+            quote_refs::naming_prompt_source(&assembled.pure_prompt, &assembled.quotes);
+        let sanitized_quotes = quote_refs::sanitize_quotes_for_storage(&assembled.quotes);
+        // Codex 工作区原位整文件引用：经严格物理工作区路径解析器核验（拒绝软链接逃逸、引擎目录与 .git），
+        // 直接映射为原生 UserInput::Mention（不拷贝磁盘副本），并将真实解析路径写回 `QuoteSummary.resolved_path` 作为前后端共享单源。
+        if codex_request && !assembled.workspace_file_paths.is_empty() {
+            let identity = if let Some(tid) = payload["threadId"].as_str().filter(|s| !s.is_empty()) {
+                Some(json!({"threadId": tid}))
+            } else if let Some(pid) = payload["projectId"].as_str().filter(|s| !s.is_empty()) {
+                Some(json!({"projectId": pid}))
+            } else {
+                None
+            };
+            if let Some(identity) = identity
+                && let Ok(ctx_res) = self
+                    .call_codex_backend("workspaceContext", identity, authorization)
+                    .await
+                && let Ok(ctx) = native_result(ctx_res)
+                && ctx["hostId"] == "local"
+                && let Some(cwd_str) = ctx["cwd"].as_str().filter(|s| !s.is_empty())
+            {
+                let cwd = PathBuf::from(cwd_str);
+                if cwd.is_absolute() {
+                    let mut mentions = Vec::new();
+                    let mut resolved_map = std::collections::HashMap::new();
+                    for (name, rel_path, is_dir) in &assembled.workspace_file_paths {
+                        if let Ok(full_path) = workspace::resolve_strict_workspace_quote_target(
+                            cwd.clone(),
+                            rel_path,
+                            *is_dir,
+                            authorization,
+                        )
+                        .await
+                        {
+                            let full_str = full_path.to_string_lossy().into_owned();
+                            resolved_map.insert(rel_path.clone(), full_str.clone());
+                            mentions.push(json!({
+                                "name": name,
+                                "path": full_str,
+                                "relativePath": rel_path,
+                                "quoteWorkspaceFile": true
+                            }));
+                        }
+                    }
+                    assembled.attach_resolved_workspace_paths(&resolved_map);
+                    quote_refs::set_codex_workspace_mentions(payload, mentions);
+                }
+            }
+        }
+        payload["prompt"] = json!(assembled.assembled_prompt);
+        payload["quotes"] = sanitized_quotes.clone();
+        // 保留前端 composerDraft.text 原文不覆写，防止破坏带偏移量的 Skill token `_offset` 还原。
+        if let Some(draft) = payload.get_mut("composerDraft").and_then(Value::as_object_mut) {
+            draft.insert("quotes".into(), sanitized_quotes);
+        }
+        payload["_quoteTitleSource"] = json!(title_source);
+        payload["_quoteNamingSource"] = json!(naming_source);
+        let target_tid = (action != "create")
+            .then(|| {
+                payload["threadId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .flatten();
+        let pending_key = client_msg_id
+            .unwrap_or_else(|| format!("{action}-quote-{}", uuid::Uuid::new_v4()));
+        self.quote_refs
+            .stage_pending(&pending_key, target_tid.as_deref(), assembled.entry.clone());
+        Ok(Some((pending_key, target_tid, assembled.entry)))
+    }
+
+    /// 分支到新聊天（`forkThread`）成功后浅拷贝截至分叉点的旁路引用索引，独立生命周期：
+    /// 仅当父会话存在旁路引用时才执行分页采集；若分页失败或游标成环，保守回退 `None` 全量拷贝不误删。
+    async fn copy_forked_thread_quotes(
+        &self,
+        source_id: &str,
+        new_id: &str,
+        fork_turn_id: Option<&str>,
+        value: &Value,
+        authorization: &HarnessAuthorization,
+    ) {
+        let source_has_quotes = {
+            let quote_refs_check = self.quote_refs.clone();
+            let source_owned = source_id.to_owned();
+            tokio::task::spawn_blocking(move || quote_refs_check.has_entries(&source_owned))
+                .await
+                .unwrap_or(false)
+        };
+        if !source_has_quotes {
+            return;
+        }
+        let keep_hashes = if fork_turn_id.is_some() {
+            let mut hashes = std::collections::HashSet::new();
+            let collect_turns = |turns: &[Value], out: &mut std::collections::HashSet<String>| {
+                for turn in turns {
+                    for item in turn["items"].as_array().into_iter().flatten() {
+                        if matches!(
+                            item["type"].as_str(),
+                            Some("userMessage" | "steeringUserMessage")
+                        ) && let Some(h) = quote_refs::item_text_hash(item)
+                        {
+                            out.insert(h);
+                        }
+                    }
+                }
+            };
+            if let Some(turns) = value["thread"]["turns"]
+                .as_array()
+                .or_else(|| value["turns"].as_array())
+            {
+                collect_turns(turns, &mut hashes);
+                Some(hashes)
+            } else {
+                let mut cursor: Option<String> = None;
+                let mut seen_cursors = std::collections::HashSet::new();
+                let mut complete = false;
+                for _ in 0..100 {
+                    let mut req = json!({"threadId": new_id, "limit": 200});
+                    if let Some(c) = cursor.as_deref() {
+                        req["cursor"] = json!(c);
+                    }
+                    let Ok(hist_res) = self.call_backend("history", req, authorization).await else {
+                        complete = false;
+                        break;
+                    };
+                    let Ok(hist) = native_result(hist_res) else {
+                        complete = false;
+                        break;
+                    };
+                    if hist["scope"] == "items" {
+                        for item in hist["data"].as_array().into_iter().flatten() {
+                            if matches!(
+                                item["type"].as_str(),
+                                Some("userMessage" | "steeringUserMessage")
+                            ) && let Some(h) = quote_refs::item_text_hash(item)
+                            {
+                                hashes.insert(h);
+                            }
+                        }
+                    } else if let Some(turns) = hist["data"].as_array() {
+                        collect_turns(turns, &mut hashes);
+                    }
+                    let next = hist["nextCursor"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    match next {
+                        None => {
+                            complete = true;
+                            break;
+                        }
+                        Some(next_cursor) if seen_cursors.insert(next_cursor.clone()) => {
+                            cursor = Some(next_cursor);
+                        }
+                        Some(_) => {
+                            // 遇到跨页重复游标成环说明历史页不完整，保守回退 None 避免误删未遍历轮次的引用索引。
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if complete { Some(hashes) } else { None }
+            }
+        } else {
+            None
+        };
+        let quote_refs_fork = self.quote_refs.clone();
+        let source_owned = source_id.to_owned();
+        let new_owned = new_id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            quote_refs_fork.copy_thread_filtered(&source_owned, &new_owned, keep_hashes.as_ref());
+        })
+        .await;
+    }
+
     async fn call_backend(
         &self,
         action: &str,
@@ -2182,7 +2604,10 @@ impl HarnessController {
         if matches!(action, "send" | "create" | "editQueued") {
             queue_input::validate_draft(&payload)?;
         }
-        if matches!(action, "editQueued" | "cancelQueuedEdit") {
+        // 仅在缺失时计算兜底指纹，绝不覆盖 `call_authorized` 在引用组装改写 prompt/quotes 之前基于原始载荷预计算的指纹。
+        if matches!(action, "editQueued" | "cancelQueuedEdit")
+            && payload.get("_queueEditFingerprint").is_none()
+        {
             payload["_queueEditFingerprint"] = json!(queue_input::fingerprint(action, &payload));
         }
         let instance_id = payload
@@ -3190,6 +3615,8 @@ impl HarnessController {
         if event["method"] == "thread/deleted"
             && let Some(id) = event["params"]["threadId"].as_str()
         {
+            // 仅永久删除会话时清理旁路引用索引。
+            self.quote_refs.remove_thread(id);
             let scheduled_messages = self.scheduled_messages.clone();
             let id = id.to_owned();
             tokio::spawn(async move {
@@ -3247,6 +3674,22 @@ impl HarnessController {
         }
         // 用户要求（2026-12-04）：Codex、Claude、Antigravity 三端实时事件统一在唯一出口登记队列与正文图片/文件附件，
         // 避免统一暂存原图（localPath）在 Claude/Antigravity 的 thread/queue/changed 或 claude/history/updated 中漏掉 remoteImages。
+        if let Some(tid) = event
+            .pointer("/params/threadId")
+            .and_then(Value::as_str)
+            .or_else(|| event.pointer("/params/turn/threadId").and_then(Value::as_str))
+            .or_else(|| event.pointer("/params/thread/id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty())
+            && !self.quote_refs.is_thread_loaded(tid)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            // 遇到冷态会话事件时在后台异步预热该会话旁路缓存（绝不阻塞实时事件热路径）。
+            let quote_refs_warm = self.quote_refs.clone();
+            let tid_owned = tid.to_owned();
+            handle.spawn_blocking(move || {
+                quote_refs_warm.ensure_thread_loaded(&tid_owned);
+            });
+        }
         self.attach_event_images(&mut event);
         event["_runtimeSource"] = json!(source);
         self.publish_event(event);
@@ -5257,6 +5700,8 @@ async fn session(
     // 用户要求缩短首条消息的等待：输入框开始输入时提前启动 Claude CLI。声明为能力，是为了让内置旧网页包
     // 连到不认识该动作的旧后台时不发起请求；同样单独赋值，避开上面 json! 的宏递归上限。
     response["capabilities"]["warmSession"] = json!(true);
+    // OPT-011：显式声明多源内容引用与工作区原位路径引用能力（零标签纯净 Markdown + 旁路索引），便于前后端版本协商。
+    response["capabilities"]["quotedReferences"] = json!(true);
     // 定时发送同样声明为能力：内置旧网页包不会出现，新网页包连旧后台时也不显示入口、不读取定时消息。
     response["capabilities"]["scheduledMessages"] = json!(true);
     response["capabilities"]["scheduledMessageEditing"] = json!(true);
@@ -5794,11 +6239,16 @@ async fn execute_read_value(
     if needs_images {
         let controller_clone = controller.clone();
         let action_clone = action.clone();
-        // 将历史图片/内联文件元信息探测（含 symlink_metadata 与图片解码）放入 blocking 池，
+        let history_thread_id = payload["threadId"].as_str().map(str::to_owned);
+        // 将历史图片/内联文件元信息探测（含 symlink_metadata 与图片解码）及引用旁路按需加载放入 blocking 池，
         // 避免在 Tokio async worker 线程上执行同步文件 I/O 阻塞其他并发切换请求。
         value = tokio::task::spawn_blocking(move || {
+            if let Some(tid) = history_thread_id.as_deref().filter(|s| !s.is_empty()) {
+                controller_clone.quote_refs.ensure_thread_loaded(tid);
+            }
             if action_clone == "history" {
-                controller_clone.attach_history_images(&mut value);
+                controller_clone
+                    .attach_history_images_for_thread(history_thread_id.as_deref(), &mut value);
             } else {
                 controller_clone.attach_queue_images(&mut value);
             }
@@ -6139,6 +6589,7 @@ fn validate_scheduled_message_payload(payload: &Value) -> Result<(), ApiError> {
             "skills",
             "images",
             "files",
+            "quotes",
             "model",
             "reasoningEffort",
             "instanceId",
@@ -6549,6 +7000,7 @@ fn validate_queued_action_payload(action: &str, payload: &Value) -> Result<(), A
             "images",
             "files",
             "skills",
+            "quotes",
             "composerDraft",
             "retainedFileSources",
         ]
@@ -6706,6 +7158,7 @@ fn validate_queued_action_payload(action: &str, payload: &Value) -> Result<(), A
                     .as_array()
                     .is_some_and(|files| !files.is_empty())
                 && !payload["retainedFileSources"].as_array().is_some_and(|files| !files.is_empty())
+                && !quote_refs::has_quotes(payload)
             {
                 return Err(ApiError::new(400, "消息不能为空或超过 128 KiB"));
             }
@@ -6865,6 +7318,27 @@ async fn action(
     ) {
         validate_queued_action_payload(&action, &payload)?;
     }
+    if payload.get("quotes").is_some() {
+        if !matches!(
+            action.as_str(),
+            "send" | "create" | "editMessage" | "editQueued" | "createScheduledMessage"
+        ) || payload["goalMode"] == true
+        {
+            return Err(ApiError::new(400, "当前操作或目标模式不支持携带引用内容"));
+        }
+        quote_refs::parse_and_validate_quotes(&payload["quotes"])?;
+        if !quote_refs::has_quotes(&payload) && quote_refs::has_composer_draft_quotes(&payload) {
+            return Err(ApiError::new(
+                400,
+                "顶层 quotes 与 composerDraft.quotes 不一致",
+            ));
+        }
+    } else if quote_refs::has_composer_draft_quotes(&payload) {
+        return Err(ApiError::new(
+            400,
+            "携带引用的请求必须同时提供顶层 quotes 字段",
+        ));
+    }
     let has_input_images = matches!(
         action.as_str(),
         "send" | "create" | "createScheduledMessage"
@@ -6874,12 +7348,20 @@ async fn action(
         || payload["files"]
             .as_array()
             .is_some_and(|files| !files.is_empty()));
+    // 用户定稿（OPT-011 第 4 项 B）：允许仅引用无提问直接发送/编辑/定时发送。
+    let has_input_quotes = matches!(
+        action.as_str(),
+        "send" | "create" | "editMessage" | "createScheduledMessage"
+    ) && quote_refs::has_quotes(&payload);
     if matches!(
         action.as_str(),
         "send" | "create" | "editMessage" | "createScheduledMessage"
     ) && payload["prompt"]
         .as_str()
-        .is_none_or(|text| text.len() > 128 * 1024 || text.trim().is_empty() && !has_input_images)
+        .is_none_or(|text| {
+            text.len() > 128 * 1024
+                || (text.trim().is_empty() && !has_input_images && !has_input_quotes)
+        })
     {
         return Err(ApiError::new(400, "消息不能为空或超过 128 KiB"));
     }

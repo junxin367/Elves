@@ -3,7 +3,8 @@
 import { dispatchToSubscribedPanes, readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { stagedImageUrl } from "../../local-inputs.js";
-import { queueMessageIdentity, queueMessageText } from "./state.js";
+import { queueMessageDisplayPrompt, queueMessageIdentity, queueMessageQuotes, queueMessageText } from "./state.js";
+import { normalizeQuoteInput } from "../quotes/model.js";
 import { privateInputScope } from "../session/capabilities.js";
 
 export const sentMessageDisplays = new Map();
@@ -100,10 +101,16 @@ export function confirmSendDisplay(payload, result, { steering = false, paneTurn
       ? payload.remoteImages : null;
     const remoteVideos = Array.isArray(payload.remoteVideos) && payload.remoteVideos.length
       ? payload.remoteVideos : null;
+    const quotedReferences = Array.isArray(payload.quotes) && payload.quotes.length
+      ? payload.quotes
+          .map(entry => (typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(entry) : entry))
+          .filter(Boolean)
+      : null;
     record.item = {
       id: `remote-confirmed-input:${record.clientId}`, type: "userMessage", clientId: record.clientId,
       // 成功回执可展示正文，但该投影仍不能作为原生回执核对或已发送消息编辑的依据。
       remotePendingInput: true, remoteConfirmedInput: true, remoteDirectSend: true,
+      ...(quotedReferences?.length ? { quotedReferences, quotePromptText: payload.prompt || "" } : {}),
       content: [
         ...(payload.prompt ? [{ type: "text", text: payload.prompt }] : []),
         ...preservedContent,
@@ -130,11 +137,18 @@ export function reconcileSentMessageDisplays(id, messages) {
   if (!Array.isArray(messages)) return false;
   let changed = false;
   for (const message of messages) {
+    const quotes = typeof queueMessageQuotes === "function"
+      ? queueMessageQuotes(message)
+      : (message.context?.quotes || message.context?.composerDraft?.quotes || []);
+    const prompt = typeof queueMessageDisplayPrompt === "function"
+      ? queueMessageDisplayPrompt(message)
+      : queueMessageText(message);
     const record = sentMessageDisplayFor(message, id) || rememberSendDisplay({
       threadId: id, clientUserMessageId: queueMessageIdentity(message) || message.id,
-      prompt: queueMessageText(message), images: message.context?.imageAttachments || message.images || [],
+      prompt, images: message.context?.imageAttachments || message.images || [],
       files: message.context?.fileAttachments || message.files || [],
-      skills: message.context?.skills || message.skills || []
+      skills: message.context?.skills || message.skills || [],
+      quotes
     });
     if (record && message.remoteDeliveryState === "accepted") changed = confirmSendDisplay(record.payload, {
       threadId: id, messageId: message.id, deliveryState: "accepted"
@@ -235,7 +249,9 @@ export function withSentMessageDisplays(source = [...readMainSessionState().turn
             ...(previous?.content?.length && !item.content?.length ? { content: previous.content } : {}),
             ...(!item.remoteImages?.length && previous?.remoteImages?.length ? { remoteImages: previous.remoteImages } : {}),
             ...(!item.remoteVideos?.length && previous?.remoteVideos?.length ? { remoteVideos: previous.remoteVideos } : {}),
-            ...(!item.fileAttachments?.length && previous?.fileAttachments?.length ? { fileAttachments: previous.fileAttachments } : {}) };
+            ...(!item.fileAttachments?.length && previous?.fileAttachments?.length ? { fileAttachments: previous.fileAttachments } : {}),
+            ...(!item.quotedReferences?.length && previous?.quotedReferences?.length
+              ? { quotedReferences: previous.quotedReferences, quotePromptText: previous.quotePromptText ?? "" } : {}) };
         record.nativeItem = item;
         turn.items[itemIndex] = record.item;
       }

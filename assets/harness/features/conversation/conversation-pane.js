@@ -449,7 +449,7 @@ export function createSessionPanel({
     const oldTop = messagesEl.scrollTop;
     const shrinkBaseline = following ? noteScrollShrinkBaseline(messagesEl) : null;
     let needsFullRender = false;
-    const itemCtx = { mode: paneMode, threadId: currentThreadId(), streamKeyPrefix, markdownOptions };
+    const itemCtx = { mode: paneMode, threadId: currentThreadId(), streamKeyPrefix, markdownOptions, pane };
     for (const [key, nextItem] of entries) {
       const cached = state.renderedItems.get(key);
       if (!cached || !cached.node?.isConnected) {
@@ -800,6 +800,7 @@ export function createSessionPanel({
     const id = currentThreadId();
     return {
       mode: paneMode,
+      paneRef: pane,
       capabilities,
       creating: state.creating === true,
       disposed,

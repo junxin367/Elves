@@ -2383,6 +2383,7 @@ impl Claude {
             c = self.conversation(id).await?;
         }
         let first = super::conversation_naming::first_user_message(&c.turns);
+        let first_raw = super::conversation_naming::first_user_message_raw(&c.turns);
         let fallback = first
             .as_deref()
             .unwrap_or("")
@@ -2392,7 +2393,13 @@ impl Claude {
             .chars()
             .take(30)
             .collect::<String>();
-        let eligible = c.native_title.is_empty() && (c.title.is_empty() || c.title == fallback);
+        let eligible = c.native_title.is_empty()
+            && (c.title.is_empty()
+                || c.title == fallback
+                || first_raw
+                    .as_deref()
+                    .or(first.as_deref())
+                    .is_some_and(|raw| super::quote_refs::matches_default_title(&c.title, raw, 30)));
         let first_assistant_summary = if initial {
             super::conversation_naming::first_turn_assistant_summary(&c.turns)
         } else {
@@ -2407,6 +2414,7 @@ impl Claude {
         "eligible":eligible,
         "titleSource":if eligible {"preview"} else if c.native_title.is_empty() && first.is_none() {"unknown"} else {"external"},
         "firstUserMessage":if initial { first } else { None },
+        "firstUserMessageRaw": first_raw,
         "firstAssistantSummary":first_assistant_summary,
         "messages":refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
         "contextStats":refresh.as_ref().map(|ctx| ctx.stats_json())}))
@@ -3592,8 +3600,8 @@ impl Claude {
             cwd: cwd.into(),
             linux_cwd,
             config,
-            // 用户要求附件路径不进入会话标题；正文传输仍保留路径，标题只取原始输入。
-            title: super::queue_input::prompt(payload)
+            // 用户要求附件路径与引用前缀不进入会话标题；含引用时取纯提问（空正文回退首条引用摘要）。
+            title: super::queue_input::title_prompt(payload)
                 .as_str()
                 .filter(|text| !text.trim().is_empty())
                 .unwrap_or("Claude 会话")

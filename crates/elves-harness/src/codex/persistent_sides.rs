@@ -451,7 +451,7 @@ impl CodexHarness {
             return;
         }
         let title = super::super::conversation_naming::side_title_from_message(
-            payload["prompt"].as_str().unwrap_or(""),
+            crate::queue_input::title_prompt(payload).as_str().unwrap_or(""),
         );
         if title.is_empty() {
             return;

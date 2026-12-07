@@ -213,3 +213,76 @@ export function workGroupSummary(items, running = false) {
       ? "globe" : tools.length ? "toolModules" : changes.length ? "fileChange" : "terminal")
   };
 }
+
+/**
+ * 显式定位并持久展开包含目标条目的折叠活动组与命令组（OPT-011 定位协议下沉）：
+ * 无论目标节点是否已在折叠态 `activity.body` 中存在，都必须同步把所属 `activity.manualOpen` 置为 `true`
+ * 并展开命中的 `command-group`，防止仅改 DOM `details.open = true` 在下一动画帧被 `renderActivity` 重新合拢。
+ */
+export function revealActivityItem(activitiesMap, container, messageId, existingEl = null) {
+  let touched = false;
+  const openActivity = activity => {
+    if (!activity) return;
+    activity.manualOpen = true;
+    if (activity.node && !activity.node.open) activity.node.open = true;
+    activity.scheduleRender?.();
+    touched = true;
+  };
+  const openGroup = group => {
+    if (!group) return;
+    if (!group.open) group.open = true;
+    group.commandGroupState?.renderBody?.();
+    touched = true;
+  };
+  if (existingEl && container) {
+    // 目标节点已存在于 DOM 时，仅沿其真实祖先 <details> 链展开所属活动组/命令组后直接返回，
+    // 绝不扫描整轮无关折叠活动组（避免定位普通 AI 最终回复或用户消息时误展上方折叠活动组把目标顶偏视口）。
+    let ancestor = existingEl.parentElement;
+    while (ancestor && container.contains(ancestor)) {
+      if (ancestor.tagName === "DETAILS") {
+        if (ancestor.classList?.contains?.("activity-group")) {
+          const key = ancestor.dataset?.activityKey;
+          const act = key && activitiesMap?.get ? activitiesMap.get(key) : null;
+          if (act) openActivity(act);
+          else if (!ancestor.open) { ancestor.open = true; touched = true; }
+        } else if (ancestor.classList?.contains?.("command-group")) {
+          openGroup(ancestor);
+        } else if (!ancestor.open) {
+          ancestor.open = true;
+          touched = true;
+        }
+      }
+      ancestor = ancestor.parentElement;
+    }
+    return touched;
+  }
+  if (messageId && activitiesMap && typeof activitiesMap.values === "function") {
+    for (const activity of activitiesMap.values()) {
+      // 优先仅核对当前活动组实际折叠的 work 列表，避免误匹配同轮普通可见消息或同轮其他活动组。
+      const activityItems = Array.isArray(activity?.work)
+        ? activity.work
+        : (Array.isArray(activity?.turn?.items) ? activity.turn.items : []);
+      const inWork = activityItems.some(item => String(item?.id || "") === messageId);
+      let inCommandGroup = false;
+      if (activity?.commandGroups && typeof activity.commandGroups.values === "function") {
+        for (const group of activity.commandGroups.values()) {
+          const items = Array.isArray(group?.commandGroupState?.items) ? group.commandGroupState.items : [];
+          if (items.some(item => String(item?.id || "") === messageId)) {
+            inCommandGroup = true;
+            openGroup(group);
+          }
+        }
+      }
+      if (inWork || inCommandGroup) openActivity(activity);
+    }
+  }
+  if (messageId && container?.querySelectorAll) {
+    for (const group of container.querySelectorAll("details.command-group")) {
+      const items = Array.isArray(group?.commandGroupState?.items) ? group.commandGroupState.items : [];
+      if (items.some(item => String(item?.id || "") === messageId)) {
+        openGroup(group);
+      }
+    }
+  }
+  return touched;
+}

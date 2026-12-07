@@ -6,7 +6,7 @@
 
 import { activeDateTimePicker, closeDateTimePicker, isDateTimeOwnedPopup } from "../ui/datetime.js";
 import { activePopup, cancelPendingPopup, closePopup, hasPendingPopup, pendingPopup } from "../ui/popup.js";
-import { conversationPaneFromNode } from "./pane-registry.js";
+import { conversationPaneFromNode, getAllRegisteredConversationPanes } from "./pane-registry.js";
 
 export const WORKSPACE_READER_SELECTOR = ".workspace-reader";
 
@@ -66,6 +66,15 @@ export function resolvePaneFromEvent(event) {
   if (activeDateTimePicker && pathContainsNode(path, activeDateTimePicker.node)) {
     const owner = conversationPaneFromNode(activeDateTimePicker.trigger);
     if (owner) return owner;
+  }
+  // 统一反查所有挂载在 document.body 的注册浮层（如引用预览 Popover），防止点击弹窗内部时抹除双面板焦点归属。
+  for (const overlay of overlays.values()) {
+    if (typeof overlay.isOpen === "function" && !overlay.isOpen()) continue;
+    if (typeof overlay.containsPath !== "function" || !overlay.containsPath(path, event?.target)) continue;
+    const ownerId = overlayOwnerId(overlay);
+    if (!ownerId) continue;
+    const matched = getAllRegisteredConversationPanes?.().find(p => p && p.id === ownerId);
+    if (matched) return matched;
   }
   return null;
 }

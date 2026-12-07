@@ -347,11 +347,13 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     };
 
     renderer.code = ({ text, lang, raw }) => {
-      const language = String(lang ?? "").trim().split(/\s+/u, 1)[0] || "代码";
+      const rawLanguage = String(lang ?? "").trim().split(/\s+/u, 1)[0] || "";
+      const language = rawLanguage || "代码";
       const fence = raw?.match(/^ {0,3}(`{3,}|~{3,})/u)?.[1];
       const closed = fence && new RegExp(`\\n {0,3}${fence[0]}{${fence.length},}[ \\t]*(?:\\n)?$`, "u").test(raw);
       const diagram = language.toLowerCase() === "mermaid" && closed;
-      return `<div class="code-block${diagram ? " mermaid-block" : ""}"><div class="code-header"><span>${escapeHtml(language)}</span><button class="copy-code" type="button">复制</button></div><pre><code>${escapeHtml(text)}</code></pre></div>\n`;
+      const langAttr = rawLanguage ? ` data-code-lang="${escapeHtml(rawLanguage)}"` : "";
+      return `<div class="code-block${diagram ? " mermaid-block" : ""}"${langAttr}><div class="code-header"><span>${escapeHtml(language)}</span><button class="copy-code" type="button">复制</button></div><pre><code>${escapeHtml(text)}</code></pre></div>\n`;
     };
 
     // 用户要求会话表格等内容中的标准 GFM <br>/<br/> 正常渲染为换行而非原样文本；
@@ -428,14 +430,14 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     ALLOWED_ATTR: [
       "align", "alt", "checked", "class", "decoding", "disabled", "href", "loading", "rel", "src",
       "start", "target", "title", "type", "data-remote-media", "data-local-file-path", "data-local-file-line",
-      "data-pending-file-path", "data-pending-file-line", "data-skill-name"
+      "data-pending-file-path", "data-pending-file-line", "data-skill-name", "data-code-lang"
     ],
     ALLOW_ARIA_ATTR: false,
     ALLOW_DATA_ATTR: false,
     // These attributes are inert metadata, never navigable URIs. Windows
     // drive letters and namespaced skill names (e.g. `git:commit`) must survive
     // the sanitizer's generic URI check.
-    ADD_URI_SAFE_ATTR: ["data-local-file-path", "data-pending-file-path", "data-skill-name"],
+    ADD_URI_SAFE_ATTR: ["data-local-file-path", "data-pending-file-path", "data-skill-name", "data-code-lang"],
     ALLOW_UNKNOWN_PROTOCOLS: false,
     FORBID_ATTR: ["style"],
     FORBID_TAGS: [
@@ -456,6 +458,11 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     if (data.attrName === "data-skill-name"
         && (!node?.classList?.contains?.("message-skill-reference")
             || !/^[\p{L}_][\p{L}\p{N}_.:/-]*$/u.test(data.attrValue))) {
+      data.keepAttr = false;
+    }
+    if (data.attrName === "data-code-lang"
+        && (!node?.classList?.contains?.("code-block")
+            || !/^[a-zA-Z0-9_+#.-]{1,48}$/u.test(data.attrValue))) {
       data.keepAttr = false;
     }
     if (data.attrName === "href" && safeHref(data.attrValue) === null && safeImagePath(data.attrValue) === null) {

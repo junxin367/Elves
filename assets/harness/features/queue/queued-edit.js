@@ -5,7 +5,7 @@ import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
 import { applyQueuedSendResult, closeComposerMenus, mutate, updateComposer } from "../../core/actions.js";
 import {
-  getMainConversationPane, getMainPaneAttachments, getMainPaneRef,
+  getMainConversationPane, getMainPaneAttachments, getMainPaneComposer, getMainPaneRef,
   readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";
@@ -27,9 +27,10 @@ import { pending, reportMutationError, validQueuedImageSources } from "../conver
 import { antigravityUnsupportedGoalControl } from "../goal/composer.js";
 import { setSelectedGoal } from "../goal/state.js";
 import { editingMessage } from "../messages/message-edit.js";
+import { sameQuotesList } from "../quotes/model.js";
 import { confirmedSendDisplayFor } from "./sent-display.js";
 import {
-  editingQueuedMessage, queueMessageText, queuedActionBusy,
+  editingQueuedMessage, queueMessageQuotes, queueMessageText, queuedActionBusy,
   queuedEditAttachmentKeys, queuedEditById, queuedEditChain, queuedEditContainsMessage, queuedEdits,
   setEditingQueuedMessage, validQueuedMessageEdit
 } from "./state.js";
@@ -68,8 +69,8 @@ export function restoreUnfinishedQueuedMessageEdit() {
         const node = {
           threadId: readMainSessionState().selectedId, editId: item.editId, deviceId: session.device.id, state: "editing",
           message: { id: item.messageId }, originalText: initialText, text: initialText,
-          initialText, initialSkills: [], initialAttachmentKeys: [],
-          attachments: [], originalImageSources: [], imageRemoval: false,
+          initialText, initialSkills: [], initialAttachmentKeys: [], initialQuotes: [],
+          attachments: [], quotes: [], originalImageSources: [], imageRemoval: false,
           backup: baseBackup, previousEdit: null,
           model: tail.model || "", effort: tail.effort || "", modelChoiceVersion: tail.modelChoiceVersion,
           skills: [], completeInput: false
@@ -100,10 +101,11 @@ export function restoreUnfinishedQueuedMessageEdit() {
   const currentDraft = snapshotDraft();
   const isBackupDraft = local && JSON.stringify({
     text: currentDraft.text, skills: currentDraft.skills, attachments: currentDraft.attachments,
-    goalMode: currentDraft.goalMode
+    quotes: currentDraft.quotes || [], goalMode: currentDraft.goalMode
   }) === JSON.stringify({
     text: local.backup?.text || "", skills: local.backup?.skills || [],
-    attachments: local.backup?.attachments || [], goalMode: local.backup?.goalMode || null
+    attachments: local.backup?.attachments || [], quotes: local.backup?.quotes || [],
+    goalMode: local.backup?.goalMode || null
   });
   if (!inputDraftEmpty(currentDraft) && !isBackupDraft) return false;
   if (local) {
@@ -130,9 +132,9 @@ export function restoreUnfinishedQueuedMessageEdit() {
     const node = {
       threadId: readMainSessionState().selectedId, editId: item.editId, deviceId: session.device.id, state: "editing",
       message: { id: item.messageId }, originalText: initialText, text: initialText,
-      initialText, initialSkills: [], initialAttachmentKeys: [],
-      attachments: [], originalImageSources: [], imageRemoval: false,
-      backup: head ? { text: head.text, skills: [], attachments: [], goalMode: null } : baseBackup,
+      initialText, initialSkills: [], initialAttachmentKeys: [], initialQuotes: [],
+      attachments: [], quotes: [], originalImageSources: [], imageRemoval: false,
+      backup: head ? { text: head.text, skills: [], attachments: [], quotes: [], goalMode: null } : baseBackup,
       previousEdit: head,
       model: composerState.selectedModel, effort: composerState.selectedEffort,
       modelChoiceVersion: composerState.modelChoiceVersion,
@@ -169,6 +171,15 @@ function queuedEditNeedsAttachmentHydration(edit, message) {
       && (completeSupported || queueCapability("queuedImageRemoval", edit.threadId) || queueCapability("queuedImageEditing", edit.threadId))) {
     return true;
   }
+  const expectedQuotes = typeof queueMessageQuotes === "function"
+    ? queueMessageQuotes(message).length
+    : (Array.isArray(message.context?.quotes) ? message.context.quotes.length
+      : Array.isArray(message.context?.composerDraft?.quotes) ? message.context.composerDraft.quotes.length : 0);
+  if (expectedQuotes > 0 && !edit.quotesHydrated && !(edit.initialQuotes || []).length) {
+    return true;
+  }
+  // 已完整取回（completeInput && quotesHydrated）后的本地附件缺失代表用户主动移除文件，不再误触发二次 hydrate 覆写草稿。
+  if (edit.completeInput === true && edit.quotesHydrated === true) return false;
   return completeSupported && missingFiles
     && (message.context.fileAttachments || []).some(file => file?.source || file?.staged);
 }
@@ -191,11 +202,16 @@ async function hydrateQueuedMessageEdit(edit, message) {
     const actualFiles = attachments.filter(entry => ["remote-file", "remote-folder"].includes(entry.kind)).length;
     if (sources.length !== expectedImages || (completeMode && actualFiles !== expectedFiles))
       throw new Error("原排队附件未完整恢复，请重新核对后编辑");
-    // 本地已有修改时只补附件能力，不能以服务端原文覆盖用户刚写的内容。
+    // 本地已有修改时只补附件能力，不能以服务端原文覆盖用户刚写的内容；
+    // 严格剥离 quotes，避免 Object.assign 绕过下方 !edit.quotesHydrated 守卫复活用户已删或改动的引用。
     const originalDraft = queuedMessageInputDraft(message);
-    if (completeMode && !(edit.skills || []).length) Object.assign(edit, edit.text === edit.originalText
-      ? originalDraft
-      : queuedMessageInputDraft({ ...message, text: edit.text, context: { ...message.context, composerDraft: null } }));
+    if (completeMode && !(edit.skills || []).length) {
+      const recovered = edit.text === edit.originalText
+        ? originalDraft
+        : queuedMessageInputDraft({ ...message, text: edit.text, context: { ...message.context, composerDraft: null } });
+      const { quotes: _ignoreQuotes, ...recoveredWithoutQuotes } = recovered;
+      Object.assign(edit, recoveredWithoutQuotes);
+    }
     // 旧版已允许图片增删时，本地附件列表已经表达用户修改，不能被服务器原附件重新补满。
     if (!(edit.imageEditing || edit.imageRemoval)) edit.attachments = attachments;
     // 无论用户是否已在本地改动，服务端原始基线都须按原消息与附件补齐，避免撤销回原文后仍无法 Ctrl+Z 放回队列。
@@ -205,6 +221,12 @@ async function hydrateQueuedMessageEdit(edit, message) {
       _offset: Math.min(originalDraft.text.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
     })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0));
     edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(attachments) : [];
+    edit.initialQuotes = Array.isArray(originalDraft.quotes) ? originalDraft.quotes.map(entry => ({ ...entry })) : [];
+    // 仅在尚未完成过引用补全时才按服务端原引用补齐 edit.quotes，防止用户显式删光引用后被二次 hydrate 复活。
+    if (!edit.quotesHydrated && !(edit.quotes || []).length && edit.initialQuotes.length) {
+      edit.quotes = edit.initialQuotes.map(entry => ({ ...entry }));
+    }
+    edit.quotesHydrated = true;
     edit.originalImageSources = sources;
     const canRemove = (queueCapability("queuedImageRemoval", edit.threadId) || queueCapability("queuedImageEditing", edit.threadId))
       && (typeof validQueuedImageSources !== "function" || validQueuedImageSources(sources));
@@ -273,7 +295,7 @@ export async function beginQueuedMessageEdit(threadId, message) {
   // 压栈时不再把 priorEdit 的完整附件/Skill 重复复制到 backup，避免嵌套链导致 sessionStorage O(N^2) 膨胀；
   // starting 态回显由 restoreQueuedMessageEdit 直接读取 previousEdit。
   const backup = priorEdit
-    ? { text: priorEdit.text, skills: [], attachments: [], goalMode: null }
+    ? { text: priorEdit.text, skills: [], attachments: [], quotes: [], goalMode: null }
     : snapshotDraft();
   const edit = {
     threadId, editId: randomId(), deviceId: session.device.id, state: "starting",
@@ -285,6 +307,8 @@ export async function beginQueuedMessageEdit(threadId, message) {
       _offset: Math.min(initialDraft.text.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
     })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0)),
     initialAttachmentKeys: typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(attachments) : [],
+    initialQuotes: (initialDraft.quotes || []).map(entry => ({ ...entry })),
+    quotesHydrated: true,
     completeInput: message.context?.completeInput === true && queueCapability("queuedDraftEditing"),
     attachments, originalImageSources, imageRemoval, imageEditing,
     backup, previousEdit: priorEdit,
@@ -390,6 +414,8 @@ export function finishQueuedMessageEdit(edit) {
         if (edit.modelChoiceVersion == null || edit.modelChoiceVersion === readMainComposerState().modelChoiceVersion) {
           setSelectedModel(edit.model || ""); setSelectedEffort(edit.effort || "");
         }
+        // 跨窗口/SSE 结束排队编辑还原普通草稿后须同步刷新输入区（胶囊栏与发送/停止按钮），防止残留僵尸引用胶囊。
+        updateComposer();
       }
     }
   }
@@ -415,6 +441,9 @@ export function completeQueuedEditAction(action, payload, result, readVersion) {
         setSelectedModel(setSelectedEffort(""));
       getMainPaneAttachments()?.setAttachments?.(edit.attachments || [],
         { readOnly: edit.imageEditing !== true, removableRemote: edit.imageRemoval === true });
+      if (typeof getMainPaneComposer === "function") {
+        getMainPaneComposer()?.setQuotes?.(edit.quotes || [], { remember: false });
+      }
       renderSelectedSkills(null, { resetHistory: true });
       // 先完成 DOM 与附件组件规范化再采集基线，确保逆序多 Skill 或组件过滤后的附件与 snapshotDraft 完全一致。
       const baseline = typeof snapshotDraft === "function" ? snapshotDraft() : null;
@@ -423,6 +452,7 @@ export function completeQueuedEditAction(action, payload, result, readVersion) {
         edit.initialSkills = (baseline.skills || []).map(skill => ({ ...skill }));
         edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function"
           ? queuedEditAttachmentKeys(baseline.attachments) : [];
+        edit.initialQuotes = (baseline.quotes || []).map(entry => ({ ...entry }));
       } else {
         edit.initialText = edit.text;
         edit.initialSkills = (edit.skills || []).map(skill => ({
@@ -430,6 +460,7 @@ export function completeQueuedEditAction(action, payload, result, readVersion) {
           _offset: Math.min(edit.text.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
         })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0));
         edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(edit.attachments) : [];
+        edit.initialQuotes = (edit.quotes || []).map(entry => ({ ...entry }));
       }
     } else {
       edit.initialText = edit.text;
@@ -438,6 +469,7 @@ export function completeQueuedEditAction(action, payload, result, readVersion) {
         _offset: Math.min(edit.text.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
       })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0));
       edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(edit.attachments) : [];
+      edit.initialQuotes = (edit.quotes || []).map(entry => ({ ...entry }));
     }
     persistQueuedEdits();
     // 用户要求（2026-12-04）：取回编辑回执的权威 result.message 携带服务端完整登记的 remoteImages 与 fileAttachments；
@@ -465,7 +497,19 @@ export async function submitQueuedMessageEdit() {
   if (agyGoalControlError) { notice(agyGoalControlError, true); return; }
   const att = getMainPaneAttachments();
   if (att?.isLoading?.() === true) { notice("附件正在读取，请稍后发送"); return; }
-  if (!prompt && !(att?.hasAttachments?.() === true)) { notice("请输入消息或保留至少一张图片", true); return; }
+  const quotes = Array.isArray(content.quotes) ? content.quotes : [];
+  if (quotes.length && session.capabilities?.quotedReferences !== true) {
+    notice("当前运行的服务尚不支持携带引用编辑，请更新程序后再发送；引用已保留。", true);
+    return;
+  }
+  if (quotes.length && prompt.startsWith("/")) {
+    notice("斜杠命令暂不支持附带引用，请先清空引用或取消命令前缀。", true);
+    return;
+  }
+  if (!prompt && !(att?.hasAttachments?.() === true) && !quotes.length) {
+    notice("请输入消息、引用或保留至少一张图片", true);
+    return;
+  }
   const images = edit.imageEditing ? content.images : [];
   const files = content.files;
   if (images.some(image => image.staged) && session.capabilities?.unifiedStagedInputs !== true
@@ -491,6 +535,8 @@ export async function submitQueuedMessageEdit() {
   if (queuedActionBusy.has(key)) return;
   queuedActionBusy.add(key);
   const owner = captureReceiptOwner({ threadId }), finishActivity = beginReceiptActivity(owner.payload);
+  const includeQuotesField = quotes.length > 0
+    || (session.capabilities?.quotedReferences === true && (edit.completeInput || (edit.initialQuotes || []).length > 0));
   const payload = {
     threadId,
     editId: edit.editId,
@@ -498,6 +544,7 @@ export async function submitQueuedMessageEdit() {
     ...(edit.imageRemoval ? { retainedImageSources: att?.remoteAttachmentSources?.() || [] } : {}),
     ...(images.length ? { images } : {}),
     ...(files.length ? { files } : {}),
+    ...(includeQuotesField ? { quotes } : {}),
     ...(edit.completeInput && queueCapability("queuedDraftEditing")
       ? { skills: content.skills, composerDraft: content.composerDraft, retainedFileSources: content.retainedFileSources,
         files: content.files } : {})
@@ -541,6 +588,12 @@ function queuedEditUnmodified(edit, draft) {
         || currentKeys.some((key, index) => key !== edit.initialAttachmentKeys[index])) return false;
   } else if ((draft.attachments || []).length > 0 || (edit.originalImageSources || []).length > 0) {
     // 升级前的旧存档不含 initialAttachmentKeys：若涉及任何附件则保守拒绝自动放回，防止误丢附件改动。
+    return false;
+  }
+  const initialQuotes = Array.isArray(edit.initialQuotes) ? edit.initialQuotes : [];
+  if (typeof sameQuotesList === "function") {
+    if (!sameQuotesList(draft.quotes || [], initialQuotes)) return false;
+  } else if (JSON.stringify(draft.quotes || []) !== JSON.stringify(initialQuotes)) {
     return false;
   }
   return true;

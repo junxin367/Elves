@@ -1228,15 +1228,29 @@ fn compact_text(plain: &str) -> String {
         .collect()
 }
 
-/// 从待编辑用户消息首行提取最多 12 个非空白字符作为 `/rewind` 列表匹配指纹，
-/// 避免消息过长被 TUI 省略号截断，同时拦截前后端失步误回退上一轮的风险。
+/// 从待编辑用户消息首行提取最多 24 个非空白字符作为 `/rewind` 列表匹配指纹：
+/// 兼容「引用在前」的极短来源前缀（如 `> [AI] ...` 或 `` `path:L1-L2` ``）；
+/// 当首行仅为低熵固定围栏或 `> [角色] 代码片段` 标头时，向下拼入紧随正文行提升连续代码引用轮次的区分度。
 fn expected_rewind_snippet(expected_text: &str) -> String {
-    let first_line = expected_text
+    let mut non_empty = expected_text
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    compact_text(first_line).chars().take(12).collect()
+        .filter(|line| !line.is_empty());
+    let Some(first_line) = non_empty.next() else {
+        return String::new();
+    };
+    let is_low_entropy_header = first_line.starts_with("```")
+        || (first_line.starts_with("> [") && first_line.ends_with("代码片段"));
+    let mut combined = compact_text(first_line);
+    if is_low_entropy_header {
+        for next_line in non_empty {
+            if combined.chars().count() >= 24 {
+                break;
+            }
+            combined.push_str(&compact_text(next_line));
+        }
+    }
+    combined.chars().take(24).collect()
 }
 
 fn last_current_is_selected(compact: &str) -> bool {
@@ -1286,7 +1300,8 @@ fn picker_last_entry_matches(plain: &str, expected_snippet: &str) -> bool {
         .into_iter()
         .rev()
         .collect();
-    tail_window.contains(expected_snippet)
+    let mid_prefix: String = expected_snippet.chars().take(12).collect();
+    tail_window.contains(expected_snippet) || tail_window.contains(&mid_prefix)
 }
 
 fn is_rewind_selection_moved_off_current(plain: &str, expected_snippet: &str) -> bool {
@@ -1295,11 +1310,15 @@ fn is_rewind_selection_moved_off_current(plain: &str, expected_snippet: &str) ->
         return false;
     }
     if !expected_snippet.is_empty() {
-        // 选中末条消息后，光标标记 `>` 紧邻目标消息前缀（或前 8 字符防极窄截断）。
+        // 选中末条消息后，光标标记 `>` 紧邻目标消息前缀（按 24 / 12 / 8 字符阶梯匹配防极窄终端截断）。
+        let mid_prefix: String = expected_snippet.chars().take(12).collect();
         let short_prefix: String = expected_snippet.chars().take(8).collect();
         let needle = format!(">{expected_snippet}");
+        let mid_needle = format!(">{mid_prefix}");
         let short_needle = format!(">{short_prefix}");
-        return compact.contains(&needle) || compact.contains(&short_needle);
+        return compact.contains(&needle)
+            || compact.contains(&mid_needle)
+            || compact.contains(&short_needle);
     }
     // 纯图片无正文消息时：要求出现非 `> (current)` 的选中光标且不是纯状态栏刷新。
     plain.contains('>') && compact != "elves-rewind"
@@ -1357,6 +1376,29 @@ mod tests {
 
         let moved_up = " > Explain > (current) in TUI (1m ago)   (current)";
         assert!(is_rewind_selection_moved_off_current(moved_up, &snippet));
+    }
+
+    #[test]
+    fn distinguishes_consecutive_quote_first_lines_with_24_char_rewind_snippet() {
+        let round1 = "> [AI] 第一轮引用内容 alpha_111\n\n帮我看这段";
+        let round2 = "> [AI] 第二轮引用内容 beta_222\n\n再看这一段";
+        let s1 = expected_rewind_snippet(round1);
+        let s2 = expected_rewind_snippet(round2);
+        assert_ne!(s1, s2);
+        let opened = " Rewind Conversation   > [AI] 第一轮引用内容 alpha_111 ... (2m ago)   > [AI] 第二轮引用内容 beta_222 ... (1m ago) > (current) enter Select esc Cancel";
+        assert!(picker_last_entry_matches(opened, &s2));
+        let moved_up = " > > [AI] 第二轮引用内容 beta_222 ... (1m ago)   (current)";
+        assert!(is_rewind_selection_moved_off_current(moved_up, &s2));
+        assert!(!is_rewind_selection_moved_off_current(moved_up, &s1));
+
+        // 连续纯代码片段引用（低熵固定标头 `> [AI] 代码片段`）也必须通过后续行区分，不得碰撞。
+        let code1 = "> [AI] 代码片段\n```rust\nfn alpha_one() {}\n```\n\n检查一";
+        let code2 = "> [AI] 代码片段\n```rust\nfn beta_two() {}\n```\n\n检查二";
+        let c1 = expected_rewind_snippet(code1);
+        let c2 = expected_rewind_snippet(code2);
+        assert_ne!(c1, c2);
+        assert!(c1.contains("alpha_one") || c1.contains("fnalpha"));
+        assert!(c2.contains("beta_two") || c2.contains("fnbeta"));
     }
 
     #[test]

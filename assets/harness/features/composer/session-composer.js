@@ -76,6 +76,9 @@ import { scheduledTimeLabel } from "./scheduled-state.js";
 import { composerDiagnosticState, queuedEditHasOriginalImages, sendSyncSatisfied, setComposerDiagnosticState } from "./send-state.js";
 import { globalSkillChoices, skillCatalogs, skillChoices } from "./skill-catalog.js";
 import { warmSessionOnInput } from "./warm.js";
+import { addQuoteToList, normalizeQuoteInput } from "../quotes/model.js";
+import { renderComposerQuotesBar } from "../quotes/render.js";
+import { syncMobileQuoteDock } from "../quotes/toolbar.js";
 import { createSessionAuxController } from "./session-aux-controller.js";
 import { createSessionMenuController } from "./session-menu-controller.js";
 import { createSessionSendController } from "./session-send-controller.js";
@@ -87,6 +90,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
   const state = {
     selectedSkills: [],
+    quotedReferences: [],
     selectedGoal: null,
     selectedScheduledAt: null,
     selectedModel: "",
@@ -298,9 +302,13 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   prompt.setAttribute("aria-controls", skillMenuId);
   prompt.setAttribute("aria-expanded", "false");
   prompt.dataset.placeholder = capabilities?.promptPlaceholder || "给 Codex 发送消息，输入 / 选择命令或 Skill…";
+  // 用户拍板 OPT-011（第 2 项）：编辑框引用胶囊栏独立挂于输入区顶部，
+  // 与 attachments.js 挂载的 .composer-attachments（80×80 / 40×40 外部上传附件）物理分离，避免混淆与误删。
+  const quotesBar = element("div", "composer-context-bar");
+  quotesBar.hidden = true;
   const draftLineBadge = element("span", "composer-draft-badge");
   draftLineBadge.setAttribute("aria-hidden", "true");
-  composerInputContent.append(prompt, draftLineBadge);
+  composerInputContent.append(quotesBar, prompt, draftLineBadge);
   composerInput.append(composerInputContent);
 
   const toolbar = element("div", "composer-toolbar");
@@ -505,7 +513,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     branchBadge,
     backendSelect,
     attachmentNote,
-    attachmentsRoot: attachments.root
+    attachmentsRoot: attachments.root,
+    quotesBar
   };
 
   function effectiveModelId() {
@@ -625,7 +634,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     updateComposer: options => updateSessionComposer(options),
     renderPendingArea: () => auxController.renderPendingArea(),
     loadScheduledMessages: () => auxController.loadScheduledMessages(),
-    onInputReset: () => menuController?.resetSlashSuppression?.(),
+    onInputReset: () => {
+      menuController?.resetSlashSuppression?.();
+      syncQuotesBar();
+    },
     onSubmittedCleared: () => {
       if (hasActiveApprovalRequests(approvalArea) && getApprovalPanelMode(approvalArea) === "composer-focus") {
         blurPromptForApproval(prompt);
@@ -805,6 +817,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     composerDockStage.classList.toggle("is-approval-collapsed", collapsed);
     form.classList.toggle("is-compact-for-approval", compactComposer);
     syncDraftLineBadge();
+    syncQuotesBar();
 
     if (compactComposer) {
       finishCompactExpandTransition({ resize: false });
@@ -896,8 +909,11 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   form.addEventListener("pointerdown", event => {
     if (event.isPrimary === false || event.button !== 0) return;
     recentFormPointerAt = Date.now();
-    const isControlBtn = Boolean(event.target?.closest?.(
-      ".composer-add-button, .permission-button, .prompt-optimize-button, .context-info, .fast-button, .model-button, .send-button, .composer-popover, .composer-attachments"
+    // 审批紧凑态点击摘要引用胶囊（.quote-compact-summary-pill）须立即展开编辑框并聚焦输入框，
+    // 其余工具按钮与正常态引用胶囊继续维持原行为不抢焦。
+    const isCompactQuoteSummary = Boolean(event.target?.closest?.(".quote-compact-summary-pill"));
+    const isControlBtn = !isCompactQuoteSummary && Boolean(event.target?.closest?.(
+      ".composer-add-button, .permission-button, .prompt-optimize-button, .context-info, .fast-button, .model-button, .send-button, .composer-popover, .composer-attachments, .composer-context-bar"
     ));
     expandComposerFromApproval(event.target, { focusPrompt: !isControlBtn });
   }, { signal: lifecycleAbort.signal });
@@ -915,12 +931,26 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       }
       return;
     }
+    const focusedCompactSummary = Boolean(event.target?.closest?.(".quote-compact-summary-pill"));
     expandComposerFromApproval(event.target, { focusPrompt: false });
+    // 审批紧凑态键盘聚焦摘要引用胶囊并触发展开后，原摘要按钮会被替换为常规胶囊列表，
+    // 显式将焦点移交至首枚胶囊主按钮或输入框，避免焦点跌回 document.body。
+    if (focusedCompactSummary) {
+      requestAnimationFrame(() => {
+        if (disposed) return;
+        const firstPill = quotesBar.querySelector?.(".quote-pill-main:not(:disabled)");
+        if (firstPill?.isConnected && typeof firstPill.focus === "function") {
+          firstPill.focus({ preventScroll: true });
+        } else if (!isPromptReadOnly() && !prompt.disabled) {
+          focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
+        }
+      });
+    }
   }, { signal: lifecycleAbort.signal });
 
   // 点击输入框及其附属区/弹出菜单以外的其他区域时，若处于点击输入框进入的收起态（composer-focus），自动恢复弹窗展开与两行紧凑态。
   // 正文区（.messages）延后至非拖选 click 恢复，避免鼠标按下瞬间展开卡片引起跳滚打断用户划词复制代码。
-  const OUTSIDE_EXEMPT_SELECTOR = ".ui-popup, .composer-popover, .composer-tooltip, .ui-datetime-popover, .approval-split-menu, .approval-mobile-sheet, .approval-mobile-sheet-backdrop, dialog[open], .image-preview-dialog, .video-preview-dialog";
+  const OUTSIDE_EXEMPT_SELECTOR = ".ui-popup, .composer-popover, .composer-tooltip, .ui-datetime-popover, .approval-split-menu, .approval-mobile-sheet, .approval-mobile-sheet-backdrop, dialog[open], .image-preview-dialog, .video-preview-dialog, .composer-context-bar, .quote-selection-toolbar, .quote-mobile-bar, .quote-mobile-dock, .quote-preview-popover";
   let pendingMessageClick = null;
   const restoreFromOutside = () => {
     if (disposed || !pane.visible || !hasActiveApprovalRequests(approvalArea)) return;
@@ -992,6 +1022,87 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const value = typeof text === "string" ? text : "";
     if (!hasTasks || !value || value.startsWith(prefix)) return value;
     return `${prefix}${value}`;
+  }
+
+  let lastQuotesDisabled = false;
+  function syncQuotesBar(disabled = lastQuotesDisabled) {
+    lastQuotesDisabled = Boolean(disabled);
+    if (typeof renderComposerQuotesBar !== "function") return;
+    const isCompactForApproval = form.classList?.contains?.("is-compact-for-approval") === true;
+    renderComposerQuotesBar(quotesBar, state.quotedReferences, {
+      disabled: lastQuotesDisabled,
+      compactSummary: isCompactForApproval,
+      ownerPaneId: pane.id || "main",
+      pane,
+      onExpandFromCompact: () => expandComposerFromApproval(quotesBar, { focusPrompt: true }),
+      onRemove: quote => removeQuote(quote),
+      onClearAll: () => clearQuotes()
+    });
+  }
+
+  function focusAfterQuote({ expandApproval = true } = {}) {
+    if (disposed || !pane.visible || isPromptReadOnly()) return false;
+    if (expandApproval && hasActiveApprovalRequests(approvalArea)) {
+      expandComposerForApprovalEditing(approvalArea);
+    }
+    if (prompt.disabled) return false;
+    const ok = focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
+    if (ok && typeof setFocusedConversationPane === "function") setFocusedConversationPane(pane);
+    return ok;
+  }
+
+  function canAddQuote() {
+    return !disposed && !isPromptReadOnly() && !lastQuotesDisabled && (isCreating() || !!getThreadId());
+  }
+
+  function addQuote(raw, { focus = true, expandApproval = true, remember = true } = {}) {
+    if (!canAddQuote()) {
+      return { ok: false, quotes: state.quotedReferences, duplicate: false, error: "当前会话暂不可添加引用" };
+    }
+    const result = typeof addQuoteToList === "function"
+      ? addQuoteToList(state.quotedReferences, raw)
+      : { ok: false, quotes: state.quotedReferences, duplicate: false, error: "引用模块未就绪" };
+    if (!result.ok) return result;
+    state.quotedReferences = result.quotes;
+    if (remember) sendController.rememberDraft();
+    updateSessionComposer();
+    if (focus) focusAfterQuote({ expandApproval });
+    else if (expandApproval && hasActiveApprovalRequests(approvalArea)) expandComposerForApprovalEditing(approvalArea);
+    return result;
+  }
+
+  function removeQuote(quoteOrId, { remember = true, force = false } = {}) {
+    if (!force && remember !== false && lastQuotesDisabled) return false;
+    const targetId = typeof quoteOrId === "string" ? quoteOrId : quoteOrId?.id;
+    const next = targetId
+      ? state.quotedReferences.filter(entry => entry.id !== targetId)
+      : state.quotedReferences.filter(entry => entry !== quoteOrId);
+    if (next.length === state.quotedReferences.length) return false;
+    state.quotedReferences = next;
+    if (remember) sendController.rememberDraft();
+    updateSessionComposer();
+    if (typeof syncMobileQuoteDock === "function") syncMobileQuoteDock(pane);
+    return true;
+  }
+
+  function clearQuotes({ remember = true, force = false } = {}) {
+    // 「清空引用」严格只清引用胶囊栏，绝不联动删除 .composer-attachments 外部上传附件。
+    if (!force && remember !== false && lastQuotesDisabled) return false;
+    if (!state.quotedReferences.length) return false;
+    state.quotedReferences = [];
+    if (remember) sendController.rememberDraft();
+    updateSessionComposer();
+    if (typeof syncMobileQuoteDock === "function") syncMobileQuoteDock(pane);
+    return true;
+  }
+
+  function setQuotes(list, { remember = false } = {}) {
+    state.quotedReferences = Array.isArray(list)
+      ? list.map(entry => (typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(entry) : entry)).filter(Boolean)
+      : [];
+    if (remember) sendController.rememberDraft();
+    updateSessionComposer();
+    if (typeof syncMobileQuoteDock === "function") syncMobileQuoteDock(pane);
   }
 
   function updateSessionComposer({ followEnd = false } = {}) {
@@ -1102,6 +1213,13 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       goalMode
     );
     const hasAttachments = attachments.hasAttachments();
+    const hasQuotes = Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0;
+    // 用户拍板 OPT-011（第 8 项）：目标模式与斜杠命令首期禁止携带引用。
+    const quoteConflictReason = hasQuotes && goalMode
+      ? "目标模式暂不支持附带引用，请先清空引用或取消目标模式。"
+      : (hasQuotes && effectivePrompt.startsWith("/")
+        ? "斜杠命令暂不支持附带引用，请先清空引用或取消命令前缀。"
+        : "");
     const goalReason = goalMode ? sendController.goalComposerReason({ submitting: true }) : "";
     const unsupportedProjectless = creating && !projectSelect?.value && !backendCapability("projectlessCreation", backend);
     const compaction = id ? currentCompaction(id) : null;
@@ -1149,15 +1267,22 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       ? editingQueued
         ? "当前运行的服务尚不支持编辑队列图片，修改已保留，请更新程序后再发送。"
         : "当前运行的服务尚不支持图片发送，请更新程序后再发送。"
-      : queueImageNote;
-    attachmentNote.hidden = !unsupportedFiles && !adaptingStagedImages && !unsupportedImages && !queueImageNote;
+      : queueImageNote || quoteConflictReason;
+    attachmentNote.hidden = !unsupportedFiles && !adaptingStagedImages && !unsupportedImages && !queueImageNote && !quoteConflictReason;
 
     const hasPendingReceipt = sendController.hasPendingReceipt();
     // 用户要求压缩期间队列编辑与普通草稿一样可修改和发送，不能联动锁住输入框、附件或发送按钮；
     // 但实例类型在设置中停用时必须同步禁用附件增删，与输入框和发送按钮保持一致。
-    attachments.setDisabled(!sessionTypeEnabled || readOnly || closed || deleting || busySending || busyStopping
+    const inputAttachmentsDisabled = !sessionTypeEnabled || readOnly || closed || deleting || busySending || busyStopping
       || !!editingMsg || (editing && hasPendingReceipt) || editingQueued?.state === "starting"
-      || !!editingQueued?.hydrating || (!creating && !id));
+      || !!editingQueued?.hydrating || (!creating && !id);
+    attachments.setDisabled(inputAttachmentsDisabled);
+    // 引用胶囊属纯本地草稿状态：硬离线继续编辑草稿期间（promptReadOnly === false，readOnly 含 !connected）
+    // 仍允许预览、移除或清空刚加入的引用，仅在业务只读、发送锁定等场景禁用。
+    const quotesBarDisabled = !sessionTypeEnabled || promptReadOnly || closed || deleting || busySending || busyStopping
+      || !!editingMsg || (editing && hasPendingReceipt) || editingQueued?.state === "starting"
+      || !!editingQueued?.hydrating || (!creating && !id);
+    syncQuotesBar(quotesBarDisabled);
 
     menuController.syncAddMenuOptions();
     if (fixedThread && capabilities?.writable === true && pane.visible && !closed && !readOnly) {
@@ -1184,11 +1309,18 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     // 用户要求压缩执行中空输入显示停止；有正文或附件时仍可加入原生队列，旧 print 会话保留原停止行为。
     // 用户要求排队取回后沿用普通发送图标和文案；空草稿不能误显示停止当前任务。
     // 只有定时标记、还没有正文时仍按空输入处理，执行中保留停止按钮。
+    // 用户拍板 OPT-011（第 4 项方案 B）：允许空正文仅引用直接发送；运行态与现行“仅图片/文件附件”保持一致，
+    // 主按钮切换为「发送/排队」，清空引用与正文/附件后恢复「停止」。
+    const quotesPresent = typeof hasQuotes === "boolean"
+      ? hasQuotes
+      : Boolean(Array.isArray(state?.quotedReferences) && state.quotedReferences.length);
+    const activeQuoteConflict = typeof quoteConflictReason === "string" ? quoteConflictReason : "";
+    const hasSendableInput = Boolean(effectivePrompt || hasAttachments || quotesPresent);
     const action = (state.sending || receiptSending) ? "sending"
-      : (editingQueued || scheduling && (effectivePrompt || hasAttachments)) ? "send"
+      : (editingQueued || scheduling && hasSendableInput) ? "send"
       : (backend === "claude" && !claudeNativeQ && active && id) ? "stop"
       : (!goalMode && !editing && (active || compactingActive)
-        && ((!effectivePrompt && !hasAttachments) || hasPendingReceipt) && id) ? "stop" : "send";
+        && (!hasSendableInput || hasPendingReceipt) && id) ? "stop" : "send";
     sendBtn.dataset.queuedEditState = editingQueued?.state || "";
     const stopLabel = compacting ? "停止压缩" : "停止生成";
     const sendLoading = action === "sending" || !!queuedEditAction;
@@ -1237,13 +1369,15 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       : unsupportedFiles ? "files-unsupported"
       : unsupportedProjectless ? "project-required"
       : goalReason ? "goal"
+      : action !== "stop" && activeQuoteConflict ? "quotes-conflict"
       : attachments.isLoading() ? "images-loading"
       : action !== "stop" && hasPendingReceipt ? "pending-receipt"
-      : action !== "stop" && !effectivePrompt && !hasAttachments ? "empty"
+      : action !== "stop" && !hasSendableInput ? "empty"
       : !creating && (!id || t?.id !== id) ? "thread-not-loaded"
       : "ready";
     sendBtn.disabled = blockedBy !== "ready";
-    if (blockedBy === "offline") sendBtn.title = "连接中断，恢复连接后可发送";
+    if (blockedBy === "quotes-conflict") sendBtn.title = activeQuoteConflict;
+    else if (blockedBy === "offline") sendBtn.title = "连接中断，恢复连接后可发送";
 
     if (capabilities?.recordDiagnostics === true) {
       const diagnosticState = JSON.stringify([getOwnerScope(), id || null, blockedBy, pageLeaving, connected, stream?.readyState]);
@@ -1322,10 +1456,14 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     // 仅硬离线（!promptReadOnly）时保留 approval-composer-focus，防止审批卡片存在时每敲一字被踢焦收键盘。
     if (readOnly) {
       const keepReadOnlyTips = !ownedElsewhere && !expired && !closed;
+      const keepDraftFocus = !(typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly);
       menuController.closeOwnedOverlays("owner-readonly", {
         keepContextUsage: keepReadOnlyTips,
         keepClaudeUsage: keepReadOnlyTips,
-        keepApprovalComposerFocus: !(typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly)
+        keepApprovalComposerFocus: keepDraftFocus,
+        // 硬离线继续编辑草稿期间（!promptReadOnly && !quotesBarDisabled）保留引用预览与划词工具条，
+        // 避免后台 15s 连接探测或 WS 退避重连反复强杀用户正在阅读的离线引用预览。
+        keepQuoteOverlays: keepDraftFocus && !quotesBarDisabled
       });
     }
     menuController.refitMenus();
@@ -1696,6 +1834,12 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     draftSnapshot: () => sendController.draftSnapshot(),
     rememberDraft: () => sendController.rememberDraft(),
     restoreDraft: key => sendController.restoreDraft(key),
+    canAddQuote,
+    addQuote,
+    removeQuote,
+    clearQuotes,
+    setQuotes,
+    focusAfterQuote,
     renderQueueArea: () => auxController.renderQueueArea(),
     renderGoalStatus: () => auxController.renderGoalStatus(),
     clearSubmittedInput: (payload, options) => sendController.clearSubmittedInput(payload, options),
@@ -1768,6 +1912,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       if (hasActiveApprovalRequests(approvalArea) && getApprovalPanelMode(approvalArea) === "composer-focus") {
         setApprovalPanelMode(approvalArea, "card");
       }
+      // 通过 overlay-coordinator 按 ownerPaneId 精准关闭当前面板归属浮层（含引用预览），绝不跨面板误关主面板预览。
       menuController.closeOwnedOverlays("owner-hidden");
       auxController.resetMetrics();
     },
@@ -1789,6 +1934,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       cancelPendingFocus();
       unregisterComposerFocusOverlay();
       resetApprovalPanelState(approvalArea, { notify: false, dispose: true });
+      // menuController.dispose() 内部经 closeOwnedOverlays("owner-disposed") 按 ownerPaneId 精准关闭归属浮层。
       menuController.dispose();
       lifecycleAbort.abort();
       composerScroll?.dispose?.();

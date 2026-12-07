@@ -874,6 +874,7 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
           turnId: editHandoff.matchedEditPayload?.turnId || editingMessage?.turnId || null,
           messageId: editHandoff.matchedEditPayload?.messageId || editingMessage?.messageId || null,
           prompt: editHandoff.matchedEditPayload?.prompt || editingMessage?.text || "",
+          quotes: editHandoff.matchedEditPayload?.quotes ?? editingMessage?.quotes ?? null,
           clientUserMessageId: editHandoff.activeEditClientId,
           originalAttachments: editingMessage?.threadId === id ? editingMessage.preservedAttachments : null,
           result: {
@@ -949,19 +950,27 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
         return true;
       }
       const eventThreadId = pane.threadId;
+      const editQuotes = Array.isArray(editingMessage?.quotes) ? editingMessage.quotes : [];
+      const origQuotes = Array.isArray(editingMessage?.originalQuotes) ? editingMessage.originalQuotes : [];
+      const editQuotesChanged = JSON.stringify(editQuotes) !== JSON.stringify(origQuotes);
       if (editingMessage?.threadId === eventThreadId
-          && editingMessage.text.trim()
-          && editingMessage.text !== editingMessage.originalText) {
+          && (editingMessage.text !== editingMessage.originalText || editQuotesChanged)
+          && (editingMessage.text.trim() || editQuotes.length > 0)) {
         const unsavedText = editingMessage.text;
+        const unsavedQuotes = editQuotes.map(entry => ({ ...entry }));
         setEditingMessage(null);
         void recoverFailedInput({
           id: `reverted-edit-${randomId()}`,
           action: "editMessage",
           deviceId: session?.device.id,
-          payload: { threadId: eventThreadId, prompt: unsavedText },
-          draft: { text: unsavedText, skills: [], attachments: [], goalMode: null },
+          payload: {
+            threadId: eventThreadId,
+            prompt: unsavedText,
+            ...(unsavedQuotes.length ? { quotes: unsavedQuotes } : {})
+          },
+          draft: { text: unsavedText, skills: [], attachments: [], quotes: unsavedQuotes, goalMode: null },
         }).catch(() => {});
-        notice("其他端已回退该会话，你未提交的编辑文字已保留。", true);
+        notice("其他端已回退该会话，你未提交的编辑内容已保留。", true);
       }
       if (eventThreadId) {
         void selectThread(eventThreadId, { closeSidebar: false, force: true })

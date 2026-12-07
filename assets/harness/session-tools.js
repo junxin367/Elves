@@ -481,7 +481,9 @@ export function mountSessionTools(options) {
       if (item.kind === "side") existing.updateState?.(item, "related");
       selectTab(existing);
       if (item.kind === "file") void existing.renderer.openFile(item.path, item.line);
-      else if (item.kind === "change") void existing.renderer.openChange(item.file, item.list);
+      else if (item.kind === "change") {
+        if (!item.deferOpen) void existing.renderer.openChange(item.file, item.list);
+      }
       else if (item.kind === "changes") existing.renderer.open("changes");
       else void existing.renderer.open();
       if (reveal) existing.renderer.focusComposer?.();
@@ -757,7 +759,9 @@ export function mountSessionTools(options) {
       if (reveal) renderer.focusComposer?.();
     }
     else if (item.kind === "changes") renderer.open("changes");
-    else if (item.kind === "change") void renderer.openChange(item.file, item.list);
+    else if (item.kind === "change") {
+      if (!item.deferOpen) void renderer.openChange(item.file, item.list);
+    }
     else if (item.kind === "files" || taskPage || subagentsPage) void renderer.open();
     else void renderer.openFile(item.path, item.line);
     return record;
@@ -844,16 +848,87 @@ export function mountSessionTools(options) {
       },
     });
   }
-  function openFile(path, line) {
+  function openFile(path, line, { threadId = null } = {}) {
     if (disposed || typeof path !== "string" || !path) return;
     updateContext();
-    if (desktop()) openTab({ kind: "file", path, line });
-    else {
+    if (desktop()) {
+      // 仅跨会话（侧边/子智能体）定位时写入 sourceThreadId；主会话自身引用与正常打开保持一致 tabKey，避免重复新建同名文件标签。
+      const crossThreadId = typeof threadId === "string" && threadId && threadId !== currentContext?.value?.threadId
+        ? threadId : "";
+      openTab({
+        kind: "file",
+        path,
+        line,
+        ...(crossThreadId ? { sourceThreadId: crossThreadId } : {})
+      });
+    } else {
       disposeActiveMobileSubagents();
       mobileTasks?.dispose();
       mobileTasks = null;
       mobilePages().openFile(path, line);
     }
+  }
+  // OPT-011：供引用「定位原内容」直接打开对应变更 Diff 标签或手机详情页；
+  // 多仓场景自动剥离 repository/ 前缀，并真实校验差异是否存在，不存在时自动关闭空标签并返回 false 供降级打开文件。
+  async function openChange(path, { section = "", repository = "", line = null } = {}) {
+    if (disposed || typeof path !== "string" || !path) return false;
+    updateContext();
+    const repo = typeof repository === "string" ? repository.replace(/\/+$/u, "") : "";
+    let repoPath = path.replaceAll("\\", "/");
+    if (repo && repoPath.startsWith(`${repo}/`)) {
+      repoPath = repoPath.slice(repo.length + 1);
+    }
+    const target = {
+      path: repoPath,
+      section: section || "unstaged",
+      repository: repo,
+      ...(Number.isSafeInteger(line) && line > 0 ? { line } : {})
+    };
+    if (desktop()) {
+      const ctx = currentContext;
+      const key = tabKey({ kind: "change", file: target });
+      const hadExisting = Boolean(ctx?.tabs?.has(key));
+      const record = openTab({ kind: "change", file: target, deferOpen: true });
+      if (!record?.renderer?.openChange) return false;
+      const loaded = await record.renderer.openChange(target);
+      if (!loaded) {
+        if (!hadExisting && ctx?.tabs?.get(record.key) === record) {
+          closeTab(record.key, false, ctx);
+        }
+        return false;
+      }
+      return true;
+    }
+    disposeActiveMobileSubagents();
+    mobileTasks?.dispose();
+    mobileTasks = null;
+    const loaded = await mobilePages().openChange(target);
+    if (!loaded) {
+      mobile?.hide?.();
+      return false;
+    }
+    return true;
+  }
+  // OPT-011：手机端吸底「返回会话」按钮一键同步关闭全屏文件/变更/后台任务整页，立即解除主会话 inert 并同步浮层回调。
+  function closeAllMobileScreens() {
+    if (disposed) return;
+    disposeActiveMobileSubagents();
+    mobileTasks?.dispose();
+    mobileTasks = null;
+    mobile?.hide?.();
+    options.onMobileOverlayChange?.(hasActiveMobileOverlay());
+  }
+  // OPT-011：定位隐藏中的右侧侧边/子智能体标签页并展开面板，便于跨面板引用跳转。
+  function activateThreadTab(threadId) {
+    if (disposed || !desktop() || typeof threadId !== "string" || !threadId || !currentContext) return false;
+    for (const record of currentContext.tabs.values()) {
+      if ((record.item.kind === "side" || record.item.kind === "subagent") && record.item.threadId === threadId) {
+        currentContext.expanded = true;
+        selectTab(record);
+        return true;
+      }
+    }
+    return false;
   }
   function openThreadTab(item, kind, { reveal = true } = {}) {
     if (!desktop() || disposed || typeof item?.id !== "string" || !/^[A-Za-z0-9_-]{1,120}$/.test(item.id)) return false;
@@ -979,7 +1054,7 @@ export function mountSessionTools(options) {
   desktopMedia.addEventListener("change", syncLayout);
   updateContext();
   return {
-    open, openFile, openSideThread, openSubagent, openSubagents, openSideCreation, updateContext,
+    open, openFile, openChange, closeAllMobileScreens, activateThreadTab, openSideThread, openSubagent, openSubagents, openSideCreation, updateContext,
     openTask,openTaskRecords:()=>taskPageFor({kind:"records"}),
     hasMobileOverlay: hasActiveMobileOverlay,
     hasSuspendedMobileSubagents: (parentThreadId = null) => !disposed && !desktop()
@@ -2211,7 +2286,18 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     detail.replaceChildren(diffSkel);
     setDetailNotice("");
   }
-  async function loadDetail(file, { recordHistory = true, background = false, fresh = false } = {}) {
+  function scrollDiffToLine(line) {
+    if (!Number.isSafeInteger(line) || line <= 0) return;
+    const row = detail.querySelector(`.session-tools-diff-line[data-new-line="${line}"]`)
+      || detail.querySelector(`.session-tools-diff-line[data-old-line="${line}"]`);
+    if (!row) return;
+    row.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    row.classList.remove("quote-locate-pulse");
+    void row.offsetWidth;
+    row.classList.add("quote-locate-pulse");
+    window.setTimeout(() => row.classList.remove("quote-locate-pulse"), 1600);
+  }
+  async function loadDetail(file, { recordHistory = true, background = false, fresh = false, targetLine = null } = {}) {
     const p = project;
     if (disposed || !authorized || !p) return;
     file = p.list?.files.find(entry => detailKey(entry) === detailKey(file));
@@ -2269,7 +2355,11 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       }
       if (result?.notModified === true) {
         if (cached && result.revision === cached.response.revision && result.root === cached.response.root
-            && result.root === p.list.root) { setDetailNotice(""); return; }
+            && result.root === p.list.root) {
+          setDetailNotice("");
+          if (targetLine) scrollDiffToLine(targetLine);
+          return;
+        }
         result = await request("/api/workspace/change", payload, controller.signal);
         if (!current()) return;
       }
@@ -2283,7 +2373,11 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       saveDetailScroll();
       const record = rememberDetail(p, file, response);
       if (readingSelection(detail)) deferredDetail = { p, file, record };
-      else { paintDetail(record, file); setDetailNotice(""); }
+      else {
+        paintDetail(record, file);
+        setDetailNotice("");
+        if (targetLine) scrollDiffToLine(targetLine);
+      }
     } catch (error) {
       if (error?.name === "AbortError" || !current()) return;
       if (error.code === 409 && error.message === "该文件的变更状态已更新，请刷新变更列表") {
@@ -2314,20 +2408,34 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     if (!diff) { host.append(node("p", "session-tools-status", "没有可显示的文本差异。")); return null; }
     const output = node("div", "session-tools-diff");
     output.tabIndex = 0; output.setAttribute("aria-label", "文本差异，可横向滚动");
+    // OPT-011：向 Diff 容器与每行挂载结构化路径、分区、仓库及独立旧/新行号，避免跨删增选区行号跳变。
+    if (selectedFile?.path) {
+      output.dataset.quoteFilePath = selectedFile.repository
+        ? `${selectedFile.repository}/${selectedFile.path}` : selectedFile.path;
+    }
+    if (selectedFile?.section) output.dataset.quoteDiffSection = selectedFile.section;
+    if (selectedFile?.repository) output.dataset.quoteDiffRepo = selectedFile.repository;
+    const diffCtx = getContext?.() || {};
+    if (typeof diffCtx.threadId === "string" && diffCtx.threadId) {
+      output.dataset.quoteSourceThreadId = diffCtx.threadId;
+    }
     let before = null, after = null, additions = 0, deletions = 0, lineNumberDigits = 2;
     const lines = String(diff).split("\n");
     if (lines.at(-1) === "") lines.pop();
     const fragment = document.createDocumentFragment();
     for (const line of lines) {
       const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      let kind = "meta", lineNumber = "";
+      let kind = "meta", lineNumber = "", oldLineNum = null, newLineNum = null;
       if (hunk) { before = Number(hunk[1]); after = Number(hunk[2]); kind = "hunk"; }
-      else if (before !== null && line.startsWith("+")) { kind = "add"; lineNumber = String(after++); ++additions; }
-      else if (before !== null && line.startsWith("-")) { kind = "delete"; lineNumber = String(before++); ++deletions; }
+      else if (before !== null && line.startsWith("+")) { kind = "add"; newLineNum = after; lineNumber = String(after++); ++additions; }
+      else if (before !== null && line.startsWith("-")) { kind = "delete"; oldLineNum = before; lineNumber = String(before++); ++deletions; }
       else if (before !== null && line.startsWith(" ")) {
-        kind = "context"; ++before; lineNumber = String(after++);
+        kind = "context"; oldLineNum = before++; newLineNum = after; lineNumber = String(after++);
       }
       const row = node("div", `session-tools-diff-line ${kind}`);
+      row.dataset.diffKind = kind;
+      if (oldLineNum !== null) row.dataset.oldLine = String(oldLineNum);
+      if (newLineNum !== null) row.dataset.newLine = String(newLineNum);
       if (lineNumber) {
         lineNumberDigits = Math.max(lineNumberDigits, lineNumber.length);
         row.append(node("span", "session-tools-line-number", lineNumber));
@@ -2574,6 +2682,8 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     if (!opened || disposed || embedded || !isAvailable() || document.querySelector("dialog[open]")) return;
     if (event.key === "Escape") {
       if (typeof activePopup !== "undefined" && activePopup) return;
+      // OPT-011：划词浮动条、移动端选区条或活跃引用预览浮层打开时，礼让全局 Esc 仲裁先关闭浮层，不直接退出变更全屏页（均排除 120ms .is-closing 淡出态防吞键）。
+      if (document.querySelector(".quote-preview-popover:not(.is-closing), .quote-selection-toolbar:not([hidden]):not(.is-closing), .quote-mobile-bar:not([hidden])")) return;
       if (typeof cancelPendingPopup === "function" && cancelPendingPopup()) {
         event.preventDefault(); event.stopImmediatePropagation(); return;
       }
@@ -2665,16 +2775,21 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       else await refreshChanges({ fresh: true });
       if (!liveActive()) {
         if (!detailRecord) { detail.replaceChildren(); clearDetailControls(); }
-        return;
+        return false;
       }
-      if (files.some(entry => detailKey(entry) === detailKey(file))) await loadDetail(file, { fresh: true });
-      else {
-        // 变更列表刷新失败或该文件已无差异时，彻底清理骨架与工具栏占位，避免报错下方永久闪烁。
-        detailRecord = null; detail.replaceChildren(); clearDetailControls();
-        const message = missingChangeMessage(project?.list, file);
-        setDetailNotice(message || "当前范围已无差异。", !!message);
+      const matched = files.find(entry => detailKey(entry) === detailKey(file))
+        || files.find(entry => entry.path === file.path && (entry.repository || "") === (file.repository || ""));
+      if (matched) {
+        await loadDetail(matched, { fresh: true, targetLine: file.line || null });
+        scheduleLive(liveInterval);
+        return true;
       }
+      // 变更列表刷新失败或该文件已无差异时，彻底清理骨架与工具栏占位并返回 false 供上层降级打开文件。
+      detailRecord = null; detail.replaceChildren(); clearDetailControls();
+      const message = missingChangeMessage(project?.list, file);
+      setDetailNotice(message || "当前范围已无差异。", !!message);
       scheduleLive(liveInterval);
+      return false;
     },
     hide() {
       projectFiles?.close();

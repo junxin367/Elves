@@ -40,10 +40,13 @@ export async function queuedEditFingerprint(action, payload) {
   const parts = [action, action === "editQueued" ? payload.prompt.trim() : null,
     payload.retainedImageSources ?? null,
     (payload.images || []).map(image => [image.name, image.mime, image.dataUrl, image.size])];
-  if (["skills", "files", "retainedFileSources", "composerDraft"].some(key => Object.hasOwn(payload, key)))
+  const hasStagedOrLocalImages = (payload.images || []).some(image => image?.staged != null || image?.localPath != null);
+  if (hasStagedOrLocalImages
+      || ["skills", "files", "retainedFileSources", "composerDraft", "quotes"].some(key => Object.hasOwn(payload, key)))
     parts.push({ skills: payload.skills ?? null, files: payload.files ?? null,
       retainedFileSources: payload.retainedFileSources ?? null, composerDraft: payload.composerDraft ?? null,
-      stagedImages: (payload.images || []).map(image => image.staged ?? null) });
+      quotes: payload.quotes ?? null,
+      stagedImages: (payload.images || []).map(image => image.staged ?? image.localPath ?? null) });
   const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === "object"
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
   return sha256Hex(JSON.stringify(canonical(parts)));
@@ -135,6 +138,23 @@ export function queueSnapshotRemovedMessage(previous, next) {
 }
 export function queueMessageText(message) {
   return message?.text ?? message?.context?.prompt ?? message?.prompt ?? message?.message?.prompt ?? "";
+}
+// OPT-011：统一提取队列消息携带的结构化引用与纯提问正文，供队列展示、送达临时投影与引导投影共用，
+// 避免带引用的队列项在临时气泡中重复把整段引用 Markdown 塞进提问气泡。
+export function queueMessageQuotes(message) {
+  if (Array.isArray(message?.context?.quotes) && message.context.quotes.length) return message.context.quotes;
+  if (Array.isArray(message?.context?.composerDraft?.quotes) && message.context.composerDraft.quotes.length) {
+    return message.context.composerDraft.quotes;
+  }
+  if (Array.isArray(message?.quotes) && message.quotes.length) return message.quotes;
+  return [];
+}
+export function queueMessageDisplayPrompt(message) {
+  const quotes = queueMessageQuotes(message);
+  if (quotes.length && typeof message?.context?.composerDraft?.text === "string") {
+    return message.context.composerDraft.text.trim();
+  }
+  return queueMessageText(message);
 }
 // 参考 Codex App 支持连续切换编辑多条排队消息：用 previousEdit 链维护同会话已取回的编辑栈，
 // 栈顶为当前输入框正在编辑的消息，提交或 Ctrl+Z 撤销后自动弹出并恢复上一条未完成的编辑。

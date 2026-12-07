@@ -19,6 +19,8 @@ import {
 import { recoveryGeneration } from "../composer/drafts.js";
 import { normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { fileOpenInMenu } from "../session/open-in.js";
+import { resolveTargetWritablePane } from "../quotes/selection.js";
+import { notifyQuoteAdded } from "../quotes/toolbar.js";
 import { relatedThreadViews } from "../session/related-state.js";
 import { threadDeleted, threadDeletionLocked } from "./deletion-state.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
@@ -351,6 +353,32 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
         void openLocalFileInBrowser(browserPath, target.threadId || null, target.projectId || null);
       },
       opening,
+      canQuoteFile: Boolean(relativePath && typeof resolveTargetWritablePane === "function"
+        && resolveTargetWritablePane(trigger, { sourceThreadId: target.threadId || "" })),
+      onQuoteFile: (relPath, info) => {
+        if (!owns() || typeof resolveTargetWritablePane !== "function") return;
+        const targetPane = resolveTargetWritablePane(trigger, { sourceThreadId: target.threadId || "" });
+        if (!targetPane?.composer?.addQuote) return;
+        const inMobileFullScreen = Boolean(
+          trigger?.closest?.(".session-tools-screen") && !trigger?.closest?.(".workspace-reader")
+        );
+        // 变更列表 target.kind 恒为 "change"，必须优先采用菜单透传的权威 capabilities.kind 区分目录/子模块与普通文件。
+        const isDir = info?.isDirectory === true || capabilities?.kind === "directory" || target.kind === "directory";
+        const res = targetPane.composer.addQuote({
+          kind: "workspaceFile",
+          path: relPath,
+          fileKind: isDir ? "folder" : "file",
+          ...(target.threadId ? { sourceThreadId: target.threadId } : {})
+        }, {
+          focus: !inMobileFullScreen,
+          expandApproval: !inMobileFullScreen
+        });
+        if (!res?.ok) {
+          if (res?.error) notice(res.error, !res.duplicate);
+          return;
+        }
+        notifyQuoteAdded(targetPane, { inMobileFullScreen });
+      },
       fullPath,
       relativePath,
       onCopyFullPath: value => { if (owns() && typeof copyText === "function") void copyText(value); },

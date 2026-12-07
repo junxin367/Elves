@@ -216,7 +216,8 @@ export function createSessionMenuController({
   function closeOwnedOverlays(reason = "owner-hidden", {
     keepContextUsage = false,
     keepClaudeUsage = false,
-    keepApprovalComposerFocus = false
+    keepApprovalComposerFocus = false,
+    keepQuoteOverlays = false
   } = {}) {
     pendingComposedSlash = null;
     const scheduleDialog = getScheduleDialog?.();
@@ -230,6 +231,10 @@ export function createSessionMenuController({
     if (keepContextUsage) exceptIds.add(`pane-context-tip:${pane.id}`);
     if (keepClaudeUsage) exceptIds.add(`pane-claude-usage:${pane.id}`);
     if (keepApprovalComposerFocus) exceptIds.add(`approval-composer-focus-${pane.id}`);
+    if (keepQuoteOverlays) {
+      exceptIds.add("quote-preview-popover");
+      exceptIds.add("quote-selection-toolbar");
+    }
     closeOverlaysForOwner(pane.id, reason, { exceptIds: exceptIds.size ? exceptIds : null });
     if (reason === "owner-disposed") suppressedSlash = null;
     closeSessionModelMenu();

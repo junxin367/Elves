@@ -1024,6 +1024,18 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
   });
   link.addEventListener("pointercancel", () => cancel(true));
   link.addEventListener("contextmenu", event => {
+    // OPT-011：用户拖选了跨出文件链接的非折叠选区时，放行给全局选区右键菜单（引用到输入框 / 复制），避免吃掉划词右键；
+    // 单点文件链接或仅选中链接自身时继续走 UI-005 文件右键菜单。
+    const selection = globalThis.window?.getSelection?.();
+    if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+      const selectedText = String(selection.toString() || "").replace(/\u200b/g, "").trim();
+      const range = selection.getRangeAt(0);
+      const intersectsLink = typeof range.intersectsNode === "function"
+        ? range.intersectsNode(link)
+        : (link.contains(range.startContainer) || link.contains(range.endContainer));
+      const crossesOutside = !link.contains(range.startContainer) || !link.contains(range.endContainer);
+      if (selectedText && intersectsLink && crossesOutside) return;
+    }
     event.preventDefault();
     event.stopPropagation();
     const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;

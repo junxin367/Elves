@@ -10,7 +10,7 @@ import {
   setCreationInstanceId, setCreationProject, syncNewChatProjectPicker
 } from "./creation-state.js";
 import { restoreDraft } from "./draft-restore.js";
-import { attachmentDrafts, draftKey, drafts, goalDrafts, rememberDraft, skillDrafts, snapshotDraft, storeDraft } from "./drafts.js";
+import { attachmentDrafts, draftKey, drafts, goalDrafts, quoteDrafts, rememberDraft, skillDrafts, snapshotDraft, storeDraft } from "./drafts.js";
 import { refreshNewChatBranch } from "./new-chat-settings.js";
 import {
   setModelChoiceVersion, setRemoteFastState,
@@ -23,6 +23,8 @@ import {
 } from "./skill-catalog.js";
 import { ensureAntigravityCommandCatalog, scheduleCatalogRefresh } from "./skills.js";
 import { setSelectedGoal } from "../goal/state.js";
+import { closeQuotePreviewPopover } from "../quotes/render.js";
+import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { backendAvailable, isAntigravity, isClaude } from "../session/capabilities.js";
 import { stream } from "../session/connection-state.js";
 import { setConnection, syncConnectionForActiveBackend } from "../session/connection.js";
@@ -34,6 +36,8 @@ export function changeCreationProject() {
   const project = getMainPaneRef("projectSelect")?.value || "";
   if (!readMainSessionState().creating || project === creationProject) { void refreshNewChatBranch(); return; }
   rememberDraft();
+  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
+  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
   setCreationProject(project); getMainConversationPane()?.bumpBinding?.();
   void refreshNewChatBranch();
   sessionTools?.updateContext();
@@ -50,6 +54,8 @@ export function setCreationBackend(instanceId) {
   if (!readMainSessionState().creating || !instance?.ready || !sessionInstanceEnabled(instance.id) || instance.id === creationInstanceId) return;
   const draft = snapshotDraft();
   rememberDraft(); closePopup(); closeComposerMenus();
+  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
+  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
   assignCreationBackend(instance.backend); setCreationInstanceId(instance.id);
   getMainConversationPane()?.bumpBinding?.();
   // 用户要求切换实例不影响正常发送图片和内容：目标实例已有实际草稿内容时保留目标草稿；
@@ -58,11 +64,12 @@ export function setCreationBackend(instanceId) {
   setSelectedSkills([]); setSelectedGoal(null);
   const targetKey = draftKey();
   const targetHasContent = !!(drafts.get(targetKey) || (attachmentDrafts.get(targetKey) || []).length
+    || (typeof quoteDrafts !== "undefined" && (quoteDrafts.get(targetKey) || []).length)
     || (typeof skillDrafts !== "undefined" && (skillDrafts.get(targetKey) || []).length)
     || (typeof goalDrafts !== "undefined" && goalDrafts.get(targetKey)));
   const { permissionMode: _sourcePermission, scheduledAtMs: _sourceScheduledAt,
     scheduledMessage: _sourceScheduledMessage, ...carried } = draft;
-  if (!targetHasContent && (carried.text || (carried.attachments || []).length))
+  if (!targetHasContent && (carried.text || (carried.attachments || []).length || (carried.quotes || []).length))
     storeDraft(targetKey, { ...carried, skills: [], goalMode: null });
   restoreDraft(targetKey); resetComposerOptions();
   const select = getMainPaneRef("backendSelect");

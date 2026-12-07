@@ -7,6 +7,8 @@ import { recordDiagnostic } from "../diagnostics.js";
 const sidePanes = new Set();
 let mainPane = null;
 let focusedPane = null;
+// OPT-011：记录最近活跃的可写会话面板（点击右侧文件/变更页导致 focusedPane 置空时不丢失默认目标编辑框）。
+let lastActiveWritablePane = null;
 const MAX_DISPATCH_ERRORS = 50;
 const dispatchErrors = [];
 
@@ -62,6 +64,7 @@ export function unregisterMainConversationPane(pane) {
   if (!pane) return;
   if (mainPane === pane) mainPane = null;
   if (focusedPane === pane) focusedPane = null;
+  if (lastActiveWritablePane === pane) lastActiveWritablePane = null;
 }
 
 export function getMainConversationPane() {
@@ -103,6 +106,7 @@ const EMPTY_READONLY_ARRAY = Object.freeze([]);
 
 const mainComposerReadOnlyView = Object.freeze({
   get selectedSkills() { return getMainConversationPane()?.composer?.state?.selectedSkills || EMPTY_READONLY_ARRAY; },
+  get quotedReferences() { return getMainConversationPane()?.composer?.state?.quotedReferences || EMPTY_READONLY_ARRAY; },
   get selectedGoal() { return getMainConversationPane()?.composer?.state?.selectedGoal ?? null; },
   get selectedScheduledAt() { return getMainConversationPane()?.composer?.state?.selectedScheduledAt ?? null; },
   get selectedModel() { return getMainConversationPane()?.composer?.state?.selectedModel || ""; },
@@ -193,6 +197,7 @@ export function unregisterConversationPane(pane) {
   if (!pane) return;
   sidePanes.delete(pane);
   if (focusedPane === pane) focusedPane = null;
+  if (lastActiveWritablePane === pane) lastActiveWritablePane = null;
 }
 
 export function getSideConversationPanes() {
@@ -266,11 +271,23 @@ export function getProtectedLiveThreadIds(mainThreadId = null) {
 
 export function setFocusedConversationPane(pane) {
   focusedPane = pane && !pane.disposed ? pane : null;
+  if (focusedPane && focusedPane.composer && focusedPane.mode !== "subagent") {
+    lastActiveWritablePane = focusedPane;
+  }
 }
 
 export function getFocusedConversationPane() {
   if (focusedPane?.disposed) focusedPane = null;
   return focusedPane;
+}
+
+export function getLastActiveWritablePane() {
+  if (lastActiveWritablePane?.disposed) lastActiveWritablePane = null;
+  if (lastActiveWritablePane && lastActiveWritablePane.visible && lastActiveWritablePane.composer) {
+    return lastActiveWritablePane;
+  }
+  const activeMain = getMainConversationPane();
+  return activeMain && !activeMain.disposed && activeMain.composer ? activeMain : null;
 }
 
 // 统一焦点守卫：异步操作完成后的 focus()/setPromptSelection() 仅允许当前活动且可见的归属面板执行，

@@ -12,6 +12,8 @@ import { pageLeaving, session } from "../core/state.js";
 import { api } from "./api.js";
 import { privateInputScope } from "./session/capabilities.js";
 import { applicationIcon, fileOpenInMenu } from "./session/open-in.js";
+import { normalizeWorkspaceRelativePath } from "./quotes/model.js";
+import { resolveTargetWritablePane } from "./quotes/selection.js";
 import { relatedSessionView } from "./session/related-state.js";
 
 function currentFileBrowserThreadId() {
@@ -279,6 +281,10 @@ function normalizeFileMenuCapabilities(raw) {
     : raw.exists ? "nonText" : "none";
   return {
     exists: raw.exists,
+    kind: raw.kind === "directory" ? "directory" : (raw.kind === "file" ? "file" : null),
+    outsideWorkspace: typeof raw.outsideWorkspace === "boolean" ? raw.outsideWorkspace : null,
+    workspaceRelativePath: typeof raw.workspaceRelativePath === "string" && raw.workspaceRelativePath.trim()
+      ? raw.workspaceRelativePath.trim() : "",
     canPreview: raw.canPreview,
     canOpenBrowserDesktop: raw.canOpenBrowserDesktop === true,
     canOpenBrowserAndroid: raw.canOpenBrowserAndroid === true,
@@ -569,6 +575,8 @@ export function buildFileContextMenuOptions({
   canOpenBrowser = valid,
   onOpenBrowser = null,
   opening = null,
+  canQuoteFile = false,
+  onQuoteFile = null,
   fullPath = "",
   relativePath = "",
   onCopyFullPath = null,
@@ -625,6 +633,26 @@ export function buildFileContextMenuOptions({
       label: "打开方式",
       icon: "window",
       disabled: !valid || opening.disabled
+    });
+  }
+  // OPT-011：可写工作区文件/目录（必须有合法工作区内相对路径，项目外文件不开放整文件引用）新增「引用此文件/目录到输入框」，
+  // 优先采用后端权威返回的工作区根相对路径（解决 Git 子目录会话基准错位与目录/文件区分），不拷贝磁盘副本。
+  const quoteSourcePath = capabilities?.outsideWorkspace === true
+    ? ""
+    : (capabilities?.workspaceRelativePath || relativePath || "");
+  const normalizedRelPath = quoteSourcePath
+    ? (typeof normalizeWorkspaceRelativePath === "function"
+      ? normalizeWorkspaceRelativePath(quoteSourcePath)
+      : String(quoteSourcePath).replaceAll("\\", "/").replace(/^\.\/+/, ""))
+    : "";
+  const isDirectoryTarget = capabilities?.kind === "directory" || kind === "directory";
+  if (canQuoteFile && !readOnly && resolved.exists && normalizedRelPath && typeof onQuoteFile === "function") {
+    openItems.push({
+      value: "quoteFile",
+      label: isDirectoryTarget ? "引用此目录到输入框" : "引用此文件到输入框",
+      icon: "quote",
+      disabled: !valid,
+      action: () => onQuoteFile(normalizedRelPath, { isDirectory: isDirectoryTarget })
     });
   }
   const copyItems = [];
@@ -695,7 +723,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     if (!isOpenableSkillPath(normalized)) return;
     return openFile?.(normalized);
   };
-  const buildOptions = (path, line, owner, capabilities = null) => {
+  const buildOptions = (path, line, owner, capabilities = null, triggerNode = null) => {
     const opening = fileOpenInMenu(path, { getItem: () => owns(owner) ? owner.item : null });
     const showIndependentWindow = independentFileWindowSupported();
     const wslUncCwd = owner?.item?.wslDistribution && owner?.item?.linuxCwd?.startsWith("/")
@@ -732,6 +760,25 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         if (resolved) void openLocalFileInBrowser(resolved.target, customOwner ? owner.item.id : null);
       },
       opening,
+      canQuoteFile: Boolean(
+        capabilities?.outsideWorkspace !== true
+        && (capabilities?.workspaceRelativePath || relativePath)
+        && typeof resolveTargetWritablePane === "function"
+        && resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" })
+      ),
+      onQuoteFile: (relPath, info) => {
+        if (!owns(owner) || typeof resolveTargetWritablePane !== "function") return;
+        const targetPane = resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" });
+        if (!targetPane?.composer?.addQuote) return;
+        const isDir = info?.isDirectory === true || capabilities?.kind === "directory";
+        const res = targetPane.composer.addQuote({
+          kind: "workspaceFile",
+          path: relPath,
+          fileKind: isDir ? "folder" : "file",
+          sourceThreadId: owner?.item?.id || ""
+        });
+        if (!res?.ok && res?.error) notice(res.error, !res.duplicate);
+      },
       fullPath,
       relativePath,
       onCopyFullPath: value => { if (owns(owner)) void copyText(value); },
@@ -824,7 +871,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         // 遵循 markdown.js 防误关约定：AI 流式输出或图片排版引发 .messages 自动滚屏时不得吞掉正文文件右键菜单。
         cancelOnScroll: false,
         owns: () => owns(owner),
-        buildOptions: capabilities => buildOptions(path, line, owner, capabilities),
+        buildOptions: capabilities => buildOptions(path, line, owner, capabilities, link),
         probe,
         onOpen
       });

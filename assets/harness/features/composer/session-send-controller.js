@@ -37,6 +37,7 @@ import { isQueuedSendResult } from "../queue/queue.js";
 import { submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { confirmSendDisplay, finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
 import { editingQueuedMessage } from "../queue/state.js";
+import { normalizeQuoteInput, sameQuotesList } from "../quotes/model.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import { backendCapability, claudeNativeQueue } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
@@ -148,6 +149,7 @@ export function createSessionSendController({
       text: promptPlainText(prompt),
       skills: state.selectedSkills.map(skill => ({ ...skill })),
       attachments: attachments.snapshot(),
+      quotes: (state.quotedReferences || []).map(entry => ({ ...entry })),
       goalMode: state.selectedGoal,
       scheduledAtMs: state.selectedScheduledAt,
       ...(key && scheduledMessageDrafts.has(key) ? {
@@ -182,6 +184,9 @@ export function createSessionSendController({
         || JSON.stringify(image.staged || null) !== JSON.stringify(previous.attachments[index]?.staged || null)
         || JSON.stringify(image.files || []) !== JSON.stringify(previous.attachments[index]?.files || [])
         || JSON.stringify(image.directories || []) !== JSON.stringify(previous.attachments[index]?.directories || []))
+      || !(typeof sameQuotesList === "function"
+        ? sameQuotesList(draft.quotes, previous.quotes)
+        : JSON.stringify(draft.quotes || []) === JSON.stringify(previous.quotes || []))
       || (draft.goalMode || null) !== (previous.goalMode || null)
       || (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null)
       || JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null)
@@ -206,6 +211,7 @@ export function createSessionSendController({
     const saved = key ? storedDraft(key) : null;
     if (!saved) {
       state.selectedSkills = [];
+      state.quotedReferences = [];
       state.selectedGoal = null;
       state.selectedScheduledAt = null;
       writePromptContent(prompt, "", [], false, null, { resetHistory: true });
@@ -215,6 +221,9 @@ export function createSessionSendController({
       return;
     }
     state.selectedSkills = Array.isArray(saved.skills) ? saved.skills.map(skill => ({ ...skill })) : [];
+    state.quotedReferences = Array.isArray(saved.quotes)
+      ? saved.quotes.map(entry => (typeof normalizeQuoteInput === "function" ? normalizeQuoteInput(entry) : entry)).filter(Boolean)
+      : [];
     state.selectedGoal = saved.goalMode || null;
     state.selectedScheduledAt = Number.isSafeInteger(saved.scheduledAtMs) && saved.scheduledAtMs > 0 ? saved.scheduledAtMs : null;
     if (saved.scheduledMessage) {
@@ -276,6 +285,7 @@ export function createSessionSendController({
     if (key && currentKey() !== key) return;
     if (!matchingDraft(draftSnapshot(), payload)) return;
     state.selectedSkills = [];
+    state.quotedReferences = [];
     state.selectedGoal = null;
     state.selectedScheduledAt = null;
     writePromptContent(prompt, "", [], false, null);
@@ -953,7 +963,11 @@ export function createSessionSendController({
       unsupportedGoalControl: antigravityUnsupportedGoalControl
     });
     if (typedGoal && !state.selectedGoal) {
-      // 在剥离 /goal 前缀或清空定时发送设置之前先行核对目标阻断条件，阻断时完整保留原草稿与定时配置。
+      // 在剥离 /goal 前缀或清空定时发送设置之前先行核对目标阻断条件（含 OPT-011 引用冲突），阻断时完整保留原草稿、引用与定时配置。
+      if (Array.isArray(draft.quotes) && draft.quotes.length) {
+        notice("目标模式暂不支持附带引用，请先清空引用或取消目标模式。", true);
+        return;
+      }
       const preBlockReason = resolveGoalComposerBlockReason({ submitting: true });
       if (preBlockReason) { notice(preBlockReason, true); return; }
       prompt.setRangeText("", 0, typedGoal.end, "end");
@@ -980,7 +994,20 @@ export function createSessionSendController({
       notice("定时发送时间已失效，请重新选择未来 24 小时内的时间。", true);
       return;
     }
-    const { prompt: finalPrompt, images, files, composerDraft } = composerInputContent(draft, { goalMode, attachments });
+    const { prompt: finalPrompt, images, files, quotes, composerDraft } = composerInputContent(draft, { goalMode, attachments });
+    // 用户拍板 OPT-011（第 8 项）：目标模式与斜杠命令首期禁止附带引用；旧版后端不支持时明示提示且保留草稿。
+    if (goalMode && Array.isArray(draft.quotes) && draft.quotes.length) {
+      notice("目标模式暂不支持附带引用，请先清空引用或取消目标模式。", true);
+      return;
+    }
+    if (quotes.length && finalPrompt.startsWith("/")) {
+      notice("斜杠命令暂不支持附带引用，请先清空引用或取消命令前缀。", true);
+      return;
+    }
+    if (quotes.length && session?.capabilities?.quotedReferences !== true) {
+      notice("当前运行的服务尚不支持内容引用，请更新程序后再发送；引用已保留。", true);
+      return;
+    }
     if ((draft.attachments || []).some(entry => ["remote", "remote-file", "remote-folder"].includes(entry.kind))) {
       notice("草稿含原排队消息的附件，请重新添加或移除这些附件后发送；修改已保留。", true);
       return;
@@ -1004,8 +1031,9 @@ export function createSessionSendController({
       notice("Antigravity 原生目标需要填写目标描述", true);
       return;
     }
-    if (!finalPrompt && !images.length && !files.length) {
-      notice(goalMode ? "请描述目标或添加附件" : "请输入消息或添加附件");
+    // 用户拍板 OPT-011（第 4 项方案 B）：允许空正文仅引用直接发送。
+    if (!finalPrompt && !images.length && !files.length && !quotes.length) {
+      notice(goalMode ? "请描述目标或添加附件" : "请输入消息、引用或添加附件");
       return;
     }
     if (!wasCreating && (!id || pane.state.thread?.id !== id)) return;
@@ -1071,6 +1099,7 @@ export function createSessionSendController({
         return validSkills.length ? { skills: validSkills } : {};
       })(),
       ...(!goalMode && session?.capabilities?.queuedDraftEditing === true ? { composerDraft } : {}),
+      ...(typeof quotes !== "undefined" && quotes.length ? { quotes } : {}),
       ...(images.length ? { images } : {}),
       ...(files.length ? { files } : {})
     };

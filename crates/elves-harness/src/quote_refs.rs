@@ -1,0 +1,2032 @@
+//! 会话内容、工作区文件/Diff 与原位整文件引用的单一真源校验、组装与旁路索引（OPT-011）。
+//!
+//! 用户定稿要求（2026-12-08）：
+//! 1. 保持「引用在前、提问在后」零私有 XML 标签纯净自然 Markdown，对齐主流 App 与长上下文近因效应；
+//! 2. 允许仅引用无提问直接发送（方案 B）；上限 5 条引用 / 单条 4,000 字 / 总引用 12,000 字，受全站 128 KiB UTF-8 兜底；
+//! 3. 旁路索引复用 `harness.db` 既有表（`Domain::QuoteReferences`），只存 `< 1 KB` 轻量元数据与 0-based 行号区间，不重复存全文；
+//! 4. 出口投影热路径（实时事件与持锁回执）只查内存 LRU 缓存、绝不同步查 SQLite；仅写入公开新字段 `quotedReferences` / `quotePromptText`，绝不覆写旧前端消费的 `displayText`；
+//! 5. 仅当前工作区内相对路径允许带路径引用与原位整文件引用；项目外路径一概拒绝，防止远程设备路径泄漏。
+
+use anyhow::{Context, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::Path,
+    sync::{Arc, RwLock},
+};
+
+use crate::{ApiError, storage};
+
+/// 用户定稿上限：单条消息最多 5 条引用。
+pub(crate) const MAX_QUOTES: usize = 5;
+/// 用户定稿上限：单条引用摘录最多 4,000 个 Unicode 字符。
+pub(crate) const MAX_SINGLE_QUOTE_CHARS: usize = 4_000;
+/// 用户定稿上限：单条消息全部引用摘录合计最多 12,000 个 Unicode 字符。
+pub(crate) const MAX_TOTAL_QUOTE_CHARS: usize = 12_000;
+/// 与全站消息上限对齐：组装后 UTF-8 字节数不得超过 128 KiB。
+pub(crate) const MAX_ASSEMBLED_PROMPT_BYTES: usize = 128 * 1024;
+/// 旁路轻量预览摘录上限（单行），确保单条消息旁路元数据 < 1 KB，不放大 DB 与回放缓存。
+const MAX_PREVIEW_CHARS: usize = 120;
+/// 进程内热读缓存最多保留最近活跃的 64 个会话，LRU 淘汰。
+const MAX_CACHED_THREADS: usize = 64;
+/// 单个会话最多保留最近 512 条带引用消息的旁路索引，超出淘汰最旧记录。
+const MAX_ENTRIES_PER_THREAD: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QuotedReferenceInput {
+    #[serde(default)]
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) line_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) line_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file_kind: Option<String>,
+    #[serde(default)]
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct QuoteSummary {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) line_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) line_end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) file_kind: Option<String>,
+    /// 经工作区严格校验后为 Codex 附带原生 `UserInput::Mention` 时记录的真实规范化路径，
+    /// 作为后端编辑剥离与前端去重共享的单一真源（避免 Git 子目录/软链接词法拼接失配）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resolved_path: Option<String>,
+    pub(crate) preview: String,
+    pub(crate) line_range: [usize; 2],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MessageQuoteEntry {
+    pub(crate) hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) client_user_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_line_range: Option<[usize; 2]>,
+    pub(crate) quotes: Vec<QuoteSummary>,
+    pub(crate) updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadQuoteBucket {
+    #[serde(default)]
+    thread_id: String,
+    #[serde(default)]
+    entries: Vec<MessageQuoteEntry>,
+    #[serde(default)]
+    updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AssembledMessage {
+    pub(crate) assembled_prompt: String,
+    pub(crate) pure_prompt: String,
+    pub(crate) quotes: Vec<QuotedReferenceInput>,
+    pub(crate) entry: MessageQuoteEntry,
+    /// `(显示名, 工作区相对路径, 是否为目录)`，已按相对路径去重。
+    pub(crate) workspace_file_paths: Vec<(String, String, bool)>,
+}
+
+impl AssembledMessage {
+    /// 将 Codex 实际解析并写入原生 `UserInput::Mention` 的物理路径回填至 `QuoteSummary.resolved_path`，
+    /// 使编辑剥离与前端气泡去重共享同一份已核验真源。
+    pub(crate) fn attach_resolved_workspace_paths(&mut self, resolved: &HashMap<String, String>) {
+        if resolved.is_empty() {
+            return;
+        }
+        for summary in &mut self.entry.quotes {
+            if summary.kind == "workspaceFile"
+                && let Some(rel) = summary.path.as_deref()
+                && let Some(full) = resolved.get(rel)
+            {
+                summary.resolved_path = Some(full.clone());
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingQuoteEntry {
+    /// `None` 表示 `create` 尚未分配 `thread_id`；`Some(tid)` 表示绑定到已有会话的在途请求。
+    thread_id: Option<String>,
+    entry: MessageQuoteEntry,
+}
+
+#[derive(Default)]
+struct CacheState {
+    buckets: HashMap<String, ThreadQuoteBucket>,
+    order: VecDeque<String>,
+    /// 在途写请求（`create`/`send`/`editMessage`/`editQueued`）派发前按 key 暂存的旁路索引，
+    /// 消除实时事件早于命令响应返回的竞态，同时避免请求失败时误落盘。
+    pending: HashMap<String, PendingQuoteEntry>,
+    pending_order: VecDeque<String>,
+}
+
+impl CacheState {
+    fn touch(&mut self, thread_id: &str) {
+        if let Some(pos) = self.order.iter().position(|id| id == thread_id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(thread_id.to_owned());
+        while self.order.len() > MAX_CACHED_THREADS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.buckets.remove(&evicted);
+            }
+        }
+    }
+
+    fn insert(&mut self, thread_id: String, bucket: ThreadQuoteBucket) {
+        self.buckets.insert(thread_id.clone(), bucket);
+        self.touch(&thread_id);
+    }
+
+    fn remove(&mut self, thread_id: &str) {
+        self.buckets.remove(thread_id);
+        if let Some(pos) = self.order.iter().position(|id| id == thread_id) {
+            self.order.remove(pos);
+        }
+    }
+
+    fn stage_pending(&mut self, key: String, thread_id: Option<String>, entry: MessageQuoteEntry) {
+        self.pending
+            .insert(key.clone(), PendingQuoteEntry { thread_id, entry });
+        if let Some(pos) = self.pending_order.iter().position(|id| id == &key) {
+            self.pending_order.remove(pos);
+        }
+        self.pending_order.push_back(key);
+        while self.pending_order.len() > MAX_CACHED_THREADS {
+            if let Some(evicted) = self.pending_order.pop_front() {
+                self.pending.remove(&evicted);
+            }
+        }
+    }
+
+    fn take_pending(&mut self, key: &str) -> Option<MessageQuoteEntry> {
+        if let Some(pos) = self.pending_order.iter().position(|id| id == key) {
+            self.pending_order.remove(pos);
+        }
+        self.pending.remove(key).map(|item| item.entry)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct QuoteStore {
+    storage: storage::Database,
+    cache: Arc<RwLock<CacheState>>,
+}
+
+impl QuoteStore {
+    pub(crate) fn new(storage: storage::Database) -> Self {
+        Self {
+            storage,
+            cache: Arc::new(RwLock::new(CacheState::default())),
+        }
+    }
+
+    /// 检查目标会话是否已预热到内存缓存（纯内存只读，不阻塞）。
+    pub(crate) fn is_thread_loaded(&self, thread_id: &str) -> bool {
+        if thread_id.is_empty() {
+            return false;
+        }
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        cache.buckets.contains_key(thread_id)
+    }
+
+    /// 供服务启动后在 blocking 池一次性预热最近活跃的会话旁路索引（最多 `MAX_CACHED_THREADS` 条），
+    /// 避免重启后未打开历史即自动派发持久化队列项时首次事件漏投影。
+    pub(crate) fn warmup_recent(&self) {
+        let Ok(Some(Value::Object(map))) = self.storage.read(storage::Domain::QuoteReferences) else {
+            return;
+        };
+        let mut buckets: Vec<(String, ThreadQuoteBucket)> = map
+            .into_iter()
+            .filter_map(|(key, val)| {
+                if key.is_empty() {
+                    return None;
+                }
+                let mut bucket = serde_json::from_value::<ThreadQuoteBucket>(val).ok()?;
+                if bucket.entries.is_empty() {
+                    return None;
+                }
+                if bucket.thread_id.is_empty() {
+                    bucket.thread_id = key.clone();
+                }
+                Some((key, bucket))
+            })
+            .collect();
+        buckets.sort_by_key(|(_, bucket)| bucket.updated_at_ms);
+        let skip = buckets.len().saturating_sub(MAX_CACHED_THREADS);
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        for (key, bucket) in buckets.into_iter().skip(skip) {
+            if !cache.buckets.contains_key(&key) {
+                cache.insert(key, bucket);
+            }
+        }
+    }
+
+    /// 检查目标会话是否已存在任意旁路引用条目（供 `forkThread` 快速跳过无引用会话的额外历史分页）。
+    pub(crate) fn has_entries(&self, thread_id: &str) -> bool {
+        if thread_id.is_empty() {
+            return false;
+        }
+        self.ensure_thread_loaded(thread_id);
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        cache
+            .buckets
+            .get(thread_id)
+            .is_some_and(|bucket| !bucket.entries.is_empty())
+    }
+
+    /// 收集该会话历史引用中登记的工作区整文件目标（返回 `(已落盘真实路径, 尚无真实路径的相对路径兜底)`），
+    /// 供 Codex `editMessage` 直接按单源 `resolved_path` 剥离旧 mention，并兼容老记录相对路径兜底。
+    pub(crate) fn workspace_file_targets_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        if thread_id.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        self.ensure_thread_loaded(thread_id);
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let Some(bucket) = cache.buckets.get(thread_id) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut seen_resolved = HashSet::new();
+        let mut seen_rel = HashSet::new();
+        let mut resolved_out = Vec::new();
+        let mut rel_out = Vec::new();
+        for entry in &bucket.entries {
+            for quote in &entry.quotes {
+                if quote.kind != "workspaceFile" {
+                    continue;
+                }
+                if let Some(full) = quote.resolved_path.as_deref().filter(|s| !s.is_empty()) {
+                    if seen_resolved.insert(full.to_owned()) {
+                        resolved_out.push(full.to_owned());
+                    }
+                } else if let Some(path) = quote.path.as_deref().filter(|s| !s.is_empty())
+                    && seen_rel.insert(path.to_owned())
+                {
+                    rel_out.push(path.to_owned());
+                }
+            }
+        }
+        (resolved_out, rel_out)
+    }
+
+    /// 供自动命名在后台读取上下文时统一还原带引用首条消息的「纯提问置前 + 引用出处摘要」文本：
+    /// 严格按剥离尾端上传文件后的规范化 SHA-256 精确命中 `QuoteStore`（含同会话/未绑定 pending 槽位），
+    /// 既覆盖三引擎且兼容历史编辑后重命名，又绝不误伤普通以 `>` 开头的 Markdown 消息。
+    pub(crate) fn naming_prompt_for_message(
+        &self,
+        thread_id: &str,
+        raw_text: &str,
+        max_chars: usize,
+    ) -> Option<String> {
+        if thread_id.is_empty() || raw_text.trim().is_empty() {
+            return None;
+        }
+        let body = strip_trailing_input_files(raw_text);
+        let normalized_body = normalize_newlines(&body);
+        let hash_input = normalized_body.trim();
+        if hash_input.is_empty() {
+            return None;
+        }
+        let digest = sha256_hex(hash_input);
+        self.ensure_thread_loaded(thread_id);
+        let matched = {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            cache
+                .buckets
+                .get(thread_id)
+                .and_then(|bucket| find_matching_entry(&bucket.entries, &digest, None).cloned())
+                .or_else(|| {
+                    cache
+                        .pending
+                        .values()
+                        .filter(|item| {
+                            item.entry.hash == digest
+                                && item
+                                    .thread_id
+                                    .as_deref()
+                                    .is_none_or(|tid| tid == thread_id)
+                        })
+                        .max_by_key(|item| item.entry.updated_at_ms)
+                        .map(|item| item.entry.clone())
+                })
+        }?;
+        let lines: Vec<&str> = normalized_body.trim_matches('\n').split('\n').collect();
+        let pure_prompt = matched
+            .prompt_line_range
+            .filter(|r| r[0] < r[1] && r[1] <= lines.len())
+            .map(|r| lines[r[0]..r[1]].join("\n"))
+            .unwrap_or_default();
+        let formatted = naming_prompt_from_summaries(&pure_prompt, &matched.quotes);
+        if formatted.trim().is_empty() {
+            return None;
+        }
+        Some(formatted.chars().take(max_chars).collect())
+    }
+
+    /// 仅在 blocking 读取路径（如 `/api/read/history` / `/api/read/thread`）按需将目标会话旁路索引加载到内存缓存；
+    /// 实时事件广播与持锁回执热路径绝不调用此方法，避免阻塞 Tokio worker 或全局 `auth` 锁。
+    pub(crate) fn ensure_thread_loaded(&self, thread_id: &str) {
+        if thread_id.is_empty() {
+            return;
+        }
+        {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if cache.buckets.contains_key(thread_id) {
+                return;
+            }
+        }
+        let bucket = match self.storage.record(storage::Domain::QuoteReferences, thread_id) {
+            Ok(Some(value)) => serde_json::from_value::<ThreadQuoteBucket>(value).unwrap_or_else(|_| {
+                ThreadQuoteBucket {
+                    thread_id: thread_id.to_owned(),
+                    entries: Vec::new(),
+                    updated_at_ms: 0,
+                }
+            }),
+            Ok(None) => ThreadQuoteBucket {
+                thread_id: thread_id.to_owned(),
+                entries: Vec::new(),
+                updated_at_ms: 0,
+            },
+            Err(_) => return,
+        };
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if !cache.buckets.contains_key(thread_id) {
+            cache.insert(thread_id.to_owned(), bucket);
+        }
+    }
+
+    /// 登记单条带引用消息的旁路索引：先更新内存缓存确保实时事件立即可命中，再异步提交 SQLite 落盘。
+    pub(crate) fn register(&self, thread_id: &str, entry: MessageQuoteEntry) {
+        if thread_id.is_empty() || entry.quotes.is_empty() {
+            return;
+        }
+        self.ensure_thread_loaded(thread_id);
+        let serialized = {
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            let mut bucket = cache
+                .buckets
+                .remove(thread_id)
+                .unwrap_or_else(|| ThreadQuoteBucket {
+                    thread_id: thread_id.to_owned(),
+                    entries: Vec::new(),
+                    updated_at_ms: 0,
+                });
+            bucket.thread_id = thread_id.to_owned();
+            // 同一 clientUserMessageId 重复重放（如回执重试）原地覆盖，避免产生重复项。
+            if let Some(client_id) = entry.client_user_message_id.as_deref() {
+                bucket
+                    .entries
+                    .retain(|existing| existing.client_user_message_id.as_deref() != Some(client_id));
+            }
+            bucket.updated_at_ms = entry.updated_at_ms;
+            bucket.entries.push(entry);
+            if bucket.entries.len() > MAX_ENTRIES_PER_THREAD {
+                let excess = bucket.entries.len() - MAX_ENTRIES_PER_THREAD;
+                bucket.entries.drain(0..excess);
+            }
+            let value = serde_json::to_value(&bucket).ok();
+            cache.insert(thread_id.to_owned(), bucket);
+            value
+        };
+        if let Some(value) = serialized {
+            let _ = self.storage.submit_record(
+                storage::Domain::QuoteReferences,
+                thread_id.to_owned(),
+                Some(value),
+            );
+        }
+    }
+
+    /// 分支到新聊天（`forkThread`）时，将父会话截至分叉点的旁路引用索引浅拷贝一份绑定到新分支，
+    /// 独立生命周期（后续删除父会话不影响新分支历史中的紧凑引用展示）。
+    pub(crate) fn copy_thread(&self, source_thread_id: &str, target_thread_id: &str) {
+        self.copy_thread_filtered(source_thread_id, target_thread_id, None);
+    }
+
+    /// 按可选分叉点消息哈希白名单过滤拷贝旁路引用索引，确保从历史中间分叉时不泄漏分叉点之后的消息索引。
+    pub(crate) fn copy_thread_filtered(
+        &self,
+        source_thread_id: &str,
+        target_thread_id: &str,
+        keep_hashes: Option<&HashSet<String>>,
+    ) {
+        if source_thread_id.is_empty()
+            || target_thread_id.is_empty()
+            || source_thread_id == target_thread_id
+        {
+            return;
+        }
+        self.ensure_thread_loaded(source_thread_id);
+        let copied = {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            cache
+                .buckets
+                .get(source_thread_id)
+                .filter(|bucket| !bucket.entries.is_empty())
+                .cloned()
+        };
+        let Some(mut bucket) = copied else {
+            return;
+        };
+        if let Some(allowed) = keep_hashes {
+            bucket
+                .entries
+                .retain(|entry| allowed.contains(&entry.hash));
+            if bucket.entries.is_empty() {
+                return;
+            }
+        }
+        bucket.thread_id = target_thread_id.to_owned();
+        bucket.updated_at_ms = crate::now_ms();
+        let serialized = serde_json::to_value(&bucket).ok();
+        {
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            cache.insert(target_thread_id.to_owned(), bucket);
+        }
+        if let Some(value) = serialized {
+            let _ = self.storage.submit_record(
+                storage::Domain::QuoteReferences,
+                target_thread_id.to_owned(),
+                Some(value),
+            );
+        }
+    }
+
+    /// 在途写命令派发前先纯内存暂存旁路索引（不写 SQLite），消除早于命令返回的首条实时事件竞态。
+    pub(crate) fn stage_pending(
+        &self,
+        key: &str,
+        thread_id: Option<&str>,
+        entry: MessageQuoteEntry,
+    ) {
+        if key.is_empty() || entry.quotes.is_empty() {
+            return;
+        }
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        cache.stage_pending(
+            key.to_owned(),
+            thread_id.filter(|id| !id.is_empty()).map(str::to_owned),
+            entry,
+        );
+    }
+
+    /// 写命令确认接受（或结果未知但可能已落盘）后，将暂存条目正式绑定到目标 `thread_id` 并落盘。
+    pub(crate) fn commit_pending(
+        &self,
+        key: &str,
+        thread_id: &str,
+        fallback: MessageQuoteEntry,
+    ) {
+        let entry = {
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            cache.take_pending(key).unwrap_or(fallback)
+        };
+        self.register(thread_id, entry);
+    }
+
+    /// 写命令被拒绝或失败时丢弃内存暂存条目，不留下脏记录。
+    pub(crate) fn discard_pending(&self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        let _ = cache.take_pending(key);
+    }
+
+    /// 会话永久删除、临时侧边关闭或闲置退订时，原子清理对应旁路引用索引。
+    pub(crate) fn remove_thread(&self, thread_id: &str) {
+        if thread_id.is_empty() {
+            return;
+        }
+        {
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            cache.remove(thread_id);
+        }
+        let _ = self.storage.submit_record(
+            storage::Domain::QuoteReferences,
+            thread_id.to_owned(),
+            None,
+        );
+    }
+
+    /// 统一出口投影（仅读内存缓存，零阻塞）：
+    /// 同时覆盖普通 `userMessage` 与 Codex 引导 `steeringUserMessage`；
+    /// 严禁覆写旧前端消费的 `displayText`，仅输出新公开字段 `quotedReferences` 与 `quotePromptText`。
+    pub(crate) fn attach_item(&self, thread_id: Option<&str>, item: &mut Value) {
+        let Some(item_type) = item["type"].as_str() else {
+            return;
+        };
+        if !matches!(item_type, "userMessage" | "steeringUserMessage") {
+            return;
+        }
+        let resolved_thread = thread_id
+            .filter(|id| !id.is_empty())
+            .or_else(|| item["threadId"].as_str().filter(|id| !id.is_empty()));
+        let Some(thread_id) = resolved_thread else {
+            return;
+        };
+        let Some(raw_text) = extract_item_raw_text(item) else {
+            return;
+        };
+        // 先独立尝试剥离 input_files 尾端附件块，再规范化算指纹，避免暂存附件失效时牵连引用失配。
+        let body = strip_trailing_input_files(&raw_text);
+        let normalized = normalize_for_hash(&body);
+        if normalized.is_empty() {
+            return;
+        }
+        let digest = sha256_hex(&normalized);
+        let client_id = item["clientUserMessageId"]
+            .as_str()
+            .or_else(|| item["clientId"].as_str())
+            .filter(|id| !id.is_empty());
+
+        // 严格纯内存只读投影（不抢写锁、不触发 SQLite 写入），落盘统一由命令确认回调 commit_pending 负责。
+        let matched = {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            let bucket_known = cache.buckets.contains_key(thread_id);
+            if let Some(bucket) = cache.buckets.get(thread_id)
+                && let Some(entry) = find_matching_entry(&bucket.entries, &digest, client_id)
+            {
+                Some(entry.clone())
+            } else if let Some(cid) = client_id
+                && let Some(pending) = cache.pending.get(cid)
+                && pending.entry.hash == digest
+                && (pending.thread_id.is_none()
+                    || pending.thread_id.as_deref() == Some(thread_id))
+            {
+                Some(pending.entry.clone())
+            } else if let Some(pending) = cache.pending.values().find(|pending| {
+                pending.thread_id.as_deref() == Some(thread_id) && pending.entry.hash == digest
+            }) {
+                Some(pending.entry.clone())
+            } else if !bucket_known
+                && let Some(pending) = cache
+                    .pending
+                    .values()
+                    .find(|pending| pending.thread_id.is_none() && pending.entry.hash == digest)
+            {
+                // 仅允许对尚未落桶的新建会话按 `thread_id: None` 兜底，绝不跨已存在的老会话误绑。
+                Some(pending.entry.clone())
+            } else {
+                None
+            }
+        };
+        let Some(entry) = matched else {
+            return;
+        };
+
+        let lines: Vec<&str> = normalized.split('\n').collect();
+        // Fail-Safe：校验所有行号区间均未越界，防止外部篡改或异常截断导致错误切片。
+        let ranges_valid = entry
+            .quotes
+            .iter()
+            .all(|q| q.line_range[0] < q.line_range[1] && q.line_range[1] <= lines.len())
+            && entry
+                .prompt_line_range
+                .is_none_or(|r| r[0] < r[1] && r[1] <= lines.len());
+        if !ranges_valid {
+            return;
+        }
+        let pure_prompt = entry
+            .prompt_line_range
+            .map(|r| lines[r[0]..r[1]].join("\n"))
+            .unwrap_or_default();
+
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("quotedReferences".into(), json!(entry.quotes));
+            obj.insert("quotePromptText".into(), json!(pure_prompt));
+        }
+    }
+}
+
+fn find_matching_entry<'a>(
+    entries: &'a [MessageQuoteEntry],
+    digest: &str,
+    client_id: Option<&str>,
+) -> Option<&'a MessageQuoteEntry> {
+    if let Some(cid) = client_id
+        && let Some(exact) = entries
+            .iter()
+            .rev()
+            .find(|entry| entry.hash == digest && entry.client_user_message_id.as_deref() == Some(cid))
+    {
+        return Some(exact);
+    }
+    entries.iter().rev().find(|entry| entry.hash == digest)
+}
+
+/// 计算单条用户消息项（含 `userMessage` / `steeringUserMessage`）剥离尾端 `input_files` 后的规范化内容哈希。
+pub(crate) fn item_text_hash(item: &Value) -> Option<String> {
+    let raw_text = extract_item_raw_text(item)?;
+    let body = strip_trailing_input_files(&raw_text);
+    let normalized = normalize_for_hash(&body);
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(sha256_hex(&normalized))
+}
+
+/// 剥离外部客户端不得伪造的服务端内部下划线控制字段（必须在 `call_authorized` 最前端调用）。
+pub(crate) fn strip_internal_fields(payload: &mut Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    for key in [
+        "_workspaceMentions",
+        "_previousQuoteWorkspacePaths",
+        "_quoteTitleSource",
+        "_quoteNamingSource",
+        "_namingInput",
+        "_queueEditFingerprint",
+    ] {
+        obj.remove(key);
+    }
+}
+
+fn extract_item_raw_text(item: &Value) -> Option<String> {
+    let parts = item["content"]
+        .as_array()
+        .or_else(|| item["input"].as_array());
+    if let Some(parts) = parts {
+        let mut texts = Vec::new();
+        for part in parts {
+            if part["type"] == "text"
+                && let Some(text) = part["text"].as_str()
+            {
+                texts.push(text);
+            }
+        }
+        if !texts.is_empty() {
+            return Some(texts.join("\n"));
+        }
+    }
+    item["text"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn strip_trailing_input_files(raw: &str) -> String {
+    if let Some((head, _)) = crate::input_files::bridged_paths(raw) {
+        head.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+pub(crate) fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+pub(crate) fn normalize_for_hash(text: &str) -> String {
+    normalize_newlines(text).trim().to_owned()
+}
+
+pub(crate) fn sha256_hex(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// 核查 payload 权威顶层 `quotes` 是否为非空数组。
+pub(crate) fn has_quotes(payload: &Value) -> bool {
+    payload["quotes"]
+        .as_array()
+        .is_some_and(|list| !list.is_empty())
+}
+
+/// 核查 `composerDraft.quotes` 是否为非空数组（用于拦截省略/置空顶层 `quotes` 却偷传草稿引用的协议撕裂）。
+pub(crate) fn has_composer_draft_quotes(payload: &Value) -> bool {
+    payload["composerDraft"]["quotes"]
+        .as_array()
+        .is_some_and(|list| !list.is_empty())
+}
+
+/// 校验并解析入站 `quotes` 数组（用于 `send` / `create` / `editMessage` / `editQueued` / `createScheduledMessage`）。
+pub(crate) fn parse_and_validate_quotes(value: &Value) -> Result<Vec<QuotedReferenceInput>, ApiError> {
+    let Some(array) = value.as_array() else {
+        return Err(ApiError::new(400, "引用内容格式无效"));
+    };
+    if array.len() > MAX_QUOTES {
+        return Err(ApiError::new(
+            400,
+            format!("单条消息最多引用 {MAX_QUOTES} 处内容"),
+        ));
+    }
+    let mut total_chars = 0usize;
+    let mut normalized = Vec::with_capacity(array.len());
+    for (idx, item) in array.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(ApiError::new(400, "引用项格式无效"));
+        };
+        if obj.keys().any(|key| key.starts_with('_')) {
+            return Err(ApiError::new(400, "引用项包含不允许的内部字段"));
+        }
+        let mut parsed: QuotedReferenceInput = serde_json::from_value(item.clone())
+            .map_err(|_| ApiError::new(400, "引用项字段类型无效"))?;
+        if !matches!(
+            parsed.kind.as_str(),
+            "message" | "code" | "file" | "diff" | "doc" | "workspaceFile"
+        ) {
+            return Err(ApiError::new(400, "不支持的引用类型"));
+        }
+        if parsed.id.trim().is_empty() {
+            parsed.id = format!("q-{}", idx + 1);
+        }
+        if parsed.id.len() > 120 || has_forbidden_control(&parsed.id) {
+            return Err(ApiError::new(400, "引用标识无效"));
+        }
+        if let Some(role) = parsed.role.as_deref()
+            && !matches!(role, "assistant" | "user" | "tool" | "thinking" | "error")
+        {
+            return Err(ApiError::new(400, "引用来源角色无效"));
+        }
+        if let Some(label) = parsed.label.as_mut() {
+            *label = sanitize_single_line(label, 120);
+            if label.is_empty() {
+                parsed.label = None;
+            }
+        }
+        if let Some(mid) = parsed.source_message_id.as_deref()
+            && (mid.is_empty() || mid.len() > 160 || has_forbidden_control(mid))
+        {
+            return Err(ApiError::new(400, "引用源消息 ID 无效"));
+        }
+        if let Some(tid) = parsed.source_thread_id.as_deref()
+            && (tid.is_empty() || tid.len() > 160 || has_forbidden_control(tid))
+        {
+            return Err(ApiError::new(400, "引用源会话 ID 无效"));
+        }
+        if let Some(lang) = parsed.language.as_mut() {
+            let cleaned: String = lang
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '#' | '.'))
+                .take(48)
+                .collect();
+            if cleaned.is_empty() {
+                parsed.language = None;
+            } else {
+                *lang = cleaned;
+            }
+        }
+        if let Some(section) = parsed.section.as_deref()
+            && !matches!(section, "staged" | "unstaged" | "untracked")
+        {
+            return Err(ApiError::new(400, "变更分区参数无效"));
+        }
+        if let Some(repo) = parsed.repository.as_mut() {
+            *repo = validate_workspace_relative_path(repo)?;
+        }
+        if let Some(loc) = parsed.location.as_mut() {
+            *loc = sanitize_single_line(loc, 120);
+            if loc.is_empty() {
+                parsed.location = None;
+            }
+        }
+        if let Some(fk) = parsed.file_kind.as_deref()
+            && !matches!(fk, "file" | "folder")
+        {
+            return Err(ApiError::new(400, "工作区引用文件类型无效"));
+        }
+        if let (Some(start), Some(end)) = (parsed.line_start, parsed.line_end)
+            && (start == 0 || end < start)
+        {
+            return Err(ApiError::new(400, "引用行号范围无效"));
+        }
+        if parsed.line_start == Some(0) || parsed.line_end == Some(0) {
+            return Err(ApiError::new(400, "引用行号必须从 1 开始"));
+        }
+
+        let requires_workspace_path = matches!(
+            parsed.kind.as_str(),
+            "file" | "diff" | "doc" | "workspaceFile"
+        );
+        if requires_workspace_path {
+            let Some(path) = parsed.path.as_deref() else {
+                return Err(ApiError::new(400, "文件或变更引用缺少工作区相对路径"));
+            };
+            parsed.path = Some(validate_workspace_relative_path(path)?);
+        } else if let Some(path) = parsed.path.as_deref() {
+            // 非工作区文件类型不允许携带绝对路径或越界路径；仅允许合法工作区相对路径或清空。
+            parsed.path = Some(validate_workspace_relative_path(path)?);
+        }
+
+        let clean_text = clean_quote_body(&parsed.text);
+        if parsed.kind == "workspaceFile" {
+            if !clean_text.is_empty() {
+                let count = clean_text.chars().count();
+                if count > MAX_SINGLE_QUOTE_CHARS {
+                    return Err(ApiError::new(
+                        400,
+                        format!("单条引用内容不能超过 {MAX_SINGLE_QUOTE_CHARS} 字符"),
+                    ));
+                }
+                total_chars += count;
+            }
+            parsed.text = clean_text;
+        } else {
+            if clean_text.is_empty() {
+                return Err(ApiError::new(400, "引用内容不能为空"));
+            }
+            let count = clean_text.chars().count();
+            if count > MAX_SINGLE_QUOTE_CHARS {
+                return Err(ApiError::new(
+                    400,
+                    format!("单条引用内容不能超过 {MAX_SINGLE_QUOTE_CHARS} 字符"),
+                ));
+            }
+            total_chars += count;
+            parsed.text = clean_text;
+        }
+        if total_chars > MAX_TOTAL_QUOTE_CHARS {
+            return Err(ApiError::new(
+                400,
+                format!("引用内容总长度不能超过 {MAX_TOTAL_QUOTE_CHARS} 字符"),
+            ));
+        }
+        normalized.push(parsed);
+    }
+    Ok(normalized)
+}
+
+/// 严格校验工作区相对路径：复用 `workspace::safe_relative_path` 单一安全真源，
+/// 禁止静默裁剪首尾空白与控制字符，拦截 Windows 盘符、任意大小写 `file:`/NTFS ADS 冒号、绝对路径、UNC、目录穿越（`..`）、`.git` 及尾随点/空格。
+pub(crate) fn validate_workspace_relative_path(raw: &str) -> Result<String, ApiError> {
+    if raw.is_empty()
+        || raw.len() > 1024
+        || has_forbidden_control(raw)
+        || raw.starts_with(char::is_whitespace)
+        || raw.ends_with(char::is_whitespace)
+    {
+        return Err(ApiError::new(400, "引用文件路径无效"));
+    }
+    if raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.contains('\0')
+        || raw.contains(':')
+    {
+        return Err(ApiError::new(
+            400,
+            "仅支持引用当前工作区内的相对路径文件，项目外文件请使用纯文本引用",
+        ));
+    }
+    let normalized = raw.replace('\\', "/");
+    let mut parts = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        parts.push(segment);
+    }
+    let candidate = parts.join("/");
+    if candidate.is_empty() {
+        return Err(ApiError::new(400, "引用文件路径无效"));
+    }
+    if !crate::workspace::safe_relative_path(&candidate) {
+        return Err(ApiError::new(400, "引用文件路径超出工作区安全范围"));
+    }
+    Ok(candidate)
+}
+
+fn has_forbidden_control(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() || c == '\u{7f}' || c == '\u{200b}')
+}
+
+fn sanitize_single_line(text: &str, max_chars: usize) -> String {
+    let collapsed: String = text
+        .replace('\u{200b}', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed.chars().take(max_chars).collect()
+}
+
+fn clean_quote_body(raw: &str) -> String {
+    let normalized = normalize_newlines(&raw.replace('\u{200b}', ""));
+    let trimmed_lines = normalized.trim_matches('\n');
+    trimmed_lines.trim_end().to_owned()
+}
+
+/// 组装「引用在前、提问在后」零私有标签纯净自然 Markdown，并记录每段 0-based 行号区间与内容哈希。
+pub(crate) fn assemble_message(
+    raw_prompt: &str,
+    quotes: Vec<QuotedReferenceInput>,
+    client_user_message_id: Option<String>,
+) -> Result<AssembledMessage, ApiError> {
+    if quotes.is_empty() {
+        return Err(ApiError::new(400, "引用列表不能为空"));
+    }
+    let pure_prompt = normalize_for_hash(raw_prompt);
+    // 用户定稿（2026-12-08）：首期斜杠命令禁止携带引用，防止触发 /goal 改写或 AGY input_receipt 退化。
+    if pure_prompt.starts_with('/') {
+        return Err(ApiError::new(400, "斜杠命令暂不支持携带引用内容"));
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut summaries: Vec<QuoteSummary> = Vec::with_capacity(quotes.len());
+    let mut workspace_file_paths: Vec<(String, String, bool)> = Vec::new();
+    let mut seen_workspace_paths: HashSet<String> = HashSet::new();
+
+    for quote in &quotes {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        let mut normalized_quote = quote.clone();
+        normalized_quote.text = clean_quote_body(&quote.text);
+        let start_line = lines.len();
+        let block_lines = format_quote_block(&normalized_quote);
+        lines.extend(block_lines);
+        let end_line = lines.len();
+
+        if normalized_quote.kind == "workspaceFile"
+            && let Some(path) = normalized_quote.path.as_deref()
+            && seen_workspace_paths.insert(path.to_owned())
+        {
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path)
+                .to_owned();
+            let is_dir = normalized_quote.file_kind.as_deref() == Some("folder");
+            workspace_file_paths.push((name, path.to_owned(), is_dir));
+        }
+
+        summaries.push(QuoteSummary {
+            id: normalized_quote.id.clone(),
+            kind: normalized_quote.kind.clone(),
+            role: normalized_quote.role.clone(),
+            label: Some(resolve_display_label(&normalized_quote)),
+            source_message_id: normalized_quote.source_message_id.clone(),
+            source_thread_id: normalized_quote.source_thread_id.clone(),
+            path: normalized_quote.path.clone(),
+            line_start: normalized_quote.line_start,
+            line_end: normalized_quote.line_end,
+            language: normalized_quote.language.clone(),
+            section: normalized_quote.section.clone(),
+            repository: normalized_quote.repository.clone(),
+            location: normalized_quote.location.clone(),
+            file_kind: normalized_quote.file_kind.clone(),
+            resolved_path: None,
+            preview: build_preview(&normalized_quote),
+            line_range: [start_line, end_line],
+        });
+    }
+
+    let prompt_line_range = if !pure_prompt.is_empty() {
+        lines.push(String::new());
+        let start_line = lines.len();
+        lines.extend(pure_prompt.split('\n').map(str::to_owned));
+        let end_line = lines.len();
+        Some([start_line, end_line])
+    } else {
+        None
+    };
+
+    let assembled = lines.join("\n");
+    if assembled.len() > MAX_ASSEMBLED_PROMPT_BYTES {
+        return Err(ApiError::new(
+            400,
+            "包含引用后的消息总长度超过 128 KiB，请缩减引用或正文内容",
+        ));
+    }
+    let normalized_hash = sha256_hex(&normalize_for_hash(&assembled));
+    let entry = MessageQuoteEntry {
+        hash: normalized_hash,
+        client_user_message_id,
+        prompt_line_range,
+        quotes: summaries,
+        updated_at_ms: crate::now_ms(),
+    };
+
+    Ok(AssembledMessage {
+        assembled_prompt: assembled,
+        pure_prompt,
+        quotes,
+        entry,
+        workspace_file_paths,
+    })
+}
+
+fn format_quote_block(quote: &QuotedReferenceInput) -> Vec<String> {
+    match quote.kind.as_str() {
+        "workspaceFile" => {
+            let path = quote.path.as_deref().unwrap_or("");
+            let prefix = if quote.file_kind.as_deref() == Some("folder") {
+                "引用目录"
+            } else {
+                "引用文件"
+            };
+            vec![format!("{prefix}：`{path}`")]
+        }
+        "file" => {
+            let header = format_path_location_header(quote, false);
+            let mut out = vec![header];
+            out.extend(format_fenced_code(
+                &quote.text,
+                quote.language.as_deref().unwrap_or(""),
+            ));
+            out
+        }
+        "diff" => {
+            let header = format_path_location_header(quote, true);
+            let mut out = vec![header];
+            out.extend(format_fenced_code(&quote.text, "diff"));
+            out
+        }
+        "doc" => {
+            let path = quote.path.as_deref().unwrap_or("");
+            let header = match quote.location.as_deref() {
+                Some(loc) if !loc.is_empty() => format!("`{path} · {loc}`"),
+                _ => format!("`{path}`"),
+            };
+            let mut out = vec![header];
+            out.extend(format_blockquote(&quote.text, None));
+            out
+        }
+        "code" => {
+            let mut out = Vec::new();
+            if let Some(tag) = short_role_tag(quote.role.as_deref()) {
+                out.push(format!("> {tag} 代码片段"));
+            }
+            out.extend(format_fenced_code(
+                &quote.text,
+                quote.language.as_deref().unwrap_or(""),
+            ));
+            out
+        }
+        _ => {
+            // message：使用极短内联来源标头（如 `> [AI] 摘录首句`），兼顾多源混引角色辨识与 AGY /rewind 首行指纹差异度。
+            let tag = short_role_tag(quote.role.as_deref());
+            format_blockquote(&quote.text, tag)
+        }
+    }
+}
+
+fn short_role_tag(role: Option<&str>) -> Option<&'static str> {
+    match role {
+        Some("assistant") => Some("[AI]"),
+        Some("user") => Some("[我]"),
+        Some("thinking") => Some("[思考]"),
+        Some("tool") => Some("[输出]"),
+        Some("error") => Some("[错误]"),
+        _ => None,
+    }
+}
+
+fn format_path_location_header(quote: &QuotedReferenceInput, is_diff: bool) -> String {
+    let path = quote.path.as_deref().unwrap_or("");
+    let line_part = match (quote.line_start, quote.line_end) {
+        (Some(start), Some(end)) if end > start => format!(":L{start}-L{end}"),
+        (Some(start), _) => format!(":L{start}"),
+        _ => String::new(),
+    };
+    if is_diff {
+        match quote.section.as_deref() {
+            Some(section) if !section.is_empty() => format!("`{path}{line_part} (Diff · {section})`"),
+            _ => format!("`{path}{line_part} (Diff)`"),
+        }
+    } else {
+        format!("`{path}{line_part}`")
+    }
+}
+
+/// 自适应反引号围栏：长度始终大于正文中出现的最长连续反引号（最少 3 个），防止嵌套 Markdown 代码块提前闭合。
+fn format_fenced_code(text: &str, language: &str) -> Vec<String> {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for byte in text.bytes() {
+        if byte == b'`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    let fence = "`".repeat(longest.max(2) + 1);
+    let mut lines = Vec::new();
+    if language.is_empty() {
+        lines.push(fence.clone());
+    } else {
+        lines.push(format!("{fence}{language}"));
+    }
+    lines.extend(text.split('\n').map(str::to_owned));
+    lines.push(fence);
+    lines
+}
+
+fn format_blockquote(text: &str, first_line_tag: Option<&str>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx == 0
+            && let Some(tag) = first_line_tag
+        {
+            if line.is_empty() {
+                lines.push(format!("> {tag}"));
+            } else {
+                lines.push(format!("> {tag} {line}"));
+            }
+        } else if line.is_empty() {
+            lines.push(">".into());
+        } else {
+            lines.push(format!("> {line}"));
+        }
+    }
+    lines
+}
+
+fn resolve_display_label(quote: &QuotedReferenceInput) -> String {
+    if let Some(label) = quote.label.as_deref().filter(|s| !s.trim().is_empty()) {
+        return label.to_owned();
+    }
+    if let Some(path) = quote.path.as_deref() {
+        let base = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path);
+        return match quote.kind.as_str() {
+            "workspaceFile" => base.to_owned(),
+            "diff" => match (quote.line_start, quote.line_end) {
+                (Some(s), Some(e)) if e > s => format!("± {base}:L{s}-L{e}"),
+                (Some(s), _) => format!("± {base}:L{s}"),
+                _ => format!("± {base}"),
+            },
+            "file" => match (quote.line_start, quote.line_end) {
+                (Some(s), Some(e)) if e > s => format!("{base}:L{s}-L{e}"),
+                (Some(s), _) => format!("{base}:L{s}"),
+                _ => base.to_owned(),
+            },
+            "doc" => match quote.location.as_deref() {
+                Some(loc) if !loc.is_empty() => format!("{base} · {loc}"),
+                _ => base.to_owned(),
+            },
+            _ => base.to_owned(),
+        };
+    }
+    match quote.role.as_deref() {
+        Some("assistant") => {
+            if quote.kind == "code" {
+                "AI 代码".into()
+            } else {
+                "AI 回复".into()
+            }
+        }
+        Some("user") => "我的消息".into(),
+        Some("thinking") => "思考过程".into(),
+        Some("tool") => "命令输出".into(),
+        Some("error") => "错误详情".into(),
+        _ => {
+            if quote.kind == "code" {
+                "代码片段".into()
+            } else {
+                "引用内容".into()
+            }
+        }
+    }
+}
+
+fn build_preview(quote: &QuotedReferenceInput) -> String {
+    if quote.kind == "workspaceFile" {
+        return quote.path.clone().unwrap_or_default();
+    }
+    sanitize_single_line(&quote.text, MAX_PREVIEW_CHARS)
+}
+
+/// 生成供会话默认标题（侧边 15 字 / Claude 30 字 / AGY 36 字）使用的纯净文本：
+/// 纯提问非空时直接返回纯提问；仅引用无提问（方案 B）时回退取首条引用摘要，避免首行 `> [AI]` 污染标题。
+pub(crate) fn default_title_source(pure_prompt: &str, quotes: &[QuotedReferenceInput]) -> String {
+    let trimmed = pure_prompt.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    let Some(first) = quotes.first() else {
+        return String::new();
+    };
+    if first.kind == "workspaceFile" {
+        return resolve_display_label(first);
+    }
+    let snippet = sanitize_single_line(&first.text, 80);
+    if !snippet.is_empty() {
+        if let Some(path) = first.path.as_deref() {
+            let base = Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path);
+            return format!("{base} {snippet}");
+        }
+        return snippet;
+    }
+    resolve_display_label(first)
+}
+
+/// 生成供 AI 自动命名使用的文本：纯提问置于最前（避免被 `FIRST_INPUT_CHARS = 2000` 截断），
+/// 末尾附极简引用出处摘要；空正文仅引用时取首条引用摘要。
+pub(crate) fn naming_prompt_source(pure_prompt: &str, quotes: &[QuotedReferenceInput]) -> String {
+    let trimmed = pure_prompt.trim();
+    if trimmed.is_empty() {
+        return default_title_source(pure_prompt, quotes);
+    }
+    if quotes.is_empty() {
+        return trimmed.to_owned();
+    }
+    let labels: Vec<String> = quotes
+        .iter()
+        .take(3)
+        .map(resolve_display_label)
+        .collect();
+    format!("{trimmed}\n[引用：{}]", labels.join("、"))
+}
+
+fn naming_prompt_from_summaries(pure_prompt: &str, summaries: &[QuoteSummary]) -> String {
+    let trimmed = pure_prompt.trim();
+    if trimmed.is_empty() {
+        let Some(first) = summaries.first() else {
+            return String::new();
+        };
+        let label = first
+            .label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(first.path.as_deref().unwrap_or("引用内容"));
+        if first.kind == "workspaceFile" {
+            return label.to_owned();
+        }
+        let snippet = sanitize_single_line(&first.preview, 80);
+        if !snippet.is_empty() {
+            if let Some(path) = first.path.as_deref() {
+                let base = Path::new(path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(path);
+                return format!("{base} {snippet}");
+            }
+            return snippet;
+        }
+        return label.to_owned();
+    }
+    if summaries.is_empty() {
+        return trimmed.to_owned();
+    }
+    let labels: Vec<String> = summaries
+        .iter()
+        .take(3)
+        .map(|s| {
+            s.label
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    s.path
+                        .as_deref()
+                        .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+                        .unwrap_or("引用内容")
+                        .to_owned()
+                })
+        })
+        .collect();
+    format!("{trimmed}\n[引用：{}]", labels.join("、"))
+}
+
+/// 判断会话当前标题是否仍是“由首条消息（含引用前置）派生的未手动修改默认标题”，
+/// 供 Codex 侧边（15 字）、Claude（30 字）与 Antigravity（36 字）自动命名判断是否可覆盖默认标题。
+pub(crate) fn matches_default_title(title: &str, raw_first: &str, max_chars: usize) -> bool {
+    if title.is_empty() || raw_first.is_empty() {
+        return false;
+    }
+    let clip = |s: &str| -> String {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(max_chars)
+            .collect()
+    };
+    // 先剥离尾端 `input_files` 桥接附件列表（与 `attach_item` 一致），避免「引用 + 上传文件 + 短提问」误判为自定义标题。
+    let raw_without_files = strip_trailing_input_files(raw_first);
+    if title == clip(raw_first) || title == clip(&raw_without_files) {
+        return true;
+    }
+    let mut normalized = normalize_for_hash(&raw_without_files);
+    // 兼容 `naming_prompt_source` 末尾追加的 `\n[引用：...]` 摘要，避免干扰纯提问比对。
+    if let Some((head, tail)) = normalized.rsplit_once('\n')
+        && tail.starts_with("[引用：")
+        && tail.ends_with(']')
+    {
+        let stripped_head = head.trim();
+        if !stripped_head.is_empty() {
+            if title == clip(stripped_head) {
+                return true;
+            }
+            normalized = stripped_head.to_owned();
+        }
+    }
+
+    // 按实际组装语法逐块跳过顶部引用块，精准还原多段落或反引号/引用符开头的纯提问正文，
+    // 以及无正文纯引用时首条引用块派生的默认标题候选。
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let mut idx = 0usize;
+    let mut consumed_any_quote = false;
+    let mut first_quote_candidates: Vec<String> = Vec::new();
+    while idx < lines.len() {
+        while idx < lines.len() && lines[idx].trim().is_empty() {
+            idx += 1;
+        }
+        if idx >= lines.len() {
+            break;
+        }
+        let Some((next_idx, candidates)) = parse_leading_quote_block(&lines, idx) else {
+            break;
+        };
+        if !consumed_any_quote {
+            first_quote_candidates = candidates;
+        }
+        consumed_any_quote = true;
+        idx = next_idx;
+        if idx < lines.len() && !lines[idx].trim().is_empty() {
+            break;
+        }
+    }
+    if consumed_any_quote {
+        while idx < lines.len() && lines[idx].trim().is_empty() {
+            idx += 1;
+        }
+        if idx < lines.len() {
+            let remaining = lines[idx..].join("\n");
+            if !remaining.trim().is_empty() && title == clip(&remaining) {
+                return true;
+            }
+        }
+        for candidate in first_quote_candidates {
+            if !candidate.is_empty() && title == clip(&candidate) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 识别并消费由 `format_quote_block` 生成的单个前置引用块，返回 `(块结束后的下一行索引, 仅引用模式默认标题候选)`。
+fn parse_leading_quote_block(lines: &[&str], start: usize) -> Option<(usize, Vec<String>)> {
+    let line = lines.get(start)?;
+    // 1. workspaceFile：`引用文件：`path`` 或 `引用目录：`path``
+    if let Some(rest) = line
+        .strip_prefix("引用文件：`")
+        .or_else(|| line.strip_prefix("引用目录：`"))
+        && let Some(path) = rest.strip_suffix('`')
+        && !path.is_empty()
+    {
+        let base = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path);
+        return Some((start + 1, vec![base.to_owned(), path.to_owned()]));
+    }
+
+    // 2. code（带角色提示行）：`> [角色] 代码片段` + 紧随反引号围栏
+    if let Some(rest) = line.strip_prefix("> ")
+        && rest.ends_with(" 代码片段")
+        && let Some((fence_end, body)) = consume_fenced_block(lines, start + 1)
+    {
+        let snippet = sanitize_single_line(&body, 80);
+        return Some((fence_end, vec![snippet, "代码片段".into(), "AI 代码".into()]));
+    }
+
+    // 3. file / diff / doc：头部反引号位置行 + 紧随围栏或 blockquote
+    if let Some(inner) = line.strip_prefix('`').and_then(|s| s.strip_suffix('`'))
+        && !inner.is_empty()
+        && !inner.starts_with('`')
+    {
+        let path_part = inner
+            .split(" · ")
+            .next()
+            .unwrap_or(inner)
+            .split(" (Diff")
+            .next()
+            .unwrap_or(inner);
+        let path_clean = path_part.split(":L").next().unwrap_or(path_part);
+        let base = Path::new(path_clean)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path_clean);
+        if let Some((fence_end, body)) = consume_fenced_block(lines, start + 1) {
+            let snippet = sanitize_single_line(&body, 80);
+            let mut candidates = Vec::new();
+            if !snippet.is_empty() {
+                candidates.push(format!("{base} {snippet}"));
+                candidates.push(snippet);
+            }
+            candidates.push(base.to_owned());
+            return Some((fence_end, candidates));
+        }
+        if let Some((quote_end, body)) = consume_blockquote(lines, start + 1) {
+            let snippet = sanitize_single_line(&body, 80);
+            let mut candidates = Vec::new();
+            if !snippet.is_empty() {
+                candidates.push(format!("{base} {snippet}"));
+                candidates.push(snippet);
+            }
+            candidates.push(base.to_owned());
+            return Some((quote_end, candidates));
+        }
+    }
+
+    // 4. 纯代码片段（无角色标头）
+    if let Some((fence_end, body)) = consume_fenced_block(lines, start) {
+        let snippet = sanitize_single_line(&body, 80);
+        return Some((fence_end, vec![snippet, "代码片段".into()]));
+    }
+
+    // 5. message：`> [角色] ...` 连续引用块
+    if let Some((quote_end, body)) = consume_blockquote(lines, start) {
+        let snippet = sanitize_single_line(&body, 80);
+        return Some((quote_end, vec![snippet]));
+    }
+
+    None
+}
+
+fn consume_fenced_block(lines: &[&str], start: usize) -> Option<(usize, String)> {
+    let opener = *lines.get(start)?;
+    let fence_len = opener.bytes().take_while(|&b| b == b'`').count();
+    if fence_len < 3 {
+        return None;
+    }
+    let closing = "`".repeat(fence_len);
+    let mut i = start + 1;
+    while i < lines.len() {
+        if lines[i] == closing {
+            return Some((i + 1, lines[start + 1..i].join("\n")));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn consume_blockquote(lines: &[&str], start: usize) -> Option<(usize, String)> {
+    let first = *lines.get(start)?;
+    if !first.starts_with('>') {
+        return None;
+    }
+    let mut i = start;
+    let mut stripped_lines = Vec::new();
+    while i < lines.len() && lines[i].starts_with('>') {
+        let mut content = lines[i].strip_prefix("> ").unwrap_or_else(|| lines[i].trim_start_matches('>'));
+        if i == start {
+            content = content
+                .strip_prefix("[AI]")
+                .or_else(|| content.strip_prefix("[我]"))
+                .or_else(|| content.strip_prefix("[思考]"))
+                .or_else(|| content.strip_prefix("[输出]"))
+                .or_else(|| content.strip_prefix("[错误]"))
+                .map(str::trim_start)
+                .unwrap_or(content);
+        }
+        stripped_lines.push(content);
+        i += 1;
+    }
+    Some((i, stripped_lines.join("\n")))
+}
+
+/// 供 `storage_upgrade::validate_domain` 核对 `Domain::QuoteReferences` 存储格式。
+pub(crate) fn validate_storage(value: &Value) -> anyhow::Result<()> {
+    let map = value.as_object().context("引用旁路记录必须是对象")?;
+    for (key, item) in map {
+        ensure!(!key.is_empty(), "引用旁路会话键不能为空");
+        let _: ThreadQuoteBucket =
+            serde_json::from_value(item.clone()).context("引用旁路记录格式无效，未启用新版")?;
+    }
+    Ok(())
+}
+
+/// 校验队列/草稿中的 `composerDraft.quotes` 轻量数组。
+pub(crate) fn validate_draft_quotes(value: &Value) -> Result<(), ApiError> {
+    parse_and_validate_quotes(value).map(|_| ())
+}
+
+/// 若对象包含合法的 `quotes`，返回规范化后的引用条数用于队列/定时摘要计数。
+pub(crate) fn quote_count(payload: &Value) -> usize {
+    payload["quotes"].as_array().map_or(0, Vec::len)
+}
+
+/// 写入供 Codex `inputs()` 消费的工作区原位整文件 mention（经工作区路径解析器校验后的真实路径）。
+/// 若本次无工作区整文件引用则显式清除旧字段，防止编辑态残留旧 mention。
+pub(crate) fn set_codex_workspace_mentions(payload: &mut Value, mentions: Vec<Value>) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    if mentions.is_empty() {
+        obj.remove("_workspaceMentions");
+        return;
+    }
+    obj.insert("_workspaceMentions".into(), Value::Array(mentions));
+}
+
+/// 将 `composerDraft` 内的 `quotes` 一并保留在持久化队列项上，便于前端队列条渲染引用角标。
+pub(crate) fn sanitize_quotes_for_storage(quotes: &[QuotedReferenceInput]) -> Value {
+    Value::Array(
+        quotes
+            .iter()
+            .filter_map(|q| serde_json::to_value(q).ok())
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn sample_message_quote(text: &str) -> QuotedReferenceInput {
+        QuotedReferenceInput {
+            id: "q1".into(),
+            kind: "message".into(),
+            role: Some("assistant".into()),
+            label: Some("AI 回复".into()),
+            source_message_id: Some("msg-1".into()),
+            source_thread_id: None,
+            path: None,
+            line_start: None,
+            line_end: None,
+            language: None,
+            section: None,
+            repository: None,
+            location: None,
+            file_kind: None,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn assembles_quote_before_prompt_with_adaptive_fence_and_line_ranges() {
+        let quotes = vec![
+            sample_message_quote("第一行内容\r\n第二行内容"),
+            QuotedReferenceInput {
+                id: "q2".into(),
+                kind: "file".into(),
+                role: None,
+                label: None,
+                source_message_id: None,
+                source_thread_id: None,
+                path: Some("src/lib.rs".into()),
+                line_start: Some(10),
+                line_end: Some(12),
+                language: Some("rust".into()),
+                section: None,
+                repository: None,
+                location: None,
+                file_kind: None,
+                text: "let fence = \"```\";\nprintln!(\"{fence}\");".into(),
+            },
+        ];
+        let assembled = assemble_message("请检查这两处逻辑", quotes, Some("cid-1".into())).unwrap();
+        // 引用在前、提问在后
+        assert!(assembled.assembled_prompt.starts_with("> [AI] 第一行内容\n> 第二行内容\n\n`src/lib.rs:L10-L12`\n````rust\n"));
+        assert!(assembled.assembled_prompt.ends_with("\n\n请检查这两处逻辑"));
+        // 含三反引号的内容自动升级为四反引号围栏
+        assert!(assembled.assembled_prompt.contains("````rust\nlet fence = \"```\";\nprintln!(\"{fence}\");\n````"));
+
+        let lines: Vec<&str> = assembled.assembled_prompt.split('\n').collect();
+        let q0_range = assembled.entry.quotes[0].line_range;
+        assert_eq!(lines[q0_range[0]..q0_range[1]], vec!["> [AI] 第一行内容", "> 第二行内容"]);
+        let pr = assembled.entry.prompt_line_range.unwrap();
+        assert_eq!(lines[pr[0]..pr[1]], vec!["请检查这两处逻辑"]);
+    }
+
+    #[test]
+    fn allows_empty_prompt_with_quotes_and_rejects_slash_commands_and_outside_paths() {
+        let assembled = assemble_message(
+            "   ",
+            vec![sample_message_quote("NullPointerException at line 42")],
+            None,
+        )
+        .unwrap();
+        assert_eq!(assembled.pure_prompt, "");
+        assert_eq!(assembled.entry.prompt_line_range, None);
+        assert_eq!(assembled.assembled_prompt, "> [AI] NullPointerException at line 42");
+        assert_eq!(
+            default_title_source(&assembled.pure_prompt, &assembled.quotes),
+            "NullPointerException at line 42"
+        );
+
+        let slash_err = assemble_message("/compact", vec![sample_message_quote("hi")], None);
+        assert!(slash_err.is_err());
+
+        assert!(validate_workspace_relative_path(r"C:\Users\junes\secret.txt").is_err());
+        assert!(validate_workspace_relative_path("/etc/passwd").is_err());
+        assert!(validate_workspace_relative_path("../outside.rs").is_err());
+        assert!(validate_workspace_relative_path(".git/config").is_err());
+        assert_eq!(
+            validate_workspace_relative_path(r".\crates\elves-harness\src\lib.rs").unwrap(),
+            "crates/elves-harness/src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn store_projects_user_and_steering_items_without_overwriting_display_text_and_supports_fork_and_delete() {
+        let dir = tempdir().unwrap();
+        let db = storage::Database::open(dir.path()).unwrap();
+        let store = QuoteStore::new(db);
+        let assembled = assemble_message(
+            "解释这个错误",
+            vec![sample_message_quote("lock poisoned\r\nretry failed")],
+            Some("client-99".into()),
+        )
+        .unwrap();
+        store.register("thread-a", assembled.entry.clone());
+
+        // 模拟 Claude 带图回读（lines().join("\n") 去 \r 尾换行）与旧 displayText 共存
+        let mut user_item = json!({
+            "type": "userMessage",
+            "id": "u1",
+            "clientUserMessageId": "client-99",
+            "displayText": "legacy-display-keep",
+            "content": [{"type": "text", "text": format!("{}\n", assembled.assembled_prompt)}]
+        });
+        store.attach_item(Some("thread-a"), &mut user_item);
+        // 绝不覆写旧前端消费的 displayText
+        assert_eq!(user_item["displayText"], "legacy-display-keep");
+        assert_eq!(user_item["quotePromptText"], "解释这个错误");
+        assert_eq!(user_item["quotedReferences"].as_array().unwrap().len(), 1);
+        assert_eq!(user_item["quotedReferences"][0]["label"], "AI 回复");
+
+        // 覆盖 Codex steeringUserMessage（input 字段）
+        let mut steer_item = json!({
+            "type": "steeringUserMessage",
+            "id": "s1",
+            "input": [{"type": "text", "text": assembled.assembled_prompt}]
+        });
+        store.attach_item(Some("thread-a"), &mut steer_item);
+        assert_eq!(steer_item["quotePromptText"], "解释这个错误");
+        assert_eq!(steer_item["quotedReferences"].as_array().unwrap().len(), 1);
+
+        // 分支浅拷贝到 thread-b 后删除 thread-a，thread-b 依然命中
+        store.copy_thread("thread-a", "thread-b");
+        store.remove_thread("thread-a");
+        let mut deleted_item = json!({
+            "type": "userMessage",
+            "content": [{"type": "text", "text": assembled.assembled_prompt}]
+        });
+        store.attach_item(Some("thread-a"), &mut deleted_item);
+        assert!(deleted_item.get("quotedReferences").is_none());
+
+        let mut forked_item = json!({
+            "type": "userMessage",
+            "content": [{"type": "text", "text": assembled.assembled_prompt}]
+        });
+        store.attach_item(Some("thread-b"), &mut forked_item);
+        assert_eq!(forked_item["quotePromptText"], "解释这个错误");
+    }
+
+    #[test]
+    fn enforces_count_and_char_limits() {
+        let too_many = json!(vec![sample_message_quote("a"); MAX_QUOTES + 1]);
+        assert!(parse_and_validate_quotes(&too_many).is_err());
+
+        let too_long_single = json!([sample_message_quote(&"x".repeat(MAX_SINGLE_QUOTE_CHARS + 1))]);
+        assert!(parse_and_validate_quotes(&too_long_single).is_err());
+
+        let too_long_total = json!([
+            sample_message_quote(&"a".repeat(4000)),
+            sample_message_quote(&"b".repeat(4000)),
+            sample_message_quote(&"c".repeat(4000)),
+            sample_message_quote("d"),
+        ]);
+        assert!(parse_and_validate_quotes(&too_long_total).is_err());
+    }
+
+    #[test]
+    fn pending_projection_is_read_only_and_never_cross_binds_existing_threads() {
+        let dir = tempdir().unwrap();
+        let db = storage::Database::open(dir.path()).unwrap();
+        let store = QuoteStore::new(db);
+        let assembled = assemble_message("请复查", vec![sample_message_quote("相同摘录")], Some("cid-new".into())).unwrap();
+
+        // 已存在的老会话先加载空桶
+        store.ensure_thread_loaded("old-thread");
+        // 新建会话在途暂存（thread_id = None）
+        store.stage_pending("cid-new", None, assembled.entry.clone());
+
+        // 老会话收到相同文本但不同 clientId 时，绝不能跨会话误绑 pending
+        let mut old_item = json!({
+            "type": "userMessage",
+            "content": [{"type": "text", "text": assembled.assembled_prompt}]
+        });
+        store.attach_item(Some("old-thread"), &mut old_item);
+        assert!(old_item.get("quotedReferences").is_none());
+
+        // 未落桶的新建会话收到首条实时事件时可纯内存只读投影，且不提前写盘
+        let mut new_item = json!({
+            "type": "userMessage",
+            "clientUserMessageId": "cid-new",
+            "content": [{"type": "text", "text": assembled.assembled_prompt}]
+        });
+        store.attach_item(Some("brand-new-thread"), &mut new_item);
+        assert_eq!(new_item["quotePromptText"], "请复查");
+        // 丢弃 pending 后再查 brand-new-thread 不会命中，说明 attach_item 没有私自落盘
+        store.discard_pending("cid-new");
+        let mut after_discard = json!({
+            "type": "userMessage",
+            "clientUserMessageId": "cid-new",
+            "content": [{"type": "text", "text": assembled.assembled_prompt}]
+        });
+        store.attach_item(Some("brand-new-thread"), &mut after_discard);
+        assert!(after_discard.get("quotedReferences").is_none());
+    }
+
+    #[test]
+    fn matches_default_title_handles_multiline_backtick_and_quote_only_first_messages() {
+        // 多段纯提问 + 以反引号开头
+        let multi = assemble_message(
+            "`foo()` 为什么报错？\n\n第二段继续补充说明",
+            vec![sample_message_quote("panic at foo")],
+            None,
+        )
+        .unwrap();
+        let expected_multi: String = "`foo()` 为什么报错？ 第二段继续补充说明".chars().take(30).collect();
+        assert!(matches_default_title(&expected_multi, &multi.assembled_prompt, 30));
+        // 经 naming_prompt_source 生成的带 `[引用：...]` 文本也能匹配
+        let naming = naming_prompt_source(&multi.pure_prompt, &multi.quotes);
+        assert!(matches_default_title(&expected_multi, &naming, 30));
+        // 手动修改后的自定义标题绝不误判为默认标题
+        assert!(!matches_default_title("用户手动起的标题", &multi.assembled_prompt, 30));
+
+        // 空正文仅引用 workspaceFile
+        let ws_only = assemble_message(
+            "",
+            vec![QuotedReferenceInput {
+                id: "q-ws".into(),
+                kind: "workspaceFile".into(),
+                role: None,
+                label: None,
+                source_message_id: None,
+                source_thread_id: None,
+                path: Some("crates/elves-harness/src/lib.rs".into()),
+                line_start: None,
+                line_end: None,
+                language: None,
+                section: None,
+                repository: None,
+                location: None,
+                file_kind: Some("file".into()),
+                text: String::new(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert!(matches_default_title("lib.rs", &ws_only.assembled_prompt, 36));
+
+        // 空正文仅引用文件片段
+        let file_only = assemble_message(
+            "",
+            vec![QuotedReferenceInput {
+                id: "q-f".into(),
+                kind: "file".into(),
+                role: None,
+                label: None,
+                source_message_id: None,
+                source_thread_id: None,
+                path: Some("src/main.rs".into()),
+                line_start: Some(1),
+                line_end: Some(2),
+                language: Some("rust".into()),
+                section: None,
+                repository: None,
+                location: None,
+                file_kind: None,
+                text: "fn main() {\n    println!(\"ok\");\n}".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        let default_file_title = default_title_source("", &file_only.quotes);
+        let clipped: String = default_file_title.chars().take(30).collect();
+        assert!(matches_default_title(&clipped, &file_only.assembled_prompt, 30));
+
+        // 回归 R2-03：超 2000 字长引用 + 短提问、以及引用 + 上传本地文件附件尾块，均须准确匹配默认标题。
+        let long_quote = assemble_message(
+            "帮我修复这个内存泄漏",
+            vec![sample_message_quote(&"长日志内容".repeat(600))],
+            None,
+        )
+        .unwrap();
+        assert!(long_quote.assembled_prompt.chars().count() > 2500);
+        assert!(matches_default_title(
+            "帮我修复这个内存泄漏",
+            &long_quote.assembled_prompt,
+            30
+        ));
+        let with_files_tail = format!(
+            "{}\n\n附加的本地文件和文件夹：\n\"report.log\"",
+            long_quote.assembled_prompt
+        );
+        assert!(matches_default_title(
+            "帮我修复这个内存泄漏",
+            &with_files_tail,
+            30
+        ));
+    }
+
+    #[test]
+    fn copy_thread_filtered_excludes_entries_after_fork_point_and_strips_internal_fields() {
+        let dir = tempdir().unwrap();
+        let db = storage::Database::open(dir.path()).unwrap();
+        let store = QuoteStore::new(db);
+        let m1 = assemble_message("问题一", vec![sample_message_quote("摘录一")], Some("c1".into())).unwrap();
+        let m2 = assemble_message("问题二", vec![sample_message_quote("摘录二")], Some("c2".into())).unwrap();
+        store.register("parent", m1.entry.clone());
+        store.register("parent", m2.entry.clone());
+
+        let mut keep = HashSet::new();
+        keep.insert(m1.entry.hash.clone());
+        store.copy_thread_filtered("parent", "forked", Some(&keep));
+
+        let mut item1 = json!({"type": "userMessage", "content": [{"type": "text", "text": m1.assembled_prompt}]});
+        let mut item2 = json!({"type": "userMessage", "content": [{"type": "text", "text": m2.assembled_prompt}]});
+        store.attach_item(Some("forked"), &mut item1);
+        store.attach_item(Some("forked"), &mut item2);
+        assert!(item1.get("quotedReferences").is_some());
+        assert!(item2.get("quotedReferences").is_none());
+
+        let mut payload = json!({
+            "text": "hi",
+            "_workspaceMentions": [{"path": "/etc/passwd"}],
+            "_previousQuoteWorkspacePaths": ["a"],
+            "_quoteTitleSource": "spoof",
+            "_quoteNamingSource": "spoof",
+            "_namingInput": "spoof",
+            "_queueEditFingerprint": "spoof"
+        });
+        strip_internal_fields(&mut payload);
+        assert!(payload.get("_workspaceMentions").is_none());
+        assert!(payload.get("_previousQuoteWorkspacePaths").is_none());
+        assert!(payload.get("_quoteTitleSource").is_none());
+        assert!(payload.get("_quoteNamingSource").is_none());
+        assert!(payload.get("_namingInput").is_none());
+        assert!(payload.get("_queueEditFingerprint").is_none());
+        assert_eq!(payload["text"], "hi");
+    }
+
+    #[test]
+    fn r3_architecture_regression_path_safety_naming_source_resolved_path_and_queue_edit() {
+        // R3-A01：严格复用 workspace::safe_relative_path，拦截 ./C:/...、FILE:///...、NTFS ADS 与 .git. 尾随点绕过
+        for bad in [
+            "./C:/Users/victim/.ssh/id_rsa",
+            r".\C:\Windows\win.ini",
+            "./C:secret.txt",
+            "FILE:///etc/passwd",
+            "file:///etc/passwd",
+            ".git./config",
+            "src/foo.rs ",
+            "src/foo:stream",
+        ] {
+            assert!(
+                validate_workspace_relative_path(bad).is_err(),
+                "非法路径必须被拒绝: {bad}"
+            );
+        }
+        assert_eq!(
+            validate_workspace_relative_path("./src/app.rs").unwrap(),
+            "src/app.rs"
+        );
+
+        // R3-A02 & R3-A05：长引用（> 2500 字）通过 QuoteStore 单源还原纯提问置前命名文本，且落盘 resolved_path 单一真源
+        let dir = tempdir().unwrap();
+        let db = storage::Database::open(dir.path()).unwrap();
+        let store = QuoteStore::new(db);
+        let mut assembled = assemble_message(
+            "帮我修复登录超时重连 bug",
+            vec![
+                sample_message_quote(&"长输出日志".repeat(600)),
+                QuotedReferenceInput {
+                    id: "q-ws-link".into(),
+                    kind: "workspaceFile".into(),
+                    role: None,
+                    label: None,
+                    source_message_id: None,
+                    source_thread_id: None,
+                    path: Some("src/alias.rs".into()),
+                    line_start: None,
+                    line_end: None,
+                    language: None,
+                    section: None,
+                    repository: None,
+                    location: None,
+                    file_kind: Some("file".into()),
+                    text: String::new(),
+                },
+            ],
+            Some("cid-r3".into()),
+        )
+        .unwrap();
+        let mut resolved_map = HashMap::new();
+        resolved_map.insert("src/alias.rs".into(), r"E:\repo\real\impl.rs".into());
+        assembled.attach_resolved_workspace_paths(&resolved_map);
+        store.register("thread-r3", assembled.entry.clone());
+
+        let sanitized = store
+            .naming_prompt_for_message("thread-r3", &assembled.assembled_prompt, 2000)
+            .expect("带长引用的首条消息必须命中 QuoteStore 还原纯提问置前命名源");
+        assert!(sanitized.starts_with("帮我修复登录超时重连 bug\n[引用："));
+        // 普通以 `>` 开头但不属于 QuoteStore 的消息返回 None，绝不误伤
+        assert!(
+            store
+                .naming_prompt_for_message("thread-r3", "> 普通引用块\n\n正常问题", 2000)
+                .is_none()
+        );
+
+        let (resolved_targets, legacy_rels) = store.workspace_file_targets_for_thread("thread-r3");
+        assert_eq!(resolved_targets, vec![r"E:\repo\real\impl.rs".to_owned()]);
+        assert!(legacy_rels.is_empty());
+
+        // R3-A03：editQueued 省略顶层 quotes 仅传 composerDraft.quotes 必须报错；旧版省略两者编辑含引用消息必须报 409
+        let original = json!({
+            "prompt": assembled.assembled_prompt,
+            "quotes": [{"id": "q1", "kind": "message", "role": "assistant", "text": "旧引用"}],
+            "_workspaceMentions": [{"name": "alias.rs", "path": r"E:\repo\real\impl.rs"}]
+        });
+        let spoof_draft_only = json!({
+            "prompt": "/compact",
+            "composerDraft": {
+                "text": "/compact",
+                "skills": [],
+                "quotes": [{"id": "q1", "kind": "message", "role": "assistant", "text": "偷渡引用"}]
+            }
+        });
+        assert!(crate::queue_input::edit_content(&original, &spoof_draft_only, false).is_err());
+
+        let legacy_no_quotes = json!({ "prompt": "仅改文字" });
+        let legacy_err = crate::queue_input::edit_content(&original, &legacy_no_quotes, false).unwrap_err();
+        assert_eq!(
+            legacy_err.downcast_ref::<ApiError>().map(|e| e.code),
+            Some(409)
+        );
+        // A-02：旧版 queuedDraftEditing 客户端带 composerDraft 但不知 quotes 时也必须报 409，绝不静默清空引用
+        let legacy_with_draft = json!({
+            "prompt": "仅改文字",
+            "composerDraft": { "text": "仅改文字", "skills": [] }
+        });
+        let legacy_draft_err = crate::queue_input::edit_content(&original, &legacy_with_draft, false).unwrap_err();
+        assert_eq!(
+            legacy_draft_err.downcast_ref::<ApiError>().map(|e| e.code),
+            Some(409)
+        );
+        // A-03：任意写请求省略顶层 quotes 却偷渡非空 composerDraft.quotes 必须被 validate_draft 拒绝
+        assert!(crate::queue_input::validate_draft(&spoof_draft_only).is_err());
+    }
+}

@@ -16,12 +16,14 @@ import { composerPrompt, sameSkills, syncSelectedSkillsFromPrompt } from "./prom
 import { validSkillSelection } from "../conversation/pending-state.js";
 import { goalComposerAction, setSelectedGoal } from "../goal/state.js";
 import { editingQueuedMessage, queuedEdits, sanitizeQueuedEdit } from "../queue/state.js";
+import { sameQuotesList, serializeQuotesPayload } from "../quotes/model.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { threadEphemeralState } from "../session/thread-cache.js";
 
 export const drafts = new Map();
 export const skillDrafts = new Map();
 export const attachmentDrafts = new Map();
+export const quoteDrafts = new Map();
 export const goalDrafts = new Map();
 export const scheduledAtDrafts = new Map();
 export const scheduledMessageDrafts = new Map();
@@ -47,6 +49,7 @@ export function snapshotDraft() {
     text: promptEl?.value || "",
     skills: composerState.selectedSkills.map(skill => ({ ...skill })),
     attachments: att?.snapshot?.() || [],
+    quotes: (composerState.quotedReferences || []).map(entry => ({ ...entry })),
     goalMode: composerState.selectedGoal,
     scheduledAtMs: composerState.selectedScheduledAt,
     ...(scheduledMessageDrafts.has(draftKey()) ? { scheduledMessage: {
@@ -61,6 +64,7 @@ export function storedDraft(key) {
     text: drafts.get(key) || "",
     skills: skillDrafts.get(key) || [],
     attachments: attachmentDrafts.get(key) || [],
+    quotes: typeof quoteDrafts !== "undefined" ? (quoteDrafts.get(key) || []).map(entry => ({ ...entry })) : [],
     goalMode: goalDrafts.get(key) || null,
     scheduledAtMs: scheduledAtDrafts.get(key) || null,
     ...(scheduledMessageDrafts.has(key) ? { scheduledMessage: scheduledMessageDrafts.get(key) } : {}),
@@ -76,6 +80,11 @@ export function draftKeyBackend(key) {
 export function storeDraft(key, draft) {
   drafts.set(key, draft.text); skillDrafts.set(key, draft.skills || []);
   attachmentDrafts.set(key, draft.attachments || []);
+  const nextQuotes = Array.isArray(draft.quotes) ? draft.quotes.map(entry => ({ ...entry })) : [];
+  if (typeof quoteDrafts !== "undefined") {
+    if (nextQuotes.length) quoteDrafts.set(key, nextQuotes);
+    else quoteDrafts.delete(key);
+  }
   if (draft.goalMode) goalDrafts.set(key, draft.goalMode);
   else goalDrafts.delete(key);
   if (Number.isSafeInteger(draft.scheduledAtMs) && draft.scheduledAtMs > 0)
@@ -90,16 +99,18 @@ export function storeDraft(key, draft) {
   void persistInputDraft(key).catch(() => {});
 }
 export function deleteDraft(key) {
-  drafts.delete(key); skillDrafts.delete(key); attachmentDrafts.delete(key); goalDrafts.delete(key); scheduledAtDrafts.delete(key);
+  drafts.delete(key); skillDrafts.delete(key); attachmentDrafts.delete(key);
+  if (typeof quoteDrafts !== "undefined") quoteDrafts.delete(key);
+  goalDrafts.delete(key); scheduledAtDrafts.delete(key);
   scheduledMessageDrafts.delete(key);
   draftPermissionChoices.delete(key);
   void persistInputDraft(key, true).catch(() => {});
 }
 export function inputDraftEmpty(draft) {
-  return !draft?.text && !draft?.skills?.length && !draft?.attachments?.length && !draft?.goalMode
+  return !draft?.text && !draft?.skills?.length && !draft?.attachments?.length && !draft?.quotes?.length && !draft?.goalMode
     && !draft?.scheduledAtMs && !draft?.permissionMode;
 }
-// 供侧栏“状态优先”排序切离缓冲判断会话是否存在未发送草稿（含非空文本、Skill、附件、目标、定时及排队编辑草稿）。
+// 供侧栏“状态优先”排序切离缓冲判断会话是否存在未发送草稿（含非空文本、Skill、附件、引用、目标、定时及排队编辑草稿）。
 export function threadHasUnsentDraft(id) {
   if (typeof id !== "string" || !id) return false;
   if (queuedEdits.has(id)) return true;
@@ -108,6 +119,7 @@ export function threadHasUnsentDraft(id) {
   return !!(String(draft?.text || "").trim()
     || draft?.skills?.length
     || draft?.attachments?.length
+    || draft?.quotes?.length
     || draft?.goalMode
     || (Number.isSafeInteger(draft?.scheduledAtMs) && draft.scheduledAtMs > 0)
     || draft?.scheduledMessage);
@@ -182,6 +194,9 @@ export function rememberDraft() {
       || JSON.stringify(image.staged || null) !== JSON.stringify(previous.attachments[index]?.staged || null)
       || JSON.stringify(image.files || []) !== JSON.stringify(previous.attachments[index]?.files || [])
       || JSON.stringify(image.directories || []) !== JSON.stringify(previous.attachments[index]?.directories || []))
+    || !(typeof sameQuotesList === "function"
+      ? sameQuotesList(draft.quotes, previous.quotes)
+      : JSON.stringify(draft.quotes || []) === JSON.stringify(previous.quotes || []))
     || (draft.goalMode || null) !== (previous.goalMode || null)
     || (draft.scheduledAtMs || null) !== (previous.scheduledAtMs || null)
     || JSON.stringify(draft.scheduledMessage || null) !== JSON.stringify(previous.scheduledMessage || null)
@@ -248,6 +263,7 @@ export function rememberQueuedMessageEdit(required = false) {
   // 与普通草稿一样保存 Skill 位置；不能在重开时只恢复序列化文字。
   editingQueuedMessage.skills = activeSkills.map(skill => ({ ...skill }));
   editingQueuedMessage.attachments = att?.snapshot?.() || [];
+  editingQueuedMessage.quotes = (readMainComposerState().quotedReferences || []).map(entry => ({ ...entry }));
   persistQueuedEdits(required);
 }
 export function matchingDraft(draft, payload) {
@@ -256,10 +272,21 @@ export function matchingDraft(draft, payload) {
   const submitted = submittedDrafts.get(payload);
   const validDraftSkills = (draft.skills || [])
     .filter(skill => skill && (skill.path === undefined || Boolean(String(skill.path).trim())));
+  // 比对草稿与已提交载荷的引用时剔除随机生成的 `id`，防止回执核对因无意义临时 ID 漂移而误判为新改稿。
+  const serializeQuotes = list => (typeof serializeQuotesPayload === "function"
+    ? serializeQuotesPayload(list || [])
+    : (Array.isArray(list) ? list : [])
+  ).map(entry => {
+    if (!entry || typeof entry !== "object") return entry;
+    const { id: _ignoreId, ...rest } = entry;
+    return rest;
+  });
+  const quotesMatch = (left, right) => JSON.stringify(serializeQuotes(left)) === JSON.stringify(serializeQuotes(right));
   return (!submitted || draft.text === submitted.text
       && sameSkills(draft.skills || [], submitted.skills || [])
       && JSON.stringify((draft.skills || []).map(skill => skill._offset ?? 0))
         === JSON.stringify((submitted.skills || []).map(skill => skill._offset ?? 0))
+      && quotesMatch(draft.quotes, submitted.quotes)
       && (draft.goalMode || null) === (submitted.goalMode || null))
     && (!submitted || draft.scheduledMessage?.withdrawalId === submitted.scheduledMessage?.withdrawalId)
     && !!draft.goalMode === (payload.goalMode === true)
@@ -268,6 +295,7 @@ export function matchingDraft(draft, payload) {
     && (draft.permissionMode || "configured") === ((submitted || payload).permissionMode || "configured")
     && composerPrompt(draft.text, draft.skills, payload.goalMode === true) === payload.prompt
     && sameSkills(validDraftSkills, payload.skills || [])
+    && quotesMatch(draft.quotes, payload.quotes)
     && JSON.stringify((draft.attachments || []).filter(entry => ["inline", "staged-image"].includes(entry.kind))
       .map(({ name, mime, dataUrl, size, staged }) => staged ? { name, mime, size, staged } : { name, mime, dataUrl, size }))
       === JSON.stringify(payload.images || [])

@@ -1,0 +1,433 @@
+// OPT-011 多源引用数据模型与零私有标签纯净 Markdown 辅助层（纯逻辑、零 DOM 副作用）。
+// 用户定稿（2026-12-08）：
+// 1. 单条消息最多 5 条引用 / 单条摘录上限 4,000 字符 / 总引用上限 12,000 字符；
+// 2. 组装顺序坚持「引用在前、提问在后」（对齐主流 App 与长上下文近因效应），采用极短内联来源标头与自适应反引号围栏；
+// 3. 旁路仅存 0-based 行号区间与轻量预览（<1KB），前端按 lineRange 从原消息文本脱壳还原完整摘录供历史行内编辑重发；
+// 4. 仅工作区内相对路径允许带路径引用与原位整文件引用；项目外路径一概拒绝或降级纯文本。
+
+export const MAX_QUOTES = 5;
+export const MAX_SINGLE_QUOTE_CHARS = 4000;
+export const MAX_TOTAL_QUOTE_CHARS = 12000;
+export const MAX_QUOTE_PREVIEW_CHARS = 120;
+
+const VALID_KINDS = new Set(["message", "code", "file", "diff", "doc", "workspaceFile"]);
+const VALID_ROLES = new Set(["assistant", "user", "tool", "thinking", "error"]);
+const VALID_SECTIONS = new Set(["staged", "unstaged", "untracked"]);
+const PATH_BLOCK_PREFIX = "\n\n附加的本地文件和文件夹：\n";
+
+export function normalizeQuoteNewlines(text) {
+  return String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
+export function cleanQuoteBody(raw) {
+  return normalizeQuoteNewlines(String(raw ?? "").replace(/\u200b/g, ""))
+    .replace(/^\n+/, "")
+    .replace(/\n+$/, "")
+    .trimEnd();
+}
+
+export function sanitizeSingleLine(text, maxChars = MAX_QUOTE_PREVIEW_CHARS) {
+  const collapsed = String(text ?? "").replace(/\u200b/g, "").replace(/\s+/g, " ").trim();
+  return [...collapsed].slice(0, maxChars).join("");
+}
+
+export function normalizeWorkspaceRelativePath(raw) {
+  const value = String(raw ?? "");
+  if (!value || value.length > 1024) return "";
+  if (/[\x00-\x1f\x7f\u200b]/.test(value) || /^\s|\s$/.test(value)) return "";
+  // 与后端 workspace::safe_relative_path / quote_refs::validate_workspace_relative_path 保持单一安全口径：
+  // 禁止静默裁剪首尾空白，拦截前导斜杠、任何冒号（含盘符、大小写 file:、NTFS ADS）、..、.git 以及 Windows 尾随空格或点（如 .git.）。
+  if (value.startsWith("/") || value.startsWith("\\") || value.includes(":")) return "";
+  const parts = [];
+  for (const segment of value.replaceAll("\\", "/").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) return "";
+    parts.push(segment);
+  }
+  return parts.join("/");
+}
+
+/**
+ * 统一规范化工作区物理/mention 路径供前后端一致比对：
+ * 先将 `\\?\UNC\` / `//?/UNC/` 归一为 `//`，再剥离 `\\?\` / `//?/`，统一 `/` 并对 Windows 盘符与 UNC 忽略大小写。
+ */
+export function normalizeMentionPathForCompare(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  let stripped = trimmed;
+  if (/^(?:\\\\\?\\unc\\|\/\/\?\/unc\/)/i.test(stripped)) {
+    stripped = `//${stripped.slice(8)}`;
+  } else if (/^(?:\\\\\?\\|\/\/\?\/)/.test(stripped)) {
+    stripped = stripped.slice(4);
+  }
+  const unified = stripped.replaceAll("\\", "/").replace(/\/+$/, "");
+  return (/^[a-z]:(?:\/|$)/i.test(unified) || unified.startsWith("//")) ? unified.toLowerCase() : unified;
+}
+
+/**
+ * 判断原生 `UserInput::Mention` 是否归属于当前消息的 `workspaceFile` 工作区原位引用（单一去重真源，供气泡渲染与行内编辑共用）：
+ * 1. 优先命中后端随 QuoteSummary 下发的规范化 `resolvedPath`（100% 精准覆盖 Git 子目录、软链接文件本体与 WSL UNC）；
+ * 2. 兼容老历史记录无 `resolvedPath` 时，排除上传暂存目录后校验 `normPath` 剥离 `/${rel}` 得到的根前缀是否为 `cwd` 自身或其祖先目录（兼容 Git 子目录会话且不误删工作区外上传附件）。
+ */
+export function isMentionOwnedByWorkspaceQuotes(mentionPath, quotedRefs, threadCwd = "") {
+  const refs = Array.isArray(quotedRefs) ? quotedRefs : [];
+  const wsRefs = refs.filter(q => q?.kind === "workspaceFile" && typeof q.path === "string" && q.path.trim());
+  if (!wsRefs.length) return false;
+  const normPath = normalizeMentionPathForCompare(mentionPath);
+  if (!normPath) return false;
+  const isCaseInsensitive = /^[a-z]:(?:\/|$)/.test(normPath) || normPath.startsWith("//");
+  // 优先精确匹配后端经工作区严格校验后下发的权威 resolvedPath（必位于当前工作区内，避免误伤仓库内同名 input-files/ 目录）。
+  for (const q of wsRefs) {
+    if (typeof q.resolvedPath === "string" && q.resolvedPath.trim()) {
+      if (normalizeMentionPathForCompare(q.resolvedPath) === normPath) return true;
+    }
+  }
+  const isStagedUpload = /(?:^|\/)(?:staged-input-files|desktop-input-files|remote-input-files|input-files)(?:\/|$)/i.test(normPath);
+  if (isStagedUpload) return false;
+  const normCwd = normalizeMentionPathForCompare(threadCwd);
+  for (const q of wsRefs) {
+    // 已有后端权威 resolvedPath 的条目与兜底互斥（与 Rust 侧 workspace_file_targets_for_thread 一致），绝不误杀父目录同名文件或外部附件。
+    if (typeof q.resolvedPath === "string" && q.resolvedPath.trim()) continue;
+    const rel = q.path.trim().replaceAll("\\", "/").replace(/^\/+/, "");
+    if (!rel) continue;
+    const cmpRel = isCaseInsensitive ? rel.toLowerCase() : rel;
+    if (normCwd) {
+      if (normPath === `${normCwd}/${cmpRel}`) return true;
+      const suffix = `/${cmpRel}`;
+      if (normPath.endsWith(suffix)) {
+        const rootPrefix = normPath.slice(0, -suffix.length);
+        // 支持 Git 仓库子目录会话：工作区根 rootPrefix 可以是当前会话目录 normCwd 本身或其祖先目录。
+        if (rootPrefix && (normCwd === rootPrefix || normCwd.startsWith(`${rootPrefix}/`))) return true;
+      }
+    } else if (normPath === cmpRel || normPath.endsWith(`/${cmpRel}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function quoteBaseName(path) {
+  const clean = String(path || "").replaceAll("\\", "/").replace(/\/+$/, "");
+  return clean.split("/").at(-1) || clean;
+}
+
+export function quoteIconName(quote) {
+  switch (quote?.kind) {
+    case "workspaceFile":
+      return quote?.fileKind === "folder" ? "folder" : "document";
+    case "file":
+      return "code";
+    case "diff":
+      return "fileChange";
+    case "doc":
+      return "document";
+    case "code":
+      return "code";
+    default:
+      return "quote";
+  }
+}
+
+export function quoteRoleLabel(role, kind = "message") {
+  switch (role) {
+    case "assistant": return kind === "code" ? "AI 代码" : "AI 回复";
+    case "user": return "我的消息";
+    case "thinking": return "思考过程";
+    case "tool": return "命令输出";
+    case "error": return "错误详情";
+    default: return kind === "code" ? "代码片段" : "引用内容";
+  }
+}
+
+export function quoteShortLabel(quote) {
+  if (!quote || typeof quote !== "object") return "引用内容";
+  if (quote.path) {
+    const base = quoteBaseName(quote.path);
+    const lines = quote.lineStart
+      ? (quote.lineEnd && quote.lineEnd > quote.lineStart ? `:L${quote.lineStart}-L${quote.lineEnd}` : `:L${quote.lineStart}`)
+      : "";
+    if (quote.kind === "workspaceFile") return base;
+    if (quote.kind === "diff") return `± ${base}${lines}`;
+    if (quote.kind === "file") return `${base}${lines}`;
+    if (quote.kind === "doc") return quote.location ? `${base} · ${quote.location}` : base;
+    return `${base}${lines}`;
+  }
+  if (typeof quote.label === "string" && quote.label.trim()) return quote.label.trim();
+  return quoteRoleLabel(quote.role, quote.kind);
+}
+
+export function quotePreviewText(quote) {
+  if (!quote || typeof quote !== "object") return "";
+  if (typeof quote.preview === "string" && quote.preview.trim()) return quote.preview.trim();
+  if (quote.kind === "workspaceFile") return quote.path || "";
+  return sanitizeSingleLine(quote.text || "", MAX_QUOTE_PREVIEW_CHARS);
+}
+
+export function normalizeQuoteInput(raw, { generateId = () => `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` } = {}) {
+  if (!raw || typeof raw !== "object") return null;
+  let kind = VALID_KINDS.has(raw.kind) ? raw.kind : "message";
+  const path = raw.path ? normalizeWorkspaceRelativePath(raw.path) : "";
+  // 项目外路径无法安全归一化时自动降级为纯文本/代码片段引用（绝不携带绝对路径）。
+  if (["file", "diff", "doc"].includes(kind) && !path) {
+    kind = kind === "doc" ? "message" : "code";
+  }
+  if (kind === "workspaceFile" && !path) return null;
+
+  const text = cleanQuoteBody(raw.text || "");
+  if (kind !== "workspaceFile" && !text) return null;
+
+  const role = VALID_ROLES.has(raw.role) ? raw.role : undefined;
+  const lineStart = Number.isInteger(raw.lineStart) && raw.lineStart >= 1 ? raw.lineStart : undefined;
+  const lineEnd = Number.isInteger(raw.lineEnd) && raw.lineEnd >= (lineStart || 1) ? raw.lineEnd : lineStart;
+  const language = typeof raw.language === "string"
+    ? raw.language.trim().replace(/[^a-zA-Z0-9_+#.-]/g, "").slice(0, 48) : "";
+  const section = VALID_SECTIONS.has(raw.section) ? raw.section : undefined;
+  const repository = raw.repository ? normalizeWorkspaceRelativePath(raw.repository) : "";
+  const location = typeof raw.location === "string" ? sanitizeSingleLine(raw.location, 120) : "";
+  const fileKind = raw.fileKind === "folder" || raw.fileKind === "file" ? raw.fileKind : undefined;
+  const id = typeof raw.id === "string" && raw.id.trim() && raw.id.length <= 120 ? raw.id.trim() : generateId();
+  const sourceMessageId = typeof raw.sourceMessageId === "string" && raw.sourceMessageId.trim() && raw.sourceMessageId.length <= 160
+    ? raw.sourceMessageId.trim() : undefined;
+  const sourceThreadId = typeof raw.sourceThreadId === "string" && raw.sourceThreadId.trim() && raw.sourceThreadId.length <= 160
+    ? raw.sourceThreadId.trim() : undefined;
+
+  const normalized = {
+    id,
+    kind,
+    ...(role ? { role } : {}),
+    ...(sourceMessageId ? { sourceMessageId } : {}),
+    ...(sourceThreadId ? { sourceThreadId } : {}),
+    ...(path ? { path } : {}),
+    ...(lineStart ? { lineStart } : {}),
+    ...(lineEnd && lineStart ? { lineEnd } : {}),
+    ...(language ? { language } : {}),
+    ...(section ? { section } : {}),
+    ...(repository ? { repository } : {}),
+    ...(location ? { location } : {}),
+    ...(fileKind ? { fileKind } : {}),
+    text
+  };
+  const label = typeof raw.label === "string" && raw.label.trim()
+    ? sanitizeSingleLine(raw.label, 120)
+    : quoteShortLabel(normalized);
+  if (label) normalized.label = label;
+  normalized.preview = quotePreviewText({ ...normalized, preview: raw.preview });
+  return normalized;
+}
+
+export function sameQuoteSignature(a, b) {
+  if (!a || !b) return false;
+  if (a.kind !== b.kind) return false;
+  if ((a.path || "") !== (b.path || "")) return false;
+  if ((a.section || "") !== (b.section || "")) return false;
+  if ((a.lineStart || 0) !== (b.lineStart || 0) || (a.lineEnd || 0) !== (b.lineEnd || 0)) return false;
+  if ((a.sourceMessageId || "") !== (b.sourceMessageId || "")) return false;
+  return cleanQuoteBody(a.text || "") === cleanQuoteBody(b.text || "");
+}
+
+export function totalQuoteChars(list) {
+  let total = 0;
+  for (const item of list || []) {
+    total += [...String(item?.text || "")].length;
+  }
+  return total;
+}
+
+export function addQuoteToList(existing, raw, options = {}) {
+  const list = Array.isArray(existing) ? existing.map(item => ({ ...item })) : [];
+  const next = normalizeQuoteInput(raw, options);
+  if (!next) return { ok: false, quotes: list, duplicate: false, error: "所选内容为空或不支持引用" };
+  if (list.some(item => sameQuoteSignature(item, next))) {
+    return { ok: false, quotes: list, duplicate: true, error: "已引用过相同内容" };
+  }
+  if (list.length >= MAX_QUOTES) {
+    return { ok: false, quotes: list, duplicate: false, error: `单条消息最多引用 ${MAX_QUOTES} 处内容` };
+  }
+  const charCount = [...next.text].length;
+  if (charCount > MAX_SINGLE_QUOTE_CHARS) {
+    return { ok: false, quotes: list, duplicate: false, error: `单条引用不能超过 ${MAX_SINGLE_QUOTE_CHARS} 字符` };
+  }
+  if (totalQuoteChars(list) + charCount > MAX_TOTAL_QUOTE_CHARS) {
+    return { ok: false, quotes: list, duplicate: false, error: `引用内容总长度不能超过 ${MAX_TOTAL_QUOTE_CHARS} 字符` };
+  }
+  return { ok: true, quotes: [...list, next], quote: next, duplicate: false, error: "" };
+}
+
+export function sameQuotesList(a, b) {
+  const left = Array.isArray(a) ? a : [];
+  const right = Array.isArray(b) ? b : [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (!sameQuoteSignature(left[i], right[i]) || (left[i].id || "") !== (right[i].id || "")) return false;
+  }
+  return true;
+}
+
+export function serializeQuotesPayload(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  const out = [];
+  for (const raw of list) {
+    const normalized = normalizeQuoteInput(raw);
+    if (!normalized) continue;
+    const { preview: _preview, lineRange: _lineRange, ...payloadItem } = normalized;
+    out.push(payloadItem);
+  }
+  return out;
+}
+
+function shortRoleTag(role) {
+  switch (role) {
+    case "assistant": return "[AI]";
+    case "user": return "[我]";
+    case "thinking": return "[思考]";
+    case "tool": return "[输出]";
+    case "error": return "[错误]";
+    default: return "";
+  }
+}
+
+function adaptiveFence(text) {
+  let longest = 0, current = 0;
+  for (const ch of String(text || "")) {
+    if (ch === "`") {
+      current += 1;
+      if (current > longest) longest = current;
+    } else {
+      current = 0;
+    }
+  }
+  return "`".repeat(Math.max(2, longest) + 1);
+}
+
+function formatBlockquote(text, tag = "") {
+  return String(text || "").split("\n").map((line, index) => {
+    if (index === 0 && tag) return line ? `> ${tag} ${line}` : `> ${tag}`;
+    return line ? `> ${line}` : ">";
+  }).join("\n");
+}
+
+function formatPathHeader(quote, isDiff) {
+  const path = quote.path || "";
+  const lines = quote.lineStart
+    ? (quote.lineEnd && quote.lineEnd > quote.lineStart ? `:L${quote.lineStart}-L${quote.lineEnd}` : `:L${quote.lineStart}`)
+    : "";
+  if (isDiff) {
+    return quote.section ? `\`${path}${lines} (Diff · ${quote.section})\`` : `\`${path}${lines} (Diff)\``;
+  }
+  return `\`${path}${lines}\``;
+}
+
+export function formatQuoteBlockMarkdown(quote) {
+  if (!quote || typeof quote !== "object") return "";
+  const text = cleanQuoteBody(quote.text || "");
+  if (quote.kind === "workspaceFile") {
+    const prefix = quote.fileKind === "folder" ? "引用目录" : "引用文件";
+    return `${prefix}：\`${quote.path || ""}\``;
+  }
+  if (quote.kind === "file") {
+    const fence = adaptiveFence(text);
+    return `${formatPathHeader(quote, false)}\n${fence}${quote.language || ""}\n${text}\n${fence}`;
+  }
+  if (quote.kind === "diff") {
+    const fence = adaptiveFence(text);
+    return `${formatPathHeader(quote, true)}\n${fence}diff\n${text}\n${fence}`;
+  }
+  if (quote.kind === "doc") {
+    const header = quote.location ? `\`${quote.path || ""} · ${quote.location}\`` : `\`${quote.path || ""}\``;
+    return `${header}\n${formatBlockquote(text)}`;
+  }
+  if (quote.kind === "code") {
+    const fence = adaptiveFence(text);
+    const tag = shortRoleTag(quote.role);
+    const prefix = tag ? `> ${tag} 代码片段\n` : "";
+    return `${prefix}${fence}${quote.language || ""}\n${text}\n${fence}`;
+  }
+  return formatBlockquote(text, shortRoleTag(quote.role));
+}
+
+export function formatQuotesForCopy(quotes, promptText = "") {
+  const blocks = (Array.isArray(quotes) ? quotes : [])
+    .map(formatQuoteBlockMarkdown)
+    .filter(Boolean);
+  const cleanPrompt = normalizeQuoteNewlines(promptText).trim();
+  if (cleanPrompt) blocks.push(cleanPrompt);
+  return blocks.join("\n\n");
+}
+
+function stripTrailingInputFiles(raw) {
+  // 先归一化 \r\n 并剥离单个尾部换行，确保与 Rust `input_files::bridged_paths` 一致（防止 CRLF/单尾换行导致切行失败）。
+  const text = normalizeQuoteNewlines(raw).replace(/\n$/, "");
+  const index = text.lastIndexOf(PATH_BLOCK_PREFIX);
+  if (index < 0) return text;
+  const tail = text.slice(index + PATH_BLOCK_PREFIX.length);
+  const lines = tail.split("\n");
+  if (!lines.length || lines.length > 16) return text;
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line);
+      if (typeof parsed !== "string" || !parsed) return text;
+    } catch {
+      return text;
+    }
+  }
+  return text.slice(0, index);
+}
+
+function unwrapBlockquoteLines(lines, role) {
+  const tag = shortRoleTag(role);
+  return lines.map((line, index) => {
+    let stripped = line.startsWith("> ") ? line.slice(2) : (line.startsWith(">") ? line.slice(1) : line);
+    if (index === 0 && tag) {
+      if (stripped === tag) return "";
+      if (stripped.startsWith(`${tag} `)) stripped = stripped.slice(tag.length + 1);
+    }
+    return stripped;
+  }).join("\n");
+}
+
+function unwrapFencedLines(lines) {
+  if (lines.length < 2) return lines.join("\n");
+  const open = lines[0].match(/^(`{3,})/);
+  if (!open) return lines.join("\n");
+  const fence = open[1];
+  const endIndex = lines.at(-1) === fence ? lines.length - 1 : lines.length;
+  return lines.slice(1, endIndex).join("\n");
+}
+
+/**
+ * 零冗余还原：利用服务端旁路下发的 `quotedReferences[*].lineRange` 从原消息文本中无损切片并脱壳还原完整摘录，
+ * 供历史消息原地行内编辑（移除单条后重发）使用，避免旁路与内存缓存重复存储 12,000 字全文。
+ */
+export function extractEditableQuotesFromItem(item, rawItemText = "") {
+  const refs = Array.isArray(item?.quotedReferences) ? item.quotedReferences : [];
+  if (!refs.length) return [];
+  const body = normalizeQuoteNewlines(stripTrailingInputFiles(rawItemText)).trim();
+  const lines = body ? body.split("\n") : [];
+  const restored = [];
+  for (const ref of refs) {
+    if (!ref || typeof ref !== "object") continue;
+    let text = typeof ref.text === "string" && ref.text ? ref.text : "";
+    if (!text && ref.kind !== "workspaceFile" && Array.isArray(ref.lineRange) && ref.lineRange.length === 2) {
+      const [start, end] = ref.lineRange;
+      if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end > start && end <= lines.length) {
+        const slice = lines.slice(start, end);
+        if (ref.kind === "file" || ref.kind === "diff") {
+          text = unwrapFencedLines(slice.slice(1));
+        } else if (ref.kind === "doc") {
+          text = unwrapBlockquoteLines(slice.slice(1), "");
+        } else if (ref.kind === "code") {
+          const fenceStart = slice[0]?.startsWith("> ") ? 1 : 0;
+          text = unwrapFencedLines(slice.slice(fenceStart));
+        } else {
+          text = unwrapBlockquoteLines(slice, ref.role);
+        }
+      }
+    }
+    if (!text && ref.kind !== "workspaceFile") {
+      text = ref.preview || "";
+    }
+    const normalized = normalizeQuoteInput({ ...ref, text });
+    if (normalized) restored.push(normalized);
+  }
+  return restored;
+}

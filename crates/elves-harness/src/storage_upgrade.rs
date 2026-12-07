@@ -969,6 +969,7 @@ fn validate_domain(domain: Domain, value: &Value) -> anyhow::Result<()> {
         Domain::AccountProfiles => crate::account_profile::validate_accounts_storage(value),
         Domain::ApiProfiles => crate::account_profile::validate_apis_storage(value),
         Domain::ProfilePreferences => crate::account_profile::validate_preferences_storage(value),
+        Domain::QuoteReferences => crate::quote_refs::validate_storage(value),
     }
 }
 

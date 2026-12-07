@@ -45,6 +45,7 @@ impl CodexHarness {
                 } else {
                     super::super::conversation_naming::first_user_message(&turns)
                 };
+                let first_raw = super::super::conversation_naming::first_user_message_raw(&turns);
                 let default_side_title = first
                     .as_deref()
                     .map(super::super::conversation_naming::side_title_from_message);
@@ -52,6 +53,9 @@ impl CodexHarness {
                     name.trim().is_empty()
                         || name == "侧边聊天"
                         || default_side_title.as_deref() == Some(name.as_str())
+                        || first_raw.as_deref().or(first.as_deref()).is_some_and(|raw| {
+                            super::super::quote_refs::matches_default_title(&name, raw, 15)
+                        })
                 } else {
                     name.trim().is_empty()
                 };
@@ -65,6 +69,7 @@ impl CodexHarness {
                 let refresh = (!initial).then(|| super::super::conversation_naming::refresh_context(&turns));
                 Ok(json!({"title":thread["title"],"expectedName":name,"eligible":eligible,"titleSource":source,
                     "side":side,"firstUserMessage":if initial { first } else { None },
+                    "firstUserMessageRaw": first_raw,
                     "firstAssistantSummary":first_assistant_summary,
                     "messages":refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
                     "contextStats":refresh.as_ref().map(|ctx| ctx.stats_json())}))

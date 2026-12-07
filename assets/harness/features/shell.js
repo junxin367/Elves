@@ -47,6 +47,8 @@ import { createMainSessionPanelCallbacks } from "./conversation/history.js";
 import { syncMessagesEmptyState } from "./conversation/history-view.js";
 import { savePending } from "./conversation/pending-store.js";
 import { syncReceiptNotices } from "./conversation/receipt-context.js";
+import { closeQuotePreviewPopover } from "./quotes/render.js";
+import { dismissQuoteSelectionOverlays, syncMobileQuoteDock } from "./quotes/toolbar.js";
 import { syncReceiptSelection } from "./conversation/receipt-registry.js";
 import { welcomeNode } from "./conversation/selection-state.js";
 import { startNewChat } from "./conversation/selection.js";
@@ -401,6 +403,10 @@ export function shell() {
   mountMainNavigation({
     workspace,
     onConversationVisibility: visible => {
+      if (visible === false) {
+        if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
+        if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+      }
       notifyAllPanesWorkspaceVisibility(visible !== false);
       syncReceiptNotices();
       // 切离或切回主会话页时同步刷新侧栏状态优先焦点保位与切离缓冲计时。
@@ -456,7 +462,10 @@ export function shell() {
     renderSubagentIcon: item => createSubagentIcon(subagentName({ displayName: item.name })),
     openSubagent: (item, parentThreadId) => openRelatedThread(item, "subagent", parentThreadId)
       .catch(error => { notice(error.message, true); throw error; }),
-    onMobileOverlayChange: () => syncRelatedSessionLayout(),
+    onMobileOverlayChange: () => {
+      syncRelatedSessionLayout();
+      syncMobileQuoteDock();
+    },
     getContext: () => {
       const id = mainThreadId(), cur = mainThread(), isCreating = mainCreating();
       const subagentsAwaitingThread = Boolean(

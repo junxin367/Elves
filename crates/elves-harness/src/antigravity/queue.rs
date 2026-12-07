@@ -91,7 +91,9 @@ impl QueuedMessage {
                 "prompt": crate::queue_input::prompt(&self.payload),
                 "imageAttachments": images,
                 "fileAttachments": crate::queue_input::files(&self.payload),
-                "skills": self.payload["skills"], "composerDraft": self.payload["composerDraft"], "completeInput": true,
+                "skills": self.payload["skills"],
+                "quotes": self.payload["quotes"],
+                "composerDraft": self.payload["composerDraft"], "completeInput": true,
             },
             "submissionOptions": {
                 "clientUserMessageId": self.payload["clientUserMessageId"],

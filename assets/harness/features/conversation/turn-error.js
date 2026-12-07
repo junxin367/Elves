@@ -401,12 +401,15 @@ export function renderTurnErrorNotice(error, {
   nativeTexts = null,
   canRetry = false,
   retrying = false,
+  itemId = "",
   onRetry = null
 } = {}) {
   const parsed = parseTurnError(error, nativeTexts);
   const toneClass = parsed.tone === "warning" ? " tone-warning" : " tone-danger";
   const node = element("div", `turn-error-notice${toneClass}`);
   node.setAttribute("role", "alert");
+  const errorId = (typeof error?.id === "string" && error.id) || (typeof itemId === "string" && itemId) || "";
+  if (errorId) node.dataset.itemId = errorId;
   node.dataset.errorSignature = JSON.stringify([
     parsed.tone, parsed.displayCode, parsed.message, parsed.details, parsed.verbatim, !!canRetry, !!retrying
   ]);
@@ -471,6 +474,7 @@ export function renderActivityErrorItem(item, previous = null) {
     if (row === previous && row.dataset.errorSignature === signature) return row;
     row.className = `activity-error-row${toneClass}`;
     row.dataset.errorSignature = signature;
+    if (typeof item?.id === "string" && item.id) row.dataset.itemId = item.id;
     const mark = element("span", "activity-error-icon");
     mark.setAttribute("aria-hidden", "true");
     mark.append(icon("errorCircle"));
@@ -486,6 +490,7 @@ export function renderActivityErrorItem(item, previous = null) {
   if (details === previous && details.dataset.errorSignature === signature) return details;
   details.className = `activity-error-details${toneClass}`;
   details.dataset.errorSignature = signature;
+  if (typeof item?.id === "string" && item.id) details.dataset.itemId = item.id;
   const summary = element("summary", "activity-error-summary");
   const mark = element("span", "activity-error-icon");
   mark.setAttribute("aria-hidden", "true");

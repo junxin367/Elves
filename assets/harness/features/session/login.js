@@ -19,8 +19,10 @@ import { setApprovalSignature } from "../approval-state.js";
 import { resetNewChatBranch, setCreationProject } from "../composer/creation-state.js";
 import { clearPrivateInputs } from "../composer/draft-restore.js";
 import {
-  attachmentDrafts, drafts, goalDrafts, scheduledAtDrafts, scheduledMessageDrafts, skillDrafts
+  attachmentDrafts, drafts, goalDrafts, quoteDrafts, scheduledAtDrafts, scheduledMessageDrafts, skillDrafts
 } from "../composer/drafts.js";
+import { closeQuotePreviewPopover } from "../quotes/render.js";
+import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
 import { closeContextUsageTip } from "../composer/metrics.js";
 import {
   setModelDefaults, setModels, setModelsLoadedAt, setModelsPromise, setSelectedEffort,
@@ -78,6 +80,8 @@ export function showLogin() {
   workspaceOpenIn?.dispose(); setWorkspaceOpenIn(null);
   stopGoalLiveTimer();
   closePopup(); closeContextUsageTip();
+  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
+  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
   if (typeof closeActiveMediaPreviews === "function") closeActiveMediaPreviews();
   $("#goal-edit-dialog")?.close?.("cancel");
   $("#scheduled-send-dialog")?.close?.("cancel");
@@ -97,6 +101,7 @@ export function showLogin() {
   projectVisibleThreadCounts.clear(); collapsedSidebarSections.clear();
   setApprovalSignature(null);
   drafts.clear(); skillDrafts.clear(); attachmentDrafts.clear(); goalDrafts.clear();
+  if (typeof quoteDrafts !== "undefined") quoteDrafts.clear();
   scheduledAtDrafts.clear(); scheduledMessageDrafts.clear();
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); setSelectedModel(setSelectedEffort(""));
   setModels([]); setModelsPromise(null); setModelsLoadedAt(0); setSkillScope(""); setSkillChoices([]); setSkillLoading(null); setSkillLoadVersion(skillLoadVersion + 1);
@@ -367,6 +372,8 @@ function showNativeConnectionRecovery(error = null, working = false) {
   disposeMainNavigation();
   loginPageCleanup?.();
   closePopup();
+  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
+  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
   const page = element("div", "pair-page"), panel = element("main", "pair-panel");
   const heading = createPairHeading();
   const message = element("p", `pair-status ${error ? "error-text" : "muted"}`,
@@ -400,6 +407,8 @@ function recoverNativeAuthentication() {
   if (typeof workspaceOpenIn !== "undefined") { workspaceOpenIn?.dispose(); if (typeof setWorkspaceOpenIn === "function") setWorkspaceOpenIn(null); }
   if (typeof stopGoalLiveTimer === "function") stopGoalLiveTimer();
   if (typeof closeContextUsageTip === "function") closeContextUsageTip();
+  if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
+  if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
   if (typeof composerScroll !== "undefined") { composerScroll?.dispose(); if (typeof setComposerScroll === "function") setComposerScroll(null); }
   if (typeof taskPlanScroll !== "undefined") { taskPlanScroll?.dispose(); if (typeof setTaskPlanScroll === "function") setTaskPlanScroll(null); }
   if (typeof messagesWidthAnchor !== "undefined") { messagesWidthAnchor?.dispose(); if (typeof setMessagesWidthAnchor === "function") setMessagesWidthAnchor(null); }

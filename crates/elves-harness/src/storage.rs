@@ -110,10 +110,11 @@ pub(crate) enum Domain {
     AccountProfiles,
     ApiProfiles,
     ProfilePreferences,
+    QuoteReferences,
 }
 
 impl Domain {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::Codex,
         Self::Claude,
         Self::Antigravity,
@@ -130,6 +131,7 @@ impl Domain {
         Self::AccountProfiles,
         Self::ApiProfiles,
         Self::ProfilePreferences,
+        Self::QuoteReferences,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -150,6 +152,7 @@ impl Domain {
             Self::AccountProfiles => 13,
             Self::ApiProfiles => 14,
             Self::ProfilePreferences => 15,
+            Self::QuoteReferences => 16,
         }
     }
 
@@ -171,6 +174,7 @@ impl Domain {
             Self::AccountProfiles => "account-profile",
             Self::ApiProfiles => "api-profile",
             Self::ProfilePreferences => "profile-preference",
+            Self::QuoteReferences => "quote-references",
         }
     }
 
@@ -192,7 +196,8 @@ impl Domain {
             | Self::InstanceConnections
             | Self::AccountProfiles
             | Self::ApiProfiles
-            | Self::ProfilePreferences => return None,
+            | Self::ProfilePreferences
+            | Self::QuoteReferences => return None,
         })
     }
 
@@ -208,6 +213,7 @@ impl Domain {
                 | Self::AccountProfiles
                 | Self::ApiProfiles
                 | Self::ProfilePreferences
+                | Self::QuoteReferences
         )
     }
 
@@ -225,7 +231,8 @@ impl Domain {
             Self::SharedSettings => "shared_preferences",
             Self::InstancePreferences => "instance_preferences",
             Self::Naming => "naming_records",
-            Self::Claude | Self::Antigravity => "session_records",
+            // OPT-011 旁路引用索引复用既有 `session_records` 表（FORMAT = 1，不新增物理表）。
+            Self::Claude | Self::Antigravity | Self::QuoteReferences => "session_records",
             Self::Codex => match field {
                 "localProjects"
                 | "projectPins"

@@ -983,7 +983,13 @@ impl CodexHarness {
             .remember_owner(&id, &authorization.device.id);
         let mut first = payload.clone();
         first["threadId"] = json!(&id);
-        first["clientUserMessageId"] = json!(uuid::Uuid::new_v4().to_string());
+        // 保留调用方（及 OPT-011 旁路索引 pending_key）已提供的 clientUserMessageId，仅缺失时生成新 ID。
+        if first["clientUserMessageId"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        {
+            first["clientUserMessageId"] = json!(uuid::Uuid::new_v4().to_string());
+        }
         let sent = if payload["goalMode"] == true {
             self.set_goal(&id, &first, authorization).await
         } else {
@@ -1438,6 +1444,13 @@ impl CodexHarness {
                 response["messageId"] = json!(message_id);
                 response["message"] = data.edits[edit_id].original.view();
             } else {
+                if crate::quote_refs::has_quotes(&queue[index].payload) {
+                    return Err(crate::ApiError::new(
+                        409,
+                        "该排队消息包含引用内容，请使用新版编辑或撤回后重新发送",
+                    )
+                    .into());
+                }
                 queue[index].payload["prompt"] = payload["prompt"].clone();
                 queue[index].state = "queued".into();
                 queue[index].manual_paused = false;
@@ -1583,6 +1596,12 @@ pub(super) fn inputs(payload: &Value) -> anyhow::Result<Vec<Value>> {
         // 文件和文件夹沿用 Codex app-server 的结构化 mention；路径不再写入用户正文。
         // app-server 原生 mention 只接受 name/path；附件类型仅用于 Harness 的校验和界面显示。
         input.push(json!({"type":"mention","name":name,"path":path}));
+    }
+    // OPT-011：工作区原位整文件引用（已在 lib.rs 经工作区路径解析器核验安全范围），不拷贝磁盘副本，直接映射为 Codex 原生 mention。
+    for mention in payload["_workspaceMentions"].as_array().into_iter().flatten() {
+        if let (Some(name), Some(path)) = (mention["name"].as_str(), mention["path"].as_str()) {
+            input.push(json!({"type":"mention","name":name,"path":path}));
+        }
     }
     for image in payload["images"].as_array().into_iter().flatten() {
         // 本机 Codex 使用后端已确认的暂存原图路径；预览图与内联 Data URL 均不进入这个分支。

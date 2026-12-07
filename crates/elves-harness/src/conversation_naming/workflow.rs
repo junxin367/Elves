@@ -7,8 +7,9 @@ use anyhow::Context;
 use serde_json::{Value, json};
 
 use super::{
-    Attempt, CodexTurnBuffer, ConversationNaming, Record, Settings, SettledTurn, checked_outcome,
-    clip_anchor, compact_refresh_turns, item_confirmed_user_text, ordinary_text, signals,
+    Attempt, CodexTurnBuffer, ConversationNaming, FIRST_INPUT_CHARS, Record, Settings, SettledTurn,
+    checked_outcome, clip_anchor, compact_refresh_turns, item_confirmed_user_text, ordinary_text,
+    signals,
 };
 use crate::{HarnessAuthorization, HarnessController, now_ms};
 
@@ -61,7 +62,11 @@ pub(super) fn accepted_input(
         .or_else(|| result["threadId"].as_str())
         .or_else(|| payload["threadId"].as_str())
         .filter(|s| !s.is_empty())?;
-    let text = ordinary_text(crate::queue_input::prompt(payload).as_str().unwrap_or(""))?;
+    let text = ordinary_text(
+        crate::queue_input::naming_prompt(payload)
+            .as_str()
+            .unwrap_or(""),
+    )?;
     // 直接发送与队列派发共用 clientUserMessageId；旧创建回执仅在缺少消息身份时按会话去重。
     let identity = result["clientUserMessageId"]
         .as_str()
@@ -939,13 +944,44 @@ impl ConversationNaming {
         initial: bool,
         sync: bool,
     ) -> anyhow::Result<Value> {
-        if crate::claude::Claude::owns_id(id) {
-            controller.claude.naming_context(id, initial, sync).await
+        let mut ctx = if crate::claude::Claude::owns_id(id) {
+            controller.claude.naming_context(id, initial, sync).await?
         } else if crate::antigravity::Antigravity::owns_id(id) {
-            controller.antigravity.naming_context(id, initial).await
+            controller.antigravity.naming_context(id, initial).await?
         } else {
-            controller.harness.naming_context(id, initial).await
+            controller.harness.naming_context(id, initial).await?
+        };
+        // OPT-011 统一命名净化出口：三引擎原始首条携带长引用（>= 2,000 字）时会被截断丢失纯提问；
+        // 在此处统一经 `QuoteStore` 按未截断原文 SHA-256 精确匹配并覆写为「纯提问置前 + 引用出处摘要」，
+        // 覆盖首次命名与单轮未初始化重生成，且绝不误伤普通以 `>` 开头的 Markdown 消息。
+        let raw_first = ctx
+            .as_object_mut()
+            .and_then(|obj| obj.remove("firstUserMessageRaw"))
+            .and_then(|v| v.as_str().map(str::to_owned));
+        if let Some(raw) = raw_first {
+            let quote_refs = controller.quote_refs.clone();
+            let tid = id.to_owned();
+            let raw_for_check = raw.clone();
+            if let Ok(Some(sanitized)) = tokio::task::spawn_blocking(move || {
+                quote_refs.naming_prompt_for_message(&tid, &raw, FIRST_INPUT_CHARS)
+            })
+            .await
+            {
+                if initial {
+                    ctx["firstUserMessage"] = json!(sanitized);
+                } else if let Some(turns) = ctx["messages"].as_array_mut()
+                    && turns.len() == 1
+                    && let Some(users) = turns[0]["users"].as_array_mut()
+                    && users
+                        .first()
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| !u.is_empty() && raw_for_check.starts_with(u))
+                {
+                    users[0] = json!(sanitized);
+                }
+            }
         }
+        Ok(ctx)
     }
 
     async fn run(

@@ -397,7 +397,7 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
   if (activity.historyLoad !== historyLoad) activity.historyLoad?.remove();
   activity.historyLoad = historyLoad;
   node.dataset.activityKey = key;
-  activity.turn = turn; activity.running = running; activity.workCount = work.length; activity.showSummary = showSummary;
+  activity.turn = turn; activity.work = work; activity.running = running; activity.workCount = work.length; activity.showSummary = showSummary;
   activity.passiveStartedAtMs = passiveStartedAtMs;
   activity.nativeDialog = ctx ? (ctx.nativeDialog ?? null) : undefined;
   collapsible &&= showSummary;

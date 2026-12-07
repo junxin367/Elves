@@ -742,6 +742,7 @@ fn probe_disk_capabilities_json(root: &Path, relative: &str) -> Result<Value, Ap
         return Ok(json!({
             "ok": true,
             "exists": true,
+            "kind": "directory",
             "canPreview": true,
             "canOpenBrowserDesktop": false,
             "canOpenBrowserAndroid": false,
@@ -757,6 +758,7 @@ fn probe_disk_capabilities_json(root: &Path, relative: &str) -> Result<Value, Ap
             Ok(json!({
                 "ok": true,
                 "exists": true,
+                "kind": "file",
                 "canPreview": caps.can_preview,
                 "canOpenBrowserDesktop": caps.can_open_browser_desktop,
                 "canOpenBrowserAndroid": caps.can_open_browser_android,
@@ -878,7 +880,7 @@ pub(super) async fn file_capabilities_value(
         }
 
         let (cwd, context) = super::workspace_file_context(state, &identity, &authorization).await?;
-        let (root, relative) = match resolve_file_target_with_base(
+        let (root, relative, outside_workspace) = match resolve_file_target_with_scope(
             cwd,
             &context,
             &requested,
@@ -895,9 +897,19 @@ pub(super) async fn file_capabilities_value(
             }
             Err(error) => return Err(error),
         };
-        tokio::task::spawn_blocking(move || probe_disk_capabilities_json(&root, &relative))
+        let rel_for_quote = relative.clone();
+        let mut caps = tokio::task::spawn_blocking(move || probe_disk_capabilities_json(&root, &relative))
             .await
-            .map_err(|_| ApiError::new(503, "无法确认文件能力"))?
+            .map_err(|_| ApiError::new(503, "无法确认文件能力"))??;
+        if let Some(obj) = caps.as_object_mut() {
+            // OPT-011：向右键菜单权威透出工作区内外边界与工作区根相对路径（项目外严禁返回路径防泄漏），
+            // 解决 Git 子目录会话正文链接相对路径基准错位及目录/文件区分问题。
+            obj.insert("outsideWorkspace".into(), json!(outside_workspace));
+            if !outside_workspace && obj.get("exists") == Some(&Value::Bool(true)) && !rel_for_quote.is_empty() {
+                obj.insert("workspaceRelativePath".into(), json!(rel_for_quote));
+            }
+        }
+        Ok(caps)
     })
     .await
     .map_err(|_| ApiError::new(504, "确认文件能力超时"))??;
@@ -1311,16 +1323,28 @@ async fn browse_workspace_value(
     }
     let (cwd, context) = super::workspace_file_context(state, &payload, &authorization).await?;
     let result = tokio::time::timeout(REQUEST_TIMEOUT, async {
-        let (root, path) =
-            resolve_file_target(cwd, &context, requested, !content, &authorization).await?;
+        let (root, path, outside_workspace) = resolve_file_target_with_scope(
+            cwd,
+            &context,
+            requested,
+            !content,
+            PathBase::WorkspaceRoot,
+            &authorization,
+        )
+        .await?;
         let (mut value, root, branch_directory) = tokio::task::spawn_blocking(move || {
-            let value = if content {
+            let mut value = if content {
                 project_file_content(&root, &path)?
             } else if !query.trim().is_empty() {
                 project_search(&root, &query)?
             } else {
                 project_directory(&root, &path)?
             };
+            if content && let Some(obj) = value.as_object_mut() {
+                // OPT-011 隐私边界：由后端权威告知前端当前目标是否位于项目工作区外（含本机任意文件与引擎目录文件），
+                // 防止项目外文件划词被误标为当前工作区相对路径。
+                obj.insert("outsideWorkspace".into(), json!(outside_workspace));
+            }
             // 复用 fs_policy::resolve_branch_dir 统一计算文件/目录的 Git 分支解析物理目录。
             let branch_directory =
                 resolve_branch_dir(&root, &path, !content || value["kind"] == "directory");
@@ -1430,13 +1454,29 @@ pub(super) async fn resolve_file_target_with_base(
     base: PathBase,
     authorization: &HarnessAuthorization,
 ) -> Result<(PathBuf, String), ApiError> {
+    resolve_file_target_with_scope(cwd, context, requested, allow_root, base, authorization)
+        .await
+        .map(|(root, path, _)| (root, path))
+}
+
+/// 解析目标文件并权威返回 `(逻辑根, 相对路径, 是否位于当前工作区外)`。
+/// 仅命中当前会话项目工作区 `project_relative_path` 时 `outside_workspace == false`；
+/// 落入所属引擎目录（`harness_file_target`）或本机无限制兜底（`local_unrestricted_target`）均为 `true`。
+pub(super) async fn resolve_file_target_with_scope(
+    cwd: PathBuf,
+    context: &Value,
+    requested: &str,
+    allow_root: bool,
+    base: PathBase,
+    authorization: &HarnessAuthorization,
+) -> Result<(PathBuf, String, bool), ApiError> {
     let effective = match base {
         PathBase::WorkspaceRoot => requested.to_owned(),
         PathBase::SessionCwd => resolve_relative_against_cwd(&cwd, requested),
     };
     let root = resolve_workspace_root(cwd, authorization).await?;
     match project_relative_path(&root, &effective, allow_root) {
-        Ok(path) => return Ok((root, path)),
+        Ok(path) => return Ok((root, path, false)),
         // 文件树仍以会话项目为根；仅外部文件引用扩展到所属引擎目录。
         Err(error) if error.code == 403 && !allow_root => {}
         Err(error) => return Err(error),
@@ -1450,12 +1490,83 @@ pub(super) async fn resolve_file_target_with_base(
     };
     tokio::task::spawn_blocking(move || match harness_file_target(&roots, &effective) {
         Err(error) if local_desktop && error.code == 403 => {
-            local_unrestricted_target(&root, &effective)
+            local_unrestricted_target(&root, &effective).map(|(r, p)| (r, p, true))
         }
-        result => result,
+        Ok((r, p)) => Ok((r, p, true)),
+        Err(error) => Err(error),
     })
     .await
     .map_err(|_| ApiError::new(503, "无法确认会话引擎文件路径"))?
+}
+
+/// OPT-011 Codex 原位工作区整文件/目录引用严格解析器：
+/// 仅限当前会话项目物理工作区根内部，拒绝任何工作区外软链接/重解析点逃逸、`.git` 内部路径及操作系统特殊文件；
+/// 支持按 `allow_dir` 校验常规文件或目录，不回退引擎目录或本机任意文件。
+pub(super) async fn resolve_strict_workspace_quote_target(
+    cwd: PathBuf,
+    relative: &str,
+    allow_dir: bool,
+    authorization: &HarnessAuthorization,
+) -> Result<PathBuf, ApiError> {
+    let root = resolve_workspace_root(cwd, authorization).await?;
+    let normalized = project_relative_path(&root, relative, false)?;
+    tokio::task::spawn_blocking(move || {
+        if normalized
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git"))
+        {
+            return Err(ApiError::new(403, "引用路径超出当前工作区安全范围"));
+        }
+        let canonical_root = std::fs::canonicalize(&root)
+            .map_err(|_| ApiError::new(404, "当前工作区目录不存在或无法读取"))?;
+        let candidate = root.join(&normalized);
+        let canonical_target = std::fs::canonicalize(&candidate)
+            .map_err(|_| ApiError::new(404, "工作区引用目标不存在或无法读取"))?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err(ApiError::new(403, "符号链接目标位于当前工作区外，已拒绝原位引用"));
+        }
+        if canonical_target
+            .strip_prefix(&canonical_root)
+            .ok()
+            .is_none_or(|rel| {
+                rel.components().any(|comp| {
+                    matches!(comp, std::path::Component::Normal(name) if name.eq_ignore_ascii_case(".git"))
+                })
+            })
+        {
+            return Err(ApiError::new(403, "不允许引用 .git 内部元数据路径"));
+        }
+        let meta = std::fs::metadata(&canonical_target)
+            .map_err(|_| ApiError::new(403, "无法读取引用目标属性"))?;
+        if allow_dir {
+            if !meta.is_dir() {
+                return Err(ApiError::new(422, "引用目标不是有效目录"));
+            }
+        } else if !meta.is_file() {
+            return Err(ApiError::new(422, "引用目标不是常规文件"));
+        }
+        // Windows `canonicalize` 会附带 `\\?\` / `\\?\UNC\` 前缀；统一转换为常规盘符或 UNC 路径以匹配 Codex mention 与前后端比对。
+        let cleaned = canonical_target
+            .to_str()
+            .and_then(|s| {
+                if let Some(unc) = s
+                    .strip_prefix(r"\\?\UNC\")
+                    .or_else(|| s.strip_prefix(r"\\?\unc\"))
+                {
+                    return Some(PathBuf::from(format!(r"\\{unc}")));
+                }
+                s.strip_prefix(r"\\?\")
+                    .filter(|rest| {
+                        let bytes = rest.as_bytes();
+                        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+                    })
+                    .map(PathBuf::from)
+            })
+            .unwrap_or(canonical_target);
+        Ok(cleaned)
+    })
+    .await
+    .map_err(|_| ApiError::new(503, "校验工作区引用路径失败"))?
 }
 
 // 是否为 Elves 本机客户端设备。判定与 lib.rs 中其他本机专属能力一致：固定的桌面设备密钥标识，
@@ -2142,7 +2253,7 @@ fn revision_payload(mut payload: Value, if_revision: Option<&str>) -> Result<Val
     Ok(payload)
 }
 
-async fn resolve_workspace_root(
+pub(crate) async fn resolve_workspace_root(
     cwd: PathBuf,
     authorization: &HarnessAuthorization,
 ) -> Result<PathBuf, ApiError> {
@@ -3050,7 +3161,7 @@ fn parse_status(bytes: &[u8], input_truncated: bool) -> Result<Snapshot, ApiErro
     Ok(Snapshot { files, truncated })
 }
 
-fn safe_relative_path(path: &str) -> bool {
+pub(crate) fn safe_relative_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 16 * 1024
         && !path.contains(['\\', ':', '\0'])
