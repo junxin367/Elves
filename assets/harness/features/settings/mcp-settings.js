@@ -709,7 +709,6 @@ export function mountMcpSettings(host) {
     for (const server of list) {
       const activeCount = enabledCountForServer(server, instances);
       const preview = formatServerTargetPreview(server, remote);
-      const hasDrift = Array.isArray(server.driftedInstances) && server.driftedInstances.length > 0;
       const isConflictRow = localState.conflictPending && (!localState.conflictInstanceId
         || Boolean(server.enabled?.[localState.conflictInstanceId]));
 
@@ -717,7 +716,8 @@ export function mountMcpSettings(host) {
 
       const tdName = element("td", "mcp-cell-name is-sticky-left");
       const mainLine = element("div", "mcp-name-main");
-      const dotClass = isConflictRow || hasDrift ? "is-conflict" : activeCount > 0 ? "is-active" : "";
+      // 用户要求（2026-12-07）：主列表不展示「原生差异」徽章及对应行首黄点，已开启即显示绿点，仅外部修改冲突标黄。
+      const dotClass = isConflictRow ? "is-conflict" : activeCount > 0 ? "is-active" : "";
       const dot = element("span", `mcp-status-dot ${dotClass}`.trim());
       dot.setAttribute("aria-hidden", "true");
       mainLine.append(
@@ -727,12 +727,6 @@ export function mountMcpSettings(host) {
       );
       if (activeCount === 0) {
         mainLine.append(createBadge({ label: "已关闭", variant: "neutral", size: "sm" }));
-      }
-      if (hasDrift && !remote) {
-        const driftBadge = createBadge({ label: "原生差异", variant: "warning", size: "sm" });
-        driftBadge.setAttribute("data-tip-title", "实例原生配置存在差异");
-        driftBadge.setAttribute("data-tip-text", "目标实例的原生配置与 Elves 仓库不完全一致，可通过「从实例导入」吸收或编辑保存覆盖同步。");
-        mainLine.append(driftBadge);
       }
       tdName.append(mainLine);
       if (preview) {
@@ -823,14 +817,13 @@ export function mountMcpSettings(host) {
     for (const server of list) {
       const activeCount = enabledCountForServer(server, instances);
       const preview = formatServerTargetPreview(server, remote);
-      const hasDrift = Array.isArray(server.driftedInstances) && server.driftedInstances.length > 0;
       const isConflictRow = localState.conflictPending && (!localState.conflictInstanceId
         || Boolean(server.enabled?.[localState.conflictInstanceId]));
       const card = element("div", "mcp-mobile-item");
       const head = element("div", "mcp-mobile-head");
       const info = element("div", "mcp-mobile-info");
       const mainLine = element("div", "mcp-name-main");
-      const dotClass = isConflictRow || hasDrift ? "is-conflict" : activeCount > 0 ? "is-active" : "";
+      const dotClass = isConflictRow ? "is-conflict" : activeCount > 0 ? "is-active" : "";
       const dot = element("span", `mcp-status-dot ${dotClass}`.trim());
       dot.setAttribute("aria-hidden", "true");
       mainLine.append(
@@ -840,12 +833,6 @@ export function mountMcpSettings(host) {
       );
       if (activeCount === 0) {
         mainLine.append(createBadge({ label: "已关闭", variant: "neutral", size: "sm" }));
-      }
-      if (hasDrift && !remote) {
-        const driftBadge = createBadge({ label: "原生差异", variant: "warning", size: "sm" });
-        driftBadge.setAttribute("data-tip-title", "实例原生配置存在差异");
-        driftBadge.setAttribute("data-tip-text", "目标实例的原生配置与 Elves 仓库不完全一致，可通过「从实例导入」吸收或编辑保存覆盖同步。");
-        mainLine.append(driftBadge);
       }
       info.append(mainLine);
       if (preview) info.append(element("div", "mcp-target-sub", preview));
