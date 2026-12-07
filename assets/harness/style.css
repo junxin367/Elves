@@ -90,8 +90,8 @@ html.theme-transition{
 /* 审批保留琥珀色，信息态、警告文本与会话报错文本在浅/深色下分别保证 >= 4.5:1 对比度；其余新状态按用户确认的语义色区分。 */
 :root{--warning:#a56200;--warning-text:#8a5000;--danger-text:#b42318;--info:#2563eb}
 :root{--session-status-occupied:#9f4f84;--session-status-reply:#626b77;--session-status-scheduled:#7153c1;--session-status-background:#138564}
-@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--line-heavy:rgba(237,237,237,.156);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}}
-:root[data-theme=dark]{--line-heavy:rgba(237,237,237,.156);--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}
+@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--line-heavy:rgba(237,237,237,.156);--menu-shadow:0 12px 32px rgba(0,0,0,.44),0 2px 8px rgba(0,0,0,.28);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}}
+:root[data-theme=dark]{--line-heavy:rgba(237,237,237,.156);--menu-shadow:0 12px 32px rgba(0,0,0,.44),0 2px 8px rgba(0,0,0,.28);--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}
 /* 用户要求 PC 主导航为 52px：36px 按钮加左右各 8px；手机网页与 Android 由 data-mobile-navigation 取消整列占位。 */
 .remote-shell{--main-nav-width:52px;display:grid;grid-template-columns:var(--main-nav-width) minmax(0,1fr);height:100dvh;min-width:0;overflow:hidden}
 .remote-shell>.workspace{height:100%;min-width:0}
@@ -1386,14 +1386,18 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .mobile-sidebar-footer .footer-button{min-height:var(--control-menu-height)}
 #appearance-button{font-weight:500}
 /* @harness-shared-ui:start popup-menu */
-.ui-popup{position:fixed;inset:auto;margin:0;display:flex;flex-direction:column;max-width:calc(100vw - 16px);max-height:var(--popup-max-height);min-width:0;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup);padding:4px;box-shadow:0 8px 28px #0002;z-index:var(--layer-menu);overflow:hidden;animation:popup-appear var(--duration-popup) ease-out}
+.ui-popup{position:fixed;inset:auto;margin:0;display:flex;flex-direction:column;max-width:calc(100vw - 16px);max-height:var(--popup-max-height);min-width:0;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup);padding:4px;box-shadow:var(--menu-shadow);z-index:var(--layer-menu);overflow:hidden;animation:popup-appear var(--duration-popup) ease-out}
 .ui-popup[popover]:not(:popover-open){display:none}
 /* 用户要求控件与九类弹出菜单视觉层级对齐 Codex App；常驻分组菜单、额度、用量及取色器不接入 ui-menu。
  * 默认字号对应界面 14px；实际整数结果由 appearance/apply.js 按 100% / 92.86% / 85.71% / 78.57% 一次四舍五入写入，
  * --control-font-size-md 与 --menu-font-size 同档（92.86%），--control-font-size-sm 与 --menu-search-font-size 同档（85.71%）。
  * 菜单行使用独立变量 --menu-item-height（桌面、窄窗与触屏统一 32px，满足 32×32px 触摸底线）与 5px 10px 内边距，
  * 避免改动 --control-menu-height 影响菜单外按钮；大字号与多行说明仍允许自然撑高。 */
-:root{--control-font-size-lg:14px;--control-font-size-md:13px;--control-font-size-sm:12px;--menu-font-size:13px;--menu-description-font-size:11px;--menu-search-font-size:12px;--menu-padding:4px;--menu-item-height:32px;--menu-item-padding-block:5px;--menu-item-padding-inline:10px;--menu-item-gap:8px;--menu-label-gap:4px;--menu-shadow:0 8px 28px #0002}
+/* 用户确认采用方案 A 克制双层浮影（近距压边 + 中距柔扩散），统一通过 --menu-shadow 覆盖会话菜单与弹出菜单：
+ * 浅色默认 0 10px 28px rgba(15,23,42,.12), 0 2px 6px rgba(15,23,42,.06)，
+ * 深色由上方 :root:not([data-theme=light]) 与 :root[data-theme=dark] 覆写为 0 12px 32px rgba(0,0,0,.44), 0 2px 8px rgba(0,0,0,.28)，
+ * 独立代理管理器 harness-bridge.css 保持同值同步核对。 */
+:root{--control-font-size-lg:14px;--control-font-size-md:13px;--control-font-size-sm:12px;--menu-font-size:13px;--menu-description-font-size:11px;--menu-search-font-size:12px;--menu-padding:4px;--menu-item-height:32px;--menu-item-padding-block:5px;--menu-item-padding-inline:10px;--menu-item-gap:8px;--menu-label-gap:4px;--menu-shadow:0 10px 28px rgba(15,23,42,.12),0 2px 6px rgba(15,23,42,.06)}
 /* 用户要求同一菜单组内菜单项高度保持统一：无描述项可留空但不得缩小高度；
  * --menu-item-described-height 按当前菜单主字号（1.4 行高）、主副间距（4px）、说明字号（1.5 行高）与上下内边距（各 5px）动态同步。 */
 :root{--menu-item-described-height:calc(var(--menu-font-size) * 1.4 + var(--menu-label-gap) + var(--menu-description-font-size) * 1.5 + var(--menu-item-padding-block) * 2)}
@@ -2904,7 +2908,8 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-related-menu-layer[hidden],.session-related-menu-context[hidden]{display:none}
 .session-related-menu-suspended{display:none!important;pointer-events:none!important}
 .session-related-menu-layer::backdrop{background:transparent}
-.session-related-menu{position:fixed;inset:auto;display:block;width:300px;max-width:calc(100vw - 16px);max-height:var(--popup-max-height);min-width:0;margin:0;padding:var(--menu-padding);background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup,12px);box-shadow:0 8px 28px #0002;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:var(--menu-font-size);line-height:1.4;text-align:left}
+/* 会话菜单复用统一 --menu-shadow（方案 A 克制双层浮影），确保深色主题与背景图压盖正文气泡时层次清晰。 */
+.session-related-menu{position:fixed;inset:auto;display:block;width:300px;max-width:calc(100vw - 16px);max-height:var(--popup-max-height);min-width:0;margin:0;padding:var(--menu-padding);background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup,12px);box-shadow:var(--menu-shadow);overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:var(--menu-font-size);line-height:1.4;text-align:left}
 .session-related-menu-group{min-width:0;margin:0;padding:0}
 .session-related-menu-group+.session-related-menu-group{margin-top:var(--menu-padding);padding-top:var(--menu-padding);border-top:1px solid var(--line)}
 .session-related-menu-heading{flex:1;min-width:0;margin:0;color:var(--muted);font-size:var(--menu-description-font-size);font-weight:500;text-align:left}

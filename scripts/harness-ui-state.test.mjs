@@ -48775,3 +48775,25 @@ test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动
   assert.match(bridgeCss, /--scrollbar-thumb-hover:\s*hsl\(var\(--foreground\)\s*\/\s*0\.117\)/,
     "代理管理器浅色主题应桥接与 Codex App 默认浅色对比度一致的悬停滚动条色");
 });
+
+test("会话菜单与弹出菜单统一使用方案 A 双层阴影 --menu-shadow 且按深浅主题四象限生效", async () => {
+  const [styleCss, bridgeCss] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(styleCss, /\.session-related-menu\{[^}]*box-shadow:var\(--menu-shadow\)/,
+    ".session-related-menu 应复用统一 --menu-shadow 变量");
+  assert.match(styleCss, /\.ui-popup\{[^}]*box-shadow:var\(--menu-shadow\)/,
+    ".ui-popup 应复用统一 --menu-shadow 变量");
+  assert.match(styleCss, /--menu-shadow:0 10px 28px rgba\(15,23,42,\.12\),0 2px 6px rgba\(15,23,42,\.06\)/,
+    "浅色默认 --menu-shadow 应采用方案 A 双层阴影");
+  assert.match(styleCss, /@media\(prefers-color-scheme:dark\)\{[^\n]*:root:not\(\[data-theme=light\]\)\{[^}]*--menu-shadow:0 12px 32px rgba\(0,0,0,\.44\),0 2px 8px rgba\(0,0,0,\.28\)/,
+    "系统深色媒体查询的 --menu-shadow 必须限定在 :root:not([data-theme=light])");
+  assert.match(styleCss, /:root\[data-theme=dark\]\{[^}]*--menu-shadow:0 12px 32px rgba\(0,0,0,\.44\),0 2px 8px rgba\(0,0,0,\.28\)/,
+    ":root[data-theme=dark] 应提供方案 A 深色 --menu-shadow");
+  assert.match(bridgeCss, /--menu-shadow:\s*0 12px 32px rgb\(0 0 0 \/ 0\.44\),\s*0 2px 8px rgb\(0 0 0 \/ 0\.28\);/,
+    "代理管理器深色主题应同步方案 A 双层菜单阴影");
+  assert.match(bridgeCss, /--menu-shadow:\s*0 10px 28px rgb\(15 23 42 \/ 0\.12\),\s*0 2px 6px rgb\(15 23 42 \/ 0\.06\);/,
+    "代理管理器浅色主题应同步方案 A 双层菜单阴影");
+});
