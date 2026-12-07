@@ -38,7 +38,7 @@ import {
 import { syncBackendModels } from "./composer/model-catalog.js";
 import { updateComposerPermissions } from "./composer/permissions.js";
 import { resizeEditorInput, syncRequestedPromptEndFocus } from "./composer/prompt-editor.js";
-import { ensureAntigravityCommandCatalog } from "./composer/skills.js";
+import { ensureAntigravityCommandCatalog, syncBackendSkills } from "./composer/skills.js";
 import { createSessionComposer } from "./composer/session-composer.js";
 import { createSessionPanel } from "./conversation/conversation-pane.js";
 import { createMainSessionPanelCallbacks } from "./conversation/history.js";
@@ -189,6 +189,7 @@ export function shell() {
           }
         }
         syncBackendModels();
+        syncBackendSkills({ syncFromComposer: true });
         syncNewChatProjectPicker();
       },
       onAfterComposerUpdate: () => {

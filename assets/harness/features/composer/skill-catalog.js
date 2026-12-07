@@ -2,7 +2,7 @@
 
 import { element } from "../../ui/dom.js";
 import { icon, promptOptimizationIcon } from "../../ui/icons.js";
-import { getMainPaneComposer, readMainSessionState } from "../../core/pane-registry.js";
+import { getConversationPanesForThread, getMainPaneComposer, readMainSessionState } from "../../core/pane-registry.js";
 import { sidebar } from "../../core/state.js";
 import { SLASH_COMMAND_ALIASES, scoreSlashCandidate } from "./composer-rules.js";
 
@@ -10,6 +10,7 @@ export const catalogCacheMs = 60 * 60 * 1000;
 export const catalogRefreshAheadMs = 5 * 60 * 1000, catalogRetryMs = 60 * 1000;
 export const catalogFallbackMs = 7 * 24 * 60 * 60 * 1000;
 export const skillCatalogs = new Map(), skillScopeAliases = new Map(), skillCatalogRequests = new Map();
+export const skillCatalogHydrating = new Map();
 export const skillCatalogRetryAt = new Map();
 // 用户要求减少无效请求：目录读取连续失败时按次数退避重试（catalogRetryMs 起逐次翻倍，30 分钟封顶），
 // 成功、用户显式刷新或目录失效后归零。以前固定每分钟重试，会话已读不到时会一直请求服务端并在日志里留下失败记录
@@ -97,23 +98,54 @@ export function validCachedSkill(skill) {
 function isolatedSkillBackend(scope) {
   return scope.startsWith("claude:") ? "claude" : scope.startsWith("antigravity:") ? "antigravity" : "";
 }
+export function parseSkillScope(scope) {
+  if (typeof scope !== "string" || !scope) return { backend: "", instanceId: "", baseScope: "" };
+  const backend = isolatedSkillBackend(scope);
+  if (!backend) return { backend: "", instanceId: "", baseScope: scope };
+  const rest = scope.slice(backend.length + 1);
+  if (rest.endsWith(":projectless")) {
+    const instanceId = rest.slice(0, -":projectless".length);
+    return instanceId ? { backend, instanceId, baseScope: "projectless" } : { backend, instanceId: "", baseScope: "" };
+  }
+  const splitAt = Math.max(rest.lastIndexOf(":thread:"), rest.lastIndexOf(":project:"));
+  if (splitAt <= 0) return { backend, instanceId: "", baseScope: "" };
+  return { backend, instanceId: rest.slice(0, splitAt), baseScope: rest.slice(splitAt + 1) };
+}
+function resolveSkillScopeCwd(baseScope) {
+  if (typeof baseScope !== "string" || !baseScope) return "";
+  if (baseScope.startsWith("thread:")) {
+    const id = baseScope.slice(7);
+    const mainState = readMainSessionState();
+    if (mainState.thread?.id === id && mainState.thread.cwd) return mainState.thread.cwd;
+    if (typeof getConversationPanesForThread === "function") {
+      const paneCwd = getConversationPanesForThread(id)
+        .find(pane => pane?.state?.thread?.id === id && pane.state.thread.cwd)?.state.thread.cwd;
+      if (paneCwd) return paneCwd;
+    }
+    return [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
+      ...(sidebar?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id)?.cwd || "";
+  }
+  if (baseScope.startsWith("project:")) {
+    return sidebar?.projects?.find(project => project.id === baseScope.slice(8))?.roots?.[0] || "";
+  }
+  return "";
+}
 export function skillCwdKey(cwd) {
   if (typeof cwd !== "string" || !cwd) return null;
   const path = cwd.replaceAll("\\", "/").replace(/\/+$/, "") || "/";
-  return `cwd:${/^[a-z]:\//i.test(path) || path.startsWith("//") ? path.toLowerCase() : path}`;
+  return `cwd:${/^[a-z]:(?:\/|$)/i.test(path) || path.startsWith("//") ? path.toLowerCase() : path}`;
 }
+// 用户要求 Skill 目录优先复用缓存并静默更新：三端统一按工作目录（Claude/Antigravity 附加 backend 与 instanceId）计算缓存键，
+// 使同一实例同一项目的历史会话、新建会话和侧边面板共享内存与持久化目录，同时严守跨实例与跨项目隔离。
 export function skillScopeKey(scope) {
   if (skillScopeAliases.has(scope)) return skillScopeAliases.get(scope);
-  if (isolatedSkillBackend(scope)) return `context:${scope}`;
-  let cwd;
-  if (scope.startsWith("thread:")) {
-    const id = scope.slice(7);
-    cwd = readMainSessionState().thread?.id === id ? readMainSessionState().thread.cwd
-      : [...(sidebar?.recent || []), ...(sidebar?.pinnedThreads || []),
-        ...(sidebar?.projects || []).flatMap(project => project.threads || [])].find(item => item.id === id)?.cwd;
-  } else if (scope.startsWith("project:"))
-    cwd = sidebar?.projects?.find(project => project.id === scope.slice(8))?.roots?.[0];
-  return skillCwdKey(cwd) || `context:${scope}`;
+  const isolated = isolatedSkillBackend(scope);
+  const { instanceId, baseScope } = parseSkillScope(scope);
+  const cwdKey = skillCwdKey(resolveSkillScopeCwd(baseScope));
+  if (isolated) {
+    return instanceId && cwdKey ? JSON.stringify([isolated, instanceId, cwdKey]) : `context:${scope}`;
+  }
+  return cwdKey || `context:${scope}`;
 }
 export function skillCatalogFresh(scope) {
   const record = skillCatalogs.get(skillScopeKey(scope)), isolated = isolatedSkillBackend(scope);
@@ -133,4 +165,14 @@ export function skillCatalogUsable(scope) {
 export function skillCatalogNeedsRefresh(scope) {
   return !skillCatalogFresh(scope) || catalogNeedsRefresh(skillCatalogs.get(skillScopeKey(scope)))
     || !isolatedSkillBackend(scope) && catalogNeedsRefresh({ loadedAt: globalSkillsLoadedAt });
+}
+export function skillCatalogPending(scope) {
+  if (!scope) return false;
+  const key = skillScopeKey(scope);
+  if (skillCatalogRequests.has(key)) return true;
+  if (typeof skillCatalogHydrating !== "undefined" && skillCatalogHydrating.has(key)) return true;
+  if (skillLoading?.scope) {
+    return skillLoading.scope === scope || skillScopeKey(skillLoading.scope) === key;
+  }
+  return false;
 }

@@ -126,7 +126,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     return pane.backend || activeBackend();
   };
   const activePaneInstanceId = () => {
-    if (isCreating()) return activeInstanceId();
+    if (!fixedThread || isCreating()) return activeInstanceId();
     const id = getThreadId();
     const t = activeThread();
     return conversationInstanceId(t || (id ? { id } : null)) || activeInstanceId();
@@ -1160,6 +1160,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       || !!editingQueued?.hydrating || (!creating && !id));
 
     menuController.syncAddMenuOptions();
+    if (fixedThread && capabilities?.writable === true && pane.visible && !closed && !readOnly) {
+      menuController.syncPaneSkillCatalog?.();
+    }
 
     // 用户要求从其他实例切换到 Claude/Antigravity 时仍能正常发送图片；先同步附件禁用态，再自动把暂存原图转为内联图。
     if (canAutoInlineStagedImages) {
@@ -1311,7 +1314,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
     sendController.updateOptimizationButton();
     updateContextUsageFor(contextInfoBtn, t?.tokenUsage || (!fixedThread ? currentThreadDisplay()?.tokenUsage || null : null));
-    if (!skillMenu.hidden) menuController.renderSkillMenu();
+    if (!skillMenu.hidden) menuController.renderSkillMenu("", { preserveError: true });
     // 宽限期内 connected === true 保持所有浮层与弹窗不中断；
     // 一旦超过宽限期进入真正硬离线（!connected）或业务只读（promptReadOnly），统一收起联机浮层避免残留无法点击的僵尸菜单；
     // 仅硬离线（!promptReadOnly）时保留 approval-composer-focus，防止审批卡片存在时每敲一字被踢焦收键盘。

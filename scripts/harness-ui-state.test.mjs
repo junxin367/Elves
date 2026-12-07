@@ -50576,3 +50576,833 @@ test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不�
   await assert.rejects(waitingCache, /后台刷新临时失败/, "替代请求抛出的非 AbortError 异常必须透传给跟随方，不得被旧请求 catch 吞成 []");
   ctx.readCache.get = origCacheGet;
 });
+
+test("Skill 缓存优先与静默更新：三端按实例+cwd统一键共享缓存、projectless 别名落盘与旧 context 兼容回退", async () => {
+  const store = new Map();
+  const apiCalls = [];
+  const session = { device: { id: "dev-skill", createdAtMs: 1700000000000 }, readOnly: false };
+  const sidebarData = {
+    recent: [
+      { id: "claude-t1", backend: "claude", instanceId: "claude:wsl:Ubuntu:alice", cwd: "E:\\proj-a" },
+      { id: "claude-t2", backend: "claude", instanceId: "claude:wsl:Ubuntu:alice", cwd: "E:/proj-a/" },
+      { id: "claude-b1", backend: "claude", instanceId: "claude:wsl:Ubuntu:alice", cwd: "E:\\proj-b" },
+    ],
+    pinnedThreads: [],
+    projects: [
+      { id: "proj-a", roots: ["E:\\proj-a"], threads: [] },
+      { id: "proj-b", roots: ["E:\\proj-b"], threads: [] },
+    ],
+  };
+  function makeSkillCtx({ online = true } = {}) {
+    const appliedNotifications = [];
+    const ctx = rawVm.createContext({
+      Date, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error, Symbol, AbortController,
+      setTimeout: () => 1, clearTimeout() {},
+      document: { hidden: false }, navigator: { onLine: online }, pageLeaving: false,
+      connected: online, session, sidebar: sidebarData,
+      selectedId: null, thread: null, creating: true, creationProject: "proj-a",
+      creationBackend: "claude", creationInstanceId: "claude:wsl:Ubuntu:alice",
+      activeBackend: () => ctx.creating ? ctx.creationBackend : (ctx.thread?.backend || "claude"),
+      activeInstanceId: () => ctx.creating ? ctx.creationInstanceId : (ctx.thread?.instanceId || "claude:wsl:Ubuntu:alice"),
+      isClaude: () => ctx.activeBackend() === "claude",
+      isAntigravity: () => ctx.activeBackend() === "antigravity",
+      backendCapability: () => true,
+      sessionInstanceEnabled: () => true,
+      threadReadOnly: () => false,
+      privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
+      readMainSessionState: () => ({ selectedId: ctx.selectedId, thread: ctx.thread, creating: ctx.creating, selectionVersion: 1 }),
+      getMainPaneRef: name => name === "projectSelect" ? { value: ctx.creationProject } : null,
+      getMainPaneComposer: () => ({ state: { selectedSkills: [] } }),
+      getConversationPanesForThread: () => [],
+      notifyAllPanesSkillsUpdated: scope => appliedNotifications.push(scope),
+      notifySidePanesSkillsUpdated: scope => appliedNotifications.push(`side:${scope}`),
+      loadModels: async () => [],
+      scheduleMessages() {},
+      updateComposer() {},
+      randomId: () => "epoch-next",
+      element: () => ({ classList: { add() {} }, setAttribute() {}, innerHTML: "" }),
+      icon: () => ({ classList: { add() {} } }),
+      promptOptimizationIcon: () => ({ classList: { add() {} } }),
+      SLASH_COMMAND_ALIASES: { compact: ["compact"], promptOptimize: ["optimize"] },
+      scoreSlashCandidate: () => 1,
+      modelContextKey: () => ctx.activeInstanceId(),
+      modelDefaults: { model: "", reasoningEffort: "" },
+      modelsLoadedAt: 0, modelsPromise: null, modelsRetryAt: 0, modelsScope: "",
+      setModelDefaults(v) { ctx.modelDefaults = v; return v; },
+      readScope: JSON.stringify([session.device.id, session.device.createdAtMs]),
+      readCache: {
+        async get(_owner, kind, id) { return store.get(`${kind}:${id}`) ?? null; },
+        async put(_owner, kind, id, val) { store.set(`${kind}:${id}`, val); return true; },
+      },
+      optionalCachedRead: p => p,
+      cacheDisplayData: (kind, id, val) => { store.set(`${kind}:${id}`, val); },
+      api: async (path, payload, _id, _sig, opts) => {
+        apiCalls.push({ path, payload: { ...payload }, opts: opts || null });
+        if (payload.backend === "claude") {
+          const cwd = payload.projectId === "proj-a" || payload.threadId === "claude-t1" || payload.threadId === "claude-t2"
+            ? "E:/proj-a" : payload.projectId === "proj-b" ? "E:/proj-b" : "C:/Users/default";
+          return {
+            ok: true, backend: "claude", instanceId: payload.instanceId, cwd,
+            data: [{ name: "review", command: "review", path: "claude-skill:review", backend: "claude", scope: "native", description: "代码审查" }],
+            nativeCapabilities: { compact: true, goal: true },
+          };
+        }
+        return {
+          ok: true, cwd: "C:/Users/default",
+          data: [
+            { name: "global-s", path: "C:/global/SKILL.md", scope: "user" },
+            { name: "repo-s", path: "C:/Users/default/.codex/skills/repo-s/SKILL.md", scope: "repo" },
+          ],
+        };
+      },
+    });
+    for (const mod of ["features/composer/skill-catalog.js", "features/composer/skills.js"]) {
+      rawVm.runInContext(remoteSource.moduleText(mod), ctx, { filename: mod });
+    }
+    return { ctx, appliedNotifications };
+  }
+
+  // 1) 同实例同项目的项目新建页与两个历史会话归一化到同一缓存键；跨实例、跨后端、跨项目严格隔离
+  const { ctx } = makeSkillCtx({ online: true });
+  const keyProjectA = ctx.skillScopeKey("claude:claude:wsl:Ubuntu:alice:project:proj-a");
+  const keyThread1 = ctx.skillScopeKey("claude:claude:wsl:Ubuntu:alice:thread:claude-t1");
+  const keyThread2 = ctx.skillScopeKey("claude:claude:wsl:Ubuntu:alice:thread:claude-t2");
+  const keyProjectB = ctx.skillScopeKey("claude:claude:wsl:Ubuntu:alice:project:proj-b");
+  const keyOtherInst = ctx.skillScopeKey("claude:claude:local:project:proj-a");
+  const keyAgy = ctx.skillScopeKey("antigravity:antigravity:local:project:proj-a");
+  const keyCodex = ctx.skillScopeKey("project:proj-a");
+  assert.equal(keyProjectA, '["claude","claude:wsl:Ubuntu:alice","cwd:e:/proj-a"]');
+  assert.equal(keyThread1, keyProjectA, "含多段冒号的 WSL 实例历史会话应与同项目新建页共用缓存键");
+  assert.equal(keyThread2, keyProjectA, "路径分隔符/尾斜杠规范化后同项目会话共用缓存键");
+  assert.notEqual(keyProjectB, keyProjectA, "不同项目严格隔离");
+  assert.notEqual(keyOtherInst, keyProjectA, "同后端不同实例严格隔离");
+  assert.notEqual(keyAgy, keyProjectA, "跨后端严格隔离");
+  assert.notEqual(keyCodex, keyProjectA, "Codex 与 Claude 严格隔离");
+
+  // 2) 新建页首次加载落盘只写归一化单键，同项目切换历史会话 0 网络直接命中内存缓存
+  ctx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(apiCalls.length, 1);
+  assert.equal(apiCalls[0].opts?.resourcePriority, "background", "后台预热应使用 background 优先级避免抢占核心读取");
+  assert.ok(store.has(`skills:${keyProjectA}`));
+  assert.equal(store.has("skills:context:claude:claude:wsl:Ubuntu:alice:project:proj-a"), false, "有 cwd 时不再冗余双写 context 键");
+
+  ctx.creating = false; ctx.selectedId = "claude-t2"; ctx.thread = sidebarData.recent[1];
+  ctx.syncBackendSkills({ syncFromComposer: true });
+  assert.equal(apiCalls.length, 1, "同实例同项目切换历史会话应 0ms 同步命中内存缓存且不发网络");
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", ctx), s => s.name), ["review"]);
+
+  // 3) 模拟重启（新内存上下文）且离线：syncBackendSkills 仅读 IndexedDB 预热内存且 0 网络请求；上线后新鲜期内仍 0 网络
+  const { ctx: coldOffline } = makeSkillCtx({ online: false });
+  coldOffline.creating = false; coldOffline.selectedId = "claude-t2"; coldOffline.thread = sidebarData.recent[1];
+  const callsBeforeOffline = apiCalls.length;
+  coldOffline.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(apiCalls.length, callsBeforeOffline, "离线预热只能读本地缓存，绝不发网络请求");
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", coldOffline), s => s.name), ["review"]);
+  coldOffline.connected = true; coldOffline.navigator.onLine = true;
+  coldOffline.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(apiCalls.length, callsBeforeOffline, "重启恢复的持久化缓存仍在 55 分钟新鲜期内，上线后不发网络请求");
+
+  // 4) 缓存超过 55 分钟（仍在 7 天内）：先立即展示旧数据不闪空，再静默发 background forceReload 刷新
+  const staleRecord = { ...store.get(`skills:${keyProjectA}`), loadedAt: Date.now() - 58 * 60 * 1000 };
+  store.set(`skills:${keyProjectA}`, staleRecord);
+  const { ctx: staleCtx } = makeSkillCtx({ online: true });
+  staleCtx.creating = false; staleCtx.selectedId = "claude-t1"; staleCtx.thread = sidebarData.recent[0];
+  const callsBeforeStale = apiCalls.length;
+  staleCtx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 25));
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", staleCtx), s => s.name), ["review"]);
+  assert.equal(apiCalls.length, callsBeforeStale + 1, "超 55 分钟磁盘缓存应在后台静默刷新");
+  assert.equal(apiCalls.at(-1).payload.forceReload, true);
+  assert.equal(apiCalls.at(-1).opts?.resourcePriority, "background");
+
+  // 5) Codex 无项目新建会话（projectless）落盘补写 context:projectless 别名，重启后可直中 IndexedDB
+  const { ctx: codexCtx } = makeSkillCtx({ online: true });
+  codexCtx.creationBackend = "codex"; codexCtx.creationInstanceId = "codex:local"; codexCtx.creationProject = "";
+  const callsBeforeCodex = apiCalls.length;
+  codexCtx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(apiCalls.length, callsBeforeCodex + 1);
+  assert.ok(store.has("skills:context:projectless"), "Codex projectless 必须补写 context:projectless 别名以支持冷启动命中");
+  const { ctx: codexCold } = makeSkillCtx({ online: true });
+  codexCold.creationBackend = "codex"; codexCold.creationInstanceId = "codex:local"; codexCold.creationProject = "";
+  const callsBeforeCodexCold = apiCalls.length;
+  codexCold.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(apiCalls.length, callsBeforeCodexCold, "重启后 Codex projectless 应直接命中 IndexedDB 且不发网络");
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", codexCold), s => s.name), ["global-s", "repo-s"]);
+
+  // 6) 升级平滑兼容：仅存在旧版 context:claude:... 键且 cwd 匹配时可回退命中；cwd 不匹配的不同项目记录必须拒绝
+  store.clear();
+  const legacyScope = "claude:claude:wsl:Ubuntu:alice:project:proj-a";
+  store.set(`skills:context:${legacyScope}`, {
+    cwd: "E:/proj-a", loadedAt: Date.now(), epoch: "", backend: "claude", instanceId: "claude:wsl:Ubuntu:alice",
+    globalPaths: [], data: [{ name: "legacy-ok", command: "legacy-ok", path: "claude-skill:legacy-ok", backend: "claude", scope: "native" }],
+  });
+  const { ctx: legacyCtx } = makeSkillCtx({ online: true });
+  const callsBeforeLegacy = apiCalls.length;
+  legacyCtx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(apiCalls.length, callsBeforeLegacy, "同目录旧版 context 键应平滑命中不穿网络");
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", legacyCtx), s => s.name), ["legacy-ok"]);
+
+  store.clear();
+  store.set(`skills:context:${legacyScope}`, {
+    cwd: "E:/other-proj", loadedAt: Date.now(), epoch: "", backend: "claude", instanceId: "claude:wsl:Ubuntu:alice",
+    globalPaths: [], data: [{ name: "wrong-proj", command: "wrong-proj", path: "claude-skill:wrong-proj", backend: "claude", scope: "native" }],
+  });
+  const { ctx: mismatchCtx } = makeSkillCtx({ online: true });
+  const callsBeforeMismatch = apiCalls.length;
+  mismatchCtx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(apiCalls.length, callsBeforeMismatch + 1, "旧版 context 键若 cwd 与当前项目不符必须拒绝复用并重新读取");
+
+  // 7) 离线读磁盘未命中期间连接刚切回在线，hydrateSkillCatalogOnly 必须自动续热一次后台加载；侧边面板 syncPaneSkills 不污染主面板 skillChoices
+  store.clear();
+  let releaseOfflineDisk;
+  const { ctx: transitionCtx } = makeSkillCtx({ online: false });
+  const origTransitionGet = transitionCtx.readCache.get;
+  transitionCtx.readCache.get = async (...args) => {
+    transitionCtx.readCache.get = origTransitionGet;
+    return await new Promise(r => { releaseOfflineDisk = () => r(null); });
+  };
+  const callsBeforeTransition = apiCalls.length;
+  transitionCtx.syncBackendSkills({ syncFromComposer: true });
+  // 磁盘读取在途期间连接恢复在线，并再次触发 syncBackendSkills（被 hydrating 去重）
+  transitionCtx.connected = true; transitionCtx.navigator.onLine = true;
+  transitionCtx.syncBackendSkills({ syncFromComposer: true });
+  assert.equal(apiCalls.length, callsBeforeTransition);
+  releaseOfflineDisk();
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(apiCalls.length, callsBeforeTransition + 1, "离线读磁盘 miss 期间刚切回在线，结束后应自动续热一次后台加载");
+
+  // 8) 刷新失效（refreshSkillCatalog）期间保留旧缓存不先清成 []，新回包到达后原子替换
+  let releaseRefreshApi;
+  const refreshCtx = makeSkillCtx({ online: true }).ctx;
+  refreshCtx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", refreshCtx), s => s.name), ["review"]);
+  // 模拟 resetComposerOptions 把 skillScope 置空后再触发 refreshSkillCatalog
+  rawVm.runInContext('setSkillScope("");', refreshCtx);
+  const origApi = refreshCtx.api;
+  refreshCtx.api = async (path, payload, id, sig, opts) => {
+    apiCalls.push({ path, payload: { ...payload }, opts: opts || null });
+    return await new Promise(r => {
+      releaseRefreshApi = () => r({
+        ok: true, backend: "claude", instanceId: payload.instanceId, cwd: "E:/proj-a",
+        data: [{ name: "review-fresh", command: "review-fresh", path: "claude-skill:review-fresh", backend: "claude", scope: "native" }],
+        nativeCapabilities: { compact: true, goal: true },
+      });
+    });
+  };
+  const refreshing = refreshCtx.refreshSkillCatalog({ reload: true });
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", refreshCtx), s => s.name), ["review"], "强制刷新在途期间必须继续展示旧缓存，不能先清为 []");
+  releaseRefreshApi();
+  await refreshing;
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", refreshCtx), s => s.name), ["review-fresh"]);
+  refreshCtx.api = origApi;
+
+  // 9) 侧边可写面板 syncPaneSkills 独立写入 skillCatalogs，不覆写主面板当前 skillChoices
+  const { ctx: paneCtx } = makeSkillCtx({ online: true });
+  const mainScope = "claude:claude:wsl:Ubuntu:alice:project:proj-a";
+  rawVm.runInContext(`setSkillScope(${JSON.stringify(mainScope)}); setSkillChoices([{ name: "main-only", path: "claude-skill:main-only", command: "main-only", backend: "claude" }]);`, paneCtx);
+  const callsBeforePane = apiCalls.length;
+  paneCtx.syncPaneSkills("claude:claude:wsl:Ubuntu:alice:thread:claude-b1", { threadId: "claude-b1", backend: "claude", instanceId: "claude:wsl:Ubuntu:alice" });
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(apiCalls.length, callsBeforePane + 1);
+  assert.equal(apiCalls.at(-1).opts?.resourcePriority, "background");
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", paneCtx), s => s.name), ["main-only"], "侧边面板预热不得改写主面板 skillChoices");
+  assert.equal(paneCtx.skillCatalogUsable("claude:claude:wsl:Ubuntu:alice:thread:claude-b1"), true);
+});
+
+test("Skill 菜单冷加载防闪关与有缓存静默更新零占位，以及主面板/侧边面板预热接线契约", async () => {
+  const h = claudeSlashMenuHarness(), c = h.context;
+  c.connected = true;
+  // 1) 首次完全无可用缓存且输入 /rev：同步帧不提前关闭菜单并展示轻量“正在读取 Skill…”，异步回包后无缝切换为真实 Skill
+  h.prompt.value = "/rev"; h.prompt.selectionStart = h.prompt.selectionEnd = 4;
+  c.updateSkillMenu();
+  assert.equal(h.menu.hidden, false, "首次冷加载期间输入 /rev 不得提前关闭菜单");
+  assert.equal(h.menu.children[0].children[0]?.textContent, "正在读取 Skill…");
+  await new Promise(setImmediate);
+  assert.equal(h.calls.length, 1);
+  h.calls[0].resolve(h.response("review"));
+  await new Promise(setImmediate);
+  c.triggerSkillsUpdated(c.activeSkillCatalogContext().scope);
+  assert.equal(h.menu.hidden, false);
+  assert.equal(JSON.stringify(h.menu.children[0]).includes("review"), true);
+  assert.equal(JSON.stringify(h.menu.children[0]).includes("正在读取 Skill…"), false);
+
+  // 2) 已有可用缓存且正在后台强刷：绝不展示“正在读取 Skill…”，继续保留旧列表展示
+  const active = c.activeSkillCatalogContext();
+  const pendingForce = c.loadSkillChoices(active.scope, active.payload, { force: true, background: true });
+  await new Promise(setImmediate);
+  assert.equal(h.calls.length, 2);
+  h.prompt.value = "/"; h.prompt.selectionStart = h.prompt.selectionEnd = 1;
+  c.renderSkillMenu();
+  const renderedTexts = JSON.stringify(h.menu.children[0]);
+  assert.equal(renderedTexts.includes("正在读取 Skill…"), false, "已有可用缓存后台静默刷新时绝不显示加载占位");
+  assert.equal(renderedTexts.includes("review"), true, "后台强刷期间必须保留旧 Skill 列表");
+  h.calls[1].resolve(h.response("review-v2"));
+  await pendingForce;
+  assert.deepEqual(Array.from(c.skillChoices, s => s.name), ["review-v2"]);
+
+  // 3) 源码接线契约：主面板 shell.js 调 syncBackendSkills，侧边可写面板 session-composer.js 调 syncPaneSkillCatalog
+  assert.match(remoteSource.moduleText("features/shell.js"), /syncBackendModels\(\);\s*syncBackendSkills\(\{\s*syncFromComposer:\s*true\s*\}\);/);
+  assert.match(remoteSource.moduleText("features/composer/session-composer.js"), /menuController\.syncPaneSkillCatalog\?\.\(\);/);
+  assert.match(remoteSource.moduleText("features/composer/session-menu-controller.js"), /function syncPaneSkillCatalog\(\)/);
+});
+
+test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先级提升、多实例防错猜、纯隔离后端持久化失效代次、盘符根目录与防卡死", async () => {
+  const store = new Map();
+  const promoted = [];
+  const apiCalls = [];
+  const settledNotifies = [];
+  const session = { device: { id: "dev-r1", createdAtMs: 1700000000000 }, readOnly: false };
+  const sidebarData = {
+    recent: [{ id: "agy-t1", backend: "antigravity", instanceId: "antigravity:local", cwd: "C:\\" }],
+    pinnedThreads: [],
+    projects: [{ id: "proj-c", roots: ["c:/"], threads: [] }],
+  };
+  let forkSyncCalls = 0;
+  let mainPaneMissing = false;
+  let mainThread = null;
+  let enabledInstances = [
+    { id: "claude:local", backend: "claude", ready: true, installed: true },
+    { id: "claude:wsl:Ubuntu:alice", backend: "claude", ready: true, installed: true },
+    { id: "antigravity:local", backend: "antigravity", ready: true, installed: true },
+  ];
+
+  function buildR1Ctx({ connected = true, globalEpoch = "", storeRef = store } = {}) {
+    const ctx = rawVm.createContext({
+      Date, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error, Symbol, AbortController,
+      setTimeout: () => 1, clearTimeout() {}, queueMicrotask,
+      document: { hidden: false }, navigator: { onLine: connected }, pageLeaving: false,
+      connected, session, sidebar: sidebarData,
+      appearance: { sessionInstances: { "claude:local": true, "claude:wsl:Ubuntu:alice": true, "antigravity:local": true }, sessionTypes: {} },
+      selectedId: null, creating: true, creationProject: "proj-c",
+      creationBackend: "antigravity", creationInstanceId: "antigravity:local",
+      activeBackend: () => ctx.creating ? ctx.creationBackend : (mainThread?.backend || (String(ctx.selectedId || "").startsWith("claude-") ? "claude" : "antigravity")),
+      conversationBackend: v => v?.backend || (String(v?.id || "").startsWith("claude-") ? "claude" : "antigravity"),
+      isClaude: () => ctx.activeBackend() === "claude",
+      isAntigravity: () => ctx.activeBackend() === "antigravity",
+      backendCapability: () => true,
+      threadReadOnly: () => false,
+      currentThreadDisplay: () => mainThread,
+      privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
+      readMainSessionState: () => ({ selectedId: ctx.selectedId, thread: mainThread, creating: ctx.creating, selectionVersion: 1 }),
+      getMainConversationPane: () => ({ state: { threadMissing: mainPaneMissing, threadMissingChecking: false } }),
+      getMainPaneRef: name => name === "projectSelect" ? { value: ctx.creationProject } : null,
+      getMainPaneComposer: () => ({ state: { selectedSkills: [] } }),
+      getConversationPanesForThread: () => [],
+      notifyAllPanesSkillsUpdated: scope => settledNotifies.push(scope),
+      notifySidePanesSkillsUpdated: scope => settledNotifies.push(`side:${scope}`),
+      loadModels: async () => [],
+      scheduleMessages() {},
+      updateComposer() {},
+      syncAntigravityForkCapability: (_inst, fork) => {
+        if (!mainThread) return false;
+        forkSyncCalls += 1;
+        mainThread.capabilities = { ...(mainThread.capabilities || {}), forkThread: fork === true };
+        return true;
+      },
+      promoteReadPriority: (req, prio) => {
+        if (prio !== "background" && req.resourcePriority === "background") {
+          req.resourcePriority = "foreground";
+          promoted.push(prio);
+        }
+      },
+      randomId: () => "epoch-r1-inv",
+      element: () => ({ classList: { add() {} }, setAttribute() {}, innerHTML: "" }),
+      icon: () => ({ classList: { add() {} } }),
+      promptOptimizationIcon: () => ({ classList: { add() {} } }),
+      SLASH_COMMAND_ALIASES: { compact: ["compact"], promptOptimize: ["optimize"] },
+      scoreSlashCandidate: () => 1,
+      modelContextKey: () => ctx.activeInstanceId(),
+      modelDefaults: { model: "", reasoningEffort: "" },
+      modelsLoadedAt: 0, modelsPromise: null, modelsRetryAt: 0, modelsScope: "",
+      setModelDefaults(v) { ctx.modelDefaults = v; return v; },
+      readScope: JSON.stringify([session.device.id, session.device.createdAtMs]),
+      readCache: {
+        async get(_owner, kind, id) { return storeRef.get(`${kind}:${id}`) ?? null; },
+        async put(_owner, kind, id, val) { storeRef.set(`${kind}:${id}`, val); return true; },
+      },
+      optionalCachedRead: p => p,
+      cacheDisplayData: (kind, id, val) => { storeRef.set(`${kind}:${id}`, val); },
+      notice() {},
+      api: async (path, payload, _id, signal, opts) => {
+        const entry = { path, payload: { ...payload }, opts: opts || null, aborted: false, deferred: deferred() };
+        signal?.addEventListener?.("abort", () => {
+          entry.aborted = true;
+          entry.deferred.reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        });
+        apiCalls.push(entry);
+        return await entry.deferred.promise;
+      },
+    });
+    for (const mod of ["features/session/instances.js", "features/composer/skill-catalog.js", "features/composer/skills.js"]) {
+      rawVm.runInContext(remoteSource.moduleText(mod), ctx, { filename: mod });
+    }
+    rawVm.runInContext(`
+      setSessionInstances(${JSON.stringify(enabledInstances)});
+      globalThis.__skillCatalogs = skillCatalogs;
+      globalThis.__skillScopeAliases = skillScopeAliases;
+      globalThis.__skillCatalogRetryAt = skillCatalogRetryAt;
+    `, ctx);
+    if (globalEpoch) rawVm.runInContext(`setGlobalSkillEpoch(${JSON.stringify(globalEpoch)});`, ctx);
+    return ctx;
+  }
+
+  // 1) Bug 9: Windows 盘符根目录大小写统一
+  const ctx = buildR1Ctx();
+  assert.equal(ctx.skillCwdKey("C:\\"), "cwd:c:");
+  assert.equal(ctx.skillCwdKey("c:/"), "cwd:c:");
+  assert.equal(
+    ctx.skillScopeKey("antigravity:antigravity:local:thread:agy-t1"),
+    ctx.skillScopeKey("antigravity:antigravity:local:project:proj-c"),
+    "C:\\ 与 c:/ 应归一化为同一缓存键"
+  );
+
+  // 2) Bug 1: Antigravity 首次 applySkillCatalog 时 mainThread 尚未就绪，后续 thread 落位再调不得因去重早退永久跳过 fork 同步
+  ctx.creating = false; ctx.selectedId = "agy-t1"; mainThread = null;
+  const agyRecord = {
+    cwd: "C:/", loadedAt: Date.now(), epoch: "", backend: "antigravity", instanceId: "antigravity:local",
+    globalPaths: [], nativeCapabilities: { goal: true, fork: true },
+    data: [{ name: "agy-cmd", command: "agy-cmd", path: "antigravity-skill:agy-cmd", backend: "antigravity", scope: "native" }],
+  };
+  const agyKey = ctx.skillScopeKey("antigravity:antigravity:local:thread:agy-t1");
+  ctx.__skillCatalogs.set(agyKey, agyRecord);
+  ctx.syncBackendSkills({ syncFromComposer: true });
+  assert.equal(forkSyncCalls, 0);
+  mainThread = { id: "agy-t1", backend: "antigravity", instanceId: "antigravity:local", cwd: "C:\\", capabilities: {} };
+  ctx.syncBackendSkills({ syncFromComposer: true });
+  assert.equal(forkSyncCalls, 1, "thread 就绪后二次进入 applySkillCatalog 必须补同步 Antigravity fork 能力");
+  assert.equal(mainThread.capabilities.forkThread, true);
+
+  // 3) Bug 10: sideIdleReleased 或 threadMissing 态不得触发后台请求
+  const beforeGuard = apiCalls.length;
+  ctx.__skillCatalogs.clear();
+  mainThread.sideIdleReleased = true;
+  ctx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(apiCalls.length, beforeGuard, "sideIdleReleased 会话不得触发后台 Skill 预热");
+  delete mainThread.sideIdleReleased;
+  mainPaneMissing = true;
+  ctx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(apiCalls.length, beforeGuard, "threadMissing 会话不得触发后台 Skill 预热");
+  mainPaneMissing = false;
+
+  // 4) Bug 7: 多实例 Claude 会话在 thread/summary 均无实例元数据时，不得错猜默认实例发起探测
+  ctx.creating = false; ctx.selectedId = "claude-unknown-inst"; mainThread = null;
+  assert.equal(ctx.threadInstanceConfirmed("claude-unknown-inst", "claude", null), false);
+  const beforeUnknownInst = apiCalls.length;
+  ctx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(apiCalls.length, beforeUnknownInst, "多实例未确认归属前不得盲目按默认实例发请求");
+
+  // 5) Bug 6: 后台 P3 预热在途时，用户按 /（foreground）必须提升在途请求优先级
+  ctx.creating = true; ctx.selectedId = null; ctx.creationBackend = "claude"; ctx.creationInstanceId = "claude:local";
+  ctx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(apiCalls.length, beforeUnknownInst + 1);
+  assert.equal(apiCalls.at(-1).opts?.resourcePriority, "background");
+  const fgScope = "claude:claude:local:project:proj-c";
+  const fgLoad = ctx.loadSkillChoices(fgScope, { projectId: "proj-c", backend: "claude", instanceId: "claude:local" });
+  assert.deepEqual(promoted, ["foreground"], "前景打开 / 菜单复用在途后台预热时必须提升优先级至 foreground");
+  apiCalls.at(-1).deferred.resolve({
+    ok: true, backend: "claude", instanceId: "claude:local", cwd: "c:/",
+    data: [{ name: "review", command: "review", path: "claude-skill:review", backend: "claude", scope: "native" }],
+    nativeCapabilities: { compact: true, goal: true },
+  });
+  await fgLoad;
+
+  // 6) Bug 8: 纯 Claude 用户（globalSkillsLoadedAt === 0）调用 invalidateSkillCatalogs 必须落盘 epoch 并清 skillScopeAliases，重启后旧缓存判 stale 并在后台静默重刷
+  ctx.__skillScopeAliases.set("stale-alias", "old-key");
+  settledNotifies.length = 0;
+  await ctx.refreshSkillCatalog({ reload: false });
+  assert.equal(ctx.__skillScopeAliases.size, 0, "invalidateSkillCatalogs 必须清理 skillScopeAliases");
+  assert.equal(store.get("skills:global")?.epoch, "epoch-r1-inv", "纯隔离后端失效也必须持久化 epoch");
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(settledNotifies.includes(""), "reload:false 失效必须广播空作用域通知以解除打开菜单的读取态卡死");
+
+  const coldAfterInv = buildR1Ctx({ connected: true, globalEpoch: "" });
+  coldAfterInv.creating = true; coldAfterInv.creationBackend = "claude"; coldAfterInv.creationInstanceId = "claude:local";
+  const beforeColdInv = apiCalls.length;
+  coldAfterInv.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", coldAfterInv), s => s.name), ["review"], "重启后仍先展示旧缓存不闪空");
+  assert.equal(apiCalls.length, beforeColdInv + 1, "恢复失效 epoch 后应识别旧磁盘缓存为 stale 并后台静默重刷");
+  assert.equal(apiCalls.at(-1).payload.forceReload, true);
+  apiCalls.at(-1).deferred.resolve({
+    ok: true, backend: "claude", instanceId: "claude:local", cwd: "c:/",
+    data: [{ name: "review-new", command: "review-new", path: "claude-skill:review-new", backend: "claude", scope: "native" }],
+    nativeCapabilities: { compact: true, goal: true },
+  });
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepEqual(Array.from(rawVm.runInContext("skillChoices", coldAfterInv), s => s.name), ["review-new"]);
+
+  // 7) Bug 5: 慢速读盘返回旧记录不得覆写内存中已拉回的更新鲜网络目录
+  const freshLoadedAt = Date.now();
+  const slowStore = new Map();
+  let releaseSlowDisk;
+  const freshCtx = buildR1Ctx({ connected: true, storeRef: slowStore });
+  freshCtx.creating = true; freshCtx.creationBackend = "claude"; freshCtx.creationInstanceId = "claude:local";
+  const keyC = freshCtx.skillScopeKey("claude:claude:local:project:proj-c");
+  freshCtx.readCache.get = async (_o, kind, id) => {
+    if (kind === "skills" && id === keyC) {
+      return await new Promise(r => {
+        releaseSlowDisk = () => r({
+          cwd: "c:/", loadedAt: freshLoadedAt - 60_000, epoch: "", backend: "claude", instanceId: "claude:local",
+          globalPaths: [], data: [{ name: "old-disk", command: "old-disk", path: "claude-skill:old-disk", backend: "claude", scope: "native" }],
+        });
+      });
+    }
+    return null;
+  };
+  const paneHydrate = freshCtx.loadPaneSkillChoices("claude:claude:local:project:proj-c", { projectId: "proj-c", backend: "claude", instanceId: "claude:local" });
+  // 读盘尚未返回时，内存已写入更新鲜的网络结果
+  freshCtx.__skillCatalogs.set(keyC, {
+    cwd: "c:/", loadedAt: freshLoadedAt, epoch: "", backend: "claude", instanceId: "claude:local",
+    globalPaths: [], data: [{ name: "fresh-net", command: "fresh-net", path: "claude-skill:fresh-net", backend: "claude", scope: "native" }],
+  });
+  releaseSlowDisk();
+  await paneHydrate;
+  assert.equal(freshCtx.__skillCatalogs.get(keyC).data[0].name, "fresh-net", "慢盘旧缓存绝不得覆盖内存中更新鲜的网络目录");
+
+  // 8) Bug 4: refreshCachedCatalogs 遵守退避、断连与只读守卫，不再绕过退避重发
+  const backoffCtx = buildR1Ctx({ connected: true });
+  backoffCtx.creating = true; backoffCtx.creationBackend = "codex"; backoffCtx.creationInstanceId = "codex:local";
+  rawVm.runInContext(`setGlobalSkillsLoadedAt(${Date.now()});`, backoffCtx);
+  const codexKey = backoffCtx.skillScopeKey("project:proj-c");
+  backoffCtx.__skillCatalogRetryAt.set(codexKey, Date.now() + 120_000);
+  const beforeBackoff = apiCalls.length;
+  backoffCtx.refreshCachedCatalogs();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(apiCalls.length, beforeBackoff, "refreshCachedCatalogs 必须遵守 skillCatalogRetryAt 退避，不得绕过重发");
+
+  // 9) Bug 2 & Bug 3 源码契约：侧边面板 onSkillsUpdated 先同步 + 菜单，且带 dataset.state === "error" 保护与失效自动续拉
+  const menuSrc = remoteSource.moduleText("features/composer/session-menu-controller.js");
+  assert.match(menuSrc, /onSkillsUpdated:\s*\(scope = ""\) => \{[\s\S]*?syncAddMenuOptions\(\);[\s\S]*?if \(isSlashContextBlocked\(\) \|\| document\.activeElement !== prompt\)/);
+  assert.match(menuSrc, /if \(skillMenu\.dataset\?\.state === "error"/);
+  assert.match(menuSrc, /if \(!scope && active\.query && targetScope && !skillCatalogUsable\(targetScope\)/);
+});
+
+test("Skill 缓存审查 R2 回归：复用在途防AbortError与误杀侧边、错误态防updateComposer擦除、Codex强刷清僵尸全局项、cwd补齐退避对齐与AGY旧缓存补探", async () => {
+  const store = new Map();
+  const apiCalls = [];
+  const session = { device: { id: "dev-r2", createdAtMs: 1700000000000 }, readOnly: false };
+  const sidebarData = {
+    recent: [
+      { id: "t-same-1", backend: "codex", cwd: "E:/repo-shared" },
+      { id: "t-same-2", backend: "codex", cwd: "E:/repo-shared" },
+      { id: "t-other", backend: "codex", cwd: "E:/repo-other" },
+      { id: "t-late-cwd", backend: "codex", cwd: "" },
+    ],
+    pinnedThreads: [],
+    projects: [{ id: "proj-agy", roots: ["E:/agy-proj"], threads: [] }],
+  };
+  let mainThread = null;
+  let agyEnabled = true;
+
+  function buildR2Ctx() {
+    const ctx = rawVm.createContext({
+      Date, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error, Symbol, AbortController,
+      setTimeout: () => 1, clearTimeout() {}, queueMicrotask,
+      document: { hidden: false }, navigator: { onLine: true }, pageLeaving: false,
+      connected: true, session, sidebar: sidebarData,
+      selectedId: "t-same-1", creating: false, creationProject: "proj-agy",
+      creationBackend: "codex", creationInstanceId: "codex:local",
+      activeBackend: () => ctx.creating ? ctx.creationBackend : (mainThread?.backend || "codex"),
+      activeInstanceId: () => ctx.creating ? ctx.creationInstanceId : (mainThread?.instanceId || "codex:local"),
+      isClaude: () => ctx.activeBackend() === "claude",
+      isAntigravity: () => ctx.activeBackend() === "antigravity",
+      backendCapability: () => true,
+      sessionInstanceEnabled: id => id === "antigravity:local" ? agyEnabled : true,
+      threadInstanceConfirmed: () => true,
+      threadReadOnly: () => false,
+      privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
+      readMainSessionState: () => ({ selectedId: ctx.selectedId, thread: mainThread, creating: ctx.creating, selectionVersion: 1 }),
+      getMainConversationPane: () => ({ state: { threadMissing: false, threadMissingChecking: false } }),
+      getMainPaneRef: name => name === "projectSelect" ? { value: ctx.creationProject } : null,
+      getMainPaneComposer: () => ({ state: { selectedSkills: [] } }),
+      getConversationPanesForThread: () => [],
+      notifyAllPanesSkillsUpdated() {}, notifySidePanesSkillsUpdated() {},
+      loadModels: async () => [], scheduleMessages() {}, updateComposer() {},
+      syncAntigravityForkCapability: () => false,
+      promoteReadPriority() {},
+      randomId: () => "epoch-r2",
+      element: () => ({ classList: { add() {} }, setAttribute() {}, innerHTML: "" }),
+      icon: () => ({ classList: { add() {} } }),
+      promptOptimizationIcon: () => ({ classList: { add() {} } }),
+      SLASH_COMMAND_ALIASES: { compact: ["compact"], promptOptimize: ["optimize"] },
+      scoreSlashCandidate: () => 1,
+      modelContextKey: () => ctx.activeInstanceId(),
+      modelDefaults: { model: "", reasoningEffort: "" },
+      modelsLoadedAt: 0, modelsPromise: null, modelsRetryAt: 0, modelsScope: "",
+      setModelDefaults(v) { ctx.modelDefaults = v; return v; },
+      readScope: JSON.stringify([session.device.id, session.device.createdAtMs]),
+      readCache: {
+        async get(_owner, kind, id) { return store.get(`${kind}:${id}`) ?? null; },
+        async put(_owner, kind, id, val) { store.set(`${kind}:${id}`, val); return true; },
+      },
+      optionalCachedRead: p => p,
+      cacheDisplayData: (kind, id, val) => { store.set(`${kind}:${id}`, val); },
+      api: async (path, payload, _id, signal, opts) => {
+        const entry = { path, payload: { ...payload }, opts: opts || null, aborted: false, deferred: deferred() };
+        signal?.addEventListener?.("abort", () => {
+          entry.aborted = true;
+          entry.deferred.reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        });
+        apiCalls.push(entry);
+        return await entry.deferred.promise;
+      },
+    });
+    for (const mod of ["features/composer/skill-catalog.js", "features/composer/skills.js"]) {
+      rawVm.runInContext(remoteSource.moduleText(mod), ctx, { filename: mod });
+    }
+    rawVm.runInContext(`
+      globalThis.__skillCatalogs = skillCatalogs;
+      globalThis.__skillCatalogRetryAt = skillCatalogRetryAt;
+      globalThis.__globalSkillChoices = () => globalSkillChoices;
+    `, ctx);
+    return ctx;
+  }
+
+  // 1) Bug R2-1 路径 A：主面板与侧边面板复用同目录在途请求，主面板切往另一项目不得误杀侧边共享请求
+  const ctx = buildR2Ctx();
+  const mainLoad = ctx.loadSkillChoices("thread:t-same-1", { threadId: "t-same-1" });
+  await new Promise(setImmediate);
+  assert.equal(apiCalls.length, 1);
+  const sideLoad = ctx.loadPaneSkillChoices("thread:t-same-2", { threadId: "t-same-2" });
+  await new Promise(setImmediate);
+  assert.equal(apiCalls.length, 1, "同 cwd 侧边面板应复用主面板在途请求");
+  ctx.selectedId = "t-other";
+  const otherLoad = ctx.loadSkillChoices("thread:t-other", { threadId: "t-other" });
+  await new Promise(setImmediate);
+  assert.equal(apiCalls[0].aborted, false, "已被侧边面板复用的请求在主面板切走时不得被误 abort");
+  apiCalls[0].deferred.resolve({
+    ok: true, cwd: "E:/repo-shared",
+    data: [{ name: "global-old", path: "C:/g/old/SKILL.md", scope: "user" }, { name: "global-keep", path: "C:/g/keep/SKILL.md", scope: "user" }],
+  });
+  apiCalls[1].deferred.resolve({
+    ok: true, cwd: "E:/repo-other",
+    data: [{ name: "global-old", path: "C:/g/old/SKILL.md", scope: "user" }, { name: "global-keep", path: "C:/g/keep/SKILL.md", scope: "user" }],
+  });
+  const [sideRec] = await Promise.all([sideLoad, mainLoad, otherLoad]);
+  assert.ok(sideRec, "侧边面板应完整收到共享目录结果");
+
+  // 2) Bug R2-1 路径 B：侧边面板复用在途非强刷请求时被 force:true 替换，不得抛 AbortError 而应跟随 replacedBy 拿到新结果
+  store.clear();
+  ctx.__skillCatalogs.clear();
+  const bgReq = ctx.loadPaneSkillChoices("thread:t-same-1", { threadId: "t-same-1" }, { background: true });
+  await new Promise(setImmediate);
+  const idxBeforeReplace = apiCalls.length - 1;
+  const followerReq = ctx.loadPaneSkillChoices("thread:t-same-2", { threadId: "t-same-2" });
+  const forcedReq = ctx.loadPaneSkillChoices("thread:t-same-1", { threadId: "t-same-1" }, { force: true });
+  await new Promise(setImmediate);
+  assert.equal(apiCalls[idxBeforeReplace].aborted, true);
+  apiCalls.at(-1).deferred.resolve({
+    ok: true, cwd: "E:/repo-shared",
+    data: [{ name: "global-keep", path: "C:/g/keep/SKILL.md", scope: "user" }, { name: "repo-v2", path: "E:/repo-shared/SKILL.md", scope: "repo" }],
+  });
+  const [followerRec, forcedRec] = await Promise.all([followerReq, forcedReq, bgReq]);
+  assert.equal(followerRec?.data?.[0]?.name, "repo-v2", "复用方被强刷替换后不得泄漏 AbortError，须跟随 replacedBy 拿到最新目录");
+  assert.equal(forcedRec?.data?.[0]?.name, "repo-v2");
+
+  // 3) Bug R2-3：强刷/失效后 Codex 全局 Skill 必须以最新返回为权威，清除已删除的 global-old
+  assert.deepEqual(Array.from(ctx.__globalSkillChoices(), s => s.name), ["global-keep"], "强刷/失效后已删除的旧全局 Skill 不得僵尸残留");
+
+  // 4) Bug R2-4：请求以 context: 键发起期间 cwd 补齐，失败后退避必须同步落到最新 cwd: 键
+  ctx.selectedId = "t-late-cwd"; mainThread = { id: "t-late-cwd", backend: "codex", cwd: "" };
+  const lateFail = ctx.loadSkillChoices("thread:t-late-cwd", { threadId: "t-late-cwd" });
+  await new Promise(setImmediate);
+  const lateCallIdx = apiCalls.length - 1;
+  mainThread.cwd = "E:/repo-late";
+  apiCalls[lateCallIdx].deferred.reject(new Error("read failed"));
+  await assert.rejects(lateFail, /read failed/);
+  const lateCwdKey = ctx.skillScopeKey("thread:t-late-cwd");
+  assert.equal(lateCwdKey, "cwd:e:/repo-late");
+  assert.ok((ctx.__skillCatalogRetryAt.get(lateCwdKey) || 0) > Date.now(), "cwd 在途补齐后失败退避必须写入最新 cwd 键");
+  const callsBeforeLateSync = apiCalls.length;
+  ctx.syncBackendSkills({ syncFromComposer: true });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(apiCalls.length, callsBeforeLateSync, "最新 cwd 键退避生效，后台 syncBackendSkills 不得立即重发");
+
+  // 5) Bug R2-5：ensureAntigravityCommandCatalog 尊重停用/隐藏门禁，且对缺 fork 的旧缓存先应用再后台强刷补齐
+  ctx.creating = true; ctx.selectedId = null; ctx.creationBackend = "antigravity"; ctx.creationInstanceId = "antigravity:local";
+  agyEnabled = false;
+  const callsBeforeDisabled = apiCalls.length;
+  ctx.ensureAntigravityCommandCatalog();
+  assert.equal(apiCalls.length, callsBeforeDisabled, "停用的 Antigravity 实例不得由 ensureAntigravityCommandCatalog 触发探测");
+  agyEnabled = true;
+  const agyScope = "antigravity:antigravity:local:project:proj-agy";
+  const agyKey = ctx.skillScopeKey(agyScope);
+  ctx.__skillCatalogs.set(agyKey, {
+    cwd: "E:/agy-proj", loadedAt: Date.now(), epoch: "epoch-r2", backend: "antigravity", instanceId: "antigravity:local",
+    globalPaths: [], nativeCapabilities: { goal: true },
+    data: [{ name: "old-agy", command: "old-agy", path: "antigravity-skill:old-agy", backend: "antigravity", scope: "native" }],
+  });
+  ctx.ensureAntigravityCommandCatalog();
+  await new Promise(setImmediate);
+  assert.equal(apiCalls.length, callsBeforeDisabled + 1, "缺少 fork 字段的旧 Antigravity 缓存应在后台强刷补齐");
+  assert.equal(apiCalls.at(-1).payload.forceReload, true);
+  assert.equal(apiCalls.at(-1).opts?.resourcePriority, "background");
+  apiCalls.at(-1).deferred.resolve({
+    ok: true, backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/agy-proj",
+    data: [{ name: "old-agy", command: "old-agy", path: "antigravity-skill:old-agy", backend: "antigravity", scope: "native" }],
+    nativeCapabilities: { goal: true, fork: true, compact: true },
+  });
+  await new Promise(setImmediate);
+
+  // 6) Bug R2-2：错误态菜单在被动 preserveError 重绘时不被擦除/关闭，且 closeSessionSkillMenu 清理 dataset.state
+  const h = claudeSlashMenuHarness(), mc = h.context;
+  h.prompt.value = "/rev"; h.prompt.selectionStart = h.prompt.selectionEnd = 4;
+  mc.renderSkillMenu("读取 Skill 列表失败");
+  assert.equal(h.menu.hidden, false);
+  assert.equal(h.menu.dataset.state, "error");
+  mc.renderSkillMenu("", { preserveError: true });
+  assert.equal(h.menu.hidden, false, "updateComposer 触发的 preserveError 重绘不得关闭已展示的错误提示");
+  assert.equal(h.menu.dataset.state, "error");
+  assert.equal(h.menu.children[0].children[0]?.textContent, "读取 Skill 列表失败");
+  mc.closeSessionSkillMenu();
+  assert.equal(h.menu.dataset.state, undefined, "关闭菜单后必须清理 dataset.state");
+  assert.match(remoteSource.moduleText("features/composer/session-composer.js"), /renderSkillMenu\("",\s*\{\s*preserveError:\s*true\s*\}\)/);
+});
+
+test("Skill 缓存审查 R3 回归：强刷替换继承paneScope防误杀、AGY旧服务端缺fork不反复强刷、错误态方向键保留错误与主面板实例摘要对齐", async () => {
+  const store = new Map();
+  const apiCalls = [];
+  const session = { device: { id: "dev-r3", createdAtMs: 1700000000000 }, readOnly: false };
+  const sidebarData = {
+    recent: [
+      { id: "r3-same-1", backend: "codex", cwd: "E:/r3-shared" },
+      { id: "r3-same-2", backend: "codex", cwd: "E:/r3-shared" },
+      { id: "r3-other", backend: "codex", cwd: "E:/r3-other" },
+    ],
+    pinnedThreads: [],
+    projects: [{ id: "proj-agy-old", roots: ["E:/agy-old"], threads: [] }],
+  };
+  const ctx = rawVm.createContext({
+    Date, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error, Symbol, AbortController,
+    setTimeout: () => 1, clearTimeout() {}, queueMicrotask,
+    document: { hidden: false }, navigator: { onLine: true }, pageLeaving: false,
+    connected: true, session, sidebar: sidebarData,
+    selectedId: "r3-same-1", creating: false, creationProject: "proj-agy-old",
+    creationBackend: "codex", creationInstanceId: "codex:local",
+    activeBackend: () => ctx.creating ? ctx.creationBackend : "codex",
+    activeInstanceId: () => ctx.creating ? ctx.creationInstanceId : "codex:local",
+    isClaude: () => ctx.activeBackend() === "claude",
+    isAntigravity: () => ctx.activeBackend() === "antigravity",
+    backendCapability: () => true,
+    sessionInstanceEnabled: () => true,
+    threadInstanceConfirmed: () => true,
+    threadReadOnly: () => false,
+    privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
+    readMainSessionState: () => ({ selectedId: ctx.selectedId, thread: null, creating: ctx.creating, selectionVersion: 1 }),
+    getMainConversationPane: () => ({ state: { threadMissing: false, threadMissingChecking: false } }),
+    getMainPaneRef: name => name === "projectSelect" ? { value: ctx.creationProject } : null,
+    getMainPaneComposer: () => ({ state: { selectedSkills: [] } }),
+    getConversationPanesForThread: () => [],
+    notifyAllPanesSkillsUpdated() {}, notifySidePanesSkillsUpdated() {},
+    loadModels: async () => [], scheduleMessages() {}, updateComposer() {},
+    syncAntigravityForkCapability: () => false,
+    promoteReadPriority() {},
+    randomId: () => "epoch-r3",
+    element: () => ({ classList: { add() {} }, setAttribute() {}, innerHTML: "" }),
+    icon: () => ({ classList: { add() {} } }),
+    promptOptimizationIcon: () => ({ classList: { add() {} } }),
+    SLASH_COMMAND_ALIASES: { compact: ["compact"], promptOptimize: ["optimize"] },
+    scoreSlashCandidate: () => 1,
+    modelContextKey: () => ctx.activeInstanceId(),
+    modelDefaults: { model: "", reasoningEffort: "" },
+    modelsLoadedAt: 0, modelsPromise: null, modelsRetryAt: 0, modelsScope: "",
+    setModelDefaults(v) { ctx.modelDefaults = v; return v; },
+    readScope: JSON.stringify([session.device.id, session.device.createdAtMs]),
+    readCache: {
+      async get(_owner, kind, id) { return store.get(`${kind}:${id}`) ?? null; },
+      async put(_owner, kind, id, val) { store.set(`${kind}:${id}`, val); return true; },
+    },
+    optionalCachedRead: p => p,
+    cacheDisplayData: (kind, id, val) => { store.set(`${kind}:${id}`, val); },
+    api: async (path, payload, _id, signal, opts) => {
+      const entry = { path, payload: { ...payload }, opts: opts || null, aborted: false, deferred: deferred() };
+      signal?.addEventListener?.("abort", () => {
+        entry.aborted = true;
+        entry.deferred.reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      });
+      apiCalls.push(entry);
+      return await entry.deferred.promise;
+    },
+  });
+  for (const mod of ["features/composer/skill-catalog.js", "features/composer/skills.js"]) {
+    rawVm.runInContext(remoteSource.moduleText(mod), ctx, { filename: mod });
+  }
+  rawVm.runInContext("globalThis.__skillCatalogs = skillCatalogs;", ctx);
+
+  // 1) Bug R3-2: 主面板 reqA 被侧边面板复用后，再被主面板 force:true 替换为 reqB，reqB 须继承 paneScope，主面板切往他处不得误杀 reqB
+  const mainA = ctx.loadSkillChoices("thread:r3-same-1", { threadId: "r3-same-1" });
+  await new Promise(setImmediate);
+  const sideFollow = ctx.loadPaneSkillChoices("thread:r3-same-2", { threadId: "r3-same-2" });
+  await new Promise(setImmediate);
+  const mainForceB = ctx.loadSkillChoices("thread:r3-same-1", { threadId: "r3-same-1" }, { force: true });
+  await new Promise(setImmediate);
+  assert.equal(apiCalls.length, 2);
+  assert.equal(apiCalls[0].aborted, true);
+  // 主面板切往另一项目
+  ctx.selectedId = "r3-other";
+  const mainOther = ctx.loadSkillChoices("thread:r3-other", { threadId: "r3-other" });
+  await new Promise(setImmediate);
+  assert.equal(apiCalls[1].aborted, false, "强刷替换后的 reqB 必须继承 replacedRequest.paneScope，主面板切走不得误杀侧边共享请求");
+  apiCalls[1].deferred.resolve({ ok: true, cwd: "E:/r3-shared", data: [{ name: "shared-ok", path: "E:/r3-shared/SKILL.md", scope: "repo" }] });
+  apiCalls[2].deferred.resolve({ ok: true, cwd: "E:/r3-other", data: [{ name: "other-ok", path: "E:/r3-other/SKILL.md", scope: "repo" }] });
+  const [sideResult] = await Promise.all([sideFollow, mainA, mainForceB, mainOther]);
+  assert.equal(sideResult?.data?.[0]?.name, "shared-ok");
+
+  // 2) Bug R3-3: Antigravity 旧服务端成功返回但仍不含 fork 字段时，记录 forkProbed:true，后续点击 + 或切会话不再反复强刷
+  ctx.creating = true; ctx.selectedId = null; ctx.creationBackend = "antigravity"; ctx.creationInstanceId = "antigravity:local";
+  const agyScope = "antigravity:antigravity:local:project:proj-agy-old";
+  const agyKey = ctx.skillScopeKey(agyScope);
+  ctx.__skillCatalogs.set(agyKey, {
+    cwd: "E:/agy-old", loadedAt: Date.now(), epoch: "", backend: "antigravity", instanceId: "antigravity:local",
+    globalPaths: [], nativeCapabilities: { goal: true },
+    data: [{ name: "old-cmd", command: "old-cmd", path: "antigravity-skill:old-cmd", backend: "antigravity", scope: "native" }],
+  });
+  const beforeProbe = apiCalls.length;
+  ctx.ensureAntigravityCommandCatalog({ interactive: true });
+  await new Promise(setImmediate);
+  assert.equal(apiCalls.length, beforeProbe + 1, "缺 fork 的旧缓存首次应触发补探");
+  apiCalls.at(-1).deferred.resolve({
+    ok: true, backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/agy-old",
+    data: [{ name: "old-cmd", command: "old-cmd", path: "antigravity-skill:old-cmd", backend: "antigravity", scope: "native" }],
+    nativeCapabilities: { goal: true }, // 模拟旧服务端不返回 fork
+  });
+  await new Promise(setImmediate);
+  assert.equal(ctx.__skillCatalogs.get(agyKey)?.forkProbed, true);
+  ctx.ensureAntigravityCommandCatalog({ interactive: true });
+  ctx.ensureAntigravityCommandCatalog();
+  await new Promise(setImmediate);
+  assert.equal(apiCalls.length, beforeProbe + 1, "已探测过的旧服务端响应标记 forkProbed:true，不得每次点击 + 反复强刷");
+
+  // 3) Bug R3-4: 错误态菜单按方向键切换底部内置命令高亮时保留顶部错误提示，关闭后彻底清理 dataset.errorMessage
+  const h = claudeSlashMenuHarness(), mc = h.context;
+  h.prompt.value = "/"; h.prompt.selectionStart = h.prompt.selectionEnd = 1;
+  mc.renderSkillMenu("自定义 Skill 读取失败");
+  assert.equal(h.menu.dataset.state, "error");
+  assert.equal(h.menu.dataset.errorMessage, "自定义 Skill 读取失败");
+  assert.equal(mc.skillIndex, 0);
+  mc.handleSlashKeydown({ key: "ArrowDown", preventDefault() {} });
+  assert.equal(mc.skillIndex, 1, "方向键应正常移动底部命令高亮");
+  assert.equal(h.menu.dataset.state, "error", "按方向键切换命令高亮不得清除错误状态");
+  assert.equal(h.menu.children[0].children[0]?.textContent, "自定义 Skill 读取失败");
+  mc.closeSessionSkillMenu();
+  assert.equal(h.menu.dataset.errorMessage, undefined, "关闭菜单后必须清理 dataset.errorMessage");
+
+  // 4) Bug R3-1 源码契约：主面板 activePaneInstanceId 优先走 activeInstanceId()，避免 thread 未加载前错猜默认实例
+  assert.match(
+    remoteSource.moduleText("features/composer/session-composer.js"),
+    /const activePaneInstanceId = \(\) => \{\s*if \(!fixedThread \|\| isCreating\(\)\) return activeInstanceId\(\);/
+  );
+});

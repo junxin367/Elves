@@ -168,6 +168,10 @@ export async function restoreReadViews(value) {
     setGlobalSkillChoices(saved.globalSkills.data); setGlobalSkillsLoadedAt(saved.globalSkills.loadedAt);
     setGlobalSkillEpoch(typeof saved.globalSkills.epoch === "string" ? saved.globalSkills.epoch : "");
     setGlobalSkillsInvalidated(saved.globalSkills.invalidated === true);
+  } else if (typeof saved.globalSkills?.epoch === "string" && saved.globalSkills.epoch) {
+    // 纯 Claude / Antigravity 用户无 Codex 全局目录时，也要恢复失效代次，避免重启后已作废的项目缓存重新被判为新鲜。
+    setGlobalSkillEpoch(saved.globalSkills.epoch);
+    setGlobalSkillsInvalidated(saved.globalSkills.invalidated === true);
   }
   if (typeof saved.id === "string" && /^[A-Za-z0-9_-]{1,120}$/.test(saved.id) && !threadDeleted(saved.id)) {
     if (!persistentThreadDisplayAllowed(saved.id, saved.display)

@@ -11,7 +11,7 @@ import {
 import {
   catalogFallbackMs, catalogUsable, setAppliedGlobalSkills, setAppliedSkillCatalog, setGlobalSkillChoices, setGlobalSkillEpoch,
   setGlobalSkillsInvalidated, setGlobalSkillsLoadedAt, setSkillCatalogRevision,
-  skillCatalogRequests, skillCatalogRetryAt,
+  skillCatalogFailures, skillCatalogHydrating, skillCatalogRequests, skillCatalogRetryAt,
   skillCatalogRevision, skillCatalogs, skillScopeAliases, stopCatalogRefresh
 } from "../composer/skill-catalog.js";
 import { recentHistoryPage, visibleMessageAnchor } from "../conversation/history-state.js";
@@ -290,6 +290,8 @@ export function clearReadViews() {
   skillCatalogs.clear(); skillScopeAliases.clear();
   for (const request of skillCatalogRequests.values()) request?.controller?.abort();
   skillCatalogRequests.clear(); setSkillCatalogRevision(skillCatalogRevision + 1);
+  if (typeof skillCatalogHydrating !== "undefined") skillCatalogHydrating.clear();
+  if (typeof skillCatalogFailures !== "undefined") skillCatalogFailures.clear();
   skillCatalogRetryAt.clear(); stopCatalogRefresh();
   setGlobalSkillChoices([]); setGlobalSkillsLoadedAt(0);
   setGlobalSkillEpoch(""); setGlobalSkillsInvalidated(false);

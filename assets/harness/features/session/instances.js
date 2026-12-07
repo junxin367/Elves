@@ -85,6 +85,20 @@ export function activeInstanceId() {
   const display = current || (cached?.id === readMainSessionState().selectedId ? cached : null) || sidebarSummaryForId(readMainSessionState().selectedId);
   return readMainSessionState().creating ? creationInstanceId : conversationInstanceId(display || { id: readMainSessionState().selectedId });
 }
+export function threadInstanceConfirmed(id, backend, paneThread = null) {
+  if (!id || !["claude", "antigravity"].includes(backend)) return true;
+  const current = paneThread?.id === id ? paneThread
+    : readMainSessionState().thread?.id === id ? readMainSessionState().thread : null;
+  if (current?.instanceId || current?.wslDistribution) return true;
+  const cached = typeof currentThreadDisplay === "function" ? currentThreadDisplay() : null;
+  if (cached?.id === id && (cached.instanceId || cached.wslDistribution)) return true;
+  const summary = sidebarSummaryForId(id);
+  if (summary?.instanceId || summary?.wslDistribution) return true;
+  // 多实例下若尚未拿到会话实例元数据，禁止猜默认实例发起目录请求，等待 /api/read/thread 返回真实归属后再探测。
+  const enabledCount = availableSessionInstances()
+    .filter(instance => instance.backend === backend && sessionInstanceEnabled(instance.id)).length;
+  return enabledCount <= 1;
+}
 export function sessionInstanceEnabled(id, preferences = appearance) {
   const instance = availableSessionInstances().find(value => value.id === id);
   // 未安装的本机默认槽位不得在侧栏筛选、新建会话或已启用实例列表中透出，即使历史共享设置里曾残留 true。
