@@ -47139,6 +47139,11 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   const versionCtrl = page.querySelector(".instance-version-control");
   assert.equal(versionCtrl.children.length, 2, "当前版本行右侧必须严格只有版本号 + 1 个操作/状态标签");
   assert.equal(page.querySelector(".instance-version-number").textContent, "v0.170.0");
+  const instSelectInitial = page.querySelector("#settings-general-instance");
+  assert.ok(
+    instSelectInitial.selectOptions.every(o => !o.description),
+    "已安装实例在「会话实例」下拉列表中不得展示版本号或“选中后查看版本”",
+  );
   const actionTag = page.querySelector("#settings-general-version-action");
   assert.equal(actionTag.textContent, "检查更新");
   assert.equal(page.querySelector(".instance-path-prefix").textContent, "C:\\Users\\dev\\AppData\\Roaming\\npm");
@@ -47157,6 +47162,10 @@ test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操
   assert.ok(upgradeTag.classList.contains("instance-version-tag--upgrade"));
   assert.ok(upgradeTag.fullText().includes("升级 v0.172.0"));
   assert.equal(page.querySelector(".instance-version-control").children.length, 2);
+  assert.ok(
+    instSelectInitial.selectOptions.every(o => !o.description),
+    "检查更新发现新版本后，下拉列表仍不得显示版本或新版本提示",
+  );
 
   // 3) 升级失败 -> 展示「查看详情」弹窗与「重试升级」红色标签
   nextUpgradeFails = true;
@@ -47757,7 +47766,11 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   await new Promise(r => setTimeout(r, 15));
   assert.equal(page.querySelector(".instance-version-number").textContent, "v2.1.336");
   assert.equal(page.querySelector("#settings-general-version-action").textContent, "检查并升级");
-  assert.equal(instSelect.selectOptions.find(o => o.value === "claude:local").description, "v2.1.336");
+  assert.equal(
+    instSelect.selectOptions.find(o => o.value === "claude:local").description,
+    undefined,
+    "安装完成后下拉项应清除「未安装」且不显示版本号",
+  );
 
   mounted.dispose();
 

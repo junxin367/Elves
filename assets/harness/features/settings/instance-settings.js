@@ -891,37 +891,20 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   function buildInstanceSelectOptions(extraUnavailableId = "") {
     const list = availableSessionInstances();
     const runtimeById = new Map();
-    let anyMeta = false;
     if (name === "general") {
       for (const inst of list) {
         const rt = inst.id === selected && record?.runtime
           ? record.runtime
           : cachedInstanceSettings(inst.id, "general")?.value?.runtime;
         if (rt) runtimeById.set(inst.id, rt);
-        if (rt?.version || inst.installed === false || rt?.installed === false) anyMeta = true;
       }
-    } else if (list.some(inst => inst.installed === false)) {
-      anyMeta = true;
     }
+    // 用户要求（2026-12-07）：「设置 → 会话实例」下拉列表不显示版本号、新版本提示或“选中后查看版本”，
+    // 版本与升级信息统一由页面内的「版本与升级」卡片展示；下拉项仅在实例异常或未安装时附带状态说明。
     const choices = list.map(instance => {
       const rt = runtimeById.get(instance.id);
       const uninstalled = instance.installed === false || rt?.installed === false;
-      let description = "";
-      if (anyMeta) {
-        if (instance.error) {
-          description = "暂不可用";
-        } else if (uninstalled) {
-          description = "未安装";
-        } else if (name === "general" && rt?.version) {
-          description = rt.hasUpdate && rt.latestVersion
-            ? `${formatVersionText(rt.version)} · 发现新版本 ${formatVersionText(rt.latestVersion)}`
-            : formatVersionText(rt.version);
-        } else if (name === "general") {
-          description = "选中后查看版本";
-        } else {
-          description = "已安装";
-        }
-      }
+      const description = instance.error ? "暂不可用" : uninstalled ? "未安装" : "";
       return {
         value: instance.id,
         label: instance.label,
@@ -938,7 +921,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         value: extraUnavailableId,
         label: previous?.label || extraUnavailableId,
         icon: previous?.icon || extraUnavailableId.split(":")[0],
-        ...(anyMeta ? { description: "暂不可用" } : {}),
+        description: "暂不可用",
         disabled: true,
       });
     }
