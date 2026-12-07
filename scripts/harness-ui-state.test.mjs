@@ -6584,7 +6584,7 @@ test("新会话设置默认仅 Codex、正文950和界面14代码阅读12px字�
     light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45 },
     dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 }
   });
-  assert.equal(defaults.backgroundOpacity, 35);
+  assert.equal(defaults.backgroundOpacity, 5);
   disk.setItem("elves-web-appearance", JSON.stringify({ fontSize: 17, codeFontSize: 18, fileReadingFontSize: 13, conversationWidth: 100000,
     uiFont: "Consolas;url(invalid)", colors: { dark: { background: "#232323" } } }));
   const migrated = context.readAppearance();
@@ -42027,6 +42027,86 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
   });
   assert.equal(failedResult.ok, false);
   assert.equal(api.isLoaded(), false);
+
+  // 3f) 首次冷启动（localStorage 为空）：reconcileAppearanceWithThemes 必须完整还原 elver.json 配色，
+  // 绝不能把启动初期的 fallbackThemePalette（#171717/#1f1f1f）误当用户覆盖合并进 Elver
+  const freshDisk = new Map();
+  const freshCtx = rawVm.createContext({
+    localStorage: {
+      getItem: key => freshDisk.has(key) ? freshDisk.get(key) : null,
+      setItem: (key, value) => freshDisk.set(key, String(value)),
+      removeItem: key => freshDisk.delete(key),
+    },
+    matchMedia: () => ({ matches: false }),
+    recordDiagnostic() {},
+    isAndroidContainer: () => false,
+    setTimeout, clearTimeout, AbortController,
+  });
+  const freshApi = rawVm.runInContext(
+    `(() => {\n${loaded.moduleText("features/appearance/theme-files.js")}\n${loaded.moduleText("features/appearance/theme.js")}\nreturn {
+      loadBuiltinThemes, reconcileAppearanceWithThemes, readAppearance, clearPendingThemeOverrides,
+      consumeRepairedThemeFallback, resetAppearanceThemeRegistry, defaultAppearance,
+      getAppearance: () => appearance, setAppearance
+    };})()`,
+    freshCtx,
+  );
+  const freshLoaded = await freshApi.loadBuiltinThemes({ fetchImpl: mockFetch });
+  assert.equal(freshLoaded.ok, true);
+  freshApi.reconcileAppearanceWithThemes();
+  assert.deepEqual(structuredClone(freshApi.getAppearance().palettes.elver), docs.elver.colors,
+    "首次冷启动加载 elver.json 后明暗配色必须与 elver.json 完全一致，不得残留 #171717/#1f1f1f 兜底色");
+  assert.deepEqual(structuredClone(freshApi.getAppearance().colors), docs.elver.colors);
+  assert.equal(freshApi.consumeRepairedThemeFallback(), false, "干净首次启动不触发污染自愈标记");
+
+  // 3g) 主题未加载前触发“恢复默认外观”（clearPendingThemeOverrides）后再完成加载，也不得被兜底色污染
+  freshApi.resetAppearanceThemeRegistry();
+  freshApi.clearPendingThemeOverrides();
+  freshApi.setAppearance(freshApi.defaultAppearance("light"));
+  await freshApi.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
+  freshApi.reconcileAppearanceWithThemes();
+  assert.deepEqual(structuredClone(freshApi.getAppearance().palettes.elver), docs.elver.colors,
+    "加载前恢复默认外观后再合并内置主题，仍须保留 elver.json 真实配色");
+
+  // 3h) 已遭旧版冷启动污染并落盘的 localStorage（明暗均匹配 fallbackThemePalette + elver 默认按钮色）启动后自动自愈，
+  // 同时保留用户的 themeMode 及其他主题自定义配色
+  freshApi.resetAppearanceThemeRegistry();
+  freshDisk.set("elves-web-appearance", JSON.stringify({
+    theme: "light",
+    themeMode: "auto",
+    themePreset: "elver",
+    palettes: {
+      elver: {
+        light: { background: "#ffffff", foreground: "#1f1f1f", accent: "#171717", button: "#16a34a", contrast: 45 },
+        dark: { background: "#171717", foreground: "#ededed", accent: "#ededed", button: "#16a34a", contrast: 60 },
+      },
+      "vscode-plus": { light: { accent: "#225588" } },
+    },
+  }));
+  freshApi.setAppearance(freshApi.readAppearance());
+  await freshApi.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
+  freshApi.reconcileAppearanceWithThemes();
+  assert.equal(freshApi.consumeRepairedThemeFallback(), true, "命中兜底色污染指纹时须触发自愈写回标记");
+  assert.equal(freshApi.getAppearance().themeMode, "auto", "自愈不得丢弃用户已保存的自动明暗模式");
+  assert.deepEqual(structuredClone(freshApi.getAppearance().palettes.elver), docs.elver.colors, "被污染的 Elver 配色须自动还原为 elver.json");
+  assert.equal(freshApi.getAppearance().palettes["vscode-plus"].light.accent, "#225588", "自愈不得影响其他主题的自定义颜色");
+
+  // 3i) 用户真实手动把 Elver 浅色强调色改为 #171717（仅改单项，非全套兜底污染）时必须完整保留
+  freshApi.resetAppearanceThemeRegistry();
+  freshDisk.set("elves-web-appearance", JSON.stringify({
+    theme: "light",
+    themePreset: "elver",
+    palettes: {
+      elver: {
+        light: { background: "#ffffff", foreground: "#1a1c1f", accent: "#171717", button: "#16a34a", contrast: 45 },
+        dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 },
+      },
+    },
+  }));
+  freshApi.setAppearance(freshApi.readAppearance());
+  await freshApi.loadBuiltinThemes({ fetchImpl: mockFetch, force: true });
+  freshApi.reconcileAppearanceWithThemes();
+  assert.equal(freshApi.consumeRepairedThemeFallback(), false, "用户真实手动改色不得误判为兜底污染");
+  assert.equal(freshApi.getAppearance().palettes.elver.light.accent, "#171717", "保留用户手动设置的浅色强调色");
 });
 
 function createEditHandoffHarness({

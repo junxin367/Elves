@@ -22,6 +22,61 @@ export {
 const APPEARANCE_COLOR_FIELDS = ["background", "foreground", "accent", "button"];
 const APPEARANCE_HEX_PATTERN = /^#[0-9a-f]{6}$/i;
 let pendingThemeHydration = null;
+let appearancePalettesHydrated = false;
+let repairedFallbackPollutedPalette = false;
+
+function emptyPendingThemeHydration() {
+  return { savedPreset: null, overrides: {}, hasSavedPalette: false };
+}
+
+function sameHex(left, right) {
+  return typeof left === "string" && typeof right === "string" && left.trim().toLowerCase() === right.trim().toLowerCase();
+}
+
+// 识别并自愈冷启动竞态曾写入 localStorage 的兜底色污染：
+// 仅当默认主题（Elver）的明暗两套配色均完整命中 fallbackThemePalette（背景/前景/强调/对比度）
+// 且按钮色为空或等于主题默认按钮色、同时与真实 JSON 主题定义不同，才判定为旧版兜底色污染而非用户自定义。
+function isFallbackPollutedDefaultOverride(presetId, modeOverrides, registeredColors) {
+  if (presetId !== activeDefaultThemeId() || !isPlainRecord(modeOverrides) || !registeredColors) return false;
+  let differsFromFallback = false;
+  for (const mode of ["light", "dark"]) {
+    const patch = modeOverrides[mode];
+    const fallback = fallbackThemePalette[mode];
+    const real = registeredColors[mode];
+    if (!isPlainRecord(patch) || !fallback || !real) return false;
+    if (!sameHex(real.background, fallback.background) || !sameHex(real.foreground, fallback.foreground)
+        || !sameHex(real.accent, fallback.accent) || real.contrast !== fallback.contrast) {
+      differsFromFallback = true;
+    }
+    if (!sameHex(patch.background, fallback.background) || !sameHex(patch.foreground, fallback.foreground)
+        || !sameHex(patch.accent, fallback.accent) || patch.contrast !== fallback.contrast) {
+      return false;
+    }
+    if (patch.button != null && !(real.button != null && sameHex(patch.button, real.button))) {
+      return false;
+    }
+  }
+  return differsFromFallback;
+}
+
+function sanitizeFallbackPollutedOverrides(overrides) {
+  if (!isPlainRecord(overrides)) return overrides;
+  let cleaned = null;
+  for (const [presetId, modeOverrides] of Object.entries(overrides)) {
+    const registered = Object.hasOwn(appearanceThemes, presetId) ? appearanceThemes[presetId]?.colors : null;
+    if (!registered || !isFallbackPollutedDefaultOverride(presetId, modeOverrides, registered)) continue;
+    if (!cleaned) cleaned = { ...overrides };
+    delete cleaned[presetId];
+    repairedFallbackPollutedPalette = true;
+  }
+  return cleaned || overrides;
+}
+
+export function consumeRepairedThemeFallback() {
+  const repaired = repairedFallbackPollutedPalette;
+  repairedFallbackPollutedPalette = false;
+  return repaired;
+}
 
 function isPlainRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -107,7 +162,9 @@ export function hasSavedAppearancePalette() {
 }
 
 export function clearPendingThemeOverrides() {
-  pendingThemeHydration = null;
+  // 内置主题 JSON 尚未加载完成时保留空覆盖哨兵，防止后续 reconcile 把临时 fallbackThemePalette 误当用户自定义合并进默认主题。
+  pendingThemeHydration = builtinThemesLoaded ? null : emptyPendingThemeHydration();
+  appearancePalettesHydrated = builtinThemesLoaded;
 }
 
 export function recordAppearanceColorOverride(presetId, mode, field, fieldValue) {
@@ -141,10 +198,11 @@ export function reconcileAppearanceWithThemes() {
   const registeredIds = Object.keys(appearanceThemes);
   if (!registeredIds.length) return false;
   const palettes = buildRegisteredPalettes();
-  const overrides = pendingThemeHydration?.overrides || null;
-  if (overrides) {
+  if (pendingThemeHydration) {
+    const overrides = sanitizeFallbackPollutedOverrides(pendingThemeHydration.overrides);
     applyPaletteOverrides(palettes, overrides, { allowUnregistered: false });
-  } else if (isPlainRecord(appearance.palettes)) {
+  } else if (appearancePalettesHydrated && isPlainRecord(appearance.palettes)) {
+    // 仅对已经从真实主题文件水合过的内存色板保留热更新合并；冷启动未水合前的临时 fallbackThemePalette 绝不能覆盖 Elver 等真实预设。
     applyPaletteOverrides(palettes, appearance.palettes, { allowUnregistered: false });
   }
   const desiredPreset = pendingThemeHydration?.savedPreset || appearance.themePreset;
@@ -153,6 +211,7 @@ export function reconcileAppearanceWithThemes() {
   appearance.palettes = palettes;
   appearance.colors = palettes[nextPreset];
   pendingThemeHydration = null;
+  appearancePalettesHydrated = true;
   return true;
 }
 export const defaultUiFont = '-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif';
@@ -164,6 +223,8 @@ export const validFontFamily = value => typeof value === "string" && value.lengt
 export const fontStack = (family, fallback) => family ? `${JSON.stringify(family)},${fallback}` : fallback;
 export const projectThreadLimits = [5, 10, 20, 50];
 export const backgroundOpacityMin = 1, backgroundOpacityMax = 100;
+// 用户要求背景图片透明度默认值为 5%（范围 1～100%），已保存的自定义值继续保留；与产品规范同步。
+export const backgroundOpacityDefault = 5;
 // 用户要求文件阅读字号统一控制变更预览和文件查看，范围 6～14px、默认 12px、步长 1px；文件列表继续使用原字号。
 export const fileReadingFontMin = 6, fileReadingFontMax = 14, fileReadingFontDefault = 12;
 // 用户要求在常规设置中提供快速切换保留会话数，默认 4 个（范围 1～20 个），仅保存于当前客户端；执行中会话始终保留不淘汰。
@@ -189,11 +250,14 @@ export function defaultAppearance(theme = systemAppearanceTheme()) {
     conversationWidth: conversationWidthDefault, sessionTypes: { codex: true, claude: false, antigravity: false }, sessionInstances: null, sessionFilter: "all",
     // 首次使用及“恢复默认外观”均选择主题清单声明的默认主题（Elver）；读取时继续保留已保存的主题和自定义配色。
     themePreset, palettes, colors: palettes[themePreset],
-    fileReadingFontSize: fileReadingFontDefault, projectThreadLimit: 5, liveThreadCacheLimit: liveThreadCacheDefault, backgroundOpacity: 35, backgroundFit: "cover" };
+    fileReadingFontSize: fileReadingFontDefault, projectThreadLimit: 5, liveThreadCacheLimit: liveThreadCacheDefault, backgroundOpacity: backgroundOpacityDefault, backgroundFit: "cover" };
 }
 export function readAppearance() {
   const value = defaultAppearance();
-  pendingThemeHydration = null;
+  // 首次启动无本地存档时也必须显式记录空覆盖哨兵，避免主题 JSON 就绪后把临时 fallbackThemePalette 合并覆盖掉 Elver 真实配色。
+  pendingThemeHydration = builtinThemesLoaded ? null : emptyPendingThemeHydration();
+  appearancePalettesHydrated = builtinThemesLoaded;
+  repairedFallbackPollutedPalette = false;
   try {
     const saved = JSON.parse(localStorage.getItem("elves-web-appearance") || "null");
     if (!saved || typeof saved !== "object") return value;
@@ -218,7 +282,10 @@ export function readAppearance() {
       value.fileReadingFontSize = Math.min(fileReadingFontMax, Math.max(fileReadingFontMin, saved.fileReadingFontSize));
     if (Number.isInteger(saved.liveThreadCacheLimit))
       value.liveThreadCacheLimit = Math.min(liveThreadCacheMax, Math.max(liveThreadCacheMin, saved.liveThreadCacheLimit));
-    applyPaletteOverrides(value.palettes, extracted.overrides, { allowUnregistered: !builtinThemesLoaded });
+    const overridesToApply = builtinThemesLoaded
+      ? sanitizeFallbackPollutedOverrides(extracted.overrides)
+      : extracted.overrides;
+    applyPaletteOverrides(value.palettes, overridesToApply, { allowUnregistered: !builtinThemesLoaded });
     if (!value.palettes[value.themePreset]) value.palettes[value.themePreset] = resolveThemePalette(value.themePreset);
     value.colors = value.palettes[value.themePreset];
   } catch {}

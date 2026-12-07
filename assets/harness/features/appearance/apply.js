@@ -9,7 +9,7 @@ import {
   automaticThemeCandidate, automaticThemeLightLuxMax, automaticThemeLightLuxMin,
   automaticThemeLuxShift, automaticThemeShiftProbe, automaticThemeStableMs,
   beginThemeDiagnosticTransition, builtinThemesLoaded, clearThemeDiagnosticTimers,
-  currentAutomaticThemeLightLux, currentFileReadingFontSize, defaultCodeFont, defaultUiFont,
+  consumeRepairedThemeFallback, currentAutomaticThemeLightLux, currentFileReadingFontSize, defaultCodeFont, defaultUiFont,
   finishThemeDiagnosticTransition, fontStack, hasSavedAppearancePalette, loadBuiltinThemes,
   localAppearance, observeAutomaticThemeShift, observeThemeLight, readAppearance,
   readRemoteBackground, reconcileAppearanceWithThemes, recordThemeDiagnostic, remoteBackground,
@@ -302,12 +302,12 @@ export function startAppearance() {
     root.dataset.theme = appearance.theme;
     root.style.colorScheme = appearance.theme;
   } else {
-    applyAppearance();
+    applyAppearance(consumeRepairedThemeFallback());
   }
   if (!builtinThemesLoaded) {
     void loadBuiltinThemes().then(() => {
       reconcileAppearanceWithThemes();
-      applyAppearance(false);
+      applyAppearance(consumeRepairedThemeFallback());
       syncAppearanceThemeControls?.();
     });
   }

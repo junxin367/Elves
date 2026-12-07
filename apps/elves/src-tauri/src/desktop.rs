@@ -1528,6 +1528,25 @@ fn prepare_about_for_show(window: &tauri::WebviewWindow, dark: bool) {
     });
 }
 
+/// 强制共享 WebView2 Profile 的 PreferredColorScheme 保持 AUTO（跟随 Windows 系统深浅主题）：
+/// - tauri-runtime-wry 创建 WebView 时会把窗口当前静态主题写成 LIGHT/DARK 而非 AUTO，导致系统切换深浅色时 WebView2 不再触发 prefers-color-scheme 变化；
+/// - 关于窗口（elves-about）复用主窗口同一 WebView2 Environment/Profile，若在构建期传入 .theme(Some(Light/Dark)) 也会覆写共享 Profile，污染主窗口的 matchMedia("(prefers-color-scheme: dark)")；
+/// - 主窗口、独立窗口与关于窗口在创建后统一把共享 Profile 恢复为 AUTO；关于窗口的原生标题栏与正文仍分别由 window.set_theme 与 data-theme 独立控制。
+unsafe fn ensure_webview_auto_color_scheme(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO, ICoreWebView2_13,
+    };
+    use windows::core::Interface;
+    let Ok(webview13) = core.cast::<ICoreWebView2_13>() else {
+        // 旧版 WebView2 运行时不支持 ICoreWebView2_13 时安全跳过，避免阻断窗口初始化。
+        return Ok(());
+    };
+    let profile = unsafe { webview13.Profile()? };
+    unsafe { profile.SetPreferredColorScheme(COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO) }
+}
+
 fn ensure_about_window(
     app: &tauri::AppHandle,
     parent: &tauri::Window,
@@ -1554,11 +1573,8 @@ fn ensure_about_window(
             .title("关于 Elves")
             // 用户选定方案 C（双栏工作台极简风）：512×288 逻辑像素（左 152px 品牌栏 + 右侧信息与底栏）。
             .inner_size(512.0, 288.0)
-            .theme(Some(if dark {
-                tauri::Theme::Dark
-            } else {
-                tauri::Theme::Light
-            }))
+            // 不在 WebviewWindowBuilder 上设静态 .theme(Some(Light/Dark))，避免 tauri-runtime-wry 在构建期把共享 WebView2 Profile
+            // 改写为固定 LIGHT/DARK 导致主窗口“自动”模式无法跟随系统主题；原生标题栏深浅色在窗口仍隐藏时由下方 window.set_theme 设置。
             .background_color(about_background_color(dark))
             .resizable(false)
             // 用户要求关于弹窗标题栏只保留关闭，不提供最小化、最大化或拖边缩放。
@@ -1583,10 +1599,18 @@ fn ensure_about_window(
     }
     builder = builder.owner_raw(parent.hwnd()?);
     let window = builder.build()?;
-    // 关于弹窗同样屏蔽 WebView2 原生系统右键菜单，与主窗口保持一致。
+    let _ = window.set_theme(Some(if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }));
+    // 关于弹窗同样屏蔽 WebView2 原生系统右键菜单，并恢复共享 Profile 为 AUTO 防止污染主窗口 prefers-color-scheme。
     if let Err(error) = window.with_webview(|webview| unsafe {
         match webview.controller().CoreWebView2() {
             Ok(core) => {
+                if let Err(error) = ensure_webview_auto_color_scheme(&core) {
+                    eprintln!("恢复关于窗口 WebView2 系统配色策略失败：{error}");
+                }
                 if let Err(error) = register_context_menu(&core) {
                     eprintln!("屏蔽关于窗口原生右键菜单失败：{error}");
                 }
@@ -2697,6 +2721,9 @@ fn create_client_window(
     content.with_webview(move |webview| unsafe {
         match webview.controller().CoreWebView2() {
             Ok(core) => {
+                if let Err(error) = ensure_webview_auto_color_scheme(&core) {
+                    eprintln!("配置 WebView2 跟随系统深浅配色失败：{error}");
+                }
                 if let Err(error) = register_context_menu(&core) {
                     eprintln!("屏蔽原生右键菜单失败：{error}");
                 }
