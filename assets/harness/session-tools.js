@@ -557,7 +557,7 @@ export function mountSessionTools(options) {
         renderedSymbolMarkup = nextSymbolMarkup;
         symbol.innerHTML = nextSymbolMarkup;
       }
-      for (const name of ["occupied", "waiting", "approval", "reply", "error", "background", "scheduled", "unread"])
+      for (const name of ["occupied", "waiting", "approval", "reply", "active", "error", "background", "scheduled", "unread"])
         symbol.classList.toggle(name, presentation.state === name);
       symbol.classList.toggle("spinner", presentation.state === "active");
       symbol.setAttribute("data-state", presentation.state);

@@ -3,9 +3,10 @@ import { normalizeBackgroundTasks, backgroundTaskCount } from "./background-task
 import { formatScheduledTime } from "./format.js";
 
 // 用户确认：占用 > 审批 > 回复 > 前台执行 > 异常 > 未读 > 后台任务 > 定时 > 空闲。
-// waiting 仅保留给旧快照或类型未明的待处理请求，不把未知类型猜成审批。
+// waiting 仅保留给旧快照或类型未明的待处理请求，不把未知类型猜成审批；
+// active 使用用户确认的方案 B 星轨彗星图标（sessionActive），统一侧栏、侧边标签与相关会话菜单。
 const stateIcons = { occupied: "sessionLock", approval: "textCheck", reply: "chatMore", waiting: "chatMore",
-  active: null, error: "warning", unread: null, background: "terminal", scheduled: "clock", idle: null };
+  active: "sessionActive", error: "warning", unread: null, background: "terminal", scheduled: "clock", idle: null };
 export function sessionScheduledTimeLabel(value) {
   return formatScheduledTime(value);
 }

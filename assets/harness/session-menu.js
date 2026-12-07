@@ -735,7 +735,7 @@ export function mountSessionMenu({
       if (status.state !== "idle") {
         const mark = status.icon ? icon(status.icon) : element("span");
         mark.classList.add("session-related-menu-state", status.state);
-        if (status.state === "active") mark.classList.add("spinner", "session-related-menu-running");
+        if (status.state === "active") mark.classList.add("session-related-menu-running");
         if (status.state === "unread") mark.classList.add("session-related-menu-unread");
         mark.removeAttribute("aria-hidden");
         mark.setAttribute("role", "img"); mark.setAttribute("aria-label", status.label);

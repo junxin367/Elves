@@ -61,6 +61,7 @@
 @property --skill-text{syntax:"<color>";inherits:true;initial-value:#2563a6}
 @property --session-status-occupied{syntax:"<color>";inherits:true;initial-value:#9f4f84}
 @property --session-status-reply{syntax:"<color>";inherits:true;initial-value:#626b77}
+@property --session-status-active{syntax:"<color>";inherits:true;initial-value:#0078d4}
 @property --session-status-scheduled{syntax:"<color>";inherits:true;initial-value:#7153c1}
 @property --session-status-background{syntax:"<color>";inherits:true;initial-value:#138564}
 /* 用户要求卡片、页面、侧栏和控件同帧过渡。300ms 是原有整页时长，JS 等实际过渡结束；期间不叠加控件自己的颜色动效。 */
@@ -72,7 +73,7 @@ html.theme-transition{
     --accent-soft-active,--accent-indicator,--focus-ring,--selection-bg,--selection-text,--primary-bg,--primary-text,--primary-hover,
     --primary-active,--user-message-bg,--user-message-text,--notice-bg,--notice-text,--notice-border,--notice-accent,
     --notice-error-bg,--notice-error-text,--notice-error-border,--warning,--warning-text,--danger,--danger-text,--green,--green-text,--info,--skill,--skill-text,
-    --session-status-occupied,--session-status-reply,--session-status-scheduled,--session-status-background;
+    --session-status-occupied,--session-status-reply,--session-status-active,--session-status-scheduled,--session-status-background;
   transition-duration:300ms;
   transition-timing-function:linear
 }
@@ -91,9 +92,9 @@ html.theme-transition{
 :root{--composer-send-size:28px}
 /* 审批保留琥珀色，信息态、警告文本与会话报错文本在浅/深色下分别保证 >= 4.5:1 对比度；其余新状态按用户确认的语义色区分。 */
 :root{--warning:#a56200;--warning-text:#8a5000;--danger-text:#b42318;--info:#2563eb}
-:root{--session-status-occupied:#9f4f84;--session-status-reply:#626b77;--session-status-scheduled:#7153c1;--session-status-background:#138564}
-@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--line-heavy:rgba(237,237,237,.156);--menu-shadow:0 12px 32px rgba(0,0,0,.44),0 2px 8px rgba(0,0,0,.28);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger:#ff9c97;--danger-text:#ff9c97;--green:#77c7a0;--green-text:#77c7a0;--info:#60a5fa;--skill:#75b7ef;--skill-text:#75b7ef}}
-:root[data-theme=dark]{--line-heavy:rgba(237,237,237,.156);--menu-shadow:0 12px 32px rgba(0,0,0,.44),0 2px 8px rgba(0,0,0,.28);--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger:#ff9c97;--danger-text:#ff9c97;--green:#77c7a0;--green-text:#77c7a0;--info:#60a5fa;--skill:#75b7ef;--skill-text:#75b7ef}
+:root{--session-status-occupied:#9f4f84;--session-status-reply:#626b77;--session-status-active:#0078d4;--session-status-scheduled:#7153c1;--session-status-background:#138564}
+@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-active:#3d9be4;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--line-heavy:rgba(237,237,237,.156);--menu-shadow:0 12px 32px rgba(0,0,0,.44),0 2px 8px rgba(0,0,0,.28);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger:#ff9c97;--danger-text:#ff9c97;--green:#77c7a0;--green-text:#77c7a0;--info:#60a5fa;--skill:#75b7ef;--skill-text:#75b7ef}}
+:root[data-theme=dark]{--line-heavy:rgba(237,237,237,.156);--menu-shadow:0 12px 32px rgba(0,0,0,.44),0 2px 8px rgba(0,0,0,.28);--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--session-status-active:#3d9be4;--warning:#f4bb4f;--warning-text:#f4bb4f;--danger:#ff9c97;--danger-text:#ff9c97;--green:#77c7a0;--green-text:#77c7a0;--info:#60a5fa;--skill:#75b7ef;--skill-text:#75b7ef}
 /* 用户要求 PC 主导航为 52px：36px 按钮加左右各 8px；手机网页与 Android 由 data-mobile-navigation 取消整列占位。 */
 .remote-shell{--main-nav-width:52px;display:grid;grid-template-columns:var(--main-nav-width) minmax(0,1fr);height:100dvh;min-width:0;overflow:hidden}
 .remote-shell>.workspace{height:100%;min-width:0}
@@ -1398,13 +1399,13 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .thread-link:hover,.project-title:hover{background:transparent}
 .thread-link>.ui-icon{color:var(--muted)}
 .thread-state{width:10px;height:10px;flex-shrink:0;margin-right:4px;border-radius:50%}
-.thread-state.active{border:1.5px solid var(--muted);border-top-color:transparent;animation:thread-spin 1s linear infinite}
 .thread-state.unread{width:6px;height:6px;background:#3076df}
-/* 用户确认新线框对齐主列表已认可的异常图标实际 12px；SVG 与外框同步。
-   执行圈仍 10px、未读仍 6px；侧边标签保留 14px 占位，内部新图形同为 12px。 */
-.thread-row>.thread-state:is(.occupied,.waiting,.approval,.reply,.background,.scheduled){width:12px;height:12px;border-radius:0}
-.thread-state:is(.occupied,.waiting,.approval,.reply,.background,.scheduled)>svg{width:12px;height:12px}
+/* 用户确认方案 B（星轨彗星）：执行中图标统一为 12px 星轨彗星 SVG（与其余新线框图标同尺寸，侧边标签在 14px 槽位居中）；
+   未读仍 6px、异常仍 14px。 */
+.thread-row>.thread-state:is(.occupied,.waiting,.approval,.reply,.active,.background,.scheduled){width:12px;height:12px;border-radius:0}
+.thread-state:is(.occupied,.waiting,.approval,.reply,.active,.background,.scheduled)>svg{width:12px;height:12px}
 .thread-state.occupied{color:var(--session-status-occupied)}
+.thread-state.active{width:12px;height:12px;border-radius:0;color:var(--session-status-active)}
 .thread-state.error{width:14px;height:14px;color:var(--danger);border-radius:0}
 .thread-state.error>svg{width:14px;height:14px}
 /* 用户要求（UI-001）：去除会话标题区与子智能体元信息条的状态图标（原 .thread-state-header 圆圈感叹号），仅保留列表与侧边标签状态图标。 */
@@ -1414,8 +1415,17 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .thread-row>.thread-state:is(.waiting,.reply){color:var(--session-status-reply)}
 .thread-row>.thread-state.approval{color:var(--warning)}
 .thread-row>.thread-state.occupied{color:var(--session-status-occupied)}
+.thread-row>.thread-state.active{color:var(--session-status-active)}
 .thread-row>.thread-state.scheduled{color:var(--session-status-scheduled)}
 .thread-row>.thread-state.background{color:var(--session-status-background)}
+/* 用户确认方案 B（星轨彗星）：统一侧栏列表、右侧侧边标签与相关会话菜单执行中动效；
+   overflow:visible 保护 16px 画布边缘的领航柔光晕，仅驱动 transform/opacity 避免布局重排。 */
+.thread-state.active>svg,.workspace-reader-tab-icon.active>svg,.session-related-menu-state.active>svg{overflow:visible}
+.session-active-track{stroke:var(--line);stroke:color-mix(in srgb,var(--text) 16%,transparent)}
+.session-active-rotor{transform-origin:8px 8px;animation:session-active-orbit 1.15s cubic-bezier(.42,.08,.58,.92) infinite}
+.session-active-halo{transform-box:fill-box;transform-origin:center;animation:session-active-halo 1.15s ease-in-out infinite}
+@keyframes session-active-orbit{to{transform:rotate(360deg)}}
+@keyframes session-active-halo{0%,100%{opacity:.2;transform:scale(.92)}50%{opacity:.36;transform:scale(1.12)}}
 .project-header{margin-top:0;border-radius:var(--radius-control)}
 .project-title{display:flex;gap:8px;align-items:center;min-height:32px;padding:6px 8px;font-weight:400;line-height:20px}
 .project-title>.ui-icon{width:16px;height:16px;color:var(--muted)}
@@ -1701,8 +1711,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 @media(max-width:760px){.sidebar{width:80vw;padding-bottom:max(12px,env(safe-area-inset-bottom));transition:transform var(--duration-popup) ease-out}.row-menu-button{opacity:1}.footer-button{min-height:40px}.appearance-font input{width:100%;max-width:120px;min-width:48px}.appearance-font{flex:1;justify-content:flex-end}.appearance-field{gap:12px}.appearance-field>span:first-child{flex-shrink:0}.appearance-thread-limit-field>span:first-child{min-width:0;flex-shrink:1;line-height:1.4}#notice{top:max(16px,env(safe-area-inset-top))}}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
-  /* 用户要求 PC 与 App 的执行中圆圈持续旋转；仅保留此状态指示，其他动效仍遵循系统减少动态效果设置。 */
-  .thread-state.active{animation:thread-spin 1s linear infinite!important}
+  /* 用户要求 PC 与 App 的执行中图标持续旋转；方案 B 星轨彗星在减少动态效果下保留柔和匀速公转并暂停光晕脉动，其他动效仍遵循系统减少动态效果设置。 */
+  .thread-state.active .session-active-rotor,.workspace-reader-tab-icon.active .session-active-rotor{animation:session-active-orbit 1.4s linear infinite!important}
   /* 减少动态模式下顶部重检扫描线改用静态半透明整条可见态，避免停在裁切区不可见。 */
   .ui-revalidating-bar::after{width:100%!important;transform:none!important;opacity:.45}
 }
@@ -2693,17 +2703,18 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .workspace-reader-tab-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .workspace-reader-tab-icon{display:inline-flex;flex-shrink:0;width:14px;height:14px;color:var(--muted)}
 .workspace-reader-tab-icon>svg{width:100%;height:100%}
-/* 用户确认新状态图形在 14px 标签槽内居中显示为 12px；保留已认可的执行/未读/异常尺寸。 */
-.workspace-reader-tab-icon:is(.occupied,.waiting,.approval,.reply,.background,.scheduled){align-items:center;justify-content:center}
-.workspace-reader-tab-icon:is(.occupied,.waiting,.approval,.reply,.background,.scheduled)>svg{width:12px;height:12px}
+/* 用户确认方案 B（星轨彗星）：新状态图形（含执行中）在 14px 标签槽内统一居中显示为 12px SVG；保留未读 6px 蓝点与异常尺寸。 */
+.workspace-reader-tab-icon:is(.occupied,.waiting,.approval,.reply,.active,.background,.scheduled){align-items:center;justify-content:center}
+.workspace-reader-tab-icon:is(.occupied,.waiting,.approval,.reply,.active,.background,.scheduled)>svg{width:12px;height:12px}
 .workspace-reader-tab-icon:is(.waiting,.reply){color:var(--session-status-reply)}
 .workspace-reader-tab-icon.approval{color:var(--warning)}
 .workspace-reader-tab-icon.error{color:var(--danger)}
 .workspace-reader-tab-icon.occupied{color:var(--session-status-occupied)}
+.workspace-reader-tab-icon.active{color:var(--session-status-active)}
 .workspace-reader-tab-icon.scheduled{color:var(--session-status-scheduled)}
 .workspace-reader-tab-icon.background{color:var(--session-status-background)}
-/* 用户要求侧边执行时替换标签图标；复用 spinner 的旋转与主题配色，保持原标签图标的 14px 占位。 */
-.workspace-reader-tab-icon.spinner>svg{display:none}
+/* 用户要求侧边执行时替换标签图标并保持原 14px 占位；保留 .spinner 类名兼容既有状态契约，覆盖通用 .spinner 的旧边框转圈样式。 */
+.workspace-reader-tab-icon.spinner{display:inline-flex;width:14px;height:14px;border:0;border-radius:0;animation:none}
 /* 用户要求侧边未读以 6px 蓝点替换原图标；保留 14px 占位避免标题跳动，颜色与会话栏未读蓝点一致。 */
 .workspace-reader-tab-icon.unread{align-items:center;justify-content:center}
 .workspace-reader-tab-icon.unread>svg{display:none}
@@ -3063,20 +3074,21 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-related-menu-item.session-related-menu-background-task:is(button):hover,:root:not([data-input-modality=pointer]) .session-related-menu-item.session-related-menu-background-task:is(button):focus-visible{background:var(--hover)}
 .session-related-menu-background-task>.ui-icon{flex:0 0 1em;width:1em;height:1em;color:var(--muted)}
 .session-related-menu-unread{flex:0 0 auto;width:.45em;height:.45em;border-radius:50%;background:var(--accent-indicator)}
-.session-related-menu-running{width:.85em;height:.85em}
-/* 用户确认新线框统一 12px；执行、6px 未读蓝点与既有异常图标保持原样。 */
+/* 用户确认方案 B（星轨彗星）：相关会话菜单执行态统一为 12px 星轨彗星 SVG 与主题状态色，与其余 12px 新状态图形对齐；6px 未读蓝点与 14px 异常图标保持原样。 */
+.session-related-menu-running{width:12px;height:12px;flex:0 0 12px}
 .session-related-menu-state.error{width:14px;height:14px;flex:0 0 14px}
 .session-related-menu-state>svg{width:14px;height:14px}
-.session-related-menu-state:is(.occupied,.waiting,.approval,.reply,.background,.scheduled){width:12px;height:12px;flex:0 0 12px}
-.session-related-menu-state:is(.occupied,.waiting,.approval,.reply,.background,.scheduled)>svg{width:12px;height:12px}
+.session-related-menu-state:is(.occupied,.waiting,.approval,.reply,.active,.background,.scheduled){width:12px;height:12px;flex:0 0 12px}
+.session-related-menu-state:is(.occupied,.waiting,.approval,.reply,.active,.background,.scheduled)>svg{width:12px;height:12px}
 .session-related-menu-state:is(.waiting,.reply){color:var(--session-status-reply)}
 .session-related-menu-state.approval{color:var(--warning)}
 .session-related-menu-state.error{color:var(--danger)}
 .session-related-menu-state.occupied{color:var(--session-status-occupied)}
+.session-related-menu-state.active{color:var(--session-status-active)}
 .session-related-menu-state.scheduled{color:var(--session-status-scheduled)}
 .session-related-menu-state.background{color:var(--session-status-background)}
 .session-related-menu-state.unread{width:6px;height:6px;background:#3076df}
-@media(prefers-reduced-motion:reduce){.session-related-menu-running{animation:none}}
+@media(prefers-reduced-motion:reduce){.session-related-menu-running,.session-related-menu-running .session-active-rotor,.session-related-menu-running .session-active-halo{animation:none}}
 .session-related-menu-completed,.session-related-menu-status{margin:0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);color:var(--muted);font-size:inherit;line-height:1.6;text-align:left;overflow-wrap:anywhere}
 .session-related-menu-completed{display:flex;align-items:center;gap:var(--menu-item-gap);min-height:var(--menu-item-height);line-height:1.4}
 .session-related-menu-completed-icons{display:inline-flex;align-items:center;gap:2px;min-width:0;overflow:hidden;line-height:1}

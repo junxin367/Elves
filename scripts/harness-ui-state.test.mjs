@@ -14102,9 +14102,35 @@ test("完成会话的侧栏状态互斥，不同时显示执行圈和未读蓝�
   h.context.renderSidebar();
   const row = h.root.querySelectorAll(".thread-row").find(node => node.dataset.threadId === h.unread.id);
   const state = row.querySelector(".thread-state");
-  assert.equal(state.classList.contains("active"), true, "执行态优先于旧未读快照");
+  assert.equal(row.querySelector(".thread-state").classList.contains("active"), true, "执行态优先于旧未读快照");
   assert.equal(state.classList.contains("unread"), false, "同一节点不得叠加 active 和 unread");
+  assert.equal(state.dataset.icon, "sessionActive", "执行态统一使用方案 B 星轨彗星图标");
   assert.equal(state.title, "正在运行");
+});
+
+test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色与三处入口样式契约", async () => {
+  assert.deepEqual(sessionStatusPresentation({ running: true }), {
+    state: "active",
+    label: "正在运行",
+    icon: "sessionActive",
+  });
+  const [iconsJs, styleCss, sessionMenuJs] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(iconsJs, /sessionActive:\s*'[^']*session-active-track[^']*session-active-rotor[^']*pathLength="100"[^']*session-active-halo/);
+  assert.match(styleCss, /@property --session-status-active\{syntax:"<color>";inherits:true;initial-value:#0078d4\}/);
+  assert.match(styleCss, /--session-status-active,--session-status-scheduled,--session-status-background;/);
+  const mutedRule = styleCss.indexOf(".thread-row>.ui-icon,.project-header>.ui-icon");
+  const activeRule = styleCss.indexOf(".thread-row>.thread-state.active{color:var(--session-status-active)}");
+  assert.ok(activeRule > mutedRule, "执行中星轨彗星主色覆盖必须位于通用 muted 规则之后");
+  assert.match(styleCss, /\.workspace-reader-tab-icon\.active\{color:var\(--session-status-active\)\}/);
+  assert.match(styleCss, /\.workspace-reader-tab-icon\.spinner\{display:inline-flex;width:14px;height:14px;border:0;border-radius:0;animation:none\}/);
+  assert.doesNotMatch(styleCss, /\.workspace-reader-tab-icon\.spinner>svg\{display:none\}/);
+  assert.match(styleCss, /\.session-related-menu-state\.active\{color:var\(--session-status-active\)\}/);
+  assert.match(styleCss, /\.thread-state\.active \.session-active-rotor,\.workspace-reader-tab-icon\.active \.session-active-rotor\{animation:session-active-orbit 1\.4s linear infinite!important\}/);
+  assert.doesNotMatch(sessionMenuJs, /mark\.classList\.add\("spinner",\s*"session-related-menu-running"\)/);
 });
 
 test("会话列表定时时钟位于未读之后，保留更高状态并随摘要清除", () => {
@@ -23461,7 +23487,7 @@ const appearanceColorModelSource = sourceSection("const appearanceContrastMin ="
 test("会话状态语义色覆盖浅深与自定义主题，保持至少三比一且不改异常色", () => {
   const context = nodeVm.createContext();
   nodeVm.runInContext(appearanceColorModelSource, context);
-  const names = ["occupied", "reply", "scheduled", "background"];
+  const names = ["occupied", "reply", "active", "scheduled", "background"];
   const palettes = [
     ["light", "#ffffff", "#3b3b3b", 45],
     ["dark", "#1e1e1e", "#cccccc", 60],

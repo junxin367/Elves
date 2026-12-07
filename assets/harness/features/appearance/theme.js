@@ -807,8 +807,8 @@ export function appearanceThemeColors(theme, palette) {
     "user-message-bg": appearanceAlphaColor(foreground, .05), "user-message-text": foreground,
     "notice-bg": noticeBg, "notice-text": noticeText, "notice-border": noticeBorder, "notice-accent": accent,
     "notice-error-bg": noticeErrorBg, "notice-error-text": noticeErrorText, "notice-error-border": noticeErrorBorder,
-    // 用户确认状态语义色：审批琥珀、占用紫红、回复深色偏白/浅色中灰、定时蓝紫、后台青绿。
-    // 不改已认可的执行圈、未读蓝点和异常红；各入口及自定义主题共用至少 3:1 的图标对比度。
+    // 用户确认状态语义色：审批琥珀、占用紫红、回复深色偏白/浅色中灰、执行中星轨彗星跟随主题强调色、定时蓝紫、后台青绿。
+    // 不改已认可的未读蓝点和异常红；各入口及自定义主题共用至少 3:1 的图标对比度。
     warning: appearanceSettingsStroke(dark ? "#f4bb4f" : "#a56200", [side, background, surfaces["control-bg"]], 3),
     // 用户确认（2026-12-02 / 2026-12-07）：小号警告文字、会话限流/过载报错及阅读页等待态文字须满足 DESIGN.md 4.5:1 对比度，
     // 在浅色/自定义主题下同时按 semanticTextSurfaces（含 bg/side 悬停）校验，深色保持 #f4bb4f。
@@ -843,6 +843,8 @@ export function appearanceThemeColors(theme, palette) {
     ...Object.fromEntries(Object.entries({
       occupied: dark ? "#d68abb" : "#9f4f84",
       reply: dark ? "#e6e8ed" : "#626b77",
+      // 用户确认方案 B（星轨彗星）：执行中状态主色由当前主题强调色派生（深色适度提亮 24% 避免发暗），并校验四表面至少 3:1 对比度。
+      active: dark ? mixColor(accent, "#ffffff", .24) : accent,
       scheduled: dark ? "#b4a1f4" : "#7153c1",
       background: dark ? "#6bcba7" : "#138564"
     }).map(([name, color]) => [`session-status-${name}`, appearanceSettingsStroke(color, sessionStatusSurfaces, 3)])),

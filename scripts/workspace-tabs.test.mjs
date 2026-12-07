@@ -122,7 +122,9 @@ function harness({ desktop = true, android = false, createSideThread, openImageP
     if (restoreFocus && prev.trigger?.isConnected && !prev.trigger?.disabled) prev.trigger.focus?.();
   };
   const context = vm.createContext({
-    node, control, document, URL, URLSearchParams, icon: () => node("span","ui-icon"), applyWorkspaceFileIcon,
+    node, control, document, URL, URLSearchParams,
+    icon: name => Object.assign(node("span", "ui-icon"), { innerHTML: `<svg data-icon="${name || ""}"></svg>` }),
+    applyWorkspaceFileIcon,
     openPopup, closePopup,
     get activePopup() { return currentPopup; },
     normalizeSessionStatus, sessionStatusPresentation,
@@ -975,8 +977,10 @@ test("侧边标签按统一九状态显示，后台异常与定时更新保留�
     h.api.openSideThread({ id: `side-${state}`, title: state, ...detail });
     const symbol = h.tablist.children.at(-1).children[0].children[0];
     assert.equal(symbol.getAttribute("data-state"), state);
+    assert.equal(symbol.classList.contains("active"), state === "active");
     assert.equal(symbol.classList.contains("spinner"), state === "active");
     assert.equal(symbol.classList.contains("unread"), state === "unread");
+    if (state === "active") assert.match(symbol.innerHTML, /data-icon="sessionActive"/);
   }
   const tab = h.tablist.children[0], pane = h.panes[0], paneRoot = pane.root;
   paneRoot.savedDraft = "保留草稿";

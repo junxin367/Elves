@@ -48,6 +48,9 @@ export function icon(name) {
     textCheck: '<path d="M3 4h18M3 9h18M3 14h7M3 19h7"/><path d="m12 17 3 3 6-7"/>',
     // 会话占用锁采用较宽的圆角锁体、锁梁和钥匙孔；不改其他设置入口的通用锁。
     sessionLock: '<rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M7 10V7a5 5 0 0 1 10 0v3"/><circle cx="12" cy="15" r="1.1" fill="currentColor" stroke="none"/><path d="M12 16v2"/>',
+    // 用户确认方案 B（星轨彗星）：统一侧栏列表、右侧侧边标签与相关会话菜单的执行中状态图标（16×16 画布、12px 呈现），
+    // 采用纯 currentColor 三段渐隐尾迹弧（pathLength=100）+ 领航微星与柔光晕，零 defs ID 冲突并随主题过渡。
+    sessionActive: '<circle class="session-active-track" cx="8" cy="8" r="5.5" stroke-width="1.2"/><g class="session-active-rotor"><circle cx="8" cy="8" r="5.5" pathLength="100" stroke-width="1.2" stroke-dasharray="58 42" stroke-dashoffset="-42" opacity=".2"/><circle cx="8" cy="8" r="5.5" pathLength="100" stroke-width="1.5" stroke-dasharray="36 64" stroke-dashoffset="-64" opacity=".46"/><circle cx="8" cy="8" r="5.5" pathLength="100" stroke-width="1.8" stroke-dasharray="17 83" stroke-dashoffset="-83" opacity=".84"/><circle class="session-active-halo" cx="13.5" cy="8" r="2.5" fill="currentColor" stroke="none"/><circle cx="13.5" cy="8" r="1.55" fill="currentColor" stroke="none"/></g>',
     recent: '<path d="M8 3a5 5 0 1 1-4.4 2.6"/><path d="M1.5 3.5v3h3"/><path d="M8 5v3l2 1.5"/>',
     more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
     fork: '<circle cx="6" cy="5" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10M18 7v1a6 6 0 0 1-6 6H6"/>',
@@ -141,15 +144,19 @@ export function icon(name) {
     wsl: '<path d="M12 1.6C14.9 1.6 16.5 3.4 16.5 6c0 1.3-.3 2.2-.3 2.9 2.8 1.6 5.3 4.8 4.2 7-.7 1.3-2 .7-2.8-.4.3 2 0 3.6-.8 4.5 1.8.4 2.7 1.6 1.6 2.3-1.1.6-4.6.2-6.4-1.3-1.8 1.5-5.3 1.9-6.4 1.3-1.1-.7-.2-1.9 1.6-2.3-.8-.9-1.1-2.5-.8-4.5-.8 1.1-2.1 1.7-2.8.4-1.1-2.2 1.4-5.4 4.2-7 0-.7-.3-1.6-.3-2.9 0-2.6 1.6-4.4 4.5-4.4ZM12 11a3.7 4.4 0 1 0 0 8.8 3.7 4.4 0 1 0 0-8.8Zm-1.9-6.7a1 1.1 0 1 0 0 2.2 1 1.1 0 1 0 0-2.2Zm3.8 0a1 1.1 0 1 0 0 2.2 1 1.1 0 1 0 0-2.2Zm-3.8 2.9h3.8L12 9.4Z" fill="currentColor" fill-rule="evenodd" stroke="none"/>',
     ubuntu: '<circle cx="12" cy="12" r="6" stroke-width="2"/><circle cx="12" cy="4.5" r="2" fill="currentColor" stroke="none"/><circle cx="5.5" cy="16" r="2" fill="currentColor" stroke="none"/><circle cx="18.5" cy="16" r="2" fill="currentColor" stroke="none"/>',
     debian: '<path d="M12 4a8 8 0 1 1-6.5 12.6A5.2 5.2 0 1 1 15 11.2a2.6 2.6 0 1 1-4.5 1.8" stroke-width="2.1"/>',
-    code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>'
+    code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>',
+    // OPT-011：多源内容引用图标与原文定位跳转图标。
+    quote: '<path d="M10 11H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6c0 2.8-1.6 4.8-4.5 5.5"/><path d="M20 11h-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v6c0 2.8-1.6 4.8-4.5 5.5"/>',
+    locate: '<path d="M7 17 17 7M9 7h8v8"/>'
   };
   const node = element("span", "ui-icon");
   node.setAttribute("aria-hidden", "true");
   // 用户要求所有实例 Select 保留品牌配色；触发器和下拉选项共用此标记，仅给品牌图标着色。
   if (["codex", "claude", "antigravity"].includes(name)) node.dataset.backend = name;
   const recent = name === "recent";
+  const sessionActive = name === "sessionActive";
   // 沿用官方结形裁剪框和原始路径，只去掉画布留白，避免 16px 图标内的品牌标识被额外缩小。
-  const viewBox = name === "codex" ? "118.557 120.758 484.139 479.818" : ["claudeManual", "claudeEdits", "claudePlan", "claudeAuto", "claudeBypass"].includes(name) ? "0 0 20 20" : recent ? "0 0 16 16" : "0 0 24 24";
-  node.innerHTML = `<svg viewBox="${viewBox}" fill="none" stroke="currentColor" stroke-width="${recent ? "1.3" : "1.6"}" stroke-linecap="round" stroke-linejoin="round">${paths[name] || ""}</svg>`;
+  const viewBox = name === "codex" ? "118.557 120.758 484.139 479.818" : ["claudeManual", "claudeEdits", "claudePlan", "claudeAuto", "claudeBypass"].includes(name) ? "0 0 20 20" : recent || sessionActive ? "0 0 16 16" : "0 0 24 24";
+  node.innerHTML = `<svg viewBox="${viewBox}" fill="none" stroke="currentColor" stroke-width="${recent ? "1.3" : sessionActive ? "1.2" : "1.6"}" stroke-linecap="round" stroke-linejoin="round">${paths[name] || ""}</svg>`;
   return node;
 }
