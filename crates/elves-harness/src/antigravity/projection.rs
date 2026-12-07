@@ -2857,6 +2857,13 @@ pub(crate) fn context_usage_display_changed(before: &Value, after: &Value) -> bo
 /// 保证不含 `size` 的记录不会冲掉 `usage_update` 已提供的原生 `modelContextWindow`。
 pub(crate) fn merge_token_usage(existing: &Value, incoming: &Value, fallback_model: &str) -> Value {
     let mut merged = incoming.clone();
+    // 新到达的原生容量记下所属模型，供后续判断本地转录默认表值是否属于同一模型。
+    if merged["modelContextWindowSource"]["kind"] == "native"
+        && merged["modelContextWindowSource"]["model"].is_null()
+        && !fallback_model.trim().is_empty()
+    {
+        merged["modelContextWindowSource"]["model"] = json!(fallback_model);
+    }
     if !merged["modelContextWindow"].is_u64() {
         if existing["modelContextWindow"].as_u64().is_some_and(|w| w > 0) {
             merged["modelContextWindow"] = existing["modelContextWindow"].clone();
@@ -2869,9 +2876,16 @@ pub(crate) fn merge_token_usage(existing: &Value, incoming: &Value, fallback_mod
         }
     } else if merged["modelContextWindowSource"]["kind"] == "model-default"
         && existing["modelContextWindowSource"]["kind"] == "native"
-        && existing["modelContextWindow"] == merged["modelContextWindow"]
+        && existing["modelContextWindow"].as_u64().is_some_and(|w| w > 0)
+        && native_window_matches_model(
+            &existing["modelContextWindowSource"],
+            merged["modelContextWindowSource"]["key"].as_str().unwrap_or(fallback_model),
+        )
     {
-        // 同窗口下保留原生 `acp.usage_update.size` 来源标记，避免本地转录同步把原生来源降级为默认表。
+        // 用户要求（2026-12-07）：agy Claude 执行中 ACP 实测 1M，空闲后本地转录同步曾用默认表 200k 覆盖。
+        // 同一模型已有原生 `acp.usage_update.size` 时，默认表值无论是否相等都不得覆盖原生容量与来源；
+        // 仅在切换到其他模型（原生来源记录的模型不同）时才采用新模型的默认表值。
+        merged["modelContextWindow"] = existing["modelContextWindow"].clone();
         merged["modelContextWindowSource"] = existing["modelContextWindowSource"].clone();
     }
     if merged["last"]["totalTokens"].as_u64().is_none()
@@ -2880,6 +2894,16 @@ pub(crate) fn merge_token_usage(existing: &Value, incoming: &Value, fallback_mod
         merged["last"] = existing["last"].clone();
     }
     merged
+}
+
+/// 判断原生容量来源是否属于指定模型（忽略大小写与 `-high` 等思考深度后缀）；
+/// 旧版本持久化的原生来源未记录模型时视为同一模型，优先保留实测值。
+fn native_window_matches_model(native_source: &Value, model: &str) -> bool {
+    let Some(native_model) = native_source["model"].as_str().filter(|m| !m.trim().is_empty()) else {
+        return true;
+    };
+    let base = |m: &str| super::local_store::split_model_effort(&m.trim().to_ascii_lowercase()).0;
+    model.trim().is_empty() || base(native_model) == base(model)
 }
 
 /// 将 Antigravity 实例的「上下文大小」设置叠加到输出给前端的 `tokenUsage` 视图上：
@@ -3695,6 +3719,42 @@ mod metrics_tests {
         let merged = merge_token_usage(&mixed, &from_transcript, "gemini-4-neon");
         assert_eq!(merged["modelContextWindowSource"]["kind"], "native");
         assert!(!context_usage_display_changed(&mixed, &merged));
+    }
+
+    #[test]
+    fn agy_claude_native_window_is_not_overwritten_by_transcript_default() {
+        // 默认表：第 5 代 Claude 按 agy ACP 实测 1M，旧代 Claude 仍为 200k。
+        use super::super::local_store::known_antigravity_context_window as table;
+        assert_eq!(table("claude-opus-5-5-high"), Some(1_000_000));
+        assert_eq!(table("claude-sonnet-5-5"), Some(1_000_000));
+        assert_eq!(table("claude-sonnet-4-6"), Some(200_000));
+        assert_eq!(table("claude-3-5-sonnet"), Some(200_000));
+
+        // 执行中收到 ACP 原生容量，记录所属模型。
+        let live = normalize_usage_update(&json!({"used": 120_000, "size": 1_000_000})).unwrap();
+        let live = merge_token_usage(&Value::Null, &live, "claude-opus-5-5");
+        assert_eq!(live["modelContextWindowSource"]["model"], "claude-opus-5-5");
+
+        // 空闲后本地转录同步给出同模型（带思考深度后缀）的不同默认值，仍保留原生 1M。
+        let from_transcript = json!({
+            "last": { "totalTokens": 130_000 },
+            "modelContextWindow": 200_000,
+            "modelContextWindowSource": { "kind": "model-default", "key": "claude-opus-5-5-high" },
+        });
+        let merged = merge_token_usage(&live, &from_transcript, "claude-opus-5-5");
+        assert_eq!(merged["modelContextWindow"], 1_000_000);
+        assert_eq!(merged["modelContextWindowSource"]["kind"], "native");
+        assert_eq!(merged["last"]["totalTokens"], 130_000);
+
+        // 切换到其他模型后，采用新模型的默认值，不沿用旧模型的原生容量。
+        let switched = json!({
+            "last": { "totalTokens": 10_000 },
+            "modelContextWindow": 1_048_576,
+            "modelContextWindowSource": { "kind": "model-default", "key": "gemini-4-neon-high" },
+        });
+        let merged = merge_token_usage(&live, &switched, "gemini-4-neon");
+        assert_eq!(merged["modelContextWindow"], 1_048_576);
+        assert_eq!(merged["modelContextWindowSource"]["kind"], "model-default");
     }
 
     #[test]

@@ -2852,7 +2852,7 @@ pub(crate) fn split_model_effort(model: &str) -> (String, String) {
 }
 
 /// 已知 Antigravity 模型上下文容量表：在未收到实时 `acp.usage_update.size` 前提供准确容量以渲染环形进度，
-/// 实时 ACP 返回 `size` 后仍优先采用原生容量。
+/// 实时 ACP 返回 `size` 后仍优先采用原生容量（见 `projection::merge_token_usage`，默认表不得覆盖同模型原生值）。
 pub(crate) fn known_antigravity_context_window(model: &str) -> Option<u64> {
     let lower = model.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -2860,8 +2860,18 @@ pub(crate) fn known_antigravity_context_window(model: &str) -> Option<u64> {
     }
     if lower.starts_with("gemini-") || lower.starts_with("orchestrator") {
         Some(1_048_576)
-    } else if lower.starts_with("claude-") {
-        Some(200_000)
+    } else if let Some(rest) = lower.strip_prefix("claude-") {
+        // 用户要求（2026-12-07）：agy 账号下 Claude 上下文不能再显示 200k。按 agy 1.5.25 ACP `usage_update.size`
+        // 实测，Claude Opus 5.5 / Sonnet 5.5 均为 1,000,000；第 5 代及以后（`claude-<系列>-<主版本>-...`，主版本 ≥ 5）
+        // 默认 1M，更早的 Claude（含 `claude-3-5-sonnet` 旧命名）仍按 200k。这里只是无实测值时的兜底。
+        let mut parts = rest.split('-');
+        let family = parts.next().unwrap_or_default();
+        let major = parts.next().and_then(|v| v.parse::<u32>().ok());
+        if !family.is_empty() && family.parse::<u32>().is_err() && major.is_some_and(|m| m >= 5) {
+            Some(1_000_000)
+        } else {
+            Some(200_000)
+        }
     } else if lower.starts_with("gpt-oss-") {
         Some(131_072)
     } else {
