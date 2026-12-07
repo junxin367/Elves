@@ -1,11 +1,14 @@
-"""在所选 WSL 用户内安全扫描、导出与原子同步用户级 Skills 目录（Claude 与 Antigravity）。
+"""在所选 WSL 用户内安全扫描、导出与软链接管理用户级 Skills 目录（Claude 与 Antigravity）。
 
 安全与一致性边界：
+- 用户要求唯一实体数据保存在宿主机 `~/.agents/skills/<id>`，WSL 实例目录通过 Linux 软链接指向
+  `/mnt/<drive>/.../.agents/skills/<id>`，真正做到跨 Windows 与 WSL 全局只有一份数据；
 - 严格白名单目标根目录（Claude: `<claude_home>/skills` + `<claude_home>/settings.json`；
-  Antigravity: `~/.gemini/config/skills`），拒绝 `..` 跳转、符号链接与非当前 WSL 用户拥有的目录；
+  Antigravity: `~/.gemini/config/skills`），拒绝 `..` 跳转与非当前 WSL 用户拥有的目录；
+- `link` 严格校验 `targetPath` 必须位于调用方传入的 `canonicalWslRoot` 下且包含 `SKILL.md`；
+- `remove` 对软链接仅执行 `os.unlink`，绝不触碰宿主机源文件；
 - 目录哈希 `compute_bundle_hash` 与修订号 `compute_dir_revision` 与 Rust 侧逐字节一致；
-- 所有输出经 `sys.stdout.buffer` 直接写 UTF-8 字节，兼容 `LC_ALL=C` 等极简 WSL locale；
-- 写入前校验 `expectedRevision`（冲突返回 409 `revisionConflict`），先写同级暂存目录再原子替换。
+- 所有输出经 `sys.stdout.buffer` 直接写 UTF-8 字节，兼容 `LC_ALL=C` 等极简 WSL locale。
 """
 import base64
 import hashlib
@@ -39,6 +42,13 @@ class SkillFileError(Exception):
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def normalize_posix_path(raw: str) -> str:
+    text = str(raw or "").strip().replace("\\", "/")
+    if len(text) > 1:
+        text = text.rstrip("/")
+    return text
 
 
 def validate_skill_id(skill_id):
@@ -118,61 +128,69 @@ def unquote_double_yaml(inner: str) -> str:
 
 
 def parse_frontmatter(text: str):
-    clean = text.lstrip("\ufeff").replace("\r\n", "\n")
+    clean = text.lstrip("\ufeff")
+    if clean.startswith("---\r\n"):
+        rest = clean[5:]
+    elif clean.startswith("---\n"):
+        rest = clean[4:]
+    else:
+        return "", ""
     name = ""
-    description = ""
-    body = clean
-    if clean.startswith("---\n") or clean.startswith("--- \n"):
-        after = clean.split("\n", 1)[1]
-        lines = after.splitlines()
-        end_idx = None
-        for i, line in enumerate(lines):
-            if line.strip() == "---":
-                end_idx = i
-                break
-        if end_idx is not None:
-            fm = lines[:end_idx]
-            body = "\n".join(lines[end_idx + 1:])
-            i = 0
-            while i < len(fm):
-                line = fm[i]
-                if not line or line[0] in (" ", "\t") or ":" not in line:
-                    i += 1
-                    continue
-                k, raw_v = line.split(":", 1)
-                key = k.strip()
-                vt = raw_v.strip()
-                if vt in ("|", ">", "|-", ">-", "|+", ">+"):
-                    fold = vt.startswith(">")
-                    col = []
-                    j = i + 1
-                    while j < len(fm) and (fm[j].startswith((" ", "\t")) or not fm[j].strip()):
-                        col.append(fm[j].strip())
-                        j += 1
-                    val = " ".join(s for s in col if s) if fold else "\n".join(col).strip()
-                    i = j
-                else:
-                    if len(vt) >= 2 and vt[0] == '"' and vt[-1] == '"':
-                        val = unquote_double_yaml(vt[1:-1])
-                    elif len(vt) >= 2 and vt[0] == "'" and vt[-1] == "'":
-                        val = vt[1:-1].replace("''", "'")
-                    else:
-                        val = vt
-                    i += 1
-                if key == "name":
-                    name = val.strip()
-                elif key == "description":
-                    description = val.strip()
-    if not description:
-        for line in body.splitlines():
-            t = line.strip()
-            if not t or t.startswith("#") or t.startswith("```"):
-                continue
-            cleaned = t.lstrip("-*>").strip()
-            if cleaned:
-                description = cleaned[:160]
-                break
-    return name, description
+    desc = ""
+    summary = ""
+    for line in rest.splitlines():
+        trimmed = line.strip()
+        if trimmed in ("---", "..."):
+            break
+        if ":" not in trimmed:
+            continue
+        k, v = trimmed.split(":", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+            val = unquote_double_yaml(val[1:-1])
+        elif len(val) >= 2 and val.startswith("'") and val.endswith("'"):
+            val = val[1:-1].replace("''", "'")
+        if key == "name" and not name:
+            name = val
+        elif key == "description" and not desc:
+            desc = val
+        elif key == "summary" and not summary:
+            summary = val
+    return name, (desc or summary)
+
+
+def compute_bundle_hash(files: dict) -> str:
+    h = hashlib.sha256()
+    for rel in sorted(files.keys()):
+        base = rel.rsplit("/", 1)[-1]
+        if base in IGNORED_FILES:
+            continue
+        raw = files[rel]
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(len(raw)).encode("ascii"))
+        h.update(b"\0")
+        h.update(sha256_hex(raw).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def compute_dir_revision(entries: dict, cfg_tag: str) -> str:
+    h = hashlib.sha256()
+    for sid in sorted(entries.keys()):
+        item = entries[sid]
+        h.update(sid.encode("utf-8"))
+        h.update(b"\0")
+        h.update(b"1" if item["enabled"] else b"0")
+        h.update(b"\0")
+        h.update(b"L" if item.get("isLink") else b"D")
+        h.update(b"\0")
+        h.update(item["contentHash"].encode("ascii"))
+        h.update(b"\n")
+    h.update(b"\0cfg:")
+    h.update(cfg_tag.encode("ascii"))
+    return h.hexdigest()
 
 
 def read_claude_skill_overrides(settings_path):
@@ -185,37 +203,46 @@ def read_claude_skill_overrides(settings_path):
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size > MAX_SETTINGS_BYTES:
         return {}, ""
     try:
-        raw = settings_path.read_bytes()
-        doc = json.loads(raw.decode("utf-8").lstrip("\ufeff") or "{}")
-    except (OSError, ValueError):
+        raw = settings_path.read_bytes().decode("utf-8").lstrip("\ufeff")
+        if not raw.strip():
+            return {}, ""
+        doc = json.loads(raw)
+    except Exception:
         return {}, ""
-    overrides = doc.get("skillOverrides") if isinstance(doc, dict) else None
-    if not isinstance(overrides, dict):
+    raw_map = doc.get("skillOverrides") if isinstance(doc, dict) else None
+    if not isinstance(raw_map, dict):
         return {}, ""
-    cleaned = {str(k): str(v) for k, v in overrides.items() if isinstance(k, str) and isinstance(v, str)}
-    tag = sha256_hex(json.dumps(cleaned, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    return cleaned, tag
+    cleaned = {
+        str(k): v
+        for k, v in sorted(raw_map.items())
+        if isinstance(k, str) and isinstance(v, str)
+    }
+    if not cleaned:
+        return {}, ""
+    canonical = json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return cleaned, sha256_hex(canonical.encode("utf-8"))
 
 
-def clear_claude_skill_override(settings_path, keys_to_clear):
-    if settings_path is None or not keys_to_clear:
+def clear_claude_skill_override(settings_path, keys):
+    if settings_path is None or not keys:
         return
     try:
         st = settings_path.lstat()
     except FileNotFoundError:
         return
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return
-    if st.st_uid != os.getuid() or st.st_size > MAX_SETTINGS_BYTES:
+        raise SkillFileError(403, "Claude settings.json 必须为普通文件")
+    if st.st_size > MAX_SETTINGS_BYTES:
+        raise SkillFileError(413, "Claude settings.json 超过 2 MiB 上限")
+    raw_bytes = settings_path.read_bytes()
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    text = raw_bytes.decode("utf-8").lstrip("\ufeff")
+    has_crlf = "\r\n" in text
+    if not text.strip():
         return
     try:
-        raw = settings_path.read_bytes()
-        text = raw.decode("utf-8")
-        clean = text.lstrip("\ufeff")
-        if not clean.strip():
-            return
-        doc = json.loads(clean)
-    except (OSError, UnicodeDecodeError, ValueError):
+        doc = json.loads(text)
+    except Exception:
         return
     if not isinstance(doc, dict):
         return
@@ -223,23 +250,21 @@ def clear_claude_skill_override(settings_path, keys_to_clear):
     if not isinstance(overrides, dict):
         return
     changed = False
-    for key in keys_to_clear:
-        if overrides.get(key) == "off":
-            del overrides[key]
+    for k in keys:
+        if k and overrides.get(k) == "off":
+            del overrides[k]
             changed = True
     if not changed:
         return
     if not overrides:
-        doc.pop("skillOverrides", None)
+        del doc["skillOverrides"]
     rendered = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
-    if "\r\n" in text:
+    if has_crlf:
         rendered = rendered.replace("\r\n", "\n").replace("\n", "\r\n")
-    if text.startswith("\ufeff"):
-        rendered = "\ufeff" + rendered
-    out_bytes = rendered.encode("utf-8")
-    tmp = settings_path.parent / f".elves-settings-{uuid.uuid4().hex}.tmp"
+    out_bytes = (("\ufeff" if has_bom else "") + rendered).encode("utf-8")
+    tmp = settings_path.parent / f".elves-skill-settings-{uuid.uuid4().hex}.tmp"
     try:
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IMODE(st.st_mode) or 0o600)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, st.st_mode & 0o777 or 0o600)
         with os.fdopen(fd, "wb") as stream:
             stream.write(out_bytes)
             stream.flush()
@@ -247,72 +272,59 @@ def clear_claude_skill_override(settings_path, keys_to_clear):
         os.replace(tmp, settings_path)
     finally:
         if tmp.exists():
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
-def compute_bundle_hash(files_map):
-    h = hashlib.sha256()
-    for rel in sorted(files_map.keys()):
-        base = rel.rsplit("/", 1)[-1]
-        if base in IGNORED_FILES:
-            continue
-        data = files_map[rel]
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        h.update(str(len(data)).encode("ascii"))
-        h.update(b"\0")
-        h.update(sha256_hex(data).encode("ascii"))
-        h.update(b"\n")
-    return h.hexdigest()
-
-
-def compute_dir_revision(entries, cfg_tag):
-    h = hashlib.sha256()
-    for sid in sorted(entries.keys()):
-        item = entries[sid]
-        h.update(sid.encode("utf-8"))
-        h.update(b"\0")
-        h.update(b"1" if item["enabled"] else b"0")
-        h.update(b"\0")
-        h.update(item["contentHash"].encode("ascii"))
-        h.update(b"\n")
-    h.update(b"\0cfg:")
-    h.update(cfg_tag.encode("utf-8"))
-    return h.hexdigest()
-
-
-def read_skill_dir_files(skill_path: Path):
+def read_skill_dir_files(skill_path: Path, allow_root_symlink: bool = True):
     st = skill_path.lstat()
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise SkillFileError(403, "Skill 必须为普通目录，拒绝读取符号链接")
+    is_link = stat.S_ISLNK(st.st_mode)
+    if is_link:
+        if not allow_root_symlink:
+            raise SkillFileError(403, "Skill 目录不能为符号链接")
+        try:
+            resolved = skill_path.resolve(strict=True)
+            target_st = resolved.stat()
+        except OSError:
+            raise SkillFileError(404, "Skill 软链接目标目录不存在（断链）") from None
+        if not stat.S_ISDIR(target_st.st_mode):
+            raise SkillFileError(403, "Skill 软链接目标必须为目录")
+        walk_root = resolved
+    else:
+        if not stat.S_ISDIR(st.st_mode):
+            raise SkillFileError(403, "Skill 路径必须为目录")
+        walk_root = skill_path
+
     files = {}
     total = 0
 
     def walk(cur: Path, prefix: str):
         nonlocal total
-        for entry in sorted(cur.iterdir(), key=lambda p: p.name):
-            name = entry.name
+        for child in sorted(cur.iterdir(), key=lambda p: p.name):
+            name = child.name
             if name in IGNORED_FILES or name == ".git":
                 continue
-            est = entry.lstat()
-            if stat.S_ISLNK(est.st_mode):
+            cst = child.lstat()
+            if stat.S_ISLNK(cst.st_mode):
                 raise SkillFileError(403, f"Skill 内包含符号链接（{name}），已拒绝读取")
-            rel = f"{prefix}/{name}" if prefix else name
-            if stat.S_ISDIR(est.st_mode):
-                walk(entry, rel)
-            elif stat.S_ISREG(est.st_mode):
+            rel = name if not prefix else f"{prefix}/{name}"
+            if stat.S_ISDIR(cst.st_mode):
+                walk(child, rel)
+            elif stat.S_ISREG(cst.st_mode):
                 validate_rel_path(rel)
                 if len(files) >= MAX_BUNDLE_FILES:
                     raise SkillFileError(413, f"单个 Skill 文件数超过 {MAX_BUNDLE_FILES} 个上限")
-                if est.st_size > MAX_BUNDLE_BYTES:
-                    raise SkillFileError(413, "单个 Skill 文件超出大小上限")
-                data = entry.read_bytes()
-                total += len(data)
+                if cst.st_size > MAX_BUNDLE_BYTES:
+                    raise SkillFileError(413, "单个 Skill 文件超出 10 MiB 上限")
+                raw = child.read_bytes()
+                total += len(raw)
                 if total > MAX_BUNDLE_BYTES:
                     raise SkillFileError(413, "单个 Skill 总大小超过 10 MiB 上限")
-                files[rel] = data
+                files[rel] = raw
 
-    walk(skill_path, "")
+    walk(walk_root, "")
     if "SKILL.md" not in files:
         raise SkillFileError(422, "Skill 目录缺少 SKILL.md")
     if len(files["SKILL.md"]) > MAX_SKILL_MD_BYTES:
@@ -321,8 +333,9 @@ def read_skill_dir_files(skill_path: Path):
     return files, skill_md_text, total
 
 
-def scan_dir(skills_dir: Path, settings_path, label: str):
+def scan_dir(skills_dir: Path, settings_path, label: str, canonical_wsl_root: str = ""):
     overrides, cfg_tag = read_claude_skill_overrides(settings_path)
+    norm_canonical_root = normalize_posix_path(canonical_wsl_root)
     entries = {}
     try:
         root_st = skills_dir.lstat()
@@ -337,7 +350,10 @@ def scan_dir(skills_dir: Path, settings_path, label: str):
             continue
         try:
             validate_skill_id(sid)
-            files, md_text, total = read_skill_dir_files(child)
+            child_st = child.lstat()
+            is_link = stat.S_ISLNK(child_st.st_mode)
+            link_target = os.readlink(child) if is_link else None
+            files, md_text, total = read_skill_dir_files(child, allow_root_symlink=True)
         except (SkillFileError, UnicodeError, OSError):
             continue
         parsed_name, desc = parse_frontmatter(md_text)
@@ -346,6 +362,20 @@ def scan_dir(skills_dir: Path, settings_path, label: str):
             overrides.get(display_name) == "off"
             or overrides.get(sid) == "off"
         )
+        points_to_canonical = False
+        if is_link and link_target and norm_canonical_root:
+            expected_target = f"{norm_canonical_root}/{sid}"
+            norm_actual = normalize_posix_path(link_target)
+            if norm_actual == expected_target:
+                points_to_canonical = True
+            else:
+                try:
+                    points_to_canonical = (
+                        normalize_posix_path(os.path.realpath(str(child)))
+                        == normalize_posix_path(os.path.realpath(expected_target))
+                    )
+                except OSError:
+                    points_to_canonical = False
         entries[sid] = {
             "enabled": not override_disabled,
             "name": display_name,
@@ -354,13 +384,16 @@ def scan_dir(skills_dir: Path, settings_path, label: str):
             "fileCount": len(files),
             "totalBytes": total,
             "overrideDisabled": override_disabled,
+            "isLink": is_link,
+            "linkTarget": link_target,
+            "pointsToCanonical": points_to_canonical,
         }
     return entries, compute_dir_revision(entries, cfg_tag)
 
 
-def handle_scan(target, claude_dir):
+def handle_scan(target, claude_dir, canonical_wsl_root):
     skills_dir, settings_path, label = resolve_target(target, claude_dir)
-    entries, rev = scan_dir(skills_dir, settings_path, label)
+    entries, rev = scan_dir(skills_dir, settings_path, label, canonical_wsl_root)
     return {"ok": True, "revision": rev, "skills": entries}
 
 
@@ -375,7 +408,7 @@ def handle_export(target, claude_dir, skill_id):
         raise SkillFileError(403, f"{label} 根目录必须为普通目录")
     skill_path = skills_dir / skill_id
     try:
-        files, _, _ = read_skill_dir_files(skill_path)
+        files, _, _ = read_skill_dir_files(skill_path, allow_root_symlink=True)
     except FileNotFoundError:
         raise SkillFileError(404, f"{label} 中未找到「{skill_id}」") from None
     encoded = {
@@ -385,30 +418,22 @@ def handle_export(target, claude_dir, skill_id):
     return {"ok": True, "id": skill_id, "files": encoded}
 
 
-def handle_sync(target, claude_dir, expected_rev, skill_id, files_b64):
+def handle_link(target, claude_dir, expected_rev, skill_id, target_path, canonical_wsl_root, skill_name):
     validate_skill_id(skill_id)
-    if not isinstance(files_b64, dict) or "SKILL.md" not in files_b64:
-        raise SkillFileError(400, "Skill 包缺少必需的 SKILL.md 文件")
-    if len(files_b64) > MAX_BUNDLE_FILES:
-        raise SkillFileError(413, f"单个 Skill 文件数不能超过 {MAX_BUNDLE_FILES} 个")
-    decoded = {}
-    total = 0
-    for rel, b64 in files_b64.items():
-        validate_rel_path(rel)
-        if not isinstance(b64, str):
-            raise SkillFileError(400, "Skill 文件内容格式无效")
-        raw = base64.b64decode(b64.encode("ascii"), validate=True)
-        total += len(raw)
-        if total > MAX_BUNDLE_BYTES:
-            raise SkillFileError(413, "单个 Skill 总大小超过 10 MiB 上限")
-        decoded[rel] = raw
-    if len(decoded["SKILL.md"]) > MAX_SKILL_MD_BYTES:
-        raise SkillFileError(413, "SKILL.md 超过 64 KiB 上限")
-    md_text = decoded["SKILL.md"].decode("utf-8")
-    parsed_name, _ = parse_frontmatter(md_text)
+    norm_root = normalize_posix_path(canonical_wsl_root)
+    norm_target = normalize_posix_path(target_path)
+    if not norm_root or not norm_root.startswith("/") or ".." in Path(norm_root).parts:
+        raise SkillFileError(400, "宿主机 ~/.agents/skills 对应的 WSL 路径无效")
+    expected_target = f"{norm_root}/{skill_id}"
+    if norm_target != expected_target:
+        raise SkillFileError(403, "软链接目标路径超出 ~/.agents/skills 源目录范围，已拒绝写入")
+
+    source_dir = Path(norm_target)
+    if not source_dir.is_dir() or not (source_dir / "SKILL.md").is_file():
+        raise SkillFileError(404, f"WSL 中无法访问宿主机源目录 {norm_target} 或缺少 SKILL.md")
 
     skills_dir, settings_path, label = resolve_target(target, claude_dir)
-    _, current_rev = scan_dir(skills_dir, settings_path, label)
+    _, current_rev = scan_dir(skills_dir, settings_path, label, canonical_wsl_root)
     if current_rev != expected_rev:
         raise SkillFileError(409, f"{label} 目录已在外部变化，请重新读取核对后再修改", "revisionConflict")
 
@@ -419,56 +444,57 @@ def handle_sync(target, claude_dir, expected_rev, skill_id, files_b64):
     if root_st.st_uid != os.getuid():
         raise SkillFileError(403, f"{label} 根目录必须归属当前 WSL 用户")
 
-    target_dir = skills_dir / skill_id
+    link_path = skills_dir / skill_id
     try:
-        cur_st = target_dir.lstat()
+        cur_st = link_path.lstat()
     except FileNotFoundError:
         cur_st = None
+
+    already_linked = False
     if cur_st is not None:
-        if stat.S_ISLNK(cur_st.st_mode) or not stat.S_ISDIR(cur_st.st_mode):
-            raise SkillFileError(403, f"目标 Skill 路径 {skill_id} 非普通目录或为符号链接，已拒绝覆盖")
-        if cur_st.st_uid != os.getuid():
-            raise SkillFileError(403, f"目标 Skill 目录 {skill_id} 必须归属当前 WSL 用户")
+        if stat.S_ISLNK(cur_st.st_mode):
+            if normalize_posix_path(os.readlink(link_path)) == norm_target:
+                already_linked = True
+        elif stat.S_ISDIR(cur_st.st_mode):
+            if cur_st.st_uid != os.getuid():
+                raise SkillFileError(403, f"目标 Skill 目录 {skill_id} 必须归属当前 WSL 用户")
+        else:
+            raise SkillFileError(403, f"目标 Skill 路径 {skill_id} 为普通文件，已拒绝覆盖")
 
-    staging = skills_dir / f".elves-skill-stage-{uuid.uuid4().hex}.tmp"
-    backup = skills_dir / f".elves-skill-old-{uuid.uuid4().hex}.tmp"
-    try:
-        staging.mkdir(mode=0o700)
-        for rel, raw in decoded.items():
-            dest = staging / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(raw)
-                stream.flush()
-                os.fsync(stream.fileno())
-        if cur_st is not None:
-            os.rename(target_dir, backup)
-        moved = False
+    if not already_linked:
+        tmp_link = skills_dir / f".elves-skill-link-{uuid.uuid4().hex}.tmp"
+        backup = skills_dir / f".elves-skill-old-{uuid.uuid4().hex}.tmp"
         try:
-            os.rename(staging, target_dir)
-            moved = True
-            clear_claude_skill_override(settings_path, {skill_id, parsed_name} - {""})
-        except Exception:
-            if moved:
-                shutil.rmtree(target_dir, ignore_errors=True)
-            if cur_st is not None and backup.exists():
-                os.rename(backup, target_dir)
-            raise
-        if cur_st is not None and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
-    finally:
-        if staging.exists():
-            shutil.rmtree(staging, ignore_errors=True)
+            os.symlink(norm_target, str(tmp_link))
+            if cur_st is None or stat.S_ISLNK(cur_st.st_mode):
+                os.replace(str(tmp_link), str(link_path))
+            else:
+                # 历史副本实体目录：先移至备份，再切换软链，替换成功后清理旧副本。
+                os.rename(str(link_path), str(backup))
+                try:
+                    os.rename(str(tmp_link), str(link_path))
+                except Exception:
+                    if backup.exists():
+                        os.rename(str(backup), str(link_path))
+                    raise
+                shutil.rmtree(backup, ignore_errors=True)
+        finally:
+            if tmp_link.is_symlink() or tmp_link.exists():
+                try:
+                    tmp_link.unlink()
+                except OSError:
+                    pass
 
-    _, new_rev = scan_dir(skills_dir, settings_path, label)
+    parsed_name = str(skill_name or "").strip()
+    clear_claude_skill_override(settings_path, {skill_id, parsed_name} - {""})
+    _, new_rev = scan_dir(skills_dir, settings_path, label, canonical_wsl_root)
     return {"ok": True, "revision": new_rev}
 
 
-def handle_remove(target, claude_dir, expected_rev, skill_id):
+def handle_remove(target, claude_dir, expected_rev, skill_id, canonical_wsl_root):
     validate_skill_id(skill_id)
     skills_dir, settings_path, label = resolve_target(target, claude_dir)
-    _, current_rev = scan_dir(skills_dir, settings_path, label)
+    _, current_rev = scan_dir(skills_dir, settings_path, label, canonical_wsl_root)
     if current_rev != expected_rev:
         raise SkillFileError(409, f"{label} 目录已在外部变化，请重新读取核对后再修改", "revisionConflict")
     target_dir = skills_dir / skill_id
@@ -476,12 +502,16 @@ def handle_remove(target, claude_dir, expected_rev, skill_id):
         cur_st = target_dir.lstat()
     except FileNotFoundError:
         return {"ok": True, "revision": current_rev}
-    if stat.S_ISLNK(cur_st.st_mode) or not stat.S_ISDIR(cur_st.st_mode):
-        raise SkillFileError(403, f"目标 Skill 路径 {skill_id} 为符号链接或非目录，已拒绝删除")
-    if cur_st.st_uid != os.getuid():
-        raise SkillFileError(403, f"目标 Skill 目录 {skill_id} 必须归属当前 WSL 用户")
-    shutil.rmtree(target_dir)
-    _, new_rev = scan_dir(skills_dir, settings_path, label)
+    if stat.S_ISLNK(cur_st.st_mode):
+        # 仅删除软链接本身，绝不触碰宿主机 ~/.agents/skills 中的源目录。
+        os.unlink(str(target_dir))
+    elif stat.S_ISDIR(cur_st.st_mode):
+        if cur_st.st_uid != os.getuid():
+            raise SkillFileError(403, f"目标 Skill 目录 {skill_id} 必须归属当前 WSL 用户")
+        shutil.rmtree(target_dir)
+    else:
+        raise SkillFileError(403, f"目标 Skill 路径 {skill_id} 不是目录或软链接，已拒绝删除")
+    _, new_rev = scan_dir(skills_dir, settings_path, label, canonical_wsl_root)
     return {"ok": True, "revision": new_rev}
 
 
@@ -496,17 +526,20 @@ def main():
         op = req.get("op")
         target = req.get("target")
         claude_dir = req.get("claudeConfigDir")
+        canonical_wsl_root = req.get("canonicalWslRoot") or ""
         if op == "scan":
-            result = handle_scan(target, claude_dir)
+            result = handle_scan(target, claude_dir, canonical_wsl_root)
         elif op == "export":
             result = handle_export(target, claude_dir, req.get("skillId"))
-        elif op == "sync":
-            result = handle_sync(
+        elif op == "link":
+            result = handle_link(
                 target,
                 claude_dir,
                 req.get("expectedRevision", ""),
                 req.get("skillId"),
-                req.get("files"),
+                req.get("targetPath", ""),
+                canonical_wsl_root,
+                req.get("skillName", ""),
             )
         elif op == "remove":
             result = handle_remove(
@@ -514,6 +547,7 @@ def main():
                 claude_dir,
                 req.get("expectedRevision", ""),
                 req.get("skillId"),
+                canonical_wsl_root,
             )
         else:
             raise SkillFileError(400, "不支持的操作类型")

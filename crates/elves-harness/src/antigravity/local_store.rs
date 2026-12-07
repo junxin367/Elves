@@ -3199,10 +3199,21 @@ pub(crate) fn scan_slash_skills(
             let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
                 continue;
             };
-            if is_symlink_or_reparse(&folder_meta) || !folder_meta.is_dir() {
+            // 用户要求 Skills 通过软链/Junction 统一指向 ~/.agents/skills，放行指向真实目录的链接（仍拒绝断链与非目录）。
+            let resolved_folder = if is_symlink_or_reparse(&folder_meta) {
+                let Ok(canonical) = std::fs::canonicalize(&folder) else {
+                    continue;
+                };
+                if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                canonical
+            } else if folder_meta.is_dir() {
+                folder
+            } else {
                 continue;
-            }
-            let Some(skill_file) = resolve_skill_entry_file(&folder) else {
+            };
+            let Some(skill_file) = resolve_skill_entry_file(&resolved_folder) else {
                 continue;
             };
             let Ok(text) = std::fs::read_to_string(&skill_file) else {
@@ -3265,10 +3276,21 @@ pub(crate) fn scan_local_skills(
             let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
                 continue;
             };
-            if is_symlink_or_reparse(&folder_meta) || !folder_meta.is_dir() {
+            // 用户要求 Skills 通过软链/Junction 统一指向 ~/.agents/skills，放行指向真实目录的链接（仍拒绝断链与非目录）。
+            let resolved_folder = if is_symlink_or_reparse(&folder_meta) {
+                let Ok(canonical) = std::fs::canonicalize(&folder) else {
+                    continue;
+                };
+                if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                canonical
+            } else if folder_meta.is_dir() {
+                folder
+            } else {
                 continue;
-            }
-            let Some(skill_file) = resolve_skill_entry_file(&folder) else {
+            };
+            let Some(skill_file) = resolve_skill_entry_file(&resolved_folder) else {
                 continue;
             };
             let Ok(text) = std::fs::read_to_string(&skill_file) else {

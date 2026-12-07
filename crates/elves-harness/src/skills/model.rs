@@ -9,7 +9,6 @@ use super::super::ApiError;
 
 pub(crate) const REGISTRY_VERSION: u32 = 1;
 pub(crate) const MAX_SKILLS: usize = 256;
-pub(crate) const MAX_REGISTRY_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_SKILL_MD_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_BUNDLE_FILES: usize = 128;
 pub(crate) const MAX_BUNDLE_BYTES: usize = 10 * 1024 * 1024;
@@ -28,6 +27,9 @@ pub(crate) struct SkillEntry {
     pub total_bytes: u64,
     #[serde(default)]
     pub updated_at: i64,
+    /// 若 `~/.agents/skills/<id>` 本身是指向外部目录的链接（如用户外部工具创建的 Junction），删除时仅移除链接本身。
+    #[serde(default)]
+    pub is_external_link: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -91,6 +93,10 @@ pub(crate) struct SkillTarget {
     pub local_skills_dir: PathBuf,
     pub config_file_path: Option<PathBuf>,
     pub claude_config_dir_override: Option<String>,
+    /// 本机 Antigravity CLI 原生自动扫描 `~/.agents/skills/`，源目录内 Skill 默认自动生效。
+    pub auto_loads_agents_skills: bool,
+    /// 本机 `~/.agents/skills` 唯一源目录路径（用于 Codex 写/清 disabled 覆盖及 Junction 目标判定）。
+    pub canonical_agents_skills_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +108,12 @@ pub(crate) struct NativeSkillEntry {
     pub file_count: usize,
     pub total_bytes: u64,
     pub override_disabled: bool,
+    /// 当前实例目录下该条目是否为软链接 / NTFS Junction。
+    pub is_link: bool,
+    /// 若为链接，记录其解析后的规范目标路径（仅本机内部对账与展示用）。
+    pub link_target: Option<String>,
+    /// 该链接是否直接指向当前唯一源 `~/.agents/skills/<id>`。
+    pub points_to_canonical: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -276,49 +288,6 @@ pub(crate) fn validate_bundle(bundle: &SkillBundle) -> Result<(), SkillError> {
     Ok(())
 }
 
-pub(crate) fn validate_entry(entry: &SkillEntry) -> Result<(), SkillError> {
-    validate_skill_id(&entry.id)?;
-    let name = entry.name.trim();
-    if name.is_empty() || name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control) {
-        return Err(SkillError::new(400, "Skill 显示名称长度或格式无效"));
-    }
-    if entry.description.chars().count() > MAX_DESC_CHARS
-        || entry
-            .description
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-    {
-        return Err(SkillError::new(400, "Skill 描述超过上限或包含非法控制字符"));
-    }
-    if entry.content_hash.len() != 64 || !entry.content_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(SkillError::new(400, "Skill 内容哈希无效"));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_document(doc: &SkillRegistryDocument) -> Result<(), SkillError> {
-    if doc.skills.len() > MAX_SKILLS {
-        return Err(SkillError::new(
-            400,
-            format!("统一 Skill 数量超过上限（最多 {MAX_SKILLS} 个）"),
-        ));
-    }
-    let mut seen_lower = std::collections::HashSet::with_capacity(doc.skills.len());
-    for (key, entry) in &doc.skills {
-        if key != &entry.id {
-            return Err(SkillError::new(400, "Skill 仓库键名与条目标识不一致"));
-        }
-        if !seen_lower.insert(key.to_ascii_lowercase()) {
-            return Err(SkillError::new(
-                409,
-                format!("Skill 目录标识「{key}」与已有条目存在大小写冲突"),
-            ));
-        }
-        validate_entry(entry)?;
-    }
-    Ok(())
-}
-
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -354,6 +323,8 @@ pub(crate) fn compute_dir_revision(
         hasher.update(id.as_bytes());
         hasher.update(b"\0");
         hasher.update(if entry.enabled { b"1" } else { b"0" });
+        hasher.update(b"\0");
+        hasher.update(if entry.is_link { b"L" } else { b"D" });
         hasher.update(b"\0");
         hasher.update(entry.content_hash.as_bytes());
         hasher.update(b"\n");

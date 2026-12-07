@@ -5,7 +5,9 @@
 //    自动只显示图标不显示名称；顶层环境图标分组条默认常驻，表头总高恒定 48px 零变化，绝不出现“本机/Ubuntu”文字；
 // 2. 零位移状态承载（DESIGN.md #26/#30/#31/#31.1/#39.7）：绝不在标题与工具栏之间动态插入横幅，
 //    所有状态（未导入发现角标 / 外部冲突 / 远程脱敏 / 只读）统一承载于既有固定槽位，切态 0px 挤压；
-// 3. 勾选同步将 Elves 统一仓库中的完整 Skill 目录包原子写入目标实例用户级 Skills 目录，取消勾选则移除并保留在统一列表；
+// 3. 用户要求（2026-12-07）：唯一实体数据默认保存在 ~/.agents/skills/<id>/，其余实例通过软链接接入
+//    （Windows 本机使用 NTFS Junction，WSL 使用指向 /mnt/<drive>/.../.agents/skills/<id> 的 Linux 软链；
+//    本机 Antigravity 自动加载 ~/.agents/skills/ 默认生效；本机 Codex 停用同步写入 config.toml 禁用项）；
 // 4. 写操作全部串行化（enqueueMutation），写入完成后自动失效并刷新输入区 `/` Skill 目录。
 
 import { createBadge, setBadgeVariant } from "../../ui/badge.js";
@@ -118,12 +120,12 @@ export function mountSkillsSettings(host) {
   infoTrigger.tabIndex = 0;
   infoTrigger.setAttribute("role", "button");
   infoTrigger.setAttribute("aria-expanded", "false");
-  infoTrigger.setAttribute("aria-label", "Skills 同步规则说明");
+  infoTrigger.setAttribute("aria-label", "Skills 软链接管理规则说明");
   infoTrigger.setAttribute("data-tip-toggle", "click");
-  infoTrigger.setAttribute("data-tip-title", "同步与覆盖规则");
+  infoTrigger.setAttribute("data-tip-title", "单一源目录与软链接规则");
   infoTrigger.setAttribute(
     "data-tip-text",
-    "勾选实例即将该 Skill 完整目录包（含 SKILL.md 与附带脚本/资源）原子同步写入目标实例用户级 Skills 目录，取消勾选则从该实例移除并保留在 Elves 统一列表；项目、插件与组织策略 Skill 继续由原生 CLI 管理。",
+    "全部 Skill 唯一实体保存在 ~/.agents/skills/，其他实例通过软链接共享同一份数据（Windows 使用 Junction，WSL 软链到宿主机 /mnt 路径）：取消勾选仅移除软链接（本机 Codex 同步写入禁用项），不删除源文件；本机 Antigravity 自动扫描 ~/.agents/skills/ 默认生效。",
   );
   infoTrigger.append(icon("info"));
 
@@ -134,7 +136,7 @@ export function mountSkillsSettings(host) {
   const subtitleEl = element(
     "p",
     "appearance-hint mcp-page-subtitle",
-    "统一管理已接入实例的用户级 Skills，勾选对应实例即同步写入并立即生效。",
+    "唯一源目录默认保存在 ~/.agents/skills/，其余实例通过软链接共享并按需启停。",
   );
   heading.append(titleRow, subtitleEl);
 
@@ -691,9 +693,11 @@ export function mountSkillsSettings(host) {
       const tipLines = [];
       if (!inst.available) {
         tipLines.push(inst.error || "实例当前不可访问");
+      } else if (inst.autoLoadsAgentsSkills) {
+        tipLines.push(`自动加载 ~/.agents/skills/ 全部 ${allSkills.length} 个 Skill（源目录默认生效）`);
       } else {
-        tipLines.push(`已开启 ${count} / ${allSkills.length} 个统一 Skill`);
-        if (inst.hiddenInSidebar) tipLines.push("侧边栏已隐藏，仍支持独立同步目录");
+        tipLines.push(`已链接开启 ${count} / ${allSkills.length} 个 Skill`);
+        if (inst.hiddenInSidebar) tipLines.push("侧边栏已隐藏，仍支持独立管理软链接");
       }
       head.setAttribute("data-tip-text", tipLines.join(" · "));
 
@@ -713,13 +717,22 @@ export function mountSkillsSettings(host) {
     thead.append(groupRow, instRow);
 
     const describeCellTooltip = (inst, { checked }) => {
-      if (!inst.available) return inst.error || "实例不可同步";
+      if (!inst.available) return inst.error || "实例不可访问";
+      if (inst.autoLoadsAgentsSkills) {
+        return "本机 Antigravity 原生自动加载 ~/.agents/skills/，源目录内 Skill 默认自动生效，不支持单独停用";
+      }
       if (localState.conflictPending) return "Skills 目录已在外部变化，请先重新读取核对";
       if (readOnly) return "当前为只读访问，无法修改开关";
+      const linkKind = inst.isWsl ? "WSL 软链接" : "Junction 链接";
       if (checked) {
-        return remote ? "已开启 · 点击关闭同步" : `已开启 · 点击取消并从 ${inst.skillsDirPath || "原生目录"} 移除`;
+        if (remote) return "已开启 · 点击取消链接并关闭";
+        return inst.backend === "codex"
+          ? `已开启（${linkKind}）· 点击移除链接并在 config.toml 写入禁用`
+          : `已开启（${linkKind}）· 点击移除 ${inst.skillsDirPath || "目标目录"} 中的链接（保留源文件）`;
       }
-      return remote ? "已关闭 · 点击开启同步" : `已关闭 · 点击勾选并同步写入 ${inst.skillsDirPath || "原生目录"}`;
+      return remote
+        ? "已关闭 · 点击建立软链接并开启"
+        : `已关闭 · 点击在 ${inst.skillsDirPath || "目标目录"} 创建指向 ~/.agents/skills 的${linkKind}`;
     };
 
     // 表格数据行
@@ -747,7 +760,7 @@ export function mountSkillsSettings(host) {
       if ((skill.fileCount || 1) > 1) {
         const filesBadge = createBadge({ label: `${skill.fileCount} 文件`, variant: "neutral", size: "sm" });
         filesBadge.setAttribute("data-tip-title", `${skill.name || skill.id} 目录包`);
-        filesBadge.setAttribute("data-tip-text", `共 ${skill.fileCount} 个文件（${formatSkillBytes(skill.totalBytes || 0)}），同步时完整复制目录树。`);
+        filesBadge.setAttribute("data-tip-text", `共 ${skill.fileCount} 个文件（${formatSkillBytes(skill.totalBytes || 0)}），保存在 ~/.agents/skills/ 并通过软链接共享。`);
         mainLine.append(filesBadge);
       }
       if (activeCount === 0) {
@@ -766,7 +779,8 @@ export function mountSkillsSettings(host) {
         const cellKey = `${skill.id}::${inst.id}`;
         const busy = localState.busyCells.has(cellKey);
         const checked = Boolean(skill.enabled?.[inst.id]);
-        const disabled = readOnly || !inst.available || busy || localState.conflictPending;
+        const autoLocked = Boolean(inst.autoLoadsAgentsSkills);
+        const disabled = readOnly || !inst.available || busy || localState.conflictPending || autoLocked;
         const instLabel = instanceDisplayLabel(inst);
         const tipText = describeCellTooltip(inst, { checked });
 
@@ -776,14 +790,16 @@ export function mountSkillsSettings(host) {
         hit.setAttribute("data-tip-text", tipText);
         if (busy) {
           const spin = element("span", "mcp-cell-spinner");
-          spin.setAttribute("aria-label", "正在同步");
+          spin.setAttribute("aria-label", "正在更新链接");
           hit.append(spin);
         } else {
           const focusKey = `cell:${skill.id}::${inst.id}`;
           const cb = createCheckbox({
             checked,
             disabled,
-            ariaLabel: `为 ${instLabel} ${checked ? "关闭" : "开启"} ${skill.name || skill.id}`,
+            ariaLabel: autoLocked
+              ? `${instLabel} 自动加载 ~/.agents/skills/ 中的 ${skill.name || skill.id}`
+              : `为 ${instLabel} ${checked ? "关闭" : "开启"} ${skill.name || skill.id}`,
             onChange: nextChecked => void handleToggleCell(skill, inst, nextChecked, cb, focusKey),
           });
           cb.setAttribute("data-mcp-focus", focusKey);
@@ -896,13 +912,14 @@ export function mountSkillsSettings(host) {
           const cellKey = `${skill.id}::${inst.id}`;
           const busy = localState.busyCells.has(cellKey);
           const checked = Boolean(skill.enabled?.[inst.id]);
-          const disabled = readOnly || !inst.available || busy || localState.conflictPending;
+          const autoLocked = Boolean(inst.autoLoadsAgentsSkills);
+          const disabled = readOnly || !inst.available || busy || localState.conflictPending || autoLocked;
           const label = instanceDisplayLabel(inst);
           const focusKey = `pill:${skill.id}::${inst.id}`;
           const pillWrap = element("span", "mcp-tip-wrap");
           pillWrap.setAttribute("data-tip-title", `${skill.name || skill.id} · ${label}`);
           pillWrap.setAttribute("data-tip-text", describeCellTooltip(inst, { checked }));
-          const pill = button("", `${label}：${checked ? "已开启" : "已关闭"}`, () => {
+          const pill = button("", autoLocked ? `${label}：源目录自动生效` : `${label}：${checked ? "已开启" : "已关闭"}`, () => {
             void handleToggleCell(skill, inst, !checked, null, focusKey, pill);
           }, "mcp-inst-pill is-icon-only");
           pill.removeAttribute("title");
@@ -1008,8 +1025,8 @@ export function mountSkillsSettings(host) {
         iconName: "puzzle",
         title: "还没有统一纳管的 Skill",
         description: isRemoteMasked()
-          ? "请在 Elves 本机端导入或添加 Skill，之后即可在远程端快速切换实例开关。"
-          : "可以从已接入的 Codex、Claude、Antigravity 实例一键导入现有用户目录 Skills，或直接创建新的 Skill 并勾选生效实例。",
+          ? "请在 Elves 本机端导入或添加 Skill 到 ~/.agents/skills/，之后即可在远程端快速切换实例软链接。"
+          : "可以从已接入实例将独立目录汇入 ~/.agents/skills/ 并转为软链接，或直接新建 Skill。",
         actions,
       });
       cardBody.replaceChildren(block.root);
@@ -1065,7 +1082,8 @@ export function mountSkillsSettings(host) {
     const readOnly = isReadOnlyMode();
     const conflict = localState.conflictPending;
     const instances = currentInstances();
-    const activeInstances = instances.filter(i => i.available && skill.enabled?.[i.id]);
+    // 跳过原生自动扫描 ~/.agents/skills/ 的本机 Antigravity 实例，避免无效关闭调用。
+    const activeInstances = instances.filter(i => i.available && !i.autoLoadsAgentsSkills && skill.enabled?.[i.id]);
 
     trigger.popupAutoWidth = true;
     trigger.popupLabel = `${skill.name || skill.id} 操作菜单`;
@@ -1225,7 +1243,7 @@ export function mountSkillsSettings(host) {
   }
 
   async function handleToggleCell(skill, inst, nextChecked, checkboxEl, focusKey = "", triggerEl = checkboxEl) {
-    if (isReadOnlyMode() || localState.conflictPending || !inst.available) {
+    if (isReadOnlyMode() || localState.conflictPending || !inst.available || inst.autoLoadsAgentsSkills) {
       if (checkboxEl) checkboxEl.checked = Boolean(skill.enabled?.[inst.id]);
       return;
     }
@@ -1331,9 +1349,11 @@ export function mountSkillsSettings(host) {
     const expectedScope = currentScopeKey();
     const activeCount = enabledCountForSkill(skill, currentInstances());
     const label = skill.name || skill.id;
-    const desc = activeCount > 0
-      ? `将同时从 ${activeCount} 个已开启实例的用户级 Skills 目录中移除「${label}」，并从 Elves 统一仓库永久删除（含全部附带文件），无法撤销。`
-      : `将从 Elves 统一仓库永久删除「${label}」（含全部附带文件），无法撤销。`;
+    const desc = skill.isExternalLink
+      ? `「${label}」在 ~/.agents/skills/ 中为外部链接：将清理各在线实例的软链接并仅移除 ~/.agents/skills/ 中的该链接，不会删除外部原始目录。`
+      : activeCount > 0
+        ? `将同时清理各在线实例指向「${label}」的软链接，并从 ~/.agents/skills/ 永久删除唯一源目录（含全部附带文件），无法撤销。`
+        : `将从 ~/.agents/skills/ 永久删除「${label}」的唯一源目录（含全部附带文件），无法撤销。`;
     const ok = await confirmAction(`删除 Skill「${label}」？`, desc, "删除", true);
     if (!ok || localState.disposed || currentScopeKey() !== expectedScope) return;
 

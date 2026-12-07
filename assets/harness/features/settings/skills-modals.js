@@ -97,8 +97,8 @@ export function openSkillEditModal({
   const modal = createModalDialog({
     title: isEdit ? `编辑 Skill · ${skill.name || skill.id}` : "添加 Skill",
     subtitle: isEdit
-      ? "保存后将更新 Elves 统一仓库中的 SKILL.md（保留目录内原有附带文件），并自动同步到已开启且在线的实例。"
-      : "填写规范 Skill 信息与 SKILL.md 正文，并勾选需要立即同步写入的会话实例。",
+      ? "保存后将直接更新 ~/.agents/skills/ 唯一源目录中的 SKILL.md（保留原有附带文件），全部已软链实例实时生效。"
+      : "在 ~/.agents/skills/ 创建唯一源目录，并为勾选的会话实例自动建立软链接。",
     className: "mcp-modal-dialog skill-modal-dialog",
     bodyClassName: "mcp-modal-body",
     closeOnBackdrop: false,
@@ -226,15 +226,18 @@ export function openSkillEditModal({
   if (!isEdit && instances.length > 0) {
     const targetSection = element("div", "mcp-form-field");
     const targetHead = element("div", "mcp-form-label-row");
-    targetHead.append(element("span", "mcp-form-label", "创建后立即同步到以下实例"));
+    targetHead.append(element("span", "mcp-form-label", "创建后为以下实例建立软链接"));
     targetSection.append(targetHead);
     const targetList = element("div", "mcp-modal-inst-grid");
     for (const inst of instances) {
-      const chip = element("label", `mcp-modal-inst-chip${inst.available ? "" : " is-disabled"}`);
+      const autoLocked = Boolean(inst.autoLoadsAgentsSkills);
+      const chip = element("label", `mcp-modal-inst-chip${!inst.available || autoLocked ? " is-disabled" : ""}`);
       const cb = createCheckbox({
-        checked: draft.enabledInstances.has(inst.id),
-        disabled: !inst.available,
-        ariaLabel: `同步到 ${instanceDisplayLabel(inst)}`,
+        checked: autoLocked ? true : draft.enabledInstances.has(inst.id),
+        disabled: !inst.available || autoLocked,
+        ariaLabel: autoLocked
+          ? `${instanceDisplayLabel(inst)} 自动加载 ~/.agents/skills/`
+          : `为 ${instanceDisplayLabel(inst)} 建立软链接`,
         onChange: checked => {
           if (checked) draft.enabledInstances.add(inst.id);
           else draft.enabledInstances.delete(inst.id);
@@ -243,6 +246,8 @@ export function openSkillEditModal({
       chip.append(cb, icon(inst.backend), element("span", "", instanceDisplayLabel(inst)));
       if (!inst.available) {
         chip.append(createBadge({ label: "离线", variant: "warning", size: "sm" }));
+      } else if (autoLocked) {
+        chip.append(createBadge({ label: "自动生效", variant: "neutral", size: "sm" }));
       }
       targetList.append(chip);
     }
@@ -259,7 +264,7 @@ export function openSkillEditModal({
     onClick: () => modal.requestClose("cancel"),
   });
   const saveBtn = createButton({
-    label: isEdit ? "保存并同步" : "添加 Skill",
+    label: isEdit ? "保存" : "添加 Skill",
     variant: "primary",
     size: "md",
     disabled: isEdit,
@@ -334,7 +339,7 @@ export function openSkillEditModal({
             element(
               "span",
               "",
-              `此 Skill 目录还包含 ${extraCount} 个附带文件（共 ${formatSkillBytes(res?.totalBytes || 0)}），编辑 SKILL.md 时会自动保留并一并同步。`,
+              `此 Skill 源目录还包含 ${extraCount} 个附带文件（共 ${formatSkillBytes(res?.totalBytes || 0)}），编辑 SKILL.md 时会自动保留，全部软链实例即时共享。`,
             ),
           );
         }
@@ -374,7 +379,7 @@ export function openSkillImportModal({
 
   const modal = createModalDialog({
     title: "从实例导入 Skill",
-    subtitle: "扫描全部已接入且在线实例的用户级 Skills 目录；导入会完整复制目录与附带文件到 Elves 统一仓库，不会改写原实例目录。",
+    subtitle: "扫描全部在线实例中尚未纳入 ~/.agents/skills/（或与源目录存在差异）的独立副本；导入后会汇入 ~/.agents/skills/ 并自动将原实例目录切换为软链接。",
     className: "mcp-modal-dialog",
     bodyClassName: "mcp-modal-body",
     closeOnBackdrop: false,
@@ -391,7 +396,7 @@ export function openSkillImportModal({
     const empty = element("div", "mcp-import-empty");
     empty.append(
       icon("check"),
-      element("span", "", "所有在线实例用户目录中的 Skill 均已纳入统一列表且与仓库一致，暂无待导入项。"),
+      element("span", "", "所有在线实例中的 Skill 均已统一至 ~/.agents/skills/ 并通过软链接管理，暂无待导入项。"),
     );
     listWrap.append(empty);
   } else {
@@ -418,7 +423,7 @@ export function openSkillImportModal({
         titleLine.append(createBadge({ label: `${item.fileCount} 文件`, variant: "neutral", size: "sm" }));
       }
       if (item.conflict) {
-        titleLine.append(createBadge({ label: "覆盖仓库差异", variant: "warning", size: "sm" }));
+        titleLine.append(createBadge({ label: "覆盖源目录并转软链", variant: "warning", size: "sm" }));
       }
       main.append(titleLine);
       if (item.description) {
@@ -509,7 +514,7 @@ export function openSkillDetailModal({
 
   const modal = createModalDialog({
     title: `Skill 详情 · ${skill.name || skill.id}`,
-    subtitle: "以下内容来自 Elves 统一仓库，勾选各实例时将按完整目录树原子同步。",
+    subtitle: "唯一实体数据保存在 ~/.agents/skills/，其余实例通过软链接共享同一份目录。",
     className: "mcp-modal-dialog skill-modal-dialog",
     bodyClassName: "mcp-modal-body",
     closeOnBackdrop: true,
@@ -562,13 +567,39 @@ export function openSkillDetailModal({
       copyBtn.disabled = true;
       return;
     }
+    if (detail?.canonicalPath) {
+      pathsBox.append(element("div", "mcp-form-label", "唯一源目录（~/.agents/skills）"));
+      const srcList = element("div", "skill-detail-list");
+      const srcRow = element("div", "skill-detail-row");
+      const srcLabel = element("span", "skill-detail-row-label");
+      srcLabel.append(element("span", "", detail.isExternalLink ? "源路径（外部链接）" : "源路径"));
+      srcRow.append(srcLabel, element("code", "skill-detail-row-path", detail.canonicalPath));
+      srcList.append(srcRow);
+      pathsBox.append(srcList);
+    }
     if (Array.isArray(detail?.targetPaths) && detail.targetPaths.length) {
-      pathsBox.append(element("div", "mcp-form-label", "各实例同步目标目录"));
+      const stateLabels = {
+        auto: "源目录自动生效",
+        linked: "已软链",
+        copy: "历史副本",
+        disabled: "已禁用",
+        unlinked: "未链接",
+        offline: "离线",
+      };
+      pathsBox.append(element("div", "mcp-form-label", "各实例链接目标"));
       const list = element("div", "skill-detail-list");
       for (const item of detail.targetPaths) {
         const row = element("div", "skill-detail-row");
         const label = element("span", "skill-detail-row-label");
         label.append(icon(item.backend), element("span", "", item.label || item.instanceId));
+        const tag = stateLabels[item.state];
+        if (tag) {
+          label.append(createBadge({
+            label: tag,
+            variant: item.state === "linked" || item.state === "auto" ? "success" : item.state === "offline" || item.state === "copy" ? "warning" : "neutral",
+            size: "sm",
+          }));
+        }
         row.append(label, element("code", "skill-detail-row-path", item.path || ""));
         list.append(row);
       }

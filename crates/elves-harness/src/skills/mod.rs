@@ -1,11 +1,15 @@
 //! 跨实例统一 Skills 管理子系统入口（`POST /api/settings/skills`）。
 //!
-//! 职责边界：
-//! - 统一仓库（`<state_dir>/skills-registry.json` + `<state_dir>/skills/<id>/`）保存规范 Skill 包，与 `harness.db` 隔离；
-//! - 各已安装且 `ready` 实例的用户级 Skills 目录作为活态启停状态、修订号与未纳管发现的真源；
+//! 用户要求（2026-12-07）：唯一实体数据默认保存在 `~/.agents/skills/<id>/`，其余实例统一通过软链接接入：
+//! - `~/.agents/skills/` 直接作为唯一权威源目录，实时扫描生成规范列表与 CAS 修订号，与 `harness.db` 隔离；
+//! - Windows 本机实例（Codex / Claude）通过 NTFS Directory Junction 链接到 `~/.agents/skills/<id>`
+//!   （Codex 停用同步写入 `config.toml` `[[skills.config]] enabled = false`，启用时自动清理）；
+//! - 本机 Antigravity 原生自动扫描 `~/.agents/skills/`，源目录中的 Skill 默认自动生效；
+//! - WSL 实例（WSL Claude / WSL Antigravity）在目标 WSL 内通过 Linux 软链接指向宿主机 `/mnt/<drive>/.../.agents/skills/<id>`；
 //! - 严格区分本机可写管理、远程脱敏切换与只读访问，写操作完成后失效 Codex/Claude 技能缓存并广播
 //!   `remote/settingsChanged(kind:"skills")` 刷新输入区 `/` Skill 目录，绝不触发无关模型重探。
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use axum::Json;
@@ -18,6 +22,7 @@ use tokio::sync::Mutex;
 use super::{RejectReason, WebState, authorized, preferences};
 
 pub(crate) mod frontmatter;
+pub(crate) mod link;
 pub(crate) mod model;
 pub(crate) mod reconcile;
 pub(crate) mod registry;
@@ -25,13 +30,18 @@ pub(crate) mod transport;
 #[cfg(test)]
 mod tests;
 
-use frontmatter::{parse_skill_frontmatter, split_skill_md, update_skill_md_fields};
+use frontmatter::split_skill_md;
+use frontmatter::update_skill_md_fields;
+use link::strip_windows_prefix;
 use model::{
-    MAX_DESC_CHARS, MAX_NAME_CHARS, MAX_SKILL_MD_BYTES, SkillBundle, SkillEntry, SkillError,
-    compute_bundle_hash, now_ms, validate_bundle, validate_skill_id,
+    MAX_DESC_CHARS, MAX_NAME_CHARS, MAX_SKILL_MD_BYTES, SkillBundle, SkillError, validate_bundle,
+    validate_skill_id,
 };
 use reconcile::build_matrix_response;
-use transport::{export_instance_skill, read_all_snapshots, resolve_targets, write_instance_skill};
+use transport::{
+    SkillSyncAction, export_instance_skill, read_all_snapshots, resolve_targets,
+    write_instance_skill,
+};
 
 static SKILLS_WRITE: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -86,16 +96,40 @@ async fn enabled_sidebar_ids(state: &WebState) -> Option<HashSet<String>> {
     )
 }
 
-async fn load_live_state(
-    state: &WebState,
-    force_env: bool,
-) -> Result<(model::SkillRegistryDocument, String, Vec<model::NativeSkillsSnapshot>), SkillError> {
-    let (doc, rev) = registry::read(&state.controller.state_dir)?;
+fn format_display_path(path: &Path) -> String {
+    strip_windows_prefix(&path.to_string_lossy()).replace('\\', "/")
+}
+
+struct LiveSkillsState {
+    canonical_root: PathBuf,
+    canonical_display: String,
+    doc: model::SkillRegistryDocument,
+    rev: String,
+    snapshots: Vec<model::NativeSkillsSnapshot>,
+}
+
+async fn load_live_state(state: &WebState, force_env: bool) -> Result<LiveSkillsState, SkillError> {
     let environments = preferences::detect(&state.controller.state_dir, force_env).await;
+    let canonical_root = registry::canonical_skills_root(&environments)?;
+    let state_dir = state.controller.state_dir.clone();
+    let canonical_for_scan = canonical_root.clone();
+    let (doc, rev) = tokio::task::spawn_blocking(move || {
+        registry::migrate_legacy_store_if_needed(&state_dir, &canonical_for_scan);
+        registry::scan_canonical_store(&canonical_for_scan)
+    })
+    .await
+    .unwrap_or_else(|_| Err(SkillError::new(503, "读取 ~/.agents/skills 源目录失败")))?;
     let sidebar_ids = enabled_sidebar_ids(state).await;
-    let targets = resolve_targets(&environments, sidebar_ids.as_ref());
+    let targets = resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
     let snapshots = read_all_snapshots(&targets).await;
-    Ok((doc, rev, snapshots))
+    let canonical_display = format_display_path(&canonical_root);
+    Ok(LiveSkillsState {
+        canonical_root,
+        canonical_display,
+        doc,
+        rev,
+        snapshots,
+    })
 }
 
 fn post_commit_read_error(_: SkillError) -> SkillError {
@@ -107,7 +141,7 @@ fn require_registry_revision(payload: &Value) -> Result<&str, SkillError> {
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| SkillError::new(400, "缺少统一 Skills 仓库版本号，请重新读取后重试"))
+        .ok_or_else(|| SkillError::new(400, "缺少 ~/.agents/skills 源目录版本号，请重新读取后重试"))
 }
 
 async fn notify_skills_mutated(state: &WebState) {
@@ -118,26 +152,6 @@ async fn notify_skills_mutated(state: &WebState) {
         .controller
         .shared_settings
         .skills_settings_changed(&state.controller);
-}
-
-fn build_skill_entry(id: &str, bundle: &SkillBundle) -> Result<SkillEntry, SkillError> {
-    let md = bundle.skill_md_text()?;
-    let (parsed_name, parsed_desc) = parse_skill_frontmatter(&md);
-    let name = if parsed_name.is_empty() {
-        id.to_owned()
-    } else {
-        parsed_name.chars().take(MAX_NAME_CHARS).collect()
-    };
-    let description: String = parsed_desc.chars().take(MAX_DESC_CHARS).collect();
-    Ok(SkillEntry {
-        id: id.to_owned(),
-        name,
-        description,
-        content_hash: compute_bundle_hash(&bundle.files),
-        file_count: bundle.files.len(),
-        total_bytes: bundle.total_bytes(),
-        updated_at: now_ms(),
-    })
 }
 
 /// 统一 Skills 管理 HTTP 端点：`POST /api/settings/skills`。
@@ -159,7 +173,7 @@ pub(super) async fn endpoint(
     match action {
         "read" => {
             let force = payload["force"].as_bool().unwrap_or(false);
-            let (doc, rev, snapshots) = load_live_state(&state, force).await?;
+            let live = load_live_state(&state, force).await?;
             state
                 .controller
                 .authorization(device, None)
@@ -167,9 +181,10 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
             Ok(no_store(build_matrix_response(
-                &doc,
-                &rev,
-                &snapshots,
+                &live.doc,
+                &live.rev,
+                &live.canonical_display,
+                &live.snapshots,
                 is_desktop,
                 read_only,
             )))
@@ -183,16 +198,17 @@ pub(super) async fn endpoint(
             }
             let id = payload["id"].as_str().map(str::trim).unwrap_or_default();
             validate_skill_id(id)?;
-            let (doc, _) = registry::read(&state.controller.state_dir)?;
-            let entry = doc
+            let live = load_live_state(&state, false).await?;
+            let entry = live
+                .doc
                 .skills
                 .get(id)
                 .cloned()
                 .ok_or_else(|| SkillError::new(404, "未找到指定的统一 Skill"))?;
-            let state_dir = state.controller.state_dir.clone();
+            let canonical_for_read = live.canonical_root.clone();
             let id_owned = id.to_owned();
             let bundle = tokio::task::spawn_blocking(move || {
-                registry::read_canonical_bundle(&state_dir, &id_owned)
+                registry::read_canonical_bundle(&canonical_for_read, &id_owned)
             })
             .await
             .unwrap_or_else(|_| Err(SkillError::new(503, "读取 Skill 目录内容失败")))?;
@@ -203,17 +219,40 @@ pub(super) async fn endpoint(
                 .iter()
                 .map(|(rel, bytes)| json!({ "path": rel, "bytes": bytes.len() }))
                 .collect();
-            let environments = preferences::detect(&state.controller.state_dir, false).await;
-            let sidebar_ids = enabled_sidebar_ids(&state).await;
-            let targets = resolve_targets(&environments, sidebar_ids.as_ref());
-            let target_paths: Vec<Value> = targets
+            let target_paths: Vec<Value> = live
+                .snapshots
                 .iter()
-                .map(|t| {
+                .map(|snap| {
+                    let t = &snap.target;
+                    let link_mode = if t.auto_loads_agents_skills {
+                        "auto"
+                    } else if t.is_wsl {
+                        "symlink"
+                    } else {
+                        "junction"
+                    };
+                    let state_tag = if !snap.available {
+                        "offline"
+                    } else if t.auto_loads_agents_skills {
+                        "auto"
+                    } else if let Some(native) = snap.entries.get(id) {
+                        if !native.enabled {
+                            "disabled"
+                        } else if native.is_link && native.points_to_canonical {
+                            "linked"
+                        } else {
+                            "copy"
+                        }
+                    } else {
+                        "unlinked"
+                    };
                     json!({
                         "instanceId": t.id,
                         "label": t.label,
                         "backend": t.backend,
                         "isWsl": t.is_wsl,
+                        "linkMode": link_mode,
+                        "state": state_tag,
                         "path": format!("{}/{}", t.skills_dir_display.trim_end_matches('/'), id),
                     })
                 })
@@ -236,6 +275,8 @@ pub(super) async fn endpoint(
                 "files": file_list,
                 "fileCount": bundle.files.len(),
                 "totalBytes": bundle.total_bytes(),
+                "canonicalPath": format!("{}/{}", live.canonical_display.trim_end_matches('/'), id),
+                "isExternalLink": entry.is_external_link,
                 "targetPaths": target_paths,
             })))
         }
@@ -267,57 +308,57 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let (doc, current_registry_rev) = registry::read(&state.controller.state_dir)?;
+            let environments = preferences::detect(&state.controller.state_dir, false).await;
+            let canonical_root = registry::canonical_skills_root(&environments)?;
+            let canonical_for_scan = canonical_root.clone();
+            let (doc, current_registry_rev) = tokio::task::spawn_blocking(move || {
+                registry::scan_canonical_store(&canonical_for_scan)
+            })
+            .await
+            .unwrap_or_else(|_| Err(SkillError::new(503, "无法读取 ~/.agents/skills 源目录")))?;
             if current_registry_rev != expected_registry_rev {
                 return Err(SkillError::revision_conflict(
                     None,
-                    "统一 Skills 仓库已被其他窗口更新，请重新读取核对",
+                    "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
                 ));
             }
-            if !doc.skills.contains_key(id) {
-                return Err(SkillError::new(404, "该 Skill 已不在统一列表中，请重新读取"));
-            }
-
-            let bundle = if enabled {
-                let state_dir = state.controller.state_dir.clone();
-                let id_owned = id.to_owned();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        registry::read_canonical_bundle(&state_dir, &id_owned)
-                    })
-                    .await
-                    .unwrap_or_else(|_| Err(SkillError::new(503, "无法读取统一仓库中的 Skill 目录")))?,
-                )
-            } else {
-                None
+            let Some(entry) = doc.skills.get(id) else {
+                return Err(SkillError::new(404, "该 Skill 已不在 ~/.agents/skills 中，请重新读取"));
             };
 
-            let environments = preferences::detect(&state.controller.state_dir, false).await;
             let sidebar_ids = enabled_sidebar_ids(&state).await;
-            let targets = resolve_targets(&environments, sidebar_ids.as_ref());
+            let targets = resolve_targets(&environments, sidebar_ids.as_ref(), Some(&canonical_root));
             let target = targets
                 .iter()
                 .find(|t| t.id == instance_id)
                 .ok_or_else(|| SkillError::new(404, "目标会话实例当前不可用，请重新读取"))?;
 
-            write_instance_skill(
-                target,
-                id,
-                bundle.as_ref(),
-                expected_instance_rev,
-                &authorization,
-            )
-            .await?;
+            let canonical_skill_dir = registry::skill_dir(&canonical_root, id);
+            let sync_action = if enabled {
+                SkillSyncAction::Link {
+                    canonical_dir: &canonical_skill_dir,
+                    skill_name: &entry.name,
+                }
+            } else {
+                SkillSyncAction::Disable {
+                    canonical_dir: Some(&canonical_skill_dir),
+                    write_codex_disable_override: true,
+                }
+            };
+
+            write_instance_skill(target, id, sync_action, expected_instance_rev, &authorization)
+                .await?;
 
             notify_skills_mutated(&state).await;
 
-            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+            let live_after = load_live_state(&state, false)
                 .await
                 .map_err(post_commit_read_error)?;
             Ok(no_store(build_matrix_response(
-                &doc_after,
-                &rev_after,
-                &snapshots_after,
+                &live_after.doc,
+                &live_after.rev,
+                &live_after.canonical_display,
+                &live_after.snapshots,
                 is_desktop,
                 read_only,
             )))
@@ -401,38 +442,39 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
-            if existing_rev != expected_registry_rev {
+            let live = load_live_state(&state, false).await?;
+            if live.rev != expected_registry_rev {
                 return Err(SkillError::revision_conflict(
                     None,
-                    "统一 Skills 仓库已被其他窗口更新，请重新读取核对",
+                    "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
                 ));
             }
             if mode == "create"
-                && existing_doc
+                && live
+                    .doc
                     .skills
                     .keys()
                     .any(|existing_id| existing_id.eq_ignore_ascii_case(id))
             {
                 return Err(SkillError::new(
                     409,
-                    format!("已存在目录标识为「{id}」（或仅大小写不同）的 Skill，请更换标识或直接编辑"),
+                    format!("~/.agents/skills 中已存在目录标识为「{id}」（或仅大小写不同）的 Skill"),
                 ));
             }
-            if mode == "update" && !existing_doc.skills.contains_key(id) {
+            if mode == "update" && !live.doc.skills.contains_key(id) {
                 return Err(SkillError::new(
                     404,
                     format!("Skill「{id}」已不存在，请重新读取"),
                 ));
             }
 
-            // 编辑时保留原目录内的附带文件（scripts/references/assets）及未知 frontmatter 键，仅无损更新 SKILL.md。
+            // 编辑时保留 ~/.agents/skills/<id>/ 原有的附带文件与未知 frontmatter 键，仅无损更新 SKILL.md。
             let prev_bundle = if mode == "update" {
-                let state_dir = state.controller.state_dir.clone();
+                let canonical_for_read = live.canonical_root.clone();
                 let id_owned = id.to_owned();
                 Some(
                     tokio::task::spawn_blocking(move || {
-                        registry::read_canonical_bundle(&state_dir, &id_owned)
+                        registry::read_canonical_bundle(&canonical_for_read, &id_owned)
                     })
                     .await
                     .unwrap_or_else(|_| Err(SkillError::new(503, "读取现有 Skill 目录失败")))?,
@@ -441,9 +483,7 @@ pub(super) async fn endpoint(
                 None
             };
 
-            let prev_md = prev_bundle
-                .as_ref()
-                .and_then(|b| b.skill_md_text().ok());
+            let prev_md = prev_bundle.as_ref().and_then(|b| b.skill_md_text().ok());
             let new_md = update_skill_md_fields(prev_md.as_deref(), name, description, body);
             if new_md.len() > MAX_SKILL_MD_BYTES {
                 return Err(SkillError::new(413, "SKILL.md 超过 64 KiB 上限"));
@@ -455,30 +495,39 @@ pub(super) async fn endpoint(
             next_files.insert("SKILL.md".into(), new_md.into_bytes());
             let next_bundle = SkillBundle { files: next_files };
             validate_bundle(&next_bundle)?;
-            let next_entry = build_skill_entry(id, &next_bundle)?;
 
-            // 预校验所有在线待同步目标实例的 revision，避免写完仓库才因外部冲突报错。
-            let mut online_targets = Vec::new();
+            // 收集需要建立/收敛链接与需要写入 Codex 禁用的在线实例，并预校验 revision。
+            let mut link_targets = Vec::new();
+            let mut codex_disable_targets = Vec::new();
             let mut skipped_offline = Vec::new();
+            let mut already_linked_instances = Vec::new();
+
             match mode {
                 "create" => {
-                    let mut seen_ids = HashSet::new();
-                    for inst_id in requested_instances.unwrap_or_default() {
-                        if !seen_ids.insert(inst_id.clone()) {
+                    let selected_set: HashSet<String> = requested_instances
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect();
+                    for snap in &live.snapshots {
+                        let wants_on = selected_set.contains(&snap.target.id);
+                        if snap.target.auto_loads_agents_skills {
+                            if snap.available {
+                                already_linked_instances.push(snap.target.id.clone());
+                            }
                             continue;
                         }
-                        let Some(snap) = snapshots.iter().find(|s| s.target.id == inst_id) else {
-                            continue;
-                        };
                         if !snap.available {
-                            skipped_offline.push(json!({
-                                "instanceId": snap.target.id,
-                                "label": snap.target.label,
-                                "reason": snap.error.clone().unwrap_or_else(|| "实例当前离线".into()),
-                            }));
+                            if wants_on {
+                                skipped_offline.push(json!({
+                                    "instanceId": snap.target.id,
+                                    "label": snap.target.label,
+                                    "reason": snap.error.clone().unwrap_or_else(|| "实例当前离线".into()),
+                                }));
+                            }
                             continue;
                         }
-                        if let Some(exp) = expected_instance_revs.get(&inst_id)
+                        if (wants_on || snap.target.backend == "codex")
+                            && let Some(exp) = expected_instance_revs.get(&snap.target.id)
                             && !exp.is_empty()
                             && exp != &snap.revision
                         {
@@ -490,11 +539,22 @@ pub(super) async fn endpoint(
                                 ),
                             ));
                         }
-                        online_targets.push(snap.clone());
+                        if wants_on {
+                            link_targets.push(snap.clone());
+                        } else if snap.target.backend == "codex" {
+                            // 本机 Codex 未勾选时显式写入 disabled，避免 Codex 原生扫描 ~/.agents/skills 误生效。
+                            codex_disable_targets.push(snap.clone());
+                        }
                     }
                 }
                 _ => {
-                    for snap in &snapshots {
+                    for snap in &live.snapshots {
+                        if snap.target.auto_loads_agents_skills {
+                            if snap.available {
+                                already_linked_instances.push(snap.target.id.clone());
+                            }
+                            continue;
+                        }
                         if !snap.available {
                             skipped_offline.push(json!({
                                 "instanceId": snap.target.id,
@@ -503,11 +563,15 @@ pub(super) async fn endpoint(
                             }));
                             continue;
                         }
-                        if !snap
-                            .entries
-                            .get(id)
-                            .is_some_and(|entry| entry.enabled)
-                        {
+                        let Some(native) = snap.entries.get(id) else {
+                            continue;
+                        };
+                        if !native.enabled {
+                            continue;
+                        }
+                        if native.is_link && native.points_to_canonical {
+                            // 已经软链指向 ~/.agents/skills/<id>：只更新源目录即实时生效，无需改写实例目录。
+                            already_linked_instances.push(snap.target.id.clone());
                             continue;
                         }
                         if let Some(exp) = expected_instance_revs.get(&snap.target.id)
@@ -522,53 +586,37 @@ pub(super) async fn endpoint(
                                 ),
                             ));
                         }
-                        online_targets.push(snap.clone());
+                        // 若该已启用实例仍为旧版副本，借编辑机会顺手收敛为软链接。
+                        link_targets.push(snap.clone());
                     }
                 }
             }
 
-            // 先写规范目录，再 CAS 提交索引；若索引提交失败立即回滚目录。
-            let state_dir_write = state.controller.state_dir.clone();
-            let id_write = id.to_owned();
-            let bundle_write = next_bundle.clone();
-            tokio::task::spawn_blocking(move || {
-                registry::write_canonical_bundle(&state_dir_write, &id_write, &bundle_write)
-            })
-            .await
-            .unwrap_or_else(|_| Err(SkillError::new(503, "保存统一 Skill 目录失败")))?;
-
-            let entry_for_doc = next_entry.clone();
-            if let Err(err) = registry::mutate_checked(
+            // 原子写入唯一源目录 ~/.agents/skills/<id>
+            let id_for_write = id.to_owned();
+            let bundle_for_write = next_bundle.clone();
+            registry::mutate_canonical_checked(
                 &state.controller.state_dir,
-                &existing_rev,
+                &live.canonical_root,
+                &live.rev,
                 &authorization,
-                move |doc| {
-                    doc.skills.insert(entry_for_doc.id.clone(), entry_for_doc);
-                    Ok(())
+                move |_, canonical_dir| {
+                    registry::write_canonical_bundle(canonical_dir, &id_for_write, &bundle_for_write)
                 },
             )
-            .await
-            {
-                let rollback_dir = state.controller.state_dir.clone();
-                let rollback_id = id.to_owned();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Some(prev) = prev_bundle {
-                        let _ = registry::write_canonical_bundle(&rollback_dir, &rollback_id, &prev);
-                    } else {
-                        let _ = registry::remove_canonical_bundle(&rollback_dir, &rollback_id);
-                    }
-                })
-                .await;
-                return Err(err);
-            }
+            .await?;
 
-            let mut synced_instances = Vec::new();
+            let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
+            let mut synced_instances = already_linked_instances;
             let mut failed_instances = Vec::new();
-            for snap in &online_targets {
+            for snap in &link_targets {
                 match write_instance_skill(
                     &snap.target,
                     id,
-                    Some(&next_bundle),
+                    SkillSyncAction::Link {
+                        canonical_dir: &canonical_skill_dir,
+                        skill_name: name,
+                    },
                     &snap.revision,
                     &authorization,
                 )
@@ -582,16 +630,30 @@ pub(super) async fn endpoint(
                     })),
                 }
             }
+            for snap in &codex_disable_targets {
+                let _ = write_instance_skill(
+                    &snap.target,
+                    id,
+                    SkillSyncAction::Disable {
+                        canonical_dir: Some(&canonical_skill_dir),
+                        write_codex_disable_override: true,
+                    },
+                    &snap.revision,
+                    &authorization,
+                )
+                .await;
+            }
 
             notify_skills_mutated(&state).await;
 
-            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+            let live_after = load_live_state(&state, false)
                 .await
                 .map_err(post_commit_read_error)?;
             let mut body_json = build_matrix_response(
-                &doc_after,
-                &rev_after,
-                &snapshots_after,
+                &live_after.doc,
+                &live_after.rev,
+                &live_after.canonical_display,
+                &live_after.snapshots,
                 is_desktop,
                 read_only,
             );
@@ -631,21 +693,24 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
-            if existing_rev != expected_registry_rev {
+            let live = load_live_state(&state, false).await?;
+            if live.rev != expected_registry_rev {
                 return Err(SkillError::revision_conflict(
                     None,
-                    "统一 Skills 仓库已被其他窗口更新，请重新读取核对",
+                    "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
                 ));
             }
-            if !existing_doc.skills.contains_key(id) {
+            if !live.doc.skills.contains_key(id) {
                 return Err(SkillError::new(404, "该 Skill 已不存在，请重新读取"));
             }
 
-            // 两阶段删除：先完成全部目标实例 revision 预校验，再先提交仓库删除与规范目录清理，最后清理各实例目录。
+            // 预校验全部需清理实例的 revision（本机 Antigravity 无独立链接可跳过；Codex 需顺带清理残留 disabled 项）。
             let mut to_clean = Vec::new();
             let mut skipped_offline = Vec::new();
-            for snap in &snapshots {
+            for snap in &live.snapshots {
+                if snap.target.auto_loads_agents_skills {
+                    continue;
+                }
                 if !snap.available {
                     skipped_offline.push(json!({
                         "instanceId": snap.target.id,
@@ -654,7 +719,8 @@ pub(super) async fn endpoint(
                     }));
                     continue;
                 }
-                if !snap.entries.contains_key(id) {
+                let needs_clean = snap.entries.contains_key(id) || snap.target.backend == "codex";
+                if !needs_clean {
                     continue;
                 }
                 if let Some(exp) = expected_instance_revs.get(&snap.target.id)
@@ -672,30 +738,22 @@ pub(super) async fn endpoint(
                 to_clean.push(snap);
             }
 
-            let id_owned = id.to_owned();
-            registry::mutate_checked(
-                &state.controller.state_dir,
-                &existing_rev,
-                &authorization,
-                move |doc| {
-                    doc.skills.remove(&id_owned);
-                    Ok(())
-                },
-            )
-            .await?;
-
-            let state_dir_rm = state.controller.state_dir.clone();
-            let id_rm = id.to_owned();
-            let _ = tokio::task::spawn_blocking(move || {
-                registry::remove_canonical_bundle(&state_dir_rm, &id_rm)
-            })
-            .await;
-
+            // 先清理各在线实例中的软链/Junction 与 Codex 残留禁用项，避免留下悬空断链。
+            let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
             let mut cleaned = Vec::new();
             let mut failed = Vec::new();
             for snap in to_clean {
-                match write_instance_skill(&snap.target, id, None, &snap.revision, &authorization)
-                    .await
+                match write_instance_skill(
+                    &snap.target,
+                    id,
+                    SkillSyncAction::Disable {
+                        canonical_dir: Some(&canonical_skill_dir),
+                        write_codex_disable_override: false,
+                    },
+                    &snap.revision,
+                    &authorization,
+                )
+                .await
                 {
                     Ok(_) => cleaned.push(snap.target.id.clone()),
                     Err(err) => failed.push(json!({
@@ -706,15 +764,27 @@ pub(super) async fn endpoint(
                 }
             }
 
+            // 再 CAS 移除 ~/.agents/skills/<id> 源目录（若为外部链接则仅移除链接本身）。
+            let id_for_rm = id.to_owned();
+            registry::mutate_canonical_checked(
+                &state.controller.state_dir,
+                &live.canonical_root,
+                &live.rev,
+                &authorization,
+                move |_, canonical_dir| registry::remove_canonical_bundle(canonical_dir, &id_for_rm),
+            )
+            .await?;
+
             notify_skills_mutated(&state).await;
 
-            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+            let live_after = load_live_state(&state, false)
                 .await
                 .map_err(post_commit_read_error)?;
             let mut body_json = build_matrix_response(
-                &doc_after,
-                &rev_after,
-                &snapshots_after,
+                &live_after.doc,
+                &live_after.rev,
+                &live_after.canonical_display,
+                &live_after.snapshots,
                 is_desktop,
                 read_only,
             );
@@ -747,15 +817,15 @@ pub(super) async fn endpoint(
                 .await
                 .map_err(super::authorization_error)?;
 
-            let (existing_doc, existing_rev, snapshots) = load_live_state(&state, false).await?;
-            if existing_rev != expected_registry_rev {
+            let live = load_live_state(&state, false).await?;
+            if live.rev != expected_registry_rev {
                 return Err(SkillError::revision_conflict(
                     None,
-                    "统一 Skills 仓库已被其他窗口更新，请重新读取核对",
+                    "~/.agents/skills 源目录已被其他操作更新，请重新读取核对",
                 ));
             }
 
-            let mut prepared: Vec<(SkillEntry, SkillBundle)> = Vec::new();
+            let mut prepared: Vec<(String, String, SkillBundle)> = Vec::new();
             let mut seen_import_ids = HashSet::new();
             let mut seen_import_lower: BTreeMap<String, String> = BTreeMap::new();
             for item in items {
@@ -773,14 +843,15 @@ pub(super) async fn endpoint(
                         format!("本次导入包含仅大小写不同的 Skill 标识「{prev_id}」与「{id}」"),
                     ));
                 }
-                if let Some(conflict_id) = existing_doc
+                if let Some(conflict_id) = live
+                    .doc
                     .skills
                     .keys()
                     .find(|existing_id| existing_id.eq_ignore_ascii_case(id) && existing_id.as_str() != id)
                 {
                     return Err(SkillError::new(
                         409,
-                        format!("导入的「{id}」与统一仓库中已有的「{conflict_id}」仅大小写不同，已阻止冲突覆盖"),
+                        format!("导入的「{id}」与 ~/.agents/skills 中已有的「{conflict_id}」仅大小写不同，已阻止冲突覆盖"),
                     ));
                 }
                 seen_import_lower.insert(lower, id.to_owned());
@@ -790,11 +861,11 @@ pub(super) async fn endpoint(
                     .unwrap_or_default();
                 // 严格按用户审阅确认的 sourceInstanceId 导出，源失效时返回 409，绝不静默换源。
                 let source_snap = if source_id.is_empty() {
-                    snapshots
+                    live.snapshots
                         .iter()
                         .find(|s| s.available && s.entries.contains_key(id))
                 } else {
-                    snapshots
+                    live.snapshots
                         .iter()
                         .find(|s| s.available && s.target.id == source_id && s.entries.contains_key(id))
                 }
@@ -806,86 +877,109 @@ pub(super) async fn endpoint(
                 })?;
 
                 let bundle = export_instance_skill(&source_snap.target, id).await?;
-                let entry = build_skill_entry(id, &bundle)?;
-                prepared.push((entry, bundle));
+                let md_text = bundle.skill_md_text()?;
+                let (parsed_name, _) = frontmatter::parse_skill_frontmatter(&md_text);
+                let skill_name = if parsed_name.is_empty() {
+                    id.to_owned()
+                } else {
+                    parsed_name
+                };
+                prepared.push((id.to_owned(), skill_name, bundle));
             }
 
-            // 先备份既有目录以便索引提交失败时完整回滚，再写入统一规范目录。
-            let state_dir_write = state.controller.state_dir.clone();
+            let imported_count = prepared.len();
             let pairs_for_write: Vec<(String, SkillBundle)> = prepared
                 .iter()
-                .map(|(e, b)| (e.id.clone(), b.clone()))
+                .map(|(id, _, b)| (id.clone(), b.clone()))
                 .collect();
-            let backups: Vec<(String, Option<SkillBundle>)> = tokio::task::spawn_blocking(move || {
-                let mut prevs: Vec<(String, Option<SkillBundle>)> =
-                    Vec::with_capacity(pairs_for_write.len());
-                for (id, bundle) in pairs_for_write {
-                    let prev = registry::read_canonical_bundle(&state_dir_write, &id).ok();
-                    if let Err(err) =
-                        registry::write_canonical_bundle(&state_dir_write, &id, &bundle)
-                    {
-                        // 批次中途写入失败时立即回滚此前已落盘的规范目录，保持磁盘与索引一致。
-                        for (done_id, done_prev) in prevs.into_iter().rev() {
-                            if let Some(old_bundle) = done_prev {
-                                let _ = registry::write_canonical_bundle(
-                                    &state_dir_write,
-                                    &done_id,
-                                    &old_bundle,
-                                );
-                            } else {
-                                let _ = registry::remove_canonical_bundle(
-                                    &state_dir_write,
-                                    &done_id,
-                                );
-                            }
-                        }
-                        return Err(err);
-                    }
-                    prevs.push((id, prev));
-                }
-                Ok::<_, SkillError>(prevs)
-            })
-            .await
-            .unwrap_or_else(|_| Err(SkillError::new(503, "写入导入 Skill 目录失败")))?;
 
-            let imported_count = prepared.len();
-            let entries_to_insert: Vec<SkillEntry> = prepared.into_iter().map(|(e, _)| e).collect();
-            if let Err(err) = registry::mutate_checked(
+            // 批量原子写入 ~/.agents/skills/<id>（中途失败自动回滚此前条目）
+            registry::mutate_canonical_checked(
                 &state.controller.state_dir,
-                &existing_rev,
+                &live.canonical_root,
+                &live.rev,
                 &authorization,
-                move |doc| {
-                    for entry in entries_to_insert {
-                        doc.skills.insert(entry.id.clone(), entry);
+                move |_, canonical_dir| {
+                    let mut prevs: Vec<(String, Option<SkillBundle>)> =
+                        Vec::with_capacity(pairs_for_write.len());
+                    for (id, bundle) in pairs_for_write {
+                        let prev = registry::read_canonical_bundle(canonical_dir, &id).ok();
+                        if let Err(err) =
+                            registry::write_canonical_bundle(canonical_dir, &id, &bundle)
+                        {
+                            for (done_id, done_prev) in prevs.into_iter().rev() {
+                                if let Some(old_bundle) = done_prev {
+                                    let _ = registry::write_canonical_bundle(
+                                        canonical_dir,
+                                        &done_id,
+                                        &old_bundle,
+                                    );
+                                } else {
+                                    let _ = registry::remove_canonical_bundle(
+                                        canonical_dir,
+                                        &done_id,
+                                    );
+                                }
+                            }
+                            return Err(err);
+                        }
+                        prevs.push((id, prev));
                     }
                     Ok(())
                 },
             )
-            .await
-            {
-                let rollback_dir = state.controller.state_dir.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    for (id, prev) in backups.into_iter().rev() {
-                        if let Some(bundle) = prev {
-                            let _ = registry::write_canonical_bundle(&rollback_dir, &id, &bundle);
-                        } else {
-                            let _ = registry::remove_canonical_bundle(&rollback_dir, &id);
-                        }
+            .await?;
+
+            // 导入到 ~/.agents/skills 后，自动将原实例中的独立副本收敛替换为软链/Junction，
+            // 确保磁盘上只有 ~/.agents/skills 这一份实体数据。
+            let mut latest_revs: BTreeMap<String, String> = live
+                .snapshots
+                .iter()
+                .map(|s| (s.target.id.clone(), s.revision.clone()))
+                .collect();
+            for (id, skill_name, _) in &prepared {
+                let canonical_skill_dir = registry::skill_dir(&live.canonical_root, id);
+                for snap in &live.snapshots {
+                    if !snap.available || snap.target.auto_loads_agents_skills {
+                        continue;
                     }
-                })
-                .await;
-                return Err(err);
+                    let Some(native) = snap.entries.get(id) else {
+                        continue;
+                    };
+                    if native.is_link && native.points_to_canonical {
+                        continue;
+                    }
+                    let rev = latest_revs
+                        .get(&snap.target.id)
+                        .cloned()
+                        .unwrap_or_else(|| snap.revision.clone());
+                    if let Ok(new_rev) = write_instance_skill(
+                        &snap.target,
+                        id,
+                        SkillSyncAction::Link {
+                            canonical_dir: &canonical_skill_dir,
+                            skill_name,
+                        },
+                        &rev,
+                        &authorization,
+                    )
+                    .await
+                    {
+                        latest_revs.insert(snap.target.id.clone(), new_rev);
+                    }
+                }
             }
 
             notify_skills_mutated(&state).await;
 
-            let (doc_after, rev_after, snapshots_after) = load_live_state(&state, false)
+            let live_after = load_live_state(&state, false)
                 .await
                 .map_err(post_commit_read_error)?;
             let mut body_json = build_matrix_response(
-                &doc_after,
-                &rev_after,
-                &snapshots_after,
+                &live_after.doc,
+                &live_after.rev,
+                &live_after.canonical_display,
+                &live_after.snapshots,
                 is_desktop,
                 read_only,
             );

@@ -1,13 +1,16 @@
-//! 本机与 WSL 实例用户级 Skills 目录的统一传输层。
+//! 本机与 WSL 实例用户级 Skills 目录的统一链接传输层。
 //!
-//! - 本机 Codex：读写 `<codex_home>/skills/<id>/`，启用时自动清理 `config.toml` `[[skills.config]]` 中的残留禁用项；
-//! - 本机 Claude：读写 `<claude_home>/skills/<id>/`，启用时自动移除 `settings.json` 中残留 `skillOverrides[name]="off"`（不写显式 `"on"`）；
-//! - 本机 Antigravity：读写 `<gemini_root>/config/skills/<id>/`（严格实体目录复制，绝不创建符号链接/重解析点）；
+//! 用户要求（2026-12-07）：唯一实体数据默认保存在 `~/.agents/skills/<id>/`，其他实例统一通过软链接接入：
+//! - 本机 Codex：通过 NTFS Directory Junction 链接 `<codex_home>/skills/<id>` -> `~/.agents/skills/<id>`；
+//!   启用时清理 `config.toml` `[[skills.config]]` 禁用项，停用时移除 Junction 并写入 `~/.agents/skills/<id>/SKILL.md` 禁用项；
+//! - 本机 Claude：通过 NTFS Directory Junction 链接 `<claude_home>/skills/<id>` -> `~/.agents/skills/<id>`；
+//!   启用时清理 `settings.json` 中残留 `skillOverrides[name]="off"`，停用时仅移除 Junction；
+//! - 本机 Antigravity：原生自动扫描 `~/.agents/skills/`（标记 `auto_loads_agents_skills = true`），源目录内 Skill 默认自动生效；
 //! - WSL Claude 与 WSL Antigravity：共用单一嵌入式 `wsl_skill_store.py`，经 `hidden_tokio_command("wsl.exe")`
-//!   在目标 WSL 用户内扫描、导出与原子同步，保留 Linux 权限与用户归属。
+//!   在目标 WSL 用户内创建指向宿主机 `/mnt/<drive>/.../.agents/skills/<id>` 的 Linux 软链接，停用仅 `unlink` 软链接本身。
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -16,17 +19,36 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use super::frontmatter::parse_skill_frontmatter;
+use super::link::{
+    ensure_instance_link, is_link_or_reparse, link_points_to, normalized_path_key,
+    read_link_target, remove_instance_entry, windows_path_to_wsl,
+};
 use super::model::{
     NativeSkillEntry, NativeSkillsSnapshot, SkillBundle, SkillError, SkillTarget,
     compute_bundle_hash, compute_dir_revision, sha256_hex, validate_bundle, validate_skill_id,
 };
-use super::registry::{read_dir_bundle, remove_dir_safe, write_dir_bundle_atomic};
+use super::registry::read_dir_bundle_allow_root_link;
 use crate::{HarnessAuthorization, permissions, preferences};
 
 const WSL_READ_TIMEOUT: Duration = Duration::from_secs(12);
 const WSL_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 const WSL_MAX_SCAN_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 const WSL_MAX_EXPORT_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) enum SkillSyncAction<'a> {
+    /// 启用或在导入后收敛为指向 `~/.agents/skills/<id>` 的目录链接。
+    Link {
+        canonical_dir: &'a Path,
+        skill_name: &'a str,
+    },
+    /// 停用或删除前清理实例目录下的链接/副本。
+    Disable {
+        canonical_dir: Option<&'a Path>,
+        /// 为 `true` 时（本机 Codex 停用场景）同步在 `config.toml` 写入 `~/.agents/skills/<id>/SKILL.md` 禁用项；
+        /// 为 `false` 时（删除整个 Skill 场景）同步清理残留禁用项。
+        write_codex_disable_override: bool,
+    },
+}
 
 fn backend_rank(backend: &str) -> u8 {
     match backend {
@@ -47,18 +69,7 @@ fn backend_short_name(backend: &str) -> String {
 }
 
 fn normalize_slash(path: &str) -> String {
-    let normalized = path
-        .trim()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .to_ascii_lowercase();
-    if let Some(rest) = normalized.strip_prefix("//?/unc/") {
-        format!("//{rest}")
-    } else if let Some(rest) = normalized.strip_prefix("//?/") {
-        rest.to_owned()
-    } else {
-        normalized
-    }
+    normalized_path_key(path)
 }
 
 fn claude_config_dir_override(env: &preferences::Environment) -> Option<String> {
@@ -78,6 +89,7 @@ fn claude_config_dir_override(env: &preferences::Environment) -> Option<String> 
 pub(crate) fn resolve_targets(
     environments: &[preferences::Environment],
     enabled_sidebar_ids: Option<&HashSet<String>>,
+    canonical_agents_skills_dir: Option<&Path>,
 ) -> Vec<SkillTarget> {
     let mut targets = Vec::new();
     for instance in crate::instances::catalog(environments) {
@@ -96,7 +108,7 @@ pub(crate) fn resolve_targets(
             continue;
         }
 
-        let (display, local_skills_dir, config_file_path, claude_override) =
+        let (display, local_skills_dir, config_file_path, claude_override, auto_loads_agents) =
             match instance.backend.as_str() {
                 "codex" => {
                     if env.codex_home.is_empty() {
@@ -107,7 +119,13 @@ pub(crate) fn resolve_targets(
                         "{}/skills",
                         env.codex_home.trim_end_matches(['/', '\\'])
                     );
-                    (display, root.join("skills"), Some(root.join("config.toml")), None)
+                    (
+                        display,
+                        root.join("skills"),
+                        Some(root.join("config.toml")),
+                        None,
+                        false,
+                    )
                 }
                 "claude" => {
                     let override_dir = claude_config_dir_override(env);
@@ -132,6 +150,7 @@ pub(crate) fn resolve_targets(
                         root_buf.join("skills"),
                         Some(root_buf.join("settings.json")),
                         override_dir,
+                        false,
                     )
                 }
                 "antigravity" => {
@@ -140,11 +159,30 @@ pub(crate) fn resolve_targets(
                         continue;
                     }
                     let root = PathBuf::from(&agy_home);
-                    let display = format!(
-                        "{}/config/skills",
-                        agy_home.trim_end_matches(['/', '\\'])
-                    );
-                    (display, root.join("config").join("skills"), None, None)
+                    // 用户要求唯一源在 ~/.agents/skills：本机 Antigravity 会自动扫描该源目录并默认生效，
+                    // WSL Antigravity 则通过 ~/.gemini/config/skills/<id> 软链指向宿主机 /mnt/<drive>/.../.agents/skills/<id>。
+                    let display = if !is_wsl {
+                        canonical_agents_skills_dir
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "{}/config/skills",
+                                    agy_home.trim_end_matches(['/', '\\'])
+                                )
+                            })
+                    } else {
+                        format!(
+                            "{}/config/skills",
+                            agy_home.trim_end_matches(['/', '\\'])
+                        )
+                    };
+                    (
+                        display,
+                        root.join("config").join("skills"),
+                        None,
+                        None,
+                        !is_wsl,
+                    )
                 }
                 _ => continue,
             };
@@ -170,6 +208,8 @@ pub(crate) fn resolve_targets(
             local_skills_dir,
             config_file_path,
             claude_config_dir_override: claude_override,
+            auto_loads_agents_skills: auto_loads_agents,
+            canonical_agents_skills_dir: canonical_agents_skills_dir.map(Path::to_path_buf),
         });
     }
 
@@ -300,13 +340,16 @@ pub(crate) fn clear_codex_disabled_override_toml(
         } else if let Some(arr) = config_item.as_array_mut() {
             let mut idx = 0;
             while idx < arr.len() {
-                let matches = arr.get(idx).and_then(|v| v.as_inline_table()).is_some_and(|tbl| {
-                    tbl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
-                        && tbl
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|p| targets.contains(&normalize_slash(p)))
-                });
+                let matches = arr
+                    .get(idx)
+                    .and_then(|v| v.as_inline_table())
+                    .is_some_and(|tbl| {
+                        tbl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                            && tbl
+                                .get("path")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|p| targets.contains(&normalize_slash(p)))
+                    });
                 if matches {
                     arr.remove(idx);
                     changed = true;
@@ -319,6 +362,91 @@ pub(crate) fn clear_codex_disabled_override_toml(
     if !changed {
         return Ok(None);
     }
+    let mut output = doc.to_string();
+    if config_text.contains("\r\n") {
+        output = output.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    if config_text.starts_with('\u{feff}') && !output.starts_with('\u{feff}') {
+        output.insert(0, '\u{feff}');
+    }
+    Ok(Some(output))
+}
+
+/// 在 Codex `config.toml` 的 `[[skills.config]]` 中写入针对源目录 `SKILL.md` 的 `enabled = false`，
+/// 防止 Codex CLI 原生自动扫描 `~/.agents/skills/` 时加载已取消勾选的 Skill。
+pub(crate) fn set_codex_disabled_override_toml(
+    config_text: &str,
+    canonical_skill_md_path: &str,
+) -> Result<Option<String>, SkillError> {
+    let target_norm = normalize_slash(canonical_skill_md_path);
+    if target_norm.is_empty() {
+        return Ok(None);
+    }
+    let clean = config_text.trim_start_matches('\u{feff}');
+    let mut doc = if clean.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        clean
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|_| SkillError::new(422, "Codex config.toml 格式无效，无法写入 Skill 禁用项"))?
+    };
+
+    if doc.get("skills").is_none() {
+        let mut tbl = toml_edit::Table::new();
+        tbl.set_implicit(true);
+        doc["skills"] = toml_edit::Item::Table(tbl);
+    }
+    let Some(skills_tbl) = doc.get_mut("skills").and_then(|s| s.as_table_like_mut()) else {
+        return Err(SkillError::new(422, "Codex config.toml 中的 skills 字段不是表结构"));
+    };
+    if skills_tbl.get("config").is_none() {
+        skills_tbl.insert(
+            "config",
+            toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()),
+        );
+    }
+
+    let config_item = skills_tbl
+        .get_mut("config")
+        .ok_or_else(|| SkillError::new(500, "无法写入 Codex skills.config 列表"))?;
+
+    if let Some(aot) = config_item.as_array_of_tables_mut() {
+        let already = aot.iter().any(|tbl| {
+            tbl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                && tbl
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|p| normalize_slash(p) == target_norm)
+        });
+        if already {
+            return Ok(None);
+        }
+        let mut entry = toml_edit::Table::new();
+        entry["path"] = toml_edit::value(canonical_skill_md_path);
+        entry["enabled"] = toml_edit::value(false);
+        aot.push(entry);
+    } else if let Some(arr) = config_item.as_array_mut() {
+        let already = arr
+            .iter()
+            .filter_map(|v| v.as_inline_table())
+            .any(|tbl| {
+                tbl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                    && tbl
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|p| normalize_slash(p) == target_norm)
+            });
+        if already {
+            return Ok(None);
+        }
+        let mut inline = toml_edit::InlineTable::new();
+        inline.insert("path", toml_edit::Value::from(canonical_skill_md_path));
+        inline.insert("enabled", toml_edit::Value::from(false));
+        arr.push(inline);
+    } else {
+        return Err(SkillError::new(422, "Codex config.toml 中的 skills.config 不是数组结构"));
+    }
+
     let mut output = doc.to_string();
     if config_text.contains("\r\n") {
         output = output.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -399,25 +527,26 @@ pub(crate) fn clear_claude_disabled_override_json(
 }
 
 /* ============================================================================
-   本机 Skills 目录扫描、导出与原子同步
+   本机 Skills 目录扫描、导出与 Junction 同步
    ============================================================================ */
 
 pub(crate) fn scan_local_instance(
     target: &SkillTarget,
 ) -> Result<(String, BTreeMap<String, NativeSkillEntry>), SkillError> {
-    let (codex_disabled, claude_overrides, cfg_tag) = match (target.backend.as_str(), &target.config_file_path) {
-        ("codex", Some(cfg)) => {
-            let text = permissions::read_file(cfg).map(|(t, _)| t).unwrap_or_default();
-            let (disabled, tag) = parse_codex_disabled_skill_paths(&text);
-            (disabled, BTreeMap::new(), tag)
-        }
-        ("claude", Some(cfg)) => {
-            let text = permissions::read_file(cfg).map(|(t, _)| t).unwrap_or_default();
-            let (overrides, tag) = parse_claude_skill_overrides(&text);
-            (HashSet::new(), overrides, tag)
-        }
-        _ => (HashSet::new(), BTreeMap::new(), String::new()),
-    };
+    let (codex_disabled, claude_overrides, cfg_tag) =
+        match (target.backend.as_str(), &target.config_file_path) {
+            ("codex", Some(cfg)) => {
+                let text = permissions::read_file(cfg).map(|(t, _)| t).unwrap_or_default();
+                let (disabled, tag) = parse_codex_disabled_skill_paths(&text);
+                (disabled, BTreeMap::new(), tag)
+            }
+            ("claude", Some(cfg)) => {
+                let text = permissions::read_file(cfg).map(|(t, _)| t).unwrap_or_default();
+                let (overrides, tag) = parse_claude_skill_overrides(&text);
+                (HashSet::new(), overrides, tag)
+            }
+            _ => (HashSet::new(), BTreeMap::new(), String::new()),
+        };
 
     let mut entries = BTreeMap::new();
     match fs::symlink_metadata(&target.local_skills_dir) {
@@ -431,7 +560,7 @@ pub(crate) fn scan_local_instance(
             ));
         }
         Ok(meta) => {
-            if crate::claude::local::is_reparse_or_symlink(&target.local_skills_dir) || !meta.is_dir() {
+            if is_link_or_reparse(&target.local_skills_dir) || !meta.is_dir() {
                 return Err(SkillError::new(
                     403,
                     format!("{} Skills 根目录必须为普通目录，拒绝读取符号链接", target.label),
@@ -452,7 +581,19 @@ pub(crate) fn scan_local_instance(
         if sid.starts_with('.') || validate_skill_id(&sid).is_err() {
             continue;
         }
-        let Ok(bundle) = read_dir_bundle(&dir_path) else {
+        let is_link = is_link_or_reparse(&dir_path);
+        let link_target = if is_link {
+            read_link_target(&dir_path).map(|p| p.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        let points_to_canonical = is_link
+            && target
+                .canonical_agents_skills_dir
+                .as_ref()
+                .is_some_and(|root| link_points_to(&dir_path, &root.join(&sid)));
+
+        let Ok(bundle) = read_dir_bundle_allow_root_link(&dir_path) else {
             continue;
         };
         let Ok(md_text) = bundle.skill_md_text() else {
@@ -467,9 +608,16 @@ pub(crate) fn scan_local_instance(
         let content_hash = compute_bundle_hash(&bundle.files);
         let override_disabled = match target.backend.as_str() {
             "codex" => {
-                let skill_md_path = normalize_slash(&dir_path.join("SKILL.md").to_string_lossy());
-                let skill_dir_norm = normalize_slash(&dir_path.to_string_lossy());
-                codex_disabled.contains(&skill_md_path) || codex_disabled.contains(&skill_dir_norm)
+                let mut check_paths = vec![
+                    normalize_slash(&dir_path.join("SKILL.md").to_string_lossy()),
+                    normalize_slash(&dir_path.to_string_lossy()),
+                ];
+                if let Some(root) = &target.canonical_agents_skills_dir {
+                    let canonical = root.join(&sid);
+                    check_paths.push(normalize_slash(&canonical.join("SKILL.md").to_string_lossy()));
+                    check_paths.push(normalize_slash(&canonical.to_string_lossy()));
+                }
+                check_paths.iter().any(|p| codex_disabled.contains(p))
             }
             "claude" => {
                 claude_overrides.get(&display_name).map(String::as_str) == Some("off")
@@ -487,6 +635,9 @@ pub(crate) fn scan_local_instance(
                 file_count: bundle.files.len(),
                 total_bytes: bundle.total_bytes(),
                 override_disabled,
+                is_link,
+                link_target,
+                points_to_canonical,
             },
         );
     }
@@ -495,7 +646,7 @@ pub(crate) fn scan_local_instance(
     Ok((rev, entries))
 }
 
-/// 从指定实例导出完整多文件 Skill 包（用于「从实例导入」吸收到 Elves 统一仓库）。
+/// 从指定实例导出完整多文件 Skill 包（用于「从实例导入」吸收到 `~/.agents/skills/`）。
 pub(crate) async fn export_instance_skill(
     target: &SkillTarget,
     id: &str,
@@ -505,25 +656,28 @@ pub(crate) async fn export_instance_skill(
         return export_wsl_skill(target, id).await;
     }
     let dir = target.local_skills_dir.join(id);
-    tokio::task::spawn_blocking(move || read_dir_bundle(&dir))
+    tokio::task::spawn_blocking(move || read_dir_bundle_allow_root_link(&dir))
         .await
         .unwrap_or_else(|_| Err(SkillError::new(503, "导出本机 Skill 目录失败")))
 }
 
-/// 将单条 Skill 同步写入或移除目标实例用户目录（`Some(bundle)` 启用/更新，`None` 取消勾选移除）。
+/// 为目标实例建立指向 `~/.agents/skills/<id>` 的软链接/Junction，或移除链接并同步禁用项。
 pub(crate) async fn write_instance_skill(
     target: &SkillTarget,
     id: &str,
-    bundle: Option<&SkillBundle>,
+    action: SkillSyncAction<'_>,
     expected_revision: &str,
     authorization: &HarnessAuthorization,
 ) -> Result<String, SkillError> {
     validate_skill_id(id)?;
-    if let Some(b) = bundle {
-        validate_bundle(b)?;
+    if target.auto_loads_agents_skills {
+        return Err(SkillError::new(
+            400,
+            "本机 Antigravity 会自动加载 ~/.agents/skills/ 中的全部 Skill，无需单独创建或移除链接",
+        ));
     }
     if use_wsl_subprocess(target) {
-        return write_wsl_skill(target, id, bundle, expected_revision, authorization).await;
+        return write_wsl_skill(target, id, action, expected_revision, authorization).await;
     }
 
     // 与 permissions / instance_settings 共用 CONFIG_WRITE 锁，串行化本机配置与目录写入。
@@ -533,9 +687,10 @@ pub(crate) async fn write_instance_skill(
         .await;
 
     let target_for_scan = target.clone();
-    let (current_rev, _) = tokio::task::spawn_blocking(move || scan_local_instance(&target_for_scan))
-        .await
-        .unwrap_or_else(|_| Err(SkillError::new(503, "无法读取本机 Skills 目录")))?;
+    let (current_rev, _) =
+        tokio::task::spawn_blocking(move || scan_local_instance(&target_for_scan))
+            .await
+            .unwrap_or_else(|_| Err(SkillError::new(503, "无法读取本机 Skills 目录")))?;
     if current_rev != expected_revision {
         return Err(SkillError::revision_conflict(
             Some(target.id.clone()),
@@ -545,8 +700,33 @@ pub(crate) async fn write_instance_skill(
 
     let target_owned = target.clone();
     let id_owned = id.to_owned();
-    let bundle_owned = bundle.cloned();
     let expected_owned = expected_revision.to_owned();
+    enum OwnedAction {
+        Link {
+            canonical_dir: PathBuf,
+            skill_name: String,
+        },
+        Disable {
+            canonical_dir: Option<PathBuf>,
+            write_codex_disable_override: bool,
+        },
+    }
+    let owned_action = match action {
+        SkillSyncAction::Link {
+            canonical_dir,
+            skill_name,
+        } => OwnedAction::Link {
+            canonical_dir: canonical_dir.to_path_buf(),
+            skill_name: skill_name.to_owned(),
+        },
+        SkillSyncAction::Disable {
+            canonical_dir,
+            write_codex_disable_override,
+        } => OwnedAction::Disable {
+            canonical_dir: canonical_dir.map(Path::to_path_buf),
+            write_codex_disable_override,
+        },
+    };
 
     let permit = authorization
         .prepare_dispatch()
@@ -560,32 +740,63 @@ pub(crate) async fn write_instance_skill(
         if recheck_rev != expected_owned {
             return Ok(Err(SkillError::revision_conflict(
                 Some(target_owned.id.clone()),
-                format!("{} Skills 目录在保存期间被修改，请重新读取核对", target_owned.label),
+                format!(
+                    "{} Skills 目录在保存期间被修改，请重新读取核对",
+                    target_owned.label
+                ),
             )));
         }
-        match bundle_owned {
-            Some(ref b) => {
-                let prev_local_bundle =
-                    read_dir_bundle(&target_owned.local_skills_dir.join(&id_owned)).ok();
-                if let Err(err) = write_dir_bundle_atomic(&target_owned.local_skills_dir, &id_owned, b) {
+        match owned_action {
+            OwnedAction::Link {
+                canonical_dir,
+                skill_name,
+            } => {
+                if let Err(err) =
+                    ensure_instance_link(&target_owned.local_skills_dir, &id_owned, &canonical_dir)
+                {
                     return Ok(Err(err));
                 }
-                if let Err(err) = clear_local_stale_override(&target_owned, &id_owned, b) {
-                    if let Some(old) = prev_local_bundle {
-                        let _ = write_dir_bundle_atomic(
-                            &target_owned.local_skills_dir,
-                            &id_owned,
-                            &old,
-                        );
-                    } else {
-                        let _ = remove_dir_safe(&target_owned.local_skills_dir, &id_owned);
-                    }
+                if let Err(err) = clear_local_stale_override(
+                    &target_owned,
+                    &id_owned,
+                    &skill_name,
+                    Some(&canonical_dir),
+                ) {
                     return Ok(Err(err));
                 }
             }
-            None => {
-                if let Err(err) = remove_dir_safe(&target_owned.local_skills_dir, &id_owned) {
+            OwnedAction::Disable {
+                canonical_dir,
+                write_codex_disable_override,
+            } => {
+                if let Err(err) = remove_instance_entry(&target_owned.local_skills_dir, &id_owned) {
                     return Ok(Err(err));
+                }
+                if target_owned.backend == "codex" {
+                    let effective_canonical = canonical_dir.as_deref().or_else(|| {
+                        target_owned
+                            .canonical_agents_skills_dir
+                            .as_deref()
+                    });
+                    if write_codex_disable_override {
+                        if let Some(dir) = canonical_dir.as_deref()
+                            && let Err(err) = write_local_codex_disabled_override(&target_owned, dir)
+                        {
+                            return Ok(Err(err));
+                        }
+                    } else if let Some(dir) = effective_canonical {
+                        let canonical_skill = if canonical_dir.is_some() {
+                            dir.to_path_buf()
+                        } else {
+                            dir.join(&id_owned)
+                        };
+                        let _ = clear_local_stale_override(
+                            &target_owned,
+                            &id_owned,
+                            &id_owned,
+                            Some(&canonical_skill),
+                        );
+                    }
                 }
             }
         }
@@ -600,10 +811,31 @@ pub(crate) async fn write_instance_skill(
     }
 }
 
+fn write_local_codex_disabled_override(
+    target: &SkillTarget,
+    canonical_skill_dir: &Path,
+) -> Result<(), SkillError> {
+    let Some(cfg_path) = &target.config_file_path else {
+        return Ok(());
+    };
+    let (text, cfg_rev) = match permissions::read_file(cfg_path) {
+        Ok(pair) => pair,
+        Err(_) => (String::new(), String::new()),
+    };
+    let canonical_md = canonical_skill_dir.join("SKILL.md");
+    let display_path = super::link::strip_windows_prefix(&canonical_md.to_string_lossy());
+    if let Some(updated) = set_codex_disabled_override_toml(&text, &display_path)? {
+        permissions::save_file(cfg_path, &updated, &cfg_rev)
+            .map_err(|_| SkillError::new(503, "同步写入 Codex config.toml Skill 禁用项失败"))?;
+    }
+    Ok(())
+}
+
 fn clear_local_stale_override(
     target: &SkillTarget,
     id: &str,
-    bundle: &SkillBundle,
+    skill_name: &str,
+    canonical_skill_dir: Option<&Path>,
 ) -> Result<(), SkillError> {
     let Some(cfg_path) = &target.config_file_path else {
         return Ok(());
@@ -614,24 +846,23 @@ fn clear_local_stale_override(
     match target.backend.as_str() {
         "codex" => {
             let skill_dir = target.local_skills_dir.join(id);
-            let paths = vec![
+            let mut paths = vec![
                 skill_dir.join("SKILL.md").to_string_lossy().into_owned(),
                 skill_dir.to_string_lossy().into_owned(),
             ];
+            if let Some(canonical) = canonical_skill_dir {
+                paths.push(canonical.join("SKILL.md").to_string_lossy().into_owned());
+                paths.push(canonical.to_string_lossy().into_owned());
+            }
             if let Some(updated) = clear_codex_disabled_override_toml(&text, &paths)? {
                 permissions::save_file(cfg_path, &updated, &cfg_rev)
                     .map_err(|_| SkillError::new(503, "同步清理 Codex config.toml 禁用项失败"))?;
             }
         }
         "claude" => {
-            let parsed_name = bundle
-                .skill_md_text()
-                .ok()
-                .map(|t| parse_skill_frontmatter(&t).0)
-                .unwrap_or_default();
             let mut keys = vec![id];
-            if !parsed_name.is_empty() && parsed_name != id {
-                keys.push(parsed_name.as_str());
+            if !skill_name.is_empty() && skill_name != id {
+                keys.push(skill_name);
             }
             if let Some(updated) = clear_claude_disabled_override_json(&text, &keys)? {
                 permissions::save_file(cfg_path, &updated, &cfg_rev)
@@ -679,6 +910,13 @@ fn spawn_wsl_skill_helper(target: &SkillTarget) -> Result<tokio::process::Child,
     })
 }
 
+fn target_canonical_wsl_root(target: &SkillTarget) -> Option<String> {
+    target
+        .canonical_agents_skills_dir
+        .as_deref()
+        .and_then(windows_path_to_wsl)
+}
+
 async fn read_wsl_instance(
     target: &SkillTarget,
 ) -> Result<(String, BTreeMap<String, NativeSkillEntry>), SkillError> {
@@ -686,6 +924,7 @@ async fn read_wsl_instance(
     let mut req = json!({
         "op": "scan",
         "target": target.backend,
+        "canonicalWslRoot": target_canonical_wsl_root(target).unwrap_or_default(),
     });
     if target.backend == "claude" {
         req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
@@ -774,6 +1013,15 @@ async fn read_wsl_instance(
                         .get("overrideDisabled")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    is_link: obj.get("isLink").and_then(Value::as_bool).unwrap_or(false),
+                    link_target: obj
+                        .get("linkTarget")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    points_to_canonical: obj
+                        .get("pointsToCanonical")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 },
             );
         }
@@ -837,10 +1085,43 @@ async fn export_wsl_skill(target: &SkillTarget, id: &str) -> Result<SkillBundle,
 async fn write_wsl_skill(
     target: &SkillTarget,
     id: &str,
-    bundle: Option<&SkillBundle>,
+    action: SkillSyncAction<'_>,
     expected_revision: &str,
     authorization: &HarnessAuthorization,
 ) -> Result<String, SkillError> {
+    let canonical_wsl_root = target_canonical_wsl_root(target)
+        .ok_or_else(|| SkillError::new(500, "无法将宿主机 ~/.agents/skills 转换为 WSL 挂载路径"))?;
+
+    let mut req = match action {
+        SkillSyncAction::Link {
+            canonical_dir,
+            skill_name,
+        } => {
+            let target_wsl = windows_path_to_wsl(canonical_dir).ok_or_else(|| {
+                SkillError::new(500, "无法将源 Skill 路径转换为 WSL /mnt 路径")
+            })?;
+            json!({
+                "op": "link",
+                "target": target.backend,
+                "expectedRevision": expected_revision,
+                "skillId": id,
+                "targetPath": target_wsl,
+                "canonicalWslRoot": canonical_wsl_root,
+                "skillName": skill_name,
+            })
+        }
+        SkillSyncAction::Disable { .. } => json!({
+            "op": "remove",
+            "target": target.backend,
+            "expectedRevision": expected_revision,
+            "skillId": id,
+            "canonicalWslRoot": canonical_wsl_root,
+        }),
+    };
+    if target.backend == "claude" {
+        req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
+    }
+
     let mut child = spawn_wsl_skill_helper(target)?;
     let input = child
         .stdin
@@ -848,38 +1129,10 @@ async fn write_wsl_skill(
         .ok_or_else(|| SkillError::new(503, "WSL Skills 写入通道不可用"))?;
     let (writer, _) = crate::service_transport::spawn_writer(input, WSL_WRITE_TIMEOUT);
 
-    let mut req = match bundle {
-        Some(b) => {
-            let mut files_b64 = serde_json::Map::new();
-            for (rel, raw) in &b.files {
-                files_b64.insert(
-                    rel.clone(),
-                    json!(base64::engine::general_purpose::STANDARD.encode(raw)),
-                );
-            }
-            json!({
-                "op": "sync",
-                "target": target.backend,
-                "expectedRevision": expected_revision,
-                "skillId": id,
-                "files": Value::Object(files_b64),
-            })
-        }
-        None => json!({
-            "op": "remove",
-            "target": target.backend,
-            "expectedRevision": expected_revision,
-            "skillId": id,
-        }),
-    };
-    if target.backend == "claude" {
-        req["claudeConfigDir"] = json!(target.claude_config_dir_override.as_deref().unwrap_or(""));
-    }
-
     let bytes = serde_json::to_vec(&req).unwrap_or_default();
     let unknown = || {
         SkillError::outcome_unknown(format!(
-            "无法确认 {} 的 Skill 同步结果，请重新读取核对",
+            "无法确认 {} 的 Skill 软链接操作结果，请重新读取核对",
             target.label
         ))
     };
@@ -909,7 +1162,7 @@ async fn write_wsl_skill(
         let code = response["code"].as_u64().unwrap_or(503) as u16;
         let msg = response["message"]
             .as_str()
-            .unwrap_or("WSL Skill 同步失败，请重新读取核对");
+            .unwrap_or("WSL Skill 软链接同步失败，请重新读取核对");
         if code == 409 || response["errorCode"].as_str() == Some("revisionConflict") {
             return Err(SkillError::revision_conflict(Some(target.id.clone()), msg));
         }

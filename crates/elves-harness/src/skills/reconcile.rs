@@ -7,13 +7,15 @@ use super::model::{
     NativeSkillsSnapshot, SkillEntry, SkillRegistryDocument, validate_skill_id,
 };
 
-/// 合并统一 Skills 仓库与全部实例的实时快照，生成最终接口响应。
+/// 合并 `~/.agents/skills/` 唯一源目录与全部实例的实时快照，生成最终接口响应。
 ///
 /// 安全边界：当 `redact_sensitive == true`（远程网页 / PWA / Android）时，
-/// 严格剥离 `skillsDirPath` 与 `discovered`，仅下发已纳管 Skill 的展示元数据与开关状态。
+/// 严格剥离 `canonicalDirPath`、`skillsDirPath`、`isExternalLink` 与 `discovered`，
+/// 仅下发已纳管 Skill 的展示元数据与开关状态。
 pub(crate) fn build_matrix_response(
     registry: &SkillRegistryDocument,
     registry_revision: &str,
+    canonical_dir_display: &str,
     snapshots: &[NativeSkillsSnapshot],
     is_desktop: bool,
     read_only: bool,
@@ -21,18 +23,20 @@ pub(crate) fn build_matrix_response(
     let redact_sensitive = !is_desktop;
     let desktop_management = is_desktop && !read_only;
 
-    // 1. 实例列头清单与各实例已开启 Skill 计数（仅统计统一仓库内服务，与矩阵勾选框数量严格一致）
+    // 1. 实例列头清单与各实例已开启 Skill 计数（仅统计 ~/.agents/skills/ 唯一源内条目）
     let instances_json: Vec<Value> = snapshots
         .iter()
         .map(|snap| {
-            let enabled_count = if snap.available {
+            let enabled_count = if !snap.available {
+                0
+            } else if snap.target.auto_loads_agents_skills {
+                registry.skills.len()
+            } else {
                 registry
                     .skills
                     .keys()
                     .filter(|id| snap.entries.get(*id).is_some_and(|entry| entry.enabled))
                     .count()
-            } else {
-                0
             };
             let mut obj = Map::new();
             obj.insert("id".into(), json!(snap.target.id));
@@ -46,6 +50,10 @@ pub(crate) fn build_matrix_response(
             obj.insert(
                 "hiddenInSidebar".into(),
                 json!(snap.target.hidden_in_sidebar),
+            );
+            obj.insert(
+                "autoLoadsAgentsSkills".into(),
+                json!(snap.target.auto_loads_agents_skills),
             );
             obj.insert("available".into(), json!(snap.available));
             if let Some(error) = &snap.error {
@@ -76,14 +84,20 @@ pub(crate) fn build_matrix_response(
             let mut enabled_map = Map::new();
             let mut drifted = Vec::new();
             for snap in snapshots {
-                let is_on = snap.available
-                    && snap
-                        .entries
+                let is_on = if !snap.available {
+                    false
+                } else if snap.target.auto_loads_agents_skills {
+                    true
+                } else {
+                    snap.entries
                         .get(&skill.id)
-                        .is_some_and(|entry| entry.enabled);
+                        .is_some_and(|entry| entry.enabled)
+                };
                 enabled_map.insert(snap.target.id.clone(), json!(is_on));
                 if is_on
+                    && !snap.target.auto_loads_agents_skills
                     && let Some(native) = snap.entries.get(&skill.id)
+                    && !native.points_to_canonical
                     && native.content_hash != skill.content_hash
                 {
                     drifted.push(snap.target.id.clone());
@@ -100,6 +114,7 @@ pub(crate) fn build_matrix_response(
             if !redact_sensitive {
                 row.insert("contentHash".into(), json!(skill.content_hash));
                 row.insert("updatedAt".into(), json!(skill.updated_at));
+                row.insert("isExternalLink".into(), json!(skill.is_external_link));
             }
             Value::Object(row)
         })
@@ -112,16 +127,19 @@ pub(crate) fn build_matrix_response(
         build_discovered_candidates(registry, snapshots)
     };
 
-    json!({
-        "ok": true,
-        "registryRevision": registry_revision,
-        "desktopManagement": desktop_management,
-        "remoteMasked": redact_sensitive,
-        "readOnly": read_only,
-        "instances": instances_json,
-        "skills": skills_json,
-        "discovered": discovered_json,
-    })
+    let mut response = Map::new();
+    response.insert("ok".into(), json!(true));
+    response.insert("registryRevision".into(), json!(registry_revision));
+    response.insert("desktopManagement".into(), json!(desktop_management));
+    response.insert("remoteMasked".into(), json!(redact_sensitive));
+    response.insert("readOnly".into(), json!(read_only));
+    if !redact_sensitive {
+        response.insert("canonicalDirPath".into(), json!(canonical_dir_display));
+    }
+    response.insert("instances".into(), Value::Array(instances_json));
+    response.insert("skills".into(), Value::Array(skills_json));
+    response.insert("discovered".into(), Value::Array(discovered_json));
+    Value::Object(response)
 }
 
 fn build_discovered_candidates(
@@ -158,9 +176,13 @@ fn build_discovered_candidates(
             if validate_skill_id(id).is_err() {
                 continue;
             }
+            // 已正确软链/Junction 指向 ~/.agents/skills/<id> 的条目无需导入或对账差异。
+            if entry.is_link && entry.points_to_canonical {
+                continue;
+            }
             let lower_id = id.to_ascii_lowercase();
             if let Some((managed_key, managed)) = managed_lower.get(&lower_id) {
-                // 仓库中已存在仅大小写不同的受管条目时，跨大小写导入会被后端 409 拦截，不列为可导入候选。
+                // 源目录中已存在仅大小写不同的条目时，跨大小写导入会被 409 拦截，不列为可导入候选。
                 if managed_key.as_str() != id {
                     continue;
                 }
@@ -194,7 +216,7 @@ fn build_discovered_candidates(
                         },
                         conflict: true,
                         conflict_note: format!(
-                            "Elves 仓库已有同名 Skill，勾选后将以 {} 中的最新目录内容覆盖更新。",
+                            "~/.agents/skills 已有同名 Skill，勾选后将以 {} 中的最新目录覆盖源目录，并将其切换为软链接。",
                             snap.target.label
                         ),
                     });
@@ -213,7 +235,6 @@ fn build_discovered_candidates(
                                 && !acc.primary_is_local
                                 && !snap.target.is_wsl);
                         if prefer_new {
-                            // 切换首选来源时同步更新精确目录标识，确保 WSL 区分大小写导出与来源实例严格一致。
                             acc.id = id.clone();
                             acc.primary_instance_id = snap.target.id.clone();
                             acc.primary_name = entry.name.as_str();
@@ -250,23 +271,27 @@ fn build_discovered_candidates(
     list.sort_by(|a, b| {
         a.conflict
             .cmp(&b.conflict)
-            .then_with(|| a.primary_name.to_ascii_lowercase().cmp(&b.primary_name.to_ascii_lowercase()))
-            .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
+            .then_with(|| {
+                a.primary_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.primary_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
     });
 
     list.into_iter()
-        .map(|acc| {
+        .map(|item| {
             json!({
-                "id": acc.id,
-                "sourceInstanceId": acc.primary_instance_id,
-                "name": acc.primary_name,
-                "description": acc.primary_desc,
-                "fileCount": acc.primary_file_count,
-                "totalBytes": acc.primary_total_bytes,
-                "sources": acc.sources,
-                "enabledIn": acc.enabled_in,
-                "conflict": acc.conflict,
-                "conflictNote": acc.conflict_note,
+                "id": item.id,
+                "name": item.primary_name,
+                "description": item.primary_desc,
+                "fileCount": item.primary_file_count,
+                "totalBytes": item.primary_total_bytes,
+                "sourceInstanceId": item.primary_instance_id,
+                "sources": item.sources,
+                "enabledIn": item.enabled_in,
+                "conflict": item.conflict,
+                "conflictNote": item.conflict_note,
             })
         })
         .collect()
