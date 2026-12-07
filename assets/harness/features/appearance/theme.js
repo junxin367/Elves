@@ -574,9 +574,14 @@ export function appearanceThemeColors(theme, palette) {
     ? Math.min(appearanceContrastMax, Math.max(appearanceContrastMin, setting)) : dark ? 60 : 45;
   // 用户要求整体参考 Codex：对比度同时驱动侧栏、边框、辅助文字、控件及强调底色。
   // 45/60 为浅/深默认值；侧栏是原生 surfaceUnder，代码区是 editorBackground，不能继续共用固定 3.5%/5% 混色。
-  const side = dark
-    ? mixColor(background, "#000000", .16 + (configuredContrast - 60) * .0015)
-    : mixColor(background, foreground, .04 + (configuredContrast - 45) * .0012);
+  // 用户要求背景图片在会话栏、主导航、设置页与功能页同样生效：--side-tint 使用与 --side 同源的透明色罩，
+  // --appearance-card-translucent 为卡片保留 52% 半透明底色，兼顾底图透出与高/低亮度壁纸上的文字可读性；
+  // 原始不透明 --side 与 --appearance-card-bg 保持不变，供无背景图模式与主题过渡 contrast-color() 使用。
+  const sideTintWeight = dark
+    ? .16 + (configuredContrast - 60) * .0015
+    : .04 + (configuredContrast - 45) * .0012;
+  const side = mixColor(background, dark ? "#000000" : foreground, sideTintWeight);
+  const sideTint = appearanceAlphaColor(dark ? "#000000" : foreground, sideTintWeight);
   const accentText = appearanceAccessibleColor(dark
     ? mixColor(accent, "#ffffff", .3 + .15 * contrast) : accent, background);
   // 实色强调操作与普通主按钮分开：相对亮度超过 0.6 的明亮颜色保留黑字，其余优先白字；文字至少 4.5:1，焦点至少 3:1。
@@ -593,6 +598,7 @@ export function appearanceThemeColors(theme, palette) {
   const customButton = appearanceButtonColor(palette);
   // 设置和管理卡片共用 68% 输入框表面 + 32% 页面背景；背景和按钮引用同一份舍入后的实色。
   const card = mixColor(background, surfaces["composer-bg"], .68);
+  const cardTranslucent = appearanceAlphaColor(card, .52);
   const danger = dark ? "#ff9c97" : "#b42318";
   // 顶部提醒和输入区状态提示使用独立语义层，不复用普通控件底色；深色背景提高强调色混合比例。
   const noticeBg = mixColor(background, accent, dark ? .22 : .12);
@@ -623,7 +629,7 @@ export function appearanceThemeColors(theme, palette) {
   return {
     bg: background, text: foreground, accent, "on-accent": onAccent,
     ...appearanceTextColors(theme, palette), ...surfaces,
-    side, "appearance-card-bg": card, code: mixColor(background, dark ? foreground : "#ffffff", dark ? .07 : .12),
+    side, "side-tint": sideTint, "appearance-card-bg": card, "appearance-card-translucent": cardTranslucent, code: mixColor(background, dark ? foreground : "#ffffff", dark ? .07 : .12),
     hover: appearanceAlphaColor(foreground, dark ? .06 + .03 * contrast : .04 + .03 * contrast),
     line: appearanceAlphaColor(foreground, .06 + .04 * contrast),
     "line-heavy": appearanceAlphaColor(foreground, dark ? .12 + .06 * contrast : .09 + .06 * contrast),

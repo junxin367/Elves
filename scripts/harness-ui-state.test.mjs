@@ -48382,3 +48382,142 @@ test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回�
   assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) \.ui-input-action-btn:focus-visible\{outline:none;background:var\(--control-hover,var\(--hover\)\);color:var\(--text\)\}/,
     "复合输入框后置按钮在键盘态由外框承接单一 1px 内描边，消除双层套框");
 });
+
+test("背景图片作用范围覆盖设置页、功能页与会话栏：主题派生透明层、镜像覆盖层与无底图零变化", async () => {
+  // 1) appearanceThemeColors 派生 --side-tint 与 --appearance-card-translucent，且保留原不透明 --side / --appearance-card-bg
+  const themeCtx = nodeVm.createContext();
+  nodeVm.runInContext(appearanceColorModelSource, themeCtx);
+  const elverDark = themeCtx.appearanceThemeColors("dark", {
+    background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60
+  });
+  const elverLight = themeCtx.appearanceThemeColors("light", {
+    background: "#ffffff", foreground: "#1a1c1f", accent: "#0078d4", button: "#16a34a", contrast: 45
+  });
+  assert.equal(elverDark["side-tint"], "rgba(0, 0, 0, 0.160)");
+  assert.equal(elverLight["side-tint"], "rgba(26, 28, 31, 0.040)");
+  assert.equal(elverDark["appearance-card-bg"], "#323232");
+  assert.equal(elverDark["appearance-card-translucent"], "rgba(50, 50, 50, 0.520)");
+  assert.equal(elverLight["appearance-card-bg"], "#ffffff");
+  assert.equal(elverLight["appearance-card-translucent"], "rgba(255, 255, 255, 0.520)");
+
+  // 2) syncRemoteBackground 同步 data-has-background、移动端覆盖层镜像底图、排除 PC 右侧标签工具页并支持移除清理
+  const makeNode = (tag, className = "", id = "") => {
+    const attrs = new Map();
+    const classes = new Set(className.split(/\s+/).filter(Boolean));
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), id,
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach(c => classes.add(c)); },
+      classList: {
+        contains: name => classes.has(name),
+        add: name => classes.add(name),
+        remove: name => classes.delete(name),
+      },
+      children: [], parent: null, hidden: false, style: {},
+      getAttribute: name => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      removeAttribute: name => attrs.delete(name),
+      get src() { return attrs.get("src") || ""; },
+      set src(value) { attrs.set("src", String(value)); },
+      prepend(child) {
+        child.parent = node;
+        node.children.unshift(child);
+      },
+      append(child) {
+        child.parent = node;
+        node.children.push(child);
+      },
+      remove() {
+        if (!node.parent) return;
+        node.parent.children = node.parent.children.filter(c => c !== node);
+        node.parent = null;
+      },
+      closest(selector) {
+        let cur = node;
+        while (cur) {
+          if (selector === ".workspace-reader-view" && cur.classList.contains("workspace-reader-view")) return cur;
+          cur = cur.parent;
+        }
+        return null;
+      },
+    };
+    return node;
+  };
+  const rootBg = makeNode("img", "", "remote-background");
+  const appNode = makeNode("div", "", "app");
+  const sidebarHost = makeNode("aside", "sidebar", "session-sidebar");
+  const sidebarHeader = makeNode("div", "sidebar-header");
+  const sidebarFooter = makeNode("div", "sidebar-footer mobile-sidebar-footer");
+  sidebarHost.append(sidebarHeader); sidebarHost.append(sidebarFooter);
+  const convHost = makeNode("main", "conversation");
+  const mobileToolsHost = makeNode("section", "session-tools-screen");
+  const readerView = makeNode("section", "workspace-reader-view");
+  const embeddedToolsHost = makeNode("section", "session-tools-screen");
+  readerView.append(embeddedToolsHost);
+
+  const observedCallbacks = [];
+  let observerDisconnected = false;
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; observedCallbacks.push(cb); }
+    observe() { observerDisconnected = false; }
+    disconnect() { observerDisconnected = true; }
+  }
+  const allHosts = [sidebarHost, convHost, mobileToolsHost, embeddedToolsHost];
+  const fakeDocument = {
+    documentElement: { dataset: {} },
+    getElementById: id => id === "app" ? appNode : null,
+    createElement: tag => makeNode(tag),
+    querySelectorAll: selector => {
+      if (selector === "img.remote-background-layer") {
+        return allHosts.flatMap(h => h.children.filter(c => c.tagName === "IMG" && c.classList.contains("remote-background-layer")));
+      }
+      return allHosts;
+    },
+  };
+  const syncCtx = nodeVm.createContext({
+    $: () => rootBg,
+    document: fakeDocument,
+    MutationObserver: FakeMutationObserver,
+    remoteBackground: { dataUrl: "data:image/png;base64,cHJldmlldw==" },
+    appearance: { backgroundOpacity: 40, backgroundFit: "contain" },
+  });
+  nodeVm.runInContext(sourceSection("function syncRem", "function app"), syncCtx);
+  syncCtx.syncRemoteBackground();
+
+  assert.equal(fakeDocument.documentElement.dataset.hasBackground, "true");
+  assert.equal(sidebarHost.children[0].className, "remote-background-layer", "镜像层须前置插入，不破坏 sidebar.children.at(-1) 为 footer");
+  assert.equal(sidebarHost.children.at(-1), sidebarFooter);
+  assert.equal(sidebarHost.children[0].style.opacity, "0.4");
+  assert.equal(sidebarHost.children[0].style.objectFit, "contain");
+  assert.equal(sidebarHost.children[0].getAttribute("src"), syncCtx.remoteBackground.dataUrl);
+  assert.equal(convHost.children[0].className, "remote-background-layer");
+  assert.equal(mobileToolsHost.children[0].className, "remote-background-layer");
+  assert.equal(embeddedToolsHost.children.length, 0, "PC 右侧标签内嵌 .session-tools-screen 保持透明，不得重复挂载镜像底图");
+
+  // 动态新增移动端工具整页时 MutationObserver 自动镜像底图
+  const dynamicMobileTools = makeNode("section", "session-tools-screen task-mobile");
+  allHosts.push(dynamicMobileTools);
+  observedCallbacks[0]([{ addedNodes: [dynamicMobileTools] }]);
+  assert.equal(dynamicMobileTools.children[0]?.className, "remote-background-layer");
+  assert.equal(dynamicMobileTools.children[0]?.style.opacity, "0.4");
+
+  // 移除背景图片后清除所有镜像层并断开观察者
+  syncCtx.remoteBackground.dataUrl = "";
+  syncCtx.syncRemoteBackground();
+  assert.equal(fakeDocument.documentElement.dataset.hasBackground, "false");
+  assert.equal(observerDisconnected, true);
+  for (const host of allHosts) {
+    assert.equal(host.children.some(c => c.classList.contains("remote-background-layer")), false);
+  }
+
+  // 3) style.css 契约：仅 data-has-background=true 放开透明画布、--side-tint、半透明卡片、MCP 横向滚动实底保护与移动端抽屉对齐
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(styleCss, /@property --side-tint\{syntax:"<color>";inherits:true;/);
+  assert.match(styleCss, /@property --appearance-card-translucent\{syntax:"<color>";inherits:true;/);
+  assert.match(styleCss, /:root\[data-has-background=true\] \.appearance-screen,\s*:root\[data-has-background=true\] \.appearance-panels,\s*:root\[data-has-background=true\] \.scheduled-workspace,\s*:root\[data-has-background=true\] \.remote-access-workspace\{background:transparent\}/);
+  assert.match(styleCss, /:root\[data-has-background=true\] \.main-navigation,\s*:root\[data-has-background=true\] \.sidebar,\s*:root\[data-has-background=true\] \.appearance-nav,\s*:root\[data-has-background=true\] \.workspace-reader-toolbar\{background:var\(--side-tint\)\}/);
+  assert.match(styleCss, /:root\[data-has-background=true\] \.appearance-card,[\s\S]*?\.scheduled-row,[\s\S]*?\.scheduled-card,[\s\S]*?\.remote-access-panel,[\s\S]*?\.ui-state-block\{background:var\(--appearance-card-translucent\)\}/);
+  assert.match(styleCss, /:root\[data-has-background=true\] \.mcp-table-scroll\.is-scrolled-left \.mcp-table tbody \.is-sticky-left,[\s\S]*?\{background:var\(--appearance-card-bg\)\}/);
+  assert.match(styleCss, /@media\(max-width:760px\)\{[\s\S]*?:root\[data-has-background=true\] \.sidebar\{background:var\(--bg\);overflow:hidden\}[\s\S]*?:root\[data-has-background=true\] \.sidebar>\.remote-background-layer\{display:block;top:0;left:calc\(0px - var\(--main-nav-width,0px\)\);right:auto;width:100vw;height:100%;z-index:-2\}/);
+  assert.match(styleCss, /:root\[data-has-background=true\] \.workspace-reader-view>\.session-tools-screen>\.remote-background-layer\{display:none\}/);
+});

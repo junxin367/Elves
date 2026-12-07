@@ -26,15 +26,105 @@ import { notifySidePanesThemeOrLayoutChanged } from "../../core/pane-registry.js
 
 let appearanceTransition = null;
 
+// 用户要求背景图片覆盖整个工作区（含设置页、定时任务/远程会话等功能页及会话栏）：
+// 桌面端全部非叠层容器透过透明底或 --side-tint 共用顶层 #remote-background（仅绘制一次）；
+// 移动端固定抽屉（#session-sidebar）、关联会话整页（.workspace.related-session-view>.conversation）及独立工具整页（.session-tools-screen）
+// 须保留不透明 var(--bg) 遮挡底层页面，因此按需在其内部镜像挂载 .remote-background-layer 同步底图、铺法与透明度（桌面端 CSS 隐藏不绘制）。
 export function syncRemoteBackground() {
   const image = $("#remote-background");
   if (!image) return;
-  image.hidden = !remoteBackground.dataUrl;
-  image.style.opacity = String(appearance.backgroundOpacity / 100);
-  image.style.objectFit = appearance.backgroundFit;
-  if (remoteBackground.dataUrl) {
+  const hasBackground = Boolean(remoteBackground.dataUrl);
+  const opacity = String(appearance.backgroundOpacity / 100);
+  const fit = appearance.backgroundFit;
+  if (typeof document !== "undefined" && document.documentElement?.dataset) {
+    document.documentElement.dataset.hasBackground = String(hasBackground);
+  }
+  image.hidden = !hasBackground;
+  image.style.opacity = opacity;
+  image.style.objectFit = fit;
+  if (hasBackground) {
     if (image.getAttribute("src") !== remoteBackground.dataUrl) image.src = remoteBackground.dataUrl;
   } else image.removeAttribute("src");
+  syncOverlayBackgroundLayers(hasBackground, remoteBackground.dataUrl, opacity, fit);
+  syncOverlayBackgroundObserver(hasBackground);
+}
+function overlayBackgroundHosts() {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return [];
+  const hosts = [];
+  for (const node of document.querySelectorAll("#session-sidebar, .workspace > .conversation, .session-tools-screen")) {
+    if (node.classList?.contains?.("session-tools-screen") && node.closest?.(".workspace-reader-view")) continue;
+    hosts.push(node);
+  }
+  return hosts;
+}
+function syncOverlayBackgroundLayers(hasBackground, dataUrl, opacity, fit) {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+  if (!hasBackground) {
+    for (const layer of document.querySelectorAll("img.remote-background-layer")) layer.remove();
+    return;
+  }
+  for (const host of overlayBackgroundHosts()) {
+    let layer = null;
+    for (const child of host.children || []) {
+      if (child.tagName === "IMG" && child.classList?.contains?.("remote-background-layer")) {
+        layer = child;
+        break;
+      }
+    }
+    if (!layer && typeof document.createElement === "function") {
+      layer = document.createElement("img");
+      layer.className = "remote-background-layer";
+      layer.alt = "";
+      layer.setAttribute?.("aria-hidden", "true");
+      if (typeof host.prepend === "function") host.prepend(layer);
+      else if (typeof host.insertBefore === "function") host.insertBefore(layer, host.firstChild || null);
+      else host.append?.(layer);
+    }
+    if (!layer) continue;
+    layer.hidden = false;
+    layer.style.opacity = opacity;
+    layer.style.objectFit = fit;
+    if (layer.getAttribute?.("src") !== dataUrl) layer.src = dataUrl;
+  }
+}
+function mayContainOverlayBackgroundHost(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (node.id === "session-sidebar") return true;
+  const classes = node.classList;
+  if (!classes?.contains) return false;
+  return classes.contains("session-tools-screen")
+    || classes.contains("workspace")
+    || classes.contains("remote-shell");
+}
+function disconnectOverlayBackgroundObserver() {
+  syncRemoteBackground._overlayObserver?.disconnect?.();
+  syncRemoteBackground._overlayObserver = null;
+}
+function syncOverlayBackgroundObserver(hasBackground) {
+  if (!hasBackground || typeof document === "undefined" || typeof MutationObserver !== "function") {
+    disconnectOverlayBackgroundObserver();
+    return;
+  }
+  if (syncRemoteBackground._overlayObserver) return;
+  const root = document.getElementById?.("app") || document.querySelector?.("#app");
+  if (!root) return;
+  const observer = new MutationObserver(records => {
+    for (const record of records) {
+      for (const node of record.addedNodes || []) {
+        if (mayContainOverlayBackgroundHost(node)) {
+          syncOverlayBackgroundLayers(
+            Boolean(remoteBackground.dataUrl),
+            remoteBackground.dataUrl,
+            String(appearance.backgroundOpacity / 100),
+            appearance.backgroundFit
+          );
+          return;
+        }
+      }
+    }
+  });
+  observer.observe(root, { childList: true, subtree: true });
+  syncRemoteBackground._overlayObserver = observer;
 }
 function applyAutomaticAppearance(save = false, { immediate = false, reason = "timer", now = Date.now() } = {}) {
   if (appearance.themeMode !== "auto") { resetAutomaticThemeCompensation(); return false; }
@@ -244,7 +334,13 @@ export function startAppearance() {
       recordThemeDiagnostic("theme.snapshot", { reason: "visibility" });
     }
   });
-  globalThis.addEventListener("pagehide", clearThemeDiagnosticTimers);
+  globalThis.addEventListener("pagehide", () => {
+    clearThemeDiagnosticTimers();
+    if (typeof disconnectOverlayBackgroundObserver === "function") disconnectOverlayBackgroundObserver();
+  });
+  globalThis.addEventListener("pageshow", () => {
+    if (remoteBackground.dataUrl && typeof syncRemoteBackground === "function") syncRemoteBackground();
+  });
   // 用户要求 PC 端与独立 Harness 网页的自动主题跟随系统颜色实时切换；仅 Android App 订阅环境光线传感器。
   if (!isAndroidContainer() && typeof matchMedia === "function") {
     const colorSchemeQuery = matchMedia("(prefers-color-scheme: dark)");

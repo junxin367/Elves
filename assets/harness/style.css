@@ -1,6 +1,7 @@
 @property --bg{syntax:"<color>";inherits:true;initial-value:#ffffff}
 @property --composer-bg{syntax:"<color>";inherits:true;initial-value:#ffffff}
 @property --appearance-card-bg{syntax:"<color>";inherits:true;initial-value:#ffffff}
+@property --appearance-card-translucent{syntax:"<color>";inherits:true;initial-value:rgba(255,255,255,.52)}
 @property --composer-hover{syntax:"<color>";inherits:true;initial-value:#f3f3f3}
 @property --control-bg{syntax:"<color>";inherits:true;initial-value:#ffffff}
 @property --control-hover{syntax:"<color>";inherits:true;initial-value:#f3f3f3}
@@ -8,6 +9,7 @@
 @property --tooltip-bg{syntax:"<color>";inherits:true;initial-value:#1f1f1f}
 @property --tooltip-text{syntax:"<color>";inherits:true;initial-value:#ffffff}
 @property --side{syntax:"<color>";inherits:true;initial-value:#f9f9f9}
+@property --side-tint{syntax:"<color>";inherits:true;initial-value:rgba(31,31,31,.04)}
 @property --text{syntax:"<color>";inherits:true;initial-value:#1f1f1f}
 @property --muted{syntax:"<color>";inherits:true;initial-value:#717171}
 @property --line{syntax:"<color>";inherits:true;initial-value:#e8e8e8}
@@ -61,8 +63,8 @@
 /* 用户要求卡片、页面、侧栏和控件同帧过渡。300ms 是原有整页时长，JS 等实际过渡结束；期间不叠加控件自己的颜色动效。 */
 html.theme-transition{
   --duration-control-color:0s;
-  transition-property:--bg,--composer-bg,--appearance-card-bg,--composer-hover,--control-bg,--control-hover,--menu-divider,--tooltip-bg,--tooltip-text,
-    --side,--text,--text-secondary,--muted,--line,--hover,--sidebar-row-highlight,--code,--accent,--on-accent,
+  transition-property:--bg,--composer-bg,--appearance-card-bg,--appearance-card-translucent,--composer-hover,--control-bg,--control-hover,--menu-divider,--tooltip-bg,--tooltip-text,
+    --side,--side-tint,--text,--text-secondary,--muted,--line,--hover,--sidebar-row-highlight,--code,--accent,--on-accent,
     --accent-text,--accent-text-hover,--accent-solid,--accent-solid-hover,--accent-solid-active,--accent-soft,--accent-soft-hover,
     --accent-soft-active,--accent-indicator,--focus-ring,--selection-bg,--selection-text,--primary-bg,--primary-text,--primary-hover,
     --primary-active,--user-message-bg,--user-message-text,--notice-bg,--notice-text,--notice-border,--notice-accent,
@@ -81,14 +83,14 @@ html.theme-transition{
 :root{--text-secondary:var(--muted);--accent-text:var(--accent);--accent-text-hover:var(--accent);--accent-solid:var(--accent);--accent-solid-hover:var(--accent);--accent-solid-active:var(--accent);--accent-soft:var(--hover);--accent-soft-hover:var(--hover);--accent-soft-active:var(--hover);--accent-indicator:var(--accent);--focus-ring:var(--accent);--selection-bg:var(--hover);--selection-text:var(--text);--primary-bg:var(--text);--primary-text:var(--bg);--primary-hover:color-mix(in srgb,var(--text) 92%,var(--bg));--primary-active:color-mix(in srgb,var(--text) 86%,var(--bg));--user-message-bg:var(--hover);--user-message-text:var(--text);--notice-bg:var(--control-bg,var(--side));--notice-text:var(--text)}
 :root{--control-icon-size:32px;--control-inline-size:28px;--control-toolbar-size:32px;--control-menu-height:36px;--prompt-editor-max-height:180px;--popup-max-height:80dvh}
 :root{--button-bg:var(--primary-bg);--button-text:var(--primary-text);--button-hover:var(--primary-hover);--button-active:var(--primary-active);
-  --appearance-card-bg:color-mix(in srgb,var(--composer-bg) 68%,var(--bg));--appearance-nav-selection:color-mix(in srgb,var(--text) 8%,var(--side))}
+  --appearance-card-bg:color-mix(in srgb,var(--composer-bg) 68%,var(--bg));--appearance-card-translucent:rgba(255,255,255,.52);--side-tint:rgba(31,31,31,.04);--appearance-nav-selection:color-mix(in srgb,var(--text) 8%,var(--side))}
 /* 用户要求输入框发送/停止共用按钮固定为 28px；桌面、手机共用此值，独立于工具栏的 32px/36px 尺寸。 */
 :root{--composer-send-size:28px}
 /* 审批保留琥珀色，信息态、警告文本与会话报错文本在浅/深色下分别保证 >= 4.5:1 对比度；其余新状态按用户确认的语义色区分。 */
 :root{--warning:#a56200;--warning-text:#8a5000;--danger-text:#b42318;--info:#2563eb}
 :root{--session-status-occupied:#9f4f84;--session-status-reply:#626b77;--session-status-scheduled:#7153c1;--session-status-background:#138564}
 @media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}}
-:root[data-theme=dark]{--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}
+:root[data-theme=dark]{--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}
 /* 用户要求 PC 主导航为 52px：36px 按钮加左右各 8px；手机网页与 Android 由 data-mobile-navigation 取消整列占位。 */
 .remote-shell{--main-nav-width:52px;display:grid;grid-template-columns:var(--main-nav-width) minmax(0,1fr);height:100dvh;min-width:0;overflow:hidden}
 .remote-shell>.workspace{height:100%;min-width:0}
@@ -127,7 +129,7 @@ html.theme-transition{
 .scheduled-filter-select>.select-label,.scheduled-select>.select-label{flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .scheduled-list-host,.scheduled-list{width:100%}
 .scheduled-list{display:flex;flex-direction:column;gap:10px}
-.scheduled-row{display:flex;flex-direction:column;gap:10px;padding:16px 18px;border:1px solid var(--line);border-radius:12px;background:var(--appearance-card-bg,var(--side));transition:border-color var(--duration-control),background-color var(--duration-control);--surface-button-bg:var(--button-card-bg,var(--button-bg));--surface-button-text:var(--button-card-text,var(--button-text));--surface-button-hover:var(--button-card-hover,var(--button-hover));--surface-button-active:var(--button-card-active,var(--button-active));--surface-button-outline:var(--button-card-outline,var(--button-outline,transparent))}
+.scheduled-row{display:flex;flex-direction:column;gap:10px;padding:16px 18px;border:1px solid var(--line);border-radius:12px;background:var(--appearance-card-bg,var(--side));transition:border-color var(--duration-control),background-color var(--duration-control-color,var(--duration-control));--surface-button-bg:var(--button-card-bg,var(--button-bg));--surface-button-text:var(--button-card-text,var(--button-text));--surface-button-hover:var(--button-card-hover,var(--button-hover));--surface-button-active:var(--button-card-active,var(--button-active));--surface-button-outline:var(--button-card-outline,var(--button-outline,transparent))}
 .scheduled-row.has-error{border-color:color-mix(in srgb,var(--danger,#c83b32) 48%,var(--line))}
 .scheduled-row.is-running{border-color:color-mix(in srgb,var(--info,#2563eb) 48%,var(--line))}
 .scheduled-row.is-muted .scheduled-row-title strong,.scheduled-row.is-muted .scheduled-row-prompt{color:var(--muted)}
@@ -873,7 +875,7 @@ html{scrollbar-color:var(--muted) transparent}
 .conversation{display:flex;flex-direction:column;min-width:0;min-height:0}.conversation-header{height:auto;min-height:52px;flex-shrink:0;padding:6px 24px;display:flex;gap:12px;align-items:center;border-bottom:1px solid var(--line)}.thread-heading{min-width:0;flex:1;display:flex;flex-direction:column;gap:5px}.thread-heading strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:1rem;font-weight:600}.thread-heading>span{font-size:0.71429rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.connection-state{font-size:0.71429rem;color:var(--danger);white-space:nowrap}.connection-state.online{color:var(--green)}.messages{overflow:auto;flex:1;min-height:0;padding:26px var(--content-padding-end) 26px var(--content-padding-start);scroll-behavior:auto;scrollbar-width:thin}.welcome{margin:22vh auto;text-align:center;color:var(--muted)}.welcome h1{color:var(--text);font-size:2rem;font-weight:500}.welcome small{font-size:0.85714rem}.empty-conversation{text-align:center;color:var(--muted);padding:12vh 16px}.turn{padding-bottom:24px}.message{padding:6px 0 20px}.user-message{display:flex;justify-content:flex-end}.user-bubble{max-width:85%;background:var(--user-message-bg);color:var(--user-message-text);border-radius:18px;padding:12px 18px;white-space:pre-wrap;line-height:1.8;overflow-wrap:anywhere}.agent-message{font-size:1rem;line-height:1.9;overflow-wrap:anywhere}.agent-message.commentary{color:var(--text-secondary);font-size:0.92857rem;padding-bottom:8px}.markdown p{margin:0 0 14px}.markdown h1,.markdown h2,.markdown h3{line-height:1.5;margin:22px 0 12px;font-size:1.35714rem}.markdown h1{font-size:1.71429rem}.markdown h3{font-size:1.14286rem}.markdown ul,.markdown ol{padding-left:24px;margin:8px 0 16px}.markdown li{padding:2px 0}.markdown blockquote{margin:14px 0;padding:4px 14px;border-left:3px solid var(--line);color:var(--muted)}.markdown a{color:var(--accent-text);text-decoration:underline;text-underline-offset:3px}.markdown code{font-family:"JetBrains Mono",Consolas,monospace;font-size:.88em;background:var(--code);padding:2px 5px;border-radius:4px}.markdown hr{border:0;border-top:1px solid var(--line);margin:20px 0}.code-block{border:1px solid var(--line);border-radius:10px;background:var(--code);overflow:hidden;margin:16px 0}.code-header{display:flex;justify-content:space-between;align-items:center;padding:7px 14px;border-bottom:1px solid var(--line);font-size:0.78571rem;color:var(--muted)}.copy-code{border:0;padding:2px 5px;font-size:0.78571rem}.code-block pre{margin:0;padding:16px;overflow:auto;line-height:1.65}.code-block pre code{background:none;padding:0}.table-scroll{overflow:auto;margin:16px 0}.markdown table{border-collapse:collapse;min-width:60%;font-size:0.85714rem}.markdown th,.markdown td{border:1px solid var(--line);padding:7px 12px;text-align:left}.markdown th{background:var(--side)}
 .tool-item{color:var(--muted);font-size:0.85714rem;margin:4px 0 12px;border:1px solid transparent;border-radius:8px}.tool-item[open]{border-color:var(--line);background:var(--side)}.tool-item summary{display:flex;gap:8px;align-items:center;cursor:pointer;list-style:none;padding:9px 10px}.tool-item summary strong{font-weight:500;white-space:nowrap}.tool-description{font-family:Consolas,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;font-size:0.78571rem}.tool-state{font-size:0.78571rem}.tool-item.failed{color:var(--danger)}.tool-output{white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere;max-height:360px;padding:10px 14px;margin:0;font:.78571rem/1.75 Consolas,monospace}.turn-end{display:block;text-align:right}
 .composer-area{padding:14px var(--content-padding-end) max(12px,env(safe-area-inset-bottom)) var(--content-padding-start);flex-shrink:0}.composer{border:1px solid var(--line);border-radius:24px;background:var(--side);padding:12px 15px;box-shadow:0 2px 8px #00000004}.composer .prompt-editor{font-size:var(--font-size);width:100%;height:100px;min-height:100px;max-height:var(--prompt-editor-max-height);overflow-y:hidden;background:transparent;border:0;padding:0;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;caret-color:var(--text)}.composer .prompt-editor:focus{outline:0}.prompt-editor:empty::before,.prompt-editor.goal-only::after{content:attr(data-placeholder);color:var(--muted);pointer-events:none}.prompt-editor[aria-disabled=true]{opacity:.45;cursor:not-allowed}.inline-skill,.inline-goal,.inline-scheduled{display:inline-flex;align-items:baseline;gap:3px;max-width:100%;margin-right:.3em;color:var(--skill-text,var(--skill));font-weight:500;line-height:inherit;vertical-align:baseline;white-space:nowrap}.inline-skill-icon{display:inline-flex;align-self:center;width:14px;height:14px;align-items:center;justify-content:center;flex-shrink:0}.inline-skill-icon svg{width:100%;height:100%}.inline-skill-name{min-width:0;overflow:hidden;text-overflow:ellipsis}.composer-toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:6px}.composer-toolbar>.muted{font-size:0.71429rem}.composer-toolbar>div{display:flex;align-items:center;gap:7px}.send-button{width:34px;height:34px;padding:0;border-radius:50%;font-size:22px}.stop-button{font-size:0.78571rem}.composer-toolbar .text-button{font-size:0.71429rem}.composer-note{display:block;text-align:center;font-size:0.71429rem;color:var(--muted);margin-top:9px}#model-settings[hidden],.model-settings[hidden]{display:none}#project-select{width:100%;margin-bottom:12px;font-size:0.85714rem}.approval-area{max-height:35vh;overflow:auto;padding:0 var(--content-padding-end) 0 var(--content-padding-start)}.approval-card{border:1px solid #d4b773;border-radius:12px;background:var(--side);padding:16px;margin-bottom:8px;font-size:0.85714rem}.approval-description{white-space:pre-wrap;overflow-wrap:anywhere;max-height:130px;overflow:auto;font:.78571rem/1.6 Consolas,monospace}.approval-actions{display:flex;flex-wrap:wrap;gap:8px}.approval-actions button{font-size:var(--control-font-size-md)}.question-label{display:flex;flex-direction:column;gap:8px;margin:12px 0;line-height:1.7}.question-options{display:flex;flex-wrap:wrap;gap:5px}.question-options button{font-size:0.78571rem}.pending-banner{font-size:0.78571rem;color:#926300;margin-bottom:9px;line-height:1.8}#notice{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:100;background:var(--notice-bg);color:var(--notice-text);padding:12px 20px;border-radius:12px;max-width:calc(100% - 30px);font-size:0.85714rem;opacity:0;pointer-events:none;transition:opacity .2s}#notice.visible{opacity:1}#notice.error{background:#912018}#open-sidebar,#close-sidebar,.sidebar-backdrop{display:none}[hidden]{display:none!important}@keyframes pulse{50%{opacity:.4}}
-@media(prefers-color-scheme:dark){:root{--bg:#171717;--side:#202020;--text:#ededed;--muted:#a0a0a0;--line:#343434;--hover:#303030;--code:#222;--accent:#eee;--on-accent:#171717;--danger:#ff9c97;--green:#77c7a0;--skill:#75b7ef;--skill-text:#75b7ef}.approval-card{border-color:#615031}}
+@media(prefers-color-scheme:dark){:root{--bg:#171717;--side:#202020;--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--text:#ededed;--muted:#a0a0a0;--line:#343434;--hover:#303030;--code:#222;--accent:#eee;--on-accent:#171717;--danger:#ff9c97;--green:#77c7a0;--skill:#75b7ef;--skill-text:#75b7ef}.approval-card{border-color:#615031}}
 @media(min-width:761px){.workspace.sidebar-collapsed{--sidebar-layout-width:0px}.workspace.sidebar-collapsed .sidebar{visibility:hidden;overflow:hidden;border-right:0;padding-right:0;padding-left:0;pointer-events:none}#close-sidebar,.workspace.sidebar-collapsed #open-sidebar{display:grid;min-width:32px;min-height:32px;place-items:center;padding:0}}
 @media(max-width:760px){.workspace{grid-template-columns:minmax(0,1fr)}.sidebar{position:fixed;left:0;top:0;bottom:0;width:80vw;z-index:20;transform:translateX(-100%);transition:transform .15s}.sidebar-open .sidebar{transform:translateX(0)}.sidebar-open .sidebar-backdrop{display:block;position:fixed;inset:0;background:#0007;z-index:19}.messages{padding:22px 18px}.conversation-header{padding:3px 12px;min-height:48px;gap:8px}.thread-heading strong{font-size:0.85714rem}.thread-heading>span{font-size:0.64286rem}.connection-state{font-size:0.64286rem;max-width:80px;white-space:normal;text-align:right}.composer-area{padding:10px 12px max(10px,env(safe-area-inset-bottom))}.approval-area{padding:0 12px}.user-bubble{max-width:95%;font-size:0.92857rem}.agent-message{font-size:0.92857rem}.composer-note{font-size:0.64286rem}.pin-button{opacity:.7}#open-sidebar,#close-sidebar{display:block}.welcome{margin:16vh auto}.welcome h1{font-size:1.71429rem}.sidebar-footer{padding-bottom:max(6px,env(safe-area-inset-bottom))}}
 /* AGY 原生最终提示沿用普通回复字号与颜色；保留原文换行，长错误与时区在窄屏正常折行。 */
@@ -3945,4 +3947,69 @@ body{font-weight:var(--ui-font-weight,400)}
 }
 @media(prefers-reduced-motion:reduce){
   .approval-expanded-wrap,.approval-pill-wrap,.composer .prompt-editor,.composer-dock-stage.is-qa-overlap>.composer-context>*{transition:none}
+}
+
+/* ==========================================================================
+   背景图片全工作区生效规则（仅在存在背景图片 data-has-background="true" 时启用）
+   用户要求背景图片同时作用于设置页、定时任务/远程会话等功能页与会话栏（含主导航与侧边标签顶栏）：
+   - 无背景图片时完整保留原有不透明 --bg / --side / --appearance-card-bg，外观与对比度零变化；
+   - 桌面端所有非叠层容器透过透明画布或与 --side 同源的 --side-tint 共用顶层 #remote-background（仅绘制一次）；
+   - 设置与功能页内容卡片采用 52% 半透明 --appearance-card-translucent 兼顾底图呈现与文字可读性，输入框、菜单、弹窗仍保持不透明控件表面；
+   - 移动端抽屉（<=760px .sidebar）、关联会话整页（.related-session-view>.conversation）与独立工具整页（.session-tools-screen）
+     须保留不透明 var(--bg) 防止底层内容透出，并通过镜像 .remote-background-layer 对齐绘制同一底图。
+   ========================================================================== */
+.remote-background-layer{display:none;position:absolute;inset:0;width:100%;height:100%;object-position:50% 50%;pointer-events:none;user-select:none;z-index:-1}
+:root[data-has-background=true] .appearance-screen,
+:root[data-has-background=true] .appearance-panels,
+:root[data-has-background=true] .scheduled-workspace,
+:root[data-has-background=true] .remote-access-workspace{background:transparent}
+:root[data-has-background=true] .main-navigation,
+:root[data-has-background=true] .sidebar,
+:root[data-has-background=true] .appearance-nav,
+:root[data-has-background=true] .workspace-reader-toolbar{background:var(--side-tint)}
+:root[data-has-background=true] .appearance-nav-item[aria-current=page]{background:var(--sidebar-row-highlight);background:color-mix(in srgb,var(--text) 8%,transparent)}
+:root[data-has-background=true] .workspace-reader-tab.selected{background:var(--appearance-card-translucent)}
+:root[data-has-background=true] .appearance-card,
+:root[data-has-background=true] .session-instance-group,
+:root[data-has-background=true] .mcp-card-host,
+:root[data-has-background=true] .scheduled-row,
+:root[data-has-background=true] .scheduled-card,
+:root[data-has-background=true] .remote-access-panel,
+:root[data-has-background=true] .task-launcher-action,
+:root[data-has-background=true] .ui-state-block{background:var(--appearance-card-translucent)}
+:root[data-has-background=true] .ui-state-block--loading,
+:root[data-has-background=true] .ui-segmented,
+:root[data-has-background=true] .appearance-font-preview,
+:root[data-has-background=true] .scheduled-paused-notice,
+:root[data-has-background=true] .scheduled-preview-box:not(.is-invalid),
+:root[data-has-background=true] .scheduled-history-row,
+:root[data-has-background=true] .remote-status-badge:not(.connected):not(.connecting):not(.error){background:var(--side-tint)}
+:root[data-has-background=true] .scheduled-preview-box.is-invalid{background:color-mix(in srgb,var(--danger) 8%,transparent)}
+:root[data-has-background=true] .appearance-code-preview{background:color-mix(in srgb,var(--code) 65%,transparent)}
+/* MCP 矩阵表格：未横向滚动时固定首末列保持透明融入半透明卡片；开始横向滚动后恢复实色底，避免底层勾选列文字透出重叠。 */
+:root[data-has-background=true] .mcp-table thead th{background:var(--side-tint)}
+:root[data-has-background=true] .mcp-table tbody .is-sticky-left,
+:root[data-has-background=true] .mcp-table tbody .is-sticky-right{background:transparent}
+@media(hover:hover) and (pointer:fine){
+  :root[data-has-background=true] .mcp-table tbody tr:hover td.is-sticky-left,
+  :root[data-has-background=true] .mcp-table tbody tr:hover td.is-sticky-right{background:var(--hover)}
+}
+:root[data-has-background=true] .mcp-table-scroll.is-scrolled-left .mcp-table thead .is-sticky-left,
+:root[data-has-background=true] .mcp-table-scroll.is-scrolled-right .mcp-table thead .is-sticky-right{background:color-mix(in srgb,var(--side) 76%,var(--bg))}
+:root[data-has-background=true] .mcp-table-scroll.is-scrolled-left .mcp-table tbody .is-sticky-left,
+:root[data-has-background=true] .mcp-table-scroll.is-scrolled-right .mcp-table tbody .is-sticky-right{background:var(--appearance-card-bg)}
+@media(hover:hover) and (pointer:fine){
+  :root[data-has-background=true] .mcp-table-scroll.is-scrolled-left .mcp-table tbody tr:hover td.is-sticky-left,
+  :root[data-has-background=true] .mcp-table-scroll.is-scrolled-right .mcp-table tbody tr:hover td.is-sticky-right{background:color-mix(in srgb,var(--hover) 100%,var(--appearance-card-bg))}
+}
+/* 移动端关联会话整页与独立工具整页覆盖底层页面，通过不透明 var(--bg) 遮挡底层并启用内部镜像底图；PC 右侧标签内工具页保持透明不重复绘制。 */
+:root[data-has-background=true] .workspace.related-session-view>.conversation>.remote-background-layer,
+:root[data-has-background=true] .session-tools-screen>.remote-background-layer{display:block}
+:root[data-has-background=true] .workspace-reader-view>.session-tools-screen>.remote-background-layer{display:none}
+@media(max-width:760px){
+  /* 窄屏与手机端会话栏作为固定抽屉覆盖聊天正文与遮罩：底层用 var(--bg) 阻隔正文透出，
+     内部按 -var(--main-nav-width) 对齐整窗 100vw 镜像底图并叠加 --side-tint，保持与桌面会话栏一致的视觉连续性。 */
+  :root[data-has-background=true] .sidebar{background:var(--bg);overflow:hidden}
+  :root[data-has-background=true] .sidebar::before{content:"";position:absolute;inset:0;background:var(--side-tint);pointer-events:none;z-index:-1}
+  :root[data-has-background=true] .sidebar>.remote-background-layer{display:block;top:0;left:calc(0px - var(--main-nav-width,0px));right:auto;width:100vw;height:100%;z-index:-2}
 }
