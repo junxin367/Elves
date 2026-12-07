@@ -63,6 +63,7 @@ const androidClickableSelector = [
 let lastAndroidHapticAt = -Infinity;
 let lastAndroidDragTickAt = -Infinity;
 let androidClickHapticFeedbackInstalled = false;
+let lastAndroidSystemBarsColor = "";
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -278,6 +279,21 @@ export function postPlatformMessage(type) {
   if (!messageTypes.has(type) || !isAndroidContainer()) return false;
   try {
     globalThis.ElvesAndroid.postMessage(JSON.stringify({ type }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function syncAndroidSystemBars(background) {
+  // 用户要求 Android 顶部状态栏与底部导航栏跟随当前主题背景色，避免深色主题顶部留白条干扰视觉与屏下光感器。
+  if (!isAndroidContainer() || typeof background !== "string") return false;
+  const color = background.trim().toLowerCase();
+  if (!/^#[0-9a-f]{6}$/.test(color)) return false;
+  if (lastAndroidSystemBarsColor === color) return true;
+  try {
+    globalThis.ElvesAndroid.postMessage(JSON.stringify({ type: "system-bars", background: color }));
+    lastAndroidSystemBarsColor = color;
     return true;
   } catch {
     return false;

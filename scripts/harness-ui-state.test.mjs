@@ -10806,7 +10806,7 @@ async function themeDiagnosticsHarness({ android = true, systemDark = false } = 
     subscribeAndroidAmbientLight: callback => { ambient = callback; }
   });
   h.load((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")));
-  h.load((sourceSection("const automaticThemeStab", "function set") + "\n" + sourceSection("let automaticThemeLu", "function set") + "\n" + sourceSection("let automaticThemeSh", "function set") + "\n" + sourceSection("function aut", "function mix") + "\n" + sourceSection("function applyAu", "function app")));
+  h.load((sourceSection("const automaticThemeStab", "function set") + "\n" + sourceSection("let automaticThemeLu", "function set") + "\n" + sourceSection("let automaticThemeLi", "function set") + "\n" + sourceSection("let automaticThemeSh", "function set") + "\n" + sourceSection("function aut", "function mix") + "\n" + sourceSection("function applyAu", "function app")));
   h.load(sourceSection("setInterval(() => {\n    applyAutomaticAppearance(true);", "\n}\n"));
   return {
     ...h, appearance: h.context.appearance, hour: value => { hour = value; },
@@ -10856,20 +10856,22 @@ test("主题切换保留前后真实光照及年龄，延迟采证不会提前�
   assert.equal([...h.timers.values()].filter(timer => !timer.interval).length, 0);
 });
 
-test("自动主题使用20:00至次日08:00夜间范围，默认9/10lux滞回并保留候选取消规则", async () => {
+test("自动主题使用21:00至次日08:00夜间范围，默认9/10lux滞回并保留候选取消规则", async () => {
   const h = await themeDiagnosticsHarness();
-  for (const hour of [7, 8, 19, 20, 21]) {
+  for (const hour of [7, 8, 19, 20, 21, 22]) {
     h.hour(hour);
     for (const lux of [null, 0, 9, 9.01, 9.99, 10, 35, 100]) {
       h.context.ambientLightStatus = { supported: lux !== null, lux };
       for (const current of ["light", "dark"]) {
-        const expected = hour >= 8 && hour < 20 ? "light"
+        const expected = hour >= 8 && hour < 21 ? "light"
           : lux === null || lux <= 9 ? "dark" : lux >= 10 ? "light" : current;
         assert.equal(h.context.automaticAppearanceTheme(undefined, current), expected);
       }
     }
   }
-  h.hour(20); h.sensor(5); h.advance(3000); h.sensor(50);
+  h.hour(20); h.sensor(0); h.advance(5000); h.sensor(0);
+  assert.equal(h.appearance.theme, "light", "21:00 前即使光线为 0 lux 也不得切深色");
+  h.hour(21); h.sensor(5); h.advance(3000); h.sensor(50);
   assert.equal(h.appearance.theme, "light");
   assert.equal(h.logs.find(event => event.fields.decision === "cancelled").fields.durationMs, 3000);
   const browser = await themeDiagnosticsHarness({ android: false, systemDark: false });
@@ -10983,6 +10985,62 @@ test("自动主题校准排除切换前缓存，三秒后环境变化不再归�
     assert.equal(h.appearance.theme, "light", action);
     assert.equal(h.logs.at(-1).fields.themeLuxShift, 0, action);
   }
+});
+
+test("自动主题支持深色切浅色白屏压低双向补偿，读数归零仍可切深色且单次偏移受20lux上限保护", async () => {
+  const h = await themeDiagnosticsHarness();
+  h.appearance.theme = "dark";
+  h.appearance.automaticThemeLightLux = 12;
+  h.sensor(13.97); h.advance(5000); h.sensor(13.97);
+  assert.equal(h.appearance.theme, "light", "深色下 13.97 lux 满 5 秒应切到浅色");
+  // 模拟屏下白屏过扣：切浅色 2 秒后读数从 13.97 压低至 3.74（非零）
+  h.advance(2000); h.sensor(3.74);
+  const lightCalibration = h.logs.filter(event => event.name === "theme.calibration").at(-1);
+  assert.ok(lightCalibration, "切浅色后的白屏压低应记录 theme.calibration");
+  assert.equal(Number(lightCalibration.fields.themeLuxShift.toFixed(2)), -10.23);
+  for (let sample = 0; sample < 6; sample++) {
+    h.advance(2000); h.sensor(3.51);
+  }
+  assert.equal(h.appearance.theme, "light", "补回 10.23 lux 压低量后 3.51 -> 13.74 > 10，不得在灯光下反弹回深色");
+  // 真正关灯读数跌至 0（饱和截断）时不能继续加回压低量，须在 5 秒后切回深色
+  h.advance(2000); h.sensor(0);
+  h.advance(4999); h.sensor(0);
+  assert.equal(h.appearance.theme, "light");
+  h.advance(1); h.sensor(0);
+  assert.equal(h.appearance.theme, "dark", "读数归零时必须允许切回深色");
+
+  // 验证切深色后手移开/开灯引起的大幅上升（如 4.89 -> 35.12）受 20 lux 上限约束
+  const capped = await themeDiagnosticsHarness();
+  capped.appearance.automaticThemeLightLux = 12;
+  capped.sensor(4.89); capped.advance(5000); capped.sensor(4.89);
+  assert.equal(capped.appearance.theme, "dark");
+  capped.advance(1000); capped.sensor(35.12);
+  const darkCalibration = capped.logs.filter(event => event.name === "theme.calibration").at(-1);
+  assert.equal(darkCalibration.fields.themeLuxShift, 20, "正向偏移上限应收敛为 20 lux");
+  assert.equal(darkCalibration.fields.effectiveLightLux, 32, "35.12 应大于 12 + 20，不应锁死深色");
+  capped.advance(5000); capped.sensor(35.12);
+  assert.equal(capped.appearance.theme, "light");
+});
+
+test("Android 主容器主题变更通过 system-bars 桥接同步状态栏与导航栏背景色并去重", () => {
+  const posted = [];
+  const context = vm.createContext({
+    ElvesAndroid: { postMessage: message => { posted.push(JSON.parse(message)); } }
+  });
+  context.globalThis = context;
+  vm.runInContext(platform.replace(/^export /gm, ""), context);
+  assert.equal(context.syncAndroidSystemBars("#222222"), true);
+  assert.equal(context.syncAndroidSystemBars("#222222"), true, "同色重复调用应去重不重复发桥消息");
+  assert.equal(context.syncAndroidSystemBars("#FFFFFF"), true);
+  assert.equal(context.syncAndroidSystemBars("rgb(0,0,0)"), false, "非法色值不得发往原生");
+  assert.deepEqual(posted, [
+    { type: "system-bars", background: "#222222" },
+    { type: "system-bars", background: "#ffffff" },
+  ]);
+  const desktopContext = vm.createContext({});
+  desktopContext.globalThis = desktopContext;
+  vm.runInContext(platform.replace(/^export /gm, ""), desktopContext);
+  assert.equal(desktopContext.syncAndroidSystemBars("#222222"), false, "非 Android 容器不得发送 system-bars");
 });
 
 test("光照滑块仅在自动主题下显示，5至40可保存并在切换模式后保留", async () => {

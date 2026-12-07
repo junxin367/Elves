@@ -504,7 +504,7 @@ fn field(key: &str, value: &Value) -> Option<Value> {
             .as_i64()
             .filter(|value| (-1000..=1000).contains(value))
             .map(Value::from),
-        "durationMs" | "lux" | "previousLux" | "effectiveLightLux" => value
+        "durationMs" | "lux" | "rawLux" | "previousLux" | "effectiveLightLux" => value
             .as_f64()
             .filter(|number| {
                 number.is_finite() && *number >= 0.0 && *number <= MAX_JSON_INTEGER as f64
@@ -542,6 +542,10 @@ fn field(key: &str, value: &Value) -> Option<Value> {
         "count" => value
             .as_u64()
             .filter(|value| *value <= 10_000)
+            .map(Value::from),
+        "sensorCount" => value
+            .as_u64()
+            .filter(|value| *value <= 64)
             .map(Value::from),
         "timezoneOffsetMinutes" => value
             .as_i64()
@@ -658,6 +662,7 @@ fn sanitize_bundle(value: &Value) -> Result<Value, ApiError> {
                             | "height"
                             // 用户要求从上报还原切换光照；名称与值校验必须同时放行，不能只扩展 field()。
                             | "lux"
+                            | "rawLux"
                             | "previousLux"
                             | "lightLux"
                             | "darkLux"
@@ -671,6 +676,7 @@ fn sanitize_bundle(value: &Value) -> Result<Value, ApiError> {
                             | "supported"
                             | "registered"
                             | "count"
+                            | "sensorCount"
                             | "theme"
                             | "previousTheme"
                             | "targetTheme"
@@ -1467,7 +1473,7 @@ mod tests {
         assert_eq!(clean["events"][1], input["events"][1]);
         assert_eq!(clean["events"][2], input["events"][2]);
         assert_eq!(sanitize_bundle(&clean).unwrap(), clean);
-        for key in ["lux", "previousLux", "effectiveLightLux"] {
+        for key in ["lux", "rawLux", "previousLux", "effectiveLightLux"] {
             for valid in [0.0, 9.99, 10.01, 44.99, 45.125, MAX_JSON_INTEGER as f64] {
                 assert_eq!(field(key, &json!(valid)), Some(json!(valid)));
             }
@@ -1499,6 +1505,7 @@ mod tests {
             ("localHour", 0, 23),
             ("timezoneOffsetMinutes", -840, 840),
             ("count", 0, 10_000),
+            ("sensorCount", 0, 64),
             ("lightLux", 0, 40),
             ("darkLux", 0, 40),
         ] {

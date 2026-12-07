@@ -1,12 +1,12 @@
 // 外观应用：把主题、字体与背景应用到页面，自动主题的光感切换与设置挂载，以及外观启动；外观状态、默认值与背景存储在 theme.js。
 
-import { isAndroidContainer, subscribeAndroidAmbientLight } from "../../platform.js";
+import { isAndroidContainer, subscribeAndroidAmbientLight, syncAndroidSystemBars } from "../../platform.js";
 import { $, element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import {
   ambientLightStatus, appearance, appearanceButtonColor, appearanceThemeColors,
   automaticAppearanceTheme, automaticThemeAtNight,
-  automaticThemeCandidate, automaticThemeLightLuxMax, automaticThemeLightLuxMin,
+  automaticThemeCandidate, automaticThemeLightDrop, automaticThemeLightLuxMax, automaticThemeLightLuxMin,
   automaticThemeLuxShift, automaticThemeShiftProbe, automaticThemeStableMs,
   beginThemeDiagnosticTransition, builtinThemesLoaded, clearThemeDiagnosticTimers,
   consumeRepairedThemeFallback, currentAutomaticThemeLightLux, currentFileReadingFontSize, defaultCodeFont, defaultUiFont,
@@ -14,8 +14,8 @@ import {
   localAppearance, observeAutomaticThemeShift, observeThemeLight, readAppearance,
   readRemoteBackground, reconcileAppearanceWithThemes, recordThemeDiagnostic, remoteBackground,
   remoteBackgroundDataPattern, remoteBackgroundOperation, resetAutomaticThemeCompensation,
-  setAmbientLightStatus, setAppearance, setAutomaticThemeCandidate, setAutomaticThemeLuxShift,
-  setAutomaticThemeShiftProbe, setRemoteBackground, setRemoteBackgroundError,
+  setAmbientLightStatus, setAppearance, setAutomaticThemeCandidate, setAutomaticThemeLightDrop,
+  setAutomaticThemeLuxShift, setAutomaticThemeShiftProbe, setRemoteBackground, setRemoteBackgroundError,
   setRemoteBackgroundOperation, syncAppearanceThemeControls
 } from "./theme.js";
 import { refitComposerMenus } from "../composer/composer-menus.js";
@@ -131,7 +131,7 @@ function applyAutomaticAppearance(save = false, { immediate = false, reason = "t
   const android = isAndroidContainer();
   // 用户要求 PC 端与独立 Harness 网页按系统颜色即时切换自动主题，仅 Android App 使用时间、光照偏移补偿与 5 秒稳定防抖。
   const night = android && automaticThemeAtNight();
-  if (!night && (automaticThemeShiftProbe || automaticThemeLuxShift)) resetAutomaticThemeCompensation();
+  if (!night && (automaticThemeShiftProbe || automaticThemeLuxShift || automaticThemeLightDrop)) resetAutomaticThemeCompensation();
   if (android) observeAutomaticThemeShift(now, reason);
   const next = automaticAppearanceTheme();
   if (next === appearance.theme) {
@@ -157,8 +157,14 @@ function applyAutomaticAppearance(save = false, { immediate = false, reason = "t
   appearance.theme = next;
   if (android && night && next === "dark" && previousTheme === "light") {
     setAutomaticThemeLuxShift(0);
+    setAutomaticThemeLightDrop(0);
     setAutomaticThemeShiftProbe(ambientLightStatus.supported && Number.isFinite(ambientLightStatus.lux)
-      ? { lux: ambientLightStatus.lux, since: now, observed: false } : null);
+      ? { target: "dark", lux: ambientLightStatus.lux, since: now, observed: false } : null);
+  } else if (android && night && next === "light" && previousTheme === "dark") {
+    setAutomaticThemeLuxShift(0);
+    setAutomaticThemeLightDrop(0);
+    setAutomaticThemeShiftProbe(ambientLightStatus.supported && Number.isFinite(ambientLightStatus.lux)
+      ? { target: "light", lux: ambientLightStatus.lux, since: now, observed: false } : null);
   }
   applyAppearance(save);
   syncAppearanceThemeControls?.();
@@ -266,6 +272,7 @@ export function applyAppearance(save = false) {
   for (const [name, value] of Object.entries(values)) root.style.setProperty(`--${name}`, value);
   if (themeChanged || appearanceTransition) settleAppearanceTransition(root);
   $('meta[name="theme-color"]')?.setAttribute("content", background);
+  if (typeof syncAndroidSystemBars === "function") syncAndroidSystemBars(background);
   syncRemoteBackground();
   if (save) {
     try { localStorage.setItem("elves-web-appearance", JSON.stringify(localAppearance())); }
@@ -301,6 +308,7 @@ export function startAppearance() {
     const root = document.documentElement;
     root.dataset.theme = appearance.theme;
     root.style.colorScheme = appearance.theme;
+    if (typeof syncAndroidSystemBars === "function") syncAndroidSystemBars(appearance.colors[appearance.theme]?.background);
   } else {
     applyAppearance(consumeRepairedThemeFallback());
   }

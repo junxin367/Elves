@@ -6,6 +6,7 @@ import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
+import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
@@ -20,6 +21,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsetsController;
 import android.webkit.CookieManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.RenderProcessGoneDetail;
@@ -167,12 +169,49 @@ public final class MainActivity extends Activity {
     }
 
     private void configureWindow() {
+        applySystemBars(getColor(R.color.login_background));
+    }
+
+    private void resetSystemBars() {
+        applySystemBars(getColor(R.color.login_background));
+    }
+
+    // 用户要求 Android 顶部状态栏与底部导航栏跟随当前主题底色，避免深色主题顶部残留纯白条影响视觉与屏下光线传感器读数。
+    @SuppressWarnings("deprecation")
+    private void applySystemBars(int background) {
         Window window = getWindow();
-        window.setStatusBarColor(getColor(R.color.login_background));
-        window.setNavigationBarColor(getColor(R.color.login_background));
-        window.getDecorView().setSystemUiVisibility(
-            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-        );
+        window.setStatusBarColor(background);
+        window.setNavigationBarColor(background);
+        View decor = window.getDecorView();
+        decor.setBackgroundColor(background);
+        if (root != null) {
+            root.setBackgroundColor(background);
+        }
+        boolean light = Color.red(background) * 299 + Color.green(background) * 587
+            + Color.blue(background) * 114 > 128000;
+        boolean appliedByInsetsController = false;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(light ? mask : 0, mask);
+                appliedByInsetsController = true;
+            }
+        }
+        if (!appliedByInsetsController) {
+            decor.setSystemUiVisibility(light
+                ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                : 0);
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.setNavigationBarContrastEnforced(false);
+        }
+    }
+
+    private static boolean validSystemBars(JSONObject payload) {
+        return payload.length() == 2
+            && payload.optString("background").matches("#[0-9a-fA-F]{6}");
     }
 
     private void showLogin(String message) {
@@ -193,6 +232,7 @@ public final class MainActivity extends Activity {
         snapshot = null;
         resourceStatus = null;
         root.removeAllViews();
+        resetSystemBars();
         root.addView(buildLoginView(message), matchParent());
     }
 
@@ -530,6 +570,7 @@ public final class MainActivity extends Activity {
         destroyWebView();
         snapshot = null;
         root.removeAllViews();
+        resetSystemBars();
 
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
@@ -779,6 +820,8 @@ public final class MainActivity extends Activity {
                         if (!DiagnosticsPolicy.isValidRequest(payload)) return;
                     } else if ("browser-open".equals(type)) {
                         if (!validBrowserOpen(payload)) return;
+                    } else if ("system-bars".equals(type)) {
+                        if (!validSystemBars(payload)) return;
                     } else if (!NotificationSettings.isRequestType(type) && payload.length() != 1) {
                         return;
                     }
@@ -820,6 +863,12 @@ public final class MainActivity extends Activity {
                         );
                     } else if ("browser-open".equals(type)) {
                         openBrowser(payload, replyProxy);
+                    } else if ("system-bars".equals(type)) {
+                        try {
+                            applySystemBars(Color.parseColor(payload.getString("background")));
+                        } catch (JSONException | IllegalArgumentException ignored) {
+                            // Background hex is already validated by validSystemBars.
+                        }
                     } else if ("app-info".equals(type)) {
                         try {
                             replyProxy.postMessage(new JSONObject()

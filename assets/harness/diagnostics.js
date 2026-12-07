@@ -84,7 +84,7 @@ function safeFields(value) {
   for (const [key, field] of Object.entries(value || {})) {
     if (key === "errorCode" && Number.isSafeInteger(field) && field >= -1000 && field <= 1000) result[key] = field;
     // 用户要求先记录真实光照再判断；保留 lux 小数，不把阈值附近的测量四舍五入成另一侧。
-    else if (["lux", "previousLux", "effectiveLightLux"].includes(key) && Number.isFinite(field) && field >= 0 && field <= Number.MAX_SAFE_INTEGER)
+    else if (["lux", "rawLux", "previousLux", "effectiveLightLux"].includes(key) && Number.isFinite(field) && field >= 0 && field <= Number.MAX_SAFE_INTEGER)
       result[key] = field;
     // 自动主题诊断补齐原阈值、实测偏移和有效阈值；有符号小数边界须与 Android、服务端同步。
     else if (key === "themeLuxShift" && Number.isFinite(field) && Math.abs(field) <= Number.MAX_SAFE_INTEGER)
@@ -94,6 +94,7 @@ function safeFields(value) {
     else if (key === "localHour" && Number.isInteger(field) && field >= 0 && field <= 23) result[key] = field;
     else if (key === "timezoneOffsetMinutes" && Number.isInteger(field) && field >= -840 && field <= 840) result[key] = field;
     else if (key === "count" && Number.isSafeInteger(field) && field >= 0 && field <= 10000) result[key] = field;
+    else if (key === "sensorCount" && Number.isSafeInteger(field) && field >= 0 && field <= 64) result[key] = field;
     else if (["closeCode", "delayMs", "backgroundMs", "attempt"].includes(key)) {
       const maximum = { closeCode: 65535, delayMs: 86400000, backgroundMs: Number.MAX_SAFE_INTEGER, attempt: 10000 }[key];
       if (Number.isSafeInteger(field) && field >= 0 && field <= maximum) result[key] = field;

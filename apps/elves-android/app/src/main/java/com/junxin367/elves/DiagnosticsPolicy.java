@@ -132,7 +132,7 @@ final class DiagnosticsPolicy {
 
     private static boolean validField(String key, Object value) {
         // 主题诊断须与网页、电脑端同步；只允许光照与固定枚举，不放开任意消息或设备信息。
-        if ("lux".equals(key) || "previousLux".equals(key) || "effectiveLightLux".equals(key)) {
+        if ("lux".equals(key) || "rawLux".equals(key) || "previousLux".equals(key) || "effectiveLightLux".equals(key)) {
             if (!(value instanceof Number)) return false;
             double number = ((Number) value).doubleValue();
             return Double.isFinite(number) && number >= 0 && number <= 9_007_199_254_740_991d;
@@ -172,7 +172,7 @@ final class DiagnosticsPolicy {
                 && state >= 0 && state <= 4;
         }
         if (set("status", "durationMs", "bytes", "sdk", "generation", "expectedBytes",
-            "loadedBytes", "line", "width", "height", "count", "port", "closeCode",
+            "loadedBytes", "line", "width", "height", "count", "sensorCount", "port", "closeCode",
             "delayMs", "backgroundMs", "attempt",
             "draftChars", "attachmentCount", "stableMs", "sampleAgeMs", "themeSequence").contains(key)) {
             if (!(value instanceof Number)) {
@@ -190,6 +190,7 @@ final class DiagnosticsPolicy {
             }
             if ("port".equals(key)) return number >= 1 && number <= 65_535;
             if ("count".equals(key)) return number <= 10_000;
+            if ("sensorCount".equals(key)) return number <= 64;
             if ("closeCode".equals(key)) return number <= 65_535;
             if ("delayMs".equals(key)) return number <= 86_400_000;
             if ("attempt".equals(key)) return number <= 10_000;

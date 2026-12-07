@@ -404,43 +404,62 @@ export function readRemoteBackgroundFile(file) {
 }
 export const automaticThemeStableMs = 5000;
 const automaticThemeDarkLux = 10;
-// 用户要求按切换前后光照变化补偿，从第一次切深色就处理，不等待往返次数、不改写用户阈值。
-// 原生光照节流为 2 秒；切深色后只在 3 秒内估计界面引起的偏移，之后真实环境变化仍稳定 5 秒判断。
+// 用户要求按切换前后光照变化双向补偿，从第一次切换就处理，不等待往返次数、不改写用户阈值。
+// 原生光照节流为 2 秒；切深色/切浅色后均只在 3 秒内估计界面引起的偏移，之后真实环境变化仍稳定 5 秒判断；
+// 单次正向屏幕补偿上限 20 lux（覆盖实测 8～14 lux 屏下过扣，避免手移开或开灯造成的大幅真实环境变化把阈值锁死）。
 const automaticThemeShiftWindowMs = 3000;
+const automaticThemeShiftMaxLux = 20;
 export let automaticThemeCandidate = null;
 export function setAutomaticThemeCandidate(value) { return automaticThemeCandidate = value; }
 export let automaticThemeLuxShift = 0;
 export function setAutomaticThemeLuxShift(value) { return automaticThemeLuxShift = value; }
+export let automaticThemeLightDrop = 0;
+export function setAutomaticThemeLightDrop(value) { return automaticThemeLightDrop = value; }
 export let automaticThemeShiftProbe = null;
 export function setAutomaticThemeShiftProbe(value) { return automaticThemeShiftProbe = value; }
 function automaticThemeThresholds() {
   const lightLux = currentAutomaticThemeLightLux();
-  // 深色采样按实测偏移还原到切换前的光照基准；浅色仍用原读数，阈值设置保持 5～40 lux。
+  // 深色采样按实测偏移还原到切换前基准；浅色非零采样在判定时补回白屏压低量，阈值设置保持 5～40 lux。
   return { lightLux, darkLux: Math.min(automaticThemeDarkLux, lightLux - 1),
     effectiveLightLux: lightLux + (appearance.theme === "dark" ? automaticThemeLuxShift : 0) };
 }
 export function resetAutomaticThemeCompensation() {
   automaticThemeCandidate = null;
   automaticThemeLuxShift = 0;
+  automaticThemeLightDrop = 0;
   automaticThemeShiftProbe = null;
 }
 export function automaticThemeAtNight(date = new Date()) {
-  // 用户要求夜间按设备本地时间从 20:00（含）到次日 08:00（不含）；白天不保留夜间采样补偿。
+  // 用户要求夜间按设备本地时间从 21:00（含）到次日 08:00（不含），21:00 前不按光照切换深色；白天不保留夜间采样补偿。
   const hour = date.getHours();
-  return hour < 8 || hour >= 20;
+  return hour < 8 || hour >= 21;
 }
 export function observeAutomaticThemeShift(now, reason) {
   const probe = automaticThemeShiftProbe;
   if (!probe) return;
   const durationMs = Math.max(0, now - probe.since);
-  if (appearance.theme !== "dark" || durationMs > automaticThemeShiftWindowMs) {
+  const expectedTheme = probe.target === "light" ? "light" : "dark";
+  if (appearance.theme !== expectedTheme || durationMs > automaticThemeShiftWindowMs) {
     automaticThemeShiftProbe = null;
     return;
   }
   if (reason !== "sensor" || !ambientLightStatus.supported || !Number.isFinite(ambientLightStatus.lux)) return;
   // 有采样年龄时排除切换前的缓存；旧 APK 未提供年龄时沿用真实传感器回调，不伪造采样时间。
   if (Number.isFinite(ambientLightStatus.sampleAgeMs) && ambientLightStatus.sampleAgeMs > durationMs) return;
-  const shift = ambientLightStatus.lux - probe.lux;
+  if (expectedTheme === "light") {
+    // 切浅色后若读数因屏下白屏扣光骤降但仍 > 0（未饱和归零），记录压低量供浅色态还原；
+    // 若读数直接跌至 0（饱和截断），不盲目补偿，避免真正关灯时卡死浅色。
+    const drop = ambientLightStatus.lux > 0
+      ? Math.min(automaticThemeShiftMaxLux, Math.max(0, probe.lux - ambientLightStatus.lux))
+      : 0;
+    if (probe.observed && drop === automaticThemeLightDrop) return;
+    probe.observed = true;
+    automaticThemeLightDrop = drop;
+    recordThemeDiagnostic("theme.calibration", { reason, phase: "after", previousLux: probe.lux, durationMs });
+    return;
+  }
+  const rawShift = ambientLightStatus.lux - probe.lux;
+  const shift = rawShift > 0 ? Math.min(automaticThemeShiftMaxLux, rawShift) : rawShift;
   if (probe.observed && shift === automaticThemeLuxShift) return;
   probe.observed = true;
   automaticThemeLuxShift = shift;
@@ -457,7 +476,8 @@ function themeDiagnosticFields(extra = {}, sample = themeLightSamples.at(-1)) {
   const date = new Date();
   return {
     theme: appearance.theme, themeMode: appearance.themeMode, themeSequence: themeDiagnosticSequence,
-    ...automaticThemeThresholds(), themeLuxShift: automaticThemeLuxShift,
+    ...automaticThemeThresholds(),
+    themeLuxShift: appearance.theme === "dark" ? automaticThemeLuxShift : (automaticThemeLightDrop > 0 ? -automaticThemeLightDrop : 0),
     supported: sample?.supported ?? ambientLightStatus.supported,
     lux: sample ? sample.lux : ambientLightStatus.lux,
     previousLux: sample?.previousLux,
@@ -518,7 +538,14 @@ export function automaticAppearanceTheme(date = new Date(), currentTheme = appea
   if (automaticThemeAtNight(date)) {
     if (!ambientLightStatus.supported || ambientLightStatus.lux === null) return "dark";
     const { lightLux, darkLux } = automaticThemeThresholds();
-    const lux = Math.max(0, ambientLightStatus.lux - (currentTheme === "dark" ? automaticThemeLuxShift : 0));
+    let lux = ambientLightStatus.lux;
+    if (currentTheme === "dark") {
+      lux = Math.max(0, lux - automaticThemeLuxShift);
+    } else if (currentTheme === "light" && lux > 0 && automaticThemeLightDrop > 0) {
+      // 浅色非零读数补回切浅色后实测的白屏压低量，避免室内灯光下刚切浅色就误弹回深色；
+      // 读数跌至 0（饱和暗区）时直接按 0 判定，确保关灯仍可切回深色。
+      lux += automaticThemeLightDrop;
+    }
     if (lux <= darkLux) return "dark";
     if (lux >= lightLux) return "light";
   } else return "light";
