@@ -49088,3 +49088,50 @@ test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式
   assert.match(scheduledTasksJs, /syncStateStage\(list, active\)/);
   assert.match(managementAppTsx, /className=\{initialized \? "screen" : "screen ui-state-stage"\}/);
 });
+
+test("子智能体内置图标扩展为 12 套独立几何 SVG 与 12 色变体，同名映射稳定且新增色在浅深背景满足非文本 3:1", async () => {
+  const [{ appearanceContrastRatio }, subagentSource, styleCss] = await Promise.all([
+    import("../assets/harness/features/appearance/theme.js"),
+    readFile(new URL("../assets/harness/features/messages/subagents.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+  const makeIconNode = (tag, className = "") => ({
+    tagName: tag.toUpperCase(),
+    className,
+    dataset: {},
+    attrs: {},
+    innerHTML: "",
+    setAttribute(name, value) { this.attrs[name] = String(value); },
+  });
+  const ctx = rawVm.createContext({ Array, Math, String, element: makeIconNode });
+  const fnSlice = subagentSource.slice(
+    subagentSource.indexOf("function subagentIcon("),
+    subagentSource.indexOf("export function renderSubagentItem(")
+  ).replace(/\bexport\s+/g, "");
+  rawVm.runInContext(fnSlice, ctx);
+
+  const byVariant = new Map();
+  for (let index = 0; index < 400 && byVariant.size < 12; index += 1) {
+    const node = ctx.createSubagentIcon(`subagent-role-${index}`);
+    const variant = Number(node.dataset.variant);
+    assert.ok(Number.isInteger(variant) && variant >= 0 && variant < 12, `变体索引应落在 0..11，实测 ${variant}`);
+    assert.match(node.innerHTML, /^<svg viewBox="0 0 20 20"[^>]*>.+<\/svg>$/);
+    if (!byVariant.has(variant)) byVariant.set(variant, node.innerHTML);
+  }
+  assert.equal(byVariant.size, 12, "应能完整命中 0～11 共 12 个子智能体图标变体");
+  assert.equal(new Set(byVariant.values()).size, 12, "12 个子智能体图标变体的 SVG 图形应互不重复");
+  const repeatA = ctx.createSubagentIcon("Codebase Researcher");
+  const repeatB = ctx.createSubagentIcon("Codebase Researcher");
+  assert.equal(repeatA.dataset.variant, repeatB.dataset.variant, "同名子智能体哈希变体应稳定一致");
+  assert.equal(repeatA.innerHTML, repeatB.innerHTML, "同名子智能体渲染的 SVG 应完全一致");
+
+  for (let variant = 0; variant < 12; variant += 1) {
+    const match = styleCss.match(new RegExp(`\\.subagent-icon\\[data-variant="${variant}"\\]\\{color:(#[0-9a-f]{6})\\}`, "i"));
+    assert.ok(match, `style.css 应定义 .subagent-icon[data-variant="${variant}"] 配色`);
+    if (variant >= 6) {
+      const hex = match[1];
+      assert.ok(appearanceContrastRatio(hex, "#f5f5f5") >= 3, `新增子智能体色 variant=${variant} (${hex}) 在浅色侧栏上应 >= 3:1`);
+      assert.ok(appearanceContrastRatio(hex, "#222222") >= 3, `新增子智能体色 variant=${variant} (${hex}) 在深色背景上应 >= 3:1`);
+    }
+  }
+});

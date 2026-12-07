@@ -107,6 +107,8 @@ function subagentPresentation(item, running = false) {
   };
 }
 function subagentIcon(name) {
+  // 用户要求子智能体内置图标扩展为 12 套独立几何图形（对应 style.css .subagent-icon[data-variant="0"~"11"] 12 色），
+  // 按显示名称 FNV-1a 哈希稳定映射，保持正文卡片、关联菜单与子智能体列表同源一致。
   const shapes = [
     '<circle cx="10" cy="5" r="3"/><circle cx="14.33" cy="7.5" r="3"/><circle cx="14.33" cy="12.5" r="3"/><circle cx="10" cy="15" r="3"/><circle cx="5.67" cy="12.5" r="3"/><circle cx="5.67" cy="7.5" r="3"/><circle cx="10" cy="10" r="3"/>',
     '<path d="M10 10C3 10 1 5 5 3 9 1 10 6 10 10ZM10 10C10 3 15 1 17 5 19 9 14 10 10 10ZM10 10C17 10 19 15 15 17 11 19 10 14 10 10ZM10 10C10 17 5 19 3 15 1 11 6 10 10 10Z"/>',
@@ -114,7 +116,13 @@ function subagentIcon(name) {
     '<path d="M10 2v16M2 10h16M4.35 4.35l11.3 11.3M4.35 15.65l11.3-11.3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
     '<path d="M10 2 18 10 10 18 2 10Z"/>',
     Array.from({ length: 16 }, (_, index) =>
-      `<path d="M10 2v5.5" transform="rotate(${index * 22.5} 10 10)"/>`).join("")
+      `<path d="M10 2v5.5" transform="rotate(${index * 22.5} 10 10)"/>`).join(""),
+    '<path d="M10 2 16.93 6v8L10 18 3.07 14V6Z"/>',
+    '<circle cx="10" cy="6.2" r="3.6"/><circle cx="6.7" cy="12.2" r="3.6"/><circle cx="13.3" cy="12.2" r="3.6"/>',
+    '<circle cx="10" cy="10" r="6.8" fill="none" stroke-width="2"/><circle cx="10" cy="10" r="2.6"/>',
+    '<path d="M10 1.8 12.1 6.3 17.1 5.9 14.2 10 17.1 14.1 12.1 13.7 10 18.2 7.9 13.7 2.9 14.1 5.8 10 2.9 5.9 7.9 6.3Z"/>',
+    '<rect x="7.5" y="2.2" width="5" height="15.6" rx="2.5"/><rect x="2.2" y="7.5" width="15.6" height="5" rx="2.5"/>',
+    '<circle cx="6.2" cy="6.2" r="2.8"/><circle cx="13.8" cy="6.2" r="2.8"/><circle cx="6.2" cy="13.8" r="2.8"/><circle cx="13.8" cy="13.8" r="2.8"/>'
   ];
   let hash = 2166136261;
   for (const character of name) {
