@@ -103,6 +103,7 @@ pub(super) async fn rewind_last_message(
     linux_cwd: &str,
     expected_text: &str,
     pty_ready: tokio::sync::oneshot::Sender<()>,
+    occupancy_lease: Option<super::OwnedSessionLease>,
 ) -> anyhow::Result<RewindOutcome> {
     ensure!(
         super::local_store::valid_native_id(native_id),
@@ -123,6 +124,7 @@ pub(super) async fn rewind_last_message(
             &linux_cwd,
             &expected_text,
             pty_ready,
+            occupancy_lease,
         )
     })
     .await
@@ -137,9 +139,17 @@ fn run_blocking(
     linux_cwd: &str,
     expected_text: &str,
     pty_ready: tokio::sync::oneshot::Sender<()>,
+    occupancy_lease: Option<super::OwnedSessionLease>,
 ) -> anyhow::Result<RewindOutcome> {
     let start_at = Instant::now();
-    let terminal = match RewindTerminal::start(config, thread_id, native_id, cwd, linux_cwd) {
+    let terminal = match RewindTerminal::start(
+        config,
+        thread_id,
+        native_id,
+        cwd,
+        linux_cwd,
+        occupancy_lease,
+    ) {
         Ok(terminal) => terminal,
         Err(err) => {
             // start 失败时直接丢弃 pty_ready，通知并行预热任务取消且不启动 agy acp 进程。
@@ -552,6 +562,9 @@ struct RewindTerminal {
     job: ProcessJob,
     /// 回退终端存活期间登记在 `agy_update` 里，`agy update` 看到它在运行就让路（见 `agy_update`）。
     _lease: super::agy_update::AgyProcessLease,
+    /// 回退终端（含 `ClearedToNewSession` 移交 `agy-rewind-cleanup` 后台线程优雅退出期间）的托管会话租约，
+    /// 放在结构体末尾以确保在 `RewindTerminal::drop` 终止并回收子进程后才释放，避免误报外部占用。
+    _occupancy_lease: Option<super::OwnedSessionLease>,
 }
 
 impl RewindTerminal {
@@ -561,6 +574,7 @@ impl RewindTerminal {
         native_id: &str,
         cwd: &str,
         linux_cwd: &str,
+        occupancy_lease: Option<super::OwnedSessionLease>,
     ) -> anyhow::Result<Self> {
         let lease = super::agy_update::lease(config);
         let directory = tempfile::Builder::new()
@@ -657,6 +671,7 @@ impl RewindTerminal {
             #[cfg(windows)]
             job,
             _lease: lease,
+            _occupancy_lease: occupancy_lease,
         })
     }
 

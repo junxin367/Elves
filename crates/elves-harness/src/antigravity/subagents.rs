@@ -2713,7 +2713,12 @@ impl Antigravity {
                 .await
                 .ok()
         } else {
-            local_store::wsl_session_occupancy(&config.distribution, &config.user, &native_ids).await
+            let mut out = BTreeMap::new();
+            for chunk in native_ids.chunks(128) {
+                let states = self.wsl_occupancy_detailed(config, chunk).await?;
+                out.extend(states.into_iter().map(|(id, hit)| (id, hit.is_some())));
+            }
+            Some(out)
         }
     }
 

@@ -235,27 +235,31 @@ impl Antigravity {
             if !idle || has_request || !quiet {
                 None
             } else {
-                let mut runtimes = self.runtimes.lock().await;
-                if runtimes
+                let instance_id = saved
+                    .conversations
                     .get(id)
-                    .is_some_and(|current| Arc::ptr_eq(current, &candidate.runtime))
-                {
-                    runtimes.remove(id)
-                } else {
-                    None
-                }
+                    .map(|c| c.config.instance_id())
+                    .unwrap_or_default();
+                let mut runtimes = self.runtimes.lock().await;
+                self.remove_runtime_with_closing_lease(
+                    &mut runtimes,
+                    id,
+                    &instance_id,
+                    Some(&candidate.runtime),
+                    "idle_reclaim",
+                )
             }
         };
-        let Some(runtime) = removed else {
+        let Some((runtime, closing_lease)) = removed else {
             return false;
         };
-        // 持有会话锁完成关闭：此时并发的发送会等待，之后发现没有进程再重新拉起。
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            runtime.client.session_close(&runtime.native_session_id),
+        // 在不可取消后台任务中持有关闭租约完成优雅退出：并发发送排队等待，并发侧栏/详情读请求按自身关闭期豁免，绝不误判为外部占用。
+        let _ = super::spawn_close_runtime_with_lease(
+            runtime,
+            closing_lease,
+            super::CloseRuntimeMode::SessionCloseThenGraceful(policy.graceful_wait),
         )
         .await;
-        runtime.client.close_gracefully(policy.graceful_wait).await;
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "harness.antigravity_runtime_reclaim",
             json!({
@@ -539,5 +543,437 @@ mod tests {
         assert_eq!(policy.idle_after, Duration::from_secs(300));
         assert_eq!(policy.max_per_instance, 8);
         assert_eq!(policy.background_pin_max, Duration::from_secs(4 * 60 * 60));
+    }
+
+    #[tokio::test]
+    async fn reclaim_closing_window_never_reports_external_occupancy_and_detects_real_external_after_exit() {
+        let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
+        initial_rt.client.close().await;
+        service.runtimes.lock().await.clear();
+
+        let gemini_dir = tempfile::tempdir().unwrap();
+        let gemini_root = gemini_dir.path().join(".gemini");
+        let presence_dir = gemini_root.join("antigravity-cli").join("presence");
+        let convs_dir = gemini_root.join("antigravity-cli").join("conversations");
+        std::fs::create_dir_all(&presence_dir).unwrap();
+        std::fs::create_dir_all(&convs_dir).unwrap();
+        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+
+        let native_id = "reclaim-window-native";
+        let thread_id = format!("antigravity-{native_id}");
+        let lock_path = presence_dir.join(format!("{native_id}.lock"));
+        let db_path = convs_dir.join(format!("{native_id}.db"));
+        std::fs::write(&lock_path, b"").unwrap();
+        std::fs::write(&db_path, b"sqlite-placeholder").unwrap();
+
+        // 模拟真实 agy acp：持有 conversations/<id>.db 句柄，收到 stdin EOF 后延迟 220ms 才落盘退出。
+        let mut command = crate::process::hidden_tokio_command("node");
+        command
+            .args([
+                "-e",
+                "const fs=require('fs'); const fd=fs.openSync(process.argv[1],'r+'); console.log(JSON.stringify({ready:true})); process.stdin.resume(); process.stdin.on('end', () => setTimeout(() => { fs.closeSync(fd); process.exit(0); }, 220));",
+                db_path.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
+        #[cfg(windows)]
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !super::super::local_store::is_local_session_occupied(&gemini_root, native_id) {
+                assert!(std::time::Instant::now() < deadline, "测试子进程应打开 .db 句柄");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let runtime = Arc::new(ActiveRuntime {
+            client,
+            native_session_id: native_id.into(),
+            receipt_source: None::<input_receipt::Source>,
+            initialize_result: json!(null),
+            supports_image: false,
+            supports_steering: false,
+            dangerously_skip_permissions: false,
+        });
+        let mut conv = service.saved.read_snapshot().conversations["antigravity-audit"].clone();
+        conv.id = thread_id.clone();
+        conv.native_id = native_id.into();
+        conv.config.distribution.clear();
+        conv.config.user.clear();
+        let inst_id = conv.config.instance_id();
+        service
+            .saved
+            .lock()
+            .await
+            .conversations
+            .insert(thread_id.clone(), conv.clone());
+        service
+            .runtimes
+            .lock()
+            .await
+            .insert(thread_id.clone(), runtime.clone());
+
+        let policy = ReclaimPolicy {
+            idle_after: Duration::ZERO,
+            graceful_wait: Duration::from_secs(3),
+            ..ReclaimPolicy::default()
+        };
+        let reclaim_service = service.clone();
+        let reclaim_task = tokio::spawn(async move { reclaim_service.reclaim_runtimes(&policy).await });
+
+        let mut saw_detached_closing_window = false;
+        while !reclaim_task.is_finished() {
+            let detached = !service.runtimes.lock().await.contains_key(&thread_id);
+            if detached {
+                saw_detached_closing_window = true;
+                assert_eq!(
+                    service
+                        .external_occupancy_for(None, &conv.config, native_id)
+                        .await,
+                    super::super::ExternalOccupancy::Occupied,
+                    "关闭窗口内无豁免的维护核对仍须 Fail-Closed 视为占用"
+                );
+            }
+            let detail = service.detail_authorized(&thread_id, None).await.unwrap();
+            assert_eq!(
+                detail["thread"]["externalWriter"], false,
+                "空闲回收关闭窗口内 detail_authorized 不得把自身退出中的 agy 误判为外部占用"
+            );
+            let mut sidebar = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
+            service
+                .merge_sidebar_instances(&mut sidebar, Some(&[inst_id.clone()]))
+                .await;
+            let row = sidebar["recent"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == thread_id)
+                .unwrap();
+            assert_eq!(
+                row["externalWriter"], false,
+                "空闲回收关闭窗口内 merge_sidebar_instances 不得把自身退出中的 agy 误判为外部占用"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(reclaim_task.await.unwrap(), 1);
+        assert!(
+            saw_detached_closing_window,
+            "测试应实际观测到已从 runtimes 摘除但子进程尚未退出的关闭窗口"
+        );
+
+        let log_dir = tempfile::tempdir().unwrap();
+        let log_path = log_dir.path().join("occupancy.jsonl");
+        let _log_guard = crate::diagnostic_log::test_log_guard(log_path.clone());
+        let free_detail = service.detail_authorized(&thread_id, None).await.unwrap();
+        assert_eq!(free_detail["thread"]["externalWriter"], false);
+
+        let ext_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        ext_lock.lock().unwrap();
+        let occupied_detail = service.detail_authorized(&thread_id, None).await.unwrap();
+        assert_eq!(occupied_detail["thread"]["externalWriter"], true);
+        let mut occupied_sidebar = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
+        service
+            .merge_sidebar_instances(&mut occupied_sidebar, Some(&[inst_id.clone()]))
+            .await;
+        let occupied_row = occupied_sidebar["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == thread_id)
+            .unwrap();
+        assert_eq!(occupied_row["externalWriter"], true);
+        let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            log_text.contains("harness.antigravity_external_occupancy")
+                && log_text.contains("\"hitKind\":\"presence_lock\""),
+            "真实外部占用命中时应写入结构化诊断日志，实际日志：{log_text}"
+        );
+        ext_lock.unlock().unwrap();
+        drop(ext_lock);
+
+        let recovered_detail = service.detail_authorized(&thread_id, None).await.unwrap();
+        assert_eq!(recovered_detail["thread"]["externalWriter"], false);
+    }
+
+    #[tokio::test]
+    async fn owned_session_lease_exempts_self_blocks_others_and_invalidates_read_cache() {
+        let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
+        initial_rt.client.close().await;
+        service.runtimes.lock().await.clear();
+
+        let gemini_dir = tempfile::tempdir().unwrap();
+        let gemini_root = gemini_dir.path().join(".gemini");
+        let presence_dir = gemini_root.join("antigravity-cli").join("presence");
+        std::fs::create_dir_all(&presence_dir).unwrap();
+        *service.test_gemini_root.lock().unwrap() = Some(gemini_root);
+
+        let native_id = "sync-lease-native";
+        let thread_id = format!("antigravity-{native_id}");
+        let lock_path = presence_dir.join(format!("{native_id}.lock"));
+        std::fs::write(&lock_path, b"").unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let mut conv = service.saved.read_snapshot().conversations["antigravity-audit"].clone();
+        conv.id = thread_id.clone();
+        conv.native_id = native_id.into();
+        conv.config.distribution.clear();
+        conv.config.user.clear();
+        let inst_id = conv.config.instance_id();
+        service
+            .saved
+            .lock()
+            .await
+            .conversations
+            .insert(thread_id.clone(), conv.clone());
+
+        service
+            .read_occupancy_cache
+            .lock()
+            .unwrap()
+            .insert((inst_id.clone(), native_id.into()), (std::time::Instant::now(), true));
+
+        let lease = service
+            .acquire_owned_session_lease(&inst_id, native_id, Some(&thread_id), "sync_discovered")
+            .unwrap();
+        assert!(
+            !service
+                .read_occupancy_cache
+                .lock()
+                .unwrap()
+                .contains_key(&(inst_id.clone(), native_id.into())),
+            "登记托管租约时须立即失效旧只读占用缓存"
+        );
+        assert_eq!(
+            service
+                .detail_authorized(&thread_id, None)
+                .await
+                .unwrap()["thread"]["externalWriter"],
+            false
+        );
+        let mut sidebar = json!({ "recent": [], "pinnedThreads": [], "projects": [] });
+        service
+            .merge_sidebar_instances(&mut sidebar, Some(&[inst_id.clone()]))
+            .await;
+        let row = sidebar["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == thread_id)
+            .unwrap();
+        assert_eq!(row["externalWriter"], false);
+
+        assert_eq!(
+            service
+                .external_occupancy_for(Some("antigravity-other"), &conv.config, native_id)
+                .await,
+            super::super::ExternalOccupancy::Occupied
+        );
+        assert_eq!(
+            service
+                .external_occupancy_for(None, &conv.config, native_id)
+                .await,
+            super::super::ExternalOccupancy::Occupied
+        );
+
+        service
+            .read_occupancy_cache
+            .lock()
+            .unwrap()
+            .insert((inst_id.clone(), native_id.into()), (std::time::Instant::now(), false));
+        drop(lease);
+        assert!(
+            !service
+                .read_occupancy_cache
+                .lock()
+                .unwrap()
+                .contains_key(&(inst_id.clone(), native_id.into())),
+            "释放托管租约时须立即失效只读占用缓存"
+        );
+        assert_eq!(
+            service
+                .detail_authorized(&thread_id, None)
+                .await
+                .unwrap()["thread"]["externalWriter"],
+            true
+        );
+
+        lock_file.unlock().unwrap();
+    }
+
+    #[tokio::test]
+    async fn wsl_read_occupancy_cache_never_overrides_live_runtime_or_cross_contaminates_threads() {
+        let (_dir, service, _auth, rt_a) = audit_fixture(QUIET_FIXTURE, false, false).await;
+        let mut conv_a = service.conversation("antigravity-audit").await.unwrap();
+        conv_a.config.distribution = "Ubuntu".into();
+        conv_a.config.user = "tester".into();
+        let inst_id = conv_a.config.instance_id();
+        assert!(!conv_a.config.is_local(), "测试会话须为 WSL 实例以覆盖 WSL 缓存路径");
+        let mut conv_b = conv_a.clone();
+        conv_b.id = "antigravity-audit-dup".into();
+        {
+            let mut saved = service.saved.lock().await;
+            saved.conversations.insert(conv_a.id.clone(), conv_a.clone());
+            saved.conversations.insert(conv_b.id.clone(), conv_b.clone());
+        }
+
+        service.read_occupancy_cache.lock().unwrap().insert(
+            (inst_id.clone(), conv_a.native_id.clone()),
+            (std::time::Instant::now(), true),
+        );
+        assert!(
+            !service.is_externally_occupied_for_read(&conv_a, "detail").await,
+            "实时活跃 runtime 必须优先于 WSL 只读缓存，不得把自身活跃会话标为占用"
+        );
+        service.read_occupancy_cache.lock().unwrap().clear();
+        assert!(
+            service.is_externally_occupied_for_read(&conv_b, "detail").await,
+            "同实例另一会话持有相同 native_id 时必须判定为 Occupied"
+        );
+        assert!(
+            !service
+                .read_occupancy_cache
+                .lock()
+                .unwrap()
+                .contains_key(&(inst_id.clone(), conv_a.native_id.clone())),
+            "other_runtime 命中不得写入共享 read_occupancy_cache"
+        );
+
+        let epoch0 = service
+            .read_occupancy_cache_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let lease = service
+            .acquire_owned_session_lease(&inst_id, &conv_a.native_id, Some(&conv_a.id), "test")
+            .unwrap();
+        let epoch1 = service
+            .read_occupancy_cache_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert!(epoch1 > epoch0, "登记租约必须推进缓存代次");
+        drop(lease);
+        let epoch2 = service
+            .read_occupancy_cache_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert!(epoch2 > epoch1, "释放租约必须推进缓存代次");
+
+        rt_a.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_close_future_keeps_closing_lease_until_child_exits() {
+        let (_dir, service, _auth, initial_rt) = audit_fixture(QUIET_FIXTURE, false, false).await;
+        initial_rt.client.close().await;
+        service.runtimes.lock().await.clear();
+
+        let gemini_dir = tempfile::tempdir().unwrap();
+        let gemini_root = gemini_dir.path().join(".gemini");
+        let convs_dir = gemini_root.join("antigravity-cli").join("conversations");
+        std::fs::create_dir_all(&convs_dir).unwrap();
+        *service.test_gemini_root.lock().unwrap() = Some(gemini_root.clone());
+
+        let native_id = "cancel-close-native";
+        let thread_id = format!("antigravity-{native_id}");
+        let db_path = convs_dir.join(format!("{native_id}.db"));
+        std::fs::write(&db_path, b"sqlite-placeholder").unwrap();
+
+        let mut command = crate::process::hidden_tokio_command("node");
+        command
+            .args([
+                "-e",
+                "const fs=require('fs'), rl=require('readline'); const fd=fs.openSync(process.argv[1],'r+'); console.log(JSON.stringify({ready:true})); rl.createInterface({input:process.stdin}).on('line',l=>{try{const q=JSON.parse(l); if(q.id!=null) console.log(JSON.stringify({id:q.id,result:{}}));}catch{}}); process.stdin.on('end', () => setTimeout(() => { fs.closeSync(fd); process.exit(0); }, 200));",
+                db_path.to_str().unwrap(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let (client, _channels) = AcpClient::spawn_command(command).await.unwrap();
+        #[cfg(windows)]
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !super::super::local_store::is_local_session_occupied(&gemini_root, native_id) {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let runtime = Arc::new(ActiveRuntime {
+            client,
+            native_session_id: native_id.into(),
+            receipt_source: None::<input_receipt::Source>,
+            initialize_result: json!(null),
+            supports_image: false,
+            supports_steering: false,
+            dangerously_skip_permissions: false,
+        });
+        let mut conv = service.saved.read_snapshot().conversations["antigravity-audit"].clone();
+        conv.id = thread_id.clone();
+        conv.native_id = native_id.into();
+        conv.config.distribution.clear();
+        conv.config.user.clear();
+        let inst_id = conv.config.instance_id();
+        service
+            .saved
+            .lock()
+            .await
+            .conversations
+            .insert(thread_id.clone(), conv.clone());
+        service
+            .runtimes
+            .lock()
+            .await
+            .insert(thread_id.clone(), runtime.clone());
+
+        let (rt, lease) = {
+            let mut runtimes = service.runtimes.lock().await;
+            service
+                .remove_runtime_with_closing_lease(
+                    &mut runtimes,
+                    &thread_id,
+                    &inst_id,
+                    Some(&runtime),
+                    "cancel_test",
+                )
+                .unwrap()
+        };
+        let handle = super::super::spawn_close_runtime_with_lease(
+            rt,
+            lease,
+            super::super::CloseRuntimeMode::SessionCloseThenGraceful(Duration::from_secs(3)),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(handle);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            assert_eq!(
+                service
+                    .detail_authorized(&thread_id, None)
+                    .await
+                    .unwrap()["thread"]["externalWriter"],
+                false,
+                "外层关闭 Future 被取消后，后台关闭任务仍须持租约豁免直到子进程退出"
+            );
+            let unowned = service
+                .owned_sessions
+                .check(Some(&thread_id), &inst_id, native_id)
+                == super::super::OwnedSessionCheck::Unowned;
+            let disk_free = !super::super::local_store::is_local_session_occupied(&gemini_root, native_id);
+            if unowned && disk_free {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "取消外层 Future 后后台关闭任务未按期退出子进程并释放租约"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
     }
 }

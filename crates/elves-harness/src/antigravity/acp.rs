@@ -160,7 +160,7 @@ pub(crate) struct AcpClient {
     live: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<String>>,
     login_email: Arc<Mutex<Option<String>>>,
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     pub(crate) initialize_result: Mutex<Value>,
     // 在收帧入口登记表单，防止业务处理/落盘尚未完成时，普通 prompt 抢先成为问题答案。
     elicitations: Arc<Mutex<HashSet<String>>>,
@@ -168,7 +168,21 @@ pub(crate) struct AcpClient {
     order: Arc<OrderBarriers>,
     // 最近一次收到或发出任何帧的时间（毫秒），空闲回收据此判断该进程是否还有动静。
     activity_ms: Arc<AtomicU64>,
-    tree: ProcessTree,
+    tree: Arc<ProcessTree>,
+}
+
+impl Drop for AcpClient {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Release);
+        // 最后一份 Arc<AcpClient> 丢弃时立即终止整棵进程树与根进程，
+        // 确保取消/中止路径（如 prewarm_task abort）绝不遗留孤儿进程占用会话锁或阻塞升级。
+        self.tree.terminate();
+        if let Ok(mut slot) = self.child.try_lock()
+            && let Some(mut c) = slot.take()
+        {
+            let _ = c.start_kill();
+        }
+    }
 }
 
 pub(crate) struct AcpChannels {
@@ -347,10 +361,11 @@ impl AcpClient {
                 Err(error) => return Err(error).context("无法启动 Antigravity ACP CLI"),
             }
         };
-        let tree = ProcessTree::attach(&child);
+        let tree = Arc::new(ProcessTree::attach(&child));
         let stdin = child.stdin.take().context("Antigravity ACP stdin 不可用")?;
         let stdout = child.stdout.take().context("Antigravity ACP stdout 不可用")?;
         let stderr = child.stderr.take().context("Antigravity ACP stderr 不可用")?;
+        let child = Arc::new(Mutex::new(Some(child)));
 
         let (writer, writer_task) = spawn_writer(stdin, WRITE_TIMEOUT);
         let pending: PendingReplies = Arc::new(Mutex::new(HashMap::new()));
@@ -386,23 +401,27 @@ impl AcpClient {
         let read_pending = pending.clone();
         let read_live = live.clone();
         let read_stderr = stderr_tail.clone();
+        // 使用 Weak 引用传入读帧任务，绝不延长 ProcessTree（Windows KILL_ON_JOB_CLOSE）与 Child（kill_on_drop）的生命周期，
+        // 确保外层 AcpClient 在中止/取消路径被直接丢弃时仍立即终止整棵进程树。
+        let read_tree = Arc::downgrade(&tree);
+        let read_child = Arc::downgrade(&child);
         tokio::spawn(async move {
             let _lease = lease;
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
-            let reason = loop {
+            let (reason, terminate_orphan) = loop {
                 line.clear();
                 let read = (&mut reader)
                     .take((MAX_FRAME_BYTES + 1) as u64)
                     .read_until(b'\n', &mut line)
                     .await;
                 let size = match read {
-                    Ok(0) => break String::from("Antigravity ACP 进程已退出"),
+                    Ok(0) => break (String::from("Antigravity ACP 进程已退出"), false),
                     Ok(size) => size,
-                    Err(error) => break format!("读取 Antigravity ACP 输出失败：{error}"),
+                    Err(error) => break (format!("读取 Antigravity ACP 输出失败：{error}"), true),
                 };
                 if size > MAX_FRAME_BYTES {
-                    break String::from("Antigravity ACP 输出帧超过 32 MiB 上限");
+                    break (String::from("Antigravity ACP 输出帧超过 32 MiB 上限"), true);
                 }
                 let text = String::from_utf8_lossy(&line);
                 let trimmed = text.trim();
@@ -424,7 +443,7 @@ impl AcpClient {
                         )
                         .into()), order));
                     }
-                    break String::from("Antigravity 实例尚未登录，已停止等待交互式 OAuth");
+                    break (String::from("Antigravity 实例尚未登录，已停止等待交互式 OAuth"), true);
                 }
                 let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
@@ -484,6 +503,21 @@ impl AcpClient {
                     }
                 }
             };
+            if terminate_orphan {
+                // 超大帧、读错或未登录主动中断收帧时先持锁终止并等待原生子进程彻底退出，再将 live 置 false：
+                // 既避免 is_live()==false 后活进程滞留自锁，也防止并发 close/close_gracefully 看到 None 提前释放关闭租约。
+                if let Some(tree) = read_tree.upgrade() {
+                    tree.terminate();
+                }
+                if let Some(child_lock) = read_child.upgrade() {
+                    let mut slot = child_lock.lock().await;
+                    if let Some(c) = slot.as_mut() {
+                        let _ = c.start_kill();
+                        let _ = tokio::time::timeout(Duration::from_secs(3), c.wait()).await;
+                    }
+                    slot.take();
+                }
+            }
             read_live.store(false, Ordering::Release);
             let tail = read_stderr.lock().await.trim().to_owned();
             let detail = if tail.is_empty() {
@@ -509,7 +543,7 @@ impl AcpClient {
                 live,
                 stderr_tail,
                 login_email,
-                child: Mutex::new(Some(child)),
+                child,
                 initialize_result: Mutex::new(Value::Null),
                 elicitations,
                 order,
@@ -558,12 +592,12 @@ impl AcpClient {
             live: Arc::new(AtomicBool::new(true)),
             stderr_tail: Arc::new(Mutex::new(String::new())),
             login_email: Arc::new(Mutex::new(None)),
-            child: Mutex::new(None),
+            child: Arc::new(Mutex::new(None)),
             initialize_result: Mutex::new(Value::Null),
             elicitations: Arc::new(Mutex::new(HashSet::new())),
             order: Arc::new(OrderBarriers::default()),
             activity_ms: Arc::new(AtomicU64::new(crate::now_ms())),
-            tree: ProcessTree::default(),
+            tree: Arc::new(ProcessTree::default()),
         })
     }
 
@@ -574,12 +608,14 @@ impl AcpClient {
 
     pub(crate) async fn close(&self) {
         self.live.store(false, Ordering::Release);
-        // 先结束整棵进程树，再收尾根进程；未绑定作业对象时只结束根进程。
+        // 先结束整棵进程树，再持 child 锁收尾根进程，防止并发收尾提前返回。
         self.tree.terminate();
-        if let Some(mut child) = self.child.lock().await.take() {
+        let mut slot = self.child.lock().await;
+        if let Some(child) = slot.as_mut() {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
         }
+        slot.take();
     }
 
     /// 空闲回收用的优雅关闭：关闭 stdin 让原生 CLI 自己落盘并退出（直接强杀会留下过期的 RUNNING 摘要），
@@ -590,13 +626,15 @@ impl AcpClient {
             task.abort();
             let _ = task.await;
         }
-        if let Some(mut child) = self.child.lock().await.take() {
+        let mut slot = self.child.lock().await;
+        if let Some(child) = slot.as_mut() {
             if tokio::time::timeout(wait, child.wait()).await.is_err() {
                 self.tree.terminate();
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
             }
         }
+        slot.take();
         // 根进程已退出：清理它遗留的 MCP 等子进程，避免成为孤儿长期占用资源。
         self.tree.terminate();
     }
@@ -1649,5 +1687,42 @@ mod tests {
         let first = tokio::time::timeout(Duration::from_secs(3), updates.recv()).await.unwrap().unwrap();
         assert_eq!(first["params"]["update"]["content"]["text"], "real", "伪造的屏障帧应被丢弃");
         client.close().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_acp_client_without_close_immediately_terminates_child_and_releases_lease() {
+        let mut command = crate::process::hidden_tokio_command("node");
+        // 故意忽略 stdin EOF（用定时保活句柄），验证不调用 close() 直接 drop(client) 仍能立刻终止子进程，
+        // 不会因为读帧任务持有强 Arc 而破坏 kill_on_drop / KILL_ON_JOB_CLOSE。
+        command
+            .args(["-e", "setInterval(() => {}, 60000);"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let config = EnvConfig {
+            distribution: "drop-kill-test".into(),
+            user: "tester".into(),
+            executable: "/usr/bin/agy".into(),
+        };
+        let lease = super::super::agy_update::lease(&config);
+        let (client, mut channels) = AcpClient::spawn_command_leased(command, Some(lease))
+            .await
+            .unwrap();
+        assert!(super::super::agy_update::in_use(&config));
+        drop(client);
+        // 子进程被立即终止后，stdout 关闭，updates 通道在短时间内返回 None 且更新租约释放。
+        let ended = tokio::time::timeout(Duration::from_secs(3), channels.updates.recv())
+            .await
+            .expect("直接 drop AcpClient 必须在 3 秒内终止忽略 stdin EOF 的子进程");
+        assert!(ended.is_none());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while super::super::agy_update::in_use(&config) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "drop AcpClient 后读帧任务持有的更新租约必须及时释放"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

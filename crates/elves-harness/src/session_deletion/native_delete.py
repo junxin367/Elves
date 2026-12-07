@@ -150,7 +150,9 @@ def agy_presence_unoccupied(root, sid):
             continue
         try:
             with path.open("rb") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # 预检使用共享锁 LOCK_SH：与外部排他锁互斥，与 Elves 自身只读占用探测兼容不互撞；
+                # 真正删盘窗口（execute 阶段）仍由 LOCK_EX 排他锁守护。
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 fcntl.flock(lock, fcntl.LOCK_UN)
         except OSError:
             return False

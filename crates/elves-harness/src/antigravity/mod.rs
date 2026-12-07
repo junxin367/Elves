@@ -1528,6 +1528,203 @@ enum ExternalOccupancy {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnedSessionCheck {
+    /// 目标 `(instance_id, native_id)` 当前未被本 Elves 服务的托管租约登记。
+    Unowned,
+    /// 仅被调用方自身会话（`exempt_thread_id`）持有租约（覆盖启动中、关闭中、后台同步与 /rewind）。
+    OwnedByExempt,
+    /// 正被同实例下其他会话持有租约，或调用方未指定豁免会话（如维护/删除 Fail-Closed 校验）。
+    OwnedByOther,
+}
+
+struct OwnedLeaseEntry {
+    lease_id: u64,
+    owner_thread_id: Option<String>,
+    #[allow(dead_code)]
+    kind: &'static str,
+}
+
+/// 跟踪当前 Elves 进程在“启动中 / 关闭中 / 后台同步 / /rewind”等过渡期持有的原生会话租约，
+/// 与 `self.runtimes` 中的活跃连接衔接，消除进程尚未入表或已摘除待退出期间的自误判窗口。
+#[derive(Default)]
+struct OwnedSessionTracker {
+    next_id: AtomicU64,
+    entries: std::sync::Mutex<HashMap<(String, String), Vec<OwnedLeaseEntry>>>,
+}
+
+impl OwnedSessionTracker {
+    fn acquire(
+        self: &Arc<Self>,
+        instance_id: &str,
+        native_id: &str,
+        owner_thread_id: Option<&str>,
+        kind: &'static str,
+        read_cache: Option<Arc<std::sync::Mutex<HashMap<(String, String), (Instant, bool)>>>>,
+        cache_epoch: Option<Arc<AtomicU64>>,
+    ) -> Option<OwnedSessionLease> {
+        if !local_store::valid_native_id(native_id) || instance_id.is_empty() {
+            return None;
+        }
+        let lease_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let key = (instance_id.to_owned(), native_id.to_owned());
+        {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(key.clone()).or_default().push(OwnedLeaseEntry {
+                lease_id,
+                owner_thread_id: owner_thread_id.map(str::to_owned),
+                kind,
+            });
+        }
+        if let Some(epoch) = &cache_epoch {
+            epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(cache) = &read_cache {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        }
+        Some(OwnedSessionLease {
+            tracker: Arc::clone(self),
+            key,
+            lease_id,
+            read_cache,
+            cache_epoch,
+        })
+    }
+
+    fn check(
+        &self,
+        exempt_thread_id: Option<&str>,
+        instance_id: &str,
+        native_id: &str,
+    ) -> OwnedSessionCheck {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = map.get(&(instance_id.to_owned(), native_id.to_owned())) else {
+            return OwnedSessionCheck::Unowned;
+        };
+        if list.is_empty() {
+            return OwnedSessionCheck::Unowned;
+        }
+        let Some(exempt) = exempt_thread_id else {
+            return OwnedSessionCheck::OwnedByOther;
+        };
+        if list
+            .iter()
+            .any(|entry| entry.owner_thread_id.as_deref() != Some(exempt))
+        {
+            OwnedSessionCheck::OwnedByOther
+        } else {
+            OwnedSessionCheck::OwnedByExempt
+        }
+    }
+}
+
+/// RAII 托管会话租约：在进程启动完成入表或彻底退出释放 OS 句柄后自动释放，防止异常/取消泄漏。
+pub(super) struct OwnedSessionLease {
+    tracker: Arc<OwnedSessionTracker>,
+    key: (String, String),
+    lease_id: u64,
+    read_cache: Option<Arc<std::sync::Mutex<HashMap<(String, String), (Instant, bool)>>>>,
+    cache_epoch: Option<Arc<AtomicU64>>,
+}
+
+impl Drop for OwnedSessionLease {
+    fn drop(&mut self) {
+        {
+            let mut map = self
+                .tracker
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(list) = map.get_mut(&self.key) {
+                list.retain(|entry| entry.lease_id != self.lease_id);
+                if list.is_empty() {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        if let Some(epoch) = &self.cache_epoch {
+            epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some(cache) = &self.read_cache {
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
+        }
+    }
+}
+
+enum CloseRuntimeMode {
+    Immediate,
+    SessionCloseThenClose,
+    SessionCloseThenGraceful(Duration),
+    IdleForMaintenanceOrDeletion { fail_on_session_close_err: bool },
+}
+
+/// 在独立不可取消后台任务中关闭已从 `self.runtimes` 摘除的 `ActiveRuntime`，并持续持有 `OwnedSessionLease`
+/// 直至子进程彻底退出释放 OS 句柄：即使外层 HTTP/RPC Future 因客户端断连被取消，仍保证不遗留孤儿进程或误报外部占用。
+fn spawn_close_runtime_with_lease(
+    runtime: Arc<ActiveRuntime>,
+    lease: Option<OwnedSessionLease>,
+    mode: CloseRuntimeMode,
+) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    tokio::spawn(async move {
+        let _lease = lease;
+        match mode {
+            CloseRuntimeMode::Immediate => {
+                runtime.client.close().await;
+                Ok(())
+            }
+            CloseRuntimeMode::SessionCloseThenClose => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    runtime.client.session_close(&runtime.native_session_id),
+                )
+                .await;
+                runtime.client.close().await;
+                Ok(())
+            }
+            CloseRuntimeMode::SessionCloseThenGraceful(wait) => {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    runtime.client.session_close(&runtime.native_session_id),
+                )
+                .await;
+                runtime.client.close_gracefully(wait).await;
+                Ok(())
+            }
+            CloseRuntimeMode::IdleForMaintenanceOrDeletion {
+                fail_on_session_close_err,
+            } => {
+                if runtime.client.is_live() {
+                    let close_res = runtime
+                        .client
+                        .session_close(&runtime.native_session_id)
+                        .await;
+                    if fail_on_session_close_err
+                        && let Err(e) = close_res
+                    {
+                        runtime.client.close().await;
+                        return Err(error(503, format!("无法关闭空闲原生连接，本次未删除：{e}")));
+                    }
+                }
+                if let Err(err) = runtime.client.close_idle_for_deletion().await {
+                    runtime.client.close().await;
+                    return Err(error(
+                        503,
+                        if fail_on_session_close_err {
+                            format!("无法确认空闲原生连接已保存退出，本次未删除：{err}")
+                        } else {
+                            format!("无法确认空闲原生连接已安全退出，本次维护已取消：{err}")
+                        },
+                    ));
+                }
+                Ok(())
+            }
+        }
+    })
+}
+
 #[derive(Clone)]
 struct CachedUsage {
     at: Instant,
@@ -1601,9 +1798,15 @@ pub(crate) struct Antigravity {
     syncing_discovered: Mutex<HashSet<String>>,
     /// 同一会话并发切入（detail + history）的本地转录同步 singleflight，避免并发双读 32 MiB 文件与双落盘。
     transcript_sync_inflight: std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<bool>>>>,
-    /// 仅用于只读展示路径（detail/history）的 WSL 外部占用短 TTL 缓存与并发合并；写路径始终实时核对。
-    read_occupancy_cache: std::sync::Mutex<HashMap<(String, String), (Instant, bool)>>,
-    read_occupancy_inflight: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Receiver<Option<bool>>>>,
+    /// 覆盖启动中、关闭中、后台同步与 `/rewind` 过渡期的托管原生会话租约，防止 Elves 误判自身进程为外部占用。
+    owned_sessions: Arc<OwnedSessionTracker>,
+    /// 仅用于只读展示路径（detail/history）的 WSL 外部占用短 TTL 缓存与本机/WSL 统一并发合并；写路径始终实时核对。
+    read_occupancy_cache: Arc<std::sync::Mutex<HashMap<(String, String), (Instant, bool)>>>,
+    /// 单调缓存失效代次：每次租约变更、入表或手动失效递增，防止探测完成晚于状态切换时写入 ABA 脏缓存。
+    read_occupancy_cache_epoch: Arc<AtomicU64>,
+    read_occupancy_inflight: std::sync::Mutex<HashMap<(String, String, String), tokio::sync::watch::Receiver<Option<bool>>>>,
+    /// 按 `(instance_id, native_id, source)` 对 `harness.antigravity_external_occupancy` 诊断日志做 30s 节流。
+    occupancy_log_throttle: std::sync::Mutex<HashMap<(String, String, &'static str), Instant>>,
     controller: OnceLock<Weak<HarnessController>>,
     accepting: AtomicBool,
     lifecycle_gate: RwLock<()>,
@@ -1747,8 +1950,11 @@ impl Antigravity {
             subagent_bind_scans: std::sync::Mutex::new(HashMap::new()),
             syncing_discovered: Mutex::new(HashSet::new()),
             transcript_sync_inflight: std::sync::Mutex::new(HashMap::new()),
-            read_occupancy_cache: std::sync::Mutex::new(HashMap::new()),
+            owned_sessions: Arc::new(OwnedSessionTracker::default()),
+            read_occupancy_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            read_occupancy_cache_epoch: Arc::new(AtomicU64::new(0)),
             read_occupancy_inflight: std::sync::Mutex::new(HashMap::new()),
+            occupancy_log_throttle: std::sync::Mutex::new(HashMap::new()),
             controller: OnceLock::new(),
             accepting: AtomicBool::new(true),
             lifecycle_gate: RwLock::new(()),
@@ -2038,25 +2244,22 @@ impl Antigravity {
                     None
                 } else {
                     let mut runtimes = self.runtimes.lock().await;
-                    if runtimes
-                        .get(&id)
-                        .is_some_and(|current| Arc::ptr_eq(current, &candidate_rt))
-                    {
-                        runtimes.remove(&id)
-                    } else {
-                        None
-                    }
+                    self.remove_runtime_with_closing_lease(
+                        &mut runtimes,
+                        &id,
+                        instance_id,
+                        Some(&candidate_rt),
+                        "manual_upgrade_reclaim",
+                    )
                 }
             };
-            if let Some(rt) = runtime {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    rt.client.session_close(&rt.native_session_id),
+            if let Some((rt, closing_lease)) = runtime {
+                let _ = spawn_close_runtime_with_lease(
+                    rt,
+                    closing_lease,
+                    CloseRuntimeMode::SessionCloseThenGraceful(std::time::Duration::from_secs(5)),
                 )
                 .await;
-                rt.client
-                    .close_gracefully(std::time::Duration::from_secs(5))
-                    .await;
             }
         }
         // `AgyProcessLease` 由 ACP stdout 读取任务持有，在进程退出后读到 EOF 才异步释放；
@@ -2187,12 +2390,24 @@ impl Antigravity {
                     if has_request {
                         None
                     } else {
-                        self.runtimes.lock().await.remove(&id)
+                        let mut runtimes = self.runtimes.lock().await;
+                        self.remove_runtime_with_closing_lease(
+                            &mut runtimes,
+                            &id,
+                            instance_id,
+                            None,
+                            "context_settings_reclaim",
+                        )
                     }
                 }
             };
-            if let Some(rt) = runtime {
-                rt.client.close().await;
+            if let Some((rt, closing_lease)) = runtime {
+                let _ = spawn_close_runtime_with_lease(
+                    rt,
+                    closing_lease,
+                    CloseRuntimeMode::Immediate,
+                )
+                .await;
             }
         }
         for (thread_id, token_usage) in usage_updates {
@@ -2775,8 +2990,14 @@ impl Antigravity {
         sidebar: &mut Value,
         enabled: Option<&[String]>,
     ) {
-        let live: HashSet<_> = self.runtimes.lock().await.iter()
-            .filter(|(_, rt)| rt.client.is_live()).map(|(id, _)| id.clone()).collect();
+        let live: HashMap<String, String> = self
+            .runtimes
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, rt)| rt.client.is_live())
+            .map(|(id, rt)| (id.clone(), rt.native_session_id.clone()))
+            .collect();
         let configured_windows =
             super::instance_settings::antigravity_context_window_map(&self.directory)
                 .unwrap_or_default();
@@ -2815,6 +3036,7 @@ impl Antigravity {
             .collect();
         let saved = self.saved.read_snapshot();
         let mut instances = BTreeMap::<String, (EnvConfig, Vec<String>)>::new();
+        let mut self_owned_before: HashSet<String> = HashSet::new();
         let mut rows: Vec<Value> = saved
             .conversations
             .values()
@@ -2823,11 +3045,21 @@ impl Antigravity {
                     && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
             })
             .map(|c| {
-                if !live.contains(&c.id) && local_store::valid_native_id(&c.native_id) {
-                    instances.entry(c.config.instance_id()).or_insert_with(|| (c.config.clone(), Vec::new()))
-                        .1.push(c.native_id.clone());
-                }
                 let inst_id = c.config.instance_id();
+                let self_owned_now = live
+                    .get(&c.id)
+                    .is_some_and(|sid| sid == &c.native_id)
+                    || self.owned_sessions.check(Some(&c.id), &inst_id, &c.native_id)
+                        == OwnedSessionCheck::OwnedByExempt;
+                if self_owned_now {
+                    self_owned_before.insert(c.id.clone());
+                } else if local_store::valid_native_id(&c.native_id) {
+                    instances
+                        .entry(inst_id.clone())
+                        .or_insert_with(|| (c.config.clone(), Vec::new()))
+                        .1
+                        .push(c.native_id.clone());
+                }
                 let cmd_key = (inst_id.clone(), Self::command_catalog_cwd_key(&c.config, &c.cwd));
                 let mut view = c.view_with_capabilities(
                     waiting.contains_key(&c.id),
@@ -2841,30 +3073,175 @@ impl Antigravity {
             })
             .collect();
         drop(saved);
-        // 用户要求已确认的外部占用在列表显示锁；Elves 自己的 ACP 不算占用，同一实例批量读取避免逐行启动 WSL。
-        let mut ownership = HashMap::new();
-        for (instance, (config, ids)) in instances {
+        // 用户要求已确认的外部占用在列表显示锁；Elves 自己的 ACP（含启动中、关闭中与后台同步）不算占用，
+        // 同一实例批量读取避免逐行启动 WSL。
+        let probe_epoch_before = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
+        let mut ownership: HashMap<(String, String), Option<(&'static str, Option<i32>)>> =
+            HashMap::new();
+        for (instance, (config, ids)) in &instances {
             if config.is_local() {
-                if let Some(root) = self.resolve_gemini_root(&config).await {
-                    let states = tokio::task::spawn_blocking(move ||
-                        local_store::local_session_occupancy(&root, &ids)).await.unwrap_or_default();
-                    ownership.extend(states.into_iter().map(|(id, held)| ((instance.clone(), id), held)));
+                if let Some(root) = self.resolve_gemini_root(config).await {
+                    let ids = ids.clone();
+                    let states = tokio::task::spawn_blocking(move || {
+                        local_store::local_session_occupancy_detailed(&root, &ids, true)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    ownership.extend(states.into_iter().map(|(id, hit)| {
+                        (
+                            (instance.clone(), id),
+                            hit.map(|h| (h.kind.as_str(), h.os_error)),
+                        )
+                    }));
                 }
             } else {
                 for chunk in ids.chunks(128) {
-                    if let Some(states) = local_store::wsl_session_occupancy(&config.distribution, &config.user, chunk).await {
-                        ownership.extend(states.into_iter().map(|(id, held)| ((instance.clone(), id), held)));
+                    if let Some(states) = self.wsl_occupancy_detailed(config, chunk).await {
+                        ownership.extend(states.into_iter().map(|(id, hit)| {
+                            let mapped = hit.as_deref().map(|kind| match kind {
+                                "presence_lock" => ("presence_lock", None),
+                                _ => ("wsl_proc_fd", None),
+                            });
+                            ((instance.clone(), id), mapped)
+                        }));
                     }
+                }
+            }
+        }
+        // 异步查盘/查 WSL 返回后，在持有 `self.runtimes` 锁的同一临界区内原子快照活跃连接与 `owned_sessions`，
+        // 消除 `runtimes.insert` 与 `drop(_startup_lease)` 之间的非原子交接窗口，
+        // 同时核对同实例其他会话是否持有同 native_id（对齐 check_self_managed_occupancy）。
+        let saved_after = self.saved.read_snapshot();
+        let (live_after, lease_after, probe_epoch_after) = {
+            let runtimes = self.runtimes.lock().await;
+            let live_after: HashMap<String, String> = runtimes
+                .iter()
+                .filter(|(_, rt)| rt.client.is_live())
+                .map(|(id, rt)| (id.clone(), rt.native_session_id.clone()))
+                .collect();
+            let lease_after: HashMap<String, OwnedSessionCheck> = rows
+                .iter()
+                .filter_map(|row| {
+                    let row_id = row["id"].as_str()?;
+                    let inst_id = row["instanceId"].as_str().unwrap_or("");
+                    let native_id = row["nativeId"].as_str().unwrap_or("");
+                    Some((
+                        row_id.to_owned(),
+                        self.owned_sessions.check(Some(row_id), inst_id, native_id),
+                    ))
+                })
+                .collect();
+            let epoch = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
+            (live_after, lease_after, epoch)
+        };
+        let mut live_owners_by_native: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for (tid, sid) in &live_after {
+            if let Some(conv) = saved_after.conversations.get(tid) {
+                live_owners_by_native
+                    .entry((conv.config.instance_id(), sid.clone()))
+                    .or_default()
+                    .push(tid.clone());
+            }
+        }
+        drop(saved_after);
+        // 若批量探测期间发生过自托管租约切换（ABA 窗口，例如短暂 sync_discovered / fork_source / rewind），
+        // 仅对本批即将判为外部占用的极少数行做一次实时复核，防止把已结束的自身短暂租约留成误报。
+        let mut aba_recheck_override: HashMap<String, Value> = HashMap::new();
+        if probe_epoch_after != probe_epoch_before {
+            for row in &rows {
+                let row_id = row["id"].as_str().unwrap_or("");
+                let inst_id = row["instanceId"].as_str().unwrap_or("");
+                let native_id = row["nativeId"].as_str().unwrap_or("");
+                let lease_state = lease_after
+                    .get(row_id)
+                    .copied()
+                    .unwrap_or(OwnedSessionCheck::Unowned);
+                let live_self = self_owned_before.contains(row_id)
+                    || live_after
+                        .get(row_id)
+                        .is_some_and(|sid| sid == native_id);
+                let held_by_other_runtime = live_owners_by_native
+                    .get(&(inst_id.to_owned(), native_id.to_owned()))
+                    .is_some_and(|owners| owners.iter().any(|tid| tid != row_id));
+                if !live_self
+                    && lease_state == OwnedSessionCheck::Unowned
+                    && !held_by_other_runtime
+                    && matches!(
+                        ownership.get(&(inst_id.to_owned(), native_id.to_owned())),
+                        Some(Some(_))
+                    )
+                    && let Some((config, _)) = instances.get(inst_id)
+                {
+                    let rechecked = self
+                        .probe_external_occupancy(Some(row_id), config, native_id, true, "sidebar")
+                        .await;
+                    let value = match rechecked {
+                        ExternalOccupancy::Occupied => json!(true),
+                        ExternalOccupancy::Free => json!(false),
+                        ExternalOccupancy::Unknown => Value::Null,
+                    };
+                    aba_recheck_override.insert(row_id.to_owned(), value);
                 }
             }
         }
         rows.sort_by_key(|row| std::cmp::Reverse(row["updatedAt"].as_u64().unwrap_or(0)));
         for mut row in rows {
-            row["externalWriter"] = if live.contains(row["id"].as_str().unwrap_or("")) { json!(false) }
-                else { json!(ownership.get(&(
-                    row["instanceId"].as_str().unwrap_or("").to_owned(),
-                    row["nativeId"].as_str().unwrap_or("").to_owned(),
-                ))) };
+            let row_id = row["id"].as_str().unwrap_or("");
+            let inst_id = row["instanceId"].as_str().unwrap_or("");
+            let native_id = row["nativeId"].as_str().unwrap_or("");
+            let lease_state = lease_after
+                .get(row_id)
+                .copied()
+                .unwrap_or(OwnedSessionCheck::Unowned);
+            let live_self = self_owned_before.contains(row_id)
+                || live_after
+                    .get(row_id)
+                    .is_some_and(|sid| sid == native_id);
+            let held_by_other_runtime = live_owners_by_native
+                .get(&(inst_id.to_owned(), native_id.to_owned()))
+                .is_some_and(|owners| owners.iter().any(|tid| tid != row_id));
+            row["externalWriter"] = if live_self || lease_state == OwnedSessionCheck::OwnedByExempt
+            {
+                json!(false)
+            } else if held_by_other_runtime {
+                self.record_external_occupancy_hit(
+                    "sidebar",
+                    Some(row_id),
+                    inst_id,
+                    native_id,
+                    "other_runtime",
+                    None,
+                );
+                json!(true)
+            } else if lease_state == OwnedSessionCheck::OwnedByOther {
+                self.record_external_occupancy_hit(
+                    "sidebar",
+                    Some(row_id),
+                    inst_id,
+                    native_id,
+                    "other_owned_lease",
+                    None,
+                );
+                json!(true)
+            } else if let Some(overridden) = aba_recheck_override.get(row_id) {
+                overridden.clone()
+            } else {
+                match ownership.get(&(inst_id.to_owned(), native_id.to_owned())) {
+                    Some(Some((hit_kind, os_error))) => {
+                        self.record_external_occupancy_hit(
+                            "sidebar",
+                            Some(row_id),
+                            inst_id,
+                            native_id,
+                            hit_kind,
+                            *os_error,
+                        );
+                        json!(true)
+                    }
+                    Some(None) => json!(false),
+                    None => Value::Null,
+                }
+            };
             // 对齐 Claude 侧栏项目映射：先把历史/启动期写入的 desktopProjectId / serverProjectId 等规范化为当前 project.id，
             // 若仍未命中当前任一项目再按 cwd 回退归组，防止项目视图漏挂。
             if let Some(project) = sidebar["projects"]
@@ -3724,6 +4101,12 @@ impl Antigravity {
             let _ = pty_ready.send(());
             return handler(c, expected_text);
         }
+        let rewind_lease = self.acquire_owned_session_lease(
+            &c.config.instance_id(),
+            &c.native_id,
+            Some(&c.id),
+            "rewind_tui",
+        );
         rewind_tui::rewind_last_message(
             &c.config,
             &c.id,
@@ -3732,6 +4115,7 @@ impl Antigravity {
             &c.linux_cwd,
             expected_text,
             pty_ready,
+            rewind_lease,
         )
         .await
     }
@@ -4309,6 +4693,7 @@ impl Antigravity {
                         }
                     }
                     let release_idle = outcome.tail_changed && !conv.active() && !conv.compacting();
+                    let inst_id = conv.config.instance_id();
                     if service
                         .persist_locked(&mut saved, Some(&thread_id_owned))
                         .await
@@ -4320,14 +4705,13 @@ impl Antigravity {
                             && let Some(old_rt) = captured_stale_runtime
                         {
                             let mut runtimes = service.runtimes.lock().await;
-                            if runtimes
-                                .get(&thread_id_owned)
-                                .is_some_and(|cur| Arc::ptr_eq(cur, &old_rt))
-                            {
-                                runtimes.remove(&thread_id_owned)
-                            } else {
-                                None
-                            }
+                            service.remove_runtime_with_closing_lease(
+                                &mut runtimes,
+                                &thread_id_owned,
+                                &inst_id,
+                                Some(&old_rt),
+                                "transcript_sync_evict",
+                            )
                         } else {
                             None
                         };
@@ -4357,10 +4741,14 @@ impl Antigravity {
                     }));
                 }
             }
-            if let Some(rt) = stale_runtime {
+            if let Some((rt, closing_lease)) = stale_runtime {
                 // 外部 CLI 已推进磁盘轨迹时释放空闲中的旧 ACP 连接，避免下一次在 Elves 续聊复用过期内存上下文。
-                let _ = rt.client.session_close(&rt.native_session_id).await;
-                rt.client.close().await;
+                let _ = spawn_close_runtime_with_lease(
+                    rt,
+                    closing_lease,
+                    CloseRuntimeMode::SessionCloseThenClose,
+                )
+                .await;
             }
             tail_changed
         })
@@ -4390,100 +4778,346 @@ impl Antigravity {
         });
     }
 
+    /// 登记当前 Elves 进程对 `(instance_id, native_id)` 的过渡期托管租约，
+    /// 返回 RAII 守卫：在子进程启动入表或彻底退出释放 OS 句柄后自动释放，并同步清除 WSL 只读占用缓存。
+    fn acquire_owned_session_lease(
+        &self,
+        instance_id: &str,
+        native_id: &str,
+        owner_thread_id: Option<&str>,
+        kind: &'static str,
+    ) -> Option<OwnedSessionLease> {
+        self.owned_sessions.acquire(
+            instance_id,
+            native_id,
+            owner_thread_id,
+            kind,
+            Some(Arc::clone(&self.read_occupancy_cache)),
+            Some(Arc::clone(&self.read_occupancy_cache_epoch)),
+        )
+    }
+
+    fn invalidate_read_occupancy_cache(&self, instance_id: &str, native_id: &str) {
+        if !local_store::valid_native_id(native_id) || instance_id.is_empty() {
+            return;
+        }
+        self.read_occupancy_cache_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        self.read_occupancy_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(instance_id.to_owned(), native_id.to_owned()));
+    }
+
+    /// 在已持有 `self.runtimes` 锁的同一临界区内原子登记关闭租约并摘除旧连接：
+    /// 保证“从 runtimes 移除”到“子进程彻底退出释放 .lock/.db 句柄”之间零空窗，
+    /// 彻底消除空闲回收与各类关闭路径被并发读请求误判为外部占用的竞态。
+    fn remove_runtime_with_closing_lease(
+        &self,
+        runtimes: &mut HashMap<String, Arc<ActiveRuntime>>,
+        thread_id: &str,
+        instance_id: &str,
+        expected: Option<&Arc<ActiveRuntime>>,
+        kind: &'static str,
+    ) -> Option<(Arc<ActiveRuntime>, Option<OwnedSessionLease>)> {
+        let matched = match expected {
+            Some(target) => runtimes
+                .get(thread_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, target)),
+            None => runtimes.contains_key(thread_id),
+        };
+        if !matched {
+            return None;
+        }
+        let runtime = runtimes.remove(thread_id)?;
+        let lease = self.acquire_owned_session_lease(
+            instance_id,
+            &runtime.native_session_id,
+            Some(thread_id),
+            kind,
+        );
+        Some((runtime, lease))
+    }
+
+    /// 按 `(instance_id, native_id, source)` 以 30 秒节流记录外部占用命中诊断日志，便于追溯真实外部持有或排查异常误报。
+    fn record_external_occupancy_hit(
+        &self,
+        source: &'static str,
+        thread_id: Option<&str>,
+        instance_id: &str,
+        native_id: &str,
+        hit_kind: &str,
+        os_error: Option<i32>,
+    ) {
+        const LOG_THROTTLE: Duration = Duration::from_secs(30);
+        let key = (instance_id.to_owned(), native_id.to_owned(), source);
+        {
+            let mut throttle = self
+                .occupancy_log_throttle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = throttle.get(&key)
+                && last.elapsed() < LOG_THROTTLE
+            {
+                return;
+            }
+            if throttle.len() >= 256 && !throttle.contains_key(&key) {
+                throttle.retain(|_, at| at.elapsed() < LOG_THROTTLE);
+                if throttle.len() >= 256 {
+                    throttle.clear();
+                }
+            }
+            throttle.insert(key, Instant::now());
+        }
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "harness.antigravity_external_occupancy",
+            json!({
+                "source": source,
+                "threadId": thread_id,
+                "instanceId": instance_id,
+                "nativeId": native_id,
+                "hitKind": hit_kind,
+                "osError": os_error,
+            }),
+        );
+    }
+
+    /// 按 WSL 实例串行化批量/单会话占用探测，防止 PC 与 Android 多端同时拉起多组 `wsl.exe python3` 争抢同一发行版。
+    async fn wsl_occupancy_detailed(
+        &self,
+        config: &EnvConfig,
+        native_ids: &[String],
+    ) -> Option<BTreeMap<String, Option<String>>> {
+        let gate = self
+            .lock(&format!("wsl-occupancy:{}", config.instance_id()))
+            .await;
+        let _guard = gate.lock().await;
+        local_store::wsl_session_occupancy_detailed(&config.distribution, &config.user, native_ids)
+            .await
+    }
+
+    async fn check_self_managed_occupancy(
+        &self,
+        exempt_thread_id: Option<&str>,
+        instance_id: &str,
+        native_id: &str,
+    ) -> Option<(ExternalOccupancy, Option<&'static str>)> {
+        let saved = self.saved.read_snapshot();
+        let runtimes = self.runtimes.lock().await;
+        if let Some(tid) = exempt_thread_id
+            && runtimes
+                .get(tid)
+                .is_some_and(|rt| rt.client.is_live() && rt.native_session_id == native_id)
+        {
+            return Some((ExternalOccupancy::Free, None));
+        }
+        let held_by_other_runtime = runtimes.iter().any(|(tid, rt)| {
+            Some(tid.as_str()) != exempt_thread_id
+                && rt.client.is_live()
+                && rt.native_session_id == native_id
+                && saved
+                    .conversations
+                    .get(tid)
+                    .is_some_and(|conv| conv.config.instance_id() == instance_id)
+        });
+        if held_by_other_runtime {
+            return Some((ExternalOccupancy::Occupied, Some("other_runtime")));
+        }
+        match self
+            .owned_sessions
+            .check(exempt_thread_id, instance_id, native_id)
+        {
+            OwnedSessionCheck::OwnedByExempt => Some((ExternalOccupancy::Free, None)),
+            OwnedSessionCheck::OwnedByOther => {
+                Some((ExternalOccupancy::Occupied, Some("other_owned_lease")))
+            }
+            OwnedSessionCheck::Unowned => None,
+        }
+    }
+
     /// 三态核对指定 `(config, native_id)` 是否正被外部进程或其他本地会话连接占用。
-    /// - 仅当 `exempt_thread_id` 当前持有的活跃 ACP 连接的 `native_session_id` 与目标 `native_id` 精确匹配时才视为本连接豁免；
-    /// - 若同实例下其他会话已持有指向 `native_id` 的活跃 ACP 连接，直接判定 `Occupied`；
+    /// - 当 `exempt_thread_id` 当前持有活跃 ACP 连接或过渡期托管租约（启动/关闭/后台同步/rewind）且 `native_id` 精确匹配时豁免为 `Free`；
+    /// - 若同实例下其他会话持有活跃连接或托管租约，直接判定 `Occupied`；
     /// - 本地目录不可解析或 WSL 占用探测超时/失败时返回 `Unknown`（维护写路径按 Fail-Closed 拒绝）。
+    async fn probe_external_occupancy(
+        &self,
+        exempt_thread_id: Option<&str>,
+        config: &EnvConfig,
+        native_id: &str,
+        confirm_transient_db: bool,
+        source: &'static str,
+    ) -> ExternalOccupancy {
+        if !local_store::valid_native_id(native_id) {
+            return ExternalOccupancy::Free;
+        }
+        let inst_id = config.instance_id();
+        for attempt in 0..2 {
+            if let Some((state, hit_kind)) = self
+                .check_self_managed_occupancy(exempt_thread_id, &inst_id, native_id)
+                .await
+            {
+                if state == ExternalOccupancy::Occupied
+                    && let Some(kind) = hit_kind
+                {
+                    self.record_external_occupancy_hit(
+                        source,
+                        exempt_thread_id,
+                        &inst_id,
+                        native_id,
+                        kind,
+                        None,
+                    );
+                }
+                return state;
+            }
+            let epoch_before = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
+            let (state, hit_detail) = if config.is_local() {
+                let Some(gemini_root) = self.resolve_gemini_root(config).await else {
+                    return ExternalOccupancy::Unknown;
+                };
+                let target = native_id.to_owned();
+                match tokio::task::spawn_blocking(move || {
+                    local_store::probe_local_session_occupancy(
+                        &gemini_root,
+                        &target,
+                        confirm_transient_db,
+                    )
+                })
+                .await
+                {
+                    Ok(Some(hit)) => (
+                        ExternalOccupancy::Occupied,
+                        Some((hit.kind.as_str(), hit.os_error)),
+                    ),
+                    Ok(None) => (ExternalOccupancy::Free, None),
+                    Err(_) => (ExternalOccupancy::Unknown, None),
+                }
+            } else {
+                match self
+                    .wsl_occupancy_detailed(config, &[native_id.to_owned()])
+                    .await
+                {
+                    Some(states) => match states.get(native_id) {
+                        Some(Some(kind)) => {
+                            let mapped = if kind == "presence_lock" {
+                                "presence_lock"
+                            } else {
+                                "wsl_proc_fd"
+                            };
+                            (ExternalOccupancy::Occupied, Some((mapped, None)))
+                        }
+                        Some(None) => (ExternalOccupancy::Free, None),
+                        None => (ExternalOccupancy::Unknown, None),
+                    },
+                    None => (ExternalOccupancy::Unknown, None),
+                }
+            };
+            if state == ExternalOccupancy::Occupied {
+                // 探测窗口内若恰好由本会话启动/回收/同步接管，二次核对托管态后按自身持有豁免，消除 TOCTOU；
+                // 若期间发生过短暂自托管租约 ABA（代次递增但现已释放），重测一次后再决定是否上报 Occupied。
+                if let Some((rechecked, _)) = self
+                    .check_self_managed_occupancy(exempt_thread_id, &inst_id, native_id)
+                    .await
+                    && rechecked == ExternalOccupancy::Free
+                {
+                    return ExternalOccupancy::Free;
+                }
+                if attempt == 0
+                    && self.read_occupancy_cache_epoch.load(Ordering::Acquire) != epoch_before
+                {
+                    continue;
+                }
+                if let Some((hit_kind, os_error)) = hit_detail {
+                    self.record_external_occupancy_hit(
+                        source,
+                        exempt_thread_id,
+                        &inst_id,
+                        native_id,
+                        hit_kind,
+                        os_error,
+                    );
+                }
+            }
+            return state;
+        }
+        ExternalOccupancy::Unknown
+    }
+
     async fn external_occupancy_for(
         &self,
         exempt_thread_id: Option<&str>,
         config: &EnvConfig,
         native_id: &str,
     ) -> ExternalOccupancy {
-        if !local_store::valid_native_id(native_id) {
-            return ExternalOccupancy::Free;
-        }
-        {
-            let saved = self.saved.read_snapshot();
-            let runtimes = self.runtimes.lock().await;
-            if let Some(tid) = exempt_thread_id
-                && runtimes
-                    .get(tid)
-                    .is_some_and(|rt| rt.client.is_live() && rt.native_session_id == native_id)
-            {
-                return ExternalOccupancy::Free;
-            }
-            let inst_id = config.instance_id();
-            let held_by_other = runtimes.iter().any(|(tid, rt)| {
-                Some(tid.as_str()) != exempt_thread_id
-                    && rt.client.is_live()
-                    && rt.native_session_id == native_id
-                    && saved
-                        .conversations
-                        .get(tid)
-                        .is_some_and(|conv| conv.config.instance_id() == inst_id)
-            });
-            if held_by_other {
-                return ExternalOccupancy::Occupied;
-            }
-        }
-        if config.is_local() {
-            let Some(gemini_root) = self.resolve_gemini_root(config).await else {
-                return ExternalOccupancy::Unknown;
-            };
-            let target = native_id.to_owned();
-            match tokio::task::spawn_blocking(move || {
-                local_store::is_local_session_occupied(&gemini_root, &target)
-            })
+        self.probe_external_occupancy(exempt_thread_id, config, native_id, false, "write_guard")
             .await
-            {
-                Ok(true) => ExternalOccupancy::Occupied,
-                Ok(false) => ExternalOccupancy::Free,
-                Err(_) => ExternalOccupancy::Unknown,
-            }
-        } else {
-            match local_store::wsl_session_occupancy(
-                &config.distribution,
-                &config.user,
-                &[native_id.to_owned()],
-            )
-            .await
-            {
-                Some(states) => match states.get(native_id).copied() {
-                    Some(true) => ExternalOccupancy::Occupied,
-                    Some(false) => ExternalOccupancy::Free,
-                    None => ExternalOccupancy::Unknown,
-                },
-                None => ExternalOccupancy::Unknown,
-            }
-        }
     }
 
     /// 只读检查指定 Antigravity 会话是否正被其他应用（Antigravity App / IDE / 终端 `agy` CLI / 其他 ACP 进程）占用。
-    /// 本服务自己持有的同 `native_id` 活跃 ACP 连接不算外部占用。
+    /// 本服务自己持有的同 `native_id` 活跃 ACP 连接及过渡期托管租约不算外部占用。
     async fn is_externally_occupied(&self, c: &Conversation) -> bool {
+        self.is_externally_occupied_with_source(c, "write_guard")
+            .await
+    }
+
+    async fn is_externally_occupied_with_source(
+        &self,
+        c: &Conversation,
+        source: &'static str,
+    ) -> bool {
         matches!(
-            self.external_occupancy_for(Some(&c.id), &c.config, &c.native_id)
+            self.probe_external_occupancy(Some(&c.id), &c.config, &c.native_id, false, source)
                 .await,
             ExternalOccupancy::Occupied
         )
     }
 
-    /// 供只读展示路径（detail/history）使用的占用检测：WSL 下对确定的 Free/Occupied 结果做 2 秒短 TTL 缓存
-    /// 与并发 singleflight 合并，避免一次切换会话同时拉起多个 `wsl.exe python3` 扫描 `/proc/*/fd`；
-    /// 写路径（`ensure_not_externally_occupied`）继续实时核对，不走缓存。
-    async fn is_externally_occupied_for_read(&self, c: &Conversation) -> bool {
-        if c.config.is_local() || !local_store::valid_native_id(&c.native_id) {
-            return self.is_externally_occupied(c).await;
+    /// 供只读展示路径（detail/history）使用的占用检测：
+    /// - 读缓存前始终先核对实时托管态（`runtimes` 与 `owned_sessions`），杜绝旧缓存覆盖自身活跃连接或跨会话串味；
+    /// - 本机 Windows 与 WSL 统一走并发 singleflight 合并，避免切会话并行 `/api/read/thread` 与 `/api/read/history` 重复探测；
+    /// - Windows 本机仅合并在途并发，不引入 2 秒缓存（并开启 60ms `.db` 瞬时冲突复核）；
+    /// - WSL 下仅在探测前后 `read_occupancy_cache_epoch` 未变化且 `runtimes` 与 `owned_sessions` 均无任何线程持有该 `native_id` 时，
+    ///   才将外部探测的确定 Free/Occupied 结果写入 2 秒短 TTL 缓存；
+    /// - 写路径（`ensure_not_externally_occupied`）继续实时核对，不走缓存。
+    async fn is_externally_occupied_for_read(
+        &self,
+        c: &Conversation,
+        source: &'static str,
+    ) -> bool {
+        if !local_store::valid_native_id(&c.native_id) {
+            return false;
         }
-        let key = (c.config.instance_id(), c.native_id.clone());
+        let inst_id = c.config.instance_id();
+        // 实时托管态（本会话或同实例其他会话的活跃 runtime / 过渡租约）永远优先于只读缓存。
+        if let Some((state, hit_kind)) = self
+            .check_self_managed_occupancy(Some(&c.id), &inst_id, &c.native_id)
+            .await
+        {
+            if state == ExternalOccupancy::Occupied
+                && let Some(kind) = hit_kind
+            {
+                self.record_external_occupancy_hit(
+                    source,
+                    Some(&c.id),
+                    &inst_id,
+                    &c.native_id,
+                    kind,
+                    None,
+                );
+            }
+            return matches!(state, ExternalOccupancy::Occupied);
+        }
+        let cache_key = (inst_id.clone(), c.native_id.clone());
+        let inflight_key = (inst_id.clone(), c.native_id.clone(), c.id.clone());
+        let is_wsl = !c.config.is_local();
         for _ in 0..2 {
-            if let Some((at, occupied)) = self
-                .read_occupancy_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-                .copied()
+            if is_wsl
+                && let Some((at, occupied)) = self
+                    .read_occupancy_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
+                    .copied()
                 && at.elapsed() < READ_OCCUPANCY_CACHE_TTL
             {
                 return occupied;
@@ -4494,12 +5128,12 @@ impl Antigravity {
                     .read_occupancy_inflight
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = inflight.get(&key) {
+                if let Some(existing) = inflight.get(&inflight_key) {
                     follower = Some(existing.clone());
                     None
                 } else {
                     let (tx, rx) = tokio::sync::watch::channel(None);
-                    inflight.insert(key.clone(), rx);
+                    inflight.insert(inflight_key.clone(), rx);
                     Some(tx)
                 }
             };
@@ -4516,31 +5150,46 @@ impl Antigravity {
             }
             let _guard = InflightMapGuard {
                 map: &self.read_occupancy_inflight,
-                key: Some(key.clone()),
+                key: Some(inflight_key.clone()),
             };
+            let epoch_before = self.read_occupancy_cache_epoch.load(Ordering::Acquire);
             let state = self
-                .external_occupancy_for(Some(&c.id), &c.config, &c.native_id)
+                .probe_external_occupancy(Some(&c.id), &c.config, &c.native_id, true, source)
                 .await;
             let occupied = matches!(state, ExternalOccupancy::Occupied);
-            if matches!(state, ExternalOccupancy::Free | ExternalOccupancy::Occupied) {
+            if is_wsl
+                && matches!(state, ExternalOccupancy::Free | ExternalOccupancy::Occupied)
+                && self.read_occupancy_cache_epoch.load(Ordering::Acquire) == epoch_before
+                && self
+                    .check_self_managed_occupancy(None, &inst_id, &c.native_id)
+                    .await
+                    .is_none()
+            {
                 let mut cache = self
                     .read_occupancy_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if cache.len() >= 128 && !cache.contains_key(&key) {
-                    cache.retain(|_, (at, _)| at.elapsed() < READ_OCCUPANCY_CACHE_TTL);
-                    if cache.len() >= 128 {
-                        cache.clear();
+                // 二次复核代次后再落盘缓存，彻底关闭 check 与锁 cache 之间的 ABA 窗口。
+                if self.read_occupancy_cache_epoch.load(Ordering::Acquire) == epoch_before {
+                    if cache.len() >= 128 && !cache.contains_key(&cache_key) {
+                        cache.retain(|_, (at, _)| at.elapsed() < READ_OCCUPANCY_CACHE_TTL);
+                        if cache.len() >= 128 {
+                            cache.clear();
+                        }
                     }
+                    cache.insert(cache_key, (Instant::now(), occupied));
                 }
-                cache.insert(key, (Instant::now(), occupied));
             }
             if let Some(tx) = tx {
                 let _ = tx.send(Some(occupied));
             }
             return occupied;
         }
-        self.is_externally_occupied(c).await
+        matches!(
+            self.probe_external_occupancy(Some(&c.id), &c.config, &c.native_id, true, source)
+                .await,
+            ExternalOccupancy::Occupied
+        )
     }
 
     /// 写操作或启动 ACP 前的强制占用保护：只要检测到外部 Antigravity App / CLI 占用，立即拒绝写入。
@@ -4586,6 +5235,14 @@ impl Antigravity {
         }
         let effective_cwd = c.effective_cwd().to_owned();
         let app_data_dir = Self::resolve_session_app_data_dir(self.resolve_gemini_root(&c.config).await, &c.native_id).await;
+        // 后台 ACP 同步会短暂以 `session/load` 打开目标原生会话；持有过渡租约直至 `client.close()` 退出释放锁句柄，
+        // 避免并发侧栏或详情刷新把 Elves 自己的同步进程误判为外部占用。
+        let _sync_lease = self.acquire_owned_session_lease(
+            &c.config.instance_id(),
+            &c.native_id,
+            Some(id),
+            "sync_discovered",
+        );
         let (client, mut channels) =
             AcpClient::spawn(&c.config, &c.cwd, &c.linux_cwd, app_data_dir, false, None).await?;
         let mut updates = Vec::new();
@@ -4682,7 +5339,7 @@ impl Antigravity {
             }
         }
         // 用户要求检测 agy CLI / Antigravity App 占用：若被外部占用，参考 Codex/Claude 原位提示“已在另一个应用中打开”并只读保护。
-        let occupied = self.is_externally_occupied_for_read(&c).await;
+        let occupied = self.is_externally_occupied_for_read(&c, "detail").await;
         if c.discovered && !c.history_loaded && !occupied {
             self.spawn_background_acp_sync(id).await;
         }
@@ -4816,7 +5473,7 @@ impl Antigravity {
                 c = refreshed;
             }
         }
-        let occupied = self.is_externally_occupied_for_read(&c).await;
+        let occupied = self.is_externally_occupied_for_read(&c, "history").await;
         if c.discovered && !c.history_loaded && !occupied {
             self.spawn_background_acp_sync(id).await;
         }
@@ -5032,7 +5689,8 @@ impl Antigravity {
         }
     }
 
-    /// 在已完成 `initialize` + `authenticate` 的预热 ACP 连接上绑定会话（`session/new` / `session/resume` / `session/load`）。
+    /// 在已完成 `initialize` + `authenticate` 的预热 ACP 连接上绑定会话（`session/new` / `session/resume` / `session/load`），
+    /// 并返回过渡期托管租约：调用方须持续持有至 `self.runtimes.insert(...)` 完成（或失败路径 `client.close().await` 结束）后再释放。
     async fn finish_start_runtime(
         self: &Arc<Self>,
         prewarmed: PrewarmedAcpClient,
@@ -5043,6 +5701,7 @@ impl Antigravity {
         Value,
         AcpChannels,
         Option<(Vec<Value>, bool)>,
+        Option<OwnedSessionLease>,
     )> {
         let PrewarmedAcpClient {
             client,
@@ -5055,6 +5714,13 @@ impl Antigravity {
             dangerously_skip_permissions,
             effective_cwd,
         } = prewarmed;
+        let inst_id = c.config.instance_id();
+        // 恢复已有原生会话前先登记启动过渡租约，覆盖 session/resume(load) 锁盘至入表（或失败关闭）的全过程。
+        let mut startup_lease = if !create_new && !c.native_id.is_empty() {
+            self.acquire_owned_session_lease(&inst_id, &c.native_id, Some(&c.id), "starting")
+        } else {
+            None
+        };
         let setup_res = async {
             let setup = if create_new || c.native_id.is_empty() {
                 let _stage = crate::send_timing::stage("agyAcpSessionNewMs");
@@ -5084,6 +5750,21 @@ impl Antigravity {
         .await;
         let setup = match setup_res {
             Ok((setup, tier)) => {
+                if startup_lease.is_none()
+                    && let Some(new_nid) = setup["sessionId"].as_str().filter(|s| !s.is_empty())
+                {
+                    let owner_tid = if c.id.starts_with("antigravity-pending-") {
+                        format!("antigravity-{new_nid}")
+                    } else {
+                        c.id.clone()
+                    };
+                    startup_lease = self.acquire_owned_session_lease(
+                        &inst_id,
+                        new_nid,
+                        Some(&owner_tid),
+                        "starting",
+                    );
+                }
                 if let Some(account) = &account {
                     let _stage = crate::send_timing::stage("agyQuotaRememberMs");
                     self.remember_quota_login(&c.config, &account.scope, &client, tier.as_ref())
@@ -5144,7 +5825,7 @@ impl Antigravity {
             supports_steering,
             dangerously_skip_permissions,
         });
-        Ok((runtime, setup, channels, initial_commands))
+        Ok((runtime, setup, channels, initial_commands, startup_lease))
     }
 
     /// 启动新的 `agy acp` 进程并完成初始化与建/恢会话，返回尚未挂载监听泵的通道，
@@ -5158,6 +5839,7 @@ impl Antigravity {
         Value,
         AcpChannels,
         Option<(Vec<Value>, bool)>,
+        Option<OwnedSessionLease>,
     )> {
         let prewarmed = self.prewarm_acp_client(c, create_new).await?;
         self.finish_start_runtime(prewarmed, c, create_new).await
@@ -5222,19 +5904,22 @@ impl Antigravity {
                     return Ok((existing, Value::Null));
                 }
                 let mut runtimes = self.runtimes.lock().await;
-                if runtimes
-                    .get(&c.id)
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &existing))
-                {
-                    runtimes.remove(&c.id)
-                } else {
-                    None
-                }
+                self.remove_runtime_with_closing_lease(
+                    &mut runtimes,
+                    &c.id,
+                    &c.config.instance_id(),
+                    Some(&existing),
+                    "permission_mode_restart",
+                )
             };
-            if let Some(old_rt) = old_rt {
+            if let Some((old_rt, closing_lease)) = old_rt {
                 let _close_stage = crate::send_timing::stage("agyRuntimeReuseCloseMs");
-                let _ = old_rt.client.session_close(&old_rt.native_session_id).await;
-                old_rt.client.close().await;
+                let _ = spawn_close_runtime_with_lease(
+                    old_rt,
+                    closing_lease,
+                    CloseRuntimeMode::SessionCloseThenClose,
+                )
+                .await;
             }
         }
         crate::send_timing::set_cold_start(true);
@@ -5292,7 +5977,7 @@ impl Antigravity {
                 }
             }
         }
-        let (runtime, setup, channels, initial_commands) = match prewarmed.take() {
+        let (runtime, setup, channels, initial_commands, startup_lease) = match prewarmed.take() {
             Some(p) if p.is_compatible(c, create_new) => {
                 self.finish_start_runtime(p, c, create_new).await?
             }
@@ -5312,8 +5997,13 @@ impl Antigravity {
             {
                 conv.native_id = runtime.native_session_id.clone();
                 if let Err(err) = self.persist_locked(&mut saved, None).await {
-                    let _ = runtime.client.session_close(&runtime.native_session_id).await;
-                    runtime.client.close().await;
+                    drop(saved);
+                    let _ = spawn_close_runtime_with_lease(
+                        runtime,
+                        startup_lease,
+                        CloseRuntimeMode::SessionCloseThenClose,
+                    )
+                    .await;
                     return Err(err);
                 }
             }
@@ -5322,6 +6012,8 @@ impl Antigravity {
             .lock()
             .await
             .insert(c.id.clone(), runtime.clone());
+        self.invalidate_read_occupancy_cache(&c.config.instance_id(), &runtime.native_session_id);
+        drop(startup_lease);
         if let Some((commands, supports_goal)) = initial_commands {
             self.record_available_commands(&c.id, commands, supports_goal).await;
         }
@@ -7066,21 +7758,30 @@ impl Antigravity {
                 .get(id)
                 .is_some_and(|map| !map.is_empty());
             if !is_active && !has_requests {
-                let mut runtimes = self.runtimes.lock().await;
-                if runtimes
+                let inst_id = saved
+                    .conversations
                     .get(id)
-                    .is_some_and(|current| Arc::ptr_eq(current, runtime))
-                {
-                    runtimes.remove(id)
-                } else {
-                    None
-                }
+                    .map(|conv| conv.config.instance_id())
+                    .unwrap_or_default();
+                let mut runtimes = self.runtimes.lock().await;
+                self.remove_runtime_with_closing_lease(
+                    &mut runtimes,
+                    id,
+                    &inst_id,
+                    Some(runtime),
+                    "evict_missing_session",
+                )
             } else {
                 None
             }
         };
-        if let Some(old_rt) = evicted {
-            old_rt.client.close().await;
+        if let Some((old_rt, closing_lease)) = evicted {
+            let _ = spawn_close_runtime_with_lease(
+                old_rt,
+                closing_lease,
+                CloseRuntimeMode::Immediate,
+            )
+            .await;
         }
     }
 
@@ -7762,7 +8463,7 @@ impl Antigravity {
             turns: SharedTurns::default(),
         };
 
-        let (runtime, setup, mut channels, mut initial_commands) = {
+        let (runtime, setup, mut channels, mut initial_commands, startup_lease) = {
             let _stage = crate::send_timing::stage("agyEnsureRuntimeMs");
             self.start_runtime(&temp_conv, true).await?
         };
@@ -7833,7 +8534,12 @@ impl Antigravity {
                 .collect();
         }
         if let Err(err) = Self::apply_acp_options(&runtime, &mut c, &effective_payload).await {
-            runtime.client.close().await;
+            let _ = spawn_close_runtime_with_lease(
+                runtime,
+                startup_lease,
+                CloseRuntimeMode::Immediate,
+            )
+            .await;
             return Err(err);
         }
         crate::send_timing::set_model_and_effort(&c.model, &c.effort, c.permission_mode.as_deref());
@@ -7873,7 +8579,12 @@ impl Antigravity {
             if let Err(err) = self.persist_locked(&mut saved, Some(&id)).await {
                 saved.conversations.remove(&id);
                 drop(saved);
-                runtime.client.close().await;
+                let _ = spawn_close_runtime_with_lease(
+                    runtime,
+                    startup_lease,
+                    CloseRuntimeMode::Immediate,
+                )
+                .await;
                 return Err(err);
             }
         }
@@ -7883,6 +8594,8 @@ impl Antigravity {
             .lock()
             .await
             .insert(id.clone(), runtime.clone());
+        self.invalidate_read_occupancy_cache(&inst_id, &runtime.native_session_id);
+        drop(startup_lease);
         self.spawn_runtime_pumps_with_buffered(
             id.clone(),
             runtime.clone(),
@@ -8902,7 +9615,9 @@ impl Antigravity {
                 continue;
             }
             if let Ok(candidate_conv) = self.conversation(&id).await
-                && self.is_externally_occupied(&candidate_conv).await
+                && self
+                    .is_externally_occupied_with_source(&candidate_conv, "queue_drain")
+                    .await
             {
                 let paused = {
                     let mut saved = self.saved.lock().await;
@@ -9884,7 +10599,7 @@ impl Antigravity {
                                 return Err(err);
                             }
                         };
-                        let (new_runtime, _, channels, initial_commands) = match prewarmed {
+                        let (new_runtime, _, channels, initial_commands, startup_lease) = match prewarmed {
                             Some(p) if p.is_compatible(&c, true) => {
                                 self.finish_start_runtime(p, &c, true).await?
                             }
@@ -9917,11 +10632,12 @@ impl Antigravity {
                         }
                         .await;
                         if let Err(err) = prepared {
-                            let _ = new_runtime
-                                .client
-                                .session_close(&new_runtime.native_session_id)
-                                .await;
-                            new_runtime.client.close().await;
+                            let _ = spawn_close_runtime_with_lease(
+                                new_runtime,
+                                startup_lease,
+                                CloseRuntimeMode::SessionCloseThenClose,
+                            )
+                            .await;
                             return Err(err);
                         }
                         drop(discovery_guard);
@@ -9929,6 +10645,11 @@ impl Antigravity {
                             .lock()
                             .await
                             .insert(id.into(), new_runtime.clone());
+                        self.invalidate_read_occupancy_cache(
+                            &c.config.instance_id(),
+                            &new_runtime.native_session_id,
+                        );
+                        drop(startup_lease);
                         if let Some((commands, supports_goal)) = initial_commands {
                             self.record_available_commands(id, commands, supports_goal)
                                 .await;
@@ -9995,14 +10716,30 @@ impl Antigravity {
                                 .get(id)
                                 .is_some_and(|map| !map.is_empty());
                             if !is_active && !has_requests {
-                                self.runtimes.lock().await.remove(id)
+                                let inst_id = saved
+                                    .conversations
+                                    .get(id)
+                                    .map(|conv| conv.config.instance_id())
+                                    .unwrap_or_else(|| c.config.instance_id());
+                                let mut runtimes = self.runtimes.lock().await;
+                                self.remove_runtime_with_closing_lease(
+                                    &mut runtimes,
+                                    id,
+                                    &inst_id,
+                                    None,
+                                    "set_permissions_restart",
+                                )
                             } else {
                                 None
                             }
                         };
-                        if let Some(old_rt) = old_rt {
-                            let _ = old_rt.client.session_close(&old_rt.native_session_id).await;
-                            old_rt.client.close().await;
+                        if let Some((old_rt, closing_lease)) = old_rt {
+                            let _ = spawn_close_runtime_with_lease(
+                                old_rt,
+                                closing_lease,
+                                CloseRuntimeMode::SessionCloseThenClose,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -10487,8 +11224,18 @@ impl Antigravity {
             .lock(&format!("discover:{}", c.config.instance_id()))
             .await;
         let _discovery_guard = discovery_gate.lock().await;
+        // `session/fork` 读取源会话 `.db` 复制轨迹，若源会话当前处于空闲态，短暂持源会话过渡租约避免并发探测把 Elves 自身分支读盘误判为外部占用。
+        let source_fork_lease = self.acquire_owned_session_lease(
+            &c.config.instance_id(),
+            &c.native_id,
+            Some(id),
+            "fork_source",
+        );
         let setup = match client.session_fork(&c.native_id, &effective_cwd).await {
-            Ok(setup) => setup,
+            Ok(setup) => {
+                drop(source_fork_lease);
+                setup
+            }
             Err(err) => {
                 if let Some(account) = &account
                     && acp::needs_login(&err)
@@ -10497,9 +11244,48 @@ impl Antigravity {
                         .await;
                 }
                 client.close().await;
+                drop(source_fork_lease);
                 return Err(err);
             }
         };
+        let Some(new_native_id) = setup["sessionId"]
+            .as_str()
+            .filter(|s| local_store::valid_native_id(s))
+            .map(str::to_owned)
+        else {
+            client.close().await;
+            return Ok(json!({
+                "ok": false,
+                "outcomeUnknown": true,
+                "message": "原生分支未返回新会话身份，请核对会话列表；不要重复创建",
+            }));
+        };
+        let new_id = format!("antigravity-{new_native_id}");
+        // 拿到新原生身份后第一时间登记过渡租约（早于 remember_quota_login 与冲突关闭分支），覆盖入表或关闭全过程。
+        let fork_lease = self.acquire_owned_session_lease(
+            &c.config.instance_id(),
+            &new_native_id,
+            Some(&new_id),
+            "forking",
+        );
+        if new_native_id == c.native_id {
+            client.close().await;
+            drop(fork_lease);
+            return Ok(json!({
+                "ok": false,
+                "outcomeUnknown": true,
+                "message": "原生分支返回身份无效，请核对会话列表；不要重复创建",
+            }));
+        }
+        if new_id == id || self.saved.read_snapshot().conversations.contains_key(&new_id) {
+            client.close().await;
+            drop(fork_lease);
+            return Ok(json!({
+                "ok": false,
+                "outcomeUnknown": true,
+                "message": "原生分支返回身份与已有会话冲突，请核对会话列表；不要重复创建",
+            }));
+        }
         let tier = projection::extract_tier(&auth).or_else(|| projection::extract_tier(&setup));
         if let Some(account) = &account {
             self.remember_quota_login(&c.config, &account.scope, &client, tier.as_ref())
@@ -10518,35 +11304,6 @@ impl Antigravity {
                     ));
                 }
             }
-        }
-        let Some(new_native_id) = setup["sessionId"]
-            .as_str()
-            .filter(|s| local_store::valid_native_id(s))
-            .map(str::to_owned)
-        else {
-            client.close().await;
-            return Ok(json!({
-                "ok": false,
-                "outcomeUnknown": true,
-                "message": "原生分支未返回新会话身份，请核对会话列表；不要重复创建",
-            }));
-        };
-        if new_native_id == c.native_id {
-            client.close().await;
-            return Ok(json!({
-                "ok": false,
-                "outcomeUnknown": true,
-                "message": "原生分支返回身份无效，请核对会话列表；不要重复创建",
-            }));
-        }
-        let new_id = format!("antigravity-{new_native_id}");
-        if new_id == id || self.saved.read_snapshot().conversations.contains_key(&new_id) {
-            client.close().await;
-            return Ok(json!({
-                "ok": false,
-                "outcomeUnknown": true,
-                "message": "原生分支返回身份与已有会话冲突，请核对会话列表；不要重复创建",
-            }));
         }
 
         let supports_image = init["agentCapabilities"]["promptCapabilities"]["image"] == true;
@@ -10734,7 +11491,12 @@ impl Antigravity {
             let mut saved = self.saved.lock().await;
             if saved.conversations.contains_key(&new_id) {
                 drop(saved);
-                runtime.client.close().await;
+                let _ = spawn_close_runtime_with_lease(
+                    runtime,
+                    fork_lease,
+                    CloseRuntimeMode::Immediate,
+                )
+                .await;
                 return Ok(json!({
                     "ok": false,
                     "outcomeUnknown": true,
@@ -10753,7 +11515,12 @@ impl Antigravity {
             if let Err(err) = self.persist_locked(&mut saved, Some(&new_id)).await {
                 saved.conversations.remove(&new_id);
                 drop(saved);
-                runtime.client.close().await;
+                let _ = spawn_close_runtime_with_lease(
+                    runtime,
+                    fork_lease,
+                    CloseRuntimeMode::Immediate,
+                )
+                .await;
                 return Ok(json!({
                     "ok": false,
                     "outcomeUnknown": true,
@@ -10767,9 +11534,16 @@ impl Antigravity {
                 .lock()
                 .await
                 .insert(new_id.clone(), runtime.clone());
+            self.invalidate_read_occupancy_cache(&c.config.instance_id(), &new_native_id);
+            drop(fork_lease);
             self.spawn_runtime_pumps(new_id.clone(), runtime.clone(), channels);
         } else {
-            runtime.client.close().await;
+            let _ = spawn_close_runtime_with_lease(
+                runtime,
+                fork_lease,
+                CloseRuntimeMode::Immediate,
+            )
+            .await;
         }
 
         let catalog_goal_support = self.cached_goal_support(&new_conv.config, &new_conv.cwd).await;
@@ -11157,29 +11931,34 @@ impl Antigravity {
             {
                 return Err(error(409, "目标会话存在待处理审批或提问，本次在线维护已取消"));
             }
+            let inst_id = conv.config.instance_id();
             let mut runtimes = self.runtimes.lock().await;
             match runtimes.get(thread_id) {
                 Some(rt) if rt.native_session_id != expected_native_id => {
                     return Err(error(409, "原生连接身份已变化，本次在线维护已取消"));
                 }
-                Some(_) => runtimes.remove(thread_id),
+                Some(_) => self.remove_runtime_with_closing_lease(
+                    &mut runtimes,
+                    thread_id,
+                    &inst_id,
+                    None,
+                    "maintenance_close",
+                ),
                 None => None,
             }
         };
-        let Some(rt) = runtime else {
+        let Some((rt, closing_lease)) = runtime else {
             return Ok(());
         };
-        if rt.client.is_live() {
-            let _ = rt.client.session_close(&rt.native_session_id).await;
-        }
-        if let Err(err) = rt.client.close_idle_for_deletion().await {
-            // 连接已从 self.runtimes 摘除：优雅退出失败时必须强制清理子进程，避免脱离托管成为孤儿进程永久占用原生会话。
-            rt.client.close().await;
-            return Err(error(
-                503,
-                format!("无法确认空闲原生连接已安全退出，本次维护已取消：{err}"),
-            ));
-        }
+        spawn_close_runtime_with_lease(
+            rt,
+            closing_lease,
+            CloseRuntimeMode::IdleForMaintenanceOrDeletion {
+                fail_on_session_close_err: false,
+            },
+        )
+        .await
+        .map_err(|err| error(503, format!("关闭空闲原生连接任务异常中断：{err}")))??;
         Ok(())
     }
 

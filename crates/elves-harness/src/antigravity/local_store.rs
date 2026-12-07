@@ -153,39 +153,119 @@ pub(crate) fn detect_session_app_data_dir(
     None
 }
 
-/// 本机只读核对 Antigravity 会话是否正被其他进程（Antigravity App / IDE / 终端 `agy` CLI / 其他 ACP 进程）占用。
-///
-/// 判定依据（经本机实测确认，绝不新建文件或改写任何字节）：
-/// 1. `~/.gemini/<dir>/presence/<native_id>.lock` 若存在且已被外部进程持有 OS 排他锁（Antigravity App/IDE 活跃打开）；
-/// 2. Windows 下 `~/.gemini/<dir>/conversations/<native_id>.db` 若存在且以 `share_mode(0)` 只读打开触发共享冲突
-///    （`ERROR_SHARING_VIOLATION=32` / `ERROR_LOCK_VIOLATION=33`，覆盖 `agy` CLI、其他 `agy acp` 与桌面 App 持有句柄）。
-pub(crate) fn is_local_session_occupied(gemini_root: &Path, native_id: &str) -> bool {
+/// 本机占用探测命中的具体来源（供诊断日志定位误报或确认外部持有形态）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalOccupancyKind {
+    PresenceLock,
+    DbHandle,
+}
+
+impl LocalOccupancyKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::PresenceLock => "presence_lock",
+            Self::DbHandle => "db_handle",
+        }
+    }
+}
+
+/// 本机占用探测命中详情。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalOccupancyHit {
+    pub(crate) kind: LocalOccupancyKind,
+    pub(crate) os_error: Option<i32>,
+}
+
+/// 同一进程内对相同文件路径串行化 Windows `share_mode(0)` 占用探测，
+/// 防止并行 `/api/read/thread`、`/api/read/history`、`/api/read/sidebar` 与删除预检互相撞锁产生假阳性。
+pub(crate) fn local_occupancy_stripe_for_path(path: &Path) -> &'static std::sync::Mutex<()> {
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+
+    const STRIPE_COUNT: usize = 64;
+    static STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| (0..STRIPE_COUNT).map(|_| Mutex::new(())).collect());
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    #[cfg(windows)]
+    {
+        canonical
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .hash(&mut hasher);
+    }
+    #[cfg(not(windows))]
+    {
+        canonical.hash(&mut hasher);
+    }
+    &stripes[(hasher.finish() as usize) % STRIPE_COUNT]
+}
+
+#[cfg(windows)]
+fn probe_windows_db_handle_once(db_path: &Path) -> Option<LocalOccupancyHit> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _stripe_guard = local_occupancy_stripe_for_path(db_path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(db_path)
+    {
+        Ok(file) => {
+            drop(file);
+            None
+        }
+        Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) => Some(LocalOccupancyHit {
+            kind: LocalOccupancyKind::DbHandle,
+            os_error: err.raw_os_error(),
+        }),
+        Err(_) => None,
+    }
+}
+
+/// 单次无休眠本机占用探测：命中 `.lock` 返回 `(PresenceLock, None)`，命中 Windows `.db` 返回 `(DbHandle, Some(db_path))`。
+fn probe_local_session_occupancy_once(
+    gemini_root: &Path,
+    native_id: &str,
+) -> Option<(LocalOccupancyHit, Option<PathBuf>)> {
     if !valid_native_id(native_id) || !gemini_root.is_absolute() {
-        return false;
+        return None;
     }
     let lock_file_name = format!("{native_id}.lock");
     #[cfg(windows)]
     let db_file_name = format!("{native_id}.db");
     for dir in PRODUCT_DATA_DIRS {
-        // 1) 核对 presence/<native_id>.lock 的真实 OS 文件锁（未加锁的残留空文件不算占用）。
+        // 1) 核对 presence/<native_id>.lock 的真实 OS 排他文件锁（未加锁的残留空文件不算占用）。
+        // 需求约束：Elves 自身并发只读探测不得互相触发假阳性，使用共享锁 try_lock_shared 仅与外部排他锁互斥。
         if let Some((lock_path, meta)) =
             safe_descendant_path(gemini_root, &[dir, "presence", &lock_file_name])
             && meta.is_file()
         {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-            {
-                Ok(file) => match file.try_lock() {
+            match std::fs::OpenOptions::new().read(true).open(&lock_path) {
+                Ok(file) => match file.try_lock_shared() {
                     Ok(()) => {
                         let _ = file.unlock();
                     }
-                    Err(std::fs::TryLockError::WouldBlock) => return true,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        return Some((
+                            LocalOccupancyHit {
+                                kind: LocalOccupancyKind::PresenceLock,
+                                os_error: None,
+                            },
+                            None,
+                        ));
+                    }
                     Err(std::fs::TryLockError::Error(err))
                         if matches!(err.raw_os_error(), Some(32 | 33)) =>
                     {
-                        return true;
+                        return Some((
+                            LocalOccupancyHit {
+                                kind: LocalOccupancyKind::PresenceLock,
+                                os_error: err.raw_os_error(),
+                            },
+                            None,
+                        ));
                     }
                     Err(_) => {}
                 },
@@ -193,7 +273,13 @@ pub(crate) fn is_local_session_occupied(gemini_root: &Path, native_id: &str) -> 
                     if err.kind() == std::io::ErrorKind::WouldBlock
                         || matches!(err.raw_os_error(), Some(32 | 33)) =>
                 {
-                    return true;
+                    return Some((
+                        LocalOccupancyHit {
+                            kind: LocalOccupancyKind::PresenceLock,
+                            os_error: err.raw_os_error(),
+                        },
+                        None,
+                    ));
                 }
                 Err(_) => {}
             }
@@ -202,42 +288,105 @@ pub(crate) fn is_local_session_occupied(gemini_root: &Path, native_id: &str) -> 
         // 2) Windows 下以只读且不共享模式探测 conversations/<native_id>.db 句柄占用（不读写内容，立即释放）。
         #[cfg(windows)]
         {
-            use std::os::windows::fs::OpenOptionsExt;
             if let Some((db_path, meta)) =
                 safe_descendant_path(gemini_root, &[dir, "conversations", &db_file_name])
                 && meta.is_file()
+                && let Some(hit) = probe_windows_db_handle_once(&db_path)
             {
-                match std::fs::OpenOptions::new()
-                    .read(true)
-                    .share_mode(0)
-                    .open(&db_path)
-                {
-                    Ok(file) => drop(file),
-                    Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) => {
-                        return true;
-                    }
-                    Err(_) => {}
-                }
+                return Some((hit, Some(db_path)));
             }
         }
     }
-    false
+    None
+}
+
+/// 本机只读核对 Antigravity 会话是否正被其他进程（Antigravity App / IDE / 终端 `agy` CLI / 其他 ACP 进程）占用，
+/// 并返回命中的锁/句柄类型及系统错误码。
+///
+/// 判定依据（经本机实测确认，绝不新建文件或改写任何字节）：
+/// 1. `~/.gemini/<dir>/presence/<native_id>.lock` 若存在且已被外部进程持有 OS 排他锁（改用只读共享锁 `try_lock_shared` 探测，
+///    与外部排他锁互斥、并发探测彼此兼容不互撞）；
+/// 2. Windows 下 `~/.gemini/<dir>/conversations/<native_id>.db` 若存在且以 `share_mode(0)` 只读打开触发共享冲突
+///    （`ERROR_SHARING_VIOLATION=32` / `ERROR_LOCK_VIOLATION=33`，覆盖 `agy` CLI、其他 `agy acp` 与桌面 App 持有句柄）。
+///    当 `confirm_transient_db = true` 时，对仅命中 `.db` 共享冲突的情形先释放分片锁再退避 60ms 复测一次，
+///    过滤 Windows Defender / 搜索索引等毫秒级只读扫描导致的闪锁，且绝不持锁休眠阻塞同桶其他会话。
+pub(crate) fn probe_local_session_occupancy(
+    gemini_root: &Path,
+    native_id: &str,
+    confirm_transient_db: bool,
+) -> Option<LocalOccupancyHit> {
+    let (first_hit, db_path) = probe_local_session_occupancy_once(gemini_root, native_id)?;
+    #[cfg(windows)]
+    if confirm_transient_db && first_hit.kind == LocalOccupancyKind::DbHandle
+        && let Some(path) = db_path
+    {
+        // 分片锁已在 probe_windows_db_handle_once 返回时释放，休眠 60ms 期间绝不阻塞同桶无关会话。
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        return probe_windows_db_handle_once(&path);
+    }
+    #[cfg(not(windows))]
+    let _ = (confirm_transient_db, db_path);
+    Some(first_hit)
+}
+
+pub(crate) fn is_local_session_occupied(gemini_root: &Path, native_id: &str) -> bool {
+    probe_local_session_occupancy(gemini_root, native_id, false).is_some()
+}
+
+/// 批量本机占用探测：开启 `confirm_transient_db` 时，首轮全量无休眠探测，
+/// 仅对首次命中 Windows `.db` 冲突的候选统一休眠一次 60ms 后批量复测（将 O(N*60ms) 降为 O(60ms)）。
+pub(crate) fn local_session_occupancy_detailed(
+    gemini_root: &Path,
+    native_ids: &[String],
+    confirm_transient_db: bool,
+) -> std::collections::BTreeMap<String, Option<LocalOccupancyHit>> {
+    let mut results = BTreeMap::new();
+    let mut db_recheck: Vec<(String, PathBuf)> = Vec::new();
+    for id in native_ids.iter().filter(|id| valid_native_id(id)) {
+        match probe_local_session_occupancy_once(gemini_root, id) {
+            Some((hit, Some(db_path)))
+                if cfg!(windows)
+                    && confirm_transient_db
+                    && hit.kind == LocalOccupancyKind::DbHandle =>
+            {
+                results.insert(id.clone(), None);
+                db_recheck.push((id.clone(), db_path));
+            }
+            Some((hit, _)) => {
+                results.insert(id.clone(), Some(hit));
+            }
+            None => {
+                results.insert(id.clone(), None);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if !db_recheck.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        for (id, db_path) in db_recheck {
+            results.insert(id, probe_windows_db_handle_once(&db_path));
+        }
+    }
+    results
 }
 
 pub(crate) fn local_session_occupancy(
     gemini_root: &Path, native_ids: &[String],
 ) -> std::collections::BTreeMap<String, bool> {
-    native_ids.iter().filter(|id| valid_native_id(id)).map(|id|
-        (id.clone(), is_local_session_occupied(gemini_root, id))).collect()
+    local_session_occupancy_detailed(gemini_root, native_ids, false)
+        .into_iter()
+        .map(|(id, hit)| (id, hit.is_some()))
+        .collect()
 }
 
-/// WSL 内批量只读核对指定 Antigravity 会话是否正被其他进程占用（检查 `presence/<id>.lock` 的 `flock` 与 `/proc/*/fd` 打开的 `.db`）；
+/// WSL 内批量只读核对指定 Antigravity 会话是否正被其他进程占用（检查 `presence/<id>.lock` 的共享 `flock` 与 `/proc/*/fd` 打开的 `.db`），
+/// 返回每个会话命中的原因（`None` 表示空闲，`Some("presence_lock")` / `Some("wsl_proc_fd")` 表示被占用）；
 /// 探测超时、命令失败或环境无效时返回 `None` 供调用方按三态（Free / Occupied / Unknown）处理。
-pub(crate) async fn wsl_session_occupancy(
+pub(crate) async fn wsl_session_occupancy_detailed(
     distribution: &str,
     user: &str,
     native_ids: &[String],
-) -> Option<std::collections::BTreeMap<String, bool>> {
+) -> Option<std::collections::BTreeMap<String, Option<String>>> {
     if !cfg!(windows)
         || native_ids.is_empty() || native_ids.len() > 128
         || native_ids.iter().any(|id| !valid_native_id(id))
@@ -248,10 +397,10 @@ pub(crate) async fn wsl_session_occupancy(
         return None;
     }
     // 用户要求列表显示占用；每批最多 128 个、各不超过 128 字符的 ID，避免超过 Windows 命令行长度，并只扫描一次 /proc。
-    // 与单会话详情共用锁/句柄判定；不创建锁、不读取正文或凭据，失败保持未知。
+    // 使用 LOCK_SH（共享锁）探测 presence/<id>.lock：与外部排他锁互斥，并发只读探测之间互不撞锁；不创建锁、不读取正文或凭据，失败保持未知。
     const SCRIPT: &str = r#"import fcntl, json, os, sys
 nids = sys.argv[1:]
-states = dict.fromkeys(nids, False)
+states = dict.fromkeys(nids, None)
 home = os.path.expanduser("~")
 dirs = ("antigravity", "antigravity-cli", "antigravity-ide")
 for nid in nids:
@@ -259,18 +408,18 @@ for nid in nids:
         lp = os.path.join(home, ".gemini", d, "presence", nid + ".lock")
         if os.path.isfile(lp) and not os.path.islink(lp):
             try:
-                fd = os.open(lp, os.O_RDWR)
+                fd = os.open(lp, os.O_RDONLY)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 except BlockingIOError:
-                    states[nid] = True
+                    states[nid] = "presence_lock"
                 finally:
                     os.close(fd)
             except OSError:
                 pass
 targets = {os.path.realpath(os.path.join(home, ".gemini", d, "conversations", nid + ".db")): nid
-           for nid in nids if not states[nid] for d in dirs}
+           for nid in nids if states[nid] is None for d in dirs}
 my_pid = str(os.getpid())
 for pid in os.listdir("/proc"):
     if not pid.isdigit() or pid == my_pid:
@@ -281,7 +430,7 @@ for pid in os.listdir("/proc"):
             try:
                 dest = os.path.realpath(os.readlink(os.path.join(fd_dir, name)))
                 if dest in targets:
-                    states[targets[dest]] = True
+                    states[targets[dest]] = "wsl_proc_fd"
             except OSError:
                 continue
     except OSError:
@@ -4237,6 +4386,98 @@ mod tests {
             drop(holder);
             assert!(!is_local_session_occupied(&gemini, "cli-sess-2"));
         }
+    }
+
+    #[test]
+    fn concurrent_local_occupancy_probes_never_false_positive_on_free_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join(".gemini");
+        let presence = gemini.join("antigravity-cli").join("presence");
+        let convs = gemini.join("antigravity-cli").join("conversations");
+        std::fs::create_dir_all(&presence).unwrap();
+        std::fs::create_dir_all(&convs).unwrap();
+
+        let nid = "concurrent-free-sess";
+        std::fs::write(presence.join(format!("{nid}.lock")), b"").unwrap();
+        std::fs::write(convs.join(format!("{nid}.db")), b"sqlite-placeholder").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let root = gemini.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let ids = vec![nid.to_owned()];
+                for _ in 0..50 {
+                    assert!(
+                        !is_local_session_occupied(&root, nid),
+                        "并发只读探测同一空闲会话绝不能因排他锁或 share_mode(0) 互相撞锁误报占用"
+                    );
+                    assert_eq!(
+                        local_session_occupancy_detailed(&root, &ids, true)[nid],
+                        None
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_transient_db_handle_is_filtered_by_confirm_while_persistent_handle_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join(".gemini");
+        let convs = gemini.join("antigravity-cli").join("conversations");
+        std::fs::create_dir_all(&convs).unwrap();
+        let nid = "transient-db-sess";
+        let db_path = convs.join(format!("{nid}.db"));
+        std::fs::write(&db_path, b"sqlite-placeholder").unwrap();
+
+        // 1) 持续持有 .db 句柄时，启用二次复核仍稳定检出 DbHandle
+        let persistent = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&db_path)
+            .unwrap();
+        let hit = probe_local_session_occupancy(&gemini, nid, true);
+        assert_eq!(hit.map(|h| h.kind), Some(LocalOccupancyKind::DbHandle));
+        drop(persistent);
+
+        // 2) 短暂只读打开 30ms 后释放（模拟杀毒/索引扫描）：先确认无复核会命中，再验证复核路径实际走满 ~60ms 且过滤掉闪锁
+        let db_for_thread = db_path.clone();
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_worker = std::sync::Arc::clone(&ready);
+        let release_gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release_worker = std::sync::Arc::clone(&release_gate);
+        let scanner = std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new().read(true).open(&db_for_thread).unwrap();
+            ready_worker.wait();
+            release_worker.wait();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            drop(file);
+        });
+        ready.wait();
+        assert_eq!(
+            probe_local_session_occupancy(&gemini, nid, false).map(|h| h.kind),
+            Some(LocalOccupancyKind::DbHandle),
+            "先决确认：scanner 持句柄期间无复核探测必须命中 DbHandle"
+        );
+        let started = std::time::Instant::now();
+        release_gate.wait();
+        assert_eq!(
+            probe_local_session_occupancy(&gemini, nid, true),
+            None,
+            "毫秒级只读扫描触发的瞬时 .db 共享冲突应被 60ms 二次复核过滤"
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(50),
+            "必须实际走过 60ms 二次复核路径，避免未命中首次冲突就虚假通过"
+        );
+        scanner.join().unwrap();
     }
 
     #[test]

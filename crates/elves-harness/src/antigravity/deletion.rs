@@ -190,35 +190,33 @@ impl Antigravity {
                 {
                     return Err(error(409, "会话存在待处理审批或提问，本次未删除"));
                 }
+                let inst_id = conv.config.instance_id();
                 let mut runtimes = self.runtimes.lock().await;
                 match runtimes.get(&child.id) {
                     Some(rt) if rt.native_session_id != child.native_id => {
                         return Err(error(409, "原生连接身份已变化，本次未删除"));
                     }
-                    Some(_) => runtimes.remove(&child.id),
+                    Some(_) => self.remove_runtime_with_closing_lease(
+                        &mut runtimes,
+                        &child.id,
+                        &inst_id,
+                        None,
+                        "deletion_close",
+                    ),
                     None => None,
                 }
             };
-            if let Some(runtime) = runtime {
-                if runtime.client.is_live()
-                    && let Err(e) = runtime
-                        .client
-                        .session_close(&runtime.native_session_id)
-                        .await
-                {
-                    // 已从 self.runtimes 摘除的空闲连接若 session/close 失败，须强制收尾防止孤儿进程永久占用会话，
-                    // 同时仍 Fail-Closed 返回 503 取消本次删除。
-                    runtime.client.close().await;
-                    return Err(error(503, format!("无法关闭空闲原生连接，本次未删除：{e}")));
-                }
-                if let Err(e) = runtime.client.close_idle_for_deletion().await {
-                    // stdin EOF 后 10s 未正常退出时强制终止卡死子进程以防孤儿泄露与永久自锁，仍 Fail-Closed 取消本次删除。
-                    runtime.client.close().await;
-                    return Err(error(
-                        503,
-                        format!("无法确认空闲原生连接已保存退出，本次未删除：{e}"),
-                    ));
-                }
+            if let Some((runtime, closing_lease)) = runtime {
+                // 不可取消后台任务持关闭租约完成 session/close + close_idle_for_deletion（失败时强制 close 防孤儿进程）。
+                super::spawn_close_runtime_with_lease(
+                    runtime,
+                    closing_lease,
+                    super::CloseRuntimeMode::IdleForMaintenanceOrDeletion {
+                        fail_on_session_close_err: true,
+                    },
+                )
+                .await
+                .map_err(|e| error(503, format!("关闭空闲原生连接任务异常中断，本次未删除：{e}")))??;
             }
         }
         let close_idle_ms = close_started.elapsed().as_millis() as u64;

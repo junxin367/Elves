@@ -150,6 +150,10 @@ fn sqlite_immutable_uri(path: &Path) -> anyhow::Result<String> {
 #[cfg(windows)]
 fn file_unoccupied(path: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
+    // 与 local_store 本机占用探测共用同一按路径分片锁，避免删除预检与侧栏/详情探测在 share_mode(0) 上互相撞锁。
+    let _stripe_guard = crate::antigravity::local_store::local_occupancy_stripe_for_path(path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -179,13 +183,15 @@ fn presence_unoccupied(root: &Path, id: &str) -> bool {
             Err(_) => return false,
             Ok(true) => {}
         }
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
+        let Ok(file) = OpenOptions::new().read(true).open(&path) else {
             return false;
         };
-        if fs2::FileExt::try_lock_exclusive(&file).is_err() {
+        // 预检阶段使用共享锁探测，与外部排他锁互斥、与 Elves 自身只读占用探测兼容不互撞；
+        // execute 阶段仍按排他锁 try_lock_exclusive 守护真实删盘窗口。
+        if file.try_lock_shared().is_err() {
             return false;
         }
-        let _ = fs2::FileExt::unlock(&file);
+        let _ = file.unlock();
     }
     true
 }
