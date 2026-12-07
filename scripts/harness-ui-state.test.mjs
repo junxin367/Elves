@@ -19601,17 +19601,17 @@ function approvalAreaHarness(preceding = [], viewport = { offsetTop: 0, height: 
   context.nativeConnectionVersion ??= 1;
   vm.runInContext(sourceSection("function fitApprovalArea()", "function refitComposerMenus("), context);
   return { context, root, anchor, styles, fit: () => context.fitApprovalArea(),
-    bottom: () => anchor.getBoundingClientRect().top - 8 - parseFloat(styles.get("--approval-lift")) };
+    bottom: () => anchor.getBoundingClientRect().top - 3 - parseFloat(styles.get("--approval-lift")) };
 }
 
 test("问答卡紧贴输入栏上沿并覆盖队列，不再为队列菜单抬升", () => {
-  // 用户新要求参考原生问答：输入栏 top=735，卡片保留 8px 间隔，允许叠在队列 top=701 上方。
+  // 用户要求（2026-12-07）：输入栏 top=735，卡片保留 3px 间隔，允许叠在队列 top=701 上方。
   const queueContext = { top: 701, width: 760, height: 36 };
   const h = approvalAreaHarness([queueContext]);
   h.fit();
   assert.equal(h.styles.get("--approval-lift"), "0px");
-  assert.equal(h.styles.get("--approval-available-height"), "719px");
-  assert.equal(h.bottom(), 727);
+  assert.equal(h.styles.get("--approval-available-height"), "724px");
+  assert.equal(h.bottom(), 732);
   assert.ok(h.bottom() > queueContext.top, "问答弹层覆盖排队区域，不能抬到队列上方");
 });
 
@@ -19623,11 +19623,11 @@ test("问答卡不因目标、pending 条或项目选择抬升，普通权限审
   ]) {
     const h = approvalAreaHarness(preceding);
     h.fit();
-    assert.equal(h.bottom(), 727);
-    assert.equal(h.styles.get("--approval-available-height"), "719px");
+    assert.equal(h.bottom(), 732);
+    assert.equal(h.styles.get("--approval-available-height"), "724px");
     h.root.questionCard = false; h.fit();
-    assert.equal(h.bottom(), preceding[0].top - 8);
-    assert.equal(h.styles.get("--approval-available-height"), `${preceding[0].top - 16}px`);
+    assert.equal(h.bottom(), preceding[0].top - 3);
+    assert.equal(h.styles.get("--approval-available-height"), `${preceding[0].top - 11}px`);
   }
 });
 
@@ -19642,7 +19642,7 @@ test("无前置内容、空容器或隐藏元素保留原问答卡位置与视�
     const h = approvalAreaHarness(preceding);
     h.fit();
     assert.equal(h.styles.get("--approval-lift"), "0px");
-    assert.equal(h.styles.get("--approval-available-height"), "719px");
+    assert.equal(h.styles.get("--approval-available-height"), "724px");
     h.context.window.visualViewport = { offsetTop: 120, height: 400 };
     h.fit();
     assert.equal(h.bottom(), 512);
@@ -19664,7 +19664,7 @@ test("权限审批切换为问答后清理旧抬升，队列目标展开或收�
   assert.equal(h.styles.get("--approval-lift"), "175px");
   h.root.questionCard = true; h.fit();
   assert.equal(h.styles.get("--approval-lift"), "0px");
-  assert.equal(h.bottom(), 727);
+  assert.equal(h.bottom(), 732);
   content.height = 0;
   h.fit();
   assert.equal(h.styles.get("--approval-lift"), "0px");
@@ -19672,12 +19672,12 @@ test("权限审批切换为问答后清理旧抬升，队列目标展开或收�
   content.height = 177;
   h.fit();
   assert.equal(h.styles.get("--approval-lift"), "0px");
-  assert.equal(h.styles.get("--approval-available-height"), "719px");
+  assert.equal(h.styles.get("--approval-available-height"), "724px");
 });
 
 test("问答卡无内容或没有定位锚点时不写布局，无可用视口空间时高度为零", () => {
   const h = approvalAreaHarness([{ top: 100, width: 760, height: 80 }], { offsetTop: 200, height: 300 });
-  h.anchor.getBoundingClientRect = () => ({ top: 208 });
+  h.anchor.getBoundingClientRect = () => ({ top: 203 });
   h.fit();
   assert.equal(h.styles.get("--approval-available-height"), "0px");
   assert.equal(h.bottom(), 200);

@@ -1052,8 +1052,8 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .claude-usage-metric>.ui-icon svg{width:12px;height:12px;stroke-width:1.8}
 .claude-usage-slash,.claude-usage-reset{color:var(--muted)}
 .claude-usage-reset{margin:0 0 0 auto;flex:0 0 auto;font-size:11px;text-align:right}
-/* 用户要求问答弹层贴近输入栏并叠在排队信息上方；8px 间隔与 fitApprovalArea 同步，权限审批保留原避让抬升。 */
-.composer-anchor>.approval-area{position:absolute;left:0;right:0;bottom:calc(100% + 8px + var(--approval-lift,0px));z-index:10;max-height:min(35dvh,var(--approval-available-height,35dvh));padding:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;border-radius:12px;background:var(--side);box-shadow:0 8px 28px #0002}
+/* 用户要求（2026-12-07）：问答与审批弹层贴近输入栏，间隔固定 3px，与 composer-rules.js fitFloatingApprovalArea 同步。 */
+.composer-anchor>.approval-area{position:absolute;left:0;right:0;bottom:calc(100% + 3px + var(--approval-lift,0px));z-index:10;max-height:min(35dvh,var(--approval-available-height,35dvh));padding:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;border-radius:12px;background:var(--side);box-shadow:0 8px 28px #0002}
 .composer-anchor>.approval-area:empty{display:none}
 .approval-area>.approval-card:last-child{margin-bottom:0}
 .composer-input-content{min-width:0}
@@ -3935,8 +3935,8 @@ body{font-weight:var(--ui-font-weight,400)}
 /* =====================================================================
  * 用户确认（2026-12-06）问答与审核流程双端重构（PC + 手机 + 侧边会话通用）：
  * 1) 审批/问答迁移至底部文档流 .composer-dock-stage，彻底消除悬空遮挡正文；
- * 2) 问答无论展开还是收起为 38px 胶囊均直接叠压在消息队列上方（grid-area:1/1，贴近输入栏 8px，不叠加队列高度）；
- *    普通审核保留避让在消息队列上方 8px；
+ * 2) 用户要求（2026-12-07）：问答无论展开还是收起为 38px 胶囊均直接叠压在消息队列上方（grid-area:1/1，贴近输入栏 3px，不叠加队列高度）；
+ *    普通审核保留避让在消息队列上方 3px；
  * 3) 弹窗展开时下方原有 .composer 收紧为两行紧凑态（单行 24px 编辑区 + 原有完整工具栏按钮与外侧 20px 统计/额度）；
  *    点击输入框或手动点右上角收起按钮时均平滑恢复 80px 完整编辑区，点击输入区触发的收起在点击他处时自动恢复弹窗；
  * 4) 所有降级与联动状态均通过显式类名控制，不依赖 :has()，兼容旧版 Android WebView。
@@ -3954,12 +3954,12 @@ body{font-weight:var(--ui-font-weight,400)}
 /* 问答收起为 38px 胶囊时，将底层排队卡座进一步收束为 <=24px 且加大水平内缩至 18px，严丝合缝藏于半圆胶囊底弧内 */
 .composer-dock-stage.is-qa-overlap.is-approval-collapsed>.composer-context{max-height:24px!important;margin-inline:18px!important}
 .composer-dock-stage.is-qa-overlap>.approval-area .approval-card{box-shadow:0 6px 20px #00000024}
-/* 展开态卡片与收起态 38px 胶囊的 240ms 平滑网格行高过渡 */
-.approval-expanded-wrap{display:grid;grid-template-rows:1fr;opacity:1;margin-bottom:8px;transition:grid-template-rows 240ms cubic-bezier(.22,1,.36,1),opacity 180ms ease,margin-bottom 240ms cubic-bezier(.22,1,.36,1)}
+/* 展开态卡片与收起态 38px 胶囊的 240ms 平滑网格行高过渡；用户要求（2026-12-07）与下方编辑框/队列保持 3px 间距（与 composer-rules.js 同步） */
+.approval-expanded-wrap{display:grid;grid-template-rows:1fr;opacity:1;margin-bottom:3px;transition:grid-template-rows 240ms cubic-bezier(.22,1,.36,1),opacity 180ms ease,margin-bottom 240ms cubic-bezier(.22,1,.36,1)}
 .approval-expanded-wrap.is-collapsed{grid-template-rows:0fr;opacity:0;margin-bottom:0;pointer-events:none}
 .approval-expanded-inner{min-height:0;overflow:hidden}
 .approval-pill-wrap{display:grid;grid-template-rows:0fr;opacity:0;margin-bottom:0;pointer-events:none;transition:grid-template-rows 240ms cubic-bezier(.22,1,.36,1),opacity 180ms ease,margin-bottom 240ms cubic-bezier(.22,1,.36,1)}
-.approval-pill-wrap.is-visible{grid-template-rows:1fr;opacity:1;margin-bottom:8px;pointer-events:auto}
+.approval-pill-wrap.is-visible{grid-template-rows:1fr;opacity:1;margin-bottom:3px;pointer-events:auto}
 .approval-pill-inner{min-height:0;overflow:hidden}
 /* 精简卡片视觉（对齐 Codex App 紧凑密度并沿用 Elves 主题表面令牌） */
 .composer-dock-stage .approval-card{margin-bottom:0;padding:10px 12px;border:1px solid var(--line);border-radius:20px;background:var(--side);max-height:min(360px,46vh,var(--approval-available-height,46vh));max-height:min(360px,46dvh,var(--approval-available-height,46dvh));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}

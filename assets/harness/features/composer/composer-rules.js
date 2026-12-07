@@ -982,7 +982,8 @@ export function fitFloatingApprovalArea(root, { containerTop = 0, clearWhenEmpty
   }
   const parent = root.parentElement;
   if (!parent) return;
-  const viewport = window.visualViewport, padding = 8, gap = 8;
+  // 用户要求（2026-12-07）：问答与审批弹窗距输入栏/队列固定 3px，须与 style.css .approval-expanded-wrap / .approval-pill-wrap.is-visible / .composer-anchor>.approval-area 同步。
+  const viewport = window.visualViewport, padding = 8, gap = 3;
   const viewportTop = viewport?.offsetTop || 0, height = viewport?.height || window.innerHeight;
   const top = Math.max(viewportTop, containerTop || 0);
   if (parent.classList?.contains("composer-dock-stage")) {
