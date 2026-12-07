@@ -48730,3 +48730,48 @@ test("session-files directory preview renders entries, supports drilldown, and m
   assert.ok(host.querySelector(".session-files-directory-preview")?.querySelectorAll(".session-tools-status").some(n => n.textContent === "此目录为空。"));
   sf.dispose();
 });
+
+test("全系统滚动条统一采用 Codex App 边框色逻辑，会话栏滚动条位于右侧边距内不占用内容区", async () => {
+  const [styleCss, shellSource, previewSource, bridgeCss] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
+  ]);
+
+  assert.doesNotMatch(styleCss, /html\{scrollbar-color:var\(--muted\)/,
+    "不能继续用高对比 --muted 直接着色全局滚动条");
+  assert.match(styleCss, /@property --line-heavy\{syntax:"<color>";inherits:true;/,
+    "style.css 应注册 --line-heavy 以支持主题切换同帧过渡");
+  assert.match(styleCss, /--scrollbar-thumb:var\(--line\);--scrollbar-thumb-hover:var\(--line-heavy\)/,
+    ":root 应定义基于 --line / --line-heavy 的统一滚动条语义变量");
+  assert.match(styleCss, /\/\* @harness-shared-ui:start scrollbar \*\/[\s\S]*?:where\(\*\)\{scrollbar-color:var\(--scrollbar-thumb,var\(--line\)\) transparent\}[\s\S]*?:where\(\*:hover,\*:active\)\{scrollbar-color:var\(--scrollbar-thumb-hover,var\(--line-heavy,var\(--line\)\)\) transparent\}[\s\S]*?@media\(prefers-contrast:more\)\{[\s\S]*?scrollbar-color:CanvasText Canvas[\s\S]*?\/\* @harness-shared-ui:end scrollbar \*\//,
+    "全系统滚动条配色规则须纳入 @harness-shared-ui:start scrollbar 单一真源并覆盖默认/悬停/激活/高对比度");
+
+  assert.match(styleCss, /\.sidebar\{--sidebar-padding-inline:12px;z-index:var\(--layer-sidebar\);padding:16px var\(--sidebar-padding-inline\) 12px\}/,
+    ".sidebar 应以 --sidebar-padding-inline 统一维护左右 12px 边距");
+  assert.match(styleCss, /\.sidebar-content\{overflow-x:hidden;overflow-y:auto;scrollbar-gutter:stable;margin-right:calc\(-1 \* var\(--sidebar-padding-inline,12px\)\);padding-right:max\(0px,calc\(var\(--sidebar-padding-inline,12px\) - var\(--sidebar-scrollbar-width,0px\)\)\)\}/,
+    ".sidebar-content 应延伸至侧栏右边界并按实测滚动条宽度精确补偿右侧内边距");
+  assert.match(styleCss, /@media\(prefers-color-scheme:dark\)\{[^\n]*:root:not\(\[data-theme=light\]\)\{[^}]*--line-heavy:rgba\(237,237,237,\.156\)/,
+    "深色系统媒体查询的 --line-heavy 必须限定在 :root:not([data-theme=light])，避免覆盖手动浅色");
+  assert.doesNotMatch(styleCss, /@media\(prefers-color-scheme:dark\)\{:root\{[^}]*--line-heavy:/,
+    "深色系统媒体查询不得在无 :not([data-theme=light]) 守卫的裸 :root 上写入 --line-heavy");
+  assert.match(styleCss, /:root\[data-theme=dark\]\{[^}]*--line-heavy:rgba\(237,237,237,\.156\)/,
+    ":root[data-theme=dark] 应提供深色 --line-heavy 回退");
+  assert.match(shellSource, /sidebarPanel\?\.offsetWidth > 0/,
+    "shell.js 应同时校验外层 sidebarPanel.offsetWidth > 0，防止桌面折叠态误写 --sidebar-scrollbar-width");
+  assert.match(shellSource, /--sidebar-scrollbar-width/,
+    "shell.js 应实测 #sidebar-content 的真实滚动条宽度并写入 --sidebar-scrollbar-width");
+  assert.match(shellSource, /sidebarContent\.offsetWidth - sidebarContent\.clientWidth/,
+    "shell.js 应以 offsetWidth - clientWidth 计算真实滚动条占位宽度");
+  assert.match(previewSource, /"line-heavy"/,
+    "独立文件预览窗应同步 --line-heavy 以复用同一套悬停滚动条颜色");
+  assert.match(bridgeCss, /--scrollbar-thumb:\s*hsl\(var\(--foreground\)\s*\/\s*0\.084\)/,
+    "代理管理器深色主题应桥接与 Codex App 默认深色对比度一致的滚动条滑块色");
+  assert.match(bridgeCss, /--scrollbar-thumb-hover:\s*hsl\(var\(--foreground\)\s*\/\s*0\.156\)/,
+    "代理管理器深色主题应桥接与 Codex App 默认深色对比度一致的悬停滚动条色");
+  assert.match(bridgeCss, /--scrollbar-thumb:\s*hsl\(var\(--foreground\)\s*\/\s*0\.078\)/,
+    "代理管理器浅色主题应桥接与 Codex App 默认浅色对比度一致的滚动条滑块色");
+  assert.match(bridgeCss, /--scrollbar-thumb-hover:\s*hsl\(var\(--foreground\)\s*\/\s*0\.117\)/,
+    "代理管理器浅色主题应桥接与 Codex App 默认浅色对比度一致的悬停滚动条色");
+});

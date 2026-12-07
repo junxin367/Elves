@@ -4435,3 +4435,225 @@ test("UI-003 真实无头浏览器回归：全库指针态防误亮焦点框、�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test("真实浏览器验证：全局滚动条配色对齐 Codex App，会话栏滚动条位于右侧边距且不占用内容宽度", async (t) => {
+  const browserExe = await findChromiumExecutable();
+  if (!browserExe) {
+    t.skip("本机未检测到 Chromium/Chrome/Edge，跳过滚动条真实浏览器验证");
+    return;
+  }
+
+  const html = `<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <title>Sidebar Scrollbar Geometry & Color Test</title>
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    html, body { margin: 0; height: 100%; }
+  </style>
+</head>
+<body>
+  <div class="workspace" style="height:360px">
+    <aside id="session-sidebar" class="sidebar">
+      <div class="sidebar-header"><strong class="sidebar-brand"><span>Elves</span></strong></div>
+      <div class="sidebar-action"><button id="new-chat" class="new-chat" type="button">+ 新建会话</button></div>
+      <div id="sidebar-content" class="sidebar-content">
+        <div class="thread-row selected" id="row-1">
+          <button type="button" class="thread-link"><span class="thread-copy"><span class="thread-label">测试会话标题</span></span></button>
+        </div>
+        <div id="filler" style="height:800px"></div>
+      </div>
+    </aside>
+    <main class="conversation">
+      <div id="messages" class="messages"><div style="height:800px"></div></div>
+    </main>
+  </div>
+  <script type="module">
+    import { appearanceThemeColors } from "/features/appearance/theme.js";
+    const root = document.documentElement;
+    const colors = appearanceThemeColors("dark", { background: "#171717", foreground: "#ededed", accent: "#ededed", contrast: 60 });
+    for (const [k, v] of Object.entries(colors)) root.style.setProperty("--" + k, v);
+    const sc = document.getElementById("sidebar-content");
+    const aside = document.getElementById("session-sidebar");
+    const sync = () => {
+      if (aside.offsetWidth > 0 && sc.offsetWidth > 0) {
+        const next = Math.max(0, Math.round(sc.offsetWidth - sc.clientWidth)) + "px";
+        if (sc.style.getPropertyValue("--sidebar-scrollbar-width") !== next) {
+          sc.style.setProperty("--sidebar-scrollbar-width", next);
+        }
+      }
+    };
+    window.__syncSidebarScrollbar = sync;
+    sync();
+    window.__scrollbarReady = true;
+  </script>
+</body>
+</html>`;
+
+  const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+    if (urlPath === "/__test__/scrollbar.html") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(html);
+      return;
+    }
+    const rel = urlPath.replace(/^\/+/, "");
+    const full = path.resolve(assetRoot, rel);
+    if (!full.startsWith(assetRoot) || !existsSync(full)) {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    const ext = path.extname(full);
+    res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
+    res.end(await readFile(full));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const browser = await launchHeadlessBrowser(browserExe);
+  try {
+    const { cdp } = browser;
+    await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/__test__/scrollbar.html` });
+    for (let i = 0; i < 60; i++) {
+      if (await cdp.eval("window.__scrollbarReady === true")) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(await cdp.eval("window.__scrollbarReady === true"), true,
+      `滚动条测试页应加载成功：${cdp.exceptions.join(" | ")}`);
+    await cdp.eval(`window.__syncSidebarScrollbar?.()`);
+
+    const overflowMetrics = await cdp.eval(`(() => {
+      const aside = document.getElementById("session-sidebar");
+      const action = document.querySelector(".sidebar-action");
+      const sc = document.getElementById("sidebar-content");
+      const row = document.getElementById("row-1");
+      const msgs = document.getElementById("messages");
+      const asideBox = aside.getBoundingClientRect();
+      const actionBox = action.getBoundingClientRect();
+      const scBox = sc.getBoundingClientRect();
+      const rowBox = row.getBoundingClientRect();
+      const rootStyle = getComputedStyle(document.documentElement);
+      const scStyle = getComputedStyle(sc);
+      const msgsStyle = getComputedStyle(msgs);
+      return {
+        asideInnerRight: asideBox.right - parseFloat(getComputedStyle(aside).borderRightWidth || "0"),
+        actionLeft: actionBox.left,
+        actionRight: actionBox.right,
+        actionWidth: actionBox.width,
+        scRight: scBox.right,
+        scOffsetWidth: sc.offsetWidth,
+        scClientWidth: sc.clientWidth,
+        scrollbarWidth: sc.offsetWidth - sc.clientWidth,
+        rowLeft: rowBox.left,
+        rowRight: rowBox.right,
+        rowWidth: rowBox.width,
+        line: rootStyle.getPropertyValue("--line").trim(),
+        lineHeavy: rootStyle.getPropertyValue("--line-heavy").trim(),
+        scScrollbarColor: scStyle.scrollbarColor,
+        msgsScrollbarColor: msgsStyle.scrollbarColor,
+      };
+    })()`);
+
+    assert.ok(Math.abs(overflowMetrics.scRight - overflowMetrics.asideInnerRight) <= 1,
+      `滚动容器右缘(${overflowMetrics.scRight})应贴合侧栏右内边界(${overflowMetrics.asideInnerRight})以将滚动条放入右侧边距`);
+    assert.ok(Math.abs(overflowMetrics.rowRight - overflowMetrics.actionRight) <= 1,
+      `溢出时会话行右缘(${overflowMetrics.rowRight})应与顶部按钮右缘(${overflowMetrics.actionRight})对齐，不得被滚动条挤压`);
+    assert.ok(Math.abs(overflowMetrics.rowWidth - overflowMetrics.actionWidth) <= 1,
+      `溢出时会话行宽(${overflowMetrics.rowWidth})应等于内容区宽(${overflowMetrics.actionWidth})`);
+
+    // 取消溢出后对比行宽，验证显隐滚动条零横向跳动
+    const nonOverflowRowWidth = await cdp.eval(`(() => {
+      document.getElementById("filler").style.height = "10px";
+      window.__syncSidebarScrollbar?.();
+      return document.getElementById("row-1").getBoundingClientRect().width;
+    })()`);
+    assert.ok(Math.abs(nonOverflowRowWidth - overflowMetrics.rowWidth) <= 1,
+      `非溢出态(${nonOverflowRowWidth})与溢出态(${overflowMetrics.rowWidth})会话行宽应保持一致，禁止横向跳动`);
+    await cdp.eval(`document.getElementById("filler").style.height = "800px"; window.__syncSidebarScrollbar?.();`);
+
+    // 验证全系统统一滚动条配色：默认态为 --line，悬停主会话区不污染会话栏，悬停会话栏切换为 --line-heavy
+    assert.ok(overflowMetrics.scScrollbarColor.includes(overflowMetrics.line),
+      `默认态会话栏 scrollbar-color(${overflowMetrics.scScrollbarColor}) 应使用 --line(${overflowMetrics.line})`);
+    assert.ok(overflowMetrics.msgsScrollbarColor.includes(overflowMetrics.line),
+      `默认态正文区 scrollbar-color(${overflowMetrics.msgsScrollbarColor}) 应统一使用 --line(${overflowMetrics.line})`);
+
+    const hoverMsgs = await cdp.eval(`(() => {
+      const box = document.getElementById("messages").getBoundingClientRect();
+      return { x: Math.round(box.left + 40), y: Math.round(box.top + 40) };
+    })()`);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hoverMsgs.x, y: hoverMsgs.y });
+    const afterHoverMsgs = await cdp.eval(`({
+      msgs: getComputedStyle(document.getElementById("messages")).scrollbarColor,
+      sidebar: getComputedStyle(document.getElementById("sidebar-content")).scrollbarColor,
+    })`);
+    assert.ok(afterHoverMsgs.msgs.includes(overflowMetrics.lineHeavy),
+      `悬停正文区后其 scrollbar-color(${afterHoverMsgs.msgs}) 应切换为 --line-heavy(${overflowMetrics.lineHeavy})`);
+    assert.ok(afterHoverMsgs.sidebar.includes(overflowMetrics.line),
+      `悬停正文区时未悬停的会话栏 scrollbar-color(${afterHoverMsgs.sidebar}) 必须保持 --line(${overflowMetrics.line})，不得误继承祖先 hover`);
+
+    const hoverSidebar = await cdp.eval(`(() => {
+      const box = document.getElementById("sidebar-content").getBoundingClientRect();
+      return { x: Math.round(box.left + 40), y: Math.round(box.top + 40) };
+    })()`);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hoverSidebar.x, y: hoverSidebar.y });
+    const afterHoverSidebar = await cdp.eval(`({
+      msgs: getComputedStyle(document.getElementById("messages")).scrollbarColor,
+      sidebar: getComputedStyle(document.getElementById("sidebar-content")).scrollbarColor,
+    })`);
+    assert.ok(afterHoverSidebar.sidebar.includes(overflowMetrics.lineHeavy),
+      `悬停会话栏后其 scrollbar-color(${afterHoverSidebar.sidebar}) 应切换为 --line-heavy(${overflowMetrics.lineHeavy})`);
+    assert.ok(afterHoverSidebar.msgs.includes(overflowMetrics.line),
+      `鼠标移出会话正文后其 scrollbar-color(${afterHoverSidebar.msgs}) 应恢复默认 --line(${overflowMetrics.line})`);
+
+    // 验证桌面折叠态下不误覆盖已测得的 --sidebar-scrollbar-width
+    const collapsedCheck = await cdp.eval(`(() => {
+      const ws = document.querySelector(".workspace");
+      const sc = document.getElementById("sidebar-content");
+      const aside = document.getElementById("session-sidebar");
+      const before = sc.style.getPropertyValue("--sidebar-scrollbar-width");
+      ws.classList.add("sidebar-collapsed");
+      const collapsedAsideWidth = aside.offsetWidth;
+      window.__syncSidebarScrollbar?.();
+      const after = sc.style.getPropertyValue("--sidebar-scrollbar-width");
+      ws.classList.remove("sidebar-collapsed");
+      return { before, after, collapsedAsideWidth };
+    })()`);
+    assert.equal(collapsedCheck.collapsedAsideWidth, 0, "折叠态外层 .sidebar offsetWidth 应为 0");
+    assert.equal(collapsedCheck.after, collapsedCheck.before, "折叠态不得误改写已测得的 --sidebar-scrollbar-width");
+
+    // 验证纯 CSS 级联回退（清除内联 --line-heavy）：OS 深色+手动浅色须保持浅色重边框，OS 浅色+手动深色须切为深色重边框，高对比度回退系统色
+    await cdp.eval(`document.documentElement.style.removeProperty("--line-heavy");`);
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-color-scheme", value: "dark" }, { name: "prefers-contrast", value: "no-preference" }],
+    });
+    const darkOsLightTheme = await cdp.eval(`(() => {
+      document.documentElement.dataset.theme = "light";
+      return getComputedStyle(document.documentElement).getPropertyValue("--line-heavy").trim();
+    })()`);
+    assert.match(darkOsLightTheme, /^rgba\(31, 31, 31, 0\.11[78]\)$/,
+      `系统深色 + 手动 data-theme=light 且无内联 --line-heavy 时必须回落浅色重边框，不得被深色媒体查询覆盖，实际=${darkOsLightTheme}`);
+
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-color-scheme", value: "light" }, { name: "prefers-contrast", value: "no-preference" }],
+    });
+    const lightOsDarkTheme = await cdp.eval(`(() => {
+      document.documentElement.dataset.theme = "dark";
+      return getComputedStyle(document.documentElement).getPropertyValue("--line-heavy").trim();
+    })()`);
+    assert.match(lightOsDarkTheme, /^rgba\(237, 237, 237, 0\.15[67]\)$/,
+      `系统浅色 + 手动 data-theme=dark 且无内联 --line-heavy 时必须回落深色重边框，实际=${lightOsDarkTheme}`);
+
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-color-scheme", value: "dark" }, { name: "prefers-contrast", value: "more" }],
+    });
+    const highContrastColor = await cdp.eval(`getComputedStyle(document.getElementById("sidebar-content")).scrollbarColor`);
+    assert.ok(!highContrastColor.includes("rgba(0, 0, 0, 0)") && !highContrastColor.includes("transparent"),
+      `prefers-contrast:more 下 scrollbar-color(${highContrastColor}) 应回退系统高对比度颜色而非透明轨道`);
+
+    assert.equal(cdp.exceptions.length, 0, `滚动条验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

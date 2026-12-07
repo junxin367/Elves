@@ -13,6 +13,7 @@
 @property --text{syntax:"<color>";inherits:true;initial-value:#1f1f1f}
 @property --muted{syntax:"<color>";inherits:true;initial-value:#717171}
 @property --line{syntax:"<color>";inherits:true;initial-value:#e8e8e8}
+@property --line-heavy{syntax:"<color>";inherits:true;initial-value:rgba(31,31,31,.117)}
 @property --hover{syntax:"<color>";inherits:true;initial-value:#eeeeee}
 @property --sidebar-row-highlight{syntax:"<color>";inherits:true;initial-value:rgba(31,31,31,.053)}
 @property --code{syntax:"<color>";inherits:true;initial-value:#f7f7f7}
@@ -64,7 +65,7 @@
 html.theme-transition{
   --duration-control-color:0s;
   transition-property:--bg,--composer-bg,--appearance-card-bg,--appearance-card-translucent,--composer-hover,--control-bg,--control-hover,--menu-divider,--tooltip-bg,--tooltip-text,
-    --side,--side-tint,--text,--text-secondary,--muted,--line,--hover,--sidebar-row-highlight,--code,--accent,--on-accent,
+    --side,--side-tint,--text,--text-secondary,--muted,--line,--line-heavy,--hover,--sidebar-row-highlight,--code,--accent,--on-accent,
     --accent-text,--accent-text-hover,--accent-solid,--accent-solid-hover,--accent-solid-active,--accent-soft,--accent-soft-hover,
     --accent-soft-active,--accent-indicator,--focus-ring,--selection-bg,--selection-text,--primary-bg,--primary-text,--primary-hover,
     --primary-active,--user-message-bg,--user-message-text,--notice-bg,--notice-text,--notice-border,--notice-accent,
@@ -78,7 +79,7 @@ html.theme-transition{
 @supports not (color:contrast-color(#fff)){
   html.theme-transition:has(.appearance-screen:not([hidden])){transition:none}
 }
-:root{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color-scheme:light dark;--bg:#fff;--side:#f9f9f9;--text:#1f1f1f;--muted:#717171;--line:#e8e8e8;--hover:#eee;--code:#f7f7f7;--accent:#171717;--on-accent:#fff;--danger:#b42318;--green:#168350;--skill:#3f86c7;--skill-text:#2563a6;--font-size:1rem;font-size:var(--font-size)}
+:root{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;color-scheme:light dark;--bg:#fff;--side:#f9f9f9;--text:#1f1f1f;--muted:#717171;--line:#e8e8e8;--line-heavy:rgba(31,31,31,.117);--scrollbar-thumb:var(--line);--scrollbar-thumb-hover:var(--line-heavy);--hover:#eee;--code:#f7f7f7;--accent:#171717;--on-accent:#fff;--danger:#b42318;--green:#168350;--skill:#3f86c7;--skill-text:#2563a6;--font-size:1rem;font-size:var(--font-size)}
 /* 页面启动或旧缓存尚未写入派生变量时仍使用当前前景/背景；正常运行由 appearanceThemeColors 完整覆盖。 */
 :root{--text-secondary:var(--muted);--accent-text:var(--accent);--accent-text-hover:var(--accent);--accent-solid:var(--accent);--accent-solid-hover:var(--accent);--accent-solid-active:var(--accent);--accent-soft:var(--hover);--accent-soft-hover:var(--hover);--accent-soft-active:var(--hover);--accent-indicator:var(--accent);--focus-ring:var(--accent);--selection-bg:var(--hover);--selection-text:var(--text);--primary-bg:var(--text);--primary-text:var(--bg);--primary-hover:color-mix(in srgb,var(--text) 92%,var(--bg));--primary-active:color-mix(in srgb,var(--text) 86%,var(--bg));--user-message-bg:var(--hover);--user-message-text:var(--text);--notice-bg:var(--control-bg,var(--side));--notice-text:var(--text)}
 :root{--control-icon-size:32px;--control-inline-size:28px;--control-toolbar-size:32px;--control-menu-height:36px;--prompt-editor-max-height:180px;--popup-max-height:80dvh}
@@ -89,8 +90,8 @@ html.theme-transition{
 /* 审批保留琥珀色，信息态、警告文本与会话报错文本在浅/深色下分别保证 >= 4.5:1 对比度；其余新状态按用户确认的语义色区分。 */
 :root{--warning:#a56200;--warning-text:#8a5000;--danger-text:#b42318;--info:#2563eb}
 :root{--session-status-occupied:#9f4f84;--session-status-reply:#626b77;--session-status-scheduled:#7153c1;--session-status-background:#138564}
-@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}}
-:root[data-theme=dark]{--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}
+@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--line-heavy:rgba(237,237,237,.156);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}}
+:root[data-theme=dark]{--line-heavy:rgba(237,237,237,.156);--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger-text:#ff9c97;--info:#60a5fa;--skill-text:#75b7ef}
 /* 用户要求 PC 主导航为 52px：36px 按钮加左右各 8px；手机网页与 Android 由 data-mobile-navigation 取消整列占位。 */
 .remote-shell{--main-nav-width:52px;display:grid;grid-template-columns:var(--main-nav-width) minmax(0,1fr);height:100dvh;min-width:0;overflow:hidden}
 .remote-shell>.workspace{height:100%;min-width:0}
@@ -817,10 +818,21 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .history-load.ui-button{min-width:128px}
 :is(.icon-button,.pair-key-toggle,.priority-clear-button,.row-menu-button,.context-info,.message-action-button,.command-shell-copy,.transcript-event-info,.goal-edit-button,.goal-action-button,.queued-menu-button,.new-chat-project-clear,.scroll-to-bottom,.image-preview-close,.composer-attachment-remove):active:not(:disabled){opacity:.65}
 .error-text{color:var(--danger);white-space:pre-wrap}
-html{scrollbar-color:var(--muted) transparent}
+/* @harness-shared-ui:start scrollbar */
+/* 用户要求全系统统一参考 Codex App 滚动条颜色逻辑：
+ * 1) 默认态使用弱边框色 --scrollbar-thumb（对应 Codex --color-border / Elves --line，前景色 0.06+0.04*contrast 透明叠色）；
+ * 2) 悬停与拖拽激活态使用重边框色 --scrollbar-thumb-hover（对应 Codex --color-border-strong / Elves --line-heavy，
+ *    浅色 0.09+0.06*contrast、深色 0.12+0.06*contrast），轨道透明；
+ * 3) 高对比度辅助模式回退系统 CanvasText/Canvas；以 :where(*) 保持 0 特指度，避免子容器继承祖先 :hover 并允许局部覆盖。 */
+:where(*){scrollbar-color:var(--scrollbar-thumb,var(--line)) transparent}
+:where(*:hover,*:active){scrollbar-color:var(--scrollbar-thumb-hover,var(--line-heavy,var(--line))) transparent}
+@media(prefers-contrast:more){
+  :where(*),:where(*:hover,*:active){scrollbar-color:CanvasText Canvas}
+}
+::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
+/* @harness-shared-ui:end scrollbar */
 .initial-loading{display:grid;align-content:center;gap:12px;min-height:100dvh;max-width:480px;margin:0 auto;padding:24px;color:var(--muted);line-height:1.6}
 .initial-loading p{margin:0}
-::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
 .pair-page{display:flex;flex-direction:column;min-height:100vh;min-height:100dvh;padding:max(48px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) max(32px,env(safe-area-inset-bottom)) max(24px,env(safe-area-inset-left));overflow-y:auto}
 .pair-page::before,.pair-page::after{content:"";flex:3 0 0}
 .pair-page::after{flex-grow:7}
@@ -1224,7 +1236,13 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .ui-icon{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .ui-icon svg{display:block;width:100%;height:100%}
 /* @harness-shared-ui:end ui-icon */
-.sidebar{z-index:var(--layer-sidebar);padding:16px 12px 12px}
+.sidebar{--sidebar-padding-inline:12px;z-index:var(--layer-sidebar);padding:16px var(--sidebar-padding-inline) 12px}
+/* 用户要求会话栏滚动条位于右侧边距内且不占用内容区域：
+ * .sidebar-content 通过负右边距（-var(--sidebar-padding-inline)，默认 -12px）延伸至侧栏右边界，
+ * 配合 scrollbar-gutter:stable 与 shell.js 实测的 --sidebar-scrollbar-width，右侧内边距按 max(0px, 12px - 滚动条宽度) 精确补偿：
+ * - Windows/Linux 经典细滚动条（约 8~11px）完全落入右侧 12px 边距槽位，内容区右缘与顶部 .sidebar-header/.sidebar-action 对齐且不随溢出跳动；
+ * - macOS/Android 覆盖式滚动条（0px）保留完整 12px 右侧留白，防止内容贴边或被滚动条遮盖；同时禁止横向滚动。 */
+.sidebar-content{overflow-x:hidden;overflow-y:auto;scrollbar-gutter:stable;margin-right:calc(-1 * var(--sidebar-padding-inline,12px));padding-right:max(0px,calc(var(--sidebar-padding-inline,12px) - var(--sidebar-scrollbar-width,0px)))}
 .sidebar-header{gap:8px;padding:0 8px 16px}
 .sidebar-header strong{display:flex;align-items:center;min-width:0;line-height:24px}
 /* 用户指定产品 logo 使用原始 SVG；这里只约束显示尺寸，保留实例与项目原有图标。 */

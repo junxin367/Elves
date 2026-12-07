@@ -259,6 +259,13 @@ Harness 工作区与独立代理管理器（通过 `@harness-ui/*` 与 `@harness
 - 鼠标在 `300ms` 等待期内离开触发器，或触发页面/会话切换、关闭浮层操作时，必须立即取消挂起计时，不得延迟闪现；点击、轻触与键盘聚焦仍及时显示，不等待 hover 延迟。
 - 独立代理管理器全局 `[data-tooltip]` 提示保留 `1000ms` 延迟，满足 `>= 300ms` 下限。已点击打开的上下文菜单内二级子菜单切换属于菜单导航，不作为普通悬停提示处理。
 
+### 全局滚动条配色与会话栏滚动条占位
+
+全系统（Harness 本机工作区、独立文件预览窗、远程网页、PWA、Android 及独立代理管理器）通过 `assets/harness/style.css` 的 `@harness-shared-ui:start scrollbar` 单一真源共享同一套参考 Codex App 的滚动条配色逻辑：
+
+- **统一配色与状态**：默认滑块采用随当前主题前景色与对比度派生的弱边框透明色 `--scrollbar-thumb`（对齐 Codex `--color-border` / Elves `--line`，浅/深色 `0.06 + 0.04 * contrast`），鼠标悬停或拖拽激活时切换为重边框透明色 `--scrollbar-thumb-hover`（对齐 Codex `--color-border-strong` / Elves `--line-heavy`，浅色 `0.09 + 0.06 * contrast`、深色 `0.12 + 0.06 * contrast`），轨道与交角保持透明；系统开启 `prefers-contrast: more` 时回退 `CanvasText Canvas` 以保障无障碍可读性。禁止再用高对比 `--muted` 直接着色滚动条。
+- **会话栏滚动条置于右侧边距**：`.sidebar-content` 通过负右边距延伸至侧栏右边界（`-12px`），配合 `scrollbar-gutter: stable` 与实测 `--sidebar-scrollbar-width` 按 `max(0px, 12px - 滚动条宽度)` 补偿右侧内边距，使 Windows/Linux 细滚动条落在右侧 `12px` 边距槽位内而不压缩会话列表内容宽度（与顶部 `.sidebar-header` / `.sidebar-action` 右缘对齐、溢出切换零跳动），同时在 macOS/Android 覆盖式滚动条（`0px`）下保留完整 `12px` 右侧留白。
+
 ### Elves 安装、启动与 Harness
 
 安装包部署 `elves.exe`、`elves-manager.exe` 及卸载程序；桌面和完成页提供“Elves”，开始菜单同时提供“Elves 代理管理器”。代理管理器也可从 Elves 托盘菜单“打开代理管理器”启动，同一时间只运行一个，再次打开唤回原窗口，规则见 [Windows 客户端“原生窗口与生命周期”](../clients/windows-workspace.md#原生窗口与生命周期)。Harness 执行后端通过 `elves.exe --harness-service` 运行，管理器不再嵌入 Harness；旧 launcher、任务看板和 Codex App 注入代码继续删除。安装程序默认按当前用户权限运行并安装到 `$LOCALAPPDATA\Programs\Elves`；若检测到已有安装目录（如历史安装的 `Program Files` 目录）当前无写权限，保持原安装路径不变并自动按需请求管理员提权完成覆盖安装与卸载，同时向提权进程透传实际使用者的 `ELVES_STATE_DIR` 与快捷方式目录，避免 UAC 换账号读错数据目录，完成页在提权状态下回归普通桌面用户权限启动 Elves。

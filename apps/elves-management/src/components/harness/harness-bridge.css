@@ -24,6 +24,10 @@
   --control-hover: hsl(var(--accent));
   --hover: hsl(var(--accent));
   --line: hsl(var(--border));
+  /* 与 Harness theme.js（参考 Codex App 默认对比度：深色 60 -> 0.084 / 0.156）保持一致的全系统滚动条色板。 */
+  --line-heavy: hsl(var(--foreground) / 0.156);
+  --scrollbar-thumb: hsl(var(--foreground) / 0.084);
+  --scrollbar-thumb-hover: hsl(var(--foreground) / 0.156);
   --menu-divider: hsl(var(--border));
   --text: hsl(var(--foreground));
   --text-secondary: color-mix(in srgb, hsl(var(--foreground)) 78%, hsl(var(--muted-foreground)));
@@ -69,6 +73,10 @@
   --control-hover: hsl(var(--secondary));
   --hover: hsl(var(--accent));
   --line: hsl(var(--border));
+  /* 与 Harness theme.js（参考 Codex App 默认对比度：浅色 45 -> 0.078 / 0.117）保持一致的全系统滚动条色板。 */
+  --line-heavy: hsl(var(--foreground) / 0.117);
+  --scrollbar-thumb: hsl(var(--foreground) / 0.078);
+  --scrollbar-thumb-hover: hsl(var(--foreground) / 0.117);
   --menu-divider: hsl(var(--border));
   --text: hsl(var(--foreground));
   --text-secondary: color-mix(in srgb, hsl(var(--foreground)) 74%, hsl(var(--muted-foreground)));

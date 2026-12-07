@@ -232,6 +232,18 @@ export function shell() {
   let sidebarBackdropReadyAt = 0, sidebarBackdropPress = null;
   const sidebarIsOpen = () => compactSidebarMedia.matches
     ? workspace.classList.contains("sidebar-open") : desktopSidebarOpen;
+  const sidebarContent = $("#sidebar-content");
+  // 用户要求会话栏滚动条位于右侧边距内、不占用内容区域：
+  // 实测 #sidebar-content 的真实滚动条占位宽度（配合 CSS scrollbar-gutter:stable 与负右边距），
+  // 写入 --sidebar-scrollbar-width 以精确抵消右侧内边距；
+  // 隐藏或桌面折叠态（sidebarPanel.offsetWidth <= 0，注意折叠态下负右边距仍可能令子元素 offsetWidth=12）保留上次有效值避免误写。
+  const syncSidebarScrollbarWidth = () => {
+    if (!sidebarContent || !(sidebarPanel?.offsetWidth > 0) || !(sidebarContent.offsetWidth > 0)) return;
+    const next = `${Math.max(0, Math.round(sidebarContent.offsetWidth - sidebarContent.clientWidth))}px`;
+    if (sidebarContent.style.getPropertyValue("--sidebar-scrollbar-width") !== next) {
+      sidebarContent.style.setProperty("--sidebar-scrollbar-width", next);
+    }
+  };
   const syncSidebarLayout = () => {
     const compact = compactSidebarMedia.matches;
     const mobileOverlay = typeof sessionTools !== "undefined" && sessionTools?.hasMobileOverlay?.() === true;
@@ -250,6 +262,7 @@ export function shell() {
     toggle.setAttribute("aria-expanded", String(open));
     toggle.setAttribute("aria-label", label);
     toggle.title = label;
+    syncSidebarScrollbarWidth();
   };
   const focusSidebarControl = () => (compactSidebarMedia.matches && sidebarIsOpen()
     ? sidebarPanel.querySelector("button:not(:disabled)") : $("#open-sidebar"))?.focus({ preventScroll: true });
@@ -284,9 +297,15 @@ export function shell() {
     syncSidebarLayout();
   };
   compactSidebarMedia.addEventListener("change", onSidebarMediaChange);
+  const sidebarScrollbarObserver = sidebarContent && typeof ResizeObserver === "function"
+    ? new ResizeObserver(syncSidebarScrollbarWidth) : null;
+  sidebarScrollbarObserver?.observe(sidebarContent);
+  globalThis.addEventListener?.("resize", syncSidebarScrollbarWidth);
   setSyncRelatedSidebarLayout(syncSidebarLayout);
   setSidebarLayoutCleanup(() => {
     compactSidebarMedia.removeEventListener("change", onSidebarMediaChange);
+    sidebarScrollbarObserver?.disconnect();
+    globalThis.removeEventListener?.("resize", syncSidebarScrollbarWidth);
     if (syncRelatedSidebarLayout === syncSidebarLayout) setSyncRelatedSidebarLayout(null);
   });
   syncSidebarLayout();
