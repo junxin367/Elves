@@ -1,4 +1,4 @@
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 
 function Get-AndroidVersion {
     param([Parameter(Mandatory)][string]$RepositoryRoot)
@@ -29,7 +29,8 @@ function Get-AndroidVersion {
     [pscustomobject]@{
         VersionName = $values.versionName
         VersionCode = $versionCode
-        ApplicationId = "com.junxin367.codexelves"
+        # 用户明确要求包名统一为 com.junxin367.elves；须与 apps/elves-android/app/build.gradle 和 AppUpdatePolicy.java 一致
+        ApplicationId = "com.junxin367.elves"
         MinSdk = 26
         ApkName = "Elves-$($values.versionName)-android.apk"
         Tag = "android-v$($values.versionName)"

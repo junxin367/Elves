@@ -693,7 +693,7 @@ function enhanceApprovalSplitActions(root, state, card, request) {
       if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
         window.removeEventListener("resize", onViewportShift);
         window.removeEventListener("scroll", onViewportShift, true);
-        window.removeEventListener("codex-elves-native-back", onNativeBack, true);
+        window.removeEventListener("elves-native-back", onNativeBack, true);
       }
       if (state.activeOverlay?.node === node) state.activeOverlay = null;
       OPEN_DECK_OVERLAYS.delete(overlayEntry);
@@ -716,7 +716,7 @@ function enhanceApprovalSplitActions(root, state, card, request) {
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       window.addEventListener("resize", onViewportShift);
       window.addEventListener("scroll", onViewportShift, true);
-      window.addEventListener("codex-elves-native-back", onNativeBack, true);
+      window.addEventListener("elves-native-back", onNativeBack, true);
     }
     return close;
   };

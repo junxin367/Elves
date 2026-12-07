@@ -79,15 +79,15 @@ const ANALYSIS_CLOSE_TAG: &str = "</analysis>";
 /// 因此使用带版本前缀的自有载荷保存摘要。该前缀用于格式识别，不提供来源认证。
 ///
 /// v2 直接存明文摘要：JSON 已能安全携带换行、引号和中文，Base64 只会让载荷膨胀约 1/3。
-const REMOTE_COMPACTION_V2_SYNTHETIC_PREFIX: &str = "codex-elves-compaction-v2:";
+const REMOTE_COMPACTION_V2_SYNTHETIC_PREFIX: &str = "elves-compaction-v2:";
 
 /// 旧版 URL-safe Base64 载荷前缀，仅用于解码历史会话里已写入的 compaction。
 ///
 /// v2 明文自 0.3.5 起启用。TODO(0.3.7): 再迭代两个版本后删除该兼容分支及 `base64` 解码依赖。
-const REMOTE_COMPACTION_V2_LEGACY_BASE64_PREFIX: &str = "codex-elves-compaction-v1:";
+const REMOTE_COMPACTION_V2_LEGACY_BASE64_PREFIX: &str = "elves-compaction-v1:";
 
 /// 本地压缩结构化载荷：较早历史摘要 + 原始保留尾部。
-const LOCAL_COMPACTION_V3_STRUCTURED_PREFIX: &str = "codex-elves-compaction-v3:";
+const LOCAL_COMPACTION_V3_STRUCTURED_PREFIX: &str = "elves-compaction-v3:";
 
 // Codex legacy compaction 将摘要包装成 user 消息；只匹配完整的固定包装，
 // 不能在普通提问、日志引用或多模态内容的任意位置查找 v3 标记。
@@ -2294,7 +2294,7 @@ pub fn compaction_failure_sse(
 /// assistant 尾部无法安全续接时返回一个不产生任何新会话内容的 completed 响应。
 pub fn local_compaction_wait_for_user_response(request_json: &Value) -> Value {
     json!({
-        "id": "resp_codex_elves_wait_user",
+        "id": "resp_elves_wait_user",
         "object": "response",
         "created_at": 0,
         "status": "completed",

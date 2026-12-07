@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$RepositoryRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "../..")).Path,
     [string]$JavaHome = "",
@@ -16,10 +16,10 @@ $settings = Get-Content -LiteralPath $settingsFile -Raw -Encoding utf8 | Convert
 $keystore = Join-Path $PSScriptRoot $settings.storeFile
 if (-not (Test-Path -LiteralPath $keystore -PathType Leaf)) { throw "项目正式签名 keystore 不存在。" }
 $signingValues = @{
-    CODEX_ELVES_ANDROID_KEYSTORE = (Resolve-Path -LiteralPath $keystore).Path
-    CODEX_ELVES_ANDROID_STORE_PASSWORD = $settings.storePassword
-    CODEX_ELVES_ANDROID_KEY_ALIAS = $settings.keyAlias
-    CODEX_ELVES_ANDROID_KEY_PASSWORD = $settings.keyPassword
+    ELVES_ANDROID_KEYSTORE = (Resolve-Path -LiteralPath $keystore).Path
+    ELVES_ANDROID_STORE_PASSWORD = $settings.storePassword
+    ELVES_ANDROID_KEY_ALIAS = $settings.keyAlias
+    ELVES_ANDROID_KEY_PASSWORD = $settings.keyPassword
 }
 foreach ($value in $signingValues.Values) {
     if ([string]::IsNullOrWhiteSpace($value)) { throw "项目正式签名配置不完整。" }

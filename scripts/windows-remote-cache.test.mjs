@@ -58,7 +58,7 @@ test("Windows 普通 HTTP 使用原生资源缓存，并在前台请求结束后
     } } },
   };
   const context = vm.createContext({
-    __CODEX_ELVES_NATIVE_RESOURCES__: { version: 1 }, window: host, document,
+    __ELVES_NATIVE_RESOURCES__: { version: 1 }, window: host, document,
     navigator: { onLine: true }, isSecureContext: false,
     location: { protocol: "http:", origin: "http://127.0.0.1:49123", hostname: "127.0.0.1" },
     isAndroidContainer: () => false, Date: class extends Date { static now() { return now; } },
@@ -68,7 +68,7 @@ test("Windows 普通 HTTP 使用原生资源缓存，并在前台请求结束后
   });
   vm.runInContext(pwa.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, ""), context);
   assert.equal(context.getPwaCacheState().status, "ready");
-  windowEvents.get("codex-elves-app-ready")();
+  windowEvents.get("elves-app-ready")();
   await nextTurn();
   assert.equal(calls[0].command, "client_cache_status");
   const release = context.beginPwaForegroundWork();

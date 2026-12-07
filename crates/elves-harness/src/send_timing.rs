@@ -1,5 +1,5 @@
 //! 会话发送分阶段耗时统计：记录 Codex、Claude、Antigravity 在发送及队列引导时
-//! 前后端各阶段耗时及首个原生输出延迟，统一写入诊断日志（codex-elves.log）以便后续性能优化分析。
+//! 前后端各阶段耗时及首个原生输出延迟，统一写入诊断日志（elves.log）以便后续性能优化分析。
 //! 严禁记录用户消息正文、附件内容、文件路径或凭据等敏感信息，仅记录结构化 ID、枚举、计数与毫秒耗时。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -954,7 +954,7 @@ fn sanitize_client_report(payload: &Value, device: &Device, desktop_channel: boo
     Ok(Value::Object(detail))
 }
 
-/// 轻量前端发送耗时上报路由：仅接受白名单统计字段，写入同一诊断日志 `codex-elves.log`。
+/// 轻量前端发送耗时上报路由：仅接受白名单统计字段，写入同一诊断日志 `elves.log`。
 pub(crate) async fn report(
     State(state): State<WebState>,
     headers: HeaderMap,

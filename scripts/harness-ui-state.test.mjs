@@ -426,7 +426,7 @@ test("远程会话原生页面校验回环地址、端口、授权有效期与 F
 test("独立客户端忽略历史远程登录标记，网页和 Android 保留密码登录要求", async () => {
   const source = await loadHarnessAppSource();
   for (const native of [false, true]) {
-    const values = new Map([["codex-elves-auth-required", "1"]]);
+    const values = new Map([["elves-auth-required", "1"]]);
     const context = rawVm.createContext({
       isElvesClient: () => native,
       sessionStorage: { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value), removeItem: key => values.delete(key) },
@@ -435,7 +435,7 @@ test("独立客户端忽略历史远程登录标记，网页和 Android 保留�
     rawVm.runInContext("restoreAuthenticationRequirement()", context);
     assert.equal(rawVm.runInContext("initialAuthenticationRequired", context), !native);
     rawVm.runInContext("setAuthenticationRequired(true)", context);
-    assert.equal(values.has("codex-elves-auth-required"), !native);
+    assert.equal(values.has("elves-auth-required"), !native);
   }
 });
 
@@ -1121,7 +1121,7 @@ function sharedFixtureServer(context) {
   }
   // 新建页用例模拟服务端首次迁移旧记录，后续通过同一个模拟服务共享，不再向浏览器写偏好。
   if (context.localStorage?.records) for (const [name, text] of context.localStorage.records) {
-    const prefix = `codex-elves-new-chat-settings:${scope}`, modelPrefix = `codex-elves-new-chat-model:${scope}`;
+    const prefix = `elves-new-chat-settings:${scope}`, modelPrefix = `elves-new-chat-model:${scope}`;
     if (name.startsWith(prefix)) {
       const id = name.slice(prefix.length).replace(/^:/, "") || "codex:local";
       try { const value = JSON.parse(text); if (value?.version === 1) settings.newChat[id] ??= {
@@ -2335,7 +2335,7 @@ function clientUnreadBadgeHarness() {
   const context = nodeVm.createContext({ nativeConnectionVersion: 1,
     AbortController, workspaceSidePanel: false, pageLeaving: false, initialAuthenticationRequired: false,
     document: { hidden: true }, navigator: { onLine: true },
-    window: { __CODEX_ELVES_UNREAD_BADGE__: { setCount: count => counts.push(count) } },
+    window: { __ELVES_UNREAD_BADGE__: { setCount: count => counts.push(count) } },
     session: { device: { id: "device-a" } }, sidebar: null,
     privateInputScope: value => value?.device?.id,
     enabledInstanceIds: () => ["codex:local", "claude:wsl:test"],
@@ -2431,7 +2431,7 @@ test("仅独立客户端后台保留十五秒角标轮询，停止后清零且�
   requests[0].resolve({ recent: [{ id: "late", hasUnreadTurn: true }] });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(counts, [0]);
-  delete context.window.__CODEX_ELVES_UNREAD_BADGE__;
+  delete context.window.__ELVES_UNREAD_BADGE__;
   await context.refreshClientUnreadBadge();
   context.startClientUnreadBadgePolling();
   assert.equal(requests.length, 1, "普通网页没有新增后台查询");
@@ -3079,7 +3079,7 @@ test("普通浏览器没有本机文件入口，同源客户端侧边页可复�
     globalThis.window = { __TAURI__: { core: { invoke() {} } } };
     assert.equal(localInputBridge(), null);
     const bridge = { pick() {}, paste() {} };
-    globalThis.window = { parent: { __CODEX_ELVES_LOCAL_INPUTS__: bridge } };
+    globalThis.window = { parent: { __ELVES_LOCAL_INPUTS__: bridge } };
     assert.equal(localInputBridge(), bridge);
   } finally {
     if (previous === undefined) delete globalThis.window;
@@ -6561,7 +6561,7 @@ test("文件阅读字号默认12，旧配置和新设置都限制在6至14且独
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, matchMedia: () => ({ matches: false }) });
   vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
   for (const [saved, expected] of [[undefined, 12], [null, 12], [6, 6], [12, 12], [14, 14], [16, 14], [5, 6], ["8", 12]]) {
-    disk.setItem("codex-elves-web-appearance", JSON.stringify({ fontSize: 20, fileReadingFontSize: saved }));
+    disk.setItem("elves-web-appearance", JSON.stringify({ fontSize: 20, fileReadingFontSize: saved }));
     context.appearance = context.readAppearance();
     assert.equal(context.currentFileReadingFontSize(), expected);
     assert.equal(context.appearance.fontSize, 20);
@@ -6585,7 +6585,7 @@ test("新会话设置默认仅 Codex、正文950和界面14代码阅读12px字�
     dark: { background: "#222222", foreground: "#d4d4d4", accent: "#0078d4", button: "#16a34a", contrast: 60 }
   });
   assert.equal(defaults.backgroundOpacity, 35);
-  disk.setItem("codex-elves-web-appearance", JSON.stringify({ fontSize: 17, codeFontSize: 18, fileReadingFontSize: 13, conversationWidth: 100000,
+  disk.setItem("elves-web-appearance", JSON.stringify({ fontSize: 17, codeFontSize: 18, fileReadingFontSize: 13, conversationWidth: 100000,
     uiFont: "Consolas;url(invalid)", colors: { dark: { background: "#232323" } } }));
   const migrated = context.readAppearance();
   assert.equal(migrated.fontSize, 17); assert.equal(migrated.conversationWidth, 950);
@@ -6595,7 +6595,7 @@ test("新会话设置默认仅 Codex、正文950和界面14代码阅读12px字�
   assert.equal(migrated.palettes["vscode-plus"].dark.background, "#1f1f1f");
   migrated.palettes["vscode-plus"].dark.background = "#123456";
   assert.equal(migrated.palettes.chatgpt.dark.background, "#232323");
-  disk.setItem("codex-elves-web-appearance", JSON.stringify({ theme: "dark", themePreset: "vscode-plus",
+  disk.setItem("elves-web-appearance", JSON.stringify({ theme: "dark", themePreset: "vscode-plus",
     palettes: { elver: { light: { button: "#123456", contrast: 0 } },
       "vscode-plus": { dark: { button: "#abcdef", contrast: 100 } } }, backgroundOpacity: 1 }));
   const configured = context.readAppearance();
@@ -6823,7 +6823,7 @@ test("实例筛选可持久保存，旧类型选择迁到启用的默认实例�
   const context = vm.createContext({ nativeConnectionVersion: 1, localStorage: disk, sessionInstances: instances,
     matchMedia: () => ({ matches: false }) });
   vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
-  disk.setItem("codex-elves-web-appearance", JSON.stringify({ sessionFilter: "claude:wsl:b",
+  disk.setItem("elves-web-appearance", JSON.stringify({ sessionFilter: "claude:wsl:b",
     sessionInstances: { "codex:local": true, "claude:wsl:a": true, "claude:wsl:b": true } }));
   const preferences = { ...context.readAppearance(), ...context.legacySharedAppearance() };
   assert.deepEqual(Array.from(preferences.sessionFilter), ["claude:wsl:b"]);
@@ -7188,7 +7188,7 @@ test("多选筛选持久恢复时去重，混入全部项时以全部为准，�
     [[{}, null, 1, "../other", "claude:wsl:test"], ["claude:wsl:test"]],
     [[], "all"],
   ]) {
-    disk.setItem("codex-elves-web-appearance", JSON.stringify({ sessionFilter: saved }));
+    disk.setItem("elves-web-appearance", JSON.stringify({ sessionFilter: saved }));
     const filter = context.legacySharedAppearance().sessionFilter || "all";
     assert.deepEqual(Array.isArray(filter) ? Array.from(filter) : filter, expected);
   }
@@ -7762,7 +7762,7 @@ test("远程 PC、手机、PWA 和 Android 移除宿主机应用入口，伪造�
 
 test("项目右键菜单在本机桌面端提供“在资源管理器中打开”，仅传 projectId 且不覆盖首选应用", async () => {
   const requests = [], notices = [], sessionDisk = new Map(), localDisk = new Map([
-    ['codex-elves-open-in-v1:["device-a","E:\\\\repo"]', "vscode"]
+    ['elves-open-in-v1:["device-a","E:\\\\repo"]', "vscode"]
   ]);
   const project = { id: "project-1", name: "cpa-apikey-manager", cwd: "E:\\repo", pinned: false, threads: [] };
   const makeNode = (tag, className = "") => ({
@@ -7808,7 +7808,7 @@ test("项目右键菜单在本机桌面端提供“在资源管理器中打开�
   assert.equal(requests[0].path, "/api/workspace/open-in");
   assert.deepEqual(JSON.parse(JSON.stringify(requests[0].payload)), { projectId: "project-1", target: "fileManager" });
   assert.equal(requests[0].requestId, "req-project-explorer-1");
-  assert.equal(localDisk.get('codex-elves-open-in-v1:["device-a","E:\\\\repo"]'), "vscode",
+  assert.equal(localDisk.get('elves-open-in-v1:["device-a","E:\\\\repo"]'), "vscode",
     "项目右键打开资源管理器不得改写顶部 Open in 记住的首选 IDE");
   assert.equal(notices.length, 0);
 
@@ -8420,7 +8420,7 @@ test("实例偏好重新打开后保留全部关闭，草稿及模型上下文�
     creating: true, creationBackend: "claude", creationInstanceId: "claude:wsl:1",
     session: { claudeInstanceId: "claude:wsl:1" } });
   vm.runInContext((sourceSection("const APPEARANCE_COLOR_FIELDS =", "let ambientLightStatus =") + sourceSection("function conversationBackend(", "function privateInputScope(") + sourceSection("function sessionFilterValue(")), context);
-  disk.setItem("codex-elves-web-appearance", JSON.stringify({ sessionInstances: {}, sessionTypes: { codex: true, claude: true } }));
+  disk.setItem("elves-web-appearance", JSON.stringify({ sessionInstances: {}, sessionTypes: { codex: true, claude: true } }));
   context.appearance = { ...context.readAppearance(), ...context.legacySharedAppearance() };
   assert.equal(context.sessionInstanceEnabled("codex:local"), false);
   assert.equal(context.newChatBackendOptions().length, 0);
@@ -10048,7 +10048,7 @@ test("自动主题浅色阈值默认10，旧设置兼容且保存值收敛至5�
     [undefined, 10], [null, 10], [5, 5], [10, 10], [25, 25], [35, 35], [40, 40],
     [4, 5], [24, 24], [41, 40], [45, 40], [50, 40], ["40", 10], [35.5, 10],
   ]) {
-    disk.setItem("codex-elves-web-appearance", JSON.stringify({ themeMode: "auto", automaticThemeLightLux: saved }));
+    disk.setItem("elves-web-appearance", JSON.stringify({ themeMode: "auto", automaticThemeLightLux: saved }));
     context.appearance = context.readAppearance();
     assert.equal(context.currentAutomaticThemeLightLux(), expected);
     assert.equal(context.appearance.themeMode, "auto");
@@ -10857,7 +10857,7 @@ test("光照滑块仅在自动主题下显示，5至40可保存并在切换模�
   });
   Object.assign(h.context, {
     element, localStorage: disk, matchMedia: () => ({ matches: false }),
-    applyAppearance: save => { if (save) disk.setItem("codex-elves-web-appearance", JSON.stringify(h.appearance)); },
+    applyAppearance: save => { if (save) disk.setItem("elves-web-appearance", JSON.stringify(h.appearance)); },
   });
   h.appearance.themeMode = "manual";
   const host = element("div");
@@ -12095,7 +12095,7 @@ test("旧取回记录在已显示草稿时补齐 Skill 和附件，保留本页�
   assert.equal(edit.completeInput, true);
   assert.equal(edit.hydrating, false);
   assert.equal(c.attachmentOptions.readOnly, false);
-  const saved = JSON.parse(h.disk.getItem("codex-elves-queue-edits"));
+  const saved = JSON.parse(h.disk.getItem("elves-queue-edits"));
   assert.equal("hydrating" in saved[0], false);
   edit.completeInput = false; edit.imageEditing = edit.imageRemoval = true;
   edit.attachments = [{ kind: "inline", name: "本页新增.png", mime: "image/png", dataUrl: "data:image/png;base64,AQID", size: 3 }];
@@ -12349,7 +12349,7 @@ test("启动恢复与输入恢复横幅自动清理并忽略历史遗留的 queu
     recoveryScope: "scope-1", draft: { text: "真发送失败", skills: [], attachments: [] } };
   const otherScopeFailed = { id: "other-fail", action: "send", payload: { threadId: "main" }, deviceId: "other-dev",
     recoveryScope: "scope-2", sessionRecovery: true, draft: { text: "其他授权失败稿", skills: [], attachments: [] } };
-  storage.set("codex-elves-failed-inputs", JSON.stringify([legacy, { ...realFailed, sessionRecovery: true }, otherScopeFailed]));
+  storage.set("elves-failed-inputs", JSON.stringify([legacy, { ...realFailed, sessionRecovery: true }, otherScopeFailed]));
   const context = nodeVm.createContext({
     Set, Map, WeakMap, Array, Promise, Object, JSON,
     session: { device: { id: "dev", createdAtMs: 1 } },
@@ -12401,7 +12401,7 @@ test("启动恢复与输入恢复横幅自动清理并忽略历史遗留的 queu
   assert.equal(context.failedInputRecoveries.has(legacy.id), false, "sessionStorage 中的旧 queue-edit-ended 应被丢弃");
   assert.equal(context.failedInputRecoveries.has(realFailed.id), true);
   assert.equal(context.failedInputRecoveries.has(otherScopeFailed.id), false, "其他授权的记录不能载入当前作用域内存");
-  const storedAfterRestore = JSON.parse(storage.get("codex-elves-failed-inputs"));
+  const storedAfterRestore = JSON.parse(storage.get("elves-failed-inputs"));
   assert.deepEqual(storedAfterRestore.map(item => item.id), [realFailed.id, otherScopeFailed.id],
     "清理旧 queue-edit-ended 时不得误删其他授权作用域的有效恢复记录");
 
@@ -15548,7 +15548,7 @@ test("队列引导和删除unknown保留原回执，刷新只读恢复且不清�
     reopened.completed(0);
     await recovery;
     assert.equal(reopened.context.pending, null);
-    assert.equal(reopened.disk.getItem("codex-elves-pending"), null);
+    assert.equal(reopened.disk.getItem("elves-pending"), null);
     assert.deepEqual(reopened.draft, retained);
     assert.deepEqual(reopened.clearedDrafts, []);
     assert.equal(reopened.requests.filter(request => request.path.startsWith("/api/action/")).length, 0);
@@ -16348,7 +16348,7 @@ function sidebarDeletionHarness() {
     URLSearchParams, session: { device: { id: "device-a" }, readOnly: false }, connected: true,
     selectedId: control.id, busy: false, stopping: false, sidebarBusy: false,
     pending: null, goalEditPending: null, goalEditDraft: null, recoveryScope: null,
-    threadDeletionStorageKey: "codex-elves-thread-deletions",
+    threadDeletionStorageKey: "elves-thread-deletions",
     threadDeletions: new Map([[JSON.stringify(["device-a", control.id]), controlRecord]]),
     sessionStorage: { setItem: (key, value) => disk.set(key, value) },
     randomId: () => "original-delete-receipt", confirmAction: async () => true,
@@ -16969,7 +16969,7 @@ test("新建发送保留显式和旧草稿权限，Claude 展示实例默认时�
 test("Claude 新建发送等待完整目录与同一权限读取，恢复 Max 和权限且不误用展示默认值", async () => {
   for (const scenario of ["remembered", "unsupported-permission", "explicit-draft", "changed-project", "catalog-failure"]) {
     const h = sendRecoveryHarness(), c = h.context, catalog = deferred(), permissionRead = deferred();
-    const instanceId = "claude:wsl:codex-elves-claude-test", permissionRequests = [];
+    const instanceId = "claude:wsl:elves-claude-test", permissionRequests = [];
     Object.assign(c, {
       creating: true, creationBackend: "claude", creationInstanceId: instanceId,
       selectedId: null, thread: null, newChatModels: new Map(), localStorage: storage(),
@@ -22577,7 +22577,7 @@ function codexDefaultModelHarness(disk = storage()) {
   return { ...h, disk };
 }
 
-function claudeNewChatPreferenceHarness(disk = storage(), instanceId = "claude:wsl:codex-elves-claude-test") {
+function claudeNewChatPreferenceHarness(disk = storage(), instanceId = "claude:wsl:elves-claude-test") {
   const h = claudeAliasModelMenuHarness(), c = h.context;
   Object.assign(c, {
     creating: true, selectedId: null, thread: null, creationBackend: "claude",
@@ -22652,7 +22652,7 @@ test("Claude 已有会话修改模型和等级不覆盖新建偏好，原生模�
 
 test("Claude 兼容旧模型记录和完整模型 ID，权限恢复按 CLI 模式及 manual 别名校验", () => {
   const h = claudeNewChatPreferenceHarness(), c = h.context, scope = c.newChatPreferenceScope();
-  h.disk.setItem(`codex-elves-new-chat-model:${scope}`, "haiku-5.5");
+  h.disk.setItem(`elves-new-chat-model:${scope}`, "haiku-5.5");
   assert.equal(c.rememberedNewChatModel(), c.models[1]);
   c.rememberNewChatSettings({ model: "haiku-5.5", reasoningEffort: "low", permissionMode: "default" });
   const reopened = claudeNewChatPreferenceHarness(h.disk), next = reopened.context;
@@ -22725,7 +22725,7 @@ test("Codex 新建按模型记住思考深度，刷新和再次新建不恢复�
 test("Codex 新建偏好在同一服务共享，旧模型记录可迁移，已有会话保持自己的模型和深度", () => {
   const h = codexDefaultModelHarness();
   const scope = h.context.newChatPreferenceScope();
-  h.disk.setItem(`codex-elves-new-chat-model:${scope}`, "gpt-fixture");
+  h.disk.setItem(`elves-new-chat-model:${scope}`, "gpt-fixture");
   assert.equal(h.context.rememberedNewChatModel(), h.context.models[0]);
   h.context.rememberNewChatSettings({ model: "gpt-fixture", reasoningEffort: "low", permissionMode: "full-access" });
   h.context.creating = false; h.context.selectedId = "existing";
@@ -25706,7 +25706,7 @@ test("分支创建只提交一次，不发送旧消息，成功后打开新会�
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].path, "/api/action/forkThread");
   assert.deepEqual(JSON.parse(JSON.stringify(h.requests[0].payload)), { threadId: "main", turnId: "old-turn" });
-  assert.equal(JSON.parse(h.disk.getItem("codex-elves-pending")).action, "forkThread");
+  assert.equal(JSON.parse(h.disk.getItem("elves-pending")).action, "forkThread");
   await c.forkThread();
   assert.equal(h.requests.length, 1);
   h.receipt(0, "completed", result); await request;
@@ -25970,14 +25970,14 @@ test("两条会话可以各自等待回执，重复发送仍被本会话阻止�
   await new Promise(setImmediate);
   const idB = c.pending.id;
   assert.notEqual(idA, idB);
-  assert.equal(JSON.parse(h.disk.getItem("codex-elves-pending")).length, 2);
+  assert.equal(JSON.parse(h.disk.getItem("elves-pending")).length, 2);
   const endB = c.beginReceiptActivity(b, "send", { payload: b });
   await assert.rejects(c.mutate("send", b, { reliable: true }), /待确认/);
   assert.equal(h.requests.length, 2);
   h.receipt(0, "completed", { ok: true, threadId: "main", clientUserMessageId: a.clientUserMessageId });
   await first; endA();
   assert.equal(c.pending.id, idB); assert.equal(c.sending.payload, b); assert.equal(c.busy, true);
-  assert.equal(JSON.parse(h.disk.getItem("codex-elves-pending")).id, idB);
+  assert.equal(JSON.parse(h.disk.getItem("elves-pending")).id, idB);
   const reload = queuedReceiptHarness({ disk: h.disk });
   assert.equal(reload.context.pending, null);
   reload.context.selectedId = "other"; reload.context.syncReceiptSelection(); assert.equal(reload.context.pending.id, idB);
@@ -26013,7 +26013,7 @@ test("同文档主会话与两个侧边面板共享存储并按 threadId 隔离�
   assert.ok(h.context.receiptForPayload({ threadId: "main" }) && h.context.receiptForPayload({ threadId: "side-b" }));
   h.receipt(0, "completed", { threadId: "main", messageId: "q-0" }); await wMain;
   h.receipt(2, "completed", { threadId: "side-b", messageId: "q-2" }); await wSideB;
-  assert.equal(disk.getItem("codex-elves-pending"), null);
+  assert.equal(disk.getItem("elves-pending"), null);
 });
 
 test("新建首条回执按项目和实例隔离，换授权或没有归属的记录不能锁住当前草稿", () => {
@@ -26043,15 +26043,15 @@ test("同文档存储恢复保留主会话与所有侧边回执，清理授权�
   };
   const base = { action: "removeQueued", deviceId: "device-a", operationScope: '["device-a",1]', time: 1 };
   const entries = ["main", "side-a", "side-b"].map(id => ({ ...base, id: `r-${id}`, payload: { threadId: id, messageId: "q" } }));
-  disk.setItem("codex-elves-pending", JSON.stringify(entries));
-  disk.setItem("codex-elves-pending:side:legacy-a", JSON.stringify({ ...base, id: "r-legacy", payload: { threadId: "legacy-a" } }));
+  disk.setItem("elves-pending", JSON.stringify(entries));
+  disk.setItem("elves-pending:side:legacy-a", JSON.stringify({ ...base, id: "r-legacy", payload: { threadId: "legacy-a" } }));
   const h = queuedReceiptHarness({ disk });
   assert.equal(h.context.pending.id, "r-main");
   assert.equal(h.context.receiptForPayload({ threadId: "side-a" }).id, "r-side-a");
   assert.equal(h.context.receiptForPayload({ threadId: "side-b" }).id, "r-side-b");
   h.context.clearStoredReceipts('["device-a",1]');
-  assert.equal(disk.getItem("codex-elves-pending"), null);
-  assert.equal(disk.getItem("codex-elves-pending:side:legacy-a"), null, "显式清理授权时连带清除历史 :side: 残留键");
+  assert.equal(disk.getItem("elves-pending"), null);
+  assert.equal(disk.getItem("elves-pending:side:legacy-a"), null, "显式清理授权时连带清除历史 :side: 残留键");
 });
 
 test("三种实例正常等待只用原会话的发送按钮，不覆盖其他会话和真实执行中的停止入口", () => {
@@ -30412,7 +30412,7 @@ test("切换会话期间 Open in 复用侧栏摘要保持显示，不出现先�
   const itemSubagent = { id: "thread-sub", cwd: "E:\\repo", instanceId: "codex:local", viewKind: "subagent" };
   const itemReadOnly = { id: "thread-ro", cwd: "E:\\repo", instanceId: "codex:local", readOnly: true, externalWriter: false };
   const requests = [], localDisk = new Map([
-    ['codex-elves-open-in-v1:["scope","E:\\\\repo"]', "powershell"]
+    ['elves-open-in-v1:["scope","E:\\\\repo"]', "powershell"]
   ]);
   const makeNode = (tag, className = "") => ({
     tag, className, hidden: false, disabled: false, isConnected: true, title: "",
@@ -33403,13 +33403,13 @@ test("常规设置「快速切换保留会话数」：默认 4 个、1～20 钳�
   assert.equal(themeApi.defaultAppearance().liveThreadCacheLimit, 4);
   assert.equal(themeApi.readAppearance().liveThreadCacheLimit, 4, "无本地记录时默认保留 4 个会话");
 
-  disk.setItem("codex-elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 0 }));
+  disk.setItem("elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 0 }));
   assert.equal(themeApi.readAppearance().liveThreadCacheLimit, 1, "下限钳位到 1");
-  disk.setItem("codex-elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 99 }));
+  disk.setItem("elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 99 }));
   assert.equal(themeApi.readAppearance().liveThreadCacheLimit, 20, "上限钳位到 20");
-  disk.setItem("codex-elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: "abc" }));
+  disk.setItem("elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: "abc" }));
   assert.equal(themeApi.readAppearance().liveThreadCacheLimit, 4, "非法值回退默认 4");
-  disk.setItem("codex-elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 8 }));
+  disk.setItem("elves-web-appearance", JSON.stringify({ liveThreadCacheLimit: 8 }));
   const parsed = themeApi.readAppearance();
   assert.equal(parsed.liveThreadCacheLimit, 8);
   assert.equal(themeApi.localAppearance(parsed).liveThreadCacheLimit, 8, "应写入本端持久化外观对象");
@@ -36097,7 +36097,7 @@ test("审查回归（运行时）：定时任务、远程会话、文件浏览�
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(schRoot.querySelector(".scheduled-empty"), "空列表加载完成后应渲染空状态块");
   // 触发后台变更事件：已完成首读的空列表不得闪替成骨架
-  for (const fn of schWinListeners.get("codex-elves-scheduled-tasks-changed") || []) fn();
+  for (const fn of schWinListeners.get("elves-scheduled-tasks-changed") || []) fn();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(schRoot.querySelectorAll(".scheduled-row-skeleton").length, 0, "空列表后台静默刷新不得闪替成 3 张骨架卡");
   assert.ok(schRoot.querySelector(".scheduled-empty"));
@@ -36703,12 +36703,12 @@ test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引
 
   // 1.5) running -> active 状态转换时 is-pulse 必须被正确清理（不被 setBadgeVariant 永久残留）
   currentTasks = initialTasks.map((t, idx) => idx === 0 ? { ...t, status: "running" } : t);
-  for (const fn of winListeners.get("codex-elves-scheduled-tasks-changed") || []) fn();
+  for (const fn of winListeners.get("elves-scheduled-tasks-changed") || []) fn();
   await new Promise(resolve => setImmediate(resolve));
   const firstBadge = root.querySelectorAll(".scheduled-row")[0].querySelector(".scheduled-status-badge");
   assert.equal(firstBadge.classList.contains("is-pulse"), true, "执行中状态徽章应带脉动类");
   currentTasks = initialTasks;
-  for (const fn of winListeners.get("codex-elves-scheduled-tasks-changed") || []) fn();
+  for (const fn of winListeners.get("elves-scheduled-tasks-changed") || []) fn();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(firstBadge.classList.contains("is-pulse"), false, "离开执行中状态后必须移除脉动类");
 
@@ -42126,7 +42126,7 @@ test("内置主题从 assets/harness/themes/*.json 文件储存与加载，支�
   );
 
   // 3a) 启动时先从 localStorage 恢复老用户自定义配色（此时内置主题 JSON 尚未加载完成）
-  disk.setItem("codex-elves-web-appearance", JSON.stringify({
+  disk.setItem("elves-web-appearance", JSON.stringify({
     theme: "dark",
     themePreset: "vscode-plus",
     palettes: {
@@ -42388,7 +42388,7 @@ function createEditHandoffHarness({
     recoveryGeneration: 1,
     recoveryScope: "dev-1",
     setRecoveryScope() {},
-    receiptStorageKey: "codex-elves-pending",
+    receiptStorageKey: "elves-pending",
     receiptBelongsHere: () => true,
     receiptInView: r => !r?.payload?.threadId || r.payload.threadId === context.selectedId,
     receiptOwnerKey: p => p?.threadId ? `thread:${p.threadId}` : "",
@@ -45814,7 +45814,7 @@ test("UI-005: 正文引用左键与右键菜单方案 A 解耦，不可预览文
 });
 
 test("UI-005: fileOpenInMenu.revealFile 直接打开 File Explorer，不请求 open-in-targets 也不覆盖首选应用", async () => {
-  const requests = [], localDisk = new Map([['codex-elves-open-in-v1:["d1","E:/repo"]', "vscode"]]);
+  const requests = [], localDisk = new Map([['elves-open-in-v1:["d1","E:/repo"]', "vscode"]]);
   const sessionDisk = new Map();
   const context = rawVm.createContext({
     nativeConnectionVersion: 1, pageLeaving: false,
@@ -45847,7 +45847,7 @@ test("UI-005: fileOpenInMenu.revealFile 直接打开 File Explorer，不请求 o
   assert.equal(requests[0].path, "/api/workspace/open-in");
   assert.equal(requests[0].payload.target, "fileManager");
   assert.equal(requests[0].payload.path, "src/app.ts");
-  assert.equal(localDisk.get('codex-elves-open-in-v1:["d1","E:/repo"]'), "vscode", "revealFile 不得覆写工作区首选应用");
+  assert.equal(localDisk.get('elves-open-in-v1:["d1","E:/repo"]'), "vscode", "revealFile 不得覆写工作区首选应用");
 });
 
 test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步、统一异步弹层与Esc仲裁、触屏长按去重与子菜单保护", async () => {
@@ -45858,7 +45858,7 @@ test("UI-005 架构收敛与多轮审查回归：工作区只读单表1:1同步�
   const rustLibSource = await readFile(new URL("../crates/elves-harness/src/lib.rs", import.meta.url), "utf8");
   const rustChannelsSource = await readFile(new URL("../crates/elves-harness/src/channels.rs", import.meta.url), "utf8");
   const devHarnessSource = await readFile(new URL("../scripts/dev-harness.mjs", import.meta.url), "utf8");
-  const androidOriginSource = await readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/codexelves/ServiceOrigin.java", import.meta.url), "utf8");
+  const androidOriginSource = await readFile(new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/ServiceOrigin.java", import.meta.url), "utf8");
   assert.ok(WORKSPACE_READ_ENDPOINTS.length >= 9);
   const fcEntry = WORKSPACE_READ_ENDPOINT_BY_PATH.get("/api/workspace/file-capabilities");
   assert.deepEqual(fcEntry, {

@@ -4081,11 +4081,11 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    #[ignore = "显式运行：需要本机已运行的 codex-elves-claude-test WSL 发行版"]
+    #[ignore = "显式运行：需要本机已运行的 elves-claude-test WSL 发行版"]
     async fn workspace_preview_owned_wsl_project_reads_real_file() {
         let dir = tempfile::Builder::new()
             .prefix("elves-file-preview-")
-            .tempdir_in(r"\\wsl.localhost\codex-elves-claude-test\tmp")
+            .tempdir_in(r"\\wsl.localhost\elves-claude-test\tmp")
             .unwrap();
         let (_root, _data, repo) = fixture_repo_in(dir, false).await;
         let (s, h) = fixture_web_state(&repo);
@@ -4103,7 +4103,7 @@ mod tests {
             result["root"]
                 .as_str()
                 .unwrap()
-                .contains("codex-elves-claude-test")
+                .contains("elves-claude-test")
         );
     }
 
@@ -4678,7 +4678,7 @@ mod tests {
         assert_eq!(detached["git"]["detachedHead"], commit);
         // 普通夹具位于仓库内的 temp，会继承父仓库；本用例必须在仓库外创建真正的非 Git 目录。
         let non_git = tempfile::Builder::new()
-            .prefix("codex-elves-non-git-")
+            .prefix("elves-non-git-")
             .tempdir()
             .unwrap();
         assert!(
@@ -6590,7 +6590,7 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("CODEX_ELVES_WORKSPACE_IGNORE_TEST_ROOT", fixture.path())
+            .env("ELVES_WORKSPACE_IGNORE_TEST_ROOT", fixture.path())
             .env("HOME", fixture.path().join("home"))
             .env("USERPROFILE", fixture.path().join("home"))
             .env("XDG_CONFIG_HOME", fixture.path().join("xdg"))
@@ -6613,7 +6613,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "仅由隔离 HOME 的父测试调用，不改宿主 Git 配置"]
     async fn workspace_global_ignore_fixture_child() {
-        let Ok(fixture) = std::env::var("CODEX_ELVES_WORKSPACE_IGNORE_TEST_ROOT") else {
+        let Ok(fixture) = std::env::var("ELVES_WORKSPACE_IGNORE_TEST_ROOT") else {
             return;
         };
         let fixture = PathBuf::from(fixture);
@@ -7992,7 +7992,7 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("CODEX_ELVES_WORKSPACE_SAFE_DIR_TEST_ROOT", fixture.path())
+            .env("ELVES_WORKSPACE_SAFE_DIR_TEST_ROOT", fixture.path())
             .env("HOME", fixture.path().join("home"))
             .env("USERPROFILE", fixture.path().join("home"))
             .env("XDG_CONFIG_HOME", fixture.path().join("xdg"))
@@ -8015,7 +8015,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "仅由隔离 HOME 的父测试调用，不改宿主 Git 配置"]
     async fn workspace_safe_directory_fixture_child() {
-        let Ok(fixture) = std::env::var("CODEX_ELVES_WORKSPACE_SAFE_DIR_TEST_ROOT") else {
+        let Ok(fixture) = std::env::var("ELVES_WORKSPACE_SAFE_DIR_TEST_ROOT") else {
             return;
         };
         let fixture = PathBuf::from(fixture);

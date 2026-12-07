@@ -30,9 +30,9 @@ export function setRestoringTransientHistory(value) { return restoringTransientH
 export const relatedThreadViews = new Map(), relatedThreadOperations = new Map();
 // 缓存同授权下已确认的 Claude/Antigravity 会话子智能体能力，避免 rebind 暂态下菜单与正文卡片闪现禁用态（UI-007）。
 export const threadSubagentCapabilities = new Map();
-export const relatedHistoryKey = "codexElvesRelatedSession", relatedOperationStorageKey = "codex-elves-related-operations";
-export const sideCreationHistoryKey = "codexElvesSideCreation";
-export const conversationHistoryKey = "codexElvesConversationPosition";
+export const relatedHistoryKey = "elvesRelatedSession", relatedOperationStorageKey = "elves-related-operations";
+export const sideCreationHistoryKey = "elvesSideCreation";
+export const conversationHistoryKey = "elvesConversationPosition";
 export const relatedNavigationOwner = randomId();
 export function syncSideThreadUnread() {
   const trigger = $("#open-session-tools");

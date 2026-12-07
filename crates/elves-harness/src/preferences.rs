@@ -359,7 +359,7 @@ async fn probe_all_environments(directory: PathBuf, seq: u64) -> Arc<EnvSnapshot
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_else(
-                || json!({"distribution":"codex-elves-claude-test","user":"elves-test"}),
+                || json!({"distribution":"elves-claude-test","user":"elves-test"}),
             );
         (local, configured)
     })
@@ -367,7 +367,7 @@ async fn probe_all_environments(directory: PathBuf, seq: u64) -> Arc<EnvSnapshot
     .unwrap_or_else(|_| {
         (
             native_environment(),
-            json!({"distribution":"codex-elves-claude-test","user":"elves-test"}),
+            json!({"distribution":"elves-claude-test","user":"elves-test"}),
         )
     });
     let mut values = vec![local_env];
@@ -786,7 +786,7 @@ fn save_instruction(path: &Path, content: &str, expected: &str) -> anyhow::Resul
     }
     // 用户要求直接保存原生文件；不能借用固定 AGENTS.md.tmp / CLAUDE.md.tmp，避免覆盖编辑器的临时文件或链接。
     let temporary = parent.join(format!(
-        ".codex-elves-instructions-{}.tmp",
+        ".elves-instructions-{}.tmp",
         uuid::Uuid::new_v4()
     ));
     let mut file = std::fs::OpenOptions::new()
@@ -1032,11 +1032,11 @@ mod tests {
 
     #[test]
     fn environment_detection_uses_the_same_rules_for_all_distribution_names() {
-        let names = "Ubuntu\r\nclaude-us\r\ncodex-elves-claude-test\r\n";
+        let names = "Ubuntu\r\nclaude-us\r\nelves-claude-test\r\n";
         let bytes: Vec<_> = names.encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(
             wsl_names(&bytes),
-            ["Ubuntu", "claude-us", "codex-elves-claude-test"]
+            ["Ubuntu", "claude-us", "elves-claude-test"]
         );
         for name in ["Ubuntu", "claude-us", "CLAUDE-US", "work.profile_2"] {
             assert!(valid_distribution_name(name));

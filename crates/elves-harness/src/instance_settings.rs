@@ -1347,7 +1347,7 @@ async fn claude_option_capabilities(config: &super::claude::WslConfig) -> Result
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
     let probe = CLAUDE_BOOLEAN_OPTIONS
         .iter()
-        .map(|key| ((*key).to_owned(), json!("__codex_elves_type_probe__")))
+        .map(|key| ((*key).to_owned(), json!("__elves_type_probe__")))
         .collect::<serde_json::Map<_, _>>();
     let mut command = super::claude::Claude::home_command(config)
         .map_err(|_| ApiError::new(400, "Claude 实例身份或 CLI 路径无效"))?;
@@ -4110,7 +4110,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(filename, "codex-elves-model-catalog.json");
+        assert_eq!(filename, "elves-model-catalog.json");
         let config_text = format!("model_catalog_json = \"{filename}\"\n");
         let read_back =
             elves_core::relay_config::read_instance_model_catalog_specs(&codex_home, &config_text);

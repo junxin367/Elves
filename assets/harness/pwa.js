@@ -1,8 +1,8 @@
 import { isAndroidContainer } from "./platform.js";
 
 const shellVersion = 1;
-const nativeResourceCache = globalThis.__CODEX_ELVES_NATIVE_RESOURCES__?.version === 1
-  || globalThis.window?.__CODEX_ELVES_NATIVE_RESOURCES__?.version === 1;
+const nativeResourceCache = globalThis.__ELVES_NATIVE_RESOURCES__?.version === 1
+  || globalThis.window?.__ELVES_NATIVE_RESOURCES__?.version === 1;
 // Elves 桌面客户端由原生 ResourceCache 接管网页资源，绝不允许注册远程 PWA Service Worker（否则会拦截 /file-preview.html 独立预览页）；
 // 子 frame 同样禁止注册，防止局部嵌入页污染同源根作用域。
 const desktopNativeClient = nativeResourceCache
@@ -22,7 +22,7 @@ function unregisterStaleDesktopServiceWorkers() {
     .catch(() => {});
 }
 const zrokShareHostnamePattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.shares\.zrok\.io$/i;
-const stateEvent = "codex-elves-pwa-state";
+const stateEvent = "elves-pwa-state";
 const states = new Set([
   "unsupported", "deferred", "checking", "installing", "ready", "waiting", "failed", "recovery-required"
 ]);
@@ -66,7 +66,7 @@ export function beginPwaForegroundWork({ priority = "foreground" } = {}) {
   if (preempt) foregroundPreemptCount += 1;
   if (preempt && backgroundManifestController) {
     const error = new Error("网页资源检查已让出网络");
-    error.code = "CODEX_ELVES_BACKGROUND_PAUSED";
+    error.code = "ELVES_BACKGROUND_PAUSED";
     backgroundManifestController.abort(error);
   }
   broadcastResourceActivity();
@@ -185,7 +185,7 @@ function broadcastResourceActivity() {
         || !/^[a-f0-9]{64}$/.test(version)) continue;
     try {
       worker.postMessage({
-        type: "codex-elves-resource-activity",
+        type: "elves-resource-activity",
         version,
         busy: foregroundWorkCount > 0 || navigator.onLine === false,
         preempt: foregroundPreemptCount > 0 || navigator.onLine === false,
@@ -268,7 +268,7 @@ async function readResourceManifest(manual = false) {
       return response.json();
     })(), timeout]);
   } catch (error) {
-    if (controller.signal.reason?.code === "CODEX_ELVES_BACKGROUND_PAUSED")
+    if (controller.signal.reason?.code === "ELVES_BACKGROUND_PAUSED")
       throw controller.signal.reason;
     throw error;
   } finally {
@@ -337,7 +337,7 @@ async function registerServiceWorker(manual = false) {
     showRegistrationState();
     return registration;
   })().catch(error => {
-    if (error?.code === "CODEX_ELVES_BACKGROUND_PAUSED") {
+    if (error?.code === "ELVES_BACKGROUND_PAUSED") {
       lastAttempt = 0;
       if (cacheState.status === "checking")
         setCacheState("deferred", "会话可用后在后台继续准备离线资源");
@@ -389,7 +389,7 @@ renderLoadingRecovery();
 if (nativeResourceCache) {
   unregisterStaleDesktopServiceWorkers();
   setCacheState("ready", "网页资源由 Windows 客户端缓存");
-  window.addEventListener("codex-elves-app-ready", () => {
+  window.addEventListener("elves-app-ready", () => {
     appReady = true; void registerServiceWorker();
   }, { once: true });
 } else if (desktopNativeClient) {
@@ -398,7 +398,7 @@ if (nativeResourceCache) {
 } else if (isSubframe || isAndroidContainer() || !globalThis.isSecureContext || !("serviceWorker" in navigator)) {
   setCacheState("unsupported", "");
 } else {
-  window.addEventListener("codex-elves-app-ready", () => {
+  window.addEventListener("elves-app-ready", () => {
     appReady = true;
     broadcastResourceActivity();
     scheduleInitialRegistration();

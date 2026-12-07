@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// 离线统计与分析 Elves 诊断日志（~/.elves/codex-elves.log）中不同实例的会话发送分阶段耗时。
+// 离线统计与分析 Elves 诊断日志（~/.elves/elves.log）中不同实例的会话发送分阶段耗时。
 // 用法示例：
 //   node scripts/analyze-send-timing.mjs
 //   node scripts/analyze-send-timing.mjs --backend antigravity --since 24h --top 15
-//   node scripts/analyze-send-timing.mjs --file path/to/codex-elves.log --include-history --json
+//   node scripts/analyze-send-timing.mjs --file path/to/elves.log --include-history --json
 
 import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -102,7 +102,7 @@ export function defaultLogPath() {
   const stateDir = process.env.ELVES_STATE_DIR
     ? resolve(process.env.ELVES_STATE_DIR)
     : join(homedir(), ".elves");
-  return join(stateDir, "codex-elves.log");
+  return join(stateDir, "elves.log");
 }
 
 export function parseDurationMs(spec) {

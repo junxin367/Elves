@@ -819,7 +819,7 @@ mod tests {
         let mut application = application("wsl", r"C:\Windows\System32\wsl.exe");
         application.wsl_session = Some(super::super::WslSession {
             instance_id: "claude:wsl:fixture".into(),
-            distribution: "codex-elves-claude-test".into(),
+            distribution: "elves-claude-test".into(),
             user: "junes".into(),
             linux_cwd: "/mnt/e/项目".into(),
             executable: "/home/junes/.local/bin/claude".into(),
@@ -828,14 +828,14 @@ mod tests {
         });
         for root in [
             r"E:\项目",
-            r"\\wsl.localhost\codex-elves-claude-test\home\junes\项目",
+            r"\\wsl.localhost\elves-claude-test\home\junes\项目",
         ] {
             let spec = command_spec(&application, Path::new(root), None, None);
             assert_eq!(
                 args(&spec),
                 [
                     "--distribution",
-                    "codex-elves-claude-test",
+                    "elves-claude-test",
                     "--user",
                     "junes",
                     "--cd",
@@ -897,7 +897,7 @@ mod tests {
     #[test]
     #[ignore = "手动验收：会在当前用户桌面打开指定应用"]
     fn desktop_open_in_smoke() {
-        let target = std::env::var("CODEX_ELVES_OPEN_IN_SMOKE_TARGET")
+        let target = std::env::var("ELVES_OPEN_IN_SMOKE_TARGET")
             .unwrap_or_else(|_| "fileManager".into());
         let root =
             std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();

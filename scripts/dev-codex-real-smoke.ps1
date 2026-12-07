@@ -607,7 +607,7 @@ New-Item -ItemType Directory -Force -Path $settingsDir | Out-Null
 
 Copy-PathIfExists (Join-Path $sourceCodexHomePath "config.toml") (Join-Path $codexHome "config.toml")
 Copy-PathIfExists (Join-Path $sourceCodexHomePath "auth.json") (Join-Path $codexHome "auth.json")
-Copy-PathIfExists (Join-Path $sourceCodexHomePath "codex-elves-model-catalog.json") (Join-Path $codexHome "codex-elves-model-catalog.json")
+Copy-PathIfExists (Join-Path $sourceCodexHomePath "elves-model-catalog.json") (Join-Path $codexHome "elves-model-catalog.json")
 Copy-PathIfExists (Join-Path $sourceCodexHomePath "plugins") (Join-Path $codexHome "plugins")
 Copy-PathIfExists (Join-Path $sourceCodexHomePath "skills") (Join-Path $codexHome "skills")
 $settingsPath = Join-Path $settingsDir "settings.json"

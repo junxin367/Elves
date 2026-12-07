@@ -73,7 +73,7 @@ function renderPwaCacheState() {
 }
 // 离线缓存状态变化时刷新设置页中的缓存说明。
 export function installPwaCacheStateListener() {
-  window.addEventListener("codex-elves-pwa-state", () => renderPwaCacheState());
+  window.addEventListener("elves-pwa-state", () => renderPwaCacheState());
 }
 const appearanceFontFamilies = [
   "Arial", "Arial Black", "Bahnschrift", "Calibri", "Cambria", "Cambria Math", "Candara",
@@ -885,7 +885,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   };
   if (androidContainer) {
     // 原生返回先于隐藏会话的返回处理；有真正的弹窗时交还它自己的处理器。
-    window.addEventListener("codex-elves-native-back", onNativeBack, true);
+    window.addEventListener("elves-native-back", onNativeBack, true);
   }
   window.addEventListener("keydown", onAppearanceEscape, true);
   const modeButtons = new Map();
@@ -1321,7 +1321,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     for (const page of instancePages.values()) page.dispose();
     if (syncAppearanceThemeControls === sync) setSyncAppearanceThemeControls(null);
     clearNotificationPage();
-    window.removeEventListener("codex-elves-native-back", onNativeBack, true);
+    window.removeEventListener("elves-native-back", onNativeBack, true);
     window.removeEventListener("keydown", onAppearanceEscape, true);
     screen.replaceChildren();
   };

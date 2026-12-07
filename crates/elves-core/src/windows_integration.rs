@@ -1164,7 +1164,7 @@ fn select_remaining_elves_pids(
 }
 
 /// 仅在当前 Windows 会话内精确终止残余的 `elves.exe` / `elves-manager.exe` 进程并等待退出释放句柄，
-/// 避免无条件跨会话 `taskkill /IM` 误杀其他登录用户会话，同时绝不触碰旧版 `codex-elves*.exe`。
+/// 避免无条件跨会话 `taskkill /IM` 误杀其他登录用户会话，同时绝不触碰其他无关程序。
 #[cfg(windows)]
 pub fn terminate_remaining_elves_in_current_session(
     wait_timeout: Duration,
@@ -1541,7 +1541,7 @@ mod tests {
 
     #[test]
     fn hidden_background_processes_keep_descendants_hidden_and_preserve_stdio() {
-        const STAGE: &str = "CODEX_ELVES_HIDDEN_PROCESS_TEST_STAGE";
+        const STAGE: &str = "ELVES_HIDDEN_PROCESS_TEST_STAGE";
         const TEST: &str = "windows_integration::tests::hidden_background_processes_keep_descendants_hidden_and_preserve_stdio";
 
         #[link(name = "kernel32")]
@@ -1600,7 +1600,7 @@ mod tests {
     async fn hidden_tokio_command_and_breakaway_keep_child_without_console() {
         use tokio::io::AsyncWriteExt;
 
-        const STAGE: &str = "CODEX_ELVES_HIDDEN_TOKIO_TEST_STAGE";
+        const STAGE: &str = "ELVES_HIDDEN_TOKIO_TEST_STAGE";
         const TEST: &str =
             "windows_integration::tests::hidden_tokio_command_and_breakaway_keep_child_without_console";
 
@@ -1819,14 +1819,14 @@ mod tests {
     }
 
     #[test]
-    fn select_remaining_elves_pids_filters_by_current_session_and_ignores_codex_elves() {
+    fn select_remaining_elves_pids_filters_by_current_session_and_ignores_unrelated_apps() {
         let (targets, skipped_other_session) = select_remaining_elves_pids(
             100,
             Some(2),
             [
                 (100, "elves.exe".into(), 4, Some(2)),
                 (101, "elves.exe".into(), 0, Some(2)),
-                (102, "codex-elves.exe".into(), 8, Some(2)),
+                (102, "other-app.exe".into(), 8, Some(2)),
                 (103, "elves.exe".into(), 10, Some(2)),
                 (104, "ELVES-MANAGER.EXE".into(), 6, Some(2)),
                 (105, "elves.exe".into(), 10, Some(3)),

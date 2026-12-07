@@ -455,7 +455,7 @@ def collect(request, root=None, cache_path=None):
     root = Path(root) if root is not None else config / "projects"
     if cache_path is None:
         scope = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]
-        cache_path = Path.home() / ".cache" / "codex-elves" / ("usage-ledger-v1-" + scope + ".sqlite")
+        cache_path = Path.home() / ".cache" / "elves" / ("usage-ledger-v1-" + scope + ".sqlite")
     cache_path = Path(cache_path)
     cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     database = sqlite3.connect(cache_path, timeout=0.5)
@@ -562,6 +562,6 @@ def collect_database(request, database, root, windows, cutoff, now):
 
 if __name__ == "__main__":
     try:
-        print("\n__CODEX_ELVES_CLAUDE_USAGE_STATS__" + json.dumps(collect(json.load(sys.stdin)), separators=(",", ":"), allow_nan=False))
+        print("\n__ELVES_CLAUDE_USAGE_STATS__" + json.dumps(collect(json.load(sys.stdin)), separators=(",", ":"), allow_nan=False))
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
-        print("\n__CODEX_ELVES_CLAUDE_USAGE_STATS__{}")
+        print("\n__ELVES_CLAUDE_USAGE_STATS__{}")

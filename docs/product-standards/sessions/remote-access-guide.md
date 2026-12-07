@@ -110,7 +110,7 @@ SDK 写入记录的来源核对（Claude Code 2.1.329、2.1.330 实测）：网�
 
 Claude 终端预览与正式历史分开保存。预览绑定当前连接、原生用户消息和已读取的正文摘要；仅工具状态或用量变化时保留已显示内容，正式正文到达后一次性接替。迟到、缩短、无法确认归属的终端片段不覆盖正式消息；终端工具状态行不作为回复展示：连续工具被 CLI 折叠成的分组行（如 `Calling playwright 3 times…`、`Searching for 1 pattern, reading 2 files…`，带或不带 `(ctrl+o to expand)`）按进度行过滤，记录里存在尚未返回结果的 `tool_use` 时整段暂停终端预览；实时进度由正式的进行中工具条目在活动区显示，结果返回后恢复预览。过去式句式取自 CLI 源码，尚未在真实画面观察，CLI 升级后若出现新的分组句式，需用真实画面补充 `scripts/claude-shared-history.test.py` 的样例，Markdown 与终端纯文本的重复只用于过滤预览，不改写正式正文。临时预览不进入服务端持久化历史，升级后清理旧版残留的预览记录；HTTP 读取和实时通知使用同一接替规则。
 
-默认配置使用独立实例 `codex-elves-claude-test`、用户 `elves-test` 和 `/home/elves-test/.local/bin/claude`。可在本机状态目录的 `remote-claude-wsl.json` 显式设置 `distribution`、`user`、`executable`，也可在页面选择其他已检测且接入就绪的实例；已有会话保留创建时绑定的环境。所有发行版使用相同的名称、用户和路径校验，不按发行版名称增设功能限制。API 地址及密钥由各实例自己的 Claude 配置管理，不写入本文件或仓库。
+默认配置使用独立实例 `elves-claude-test`、用户 `elves-test` 和 `/home/elves-test/.local/bin/claude`。可在本机状态目录的 `remote-claude-wsl.json` 显式设置 `distribution`、`user`、`executable`，也可在页面选择其他已检测且接入就绪的实例；已有会话保留创建时绑定的环境。所有发行版使用相同的名称、用户和路径校验，不按发行版名称增设功能限制。API 地址及密钥由各实例自己的 Claude 配置管理，不写入本文件或仓库。
 
 ## zrok / FRP 主入口
 
@@ -520,7 +520,7 @@ zrok 没有独立启停开关，跟随「远程会话网页」启停。关闭该
 
 公网 TLS 由 zrok 服务终止，再通过隧道回源到本机 HTTP 服务。Elves 只信任当前固定名称对应的精确 Origin，不接受 `shares.zrok.io` 通配信任；固定名称变化后会撤销旧地址下的设备授权。本机 HTTP 登录不会因为公网入口存在而错误设置 `Secure` Cookie，公网登录限速使用经过入口校验的转发客户端 IP。
 
-远程网页事件通道使用同源 WebSocket；多个标签页在浏览器支持 SharedWorker 时共用一条连接，断线后指数退避重连。旧 SSE 路由仅保留兼容，不作为 zrok 实时通道。固定名称表示地址可复用，不代表 zrok 免费服务提供生产级可用性承诺。
+远程网页事件通道使用同源 WebSocket；多个标签页在浏览器支持 SharedWorker 时共用一条连接，断线后保留 `ChannelEventMerger` 增量游标指数退避重连，避免外层拆流打断内层重连。新版服务端在 `remote/streamReady` 声明 `pingSupported: true` 并支持轻量应用层 `ping`/`remote/pong` 验活（兼容旧版服务端）：收到网络切换（`online`、`navigator.connection` 或 Android 原生 `NetworkCallback`）、空闲静默 20 秒或 Read-Over-WS 5 秒零下行帧时主动探活，2.5～3 秒即可识别半开死链并无缝切链或回落 HTTP；短暂 `offline` 抖动防抖 1.2 秒，已在线遇到短暂波动先进入 4.5～6 秒软重连宽限态并按 `800ms → 1600ms → 2600ms` 快速自动复探（仍遵守服务端 429 / `Retry-After`），不中断当前输入与浮层交互，超时未恢复再转入硬离线并保持本地草稿可编辑。旧 SSE 路由仅保留兼容，不作为 zrok 实时通道。固定名称表示地址可复用，不代表 zrok 免费服务提供生产级可用性承诺。
 
 ## 设置与安全
 

@@ -14,16 +14,16 @@ import { queuedEditActions } from "../queue/state.js";
 export function restoreStoredPending() {
   try {
     let raw = JSON.parse(sessionStorage.getItem(receiptStorageKey) || "null");
-    if (!raw && receiptStorageKey !== "codex-elves-pending") {
+    if (!raw && receiptStorageKey !== "elves-pending") {
       // 早期同源 iframe 共用单键；只迁移未标来源、线程完全相同的旧记录，保留其它窗口的数据。
-      const legacy = JSON.parse(sessionStorage.getItem("codex-elves-pending") || "null");
+      const legacy = JSON.parse(sessionStorage.getItem("elves-pending") || "null");
       const entries = Array.isArray(legacy) ? legacy : legacy ? [legacy] : [];
       raw = entries.filter(r => !r?.receiptSurface && receiptBelongsHere(r));
       if (raw.length) {
         sessionStorage.setItem(receiptStorageKey, JSON.stringify(raw));
         const rest = entries.filter(r => !raw.includes(r));
-        if (rest.length) sessionStorage.setItem("codex-elves-pending", JSON.stringify(rest.length === 1 ? rest[0] : rest));
-        else sessionStorage.removeItem("codex-elves-pending");
+        if (rest.length) sessionStorage.setItem("elves-pending", JSON.stringify(rest.length === 1 ? rest[0] : rest));
+        else sessionStorage.removeItem("elves-pending");
       }
     }
     for (const entry of Array.isArray(raw) ? raw : raw ? [raw] : []) {

@@ -42,7 +42,7 @@ Debug APK 的 `updateSupported` 为 `false`。旧 APK 没有回复时，网页�
 ```json
 {
   "schemaVersion": 1,
-  "applicationId": "com.junxin367.codexelves",
+  "applicationId": "com.junxin367.elves",
   "versionName": "0.1.1",
   "versionCode": 25,
   "minSdk": 26,

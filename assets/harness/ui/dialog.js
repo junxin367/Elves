@@ -237,7 +237,7 @@ export function createModalDialog({
       if (typeof closePopup === "function") closePopup();
     }
     if (nativeBack && typeof window !== "undefined") {
-      window.removeEventListener?.("codex-elves-native-back", onNativeBack);
+      window.removeEventListener?.("elves-native-back", onNativeBack);
     }
     if (removeOnClose) {
       unbindBackdrop?.();
@@ -264,8 +264,8 @@ export function createModalDialog({
     // 复用同一模态弹窗重新打开时，若此前因 removeOnClose 解绑了遮罩监听，自动补齐绑定。
     ensureBackdropClose();
     if (nativeBack && typeof window !== "undefined") {
-      window.removeEventListener?.("codex-elves-native-back", onNativeBack);
-      window.addEventListener?.("codex-elves-native-back", onNativeBack);
+      window.removeEventListener?.("elves-native-back", onNativeBack);
+      window.addEventListener?.("elves-native-back", onNativeBack);
     }
     if (typeof document !== "undefined") document.body?.classList?.add("modal-open");
     dialog.showModal();

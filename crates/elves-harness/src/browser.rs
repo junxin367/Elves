@@ -381,7 +381,7 @@ mod tests {
         if authenticated {
             request.headers_mut().insert(
                 "cookie",
-                "codex_elves_device=browser-cookie".parse().unwrap(),
+                "elves_device=browser-cookie".parse().unwrap(),
             );
         }
         request

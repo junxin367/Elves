@@ -15,7 +15,7 @@ const NON_TEXT_INPUT_TYPES = new Set([
 function defaultIsDesktopClient() {
   return typeof globalThis.__ELVES_CLIENT__?.open === "function"
     || typeof globalThis.__ELVES_CLIENT__?.openPreview === "function"
-    || typeof globalThis.__CODEX_ELVES_LOCAL_INPUTS__?.pick === "function";
+    || typeof globalThis.__ELVES_LOCAL_INPUTS__?.pick === "function";
 }
 
 function isTouchOnlyContext(event, isDesktopClient) {

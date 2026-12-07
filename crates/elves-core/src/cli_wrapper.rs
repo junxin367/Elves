@@ -498,7 +498,7 @@ pub fn wrapper_dir_from_roaming(roaming: &Path) -> PathBuf {
 }
 
 pub fn cli_home_dir() -> PathBuf {
-    // 用户要求将 CLI Wrapper 目录统一收敛到 `~/.elves/cli`，不再默认读写旧版 `~/.codex-elves-cli`。
+    // 用户要求将 CLI Wrapper 目录统一收敛到 `~/.elves/cli`。
     crate::paths::default_cli_home_dir()
 }
 

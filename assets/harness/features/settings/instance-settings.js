@@ -37,7 +37,7 @@ const sections = {
 const settingsInstanceIdPattern = /^[a-z][a-z0-9:_-]{0,159}$/;
 const rememberedSettingsInstances = new Map();
 function settingsInstanceStorageKey(scope) {
-  return scope ? `codex-elves-settings-instance:${scope}` : "";
+  return scope ? `elves-settings-instance:${scope}` : "";
 }
 // 用户要求进入设置页「会话实例」不再跟随当前选中会话所属实例，而是按上一次在设置页选择的实例展示；
 // 按授权 scope 隔离内存与 localStorage 记忆，退出重进设置页及刷新/重启后均恢复上次选择。

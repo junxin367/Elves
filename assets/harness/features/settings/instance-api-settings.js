@@ -1136,7 +1136,7 @@ export function mountInstanceApiSettings({
   window.addEventListener("resize", onWindowScrollOrResize);
   window.addEventListener("scroll", onWindowScrollOrResize, true);
   document.addEventListener("pointerdown", onDocumentPointerDown, true);
-  window.addEventListener("codex-elves-native-back", onNativeBack);
+  window.addEventListener("elves-native-back", onNativeBack);
 
   function dispose() {
     if (disposed) return;
@@ -1146,7 +1146,7 @@ export function mountInstanceApiSettings({
     window.removeEventListener("resize", onWindowScrollOrResize);
     window.removeEventListener("scroll", onWindowScrollOrResize, true);
     document.removeEventListener("pointerdown", onDocumentPointerDown, true);
-    window.removeEventListener("codex-elves-native-back", onNativeBack);
+    window.removeEventListener("elves-native-back", onNativeBack);
     container.replaceChildren();
   }
 

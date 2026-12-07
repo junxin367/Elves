@@ -6,7 +6,6 @@ use std::sync::{Mutex, OnceLock};
 
 const APP_STATE_DIR: &str = ".elves";
 pub const LEGACY_APP_STATE_DIR: &str = ".codex-session-delete";
-pub const LEGACY_CLI_HOME_DIR: &str = ".codex-elves-cli";
 /// 安装器按需提权（含异账户 UAC）时透传原交互用户主目录，不视为隔离重定向。
 pub const USER_PROFILE_ENV: &str = "ELVES_USER_PROFILE";
 /// 安装器按需提权（含异账户 UAC）时透传原交互用户 LocalAppData 目录，用于旧版桌面数据迁移。
@@ -14,7 +13,7 @@ pub const USER_LOCALAPPDATA_ENV: &str = "ELVES_USER_LOCALAPPDATA";
 const DESKTOP_DATA_SUBDIR: &str = "desktop";
 const CLI_HOME_SUBDIR: &str = "cli";
 const SETTINGS_FILE: &str = "settings.json";
-const DIAGNOSTIC_LOG_FILE: &str = "codex-elves.log";
+const DIAGNOSTIC_LOG_FILE: &str = "elves.log";
 const PROXY_LOG_FILE: &str = "proxy-requests.jsonl";
 const OBSOLETE_SESSION_BACKUPS_DIR: &str = "backups";
 const MIGRATIONS_DIR: &str = "migrations";
@@ -81,7 +80,7 @@ pub fn default_app_state_dir() -> PathBuf {
         return path;
     }
     // 用户要求将 Elves 共享配置、桌面端数据与 CLI 目录统一收敛到 `~/.elves` 下，
-    // 不再直接读写旧版 CodexElves 目录；旧数据仅在安装包阶段单向同步，保留旧目录不变。
+    // 不再直接读写旧版目录；旧数据仅在安装包阶段单向同步，保留旧目录不变。
     let explicit_state_dir = std::env::var_os("ELVES_STATE_DIR");
     let user_profile = std::env::var_os(USER_PROFILE_ENV);
     let fallback_home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
@@ -109,19 +108,12 @@ pub fn legacy_app_state_dir() -> Option<PathBuf> {
     effective_user_home_dir().map(|home| home.join(LEGACY_APP_STATE_DIR))
 }
 
-/// 旧版 CLI Wrapper 目录（`~/.codex-elves-cli`），仅用于安装包阶段识别并单向同步旧数据。
-/// 提权安装时优先基于 `ELVES_USER_PROFILE` 解析原交互用户目录。
-pub fn legacy_cli_home_dir() -> Option<PathBuf> {
-    effective_user_home_dir().map(|home| home.join(LEGACY_CLI_HOME_DIR))
-}
-
-/// 旧版桌面客户端本地数据候选目录，按既有使用优先级排列：
-/// 先检查更名后曾使用的 `%LOCALAPPDATA%\com.elves.app`，再检查旧版 `%LOCALAPPDATA%\com.codexelves.remote`。
+/// 旧版桌面客户端本地数据候选目录（`%LOCALAPPDATA%\com.elves.app`）。
 pub fn legacy_desktop_data_candidates_from(local_app_data: Option<&Path>) -> Vec<PathBuf> {
     let Some(base) = local_app_data else {
         return Vec::new();
     };
-    vec![base.join("com.elves.app"), base.join("com.codexelves.remote")]
+    vec![base.join("com.elves.app")]
 }
 
 pub fn legacy_desktop_data_candidates() -> Vec<PathBuf> {
@@ -334,7 +326,7 @@ mod tests {
     fn default_diagnostic_log_path_uses_app_state_directory() {
         let path = default_diagnostic_log_path();
 
-        assert!(path.ends_with(".elves/codex-elves.log"));
+        assert!(path.ends_with(".elves/elves.log"));
     }
 
     #[test]
@@ -427,10 +419,7 @@ mod tests {
                 Some(admin_local.as_os_str()),
                 Some(admin_local.clone()),
             ),
-            vec![
-                real_local.join("com.elves.app"),
-                real_local.join("com.codexelves.remote"),
-            ]
+            vec![real_local.join("com.elves.app")]
         );
 
         // 相对路径或空串不可覆盖默认主目录。

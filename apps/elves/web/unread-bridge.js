@@ -12,7 +12,7 @@
     running = false;
   }
   // 仅主窗口注入此桥；多窗口共享会话未读状态，不能把每个窗口的数字相加。
-  Object.defineProperty(window, "__CODEX_ELVES_UNREAD_BADGE__", {
+  Object.defineProperty(window, "__ELVES_UNREAD_BADGE__", {
     value: Object.freeze({
       setCount(count) {
         if (!Number.isSafeInteger(count) || count < 0 || count > 0xffffffff || count === previous) return;

@@ -126,7 +126,7 @@ export function persistInputDraft(key, remove = false) {
 }
 export function restoreSmallInputRecoveries() {
   try {
-    const records = JSON.parse(sessionStorage.getItem("codex-elves-failed-inputs") || "[]");
+    const records = JSON.parse(sessionStorage.getItem("elves-failed-inputs") || "[]");
     const deviceId = session?.device.id, scope = privateInputScope(session);
     let droppedLegacy = false;
     const retained = [];
@@ -139,8 +139,8 @@ export function restoreSmallInputRecoveries() {
         failedInputRecoveries.set(record.id, record);
     }
     if (droppedLegacy) try {
-      if (retained.length) sessionStorage.setItem("codex-elves-failed-inputs", JSON.stringify(retained));
-      else sessionStorage.removeItem("codex-elves-failed-inputs");
+      if (retained.length) sessionStorage.setItem("elves-failed-inputs", JSON.stringify(retained));
+      else sessionStorage.removeItem("elves-failed-inputs");
     } catch {}
   } catch {}
 }
@@ -151,7 +151,7 @@ export function smallInputStorageRecord(record) {
 export function persistSmallInputRecoveries() {
   const serialized = JSON.stringify([...failedInputRecoveries.values()].filter(record => record.sessionRecovery));
   if (serialized.length > 256 * 1024) throw Object.assign(new Error("小文字恢复记录已达到会话存储上限。"), { name: "QuotaExceededError" });
-  sessionStorage.setItem("codex-elves-failed-inputs", serialized);
+  sessionStorage.setItem("elves-failed-inputs", serialized);
 }
 export function ordinaryInputRecord(record) {
   return record && ["send", "create", "editMessage"].includes(record.action) && !goalComposerAction(record.action, record.payload);
@@ -215,9 +215,9 @@ export function persistQueuedEdits(required = false) {
   try {
     const strip = edit => typeof sanitizeQueuedEdit === "function" ? sanitizeQueuedEdit(edit)
       : (({ hydrating, completing, ...rest }) => rest)(edit);
-    if (queuedEdits.size) sessionStorage.setItem("codex-elves-queue-edits",
+    if (queuedEdits.size) sessionStorage.setItem("elves-queue-edits",
       JSON.stringify([...queuedEdits.values()].map(strip)));
-    else sessionStorage.removeItem("codex-elves-queue-edits");
+    else sessionStorage.removeItem("elves-queue-edits");
   } catch {
     if (required) throw new Error("无法保存队列编辑草稿，操作未提交。请允许此网页使用浏览器会话存储。");
     notice("无法保存队列编辑草稿，请保持页面打开并完成发送。", true);

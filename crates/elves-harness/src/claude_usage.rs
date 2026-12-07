@@ -25,7 +25,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_CONTROL_FRAME: usize = 512 * 1024;
 const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
-const TIMEZONE_PROBE: &str = r#"printf '__CODEX_ELVES_TZ__%s\n' "${TZ-}"; printf '__CODEX_ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__CODEX_ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
+const TIMEZONE_PROBE: &str = r#"printf '__ELVES_TZ__%s\n' "${TZ-}"; printf '__ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
 
 #[derive(Clone)]
 pub(super) struct AccountProfile {
@@ -1379,7 +1379,7 @@ async fn local_metrics(
     Ok(value)
 }
 
-const LOCAL_METRICS_SENTINEL: &str = "__CODEX_ELVES_CLAUDE_USAGE_STATS__";
+const LOCAL_METRICS_SENTINEL: &str = "__ELVES_CLAUDE_USAGE_STATS__";
 
 /// 按哨兵前缀解析 WSL Python 额度账本输出，免疫登录 Shell `.profile` / 无换行横幅及非 UTF-8 噪声；
 /// 兼容直接输出纯 JSON 的旧测试夹具。
@@ -1474,15 +1474,15 @@ fn time_zone_from_probe(output: &str) -> Option<String> {
     let mut date_present = false;
     let mut localtime = None;
     for line in output.lines() {
-        if let Some(value) = line.strip_prefix("__CODEX_ELVES_TZ__") {
+        if let Some(value) = line.strip_prefix("__ELVES_TZ__") {
             let value = value.trim();
             environment_present = !value.is_empty();
             if valid_time_zone(value) {
                 environment = Some(value.to_owned());
             }
-        } else if let Some(value) = line.strip_prefix("__CODEX_ELVES_DATE__") {
+        } else if let Some(value) = line.strip_prefix("__ELVES_DATE__") {
             date_present = !value.trim().is_empty();
-        } else if let Some(value) = line.strip_prefix("__CODEX_ELVES_LOCALTIME__") {
+        } else if let Some(value) = line.strip_prefix("__ELVES_LOCALTIME__") {
             let value = value.trim();
             let value = value
                 .strip_prefix("/usr/share/zoneinfo/")
@@ -1715,25 +1715,25 @@ mod tests {
     fn timezone_probe_prefers_login_environment_and_falls_back_to_localtime() {
         assert_eq!(
             time_zone_from_probe(
-                "profile output\n__CODEX_ELVES_TZ__America/Los_Angeles\n\
-                 __CODEX_ELVES_DATE__2026-11-14 21:33:37 PST -0800\n\
-                 __CODEX_ELVES_LOCALTIME__/usr/share/zoneinfo/Asia/Shanghai\n"
+                "profile output\n__ELVES_TZ__America/Los_Angeles\n\
+                 __ELVES_DATE__2026-11-14 21:33:37 PST -0800\n\
+                 __ELVES_LOCALTIME__/usr/share/zoneinfo/Asia/Shanghai\n"
             ),
             Some("America/Los_Angeles".into())
         );
         assert_eq!(
             time_zone_from_probe(
-                "__CODEX_ELVES_TZ__\n\
-                 __CODEX_ELVES_DATE__2026-11-14 13:33:37 CST +0800\n\
-                 __CODEX_ELVES_LOCALTIME__/usr/share/zoneinfo/Asia/Shanghai\n"
+                "__ELVES_TZ__\n\
+                 __ELVES_DATE__2026-11-14 13:33:37 CST +0800\n\
+                 __ELVES_LOCALTIME__/usr/share/zoneinfo/Asia/Shanghai\n"
             ),
             Some("Asia/Shanghai".into())
         );
         assert_eq!(
             time_zone_from_probe(
-                "__CODEX_ELVES_TZ__PST8PDT\n\
-                 __CODEX_ELVES_DATE__2026-11-14 21:33:37 PST -0800\n\
-                 __CODEX_ELVES_LOCALTIME__/usr/share/zoneinfo/Asia/Shanghai\n"
+                "__ELVES_TZ__PST8PDT\n\
+                 __ELVES_DATE__2026-11-14 21:33:37 PST -0800\n\
+                 __ELVES_LOCALTIME__/usr/share/zoneinfo/Asia/Shanghai\n"
             ),
             None,
             "无法由浏览器 Intl 识别的 POSIX TZ 不能静默改用其他时区"
@@ -2636,7 +2636,7 @@ mod tests {
 
     #[test]
     fn parse_local_metrics_stdout_skips_profile_noise_via_sentinel() {
-        let noisy = "Welcome to Ubuntu 24.04\nproxy enabled\n__CODEX_ELVES_CLAUDE_USAGE_STATS__{\"fiveHour\":{\"usedTokens\":420,\"usedCostUsd\":0.12}}\n";
+        let noisy = "Welcome to Ubuntu 24.04\nproxy enabled\n__ELVES_CLAUDE_USAGE_STATS__{\"fiveHour\":{\"usedTokens\":420,\"usedCostUsd\":0.12}}\n";
         let parsed = parse_local_metrics_stdout(noisy.as_bytes()).expect("哨兵后的 JSON 应能穿透登录横幅解析");
         assert_eq!(parsed["fiveHour"]["usedTokens"], 420);
         assert_eq!(parsed["fiveHour"]["usedCostUsd"], 0.12);
@@ -2648,7 +2648,7 @@ mod tests {
 
         // 损坏输出返回 Err，不得伪造 0。
         assert!(parse_local_metrics_stdout(b"banner only\nnot json\n").is_err());
-        assert!(parse_local_metrics_stdout(b"__CODEX_ELVES_CLAUDE_USAGE_STATS__[1,2,3]\n").is_err());
+        assert!(parse_local_metrics_stdout(b"__ELVES_CLAUDE_USAGE_STATS__[1,2,3]\n").is_err());
     }
 
     /// 用户要求（CLAUDE-001）：额度缺失的两种“成功返回”要能在诊断日志里区分，且日志不含账号、比例和重置时间。

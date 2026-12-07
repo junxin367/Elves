@@ -29,20 +29,21 @@ if (androidVersionCode < 2 || androidVersionCode > 2100000000) {
 }
 
 def signingNames = [
-    storeFile: "CODEX_ELVES_ANDROID_KEYSTORE",
-    storePassword: "CODEX_ELVES_ANDROID_STORE_PASSWORD",
-    keyAlias: "CODEX_ELVES_ANDROID_KEY_ALIAS",
-    keyPassword: "CODEX_ELVES_ANDROID_KEY_PASSWORD"
+    storeFile: "ELVES_ANDROID_KEYSTORE",
+    storePassword: "ELVES_ANDROID_STORE_PASSWORD",
+    keyAlias: "ELVES_ANDROID_KEY_ALIAS",
+    keyPassword: "ELVES_ANDROID_KEY_PASSWORD"
 ]
 def signingValues = signingNames.collectEntries { key, envName -> [(key): System.getenv(envName)] }
 def hasReleaseSigning = signingValues.values().every { it != null && !it.isBlank() }
 
 android {
-    namespace "com.junxin367.codexelves"
+    // 用户明确要求将 Android 包名迁移为 com.junxin367.elves；须与 AppUpdatePolicy.APPLICATION_ID 和 scripts/android-build-common.ps1 保持一致，正式签名证书不变。
+    namespace "com.junxin367.elves"
     compileSdk 35
 
     defaultConfig {
-        applicationId "com.junxin367.codexelves"
+        applicationId "com.junxin367.elves"
         minSdk 26
         targetSdk 35
         versionCode androidVersionCode

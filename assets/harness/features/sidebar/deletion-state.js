@@ -4,7 +4,7 @@ import { readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 
 export const threadDeletions = new Map(), threadDeletionChecks = new Set();
-export const threadDeletionStorageKey = "codex-elves-thread-deletions";
+export const threadDeletionStorageKey = "elves-thread-deletions";
 // 从会话存储恢复删除会话的待核对记录；提交中的记录恢复为结果未知。
 export function restoreThreadDeletions() {
   try {

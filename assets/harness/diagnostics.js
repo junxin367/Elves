@@ -121,7 +121,7 @@ function safeFields(value) {
 function postEvent(event) {
   try {
     const message = JSON.stringify({ type: "diagnostics-log", event });
-    if (message.length <= 4096) (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid).postMessage(message);
+    if (message.length <= 4096) globalThis.ElvesAndroid.postMessage(message);
   } catch { /* 诊断失败不能改变业务请求的结果。 */ }
 }
 
@@ -196,7 +196,7 @@ function finishBridgeRequest(requestId, value, error) {
 
 function ensureBridgeListener() {
   if (listening) return true;
-  const bridge = (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid);
+  const bridge = globalThis.ElvesAndroid;
   if (typeof bridge?.addEventListener !== "function") return false;
   bridge.addEventListener("message", event => {
     if (typeof event.data !== "string" || event.data.length > maxBridgeResponseChars) return;
@@ -227,7 +227,7 @@ async function nativeRequest(type) {
       Object.assign(new Error("读取诊断日志超时，请重试。"), { code: "timeout" })), 15000);
     pending.set(requestId, { type, resolve, reject, timer });
     try {
-      (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid).postMessage(JSON.stringify({ type, requestId }));
+      globalThis.ElvesAndroid.postMessage(JSON.stringify({ type, requestId }));
     } catch {
       finishBridgeRequest(requestId, null, new Error("无法连接 App 诊断服务。"));
     }

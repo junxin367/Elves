@@ -24,13 +24,13 @@ const CACHE_BOOTSTRAP: &str = r#"(() => {
     } catch {}
   }
   if (window.top !== window) return;
-  Object.defineProperty(window, "__CODEX_ELVES_NATIVE_RESOURCES__", {value: Object.freeze({version:1})});
+  Object.defineProperty(window, "__ELVES_NATIVE_RESOURCES__", {value: Object.freeze({version:1})});
 })();"#;
 
 #[cfg(debug_assertions)]
 fn test_log(event: &str) {
     use std::io::Write;
-    if let Some(path) = std::env::var_os("CODEX_ELVES_REMOTE_CACHE_TEST_LOG") {
+    if let Some(path) = std::env::var_os("ELVES_REMOTE_CACHE_TEST_LOG") {
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

@@ -131,7 +131,7 @@ function legacyChoices(scope) {
   const result = {};
   try {
     for (let index = 0; index < Math.min(localStorage.length, 2048); index++) {
-      const key = localStorage.key(index), prefix = `codex-elves-new-chat-settings:${scope}`;
+      const key = localStorage.key(index), prefix = `elves-new-chat-settings:${scope}`;
       if (!key?.startsWith(prefix)) continue;
       const suffix = key.slice(prefix.length), id = suffix ? suffix.slice(1) : "codex:local";
       if (suffix && !suffix.startsWith(":") || !idPattern.test(id)) continue;
@@ -145,7 +145,7 @@ function legacyChoices(scope) {
         permissionMode: permissionModeKnown(id.split(":")[0], saved.permissionMode) ? saved.permissionMode : "" };
     }
     if (!result["codex:local"]) {
-      const model = localStorage.getItem(`codex-elves-new-chat-model:${scope}`);
+      const model = localStorage.getItem(`elves-new-chat-model:${scope}`);
       if (model) result["codex:local"] = { model };
     }
   } catch {}
@@ -223,6 +223,14 @@ export function receiveSharedSettings(params = {}) {
     // 跨实例统一 MCP 写入定向通知，不触发无关的模型/Skills 目录重探或整份共享设置拉取。
     if (scope && (!params.epoch || !state.epoch || params.epoch === state.epoch)) {
       notifySharedSettings({ mcpChanged: true, epoch: params.epoch, mcpRevision: params.mcpRevision });
+    }
+    return;
+  }
+  if (params.kind === "skills") {
+    // 跨实例统一 Skills 写入定向通知：刷新统一 Skills 页热缓存与输入区 `/` Skill 目录，不触发无关模型重探。
+    if (scope && (!params.epoch || !state.epoch || params.epoch === state.epoch)) {
+      notifySharedSettings({ skillsChanged: true, epoch: params.epoch, skillsRevision: params.skillsRevision });
+      try { refreshSkillCatalog({ reload: Boolean(getMainPaneRef("form")) }); } catch {}
     }
     return;
   }

@@ -62,7 +62,7 @@ export async function openLocalFileInBrowser(path, threadIdOverride = null, proj
 }
 // Markdown 中的本机文件链接通过页面事件交给系统默认浏览器打开。
 export function installLocalFileOpenListener() {
-  window.addEventListener("codex-elves-open-local-file", event => {
+  window.addEventListener("elves-open-local-file", event => {
     openLocalFileInBrowser(event.detail?.path);
   });
 }

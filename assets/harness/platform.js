@@ -168,7 +168,7 @@ function onNotificationBridgeMessage(event) {
 
 function ensureNotificationBridgeListener() {
   if (!isAndroidContainer()) return false;
-  const bridge = (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid);
+  const bridge = globalThis.ElvesAndroid;
   if (typeof bridge.addEventListener !== "function" || typeof bridge.removeEventListener !== "function") return false;
   if (notificationBridgeListenerInstalled && notificationBridge === bridge) return true;
   if (notificationBridgeListenerInstalled) {
@@ -205,7 +205,7 @@ function requestAndroidNotificationBridge(type, fields = {}) {
     notificationRequestTimeouts[type]);
     notificationRequests.set(requestId, { resolve, reject, timeout });
     try {
-      const result = (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid).postMessage(serialized);
+      const result = globalThis.ElvesAndroid.postMessage(serialized);
       if (result === false) finishNotificationRequest(requestId, null,
         notificationBridgeError("unsupported", "当前 Android App 版本不支持通知设置，请更新 App。"));
     } catch {
@@ -216,7 +216,7 @@ function requestAndroidNotificationBridge(type, fields = {}) {
 }
 
 export function isAndroidContainer() {
-  return typeof (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid)?.postMessage === "function";
+  return typeof globalThis.ElvesAndroid?.postMessage === "function";
 }
 
 export function desktopWindowBridge(method) {
@@ -230,7 +230,7 @@ export function performAndroidHapticFeedback(kind) {
   if (typeof kind !== "string" || !Object.hasOwn(androidHapticTypes, kind)) return false;
   const type = androidHapticTypes[kind];
   try {
-    const bridge = (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid);
+    const bridge = globalThis.ElvesAndroid;
     if (typeof bridge?.postMessage !== "function" || typeof document === "undefined"
         || document.visibilityState !== "visible") return false;
     const now = globalThis.performance.now();
@@ -277,7 +277,7 @@ export function installAndroidClickHapticFeedback() {
 export function postPlatformMessage(type) {
   if (!messageTypes.has(type) || !isAndroidContainer()) return false;
   try {
-    (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid).postMessage(JSON.stringify({ type }));
+    globalThis.ElvesAndroid.postMessage(JSON.stringify({ type }));
     return true;
   } catch {
     return false;
@@ -301,13 +301,13 @@ export function subscribeAndroidAmbientLight(listener) {
   if (!isAndroidContainer()) return () => {};
   ambientLightListeners.add(listener);
   if (!ambientLightListenerInstalled) {
-    globalThis.addEventListener("codex-elves-ambient-light", onAmbientLight);
+    globalThis.addEventListener("elves-ambient-light", onAmbientLight);
     ambientLightListenerInstalled = true;
   }
   if (!postPlatformMessage("ambient-light-subscribe")) {
     ambientLightListeners.delete(listener);
     if (!ambientLightListeners.size && ambientLightListenerInstalled) {
-      globalThis.removeEventListener("codex-elves-ambient-light", onAmbientLight);
+      globalThis.removeEventListener("elves-ambient-light", onAmbientLight);
       ambientLightListenerInstalled = false;
     }
     return () => {};
@@ -319,7 +319,7 @@ export function subscribeAndroidAmbientLight(listener) {
     ambientLightListeners.delete(listener);
     if (ambientLightListeners.size) return;
     if (ambientLightListenerInstalled) {
-      globalThis.removeEventListener("codex-elves-ambient-light", onAmbientLight);
+      globalThis.removeEventListener("elves-ambient-light", onAmbientLight);
       ambientLightListenerInstalled = false;
     }
     postPlatformMessage("ambient-light-unsubscribe");
@@ -330,7 +330,7 @@ export function getAndroidAppInfo() {
   if (androidAppInfo) return Promise.resolve(androidAppInfo);
   if (androidAppInfoPending) return androidAppInfoPending;
 
-  const bridge = (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid);
+  const bridge = globalThis.ElvesAndroid;
   if (typeof bridge.addEventListener !== "function" || typeof bridge.removeEventListener !== "function") {
     return Promise.resolve(null);
   }
@@ -427,7 +427,7 @@ export function openAndroidBrowser(initialUrl = "") {
         throw error instanceof Error ? error : new Error("本地文件地址无效");
       }
     }
-    const bridge = (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid);
+    const bridge = globalThis.ElvesAndroid;
     if (typeof bridge?.addEventListener !== "function" || typeof bridge?.removeEventListener !== "function")
       throw new Error("无法连接 Android 浏览器，请重新打开 App。");
     const requestId = `browser-${Date.now().toString(36)}-${++browserRequestSequence}`;

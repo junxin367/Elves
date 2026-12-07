@@ -351,8 +351,8 @@ mod tests {
             "all_proxy",
             "http_proxy_env",
         ];
-        const STAGE: &str = "CODEX_ELVES_NGROK_ENV_TEST_STAGE";
-        const PRESERVED: &str = "CODEX_ELVES_NGROK_ENV_TEST_PRESERVED";
+        const STAGE: &str = "ELVES_NGROK_ENV_TEST_STAGE";
+        const PRESERVED: &str = "ELVES_NGROK_ENV_TEST_PRESERVED";
         const PROXY: &str = "http://127.0.0.1:9";
         let stage = std::env::var(STAGE).unwrap_or_default();
         if stage == "child" {

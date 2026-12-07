@@ -29,7 +29,7 @@ export function validQueuedMessageEdit(edit, depth = 0) {
 // 从会话存储恢复未完成的排队消息编辑。
 export function restoreQueuedEdits() {
   try {
-    const stored = JSON.parse(sessionStorage.getItem("codex-elves-queue-edits") || "[]");
+    const stored = JSON.parse(sessionStorage.getItem("elves-queue-edits") || "[]");
     if (Array.isArray(stored)) for (const edit of stored) {
       if (!validQueuedMessageEdit(edit)) continue;
       queuedEdits.set(edit.threadId, edit);

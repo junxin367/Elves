@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Version = "",
     [string]$MakensisPath = "",
     [ValidateSet("release", "release-fast")]
@@ -85,7 +85,7 @@ function Start-CargoCacheCleanup {
         [double]$MaxSizeGiB
     )
 
-    if ($env:CODEX_ELVES_SKIP_CARGO_CACHE_CLEANUP -eq "1") {
+    if ($env:ELVES_SKIP_CARGO_CACHE_CLEANUP -eq "1") {
         Write-Output "[INFO] Cargo cache cleanup skipped by environment"
         return
     }
@@ -166,8 +166,8 @@ New-Item -ItemType Directory -Path $ReleaseMirrorDir -Force | Out-Null
 $ClientExe = Join-Path $ReleaseDir "elves.exe"
 $ManagerExe = Join-Path $ReleaseDir "elves-manager.exe"
 
-# 清理历史旧程序和旧管理器名；当前安装输入明确保留 Elves 客户端与独立代理管理器。
-foreach ($obsoleteName in @("codex-elves.exe", "codex-elves-manager.exe", "codex-elves-task-board.exe", "codex-elves-remote.exe", "elves-management.exe")) {
+# 清理历史旧管理器名；当前安装输入明确保留 Elves 客户端与独立代理管理器。
+foreach ($obsoleteName in @("elves-management.exe")) {
     Remove-Item -LiteralPath (Join-Path $DistAppDir $obsoleteName) -Force -ErrorAction SilentlyContinue
 }
 # 旧版构建目录可能留下分散工具；它们已内嵌客户端，安装输入只保留单个程序。

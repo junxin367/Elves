@@ -1105,7 +1105,7 @@ mod tests {
                     "type": "response.create",
                     "model": "claude-sonnet-4-6",
                     "input": [
-                        {"type": "compaction", "encrypted_content": "codex-elves-compaction-v2:交接摘要"}
+                        {"type": "compaction", "encrypted_content": "elves-compaction-v2:交接摘要"}
                     ]
                 })
                 .to_string()
@@ -1117,7 +1117,7 @@ mod tests {
         assert!(wait_frames.iter().all(|f| f["type"] != "error"));
         let wait_terminal = wait_frames.last().unwrap();
         assert_eq!(wait_terminal["type"], "response.completed");
-        assert_eq!(wait_terminal["response"]["id"], "resp_codex_elves_wait_user");
+        assert_eq!(wait_terminal["response"]["id"], "resp_elves_wait_user");
         assert_eq!(wait_terminal["response"]["output"], json!([]));
 
         let _ = client.close(None).await;
@@ -1172,12 +1172,12 @@ mod tests {
         assert_eq!(frames.last().unwrap()["type"], "response.completed");
         assert_eq!(
             frames.last().unwrap()["response"]["id"],
-            "resp_codex_elves_wait_user"
+            "resp_elves_wait_user"
         );
 
         let (disconnected, held_ids) = rx.await.unwrap();
         assert!(!disconnected);
-        assert_eq!(held_ids, vec!["resp_codex_elves_wait_user".to_string()]);
+        assert_eq!(held_ids, vec!["resp_elves_wait_user".to_string()]);
 
         let _ = client.close(None).await;
         server_task.abort();

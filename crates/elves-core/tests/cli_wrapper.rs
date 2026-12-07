@@ -77,7 +77,7 @@ fn rejects_packaged_desktop_resources_when_user_runtime_is_missing() {
 }
 
 #[test]
-fn wrapper_dir_uses_roaming_codex_elves() {
+fn wrapper_dir_uses_roaming_elves() {
     assert_eq!(
         wrapper_dir_from_roaming(&PathBuf::from(r"C:\Users\me\AppData\Roaming")),
         PathBuf::from(r"C:\Users\me\AppData\Roaming\Elves")

@@ -118,7 +118,7 @@ impl Default for WslConfig {
     fn default() -> Self {
         // 缺少显式配置时使用既有默认实例；已选实例和已创建会话始终保留自己的环境绑定。
         Self {
-            distribution: "codex-elves-claude-test".into(),
+            distribution: "elves-claude-test".into(),
             user: "elves-test".into(),
             executable: "/home/elves-test/.local/bin/claude".into(),
         }
@@ -8201,7 +8201,7 @@ mod tests {
         let identity = restored.conversation(&c.id).await.unwrap();
         assert_eq!(identity.native_id, c.native_id);
         assert_eq!(identity.project_id, "shared-project");
-        assert_eq!(identity.config.distribution, "codex-elves-claude-test");
+        assert_eq!(identity.config.distribution, "elves-claude-test");
         assert_eq!(identity.turns[0]["status"], "interrupted");
         assert!(restored.processes.lock().await.is_empty());
     }

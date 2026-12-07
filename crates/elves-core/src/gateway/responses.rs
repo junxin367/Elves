@@ -3389,7 +3389,7 @@ mod tests {
         let req = json!({
             "model": "claude-sonnet-4-6",
             "input": [
-                {"type": "compaction", "encrypted_content": "codex-elves-compaction-v2:先前阶段摘要"},
+                {"type": "compaction", "encrypted_content": "elves-compaction-v2:先前阶段摘要"},
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "继续"}]}
             ]
         });

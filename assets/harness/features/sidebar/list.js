@@ -68,7 +68,7 @@ function reconcileSelectedThread(row) {
 }
 
 function clientUnreadBadgeAvailable() {
-  return typeof window.__CODEX_ELVES_UNREAD_BADGE__?.setCount === "function";
+  return typeof window.__ELVES_UNREAD_BADGE__?.setCount === "function";
 }
 
 // 本机菜单固定为重命名、置顶、独立窗口、复制、打开方式、删除；远程各端移除独立窗口和打开方式，不留禁用占位。
@@ -141,7 +141,7 @@ export function projectMenuOptions(project, { openInExplorer = null, startChat, 
 export function syncClientUnreadBadge(value = sidebar) {
   if (!clientUnreadBadgeAvailable()) return;
   // 数字来自完整的当前侧栏快照，搜索、分组折叠及会话实例快捷筛选不改变未读总数。
-  window.__CODEX_ELVES_UNREAD_BADGE__.setCount(session && !initialAuthenticationRequired
+  window.__ELVES_UNREAD_BADGE__.setCount(session && !initialAuthenticationRequired
     ? clientUnreadThreadCount(value) : 0);
 }
 async function refreshClientUnreadBadge() {
@@ -177,7 +177,7 @@ export function stopClientUnreadBadgePolling(clear = false) {
   clearInterval(clientUnreadBadgeTimer); setClientUnreadBadgeTimer(null);
   clientUnreadBadgeRequest?.controller.abort();
   setClientUnreadBadgeRequest(null);
-  if (clear && clientUnreadBadgeAvailable()) window.__CODEX_ELVES_UNREAD_BADGE__.setCount(0);
+  if (clear && clientUnreadBadgeAvailable()) window.__ELVES_UNREAD_BADGE__.setCount(0);
 }
 export function startClientUnreadBadgePolling() {
   stopClientUnreadBadgePolling();
@@ -324,7 +324,7 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
   }
 }
 
-const PRIORITY_STATUS_SORT_STORAGE_PREFIX = "codex-elves-priority-status-order-v1:";
+const PRIORITY_STATUS_SORT_STORAGE_PREFIX = "elves-priority-status-order-v1:";
 const PRIORITY_STATUS_SORT_MAX_IDS = 4096;
 let priorityStatusOrderCache = { scope: null, mode: null, state: null, observedRaw: null };
 let priorityStatusStorageProjectionOnly = false;

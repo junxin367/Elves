@@ -261,7 +261,7 @@ test("任务栏角标桥串行同步并合并连续数字，读完后能清零�
   } } } };
   host.top = host;
   vm.runInContext(script, vm.createContext({ window: host }));
-  const badge = host.__CODEX_ELVES_UNREAD_BADGE__;
+  const badge = host.__ELVES_UNREAD_BADGE__;
   badge.setCount(1); badge.setCount(2); badge.setCount(3);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].command, "client_unread_badge");
@@ -283,12 +283,12 @@ test("任务栏桥在一次失败后允许相同计数重试，子框架不能�
   } } } };
   host.top = host;
   vm.runInContext(script, vm.createContext({ window: host }));
-  host.__CODEX_ELVES_UNREAD_BADGE__.setCount(2); await nextTurn();
-  host.__CODEX_ELVES_UNREAD_BADGE__.setCount(2); await nextTurn();
+  host.__ELVES_UNREAD_BADGE__.setCount(2); await nextTurn();
+  host.__ELVES_UNREAD_BADGE__.setCount(2); await nextTurn();
   assert.equal(requests, 2);
   const child = { top: host };
   vm.runInContext(script, vm.createContext({ window: child }));
-  assert.equal(child.__CODEX_ELVES_UNREAD_BADGE__, undefined);
+  assert.equal(child.__ELVES_UNREAD_BADGE__, undefined);
 });
 
 test("关于弹窗方案 C：512×288 双栏布局、深浅主题热同步、无复制入口且支持确认与 Esc 关闭", async () => {

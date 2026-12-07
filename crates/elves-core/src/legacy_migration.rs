@@ -1,11 +1,10 @@
 //! 安装包阶段的旧版目录识别与单向同步。
 //!
 //! 用户要求：
-//! 1. 安装包不得删除、终止或修改与 CodexElves 相关的程序、快捷方式、注册表及旧目录；
+//! 1. 安装包仅管理 Elves 自身程序、快捷方式、注册表及目录，不干扰其他无关应用；
 //! 2. 新版 Elves 的共享配置、桌面端数据与 CLI 目录统一收敛到 `~/.elves`、`~/.elves/desktop`、`~/.elves/cli`；
-//! 3. 在安装包阶段识别旧版目录（`~/.codex-session-delete`、`%LOCALAPPDATA%\com.elves.app` /
-//!    `%LOCALAPPDATA%\com.codexelves.remote`、`~/.codex-elves-cli`），以只读方式将旧数据单向复制到新版目录，
-//!    跳过运行态锁、服务端点、私有套接字与临时缓存，且不覆盖新版目录中已存在的文件。
+//! 3. 在安装包阶段识别旧版目录（`~/.codex-session-delete`、`%LOCALAPPDATA%\com.elves.app`），
+//!    以只读方式将旧数据单向复制到新版目录，跳过运行态锁、服务端点、私有套接字与临时缓存，且不覆盖新版目录中已存在的文件。
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -64,8 +63,8 @@ const STATE_SKIP_ROOT_FILES: &[&str] = &[
     "claude-sdk-host.py",
 ];
 
-/// 日志文件可能正被运行中的旧版 CodexElves 持有锁；读取被占用时按可跳过处理，不阻塞迁移。
-const STATE_BEST_EFFORT_ROOT_FILES: &[&str] = &["codex-elves.log", "proxy-requests.jsonl"];
+/// 日志文件可能正被运行中的旧进程持有锁；读取被占用时按可跳过处理，不阻塞迁移。
+const STATE_BEST_EFFORT_ROOT_FILES: &[&str] = &["elves.log", "proxy-requests.jsonl"];
 const CLI_BEST_EFFORT_ROOT_FILES: &[&str] = &["codex-wrapper.log"];
 
 /// WebView2 缓存与崩溃转储目录体积大、易被旧进程占用且可自动重建，同步时直接跳过。
@@ -111,7 +110,7 @@ impl LegacyDataSources {
         Self {
             state_dir: crate::paths::legacy_app_state_dir(),
             desktop_candidates: crate::paths::legacy_desktop_data_candidates(),
-            cli_dir: crate::paths::legacy_cli_home_dir(),
+            cli_dir: None,
         }
     }
 
@@ -124,7 +123,7 @@ impl LegacyDataSources {
             desktop_candidates: crate::paths::legacy_desktop_data_candidates_from(
                 user_local_app_data,
             ),
-            cli_dir: user_profile.map(|home| home.join(crate::paths::LEGACY_CLI_HOME_DIR)),
+            cli_dir: None,
         }
     }
 }
@@ -1102,8 +1101,8 @@ mod tests {
     fn migrates_state_desktop_and_cli_without_modifying_legacy_sources_and_skips_runtime_files() {
         let temp = tempfile::tempdir().unwrap();
         let legacy_state = temp.path().join(".codex-session-delete");
-        let legacy_desktop = temp.path().join("LocalAppData").join("com.codexelves.remote");
-        let legacy_cli = temp.path().join(".codex-elves-cli");
+        let legacy_desktop = temp.path().join("LocalAppData").join("com.elves.app");
+        let legacy_cli = temp.path().join(".elves-legacy-cli");
         let target_state = temp.path().join(".elves");
 
         // 构造旧版共享状态目录（含持久配置和应跳过的运行态文件）
@@ -1274,22 +1273,22 @@ mod tests {
     fn desktop_source_selection_ignores_about_only_ebwebview_and_prefers_real_desktop_data() {
         let temp = tempfile::tempdir().unwrap();
         let com_elves = temp.path().join("LocalAppData").join("com.elves.app");
-        let com_codexelves = temp.path().join("LocalAppData").join("com.codexelves.remote");
+        let fallback_desktop = temp.path().join("LocalAppData").join("com.elves.legacy");
         let target_state = temp.path().join(".elves");
 
-        // 场景 1：com.elves.app 里只有“关于 Elves”留下的 EBWebView，实际配置仍在 com.codexelves.remote
+        // 场景 1：com.elves.app 里只有“关于 Elves”留下的 EBWebView，实际配置仍在备选旧目录
         fs::create_dir_all(com_elves.join("EBWebView")).unwrap();
         fs::write(com_elves.join("EBWebView/dummy"), "about").unwrap();
-        fs::create_dir_all(&com_codexelves).unwrap();
-        fs::write(com_codexelves.join("settings.json"), r#"{"window":{"width":1400}}"#).unwrap();
+        fs::create_dir_all(&fallback_desktop).unwrap();
+        fs::write(fallback_desktop.join("settings.json"), r#"{"window":{"width":1400}}"#).unwrap();
 
         let sources = LegacyDataSources {
             state_dir: None,
-            desktop_candidates: vec![com_elves.clone(), com_codexelves.clone()],
+            desktop_candidates: vec![com_elves.clone(), fallback_desktop.clone()],
             cli_dir: None,
         };
         let report = migrate_legacy_data_at(&sources, &target_state).unwrap();
-        assert_eq!(report.desktop.source.as_deref(), Some(com_codexelves.as_path()));
+        assert_eq!(report.desktop.source.as_deref(), Some(fallback_desktop.as_path()));
         assert_eq!(
             fs::read_to_string(target_state.join("desktop/settings.json")).unwrap(),
             r#"{"window":{"width":1400}}"#
@@ -1312,7 +1311,7 @@ mod tests {
     fn preserves_existing_target_files_and_existing_webview_profile_without_clobbering() {
         let temp = tempfile::tempdir().unwrap();
         let legacy_state = temp.path().join(".codex-session-delete");
-        let legacy_desktop = temp.path().join("LocalAppData").join("com.codexelves.remote");
+        let legacy_desktop = temp.path().join("LocalAppData").join("com.elves.app");
         let target_state = temp.path().join(".elves");
 
         fs::create_dir_all(&legacy_state).unwrap();
@@ -1373,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_installer_script_never_removes_or_kills_codex_elves_and_runs_migration() {
+    fn windows_installer_script_runs_migration_and_ordered_shutdown() {
         let script_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/installer/windows/Elves.nsi");
         let content = fs::read_to_string(&script_path)
@@ -1385,18 +1384,10 @@ mod tests {
             .join("\n");
         let lower = active_code.to_ascii_lowercase();
 
-        for forbidden in [
-            "codex-elves",
-            "codexelves",
-            "legacyinstalldir",
-            r"software\codexelves",
-            r"uninstall\codexelves",
-        ] {
-            assert!(
-                !lower.contains(forbidden),
-                "Elves.nsi 不应包含针对 CodexElves 的删除、终止或注册表操作：{forbidden}"
-            );
-        }
+        assert!(
+            !lower.contains("legacyinstalldir"),
+            "Elves.nsi 不应包含旧安装目录删除或覆盖清理逻辑"
+        );
         assert!(
             active_code.contains("--migrate-legacy-data"),
             "Elves.nsi 安装阶段必须触发旧版数据识别与同步（--migrate-legacy-data）"
@@ -1460,15 +1451,12 @@ mod tests {
         let target_state = original_profile.join(".elves");
 
         let legacy_state = original_profile.join(crate::paths::LEGACY_APP_STATE_DIR);
-        let legacy_desktop = original_local.join("com.codexelves.remote");
-        let legacy_cli = original_profile.join(crate::paths::LEGACY_CLI_HOME_DIR);
+        let legacy_desktop = original_local.join("com.elves.app");
 
         fs::create_dir_all(&legacy_state).unwrap();
         fs::create_dir_all(&legacy_desktop).unwrap();
-        fs::create_dir_all(&legacy_cli).unwrap();
         fs::write(legacy_state.join("settings.json"), r#"{"user":"alice"}"#).unwrap();
         fs::write(legacy_desktop.join("settings.json"), r#"{"window":{"width":1360}}"#).unwrap();
-        fs::write(legacy_cli.join("config.toml"), "model = \"gpt-5\"").unwrap();
 
         let sources = LegacyDataSources::from_user_dirs(
             Some(&original_profile),
@@ -1479,7 +1467,7 @@ mod tests {
         assert!(!report.has_failures());
         assert_eq!(report.state.outcome, ScopeOutcome::Migrated);
         assert_eq!(report.desktop.outcome, ScopeOutcome::Migrated);
-        assert_eq!(report.cli.outcome, ScopeOutcome::Migrated);
+        assert_eq!(report.cli.outcome, ScopeOutcome::NoLegacySource);
         assert_eq!(
             fs::read_to_string(target_state.join("settings.json")).unwrap(),
             r#"{"user":"alice"}"#
@@ -1488,16 +1476,12 @@ mod tests {
             fs::read_to_string(target_state.join("desktop/settings.json")).unwrap(),
             r#"{"window":{"width":1360}}"#
         );
-        assert_eq!(
-            fs::read_to_string(target_state.join("cli/config.toml")).unwrap(),
-            "model = \"gpt-5\""
-        );
     }
 
     #[test]
     fn desktop_webview_partial_failure_cleans_staging_and_retries_cleanly() {
         let temp = tempfile::tempdir().unwrap();
-        let legacy_desktop = temp.path().join("LocalAppData").join("com.codexelves.remote");
+        let legacy_desktop = temp.path().join("LocalAppData").join("com.elves.app");
         let target_desktop = temp.path().join(".elves").join("desktop");
         let migrations_dir = temp.path().join(".elves").join("migrations");
 

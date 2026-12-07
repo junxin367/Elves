@@ -17,9 +17,9 @@ use crate::settings::LayeredCompactionModelUsage;
 pub const MAX_CAPTURED_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_CAPTURED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const CAPTURE_HEAD_BYTES: usize = 64 * 1024;
-const FULL_CAPTURE_ENV: &str = "CODEX_ELVES_FULL_PROXY_CAPTURE";
+const FULL_CAPTURE_ENV: &str = "ELVES_FULL_PROXY_CAPTURE";
 pub const RUNTIME_RETAINED_RECORDS: usize = 500;
-const PROXY_INDEX_HEADER: &str = r#"{"format":"codex-elves-proxy-index","version":1}"#;
+const PROXY_INDEX_HEADER: &str = r#"{"format":"elves-proxy-index","version":1}"#;
 const PROXY_INDEX_COMPACT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_PROXY_INDEX_UPDATES: usize = RUNTIME_RETAINED_RECORDS * 3;
 const LARGE_LOG_RECORD_SAFETY_BYTES: usize = 1024;
@@ -1313,7 +1313,7 @@ fn proxy_log_sender() -> &'static SyncSender<ProxyLogCommand> {
     PROXY_LOG_SENDER.get_or_init(|| {
         let (sender, receiver) = sync_channel(PROXY_LOG_QUEUE_CAPACITY);
         std::thread::Builder::new()
-            .name("codex-elves-proxy-log".to_string())
+            .name("elves-proxy-log".to_string())
             .spawn(move || run_proxy_log_worker(receiver))
             .expect("proxy log worker should start");
         sender
@@ -1589,7 +1589,7 @@ fn read_proxy_index(path: &Path) -> std::io::Result<ProxyIndex> {
             if let Ok(header) = serde_json::from_str::<Value>(line) {
                 if header.get("format").is_some() || header.get("version").is_some() {
                     if header.get("format").and_then(Value::as_str)
-                        != Some("codex-elves-proxy-index")
+                        != Some("elves-proxy-index")
                         || header.get("version").and_then(Value::as_u64) != Some(1)
                     {
                         return Err(std::io::Error::new(
@@ -2266,7 +2266,7 @@ mod tests {
 
     fn temp_proxy_log_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
-            "codex-elves-{name}-{}-{}.jsonl",
+            "elves-{name}-{}-{}.jsonl",
             std::process::id(),
             super::current_timestamp_ms()
         ))

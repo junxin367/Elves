@@ -1,8 +1,8 @@
 const IMAGE_LIMIT = 64 * 1024 * 1024;
-const imageReference = "__codexElvesRecoveryImage";
+const imageReference = "__elvesRecoveryImage";
 
 // 仅保存当前客户端的界面选择，不写 Codex 桌面状态，也不提交会话操作。
-export function createSidebarPreferenceStore({ storage, prefix = "codex-elves-sidebar-preferences-v1:" } = {}) {
+export function createSidebarPreferenceStore({ storage, prefix = "elves-sidebar-preferences-v1:" } = {}) {
   const normalize = value => {
     const result = {};
     if (!value || typeof value !== "object" || Array.isArray(value)) return result;
@@ -51,7 +51,7 @@ export function recoveryStorageMessage(error, submitting = false) {
 
 // 恢复数据只属于当前授权；正文、审批和可执行队列从不写入这里。
 export function createRecoveryStore({ indexedDB = globalThis.indexedDB,
-  databaseName = "codex-elves-input-recovery-v1", maxImageBytes = IMAGE_LIMIT } = {}) {
+  databaseName = "elves-input-recovery-v1", maxImageBytes = IMAGE_LIMIT } = {}) {
   let database = null, opening = null, owner = null, serial = Promise.resolve(), sequence = 0;
   const imageIds = new Map();
   const enqueue = work => {
@@ -319,7 +319,7 @@ const readCacheDay = 24 * 60 * 60 * 1000;
 
 // 与输入恢复库独立：这里只保存已授权用户的展示数据，不保存 Cookie，也不据此恢复审批或队列执行权限。
 export function createReadCache({ indexedDB = globalThis.indexedDB,
-  databaseName = "codex-elves-read-cache-v1", maxBytes = 32 * 1024 * 1024,
+  databaseName = "elves-read-cache-v1", maxBytes = 32 * 1024 * 1024,
   maxRecordBytes = 6 * 1024 * 1024, maxEntries = 64, now = () => Date.now() } = {}) {
   let database = null, opening = null, owner = null, generation = 0, serial = Promise.resolve(), lifecycle = Promise.resolve();
   let opSeq = 0;

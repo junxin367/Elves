@@ -20,7 +20,7 @@ Android 和 PWA 都校验清单版本、路径、文件类型、大小和摘要�
 
 ## Android WebView 加载与资源更新
 
-Android 使用用户输入的 HTTP/HTTPS 服务 Origin 作为页面地址。登录只把访问密钥发送到该 Origin 的 `/api/connect`；服务返回的 `codex_elves_device` HttpOnly Cookie 用于后续会话。
+Android 使用用户输入的 HTTP/HTTPS 服务 Origin 作为页面地址。登录只把访问密钥发送到该 Origin 的 `/api/connect`；服务返回的 `elves_device` HttpOnly Cookie 用于后续会话。
 
 APK 内置网页资源作为首次可用快照。安装新 APK 且其内置资源摘要变化时，先试用新内置快照并保留可用的回退版本；不能一直用旧缓存盖住新 APK。Android 的 `MainActivity` 仅对同 Origin 的 GET 请求执行本地静态资源查找：请求路径必须是规范化路径，且存在于当前已校验快照的 manifest 中。其他请求继续使用远程服务或已授权的通道规则；API 和 WebSocket 不会从本地静态快照返回。WebSocket 使用 HTTP 主地址对应的 `ws://` 或 `wss://`。
 
@@ -47,8 +47,8 @@ Android 容器不注册网页 Service Worker，以免原生快照和网页缓存
 
 - 服务端资源清单、静态资源路由和资源修订号：`crates/elves-harness/src/lib.rs`、`assets/harness/resource-revision.txt`
 - Android 内置资源清单和资源路径表：`apps/elves-android/app/build.gradle`
-- Android 快照验证、下载、缓存和回退：`apps/elves-android/app/src/main/java/com/junxin367/codexelves/ResourceManifest.java`、`ResourceStore.java`、`ResourceStatePolicy.java`
-- Android WebView 静态路径拦截：`apps/elves-android/app/src/main/java/com/junxin367/codexelves/MainActivity.java`
+- Android 快照验证、下载、缓存和回退：`apps/elves-android/app/src/main/java/com/junxin367/elves/ResourceManifest.java`、`ResourceStore.java`、`ResourceStatePolicy.java`
+- Android WebView 静态路径拦截：`apps/elves-android/app/src/main/java/com/junxin367/elves/MainActivity.java`
 - 普通网页 Service Worker 与 PWA 行为：`assets/harness/pwa.js`、`assets/harness/sw.js`
 
 ## 历史验证

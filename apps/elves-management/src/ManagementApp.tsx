@@ -46,7 +46,6 @@ type Page = "relay" | "localProxy" | "compaction";
 type Theme = "dark" | "light";
 
 const THEME_STORAGE_KEY = "elves-manager-theme";
-const LEGACY_THEME_STORAGE_KEY = "codex-elves-theme";
 
 const titles: Record<Page, string> = {
   relay: "渠道管理",
@@ -125,9 +124,7 @@ function hasPersistedSettingsPayload(value: unknown): value is SettingsResult {
 function loadInitialTheme(): Theme {
   if (typeof window === "undefined") return "dark";
   try {
-    const saved =
-      window.localStorage.getItem(THEME_STORAGE_KEY) ||
-      window.localStorage.getItem(LEGACY_THEME_STORAGE_KEY);
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
     return saved === "light" ? "light" : "dark";
   } catch {
     return "dark";

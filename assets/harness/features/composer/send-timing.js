@@ -1,5 +1,5 @@
 // 前端会话发送分阶段耗时统计：记录点击发送、前置校验、本地回执写入、HTTP 往返与回执后正文同步耗时，
-// 通过轻量后台请求上报到电脑端诊断日志（codex-elves.log），与后端同一 requestId 关联，不记录任何正文或敏感信息。
+// 通过轻量后台请求上报到电脑端诊断日志（elves.log），与后端同一 requestId 关联，不记录任何正文或敏感信息。
 
 import { requestRemote } from "../../channels.js";
 import { isAndroidContainer } from "../../platform.js";

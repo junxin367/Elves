@@ -315,7 +315,7 @@ test("架构不变量：全端零 iframe / postMessage / /side-thread 遗留，�
   const harnessFiles = (await walk(path.join(repoRoot, "assets/harness")))
     .filter(file => !file.endsWith(".esm.js") && /\.(?:js|mjs|css|html)$/i.test(file));
 
-  const forbiddenFrontend = /workspaceSidePanel|mountWorkspaceSideThread|requestWorkspaceMediaPreview|installSidePanelAppearanceSync|syncWorkspaceSidePanelState|codex-elves-side-panel|codex-elves-workspace-open-file|codex-elves-create-side-thread|codex-elves-workspace-media-preview|codex-elves-side-thread-read|\/side-thread|workspace-side-thread/;
+  const forbiddenFrontend = /workspaceSidePanel|mountWorkspaceSideThread|requestWorkspaceMediaPreview|installSidePanelAppearanceSync|syncWorkspaceSidePanelState|elves-side-panel|elves-workspace-open-file|elves-create-side-thread|elves-workspace-media-preview|elves-side-thread-read|\/side-thread|workspace-side-thread/;
   for (const file of harnessFiles) {
     const text = await readFile(file, "utf8");
     assert.doesNotMatch(text, forbiddenFrontend, `${path.relative(repoRoot, file)} 不得残留旧 iframe/postMessage/side-thread 逻辑`);

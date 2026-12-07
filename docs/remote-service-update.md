@@ -1,6 +1,6 @@
 # Elves 与 Harness 更新
 
-Elves 客户端、本机 Harness 和工作区资源由 `elves.exe` 提供；代理管理器由独立的 `elves-manager.exe` 提供，协议代理可由 Harness 或管理器启动为独立服务。当前升级入口是 Windows 安装包，旧 CodexElves 管理器和 launcher 的服务替换脚本已删除。
+Elves 客户端、本机 Harness 和工作区资源由 `elves.exe` 提供；代理管理器由独立的 `elves-manager.exe` 提供，协议代理可由 Harness 或管理器启动为独立服务。当前升级入口是 Windows 安装包，旧管理器和 launcher 的服务替换脚本已删除。
 
 ## 准备与构建
 

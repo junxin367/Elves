@@ -125,7 +125,7 @@ Remote Compaction V2 collector 仍只接收一个 `compaction` item，因此本�
 新的版本化结构保存 `summary` 和 `retained_tail`，不能直接在压缩响应中并列返回多个 output
 item。
 
-本地 V3 结构化载荷使用 `codex-elves-compaction-v3:` 前缀，正文为 JSON：
+本地 V3 结构化载荷使用 `elves-compaction-v3:` 前缀，正文为 JSON：
 
 ```text
 {
@@ -221,8 +221,8 @@ V2 本地兼容桥把该载荷写入单个 `compaction.encrypted_content`。传�
 
 本设计不修改最终执行为远程压缩的原生 Remote Compaction V2 请求。
 
-旧版 `codex-elves-compaction-v1` 和 `codex-elves-compaction-v2` 载荷继续按现有文本摘要方式
-读取；新的 `codex-elves-compaction-v3` 结构化载荷使用独立前缀，避免旧会话失效。旧版合成
+旧版 `elves-compaction-v1` 和 `elves-compaction-v2` 载荷继续按现有文本摘要方式
+读取；新的 `elves-compaction-v3` 结构化载荷使用独立前缀，避免旧会话失效。旧版合成
 摘要在禁止 assistant prefill 的模型上无法安全自动续接时，同样停止并等待真实用户消息。
 
 ## 测试设计

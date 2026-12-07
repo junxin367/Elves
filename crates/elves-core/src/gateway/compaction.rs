@@ -1004,7 +1004,7 @@ mod tests {
         assert_eq!(out["model"], "gpt-5.6");
         assert_eq!(out["status"], "completed");
         let output_text = out["output"][0]["content"][0]["text"].as_str().unwrap();
-        assert!(output_text.contains("codex-elves-compaction-v3:"));
+        assert!(output_text.contains("elves-compaction-v3:"));
 
         let sent = rx.await.unwrap();
         assert_eq!(sent.len(), 1);
@@ -1452,8 +1452,8 @@ mod tests {
         let sse_text = String::from_utf8_lossy(&sse_bytes);
         assert!(sse_text.contains("response.completed"));
         assert!(sse_text.contains("\"type\":\"compaction\""));
-        assert!(sse_text.contains("codex-elves-compaction-v2:Claude V2 桥接摘要"));
-        assert!(!sse_text.contains("codex-elves-compaction-v3:"));
+        assert!(sse_text.contains("elves-compaction-v2:Claude V2 桥接摘要"));
+        assert!(!sse_text.contains("elves-compaction-v3:"));
 
         let sent = rx.await.unwrap();
         assert_eq!(sent.len(), 1);

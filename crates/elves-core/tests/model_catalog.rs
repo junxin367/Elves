@@ -58,7 +58,7 @@ async fn model_catalog_reads_codex_home_catalog_instead_of_settings_profile() {
         std::env::set_var("CODEX_HOME", &codex_home);
     }
     std::fs::write(
-        codex_home.join("codex-elves-model-catalog.json"),
+        codex_home.join("elves-model-catalog.json"),
         json!({
             "models": [
                 {
@@ -82,7 +82,7 @@ async fn model_catalog_reads_codex_home_catalog_instead_of_settings_profile() {
         r#"
 model = "catalog-second"
 model_provider = "relay-a"
-model_catalog_json = "codex-elves-model-catalog.json"
+model_catalog_json = "elves-model-catalog.json"
 
 [model_providers.relay-a]
 name = "Relay A"

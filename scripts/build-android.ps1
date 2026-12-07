@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet("Debug", "Release", "All")]
     [string]$Configuration = "Release",
@@ -22,25 +22,24 @@ if ($releaseRequested -and $SkipLint) {
     throw "正式 Android 构建必须执行 lint；-SkipLint 仅支持 Debug。"
 }
 $signingVariableNames = @(
-    "CODEX_ELVES_ANDROID_KEYSTORE",
-    "CODEX_ELVES_ANDROID_STORE_PASSWORD",
-    "CODEX_ELVES_ANDROID_KEY_ALIAS",
-    "CODEX_ELVES_ANDROID_KEY_PASSWORD"
+    "ELVES_ANDROID_KEYSTORE",
+    "ELVES_ANDROID_STORE_PASSWORD",
+    "ELVES_ANDROID_KEY_ALIAS",
+    "ELVES_ANDROID_KEY_PASSWORD"
 )
 $hasSigning = @($signingVariableNames | Where-Object {
     [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_))
 }).Count -eq 0
 if ($releaseRequested -and -not $hasSigning) {
     $signingHelper = if ($env:LOCALAPPDATA) {
-        # 签名材料沿用既有目录，产品更名不得换证书或遗漏正式签名配置。
-        Join-Path $env:LOCALAPPDATA "CodexElves/signing/android/Build-Release.ps1"
+        Join-Path $env:LOCALAPPDATA "Elves/signing/android/Build-Release.ps1"
     } else { "" }
     if (-not $signingHelper -or -not (Test-Path -LiteralPath $signingHelper -PathType Leaf)) {
         # 用户允许在项目内持久保存正式签名；仅复用已配置的证书，不在普通构建中生成或更换签名。
         $signingHelper = Join-Path $repositoryRoot "signing/android/Build-Release.ps1"
     }
     if (-not $signingHelper -or -not (Test-Path -LiteralPath $signingHelper -PathType Leaf) -or
-        $env:CODEX_ELVES_ANDROID_SIGNING_HELPER_ACTIVE -eq "1") {
+        $env:ELVES_ANDROID_SIGNING_HELPER_ACTIVE -eq "1") {
         throw "正式 APK 缺少签名配置，需完整设置 $($signingVariableNames -join ', ')，或提供现有本机正式签名辅助脚本。"
     }
     Write-Host "使用本机既有正式签名配置构建 Android Release。"
@@ -48,16 +47,16 @@ if ($releaseRequested -and -not $hasSigning) {
     if ($PSBoundParameters.ContainsKey("JavaHome")) { $helperArguments += @("-JavaHome", $JavaHome) }
     if ($PSBoundParameters.ContainsKey("AndroidHome")) { $helperArguments += @("-AndroidHome", $AndroidHome) }
     if ($PSBoundParameters.ContainsKey("GradlePath")) { $helperArguments += @("-GradlePath", $GradlePath) }
-    $previousHelperFlag = $env:CODEX_ELVES_ANDROID_SIGNING_HELPER_ACTIVE
+    $previousHelperFlag = $env:ELVES_ANDROID_SIGNING_HELPER_ACTIVE
     try {
-        $env:CODEX_ELVES_ANDROID_SIGNING_HELPER_ACTIVE = "1"
+        $env:ELVES_ANDROID_SIGNING_HELPER_ACTIVE = "1"
         & (Join-Path $PSHOME "pwsh.exe") @helperArguments
         $helperExitCode = $LASTEXITCODE
         if ($helperExitCode -ne 0) { throw "Android 正式签名辅助构建失败，退出码：$helperExitCode" }
         $helperDecision = Get-AndroidBuildDecision -RepositoryRoot $repositoryRoot
         if ($helperDecision.NeedsBuild) { throw "Android 正式签名辅助构建未生成有效基线：$($helperDecision.Reason)" }
     } finally {
-        $env:CODEX_ELVES_ANDROID_SIGNING_HELPER_ACTIVE = $previousHelperFlag
+        $env:ELVES_ANDROID_SIGNING_HELPER_ACTIVE = $previousHelperFlag
     }
     if ($Configuration -eq "Release") { return }
     $Configuration = "Debug"
@@ -147,7 +146,7 @@ if ($Configuration -eq "Debug" -or $Configuration -eq "All") {
 }
 
 if ($releaseRequested) {
-    if (-not (Test-Path -LiteralPath $env:CODEX_ELVES_ANDROID_KEYSTORE -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath $env:ELVES_ANDROID_KEYSTORE -PathType Leaf)) {
         throw "正式签名 keystore 文件不存在。"
     }
     $tasks.Add("assembleRelease")

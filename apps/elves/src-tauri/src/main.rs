@@ -75,7 +75,7 @@ fn main() {
         return;
     }
     // 停服后仅清理当前 Windows 会话内残余的 Elves 与代理管理器进程并等待内核句柄释放，
-    // 替代无条件跨会话 taskkill /IM，绝不触碰其他登录会话进程及旧版 CodexElves。
+    // 替代无条件跨会话 taskkill /IM，绝不触碰其他登录会话进程或其他应用。
     if std::env::args().any(|arg| arg == "--stop-remaining-elves") {
         #[cfg(windows)]
         {
@@ -196,7 +196,7 @@ fn main() {
         return;
     }
     // 用户要求在安装包阶段识别旧版目录并单向同步配置与数据到新版 `~/.elves` 目录，
-    // 完整保留旧版 CodexElves 程序和目录；由 NSIS 调用此专用模式并按系统代码页输出安装日志。
+    // 不干扰其他无关应用目录；由 NSIS 调用此专用模式并按系统代码页输出安装日志。
     if std::env::args().any(|arg| arg == "--migrate-legacy-data") {
         let error_file = optional_path_arg("--error-file");
         match elves_core::legacy_migration::migrate_default_legacy_data() {

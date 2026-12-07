@@ -709,7 +709,7 @@ mod tests {
         let rows=&root["conversations"];
         let mut counts=[0;4];
         for c in rows.as_object().into_iter().flat_map(|s|s.values()).chain(rows.as_array().into_iter().flatten())
-            .filter(|c|c["config"]["distribution"]=="codex-elves-claude-test" && c["config"]["user"]=="elves-test") {
+            .filter(|c|c["config"]["distribution"]=="elves-claude-test" && c["config"]["user"]=="elves-test") {
             for e in c["nativeControl"]["compactionEvents"].as_array().into_iter().flatten().filter(|e|e["status"]=="completed") {
                 let item=compaction_item(e).unwrap();
                 counts[0]+=1;

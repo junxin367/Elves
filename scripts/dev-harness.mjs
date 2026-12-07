@@ -32,8 +32,8 @@ if (!["sse", "websocket"].includes(eventsTransport))
 
 const assets = harnessUiRoot;
 const hosts = new Set([`localhost:${port}`, `127.0.0.1:${port}`]);
-const cookieName = "codex_elves_device";
-const devCookieName = "codex_elves_dev_device";
+const cookieName = "elves_device";
+const devCookieName = "elves_dev_device";
 const sseEventsClient = `export function sharedEventsAvailable() {
   return false;
 }

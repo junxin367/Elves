@@ -521,7 +521,7 @@ fn client_config(saved: &Saved, id: &str, port: u16) -> anyhow::Result<String> {
         "transport":{"tls":{"enable":true}},
         "loginFailExit":true,
         "log":{"to":"console","level":"info","disablePrintColor":true},
-        "proxies":[{"name":format!("codex-elves-{id}"),"type":"tcp","localIP":"127.0.0.1","localPort":port,"remotePort":saved.config.remote_port}]
+        "proxies":[{"name":format!("elves-{id}"),"type":"tcp","localIP":"127.0.0.1","localPort":port,"remotePort":saved.config.remote_port}]
     });
     let config: toml::Value = serde_json::from_value(value)?;
     Ok(toml::to_string(&config)?)

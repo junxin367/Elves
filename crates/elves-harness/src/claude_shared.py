@@ -1420,7 +1420,7 @@ class NativeSession:
         # Claude CLI 升级后，旧会话进程可能仍在运行；记录自动迁移状态，让网页能解释延迟，
         # 并确保同一条消息只在确认新进程接管同一会话后重试一次。
         self.version_recovery = None
-        self.lock_folder = Path(f"/tmp/codex-elves-claude-{os.getuid()}")
+        self.lock_folder = Path(f"/tmp/elves-claude-{os.getuid()}")
         self.edit_lock_owner = None
         self._held_edit_lock = None
         self._last_select_cut_before = None

@@ -1136,7 +1136,7 @@ export function createChannelEventStream() {
     });
     entry.sequence = ++routeRequestSequence;
     let socket;
-    try { socket = route.token ? new WebSocket(url, ["codex-elves-channel-v1", `codex-channel.${route.token}`]) : new WebSocket(url); }
+    try { socket = route.token ? new WebSocket(url, ["elves-channel-v1", `codex-channel.${route.token}`]) : new WebSocket(url); }
     catch (error) {
       diagnostic("socket.error", entry, { phase: "failure", errorType: error?.name, reason: "network-error" });
       fail(entry); return;

@@ -136,7 +136,7 @@ export function mountSessionTools(options) {
   const desktop = () => desktopMedia.matches && !isAndroidContainer();
   const contexts = new Map();
   const owner = `workspace-reader-${Math.random().toString(36).slice(2)}`;
-  const widthKey = "codexElvesWorkspacePanelWidth";
+  const widthKey = "elvesWorkspacePanelWidth";
   let disposed = false, mobile = null, sequence = 0, contextKey = "", authorizationKey = "", drag = null;
   let currentContext = null, displayedContext = null, mobileTasks = null, mobileSubagents = null;
   // 统一追踪手机全屏覆盖层（子智能体列表、后台任务、变更/文件），保证覆盖期间主会话菜单冻结、退出后精确恢复。
@@ -1139,7 +1139,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     activePressCleanups.clear();
   };
   const navigationOwner = Math.random().toString(36).slice(2);
-  const historyKey = "codexElvesTools";
+  const historyKey = "elvesTools";
   const pageTitles = { changes: "变更" };
   const fileTriggers = new Map();
   const panel = node("section", "session-tools-screen");
@@ -2369,9 +2369,9 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     const state = { ...history.state };
     delete state[historyKey];
     // 若该工具条目压在关联会话 H2 之上，清除工具路由时同步失效其 returnToParent，防止跨断点后返回退到 H2 死锁。
-    if (state.codexElvesRelatedSession && typeof state.codexElvesRelatedSession === "object") {
-      const { returnToParent: _drop, ...rest } = state.codexElvesRelatedSession;
-      state.codexElvesRelatedSession = rest;
+    if (state.elvesRelatedSession && typeof state.elvesRelatedSession === "object") {
+      const { returnToParent: _drop, ...rest } = state.elvesRelatedSession;
+      state.elvesRelatedSession = rest;
     }
     try { history.replaceState(state, "", location.href); } catch {}
   }
@@ -2386,7 +2386,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
     if (embedded) return;
     const state = { ...(history.state || {}) };
     // 剔除其他互斥全屏工具路由键，防止单条历史记录同时携带多个工具键在 popstate 中互相触发。
-    delete state.codexElvesFiles;
+    delete state.elvesFiles;
     delete state.elvesTaskView;
     delete state.elvesSubagentsView;
     state[historyKey] = { owner: navigationOwner, route, page: activePage, context: contextKey,
@@ -2569,7 +2569,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
   });
   document.addEventListener("keydown", handleKey, true);
   window.addEventListener("popstate", handlePopState, true);
-  window.addEventListener("codex-elves-native-back", handleNativeBack);
+  window.addEventListener("elves-native-back", handleNativeBack);
   document.addEventListener("visibilitychange", visibilityChanged);
   document.addEventListener("selectionchange", selectionChanged);
   window.addEventListener("focus", resumeLive);
@@ -2685,7 +2685,7 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
       }
       document.removeEventListener("keydown", handleKey, true);
       window.removeEventListener("popstate", handlePopState, true);
-      window.removeEventListener("codex-elves-native-back", handleNativeBack);
+      window.removeEventListener("elves-native-back", handleNativeBack);
       document.removeEventListener("visibilitychange", visibilityChanged);
       document.removeEventListener("selectionchange", selectionChanged);
       window.removeEventListener("focus", resumeLive);

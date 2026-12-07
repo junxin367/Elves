@@ -56,9 +56,9 @@
 
 网页导出 `getAndroidNotificationSettings()`、`setAndroidNotificationSettings(settings)`、`requestAndroidNotificationPermission()`、`openAndroidNotificationSystemSettings()` 和 `subscribeAndroidNotificationSettings(listener)`。普通浏览器不发桥接请求；旧外壳超时或不支持时保留可读提示，不伪造已保存状态。请求按 ID 关联并清理监听器与超时。
 
-原生后退通过可取消的 `codex-elves-native-back` DOM 事件交给当前页面；仅弹窗实际处理时 `preventDefault()`。原生检查返回值及 WebView/连接代次，未处理时沿用原后退行为。
+原生后退通过可取消的 `elves-native-back` DOM 事件交给当前页面；仅弹窗实际处理时 `preventDefault()`。原生检查返回值及 WebView/连接代次，未处理时沿用原后退行为。
 
-通知点击在网页同时完成 `ready` 和 `authenticated` 后，通过 `window` 派发可取消的 `codex-elves-notification-open` 自定义事件，`detail` 仅含合法 `threadId`。Android 网页接管后 `preventDefault()`，经既有 `selectThread` 路径保存当前草稿并打开目标；初始化未就绪时暂存该目标。原生仅在返回 `defaultPrevented=true` 且身份/代次仍有效时清除待导航目标。普通浏览器不注册此入口。
+通知点击在网页同时完成 `ready` 和 `authenticated` 后，通过 `window` 派发可取消的 `elves-notification-open` 自定义事件，`detail` 仅含合法 `threadId`。Android 网页接管后 `preventDefault()`，经既有 `selectThread` 路径保存当前草稿并打开目标；初始化未就绪时暂存该目标。原生仅在返回 `defaultPrevented=true` 且身份/代次仍有效时清除待导航目标。普通浏览器不注册此入口。
 
 ## 事件协议
 

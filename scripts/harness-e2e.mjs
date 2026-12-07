@@ -1034,7 +1034,7 @@ export const REMOTE_ACCESS_E2E_CONTRACTS = Object.freeze({
   "optimizer.restore": { requiredUiRestores: 1 },
   "optimizer.no_injection": { requiredUiRestores: 1, expectedFacts: { serviceConnected: false,
     optimizationState: "completed", threadSubmissionCount: 0 } },
-  "android.installed_version": { expectedFacts: { packageName: "com.junxin367.codexelves", signatureMatchesRelease: true, installedAssetsMatch: true } },
+  "android.installed_version": { expectedFacts: { packageName: "com.junxin367.elves", signatureMatchesRelease: true, installedAssetsMatch: true } },
   "android.background_resume": { expectedFacts: { resumed: true, draftPreserved: true, duplicateCount: 0 } },
   "android.back_navigation": { expectedFacts: { popupClosedFirst: true, returnedToParent: true, exitedUnexpectedly: false } },
   "android.notification": { expectedFacts: { notificationOpenedTarget: true, wrongThreadOpened: false } },
@@ -2975,7 +2975,7 @@ async function androidInstalled(ctx) {
     && (manifest.sha256 ?? manifest.apkSha256) === target.apkSha256
     && target.apk.sha256 === target.apkSha256, "Android 发布安装包、更新清单与指定版本基准不一致");
   const result = await driverStep(ctx, "android", "observe-installed", { facts: [
-    fact("packageName", "com.junxin367.codexelves"), fact("versionName", target.versionName),
+    fact("packageName", "com.junxin367.elves"), fact("versionName", target.versionName),
     fact("versionCode", target.versionCode), fact("installedApkSha256", target.apkSha256),
     fact("certificateSha256", target.certificateSha256),
     fact("signatureMatchesRelease", true), fact("installedAssetsMatch", true),

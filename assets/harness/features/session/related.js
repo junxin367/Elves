@@ -265,7 +265,7 @@ export function handleTransientHistoryPop(event) {
   const saved = transientHistoryView;
   if (!preview || !saved || saved.scope !== privateInputScope(session) || saved.threadId !== readMainSessionState().selectedId) return;
   const from = conversationHistoryPosition(saved.state), to = conversationHistoryPosition(event.state);
-  const depth = state => state?.codexElvesTools?.route === "detail" ? 2 : state?.codexElvesTools ? 1 : 0;
+  const depth = state => state?.elvesTools?.route === "detail" ? 2 : state?.elvesTools ? 1 : 0;
   const direction = from !== to ? from > to ? 1 : -1
     : depth(saved.state) !== depth(event.state) ? depth(saved.state) > depth(event.state) ? 1 : -1 : 0;
   if (!direction) return;
@@ -371,7 +371,7 @@ export async function clearMissingThreadSelection(id) {
     if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
     const parentId = current?.openedFromThreadId || current?.parentThreadId || "";
     const hasNestedToolRoute = Boolean(
-      history?.state?.codexElvesFiles || history?.state?.codexElvesTools || history?.state?.elvesTaskView
+      history?.state?.elvesFiles || history?.state?.elvesTools || history?.state?.elvesTaskView
     );
     const backToList = !hasNestedToolRoute
       && typeof sessionTools !== "undefined"
@@ -547,7 +547,7 @@ export async function returnToParentSession() {
   // 若当前历史指针停在 H2 之上的工具覆盖条目（如 H2 打开文件 H3 后拉宽到桌面，或停在 H3 期间异步失联），
   // 一次 history.back() 只会退到 H2 而不会离开当前会话，必须改走直返父会话，防止 relatedBackPending 永久死锁。
   const hasNestedToolRoute = Boolean(
-    history.state?.codexElvesFiles || history.state?.codexElvesTools || history.state?.elvesTaskView
+    history.state?.elvesFiles || history.state?.elvesTools || history.state?.elvesTaskView
   );
   // 重载后的 owner 已失效，旧历史上一项不一定是父会话；只有本页创建的纯 H2 路由才可直接后退。
   if (!hasNestedToolRoute && historyView?.owner === relatedNavigationOwner && view.owner === relatedNavigationOwner

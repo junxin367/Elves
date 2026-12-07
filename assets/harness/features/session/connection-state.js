@@ -15,28 +15,28 @@ export let initialAuthenticationRequired = false;
 export function restoreAuthenticationRequirement() {
   // 用户要求本机客户端不出现远程密码页；历史 401 标记不能覆盖原生已经建立的本机授权。
   if (isElvesClient()) { setAuthenticationRequired(false); return; }
-  try { initialAuthenticationRequired = sessionStorage.getItem("codex-elves-auth-required") === "1"; } catch {}
+  try { initialAuthenticationRequired = sessionStorage.getItem("elves-auth-required") === "1"; } catch {}
 }
 export function setAuthenticationRequired(required) {
   required = required && !isElvesClient();
   initialAuthenticationRequired = required;
   try {
-    if (required) sessionStorage.setItem("codex-elves-auth-required", "1");
-    else sessionStorage.removeItem("codex-elves-auth-required");
+    if (required) sessionStorage.setItem("elves-auth-required", "1");
+    else sessionStorage.removeItem("elves-auth-required");
   } catch {}
 }
 let loginClientId = "";
 export function remoteLoginClientId() {
   // 用户要求同一 App/浏览器重复登录不累积设备；随机标识只做去重，不能替代访问密钥，也不采集硬件指纹。
   if (loginClientId) return loginClientId;
-  try { loginClientId = localStorage.getItem("codex-elves-login-client-id") || ""; } catch {}
+  try { loginClientId = localStorage.getItem("elves-login-client-id") || ""; } catch {}
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(loginClientId)) {
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     bytes[6] = bytes[6] & 15 | 64; bytes[8] = bytes[8] & 63 | 128;
     const hex = [...bytes].map(value => value.toString(16).padStart(2, "0")).join("");
     loginClientId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
-  try { localStorage.setItem("codex-elves-login-client-id", loginClientId); } catch {}
+  try { localStorage.setItem("elves-login-client-id", loginClientId); } catch {}
   return loginClientId;
 }
 export let loginPageCleanup = null;

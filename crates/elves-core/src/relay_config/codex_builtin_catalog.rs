@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
-const CACHE_FILENAME: &str = "codex-elves-codex-bundled-model-catalog-cache.json";
+const CACHE_FILENAME: &str = "elves-codex-bundled-model-catalog-cache.json";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(48 * 60 * 60);
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(10);
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);

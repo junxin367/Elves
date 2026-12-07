@@ -28,7 +28,7 @@ export const questionReceiptChecks = new Map();
 // 从会话存储恢复异步问题回复的待核对回执。
 export function restoreQuestionReceipts() {
   try {
-    const stored = JSON.parse(sessionStorage.getItem("codex-elves-question-receipts") || "[]");
+    const stored = JSON.parse(sessionStorage.getItem("elves-question-receipts") || "[]");
     if (Array.isArray(stored)) for (const record of stored) {
       if (typeof record?.deviceId !== "string" || typeof record.threadId !== "string"
           || typeof record.requestId !== "string" || typeof record.id !== "string" || !/^[a-zA-Z0-9-]{1,100}$/.test(record.id)
@@ -99,7 +99,7 @@ export function setQuestionReceipt(key, record) {
   if (record && !Number.isFinite(record.time)) record.time = Date.now();
   if (record) questionReplyReceipts.set(key, record);
   else questionReplyReceipts.delete(key);
-  try { sessionStorage.setItem("codex-elves-question-receipts", JSON.stringify([...questionReplyReceipts.values()])); }
+  try { sessionStorage.setItem("elves-question-receipts", JSON.stringify([...questionReplyReceipts.values()])); }
   catch {
     if (previous) questionReplyReceipts.set(key, previous);
     else questionReplyReceipts.delete(key);

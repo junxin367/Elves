@@ -172,11 +172,11 @@ import { sha256Hex } from "./sha256.js";
         signal.addEventListener("abort", cancel, { once: true });
         channel.port1.onmessage = event => {
           const result = event.data;
-          if (result?.type !== "codex-elves-cache-warmup-result" || result.version !== version) return;
+          if (result?.type !== "elves-cache-warmup-result" || result.version !== version) return;
           if (result.ok === true) resolve();
           else reject(new Error(result.message || "当前版本网页资源无法补齐"));
         };
-        worker.postMessage({ type: "codex-elves-cache-warmup", version }, [channel.port2]);
+        worker.postMessage({ type: "elves-cache-warmup", version }, [channel.port2]);
       });
     } finally {
       if (cancel) signal.removeEventListener("abort", cancel);

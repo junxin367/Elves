@@ -30,10 +30,10 @@ Release 模式要求仓库已配置以下 Actions secrets：
 
 | Secret | 内容 |
 | --- | --- |
-| `CODEX_ELVES_ANDROID_KEYSTORE_BASE64` | 发布 keystore 文件的 Base64 内容 |
-| `CODEX_ELVES_ANDROID_STORE_PASSWORD` | keystore 密码 |
-| `CODEX_ELVES_ANDROID_KEY_ALIAS` | 签名 key alias |
-| `CODEX_ELVES_ANDROID_KEY_PASSWORD` | 签名 key 密码 |
+| `ELVES_ANDROID_KEYSTORE_BASE64` | 发布 keystore 文件的 Base64 内容 |
+| `ELVES_ANDROID_STORE_PASSWORD` | keystore 密码 |
+| `ELVES_ANDROID_KEY_ALIAS` | 签名 key alias |
+| `ELVES_ANDROID_KEY_PASSWORD` | 签名 key 密码 |
 
 使用现有正式签名 keystore 配置这些 secrets，不创建新签名证书。工作流会把 keystore 解码到 runner 的唯一临时文件，构建结束后无论成功失败均清理；签名文件不写入仓库。Release 模式缺少任一 secret 时会在构建前明确失败，不生成 Debug APK 代替正式包。代码变更本身不配置 secrets，也不触发远程构建或发布。
 

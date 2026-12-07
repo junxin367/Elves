@@ -38,7 +38,7 @@ const TIER_PROBE_RETRY: Duration = Duration::from_secs(600);
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
 const TIMEZONE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TIMEZONE_PROBE_BYTES: usize = 16 * 1024;
-const TIMEZONE_PROBE: &str = r#"printf '__CODEX_ELVES_TZ__%s\n' "${TZ-}"; printf '__CODEX_ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__CODEX_ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
+const TIMEZONE_PROBE: &str = r#"printf '__ELVES_TZ__%s\n' "${TZ-}"; printf '__ELVES_DATE__%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z %z' 2>/dev/null || true)"; printf '__ELVES_LOCALTIME__%s\n' "$(readlink -f /etc/localtime 2>/dev/null || true)""#;
 
 pub(super) struct CachedQuotaUsage {
     pub(super) config: EnvConfig,
@@ -3021,15 +3021,15 @@ fn time_zone_from_probe(output: &str) -> Option<String> {
     let mut date_present = false;
     let mut localtime = None;
     for line in output.lines() {
-        if let Some(value) = line.strip_prefix("__CODEX_ELVES_TZ__") {
+        if let Some(value) = line.strip_prefix("__ELVES_TZ__") {
             let value = value.trim();
             environment_present = !value.is_empty();
             if valid_time_zone(value) {
                 environment = Some(value.to_owned());
             }
-        } else if let Some(value) = line.strip_prefix("__CODEX_ELVES_DATE__") {
+        } else if let Some(value) = line.strip_prefix("__ELVES_DATE__") {
             date_present = !value.trim().is_empty();
-        } else if let Some(value) = line.strip_prefix("__CODEX_ELVES_LOCALTIME__") {
+        } else if let Some(value) = line.strip_prefix("__ELVES_LOCALTIME__") {
             let value = value.trim();
             let value = value
                 .strip_prefix("/usr/share/zoneinfo/")

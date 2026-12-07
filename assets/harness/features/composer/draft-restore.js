@@ -55,7 +55,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   resetComposerMetrics();
   clearPendingFeedbackTimer();
   let previousScope = recoveryScope || privateInputScope(session);
-  if (!previousScope) try { previousScope = sessionStorage.getItem("codex-elves-input-owner"); } catch {}
+  if (!previousScope) try { previousScope = sessionStorage.getItem("elves-input-owner"); } catch {}
   setRecoveryGeneration(recoveryGeneration + 1); setRecoveryScope(null);
   setSelectedDraftFast(false);
   setRemoteFastState(setRemoteFastWriting(null));
@@ -83,9 +83,9 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   if (typeof clearLiveThreadStores === "function") clearLiveThreadStores();
   void clearReadViews();
   clearStoredReceipts(previousScope);
-  for (const key of ["codex-elves-input-owner",
-    "codex-elves-queue-edits", "codex-elves-question-receipts", "codex-elves-compact-pending",
-    "codex-elves-goal-edit-pending", "codex-elves-failed-inputs", threadDeletionStorageKey]) {
+  for (const key of ["elves-input-owner",
+    "elves-queue-edits", "elves-question-receipts", "elves-compact-pending",
+    "elves-goal-edit-pending", "elves-failed-inputs", threadDeletionStorageKey]) {
     try { sessionStorage.removeItem(key); } catch {}
   }
   return persisted ? recoveryStore.clear(previousScope) : Promise.resolve();
@@ -98,14 +98,14 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
   await recoveryStore.activate(scope, { replace: !!expected, expected });
   if (requestGeneration !== recoveryGeneration || privateInputScope(session) !== scope) return;
   let previousScope;
-  try { previousScope = sessionStorage.getItem("codex-elves-input-owner"); } catch {}
+  try { previousScope = sessionStorage.getItem("elves-input-owner"); } catch {}
   if (recoveryScope && recoveryScope !== scope || previousScope && previousScope !== scope
       || pending?.deviceId && pending.deviceId !== value.device.id) {
     await clearPrivateInputs({ persisted: false });
   }
   const currentGeneration = recoveryGeneration;
   setRecoveryScope(scope);
-  try { sessionStorage.setItem("codex-elves-input-owner", scope); } catch {}
+  try { sessionStorage.setItem("elves-input-owner", scope); } catch {}
   const knownBeforeRead = new Set(allReceipts().map(record => record.id));
   const [savedDrafts, savedPending, savedFailures, activeReceipts, savedQueueEdits] = await Promise.all([
     recoveryStore.list(scope, "draft"), recoveryStore.list(scope, "pending"), recoveryStore.list(scope, "failed"),

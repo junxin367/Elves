@@ -3,7 +3,7 @@ import { icon } from "./ui/icons.js";
 import { activePopup, closePopup, openPopup } from "./ui/popup.js";
 
 // 格式增强不属于登录和会话请求的启动依赖；未就绪时只显示安全的纯文本。
-const stateEvent = "codex-elves-markdown-state";
+const stateEvent = "elves-markdown-state";
 const maximumRetries = 2;
 let renderer = null;
 let loading = null;
@@ -63,7 +63,7 @@ function loadRenderer({ retry = false } = {}) {
     });
     status = "ready";
     updateFallbackStatus();
-    window.dispatchEvent(new Event("codex-elves-markdown-ready"));
+    window.dispatchEvent(new Event("elves-markdown-ready"));
     return renderer;
   }).catch(() => {
     status = "failed";

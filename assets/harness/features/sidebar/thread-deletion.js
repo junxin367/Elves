@@ -102,7 +102,7 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
     const [draftDevice, draftThread] = JSON.parse(entryKey);
     if (draftDevice === deviceId && draftThread === id) questionDrafts.delete(entryKey);
   }
-  try { sessionStorage.setItem("codex-elves-question-receipts", JSON.stringify([...questionReplyReceipts.values()])); } catch {}
+  try { sessionStorage.setItem("elves-question-receipts", JSON.stringify([...questionReplyReceipts.values()])); } catch {}
   if (goalEditDraft?.threadId === id) { setGoalEditDraft(null); $("#goal-edit-dialog")?.close(); }
   if (goalEditPending?.deviceId === deviceId && goalEditPending.payload.threadId === id) setGoalEditPending(null);
   for (const record of allReceipts()) if (record.deviceId === deviceId && (record.payload?.threadId === id

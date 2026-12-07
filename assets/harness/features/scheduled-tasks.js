@@ -2262,7 +2262,7 @@ export function mountScheduledTasksPage(root) {
 
   void initialize();
   const refreshOnEvent = () => void refreshTasks({ background: true });
-  window.addEventListener("codex-elves-scheduled-tasks-changed", refreshOnEvent);
+  window.addEventListener("elves-scheduled-tasks-changed", refreshOnEvent);
   window.addEventListener("keydown", onWindowKeyDown);
   const relativeTimer = typeof globalThis.setInterval === "function"
     ? globalThis.setInterval(() => {
@@ -2280,7 +2280,7 @@ export function mountScheduledTasksPage(root) {
     if (relativeTimer) globalThis.clearInterval?.(relativeTimer);
     closeDateTimePicker();
     searchBox.dispose?.();
-    window.removeEventListener("codex-elves-scheduled-tasks-changed", refreshOnEvent);
+    window.removeEventListener("elves-scheduled-tasks-changed", refreshOnEvent);
     window.removeEventListener("keydown", onWindowKeyDown);
   };
   dispose.confirmLeave = confirmLeaveEditor;

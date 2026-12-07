@@ -131,7 +131,7 @@ use zrok_tunnel::ZrokTunnelService;
 
 // 用户要求加快编译：网页字节统一由 elves-assets 内嵌，Harness 与客户端不再重复生成资源表。
 // 缓存恢复页仍独立提供为 no-store；远程管理权限继续由本服务校验。
-const COOKIE_NAME: &str = "codex_elves_device";
+const COOKIE_NAME: &str = "elves_device";
 const HARNESS_READ_GUIDANCE: &str = "Harness 执行引擎暂时不可用，请稍后重试。";
 const MAX_DEVICES: usize = 32;
 // 回执上限与保留规则见 receipts.rs（7 天完整结果、之后精简、超限淘汰最旧的已处理回执）。
@@ -7218,7 +7218,7 @@ async fn events_ws(
     let secondary_channel = channels::bearer(&headers).is_some();
     Ok(ws
         .max_message_size(256 * 1024)
-        .protocols(["codex-elves-channel-v1"])
+        .protocols(["elves-channel-v1"])
         .on_upgrade(move |socket| {
             stream_websocket_events(
                 socket,
@@ -8798,7 +8798,7 @@ mod tests {
         // 真实 WSL 验收只对随机不存在的 UUID 调用 prepare，核对范围且不得执行 delete。
         let native_id = uuid::Uuid::new_v4().to_string();
         let reply = session_deletion::wsl(
-            "codex-elves-claude-test",
+            "elves-claude-test",
             "elves-test",
             json!({"backend":"claude","action":"prepare","nativeId":native_id}),
         )
@@ -9131,7 +9131,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("codex_elves_device=isolated-service-dispatch-token"),
+            HeaderValue::from_static("elves_device=isolated-service-dispatch-token"),
         );
 
         let error = read(
@@ -9305,7 +9305,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    #[ignore = "显式运行：需要独立 codex-elves-claude-test 中已配置的测试 API"]
+    #[ignore = "显式运行：需要独立 elves-claude-test 中已配置的测试 API"]
     async fn claude_wsl_api_end_to_end() {
         struct SharedProjects {
             cwd: String,
@@ -9620,7 +9620,7 @@ mod tests {
         println!("重建后端后由原版 Claude --resume 恢复真实上下文通过");
 
         // 可选本机 UI 验收入口，使用隔离项目和测试访问密钥，不连接当前桌面会话。
-        if let Ok(port) = std::env::var("CODEX_ELVES_CLAUDE_UI_PORT") {
+        if let Ok(port) = std::env::var("ELVES_CLAUDE_UI_PORT") {
             let port = port.parse::<u16>().unwrap();
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
                 .await
@@ -16686,7 +16686,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     }
 
     async fn check_service_side_real_app_server_lifecycle() {
-        let executable = std::env::var_os("CODEX_ELVES_SERVICE_CHECK_EXE").unwrap();
+        let executable = std::env::var_os("ELVES_SERVICE_CHECK_EXE").unwrap();
         // 原生验收直接安装指定引擎，不先创建随后被覆盖且未消费输出的模拟子进程。
         let (directory, authorization) = harness_authorization_fixture(None).await;
         let controller = &authorization.controller;
@@ -17332,7 +17332,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("codex_elves_device=isolated-service-dispatch-token"),
+            HeaderValue::from_static("elves_device=isolated-service-dispatch-token"),
         );
         let state = WebState {
             desktop: false,
@@ -17695,8 +17695,8 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 .header("Idempotency-Key", request_id)
                 .json(&payload)
         };
-        let cookie = "codex_elves_device=optimizer-cookie-a";
-        let other_cookie = "codex_elves_device=optimizer-cookie-b";
+        let cookie = "elves_device=optimizer-cookie-a";
+        let other_cookie = "elves_device=optimizer-cookie-b";
         let start = "/api/action/optimizePrompt";
         let cancel = "/api/action/cancelPromptOptimize";
         let status = "/api/read/promptOptimization";
@@ -18124,7 +18124,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("codex_elves_device=related-cookie"),
+            HeaderValue::from_static("elves_device=related-cookie"),
         );
         let invoke = |name: &str, state, headers, payload| {
             action(State(state), Path(name.to_string()), headers, Json(payload))
@@ -18471,7 +18471,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            "codex_elves_device=context-cookie".parse().unwrap(),
+            "elves_device=context-cookie".parse().unwrap(),
         );
         let response = invoke(headers.clone()).await.unwrap();
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
@@ -18651,7 +18651,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("codex_elves_device=fast-cookie"),
+            HeaderValue::from_static("elves_device=fast-cookie"),
         );
         headers.insert("idempotency-key", HeaderValue::from_static("fast-1"));
         let payload = json!({"threadId":"thread-1","model":"gpt-fixture","enabled":true});
@@ -18886,7 +18886,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let request = |url: String| {
             client.get(url).header(
                 reqwest::header::COOKIE,
-                "codex_elves_device=image-cache-cookie",
+                "elves_device=image-cache-cookie",
             )
         };
         let unauthorized = client.get(&base).send().await.unwrap();
@@ -19069,7 +19069,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             let response = request(encoding)
                 .header(
                     reqwest::header::COOKIE,
-                    "codex_elves_device=compression-cookie",
+                    "elves_device=compression-cookie",
                 )
                 .send()
                 .await
@@ -19113,7 +19113,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let small = request("gzip")
             .header(
                 reqwest::header::COOKIE,
-                "codex_elves_device=compression-cookie",
+                "elves_device=compression-cookie",
             )
             .send()
             .await
@@ -19181,7 +19181,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("codex_elves_device=test-cookie"),
+            HeaderValue::from_static("elves_device=test-cookie"),
         );
         headers.insert("idempotency-key", HeaderValue::from_static("delete-1"));
         let invoke = |state, headers, payload| {
@@ -19571,7 +19571,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("codex_elves_device=goal-test-cookie"),
+            HeaderValue::from_static("elves_device=goal-test-cookie"),
         );
         headers.insert("idempotency-key", HeaderValue::from_static("goal-1"));
         let payload = json!({"threadId":"existing-thread","prompt":"完成目标","goalMode":true});
@@ -20030,7 +20030,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             .insert("origin", primary.parse().unwrap());
         second_request.headers_mut().insert(
             "sec-websocket-protocol",
-            format!("codex-elves-channel-v1, codex-channel.{token}")
+            format!("elves-channel-v1, codex-channel.{token}")
                 .parse()
                 .unwrap(),
         );
@@ -20097,7 +20097,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         use futures_util::StreamExt;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         assert_eq!(
-            std::env::var("CODEX_ELVES_NGROK_LIVE_TEST").as_deref(),
+            std::env::var("ELVES_NGROK_LIVE_TEST").as_deref(),
             Ok("1")
         );
         let config: Value = serde_json::from_slice(
@@ -20153,7 +20153,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             request.headers_mut().insert(
                 "sec-websocket-protocol",
                 format!(
-                    "codex-elves-channel-v1, codex-channel.{}",
+                    "elves-channel-v1, codex-channel.{}",
                     discovery["token"].as_str().unwrap()
                 )
                 .parse()?,
@@ -20590,14 +20590,14 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     #[tokio::test]
     #[ignore = "需要指定测试实例中事先创建的隔离配置；不访问真实用户配置"]
     async fn claude_recap_native_wsl_file_preserves_linux_permissions() {
-        let root = std::env::var("CODEX_ELVES_RECAP_TEST_ROOT")
-            .expect("请设置 CODEX_ELVES_RECAP_TEST_ROOT 指向测试实例的隔离配置目录");
-        assert!(root.starts_with("/home/elves-test/workspaces/temp/codex-elves-recap-"));
+        let root = std::env::var("ELVES_RECAP_TEST_ROOT")
+            .expect("请设置 ELVES_RECAP_TEST_ROOT 指向测试实例的隔离配置目录");
+        assert!(root.starts_with("/home/elves-test/workspaces/temp/elves-recap-"));
         assert!(!root.split('/').any(|part| part == ".."));
         let inspect = || {
             let output = crate::process::hidden_command("wsl.exe")
                 .args([
-                    "-d", "codex-elves-claude-test", "-u", "elves-test", "--", "python3", "-c",
+                    "-d", "elves-claude-test", "-u", "elves-test", "--", "python3", "-c",
                     "import json,sys;from pathlib import Path;p=Path(sys.argv[1]);s=p.stat();print(json.dumps({'mode':s.st_mode&0o777,'uid':s.st_uid,'gid':s.st_gid}))",
                     &format!("{root}/settings.json"),
                 ])
@@ -20621,13 +20621,13 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 ..RemoteAccessSettings::default()
             });
         let environment: preferences::Environment = serde_json::from_value(json!({
-            "id":"native-recap-test", "label":"test", "distribution":"codex-elves-claude-test", "user":"elves-test",
+            "id":"native-recap-test", "label":"test", "distribution":"elves-claude-test", "user":"elves-test",
             "home":"/home/elves-test", "claudeExecutable":"/home/elves-test/.local/bin/claude",
             "executables":{"claude":"/home/elves-test/.local/bin/claude"}, "configured":true, "error":null,
             "codexHome":"", "claudeHome":root
         })).unwrap();
         preferences::fixture_environments(directory.path(), vec![environment]).await;
-        let instance = instances::id("claude", "codex-elves-claude-test", "elves-test");
+        let instance = instances::id("claude", "elves-claude-test", "elves-test");
         let response = login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
             .await
             .unwrap();

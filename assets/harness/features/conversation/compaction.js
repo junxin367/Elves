@@ -21,7 +21,7 @@ export const compactions = new Map();
 // 从会话存储恢复进行中或结果未知的上下文压缩记录。
 export function restoreCompactions() {
   try {
-    const stored = JSON.parse(sessionStorage.getItem("codex-elves-compact-pending") || "[]");
+    const stored = JSON.parse(sessionStorage.getItem("elves-compact-pending") || "[]");
     if (Array.isArray(stored)) for (const value of stored) {
       if (typeof value?.threadId !== "string" || !value.threadId
           || !["pending", "running", "unknown"].includes(value.state)) continue;
@@ -95,8 +95,8 @@ export function persistCompactions(required = false) {
     time: value.time
   }));
   try {
-    if (stored.length) sessionStorage.setItem("codex-elves-compact-pending", JSON.stringify(stored));
-    else sessionStorage.removeItem("codex-elves-compact-pending");
+    if (stored.length) sessionStorage.setItem("elves-compact-pending", JSON.stringify(stored));
+    else sessionStorage.removeItem("elves-compact-pending");
   } catch {
     if (required) throw new Error("无法保存压缩回执，压缩请求未提交。请允许此网页使用浏览器会话存储。");
     notice("无法保存压缩回执；请保持页面打开，并在本机核对压缩状态。", true);
@@ -368,7 +368,7 @@ export function compactionModelChoice({
     ? selEffort : "";
   return model || reasoningEffort ? { model, reasoningEffort } : null;
 }
-// 统一会话面板压缩入口：完全接入 compaction.js 独立压缩状态机与 codex-elves-compact-pending 持久化，
+// 统一会话面板压缩入口：完全接入 compaction.js 独立压缩状态机与 elves-compact-pending 持久化，
 // 支持主会话与侧边会话共用，回传 onAccepted 供面板按模型选择版本清理本地覆盖并同步 AGY 原生模型/深度。
 export async function compactContextForThread(id, targetThread, { choice = null, onAccepted = null } = {}) {
   if (!id || !targetThread || targetThread.id !== id || threadReadOnly(id) || !connected || compactionLocked(id)) return;

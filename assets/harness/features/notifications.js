@@ -44,7 +44,7 @@ export function drainPendingNotificationOpen() {
 // Android 容器内点击系统通知时打开对应会话；只接受仅含合法 threadId 的事件。
 export function installNotificationOpenListener() {
   if (isAndroidContainer()) {
-    window.addEventListener("codex-elves-notification-open", event => {
+    window.addEventListener("elves-notification-open", event => {
       const detail = event?.detail;
       if (!event?.cancelable || !detail || typeof detail !== "object" || Array.isArray(detail)
           || Object.keys(detail).length !== 1 || !Object.hasOwn(detail, "threadId")

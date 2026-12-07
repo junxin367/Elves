@@ -1346,7 +1346,7 @@ export function createComposerAttachmentsController({
     if (inputId) input.id = inputId;
     input.type = "file";
     // Android 原生有按 image/* 单一类型识别的有序图片选择器；保留兼容，桌面额外列出常被漏判的扩展名。
-    input.accept = (globalThis.window?.ElvesAndroid || globalThis.window?.CodexElvesAndroid) ? "image/*"
+    input.accept = globalThis.window?.ElvesAndroid ? "image/*"
       : "image/*,.apng,.jfif,.jpe,.avif,.bmp,.svg,.ico,.cur";
     input.multiple = true;
     input.hidden = true;

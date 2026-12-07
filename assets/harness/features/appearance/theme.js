@@ -195,7 +195,7 @@ export function readAppearance() {
   const value = defaultAppearance();
   pendingThemeHydration = null;
   try {
-    const saved = JSON.parse(localStorage.getItem("codex-elves-web-appearance") || "null");
+    const saved = JSON.parse(localStorage.getItem("elves-web-appearance") || "null");
     if (!saved || typeof saved !== "object") return value;
     if (["light", "dark"].includes(saved.theme)) value.theme = saved.theme;
     if (["auto", "manual"].includes(saved.themeMode)) value.themeMode = saved.themeMode;
@@ -238,7 +238,7 @@ export function localAppearance(value = appearance) {
 }
 export function legacySharedAppearance() {
   try {
-    const saved = JSON.parse(localStorage.getItem("codex-elves-web-appearance") || "null"), patch = {};
+    const saved = JSON.parse(localStorage.getItem("elves-web-appearance") || "null"), patch = {};
     if (!saved || typeof saved !== "object" || Array.isArray(saved)) return patch;
     if (Number.isInteger(saved.conversationWidth) && saved.conversationWidth >= 320 && saved.conversationWidth <= 3840)
       patch.conversationWidth = saved.conversationWidth;
@@ -283,7 +283,7 @@ export function setRemoteBackgroundError(value) { return remoteBackgroundError =
 function openRemoteBackgroundDatabase() {
   return new Promise((resolve, reject) => {
     if (!globalThis.indexedDB) { reject(new Error("当前浏览器无法保存背景图片。")); return; }
-    const request = indexedDB.open("codex-elves-appearance-v1", 1);
+    const request = indexedDB.open("elves-appearance-v1", 1);
     request.onupgradeneeded = () => request.result.createObjectStore("images");
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error || new Error("无法打开背景图片存储。"));

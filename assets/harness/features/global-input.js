@@ -142,7 +142,7 @@ function checkModelMenuFocus() {
 }
 // 原生返回键与浏览器后退：依次关闭预览、弹层、侧边会话创建页和关联会话。
 export function installBackNavigationHandlers() {
-  window.addEventListener("codex-elves-native-back", event => {
+  window.addEventListener("elves-native-back", event => {
     if (event.defaultPrevented) return;
     const preview = document.querySelector("#image-preview-dialog[open], #video-preview-dialog[open]");
     if (preview) { event.preventDefault(); preview.close(); return; }

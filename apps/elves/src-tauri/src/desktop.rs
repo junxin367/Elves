@@ -1092,7 +1092,7 @@ fn restore_window(window: &tauri::Window, settings: &Settings) -> tauri::Result<
     }
     layout_webviews(window)?;
     #[cfg(debug_assertions)]
-    if std::env::var("CODEX_ELVES_REMOTE_TEST_HIDDEN").as_deref() == Ok("1") {
+    if std::env::var("ELVES_REMOTE_TEST_HIDDEN").as_deref() == Ok("1") {
         // 调试验收可隐藏独立测试窗口，避免打断用户的实际会话；发布版不启用此入口。
         return Ok(());
     }
@@ -2872,7 +2872,7 @@ pub fn run(
         .on_menu_event(handle_menu_event)
         .setup(move |app| {
             // 用户要求桌面客户端数据统一收敛到 `~/.elves/desktop`，不再在启动时直接回退读写
-            // 旧版 `%LOCALAPPDATA%\com.codexelves.remote` 或 `com.elves.app`；旧数据由安装包阶段单向同步。
+            // 旧版 `%LOCALAPPDATA%\com.elves.app`；旧数据由安装包阶段单向同步。
             let directory = crate::devtools_debug::resolve_desktop_data_dir()?;
             std::fs::create_dir_all(&directory)?;
             // 启动时先清理上次异常退出可能残留的旧调试端点文件，防止 AI 读到过期端口。

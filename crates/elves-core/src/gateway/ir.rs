@@ -17,11 +17,6 @@ use crate::protocol_proxy::{UpstreamResponseProtocol, supported_reasoning_effort
 pub const ELVES_SIG_PREFIX: &str = "elves-sig-v1:";
 pub const ELVES_SIG_JSON_PREFIX: &str = "elves-sig-v1:json:";
 pub const ELVES_SERVER_CONTENT_PREFIX: &str = "elves-anthropic-content-v1:";
-const LEGACY_ANTHROPIC_SIG_PREFIX: &str = "codex-elves-anthropic-sig-v1:";
-const LEGACY_ANTHROPIC_THINKING_V1_PREFIX: &str = "codex-elves-anthropic-thinking-v1:";
-const LEGACY_ANTHROPIC_THINKING_V2_PREFIX: &str = "codex-elves-anthropic-thinking-v2:";
-const LEGACY_ANTHROPIC_CONTENT_PREFIX: &str = "codex-elves-anthropic-content-v1:";
-const LEGACY_GEMINI_THOUGHT_PREFIX: &str = "codex-elves-gemini-thought-v1:";
 
 pub const WEB_SEARCH_DISCOVERY_QUERY: &str = "web search tavily exa";
 pub const WEB_SEARCH_UNAVAILABLE_ERROR: &str = "上游返回了客户端 web_search 调用，但当前会话没有可执行的搜索工具。请启用搜索 MCP 工具和客户端 tool_search 后重试。";
@@ -1986,7 +1981,7 @@ pub fn encode_thinking_signature_envelope(
     format!("{ELVES_SIG_PREFIX}{sig}")
 }
 
-/// 解包 `elves-sig-v1:` 或历史 `codex-elves-anthropic-sig-v1:` 封包。
+/// 解包 `elves-sig-v1:` 封包。
 pub fn decode_thinking_signature_envelope(raw: &str) -> Option<DecodedThinkingSignature> {
     let trimmed = raw.trim();
     if let Some(b64) = trimmed.strip_prefix(ELVES_SIG_JSON_PREFIX) {
@@ -2010,50 +2005,11 @@ pub fn decode_thinking_signature_envelope(raw: &str) -> Option<DecodedThinkingSi
                 .map(ToOwned::to_owned),
         });
     }
-    if let Some(rest) = trimmed.strip_prefix(LEGACY_ANTHROPIC_THINKING_V2_PREFIX) {
-        let envelope = serde_json::from_str::<Value>(rest).ok()?;
-        let sig = envelope
-            .pointer("/block/signature")
-            .and_then(Value::as_str)?
-            .trim();
-        if sig.is_empty() {
-            return None;
-        }
-        return Some(DecodedThinkingSignature {
-            signature: sig.to_string(),
-            issuer: envelope
-                .pointer("/origin/issuer")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-            model: envelope
-                .pointer("/origin/model")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned),
-        });
-    }
-    if let Some(rest) = trimmed.strip_prefix(LEGACY_ANTHROPIC_THINKING_V1_PREFIX) {
-        let block = serde_json::from_str::<Value>(rest).ok()?;
-        let sig = block.get("signature").and_then(Value::as_str)?.trim();
-        if sig.is_empty() {
-            return None;
-        }
-        return Some(DecodedThinkingSignature {
-            signature: sig.to_string(),
-            issuer: None,
-            model: None,
-        });
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix(ELVES_SIG_PREFIX)
-        .or_else(|| trimmed.strip_prefix(LEGACY_ANTHROPIC_SIG_PREFIX))
-    {
+    if let Some(rest) = trimmed.strip_prefix(ELVES_SIG_PREFIX) {
         let sig = rest.trim();
         if sig.is_empty() {
             return None;
         }
-        // 旧版 `codex-elves-anthropic-sig-v1:` 可能是 JSON 对象
         if sig.starts_with('{') {
             if let Ok(val) = serde_json::from_str::<Value>(sig) {
                 if let Some(inner) = val.get("signature").and_then(Value::as_str) {
@@ -2118,10 +2074,7 @@ pub fn encode_server_content_envelope(raw: &Value) -> String {
 }
 
 pub fn decode_server_content_envelope(raw: &str) -> Option<Value> {
-    let json_str = raw
-        .trim()
-        .strip_prefix(ELVES_SERVER_CONTENT_PREFIX)
-        .or_else(|| raw.trim().strip_prefix(LEGACY_ANTHROPIC_CONTENT_PREFIX))?;
+    let json_str = raw.trim().strip_prefix(ELVES_SERVER_CONTENT_PREFIX)?;
     serde_json::from_str::<Value>(json_str)
         .ok()
         .filter(Value::is_object)
@@ -2130,13 +2083,7 @@ pub fn decode_server_content_envelope(raw: &str) -> Option<Value> {
 /// 判断 `reasoning.encrypted_content` 是否属于 Elves 本地跨协议封装（严禁透传到 OpenAI 原生 Responses 上游）。
 pub fn is_local_encrypted_content(raw: &str) -> bool {
     let trimmed = raw.trim();
-    trimmed.starts_with(ELVES_SIG_PREFIX)
-        || trimmed.starts_with(ELVES_SERVER_CONTENT_PREFIX)
-        || trimmed.starts_with(LEGACY_ANTHROPIC_SIG_PREFIX)
-        || trimmed.starts_with(LEGACY_ANTHROPIC_THINKING_V1_PREFIX)
-        || trimmed.starts_with(LEGACY_ANTHROPIC_THINKING_V2_PREFIX)
-        || trimmed.starts_with(LEGACY_ANTHROPIC_CONTENT_PREFIX)
-        || trimmed.starts_with(LEGACY_GEMINI_THOUGHT_PREFIX)
+    trimmed.starts_with(ELVES_SIG_PREFIX) || trimmed.starts_with(ELVES_SERVER_CONTENT_PREFIX)
 }
 
 /// Responses 同协议透传前清理本地跨协议封装的 `reasoning` 历史项，防止同一会话从 Claude 切回 GPT 时触发 OpenAI 400。

@@ -3061,7 +3061,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
       mock.resetThreads();
       const target1920 = { mode: "main", width: 1920, height: 900, mobile: false, label: "PC-1920-Main" };
       await h.bootPage(target1920);
-      await cdp.eval(`localStorage.removeItem("codexElvesWorkspacePanelWidth")`);
+      await cdp.eval(`localStorage.removeItem("elvesWorkspacePanelWidth")`);
       await h.openThreadInTarget(target1920, PARENT_ID, "父会话初始正文");
 
       const measureLayout = () => cdp.eval(`(() => {
@@ -3199,7 +3199,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
       assert.ok(Math.abs(restored1920.anchorMid - 960) <= 1, `收起标签页后应恢复整窗 50vw(960) 居中，实际=${restored1920.anchorMid}`);
       assert.ok(Math.abs(restored1920.msgsPad.left - 153) <= 1 && Math.abs(restored1920.msgsPad.right - 485) <= 1,
         `收起标签页后留白应恢复为 153/485，实际=${JSON.stringify(restored1920.msgsPad)}`);
-      await cdp.eval(`localStorage.removeItem("codexElvesWorkspacePanelWidth")`);
+      await cdp.eval(`localStorage.removeItem("elvesWorkspacePanelWidth")`);
       assert.equal(cdp.exceptions.length, 0, `[Suite-11] 不得有未捕获运行时异常：${cdp.exceptions.join(" | ")}`);
     });
 
@@ -3723,12 +3723,12 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         await cdp.eval(`history.forward()`);
         await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(AGY_DONE_SUB_ID)} && document.getElementById('related-session-back')?.hidden === false`);
         assert.equal(await cdp.eval(`document.getElementById('related-session-back')?.getAttribute('aria-label')`), "返回子智能体列表", "浏览器前进回子智能体详情后应保持可返回子智能体列表");
-        await cdp.eval(`window.dispatchEvent(new CustomEvent('codex-elves-native-back', { cancelable: true }))`);
+        await cdp.eval(`window.dispatchEvent(new CustomEvent('elves-native-back', { cancelable: true }))`);
         await h.waitFor(`Boolean(document.querySelector('.subagents-mobile:not([hidden]).session-tools-visible') && !document.querySelector('.related-session-exit-layer'))`, 8000);
         assert.equal(await cdp.eval(`document.querySelector('.session-related-menu-layer')?.inert === true`), true, "原生返回键退回列表整页时下层会话菜单应继续冻结");
 
         // 再经原生返回键退出列表整页：退回主会话并露出保持展开且从未清空的会话菜单
-        await cdp.eval(`window.dispatchEvent(new CustomEvent('codex-elves-native-back', { cancelable: true }))`);
+        await cdp.eval(`window.dispatchEvent(new CustomEvent('elves-native-back', { cancelable: true }))`);
         await h.waitFor(`!document.querySelector('.subagents-mobile') && document.querySelector('.session-related-menu-layer')?.inert === false`);
         await new Promise(resolve => setTimeout(resolve, 350));
 
@@ -3871,7 +3871,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
           await actions.reloadThread();
         })()`);
         assert.ok(mock.apiLog.filter(e => e.path === "/api/read/thread" && e.body?.threadId === CODEX_DONE_SUB_ID).length > readsBeforePoll, "须真实完成一次跨断点后的 reloadThread 补读");
-        assert.equal(await cdp.eval(`history.state?.codexElvesRelatedSession?.returnToParent === true`), false, "跨断点补读后不得在已清理的 H3 历史条目上复活 returnToParent");
+        assert.equal(await cdp.eval(`history.state?.elvesRelatedSession?.returnToParent === true`), false, "跨断点补读后不得在已清理的 H3 历史条目上复活 returnToParent");
         await cdp.clickSelector("#related-session-back");
         await h.waitFor(`document.querySelector('main.conversation')?.dataset.threadId === ${JSON.stringify(PARENT_ID)} && !document.querySelector('.related-session-exit-layer') && document.getElementById('related-session-back')?.hidden === true`, 8000);
         assert.equal(await cdp.eval(`Boolean(document.querySelector('.subagents-mobile'))`), false, "H2/H3 窄转宽后点击返回不得挂载移动端列表整页");
@@ -3913,7 +3913,7 @@ test("主/侧对等矩阵（真实 index.html + PC/手机双宽度）：全量�
         })()`);
         await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
         await h.waitFor(`!document.querySelector('.session-tools-screen.session-tools-visible:not(.subagents-mobile)') && document.querySelector('main.conversation')?.inert === false`);
-        assert.equal(await cdp.eval(`Boolean(history.state?.codexElvesTools)`), false, "跨断点隐藏变更页后应清除当前历史项的 codexElvesTools 路由键");
+        assert.equal(await cdp.eval(`Boolean(history.state?.elvesTools)`), false, "跨断点隐藏变更页后应清除当前历史项的 elvesTools 路由键");
         await cdp.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
         await h.waitFor(`Boolean(document.querySelector('.session-related-menu [data-menu-key="task-records"]'))`);
         await cdp.clickSelector('.session-related-menu [data-menu-key="task-records"]');

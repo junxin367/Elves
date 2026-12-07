@@ -82,13 +82,13 @@ fn apply_to_command_with(
         if let Some(path) = path {
             command.env("PATH", path);
         }
-        command.env("CODEX_ELVES_TOOL_DIR", tools_dir);
+        command.env("ELVES_TOOL_DIR", tools_dir);
     }
     if let Some(path) = info.rg_path.as_ref() {
-        command.env("CODEX_ELVES_RG_PATH", path);
+        command.env("ELVES_RG_PATH", path);
     }
     if let Some(path) = info.node_repl_path.as_ref() {
-        command.env("CODEX_ELVES_NODE_REPL_PATH", path);
+        command.env("ELVES_NODE_REPL_PATH", path);
     }
     info
 }
@@ -138,7 +138,7 @@ fn discover_with(candidates: Vec<PathBuf>, original_path: Option<OsString>) -> T
 
 fn tool_root_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(value) = env::var_os("CODEX_ELVES_TOOL_DIR") {
+    if let Some(value) = env::var_os("ELVES_TOOL_DIR") {
         candidates.push(PathBuf::from(value));
     }
     if let Some(root) = BUNDLED_ROOT.get() {
@@ -338,7 +338,7 @@ mod tests {
         let info = apply_to_command_with(
             &mut command,
             vec![tools_dir],
-            Some(OsString::from(r"C:\codex-elves-test-empty-path")),
+            Some(OsString::from(r"C:\elves-test-empty-path")),
         );
 
         assert_eq!(info.source, "bundled");
@@ -366,7 +366,7 @@ mod tests {
                             .join("../..")
                             .join("tools"),
                     ],
-                    Some(OsString::from(r"C:\codex-elves-test-empty-path")),
+                    Some(OsString::from(r"C:\elves-test-empty-path")),
                 );
                 probe.output().await.unwrap()
             };

@@ -46,8 +46,8 @@ export function syncThreadHash(id, { replace = false } = {}) {
   } else delete state[relatedHistoryKey];
   // 只在新会话条目中清除旧工具与子智能体列表路由，保留此前工具页的历史条目。
   if (previousId !== id) {
-    delete state.codexElvesTools;
-    delete state.codexElvesFiles;
+    delete state.elvesTools;
+    delete state.elvesFiles;
     delete state.elvesTaskView;
     delete state.elvesSubagentsView;
   }
@@ -61,7 +61,7 @@ export function syncNewChatHash() {
   hash.delete("thread");
   const state = { ...(history.state || {}) };
   state[conversationHistoryKey] = conversationHistoryPosition(state) + 1;
-  delete state[relatedHistoryKey]; delete state.codexElvesTools; delete state.elvesSubagentsView;
+  delete state[relatedHistoryKey]; delete state.elvesTools; delete state.elvesSubagentsView;
   // 新建会话是独立历史条目，工具页返回时不能再命中上一条会话。
   history.pushState(state, "", `${location.pathname}${location.search}${hash.size ? `#${hash}` : ""}`);
 }

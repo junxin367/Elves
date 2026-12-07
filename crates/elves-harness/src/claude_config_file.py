@@ -364,7 +364,7 @@ def update(path, changes, expected):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = None
     try:
-        fd, temporary = tempfile.mkstemp(prefix=".codex-elves-settings-", dir=path.parent)
+        fd, temporary = tempfile.mkstemp(prefix=".elves-settings-", dir=path.parent)
         with os.fdopen(fd, "wb") as stream:
             # 用户要求原生配置保持原权限和其他设置；Windows UNC 权限只表示只读，
             # 不能复制 Linux 0600 等模式。必须在所属 WSL 用户内设置权限并原子替换。

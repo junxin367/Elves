@@ -13,11 +13,11 @@ export function receiptSurfaceForLocation() {
   return "main";
 }
 export const receiptSurface = receiptSurfaceForLocation(globalThis.location);
-export const receiptStorageKey = "codex-elves-pending";
-export const goalReceiptStorageKey = "codex-elves-goal-composer-recoveries";
+export const receiptStorageKey = "elves-pending";
+export const goalReceiptStorageKey = "elves-goal-composer-recoveries";
 export function clearStoredReceipts(scope) {
   // 只有显式退出或换授权时才清理同源主/侧边存档；别的窗口已写入的新授权记录必须留下。
-  const bases = ["codex-elves-pending", "codex-elves-goal-composer-recoveries"];
+  const bases = ["elves-pending", "elves-goal-composer-recoveries"];
   try {
     const keys = new Set([...bases, receiptStorageKey, goalReceiptStorageKey]);
     for (let i = 0; i < sessionStorage.length; i++) {

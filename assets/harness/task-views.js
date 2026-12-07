@@ -450,7 +450,7 @@ export function mountMobileTaskView(workspace,options) {
     view=mountTaskView(body,{...options,item,openTask:t=>open({kind:"task",taskId:t.id,title:t.name})});
     view.setVisible(true);backButton.focus({preventScroll:true});
   }
-  function open(item){if(gone)return; stack.push(item);const state={...(history.state||{})};delete state.codexElvesTools;delete state.codexElvesFiles;delete state.elvesSubagentsView;state[route]={owner,depth:stack.length};history.pushState(state,"");paint();}
+  function open(item){if(gone)return; stack.push(item);const state={...(history.state||{})};delete state.elvesTools;delete state.elvesFiles;delete state.elvesSubagentsView;state[route]={owner,depth:stack.length};history.pushState(state,"");paint();}
   function back(){if(history.state?.[route]?.owner===owner)history.back();else dispose({restoreFocus:true});}
   function pop(e){if(gone)return;
     const target=e.state?.[route];if(target?.owner!==owner)stack=[];else stack=stack.slice(0,target.depth);
@@ -459,17 +459,17 @@ export function mountMobileTaskView(workspace,options) {
   function native(e){if(!gone){e.preventDefault();back();}}
   function escape(e){if(!gone&&e.key==="Escape"&&!e.defaultPrevented){e.preventDefault();e.stopPropagation();back();}}
   function dispose({restoreFocus=false}={}){if(gone)return;gone=true;view?.dispose();panel.remove();inert.forEach(([n,old])=>{n.inert=old;});
-    window.removeEventListener("popstate",pop);window.removeEventListener("codex-elves-native-back",native);document.removeEventListener("keydown",escape,true);
+    window.removeEventListener("popstate",pop);window.removeEventListener("elves-native-back",native);document.removeEventListener("keydown",escape,true);
     if(history.state?.[route]?.owner===owner){
       const nextState={...history.state};delete nextState[route];
-      if(nextState.codexElvesRelatedSession && typeof nextState.codexElvesRelatedSession==="object"){
-        const {returnToParent:_drop,...rest}=nextState.codexElvesRelatedSession;
-        nextState.codexElvesRelatedSession=rest;
+      if(nextState.elvesRelatedSession && typeof nextState.elvesRelatedSession==="object"){
+        const {returnToParent:_drop,...rest}=nextState.elvesRelatedSession;
+        nextState.elvesRelatedSession=rest;
       }
       try{history.replaceState(nextState,"",location.href);}catch{}
     }
     options.onOverlayChange?.(false);
     options.onClose?.({restoreFocus});}
-  window.addEventListener("popstate",pop);window.addEventListener("codex-elves-native-back",native);document.addEventListener("keydown",escape,true);
+  window.addEventListener("popstate",pop);window.addEventListener("elves-native-back",native);document.addEventListener("keydown",escape,true);
   return {open,back,dispose,updateContext(){view?.updateContext();}};
 }

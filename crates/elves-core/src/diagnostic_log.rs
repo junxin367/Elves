@@ -63,7 +63,7 @@ fn is_cargo_test_executable(path: &std::path::Path) -> bool {
 }
 
 /// 用户要求日志只反映真实运行：单元测试里伪造的发送失败、占用释放、宿主不可用等事件曾大量写进用户真实的
-/// `codex-elves.log`，被当成线上异常（2026-11-25 实测同一份日志里有十余个测试进程的记录）。
+/// `elves.log`，被当成线上异常（2026-11-25 实测同一份日志里有十余个测试进程的记录）。
 /// 测试可执行文件没有显式指定落点（`set_diagnostic_log_path_for_tests`、`set_app_state_dir_for_tests`、
 /// `ELVES_STATE_DIR`）时不写默认状态目录；需要核对日志内容的测试仍然指向自己的临时文件。
 fn skip_unconfigured_test_write() -> bool {
@@ -223,7 +223,7 @@ fn truncate_for_diagnostic_summary(text: &str, max_bytes: usize) -> String {
 fn start_log_writer() -> SyncSender<LogWrite> {
     let (tx, rx) = mpsc::sync_channel::<LogWrite>(2048);
     std::thread::Builder::new()
-        .name("codex-elves-diagnostic-log".to_string())
+        .name("elves-diagnostic-log".to_string())
         .spawn(move || {
             let mut current_path: Option<PathBuf> = None;
             let mut current_file: Option<std::io::BufWriter<std::fs::File>> = None;

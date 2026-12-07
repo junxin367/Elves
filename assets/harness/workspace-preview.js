@@ -9,8 +9,8 @@ import { bindImageContextMenu } from "./ui/media-menu.js";
 import { activePopup, closePopup } from "./ui/popup.js";
 import { installTextContextMenu } from "./ui/text-context-menu.js";
 
-const appearanceKey = "codex-elves-preview-appearance";
-const colorTokens = new Set(["bg", "text", "accent", "on-accent", "muted", "side", "code", "hover", "line",
+const appearanceKey = "elves-preview-appearance";
+const colorTokens = new Set(["bg", "text", "accent", "on-accent", "muted", "side", "code", "hover", "line", "line-heavy",
   "composer-bg", "composer-hover", "control-bg", "control-hover", "menu-divider", "tooltip-bg", "tooltip-text", "danger", "green"]);
 const sizeTokens = new Set(["font-size", "code-font-size", "file-reading-font-size"]);
 const fontTokens = new Set(["ui-font-family", "code-font-family", "ui-font-weight", "code-font-weight"]);

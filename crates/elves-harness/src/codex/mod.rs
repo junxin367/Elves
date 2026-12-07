@@ -2367,9 +2367,9 @@ input.on('line', line => {
     #[tokio::test]
     #[ignore = "只读验证已安装引擎，需显式指定会话和轮次"]
     async fn installed_engine_history_reentry_smoke() {
-        let id = std::env::var("CODEX_ELVES_HISTORY_CHECK_THREAD").expect("缺少待核对会话");
-        let turn_id = std::env::var("CODEX_ELVES_HISTORY_CHECK_TURN").expect("缺少待核对轮次");
-        let expected = std::env::var("CODEX_ELVES_HISTORY_CHECK_TEXT").expect("缺少待核对用户消息");
+        let id = std::env::var("ELVES_HISTORY_CHECK_THREAD").expect("缺少待核对会话");
+        let turn_id = std::env::var("ELVES_HISTORY_CHECK_TURN").expect("缺少待核对轮次");
+        let expected = std::env::var("ELVES_HISTORY_CHECK_TEXT").expect("缺少待核对用户消息");
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
         std::fs::create_dir_all(&root).unwrap();
         let directory = tempfile::Builder::new()

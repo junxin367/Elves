@@ -3473,10 +3473,10 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
     },
     onOverlayChange: (active, opts) => overlayEvents.push({ active, notify: opts?.notify !== false }),
     openSubagent: async item => {
-      // 模拟手机 selectThread 进入子智能体详情（推入 codexElvesRelatedSession 的 H2 并更新上下文）
+      // 模拟手机 selectThread 进入子智能体详情（推入 elvesRelatedSession 的 H2 并更新上下文）
       ctxState.threadId = item.id;
       ctxState.relatedViewKind = "subagent";
-      sandbox.history.pushState({ codexElvesRelatedSession: { kind: "subagent", threadId: item.id, openedFromThreadId: "thread-a" } }, "", `#thread=${item.id}`);
+      sandbox.history.pushState({ elvesRelatedSession: { kind: "subagent", threadId: item.id, openedFromThreadId: "thread-a" } }, "", `#thread=${item.id}`);
     },
     onClose: detail => { closedEvents.push(detail); },
   });
@@ -3523,7 +3523,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   (docListeners.get("keydown") || []).forEach(({ fn }) => fn({ key: "Escape", defaultPrevented: false, preventDefault() { dialogEscPrevented = true; }, stopPropagation() {} }));
   assert.equal(dialogEscPrevented, false, "存在打开的 dialog 时 Escape 不得穿透关闭列表页");
   let dialogNativePrevented = false;
-  (windowListeners.get("codex-elves-native-back") || []).forEach(({ fn }) => fn({ defaultPrevented: false, preventDefault() { dialogNativePrevented = true; } }));
+  (windowListeners.get("elves-native-back") || []).forEach(({ fn }) => fn({ defaultPrevented: false, preventDefault() { dialogNativePrevented = true; } }));
   assert.equal(dialogNativePrevented, false, "存在打开的 dialog 时原生返回键不得穿透关闭列表页");
   openDialog = null;
 
@@ -3581,7 +3581,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   workspace.inert = true;
   // 220ms 动画期 workspace.inert=true 时 Esc / 系统返回不得穿透触发列表 back()
   let nativePrevented = false;
-  (windowListeners.get("codex-elves-native-back") || []).forEach(({ fn }) => fn({ defaultPrevented: false, preventDefault() { nativePrevented = true; } }));
+  (windowListeners.get("elves-native-back") || []).forEach(({ fn }) => fn({ defaultPrevented: false, preventDefault() { nativePrevented = true; } }));
   assert.equal(nativePrevented, false, "退出动画锁定 workspace.inert 期间原生返回键不得穿透列表页");
   assert.equal(closedEvents.length, 0);
   // 退出动画完成解锁 inert 后，onExitTransitionFinished 应再次补焦给返回按钮（即使之前同步触发过 focusin）
@@ -3589,12 +3589,12 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   const beforeFocus = backFocused;
   mobile.onExitTransitionFinished();
   assert.equal(backFocused, beforeFocus + 1, "同步 focusin 不得误清 pendingFocusRestore，动画结束后仍须补聚焦");
-  // 若用户通过浏览器前进键从 H1 前进回 H2（hash 与 codexElvesRelatedSession 匹配且进入详情），应挂起而非销毁
+  // 若用户通过浏览器前进键从 H1 前进回 H2（hash 与 elvesRelatedSession 匹配且进入详情），应挂起而非销毁
   sandbox.location.hash = "#thread=sa-run";
   ctxState.threadId = "sa-run";
   ctxState.relatedViewKind = "subagent";
   (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({
-    state: { codexElvesRelatedSession: { kind: "subagent", threadId: "sa-run", openedFromThreadId: "thread-a" } }
+    state: { elvesRelatedSession: { kind: "subagent", threadId: "sa-run", openedFromThreadId: "thread-a" } }
   }));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(mobile.isSuspended(), true, "浏览器前进回到所属子智能体详情时应挂起保留列表整页");
@@ -3610,7 +3610,7 @@ test("subagent-views.js：首读骨架、缓存秒开、执行中与已完成同
   const beforeFallbackOverlay = overlayEvents.length;
   sandbox.location.hash = "#thread=sa-deleted";
   (windowListeners.get("popstate") || []).forEach(({ fn }) => fn({
-    state: { codexElvesRelatedSession: { kind: "subagent", threadId: "sa-deleted", openedFromThreadId: "thread-a" } }
+    state: { elvesRelatedSession: { kind: "subagent", threadId: "sa-deleted", openedFromThreadId: "thread-a" } }
   }));
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(mobile.isSuspended(), false, "前进失败未进入详情时微任务应自动恢复列表页，避免永久死锁");
@@ -4073,6 +4073,6 @@ test("UI-007/UI-008 模块级行为回归：后台任务/子智能体覆盖隔�
     "capabilities 对象不再包含布尔 subagents 时须清除旧能力缓存");
   assert.match(relatedSrc, /resetRelatedSessions\(\{\s*disposeMenu:\s*false,\s*threadId:\s*id\s*\}\);[\s\S]*?sessionTools\?\.removeThreadContext\?\.\(id\);[\s\S]*?showWelcome\(\{\s*startNew:\s*false,\s*clearHash:\s*true\s*\}\);[\s\S]*?sessionMenu\?\.removeThread\?\.\(id\);/,
     "缺失主会话退回欢迎页须定点清理、释放 sessionTools 上下文，且在 showWelcome 之后再 removeThread 避免复活");
-  assert.match(relatedSrc, /const hasNestedToolRoute = Boolean\([\s\S]*?codexElvesFiles[\s\S]*?codexElvesTools[\s\S]*?elvesTaskView[\s\S]*?\);[\s\S]*?if \(!hasNestedToolRoute && historyView\?\.owner === relatedNavigationOwner/,
+  assert.match(relatedSrc, /const hasNestedToolRoute = Boolean\([\s\S]*?elvesFiles[\s\S]*?elvesTools[\s\S]*?elvesTaskView[\s\S]*?\);[\s\S]*?if \(!hasNestedToolRoute && historyView\?\.owner === relatedNavigationOwner/,
     "returnToParentSession 检测到 H3 工具覆盖路由时必须直返父会话，防止 relatedBackPending 永久死锁");
 });

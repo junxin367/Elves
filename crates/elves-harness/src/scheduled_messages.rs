@@ -1522,7 +1522,7 @@ mod tests {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             axum::http::header::COOKIE,
-            axum::http::HeaderValue::from_static("codex_elves_device=scheduled-cookie"),
+            axum::http::HeaderValue::from_static("elves_device=scheduled-cookie"),
         );
         headers.insert(
             "idempotency-key",
@@ -1559,7 +1559,7 @@ mod tests {
         let mut edit_headers = axum::http::HeaderMap::new();
         edit_headers.insert(
             axum::http::header::COOKIE,
-            axum::http::HeaderValue::from_static("codex_elves_device=scheduled-cookie"),
+            axum::http::HeaderValue::from_static("elves_device=scheduled-cookie"),
         );
         edit_headers.insert(
             "idempotency-key",

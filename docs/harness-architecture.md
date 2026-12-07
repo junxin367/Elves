@@ -82,7 +82,7 @@ flowchart TB
 | `apps/elves-management/` | 代理管理器的 React/Vite 前端，构建为独立 Tauri 管理器资源 |
 | `apps/elves-manager/` | 独立代理管理器的 Tauri 壳、管理命令桥和代理服务启动入口 |
 | `assets/harness/` | Elves 与 Harness 网页共用的工作区资源 |
-| `apps/elves-android/` | Android 远程接入容器，保留正式签名和 applicationId |
+| `apps/elves-android/` | Android 远程接入容器，使用 `com.junxin367.elves` 并保留正式签名 |
 
 依赖方向为客户端调用 Harness，Harness 使用 core 与 data，data 使用 core；客户端与 Harness 共用 assets。core 不依赖 Harness 或桌面窗口。管理接口使用固定白名单；所有执行仍经过目标原生实例，禁止桥接 Codex App。
 

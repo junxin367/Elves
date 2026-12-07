@@ -630,7 +630,7 @@ export function mountSessionFiles({
   onFileContextMenu, onOverlayChange = null,
   embedded = null, isAvailable = () => true, request = requestRemote
 }) {
-  const historyKey = "codexElvesFiles";
+  const historyKey = "elvesFiles";
   let navigationOwner = Math.random().toString(36).slice(2);
   const screens = [], controllers = new Set(), inertState = new Map();
   const responses = new Map(), views = new Map();
@@ -943,7 +943,7 @@ export function mountSessionFiles({
     setOverlay(true);
     if (recordHistory && !embedded) {
       const state = { ...(history.state || {}) };
-      delete state.codexElvesTools;
+      delete state.elvesTools;
       delete state.elvesTaskView;
       delete state.elvesSubagentsView;
       state[historyKey] = { owner: navigationOwner, context: contextKey, ...next };
@@ -1398,7 +1398,7 @@ export function mountSessionFiles({
         },
         openBrowser: (reference) => {
           const path = resolveDocumentReference(reference);
-          if (path) window.dispatchEvent(new CustomEvent("codex-elves-open-local-file", { detail: { path } }));
+          if (path) window.dispatchEvent(new CustomEvent("elves-open-local-file", { detail: { path } }));
           else message(fileStatus, "该路径超出了当前项目。", true);
         }
       });
@@ -1485,9 +1485,9 @@ export function mountSessionFiles({
     if (embedded || history.state?.[historyKey]?.owner !== navigationOwner) return;
     const state = { ...history.state };
     delete state[historyKey];
-    if (state.codexElvesRelatedSession && typeof state.codexElvesRelatedSession === "object") {
-      const { returnToParent: _drop, ...rest } = state.codexElvesRelatedSession;
-      state.codexElvesRelatedSession = rest;
+    if (state.elvesRelatedSession && typeof state.elvesRelatedSession === "object") {
+      const { returnToParent: _drop, ...rest } = state.elvesRelatedSession;
+      state.elvesRelatedSession = rest;
     }
     try { history.replaceState(state, "", location.href); } catch {}
   }
@@ -1578,8 +1578,8 @@ export function mountSessionFiles({
   });
   document.addEventListener("keydown", key, true);
   window.addEventListener("popstate", pop, true);
-  window.addEventListener("codex-elves-native-back", nativeBack);
-  window.addEventListener("codex-elves-markdown-ready", markdownReady);
+  window.addEventListener("elves-native-back", nativeBack);
+  window.addEventListener("elves-markdown-ready", markdownReady);
   updateContext();
   return {
     open: () => openDirectory(currentDirectory), openFile, updateContext,
@@ -1598,8 +1598,8 @@ export function mountSessionFiles({
       for (const controller of controllers) controller.abort();
       document.removeEventListener("keydown", key, true);
       window.removeEventListener("popstate", pop, true);
-      window.removeEventListener("codex-elves-native-back", nativeBack);
-      window.removeEventListener("codex-elves-markdown-ready", markdownReady);
+      window.removeEventListener("elves-native-back", nativeBack);
+      window.removeEventListener("elves-markdown-ready", markdownReady);
       if (history.state?.[historyKey]?.owner === navigationOwner) {
         const state = { ...history.state }; delete state[historyKey]; history.replaceState(state, "", location.href);
       }

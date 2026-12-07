@@ -26,7 +26,7 @@ fn matching_mapping(text: &str, saved: &Saved) -> bool {
         && proxy
             .get("name")
             .and_then(toml::Value::as_str)
-            .is_some_and(|name| name.starts_with("codex-elves-"))
+            .is_some_and(|name| name.starts_with("elves-"))
         && proxy.get("localIP").and_then(toml::Value::as_str) == Some("127.0.0.1")
         && proxy.get("remotePort").and_then(toml::Value::as_integer)
             == Some(i64::from(saved.config.remote_port))
@@ -214,7 +214,7 @@ mod tests {
 serverPort = 7000
 auth.token = "test-secret"
 [[proxies]]
-name = "codex-elves-test"
+name = "elves-test"
 type = "tcp"
 localIP = "127.0.0.1"
 localPort = 45222
@@ -226,7 +226,7 @@ remotePort = 39399
             config.replace("39399", "39400"),
             config.replace("relay.example.com", "another.example.com"),
             config.replace("7000", "7001"),
-            config.replace("codex-elves-test", "other-application"),
+            config.replace("elves-test", "other-application"),
             format!("{config}\n[[proxies]]\nname = \"unrelated\"\n"),
         ] {
             assert!(!matching_mapping(&changed, &saved));

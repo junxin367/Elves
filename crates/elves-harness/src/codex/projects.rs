@@ -433,7 +433,7 @@ impl CodexHarness {
         let prefix = if context["harnessProjectId"].is_string() {
             "elves:harness-project"
         } else {
-            "codex-elves:app-project"
+            "elves:app-project"
         };
         let imported = self.runtime.request("project/import", json!({
             "idempotencyKey":format!("{prefix}:{}",context["projectId"].as_str().unwrap_or(id)),

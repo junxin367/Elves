@@ -1257,7 +1257,7 @@ fn select_reserved_name(names: &[ZrokName]) -> Option<String> {
         .find(|name| {
             name.reserved
                 && name.namespace_token == "public"
-                && name.name.starts_with("codex-elves-")
+                && name.name.starts_with("elves-")
                 && valid_fixed_name(&name.name)
         })
         .map(|name| name.name.clone())
@@ -1849,13 +1849,13 @@ mod tests {
                 command_success(
                     r#"[
                         {"name":"temporary-share","namespaceToken":"public"},
-                        {"name":"codex-elves-test","namespaceToken":"public","reserved":true}
+                        {"name":"elves-test","namespaceToken":"public","reserved":true}
                     ]"#,
                 ),
             ),
         ]);
 
-        ensure_reserved_name(Path::new("unused-zrok.exe"), "codex-elves-test", &commands)
+        ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
             .await
             .unwrap();
 
@@ -1870,7 +1870,7 @@ mod tests {
         ]);
 
         let error =
-            ensure_reserved_name(Path::new("unused-zrok.exe"), "codex-elves-test", &commands)
+            ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
                 .await
                 .unwrap_err();
 
@@ -1887,19 +1887,19 @@ mod tests {
             command_failure("permission denied"),
             command_success("invalid json"),
             command_success(
-                r#"[{"name":"codex-elves-test","namespaceToken":"public","reserved":"true"}]"#,
+                r#"[{"name":"elves-test","namespaceToken":"public","reserved":"true"}]"#,
             ),
             command_success(
-                r#"[{"name":"codex-elves-test","namespaceToken":"public","reserved":null}]"#,
+                r#"[{"name":"elves-test","namespaceToken":"public","reserved":null}]"#,
             ),
             command_success(r#"[{"namespaceToken":"public","reserved":true}]"#),
-            command_success(r#"[{"name":"codex-elves-test","reserved":true}]"#),
+            command_success(r#"[{"name":"elves-test","reserved":true}]"#),
             Err(anyhow::anyhow!("无法执行 zrok 命令")),
         ] {
             let commands = ScriptedCommands::new([("list", reply)]);
 
             assert!(
-                ensure_reserved_name(Path::new("unused-zrok.exe"), "codex-elves-test", &commands)
+                ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
                     .await
                     .is_err()
             );
@@ -1910,13 +1910,13 @@ mod tests {
     #[tokio::test]
     async fn reserved_name_query_does_not_reuse_or_recreate_non_reserved_name() {
         for payload in [
-            r#"[{"name":"codex-elves-test","namespaceToken":"public"}]"#,
-            r#"[{"name":"codex-elves-test","namespaceToken":"public","reserved":false}]"#,
+            r#"[{"name":"elves-test","namespaceToken":"public"}]"#,
+            r#"[{"name":"elves-test","namespaceToken":"public","reserved":false}]"#,
         ] {
             let commands = ScriptedCommands::new([("list", command_success(payload))]);
 
             let error =
-                ensure_reserved_name(Path::new("unused-zrok.exe"), "codex-elves-test", &commands)
+                ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
                     .await
                     .unwrap_err();
 
@@ -1938,7 +1938,7 @@ mod tests {
             ("create", command_success("")),
         ]);
 
-        ensure_reserved_name(Path::new("unused-zrok.exe"), "codex-elves-test", &commands)
+        ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
             .await
             .unwrap();
 
@@ -1953,7 +1953,7 @@ mod tests {
         ]);
 
         let error =
-            ensure_reserved_name(Path::new("unused-zrok.exe"), "codex-elves-test", &commands)
+            ensure_reserved_name(Path::new("unused-zrok.exe"), "elves-test", &commands)
                 .await
                 .unwrap_err();
 
@@ -1986,7 +1986,7 @@ mod tests {
 
     #[test]
     fn validates_fixed_public_names_and_origins() {
-        for value in ["abc", "codex-elves-junxin367", "a1-b2-c3"] {
+        for value in ["abc", "elves-junxin367", "a1-b2-c3"] {
             assert!(valid_fixed_name(value), "{value}");
             let origin = reqwest::Url::parse(&origin_for_name(value)).unwrap();
             assert!(strict_zrok_origin(&origin), "{origin}");
@@ -2157,7 +2157,7 @@ mod tests {
         let error = service
             .start_public_with_commands(
                 Some("test-token"),
-                "codex-elves-test",
+                "elves-test",
                 true,
                 "http://127.0.0.1:45222",
                 &commands,
@@ -2182,7 +2182,7 @@ mod tests {
         let error = service
             .start_public_with_commands(
                 Some("test-token"),
-                "codex-elves-test",
+                "elves-test",
                 true,
                 "http://127.0.0.1:45222",
                 &commands,
@@ -2217,7 +2217,7 @@ mod tests {
             let error = service
                 .start_public_with_commands(
                     Some("test-token"),
-                    "codex-elves-test",
+                    "elves-test",
                     true,
                     "http://127.0.0.1:45222",
                     &commands,
@@ -2245,7 +2245,7 @@ mod tests {
         let error = service
             .start_public_with_commands(
                 Some("test-token"),
-                "codex-elves-test",
+                "elves-test",
                 true,
                 "http://127.0.0.1:45222",
                 &commands,
@@ -2270,7 +2270,7 @@ mod tests {
             service
                 .start_public_with_commands(
                     Some("test-token"),
-                    "codex-elves-test",
+                    "elves-test",
                     true,
                     "http://127.0.0.1:45222",
                     &first,
@@ -2290,7 +2290,7 @@ mod tests {
         let error = service
             .start_public_with_commands(
                 Some("test-token"),
-                "codex-elves-test",
+                "elves-test",
                 true,
                 "http://127.0.0.1:45222",
                 &second,
@@ -2333,7 +2333,7 @@ mod tests {
                 service
                     .start_public_with_commands(
                         token,
-                        "codex-elves-test",
+                        "elves-test",
                         true,
                         "http://127.0.0.1:45222",
                         &commands,
@@ -2389,7 +2389,7 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("CODEX_ELVES_ZROK_JOB_CHILD", "1")
+            .env("ELVES_ZROK_JOB_CHILD", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -2415,7 +2415,7 @@ mod tests {
             let mut service = test_service();
             service.bound = true;
             service.environment_checked = true;
-            service.fixed_name = "codex-elves-test".into();
+            service.fixed_name = "elves-test".into();
             service.target = Some("http://127.0.0.1:45222".into());
             service.retry_at_ms = if state == ZrokState::Backoff {
                 now_ms() + RETRY_MS
@@ -2442,7 +2442,7 @@ mod tests {
     #[tokio::test]
     async fn primary_start_preserves_actual_control_service_error() {
         let mut service = test_service();
-        service.fixed_name = "codex-elves-test".into();
+        service.fixed_name = "elves-test".into();
         let commands = ScriptedCommands::new([(
             "status",
             Err(anyhow::anyhow!(
@@ -2466,7 +2466,7 @@ mod tests {
         let target = "http://127.0.0.1:45222";
         service.bound = true;
         service.environment_checked = true;
-        service.fixed_name = "codex-elves-test".into();
+        service.fixed_name = "elves-test".into();
         service.target = Some(target.into());
         service.child = Some(test_child().await);
         service.state = ZrokState::Ready;
@@ -2505,7 +2505,7 @@ mod tests {
         let mut service = test_service();
         service.bound = true;
         service.environment_checked = true;
-        service.fixed_name = "codex-elves-test".into();
+        service.fixed_name = "elves-test".into();
         service.target = Some("http://127.0.0.1:45222".into());
         service.child = Some(test_child().await);
         service.state = ZrokState::Ready;
@@ -2514,7 +2514,7 @@ mod tests {
         *service.origin.write().unwrap() = Some(origin.clone());
         let process_id = service.child.as_ref().unwrap().id();
 
-        for fixed_name in ["invalid name", "codex-elves-test"] {
+        for fixed_name in ["invalid name", "elves-test"] {
             assert!(
                 service
                     .start_public(None, fixed_name, true, "http://127.0.0.1:45222")
@@ -2531,7 +2531,7 @@ mod tests {
             service
                 .start_public_with_commands(
                     None,
-                    "codex-elves-test",
+                    "elves-test",
                     true,
                     "http://127.0.0.1:45222",
                     &commands,
@@ -2569,7 +2569,7 @@ mod tests {
             let error = service
                 .start_public_with_commands(
                     None,
-                    "codex-elves-test",
+                    "elves-test",
                     true,
                     "http://127.0.0.1:45222",
                     &commands,
@@ -2591,7 +2591,7 @@ mod tests {
         let mut service = test_service();
         service.bound = true;
         service.environment_checked = false;
-        service.fixed_name = "codex-elves-test".into();
+        service.fixed_name = "elves-test".into();
         service.target = Some("http://127.0.0.1:45222".into());
         service.child = Some(test_child().await);
         service.state = ZrokState::Ready;
@@ -2601,7 +2601,7 @@ mod tests {
             service
                 .start_public_with_commands(
                     None,
-                    "codex-elves-test",
+                    "elves-test",
                     true,
                     "http://127.0.0.1:45222",
                     &commands,
@@ -2620,14 +2620,14 @@ mod tests {
     }
 
     #[test]
-    fn selects_only_reserved_codex_elves_public_name() {
+    fn selects_only_reserved_elves_public_name() {
         let names: Vec<ZrokName> = serde_json::from_str(
             r#"[
                 {"name":"unrelated","namespaceToken":"public","reserved":true},
-                {"name":"codex-elves-preview","namespaceToken":"private","reserved":true},
-                {"name":"codex-elves-temporary","namespaceToken":"public"},
-                {"name":"codex-elves-explicit-false","namespaceToken":"public","reserved":false},
-                {"name":"codex-elves-junxin367","namespaceToken":"public","reserved":true}
+                {"name":"elves-preview","namespaceToken":"private","reserved":true},
+                {"name":"elves-temporary","namespaceToken":"public"},
+                {"name":"elves-explicit-false","namespaceToken":"public","reserved":false},
+                {"name":"elves-junxin367","namespaceToken":"public","reserved":true}
             ]"#,
         )
         .unwrap();
@@ -2635,7 +2635,7 @@ mod tests {
         assert!(!names[3].reserved);
         assert_eq!(
             select_reserved_name(&names).as_deref(),
-            Some("codex-elves-junxin367")
+            Some("elves-junxin367")
         );
     }
 
@@ -2645,7 +2645,7 @@ mod tests {
             "shares":[
                 {
                     "envZId":"other-environment",
-                    "frontendEndpoints":["codex-elves-junxin367.shares.zrok.io"],
+                    "frontendEndpoints":["elves-junxin367.shares.zrok.io"],
                     "shareMode":"public",
                     "shareToken":"other-environment-token",
                     "target":"http://127.0.0.1:45222"
@@ -2659,7 +2659,7 @@ mod tests {
                 },
                 {
                     "envZId":"current-environment",
-                    "frontendEndpoints":["codex-elves-junxin367.shares.zrok.io"],
+                    "frontendEndpoints":["elves-junxin367.shares.zrok.io"],
                     "shareMode":"public",
                     "shareToken":"reclaim-me",
                     "target":"http://127.0.0.1:45223"
@@ -2672,7 +2672,7 @@ mod tests {
             reclaimable_share_token(
                 &shares.shares,
                 "current-environment",
-                "codex-elves-junxin367"
+                "elves-junxin367"
             ),
             Some("reclaim-me")
         );
@@ -2680,7 +2680,7 @@ mod tests {
             reclaimable_share_token(
                 &shares.shares,
                 "missing-environment",
-                "codex-elves-junxin367"
+                "elves-junxin367"
             ),
             None
         );
@@ -2711,7 +2711,7 @@ mod tests {
     #[test]
     #[ignore = "仅由进程生命周期测试调用"]
     fn job_child() {
-        if std::env::var("CODEX_ELVES_ZROK_JOB_CHILD").as_deref() != Ok("1") {
+        if std::env::var("ELVES_ZROK_JOB_CHILD").as_deref() != Ok("1") {
             return;
         }
         println!("job-child-ready");
@@ -2731,7 +2731,7 @@ mod tests {
                 "--ignored",
                 "--nocapture",
             ])
-            .env("CODEX_ELVES_ZROK_JOB_CHILD", "1")
+            .env("ELVES_ZROK_JOB_CHILD", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

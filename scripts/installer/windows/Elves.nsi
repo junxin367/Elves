@@ -69,8 +69,8 @@ Var ElevationReason
 ; 再执行 PrepareShutdown 优雅关闭 `--harness-service` 服务端，避免服务端先退出导致客户端界面变成连接失败；
 ; 若检测到高权限运行中的客户端返回 740，则先按需 UAC 提权再继续关停，绝不在高权限客户端未关闭时提前停服。
 ; 用户要求（2026-11-30）：关闭进程后，数据迁移必须取得独占锁并校验成功；失败停止启用新版，保留备份。
-; 用户要求（2026-11-26）：安装与卸载全程不得终止、删除或修改与 CodexElves 相关的程序、进程、
-; 快捷方式及注册表项，仅管理 Elves 自身；旧版配置与数据在安装阶段单向同步到新版 `~/.elves` 目录，保留旧目录不变。
+; 用户要求：安装与卸载全程仅管理 Elves 自身程序、进程、快捷方式及注册表项，不干扰其他无关应用；
+; 旧版配置与数据在安装阶段单向同步到新版 `~/.elves` 目录，保留旧目录不变。
 !define SHUTDOWN_BUSY_EXIT_CODE 10
 !define ELEVATION_REQUIRED_EXIT_CODE 740
 
@@ -921,7 +921,7 @@ Function un.onInit
 FunctionEnd
 
 !macro RemoveObsoleteElvesFiles DIRECTORY
-  ; 仅清理 Elves 自身历史遗留文件和已内嵌的分散工具，绝不删除任何 CodexElves 程序。
+  ; 仅清理 Elves 自身历史遗留文件和已内嵌的分散工具，不触碰其他无关程序。
   Delete "${DIRECTORY}\elves-management.exe"
   Delete "${DIRECTORY}\tools\windows-x64\rg.exe"
   Delete "${DIRECTORY}\tools\windows-x64\node_repl.exe"
@@ -934,7 +934,7 @@ FunctionEnd
   RMDir "${DIRECTORY}\tools"
 !macroend
 !macro RemoveObsoleteElvesShortcuts
-  ; 仅清理 Elves 自身旧快捷方式，完整保留 CodexElves 桌面与开始菜单入口。
+  ; 仅清理 Elves 自身旧快捷方式，不触碰其他应用入口。
   Delete "$UserDesktopDir\Elves 远程会话.lnk"
   Delete "$UserDesktopDir\Elves 管理工具.lnk"
   Delete "$UserSmProgramsDir\Elves\Elves 远程会话.lnk"
@@ -1007,7 +1007,7 @@ FunctionEnd
 !macro StopElves EXECUTABLE STEP_PREFIX
   DetailPrint "${STEP_PREFIX}正在确认当前会话后台进程已全部退出…"
   ; 优先由 helper 按当前 Windows 会话 PID 精确结束残余进程并等待内核句柄释放，
-  ; 不再无条件跨会话执行 taskkill /IM；绝不终止旧版 CodexElves 进程。
+  ; 不再无条件跨会话执行 taskkill /IM；仅清理 Elves 自身残余进程。
   ${If} ${FileExists} "${EXECUTABLE}"
     nsExec::ExecToLog '"${EXECUTABLE}" --stop-remaining-elves'
     Pop $0

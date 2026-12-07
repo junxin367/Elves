@@ -268,7 +268,7 @@ export function applyAppearance(save = false) {
   $('meta[name="theme-color"]')?.setAttribute("content", background);
   syncRemoteBackground();
   if (save) {
-    try { localStorage.setItem("codex-elves-web-appearance", JSON.stringify(localAppearance())); }
+    try { localStorage.setItem("elves-web-appearance", JSON.stringify(localAppearance())); }
     catch { notice("外观已应用，但浏览器不允许保存；重新打开页面后将恢复默认。", true); }
   }
   resizeComposerInput();

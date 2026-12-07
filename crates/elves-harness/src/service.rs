@@ -399,7 +399,7 @@ fn command_line_has_flag(command_line: &str, flag: &str) -> bool {
 }
 
 /// 区分运行中的 Elves 客户端进程与后台服务进程（`--harness-service`、`--proxy-service`、安装 helper）。
-/// 绝不匹配 `codex-elves*.exe` 或其他无关程序；
+/// 绝不匹配其他无关程序；
 /// 同时排除由 `elves-manager.exe --proxy-service` 承载的独立代理服务进程，留待停服后统一清理；
 /// 追踪当前权限下因 `ERROR_ACCESS_DENIED` 无法访问或关闭的高权限进程，供安装器触发按需提权。
 fn classify_installer_client_targets(
@@ -763,7 +763,7 @@ fn shutdown_response_is_safe(value: &Value) -> bool {
 }
 
 /// 安装器 `StopElves` 会结束的 Elves 进程名，用于关停说明。
-/// 用户要求安装和卸载过程中不得终止或删除 CodexElves 相关程序，仅管理 Elves 自身进程。
+/// 仅管理 Elves 自身进程，绝不终止或删除其他无关程序。
 const ELVES_PROCESS_NAMES: &[&str] = &["elves.exe", "elves-manager.exe"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -947,7 +947,7 @@ fn acquire_service_lock(directory: &Path) -> anyhow::Result<Option<File>> {
 }
 
 fn load_endpoint_any(directory: &Path) -> anyhow::Result<Option<Endpoint>> {
-    // 仅读取 Elves Harness 自身端点，不再触碰旧版 CodexElves 的 `remote-access-service.json`。
+    // 仅读取 Elves Harness 自身端点，不读取旧版端点文件。
     let bytes = match std::fs::read(directory.join(ENDPOINT_FILE)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -964,8 +964,8 @@ fn load_endpoint_any(directory: &Path) -> anyhow::Result<Option<Endpoint>> {
         }))
 }
 
-/// 核对进程号是否属于 `elves.exe` 自身（绝不匹配 `codex-elves*.exe`）。
-/// 用于首次从旧目录升级到 `~/.elves` 时，只优雅关停旧版 Elves 自身后台，不影响同时运行的 CodexElves。
+/// 核对进程号是否属于 `elves.exe` 自身（绝不匹配其他无关程序）。
+/// 用于首次从旧目录升级到 `~/.elves` 时，只优雅关停旧版 Elves 自身后台。
 fn is_elves_executable_pid(process_id: u32) -> bool {
     #[cfg(windows)]
     {
@@ -1240,7 +1240,7 @@ async fn request(endpoint: &Endpoint, action: &str, payload: &Value) -> anyhow::
 pub async fn prepare_shutdown_status(reason: &str) -> anyhow::Result<Value> {
     let directory = crate::paths::default_app_state_dir();
     // 用户要求（2026-11-21）：安装程序自己关闭 Elves，不要求用户先退出。端点缺失或失效时没有可询问的
-    // Harness，剩余进程（仅限 Elves 自身，不含 CodexElves）只列进日志，由安装器 StopElves 结束；
+    // Harness，剩余进程（仅限 Elves 自身）只列进日志，由安装器 StopElves 结束；
     // 新版执行中的 Codex 在私有服务里，不随这些进程结束。
     let (endpoint_dir, endpoint) = match load_endpoint_any(&directory)? {
         Some(endpoint) => (directory.clone(), Some(endpoint)),
@@ -1249,7 +1249,7 @@ pub async fn prepare_shutdown_status(reason: &str) -> anyhow::Result<Value> {
             && !elves_core::legacy_migration::legacy_state_migration_completed(&directory) =>
         {
             // 首次从旧目录升级到 `~/.elves` 时，上一版正在运行的 `elves.exe` 后台端点仍在旧目录；
-            // 仅确认 PID 为 `elves.exe` 时请求优雅关停，避免影响任何正在运行的 CodexElves 进程。
+            // 仅确认 PID 为 `elves.exe` 时请求优雅关停，避免影响任何其他无关进程。
             match elves_core::paths::legacy_app_state_dir().and_then(|legacy| {
                 load_endpoint_any(&legacy)
                     .ok()
@@ -1611,12 +1611,12 @@ mod tests {
         let leftovers = classify_leftovers(
             7,
             [
-                // 当前 helper 自身、无关进程以及旧版 CodexElves 进程均不列出、不终止。
+                // 当前 helper 自身与其他无关进程均不列出、不终止。
                 sample(7, "elves.exe", 3, None),
                 sample(8, "explorer.exe", 90, None),
-                sample(9, "codex-elves.exe", 8, Some(r"C:\CodexElves\codex-elves.exe")),
-                sample(10, "codex-elves-manager.exe", 6, None),
-                sample(11, "codex-elves-remote.exe", 10, None),
+                sample(9, "other-app.exe", 8, Some(r"C:\OtherApp\other-app.exe")),
+                sample(10, "other-manager.exe", 6, None),
+                sample(11, "other-remote.exe", 10, None),
                 // 2026-11-21 现场：Windows 错误报告留下的无响应快照，没有线程、读不到映像路径。
                 sample(44300, "elves.exe", 0, None),
                 sample(46780, "ELVES.EXE", 12, Some(r"C:\Elves\elves.exe")),
@@ -1861,7 +1861,7 @@ mod tests {
         let _ = server.await;
     }
 
-    const TEST_DIRECTORY_ENV: &str = "CODEX_ELVES_REMOTE_SERVICE_TEST_DIRECTORY";
+    const TEST_DIRECTORY_ENV: &str = "ELVES_REMOTE_SERVICE_TEST_DIRECTORY";
 
     fn test_directory() -> tempfile::TempDir {
         tempfile::Builder::new()
@@ -2164,7 +2164,7 @@ mod tests {
     }
 
     #[test]
-    fn installer_client_classification_separates_clients_from_services_and_codex_elves() {
+    fn installer_client_classification_separates_clients_from_services_and_unrelated_apps() {
         let candidate =
             |pid, ppid, exe: &str, cmd: Option<&str>, threads, access_denied| ClientProcessCandidate {
                 process_id: pid,
@@ -2182,11 +2182,11 @@ mod tests {
             &known_harness,
             &known_proxy,
             [
-                // 当前安装 helper、无关进程、旧版 CodexElves 和无线程错误快照均不纳入关闭目标。
+                // 当前安装 helper、无关进程和无线程错误快照均不纳入关闭目标。
                 candidate(100, 1, "elves.exe", Some("elves.exe --stop-clients"), 4, false),
                 candidate(101, 1, "elves-shutdown-helper.exe", None, 4, false),
-                candidate(102, 1, "codex-elves.exe", Some("codex-elves.exe"), 8, false),
-                candidate(103, 1, "codex-elves-manager.exe", None, 6, false),
+                candidate(102, 1, "other-app.exe", Some("other-app.exe"), 8, false),
+                candidate(103, 1, "other-manager.exe", None, 6, false),
                 candidate(104, 1, "elves.exe", Some("elves.exe"), 0, false),
                 // 正常运行的客户端（其拉起了 300 号 --harness-service）。
                 candidate(200, 1, "ELVES.EXE", Some(r#""C:\Elves\elves.exe""#), 20, false),

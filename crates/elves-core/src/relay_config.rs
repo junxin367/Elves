@@ -13,7 +13,7 @@ use toml_edit::{DocumentMut, Item};
 
 mod codex_builtin_catalog;
 
-pub const INSTANCE_MODEL_CATALOG_FILENAME: &str = "codex-elves-model-catalog.json";
+pub const INSTANCE_MODEL_CATALOG_FILENAME: &str = "elves-model-catalog.json";
 const PACKAGED_CATALOG_FALLBACK_MODEL_SLUG: &str = "gpt-5.5";
 const GENERATED_CATALOG_FALLBACK_BASE_INSTRUCTIONS: &str = "You are Codex, a coding agent. You and the user share one workspace, and your job is to collaborate with them until their goal is genuinely handled.";
 const MULTI_AGENT_V2_FEATURE_KEY: &str = "multi_agent_v2";
@@ -124,7 +124,7 @@ pub fn read_instance_model_catalog_specs(home: &Path, config_text: &str) -> Vec<
     Vec::new()
 }
 
-/// 将本机实例 API 设置页的模型列表生成为 Codex 所需的 `codex-elves-model-catalog.json`。
+/// 将本机实例 API 设置页的模型列表生成为 Codex 所需的 `elves-model-catalog.json`。
 /// 保留 `slug` 为实际请求模型，将非空菜单显示名写入 `display_name`。
 pub fn write_instance_model_catalog_to_home(
     home: &Path,

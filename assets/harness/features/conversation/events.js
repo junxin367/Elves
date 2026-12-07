@@ -261,11 +261,11 @@ export function receive(event) {
   }
   if (event.method === "remote/settingsChanged") { receiveSharedSettings(rawParams); return; }
   if (event.method === "remote/managementChanged") {
-    window.dispatchEvent(new CustomEvent("codex-elves-management-updated"));
+    window.dispatchEvent(new CustomEvent("elves-management-updated"));
     return;
   }
   if (event.method === "remote/scheduledTasksChanged") {
-    window.dispatchEvent(new Event("codex-elves-scheduled-tasks-changed"));
+    window.dispatchEvent(new Event("elves-scheduled-tasks-changed"));
     return;
   }
   if (event.method === "remote/scheduledMessagesChanged") {

@@ -1,6 +1,6 @@
 const schemaVersion = 1;
 const shellVersion = 1;
-const cachePrefix = "codex-elves-pwa-v1-";
+const cachePrefix = "elves-pwa-v1-";
 const manifestPath = "/app-resources.json";
 const hexPattern = /^[a-f0-9]{64}$/;
 const resourcePathPattern = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
@@ -33,8 +33,8 @@ const criticalResourceOrder = [
   "/events-worker.js", "/channels.js", "/diagnostics.js", "/session-tools.js", "/session-files.js", "/workspace-preview.js", "/session-menu.js"
 ];
 const recoveryPaths = new Set(["/cache-recovery.html", "/cache-recovery.js"]);
-const metadataPath = "/sw.js?__codex_elves_cache_metadata=manifest";
-const readyPath = "/sw.js?__codex_elves_cache_metadata=ready";
+const metadataPath = "/sw.js?__elves_cache_metadata=manifest";
+const readyPath = "/sw.js?__elves_cache_metadata=ready";
 const expectedVersion = new URL(self.location.href).searchParams.get("resources");
 const currentCacheName = `${cachePrefix}${expectedVersion}`;
 const resourceRequests = new Map();
@@ -220,13 +220,13 @@ async function verifiedResponse(file, response) {
 
 function pausedDownload() {
   const error = new Error("网页资源后台准备已让出网络");
-  error.code = "CODEX_ELVES_BACKGROUND_PAUSED";
+  error.code = "ELVES_BACKGROUND_PAUSED";
   return error;
 }
 
 function deferredDownload() {
   const error = new Error("网页资源多次让出网络，稍后空闲时再准备");
-  error.code = "CODEX_ELVES_BACKGROUND_DEFERRED";
+  error.code = "ELVES_BACKGROUND_DEFERRED";
   return error;
 }
 
@@ -297,7 +297,7 @@ function drainDownloads() {
     job.controller = new AbortController();
     downloadsInFlight += 1;
     Promise.resolve().then(() => downloadResource(job)).then(job.resolve, error => {
-      if (error?.code === "CODEX_ELVES_BACKGROUND_PAUSED") {
+      if (error?.code === "ELVES_BACKGROUND_PAUSED") {
         job.interruptions += 1;
         if (job.priority === "optional" && job.interruptions >= maximumOptionalInterruptions) {
           downloadRequests.delete(job.file.path);
@@ -412,7 +412,7 @@ async function notifyClients(status, message, path = null) {
   try {
     const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     for (const client of clients) client.postMessage({
-      type: "codex-elves-pwa-state",
+      type: "elves-pwa-state",
       state: {
         status,
         version: expectedVersion,
@@ -595,7 +595,7 @@ function unavailableResource() {
     headers: {
       "Content-Type": "text/plain; charset=utf-8",
       "Cache-Control": "no-store",
-      "X-Codex-Elves-Cache": "recovery-required",
+      "X-Elves-Cache": "recovery-required",
       "Retry-After": "30"
     }
   });
@@ -688,14 +688,14 @@ async function updateClientActivity(event) {
 }
 
 self.addEventListener("message", event => {
-  if (event.data?.type === "codex-elves-resource-activity") {
+  if (event.data?.type === "elves-resource-activity") {
     event.waitUntil(updateClientActivity(event));
     return;
   }
-  if (event.data?.type !== "codex-elves-cache-warmup" || !event.ports[0]) return;
+  if (event.data?.type !== "elves-cache-warmup" || !event.ports[0]) return;
   const port = event.ports[0];
   const reply = (ok, message) => port.postMessage({
-    type: "codex-elves-cache-warmup-result",
+    type: "elves-cache-warmup-result",
     version: expectedVersion,
     ok,
     message

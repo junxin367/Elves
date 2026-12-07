@@ -70,10 +70,10 @@ dist/android/Elves-<version>-android-debug.apk
 直接使用以下四个环境变量提供正式签名：
 
 ```text
-CODEX_ELVES_ANDROID_KEYSTORE
-CODEX_ELVES_ANDROID_STORE_PASSWORD
-CODEX_ELVES_ANDROID_KEY_ALIAS
-CODEX_ELVES_ANDROID_KEY_PASSWORD
+ELVES_ANDROID_KEYSTORE
+ELVES_ANDROID_STORE_PASSWORD
+ELVES_ANDROID_KEY_ALIAS
+ELVES_ANDROID_KEY_PASSWORD
 ```
 
 之后执行：
@@ -86,7 +86,7 @@ CODEX_ELVES_ANDROID_KEY_PASSWORD
   -GradlePath "C:\path\to\gradle-8.11.1\bin\gradle.bat"
 ```
 
-未完整提供这些变量时，Windows 本地入口优先调用现有的 `%LOCALAPPDATA%/CodexElves/signing/android/Build-Release.ps1`，保留历史签名目录。该脚本不存在时，使用项目内的 `signing/android/Build-Release.ps1`，从同目录 `signing.json` 读取既有 keystore、别名、密码及本机 JDK、SDK 路径；显式传入的工具链参数优先。签名配置只在子 PowerShell 进程中加载，私钥与本机参数由 `.gitignore` 排除。
+未完整提供这些变量时，Windows 本地入口优先调用本机的 `%LOCALAPPDATA%/Elves/signing/android/Build-Release.ps1`。该脚本不存在时，使用项目内的 `signing/android/Build-Release.ps1`，从同目录 `signing.json` 读取既有 keystore、别名、密码及本机 JDK、SDK 路径；显式传入的工具链参数优先。签名配置只在子 PowerShell 进程中加载，私钥与本机参数由 `.gitignore` 排除。
 
 项目辅助入口只复用已配置的证书，配置缺失时明确失败，普通构建不能自动换证书或生成 Debug 包冒充正式包。用户明确授权更换签名后，新证书必须持久保存并供后续构建复用；新签名 APK 无法覆盖使用旧证书安装的版本，首次需要卸载旧版再安装，卸载会清除手机上的 App 本地数据。
 
@@ -124,8 +124,8 @@ Debug APK 仅用于本地验收和 PR 检查，不更新正式成功基线。应
 
 - 服务链接支持显式 `http://` 或 `https://` 根 Origin，可保留自定义端口；省略协议时默认 HTTPS。使用 frp 时，填写Elves 中已应用为主链路的固定公网地址及其映射端口。地址不能包含 userinfo、路径、query 或 fragment。
 - 原生登录只向当前 Origin 的 `/api/connect` 提交访问密钥；成功后立即清空输入，密钥输入框禁用 View 状态保存，不随 Activity 状态持久化明文密钥。
-- 设备会话使用服务返回的 `codex_elves_device` HttpOnly Cookie；原生会话状态保存当前 Origin 和 Cookie，并将 Cookie 写入主 WebView。
-- 内置浏览器运行在独立的 `:browser` Android 进程，WebView 数据目录后缀为 `codex-elves-browser`；它与主会话 WebView 不共享完整 Cookie、网页存储或缓存。打开浏览器时，主进程通过仅限同 UID 的 Binder 交付当前 Origin 和设备 Cookie；浏览器 CookieManager 将该 Cookie 写入对应 Origin，设置为 HttpOnly、`SameSite=Strict`，HTTPS 下附加 `Secure`，随后 flush 并回读确认。第三方 Cookie 保持关闭；授权身份变化会使旧浏览器授权失效。
+- 设备会话使用服务返回的 `elves_device` HttpOnly Cookie；原生会话状态保存当前 Origin 和 Cookie，并将 Cookie 写入主 WebView。
+- 内置浏览器运行在独立的 `:browser` Android 进程，WebView 数据目录后缀为 `elves-browser`；它与主会话 WebView 不共享完整 Cookie、网页存储或缓存。打开浏览器时，主进程通过仅限同 UID 的 Binder 交付当前 Origin 和设备 Cookie；浏览器 CookieManager 将该 Cookie 写入对应 Origin，设置为 HttpOnly、`SameSite=Strict`，HTTPS 下附加 `Secure`，随后 flush 并回读确认。第三方 Cookie 保持关闭；授权身份变化会使旧浏览器授权失效。
 - 浏览器中已批准的工作区 HTML 及其目录资源按[文件浏览约定](product-standards/core/product-behavior.md#正文文件引用右键菜单)由原生直接读取当前 Harness API，在独立虚拟 HTTPS 来源中渲染并使用独立存储。该来源不接收设备 Cookie，不能读取其他目录或调用会话/管理 API；真实 Harness 来源的 CSP 保持原有隔离，普通网页继续沿用既有网络路径。
 - 对严格匹配 `*.shares.zrok.io` 的 HTTPS Origin，原生层会在首次加载页面前写入仅限当前主机、有效期 7 天的 `zrok_interstitial=1` Cookie，并在应用回到前台时刷新；其他域名不会写入该 Cookie。
 - WebView 地址保持用户填写的 HTTP/HTTPS 服务 Origin。只有同源 GET 请求中、已校验清单列出的静态路径从本地资源返回；`/api/` 和 WebSocket 不从 APK 静态资源响应，继续走远程服务和已授权的通道规则。所选通道为 HTTP 时使用 `ws://`，为 HTTPS 时使用 `wss://`。

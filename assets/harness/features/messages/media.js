@@ -762,7 +762,7 @@ function refreshMarkdown() {
 }
 // Markdown 渲染库就绪后重新渲染已显示的消息。
 export function installMarkdownRefresh() {
-  window.addEventListener("codex-elves-markdown-ready", refreshMarkdown);
+  window.addEventListener("elves-markdown-ready", refreshMarkdown);
 }
 export function renderImageViewGroup(records, previous) {
   const groupRecords = Array.isArray(records) ? records : [records];

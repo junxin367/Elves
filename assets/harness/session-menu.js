@@ -96,7 +96,7 @@ export function mountSessionMenu({
   trigger.setAttribute("aria-controls", id);
   const androidContainer = () => typeof isAndroidContainer === "function"
     ? isAndroidContainer()
-    : typeof (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid)?.postMessage === "function";
+    : typeof globalThis.ElvesAndroid?.postMessage === "function";
   // 与 session-tools.js 保持一致：Android 容器（含横屏/平板宽屏）无桌面标签栏，会话菜单按移动端模式展示。
   const desktop = () => !globalThis.matchMedia?.("(max-width: 760px)").matches && !androidContainer();
   // 用户要求 PC 保持常驻展开；手机端从菜单进入子页面及返回同样保持展开，但点击主会话区域中菜单以外的位置应关闭。
@@ -1081,7 +1081,7 @@ export function mountSessionMenu({
     if (typeof globalThis.__ELVES_CLIENT__?.open === "function") return false;
     const android = typeof isAndroidContainer === "function"
       ? isAndroidContainer()
-      : typeof (globalThis.ElvesAndroid || globalThis.CodexElvesAndroid)?.postMessage === "function";
+      : typeof globalThis.ElvesAndroid?.postMessage === "function";
     if (android) return true;
     if (!desktop()) return true;
     return globalThis.matchMedia?.("(hover: none) and (pointer: coarse)")?.matches === true;

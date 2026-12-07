@@ -70,7 +70,7 @@
 - Harness 本机入口默认回环端口 `45223`，本地代理默认 `45221`，网页默认 `45222`。禁止远程监听占用本机或代理端口。远程关闭、只读、换密钥、撤销设备及公网变化不能影响 Elves 本机授权、执行或代理。
 - 本地代理由当前已启用供应商的开关控制；开关已开启时可随 Elves / Harness 启动，也可由独立代理管理器启动 `--proxy-service`，不能依赖远程会话或管理器窗口已开启。
 - 项目不再提供 Codex App 注入。禁止恢复 launcher、CDP、renderer 脚本、桌面桥接或其功能开关；允许通过独立原生 CLI / app-server 执行、只读解析项目元数据和检查会话占用。
-- 旧数据目录、已发布协议字段、设备 Cookie、Android applicationId 与签名材料可保留兼容名称，不作为当前产品名；升级清理旧程序和快捷方式，保留设置、历史、授权和缓存。
+- 产品名、Android `applicationId`（`com.junxin367.elves`）、协议字段、设备 Cookie（`elves_device`）、本地存储键及环境变量统一使用 `Elves` / `elves_*` / `ELVES_*` 命名，不保留旧品牌兼容字段；仅保留既有正式 Android 签名证书与历史发布/验收记录。升级清理旧程序和快捷方式，保留设置、历史、授权和缓存。
 - Windows 产物为 `target/release/elves.exe`、`target/release/elves-manager.exe`、`dist/windows/app/` 下的两个程序、`dist/windows/Elves-<version>-windows-x64-setup.exe` 和 Elves 客户端便携副本。
 - 历史发布与验收记录按当时事实保留，不批量重写历史。
 
@@ -91,7 +91,7 @@
 
 本地协议代理（默认回环端口 `45221`）定位为**纯 API 聚合与自动协议网关**（参考 Magpie 架构），必须遵守以下设计边界：
 
-- **配置主权彻底解耦**：本地代理与独立代理管理器（`elves-manager.exe`）**不得覆写或修改任何 CLI 配置文件**（包括 `~/.codex/config.toml`、`auth.json`、`codex-elves-model-catalog.json` 及 Claude `settings.json`）；各会话实例的 API 地址、Key 与模型目录统一由「设置 → 会话实例 → API 设置」独立维护。
+- **配置主权彻底解耦**：本地代理与独立代理管理器（`elves-manager.exe`）**不得覆写或修改任何 CLI 配置文件**（包括 `~/.codex/config.toml`、`auth.json`、`elves-model-catalog.json` 及 Claude `settings.json`）；各会话实例的 API 地址、Key 与模型目录统一由「设置 → 会话实例 → API 设置」独立维护。
 - **总开关与独立启停**：用户通过代理管理器的启用开关与“随 Elves 启动”策略控制本地代理生命周期；局域网代理开关仅放行局域网私网段访问模型代理端点。
 - **多协议统一入站**：端口 `45221` 同时接收 OpenAI `/v1/responses`、`/v1/chat/completions`、Anthropic `/v1/messages`（含 `/v1/messages/count_tokens`）与 `/v1/models`（及无 `/v1` 别名），以及 `/v1/responses` WebSocket，使 Codex 与 Claude 实例均可直接指向同一本地聚合网关。
 - **无模型列表、无逐模型显式协议表**：代理侧只维护极简上游渠道（名称、Base URL、API Key、启停、权重、可选 User-Agent 及一键协议探测结果）与聚合路由组（Failover / 会话粘性轮询 / 请求轮询 / 权重轮询）；按单一地址自动派生各协议基址（OpenAI `.../v1`、Anthropic 根路径、Gemini `.../v1beta`），后台静默缓存上游 `/v1/models` 辅助聚合选路，失败或模型不存在时在 Failover 路径自动顺延。
@@ -105,7 +105,7 @@
 
 ## Claude 实例测试规则
 
-- 测试 Claude 实例时，使用本项目的 `codex-elves-claude-test` 测试实例，并选择 `gpt 6.1 sol` 模型。
+- 测试 Claude 实例时，使用本项目的 `elves-claude-test` 测试实例，并选择 `gpt 6.1 sol` 模型。
 - 使用其他 Claude 实例复现测试时，默认选择 `haiku 5.5` 模型。
 
 ## Claude 官方信息获取约束

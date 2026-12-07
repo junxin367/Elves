@@ -114,7 +114,7 @@ function normalizeTargets(result, context) {
 
 function preferenceKey(context, root) {
   // 与原逻辑一致按目录记住首选应用；仅保存应用 ID，按当前服务 Origin、设备授权和目录隔离。
-  return `codex-elves-open-in-v1:${JSON.stringify([context.scope, root])}`;
+  return `elves-open-in-v1:${JSON.stringify([context.scope, root])}`;
 }
 function preferredTarget(context, result) {
   let preferred = "";
@@ -169,9 +169,9 @@ async function performWorkspaceOpenIn(context, chosen, owns, { rememberPreferenc
     // 顶部 Open in、会话与项目右键菜单共用持久回执；结果未知时仅核对同一请求，不能重复启动应用。
     // 文件与项目操作各自按身份隔离回执；会话目录操作保留既有存储键，结果未知时不能互相覆盖。
     operationKey = context.projectId
-      ? `codex-elves-open-in-request-v1:${JSON.stringify([context.scope, "project", context.projectId, chosen.target,
+      ? `elves-open-in-request-v1:${JSON.stringify([context.scope, "project", context.projectId, chosen.target,
         ...(context.path ? [context.path] : [])])}`
-      : `codex-elves-open-in-request-v1:${JSON.stringify([context.scope, context.threadId, chosen.target,
+      : `elves-open-in-request-v1:${JSON.stringify([context.scope, context.threadId, chosen.target,
         ...(context.path ? [context.path] : [])])}`;
     let requestId;
     try {

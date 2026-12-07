@@ -4,7 +4,7 @@ let appReadySent = false;
 export function announceAppReady() {
   if (appReadySent) return;
   appReadySent = true;
-  window.dispatchEvent(new Event("codex-elves-app-ready"));
+  window.dispatchEvent(new Event("elves-app-ready"));
 }
 export let messagesResizeObserver = null;
 export function setMessagesResizeObserver(value) { return messagesResizeObserver = value; }

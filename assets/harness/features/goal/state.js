@@ -83,7 +83,7 @@ export function syncGoalLiveTimer() {
   updateGoalDurationView(root, goal);
   if (goalLiveTimer == null) goalLiveTimer = setInterval(syncGoalLiveTimer, 1000);
 }
-const goalEditStorageKey = "codex-elves-goal-edit-pending";
+const goalEditStorageKey = "elves-goal-edit-pending";
 export const editableGoalStatuses = ["active", "paused", "blocked", "budgetLimited", "usageLimited"];
 export function validGoalEditPayload(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;

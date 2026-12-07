@@ -859,8 +859,8 @@ export function mountMobileSubagentsView(workspace, options) {
   panel.getBoundingClientRect?.();
   panel.classList.add("session-tools-visible");
   const nextRouteState = { ...(history.state || {}) };
-  delete nextRouteState.codexElvesTools;
-  delete nextRouteState.codexElvesFiles;
+  delete nextRouteState.elvesTools;
+  delete nextRouteState.elvesFiles;
   delete nextRouteState.elvesTaskView;
   nextRouteState[route] = { owner, parentThreadId };
   history.pushState(nextRouteState, "", location.href);
@@ -904,7 +904,7 @@ export function mountMobileSubagentsView(workspace, options) {
     // 保证随后点“返回”仍能无缝回到原列表整页（路由键与 related-state.js 的 relatedHistoryKey 保持一致）。
     // 同时校验 URL hash 与 related.threadId 一致，并在微任务兜底：若冒泡阶段 selectThread 未能进入详情，
     // 自动恢复或销毁并解除下层 sessionMenu 覆盖，防止永久死锁。
-    const related = event.state?.codexElvesRelatedSession;
+    const related = event.state?.elvesRelatedSession;
     const hashThreadId = currentHashThreadId();
     if (related?.kind === "subagent" && nonempty(related.threadId) && hashThreadId === related.threadId
         && (related.openedFromThreadId === parentThreadId || related.parentThreadId === parentThreadId)) {
@@ -973,7 +973,7 @@ export function mountMobileSubagentsView(workspace, options) {
     panel.remove();
     unlockWorkspace();
     window.removeEventListener("popstate", handlePopState, true);
-    window.removeEventListener("codex-elves-native-back", onNativeBack);
+    window.removeEventListener("elves-native-back", onNativeBack);
     document.removeEventListener("keydown", onKeyDown, true);
     // 非 popstate 被动销毁（切换会话、授权变化、拉宽等）同步清除当前历史路由键，防止残留无效路由项。
     if (history.state?.[route]?.owner === owner) {
@@ -989,7 +989,7 @@ export function mountMobileSubagentsView(workspace, options) {
   // 除保留独立监听器外，由 page-lifecycle.js 经 sessionTools.preparePopState(event) 在 selectThread 之前显式先调用 handlePopState 并按事件对象去重，
   // 确保 H2 -> H1 返回与 H1 -> H2 前进都在主会话切换前完成挂起/恢复（UI-008）。
   window.addEventListener("popstate", handlePopState, true);
-  window.addEventListener("codex-elves-native-back", onNativeBack);
+  window.addEventListener("elves-native-back", onNativeBack);
   document.addEventListener("keydown", onKeyDown, true);
 
   return {

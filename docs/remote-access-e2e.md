@@ -56,7 +56,7 @@
 
 ### 登录及写入前的两项门禁
 
-1. **先隔离浏览器授权，再登录测试服务。** 不同端口并不隔离同一主机下的Cookie。本产品使用 `codex_elves_device; Path=/`，在共享Chrome配置中登录另一个 `127.0.0.1` 或 `localhost` 端口，可能覆盖用户原入口的登录；临时服务退出也可能清除它。优先使用独立浏览器存储或仅属于本轮、且服务确实允许的访问主机名。必须复用主机名时，在登录前通过该浏览器支持的接口保存原Cookie及公开设备身份，确认能恢复后再继续；Cookie原值只放在本轮内存中，不写入报告、日志或源码。没有可核实的隔离或恢复方案就不执行登录。
+1. **先隔离浏览器授权，再登录测试服务。** 不同端口并不隔离同一主机下的Cookie。本产品使用 `elves_device; Path=/`，在共享Chrome配置中登录另一个 `127.0.0.1` 或 `localhost` 端口，可能覆盖用户原入口的登录；临时服务退出也可能清除它。优先使用独立浏览器存储或仅属于本轮、且服务确实允许的访问主机名。必须复用主机名时，在登录前通过该浏览器支持的接口保存原Cookie及公开设备身份，确认能恢复后再继续；Cookie原值只放在本轮内存中，不写入报告、日志或源码。没有可核实的隔离或恢复方案就不执行登录。
 2. **先确认实际加载资源，再写入。** 服务端文件与源码相同，不能证明页面执行了新版。必须记录同一浏览器Script请求、原始响应正文及摘要，并通过 `read.runtime_version`；新版Service Worker处于waiting时，按产品既有关闭重开流程启用，不能拿旧页面结果算新版通过。
 
 收尾先退出临时服务的测试授权，再恢复原Cookie；随后核对用户原入口的设备ID、权限和可访问状态。这里的环境恢复不能用于伪造登录成功、改写应用业务存储或替换业务响应。复用另一条既有授权只能记作“等价访问恢复”，不能报告原授权身份已恢复。仅关闭标签、只比较端口、只记录测试服务PID或只看到登录成功页面，都不能证明授权隔离。
@@ -271,7 +271,7 @@ Browser Use 自身可能产生 `Fetch.requestPaused(resourceType=Document)`。�
 - `evidencePaths`：原始版本 JSON 的引用数组；`records` 按上述 rawFacts 核对这些版本、origin/sourceFingerprint/capturedAt。
 - `sourceCommit` 可单独记录源码，不作为安装或运行证明。
 
-Android 需独立传 `androidExpected: {versionName,versionCode,apkSha256,certificateSha256,apk,manifest}`，apk/manifest 为有效文件引用。脚本读取更新清单并核对发布基准，再由设备驱动核对实际 installedApkSha256、签名和内置网页资产。包名为 `com.junxin367.codexelves`，Debug 包不算正式安装证据。
+Android 需独立传 `androidExpected: {versionName,versionCode,apkSha256,certificateSha256,apk,manifest}`，apk/manifest 为有效文件引用。脚本读取更新清单并核对发布基准，再由设备驱动核对实际 installedApkSha256、签名和内置网页资产。包名为 `com.junxin367.elves`，Debug 包不算正式安装证据。
 
 资源更新还需 `androidResourceUpdate: {manifest,resourceArchive,version,previousVersion,assetSha256,unavailableUpdateUrl}` 与获准真实测试更新服务。测试执行正常客户端更新和失败恢复；不擅自构建 APK、修改版本、生成发布标签或发布资源。没有合法可测的版本差异时明确阻塞。
 
@@ -336,7 +336,7 @@ PR 工作流的“远程会话回归证据校验测试”运行上述四组 Node
 
 ## 前后台连接诊断
 
-手机继续使用现有“发送日志”入口。电脑端接收报告位于状态目录的 `remote-client-diagnostics/`；同一状态目录的 `codex-elves.log` 记录服务端连接阶段。采集前核对两端资源版本和日志时间范围，保留“源码、安装包、已安装运行、真机验收”的区别。
+手机继续使用现有“发送日志”入口。电脑端接收报告位于状态目录的 `remote-client-diagnostics/`；同一状态目录的 `elves.log` 记录服务端连接阶段。采集前核对两端资源版本和日志时间范围，保留“源码、安装包、已安装运行、真机验收”的区别。
 
 - `page.lifecycle`：可见性、当前在线状态、浏览器事件来源 `isTrusted`、本次后台时长 `backgroundMs`。
 - `connection.state`、`stream.*`：连接状态变化、事件流建立/错误和实际重试等待。
