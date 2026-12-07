@@ -83,9 +83,10 @@ export function mountSessionMenu({
   const closeAction = contextActionButton("关闭会话", "closeCircle", true);
   const id = `session-related-menu-${++menuSequence}`;
   layer.hidden = true;
+  layer.inert = true;
   menu.id = id; menu.tabIndex = -1;
   menu.setAttribute("role", "menu"); menu.setAttribute("aria-label", "会话菜单");
-  actionMenu.hidden = true; actionMenu.setAttribute("aria-label", "侧边会话操作");
+  actionMenu.hidden = true; actionMenu.inert = true; actionMenu.setAttribute("aria-label", "侧边会话操作");
   actionList.setAttribute("role", "menu"); actionList.setAttribute("aria-label", "侧边会话操作");
   // 侧边复用同一重命名弹窗，旧命名保护通过显式“恢复自动命名”解除，不在读取列表时自动清除。
   renameAction.hidden = typeof renameSideThread !== "function";
@@ -164,7 +165,7 @@ export function mountSessionMenu({
       if (previous && opened) previous.scrollTop = menu.scrollTop;
       owner = next.owner; cached = entries.get(owner)?.snapshot || null; message = "";
       times.length = 0; mutationButtons.clear();
-      if (opened) close(false, authorizationChanged);
+      if (opened) close(false, authorizationChanged, { immediate: authorizationChanged });
       menu.replaceChildren();
       const domCache = menu._sessionMenuCache;
       if (domCache) {
@@ -273,18 +274,22 @@ export function mountSessionMenu({
   function hideContext(restoreFocus = false) {
     const source = contextSource;
     const focusedInAction = !!actionMenu.contains?.(document.activeElement);
-    actionMenu.hidden = true; contextSource = null; contextItem = null; contextPosition = null;
+    actionMenu.hidden = true; actionMenu.inert = true; contextSource = null; contextItem = null; contextPosition = null;
     source?.setAttribute("aria-expanded", "false");
     if (restoreFocus && source?.isConnected && opened) source.focus();
     else if (focusedInAction && typeof document.activeElement?.blur === "function") document.activeElement.blur();
   }
-  function close(restoreFocus = false, force = false) {
+  function close(restoreFocus = false, force = false, { immediate = false } = {}) {
     // 两端普通工具操作、页面点击、切换会话和返回不自动关闭；图标及生命周期清理显式关闭。
     if (!force && pinned()) return;
     stopPositionTracking();
     if (!opened) { cancelPress(); return; }
     opened = false; suspended = false; renderPending = false; clearInterval(ticker); ticker = null; cancelPress(); hideContext();
     trigger.setAttribute("aria-expanded", "false");
+    // 鉴权/设备切换强关须立刻清屏防旧鉴权数据残留或淡出期间内容塌陷空白；普通关闭走 120ms 淡出且立即置 inert 防误点。
+    if (immediate) layer.classList?.add("ui-menu-no-exit");
+    else layer.classList?.remove("ui-menu-no-exit");
+    layer.inert = true;
     if (layer.hasAttribute("popover")) {
       try { layer.hidePopover(); } catch {}
     }
@@ -302,11 +307,13 @@ export function mountSessionMenu({
     }
     layer.classList.add("session-related-menu-suspended");
     layer.hidden = true;
+    layer.inert = true;
   }
   function resume({ focus = true } = {}) {
     if (!opened || !suspended) return;
     suspended = false;
-    layer.classList.remove("session-related-menu-suspended");
+    layer.classList.remove("session-related-menu-suspended", "ui-menu-no-exit");
+    layer.inert = covered;
     layer.hidden = false;
     (trigger.closest("dialog") || document.body).append(layer);
     if (layer.hasAttribute("popover")) {
@@ -488,7 +495,7 @@ export function mountSessionMenu({
     return backgroundGroup;
   }
   function invoke(callback, args, expected, mutation = false, onSuccess, { keepMenu = false } = {}) {
-    if (!owns(expected) || mutation && !canMutate(context) || typeof callback !== "function") return;
+    if (!opened || suspended || !owns(expected) || mutation && !canMutate(context) || typeof callback !== "function") return;
     if (keepMenu && !pinned()) suspend(); else close();
     try {
       Promise.resolve(callback(...args)).then(() => {
@@ -853,8 +860,8 @@ export function mountSessionMenu({
     const next = value === true;
     if (covered === next) return;
     covered = next;
-    // 层级覆盖不关闭或隐藏菜单节点；inert 只阻止下层菜单接收点击、键盘及辅助技术焦点。
-    layer.inert = covered;
+    // 层级覆盖不关闭或隐藏菜单节点；inert 只阻止下层菜单（及已关闭淡出态菜单）接收点击、键盘及辅助技术焦点。
+    layer.inert = covered || !opened;
     if (covered) {
       const entry = entries.get(owner);
       if (entry && opened) entry.scrollTop = menu.scrollTop;
@@ -875,7 +882,7 @@ export function mountSessionMenu({
     // 操作子菜单也按行内偏移跟随，不能在主菜单移动后停留于旧的屏幕坐标。
     contextPosition = position ? { x: position.x - box.left, y: position.y - box.top } : null;
     button.setAttribute("aria-expanded", "true");
-    actionMenu.hidden = false; closeAction.disabled = false;
+    actionMenu.hidden = false; actionMenu.inert = false; closeAction.disabled = false;
     renameAction.disabled = typeof renameSideThread !== "function"; fit();
     if (opened && !actionMenu.hidden) (renameAction.hidden ? closeAction : renameAction).focus();
   }
@@ -986,7 +993,10 @@ export function mountSessionMenu({
     if (suspended) { resume(); return Promise.resolve(cached?.data || null); }
     if (opened) return refresh();
     try { beforeOpen?.(); } catch (error) { report(error); return Promise.resolve(null); }
-    const value = syncContext(); restore(entryFor(value)); opened = true; layer.hidden = false;
+    const value = syncContext(); restore(entryFor(value)); opened = true;
+    layer.classList?.remove("ui-menu-no-exit");
+    layer.inert = covered;
+    layer.hidden = false;
     (trigger.closest("dialog") || document.body).append(layer);
     render();
     if (!opened) return Promise.resolve(null);
@@ -1034,7 +1044,7 @@ export function mountSessionMenu({
   listen(renameAction, "click", event => {
     event.preventDefault(); event.stopPropagation();
     const item = contextItem, expected = owner;
-    if (!item || renameAction.disabled) return;
+    if (actionMenu.hidden || !item || renameAction.disabled) return;
     // 指针点击动作项不把焦点回推给侧边会话行；键盘激活（detail===0 且无 pointerType）保留回焦，与 ui/popup.js 一致。
     hideContext(!isPointerActionClick(event));
     invoke(renameSideThread, [item], expected, true);
@@ -1042,7 +1052,7 @@ export function mountSessionMenu({
   listen(closeAction, "click", event => {
     event.preventDefault(); event.stopPropagation();
     const item = contextItem, expected = owner;
-    if (!item || closeAction.disabled) return;
+    if (actionMenu.hidden || !item || closeAction.disabled) return;
     // PC 固定展开态下 close() 会直接短路，必须在弹出关闭确认框前收起右键操作菜单并复位 aria-expanded。
     hideContext(!isPointerActionClick(event));
     invoke(closeSideThread, [item], expected, true);

@@ -454,6 +454,7 @@ export function mountInstanceApiSettings({
   comboMenu.setAttribute("role", "listbox");
   comboMenu.setAttribute("aria-label", "选择实际请求模型");
   comboMenu.hidden = true;
+  comboMenu.inert = true;
   document.body.append(comboMenu);
 
   function setError(node, input, text) {
@@ -542,13 +543,30 @@ export function mountInstanceApiSettings({
     }
   }
 
+  let comboClearTimer = null;
+  function cancelComboClear() {
+    if (comboClearTimer) {
+      clearTimeout(comboClearTimer);
+      comboClearTimer = null;
+    }
+  }
   function closeComboMenu() {
     if (!activeMenu) return;
     activeMenu.input?.setAttribute("aria-expanded", "false");
     activeMenu.input?.removeAttribute("aria-activedescendant");
     activeMenu = null;
+    comboMenu.inert = true;
     comboMenu.hidden = true;
-    comboMenu.replaceChildren();
+    // 用户要求（OPT-002）：保留菜单内容 120ms 供 CSS allow-discrete 淡出呈现，动画结束后再清空条目；重开时立即取消清理。
+    cancelComboClear();
+    if (typeof window !== "undefined" && typeof getComputedStyle === "function" && typeof comboMenu.getAnimations === "function") {
+      comboClearTimer = setTimeout(() => {
+        comboClearTimer = null;
+        if (comboMenu.hidden && !activeMenu) comboMenu.replaceChildren();
+      }, 150);
+    } else {
+      comboMenu.replaceChildren();
+    }
   }
 
   function positionComboMenu(input) {
@@ -571,6 +589,7 @@ export function mountInstanceApiSettings({
 
   function renderComboMenu() {
     if (!activeMenu) return;
+    cancelComboClear();
     const { input, row, contextInput, aliasInput } = activeMenu;
     const query = input.value.trim().toLowerCase();
     const existing = new Set(modelChoices.map(item => item.model.toLowerCase()));
@@ -622,6 +641,7 @@ export function mountInstanceApiSettings({
       }
     }
     positionComboMenu(input);
+    comboMenu.inert = false;
     comboMenu.hidden = false;
     input.setAttribute("aria-expanded", "true");
   }
@@ -1142,6 +1162,7 @@ export function mountInstanceApiSettings({
     if (disposed) return;
     disposed = true;
     closeComboMenu();
+    cancelComboClear();
     comboMenu.remove();
     window.removeEventListener("resize", onWindowScrollOrResize);
     window.removeEventListener("scroll", onWindowScrollOrResize, true);

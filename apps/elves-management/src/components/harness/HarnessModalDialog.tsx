@@ -6,6 +6,7 @@ import * as React from "react";
 import { createPortal } from "react-dom";
 import { closeDateTimePicker } from "@harness-ui/datetime.js";
 import { bindDialogBackdropClose } from "@harness-ui/dialog.js";
+import { flushClosingMenus } from "@harness-ui/menu-parts.js";
 import { activePopup, closePopup } from "@harness-ui/popup.js";
 import { HarnessIconButton } from "./HarnessButton";
 
@@ -101,9 +102,10 @@ export function HarnessModalDialog({
   // 打开生命周期独立依赖 [open]，避免 closeOnBackdrop / closeOnEscape 变化导致重复捕获焦点或误删 modal-open。
   React.useEffect(() => {
     if (!open) return;
-    // 打开模态窗前主动清理残留的下拉与日期浮层，避免旧浮层滞留在弹窗之上。
-    closePopup(false);
-    closeDateTimePicker({ restoreFocus: false, revert: false });
+    // 打开模态窗前立即清理打开中及淡出中的 top-layer 下拉与日期浮层，避免旧 popover 在 120ms 内浮于普通文档流模态弹窗之上。
+    closePopup(false, { immediate: true });
+    closeDateTimePicker({ restoreFocus: false, revert: false, immediate: true });
+    flushClosingMenus();
 
     const backdrop = backdropRef.current;
     const panel = panelRef.current;

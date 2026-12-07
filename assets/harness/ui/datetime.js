@@ -4,6 +4,7 @@
 import { createButton } from "./button.js";
 import { button, element } from "./dom.js";
 import { icon } from "./icons.js";
+import { dismissMenuNode, flushClosingMenus } from "./menu-parts.js";
 import { activePopup, closePopup } from "./popup.js";
 import { menuHorizontalLeft } from "./position.js";
 import { selectControl, setSelectOptions } from "./select.js";
@@ -275,18 +276,23 @@ export function setDateTimePresets(node, presets = []) {
   return node;
 }
 
-export function closeDateTimePicker({ restoreFocus = false, revert = false } = {}) {
+export function closeDateTimePicker({ restoreFocus = false, revert = false, immediate = false } = {}) {
   if (!activeDateTimePicker) return;
   const current = activeDateTimePicker;
-  if (isDateTimeOwnedPopup(activePopup)) closePopup(false);
+  if (isDateTimeOwnedPopup(activePopup)) closePopup(false, { immediate });
   activeDateTimePicker = null;
   if (typeof current.cleanup === "function") current.cleanup();
   const state = pickerStates.get(current.trigger);
   syncExpandedState(current.trigger, state, false);
-  if (current.node.hasAttribute?.("popover") && current.node.matches?.(":popover-open")) {
-    current.node.hidePopover();
+  // 用户要求（OPT-002）：日期时间浮层与菜单组件统一使用 120ms 关闭淡出；逻辑态立即关闭，视觉节点淡出后卸载。
+  if (typeof dismissMenuNode === "function") {
+    dismissMenuNode(current.node, { immediate, trigger: current.trigger });
+  } else {
+    if (current.node.hasAttribute?.("popover") && current.node.matches?.(":popover-open")) {
+      current.node.hidePopover();
+    }
+    current.node.remove?.();
   }
-  current.node.remove?.();
   if (revert && state) {
     if (state.mode === "date-range") {
       const rangeChanged = state.startMs !== current.snapshotStartMs || state.endMs !== current.snapshotEndMs;
@@ -360,6 +366,7 @@ export function openDateTimePicker(trigger) {
     closeDateTimePicker({ restoreFocus: true, revert: false });
     return null;
   }
+  if (typeof flushClosingMenus === "function") flushClosingMenus(trigger);
   closeDateTimePicker({ restoreFocus: false, revert: false });
   closePopup(false);
 

@@ -6,7 +6,7 @@ import { element } from "./dom.js";
 import {
   createMenuButton, createMenuDescription, createMenuEmpty, createMenuGroup, createMenuGroupLabel,
   createMenuHelp, createMenuItem, createMenuSearch, createMenuSeparator, createMenuSurface,
-  createMenuTitle, shouldShowMenuSearch
+  createMenuTitle, dismissMenuNode, flushClosingMenus, shouldShowMenuSearch
 } from "./menu-parts.js";
 
 export let activePopup = null;
@@ -148,20 +148,25 @@ export function registerAppMenuCloser(close) { closeAppMenus = close; }
 // Select 选项的提交由 ui/select.js 在加载时注册；弹层只负责展示、搜索与键盘导航，不反向依赖 Select 实现。
 let commitSelection = (_trigger, _value) => false;
 export function registerSelectCommitter(commit) { commitSelection = commit; }
-export function closePopup(restoreFocus = false, { exceptTrigger = null } = {}) {
+export function closePopup(restoreFocus = false, { exceptTrigger = null, immediate = false } = {}) {
   if (typeof cancelPendingPopup === "function") cancelPendingPopup(exceptTrigger);
   if (!activePopup) return;
   if (activePopup.submenuTimer) clearTimeout(activePopup.submenuTimer);
-  if (activePopup.submenu) closePopupSubmenu();
+  if (activePopup.submenu) closePopupSubmenu(false, { immediate });
   const { node, trigger, dismiss, managesAria, restoreFocusOnClose } = activePopup;
   activePopup = null;
   if (managesAria) {
     trigger.setAttribute("aria-expanded", "false");
     trigger.removeAttribute("aria-controls");
   }
-  if (node.hasAttribute("popover") && node.matches(":popover-open")) node.hidePopover();
   dismiss?.remove();
-  node.remove();
+  // 用户要求（OPT-002）：菜单关闭统一呈现 120ms 淡出；逻辑态与焦点恢复立即完成，视觉节点淡出后回收。
+  if (typeof dismissMenuNode === "function") {
+    dismissMenuNode(node, { immediate, trigger });
+  } else {
+    if (node.hasAttribute("popover") && node.matches(":popover-open")) node.hidePopover();
+    node.remove();
+  }
   if (restoreFocus && restoreFocusOnClose !== false && trigger.isConnected && !trigger.disabled) trigger.focus();
 }
 function isPointerActivation(event) {
@@ -218,7 +223,8 @@ export function openPopup(trigger, {
 } = {}) {
   if (trigger.disabled || !trigger.isConnected || trigger.hidden
       || trigger.closest?.("[hidden]") || trigger.closest?.("[inert]")) return;
-  closePopup(false, { exceptTrigger: trigger }); closeAppMenus();
+  if (typeof flushClosingMenus === "function") flushClosingMenus(trigger);
+  closePopup(false, { exceptTrigger: trigger, immediate: activePopup?.trigger === trigger }); closeAppMenus();
   const node = createMenuSurface(`ui-popup${trigger.popupClassName ? ` ${trigger.popupClassName}` : ""}`);
   node.id = "active-popup";
   const selecting = !!trigger.selectOptions;
@@ -576,15 +582,20 @@ export function fitPopup() {
   if (activePopup.submenu) fitPopupSubmenu();
 }
 
-function closePopupSubmenu(restoreFocus = false) {
+function closePopupSubmenu(restoreFocus = false, { immediate = false } = {}) {
   const popup = activePopup, submenu = popup?.submenu;
   if (!submenu) return;
   clearTimeout(popup.submenuTimer); popup.submenu = null;
   submenu.controller?.abort();
   submenu.source.setAttribute("aria-expanded", "false");
   submenu.source.removeAttribute("aria-controls");
-  if (submenu.node.hasAttribute("popover") && submenu.node.matches(":popover-open")) submenu.node.hidePopover();
-  submenu.node.remove(); popup.node.classList.remove("has-submenu");
+  popup.node.classList.remove("has-submenu");
+  if (typeof dismissMenuNode === "function") {
+    dismissMenuNode(submenu.node, { immediate, trigger: submenu.source });
+  } else {
+    if (submenu.node.hasAttribute("popover") && submenu.node.matches(":popover-open")) submenu.node.hidePopover();
+    submenu.node.remove();
+  }
   if (restoreFocus && submenu.source.isConnected) submenu.source.focus({ preventScroll: true });
 }
 
@@ -599,7 +610,8 @@ function openPopupSubmenu(source, option, focus = false) {
     }
     return;
   }
-  if (popup.submenu) closePopupSubmenu();
+  if (popup.submenu) closePopupSubmenu(false, { immediate: true });
+  if (typeof flushClosingMenus === "function") flushClosingMenus(source);
   const node = createMenuSurface(`ui-popup popup-submenu${popup.trigger.popupClassName ? ` ${popup.trigger.popupClassName}` : ""}${option.submenuClassName ? ` ${option.submenuClassName}` : ""}`);
   node.id = `${popup.node.id}-submenu`; node.setAttribute("aria-label", option.label);
   const back = createMenuButton({ label: option.label, accessibleLabel: `返回，${option.label}`,

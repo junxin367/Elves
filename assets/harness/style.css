@@ -758,7 +758,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-confirm{flex-shrink:0}
 .ui-datetime-select-popup{font-variant-numeric:tabular-nums}
 @media(max-width:760px){.ui-datetime-body{flex-direction:column}.ui-datetime-presets{width:100%;flex-direction:row;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 12px;border-right:0;border-bottom:1px solid var(--line)}.ui-datetime-preset{width:auto;min-height:26px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);font-size:var(--control-font-size-sm)}.ui-datetime-content,.ui-datetime-calendar{width:min(326px,calc(100vw - 16px))}.ui-datetime-time-select{height:32px;min-height:32px}}
-@media(prefers-reduced-motion:reduce){.ui-datetime-popover,.ui-spinner,.ui-switch[aria-busy=true]::after{animation:none}.ui-switch,.ui-switch::after,.ui-checkbox,.ui-segmented-item{transition:none}}
+@media(prefers-reduced-motion:reduce){.ui-datetime-popover,.ui-menu-closing,.ui-spinner,.ui-switch[aria-busy=true]::after{animation:none!important}.ui-switch,.ui-switch::after,.ui-checkbox,.ui-segmented-item{transition:none}}
 /* @harness-shared-ui:end button-input-datetime */
 /* 用户要求全站加载与读取态遵循 DESIGN.md 第 26～31.1 / 49 / 101～102 条：
  * 1) 待加载区域使用与最终结构 1:1 等高的整行纯骨架（绝不在同一行混搭实字/实控件与骨架）；
@@ -1420,7 +1420,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
  * 浅色默认 0 10px 28px rgba(15,23,42,.12), 0 2px 6px rgba(15,23,42,.06)，
  * 深色由上方 :root:not([data-theme=light]) 与 :root[data-theme=dark] 覆写为 0 12px 32px rgba(0,0,0,.44), 0 2px 8px rgba(0,0,0,.28)，
  * 独立代理管理器 harness-bridge.css 保持同值同步核对。 */
-:root{--control-font-size-lg:14px;--control-font-size-md:13px;--control-font-size-sm:12px;--menu-font-size:13px;--menu-description-font-size:11px;--menu-search-font-size:12px;--menu-padding:4px;--menu-item-height:32px;--menu-item-padding-block:5px;--menu-item-padding-inline:10px;--menu-item-gap:8px;--menu-label-gap:4px;--menu-shadow:0 10px 28px rgba(15,23,42,.12),0 2px 6px rgba(15,23,42,.06)}
+:root{--control-font-size-lg:14px;--control-font-size-md:13px;--control-font-size-sm:12px;--menu-font-size:13px;--menu-description-font-size:11px;--menu-search-font-size:12px;--menu-padding:4px;--menu-item-height:32px;--menu-item-padding-block:5px;--menu-item-padding-inline:10px;--menu-item-gap:8px;--menu-label-gap:4px;--duration-menu-exit:120ms;--menu-shadow:0 10px 28px rgba(15,23,42,.12),0 2px 6px rgba(15,23,42,.06)}
 /* 用户要求同一菜单组内菜单项高度保持统一：无描述项可留空但不得缩小高度；
  * --menu-item-described-height 按当前菜单主字号（1.4 行高）、主副间距（4px）、说明字号（1.5 行高）与上下内边距（各 5px）动态同步。 */
 :root{--menu-item-described-height:calc(var(--menu-font-size) * 1.4 + var(--menu-label-gap) + var(--menu-description-font-size) * 1.5 + var(--menu-item-padding-block) * 2)}
@@ -1472,6 +1472,11 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .popup-header{display:flex;align-items:center;gap:var(--menu-item-gap);flex-shrink:0;min-width:0;border-bottom:1px solid var(--menu-divider,var(--line))}
 .popup-header>.popup-title{flex:1;min-width:0;padding-right:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .popup-header>.popup-help{flex-shrink:0;min-height:var(--menu-item-height);padding:var(--menu-item-padding-block) var(--menu-item-padding-inline) var(--menu-item-padding-block) 0;white-space:nowrap}
+/* 用户要求（OPT-002）：全部菜单组件及日期时间浮层关闭时统一呈现 120ms 淡出效果（--duration-menu-exit:120ms）；
+ * 动态卸载类浮层（.ui-popup、.popup-submenu、.ui-datetime-popover、.approval-split-menu）由 dismissMenuNode 挂载 .ui-menu-closing[data-menu-closing=true] 播放 120ms 淡出，
+ * 三重选择权重压过 .popup-submenu.ui-popup / .workspace-open-in-menu.ui-popup 的打开 animation:none，期间立即 pointer-events:none 不阻塞后续操作；
+ * 遵循 prefers-reduced-motion:reduce 立即关闭不等待动画。 */
+.ui-menu-closing.ui-menu-closing[data-menu-closing=true]{animation:menu-fade-out var(--duration-menu-exit,120ms) ease-out forwards;pointer-events:none}
 /* @harness-shared-ui:end popup-menu */
 /* 用户确认权限菜单按公共主文字/说明/搜索三档计算，图标 1em、选中仅勾选；入口尺寸及权限风险色保留。 */
 .composer-permissions-popup .popup-title{color:var(--muted)}
@@ -1642,6 +1647,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* @harness-shared-ui:start keyframes */
 @keyframes thread-spin{to{transform:rotate(360deg)}}
 @keyframes popup-appear{from{opacity:0}to{opacity:1}}
+@keyframes menu-fade-out{from{opacity:1}to{opacity:0}}
 @keyframes ui-pulse{50%{opacity:.9}}
 @keyframes ui-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 @keyframes ui-scanbar{0%{transform:translateX(-100%)}100%{transform:translateX(300%)}}
@@ -2950,7 +2956,14 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
  * 容器及分隔线上下留白复用 4px；大字号按公共菜单 1.4 行高自然撑高，标题操作图标、宽度、定位及层级行为保持各自规则。 */
 .session-related-menu-layer{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;background:transparent;color:var(--text);z-index:var(--layer-session-menu);overflow:visible}
 .session-related-menu-layer[hidden],.session-related-menu-context[hidden]{display:none}
+.session-related-menu-suspended,.ui-menu-no-exit{transition:none!important}
 .session-related-menu-suspended{display:none!important;pointer-events:none!important}
+/* 用户要求（OPT-002）：常驻复用 DOM 的 [hidden] 切换类菜单（输入区模型/斜杠菜单、会话菜单及侧边右键菜单、实例 API 模型下拉）
+ * 通过 allow-discrete 在 hidden=true 瞬间立即逻辑关闭并禁交互，视觉上保持原层平滑淡出 120ms（--duration-menu-exit），
+ * 旧版浏览器不支持 allow-discrete 时自动无损回退为立即隐藏。 */
+.composer-popover.ui-menu,.session-related-menu-layer,.session-related-menu-context,.instance-api-model-menu{opacity:1;transition:opacity var(--duration-menu-exit,120ms) ease-out,display var(--duration-menu-exit,120ms) allow-discrete,overlay var(--duration-menu-exit,120ms) allow-discrete}
+.composer-popover.ui-menu[hidden],.session-related-menu-layer[hidden],.session-related-menu-context[hidden],.instance-api-model-menu[hidden]{opacity:0;pointer-events:none}
+.session-related-menu-layer[hidden]>*{pointer-events:none}
 .session-related-menu-layer::backdrop{background:transparent}
 /* 会话菜单复用统一 --menu-shadow（方案 A 克制双层浮影），确保深色主题与背景图压盖正文气泡时层次清晰。 */
 .session-related-menu{position:fixed;inset:auto;display:block;width:300px;max-width:calc(100vw - 16px);max-height:var(--popup-max-height);min-width:0;margin:0;padding:var(--menu-padding);background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-popup,12px);box-shadow:var(--menu-shadow);overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:var(--menu-font-size);line-height:1.4;text-align:left}
@@ -3235,9 +3248,9 @@ body{font-weight:var(--ui-font-weight,400)}
 .settings-page-footer>.appearance-hint{flex:1 1 auto;min-width:0;margin:0;padding-block:9px;line-height:1.5;overflow-wrap:anywhere}
 .settings-page-footer>.appearance-hint:empty{display:none}
 .settings-page-footer>.appearance-action-buttons{flex-shrink:0;margin:0 0 0 auto}
-/* 手机和 PC 的固定菜单均不拦截页面点击，菜单自身仍可交互；点击正文或返回按钮不自动隐藏菜单。 */
+/* 手机和 PC 的固定菜单均不拦截页面点击，菜单自身仅在未隐藏时可交互，确保关闭 120ms 淡出期间不拦截点击；点击正文或返回按钮不自动隐藏菜单。 */
 .session-related-menu-layer.session-menu-pinned{pointer-events:none}
-.session-menu-pinned>.session-related-menu{pointer-events:auto}
+.session-related-menu-layer.session-menu-pinned:not([hidden])>.session-related-menu:not([hidden]){pointer-events:auto}
 @media(max-width:760px){
   .instruction-selectors{align-items:stretch;flex-wrap:wrap}
   .instruction-selector-field{flex:1 1 100%}

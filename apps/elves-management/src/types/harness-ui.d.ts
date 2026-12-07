@@ -311,7 +311,10 @@ declare module "@harness-ui/popup.js" {
   export const activePopup: ActiveHarnessPopup | null;
   export function openPopup(trigger: HTMLElement, options?: Record<string, unknown>): void;
   export function togglePopup(trigger: HTMLElement): void;
-  export function closePopup(restoreFocus?: boolean): void;
+  export function closePopup(
+    restoreFocus?: boolean,
+    options?: { exceptTrigger?: HTMLElement | null; immediate?: boolean },
+  ): void;
   export function renderPopup(): void;
   export function fitPopup(): void;
   export function registerAppMenuCloser(close: () => void): void;
@@ -320,6 +323,13 @@ declare module "@harness-ui/popup.js" {
 declare module "@harness-ui/menu-parts.js" {
   export const MODEL_MENU_MIN_WIDTH: number;
   export const MODEL_MENU_MAX_WIDTH: number;
+  export const COMPACT_CONTEXT_MENU_MIN_WIDTH: number;
+  export const MENU_EXIT_DURATION_MS: number;
+  export function dismissMenuNode(
+    node: HTMLElement | null | undefined,
+    options?: { immediate?: boolean; trigger?: HTMLElement | null; onFinish?: (() => void) | null },
+  ): void;
+  export function flushClosingMenus(trigger?: HTMLElement | null): void;
   export function configureModelMenuWidth<T extends HTMLElement>(trigger: T): T;
   export function shouldShowMenuSearch(
     mode?: "off" | "auto" | "on",
@@ -402,7 +412,11 @@ declare module "@harness-ui/datetime.js" {
   export function setDateTimeInvalid(node: HarnessDateTimeTrigger, invalid: boolean): HarnessDateTimeTrigger;
   export function setDateTimePresets(node: HarnessDateTimeTrigger, presets?: HarnessDateTimePreset[]): HarnessDateTimeTrigger;
   export function openDateTimePicker(trigger: HarnessDateTimeTrigger): HTMLElement | null;
-  export function closeDateTimePicker(options?: { restoreFocus?: boolean; revert?: boolean }): void;
+  export function closeDateTimePicker(options?: {
+    restoreFocus?: boolean;
+    revert?: boolean;
+    immediate?: boolean;
+  }): void;
   export function fitDateTimePicker(): void;
   export function isDateTimeOwnedPopup(popup?: unknown): boolean;
 }

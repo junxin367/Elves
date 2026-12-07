@@ -67,7 +67,7 @@ export function bindDialogBackdropClose(target, {
         || event.clientY < box.top || event.clientY > box.bottom;
     };
   const hasOpenPopup = () => (typeof activePopup !== "undefined" && Boolean(activePopup))
-    || Boolean(target.querySelector?.("#active-popup,.ui-popup"));
+    || Boolean(target.querySelector?.("#active-popup,.ui-popup:not(.ui-menu-closing)"));
   const isPrimaryLeftPointer = event => event?.isPrimary !== false
     && (event?.button == null || event.button === 0);
   const activePointers = new Set();

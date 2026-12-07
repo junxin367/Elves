@@ -4263,7 +4263,7 @@ test("UI-003 真实无头浏览器回归：全库指针态防误亮焦点框、�
       const iconBtn = box.querySelector(".ui-datetime-icon-btn");
       return {
         modality: document.documentElement.dataset.inputModality || "",
-        popoverOpen: !!document.querySelector(".ui-datetime-popover"),
+        popoverOpen: !!document.querySelector(".ui-datetime-popover:not(.ui-menu-closing)"),
         iconFocused: document.activeElement === iconBtn,
         iconOutline: getComputedStyle(iconBtn).outlineStyle,
         boxOutline: getComputedStyle(box).outlineStyle,
@@ -5021,6 +5021,385 @@ test("真实浏览器验证：主内容区独占缺省效果按 4:6 视觉重心
     assertRatio46("代理管理器整页初始态", managerMetrics);
 
     assert.equal(cdp.exceptions.length, 0, `4:6 缺省定位验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮层统一 120ms 关闭淡出、逻辑即时关闭、重开无残留且尊重减少动态", async (t) => {
+  const browserExe = await findChromiumExecutable();
+  if (!browserExe) {
+    t.skip("本机未检测到 Chromium/Chrome/Edge，跳过菜单 120ms 淡出真实浏览器验证");
+    return;
+  }
+
+  const harnessStyleCss = await readFile(path.join(repoRoot, "assets/harness/style.css"), "utf8");
+  const sharedBlocks = [];
+  const sharedPattern = /\/\*\s*@harness-shared-ui:start\s+([a-z0-9-]+)\s*\*\/([\s\S]*?)\/\*\s*@harness-shared-ui:end\s+\1\s*\*\//g;
+  let sharedMatch;
+  while ((sharedMatch = sharedPattern.exec(harnessStyleCss)) !== null) {
+    sharedBlocks.push(sharedMatch[2].trim());
+  }
+  const extractedSharedCss = `${sharedBlocks.join("\n\n")}\n`;
+
+  const html = `<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <title>OPT-002 Menu 120ms Fade-Out Test</title>
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); }
+    #host { padding: 32px; display: flex; gap: 16px; align-items: flex-start; }
+  </style>
+</head>
+<body>
+  <div id="host">
+    <button id="popup-trigger" type="button" class="ui-button ui-button--secondary ui-button--md">打开菜单</button>
+    <div id="dt-slot"></div>
+    <div id="model-menu" class="composer-popover ui-menu model-settings" popover="manual" hidden style="left:40px;top:120px;bottom:auto;width:220px;height:120px">模型菜单</div>
+    <div id="skill-menu" class="composer-popover ui-menu skill-menu" hidden style="left:280px;top:120px;bottom:auto;width:220px;height:120px">斜杠菜单</div>
+    <div id="session-layer" class="session-related-menu-layer session-menu-pinned" popover="manual" hidden>
+      <div id="session-card" class="session-related-menu" style="left:40px;top:260px;height:120px">会话菜单</div>
+      <div id="session-context" class="ui-menu session-related-menu session-related-menu-context thread-row-popup" hidden style="left:360px;top:260px;height:80px">右键</div>
+    </div>
+    <div id="api-menu" class="instance-api-model-menu" hidden style="left:520px;top:120px;width:200px;height:100px">API 模型</div>
+  </div>
+  <script type="module">
+    import { openPopup, closePopup, activePopup } from "/ui/popup.js";
+    import { createDateTimePicker, openDateTimePicker, closeDateTimePicker } from "/ui/datetime.js";
+    import { dismissMenuNode, flushClosingMenus } from "/ui/menu-parts.js";
+
+    const popupTrigger = document.getElementById("popup-trigger");
+    popupTrigger.menuOptions = [
+      { value: "one", label: "选项一", action: () => {} },
+      { value: "more", label: "子菜单", submenu: [{ value: "sub1", label: "子项一", action: () => {} }] },
+    ];
+    const dtTrigger = createDateTimePicker({ mode: "datetime", triggerMode: "icon" });
+    document.getElementById("dt-slot").append(dtTrigger);
+
+    window.__opt002 = {
+      openPopup: () => openPopup(popupTrigger),
+      closePopup: (immediate = false) => closePopup(true, { immediate }),
+      flushClosing: () => flushClosingMenus(),
+      hasActivePopup: () => Boolean(activePopup),
+      openDateTime: () => openDateTimePicker(dtTrigger),
+      closeDateTime: () => closeDateTimePicker({ restoreFocus: true }),
+      openApprovalSplit: () => {
+        const node = document.createElement("div");
+        node.className = "approval-split-menu";
+        node.textContent = "始终允许";
+        node.style.left = "40px";
+        node.style.top = "420px";
+        document.body.append(node);
+        return node;
+      },
+      closeApprovalSplit: (node) => dismissMenuNode(node),
+    };
+    window.__opt002Ready = true;
+  </script>
+</body>
+</html>`;
+
+  const managerHtml = `<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <title>OPT-002 Manager Shared Fade-Out Test</title>
+  <link rel="stylesheet" href="/manager-shared.css">
+</head>
+<body>
+  <button id="mgr-trigger" type="button">触发</button>
+  <script type="module">
+    import { openPopup, closePopup } from "/ui/popup.js";
+    const t = document.getElementById("mgr-trigger");
+    t.menuOptions = [{ value: "a", label: "渠道 A", action: () => {} }];
+    window.__mgr = { open: () => openPopup(t), close: () => closePopup(false) };
+    window.__mgrReady = true;
+  </script>
+</body>
+</html>`;
+
+  const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+    if (urlPath === "/" || urlPath === "/opt002.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(html);
+      return;
+    }
+    if (urlPath === "/manager.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(managerHtml);
+      return;
+    }
+    if (urlPath === "/manager-shared.css") {
+      res.writeHead(200, { "content-type": "text/css; charset=utf-8" });
+      res.end(extractedSharedCss);
+      return;
+    }
+    const safeRel = path.normalize(urlPath.replace(/^\/+/, ""));
+    if (!safeRel || safeRel.startsWith("..")) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    const filePath = path.join(repoRoot, "assets/harness", safeRel);
+    try {
+      const content = await readFile(filePath);
+      const ext = path.extname(filePath).toLowerCase();
+      const mime = ext === ".css" ? "text/css; charset=utf-8"
+        : ext === ".js" ? "text/javascript; charset=utf-8"
+        : "application/octet-stream";
+      res.writeHead(200, { "content-type": mime });
+      res.end(content);
+    } catch {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const browser = await launchHeadlessBrowser(browserExe);
+  const { cdp } = browser;
+
+  const waitUntil = async (expr, timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await cdp.eval(expr)) return true;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    return Boolean(await cdp.eval(expr));
+  };
+
+  try {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200, height: 800, deviceScaleFactor: 1, mobile: false,
+    });
+    await cdp.send("Page.navigate", { url: `${baseUrl}/opt002.html` });
+    assert.equal(await waitUntil(`window.__opt002Ready === true`), true,
+      `OPT-002 测试页应加载成功：${cdp.exceptions.join(" | ")}`);
+
+    // 1. 通用弹层 .ui-popup：关闭瞬间 #active-popup 归零且 pointer-events:none，中段 0<opacity<1 且时长 0.12s，180ms 后彻底移除
+    const popupCheck = await cdp.eval(`(async () => {
+      window.__opt002.openPopup();
+      await new Promise(r => setTimeout(r, 230));
+      const beforeId = Boolean(document.getElementById("active-popup"));
+      window.__opt002.closePopup();
+      const immediate = {
+        activePopup: window.__opt002.hasActivePopup(),
+        byId: Boolean(document.getElementById("active-popup")),
+        closingNodes: document.querySelectorAll(".ui-popup.ui-menu-closing").length,
+        animName: getComputedStyle(document.querySelector(".ui-popup.ui-menu-closing")).animationName,
+        animDur: getComputedStyle(document.querySelector(".ui-popup.ui-menu-closing")).animationDuration,
+        pe: getComputedStyle(document.querySelector(".ui-popup.ui-menu-closing")).pointerEvents,
+        ariaHidden: document.querySelector(".ui-popup.ui-menu-closing").getAttribute("aria-hidden"),
+      };
+      await new Promise(r => setTimeout(r, 50));
+      const midEl = document.querySelector(".ui-popup.ui-menu-closing");
+      const midOpacity = midEl ? Number(getComputedStyle(midEl).opacity) : -1;
+      await new Promise(r => setTimeout(r, 150));
+      const afterNodes = document.querySelectorAll(".ui-popup").length;
+      return { beforeId, immediate, midOpacity, afterNodes };
+    })()`);
+    assert.equal(popupCheck.beforeId, true);
+    assert.equal(popupCheck.immediate.activePopup, false, "关闭瞬间逻辑态 activePopup 应立即清空");
+    assert.equal(popupCheck.immediate.byId, false, "关闭瞬间 #active-popup id 应立即剥离");
+    assert.equal(popupCheck.immediate.closingNodes, 1);
+    assert.equal(popupCheck.immediate.animName, "menu-fade-out");
+    assert.equal(popupCheck.immediate.animDur, "0.12s");
+    assert.equal(popupCheck.immediate.pe, "none");
+    assert.equal(popupCheck.immediate.ariaHidden, "true");
+    assert.ok(popupCheck.midOpacity > 0 && popupCheck.midOpacity < 1,
+      `.ui-popup 淡出中段应处于半透明状态，实际 opacity=${popupCheck.midOpacity}`);
+    assert.equal(popupCheck.afterNodes, 0, "120ms 淡出结束后 .ui-popup 必须彻底卸载");
+
+    // 2. 淡出中途快速重开同一触发器：旧节点立即清理，仅存在 1 个可用新弹窗
+    const rapidReopen = await cdp.eval(`(async () => {
+      window.__opt002.openPopup();
+      await new Promise(r => setTimeout(r, 30));
+      window.__opt002.closePopup();
+      await new Promise(r => setTimeout(r, 30));
+      window.__opt002.openPopup();
+      const count = document.querySelectorAll(".ui-popup").length;
+      const hasActive = Boolean(document.getElementById("active-popup"));
+      window.__opt002.closePopup();
+      await new Promise(r => setTimeout(r, 180));
+      return { count, hasActive, finalCount: document.querySelectorAll(".ui-popup").length };
+    })()`);
+    assert.equal(rapidReopen.count, 1, "淡出中途重开同触发器不得残留双层菜单");
+    assert.equal(rapidReopen.hasActive, true);
+    assert.equal(rapidReopen.finalCount, 0);
+
+    // 2b. 二级子菜单 .popup-submenu 独立关闭与随父关闭均具备 0.12s 淡出，且模态弹窗打开前的 flushClosing 立即清屏
+    const submenuAndFlush = await cdp.eval(`(async () => {
+      window.__opt002.openPopup();
+      await new Promise(r => setTimeout(r, 30));
+      const moreBtn = [...document.querySelectorAll("#active-popup button")].find(b => b.textContent.includes("子菜单"));
+      moreBtn.click();
+      const subBefore = Boolean(document.querySelector(".popup-submenu"));
+      // 独立关闭子菜单（Esc）
+      const subNode = document.querySelector(".popup-submenu");
+      subNode.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      const subClosing = document.querySelector(".popup-submenu.ui-menu-closing");
+      const subDur = subClosing ? getComputedStyle(subClosing).animationDuration : "";
+      await new Promise(r => setTimeout(r, 45));
+      const subMid = subClosing ? Number(getComputedStyle(subClosing).opacity) : -1;
+      await new Promise(r => setTimeout(r, 150));
+      const subAfter = document.querySelectorAll(".popup-submenu").length;
+      const parentStillOpen = Boolean(document.getElementById("active-popup"));
+
+      // 再次打开子菜单后，关闭父菜单并在淡出途中模拟模态窗打开 flushClosing
+      moreBtn.click();
+      window.__opt002.closePopup(false);
+      const closingBoth = document.querySelectorAll(".ui-popup.ui-menu-closing").length;
+      window.__opt002.flushClosing();
+      const afterFlush = document.querySelectorAll(".ui-popup").length;
+      return { subBefore, subDur, subMid, subAfter, parentStillOpen, closingBoth, afterFlush };
+    })()`);
+    assert.equal(submenuAndFlush.subBefore, true);
+    assert.equal(submenuAndFlush.subDur, "0.12s", "二级子菜单关闭淡出时长应为 0.12s");
+    assert.ok(submenuAndFlush.subMid > 0 && submenuAndFlush.subMid < 1, `二级子菜单淡出中段应半透明，实际=${submenuAndFlush.subMid}`);
+    assert.equal(submenuAndFlush.subAfter, 0);
+    assert.equal(submenuAndFlush.parentStillOpen, true);
+    assert.equal(submenuAndFlush.closingBoth, 2, "关闭父菜单时父子菜单应同步进入淡出态");
+    assert.equal(submenuAndFlush.afterFlush, 0, "模态弹窗打开前 flushClosingMenus 必须立刻清理所有淡出中的 top-layer 浮层");
+
+    // 3. 日期时间浮层 .ui-datetime-popover 与审批拆分菜单 .approval-split-menu 同样 0.12s 淡出并干净移除
+    const dtAndSplit = await cdp.eval(`(async () => {
+      window.__opt002.openDateTime();
+      await new Promise(r => setTimeout(r, 230));
+      window.__opt002.closeDateTime();
+      const dtClosing = document.querySelector(".ui-datetime-popover.ui-menu-closing");
+      const dtDur = dtClosing ? getComputedStyle(dtClosing).animationDuration : "";
+      const dtPe = dtClosing ? getComputedStyle(dtClosing).pointerEvents : "";
+      await new Promise(r => setTimeout(r, 45));
+      const dtMid = dtClosing ? Number(getComputedStyle(dtClosing).opacity) : -1;
+      await new Promise(r => setTimeout(r, 150));
+      const dtAfter = document.querySelectorAll(".ui-datetime-popover").length;
+
+      const splitNode = window.__opt002.openApprovalSplit();
+      window.__opt002.closeApprovalSplit(splitNode);
+      const splitDur = getComputedStyle(splitNode).animationDuration;
+      await new Promise(r => setTimeout(r, 45));
+      const splitMid = Number(getComputedStyle(splitNode).opacity);
+      await new Promise(r => setTimeout(r, 150));
+      const splitAfter = document.querySelectorAll(".approval-split-menu").length;
+
+      return { dtDur, dtPe, dtMid, dtAfter, splitDur, splitMid, splitAfter };
+    })()`);
+    assert.equal(dtAndSplit.dtDur, "0.12s");
+    assert.equal(dtAndSplit.dtPe, "none");
+    assert.ok(dtAndSplit.dtMid > 0 && dtAndSplit.dtMid < 1, `日期浮层淡出中段应半透明，实际=${dtAndSplit.dtMid}`);
+    assert.equal(dtAndSplit.dtAfter, 0);
+    assert.equal(dtAndSplit.splitDur, "0.12s");
+    assert.ok(dtAndSplit.splitMid > 0 && dtAndSplit.splitMid < 1, `审批拆分菜单淡出中段应半透明，实际=${dtAndSplit.splitMid}`);
+    assert.equal(dtAndSplit.splitAfter, 0);
+
+    // 4. 常驻 [hidden] 菜单（model-settings、skill-menu、session-related-menu-layer、session-related-menu-context、instance-api-model-menu）
+    const hiddenMenus = await cdp.eval(`(async () => {
+      const m = document.getElementById("model-menu");
+      const s = document.getElementById("skill-menu");
+      const l = document.getElementById("session-layer");
+      const card = document.getElementById("session-card");
+      const c = document.getElementById("session-context");
+      const a = document.getElementById("api-menu");
+      m.hidden = false; m.showPopover();
+      s.hidden = false;
+      l.hidden = false; l.showPopover();
+      c.hidden = false;
+      a.hidden = false;
+      await new Promise(r => setTimeout(r, 230));
+      const openPe = { cardPe: getComputedStyle(card).pointerEvents, ctxPe: getComputedStyle(c).pointerEvents };
+      // 先单独隐藏右键子菜单 c，确认在 pinned 展开态下 c 立即变为 pointer-events:none 而主卡片仍可点击
+      c.hidden = true;
+      const ctxOnlyHiddenPe = { cardPe: getComputedStyle(card).pointerEvents, ctxPe: getComputedStyle(c).pointerEvents };
+      // 再关闭主会话菜单及其他常驻菜单
+      m.hidePopover(); m.hidden = true;
+      s.hidden = true;
+      l.hidePopover(); l.hidden = true;
+      a.hidden = true;
+      await new Promise(r => setTimeout(r, 45));
+      const mid = {
+        mHidden: m.hidden, mOp: Number(getComputedStyle(m).opacity), mPe: getComputedStyle(m).pointerEvents,
+        sHidden: s.hidden, sOp: Number(getComputedStyle(s).opacity), sPe: getComputedStyle(s).pointerEvents,
+        lHidden: l.hidden, lOp: Number(getComputedStyle(l).opacity), lPe: getComputedStyle(l).pointerEvents,
+        cardPe: getComputedStyle(card).pointerEvents,
+        cHidden: c.hidden, cOp: Number(getComputedStyle(c).opacity), cPe: getComputedStyle(c).pointerEvents,
+        aHidden: a.hidden, aOp: Number(getComputedStyle(a).opacity), aPe: getComputedStyle(a).pointerEvents,
+      };
+      await new Promise(r => setTimeout(r, 140));
+      const end = {
+        mDisp: getComputedStyle(m).display,
+        sDisp: getComputedStyle(s).display,
+        lDisp: getComputedStyle(l).display,
+        cDisp: getComputedStyle(c).display,
+        aDisp: getComputedStyle(a).display,
+      };
+      return { openPe, ctxOnlyHiddenPe, mid, end };
+    })()`);
+    assert.equal(hiddenMenus.openPe.cardPe, "auto");
+    assert.equal(hiddenMenus.openPe.ctxPe, "auto");
+    assert.equal(hiddenMenus.ctxOnlyHiddenPe.cardPe, "auto");
+    assert.equal(hiddenMenus.ctxOnlyHiddenPe.ctxPe, "none", "pinned 状态下单独关闭内部右键菜单时，淡出期其 pointer-events 必须立即为 none");
+    assert.equal(hiddenMenus.mid.cardPe, "none", "pinned 会话菜单关闭淡出期间，内部 .session-related-menu 卡片的 pointer-events 必须立即为 none");
+    for (const [key, label] of [
+      ["m", "模型菜单"], ["s", "斜杠菜单"], ["l", "会话菜单"], ["c", "会话右键菜单"], ["a", "实例 API 模型下拉"],
+    ]) {
+      assert.equal(hiddenMenus.mid[`${key}Hidden`], true, `${label} 关闭瞬间 hidden 必须立即为 true`);
+      assert.equal(hiddenMenus.mid[`${key}Pe`], "none", `${label} 淡出期间 pointer-events 必须为 none`);
+      assert.ok(hiddenMenus.mid[`${key}Op`] > 0 && hiddenMenus.mid[`${key}Op`] < 1,
+        `${label} 45ms 中段应处于淡出态，实际 opacity=${hiddenMenus.mid[`${key}Op`]}`);
+      assert.equal(hiddenMenus.end[`${key}Disp`], "none", `${label} 120ms 淡出后必须回到 display:none`);
+    }
+
+    // 5. prefers-reduced-motion: reduce 下动态与常驻菜单均立即关闭不等待 120ms
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    const reducedCheck = await cdp.eval(`(() => {
+      window.__opt002.openPopup();
+      window.__opt002.closePopup();
+      const s = document.getElementById("skill-menu");
+      s.hidden = false;
+      s.hidden = true;
+      const l = document.getElementById("session-layer");
+      l.hidden = false; l.showPopover();
+      l.hidePopover(); l.hidden = true;
+      return {
+        popupCount: document.querySelectorAll(".ui-popup").length,
+        skillDisp: getComputedStyle(s).display,
+        sessionDisp: getComputedStyle(l).display,
+      };
+    })()`);
+    assert.equal(reducedCheck.popupCount, 0, "prefers-reduced-motion:reduce 下关闭动态菜单必须立即卸载");
+    assert.equal(reducedCheck.skillDisp, "none", "prefers-reduced-motion:reduce 下关闭斜杠菜单必须立即 display:none");
+    assert.equal(reducedCheck.sessionDisp, "none", "prefers-reduced-motion:reduce 下关闭会话菜单必须立即 display:none");
+
+    // 6. 独立代理管理器共享样式区块（@harness-shared-ui）同样具备 0.12s 淡出
+    await cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "no-preference" }],
+    });
+    await cdp.send("Page.navigate", { url: `${baseUrl}/manager.html` });
+    assert.equal(await waitUntil(`window.__mgrReady === true`), true);
+    const mgrCheck = await cdp.eval(`(async () => {
+      window.__mgr.open();
+      await new Promise(r => setTimeout(r, 230));
+      window.__mgr.close();
+      const closing = document.querySelector(".ui-popup.ui-menu-closing");
+      const dur = closing ? getComputedStyle(closing).animationDuration : "";
+      await new Promise(r => setTimeout(r, 45));
+      const midOp = closing ? Number(getComputedStyle(closing).opacity) : -1;
+      await new Promise(r => setTimeout(r, 150));
+      return { dur, midOp, after: document.querySelectorAll(".ui-popup").length };
+    })()`);
+    assert.equal(mgrCheck.dur, "0.12s", "代理管理器共享样式区块中的菜单淡出时长应为 0.12s");
+    assert.ok(mgrCheck.midOp > 0 && mgrCheck.midOp < 1, `代理管理器菜单淡出中段应半透明，实际=${mgrCheck.midOp}`);
+    assert.equal(mgrCheck.after, 0);
+
+    assert.equal(cdp.exceptions.length, 0, `OPT-002 真实浏览器验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

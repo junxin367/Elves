@@ -8,6 +8,7 @@ import {
 } from "../core/overlay-coordinator.js";
 import { element } from "../ui/dom.js";
 import { icon } from "../ui/icons.js";
+import { dismissMenuNode, flushClosingMenus } from "../ui/menu-parts.js";
 import { closePopup } from "../ui/popup.js";
 
 const DECK_STATES = new WeakMap();
@@ -682,10 +683,14 @@ function enhanceApprovalSplitActions(root, state, card, request) {
       close({ restoreFocus: true });
     };
 
-    const close = ({ restoreFocus = false } = {}) => {
+    const close = ({ restoreFocus = false, immediate = false } = {}) => {
       if (closed) return;
       closed = true;
-      node.remove();
+      if (!isSheet && typeof dismissMenuNode === "function") {
+        dismissMenuNode(node, { immediate, trigger });
+      } else {
+        node.remove();
+      }
       if (!isSheet) caretBtn.setAttribute("aria-expanded", "false");
       if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
         document.removeEventListener("pointerdown", onOutsidePointer, true);
@@ -702,6 +707,7 @@ function enhanceApprovalSplitActions(root, state, card, request) {
       }
     };
 
+    if (!isSheet && typeof flushClosingMenus === "function") flushClosingMenus(trigger);
     (document.body || root).append(node);
     if (!isSheet) {
       caretBtn.setAttribute("aria-expanded", "true");

@@ -10,6 +10,93 @@ export const MODEL_MENU_MAX_WIDTH = 350;
 // 用户选定右键/复制菜单方案 B：紧凑上下文菜单统一按内容自适应（width: max-content），
 // 最小下限收口至 112px（替代原先零散的 172px / 200px / 240px / 180px 硬编码宽度），避免短文案右侧留白过宽。
 export const COMPACT_CONTEXT_MENU_MIN_WIDTH = 112;
+// 用户要求（OPT-002）：菜单及日期时间浮层关闭时统一淡出 120ms，与 style.css --duration-menu-exit 保持同步。
+export const MENU_EXIT_DURATION_MS = 120;
+
+const closingMenuEntries = new Set();
+
+function canFadeOutMenuNode(node) {
+  if (!node || !node.isConnected) return false;
+  if (typeof window === "undefined" || typeof getComputedStyle !== "function") return false;
+  if (typeof node.addEventListener !== "function" || typeof node.getAnimations !== "function") return false;
+  if (typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)")?.matches) {
+    return false;
+  }
+  return true;
+}
+
+export function flushClosingMenus(trigger = null) {
+  for (const entry of [...closingMenuEntries]) {
+    if (!trigger || entry.trigger === trigger) entry.finish();
+  }
+}
+
+// 用户要求（OPT-002）：动态卸载类菜单与日期时间浮层关闭时统一播放 120ms 淡出（MENU_EXIT_DURATION_MS）；
+// 关闭瞬间立即移除 id、设置 aria-hidden/inert 与 .ui-menu-closing（pointer-events:none），确保逻辑态立刻关闭且不挡点击；
+// 仅保留视觉节点（含 top-layer popover）淡出 120ms 后执行 hidePopover() 与 remove()，Node 虚拟 DOM 或减少动态模式下立即卸载。
+export function dismissMenuNode(node, { immediate = false, trigger = null, onFinish = null } = {}) {
+  if (!node) {
+    onFinish?.();
+    return;
+  }
+  if (node.dataset?.menuClosing === "true" || node.getAttribute?.("data-menu-closing") === "true") return;
+  let timer = null;
+  let finished = false;
+  const entry = { trigger, finish: () => finalize() };
+  const onAnimationEnd = event => {
+    if (event?.target && event.target !== node) return;
+    if (event?.animationName && event.animationName !== "menu-fade-out") return;
+    finalize();
+  };
+  const finalize = () => {
+    if (finished) return;
+    finished = true;
+    closingMenuEntries.delete(entry);
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (typeof node.removeEventListener === "function") {
+      node.removeEventListener("animationend", onAnimationEnd);
+      node.removeEventListener("animationcancel", onAnimationEnd);
+    }
+    try {
+      if (node.hasAttribute?.("popover") && node.matches?.(":popover-open")) node.hidePopover();
+    } catch {}
+    node.remove?.();
+    onFinish?.();
+  };
+
+  node.removeAttribute?.("id");
+  node.setAttribute?.("aria-hidden", "true");
+  try { node.inert = true; } catch {}
+  if ("onkeydown" in node) node.onkeydown = null;
+  if ("onpointerdown" in node) node.onpointerdown = null;
+  if ("onmousedown" in node) node.onmousedown = null;
+  if ("onpointerenter" in node) node.onpointerenter = null;
+  if ("onclick" in node) node.onclick = null;
+
+  if (immediate || !canFadeOutMenuNode(node)) {
+    finalize();
+    return;
+  }
+
+  node.classList?.add("ui-menu-closing");
+  if (node.dataset) node.dataset.menuClosing = "true";
+  else node.setAttribute?.("data-menu-closing", "true");
+
+  const style = getComputedStyle(node);
+  const durSec = parseFloat(style?.animationDuration || "0");
+  if (!Number.isFinite(durSec) || durSec <= 0 || style?.animationName === "none") {
+    finalize();
+    return;
+  }
+
+  closingMenuEntries.add(entry);
+  node.addEventListener("animationend", onAnimationEnd);
+  node.addEventListener("animationcancel", onAnimationEnd);
+  timer = setTimeout(finalize, Math.max(MENU_EXIT_DURATION_MS + 40, Math.round(durSec * 1000) + 40));
+}
 
 export function configureModelMenuWidth(trigger) {
   trigger.popupWidth = MODEL_MENU_MIN_WIDTH;

@@ -180,7 +180,7 @@ export function bindMediaPreviewDismiss(dialog, media, viewport = media) {
   // 右键弹层（.ui-popup）挂在 dialog 内部以避开模态 inert；点击菜单自身不视为背景，且菜单展开时首次空白点击仅关闭菜单不连带关闭预览。
   const background = event => !event.target.closest?.("button,input,select,textarea,a,.ui-popup,.image-preview-caption,.video-preview-controls,.file-video-error,.media-preview-loading-label")
     && !mediaPreviewContainsPoint(media, viewport, event.clientX, event.clientY);
-  const popupOpen = () => !!(dialog.querySelector?.("#active-popup,.ui-popup")
+  const popupOpen = () => !!(dialog.querySelector?.("#active-popup,.ui-popup:not(.ui-menu-closing)")
     || (typeof document !== "undefined" && document.getElementById?.("active-popup")));
   const down = event => {
     pointers.add(event.pointerId);

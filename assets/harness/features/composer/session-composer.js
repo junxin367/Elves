@@ -380,12 +380,14 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     modelMenu.setAttribute("popover", "manual");
   }
   modelMenu.hidden = true;
+  modelMenu.inert = true;
 
   const skillMenu = element("div", "composer-popover ui-menu skill-menu");
   skillMenu.id = skillMenuId;
   skillMenu.setAttribute("role", "listbox");
   skillMenu.setAttribute("aria-label", "命令与 Skill");
   skillMenu.hidden = true;
+  skillMenu.inert = true;
 
   form.append(composerInput, toolbar, modelMenu, skillMenu);
 

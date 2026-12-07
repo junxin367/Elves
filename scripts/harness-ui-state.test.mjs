@@ -49089,6 +49089,73 @@ test("主内容区独占缺省效果统一采用 4:6 视觉重心定位且显式
   assert.match(managementAppTsx, /className=\{initialized \? "screen" : "screen ui-state-stage"\}/);
 });
 
+test("OPT-002 契约：全部菜单组件与日期时间浮层统一接入 120ms 关闭淡出且逻辑立即关闭", async () => {
+  const [styleCss, menuPartsJs, popupJs, datetimeJs, approvalDeckJs, instanceApiJs, sessionMenuJs, sessionComposerJs, sessionMenuControllerJs, modalDialogTsx, dialogJs, attachmentsJs, scheduledJs, subagentJs] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/datetime.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/approval-deck.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-api-settings.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/HarnessModalDialog.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/attachments.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/scheduled-tasks.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/subagent-views.js", import.meta.url), "utf8"),
+  ]);
+
+  const popupBlock = styleCss.match(
+    /\/\*\s*@harness-shared-ui:start\s+popup-menu\s*\*\/([\s\S]*?)\/\*\s*@harness-shared-ui:end\s+popup-menu\s*\*\//
+  );
+  const keyframesBlock = styleCss.match(
+    /\/\*\s*@harness-shared-ui:start\s+keyframes\s*\*\/([\s\S]*?)\/\*\s*@harness-shared-ui:end\s+keyframes\s*\*\//
+  );
+  assert.ok(popupBlock, "style.css 必须包含 @harness-shared-ui popup-menu 区块");
+  assert.ok(keyframesBlock, "style.css 必须包含 @harness-shared-ui keyframes 区块");
+
+  assert.match(popupBlock[1], /--duration-menu-exit:120ms/, "共享弹窗变量必须定义 --duration-menu-exit:120ms");
+  assert.match(popupBlock[1], /\.ui-menu-closing\.ui-menu-closing\[data-menu-closing=true\]\{animation:menu-fade-out var\(--duration-menu-exit,120ms\) ease-out forwards;pointer-events:none\}/);
+  assert.match(keyframesBlock[1], /@keyframes menu-fade-out\{from\{opacity:1\}to\{opacity:0\}\}/);
+  assert.match(styleCss, /\.composer-popover\.ui-menu,\.session-related-menu-layer,\.session-related-menu-context,\.instance-api-model-menu\{opacity:1;transition:opacity var\(--duration-menu-exit,120ms\) ease-out,display var\(--duration-menu-exit,120ms\) allow-discrete,overlay var\(--duration-menu-exit,120ms\) allow-discrete\}/);
+  assert.match(styleCss, /\.composer-popover\.ui-menu\[hidden\],\.session-related-menu-layer\[hidden\],\.session-related-menu-context\[hidden\],\.instance-api-model-menu\[hidden\]\{opacity:0;pointer-events:none\}/);
+  assert.match(styleCss, /\.session-related-menu-suspended,\.ui-menu-no-exit\{transition:none!important\}/);
+  assert.match(styleCss, /\.session-related-menu-layer\.session-menu-pinned:not\(\[hidden\]\)>\.session-related-menu:not\(\[hidden\]\)\{pointer-events:auto\}/,
+    "固定会话菜单的 pointer-events:auto 必须限定在 :not([hidden])，防止关闭 120ms 淡出期间拦截点击");
+
+  assert.match(menuPartsJs, /export const MENU_EXIT_DURATION_MS = 120;/);
+  assert.match(menuPartsJs, /export function dismissMenuNode\(/);
+  assert.match(menuPartsJs, /export function flushClosingMenus\(/);
+  assert.match(popupJs, /dismissMenuNode\(node, \{ immediate, trigger \}\)/);
+  assert.match(popupJs, /dismissMenuNode\(submenu\.node, \{ immediate, trigger: submenu\.source \}\)/);
+  assert.match(datetimeJs, /dismissMenuNode\(current\.node, \{ immediate, trigger: current\.trigger \}\)/);
+  assert.match(approvalDeckJs, /dismissMenuNode\(node, \{ immediate, trigger \}\)/);
+  assert.match(instanceApiJs, /comboClearTimer = setTimeout\(/);
+  assert.match(instanceApiJs, /comboMenu\.inert = true;/);
+  assert.match(instanceApiJs, /comboMenu\.inert = false;/);
+  assert.match(sessionComposerJs, /modelMenu\.inert = true;/);
+  assert.match(sessionComposerJs, /skillMenu\.inert = true;/);
+  assert.match(sessionMenuControllerJs, /modelMenu\.inert = true;/);
+  assert.match(sessionMenuControllerJs, /modelMenu\.inert = false;/);
+  assert.match(sessionMenuControllerJs, /skillMenu\.inert = true;/);
+  assert.match(sessionMenuControllerJs, /skillMenu\.inert = false;/);
+  assert.match(sessionMenuJs, /close\(false, authorizationChanged, \{ immediate: authorizationChanged \}\)/);
+  assert.match(sessionMenuJs, /layer\.inert = covered \|\| !opened;/);
+  assert.match(sessionMenuJs, /if \(!opened \|\| suspended \|\| !owns\(expected\)/);
+  assert.match(modalDialogTsx, /closePopup\(false, \{ immediate: true \}\)/);
+  assert.match(modalDialogTsx, /closeDateTimePicker\(\{ restoreFocus: false, revert: false, immediate: true \}\)/);
+  assert.match(modalDialogTsx, /flushClosingMenus\(\)/);
+
+  assert.match(dialogJs, /\.ui-popup:not\(\.ui-menu-closing\)/);
+  assert.match(attachmentsJs, /\.ui-popup:not\(\.ui-menu-closing\)/);
+  assert.match(scheduledJs, /\.ui-popup:not\(\[hidden\]\):not\(\.ui-menu-closing\)/);
+  assert.match(scheduledJs, /\.ui-datetime-popover:not\(\[hidden\]\):not\(\.ui-menu-closing\)/);
+  assert.match(subagentJs, /\.ui-popup\[popover\]:popover-open:not\(\.ui-menu-closing\)/);
+  assert.match(subagentJs, /\.ui-datetime-popover\[popover\]:popover-open:not\(\.ui-menu-closing\)/);
+});
+
 test("子智能体内置图标扩展为 12 套独立几何 SVG 与 12 色变体，同名映射稳定且新增色在浅深背景满足非文本 3:1", async () => {
   const [{ appearanceContrastRatio }, subagentSource, styleCss] = await Promise.all([
     import("../assets/harness/features/appearance/theme.js"),

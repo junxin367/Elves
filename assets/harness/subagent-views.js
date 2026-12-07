@@ -752,7 +752,7 @@ export function mountMobileSubagentsView(workspace, options) {
   const hasTopOverlay = () => {
     try {
       if (document.querySelector?.(
-        "dialog[open], .ui-popup[popover]:popover-open, .ui-datetime-popover[popover]:popover-open"
+        "dialog[open], .ui-popup[popover]:popover-open:not(.ui-menu-closing), .ui-datetime-popover[popover]:popover-open:not(.ui-menu-closing)"
       )) {
         return true;
       }

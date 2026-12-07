@@ -186,6 +186,8 @@ export function createSessionMenuController({
   function closeSessionModelMenu() {
     if (modelMenu.hidden) return;
     if (modelMenu.hasAttribute("popover") && modelMenu.matches?.(":popover-open")) modelMenu.hidePopover();
+    // 关闭进入 120ms allow-discrete 淡出期间立即置 inert，防止键盘 Tab 或读屏焦点落入隐藏菜单。
+    modelMenu.inert = true;
     modelMenu.hidden = true;
     modelMenu.menuSearchVisible = false;
     modelQuery = "";
@@ -196,6 +198,7 @@ export function createSessionMenuController({
     skillIndex = 0;
     if (skillMenu.dataset) delete skillMenu.dataset.query;
     if (skillMenu.hidden) return;
+    skillMenu.inert = true;
     skillMenu.hidden = true;
     prompt.setAttribute("aria-expanded", "false");
     prompt.removeAttribute("aria-activedescendant");
@@ -502,6 +505,7 @@ export function createSessionMenuController({
     const current = () => !isDisposed() && modelMenu.isConnected && !modelMenu.hidden
       && privateInputScope(session) === owner && modelContextKey() === contextKey
       && nativeConnectionVersion === connectionGeneration;
+    modelMenu.inert = false;
     modelMenu.hidden = false;
     if (modelMenu.hasAttribute("popover") && !modelMenu.matches?.(":popover-open")) modelMenu.showPopover();
     modelBtn.setAttribute("aria-expanded", "true");
@@ -935,6 +939,7 @@ export function createSessionMenuController({
     skillMenu.replaceChildren(...parts);
     list.scrollTop = scrollTop;
     if (footer) footer.scrollTop = commandScrollTop;
+    skillMenu.inert = false;
     skillMenu.hidden = false;
     prompt.setAttribute("aria-expanded", "true");
     if (activeNode) prompt.setAttribute("aria-activedescendant", activeNode.id);

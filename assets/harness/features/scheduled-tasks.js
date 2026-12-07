@@ -2268,7 +2268,7 @@ export function mountScheduledTasksPage(root) {
 
   const onWindowKeyDown = event => {
     if (disposed || !editorOpen || event?.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
-    if (document.querySelector?.("dialog[open], .ui-popup:not([hidden]), .ui-datetime-popover:not([hidden])")) return;
+    if (document.querySelector?.("dialog[open], .ui-popup:not([hidden]):not(.ui-menu-closing), .ui-datetime-popover:not([hidden]):not(.ui-menu-closing)")) return;
     event.preventDefault?.();
     void closeEditorPanel();
   };
