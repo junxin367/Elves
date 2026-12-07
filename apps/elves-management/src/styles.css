@@ -637,8 +637,8 @@ body {
 }
 
 .proxy-status-address-copy:focus-visible {
-  outline: 2px solid hsl(var(--ring));
-  outline-offset: 1px;
+  outline: 1px solid hsl(var(--ring));
+  outline-offset: -1px;
 }
 
 .proxy-status-address-copy svg {
@@ -4866,8 +4866,8 @@ body {
 }
 
 .json-viewer button:focus-visible {
-  outline: 2px solid hsl(var(--ring));
-  outline-offset: 2px;
+  outline: 1px solid hsl(var(--ring));
+  outline-offset: -1px;
   border-radius: 3px;
 }
 

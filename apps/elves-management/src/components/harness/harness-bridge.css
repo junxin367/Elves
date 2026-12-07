@@ -154,7 +154,7 @@
   }
 }
 
-.manager-icon-button:focus-visible {
+:root:not([data-input-modality="pointer"]) .manager-icon-button:focus-visible {
   outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
 }
@@ -198,8 +198,79 @@ body.modal-open .screen {
   overscroll-behavior: contain;
 }
 
-/* 代理管理页指针模式下避免点击按钮或输入框后残留多余外圈，同时保留 .ui-input / .ui-datetime-trigger 的内描边焦点。 */
+/* 代理管理器键盘模态零权重兜底：未引入 Harness 全局 button/a/summary 规则，
+ * 使用 :where(...) 零优先级确保 .nav-item / .proxy-iq-ratio-item / .json-viewer-content 等统一采用 1px 内描边，
+ * 避免退化为浏览器默认粗外描边并在 overflow:hidden 容器内被裁切，同时不覆盖任何专用焦点样式；
+ * 程序管理焦点的非交互 tabindex="-1" 语义容器（如 .ui-modal-panel）单独零权重去框，避免亮出面板外壳。 */
+:where(
+  :root:not([data-input-modality="pointer"])
+    :is(button, a, summary, [tabindex]:not([tabindex="-1"])):not(
+      .ui-input,
+      .ui-textarea,
+      .ui-input-action-field,
+      .ui-input-unit-field,
+      .menu-search,
+      .ui-datetime-input
+    ):focus-visible
+) {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+:where(
+  [tabindex="-1"]:not(
+    button,
+    a,
+    summary,
+    input,
+    textarea,
+    select,
+    [contenteditable],
+    [role="button"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="menuitemcheckbox"],
+    [role="menuitemradio"],
+    [role="option"],
+    [role="treeitem"]
+  ):is(:focus, :focus-visible)
+) {
+  outline: none;
+}
+
+/* 代理管理页指针模式下保留弹窗关闭后的真实 DOM 回焦顺序（DESIGN.md 86/112），
+ * 同时抑制非文本控件因弹窗内按 Enter/Esc 误触发的 :focus-visible 蓝框；保留 .ui-input / .ui-textarea / .ui-datetime-trigger 与展开态下拉/日期触发器描边。 */
 :root[data-input-modality="pointer"] .ui-button:focus:not(:focus-visible),
-:root[data-input-modality="pointer"] .icon-button:focus:not(:focus-visible) {
+:root[data-input-modality="pointer"] .icon-button:focus:not(:focus-visible),
+:root[data-input-modality="pointer"]
+  :is(
+    button,
+    a,
+    summary,
+    [role="button"],
+    [role="tab"],
+    [role="menuitem"],
+    [role="menuitemcheckbox"],
+    [role="menuitemradio"],
+    [role="option"],
+    input[type="checkbox"],
+    input[type="radio"],
+    input[type="range"],
+    select,
+    [tabindex]
+  ):not(
+    .ui-input,
+    .ui-textarea,
+    .ui-input-action-field,
+    .ui-input-unit-field,
+    .menu-search,
+    .ui-datetime-input,
+    .ui-datetime-trigger--mode-icon,
+    .select-trigger[aria-expanded="true"],
+    .ui-datetime-trigger[aria-expanded="true"],
+    textarea,
+    [contenteditable],
+    input:not([type="checkbox"], [type="radio"], [type="range"], [type="button"], [type="submit"], [type="reset"])
+  ):focus-visible {
   outline: none;
 }

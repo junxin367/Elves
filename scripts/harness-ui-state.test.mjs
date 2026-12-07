@@ -29154,7 +29154,8 @@ test("侧栏搜索框与公共日期时间触发器遵循 DESIGN.md 36px 高度�
   assert.match(css, /--ui-control-pad-x:calc\(5px \+ \(clamp\(360px,100vw,760px\) - 360px\) \/ 80\)/);
   assert.match(css, /\.new-chat\{[^}]*height:36px;min-height:36px;[^}]*font-size:var\(--control-font-size-md\)\}/);
   assert.match(css, /\.ui-datetime-trigger\{[^}]*--ui-datetime-height:36px;--ui-datetime-pad-x:var\(--ui-control-pad-x,10px\);[^}]*min-width:60px;[^}]*height:var\(--ui-datetime-height\);min-height:var\(--ui-datetime-height\);padding:0 var\(--ui-datetime-pad-x\);border:1px solid var\(--line\);border-radius:var\(--radius-control\);background:var\(--composer-bg,var\(--bg\)\);color:var\(--text\);font-size:var\(--control-font-size-md\);/);
-  assert.match(css, /\.ui-datetime-trigger:focus-visible,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger--mode-icon:focus-within,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger\[aria-expanded=true\]\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
+  assert.match(css, /\.ui-datetime-trigger:focus-visible,:root:not\(\[data-input-modality=pointer\]\) \.ui-datetime-trigger--mode-icon:focus-within,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger--mode-icon\[data-input-focused=true\]:focus-within,:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-datetime-trigger\[aria-expanded=true\]\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
+  assert.match(css, /:is\(:root,:root\[data-input-modality=pointer\]\) \.ui-input-action-wrap\[data-input-focused=true\]:focus-within,:root:not\(\[data-input-modality=pointer\]\) \.ui-input-action-wrap:focus-within\{outline:1px solid var\(--focus-ring\);outline-offset:-1px;border-color:transparent;/);
   assert.match(css, /\.ui-datetime-trigger\[aria-invalid=true\]\{border-color:var\(--danger\)\}/);
   assert.match(css, /\.ui-datetime-trigger--compact\{--ui-datetime-pad-x:5px\}/);
 });
@@ -34630,7 +34631,7 @@ test("AGY 正文子代理卡片带 agentThreadId 时可点击打开，合并保�
   assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\)\{cursor:pointer;/);
   assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):not\(\.failed\):hover\{color:var\(--text\)\}/);
   assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):active\{opacity:\.75\}/);
-  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:2px\}/);
+  assert.match(css, /\.subagent-item\[role=button\]:not\(\.subagent-item-disabled\):focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/);
 });
 
 test("实例设置加载防挤压与缓存优先静默更新：冷启动纯骨架、持久化快照秒开锁写、无变化零重建、手动重读保留内容", async () => {
@@ -47943,4 +47944,394 @@ test("会话实例多轮排查回归：冷启动未安装不持久化误启、�
   // syncInstanceCatalogAndStore 在目录缺失目标实例或含 error 时必须返回 synced: false
   const missingSync = await regCtx.syncInstanceCatalogAndStore("missing:local", "general", { ok: true }, { expectedInstalled: true });
   assert.equal(missingSync.synced, false, "目录同步后目标实例缺失时 synced 必须为 false");
+});
+
+test("UI-003: 全库焦点治理（输入模态仲裁、动作/右键弹层回焦边界与 1px 内描边样式统一）", async () => {
+  const [popupSource, actionsSource, globalInputSource, sessionMenuSrc, workspacePreviewSrc, markdownSrc, appearanceDialogSrc, styleCss, bridgeCss, managementCss] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/sidebar/actions.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/global-input.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/markdown.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/styles.css", import.meta.url), "utf8"),
+  ]);
+  const { shouldShowMenuSearch } = await import("../assets/harness/ui/menu-parts.js");
+
+  // 1) 核对 Harness 与代理管理器样式：1px 内描边统一、悬停操作栏单独拆分 :has() 防旧 WebView 丢弃、特指度不反压 PC 侧栏、指针模态屏蔽误触 :focus-visible
+  assert.match(styleCss, /\.row-menu-button:focus-visible[^{]*\{outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/,
+    "会话/项目行菜单按钮必须使用 1px 内描边，避免 2px 外描边被侧栏滚动条裁切");
+  assert.match(styleCss, /:where\(:root:not\(\[data-input-modality=pointer\]\) \.thread-row:has\(>:focus-visible\)\) \.row-menu-button:not\(:disabled\)\{opacity:1\}/,
+    "侧栏行菜单 :has() 规则须以 :where() 降权且独立成块，避免压过 :disabled 与 PC :not(:hover) 互斥规则");
+  assert.match(styleCss, /\.workspace-reader-tab-select:focus-visible,\.workspace-reader-tab-close:focus-visible,\.workspace-reader-toggle:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/);
+  assert.match(styleCss, /\.session-files-list \.session-tools-file:focus-visible\{position:relative;z-index:1;outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/);
+  assert.match(styleCss, /\.user-message:hover>\.message-action-space \.user-message-action\{opacity:1\}\s*\n:root:not\(\[data-input-modality=pointer\]\) \.user-message:has\(:focus-visible\)>\.message-action-space \.user-message-action\{opacity:1\}/);
+  assert.match(styleCss, /:root:not\(\[data-input-modality=pointer\]\) \.composer-toolbar \.permission-button:focus-visible,\.composer-toolbar \.permission-button\[aria-expanded=true\]\{background:var\(--composer-hover,var\(--hover\)\)\}/);
+  assert.match(styleCss, /:root:not\(\[data-input-modality=pointer\]\) \.appearance-screen \.select-trigger:focus-visible,\.appearance-screen \.select-trigger\[aria-expanded=true\]\{background:var\(--composer-hover,var\(--hover\)\)\}/);
+  assert.match(styleCss, /:root\[data-input-modality=pointer\][^{]*:focus-visible\{outline:none\}/);
+  assert.match(bridgeCss, /:root\[data-input-modality="pointer"\][\s\S]*?:focus-visible\s*\{\s*outline:\s*none;/);
+  assert.match(managementCss, /\.proxy-status-address-copy:focus-visible\s*\{\s*outline:\s*1px solid hsl\(var\(--ring\)\);\s*outline-offset:\s*-1px;/);
+  assert.match(managementCss, /\.json-viewer button:focus-visible\s*\{\s*outline:\s*1px solid hsl\(var\(--ring\)\);\s*outline-offset:\s*-1px;/);
+  // 1a) 核对第 1 轮审查修复点：session-menu 捕获阶段同步 keyboard、独立预览页初始化 inputModality、markdown 键盘传 position=null、取色器传 managesAria: true
+  assert.match(sessionMenuSrc, /document\.documentElement\.dataset\.inputModality = "keyboard";/);
+  assert.match(workspacePreviewSrc, /document\.documentElement\.dataset\.inputModality = "pointer";[\s\S]*window\.addEventListener\("keydown", syncKeyboardModality, true\);/);
+  assert.match(markdownSrc, /showLocalFileMenu\(link, null, \{ openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename \}\);/);
+  assert.match(appearanceDialogSrc, /setActivePopup\(\{ node, trigger, managesAria: true, syncColor\(value\)/);
+
+  // 1b) 核对 global-input.js 输入模态仲裁：仅键盘导航键切入 keyboard，普通打字/Enter/Esc 保持 pointer
+  const captureListeners = new Map();
+  const bubbleListeners = new Map();
+  const modDoc = {
+    documentElement: { dataset: { inputModality: "pointer" } },
+    addEventListener(name, fn, opts) {
+      const target = opts === true || opts?.capture ? captureListeners : bubbleListeners;
+      target.set(name, fn);
+    },
+    querySelector: () => null,
+  };
+  const globalCtx = rawVm.createContext({
+    document: modDoc,
+    window: { addEventListener() {} },
+    $: () => null,
+    handleSideThreadShortcut: () => false,
+    handleOverlayEscape: () => false,
+    dismissOverlaysOutside() {},
+    dismissUnfocusedOverlays() {},
+    eventPathNodes: () => [],
+    pathMatchesSelector: () => false,
+    resolvePaneFromEvent: () => null,
+    setFocusedConversationPane() {},
+    getFocusedConversationPane: () => null,
+    getMainConversationPane: () => null,
+    WORKSPACE_READER_SELECTOR: ".workspace-reader",
+    queueDrag: null,
+    finishQueueDrag() {},
+    relatedSessionView: null,
+    sideCreationView: null,
+    isComputerUseActive: () => false,
+    closeMobileSidebar() {},
+    checkModelMenuFocus() {},
+    notice() {},
+    queueMicrotask,
+  });
+  const installStart = globalInputSource.indexOf("export function installGlobalInputHandlers()");
+  const installEnd = globalInputSource.indexOf("function checkModelMenuFocus()");
+  rawVm.runInContext(globalInputSource.slice(installStart, installEnd).replace(/^export\s+/, ""), globalCtx);
+  globalCtx.installGlobalInputHandlers();
+  const fireKey = ev => captureListeners.get("keydown")({ isComposing: false, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...ev });
+  const textInput = { tagName: "INPUT", type: "text", readOnly: false, disabled: false, classList: { contains: () => false } };
+  const searchInput = { tagName: "INPUT", type: "search", readOnly: false, disabled: false, classList: { contains: c => c === "menu-search" } };
+  const dtInput = { tagName: "INPUT", type: "text", readOnly: false, disabled: false, classList: { contains: c => c === "ui-datetime-input" } };
+  const btnTarget = { tagName: "BUTTON", classList: { contains: () => false } };
+  // 打字、Enter、Space、Escape、文本框内方向键均不得把 pointer 误切为 keyboard
+  for (const ev of [
+    { key: "Enter", target: btnTarget },
+    { key: "Escape", target: btnTarget },
+    { key: " ", target: btnTarget },
+    { key: "a", target: textInput },
+    { key: "ArrowLeft", target: textInput },
+    { key: "Home", target: textInput },
+  ]) {
+    modDoc.documentElement.dataset.inputModality = "pointer";
+    fireKey(ev);
+    assert.equal(modDoc.documentElement.dataset.inputModality, "pointer", `按键 ${ev.key} 不得把 pointer 误切为 keyboard`);
+  }
+  // Tab、Shift+F10、非文本控件方向键、菜单搜索框上下键、日期输入框 Alt+ArrowDown 必须切入 keyboard
+  for (const ev of [
+    { key: "Tab", target: btnTarget },
+    { key: "ContextMenu", target: btnTarget },
+    { key: "F10", shiftKey: true, target: btnTarget },
+    { key: "ArrowDown", target: btnTarget },
+    { key: "ArrowDown", target: searchInput },
+    { key: "ArrowDown", altKey: true, target: dtInput },
+  ]) {
+    modDoc.documentElement.dataset.inputModality = "pointer";
+    fireKey(ev);
+    assert.equal(modDoc.documentElement.dataset.inputModality, "keyboard", `导航键 ${ev.key} 必须切入 keyboard 模态`);
+  }
+  captureListeners.get("pointerdown")({});
+  assert.equal(modDoc.documentElement.dataset.inputModality, "pointer", "捕获期 pointerdown 必须重置为 pointer 模态");
+
+  // 2) 运行真实 ui/popup.js，验证指针点击动作项（含二级子菜单项）不回焦触发器，而键盘触发与 Select 下拉保留回焦
+  const makeEl = (tag, className = "") => {
+    const attrs = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      className,
+      children: [],
+      style: {},
+      dataset: {},
+      disabled: false,
+      hidden: false,
+      isConnected: true,
+      parentElement: null,
+      scrollTop: 0,
+      classList: {
+        add(...names) { for (const n of names) if (n && !el.className.split(/\s+/).includes(n)) el.className = `${el.className} ${n}`.trim(); },
+        remove(...names) { el.className = el.className.split(/\s+/).filter(n => n && !names.includes(n)).join(" "); },
+        toggle(name, force) { if (force) this.add(name); else this.remove(name); },
+      },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (!n) continue;
+          if (typeof n === "string") { el.textContent = (el.textContent || "") + n; continue; }
+          n.parentElement = el;
+          el.children.push(n);
+        }
+      },
+      insertBefore(n, ref) {
+        n.parentElement = el;
+        const idx = el.children.indexOf(ref);
+        if (idx >= 0) el.children.splice(idx, 0, n);
+        else el.children.push(n);
+      },
+      replaceChildren(...nodes) { el.children = []; el.append(...nodes); },
+      remove() {
+        if (el.parentElement) el.parentElement.children = el.parentElement.children.filter(c => c !== el);
+        el.parentElement = null;
+        if (doc.activeElement === el || el.contains(doc.activeElement)) doc.activeElement = doc.body;
+      },
+      contains(target) {
+        if (!target) return false;
+        if (target === el) return true;
+        return el.children.some(child => child.contains?.(target));
+      },
+      closest: () => null,
+      matches: () => false,
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.get(k) ?? null,
+      hasAttribute: k => attrs.has(k),
+      removeAttribute: k => attrs.delete(k),
+      focus() { doc.activeElement = el; },
+      scrollIntoView() {},
+      getBoundingClientRect: () => ({ left: 10, top: 10, right: 40, bottom: 40, width: 30, height: 30 }),
+      querySelectorAll(selector) {
+        const out = [];
+        const walk = node => {
+          for (const child of node.children || []) {
+            if (selector.includes("button") && child.tagName === "BUTTON") {
+              if (!selector.includes(":not(:disabled)") || !child.disabled) out.push(child);
+            }
+            walk(child);
+          }
+        };
+        walk(el);
+        return out;
+      },
+      querySelector(selector) { return el.querySelectorAll(selector)[0] || null; },
+      click(event) { el.onclick?.(event); },
+    };
+    return el;
+  };
+  const body = makeEl("body");
+  const doc = { body, activeElement: body };
+  let committedSelect = null;
+  const ctx = rawVm.createContext({
+    document: doc,
+    window: { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    setTimeout, clearTimeout, AbortController, Promise, JSON, Math, Array, Set, Map, Number, Boolean, String, Object,
+    menuHorizontalLeft: () => 10,
+    element: makeEl,
+    button: (text, label, onclick, cls = "") => {
+      const node = makeEl("button", cls);
+      node.textContent = text;
+      node.onclick = onclick;
+      if (label) node.setAttribute("aria-label", label);
+      return node;
+    },
+    icon: name => makeEl("span", `ui-icon ${name}`),
+    createMenuSurface: cls => makeEl("div", `ui-menu ${cls || ""}`),
+    createMenuGroup: (_, cls) => makeEl("div", `menu-group ${cls || ""}`),
+    createMenuEmpty: (text, cls) => Object.assign(makeEl("p", cls), { textContent: text }),
+    createMenuTitle: (text, cls) => Object.assign(makeEl("div", cls), { textContent: text }),
+    createMenuDescription: (text, cls) => Object.assign(makeEl("div", cls), { textContent: text }),
+    createMenuHelp: () => makeEl("a", "menu-help"),
+    createMenuSeparator: cls => makeEl("div", cls),
+    createMenuGroupLabel: (text, cls) => Object.assign(makeEl("div", cls), { textContent: text }),
+    createMenuSearch: () => makeEl("input", "menu-search"),
+    createMenuButton: ({ action, className }) => {
+      const n = makeEl("button", className);
+      n.onclick = ev => action?.(ev);
+      return n;
+    },
+    createMenuItem: ({ action, className, disabled = false }) => {
+      const n = makeEl("button", `menu-item ${className || ""}`);
+      n.disabled = !!disabled;
+      n.onclick = ev => { if (!n.disabled) action?.(ev); };
+      return n;
+    },
+    shouldShowMenuSearch,
+  });
+  const strippedPopup = popupSource
+    .replace(/^import[\s\S]*?;\s*/gm, "")
+    .replace(/^export\s+/gm, "");
+  rawVm.runInContext(strippedPopup, ctx);
+  ctx.registerSelectCommitter((t, v) => { committedSelect = [t, v]; return true; });
+
+  const rowMenuTrigger = makeEl("button", "icon-button row-menu-button");
+  let activeElementDuringDelete = null;
+  let activeElementDuringSubAction = null;
+  rowMenuTrigger.menuOptions = [
+    { value: "delete", label: "删除会话", action: () => { activeElementDuringDelete = doc.activeElement; } },
+    { value: "copy", label: "复制", submenu: [{ value: "cwd", label: "复制工作路径", action: () => { activeElementDuringSubAction = doc.activeElement; } }] },
+  ];
+
+  const getPopup = () => rawVm.runInContext("activePopup", ctx);
+
+  // 2a) 鼠标点选“删除会话”：不回焦 rowMenuTrigger，确认弹窗捕获的 trigger 为 body 而非隐藏“…”按钮
+  ctx.openPopup(rowMenuTrigger);
+  const deleteItem = getPopup().list.querySelectorAll("button")[0];
+  deleteItem.click({ pointerType: "mouse", detail: 1 });
+  assert.equal(activeElementDuringDelete, body, "鼠标点选动作项前不得将焦点回推给 row-menu-button");
+  assert.equal(doc.activeElement, body);
+
+  // 2b) 触控点选二级子菜单项：同样不回焦 rowMenuTrigger
+  ctx.openPopup(rowMenuTrigger);
+  const copyParent = getPopup().list.querySelectorAll("button")[1];
+  copyParent.click({ pointerType: "touch", detail: 1 });
+  const copyChild = getPopup().submenu.list.querySelectorAll("button")[0];
+  copyChild.click({ pointerType: "touch", detail: 1 });
+  assert.equal(activeElementDuringSubAction, body, "指针点选二级子菜单项不得将焦点回推给 row-menu-button");
+
+  // 2c) 键盘回车激活“删除会话”（pointerType="", detail=0）：仍回焦 rowMenuTrigger，保留键盘无障碍路径
+  ctx.openPopup(rowMenuTrigger);
+  const deleteItemKey = getPopup().list.querySelectorAll("button")[0];
+  deleteItemKey.click({ pointerType: "", detail: 0 });
+  assert.equal(activeElementDuringDelete, rowMenuTrigger, "键盘回车激活菜单项必须保留回焦触发器");
+
+  // 2d) Select 下拉鼠标点选选项：保留回焦 Select 触发器与提交值
+  const selectTrigger = makeEl("button", "select-trigger select-trigger--md");
+  selectTrigger.value = "a";
+  selectTrigger.selectOptions = [{ value: "a", label: "A" }, { value: "b", label: "B" }];
+  ctx.openPopup(selectTrigger);
+  const optionB = getPopup().list.querySelectorAll("button")[1];
+  optionB.click({ pointerType: "mouse", detail: 1 });
+  assert.equal(doc.activeElement, selectTrigger, "Select 鼠标选定后仍应回焦触发器以保留表单 Tab 顺序");
+  assert.deepEqual(committedSelect, [selectTrigger, "b"]);
+
+  // 2e) 任意带坐标右键菜单（文件树、标签页、待发队列等）默认 restoreFocusOnClose=false，按 Esc 关闭不回焦锚点；无坐标菜单保留回焦
+  const fileAnchor = makeEl("button", "session-tools-file");
+  fileAnchor.menuOptions = [{ value: "open", label: "打开文件", action() {} }];
+  ctx.openPopup(fileAnchor, { position: { x: 100, y: 120 } });
+  ctx.closePopup(true);
+  assert.equal(doc.activeElement, body, "带坐标展开的右键上下文菜单关闭时不得凭空回焦锚点元素");
+  ctx.openPopup(fileAnchor, { position: null });
+  ctx.closePopup(true);
+  assert.equal(doc.activeElement, fileAnchor, "无坐标键盘上下文菜单按 Esc 应保留回焦锚点");
+
+  // 3) 核对 features/sidebar/actions.js 中右键按坐标与长按打开时显式禁止回焦“…”按钮，键盘 ContextMenu/Shift+F10 保持默认回焦
+  const openedCalls = [];
+  const actionsCtx = rawVm.createContext({
+    AbortController, Math, setTimeout, clearTimeout,
+    window: { addEventListener() {}, removeEventListener() {} },
+    openPopup: (target, opts) => openedCalls.push({ target, opts }),
+  });
+  const bindStart = actionsSource.indexOf("let sidebarLongPress = null;");
+  const bindEnd = actionsSource.indexOf("export function filterSideThreadSidebar(");
+  rawVm.runInContext(actionsSource.slice(bindStart, bindEnd).replace(/^export\s+/gm, ""), actionsCtx);
+  const listeners = new Map();
+  const container = {
+    contains: () => false,
+    addEventListener(type, fn) { listeners.set(type, fn); },
+  };
+  const menu = { id: "thread-menu-1", disabled: false, isConnected: true };
+  actionsCtx.bindSidebarRowMenu(container, menu);
+  // 鼠标右键（带坐标）-> restoreFocus: false
+  container.oncontextmenu({ clientX: 120, clientY: 80, preventDefault() {}, stopPropagation() {} });
+  assert.equal(openedCalls.at(-1).target, menu);
+  assert.deepEqual(JSON.parse(JSON.stringify(openedCalls.at(-1).opts)), { position: { x: 120, y: 80 }, restoreFocus: false });
+  // 键盘 ContextMenu / Shift+F10（无坐标）-> 不传 restoreFocus: false，保留默认回焦
+  listeners.get("keydown")({ key: "F10", shiftKey: true, preventDefault() {} });
+  assert.equal(openedCalls.at(-1).target, menu);
+  assert.equal(openedCalls.at(-1).opts, undefined);
+  container.oncontextmenu({ clientX: 0, clientY: 0, preventDefault() {}, stopPropagation() {} });
+  assert.equal(openedCalls.at(-1).target, menu);
+  assert.deepEqual(JSON.parse(JSON.stringify(openedCalls.at(-1).opts)), { position: null });
+
+  // 4) 第 2/3 轮对抗排查修复回归：管理器 Tooltip 模态守卫与状态解耦、侧边会话关闭前收起右键菜单、统一上下文菜单参数归一化与通用焦点兜底
+  const [r2TooltipLayerTsx, r2SessionMenuJs, r2MediaMenuJs, r2TextMenuJs, r2BridgeCss, r2HarnessCss] = await Promise.all([
+    readFile(new URL("../apps/elves-management/src/components/ui/tooltip-layer.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/session-menu.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/media-menu.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/text-context-menu.js", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves-management/src/components/harness/harness-bridge.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+  ]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(ctx.resolveContextMenuPopupOptions({ clientX: 120, clientY: 80 }, { host: "H" }))),
+    { host: "H", position: { x: 120, y: 80 }, focus: false, restoreFocus: false },
+    "指针右键归一化后应保留坐标、不抢焦点且关闭不回焦"
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(ctx.resolveContextMenuPopupOptions({ clientX: 0, clientY: 0 }, { host: "H" }))),
+    { host: "H", position: null, focus: true, restoreFocus: true },
+    "键盘无坐标触发归一化后应置空坐标、自动聚焦首项并关闭回焦"
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(ctx.resolveContextMenuPopupOptions({ clientX: 240, clientY: 160, button: -1, pointerType: "", pointerId: -1 }, { host: "H" }))),
+    { host: "H", position: null, focus: true, restoreFocus: true },
+    "真实 Chromium/WebView2 Shift+F10 派发的非零中心坐标 PointerEvent（button=-1）须识别为键盘触发"
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(ctx.resolveContextMenuPopupOptions({ clientX: 180, clientY: 260, button: -1, pointerType: "touch", pointerId: 2 }, { host: "H" }))),
+    { host: "H", position: { x: 180, y: 260 }, focus: false, restoreFocus: false },
+    "触屏长按 contextmenu（pointerType=touch 即使 button=-1）须识别为指针坐标触发，不得误判为键盘"
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(ctx.resolveContextMenuPopupOptions({ clientX: -1, clientY: -1 }, { fallbackPosition: { x: 16, y: 16 } }))),
+    { position: { x: 16, y: 16 }, focus: true, restoreFocus: true },
+    "负坐标应视为非指针坐标并回退 fallbackPosition"
+  );
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(ctx.resolveContextMenuPopupOptions({ clientX: 120, clientY: Number.NaN }, { fallbackPosition: null }))),
+    { position: null, focus: true, restoreFocus: true },
+    "非有限坐标不得穿透产生 NaNpx 定位"
+  );
+  assert.match(r2TooltipLayerTsx, /if \(!\(target instanceof Node\) \|\| !active\.anchor\.contains\(target\)\) return;/,
+    "TooltipLayer handleMouseOut 必须校验 event.target 归属当前锚点，防无关元素 mouseout 误杀键盘 Tooltip");
+  assert.match(r2TooltipLayerTsx, /new MutationObserver\(syncAnchor\)/,
+    "TooltipLayer 可见期间须经 MutationObserver 监测锚点卸载/禁用/隐藏并自动收起");
+  assert.match(r2HarnessCss, /\.instance-permission-fields>\.appearance-field:last-child\{border-bottom:0;/,
+    ".instance-permission-fields 末行去底边规则须与 :has() 拆分为独立规则");
+  assert.match(r2HarnessCss, /\.ui-input-action-field,\.ui-datetime-input\)/,
+    "设置页通用输入框规则须同步豁免 .ui-datetime-input");
+  assert.match(r2TooltipLayerTsx, /document\.documentElement\.dataset\.inputModality !== "keyboard"/,
+    "代理管理器 TooltipLayer 的 focusin 必须守卫 keyboard 模态，杜绝指针回焦滞留提示");
+  assert.match(r2TooltipLayerTsx, /addEventListener\("pointerdown", handlePointerDown, true\)/,
+    "代理管理器 TooltipLayer 须在 pointerdown 捕获期立即收起提示并取消悬停计时");
+  assert.match(r2TooltipLayerTsx, /window\.addEventListener\("blur", hide\)/,
+    "代理管理器 TooltipLayer 须监听窗口失焦清理滞留提示");
+  assert.match(r2TooltipLayerTsx, /if \(event\.key === "Escape" && tooltipStateRef\.current\) \{\s*(?:\/\/[^\n]*\n\s*)?event\.preventDefault\(\);\s*event\.stopPropagation\(\);\s*hide\(\);/,
+    "代理管理器 TooltipLayer 在 Escape 关闭提示时须消费事件防止穿透关闭外层模态弹窗");
+  assert.match(r2TooltipLayerTsx, /\}, \[clearHoverTimer, hide, scheduleShow, show, updatePosition\]\);/,
+    "代理管理器 TooltipLayer 全局监听 effect 不得依赖 tooltip 状态避免切换相邻控件误杀悬停计时器");
+  assert.match(r2SessionMenuJs, /listen\(closeAction, "click", event => \{[\s\S]*?hideContext\(!isPointerActionClick\(event\)\);[\s\S]*?invoke\(closeSideThread/,
+    "会话菜单点击关闭侧边会话前须收起 actionMenu 并按激活方式决定是否回焦");
+  assert.match(r2MediaMenuJs, /resolveContextMenuPopupOptions\(event,\s*\{\s*host\s*\}\)/,
+    "媒体右键菜单须经统一原语归一化指针与键盘触发参数");
+  assert.doesNotMatch(r2TextMenuJs, /restoreFocus:\s*false/,
+    "文本上下文菜单不得硬编码 restoreFocus: false，键盘触发 Esc 须回焦原编辑框");
+  assert.match(r2TextMenuJs, /restoreFocus:\s*keyboardTrigger/,
+    "文本上下文菜单须按 keyboardTrigger 对称控制关闭回焦");
+  assert.match(r2BridgeCss, /:where\(\s*:root:not\(\[data-input-modality="pointer"\]\)[\s\S]*?\[tabindex\]:not\(\[tabindex="-1"\]\)/,
+    "代理管理器桥接样式须提供排除 tabindex=-1 的零权重键盘 1px 内描边兜底");
+  assert.match(r2BridgeCss, /:where\(\s*\[tabindex="-1"\]:not\([\s\S]*?:is\(:focus,\s*:focus-visible\)\s*\)\s*\{\s*outline:\s*none;/,
+    "代理管理器桥接样式须为非交互 tabindex=-1 语义容器提供零权重去框规则");
+  assert.match(r2BridgeCss, /\.select-trigger\[aria-expanded="true"\],\s*\.ui-datetime-trigger\[aria-expanded="true"\]/,
+    "代理管理器指针抑制豁免须收窄到下拉与日期触发器，不得放行普通折叠按钮");
+  assert.match(r2HarnessCss, /a:focus-visible,summary:focus-visible\{outline:1px solid var\(--focus-ring\);outline-offset:-1px\}/,
+    "Harness 全局基础焦点规则须覆盖 a 与 summary");
+  assert.match(r2HarnessCss, /:where\(\[tabindex\]:not\(\[tabindex="-1"\],/,
+    "Harness 全局 tabindex 兜底须排除 tabindex=-1");
+  assert.match(r2HarnessCss, /:where\(\[tabindex="-1"\]:not\(button,a,summary,/,
+    "Harness 须为非交互 tabindex=-1 语义标题/容器提供零权重去框规则");
+  assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) :is\(\.appearance-screen,\.settings-prompt-dialog\) button:not\(\.popup-option,\.popup-submenu-back,\.ui-input-action-btn,\.ui-datetime-icon-btn\):focus-visible/,
+    "设置页通用按钮焦点规则须豁免 .ui-input-action-btn 与 .ui-datetime-icon-btn 防止覆写再现双层套框");
+  assert.match(r2HarnessCss, /\.thread-row\.selected\{background:var\(--sidebar-row-highlight\)\}/,
+    ".thread-row.selected 须与 :has() 拆分为独立规则兼容旧版 WebView");
+  assert.match(r2HarnessCss, /:root:not\(\[data-input-modality=pointer\]\) \.ui-input-action-btn:focus-visible\{outline:none;background:var\(--control-hover,var\(--hover\)\);color:var\(--text\)\}/,
+    "复合输入框后置按钮在键盘态由外框承接单一 1px 内描边，消除双层套框");
 });

@@ -224,15 +224,47 @@ function startPreviewPage() {
       if (version === generation) showError(controller.signal.aborted ? "读取超时，请检查网络后重试。" : error.message);
     } finally { clearTimeout(timeout); }
   }
-  // 独立文件预览窗口未挂载主页面 global-input.js，补充统一文本右键菜单及点击外部、Esc 收起弹层。
+  // 独立文件预览窗口未挂载主页面 global-input.js，补充输入模态仲裁（与 global-input.js 一致）、统一文本右键菜单及点击外部、Esc 收起弹层。
+  document.documentElement.dataset.inputModality = "pointer";
+  const isTextEditableTarget = target => {
+    if (!target || typeof target !== "object") return false;
+    if (target.isContentEditable) return true;
+    const tag = typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+    if (tag === "TEXTAREA") return !target.readOnly && !target.disabled;
+    if (tag === "INPUT") {
+      const type = String(target.type || "text").toLowerCase();
+      if (["button", "submit", "reset", "checkbox", "radio", "range", "color", "file", "image"].includes(type)) return false;
+      return !target.readOnly && !target.disabled;
+    }
+    return !!target.closest?.('[contenteditable="true"],[contenteditable=""]');
+  };
+  const isKeyboardNavigationKey = event => {
+    if (!event || event.isComposing) return false;
+    if (event.key === "Tab" || event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) return true;
+    if (event.ctrlKey || event.metaKey || event.altKey) return false;
+    if (["ArrowUp", "ArrowDown"].includes(event.key) && event.target?.classList?.contains?.("menu-search")) return true;
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
+      return !isTextEditableTarget(event.target);
+    }
+    return false;
+  };
+  const markPointerModality = () => { document.documentElement.dataset.inputModality = "pointer"; };
+  const syncKeyboardModality = event => {
+    if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
+  };
+  window.addEventListener("pointerdown", markPointerModality, true);
+  window.addEventListener("keydown", syncKeyboardModality, true);
   installTextContextMenu();
   document.addEventListener("pointerdown", event => {
+    document.documentElement.dataset.inputModality = "pointer";
     if (activePopup && !activePopup.node.contains(event.target) && !activePopup.trigger.contains(event.target)) closePopup();
   });
   // 捕获阶段优先拦截 Escape 收起右键/下拉弹层并阻断同层后续监听，避免输入框右键菜单按 Esc 先清空搜索词或销毁编辑态；
   // 展开二级子菜单且事件落在当前弹层内时放行给 ui/popup.js 仅关闭子菜单，与 global-input.js 保持一致。
   document.addEventListener("keydown", event => {
-    if (!event.isComposing && event.key === "Escape" && activePopup) {
+    if (event.isComposing) return;
+    if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
+    if (event.key === "Escape" && activePopup) {
       if (activePopup.submenu && activePopup.node?.contains?.(event.target)) return;
       event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); closePopup(true);
     }

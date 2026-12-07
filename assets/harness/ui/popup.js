@@ -149,7 +149,7 @@ export function registerAppMenuCloser(close) { closeAppMenus = close; }
 let commitSelection = (_trigger, _value) => false;
 export function registerSelectCommitter(commit) { commitSelection = commit; }
 export function closePopup(restoreFocus = false, { exceptTrigger = null } = {}) {
-  cancelPendingPopup(exceptTrigger);
+  if (typeof cancelPendingPopup === "function") cancelPendingPopup(exceptTrigger);
   if (!activePopup) return;
   if (activePopup.submenuTimer) clearTimeout(activePopup.submenuTimer);
   if (activePopup.submenu) closePopupSubmenu();
@@ -163,6 +163,50 @@ export function closePopup(restoreFocus = false, { exceptTrigger = null } = {}) 
   dismiss?.remove();
   node.remove();
   if (restoreFocus && restoreFocusOnClose !== false && trigger.isConnected && !trigger.disabled) trigger.focus();
+}
+function isPointerActivation(event) {
+  if (!event || typeof event !== "object") return false;
+  if (typeof event.pointerType === "string" && event.pointerType !== "") return true;
+  return typeof event.detail === "number" && event.detail > 0;
+}
+function hasFiniteContextPoint(event) {
+  if (!event || typeof event !== "object") return false;
+  const x = event.clientX;
+  const y = event.clientY;
+  return Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 && (x > 0 || y > 0);
+}
+// 识别键盘触发的 contextmenu 事件：真实 Chromium / WebView2 按 Shift+F10 或 ContextMenu 键派发的
+// PointerEvent 常带焦点中心非零坐标，但 button === -1 且 pointerType === "" / pointerId === -1；
+// Firefox 与合成测试则常为 (0,0)、(-1,-1) 或缺失坐标。
+export function isKeyboardContextMenuEvent(event) {
+  if (!event || typeof event !== "object") return true;
+  if ((event.pointerType === "touch" || event.pointerType === "pen") && hasFiniteContextPoint(event)) return false;
+  if (event.button === -1) return true;
+  if (typeof event.pointerType === "string" && event.pointerType === "") return true;
+  if (typeof event.pointerId === "number" && event.pointerId === -1) return true;
+  return !hasFiniteContextPoint(event);
+}
+export function contextMenuPointerPosition(event) {
+  return !isKeyboardContextMenuEvent(event) && hasFiniteContextPoint(event)
+    ? { x: event.clientX, y: event.clientY }
+    : null;
+}
+// 统一归一化上下文菜单（contextmenu / Shift+F10 / ContextMenu）展开参数，避免各调用点漏配键盘识别、坐标校验、focus 或 restoreFocus。
+export function resolveContextMenuPopupOptions(event, {
+  fallbackPosition = null,
+  pointerFocus = false,
+  ...rest
+} = {}) {
+  const keyboardTrigger = isKeyboardContextMenuEvent(event);
+  const position = !keyboardTrigger && hasFiniteContextPoint(event)
+    ? { x: event.clientX, y: event.clientY }
+    : (typeof fallbackPosition === "function" ? fallbackPosition() : fallbackPosition);
+  return {
+    ...rest,
+    position,
+    focus: keyboardTrigger ? true : pointerFocus,
+    restoreFocus: keyboardTrigger,
+  };
 }
 export function togglePopup(trigger) {
   if (activePopup?.trigger === trigger) closePopup(true);
@@ -208,7 +252,10 @@ export function openPopup(trigger, {
   const resolvedManagesAria = managesAria ?? (trigger.popupManagesAria !== false
     && !["treeitem", "tab"].includes(trigger.getAttribute?.("role")));
   const resolvedPreserveSelection = preserveSelection ?? (trigger.popupPreserveSelection === true);
-  const resolvedRestoreFocus = restoreFocus ?? (trigger.popupRestoreFocus !== false);
+  // 用户要求全库统一焦点治理（UI-003 扩展）：带指针坐标 position 展开的右键/长按上下文菜单（侧栏行、文件树/变更、
+  // 正文文件引用、右侧标签、待发队列、图片等）默认不回焦触发元素，避免按 Esc 或点选后凭空挂出焦点框；
+  // 键盘 ContextMenu / Shift+F10（position 为空）与普通按钮/Select 下拉仍默认回焦。
+  const resolvedRestoreFocus = restoreFocus ?? (trigger.popupRestoreFocus !== false && !position);
   activePopup = { node, trigger, list, input: null, query, position, managesAria: resolvedManagesAria,
     preserveSelection: resolvedPreserveSelection, restoreFocusOnClose: resolvedRestoreFocus,
     searchBefore: note && trigger.popupNotePosition === "top" ? note : list,
@@ -233,7 +280,7 @@ export function openPopup(trigger, {
     const dismiss = element("div", "session-tools-menu-dismiss");
     dismiss.onpointerdown = event => { event.preventDefault(); event.stopPropagation(); };
     dismiss.onclick = event => {
-      event.preventDefault(); event.stopPropagation(); closePopup(true);
+      event.preventDefault(); event.stopPropagation(); closePopup(!isPointerActivation(event));
     };
     activePopup.dismiss = dismiss;
     popupHost.append(dismiss);
@@ -290,7 +337,14 @@ export function openPopup(trigger, {
     } else if (event.target !== input && event.key.length === 1 && !event.ctrlKey && !event.metaKey && event.key !== " ") {
       const start = options.indexOf(document.activeElement) + 1;
       const ordered = [...options.slice(start), ...options.slice(0, start)];
-      ordered.find(option => option.textContent.trim().toLowerCase().startsWith(event.key.toLowerCase()))?.focus();
+      const matched = ordered.find(option => option.textContent.trim().toLowerCase().startsWith(event.key.toLowerCase()));
+      if (matched) {
+        // 指针打开菜单后直接按字母/数字键首字母跳转属于键盘导航，切入 keyboard 模态保证 1px 内描边立即可见。
+        if (typeof document !== "undefined" && document.documentElement?.dataset) {
+          document.documentElement.dataset.inputModality = "keyboard";
+        }
+        matched.focus();
+      }
     }
   };
 }
@@ -402,13 +456,17 @@ export function renderPopup({ skipUnchanged = false } = {}) {
       role: itemRole,
       submenu: !!option.submenu, labelClassName: "popup-option-label",
       className: `popup-option${option.footer ? " popup-option-footer" : ""}${option.danger ? " popup-option-danger" : ""}`,
-      action: () => {
+      action: event => {
         const current = node._popupOption || option;
         if (trigger.disabled || trigger.isConnected === false || trigger.closest?.("[hidden],[inert]")
             || node.disabled || activePopup?.trigger !== trigger || !list.contains(node)) return;
         if (current.submenu) { openPopupSubmenu(node, current, true); return; }
         // 实例多选菜单允许连续选择；旧菜单节点的迟到点击不能覆盖重绘后的选择状态。
-        if (trigger.selectOptions || !current.keepOpen) closePopup(true);
+        // 用户反馈（UI-003）：鼠标/触控点选动作菜单项后不得强行将焦点回推给触发器（如仅悬停显示的侧栏“…”按钮），
+        // 避免紧随打开的删除确认或重命名弹窗在按回车/Esc 关闭时把键盘 :focus-visible 描边泄漏到原菜单按钮并使其滞留可见；
+        // Select 下拉与键盘触发（Enter/Space 或搜索回车）仍恢复焦点，保留完整键盘导航顺序。
+        const restoreFocus = Boolean(trigger.selectOptions) || !isPointerActivation(event);
+        if (trigger.selectOptions || !current.keepOpen) closePopup(restoreFocus);
         if (trigger.selectOptions) {
           commitSelection(trigger, current.value);
         } else void current.action();
@@ -631,10 +689,10 @@ function renderPopupSubmenu(popup, submenu, choices, { skipUnchanged = false } =
   for (const option of choices) {
     let node;
     node = createMenuItem({ ...option, labelClassName: "popup-option-label",
-      className: `popup-option${option.danger ? " popup-option-danger" : ""}`, action: () => {
+      className: `popup-option${option.danger ? " popup-option-danger" : ""}`, action: event => {
         const current = node._popupSubOption || option;
         if (activePopup !== popup || popup.submenu !== submenu || node.disabled || !submenu.list.contains(node)) return;
-        if (!current.keepOpen) closePopup(true);
+        if (!current.keepOpen) closePopup(typeof isPointerActivation === "function" ? !isPointerActivation(event) : true);
         void current.action?.();
       }
     });

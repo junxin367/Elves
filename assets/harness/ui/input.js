@@ -196,6 +196,47 @@ export function applyTextInput(input, {
 }
 
 const searchDisposers = new WeakMap();
+const actionInputFocusBound = new WeakMap();
+
+// 显式维护复合带后置动作输入框的 data-input-focused 状态（不依赖 :has()，且不受 React 重渲染覆写 className 影响）：
+// 指针态点击复制/显隐按钮不令整框滞留蓝框，键盘 Tab 聚焦后置按钮由外框承接单一 1px 内描边并由按钮自身高亮背景，消除双层套框。
+function bindActionInputFocusState(wrap, input) {
+  if (!wrap || !input || !wrap.dataset) return;
+  const setFocused = focused => {
+    if (!wrap.dataset) return;
+    if (focused) wrap.dataset.inputFocused = "true";
+    else delete wrap.dataset.inputFocused;
+  };
+  const syncNow = () => {
+    if (typeof document !== "undefined") setFocused(document.activeElement === input);
+  };
+  if (typeof input.addEventListener !== "function") {
+    syncNow();
+    return;
+  }
+  const bound = actionInputFocusBound.get(wrap);
+  if (bound?.input === input) {
+    syncNow();
+    return;
+  }
+  if (bound) {
+    bound.input.removeEventListener("focus", bound.onFocus);
+    bound.input.removeEventListener("blur", bound.onBlur);
+    if (bound.onWrapFocusIn && typeof wrap.removeEventListener === "function") {
+      wrap.removeEventListener("focusin", bound.onWrapFocusIn);
+    }
+  }
+  const onFocus = () => setFocused(true);
+  const onBlur = () => setFocused(false);
+  const onWrapFocusIn = event => {
+    if (event?.target && event.target !== input) setFocused(false);
+  };
+  input.addEventListener("focus", onFocus);
+  input.addEventListener("blur", onBlur);
+  if (typeof wrap.addEventListener === "function") wrap.addEventListener("focusin", onWrapFocusIn);
+  actionInputFocusBound.set(wrap, { input, onFocus, onBlur, onWrapFocusIn });
+  syncNow();
+}
 
 function applyCommonInputAttrs(input, {
   id = "",
@@ -324,6 +365,7 @@ export function applyActionInput(wrap, {
     : findDirectChild(wrap, child => String(child?.tagName || "").toLowerCase() === "input");
   if (input) {
     input.className = joinUnitClasses(input.className || "", ["ui-input-action-field", inputClassName]);
+    bindActionInputFocusState(wrap, input);
   }
   return { wrap, input };
 }

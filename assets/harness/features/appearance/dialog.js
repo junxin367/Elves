@@ -331,7 +331,8 @@ function openAppearanceColorPicker(trigger, label, color, onChange) {
   };
   trigger.popupWidth = 240; trigger.popupMaxHeight = 360;
   trigger.setAttribute("aria-expanded", "true"); trigger.setAttribute("aria-controls", node.id);
-  setActivePopup({ node, trigger, syncColor(value) {
+  // 声明 managesAria: true 确保 closePopup 时同步复位 aria-expanded="false" 与移除 aria-controls，避免已关闭色块按钮绕过指针态抑制。
+  setActivePopup({ node, trigger, managesAria: true, syncColor(value) {
     if (value.toLowerCase() !== currentColor) {
       const next = appearanceHexToHsv(value);
       if (next) { hsv = { ...next, h: next.s ? next.h : hsv.h }; currentColor = value.toLowerCase(); }

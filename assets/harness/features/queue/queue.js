@@ -518,7 +518,12 @@ function renderQueuedMessages(messages, previous = null) {
       event.stopPropagation?.();
       if (readMainSessionState().thread?.backend === "claude" && (readMainSessionState().thread.capabilities?.remoteQueue !== true || accepted)) return;
       if (queueDrag || event.target.closest(".queued-drag-handle")) return;
-      openPopup(menu, { position: { x: event.clientX, y: event.clientY } });
+      const hasPoint = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+        && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
+      const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
+      const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
+      const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
+      openPopup(menu, { position });
     };
     // 用户改为远程服务保存待发消息：具备 remoteQueue 时允许逐条引导、编辑、删除和排序；
     // 已投递给原生的旧记录仍只展示接收状态，不能伪装成可修改的未发送消息。

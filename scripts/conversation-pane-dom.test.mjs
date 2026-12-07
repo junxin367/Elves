@@ -3590,3 +3590,691 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
     await new Promise(resolve => mock.server.close(resolve));
   }
 });
+
+test("UI-003 真实无头浏览器回归：全库指针态防误亮焦点框、悬停操作栏防滞留与键盘 1px 内描边统一", async t => {
+  const browserExe = await findChromiumExecutable();
+  if (!browserExe) {
+    t.skip("当前环境未检测到 Chrome / Edge / Chromium，跳过 UI-003 真实浏览器回归");
+    return;
+  }
+
+  const html = `<!doctype html>
+<html lang="zh-CN" data-input-modality="pointer">
+<head>
+  <meta charset="utf-8">
+  <title>UI-003 Full Focus Governance Regression</title>
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    body { margin: 0; background: var(--bg); color: var(--text); display: flex; gap: 16px; }
+    .sidebar { width: 260px; height: 480px; display: flex; flex-direction: column; }
+    .sidebar-content { flex: 1; overflow-y: scroll; }
+    .main-area { padding: 16px; display: flex; flex-direction: column; gap: 12px; width: 420px; }
+    .main-area .appearance-screen { min-height: 0; height: auto; padding: 0; }
+  </style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="sidebar-content" id="sidebar-content">
+      <div class="thread-row selected" id="row1" data-thread-id="t1">
+        <button type="button" class="thread-link"><span class="thread-copy"><span class="thread-label">继续之前的对话</span><span class="thread-project">CodexPlusPlus</span></span></button>
+        <span class="thread-state unread"></span>
+      </div>
+      <div class="project-header" id="proj1" style="display:flex;align-items:center">
+        <button type="button" id="proj-title" class="project-title">CodexPlusPlus</button>
+        <button type="button" id="proj-menu" class="icon-button row-menu-button" aria-haspopup="menu" aria-expanded="false">...</button>
+      </div>
+      <div id="select-host"></div>
+      <div style="height:600px"></div>
+    </div>
+  </aside>
+  <main class="main-area">
+    <button id="vis-confirm-btn" type="button" class="ui-button ui-button--secondary">打开确认框</button>
+    <button id="vis-form-btn" type="button" class="ui-button ui-button--secondary">打开表单弹窗</button>
+    <button id="img-thumb-btn" type="button" class="file-image-trigger">预览图片</button>
+    <button id="send" type="button" class="send-button" style="width:28px;height:28px;border-radius:50%">↑</button>
+    <div class="user-message" id="user-msg-1">
+      <div class="user-bubble">hello</div>
+      <div class="message-action-space">
+        <div class="message-actions user-message-action">
+          <button id="msg-copy-btn" type="button" class="message-action-button">复制</button>
+        </div>
+      </div>
+    </div>
+    <div class="session-files-list">
+      <button id="file-tree-item" type="button" class="session-tools-file" role="treeitem">README.md</button>
+    </div>
+    <button id="reader-tab-item" type="button" class="workspace-reader-tab-select">Tab 1</button>
+    <button id="perm-btn" type="button" class="permission-button">权限模式</button>
+    <div class="appearance-screen">
+      <h2 id="settings-heading" tabindex="-1">设置</h2>
+      <button id="app-select-btn" type="button" class="select-trigger">默认主题</button>
+      <div id="settings-action-input-host"></div>
+    </div>
+    <div id="dt-host"></div>
+    <div id="action-input-host"></div>
+    <input id="ctx-text-input" type="text" class="ui-input" value="hello world">
+    <div id="code-scroll" tabindex="0">const x = 1;</div>
+    <details open>
+      <summary id="test-summary">变更摘要</summary>
+      <a id="test-link" href="#demo">外部链接</a>
+    </details>
+  </main>
+  <script type="module">
+    import { setConnected } from "/core/state.js";
+    import { rowMenu, bindSidebarRowMenu } from "/features/sidebar/actions.js";
+    import { confirmAction, createModalDialog } from "/ui/dialog.js";
+    import { createDateTimePicker } from "/ui/datetime.js";
+    import { createActionInput } from "/ui/input.js";
+    import { bindImageContextMenu } from "/ui/media-menu.js";
+    import { installTextContextMenu } from "/ui/text-context-menu.js";
+    import { openPopup } from "/ui/popup.js";
+    import { selectControl } from "/ui/select.js";
+    import { installGlobalInputHandlers } from "/features/global-input.js";
+    setConnected(true);
+    installGlobalInputHandlers();
+    installTextContextMenu({ isDesktopClient: () => true });
+    const row1 = document.getElementById("row1");
+    const menu1 = rowMenu("menu1", "继续之前的对话 的会话菜单", [
+      {
+        value: "rename",
+        label: "重命名",
+        action: () => {
+          const modal = createModalDialog({ id: "rename-thread-dialog", title: "重命名会话", showFooter: false });
+          const saveBtn = document.createElement("button");
+          saveBtn.type = "button";
+          saveBtn.textContent = "保存";
+          saveBtn.onclick = () => modal.close("saved");
+          modal.body.append(saveBtn);
+          modal.open({ initialFocus: saveBtn });
+        }
+      },
+      {
+        value: "delete",
+        label: "删除会话",
+        danger: true,
+        action: () => { void confirmAction("删除会话", "将永久删除该会话。确定删除吗？", "删除会话", true); }
+      }
+    ]);
+    row1.append(menu1);
+    bindSidebarRowMenu(row1, menu1);
+    const sel = selectControl("sel1", "测试选择", [{ value: "a", label: "Alpha 选项" }, { value: "b", label: "Beta 选项" }], "a", "select-trigger--md");
+    document.getElementById("select-host").append(sel);
+    const dt = createDateTimePicker({ id: "dt1", triggerMode: "icon", value: "2026-12-06 10:00" });
+    document.getElementById("dt-host").append(dt);
+    const copyActionBtn = document.createElement("button");
+    copyActionBtn.id = "action-copy-btn";
+    copyActionBtn.type = "button";
+    copyActionBtn.textContent = "复制";
+    const actionInput = createActionInput({ id: "action-field-1", value: "https://example.test", readOnly: true, actions: [copyActionBtn] });
+    actionInput.wrap.id = "action-wrap-1";
+    document.getElementById("action-input-host").append(actionInput.wrap);
+    const settingsEyeBtn = document.createElement("button");
+    settingsEyeBtn.id = "settings-eye-btn";
+    settingsEyeBtn.type = "button";
+    settingsEyeBtn.textContent = "显隐";
+    const settingsActionInput = createActionInput({ id: "settings-key-field", value: "sk-test", type: "password", actions: [settingsEyeBtn] });
+    settingsActionInput.wrap.id = "settings-action-wrap";
+    document.getElementById("settings-action-input-host").append(settingsActionInput.wrap);
+    const imgThumbBtn = document.getElementById("img-thumb-btn");
+    const fakeImg = document.createElement("img");
+    fakeImg.src = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
+    bindImageContextMenu(imgThumbBtn, fakeImg);
+    document.getElementById("proj-title").setAttribute("aria-expanded", "true");
+
+    document.getElementById("vis-confirm-btn").onclick = () => {
+      void confirmAction("确认操作", "确定继续吗？", "确定", true);
+    };
+    document.getElementById("vis-form-btn").onclick = () => {
+      const m = createModalDialog({ id: "vis-form-dialog", title: "编辑表单", showFooter: false });
+      const inp = document.createElement("input");
+      inp.id = "vis-form-input";
+      inp.className = "ui-input";
+      const form = document.createElement("form");
+      form.onsubmit = event => { event.preventDefault(); m.close("saved"); };
+      form.append(inp);
+      m.body.append(form);
+      m.open({ initialFocus: inp });
+    };
+    document.getElementById("img-thumb-btn").onclick = () => {
+      const dlg = document.createElement("dialog");
+      dlg.id = "image-preview-dialog";
+      const trigger = document.activeElement;
+      const close = document.createElement("button");
+      close.textContent = "关闭";
+      close.onclick = () => dlg.close();
+      dlg.append(close);
+      document.body.append(dlg);
+      dlg.onclose = () => {
+        dlg.remove();
+        if (trigger?.isConnected && document.activeElement === document.body) trigger.focus({ preventScroll: true });
+      };
+      dlg.showModal();
+      close.focus();
+    };
+    const fileItem = document.getElementById("file-tree-item");
+    fileItem.menuOptions = [{ value: "open", label: "打开文件", action: () => {} }];
+    fileItem.oncontextmenu = e => { e.preventDefault(); openPopup(fileItem, { position: { x: e.clientX, y: e.clientY } }); };
+    const tabItem = document.getElementById("reader-tab-item");
+    tabItem.menuOptions = [{ value: "close", label: "关闭全部", action: () => {} }];
+    tabItem.oncontextmenu = e => { e.preventDefault(); openPopup(tabItem, { position: { x: e.clientX, y: e.clientY } }); };
+    window.__ui003Ready = true;
+  </script>
+</body>
+</html>`;
+
+  const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+    if (urlPath === "/__test__/ui003.html") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(html);
+      return;
+    }
+    const rel = urlPath.replace(/^\/+/, "");
+    const full = path.resolve(assetRoot, rel);
+    if (!full.startsWith(assetRoot) || !existsSync(full)) {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    const ext = path.extname(full);
+    res.writeHead(200, { "Content-Type": MIME_TYPES[ext] || "application/octet-stream" });
+    res.end(await readFile(full));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const browser = await launchHeadlessBrowser(browserExe);
+
+  try {
+    const { cdp } = browser;
+    const loadFresh = async () => {
+      await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/__test__/ui003.html` });
+      for (let i = 0; i < 60; i++) {
+        if (await cdp.eval("window.__ui003Ready === true")) break;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.equal(await cdp.eval("window.__ui003Ready === true"), true,
+        `UI-003 测试页应加载成功：${cdp.exceptions.join(" | ")}`);
+    };
+    const clickPoint = async (x, y, button = "left") => {
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount: 1 });
+    };
+    const pressKey = async (key, code, vk, text = "") => {
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: text ? "keyDown" : "rawKeyDown",
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+        nativeVirtualKeyCode: vk,
+        ...(text ? { text, unmodifiedText: text } : {}),
+      });
+      await cdp.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key,
+        code,
+        windowsVirtualKeyCode: vk,
+        nativeVirtualKeyCode: vk,
+      });
+    };
+    const centerOf = selector => cdp.eval(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      const b = el.getBoundingClientRect();
+      return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+    })()`);
+    const popupItemCenter = label => cdp.eval(`(() => {
+      const btn = [...document.querySelectorAll("#active-popup button")].find(n => n.textContent.includes(${JSON.stringify(label)}));
+      const b = btn.getBoundingClientRect();
+      return { x: b.left + b.width / 2, y: b.top + b.height / 2 };
+    })()`);
+    const inspectMenu = () => cdp.eval(`(() => {
+      const m = document.getElementById("menu1");
+      const sc = document.getElementById("sidebar-content");
+      const cs = getComputedStyle(m);
+      const mr = m.getBoundingClientRect();
+      const sr = sc.getBoundingClientRect();
+      const state = m.parentElement.querySelector(".thread-state");
+      return {
+        dialogOpen: !!document.querySelector("dialog[open]"),
+        popupOpen: !!document.getElementById("active-popup"),
+        activeId: document.activeElement?.id || document.activeElement?.tagName,
+        modality: document.documentElement.dataset.inputModality || "",
+        focusVisible: m.matches(":focus-visible"),
+        focused: m.matches(":focus"),
+        outlineStyle: cs.outlineStyle,
+        outlineWidth: cs.outlineWidth,
+        outlineOffset: cs.outlineOffset,
+        menuOpacity: Number(cs.opacity),
+        stateOpacity: Number(getComputedStyle(state).opacity),
+        menuRight: Math.round(mr.right),
+        scrollerClientRight: Math.round(sr.left + sc.clientWidth),
+        outlineOuterRight: Math.round(mr.right + parseFloat(cs.outlineOffset) + parseFloat(cs.outlineWidth)),
+      };
+    })()`);
+    const inspectEl = selector => cdp.eval(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      const cs = getComputedStyle(el);
+      return {
+        activeId: document.activeElement?.id || document.activeElement?.tagName,
+        modality: document.documentElement.dataset.inputModality || "",
+        focused: el.matches(":focus"),
+        outlineStyle: cs.outlineStyle,
+        outlineWidth: cs.outlineWidth,
+        outlineOffset: cs.outlineOffset,
+        borderTopColor: cs.borderTopColor,
+        opacity: Number(cs.opacity),
+      };
+    })()`);
+
+    // 1) 鼠标点击“…” → 点选“删除会话” → 回车/Esc → 移开鼠标：绝不残留焦点边框或让“…”滞留可见
+    await loadFresh();
+    const menuCenter = await centerOf("#menu1");
+    await clickPoint(menuCenter.x, menuCenter.y);
+    const delPos1 = await popupItemCenter("删除会话");
+    await clickPoint(delPos1.x, delPos1.y);
+    await pressKey("Enter", "Enter", 13, "\r");
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
+    await new Promise(resolve => setTimeout(resolve, 220));
+    const case1 = await inspectMenu();
+    assert.equal(case1.dialogOpen, false);
+    assert.equal(case1.focused, false, "鼠标点选删除后按回车，不得将焦点泄漏到“…”按钮");
+    assert.equal(case1.outlineStyle, "none");
+    assert.equal(case1.menuOpacity, 0, "移开鼠标后悬停菜单按钮应恢复隐藏");
+    assert.equal(case1.stateOpacity, 1, "未读/状态图标应恢复可见");
+
+    // 2) 鼠标左键点击“…” → 直接按 Esc → 移开鼠标：指针态下不得亮蓝框或滞留“…”
+    await loadFresh();
+    await clickPoint(menuCenter.x, menuCenter.y);
+    await pressKey("Escape", "Escape", 27);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
+    await new Promise(resolve => setTimeout(resolve, 220));
+    const case2 = await inspectMenu();
+    assert.equal(case2.popupOpen, false);
+    assert.equal(case2.modality, "pointer");
+    assert.equal(case2.outlineStyle, "none", "鼠标点开菜单后按 Esc 不得亮蓝框");
+    assert.equal(case2.menuOpacity, 0, "移开鼠标后“…”必须隐藏，不得滞留");
+
+    // 3) 鼠标右键会话行 / 文件树 / 右侧标签 → 按 Esc：不回焦锚点、不亮紫/蓝框
+    await loadFresh();
+    const rowPos = await cdp.eval(`(() => { const b = document.getElementById("row1").getBoundingClientRect(); return { x: b.left + 40, y: b.top + b.height / 2 }; })()`);
+    await clickPoint(rowPos.x, rowPos.y, "right");
+    await pressKey("Escape", "Escape", 27);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
+    await new Promise(resolve => setTimeout(resolve, 220));
+    const case3Row = await inspectMenu();
+    assert.equal(case3Row.focused, false);
+    assert.equal(case3Row.menuOpacity, 0);
+
+    const filePos = await centerOf("#file-tree-item");
+    await clickPoint(filePos.x, filePos.y, "right");
+    await pressKey("Escape", "Escape", 27);
+    const case3File = await inspectEl("#file-tree-item");
+    assert.equal(case3File.focused, false, "右键文件树按 Esc 不得回焦文件行");
+    assert.equal(case3File.outlineStyle, "none");
+
+    const tabPos = await centerOf("#reader-tab-item");
+    await clickPoint(tabPos.x, tabPos.y, "right");
+    await pressKey("Escape", "Escape", 27);
+    const case3Tab = await inspectEl("#reader-tab-item");
+    assert.equal(case3Tab.focused, false, "右键阅读标签按 Esc 不得回焦标签");
+    assert.equal(case3Tab.outlineStyle, "none");
+
+    // 4) 鼠标点普通次按钮 → 确认弹窗按回车：保留真实 DOM 回焦与原边框，不亮蓝框；紧接着按 Tab 顺序跳到下一按钮并亮 1px 内描边
+    await loadFresh();
+    const visConfirmPos = await centerOf("#vis-confirm-btn");
+    await clickPoint(visConfirmPos.x, visConfirmPos.y);
+    await pressKey("Enter", "Enter", 13, "\r");
+    const case4AfterEnter = await inspectEl("#vis-confirm-btn");
+    assert.equal(case4AfterEnter.activeId, "vis-confirm-btn", "弹窗关闭须保留真实 DOM 回焦顺序（DESIGN.md 86）");
+    assert.equal(case4AfterEnter.modality, "pointer");
+    assert.equal(case4AfterEnter.outlineStyle, "none", "指针态弹窗回车后不得在原按钮亮蓝框");
+    assert.notEqual(case4AfterEnter.borderTopColor, "rgba(0, 0, 0, 0)", "次按钮原边框不得因隐藏焦点框而变透明");
+    await pressKey("Tab", "Tab", 9);
+    const case4AfterTab = await inspectEl("#vis-form-btn");
+    assert.equal(case4AfterTab.activeId, "vis-form-btn", "紧接着按 Tab 必须顺延到下一个按钮");
+    assert.equal(case4AfterTab.modality, "keyboard");
+    assert.equal(case4AfterTab.outlineStyle, "solid");
+    assert.equal(case4AfterTab.outlineWidth, "1px");
+    assert.equal(case4AfterTab.outlineOffset, "-1px");
+
+    // 5) 鼠标点表单弹窗 → 输入框保持 1px 焦点框 → 打字回车提交 → 原触发按钮无蓝框且保留边框；图片预览按 Esc 无 2px 外蓝框
+    await loadFresh();
+    const visFormPos = await centerOf("#vis-form-btn");
+    await clickPoint(visFormPos.x, visFormPos.y);
+    const formInputFocus = await inspectEl("#vis-form-input");
+    assert.equal(formInputFocus.outlineStyle, "solid", "文本输入框在 pointer 模态下必须保留 1px 焦点框");
+    assert.equal(formInputFocus.outlineWidth, "1px");
+    assert.equal(formInputFocus.outlineOffset, "-1px");
+    await cdp.send("Input.insertText", { text: "新名称" });
+    await pressKey("Enter", "Enter", 13, "\r");
+    const case5AfterSubmit = await inspectEl("#vis-form-btn");
+    assert.equal(case5AfterSubmit.modality, "pointer");
+    assert.equal(case5AfterSubmit.outlineStyle, "none");
+    assert.notEqual(case5AfterSubmit.borderTopColor, "rgba(0, 0, 0, 0)");
+
+    const imgPos = await centerOf("#img-thumb-btn");
+    await clickPoint(imgPos.x, imgPos.y);
+    await pressKey("Escape", "Escape", 27);
+    const case5Img = await inspectEl("#img-thumb-btn");
+    assert.equal(case5Img.outlineStyle, "none", "鼠标点开图片预览按 Esc 不得在缩略图亮蓝框");
+
+    // 6) 鼠标点消息「复制」与项目折叠标题后移开鼠标：悬停操作栏与项目“…”正常隐藏，不再滞留
+    await loadFresh();
+    const copyPos = await centerOf("#msg-copy-btn");
+    await clickPoint(copyPos.x, copyPos.y);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
+    await new Promise(resolve => setTimeout(resolve, 220));
+    const msgBarOpacity = await cdp.eval(`Number(getComputedStyle(document.querySelector(".user-message-action")).opacity)`);
+    assert.equal(msgBarOpacity, 0, "鼠标点完消息复制移开后操作栏必须隐藏");
+
+    const projPos = await centerOf("#proj-title");
+    await clickPoint(projPos.x, projPos.y);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
+    await new Promise(resolve => setTimeout(resolve, 220));
+    const projMenuOpacity = await cdp.eval(`Number(getComputedStyle(document.getElementById("proj-menu")).opacity)`);
+    assert.equal(projMenuOpacity, 0, "鼠标点完项目标题移开后项目“…”按钮必须隐藏");
+
+    // 7) 键盘路径：鼠标点开“…”后按 ArrowDown 切入 keyboard，再按 Esc 移开鼠标 → “…”保持可见并显示无裁切 1px 内描边；
+    //    以及纯键盘 Tab 全链路、文件树/标签 1px 内描边、实心圆 #send 2px 对比度外环
+    await loadFresh();
+    await clickPoint(menuCenter.x, menuCenter.y);
+    await pressKey("ArrowDown", "ArrowDown", 40);
+    await pressKey("Escape", "Escape", 27);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
+    await new Promise(resolve => setTimeout(resolve, 220));
+    const case7ArrowEsc = await inspectMenu();
+    assert.equal(case7ArrowEsc.activeId, "menu1");
+    assert.equal(case7ArrowEsc.modality, "keyboard", "在弹层内按 ArrowDown 必须切入 keyboard 模态");
+    assert.equal(case7ArrowEsc.menuOpacity, 1, "键盘模态聚焦“…”按钮时即使移开鼠标也必须保持可见");
+    assert.equal(case7ArrowEsc.outlineStyle, "solid");
+    assert.equal(case7ArrowEsc.outlineWidth, "1px");
+    assert.equal(case7ArrowEsc.outlineOffset, "-1px");
+    assert.ok(case7ArrowEsc.outlineOuterRight <= case7ArrowEsc.scrollerClientRight,
+      `内描边右缘(${case7ArrowEsc.outlineOuterRight})不得超出侧栏滚动视口(${case7ArrowEsc.scrollerClientRight})被滚动条裁切`);
+
+    const keyboardStyles = await cdp.eval(`(() => {
+      const read = id => {
+        const el = document.getElementById(id);
+        el.focus();
+        const cs = getComputedStyle(el);
+        return { style: cs.outlineStyle, width: cs.outlineWidth, offset: cs.outlineOffset };
+      };
+      return {
+        send: read("send"),
+        file: read("file-tree-item"),
+        tab: read("reader-tab-item"),
+        img: read("img-thumb-btn"),
+      };
+    })()`);
+    assert.deepEqual(keyboardStyles.send, { style: "solid", width: "1px", offset: "2px" }, "实心圆 #send 保留 2px 外环保障对比度");
+    assert.deepEqual(keyboardStyles.file, { style: "solid", width: "1px", offset: "-1px" }, "文件树键盘焦点统一 1px 内描边");
+    assert.deepEqual(keyboardStyles.tab, { style: "solid", width: "1px", offset: "-1px" }, "阅读标签键盘焦点统一 1px 内描边");
+    assert.deepEqual(keyboardStyles.img, { style: "solid", width: "1px", offset: "-1px" }, "图片触发器键盘焦点统一 1px 内描边");
+
+    // 8) Select 鼠标选定仍正常更新值并回焦触发器，且不误挂焦点框；指针打开后按首字母跳转自动切入 keyboard 并亮 1px 内描边（第 1 轮 P1-6）
+    await loadFresh();
+    const selPos = await centerOf("#sel1");
+    await clickPoint(selPos.x, selPos.y);
+    const optBPos = await popupItemCenter("Beta 选项");
+    await clickPoint(optBPos.x, optBPos.y);
+    const selState = await inspectEl("#sel1");
+    assert.equal(await cdp.eval(`document.getElementById("sel1").value`), "b");
+    assert.equal(selState.activeId, "sel1");
+    assert.equal(selState.outlineStyle, "none");
+
+    await clickPoint(selPos.x, selPos.y);
+    assert.equal(await cdp.eval(`document.documentElement.dataset.inputModality`), "pointer");
+    await pressKey("a", "KeyA", 65, "a");
+    const typeaheadState = await cdp.eval(`(() => {
+      const active = document.activeElement;
+      const cs = active ? getComputedStyle(active) : null;
+      return {
+        modality: document.documentElement.dataset.inputModality || "",
+        text: active?.textContent?.trim() || "",
+        outlineStyle: cs?.outlineStyle || "",
+        outlineWidth: cs?.outlineWidth || "",
+        outlineOffset: cs?.outlineOffset || "",
+      };
+    })()`);
+    assert.equal(typeaheadState.modality, "keyboard", "指针打开菜单后首字母跳转须切入 keyboard 模态");
+    assert.ok(typeaheadState.text.includes("Alpha"), "首字母 a 应聚焦 Alpha 选项");
+    assert.equal(typeaheadState.outlineStyle, "solid");
+    assert.equal(typeaheadState.outlineWidth, "1px");
+    assert.equal(typeaheadState.outlineOffset, "-1px");
+    await pressKey("Escape", "Escape", 27);
+
+    // 9) 第 1 轮回归 P1-2：PC 端 Tab 聚焦 .thread-link 时不得提前显示“…”盖住 .thread-state，且 disabled 的“…”永不显示
+    await loadFresh();
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
+    await pressKey("Tab", "Tab", 9);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const case9Link = await inspectMenu();
+    assert.equal(case9Link.modality, "keyboard");
+    assert.equal(case9Link.menuOpacity, 0, "PC 端 Tab 仅落在 .thread-link 时不得提前显示“…”遮挡状态图标");
+    assert.equal(case9Link.stateOpacity, 1, "PC 端 Tab 落在 .thread-link 时 .thread-state 应保持完整可见");
+    const case9DisabledOpacity = await cdp.eval(`(() => {
+      const m = document.getElementById("menu1");
+      m.disabled = true;
+      const op = Number(getComputedStyle(m).opacity);
+      m.disabled = false;
+      return op;
+    })()`);
+    assert.equal(case9DisabledOpacity, 0, "disabled 的行内菜单按钮在键盘模态下绝不得被显示");
+
+    // 10) 第 1 轮回归 P1-7：pointer 模态聚焦 .permission-button / .appearance-screen .select-trigger 移开鼠标后不得滞留悬停背景
+    await loadFresh();
+    const restBg = await cdp.eval(`({
+      perm: getComputedStyle(document.getElementById("perm-btn")).backgroundColor,
+      appSel: getComputedStyle(document.getElementById("app-select-btn")).backgroundColor,
+    })`);
+    const permPos = await centerOf("#perm-btn");
+    await clickPoint(permPos.x, permPos.y);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const permAfter = await cdp.eval(`({
+      focused: document.activeElement?.id === "perm-btn",
+      bg: getComputedStyle(document.getElementById("perm-btn")).backgroundColor,
+      outline: getComputedStyle(document.getElementById("perm-btn")).outlineStyle,
+    })`);
+    assert.equal(permAfter.focused, true);
+    assert.equal(permAfter.outline, "none");
+    assert.equal(permAfter.bg, restBg.perm, "pointer 模态点击权限按钮移开后不得滞留 :focus-visible 悬停背景");
+
+    const appSelPos = await centerOf("#app-select-btn");
+    await clickPoint(appSelPos.x, appSelPos.y);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const appSelAfter = await cdp.eval(`({
+      focused: document.activeElement?.id === "app-select-btn",
+      bg: getComputedStyle(document.getElementById("app-select-btn")).backgroundColor,
+      outline: getComputedStyle(document.getElementById("app-select-btn")).outlineStyle,
+    })`);
+    assert.equal(appSelAfter.focused, true);
+    assert.equal(appSelAfter.outline, "none");
+    assert.equal(appSelAfter.bg, restBg.appSel, "pointer 模态点击外观下拉触发器移开后不得滞留悬停背景");
+
+    // 11) 第 1 轮回归 P2-1：DateTime icon 模式点击图标打开再 Esc，pointer 模态整框不得滞留蓝框；点击文本输入区则保留 1px 内描边
+    await loadFresh();
+    const dtIconPos = await centerOf("#dt1 .ui-datetime-icon-btn");
+    await clickPoint(dtIconPos.x, dtIconPos.y);
+    assert.equal(await cdp.eval(`!!document.querySelector(".ui-datetime-popover")`), true, "点击 DateTime 图标按钮应展开浮层");
+    await pressKey("Escape", "Escape", 27);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 900, y: 700 });
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const dtAfterEsc = await cdp.eval(`(() => {
+      const box = document.getElementById("dt1");
+      const iconBtn = box.querySelector(".ui-datetime-icon-btn");
+      return {
+        modality: document.documentElement.dataset.inputModality || "",
+        popoverOpen: !!document.querySelector(".ui-datetime-popover"),
+        iconFocused: document.activeElement === iconBtn,
+        iconOutline: getComputedStyle(iconBtn).outlineStyle,
+        boxOutline: getComputedStyle(box).outlineStyle,
+      };
+    })()`);
+    assert.equal(dtAfterEsc.popoverOpen, false, "按 Esc 应关闭 DateTime 浮层");
+    assert.equal(dtAfterEsc.modality, "pointer");
+    assert.equal(dtAfterEsc.iconFocused, true, "DateTime icon 模式 Esc 关闭应回焦日历图标按钮");
+    assert.equal(dtAfterEsc.iconOutline, "none");
+    assert.equal(dtAfterEsc.boxOutline, "none", "pointer 模态仅图标按钮持焦时 DateTime 整框不得滞留蓝框");
+
+    const dtInputPos = await centerOf("#dt1 .ui-datetime-input");
+    await clickPoint(dtInputPos.x, dtInputPos.y);
+    const dtAfterInputClick = await inspectEl("#dt1");
+    assert.equal(dtAfterInputClick.modality, "pointer");
+    assert.equal(await cdp.eval(`document.getElementById("dt1").dataset.inputFocused`), "true");
+    assert.equal(dtAfterInputClick.outlineStyle, "solid", "点击 DateTime 文本输入区在 pointer 模态下必须保留 1px 焦点框");
+    assert.equal(dtAfterInputClick.outlineWidth, "1px");
+    assert.equal(dtAfterInputClick.outlineOffset, "-1px");
+
+    // 12) 第 2 轮回归 P1-3 / P2-1 / P2-2 / P2-4：
+    //     - 键盘 contextmenu (0,0) 打开图片菜单自动聚焦首项；
+    //     - 普通 aria-expanded="true" 折叠按钮在 pointer 模态不误亮蓝框；
+    //     - .ui-input-action-wrap 点击后置按钮不滞留蓝框、点击输入区保留 1px 内描边、键盘 Tab 到后置按钮消除双层套框；
+    //     - summary 与 a 在键盘模态均采用 1px 内描边，指针模态无蓝框。
+    await loadFresh();
+    // P1-3: 键盘无坐标 contextmenu 自动聚焦“复制图片”
+    const mediaMenuFocused = await cdp.eval(`(() => {
+      const btn = document.getElementById("img-thumb-btn");
+      btn.focus();
+      btn.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 0, clientY: 0 }));
+      return {
+        popupOpen: !!document.getElementById("active-popup"),
+        activeText: document.activeElement?.textContent?.trim() || "",
+      };
+    })()`);
+    assert.equal(mediaMenuFocused.popupOpen, true);
+    assert.ok(mediaMenuFocused.activeText.includes("复制图片"), "键盘触发图片右键菜单必须自动聚焦“复制图片”菜单项");
+    await pressKey("Escape", "Escape", 27);
+
+    // P2-1: 常驻 aria-expanded="true" 折叠标题在 pointer 模态下按 Enter 不亮焦点蓝框
+    const projExpandedPos = await centerOf("#proj-title");
+    await clickPoint(projExpandedPos.x, projExpandedPos.y);
+    await pressKey("Enter", "Enter", 13, "\r");
+    const projExpandedState = await inspectEl("#proj-title");
+    assert.equal(projExpandedState.modality, "pointer");
+    assert.equal(projExpandedState.outlineStyle, "none", "非下拉触发器的 aria-expanded=true 按钮在 pointer 模态下不得亮焦点框");
+
+    // P2-2: .ui-input-action-wrap 指针点击后置按钮不滞留蓝框，点击输入区亮 1px 内描边，键盘 Tab 后置按钮无双层套框
+    const actionBtnPos = await centerOf("#action-copy-btn");
+    await clickPoint(actionBtnPos.x, actionBtnPos.y);
+    const wrapAfterBtnClick = await inspectEl("#action-wrap-1");
+    assert.equal(wrapAfterBtnClick.modality, "pointer");
+    assert.equal(wrapAfterBtnClick.outlineStyle, "none", "pointer 模态点击复合输入框后置按钮不得令整框滞留蓝框");
+    const actionFieldPos = await centerOf("#action-field-1");
+    await clickPoint(actionFieldPos.x, actionFieldPos.y);
+    const wrapAfterFieldClick = await inspectEl("#action-wrap-1");
+    assert.equal(wrapAfterFieldClick.outlineStyle, "solid", "点击复合输入框文本区在 pointer 模态下必须保留 1px 内描边");
+    assert.equal(wrapAfterFieldClick.outlineWidth, "1px");
+    assert.equal(wrapAfterFieldClick.outlineOffset, "-1px");
+    await pressKey("Tab", "Tab", 9);
+    const wrapAndBtnKeyboard = await cdp.eval(`(() => {
+      const wrap = document.getElementById("action-wrap-1");
+      const btn = document.getElementById("action-copy-btn");
+      return {
+        modality: document.documentElement.dataset.inputModality || "",
+        btnFocused: document.activeElement === btn,
+        wrapOutline: getComputedStyle(wrap).outlineStyle,
+        wrapWidth: getComputedStyle(wrap).outlineWidth,
+        wrapOffset: getComputedStyle(wrap).outlineOffset,
+        btnOutline: getComputedStyle(btn).outlineStyle,
+      };
+    })()`);
+    assert.equal(wrapAndBtnKeyboard.modality, "keyboard");
+    assert.equal(wrapAndBtnKeyboard.btnFocused, true);
+    assert.equal(wrapAndBtnKeyboard.wrapOutline, "solid");
+    assert.equal(wrapAndBtnKeyboard.wrapWidth, "1px");
+    assert.equal(wrapAndBtnKeyboard.wrapOffset, "-1px");
+    assert.equal(wrapAndBtnKeyboard.btnOutline, "none", "键盘 Tab 聚焦复合输入框后置按钮不得出现双层套框");
+
+    // P2-4: summary 与 a 键盘模态统一 1px 内描边
+    const summaryLinkStyles = await cdp.eval(`(() => {
+      const read = id => {
+        const el = document.getElementById(id);
+        el.focus();
+        const cs = getComputedStyle(el);
+        return { style: cs.outlineStyle, width: cs.outlineWidth, offset: cs.outlineOffset };
+      };
+      return {
+        summary: read("test-summary"),
+        link: read("test-link"),
+        codeScroll: read("code-scroll"),
+        headingNegTab: read("settings-heading"),
+      };
+    })()`);
+    assert.deepEqual(summaryLinkStyles.summary, { style: "solid", width: "1px", offset: "-1px" }, "summary 键盘焦点必须采用 1px 内描边");
+    assert.deepEqual(summaryLinkStyles.link, { style: "solid", width: "1px", offset: "-1px" }, "a 链接键盘焦点必须采用 1px 内描边");
+    assert.deepEqual(summaryLinkStyles.codeScroll, { style: "solid", width: "1px", offset: "-1px" }, "tabindex=0 可滚动区域键盘焦点必须采用 1px 内描边");
+    assert.equal(summaryLinkStyles.headingNegTab.style, "none", "程序聚焦的非交互 tabindex=-1 语义标题在键盘模态不得亮出边框（第 3 轮 #3）");
+
+    // 13) 第 3 轮回归 #2 与 #4：
+    //     - 设置页 .appearance-screen 内的 .ui-input-action-btn 在键盘 Tab 聚焦时不出现双层套框；
+    //     - 输入框键盘 Shift+F10 / ContextMenu（(0,0)）打开编辑菜单后按 Esc 必须回焦输入框而非跌落 body。
+    await loadFresh();
+    await cdp.eval(`document.getElementById("settings-key-field").focus()`);
+    await pressKey("Tab", "Tab", 9);
+    const settingsActionState = await cdp.eval(`(() => {
+      const wrap = document.getElementById("settings-action-wrap");
+      const btn = document.getElementById("settings-eye-btn");
+      return {
+        modality: document.documentElement.dataset.inputModality || "",
+        btnFocused: document.activeElement === btn,
+        wrapOutline: getComputedStyle(wrap).outlineStyle,
+        wrapWidth: getComputedStyle(wrap).outlineWidth,
+        wrapOffset: getComputedStyle(wrap).outlineOffset,
+        btnOutline: getComputedStyle(btn).outlineStyle,
+      };
+    })()`);
+    assert.equal(settingsActionState.modality, "keyboard");
+    assert.equal(settingsActionState.btnFocused, true);
+    assert.equal(settingsActionState.wrapOutline, "solid");
+    assert.equal(settingsActionState.wrapWidth, "1px");
+    assert.equal(settingsActionState.wrapOffset, "-1px");
+    assert.equal(settingsActionState.btnOutline, "none", "设置页复合输入框后置按钮键盘聚焦不得再现双层套框（第 3 轮 #2）");
+
+    const ctxInputOpened = await cdp.eval(`(() => {
+      const input = document.getElementById("ctx-text-input");
+      input.focus();
+      input.setSelectionRange(0, 5);
+      // 模拟真实 Chromium/WebView2 Shift+F10 派发的非零中心坐标 PointerEvent（button=-1, pointerType="", pointerId=-1）
+      input.dispatchEvent(new PointerEvent("contextmenu", {
+        bubbles: true, cancelable: true, clientX: 200, clientY: 160, button: -1, pointerType: "", pointerId: -1
+      }));
+      return {
+        popupOpen: !!document.getElementById("active-popup"),
+        activeInPopup: !!document.getElementById("active-popup")?.contains(document.activeElement),
+      };
+    })()`);
+    assert.equal(ctxInputOpened.popupOpen, true);
+    assert.equal(ctxInputOpened.activeInPopup, true, "真实 Chromium 非零坐标键盘 contextmenu（button=-1）打开输入框菜单应自动聚焦菜单项");
+    await pressKey("Escape", "Escape", 27);
+    const ctxAfterEsc = await cdp.eval(`({
+      popupOpen: !!document.getElementById("active-popup"),
+      activeId: document.activeElement?.id || document.activeElement?.tagName,
+    })`);
+    assert.equal(ctxAfterEsc.popupOpen, false);
+    assert.equal(ctxAfterEsc.activeId, "ctx-text-input", "键盘打开输入框右键菜单按 Esc 须回焦原输入框（第 3 轮 #4 + 终审 #1）");
+
+    // 同步验证图片右键菜单面对真实 Chromium button=-1 非零坐标 PointerEvent 亦自动聚焦首项并按 Esc 回焦
+    const mediaNonZeroKey = await cdp.eval(`(() => {
+      const btn = document.getElementById("img-thumb-btn");
+      btn.focus();
+      btn.dispatchEvent(new PointerEvent("contextmenu", {
+        bubbles: true, cancelable: true, clientX: 220, clientY: 140, button: -1, pointerType: "", pointerId: -1
+      }));
+      return {
+        popupOpen: !!document.getElementById("active-popup"),
+        activeText: document.activeElement?.textContent?.trim() || "",
+      };
+    })()`);
+    assert.equal(mediaNonZeroKey.popupOpen, true);
+    assert.ok(mediaNonZeroKey.activeText.includes("复制图片"), "真实 Chromium 非零坐标键盘 contextmenu 打开图片菜单必须自动聚焦“复制图片”");
+    await pressKey("Escape", "Escape", 27);
+    assert.equal(await cdp.eval(`document.activeElement?.id`), "img-thumb-btn", "键盘打开图片菜单按 Esc 须回焦图片触发器");
+
+    assert.equal(cdp.exceptions.length, 0, `UI-003 真实浏览器回归不得出现未捕获异常：${cdp.exceptions.join(" | ")}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

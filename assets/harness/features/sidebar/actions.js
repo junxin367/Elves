@@ -67,7 +67,7 @@ export function bindSidebarRowMenu(container, menu) {
       clearTimeout(press.timer);
       if (press.opened || press.cancelled || press.menu.disabled || !press.menu.isConnected) return;
       press.opened = true;
-      openPopup(press.menu, { position });
+      openPopup(press.menu, { position, restoreFocus: false });
     };
     sidebarLongPress = press;
     const finish = pointerEvent => {
@@ -109,9 +109,15 @@ export function bindSidebarRowMenu(container, menu) {
   container.oncontextmenu = event => {
     event.preventDefault();
     event.stopPropagation?.();
-    const position = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
+    const hasPoint = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+      && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
+    const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
+    const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
+    const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
     if (sidebarLongPress?.rowId === menu.id) sidebarLongPress.open(position);
-    else openPopup(menu, { position });
+    // 用户反馈（UI-003）：鼠标右键按指针坐标展开会话/项目菜单时，用户并未点击右侧仅悬停显示的“…”按钮；
+    // 关闭菜单（含按 Esc）时不得回焦“…”导致其凭空滞留并挂出焦点框；键盘 ContextMenu / Shift+F10 仍保留回焦。
+    else openPopup(menu, { position, ...(position ? { restoreFocus: false } : {}) });
   };
   container.addEventListener("keydown", event => {
     if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
@@ -364,7 +370,11 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
       { value: "copyRelativePath", label: "复制相对路径", icon: "copy", disabled: !relativePath,
         action: () => { if (owns() && typeof copyText === "function") void copyText(relativePath); } }
     ]);
-  const position = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
+  const hasPoint = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+    && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
+  const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
+  const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
+  const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
   const probePath = target.kind === "change" ? target.path : servicePath;
   const probe = (target.threadId || target.projectId) && probePath
     ? {

@@ -96,7 +96,7 @@ html.theme-transition{
 .main-navigation-pages,.main-navigation-settings{display:flex;flex-direction:column;gap:8px;align-items:center}
 .main-navigation-button{display:grid;place-items:center;width:36px;height:36px;min-width:36px;min-height:36px;padding:0;border:0;border-radius:10px;background:transparent;color:var(--muted);flex-shrink:0}
 .main-navigation-button .ui-icon{width:20px;height:20px}
-.main-navigation-button:hover,.main-navigation-button:focus-visible{background:var(--hover);color:var(--text)}
+.main-navigation-button:hover,:root:not([data-input-modality=pointer]) .main-navigation-button:focus-visible{background:var(--hover);color:var(--text)}
 .main-navigation-button.selected{background:var(--hover);color:var(--text)}
 /* 用户要求会话、定时任务、远程会话和设置页共享主导航右侧内容列；固定到第 1 行第 2 列，避免页面落入被外层裁剪的隐式网格行。手机隐藏主导航后改回第 1 列。 */
 .remote-shell>:is(.scheduled-workspace,.remote-access-workspace,.appearance-screen){grid-column:2;grid-row:1}
@@ -420,7 +420,7 @@ input,textarea,select{background:var(--bg);border:1px solid var(--line);border-r
 /* 用户要求全部数字输入框不显示浏览器原生上下微调按钮（spin button），统一使用等宽数字与简洁输入外观。 */
 input[type=number]{font-variant-numeric:tabular-nums;appearance:textfield;-moz-appearance:textfield}
 input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;appearance:none;margin:0}
-input:focus,textarea:focus,select:focus,button:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+input:focus,textarea:focus,select:focus,button:focus-visible,a:focus-visible,summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 textarea{resize:none;line-height:1.7}.muted{color:var(--muted)}
 /* 用户要求“按钮颜色”仅作用普通主操作；发送/停止保留原中性色，强调与危险按钮继续使用各自语义色。 */
 .primary{background:var(--surface-button-bg,var(--button-bg));color:var(--surface-button-text,var(--button-text));border-color:var(--surface-button-outline,var(--button-outline,transparent))}
@@ -507,7 +507,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-button--danger:disabled,.ui-button--danger:disabled:hover,.ui-button--danger:disabled:active{background:var(--danger);border-color:var(--danger);color:var(--on-danger,#ffffff)}
 .ui-button--danger-soft:disabled,.ui-button--danger-soft:disabled:hover,.ui-button--danger-soft:disabled:active{background:color-mix(in srgb,var(--danger) 12%,transparent);border-color:color-mix(in srgb,var(--danger) 45%,transparent);color:var(--danger)}
 .ui-button--accent:disabled,.ui-button--accent:disabled:hover,.ui-button--accent:disabled:active{background:var(--accent-solid);border-color:var(--accent-solid);color:var(--on-accent)}
-.ui-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+:root:not([data-input-modality=pointer]) .ui-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 /* 统一普通单行输入框与带后置图标动作输入框（ui/input.js）：遵循 DESIGN.md 普通单行 Input 与第 12.1 / 56.1 条规范，接入 360px～760px 连续线性收缩令牌。 */
 .ui-input{--ui-input-height:36px;--ui-input-pad-x:var(--ui-control-pad-x,10px);display:block;width:var(--ui-input-responsive-width,var(--ui-input-width,100%));min-width:60px;max-width:100%;height:var(--ui-input-height);min-height:var(--ui-input-height);padding:0 var(--ui-input-pad-x);border:1px solid var(--line);border-radius:var(--radius-control);background:var(--composer-bg,var(--bg));color:var(--text);font-family:inherit;font-size:var(--control-font-size-md);line-height:1.4;outline:none;box-shadow:none}
 .ui-input[type=number]{font-variant-numeric:tabular-nums;appearance:textfield;-moz-appearance:textfield}
@@ -529,9 +529,9 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-input-action-wrap--lg{--ui-input-height:40px;font-size:var(--control-font-size-lg)}
 .ui-input-action-wrap--compact{--ui-input-pad-x:5px}
 @media(hover:hover) and (pointer:fine){.ui-input-action-wrap:hover:not(:has(>.ui-input-action-field:disabled),:focus-within){background:var(--composer-hover,var(--hover))}}
-:is(:root,:root[data-input-modality=pointer]) .ui-input-action-wrap:focus-within{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+:is(:root,:root[data-input-modality=pointer]) .ui-input-action-wrap[data-input-focused=true]:focus-within,:root:not([data-input-modality=pointer]) .ui-input-action-wrap:focus-within{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]){border-color:var(--danger)}
-:is(:root,:root[data-input-modality=pointer]) .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]):focus-within{outline-color:var(--danger);border-color:transparent}
+:is(:root,:root[data-input-modality=pointer]) .ui-input-action-wrap[data-input-focused=true]:has(>.ui-input-action-field[aria-invalid=true]):focus-within,:root:not([data-input-modality=pointer]) .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]):focus-within{outline-color:var(--danger);border-color:transparent}
 .ui-input-action-wrap:has(>.ui-input-action-field:disabled){opacity:.45;cursor:not-allowed}
 .ui-input-lead-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;padding-left:var(--ui-input-pad-x);color:var(--muted)}
 .ui-input-lead-icon>.ui-icon,.ui-input-lead-icon>svg{width:15px;height:15px;flex:0 0 15px}
@@ -555,7 +555,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-input-action-btn:last-child{padding-right:var(--ui-input-pad-x);border-radius:0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0}
 .ui-input-action-btn>.ui-icon,.ui-input-action-btn>svg{width:16px;height:16px;flex:0 0 16px}
 @media(hover:hover) and (pointer:fine){.ui-input-action-btn:hover:not(:disabled){background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}}
-.ui-input-action-btn:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+:root:not([data-input-modality=pointer]) .ui-input-action-btn:focus-visible{outline:none;background:var(--control-hover,var(--hover));color:var(--text)}
 .ui-input-action-btn:disabled{opacity:.4;cursor:not-allowed}
 /* 用户要求设置页带单位后缀数字框统一收口到公共组件 ui/input.js（.ui-input-unit）：
  * 遵循根 DESIGN.md 普通单行 Input 规范：三档高度 32/36（默认）/40px，宽度档位 80/100（默认）/120/160/200/240px（最小宽 60px），
@@ -583,7 +583,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-switch{appearance:none;-webkit-appearance:none;position:relative;display:inline-block;width:34px;height:20px;min-width:34px;margin:0;padding:0;border:1px solid color-mix(in srgb,var(--line) 82%,var(--muted));border-radius:999px;background:var(--composer-bg,var(--side));cursor:pointer;vertical-align:middle;flex:0 0 auto;transition:background-color var(--duration-control,160ms),border-color var(--duration-control,160ms),opacity var(--duration-control,160ms)}
 .ui-switch::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--muted);transition:transform var(--duration-control,160ms) ease-out,background-color var(--duration-control,160ms),opacity var(--duration-control,160ms)}
 @media(hover:hover) and (pointer:fine){.ui-switch:hover:not(:disabled){border-color:var(--muted)}}
-.ui-switch:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+:root:not([data-input-modality=pointer]) .ui-switch:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
 .ui-switch:checked{background:var(--accent-solid,var(--button-bg,var(--primary-bg)));border-color:var(--accent-solid,var(--button-bg,var(--primary-bg)))}
 .ui-switch:checked::after{transform:translateX(14px);background:var(--on-accent,var(--button-text,var(--primary-text)))}
 .ui-switch:indeterminate{background:var(--control-hover,var(--hover));border-color:color-mix(in srgb,var(--line) 75%,var(--muted))}
@@ -592,7 +592,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-switch[aria-busy=true]::after{opacity:.4;animation:ui-pulse .9s infinite ease-in-out}
 .ui-checkbox{appearance:none;-webkit-appearance:none;position:relative;display:inline-grid;place-items:center;width:16px;height:16px;min-width:16px;margin:0;padding:0;border:1px solid color-mix(in srgb,var(--line) 75%,var(--muted));border-radius:4px;background:var(--composer-bg,var(--bg));cursor:pointer;vertical-align:middle;flex:0 0 16px;transition:background-color var(--duration-control,160ms),border-color var(--duration-control,160ms),opacity var(--duration-control,160ms)}
 @media(hover:hover) and (pointer:fine){.ui-checkbox:hover:not(:disabled){border-color:var(--text-secondary,var(--muted))}}
-.ui-checkbox:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+:root:not([data-input-modality=pointer]) .ui-checkbox:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
 .ui-checkbox:checked,.ui-checkbox:indeterminate{background:var(--accent-solid,var(--button-bg,var(--primary-bg)));border-color:var(--accent-solid,var(--button-bg,var(--primary-bg)))}
 .ui-checkbox:checked::after{content:"";width:9px;height:5px;margin-top:-2px;border-left:1.8px solid var(--on-accent,var(--button-text,var(--primary-text)));border-bottom:1.8px solid var(--on-accent,var(--button-text,var(--primary-text)));transform:rotate(-45deg)}
 .ui-checkbox:indeterminate::after{content:"";width:8px;height:2px;border-radius:1px;background:var(--on-accent,var(--button-text,var(--primary-text)))}
@@ -624,7 +624,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 :where(.ui-segmented--sm)>.ui-segmented-item{height:22px;padding:0 8px;font-size:var(--menu-description-font-size,11px);border-radius:4px}
 @media(hover:hover) and (pointer:fine){.ui-segmented-item:hover:not(:disabled,[aria-selected=true]){color:var(--text);background:color-mix(in srgb,var(--text) 4%,transparent)}}
 .ui-segmented-item[aria-selected=true]{background:var(--control-bg,var(--bg));color:var(--text);box-shadow:0 1px 2px rgba(0,0,0,.18),inset 0 0 0 1px color-mix(in srgb,var(--text) 8%,transparent)}
-.ui-segmented-item:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+:root:not([data-input-modality=pointer]) .ui-segmented-item:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .ui-segmented-item:disabled{opacity:.45;cursor:not-allowed}
 /* 用户审定的 State Block D+E 融合定稿（ui/state-block.js 与代理管理器 HarnessStateBlock 共用）：
  * 方案 D：细腻径向点阵底纹 + 微投影独立图标盒（40/30px）+ 错误/受限态仅图标后局部柔和光晕（不整块铺红）；
@@ -684,15 +684,15 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-trigger>.ui-datetime-icon-btn>.ui-datetime-icon{color:inherit}
 .ui-datetime-trigger>.ui-datetime-icon-btn:active:not(:disabled){background:var(--hover);color:var(--text)}
 .ui-datetime-trigger>.ui-datetime-icon-btn[aria-expanded=true]{background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}
-:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger>.ui-datetime-icon-btn:focus-visible{outline:none;background:var(--control-hover,var(--hover));color:var(--text)}
+:root:not([data-input-modality=pointer]) .ui-datetime-trigger>.ui-datetime-icon-btn:focus-visible{outline:none;background:var(--control-hover,var(--hover));color:var(--text)}
 .ui-datetime-trigger>.ui-datetime-icon-btn:disabled{opacity:1;cursor:not-allowed}
 @media(hover:hover) and (pointer:fine){.ui-datetime-trigger--mode-trigger:hover:not(:disabled){background:var(--composer-hover,var(--hover))}.ui-datetime-trigger--mode-trigger:hover:not(:disabled)>.ui-datetime-icon{color:var(--text)}.ui-datetime-trigger--mode-icon:hover:not([data-disabled=true],:focus-within){background:var(--composer-hover,var(--hover))}.ui-datetime-trigger>.ui-datetime-icon-btn:hover:not(:disabled){background:color-mix(in srgb,var(--text) 7%,transparent);color:var(--text)}}
 .ui-datetime-trigger--mode-trigger:active:not(:disabled){background:var(--hover)}
-.ui-datetime-trigger:focus-visible,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger--mode-icon:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger[aria-expanded=true]{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+:root:not([data-input-modality=pointer]) .ui-datetime-trigger:focus-visible,:root:not([data-input-modality=pointer]) .ui-datetime-trigger--mode-icon:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger--mode-icon[data-input-focused=true]:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger[aria-expanded=true]{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 .ui-datetime-trigger--mode-trigger[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
 .ui-datetime-trigger--mode-trigger[aria-expanded=true]>.ui-datetime-icon{color:var(--text)}
 .ui-datetime-trigger[aria-invalid=true]{border-color:var(--danger)}
-.ui-datetime-trigger[aria-invalid=true]:focus-visible,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger--mode-icon[aria-invalid=true]:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger[aria-invalid=true][aria-expanded=true]{outline-color:var(--danger);border-color:transparent}
+:root:not([data-input-modality=pointer]) .ui-datetime-trigger[aria-invalid=true]:focus-visible,:root:not([data-input-modality=pointer]) .ui-datetime-trigger--mode-icon[aria-invalid=true]:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger--mode-icon[aria-invalid=true][data-input-focused=true]:focus-within,:is(:root,:root[data-input-modality=pointer]) .ui-datetime-trigger[aria-invalid=true][aria-expanded=true]{outline-color:var(--danger);border-color:transparent}
 .ui-datetime-trigger:disabled,.ui-datetime-trigger[data-disabled=true]{opacity:.45;cursor:not-allowed}
 .ui-datetime-popover{--dt-cell-w:38px;--dt-cell-h:28px;--dt-col-gap:6px;--dt-row-gap:3px;position:fixed;inset:auto;margin:0;display:flex;flex-direction:column;width:max-content;max-width:calc(100vw - 16px);border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--control-bg,var(--side));color:var(--text);box-shadow:var(--menu-shadow,0 8px 28px #0002);z-index:var(--layer-menu);overflow:hidden;font-variant-numeric:tabular-nums;animation:popup-appear var(--duration-popup) ease-out}
 .ui-datetime-popover[popover]:not(:popover-open){display:none}
@@ -732,7 +732,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-datetime-time-selects{display:inline-flex;align-items:center;gap:4px}
 .ui-datetime-time-select{width:calc(80 * var(--ui-narrow-unit,1px));min-width:60px;height:32px;min-height:32px;padding:0 var(--ui-control-pad-x,10px);border:1px solid var(--line);background:var(--composer-bg,var(--bg));font-size:var(--control-font-size-sm);font-variant-numeric:tabular-nums}
 @media(hover:hover) and (pointer:fine){.ui-datetime-time-select:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
-.ui-datetime-time-select:focus-visible,.ui-datetime-time-select[aria-expanded=true]{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;background:var(--composer-hover,var(--hover))}
+:root:not([data-input-modality=pointer]) .ui-datetime-time-select:focus-visible,.ui-datetime-time-select[aria-expanded=true]{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;background:var(--composer-hover,var(--hover))}
 .ui-datetime-colon{font-size:var(--control-font-size-md);font-weight:600;color:var(--muted);user-select:none}
 .ui-datetime-confirm{flex-shrink:0}
 .ui-datetime-select-popup{font-variant-numeric:tabular-nums}
@@ -1044,7 +1044,7 @@ html{scrollbar-color:var(--muted) transparent}
 /* Codex“完全访问”、Claude“绕过权限”与 Antigravity“无限制模式”共用警示色；入口、菜单标题和图标随明暗主题同步。 */
 :root{--permission-elevated-color:light-dark(#9d690a,#e3b35e)}
 .permission-button[data-permission-backend=codex][data-permission-mode=full-access],.permission-button[data-permission-backend=claude][data-permission-mode=bypassPermissions],.permission-button[data-permission-backend=antigravity][data-permission-mode=bypassPermissions]{color:var(--permission-elevated-color)}
-.composer-toolbar .permission-button:is(:focus-visible,[aria-expanded=true]){background:var(--composer-hover,var(--hover))}
+:root:not([data-input-modality=pointer]) .composer-toolbar .permission-button:focus-visible,.composer-toolbar .permission-button[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
 @media(hover:hover) and (pointer:fine){.composer-toolbar .permission-button:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
 .context-info{position:relative;display:flex;align-items:center;justify-content:center;flex:0 0 28px;width:28px;height:28px;min-width:0;padding:0;border:0;border-radius:6px;font-size:calc(var(--font-size)*.78);white-space:nowrap}
 .context-info[aria-expanded=true]{color:var(--text)}
@@ -1069,7 +1069,7 @@ html{scrollbar-color:var(--muted) transparent}
 .prompt-optimization-settings .select-trigger{width:100%;min-width:0;min-height:36px;background:var(--composer-bg,var(--side))}
 .prompt-optimization-settings .select-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .prompt-optimization-settings .select-trigger.is-loading::before{content:"";width:13px;height:13px;border:1.6px solid color-mix(in srgb,var(--muted) 32%,transparent);border-top-color:var(--muted);border-radius:50%;animation:thread-spin .7s linear infinite;flex-shrink:0}
-.prompt-optimization-settings .select-trigger:is(:focus-visible,[aria-expanded=true]){background:var(--composer-hover,var(--hover))}
+:root:not([data-input-modality=pointer]) .prompt-optimization-settings .select-trigger:focus-visible,.prompt-optimization-settings .select-trigger[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
 @media(hover:hover) and (pointer:fine){.prompt-optimization-settings .select-trigger:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
 .prompt-optimization-context-row{grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;margin-top:2px;padding:6px 0 0;border-top:1px solid color-mix(in srgb,var(--line) 70%,transparent)}
 .prompt-optimization-context-copy{display:inline-flex;align-items:baseline;flex-wrap:wrap;gap:6px 8px;min-width:0;cursor:default;user-select:none}
@@ -1140,14 +1140,14 @@ html{scrollbar-color:var(--muted) transparent}
 .fast-button[aria-pressed=true] .fast-bolt svg{fill:currentColor}
 .fast-button[aria-pressed=true] .fast-bolt::after{content:"";position:absolute;inset:0;background:linear-gradient(115deg,#1d4ed8 0%,#3b82f6 28%,#38bdf8 42%,#a5edff 50%,#38bdf8 58%,#3b82f6 72%,#1d4ed8 100%);background-size:250% 100%;background-position:50% 50%;background-repeat:no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='white' d='M13 2 3 14h8l-1 8 11-12h-8V2Z'/%3E%3C/svg%3E") center/contain no-repeat;animation:fast-flow calc(2s / 1.5) linear 1.5 forwards;pointer-events:none}
 .fast-button:disabled .fast-bolt::after{animation-play-state:paused}
-.fast-button:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px;background:var(--composer-hover,var(--hover))}
+:root:not([data-input-modality=pointer]) .fast-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;background:var(--composer-hover,var(--hover))}
 @media(hover:hover) and (pointer:fine){.composer-toolbar .fast-button:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
 @media(max-width:760px),(pointer:coarse){.composer-toolbar .fast-button{height:36px;flex-basis:32px;width:32px}}
 @media(max-width:760px){.composer-toolbar .fast-button:not([hidden])+.model-button{margin-left:0}}
 /* 减少动态效果时只停流光，开启态仍保留实心渐变；不增加 JS 定时器或布局动画。 */
 @keyframes fast-flow{from{background-position:125% 50%}to{background-position:-25% 50%}}
 /* 模型按钮在自己的输入框底色上高亮；菜单打开和键盘聚焦使用同色，触屏不保留鼠标 hover。 */
-.composer-toolbar .model-button:is(:focus-visible,[aria-expanded=true]){background:var(--composer-hover,var(--hover))}
+:root:not([data-input-modality=pointer]) .composer-toolbar .model-button:focus-visible,.composer-toolbar .model-button[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
 @media(hover:hover) and (pointer:fine){.composer-toolbar .model-button:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
 .composer-toolbar>.composer-send{flex-shrink:0}
 .composer-popover{position:absolute;bottom:calc(100% + 10px);left:0;width:min(380px,100%);max-height:52dvh;overflow:auto;scrollbar-width:thin}
@@ -1210,9 +1210,14 @@ button,input,textarea,.prompt-editor{transition:background-color var(--duration-
 /* 基础禁用悬停透明重置经 :where() 降权，避免高特异度 :not(...) 豁免链静默剥离紧凑/状态按钮（如 .instance-version-tag--busy）背景色。 */
 :where(button:disabled:hover:not(.primary):not(.send-button):not(.accent-button):not(.danger-button):not(.instance-version-tag)):not(.ui-segmented-item){background:transparent}
 .primary:disabled:hover{background:var(--surface-button-bg,var(--button-bg));border-color:var(--surface-button-outline,var(--button-outline,transparent))}
-input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
-/* 指针模式下仅抑制非文本输入控件的非 :focus-visible 默认焦点，保留 .ui-input / .ui-textarea 内描边、.ui-segmented-item 选中阴影、已展开触发器及 :focus-visible 键盘焦点。 */
-:root[data-input-modality=pointer] :where(:is(button,input,textarea,select,.prompt-editor,.subagent-item[role=button]):not(.ui-input,.ui-textarea,.ui-segmented-item,[aria-expanded=true]):focus:not(:focus-visible)){outline:none;box-shadow:none}
+input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-visible,summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+/* 键盘可达的 tabindex>=0 滚动/自定义控件统一 1px 内描边；程序管理焦点的非交互 tabindex="-1" 语义标题/容器零权重去框，避免亮出外壳或系统粗外框。 */
+:where([tabindex]:not([tabindex="-1"],.prompt-editor,.appearance-color-plane,.ui-input,.ui-textarea,.ui-input-action-field,.ui-input-unit-field,.menu-search,.ui-datetime-input):focus-visible){outline:1px solid var(--focus-ring);outline-offset:-1px}
+:where([tabindex="-1"]:not(button,a,summary,input,textarea,select,[contenteditable],[role=button],[role=tab],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=option],[role=treeitem]):is(:focus,:focus-visible)){outline:none}
+/* 实心底圆形发送/停止按钮保留 2px 外扩焦点环，确保深浅主题下键盘聚焦均有清晰对比度。 */
+:root:not([data-input-modality=pointer]) .send-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
+/* 指针模式下抑制非文本输入控件的默认焦点框，保留 .ui-input / .ui-textarea 内描边、.ui-segmented-item 选中阴影与已展开下拉/日期触发器。 */
+:root[data-input-modality=pointer] :where(:is(button,input,textarea,select,.prompt-editor,.subagent-item[role=button]):not(.ui-input,.ui-textarea,.ui-segmented-item,.select-trigger[aria-expanded=true],.ui-datetime-trigger[aria-expanded=true]):focus:not(:focus-visible)){outline:none;box-shadow:none}
 /* @harness-shared-ui:start ui-icon */
 .ui-icon{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .ui-icon svg{display:block;width:100%;height:100%}
@@ -1249,7 +1254,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 :where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg){--select-height:36px;--select-pad-x:var(--ui-control-pad-x,10px);gap:var(--ui-select-gap,8px);width:var(--select-responsive-width,var(--select-width,100%));min-width:60px;max-width:100%;height:var(--select-height);padding:0 var(--select-pad-x);border:1px solid var(--line);background:var(--composer-bg,var(--bg));color:var(--text);line-height:1.2;cursor:pointer;touch-action:manipulation}
 :where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg):disabled{opacity:.45;cursor:not-allowed}
 @media(hover:hover) and (pointer:fine){:where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg):hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
-:where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg):is(:focus-visible,[aria-expanded=true]){outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;background:var(--composer-hover,var(--hover));transition-property:background-color,opacity}
+:root:not([data-input-modality=pointer]) :where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg):focus-visible,:where(.select-trigger--sm,.select-trigger--md,.select-trigger--lg)[aria-expanded=true]{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;background:var(--composer-hover,var(--hover));transition-property:background-color,opacity}
 .select-trigger{display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-height:32px;border-radius:var(--radius-control);font-size:var(--control-font-size-md);text-align:left}
 .select-trigger--sm{--select-height:32px;height:32px;min-height:32px;font-size:var(--control-font-size-sm)}
 .select-trigger--md{--select-height:36px;height:36px;min-height:36px;font-size:var(--control-font-size-md)}
@@ -1293,8 +1298,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
  * 触屏不保留鼠标 hover 底色；最近、项目、置顶会话及项目行均随主题和自定义文字色重新合成。 */
 :root{--sidebar-row-highlight:light-dark(color-mix(in srgb,var(--text) 5.3%,transparent),color-mix(in srgb,var(--text) 7.8%,transparent))}
 @media(hover:hover) and (pointer:fine){.thread-row:hover,.project-header:hover{background:var(--sidebar-row-highlight)}}
-/* 用户要求选中会话时标题不额外加粗：最近、项目和置顶列表共用选中底色，文字继续继承原程序字重。 */
-.thread-row.selected,.thread-row:has(>.row-menu-button[aria-expanded=true]),.project-header:has(>.row-menu-button[aria-expanded=true]){background:var(--sidebar-row-highlight)}
+/* 用户要求选中会话时标题不额外加粗：最近、项目和置顶列表共用选中底色，文字继续继承原程序字重；含 :has() 规则单独成块以兼容旧版 Android WebView。 */
+.thread-row.selected{background:var(--sidebar-row-highlight)}
+.thread-row:has(>.row-menu-button[aria-expanded=true]),.project-header:has(>.row-menu-button[aria-expanded=true]){background:var(--sidebar-row-highlight)}
 .thread-link{min-height:32px;padding:4px calc(var(--thread-row-action-width,34px) + 8px) 4px 8px;font-size:var(--control-font-size-md);line-height:24px}
 .thread-row-recent>.thread-link{min-height:48px;padding:6px calc(var(--thread-row-action-width,34px) + 8px) 6px 8px;line-height:normal}
 .thread-copy{display:flex;flex:1;flex-direction:column;justify-content:center;min-width:0;overflow:hidden}
@@ -1329,16 +1335,26 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .project-group>.thread-row>.thread-link{padding-left:32px}
 .project-group>.project-load-more{width:100%;margin:0;padding:4px 8px 4px 32px;text-align:left}
 .row-menu-button{display:grid;place-items:center;border:0;flex-shrink:0;width:var(--control-icon-size);height:var(--control-icon-size);padding:0;margin-right:2px;opacity:0;border-radius:var(--radius-control)}
-.thread-row:hover .row-menu-button,.project-header:hover .row-menu-button,.thread-row:focus-within .row-menu-button,.project-header:focus-within .row-menu-button,.row-menu-button[aria-expanded=true]{opacity:1}
+/* 用户反馈（UI-003）并遵循 DESIGN.md 第 42 / 42.2 条：会话/项目行菜单按钮、纯图标按钮及侧栏行/分组按钮
+   键盘聚焦统一使用 1px 内描边（outline-offset:-1px），最外缘与按钮外框对齐，避免原 2px 外描边被侧栏滚动条裁切。 */
+.row-menu-button:focus-visible,.icon-button:focus-visible,.thread-link:focus-visible,.project-title:focus-visible,.section-toggle:focus-visible,.priority-clear-button:focus-visible,.priority-options-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.thread-row:hover .row-menu-button,.project-header:hover .row-menu-button,.row-menu-button[aria-expanded=true]{opacity:1}
+/* 含 :has() 的键盘显隐规则单独成块（禁止与 :hover / [aria-expanded=true] 混在同一顶层逗号列表，兼容旧版 Android WebView / Chromium < 105），
+   并用 :where(...) 将特指度压低到 (0,2,0)，确保不反压下方 :disabled（0,3,0）与 PC 桌面端 :not(:hover) 互斥规则（0,3,0）。 */
+:where(:root:not([data-input-modality=pointer]) .thread-row:has(>:focus-visible)) .row-menu-button:not(:disabled){opacity:1}
+:where(:root:not([data-input-modality=pointer]) .project-header:has(>:focus-visible)) .row-menu-button:not(:disabled){opacity:1}
 .row-menu-button:disabled{opacity:.35}
 .thread-row>.row-menu-button:disabled{opacity:0}
 @media(hover:hover) and (pointer:fine) and (min-width:761px){
   /* 用户要求 PC 会话行仅 hover 时显示“…”；761px 沿用 PC/手机断点，手机和触屏保持原规则。
-     选中行或标题获得焦点不常显；键盘聚焦按钮、菜单已展开时保留入口，并与右侧执行/未读图标互斥。 */
+     选中行或标题获得焦点不常显；键盘聚焦按钮（仅非 pointer 模态）、菜单已展开时保留入口，并与右侧执行/未读图标互斥。
+     含 :has() 规则单独成块，避免旧版 WebView 丢弃同组规则。 */
   .thread-row>.row-menu-button{pointer-events:none}
   .thread-row:not(:hover)>.row-menu-button{opacity:0}
-  .thread-row:hover>.row-menu-button:not(:disabled),.thread-row>.row-menu-button:not(:disabled):is(:focus-visible,[aria-expanded=true]){opacity:1;pointer-events:auto}
-  .thread-row:has(>.row-menu-button:not(:disabled)):hover>.thread-state,.thread-row:has(>.row-menu-button:not(:disabled):is(:focus-visible,[aria-expanded=true]))>.thread-state{opacity:0}
+  .thread-row:hover>.row-menu-button:not(:disabled),.thread-row>.row-menu-button:not(:disabled)[aria-expanded=true],:root:not([data-input-modality=pointer]) .thread-row>.row-menu-button:not(:disabled):focus-visible{opacity:1;pointer-events:auto}
+  .thread-row:has(>.row-menu-button:not(:disabled)):hover>.thread-state{opacity:0}
+  .thread-row:has(>.row-menu-button:not(:disabled)[aria-expanded=true])>.thread-state{opacity:0}
+  :root:not([data-input-modality=pointer]) .thread-row:has(>.row-menu-button:not(:disabled):focus-visible)>.thread-state{opacity:0}
 }
 .sidebar-footer{display:flex;flex-direction:column;align-items:stretch;gap:4px;padding:12px 0 0;font-size:.85714rem}
 .footer-actions{display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -1435,16 +1451,19 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .new-chat-project{position:relative;z-index:1;display:flex;align-items:center;width:calc(100% - 24px);min-width:0;margin:0 12px -1px;padding:3px 8px;border:1px solid var(--line);border-bottom:0;border-radius:12px 12px 0 0;background:var(--side)}
 .new-chat-project-control{position:relative;display:inline-flex;min-width:0;max-width:min(100%,320px)}
 #project-select.new-chat-project-select{width:auto;max-width:100%;height:auto;min-height:30px;margin:0;padding:3px 10px;border-color:transparent;border-radius:999px;background:transparent;color:var(--text);font-size:var(--control-font-size-md);line-height:1.2}
-#project-select.new-chat-project-select:is(:hover,:focus-visible,[aria-expanded=true]),.new-chat-project-control:has(>.new-chat-project-clear:hover)>#project-select{background:var(--hover)}
-.new-chat-project-control:has(>:focus-visible)>#project-select{background:var(--hover)}
+#project-select.new-chat-project-select:is(:hover,[aria-expanded=true]),:root:not([data-input-modality=pointer]) #project-select.new-chat-project-select:focus-visible{background:var(--hover)}
+.new-chat-project-control:has(>.new-chat-project-clear:hover)>#project-select{background:var(--hover)}
+:root:not([data-input-modality=pointer]) .new-chat-project-control:has(>:focus-visible)>#project-select{background:var(--hover)}
 #project-select.new-chat-project-select>.ui-icon:first-child{width:14px;height:14px;color:var(--muted)}
 .new-chat-project-clear{position:absolute;left:7px;top:50%;transform:translateY(-50%);display:grid;place-items:center;width:22px;height:22px;padding:4px;border:0;border-radius:50%;background:transparent;color:var(--muted);opacity:0;pointer-events:none}
 .new-chat-project-clear:hover{background:transparent;color:var(--text)}
 .new-chat-project-clear .ui-icon{width:14px;height:14px}
 .new-chat-project-clear svg circle{fill:currentColor;stroke:none}
 .new-chat-project-clear svg path{stroke:var(--side)}
-.new-chat-project-control[data-selected=true]:is(:hover,:has(>:focus-visible))>.new-chat-project-clear{opacity:1;pointer-events:auto}
-.new-chat-project-control[data-selected=true]:is(:hover,:has(>:focus-visible))>#project-select>.ui-icon:first-child{opacity:0}
+.new-chat-project-control[data-selected=true]:hover>.new-chat-project-clear{opacity:1;pointer-events:auto}
+:root:not([data-input-modality=pointer]) .new-chat-project-control[data-selected=true]:has(>:focus-visible)>.new-chat-project-clear{opacity:1;pointer-events:auto}
+.new-chat-project-control[data-selected=true]:hover>#project-select>.ui-icon:first-child{opacity:0}
+:root:not([data-input-modality=pointer]) .new-chat-project-control[data-selected=true]:has(>:focus-visible)>#project-select>.ui-icon:first-child{opacity:0}
 /* 用户要求新建会话显示真实分支；45% 给项目名保留余宽，24em 限制桌面长分支；8px 间距与标题路径行同步核对。 */
 .new-chat-project-control{flex-shrink:1}
 .new-chat-project>.new-chat-branch{margin-left:8px;max-width:min(45%,24em)}
@@ -1452,10 +1471,11 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .new-chat-project{flex-wrap:wrap;row-gap:3px}
 /* 用户要求类型按钮与项目按钮的字号、30px 最小高度、内边距、胶囊圆角和展开背景一致，且宽高按内容自适应（width/height:auto），不套用表单型 Select 固定宽高；品牌图文间距仍为 3px。 */
 .new-chat-project>.new-chat-backend{flex:0 0 auto;width:auto;min-width:0;max-width:100%;height:auto;margin-left:8px;min-height:30px;padding:3px 10px;border:0;border-radius:999px;background:transparent;font-size:var(--control-font-size-md);line-height:1.2}
-.new-chat-project>.new-chat-backend:is(:hover,:focus-visible,[aria-expanded=true]){background:var(--hover)}
+.new-chat-project>.new-chat-backend:is(:hover,[aria-expanded=true]),:root:not([data-input-modality=pointer]) .new-chat-project>.new-chat-backend:focus-visible{background:var(--hover)}
 /* 用户要求最近会话标题行、项目/置顶列表、顶部标题、收起类型按钮的品牌图标与文字均间隔 3px；
    调整时同步核对这四处，不给项目名行预留图标列，也不改变其他选择器的 8px 间距与箭头。 */
-.thread-label-line,.thread-title-line,.thread-link:has(>.session-type-icon),.new-chat-project>.new-chat-backend{gap:3px}
+.thread-label-line,.thread-title-line,.new-chat-project>.new-chat-backend{gap:3px}
+.thread-link:has(>.session-type-icon){gap:3px}
 .thread-label-line,.thread-title-line{display:flex;align-items:center;min-width:0}
 .thread-label-line>.thread-label,.thread-title-line>strong{flex:1;min-width:0}
 .thread-backend-icon{display:flex;align-items:center;justify-content:center;align-self:center;flex:0 0 1em;width:1em;height:1em;line-height:1}
@@ -1625,9 +1645,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .appearance-color-footer>.color-hex{flex:1;width:auto;min-width:0}
 .color-hex{font-family:Consolas,monospace;font-size:.85714rem}
 /* 用户要求模型搜索及设置输入框复用会话输入框表面色；排除滑条、开关和文件选择器，避免破坏各自轨道及选中状态。 */
-.model-search,.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden]),.appearance-screen textarea,.appearance-color-picker .color-hex{background:var(--composer-bg,var(--side))}
+.model-search,.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.ui-datetime-input),.appearance-screen textarea,.appearance-color-picker .color-hex{background:var(--composer-bg,var(--side))}
 .appearance-screen .select-trigger{background:var(--composer-bg,var(--side))}
-.appearance-screen .select-trigger:is(:focus-visible,[aria-expanded=true]){background:var(--composer-hover,var(--hover))}
+:root:not([data-input-modality=pointer]) .appearance-screen .select-trigger:focus-visible,.appearance-screen .select-trigger[aria-expanded=true]{background:var(--composer-hover,var(--hover))}
 @media(hover:hover) and (pointer:fine){.appearance-screen .select-trigger:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
 .messages{overflow-anchor:none}
 @media(min-width:761px){.messages{scrollbar-gutter:stable both-edges}}
@@ -1673,7 +1693,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .transcript-event-icon{width:14px;height:14px;flex-shrink:0;opacity:.72}
 .transcript-event-label{min-width:0;overflow-wrap:anywhere}
 .transcript-event-info{display:grid;width:var(--control-inline-size);height:var(--control-inline-size);flex:0 0 var(--control-inline-size);place-items:center;padding:0;border:0;border-radius:50%;color:var(--muted)}
-.transcript-event-info:hover,.transcript-event-info:focus-visible{color:var(--text)}
+.transcript-event-info:hover,:root:not([data-input-modality=pointer]) .transcript-event-info:focus-visible{color:var(--text)}
 .transcript-event-info>.ui-icon{width:16px;height:16px}
 .context-compaction[role=status] .transcript-event-icon{animation:context-compaction-pulse 1.4s ease-in-out infinite}
 @keyframes context-compaction-pulse{50%{opacity:.28}}
@@ -1705,7 +1725,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .turn-plan-block{width:fit-content;max-width:100%;min-width:0;margin:0}
 .turn-plan-block>summary{display:flex;align-items:center;gap:6px;width:fit-content;max-width:100%;min-width:0;cursor:pointer;list-style:none}
 .turn-plan-block>summary::-webkit-details-marker{display:none}
-.turn-plan-block>summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-2px}
+.turn-plan-block>summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .turn-plan-block>summary:hover{color:var(--text)}
 .turn-plan-chevron{width:14px;height:14px;flex-shrink:0;transition:transform var(--duration-control)}
 .turn-plan-block[open] .turn-plan-chevron{transform:rotate(180deg)}
@@ -1841,7 +1861,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .turn-error-tail-link+.turn-error-retry-inline,.turn-error-tail-link-wrap+.turn-error-retry-inline{margin-left:0;margin-top:4px;margin-bottom:0}
 .turn-error-retry-inline:hover:not(:disabled){color:var(--text);background:var(--hover)}
 .turn-error-retry-inline:active:not(:disabled){background:var(--accent-soft-active,var(--hover))}
-.turn-error-retry-inline:focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
+.turn-error-retry-inline:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .turn-error-retry-inline:disabled{opacity:.55;cursor:not-allowed}
 .turn-error-retry-inline>.ui-icon{width:13px;height:13px;flex-shrink:0}
 .turn-error-retry-inline.is-loading>.ui-icon{animation:thread-spin .85s linear infinite}
@@ -1900,7 +1920,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .generic-tool-body .tool-output{max-height:min(240px,36vh);padding:6px 10px 10px;overscroll-behavior:contain;scrollbar-width:thin}
 .generic-tool-body .message-image-link{margin:8px 0}
 .tool-result-empty{margin:4px 0 8px;font-size:.85714rem}
-.activity-summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:3px;border-radius:4px}
+.activity-summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-radius:4px}
 .activity-summary.uncollapsible{cursor:default}
 .activity-summary.uncollapsible>.ui-icon{display:none}
 .reasoning-item:not(.running) .tool-state{display:none}
@@ -2061,15 +2081,20 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .message-action-space{min-height:26px;width:100%}
 .message-actions{display:flex;align-items:center;gap:6px;min-height:26px;color:var(--muted);font-size:.78571rem}
 .user-message-action{justify-content:flex-end;opacity:0;transition:opacity var(--duration-control)}
-.user-message:hover>.message-action-space .user-message-action,.user-message:focus-within>.message-action-space .user-message-action{opacity:1}
+/* 用户要求全库统一焦点治理（UI-003 扩展）：悬停消息操作栏与回复 ⋯ 按钮仅在悬停、菜单展开或键盘导航态 :focus-visible 下保持可见，
+   避免鼠标点完「复制」/「编辑」移开鼠标后仍因 :focus-within 滞留不消失；含 :has() 规则单独成块，兼容旧版 Android WebView。 */
+.user-message:hover>.message-action-space .user-message-action{opacity:1}
+:root:not([data-input-modality=pointer]) .user-message:has(:focus-visible)>.message-action-space .user-message-action{opacity:1}
 .agent-message>.message-action-space .message-time{opacity:0;transition:opacity var(--duration-control)}
-.agent-message:hover>.message-action-space .message-time,.agent-message:focus-within>.message-action-space .message-time{opacity:1}
+.agent-message:hover>.message-action-space .message-time{opacity:1}
+:root:not([data-input-modality=pointer]) .agent-message:has(:focus-visible)>.message-action-space .message-time{opacity:1}
 .message-action-button{display:grid;place-items:center;width:var(--control-inline-size);height:var(--control-inline-size);padding:0;border:0;color:var(--muted);border-radius:6px}
 .message-action-button:hover{color:var(--text)}
 .message-action-button .ui-icon{width:16px;height:16px}
-/* 用户要求回复悬停后显示 ⋯；键盘焦点及已打开菜单保持可见，触屏始终可操作。 */
+/* 用户要求回复悬停后显示 ⋯；键盘焦点（仅非 pointer 模态）及已打开菜单保持可见，触屏始终可操作。 */
 .message-more-button{opacity:0;transition:opacity var(--duration-control)}
-.agent-message:hover .message-more-button,.agent-message:focus-within .message-more-button,.message-more-button[aria-expanded="true"]{opacity:1}
+.agent-message:hover .message-more-button,.message-more-button[aria-expanded="true"]{opacity:1}
+:root:not([data-input-modality=pointer]) .agent-message:has(:focus-visible) .message-more-button{opacity:1}
 /* 继续自聊天入口标题较长折行时保持左侧 16px 图标与首行垂直居中：
  * 遵循 DESIGN.md 第 12.1 / 56.1 条，由 .fork-source-icon 槽位容器设 height:1lh（旧版 WebView 回退 1.5em，须与 line-height:1.5 同步）承载居中，
  * .ui-icon 仅保留 16px 图形规格，禁止对 .ui-icon 使用 margin/padding 承担布局职责；.fork-source-label 设 min-width:0 防长标题溢出。 */
@@ -2130,7 +2155,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .subagent-item[role=button]:not(.subagent-item-disabled){cursor:pointer;border-radius:4px;transition:color var(--duration-control),opacity var(--duration-control)}
 @media(hover:hover) and (pointer:fine){.subagent-item[role=button]:not(.subagent-item-disabled):not(.failed):hover{color:var(--text)}.subagent-item[role=button]:not(.subagent-item-disabled).failed:hover{opacity:.85}}
 .subagent-item[role=button]:not(.subagent-item-disabled):active{opacity:.75}
-.subagent-item[role=button]:not(.subagent-item-disabled):focus-visible{outline:1px solid var(--focus-ring);outline-offset:2px}
+.subagent-item[role=button]:not(.subagent-item-disabled):focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .subagent-item.failed{color:var(--danger)}
 .subagent-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;align-self:center;width:1.14286rem;height:1.14286rem;line-height:1}
 .subagent-icon>svg{display:block;width:100%;height:100%;overflow:visible}
@@ -2185,7 +2210,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .goal-card{min-width:0;border:0;background:transparent}
 .goal-summary{display:flex;align-items:center;gap:8px;min-height:var(--composer-context-row-height);padding:4px 10px;cursor:pointer;list-style:none}
 .goal-summary::-webkit-details-marker{display:none}
-.goal-summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-2px}
+.goal-summary:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .goal-heading{display:flex;align-items:center;gap:6px;flex-shrink:0}
 .goal-heading>.ui-icon{width:14px;height:14px;color:var(--muted)}
 .goal-heading strong{font-size:1rem;font-weight:600;white-space:nowrap}
@@ -2259,7 +2284,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .attachment-support-note{display:block;margin:0 0 8px;color:var(--muted);font-size:.78571rem;line-height:1.5}
 .composer-attachment{position:relative;flex:0 0 var(--composer-attachment-size);width:var(--composer-attachment-size);height:var(--composer-attachment-size);margin:0}
 .composer-attachment-preview{display:block;width:var(--composer-attachment-size);height:var(--composer-attachment-size);margin:0;padding:0;border:0;border-radius:8px;background:transparent;cursor:zoom-in}
-.composer-attachment-preview:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.composer-attachment-preview:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .composer-attachment-image{display:block;width:var(--composer-attachment-size);height:var(--composer-attachment-size);object-fit:cover;border:1px solid var(--line);border-radius:8px}
 .composer-attachment>figcaption{display:none}
 /* 文件/文件夹图标框与图片共用 --composer-attachment-size（PC 80×80px / 移动端 40×40px），名称置于框下方；
@@ -2280,6 +2305,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 /* 用户要求「+」恢复正常前景色，并在悬停、按下和菜单展开时沿用模型按钮的输入区背景。 */
 .composer-add-button{display:grid;place-items:center;width:30px;height:30px;flex:0 0 30px;padding:0;border:0;border-radius:50%;color:var(--text);line-height:1}
 .composer-toolbar .composer-add-button:is(:focus-visible,:active,[aria-expanded=true]){background:var(--composer-hover,var(--hover))}
+:root[data-input-modality=pointer] .composer-toolbar .composer-add-button:focus-visible:not(:hover,:active,[aria-expanded=true]){background:transparent}
 .composer-add-button:active:not(:disabled){opacity:1}
 @media(hover:hover) and (pointer:fine){.composer-toolbar .composer-add-button:hover:not(:disabled){background:var(--composer-hover,var(--hover))}}
 /* 附件落点使用当前强调色的弱底和焦点色，不依赖绿色/蓝色固定值；仍保持聊天与附件操作可用。 */
@@ -2346,7 +2372,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 /* 禁止把 :has() 与 .is-checked/.is-disabled 混在同一顶层选择器列表，确保不支持 :has() 的旧版 Android WebView 完整生效。 */
 .question-card .question-options .question-option[aria-pressed=true],.question-card .question-options .question-option.is-checked,.question-option[aria-pressed=true],.question-option.is-checked,.async-question-option.is-checked{border-color:var(--accent-text);background:var(--accent-soft);box-shadow:none}
 .async-question-option:has(input:checked){border-color:var(--accent-text);background:var(--accent-soft);box-shadow:none}
-.question-card .question-options .question-option:focus-visible,.question-option:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+:root:not([data-input-modality=pointer]) .question-card .question-options .question-option:focus-visible,:root:not([data-input-modality=pointer]) .question-option:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
 .question-card .question-options .question-option:disabled,.question-option:disabled,.question-option.is-disabled,.async-question-option.is-disabled{cursor:not-allowed;opacity:.55}
 .async-question-option:has(input:disabled){cursor:not-allowed;opacity:.55}
 .question-option-indicator,.async-question-option-number{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:18px;height:18px;margin-top:1px;border:1px solid var(--line);border-radius:50%;background:var(--side);color:var(--muted);font-size:.71429rem;font-weight:600;line-height:1}
@@ -2369,7 +2395,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .async-question-field legend{max-width:100%;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
 .async-question-options{display:flex;flex-direction:column;gap:5px;margin-top:6px}
 .async-question-option{position:relative;display:flex;align-items:flex-start;gap:8px;min-height:34px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer}
-.async-question-option:has(input:focus-visible){outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
+:root:not([data-input-modality=pointer]) .async-question-option:has(input:focus-visible){outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
 .async-question-option>input{position:absolute;width:1px;height:1px;opacity:0;padding:0}
 /* 自由回答默认单行 34px，与 renderAsyncQuestion 的 rows=1 同步；多行内容保留滚动和 120px 拉高上限。
    仅非 flex 异步题组（fieldset）需要额外 margin-top:6px，flex 容器 .question-label 已有 gap:6px 避免双重间距。 */
@@ -2418,7 +2444,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .appearance-heading .appearance-close{display:none}
 .appearance-screen[data-settings-mobile=true] .appearance-close{display:grid;place-items:center;padding:0}
 .appearance-close .ui-icon{width:16px;height:16px}
-.appearance-heading .icon-button:is(:hover,:focus-visible){background:var(--hover)}
+.appearance-heading .icon-button:hover,:root:not([data-input-modality=pointer]) .appearance-heading .icon-button:focus-visible{background:var(--hover)}
 .appearance-login-return{flex:none;padding:12px 28px 0}
 .appearance-login-return .text-button{display:inline-flex;align-items:center;gap:6px;min-height:32px}
 .appearance-screen[data-settings-mobile=true] .appearance-login-return{display:none}
@@ -2432,7 +2458,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 /* 用户要求设置子导航参考 Codex：普通项及图标使用完整主题前景色，分组标题保留辅助色；悬停和选中仅用背景区分，明暗及自定义主题共用。 */
 .appearance-nav-group-title{margin:0 0 7px;padding:0 10px;color:var(--muted);font-size:.92857rem;font-weight:500;line-height:1.53846}
 .appearance-nav-item{display:flex;align-items:center;gap:10px;width:100%;min-height:34px;padding:7px 10px;border:0;border-radius:10px;background:transparent;color:var(--text);font:inherit;line-height:1.42857;text-align:left;white-space:nowrap}
-.appearance-nav-item:hover,.appearance-nav-item:focus-visible{background:var(--hover)}
+.appearance-nav-item:hover,:root:not([data-input-modality=pointer]) .appearance-nav-item:focus-visible{background:var(--hover)}
 /* 选中态采用效果稿的中性圆角底色，不加粗或显示强调色竖线；颜色由当前主题文字与侧栏背景派生。 */
 .appearance-nav-item[aria-current=page]{background:var(--appearance-nav-selection)}
 .appearance-nav-item[hidden]{display:none}
@@ -2549,7 +2575,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .workspace-reader-tab-close{margin-right:3px;width:24px;height:24px;font-size:16px;visibility:hidden}
 .workspace-reader-tab:hover>.workspace-reader-tab-close{visibility:visible}
 @media(hover:hover) and (pointer:fine){.workspace-reader-tab-close:hover{color:var(--text)}}
-.workspace-reader-tab-select:focus-visible,.workspace-reader-tab-close:focus-visible,.workspace-reader-toggle:focus-visible{outline:2px solid var(--skill);outline-offset:-2px}
+.workspace-reader-tab-select:focus-visible,.workspace-reader-tab-close:focus-visible,.workspace-reader-toggle:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .workspace-reader-views{position:relative;flex:1;min-width:0;min-height:0;overflow:hidden}
 .workspace-reader-empty{display:grid;place-content:center;flex:1;min-width:0;padding:24px;color:var(--muted);font-size:.85714rem;text-align:center;line-height:1.6}
 .workspace-reader-toolbar .workspace-reader-tabs{flex:0 1 auto}
@@ -2567,7 +2593,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 @container (min-width:384px){.task-launcher-content{max-width:calc(var(--task-launcher-card-max-w) * 3 + var(--task-launcher-gap) * 2)}.task-launcher-grid{grid-template-columns:repeat(3,minmax(var(--task-launcher-card-min-w),var(--task-launcher-card-max-w)))}
 }
 .task-launcher-action{width:100%;min-width:0;max-width:var(--task-launcher-card-max-w);min-height:var(--task-launcher-card-min-h);max-height:var(--task-launcher-card-max-h);display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between;gap:8px;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--code);text-align:left;font-size:var(--menu-font-size);overflow-wrap:anywhere;transition:background-color 150ms ease-out,border-color 150ms ease-out}
-.task-launcher-action:focus-visible{outline:2px solid var(--skill);outline-offset:-2px}
+.task-launcher-action:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 @media(hover:hover) and (pointer:fine){.task-launcher-action:hover:not(:disabled){background:var(--hover);border-color:color-mix(in srgb,var(--text) 16%,var(--line))}}
 @media(prefers-reduced-motion:reduce){.task-launcher-action{transition:none}}
 .task-launcher-action-head{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;color:var(--text-secondary)}
@@ -2605,7 +2631,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .subagents-list{display:flex;flex-direction:column;min-width:0;border-top:1px solid var(--line)}
 .subagent-list-row{display:flex;align-items:center;gap:10px;width:100%;min-width:0;min-height:44px;padding:9px 6px;border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;color:var(--text);font-size:var(--menu-font-size);line-height:1.4;text-align:left;transition:background-color var(--duration-control)}
 @media(hover:hover) and (pointer:fine){.subagent-list-row:hover{background:var(--hover);border-radius:6px}}
-.subagent-list-row:focus-visible{outline:2px solid var(--skill);outline-offset:-2px;border-radius:6px}
+.subagent-list-row:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-radius:6px}
 .subagent-list-row-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 16px;width:16px;height:16px}
 .subagent-list-row-icon>.subagent-icon,.subagent-list-row-icon>.ui-icon{width:16px;height:16px}
 .subagent-list-row-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
@@ -2662,7 +2688,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible{outline:1px
 .task-detail-control .ui-icon{width:14px;height:14px}
 .task-detail-wrap{width:32px;padding:0}.task-detail-wrap[aria-pressed=true]{color:var(--text)}
 .task-detail-control:not(:disabled):hover{background:var(--hover)}
-.task-detail-tab:focus-visible,.task-detail-control:focus-visible,.task-detail-content:focus-visible,.task-detail-facts:focus-visible{outline:2px solid var(--skill);outline-offset:-2px}
+.task-detail-tab:focus-visible,.task-detail-control:focus-visible,.task-detail-content:focus-visible,.task-detail-facts:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .task-detail-content{flex:1;min-width:0;min-height:0;overflow:auto;overscroll-behavior:contain;margin:0;padding:14px 16px;border-top:1px solid var(--line);background:var(--code);color:var(--text-secondary);font-family:var(--code-font-family,Consolas,monospace);font-size:var(--menu-font-size);line-height:1.85;white-space:pre-wrap;overflow-wrap:anywhere;tab-size:2;scrollbar-width:thin}
 .task-detail-content.task-detail-no-wrap{white-space:pre;overflow-wrap:normal}
 .task-detail-content.task-detail-empty{color:var(--muted);font-family:inherit}
@@ -2728,7 +2754,7 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .workspace-reader-view .session-tools-heading{gap:8px;padding-inline:12px}
 .workspace-reader-resize{position:absolute;z-index:3;inset:0 auto 0 -4px;width:8px;cursor:col-resize;touch-action:none;outline:none}
 .workspace-reader-resize::after{position:absolute;inset:0 3px;content:"";background:transparent;transition:background-color .12s}
-.workspace-reader-resize:hover::after,.workspace-reader-resize:focus-visible::after,.workspace-reader-resizing .workspace-reader-resize::after{background:var(--skill)}
+.workspace-reader-resize:hover::after,:root:not([data-input-modality=pointer]) .workspace-reader-resize:focus-visible::after,.workspace-reader-resizing .workspace-reader-resize::after{background:var(--skill)}
 .workspace-reader-resizing,.workspace-reader-resizing *{cursor:col-resize!important;user-select:none!important}
 .side-creation-status{display:flex;flex:1;align-items:center;justify-content:center;gap:10px;padding:24px;color:var(--muted);font-size:var(--font-size)}
 .side-creation-status p{margin:0;overflow-wrap:anywhere}
@@ -2864,8 +2890,8 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-related-menu-heading{flex:1;min-width:0;margin:0;color:var(--muted);font-size:var(--menu-description-font-size);font-weight:500;text-align:left}
 .session-related-menu-group-header{display:flex;align-items:center;justify-content:space-between;gap:var(--menu-item-gap);min-width:0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline)}
 .session-related-menu-item{display:flex;align-items:center;justify-content:space-between;gap:var(--menu-item-gap);width:100%;min-width:0;min-height:var(--menu-item-height);margin:0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border:0;border-radius:var(--radius-control,8px);background:transparent;color:var(--text);font:inherit;line-height:1.4;text-align:left;touch-action:pan-y;-webkit-touch-callout:none}
-.session-related-menu-item:hover,.session-related-menu-item:focus-visible{background:var(--hover)}
-.session-related-menu-item:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+.session-related-menu-item:hover,:root:not([data-input-modality=pointer]) .session-related-menu-item:focus-visible{background:var(--hover)}
+.session-related-menu-item:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .session-related-menu-item:disabled{opacity:.45;cursor:not-allowed}
 .session-related-menu-item.session-related-menu-heading-action{flex:0 0 auto;justify-content:center;width:1.25em;min-height:0;height:1.25em;padding:0;border-radius:0;background:transparent;color:var(--muted);font-size:var(--menu-description-font-size);line-height:1}
 .session-related-menu-heading-action:hover,.session-related-menu-heading-action:focus-visible{background:transparent}
@@ -2880,7 +2906,7 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-related-menu-item.session-related-menu-background-task{cursor:default;user-select:text}
 .session-related-menu-item.session-related-menu-background-task:hover{background:transparent}
 .session-related-menu-item.session-related-menu-background-task:is(button){cursor:pointer;user-select:none}
-.session-related-menu-item.session-related-menu-background-task:is(button):is(:hover,:focus-visible){background:var(--hover)}
+.session-related-menu-item.session-related-menu-background-task:is(button):hover,:root:not([data-input-modality=pointer]) .session-related-menu-item.session-related-menu-background-task:is(button):focus-visible{background:var(--hover)}
 .session-related-menu-background-task>.ui-icon{flex:0 0 1em;width:1em;height:1em;color:var(--muted)}
 .session-related-menu-unread{flex:0 0 auto;width:.45em;height:.45em;border-radius:50%;background:var(--accent-indicator)}
 .session-related-menu-running{width:.85em;height:.85em}
@@ -2914,7 +2940,7 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 .session-files-list .session-tools-file::after{position:absolute;top:50%;left:calc(6px + var(--file-depth,0) * 18px - 9px);width:14px;border-top:1px solid color-mix(in srgb,var(--line) 80%,transparent);content:"";pointer-events:none}
 .session-files-list .session-tools-file[data-depth="0"]::after{display:none}
 .session-files-list .session-tools-file:hover{background:var(--hover)}
-.session-files-list .session-tools-file:focus-visible{position:relative;z-index:1;outline:2px solid color-mix(in srgb,var(--skill) 65%,transparent);outline-offset:-2px}
+.session-files-list .session-tools-file:focus-visible{position:relative;z-index:1;outline:1px solid var(--focus-ring);outline-offset:-1px}
 .session-files-list .session-tools-file.session-files-selected{background:color-mix(in srgb,var(--skill) 18%,var(--side));color:var(--text)}
 .session-files-list .session-tools-file.session-files-selected:hover{background:color-mix(in srgb,var(--skill) 24%,var(--side))}
 .session-files-list .session-tools-file:disabled{cursor:not-allowed;opacity:.58}
@@ -3166,7 +3192,7 @@ body{font-weight:var(--ui-font-weight,400)}
   html.theme-transition .appearance-screen .appearance-code-preview{--settings-frame-bg:var(--code)}
   html.theme-transition .appearance-screen .ui-popup{--settings-frame-bg:var(--control-bg)}
   html.theme-transition .appearance-screen :is(.select-trigger,.ui-input-unit,textarea,input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden])){--settings-frame-bg:var(--composer-bg)}
-  html.theme-transition .appearance-screen .select-trigger:is(:focus-visible,[aria-expanded=true]){--settings-frame-bg:var(--composer-hover)}
+  html.theme-transition:not([data-input-modality=pointer]) .appearance-screen .select-trigger:focus-visible,html.theme-transition .appearance-screen .select-trigger[aria-expanded=true]{--settings-frame-bg:var(--composer-hover)}
   @media(hover:hover) and (pointer:fine){
     html.theme-transition .appearance-screen .select-trigger:hover:not(:disabled){--settings-frame-bg:var(--composer-hover)}
   }
@@ -3236,7 +3262,7 @@ body{font-weight:var(--ui-font-weight,400)}
 /* 权限卡片仅承载实例选择与权限字段，复用通用 .appearance-field 边距；操作栏与状态已统一迁至卡片外 .settings-page-footer。
  * 字段列表末行（或无字段时的实例行）去除底边框并同步对齐 60px 无底边单行最小高度。 */
 .instance-permissions-card{padding:0}
-.instance-permission-fields>.appearance-field:last-child,
+.instance-permission-fields>.appearance-field:last-child{border-bottom:0;min-height:calc(var(--settings-control-height,36px) + 24px)}
 .instance-permissions-card:has(>.instance-permission-fields:empty)>.permission-instance-field{border-bottom:0;min-height:calc(var(--settings-control-height,36px) + 24px)}
 .instance-permission-fields>.appearance-hint{margin:0;padding:12px 16px}
 .permission-instance-field{gap:14px}
@@ -3536,7 +3562,7 @@ body{font-weight:var(--ui-font-weight,400)}
   --settings-effort-width:calc(100 * var(--ui-narrow-unit,1px));
   --settings-instance-width:calc(200 * var(--ui-narrow-unit,1px))
 }
-.appearance-screen :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search),.select-trigger){
+.appearance-screen :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.ui-datetime-input),.select-trigger){
   box-sizing:border-box;
   height:var(--settings-control-height);min-height:var(--settings-control-height);
   min-width:var(--settings-control-min-width);max-width:100%;
@@ -3544,7 +3570,7 @@ body{font-weight:var(--ui-font-weight,400)}
   border:1px solid var(--line);border-radius:var(--settings-control-radius);
   font-size:var(--control-font-size-md);line-height:1.4;background:var(--settings-control-bg,var(--composer-bg))
 }
-.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.instance-api-input,.ui-input-unit-field,.ui-input-action-field){
+.appearance-screen input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.popup-search,.instance-api-input,.ui-input-unit-field,.ui-input-action-field,.ui-datetime-input){
   width:var(--settings-input-width,calc(120 * var(--ui-narrow-unit,1px)))
 }
 /* 本机 API 设置页输入框在表单列和表格列内自适应占满宽度，复合带后置图标/搜索/单位后缀输入框统一由 .ui-input-action-wrap / .ui-input-unit 承载边框与焦点，内部输入保持无边框弹性排版。 */
@@ -3556,11 +3582,13 @@ body{font-weight:var(--ui-font-weight,400)}
   .appearance-screen .ui-input-action-wrap:hover:not(:has(>.ui-input-action-field:disabled),:focus-within){--settings-control-bg:var(--composer-hover)}
 }
 :is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-unit:focus-within,
-:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-action-wrap:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
+:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-action-wrap[data-input-focused=true]:focus-within,
+:root:not([data-input-modality=pointer]) .appearance-screen .ui-input-action-wrap:focus-within{outline:1px solid var(--settings-field-focus,var(--focus-ring));outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
 .appearance-screen .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]),
 .appearance-screen .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]){border-color:var(--settings-field-error,var(--danger))}
 :is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-unit:has(>.ui-input-unit-field[aria-invalid=true]):focus-within,
-:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]):focus-within{outline-color:var(--settings-field-error,var(--danger));border-color:transparent}
+:is(:root,:root[data-input-modality=pointer]) .appearance-screen .ui-input-action-wrap[data-input-focused=true]:has(>.ui-input-action-field[aria-invalid=true]):focus-within,
+:root:not([data-input-modality=pointer]) .appearance-screen .ui-input-action-wrap:has(>.ui-input-action-field[aria-invalid=true]):focus-within{outline-color:var(--settings-field-error,var(--danger));border-color:transparent}
 .appearance-screen .ui-input-unit>.ui-input-unit-field,
 .appearance-screen .ui-input-action-wrap>.ui-input-action-field{
   flex:1 1 auto;width:100%;min-width:0;height:100%;min-height:0;
@@ -3609,24 +3637,24 @@ body{font-weight:var(--ui-font-weight,400)}
   width:var(--settings-model-width);max-width:100%
 }
 /* 专用尺寸按钮（鉴权紧凑切换、面包屑返回、拖拽把手、接入行设置、版本紧凑操作标签、行内详情链接、危险红按钮）及显式小/大/紧凑公共按钮豁免设置页 36px 通用按钮覆写。 */
-:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-version-tag,.instance-version-inline-link,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item){
+:is(.appearance-screen,.settings-prompt-dialog) button:not(.select-trigger,.appearance-nav-item,.icon-button,.ui-input-action-btn,.ui-datetime-trigger,.ui-datetime-icon-btn,.ui-datetime-preset,.ui-datetime-nav-btn,.ui-datetime-day,.color-swatch,.appearance-mode-option,.appearance-color-preset,.appearance-theme-button,.appearance-page-entry,.popup-option,.popup-submenu-back,.instance-api-auth-btn,.instance-api-back-btn,.instance-api-drag-handle,.instance-api-entry-btn,.instance-version-tag,.instance-version-inline-link,.instance-danger-btn,.ui-button--sm,.ui-button--lg,.ui-button--compact,.ui-segmented-item){
   display:inline-flex;align-items:center;justify-content:center;gap:5px;
   width:max-content;max-width:100%;height:var(--settings-control-height);min-height:var(--settings-control-height);
   padding:0 var(--settings-control-padding);border-radius:var(--settings-control-radius);font-size:var(--control-font-size-md);line-height:1.2;white-space:nowrap
 }
 .appearance-screen .appearance-reading-font-hint>.text-button{font-size:inherit}
 .appearance-screen .color-swatch{flex-basis:var(--settings-control-height);width:var(--settings-control-height);height:var(--settings-control-height)}
-.appearance-screen :is(.select-trigger,input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden])):disabled{
+.appearance-screen :is(.select-trigger,input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.ui-datetime-input)):disabled{
   opacity:.45;cursor:not-allowed
 }
 /* 焦点和错误只保留一圈内描边，最外缘不改变，避免设置页控件尺寸跳动。 */
-:is(.appearance-screen,.settings-prompt-dialog) :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden]),textarea,select):focus,
-:is(.appearance-screen,.settings-prompt-dialog) button:not(.popup-option,.popup-submenu-back):focus-visible,
+:is(.appearance-screen,.settings-prompt-dialog) :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.ui-datetime-input),textarea,select):focus,
+:root:not([data-input-modality=pointer]) :is(.appearance-screen,.settings-prompt-dialog) button:not(.popup-option,.popup-submenu-back,.ui-input-action-btn,.ui-datetime-icon-btn):focus-visible,
 .appearance-screen .select-trigger[aria-expanded=true]:not(:disabled){
   outline:1px solid var(--settings-outline,var(--settings-field-focus,var(--focus-ring)));
   outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity
 }
-:is(.appearance-screen,.settings-prompt-dialog) :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden]),textarea,select)[aria-invalid=true]{
+:is(.appearance-screen,.settings-prompt-dialog) :is(input:not([type=range],[type=checkbox],[type=radio],[type=file],[type=color],[type=hidden],.ui-datetime-input),textarea,select)[aria-invalid=true]{
   border-color:var(--settings-field-error,var(--danger))
 }
 :is(.appearance-screen,.settings-prompt-dialog) [aria-invalid=true]{--settings-outline:var(--settings-field-error,var(--danger))}
@@ -3727,7 +3755,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .file-image-viewport{display:flex;align-items:center;justify-content:center;flex:1;min-width:0;min-height:0;width:100%;padding:12px;overflow:hidden;overscroll-behavior:contain;container-type:size}
 .file-image-trigger{display:flex;align-items:center;justify-content:center;max-width:100%;max-height:100%;min-width:0;min-height:0;margin:0;padding:0;border:0;border-radius:6px;background:transparent;cursor:pointer;overflow:hidden}
 .file-image-trigger:hover{background:transparent}
-.file-image-trigger:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.file-image-trigger:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 .file-image-preview{display:block;width:min(var(--file-image-width,100cqw),100cqw,calc(100cqh * var(--file-image-ratio,1)));height:auto;max-width:100%;max-height:100%;max-width:100cqw;max-height:100cqh;aspect-ratio:var(--file-image-ratio,auto);object-fit:contain;user-select:none;-webkit-user-drag:none}
 .file-preview-status{flex-shrink:0;max-width:100%;margin:auto 0;padding:12px 16px;text-align:center;color:var(--muted);font-size:var(--control-font-size-sm);overflow-wrap:anywhere}
 .file-preview-status>button{margin-left:8px}
@@ -3750,7 +3778,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .file-video-overlay-play>.ui-icon{width:22px;height:22px}
 .file-video-overlay-play:hover{background:rgba(0,0,0,.56)}
 @media(hover:hover) and (pointer:fine){.file-video-overlay-play:hover:not(:disabled){background:rgba(0,0,0,.74);border-color:#fffa;transform:scale(1.05)}}
-.file-video-overlay-play:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.file-video-overlay-play:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
 /* 用户确认方案 A：缓冲态使用画面内居中毛玻璃胶囊（旋转环 + 文案），pointer-events:none 不阻挡点击暂停，仅动画 opacity/transform。 */
 .file-video-loading{position:absolute;left:50%;top:50%;z-index:2;display:inline-flex;align-items:center;justify-content:center;gap:8px;max-width:calc(100% - 24px);padding:8px 14px;border:1px solid rgba(255,255,255,.18);border-radius:999px;background:rgba(17,19,24,.72);color:#f3f4f6;font-size:.75rem;font-weight:500;line-height:1.2;white-space:nowrap;box-shadow:0 6px 20px rgba(0,0,0,.36);backdrop-filter:blur(8px);pointer-events:none;opacity:0;visibility:hidden;transform:translate(-50%,-50%) scale(.96);transition:opacity 120ms ease-in,transform 120ms ease-in,visibility 0s linear 120ms}
 .file-video-loading.is-visible{opacity:1;visibility:visible;transform:translate(-50%,-50%) scale(1);transition:opacity 150ms ease-out,transform 150ms ease-out,visibility 0s linear 0s}
@@ -3774,7 +3802,11 @@ body{font-weight:var(--ui-font-weight,400)}
 .file-video-btn:hover{background:transparent}
 @media(hover:hover) and (pointer:fine){.file-video-btn:hover:not(:disabled){background:#fff2}}
 .file-video-btn:active:not(:disabled){opacity:.7}
-.file-video-btn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px}
+.file-video-btn:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+/* 用户要求全库统一焦点治理（UI-003 扩展）：指针模式下保留弹窗/预览关闭后的真实 DOM 回焦顺序（DESIGN.md 86/112），
+   但抑制非文本交互控件因弹窗内按 Enter/Esc 或右键按 Esc 误触发的 :focus-visible 焦点框；
+   文本输入框、多行编辑区、搜索框、已展开触发器与取色器选中态不受影响，按 Tab/方向键等键盘导航键后立即恢复 1px 内描边。 */
+:root[data-input-modality=pointer] :is(button,a,summary,[role=button],[role=tab],[role=treeitem],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=option],input[type=checkbox],input[type=radio],input[type=range],select,[tabindex]):not(.ui-input,.ui-textarea,.ui-input-action-field,.ui-input-unit-field,.menu-search,.prompt-editor,.ui-datetime-input,.appearance-color-plane,.appearance-color-preset,.select-trigger[aria-expanded=true],.ui-datetime-trigger[aria-expanded=true],.ui-datetime-trigger--mode-icon,textarea,[contenteditable],input:not([type=checkbox],[type=radio],[type=range],[type=button],[type=submit],[type=reset])):focus-visible{outline:none}
 .file-video-progress{flex:1 1 0;min-width:min(36px,100%);width:0;margin:0;padding:0;border:0;border-radius:0;background:transparent;accent-color:var(--accent-solid);cursor:pointer}
 .file-video-time{flex:0 0 auto;padding:0 2px;font-size:.75rem;font-variant-numeric:tabular-nums;white-space:nowrap;color:#e5e7eb;user-select:none}
 @media(prefers-reduced-motion:reduce){.file-video-overlay-play,.file-video-btn,.file-video-loading,.file-video-error,.file-video-retry{transition:none}.file-video-loading,.file-video-loading.is-visible{transform:translate(-50%,-50%)}.file-video-loading-spinner{animation:none}}

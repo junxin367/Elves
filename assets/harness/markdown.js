@@ -848,7 +848,11 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
     const alreadyOpened = !!press?.opened || Date.now() - lastLongPressOpenedAt < 800;
     cancel(true);
     if (alreadyOpened) return;
-    const position = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
+    const hasPoint = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+      && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
+    const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
+    const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
+    const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
     showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename });
   });
   link.addEventListener("keydown", event => {

@@ -26,6 +26,44 @@ import { closeMobileSidebar } from "./shell-state.js";
 
 // 点击、焦点切换与键盘输入统一经 overlay-coordinator 按登记浮层与单一 Esc 优先级收起，不再保留主/侧两套并行路径。
 export function installGlobalInputHandlers() {
+  // 用户要求全库统一焦点治理（UI-003 扩展）：仅把键盘导航键视为切入 keyboard 模态，
+  // 弹窗内打字、按 Enter 或 Esc 不把 pointer 模态误切为 keyboard，从而阻断鼠标点开弹窗/预览/菜单后误亮 :focus-visible 蓝框；
+  // 辅助函数置于 installGlobalInputHandlers 内部，同时捕获期与冒泡期同步维护，兼容子组件 stopPropagation 与既有单测切片。
+  const isTextEditableTarget = target => {
+    if (!target || typeof target !== "object") return false;
+    if (target.isContentEditable) return true;
+    const tag = typeof target.tagName === "string" ? target.tagName.toUpperCase() : "";
+    if (tag === "TEXTAREA") return !target.readOnly && !target.disabled;
+    if (tag === "INPUT") {
+      const type = String(target.type || "text").toLowerCase();
+      if (["button", "submit", "reset", "checkbox", "radio", "range", "color", "file", "image"].includes(type)) return false;
+      return !target.readOnly && !target.disabled;
+    }
+    return !!target.closest?.('[contenteditable="true"],[contenteditable=""],.prompt-editor');
+  };
+  const isKeyboardNavigationKey = event => {
+    if (!event || event.isComposing) return false;
+    if (event.key === "Tab" || event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) return true;
+    if (event.altKey && !event.ctrlKey && !event.metaKey && event.key === "ArrowDown"
+        && event.target?.classList?.contains?.("ui-datetime-input")) return true;
+    if (event.ctrlKey || event.metaKey || event.altKey) return false;
+    if (["ArrowUp", "ArrowDown"].includes(event.key) && event.target?.classList?.contains?.("menu-search")) return true;
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"].includes(event.key)) {
+      return !isTextEditableTarget(event.target);
+    }
+    return false;
+  };
+  const markPointerModality = () => {
+    document.documentElement.dataset.inputModality = "pointer";
+  };
+  const syncKeyboardModality = event => {
+    if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
+  };
+  // 在 window 与 document 捕获阶段同时监听：避免 session-menu.js 等挂在 window 捕获阶段的组件调用 stopPropagation() 后
+  // 阻断模态更新；同时保留可选链以兼容未模拟 window.addEventListener 的轻量单测上下文。
+  window.addEventListener?.("pointerdown", markPointerModality, { capture: true });
+  window.addEventListener?.("keydown", syncKeyboardModality, { capture: true });
+  document.addEventListener("pointerdown", markPointerModality, { capture: true });
   document.addEventListener("pointerdown", event => {
     document.documentElement.dataset.inputModality = "pointer";
     const targetPane = typeof resolvePaneFromEvent === "function"
@@ -46,16 +84,18 @@ export function installGlobalInputHandlers() {
         && !event.relatedTarget?.closest?.(".model-button,.model-settings")) checkModelMenuFocus();
   });
   window.addEventListener("blur", checkModelMenuFocus);
-  // 捕获阶段先由 overlay-coordinator 仲裁通用弹出菜单（如输入框右键菜单），
-  // 防止冒泡阶段先触发编辑器/搜索框 Esc 并阻断冒泡导致弹层悬空；展开二级子菜单时放行给 ui/popup.js 仅关闭子菜单。
+  // 捕获阶段先更新键盘导航模态并由 overlay-coordinator 仲裁通用弹出菜单（如输入框右键菜单），
+  // 防止冒泡阶段先触发编辑器/搜索框 Esc 或子菜单 stopPropagation 阻断冒泡导致模态失步或弹层悬空；展开二级子菜单时放行给 ui/popup.js 仅关闭子菜单。
   document.addEventListener("keydown", event => {
-    if (event.isComposing || event.key !== "Escape") return;
+    if (event.isComposing) return;
+    if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
+    if (event.key !== "Escape") return;
     handleOverlayEscape(event, { kinds: ["popup"], capture: true });
   }, { capture: true });
   document.addEventListener("keydown", event => {
     if (event.isComposing) return;
     if (!$(".workspace[hidden]") && handleSideThreadShortcut(event)) return;
-    if (event.key === "Tab") document.documentElement.dataset.inputModality = "keyboard";
+    if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
     if (event.key === "Escape") {
       const path = eventPathNodes(event);
       if (queueDrag) { event.preventDefault(); finishQueueDrag(); return; }

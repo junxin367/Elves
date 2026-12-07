@@ -893,8 +893,20 @@ export function createDateTimePicker({
       if (changed) dispatchValueChange(trigger, state);
     };
 
+    // 显式维护 data-input-focused 状态（不依赖 :has()），兼容旧版 Android WebView；
+    // 使指针态下仅文本输入区获焦时点亮整框 1px 内描边，图标按钮持焦/Esc 回焦不滞留蓝框。
+    const syncInputFocused = focused => {
+      if (!trigger.dataset) return;
+      if (focused) trigger.dataset.inputFocused = "true";
+      else delete trigger.dataset.inputFocused;
+    };
+    const onFocus = () => syncInputFocused(true);
     const onInput = () => applyDirectText({ normalizeOnValid: false });
-    const onBlur = () => applyDirectText({ normalizeOnValid: true });
+    const onBlur = () => {
+      syncInputFocused(false);
+      applyDirectText({ normalizeOnValid: true });
+    };
+    const onIconFocus = () => syncInputFocused(false);
     const onInputKeyDown = event => {
       if (state.disabled || event.isComposing) return;
       if (event.key === "Enter") {
@@ -905,13 +917,20 @@ export function createDateTimePicker({
       }
     };
     if (typeof inputNode.addEventListener === "function") {
+      inputNode.addEventListener("focus", onFocus);
       inputNode.addEventListener("input", onInput);
       inputNode.addEventListener("blur", onBlur);
       inputNode.addEventListener("keydown", onInputKeyDown);
     } else {
+      inputNode.onfocus = onFocus;
       inputNode.oninput = onInput;
       inputNode.onblur = onBlur;
       inputNode.onkeydown = onInputKeyDown;
+    }
+    if (typeof iconButton.addEventListener === "function") {
+      iconButton.addEventListener("focus", onIconFocus);
+    } else {
+      iconButton.onfocus = onIconFocus;
     }
 
     iconButton.onkeydown = event => {
@@ -1031,7 +1050,10 @@ export function createDateTimePicker({
         state.disabled = flag;
         inputNode.disabled = flag;
         iconButton.disabled = flag;
-        if (trigger.dataset) trigger.dataset.disabled = flag ? "true" : "false";
+        if (trigger.dataset) {
+          trigger.dataset.disabled = flag ? "true" : "false";
+          if (flag) delete trigger.dataset.inputFocused;
+        }
         setAttr(trigger, "aria-disabled", flag ? "true" : "false");
         if (flag && activeDateTimePicker?.trigger === trigger) closeDateTimePicker();
       },

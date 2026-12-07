@@ -640,7 +640,11 @@ export function mountSessionTools(options) {
     tab.addEventListener("contextmenu", event => {
       if (!ownsTab() || !desktop()) return;
       event.preventDefault(); event.stopPropagation();
-      const position = event.clientX || event.clientY ? { x: event.clientX, y: event.clientY } : null;
+      const hasPoint = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+        && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
+      const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
+      const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
+      const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
       openTabContextMenu(position);
     });
     const embedded = { id, onClose: () => { if (ownsTab()) closeTab(key); },

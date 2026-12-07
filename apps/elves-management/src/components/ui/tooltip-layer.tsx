@@ -24,6 +24,16 @@ function tooltipText(element: HTMLElement | null) {
   return text || null;
 }
 
+function anchorAvailable(anchor: HTMLElement | null): boolean {
+  if (!anchor || !anchor.isConnected) return false;
+  if (!tooltipText(anchor)) return false;
+  if ("disabled" in anchor && Boolean((anchor as HTMLButtonElement).disabled)) return false;
+  if (anchor.getAttribute("aria-disabled") === "true") return false;
+  if (anchor.closest("[hidden],[inert]")) return false;
+  const rect = anchor.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
 function tooltipAnchor(target: EventTarget | null) {
   if (!(target instanceof Element)) return null;
   const element = target.closest("[data-tooltip]");
@@ -69,6 +79,7 @@ export function TooltipLayer({ theme }: { theme: "dark" | "light" }) {
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
   const [position, setPosition] = useState<TooltipPosition | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const tooltipStateRef = useRef<TooltipState | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const pendingAnchorRef = useRef<HTMLElement | null>(null);
   const hoveredAnchorRef = useRef<HTMLElement | null>(null);
@@ -84,24 +95,27 @@ export function TooltipLayer({ theme }: { theme: "dark" | "light" }) {
   const hide = useCallback(() => {
     clearHoverTimer();
     hoveredAnchorRef.current = null;
+    tooltipStateRef.current = null;
     setTooltip(null);
     setPosition(null);
   }, [clearHoverTimer]);
 
   const show = useCallback((anchor: HTMLElement | null) => {
     const text = tooltipText(anchor);
-    if (!anchor || !text) {
+    if (!anchor || !text || !anchorAvailable(anchor)) {
       hide();
       return;
     }
     clearHoverTimer();
-    setTooltip({ anchor, text });
+    const next: TooltipState = { anchor, text };
+    tooltipStateRef.current = next;
+    setTooltip(next);
     setPosition(null);
   }, [clearHoverTimer, hide]);
 
   const scheduleShow = useCallback((anchor: HTMLElement | null) => {
     const text = tooltipText(anchor);
-    if (!anchor || !text) {
+    if (!anchor || !text || !anchorAvailable(anchor)) {
       hide();
       return;
     }
@@ -113,32 +127,38 @@ export function TooltipLayer({ theme }: { theme: "dark" | "light" }) {
       if (
         pendingAnchorRef.current !== anchor ||
         hoveredAnchorRef.current !== anchor ||
-        !anchor.isConnected ||
+        !anchorAvailable(anchor) ||
         !currentText
       ) {
         pendingAnchorRef.current = null;
         return;
       }
       pendingAnchorRef.current = null;
-      setTooltip({ anchor, text: currentText });
+      const next: TooltipState = { anchor, text: currentText };
+      tooltipStateRef.current = next;
+      setTooltip(next);
       setPosition(null);
     }, HOVER_SHOW_DELAY_MS);
   }, [clearHoverTimer, hide]);
 
   const updatePosition = useCallback(() => {
-    if (!tooltip || !tooltipRef.current) return;
-    const next = positionTooltip(tooltip.anchor, tooltipRef.current);
+    const active = tooltipStateRef.current;
+    if (!active || !tooltipRef.current) return;
+    const next = positionTooltip(active.anchor, tooltipRef.current);
     if (!next) {
       hide();
       return;
     }
     setPosition(next);
-  }, [hide, tooltip]);
+  }, [hide]);
 
   useLayoutEffect(() => {
-    updatePosition();
-  }, [updatePosition]);
+    if (tooltip) {
+      updatePosition();
+    }
+  }, [tooltip, updatePosition]);
 
+  // 全局事件监听脱钩为稳定 ref 挂载一次，不在每次 tooltip 显隐时重跑 cleanup 误杀紧邻控件的悬停计时器。
   useEffect(() => {
     const handleMouseOver = (event: MouseEvent) => {
       const anchor = tooltipAnchor(event.target);
@@ -159,26 +179,54 @@ export function TooltipLayer({ theme }: { theme: "dark" | "light" }) {
       if (anchor && pendingAnchorRef.current === anchor) {
         clearHoverTimer();
       }
-      if (!tooltip) return;
-      if (related instanceof Node && tooltip.anchor.contains(related)) return;
+      const active = tooltipStateRef.current;
+      if (!active) return;
+      const target = event.target;
+      // 仅当离开当前提示所属锚点自身时收起（与 handleFocusOut 及 Harness ui/tooltip.js 对齐），
+      // 避免光标在无关区域微动或页面滚动引起无关节点 mouseout 误杀键盘聚焦弹出的 Tooltip。
+      if (!(target instanceof Node) || !active.anchor.contains(target)) return;
+      if (related instanceof Node && active.anchor.contains(related)) return;
       hide();
     };
 
     const handleFocusIn = (event: FocusEvent) => {
+      // 仅在键盘导航模态下响应聚焦立即展示 Tooltip（与 Harness ui/tooltip.js 对齐），
+      // 避免指针点击、弹窗回焦或 Select 选值回焦触发无延迟且无法靠 mouseout 消失的滞留提示。
+      if (document.documentElement.dataset.inputModality !== "keyboard") return;
       show(tooltipAnchor(event.target));
     };
 
     const handleFocusOut = (event: FocusEvent) => {
-      if (!tooltip) return;
+      const active = tooltipStateRef.current;
+      if (!active) return;
+      const target = event.target;
+      if (target instanceof Node && !active.anchor.contains(target)) return;
       const related = event.relatedTarget;
-      if (related instanceof Node && tooltip.anchor.contains(related)) return;
+      if (related instanceof Node && active.anchor.contains(related)) return;
       hide();
+    };
+
+    const handlePointerDown = () => {
+      hide();
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (event.key === "Escape" && tooltipStateRef.current) {
+        // 先于外层模态窗（window 冒泡监听）消费本次 Esc，避免单次 Esc 同时关闭 Tooltip 与编辑弹窗（DESIGN.md 第 86 条）。
+        event.preventDefault();
+        event.stopPropagation();
+        hide();
+      }
     };
 
     document.addEventListener("mouseover", handleMouseOver);
     document.addEventListener("mouseout", handleMouseOut);
     document.addEventListener("focusin", handleFocusIn);
     document.addEventListener("focusout", handleFocusOut);
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("blur", hide);
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
 
@@ -187,11 +235,47 @@ export function TooltipLayer({ theme }: { theme: "dark" | "light" }) {
       document.removeEventListener("mouseout", handleMouseOut);
       document.removeEventListener("focusin", handleFocusIn);
       document.removeEventListener("focusout", handleFocusOut);
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("blur", hide);
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
       clearHoverTimer();
     };
-  }, [clearHoverTimer, hide, scheduleShow, show, tooltip, updatePosition]);
+  }, [clearHoverTimer, hide, scheduleShow, show, updatePosition]);
+
+  // 锚点被 React 卸载、禁用、隐藏或 data-tooltip 置空时，Chromium 不会派发 focusout/mouseout；
+  // 仅在 Tooltip 可见期间挂载轻量 MutationObserver 同步收起，且清理不触碰悬停计时器。
+  useEffect(() => {
+    if (!tooltip) return;
+    const anchor = tooltip.anchor;
+    const syncAnchor = (records?: MutationRecord[]) => {
+      if (records?.length && tooltipRef.current && records.every((r) => tooltipRef.current?.contains(r.target))) {
+        return;
+      }
+      if (tooltipStateRef.current?.anchor !== anchor) return;
+      const nextText = tooltipText(anchor);
+      if (!anchorAvailable(anchor) || !nextText) {
+        hide();
+      } else if (nextText !== tooltipStateRef.current.text) {
+        const updated: TooltipState = { anchor, text: nextText };
+        tooltipStateRef.current = updated;
+        setTooltip(updated);
+      }
+    };
+    syncAnchor();
+    if (typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(syncAnchor);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["disabled", "aria-disabled", "hidden", "inert", "data-tooltip", "style", "class"],
+    });
+    return () => {
+      observer.disconnect();
+    };
+  }, [hide, tooltip]);
 
   if (!tooltip) return null;
 

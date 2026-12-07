@@ -272,9 +272,11 @@ export function mountSessionMenu({
   }
   function hideContext(restoreFocus = false) {
     const source = contextSource;
+    const focusedInAction = !!actionMenu.contains?.(document.activeElement);
     actionMenu.hidden = true; contextSource = null; contextItem = null; contextPosition = null;
     source?.setAttribute("aria-expanded", "false");
     if (restoreFocus && source?.isConnected && opened) source.focus();
+    else if (focusedInAction && typeof document.activeElement?.blur === "function") document.activeElement.blur();
   }
   function close(restoreFocus = false, force = false) {
     // 两端普通工具操作、页面点击、切换会话和返回不自动关闭；图标及生命周期清理显式关闭。
@@ -899,8 +901,11 @@ export function mountSessionMenu({
         suppressedClick = { button, until: Date.now() + 2000 };
       }
       cancelPress();
-      showContext(button, item, expected, event.clientX || event.clientY
-        ? { x: event.clientX, y: event.clientY } : null);
+      const hasPoint = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
+        && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
+      const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
+      const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
+      showContext(button, item, expected, keyboardTrigger ? null : { x: event.clientX, y: event.clientY });
     });
     button.addEventListener("keydown", event => {
       if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
@@ -1025,17 +1030,21 @@ export function mountSessionMenu({
     event.preventDefault(); event.stopPropagation(); close(true);
   });
   listen(layer, "contextmenu", event => { if (event.target === layer) event.preventDefault(); });
+  const isPointerActionClick = event => (typeof event?.pointerType === "string" && event.pointerType !== "") || (event?.detail || 0) > 0;
   listen(renameAction, "click", event => {
     event.preventDefault(); event.stopPropagation();
     const item = contextItem, expected = owner;
     if (!item || renameAction.disabled) return;
-    hideContext(true);
+    // 指针点击动作项不把焦点回推给侧边会话行；键盘激活（detail===0 且无 pointerType）保留回焦，与 ui/popup.js 一致。
+    hideContext(!isPointerActionClick(event));
     invoke(renameSideThread, [item], expected, true);
   });
   listen(closeAction, "click", event => {
     event.preventDefault(); event.stopPropagation();
     const item = contextItem, expected = owner;
     if (!item || closeAction.disabled) return;
+    // PC 固定展开态下 close() 会直接短路，必须在弹出关闭确认框前收起右键操作菜单并复位 aria-expanded。
+    hideContext(!isPointerActionClick(event));
     invoke(closeSideThread, [item], expected, true);
   });
   listen(window, "keydown", event => {
@@ -1053,6 +1062,8 @@ export function mountSessionMenu({
     const buttons = menuButtons(currentMenu);
     if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
       event.preventDefault(); event.stopPropagation();
+      // 本监听位于 window 捕获阶段且阻断冒泡，先同步切入 keyboard 模态，防止鼠标打开会话菜单后键盘导航失去焦点框与高亮。
+      if (document.documentElement?.dataset) document.documentElement.dataset.inputModality = "keyboard";
       const index = buttons.indexOf(document.activeElement);
       const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
         : index < 0 ? (event.key === "ArrowDown" ? 0 : buttons.length - 1)

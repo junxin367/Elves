@@ -344,6 +344,25 @@ function createContextAnchor(target, { label, menuOptions, skipAnchorBounds = fa
   };
 }
 
+function hasFiniteContextPoint(event) {
+  if (!event || typeof event !== "object") return false;
+  const x = event.clientX;
+  const y = event.clientY;
+  return Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 && (x > 0 || y > 0);
+}
+
+// 与 ui/popup.js::isKeyboardContextMenuEvent 保持同口径：兼容真实 Chromium / WebView2
+// Shift+F10 / ContextMenu 派发的非零中心坐标 PointerEvent（button === -1 / pointerType === "" / pointerId === -1），
+// 以及 Firefox/合成事件的 (0,0) 或负坐标/非有限坐标。
+function isKeyboardContextMenu(event) {
+  if (!event || typeof event !== "object") return true;
+  if ((event.pointerType === "touch" || event.pointerType === "pen") && hasFiniteContextPoint(event)) return false;
+  if (event.button === -1) return true;
+  if (typeof event.pointerType === "string" && event.pointerType === "") return true;
+  if (typeof event.pointerId === "number" && event.pointerId === -1) return true;
+  return !hasFiniteContextPoint(event);
+}
+
 export function installTextContextMenu({
   root = document,
   isDesktopClient = defaultIsDesktopClient,
@@ -360,7 +379,7 @@ export function installTextContextMenu({
     }
 
     const shortcuts = platformContextShortcuts();
-    const keyboardTrigger = !event.clientX && !event.clientY;
+    const keyboardTrigger = isKeyboardContextMenu(event);
     const editable = findEditableTarget(target);
 
     if (editable) {
@@ -476,7 +495,8 @@ export function installTextContextMenu({
         focus: keyboardTrigger,
         managesAria: false,
         preserveSelection: true,
-        restoreFocus: false
+        // 键盘 Shift+F10 / ContextMenu 打开时焦点已迁入菜单，按 Esc 关闭须回焦编辑框避免焦点跌落至 document.body；指针右键不回焦。
+        restoreFocus: keyboardTrigger
       });
       return;
     }
@@ -484,7 +504,7 @@ export function installTextContextMenu({
     const selection = globalThis.window?.getSelection?.();
     const rawText = selection?.toString?.() || "";
     const hasMeaningfulText = rawText.replace(/\u200b/g, "").length > 0;
-    if (hasMeaningfulText && selectionContainsPoint(selection, event.clientX, event.clientY, event.target)) {
+    if (hasMeaningfulText && (keyboardTrigger || selectionContainsPoint(selection, event.clientX, event.clientY, event.target))) {
       event.preventDefault();
       // 历史用户气泡中的 .message-skill 选区经右键“复制”时同步写入 data-skill-* HTML，保证桌面端粘贴回 Codex 编辑区无损还原。
       const richSkillCopy = selection?.rangeCount && typeof serializeRichSkillSelection === "function"
@@ -510,7 +530,7 @@ export function installTextContextMenu({
         focus: keyboardTrigger,
         managesAria: false,
         preserveSelection: true,
-        restoreFocus: false
+        restoreFocus: keyboardTrigger
       });
       return;
     }

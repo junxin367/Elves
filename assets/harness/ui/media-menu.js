@@ -2,7 +2,7 @@
 
 import { copyImage } from "./clipboard.js";
 import { COMPACT_CONTEXT_MENU_MIN_WIDTH } from "./menu-parts.js";
-import { openPopup } from "./popup.js";
+import { openPopup, resolveContextMenuPopupOptions } from "./popup.js";
 
 export function bindImageContextMenu(trigger, image, { host = null } = {}) {
   if (!trigger?.addEventListener || !image || trigger.imageContextMenuBound) return;
@@ -24,10 +24,7 @@ export function bindImageContextMenu(trigger, image, { host = null } = {}) {
     trigger.popupClassName = "media-context-popup thread-row-popup";
     trigger.popupWidth = COMPACT_CONTEXT_MENU_MIN_WIDTH;
     trigger.popupAutoWidth = true;
-    openPopup(trigger, {
-      position: { x: event.clientX, y: event.clientY },
-      focus: false,
-      host
-    });
+    // 统一经 resolveContextMenuPopupOptions 归一化坐标、focus 与 restoreFocus：指针右键不抢焦点、不回焦；键盘 Shift+F10/ContextMenu 聚焦首项并保留回焦。
+    openPopup(trigger, resolveContextMenuPopupOptions(event, { host }));
   });
 }
