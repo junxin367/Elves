@@ -135,8 +135,10 @@ export function icon(name) {
     subagents: '<circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5V12M12 12H8.5A2.5 2.5 0 0 0 6 14.5v1M12 12h3.5a2.5 2.5 0 0 1 2.5 2.5v1"/>',
     // 本机 API 设置页模型列表拖拽排序把手，沿用六点垂直握持样式。
     grip: '<g fill="currentColor" stroke="none"><circle cx="9" cy="6" r="1.4"/><circle cx="15" cy="6" r="1.4"/><circle cx="9" cy="12" r="1.4"/><circle cx="15" cy="12" r="1.4"/><circle cx="9" cy="18" r="1.4"/><circle cx="15" cy="18" r="1.4"/></g>',
-    // 跨实例 MCP 矩阵方案 B+ 顶层环境分组图形与原生映射预览图标（零环境文字）。
+    // 跨实例 MCP / Skills 矩阵方案 B+ 顶层环境分组图形与原生映射预览图标（零环境文字）。
     win: '<path d="M3 4.5 10.5 3.5V11H3ZM12 3.3 21 2V11H12ZM3 12.5H10.5V20L3 19ZM12 12.5H21V21.5L12 20.2Z" fill="currentColor" stroke="none"/>',
+    // 用户要求修复 WSL 环境分组图标：自定义/通用 WSL 发行版使用实心 Linux 企鹅剪影，与 win 实心视觉重量对齐，不再回退为模糊的终端细线框。
+    wsl: '<path d="M12 1.6C14.9 1.6 16.5 3.4 16.5 6c0 1.3-.3 2.2-.3 2.9 2.8 1.6 5.3 4.8 4.2 7-.7 1.3-2 .7-2.8-.4.3 2 0 3.6-.8 4.5 1.8.4 2.7 1.6 1.6 2.3-1.1.6-4.6.2-6.4-1.3-1.8 1.5-5.3 1.9-6.4 1.3-1.1-.7-.2-1.9 1.6-2.3-.8-.9-1.1-2.5-.8-4.5-.8 1.1-2.1 1.7-2.8.4-1.1-2.2 1.4-5.4 4.2-7 0-.7-.3-1.6-.3-2.9 0-2.6 1.6-4.4 4.5-4.4ZM12 11a3.7 4.4 0 1 0 0 8.8 3.7 4.4 0 1 0 0-8.8Zm-1.9-6.7a1 1.1 0 1 0 0 2.2 1 1.1 0 1 0 0-2.2Zm3.8 0a1 1.1 0 1 0 0 2.2 1 1.1 0 1 0 0-2.2Zm-3.8 2.9h3.8L12 9.4Z" fill="currentColor" fill-rule="evenodd" stroke="none"/>',
     ubuntu: '<circle cx="12" cy="12" r="6" stroke-width="2"/><circle cx="12" cy="4.5" r="2" fill="currentColor" stroke="none"/><circle cx="5.5" cy="16" r="2" fill="currentColor" stroke="none"/><circle cx="18.5" cy="16" r="2" fill="currentColor" stroke="none"/>',
     debian: '<path d="M12 4a8 8 0 1 1-6.5 12.6A5.2 5.2 0 1 1 15 11.2a2.6 2.6 0 1 1-4.5 1.8" stroke-width="2.1"/>',
     code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>'

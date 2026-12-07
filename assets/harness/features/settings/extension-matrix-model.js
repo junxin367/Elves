@@ -30,7 +30,8 @@ export function distroIconName(distribution = "") {
   const key = distroKey(distribution);
   if (key === "ubuntu") return "ubuntu";
   if (key === "debian") return "debian";
-  return "terminal";
+  // 用户要求修复 WSL 环境图标：未命中 Ubuntu/Debian 名称的自定义发行版统一使用清晰的 WSL 企鹅图标，不再回退为终端框。
+  return "wsl";
 }
 
 export function groupInstancesByEnv(instances = []) {

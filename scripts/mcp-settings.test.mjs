@@ -62,7 +62,8 @@ test("方案 B+ 表头阈值：<=3 宽桌面带名称，>=4 多实例及窄桌�
   assert.equal(distroIconName("Ubuntu-24.04"), "ubuntu");
   assert.equal(distroKey("Debian"), "debian");
   assert.equal(distroIconName("Debian"), "debian");
-  assert.equal(distroIconName("Arch"), "terminal");
+  assert.equal(distroIconName("Arch"), "wsl");
+  assert.equal(distroIconName("claude-us"), "wsl");
 });
 
 test("Windows 路径与 cmd /c 包装检测、URL 脱敏及参数引号解析", () => {

@@ -47,6 +47,7 @@ test("Skills 矩阵复用方案 B+ 阈值：<=3 宽桌面带名称，>=4 及窄�
   );
   assert.equal(distroKey("Ubuntu-24.04"), "ubuntu");
   assert.equal(distroIconName("Debian"), "debian");
+  assert.equal(distroIconName("claude-us"), "wsl");
 });
 
 test("Skills 筛选、大小格式化与表单校验", () => {

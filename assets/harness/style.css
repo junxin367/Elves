@@ -4104,7 +4104,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .mcp-group-pill[data-distro=debian]{background:color-mix(in srgb,#d70a53 14%,transparent);color:#d70a53}
 :root[data-theme=light] .mcp-group-pill[data-distro=ubuntu]{color:#c84416}
 :root[data-theme=light] .mcp-group-pill[data-distro=debian]{color:#b80d48}
-.mcp-group-pill>.ui-icon{width:11px;height:11px}
+.mcp-group-pill>.ui-icon{width:12px;height:12px}
 
 .mcp-table thead th.mcp-col-inst{height:27px;text-align:center;padding:1px 4px 5px;border-bottom:1px solid var(--line);line-height:1}
 .mcp-inst-head{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:20px;max-width:100%;padding:0 5px;border-radius:6px;cursor:default;line-height:1;transition:background-color var(--duration-control,150ms)}
@@ -4188,7 +4188,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .mcp-mobile-env-glyph[data-distro=debian]{color:#d70a53}
 :root[data-theme=light] .mcp-mobile-env-glyph[data-distro=ubuntu]{color:#c84416}
 :root[data-theme=light] .mcp-mobile-env-glyph[data-distro=debian]{color:#b80d48}
-.mcp-mobile-env-glyph>.ui-icon{width:11px;height:11px}
+.mcp-mobile-env-glyph>.ui-icon{width:12px;height:12px}
 .mcp-inst-pill{position:relative;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 9px;border:1px solid var(--line);border-radius:var(--radius-control,8px);background:var(--composer-bg,var(--bg));color:var(--text-secondary);font-size:var(--control-font-size-sm,12px);cursor:pointer;transition:background-color var(--duration-control,150ms),border-color var(--duration-control,150ms),color var(--duration-control,150ms)}
 .mcp-inst-pill.is-icon-only{gap:5px;padding:0 8px}
 .mcp-inst-pill.is-wsl-warn::after{content:"";position:absolute;top:3px;right:3px;width:5px;height:5px;border-radius:50%;background:var(--warning);pointer-events:none}
