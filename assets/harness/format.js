@@ -7,6 +7,7 @@
 // 与独立代理管理器 apps/elves-management/src/lib/format.ts 保持同口径。
 
 const MAX_TIMESTAMP_MS = 8640000000000000;
+const MS_PER_DAY = 86_400_000;
 const ZH_WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
 // 用户要求统一耗时工具支持显式指定英文（默认）或中文单位；两端与代理管理器保持一致。
 const DURATION_UNITS = {
@@ -37,6 +38,14 @@ function sameLocalDay(left, right) {
   return left.getFullYear() === right.getFullYear()
     && left.getMonth() === right.getMonth()
     && left.getDate() === right.getDate();
+}
+
+// 按本地日历日计算 left 相对 right 的整天差值（使用 Date.UTC 消除夏令时 23/25 小时偏差）。
+function localCalendarDayDiff(left, right) {
+  return (
+    Date.UTC(left.getFullYear(), left.getMonth(), left.getDate())
+    - Date.UTC(right.getFullYear(), right.getMonth(), right.getDate())
+  ) / MS_PER_DAY;
 }
 
 // 用户要求 Token 简写统一支持到 B 单位，使用 k / M / B 且至多保留 1 位小数去尾零；
@@ -230,14 +239,27 @@ export function formatScheduledTime(value, now = Date.now()) {
     : `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`;
 }
 
-// 消息气泡旁发送时间：当天仅显示 24 小时制 HH:mm，非当天显示“星期XHH:mm”；hover title 统一为 YYYY-MM-DD HH:mm:ss。
+// 用户要求消息气泡旁发送时间按方案 A 对齐 Codex App（UDV9），按本地日历日差值分三档输出 24 小时制：
+// - 当天（dayDiff === 0）：HH:mm；
+// - 过去 1～6 天（-6 <= dayDiff <= -1）：星期XHH:mm；
+// - 7 天前及更早（dayDiff <= -7，含跨年）或异常未来时间（dayDiff > 0）：M月D日 HH:mm；
+// 跨年不追加年份，hover title 统一保留完整 YYYY-MM-DD HH:mm:ss（与产品规范 product-behavior.md 保持同步）。
 export function formatMessageTimestamp(value, now = Date.now()) {
   const date = toValidDate(value);
   if (!date) return null;
   const current = toValidDate(now) || new Date();
   const clock = formatTimeOnly(date, { includeSeconds: false });
+  const dayDiff = localCalendarDayDiff(date, current);
+  let text;
+  if (dayDiff === 0) {
+    text = clock;
+  } else if (dayDiff < 0 && dayDiff > -7) {
+    text = `${ZH_WEEKDAYS[date.getDay()]}${clock}`;
+  } else {
+    text = `${date.getMonth() + 1}月${date.getDate()}日 ${clock}`;
+  }
   return {
-    text: sameLocalDay(date, current) ? clock : `${ZH_WEEKDAYS[date.getDay()]}${clock}`,
+    text,
     title: formatDateTime(date),
     iso: date.toISOString()
   };
