@@ -34,7 +34,7 @@ const remoteVideoPattern = /^\/api\/videos\/[a-f0-9]{64}$/u;
 const MEDIA_RECOVERY_TIMEOUT_MS = 15_000;
 const VIDEO_PREVIEW_LOADING_DELAY_MS = 180;
 
-function loadVideoPoster(image, path, loaded = () => {}) {
+function loadVideoPoster(image, path, loaded = () => {}, failed = () => {}) {
   if (image.posterRecovery?.path === path) return;
   image.posterRecovery?.dispose();
   const candidates = [...new Set(remoteMediaCandidates(path))];
@@ -45,7 +45,10 @@ function loadVideoPoster(image, path, loaded = () => {}) {
     if (disposed || settled) return;
     const source = candidates[next++];
     if (source) image.src = source;
-    else image.hidden = true;
+    else {
+      image.hidden = true;
+      failed();
+    }
   };
   image.posterRecovery = {
     path,
@@ -83,6 +86,8 @@ function videoPreviewIcon(name) {
   const paths = {
     close: '<path d="m6 6 12 12M18 6 6 18"/>',
     play: '<circle cx="12" cy="12" r="9"/><path d="m10 8 6 4-6 4Z" fill="currentColor" stroke="none"/>',
+    playTriangle: '<path d="M8 5.5v13l10.5-6.5L8 5.5z" fill="currentColor" stroke="none"/>',
+    film: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5"/>',
     pause: '<circle cx="12" cy="12" r="9"/><path d="M9 8h2v8H9ZM13 8h2v8h-2Z" fill="currentColor" stroke="none"/>'
   };
   const icon = document.createElement("span");
@@ -180,7 +185,7 @@ export function bindMediaPreviewDismiss(dialog, media, viewport = media) {
   const pointers = new Set();
   let pressed = null;
   // 右键弹层（.ui-popup）挂在 dialog 内部以避开模态 inert；点击菜单自身不视为背景，且菜单展开时首次空白点击仅关闭菜单不连带关闭预览。
-  const background = event => !event.target.closest?.("button,input,select,textarea,a,.ui-popup,.image-preview-caption,.video-preview-controls,.file-video-error,.media-preview-loading-label")
+  const background = event => !event.target.closest?.("button,input,select,textarea,a,.ui-popup,.image-preview-caption,.video-preview-controls,.file-video-error,.video-no-poster-chip,.media-preview-loading-label")
     && !mediaPreviewContainsPoint(media, viewport, event.clientX, event.clientY);
   const popupOpen = () => !!(dialog.querySelector?.("#active-popup,.ui-popup:not(.ui-menu-closing)")
     || (typeof document !== "undefined" && document.getElementById?.("active-popup")));
@@ -293,7 +298,26 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   retryButton.disabled = true;
   errorCard.append(icon("errorCircle"), errorText, retryButton);
   errorOverlay.append(errorCard);
-  stage.append(video, loadingOverlay, errorOverlay);
+  // 用户确认方案 C：视频无法获取首帧封面且尚未解码出真实画面时，展示细斜纹胶片暗底 + 居中播放圆钮 + 「无首帧封面」胶囊，
+  // 避免 .video-preview-stage 透明发空；一旦解码出视频帧立即撤除并恢复透明底板。挂在 stage 末尾保留前 3 个子节点索引兼容。
+  const noPosterOverlay = document.createElement("div");
+  noPosterOverlay.className = "video-no-poster";
+  noPosterOverlay.setAttribute("aria-hidden", "true");
+  const noPosterPlay = document.createElement("button");
+  noPosterPlay.type = "button";
+  noPosterPlay.className = "file-video-overlay-play video-no-poster-play";
+  noPosterPlay.setAttribute("aria-label", "播放视频");
+  noPosterPlay.title = "播放视频";
+  noPosterPlay.disabled = true;
+  noPosterPlay.append(videoPreviewIcon("playTriangle"));
+  const noPosterChip = document.createElement("span");
+  noPosterChip.className = "video-no-poster-chip";
+  noPosterChip.setAttribute("aria-hidden", "true");
+  const noPosterChipLabel = document.createElement("span");
+  noPosterChipLabel.textContent = "无首帧封面";
+  noPosterChip.append(videoPreviewIcon("film"), noPosterChipLabel);
+  noPosterOverlay.append(noPosterPlay, noPosterChip);
+  stage.append(video, loadingOverlay, errorOverlay, noPosterOverlay);
   // 弹窗打开时仍然没有 src。只有下方播放按钮的点击事件可以设置 src。
   const controls = document.createElement("div");
   controls.className = "video-preview-controls";
@@ -329,11 +353,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     return image?.naturalWidth && image.naturalHeight
       ? { width: image.naturalWidth, height: image.naturalHeight } : { width: 16, height: 9 };
   }, { fillAvailable: true, alignedControls: controls });
-  if (!fileAccess) loadVideoPoster(cover, poster, source => {
-    video.poster = source;
-    if (thumbnail?.hidden) thumbnail.src = source;
-    if (!playbackDimensions) layout.resize();
-  });
+  let posterUnavailable = !initialPoster, hasVideoFrame = false;
   let closed = false, seeking = false, failed = false, pendingSeek = fileAccess?.position || null;
   let wantsPlayback = false, recoveryTimer = null, loadingTimer = null, attempt = 0, playRequest = 0, failureToken = 0;
   let loadingVisible = false, loadingLabel = "正在加载…", sourceLoadingLabel = "", failedMessage = "";
@@ -355,7 +375,28 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     errorOverlay.classList.toggle("is-visible", showError);
     errorOverlay.setAttribute("aria-hidden", showError ? "false" : "true");
     retryButton.disabled = !showError;
+    const showNoPosterSurface = posterUnavailable && !hasVideoFrame && !closed;
+    const showNoPosterOverlay = showNoPosterSurface && !showLoading && !showError && !wantsPlayback;
+    if (!showNoPosterOverlay && typeof document !== "undefined" && document.activeElement
+        && (document.activeElement === noPosterPlay || noPosterOverlay.contains?.(document.activeElement))) {
+      play.focus?.({ preventScroll: true });
+    }
+    stage.classList.toggle("is-no-poster", showNoPosterSurface);
+    noPosterOverlay.classList.toggle("is-visible", showNoPosterOverlay);
+    noPosterOverlay.setAttribute("aria-hidden", showNoPosterOverlay ? "false" : "true");
+    noPosterPlay.disabled = !showNoPosterOverlay;
   };
+  if (!fileAccess) loadVideoPoster(cover, poster, source => {
+    posterUnavailable = false;
+    video.poster = source;
+    if (thumbnail?.hidden) thumbnail.src = source;
+    if (!playbackDimensions) layout.resize();
+    syncStatusOverlays();
+  }, () => {
+    posterUnavailable = true;
+    video.removeAttribute?.("poster");
+    syncStatusOverlays();
+  });
   const clearLoading = () => {
     clearTimeout(loadingTimer);
     loadingTimer = null;
@@ -491,6 +532,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     }
     wantsPlayback = true;
     selectSource(selectedSource, video.ended ? 0 : pendingSeek ?? video.currentTime ?? 0);
+    syncStatusOverlays();
   };
   play.onclick = () => {
     if (closed) return;
@@ -502,10 +544,16 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
       clearRecovery();
       clearLoading();
       video.pause();
+      syncStatusOverlays();
       sync();
       return;
     }
     startPlayback();
+  };
+  noPosterPlay.onclick = event => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!closed && !wantsPlayback) startPlayback();
   };
   retryButton.onclick = event => {
     event.preventDefault();
@@ -538,8 +586,15 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
     sync();
   };
   for (const event of ["loadedmetadata", "durationchange", "timeupdate", "pause", "ended"]) video.addEventListener(event, sync);
+  const markVideoFrame = () => {
+    if (closed || !dialog.open || hasVideoFrame || !currentSource() || video.readyState < 2) return;
+    hasVideoFrame = true;
+    syncStatusOverlays();
+  };
+  video.addEventListener("loadeddata", markVideoFrame);
   video.addEventListener("timeupdate", () => {
     if (closed || !dialog.open || !wantsPlayback || !currentSource()) return;
+    markVideoFrame();
     if (video.currentTime > lastMediaTime + 0.01) {
       lastMediaTime = video.currentTime;
       sourceLoadingLabel = "";
@@ -550,15 +605,17 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   });
   video.addEventListener("canplay", () => {
     if (closed || !dialog.open || !currentSource()) return;
+    markVideoFrame();
     if (video.readyState >= 3) { sourceLoadingLabel = ""; clearLoading(); }
   });
   video.addEventListener("ended", () => {
     if (closed || !dialog.open || !currentSource() || !video.ended) return;
-    wantsPlayback = false; sourceLoadingLabel = ""; clearRecovery(); clearLoading(); sync();
+    wantsPlayback = false; sourceLoadingLabel = ""; clearRecovery(); clearLoading(); syncStatusOverlays(); sync();
   });
   video.onplaying = () => {
     if (closed || !dialog.open || !wantsPlayback || !currentSource()) return;
-    sourceLoadingLabel = ""; clearRecovery(); clearLoading(); sync();
+    if (!hasVideoFrame) hasVideoFrame = true;
+    sourceLoadingLabel = ""; clearRecovery(); clearLoading(); syncStatusOverlays(); sync();
   };
   video.onwaiting = video.onstalled = () => {
     if (closed || !dialog.open || !wantsPlayback || !currentSource() || failed) return;
@@ -623,6 +680,7 @@ export function openVideoPreview(trigger, source, poster, name, prepareAccess = 
   document.body.classList.add("modal-open");
   dialog.showModal();
   layout.resize();
+  syncStatusOverlays();
   play.focus();
   // 文件面板点击弹窗全屏已是用户手势：正在播放或从头打开时立即续播，页内处于暂停进度时加载对应静帧避免意外出声；正文封面仍需在弹窗中再点播放。
   if (fileAccess) {

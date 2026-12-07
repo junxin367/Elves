@@ -2124,6 +2124,16 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
  * 窄画面可换行，进度条预留 48px 供拖动，画面更窄时不超过画面的实际宽度。
  * 弹窗播放的加载、缓冲与失败提示复用文件视频方案 A 的画面内毛玻璃浮层（.file-video-loading / .file-video-error），不再在控制栏下方占位挤压。 */
 .video-preview-stage{position:relative;flex-shrink:0;max-width:100%;width:320px;height:180px;border-radius:6px;overflow:hidden;background:transparent}
+/* 用户确认方案 C：视频无首帧封面且未出真实帧时，使用细斜纹胶片暗底与 1px 细边界勾勒画面框，
+ * 避免弹窗透明发空或与纯黑视频混淆；出帧后移除 .is-no-poster 立即恢复原透明底板。 */
+.video-preview-stage.is-no-poster,.file-video-box.is-no-poster{background:repeating-linear-gradient(-45deg,rgba(255,255,255,.028) 0,rgba(255,255,255,.028) 7px,transparent 7px,transparent 14px),linear-gradient(165deg,#242936 0%,#13161e 100%);box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}
+.video-no-poster{position:absolute;inset:0;z-index:2;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:12px;opacity:0;visibility:hidden;pointer-events:none;transition:opacity 150ms ease,visibility 0s linear 150ms}
+.video-no-poster.is-visible{opacity:1;visibility:visible;pointer-events:auto;transition:opacity 160ms ease-out,visibility 0s linear 0s}
+.video-no-poster-play{position:static;inset:auto;margin:0}
+.video-no-poster-chip{display:inline-flex;align-items:center;justify-content:center;gap:5px;max-width:calc(100% - 16px);padding:3px 9px;border:1px solid rgba(255,255,255,.16);border-radius:999px;background:rgba(0,0,0,.44);color:rgba(255,255,255,.78);font-size:.71429rem;font-weight:500;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
+.video-no-poster-chip>.ui-icon{flex:0 0 12px;width:12px;height:12px}
+.video-no-poster-chip[hidden]{display:none}
+.file-video-no-poster-chip{position:absolute;left:50%;top:calc(50% + 36px);z-index:2;transform:translateX(-50%)}
 .video-preview-media{display:block;width:100%;height:100%;object-fit:contain;background:transparent;border-radius:6px}
 .video-preview-stage>.file-video-error{padding:12px}
 .video-preview-controls{display:flex;flex-shrink:0;flex-wrap:wrap;align-items:center;gap:4px 12px;width:320px;max-width:100%;min-width:0;margin-top:12px}
@@ -3962,7 +3972,7 @@ body{font-weight:var(--ui-font-weight,400)}
 :root[data-input-modality=pointer] :is(button,a,summary,[role=button],[role=tab],[role=treeitem],[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=option],input[type=checkbox],input[type=radio],input[type=range],select,[tabindex]):not(.ui-input,.ui-textarea,.ui-input-action-field,.ui-input-unit-field,.menu-search,.prompt-editor,.ui-datetime-input,.appearance-color-plane,.appearance-color-preset,.select-trigger[aria-expanded=true],.ui-datetime-trigger[aria-expanded=true],.ui-datetime-trigger--mode-icon,textarea,[contenteditable],input:not([type=checkbox],[type=radio],[type=range],[type=button],[type=submit],[type=reset])):focus-visible{outline:none}
 .file-video-progress{flex:1 1 0;min-width:min(36px,100%);width:0;margin:0;padding:0;border:0;border-radius:0;background:transparent;accent-color:var(--accent-solid);cursor:pointer}
 .file-video-time{flex:0 0 auto;padding:0 2px;font-size:.75rem;font-variant-numeric:tabular-nums;white-space:nowrap;color:#e5e7eb;user-select:none}
-@media(prefers-reduced-motion:reduce){.file-video-overlay-play,.file-video-btn,.file-video-loading,.file-video-error,.file-video-retry{transition:none}.file-video-loading,.file-video-loading.is-visible{transform:translate(-50%,-50%)}.file-video-loading-spinner{animation:none}}
+@media(prefers-reduced-motion:reduce){.file-video-overlay-play,.file-video-btn,.file-video-loading,.file-video-error,.file-video-retry,.video-no-poster{transition:none}.file-video-loading,.file-video-loading.is-visible{transform:translate(-50%,-50%)}.file-video-loading-spinner{animation:none}}
 .file-audio-player{display:block;width:min(100%,480px);max-width:100%}
 .file-archive-list{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px}
 .file-archive-list dt{overflow-wrap:anywhere}

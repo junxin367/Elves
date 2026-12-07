@@ -234,7 +234,7 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
   const MEDIA_LOADING_DELAY_MS = 180;
   const box = video ? tag("div") : null;
   let posterImg = null, overlayPlay = null, controlsBar = null, playButton = null, progress = null, timeLabel = null, muteButton = null, expand = null;
-  let loadingOverlay = null, errorOverlay = null, errorText = null, retryButton = null, status = null;
+  let loadingOverlay = null, errorOverlay = null, errorText = null, retryButton = null, noPosterChip = null, status = null;
   let seeking = false, seekReleaseTimer = null;
   const clearSeekReleaseTimer = () => { clearTimeout(seekReleaseTimer); seekReleaseTimer = null; };
   if (box) {
@@ -313,6 +313,18 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     retryButton.disabled = true;
     errorCard.append(icon("errorCircle"), errorText, retryButton);
     errorOverlay.append(errorCard);
+    // 用户确认方案 C：视频无首帧封面（poster 204/失败）且尚未解码出真实首帧时，配合 .file-video-box.is-no-poster
+    // 显示居中播放圆钮下方的「无首帧封面」轻胶囊；追加到 box 末尾以保持既有子节点索引 0..5 稳定。
+    noPosterChip = tag("span");
+    noPosterChip.className = "video-no-poster-chip file-video-no-poster-chip";
+    noPosterChip.setAttribute("aria-hidden", "true");
+    noPosterChip.hidden = true;
+    const chipIcon = tag("span");
+    chipIcon.className = "ui-icon";
+    chipIcon.setAttribute("aria-hidden", "true");
+    chipIcon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M7 4v16M17 4v16M2 9h5M2 15h5M17 9h5M17 15h5"/></svg>';
+    const chipText = tag("span", "无首帧封面");
+    noPosterChip.append(chipIcon, chipText);
   } else {
     // 音频状态提示同步脱离普通文档流，避免缓冲或出错时顶偏居中的音频播放条。
     status = tag("p");
@@ -364,6 +376,9 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
       && !seeking && !(media.readyState >= 2 && rawCurrent > 0);
     posterImg.hidden = !showPoster;
     overlayPlay.hidden = playing || seeking || !!failedMessage;
+    const noPosterSurface = (!posterUrl || posterFailed) && !posterLoaded && media.readyState < 2;
+    box.classList.toggle("is-no-poster", noPosterSurface);
+    if (noPosterChip) noPosterChip.hidden = !noPosterSurface || playing || seeking || !!failedMessage || loadingVisible;
     playButton.replaceChildren(icon(playing ? "pause" : "play"));
     const playText = playing ? "暂停视频" : media.ended ? "重播视频" : "播放视频";
     playButton.setAttribute("aria-label", playText);
@@ -418,6 +433,12 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
       errorOverlay.classList.toggle("is-visible", showError);
       errorOverlay.setAttribute("aria-hidden", showError ? "false" : "true");
       retryButton.disabled = !showError;
+      if (noPosterChip) {
+        const playing = !media.paused && !media.ended;
+        const noPosterSurface = (!posterUrl || posterFailed) && !posterLoaded && media.readyState < 2;
+        box.classList.toggle("is-no-poster", noPosterSurface);
+        noPosterChip.hidden = !noPosterSurface || playing || seeking || showError || showLoading;
+      }
       return;
     }
     if (failedMessage) {
@@ -797,7 +818,7 @@ export function mountFileMedia(v, body, view, invalidate, openVideoPreview = nul
     syncControls();
   });
   if (box) {
-    box.append(media, posterImg, overlayPlay, controlsBar, loadingOverlay, errorOverlay);
+    box.append(media, posterImg, overlayPlay, controlsBar, loadingOverlay, errorOverlay, noPosterChip);
     viewport.append(box);
   } else {
     viewport.append(media, status);

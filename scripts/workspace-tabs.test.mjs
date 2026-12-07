@@ -2516,9 +2516,17 @@ test("文件音视频播放加载与失败提示采用脱离文档流浮层（�
   );
   const stage = body.children[0], viewport = stage.children[0], box = viewport.children[0];
   assert.equal(stage.children.length, 1, "视频预览舞台不再在底部插入会挤压画面的普通文档流状态栏");
-  const video = box.children[0], overlayPlay = box.children[2], controlsBar = box.children[3], loadingOverlay = box.children[4], errorOverlay = box.children[5];
+  const video = box.children[0], posterImg = box.children[1], overlayPlay = box.children[2], controlsBar = box.children[3], loadingOverlay = box.children[4], errorOverlay = box.children[5], noPosterChip = box.children[6];
   const playBtn = controlsBar.children[0];
   const errorCard = errorOverlay.children[0], errorIcon = errorCard.children[0], errorText = errorCard.children[1], retryBtn = errorCard.children[2];
+  assert.equal(noPosterChip.className, "video-no-poster-chip file-video-no-poster-chip");
+  assert.equal(box.classList.contains("is-no-poster"), true, "未提供 poster 且未解码出首帧时启用方案 C 细斜纹暗底");
+  assert.equal(noPosterChip.hidden, false, "无首帧封面且未播放时应显示无首帧封面胶囊");
+  video.readyState = 2;
+  video.dispatch("loadeddata");
+  assert.equal(box.classList.contains("is-no-poster"), false, "解码出真实视频帧后应自动撤除无首帧暗底");
+  assert.equal(noPosterChip.hidden, true, "解码出真实视频帧后应自动隐藏无首帧封面胶囊");
+  video.readyState = 0;
   assert.equal(loadingOverlay.className, "file-video-loading");
   assert.equal(loadingOverlay.getAttribute("aria-hidden"), "true");
   assert.equal(errorOverlay.className, "file-video-error");
@@ -2912,8 +2920,38 @@ test("视频预览弹窗（#video-preview-dialog）复用方案 A 画面内浮�
   assert.equal(chatError.children[0].children[1].textContent, "播放线路暂不可用，请重试或在电脑端查看");
   chatHandle.close();
 
+  // 4) 方案 C 无首帧封面占位（poster 204 传 null）：初始展示斜纹暗底与居中播放钮 + 「无首帧封面」胶囊，点击居中播放进入加载态并归还焦点，出帧后恢复透明底板
+  const noPosterHandle = ctx.openVideoPreview(
+    makeNode("button"), resource, null, "vertical-no-poster.mp4", () => {},
+    { position: 0, dimensions: { width: 1080, height: 1920 }, autoplay: false, onStop() {}, onClose() {} }
+  );
+  const noPosterStage = mountedDialog.children[0].children[1];
+  const noPosterControls = mountedDialog.children[0].children[2];
+  const noPosterVideo = noPosterStage.children[0];
+  const noPosterLoading = noPosterStage.children[1];
+  const noPosterOverlay = noPosterStage.children[3];
+  const noPosterPlayBtn = noPosterOverlay.children[0];
+  const noPosterChip = noPosterOverlay.children[1];
+  const noPosterBottomPlay = noPosterControls.children[0];
+  assert.equal(noPosterStage.classList.contains("is-no-poster"), true, "无封面打开弹窗时须启用方案 C 细斜纹暗底画框");
+  assert.equal(noPosterOverlay.classList.contains("is-visible"), true, "未播放且无封面时须显示居中播放按钮与无首帧封面胶囊");
+  assert.equal(noPosterPlayBtn.disabled, false);
+  assert.equal(noPosterChip.children[1].textContent, "无首帧封面");
+  noPosterPlayBtn.focus();
+  noPosterPlayBtn.onclick({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(noPosterOverlay.classList.contains("is-visible"), false, "点击居中播放起播后应隐藏居中播放浮层防与加载胶囊叠层");
+  assert.equal(noPosterStage.classList.contains("is-no-poster"), true, "尚未解码出真实帧前仍保留斜纹暗底画框避免透明发空");
+  assert.equal(document.activeElement, noPosterBottomPlay, "隐藏并禁用居中播放按钮前须先归还焦点");
+  advanceTime(180);
+  assert.equal(noPosterLoading.classList.contains("is-visible"), true);
+  noPosterVideo.readyState = 2;
+  noPosterVideo.dispatch("loadeddata");
+  assert.equal(noPosterStage.classList.contains("is-no-poster"), false, "解码出真实视频帧后应撤除斜纹暗底恢复透明底板");
+  noPosterHandle.close();
+
   assert.match(styleCss, /\.video-preview-stage\{position:relative;/);
   assert.match(styleCss, /\.video-preview-stage>\.file-video-error\{padding:12px\}/);
+  assert.match(styleCss, /\.video-preview-stage\.is-no-poster,\.file-video-box\.is-no-poster\{/);
   assert.doesNotMatch(styleCss, /\.video-preview-status\{/);
 });
 
