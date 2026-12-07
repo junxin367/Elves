@@ -29110,19 +29110,34 @@ test("统一 Token 与时间格式化工具覆盖 k/M/B、d/h/m/s/ms 与 24 小�
   const msgSameDay = formatMessageTimestamp(localMidnight, new Date(2026, 2, 5, 12, 0, 0).getTime());
   assert.equal(msgSameDay.text, "00:05");
   assert.equal(msgSameDay.title, "2026-03-05 00:05:09");
+  assert.equal(msgSameDay.iso, new Date(localMidnight).toISOString());
   const msgYesterday = formatMessageTimestamp(localMidnight, new Date(2026, 2, 6, 12, 0, 0).getTime());
   assert.equal(msgYesterday.text, "星期四00:05");
   assert.equal(msgYesterday.title, "2026-03-05 00:05:09");
+  const msgAcrossMidnight = formatMessageTimestamp(
+    new Date(2026, 2, 5, 23, 59, 59).getTime(),
+    new Date(2026, 2, 6, 0, 0, 0).getTime(),
+  );
+  assert.equal(msgAcrossMidnight.text, "星期四23:59");
   const msgSixDaysAgo = formatMessageTimestamp(localMidnight, new Date(2026, 2, 11, 23, 59, 0).getTime());
   assert.equal(msgSixDaysAgo.text, "星期四00:05");
   const msgSevenDaysAgo = formatMessageTimestamp(localMidnight, new Date(2026, 2, 12, 0, 0, 0).getTime());
   assert.equal(msgSevenDaysAgo.text, "3月5日 00:05");
   assert.equal(msgSevenDaysAgo.title, "2026-03-05 00:05:09");
+  const msgLeapDay = formatMessageTimestamp(
+    new Date(2024, 1, 29, 9, 8, 7).getTime(),
+    new Date(2024, 2, 7, 9, 8, 7).getTime(),
+  );
+  assert.equal(msgLeapDay.text, "2月29日 09:08");
+  assert.equal(msgLeapDay.title, "2024-02-29 09:08:07");
   const msgLastYear = formatMessageTimestamp(localMidnight, new Date(2027, 2, 5, 12, 0, 0).getTime());
   assert.equal(msgLastYear.text, "3月5日 00:05");
   assert.equal(msgLastYear.title, "2026-03-05 00:05:09");
   const msgFuture = formatMessageTimestamp(localMidnight, new Date(2026, 2, 4, 12, 0, 0).getTime());
   assert.equal(msgFuture.text, "3月5日 00:05");
+  for (const invalid of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, null, 8640000000000001]) {
+    assert.equal(formatMessageTimestamp(invalid, localMidnight), null);
+  }
   assert.equal(formatQuotaResetCompact(1000 + 25 * 60000, 1000), "25m");
   assert.equal(formatQuotaResetCompact(1000, 1000, { fullWindow: "5h" }), "5h");
   assert.equal(formatQuotaResetCompact(500, 1000), "");
@@ -41524,14 +41539,125 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   assert.ok(timeEl?.title, "消息相对时间戳须继续保留完整时间 title");
 });
 
-test("消息操作栏图标间与图标到日期可见净距视觉对齐（桌面与移动端统一由按钮宽变量联动）", async () => {
+test("消息操作栏图标间与图标到日期可见净距视觉对齐、断点一致且跨日重绘与异常时间戳守卫有效", async () => {
   const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
-  assert.match(styleCss, /\.message-actions\{--message-action-button-width:26px;display:flex;align-items:center;gap:0;/);
-  assert.match(styleCss, /\.message-action-button\{display:grid;place-items:center;width:var\(--message-action-button-width\);height:var\(--control-inline-size\);padding:0;border:0;/);
-  assert.match(styleCss, /\.message-action-button \.ui-icon\{width:16px;height:16px\}/);
-  assert.match(styleCss, /\.message-action-button\+\.message-time\{margin-left:calc\(\(var\(--message-action-button-width\) - 16px\)\/2 \+ 2px\)\}/);
-  assert.match(styleCss, /\.user-message-action>\.message-time:not\(:last-child\)\{margin-right:calc\(\(var\(--message-action-button-width\) - 16px\)\/2 \+ 2px\)\}/);
-  assert.match(styleCss, /@media\(hover:none\),\(pointer:coarse\),\(max-width:760px\)\{\.message-actions\{--message-action-button-width:28px\}\}/);
+  const ruleBlock = selector => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = styleCss.match(new RegExp(`(?:^|\\n)${escaped}\\{([^}]*)\\}`));
+    assert.ok(match, `未找到 CSS 规则块: ${selector}`);
+    return match[1];
+  };
+  const spaceRule = ruleBlock(".message-action-space");
+  assert.match(spaceRule, /min-height:\s*var\(--control-inline-size\)/);
+  const actionsRule = ruleBlock(".message-actions");
+  assert.match(actionsRule, /--message-action-button-width:\s*26px/);
+  assert.match(actionsRule, /gap:\s*0\b/);
+  assert.match(actionsRule, /min-height:\s*var\(--control-inline-size\)/);
+  const buttonRule = ruleBlock(".message-action-button");
+  assert.match(buttonRule, /width:\s*var\(--message-action-button-width\)/);
+  assert.match(buttonRule, /height:\s*var\(--control-inline-size\)/);
+  const iconRule = ruleBlock(".message-action-button .ui-icon");
+  assert.match(iconRule, /width:\s*16px/);
+  assert.match(iconRule, /height:\s*16px/);
+  assert.match(ruleBlock(".message-action-button+.message-time"), /margin-left:\s*calc\(\(var\(--message-action-button-width\) - 16px\)\/2 \+ 2px\)/);
+  assert.match(ruleBlock(".user-message-action>.message-time:not(:last-child)"), /margin-right:\s*calc\(\(var\(--message-action-button-width\) - 16px\)\/2 \+ 2px\)/);
+  const coarseMediaBlocks = [];
+  const mediaPrefix = "@media(hover:none),(pointer:coarse),(max-width:760px){";
+  for (let pos = styleCss.indexOf(mediaPrefix); pos !== -1; pos = styleCss.indexOf(mediaPrefix, pos + mediaPrefix.length)) {
+    let depth = 1, end = pos + mediaPrefix.length;
+    while (end < styleCss.length && depth > 0) {
+      if (styleCss[end] === "{") depth += 1;
+      else if (styleCss[end] === "}") depth -= 1;
+      end += 1;
+    }
+    coarseMediaBlocks.push(styleCss.slice(pos + mediaPrefix.length, end - 1));
+  }
+  const coarseMediaBody = coarseMediaBlocks.join("\n");
+  assert.match(coarseMediaBody, /\.message-more-button\{opacity:1\}/);
+  assert.match(coarseMediaBody, /\.message-actions\{--message-action-button-width:28px\}/);
+  assert.match(coarseMediaBody, /\.user-message-action,\.agent-message>\.message-action-space \.message-time\{opacity:1\}/);
+
+  // DOM 行为与边界：验证助手/用户子节点顺序、仅时间态、超大异常时间戳不渲染空壳、以及跨 0 点/7 天重绘刷新
+  const createStubNode = (tag, className = "") => {
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: "",
+      title: "",
+      children: [],
+      parentNode: null,
+      get isConnected() { return !!this.parentNode; },
+      classList: {
+        add(...names) {
+          const cur = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const n of names) cur.add(n);
+          node.className = [...cur].join(" ");
+        }
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      append(...items) {
+        for (const item of items) {
+          item.parentNode = node;
+          node.children.push(item);
+        }
+      },
+      remove() {
+        if (!node.parentNode) return;
+        const idx = node.parentNode.children.indexOf(node);
+        if (idx >= 0) node.parentNode.children.splice(idx, 1);
+        node.parentNode = null;
+      },
+      querySelector(sel) {
+        const cls = sel.startsWith(".") ? sel.slice(1) : null;
+        for (const child of node.children) {
+          if (cls && child.className.split(/\s+/).includes(cls)) return child;
+          const nested = child.querySelector(sel);
+          if (nested) return nested;
+        }
+        return null;
+      }
+    };
+    return node;
+  };
+  const ownerDocument = { createElement: tag => createStubNode(tag) };
+  const callbacks = { icon: name => createStubNode("span", `ui-icon icon-${name}`), copy() {}, edit() {}, fork() {} };
+  const sentAtMs = new Date(2026, 2, 5, 23, 55, 0).getTime();
+
+  // 1) 助手消息完整顺序：[copy, more, time]，且跨 0 点与跨 7 天重绘自动更新文本
+  const agentRoot = createStubNode("article", "message agent-message");
+  agentRoot.ownerDocument = ownerDocument;
+  const agentItem = { id: "a1", type: "agentMessage", status: "completed", messageMetadata: { sentAtMs } };
+  renderMessageActions(agentRoot, agentItem, { threadId: "t1", completed: true, forkSupported: true, turnId: "turn-1", nowMs: new Date(2026, 2, 5, 23, 59, 0).getTime() }, callbacks);
+  const agentPanel = agentRoot.querySelector(".message-actions");
+  assert.deepEqual(agentPanel.children.map(c => c.tagName), ["BUTTON", "BUTTON", "TIME"]);
+  assert.equal(agentPanel.children[2].textContent, "23:55");
+  renderMessageActions(agentRoot, agentItem, { threadId: "t1", completed: true, forkSupported: true, turnId: "turn-1", nowMs: new Date(2026, 2, 6, 0, 1, 0).getTime() }, callbacks);
+  assert.equal(agentRoot.querySelector(".message-time").textContent, "星期四23:55");
+  renderMessageActions(agentRoot, agentItem, { threadId: "t1", completed: true, forkSupported: true, turnId: "turn-1", nowMs: new Date(2026, 2, 12, 0, 1, 0).getTime() }, callbacks);
+  assert.equal(agentRoot.querySelector(".message-time").textContent, "3月5日 23:55");
+
+  // 2) 用户消息完整顺序：[time, copy, edit] 与不可编辑态 [time, copy]
+  const userRoot = createStubNode("article", "message user-message");
+  userRoot.ownerDocument = ownerDocument;
+  userRoot.append(createStubNode("div", "user-bubble"));
+  const userItem = { id: "u1", type: "userMessage", messageMetadata: { sentAtMs, editable: true } };
+  renderMessageActions(userRoot, userItem, { threadId: "t1", isLastUserMessage: true, editSupported: true, nowMs: sentAtMs }, callbacks);
+  assert.deepEqual(userRoot.querySelector(".message-actions").children.map(c => c.tagName), ["TIME", "BUTTON", "BUTTON"]);
+  renderMessageActions(userRoot, userItem, { threadId: "t1", isLastUserMessage: false, editSupported: true, nowMs: sentAtMs }, callbacks);
+  assert.deepEqual(userRoot.querySelector(".message-actions").children.map(c => c.tagName), ["TIME", "BUTTON"]);
+
+  // 3) 仅时间无按钮时只渲染 [time]；超大异常时间戳（> MAX_TIMESTAMP_MS）且无按钮时不渲染空壳占位
+  const timeOnlyRoot = createStubNode("article", "message agent-message");
+  timeOnlyRoot.ownerDocument = ownerDocument;
+  renderMessageActions(timeOnlyRoot, { id: "a2", type: "agentMessage", status: "inProgress", messageMetadata: { sentAtMs } }, { threadId: "t1", completed: false, nowMs: sentAtMs }, callbacks);
+  assert.deepEqual(timeOnlyRoot.querySelector(".message-actions").children.map(c => c.tagName), ["TIME"]);
+
+  const invalidTimeRoot = createStubNode("article", "message agent-message");
+  invalidTimeRoot.ownerDocument = ownerDocument;
+  renderMessageActions(invalidTimeRoot, { id: "a3", type: "agentMessage", status: "inProgress", messageMetadata: { sentAtMs: 1e16 } }, { threadId: "t1", completed: false }, callbacks);
+  assert.equal(invalidTimeRoot.querySelector(".message-action-space"), null);
 });
 
 test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、同项思考直通、终态零延迟与柔和淡换", async () => {

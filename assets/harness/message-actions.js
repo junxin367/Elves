@@ -35,16 +35,18 @@ export function messageActionState({
 
 export function renderMessageActions(root, item, options, callbacks) {
   const state = messageActionState({ item, ...options });
+  const timestamp = formatMessageTimestamp(state.sentAtMs, options.nowMs);
   const user = item.type === "userMessage";
   const trigger = user ? root.querySelector(".user-bubble") : null;
-  const signature = JSON.stringify([state, options.threadId, options.inActivity]);
+  // 将相对时间文本纳入缓存签名，避免跨本地 0 点或跨 7 天重绘时沿用过期文案。
+  const signature = JSON.stringify([state, timestamp?.text ?? null, options.threadId, options.inActivity]);
   const previous = root.messageActionBinding;
   if (previous?.signature === signature && previous.trigger === trigger && previous.space.isConnected) {
     previous.item = item;
     return;
   }
   previous?.dispose();
-  if (options.inActivity && !user || !state.canCopy && state.sentAtMs == null) return;
+  if (options.inActivity && !user || !state.canCopy && !state.canEdit && !state.canFork && timestamp == null) return;
 
   const document = root.ownerDocument;
   const element = (tag, className, text) => {
@@ -72,7 +74,6 @@ export function renderMessageActions(root, item, options, callbacks) {
     button.onclick = () => handler(binding.item);
     return button;
   };
-  const timestamp = formatMessageTimestamp(state.sentAtMs);
   const time = timestamp == null ? null : element("time", "message-time", timestamp.text);
   if (time) {
     time.dateTime = timestamp.iso;
