@@ -125,6 +125,9 @@ fn path(value: &str) -> Option<String> {
     {
         return Some(value);
     }
+    if value == "<other>" {
+        return Some("/other".into());
+    }
     if matches!(
         value.as_str(),
         "/api/connect"
@@ -441,6 +444,22 @@ fn string_field(key: &str, value: &str) -> Option<String> {
                 | "startup"
                 | "sensor"
                 | "timer"
+                | "origin-mismatch"
+                | "missing-fields"
+                | "write-rejected"
+                | "readback-missing"
+                | "synced"
+                | "stale-callback"
+                | "bridge-unsupported"
+                | "http-auth"
+                | "invalid-payload"
+                | "generation-mismatch"
+                | "waiting-dom"
+                | "attempt"
+                | "dom-not-ready"
+                | "missing-password"
+                | "ambiguous-password"
+                | "install"
         ),
         "phase" => matches!(
             value,
@@ -472,6 +491,8 @@ fn string_field(key: &str, value: &str) -> Option<String> {
                 | "before"
                 | "after"
                 | "body"
+                | "install"
+                | "capture"
         ),
         "routeName" => matches!(
             value,
@@ -489,8 +510,17 @@ fn string_field(key: &str, value: &str) -> Option<String> {
                 | "session"
                 | "preferences"
                 | "proxy"
+                | "proxy-all"
                 | "webview"
                 | "ready"
+                | "document-request"
+                | "document-response"
+                | "document-body"
+                | "document-policy"
+                | "document-authorization"
+                | "capacity"
+                | "main-frame"
+                | "stale-callback"
         ),
         _ => false,
     };
@@ -528,6 +558,10 @@ fn field(key: &str, value: &Value) -> Option<Value> {
         "closeCode" => value
             .as_u64()
             .filter(|value| *value <= 65_535)
+            .map(Value::from),
+        "port" => value
+            .as_u64()
+            .filter(|value| (1..=65_535).contains(value))
             .map(Value::from),
         "delayMs" => value
             .as_u64()
@@ -637,6 +671,7 @@ fn sanitize_bundle(value: &Value) -> Result<Value, ApiError> {
                             | "wasClean"
                             | "isTrusted"
                             | "closeCode"
+                            | "port"
                             | "delayMs"
                             | "backgroundMs"
                             | "attempt"
@@ -1379,12 +1414,65 @@ mod tests {
         ] {
             assert!(field("readyState", &invalid).is_none());
         }
-        let mut stage = bundle();
-        stage["events"][0]["fields"]["routeName"] = json!("session");
+        for stage_name in [
+            "session",
+            "proxy-all",
+            "document-request",
+            "document-response",
+            "document-body",
+            "document-policy",
+            "document-authorization",
+            "capacity",
+            "main-frame",
+            "stale-callback",
+        ] {
+            let mut stage = bundle();
+            stage["events"][0]["fields"]["routeName"] = json!(stage_name);
+            assert_eq!(
+                sanitize_bundle(&stage).unwrap()["events"][0]["fields"]["routeName"],
+                stage_name
+            );
+        }
+        let mut route_with_port = bundle();
+        route_with_port["events"][0]["fields"]["port"] = json!(45221);
         assert_eq!(
-            sanitize_bundle(&stage).unwrap()["events"][0]["fields"]["routeName"],
-            "session"
+            sanitize_bundle(&route_with_port).unwrap()["events"][0]["fields"]["port"],
+            45221
         );
+        for invalid_port in [json!(0), json!(65_536), json!(-1), json!("45221")] {
+            assert!(field("port", &invalid_port).is_none());
+        }
+        assert_eq!(path("<other>"), Some("/other".into()));
+        assert_eq!(path("/other"), Some("/other".into()));
+        for browser_reason in [
+            "origin-mismatch",
+            "missing-fields",
+            "write-rejected",
+            "readback-missing",
+            "synced",
+            "stale-callback",
+            "bridge-unsupported",
+            "http-auth",
+            "invalid-payload",
+            "generation-mismatch",
+            "waiting-dom",
+            "attempt",
+            "dom-not-ready",
+            "missing-password",
+            "ambiguous-password",
+            "install",
+        ] {
+            assert_eq!(
+                field("reason", &json!(browser_reason)),
+                Some(json!(browser_reason))
+            );
+        }
+        for browser_phase in ["install", "capture"] {
+            assert_eq!(
+                field("phase", &json!(browser_phase)),
+                Some(json!(browser_phase))
+            );
+        }
         let text = serde_json::to_string(&clean).unwrap();
         for private in [
             "secret",

@@ -5,6 +5,8 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -15,13 +17,18 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.PersistableBundle;
+import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.HttpAuthHandler;
@@ -35,68 +42,131 @@ import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
-import android.widget.PopupWindow;
 import android.widget.ScrollView;
-import android.widget.Space;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
-import org.json.JSONObject;
 import org.json.JSONArray;
-import org.json.JSONTokener;
 import org.json.JSONException;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.HashSet;
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Set;
-import java.util.Locale;
+import org.json.JSONObject;
+import org.json.JSONTokener;
 import java.text.SimpleDateFormat;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /** Browser chrome is native; pages receive no native bridge unless recording is explicitly enabled. */
 public final class BrowserActivity extends Activity implements BrowserSession.Listener {
+    private static final int MAX_CLIPBOARD_CHARS = 131_072;
+    private static final String[] QUICK_PREFIXES = {
+        "http://localhost:", "http://127.0.0.1:", "http://192.168.1.", "https://"
+    };
+    private static final String[] OVERLAY_PREFIXES = {
+        "http://localhost:", "http://127.0.0.1:", "http://192.168.1.", "https://", ":5173", ":8080"
+    };
+    private static final int[] TILE_ACCENTS = {
+        Color.rgb(59, 130, 246), Color.rgb(16, 185, 129),
+        Color.rgb(245, 158, 11), Color.rgb(139, 92, 246),
+        Color.rgb(236, 72, 153), Color.rgb(14, 165, 233)
+    };
+
     private int background, foreground, muted, line, surface, accent;
+    private int cardColor, accentTextColor, accentSoftColor, okFg, okBg, errFg, errBg, errSolid, errBoxBg, errBoxLine, neutralBg;
     private float fontSize;
-    private enum InternalPage { NONE, HISTORY, BOOKMARKS, DIAGNOSTICS, CREDENTIALS }
-    private LinearLayout root, header, footer;
-    private View headerDivider, footerDivider;
-    private FrameLayout content, webContainer;
-    private View homePage, settingsPage, historyPage, bookmarksPage, diagnosticsPage, credentialsPage;
-    private TextView heading, failure;
-    private EditText homeInput, addressInput;
-    private LinearLayout userAgentRow;
-    private TextView userAgentValue, credentialErrorValue;
-    private ImageView userAgentArrow;
-    private PopupWindow userAgentPopup;
-    private Button back, homeButton, reload, settingsButton, bookmarkButton;
-    private Button historyButton, bookmarksButton;
-    private Button clearPageButton;
-    private Button networkButton, headerNetworkButton;
-    private Button credentialsButton;
-    private Switch credentialRecordingSwitch;
-    private boolean credentialSwitchSyncing;
-    private final Set<String> revealedCredentialIds = new HashSet<>();
-    private final Map<Long, Integer> diagnosticBodyPages = new HashMap<>();
-    private ScrollView homeScroll;
-    private LinearLayout homeBody, recentPanel, historyPageBody, bookmarksPageBody, diagnosticsPageBody, credentialsPageBody;
-    private Space homeTopSpacer, homeBottomSpacer;
+
+    private FrameLayout rootHost;
+    private LinearLayout root;
+    private LinearLayout homeHeader, subHeader;
+    private View subHeaderDivider;
+    private TextView subHeading;
+    private Button subClearButton;
     private ProgressBar progress;
-    private BrowserSession session;
-    private IBinder authority;
-    private String initialUrl = "";
-    private boolean settings, resumed, ready, acquiring;
-    private InternalPage internalPage = InternalPage.NONE;
+    private FrameLayout content, webContainer;
+    private View homePage, libraryPage, diagnosticsPage, settingsPage, credentialsPage;
+    private LinearLayout errorOverlay;
+    private TextView errorTitleView, errorDetailView;
+    private Button errorDiagButton, errorRetryButton;
+
+    // 起始页动态容器
+    private LinearLayout homeBookmarksSection, homeBookmarksGrid, homeRecentSection, homeRecentCard;
+    private TextView homeBookmarksMore;
+
+    // 书签与历史聚合页
+    private Button libraryBookmarksTab, libraryHistoryTab;
+    private LinearLayout libraryListBody;
+    private String libraryQuery = "";
+
+    // 网络诊断页
+    private LinearLayout diagnosticsCategoryBar, diagnosticsFilterBar, diagnosticsListBody;
+    private String diagnosticsQuery = "";
     private String diagnosticsCategory = "all";
     private String diagnosticsFilter = "all";
     private long expandedDiagnosticId = -1L;
+    private final Map<Long, Integer> diagnosticBodyPages = new HashMap<>();
+
+    // 设置页
+    private final Button[] settingsUaButtons = new Button[3];
+    private Switch credentialRecordingSwitch;
+    private boolean credentialSwitchSyncing;
+    private TextView credentialsCountText, credentialErrorValue;
+
+    // 账号密码页
+    private LinearLayout credentialsListBody;
+    private String credentialsQuery = "";
+    private final Set<String> revealedCredentialIds = new HashSet<>();
+
+    // 底部导航壳层（网页双层单手栏 / 首页与子页 4 等分栏）
+    private LinearLayout bottomChrome, webBottomBar, appNavBar;
+    private ImageView pillLeadIcon;
+    private TextView pillAddressText;
+    private ImageButton pillBookmarkButton, pillReloadButton;
+    private LinearLayout webBackBtn, webForwardBtn, webHomeBtn, webNetworkBtn, webMoreBtn;
+    private TextView webNetworkBadge;
+    private LinearLayout appHomeTab, appLibraryTab, appNetworkTab, appSettingsTab;
+    private TextView appNetworkBadge;
+
+    // 沉浸式地址编辑层
+    private LinearLayout addressOverlay, addressSuggestionsBody;
+    private EditText addressOverlayInput;
+    private ImageButton addressClearBtn;
+
+    // 网页态底部工具抽屉 (Bottom Sheet)
+    private FrameLayout sheetOverlay, sheetFrame;
+    private ScrollView sheetScroll;
+    private TextView sheetTitleView, sheetUrlView, sheetUaCurrentView;
+    private ImageView sheetBookmarkIcon;
+    private TextView sheetBookmarkLabel;
+    private LinearLayout sheetBookmarkTile;
+    private final Button[] sheetUaButtons = new Button[3];
+    private int insetLeft, insetTop, insetRight, insetBottomSys, insetBottomIme;
+
+    // 单一 UI 状态机与列表脏版本号跟踪（避免进度回调高频重建或状态/浮层可见性脱节）
+    private final BrowserUiState uiState = new BrowserUiState();
+    private long lastHomeLibraryVersion = -1L;
+    private long lastLibraryVersion = -1L;
+    private boolean lastLibraryShowingHistory;
+    private String lastLibraryQuery = "";
+    private long lastDiagnosticsVersion = -1L;
+    private long lastCredentialsVersion = -1L;
+    private String lastCredentialsQuery = "";
+    private String lastCredentialError = "";
+    private final List<ValueAnimator> activeBodyAnimators = new ArrayList<>();
+
+    private BrowserSession session, attachedSession;
+    private IBinder authority;
+    private String initialUrl = "";
+    private boolean resumed, ready, acquiring;
     private final HapticFeedbackController haptics = new HapticFeedbackController();
     private android.window.OnBackInvokedCallback backCallback;
-    private AlertDialog authDialog;
+    private AlertDialog authDialog, activeDialog;
     private ValueCallback<Uri[]> fileChooser;
     private BrowserSession fileChooserSession;
     private long fileChooserGeneration;
@@ -113,20 +183,117 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         surface = getIntent().getIntExtra("surface", Color.rgb(249, 249, 249));
         accent = getIntent().getIntExtra("accent", Color.rgb(23, 23, 23));
         fontSize = Math.max(12, Math.min(24, getIntent().getFloatExtra("fontSize", 14)));
+        derivePalette();
         authority = getIntent().getExtras() == null ? null
             : getIntent().getExtras().getBinder(BrowserAuthority.EXTRA);
         initialUrl = getIntent().getStringExtra("initialUrl");
         if (initialUrl == null) initialUrl = "";
         diagnostic("native.browser.lifecycle", DiagnosticsPolicy.fields(
             "phase", "create", "sdk", Build.VERSION.SDK_INT));
-        configureWindow();
         buildLayout();
+        applySystemBars(surface);
+        // 用户明确要求：内置浏览器的返回必须通过点击界面按钮触发，避免手机侧滑返回手势或系统返回键误触发后退或退出。
+        // API 33+ 必须注册空的 OnBackInvokedCallback 消费系统返回手势（不可省略注册，否则系统会直接 finish()）；
+        // API < 33 通过 onBackPressed() 与 dispatchKeyEvent() 拦截 KEYCODE_BACK。
         if (Build.VERSION.SDK_INT >= 33) {
-            backCallback = this::onBackPressed;
+            backCallback = () -> { /* 仅允许点击界面按钮执行返回，屏蔽系统返回手势。 */ };
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
         }
         acquireSession();
+    }
+
+    private void derivePalette() {
+        boolean dark = darkTheme();
+        if (!dark && colorDistance(surface, background) < 8) {
+            surface = mixRgb(background, foreground, 0.045f);
+        }
+        cardColor = dark ? mixRgb(background, Color.WHITE, 0.045f) : background;
+        if (dark && colorDistance(cardColor, surface) < 8) {
+            cardColor = mixRgb(surface, Color.WHITE, 0.07f);
+        }
+        accentTextColor = readableAccentText(accent, background, dark);
+        accentSoftColor = accentWithAlpha(dark ? 48 : 26);
+        okFg = dark ? Color.rgb(80, 210, 140) : Color.rgb(21, 128, 61);
+        okBg = dark ? Color.argb(54, 35, 160, 91) : Color.rgb(212, 244, 222);
+        errFg = dark ? Color.rgb(255, 133, 138) : Color.rgb(200, 30, 43);
+        errBg = dark ? Color.argb(56, 216, 55, 65) : Color.rgb(254, 215, 218);
+        errSolid = Color.rgb(220, 53, 69);
+        errBoxBg = dark ? Color.argb(32, 216, 55, 65) : Color.rgb(255, 241, 242);
+        errBoxLine = dark ? Color.argb(96, 216, 55, 65) : Color.rgb(254, 205, 211);
+        neutralBg = dark ? Color.argb(56, 140, 140, 140) : Color.rgb(236, 238, 242);
+    }
+
+    private int readableAccentText(int color, int bg, boolean dark) {
+        if (contrastRatio(color, bg) >= 4.5) return color;
+        int target = dark ? Color.WHITE : Color.BLACK;
+        for (float weight : new float[]{0.18f, 0.34f, 0.50f, 0.66f, 0.80f}) {
+            int candidate = mixRgb(color, target, weight);
+            if (contrastRatio(candidate, bg) >= 4.5) return candidate;
+        }
+        return foreground;
+    }
+
+    private static int colorDistance(int first, int second) {
+        return Math.abs(Color.red(first) - Color.red(second))
+            + Math.abs(Color.green(first) - Color.green(second))
+            + Math.abs(Color.blue(first) - Color.blue(second));
+    }
+
+    private static double relativeLuminance(int color) {
+        double r = linearChannel(Color.red(color));
+        double g = linearChannel(Color.green(color));
+        double b = linearChannel(Color.blue(color));
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+
+    private static double linearChannel(int channel) {
+        double s = channel / 255.0;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    }
+
+    private static double contrastRatio(int first, int second) {
+        double l1 = relativeLuminance(first);
+        double l2 = relativeLuminance(second);
+        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    }
+
+    private int mixRgb(int base, int target, float weight) {
+        int r = Math.round(Color.red(base) * (1f - weight) + Color.red(target) * weight);
+        int g = Math.round(Color.green(base) * (1f - weight) + Color.green(target) * weight);
+        int b = Math.round(Color.blue(base) * (1f - weight) + Color.blue(target) * weight);
+        return Color.rgb(Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, b)));
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applySystemBars(int navColor) {
+        getWindow().getDecorView().setBackgroundColor(background);
+        getWindow().setStatusBarColor(background);
+        getWindow().setNavigationBarColor(navColor);
+        boolean lightStatus = isLightColor(background);
+        boolean lightNav = isLightColor(navColor);
+        boolean appliedByInsetsController = false;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                int value = (lightStatus ? WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS : 0)
+                    | (lightNav ? WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS : 0);
+                controller.setSystemBarsAppearance(value, mask);
+                appliedByInsetsController = true;
+            }
+        }
+        if (!appliedByInsetsController) {
+            int flags = (lightStatus ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR : 0)
+                | (lightNav ? View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0);
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        }
+        if (Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
+    }
+
+    private boolean isLightColor(int color) {
+        return Color.red(color) * 299 + Color.green(color) * 587 + Color.blue(color) * 114 > 128000;
     }
 
     private void acquireSession() {
@@ -136,429 +303,546 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             return;
         }
         acquiring = true;
-        failure.setText("正在准备浏览器…");
+        showErrorState("正在准备浏览器…", "正在连接电脑端网络通道", false, false);
         BrowserSession.acquire(this, authority, value -> {
-                acquiring = false;
-                if (isFinishing() || isDestroyed()) return;
-                session = value;
-                if (resumed) attachSession();
-            }, message -> {
-                acquiring = false;
-                invalidated(message);
-            });
-    }
-
-    @SuppressWarnings("deprecation")
-    private void configureWindow() {
-        getWindow().setStatusBarColor(background);
-        getWindow().setNavigationBarColor(background);
-        boolean light = Color.red(background) * 299 + Color.green(background) * 587
-            + Color.blue(background) * 114 > 128000;
-        getWindow().getDecorView().setSystemUiVisibility(light
-            ? View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR : 0);
-        if (Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
+            acquiring = false;
+            if (isFinishing() || isDestroyed()) return;
+            session = value;
+            if (resumed) attachSession();
+        }, message -> {
+            acquiring = false;
+            invalidated(message);
+        });
     }
 
     private void buildLayout() {
-        root = column(); root.setFitsSystemWindows(true); root.setBackgroundColor(background);
-        root.setFocusableInTouchMode(true);
-        setContentView(root);
-        header = row(); header.setPadding(dp(12), dp(6), dp(12), dp(6));
-        header.setMinimumHeight(dp(50));
-        heading = text("浏览器", fontSize * 1.07143f, foreground);
-        heading.setTypeface(null, Typeface.BOLD); heading.setSingleLine(true);
-        header.addView(heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        clearPageButton = textButton("清空", this::clearCurrentPage);
-        header.addView(clearPageButton);
-        headerNetworkButton = textButton("网络", this::openDiagnosticsPage);
-        header.addView(headerNetworkButton);
-        Button returnButton = textButton("返回", () -> {
-            if (settings) { settings = false; hideKeyboard(); render(); }
-            else if (internalPage != InternalPage.NONE) { internalPage = InternalPage.NONE; render(); }
-            else finish();
-        });
-        header.addView(returnButton);
-        root.addView(header);
-        headerDivider = divider();
-        root.addView(headerDivider, new LinearLayout.LayoutParams(-1, dp(1)));
+        rootHost = new FrameLayout(this);
+        if (Build.VERSION.SDK_INT < 35) {
+            rootHost.setFitsSystemWindows(true);
+        }
+        rootHost.setBackgroundColor(background);
+        rootHost.setFocusableInTouchMode(true);
+        setContentView(rootHost);
+
+        root = column();
+        root.setBackgroundColor(background);
+        rootHost.addView(root, new FrameLayout.LayoutParams(-1, -1));
+
+        // 顶部加载进度条（网页浏览态移除 50dp 空标题栏，紧贴状态栏底部仅在加载中显示 2dp 进度条）
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setProgressTintList(ColorStateList.valueOf(accent));
+        progress.setVisibility(View.GONE);
         root.addView(progress, new LinearLayout.LayoutParams(-1, dp(2)));
+
+        homeHeader = buildHomeHeader();
+        root.addView(homeHeader, new LinearLayout.LayoutParams(-1, dp(48)));
+
+        subHeader = buildSubHeader();
+        root.addView(subHeader, new LinearLayout.LayoutParams(-1, dp(48)));
+        subHeaderDivider = divider();
+        root.addView(subHeaderDivider, new LinearLayout.LayoutParams(-1, dp(1)));
+
         content = new FrameLayout(this);
         root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
+
         webContainer = new FrameLayout(this);
         content.addView(webContainer, new FrameLayout.LayoutParams(-1, -1));
-        homePage = buildHome();
+
+        homePage = buildHomePage();
         content.addView(homePage, new FrameLayout.LayoutParams(-1, -1));
-        settingsPage = buildSettings();
-        content.addView(settingsPage, new FrameLayout.LayoutParams(-1, -1));
-        historyPage = buildHistoryPage();
-        content.addView(historyPage, new FrameLayout.LayoutParams(-1, -1));
-        bookmarksPage = buildBookmarksPage();
-        content.addView(bookmarksPage, new FrameLayout.LayoutParams(-1, -1));
+
+        libraryPage = buildLibraryPage();
+        content.addView(libraryPage, new FrameLayout.LayoutParams(-1, -1));
+
         diagnosticsPage = buildDiagnosticsPage();
         content.addView(diagnosticsPage, new FrameLayout.LayoutParams(-1, -1));
+
+        settingsPage = buildSettingsPage();
+        content.addView(settingsPage, new FrameLayout.LayoutParams(-1, -1));
+
         credentialsPage = buildCredentialsPage();
         content.addView(credentialsPage, new FrameLayout.LayoutParams(-1, -1));
-        failure = text("正在准备浏览器…", fontSize, muted);
-        failure.setGravity(Gravity.CENTER); failure.setPadding(dp(24), dp(24), dp(24), dp(24));
-        failure.setBackgroundColor(background);
-        failure.setOnClickListener(ignored -> {
-            haptics.perform(failure, "haptic-click");
-            if (session != null) session.reload();
-            else acquireSession();
+
+        errorOverlay = buildErrorOverlay();
+        content.addView(errorOverlay, new FrameLayout.LayoutParams(-1, -1));
+
+        bottomChrome = buildBottomChrome();
+        root.addView(bottomChrome, new LinearLayout.LayoutParams(-1, -2));
+
+        addressOverlay = buildAddressOverlay();
+        rootHost.addView(addressOverlay, new FrameLayout.LayoutParams(-1, -1));
+
+        sheetOverlay = buildBottomSheet();
+        rootHost.addView(sheetOverlay, new FrameLayout.LayoutParams(-1, -1));
+
+        // Android 15 (API 35+) 强制 edge-to-edge，由各层分别消费系统栏与输入法安全区，
+        // 让底部工具抽屉的半透明遮罩覆盖全屏、底栏底色自然延伸到系统手势栏之下。
+        if (Build.VERSION.SDK_INT >= 35) {
+            rootHost.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets sys = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                insetLeft = sys.left;
+                insetTop = sys.top;
+                insetRight = sys.right;
+                insetBottomSys = sys.bottom;
+                insetBottomIme = ime.bottom;
+                applyWindowInsets();
+                return WindowInsets.CONSUMED;
+            });
+            rootHost.requestApplyInsets();
+        }
+
+        rootHost.requestFocus();
+        render();
+    }
+
+    private void applyWindowInsets() {
+        if (Build.VERSION.SDK_INT < 35 || root == null) return;
+        int bottomSafe = Math.max(insetBottomSys, insetBottomIme);
+        boolean chromeHandlesNav = bottomChrome != null
+            && bottomChrome.getVisibility() == View.VISIBLE
+            && insetBottomIme <= insetBottomSys;
+        root.setPadding(insetLeft, insetTop, insetRight, chromeHandlesNav ? 0 : bottomSafe);
+        if (bottomChrome != null) {
+            bottomChrome.setPadding(0, 0, 0, chromeHandlesNav ? insetBottomSys : 0);
+        }
+        if (addressOverlay != null) {
+            addressOverlay.setPadding(insetLeft, insetTop, insetRight, bottomSafe);
+        }
+        boolean sheetAboveIme = insetBottomIme > insetBottomSys;
+        if (sheetFrame != null && sheetFrame.getLayoutParams() instanceof FrameLayout.LayoutParams lp) {
+            lp.topMargin = insetTop + dp(48);
+            lp.leftMargin = insetLeft;
+            lp.rightMargin = insetRight;
+            lp.bottomMargin = sheetAboveIme ? insetBottomIme : 0;
+            sheetFrame.setLayoutParams(lp);
+        }
+        if (sheetScroll != null) {
+            sheetScroll.setPadding(dp(16), 0, dp(16), dp(20) + (sheetAboveIme ? 0 : insetBottomSys));
+        }
+    }
+
+    private LinearLayout buildHomeHeader() {
+        LinearLayout bar = row();
+        bar.setPadding(dp(12), dp(4), dp(12), dp(4));
+        bar.setBackgroundColor(background);
+
+        LinearLayout backSessionBtn = row();
+        backSessionBtn.setPadding(dp(8), dp(6), dp(12), dp(6));
+        backSessionBtn.setBackground(rippleRounded(cardColor, line, 18));
+        backSessionBtn.setContentDescription("返回 Elves 会话");
+        ImageView backIcon = tintedIcon(R.drawable.browser_back, foreground);
+        backSessionBtn.addView(backIcon, new LinearLayout.LayoutParams(dp(16), dp(16)));
+        TextView backText = text("返回会话", fontSize * 0.86f, foreground);
+        backText.setTypeface(null, Typeface.BOLD);
+        LinearLayout.LayoutParams backTextLp = new LinearLayout.LayoutParams(-2, -2);
+        backTextLp.leftMargin = dp(5);
+        backSessionBtn.addView(backText, backTextLp);
+        backSessionBtn.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            finish();
         });
-        content.addView(failure, new FrameLayout.LayoutParams(-1, -1));
-        footerDivider = divider();
-        root.addView(footerDivider, new LinearLayout.LayoutParams(-1, dp(1)));
-        footer = row(); footer.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-        footer.setPadding(dp(4), dp(5), dp(4), dp(7)); footer.setMinimumHeight(dp(58));
-        back = footerAction(R.drawable.browser_back, "后退", "网页后退", () -> { if (ready) session.back(); });
-        homeButton = footerAction(R.drawable.browser_home, "首页", "浏览器首页", () -> {
+        bar.addView(backSessionBtn, new LinearLayout.LayoutParams(-2, dp(34)));
+
+        bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+
+        LinearLayout tunnelPill = row();
+        tunnelPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        tunnelPill.setBackground(rippleRounded(surface, line, 16));
+        tunnelPill.setContentDescription("请求通道：电脑端网络，点击进入浏览器设置");
+        View greenDot = new View(this);
+        greenDot.setBackground(rounded(okFg, Color.TRANSPARENT, 4));
+        tunnelPill.addView(greenDot, new LinearLayout.LayoutParams(dp(7), dp(7)));
+        TextView tunnelLabel = text("电脑端网络", fontSize * 0.80f, muted);
+        LinearLayout.LayoutParams tlLp = new LinearLayout.LayoutParams(-2, -2);
+        tlLp.leftMargin = dp(6);
+        tunnelPill.addView(tunnelLabel, tlLp);
+        tunnelPill.setOnClickListener(v -> {
             if (!ready) return;
-            internalPage = InternalPage.NONE;
-            session.showHome();
+            haptics.perform(v, "haptic-click");
+            openSettingsPage();
         });
-        reload = footerAction(R.drawable.browser_reload, "刷新", "刷新网页", () -> { if (ready) session.reload(); });
-        networkButton = footerAction(R.drawable.browser_network, "网络", "打开网络诊断", this::openDiagnosticsPage);
-        settingsButton = footerAction(R.drawable.browser_settings, "设置", "浏览器设置", () -> {
+        bar.addView(tunnelPill, new LinearLayout.LayoutParams(-2, dp(30)));
+        return bar;
+    }
+
+    private LinearLayout buildSubHeader() {
+        LinearLayout bar = row();
+        bar.setPadding(dp(8), dp(4), dp(10), dp(4));
+        bar.setBackgroundColor(background);
+
+        ImageButton backBtn = iconButton(R.drawable.browser_back, "返回上一页", this::navigateSubPageBack);
+        bar.addView(backBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        subHeading = text("浏览器", fontSize * 1.07f, foreground);
+        subHeading.setTypeface(null, Typeface.BOLD);
+        subHeading.setSingleLine(true);
+        subHeading.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, -2, 1);
+        titleLp.leftMargin = dp(4);
+        bar.addView(subHeading, titleLp);
+
+        subClearButton = textButton("清空", this::clearCurrentPage);
+        subClearButton.setTextColor(errFg);
+        bar.addView(subClearButton, new LinearLayout.LayoutParams(-2, dp(36)));
+        return bar;
+    }
+
+    // ================= 1. 开发者起始页（首页） =================
+    private View buildHomePage() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(background);
+
+        LinearLayout body = column();
+        body.setPadding(dp(18), dp(18), dp(18), dp(24));
+        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+
+        TextView brand = text("Elves", Math.min(fontSize * 2.2f, 34), foreground);
+        brand.setTypeface(null, Typeface.BOLD);
+        brand.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(-1, -2);
+        brandLp.topMargin = dp(12);
+        body.addView(brand, brandLp);
+
+        // 搜索触发胶囊（点击进入沉浸式地址编辑层）
+        LinearLayout searchTrigger = row();
+        searchTrigger.setPadding(dp(14), 0, dp(14), 0);
+        searchTrigger.setBackground(rippleRounded(cardColor, line, 24));
+        searchTrigger.setContentDescription("输入网址、本地端口或百度搜索");
+        searchTrigger.addView(tintedIcon(R.drawable.browser_search, muted), new LinearLayout.LayoutParams(dp(18), dp(18)));
+        TextView placeholder = text("输入网址、本地端口或百度搜索", fontSize, muted);
+        placeholder.setSingleLine(true);
+        placeholder.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams phLp = new LinearLayout.LayoutParams(0, -2, 1);
+        phLp.leftMargin = dp(8);
+        searchTrigger.addView(placeholder, phLp);
+        searchTrigger.setOnClickListener(v -> {
             if (!ready) return;
-            settings = true; hideKeyboard(); renderSettings(); render();
+            haptics.perform(v, "haptic-click");
+            openAddressOverlay("");
         });
-        bookmarkButton = footerAction(R.drawable.browser_bookmark, "收藏", "添加或取消当前页书签", () -> {
-            if (!ready || session == null) return;
-            if (session.home || internalPage != InternalPage.NONE) openBookmarksPage();
-            else session.toggleBookmark();
-        });
-        historyButton = footerAction(R.drawable.browser_history, "历史", "打开访问历史", this::openHistoryPage);
-        bookmarksButton = footerAction(R.drawable.browser_bookmark, "书签", "打开书签", this::openBookmarksPage);
-        addressInput = input("网址或搜索", fontSize * .92f);
-        addressInput.setBackground(rounded(surface, line, 16));
-        addressInput.setPadding(dp(12), 0, dp(12), 0);
-        addressInput.setOnFocusChangeListener((view, focused) -> {
-            if (session == null) return;
-            String localFile = BrowserRoutePolicy.workspaceViewDisplay(session.url);
-            addressInput.setText(focused && localFile.isEmpty()
-                ? session.url : localFile.isEmpty() ? displayAddress(session.url) : localFile);
-            if (focused) addressInput.selectAll();
-        });
-        submitOnEnter(addressInput);
-        footer.addView(back); footer.addView(homeButton);
-        footer.addView(addressInput, new LinearLayout.LayoutParams(0, dp(44), 1));
-        footer.addView(bookmarksButton); footer.addView(historyButton);
-        footer.addView(bookmarkButton); footer.addView(reload);
-        footer.addView(networkButton); footer.addView(settingsButton);
-        root.addView(footer);
-        root.requestFocus();
-        render();
-    }
+        LinearLayout.LayoutParams searchLp = new LinearLayout.LayoutParams(-1, dp(48));
+        searchLp.topMargin = dp(14);
+        body.addView(searchTrigger, searchLp);
 
-    private View buildHome() {
-        homeScroll = new ScrollView(this);
-        homeScroll.setFillViewport(true);
-        homeScroll.setClipToPadding(false);
-        homeScroll.setBackgroundColor(background);
-        homeBody = column();
-        homeBody.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        homeBody.setPadding(dp(24), 0, dp(24), 0);
-        homeTopSpacer = new Space(this);
-        homeBody.addView(homeTopSpacer, new LinearLayout.LayoutParams(-1, dp(16)));
-        TextView brand = text("Elves", Math.min(fontSize * 2.6f, 44), foreground);
-        brand.setTypeface(null, Typeface.BOLD); brand.setGravity(Gravity.CENTER);
-        homeBody.addView(brand, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout search = row(); search.setBackground(rounded(background, line, 22));
-        search.setPadding(dp(8), dp(5), dp(6), dp(5));
-        homeInput = input("输入网址或百度搜索", fontSize);
-        homeInput.setBackgroundColor(Color.TRANSPARENT);
-        homeInput.setPadding(dp(12), dp(8), dp(4), dp(8));
-        search.addView(homeInput, new LinearLayout.LayoutParams(0, dp(52), 1));
-        search.addView(icon(R.drawable.browser_search, "访问或搜索", () -> navigate(homeInput)));
-        LinearLayout.LayoutParams searchLayout = new LinearLayout.LayoutParams(-1, -2);
-        searchLayout.topMargin = dp(24);
-        homeBody.addView(search, searchLayout);
-        recentPanel = column();
-        LinearLayout.LayoutParams recentLayout = new LinearLayout.LayoutParams(-1, -2);
-        recentLayout.topMargin = dp(8);
-        homeBody.addView(recentPanel, recentLayout);
-        homeBottomSpacer = new Space(this);
-        homeBody.addView(homeBottomSpacer, new LinearLayout.LayoutParams(-1, dp(60)));
+        // 开发者快捷前缀芯片条
+        HorizontalScrollView prefixScroll = new HorizontalScrollView(this);
+        prefixScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout prefixRow = row();
+        for (String prefix : QUICK_PREFIXES) {
+            TextView chip = text(prefix.replaceFirst("^https?://", ""), fontSize * 0.80f, muted);
+            chip.setTypeface(Typeface.MONOSPACE);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(dp(10), 0, dp(10), 0);
+            chip.setBackground(rippleRounded(surface, line, 14));
+            chip.setOnClickListener(v -> {
+                if (!ready) return;
+                haptics.perform(v, "haptic-click");
+                openAddressOverlay(prefix);
+            });
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-2, dp(28));
+            cp.rightMargin = dp(6);
+            prefixRow.addView(chip, cp);
+        }
+        prefixScroll.addView(prefixRow, new HorizontalScrollView.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams pScrollLp = new LinearLayout.LayoutParams(-1, -2);
+        pScrollLp.topMargin = dp(12);
+        body.addView(prefixScroll, pScrollLp);
 
-        homeScroll.addView(homeBody, new ScrollView.LayoutParams(-1, -2));
-        homeScroll.addOnLayoutChangeListener((view, left, top, right, bottom,
-            oldLeft, oldTop, oldRight, oldBottom) -> updateHomeOffset());
-        homeInput.setOnFocusChangeListener((view, focused) -> {
-            renderHomeSections();
-            if (focused) homeInput.selectAll();
+        // 常用书签 4 列快捷宫格
+        homeBookmarksSection = column();
+        LinearLayout bmHead = row();
+        TextView bmTitle = text("常用书签", fontSize * 0.88f, muted);
+        bmTitle.setTypeface(null, Typeface.BOLD);
+        bmHead.addView(bmTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        homeBookmarksMore = text("全部 ›", fontSize * 0.84f, accentTextColor);
+        homeBookmarksMore.setPadding(dp(6), dp(4), dp(2), dp(4));
+        homeBookmarksMore.setOnClickListener(v -> {
+            if (!ready) return;
+            haptics.perform(v, "haptic-click");
+            openLibraryPage(false);
         });
-        homeInput.setOnClickListener(ignored -> renderHomeSections());
-        submitOnEnter(homeInput);
-        homeScroll.post(this::updateHomeOffset);
-        return homeScroll;
-    }
+        bmHead.addView(homeBookmarksMore, new LinearLayout.LayoutParams(-2, -2));
+        homeBookmarksSection.addView(bmHead, new LinearLayout.LayoutParams(-1, -2));
 
-    private View buildSettings() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true); scroll.setBackgroundColor(background);
-        LinearLayout body = column(); body.setPadding(dp(20), dp(20), dp(20), dp(24));
-        scroll.addView(body);
-        TextView routeTitle = text("网络访问", fontSize * 1.12f, foreground);
-        routeTitle.setTypeface(null, Typeface.BOLD); body.addView(routeTitle);
-        LinearLayout routeRow = row();
-        routeRow.setMinimumHeight(dp(52));
-        routeRow.setPadding(dp(14), dp(6), dp(14), dp(6));
-        routeRow.setBackground(rounded(surface, line, 10));
-        TextView routeLabel = text("请求通道", fontSize, foreground);
-        routeRow.addView(routeLabel, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView routeValue = text("电脑端网络", fontSize * .92f, muted);
-        routeValue.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-        routeRow.addView(routeValue, new LinearLayout.LayoutParams(-2, -1));
-        LinearLayout.LayoutParams routeLayout = new LinearLayout.LayoutParams(-1, dp(52));
-        routeLayout.topMargin = dp(12);
-        body.addView(routeRow, routeLayout);
+        homeBookmarksGrid = column();
+        LinearLayout.LayoutParams gridLp = new LinearLayout.LayoutParams(-1, -2);
+        gridLp.topMargin = dp(8);
+        homeBookmarksSection.addView(homeBookmarksGrid, gridLp);
+        LinearLayout.LayoutParams bmSecLp = new LinearLayout.LayoutParams(-1, -2);
+        bmSecLp.topMargin = dp(20);
+        body.addView(homeBookmarksSection, bmSecLp);
 
-        addSettingsDivider(body);
-        TextView displayTitle = text("网站显示方式", fontSize * 1.12f, foreground);
-        displayTitle.setTypeface(null, Typeface.BOLD); body.addView(displayTitle);
-        userAgentRow = row();
-        userAgentRow.setMinimumHeight(dp(52));
-        userAgentRow.setPadding(dp(14), dp(6), dp(12), dp(6));
-        userAgentRow.setBackground(rounded(surface, line, 10));
-        TextView userAgentLabel = text("浏览器标识（UA）", fontSize, foreground);
-        userAgentRow.addView(userAgentLabel, new LinearLayout.LayoutParams(0, -2, 1));
-        userAgentValue = text("", fontSize * .92f, muted);
-        userAgentValue.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-        userAgentRow.addView(userAgentValue, new LinearLayout.LayoutParams(-2, -1));
-        userAgentArrow = new ImageView(this);
-        userAgentArrow.setImageResource(R.drawable.ic_chevron_down);
-        userAgentArrow.setImageTintList(ColorStateList.valueOf(muted));
-        userAgentArrow.setContentDescription("展开网站显示方式");
-        userAgentArrow.setScaleType(ImageView.ScaleType.CENTER);
-        LinearLayout.LayoutParams arrowLayout = new LinearLayout.LayoutParams(dp(28), -1);
-        userAgentRow.addView(userAgentArrow, arrowLayout);
-        userAgentRow.setOnClickListener(ignored -> showUserAgentMenu());
-        userAgentArrow.setOnClickListener(ignored -> showUserAgentMenu());
-        LinearLayout.LayoutParams modeRowLayout = new LinearLayout.LayoutParams(-1, dp(52));
-        modeRowLayout.topMargin = dp(12);
-        body.addView(userAgentRow, modeRowLayout);
-        addSettingsDivider(body);
-        TextView browserTitle = text("浏览器", fontSize * 1.12f, foreground);
-        browserTitle.setTypeface(null, Typeface.BOLD); body.addView(browserTitle);
-        credentialRecordingSwitch = new Switch(this);
-        credentialRecordingSwitch.setText("记录账号密码");
-        credentialRecordingSwitch.setTextSize(fontSize * .95f);
-        credentialRecordingSwitch.setTextColor(foreground);
-        credentialRecordingSwitch.setThumbTintList(new ColorStateList(
-            new int[][]{{android.R.attr.state_checked}, {}}, new int[]{accent, muted}));
-        credentialRecordingSwitch.setTrackTintList(new ColorStateList(
-            new int[][]{{android.R.attr.state_checked}, {}}, new int[]{accentWithAlpha(80), line}));
-        credentialRecordingSwitch.setGravity(Gravity.CENTER_VERTICAL);
-        credentialRecordingSwitch.setPadding(dp(14), dp(6), dp(14), dp(6));
-        credentialRecordingSwitch.setBackground(rounded(surface, line, 10));
-        credentialRecordingSwitch.setOnCheckedChangeListener((view, checked) -> {
-            if (credentialSwitchSyncing || !ready || session == null) return;
-            try { session.setCredentialRecordingEnabled(checked); }
-            catch (RuntimeException failure) {
-                Toast.makeText(this, failure.getMessage(), Toast.LENGTH_SHORT).show();
-            }
-            renderSettings();
+        // 最近访问精简卡片
+        homeRecentSection = column();
+        LinearLayout recHead = row();
+        TextView recTitle = text("最近访问", fontSize * 0.88f, muted);
+        recTitle.setTypeface(null, Typeface.BOLD);
+        recHead.addView(recTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        TextView recMore = text("全部记录 ›", fontSize * 0.84f, accentTextColor);
+        recMore.setPadding(dp(6), dp(4), dp(2), dp(4));
+        recMore.setOnClickListener(v -> {
+            if (!ready) return;
+            haptics.perform(v, "haptic-click");
+            openLibraryPage(true);
         });
-        LinearLayout.LayoutParams recordingLayout = new LinearLayout.LayoutParams(-1, dp(52));
-        recordingLayout.topMargin = dp(12);
-        body.addView(credentialRecordingSwitch, recordingLayout);
-        credentialsButton = textButton("账号密码记录", this::openCredentialsPage);
-        LinearLayout.LayoutParams credentialsLayout = new LinearLayout.LayoutParams(-1, -2);
-        credentialsLayout.topMargin = dp(12);
-        body.addView(credentialsButton, credentialsLayout);
-        credentialErrorValue = text("", fontSize * .78f,
-            darkTheme() ? Color.rgb(255, 125, 130) : Color.rgb(216, 55, 65));
-        credentialErrorValue.setPadding(dp(4), dp(6), dp(4), 0);
-        credentialErrorValue.setVisibility(View.GONE);
-        body.addView(credentialErrorValue, new LinearLayout.LayoutParams(-1, -2));
+        recHead.addView(recMore, new LinearLayout.LayoutParams(-2, -2));
+        homeRecentSection.addView(recHead, new LinearLayout.LayoutParams(-1, -2));
+
+        homeRecentCard = column();
+        homeRecentCard.setBackground(rounded(cardColor, line, 12));
+        LinearLayout.LayoutParams recCardLp = new LinearLayout.LayoutParams(-1, -2);
+        recCardLp.topMargin = dp(8);
+        homeRecentSection.addView(homeRecentCard, recCardLp);
+        LinearLayout.LayoutParams recSecLp = new LinearLayout.LayoutParams(-1, -2);
+        recSecLp.topMargin = dp(20);
+        body.addView(homeRecentSection, recSecLp);
+
         return scroll;
     }
 
-    private View buildHistoryPage() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setBackgroundColor(background);
-        historyPageBody = column();
-        historyPageBody.setPadding(dp(16), dp(10), dp(16), dp(20));
-        scroll.addView(historyPageBody);
-        return scroll;
-    }
-
-    private View buildBookmarksPage() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setBackgroundColor(background);
-        bookmarksPageBody = column();
-        bookmarksPageBody.setPadding(dp(16), dp(10), dp(16), dp(20));
-        scroll.addView(bookmarksPageBody);
-        return scroll;
-    }
-
-    private View buildDiagnosticsPage() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setBackgroundColor(background);
-        diagnosticsPageBody = column();
-        diagnosticsPageBody.setPadding(dp(16), dp(10), dp(16), dp(20));
-        scroll.addView(diagnosticsPageBody);
-        return scroll;
-    }
-
-    private View buildCredentialsPage() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true); scroll.setBackgroundColor(background);
-        credentialsPageBody = column();
-        credentialsPageBody.setPadding(dp(16), dp(10), dp(16), dp(20));
-        scroll.addView(credentialsPageBody);
-        return scroll;
-    }
-    private void openCredentialsPage() {
-        if (!ready || session == null) return;
-        settings = false; internalPage = InternalPage.CREDENTIALS;
-        revealedCredentialIds.clear(); hideKeyboard();
-        renderCredentialsPage(); render();
-    }
-    private void openHistoryPage() {
-        if (!ready || session == null) return;
-        settings = false;
-        internalPage = InternalPage.HISTORY;
-        hideKeyboard();
-        renderInternalPages();
-        render();
-    }
-
-    private void openBookmarksPage() {
-        if (!ready || session == null) return;
-        settings = false;
-        internalPage = InternalPage.BOOKMARKS;
-        hideKeyboard();
-        renderInternalPages();
-        render();
-    }
-
-    private void openDiagnosticsPage() {
-        if (!ready || session == null) return;
-        settings = false;
-        internalPage = InternalPage.DIAGNOSTICS;
-        hideKeyboard();
-        renderDiagnosticsPage();
-        render();
-    }
-
-    private void renderInternalPages() {
-        if (session == null || historyPageBody == null || bookmarksPageBody == null) return;
-        historyPageBody.removeAllViews();
-        List<BrowserPreferences.HistoryEntry> history = session.history();
-        if (history.isEmpty()) {
-            historyPageBody.addView(emptyState("还没有访问记录"));
-        } else {
-            addHistoryRows(history);
-        }
-
-        bookmarksPageBody.removeAllViews();
-        List<BrowserPreferences.BookmarkEntry> bookmarks = session.bookmarks();
-        if (bookmarks.isEmpty()) {
-            bookmarksPageBody.addView(emptyState("还没有收藏网页"));
-        } else {
-            for (BrowserPreferences.BookmarkEntry entry : bookmarks)
-                addRecordRow(bookmarksPageBody, entry.title, entry.url,
-                    () -> navigateSaved(entry.url),
-                    () -> session.removeBookmark(entry.url));
-        }
-        if (internalPage == InternalPage.DIAGNOSTICS) renderDiagnosticsPage();
-        if (internalPage == InternalPage.CREDENTIALS) renderCredentialsPage();
-    }
-
-    private void addHistoryRows(List<BrowserPreferences.HistoryEntry> entries) {
-        LocalDate today = LocalDate.now(), currentDate = null;
-        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy年M月d日", Locale.getDefault());
-        for (BrowserPreferences.HistoryEntry entry : entries) {
-            LocalDate visitedDate = Instant.ofEpochMilli(entry.visitedAtMs)
-                .atZone(ZoneId.systemDefault()).toLocalDate();
-            if (!visitedDate.equals(currentDate)) {
-                currentDate = visitedDate;
-                String title = visitedDate.equals(today) ? "今天"
-                    : visitedDate.equals(today.minusDays(1)) ? "昨天" : visitedDate.format(formatter);
-                TextView heading = text(title, fontSize * .82f, muted);
-                heading.setTypeface(null, Typeface.BOLD);
-                heading.setPadding(dp(8), dp(12), dp(8), dp(2));
-                historyPageBody.addView(heading);
-            }
-            addRecordRow(historyPageBody, entry.title, entry.url,
-                () -> navigateSaved(entry.url), () -> session.removeHistory(entry.url), 12);
-        }
-    }
-    private void renderCredentialsPage() {
-        if (session == null || credentialsPageBody == null) return;
-        credentialsPageBody.removeAllViews();
-        String credentialError = session.credentialError();
-        if (!credentialError.isEmpty()) {
-            TextView warning = text(credentialError, fontSize * .82f,
-                darkTheme() ? Color.rgb(255, 125, 130) : Color.rgb(216, 55, 65));
-            warning.setPadding(0, 0, 0, dp(10));
-            credentialsPageBody.addView(warning);
-        }
-        List<BrowserCredentialStore.Entry> entries;
-        try { entries = session.credentials(); }
-        catch (RuntimeException failure) {
-            credentialsPageBody.addView(emptyState(failure.getMessage())); return;
-        }
-        if (entries.isEmpty()) {
-            if (credentialError.isEmpty()) credentialsPageBody.addView(emptyState("暂无账号密码记录"));
+    private void renderHomeDynamicSections() {
+        if (session == null || !ready) {
+            homeBookmarksSection.setVisibility(View.GONE);
+            homeRecentSection.setVisibility(View.GONE);
             return;
         }
-        for (BrowserCredentialStore.Entry entry : entries) addCredentialCard(entry);
-    }
-    private void addCredentialCard(BrowserCredentialStore.Entry entry) {
-        LinearLayout card = column();
-        card.setPadding(dp(12), dp(10), dp(12), dp(10));
-        card.setBackground(rounded(surface, line, 10));
-        TextView origin = text(displayAddress(entry.origin), fontSize * .92f, foreground);
-        origin.setTypeface(null, Typeface.BOLD); origin.setSingleLine(true);
-        origin.setEllipsize(TextUtils.TruncateAt.END); card.addView(origin);
-        TextView account = text("账号：" + (entry.username.isEmpty() ? "—" : entry.username),
-            fontSize * .82f, foreground);
-        account.setSingleLine(true); account.setEllipsize(TextUtils.TruncateAt.END);
-        card.addView(account);
-        if (!entry.subaccount.isEmpty()) {
-            TextView subaccount = text("子账号：" + entry.subaccount, fontSize * .82f, foreground);
-            subaccount.setSingleLine(true); subaccount.setEllipsize(TextUtils.TruncateAt.END);
-            card.addView(subaccount);
+        List<BrowserPreferences.BookmarkEntry> bookmarks = session.bookmarks();
+        homeBookmarksGrid.removeAllViews();
+        homeBookmarksSection.setVisibility(View.VISIBLE);
+        homeBookmarksMore.setText("全部 " + bookmarks.size() + " ›");
+        if (bookmarks.isEmpty()) {
+            TextView empty = text("浏览网页时点击星标可加入常用书签", fontSize * 0.84f, muted);
+            empty.setPadding(dp(4), dp(8), dp(4), dp(8));
+            homeBookmarksGrid.addView(empty);
+        } else {
+            int maxShow = Math.min(8, bookmarks.size());
+            LinearLayout currentRow = null;
+            for (int i = 0; i < maxShow; i++) {
+                if (i % 4 == 0) {
+                    currentRow = row();
+                    LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-1, -2);
+                    if (i > 0) rLp.topMargin = dp(8);
+                    homeBookmarksGrid.addView(currentRow, rLp);
+                }
+                BrowserPreferences.BookmarkEntry entry = bookmarks.get(i);
+                currentRow.addView(buildBookmarkTile(entry, i), new LinearLayout.LayoutParams(0, -2, 1));
+            }
+            int remainder = maxShow % 4;
+            if (remainder != 0 && currentRow != null) {
+                for (int pad = remainder; pad < 4; pad++) {
+                    currentRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+                }
+            }
         }
-        boolean revealed = revealedCredentialIds.contains(entry.id);
-        LinearLayout passwordRow = row();
-        TextView password = text("密码：" + (revealed ? entry.password : "••••••••"),
-            fontSize * .82f, revealed ? foreground : muted);
-        password.setSingleLine(true); password.setEllipsize(TextUtils.TruncateAt.END);
-        passwordRow.addView(password, new LinearLayout.LayoutParams(0, -2, 1));
-        Button reveal = textButton(revealed ? "隐藏" : "显示", () -> {
-            if (revealed) revealedCredentialIds.remove(entry.id);
-            else revealedCredentialIds.add(entry.id);
-            renderCredentialsPage();
-        });
-        reveal.setMinimumWidth(0); reveal.setMinimumHeight(dp(36));
-        passwordRow.addView(reveal, new LinearLayout.LayoutParams(-2, dp(40)));
-        ImageButton delete = icon(R.drawable.browser_delete, "删除账号密码记录", () -> {
-            session.deleteCredential(entry.id); revealedCredentialIds.remove(entry.id);
-            renderCredentialsPage();
-        });
-        passwordRow.addView(delete, new LinearLayout.LayoutParams(dp(40), dp(40)));
-        card.addView(passwordRow);
-        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
-        layout.topMargin = dp(8); credentialsPageBody.addView(card, layout);
+
+        List<BrowserPreferences.HistoryEntry> recent = session.recentHistory(4);
+        homeRecentCard.removeAllViews();
+        if (recent.isEmpty()) {
+            homeRecentSection.setVisibility(View.GONE);
+        } else {
+            homeRecentSection.setVisibility(View.VISIBLE);
+            for (int i = 0; i < recent.size(); i++) {
+                BrowserPreferences.HistoryEntry entry = recent.get(i);
+                if (i > 0) homeRecentCard.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+                homeRecentCard.addView(buildRecordItemView(entry.title, entry.url,
+                    () -> navigateSaved(entry.url), () -> session.removeHistory(entry.url), false));
+            }
+        }
     }
+
+    private LinearLayout buildBookmarkTile(BrowserPreferences.BookmarkEntry entry, int index) {
+        LinearLayout tile = column();
+        tile.setGravity(Gravity.CENTER_HORIZONTAL);
+        tile.setPadding(dp(4), dp(8), dp(4), dp(8));
+        tile.setBackground(ripple());
+        tile.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            navigateSaved(entry.url);
+        });
+
+        String label = recordLabel(entry.title, entry.url);
+        String initial = BrowserAddressHelper.firstGlyph(label);
+        TextView avatar = text(initial, fontSize * 1.07f, TILE_ACCENTS[index % TILE_ACCENTS.length]);
+        avatar.setTypeface(null, Typeface.BOLD);
+        avatar.setGravity(Gravity.CENTER);
+        avatar.setBackground(rounded(cardColor, line, 13));
+        tile.addView(avatar, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        TextView caption = text(label, fontSize * 0.80f, foreground);
+        caption.setSingleLine(true);
+        caption.setEllipsize(TextUtils.TruncateAt.END);
+        caption.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams capLp = new LinearLayout.LayoutParams(-1, -2);
+        capLp.topMargin = dp(6);
+        tile.addView(caption, capLp);
+        return tile;
+    }
+
+    // ================= 2. 书签与历史双标签聚合页 =================
+    private View buildLibraryPage() {
+        LinearLayout wrap = column();
+        wrap.setBackgroundColor(background);
+
+        LinearLayout fixedTop = column();
+        fixedTop.setPadding(dp(16), dp(12), dp(16), dp(8));
+
+        LinearLayout seg = row();
+        seg.setPadding(dp(3), dp(3), dp(3), dp(3));
+        seg.setBackground(rounded(surface, line, 10));
+        libraryBookmarksTab = segButton("书签", () -> {
+            uiState.setLibraryShowingHistory(false);
+            renderLibraryList();
+        });
+        libraryHistoryTab = segButton("历史", () -> {
+            uiState.setLibraryShowingHistory(true);
+            renderLibraryList();
+        });
+        seg.addView(libraryBookmarksTab, new LinearLayout.LayoutParams(0, -2, 1));
+        seg.addView(libraryHistoryTab, new LinearLayout.LayoutParams(0, -2, 1));
+        fixedTop.addView(seg, new LinearLayout.LayoutParams(-1, -2));
+
+        createSearchField(fixedTop, "搜索标题或网址…", query -> {
+            libraryQuery = query;
+            renderLibraryList();
+        });
+        wrap.addView(fixedTop, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        libraryListBody = column();
+        libraryListBody.setPadding(dp(16), dp(4), dp(16), dp(24));
+        scroll.addView(libraryListBody, new ScrollView.LayoutParams(-1, -2));
+        wrap.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        return wrap;
+    }
+
+    private void renderLibraryList() {
+        if (session == null || libraryListBody == null) return;
+        boolean showHistory = uiState.isLibraryShowingHistory();
+        lastLibraryVersion = session.libraryVersion();
+        lastLibraryShowingHistory = showHistory;
+        lastLibraryQuery = libraryQuery;
+        List<BrowserPreferences.BookmarkEntry> bookmarks = session.bookmarks();
+        List<BrowserPreferences.HistoryEntry> history = session.history();
+
+        libraryBookmarksTab.setText("书签 (" + bookmarks.size() + ")");
+        libraryHistoryTab.setText("历史 (" + history.size() + ")");
+        styleSegButton(libraryBookmarksTab, !showHistory);
+        styleSegButton(libraryHistoryTab, showHistory);
+
+        libraryListBody.removeAllViews();
+        String q = libraryQuery.trim().toLowerCase(Locale.ROOT);
+        if (!showHistory) {
+            List<BrowserPreferences.BookmarkEntry> filtered = new ArrayList<>();
+            for (BrowserPreferences.BookmarkEntry e : bookmarks) {
+                if (q.isEmpty() || matchesQuery(e.title, e.url, q)) filtered.add(e);
+            }
+            if (filtered.isEmpty()) {
+                libraryListBody.addView(emptyState(q.isEmpty() ? "还没有收藏网页" : "没有匹配的书签"));
+                return;
+            }
+            LinearLayout card = column();
+            card.setBackground(rounded(cardColor, line, 12));
+            for (int i = 0; i < filtered.size(); i++) {
+                BrowserPreferences.BookmarkEntry entry = filtered.get(i);
+                if (i > 0) card.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+                card.addView(buildRecordItemView(entry.title, entry.url,
+                    () -> navigateSaved(entry.url), () -> session.removeBookmark(entry.url), true));
+            }
+            libraryListBody.addView(card, new LinearLayout.LayoutParams(-1, -2));
+        } else {
+            List<BrowserPreferences.HistoryEntry> filtered = new ArrayList<>();
+            for (BrowserPreferences.HistoryEntry e : history) {
+                if (q.isEmpty() || matchesQuery(e.title, e.url, q)) filtered.add(e);
+            }
+            if (filtered.isEmpty()) {
+                libraryListBody.addView(emptyState(q.isEmpty() ? "还没有访问记录" : "没有匹配的访问记录"));
+                return;
+            }
+            LocalDate today = LocalDate.now(), currentDate = null;
+            DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy年M月d日", Locale.getDefault());
+            LinearLayout currentCard = null;
+            int indexInCard = 0;
+            for (BrowserPreferences.HistoryEntry entry : filtered) {
+                LocalDate visited = Instant.ofEpochMilli(entry.visitedAtMs)
+                    .atZone(ZoneId.systemDefault()).toLocalDate();
+                if (!visited.equals(currentDate)) {
+                    currentDate = visited;
+                    String title = visited.equals(today) ? "今天"
+                        : visited.equals(today.minusDays(1)) ? "昨天" : visited.format(formatter);
+                    TextView heading = text(title, fontSize * 0.82f, muted);
+                    heading.setTypeface(null, Typeface.BOLD);
+                    heading.setPadding(dp(4), currentCard == null ? dp(4) : dp(14), dp(4), dp(6));
+                    libraryListBody.addView(heading);
+                    currentCard = column();
+                    currentCard.setBackground(rounded(cardColor, line, 12));
+                    libraryListBody.addView(currentCard, new LinearLayout.LayoutParams(-1, -2));
+                    indexInCard = 0;
+                }
+                if (indexInCard > 0) currentCard.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+                currentCard.addView(buildRecordItemView(entry.title, entry.url,
+                    () -> navigateSaved(entry.url), () -> session.removeHistory(entry.url), true));
+                indexInCard++;
+            }
+        }
+    }
+
+    private boolean matchesQuery(String title, String url, String q) {
+        return (title != null && title.toLowerCase(Locale.ROOT).contains(q))
+            || (url != null && url.toLowerCase(Locale.ROOT).contains(q));
+    }
+
+    // ================= 3. 双行宽路径网络诊断页 =================
+    private View buildDiagnosticsPage() {
+        LinearLayout wrap = column();
+        wrap.setBackgroundColor(background);
+
+        LinearLayout fixedTop = column();
+        fixedTop.setPadding(dp(16), dp(10), dp(16), dp(6));
+
+        createSearchField(fixedTop, "筛选接口路径、URL 或状态码…", query -> {
+            diagnosticsQuery = query;
+            renderDiagnosticsPage();
+        });
+
+        diagnosticsCategoryBar = row();
+        diagnosticsCategoryBar.setPadding(dp(3), dp(3), dp(3), dp(3));
+        diagnosticsCategoryBar.setBackground(rounded(surface, line, 9));
+        LinearLayout.LayoutParams catLp = new LinearLayout.LayoutParams(-1, -2);
+        catLp.topMargin = dp(8);
+        fixedTop.addView(diagnosticsCategoryBar, catLp);
+
+        HorizontalScrollView filterScroll = new HorizontalScrollView(this);
+        filterScroll.setHorizontalScrollBarEnabled(false);
+        diagnosticsFilterBar = row();
+        filterScroll.addView(diagnosticsFilterBar, new HorizontalScrollView.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams flLp = new LinearLayout.LayoutParams(-1, -2);
+        flLp.topMargin = dp(8);
+        fixedTop.addView(filterScroll, flLp);
+
+        wrap.addView(fixedTop, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        diagnosticsListBody = column();
+        diagnosticsListBody.setPadding(dp(16), dp(4), dp(16), dp(24));
+        scroll.addView(diagnosticsListBody, new ScrollView.LayoutParams(-1, -2));
+        wrap.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        return wrap;
+    }
+
     private void renderDiagnosticsPage() {
-        if (session == null || diagnosticsPageBody == null) return;
-        diagnosticsPageBody.removeAllViews();
+        if (session == null || diagnosticsListBody == null) return;
+        cancelBodyAnimators();
+        lastDiagnosticsVersion = session.diagnosticsVersion();
         List<BrowserSession.DiagnosticEvent> allEvents = new ArrayList<>();
         for (BrowserSession.DiagnosticEvent event : session.diagnosticEvents()) {
             if ("request".equals(event.phase) && !"resource-cancelled".equals(event.status))
                 allEvents.add(event);
         }
-
         int requestCount = 0, responseCount = 0, errorCount = 0;
         for (BrowserSession.DiagnosticEvent event : allEvents) {
             if (event.failure) errorCount++;
@@ -566,58 +850,66 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             else requestCount++;
         }
 
-        LinearLayout categoryBar = row();
-        categoryBar.setPadding(dp(2), dp(4), dp(2), dp(4));
-        categoryBar.setBackground(rounded(surface, Color.TRANSPARENT, 6));
-        addDiagnosticsChip(categoryBar, "全部  " + allEvents.size(), "all");
-        addDiagnosticsChip(categoryBar, "请求  " + requestCount, "request");
-        addDiagnosticsChip(categoryBar, "响应  " + responseCount, "response");
-        addDiagnosticsChip(categoryBar, "错误  " + errorCount, "error");
-        diagnosticsPageBody.addView(categoryBar, new LinearLayout.LayoutParams(-1, -2));
+        diagnosticsCategoryBar.removeAllViews();
+        addDiagnosticsChip(diagnosticsCategoryBar, "全部 " + allEvents.size(), "all", false);
+        addDiagnosticsChip(diagnosticsCategoryBar, "响应 " + responseCount, "response", false);
+        addDiagnosticsChip(diagnosticsCategoryBar, (errorCount > 0 ? "● " : "") + "错误 " + errorCount, "error", errorCount > 0);
+        addDiagnosticsChip(diagnosticsCategoryBar, "请求 " + requestCount, "request", false);
 
-        LinearLayout filterBar = row();
-        filterBar.setPadding(0, 0, 0, dp(4));
-        addDiagnosticsFilterChip(filterBar, "全部", "all");
-        addDiagnosticsFilterChip(filterBar, "Fetch/XHR", "xhr");
-        addDiagnosticsFilterChip(filterBar, "CSS", "css");
-        addDiagnosticsFilterChip(filterBar, "JS", "js");
-        addDiagnosticsFilterChip(filterBar, "媒体", "media");
-        LinearLayout.LayoutParams filterBarParams = new LinearLayout.LayoutParams(-1, -2);
-        filterBarParams.topMargin = dp(8);
-        diagnosticsPageBody.addView(filterBar, filterBarParams);
+        diagnosticsFilterBar.removeAllViews();
+        addDiagnosticsFilterChip(diagnosticsFilterBar, "全部", "all");
+        addDiagnosticsFilterChip(diagnosticsFilterBar, "Fetch/XHR", "xhr");
+        addDiagnosticsFilterChip(diagnosticsFilterBar, "JS", "js");
+        addDiagnosticsFilterChip(diagnosticsFilterBar, "CSS", "css");
+        addDiagnosticsFilterChip(diagnosticsFilterBar, "媒体", "media");
 
+        diagnosticsListBody.removeAllViews();
         List<BrowserSession.DiagnosticEvent> events = new ArrayList<>();
         long maxDuration = 1L;
+        String q = diagnosticsQuery.trim().toLowerCase(Locale.ROOT);
         for (BrowserSession.DiagnosticEvent event : allEvents) {
-            if (!diagnosticsMatches(event)) continue;
+            if (!diagnosticsMatches(event, q)) continue;
             events.add(event);
             maxDuration = Math.max(maxDuration, event.durationMs);
         }
+        // 筛选或搜索后若原展开条目已不在当前列表中，立即解除展开态，避免后台新事件刷新被永久冻结。
+        if (expandedDiagnosticId != -1L) {
+            boolean stillVisible = false;
+            for (BrowserSession.DiagnosticEvent event : events) {
+                if (event.id == expandedDiagnosticId) {
+                    stillVisible = true;
+                    break;
+                }
+            }
+            if (!stillVisible) expandedDiagnosticId = -1L;
+        }
         if (events.isEmpty()) {
-            diagnosticsPageBody.addView(emptyState(
+            diagnosticsListBody.addView(emptyState(
                 allEvents.isEmpty() ? "暂无网页请求" : "当前筛选没有记录"));
             return;
         }
-        for (int index = events.size() - 1; index >= 0; index--) {
-            addDiagnosticsCard(events.get(index), maxDuration);
+        for (int i = events.size() - 1; i >= 0; i--) {
+            addDiagnosticsCard(events.get(i), maxDuration);
         }
     }
 
-    private void addDiagnosticsChip(LinearLayout container, String label, String category) {
+    private void addDiagnosticsChip(LinearLayout container, String label, String category, boolean highlightError) {
         boolean selected = diagnosticsCategory.equals(category);
         Button chip = textButton(label, () -> {
             diagnosticsCategory = category;
             renderDiagnosticsPage();
         });
-        chip.setTextSize(fontSize * .72f);
-        chip.setTextColor(selected ? onAccent() : foreground);
+        chip.setTextSize(fontSize * 0.78f);
+        chip.setTextColor(selected ? onAccent() : highlightError ? errFg : muted);
+        chip.setTypeface(null, Typeface.BOLD);
+        chip.setSingleLine(true);
+        chip.setEllipsize(TextUtils.TruncateAt.END);
         chip.setGravity(Gravity.CENTER);
         chip.setMinHeight(0);
         chip.setMinimumHeight(dp(30));
-        chip.setPadding(dp(5), 0, dp(5), 0);
-        chip.setBackground(rounded(selected ? accent : Color.TRANSPARENT,
-            selected ? accent : Color.TRANSPARENT, 6));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(30), 1);
+        chip.setPadding(dp(4), dp(4), dp(4), dp(4));
+        chip.setBackground(rounded(selected ? accent : Color.TRANSPARENT, Color.TRANSPARENT, 7));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
         params.leftMargin = dp(1);
         params.rightMargin = dp(1);
         container.addView(chip, params);
@@ -625,23 +917,26 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
 
     private void addDiagnosticsFilterChip(LinearLayout container, String label, String filter) {
         boolean selected = diagnosticsFilter.equals(filter);
-        Button chip = textButton(label,
-            () -> { diagnosticsFilter = filter; renderDiagnosticsPage(); });
-        chip.setTextSize(fontSize * .70f);
-        chip.setTextColor(selected ? accent : muted);
+        Button chip = textButton(label, () -> {
+            diagnosticsFilter = filter;
+            renderDiagnosticsPage();
+        });
+        chip.setTextSize(fontSize * 0.78f);
+        chip.setTextColor(selected ? accentTextColor : muted);
+        chip.setSingleLine(true);
         chip.setGravity(Gravity.CENTER);
         chip.setMinHeight(0);
         chip.setMinimumHeight(dp(28));
-        chip.setPadding(dp(4), 0, dp(4), 0);
-        chip.setBackground(rounded(selected ? accentWithAlpha(darkTheme() ? 45 : 20) : Color.TRANSPARENT,
-            selected ? accent : Color.TRANSPARENT, 6));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(28), 1);
-        params.leftMargin = dp(1);
-        params.rightMargin = dp(1);
+        chip.setMinimumWidth(0);
+        chip.setPadding(dp(10), dp(4), dp(10), dp(4));
+        chip.setBackground(rounded(selected ? accentSoftColor : Color.TRANSPARENT,
+            selected ? accent : line, 7));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+        params.rightMargin = dp(6);
         container.addView(chip, params);
     }
 
-    private boolean diagnosticsMatches(BrowserSession.DiagnosticEvent event) {
+    private boolean diagnosticsMatches(BrowserSession.DiagnosticEvent event, String q) {
         if ("error".equals(diagnosticsCategory) && !event.failure) return false;
         if ("request".equals(diagnosticsCategory) && (event.response || event.failure)) return false;
         if ("response".equals(diagnosticsCategory) && (!event.response || event.failure)) return false;
@@ -654,120 +949,184 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         if ("media".equals(diagnosticsFilter)
             && !("image".equals(type) || "img".equals(type) || "media".equals(type)
                 || "audio".equals(type) || "video".equals(type) || "font".equals(type))) return false;
+        if (!q.isEmpty()) {
+            String url = event.url == null ? "" : event.url.toLowerCase(Locale.ROOT);
+            String method = event.method == null ? "" : event.method.toLowerCase(Locale.ROOT);
+            String status = diagnosticStatus(event).toLowerCase(Locale.ROOT);
+            return url.contains(q) || method.contains(q) || status.contains(q);
+        }
         return true;
     }
 
     private void addDiagnosticsCard(BrowserSession.DiagnosticEvent event, long maxDuration) {
         LinearLayout card = column();
-        card.setPadding(dp(10), dp(8), dp(10), dp(8));
-        card.setBackground(rounded(surface, line, 12));
-        card.setOnClickListener(ignored -> {
-            haptics.perform(card, "haptic-click");
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        card.setBackground(rounded(cardColor, line, 12));
+        card.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
             expandedDiagnosticId = expandedDiagnosticId == event.id ? -1L : event.id;
             renderDiagnosticsPage();
         });
 
-        LinearLayout top = row();
-        TextView method = text(event.method == null || event.method.isEmpty() ? "GET" : event.method,
-            fontSize * .68f, onAccent());
+        // 第一行：全宽展示方法徽标 + 接口路径 + 折叠箭头（解决旧版单行 6 列把 URL 挤成 90dp 的痛点）
+        LinearLayout row1 = row();
+        String methodName = event.method == null || event.method.isEmpty() ? "GET" : event.method;
+        TextView method = text(methodName, fontSize * 0.72f, event.failure ? Color.WHITE : onAccent());
+        method.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        method.setSingleLine(true);
         method.setGravity(Gravity.CENTER);
-        method.setTypeface(null, Typeface.BOLD);
-        method.setBackground(rounded(accent, Color.TRANSPARENT, 6));
-        top.addView(method, new LinearLayout.LayoutParams(dp(42), dp(26)));
+        method.setMinimumHeight(dp(22));
+        method.setPadding(dp(6), dp(2), dp(6), dp(2));
+        method.setBackground(rounded(event.failure ? errSolid : accent, Color.TRANSPARENT, 5));
+        row1.addView(method, new LinearLayout.LayoutParams(-2, -2));
 
-        LinearLayout address = column();
-        TextView url = text(shortUrl(event.url), fontSize * .78f, foreground);
-        url.setSingleLine(true);
-        url.setEllipsize(TextUtils.TruncateAt.END);
-        TextView type = text(resourceTypeLabel(event.resourceType), fontSize * .66f, muted);
-        address.addView(url, new LinearLayout.LayoutParams(-1, -2));
-        address.addView(type, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout.LayoutParams addressParams = new LinearLayout.LayoutParams(0, -2, 1);
-        addressParams.leftMargin = dp(8);
-        top.addView(address, addressParams);
+        TextView pathView = text(urlPathDisplay(event.url), fontSize * 0.85f, foreground);
+        pathView.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        pathView.setSingleLine(true);
+        pathView.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams pathLp = new LinearLayout.LayoutParams(0, -2, 1);
+        pathLp.leftMargin = dp(8);
+        row1.addView(pathView, pathLp);
 
-        TextView status = text(diagnosticStatus(event), fontSize * .66f,
-            diagnosticStatusColor(event, true));
-        status.setGravity(Gravity.CENTER);
-        status.setPadding(0, 0, 0, 0);
-        status.setBackground(rounded(diagnosticStatusColor(event, false),
-            diagnosticStatusColor(event, false), 10));
-        top.addView(status, new LinearLayout.LayoutParams(dp(48), dp(24)));
-        TextView duration = text(durationLabel(event.durationMs), fontSize * .62f, muted);
-        duration.setGravity(Gravity.CENTER);
-        duration.setSingleLine(true);
-        top.addView(duration, new LinearLayout.LayoutParams(dp(56), dp(26)));
-        TextView size = text(sizeLabel(event.sizeBytes), fontSize * .62f, muted);
-        size.setGravity(Gravity.CENTER);
-        size.setSingleLine(true);
-        top.addView(size, new LinearLayout.LayoutParams(dp(48), dp(26)));
-        ImageView arrow = new ImageView(this);
-        arrow.setImageResource(R.drawable.ic_chevron_down);
-        arrow.setImageTintList(ColorStateList.valueOf(muted));
+        ImageView arrow = tintedIcon(R.drawable.ic_chevron_down, muted);
         arrow.setRotation(expandedDiagnosticId == event.id ? 180f : 0f);
-        arrow.setScaleType(ImageView.ScaleType.CENTER);
         arrow.setContentDescription(expandedDiagnosticId == event.id ? "收起请求详情" : "展开请求详情");
-        top.addView(arrow, new LinearLayout.LayoutParams(dp(24), dp(26)));
-        card.addView(top, new LinearLayout.LayoutParams(-1, -2));
+        row1.addView(arrow, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        card.addView(row1, new LinearLayout.LayoutParams(-1, -2));
 
+        // 第二行：状态胶囊 + 类型 + Host + 耗时 + 体积
+        LinearLayout row2 = row();
+        TextView status = text(diagnosticStatus(event), fontSize * 0.72f, diagnosticStatusColor(event, true));
+        status.setTypeface(null, Typeface.BOLD);
+        status.setSingleLine(true);
+        status.setGravity(Gravity.CENTER);
+        status.setMinimumHeight(dp(20));
+        status.setPadding(dp(7), dp(2), dp(7), dp(2));
+        status.setBackground(rounded(diagnosticStatusColor(event, false), Color.TRANSPARENT, 10));
+        row2.addView(status, new LinearLayout.LayoutParams(-2, -2));
+
+        TextView typeView = text(resourceTypeLabel(event.resourceType), fontSize * 0.74f, muted);
+        LinearLayout.LayoutParams typeLp = new LinearLayout.LayoutParams(-2, -2);
+        typeLp.leftMargin = dp(7);
+        row2.addView(typeView, typeLp);
+
+        TextView hostView = text(hostDisplay(event.url), fontSize * 0.74f, muted);
+        hostView.setSingleLine(true);
+        hostView.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams hostLp = new LinearLayout.LayoutParams(0, -2, 1);
+        hostLp.leftMargin = dp(7);
+        row2.addView(hostView, hostLp);
+
+        TextView durView = text(durationLabel(event.durationMs), fontSize * 0.72f, muted);
+        durView.setTypeface(Typeface.MONOSPACE);
+        LinearLayout.LayoutParams durLp = new LinearLayout.LayoutParams(-2, -2);
+        durLp.leftMargin = dp(6);
+        row2.addView(durView, durLp);
+
+        TextView sizeView = text(sizeLabel(event.sizeBytes), fontSize * 0.72f, muted);
+        sizeView.setTypeface(Typeface.MONOSPACE);
+        LinearLayout.LayoutParams sizeLp = new LinearLayout.LayoutParams(-2, -2);
+        sizeLp.leftMargin = dp(6);
+        row2.addView(sizeView, sizeLp);
+
+        LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(-1, -2);
+        r2Lp.topMargin = dp(7);
+        card.addView(row2, r2Lp);
+
+        // 第三行：3dp 耗时占比条
         LinearLayout bar = row();
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackground(rounded(line, Color.TRANSPARENT, 3));
-        float ratio = event.durationMs <= 0 ? .08f
-            : Math.max(.08f, Math.min(1f, event.durationMs / (float) Math.max(1L, maxDuration)));
-        View progress = new View(this);
-        progress.setBackground(rounded(diagnosticStatusColor(event, false),
-            Color.TRANSPARENT, 3));
-        bar.addView(progress, new LinearLayout.LayoutParams(0, dp(4), ratio));
-        View remaining = new View(this);
-        bar.addView(remaining, new LinearLayout.LayoutParams(0, dp(4), 1f - ratio));
-        LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(-1, dp(4));
-        barParams.topMargin = dp(5);
-        card.addView(bar, barParams);
+        bar.setBackground(rounded(line, Color.TRANSPARENT, 2));
+        float ratio = event.durationMs <= 0 ? 0.08f
+            : Math.max(0.08f, Math.min(1f, event.durationMs / (float) Math.max(1L, maxDuration)));
+        View barFill = new View(this);
+        barFill.setBackground(rounded(diagnosticBarColor(event), Color.TRANSPARENT, 2));
+        bar.addView(barFill, new LinearLayout.LayoutParams(0, dp(3), ratio));
+        bar.addView(new View(this), new LinearLayout.LayoutParams(0, dp(3), 1f - ratio));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(-1, dp(3));
+        barLp.topMargin = dp(7);
+        card.addView(bar, barLp);
 
         if (expandedDiagnosticId == event.id) {
             LinearLayout details = column();
-            details.setPadding(dp(10), dp(8), dp(10), dp(8));
-            int detailBackground = event.failure
-                ? darkTheme() ? Color.argb(32, 216, 55, 65) : Color.rgb(255, 240, 241) : surface;
-            int detailLine = event.failure
-                ? darkTheme() ? Color.argb(100, 216, 55, 65) : Color.rgb(255, 218, 220) : line;
-            details.setBackground(rounded(detailBackground, detailLine, 9));
+            details.setPadding(dp(10), dp(10), dp(10), dp(10));
+            details.setBackground(rounded(event.failure ? errBoxBg : surface,
+                event.failure ? errBoxLine : line, 9));
+            details.setOnClickListener(ignored -> { /* 防止点击详情区误收起卡片 */ });
+
+            LinearLayout detailHead = row();
             TextView title = text(event.failure
-                ? "!  " + (event.detail.isEmpty() ? "请求失败" : event.detail)
-                : "请求详情", fontSize * .76f,
-                event.failure ? diagnosticStatusColor(event, true) : foreground);
+                ? "!  " + (event.detail.isEmpty() ? "请求失败" : event.detail) : "请求详情",
+                fontSize * 0.84f, event.failure ? errFg : foreground);
             title.setTypeface(null, Typeface.BOLD);
-            details.addView(title);
-            addDiagnosticDetail(details, "请求 URL", event.url);
-            addDiagnosticDetail(details, "请求方法", event.method);
+            detailHead.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+            TextView timeView = text(new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(event.timeMs),
+                fontSize * 0.72f, muted);
+            detailHead.addView(timeView, new LinearLayout.LayoutParams(-2, -2));
+            details.addView(detailHead, new LinearLayout.LayoutParams(-1, -2));
+
+            // 快捷复制条：复制 URL / 复制 cURL / 复制报文（窄屏或大字号横向滚动防裁切）
+            HorizontalScrollView copyScroll = new HorizontalScrollView(this);
+            copyScroll.setHorizontalScrollBarEnabled(false);
+            LinearLayout copyBar = row();
+            copyBar.addView(miniActionButton(R.drawable.browser_copy, "复制 URL",
+                () -> copyToClipboard("请求 URL", event.url, false, "已复制请求 URL")));
+            LinearLayout.LayoutParams curlLp = new LinearLayout.LayoutParams(-2, -2);
+            curlLp.leftMargin = dp(6);
+            copyBar.addView(miniActionButton(R.drawable.browser_copy, "复制 cURL",
+                () -> copyToClipboard("cURL 命令",
+                    BrowserAddressHelper.buildCurlCommand(event.method, event.url, event.requestBody),
+                    false, "已复制 cURL 命令")), curlLp);
+            if (supportsDiagnosticBodies(event)) {
+                LinearLayout.LayoutParams bodyCopyLp = new LinearLayout.LayoutParams(-2, -2);
+                bodyCopyLp.leftMargin = dp(6);
+                copyBar.addView(miniActionButton(R.drawable.browser_copy, "复制报文", () -> {
+                    boolean showResp = diagnosticBodyPages.getOrDefault(event.id, 1) == 1;
+                    String contentText = showResp ? event.responseBody : event.requestBody;
+                    if (contentText == null || contentText.isEmpty()) {
+                        Toast.makeText(this, showResp ? "暂无接收数据" : "暂无请求数据", Toast.LENGTH_SHORT).show();
+                    } else {
+                        copyToClipboard("请求报文", formatDiagnosticBody(contentText, showResp ? event.responseMime : ""),
+                            false, "已复制当前报文");
+                    }
+                }), bodyCopyLp);
+            }
+            copyScroll.addView(copyBar, new HorizontalScrollView.LayoutParams(-2, -2));
+            LinearLayout.LayoutParams cbLp = new LinearLayout.LayoutParams(-1, -2);
+            cbLp.topMargin = dp(8);
+            cbLp.bottomMargin = dp(6);
+            details.addView(copyScroll, cbLp);
+
+            addDiagnosticDetail(details, "完整 URL", event.url);
+            addDiagnosticDetail(details, "请求方法", methodName);
             addDiagnosticDetail(details, "资源类型", resourceTypeLabel(event.resourceType));
             addDiagnosticDetail(details, "状态", diagnosticStatus(event));
-            if (event.failure) addDiagnosticDetail(details, "错误类型", event.status.isEmpty()
-                ? "network" : event.status);
+            if (event.failure) addDiagnosticDetail(details, "错误类型", event.status.isEmpty() ? "network" : event.status);
             addDiagnosticDetail(details, "发生时间",
-                new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
-                    .format(event.timeMs));
-            if (event.failure) addDiagnosticDetail(details, "重试建议", "检查网络连接后重试");
+                new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(event.timeMs));
+            if (event.failure) addDiagnosticDetail(details, "重试建议", "检查电脑端上游服务或端口监听后重试");
             if (!event.headers.isEmpty()) addDiagnosticDetail(details, "请求头", event.headers);
             if (supportsDiagnosticBodies(event)) addDiagnosticBodyPager(details, event);
-            card.addView(details, new LinearLayout.LayoutParams(-1, -2));
+
+            LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(-1, -2);
+            dLp.topMargin = dp(8);
+            card.addView(details, dLp);
         }
 
         LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
-        layout.topMargin = dp(4);
-        diagnosticsPageBody.addView(card, layout);
+        layout.topMargin = dp(8);
+        diagnosticsListBody.addView(card, layout);
     }
 
     private void addDiagnosticDetail(LinearLayout container, String label, String value) {
-        LinearLayout line = row();
-        line.addView(text(label, fontSize * .66f, muted),
-            new LinearLayout.LayoutParams(dp(72), -2));
-        TextView content = text(value == null ? "" : value, fontSize * .66f, foreground);
-        content.setSingleLine(true);
-        content.setEllipsize(TextUtils.TruncateAt.END);
-        line.addView(content, new LinearLayout.LayoutParams(0, -2, 1));
-        container.addView(line, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout lineRow = row();
+        lineRow.setGravity(Gravity.TOP);
+        lineRow.addView(text(label, fontSize * 0.74f, muted), new LinearLayout.LayoutParams(dp(68), -2));
+        TextView contentView = text(value == null ? "" : value, fontSize * 0.74f, foreground);
+        contentView.setTextIsSelectable(true);
+        lineRow.addView(contentView, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(3);
+        container.addView(lineRow, lp);
     }
 
     private void addDiagnosticBodyPager(LinearLayout container, BrowserSession.DiagnosticEvent event) {
@@ -788,25 +1147,25 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
                 requestIndicator, responseIndicator, event.id, true, true));
         LinearLayout tabs = row();
         tabs.addView(requestTab);
-        LinearLayout.LayoutParams responseTabParams = new LinearLayout.LayoutParams(-2, -2);
-        responseTabParams.leftMargin = dp(16);
-        tabs.addView(responseTab, responseTabParams);
-        LinearLayout.LayoutParams tabsParams = new LinearLayout.LayoutParams(-1, -2);
-        tabsParams.topMargin = dp(6);
-        container.addView(tabs, tabsParams);
-        LinearLayout.LayoutParams bodyParams = new LinearLayout.LayoutParams(-1, -2);
-        bodyParams.topMargin = dp(4);
-        container.addView(body, bodyParams);
+        LinearLayout.LayoutParams rTabLp = new LinearLayout.LayoutParams(-2, -2);
+        rTabLp.leftMargin = dp(16);
+        tabs.addView(responseTab, rTabLp);
+        LinearLayout.LayoutParams tabsLp = new LinearLayout.LayoutParams(-1, -2);
+        tabsLp.topMargin = dp(6);
+        container.addView(tabs, tabsLp);
+        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(-1, -2);
+        bodyLp.topMargin = dp(4);
+        container.addView(body, bodyLp);
         selectDiagnosticBody(body, requestPage, responsePage, requestLabel, responseLabel,
-            requestIndicator, responseIndicator, event.id, diagnosticBodyPages.getOrDefault(event.id, 0) == 1, false);
+            requestIndicator, responseIndicator, event.id, diagnosticBodyPages.getOrDefault(event.id, 1) == 1, false);
     }
 
     private void selectDiagnosticBody(LinearLayout body, HorizontalScrollView requestPage,
         HorizontalScrollView responsePage, TextView requestLabel, TextView responseLabel,
         View requestIndicator, View responseIndicator, long eventId, boolean response, boolean animate) {
         diagnosticBodyPages.put(eventId, response ? 1 : 0);
-        requestLabel.setTextColor(response ? muted : accent);
-        responseLabel.setTextColor(response ? accent : muted);
+        requestLabel.setTextColor(response ? muted : accentTextColor);
+        responseLabel.setTextColor(response ? accentTextColor : muted);
         requestIndicator.setBackgroundColor(response ? Color.TRANSPARENT : accent);
         responseIndicator.setBackgroundColor(response ? accent : Color.TRANSPARENT);
         HorizontalScrollView showing = response ? responsePage : requestPage;
@@ -829,13 +1188,21 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         params.height = Math.max(0, start);
         body.setLayoutParams(params);
         ValueAnimator animator = ValueAnimator.ofInt(Math.max(0, start), target);
-        animator.setDuration(240L);
+        animator.setDuration(220L);
         animator.addUpdateListener(animation -> {
             params.height = (Integer) animation.getAnimatedValue();
             body.setLayoutParams(params);
         });
         animator.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override public void onAnimationCancel(android.animation.Animator animation) {
+                activeBodyAnimators.remove(animator);
+                if (body.getTag() != animator) return;
+                body.setTag(null);
+                params.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                body.setLayoutParams(params);
+            }
             @Override public void onAnimationEnd(android.animation.Animator animation) {
+                activeBodyAnimators.remove(animator);
                 if (body.getTag() != animator) return;
                 body.setTag(null);
                 params.height = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -843,14 +1210,16 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             }
         });
         body.setTag(animator);
+        activeBodyAnimators.add(animator);
         animator.start();
     }
 
     private TextView diagnosticBodyLabel(String label) {
-        TextView view = text(label, fontSize * .68f, muted);
+        TextView view = text(label, fontSize * 0.76f, muted);
+        view.setTypeface(null, Typeface.BOLD);
         view.setGravity(Gravity.CENTER);
         view.setMinHeight(dp(28));
-        view.setPadding(dp(8), dp(2), dp(8), dp(2));
+        view.setPadding(dp(4), dp(2), dp(4), dp(2));
         return view;
     }
 
@@ -858,8 +1227,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         LinearLayout tab = column();
         tab.addView(label, new LinearLayout.LayoutParams(-2, -2));
         tab.addView(indicator, new LinearLayout.LayoutParams(-1, dp(2)));
-        tab.setOnClickListener(ignored -> {
-            haptics.perform(tab, "haptic-click");
+        tab.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
             action.run();
         });
         return tab;
@@ -872,23 +1241,22 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     }
 
     private HorizontalScrollView diagnosticBodyPage(String value, String mime, String empty) {
-        String text = value == null || value.isEmpty() ? empty : formatDiagnosticBody(value, mime);
+        String textVal = value == null || value.isEmpty() ? empty : formatDiagnosticBody(value, mime);
         HorizontalScrollView scroll = new HorizontalScrollView(this);
         scroll.setFillViewport(true);
         scroll.setHorizontalScrollBarEnabled(true);
         scroll.setVerticalScrollBarEnabled(false);
-        TextView content = text(text, fontSize * .68f, value == null || value.isEmpty() ? muted : foreground);
-        content.setTypeface(Typeface.MONOSPACE);
-        content.setTextIsSelectable(true);
-        content.setSingleLine(false);
-        content.setHorizontallyScrolling(true);
-        content.setMaxLines(Integer.MAX_VALUE);
-        content.setEllipsize(null);
-        content.setIncludeFontPadding(false);
-        content.setMinimumHeight(dp(72));
-        content.setPadding(dp(8), dp(8), dp(8), dp(8));
-        content.setBackground(rounded(background, line, 6));
-        scroll.addView(content, new HorizontalScrollView.LayoutParams(-2, -2));
+        TextView contentView = text(textVal, fontSize * 0.74f, value == null || value.isEmpty() ? muted : foreground);
+        contentView.setTypeface(Typeface.MONOSPACE);
+        contentView.setTextIsSelectable(true);
+        contentView.setSingleLine(false);
+        contentView.setHorizontallyScrolling(true);
+        contentView.setMaxLines(Integer.MAX_VALUE);
+        contentView.setIncludeFontPadding(false);
+        contentView.setMinimumHeight(dp(72));
+        contentView.setPadding(dp(8), dp(8), dp(8), dp(8));
+        contentView.setBackground(rounded(background, line, 7));
+        scroll.addView(contentView, new HorizontalScrollView.LayoutParams(-2, -2));
         return scroll;
     }
 
@@ -900,242 +1268,1019 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             || trimmed.startsWith("{") || trimmed.startsWith("[");
         if (!json) return value;
         try {
-            Object parsed = new JSONTokener(trimmed).nextValue();
+            JSONTokener tokener = new JSONTokener(trimmed);
+            Object parsed = tokener.nextValue();
+            // 若解析首段 JSON 后仍有未消费字符（如 NDJSON 多段报文或尾部注释），保留完整原文不截断。
+            if (tokener.more()) return value;
             if (parsed instanceof JSONObject) return ((JSONObject) parsed).toString(2);
             if (parsed instanceof JSONArray) return ((JSONArray) parsed).toString(2);
         } catch (JSONException | RuntimeException ignored) { }
         return value;
     }
 
-    private String diagnosticStatus(BrowserSession.DiagnosticEvent event) {
-        if (event.failure) return event.statusCode > 0 ? String.valueOf(event.statusCode) : "失败";
-        if (event.statusCode > 0) return String.valueOf(event.statusCode);
-        // 页面结束不能证明请求成功；缺少真实状态时显示中性的“未确认”，与会话采集规则一致。
-        if ("未确认".equals(event.status)) return "未确认";
-        return event.response ? "完成" : "请求";
+    // ================= 4. 分组卡片设置页 =================
+    private View buildSettingsPage() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(background);
+
+        LinearLayout body = column();
+        body.setPadding(dp(16), dp(14), dp(16), dp(28));
+        scroll.addView(body, new ScrollView.LayoutParams(-1, -2));
+
+        body.addView(settingsGroupLabel("网络访问", 0));
+        LinearLayout netCard = settingsCard();
+        LinearLayout routeRow = row();
+        routeRow.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout routeText = column();
+        routeText.addView(text("请求通道", fontSize, foreground));
+        TextView routeSub = text("通过已连接电脑的本地网络转发请求", fontSize * 0.80f, muted);
+        routeText.addView(routeSub);
+        routeRow.addView(routeText, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout routeRight = row();
+        View okDot = new View(this);
+        okDot.setBackground(rounded(okFg, Color.TRANSPARENT, 4));
+        routeRight.addView(okDot, new LinearLayout.LayoutParams(dp(7), dp(7)));
+        TextView routeVal = text("电脑端网络", fontSize * 0.88f, muted);
+        LinearLayout.LayoutParams rvLp = new LinearLayout.LayoutParams(-2, -2);
+        rvLp.leftMargin = dp(6);
+        routeRight.addView(routeVal, rvLp);
+        routeRow.addView(routeRight, new LinearLayout.LayoutParams(-2, -2));
+        netCard.addView(routeRow, new LinearLayout.LayoutParams(-1, -2));
+        body.addView(netCard, marginTop(8));
+
+        body.addView(settingsGroupLabel("网站显示方式（UA）", 16));
+        LinearLayout uaCard = settingsCard();
+        LinearLayout uaHead = column();
+        uaHead.setPadding(dp(14), dp(12), dp(14), dp(8));
+        uaHead.addView(text("浏览器标识", fontSize, foreground));
+        uaHead.addView(text("切换后自动刷新网页，也可在底栏「更多」一键直切", fontSize * 0.80f, muted));
+        uaCard.addView(uaHead, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout uaSeg = buildUaSegmentedControl(settingsUaButtons, false);
+        LinearLayout.LayoutParams uaSegLp = new LinearLayout.LayoutParams(-1, -2);
+        uaSegLp.setMargins(dp(14), 0, dp(14), dp(12));
+        uaCard.addView(uaSeg, uaSegLp);
+        body.addView(uaCard, marginTop(8));
+
+        body.addView(settingsGroupLabel("隐私与凭据", 16));
+        LinearLayout privCard = settingsCard();
+        LinearLayout switchRow = row();
+        switchRow.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout swText = column();
+        swText.addView(text("记录账号密码", fontSize, foreground));
+        swText.addView(text("仅保存在当前服务来源下，方便内网重复登录", fontSize * 0.80f, muted));
+        switchRow.addView(swText, new LinearLayout.LayoutParams(0, -2, 1));
+        credentialRecordingSwitch = new Switch(this);
+        credentialRecordingSwitch.setContentDescription("记录账号密码");
+        credentialRecordingSwitch.setThumbTintList(new ColorStateList(
+            new int[][]{{android.R.attr.state_checked}, {}}, new int[]{onAccent(), muted}));
+        credentialRecordingSwitch.setTrackTintList(new ColorStateList(
+            new int[][]{{android.R.attr.state_checked}, {}}, new int[]{accent, line}));
+        credentialRecordingSwitch.setOnCheckedChangeListener((view, checked) -> {
+            if (credentialSwitchSyncing || !ready || session == null) return;
+            try { session.setCredentialRecordingEnabled(checked); }
+            catch (RuntimeException failure) {
+                Toast.makeText(this, failure.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+            renderSettings();
+        });
+        switchRow.addView(credentialRecordingSwitch, new LinearLayout.LayoutParams(-2, -2));
+        privCard.addView(switchRow, new LinearLayout.LayoutParams(-1, -2));
+        privCard.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+
+        LinearLayout credentialsEntryRow = row();
+        credentialsEntryRow.setPadding(dp(14), dp(12), dp(12), dp(12));
+        credentialsEntryRow.setBackground(ripple());
+        credentialsEntryRow.setOnClickListener(v -> {
+            if (!ready) return;
+            haptics.perform(v, "haptic-click");
+            openCredentialsPage(true);
+        });
+        LinearLayout credText = column();
+        credText.addView(text("账号密码记录", fontSize, foreground));
+        credText.addView(text("查看、一键复制或删除已保存的登录凭据", fontSize * 0.80f, muted));
+        credentialsEntryRow.addView(credText, new LinearLayout.LayoutParams(0, -2, 1));
+        credentialsCountText = text("0 条", fontSize * 0.88f, muted);
+        credentialsEntryRow.addView(credentialsCountText, new LinearLayout.LayoutParams(-2, -2));
+        ImageView chevronRight = tintedIcon(R.drawable.browser_chevron_right, muted);
+        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        crLp.leftMargin = dp(4);
+        credentialsEntryRow.addView(chevronRight, crLp);
+        privCard.addView(credentialsEntryRow, new LinearLayout.LayoutParams(-1, -2));
+        body.addView(privCard, marginTop(8));
+
+        credentialErrorValue = text("", fontSize * 0.80f, errFg);
+        credentialErrorValue.setPadding(dp(4), dp(8), dp(4), 0);
+        credentialErrorValue.setVisibility(View.GONE);
+        body.addView(credentialErrorValue, new LinearLayout.LayoutParams(-1, -2));
+        return scroll;
     }
 
-    private int diagnosticStatusColor(BrowserSession.DiagnosticEvent event, boolean textColor) {
-        if (event.failure) return textColor
-            ? darkTheme() ? Color.rgb(255, 125, 130) : Color.rgb(216, 55, 65)
-            : darkTheme() ? Color.argb(55, 216, 55, 65) : Color.rgb(255, 210, 214);
-        if ("未确认".equals(event.status) || event.statusCode >= 300 && event.statusCode < 400)
-            return textColor ? muted : darkTheme() ? Color.argb(60, 113, 113, 113) : Color.rgb(235, 237, 241);
-        if (event.response) return textColor
-            ? darkTheme() ? Color.rgb(80, 210, 140) : Color.rgb(35, 160, 91)
-            : darkTheme() ? Color.argb(55, 35, 160, 91) : Color.rgb(205, 242, 216);
-        return textColor ? accent : accentWithAlpha(darkTheme() ? 55 : 32);
+    private LinearLayout buildUaSegmentedControl(Button[] targetButtons, boolean closeSheetOnPick) {
+        LinearLayout seg = row();
+        seg.setPadding(dp(3), dp(3), dp(3), dp(3));
+        seg.setBackground(rounded(surface, line, 9));
+        String[] labels = {"手机版", "电脑版", "iPhone"};
+        String[] modes = {BrowserPreferences.UA_ANDROID, BrowserPreferences.UA_DESKTOP, BrowserPreferences.UA_IPHONE};
+        for (int i = 0; i < 3; i++) {
+            final String mode = modes[i];
+            final String label = labels[i];
+            Button btn = textButton(label, () -> {
+                if (!ready || session == null) return;
+                if (closeSheetOnPick) closeBottomSheet();
+                try {
+                    session.saveUserAgentMode(mode, () -> {
+                        renderSettings();
+                        render();
+                        Toast.makeText(this, "已切换为" + label, Toast.LENGTH_SHORT).show();
+                    });
+                } catch (RuntimeException failure) {
+                    Toast.makeText(this, failure.getMessage(), Toast.LENGTH_SHORT).show();
+                }
+            });
+            btn.setTextSize(fontSize * 0.86f);
+            btn.setTypeface(null, Typeface.BOLD);
+            btn.setSingleLine(true);
+            btn.setEllipsize(TextUtils.TruncateAt.END);
+            btn.setMinHeight(0);
+            btn.setMinimumHeight(dp(32));
+            btn.setMinimumWidth(0);
+            btn.setPadding(dp(4), dp(5), dp(4), dp(5));
+            targetButtons[i] = btn;
+            seg.addView(btn, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        return seg;
     }
 
-    private int accentWithAlpha(int alpha) {
-        return Color.argb(alpha, Color.red(accent), Color.green(accent), Color.blue(accent));
-    }
-
-    private int onAccent() {
-        double brightness = Color.red(accent) * .299 + Color.green(accent) * .587 + Color.blue(accent) * .114;
-        return brightness > 150 ? Color.rgb(23, 23, 23) : Color.WHITE;
-    }
-
-    private String resourceTypeLabel(String value) {
-        if ("stylesheets".equals(value)) return "stylesheets";
-        if ("document".equals(value)) return "document";
-        if ("script".equals(value)) return "script";
-        if ("xhr".equals(value)) return "xhr";
-        if ("image".equals(value)) return "image";
-        if ("font".equals(value)) return "font";
-        return value == null || value.isEmpty() ? "resource" : value;
-    }
-
-    private String durationLabel(long durationMs) {
-        if (durationMs <= 0) return "--";
-        if (durationMs < 1000) return durationMs + "ms";
-        if (durationMs < 60_000) return compactDecimal(durationMs / 1000d) + "s";
-        if (durationMs < 3_600_000) return compactDecimal(durationMs / 60_000d) + "m";
-        return compactDecimal(durationMs / 3_600_000d) + "h";
-    }
-
-    private String compactDecimal(double value) {
-        if (value >= 100) return String.format(Locale.ROOT, "%.0f", value);
-        if (value >= 10) return String.format(Locale.ROOT, "%.1f", value)
-            .replaceAll("\\.0$", "");
-        return String.format(Locale.ROOT, "%.1f", value)
-            .replaceAll("\\.0$", "");
-    }
-
-    private String sizeLabel(long sizeBytes) {
-        if (sizeBytes <= 0) return "0 B";
-        if (sizeBytes < 1024) return sizeBytes + " B";
-        if (sizeBytes < 1024 * 1024) return String.format(Locale.getDefault(), "%.1f KB",
-            sizeBytes / 1024f);
-        return String.format(Locale.getDefault(), "%.1f MB", sizeBytes / (1024f * 1024f));
-    }
-
-    private String shortUrl(String value) {
-        if (value == null) return "";
-        return value.length() > 100 ? value.substring(0, 97) + "..." : value;
+    private void syncUaButtons(Button[] buttons, String current) {
+        String[] modes = {BrowserPreferences.UA_ANDROID, BrowserPreferences.UA_DESKTOP, BrowserPreferences.UA_IPHONE};
+        for (int i = 0; i < 3; i++) {
+            if (buttons[i] == null) continue;
+            boolean selected = modes[i].equals(current);
+            buttons[i].setTextColor(selected ? onAccent() : muted);
+            buttons[i].setBackground(rounded(selected ? accent : Color.TRANSPARENT, Color.TRANSPARENT, 7));
+        }
     }
 
     private void renderSettings() {
         if (session == null) return;
-        String selectedUserAgent = userAgentLabel(session.userAgentMode());
-        userAgentValue.setText(selectedUserAgent);
-        userAgentRow.setContentDescription("浏览器标识（UA），当前为" + selectedUserAgent);
+        String currentUa = session.userAgentMode();
+        syncUaButtons(settingsUaButtons, currentUa);
+        syncUaButtons(sheetUaButtons, currentUa);
+        if (sheetUaCurrentView != null) sheetUaCurrentView.setText("当前：" + userAgentLabel(currentUa));
         credentialSwitchSyncing = true;
         credentialRecordingSwitch.setChecked(session.credentialRecordingEnabled());
         credentialSwitchSyncing = false;
-        try { credentialsButton.setText("账号密码记录（" + session.credentials().size() + "）"); }
-        catch (RuntimeException failure) { credentialsButton.setText("账号密码记录（读取失败）"); }
+        try { credentialsCountText.setText(session.credentialCount() + " 条"); }
+        catch (RuntimeException failure) { credentialsCountText.setText("读取失败"); }
         String credentialError = session.credentialError();
         credentialErrorValue.setText(credentialError);
         credentialErrorValue.setVisibility(credentialError.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
-    private void showUserAgentMenu() {
-        if (!ready || session == null || userAgentRow == null) return;
-        dismissUserAgentMenu();
-        haptics.perform(userAgentRow, "haptic-click");
-        userAgentArrow.setRotation(180f);
-        String current = session.userAgentMode();
-        LinearLayout menuBody = column();
-        menuBody.setPadding(dp(4), dp(4), dp(4), dp(4));
-        menuBody.setBackground(rounded(background, line, 12));
+    // ================= 5. 一键复制账号密码页 =================
+    private View buildCredentialsPage() {
+        LinearLayout wrap = column();
+        wrap.setBackgroundColor(background);
 
-        addUserAgentMenuItem(menuBody, "手机版", BrowserPreferences.UA_ANDROID, current);
-        addUserAgentMenuItem(menuBody, "电脑版", BrowserPreferences.UA_DESKTOP, current);
-        addUserAgentMenuItem(menuBody, "iPhone", BrowserPreferences.UA_IPHONE, current);
+        LinearLayout fixedTop = column();
+        fixedTop.setPadding(dp(16), dp(12), dp(16), dp(8));
+        createSearchField(fixedTop, "搜索来源域名、账号或子账号…", query -> {
+            credentialsQuery = query;
+            renderCredentialsPage();
+        });
+        wrap.addView(fixedTop, new LinearLayout.LayoutParams(-1, -2));
 
-        int maxWidth = Math.max(dp(168), userAgentRow.getWidth() - dp(24));
-        int menuWidth = Math.min(dp(220), maxWidth);
-        userAgentPopup = new PopupWindow(menuBody, menuWidth, ViewGroup.LayoutParams.WRAP_CONTENT, true);
-        userAgentPopup.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
-        userAgentPopup.setOutsideTouchable(true);
-        userAgentPopup.setClippingEnabled(true);
-        userAgentPopup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
-        if (Build.VERSION.SDK_INT >= 21) userAgentPopup.setElevation(dp(8));
-        userAgentPopup.setOnDismissListener(this::dismissedUserAgentMenu);
-        userAgentPopup.showAsDropDown(userAgentRow, dp(0), dp(4), Gravity.END);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        credentialsListBody = column();
+        credentialsListBody.setPadding(dp(16), dp(4), dp(16), dp(24));
+        scroll.addView(credentialsListBody, new ScrollView.LayoutParams(-1, -2));
+        wrap.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        return wrap;
     }
 
-    private void addUserAgentMenuItem(LinearLayout menuBody, String label, String mode, String current) {
-        LinearLayout item = row();
-        item.setMinimumHeight(dp(42));
-        item.setPadding(dp(12), dp(4), dp(8), dp(4));
-        item.setBackground(ripple());
-        item.setContentDescription(label + (mode.equals(current) ? "，当前已选择" : ""));
-        item.setOnClickListener(ignored -> {
-            haptics.perform(item, "haptic-click");
-            dismissUserAgentMenu();
-            setUserAgentMode(mode);
+    private void renderCredentialsPage() {
+        if (session == null || credentialsListBody == null) return;
+        lastCredentialsVersion = session.credentialsVersion();
+        lastCredentialsQuery = credentialsQuery;
+        String credentialError = session.credentialError();
+        lastCredentialError = credentialError;
+        credentialsListBody.removeAllViews();
+        if (!credentialError.isEmpty()) {
+            TextView warning = text(credentialError, fontSize * 0.82f, errFg);
+            warning.setPadding(0, 0, 0, dp(10));
+            credentialsListBody.addView(warning);
+        }
+        List<BrowserCredentialStore.Entry> entries;
+        try { entries = session.credentials(); }
+        catch (RuntimeException failure) {
+            credentialsListBody.addView(emptyState(failure.getMessage()));
+            return;
+        }
+        String q = credentialsQuery.trim().toLowerCase(Locale.ROOT);
+        List<BrowserCredentialStore.Entry> filtered = new ArrayList<>();
+        for (BrowserCredentialStore.Entry e : entries) {
+            if (q.isEmpty() || (e.origin != null && e.origin.toLowerCase(Locale.ROOT).contains(q))
+                || (e.username != null && e.username.toLowerCase(Locale.ROOT).contains(q))
+                || (e.subaccount != null && e.subaccount.toLowerCase(Locale.ROOT).contains(q))) {
+                filtered.add(e);
+            }
+        }
+        if (filtered.isEmpty()) {
+            if (credentialError.isEmpty())
+                credentialsListBody.addView(emptyState(q.isEmpty() ? "暂无账号密码记录" : "没有匹配的账号密码"));
+            return;
+        }
+        for (BrowserCredentialStore.Entry entry : filtered) addCredentialCard(entry);
+    }
+
+    private void addCredentialCard(BrowserCredentialStore.Entry entry) {
+        LinearLayout card = column();
+        card.setPadding(dp(14), dp(12), dp(14), dp(10));
+        card.setBackground(rounded(cardColor, line, 12));
+
+        LinearLayout head = row();
+        TextView origin = text(displayAddress(entry.origin), fontSize * 0.94f, foreground);
+        origin.setTypeface(null, Typeface.BOLD);
+        origin.setSingleLine(true);
+        origin.setEllipsize(TextUtils.TruncateAt.END);
+        head.addView(origin, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageButton delete = iconButton(R.drawable.browser_delete, "删除账号密码记录", () -> {
+            if (session == null) return;
+            revealedCredentialIds.remove(entry.id);
+            session.deleteCredential(entry.id);
+        });
+        head.addView(delete, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        card.addView(head, new LinearLayout.LayoutParams(-1, -2));
+
+        String accountLine = "账号：" + (entry.username.isEmpty() ? "—" : entry.username)
+            + (entry.subaccount.isEmpty() ? "" : "  ·  子账号：" + entry.subaccount);
+        TextView accountView = text(accountLine, fontSize * 0.84f, foreground);
+        accountView.setTextIsSelectable(true);
+        accountView.setMaxLines(2);
+        accountView.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(accountView, marginTop(4));
+
+        boolean revealed = revealedCredentialIds.contains(entry.id);
+        TextView passView = text("密码：" + (revealed ? entry.password : "••••••••"),
+            fontSize * 0.84f, revealed ? foreground : muted);
+        if (revealed) {
+            passView.setTypeface(Typeface.MONOSPACE);
+            passView.setTextIsSelectable(true);
+        }
+        passView.setSingleLine(true);
+        passView.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(passView, marginTop(3));
+
+        View sep = divider();
+        LinearLayout.LayoutParams sepLp = new LinearLayout.LayoutParams(-1, dp(1));
+        sepLp.topMargin = dp(10);
+        sepLp.bottomMargin = dp(8);
+        card.addView(sep, sepLp);
+
+        HorizontalScrollView actionsScroll = new HorizontalScrollView(this);
+        actionsScroll.setFillViewport(true);
+        actionsScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout actions = row();
+        boolean addedLeftAction = false;
+        if (!entry.username.isEmpty()) {
+            actions.addView(miniActionButton(R.drawable.browser_copy, "复制账号",
+                () -> copyToClipboard("账号", entry.username, false, "已复制账号")));
+            addedLeftAction = true;
+        }
+        if (!entry.subaccount.isEmpty()) {
+            LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(-2, -2);
+            if (addedLeftAction) subLp.leftMargin = dp(6);
+            actions.addView(miniActionButton(R.drawable.browser_copy, "复制子账号",
+                () -> copyToClipboard("子账号", entry.subaccount, false, "已复制子账号")), subLp);
+            addedLeftAction = true;
+        }
+        if (!addedLeftAction) {
+            actions.addView(miniActionButton(R.drawable.browser_copy, "复制账号",
+                () -> Toast.makeText(this, "当前记录无账号", Toast.LENGTH_SHORT).show()));
+        }
+        LinearLayout.LayoutParams cpPassLp = new LinearLayout.LayoutParams(-2, -2);
+        cpPassLp.leftMargin = dp(6);
+        actions.addView(miniActionButton(R.drawable.browser_copy, "复制密码", () -> {
+            if (entry.password.isEmpty()) Toast.makeText(this, "当前记录无密码", Toast.LENGTH_SHORT).show();
+            else copyToClipboard("密码", entry.password, true, "已复制密码");
+        }), cpPassLp);
+        View spacer = new View(this);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(0, 1, 1);
+        spLp.leftMargin = dp(8);
+        actions.addView(spacer, spLp);
+        actions.addView(miniActionButton(0, revealed ? "隐藏密码" : "显示密码", () -> {
+            if (revealed) revealedCredentialIds.remove(entry.id);
+            else revealedCredentialIds.add(entry.id);
+            renderCredentialsPage();
+        }));
+        actionsScroll.addView(actions, new HorizontalScrollView.LayoutParams(-2, -2));
+        card.addView(actionsScroll, new LinearLayout.LayoutParams(-1, -2));
+
+        credentialsListBody.addView(card, marginTop(8));
+    }
+
+    // ================= 6. 错误缺省覆盖层 =================
+    private LinearLayout buildErrorOverlay() {
+        LinearLayout box = column();
+        box.setGravity(Gravity.CENTER);
+        box.setPadding(dp(28), dp(28), dp(28), dp(28));
+        box.setBackgroundColor(background);
+        box.setClickable(true);
+        box.setFocusable(true);
+
+        FrameLayout iconWrap = new FrameLayout(this);
+        iconWrap.setBackground(rounded(errBg, Color.TRANSPARENT, 14));
+        ImageView icon = tintedIcon(R.drawable.browser_alert, errFg);
+        FrameLayout.LayoutParams icLp = new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER);
+        iconWrap.addView(icon, icLp);
+        box.addView(iconWrap, new LinearLayout.LayoutParams(dp(48), dp(48)));
+
+        errorTitleView = text("正在准备浏览器…", fontSize * 1.07f, foreground);
+        errorTitleView.setTypeface(null, Typeface.BOLD);
+        errorTitleView.setGravity(Gravity.CENTER);
+        box.addView(errorTitleView, marginTop(12));
+
+        errorDetailView = text("", fontSize * 0.88f, muted);
+        errorDetailView.setGravity(Gravity.CENTER);
+        box.addView(errorDetailView, marginTop(6));
+
+        LinearLayout btnRow = row();
+        btnRow.setGravity(Gravity.CENTER);
+        errorDiagButton = textButton("查看网络诊断", this::openDiagnosticsPage);
+        errorDiagButton.setBackground(rippleRounded(cardColor, line, 9));
+        errorDiagButton.setPadding(dp(14), dp(6), dp(14), dp(6));
+        btnRow.addView(errorDiagButton, new LinearLayout.LayoutParams(-2, dp(38)));
+
+        errorRetryButton = textButton("重新加载", () -> {
+            if (ready && session != null) session.reload();
+            else {
+                session = null;
+                acquireSession();
+            }
+        });
+        errorRetryButton.setTextColor(onAccent());
+        errorRetryButton.setTypeface(null, Typeface.BOLD);
+        errorRetryButton.setBackground(rounded(accent, accent, 9));
+        errorRetryButton.setPadding(dp(16), dp(6), dp(16), dp(6));
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(-2, dp(38));
+        rLp.leftMargin = dp(10);
+        btnRow.addView(errorRetryButton, rLp);
+        box.addView(btnRow, marginTop(16));
+        return box;
+    }
+
+    private void showErrorState(String title, String detail, boolean showDiag, boolean showRetry) {
+        if (errorOverlay == null) return;
+        errorTitleView.setText(title);
+        errorDetailView.setText(detail);
+        if (showDiag) {
+            errorDiagButton.setText("查看网络诊断");
+            errorDiagButton.setOnClickListener(v -> {
+                haptics.perform(v, "haptic-click");
+                openDiagnosticsPage();
+            });
+            errorDiagButton.setVisibility(View.VISIBLE);
+        } else if (!ready) {
+            errorDiagButton.setText("返回会话");
+            errorDiagButton.setOnClickListener(v -> {
+                haptics.perform(v, "haptic-click");
+                finish();
+            });
+            errorDiagButton.setVisibility(View.VISIBLE);
+        } else {
+            errorDiagButton.setVisibility(View.GONE);
+        }
+        errorRetryButton.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+        errorOverlay.setVisibility(View.VISIBLE);
+    }
+
+    // ================= 7. 底部导航壳层（网页态双层单手栏 / 首页与子页 4 等分栏） =================
+    private LinearLayout buildBottomChrome() {
+        LinearLayout chrome = column();
+        chrome.setBackgroundColor(surface);
+        chrome.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+
+        // 网页态双层底栏
+        webBottomBar = column();
+        LinearLayout urlRow = row();
+        urlRow.setPadding(dp(10), dp(8), dp(10), dp(4));
+
+        // 左侧独立「回会话」按钮（与网页后退彻底区分，单手 1 步返回 Elves）
+        ImageButton exitSessionBtn = new ImageButton(this);
+        exitSessionBtn.setImageResource(R.drawable.browser_chat_back);
+        exitSessionBtn.setImageTintList(ColorStateList.valueOf(foreground));
+        exitSessionBtn.setContentDescription("返回 Elves 会话");
+        exitSessionBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        exitSessionBtn.setPadding(dp(9), dp(9), dp(9), dp(9));
+        exitSessionBtn.setBackground(rippleRounded(cardColor, line, 12));
+        exitSessionBtn.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            finish();
+        });
+        urlRow.addView(exitSessionBtn, new LinearLayout.LayoutParams(dp(38), dp(40)));
+
+        // 超宽地址胶囊（内置通道/隔离图标 + 域名/相对路径 + 收藏星标 + 刷新/停止）
+        LinearLayout pill = row();
+        pill.setPadding(dp(11), 0, dp(4), 0);
+        pill.setBackground(rounded(cardColor, line, 20));
+        pill.setOnClickListener(v -> {
+            if (!ready || session == null) return;
+            haptics.perform(v, "haptic-click");
+            String localFile = BrowserRoutePolicy.workspaceViewDisplay(session.url);
+            openAddressOverlay(localFile.isEmpty() ? session.url : localFile);
         });
 
-        TextView labelView = text(label, fontSize, foreground);
-        labelView.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        item.addView(labelView, new LinearLayout.LayoutParams(0, -1, 1));
+        pillLeadIcon = tintedIcon(R.drawable.browser_network, okFg);
+        pill.addView(pillLeadIcon, new LinearLayout.LayoutParams(dp(15), dp(15)));
 
-        TextView indicator = text(mode.equals(current) ? "✓" : "", fontSize * 1.05f,
-            mode.equals(current) ? onAccent() : muted);
-        indicator.setGravity(Gravity.CENTER);
-        indicator.setTypeface(null, Typeface.BOLD);
-        indicator.setBackground(rounded(mode.equals(current) ? accent : Color.TRANSPARENT,
-            mode.equals(current) ? accent : muted, 3));
-        item.addView(indicator, new LinearLayout.LayoutParams(dp(24), dp(24)));
-        menuBody.addView(item, new LinearLayout.LayoutParams(-1, dp(42)));
-    }
+        pillAddressText = text("", fontSize * 0.92f, foreground);
+        pillAddressText.setSingleLine(true);
+        pillAddressText.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams ptLp = new LinearLayout.LayoutParams(0, -2, 1);
+        ptLp.leftMargin = dp(7);
+        ptLp.rightMargin = dp(4);
+        pill.addView(pillAddressText, ptLp);
 
-    private void dismissUserAgentMenu() {
-        if (userAgentPopup != null) {
-            userAgentPopup.setOnDismissListener(null);
-            userAgentPopup.dismiss();
-            userAgentPopup = null;
+        pillBookmarkButton = pillSmallIconButton(R.drawable.browser_bookmark, "收藏当前页", () -> {
+            if (!ready || session == null) return;
+            boolean before = session.bookmarked();
+            session.toggleBookmark();
+            Toast.makeText(this, before ? "已取消书签" : "已加入常用书签", Toast.LENGTH_SHORT).show();
+        });
+        pill.addView(pillBookmarkButton, new LinearLayout.LayoutParams(dp(32), dp(32)));
+
+        pillReloadButton = pillSmallIconButton(R.drawable.browser_reload, "刷新网页", () -> {
+            if (!ready || session == null) return;
+            if (session.progress < 100) session.stopLoading();
+            else session.reload();
+        });
+        pill.addView(pillReloadButton, new LinearLayout.LayoutParams(dp(32), dp(32)));
+
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(0, dp(40), 1);
+        pillLp.leftMargin = dp(8);
+        urlRow.addView(pill, pillLp);
+        webBottomBar.addView(urlRow, new LinearLayout.LayoutParams(-1, -2));
+
+        // 下行 5 等分导航（后退 / 前进 / 首页 / 网络[红点错误角标] / 更多）
+        LinearLayout webNavRow = row();
+        webNavRow.setPadding(dp(6), dp(2), dp(6), dp(4));
+        webBackBtn = navItem(R.drawable.browser_chevron_left, "后退", "网页后退", false, () -> {
+            if (ready && session != null && session.canGoBack()) session.back();
+        });
+        webForwardBtn = navItem(R.drawable.browser_forward, "前进", "网页前进", false, () -> {
+            if (ready && session != null && session.canGoForward()) session.forward();
+        });
+        webHomeBtn = navItem(R.drawable.browser_home, "首页", "浏览器首页", false, () -> {
+            if (!ready || session == null) return;
+            BrowserUiState.Transition transition = uiState.openHome();
+            if (transition.shouldHideKeyboard()) hideKeyboard();
+            session.showHome();
+        });
+        webNetworkBtn = navItem(R.drawable.browser_network, "网络", "打开网络诊断", true, this::openDiagnosticsPage);
+        webNetworkBadge = navBadge(webNetworkBtn);
+        webMoreBtn = navItem(R.drawable.browser_more, "更多", "打开浏览器工具菜单", false, () -> {
+            if (!ready || session == null) return;
+            applyUiTransition(uiState.openBottomSheet());
+        });
+        for (LinearLayout item : new LinearLayout[]{webBackBtn, webForwardBtn, webHomeBtn, webNetworkBtn, webMoreBtn}) {
+            item.setMinimumHeight(dp(46));
+            item.setPadding(dp(2), dp(3), dp(2), dp(3));
+            webNavRow.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
         }
-        if (userAgentArrow != null) userAgentArrow.setRotation(0f);
+        webBottomBar.addView(webNavRow, new LinearLayout.LayoutParams(-1, -2));
+        chrome.addView(webBottomBar, new LinearLayout.LayoutParams(-1, -2));
+
+        // 首页与二级页统一 4 等分底栏（首页 / 书签历史 / 网络 / 设置）
+        appNavBar = row();
+        appNavBar.setPadding(dp(6), dp(4), dp(6), dp(4));
+        appHomeTab = navItem(R.drawable.browser_home, "首页", "浏览器首页", false, () -> {
+            if (!ready || session == null) return;
+            BrowserUiState.Transition transition = uiState.openHome();
+            if (transition.shouldHideKeyboard()) hideKeyboard();
+            session.showHome();
+        });
+        appLibraryTab = navItem(R.drawable.browser_bookmark, "书签历史", "打开书签与访问历史", false,
+            () -> openLibraryPage(uiState.isLibraryShowingHistory()));
+        appNetworkTab = navItem(R.drawable.browser_network, "网络", "打开网络诊断", true, this::openDiagnosticsPage);
+        appNetworkBadge = navBadge(appNetworkTab);
+        appSettingsTab = navItem(R.drawable.browser_settings, "设置", "浏览器设置", false, this::openSettingsPage);
+        for (LinearLayout item : new LinearLayout[]{appHomeTab, appLibraryTab, appNetworkTab, appSettingsTab}) {
+            item.setMinimumHeight(dp(48));
+            item.setPadding(dp(2), dp(4), dp(2), dp(4));
+            appNavBar.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        chrome.addView(appNavBar, new LinearLayout.LayoutParams(-1, -2));
+
+        return chrome;
     }
 
-    private void dismissedUserAgentMenu() {
-        userAgentPopup = null;
-        if (userAgentArrow != null) userAgentArrow.setRotation(0f);
+    private LinearLayout navItem(int iconRes, String label, String desc, boolean withBadge, Runnable action) {
+        LinearLayout item = column();
+        item.setGravity(Gravity.CENTER);
+        item.setBackground(ripple());
+        item.setContentDescription(desc);
+        item.setOnClickListener(v -> {
+            if (!v.isEnabled()) return;
+            haptics.perform(v, "haptic-click");
+            action.run();
+        });
+
+        FrameLayout iconHost = new FrameLayout(this);
+        ImageView icon = tintedIcon(iconRes, foreground);
+        iconHost.addView(icon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        TextView badge = null;
+        if (withBadge) {
+            badge = text("", 9.5f, Color.WHITE);
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f);
+            badge.setTypeface(null, Typeface.BOLD);
+            badge.setIncludeFontPadding(false);
+            badge.setGravity(Gravity.CENTER);
+            badge.setMinimumWidth(dp(15));
+            badge.setMinimumHeight(dp(15));
+            badge.setPadding(dp(4), dp(1), dp(4), dp(1));
+            badge.setBackground(rounded(errSolid, Color.TRANSPARENT, 8));
+            badge.setVisibility(View.GONE);
+            FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+            iconHost.addView(badge, bLp);
+        }
+        item.addView(iconHost, new LinearLayout.LayoutParams(dp(40), dp(24)));
+
+        TextView txt = text(label, Math.max(10f, fontSize * 0.71f), foreground);
+        txt.setSingleLine(true);
+        txt.setEllipsize(TextUtils.TruncateAt.END);
+        txt.setIncludeFontPadding(false);
+        item.addView(txt, new LinearLayout.LayoutParams(-2, -2));
+        item.setTag(new Object[]{icon, txt, badge});
+        return item;
     }
 
-    private String userAgentLabel(String mode) {
-        if (BrowserPreferences.UA_DESKTOP.equals(mode)) return "电脑版";
-        if (BrowserPreferences.UA_IPHONE.equals(mode)) return "iPhone";
-        return "手机版";
+    private TextView navBadge(LinearLayout item) {
+        Object tag = item.getTag();
+        return tag instanceof Object[] parts && parts.length > 2 ? (TextView) parts[2] : null;
     }
 
-    private void setUserAgentMode(String mode) {
+    private void styleNavItem(LinearLayout item, boolean active, boolean enabled, boolean mutedWhenInactive) {
+        item.setEnabled(enabled);
+        item.setAlpha(enabled ? 1f : 0.32f);
+        Object tag = item.getTag();
+        if (tag instanceof Object[] pair) {
+            int tint = active ? accentTextColor : mutedWhenInactive ? muted : foreground;
+            ((ImageView) pair[0]).setImageTintList(ColorStateList.valueOf(tint));
+            ((TextView) pair[1]).setTextColor(tint);
+        }
+    }
+
+    private void updateErrorBadge(TextView badge, int count) {
+        if (badge == null) return;
+        if (count <= 0) {
+            badge.setVisibility(View.GONE);
+        } else {
+            badge.setText(count > 99 ? "99+" : String.valueOf(count));
+            badge.setVisibility(View.VISIBLE);
+        }
+    }
+
+    // ================= 8. 沉浸式地址编辑层 =================
+    private LinearLayout buildAddressOverlay() {
+        LinearLayout overlay = column();
+        overlay.setBackgroundColor(background);
+        overlay.setClickable(true);
+        overlay.setFocusable(true);
+        overlay.setVisibility(View.GONE);
+
+        LinearLayout top = row();
+        top.setPadding(dp(12), dp(10), dp(8), dp(10));
+
+        LinearLayout inputBox = row();
+        inputBox.setMinimumHeight(dp(42));
+        inputBox.setPadding(dp(12), 0, dp(4), 0);
+        inputBox.setBackground(roundedStroke(cardColor, accent, 21, 1.5f));
+
+        addressOverlayInput = input("输入网址、端口或百度搜索", fontSize);
+        addressOverlayInput.setBackgroundColor(Color.TRANSPARENT);
+        addressOverlayInput.setPadding(0, dp(4), 0, dp(4));
+        addressOverlayInput.setGravity(Gravity.CENTER_VERTICAL);
+        addressOverlayInput.setMinHeight(dp(42));
+        addressOverlayInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(Editable s) {
+                addressClearBtn.setVisibility(s.length() > 0 ? View.VISIBLE : View.GONE);
+                renderAddressSuggestions(s.toString());
+            }
+        });
+        submitOnEnter(addressOverlayInput);
+        inputBox.addView(addressOverlayInput, new LinearLayout.LayoutParams(0, -2, 1));
+
+        addressClearBtn = pillSmallIconButton(R.drawable.browser_delete, "清空输入", () -> {
+            addressOverlayInput.setText("");
+            addressOverlayInput.requestFocus();
+        });
+        addressClearBtn.setVisibility(View.GONE);
+        inputBox.addView(addressClearBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
+        top.addView(inputBox, new LinearLayout.LayoutParams(0, -2, 1));
+
+        Button cancelBtn = textButton("取消", this::closeAddressOverlay);
+        top.addView(cancelBtn, new LinearLayout.LayoutParams(-2, dp(40)));
+        overlay.addView(top, new LinearLayout.LayoutParams(-1, -2));
+        overlay.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+
+        HorizontalScrollView prefixScroll = new HorizontalScrollView(this);
+        prefixScroll.setHorizontalScrollBarEnabled(false);
+        prefixScroll.setPadding(dp(12), dp(10), dp(12), dp(6));
+        prefixScroll.setClipToPadding(false);
+        LinearLayout prefixRow = row();
+        for (String token : OVERLAY_PREFIXES) {
+            TextView chip = text(token.replaceFirst("^https?://", ""), fontSize * 0.80f, muted);
+            chip.setTypeface(Typeface.MONOSPACE);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(dp(10), 0, dp(10), 0);
+            chip.setBackground(rippleRounded(surface, line, 14));
+            chip.setOnClickListener(v -> {
+                haptics.perform(v, "haptic-click");
+                String current = addressOverlayInput.getText().toString();
+                String next = token.startsWith(":") ? BrowserAddressHelper.applyPortSuffix(current, token) : token;
+                addressOverlayInput.setText(next);
+                addressOverlayInput.setSelection(next.length());
+            });
+            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-2, dp(28));
+            cp.rightMargin = dp(6);
+            prefixRow.addView(chip, cp);
+        }
+        prefixScroll.addView(prefixRow, new HorizontalScrollView.LayoutParams(-2, -2));
+        overlay.addView(prefixScroll, new LinearLayout.LayoutParams(-1, -2));
+
+        ScrollView sugScroll = new ScrollView(this);
+        sugScroll.setFillViewport(true);
+        addressSuggestionsBody = column();
+        addressSuggestionsBody.setPadding(dp(12), dp(4), dp(12), dp(20));
+        sugScroll.addView(addressSuggestionsBody, new ScrollView.LayoutParams(-1, -2));
+        overlay.addView(sugScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        return overlay;
+    }
+
+    private void openAddressOverlay(String initialText) {
+        applyUiTransition(uiState.openAddressOverlay());
+        // setText 会触发 TextWatcher 自动刷新建议列表，不重复渲染。
+        addressOverlayInput.setText(initialText);
+        if (!initialText.isEmpty() && !initialText.endsWith(":") && !initialText.endsWith(".") && !initialText.endsWith("/")) {
+            addressOverlayInput.selectAll();
+        } else {
+            addressOverlayInput.setSelection(initialText.length());
+        }
+        addressOverlayInput.post(() -> {
+            if (uiState.overlay() != BrowserUiState.Overlay.ADDRESS || isFinishing() || isDestroyed()) return;
+            addressOverlayInput.requestFocus();
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(addressOverlayInput, InputMethodManager.SHOW_IMPLICIT);
+        });
+    }
+
+    private void closeAddressOverlay() {
+        applyUiTransition(uiState.closeAddressOverlay());
+    }
+
+    private void renderAddressSuggestions(String rawQuery) {
+        if (addressSuggestionsBody == null || session == null) return;
+        addressSuggestionsBody.removeAllViews();
+        String q = rawQuery == null ? "" : rawQuery.trim().toLowerCase(Locale.ROOT);
+        List<BrowserPreferences.HistoryEntry> history = session.recentHistory(24);
+        List<BrowserPreferences.HistoryEntry> matched = new ArrayList<>();
+        for (BrowserPreferences.HistoryEntry e : history) {
+            if (q.isEmpty() || matchesQuery(e.title, e.url, q)) {
+                matched.add(e);
+                if (matched.size() >= 8) break;
+            }
+        }
+        if (matched.isEmpty()) {
+            if (!q.isEmpty()) {
+                LinearLayout goRow = row();
+                goRow.setPadding(dp(12), dp(12), dp(12), dp(12));
+                goRow.setBackground(rippleRounded(cardColor, line, 12));
+                goRow.addView(tintedIcon(R.drawable.browser_search, accentTextColor), new LinearLayout.LayoutParams(dp(18), dp(18)));
+                TextView goText = text("访问或搜索：" + rawQuery.trim(), fontSize * 0.90f, foreground);
+                goText.setSingleLine(true);
+                goText.setEllipsize(TextUtils.TruncateAt.END);
+                LinearLayout.LayoutParams gtLp = new LinearLayout.LayoutParams(0, -2, 1);
+                gtLp.leftMargin = dp(10);
+                goRow.addView(goText, gtLp);
+                goRow.setOnClickListener(v -> navigate(addressOverlayInput));
+                addressSuggestionsBody.addView(goRow, new LinearLayout.LayoutParams(-1, -2));
+            }
+            return;
+        }
+        LinearLayout card = column();
+        card.setBackground(rounded(cardColor, line, 12));
+        for (int i = 0; i < matched.size(); i++) {
+            BrowserPreferences.HistoryEntry entry = matched.get(i);
+            if (i > 0) card.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+            card.addView(buildRecordItemView(entry.title, entry.url, () -> {
+                closeAddressOverlay();
+                navigateSaved(entry.url);
+            }, null, true));
+        }
+        addressSuggestionsBody.addView(card, new LinearLayout.LayoutParams(-1, -2));
+    }
+
+    // ================= 9. 底部工具抽屉 (Bottom Sheet) =================
+    private FrameLayout buildBottomSheet() {
+        FrameLayout backdrop = new FrameLayout(this);
+        backdrop.setBackgroundColor(Color.argb(122, 0, 0, 0));
+        backdrop.setVisibility(View.GONE);
+        backdrop.setOnClickListener(v -> closeBottomSheet());
+
+        sheetFrame = new FrameLayout(this);
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(surface);
+        float r = dp(20);
+        sheetBg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
+        sheetBg.setStroke(dp(1), line);
+        sheetFrame.setBackground(sheetBg);
+        sheetFrame.setClickable(true);
+        sheetFrame.setFocusable(true);
+
+        // 顶部固定栏：居中指示条 + 右侧显式关闭按钮（横屏/分屏/大字号滚动时始终可见，配合禁用返回手势规范）
+        FrameLayout sheetHeader = new FrameLayout(this);
+        View handle = new View(this);
+        handle.setBackground(rounded(muted, Color.TRANSPARENT, 2));
+        handle.setAlpha(0.35f);
+        sheetHeader.addView(handle, new FrameLayout.LayoutParams(dp(36), dp(4), Gravity.CENTER));
+        ImageButton closeSheetBtn = pillSmallIconButton(R.drawable.browser_delete, "关闭工具菜单", this::closeBottomSheet);
+        FrameLayout.LayoutParams closeLp = new FrameLayout.LayoutParams(dp(32), dp(32), Gravity.END | Gravity.CENTER_VERTICAL);
+        closeLp.rightMargin = dp(10);
+        sheetHeader.addView(closeSheetBtn, closeLp);
+        sheetFrame.addView(sheetHeader, new FrameLayout.LayoutParams(-1, dp(36), Gravity.TOP));
+
+        sheetScroll = new ScrollView(this);
+        sheetScroll.setPadding(dp(16), 0, dp(16), dp(20));
+        sheetScroll.setClipToPadding(false);
+        LinearLayout sheet = column();
+
+        // 当前页摘要与复制链接
+        LinearLayout urlCard = row();
+        urlCard.setPadding(dp(12), dp(10), dp(10), dp(10));
+        urlCard.setBackground(rounded(cardColor, line, 11));
+        LinearLayout urlMeta = column();
+        sheetTitleView = text("", fontSize * 0.94f, foreground);
+        sheetTitleView.setTypeface(null, Typeface.BOLD);
+        sheetTitleView.setSingleLine(true);
+        sheetTitleView.setEllipsize(TextUtils.TruncateAt.END);
+        sheetUrlView = text("", fontSize * 0.78f, muted);
+        sheetUrlView.setSingleLine(true);
+        sheetUrlView.setEllipsize(TextUtils.TruncateAt.END);
+        urlMeta.addView(sheetTitleView);
+        urlMeta.addView(sheetUrlView);
+        urlCard.addView(urlMeta, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams copyUrlLp = new LinearLayout.LayoutParams(-2, -2);
+        copyUrlLp.leftMargin = dp(8);
+        urlCard.addView(miniActionButton(R.drawable.browser_copy, "复制", () -> {
+            if (session != null && !session.url.isEmpty()) {
+                copyToClipboard("网页链接", session.url, false, "已复制当前链接");
+                closeBottomSheet();
+            }
+        }), copyUrlLp);
+        sheet.addView(urlCard, new LinearLayout.LayoutParams(-1, -2));
+
+        // 4 宫格高频操作
+        LinearLayout grid = row();
+        sheetBookmarkTile = sheetTile(R.drawable.browser_bookmark, "收藏", () -> {
+            if (session == null) return;
+            boolean before = session.bookmarked();
+            session.toggleBookmark();
+            Toast.makeText(this, before ? "已取消书签" : "已加入常用书签", Toast.LENGTH_SHORT).show();
+        });
+        Object[] bmRefs = (Object[]) sheetBookmarkTile.getTag();
+        sheetBookmarkIcon = (ImageView) bmRefs[0];
+        sheetBookmarkLabel = (TextView) bmRefs[1];
+        LinearLayout reloadTile = sheetTile(R.drawable.browser_reload, "刷新", () -> {
+            closeBottomSheet();
+            if (session != null) session.reload();
+        });
+        LinearLayout libTile = sheetTile(R.drawable.browser_history, "书签历史", () -> {
+            closeBottomSheet();
+            openLibraryPage(false);
+        });
+        LinearLayout credTile = sheetTile(R.drawable.browser_key, "账号密码", () -> {
+            closeBottomSheet();
+            openCredentialsPage(false);
+        });
+        LinearLayout[] tiles = {sheetBookmarkTile, reloadTile, libTile, credTile};
+        for (int i = 0; i < tiles.length; i++) {
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(0, -2, 1);
+            if (i > 0) tLp.leftMargin = dp(8);
+            grid.addView(tiles[i], tLp);
+        }
+        sheet.addView(grid, marginTop(12));
+
+        // UA 三段直切卡片（1 步切换，无需进设置页）
+        LinearLayout uaBox = column();
+        uaBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+        uaBox.setBackground(rounded(cardColor, line, 12));
+        LinearLayout uaHead = row();
+        uaHead.addView(text("网站显示方式（UA）", fontSize * 0.84f, muted), new LinearLayout.LayoutParams(0, -2, 1));
+        sheetUaCurrentView = text("当前：手机版", fontSize * 0.84f, muted);
+        uaHead.addView(sheetUaCurrentView, new LinearLayout.LayoutParams(-2, -2));
+        uaBox.addView(uaHead, new LinearLayout.LayoutParams(-1, -2));
+        uaBox.addView(buildUaSegmentedControl(sheetUaButtons, true), marginTop(8));
+        sheet.addView(uaBox, marginTop(12));
+
+        // 底部双按钮：浏览器设置 / 返回 Elves 会话
+        LinearLayout footRow = row();
+        footRow.addView(sheetFootButton(R.drawable.browser_settings, "浏览器设置", () -> {
+            closeBottomSheet();
+            openSettingsPage();
+        }), new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams exitLp = new LinearLayout.LayoutParams(0, -2, 1);
+        exitLp.leftMargin = dp(8);
+        footRow.addView(sheetFootButton(R.drawable.browser_chat_back, "返回 Elves 会话", this::finish), exitLp);
+        sheet.addView(footRow, marginTop(12));
+
+        sheetScroll.addView(sheet, new ScrollView.LayoutParams(-1, -2));
+        FrameLayout.LayoutParams scrollLp = new FrameLayout.LayoutParams(-1, -2);
+        scrollLp.topMargin = dp(36);
+        sheetFrame.addView(sheetScroll, scrollLp);
+
+        FrameLayout.LayoutParams sLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        sLp.topMargin = dp(48);
+        backdrop.addView(sheetFrame, sLp);
+        return backdrop;
+    }
+
+    private void closeBottomSheet() {
+        applyUiTransition(uiState.closeBottomSheet());
+    }
+
+    private LinearLayout sheetTile(int iconRes, String label, Runnable action) {
+        LinearLayout tile = column();
+        tile.setGravity(Gravity.CENTER);
+        tile.setPadding(dp(4), dp(12), dp(4), dp(12));
+        tile.setBackground(rippleRounded(cardColor, line, 12));
+        tile.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            action.run();
+        });
+        ImageView iv = tintedIcon(iconRes, foreground);
+        tile.addView(iv, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        TextView tv = text(label, fontSize * 0.80f, foreground);
+        tv.setSingleLine(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.topMargin = dp(6);
+        tile.addView(tv, lp);
+        tile.setTag(new Object[]{iv, tv});
+        return tile;
+    }
+
+    private LinearLayout sheetFootButton(int iconRes, String label, Runnable action) {
+        LinearLayout btn = row();
+        btn.setGravity(Gravity.CENTER);
+        btn.setMinimumHeight(dp(42));
+        btn.setPadding(dp(8), dp(8), dp(8), dp(8));
+        btn.setBackground(rippleRounded(cardColor, line, 10));
+        btn.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            action.run();
+        });
+        btn.addView(tintedIcon(iconRes, foreground), new LinearLayout.LayoutParams(dp(16), dp(16)));
+        TextView tv = text(label, fontSize * 0.88f, foreground);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.leftMargin = dp(6);
+        btn.addView(tv, lp);
+        return btn;
+    }
+
+    private void renderBottomSheetContent() {
+        if (session == null) return;
+        String title = session.pageTitle();
+        sheetTitleView.setText(title.isEmpty() ? displayAddress(session.url) : title);
+        sheetUrlView.setText(session.url);
+        boolean bm = session.bookmarked();
+        sheetBookmarkIcon.setImageResource(bm ? R.drawable.browser_bookmark_filled : R.drawable.browser_bookmark);
+        sheetBookmarkIcon.setImageTintList(ColorStateList.valueOf(bm ? accentTextColor : foreground));
+        sheetBookmarkLabel.setText(bm ? "已收藏" : "收藏");
+        sheetBookmarkLabel.setTextColor(bm ? accentTextColor : foreground);
+        sheetBookmarkTile.setBackground(rippleRounded(bm ? accentSoftColor : cardColor, bm ? accent : line, 12));
+        renderSettings();
+    }
+
+    // ================= 10. 页面跳转与主渲染 =================
+    private void applyUiTransition(BrowserUiState.Transition transition) {
+        if (transition.shouldHideKeyboard()) hideKeyboard();
+        if (transition.shouldFinishActivity()) {
+            finish();
+            return;
+        }
+        render();
+    }
+
+    private void openLibraryPage(boolean showHistory) {
         if (!ready || session == null) return;
-        try {
-            session.saveUserAgentMode(mode, this::renderSettings);
-        } catch (RuntimeException failure) {
-            Toast.makeText(this, failure.getMessage(), Toast.LENGTH_SHORT).show();
-        }
+        lastLibraryVersion = -1L;
+        applyUiTransition(uiState.openLibrary(showHistory));
+    }
+
+    private void openDiagnosticsPage() {
+        if (!ready || session == null) return;
+        lastDiagnosticsVersion = -1L;
+        applyUiTransition(uiState.openDiagnostics());
+    }
+
+    private void openSettingsPage() {
+        if (!ready || session == null) return;
+        applyUiTransition(uiState.openSettings());
+    }
+
+    private void openCredentialsPage(boolean fromSettings) {
+        if (!ready || session == null) return;
+        revealedCredentialIds.clear();
+        lastCredentialsVersion = -1L;
+        applyUiTransition(uiState.openCredentials(fromSettings));
+    }
+
+    private void navigateSubPageBack() {
+        applyUiTransition(uiState.navigateSubPageBack());
     }
 
     private void clearCurrentPage() {
-        if (internalPage == InternalPage.HISTORY) confirmClearHistory();
-        else if (internalPage == InternalPage.BOOKMARKS) confirmClearBookmarks();
-        else if (internalPage == InternalPage.CREDENTIALS) confirmClearCredentials();
-        else if (internalPage == InternalPage.DIAGNOSTICS && session != null) {
+        if (!ready || session == null) return;
+        BrowserUiState.Page page = uiState.page();
+        if (page == BrowserUiState.Page.LIBRARY) {
+            if (uiState.isLibraryShowingHistory()) confirmClearHistory();
+            else confirmClearBookmarks();
+        } else if (page == BrowserUiState.Page.CREDENTIALS) {
+            confirmClearCredentials();
+        } else if (page == BrowserUiState.Page.DIAGNOSTICS) {
             diagnosticBodyPages.clear();
+            expandedDiagnosticId = -1L;
             session.clearDiagnosticEvents();
-            renderDiagnosticsPage();
             Toast.makeText(this, "网络记录已清空", Toast.LENGTH_SHORT).show();
         }
     }
 
+    private AlertDialog.Builder newAlertBuilder() {
+        int theme = darkTheme()
+            ? android.R.style.Theme_Material_Dialog_Alert
+            : android.R.style.Theme_Material_Light_Dialog_Alert;
+        return new AlertDialog.Builder(this, theme);
+    }
+
     private void confirmClearCredentials() {
-        if (!ready || session == null) return;
-        AlertDialog alert = new AlertDialog.Builder(this)
+        AlertDialog alert = newAlertBuilder()
             .setTitle("清空账号密码记录")
             .setMessage("确定删除当前来源的全部账号密码记录吗？此操作不可恢复。")
+            .setCancelable(false)
             .setNegativeButton("暂不清空", null)
             .setPositiveButton("清空", (dialog, which) -> {
+                if (session == null) return;
                 try {
-                    session.clearCredentials(); revealedCredentialIds.clear();
+                    revealedCredentialIds.clear();
+                    session.clearCredentials();
                     Toast.makeText(this, "账号密码记录已清空", Toast.LENGTH_SHORT).show();
                 } catch (RuntimeException failure) {
                     Toast.makeText(this, failure.getMessage(), Toast.LENGTH_SHORT).show();
                 }
-                renderCredentialsPage();
             })
             .create();
         showDialog(alert);
     }
+
     private void confirmClearHistory() {
-        if (!ready || session == null) return;
-        AlertDialog alert = new AlertDialog.Builder(this)
+        AlertDialog alert = newAlertBuilder()
             .setTitle("清空访问历史")
             .setMessage("确定删除当前来源的全部访问历史吗？")
+            .setCancelable(false)
             .setNegativeButton("暂不清空", null)
             .setPositiveButton("清空", (dialog, which) -> {
+                if (session == null) return;
                 try {
                     session.clearHistory();
                     Toast.makeText(this, "访问历史已清空", Toast.LENGTH_SHORT).show();
                 } catch (RuntimeException failure) {
                     Toast.makeText(this, failure.getMessage(), Toast.LENGTH_SHORT).show();
                 }
-                renderInternalPages();
-                renderHomeSections();
             })
             .create();
         showDialog(alert);
     }
 
     private void confirmClearBookmarks() {
-        if (!ready || session == null) return;
-        AlertDialog alert = new AlertDialog.Builder(this)
+        AlertDialog alert = newAlertBuilder()
             .setTitle("清空全部书签")
             .setMessage("确定删除当前来源的全部书签吗？")
+            .setCancelable(false)
             .setNegativeButton("暂不清空", null)
             .setPositiveButton("清空", (dialog, which) -> {
+                if (session == null) return;
                 try {
                     session.clearBookmarks();
                     Toast.makeText(this, "全部书签已清空", Toast.LENGTH_SHORT).show();
                 } catch (RuntimeException failure) {
                     Toast.makeText(this, failure.getMessage(), Toast.LENGTH_SHORT).show();
                 }
-                renderInternalPages();
-                renderHomeSections();
             })
             .create();
         showDialog(alert);
@@ -1145,19 +2290,21 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         if (!ready || session == null) return;
         try {
             String value = input.getText().toString();
-            session.navigate(value); input.clearFocus(); hideKeyboard(); render();
-        } catch (IllegalArgumentException invalid) { input.setError(invalid.getMessage()); }
+            session.navigate(value);
+            applyUiTransition(uiState.closeAddressOverlay());
+        } catch (IllegalArgumentException invalid) {
+            input.setError(invalid.getMessage());
+        }
     }
 
     private void navigateSaved(String target) {
         if (!ready || session == null || target == null || target.isEmpty()) return;
         try {
-            internalPage = InternalPage.NONE;
             session.navigate(target);
-            homeInput.clearFocus();
-            hideKeyboard();
-            render();
-        } catch (IllegalArgumentException invalid) { homeInput.setError(invalid.getMessage()); }
+            applyUiTransition(uiState.navigateSavedTarget());
+        } catch (IllegalArgumentException invalid) {
+            Toast.makeText(this, invalid.getMessage(), Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void submitOnEnter(EditText input) {
@@ -1165,7 +2312,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
                 && event.getAction() == KeyEvent.ACTION_DOWN;
             if (action == EditorInfo.IME_ACTION_GO || action == EditorInfo.IME_ACTION_DONE || enter) {
-                navigate(input); return true;
+                navigate(input);
+                return true;
             }
             return false;
         });
@@ -1173,167 +2321,147 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
 
     private void render() {
         boolean home = session == null || session.home;
-        boolean internal = internalPage != InternalPage.NONE;
-        boolean showHome = !settings && !internal && home;
-        boolean showWeb = !settings && !internal && !home;
-        heading.setText(settings ? "浏览器设置"
-            : internalPage == InternalPage.HISTORY ? "访问历史"
-            : internalPage == InternalPage.BOOKMARKS ? "书签"
-            : internalPage == InternalPage.DIAGNOSTICS ? "网络"
-            : internalPage == InternalPage.CREDENTIALS ? "账号密码" : "浏览器");
-        homePage.setVisibility(showHome ? View.VISIBLE : View.GONE);
-        webContainer.setVisibility(showWeb ? View.VISIBLE : View.GONE);
-        settingsPage.setVisibility(settings ? View.VISIBLE : View.GONE);
-        historyPage.setVisibility(!settings && internalPage == InternalPage.HISTORY ? View.VISIBLE : View.GONE);
-        bookmarksPage.setVisibility(!settings && internalPage == InternalPage.BOOKMARKS ? View.VISIBLE : View.GONE);
-        diagnosticsPage.setVisibility(!settings && internalPage == InternalPage.DIAGNOSTICS ? View.VISIBLE : View.GONE);
-        credentialsPage.setVisibility(!settings && internalPage == InternalPage.CREDENTIALS ? View.VISIBLE : View.GONE);
-        boolean diagnostics = internalPage == InternalPage.DIAGNOSTICS;
-        header.setVisibility(View.VISIBLE);
-        headerDivider.setVisibility(View.VISIBLE);
-        footer.setVisibility(settings ? View.GONE : View.VISIBLE);
-        footerDivider.setVisibility(settings ? View.GONE : View.VISIBLE);
-        back.setVisibility(showWeb ? View.VISIBLE : View.GONE);
-        homeButton.setVisibility(showWeb || internal ? View.VISIBLE : View.GONE);
-        reload.setVisibility(showWeb ? View.VISIBLE : View.GONE);
-        bookmarkButton.setVisibility(showWeb ? View.VISIBLE : View.GONE);
-        bookmarksButton.setVisibility(!settings && (showHome
-            || internalPage == InternalPage.HISTORY || internalPage == InternalPage.BOOKMARKS) ? View.VISIBLE : View.GONE);
-        historyButton.setVisibility(!settings && (showHome
-            || internalPage == InternalPage.HISTORY || internalPage == InternalPage.BOOKMARKS) ? View.VISIBLE : View.GONE);
-        addressInput.setVisibility(showWeb ? View.VISIBLE : View.GONE);
-        settingsButton.setVisibility(settings ? View.GONE : View.VISIBLE);
-        networkButton.setVisibility(showHome ? View.VISIBLE : View.GONE);
-        headerNetworkButton.setVisibility(showWeb ? View.VISIBLE : View.GONE);
-        clearPageButton.setVisibility(internal ? View.VISIBLE : View.GONE);
-        clearPageButton.setEnabled(ready && internal);
-        settingsButton.setEnabled(ready);
-        credentialsButton.setEnabled(ready); credentialRecordingSwitch.setEnabled(ready);
-        homeInput.setEnabled(ready && showHome);
-        addressInput.setEnabled(ready && showWeb);
-        boolean settingsReady = ready && settings;
-        userAgentRow.setEnabled(settingsReady);
-        userAgentRow.setAlpha(settingsReady ? 1f : .55f);
-        progress.setVisibility(diagnostics ? View.GONE
-            : ready && showWeb && session.progress < 100 ? View.VISIBLE : View.INVISIBLE);
+        BrowserUiState.Projection viewState = uiState.project(home);
+
+        // 顶栏策略：首页显示轻顶栏，二级页显示标准返回顶栏，网页浏览态隐藏顶栏释放 +50dp 空间
+        homeHeader.setVisibility(viewState.showHomeHeader() ? View.VISIBLE : View.GONE);
+        subHeader.setVisibility(viewState.showSubHeader() ? View.VISIBLE : View.GONE);
+        subHeaderDivider.setVisibility(viewState.showSubHeader() ? View.VISIBLE : View.GONE);
+        if (viewState.showSubHeader()) {
+            subHeading.setText(viewState.subTitle());
+            subClearButton.setVisibility(viewState.showSubClear() ? View.VISIBLE : View.GONE);
+            subClearButton.setEnabled(ready && viewState.showSubClear());
+        }
+
+        // 页面互斥显示（由单一 Projection 双向驱动 VISIBLE/GONE）
+        homePage.setVisibility(viewState.showHome() ? View.VISIBLE : View.GONE);
+        webContainer.setVisibility(viewState.showWeb() ? View.VISIBLE : View.GONE);
+        libraryPage.setVisibility(viewState.showLibraryPage() ? View.VISIBLE : View.GONE);
+        diagnosticsPage.setVisibility(viewState.showDiagnosticsPage() ? View.VISIBLE : View.GONE);
+        settingsPage.setVisibility(viewState.showSettingsPage() ? View.VISIBLE : View.GONE);
+        credentialsPage.setVisibility(viewState.showCredentialsPage() ? View.VISIBLE : View.GONE);
+
+        // 进度条仅网页加载中显示
+        boolean loadingWeb = ready && viewState.showWeb() && session != null && session.progress < 100;
+        progress.setVisibility(loadingWeb ? View.VISIBLE : View.GONE);
+        if (session != null) progress.setProgress(session.progress);
+
+        // 底栏与系统导航栏联动
+        bottomChrome.setVisibility(viewState.showBottomChrome() ? View.VISIBLE : View.GONE);
+        webBottomBar.setVisibility(viewState.showWebBottomBar() ? View.VISIBLE : View.GONE);
+        appNavBar.setVisibility(viewState.showAppNavBar() ? View.VISIBLE : View.GONE);
+        applySystemBars(viewState.navBarUsesSurface() ? surface : background);
+        applyWindowInsets();
+
+        int errCount = session == null ? 0 : session.diagnosticErrorCount();
+        updateErrorBadge(webNetworkBadge, errCount);
+        updateErrorBadge(appNetworkBadge, errCount);
+
+        styleNavItem(appHomeTab, viewState.showHome(), ready, true);
+        styleNavItem(appLibraryTab, viewState.showLibraryPage(), ready, true);
+        styleNavItem(appNetworkTab, viewState.showDiagnosticsPage(), ready, true);
+        styleNavItem(appSettingsTab, viewState.showSettingsPage(), ready, true);
+
         if (session != null) {
-            progress.setProgress(session.progress);
-            if (showWeb && !addressInput.hasFocus()) addressInput.setText(displayAddress(session.url));
-            bookmarkButton.setCompoundDrawableTintList(ColorStateList.valueOf(
-                session.bookmarked() ? accent : foreground));
-            bookmarkButton.setContentDescription(session.bookmarked() ? "取消当前页书签" : "添加当前页书签");
-            if (!session.error.isEmpty() && showWeb) {
-                failure.setText(getString(R.string.browser_retry_message, session.error)); failure.setVisibility(View.VISIBLE);
-            } else failure.setVisibility(ready ? View.GONE : View.VISIBLE);
+            if (viewState.showWeb()) {
+                boolean localFile = !BrowserRoutePolicy.workspaceViewDisplay(session.url).isEmpty();
+                pillLeadIcon.setImageResource(localFile ? R.drawable.browser_shield : R.drawable.browser_network);
+                pillLeadIcon.setImageTintList(ColorStateList.valueOf(localFile ? accentTextColor : okFg));
+                pillAddressText.setText(displayAddress(session.url));
+                boolean bm = session.bookmarked();
+                pillBookmarkButton.setImageResource(bm ? R.drawable.browser_bookmark_filled : R.drawable.browser_bookmark);
+                pillBookmarkButton.setImageTintList(ColorStateList.valueOf(bm ? accentTextColor : muted));
+                pillBookmarkButton.setContentDescription(bm ? "取消当前页书签" : "收藏当前页");
+                pillReloadButton.setImageResource(session.progress < 100 ? R.drawable.browser_delete : R.drawable.browser_reload);
+                pillReloadButton.setContentDescription(session.progress < 100 ? "停止加载" : "刷新网页");
+                styleNavItem(webBackBtn, false, ready && session.canGoBack(), false);
+                styleNavItem(webForwardBtn, false, ready && session.canGoForward(), false);
+                styleNavItem(webHomeBtn, false, ready, false);
+                styleNavItem(webNetworkBtn, false, ready, false);
+                styleNavItem(webMoreBtn, false, ready, false);
+            }
+            if (!session.error.isEmpty() && viewState.showWeb()) {
+                showErrorState("无法连接到该页面",
+                    getString(R.string.browser_retry_message, session.error), true, true);
+            } else if (ready) {
+                errorOverlay.setVisibility(View.GONE);
+            }
         }
-        if (internal) renderInternalPages();
-        renderHomeSections();
-    }
 
-    private void renderHomeSections() {
-        if (recentPanel == null) return;
-        recentPanel.removeAllViews();
-        boolean showHome = ready && session != null && session.home && !settings;
-        if (!showHome) {
-            recentPanel.setVisibility(View.GONE);
-            return;
+        if (viewState.showHome()) {
+            long libVer = session != null && ready ? session.libraryVersion() : -2L;
+            if (libVer != lastHomeLibraryVersion) {
+                lastHomeLibraryVersion = libVer;
+                renderHomeDynamicSections();
+            }
         }
+        if (viewState.showLibraryPage() && session != null) {
+            long libVer = session.libraryVersion();
+            if (libVer != lastLibraryVersion || uiState.isLibraryShowingHistory() != lastLibraryShowingHistory
+                || !libraryQuery.equals(lastLibraryQuery)) {
+                renderLibraryList();
+            }
+        }
+        if (viewState.showDiagnosticsPage() && session != null) {
+            long diagVer = session.diagnosticsVersion();
+            // 用户正展开某条请求查看或划选报文时，冻结后台新事件触发的整表重建，避免选区与滚动位置被重置；
+            // 初次进入页面（lastDiagnosticsVersion == -1L）仍正常渲染一次。
+            if (lastDiagnosticsVersion == -1L || (diagVer != lastDiagnosticsVersion && expandedDiagnosticId == -1L)) {
+                renderDiagnosticsPage();
+            }
+        }
+        if (viewState.showCredentialsPage() && session != null) {
+            long credVer = session.credentialsVersion();
+            String credErr = session.credentialError();
+            if (credVer != lastCredentialsVersion || !credentialsQuery.equals(lastCredentialsQuery)
+                || !credErr.equals(lastCredentialError)) {
+                renderCredentialsPage();
+            }
+        }
+        if (viewState.showSettingsPage()) renderSettings();
 
-        List<BrowserPreferences.HistoryEntry> recent = session.recentHistory(6);
-        if (homeInput.hasFocus() && !recent.isEmpty()) {
-            for (BrowserPreferences.HistoryEntry entry : recent)
-                addRecordRow(recentPanel, entry.title, entry.url,
-                    () -> navigateSaved(entry.url), () -> session.removeHistory(entry.url));
-            recentPanel.setVisibility(View.VISIBLE);
-        } else {
-            recentPanel.setVisibility(View.GONE);
+        // 全屏浮层双向投影：无论由哪条路径关闭浮层，render() 均确保视图可见性与状态严格一致。
+        if (addressOverlay != null) {
+            addressOverlay.setVisibility(viewState.showAddressOverlay() ? View.VISIBLE : View.GONE);
+        }
+        if (sheetOverlay != null) {
+            if (viewState.showSheetOverlay() && session != null) {
+                renderBottomSheetContent();
+                sheetOverlay.setVisibility(View.VISIBLE);
+            } else {
+                sheetOverlay.setVisibility(View.GONE);
+            }
         }
     }
 
-    private TextView emptyState(String value) {
-        TextView view = text(value, fontSize * .9f, muted);
-        view.setPadding(dp(8), dp(8), dp(8), dp(8));
-        return view;
+    private void resetRenderedVersions() {
+        lastHomeLibraryVersion = -1L;
+        lastLibraryVersion = -1L;
+        lastDiagnosticsVersion = -1L;
+        lastCredentialsVersion = -1L;
+        cancelBodyAnimators();
     }
 
-    private void addRecordRow(LinearLayout container, String title, String target,
-        Runnable open, Runnable remove) {
-        addRecordRow(container, title, target, open, remove, 0);
-    }
-    private void addRecordRow(LinearLayout container, String title, String target,
-        Runnable open, Runnable remove, int indentationDp) {
-        LinearLayout row = row();
-        row.setMinimumHeight(dp(40));
-        row.setPadding(dp(8 + indentationDp), dp(1), dp(2), dp(1));
-        row.setBackground(ripple());
-        row.setOnClickListener(ignored -> {
-            haptics.perform(row, "haptic-click");
-            open.run();
-        });
-        LinearLayout labels = column();
-        String primary = recordLabel(title, target);
-        TextView titleView = text(primary, fontSize * .9f, foreground);
-        titleView.setSingleLine(true);
-        titleView.setEllipsize(TextUtils.TruncateAt.END);
-        TextView targetView = text(recordSubtitle(target), fontSize * .74f, muted);
-        targetView.setSingleLine(true);
-        targetView.setEllipsize(TextUtils.TruncateAt.END);
-        labels.addView(titleView, new LinearLayout.LayoutParams(-1, -2));
-        labels.addView(targetView, new LinearLayout.LayoutParams(-1, -2));
-        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
-        if (remove != null) {
-            ImageButton removeButton = icon(R.drawable.browser_delete, "删除记录", remove);
-            row.addView(removeButton, new LinearLayout.LayoutParams(dp(40), dp(40)));
-        }
-        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
-        layout.topMargin = 0;
-        container.addView(row, layout);
+    private void cancelBodyAnimators() {
+        if (activeBodyAnimators.isEmpty()) return;
+        List<ValueAnimator> copy = new ArrayList<>(activeBodyAnimators);
+        activeBodyAnimators.clear();
+        for (ValueAnimator animator : copy) animator.cancel();
     }
 
-    private String recordLabel(String title, String target) {
-        Uri uri = Uri.parse(target);
-        if ("www.baidu.com".equals(uri.getHost()) && "/s".equals(uri.getPath())
-            && uri.getQueryParameter("wd") != null) return uri.getQueryParameter("wd");
-        return title == null || title.trim().isEmpty() ? displayAddress(target) : title.trim();
-    }
-
-    private String recordSubtitle(String target) {
-        Uri uri = Uri.parse(target);
-        if ("www.baidu.com".equals(uri.getHost()) && "/s".equals(uri.getPath())
-            && uri.getQueryParameter("wd") != null) return "搜索：" + uri.getQueryParameter("wd");
-        return target;
-    }
-
-    private void updateHomeOffset() {
-        if (homeScroll == null || homeBody == null || homeTopSpacer == null || homeBottomSpacer == null) return;
-        int top = Math.round(homeScroll.getHeight() * .28f);
-        updateSpacer(homeTopSpacer, top);
-        updateSpacer(homeBottomSpacer, dp(60));
-        homeBody.setTranslationY(0);
-    }
-
-    private void updateSpacer(Space spacer, int height) {
-        ViewGroup.LayoutParams params = spacer.getLayoutParams();
-        if (params.height == height) return;
-        params.height = height;
-        spacer.setLayoutParams(params);
-    }
-
-    private String displayAddress(String address) {
-        if (address.isEmpty()) return "";
-        String localFile = BrowserRoutePolicy.workspaceViewDisplay(address);
-        if (!localFile.isEmpty()) return localFile;
-        Uri uri = Uri.parse(address);
-        if ("www.baidu.com".equals(uri.getHost()) && "/s".equals(uri.getPath())
-            && uri.getQueryParameter("wd") != null) return uri.getQueryParameter("wd");
-        return uri.getHost() == null ? address : uri.getHost();
-    }
-
+    // ================= 11. 会话附着、认证、文件选择与生命周期 =================
     private void attachSession() {
-        if (session == null || isFinishing()) return;
+        if (session == null || isFinishing() || isDestroyed()) return;
+        if (session != attachedSession) {
+            attachedSession = session;
+            expandedDiagnosticId = -1L;
+            diagnosticBodyPages.clear();
+        }
         ready = false;
+        resetRenderedVersions();
         session.attach(this, this, () -> {
-            if (!resumed || isFinishing()) return;
+            if (!resumed || isFinishing() || isDestroyed()) return;
+            if (session == null) return;
             if (session.view.getParent() instanceof ViewGroup parent) parent.removeView(session.view);
             webContainer.addView(session.view, new FrameLayout.LayoutParams(-1, -1));
             ready = true;
@@ -1341,56 +2469,79 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             initialUrl = "";
             if (!pendingUrl.isEmpty()) {
                 try { session.navigate(pendingUrl); }
-                catch (IllegalArgumentException invalid) { homeInput.setError(invalid.getMessage()); }
+                catch (IllegalArgumentException invalid) {
+                    Toast.makeText(this, invalid.getMessage(), Toast.LENGTH_SHORT).show();
+                }
             }
-            deliverFileResult(); render();
+            deliverFileResult();
+            render();
         });
     }
 
     @Override public void changed() { if (!isFinishing() && !isDestroyed()) render(); }
+
     @Override public void invalidated(String message) {
         diagnostic("native.browser.lifecycle", DiagnosticsPolicy.fields(
             "phase", "failure", "reason", "failed"));
         cancelFileChooser();
+        if (authDialog != null) { authDialog.cancel(); authDialog = null; }
+        dismissActiveDialog();
+        session = null;
+        attachedSession = null;
         ready = false;
-        failure.setText(message); failure.setVisibility(View.VISIBLE);
-        settingsButton.setEnabled(false); homeInput.setEnabled(false); addressInput.setEnabled(false);
-        bookmarkButton.setEnabled(false); userAgentRow.setEnabled(false);
-        credentialsButton.setEnabled(false); credentialRecordingSwitch.setEnabled(false);
-        bookmarksButton.setEnabled(false); historyButton.setEnabled(false);
-        clearPageButton.setEnabled(false);
-        progress.setVisibility(View.INVISIBLE);
+        BrowserUiState.Transition transition = uiState.onSessionInvalidated();
+        if (transition.shouldHideKeyboard()) hideKeyboard();
+        expandedDiagnosticId = -1L;
+        diagnosticBodyPages.clear();
+        resetRenderedVersions();
+        if (progress != null) progress.setVisibility(View.GONE);
+        // 先渲染收起旧壳层、浮层与二级页，再展示错误覆盖层，避免 render() 按旧会话状态覆写错误态。
+        render();
+        showErrorState("浏览器暂不可用",
+            message == null || message.isEmpty() ? "请返回会话后重试" : message, false, authority != null);
     }
 
     @Override public void requestAuthentication(String host, HttpAuthHandler handler) {
-        if (!resumed || isFinishing()) { handler.cancel(); return; }
-        if (authDialog != null) authDialog.dismiss();
-        LinearLayout fields = column(); fields.setPadding(dp(20), dp(8), dp(20), 0);
+        if (!resumed || isFinishing() || isDestroyed()) { handler.cancel(); return; }
+        if (authDialog != null) { authDialog.cancel(); authDialog = null; }
+        LinearLayout fields = column();
+        fields.setPadding(dp(20), dp(8), dp(20), 0);
         EditText username = input("用户名", fontSize), password = input("密码", fontSize);
         password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        fields.addView(username); fields.addView(password);
-        authDialog = new AlertDialog.Builder(this).setTitle(host + " 需要登录").setView(fields)
-            .setPositiveButton("登录", (dialog, which) -> {
+        fields.addView(username);
+        fields.addView(password);
+        // 用户明确要求：认证弹窗不可经返回手势或弹窗外点击关闭，只能点击按钮操作。
+        authDialog = newAlertBuilder()
+            .setTitle(host + " 需要登录")
+            .setView(fields)
+            .setCancelable(false)
+            .setPositiveButton("登录", (d, which) -> {
                 String user = username.getText().toString(), secret = password.getText().toString();
                 if (session != null) session.recordHttpCredentials(user, secret);
                 handler.proceed(user, secret);
             })
-            .setNegativeButton("取消", (dialog, which) -> handler.cancel())
-            .setOnCancelListener(dialog -> handler.cancel()).create();
-        showDialog(authDialog);
+            .setNegativeButton("取消", (d, which) -> handler.cancel())
+            .setOnCancelListener(d -> handler.cancel())
+            .create();
+        authDialog.setCanceledOnTouchOutside(false);
+        authDialog.setOnDismissListener(d -> { if (authDialog == d) authDialog = null; });
+        authDialog.show();
+        Button positive = authDialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (positive != null) positive.setTextColor(accentTextColor);
+        Button negative = authDialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+        if (negative != null) negative.setTextColor(foreground);
     }
 
     @Override public void chooseFiles(ValueCallback<Uri[]> callback, WebChromeClient.FileChooserParams parameters) {
         cancelFileChooser();
         if (!ready || !resumed || session == null) { callback.onReceiveValue(null); return; }
-        fileChooser = callback; fileChooserSession = session;
+        fileChooser = callback;
+        fileChooserSession = session;
         fileChooserGeneration = session.pageGeneration();
         fileRequest = nextFileRequest++;
         if (nextFileRequest > 60000) nextFileRequest = 5300;
-        Intent picker;
         try {
-            picker = parameters.createIntent();
-            startActivityForResult(picker, fileRequest);
+            startActivityForResult(parameters.createIntent(), fileRequest);
         } catch (ActivityNotFoundException | SecurityException | IllegalArgumentException unavailable) {
             Intent documents = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
             String[] acceptTypes = parameters.getAcceptTypes();
@@ -1433,162 +2584,516 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     }
 
     private void deliverFileResult() {
-        // Activity results arrive before onResume: wait for proxy/identity reattachment first.
         if (!fileResultReady || !ready || !resumed || fileChooser == null) return;
         ValueCallback<Uri[]> callback = fileChooser;
         Uri[] result = session == fileChooserSession && session.canDeliverFiles(fileChooserGeneration)
             ? fileResult : null;
-        fileChooser = null; fileChooserSession = null; fileRequest = -1;
-        fileResult = null; fileResultReady = false;
+        fileChooser = null;
+        fileChooserSession = null;
+        fileRequest = -1;
+        fileResult = null;
+        fileResultReady = false;
         callback.onReceiveValue(result);
     }
 
     private void cancelFileChooser() {
         int previousRequest = fileRequest;
         ValueCallback<Uri[]> callback = fileChooser;
-        fileChooser = null; fileChooserSession = null; fileRequest = -1;
-        fileResult = null; fileResultReady = false;
+        fileChooser = null;
+        fileChooserSession = null;
+        fileRequest = -1;
+        fileResult = null;
+        fileResultReady = false;
         if (callback != null) callback.onReceiveValue(null);
         if (previousRequest >= 0) {
             try { finishActivity(previousRequest); }
-            catch (IllegalArgumentException | IllegalStateException ignored) {
-                // The picker may have already returned or the Activity may be finishing.
-            }
+            catch (IllegalArgumentException | IllegalStateException ignored) { }
         }
     }
 
     @Override protected void onResume() {
-        super.onResume(); resumed = true; haptics.setForeground(true);
+        super.onResume();
+        resumed = true;
+        haptics.setForeground(true);
         if (session != null) attachSession();
     }
+
     @Override protected void onPause() {
-        resumed = false; ready = false; haptics.setForeground(false);
-        dismissUserAgentMenu();
+        resumed = false;
+        ready = false;
+        haptics.setForeground(false);
+        cancelBodyAnimators();
         if (authDialog != null) { authDialog.cancel(); authDialog = null; }
+        dismissActiveDialog();
         if (session != null) session.detach(this);
         super.onPause();
     }
+
     @Override protected void onDestroy() {
-        diagnostic("native.browser.lifecycle", DiagnosticsPolicy.fields(
-            "phase", "destroy"));
+        diagnostic("native.browser.lifecycle", DiagnosticsPolicy.fields("phase", "destroy"));
         haptics.setForeground(false);
-        dismissUserAgentMenu();
+        cancelBodyAnimators();
+        if (authDialog != null) { authDialog.cancel(); authDialog = null; }
+        dismissActiveDialog();
         cancelFileChooser();
         if (session != null) session.detach(this);
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null)
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         super.onDestroy();
     }
+
+    // 用户明确要求：内置浏览器的返回必须点击界面按钮触发，禁止手机侧滑返回手势或系统返回键触发网页后退、关闭二级页或退出浏览器。
+    @SuppressWarnings("deprecation")
     @Override public void onBackPressed() {
-        if (Build.VERSION.SDK_INT >= 30 && root.getRootWindowInsets() != null
-            && root.getRootWindowInsets().isVisible(WindowInsets.Type.ime())) {
-            hideKeyboard(); return;
-        }
-        if (settings) { settings = false; render(); return; }
-        if (internalPage != InternalPage.NONE) { internalPage = InternalPage.NONE; render(); return; }
-        if (ready && session.back()) return;
-        finish();
+        // 刻意不调用 super.onBackPressed()，屏蔽系统返回手势/返回键。
     }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @SuppressWarnings("deprecation")
     @Override public void finish() {
         super.finish();
         overridePendingTransition(R.anim.browser_hold, R.anim.browser_exit);
     }
+
+    // ================= 12. 通用 UI 构建与格式化工具 =================
+    private LinearLayout buildRecordItemView(String title, String target, Runnable open, Runnable remove, boolean fullUrlSub) {
+        LinearLayout row = row();
+        row.setMinimumHeight(dp(52));
+        row.setPadding(dp(12), dp(8), dp(6), dp(8));
+        row.setBackground(ripple());
+        row.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            open.run();
+        });
+
+        boolean isFile = !BrowserRoutePolicy.workspaceViewDisplay(target).isEmpty();
+        boolean isLocal = !isFile && (target.contains("localhost") || target.contains("127.0.0.1") || target.contains("192.168."));
+        FrameLayout badge = new FrameLayout(this);
+        badge.setBackground(rounded(isFile ? okBg : isLocal ? accentSoftColor : surface,
+            isFile || isLocal ? Color.TRANSPARENT : line, 8));
+        if (isFile) {
+            badge.addView(tintedIcon(R.drawable.browser_file, okFg),
+                new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER));
+        } else {
+            String primary = recordLabel(title, target);
+            String initial = BrowserAddressHelper.firstGlyph(primary);
+            TextView initTv = text(initial, fontSize * 0.84f, isLocal ? accentTextColor : muted);
+            initTv.setTypeface(null, Typeface.BOLD);
+            initTv.setGravity(Gravity.CENTER);
+            badge.addView(initTv, new FrameLayout.LayoutParams(-1, -1));
+        }
+        row.addView(badge, new LinearLayout.LayoutParams(dp(30), dp(30)));
+
+        LinearLayout labels = column();
+        TextView titleView = text(recordLabel(title, target), fontSize * 0.92f, foreground);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        TextView subView = text(fullUrlSub ? recordSubtitle(target) : displayAddress(target), fontSize * 0.76f, muted);
+        subView.setSingleLine(true);
+        subView.setEllipsize(TextUtils.TruncateAt.END);
+        labels.addView(titleView);
+        labels.addView(subView);
+        LinearLayout.LayoutParams lbLp = new LinearLayout.LayoutParams(0, -2, 1);
+        lbLp.leftMargin = dp(10);
+        row.addView(labels, lbLp);
+
+        if (remove != null) {
+            ImageButton del = iconButton(R.drawable.browser_delete, "删除记录", remove);
+            row.addView(del, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        }
+        return row;
+    }
+
+    private EditText createSearchField(LinearLayout parent, String hint, java.util.function.Consumer<String> onQuery) {
+        LinearLayout box = row();
+        box.setPadding(dp(10), 0, dp(6), 0);
+        box.setBackground(rounded(surface, line, 10));
+        box.addView(tintedIcon(R.drawable.browser_search, muted), new LinearLayout.LayoutParams(dp(16), dp(16)));
+
+        EditText edit = new EditText(this);
+        edit.setHint(hint);
+        edit.setTextSize(fontSize * 0.88f);
+        edit.setTextColor(foreground);
+        edit.setHintTextColor(muted);
+        edit.setSingleLine(true);
+        edit.setBackgroundColor(Color.TRANSPARENT);
+        edit.setPadding(0, dp(4), 0, dp(4));
+        edit.setGravity(Gravity.CENTER_VERTICAL);
+        edit.setMinHeight(dp(38));
+        edit.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        edit.setSaveEnabled(false);
+        LinearLayout.LayoutParams edLp = new LinearLayout.LayoutParams(0, -2, 1);
+        edLp.leftMargin = dp(8);
+        box.addView(edit, edLp);
+
+        ImageButton clearBtn = pillSmallIconButton(R.drawable.browser_delete, "清空搜索", () -> edit.setText(""));
+        clearBtn.setVisibility(View.GONE);
+        box.addView(clearBtn, new LinearLayout.LayoutParams(dp(28), dp(28)));
+
+        edit.setOnEditorActionListener((view, action, event) -> {
+            boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                && event.getAction() == KeyEvent.ACTION_DOWN;
+            if (action == EditorInfo.IME_ACTION_SEARCH || action == EditorInfo.IME_ACTION_DONE || enter) {
+                hideKeyboard();
+                return true;
+            }
+            return false;
+        });
+        edit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(Editable s) {
+                clearBtn.setVisibility(s.length() > 0 ? View.VISIBLE : View.GONE);
+                onQuery.accept(s.toString());
+            }
+        });
+        parent.addView(box, marginTop(8));
+        return edit;
+    }
+
+    private LinearLayout miniActionButton(int iconRes, String label, Runnable action) {
+        LinearLayout btn = row();
+        btn.setGravity(Gravity.CENTER);
+        btn.setMinimumHeight(dp(28));
+        btn.setPadding(dp(9), dp(4), dp(9), dp(4));
+        btn.setBackground(rippleRounded(cardColor, line, 6));
+        btn.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            action.run();
+        });
+        if (iconRes != 0) {
+            btn.addView(tintedIcon(iconRes, foreground), new LinearLayout.LayoutParams(dp(12), dp(12)));
+        }
+        TextView tv = text(label, fontSize * 0.78f, foreground);
+        tv.setSingleLine(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        if (iconRes != 0) lp.leftMargin = dp(4);
+        btn.addView(tv, lp);
+        btn.setLayoutParams(new LinearLayout.LayoutParams(-2, -2));
+        return btn;
+    }
+
+    private void copyToClipboard(String label, String content, boolean sensitive, String toastMsg) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm == null) return;
+        String value = content == null ? "" : content;
+        boolean truncated = false;
+        if (value.length() > MAX_CLIPBOARD_CHARS) {
+            value = value.substring(0, MAX_CLIPBOARD_CHARS);
+            truncated = true;
+        }
+        ClipData clip = ClipData.newPlainText(label, value);
+        if (sensitive && Build.VERSION.SDK_INT >= 33) {
+            PersistableBundle extras = new PersistableBundle();
+            extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+            clip.getDescription().setExtras(extras);
+        }
+        try {
+            cm.setPrimaryClip(clip);
+            Toast.makeText(this, truncated ? toastMsg + "（内容较长已截断）" : toastMsg, Toast.LENGTH_SHORT).show();
+        } catch (RuntimeException failure) {
+            Toast.makeText(this, "复制失败，内容过长或剪贴板不可用", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private TextView settingsGroupLabel(String title, int topMarginDp) {
+        TextView tv = text(title, fontSize * 0.84f, muted);
+        tv.setTypeface(null, Typeface.BOLD);
+        tv.setPadding(dp(4), dp(topMarginDp), dp(4), 0);
+        return tv;
+    }
+
+    private LinearLayout settingsCard() {
+        LinearLayout card = column();
+        card.setBackground(rounded(cardColor, line, 12));
+        return card;
+    }
+
+    private Button segButton(String label, Runnable action) {
+        Button btn = textButton(label, action);
+        btn.setTextSize(fontSize * 0.88f);
+        btn.setTypeface(null, Typeface.BOLD);
+        btn.setSingleLine(true);
+        btn.setEllipsize(TextUtils.TruncateAt.END);
+        btn.setMinHeight(0);
+        btn.setMinimumHeight(dp(34));
+        btn.setPadding(dp(6), dp(5), dp(6), dp(5));
+        return btn;
+    }
+
+    private void styleSegButton(Button btn, boolean active) {
+        btn.setTextColor(active ? foreground : muted);
+        btn.setBackground(rounded(active ? cardColor : Color.TRANSPARENT, Color.TRANSPARENT, 7));
+    }
+
+    private String diagnosticStatus(BrowserSession.DiagnosticEvent event) {
+        if (event.failure) return event.statusCode > 0 ? String.valueOf(event.statusCode) : "失败";
+        if (event.statusCode > 0) return String.valueOf(event.statusCode);
+        // 页面结束不能证明请求成功；缺少真实状态时显示中性的“未确认”，与会话采集规则一致。
+        if ("未确认".equals(event.status)) return "未确认";
+        return event.response ? "完成" : "请求";
+    }
+
+    private int diagnosticStatusColor(BrowserSession.DiagnosticEvent event, boolean textColor) {
+        if (event.failure) return textColor ? errFg : errBg;
+        if ("未确认".equals(event.status) || event.statusCode >= 300 && event.statusCode < 400)
+            return textColor ? muted : neutralBg;
+        if (event.response) return textColor ? okFg : okBg;
+        return textColor ? accentTextColor : accentSoftColor;
+    }
+
+    private int diagnosticBarColor(BrowserSession.DiagnosticEvent event) {
+        if (event.failure) return errFg;
+        if ("未确认".equals(event.status) || event.statusCode >= 300 && event.statusCode < 400) return muted;
+        if (event.response) return okFg;
+        return accent;
+    }
+
+    private String urlPathDisplay(String value) {
+        if (value == null || value.isEmpty()) return "";
+        try {
+            Uri uri = Uri.parse(value);
+            String path = uri.getEncodedPath();
+            String query = uri.getEncodedQuery();
+            if (path == null || path.isEmpty()) path = "/";
+            return query == null || query.isEmpty() ? path : path + "?" + query;
+        } catch (RuntimeException ignored) {
+            return value;
+        }
+    }
+
+    private String hostDisplay(String value) {
+        if (value == null || value.isEmpty()) return "";
+        try {
+            Uri uri = Uri.parse(value);
+            String host = uri.getHost();
+            if (host == null) return value;
+            int port = uri.getPort();
+            return port > 0 ? host + ":" + port : host;
+        } catch (RuntimeException ignored) {
+            return value;
+        }
+    }
+
+    private String resourceTypeLabel(String value) {
+        return value == null || value.isEmpty() ? "resource" : value;
+    }
+
+    private String durationLabel(long durationMs) {
+        if (durationMs <= 0) return "--";
+        if (durationMs < 1000) return durationMs + "ms";
+        if (durationMs < 60_000) return compactDecimal(durationMs / 1000d) + "s";
+        if (durationMs < 3_600_000) return compactDecimal(durationMs / 60_000d) + "m";
+        return compactDecimal(durationMs / 3_600_000d) + "h";
+    }
+
+    private String compactDecimal(double value) {
+        if (value >= 100) return String.format(Locale.ROOT, "%.0f", value);
+        return String.format(Locale.ROOT, "%.1f", value).replaceAll("\\.0$", "");
+    }
+
+    private String sizeLabel(long sizeBytes) {
+        if (sizeBytes <= 0) return "0 B";
+        if (sizeBytes < 1024) return sizeBytes + " B";
+        if (sizeBytes < 1024 * 1024) return String.format(Locale.getDefault(), "%.1f KB", sizeBytes / 1024f);
+        return String.format(Locale.getDefault(), "%.1f MB", sizeBytes / (1024f * 1024f));
+    }
+
+    private String userAgentLabel(String mode) {
+        if (BrowserPreferences.UA_DESKTOP.equals(mode)) return "电脑版";
+        if (BrowserPreferences.UA_IPHONE.equals(mode)) return "iPhone";
+        return "手机版";
+    }
+
+    private String recordLabel(String title, String target) {
+        Uri uri = Uri.parse(target);
+        if ("www.baidu.com".equals(uri.getHost()) && "/s".equals(uri.getPath())
+            && uri.getQueryParameter("wd") != null) return uri.getQueryParameter("wd");
+        return title == null || title.trim().isEmpty() ? displayAddress(target) : title.trim();
+    }
+
+    private String recordSubtitle(String target) {
+        Uri uri = Uri.parse(target);
+        if ("www.baidu.com".equals(uri.getHost()) && "/s".equals(uri.getPath())
+            && uri.getQueryParameter("wd") != null) return "搜索：" + uri.getQueryParameter("wd");
+        return target;
+    }
+
+    private String displayAddress(String address) {
+        if (address == null || address.isEmpty()) return "";
+        String localFile = BrowserRoutePolicy.workspaceViewDisplay(address);
+        if (!localFile.isEmpty()) return localFile;
+        Uri uri = Uri.parse(address);
+        if ("www.baidu.com".equals(uri.getHost()) && "/s".equals(uri.getPath())
+            && uri.getQueryParameter("wd") != null) return uri.getQueryParameter("wd");
+        String host = uri.getHost();
+        if (host == null) return address;
+        int port = uri.getPort();
+        return port > 0 ? host + ":" + port : host;
+    }
+
+    private TextView emptyState(String value) {
+        TextView view = text(value, fontSize * 0.90f, muted);
+        view.setPadding(dp(8), dp(20), dp(8), dp(20));
+        return view;
+    }
+
     private void hideKeyboard() {
         InputMethodManager keyboard = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-        keyboard.hideSoftInputFromWindow(root.getWindowToken(), 0);
-        root.requestFocus();
+        if (keyboard != null && rootHost != null) {
+            keyboard.hideSoftInputFromWindow(rootHost.getWindowToken(), 0);
+            rootHost.requestFocus();
+        }
     }
+
     private void diagnostic(String name, JSONObject fields) {
         BrowserAuthority.recordDiagnostic(authority, name, fields);
     }
-    private void addSettingsDivider(LinearLayout body) {
-        View divider = divider();
-        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, dp(1));
-        layout.topMargin = dp(28);
-        layout.bottomMargin = dp(24);
-        body.addView(divider, layout);
+
+    private void dismissActiveDialog() {
+        if (activeDialog != null) {
+            activeDialog.dismiss();
+            activeDialog = null;
+        }
     }
-    private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
-    private LinearLayout column() {
-        LinearLayout view = new LinearLayout(this); view.setOrientation(LinearLayout.VERTICAL); return view;
-    }
-    private LinearLayout row() {
-        LinearLayout view = new LinearLayout(this); view.setOrientation(LinearLayout.HORIZONTAL);
-        view.setGravity(Gravity.CENTER_VERTICAL); return view;
-    }
-    private TextView text(String value, float size, int color) {
-        TextView view = new TextView(this); view.setText(value); view.setTextSize(size); view.setTextColor(color); return view;
-    }
-    private EditText input(String hint, float size) {
-        EditText view = new EditText(this); view.setHint(hint); view.setTextSize(size);
-        view.setTextColor(foreground); view.setHintTextColor(muted); view.setSingleLine(true);
-        view.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        view.setImeOptions(EditorInfo.IME_ACTION_GO); view.setSaveEnabled(false);
-        view.setSelectAllOnFocus(true); return view;
-    }
+
     private void showDialog(AlertDialog dialog) {
+        dismissActiveDialog();
+        activeDialog = dialog;
+        // 用户明确要求：确认弹窗不可通过返回手势或点击外部取消，只能点击按钮操作。
+        dialog.setCancelable(false);
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.setOnDismissListener(d -> { if (activeDialog == d) activeDialog = null; });
         dialog.show();
         Button positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-        if (positive != null) positive.setTextColor(accent);
+        if (positive != null) positive.setTextColor(accentTextColor);
         Button negative = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
         if (negative != null) negative.setTextColor(foreground);
     }
 
-    private Button textButton(String label, Runnable action) {
-        Button view = new Button(this); view.setText(label); view.setAllCaps(false);
-        view.setTextSize(fontSize * .85714f); view.setTextColor(foreground);
-        view.setMinWidth(0); view.setMinimumWidth(dp(48)); view.setMinHeight(0); view.setMinimumHeight(dp(36));
-        view.setPadding(dp(8), dp(6), dp(8), dp(6)); view.setBackground(ripple());
-        view.setOnClickListener(ignored -> {
-            haptics.perform(view, "haptic-click");
-            action.run();
-        }); return view;
+    private int dp(float value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    private LinearLayout.LayoutParams marginTop(int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(topDp);
+        return lp;
     }
-    private Button primaryButton(String label, Runnable action) {
-        Button view = textButton(label, action);
-        view.setTextSize(fontSize * .95f);
-        view.setTextColor(onAccent());
-        view.setMinimumHeight(dp(48));
-        view.setBackground(rounded(accent, accent, 10));
+    private LinearLayout column() {
+        LinearLayout view = new LinearLayout(this);
+        view.setOrientation(LinearLayout.VERTICAL);
         return view;
     }
-    private Button footerAction(int resource, String label, String description, Runnable action) {
-        Button view = textButton(label, action);
-        view.setTextSize(fontSize * .70f);
+    private LinearLayout row() {
+        LinearLayout view = new LinearLayout(this);
+        view.setOrientation(LinearLayout.HORIZONTAL);
+        view.setGravity(Gravity.CENTER_VERTICAL);
+        return view;
+    }
+    private TextView text(String value, float size, int color) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        return view;
+    }
+    private EditText input(String hint, float size) {
+        EditText view = new EditText(this);
+        view.setHint(hint);
+        view.setTextSize(size);
+        view.setTextColor(foreground);
+        view.setHintTextColor(muted);
         view.setSingleLine(true);
-        view.setIncludeFontPadding(false);
-        view.setGravity(Gravity.CENTER);
-        view.setMinWidth(0); view.setMinimumWidth(0);
-        view.setMinHeight(0); view.setMinimumHeight(0);
-        view.setPadding(dp(2), dp(2), dp(2), dp(1));
-        view.setCompoundDrawablesWithIntrinsicBounds(0, resource, 0, 0);
-        view.setCompoundDrawablePadding(0);
-        view.setCompoundDrawableTintList(ColorStateList.valueOf(foreground));
-        view.setContentDescription(description);
-        view.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
+        view.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        view.setImeOptions(EditorInfo.IME_ACTION_GO);
+        view.setSaveEnabled(false);
         return view;
     }
-    private ImageButton icon(int resource, String description, Runnable action) {
-        ImageButton view = new ImageButton(this); view.setImageResource(resource);
-        view.setImageTintList(ColorStateList.valueOf(foreground)); view.setContentDescription(description);
-        view.setPadding(dp(10), dp(10), dp(10), dp(10)); view.setBackground(ripple());
-        view.setLayoutParams(new LinearLayout.LayoutParams(dp(44), dp(44)));
-        view.setOnClickListener(ignored -> {
-            haptics.perform(view, "haptic-click");
-            action.run();
-        }); return view;
+    private ImageView tintedIcon(int res, int tint) {
+        ImageView iv = new ImageView(this);
+        iv.setImageResource(res);
+        iv.setImageTintList(ColorStateList.valueOf(tint));
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        return iv;
     }
-    private boolean darkTheme() {
-        return Color.red(background) * 299 + Color.green(background) * 587
-            + Color.blue(background) * 114 <= 128000;
+    private Button textButton(String label, Runnable action) {
+        Button view = new Button(this);
+        view.setText(label);
+        view.setAllCaps(false);
+        view.setTextSize(fontSize * 0.86f);
+        view.setTextColor(foreground);
+        view.setMinWidth(0);
+        view.setMinimumWidth(dp(44));
+        view.setMinHeight(0);
+        view.setMinimumHeight(dp(36));
+        view.setPadding(dp(10), dp(4), dp(10), dp(4));
+        view.setBackground(ripple());
+        view.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            action.run();
+        });
+        return view;
+    }
+    private ImageButton iconButton(int resource, String description, Runnable action) {
+        ImageButton view = new ImageButton(this);
+        view.setImageResource(resource);
+        view.setImageTintList(ColorStateList.valueOf(foreground));
+        view.setContentDescription(description);
+        view.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        view.setPadding(dp(9), dp(9), dp(9), dp(9));
+        view.setBackground(ripple());
+        view.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            action.run();
+        });
+        return view;
+    }
+    private ImageButton pillSmallIconButton(int resource, String description, Runnable action) {
+        ImageButton view = new ImageButton(this);
+        view.setImageResource(resource);
+        view.setImageTintList(ColorStateList.valueOf(muted));
+        view.setContentDescription(description);
+        view.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        view.setPadding(dp(7), dp(7), dp(7), dp(7));
+        view.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 16));
+        view.setOnClickListener(v -> {
+            haptics.perform(v, "haptic-click");
+            action.run();
+        });
+        return view;
+    }
+    private boolean darkTheme() { return !isLightColor(background); }
+    private int accentWithAlpha(int alpha) {
+        return Color.argb(alpha, Color.red(accent), Color.green(accent), Color.blue(accent));
+    }
+    private int onAccent() {
+        double brightness = Color.red(accent) * 0.299 + Color.green(accent) * 0.587 + Color.blue(accent) * 0.114;
+        return brightness > 150 ? Color.rgb(23, 23, 23) : Color.WHITE;
     }
     private RippleDrawable ripple() {
+        return rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 10);
+    }
+    private RippleDrawable rippleRounded(int fill, int border, float radius) {
         return new RippleDrawable(ColorStateList.valueOf((foreground & 0x00ffffff) | 0x22000000),
-            rounded(Color.TRANSPARENT, Color.TRANSPARENT, 10), rounded(Color.WHITE, Color.TRANSPARENT, 10));
+            rounded(fill, border, radius), rounded(Color.WHITE, Color.TRANSPARENT, radius));
     }
     private GradientDrawable rounded(int fill, int border, float radius) {
-        GradientDrawable drawable = new GradientDrawable(); drawable.setColor(fill);
-        drawable.setCornerRadius(dp(radius)); drawable.setStroke(dp(1), border); return drawable;
+        return roundedStroke(fill, border, radius, 1f);
     }
-    private View divider() { View view = new View(this); view.setBackgroundColor(line); return view; }
+    private GradientDrawable roundedStroke(int fill, int border, float radius, float strokeDp) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(fill);
+        drawable.setCornerRadius(dp(radius));
+        drawable.setStroke(dp(strokeDp), border);
+        return drawable;
+    }
+    private View divider() {
+        View view = new View(this);
+        view.setBackgroundColor(line);
+        return view;
+    }
 }

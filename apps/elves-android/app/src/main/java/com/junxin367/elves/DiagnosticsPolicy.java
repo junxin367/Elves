@@ -40,7 +40,10 @@ final class DiagnosticsPolicy {
         "origin-mismatch", "missing-fields", "stream-open", "stream-error", "poll",
         "replace", "heartbeat", "worker-timeout", "worker-response-timeout",
         "all-channels-disconnected", "route-change", "socket-open-timeout",
-        "socket-idle-timeout", "handshake-invalid", "page-resume", "startup", "sensor", "timer"
+        "socket-idle-timeout", "handshake-invalid", "page-resume", "startup", "sensor", "timer",
+        "write-rejected", "readback-missing", "synced", "stale-callback", "bridge-unsupported",
+        "http-auth", "invalid-payload", "generation-mismatch", "waiting-dom", "attempt",
+        "dom-not-ready", "missing-password", "ambiguous-password", "install"
     );
     private static final Set<String> ERROR_TYPES = set(
         "unknown", "network", "timeout", "http", "ssl", "renderer", "resource", "parse",
@@ -56,6 +59,13 @@ final class DiagnosticsPolicy {
         "NoSuchElementException", "ConcurrentModificationException",
         "JSONException", "IllegalArgumentException", "IllegalStateException",
         "SecurityException", "RuntimeException", "CancelledException"
+    );
+    private static final Set<String> ROUTE_NAMES = set(
+        "zrok", "ngrok", "local-browser", "proxy-config", "invalid-target", "not-matched",
+        "computer", "device", "prepare", "profile", "authority", "session", "preferences",
+        "proxy", "proxy-all", "webview", "ready", "document-request", "document-response",
+        "document-body", "document-policy", "document-authorization",
+        "capacity", "main-frame", "stale-callback"
     );
     private static final Set<String> BLOCKED_BY = set(
         "ready", "delete", "busy", "stopping", "compaction-edit", "compaction-scope",
@@ -221,7 +231,7 @@ final class DiagnosticsPolicy {
                 return set("create", "start", "open", "close", "retry", "resume", "pause", "stop", "destroy", "login",
                     "page", "ready", "authenticated", "check", "download", "select", "rollback",
                     "request", "response", "end", "failure", "success", "pending", "failed",
-                    "complete", "before", "after", "body").contains(text);
+                    "complete", "before", "after", "body", "install", "capture").contains(text);
             case "version":
                 return text.matches("[0-9]+(?:\\.[0-9]+){1,3}(?:-debug)?")
                     || text.matches("[a-f0-9]{64}") || "builtin".equals(text);
@@ -230,7 +240,7 @@ final class DiagnosticsPolicy {
             case "webViewVersion":
                 return "unknown".equals(text) || text.matches("[0-9]+(?:\\.[0-9]+){1,4}");
             case "routeName":
-                return text.matches("[a-z][a-z0-9.-]{0,63}");
+                return ROUTE_NAMES.contains(text);
             case "readyState":
                 return set("loading", "interactive", "complete").contains(text);
             case "imageKind":
@@ -281,7 +291,7 @@ final class DiagnosticsPolicy {
     }
 
     static String safePath(String path) {
-        return isSafePath(path) ? path : "<other>";
+        return isSafePath(path) ? path : "/other";
     }
 
     private static boolean isSafePath(String path) {

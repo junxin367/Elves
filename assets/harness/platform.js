@@ -397,28 +397,106 @@ export function getAndroidNotificationSettings() {
   return requestAndroidNotificationBridge("notification-settings-get");
 }
 
-function browserHexColor(value) {
-  let color = String(value || "").trim();
-  if (/^#[0-9a-f]{3}$/i.test(color)) color = "#" + [...color.slice(1)].map(x => x + x).join("");
-  const rgb = color.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*[\d.]+%?)?\s*\)$/i);
-  if (rgb) color = "#" + rgb.slice(1, 4).map(channel => Math.max(0, Math.min(255, Math.round(Number(channel))))
-    .toString(16).padStart(2, "0")).join("");
-  return /^#[0-9a-f]{6}$/i.test(color) ? color : "";
+function parseHexRgb(hex) {
+  if (!/^#[0-9a-f]{6}$/i.test(hex || "")) return null;
+  return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
+}
+
+function isLightHex(hex) {
+  const rgb = parseHexRgb(hex);
+  return !rgb || rgb[0] * 299 + rgb[1] * 587 + rgb[2] * 114 > 128000;
+}
+
+function parseColorRgba(value) {
+  const color = String(value || "").trim().toLowerCase();
+  if (!color) return null;
+  if (color === "transparent") return [0, 0, 0, 0];
+  if (/^#[0-9a-f]{3}$/.test(color)) {
+    return [
+      parseInt(color[1] + color[1], 16),
+      parseInt(color[2] + color[2], 16),
+      parseInt(color[3] + color[3], 16),
+      1
+    ];
+  }
+  if (/^#[0-9a-f]{4}$/.test(color)) {
+    return [
+      parseInt(color[1] + color[1], 16),
+      parseInt(color[2] + color[2], 16),
+      parseInt(color[3] + color[3], 16),
+      parseInt(color[4] + color[4], 16) / 255
+    ];
+  }
+  if (/^#[0-9a-f]{6}$/.test(color)) {
+    return [
+      parseInt(color.slice(1, 3), 16),
+      parseInt(color.slice(3, 5), 16),
+      parseInt(color.slice(5, 7), 16),
+      1
+    ];
+  }
+  if (/^#[0-9a-f]{8}$/.test(color)) {
+    return [
+      parseInt(color.slice(1, 3), 16),
+      parseInt(color.slice(3, 5), 16),
+      parseInt(color.slice(5, 7), 16),
+      parseInt(color.slice(7, 9), 16) / 255
+    ];
+  }
+  // 严格匹配 CSS 数值（拒绝孤点 "." 等无效字面量），同时支持小数、百分比通道与科学计数法。
+  const num = "[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:e[+-]?\\d+)?";
+  const commaPattern = new RegExp(
+    `^rgba?\\(\\s*(${num})(%?)\\s*,\\s*(${num})(%?)\\s*,\\s*(${num})(%?)(?:\\s*,\\s*(${num})(%?))?\\s*\\)$`
+  );
+  const spacePattern = new RegExp(
+    `^rgba?\\(\\s*(${num})(%?)\\s+(${num})(%?)\\s+(${num})(%?)(?:\\s*\\/\\s*(${num})(%?))?\\s*\\)$`
+  );
+  const match = color.match(commaPattern) || color.match(spacePattern);
+  if (!match) return null;
+  const channels = [0, 1, 2].map(index => {
+    const raw = Number(match[1 + index * 2]);
+    if (!Number.isFinite(raw)) return NaN;
+    const scaled = match[2 + index * 2] === "%" ? raw * 2.55 : raw;
+    return Math.max(0, Math.min(255, scaled));
+  });
+  if (channels.some(channel => !Number.isFinite(channel))) return null;
+  const rawAlpha = match[7] === undefined ? 1 : Number(match[7]) / (match[8] === "%" ? 100 : 1);
+  if (!Number.isFinite(rawAlpha)) return null;
+  return [channels[0], channels[1], channels[2], Math.max(0, Math.min(1, rawAlpha))];
+}
+
+function browserHexColor(value, backgroundHex = "") {
+  const rgba = parseColorRgba(value);
+  if (!rgba) return "";
+  const [r, g, b, alpha] = rgba;
+  // 主题派生色（如 --muted、--line）可能采用 rgba(...)、#rrggbbaa 或 transparent；
+  // 传入 Android 原生前按背景色预乘合成为不透明 #rrggbb，避免直接丢弃透明度通道导致分割线、边框与次要文字失真。
+  const bg = alpha < 1 ? parseHexRgb(backgroundHex) : null;
+  if (alpha < 1 && !bg) return "";
+  return "#" + [r, g, b].map((channel, index) => {
+    const blended = bg ? channel * alpha + bg[index] * (1 - alpha) : channel;
+    return Math.max(0, Math.min(255, Math.round(blended))).toString(16).padStart(2, "0");
+  }).join("");
 }
 
 function browserAppearance() {
-  const defaults = {
+  const lightDefaults = {
     background: "#ffffff", foreground: "#1f1f1f", muted: "#717171", line: "#e8e8e8", surface: "#f9f9f9",
     accent: "#171717"
   };
+  const darkDefaults = {
+    background: "#1c1c1c", foreground: "#e5e5e5", muted: "#9a9a9a", line: "#333333", surface: "#242424",
+    accent: "#4da3ff"
+  };
   const style = typeof document !== "undefined" && typeof getComputedStyle === "function"
     ? getComputedStyle(document.body || document.documentElement) : null;
-  const colors = {};
+  const background = browserHexColor(style?.getPropertyValue("--bg")) || lightDefaults.background;
+  const defaults = isLightHex(background) ? lightDefaults : darkDefaults;
+  const colors = { background };
   for (const [name, property] of Object.entries({
-    background: "--bg", foreground: "--text", muted: "--muted", line: "--line", surface: "--side",
-    accent: "--accent"
+    foreground: "--text", muted: "--muted", line: "--line", surface: "--side", accent: "--accent"
   })) {
-    colors[name] = browserHexColor(style?.getPropertyValue(property)) || defaults[name];
+    colors[name] = browserHexColor(style?.getPropertyValue(property), background) || defaults[name];
   }
   return { colors, fontSize: Math.max(12, Math.min(24, parseFloat(style?.fontSize) || 14)) };
 }

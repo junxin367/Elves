@@ -52427,3 +52427,69 @@ test("新建会话顶部创建说明按所选实例的本机/WSL 环境动态切
   const shellSource = remoteSource.moduleText("features/shell.js");
   assert.match(shellSource, /if\s*\(mainPane\?\.creating\)\s*\{[\s\S]*?creationLocationText\(creationInstanceId\)/);
 });
+
+test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合成 rgba 主题色", () => {
+  const vars = {
+    "--bg": "#222222",
+    "--text": "#d4d4d4",
+    "--muted": "rgba(212, 212, 212, 0.675)",
+    "--line": "rgba(212, 212, 212, 0.084)",
+    "--side": "#1d1d1d",
+    "--accent": "#0078d4",
+  };
+  const context = vm.createContext({
+    document: { body: {} },
+    getComputedStyle: () => ({
+      fontSize: "14px",
+      getPropertyValue: name => vars[name] || "",
+    }),
+    window: {},
+    navigator: {},
+    location: { origin: "https://example.test", href: "https://example.test/" },
+  });
+  vm.runInContext(platform.replace(/^export /gm, ""), context);
+  const dark = context.browserAppearance();
+  assert.equal(dark.colors.background, "#222222");
+  assert.equal(dark.colors.foreground, "#d4d4d4");
+  assert.equal(dark.colors.muted, "#9a9a9a");
+  assert.equal(dark.colors.line, "#313131");
+  assert.equal(dark.colors.surface, "#1d1d1d");
+  assert.equal(dark.colors.accent, "#0078d4");
+  assert.equal(dark.fontSize, 14);
+  Object.assign(vars, {
+    "--bg": "#ffffff",
+    "--text": "#1a1c1f",
+    "--muted": "rgba(26, 28, 31, 0.621)",
+    "--line": "rgba(26, 28, 31, 0.078)",
+    "--side": "#f6f6f6",
+  });
+  const light = context.browserAppearance();
+  assert.equal(light.colors.muted, "#717274");
+  assert.equal(light.colors.line, "#ededee");
+
+  // 扩展色值格式（#rgba / #rrggbbaa / transparent / 百分比 RGB / 科学计数法）与畸形色值降级
+  assert.equal(context.browserHexColor("#fff8", "#202020"), "#979797");
+  assert.equal(context.browserHexColor("#ffffff80", "#202020"), "#909090");
+  assert.equal(context.browserHexColor("transparent", "#222222"), "#222222");
+  assert.equal(context.browserHexColor("rgb(100% 0% 0% / 50%)", "#202020"), "#901010");
+  assert.equal(context.browserHexColor("rgba(255, 255, 255, 5e-1)", "#202020"), "#909090");
+  assert.equal(context.browserHexColor("rgba(., 0, 0, 0.5)", "#202020"), "");
+  assert.equal(context.browserHexColor("rgba(255, 255, 255, 0.5)", ""), "");
+
+  // 深色底色下 CSS 变量缺失或为不支持色域时，降级采用深色默认色而非浅色黑字
+  Object.assign(vars, {
+    "--bg": "#1e1e1e",
+    "--text": "oklch(0.9 0 0)",
+    "--muted": "rgba(., 0, 0, 0.5)",
+    "--line": "",
+    "--side": "",
+    "--accent": "",
+  });
+  const darkFallback = context.browserAppearance();
+  assert.equal(darkFallback.colors.background, "#1e1e1e");
+  assert.equal(darkFallback.colors.foreground, "#e5e5e5");
+  assert.equal(darkFallback.colors.muted, "#9a9a9a");
+  assert.equal(darkFallback.colors.line, "#333333");
+  assert.equal(darkFallback.colors.surface, "#242424");
+  assert.equal(darkFallback.colors.accent, "#4da3ff");
+});

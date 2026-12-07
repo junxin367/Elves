@@ -18,11 +18,14 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import okhttp3.Call;
+import okhttp3.ConnectionPool;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -38,6 +41,12 @@ final class WorkspaceDocumentClient implements AutoCloseable {
     private final Set<Call> currentCalls = new HashSet<>();
     // 单文件最多 4 MiB，同时读取正文的请求限制为 4 个；CSS、模块和图片不能互相取消。
     private final Semaphore readSlots = new Semaphore(4);
+    // 独立后台单线程用于执行 ConnectionPool.evictAll()，避免主线程同步关闭 HTTPS SSLSocket 触发 NetworkOnMainThreadException。
+    private final ExecutorService poolCleaner = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "elves-doc-pool-cleaner");
+        thread.setDaemon(true);
+        return thread;
+    });
     private volatile boolean closed;
 
     record Document(int status, String reason, String mime, String encoding,
@@ -62,8 +71,11 @@ final class WorkspaceDocumentClient implements AutoCloseable {
         http = new OkHttpClient.Builder()
             // 工作区文件是当前 Harness 的授权 API，直接访问已配对服务；
             // 不再经浏览器隧道让电脑重新访问自身公网入口，普通网页仍由 BrowserProxy 转发。
+            // 连接池空闲保活收紧至 25 秒（避开公网反代/FRP/NAT 常见的 60～120 秒静默回收窗口），
+            // 并开启连接失败重试以允许 OkHttp 在复用已过期 Keep-Alive 连接时自动重建，避免首次打开报 502。
             .proxy(Proxy.NO_PROXY)
-            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+            .connectionPool(new ConnectionPool(4, 25, TimeUnit.SECONDS))
+            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(true)
             .connectTimeout(15, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
             .callTimeout(60, TimeUnit.SECONDS).build();
     }
@@ -186,20 +198,96 @@ final class WorkspaceDocumentClient implements AutoCloseable {
         String userAgent, BooleanSupplier stillAuthorized) throws IOException {
         // 用户要求两种刷新都能读取原文件。授权来自原生会话，不能沿用沙箱页面的 Origin:null、
         // 丢失的 SameSite Cookie 或页面提供的请求头；预览资源只能由目录映射生成文件接口地址。
+        Request request = buildRequest(serviceOrigin, target, cookie, userAgent);
+        long expected = generation.get();
+        boolean acquired = false;
+        try {
+            try {
+                acquireReadSlot(expected, stillAuthorized);
+            } catch (IOException failure) {
+                throw new ReadFailure("document-request", 0, 0L, 0L, failure);
+            }
+            acquired = true;
+            for (int attempt = 0; ; attempt++) {
+                try {
+                    return executeReadAttempt(request, expected, stillAuthorized);
+                } catch (ReadFailure failure) {
+                    // 仅对“尚未收到任何 HTTP 状态与正文”的瞬时连接/断流失败（如移动端切后台或公网反代
+                    // 回收半开 Keep-Alive 连接导致 IOException/Connection reset）驱逐连接池后干净重试 1 次；
+                    // 重试前重新核对导航代次与设备授权，绝不越权或放大服务端明确返回的状态错误。
+                    boolean retryable = attempt == 0
+                        && "document-request".equals(failure.stage)
+                        && failure.status == 0
+                        && failure.loadedBytes == 0
+                        && isRetryableTransportFailure(failure.getCause());
+                    if (!retryable) throw failure;
+                    try {
+                        checkCurrent(expected, stillAuthorized);
+                    } catch (IOException cancelled) {
+                        throw new ReadFailure("document-request", 0, 0L, 0L, cancelled);
+                    }
+                    // read() 运行在 WebView 后台拦截线程，此处同步驱逐当前坏连接安全无阻塞主线程风险。
+                    http.connectionPool().evictAll();
+                }
+            }
+        } finally {
+            if (acquired) readSlots.release();
+        }
+    }
+
+    // Android Conscrypt 在半开 HTTPS 连接撞上 TCP RST/EPIPE 时抛基类 SSLException 而非 SocketException；
+    // 严格排除所有 TLS 握手/证书/主机校验/密钥/协议与超时异常，仅对可确认的对端断流复位放行单次驱逐池重试。
+    static boolean isRetryableTransportFailure(Throwable failure) {
+        if (failure == null) return false;
+        boolean isSsl = false;
+        boolean hasResetCause = false;
+        Throwable cursor = failure;
+        for (int depth = 0; cursor != null && depth < 8; depth++, cursor = cursor.getCause()) {
+            if (cursor instanceof InterruptedIOException) return false;
+            if (cursor instanceof javax.net.ssl.SSLHandshakeException
+                || cursor instanceof javax.net.ssl.SSLPeerUnverifiedException
+                || cursor instanceof javax.net.ssl.SSLKeyException
+                || cursor instanceof javax.net.ssl.SSLProtocolException
+                || cursor instanceof java.security.GeneralSecurityException) {
+                return false;
+            }
+            if (cursor instanceof javax.net.ssl.SSLException) isSsl = true;
+            if (cursor instanceof java.net.SocketException || cursor instanceof java.io.EOFException) {
+                hasResetCause = true;
+            }
+        }
+        if (!isSsl) return true;
+        if (hasResetCause) return true;
+        String message = failure.getMessage();
+        if (message == null) return false;
+        String lower = message.toLowerCase(Locale.ROOT);
+        if (lower.contains("timed out") || lower.contains("timeout")
+            || lower.contains("certificate") || lower.contains("handshake")) {
+            return false;
+        }
+        return lower.contains("connection reset")
+            || lower.contains("broken pipe")
+            || lower.contains("connection closed by peer")
+            || lower.contains("software caused connection abort")
+            || lower.contains("unexpected eof");
+    }
+
+    private Request buildRequest(String serviceOrigin, String target, String cookie, String userAgent) {
         Request.Builder request = new Request.Builder().url(target).get()
             .header("Cookie", cookie).header("Origin", serviceOrigin)
             .header("Accept-Encoding", "identity").header("Cache-Control", "no-cache")
             .header("skip_zrok_interstitial", "true");
         if (userAgent != null && !userAgent.isEmpty()) request.header("User-Agent", userAgent);
-        long expected = generation.get();
-        Call call = http.newCall(request.build());
-        boolean acquired = false;
+        return request.build();
+    }
+
+    private Document executeReadAttempt(Request request, long expected,
+        BooleanSupplier stillAuthorized) throws IOException {
+        Call call = http.newCall(request);
         String stage = "document-request";
         int status = 0;
         long expectedBytes = 0L, loadedBytes = 0L;
         try {
-            acquireReadSlot(expected, stillAuthorized);
-            acquired = true;
             synchronized (this) {
                 checkCurrent(expected, stillAuthorized);
                 currentCalls.add(call);
@@ -250,10 +338,13 @@ final class WorkspaceDocumentClient implements AutoCloseable {
                     mime, encoding, headers, bytes.toByteArray());
             }
         } catch (IOException failure) {
-            throw new ReadFailure(stage, status, expectedBytes, loadedBytes, failure);
+            // OkHttp RealCall.cancel() 抛出普通 IOException("Canceled") 而非 InterruptedIOException；
+            // 显式归类为 InterruptedIOException，防止已取消读取误入断连重试或错报网络故障。
+            IOException normalized = call.isCanceled() && !(failure instanceof InterruptedIOException)
+                ? new InterruptedIOException("文件读取已取消") : failure;
+            throw new ReadFailure(stage, status, expectedBytes, loadedBytes, normalized);
         } finally {
             synchronized (this) { currentCalls.remove(call); }
-            if (acquired) readSlots.release();
         }
     }
 
@@ -317,10 +408,24 @@ final class WorkspaceDocumentClient implements AutoCloseable {
         currentCalls.clear();
     }
 
+    void evictIdleConnections() {
+        if (closed) return;
+        try {
+            poolCleaner.execute(() -> http.connectionPool().evictAll());
+        } catch (RuntimeException ignored) { /* Executor already shut down during close(). */ }
+    }
+
     @Override public void close() {
         closed = true;
         cancel();
-        http.connectionPool().evictAll();
-        http.dispatcher().executorService().shutdown();
+        try {
+            poolCleaner.execute(() -> {
+                http.connectionPool().evictAll();
+                http.dispatcher().executorService().shutdown();
+            });
+        } catch (RuntimeException ignored) {
+            http.dispatcher().executorService().shutdown();
+        }
+        poolCleaner.shutdown();
     }
 }

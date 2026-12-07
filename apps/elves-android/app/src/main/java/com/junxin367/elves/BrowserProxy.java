@@ -2,6 +2,7 @@ package com.junxin367.elves;
 
 import android.os.IBinder;
 import org.json.JSONObject;
+import okhttp3.ConnectionPool;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -50,11 +51,18 @@ final class BrowserProxy implements AutoCloseable {
     private final ServerSocket server;
     private final String host;
     private final ExecutorService workers = Executors.newFixedThreadPool(MAX_CONNECTIONS);
+    // 独立后台清理线程，避免主线程在 detach/showHome/close 中同步关闭 HTTPS SSLSocket 触发 NetworkOnMainThreadException。
+    private final ExecutorService poolCleaner = Executors.newSingleThreadExecutor(task -> {
+        Thread thread = new Thread(task, "elves-proxy-pool-cleaner");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final Semaphore slots = new Semaphore(MAX_CONNECTIONS);
     private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
     private final Set<Tunnel> tunnels = ConcurrentHashMap.newKeySet();
     private final OkHttpClient http = new OkHttpClient.Builder()
         .proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false)
+        .connectionPool(new ConnectionPool(4, 25, TimeUnit.SECONDS))
         .connectTimeout(15, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS).build();
     private final String password = randomToken();
@@ -115,7 +123,17 @@ final class BrowserProxy implements AutoCloseable {
 
     void setActive(boolean value) {
         active = value;
-        if (!value) closeConnections();
+        if (!value) {
+            closeConnections();
+            evictIdleConnectionsAsync();
+        }
+    }
+
+    private void evictIdleConnectionsAsync() {
+        if (closed) return;
+        try {
+            poolCleaner.execute(() -> http.connectionPool().evictAll());
+        } catch (RuntimeException ignored) { /* Shutting down. */ }
     }
 
     private void accept() {
@@ -184,10 +202,29 @@ final class BrowserProxy implements AutoCloseable {
             if (!active) throw new IOException("Browser is inactive");
             Credentials identity = credentials.get();
             if (identity == null) throw new IOException("Authorization expired");
-            tunnel = new Tunnel(socket, output, request, identity);
-            tunnels.add(tunnel);
-            if (closed || !active) tunnel.cancel();
-            if (!tunnel.ready.await(20, TimeUnit.SECONDS) || !tunnel.connected)
+            // 首字节发出前若 WS 隧道握手撞上僵死连接/瞬时断流（非 401/403 授权拒绝、非超时及目标拒绝），
+            // 驱逐空闲连接池并干净重试 1 次，避免切后台或闲置后首次打开网页偶发 502。
+            for (int attempt = 0; attempt < 2; attempt++) {
+                if (closed || !active || socket.isClosed()) throw new IOException("Browser is inactive");
+                tunnel = new Tunnel(socket, output, request, identity);
+                tunnels.add(tunnel);
+                if (closed || !active || socket.isClosed()) tunnel.cancel();
+                boolean awaited = tunnel.ready.await(20, TimeUnit.SECONDS);
+                // 锁定握手终态后再读取结果，避免超时或业务拒绝后迟到的 onFailure 覆写 handshakeRetryable。
+                tunnel.lockHandshakeOutcome();
+                boolean readyOk = awaited && tunnel.connected;
+                if (readyOk) break;
+                boolean canRetry = attempt == 0 && tunnel.handshakeRetryable
+                    && !closed && active && !socket.isClosed();
+                tunnels.remove(tunnel);
+                tunnel.cancelWithoutClosingClient();
+                if (!canRetry) throw new IOException("Computer connection failed");
+                http.connectionPool().evictAll();
+                identity = credentials.get();
+                if (identity == null) throw new IOException("Authorization expired");
+                tunnel = null;
+            }
+            if (tunnel == null || !tunnel.connected)
                 throw new IOException("Computer connection failed");
             socket.setSoTimeout(0);
             if (request.connect) {
@@ -307,8 +344,10 @@ final class BrowserProxy implements AutoCloseable {
         private final OutputStream output;
         private final ParsedRequest target;
         private final CountDownLatch ready = new CountDownLatch(1), done = new CountDownLatch(1);
+        private final java.util.concurrent.atomic.AtomicBoolean handshakeSettled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
         private final WebSocket socket;
-        private volatile boolean connected, finished, cleanClose;
+        private volatile boolean connected, finished, cleanClose, handshakeRetryable;
 
         Tunnel(Socket client, OutputStream output, ParsedRequest target, Credentials identity) {
             this.client = client; this.output = output; this.target = target;
@@ -319,26 +358,40 @@ final class BrowserProxy implements AutoCloseable {
         }
 
         @Override public void onOpen(WebSocket webSocket, Response response) {
-            if (closed || !active || client.isClosed()) { webSocket.cancel(); finish(); return; }
+            if (closed || !active || client.isClosed()) { webSocket.cancel(); settleHandshakeFailure(false); return; }
             diagnostic("native.browser.tunnel", DiagnosticsPolicy.fields(
                 "phase", "start", "host", target.host, "port", target.port));
             try {
                 webSocket.send(new JSONObject().put("host", target.host).put("port", target.port).toString());
-            } catch (Exception invalid) { finish(); }
+            } catch (Exception invalid) { webSocket.cancel(); settleHandshakeFailure(false); }
         }
 
         @Override public void onMessage(WebSocket webSocket, String text) {
             try {
                 JSONObject reply = new JSONObject(text);
-                if (connected || !reply.optBoolean("ok")) {
+                if (connected) {
                     if (reply.optInt("code") == 401) listener.unauthorized();
                     finish();
                     return;
                 }
-                connected = true; ready.countDown();
-                diagnostic("native.browser.tunnel", DiagnosticsPolicy.fields(
-                    "phase", "success", "host", target.host, "port", target.port));
-            } catch (Exception invalid) { finish(); }
+                if (!reply.optBoolean("ok")) {
+                    if (reply.optInt("code") == 401) listener.unauthorized();
+                    settleHandshakeFailure(false);
+                    try { webSocket.close(1000, null); } catch (IllegalArgumentException ignored) { webSocket.cancel(); }
+                    return;
+                }
+                if (handshakeSettled.compareAndSet(false, true)) {
+                    connected = true; ready.countDown();
+                    diagnostic("native.browser.tunnel", DiagnosticsPolicy.fields(
+                        "phase", "success", "host", target.host, "port", target.port));
+                } else {
+                    webSocket.cancel();
+                    finishHandshakeFailure();
+                }
+            } catch (Exception invalid) {
+                if (!connected) { settleHandshakeFailure(false); webSocket.cancel(); }
+                else finish();
+            }
         }
 
         @Override public void onMessage(WebSocket webSocket, ByteString bytes) {
@@ -365,20 +418,38 @@ final class BrowserProxy implements AutoCloseable {
             try { client.shutdownInput(); } catch (IOException ignored) { }
             synchronized (this) { notifyAll(); }
         }
-        void cancel() { finish(); socket.cancel(); }
+        void lockHandshakeOutcome() {
+            handshakeSettled.compareAndSet(false, true);
+        }
+        private void settleHandshakeFailure(boolean retryable) {
+            if (handshakeSettled.compareAndSet(false, true)) {
+                handshakeRetryable = retryable;
+            }
+            finishHandshakeFailure();
+        }
+        private void finishHandshakeFailure() {
+            finished = true; ready.countDown(); done.countDown();
+            synchronized (this) { notifyAll(); }
+        }
+        void cancel() { lockHandshakeOutcome(); finish(); socket.cancel(); }
+        void cancelWithoutClosingClient() { settleHandshakeFailure(false); socket.cancel(); }
         @Override public void onClosing(WebSocket webSocket, int code, String reason) {
-            boolean valid = validCloseCode(code);
+            boolean valid = connected && validCloseCode(code);
             cleanClose = valid;
             diagnostic("native.browser.tunnel", DiagnosticsPolicy.fields(
                 "phase", valid ? "complete" : "failure", "host", target.host, "port", target.port,
                 "closeCode", Math.max(0, Math.min(65535, code)),
                 "reason", valid ? "success" : "failed"));
-            try { webSocket.close(valid ? code : 1000, null); }
+            try { webSocket.close(validCloseCode(code) ? code : 1000, null); }
             catch (IllegalArgumentException invalid) { webSocket.cancel(); }
-            if (valid) finishClean(); else finish();
+            if (!connected) settleHandshakeFailure(false);
+            else if (valid) finishClean();
+            else finish();
         }
         @Override public void onClosed(WebSocket webSocket, int code, String reason) {
-            if (cleanClose) finishClean(); else finish();
+            if (!connected) settleHandshakeFailure(false);
+            else if (cleanClose) finishClean();
+            else finish();
         }
         @Override public void onFailure(WebSocket webSocket, Throwable failure, Response response) {
             if (!cleanClose) {
@@ -387,6 +458,13 @@ final class BrowserProxy implements AutoCloseable {
                     "errorType", DiagnosticsPolicy.errorType(failure), "reason", "failed"));
             }
             if (response != null && response.code() == 401) listener.unauthorized();
+            if (!connected) {
+                boolean retry = response == null
+                    && WorkspaceDocumentClient.isRetryableTransportFailure(failure)
+                    && !closed && active && !client.isClosed();
+                settleHandshakeFailure(retry);
+                return;
+            }
             finish();
         }
     }
@@ -406,8 +484,16 @@ final class BrowserProxy implements AutoCloseable {
         try { server.close(); } catch (IOException ignored) { }
         closeConnections();
         workers.shutdownNow();
-        http.dispatcher().cancelAll();
-        http.connectionPool().evictAll();
-        http.dispatcher().executorService().shutdown();
+        try {
+            poolCleaner.execute(() -> {
+                http.dispatcher().cancelAll();
+                http.connectionPool().evictAll();
+                http.dispatcher().executorService().shutdown();
+            });
+        } catch (RuntimeException ignored) {
+            http.dispatcher().cancelAll();
+            http.dispatcher().executorService().shutdown();
+        }
+        poolCleaner.shutdown();
     }
 }
