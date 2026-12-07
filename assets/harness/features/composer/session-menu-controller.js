@@ -11,21 +11,18 @@ import { connected, nativeConnectionVersion, session } from "../../core/state.js
 import { randomId } from "../../core/util.js";
 import { activeDateTimePicker, closeDateTimePicker } from "../../ui/datetime.js";
 import { element } from "../../ui/dom.js";
-import { icon } from "../../ui/icons.js";
 import {
   createMenuEmpty, createMenuGroup, createMenuItem, createMenuSearch, shouldShowMenuSearch
 } from "../../ui/menu-parts.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
 import { compactionLocked } from "../conversation/compaction.js";
-import { forkAvailable, forkThread } from "../conversation/fork.js";
 import { receiptActivityForThread } from "../conversation/receipt-context.js";
 import { editingMessage } from "../messages/message-edit.js";
 import { editingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported, claudeCompactMenuVisible } from "../session/action-capabilities.js";
 import {
-  backendCapability, claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread,
-  threadForkAllowed
+  backendCapability, claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread
 } from "../session/capabilities.js";
 import { sessionInstanceEnabled } from "../session/instances.js";
 import { threadDeletionLocked } from "../sidebar/deletion-state.js";
@@ -682,19 +679,7 @@ export function createSessionMenuController({
         SLASH_COMMAND_ALIASES.compact
       );
     }
-    // 用户要求分支紧接“压缩”并与回复菜单同名；保留旧搜索词，不支持的会话不显示禁用占位。
-    if (capabilities.allowFork === true && !creatingNow() && threadForkAllowed()) {
-      pushCommand(
-        () => {
-          const text = typeof promptText === "string" ? promptText : promptPlainText(prompt);
-          const emptyAroundQuery = !(text.slice(0, query.start) + text.slice(query.end)).trim();
-          const canFork = forkAvailable() && !editingMessage && !editingQueuedMessage
-            && !state.selectedGoal && !state.selectedScheduledAt && !state.selectedSkills.length && emptyAroundQuery;
-          return { type: "fork", name: "分支到新聊天", description: "在当前工作区继续最新会话历史", enabled: canFork };
-        },
-        SLASH_COMMAND_ALIASES.fork
-      );
-    }
+    // 用户要求（2026-12-07）：统一去除输入区 `/fork` 分支到新聊天入口，不再在 `/` 菜单展示分支项（仅保留回复下方 `⋯ → 分支到新聊天`）。
     if (goalEntryVisible()) {
       pushCommand(
         () => {
@@ -764,14 +749,6 @@ export function createSessionMenuController({
       rememberDraft();
       updateComposer();
       void triggerCompaction();
-      return;
-    }
-    if (entry.type === "fork") {
-      prompt.setRangeText("", query.start, query.end, "end", { pmRange, separateHistory: true });
-      closeSessionSkillMenu();
-      rememberDraft();
-      updateComposer();
-      void forkThread();
       return;
     }
     if (entry.type === "goal") {
@@ -911,8 +888,7 @@ export function createSessionMenuController({
         ...(isCmd ? {
           labelClassName: "slash-command-copy",
           descriptionClassName: "slash-command-usage",
-          renderIcon: () => entry.type === "fork" ? icon("fork")
-            : entry.type === "promptOptimize" ? promptOptimizationCommandIcon()
+          renderIcon: () => entry.type === "promptOptimize" ? promptOptimizationCommandIcon()
             : entry.type === "goal" ? goalComposerIcon()
             : compactCommandIcon()
         } : {}),

@@ -1,4 +1,4 @@
-// 持久主会话分支：两个入口共用原生分支和可靠回执，不自动发送消息。
+// 持久主会话分支：仅由回复下方 ⋯ → 分支到新聊天触发（输入区 /fork 已统一移除），使用原生分支和可靠回执，不自动发送消息。
 import { closeComposerMenus, loadSidebar, mutate, selectThread, updateComposer } from "../../core/actions.js";
 import { getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";

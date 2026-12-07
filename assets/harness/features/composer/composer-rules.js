@@ -183,9 +183,9 @@ const SLASH_DIGIT_RE = /\p{Nd}/u;
 const SLASH_OTHER_LETTER_RE = /\p{Lo}/u;
 const SLASH_MARK_RE = /\p{M}/u;
 
+// 用户要求（2026-12-07）：统一去除输入区 `/fork` 分支到新聊天命令，各实例仅保留回复下方 `⋯ → 分支到新聊天` 入口。
 export const SLASH_COMMAND_ALIASES = Object.freeze({
   compact: Object.freeze(["压缩", "compact", "context", "上下文"]),
-  fork: Object.freeze(["fork", "分支到新聊天", "在新聊天中分支"]),
   goal: Object.freeze(["目标", "goal", "持续追求"]),
   promptOptimize: Object.freeze(["提示词优化", "优化提示词", "prompt-optimize", "optimize"])
 });

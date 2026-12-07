@@ -25046,10 +25046,6 @@ function claudeSlashMenuHarness() {
         const entry = collectSlashEntries().find(item => item.type === "promptOptimize");
         if (entry) applySessionSlashEntry(entry);
       };
-      globalThis.selectForkCommand = () => {
-        const entry = collectSlashEntries().find(item => item.type === "fork");
-        if (entry) applySessionSlashEntry(entry);
-      };
     })();`,
   ].join("\n"), context);
   const skill = name => ({ name, command: name, path: `claude-skill:${name}`, backend: "claude",
@@ -25791,24 +25787,24 @@ test("分支能力只属于持久 Codex 主会话，侧边、子智能体和其�
   assert.equal(c.threadForkAllowed(), false);
 });
 
-test("斜杠分支紧随压缩，支持中文和 fork 筛选，侧边同时移除分支与目标", () => {
-  const h = claudeSlashMenuHarness(), c = h.context, calls = [];
+test("输入区斜杠菜单统一移除 /fork 分支项，主会话与侧边均不展示，侧边继续移除目标", () => {
+  const h = claudeSlashMenuHarness(), c = h.context;
   c.creating = false; c.selectedId = "main"; c.globalSkillChoices = [];
   c.threadForkAllowed = () => true; c.forkAvailable = () => true;
-  c.forkThread = () => calls.push("fork"); c.icon = () => ({});
-  assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.type), ["compact", "fork", "goal", "promptOptimize"]);
-  for (const query of ["/fork", "/分支", "/分支到新聊天", "/在新聊天"]) {
-    h.prompt.value = query; h.prompt.selectionStart = h.prompt.selectionEnd = query.length;
-    assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.type), ["fork"]);
-    c.renderSkillMenu();
-    assert.equal(h.menu.children[1].children[0].children[1].children[0].textContent, "分支到新聊天");
+  // Codex 与 Antigravity 主会话即使开放回复下方分支能力，输入区 `/` 菜单也不再提供 fork 命令
+  for (const [backend, expected] of [
+    ["codex", ["compact", "goal", "promptOptimize"]],
+    ["antigravity", ["compact", "promptOptimize"]]
+  ]) {
+    c.activeBackend = () => backend;
+    h.prompt.value = "/"; h.prompt.selectionStart = h.prompt.selectionEnd = 1;
+    assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.type), expected);
+    for (const query of ["/fork", "/分支", "/分支到新聊天", "/在新聊天"]) {
+      h.prompt.value = query; h.prompt.selectionStart = h.prompt.selectionEnd = query.length;
+      assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.type), [], `${backend} 输入区不得再命中 ${query}`);
+    }
   }
-  c.selectForkCommand();
-  assert.equal(h.prompt.value, "");
-  assert.deepEqual(calls, ["fork"]);
-  h.prompt.value = "保留文字 /fork"; h.prompt.selectionStart = h.prompt.selectionEnd = h.prompt.value.length;
-  assert.equal(c.slashMenuEntries()[0].enabled, false);
-  c.selectForkCommand(); assert.equal(h.prompt.value, "保留文字 /fork");
+  c.activeBackend = () => "codex";
   c.threadForkAllowed = () => false; c.serviceSideThread = () => true; c.temporarySideThread = () => true;
   h.prompt.value = "/"; h.prompt.selectionStart = h.prompt.selectionEnd = 1;
   assert.deepEqual(Array.from(c.slashMenuEntries(), entry => entry.type), ["compact", "promptOptimize"]);
@@ -44290,7 +44286,7 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
   const tailSnapshot = pmCtx.readPmSlashSnapshot(tailState);
   assert.equal(tailSnapshot.minStart, 5, "文末内联标签仍须被 \\uFFFC 投影截断，不得跨芯片匹配前面的 /old");
 
-  // 6) 控制器级回归：IME 组合态、查询变更重置 skillIndex、Shift+Enter、Antigravity 原位插入防复弹、失焦刷新不误清、/fork 拦截定时标签
+  // 6) 控制器级回归：IME 组合态、查询变更重置 skillIndex、Shift+Enter、Antigravity 原位插入防复弹、失焦刷新不误清、/fork 已统一移除
   const h = claudeSlashMenuHarness(), c = h.context;
   c.skillScope = c.activeSkillCatalogContext().scope;
   c.skillChoices = [
@@ -44346,13 +44342,12 @@ test("UI-006 审查修复回归：NBSP/越界光标/DP最优性与性能/词界/
   assert.equal(h.menu.hidden, true);
   c.updateSkillMenu();
   assert.equal(h.menu.hidden, true, "Antigravity 插入后 selectionchange / updateSkillMenu 不得复弹");
-  // `/fork` 存在定时标签时禁用
+  // 输入区 `/fork` 已统一移除，即使会话开放回复分支能力也不再产出 fork 项
   c.resetSlashSuppression();
   c.creating = false; c.selectedId = "main"; c.threadForkAllowed = () => true; c.forkAvailable = () => true;
-  c.selectedScheduledAt = Date.now() + 60_000;
   h.prompt.value = "/fork"; h.prompt.selectionStart = h.prompt.selectionEnd = 5;
   const forkEntry = c.slashMenuEntries().find(item => item.type === "fork");
-  assert.equal(forkEntry?.enabled, false, "存在定时发送标签时 /fork 必须置灰禁用");
+  assert.equal(forkEntry, undefined, "输入区斜杠菜单已统一移除 /fork，不得再生成 fork 项");
 });
 
 test("UI-006 二轮审查排漏回归：芯片后边界抑制、同名多命令保序配对、Esc 锚定防漂移、冷启动通知、符号字面收紧与 Unicode/迭代 DP", async () => {

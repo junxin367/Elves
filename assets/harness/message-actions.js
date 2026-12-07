@@ -82,7 +82,7 @@ export function renderMessageActions(root, item, options, callbacks) {
   if (state.canCopy) panel.append(action("copy", user ? "复制用户消息" : "复制回复", callbacks.copy));
   if (state.canEdit) panel.append(action("edit", "编辑并再次发送", callbacks.edit));
   if (state.canFork) {
-    // 用户要求回复下方 ⋯ 菜单与 /fork 同名为“分支到新聊天”；不支持的侧边/子智能体不创建按钮。
+    // 用户要求仅通过回复下方 ⋯ 菜单提供“分支到新聊天”（输入区 /fork 已统一移除）；不支持的侧边/子智能体不创建按钮。
     const more = action("more", "更多操作", () => togglePopup(more));
     more.classList.add("message-more-button");
     more.setAttribute("aria-haspopup", "menu"); more.setAttribute("aria-expanded", "false");

@@ -44,7 +44,7 @@ fn normalize_skills(response: &Value, initialization: &Value) -> anyhow::Result<
                 && name
                     .chars()
                     .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.'))
-                && !matches!(*name, "compact" | "goal")
+                && !matches!(*name, "compact" | "goal" | "fork")
                 && commands.contains(name)
         }) else {
             continue;
@@ -128,12 +128,12 @@ mod tests {
     #[test]
     fn skills_menu_uses_native_invocable_skills_not_management_commands() {
         let commands = json!({"commands":[{"name":"review"},{"name":"plugin:check"},{"name":"clear"},
-            {"name":"compact"},{"name":"goal"},{"name":"hidden"},{"name":"bad\nname"}]});
+            {"name":"compact"},{"name":"goal"},{"name":"fork"},{"name":"hidden"},{"name":"bad\nname"}]});
         let response = json!({"skills":[
             {"name":"review","builtin":true,"description":"Review code","argumentHint":"[path]"},
             {"name":"plugin:check","scope":"plugin","description":"Plugin skill"},
             {"name":"review"},{"name":"model-only"},{"name":"hidden","userInvocable":false},
-            {"name":"compact"},{"name":"goal"},{"name":"bad\nname"}
+            {"name":"compact"},{"name":"goal"},{"name":"fork"},{"name":"bad\nname"}
         ]});
         let skills = normalize_skills(&response, &commands).unwrap();
         assert_eq!(skills.len(), 2);

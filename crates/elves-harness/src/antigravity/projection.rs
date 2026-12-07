@@ -2735,7 +2735,8 @@ pub(crate) fn has_native_goal_command(commands: &[Value]) -> bool {
     goal_count == 1
 }
 
-/// 归一化 ACP `available_commands_update` 命令列表为 Elves 斜杠技能结构（自动过滤与内置菜单重复的 `goal`/`compact`）。
+/// 归一化 ACP `available_commands_update` 命令列表为 Elves 斜杠技能结构
+/// （自动过滤与内置菜单重复的 `goal`/`compact`，以及已统一从输入区移除的 `fork`）。
 pub(crate) fn normalize_available_commands(commands: &[Value]) -> Vec<Value> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -2748,7 +2749,8 @@ pub(crate) fn normalize_available_commands(commands: &[Value]) -> Vec<Value> {
             continue;
         };
         let key = name.to_ascii_lowercase();
-        if matches!(key.as_str(), "goal" | "compact") || !seen.insert(key) {
+        // 用户要求（2026-12-07）：统一去除输入区 `/fork` 命令，同步过滤原生命令列表中的 `fork`。
+        if matches!(key.as_str(), "goal" | "compact" | "fork") || !seen.insert(key) {
             continue;
         }
         out.push(json!({
@@ -4143,5 +4145,19 @@ mod metrics_tests {
             fail_effect.related_threads_changed,
             "run_workflow 转为 failed 终态时也必须发出 related_threads_changed"
         );
+    }
+
+    #[test]
+    fn normalize_available_commands_filters_goal_compact_and_fork() {
+        let out = normalize_available_commands(&[
+            json!({ "name": "goal", "description": "Set goal" }),
+            json!({ "name": "compact", "description": "Compact context" }),
+            json!({ "name": "/fork", "description": "Fork chat" }),
+            json!({ "name": "FORK", "description": "Fork chat uppercase" }),
+            json!({ "name": "review", "description": "Code review", "input": { "hint": "[path]" } }),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["name"], "review");
+        assert_eq!(out[0]["argumentHint"], "[path]");
     }
 }
