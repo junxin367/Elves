@@ -10,8 +10,8 @@ members = [
 ]
 
 [workspace.package]
-# 用户要求桌面版本统一为 1.0.0；npm 与 Tauri 元数据同步，Android 保持独立版本。
-version = "1.0.0"
+# 用户要求桌面版本调整为 0.1.0；npm 与 Tauri 元数据同步，Android 独立配置于 apps/elves-android/version.properties。
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 # 用户要求 GitHub 仓库迁移至 Elves，crate 和产品产物仍沿用 Elves 命名。
