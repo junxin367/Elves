@@ -4,6 +4,7 @@
 
 import { $ } from "../../ui/dom.js";
 import { activePopup } from "../../ui/popup.js";
+import { nestedVerticalScrollCanConsume } from "../../ui/scroll-follow.js";
 import {
   getMainConversationPane, getMainPaneComposer, getMainPaneRef, readMainSessionState
 } from "../../core/pane-registry.js";
@@ -63,44 +64,45 @@ export function mountComposerScroll(refs = null) {
   if (!form || !input || !messages) {
     return { expand() {}, scrollConversation() {}, get collapsed() { return false; }, dispose() {} };
   }
+  const externalGestureDriver = refs?.externalGestureDriver === true;
   const mobile = matchMedia("(max-width: 760px)");
   let reveal = 1, touch = null;
   const setReveal = (value, { recheckFollow = true } = {}) => {
-    const wasCollapsed = mobile.matches && reveal < 1;
+    // reveal 仅在移动端（<= 760px）才会折叠为 < 1；跨越 760px 切回桌面端触发 onMediaChange 时
+    // mobile.matches 已为 false，因此必须按 reveal < 1 判定原折叠态，确保底部会话同步恢复贴底跟随。
+    const wasCollapsed = reveal < 1;
     reveal = Math.max(0, Math.min(1, value));
     if (reveal === 1) input.style.removeProperty("--composer-rows");
     else input.style.setProperty("--composer-rows", `${reveal}fr`);
     input.style.setProperty("--composer-reveal", String(reveal));
     form.style.setProperty("--composer-toolbar-gap", `${Math.round(6 * reveal)}px`);
     input.style.pointerEvents = reveal === 0 ? "none" : "";
-    // 输入区从折叠态恢复完全展开（reveal: <1 -> 1）时通知主会话面板复核是否已处于底部并恢复贴底跟随，
-    // 解决 conversation-pane.js 监听先于 composer.js 执行导致最后一步展开漏恢复跟随的问题；
-    // 切会话 resetMessages / 显式回底路径传 recheckFollow: false 避免对旧会话或重复触发已读。
-    if (recheckFollow && wasCollapsed && reveal === 1) {
+    const expandedNow = wasCollapsed && reveal === 1;
+    // 输入区从折叠态恢复完全展开（reveal: <1 -> 1）时通知主会话面板复核是否已处于底部并恢复贴底跟随；
+    // 由统一手势管线驱动或切会话/显式回底时传 recheckFollow: false，由调用方按单一顺序处理。
+    if (recheckFollow && expandedNow) {
       getMainConversationPane()?.recheckFollowAtBottom?.();
     }
+    return expandedNow;
   };
   const expand = options => setReveal(1, options);
-  const scroll = (delta, target) => {
+  const scroll = (delta, target, { recheckFollow = true } = {}) => {
     const prompt = promptEl(), skillMenu = skillMenuEl(), modelMenu = modelMenuEl();
     if (!mobile.matches || !delta || !readMainSessionState().selectedId || readMainSessionState().creating
         || editingMessage || editingQueuedMessage
         || form.classList?.contains("is-compact-for-approval")
         || document.activeElement === prompt || (skillMenu && !skillMenu.hidden) || (modelMenu && !modelMenu.hidden)
-        || activePopup || document.querySelector("dialog[open]") || $(".workspace")?.classList.contains("sidebar-open")) return;
-    for (let node = target instanceof Element ? target : target?.parentElement; node && node !== messages; node = node.parentElement) {
-      if (!(node.scrollHeight > node.clientHeight + 1)) continue;
-      const style = getComputedStyle(node);
-      if (!/auto|scroll/.test(style.overflowY || "")) continue;
-      const canScrollInDir = delta < 0 ? node.scrollTop > 0 : node.scrollTop + node.clientHeight < node.scrollHeight - 1;
-      if (canScrollInDir || style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none") return;
+        || activePopup || document.querySelector("dialog[open]") || $(".workspace")?.classList.contains("sidebar-open")) {
+      return { expandedNow: false };
     }
+    if (nestedVerticalScrollCanConsume(target, messages, delta)) return { expandedNow: false };
     if (delta < 0) {
-      if (messages.scrollTop <= 0 || messages.scrollHeight <= messages.clientHeight + 1) return;
-      getMainConversationPane()?.setFollowMessages?.(false);
+      if (messages.scrollTop <= 0 || messages.scrollHeight <= messages.clientHeight + 1) return { expandedNow: false };
+      if (!externalGestureDriver) getMainConversationPane()?.setFollowMessages?.(false);
     }
     const distance = Math.max(160, input.firstElementChild.scrollHeight * 2);
-    setReveal(reveal + delta / distance);
+    const expandedNow = setReveal(reveal + delta / distance, { recheckFollow });
+    return { expandedNow };
   };
   const onWheel = event => {
     if (event.ctrlKey || event.defaultPrevented || taskPlanScrollHandled(event) || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
@@ -125,25 +127,30 @@ export function mountComposerScroll(refs = null) {
     }
   };
   const onMediaChange = () => { touch = null; expand(); resizeComposerInput(); };
-  messages.addEventListener("wheel", onWheel, { passive: true });
-  messages.addEventListener("touchstart", onTouchStart, { passive: true });
-  messages.addEventListener("touchmove", onTouchMove, { passive: true });
-  messages.addEventListener("touchend", onTouchEnd, { passive: true });
-  messages.addEventListener("touchcancel", onTouchEnd, { passive: true });
+  // 生产路径由 conversation-pane 的单一 createAutoFollowScroller 手势管线统一驱动，避免同元素重复注册监听引发顺序竞争。
+  if (!externalGestureDriver) {
+    messages.addEventListener("wheel", onWheel, { passive: true });
+    messages.addEventListener("touchstart", onTouchStart, { passive: true });
+    messages.addEventListener("touchmove", onTouchMove, { passive: true });
+    messages.addEventListener("touchend", onTouchEnd, { passive: true });
+    messages.addEventListener("touchcancel", onTouchEnd, { passive: true });
+  }
   form.addEventListener("focusin", expand);
   form.addEventListener("click", onFormClick);
   mobile.addEventListener("change", onMediaChange);
   return {
     expand,
-    // 任务清单交接只按实际进入会话的位移联动输入区，不能重复消费清单内的手势。
-    scrollConversation: delta => scroll(delta, messages),
+    // 统一手势管线与任务清单交接只按实际进入会话的位移联动输入区，返回本次是否刚从折叠态展开。
+    scrollConversation: (delta, options = { recheckFollow: false }) => scroll(delta, messages, options),
     get collapsed() { return mobile.matches && reveal < 1; },
     dispose() {
-      messages.removeEventListener("wheel", onWheel);
-      messages.removeEventListener("touchstart", onTouchStart);
-      messages.removeEventListener("touchmove", onTouchMove);
-      messages.removeEventListener("touchend", onTouchEnd);
-      messages.removeEventListener("touchcancel", onTouchEnd);
+      if (!externalGestureDriver) {
+        messages.removeEventListener("wheel", onWheel);
+        messages.removeEventListener("touchstart", onTouchStart);
+        messages.removeEventListener("touchmove", onTouchMove);
+        messages.removeEventListener("touchend", onTouchEnd);
+        messages.removeEventListener("touchcancel", onTouchEnd);
+      }
       form.removeEventListener("focusin", expand);
       form.removeEventListener("click", onFormClick);
       mobile.removeEventListener("change", onMediaChange);

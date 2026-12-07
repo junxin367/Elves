@@ -49,6 +49,11 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   settingsPage.id = "settings-workspace";
   settingsPage.hidden = true;
   let current = "conversation", savedPosition = null;
+  const wasWorkspaceHidden = workspace.hidden === true;
+  if (wasWorkspaceHidden) {
+    workspace.hidden = false;
+    workspace.inert = false;
+  }
   let settingsFrom = "conversation", disposeSettings = null, disposeScheduled = null, disposeRemoteAccess = null;
   const desktopHost = isElvesClient() && session?.transport === "desktop";
   const items = mainNavigationItems.filter(item => {
@@ -79,10 +84,19 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
       disposeRemoteAccess?.();
       disposeRemoteAccess = null;
     }
-    if (current === "conversation") {
+    const prevWasConversation = current === "conversation";
+    const nextIsConversation = id === "conversation";
+    if (prevWasConversation) {
       if (typeof restoreAllComposerFocusApprovalDecks === "function") restoreAllComposerFocusApprovalDecks();
-      const messages = workspace.querySelector("#messages");
-      savedPosition = messages ? { node: messages, top: messages.scrollTop } : null;
+      if (typeof onConversationVisibility === "function") {
+        // 先趁会话工作区仍可见、scrollTop 尚未被 display:none 清零前广播隐藏事件，
+        // 由各主/侧面板统一保存阅读锚点并清零收缩缓冲，避免旧版裸写 #messages.scrollTop 冲掉流式新增或新切会话。
+        onConversationVisibility(false);
+        savedPosition = null;
+      } else {
+        const messages = workspace.querySelector("#messages");
+        savedPosition = messages ? { node: messages, top: messages.scrollTop } : null;
+      }
     }
     if (id === "settings") settingsFrom = current;
     current = id;
@@ -91,20 +105,23 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
       if (page === current) control.setAttribute("aria-current", "page");
       else control.removeAttribute("aria-current");
     }
-    // 隐藏而不销毁会话 DOM，实时消息和会话操作继续使用原来的实例与授权。
-    workspace.hidden = current !== "conversation";
+    // 隐藏而不销毁会话 DOM，实时消息和会话操作继续使用原来的实例与授权；显式通知工作区可见性变更。
+    workspace.hidden = !nextIsConversation;
     workspace.inert = workspace.hidden;
-    onConversationVisibility?.();
     // 设置、定时任务与远程会话占同一内容列并共享选中状态；只隐藏页面，不用弹窗锁住主导航。
     settingsPage.hidden = current !== "settings";
     scheduledPage.hidden = current !== "scheduled";
     remoteAccessPage.hidden = current !== "remoteAccess";
-    if (current === "conversation") {
-      if (savedPosition?.node.isConnected) savedPosition.node.scrollTop = savedPosition.top;
-      requestAnimationFrame(() => {
-        if (current === "conversation" && savedPosition?.node.isConnected)
-          savedPosition.node.scrollTop = savedPosition.top;
-      });
+    if (nextIsConversation) {
+      if (typeof onConversationVisibility === "function") {
+        onConversationVisibility(true);
+      } else {
+        if (savedPosition?.node.isConnected) savedPosition.node.scrollTop = savedPosition.top;
+        requestAnimationFrame(() => {
+          if (current === "conversation" && savedPosition?.node.isConnected)
+            savedPosition.node.scrollTop = savedPosition.top;
+        });
+      }
     } else if (current === "settings") {
       disposeSettings = openSettings(settingsPage, {
         onBack: () => {
@@ -233,6 +250,8 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   navigation.append(pages, settingsArea);
   workspace.before(shell);
   shell.append(navigation, workspace, scheduledPage, remoteAccessPage, settingsPage);
+  // 须在 workspace 搬移进 shell 落位后再通知工作区复显，避免搬移 DOM 导致刚恢复的 scrollTop 再次归零。
+  if (wasWorkspaceHidden) onConversationVisibility?.(true);
   disposeNavigation = () => {
     pendingLeave = null;
     ++leaveGuardEpoch;

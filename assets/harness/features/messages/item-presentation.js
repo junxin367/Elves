@@ -5,6 +5,7 @@ import { taskNoticeText } from "../../background-tasks.js";
 import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { formatDateTime, formatDuration, formatDurationMs, formatTokenCount } from "../../format.js";
 import { icon } from "../../ui/icons.js";
+import { isElementLayoutVisible, markTrackedScrollersHiddenIn, restoreTrackedScrollersIn } from "../../ui/scroll-follow.js";
 import { composerTooltips } from "../../ui/tooltip.js";
 import { models } from "../composer/options-state.js";
 import { compactionQueueSendReason } from "../conversation/compaction.js";
@@ -271,10 +272,31 @@ export function reasoningPreviewText(item) {
     .map(part => typeof part === "string" ? part : part?.text || "").filter(text => text.trim()).at(-1) || "";
 }
 export function reconcileChildren(root, children) {
+  const wanted = new Set(children);
+  const moved = [];
   let cursor = root.firstChild;
   for (const child of children) {
+    // 先移除不在目标集合内的陈旧前置节点（如顶部 .history-load 或旧活动组），避免级联搬移后续保留节点导致子滚动条归零。
+    while (cursor && !wanted.has(cursor)) {
+      const next = cursor.nextSibling;
+      cursor.remove();
+      cursor = next;
+    }
     if (cursor === child) cursor = cursor.nextSibling;
-    else root.insertBefore(child, cursor);
+    else {
+      root.insertBefore(child, cursor);
+      moved.push(child);
+    }
   }
   while (cursor) { const next = cursor.nextSibling; cursor.remove(); cursor = next; }
+  // 真实插入、跨父迁移或重排会让浏览器把子树内可滚容器 scrollTop 归零；统一在此按宿主可见态恢复或标记待恢复。
+  if (moved.length && typeof restoreTrackedScrollersIn === "function" && typeof markTrackedScrollersHiddenIn === "function") {
+    const visibleHost = typeof isElementLayoutVisible === "function"
+      ? isElementLayoutVisible(root)
+      : Boolean(root && root.isConnected !== false && root.clientHeight > 0);
+    for (const child of moved) {
+      if (visibleHost) restoreTrackedScrollersIn(child, ".tool-output, .turn-plan");
+      else markTrackedScrollersHiddenIn(child, ".tool-output, .turn-plan");
+    }
+  }
 }

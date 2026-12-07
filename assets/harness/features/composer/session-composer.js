@@ -739,7 +739,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   (composerTooltips || setComposerTooltips(installComposerTooltips()));
 
   const composerScroll = capabilities?.composerScroll === true
-    ? mountComposerScroll({ form, prompt, messages: pane.refs?.messages, skillMenu, modelMenu })
+    ? mountComposerScroll({ form, prompt, messages: pane.refs?.messages, skillMenu, modelMenu, externalGestureDriver: true })
     : null;
 
   // 同步多行草稿提示徽标（仅在两行紧凑态下存在多行草稿时轻量提示）

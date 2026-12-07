@@ -1,4 +1,6 @@
 // 任务清单保留内部滚动；手势只在清单与所属会话之间交接，不接管正文中的代码、表格等滚动区。
+import { syncTrackedUserScroll } from "../../ui/scroll-follow.js";
+
 const handledTaskPlanScrollEvents = new WeakSet();
 export function taskPlanScrollHandled(event) { return handledTaskPlanScrollEvents.has(event); }
 
@@ -26,13 +28,35 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
     const after = Math.max(0, Math.min(limit(node), before + delta));
     const used = after - before;
     if (used) {
-      // 先通知会话输入区，向上滚动时及时退出跟随；随后原有 onscroll 保存阅读位置和处理历史分页。
-      if (node === messages) onConversationScroll(used);
-      node.scrollTop = after;
-      scrollPositions.set(node, { desired: after, actual: boundedTop(node) });
+      if (node === messages && delta < 0) {
+        // 向上滚动先通知会话即时退出跟随并联动输入区，再改写 scrollTop。
+        onConversationScroll(used, { totalDelta: delta, after });
+        node.scrollTop = after;
+        scrollPositions.set(node, { desired: after, actual: boundedTop(node) });
+      } else {
+        node.scrollTop = after;
+        const actualAfter = boundedTop(node);
+        scrollPositions.set(node, { desired: after, actual: actualAfter });
+        if (node === messages) {
+          // 向下滚动先落位 scrollTop 再透传实际落位 actualAfter（避免 1x DPR 浮点舍入误判 scrollingUp），
+          // 并在部分触底时透传完整向下位移与 atBottomDown 标志。
+          const atBottomDown = delta > 0 && actualAfter >= limit(node) - 0.5;
+          onConversationScroll(used, {
+            atBottomDown,
+            remaining: Math.max(0, delta - used),
+            totalDelta: delta,
+            after: actualAfter
+          });
+        } else if (typeof syncTrackedUserScroll === "function") {
+          // 任务清单内部滚轮/触摸推进后以实际落位 actualAfter 原子化同步 WeakMap 滚动状态。
+          syncTrackedUserScroll(node, delta, actualAfter, limit(node), { reengageThresholdPx: 4 });
+        }
+      }
     } else if (node === messages && delta > 0) {
       // 任务清单与外层会话均已到达底部时，将剩余向下位移交由外层同步展开折叠输入区并尝试恢复贴底跟随。
-      onConversationScroll(0, { atBottomDown: true, remaining: delta });
+      onConversationScroll(0, { atBottomDown: true, remaining: delta, totalDelta: delta, after: actual });
+    } else if (node !== messages && delta > 0 && typeof syncTrackedUserScroll === "function") {
+      syncTrackedUserScroll(node, delta, actual, limit(node), { reengageThresholdPx: 4 });
     }
     return used;
   };
@@ -141,6 +165,11 @@ export function mountTaskPlanScroll(messages, { getScope = () => "", onConversat
     const step = time => {
       inertiaFrame = null;
       if (!current(gesture) || !usable(gesture.list) || time - now >= 800 || Math.abs(velocity) < 0.02) return;
+      // rAF 传入的 vsync 时间戳可能略早于 touchend 内的 performance.now()；跳过非正向帧避免反向跳滚或首帧终止惯性。
+      if (time <= previous) {
+        inertiaFrame = requestAnimationFrame(step);
+        return;
+      }
       const elapsed = Math.min(40, time - previous);
       previous = time;
       const decay = Math.exp(-elapsed / inertiaDecayMs);

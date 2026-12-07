@@ -18,7 +18,9 @@ import {
   closeComposerMenus, loadModels, mutate, renderSidebar, requireAuthentication, updateComposer
 } from "../core/actions.js";
 import { handleOverlayEscape } from "../core/overlay-coordinator.js";
-import { disposeAllConversationPanes, getMainConversationPane } from "../core/pane-registry.js";
+import {
+  disposeAllConversationPanes, getMainConversationPane, notifyAllPanesWorkspaceVisibility
+} from "../core/pane-registry.js";
 import { app, connected, nativeConnectionVersion, session, setSession, sidebar } from "../core/state.js";
 import { api } from "./api.js";
 import { disposeMainNavigation, mountMainNavigation } from "./main-navigation.js";
@@ -102,7 +104,7 @@ export function shell() {
   setApprovalSignature(null);
   setSearch("");
   composerScroll?.dispose(); setComposerScroll(null);
-  getMainConversationPane()?.dispose({ sync: false });
+  disposeAllConversationPanes({ sync: false });
   messagesResizeObserver?.disconnect(); setMessagesResizeObserver(null);
   taskPlanScroll?.dispose(); setTaskPlanScroll(null);
   messagesWidthAnchor?.dispose(); setMessagesWidthAnchor(null);
@@ -392,7 +394,8 @@ export function shell() {
   };
   mountMainNavigation({
     workspace,
-    onConversationVisibility: () => {
+    onConversationVisibility: visible => {
+      notifyAllPanesWorkspaceVisibility(visible !== false);
       syncReceiptNotices();
       // 切离或切回主会话页时同步刷新侧栏状态优先焦点保位与切离缓冲计时。
       if (sidebar) renderSidebar();

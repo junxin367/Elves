@@ -348,6 +348,20 @@ export function notifySidePanesMarkdownRefresh(refreshContainer) {
   }
 }
 
+let workspaceVisibleState = true;
+
+export function isWorkspaceVisible() {
+  return workspaceVisibleState;
+}
+
+export function notifyAllPanesWorkspaceVisibility(visible) {
+  const nextVisible = visible === true;
+  workspaceVisibleState = nextVisible;
+  for (const pane of getAllConversationPanes()) {
+    invokePaneSafely(pane, "workspace.visibility", p => p.setWorkspaceVisible?.(nextVisible));
+  }
+}
+
 export function notifyAllPanesModelsUpdated() {
   for (const pane of getAllConversationPanes()) {
     invokePaneSafely(pane, "models.updated", p => p.handleModelsUpdated?.());
@@ -443,6 +457,7 @@ export function abortAllPaneReads(reason = "") {
 }
 
 export function disposeAllConversationPanes(options = { sync: false }) {
+  workspaceVisibleState = true;
   for (const pane of getAllConversationPanes()) {
     invokePaneSafely(pane, "pane.dispose", p => p.dispose?.(options));
   }

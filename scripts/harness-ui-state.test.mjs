@@ -47721,11 +47721,11 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     "ResizeObserver 仅高度增大时须识别回调前浏览器 clamp 并强制武装抑制窗口");
   assert.match(mediaSrc, /owner\?\.refs\?\.messages\?\.contains\?\.\(node\)/,
     "refreshMarkdown 全局补刷仅跳过已处理的 .messages 容器，不得误跳过 approvalArea 计划审批卡");
-  assert.match(paneSrc, /if \(disposed \|\| !visible \|\| !messagesEl\?\.isConnected \|\| !\(messagesEl\.clientHeight > 0\)\) return;/,
-    "ResizeObserver 在 workspace.hidden 导致 0x0 隐藏态时必须跳过，防止清零缓冲或覆写 historyScrollTop");
-  assert.match(paneSrc, /if \(disposed \|\| !visible \|\| \(messagesEl\.clientHeight === 0 && messagesEl\.scrollHeight === 0\)\) return;/,
-    "messagesEl.onscroll 在隐藏/0x0 布局态必须跳过，防止排队异步 scroll 覆写 historyScrollTop 与 followMessages");
-  assert.match(paneSrc, /lastObservedClientHeight = messagesEl\?\.isConnected && messagesEl\.clientHeight > 0 \? messagesEl\.clientHeight : 0;/,
+  assert.match(paneSrc, /if \(disposed \|\| !isElementLayoutVisible\(messagesEl\)\)\s*\{\s*\n\s*if \(!disposed\) captureViewportHidden\(\);\s*\n\s*return;\s*\n\s*\}\s*\n\s*if \(!isPaneLayoutActive\(\)\) return;/,
+    "ResizeObserver 在 workspace.hidden 或响应式 CSS 导致 0x0 隐藏态时必须统一经 captureViewportHidden 清缓冲与基线再跳过");
+  assert.match(paneSrc, /scrollFollow = createAutoFollowScroller\(messagesEl, \{[\s\S]*?isActive: isPaneLayoutActive,/,
+    "conversation-pane 须统一通过 createAutoFollowScroller 并在非活跃或 0x0 隐藏态跳过 scroll 回调");
+  assert.match(paneSrc, /lastObservedClientHeight = currentlyVisible \? messagesEl\.clientHeight : 0;/,
     "resetPaneTransientFields 切会话时须保留可见容器高度基线，确保首次视口增高能清零收缩缓冲");
   const historyViewSrc = await readFile(new URL("../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8");
   assert.match(historyViewSrc, /if \(\(!sorted\.length \|\| !keepScroll \|\| !bottom \|\| activityAutoCollapsed\)[\s\S]*?clearScrollShrinkBuffer\(root\);\s*\}\s*\n\s*if \(!hiddenByLayout\)/,
@@ -47767,22 +47767,22 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
   assert.equal(steadyMutated, false);
   assert.equal(scrollTopWrites, 0, "同行流式吐字已处于底部且高度未变时不得重复写 scrollTop");
 
-  // 2) 展开态工具/思考输出（tool-output.js）：滚轮上滚立即停止自动贴底，且未位移时不重设 scrollTop 打断平滑滚动
-  const toolOutputSrc = await readFile(new URL("../assets/harness/features/messages/tool-output.js", import.meta.url), "utf8");
-  const startIdx = toolOutputSrc.indexOf("function applyOutputScrollRestore(");
+  // 2) 展开态工具/思考输出（tool-output.js + ui/scroll-follow.js WeakMap 面板级委托）：滚轮上滚立即停止自动贴底、无常驻 ResizeObserver、零位移不写 scrollTop
+  const [toolOutputSrc, scrollFollowMod] = await Promise.all([
+    readFile(new URL("../assets/harness/features/messages/tool-output.js", import.meta.url), "utf8"),
+    import("../assets/harness/ui/scroll-follow.js"),
+  ]);
+  const startIdx = toolOutputSrc.indexOf("function scrollOutputWithFollow(");
   const endIdx = toolOutputSrc.indexOf("export function renderToolOutput(");
-  assert.ok(startIdx >= 0 && endIdx > startIdx, "应定位到 applyOutputScrollRestore / ensureOutputScrollState / scrollOutputWithFollow");
+  assert.ok(startIdx >= 0 && endIdx > startIdx, "应定位到 scrollOutputWithFollow / restoreOutputScrollPosition");
   const toolSlice = toolOutputSrc.slice(startIdx, endIdx).replace(/\bexport function /g, "function ");
-  const resizeCallbacks = [];
-  class FakeResizeObserver {
-    constructor(cb) { this.cb = cb; resizeCallbacks.push(this); }
-    observe() {}
-    disconnect() { this.disconnected = true; }
-  }
   const toolVm = rawVm.runInNewContext(`(() => {\n${toolSlice}\nreturn { scrollOutputWithFollow, restoreOutputScrollPosition };\n})()`, {
-    Number, Math, ResizeObserver: FakeResizeObserver
+    Number,
+    Math,
+    withTrackedScrollUpdate: scrollFollowMod.withTrackedScrollUpdate,
+    restoreTrackedScrollPosition: scrollFollowMod.restoreTrackedScrollPosition
   });
-  const listeners = new Map();
+  const containerListeners = new Map();
   let outTop = 400;
   let outHeight = 1000;
   let outClientHeight = 600;
@@ -47797,19 +47797,30 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
       outWrites += 1;
       outTop = Math.max(0, Math.min(Math.max(0, outHeight - outClientHeight), v));
     },
+    matches: sel => sel.includes(".tool-output"),
+    closest: sel => (sel.includes(".tool-output") ? fakeOutput : null),
+    parentElement: null
+  };
+  const fakeContainer = {
+    contains: node => node === fakeOutput,
+    querySelectorAll: () => [fakeOutput],
     addEventListener(type, fn) {
-      if (!listeners.has(type)) listeners.set(type, []);
-      listeners.get(type).push(fn);
+      if (!containerListeners.has(type)) containerListeners.set(type, []);
+      containerListeners.get(type).push(fn);
     },
     emit(type, evt = {}) {
-      for (const fn of listeners.get(type) || []) fn(evt);
+      for (const fn of containerListeners.get(type) || []) fn(evt);
     }
   };
+  const delegated = scrollFollowMod.attachDelegatedScrollFollow(fakeContainer, {
+    selector: ".tool-output, .turn-plan",
+    defaultThresholdPx: 8
+  });
   // 首次流式更新正常贴底跟随
   toolVm.scrollOutputWithFollow(fakeOutput, true, () => { outHeight = 1040; });
   assert.equal(outTop, 440);
-  // 鼠标滚轮向上滚动（即使还没移动到 >24px），立即退出贴底跟随
-  fakeOutput.emit("wheel", { deltaY: -40, deltaX: 0, ctrlKey: false, metaKey: false, defaultPrevented: false });
+  // 鼠标滚轮向上滚动（通过面板级委托捕获，即使还没移动到 >24px），立即退出贴底跟随
+  fakeContainer.emit("wheel", { target: fakeOutput, deltaY: -40, deltaX: 0, ctrlKey: false, metaKey: false, defaultPrevented: false });
   outTop = 428; // 仅上移 12px（仍在旧 <= 24px 阈值内）
   outWrites = 0;
   toolVm.scrollOutputWithFollow(fakeOutput, true, () => { outHeight = 1120; });
@@ -47817,7 +47828,7 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
   assert.equal(outWrites, 0, "非贴底态且 scrollTop 未漂移时不得冗余写回 scrollTop 打断平滑滚动");
   // 节点脱离 DOM（如外层工作分组收起）期间流式更新不得清零保存的 lastTop，重新挂载后应精确恢复阅读位置
   outTop = 300;
-  fakeOutput.emit("scroll");
+  fakeContainer.emit("scroll", { target: fakeOutput });
   outConnected = false;
   outTop = 0;
   outClientHeight = 0;
@@ -47828,11 +47839,11 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
   assert.equal(outTop, 300, "非跟随态脱离 DOM 后重新挂载必须恢复用户原阅读位置，不得卡顶");
   // 滚轮向下滚回真实底部（<= 8px）后恢复跟随
   outTop = 576; // 距离 580 仅 4px
-  fakeOutput.emit("scroll");
+  fakeContainer.emit("scroll", { target: fakeOutput });
   toolVm.scrollOutputWithFollow(fakeOutput, true, () => { outHeight = 1200; });
   assert.equal(outTop, 600, "滚回底部后应恢复流式贴底跟随");
-  // 贴底态脱离 DOM（浏览器清零 scrollTop），在仍未挂载时调用 restoreOutputScrollPosition（如 restoreTranscript）应登记 pendingRestore，
-  // 待真正挂载进 DOM 触发 ResizeObserver 后立即恢复贴底
+  // 贴底态脱离 DOM（浏览器清零 scrollTop），在仍未挂载时调用 restoreOutputScrollPosition 登记 needsRestore，
+  // 挂载复显后通过面板级 restoreTrackedScrollersIn 立即恢复贴底
   outConnected = false;
   outTop = 0;
   outClientHeight = 0;
@@ -47840,61 +47851,284 @@ test("流式输出期间手动鼠标滚轮滚动不与自动贴底冲突：上�
   toolVm.restoreOutputScrollPosition(fakeOutput, { streaming: true });
   outConnected = true;
   outClientHeight = 600;
-  for (const ro of resizeCallbacks) if (!ro.disconnected) ro.cb();
-  assert.equal(outTop, 660, "贴底态离屏调用 restoreOutputScrollPosition 后，挂载触发 ResizeObserver 必须立即恢复底部跟随");
-  // 流式期内容高度收缩引发浏览器同步 clamp 时，异步 scroll 不得误判为 scrollingUp 关闭跟随
+  assert.equal(scrollFollowMod.restoreTrackedScrollersIn(fakeContainer, ".tool-output, .turn-plan"), 1);
+  assert.equal(outTop, 660, "贴底态离屏后由面板级 restoreTrackedScrollersIn 立即恢复底部跟随");
+    // 流式期内容高度收缩引发浏览器同步 clamp 时，异步 scroll 不得误判为 scrollingUp 关闭跟随
   toolVm.scrollOutputWithFollow(fakeOutput, true, () => {
     outHeight = 1160;
     outTop = 560; // 模拟浏览器同步 clamp 到新 maxTop=560
   });
-  fakeOutput.emit("scroll");
+  fakeContainer.emit("scroll", { target: fakeOutput });
   toolVm.scrollOutputWithFollow(fakeOutput, true, () => { outHeight = 1240; });
   assert.equal(outTop, 640, "流式收缩 clamp 后仍须保持贴底跟随，不得被异步 scroll 误判为上滚");
+  // 容器变窄折行导致 scrollHeight 突增 >24px（用户未上滚）时，流式更新仍须保持贴底跟随不卡死
+  outHeight = 1320; // 模拟窗口变窄换行 +80px，outTop 仍在 640（距底 80 > 24）
+  toolVm.scrollOutputWithFollow(fakeOutput, true, () => { outHeight = 1360; });
+  assert.equal(outTop, 760, "宽度变窄折行增高 >24px 后仍须保持流式贴底跟随");
+  delegated.dispose();
 
-  // 3) 会话面板、任务清单、输入区与工具输出源码契约
-  const [paneSrc, historyViewSrc, taskPlanScrollSrc, composerSrc, activitySrc, transcriptSrc] = await Promise.all([
+  // 3) 通用自动跟底滚动原语（ui/scroll-follow.js）与架构收敛契约（WeakMap 子滚动委托 + PaneViewportController + 外部交接写口）
+  const [
+    scrollFollowSrc, paneSrc, historyViewSrc, historyStateSrc, taskPlanScrollSrc,
+    composerSrc, sessionComposerSrc, activitySrc, transcriptSrc, paneRegistrySrc, mainNavSrc, shellSrc
+  ] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/scroll-follow.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/history-state.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/conversation/task-plan-scroll.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/composer/composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/messages/activity.js", import.meta.url), "utf8"),
     readFile(new URL("../assets/harness/features/conversation/transcript.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/core/pane-registry.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/main-navigation.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/shell.js", import.meta.url), "utf8"),
   ]);
-  assert.match(paneSrc, /const FOLLOW_REENGAGE_THRESHOLD_PX = 24;/, "自动跟随重吸附阈值须与 100px 回底按钮解耦");
-  assert.match(paneSrc, /if \(collapsed \|\| state\.followMessages \|\| !\(messagesEl\?\.clientHeight > 0\)\) return;/,
-    "tryReengageFollowAtBottom 在 0x0 隐藏态（如切到设置/定时任务页）不得误将 followMessages 翻回 true");
-  assert.match(paneSrc, /recheckFollowAtBottom\(\)\s*\{\s*\n\s*if \(disposed \|\| !visible \|\| !messagesEl\?\.isConnected \|\| !\(messagesEl\.clientHeight > 0\)\) return false;/,
-    "recheckFollowAtBottom 须守卫 clientHeight > 0");
-  assert.match(paneSrc, /tryReengageFollowAtBottom\(\{\s*extraTolerance:\s*6\s*\}\);/,
-    "recheckFollowAtBottom 须吸收展开输入区同步增加的 6px --composer-toolbar-gap");
+  assert.match(paneSrc, /reengageThresholdPx:\s*24,/, "自动跟随重吸附阈值须与 100px 回底按钮解耦");
+  assert.match(paneSrc, /shouldIgnoreGesture:\s*taskPlanScrollHandled,/,
+    "conversation-pane 统一手势管线须跳过已被 taskPlanScroll 消费的事件");
+  assert.match(paneSrc, /onGesture:\s*\(\{\s*deltaY\s*\}\)\s*=>\s*\{[\s\S]*?callbacks\.onScrollConversation\?\.\(deltaY\)[\s\S]*?extraTolerance:\s*res\?\.expandedNow \? 6 : 0/,
+    "统一手势管线须先驱动输入区折叠/展开，再在同一周期以 6px 容差复核贴底重吸附");
+  assert.match(paneSrc, /scrollFollow\.handleExternalUserScroll\(/,
+    "taskPlanScroll 交接须经 scrollFollow.handleExternalUserScroll 原子化处理");
+  assert.match(paneSrc, /delegatedSubScrollers = attachDelegatedScrollFollow\(messagesEl,/,
+    "conversation-pane 须挂载面板级单一子滚动委托，覆盖 .tool-output 与 .turn-plan");
+  assert.match(paneSrc, /function captureViewportHidden\(/,
+    "conversation-pane 须收口统一的 captureViewportHidden 隐藏状态迁移入口");
+  assert.match(paneSrc, /function restoreViewportScroll\(/,
+    "conversation-pane 须收口统一的 restoreViewportScroll 复显恢复入口");
+  assert.match(paneSrc, /recheckFollowAtBottom\(\)\s*\{\s*\n\s*if \(!isPaneLayoutActive\(\) \|\| !isElementLayoutVisible\(messagesEl\)\) return false;[\s\S]*?scrollFollow\.recheckAtBottom\(\{\s*extraTolerance:\s*6/,
+    "recheckFollowAtBottom 须守卫活跃与可见布局并吸收展开输入区增加的 6px gap");
+  assert.match(paneSrc, /setWorkspaceVisible\(nextVisible\)/,
+    "conversation-pane 须支持显式工作区可见性生命周期");
+  assert.match(paneRegistrySrc, /export function isWorkspaceVisible\(\)/,
+    "pane-registry 须导出 isWorkspaceVisible 供工作区隐藏期间新建面板初始化可见态");
+  assert.match(paneRegistrySrc, /export function notifyAllPanesWorkspaceVisibility\(visible\)/,
+    "pane-registry 须提供全局工作区可见性广播");
+  assert.match(mainNavSrc, /onConversationVisibility\(false\);[\s\S]*?workspace\.hidden = !nextIsConversation;[\s\S]*?onConversationVisibility\(true\);/,
+    "main-navigation 须在隐藏前广播 false、显示后广播 true，由面板统一保位恢复");
+  assert.match(mainNavSrc, /shell\.append\(navigation, workspace, scheduledPage, remoteAccessPage, settingsPage\);\s*\n\s*\/\/[^\n]*\n\s*if \(wasWorkspaceHidden\) onConversationVisibility\?\.\(true\);/,
+    "mountMainNavigation 须在 workspace 搬移进 shell 落位后再广播复显恢复");
+  assert.match(shellSrc, /notifyAllPanesWorkspaceVisibility\(visible !== false\);/,
+    "shell 须将工作区可见性广播到全部会话面板");
+  assert.match(sessionComposerSrc, /externalGestureDriver:\s*true/,
+    "主会话输入区挂载须启用 externalGestureDriver，由 conversation-pane 单一管线驱动");
+  assert.match(composerSrc, /import \{ nestedVerticalScrollCanConsume \} from "\.\.\/\.\.\/ui\/scroll-follow\.js";/,
+    "composerScroll 须复用 ui/scroll-follow.js 的嵌套滚动判定单一真源");
+  assert.match(composerSrc, /const wasCollapsed = reveal < 1;/,
+    "composerScroll 须按 reveal < 1 判定原折叠态，确保跨 760px 切回桌面端也能恢复贴底跟随");
+  assert.match(composerSrc, /if \(!externalGestureDriver\)\s*\{\s*\n\s*messages\.addEventListener\("wheel"/,
+    "externalGestureDriver 开启时 composerScroll 不得再向 messages 注册重复 wheel/touch 监听");
+  assert.match(composerSrc, /if \(recheckFollow && expandedNow\)\s*\{\s*\n\s*getMainConversationPane\(\)\?\.recheckFollowAtBottom\?\.\(\);/,
+    "移动端输入区从折叠态完全展开时须按 recheckFollow 通知主面板复核并恢复贴底跟随");
   assert.match(transcriptSrc, /composerScroll\?\.expand\(\{\s*recheckFollow:\s*false\s*\}\);/,
     "resetMessages 切会话时展开输入区不得对旧会话误触发 recheckFollowAtBottom / 已读上报");
-  assert.match(paneSrc, /messagesEl\.addEventListener\("wheel",\s*event =>/, "须直接监听 messagesEl 滚轮事件即时解除跟随");
-  assert.match(paneSrc, /disengageFollowByUser\(\{\s*holdUpward:\s*true\s*\}\)/, "上滚须同步退出跟随并清除抑制窗口");
-  assert.match(paneSrc, /nestedVerticalScrollCanConsume\(event\.target,\s*event\.deltaY\)/, "内层可滚容器消费滚轮时不得误退外层会话跟随");
-  assert.match(paneSrc, /prevClamped = Math\.max\(0, Math\.min\(maxScrollTop, state\.historyScrollTop\)\)/,
-    "onscroll 须钳制越界 scrollTop，防止 macOS/iOS 底部弹性回弹误判为 scrollingUp");
-  assert.match(paneSrc, /if \(Math\.abs\(dx\) > Math\.abs\(dy\)\) return;/,
-    "touchmove 须过滤横向主手势，避免横滑代码块/表格误退贴底跟随");
-  assert.match(paneSrc, /isRtl \? event\.offsetX < 0 : event\.offsetX >= messagesEl\.clientWidth/,
-    "滚动条 pointerdown 须按书写方向仅命中真正滚动条一侧，排除 scrollbar-gutter 左侧留白槽");
-  assert.match(taskPlanScrollSrc, /onConversationScroll\(0,\s*\{\s*atBottomDown:\s*true,\s*remaining:\s*delta\s*\}\)/,
-    "任务清单与会话均已到达底部时向下滚轮须透传剩余位移给外层展开折叠输入区并恢复贴底跟随");
-  assert.match(composerSrc, /if \(recheckFollow && wasCollapsed && reveal === 1\)\s*\{\s*\n\s*getMainConversationPane\(\)\?\.recheckFollowAtBottom\?\.\(\);/,
-    "移动端输入区从折叠态完全展开时须按 recheckFollow 通知主面板复核并恢复贴底跟随");
-  assert.match(composerSrc, /style\.overscrollBehaviorY === "contain" \|\| style\.overscrollBehaviorY === "none"/,
-    "composerScroll 嵌套容器判定须尊重 overscroll-behavior: contain/none");
-  assert.match(activitySrc, /reconcileChildren\(panel, children\);[\s\S]*?for \(const \{ node, item \} of pendingReopen\)[\s\S]*?renderToolOutput\(node, item, node\._toolOutputOptions\);[\s\S]*?for \(const node of pendingRestore\)[\s\S]*?restoreOutputScrollPosition\(output/,
-    "activity.js renderBody 须先挂载进 DOM 再复开 renderToolOutput 并按原状态恢复已挂载输出滚动位置");
-  assert.match(toolOutputSrc, /if \(paced\.streaming\) output\.scrollTop = output\.scrollHeight;\s*\n\s*ensureOutputScrollState\(output, \{ initialFollow: Boolean\(paced\.streaming\) \}\);/,
-    "展开态思考初次挂载后须立即绑定 ensureOutputScrollState");
-  assert.match(toolOutputSrc, /if \(streaming\) output\.scrollTop = output\.scrollHeight;\s*\n\s*ensureOutputScrollState\(output, \{ initialFollow: Boolean\(streaming\) \}\);/,
-    "展开态命令输出初次挂载后须立即绑定 ensureOutputScrollState");
+  assert.match(scrollFollowSrc, /prevClamped = Math\.max\(0, Math\.min\(maxTop, lastTop\)\)/,
+    "scroll-follow 须钳制越界 scrollTop，防止 macOS/iOS 底部弹性回弹误判为 scrollingUp");
+  assert.match(scrollFollowSrc, /if \(Math\.abs\(dx\) > Math\.abs\(dy\)\) return;/,
+    "scroll-follow touchmove 须过滤横向主手势，避免横滑代码块/表格误退贴底跟随");
+  assert.match(scrollFollowSrc, /return isRtl \? event\.offsetX < 0 : event\.offsetX >= el\.clientWidth;/,
+    "scroll-follow 滚动条 pointerdown 须按书写方向仅命中真正滚动条一侧，排除 scrollbar-gutter 左侧留白槽");
+  assert.match(scrollFollowSrc, /style\.overscrollBehaviorY === "contain" \|\| style\.overscrollBehaviorY === "none"/,
+    "scroll-follow 嵌套容器判定须尊重 overscroll-behavior: contain/none");
+  assert.match(taskPlanScrollSrc, /onConversationScroll\(0,\s*\{\s*atBottomDown:\s*true,\s*remaining:\s*delta,\s*totalDelta:\s*delta,\s*after:\s*actual\s*\}\)/,
+    "任务清单与会话均已到达底部时向下滚轮须透传完整向下位移与实际落位 actual 给外层展开折叠输入区并恢复贴底跟随");
+  assert.match(taskPlanScrollSrc, /syncTrackedUserScroll\(node, delta, actualAfter, limit\(node\), \{ reengageThresholdPx: 4 \}\)/,
+    "任务清单内部滚动须按实际落位 actualAfter 原子化同步 WeakMap 滚动状态");
+  const itemPresentationSrc = await readFile(new URL("../assets/harness/features/messages/item-presentation.js", import.meta.url), "utf8");
+  assert.match(itemPresentationSrc, /while \(cursor && !wanted\.has\(cursor\)\)[\s\S]*?if \(visibleHost\) restoreTrackedScrollersIn\(child, "\.tool-output, \.turn-plan"\);[\s\S]*?else markTrackedScrollersHiddenIn\(child, "\.tool-output, \.turn-plan"\);/,
+    "reconcileChildren 须先清陈旧前置节点并在实际搬移后统一恢复/标记子滚动区");
+  assert.match(activitySrc, /reconcileChildren\(panel, children\);[\s\S]*?for \(const \{ node, item \} of pendingReopen\)[\s\S]*?renderToolOutput\(node, item, node\._toolOutputOptions\);/,
+    "activity.js renderBody 须先挂载进 DOM 再复开 renderToolOutput");
+  assert.match(activitySrc, /if \(!open && typeof markTrackedScrollersHiddenIn === "function"\)[\s\S]*?node\.open = open;[\s\S]*?if \(open && typeof restoreTrackedScrollersIn === "function"\)/,
+    "activity-group 程序折叠/展开须同步标记隐藏与恢复内部 .tool-output 滚动状态");
+  assert.match(toolOutputSrc, /if \(paced\.streaming\) output\.scrollTop = output\.scrollHeight;\s*\n\s*if \(typeof initTrackedScroll === "function"\) initTrackedScroll\(output, \{ initialFollow: Boolean\(paced\.streaming\), reengageThresholdPx: 8 \}\);/,
+    "展开态思考初次挂载后须立即初始化 WeakMap 追踪态");
+  assert.match(toolOutputSrc, /if \(streaming\) output\.scrollTop = output\.scrollHeight;\s*\n\s*if \(typeof initTrackedScroll === "function"\)\s*\{\s*\n\s*initTrackedScroll\(output, \{ initialFollow: Boolean\(streaming\), reengageThresholdPx: 8 \}\);/,
+    "展开态命令输出初次挂载后须立即初始化 WeakMap 追踪态");
+  assert.match(historyStateSrc, /initTrackedScroll\(list, \{ initialFollow: true, reengageThresholdPx: 4 \}\);/,
+    "history-state 任务清单须收敛至无常驻观测器的 WeakMap 子滚动原语");
+  assert.match(historyViewSrc, /if \(mainPane\?\.restoreViewportScroll\)/,
+    "restoreTranscript 须统一经 mainPane.restoreViewportScroll 恢复视口与子滚动区");
   assert.match(historyViewSrc, /if \(Math\.abs\(delta\) >= 0\.5\) root\.scrollTop \+= delta;/,
     "renderMessages 锚点对齐在 delta 为 0 时不得写 scrollTop += 0 打断平滑滚动");
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
+  }
+});
+
+test("自动跟底滚动原语（ui/scroll-follow.js）：手势顺序、横滑过滤、RTL 滚动条、弹性越界、嵌套消费与隐藏态守护", async () => {
+  const {
+    createAutoFollowScroller, isElementLayoutHidden, isElementLayoutVisible,
+    isVerticalScrollbarPointerDown, nestedVerticalScrollCanConsume
+  } = await import("../assets/harness/ui/scroll-follow.js");
+
+  // 1) 布局显隐辅助函数
+  assert.equal(isElementLayoutHidden(null), true);
+  assert.equal(isElementLayoutHidden({ isConnected: false, clientHeight: 400, scrollHeight: 800 }), true);
+  assert.equal(isElementLayoutHidden({ isConnected: true, clientHeight: 0, scrollHeight: 0 }), true);
+  assert.equal(isElementLayoutHidden({ isConnected: true, clientHeight: 400, scrollHeight: 800 }), false);
+  assert.equal(isElementLayoutVisible({ isConnected: true, clientHeight: 400 }), true);
+  assert.equal(isElementLayoutVisible({ isConnected: true, clientHeight: 0 }), false);
+
+  // 2) RTL / LTR 纵向滚动条命中判定（排除 scrollbar-gutter: stable both-edges 对称留白槽）
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  let mockDirection = "ltr";
+  let mockOverflowY = "auto";
+  let mockOverscrollY = "auto";
+  globalThis.getComputedStyle = () => ({
+    direction: mockDirection,
+    overflowY: mockOverflowY,
+    overscrollBehaviorY: mockOverscrollY
+  });
+  try {
+    const scrollerEl = { clientWidth: 400, clientHeight: 500, scrollHeight: 1200 };
+    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: 405, offsetY: 100 }), true, "LTR 右侧滚动条应命中");
+    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: -5, offsetY: 100 }), false, "LTR 左侧 gutter 留白槽不得误命中");
+    mockDirection = "rtl";
+    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: -5, offsetY: 100 }), true, "RTL 左侧滚动条应命中");
+    assert.equal(isVerticalScrollbarPointerDown(scrollerEl, { target: scrollerEl, offsetX: 405, offsetY: 100 }), false, "RTL 右侧 gutter 留白槽不得误命中");
+    mockDirection = "ltr";
+
+    // 3) 嵌套纵向可滚容器（含 overscroll-behavior: contain）消费判定
+    const rootBox = { scrollHeight: 1500, clientHeight: 500, scrollTop: 1000 };
+    const innerBox = { scrollHeight: 600, clientHeight: 200, scrollTop: 0, parentElement: rootBox };
+    const leafNode = { parentElement: innerBox };
+    assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, 30), true, "内层未到底时向下滚轮由内层消费");
+    assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, -30), false, "内层到顶且 overscroll=auto 时向上滚轮交由外层");
+    mockOverscrollY = "contain";
+    assert.equal(nestedVerticalScrollCanConsume(leafNode, rootBox, -30), true, "overscroll-behavior-y: contain 时到顶仍阻断链式传递");
+    mockOverscrollY = "auto";
+
+    // 4) createAutoFollowScroller 全链路：单管线先 onGesture 再 reengage、横滑不退、弹性回弹不退、shouldIgnoreGesture 跳过、workspace 隐藏不改态
+    const listeners = new Map();
+    let top = 600;
+    let height = 1000;
+    let clientH = 400;
+    let active = true;
+    let composerCollapsed = false;
+    const events = [];
+    const ignoredEvent = { deltaY: -40, deltaX: 0, ctrlKey: false, metaKey: false, defaultPrevented: false, _ignored: true };
+    const mockEl = {
+      isConnected: true,
+      clientWidth: 360,
+      get clientHeight() { return clientH; },
+      get scrollHeight() { return height; },
+      get scrollTop() { return top; },
+      set scrollTop(v) { top = Math.max(0, Math.min(Math.max(0, height - clientH), v)); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      emit(type, evt = {}) {
+        for (const fn of listeners.get(type) || []) fn(evt);
+      }
+    };
+    const scroller = createAutoFollowScroller(mockEl, {
+      reengageThresholdPx: 24,
+      upwardHoldMs: 0,
+      initialFollow: true,
+      checkNested: true,
+      listenKeys: true,
+      isActive: () => active,
+      isBlockedFromReengage: () => composerCollapsed,
+      shouldIgnoreGesture: evt => evt?._ignored === true,
+      onGesture: ({ type, direction, deltaY }) => {
+        events.push(`gesture:${type}:${direction}:${deltaY}`);
+        if (direction === "down" && composerCollapsed) {
+          composerCollapsed = false;
+          // 模拟输入区展开同步增加 6px gap 导致距底变成 28px（在 24 + 6 容差内）
+          clientH = 372;
+          return { extraTolerance: 6 };
+        }
+        return { extraTolerance: 0 };
+      },
+      onDisengage: ({ reason }) => events.push(`disengage:${reason}`),
+      onReengage: ({ reason }) => events.push(`reengage:${reason}`),
+      onBottomScrollWhileBlocked: () => {
+        events.push("expandAtBottom");
+        composerCollapsed = false;
+      }
+    });
+
+    // shouldIgnoreGesture 命中的事件（如 taskPlanScrollHandled）不触发脱附
+    mockEl.emit("wheel", ignoredEvent);
+    assert.equal(scroller.follow, true);
+    assert.deepEqual(events, []);
+
+    // 横向触摸滑动伴随轻微纵向抖动不退出跟随
+    mockEl.emit("touchstart", { touches: [{ clientX: 100, clientY: 100 }] });
+    mockEl.emit("touchmove", { touches: [{ clientX: 140, clientY: 106 }] });
+    assert.equal(scroller.follow, true, "横向主手势不得误退贴底跟随");
+
+    // 底部弹性越界回弹（top 从 630 回弹到 600，maxTop=600）不误判为 scrollingUp
+    top = 630;
+    mockEl.emit("scroll");
+    top = 600;
+    mockEl.emit("scroll");
+    assert.equal(scroller.follow, true, "底部弹性越界回弹不得误判为上滚退出跟随");
+
+    // 滚轮上滚立即脱附，且 onGesture 先于 disengage 执行
+    mockEl.emit("wheel", { deltaY: -50, deltaX: 0, deltaMode: 0, ctrlKey: false, metaKey: false, defaultPrevented: false, target: mockEl });
+    assert.equal(scroller.follow, false);
+    assert.deepEqual(events.slice(-2), ["gesture:wheel:up:-50", "disengage:wheel"]);
+
+    // 模拟移动端折叠态下滚回到距底 28px：同一周期内先 onGesture 展开输入区并返回 extraTolerance=6，随后立即 reengage
+    composerCollapsed = true;
+    top = 600;
+    clientH = 400; // 展开后 clientH 变 372 => maxTop=628 => dist=28 <= 24+6
+    mockEl.emit("wheel", { deltaY: 60, deltaX: 0, deltaMode: 0, ctrlKey: false, metaKey: false, defaultPrevented: false, target: mockEl });
+    assert.equal(composerCollapsed, false);
+    assert.equal(scroller.follow, true, "展开输入区后应在同一手势周期内按 24+6px 容差立即重吸附");
+    assert.deepEqual(events.slice(-2), ["gesture:wheel:down:60", "reengage:wheel"]);
+
+    // 工作区隐藏（isActive=false）期间的滚轮与 scroll 均被忽略，不破坏状态
+    active = false;
+    mockEl.emit("wheel", { deltaY: -80, deltaX: 0, deltaMode: 0, ctrlKey: false, metaKey: false, defaultPrevented: false, target: mockEl });
+    assert.equal(scroller.follow, true, "非活跃/隐藏工作区期间不得响应滚轮改写跟随状态");
+
+    // 5) restorePosition({ force: false }) 无待恢复标记返回 false；非跟随 lastTop=0 漂移后 force 恢复为 0；clientHeight=0 && scrollHeight>0 时 withUpdate 与 handleScroll 不吞状态
+    active = true;
+    scroller.setFollow(false);
+    scroller.syncTop(0);
+    top = 120;
+    assert.equal(scroller.restorePosition({ force: false }), false, "无 pendingRestore/wasHidden 时 force=false 不应误写 scrollTop");
+    assert.equal(top, 120);
+    assert.equal(scroller.restorePosition({ force: true }), true);
+    assert.equal(top, 0, "非跟随态 lastTop=0 漂移后 restorePosition 须准确归零");
+    scroller.setFollow(true);
+    clientH = 0; // clientHeight=0 但 scrollHeight=1000（折叠过渡态）
+    top = 0;
+    mockEl.emit("scroll");
+    assert.equal(scroller.follow, true, "clientHeight=0 && scrollHeight>0 时 handleScroll 不得误退贴底跟随");
+    scroller.withUpdate(() => { height = 1200; }, { streaming: true });
+    clientH = 400;
+    top = 0;
+    assert.equal(scroller.restorePosition({ force: false }), true, "clientHeight=0 且 scrollHeight>0 期间 withUpdate 须保留 pendingRestore");
+    assert.equal(top, 800, "容器恢复可见后应按原贴底态自动滚到底部");
+    scroller.dispose();
+
+    // 6) 已中止 AbortSignal 传入 observeVisibility=true 时不得创建悬空 ResizeObserver
+    const prevRO = globalThis.ResizeObserver;
+    let roCreated = 0;
+    globalThis.ResizeObserver = class {
+      constructor() { roCreated += 1; }
+      observe() {}
+      disconnect() {}
+    };
+    try {
+      const aborted = new AbortController();
+      aborted.abort();
+      const deadScroller = createAutoFollowScroller(mockEl, { observeVisibility: true, signal: aborted.signal });
+      assert.equal(roCreated, 0, "signal 已中止时不得创建无法释放的 ResizeObserver");
+      deadScroller.dispose();
+    } finally {
+      globalThis.ResizeObserver = prevRO;
+    }
+  } finally {
+    globalThis.getComputedStyle = prevGetComputedStyle;
   }
 });
 

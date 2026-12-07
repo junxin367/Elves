@@ -9,6 +9,7 @@ import { copyText } from "../../ui/clipboard.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { notice } from "../../ui/notice.js";
+import { restoreTrackedScrollersIn } from "../../ui/scroll-follow.js";
 import { syncExclusiveEmptyStage } from "../../ui/state-block.js";
 import { renderItem, renderQueueArea, selectThread } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
@@ -315,7 +316,9 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
       } else root.scrollTop = root.scrollHeight;
     }
     pane.widthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
-    pane.setHistoryScrollTop?.(root.scrollTop);
+    if (scrollMutated || Math.abs(root.scrollTop - oldTop) >= 0.5) {
+      pane.setHistoryScrollTop?.(root.scrollTop);
+    }
     pane.updateScrollControl?.();
   }
 }
@@ -824,13 +827,14 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       else if (!keepScroll) root.scrollTop = oldTop + root.scrollHeight - oldHeight;
     }
     activeWidthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
+    const scrollSynced = scrollMutated || !keepScroll || Math.abs(root.scrollTop - oldTop) >= 0.5;
     if (pane) {
-      pane.setHistoryScrollTop?.(root.scrollTop);
+      if (scrollSynced) pane.setHistoryScrollTop?.(root.scrollTop);
       if (!activeFollow) activeWidthAnchor?.scheduleRefresh?.();
       pane.updateScrollControl?.();
       pane.scheduleHistoryLoad?.();
     } else {
-      getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
+      if (scrollSynced) getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
       if (!activeFollow) activeWidthAnchor?.scheduleRefresh();
       updateScrollControl();
       scheduleHistoryLoad();
@@ -937,19 +941,24 @@ export function restoreTranscript(id) {
       seedStreamPacerFromTurns(restoredTurns, mainPane?.streamKeyPrefix || "");
     }
     renderMessages();
-    const root = mainPane?.refs?.messages || $("#messages");
-    if (root) {
-      if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
-      if (!(root.clientHeight === 0 && root.scrollHeight === 0)) {
-        const beforeTop = root.scrollTop;
-        root.scrollTop = liveStore.followMessages ? root.scrollHeight : liveStore.scrollTop || 0;
-        const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
-        const anchor = liveStore.anchor && activeRendered.get(liveStore.anchor.key)?.node;
-        if (!liveStore.followMessages && anchor?.isConnected)
-          root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - liveStore.anchor.offset;
-        if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
-        mainPane?.setHistoryScrollTop?.(root.scrollTop);
-        if (!liveStore.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
+    if (mainPane?.restoreViewportScroll) {
+      mainPane.restoreViewportScroll({ anchor: liveStore.anchor || null, scrollTop: liveStore.scrollTop || 0, force: true });
+    } else {
+      const root = mainPane?.refs?.messages || $("#messages");
+      if (root) {
+        if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
+        if (!(root.clientHeight === 0 && root.scrollHeight === 0)) {
+          const beforeTop = root.scrollTop;
+          root.scrollTop = liveStore.followMessages ? root.scrollHeight : liveStore.scrollTop || 0;
+          const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
+          const anchor = liveStore.anchor && activeRendered.get(liveStore.anchor.key)?.node;
+          if (!liveStore.followMessages && anchor?.isConnected)
+            root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - liveStore.anchor.offset;
+          if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
+          mainPane?.setHistoryScrollTop?.(root.scrollTop);
+          if (typeof restoreTrackedScrollersIn === "function") restoreTrackedScrollersIn(root, ".tool-output, .turn-plan");
+          if (!liveStore.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
+        }
       }
     }
     return snapshot;
@@ -1004,19 +1013,24 @@ export function restoreTranscript(id) {
     seedStreamPacerFromTurns(nextTurns, mainPane?.streamKeyPrefix || "");
   }
   renderMessages();
-  const root = mainPane?.refs?.messages || $("#messages");
-  if (root) {
-    if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
-    if (!(root.clientHeight === 0 && root.scrollHeight === 0)) {
-      const beforeTop = root.scrollTop;
-      root.scrollTop = cached.followMessages ? root.scrollHeight : cached.scrollTop || 0;
-      const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
-      const anchor = cached.anchor && activeRendered.get(cached.anchor.key)?.node;
-      if (!cached.followMessages && anchor?.isConnected)
-        root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - cached.anchor.offset;
-      if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
-      mainPane?.setHistoryScrollTop?.(root.scrollTop);
-      if (!cached.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
+  if (mainPane?.restoreViewportScroll) {
+    mainPane.restoreViewportScroll({ anchor: cached.anchor || null, scrollTop: cached.scrollTop || 0, force: true });
+  } else {
+    const root = mainPane?.refs?.messages || $("#messages");
+    if (root) {
+      if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
+      if (!(root.clientHeight === 0 && root.scrollHeight === 0)) {
+        const beforeTop = root.scrollTop;
+        root.scrollTop = cached.followMessages ? root.scrollHeight : cached.scrollTop || 0;
+        const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
+        const anchor = cached.anchor && activeRendered.get(cached.anchor.key)?.node;
+        if (!cached.followMessages && anchor?.isConnected)
+          root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - cached.anchor.offset;
+        if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
+        mainPane?.setHistoryScrollTop?.(root.scrollTop);
+        if (typeof restoreTrackedScrollersIn === "function") restoreTrackedScrollersIn(root, ".tool-output, .turn-plan");
+        if (!cached.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
+      }
     }
   }
   return cached;

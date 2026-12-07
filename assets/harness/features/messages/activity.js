@@ -2,6 +2,7 @@
 
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
+import { markTrackedScrollersHiddenIn, restoreTrackedScrollersIn } from "../../ui/scroll-follow.js";
 import { scheduleMessages } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { compactionLocked } from "../conversation/compaction.js";
@@ -14,7 +15,7 @@ import {
 import { reconcileChildren } from "./item-presentation.js";
 import { renderImageViewGroup, setMarkdown } from "./media.js";
 import { skillReadInfo } from "./tool-info.js";
-import { renderToolOutput, restoreOutputScrollPosition } from "./tool-output.js";
+import { renderToolOutput } from "./tool-output.js";
 import { textContent } from "./user-content.js";
 
 const COMMAND_GROUP_TITLE_CLEANUP_MS = 200;
@@ -281,33 +282,23 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
           [...panel.querySelectorAll(":scope > details[data-command-group-item][open]")]
             .map(node => node.dataset.commandGroupItem));
         const pendingReopen = [];
-        const pendingRestore = [];
         const children = state.items.map((item, index) => {
           const key = String(item.id ?? index);
           const node = state.renderMessage(item, true);
-          const wasConnected = Boolean(node?.isConnected);
           node.dataset.commandGroupItem = key;
-          if (state.openItems.has(key) && node instanceof HTMLDetailsElement) {
-            if (!node.open || !node.querySelector(":scope > .tool-body")) {
-              pendingReopen.push({ node, item });
-            } else if (!wasConnected) {
-              // 此前脱离 DOM 后保留 .tool-body（或离屏期间已重建 .tool-body）的展开项，
-              // 挂载进 DOM 后需按原 follow / lastTop 恢复贴底或手动阅读位置，避免浏览器清零 scrollTop 卡顶。
-              pendingRestore.push(node);
-            }
+          if (node instanceof HTMLDetailsElement && state.openItems.has(key)
+              && (!node.open || !node.querySelector(":scope > .tool-body"))) {
+            pendingReopen.push({ node, item });
           }
           return node;
         });
         if (state.historyLoad) children.unshift(state.historyLoad);
+        // reconcileChildren 会在插入/跨分组迁移/同组重排后统一恢复全部子 .tool-output 滚动位置。
         reconcileChildren(panel, children);
         // 先完成 DOM 挂载再展开并调用 renderToolOutput，确保 output 拥有真实布局尺寸，流式输出初始定位不会在离屏时写 0 卡顶。
         for (const { node, item } of pendingReopen) {
           node.open = true;
           renderToolOutput(node, item, node._toolOutputOptions);
-        }
-        for (const node of pendingRestore) {
-          const output = node.querySelector(":scope > .tool-body > .tool-output");
-          if (output) restoreOutputScrollPosition(output, { streaming: Boolean(node._toolOutputOptions?.streaming) });
         }
         panel.scrollTop = scrollTop;
       },
@@ -390,6 +381,11 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
     };
     node.ontoggle = () => {
       if (!node.isConnected) return;
+      if (node.open) {
+        if (typeof restoreTrackedScrollersIn === "function") restoreTrackedScrollersIn(body, ".tool-output");
+      } else if (typeof markTrackedScrollersHiddenIn === "function") {
+        markTrackedScrollersHiddenIn(body, ".tool-output");
+      }
       activity.scheduleRender();
       if (node.open && activity.historyLoad) activity.scheduleLoad(true);
     };
@@ -409,7 +405,15 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
   node.classList.toggle("collapsible", collapsible);
   node.classList.toggle("activity-continuation", !showSummary);
   const open = collapsible ? activity.manualOpen ?? false : true;
-  if (node.open !== open) node.open = open;
+  if (node.open !== open) {
+    if (!open && typeof markTrackedScrollersHiddenIn === "function") {
+      markTrackedScrollersHiddenIn(body, ".tool-output");
+    }
+    node.open = open;
+    if (open && typeof restoreTrackedScrollersIn === "function") {
+      restoreTrackedScrollersIn(body, ".tool-output");
+    }
+  }
   summary.className = `activity-summary${collapsible ? "" : " uncollapsible"}`;
   summary.hidden = !showSummary;
   summary.removeAttribute("role");
