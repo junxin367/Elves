@@ -28,17 +28,15 @@ import { api, receiptResultState } from "../api.js";
 import { renderApprovals } from "../approvals.js";
 import { renderClaudeControlNotices } from "../claude-notices.js";
 import {
-  compactionLocked, compactionQueueSendReason, currentCompaction, manuallyUnlockCompaction,
-  renderCompactionBanner, resolveCompactionReceipt
+  compactionLocked, currentCompaction, renderCompactionBanner
 } from "../conversation/compaction.js";
 import { savePending } from "../conversation/pending-store.js";
 import { receiptActivityForThread } from "../conversation/receipt-context.js";
 import { receiptById, receiptForPayload } from "../conversation/receipt-registry.js";
 import { isVersionedQueueSnapshot } from "../conversation/session-model.js";
-import { dismissGoalComposerRecovery } from "../goal/composer.js";
-import { applyGoalComposerReceipt, manuallyResolveGoalComposer, renderGoalComposerRecovery } from "../goal/composer-submission.js";
+import { manuallyResolveGoalComposer, renderGoalComposerRecovery } from "../goal/composer-submission.js";
 import {
-  goalComposerAction, goalComposerReceiptMessage, goalComposerRecoveries, goalEditBaseline,
+  goalComposerAction, goalComposerRecoveries, goalEditBaseline,
   goalRecordThreadId, goalStatusView, validGoalEditPayload
 } from "../goal/state.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
@@ -46,11 +44,9 @@ import {
   confirmSendDisplay, confirmedSendDisplayFor, finishSendDisplay, rememberSendDisplay
 } from "../queue/sent-display.js";
 import { editingQueuedMessage, queueMessageText, queuedEditActions } from "../queue/state.js";
-import { antigravityThreadId, backendCapability, claudeThreadId, conversationBackend, privateInputScope } from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, conversationBackend, privateInputScope } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { renderRelatedOperationStatus } from "../session/related.js";
-import { threadDeletionChecks, threadDeletionKey, threadDeletions } from "../sidebar/deletion-state.js";
-import { checkThreadDeletion } from "../sidebar/thread-deletion.js";
 import {
   buildSchedulePresets, fitFloatingApprovalArea, isPersistentSideThread, maxScheduledAtMs,
   minScheduledAtMs, scheduleInputValueMs
@@ -104,7 +100,7 @@ export function createSessionAuxController({
   syncMainMetrics = null,
   resetMainMetrics = null
 }) {
-  const { prompt, queuedArea, scheduledArea, goalArea, pendingArea, approvalArea, metricsNode, projectSelect } = dom;
+  const { prompt, queuedArea, scheduledArea, goalArea, pendingArea, approvalArea, metricsNode } = dom;
 
   let scheduleDialog = null;
   let scheduleDialogPromptSelection = null;
@@ -645,34 +641,8 @@ export function createSessionAuxController({
         "此会话实例尚未启用。可在「设置 → 会话实例」中启用对应运行环境。"));
     }
 
-    const deletion = !creating && id && capabilities.allowCreating === true
-      ? threadDeletions.get(threadDeletionKey(id)) : null;
-    if (deletion && !["confirming", "deleted"].includes(deletion.state) && pendingFeedbackReady(deletion)) {
-      const box = element("div", "pending-banner", "正在确认会话删除结果。");
-      if (deletion.state !== "submitting") {
-        box.append(createButton({
-          label: "核对删除结果",
-          accessibleLabel: "只查询删除回执，不会再次删除会话",
-          variant: "text",
-          size: "sm",
-          disabled: !connected || threadDeletionChecks.has(threadDeletionKey(id)),
-          onClick: () => void checkThreadDeletion(deletion)
-        }));
-      }
-      stage.append(box);
-    }
-
-    const unsupportedProjectless = creating && !projectSelect?.value && !backendCapability("projectlessCreation", backend);
-    if (unsupportedProjectless && !isReadOnly()) {
-      stage.append(element("div", "pending-banner",
-        "当前运行的服务尚不支持无项目会话；更新程序后可直接发送，或先选择已有项目。"));
-    }
-
-    if (capabilities.fullGoalControls === true && state.selectedGoal && !state.sending && !isReadOnly()) {
-      const reason = goalComposerReason?.({ submitting: true }) || "";
-      if (reason) stage.append(element("div", "pending-banner goal-composer-note", reason));
-    }
-
+    // 用户要求（2026-12-07）：去除输入区与其他界面位置重复的状态横幅：
+    // 会话删除核对由侧边栏会话行菜单承担，无项目新建与目标模式拦截说明由发送按钮/菜单提示承担，不再在 pendingArea 重复展示。
     if (capabilities.allowCreating === true) {
       renderClaudeControlNotices(stage);
     }
@@ -891,46 +861,6 @@ export function createSessionAuxController({
 
     if (capabilities.fullGoalControls === true) {
       renderGoalComposerRecovery(stage);
-    } else if (id) {
-      const goalRecovery = goalComposerRecoveries.get(id);
-      if (goalRecovery && goalRecovery.deviceId === session?.device?.id && receipt?.id !== goalRecovery.id
-          && (goalRecovery.recoveryState !== "unknown" || pendingFeedbackReady(goalRecovery))) {
-        const box = element("div", "pending-banner goal-composer-recovery");
-        box.append(element("span", "", goalRecovery.recoveryState === "unknown"
-          ? "正在确认目标设置结果。"
-          : goalComposerReceiptMessage(goalRecovery, goalRecovery.recoveryState)));
-        if (goalRecovery.recoveryState === "unknown") {
-          box.append(createButton({
-            label: "查原回执",
-            accessibleLabel: "只查询原目标提交回执，不会重新设置目标",
-            variant: "text",
-            size: "sm",
-            compact: true,
-            disabled: !connected,
-            onClick: async () => {
-              const current = receiptById(goalRecovery.id);
-              if (current) { void resolvePending(current); return; }
-              try {
-                const latestReceipt = await api(`/api/receipts/${goalRecovery.id}`);
-                await applyGoalComposerReceipt(goalRecovery, latestReceipt, { allowSelection: false });
-              } catch (error) {
-                if (isScopeValid()) notice(`原目标回执尚未确认：${error?.message || "未知错误"}`, true);
-              }
-            }
-          }));
-        }
-        if (goalRecovery.recoveryState === "failed") {
-          box.append(createButton({
-            label: "不再恢复",
-            accessibleLabel: "仅关闭本次本地恢复提示，保留当前草稿和已保存目标",
-            variant: "text",
-            size: "sm",
-            compact: true,
-            onClick: () => { dismissGoalComposerRecovery(goalRecovery); renderSessionPendingArea(); }
-          }));
-        }
-        stage.append(box);
-      }
     }
 
     if (capabilities.allowCreating === true) {
@@ -938,59 +868,21 @@ export function createSessionAuxController({
     }
 
     const compaction = id ? currentCompaction(id) : null;
-    if (capabilities.allowCreating === true) {
-      renderCompactionBanner(stage, id, compaction);
-    } else if (compaction && ["running", "pending", "unknown"].includes(compaction.state)) {
-      const unavailable = !!(compaction.deviceId && session?.device?.id && compaction.deviceId !== session.device.id);
-      const sendReason = compactionQueueSendReason(id);
-      const box = element("div", "pending-banner");
-      box.append(
-        element("span", "spinner"),
-        element("span", "", unavailable
-          ? `${sendReason}不会自动重发压缩请求。`
-          : compaction.state === "unknown"
-            ? "上下文压缩状态待确认…"
-            : sendReason || "正在压缩上下文…")
-      );
-      if (!unavailable && compaction.receiptId && ["pending", "unknown"].includes(compaction.state)) {
-        box.append(createButton({
-          label: "查回执",
-          accessibleLabel: "只查询压缩请求回执，不会重新提交",
-          variant: "text",
-          size: "sm",
-          compact: true,
-          disabled: !connected,
-          onClick: () => void resolveCompactionReceipt(id)
-        }));
-      }
-      if (unavailable || compaction.state === "unknown") {
-        box.append(createButton({
-          label: "重新读取",
-          accessibleLabel: "重新读取此会话的压缩状态",
-          variant: "text",
-          size: "sm",
-          compact: true,
-          disabled: !connected,
-          onClick: () => void pane.reloadThread().catch(() => {})
-        }));
-        box.append(createButton({
-          label: "已人工确认",
-          accessibleLabel: "确认在本机核对后解除压缩锁定",
-          variant: "text",
-          size: "sm",
-          compact: true,
-          onClick: async () => {
-            if (await manuallyUnlockCompaction(id) && !isDisposed()) updateComposer();
-          }
-        }));
-      }
-      stage.append(box);
-    }
+    // 用户要求（2026-12-07）：彻底去除输入区“正在压缩上下文…”提示，主会话与侧边会话统一复用 renderCompactionBanner，
+    // 仅在旧设备授权异常或回执结果未知/待确认时渲染恢复横幅，不再保留侧边独立分支。
+    renderCompactionBanner(stage, id, compaction, capabilities.allowCreating === true ? undefined : {
+      thread: pane.state?.thread || null,
+      isClaude: backend === "claude",
+      canReload: true,
+      compactButtons: true,
+      onReload: () => pane.reloadThread().catch(() => {}),
+      onUnlocked: () => { if (!isDisposed()) updateComposer(); },
+    });
 
     const children = [...(stage.children || [])];
     const sig = children.length
       ? JSON.stringify([
-          id || "", creating, connected, deletion?.id || "", deletion?.state || "",
+          id || "", creating, connected,
           receipt?.id || "", receipt?.receiptState || "", receipt?.action || "",
           compaction?.id || "", compaction?.state || "",
           children.map(summarizePendingNode)

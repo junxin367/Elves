@@ -19991,8 +19991,7 @@ function delayFeedbackHarness() {
       const createButton = ({ label, accessibleLabel, onClick }) => button(label, accessibleLabel, onClick);
       const pane = { reloadThread: () => reloadThread(), reloadQueue: () => reloadQueue(), scheduleMessages() {} };
       const renderClaudeControlNotices = () => {};
-      const deletion = id ? threadDeletions.get(threadDeletionKey(id)) : null;
-      ${sourceSection("    if (deletion && ![\"confirming\", \"deleted\"].includes(deletion.state)", "    // 失败输入恢复横幅")}
+      ${sourceSection("    const receipt = typeof getPendingReceipt === \"function\"", "    // 失败输入恢复横幅")}
     }`,
   ].join("\n"), context);
   context.updateComposer = () => {
@@ -20060,15 +20059,14 @@ test("各操作正常在途不按时长提醒，只有结果未知才显示，�
   }
 });
 
-test("侧边操作、删除和压缩在途保持静默，真实未知才在原会话显示", async () => {
-  for (const kind of ["side-create", "side-close", "delete", "compact"]) {
+test("侧边操作和压缩在途保持静默，真实未知才在原会话显示（删除核对已收口至侧栏行菜单）", async () => {
+  for (const kind of ["side-create", "side-close", "compact"]) {
     const h = delayFeedbackHarness(), record = { id: kind, time: h.now(), state: "pending",
       deviceId: "device-a", threadId: "main" };
     if (kind.startsWith("side")) h.context.relatedThreadOperations.set(kind, Object.assign(record, {
       parentThreadId: "main", scope: h.context.privateInputScope(h.context.session),
       action: kind === "side-create" ? "createSideThread" : "closeSideThread",
     }));
-    else if (kind === "delete") h.context.threadDeletions.set(h.context.threadDeletionKey("main"), record);
     else h.context.compactions.set("main", Object.assign(record, { receiptId: "compact-receipt" }));
     h.context.updateComposer();
     assert.equal(h.area.children.length, 0, kind);
@@ -49201,4 +49199,88 @@ test("子智能体内置图标扩展为 12 套独立几何 SVG 与 12 色变体�
       assert.ok(appearanceContrastRatio(hex, "#222222") >= 3, `新增子智能体色 variant=${variant} (${hex}) 在深色背景上应 >= 3:1`);
     }
   }
+});
+
+test("主会话与侧边会话统一复用 renderCompactionBanner：正常压缩不弹横幅，未知或旧授权仍支持各自恢复解锁", async () => {
+  const element = (tag, className = "", text = "") => ({
+    tag, className, text, children: [],
+    append(...children) { this.children.push(...children); },
+  });
+  let mainReloads = 0, sideReloads = 0, sideUnlocks = 0, mainUpdates = 0, sendReason = "";
+  const compactions = new Map();
+  const context = vm.createContext({
+    element,
+    createButton: ({ label, onClick, disabled }) => ({ tag: "button", text: label, disabled: !!disabled, click: onClick }),
+    session: { device: { id: "dev-1" } },
+    selectedId: "main-1",
+    connected: true,
+    isClaude: () => false,
+    thread: { id: "main-1", backend: "codex" },
+    compactions,
+    compactionLocked: id => ["pending", "running", "unknown"].includes(compactions.get(id)?.state),
+    compactionQueueSendReason: () => sendReason,
+    pendingFeedbackReady: () => true,
+    recoverCompaction: () => { mainReloads += 1; },
+    resolveCompactionReceipt: () => {},
+    confirmAction: async () => true,
+    setCompactionState: (id, value) => { compactions.set(id, value); },
+    updateComposer: () => { mainUpdates += 1; },
+    notifySidePanesCompactionChanged: () => {},
+  });
+  vm.runInContext(sourceSection("function renderCompactionBanner(", "async function applyCompactionReceipt("), context);
+
+  // 1) 主会话与侧边会话正常压缩（含已确认 pending 与旧服务 sendReason）均不渲染输入区横幅
+  for (const reason of ["", "当前服务尚不支持压缩期间发送排队消息，可继续编辑草稿；请更新远程服务或等待压缩完成。"]) {
+    sendReason = reason;
+    for (const [id, options] of [
+      ["main-1", undefined],
+      ["side-1", { thread: { id: "side-1", backend: "codex" }, isClaude: false, canReload: true, compactButtons: true, onReload: () => { sideReloads += 1; }, onUnlocked: () => { sideUnlocks += 1; } }],
+    ]) {
+      for (const record of [
+        { state: "running", deviceId: "dev-1", turnId: "t1", itemId: "i1" },
+        { state: "pending", deviceId: "dev-1", acknowledged: true, receiptId: "r1" },
+      ]) {
+        compactions.set(id, record);
+        const root = element("div");
+        context.renderCompactionBanner(root, id, record, options);
+        assert.equal(root.children.length, 0, `${id} 在正常压缩态 (${record.state}) 不应渲染输入区横幅`);
+      }
+    }
+  }
+
+  // 2) 侧边会话在结果未知态仍展示恢复横幅，并正确走侧边 onReload 与 onUnlocked 回调
+  sendReason = "";
+  const unknownSide = { state: "unknown", deviceId: "dev-1", receiptId: "r-side" };
+  compactions.set("side-1", unknownSide);
+  const sideRoot = element("div");
+  context.renderCompactionBanner(sideRoot, "side-1", unknownSide, {
+    thread: { id: "side-1", backend: "codex" },
+    isClaude: false,
+    canReload: true,
+    compactButtons: true,
+    onReload: () => { sideReloads += 1; },
+    onUnlocked: () => { sideUnlocks += 1; },
+  });
+  assert.equal(sideRoot.children.length, 1);
+  assert.equal(sideRoot.children[0].text, "正在确认压缩结果。");
+  const sideReloadBtn = sideRoot.children[0].children.find(c => c.text === "重新读取");
+  assert.equal(sideReloadBtn.disabled, false, "侧边会话恢复按钮应可用");
+  sideReloadBtn.click();
+  assert.equal(sideReloads, 1);
+  assert.equal(mainReloads, 0);
+  await sideRoot.children[0].children.find(c => c.text === "已人工确认").click();
+  assert.equal(compactions.get("side-1")?.state, "idle");
+  assert.equal(sideUnlocks, 1);
+  assert.equal(mainUpdates, 1);
+
+  // 3) 旧设备授权异常态仍展示恢复解锁横幅
+  sendReason = "压缩回执属于旧设备授权，可继续编辑草稿；请重新读取或在本机核对后再发送。";
+  const staleDevice = { state: "running", deviceId: "old-device" };
+  compactions.set("side-1", staleDevice);
+  const staleRoot = element("div");
+  context.renderCompactionBanner(staleRoot, "side-1", staleDevice, {
+    thread: { id: "side-1", backend: "codex" }, isClaude: false, canReload: true, onReload: () => {},
+  });
+  assert.equal(staleRoot.children.length, 1);
+  assert.match(staleRoot.children[0].text, /不会自动重发压缩请求/);
 });

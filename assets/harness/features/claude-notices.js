@@ -1,9 +1,6 @@
-// Claude 控制提示：目标、计划等原生控制提示；后台任务统一进入会话菜单。
+// Claude 控制提示：目标状态异常原因折叠说明；后台任务进入会话菜单，命令/回执核对统一走目标栏与回执单源。
 
-import { createButton } from "../ui/button.js";
 import { element } from "../ui/dom.js";
-import { notice } from "../ui/notice.js";
-import { reloadThread } from "../core/actions.js";
 import { readMainSessionState } from "../core/pane-registry.js";
 import { session } from "../core/state.js";
 import { isClaude, privateInputScope } from "./session/capabilities.js";
@@ -29,17 +26,8 @@ export function claudePlanOptionLabel(label) {
 }
 export function renderClaudeControlNotices(root) {
   if (!isClaude()) return;
-  // 用户确认后台任务放在会话菜单的子智能体上方，输入框不再重复展示后台任务横幅。
-  // 压缩运行及终态统一进入正文；等待/待确认只走 renderCompactionBanner，避免输入区双重提示。
-  for (const command of readMainSessionState().thread?.nativeCommands || []) {
-    if (command.name !== "goal" || !["pending", "unknown", "failed"].includes(command.state)) continue;
-    const message = command.state === "pending" ? "目标命令已受理，等待执行"
-      : command.state === "unknown" ? "目标命令结果待确认，不会自动重发" : "目标命令未完成";
-    const banner = element("div", "pending-banner", message);
-    if (command.state !== "pending")
-      banner.append(createButton({ label: "重新读取", accessibleLabel: "读取原生状态", variant: "text", size: "sm", onClick: () => void reloadThread().catch(error => notice(error.message, true)) }));
-    root.append(banner);
-  }
+  // 用户要求（2026-12-07）：去除输入区与顶部目标栏/回执横幅重复的 nativeCommands(goal) 提示；
+  // 后台任务已收口至会话菜单，压缩异常统一走 renderCompactionBanner；此处仅保留目标暂停/结束的原生原因折叠说明。
   const text = readMainSessionState().thread?.goalNotice;
   if (typeof text !== "string" || !text) return;
   const label = text.startsWith("Goal paused") ? "目标已暂停"

@@ -160,41 +160,52 @@ export function reconcileCompaction(id, value) {
   applyCompactionToPanes(id, current);
   return current;
 }
-export function renderCompactionBanner(root, id, compaction) {
-  if (!id || !compactionLocked(id)) return;
-  const unavailable = compaction.deviceId && session?.device.id && compaction.deviceId !== session.device.id;
+// 用户要求（2026-12-07）：彻底去除输入区正常压缩及与正文/占位符/按钮提示重复的横幅（不采用屏蔽方式），
+// 主会话与侧边会话统一复用此函数；仅在旧设备授权异常或回执结果未知/待确认需要人工核对解锁时渲染恢复横幅。
+export function renderCompactionBanner(root, id, compaction, options = null) {
+  if (!id || !compaction || !compactionLocked(id)) return;
+  const unavailable = !!(compaction.deviceId && session?.device?.id && compaction.deviceId !== session.device.id);
+  const paneThread = options?.thread !== undefined
+    ? options.thread
+    : (readMainSessionState().thread?.id === id ? readMainSessionState().thread : null);
+  const targetClaude = typeof options?.isClaude === "boolean"
+    ? options.isClaude
+    : (paneThread ? paneThread.backend === "claude" : isClaude());
   // 用户要求：Claude 已受理、尚未开始不是异常，空闲多久都不提示；真实结果未知或授权异常仍保留恢复入口。
-  if (!unavailable && isClaude() && compaction.state === "pending"
-      && readMainSessionState().thread?.nativeCommands?.some(command => command.name === "compact" && command.state === "pending")) return;
+  if (!unavailable && targetClaude && compaction.state === "pending"
+      && paneThread?.nativeCommands?.some(command => command.name === "compact" && command.state === "pending")) return;
   const sendReason = compactionQueueSendReason(id);
-  if (compaction.state === "running" && !unavailable && !sendReason) return;
   const awaitingReceipt = compaction.state === "unknown"
     || compaction.state === "pending" && !compaction.acknowledged && !compaction.nativeConfirmed;
   if (!unavailable && awaitingReceipt && !pendingFeedbackReady(compaction)) return;
-  if (!unavailable && !awaitingReceipt && !sendReason) return;
-  const messages = {
-    pending: awaitingReceipt ? "正在确认压缩结果。" : sendReason,
-    running: sendReason || "正在压缩此会话的上下文；可继续编辑并发送普通消息，消息会加入原生队列，在压缩完成后执行。",
-    unknown: "正在确认压缩结果。"
-  };
-  const box = element("div", "pending-banner", unavailable
+  const message = unavailable
     ? `${sendReason}不会自动重发压缩请求。`
-    : messages[compaction.state]);
+    : awaitingReceipt
+      ? "正在确认压缩结果。"
+      : "";
+  if (!message) return;
+  const compactButtons = options?.compactButtons === true;
+  const box = element("div", "pending-banner", message);
   if (!unavailable && compaction.receiptId && ["pending", "unknown"].includes(compaction.state)) {
     const check = createButton({
       label: "查回执", accessibleLabel: "只查询压缩请求回执，不会重新提交", variant: "text", size: "sm",
+      ...(compactButtons ? { compact: true } : {}),
       disabled: !connected, onClick: () => void resolveCompactionReceipt(id),
     });
     box.append(check);
   }
+  const reloadHandler = typeof options?.onReload === "function" ? options.onReload : () => recoverCompaction(id);
+  const canReload = typeof options?.canReload === "boolean" ? options.canReload : readMainSessionState().selectedId === id;
   const reload = createButton({
     label: "重新读取", accessibleLabel: "从原生会话重新读取压缩状态", variant: "text", size: "sm",
-    disabled: !connected || readMainSessionState().selectedId !== id, onClick: () => void recoverCompaction(id),
+    ...(compactButtons ? { compact: true } : {}),
+    disabled: !connected || !canReload, onClick: () => void reloadHandler(),
   });
   box.append(reload);
   if (unavailable || compaction.state === "unknown") {
     box.append(createButton({
       label: "已人工确认", accessibleLabel: "确认在本机核对后解除压缩锁定", variant: "text", size: "sm",
+      ...(compactButtons ? { compact: true } : {}),
       onClick: async () => {
         const current = compactions.get(id);
         if (await confirmAction("解除压缩锁定", "请先检查本机原生会话。解除锁定不会重新压缩；仅在已确认压缩已完成或未执行后继续。", "已核对，解除锁定", true)
@@ -202,6 +213,7 @@ export function renderCompactionBanner(root, id, compaction) {
           setCompactionState(id, { state: "idle", turnId: current?.turnId, itemId: current?.itemId });
           updateComposer();
           if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
+          options?.onUnlocked?.();
         }
       },
     }));
