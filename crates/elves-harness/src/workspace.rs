@@ -978,6 +978,8 @@ fn evaluate_paths_exist_batch(
     workspace_root: &Path,
     harness_roots: Vec<PathBuf>,
     classified: Vec<(String, ClassifiedPathExistTarget)>,
+    // 本机客户端可查看本机任意位置的文件（见 local_unrestricted_target），正文里的外部绝对路径据此确认存在；其他设备为 false。
+    local_unrestricted: bool,
     cancelled: &AtomicBool,
     deadline: Instant,
 ) -> Result<serde_json::Map<String, Value>, ApiError> {
@@ -1015,6 +1017,11 @@ fn evaluate_paths_exist_batch(
                         Err(error) if error.code == 403 => continue,
                         Err(_) => break,
                     }
+                }
+                if !matched && local_unrestricted {
+                    matched = local_unrestricted_target(workspace_root, &effective)
+                        .and_then(|(root, name)| open_local(&root, &name))
+                        .is_ok_and(|file| file.is_some());
                 }
                 matched
             }
@@ -1115,12 +1122,14 @@ pub(super) async fn paths_exist_value(
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelGuard(cancelled.clone());
+        let local_unrestricted = is_local_desktop(&authorization);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             evaluate_paths_exist_batch(
                 &workspace_root,
                 harness_roots,
                 classified,
+                local_unrestricted,
                 &cancelled,
                 deadline,
             )
@@ -1432,10 +1441,83 @@ pub(super) async fn resolve_file_target_with_base(
         Err(error) if error.code == 403 && !allow_root => {}
         Err(error) => return Err(error),
     }
-    let roots = super::preferences::harness_file_roots(context).await?;
-    tokio::task::spawn_blocking(move || harness_file_target(&roots, &effective))
-        .await
-        .map_err(|_| ApiError::new(503, "无法确认会话引擎文件路径"))?
+    let local_desktop = is_local_desktop(authorization);
+    // 本机客户端的兜底不依赖引擎目录：引擎目录探测失败（如实例身份变化）时仍可继续查看本机文件；其他设备照常返回错误。
+    let roots = match super::preferences::harness_file_roots(context).await {
+        Ok(roots) => roots,
+        Err(_) if local_desktop => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    tokio::task::spawn_blocking(move || match harness_file_target(&roots, &effective) {
+        Err(error) if local_desktop && error.code == 403 => {
+            local_unrestricted_target(&root, &effective)
+        }
+        result => result,
+    })
+    .await
+    .map_err(|_| ApiError::new(503, "无法确认会话引擎文件路径"))?
+}
+
+// 是否为 Elves 本机客户端设备。判定与 lib.rs 中其他本机专属能力一致：固定的桌面设备密钥标识，
+// 其令牌在每次授权分发（prepare_dispatch）时已与本机登记的设备核对；远程设备的密钥标识来自远程访问密钥，不会相同。
+fn is_local_desktop(authorization: &HarnessAuthorization) -> bool {
+    authorization.device.key_id == super::desktop::DEVICE_KEY_ID
+}
+
+// 用户要求（2026-12-06）：放开「只能查看当前会话项目或所属引擎目录内的文件」限制，Elves 本机客户端可查看本机任意位置的文件。
+// 适用条件：仅本机客户端设备（is_local_desktop），且只在路径既不在会话项目内、也不在所属引擎目录内时兜底；
+// 网页、PWA、Android 等远程设备仍只能访问项目与所属引擎目录，避免远程设备读到本机凭据（如各 CLI 的 auth.json、settings.json）。
+// 必须保留的约束：路径不得含 `..` 段；Windows 上不接受无盘符的 `/...` 写法（会被当成当前盘根目录）；目标必须在本机磁盘或
+// 与会话相同的 WSL 发行版内（拒绝 SMB 网络路径与跨发行版）；`.git` 内部路径、设备/管道等特殊文件继续由
+// safe_local_path / open_local 统一拒绝，这里不另写一套；不能指定磁盘根目录本身。
+// 返回值沿用 (逻辑根, 相对路径)：以目标的父目录为逻辑根、文件名为相对路径，使读取、预览、浏览器打开与 Open in
+// 的后续处理与项目内文件完全一致。远程设备的范围规则见 harness_file_target，本函数不改变它。
+fn local_unrestricted_target(
+    workspace_root: &Path,
+    requested: &str,
+) -> Result<(PathBuf, String), ApiError> {
+    let outside = || ApiError::new(403, "只能查看当前会话项目或所属引擎目录内的文件");
+    let path = normalize_requested_path(workspace_root, requested)?;
+    // 盘符写法必须是 `X:/...`；`C:config.toml` 这类“当前盘相对路径”不是绝对路径。
+    let has_drive = path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && path.as_bytes().get(1) == Some(&b':')
+        && path.as_bytes().get(2) == Some(&b'/');
+    let rooted = path.starts_with('/');
+    if !(has_drive || rooted) || (cfg!(windows) && rooted && !path.starts_with("//")) {
+        return Err(outside());
+    }
+    // 双斜杠开头只可能是 UNC：仅同一 WSL 发行版之外的一律视为网络路径，先于任何磁盘访问拒绝，避免连接远端共享。
+    if path.starts_with("//") && super::preferences::wsl_distribution(Path::new(&path)).is_none() {
+        return Err(ApiError::new(403, "不预览网络路径或 Git 内部文件"));
+    }
+    if path.split('/').any(|part| part == "..") {
+        return Err(ApiError::new(400, "文件路径无效，不能包含 .. 路径段"));
+    }
+    let trimmed = path.trim_end_matches('/');
+    let Some(split) = trimmed.rfind('/') else {
+        return Err(ApiError::new(400, "文件路径无效，不能指定磁盘根目录"));
+    };
+    let (parent, name) = (&trimmed[..split], &trimmed[split + 1..]);
+    if name.is_empty() {
+        return Err(ApiError::new(400, "文件路径无效，不能指定磁盘根目录"));
+    }
+    let root = PathBuf::from(if parent.is_empty() {
+        "/".to_owned()
+    } else if parent.ends_with(':') {
+        format!("{parent}/")
+    } else {
+        parent.to_owned()
+    });
+    let canonical = std::fs::canonicalize(&root)
+        .map_err(|_| ApiError::new(404, "文件所在目录不存在或无法读取"))?;
+    if !canonical.is_dir() || !is_allowed_local_or_same_wsl(workspace_root, &canonical) {
+        return Err(ApiError::new(
+            403,
+            "只能查看本机磁盘或会话所属 WSL 发行版内的文件",
+        ));
+    }
+    safe_local_path(&canonical, name)?;
+    Ok((root, name.to_owned()))
 }
 
 fn harness_file_target(roots: &[PathBuf], requested: &str) -> Result<(PathBuf, String), ApiError> {
@@ -1565,11 +1647,26 @@ async fn populate_directory_branches(
     }
 }
 
-fn project_relative_path(
-    root: &Path,
-    requested: &str,
-    allow_root: bool,
-) -> Result<String, ApiError> {
+// 将 \\wsl$\<发行版>\... 形式的 WSL UNC 路径换算为同一发行版内的显示路径。
+fn wsl_unc_display(candidate: &str, distribution: &str) -> Result<String, ApiError> {
+    let linux = format!(
+        "/{}",
+        candidate
+            .trim_start_matches('/')
+            .split('/')
+            .skip(2)
+            .collect::<Vec<_>>()
+            .join("/")
+    );
+    Ok(display_project_path(&super::preferences::wsl_path(
+        distribution,
+        &linux,
+    )?))
+}
+
+// 把客户端提交的路径归一化为统一的显示写法（正斜杠、去掉 \\?\ 前缀，并按 root 所在环境换算 /mnt/<盘符> 与 WSL UNC）。
+// 只做写法归一，不做范围判断；范围由 project_relative_path / local_unrestricted_target 各自负责。
+fn normalize_requested_path(root: &Path, requested: &str) -> Result<String, ApiError> {
     let mut path = requested.replace('\\', "/");
     if path.starts_with("//?/") {
         path = path[4..].to_owned();
@@ -1591,34 +1688,28 @@ fn project_relative_path(
             path = format!("{}:/{}", &path[5..6], &path[7..]);
         }
     }
-    let normalize_wsl_unc = |candidate: &str, distribution: &str| -> Result<String, ApiError> {
-        let linux = format!(
-            "/{}",
-            candidate
-                .trim_start_matches('/')
-                .split('/')
-                .skip(2)
-                .collect::<Vec<_>>()
-                .join("/")
-        );
-        Ok(display_project_path(&super::preferences::wsl_path(
-            distribution,
-            &linux,
-        )?))
-    };
     if cfg!(windows)
         && let Some(distribution) = super::preferences::wsl_distribution(root)
         && let Some(request_distribution) = super::preferences::wsl_distribution(Path::new(&path))
         && distribution.eq_ignore_ascii_case(&request_distribution)
     {
-        path = normalize_wsl_unc(&path, &distribution)?;
+        path = wsl_unc_display(&path, &distribution)?;
     }
+    Ok(path)
+}
+
+fn project_relative_path(
+    root: &Path,
+    requested: &str,
+    allow_root: bool,
+) -> Result<String, ApiError> {
+    let mut path = normalize_requested_path(root, requested)?;
     let mut root_name = display_project_path(root);
     // 同步归一化 \\wsl$\<distro>\... 与大小写不同的 WSL UNC 根，避免同发行版根目录前缀比较失配误返 403。
     if cfg!(windows)
         && let Some(distribution) = super::preferences::wsl_distribution(root)
     {
-        root_name = normalize_wsl_unc(&root_name, &distribution)?;
+        root_name = wsl_unc_display(&root_name, &distribution)?;
     }
     let absolute = path.starts_with('/') || path.as_bytes().get(1) == Some(&b':');
     if absolute {
@@ -4032,6 +4123,192 @@ mod tests {
                 "{outside:?}"
             );
         }
+    }
+
+    #[test]
+    fn local_unrestricted_target_reads_outside_files_but_keeps_path_safety_rules() {
+        // 用户要求（2026-12-06）：本机客户端可查看项目与引擎目录之外的本机文件，仍保留路径安全约束。
+        let project = fixture_dir();
+        let project_root = std::fs::canonicalize(project.path()).unwrap();
+        let outside = fixture_dir();
+        let outside_root = std::fs::canonicalize(outside.path()).unwrap();
+        std::fs::create_dir_all(outside_root.join("docs/sub")).unwrap();
+        std::fs::create_dir_all(outside_root.join(".git")).unwrap();
+        std::fs::write(outside_root.join("docs/note.md"), "项目外的说明").unwrap();
+        std::fs::write(outside_root.join(".git/config"), "[core]").unwrap();
+        let requested = display_project_path(&outside_root.join("docs/note.md"));
+        let (root, relative) = local_unrestricted_target(&project_root, &requested).unwrap();
+        assert_eq!(relative, "note.md");
+        assert_eq!(
+            display_project_path(&root),
+            display_project_path(&outside_root.join("docs"))
+        );
+        let content = project_file_content(&root, &relative).unwrap();
+        assert_eq!(content["kind"], "text");
+        assert_eq!(content["text"], "项目外的说明");
+        assert_eq!(
+            local_browser_file_url(&root, &relative).unwrap(),
+            reqwest::Url::from_file_path(outside_root.join("docs/note.md")).unwrap()
+        );
+        // 目录同样可以预览，下一级沿用同一规则。
+        let (dir_root, dir_name) = local_unrestricted_target(
+            &project_root,
+            &display_project_path(&outside_root.join("docs/sub")),
+        )
+        .unwrap();
+        assert_eq!(dir_name, "sub");
+        assert_eq!(
+            project_directory_preview(&dir_root, &dir_name)
+                .unwrap()
+                .unwrap()["kind"],
+            "directory"
+        );
+
+        let drive_root = if cfg!(windows) { "C:/" } else { "/" };
+        let rejected = [
+            // 路径穿越、.git 内部文件、NTFS 备用数据流。
+            (
+                format!(
+                    "{}/docs/../docs/note.md",
+                    display_project_path(&outside_root)
+                ),
+                400,
+            ),
+            (display_project_path(&outside_root.join(".git/config")), 403),
+            (format!("{}:stream", requested), 400),
+            // 不能指定磁盘根目录本身，相对路径和“当前盘相对”写法不属于外部绝对路径。
+            (drive_root.to_owned(), 400),
+            ("relative/file.md".to_owned(), 403),
+            ("C:config.toml".to_owned(), 403),
+            // 网络路径在访问磁盘前直接拒绝。
+            ("//server/share/secret.txt".to_owned(), 403),
+        ];
+        for (path, code) in rejected {
+            let error = local_unrestricted_target(&project_root, &path).unwrap_err();
+            assert_eq!(error.code, code, "{path}");
+        }
+        if cfg!(windows) {
+            // Windows 上无盘符的 /xxx 会被系统当成当前盘根目录，不能当作本机路径。
+            assert_eq!(
+                local_unrestricted_target(&project_root, "/etc/hosts")
+                    .unwrap_err()
+                    .code,
+                403
+            );
+        }
+        assert_eq!(
+            local_unrestricted_target(
+                &project_root,
+                &display_project_path(&outside_root.join("missing/none.md"))
+            )
+            .unwrap_err()
+            .code,
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn outside_project_files_are_readable_only_by_the_local_desktop_client() {
+        let (_fixture, _state, repo) = fixture_repo().await;
+        let outside = fixture_dir();
+        let outside_root = std::fs::canonicalize(outside.path()).unwrap();
+        std::fs::write(outside_root.join("secret.txt"), "本机文件").unwrap();
+        let requested = display_project_path(&outside_root.join("secret.txt"));
+        // 远程设备（网页、PWA、Android）仍只能访问项目与所属引擎目录。
+        let remote = resolve_file_target_with_base(
+            repo.root.clone(),
+            &json!({}),
+            &requested,
+            false,
+            PathBase::WorkspaceRoot,
+            &repo.authorization,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(remote.code, 403);
+        assert_eq!(remote.message, "只能查看当前会话项目或所属引擎目录内的文件");
+        // 本机 Elves 客户端不再受此限制。
+        let desktop = super::super::tests::desktop_authorization(repo.authorization.clone()).await;
+        let (root, relative) = resolve_file_target_with_base(
+            repo.root.clone(),
+            &json!({}),
+            &requested,
+            false,
+            PathBase::WorkspaceRoot,
+            &desktop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(relative, "secret.txt");
+        assert_eq!(
+            project_file_content(&root, &relative).unwrap()["text"],
+            "本机文件"
+        );
+        // 项目内文件仍按原规则解析，不受兜底影响；目录列表仍以项目为根。
+        std::fs::write(repo.root.join("inside.txt"), "项目内").unwrap();
+        let (inside_root, inside) = resolve_file_target_with_base(
+            repo.root.clone(),
+            &json!({}),
+            "inside.txt",
+            false,
+            PathBase::WorkspaceRoot,
+            &desktop,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (inside_root, inside.as_str()),
+            (repo.root.clone(), "inside.txt")
+        );
+        let listing = resolve_file_target_with_base(
+            repo.root.clone(),
+            &json!({}),
+            &requested,
+            true,
+            PathBase::WorkspaceRoot,
+            &desktop,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(listing.code, 403);
+    }
+
+    #[test]
+    fn paths_exist_confirms_outside_files_only_for_the_local_desktop_client() {
+        let project = fixture_dir();
+        let project_root = std::fs::canonicalize(project.path()).unwrap();
+        let outside = fixture_dir();
+        let outside_root = std::fs::canonicalize(outside.path()).unwrap();
+        std::fs::write(outside_root.join("note.md"), "x").unwrap();
+        let existing = display_project_path(&outside_root.join("note.md"));
+        let missing = display_project_path(&outside_root.join("missing.md"));
+        let evaluate = |local: bool| {
+            let (classified, needs) = classify_paths_exist_targets(
+                &project_root,
+                &project_root,
+                vec![existing.clone(), missing.clone()],
+                PathBase::WorkspaceRoot,
+            );
+            assert!(needs);
+            evaluate_paths_exist_batch(
+                &project_root,
+                Vec::new(),
+                classified,
+                local,
+                &AtomicBool::new(false),
+                Instant::now() + PATHS_EXIST_TIMEOUT,
+            )
+            .unwrap()
+        };
+        let remote = evaluate(false);
+        assert_eq!(remote[&existing], json!(false));
+        let local = evaluate(true);
+        assert_eq!(
+            local[&existing],
+            json!(true),
+            "本机客户端可确认项目外文件存在"
+        );
+        assert_eq!(local[&missing], json!(false));
     }
 
     struct WorkspaceTestBridge {
@@ -9410,6 +9687,7 @@ mod tests {
                 root,
                 roots,
                 classified,
+                false,
                 &cancelled,
                 Instant::now() + PATHS_EXIST_TIMEOUT,
             )

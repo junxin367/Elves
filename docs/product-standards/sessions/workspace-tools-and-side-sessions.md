@@ -228,7 +228,7 @@ Android 的首次读取、工具栏刷新和页面自身刷新，以及网络诊
 
 虚拟来源使用当前设备授权、服务 Origin、会话及 HTML 目录生成稳定标识，不包含明文路径或凭据。资源 URL 只映射到该目录内列明的网页资源类型，查询参数不传给文件接口；字体和 WebAssembly 的通用二进制响应按扩展名补齐 MIME。源响应 Cookie、CORS 授权及会话响应头不转交预览页面。并发、目录映射及授权测试与真实浏览器的 CSS、模块、JSON、字体、存储和跨源阻断测试分别验收。
 
-客户端可提交项目或所属引擎目录内的相对路径或绝对文件路径，但不能指定项目根目录。服务端允许通过符号链接或 Windows 重解析点读取本机或同 WSL 内的真实常规文件与目录列表，同时继续拒绝目录穿越（`..`）、直接越界路径、网络路径、`.git` 元数据及管道/设备等操作系统特殊文件。
+客户端可提交项目或所属引擎目录内的相对路径或绝对文件路径，但不能指定项目根目录。Elves 本机客户端不受“项目或所属引擎目录”范围限制，可查看本机任意位置的绝对文件路径（以目标所在目录为逻辑根，不能指定磁盘根目录本身，目录列表仍以项目为根）；网页、PWA、Android 等远程设备仍只能访问项目与所属引擎目录，避免读到本机各 CLI 的 `auth.json`、`settings.json` 等凭据。服务端允许通过符号链接或 Windows 重解析点读取本机或同 WSL 内的真实常规文件与目录列表，同时对所有设备继续拒绝目录穿越（`..`）、网络路径、跨 WSL 发行版路径、`.git` 元数据及管道/设备等操作系统特殊文件；远程设备另外拒绝范围之外的路径。
 
 文件树与内容页不提供文件编辑、删除、上传、暂存或提交；复制文本、图片预览及浏览器查看使用各自现有入口。
 
@@ -274,7 +274,7 @@ Android 的首次读取、工具栏刷新和页面自身刷新，以及网络诊
 | `POST /api/workspace/files` | `threadId` 或 `projectId`、`path`，可选 `query/ifRevision` | 当前目录或项目搜索的 `root/path/files/truncated/revision` |
 | `POST /api/workspace/file` | `threadId` 或 `projectId`、`path`，可选 `ifRevision` | 文件 `kind/size/text` 或 `mime/dataUrl`，及 `truncated/revision` |
 | `POST /api/workspace/file-capabilities` | `threadId` 或 `projectId`、`path`、`kind`（`file`/`change`），`file` 可选 `pathBase`（`workspace`/`cwd`），变更另加 `section`、可选 `repository` | 只读文件右键能力布尔值：`exists/canPreview/canOpenBrowserDesktop/canOpenBrowserAndroid/canReveal/canOpenIn/openInCategory/size`（不返回正文或本机路径） |
-| `POST /api/workspace/paths-exist` | `threadId` 或 `projectId`、`paths`（最多 64 项待校验路径数组），可选 `pathBase`（`workspace`/`cwd`） | 正文隐式文件引用批量存在性布尔映射：`results[path] = true/false`（仅核验真实可读文件且不越出工作区/所属引擎目录，不返回正文或本机路径） |
+| `POST /api/workspace/paths-exist` | `threadId` 或 `projectId`、`paths`（最多 64 项待校验路径数组），可选 `pathBase`（`workspace`/`cwd`） | 正文隐式文件引用批量存在性布尔映射：`results[path] = true/false`（仅核验真实可读文件，远程设备不越出工作区/所属引擎目录，Elves 本机客户端可确认本机任意位置的文件，不返回正文或本机路径） |
 | `GET /api/workspace/view/<threadId>/<path>` | 已有会话和项目内路径 | 经授权的原始文件响应；HTML 使用隔离策略，响应不缓存 |
 | `POST /api/workspace/open-browser` | 已有会话 `threadId` 或新建页 `projectId`，加文件 `path` | 按授权检查后，请求宿主机用系统默认浏览器打开原文件（仅可写端可用） |
 | `POST /api/read/relatedThreads` | 主会话 `threadId` | 子智能体、侧边列表及各自完整性状态；`sideThreadsComplete:false` 不能视为已知持久侧边被删除 |
