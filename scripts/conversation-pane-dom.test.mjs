@@ -5528,3 +5528,226 @@ test("真实浏览器验证（OPT-002）：全部菜单组件与日期时间浮�
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test("真实浏览器验证：隐式文件路径定态保持原长 inline 折行不坍缩，且 .messages 收缩缓冲吸收 2 行→1 行防整页跳动", async (t) => {
+  const browserExe = await findChromiumExecutable();
+  if (!browserExe) {
+    t.skip("本机未检测到 Chromium/Chrome/Edge，跳过会话布局防跳动真实浏览器验证");
+    return;
+  }
+  const fixtureHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    :root { --code-font-family: "Cascadia Code", Consolas, monospace; --code-font-weight: 500; }
+    body { margin: 0; height: 100vh; display: flex; flex-direction: column; }
+    #messages { width: 420px; height: 320px; flex: none; margin: 0 auto; border: 1px solid #ccc; }
+  </style>
+</head>
+<body>
+  <div id="messages" class="messages"></div>
+  <script type="module">
+    import {
+      clearScrollShrinkBuffer, createWidthScrollAnchor, decayScrollShrinkBufferOnUserScroll,
+      getScrollShrinkBufferPx, noteScrollShrinkBaseline, settlePendingFileReference,
+      settleScrollAfterContentChange, withStableMessageLayout
+    } from "/markdown.js";
+    window.__stab = {
+      clearScrollShrinkBuffer, createWidthScrollAnchor, decayScrollShrinkBufferOnUserScroll,
+      getScrollShrinkBufferPx, noteScrollShrinkBaseline, settlePendingFileReference,
+      settleScrollAfterContentChange, withStableMessageLayout
+    };
+    window.__stabReady = true;
+  </script>
+</body>
+</html>`;
+  const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+    if (urlPath === "/" || urlPath === "/stability-fixture.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(fixtureHtml);
+      return;
+    }
+    const safeRel = path.normalize(urlPath.replace(/^\/+/, ""));
+    if (!safeRel || safeRel.startsWith("..")) { res.writeHead(403).end(); return; }
+    const filePath = path.join(repoRoot, "assets/harness", safeRel);
+    try {
+      const content = await readFile(filePath);
+      const ext = path.extname(filePath).toLowerCase();
+      const mime = ext === ".js" || ext === ".mjs" ? "text/javascript; charset=utf-8"
+        : ext === ".css" ? "text/css; charset=utf-8"
+        : ext === ".svg" ? "image/svg+xml" : "application/octet-stream";
+      res.writeHead(200, { "content-type": mime });
+      res.end(content);
+    } catch {
+      res.writeHead(404).end();
+    }
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const browser = await launchHeadlessBrowser(browserExe);
+  const { cdp } = browser;
+  try {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200, height: 800, deviceScaleFactor: 1, mobile: false,
+    });
+    await cdp.send("Page.navigate", { url: `${baseUrl}/stability-fixture.html` });
+    const waitReady = async () => {
+      for (let i = 0; i < 60; i++) {
+        if (await cdp.eval("window.__stabReady === true")) return true;
+        await new Promise(r => setTimeout(r, 50));
+      }
+      return false;
+    };
+    assert.equal(await waitReady(), true);
+
+    const res = await cdp.eval(`(async () => {
+      const root = document.getElementById("messages");
+      const anchor = window.__stab.createWidthScrollAnchor({ getRoot: () => root, isFollowing: () => true });
+      let unsuppressedScrolls = 0;
+      let lastTop = 0;
+      root.onscroll = () => {
+        if (anchor.consumeProgrammaticScroll(root)) { lastTop = root.scrollTop; return; }
+        unsuppressedScrolls++;
+        if (root.scrollTop < lastTop) window.__stab.decayScrollShrinkBufferOnUserScroll(root);
+        lastTop = root.scrollTop;
+      };
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < 10; i++) {
+        const turn = document.createElement("section");
+        turn.className = "turn";
+        const msg = document.createElement("article");
+        msg.className = "message agent-message";
+        msg.dataset.idx = String(i);
+        msg.innerHTML = '<div class="markdown"><p>第 ' + i + ' 条消息用于填充足够的滚动高度以测试贴底跟随与局部高度变化。</p></div>';
+        turn.append(msg);
+        frag.append(turn);
+      }
+      const lastTurn = document.createElement("section");
+      lastTurn.className = "turn";
+      lastTurn.innerHTML = '<article class="message agent-message" id="target-msg"><div class="markdown">'
+        + '<p id="path-para">查看 <code id="pending-code" class="pending-file-reference" data-pending-file-path="crates/elves-harness/src/remote_access/history_projection.rs" data-pending-file-line="128">crates/elves-harness/src/remote_access/history_projection.rs:128</code> 的实现。</p>'
+        + '<p id="shrink-para">这一段初始有两行文字内容用于模拟流式渲染时临时占了两行高度然后变回一行的场景测试文本。</p>'
+        + '</div></article>';
+      frag.append(lastTurn);
+      root.append(frag);
+      root.scrollTop = root.scrollHeight;
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      unsuppressedScrolls = 0;
+      lastTop = root.scrollTop;
+
+      const upperMsg = root.querySelector('[data-idx="8"]');
+      const pathPara = document.getElementById("path-para");
+      const pendingEl = document.getElementById("pending-code");
+      const pendingStyle = getComputedStyle(pendingEl);
+      const beforeCodeFont = pendingStyle.fontFamily;
+      const beforeCodeWeight = pendingStyle.fontWeight;
+      const beforePathHeight = Math.round(pathPara.getBoundingClientRect().height);
+      const beforeUpperTop = Math.round(upperMsg.getBoundingClientRect().top);
+
+      // 1) 定态长隐式文件路径：保留完整路径文字、inline 排版与自定义代码字体/字重
+      window.__stab.withStableMessageLayout(root, () => {
+        window.__stab.settlePendingFileReference(pendingEl, true, { openFile() {} });
+      }, { follow: true, onScrollChange: (node, beforeTop, meta) => anchor.noteProgrammaticScroll(node, beforeTop, meta) });
+      const upgraded = pathPara.querySelector("a.message-file-reference");
+      const afterPathHeight = Math.round(pathPara.getBoundingClientRect().height);
+      const upgradedStyle = upgraded ? getComputedStyle(upgraded) : null;
+      const upgradedDisplay = upgradedStyle ? upgradedStyle.display : "";
+      const upgradedCodeFont = upgradedStyle ? upgradedStyle.fontFamily : "";
+      const upgradedCodeWeight = upgradedStyle ? upgradedStyle.fontWeight : "";
+      const upgradedLabel = upgraded?.querySelector(".message-file-label")?.textContent || "";
+
+      // 2) 模拟尾部 2 行内容收缩为 1 行：收缩缓冲吸收高度差，上方消息零跳动，且中间 clamp 排队的异步 scroll 被抑制
+      const shrinkPara = document.getElementById("shrink-para");
+      const beforeShrinkTop = Math.round(upperMsg.getBoundingClientRect().top);
+      const beforeShrinkScrollTop = Math.round(root.scrollTop);
+      const beforeShrinkParaH = Math.round(shrinkPara.getBoundingClientRect().height);
+      const baseline = window.__stab.noteScrollShrinkBaseline(root);
+      shrinkPara.textContent = "变成一行。";
+      const shrinkMutated = window.__stab.settleScrollAfterContentChange(root, baseline, { follow: true, allowAbsorb: true });
+      anchor.noteProgrammaticScroll(root, beforeShrinkScrollTop, { force: shrinkMutated });
+      const afterShrinkParaH = Math.round(shrinkPara.getBoundingClientRect().height);
+      const afterShrinkTop = Math.round(upperMsg.getBoundingClientRect().top);
+      const afterShrinkScrollTop = Math.round(root.scrollTop);
+      const absorbedBuffer = window.__stab.getScrollShrinkBufferPx(root);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const leakedScrollsAfterShrink = unsuppressedScrolls;
+
+      // 3) 后续内容再增长回两行：优先消费缓冲，上方消息依然纹丝不动
+      const growBase = window.__stab.noteScrollShrinkBaseline(root);
+      shrinkPara.textContent = "这一段初始有两行文字内容用于模拟流式渲染时临时占了两行高度然后变回一行的场景测试文本。";
+      const growMutated = window.__stab.settleScrollAfterContentChange(root, growBase, { follow: true, allowAbsorb: true });
+      anchor.noteProgrammaticScroll(root, afterShrinkScrollTop, { force: growMutated });
+      const afterRegrowBuffer = window.__stab.getScrollShrinkBufferPx(root);
+      const afterRegrowTop = Math.round(upperMsg.getBoundingClientRect().top);
+
+      // 4) 再次收缩后验证 allowShrinkAbsorb: false 立即清零既有缓冲
+      const shrinkBase2 = window.__stab.noteScrollShrinkBaseline(root);
+      shrinkPara.textContent = "变成一行。";
+      const shrinkMutated2 = window.__stab.settleScrollAfterContentChange(root, shrinkBase2, { follow: true, allowAbsorb: true });
+      anchor.noteProgrammaticScroll(root, root.scrollTop, { force: shrinkMutated2 });
+      const bufBeforeManualClear = window.__stab.getScrollShrinkBufferPx(root);
+      const manualBase = window.__stab.noteScrollShrinkBaseline(root);
+      const manualMutated = window.__stab.settleScrollAfterContentChange(root, manualBase, { follow: true, allowAbsorb: false });
+      anchor.noteProgrammaticScroll(root, root.scrollTop, { force: manualMutated });
+      const bufAfterManualClear = window.__stab.getScrollShrinkBufferPx(root);
+
+      // 5) 再次长回两行再收缩后通过真实 onscroll 向上滚动，验证移出视口的缓冲自动无感裁减且不推动当前可视正文
+      shrinkPara.textContent = "这一段初始有两行文字内容用于模拟流式渲染时临时占了两行高度然后变回一行的场景测试文本。";
+      root.scrollTop = root.scrollHeight;
+      await new Promise(r => setTimeout(r, 100));
+      const shrinkBase3 = window.__stab.noteScrollShrinkBaseline(root);
+      shrinkPara.textContent = "变成一行。";
+      const shrinkMutated3 = window.__stab.settleScrollAfterContentChange(root, shrinkBase3, { follow: true, allowAbsorb: true });
+      anchor.noteProgrammaticScroll(root, root.scrollTop, { force: shrinkMutated3 });
+      await new Promise(r => setTimeout(r, 100));
+      const bufBeforeUp = window.__stab.getScrollShrinkBufferPx(root);
+      const topBeforeDecay = Math.round(upperMsg.getBoundingClientRect().top);
+      root.scrollTop = Math.max(0, root.scrollTop - 80);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const bufAfterUp = window.__stab.getScrollShrinkBufferPx(root);
+      const topAfterDecay = Math.round(upperMsg.getBoundingClientRect().top);
+      anchor.dispose();
+
+      return {
+        beforePathHeight, afterPathHeight, upgradedDisplay, upgradedLabel,
+        beforeCodeFont, beforeCodeWeight, upgradedCodeFont, upgradedCodeWeight,
+        beforeUpperTop, beforeShrinkParaH, afterShrinkParaH,
+        beforeShrinkTop, afterShrinkTop, beforeShrinkScrollTop, afterShrinkScrollTop,
+        absorbedBuffer, leakedScrollsAfterShrink, afterRegrowBuffer, afterRegrowTop,
+        bufBeforeManualClear, bufAfterManualClear,
+        bufBeforeUp, bufAfterUp, topBeforeDecay, topAfterDecay
+      };
+    })()`);
+
+    assert.equal(res.upgradedDisplay, "inline", "隐式文件链接必须保持 display: inline 自然折行");
+    assert.equal(res.upgradedCodeFont, res.beforeCodeFont, "隐式代码路径升级后必须继承用户自定义 --code-font-family");
+    assert.equal(res.upgradedCodeWeight, res.beforeCodeWeight, "隐式代码路径升级后必须继承用户自定义 --code-font-weight");
+    assert.equal(res.upgradedLabel, "crates/elves-harness/src/remote_access/history_projection.rs:128",
+      "隐式文件链接必须保留完整原路径文本不缩短为基名");
+    assert.ok(Math.abs(res.afterPathHeight - res.beforePathHeight) <= 4,
+      `隐式路径定态前后段落高度不得发生整行坍缩：before=${res.beforePathHeight}, after=${res.afterPathHeight}`);
+    assert.ok(res.beforeShrinkParaH > res.afterShrinkParaH + 10,
+      `测试夹具应制造真实 2 行→1 行高度收缩：before=${res.beforeShrinkParaH}, after=${res.afterShrinkParaH}`);
+    assert.ok(res.absorbedBuffer > 10, `底部缓冲应吸收收缩量，实际=${res.absorbedBuffer}`);
+    assert.equal(res.leakedScrollsAfterShrink, 0,
+      `收缩吸收并恢复原 scrollTop 后，浏览器中间 clamp 排队的异步 scroll 必须被抑制不得泄漏，实际泄漏=${res.leakedScrollsAfterShrink}`);
+    assert.equal(res.afterShrinkTop, res.beforeShrinkTop,
+      `2 行→1 行收缩后上方消息视觉位置必须纹丝不动：before=${res.beforeShrinkTop}, after=${res.afterShrinkTop}`);
+    assert.equal(res.afterShrinkScrollTop, res.beforeShrinkScrollTop,
+      `2 行→1 行收缩后 scrollTop 必须保持不变：before=${res.beforeShrinkScrollTop}, after=${res.afterShrinkScrollTop}`);
+    assert.equal(res.afterRegrowBuffer, 0, "内容重新长回两行时应完全消费底部缓冲");
+    assert.equal(res.afterRegrowTop, res.beforeShrinkTop, "重新长回两行后上方消息依然零跳动");
+    assert.ok(res.bufBeforeManualClear > 10 && res.bufAfterManualClear === 0,
+      `allowShrinkAbsorb: false 必须立即清零此前已累积的底部缓冲：before=${res.bufBeforeManualClear}, after=${res.bufAfterManualClear}`);
+    assert.ok(res.bufBeforeUp > 0 && res.bufAfterUp === 0, "真实 onscroll 向上滚动超出缓冲后应自动裁减归零");
+    assert.equal(res.topAfterDecay, res.topBeforeDecay + 80, "上滑 80px 并自动裁减视口外缓冲后，上方消息应仅精确下移用户滚动的 80px");
+    assert.equal(cdp.exceptions.length, 0, `真实浏览器验证不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

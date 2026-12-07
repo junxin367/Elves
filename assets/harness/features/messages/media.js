@@ -110,14 +110,23 @@ function bindMessageImages(node, mediaVersion = 0) {
     const updateLayout = change => {
       const pane = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(image) : null;
       const root = pane ? pane.refs?.messages : $("#messages");
-      if (root?.isConnected && image.isConnected && root.contains(image))
+      const visibleRoot = !!(root?.isConnected && image.isConnected && root.contains(image)
+        && (!pane || pane.visible) && root.clientHeight > 0);
+      if (visibleRoot) {
         withStableMessageLayout(root, change, {
           follow: pane ? (pane.state.followMessages && !(pane.composerScroll?.collapsed))
             : readMainSessionState().followMessages && !composerScroll?.collapsed,
-          // 图片落定改写 .messages.scrollTop 时同步刷新宽度锚点抑制窗口，防止拖拽调宽期间误解除锚点锁定。
-          onScrollChange: (node, beforeTop) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(node, beforeTop)
+          // 图片落定改写 .messages.scrollTop 或收缩缓冲时同步刷新宽度锚点抑制窗口，防止拖拽调宽期间误解除锚点锁定。
+          onScrollChange: (node, beforeTop, meta) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(node, beforeTop, meta)
         });
-      else change();
+        if (pane) {
+          pane.setHistoryScrollTop?.(root.scrollTop);
+          pane.updateScrollControl?.();
+        } else {
+          getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
+          updateScrollControl();
+        }
+      } else change();
     };
     image.onload = () => updateLayout(() => settleMessageImage(image));
     image.onerror = () => {
@@ -390,12 +399,13 @@ function flushScheduledPendingSettles(scrollKey) {
       settlePendingFileReference(entry.el, entry.exists, entry.fileActions);
     }
   };
-  const hasScrollUpgrade = !!(scrollRoot?.isConnected && work.some(entry => entry.exists && scrollRoot.contains(entry.el)));
+  const hasScrollUpgrade = !!(scrollRoot?.isConnected && (!pane || pane.visible) && scrollRoot.clientHeight > 0
+    && work.some(entry => entry.exists && scrollRoot.contains(entry.el)));
   if (hasScrollUpgrade) {
     withStableMessageLayout(scrollRoot, apply, {
       follow: pane ? (pane.state.followMessages && !(pane.composerScroll?.collapsed))
         : readMainSessionState().followMessages && !composerScroll?.collapsed,
-      onScrollChange: (root, beforeTop) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(root, beforeTop)
+      onScrollChange: (root, beforeTop, meta) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(root, beforeTop, meta)
     });
     if (pane) {
       pane.setHistoryScrollTop?.(scrollRoot.scrollTop);
@@ -726,39 +736,59 @@ export function setMarkdown(node, text, remoteImages = [], options = {}) {
   node._renderedSourceKey = staticSourceKey;
   bindMarkdownSubtree(node, mediaVersion, options, { fileActions, streaming });
 }
+function refreshMarkdownNode(node) {
+  const source = node?.markdownSource;
+  if (!source) return;
+  node._streamBlockCache = null;
+  node._finalizedStreamKey = null;
+  node._renderedSourceKey = null;
+  node.markdownHtml = null;
+  setMarkdown(node, source.text, source.remoteImages, source.options);
+}
+function refreshMarkdownContainer(container) {
+  if (!container?.querySelectorAll) return;
+  for (const node of container.querySelectorAll(".markdown,.markdown-inline")) {
+    refreshMarkdownNode(node);
+  }
+}
 function refreshMarkdown() {
   setMarkdownRenderVersion(markdownRenderVersion + 1);
   const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
   const mainState = readMainSessionState();
   const root = mainPane?.refs?.messages || $("#messages");
-  const refresh = () => {
-    for (const node of document.querySelectorAll(".markdown,.markdown-inline")) {
-      const source = node.markdownSource;
-      if (source) {
-        node._streamBlockCache = null;
-        node._finalizedStreamKey = null;
-        node._renderedSourceKey = null;
-        node.markdownHtml = null;
-        setMarkdown(node, source.text, source.remoteImages, source.options);
-      }
-    }
+  const refreshMain = () => {
+    if (root) refreshMarkdownContainer(root);
     for (const cached of mainState.renderedItems.values())
       if (cached.node.isConnected) cached.markdownVersion = markdownRenderVersion;
   };
-  if (root?.isConnected)
-    withStableMessageLayout(root, refresh, {
+  const mainVisible = !!(root?.isConnected && root.clientHeight > 0);
+  if (mainVisible) {
+    withStableMessageLayout(root, refreshMain, {
       follow: mainState.followMessages && !composerScroll?.collapsed,
-      onScrollChange: (node, beforeTop) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop)
+      onScrollChange: (node, beforeTop, meta) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta)
     });
-  else refresh();
-  if (root) {
     mainPane?.setHistoryScrollTop?.(root.scrollTop);
     // 异步 Markdown 渲染会替换正文节点；非贴底态重新采样宽度锚点，避免后续调宽仍引用已脱离文档的旧文本节点。
     if (!mainState.followMessages) messagesWidthAnchor?.scheduleRefresh();
     updateScrollControl(); scheduleHistoryLoad();
+  } else {
+    refreshMain();
+  }
+  // 侧边与子智能体面板各自在自身 .messages 容器上执行 withStableMessageLayout，避免全局扫描破坏其贴底/锚点位置。
+  if (typeof notifySidePanesMarkdownRefresh === "function") {
+    notifySidePanesMarkdownRefresh(refreshMarkdownContainer);
+  }
+  // 刷新非消息滚动区内的 Markdown 节点（含各面板 approvalArea 计划审批卡、文件预览、定时任务详情等），
+  // 仅跳过已由主/侧面板各自 withStableMessageLayout 处理过的 .messages 滚动容器子树。
+  for (const node of document.querySelectorAll(".markdown,.markdown-inline")) {
+    if (root?.contains?.(node)) continue;
+    const owner = typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(node) : null;
+    if (owner?.refs?.messages?.contains?.(node)) continue;
+    refreshMarkdownNode(node);
+  }
+  if (root || typeof notifySidePanesMarkdownRefresh === "function") {
     scheduleMermaidBlocks();
   }
-  if (typeof notifySidePanesMarkdownRefresh === "function") notifySidePanesMarkdownRefresh();
 }
 // Markdown 渲染库就绪后重新渲染已显示的消息。
 export function installMarkdownRefresh() {

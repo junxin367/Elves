@@ -110,7 +110,7 @@ const STREAM_CJK_NON_PUNCT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Kat
 // 排除顿号、逗号、句号、分号、闭合引号/括号等绝不作为加粗开头的字符，防止“如 **、~~ 等符号”在流式态被误补成加粗。
 const STREAM_NON_OPEN_AFTER_DELIM_RE = /[、，。；：！？,.;!?/\\\]\)>}”’」』】）》]/u;
 const STREAM_ASCII_IDENT_RE = /[A-Za-z0-9_]/;
-const STREAM_URL_PREFIX_RE = /^https?:\/\/[^\s<>\])"']+/iu;
+const STREAM_URL_PREFIX_RE = /^https?:\/\/[^\s<>\])"'，。！？；：、（）【】「」『』《》]+/iu;
 
 function advanceFenceState(openFence, trimmedLine) {
   const match = trimmedLine.match(/^(`{3,}|~{3,})(.*)$/u);
@@ -141,12 +141,20 @@ function scanCodeState(text) {
   const lines = text.split("\n");
   for (let idx = 0; idx < lines.length; idx++) {
     const rawLine = lines[idx];
-    if (idx === lines.length - 1) lastLineInitialInlineLength = inlineLength;
     const wasFenced = openFence != null;
     openFence = advanceFenceState(openFence, rawLine.trimStart());
+    // 行内代码跨度不得跨越空行（段落分隔）或进入围栏代码块，避免前序孤立反引号拖死后续段落的流式稳定器。
+    if ((!wasFenced && openFence != null) || (openFence == null && !rawLine.trim())) {
+      inlineLength = null;
+    }
+    if (idx === lines.length - 1) lastLineInitialInlineLength = inlineLength;
     if (!wasFenced && openFence == null) {
       let i = rawLine.indexOf("`");
       while (i >= 0) {
+        if (inlineLength == null && isEscapedAt(rawLine, i)) {
+          i = rawLine.indexOf("`", i + 1);
+          continue;
+        }
         const next = advanceInlineCode(rawLine, i, inlineLength);
         inlineLength = next.openLength;
         i = rawLine.indexOf("`", next.end);
@@ -200,6 +208,10 @@ function trimUnclosedLinkTail(text, initialInlineLength = null) {
   let tickPos = line.indexOf("`");
   for (let i = line.indexOf("["); i >= 0; i = line.indexOf("[", i + 1)) {
     while (tickPos >= 0 && tickPos < i) {
+      if (inlineLength == null && isEscapedAt(line, tickPos)) {
+        tickPos = line.indexOf("`", tickPos + 1);
+        continue;
+      }
       const next = advanceInlineCode(line, tickPos, inlineLength);
       inlineLength = next.openLength;
       tickPos = line.indexOf("`", next.end);
@@ -214,8 +226,14 @@ function trimUnclosedLinkTail(text, initialInlineLength = null) {
       i = closeBracket;
       continue;
     }
-    // 未闭合的 `[` 或行内未闭合图片 `![...` 暂隐；已闭合的纯 `[0]` / `[NOTE]` 直接保留不闪烁。
+    // 参考 Codex App vNuC：未闭合 `[`、行内未闭合图片 `![...`，以及紧贴流式末尾的 `]` 均暂隐，
+    // 防止 `[标签]` 在下一帧收到 `(` 时从 2 行闪退回 1 行再重现；紧跟 ASCII 标识符后的数组下标（如 `JSON[0]`）直接放行。
     if (closeBracket < 0) {
+      return text.slice(0, lineStart + cutStart);
+    }
+    const isSubscriptAtTail = !isImage && closeBracket === line.length - 1
+      && i > 0 && /[A-Za-z0-9_$)]/.test(line[i - 1]);
+    if (closeBracket === line.length - 1 && !isSubscriptAtTail) {
       return text.slice(0, lineStart + cutStart);
     }
     const follow = line[closeBracket + 1];
@@ -313,13 +331,16 @@ function countStandaloneSingleStars(segment) {
   let inlineLength = null;
   for (let i = 0; i < segment.length; i++) {
     if (segment[i] === "`") {
+      if (inlineLength == null && isEscapedAt(segment, i)) continue;
       const next = advanceInlineCode(segment, i, inlineLength);
       inlineLength = next.openLength;
       i = next.end - 1;
       continue;
     }
     if (inlineLength != null) continue;
-    if (segment[i] === "*" && !isEscapedAt(segment, i) && segment[i - 1] !== "*" && segment[i + 1] !== "*") {
+    if (segment[i] === "*" && !isEscapedAt(segment, i)
+        && (segment[i - 1] !== "*" || isEscapedAt(segment, i - 1))
+        && segment[i + 1] !== "*") {
       count++;
     }
   }
@@ -336,6 +357,7 @@ function autoCloseLineDelimiter(text, delim, initialInlineLength = null) {
   let multipleUnclosed = false;
   for (let i = 0; i < line.length; i++) {
     if (line[i] === "`") {
+      if (inlineLength == null && isEscapedAt(line, i)) continue;
       const next = advanceInlineCode(line, i, inlineLength);
       inlineLength = next.openLength;
       i = next.end - 1;
@@ -349,10 +371,33 @@ function autoCloseLineDelimiter(text, delim, initialInlineLength = null) {
     }
     if ((line[i] === "h" || line[i] === "H") && STREAM_URL_PREFIX_RE.test(line.slice(i))) {
       const urlMatch = line.slice(i).match(STREAM_URL_PREFIX_RE);
-      if (urlMatch) { i += urlMatch[0].length - 1; continue; }
+      if (urlMatch) {
+        let skipLen = urlMatch[0].length;
+        if (openAt >= 0) {
+          // 已打开 ** / ~~ 时，允许在裸 URL 内部/末尾识别合法闭合定界符（如 **https://example.com/**），
+          // 防止把闭合定界符连同 URL 吞掉导致行尾多补重复定界符。
+          for (let j = 0; j + delim.length <= urlMatch[0].length; j++) {
+            const abs = i + j;
+            if (line.startsWith(delim, abs) && !isEscapedAt(line, abs)
+                && (line[abs - 1] !== ch0 || isEscapedAt(line, abs - 1))
+                && line[abs + delim.length] !== ch0) {
+              const prevC = abs > 0 ? line[abs - 1] : "";
+              const nextC = abs + delim.length < line.length ? line[abs + delim.length] : "";
+              if (isStreamDelimiterRightFlanking(prevC, nextC)) {
+                skipLen = j;
+                break;
+              }
+            }
+          }
+        }
+        if (skipLen > 0) {
+          i += skipLen - 1;
+          continue;
+        }
+      }
     }
     if (line.startsWith(delim, i) && !isEscapedAt(line, i)
-        && line[i - 1] !== ch0 && line[i + delim.length] !== ch0) {
+        && (line[i - 1] !== ch0 || isEscapedAt(line, i - 1)) && line[i + delim.length] !== ch0) {
       const prevChar = i > 0 ? line[i - 1] : "";
       const nextChar = i + delim.length < line.length ? line[i + delim.length] : "";
       const canClose = openAt >= 0 && isStreamDelimiterRightFlanking(prevChar, nextChar);
@@ -379,7 +424,7 @@ function autoCloseLineDelimiter(text, delim, initialInlineLength = null) {
   const canMergeHalfStar = delim === "**"
     && trimmed.length >= 2
     && trimmed.endsWith("*")
-    && !trimmed.endsWith("**")
+    && (!trimmed.endsWith("**") || isEscapedAt(trimmed, trimmed.length - 2))
     && !/\s/u.test(trimmed[trimmed.length - 2])
     && !isEscapedAt(trimmed, trimmed.length - 1)
     && singleStarCount % 2 === 1;
@@ -557,16 +602,144 @@ export function restoreReadingAnchor(root, anchor) {
   return true;
 }
 
-export function withStableMessageLayout(root, change, { follow = false, onScrollChange = null } = {}) {
+// 用户要求参考 Codex App ResponseSpacer 防止局部 2 行变 1 行带动整页反复跳动闪烁：
+// 贴底跟随且已产生纵向滚动时，将流式/异步更新引起的内容高度回缩吸收进 `.messages` 底部缓冲（--messages-shrink-buffer），
+// 后续内容增长先单向消费缓冲，用户向上滚动时按移出视口的高度无感裁减，切会话/回到底部/空态/调宽立即归零。
+const scrollShrinkBuffers = new WeakMap();
+const MAX_SCROLL_SHRINK_BUFFER_PX = 160;
+const MAX_SCROLL_SHRINK_BUFFER_VIEWPORT_RATIO = 0.35;
+
+function shrinkBufferState(root) {
+  let state = scrollShrinkBuffers.get(root);
+  if (!state) {
+    state = { bufferPx: 0 };
+    scrollShrinkBuffers.set(root, state);
+  }
+  return state;
+}
+
+function writeScrollShrinkBuffer(root, nextPx) {
+  if (!root) return { value: 0, changed: false };
+  const state = shrinkBufferState(root);
+  const clamped = Math.max(0, Math.round(nextPx));
+  if (clamped === state.bufferPx) return { value: clamped, changed: false };
+  state.bufferPx = clamped;
+  if (root.style?.setProperty) {
+    if (clamped > 0) root.style.setProperty("--messages-shrink-buffer", `${clamped}px`);
+    else root.style.removeProperty?.("--messages-shrink-buffer");
+  }
+  return { value: clamped, changed: true };
+}
+
+export function getScrollShrinkBufferPx(root) {
+  return root ? (scrollShrinkBuffers.get(root)?.bufferPx || 0) : 0;
+}
+
+export function clearScrollShrinkBuffer(root) {
+  if (!root) return 0;
+  return writeScrollShrinkBuffer(root, 0).value;
+}
+
+export function noteScrollShrinkBaseline(root) {
+  if (!root) return null;
+  const bufferPx = getScrollShrinkBufferPx(root);
+  const scrollHeight = Number.isFinite(root.scrollHeight) ? root.scrollHeight : 0;
+  const clientHeight = Number.isFinite(root.clientHeight) ? root.clientHeight : 0;
+  const scrollTop = Number.isFinite(root.scrollTop) ? root.scrollTop : 0;
+  return {
+    beforeContentHeight: Math.max(0, scrollHeight - bufferPx),
+    beforeScrollTop: scrollTop,
+    beforeClientHeight: clientHeight
+  };
+}
+
+export function settleScrollAfterContentChange(root, baseline, { follow = false, allowAbsorb = true } = {}) {
+  if (!root?.isConnected) return false;
+  const clientHeight = Number.isFinite(root.clientHeight) ? root.clientHeight : 0;
+  if (!(clientHeight > 0) || root.classList?.contains?.("ui-state-stage")) {
+    const cleared = writeScrollShrinkBuffer(root, 0).changed;
+    const prevTop = root.scrollTop;
+    if (follow) root.scrollTop = root.scrollHeight;
+    return cleared || Math.abs(root.scrollTop - prevTop) >= 0.5;
+  }
+  if (!baseline) {
+    const cleared = follow && !allowAbsorb ? writeScrollShrinkBuffer(root, 0).changed : false;
+    const prevTop = root.scrollTop;
+    if (follow) root.scrollTop = root.scrollHeight;
+    return cleared || Math.abs(root.scrollTop - prevTop) >= 0.5;
+  }
+  let currentBuffer = getScrollShrinkBufferPx(root);
+  let bufferChanged = false;
+  // 明确禁止吸收的交互（如手动切换 Mermaid 源码/图表、活动分组自动折叠）立即清零既有底部缓冲，
+  // 避免流式阶段累积的空白垫片残留到交互收尾后。
+  if (follow && !allowAbsorb && currentBuffer > 0) {
+    bufferChanged = writeScrollShrinkBuffer(root, 0).changed;
+    currentBuffer = 0;
+  }
+  const afterScrollHeight = Number.isFinite(root.scrollHeight) ? root.scrollHeight : 0;
+  // 读取 scrollHeight 触发同步布局时，若最大可滚距离低于变更前 scrollTop，Chromium 会同步 clamp 并排队异步 scroll 事件；
+  // 即使后续写入底部缓冲恢复到原 scrollTop，也必须返回 true 让 noteProgrammaticScroll 强制武装抑制窗口。
+  const clampedByShrink = baseline.beforeScrollTop > Math.max(0, afterScrollHeight - clientHeight) + 0.5;
+  const afterContentHeight = Math.max(0, afterScrollHeight - currentBuffer);
+  // 若实际内容（或连同现有缓冲）已不再溢出视口，说明会话已短于视口：
+  // 立即清零既有缓冲且不再继续累加，避免保留幽灵滚动条或上滑 1px 触发整屏突跳。
+  if (afterScrollHeight <= clientHeight || afterContentHeight <= clientHeight) {
+    if (currentBuffer > 0) {
+      bufferChanged = writeScrollShrinkBuffer(root, 0).changed || bufferChanged;
+    }
+  } else {
+    const delta = afterContentHeight - baseline.beforeContentHeight;
+    if (delta < -0.5) {
+      if (follow && allowAbsorb && baseline.beforeScrollTop > 0.5 && baseline.beforeContentHeight > clientHeight) {
+        const cap = Math.min(Math.round(clientHeight * MAX_SCROLL_SHRINK_BUFFER_VIEWPORT_RATIO), MAX_SCROLL_SHRINK_BUFFER_PX);
+        bufferChanged = writeScrollShrinkBuffer(root, Math.min(cap, currentBuffer + (-delta))).changed || bufferChanged;
+      }
+    } else if (delta > 0.5 && currentBuffer > 0) {
+      bufferChanged = writeScrollShrinkBuffer(root, currentBuffer - Math.min(currentBuffer, delta)).changed || bufferChanged;
+    }
+  }
+  const topBeforeAssign = root.scrollTop;
+  if (follow) root.scrollTop = root.scrollHeight;
+  return clampedByShrink || bufferChanged || Math.abs(root.scrollTop - topBeforeAssign) >= 0.5;
+}
+
+export function decayScrollShrinkBufferOnUserScroll(root) {
+  if (!root) return 0;
+  const currentBuffer = getScrollShrinkBufferPx(root);
+  if (!(currentBuffer > 0)) return 0;
+  const scrollHeight = Number.isFinite(root.scrollHeight) ? root.scrollHeight : 0;
+  const clientHeight = Number.isFinite(root.clientHeight) ? root.clientHeight : 0;
+  const scrollTop = Number.isFinite(root.scrollTop) ? root.scrollTop : 0;
+  const contentHeight = Math.max(0, scrollHeight - currentBuffer);
+  if (contentHeight <= clientHeight) return clearScrollShrinkBuffer(root);
+  // 仅向下取整裁减已移出视口底边之外的缓冲高度，避免高 DPI 小数 scrollTop 下多裁 1px 触发二次 clamp。
+  const distanceFromBottom = Math.max(0, scrollHeight - scrollTop - clientHeight);
+  const trim = Math.floor(Math.min(currentBuffer, distanceFromBottom));
+  if (!(trim > 0)) return currentBuffer;
+  return writeScrollShrinkBuffer(root, currentBuffer - trim).value;
+}
+
+export function withStableMessageLayout(root, change, { follow = false, allowShrinkAbsorb = true, onScrollChange = null } = {}) {
   if (!root?.isConnected) return change();
   const beforeTop = root.scrollTop;
+  const baseline = follow ? noteScrollShrinkBaseline(root) : null;
   const anchor = follow ? null : readingAnchor(root, { includeContext: true });
   try { return change(); }
   finally {
     if (root.isConnected) {
-      if (follow) root.scrollTop = root.scrollHeight;
-      else if (anchor) restoreReadingAnchor(root, anchor);
-      if (Math.abs(root.scrollTop - beforeTop) >= 0.5) onScrollChange?.(root, beforeTop);
+      let didMutate = false;
+      if (follow) {
+        didMutate = settleScrollAfterContentChange(root, baseline, { follow: true, allowAbsorb: allowShrinkAbsorb });
+      } else {
+        if (!allowShrinkAbsorb && getScrollShrinkBufferPx(root) > 0) {
+          clearScrollShrinkBuffer(root);
+          didMutate = true;
+        }
+        if (anchor) restoreReadingAnchor(root, anchor);
+      }
+      if (didMutate || Math.abs(root.scrollTop - beforeTop) >= 0.5) {
+        onScrollChange?.(root, beforeTop, { force: didMutate });
+      }
     }
   }
 }
@@ -601,6 +774,7 @@ export function createWidthScrollAnchor({
   };
   const apply = (root, anchor, follow, beforeTop = readScrollTop(root)) => {
     // 以宽度变化前的 scrollTop 作为基准，确保容器变宽触发浏览器同步 clamp 时同样武装 suppressScroll。
+    if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
     const baseline = Number.isFinite(beforeTop) ? beforeTop : root.scrollTop;
     if (follow) root.scrollTop = root.scrollHeight;
     else if (anchor) restore(root, anchor);
@@ -682,13 +856,13 @@ export function createWidthScrollAnchor({
       apply(root, anchor, follow, beforeTop);
       return true;
     },
-    // 供外部程序化滚动（图片/Mermaid 布局稳定、Markdown 重渲、高度变化二次贴底）同步刷新抑制窗口与基准位置，避免拖拽调宽期间误解除锚点锁定。
-    noteProgrammaticScroll(target = getRoot?.(), beforeTop = null) {
+    // 供外部程序化滚动（图片/Mermaid 布局稳定、Markdown 重渲、高度变化二次贴底、收缩缓冲 clamp 恢复）同步刷新抑制窗口与基准位置，避免拖拽调宽期间误解除锚点锁定。
+    noteProgrammaticScroll(target = getRoot?.(), beforeTop = null, { force = false } = {}) {
       const root = target || getRoot?.();
       if (!root?.isConnected) return;
       const top = readScrollTop(root);
       if (top == null) return;
-      if (Number.isFinite(beforeTop) && Math.abs(top - beforeTop) < 0.5) {
+      if (!force && Number.isFinite(beforeTop) && Math.abs(top - beforeTop) < 0.5) {
         lastScrollTop = top;
         return;
       }
@@ -928,8 +1102,9 @@ window.addEventListener("wheel", event => {
   if (!activePopup?.node.contains(event.target)) closeLocalFileMenu();
 }, { capture: true, passive: true });
 
-// 用户选择方案 2：将待校验的正文隐式文件引用节点按服务端存在性结果原位定态。
-// 存在则升级为标准文件引用胶囊并绑定文档图标与交互；不存在则彻底剥离待校验标记恢复纯文本或普通行内代码。
+// 用户确认方案 A（结合原存在性校验）：将待校验的正文隐式文件引用节点按服务端存在性结果原位定态。
+// 存在则原位升级为可点击文件链接并保留原完整路径文本与行内/代码排版（不缩短为基名，避免 2 行变 1 行闪烁）；
+// 不存在则彻底剥离待校验标记恢复纯文本或普通行内代码。
 export function settlePendingFileReference(element, exists, options = {}) {
   const attached = element?.isConnected || (options?.allowDetached === true && !!element?.parentNode);
   if (!attached || !element.hasAttribute?.("data-pending-file-path")) return false;
@@ -938,8 +1113,9 @@ export function settlePendingFileReference(element, exists, options = {}) {
   const rawLine = Number(element.dataset?.pendingFileLine) || null;
   const reference = localFileReference(rawPath, true, false, { decode: false });
   if (exists && reference) {
+    const isCode = element.tagName === "CODE";
     const link = document.createElement("a");
-    link.className = "local-file-reference message-file-reference";
+    link.className = `local-file-reference message-file-reference message-file-reference--implicit${isCode ? " message-file-reference--code" : ""}`;
     link.href = "#project-file";
     link.dataset.localFilePath = reference.path;
     const line = rawLine || reference.line || null;
@@ -947,7 +1123,8 @@ export function settlePendingFileReference(element, exists, options = {}) {
     link.title = reference.path;
     const label = document.createElement("span");
     label.className = "message-file-label";
-    label.textContent = reference.name;
+    const rawLabel = (element.textContent || "").trim();
+    label.textContent = rawLabel || reference.name;
     link.append(label);
     element.replaceWith(link);
     bindSingleLocalFileReference(link, options);

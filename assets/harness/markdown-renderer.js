@@ -207,16 +207,26 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   };
 
   const MarkedCtor = typeof Marked === "function" ? Marked : marked?.Marked;
-  const markedEngine = typeof MarkedCtor === "function" ? new MarkedCtor() : marked;
-  if (typeof MarkedCtor === "function") {
-    markedEngine.use({
-      extensions: [
-        makeCjkDelimiterExtension("cjkTripleStrongEm", "***", "strong", true),
-        makeCjkDelimiterExtension("cjkStrong", "**", "strong", false),
-        makeCjkDelimiterExtension("cjkDel", "~~", "del", false)
-      ]
-    });
-  }
+  const cjkExtensions = [
+    makeCjkDelimiterExtension("cjkTripleStrongEm", "***", "strong", true),
+    makeCjkDelimiterExtension("cjkStrong", "**", "strong", false),
+    makeCjkDelimiterExtension("cjkDel", "~~", "del", false)
+  ];
+  const createMarkedEngine = ({ disableSetextHeading = false } = {}) => {
+    const engine = typeof MarkedCtor === "function" ? new MarkedCtor() : marked;
+    if (typeof MarkedCtor === "function") {
+      engine.use({
+        extensions: cjkExtensions,
+        // 用户要求参考 Codex App 消除流式 2 行变 1 行回跳：会话正文禁用 Setext 标题（lheading），
+        // 防止段落下一行刚吐出 `-` / `---` 时被瞬间吞并成单行标题再裂开；独立 Markdown 文件预览保留标准语法。
+        // 注意：marked 中 tokenizer 返回 false 表示回落内置规则，必须返回 undefined 才真正禁用 lheading。
+        ...(disableSetextHeading ? { tokenizer: { lheading() { return undefined; } } } : {})
+      });
+    }
+    return engine;
+  };
+  const chatMarkedEngine = createMarkedEngine({ disableSetextHeading: true });
+  const fileMarkedEngine = createMarkedEngine({ disableSetextHeading: false });
 
   const escapeHtml = value => String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -287,18 +297,24 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     let linkDepth = 0, inFileLabel = false, tableDepth = 0;
     const plainBreakHtml = /^(?:\s*<br\s*\/?>\s*)+$/iu;
     const plainBreakTag = /<br\s*\/?>/giu;
-    // 正文文件引用保留 Markdown 的显示标签，空标签仍用文件名；真实路径和行号继续独立交给原文件操作。
-    const fileLink = (reference, label = "") => {
+    // 正文显式 Markdown 链接保留作者标签（空标签用文件名）；隐式路径引用保留原完整路径文本与行内流，
+    // 避免异步存在性校验返回后长路径缩短成基名导致 2 行坍缩为 1 行并引发整页跳动（真实路径与行号仍交给文件操作）。
+    const fileLink = (reference, label = "", { implicit = false, isCode = false } = {}) => {
       const text = label.trim() || escapeHtml(reference.name);
       const content = fileDocument ? text : `<span class="message-file-label">${text}</span>`;
-      return `<a class="local-file-reference${fileDocument ? "" : " message-file-reference"}" href="#project-file" data-local-file-path="${escapeHtml(reference.path)}"${reference.line ? ` data-local-file-line="${reference.line}"` : ""} title="${escapeHtml(reference.path)}">${content}</a>`;
+      const classes = fileDocument
+        ? "local-file-reference"
+        : `local-file-reference message-file-reference${implicit ? " message-file-reference--implicit" : ""}${implicit && isCode ? " message-file-reference--code" : ""}`;
+      return `<a class="${classes}" href="#project-file" data-local-file-path="${escapeHtml(reference.path)}"${reference.line ? ` data-local-file-line="${reference.line}"` : ""} title="${escapeHtml(reference.path)}">${content}</a>`;
     };
-    // 用户选择方案 2：服务端支持存在性校验时，正文隐式路径（纯文本与行内代码）在确认存在于当前工作区前保持原文本/原代码展示，
-    // 不提前伪装为可点击文件链接或隐藏前缀目录；命中已存在缓存则直接渲染链接，未命中则标记待批量探测节点。
+    // 用户确认方案 A（结合原存在性校验）：正文隐式路径（纯文本与行内代码）在确认存在前保持原文本/原代码展示，
+    // 确认存在后原位升级为可点击文件链接并保留原完整路径文字（不缩短为基名），消除 2 行变 1 行的布局坍缩；
+    // 命中已存在缓存则直接一步渲染隐式文件链接，未命中则标记待批量探测节点。
     const implicitFileLink = (reference, rawText, isCode = false, fallbackHtml = null) => {
-      if (!verifyImplicitFileRefs || fileDocument) return fileLink(reference);
+      if (fileDocument) return fileLink(reference);
+      if (!verifyImplicitFileRefs) return fileLink(reference, escapeHtml(rawText), { implicit: true, isCode });
       const verdict = typeof resolveImplicitFileRef === "function" ? resolveImplicitFileRef(reference.path) : null;
-      if (verdict === true) return fileLink(reference);
+      if (verdict === true) return fileLink(reference, escapeHtml(rawText), { implicit: true, isCode });
       if (verdict === false) return fallbackHtml ? fallbackHtml() : escapeHtml(rawText);
       const tag = isCode ? "code" : "span";
       return `<${tag} class="pending-file-reference" data-pending-file-path="${escapeHtml(reference.path)}"${reference.line ? ` data-pending-file-line="${reference.line}"` : ""}>${escapeHtml(rawText)}</${tag}>`;
@@ -457,17 +473,18 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     verifyImplicitFileRefs = false, resolveImplicitFileRef = null
   } = {}) {
     const source = String(text ?? "");
+    const engine = fileDocument ? fileMarkedEngine : chatMarkedEngine;
     if (inline) {
       const renderer = new Renderer();
       renderer.html = ({ text }) => escapeHtml(text);
       renderer.link = function (token) { return inlineContent(this, token); };
       renderer.image = ({ text }) => escapeHtml(text);
       renderer.br = () => " ";
-      return purifier.sanitize(markedEngine.parseInline(source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
+      return purifier.sanitize(engine.parseInline(source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
         async: false, gfm: true, renderer
       }), { ...sanitizeOptions, ALLOWED_TAGS: ["code", "del", "em", "strong"], ALLOWED_ATTR: [] });
     }
-    const html = markedEngine.parse(userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
+    const html = engine.parse(userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, ""), {
       async: false,
       breaks: userMessage,
       gfm: true,
@@ -487,8 +504,9 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   } = {}) {
     const source = String(text ?? "");
     const cleaned = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
-    const options = { async: false, breaks: userMessage, gfm: true, pedantic: false };
-    const tokens = markedEngine.lexer(cleaned, options);
+    const engine = fileDocument ? fileMarkedEngine : chatMarkedEngine;
+    const options = { ...(engine.defaults || {}), async: false, breaks: userMessage, gfm: true, pedantic: false };
+    const tokens = engine.lexer(cleaned, options);
     const links = tokens.links || {};
     const linksKey = Object.keys(links).length ? JSON.stringify(links) : "";
     let renderer = null;
@@ -504,7 +522,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         renderHtml: () => {
           const slice = [token];
           slice.links = links;
-          const html = markedEngine.parser(slice, { ...options, renderer: ensureRenderer() });
+          const html = engine.parser(slice, { ...options, renderer: ensureRenderer() });
           return purifier.sanitize(html, sanitizeOptions).trim();
         }
       });
@@ -635,7 +653,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   }
 
   function renderMermaidBlock(block, onRender) {
-    const withLayout = change => (block.mermaidLayout || (change => change()))(change);
+    const withLayout = (change, options) => (block.mermaidLayout || (fn => fn()))(change, options);
     const theme = diagramTheme();
     const source = block.querySelector("pre code")?.textContent || "";
     const label = mermaidDiagramLabel(source);
@@ -678,16 +696,19 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         toggle.textContent = "源码";
         toggle.setAttribute("aria-label", "查看 Mermaid 源码");
         toggle.hidden = true;
-        toggle.onclick = () => withLayout(() => {
-          const showSource = pre.hidden;
-          pre.hidden = !showSource;
-          const diagramTrigger = block.querySelector(".mermaid-diagram-trigger");
-          if (diagramTrigger) diagramTrigger.hidden = showSource;
-          const diagramImage = block.querySelector(".mermaid-diagram");
-          if (diagramImage) diagramImage.hidden = showSource;
-          toggle.textContent = showSource ? "图表" : "源码";
-          toggle.setAttribute("aria-label", showSource ? "查看 Mermaid 图表" : "查看 Mermaid 源码");
-        });
+        toggle.onclick = () => {
+          withLayout(() => {
+            const showSource = pre.hidden;
+            pre.hidden = !showSource;
+            const diagramTrigger = block.querySelector(".mermaid-diagram-trigger");
+            if (diagramTrigger) diagramTrigger.hidden = showSource;
+            const diagramImage = block.querySelector(".mermaid-diagram");
+            if (diagramImage) diagramImage.hidden = showSource;
+            toggle.textContent = showSource ? "图表" : "源码";
+            toggle.setAttribute("aria-label", showSource ? "查看 Mermaid 图表" : "查看 Mermaid 源码");
+          }, { allowShrinkAbsorb: false });
+          onRender?.();
+        };
         header.insertBefore(toggle, header.querySelector(".copy-code"));
         block.insertBefore(trigger, pre);
       } else if (trigger) {
@@ -736,8 +757,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         block.classList.add("mermaid-ready");
         block.classList.remove("mermaid-loading");
         status.remove();
-        onRender?.();
       });
+      onRender?.();
     }).catch(() => {
       if (!currentDiagramBlock(block, key)) return;
       diagrams.delete(key);
@@ -751,6 +772,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         }
         block.classList.remove("mermaid-loading");
       });
+      onRender?.();
     });
   }
 

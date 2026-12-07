@@ -37261,9 +37261,20 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     assert.equal(stabilizeStreamingMarkdown("图片\n![alt](https://example.com/a.png"), "图片\n");
     assert.equal(stabilizeStreamingMarkdown("图标 ![alt](https://example.com/a"), "图标 ");
     assert.equal(stabilizeStreamingMarkdown("图标 ![alt](https://example.com/a.png)"), "图标 ![alt](https://example.com/a.png)");
-    // 行尾已闭合数组下标与标签不得误裁
+    // 行尾数组下标直放；独立 `[label]` 紧贴流式末尾时参考 Codex App vNuC 暂隐，防下一帧收到 `(` 时 2 行↔1 行回跳
     assert.equal(stabilizeStreamingMarkdown("参见 JSON[0]"), "参见 JSON[0]");
-    assert.equal(stabilizeStreamingMarkdown("注意 [NOTE]"), "注意 [NOTE]");
+    assert.equal(stabilizeStreamingMarkdown("注意 [NOTE] 后续"), "注意 [NOTE] 后续");
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范]"), "查看 ");
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范] 继续"), "查看 [产品规范] 继续");
+    assert.equal(stabilizeStreamingMarkdown("查看 [产品规范]("), "查看 ");
+    assert.equal(stabilizeStreamingMarkdown("注意 \\` 符号，查看 [产品规范](https://example.com"), "注意 \\` 符号，查看 ",
+      "同行转义反引号不得误开启行内代码并阻断未闭合链接暂隐");
+    // 会话正文禁用 Setext 标题（lheading），避免流式段落后吐出 `-` / `---` 时被瞬间吞并成单行 <h2> 再裂开；
+    // 独立 Markdown 文件预览（fileDocument: true）继续保留标准 Setext 标题。
+    assert.doesNotMatch(markdown("说明段落\n---"), /<h2\b/, "会话正文不得把段落后紧跟的 --- 解析为 Setext h2");
+    assert.match(markdown("说明段落\n---"), /<p>说明段落<\/p>[\s\S]*<hr\s*\/?>/);
+    assert.match(markdown("文档标题\n===", [], { fileDocument: true }), /<h1\b[^>]*>文档标题<\/h1>/,
+      "文件预览文档保留标准 Setext 标题");
     // 裸本地路径尾部不完整行号暂隐防微闪，但不误伤带协议的 HTTP URL
     assert.equal(stabilizeStreamingMarkdown("参见 assets/harness/features/messages/media.js#L"),
       "参见 assets/harness/features/messages/media.js");
@@ -37278,6 +37289,30 @@ test("流式输出优化（阶段 2）：CJK 友好 ** / *** / ~~ 扩展、L1 �
     assert.equal(markdown(stabilizeStreamingMarkdown("请看 **粗体 *斜体*")).trim(), "<p>请看 <strong>粗体 <em>斜体</em></strong></p>");
     assert.equal(markdown(stabilizeStreamingMarkdown("请看 **粗体*")).trim(), "<p>请看 <strong>粗体</strong></p>");
     assert.equal(markdown(stabilizeStreamingMarkdown("数值 5** 和 **未闭合")).trim(), "<p>数值 5** 和 <strong>未闭合</strong></p>");
+    assert.equal(stabilizeStreamingMarkdown("如 \\` 字符后 **未闭合"), "如 \\` 字符后 **未闭合**",
+      "autoCloseLineDelimiter 不得将转义反引号误判为行内代码起点");
+    assert.equal(stabilizeStreamingMarkdown("**未闭合 \\` 后半*"), "**未闭合 \\` 后半**",
+      "countStandaloneSingleStars 不得将转义反引号误判为行内代码起点");
+    assert.equal(stabilizeStreamingMarkdown("**bold \\*** and more"), "**bold \\*** and more",
+      "转义 \\* 后紧跟的 ** 是有效闭合定界符，不得重复补全");
+    assert.equal(stabilizeStreamingMarkdown("~~strike \\~~~ and more"), "~~strike \\~~~ and more",
+      "转义 \\~ 后紧跟的 ~~ 是有效闭合定界符，不得重复补全");
+    assert.equal(stabilizeStreamingMarkdown("**bold \\**more"), "**bold \\**more",
+      "转义 \\* 后紧跟的未转义单 * 须计入单星奇偶，避免拆裂外层加粗");
+    assert.equal(stabilizeStreamingMarkdown("**bold \\**"), "**bold \\***",
+      "转义 \\* 后的末尾半星 * 须合并补单 * 而非追加 **");
+    assert.equal(stabilizeStreamingMarkdown("**https://example.com/**"), "**https://example.com/**",
+      "已打开 ** 时裸 URL 末尾的闭合 ** 不得被 URL 跳扫吞掉");
+    assert.equal(stabilizeStreamingMarkdown("~~https://example.com/~~"), "~~https://example.com/~~",
+      "已打开 ~~ 时裸 URL 末尾的闭合 ~~ 不得被 URL 跳扫吞掉");
+    assert.equal(stabilizeStreamingMarkdown("**https://example.com** 说明"), "**https://example.com** 说明",
+      "裸 URL 紧跟闭合 ** 后不得在行尾重复追加 **");
+    assert.equal(stabilizeStreamingMarkdown("参考 https://example.com/foo，**未闭合"), "参考 https://example.com/foo，**未闭合**",
+      "裸 URL 跳扫必须在中文全角标点前截止，不得吞掉后续未闭合 **");
+    assert.equal(stabilizeStreamingMarkdown("注意孤立反引号 `\n\n请看 [产品规范](https://example.com"), "注意孤立反引号 `\n\n请看 ",
+      "跨空行段落分隔须重置未闭合行内反引号状态，不得阻断后续段落的流式链接暂隐");
+    assert.equal(stabilizeStreamingMarkdown("Error: unexpected ` token\n\n**正在生成"), "Error: unexpected ` token\n\n**正在生成**",
+      "跨空行段落分隔须重置未闭合行内反引号状态，不得阻断后续段落的 ** 自动补全");
     for (const literalLine of [
       "读取 src/**/*.ts 文件",
       "匹配 **/*.js 目录",
@@ -46906,7 +46941,8 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
     [],
     { verifyImplicitFileRefs: true, resolveImplicitFileRef: path => verdicts.get(path) ?? null }
   );
-  assert.match(verifiedHtml, /data-local-file-path="src\/exists\.ts" data-local-file-line="9"/, "已存在缓存直接一步渲染文件链接");
+  assert.match(verifiedHtml, /class="local-file-reference message-file-reference message-file-reference--implicit message-file-reference--code"[^>]*data-local-file-path="src\/exists\.ts" data-local-file-line="9"[^>]*><span class="message-file-label">src\/exists\.ts:9<\/span>/,
+    "已存在缓存直接一步渲染隐式文件链接并保留原完整路径文本与代码样式");
   assert.match(verifiedHtml, /<code>src\/missing\.ts<\/code>/, "已知不存在的行内代码恢复普通 code");
   assert.match(verifiedHtml, /<code class="pending-file-reference" data-pending-file-path="src\/pending\.ts" data-pending-file-line="5">src\/pending\.ts#L5<\/code>/);
   assert.match(verifiedHtml, /<span class="pending-file-reference" data-pending-file-path="path\/to\/pending\.md">path\/to\/pending\.md<\/span>/);
@@ -47110,7 +47146,17 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
   assert.equal(codeExist.replacedWith?.dataset.localFilePath, "src/app.ts");
   assert.equal(codeExist.replacedWith?.dataset.localFileLine, "18");
   assert.equal(codeExist.replacedWith?.children[0]?.icon, "document");
-  assert.equal(codeExist.replacedWith?.children[1]?.textContent, "app.ts");
+  assert.equal(codeExist.replacedWith?.children[1]?.textContent, "src/app.ts:18",
+    "隐式代码路径升级为链接时保留原完整路径文本不缩短为基名，避免 2 行坍缩成 1 行");
+  assert.equal(codeExist.replacedWith?.classList.contains("message-file-reference--implicit"), true);
+  assert.equal(codeExist.replacedWith?.classList.contains("message-file-reference--code"), true);
+
+  const spanExist = makeMiniEl("span", { class: "pending-file-reference", "data-pending-file-path": "crates/elves-harness/src/lib.rs" }, "crates/elves-harness/src/lib.rs");
+  assert.equal(settleCtx.settlePendingFileReference(spanExist, true, { openFile() {} }), true);
+  assert.equal(spanExist.replacedWith?.children[1]?.textContent, "crates/elves-harness/src/lib.rs",
+    "隐式纯文本路径升级为链接时保留原完整路径文本");
+  assert.equal(spanExist.replacedWith?.classList.contains("message-file-reference--implicit"), true);
+  assert.equal(spanExist.replacedWith?.classList.contains("message-file-reference--code"), false);
 
   const codeMissing = makeMiniEl("code", { class: "pending-file-reference", "data-pending-file-path": "path/to/nope.md" }, "path/to/nope.md");
   assert.equal(settleCtx.settlePendingFileReference(codeMissing, false, {}), true);
@@ -47122,6 +47168,10 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
   assert.equal(settleCtx.settlePendingFileReference(spanMissing, false, {}), true);
   assert.equal(spanMissing.replacedWith?.nodeType, 3, "不存在的纯文本候选解包回纯文本节点");
   assert.equal(spanMissing.replacedWith?.textContent, "path/to/nope.md");
+  const blankPending = makeMiniEl("code", { class: "pending-file-reference", "data-pending-file-path": "src/blank.ts" }, "   ");
+  assert.equal(settleCtx.settlePendingFileReference(blankPending, true, { openFile() {} }), true);
+  assert.equal(blankPending.replacedWith?.children[1]?.textContent, "blank.ts",
+    "纯空白待定节点升级时回退为文件名，与 fileLink 保持一致");
   // allowDetached 支持尚未挂载 document 但存在 parentNode 的同步缓存命中节点直接定态，且含字面 % 文件正常升级
   const detachedPct = makeMiniEl("code", { class: "pending-file-reference", "data-pending-file-path": "docs/100%.md" }, "docs/100%25.md");
   detachedPct.isConnected = false;
@@ -47154,6 +47204,207 @@ test("方案 2：无协议头公网域名不误判为本地路径，且支持正
   const { WORKSPACE_READ_ENDPOINT_BY_PATH } = await import("../assets/harness/channels.js");
   assert.equal(WORKSPACE_READ_ENDPOINT_BY_PATH.get("/api/workspace/paths-exist")?.timeoutMs, 20000,
     "paths-exist 网页超时须较服务端 15s 保留 5s 余量，避免抢先触发传输层超时熔断");
+});
+
+test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收缩保位、增长消费、上滑无感裁减与短会话零伪滚动条", async () => {
+  const {
+    clearScrollShrinkBuffer, createWidthScrollAnchor, decayScrollShrinkBufferOnUserScroll,
+    getScrollShrinkBufferPx, noteScrollShrinkBaseline, settleScrollAfterContentChange,
+    withStableMessageLayout
+  } = await import("../assets/harness/markdown.js");
+
+  const makeScroller = ({ clientHeight = 600, contentHeight = 1000, scrollTop = 400 } = {}) => {
+    let content = contentHeight;
+    let buffer = 0;
+    let top = scrollTop;
+    const props = new Map();
+    const classes = new Set();
+    return {
+      isConnected: true,
+      clientHeight,
+      classList: { contains: name => classes.has(name), add: name => classes.add(name), remove: name => classes.delete(name) },
+      style: {
+        setProperty(name, value) {
+          props.set(name, value);
+          if (name === "--messages-shrink-buffer") buffer = Number.parseFloat(value) || 0;
+        },
+        removeProperty(name) {
+          props.delete(name);
+          if (name === "--messages-shrink-buffer") buffer = 0;
+        },
+        getPropertyValue(name) { return props.get(name) || ""; }
+      },
+      setContentHeight(next) {
+        content = next;
+        const maxTop = Math.max(0, content + buffer - clientHeight);
+        if (top > maxTop) top = maxTop;
+      },
+      get scrollHeight() { return Math.max(clientHeight, content + buffer); },
+      get scrollTop() { return top; },
+      set scrollTop(value) {
+        const maxTop = Math.max(0, content + buffer - clientHeight);
+        top = Math.max(0, Math.min(maxTop, value));
+      }
+    };
+  };
+
+  // 1) 贴底流式/异步内容从 2 行缩成 1 行（-28px）：缓冲吸收 28px，scrollTop 保持 400px 零跳动
+  const scroller = makeScroller({ clientHeight: 600, contentHeight: 1000, scrollTop: 400 });
+  const base1 = noteScrollShrinkBaseline(scroller);
+  scroller.setContentHeight(972);
+  settleScrollAfterContentChange(scroller, base1, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(scroller), 28);
+  assert.equal(scroller.style.getPropertyValue("--messages-shrink-buffer"), "28px");
+  assert.equal(scroller.scrollTop, 400, "局部收缩被底部缓冲吸收后，贴底 scrollTop 不得下沉跳动");
+
+  // 2) 后续内容再增长 +28px：优先单向消费缓冲回 0px，scrollTop 依然 400px 零回跳
+  const base2 = noteScrollShrinkBaseline(scroller);
+  scroller.setContentHeight(1000);
+  settleScrollAfterContentChange(scroller, base2, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(scroller), 0);
+  assert.equal(scroller.style.getPropertyValue("--messages-shrink-buffer"), "");
+  assert.equal(scroller.scrollTop, 400);
+
+  // 3) 再次收缩 60px 后用户向上滚动 40px：仅无感裁减移出视口底边的 40px，剩 20px，scrollTop 不动
+  const base3 = noteScrollShrinkBaseline(scroller);
+  scroller.setContentHeight(940);
+  settleScrollAfterContentChange(scroller, base3, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(scroller), 60);
+  scroller.scrollTop = 360;
+  decayScrollShrinkBufferOnUserScroll(scroller);
+  assert.equal(getScrollShrinkBufferPx(scroller), 20);
+  assert.equal(scroller.scrollTop, 360);
+  scroller.scrollTop = 330;
+  decayScrollShrinkBufferOnUserScroll(scroller);
+  assert.equal(getScrollShrinkBufferPx(scroller), 0);
+
+  // 3b) HiDPI 小数 scrollTop（359.4）上滑裁减采用向下取整，绝不超裁 1px 引发反向 clamp
+  const hidpi = makeScroller({ clientHeight: 600, contentHeight: 1000, scrollTop: 400 });
+  const hidpiBase = noteScrollShrinkBaseline(hidpi);
+  hidpi.setContentHeight(940);
+  settleScrollAfterContentChange(hidpi, hidpiBase, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(hidpi), 60);
+  hidpi.scrollTop = 359.4;
+  decayScrollShrinkBufferOnUserScroll(hidpi);
+  assert.equal(getScrollShrinkBufferPx(hidpi), 20, "distanceFromBottom=40.6 时最多裁 40px，剩余 20px 不触发二次 clamp");
+  assert.equal(hidpi.scrollTop, 359.4);
+
+  // 4) 短会话（未产生滚动条，scrollTop=0）收缩时不增加底部缓冲，不制造伪滚动条
+  const shortScroller = makeScroller({ clientHeight: 600, contentHeight: 320, scrollTop: 0 });
+  const shortBase = noteScrollShrinkBaseline(shortScroller);
+  shortScroller.setContentHeight(292);
+  settleScrollAfterContentChange(shortScroller, shortBase, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(shortScroller), 0);
+
+  // 5) 超过上限（min(35% 视口高, 160px)）受帽约束，clearScrollShrinkBuffer 彻底清零
+  const capped = makeScroller({ clientHeight: 600, contentHeight: 1400, scrollTop: 800 });
+  const capBase = noteScrollShrinkBaseline(capped);
+  capped.setContentHeight(900);
+  settleScrollAfterContentChange(capped, capBase, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(capped), 160, "600px 视口上限应为 min(210, 160) = 160px");
+  clearScrollShrinkBuffer(capped);
+  assert.equal(getScrollShrinkBufferPx(capped), 0);
+
+  // 6) withStableMessageLayout 吸收收缩恢复到原 scrollTop（beforeTop === afterTop）时，
+  //    必须经 { force: true } 强制武装 widthAnchor.suppressScroll，防止浏览器中间 clamp 排队的异步 scroll 泄漏
+  const clampScroller = makeScroller({ clientHeight: 600, contentHeight: 1000, scrollTop: 400 });
+  const anchor = createWidthScrollAnchor({ getRoot: () => clampScroller, isFollowing: () => true });
+  let onScrollCalls = 0;
+  withStableMessageLayout(clampScroller, () => {
+    clampScroller.setContentHeight(972);
+  }, {
+    follow: true,
+    onScrollChange: (node, beforeTop, meta) => {
+      onScrollCalls++;
+      anchor.noteProgrammaticScroll(node, beforeTop, meta);
+    }
+  });
+  assert.equal(clampScroller.scrollTop, 400);
+  assert.equal(onScrollCalls, 1, "即使恢复后 scrollTop 回到 400，仍须通知 onScrollChange 武装抑制窗口");
+  assert.equal(anchor.consumeProgrammaticScroll(clampScroller), true,
+    "随后到达的异步 scroll 事件必须被 widthAnchor.consumeProgrammaticScroll 吸收");
+  anchor.dispose();
+
+  // 7) allowShrinkAbsorb: false（如 Mermaid 手动切换源码/图表）不吸收并立即清零此前已累积的底部缓冲
+  const noAbsorb = makeScroller({ clientHeight: 600, contentHeight: 1000, scrollTop: 400 });
+  const preMermaidBase = noteScrollShrinkBaseline(noAbsorb);
+  noAbsorb.setContentHeight(920);
+  settleScrollAfterContentChange(noAbsorb, preMermaidBase, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(noAbsorb), 80, "前置状态应已累积 80px 缓冲");
+  let manualNotified = false;
+  withStableMessageLayout(noAbsorb, () => {
+    noAbsorb.setContentHeight(840);
+  }, {
+    follow: true,
+    allowShrinkAbsorb: false,
+    onScrollChange: (_node, _beforeTop, meta) => { manualNotified = !!meta?.force; }
+  });
+  assert.equal(getScrollShrinkBufferPx(noAbsorb), 0, "allowShrinkAbsorb: false 必须立即清零此前已累积的底部缓冲");
+  assert.equal(manualNotified, true, "清零缓冲与回缩定位必须通知 onScrollChange({ force: true })");
+
+  // 8) 已有缓冲时内容大幅回缩至整段小于视口（CSSOM 钳位 scrollHeight === clientHeight）：
+  //    立即清零旧缓冲且不继续抬升，绝不制造幽灵滚动条
+  const collapsedShort = makeScroller({ clientHeight: 500, contentHeight: 520, scrollTop: 20 });
+  const cBase0 = noteScrollShrinkBaseline(collapsedShort);
+  collapsedShort.setContentHeight(420);
+  // 人为模拟此前已有 100px 缓冲且贴底（520 + 100 = 620, scrollTop = 120）
+  const preShort = makeScroller({ clientHeight: 500, contentHeight: 620, scrollTop: 120 });
+  const pBase1 = noteScrollShrinkBaseline(preShort);
+  preShort.setContentHeight(520);
+  settleScrollAfterContentChange(preShort, pBase1, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(preShort), 100);
+  const pBase2 = noteScrollShrinkBaseline(preShort);
+  preShort.setContentHeight(350);
+  settleScrollAfterContentChange(preShort, pBase2, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(preShort), 0, "内容 + 现有缓冲已不满视口时必须清零缓冲，不得反向抬升出幽灵滚动条");
+  assert.equal(preShort.scrollHeight, 500);
+  assert.equal(preShort.scrollTop, 0);
+  assert.equal(getScrollShrinkBufferPx(collapsedShort), 0);
+
+  // 8b) 已有缓冲且二次回缩至 afterContentHeight <= clientHeight < afterContentHeight + currentBuffer：
+  //     即使 CSSOM 未钳位 scrollHeight（530 > 500），真实内容（450）已短于视口（500），也必须立即清零缓冲
+  const midShort = makeScroller({ clientHeight: 500, contentHeight: 600, scrollTop: 100 });
+  const mBase1 = noteScrollShrinkBaseline(midShort);
+  midShort.setContentHeight(520);
+  settleScrollAfterContentChange(midShort, mBase1, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(midShort), 80);
+  const mBase2 = noteScrollShrinkBaseline(midShort);
+  midShort.setContentHeight(450);
+  settleScrollAfterContentChange(midShort, mBase2, { follow: true, allowAbsorb: true });
+  assert.equal(getScrollShrinkBufferPx(midShort), 0, "afterContentHeight(450) <= clientHeight(500) 时必须立即清零既有 80px 缓冲");
+  assert.equal(midShort.scrollHeight, 500);
+  assert.equal(midShort.scrollTop, 0);
+
+  // 9) 源码契约：隐藏态不覆盖 historyScrollTop、隐藏态 Mermaid 不吞 DOM 替换、Mermaid 切换/失败补调 onRender、分容器 refreshMarkdown
+  const [mediaSrc, mediaStateSrc, rendererSrc, paneSrc, paneRegistrySrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/messages/media.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/messages/media-state.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/markdown-renderer.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/conversation-pane.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/core/pane-registry.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(mediaStateSrc, /pane\.visible && paneRoot\.clientHeight > 0[\s\S]*else\s*\{[\s\S]*change\(\);/,
+    "侧边面板隐藏期间 Mermaid 解码完成时仍须落定 DOM 替换，防止 mermaidKey 占位永久卡死");
+  assert.match(mediaSrc, /notifySidePanesMarkdownRefresh\(refreshMarkdownContainer\)/,
+    "refreshMarkdown 须按面板分容器重绘，让侧边面板各自包裹 withStableMessageLayout");
+  assert.match(paneRegistrySrc, /export function notifySidePanesMarkdownRefresh\(refreshContainer\)/);
+  assert.match(paneSrc, /function handleMarkdownRefresh\(refreshContainer\)[\s\S]*withStableMessageLayout\(messagesEl, runRefresh/,
+    "侧边面板 handleMarkdownRefresh 可见态须经 withStableMessageLayout 保持滚动稳定");
+  assert.match(paneSrc, /clampedToBottomBeforeCallback/,
+    "ResizeObserver 仅高度增大时须识别回调前浏览器 clamp 并强制武装抑制窗口");
+  assert.match(mediaSrc, /owner\?\.refs\?\.messages\?\.contains\?\.\(node\)/,
+    "refreshMarkdown 全局补刷仅跳过已处理的 .messages 容器，不得误跳过 approvalArea 计划审批卡");
+  assert.match(paneSrc, /if \(disposed \|\| !visible \|\| !messagesEl\?\.isConnected \|\| !\(messagesEl\.clientHeight > 0\)\) return;/,
+    "ResizeObserver 在 workspace.hidden 导致 0x0 隐藏态时必须跳过，防止清零缓冲或覆写 historyScrollTop");
+  assert.match(paneSrc, /if \(disposed \|\| !visible \|\| \(messagesEl\.clientHeight === 0 && messagesEl\.scrollHeight === 0\)\) return;/,
+    "messagesEl.onscroll 在隐藏/0x0 布局态必须跳过，防止排队异步 scroll 覆写 historyScrollTop 与 followMessages");
+  assert.match(paneSrc, /lastObservedClientHeight = messagesEl\?\.isConnected && messagesEl\.clientHeight > 0 \? messagesEl\.clientHeight : 0;/,
+    "resetPaneTransientFields 切会话时须保留可见容器高度基线，确保首次视口增高能清零收缩缓冲");
+  const historyViewSrc = await readFile(new URL("../assets/harness/features/conversation/history-view.js", import.meta.url), "utf8");
+  assert.match(historyViewSrc, /if \(\(!sorted\.length \|\| !keepScroll \|\| !bottom \|\| activityAutoCollapsed\)[\s\S]*?clearScrollShrinkBuffer\(root\);\s*\}\s*\n\s*if \(!hiddenByLayout\)/,
+    "renderMessages 即使在 hiddenByLayout 下遇到 activityAutoCollapsed / !keepScroll / !bottom 也须立即清零收缩缓冲");
+  assert.match(rendererSrc, /allowShrinkAbsorb:\s*false\s*\}\);\s*\n\s*onRender\?\.\(\);/,
+    "Mermaid 手动切换源码/图表后须调用 onRender 同步滚动状态");
 });
 
 test("会话实例页版本与升级卡片：版本/保尾路径/合并紧凑操作标签、三端策略与失败详情弹窗", async () => {

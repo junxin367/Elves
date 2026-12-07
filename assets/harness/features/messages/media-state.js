@@ -237,20 +237,24 @@ export function scheduleMermaidBlocks() {
     const root = $("#messages"), version = readMainSessionState().selectionVersion;
     if (root?.isConnected) {
       renderMermaidBlocks(root, () => {
-        if (version === readMainSessionState().selectionVersion && root === $("#messages") && root.isConnected
-            && readMainSessionState().followMessages && !composerScroll?.collapsed) {
-          const beforeTop = root.scrollTop;
-          root.scrollTop = root.scrollHeight;
-          if (Math.abs(root.scrollTop - beforeTop) >= 0.5)
-            messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
+        if (version === readMainSessionState().selectionVersion && root === $("#messages") && root.isConnected && root.clientHeight > 0) {
+          const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+          mainPane?.setHistoryScrollTop?.(root.scrollTop);
+          mainPane?.updateScrollControl?.();
         }
-      }, change => {
-        if (version === readMainSessionState().selectionVersion && root === $("#messages") && root.isConnected)
+      }, (change, layoutOptions) => {
+        if (version !== readMainSessionState().selectionVersion || root !== $("#messages") || !root.isConnected) return;
+        if (root.clientHeight > 0) {
           withStableMessageLayout(root, change, {
             follow: readMainSessionState().followMessages && !composerScroll?.collapsed,
-            // Mermaid 异步渲染改写 #messages.scrollTop 时通知 widthAnchor 刷新抑制窗口，避免拖拽调宽期间误解除锚点锁定。
-            onScrollChange: (node, beforeTop) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop)
+            allowShrinkAbsorb: layoutOptions?.allowShrinkAbsorb !== false,
+            // Mermaid 异步渲染改写 #messages.scrollTop 或收缩缓冲时通知 widthAnchor 刷新抑制窗口，避免拖拽调宽期间误解除锚点锁定。
+            onScrollChange: (node, beforeTop, meta) => messagesWidthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta)
           });
+        } else {
+          // 主工作区暂时隐藏（如切到设置页）时仍需落定 DOM 替换，防止 mermaidKey 已占位却永久停留在“正在生成图表…”。
+          change();
+        }
       }, openImagePreview);
     }
     if (typeof getSideConversationPanes === "function") {
@@ -258,18 +262,22 @@ export function scheduleMermaidBlocks() {
         const paneRoot = pane.refs?.messages;
         if (pane.disposed || !pane.visible || !paneRoot?.isConnected) continue;
         renderMermaidBlocks(paneRoot, () => {
-          if (!pane.disposed && pane.visible && paneRoot.isConnected && pane.state.followMessages) {
-            const beforeTop = paneRoot.scrollTop;
-            paneRoot.scrollTop = paneRoot.scrollHeight;
-            if (Math.abs(paneRoot.scrollTop - beforeTop) >= 0.5)
-              pane.widthAnchor?.noteProgrammaticScroll?.(paneRoot, beforeTop);
+          if (!pane.disposed && pane.visible && paneRoot.isConnected && paneRoot.clientHeight > 0) {
+            pane.setHistoryScrollTop?.(paneRoot.scrollTop);
+            pane.updateScrollControl?.();
           }
-        }, change => {
-          if (!pane.disposed && pane.visible && paneRoot.isConnected)
+        }, (change, layoutOptions) => {
+          if (pane.disposed || !paneRoot.isConnected) return;
+          if (pane.visible && paneRoot.clientHeight > 0) {
             withStableMessageLayout(paneRoot, change, {
-              follow: pane.state.followMessages,
-              onScrollChange: (node, beforeTop) => pane.widthAnchor?.noteProgrammaticScroll?.(node, beforeTop)
+              follow: pane.state.followMessages && !(pane.composerScroll?.collapsed),
+              allowShrinkAbsorb: layoutOptions?.allowShrinkAbsorb !== false,
+              onScrollChange: (node, beforeTop, meta) => pane.widthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta)
             });
+          } else {
+            // 侧边标签在解码期间切到隐藏态时仍必须执行 DOM 替换，避免切回后因 mermaidKey 命中而永久卡在“正在生成图表…”。
+            change();
+          }
         }, openImagePreview);
       }
     }

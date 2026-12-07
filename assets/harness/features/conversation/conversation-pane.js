@@ -4,7 +4,10 @@
 // 主会话与侧边输入区统一由 session-composer.js 按 capabilities 实例化承载；
 // 只读子智能体在视图层与命令/API 层双重拒绝写操作。
 
-import { createWidthScrollAnchor } from "../../markdown.js";
+import {
+  clearScrollShrinkBuffer, createWidthScrollAnchor, decayScrollShrinkBufferOnUserScroll,
+  getScrollShrinkBufferPx, noteScrollShrinkBaseline, settleScrollAfterContentChange, withStableMessageLayout
+} from "../../markdown.js";
 import { formatReasoningEffortLabel } from "../../display-labels.js";
 import { sessionStatusPresentation } from "../../session-status.js";
 import { button, element } from "../../ui/dom.js";
@@ -422,7 +425,9 @@ export function createSessionPanel({
     }
     const entries = [...pendingStreamItems.entries()];
     pendingStreamItems.clear();
+    const following = state.followMessages && !(callbacks.isComposerCollapsed?.() === true);
     const oldTop = messagesEl.scrollTop;
+    const shrinkBaseline = following ? noteScrollShrinkBaseline(messagesEl) : null;
     let needsFullRender = false;
     const itemCtx = { mode: paneMode, threadId: currentThreadId(), streamKeyPrefix, markdownOptions };
     for (const [key, nextItem] of entries) {
@@ -443,11 +448,14 @@ export function createSessionPanel({
       doRenderMessages(true);
       return;
     }
-    const following = state.followMessages && !(callbacks.isComposerCollapsed?.() === true);
-    if (following) messagesEl.scrollTop = messagesEl.scrollHeight;
-    widthAnchor?.noteProgrammaticScroll?.(messagesEl, oldTop);
-    state.historyScrollTop = messagesEl.scrollTop;
-    updateScrollControl();
+    const hiddenByLayout = messagesEl.clientHeight === 0 && messagesEl.scrollHeight === 0;
+    if (!hiddenByLayout) {
+      let scrollMutated = false;
+      if (following) scrollMutated = settleScrollAfterContentChange(messagesEl, shrinkBaseline, { follow: true, allowAbsorb: true });
+      widthAnchor?.noteProgrammaticScroll?.(messagesEl, oldTop, { force: scrollMutated });
+      state.historyScrollTop = messagesEl.scrollTop;
+      updateScrollControl();
+    }
   }
 
   function schedulePendingStreamItem(key, item) {
@@ -931,16 +939,25 @@ export function createSessionPanel({
     }
   }
 
-  function handleMarkdownRefresh() {
+  function handleMarkdownRefresh(refreshContainer) {
     if (disposed) return;
-    for (const cached of state.renderedItems.values()) {
-      if (cached.node?.isConnected) cached.markdownVersion = markdownRenderVersion;
-    }
-    if (visible && messagesEl?.isConnected) {
+    const runRefresh = () => {
+      if (typeof refreshContainer === "function" && messagesEl?.isConnected) refreshContainer(messagesEl);
+      for (const cached of state.renderedItems.values()) {
+        if (cached.node?.isConnected) cached.markdownVersion = markdownRenderVersion;
+      }
+    };
+    if (visible && messagesEl?.isConnected && messagesEl.clientHeight > 0) {
+      withStableMessageLayout(messagesEl, runRefresh, {
+        follow: state.followMessages && !(callbacks.isComposerCollapsed?.() === true),
+        onScrollChange: (node, beforeTop, meta) => widthAnchor?.noteProgrammaticScroll?.(node, beforeTop, meta)
+      });
       state.historyScrollTop = messagesEl.scrollTop;
       if (!state.followMessages) widthAnchor?.scheduleRefresh?.();
       updateScrollControl();
       schedulePaneHistoryLoad();
+    } else {
+      runRefresh();
     }
   }
 
@@ -955,7 +972,7 @@ export function createSessionPanel({
   });
 
   messagesEl.onscroll = () => {
-    if (disposed) return;
+    if (disposed || !visible || (messagesEl.clientHeight === 0 && messagesEl.scrollHeight === 0)) return;
     // 宽度变化触发的锚点回补会引发一次程序滚动事件；跳过本次判底与加载更早历史，避免误改 followMessages 或误触发已读。
     if (widthAnchor.consumeProgrammaticScroll(messagesEl)) {
       state.historyScrollTop = messagesEl.scrollTop;
@@ -964,6 +981,7 @@ export function createSessionPanel({
     }
     const wasFollowing = state.followMessages;
     const scrollingUp = messagesEl.scrollTop < state.historyScrollTop;
+    if (scrollingUp) decayScrollShrinkBufferOnUserScroll(messagesEl);
     state.historyScrollTop = messagesEl.scrollTop;
     const collapsed = callbacks.isComposerCollapsed?.() === true;
     state.followMessages = !collapsed && messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 100;
@@ -983,6 +1001,7 @@ export function createSessionPanel({
       if (disposed) return;
       callbacks.onBeforeScrollToBottom?.();
       state.followMessages = true;
+      clearScrollShrinkBuffer(messagesEl);
       widthAnchor.invalidate();
       const beforeTop = messagesEl.scrollTop;
       messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -1008,18 +1027,44 @@ export function createSessionPanel({
     }
   });
 
+  let lastObservedClientHeight = 0;
   if (typeof ResizeObserver === "function") {
     resizeObserver = new ResizeObserver(() => {
-      if (disposed || !visible) return;
+      // 主导航切页设置 workspace.hidden = true 时 pane.visible 仍为 true，但容器尺寸退化为 0x0；
+      // 必须跳过隐藏布局回调，防止清零既有收缩缓冲或把 historyScrollTop 覆写为 0。
+      if (disposed || !visible || !messagesEl?.isConnected || !(messagesEl.clientHeight > 0)) return;
       callbacks.onResize?.();
       // 窗口拉伸等被动宽度变化由 widthAnchor 保持原阅读正文；仅高度变化（如编辑框增高）时维持原贴底行为。
       const widthAdjusted = widthAnchor.handleResize();
-      if (!widthAdjusted && state.followMessages) {
-        const beforeTop = messagesEl.scrollTop;
-        messagesEl.scrollTop = messagesEl.scrollHeight;
-        // 二次贴底修正会产生异步 scroll 事件，传入变更前 scrollTop 仅在发生位移时武装抑制窗口，避免无位移误压 80ms 滚动。
-        widthAnchor.noteProgrammaticScroll(messagesEl, beforeTop);
+      if (!widthAdjusted) {
+        const prevHistoryTop = state.historyScrollTop;
+        const prevBuffer = getScrollShrinkBufferPx(messagesEl);
+        const nextClientHeight = messagesEl.clientHeight || 0;
+        // 视口仅增高（如输入区缩回、审批卡收起）时，贴底态旧收缩缓冲不再需要且立即清零，避免底部留白随视口上移；
+        // 其他情况仍按衰减清理已不再溢出的幽灵缓冲。
+        if (state.followMessages && prevBuffer > 0 && lastObservedClientHeight > 0 && nextClientHeight > lastObservedClientHeight + 0.5) {
+          clearScrollShrinkBuffer(messagesEl);
+        } else {
+          decayScrollShrinkBufferOnUserScroll(messagesEl);
+        }
+        const bufferChanged = getScrollShrinkBufferPx(messagesEl) !== prevBuffer;
+        const maxScrollTop = Math.max(0, messagesEl.scrollHeight - nextClientHeight);
+        const clampedToBottomBeforeCallback = Number.isFinite(prevHistoryTop)
+          && messagesEl.scrollTop < prevHistoryTop - 0.5
+          && Math.abs(messagesEl.scrollTop - maxScrollTop) <= 1;
+        if (state.followMessages && !(callbacks.isComposerCollapsed?.() === true)) {
+          const beforeTop = messagesEl.scrollTop;
+          messagesEl.scrollTop = messagesEl.scrollHeight;
+          // 浏览器在 ResizeObserver 回调前可能已同步 clamp scrollTop 到新底部并排队异步 scroll 事件；
+          // 此时 beforeTop 已等于新底部，必须按 clamp/缓冲变化强制武装抑制窗口，避免误判为用户上滑。
+          widthAnchor.noteProgrammaticScroll(messagesEl, beforeTop, { force: clampedToBottomBeforeCallback || bufferChanged });
+          state.historyScrollTop = messagesEl.scrollTop;
+        } else if (bufferChanged) {
+          widthAnchor.noteProgrammaticScroll(messagesEl, messagesEl.scrollTop, { force: true });
+          state.historyScrollTop = messagesEl.scrollTop;
+        }
       }
+      if (messagesEl.clientHeight > 0) lastObservedClientHeight = messagesEl.clientHeight;
       composerController?.onResize?.();
       updateScrollControl();
       schedulePaneHistoryLoad();
@@ -1053,6 +1098,8 @@ export function createSessionPanel({
 
   function resetPaneTransientFields({ clearVersions = true } = {}) {
     clearPendingStreamItems();
+    clearScrollShrinkBuffer(messagesEl);
+    lastObservedClientHeight = messagesEl?.isConnected && messagesEl.clientHeight > 0 ? messagesEl.clientHeight : 0;
     if (messageFrame != null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(messageFrame);
       messageFrame = null;
@@ -2053,6 +2100,7 @@ export function createSessionPanel({
         visible = false;
         dataController.stopPolling();
         clearPendingStreamItems();
+        clearScrollShrinkBuffer(messagesEl);
         if (messageFrame != null && typeof cancelAnimationFrame === "function") {
           cancelAnimationFrame(messageFrame);
           messageFrame = null;
@@ -2077,21 +2125,24 @@ export function createSessionPanel({
       seedStreamPacerFromTurns(state.turns, streamKeyPrefix);
       composerController?.onVisible?.();
       doRenderMessages(state.pendingScrollKeep);
-      const beforeTop = messagesEl.scrollTop;
-      if (state.followMessages) {
-        messagesEl.scrollTop = messagesEl.scrollHeight;
-      } else {
-        const anchorNode = restoreAnchor?.key ? state.renderedItems.get(restoreAnchor.key)?.node : null;
-        if (anchorNode?.isConnected && anchorNode.getBoundingClientRect().height) {
-          messagesEl.scrollTop += anchorNode.getBoundingClientRect().top - messagesEl.getBoundingClientRect().top - restoreAnchor.offset;
-        } else if (savedScrollTop > 0) {
-          messagesEl.scrollTop = savedScrollTop;
+      if (!(messagesEl.clientHeight === 0 && messagesEl.scrollHeight === 0)) {
+        const beforeTop = messagesEl.scrollTop;
+        if (state.followMessages) {
+          messagesEl.scrollTop = messagesEl.scrollHeight;
+        } else {
+          const anchorNode = restoreAnchor?.key ? state.renderedItems.get(restoreAnchor.key)?.node : null;
+          if (anchorNode?.isConnected && anchorNode.getBoundingClientRect().height) {
+            messagesEl.scrollTop += anchorNode.getBoundingClientRect().top - messagesEl.getBoundingClientRect().top - restoreAnchor.offset;
+          } else if (savedScrollTop > 0) {
+            messagesEl.scrollTop = savedScrollTop;
+          }
         }
+        state.savedAnchor = null;
+        widthAnchor.noteProgrammaticScroll(messagesEl, beforeTop);
+        state.historyScrollTop = messagesEl.scrollTop;
+        if (messagesEl.clientHeight > 0) lastObservedClientHeight = messagesEl.clientHeight;
+        updateScrollControl();
       }
-      state.savedAnchor = null;
-      widthAnchor.noteProgrammaticScroll(messagesEl, beforeTop);
-      state.historyScrollTop = messagesEl.scrollTop;
-      updateScrollControl();
       syncPresence();
       syncTabState(true);
       if (opened && !dataController.isEnded() && capabilities.poll) {
@@ -2117,6 +2168,7 @@ export function createSessionPanel({
       if (typeof abortMessageImageRefreshes === "function") abortMessageImageRefreshes({ pane });
       dataController.dispose();
       clearPendingStreamItems();
+      clearScrollShrinkBuffer(messagesEl);
       if (messageFrame != null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(messageFrame);
         messageFrame = null;

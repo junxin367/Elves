@@ -342,9 +342,9 @@ export function refitAllSidePaneMenus() {
   }
 }
 
-export function notifySidePanesMarkdownRefresh() {
+export function notifySidePanesMarkdownRefresh(refreshContainer) {
   for (const pane of sidePanes) {
-    if (!pane.disposed) invokePaneSafely(pane, "markdown.refresh", p => p.handleMarkdownRefresh?.());
+    if (!pane.disposed) invokePaneSafely(pane, "markdown.refresh", p => p.handleMarkdownRefresh?.(refreshContainer));
   }
 }
 

@@ -1,5 +1,8 @@
 // 会话正文视图：调度并渲染消息列表、恢复已暂存的正文；滚动、跟随与分页按钮等视图状态在 history-state.js，正文暂存在 transcript.js，加载占位在 history.js。
 
+import {
+  clearScrollShrinkBuffer, noteScrollShrinkBaseline, settleScrollAfterContentChange
+} from "../../markdown.js";
 import { renderMessageActions } from "../../message-actions.js";
 import { visibleTaskTurn } from "../../background-tasks.js";
 import { copyText } from "../../ui/clipboard.js";
@@ -102,6 +105,8 @@ function flushPendingStreamItems() {
   if (!root) return;
   const bottom = mainState.followMessages && !composerScroll?.collapsed;
   const oldTop = root.scrollTop;
+  const shrinkBaseline = bottom && typeof noteScrollShrinkBaseline === "function"
+    ? noteScrollShrinkBaseline(root) : null;
   let needsFullRender = false;
   for (const [key, nextItem] of entries) {
     const cached = mainState.renderedItems.get(key);
@@ -121,10 +126,18 @@ function flushPendingStreamItems() {
     renderMessages();
     return;
   }
-  if (bottom) root.scrollTop = root.scrollHeight;
-  if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop);
-  getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
-  updateScrollControl();
+  const hiddenByLayout = root.clientHeight === 0 && root.scrollHeight === 0;
+  if (!hiddenByLayout) {
+    let scrollMutated = false;
+    if (bottom) {
+      if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
+        scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, { follow: true, allowAbsorb: true });
+      } else root.scrollTop = root.scrollHeight;
+    }
+    if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
+    getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
+    updateScrollControl();
+  }
 }
 
 // 纯流式 delta 快路径：已挂载条目直接喂给 StreamTextPacer 或原位刷新单节点，不置位 messageFrame，
@@ -198,6 +211,8 @@ export function flushStreamingTick(dirtyKeys) {
   const mainState = readMainSessionState();
   const bottom = mainState.followMessages && !composerScroll?.collapsed;
   const oldTop = root.scrollTop;
+  const shrinkBaseline = bottom && typeof noteScrollShrinkBaseline === "function"
+    ? noteScrollShrinkBaseline(root) : null;
   let needsFullRender = false;
   for (const key of dirtyKeys) {
     const cached = mainState.renderedItems.get(key);
@@ -229,10 +244,18 @@ export function flushStreamingTick(dirtyKeys) {
     renderMessages();
     return;
   }
-  if (bottom) root.scrollTop = root.scrollHeight;
-  if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop);
-  getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
-  updateScrollControl();
+  const hiddenByLayout = root.clientHeight === 0 && root.scrollHeight === 0;
+  if (!hiddenByLayout) {
+    let scrollMutated = false;
+    if (bottom) {
+      if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
+        scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, { follow: true, allowAbsorb: true });
+      } else root.scrollTop = root.scrollHeight;
+    }
+    if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
+    getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
+    updateScrollControl();
+  }
 }
 export function flushStreamingTickFor(pane, dirtyKeys) {
   if (!pane || pane.disposed || !pane.visible || !Array.isArray(dirtyKeys) || !dirtyKeys.length) return;
@@ -245,6 +268,8 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
   const prefix = pane.streamKeyPrefix || "";
   const bottom = pane.followMessages && !(pane.isComposerCollapsed?.() === true);
   const oldTop = root.scrollTop;
+  const shrinkBaseline = bottom && typeof noteScrollShrinkBaseline === "function"
+    ? noteScrollShrinkBaseline(root) : null;
   const itemCtx = {
     mode: pane.mode,
     threadId: pane.threadId,
@@ -281,10 +306,18 @@ export function flushStreamingTickFor(pane, dirtyKeys) {
     pane.renderMessages?.();
     return;
   }
-  if (bottom) root.scrollTop = root.scrollHeight;
-  pane.widthAnchor?.noteProgrammaticScroll?.(root, oldTop);
-  pane.setHistoryScrollTop?.(root.scrollTop);
-  pane.updateScrollControl?.();
+  const hiddenByLayout = root.clientHeight === 0 && root.scrollHeight === 0;
+  if (!hiddenByLayout) {
+    let scrollMutated = false;
+    if (bottom) {
+      if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
+        scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, { follow: true, allowAbsorb: true });
+      } else root.scrollTop = root.scrollHeight;
+    }
+    pane.widthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
+    pane.setHistoryScrollTop?.(root.scrollTop);
+    pane.updateScrollControl?.();
+  }
 }
 
 export function scheduleStreamItemUpdateFor(pane, turnId, item) {
@@ -378,6 +411,10 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const activeCreating = pane ? (pane.creating === true) : (mainState.creating === true);
   const bottom = activeFollow && !(pane ? (pane.isComposerCollapsed?.() === true) : Boolean(composerScroll?.collapsed));
   const oldHeight = root.scrollHeight, oldTop = root.scrollTop;
+  const shrinkBaseline = keepScroll && bottom && typeof noteScrollShrinkBaseline === "function"
+    ? noteScrollShrinkBaseline(root) : null;
+  const prevOpenActivities = keepScroll && bottom && typeof root.querySelectorAll === "function"
+    ? [...root.querySelectorAll(".activity-group[open]")] : [];
   const anchor = !keepScroll || !bottom ? visibleMessageAnchor(root) : null;
   const children = [], itemKeys = new Set(), turnKeys = new Set(), activityKeys = new Set();
   const relatedViewKind = useMainOrigin ? (relatedSessionView?.kind || "") : pane.mode;
@@ -746,24 +783,40 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   syncActivityTimer();
   if (pane) pane.syncHistoryButtons?.();
   else syncHistoryButtons();
-  if (keepScroll && bottom) root.scrollTop = root.scrollHeight;
-  else {
-    const node = anchor?.key ? activeRenderedItems.get(anchor.key)?.node : anchor?.node;
-    if (node?.isConnected && node.getBoundingClientRect().height)
-      root.scrollTop += node.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
-    else if (!keepScroll) root.scrollTop = oldTop + root.scrollHeight - oldHeight;
+  const activityAutoCollapsed = prevOpenActivities.some(node => node?.isConnected && !node.open);
+  const hiddenByLayout = root.clientHeight === 0 && root.scrollHeight === 0;
+  if ((!sorted.length || !keepScroll || !bottom || activityAutoCollapsed)
+      && typeof clearScrollShrinkBuffer === "function") {
+    clearScrollShrinkBuffer(root);
   }
-  activeWidthAnchor?.noteProgrammaticScroll?.(root, oldTop);
-  if (pane) {
-    pane.setHistoryScrollTop?.(root.scrollTop);
-    if (!activeFollow) activeWidthAnchor?.scheduleRefresh?.();
-    pane.updateScrollControl?.();
-    pane.scheduleHistoryLoad?.();
-  } else {
-    getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
-    if (!activeFollow) activeWidthAnchor?.scheduleRefresh();
-    updateScrollControl();
-    scheduleHistoryLoad();
+  if (!hiddenByLayout) {
+    let scrollMutated = false;
+    if (keepScroll && bottom) {
+      if (typeof settleScrollAfterContentChange === "function" && shrinkBaseline) {
+        scrollMutated = settleScrollAfterContentChange(root, shrinkBaseline, {
+          follow: true,
+          allowAbsorb: sorted.length > 0 && !activityAutoCollapsed
+        });
+      } else root.scrollTop = root.scrollHeight;
+    }
+    else {
+      const node = anchor?.key ? activeRenderedItems.get(anchor.key)?.node : anchor?.node;
+      if (node?.isConnected && node.getBoundingClientRect().height)
+        root.scrollTop += node.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
+      else if (!keepScroll) root.scrollTop = oldTop + root.scrollHeight - oldHeight;
+    }
+    activeWidthAnchor?.noteProgrammaticScroll?.(root, oldTop, { force: scrollMutated });
+    if (pane) {
+      pane.setHistoryScrollTop?.(root.scrollTop);
+      if (!activeFollow) activeWidthAnchor?.scheduleRefresh?.();
+      pane.updateScrollControl?.();
+      pane.scheduleHistoryLoad?.();
+    } else {
+      getMainConversationPane()?.setHistoryScrollTop?.(root.scrollTop);
+      if (!activeFollow) activeWidthAnchor?.scheduleRefresh();
+      updateScrollControl();
+      scheduleHistoryLoad();
+    }
   }
   if (typeof resolvePendingFileReferencesInRoot === "function") {
     resolvePendingFileReferencesInRoot(root, pane?.markdownOptions || null);
@@ -868,15 +921,18 @@ export function restoreTranscript(id) {
     renderMessages();
     const root = mainPane?.refs?.messages || $("#messages");
     if (root) {
-      const beforeTop = root.scrollTop;
-      root.scrollTop = liveStore.followMessages ? root.scrollHeight : liveStore.scrollTop || 0;
-      const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
-      const anchor = liveStore.anchor && activeRendered.get(liveStore.anchor.key)?.node;
-      if (!liveStore.followMessages && anchor?.isConnected)
-        root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - liveStore.anchor.offset;
-      if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
-      mainPane?.setHistoryScrollTop?.(root.scrollTop);
-      if (!liveStore.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
+      if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
+      if (!(root.clientHeight === 0 && root.scrollHeight === 0)) {
+        const beforeTop = root.scrollTop;
+        root.scrollTop = liveStore.followMessages ? root.scrollHeight : liveStore.scrollTop || 0;
+        const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
+        const anchor = liveStore.anchor && activeRendered.get(liveStore.anchor.key)?.node;
+        if (!liveStore.followMessages && anchor?.isConnected)
+          root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - liveStore.anchor.offset;
+        if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
+        mainPane?.setHistoryScrollTop?.(root.scrollTop);
+        if (!liveStore.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
+      }
     }
     return snapshot;
   }
@@ -932,15 +988,18 @@ export function restoreTranscript(id) {
   renderMessages();
   const root = mainPane?.refs?.messages || $("#messages");
   if (root) {
-    const beforeTop = root.scrollTop;
-    root.scrollTop = cached.followMessages ? root.scrollHeight : cached.scrollTop || 0;
-    const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
-    const anchor = cached.anchor && activeRendered.get(cached.anchor.key)?.node;
-    if (!cached.followMessages && anchor?.isConnected)
-      root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - cached.anchor.offset;
-    if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
-    mainPane?.setHistoryScrollTop?.(root.scrollTop);
-    if (!cached.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
+    if (typeof clearScrollShrinkBuffer === "function") clearScrollShrinkBuffer(root);
+    if (!(root.clientHeight === 0 && root.scrollHeight === 0)) {
+      const beforeTop = root.scrollTop;
+      root.scrollTop = cached.followMessages ? root.scrollHeight : cached.scrollTop || 0;
+      const activeRendered = mainPane?.state?.renderedItems || readMainSessionState().renderedItems;
+      const anchor = cached.anchor && activeRendered.get(cached.anchor.key)?.node;
+      if (!cached.followMessages && anchor?.isConnected)
+        root.scrollTop += anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - cached.anchor.offset;
+      if (typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.noteProgrammaticScroll?.(root, beforeTop);
+      mainPane?.setHistoryScrollTop?.(root.scrollTop);
+      if (!cached.followMessages && typeof messagesWidthAnchor !== "undefined") messagesWidthAnchor?.scheduleRefresh();
+    }
   }
   return cached;
 }
