@@ -41524,6 +41524,16 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   assert.ok(timeEl?.title, "消息相对时间戳须继续保留完整时间 title");
 });
 
+test("消息操作栏图标间与图标到日期可见净距视觉对齐（桌面与移动端统一由按钮宽变量联动）", async () => {
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(styleCss, /\.message-actions\{--message-action-button-width:26px;display:flex;align-items:center;gap:0;/);
+  assert.match(styleCss, /\.message-action-button\{display:grid;place-items:center;width:var\(--message-action-button-width\);height:var\(--control-inline-size\);padding:0;border:0;/);
+  assert.match(styleCss, /\.message-action-button \.ui-icon\{width:16px;height:16px\}/);
+  assert.match(styleCss, /\.message-action-button\+\.message-time\{margin-left:calc\(\(var\(--message-action-button-width\) - 16px\)\/2 \+ 2px\)\}/);
+  assert.match(styleCss, /\.user-message-action>\.message-time:not\(:last-child\)\{margin-right:calc\(\(var\(--message-action-button-width\) - 16px\)\/2 \+ 2px\)\}/);
+  assert.match(styleCss, /@media\(hover:none\),\(pointer:coarse\),\(max-width:760px\)\{\.message-actions\{--message-action-button-width:28px\}\}/);
+});
+
 test("折叠过程行方案 A：420ms 停留尾帧合并、320ms 空窗防抖、同项思考直通、终态零延迟与柔和淡换", async () => {
   const source = await loadHarnessAppSource();
   const [styleCss, iconsJs] = await Promise.all([

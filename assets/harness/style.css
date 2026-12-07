@@ -2195,7 +2195,12 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 未作答题目沿用弱化颜色，与已回答内容区分。 */
 .user-reply-answer.unanswered{color:color-mix(in srgb,currentColor 72%,transparent);font-style:italic}
 .message-action-space{min-height:26px;width:100%}
-.message-actions{display:flex;align-items:center;gap:6px;min-height:26px;color:var(--muted);font-size:.78571rem}
+/* 用户要求消息操作栏相邻图标的可见图形净距视觉对齐“图标到日期”的净距（以原图标到日期的紧凑间距为基准：桌面 ~14px / 移动 ~16px）：
+ * 按钮内 16px SVG 图标（viewBox 24x24、stroke-width 1.6）单侧画布留白约 2px；
+ * 将容器设为 gap:0，按钮宽按 --message-action-button-width（桌面 26px / 移动 28px，高度维持 --control-inline-size 保证触控区），
+ * 使相邻两图标可见净距为 (按钮宽 - 16px) + 4px；紧邻按钮一侧的 .message-time 补齐单侧留白 (按钮宽 - 16px)/2 + 2px（桌面 7px / 移动 8px），
+ * 使助手回复（图标→图标→日期）与用户消息（日期→图标→图标）两侧净距均对齐，且无按钮时日期不带多余边距。须与下方移动端断点及 icons.js 16px 规格同步维护。 */
+.message-actions{--message-action-button-width:26px;display:flex;align-items:center;gap:0;min-height:26px;color:var(--muted);font-size:.78571rem}
 .user-message-action{justify-content:flex-end;opacity:0;transition:opacity var(--duration-control)}
 /* 用户要求全库统一焦点治理（UI-003 扩展）：悬停消息操作栏与回复 ⋯ 按钮仅在悬停、菜单展开或键盘导航态 :focus-visible 下保持可见，
    避免鼠标点完「复制」/「编辑」移开鼠标后仍因 :focus-within 滞留不消失；含 :has() 规则单独成块，兼容旧版 Android WebView。 */
@@ -2204,7 +2209,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .agent-message>.message-action-space .message-time{opacity:0;transition:opacity var(--duration-control)}
 .agent-message:hover>.message-action-space .message-time{opacity:1}
 :root:not([data-input-modality=pointer]) .agent-message:has(:focus-visible)>.message-action-space .message-time{opacity:1}
-.message-action-button{display:grid;place-items:center;width:var(--control-inline-size);height:var(--control-inline-size);padding:0;border:0;color:var(--muted);border-radius:6px}
+.message-action-button{display:grid;place-items:center;width:var(--message-action-button-width);height:var(--control-inline-size);padding:0;border:0;color:var(--muted);border-radius:6px}
 .message-action-button:hover{color:var(--text)}
 .message-action-button .ui-icon{width:16px;height:16px}
 /* 用户要求回复悬停后显示 ⋯；键盘焦点（仅非 pointer 模态）及已打开菜单保持可见，触屏始终可操作。 */
@@ -2239,6 +2244,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .message-editor:focus-within{outline:1px solid var(--line)}
 @media(max-width:760px){.message-editor-actions>button{min-height:32px}}
 .message-time{white-space:nowrap}
+.message-action-button+.message-time{margin-left:calc((var(--message-action-button-width) - 16px)/2 + 2px)}
+.user-message-action>.message-time:not(:last-child){margin-right:calc((var(--message-action-button-width) - 16px)/2 + 2px)}
+@media(hover:none),(pointer:coarse),(max-width:760px){.message-actions{--message-action-button-width:28px}}
 @media(hover:none),(max-width:760px){.message-action-space,.message-actions{min-height:var(--control-inline-size)}.user-message{padding-bottom:14px}.user-message-action,.agent-message>.message-action-space .message-time{opacity:1}}
 .edited-files-card{width:100%;min-width:0;margin:0 0 20px;border:1px solid var(--line);border-radius:12px;background:var(--side);overflow:hidden;font-size:1rem}
 .edited-files-heading{display:flex;align-items:center;gap:12px;padding:12px 14px;font-weight:600;line-height:1.5}
