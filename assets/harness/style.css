@@ -4206,12 +4206,13 @@ body{font-weight:var(--ui-font-weight,400)}
 .mcp-form-required{color:var(--danger-text,var(--danger))}
 .mcp-form-hint{font-size:var(--menu-description-font-size,11px);color:var(--muted)}
 .mcp-input-mono{font-family:var(--code-font-family,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace)}
-/* 预留 18px 校验错误槽，校验切换 0px 跳动 */
+/* 上方字段预留 18px 校验错误槽；底部校验与提交错误槽按需挂载，无错误时不驻留 DOM 或占位 */
 .mcp-field-error{min-height:18px;font-size:var(--menu-description-font-size,11px);line-height:18px;color:var(--danger-text,var(--danger))}
 .mcp-modal-submit-error{margin-top:2px}
 .mcp-transport-panel{display:flex;flex-direction:column;gap:8px}
 .mcp-kv-section{display:flex;flex-direction:column;gap:8px;margin-top:2px}
 .mcp-kv-list{display:flex;flex-direction:column;gap:8px}
+.mcp-kv-list:empty,.mcp-kv-list[hidden]{display:none}
 .mcp-kv-row{display:flex;align-items:center;gap:6px}
 .mcp-kv-key{flex:0 0 38%;min-width:0}
 .mcp-kv-val{flex:1 1 auto;min-width:0}

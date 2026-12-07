@@ -17,6 +17,7 @@ import {
   parseArgsText,
   validateMcpDraft,
 } from "../assets/harness/features/settings/mcp-header-model.js";
+import { openMcpEditModal, openMcpImportModal } from "../assets/harness/features/settings/mcp-modals.js";
 
 const LOCAL_3 = [
   { id: "codex:local", backend: "codex", name: "Codex", distribution: "", isWsl: false, available: true },
@@ -110,4 +111,231 @@ test("筛选计数与表单校验", () => {
     { mode: "create", existingIds: new Set() },
   );
   assert.equal(ok.valid, true);
+});
+
+function createModalTestDom() {
+  class MiniElement {
+    constructor(tagName) {
+      this.tagName = String(tagName).toUpperCase();
+      this.children = [];
+      this.parentElement = null;
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.dataset = {};
+      this.style = { setProperty() {}, removeProperty() {} };
+      this._className = "";
+      this.textContent = "";
+      this.innerHTML = "";
+      this.value = "";
+      this.hidden = false;
+      this.disabled = false;
+      this.open = false;
+      this.returnValue = "";
+      this.classList = {
+        add: (...tokens) => {
+          const set = new Set(this._className.split(/\s+/).filter(Boolean));
+          for (const token of tokens) if (token) set.add(token);
+          this._className = [...set].join(" ");
+        },
+        remove: (...tokens) => {
+          const drop = new Set(tokens);
+          this._className = this._className.split(/\s+/).filter(t => t && !drop.has(t)).join(" ");
+        },
+        contains: token => this._className.split(/\s+/).includes(token),
+        toggle: (token, force) => {
+          const has = this.classList.contains(token);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.classList.add(token);
+          else this.classList.remove(token);
+          return next;
+        },
+      };
+    }
+    get className() { return this._className; }
+    set className(v) { this._className = String(v ?? ""); }
+    get childElementCount() { return this.children.length; }
+    get firstElementChild() { return this.children[0] || null; }
+    get lastElementChild() { return this.children[this.children.length - 1] || null; }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === body) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    append(...nodes) {
+      for (const node of nodes) {
+        if (!node) continue;
+        if (node.parentElement) node.remove();
+        node.parentElement = this;
+        this.children.push(node);
+      }
+    }
+    replaceChildren(...nodes) {
+      for (const child of this.children) child.parentElement = null;
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const list = this.parentElement.children;
+      const idx = list.indexOf(this);
+      if (idx >= 0) list.splice(idx, 1);
+      this.parentElement = null;
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    removeEventListener(type, fn) {
+      const list = this.listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    }
+    dispatch(type, extra = {}) {
+      const event = { target: this, preventDefault() {}, ...extra };
+      for (const fn of [...(this.listeners.get(type) || [])]) fn(event);
+    }
+    focus() { doc.activeElement = this; }
+    scrollIntoView() {}
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (matches(cur, selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    querySelectorAll(selector) {
+      const out = [];
+      const walk = node => {
+        for (const child of node.children) {
+          if (matches(child, selector)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    showModal() { this.open = true; }
+    close(val = "") {
+      this.returnValue = val;
+      this.open = false;
+      this.dispatch("close");
+    }
+  }
+  function matches(node, selector) {
+    return selector.split(",").some(raw => {
+      const s = raw.trim();
+      if (!s) return false;
+      if (s === "dialog[open]") return node.tagName === "DIALOG" && node.open;
+      if (s === "[aria-invalid='true']") return node.getAttribute("aria-invalid") === "true";
+      if (s.startsWith(".")) return s.slice(1).split(".").every(cls => node.classList.contains(cls));
+      return node.tagName.toLowerCase() === s.toLowerCase();
+    });
+  }
+  const body = new MiniElement("body");
+  const doc = {
+    body,
+    activeElement: body,
+    createElement: tag => new MiniElement(tag),
+    querySelector: sel => body.querySelector(sel),
+    querySelectorAll: sel => body.querySelectorAll(sel),
+  };
+  const win = { addEventListener() {}, removeEventListener() {} };
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = doc;
+  globalThis.window = win;
+  return () => {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  };
+}
+
+test("MCP 编辑与导入弹窗默认不渲染底部 2 个空错误占位元素，报错按需挂载且清除后移除", async () => {
+  const restore = createModalTestDom();
+  try {
+    let failNextSave = true;
+    const modal = openMcpEditModal({
+      mode: "update",
+      server: { id: "context7", transport: "stdio", command: "npx", args: ["-y", "context7"], env: {} },
+      instances: LOCAL_3,
+      existingIds: new Set(["context7"]),
+      onSave: async () => {
+        if (failNextSave) throw new Error("保存冲突，请重试");
+      },
+    });
+
+    // 1. 底部无空提交错误槽，且 stdioPanel 末项 envSection 无空校验错误槽、空 KV 列表默认隐藏
+    assert.equal(modal.body.querySelectorAll(".mcp-modal-submit-error").length, 0);
+    const kvSections = modal.body.querySelectorAll(".mcp-kv-section");
+    assert.equal(kvSections.length, 2);
+    for (const section of kvSections) {
+      assert.equal(section.querySelectorAll(".mcp-field-error").length, 0);
+      assert.equal(section.querySelector(".mcp-kv-list").hidden, true);
+    }
+
+    // 2. 触发环境变量键名缺失错误：仅在 envSection 底部挂载错误，输入修正后移除
+    const addEnvBtn = kvSections[0].querySelector("button");
+    addEnvBtn.dispatch("click");
+    assert.equal(kvSections[0].querySelector(".mcp-kv-list").hidden, false);
+    const valInput = kvSections[0].querySelector(".mcp-kv-val");
+    valInput.value = "secret";
+    valInput.dispatch("input");
+
+    const saveBtn = modal.foot.children[1];
+    saveBtn.dispatch("click");
+    await Promise.resolve();
+    const envErrors = kvSections[0].querySelectorAll(".mcp-field-error");
+    assert.equal(envErrors.length, 1);
+    assert.match(envErrors[0].textContent, /未填写键名/);
+
+    const keyInput = kvSections[0].querySelector(".mcp-kv-key");
+    keyInput.value = "API_KEY";
+    keyInput.dispatch("input");
+    assert.equal(kvSections[0].querySelectorAll(".mcp-field-error").length, 0);
+
+    // 3. 触发保存失败：底部按需挂载 mcp-modal-submit-error，修正输入后移除
+    saveBtn.dispatch("click");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const submitErrors = modal.body.querySelectorAll(".mcp-modal-submit-error");
+    assert.equal(submitErrors.length, 1);
+    assert.match(submitErrors[0].textContent, /保存冲突/);
+
+    keyInput.value = "API_KEY_2";
+    keyInput.dispatch("input");
+    assert.equal(modal.body.querySelectorAll(".mcp-modal-submit-error").length, 0);
+    modal.close("test");
+
+    // 4. 从实例导入弹窗默认也不挂空错误槽，导入失败时按需挂载
+    const importModal = openMcpImportModal({
+      discovered: [{ id: "figma", transport: "http", sources: ["codex:local"], sourceInstanceId: "codex:local" }],
+      instances: LOCAL_3,
+      onImport: async () => { throw new Error("导入失败测试"); },
+    });
+    assert.equal(importModal.body.querySelectorAll(".mcp-modal-submit-error").length, 0);
+    const importBtn = importModal.foot.querySelector(".ui-button--primary");
+    importBtn.dispatch("click");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(importModal.body.querySelectorAll(".mcp-modal-submit-error").length, 1);
+    assert.match(importModal.body.querySelector(".mcp-modal-submit-error").textContent, /导入失败测试/);
+    importModal.close("test");
+  } finally {
+    restore();
+  }
 });

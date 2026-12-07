@@ -26,6 +26,25 @@ function createReservedError() {
   return node;
 }
 
+// 用户要求：去除 Skill 弹窗底部多出来的 2 个空错误占位元素（SKILL.md 正文校验槽与表单提交错误槽），
+// 无错误时不得在底部常驻空 DOM 或产生额外留白；仅在触发校验、读取或提交错误时按需挂载显示，清除后立即移除。
+function createDynamicError(extraClass = "") {
+  const node = createReservedError();
+  if (extraClass) node.classList.add(extraClass);
+  return node;
+}
+
+function setDynamicError(container, errorEl, message, { scrollIntoView = false } = {}) {
+  const text = String(message || "");
+  errorEl.textContent = text;
+  if (text) {
+    if (errorEl.parentElement !== container) container.append(errorEl);
+    if (scrollIntoView) errorEl.scrollIntoView?.({ block: "nearest" });
+  } else {
+    errorEl.remove();
+  }
+}
+
 function setFieldError(inputEl, errorEl, message) {
   errorEl.textContent = message || "";
   if (inputEl) {
@@ -57,7 +76,8 @@ function createFieldSlot({ label, required = false, hint = "", control, errorNod
 }
 
 /**
- * 打开新增或编辑统一 Skill 弹窗（遵循 DESIGN.md：表单弹窗禁点遮罩关闭、未保存关闭二次确认、18px 预留错误槽）。
+ * 打开新增或编辑统一 Skill 弹窗（遵循 DESIGN.md：表单弹窗禁点遮罩关闭、未保存关闭二次确认；
+ * 上方字段保留 18px 预留错误槽，底部正文校验与表单提交错误按需挂载以避免空占位留白）。
  */
 export function openSkillEditModal({
   mode = "create",
@@ -129,8 +149,8 @@ export function openSkillEditModal({
     },
   });
 
-  const formError = createReservedError();
-  formError.classList.add("mcp-modal-submit-error");
+  const formError = createDynamicError("mcp-modal-submit-error");
+  const setFormError = (message, opts) => setDynamicError(modal.body, formError, message, opts);
 
   const idError = createReservedError();
   const idInput = bindInputValue(createTextInput({
@@ -144,6 +164,7 @@ export function openSkillEditModal({
   }), value => {
     draft.id = value;
     clearFieldError(idInput, idError);
+    setFormError("");
   });
 
   const nameError = createReservedError();
@@ -156,6 +177,7 @@ export function openSkillEditModal({
   }), value => {
     draft.name = value;
     clearFieldError(nameInput, nameError);
+    setFormError("");
   });
 
   const descError = createReservedError();
@@ -168,12 +190,20 @@ export function openSkillEditModal({
   }), value => {
     draft.description = value;
     clearFieldError(descInput, descError);
+    setFormError("");
   });
 
   const extraFilesNotice = element("div", "skill-extra-files-hint");
   extraFilesNotice.hidden = true;
 
-  const bodyError = createReservedError();
+  const bodyError = createDynamicError();
+  let bodyField = null;
+  const setBodyError = message => {
+    const text = String(message || "");
+    if (text) bodyInput.setAttribute("aria-invalid", "true");
+    else bodyInput.removeAttribute("aria-invalid");
+    if (bodyField) setDynamicError(bodyField, bodyError, text, { scrollIntoView: Boolean(text) });
+  };
   const bodyInput = bindInputValue(createTextarea({
     value: draft.body,
     placeholder: isEdit ? "正在读取 SKILL.md 正文…" : "# 技能说明\n\n填写执行步骤、约束与示例…",
@@ -185,7 +215,8 @@ export function openSkillEditModal({
     className: "skill-body-textarea",
   }), value => {
     draft.body = value;
-    clearFieldError(bodyInput, bodyError);
+    setBodyError("");
+    setFormError("");
   });
 
   const topGrid = element("div", "skill-modal-meta-grid");
@@ -205,6 +236,13 @@ export function openSkillEditModal({
     }),
   );
 
+  bodyField = createFieldSlot({
+    label: "SKILL.md 正文",
+    required: true,
+    hint: "支持 Markdown，保存时自动维护 YAML frontmatter",
+    control: bodyInput,
+  });
+
   modal.body.append(
     topGrid,
     createFieldSlot({
@@ -214,13 +252,7 @@ export function openSkillEditModal({
       errorNode: descError,
     }),
     extraFilesNotice,
-    createFieldSlot({
-      label: "SKILL.md 正文",
-      required: true,
-      hint: "支持 Markdown，保存时自动维护 YAML frontmatter",
-      control: bodyInput,
-      errorNode: bodyError,
-    }),
+    bodyField,
   );
 
   if (!isEdit && instances.length > 0) {
@@ -255,8 +287,6 @@ export function openSkillEditModal({
     modal.body.append(targetSection);
   }
 
-  modal.body.append(formError);
-
   const cancelBtn = createButton({
     label: "取消",
     variant: "secondary",
@@ -274,7 +304,7 @@ export function openSkillEditModal({
       setFieldError(idInput, idError, check.errors.id);
       setFieldError(nameInput, nameError, check.errors.name);
       setFieldError(descInput, descError, check.errors.description);
-      setFieldError(bodyInput, bodyError, check.errors.body);
+      setBodyError(check.errors.body);
       if (!check.valid) {
         modal.body.querySelector("[aria-invalid='true']")?.focus();
         return;
@@ -288,7 +318,7 @@ export function openSkillEditModal({
       };
 
       saving = true;
-      formError.textContent = "";
+      setFormError("");
       cancelBtn.disabled = true;
       setButtonLoading(saveBtn, true, { busyLabel: isEdit ? "正在保存" : "正在添加" });
       try {
@@ -300,7 +330,7 @@ export function openSkillEditModal({
         forceClosing = true;
         modal.close("saved");
       } catch (error) {
-        formError.textContent = error?.message || "保存失败，请核对后重试";
+        setFormError(error?.message || "保存失败，请核对后重试", { scrollIntoView: true });
       } finally {
         saving = false;
         cancelBtn.disabled = false;
@@ -353,7 +383,7 @@ export function openSkillEditModal({
         loadingDetail = false;
         detailError = error?.message || "无法读取该 Skill 的 SKILL.md 内容";
         bodyInput.placeholder = detailError;
-        formError.textContent = detailError;
+        setFormError(detailError, { scrollIntoView: true });
       });
   }
 
@@ -388,8 +418,8 @@ export function openSkillImportModal({
     canClose: () => !importing,
   });
 
-  const errorNode = createReservedError();
-  errorNode.classList.add("mcp-modal-submit-error");
+  const errorNode = createDynamicError("mcp-modal-submit-error");
+  const setImportError = (message, opts) => setDynamicError(modal.body, errorNode, message, opts);
 
   const listWrap = element("div", "mcp-import-list");
   if (!discovered.length) {
@@ -446,7 +476,7 @@ export function openSkillImportModal({
     }
   }
 
-  modal.body.append(listWrap, errorNode);
+  modal.body.append(listWrap);
 
   const cancelBtn = createButton({
     label: "关闭",
@@ -462,7 +492,7 @@ export function openSkillImportModal({
     onClick: async () => {
       if (importing || selected.size === 0) return;
       importing = true;
-      errorNode.textContent = "";
+      setImportError("");
       cancelBtn.disabled = true;
       setButtonLoading(importBtn, true, { busyLabel: "正在导入" });
       try {
@@ -473,7 +503,7 @@ export function openSkillImportModal({
         await onImport(items);
         modal.close("imported");
       } catch (error) {
-        errorNode.textContent = error?.message || "导入失败，请重试";
+        setImportError(error?.message || "导入失败，请重试", { scrollIntoView: true });
       } finally {
         importing = false;
         cancelBtn.disabled = false;
@@ -557,6 +587,8 @@ export function openSkillDetailModal({
   function render() {
     pathsBox.replaceChildren();
     filesBox.replaceChildren();
+    pathsBox.hidden = true;
+    filesBox.hidden = true;
     if (loading) {
       codePre.textContent = "正在读取 SKILL.md 与目录文件清单…";
       copyBtn.disabled = true;
@@ -624,6 +656,8 @@ export function openSkillDetailModal({
       }
       filesBox.append(list);
     }
+    pathsBox.hidden = !pathsBox.childElementCount;
+    filesBox.hidden = !filesBox.childElementCount;
     codePre.textContent = detail?.skillMd || "（无内容）";
     copyBtn.disabled = !detail?.skillMd;
   }

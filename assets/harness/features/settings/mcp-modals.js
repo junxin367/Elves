@@ -45,8 +45,28 @@ function createFieldSlot({ label, required = false, hint = "", control, errorNod
 
 function createReservedError() {
   const node = element("div", "mcp-field-error");
+  node.setAttribute("role", "alert");
   node.setAttribute("aria-live", "polite");
   return node;
+}
+
+// 用户要求：去除 MCP 弹窗底部多出来的 2 个空错误占位元素（环境变量/请求头校验槽与表单提交错误槽），
+// 无错误时不得在底部常驻空 DOM 或产生额外留白；仅在触发校验或提交错误时按需挂载显示，清除后立即移除。
+function createDynamicError(extraClass = "") {
+  const node = createReservedError();
+  if (extraClass) node.classList.add(extraClass);
+  return node;
+}
+
+function setDynamicError(container, errorEl, message, { scrollIntoView = false } = {}) {
+  const text = String(message || "");
+  errorEl.textContent = text;
+  if (text) {
+    if (errorEl.parentElement !== container) container.append(errorEl);
+    if (scrollIntoView) errorEl.scrollIntoView?.({ block: "nearest" });
+  } else {
+    errorEl.remove();
+  }
 }
 
 function bindInputValue(input, onInput) {
@@ -60,7 +80,8 @@ function normalizeReturnFocus(target) {
 }
 
 /**
- * 打开新增或编辑统一 MCP 服务弹窗（遵循 DESIGN.md：表单弹窗禁止点击遮罩关闭、未保存关闭二次确认、18px 预留错误槽）。
+ * 打开新增或编辑统一 MCP 服务弹窗（遵循 DESIGN.md：表单弹窗禁止点击遮罩关闭、未保存关闭二次确认；
+ * 上方字段保留 18px 预留错误槽，底部 KV 校验与表单提交错误按需挂载以避免空占位留白）。
  */
 export function openMcpEditModal({
   mode = "create",
@@ -159,6 +180,9 @@ export function openMcpEditModal({
     ],
     onChange: next => {
       draft.transport = next;
+      setEnvError("");
+      setHeaderError("");
+      setFormError("");
       syncTransportPanels();
     },
   });
@@ -198,12 +222,22 @@ export function openMcpEditModal({
     className: "mcp-input-mono",
   }), value => { draft.cwd = value; });
 
-  // 环境变量 KV 列表
+  // 环境变量 KV 列表（底部 envError 按需挂载，无错误时不占底部空间）
   const envSection = element("div", "mcp-kv-section");
-  const envError = createReservedError();
+  const envError = createDynamicError();
   const envList = element("div", "mcp-kv-list");
+  const headerSection = element("div", "mcp-kv-section");
+  const headerError = createDynamicError();
+  const headerList = element("div", "mcp-kv-list");
+  const formError = createDynamicError("mcp-modal-submit-error");
+
+  const setEnvError = (message, opts) => setDynamicError(envSection, envError, message, opts);
+  const setHeaderError = (message, opts) => setDynamicError(headerSection, headerError, message, opts);
+  const setFormError = (message, opts) => setDynamicError(modal.body, formError, message, opts);
+
   const renderKvList = (container, rows, keyPlaceholder, valPlaceholder, isSecret = true) => {
     container.replaceChildren();
+    container.hidden = rows.length === 0;
     rows.forEach((row, index) => {
       const line = element("div", "mcp-kv-row");
       const keyInput = bindInputValue(createTextInput({
@@ -213,7 +247,12 @@ export function openMcpEditModal({
         spellcheck: false,
         autocomplete: "off",
         className: "mcp-input-mono mcp-kv-key",
-      }), value => { row.key = value; envError.textContent = ""; headerError.textContent = ""; });
+      }), value => {
+        row.key = value;
+        setEnvError("");
+        setHeaderError("");
+        setFormError("");
+      });
       const valInput = bindInputValue(createTextInput({
         value: row.value,
         type: isSecret ? "password" : "text",
@@ -231,6 +270,9 @@ export function openMcpEditModal({
       toggleVis.append(icon("eye"));
       const removeBtn = button("", "移除此行", () => {
         rows.splice(index, 1);
+        setEnvError("");
+        setHeaderError("");
+        setFormError("");
         renderKvList(container, rows, keyPlaceholder, valPlaceholder, isSecret);
       }, "icon-button mcp-kv-icon");
       removeBtn.append(icon("trash"));
@@ -252,7 +294,7 @@ export function openMcpEditModal({
   const envHead = element("div", "mcp-form-label-row");
   envHead.append(element("span", "mcp-form-label", "环境变量（env）"), addEnvBtn);
   renderKvList(envList, draft.envRows, "变量名（如 API_KEY）", "变量值", true);
-  envSection.append(envHead, envList, envError);
+  envSection.append(envHead, envList);
 
   // 用户要求（2026-12-07）：Windows ↔ WSL 跨系统适配由服务端自动处理，不在弹窗中要求用户手动填写 WSL 覆盖命令。
   stdioPanel.append(
@@ -276,9 +318,6 @@ export function openMcpEditModal({
     draft.url = value;
     clearFieldError(urlInput, urlError);
   });
-  const headerSection = element("div", "mcp-kv-section");
-  const headerError = createReservedError();
-  const headerList = element("div", "mcp-kv-list");
   const addHeaderBtn = createButton({
     label: "添加请求头",
     icon: icon("plus"),
@@ -293,7 +332,7 @@ export function openMcpEditModal({
   const headerHead = element("div", "mcp-form-label-row");
   headerHead.append(element("span", "mcp-form-label", "请求头（headers）"), addHeaderBtn);
   renderKvList(headerList, draft.headerRows, "Header 名称（如 Authorization）", "Header 值", true);
-  headerSection.append(headerHead, headerList, headerError);
+  headerSection.append(headerHead, headerList);
 
   remotePanel.append(
     createFieldSlot({ label: "服务地址（URL）", required: true, control: urlInput, errorNode: urlError }),
@@ -332,10 +371,6 @@ export function openMcpEditModal({
     modal.body.append(instGroup);
   }
 
-  const formError = createReservedError();
-  formError.classList.add("mcp-modal-submit-error");
-  modal.body.append(formError);
-
   const syncTransportPanels = () => {
     const isStdio = draft.transport === "stdio";
     stdioPanel.hidden = !isStdio;
@@ -346,7 +381,7 @@ export function openMcpEditModal({
   function clearFieldError(input, errNode) {
     input.removeAttribute("aria-invalid");
     errNode.textContent = "";
-    formError.textContent = "";
+    setFormError("");
   }
   function setFieldError(input, errNode, message) {
     if (message) {
@@ -374,11 +409,12 @@ export function openMcpEditModal({
       setFieldError(idInput, idError, check.errors.id);
       setFieldError(cmdInput, cmdError, check.errors.command);
       setFieldError(urlInput, urlError, check.errors.url);
-      envError.textContent = draft.transport === "stdio" ? check.errors.kv : "";
-      headerError.textContent = draft.transport !== "stdio" ? check.errors.kv : "";
+      setEnvError(draft.transport === "stdio" ? check.errors.kv : "");
+      setHeaderError(draft.transport !== "stdio" ? check.errors.kv : "");
       if (!check.valid) {
         const firstInvalid = modal.body.querySelector("[aria-invalid='true']");
-        firstInvalid?.focus();
+        if (firstInvalid) firstInvalid.focus();
+        else (draft.transport === "stdio" ? envError : headerError).scrollIntoView?.({ block: "nearest" });
         return;
       }
 
@@ -399,7 +435,7 @@ export function openMcpEditModal({
         };
 
       saving = true;
-      formError.textContent = "";
+      setFormError("");
       cancelBtn.disabled = true;
       setButtonLoading(saveBtn, true, { busyLabel: isEdit ? "正在保存" : "正在添加" });
       try {
@@ -411,7 +447,7 @@ export function openMcpEditModal({
         forceClosing = true;
         modal.close("saved");
       } catch (error) {
-        formError.textContent = error?.message || "保存失败，请核对后重试";
+        setFormError(error?.message || "保存失败，请核对后重试", { scrollIntoView: true });
       } finally {
         saving = false;
         cancelBtn.disabled = false;
@@ -456,8 +492,8 @@ export function openMcpImportModal({
     canClose: () => !importing,
   });
 
-  const errorNode = createReservedError();
-  errorNode.classList.add("mcp-modal-submit-error");
+  const errorNode = createDynamicError("mcp-modal-submit-error");
+  const setImportError = (message, opts) => setDynamicError(modal.body, errorNode, message, opts);
 
   const listWrap = element("div", "mcp-import-list");
   if (!discovered.length) {
@@ -512,7 +548,7 @@ export function openMcpImportModal({
       listWrap.append(row);
     }
   }
-  modal.body.append(listWrap, errorNode);
+  modal.body.append(listWrap);
 
   const countText = element("span", "mcp-import-foot-count");
   const cancelBtn = createButton({
@@ -528,7 +564,7 @@ export function openMcpImportModal({
     onClick: async () => {
       if (importing || !selected.size) return;
       importing = true;
-      errorNode.textContent = "";
+      setImportError("");
       cancelBtn.disabled = true;
       setButtonLoading(importBtn, true, { busyLabel: "正在导入" });
       try {
@@ -539,7 +575,7 @@ export function openMcpImportModal({
         await onImport(items);
         modal.close("imported");
       } catch (error) {
-        errorNode.textContent = error?.message || "导入失败，请重新读取后重试";
+        setImportError(error?.message || "导入失败，请重新读取后重试", { scrollIntoView: true });
       } finally {
         importing = false;
         cancelBtn.disabled = false;
