@@ -112,13 +112,23 @@ function previewImage(link, image) {
   viewport.append(picture); panel.append(close, viewport, caption); dialog.append(panel); document.body.append(dialog);
   const layout = fitMediaPreview(dialog, panel, viewport, null, { fillAvailable: true });
   const disposeDismiss = bindMediaPreviewDismiss(dialog, picture, viewport);
-  let disposeZoom = null, presenting = false;
-  const showUnavailable = () => {
+  const loadTimeoutMs = 15_000;
+  let disposeZoom = null, presenting = false, loadTimeoutTimer = null;
+  const clearLoadTimeout = () => { clearTimeout(loadTimeoutTimer); loadTimeoutTimer = null; };
+  const showUnavailable = ({
+    message = "图片不可用，请关闭后重试",
+    captionPrefix = "图片不可用",
+  } = {}) => {
+    if (presenting || !dialog.open) return;
     presenting = true;
+    clearLoadTimeout();
     disposeZoom?.(); disposeZoom = null;
-    viewport.textContent = "图片不可用，请关闭后重试";
+    picture.onload = null;
+    picture.onerror = null;
+    try { picture.removeAttribute?.("src"); } catch {}
+    viewport.textContent = message;
     viewport.classList.add("image-preview-unavailable");
-    caption.textContent = `图片不可用：${image?.alt || "附件"}`;
+    caption.textContent = `${captionPrefix}：${image?.alt || "附件"}`;
   };
   const present = async ({ fromLoad = false } = {}) => {
     if (presenting || !dialog.open || !picture.complete) return;
@@ -128,9 +138,11 @@ function previewImage(link, image) {
       return;
     }
     presenting = true;
+    clearLoadTimeout();
     try { await picture.decode(); } catch {}
     if (!dialog.open) return;
     if (!picture.naturalWidth || !picture.naturalHeight) {
+      presenting = false;
       showUnavailable();
       return;
     }
@@ -141,15 +153,24 @@ function previewImage(link, image) {
     }
   };
   picture.onload = () => void present({ fromLoad: true });
-  picture.onerror = showUnavailable;
+  picture.onerror = () => showUnavailable();
   dialog.oncancel = event => { event.preventDefault(); dialog.close(); };
   dialog.onclose = () => {
     if (activePopup && (activePopup.trigger === picture || dialog.contains(activePopup.node))) closePopup();
+    clearLoadTimeout();
     disposeDismiss(); layout.dispose(); disposeZoom?.(); dialog.remove();
     if (link?.isConnected && (!document.activeElement || document.activeElement === document.body) && !document.querySelector("dialog[open]"))
       link.focus({ preventScroll: true });
   };
   picture.src = source; dialog.showModal(); layout.resize(); close.focus({ preventScroll: true });
+  loadTimeoutTimer = setTimeout(() => {
+    loadTimeoutTimer = null;
+    if (!dialog.open || presenting) return;
+    showUnavailable({
+      message: "图片加载超时，请检查网络或关闭后重试",
+      captionPrefix: "图片加载超时",
+    });
+  }, loadTimeoutMs);
   void present();
   return { close: () => { if (dialog.open) dialog.close(); } };
 }

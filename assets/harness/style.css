@@ -2091,8 +2091,6 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .media-preview-loading-indicator{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;visibility:visible;color:#fff;pointer-events:none}
 .media-preview-loading-label{display:flex;align-items:center;gap:10px;font-size:.92857rem}
 .media-preview-loading-label>.spinner{width:18px;height:18px;border-color:#fff5;border-top-color:#fff;border-right-color:#fff}
-.media-preview-loading-cancel{pointer-events:auto;border-color:#fff6;color:#fff}
-.media-preview-loading-cancel:hover{background:#fff2}
 .image-preview-panel{position:relative;display:flex;flex-direction:column;align-items:center;min-width:0;max-height:var(--popup-max-height);margin:0;padding:8px 12px 10px;overflow:auto}
 .image-preview-image{display:block;max-width:100%;max-height:calc(100dvh - 80px);width:auto;height:auto;object-fit:contain}
 .image-preview-panel>.image-preview-image{max-height:none}
@@ -2114,7 +2112,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 图片和视频预览按整个页面居中；固定视口的 inset:0 配合上方 margin:auto，
  * 不能按 PC 聊天栏或侧边文件面板偏移，放大仅改变框内图片，不改变图片弹窗尺寸与中心。 */
 #image-preview-dialog,#video-preview-dialog{position:fixed;inset:0}
-.image-preview-unavailable{color:#ddd}
+.image-preview-unavailable{padding:0 16px;color:#ddd;text-align:center}
 .message-video-preview{display:inline-flex;flex-direction:column;width:160px;max-width:100%;margin:8px 4px 4px 0;padding:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--side);color:var(--text);text-align:left;vertical-align:top;cursor:pointer}
 .message-video-cover{position:relative;display:grid;place-items:center;width:100%;aspect-ratio:16/9;background:#252830}
 .message-video-poster{display:block;width:100%;height:100%;object-fit:cover}

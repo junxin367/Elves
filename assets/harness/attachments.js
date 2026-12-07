@@ -160,6 +160,8 @@ export function fitMediaPreview(dialog, panel, media, dimensions, { fillAvailabl
 }
 
 export function mediaPreviewContainsPoint(media, viewport, clientX, clientY) {
+  // 图片尚未加载出自然尺寸（加载中或错误/超时占位）时不占用命中区，保证点击遮罩任意空白处即可关闭弹窗。
+  if (media?.tagName === "IMG" && (!media.naturalWidth || !media.naturalHeight)) return false;
   const box = media.getBoundingClientRect(), clip = viewport.getBoundingClientRect();
   let { left, top, width, height } = box;
   const naturalWidth = media.naturalWidth || media.videoWidth, naturalHeight = media.naturalHeight || media.videoHeight;

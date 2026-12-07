@@ -715,41 +715,90 @@ async function imagePreviewHarness({ onPaneNote } = {}) {
     assert.ok(start >= 0 && finish > start);
     return source.slice(start, finish).replace(/^export /gm, "");
   };
-  const classes = { add() {}, remove() {}, toggle() {} };
-  const node = tag => ({ tag, children: [], complete: false, style: {}, classList: classes,
-    append(...items) { this.children.push(...items); }, prepend(...items) { this.children.unshift(...items); },
-    setAttribute() {}, removeAttribute() {}, addEventListener() {}, remove() {}, focus() {},
-    showModal() { this.open = true; }, close() { this.open = false; } });
+  const timers = new Map();
+  let nextTimerId = 1;
+  const makeClassList = initial => {
+    const set = new Set(String(initial || "").split(/\s+/).filter(Boolean));
+    return {
+      add(...items) { for (const item of items) if (item) set.add(item); },
+      remove(...items) { for (const item of items) set.delete(item); },
+      toggle(item, force) {
+        if (force === undefined) return set.has(item) ? (set.delete(item), false) : (set.add(item), true);
+        if (force) set.add(item); else set.delete(item);
+        return Boolean(force);
+      },
+      contains(item) { return set.has(item); },
+    };
+  };
+  const node = (tag, className = "", text = undefined) => {
+    const el = {
+      tag, tagName: String(tag).toUpperCase(), children: [], complete: false, naturalWidth: 0, naturalHeight: 0,
+      style: {}, classList: makeClassList(className), textContent: text ?? "", focused: false, removed: false,
+      attributes: new Map(),
+      append(...items) { this.children.push(...items); },
+      prepend(...items) { this.children.unshift(...items); },
+      setAttribute(name, value) { this.attributes.set(name, String(value)); },
+      getAttribute(name) { return this.attributes.get(name) ?? null; },
+      removeAttribute(name) {
+        this.attributes.delete(name);
+        if (name === "src") this.src = "";
+      },
+      addEventListener() {}, removeEventListener() {},
+      remove() { this.removed = true; },
+      focus() { this.focused = true; },
+      showModal() { this.open = true; },
+      close() {
+        if (!this.open) return;
+        this.open = false;
+        this.onclose?.();
+      },
+    };
+    return el;
+  };
   const body = node("body"), window = {};
   window.parent = window;
   const context = vm.createContext({
     window, location: { origin: "http://127.0.0.1:45222" },
-    document: { body, activeElement: null, documentElement: { dataset: {} } },
+    document: { body, activeElement: null, documentElement: { dataset: {} }, querySelector: () => null },
     desktopImagePattern, atob, TextDecoder,
-    $: () => null, element: node, button: () => node("button"),
+    $: () => null, element: node, button: (text = "", aria = "", onClick = null, className = "") => {
+      const b = node("button", className, text);
+      if (aria) b.setAttribute("aria-label", aria);
+      if (typeof onClick === "function") b.onclick = onClick;
+      return b;
+    },
     activePopup: null, closePopup() {},
     closeActiveMediaPreviews() {
       for (const dialog of body.children) if (dialog.open) dialog.close();
     },
     conversationPaneFromNode: onPaneNote ? () => ({ noteOpenedMediaPreview: onPaneNote }) : () => null,
-    createButton: ({ label = "", ariaLabel = "", onClick } = {}) => {
-      const b = node("button");
-      b.textContent = label;
-      if (ariaLabel) b.title = ariaLabel;
-      if (typeof onClick === "function") b.addEventListener("click", onClick);
-      return b;
-    },
     icon: () => node("icon"),
     rememberTransientHistory() {}, remoteMediaUrl: value => value,
     fitMediaPreview: () => ({ resize() {}, dispose() {} }),
     bindImageContextMenu() {}, bindMediaPreviewDismiss: () => () => {},
-    setTimeout: () => 0, clearTimeout() {},
+    enableImagePreviewZoom: () => () => {},
+    mediaPreviewContainsPoint: () => false,
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, delay: Number(delay) || 0 });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
   });
   vm.runInContext([
     slice(attachments, "function detectImageMime(", "function dataUrl("),
+    slice(attachments, "export function mediaPreviewContainsPoint(", "export function bindMediaPreviewDismiss("),
     slice(media, "export function openImagePreview(", "export function messageImageOwner("),
   ].join("\n"), context);
-  return { body, show: context.openImagePreview,
+  return { body, timers, show: context.openImagePreview, mediaPreviewContainsPoint: context.mediaPreviewContainsPoint,
+    runTimersUpTo(maxDelay) {
+      for (const [id, entry] of [...timers.entries()]) {
+        if (entry.delay <= maxDelay) {
+          timers.delete(id);
+          entry.fn();
+        }
+      }
+    },
     open: source => context.openImagePreview({ getAttribute: () => null, isConnected: true, focus() {} },
       { originalImageSource: source, alt: "图片.png" }) };
 }
@@ -782,6 +831,39 @@ test("主会话、同文档侧边与手机整页图片预览保留地址校验�
     page.open(source);
   }
   assert.equal(page.body.children.length, 0);
+});
+
+test("图片预览加载态不再渲染取消按钮，超时读取不到图片自动显示超时描述且关闭时清理计时器", async () => {
+  const page = await imagePreviewHarness();
+  page.open("/api/images/abcdefghijklmnopqrst");
+  const dialog = page.body.children[0];
+  const [panel, loading] = dialog.children;
+  const [closeButton, viewport, caption] = panel.children;
+  const preview = viewport.children[0];
+  assert.equal(loading.children.length, 1, "加载指示器仅保留状态文本，不再包含取消按钮");
+  assert.equal(loading.children.some(child => child.tag === "button"), false, "加载浮层不得存在取消按钮");
+  assert.equal(page.mediaPreviewContainsPoint(preview, viewport, 10, 10), false,
+    "加载中无自然尺寸的图片不得占据命中区域，确保点击空白遮罩随时可关闭");
+  assert.equal(loading.hidden, true);
+  page.runTimersUpTo(150);
+  assert.equal(loading.hidden, false, "超过 150ms 后应显示加载状态提示");
+  page.runTimersUpTo(15_000);
+  assert.equal(dialog.classList.contains("media-preview-loading"), false, "15s 超时后应退出 loading 态");
+  assert.equal(loading.removed, true, "15s 超时后应移除加载指示器");
+  assert.equal(viewport.classList.contains("image-preview-unavailable"), true);
+  assert.equal(viewport.textContent, "图片加载超时，请检查网络或关闭后重试");
+  assert.equal(caption.textContent, "图片加载超时：图片.png");
+  assert.equal(closeButton.focused, true, "超时后应展示并将焦点交给右上角关闭按钮");
+  assert.equal(preview.src, "", "超时后应卸除挂起的 src 避免迟到回调覆盖");
+  assert.equal(preview.onload, null);
+  assert.equal(preview.onerror, null);
+
+  // 关闭弹窗时清理未到期的超时计时器
+  const page2 = await imagePreviewHarness();
+  page2.open("/api/images/abcdefghijklmnopqrst");
+  assert.ok(page2.timers.size >= 2, "打开预览后应登记 loading 与超时定时器");
+  page2.body.children[0].close();
+  assert.equal(page2.timers.size, 0, "关闭弹窗必须清理全部加载与超时定时器");
 });
 
 test("侧边标签只接受自身原生执行状态，隐藏后仍同步旋转图标并在结束时恢复", () => {

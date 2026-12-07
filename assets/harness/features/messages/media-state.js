@@ -7,7 +7,6 @@ import {
 import { remoteMediaUrl } from "../../channels.js";
 import { desktopImagePattern } from "../../local-inputs.js";
 import { renderMermaidBlocks, withStableMessageLayout } from "../../markdown.js";
-import { createButton } from "../../ui/button.js";
 import { $, button, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { bindImageContextMenu } from "../../ui/media-menu.js";
@@ -78,11 +77,9 @@ export function openImagePreview(link, image) {
   const loadingStatus = element("span", "media-preview-loading-label", "正在加载图片…");
   loadingStatus.setAttribute("role", "status");
   loadingStatus.prepend(element("span", "spinner"));
-  const cancel = createButton({
-    label: "取消", accessibleLabel: "取消加载图片", variant: "secondary", size: "sm",
-    className: "media-preview-loading-cancel", onClick: () => dialog.close(),
-  });
-  loading.append(loadingStatus, cancel);
+  // 用户要求图片预览加载态不再渲染「取消」按钮（已有点击遮罩/Esc 关闭弹窗能力）；
+  // 若长时间读取不到图片，由下方 15 秒超时计时器切入超时说明，避免无限转圈。
+  loading.append(loadingStatus);
   const preview = element("img", isDiagram ? "image-preview-image image-preview-diagram" : "image-preview-image");
   if (isDiagram) {
     // 固化打开时刻的主题背景底色，避免弹窗打开期间系统自动切主题导致已渲染静态 SVG 前景与背景失配。
@@ -96,7 +93,8 @@ export function openImagePreview(link, image) {
   viewport.setAttribute("aria-label", "图片预览，可双指或滚轮缩放、拖动查看，按 0 恢复完整显示");
   const caption = element("figcaption", "image-preview-caption", image?.alt || "图片");
   const layout = fitMediaPreview(dialog, panel, viewport, null, { fillAvailable: true });
-  let disposeZoom = null, presenting = false, loadingTimer = null;
+  const loadTimeoutMs = 15_000;
+  let disposeZoom = null, presenting = false, loadingTimer = null, loadTimeoutTimer = null;
   preview.draggable = false;
   preview.decoding = "async";
   const initializeZoom = () => {
@@ -109,21 +107,35 @@ export function openImagePreview(link, image) {
     const focusedDialog = document.activeElement?.closest("dialog");
     if (!focusedDialog || focusedDialog === dialog) control.focus({ preventScroll: true });
   };
-  const finishLoading = () => {
+  const clearLoadTimers = () => {
     clearTimeout(loadingTimer);
     loadingTimer = null;
+    clearTimeout(loadTimeoutTimer);
+    loadTimeoutTimer = null;
+  };
+  const finishLoading = () => {
+    clearLoadTimers();
     dialog.classList.remove("media-preview-loading");
     dialog.classList.add("image-preview-presented");
     dialog.removeAttribute("aria-busy");
     focusControl(close);
     loading.remove();
   };
-  const showUnavailable = () => {
+  const showUnavailable = ({
+    message = "图片不可用，请关闭后重试",
+    captionPrefix = "图片不可用",
+  } = {}) => {
+    if (presenting || !dialog.open) return;
     presenting = true;
+    clearLoadTimers();
     disposeZoom?.(); disposeZoom = null;
-    viewport.textContent = "图片不可用，请关闭后重试";
+    // 中断迟到的事件回调并卸除仍在挂起的地址，防止超时提示后再被延迟到达的 onload/onerror 覆盖。
+    preview.onload = null;
+    preview.onerror = null;
+    try { preview.removeAttribute?.("src"); } catch {}
+    viewport.textContent = message;
     viewport.classList.add("image-preview-unavailable");
-    caption.textContent = `图片不可用：${image?.alt || "附件"}`;
+    caption.textContent = `${captionPrefix}：${image?.alt || "附件"}`;
     finishLoading();
   };
   const present = async ({ fromLoad = false } = {}) => {
@@ -134,9 +146,11 @@ export function openImagePreview(link, image) {
       return;
     }
     presenting = true;
+    clearLoadTimers();
     try { await preview.decode(); } catch {}
     if (!dialog.open) return;
     if (!preview.naturalWidth || !preview.naturalHeight) {
+      presenting = false;
       showUnavailable();
       return;
     }
@@ -150,14 +164,14 @@ export function openImagePreview(link, image) {
   preview.alt = image?.alt || "图片预览"; preview.src = desktopSource || workspaceSource ? source : remoteMediaUrl(remoteSource || unifiedStagedSource ? source : inlineSource);
   // 模态 dialog 会把外部节点置为 inert，右键弹层不能挂到 document.body；留空 host 由 popup.js 挂入当前 dialog 并走 popover top-layer，兼顾可点击与不被裁剪。
   bindImageContextMenu(preview, preview);
-  preview.onerror = showUnavailable;
+  preview.onerror = () => showUnavailable();
   viewport.append(preview);
   panel.append(close, viewport, caption); dialog.append(panel, loading); document.body.append(dialog);
   const disposeDismiss = bindMediaPreviewDismiss(dialog, preview, viewport);
   dialog.oncancel = event => { event.preventDefault(); dialog.close(); };
   dialog.onclose = () => {
     if (activePopup && (activePopup.trigger === preview || dialog.contains(activePopup.node))) closePopup();
-    clearTimeout(loadingTimer);
+    clearLoadTimers();
     disposeDismiss();
     layout.dispose();
     disposeZoom?.();
@@ -170,13 +184,21 @@ export function openImagePreview(link, image) {
   document.body.classList.add("modal-open");
   dialog.showModal();
   layout.resize();
-  // 缓存命中时跳过短暂的 loading，慢速加载仍可取消。
+  // 缓存命中时跳过短暂的 loading；慢速加载仅展示状态文案（点击空白遮罩或按 Esc 可随时关闭）。
   loadingTimer = setTimeout(() => {
     loadingTimer = null;
     if (!dialog.open || !dialog.classList.contains("media-preview-loading")) return;
     loading.hidden = false;
-    focusControl(cancel);
   }, 150);
+  // 与视频加载 15 秒超时保持一致，超时仍未读取到图片时自动切入超时描述并展示关闭按钮。
+  loadTimeoutTimer = setTimeout(() => {
+    loadTimeoutTimer = null;
+    if (!dialog.open || presenting) return;
+    showUnavailable({
+      message: "图片加载超时，请检查网络或关闭后重试",
+      captionPrefix: "图片加载超时",
+    });
+  }, loadTimeoutMs);
   void present();
   return { close: () => { if (dialog.open) dialog.close(); } };
 }
