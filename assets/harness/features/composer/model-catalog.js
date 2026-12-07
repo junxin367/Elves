@@ -1,15 +1,20 @@
 // 模型目录查询：按 ID 查找与比对模型、模型上下文键、同步后端模型目录、Claude 待生效设置，以及 Fast 偏好的记录与核对。
 
 import { loadModels, updateComposer } from "../../core/actions.js";
-import { getConversationPanesForThread, readMainSessionState } from "../../core/pane-registry.js";
+import {
+  getConversationPanesForThread, notifySidePanesModelsUpdated, readMainSessionState
+} from "../../core/pane-registry.js";
+import { session } from "../../core/state.js";
 import { creationProject } from "./creation-state.js";
 import {
-  models, modelsPromise, modelsScope, setModelDefaults, setModelLoadError,
+  modelLoadError, models, modelsLoadedAt, modelsPromise, modelsRetryAt, modelsScope, setModelDefaults, setModelLoadError,
   setModels, setModelsLoadedAt, setModelsPromise, setModelsRetryAt, setModelsScope
 } from "./options-state.js";
-import { activeBackend, isClaude, validRelatedThreadId } from "../session/capabilities.js";
+import { activeBackend, isClaude, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
-import { currentThreadDisplay, threadDisplayKey, threadDisplays } from "../session/thread-cache.js";
+import {
+  applyCachedModelCatalog, currentThreadDisplay, peekCachedModelCatalog, threadDisplayKey, threadDisplays
+} from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 export { modelForId, modelIdentityMatches } from "./model-identity.js";
@@ -26,13 +31,27 @@ export function modelContextKey() {
 export function syncBackendModels() {
   if (!sessionInstanceEnabled(activeInstanceId())) return;
   const key = modelContextKey();
-  if (key === modelsScope) return;
-  modelsPromise?.controller?.abort();
-  setModelsScope(key); setModels([]); setModelsLoadedAt(0); setModelsPromise(null); setModelsRetryAt(0);
-  setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
-  void loadModels().catch(error => {
-    if (modelsScope === key) { setModelLoadError(error.message); updateComposer(); }
-  });
+  const scopeChanged = key !== modelsScope;
+  // 历史 Claude 会话在未打开菜单时仅返回 catalogComplete:false（modelsLoadedAt 仍为 0），
+  // 随后切入同一实例的新建会话时不能因 modelsScope 未变而跳过加载，否则按钮会长期停在“模型信息暂不可用”。
+  const needsNewChatCatalog = !scopeChanged && readMainSessionState().creating
+    && !modelsLoadedAt && !modelsPromise && !modelLoadError
+    && Date.now() >= modelsRetryAt && !!privateInputScope(session);
+  if (!scopeChanged && !needsNewChatCatalog) return;
+  if (scopeChanged) {
+    modelsPromise?.controller?.abort();
+    setModelsScope(key); setModels([]); setModelsLoadedAt(0); setModelsPromise(null); setModelsRetryAt(0);
+    setModelDefaults({ model: "", reasoningEffort: "" }); setModelLoadError("");
+  }
+  // 用户要求（OPT-001）：切换实例或进入新建会话时先同步命中内存热缓存，避免首帧闪现“模型信息暂不可用”或“正在读取模型…”。
+  if (!modelsLoadedAt && typeof peekCachedModelCatalog === "function") {
+    const memoryCached = peekCachedModelCatalog(key);
+    if (memoryCached) {
+      applyCachedModelCatalog(memoryCached);
+      if (typeof notifySidePanesModelsUpdated === "function") notifySidePanesModelsUpdated();
+    }
+  }
+  void loadModels(false, { syncFromComposer: true }).catch(() => {});
 }
 export function claudePendingSetting(name) {
   if (!readMainSessionState().selectedId || !isClaude()) return null;

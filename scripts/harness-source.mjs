@@ -1364,6 +1364,34 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       if (!Object.hasOwn(context, "sidebar")) context.sidebar = null;
       definitions.push(section("function sidebarSummaryForId(", "function availableSessionInstances("));
     }
+    const modelCatalogHelpers = [
+      "validModelCatalogSnapshot", "modelCatalogCacheKey", "hasPersistentModelCatalogReader",
+      "applyCachedModelCatalog", "peekCachedModelCatalog", "rememberCachedModelCatalog",
+      "removeCachedModelCatalog", "clearCachedModelCatalogs", "readCachedModelCatalog",
+      "warmCachedModelCatalogs", "readCachedInstanceModels"
+    ];
+    if (modelCatalogHelpers.some(missing)) {
+      if (!Object.hasOwn(context, "optionalCachedRead")) context.optionalCachedRead = task => task;
+      if (!Object.hasOwn(context, "catalogFallbackMs")) context.catalogFallbackMs = 7 * 24 * 60 * 60 * 1000;
+      for (const [setter, name] of [["setModels", "models"], ["setModelDefaults", "modelDefaults"], ["setModelsLoadedAt", "modelsLoadedAt"]]) {
+        if (!Object.hasOwn(context, setter) && !definitions.some(line => line.startsWith(`function ${setter}(`))) {
+          definitions.push(`function ${setter}(value) { return ${name} = value; }`);
+        }
+      }
+      // 不在 context 上预先挂载 readScope/readGeneration，避免拦截 threadDisplayCacheHarness 等既有夹具的 Object.hasOwn(context, "readScope") 初始化逻辑。
+      const helperSource = section("function validModelCatalogSnapshot(", "async function optionalCachedRead(")
+        .replace(/\breadScope\b/g, '(typeof readScope !== "undefined" ? readScope : null)')
+        .replace(/\breadGeneration\b/g, '(typeof readGeneration !== "undefined" ? readGeneration : 0)');
+      const helperImpl = runInContext(
+        `(() => {\nconst cachedModelCatalogs = typeof globalThis.cachedModelCatalogs !== "undefined" ? globalThis.cachedModelCatalogs : new Map();\nconst modelCatalogEvictVersions = typeof globalThis.modelCatalogEvictVersions !== "undefined" ? globalThis.modelCatalogEvictVersions : new Map();\nlet modelCatalogGlobalEvictVersion = typeof globalThis.modelCatalogGlobalEvictVersion === "number" ? globalThis.modelCatalogGlobalEvictVersion : 0;\n${helperSource}\nreturn { ${modelCatalogHelpers.join(", ")} };\n})()`,
+        context
+      );
+      const customReadCached = Object.hasOwn(context, "readCachedModelCatalog");
+      for (const name of modelCatalogHelpers) {
+        if (name === "hasPersistentModelCatalogReader" && customReadCached) continue;
+        if (!Object.hasOwn(context, name)) context[name] = helperImpl[name];
+      }
+    }
     if (!Object.hasOwn(context, "turnPlanNodes") && /\bturnPlanNodes\b/.test(code)) context.turnPlanNodes = new Map();
     const composerSyncedSetters = new Set([
       "setSelectedModel", "setSelectedEffort", "setModelChoiceVersion",

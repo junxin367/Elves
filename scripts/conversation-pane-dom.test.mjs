@@ -1171,6 +1171,31 @@ async function startRealAppMockServer() {
   async function handleApi(pathname, body, headers = {}) {
     apiLog.push({ path: pathname, body });
     if (pathname === "/api/session") {
+      const sharedEnabled = state.sharedSettingsEnabled === true;
+      const sharedSettings = sharedEnabled ? {
+        revision: state.sharedSettingsRevision ?? 1,
+        epoch: state.sharedSettingsEpoch || "real-app-shared-epoch-1",
+        instanceRevision: state.sharedInstanceRevision ?? 0,
+        stored: {},
+        settings: {
+          conversationWidth: 950,
+          projectThreadLimit: 5,
+          sessionTypes: {
+            codex: true,
+            claude: state.claudeSessionsEnabled === true,
+            antigravity: state.antigravitySessionsEnabled === true
+          },
+          sessionInstances: state.sharedSessionInstances || {
+            "codex:local": true,
+            ...(state.claudeSessionsEnabled === true ? { "claude:wsl:test": true } : {}),
+            ...(state.antigravitySessionsEnabled === true ? { "antigravity:local": true } : {})
+          },
+          sessionFilter: "all",
+          sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" },
+          newChat: state.sharedNewChat || {},
+          notifications: { enabled: false, approval: true, question: true, completed: true, failed: false }
+        }
+      } : undefined;
       return {
         status: 200,
         body: {
@@ -1178,6 +1203,7 @@ async function startRealAppMockServer() {
           readOnly: false,
           serviceConnected: true,
           ...(state.desktopTransport === true ? { transport: "desktop" } : {}),
+          ...(sharedSettings ? { sharedSettings } : {}),
           device: { id: "real-app-dev-1", createdAtMs: 1700000000000 },
           capabilities: {
             serviceSideThreads: true,
@@ -1186,8 +1212,9 @@ async function startRealAppMockServer() {
             workspaceChangesLive: true,
             queueSendRecovery: true,
             goalComposer: true,
+            ...(sharedEnabled ? { sharedSettings: true } : {}),
             claudeSessions: state.claudeSessionsEnabled === true,
-            antigravitySessions: false,
+            antigravitySessions: state.antigravitySessionsEnabled === true,
             promptOptimizationSettings: state.promptOptimizationSettings === true
           }
         }
@@ -1197,6 +1224,44 @@ async function startRealAppMockServer() {
       return { status: 200, body: { serverId: "real-app-srv-1", channels: [] } };
     }
     if (pathname === "/api/settings/shared") {
+      if (state.sharedSettingsEnabled === true) {
+        if (body?.operation === "save" || body?.operation === "initialize") {
+          if (body?.patch?.newChat && typeof body.patch.newChat === "object") {
+            state.sharedNewChat = { ...(state.sharedNewChat || {}), ...body.patch.newChat };
+          }
+          state.sharedSettingsRevision = (state.sharedSettingsRevision ?? 1) + 1;
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            snapshot: {
+              revision: state.sharedSettingsRevision ?? 1,
+              epoch: state.sharedSettingsEpoch || "real-app-shared-epoch-1",
+              instanceRevision: state.sharedInstanceRevision ?? 0,
+              stored: {},
+              settings: {
+                conversationWidth: 950,
+                projectThreadLimit: 5,
+                sessionTypes: {
+                  codex: true,
+                  claude: state.claudeSessionsEnabled === true,
+                  antigravity: state.antigravitySessionsEnabled === true
+                },
+                sessionInstances: state.sharedSessionInstances || {
+                  "codex:local": true,
+                  ...(state.claudeSessionsEnabled === true ? { "claude:wsl:test": true } : {}),
+                  ...(state.antigravitySessionsEnabled === true ? { "antigravity:local": true } : {})
+                },
+                sessionFilter: "all",
+                sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" },
+                newChat: state.sharedNewChat || {},
+                notifications: { enabled: false, approval: true, question: true, completed: true, failed: false }
+              }
+            }
+          }
+        };
+      }
       return {
         status: 200,
         body: {
@@ -1213,7 +1278,8 @@ async function startRealAppMockServer() {
         body: {
           types: [
             { id: "codex", label: "Codex" },
-            ...(state.claudeSessionsEnabled === true ? [{ id: "claude", label: "Claude" }] : [])
+            ...(state.claudeSessionsEnabled === true ? [{ id: "claude", label: "Claude" }] : []),
+            ...(state.antigravitySessionsEnabled === true ? [{ id: "antigravity", label: "Antigravity" }] : [])
           ],
           instances: [
             { id: "codex:local", backend: "codex", label: "Codex", ready: true, legacyDefault: true },
@@ -3635,6 +3701,183 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         mock.state.modelsDelayMs = 0;
         mock.state.onReadModels = null;
         mock.state.claudeSessionsEnabled = false;
+        mock.state.extraInstances = [];
+      }
+    });
+
+    await t.test("真实浏览器验收（OPT-001 重启与中间态回归）：开启 sharedSettings 刷新页面后新建会话直接命中历史缓存，加载与切换期间绝不出现“模型信息暂不可用”", async () => {
+      cdp.exceptions.length = 0;
+      const agyInstance = "antigravity:local";
+      const coldClaudeInstance = "claude:wsl:cold";
+      const modelRequests = [];
+      mock.state.sharedSettingsEnabled = true;
+      mock.state.sharedSettingsRevision = 1;
+      mock.state.sharedSettingsEpoch = "shared-epoch-opt001-1";
+      mock.state.sharedInstanceRevision = 0;
+      mock.state.sharedNewChat = { [agyInstance]: { model: "gemini-4-neon", reasoningEffort: "xhigh" } };
+      mock.state.claudeSessionsEnabled = true;
+      mock.state.antigravitySessionsEnabled = true;
+      mock.state.sharedSessionInstances = { "codex:local": true, [agyInstance]: true, [coldClaudeInstance]: true };
+      mock.state.extraInstances = [
+        { id: agyInstance, backend: "antigravity", label: "Antigravity", ready: true, enabled: true },
+        { id: coldClaudeInstance, backend: "claude", label: "Claude Cold", ready: true, enabled: true }
+      ];
+      mock.state.modelsDelayMs = 0;
+      mock.state.onReadModels = async body => {
+        modelRequests.push({ backend: body.backend, instanceId: body.instanceId, at: Date.now() });
+        if (mock.state.modelsDelayMs) await new Promise(resolve => setTimeout(resolve, mock.state.modelsDelayMs));
+        if (body.backend === "antigravity") {
+          return {
+            status: 200,
+            body: {
+              ok: true, backend: "antigravity", catalogComplete: true,
+              defaultModel: "gemini-4-neon", defaultReasoningEffort: "xhigh",
+              data: [{
+                id: "gemini-4-neon", model: "gemini-4-neon", displayName: "Gemini 4 Neon",
+                supportedReasoningEfforts: [{ reasoningEffort: "high", label: "High" }, { reasoningEffort: "xhigh", label: "XHigh" }]
+              }]
+            }
+          };
+        }
+        if (body.backend === "claude") {
+          return {
+            status: 200,
+            body: {
+              ok: true, backend: "claude", catalogComplete: true,
+              defaultModel: "claude-sonnet-cold", defaultReasoningEffort: "high",
+              data: [{
+                id: "claude-sonnet-cold", model: "claude-sonnet-cold", displayName: "Claude Sonnet Cold",
+                supportedReasoningEfforts: [{ reasoningEffort: "high", label: "High" }]
+              }]
+            }
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true, backend: "codex", catalogComplete: true, ultraReasoningEnabled: true,
+            defaultModel: "gpt-5.4", defaultReasoningEffort: "medium",
+            data: [{
+              id: "gpt-5.4", model: "gpt-5.4", displayName: "GPT-5.4",
+              supportedReasoningEfforts: [{ reasoningEffort: "medium", label: "Medium" }]
+            }]
+          }
+        };
+      };
+      try {
+        await cdp.eval(`(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} })()`);
+        await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 860, deviceScaleFactor: 1, mobile: false });
+        await cdp.send("Page.navigate", { url: `${mock.origin}/index.html` });
+        await waitFor(`!!document.querySelector("main.conversation")?.dataset.paneId && document.querySelectorAll("#sidebar-content .thread-row").length >= 1`);
+
+        // 1) 首次进入新建会话并切到 Antigravity，让其完整模型目录落盘到真实 IndexedDB
+        await cdp.eval(`(async () => {
+          const { startNewChat } = await import("/features/conversation/selection.js");
+          const { setCreationBackend } = await import("/features/composer/new-chat.js");
+          await startNewChat();
+          setCreationBackend(${JSON.stringify(agyInstance)});
+        })()`);
+        await waitFor(`document.querySelector("#model-button .model-name")?.textContent === "Gemini 4 Neon"`, 8000);
+        await new Promise(resolve => setTimeout(resolve, 400));
+
+        // 2) 模拟重启/刷新页面（携带新的服务端 sharedSettings epoch，且让 /api/read/models 延迟 2.5s），不等待预热 0ms 立即新建并切实例
+        mock.state.sharedSettingsEpoch = "shared-epoch-opt001-restarted";
+        mock.state.modelsDelayMs = 2500;
+        const agyRequestsBeforeReload = modelRequests.filter(item => item.backend === "antigravity").length;
+        await cdp.send("Page.navigate", { url: `${mock.origin}/index.html` });
+        await waitFor(`!!document.querySelector("main.conversation")?.dataset.paneId && document.querySelectorAll("#sidebar-content .thread-row").length >= 1`);
+
+        // 安装 MutationObserver 记录新建会话与切换实例期间 #model-button 出现过的每一帧文案
+        await cdp.eval(`(() => {
+          const btn = document.getElementById("model-button");
+          window.__opt001ModelLabels = [btn?.querySelector(".model-name")?.textContent || btn?.textContent || ""];
+          window.__opt001ModelObserver = new MutationObserver(() => {
+            window.__opt001ModelLabels.push(btn?.querySelector(".model-name")?.textContent || btn?.textContent || "");
+          });
+          window.__opt001ModelObserver.observe(btn, { childList: true, subtree: true, characterData: true });
+        })()`);
+
+        const startedAt = Date.now();
+        await cdp.eval(`(async () => {
+          const { startNewChat } = await import("/features/conversation/selection.js");
+          const { setCreationBackend } = await import("/features/composer/new-chat.js");
+          await startNewChat();
+          setCreationBackend(${JSON.stringify(agyInstance)});
+        })()`);
+        await waitFor(`document.querySelector("#model-button .model-name")?.textContent === "Gemini 4 Neon"`, 1000);
+        const elapsedMs = Date.now() - startedAt;
+        const observedAfterRestart = await cdp.eval(`window.__opt001ModelLabels.slice()`);
+        assert.ok(elapsedMs < 1000, `重启后新建会话切到 Antigravity 应直接命中历史缓存，实际耗时 ${elapsedMs}ms`);
+        assert.equal(modelRequests.filter(item => item.backend === "antigravity").length, agyRequestsBeforeReload,
+          "重启后 Antigravity 历史缓存仍新鲜，不应被冷启动 sharedSettings 误删并重新请求网络");
+        assert.ok(!observedAfterRestart.some(text => text.includes("模型信息暂不可用")),
+          `重启后新建会话切实例期间绝不得出现“模型信息暂不可用”，实际观察：${JSON.stringify(observedAfterRestart)}`);
+
+        // 2.5) 将缓存老化到 58 分钟（>55 分钟、仍在 7 天回退期内），确认刷新后仍立即展示缓存并仅在后台静默核对
+        await cdp.eval(`(async () => {
+          const { readCache } = await import("/core/stores.js");
+          const { readScope } = await import("/features/session/thread-cache.js");
+          const saved = await readCache.get(readScope, "models", ${JSON.stringify(agyInstance)});
+          if (saved) {
+            await readCache.put(readScope, "models", ${JSON.stringify(agyInstance)}, { ...saved, loadedAt: Date.now() - 58 * 60 * 1000 });
+          }
+        })()`);
+        const agyBeforeStaleReload = modelRequests.filter(item => item.backend === "antigravity").length;
+        await cdp.send("Page.navigate", { url: `${mock.origin}/index.html` });
+        await waitFor(`!!document.querySelector("main.conversation")?.dataset.paneId && document.querySelectorAll("#sidebar-content .thread-row").length >= 1`);
+        await cdp.eval(`(() => {
+          const btn = document.getElementById("model-button");
+          window.__opt001ModelLabels = [btn?.querySelector(".model-name")?.textContent || btn?.textContent || ""];
+          window.__opt001ModelObserver = new MutationObserver(() => {
+            window.__opt001ModelLabels.push(btn?.querySelector(".model-name")?.textContent || btn?.textContent || "");
+          });
+          window.__opt001ModelObserver.observe(btn, { childList: true, subtree: true, characterData: true });
+        })()`);
+        const staleStart = Date.now();
+        await cdp.eval(`(async () => {
+          const { startNewChat } = await import("/features/conversation/selection.js");
+          const { setCreationBackend } = await import("/features/composer/new-chat.js");
+          await startNewChat();
+          setCreationBackend(${JSON.stringify(agyInstance)});
+        })()`);
+        await waitFor(`document.querySelector("#model-button .model-name")?.textContent === "Gemini 4 Neon"`, 1000);
+        assert.ok(Date.now() - staleStart < 1000, "超过 55 分钟的缓存快照也应立即显示，不得等待 2.5s 后台核对");
+        await waitFor(`true`);
+        await new Promise(resolve => setTimeout(resolve, 100));
+        assert.ok(modelRequests.filter(item => item.backend === "antigravity").length > agyBeforeStaleReload,
+          "超过 55 分钟的缓存快照应在后台发起静默刷新");
+        const observedStale = await cdp.eval(`window.__opt001ModelLabels.slice()`);
+        assert.ok(!observedStale.some(text => text.includes("模型信息暂不可用")),
+          `超 55 分钟缓存重启切实例不得出现“模型信息暂不可用”，实际观察：${JSON.stringify(observedStale)}`);
+
+        // 3) 切到从未缓存过的冷实例（2.5s 网络延迟）：同步首帧与整个等待期间应显示“正在读取模型…”，绝不得停在“模型信息暂不可用”
+        await cdp.eval(`(() => { window.__opt001ModelLabels = []; })()`);
+        await cdp.eval(`(async () => {
+          const { setCreationBackend } = await import("/features/composer/new-chat.js");
+          setCreationBackend(${JSON.stringify(coldClaudeInstance)});
+        })()`);
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const midFlightText = await cdp.eval(`document.querySelector("#model-button .model-name")?.textContent || ""`);
+        assert.equal(midFlightText, "正在读取模型…", `冷实例首次加载在途期间应显示“正在读取模型…”，实际：${midFlightText}`);
+        await waitFor(`document.querySelector("#model-button .model-name")?.textContent === "Claude Sonnet Cold"`, 6000);
+        const observedCold = await cdp.eval(`(() => {
+          window.__opt001ModelObserver?.disconnect();
+          return window.__opt001ModelLabels.slice();
+        })()`);
+        assert.ok(!observedCold.some(text => text.includes("模型信息暂不可用")),
+          `冷实例首次加载全过程绝不得出现“模型信息暂不可用”，实际观察：${JSON.stringify(observedCold)}`);
+        assert.equal(cdp.exceptions.length, 0, `OPT-001 重启与中间态验收不得产生未捕获异常：${cdp.exceptions.join(" | ")}`);
+      } finally {
+        mock.state.modelsDelayMs = 0;
+        mock.state.onReadModels = null;
+        mock.state.sharedSettingsEnabled = false;
+        mock.state.sharedSettingsEpoch = "";
+        mock.state.sharedSettingsRevision = 1;
+        mock.state.sharedInstanceRevision = 0;
+        mock.state.sharedSessionInstances = null;
+        mock.state.sharedNewChat = null;
+        mock.state.claudeSessionsEnabled = false;
+        mock.state.antigravitySessionsEnabled = false;
         mock.state.extraInstances = [];
       }
     });

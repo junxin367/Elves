@@ -66,10 +66,11 @@ import {
   CONNECTION_OFFLINE_GRACE_MS, readConnectionSession, setConnection, syncConnectionState
 } from "./connection.js";
 import { loadSessionInstances } from "./instance-catalog.js";
+import { availableSessionInstances, sessionInstanceEnabled } from "./instances.js";
 import { stopRelatedSessionTimers } from "./related-state.js";
 import { resetRelatedSessions } from "./related.js";
 import { applyWorkspaceWindowMode, installSessionWindowTitleSync, syncSideThreadPresence } from "./side-panel.js";
-import { rememberReadingPosition } from "./thread-cache.js";
+import { rememberReadingPosition, warmCachedModelCatalogs } from "./thread-cache.js";
 import { restoreReadViews } from "./thread-display.js";
 import { sessionMenu, sessionTools, setSessionTools } from "../shell-state.js";
 import { cancelPendingFileContextMenu, invalidateFileMenuCapabilities } from "../local-files.js";
@@ -441,6 +442,11 @@ async function connectPage(signal) {
   restoreSmallInputRecoveries();
   postPlatformMessage("authenticated");
   syncSharedSettings(session);
+  // 用户要求（OPT-001）：重启后首次使用非本机 Codex 实例（如 Claude / Antigravity）也应直接命中历史缓存；
+  // 共享设置拿到已启用实例开关后，静默把各启用实例的持久化模型目录预热进内存热缓存（不发网络、不阻塞首屏）。
+  if (typeof warmCachedModelCatalogs === "function") {
+    warmCachedModelCatalogs(availableSessionInstances().filter(instance => sessionInstanceEnabled(instance.id)).map(instance => instance.id));
+  }
   setPageLeaving(false);
   applyWorkspaceWindowMode();
   installSessionWindowTitleSync();

@@ -16,6 +16,7 @@ import {
   reportClaudeRecapDefaults, sessionInstanceEnabled, sessionInstanceRequest, sessionInstances,
   sessionTypes, setSessionInstanceRequest, setSessionInstances, setSessionTypes
 } from "./instances.js";
+import { warmCachedModelCatalogs } from "./thread-cache.js";
 import { sessionFilterValue } from "../sidebar/filters.js";
 import { projectVisibleThreadCounts } from "../sidebar/list-state.js";
 import { sharedSettingsState } from "../settings/shared-state.js";
@@ -33,6 +34,9 @@ function applySessionCatalog(result) {
   }
   applySessionPreferences.migratedFromFallback = false;
   applySessionPreferences();
+  if (typeof warmCachedModelCatalogs === "function") {
+    warmCachedModelCatalogs(availableSessionInstances().filter(instance => sessionInstanceEnabled(instance.id)).map(instance => instance.id));
+  }
   renderSessionInstances();
   if (getMainPaneRef("form")) { renderSidebar(); updateComposer(); }
 }

@@ -17,8 +17,9 @@ import { conversationBackend, normalizeRelatedView, privateInputScope, validRela
 import { relatedHistoryKey, relatedSessionView, threadSubagentCapabilities } from "./related-state.js";
 import {
   applyCachedModelCatalog, cacheDisplayData, currentThreadDisplay, discardPersistentThreadDisplay,
-  optionalCachedRead, persistentThreadDisplayAllowed, readGeneration, readScope, setReadGeneration,
-  setReadScope, sidebarSnapshot, threadDisplayKey, threadDisplays, threadEphemeralState, validModelCatalogSnapshot
+  optionalCachedRead, persistentThreadDisplayAllowed, readGeneration, readScope, rememberCachedModelCatalog,
+  setReadGeneration, setReadScope, sidebarSnapshot, threadDisplayKey, threadDisplays, threadEphemeralState,
+  validModelCatalogSnapshot
 } from "./thread-cache.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
 
@@ -157,7 +158,10 @@ export async function restoreReadViews(value) {
         && project.threads.every(validSummary)))
     setSidebar(sidebarSnapshot(saved.savedSidebar));
   // 模型目录校验与恢复和切换实例时共用（thread-cache.js 的 validModelCatalogSnapshot / applyCachedModelCatalog）。
-  if (validModelCatalogSnapshot(saved.modelCatalog)) applyCachedModelCatalog(saved.modelCatalog);
+  if (validModelCatalogSnapshot(saved.modelCatalog)) {
+    rememberCachedModelCatalog("codex", saved.modelCatalog, { persist: false });
+    applyCachedModelCatalog(saved.modelCatalog);
+  }
   if (saved.globalSkills && Array.isArray(saved.globalSkills.data)
       && saved.globalSkills.data.every(validCachedSkill)
       && catalogUsable(saved.globalSkills)) {

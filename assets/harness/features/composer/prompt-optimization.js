@@ -397,7 +397,7 @@ export async function openPromptOptimizationSettings({ initialStatus = "" } = {}
     request.catch(() => {});
     let fromCache = false;
     try {
-      const cached = await readCachedInstanceModels(instanceId);
+      const cached = typeof readCachedInstanceModels === "function" ? await readCachedInstanceModels(instanceId) : null;
       if (!alive()) { closeIfDead(); return; }
       if (epochNow !== modelEpoch || instanceControl?.value !== instanceId) return;
       if (cached) {

@@ -5,19 +5,23 @@ import { readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 import { readCache } from "../../core/stores.js";
 import {
-  modelCatalogCacheVersion, modelsPromise, setModelDefaults, setModels, setModelsLoadedAt, setModelsPromise, setModelsRetryAt
+  modelCatalogCacheVersion, modelsPromise, setModelDefaults, setModelLoadError, setModels,
+  setModelsLoadedAt, setModelsPromise, setModelsRetryAt, setModelsScope
 } from "../composer/options-state.js";
 import {
-  catalogUsable, setAppliedGlobalSkills, setAppliedSkillCatalog, setGlobalSkillChoices, setGlobalSkillEpoch,
+  catalogFallbackMs, catalogUsable, setAppliedGlobalSkills, setAppliedSkillCatalog, setGlobalSkillChoices, setGlobalSkillEpoch,
   setGlobalSkillsInvalidated, setGlobalSkillsLoadedAt, setSkillCatalogRevision,
-  skillCatalogRequests, skillCatalogRetryAt, skillCatalogRevision, skillCatalogs, skillScopeAliases,
-  stopCatalogRefresh
+  skillCatalogRequests, skillCatalogRetryAt,
+  skillCatalogRevision, skillCatalogs, skillScopeAliases, stopCatalogRefresh
 } from "../composer/skill-catalog.js";
 import { recentHistoryPage, visibleMessageAnchor } from "../conversation/history-state.js";
 import { normalizeRelatedView, privateInputScope } from "./capabilities.js";
 import { relatedSessionView, relatedThreadViews, threadSubagentCapabilities } from "./related-state.js";
 
 export const threadDisplays = new Map();
+export const cachedModelCatalogs = new Map();
+const modelCatalogEvictVersions = new Map();
+let modelCatalogGlobalEvictVersion = 0;
 export let readScope = null, readGeneration = 0, readingPositionTimer = null;
 export function setReadScope(value) { return readScope = value; }
 export function setReadGeneration(value) { return readGeneration = value; }
@@ -117,6 +121,15 @@ export function validModelCatalogSnapshot(saved) {
       && (model.supportedReasoningEfforts == null || Array.isArray(model.supportedReasoningEfforts)))
     && catalogUsable(saved);
 }
+export function modelCatalogCacheKey(contextKey) {
+  return contextKey === "codex" || contextKey === "codex:local" ? "global" : contextKey;
+}
+export function hasPersistentModelCatalogReader(scope = privateInputScope(session)) {
+  return !!scope && scope === readScope && scope === privateInputScope(session);
+}
+function modelCatalogMemoryKey(owner, cacheId) {
+  return JSON.stringify([owner, cacheId]);
+}
 export function applyCachedModelCatalog(saved) {
   setModels(saved.models);
   setModelDefaults({ model: saved.defaults?.model || "",
@@ -127,14 +140,85 @@ export function applyCachedModelCatalog(saved) {
     fastModelAliases: saved.defaults?.fastModelAliases });
   setModelsLoadedAt(saved.loadedAt);
 }
+// 用户要求（OPT-001）：新建会话与切换实例优先同步命中已恢复的实例模型目录，避免同步渲染首帧闪出“模型信息暂不可用”或“正在读取模型…”。
+// 内存热缓存严格按授权 scope 隔离并在每次读取时复核 validModelCatalogSnapshot；设置保存/失效统一经 removeCachedModelCatalog 同步驱逐。
+export function peekCachedModelCatalog(contextKey) {
+  const owner = privateInputScope(session);
+  if (!owner || owner !== readScope || typeof contextKey !== "string" || !contextKey) return null;
+  const cacheId = modelCatalogCacheKey(contextKey);
+  const memKey = modelCatalogMemoryKey(owner, cacheId);
+  const saved = cachedModelCatalogs.get(memKey);
+  if (!saved) return null;
+  if (!validModelCatalogSnapshot(saved)) {
+    cachedModelCatalogs.delete(memKey);
+    return null;
+  }
+  return saved;
+}
+export function rememberCachedModelCatalog(contextKey, snapshot, { persist = true, maxAge = catalogFallbackMs } = {}) {
+  if (typeof contextKey !== "string" || !contextKey) return;
+  const cacheId = modelCatalogCacheKey(contextKey);
+  const owner = privateInputScope(session);
+  if (owner && owner === readScope && validModelCatalogSnapshot(snapshot)) {
+    cachedModelCatalogs.set(modelCatalogMemoryKey(owner, cacheId), snapshot);
+  }
+  if (persist) cacheDisplayData("models", cacheId, snapshot, { maxAge });
+}
+export function removeCachedModelCatalog(scope, targetId) {
+  if (!scope || typeof targetId !== "string" || !targetId) return Promise.resolve();
+  const cacheId = modelCatalogCacheKey(targetId);
+  const memKey = modelCatalogMemoryKey(scope, cacheId);
+  modelCatalogEvictVersions.set(memKey, (modelCatalogEvictVersions.get(memKey) || 0) + 1);
+  cachedModelCatalogs.delete(memKey);
+  return readCache.remove(scope, "models", cacheId);
+}
+export function clearCachedModelCatalogs(scope, fallbackTargets = []) {
+  if (!scope) return Promise.resolve();
+  modelCatalogGlobalEvictVersion++;
+  for (const key of [...cachedModelCatalogs.keys()]) {
+    try {
+      if (JSON.parse(key)[0] === scope) cachedModelCatalogs.delete(key);
+    } catch {}
+  }
+  if (typeof readCache?.invalidate === "function") {
+    return readCache.invalidate(scope, "models");
+  }
+  return Promise.all((Array.isArray(fallbackTargets) ? fallbackTargets : []).map(target =>
+    readCache.remove(scope, "models", modelCatalogCacheKey(target)).catch(() => {})));
+}
 // 读取某个实例上次成功保存的模型目录（codex 本机用 global 键）。只返回通过校验、仍在可用期内的快照；
 // 缓存损坏、读缓存被旧标签页锁住或超过 50ms 都当作没有，调用方继续走网络，不能因此阻塞选择或发送。
 export async function readCachedModelCatalog(contextKey) {
   const owner = privateInputScope(session), generation = readGeneration;
-  if (!owner || owner !== readScope) return null;
-  const saved = await optionalCachedRead(readCache.get(owner, "models", contextKey === "codex" ? "global" : contextKey), 50);
-  return generation === readGeneration && owner === readScope && owner === privateInputScope(session)
-    && validModelCatalogSnapshot(saved) ? saved : null;
+  if (!owner || owner !== readScope || typeof contextKey !== "string" || !contextKey) return null;
+  const memoryCached = peekCachedModelCatalog(contextKey);
+  if (memoryCached) return memoryCached;
+  const cacheId = modelCatalogCacheKey(contextKey);
+  const memKey = modelCatalogMemoryKey(owner, cacheId);
+  const evictVersion = modelCatalogEvictVersions.get(memKey) || 0;
+  const globalEvictVersion = modelCatalogGlobalEvictVersion;
+  const saved = await optionalCachedRead(readCache.get(owner, "models", cacheId), 50);
+  if (generation !== readGeneration || owner !== readScope || owner !== privateInputScope(session)
+      || (modelCatalogEvictVersions.get(memKey) || 0) !== evictVersion
+      || modelCatalogGlobalEvictVersion !== globalEvictVersion
+      || !validModelCatalogSnapshot(saved)) return null;
+  // 避免慢速后台预热读盘回包覆盖期间已由网络写入内存热缓存的更新鲜目录。
+  const existing = peekCachedModelCatalog(contextKey);
+  if (existing && existing.loadedAt >= saved.loadedAt) return existing;
+  cachedModelCatalogs.set(memKey, saved);
+  return saved;
+}
+// 启动首读与实例列表就绪后静默把各已启用实例的持久模型目录预热进内存热缓存（仅本地只读，不发网络、不阻塞首屏），
+// 使新建会话切到 Claude / Antigravity 时同步帧即可直接展示历史缓存。
+export function warmCachedModelCatalogs(instanceIds = []) {
+  const owner = privateInputScope(session);
+  if (!owner || owner !== readScope || !Array.isArray(instanceIds)) return;
+  for (const id of instanceIds) {
+    if (typeof id !== "string" || !id) continue;
+    const contextKey = id === "codex:local" ? "codex" : id;
+    if (peekCachedModelCatalog(contextKey)) continue;
+    void readCachedModelCatalog(contextKey).catch(() => {});
+  }
 }
 // 表单类入口（定时任务、提示词优化设置）按实例 ID 取同一份目录；本机 Codex 的缓存键与输入区一致（codex → global）。
 export function readCachedInstanceModels(instanceId) {
@@ -198,6 +282,9 @@ export function clearReadViews() {
   const previousScope = readScope;
   readScope = null; readGeneration++;
   threadDisplays.clear();
+  cachedModelCatalogs.clear();
+  modelCatalogEvictVersions.clear();
+  modelCatalogGlobalEvictVersion++;
   threadSubagentCapabilities.clear();
   clearTimeout(readingPositionTimer); readingPositionTimer = null;
   skillCatalogs.clear(); skillScopeAliases.clear();
@@ -211,5 +298,6 @@ export function clearReadViews() {
   modelsPromise?.controller?.abort();
   setModels([]); setModelsPromise(null); setModelsLoadedAt(0);
   setModelDefaults({ model: "", reasoningEffort: "" });
+  setModelLoadError(""); setModelsScope("");
   return readCache.clear(previousScope).catch(() => {});
 }

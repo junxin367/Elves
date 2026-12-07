@@ -2,7 +2,8 @@
 
 import { updateComposer } from "../../core/actions.js";
 import {
-  getAllRegisteredConversationPanes, notifyAllPanesModelsUpdated, readMainComposerState
+  getAllRegisteredConversationPanes, notifyAllPanesModelsUpdated, notifySidePanesModelsUpdated,
+  readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
 import { nativeConnectionVersion, session } from "../../core/state.js";
 import { api } from "../api.js";
@@ -16,9 +17,12 @@ import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogUsable }
 import { scheduleCatalogRefresh } from "./skills.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
-import { applyCachedModelCatalog, cacheDisplayData, readCachedModelCatalog } from "../session/thread-cache.js";
+import {
+  applyCachedModelCatalog, cacheDisplayData, hasPersistentModelCatalogReader,
+  peekCachedModelCatalog, readCachedModelCatalog, rememberCachedModelCatalog
+} from "../session/thread-cache.js";
 
-export async function loadModels(force = false, { includeAvailable = false } = {}) {
+export async function loadModels(force = false, { includeAvailable = false, syncFromComposer = false, background = false, allowStaleCache = false } = {}) {
   if (!sessionInstanceEnabled(activeInstanceId())) return [];
   const scope = privateInputScope(session);
   const context = modelContext(), contextKey = modelContextKey();
@@ -27,40 +31,72 @@ export async function loadModels(force = false, { includeAvailable = false } = {
   const current = () => scope && privateInputScope(session) === scope
     && nativeConnectionVersion === connectionGeneration && modelContextKey() === contextKey
     && modelSettingsVersion === settingsVersion;
-  // 用户要求（OPT-001）：新建会话等入口的模型选择优先读取已有数据，更新在后台静默完成，不能因加载把选择和发送卡住。
-  // 本视图还没有目录（切换实例后被清空、重启后首次使用非 Codex 实例）时，先恢复该实例上次成功保存的完整目录，
-  // 接着走下面原有的新鲜度判断：目录仍新鲜就不再请求；已过期则只在后台刷新，期间选择器与发送不受阻。
-  // 恢复前后都必须确认仍是同一授权、实例与设置版本；已被设置变更作废的缓存在读取侧已被删除。
-  // 没有缓存（首次使用该实例）仍须等待网络，这是必要的加载，不属于本次放宽范围。
-  if (!force && !modelsLoadedAt && !modelsPromise) {
-    const cached = await readCachedModelCatalog(contextKey);
-    if (cached && current() && !modelsLoadedAt && !modelsPromise) {
-      applyCachedModelCatalog(cached);
-      updateComposer();
-      if (typeof notifyAllPanesModelsUpdated === "function") notifyAllPanesModelsUpdated();
+  const canReuseLoaded = () => !force && catalogUsable({ loadedAt: modelsLoadedAt })
+    && (!includeAvailable || allowStaleCache || !catalogNeedsRefresh({ loadedAt: modelsLoadedAt }))
+    && !(modelDefaults.fastModeAvailability?.available === null && Date.now() >= modelsRetryAt);
+  // 用户要求（OPT-001）：新建会话等入口的模型选择优先同步命中已有内存目录，更新在后台静默完成，不闪加载占位也不卡住选择和发送。
+  if (!force && !modelsLoadedAt && !modelsPromise && typeof peekCachedModelCatalog === "function") {
+    const memoryCached = peekCachedModelCatalog(contextKey);
+    if (memoryCached && current()) {
+      applyCachedModelCatalog(memoryCached);
+      if (!syncFromComposer) {
+        updateComposer();
+        if (typeof notifyAllPanesModelsUpdated === "function") notifyAllPanesModelsUpdated();
+      } else if (typeof notifySidePanesModelsUpdated === "function") {
+        notifySidePanesModelsUpdated();
+      }
     }
   }
   // 缓存只保存实例的完整目录；打开选择器复用新鲜目录，过期时才显式读取可用模型。
-  if (!force && catalogUsable({ loadedAt: modelsLoadedAt })
-      && (!includeAvailable || !catalogNeedsRefresh({ loadedAt: modelsLoadedAt }))
-      && !(modelDefaults.fastModeAvailability?.available === null && Date.now() >= modelsRetryAt)) {
+  if (canReuseLoaded()) {
     if (catalogNeedsRefresh({ loadedAt: modelsLoadedAt }) && Date.now() >= modelsRetryAt)
-      void loadModels(true).catch(() => {});
+      void loadModels(true, { background: true }).catch(() => {});
     scheduleCatalogRefresh();
     return models;
   }
+  let replacedRequest = null;
   if (modelsPromise) {
     if (modelsPromise.contextKey === contextKey && modelsPromise.scope === scope) {
-      if (!includeAvailable || modelsPromise.includeAvailable) return modelsPromise;
-      // 自动历史读取尚未结束时补读完整目录；切换实例后不能替另一环境发起探测。
-      await modelsPromise.catch(() => {});
-      return current() ? loadModels(force, { includeAvailable: true }) : [];
+      const upgradingForce = force && !modelsPromise.force;
+      const upgradingToNewChat = !context.threadId && !!modelsPromise.threadId;
+      if (!upgradingForce && !upgradingToNewChat) {
+        if (!includeAvailable || modelsPromise.includeAvailable) return modelsPromise;
+        // 自动历史读取尚未结束时补读完整目录；切换实例后不能替另一环境发起探测。
+        await modelsPromise.catch(() => {});
+        return current() ? loadModels(force, { includeAvailable: true, allowStaleCache }) : [];
+      }
+      // 强制刷新（保存设置/手动刷新）或从历史会话切入新建会话时，不能被在途的非强刷/历史请求吞掉；
+      // 立即中止旧请求、记录显式替代链（replacedBy）并保留 includeAvailable 并集后重发。
+      replacedRequest = modelsPromise;
+      includeAvailable = includeAvailable || modelsPromise.includeAvailable === true;
+      modelsPromise.controller?.abort();
+      setModelsPromise(null);
+    } else {
+      modelsPromise.controller?.abort();
+      setModelsPromise(null);
     }
-    modelsPromise.controller?.abort();
-    setModelsPromise(null);
   }
+  // 同步登记 modelsPromise 后再异步查持久化缓存与请求网络：
+  // 避免在 await readCachedModelCatalog 期间 modelsPromise 为空导致按钮先渲染“模型信息暂不可用”，
+  // 以及缓存未命中转入网络请求时因未重绘而长时间停在“模型信息暂不可用”。
   const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let triggerBackgroundRefresh = false;
   const request = (async () => {
+    if (!force && !modelsLoadedAt && typeof readCachedModelCatalog === "function"
+        && (typeof hasPersistentModelCatalogReader !== "function" || hasPersistentModelCatalogReader(scope))) {
+      const cached = await readCachedModelCatalog(contextKey);
+      if (controller?.signal?.aborted || !current()) return [];
+      if (cached && !modelsLoadedAt) {
+        applyCachedModelCatalog(cached);
+        if (canReuseLoaded()) {
+          triggerBackgroundRefresh = catalogNeedsRefresh({ loadedAt: modelsLoadedAt }) && Date.now() >= modelsRetryAt;
+          return models;
+        }
+        // 目录已超过新鲜度且本次显式要求刷新（例如打开菜单 includeAvailable:true）：先展示已恢复目录，再继续后台核对。
+        updateComposer();
+        if (typeof notifyAllPanesModelsUpdated === "function") notifyAllPanesModelsUpdated();
+      }
+    }
     const result = await api("/api/read/models", { ...context, forceReload: force, includeAvailable }, undefined, controller?.signal);
     if (controller?.signal?.aborted || !current()) return [];
     if (!Array.isArray(result.data) || !result.data.every(model => model && typeof model.model === "string"
@@ -69,7 +105,10 @@ export async function loadModels(force = false, { includeAvailable = false } = {
       throw new Error("模型列表返回格式无效");
     // 历史当前模型属于会话展示，不是可用模型目录；不能缓存它或覆盖实例的全局默认值。
     if (result.catalogComplete === false) {
-      setModelsRetryAt(Date.now() + catalogRetryMs);
+      // 仅对同场景未完整回包设退避；若历史请求在途期间已切入新建会话，不能阻断新建入口立即拉取完整目录。
+      if (!context.threadId || !(typeof readMainSessionState === "function" && readMainSessionState().creating)) {
+        setModelsRetryAt(Date.now() + catalogRetryMs);
+      }
       return models;
     }
     // 用户要求由独立服务按实例决定 Ultra 可见性；网页不能绕过服务返回的关闭状态。
@@ -100,21 +139,51 @@ export async function loadModels(force = false, { includeAvailable = false } = {
     setModelsLoadedAt(Date.now());
     setModelsRetryAt(result.fastModeAvailability?.available === null ? modelsLoadedAt + catalogRetryMs : 0);
     setModelLoadError("");
-    cacheDisplayData("models", contextKey === "codex" ? "global" : contextKey,
-      { version: modelCatalogCacheVersion, models, defaults: modelDefaults, loadedAt: modelsLoadedAt },
-      { maxAge: catalogFallbackMs });
+    const snapshot = { version: modelCatalogCacheVersion, models, defaults: modelDefaults, loadedAt: modelsLoadedAt };
+    if (typeof rememberCachedModelCatalog === "function") {
+      rememberCachedModelCatalog(contextKey, snapshot, { maxAge: catalogFallbackMs });
+    } else {
+      cacheDisplayData("models", contextKey === "codex" ? "global" : contextKey, snapshot, { maxAge: catalogFallbackMs });
+    }
     return models;
   })();
+  request.force = force;
   request.includeAvailable = includeAvailable;
+  request.threadId = context.threadId || "";
+  request.background = background;
   request.contextKey = contextKey;
   request.scope = scope;
   request.controller = controller;
+  if (replacedRequest) replacedRequest.replacedBy = request;
   setModelsPromise(request);
-  try { return await request; }
+  if (!syncFromComposer && !modelsLoadedAt) updateComposer();
+  const followReplacement = prev => {
+    const next = prev?.replacedBy || (modelsPromise && modelsPromise !== prev ? modelsPromise : null);
+    return next && next.contextKey === contextKey && next.scope === scope && current() ? next : null;
+  };
+  let loaded = [], replacement = null;
+  try {
+    loaded = await request;
+    // 若在 readCachedModelCatalog 或未抛 AbortError 的在途读取中被同上下文强刷/新建升级中止，记录替代请求并在 try/catch 外跟随完成。
+    if (controller?.signal?.aborted) replacement = followReplacement(request);
+  }
   catch (error) {
-    if (controller?.signal?.aborted || error?.name === "AbortError") return [];
-    if (current()) { setModelsRetryAt(Date.now() + catalogRetryMs); setModelLoadError(error.message); }
-    throw error;
+    if (controller?.signal?.aborted || error?.name === "AbortError") {
+      // 同上下文被强刷或历史切新建升级中止时，记录替代请求并在 try/catch 外跟随完成，避免替代请求的真实异常被当前 catch 误按旧 abort 吞掉。
+      replacement = followReplacement(request);
+      if (!replacement) return [];
+    } else {
+      if (current()) {
+        const staleHistoryInNewChat = !!context.threadId
+          && typeof readMainSessionState === "function" && readMainSessionState().creating;
+        if (!staleHistoryInNewChat) {
+          setModelsRetryAt(Date.now() + catalogRetryMs);
+          // 用户要求（OPT-001）：已有可用目录时后台静默核对失败不清空、不报错，不污染按钮提示。
+          if (!(background && modelsLoadedAt > 0)) setModelLoadError(error.message);
+        }
+      }
+      throw error;
+    }
   }
   finally {
     if (modelsPromise === request) {
@@ -122,7 +191,24 @@ export async function loadModels(force = false, { includeAvailable = false } = {
       updateComposer();
       // 展示偏好刷新后通知所有已挂载面板，即使完整目录暂未返回也不能让已打开的模型菜单残留旧条目。
       if (typeof notifyAllPanesModelsUpdated === "function") notifyAllPanesModelsUpdated();
+      if (triggerBackgroundRefresh && current()) void loadModels(true, { background: true }).catch(() => {});
       scheduleCatalogRefresh();
     }
   }
+  while (replacement) {
+    const target = replacement;
+    replacement = null;
+    try {
+      loaded = await target;
+      if (target.controller?.signal?.aborted) replacement = followReplacement(target);
+    } catch (error) {
+      if (target.controller?.signal?.aborted || error?.name === "AbortError") {
+        replacement = followReplacement(target);
+        if (!replacement) return [];
+        continue;
+      }
+      throw error;
+    }
+  }
+  return loaded;
 }

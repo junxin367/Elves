@@ -63,7 +63,8 @@ import {
   rememberedNewChatSettings, selectCreatedThread
 } from "./new-chat-settings.js";
 import {
-  draftPermissionChoices, instancePermissionCatalogs, modelDefaults, modelLoadError, models, modelsLoadedAt,
+  draftPermissionChoices, instancePermissionCatalogs, modelDefaults, modelLoadError,
+  modelSettingsVersion, models, modelsLoadedAt,
   remoteFastWrites, remoteFastWriting, selectedDraftFast, setRemoteFastState,
   setRemoteFastWriting, setSelectedDraftFast
 } from "./options-state.js";
@@ -902,15 +903,21 @@ export function createSessionSendController({
     const instancePreferences = isolatedNewChat ? rememberedNewChatSettings() : null;
     if (instancePreferences && (instancePreferences.model || instancePreferences.reasoningEffort || instancePreferences.permissionMode)) {
       const prefScope = newChatPreferenceScope(), project = creationProject,
-        connection = nativeConnectionVersion, targetAntigravity = backend === "antigravity";
+        connection = nativeConnectionVersion, settingsVer = modelSettingsVersion, targetAntigravity = backend === "antigravity";
+      const needsModels = Boolean(instancePreferences.model || instancePreferences.reasoningEffort);
       const current = () => currentAuthorization() && creatingNow()
         && (targetAntigravity ? activePaneBackend() === "antigravity" : activePaneBackend() === "claude")
         && newChatPreferenceScope() === prefScope && creationProject === project
-        && pane.bindingEpoch === startEpoch && nativeConnectionVersion === connection;
+        && pane.bindingEpoch === startEpoch && nativeConnectionVersion === connection
+        && modelSettingsVersion === settingsVer;
+      let loadedModels;
       try {
         // 用户要求新建会话恢复三项记忆；模型目录及权限能力读取完成后再构造请求，不能把加载中误判为已失效。
-        await Promise.all([
-          instancePreferences.model || instancePreferences.reasoningEffort ? loadModels(false, { includeAvailable: true }) : null,
+        // 用户要求（OPT-001）：已有可用模型目录（含超过 55 分钟但在 7 天回退期内的快照）时直接复用并后台静默刷新，发送不等待网络刷新。
+        [loadedModels] = await Promise.all([
+          needsModels
+            ? loadModels(false, { includeAvailable: true, allowStaleCache: true })
+            : null,
           instancePreferences.permissionMode && session?.capabilities?.sessionPermissions === true ? loadInstancePermissionCatalog(instanceId) : null
         ]);
       } catch (error) {
@@ -918,6 +925,10 @@ export function createSessionSendController({
         return;
       }
       if (!current() || state.sending || state.stopping || hasPendingReceipt() || !connected) return;
+      if (needsModels && Array.isArray(loadedModels) && !loadedModels.length && !(typeof modelsLoadedAt === "number" && modelsLoadedAt > 0)) {
+        notice(`无法确认 ${targetAntigravity ? "Antigravity" : "Claude"} 新会话设置：模型目录尚未就绪，请稍后重试`, true);
+        return;
+      }
       if (instancePreferences.permissionMode && session?.capabilities?.sessionPermissions === true) {
         const catalog = instancePermissionCatalogs.get(instanceId);
         if (catalog?.scope !== startScope || catalog?.error) return;

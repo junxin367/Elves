@@ -21,6 +21,7 @@ import { api } from "../api.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, availableSessionInstances, sessionInstanceEnabled, sessionInstances } from "../session/instances.js";
 import { setInstanceDisplay } from "../session/instance-catalog.js";
+import { removeCachedModelCatalog } from "../session/thread-cache.js";
 import { invalidateModelSettings, setSelectedEffort } from "../composer/options-state.js";
 import { sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import {
@@ -36,6 +37,12 @@ const sections = {
 };
 const settingsInstanceIdPattern = /^[a-z][a-z0-9:_-]{0,159}$/;
 const rememberedSettingsInstances = new Map();
+function evictModelCatalog(scope, targetId) {
+  return (typeof removeCachedModelCatalog === "function"
+    ? removeCachedModelCatalog(scope, targetId)
+    : readCache.remove(scope, "models", targetId === "codex:local" ? "global" : targetId)
+  ).catch(() => {});
+}
 function settingsInstanceStorageKey(scope) {
   return scope ? `elves-settings-instance:${scope}` : "";
 }
@@ -354,13 +361,12 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         mainView.hidden = false;
         syncApiSubpageHeader(null);
         invalidateInstanceSettings(targetId);
-        const removed = readCache.remove(scope, "models", targetId === "codex:local" ? "global" : targetId).catch(() => {});
+        void evictModelCatalog(scope, targetId);
         if (targetId === activeInstanceId()) {
           invalidateModelSettings();
+          // evictModelCatalog 已同步驱逐内存热缓存并写入 readCache 删除标记；先同步启动强刷登记 modelsPromise，再更新输入区。
+          if (scope === privateInputScope(session)) void loadModels(true).catch(() => {});
           updateComposer();
-          void removed.then(() => {
-            if (scope === privateInputScope(session) && targetId === activeInstanceId()) return loadModels(true);
-          }).catch(() => {});
         }
         void refresh(true).then(() => {
           const entryBtn = identityRow.querySelector(".instance-api-entry-btn");
@@ -1060,12 +1066,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         setRuntimeOp(id, { phase: "success", message: okMsg, output: "", failedAction: "" });
         if (alive() && selected === id) notice(okMsg);
         if (upgrade?.upgraded) {
-          const removed = readCache.remove(scope, "models", id === "codex:local" ? "global" : id).catch(() => {});
+          void evictModelCatalog(scope, id);
           if (id === activeInstanceId()) {
-            invalidateModelSettings(); updateComposer();
-            void removed.then(() => {
-              if (scope === privateInputScope(session) && id === activeInstanceId()) return loadModels(true);
-            }).catch(() => {});
+            invalidateModelSettings();
+            if (scope === privateInputScope(session)) void loadModels(true).catch(() => {});
+            updateComposer();
           }
         }
       }
@@ -2001,7 +2006,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
           && ["ultraReasoningEnabled", "defaultServiceTier", "hiddenModelIds"]
             .some(key => Object.hasOwn(settings, key))) {
         // 已确认的配置变更即使设置窗口已关闭也须失效缓存；其他实例的旧磁盘目录同样不能在下次启动恢复。
-        const removed = readCache.remove(scope, "models", id === "codex:local" ? "global" : id).catch(() => {});
+        void evictModelCatalog(scope, id);
         if (id === activeInstanceId()) {
           // 关闭 Ultra 后清理所有已挂载面板（主会话与侧边会话）尚未提交的 Ultra 选择，避免下一次发送继续携带禁用等级；已有原生会话深度保持原值。
           if (record.backend === "codex" && record.settings.ultraReasoningEnabled === false) {
@@ -2014,11 +2019,11 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
               }
             }
           }
-          invalidateModelSettings(); updateComposer();
-          void removed.then(() => {
-            if (scope === privateInputScope(session) && id === activeInstanceId())
-              return loadModels(!Object.hasOwn(settings, "hiddenModelIds"));
-          }).catch(() => {});
+          invalidateModelSettings();
+          if (scope === privateInputScope(session)) {
+            void loadModels(!Object.hasOwn(settings, "hiddenModelIds")).catch(() => {});
+          }
+          updateComposer();
         }
       } else if (name === "skills") {
         // 用户修改原生 Skill 后及时撤销旧补全缓存；只为当前实例主动重读，不借用其他会话的环境探测。

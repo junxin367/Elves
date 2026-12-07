@@ -49827,3 +49827,489 @@ test("主会话与侧边会话统一复用 renderCompactionBanner：正常压缩
   assert.equal(staleRoot.children.length, 1);
   assert.match(staleRoot.children[0].text, /不会自动重发压缩请求/);
 });
+
+test("OPT-001 回归：冷启动 syncSharedSettings 不得清空持久化模型目录，但运行中 instanceRevision 与 epoch 变更仍正确驱逐内存与磁盘缓存", async () => {
+  const store = new Map(), removed = [];
+  const now = Date.now();
+  const snap = (model, displayName) => ({
+    version: currentModelCatalogCacheVersion,
+    loadedAt: now - 60_000,
+    models: [{ id: model, model, displayName, supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }] }],
+    defaults: { model, reasoningEffort: "xhigh" },
+  });
+  store.set("models:global", snap("gpt-5.4", "GPT-5.4"));
+  store.set("models:antigravity:local", snap("gemini-4-neon", "Gemini 4 Neon"));
+  store.set("models:claude:local", snap("claude-opus-4-6", "Claude Opus 4.6"));
+  store.set("models:antigravity:wsl:unlisted", snap("gemini-4-hydrogen", "Gemini 4 Hydrogen"));
+
+  const readCache = {
+    async activate() {},
+    async get(_scope, kind, id) { return store.get(`${kind}:${id}`) ?? null; },
+    async put(_scope, kind, id, val) { store.set(`${kind}:${id}`, val); return true; },
+    async remove(_scope, kind, id) { removed.push(`${kind}:${id}`); store.delete(`${kind}:${id}`); },
+    async invalidate(_scope, kind) {
+      removed.push(`invalidate:${kind}`);
+      for (const key of [...store.keys()]) if (key.startsWith(`${kind}:`)) store.delete(key);
+    },
+  };
+  const makeSnapshot = (epoch, instanceRevision, revision = 1) => ({
+    revision,
+    epoch,
+    instanceRevision,
+    stored: {},
+    settings: {
+      conversationWidth: 950,
+      projectThreadLimit: 5,
+      sessionTypes: { codex: true, claude: true, antigravity: true },
+      sessionInstances: { "codex:local": true, "claude:local": true, "antigravity:local": true },
+      sessionFilter: "all",
+      sidebar: {},
+      newChat: { "antigravity:local": { model: "gemini-4-neon", reasoningEffort: "xhigh" } },
+      notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
+    },
+  });
+  const session = {
+    device: { id: "dev-opt001", createdAtMs: 1700000000000 },
+    readOnly: false,
+    claudeInstanceId: "claude:local",
+    capabilities: { sharedSettings: true },
+    sharedSettings: makeSnapshot("epoch-1", 0, 1),
+  };
+
+  let forceReloads = 0;
+  const ctx = rawVm.createContext({
+    Date, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error,
+    setTimeout, clearTimeout, structuredClone,
+    URLSearchParams, location: { hash: "", pathname: "/", search: "" }, history: { state: null, replaceState() {} },
+    $: () => null, notice() {},
+    loadModels: async force => { if (force) forceReloads += 1; return []; },
+    refreshSkillCatalog: async () => {},
+    renderSidebar() {}, updateComposer() {}, applyAppearance() {}, syncAppearanceThemeControls() {},
+    applySessionPreferences() {}, loadSessionInstances: async () => {},
+    getMainPaneRef: () => null,
+    readMainSessionState: () => ({ selectedId: null, thread: null, creating: false }),
+    session, connected: true, sidebar: null, setSidebar(v) { ctx.sidebar = v; },
+    readCache, appearance: { sessionTypes: { codex: true, claude: false, antigravity: false }, sessionInstances: null },
+    newChatModels: new Map(), projectVisibleThreadCounts: new Map(),
+    privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
+    conversationBackend: () => "codex",
+    createSidebarPreferenceStore: () => ({ read: () => ({}) }),
+    legacySharedAppearance: () => ({}),
+    isAndroidContainer: () => false,
+    getAndroidNotificationSettings: async () => null,
+    setAndroidNotificationSettings: async () => {},
+    permissionModeKnown: () => true,
+    api: async () => ({ ok: true }),
+    threadDeleted: () => false,
+    normalizeRelatedView: () => null,
+    relatedSessionView: null, relatedThreadViews: new Map(), threadSubagentCapabilities: new Map(),
+    recentHistoryPage: null, visibleMessageAnchor: () => null,
+    relatedHistoryKey: "k",
+    catalogCacheMs: 3600_000, catalogRefreshAheadMs: 300_000, catalogRetryMs: 60_000, catalogFallbackMs: 7 * 86400_000,
+    catalogUsable: v => Number.isFinite(v?.loadedAt) && v.loadedAt > 0,
+    validCachedSkill: () => true,
+    setAppliedGlobalSkills() {}, setAppliedSkillCatalog() {}, setGlobalSkillChoices() {}, setGlobalSkillEpoch() {},
+    setGlobalSkillsInvalidated() {}, setGlobalSkillsLoadedAt() {}, setSkillCatalogRevision() {},
+    skillCatalogRequests: new Map(), skillCatalogRetryAt: new Map(), skillCatalogRevision: 0,
+    skillCatalogs: new Map(), skillScopeAliases: new Map(), stopCatalogRefresh() {},
+    creationInstanceId: "codex:local",
+    localStorage: { length: 0, key: () => null, getItem: () => null },
+  });
+  for (const mod of [
+    "features/composer/options-state.js",
+    "features/session/instances.js",
+    "features/session/thread-cache.js",
+    "features/session/thread-display.js",
+    "features/settings/shared-state.js",
+  ]) {
+    rawVm.runInContext(remoteSource.moduleText(mod), ctx, { filename: mod });
+  }
+  rawVm.runInContext("const state = sharedSettingsState;\n" + remoteSource.moduleText("features/settings/shared.js"), ctx, { filename: "features/settings/shared.js" });
+
+  // 0) 若首次连接旧服务不含 sharedSettings（state.scope 非空但 state.epoch 为空），随后升级为支持 sharedSettings 时首包也不得误删缓存
+  const legacySession = { ...session, capabilities: { sharedSettings: false }, sharedSettings: undefined };
+  await ctx.restoreReadViews(session);
+  ctx.syncSharedSettings(legacySession);
+  ctx.syncSharedSettings(session);
+  ctx.warmCachedModelCatalogs(ctx.availableSessionInstances().map(i => i.id));
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(removed, [], "冷启动（含旧服务升级后首包 sharedSettings）不得删除持久化模型目录缓存");
+  assert.equal(rawVm.runInContext("models.length", ctx), 1, "restoreReadViews 刚恢复的 Codex 目录不得被冷启动同步清空");
+  assert.equal(ctx.peekCachedModelCatalog("codex")?.models[0]?.model, "gpt-5.4");
+  assert.equal(ctx.peekCachedModelCatalog("antigravity:local")?.models[0]?.model, "gemini-4-neon");
+  assert.equal(ctx.peekCachedModelCatalog("claude:local")?.models[0]?.model, "claude-opus-4-6");
+
+  // 1.5) 慢速后台读盘返回旧快照时，不得覆盖期间已由网络写入内存热缓存的更新鲜快照
+  const freshSnap = {
+    version: currentModelCatalogCacheVersion,
+    loadedAt: now + 5_000,
+    models: [{ id: "gemini-4-neon-new", model: "gemini-4-neon-new", displayName: "Gemini 4 Neon New", supportedReasoningEfforts: [] }],
+    defaults: { model: "gemini-4-neon-new", reasoningEffort: "" },
+  };
+  let releaseSlowRead;
+  const origGet = readCache.get;
+  readCache.get = async (_scope, kind, id) => {
+    if (kind === "models" && id === "antigravity:local") {
+      return await new Promise(r => { releaseSlowRead = () => r(store.get("models:antigravity:local")); });
+    }
+    return origGet(_scope, kind, id);
+  };
+  rawVm.runInContext('cachedModelCatalogs.delete(JSON.stringify([privateInputScope(session), "antigravity:local"]));', ctx);
+  const slowWarm = ctx.readCachedModelCatalog("antigravity:local");
+  ctx.rememberCachedModelCatalog("antigravity:local", freshSnap, { persist: false });
+  releaseSlowRead();
+  const warmResult = await slowWarm;
+  readCache.get = origGet;
+  assert.equal(warmResult?.models[0]?.model, "gemini-4-neon-new");
+  assert.equal(ctx.peekCachedModelCatalog("antigravity:local")?.models[0]?.model, "gemini-4-neon-new",
+    "慢速读盘旧快照不得回盖更新鲜的内存热缓存");
+
+  // 2) 运行中单实例 instanceRevision 递增（modelCatalogChanged !== false）：只驱逐受影响实例的内存与磁盘缓存
+  ctx.applySnapshot(makeSnapshot("epoch-1", 1, 1), ctx.privateInputScope(session), {
+    instanceId: "antigravity:local",
+    instanceRevision: 1,
+    modelCatalogChanged: true,
+  }, "epoch-1");
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(removed, ["models:antigravity:local"]);
+  assert.equal(ctx.peekCachedModelCatalog("antigravity:local"), null, "变更实例的内存热缓存必须同步驱逐");
+  assert.equal(ctx.peekCachedModelCatalog("codex")?.models[0]?.model, "gpt-5.4", "无关实例缓存应保留");
+
+  // 3) 运行中服务端 epoch 变更：经 clearCachedModelCatalogs 驱逐该 scope 全部 models 缓存（含未出现在实例列表中的旧缓存）
+  await ctx.readCachedModelCatalog("antigravity:wsl:unlisted");
+  assert.equal(ctx.peekCachedModelCatalog("antigravity:wsl:unlisted")?.models[0]?.model, "gemini-4-hydrogen");
+  ctx.getMainPaneRef = key => key === "form" ? {} : null;
+  ctx.applySnapshot(makeSnapshot("epoch-2", 0, 1), ctx.privateInputScope(session), {}, "epoch-1");
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(removed.includes("invalidate:models"), "全量失效须调用 readCache.invalidate 清理整类 models");
+  assert.equal(ctx.peekCachedModelCatalog("codex"), null);
+  assert.equal(ctx.peekCachedModelCatalog("claude:local"), null);
+  assert.equal(ctx.peekCachedModelCatalog("antigravity:wsl:unlisted"), null, "未出现在当前实例列表的旧缓存也必须同步驱逐");
+  assert.equal(store.size, 0, "磁盘 models 持久缓存应已全部失效");
+  assert.equal(forceReloads, 1, "运行中 epoch 变更应触发当前实例强制重读");
+});
+
+test("OPT-001 回归：新建会话切换实例优先同步命中内存热缓存，未命中时同步登记 modelsPromise 绝不显示“模型信息暂不可用”", async () => {
+  const store = new Map();
+  let resolveApi = null, apiCalls = 0;
+  const rendered = [];
+  const labelOf = ctx => rawVm.runInContext(`(() => {
+    const id = currentModelId();
+    const matched = modelForId(id);
+    return matched?.displayName || id || (modelsPromise || (selectedId && !thread) ? "正在读取模型…" : "模型信息暂不可用");
+  })()`, ctx);
+
+  function buildCtx() {
+    rendered.length = 0;
+    apiCalls = 0;
+    resolveApi = null;
+    const session = { device: { id: "dev-switch", createdAtMs: 1700000000000 }, readOnly: false };
+    const ctx = rawVm.createContext({
+      Date, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error, AbortController,
+      setTimeout, clearTimeout,
+      session, nativeConnectionVersion: 1,
+      selectedId: null, thread: null, creating: true, creationProject: "",
+      activeBackend: () => "antigravity",
+      activeInstanceId: () => "antigravity:local",
+      sessionInstanceEnabled: () => true,
+      isClaude: () => false, isAntigravity: () => true,
+      privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
+      readMainSessionState: () => ({ selectedId: ctx.selectedId, thread: ctx.thread, creating: ctx.creating }),
+      readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
+      getAllRegisteredConversationPanes: () => [],
+      notifyAllPanesModelsUpdated() {},
+      scheduleCatalogRefresh() {},
+      validRelatedThreadId: () => false, threadDeleted: () => false,
+      currentThreadDisplay: () => null,
+      rememberedNewChatSettings: () => ({ model: "gemini-4-neon", reasoningEffort: "xhigh" }),
+      rememberedNewChatModel: () => rawVm.runInContext('modelForId("gemini-4-neon")', ctx),
+      codexCreationDefaults: () => null,
+      readCache: {
+        async get(_s, kind, id) {
+          await new Promise(r => setTimeout(r, 8));
+          return store.get(`${kind}:${id}`) ?? null;
+        },
+        async put(_s, kind, id, val) { store.set(`${kind}:${id}`, val); return true; },
+        async remove(_s, kind, id) { store.delete(`${kind}:${id}`); },
+      },
+      api: async () => {
+        apiCalls += 1;
+        return await new Promise(r => { resolveApi = r; });
+      },
+      updateComposer() {
+        ctx.syncBackendModels();
+        rendered.push(labelOf(ctx));
+      },
+      $: () => null,
+      normalizeRelatedView: () => null,
+      relatedSessionView: null, relatedThreadViews: new Map(), threadSubagentCapabilities: new Map(),
+      recentHistoryPage: null, visibleMessageAnchor: () => null,
+      setAppliedGlobalSkills() {}, setAppliedSkillCatalog() {}, setGlobalSkillChoices() {}, setGlobalSkillEpoch() {},
+      setGlobalSkillsInvalidated() {}, setGlobalSkillsLoadedAt() {}, setSkillCatalogRevision() {},
+      skillCatalogRequests: new Map(), skillCatalogRetryAt: new Map(), skillCatalogRevision: 0,
+      skillCatalogs: new Map(), skillScopeAliases: new Map(), stopCatalogRefresh() {},
+      permissionModeKnown: () => true,
+      getConversationPanesForThread: () => [], getMainPaneComposer: () => ({ state: { selectedModel: "", selectedEffort: "" } }),
+    });
+    for (const mod of [
+      "features/composer/options-state.js",
+      "features/composer/skill-catalog.js",
+      "features/composer/model-identity.js",
+      "features/session/thread-cache.js",
+      "features/composer/model-catalog.js",
+      "features/composer/model-choice.js",
+      "features/composer/models.js",
+    ]) {
+      rawVm.runInContext(remoteSource.moduleText(mod), ctx, { filename: mod });
+    }
+    ctx.setReadScope(ctx.privateInputScope(session));
+    return ctx;
+  }
+
+  // 场景 A：无任何缓存（首次使用），同步帧立即显示“正在读取模型…”，整个网络探测期间不得显示“模型信息暂不可用”
+  store.clear();
+  const ctxMiss = buildCtx();
+  ctxMiss.updateComposer();
+  assert.equal(rendered[0], "正在读取模型…", "同步首帧应为“正在读取模型…”，不得闪出“模型信息暂不可用”");
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(apiCalls, 1);
+  assert.equal(rendered.at(-1), "正在读取模型…", "网络探测在途期间不得停在“模型信息暂不可用”");
+  resolveApi({
+    ok: true, catalogComplete: true, defaultModel: "gemini-4-neon", defaultReasoningEffort: "xhigh",
+    data: [{ id: "gemini-4-neon", model: "gemini-4-neon", displayName: "Gemini 4 Neon", supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }] }],
+  });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(rendered.at(-1), "Gemini 4 Neon");
+  assert.ok(!rendered.includes("模型信息暂不可用"));
+
+  // 场景 B：仅存在持久化缓存（刚重启尚未预热内存），同步帧显示“正在读取模型…”随后直接从磁盘恢复且不发网络
+  const ctxDisk = buildCtx();
+  ctxDisk.updateComposer();
+  assert.equal(rendered[0], "正在读取模型…");
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(apiCalls, 0, "磁盘缓存新鲜时不应发起网络请求");
+  assert.equal(rendered.at(-1), "Gemini 4 Neon");
+  assert.ok(!rendered.includes("模型信息暂不可用"));
+
+  // 场景 C：已预热内存热缓存，切回实例首帧 0ms 直接显示“Gemini 4 Neon”，连“正在读取模型…”都不闪，且通知侧边面板同步刷新
+  let sideNotifies = 0;
+  ctxDisk.notifySidePanesModelsUpdated = () => { sideNotifies += 1; };
+  rawVm.runInContext('setModelsScope("codex"); setModels([]); setModelsLoadedAt(0); setModelDefaults({ model: "", reasoningEffort: "" });', ctxDisk);
+  rendered.length = 0;
+  ctxDisk.updateComposer();
+  assert.deepEqual(rendered, ["Gemini 4 Neon"], "命中内存热缓存时同步首帧应直接展示模型名");
+  assert.equal(sideNotifies, 1, "同步命中内存热缓存也应通知侧边会话面板刷新");
+  assert.equal(apiCalls, 0);
+});
+
+test("OPT-001 回归：Claude 历史会话仅返回 catalogComplete:false 后进入同实例新建会话立即补读完整目录", async () => {
+  const calls = [];
+  let pendingHistory = null;
+  const session = { device: { id: "dev-claude", createdAtMs: 1700000000000 }, readOnly: false };
+  const ctx = rawVm.createContext({
+    Date, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error, AbortController,
+    setTimeout, clearTimeout,
+    session, nativeConnectionVersion: 1,
+    selectedId: "claude-old-1", thread: { id: "claude-old-1", model: "claude-opus-4-6" }, creating: false, creationProject: "",
+    activeBackend: () => "claude",
+    activeInstanceId: () => "claude:local",
+    sessionInstanceEnabled: () => true,
+    isClaude: () => true, isAntigravity: () => false,
+    privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
+    readMainSessionState: () => ({ selectedId: ctx.selectedId, thread: ctx.thread, creating: ctx.creating }),
+    readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
+    getAllRegisteredConversationPanes: () => [],
+    notifyAllPanesModelsUpdated() {},
+    scheduleCatalogRefresh() {},
+    validRelatedThreadId: () => false, threadDeleted: () => false,
+    currentThreadDisplay: () => ctx.thread,
+    rememberedNewChatSettings: () => ({ model: "claude-opus-4-6", reasoningEffort: "high" }),
+    rememberedNewChatModel: () => rawVm.runInContext('modelForId("claude-opus-4-6")', ctx),
+    codexCreationDefaults: () => null,
+    readCache: { async get() { return null; }, async put() { return true; }, async remove() {} },
+    api: async (_path, payload) => {
+      calls.push({ ...payload });
+      if (payload.threadId) {
+        return await new Promise(r => { pendingHistory = r; });
+      }
+      return {
+        ok: true, backend: "claude", catalogComplete: true,
+        defaultModel: "claude-opus-4-6", defaultReasoningEffort: "high",
+        data: [{ id: "claude-opus-4-6", model: "claude-opus-4-6", displayName: "Claude Opus 4.6", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+      };
+    },
+    updateComposer() { ctx.syncBackendModels(); },
+    $: () => null,
+    normalizeRelatedView: () => null,
+    relatedSessionView: null, relatedThreadViews: new Map(), threadSubagentCapabilities: new Map(),
+    recentHistoryPage: null, visibleMessageAnchor: () => null,
+    setAppliedGlobalSkills() {}, setAppliedSkillCatalog() {}, setGlobalSkillChoices() {}, setGlobalSkillEpoch() {},
+    setGlobalSkillsInvalidated() {}, setGlobalSkillsLoadedAt() {}, setSkillCatalogRevision() {},
+    skillCatalogRequests: new Map(), skillCatalogRetryAt: new Map(), skillCatalogRevision: 0,
+    skillCatalogs: new Map(), skillScopeAliases: new Map(), stopCatalogRefresh() {},
+    permissionModeKnown: () => true,
+    getConversationPanesForThread: () => [], getMainPaneComposer: () => ({ state: { selectedModel: "", selectedEffort: "" } }),
+  });
+  for (const mod of [
+    "features/composer/options-state.js",
+    "features/composer/skill-catalog.js",
+    "features/composer/model-identity.js",
+    "features/session/thread-cache.js",
+    "features/composer/model-catalog.js",
+    "features/composer/model-choice.js",
+    "features/composer/models.js",
+  ]) {
+    rawVm.runInContext(remoteSource.moduleText(mod), ctx, { filename: mod });
+  }
+  ctx.setReadScope(ctx.privateInputScope(session));
+
+  // 1) 浏览历史 Claude 会话期间即切入同实例新建会话，历史请求随后返回 catalogComplete:false 也不得阻断新建补读
+  ctx.syncBackendModels();
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].threadId, "claude-old-1");
+  ctx.selectedId = null; ctx.thread = null; ctx.creating = true;
+  pendingHistory({ ok: true, backend: "claude", catalogComplete: false, data: [{ id: "claude-opus-4-6", model: "claude-opus-4-6" }] });
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(calls.length, 2, "历史 catalogComplete:false 后进入同实例新建会话必须自动补读完整目录");
+  assert.equal(calls[1].threadId, undefined);
+  assert.equal(rawVm.runInContext("models.length", ctx), 1);
+  assert.ok(rawVm.runInContext("modelsLoadedAt", ctx) > 0);
+});
+
+test("OPT-001 回归：强刷升级不吞 forceReload、超 55 分钟发送不阻塞、后台核对失败不污染错误提示，且 startNewChat() 清除历史退避", async () => {
+  const apiRequests = [];
+  const store = new Map();
+  let failNextApi = false;
+  const session = { device: { id: "dev-review", createdAtMs: 1700000000000 }, readOnly: false };
+  const ctx = rawVm.createContext({
+    Date, Map, Set, Object, Array, JSON, Promise, Math, Number, String, Boolean, RegExp, Error, AbortController,
+    setTimeout, clearTimeout,
+    session, nativeConnectionVersion: 1,
+    selectedId: null, thread: null, creating: true, creationProject: "", creationInstanceId: "claude:local", creationBackend: "claude",
+    activeBackend: () => "claude",
+    activeInstanceId: () => "claude:local",
+    sessionInstanceEnabled: () => true,
+    isClaude: () => true, isAntigravity: () => false,
+    privateInputScope: s => s ? JSON.stringify([s.device.id, s.device.createdAtMs]) : null,
+    readMainSessionState: () => ({ selectedId: ctx.selectedId, thread: ctx.thread, creating: ctx.creating, selectionVersion: 1 }),
+    readMainComposerState: () => ({ selectedModel: "", selectedEffort: "" }),
+    getAllRegisteredConversationPanes: () => [],
+    notifyAllPanesModelsUpdated() {},
+    scheduleCatalogRefresh() {},
+    validRelatedThreadId: () => false, threadDeleted: () => false,
+    currentThreadDisplay: () => ctx.thread,
+    readCache: {
+      async get(_s, kind, id) { return store.get(`${kind}:${id}`) ?? null; },
+      async put(_s, kind, id, val) { store.set(`${kind}:${id}`, val); return true; },
+      async remove(_s, kind, id) { store.delete(`${kind}:${id}`); },
+      async invalidate() { store.clear(); },
+    },
+    api: async (_path, payload, _id, signal) => {
+      const req = { payload: { ...payload }, aborted: false, deferred: deferred() };
+      signal?.addEventListener?.("abort", () => { req.aborted = true; req.deferred.reject(Object.assign(new Error("aborted"), { name: "AbortError" })); });
+      apiRequests.push(req);
+      if (failNextApi) {
+        failNextApi = false;
+        throw new Error("后台刷新临时失败");
+      }
+      return await req.deferred.promise;
+    },
+    updateComposer() { ctx.syncBackendModels(); },
+    $: () => ({ textContent: "", hidden: false }),
+    normalizeRelatedView: () => null,
+    relatedSessionView: null, relatedThreadViews: new Map(), threadSubagentCapabilities: new Map(),
+    recentHistoryPage: null, visibleMessageAnchor: () => null,
+    setAppliedGlobalSkills() {}, setAppliedSkillCatalog() {}, setGlobalSkillChoices() {}, setGlobalSkillEpoch() {},
+    setGlobalSkillsInvalidated() {}, setGlobalSkillsLoadedAt() {}, setSkillCatalogRevision() {},
+    skillCatalogRequests: new Map(), skillCatalogRetryAt: new Map(), skillCatalogRevision: 0,
+    skillCatalogs: new Map(), skillScopeAliases: new Map(), stopCatalogRefresh() {},
+    permissionModeKnown: () => true,
+    getConversationPanesForThread: () => [], getMainPaneComposer: () => ({ state: { selectedModel: "", selectedEffort: "" } }),
+    // startNewChat 所需桩函数
+    setSuppressAutomaticNewChat() {}, cancelMessageEdit() {}, closeMobileSidebar() {},
+    selectedThreadProjectId: () => "", closePopup() {}, rememberDraft() {}, rememberTranscript() {},
+    clearThreadInlineError() {}, resetMessages() {}, setEditingQueuedMessage() {},
+    getMainPaneRef: () => null, setSelectValue() {},
+    getMainConversationPane: () => ({ rebind({ threadId, creating }) { ctx.selectedId = threadId; ctx.thread = null; ctx.creating = creating === true; } }),
+    setRelatedSessionView() {}, setRelatedReturnTranscript() {}, sessionMenu: null, syncRelatedSessionLayout() {},
+    setCreationProject() {}, newChatBackendOptions: () => [{ value: "claude:local", backend: "claude" }],
+    setCreationInstanceId(v) { ctx.creationInstanceId = v; }, assignCreationBackend(v) { ctx.creationBackend = v; },
+    syncReceiptSelection() {}, renderMessages() {}, syncConnectionForActiveBackend() {},
+    syncNewChatHash() {}, sessionTools: null, restoreDraft() {}, draftKey: () => "",
+    resetComposerOptions() {}, renderApprovals() {}, renderSidebar() {}, rememberReadingPosition() {},
+    canMainPaneTakeFocus: () => false, focusPromptEnd() {},
+  });
+  for (const mod of [
+    "features/composer/options-state.js",
+    "features/composer/skill-catalog.js",
+    "features/composer/model-identity.js",
+    "features/session/thread-cache.js",
+    "features/composer/model-catalog.js",
+    "features/composer/models.js",
+  ]) {
+    rawVm.runInContext(remoteSource.moduleText(mod), ctx, { filename: mod });
+  }
+  rawVm.runInContext(remoteSource.section("async function startNewChat(", "function canSelectRelatedView("), ctx, { filename: "features/conversation/selection.js" });
+  ctx.setReadScope(ctx.privateInputScope(session));
+
+  // 1) 同上下文非强刷在途时，loadModels(true) 必须中止旧请求并真正发送 forceReload:true，且旧调用方跟随替代请求收到完整目录而非 []
+  const normal = ctx.loadModels(false);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(apiRequests.length, 1);
+  assert.equal(apiRequests[0].payload.forceReload, false);
+  const forced = ctx.loadModels(true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(apiRequests[0].aborted, true, "强刷应立即中止同上下文的非强刷在途请求");
+  assert.equal(apiRequests.length, 2);
+  assert.equal(apiRequests[1].payload.forceReload, true, "loadModels(true) 不得被旧非强刷请求吞掉");
+  apiRequests[1].deferred.resolve({
+    ok: true, catalogComplete: true, defaultModel: "claude-opus-4-6", defaultReasoningEffort: "high",
+    data: [{ id: "claude-opus-4-6", model: "claude-opus-4-6", displayName: "Claude Opus 4.6", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+  });
+  const [normalResult, forcedResult] = await Promise.all([normal, forced]);
+  assert.equal(normalResult.length, 1, "被同上下文强刷升级中止的旧调用方应跟随替代请求收到目录，避免发送预检误收空数组");
+  assert.equal(forcedResult.length, 1);
+  assert.equal(rawVm.runInContext("models.length", ctx), 1);
+
+  // 2) 超 55 分钟（但在 7 天内）的已有目录，allowStaleCache:true 立即返回不阻塞，同时后台静默刷新失败不污染 modelLoadError
+  rawVm.runInContext("setModelsLoadedAt(Date.now() - 58 * 60 * 1000);", ctx);
+  failNextApi = true;
+  const beforeBg = apiRequests.length;
+  const fastResult = await ctx.loadModels(false, { includeAvailable: true, allowStaleCache: true });
+  assert.equal(fastResult.length, 1, "超 55 分钟目录带 allowStaleCache 应立即复用不阻塞发送");
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(apiRequests.length, beforeBg + 1, "应已在后台触发静默刷新");
+  assert.equal(rawVm.runInContext("modelLoadError", ctx), "", "已有可用目录时后台刷新失败不得覆盖 modelLoadError");
+
+  // 3) 历史 Claude 会话已完成并返回 catalogComplete:false 写入 60s 退避后，显式调用 startNewChat() 必须清退避并立即拉取完整目录
+  rawVm.runInContext('setModelsScope("claude:local"); setModels([]); setModelsLoadedAt(0); setModelsRetryAt(Date.now() + 60_000); setModelLoadError("");', ctx);
+  ctx.selectedId = "claude-history-done"; ctx.thread = { id: "claude-history-done" }; ctx.creating = false;
+  store.clear();
+  rawVm.runInContext("cachedModelCatalogs.clear();", ctx);
+  const beforeStartNew = apiRequests.length;
+  await ctx.startNewChat("");
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(apiRequests.length, beforeStartNew + 1, "startNewChat() 必须清除历史 catalogComplete:false 留下的 60s 退避并立即补读目录");
+  assert.equal(apiRequests.at(-1).payload.threadId, undefined);
+  apiRequests.at(-1).deferred.resolve({
+    ok: true, catalogComplete: true, defaultModel: "claude-opus-4-6", defaultReasoningEffort: "high",
+    data: [{ id: "claude-opus-4-6", model: "claude-opus-4-6", displayName: "Claude Opus 4.6", supportedReasoningEfforts: [{ reasoningEffort: "high" }] }],
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.ok(rawVm.runInContext("modelsLoadedAt", ctx) > 0);
+
+  // 4) request1 在 readCachedModelCatalog 阶段被同上下文强刷 request2 中止，随后 request2 抛出真实网络错误时不得被旧 catch 吞成 []
+  rawVm.runInContext('setModels([]); setModelsLoadedAt(0); setModelsRetryAt(0); setModelLoadError(""); cachedModelCatalogs.clear();', ctx);
+  store.clear();
+  let releaseSlowCache;
+  const origCacheGet = ctx.readCache.get;
+  ctx.readCache.get = async () => await new Promise(r => { releaseSlowCache = () => r(null); });
+  const waitingCache = ctx.loadModels(false);
+  failNextApi = true;
+  const forcedFail = ctx.loadModels(true);
+  releaseSlowCache();
+  await assert.rejects(forcedFail, /后台刷新临时失败/);
+  await assert.rejects(waitingCache, /后台刷新临时失败/, "替代请求抛出的非 AbortError 异常必须透传给跟随方，不得被旧请求 catch 吞成 []");
+  ctx.readCache.get = origCacheGet;
+});

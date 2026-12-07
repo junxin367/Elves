@@ -22,6 +22,9 @@ import { restoreDraft, restoreQueuedMessageEdit } from "../composer/draft-restor
 import { draftKey, rememberDraft } from "../composer/drafts.js";
 import { reconcileRemoteFastPreference } from "../composer/model-catalog.js";
 import { resetComposerOptions } from "../composer/new-chat.js";
+import {
+  modelsLoadedAt, modelsPromise, setModelLoadError, setModelsPromise, setModelsRetryAt
+} from "../composer/options-state.js";
 import { focusPromptEnd, requestPromptEndFocus, syncRequestedPromptEndFocus } from "../composer/prompt-editor.js";
 import { renderSelectedSkills } from "../composer/selected-skills.js";
 import { setSelectedSkills } from "../composer/skill-catalog.js";
@@ -108,6 +111,15 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   syncNewChatHash();
   sessionTools?.updateContext();
   restoreDraft(draftKey()); resetComposerOptions(); renderApprovals();
+  // 若同实例目录尚未完整加载（例如刚看过历史 Claude 会话仅收到 catalogComplete:false、历史读取仍在途或上次读取临时失败），
+  // 显式进入新建会话时中止陈旧的历史读取并清除退避与旧错误，让 updateComposer -> syncBackendModels 立即补读完整目录。
+  if (!modelsLoadedAt) {
+    if (modelsPromise?.threadId) {
+      modelsPromise.controller?.abort();
+      setModelsPromise(null);
+    }
+    setModelsRetryAt(0); setModelLoadError("");
+  }
   $("#thread-title").textContent = "新建会话"; $("#thread-path").textContent = "在本机创建会话";
   const projectSlotEl = getMainPaneRef("projectSelectSlot");
   if (projectSlotEl) projectSlotEl.hidden = false;

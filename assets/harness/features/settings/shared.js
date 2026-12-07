@@ -7,7 +7,6 @@ import { notice } from "../../ui/notice.js";
 import { loadModels, refreshSkillCatalog, renderSidebar, updateComposer } from "../../core/actions.js";
 import { getMainPaneRef } from "../../core/pane-registry.js";
 import { connected, session } from "../../core/state.js";
-import { readCache } from "../../core/stores.js";
 import { api } from "../api.js";
 import { applyAppearance } from "../appearance/apply.js";
 import { appearance, legacySharedAppearance, syncAppearanceThemeControls } from "../appearance/theme.js";
@@ -16,6 +15,7 @@ import { instancePermissionCatalogs, invalidateModelSettings, models } from "../
 import { privateInputScope } from "../session/capabilities.js";
 import { applySessionPreferences, loadSessionInstances } from "../session/instance-catalog.js";
 import { activeInstanceId, availableSessionInstances } from "../session/instances.js";
+import { clearCachedModelCatalogs, removeCachedModelCatalog } from "../session/thread-cache.js";
 import { projectVisibleThreadCounts } from "../sidebar/list-state.js";
 import { defaultSharedSettings, notifySharedSettings, sharedSettingsState as state } from "./shared-state.js";
 
@@ -58,11 +58,15 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
   checkedSnapshot(snapshot);
   if (scope !== privateInputScope(session)) return false;
   if (state.scope === scope && state.epoch !== expectedEpoch) return false;
+  const initial = !state.scope || !state.epoch;
   const reset = state.scope !== scope || state.epoch !== snapshot.epoch;
   if (!reset && snapshot.revision < state.revision) return false;
   const recovered = !state.ready;
   const changed = reset || snapshot.revision !== state.revision;
-  const nativeChanged = reset || snapshot.instanceRevision > state.instanceRevision;
+  // 用户要求（OPT-001）：模型目录跨会话与页面重启复用。冷启动首次收到共享设置快照（state.scope 尚为空）是初始同步，
+  // 不得当作实例设置变更而删掉持久化模型目录或作废 restoreReadViews 刚恢复的目录；
+  // 仅在运行中已建立 scope 后发生跨授权、服务 epoch 变更或 instanceRevision 递增时才触发失效清理。
+  const nativeChanged = !initial && (reset || snapshot.instanceRevision > state.instanceRevision);
   const currentReadOnly = Boolean(session?.readOnly);
   const readOnlyChanged = !reset && observedReadOnly !== null && observedReadOnly !== currentReadOnly;
   observedReadOnly = currentReadOnly;
@@ -95,15 +99,19 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
     const instances = id ? [id] : availableSessionInstances().map(instance => instance.id);
     for (const target of instances) {
       instancePermissionCatalogs.delete(target);
-      if (modelsChanged)
-        void readCache.remove(scope, "models", target === "codex:local" ? "global" : target).catch(() => {});
+    }
+    if (modelsChanged) {
+      // 全量失效（如运行中 epoch 变更或跳号）统一清整类 models 缓存，避免遗漏暂未出现在实例列表中的旧快照。
+      if (id) void removeCachedModelCatalog(scope, id).catch(() => {});
+      else void clearCachedModelCatalogs(scope, instances).catch(() => {});
     }
     if (!id || id === activeInstanceId()) {
       if (modelsChanged) {
         invalidateModelSettings();
         if (getMainPaneRef("form")) {
-          updateComposer();
+          // 先同步启动 loadModels 登记 modelsPromise，再更新输入区，避免失效瞬间按钮闪现“模型信息暂不可用”。
           void loadModels(true).catch(() => {});
+          updateComposer();
         }
       }
       if (skillsChanged && getMainPaneRef("form")) void refreshSkillCatalog().catch(() => {});

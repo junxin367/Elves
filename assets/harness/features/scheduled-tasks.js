@@ -1251,7 +1251,7 @@ export function mountScheduledTasksPage(root) {
     const request = api("/api/read/models", { backend, instanceId, includeAvailable: true });
     request.catch(() => {});
     let fromCache = false;
-    const cached = await readCachedInstanceModels(instanceId);
+    const cached = typeof readCachedInstanceModels === "function" ? await readCachedInstanceModels(instanceId) : null;
     if (disposed || epoch !== modelEpoch || instanceSelect.value !== instanceId) return false;
     if (cached) {
       fromCache = true;
