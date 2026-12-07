@@ -64,7 +64,7 @@ import {
   connectionRttDescription, currentChannelMeasurements, loginPageCleanup,
   markMessageChannelUnavailable, setAuthenticationRequired, stream
 } from "./session/connection-state.js";
-import { availableSessionInstances, newChatBackendOptions } from "./session/instances.js";
+import { availableSessionInstances, creationLocationText, newChatBackendOptions } from "./session/instances.js";
 import { mountWorkspaceOpenIn } from "./session/open-in.js";
 import { disconnect, refreshConnectionFromIndicator } from "./session/lifecycle.js";
 import { showLogin } from "./session/login.js";
@@ -179,6 +179,12 @@ export function shell() {
         if (backendSelect && backendSelect.dataset.wslDistribution !== distribution) {
           backendSelect.dataset.wslDistribution = distribution;
           setSelectOptions(backendSelect, newChatBackendOptions(), creationInstanceId);
+        }
+        // 用户要求新建会话顶部说明按所选实例的本机/WSL 环境动态切换；实例目录异步补齐发行版名称后由此同步刷新。
+        if (mainPane?.creating) {
+          const pathNode = $("#thread-path");
+          const nextLocation = creationLocationText(creationInstanceId);
+          if (pathNode && pathNode.textContent !== nextLocation) pathNode.textContent = nextLocation;
         }
         // 用户要求已选会话顶部显示对应品牌；图标独立于标题文字，标题更新不会清掉图标，新建/欢迎页不残留旧品牌。
         const backendMark = $("#thread-backend-icon");

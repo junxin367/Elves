@@ -29,6 +29,7 @@ export function availableSessionInstances() {
   // 避免点击历史 Antigravity 会话时误判为“此会话实例尚未启用”并卡在“正在读取模型...”。
   const fallback = [{ id: "codex:local", backend: "codex", label: "Codex", ready: true, legacyDefault: true },
     ...(session?.claudeInstanceId ? [{ id: session.claudeInstanceId, backend: "claude",
+      distribution: session.claudeWslDistribution || "",
       label: ["Claude", session.claudeWslDistribution].filter(Boolean).join(" · "), ready: true, legacyDefault: true }] : [])];
   if (appearance.sessionInstances && typeof appearance.sessionInstances === "object") {
     for (const [id, enabled] of Object.entries(appearance.sessionInstances)) {
@@ -149,4 +150,17 @@ export function threadLocation(value) {
   const distribution = value?.wslDistribution
     || availableSessionInstances().find(instance => instance.id === value?.instanceId)?.distribution;
   return [distribution, value?.cwd].filter(Boolean).join(" · ");
+}
+export function creationLocationText(instanceId = creationInstanceId) {
+  // 用户要求新建会话顶部说明按所选实例是否为 WSL 调整：本机保留“在本机创建会话”，
+  // WSL 实例按所属发行版展示“在 WSL（<发行版>）创建会话”（目录未补齐发行版前先回退“在 WSL 创建会话”）；
+  // 与 startNewChat、setCreationBackend、shell.js 的 onBeforeComposerUpdate 同步联动。
+  const id = typeof instanceId === "string" ? instanceId : "";
+  const instance = id ? availableSessionInstances().find(item => item.id === id) : null;
+  const distribution = typeof instance?.distribution === "string" ? instance.distribution.trim() : "";
+  const isWsl = Boolean(distribution)
+    || (typeof instance?.environmentId === "string" && instance.environmentId.startsWith("wsl:"))
+    || id.includes(":wsl:");
+  if (!isWsl) return "在本机创建会话";
+  return distribution ? `在 WSL（${distribution}）创建会话` : "在 WSL 创建会话";
 }

@@ -56,7 +56,7 @@ import {
 } from "../session/capabilities.js";
 import { stream, streamBackoff, streamRetry } from "../session/connection-state.js";
 import { setConnection, syncConnectionForActiveBackend } from "../session/connection.js";
-import { newChatBackendOptions, threadLocation } from "../session/instances.js";
+import { creationLocationText, newChatBackendOptions, threadLocation } from "../session/instances.js";
 import {
   relatedMenuTimer, relatedNavigationOwner, relatedSessionView, setRelatedBackPending,
   setRelatedMenuTimer, setRelatedSessionView, sideCreationHistoryKey, sideCreationView
@@ -120,7 +120,9 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
     }
     setModelsRetryAt(0); setModelLoadError("");
   }
-  $("#thread-title").textContent = "新建会话"; $("#thread-path").textContent = "在本机创建会话";
+  $("#thread-title").textContent = "新建会话";
+  // 用户要求新建会话顶部副标题随当前所选本机/WSL 实例动态展示，不再写死“在本机创建会话”。
+  $("#thread-path").textContent = typeof creationLocationText === "function" ? creationLocationText(creationInstanceId) : "在本机创建会话";
   const projectSlotEl = getMainPaneRef("projectSelectSlot");
   if (projectSlotEl) projectSlotEl.hidden = false;
   renderSidebar(); updateComposer();

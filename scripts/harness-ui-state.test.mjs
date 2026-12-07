@@ -52295,3 +52295,109 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
     /skillScopeKey\(scope\) === skillScopeKey\(`thread:\$\{id\}`\)/
   );
 });
+
+test("新建会话顶部创建说明按所选实例的本机/WSL 环境动态切换", async () => {
+  const selector = { value: "codex:local" };
+  const titleNode = { textContent: "" };
+  const pathNode = { textContent: "" };
+  const context = vm.createContext({
+    nativeConnectionVersion: 1,
+    creating: true,
+    creationBackend: "codex",
+    creationInstanceId: "codex:local",
+    creationProject: "",
+    selectionVersion: 1,
+    session: { readOnly: false, device: { id: "dev-1" } },
+    connected: true,
+    relatedSessionView: null,
+    sessionInstances: [
+      { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", distribution: "", ready: true, legacyDefault: true },
+      { id: "claude:local", backend: "claude", label: "Claude", environmentId: "local", distribution: "", ready: true, legacyDefault: false },
+      { id: "claude:wsl:ubuntu", backend: "claude", label: "Claude · Ubuntu", environmentId: "wsl:Ubuntu", distribution: "Ubuntu", ready: true, legacyDefault: true },
+      { id: "antigravity:wsl:debian", backend: "antigravity", label: "Antigravity · Debian", environmentId: "wsl:Debian", distribution: "Debian", ready: true, legacyDefault: false },
+    ],
+    appearance: {
+      sessionInstances: {
+        "codex:local": true,
+        "claude:local": true,
+        "claude:wsl:ubuntu": true,
+        "antigravity:wsl:debian": true,
+      },
+    },
+    $: id => id === "#new-chat-backend" ? selector : id === "#thread-title" ? titleNode : id === "#thread-path" ? pathNode : null,
+    readMainSessionState: () => ({ selectedId: context.selectedId, creating: context.creating, selectionVersion: context.selectionVersion }),
+    getMainConversationPane: () => ({
+      rebind({ threadId, creating }) { context.selectedId = threadId; context.creating = creating === true; },
+      bumpBinding() { context.selectionVersion += 1; },
+    }),
+    getMainPaneRef: key => key === "backendSelect" ? selector : null,
+    setCreationInstanceId(v) { context.creationInstanceId = v; },
+    assignCreationBackend(v) { context.creationBackend = v; },
+    snapshotDraft: () => ({ text: "", attachments: [], skills: [], goalMode: null }),
+    rememberDraft() {}, storeDraft() {}, restoreDraft() {},
+    resetComposerOptions() {}, closePopup() {}, closeComposerMenus() {},
+    renderMessages() {}, updateComposer() {}, renderApprovals() {},
+    setSelectOptions: (node, options, value) => { node.value = value; node.selectOptions = options; },
+    setSelectValue: (node, value) => { node.value = value; },
+    randomId: () => "sel-wsl-path",
+    setSuppressAutomaticNewChat() {}, cancelMessageEdit() {}, closeMobileSidebar() {},
+    selectedThreadProjectId: () => "", rememberTranscript() {}, clearThreadInlineError() {},
+    resetMessages() {}, setEditingQueuedMessage() {},
+    setRelatedSessionView() {}, setRelatedReturnTranscript() {}, sessionMenu: null, syncRelatedSessionLayout() {},
+    setCreationProject() {}, syncReceiptSelection() {}, syncConnectionForActiveBackend() {},
+    syncNewChatHash() {}, sessionTools: null, draftKey: () => "$new",
+    renderSidebar() {}, rememberReadingPosition() {},
+    modelsLoadedAt: 1, modelsPromise: null, setModelLoadError() {}, setModelsPromise() {}, setModelsRetryAt() {},
+    canMainPaneTakeFocus: () => false, focusPromptEnd() {},
+  });
+  vm.runInContext(sourceSection("function changeCreationB", "function res"), context);
+  vm.runInContext(sourceSection("async function startNewChat(", "function canSelectRelatedView("), context);
+
+  // 1) creationLocationText 区分本机与各 WSL 发行版
+  assert.equal(context.creationLocationText("codex:local"), "在本机创建会话");
+  assert.equal(context.creationLocationText("claude:local"), "在本机创建会话");
+  assert.equal(context.creationLocationText("claude:wsl:ubuntu"), "在 WSL（Ubuntu）创建会话");
+  assert.equal(context.creationLocationText("antigravity:wsl:debian"), "在 WSL（Debian）创建会话");
+
+  // 2) startNewChat 按当前实例初始化顶部副标题，setCreationBackend 切换时即时同步
+  await context.startNewChat("", { focus: false });
+  assert.equal(titleNode.textContent, "新建会话");
+  assert.equal(pathNode.textContent, "在本机创建会话");
+
+  context.setCreationBackend("claude:wsl:ubuntu");
+  assert.equal(pathNode.textContent, "在 WSL（Ubuntu）创建会话");
+
+  context.setCreationBackend("antigravity:wsl:debian");
+  assert.equal(pathNode.textContent, "在 WSL（Debian）创建会话");
+
+  context.setCreationBackend("claude:local");
+  assert.equal(pathNode.textContent, "在本机创建会话");
+
+  // 3) 若进入新建会话时已选 WSL 实例，startNewChat 直接显示对应 WSL 文案
+  context.creationInstanceId = "claude:wsl:ubuntu";
+  await context.startNewChat("", { focus: false });
+  assert.equal(pathNode.textContent, "在 WSL（Ubuntu）创建会话");
+
+  // 4) 冷启动尚未加载 /api/settings/environments 时：有 session.claudeWslDistribution 显示发行版，未知发行版回退“在 WSL 创建会话”
+  const fallbackCtx = vm.createContext({
+    nativeConnectionVersion: 1,
+    sessionInstances: [],
+    session: { claudeInstanceId: "claude:wsl:default", claudeWslDistribution: "Ubuntu-24.04" },
+    appearance: {
+      sessionInstances: {
+        "codex:local": true,
+        "claude:wsl:default": true,
+        "antigravity:wsl:unknown": true,
+        "antigravity:local": true,
+      },
+    },
+  });
+  assert.equal(fallbackCtx.creationLocationText("codex:local"), "在本机创建会话");
+  assert.equal(fallbackCtx.creationLocationText("antigravity:local"), "在本机创建会话");
+  assert.equal(fallbackCtx.creationLocationText("claude:wsl:default"), "在 WSL（Ubuntu-24.04）创建会话");
+  assert.equal(fallbackCtx.creationLocationText("antigravity:wsl:unknown"), "在 WSL 创建会话");
+
+  // 5) shell.js onBeforeComposerUpdate 在新建会话态持续同步 #thread-path（覆盖异步加载实例目录补齐发行版名）
+  const shellSource = remoteSource.moduleText("features/shell.js");
+  assert.match(shellSource, /if\s*\(mainPane\?\.creating\)\s*\{[\s\S]*?creationLocationText\(creationInstanceId\)/);
+});

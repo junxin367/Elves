@@ -1,5 +1,6 @@
 // 新建会话的选择操作：切换项目、后端与实例，并重置输入区选项；选择状态在 creation-state.js，记忆设置与 Codex 默认项在 new-chat-settings.js。
 
+import { $ } from "../../ui/dom.js";
 import { closePopup } from "../../ui/popup.js";
 import { setSelectOptions } from "../../ui/select.js";
 import { closeComposerMenus, renderApprovals, renderMessages, updateComposer } from "../../core/actions.js";
@@ -25,7 +26,7 @@ import { setSelectedGoal } from "../goal/state.js";
 import { backendAvailable, isAntigravity, isClaude } from "../session/capabilities.js";
 import { stream } from "../session/connection-state.js";
 import { setConnection, syncConnectionForActiveBackend } from "../session/connection.js";
-import { availableSessionInstances, newChatBackendOptions, sessionInstanceEnabled } from "../session/instances.js";
+import { availableSessionInstances, creationLocationText, newChatBackendOptions, sessionInstanceEnabled } from "../session/instances.js";
 import { sessionTools } from "../shell-state.js";
 
 export function changeCreationProject() {
@@ -66,6 +67,9 @@ export function setCreationBackend(instanceId) {
   restoreDraft(targetKey); resetComposerOptions();
   const select = getMainPaneRef("backendSelect");
   if (select) setSelectOptions(select, newChatBackendOptions(), instance.id);
+  // 用户要求切换新建会话实例时即时更新顶部本机/WSL 创建说明，与 startNewChat 及 shell.js 保持同步。
+  const pathNode = $("#thread-path");
+  if (pathNode && typeof creationLocationText === "function") pathNode.textContent = creationLocationText(instance.id);
   renderMessages();
   if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
   else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
