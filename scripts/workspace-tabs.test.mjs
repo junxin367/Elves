@@ -1681,11 +1681,15 @@ test("新标签页功能入口包在居中内容区中，样式限制卡片最�
   assert.match(css, /\.task-launcher-action\{[^}]*max-width:var\(--task-launcher-card-max-w\);min-height:var\(--task-launcher-card-min-h\);max-height:var\(--task-launcher-card-max-h\);[^}]*align-items:flex-start;[^}]*text-align:left;/);
 });
 
-test("标签页去除 hover 底色高亮，并支持右键菜单关闭左侧、右侧和全部标签页", async () => {
-  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+test("标签页去除 hover 底色高亮，并支持右键菜单关闭其他、左侧、右侧和全部标签页", async () => {
+  const [css, iconsSource] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/icons.js", import.meta.url), "utf8"),
+  ]);
   assert.doesNotMatch(css, /\.workspace-reader-tab:hover\{[^}]*background:/, "标签页本身不再渲染 hover 底色高亮");
   assert.match(css, /:where\(button:not\(:disabled\):not\([^)]*\.workspace-reader-tab-select,\.workspace-reader-tab-close[^)]*\)\):hover\{background:var\(--hover\)\}/);
   assert.match(css, /\.workspace-reader-tab:hover>\.workspace-reader-tab-close\{visibility:visible\}/);
+  assert.match(iconsSource, /closeOthers:\s*'<path /, "icons.js 应提供关闭其他标签页线性图标");
 
   const h = harness();
   // 在另一个会话中也放一个标签，确认批量关闭只影响当前会话
@@ -1702,7 +1706,7 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭左侧、�
   assert.deepEqual(h.visibleTabs().map(tab => tab.children[0].children.at(-1).textContent), ["a.md", "b.md", "c.md", "d.md"]);
   assert.equal(h.selected(), h.visibleTabs()[3], "默认选中最后一个打开的 d.md");
 
-  // 1. 在首标签 a.md 右键：不切换当前选中标签，关闭左侧禁用、关闭右侧和全部可用，不覆盖 role=tab 的 aria-controls
+  // 1. 在首标签 a.md 右键：不切换当前选中标签，关闭其他可用、关闭左侧禁用、关闭右侧和全部可用，不覆盖 role=tab 的 aria-controls
   const tabA = h.visibleTabs()[0];
   const ariaControlsBefore = tabA.children[0].getAttribute("aria-controls");
   const ctxEvent = tabA.emit("contextmenu", { clientX: 120, clientY: 28 });
@@ -1712,6 +1716,7 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭左侧、�
   assert.ok(h.popup());
   assert.deepEqual({ ...h.popup().options.position }, { x: 120, y: 28 });
   assert.deepEqual(Array.from(h.popup().menuOptions, o => [o.value, o.label, o.disabled]), [
+    ["closeOthers", "关闭其他标签页", false],
     ["closeLeft", "关闭左侧标签页", true],
     ["closeRight", "关闭右侧标签页", false],
     ["closeAll", "关闭全部标签页", false],
@@ -1726,7 +1731,7 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭左侧、�
 
   // 2. 在 c.md（index 2）右键执行“关闭左侧标签页”，当前选中 d.md 保持不动
   h.visibleTabs()[2].emit("contextmenu", { clientX: 300, clientY: 28 });
-  assert.deepEqual(Array.from(h.popup().menuOptions, o => o.disabled), [false, false, false]);
+  assert.deepEqual(Array.from(h.popup().menuOptions, o => o.disabled), [false, false, false, false]);
   const closeLeft = h.popup().menuOptions.find(o => o.value === "closeLeft");
   h.closePopup(true);
   closeLeft.action();
@@ -1745,22 +1750,56 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭左侧、�
   assert.deepEqual(h.visibleTabs().map(tab => tab.children[0].children.at(-1).textContent), ["c.md"]);
   assert.equal(h.selected().children[0].children.at(-1).textContent, "c.md", "关闭右侧包含原选中标签时切回触发菜单的标签");
 
-  // 4. 仅剩单标签 c.md 时，键盘 ContextMenu 打开菜单，左右关闭均禁用，关闭全部可用
+  // 4. 仅剩单标签 c.md 时，键盘 ContextMenu 打开菜单，关闭其他与左右关闭均禁用，关闭全部可用
   h.tablist.emit("keydown", { key: "ContextMenu", target: h.visibleTabs()[0].children[0] });
   assert.ok(h.popup());
   assert.equal(h.popup().options.position, null);
   assert.deepEqual(Array.from(h.popup().menuOptions, o => [o.value, o.disabled]), [
+    ["closeOthers", true],
     ["closeLeft", true],
     ["closeRight", true],
     ["closeAll", false],
   ]);
 
+  // 4b. 追加 f.md 与 g.md（当前选中 g.md），在未选中的 f.md 右键执行“关闭其他标签页”：仅保留 f.md 并切换选中态到 f.md
+  h.closePopup(true);
+  h.api.openFile("f.md");
+  h.api.openFile("g.md");
+  assert.deepEqual(h.visibleTabs().map(tab => tab.children[0].children.at(-1).textContent), ["c.md", "f.md", "g.md"]);
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "g.md");
+  h.visibleTabs()[1].emit("contextmenu", { clientX: 210, clientY: 28 });
+  assert.deepEqual(Array.from(h.popup().menuOptions, o => [o.value, o.disabled]), [
+    ["closeOthers", false],
+    ["closeLeft", false],
+    ["closeRight", false],
+    ["closeAll", false],
+  ]);
+  const closeOthers = h.popup().menuOptions.find(o => o.value === "closeOthers");
+  h.closePopup(true);
+  closeOthers.action();
+  assert.deepEqual(h.visibleTabs().map(tab => tab.children[0].children.at(-1).textContent), ["f.md"]);
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "f.md", "关闭其他包含原选中标签时切回触发菜单的标签");
+  // 再打开 h.md，在当前已选中的 h.md 上执行“关闭其他标签页”：保留 h.md 且选中不变，同时触发被关侧边创建页的 onClose
+  h.api.openSideCreation({ requestId: "req-close-others", onClose: () => closed.push("req-close-others") });
+  h.api.openFile("h.md");
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "h.md");
+  h.visibleTabs()[2].emit("contextmenu", { clientX: 260, clientY: 28 });
+  const closeOthersOnActive = h.popup().menuOptions.find(o => o.value === "closeOthers");
+  h.closePopup(true);
+  closeOthersOnActive.action();
+  assert.deepEqual(h.visibleTabs().map(tab => tab.children[0].children.at(-1).textContent), ["h.md"]);
+  assert.equal(h.selected().children[0].children.at(-1).textContent, "h.md");
+  assert.deepEqual(closed, ["req-close-others"]);
+
   // 5. 切会话后自动收起原标签菜单，且迟到的旧菜单回调不得关闭当前会话标签
+  h.visibleTabs()[0].emit("contextmenu", { clientX: 140, clientY: 28 });
   const staleCloseAll = h.popup().menuOptions.find(o => o.value === "closeAll").action;
+  const staleCloseOthers = h.popup().menuOptions.find(o => o.value === "closeOthers").action;
   h.state.threadId = "thread-other";
   h.api.updateContext();
   assert.equal(h.popup(), null, "切换会话必须关闭原标签右键菜单");
   staleCloseAll();
+  staleCloseOthers();
   assert.equal(h.visibleTabs().length, 1, "旧会话的菜单动作不能关闭新会话标签");
   assert.equal(h.visibleTabs()[0].children[0].children.at(-1).textContent, "other.md");
 
@@ -1771,6 +1810,7 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭左侧、�
   assert.equal(h.visibleTabs().length, 2);
   h.visibleTabs()[1].emit("contextmenu", { clientX: 220, clientY: 28 });
   assert.deepEqual(Array.from(h.popup().menuOptions, o => [o.value, o.disabled]), [
+    ["closeOthers", false],
     ["closeLeft", false],
     ["closeRight", true],
     ["closeAll", false],
@@ -1781,7 +1821,7 @@ test("标签页去除 hover 底色高亮，并支持右键菜单关闭左侧、�
   assert.equal(h.visibleTabs().length, 0);
   assert.equal(h.dock.hidden, true, "关闭全部标签后收起面板并恢复聊天宽度");
   assert.equal(h.document.activeElement, h.trigger);
-  assert.deepEqual(closed, ["req-close-all"]);
+  assert.deepEqual(closed, ["req-close-others", "req-close-all"]);
 
   // 确认另一个会话的标签未受影响
   h.state.threadId = "thread-other";

@@ -586,7 +586,7 @@ export function mountSessionTools(options) {
       if (event.button !== 1 || !ownsTab()) return;
       event.preventDefault(); event.stopPropagation(); closeTab(key);
     });
-    // 用户要求标签页支持右键菜单（关闭左侧、关闭右侧、关闭全部标签页）；复用公共 ui/popup.js，
+    // 用户要求标签页支持右键菜单（关闭其他、关闭左侧、关闭右侧、关闭全部标签页）；复用公共 ui/popup.js，
     // 触发器挂在 tab 容器而非 role="tab" 按钮以免覆盖 aria-controls，关闭菜单时焦点仍回到标签按钮。
     tab.focus = options => { if (button.isConnected && !tab.hidden) button.focus(options); };
     function openTabContextMenu(position = null) {
@@ -600,6 +600,17 @@ export function mountSessionTools(options) {
       tab.popupAutoWidth = true;
       tab.setAttribute("aria-label", `${labelNode.textContent || label}标签页操作`);
       tab.menuOptions = [
+        {
+          value: "closeOthers",
+          label: "关闭其他标签页",
+          icon: "closeOthers",
+          disabled: order.length <= 1,
+          action: () => {
+            if (!ownsTab()) return;
+            const others = [...context.tabs.keys()].filter(tabKey => tabKey !== key);
+            if (others.length) closeTabs(others, { context, fallbackRecord: record });
+          }
+        },
         {
           value: "closeLeft",
           label: "关闭左侧标签页",
