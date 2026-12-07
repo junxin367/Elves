@@ -803,6 +803,8 @@ pub(super) struct Claude {
     local_usage_cache: Mutex<HashMap<String, subscription_usage::CachedLocalUsage>>,
     requests: Mutex<HashMap<String, BTreeMap<String, Value>>>,
     observed: Mutex<HashMap<String, String>>,
+    /// 启动从磁盘加载时已 `resumed` 但正文侧文件缺失/损坏重建为空的会话集合，用于阻止首帧重建历史被误当作新回合触发命名。
+    history_baseline_pending: std::sync::Mutex<std::collections::HashSet<String>>,
     controller: OnceLock<Weak<HarnessController>>,
     epoch: String,
     request_revision: AtomicU64,
@@ -859,11 +861,15 @@ impl Claude {
         saved.conversations.load_turns(directory)?;
         // 服务重启后不自动重发、续跑或批准；原生历史仍由 Claude 的 --resume 读取。
         // 归一化每次加载都会重复且幂等，不记入改动，避免启动后第一次落盘就重写全部正文。
+        let mut history_baseline_pending = std::collections::HashSet::new();
         for conversation in saved.conversations.values_mut_untracked() {
             anyhow::ensure!(
                 conversation.backend == "claude" && Self::owns_id(&conversation.id),
                 "Claude 会话类型或身份无效，未改写记录"
             );
+            if conversation.resumed && conversation.turns.is_empty() {
+                history_baseline_pending.insert(conversation.id.clone());
+            }
             conversation.remote_queue.recover();
             conversation.remote_queue.pause_for_version_recovery(
                 conversation.native_control["versionRecovery"]["reason"]
@@ -912,6 +918,7 @@ impl Claude {
             local_usage_cache: Mutex::new(HashMap::new()),
             requests: Mutex::new(HashMap::new()),
             observed: Mutex::new(HashMap::new()),
+            history_baseline_pending: std::sync::Mutex::new(history_baseline_pending),
             controller: OnceLock::new(),
             epoch: format!("claude-{}", uuid::Uuid::new_v4()),
             request_revision: AtomicU64::new(0),
@@ -2386,6 +2393,11 @@ impl Claude {
             .take(30)
             .collect::<String>();
         let eligible = c.native_title.is_empty() && (c.title.is_empty() || c.title == fallback);
+        let first_assistant_summary = if initial {
+            super::conversation_naming::first_turn_assistant_summary(&c.turns)
+        } else {
+            None
+        };
         let refresh = (!initial).then(|| {
             super::conversation_naming::refresh_context(
                 &c.turns[c.turns.len().saturating_sub(8)..],
@@ -2395,6 +2407,7 @@ impl Claude {
         "eligible":eligible,
         "titleSource":if eligible {"preview"} else if c.native_title.is_empty() && first.is_none() {"unknown"} else {"external"},
         "firstUserMessage":if initial { first } else { None },
+        "firstAssistantSummary":first_assistant_summary,
         "messages":refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
         "contextStats":refresh.as_ref().map(|ctx| ctx.stats_json())}))
     }
@@ -3650,6 +3663,11 @@ impl Claude {
         self.publish(
             json!({"method":"thread/started","params":{"threadId":c.id,"thread":c.view()}}),
         );
+        // 派发首轮前先登记 owner，避免极速快回合先于外层 accepted("create") 结束而丢弃首轮终态标记。
+        authorization
+            .controller
+            .conversation_naming
+            .remember_owner(&c.id, &authorization.device.id);
         let started = if goal {
             self.dispatch_native_command(
                 &c,
@@ -4552,6 +4570,14 @@ impl Claude {
                     "原生会话 UUID 不匹配，未替换原历史"
                 );
                 let initial_import = c.discovered && c.turns.is_empty();
+                // 仅当磁盘加载阶段标记了正文侧文件待重建（history_baseline_pending）或原生发现导入时跳过首帧全量 diff，
+                // 避免新建共享会话首帧空快照提前把 c.resumed 置 true 后误吞首轮单帧快回合。
+                let needs_baseline = self
+                    .history_baseline_pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(id);
+                let baseline_rebuild = c.turns.is_empty() && (c.discovered || needs_baseline);
                 c.compaction_anchor = anchor;
                 // 同一次快照前后使用同一计时基准，不能仅因后台任务多运行了几毫秒就重发整段历史。
                 let view_time = now_ms();
@@ -4703,7 +4729,22 @@ impl Claude {
                                 && b.iter().all(|(k,v)| k == "_process" || a.get(k) == Some(v))))
                     }).map(|t| t["id"].clone()).collect()
                 } else { vec![] };
+                let (naming_settled, naming_compactions) = if history_changed
+                    && !baseline_rebuild
+                    && !reverted
+                    && !Self::is_subagent_id(id)
+                {
+                    super::conversation_naming::diff_settled_and_compactions(&c.turns, &projected)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 if history_changed {
+                    if !projected.is_empty() {
+                        self.history_baseline_pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(id);
+                    }
                     c.turns.set(projected);
                 }
                 // 用户要求正文不反复出现/隐藏：元数据快照沿用同一预览，正式正文或轮次变化时一次性退役。
@@ -4752,6 +4793,8 @@ impl Claude {
                     usage_changed,
                     reverted,
                     naming_accepted,
+                    naming_settled,
+                    naming_compactions,
                     ledger_changed,
                     needs_compaction_restore,
                 ))
@@ -4762,6 +4805,8 @@ impl Claude {
             usage_changed,
             reverted,
             naming_accepted,
+            naming_settled,
+            naming_compactions,
             ledger_changed,
             needs_compaction_restore,
         ) = update;
@@ -4774,6 +4819,15 @@ impl Claude {
                     "ok":true,"threadId":id,"clientUserMessageId":payload["clientUserMessageId"],
                     "deliveryState":"accepted","confirmed":true
                 }), &owner);
+            }
+            // 按时间正序发射权威回合终态与独立手动 `/compact` 领域事件，消除跨轮队列串消费与倒序快照猜测。
+            for settled in naming_settled {
+                controller.conversation_naming.on_turn_settled(id, settled);
+            }
+            for compaction_id in naming_compactions {
+                controller
+                    .conversation_naming
+                    .on_standalone_compaction(id, &compaction_id);
             }
         }
         self.observed
@@ -4950,6 +5004,12 @@ impl Claude {
         self.requests.lock().await.remove(id);
         self.requests_changed(id).await;
         if let Some(turn) = turn {
+            if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+                controller.conversation_naming.on_turn_settled(
+                    id,
+                    super::conversation_naming::SettledTurn::from_turn(&turn, None),
+                );
+            }
             self.publish(json!({"method":"turn/completed","params":{"threadId":id,"turn":turn}}));
         }
         Ok(())

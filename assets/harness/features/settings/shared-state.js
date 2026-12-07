@@ -5,9 +5,9 @@ export function defaultSharedSettings() {
     sessionTypes: { codex: true, claude: false, antigravity: false }, sessionInstances: null, sessionFilter: "all",
     sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" },
     newChat: {}, notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },
-    // 用户确认触发阈值默认累计 10 条或 200 个用户文字字符；与服务端 conversation_naming.rs 及命名设置页同步。
+    // 用户确认方案 A：命名更新由后台事件边界自动托管，移除消息数/字数双阈值，与服务端 conversation_naming.rs 同步。
     conversationNaming: { enabled: false, instanceId: "codex:local", model: "", systemPrompt: "",
-      maxTitleChars: 36, refreshEnabled: true, refreshEveryMessages: 10, refreshAfterChars: 200 },
+      maxTitleChars: 36, refreshEnabled: true },
     // 提示词优化配置与会话命名统一归入共享设置，多端实时同步。
     promptOptimization: { instanceId: "codex:local", model: "", reasoningEffort: "medium",
       style: "concise", includeRecentContext: false, prompts: { concise: "", structured: "", coding: "" } }

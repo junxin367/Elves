@@ -976,6 +976,11 @@ impl CodexHarness {
                 self.runtime.connection().await?.generation.clone(),
             );
         }
+        // 派发首轮前先登记 owner，避免极速快回合先于外层 accepted("create") 结束而丢弃首轮终态标记。
+        authorization
+            .controller
+            .conversation_naming
+            .remember_owner(&id, &authorization.device.id);
         let mut first = payload.clone();
         first["threadId"] = json!(&id);
         first["clientUserMessageId"] = json!(uuid::Uuid::new_v4().to_string());

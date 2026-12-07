@@ -248,15 +248,18 @@ fn effective(values: &Value) -> Result<Value, ApiError> {
             put(&mut result, &path, value);
         }
     }
-    // 用户已将“压缩后轮次”改为消息数或文字量。旧间隔不再具有相同含义，采用新默认 10/200；
-    // 只忽略旧字段，保留原开关、实例、模型、自定义提示词及已经保存的新门槛。
+    // 用户确认方案 A：命名更新改为事件边界自动托管，移除消息数/字数与更早的压缩轮次阈值；
+    // 读取历史共享设置时静默忽略旧字段，保留原开关、实例、模型、长度上限与自定义提示词。
     if let Some(naming) = result["conversationNaming"].as_object_mut() {
         naming.remove("refreshEveryTurns");
+        naming.remove("refreshEveryMessages");
+        naming.remove("refreshAfterChars");
     }
     if [
         super::conversation_naming::PREVIOUS_DEFAULT_PROMPT,
         super::conversation_naming::PREVIOUS_TASK_PROMPT,
         super::conversation_naming::PREVIOUS_LOW_FREQ_PROMPT,
+        super::conversation_naming::PREVIOUS_BOUNDARY_PROMPT,
     ]
         .iter().any(|prompt| result["conversationNaming"]["systemPrompt"] == *prompt) {
         result["conversationNaming"]["systemPrompt"] =
@@ -431,8 +434,11 @@ impl SharedSettings {
             .await
             .map_err(super::authorization_error)?;
         let patch = &payload["patch"];
-        if patch["conversationNaming"].get("refreshEveryTurns").is_some() {
-            return Err(ApiError::new(409, "命名更新触发阈值已升级，请刷新设置页后重新保存"));
+        if patch["conversationNaming"].get("refreshEveryTurns").is_some()
+            || patch["conversationNaming"].get("refreshEveryMessages").is_some()
+            || patch["conversationNaming"].get("refreshAfterChars").is_some()
+        {
+            return Err(ApiError::new(409, "命名更新触发方式已升级，请刷新设置页后重新保存"));
         }
         if !patch.as_object().is_some_and(|object| !object.is_empty())
             || serde_json::to_vec(patch).unwrap().len() > MAX_BYTES
@@ -666,25 +672,28 @@ mod shared_settings_development {
     #[test]
     fn conversation_naming_legacy_interval_uses_new_defaults_and_keeps_explicit_values() {
         let old = effective(&json!({"conversationNaming":{
-            "enabled":true,"instanceId":"codex:local","model":"fixture","refreshEveryTurns":50,
+            "enabled":true,"instanceId":"codex:local","model":"fixture",
+            "refreshEveryTurns":50,"refreshEveryMessages":30,"refreshAfterChars":8000,
             "systemPrompt":"自定义提示词"
         }})).unwrap();
-        assert_eq!(old["conversationNaming"]["refreshEveryMessages"], 10);
-        assert_eq!(old["conversationNaming"]["refreshAfterChars"], 200);
+        assert_eq!(old["conversationNaming"]["enabled"], true);
+        assert_eq!(old["conversationNaming"]["refreshEnabled"], true);
         assert_eq!(old["conversationNaming"]["systemPrompt"], "自定义提示词");
         assert!(old["conversationNaming"].get("refreshEveryTurns").is_none());
-        let current = effective(&json!({"conversationNaming":{
-            "refreshEveryTurns":5,"refreshEveryMessages":30,"refreshAfterChars":8000
-        }})).unwrap();
-        assert_eq!(current["conversationNaming"]["refreshEveryMessages"], 30);
-        assert_eq!(current["conversationNaming"]["refreshAfterChars"], 8000);
-        let upgraded_prompt = effective(&json!({"conversationNaming":{
-            "systemPrompt": crate::conversation_naming::PREVIOUS_LOW_FREQ_PROMPT
-        }})).unwrap();
-        assert_eq!(
-            upgraded_prompt["conversationNaming"]["systemPrompt"],
-            crate::conversation_naming::DEFAULT_PROMPT
-        );
+        assert!(old["conversationNaming"].get("refreshEveryMessages").is_none());
+        assert!(old["conversationNaming"].get("refreshAfterChars").is_none());
+        for previous_default in [
+            crate::conversation_naming::PREVIOUS_LOW_FREQ_PROMPT,
+            crate::conversation_naming::PREVIOUS_BOUNDARY_PROMPT,
+        ] {
+            let upgraded_prompt = effective(&json!({"conversationNaming":{
+                "systemPrompt": previous_default
+            }})).unwrap();
+            assert_eq!(
+                upgraded_prompt["conversationNaming"]["systemPrompt"],
+                crate::conversation_naming::DEFAULT_PROMPT
+            );
+        }
     }
 
     async fn fixture() -> (tempfile::TempDir, HarnessAuthorization) {
@@ -810,13 +819,15 @@ mod shared_settings_development {
             reopened["settings"]["conversationNaming"],
             moved["settings"]["conversationNaming"]
         );
-        assert_eq!(
-            first["settings"]["conversationNaming"]["refreshEveryMessages"],
-            10
+        assert!(
+            first["settings"]["conversationNaming"]
+                .get("refreshEveryMessages")
+                .is_none()
         );
-        assert_eq!(
-            first["settings"]["conversationNaming"]["refreshAfterChars"],
-            200
+        assert!(
+            first["settings"]["conversationNaming"]
+                .get("refreshAfterChars")
+                .is_none()
         );
     }
 

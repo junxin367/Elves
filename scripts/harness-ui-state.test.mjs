@@ -26,7 +26,7 @@ import {
   formatResponsiveDateTimeParts, formatScheduledTime, formatTimeOnly, formatTokenCount
 } from "../assets/harness/format.js";
 
-test("会话命名设置保存消息或文字门槛，关闭后保留数值且不显示主题解释块", async () => {
+test("会话命名设置方案 A 仅保留自动更新命名开关与精简说明，校验标题上限且不显示阈值或主题解释块", async () => {
   const source = await loadHarnessAppSource(), nodes = [], saves = [];
   const element = (tag, className = "", textContent = "") => {
     const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
@@ -83,95 +83,55 @@ test("会话命名设置保存消息或文字门槛，关闭后保留数值且�
   const byLabel = label => nodes.find(node => node.attrs["aria-label"] === label);
   const byId = id => nodes.find(node => node.id === id);
   const saveBtn = byLabel("保存会话命名设置");
-  const titleMax = byLabel("标题长度上限"), messages = byLabel("消息数"), chars = byLabel("字数");
+  const titleMax = byLabel("标题长度上限");
   const refresh = byLabel("自动更新命名"), enabled = byLabel("自动命名");
-  const thresholdsRow = nodes.find(node => node.classList.contains("conversation-naming-thresholds-row"));
-  const thresholdsHint = byId("conversation-naming-thresholds-hint");
   const lengthError = byId("conversation-naming-length-error");
-  // 1) 卡片结构与无障碍契约：「命名更新」卡片仅 2 行，无“检查条件”头部，无裸 div aria-disabled，输入框绑定 aria-describedby
+  // 1) 卡片结构（方案 A）：「命名更新」卡片仅保留 1 行“自动更新命名”开关，已移除消息数/字数双阈值输入框
   const refreshSection = page.children[1];
   assert.equal(refreshSection.children[0].textContent, "命名更新");
-  assert.equal(refreshSection.children[1].children.length, 2, "命名更新卡片应仅包含自动更新命名与触发阈值 2 行");
-  assert.equal(thresholdsRow.attrs["aria-disabled"], undefined, "裸 div 不设置 aria-disabled，改由 .is-disabled 控制样式");
-  assert.equal(messages.attrs["aria-describedby"], "conversation-naming-thresholds-hint");
-  assert.equal(chars.attrs["aria-describedby"], "conversation-naming-thresholds-hint");
-  assert.equal(thresholdsHint.attrs["aria-live"], "polite");
-  assert.equal(nodes.find(node => node.classList.contains("conversation-naming-thresholds-controls")).attrs.role, "group");
-  // 2) 新默认值 10 条 / 200 字符
-  assert.equal(messages.value, "10"); assert.equal(chars.value, "200");
-  assert.equal(messages.disabled, false); assert.equal(chars.disabled, false);
-  // 3) 纯整数校验与原位副标题替换（不新增第三行），拦截空串、0、小数、科学计数法与超上限，并禁用保存按钮
-  for (const bad of ["", "0", "-1", "10.0", "1.5", "1e2", "1001"]) {
-    messages.value = bad; messages.oninput();
-    assert.equal(messages.attrs["aria-invalid"], "true", `消息数 ${JSON.stringify(bad)} 应判为无效`);
-    assert.equal(thresholdsHint.classList.contains("is-error"), true);
-    assert.equal(thresholdsHint.textContent, "消息数需为 1～1000 的整数。");
+  assert.equal(refreshSection.children[1].children.length, 1, "方案 A 命名更新卡片应仅包含自动更新命名 1 行");
+  assert.equal(byLabel("消息数"), undefined);
+  assert.equal(byLabel("字数"), undefined);
+  assert.equal(nodes.find(node => node.classList.contains("conversation-naming-thresholds-row")), undefined);
+  assert.equal(refresh.disabled, false);
+  // 2) 标题长度上限同步零增高校验，拦截空串、0、小数、科学计数法与超上限，并禁用保存按钮
+  for (const bad of ["", "0", "9", "-1", "36.5", "1e2", "121"]) {
+    titleMax.value = bad; titleMax.oninput();
+    assert.equal(titleMax.attrs["aria-invalid"], "true", `标题长度 ${JSON.stringify(bad)} 应判为无效`);
+    assert.equal(lengthError.hidden, false);
     assert.equal(saveBtn.disabled, true);
   }
-  messages.value = "10"; messages.oninput();
-  assert.equal(messages.attrs["aria-invalid"], "false");
-  assert.equal(thresholdsHint.classList.contains("is-error"), false);
-  assert.equal(thresholdsHint.textContent, "仅统计用户文字消息，满足任一条件时检查。");
-  chars.value = "1000001"; chars.oninput();
-  assert.equal(chars.attrs["aria-invalid"], "true");
-  assert.equal(thresholdsHint.textContent, "字数需为 1～1000000 的整数。");
-  assert.equal(saveBtn.disabled, true);
-  messages.value = "0"; messages.oninput();
-  assert.equal(thresholdsHint.textContent, "消息数需 1～1000，字数需 1～1000000。");
-  // 4) 输入非法阈值后关闭「自动更新命名」开关：非法草稿回退上次有效基线，不阻断保存
-  refresh.checked = false; refresh.onchange();
-  assert.equal(messages.value, "10"); assert.equal(chars.value, "200");
-  assert.equal(messages.disabled, true); assert.equal(chars.disabled, true);
-  assert.equal(thresholdsRow.classList.contains("is-disabled"), true);
-  assert.equal(messages.attrs["aria-invalid"], "false");
-  assert.equal(thresholdsHint.classList.contains("is-error"), false);
-  assert.equal(saveBtn.disabled, false, "关闭自动更新命名后应可正常保存，不被非法草稿卡死");
-  refresh.checked = true; refresh.onchange();
-  // 5) 标题长度上限同步零增高校验
-  titleMax.value = "9"; titleMax.oninput();
-  assert.equal(titleMax.attrs["aria-invalid"], "true");
-  assert.equal(lengthError.hidden, false);
-  assert.equal(saveBtn.disabled, true);
   titleMax.value = "36"; titleMax.oninput();
   assert.equal(titleMax.attrs["aria-invalid"], "false");
   assert.equal(lengthError.hidden, true);
-  // 6) 合法阈值修改后关闭开关应保留修改值，重开后可正常保存
-  messages.value = "30"; messages.oninput(); chars.value = "8000"; chars.oninput();
-  assert.equal(messages.attrs["aria-invalid"], "false");
-  assert.equal(chars.attrs["aria-invalid"], "false");
-  refresh.checked = false; refresh.onchange();
-  assert.equal(messages.disabled, true); assert.equal(chars.disabled, true);
-  assert.equal(messages.value, "30"); assert.equal(chars.value, "8000");
-  refresh.checked = true; refresh.onchange();
-  assert.equal(messages.disabled, false); assert.equal(chars.disabled, false);
+  // 3) 关闭总开关应禁用子开关且保留原选择，关闭/重开自动更新命名可正常保存
   enabled.checked = false; enabled.onchange();
-  assert.equal(refresh.disabled, true); assert.equal(messages.disabled, true); assert.equal(chars.disabled, true);
-  assert.equal(thresholdsRow.classList.contains("is-disabled"), true);
+  assert.equal(refresh.disabled, true);
   enabled.checked = true; enabled.onchange();
+  assert.equal(refresh.disabled, false);
+  refresh.checked = false; refresh.onchange();
+  assert.equal(saveBtn.disabled, false);
   await saveBtn.onclick();
   await new Promise(resolve => setTimeout(resolve, 0));
-  assert.deepEqual(saves[0].patch, { conversationNaming: { refreshEveryMessages: 30, refreshAfterChars: 8000 } });
+  assert.deepEqual(saves[0].patch, { conversationNaming: { refreshEnabled: false } });
   assert.equal(saves[0].base.expectedRevision, 1);
-  // 7) 只读与离线态禁用控件并清除错误高亮
-  messages.value = "0"; messages.oninput();
-  assert.equal(messages.attrs["aria-invalid"], "true");
+  // 4) 只读与离线态禁用控件并清除错误高亮
+  titleMax.value = "9"; titleMax.oninput();
+  assert.equal(titleMax.attrs["aria-invalid"], "true");
   runtime.readOnly = true; await mounted.show();
-  assert.equal(messages.disabled, true);
-  assert.equal(messages.attrs["aria-invalid"], "false");
-  assert.equal(thresholdsHint.classList.contains("is-error"), false);
+  assert.equal(titleMax.disabled, true);
+  assert.equal(titleMax.attrs["aria-invalid"], "false");
+  assert.equal(refresh.disabled, true);
   runtime.readOnly = false; runtime.connected = false; await mounted.show();
-  assert.equal(messages.disabled, true);
+  assert.equal(titleMax.disabled, true);
   assert.equal(saveBtn.disabled, true);
-  // 8) 文案与 CSS 防回归契约
+  // 5) 文案（含精简后的自动更新命名说明）与 CSS 清理防回归契约
   const allText = nodes.map(node => node.textContent).join(" ");
   assert.match(allText, /命名更新/);
-  assert.match(allText, /触发阈值/);
-  assert.match(allText, /满足任一条件时检查/);
-  assert.doesNotMatch(allText, /后续标题更新|自动更新标题|检查条件|新增用户消息|新增用户文字|主题未变|压缩后|保留原标题/);
+  assert.match(allText, /主任务切换后自动更新，手动命名保持原名/);
+  assert.doesNotMatch(allText, /后续标题更新|自动更新标题|检查条件|触发阈值|满足任一条件时检查|新增用户消息|新增用户文字|主题未变|压缩后|保留原标题/);
   const styleCss = await readFile("assets/harness/style.css", "utf8");
-  assert.match(styleCss, /@media\(max-width:980px\)\{[\s\S]*?\.conversation-naming-thresholds-row\{flex-direction:column/);
-  assert.match(styleCss, /@media\(max-width:520px\)\{[\s\S]*?\.conversation-naming-threshold-sep\{display:none\}/);
-  assert.doesNotMatch(styleCss, /\.conversation-naming-threshold-item>\.ui-input-unit\{[^}]*width:auto/, "窄屏不得破坏公共带单位输入框连续线性收缩");
+  assert.doesNotMatch(styleCss, /\.conversation-naming-thresholds-row/, "旧触发阈值样式应已清理");
   mounted.dispose();
 });
 

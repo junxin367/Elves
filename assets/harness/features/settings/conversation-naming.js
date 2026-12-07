@@ -17,12 +17,10 @@ import { settingsEnvironments, settingsPageCache } from "./instance-settings-cac
 
 const namingModelCache = settingsPageCache("naming-models"), namingInfoCache = settingsPageCache("naming-info");
 // 用户要求可见名称与无障碍名称共用，提示词统一称为“会话命名提示词”；
-// “后续标题更新”统一更名为“命名更新”，“自动更新标题”更名为“自动更新命名”，仍为自动命名的子设置；
-// 下方双条件合并为“触发阈值”单行，去除原“检查条件”分组头，右侧两项采用方案 A 命名为“消息数 / 或 / 字数”。
+// 方案 A：命名更新由后台事件边界自动托管，移除消息数/字数双阈值，仅保留“自动更新命名”开关与精简说明。
 const namingLabels = {
   enabled: "自动命名", refresh: "自动更新命名", instance: "命名实例", model: "命名模型",
-  maxTitleChars: "标题长度上限", thresholds: "触发阈值",
-  refreshEveryMessages: "消息数", refreshAfterChars: "字数",
+  maxTitleChars: "标题长度上限",
   systemPrompt: "会话命名提示词"
 };
 // 用户要求自动命名应静默更新，后台自动命名出错或待核对时不再向用户弹出提醒；
@@ -66,9 +64,6 @@ export function mountConversationNaming(page) {
     input.max = String(max); input.step = "1"; input.setAttribute("aria-label", label); return input;
   };
   const length = numberControl(namingLabels.maxTitleChars, 10, 120);
-  // 用户确认两个可编辑触发阈值，默认 10 条或 200 个 Unicode 字符满足任一项检查；与服务端 Settings 及 shared-state.js 同步。
-  const interval = numberControl(namingLabels.refreshEveryMessages, 1, 1000);
-  const characters = numberControl(namingLabels.refreshAfterChars, 1, 1000000);
   // 用户要求设置行统一使用非交互 div 容器，点击左侧标题或说明不转发触发开关或聚焦输入框；无障碍名称由各控件 aria-label 提供。
   const row = (label, description, control, tag = "div", parent = card) => {
     const field = element(tag, "appearance-field"), copy = element("span", "appearance-field-copy");
@@ -77,7 +72,7 @@ export function mountConversationNaming(page) {
     field.append(copy, control); parent.append(field);
     return field;
   };
-  row(namingLabels.enabled, "首条文字消息成功接收后生成标题。", enabled);
+  row(namingLabels.enabled, "首个明确任务自动生成标题，首条过短时待首轮回复后补齐。", enabled);
   // 用户要求实例与模型是关联选择：同一行从左到右先实例、后模型；切换实例后清空旧模型并重新读取目录。
   const targetSelectors = element("div", "conversation-naming-target-selectors");
   targetSelectors.append(instances, models);
@@ -110,41 +105,8 @@ export function mountConversationNaming(page) {
   });
   promptSettings.setAttribute("aria-haspopup", "dialog");
   row(namingLabels.systemPrompt, "", promptSettings, "div");
-  row(namingLabels.refresh, "手动命名的会话不自动更新。", refresh, "div", refreshCard);
-  // 用户确认“命名更新”卡片去除原“检查条件 / 满足任一条件时检查”独立头部，将双门槛合并为单行“触发阈值”；
-  // 右侧采用方案 A（消息数 [条] 或 字数 [字符]），“或”与第二项绑定避免折行孤字；报错原位替换副标题确保 0px 行高跳动。
-  const thresholdsDefaultHint = "仅统计用户文字消息，满足任一条件时检查。";
-  const thresholdItem = (labelText, control) => {
-    const item = element("div", "conversation-naming-threshold-item");
-    item.append(element("span", "conversation-naming-threshold-label", labelText), control);
-    return item;
-  };
-  const thresholdOr = element("span", "conversation-naming-threshold-sep", "或");
-  thresholdOr.setAttribute("aria-hidden", "true");
-  const thresholdTail = element("span", "conversation-naming-threshold-tail");
-  thresholdTail.append(thresholdOr, thresholdItem(namingLabels.refreshAfterChars, unitControl(characters, "字符")));
-  const thresholdControls = element("div", "conversation-naming-thresholds-controls");
-  thresholdControls.setAttribute("role", "group");
-  thresholdControls.setAttribute("aria-labelledby", "conversation-naming-thresholds-title");
-  thresholdControls.append(
-    thresholdItem(namingLabels.refreshEveryMessages, unitControl(interval, "条")),
-    thresholdTail,
-  );
-  const thresholdsRow = row(
-    namingLabels.thresholds,
-    thresholdsDefaultHint,
-    thresholdControls,
-    "div",
-    refreshCard,
-  );
-  thresholdsRow.classList.add("conversation-naming-thresholds-row");
-  const thresholdsTitle = thresholdsRow.children[0].children[0];
-  const thresholdsHint = thresholdsRow.children[0].children[1];
-  thresholdsTitle.id = "conversation-naming-thresholds-title";
-  thresholdsHint.id = "conversation-naming-thresholds-hint";
-  thresholdsHint.setAttribute("aria-live", "polite");
-  interval.setAttribute("aria-describedby", thresholdsHint.id);
-  characters.setAttribute("aria-describedby", thresholdsHint.id);
+  // 用户确认按方案 A 落地并精简「自动更新命名」描述；移除触发阈值双数字框，由后台按任务边界自动复核。
+  row(namingLabels.refresh, "主任务切换后自动更新，手动命名保持原名。", refresh, "div", refreshCard);
   const status = element("p", "appearance-hint");
   status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
   // 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏，「重新读取」统一使用 secondary 描边按钮；
@@ -157,48 +119,21 @@ export function mountConversationNaming(page) {
   footer.append(status, actions);
   page.append(section("自动命名", card), section("命名更新", refreshCard), footer);
 
-  function restoreInvalidThresholds() {
-    // 禁用触发阈值前：合法修改值按规范保留，未完成或超范围的非法草稿回退至上次已保存基线，避免置灰后卡死保存。
-    if (!draft || !base?.conversationNaming) return;
-    if (!validIntInRange(draft.refreshEveryMessages, 1, 1000)) {
-      draft.refreshEveryMessages = base.conversationNaming.refreshEveryMessages;
-      interval.value = String(draft.refreshEveryMessages);
-    }
-    if (!validIntInRange(draft.refreshAfterChars, 1, 1000000)) {
-      draft.refreshAfterChars = base.conversationNaming.refreshAfterChars;
-      characters.value = String(draft.refreshAfterChars);
-    }
-  }
   function sync() {
     const canWrite = writable();
-    for (const control of [enabled, instances, models, length, refresh, interval, characters])
+    for (const control of [enabled, instances, models, length, refresh])
       control.disabled = !canWrite || !draft;
     models.disabled ||= !catalogReady();
     promptSettings.disabled = !alive() || !connected || !supported() || !defaults?.systemPrompt
       || defaultsOwner !== namingInfoCache.identity("") || saving;
     // 主开关关闭时子设置不生效，禁用控件并保留原选择，避免呈现为两个互相独立的命名开关。
     refresh.disabled ||= !draft?.enabled;
-    interval.disabled ||= !draft?.enabled || !draft?.refreshEnabled;
-    characters.disabled ||= !draft?.enabled || !draft?.refreshEnabled;
-    const thresholdsDisabled = !draft?.enabled || !draft?.refreshEnabled;
-    thresholdsRow.classList.toggle?.("is-disabled", thresholdsDisabled);
     // 遵循 DESIGN.md 第 31.1 / 42.1 / 52 / 82 条：错误态单圈内描边并原位提示（0px 跳动），非法时同步禁用保存。
     const lengthInvalid = Boolean(draft && !length.disabled && !validIntInRange(draft.maxTitleChars, 10, 120));
     length.setAttribute("aria-invalid", String(lengthInvalid));
     lengthError.hidden = !lengthInvalid;
     lengthError.textContent = lengthInvalid ? "标题长度上限需为 10～120 的整数。" : "";
-    const msgInvalid = Boolean(draft && !interval.disabled && !validIntInRange(draft.refreshEveryMessages, 1, 1000));
-    const charInvalid = Boolean(draft && !characters.disabled && !validIntInRange(draft.refreshAfterChars, 1, 1000000));
-    interval.setAttribute("aria-invalid", String(msgInvalid));
-    characters.setAttribute("aria-invalid", String(charInvalid));
-    const thresholdsInvalid = msgInvalid || charInvalid;
-    thresholdsHint.classList.toggle?.("is-error", thresholdsInvalid);
-    thresholdsHint.textContent = msgInvalid && charInvalid
-      ? "消息数需 1～1000，字数需 1～1000000。"
-      : msgInvalid ? "消息数需为 1～1000 的整数。"
-      : charInvalid ? "字数需为 1～1000000 的整数。"
-      : thresholdsDefaultHint;
-    const saveDisabled = !canWrite || lengthInvalid || thresholdsInvalid || (draft?.enabled && !catalogReady()) || !dirty();
+    const saveDisabled = !canWrite || lengthInvalid || (draft?.enabled && !catalogReady()) || !dirty();
     setButtonLoading(save, saving, { busyLabel: "正在保存会话命名设置", disabled: saveDisabled });
     const reloading = Boolean(loading || manualReloading);
     setButtonLoading(reload, reloading && !!draft, { busyLabel: "正在重新读取", disabled: saving || reloading || Boolean(showing) || !alive() });
@@ -209,8 +144,7 @@ export function mountConversationNaming(page) {
     revision = sharedSettingsState.revision; epoch = sharedSettingsState.epoch;
     setSwitchState(enabled, { checked: Boolean(draft.enabled) });
     setSwitchState(refresh, { checked: Boolean(draft.refreshEnabled) });
-    length.value = String(draft.maxTitleChars); interval.value = String(draft.refreshEveryMessages);
-    characters.value = String(draft.refreshAfterChars);
+    length.value = String(draft.maxTitleChars);
     renderInstances(); renderModels(); sync();
   }
   function openNamingPrompt() {
@@ -372,10 +306,8 @@ export function mountConversationNaming(page) {
       status.textContent = "请选择可用的命名实例和命名模型后开启自动命名。"; return;
     }
     if (!Number.isInteger(draft.maxTitleChars) || draft.maxTitleChars < 10 || draft.maxTitleChars > 120
-        || !Number.isInteger(draft.refreshEveryMessages) || draft.refreshEveryMessages < 1 || draft.refreshEveryMessages > 1000
-        || !Number.isInteger(draft.refreshAfterChars) || draft.refreshAfterChars < 1 || draft.refreshAfterChars > 1000000
         || !draft.systemPrompt.trim() || Array.from(draft.systemPrompt).length > 10000) {
-      status.textContent = `请核对标题长度上限、${namingLabels.thresholds}和${namingLabels.systemPrompt}。`; return;
+      status.textContent = `请核对标题长度上限和${namingLabels.systemPrompt}。`; return;
     }
     const patch = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== base.conversationNaming[key]));
     saving = true; status.textContent = ""; sync();
@@ -390,13 +322,11 @@ export function mountConversationNaming(page) {
   enabled.onchange = () => {
     setSwitchState(enabled, { checked: Boolean(enabled.checked) });
     draft.enabled = enabled.checked;
-    if (!draft.enabled) restoreInvalidThresholds();
     sync();
   };
   refresh.onchange = () => {
     setSwitchState(refresh, { checked: Boolean(refresh.checked) });
     draft.refreshEnabled = refresh.checked;
-    if (!draft.refreshEnabled) restoreInvalidThresholds();
     sync();
   };
   instances.onchange = () => {
@@ -404,8 +334,6 @@ export function mountConversationNaming(page) {
   };
   models.onchange = () => { draft.model = models.value; sync(); };
   length.oninput = () => { draft.maxTitleChars = parsePositiveInt(length.value); sync(); };
-  interval.oninput = () => { draft.refreshEveryMessages = parsePositiveInt(interval.value); sync(); };
-  characters.oninput = () => { draft.refreshAfterChars = parsePositiveInt(characters.value); sync(); };
   const unsubscribe = subscribeSharedSettings(change => {
     if (!alive() || !supported()) { sync(); return; }
     if (draft && !saving) {

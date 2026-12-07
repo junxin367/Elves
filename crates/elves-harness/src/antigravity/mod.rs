@@ -5581,6 +5581,11 @@ impl Antigravity {
             || c.title == "Antigravity 会话"
             || c.title == "新会话"
             || (!fallback.is_empty() && c.title == fallback);
+        let first_assistant_summary = if initial {
+            super::conversation_naming::first_turn_assistant_summary(&c.turns)
+        } else {
+            None
+        };
         let refresh = (!initial).then(|| {
             super::conversation_naming::refresh_context(
                 &c.turns[c.turns.len().saturating_sub(8)..],
@@ -5592,6 +5597,7 @@ impl Antigravity {
             "eligible": eligible,
             "titleSource": if eligible { "preview" } else if first.is_none() { "unknown" } else { "external" },
             "firstUserMessage": if initial { first } else { None },
+            "firstAssistantSummary": first_assistant_summary,
             "messages": refresh.as_ref().map(|ctx| ctx.turns.clone()).unwrap_or_default(),
             "contextStats": refresh.as_ref().map(|ctx| ctx.stats_json()),
         }))
@@ -8336,8 +8342,26 @@ impl Antigravity {
                     }
                 }));
             }
-            usage_ev
+            let standalone_compaction_id = (!failed
+                && !interrupted
+                && super::conversation_naming::signals::item_is_completed_compaction(&item_snapshot))
+            .then(|| {
+                item_snapshot["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("{turn_id}:compaction"))
+            });
+            (usage_ev, standalone_compaction_id)
         };
+        let (token_usage_event, standalone_compaction_id) = token_usage_event;
+        if let Some(compaction_id) = standalone_compaction_id
+            && let Some(controller) = self.controller.get().and_then(Weak::upgrade)
+        {
+            controller
+                .conversation_naming
+                .on_standalone_compaction(thread_id, &compaction_id);
+        }
 
         if let Some((usage, model, inst_id)) = token_usage_event {
             let effective = projection::apply_configured_context_window(
@@ -9231,6 +9255,12 @@ impl Antigravity {
             (displayed, usage_ev, goal_cleared)
         };
         let _ = goal_event;
+        if let Some(controller) = self.controller.get().and_then(Weak::upgrade) {
+            controller.conversation_naming.on_turn_settled(
+                thread_id,
+                super::conversation_naming::SettledTurn::from_turn(&final_turn, Some(turn_id)),
+            );
+        }
 
         if let Some((usage, model, inst_id)) = token_usage_event {
             let effective = projection::apply_configured_context_window(

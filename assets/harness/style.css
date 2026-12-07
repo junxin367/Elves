@@ -3684,27 +3684,8 @@ body{font-weight:var(--ui-font-weight,400)}
 .conversation-naming-target-selectors{display:flex;align-items:center;justify-content:flex-end;flex-wrap:nowrap;gap:8px;flex:0 1 480px;min-width:0;max-width:65%}
 .instance-settings-content .conversation-naming-target-selectors>.select-trigger{flex:1 1 0;max-width:none;min-width:0}
 .conversation-naming-target-selectors .select-label{flex:1;text-align:left}
-/* 用户确认“命名更新”卡片去除原“检查条件”独立分组头，将双门槛合并为单行“触发阈值”，
- * 右侧采用方案 A（消息数 [条] 或 字数 [字符]），两个数值框严格沿用公共带单位数字框宽度（桌面 120×36px，360px～760px 按 --ui-narrow-unit 连续线性收缩至 90px，不无上限拉伸）；
- * “或”与第二项（字数）绑定在 .conversation-naming-threshold-tail 内，极端宽/大字号折行时整组下移、杜绝行尾孤字；
- * <=980px（含桌面窄窗 761～980px 与手机 <=760px）统一切为上下两层左对齐，避免折行贴右或 761→760px 对齐突跳；
- * <=520px 手机端卡片内可用宽不足以同排容纳双项+“或”时隐藏“或”（由上方副标题“满足任一条件时检查”说明），转为对齐双行且标签定宽 3em。 */
-.instance-settings-content .appearance-card .conversation-naming-thresholds-row{flex-wrap:wrap;row-gap:10px}
-.instance-settings-content .appearance-card .conversation-naming-thresholds-row>.appearance-field-copy{flex:1 1 200px}
-.instance-settings-content .appearance-card .conversation-naming-thresholds-row>.conversation-naming-thresholds-controls{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px 12px;flex:0 1 auto;max-width:100%;min-width:0;margin-left:auto}
-.conversation-naming-threshold-tail{display:inline-flex;align-items:center;gap:12px;flex-wrap:nowrap;min-width:0;max-width:100%}
-.conversation-naming-threshold-item{display:inline-flex;align-items:center;gap:8px;min-width:0;flex:0 0 auto;cursor:default}
-.conversation-naming-threshold-label{color:var(--text-secondary);font-size:var(--control-font-size-md);line-height:1.4;white-space:nowrap;user-select:none;cursor:default}
-.conversation-naming-threshold-sep{color:var(--muted);font-size:var(--control-font-size-sm);line-height:1;white-space:nowrap;user-select:none}
-.conversation-naming-thresholds-row.is-disabled{opacity:.45}
-.conversation-naming-thresholds-row.is-disabled .ui-input-unit:has(>.ui-input-unit-field:disabled){opacity:1}
 .thread-rename-automatic{display:flex;flex-wrap:wrap;gap:12px;margin:8px 0 12px}
 .shortcut-setting-row>kbd{border:1px solid var(--line);border-radius:6px;padding:3px 8px;background:var(--side);font:inherit;font-size:.85714rem;white-space:normal;text-align:right}
-@media(max-width:980px){
- .instance-settings-content .appearance-card .conversation-naming-thresholds-row{flex-direction:column;align-items:stretch;gap:10px}
- .instance-settings-content .appearance-card .conversation-naming-thresholds-row>.appearance-field-copy{flex:none}
- .instance-settings-content .appearance-card .conversation-naming-thresholds-row>.conversation-naming-thresholds-controls{flex:none;width:100%;max-width:100%;margin-left:0;justify-content:flex-start}
-}
 @media(max-width:760px){
  /* 手机沿用 104px 导航，说明文字收缩换行，保留 32px 开关和选择器；不能被后面的通用卡片换行规则覆盖。 */
  .instance-settings-target.appearance-card .appearance-field,.instance-settings-content .appearance-card .appearance-field{flex-wrap:nowrap}
@@ -3714,11 +3695,6 @@ body{font-weight:var(--ui-font-weight,400)}
  .instance-settings-content .appearance-card .conversation-naming-target-row{flex-direction:column;align-items:stretch;gap:10px}
  .instance-settings-content .conversation-naming-target-row>.appearance-field-copy{flex:none}
  .instance-settings-content .appearance-card .conversation-naming-target-row>.conversation-naming-target-selectors{flex:none;width:100%;max-width:100%}
- /* 窄屏（<=760px）延续 <=980px 上下两层布局，仅略收紧标签与输入框间距，严格保留公共 .ui-input-unit 线性收缩宽度（120px→90px）。 */
- .instance-settings-content .appearance-card .conversation-naming-thresholds-row>.appearance-field-copy{flex:none}
- .instance-settings-content .appearance-card .conversation-naming-thresholds-row>.conversation-naming-thresholds-controls{gap:8px 10px}
- .instance-settings-content .conversation-naming-threshold-tail{gap:10px}
- .instance-settings-content .conversation-naming-threshold-item{gap:6px}
  .instance-settings-content .appearance-card .instance-setting-number-row{flex-direction:column;align-items:stretch;gap:8px}
  .instance-settings-content .instance-setting-number-row>.appearance-field-copy{flex:none}
  .instance-settings-content .instance-setting-number-row>.instance-setting-number-control{flex:none;max-width:100%;justify-content:space-between;flex-wrap:wrap;gap:6px 10px}
@@ -3755,15 +3731,6 @@ body{font-weight:var(--ui-font-weight,400)}
  .appearance-card .appearance-font{min-width:100px}
  .appearance-card .appearance-font input{min-width:48px;width:80px}
  .appearance-field-copy>small{font-size:.78571rem}
-}
-@media(max-width:520px){
- /* <=520px 手机端卡片内可用宽约 158～358px，不足以稳定同排容纳双项+“或”；
-  * 隐藏“或”（由上方副标题“满足任一条件时检查”说明），转为标签定宽 3em 左对齐双行且严格保留公共线性收缩框宽（90～102px）。 */
- .instance-settings-content .appearance-card .conversation-naming-thresholds-row>.conversation-naming-thresholds-controls{flex-direction:column;align-items:flex-start;gap:8px}
- .instance-settings-content .conversation-naming-threshold-tail{display:contents}
- .instance-settings-content .conversation-naming-threshold-sep{display:none}
- .instance-settings-content .conversation-naming-threshold-item{gap:8px}
- .instance-settings-content .conversation-naming-threshold-label{min-width:3em}
 }
 
 /* 用户要求设置页遵循 DESIGN.md 与 Codex App 视觉层级：普通控件统一 36px 外框、8px 圆角及 --control-font-size-md（92.86% 取整，与下拉菜单同档）；
