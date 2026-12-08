@@ -136,6 +136,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private ImageView pillLeadIcon;
     private TextView pillAddressText;
     private ImageButton pillReloadButton;
+    private LinearLayout webHomeBtn;
     private FrameLayout webMoreBtn;
     private TextView webMoreBadge;
     private LinearLayout appHomeTab, appLibraryTab, appMoreTab;
@@ -1605,9 +1606,9 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         chrome.setBackgroundColor(surface);
         chrome.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
 
-        // 用户确认的网页态单行底栏（方案 3，约 54dp 高）：
-        // 左右均为 40×40dp 无底框对称轻按钮（左侧「会话」固定一键退出回 Elves 会话，右侧「更多」聚合网络诊断报错红点角标），
-        // 中间为独立全宽地址胶囊（含通道/本地预览图标、地址文本与刷新/停止），确保左右视觉宽度完全一致。
+        // 用户确认的网页态单行底栏（约 54dp 高）：
+        // 左侧 40×40dp 无底框「会话」固定一键退出回 Elves 会话，中间独立地址胶囊（含通道/本地预览图标、地址文本与刷新/停止），
+        // 右侧依次排布两个同规格 40×40dp 无底框轻按钮「首页」（一键返回浏览器首页）与「更多」（聚合网络诊断报错红点角标）。
         webBottomBar = row();
         webBottomBar.setPadding(dp(6), dp(8), dp(6), dp(6));
 
@@ -1664,7 +1665,29 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         pillLp.rightMargin = dp(4);
         webBottomBar.addView(urlPill, pillLp);
 
-        // 右侧 40×40dp 无底框「更多」按钮（与左侧「会话」完全对称，右上角聚合网络诊断报错红点角标）
+        // 右侧「首页」40×40dp 无底框轻按钮（位于「更多」左侧，一键返回浏览器首页）
+        webHomeBtn = column();
+        webHomeBtn.setGravity(Gravity.CENTER);
+        webHomeBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 20));
+        webHomeBtn.setContentDescription("返回浏览器首页");
+        webHomeBtn.addView(tintedIcon(R.drawable.browser_home, foreground), new LinearLayout.LayoutParams(dp(16), dp(16)));
+        TextView homeLabel = text("首页", 9f, muted);
+        homeLabel.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f);
+        homeLabel.setIncludeFontPadding(false);
+        homeLabel.setSingleLine(true);
+        LinearLayout.LayoutParams homeLblLp = new LinearLayout.LayoutParams(-2, -2);
+        homeLblLp.topMargin = dp(2);
+        webHomeBtn.addView(homeLabel, homeLblLp);
+        webHomeBtn.setOnClickListener(v -> {
+            if (!ready || session == null) return;
+            haptics.perform(v, "haptic-click");
+            BrowserUiState.Transition transition = uiState.openHome();
+            if (transition.shouldHideKeyboard()) hideKeyboard();
+            session.showHome();
+        });
+        webBottomBar.addView(webHomeBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        // 右侧 40×40dp 无底框「更多」按钮（右上角聚合网络诊断报错红点角标）
         webMoreBtn = new FrameLayout(this);
         webMoreBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 20));
         webMoreBtn.setContentDescription("打开浏览器工具菜单");
@@ -1689,7 +1712,9 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             haptics.perform(v, "haptic-click");
             applyUiTransition(uiState.openBottomSheet());
         });
-        webBottomBar.addView(webMoreBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        LinearLayout.LayoutParams moreBtnLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        moreBtnLp.leftMargin = dp(2);
+        webBottomBar.addView(webMoreBtn, moreBtnLp);
         chrome.addView(webBottomBar, new LinearLayout.LayoutParams(-1, -2));
 
         // 用户要求：首页底部改为 3 等分（首页 / 书签 / 更多），书签留在底部，网络诊断与设置收进「更多」抽屉并保留红点角标。
@@ -2478,6 +2503,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
                 pillAddressText.setText(displayAddress(session.url));
                 pillReloadButton.setImageResource(session.progress < 100 ? R.drawable.browser_delete : R.drawable.browser_reload);
                 pillReloadButton.setContentDescription(session.progress < 100 ? "停止加载" : "刷新网页");
+                webHomeBtn.setEnabled(ready);
+                webHomeBtn.setAlpha(ready ? 1f : 0.36f);
                 webMoreBtn.setEnabled(ready);
                 webMoreBtn.setAlpha(ready ? 1f : 0.36f);
             }
