@@ -21,9 +21,10 @@ import { createSwitch, setSwitchState } from "../ui/switch.js";
 import { selectThread } from "../core/actions.js";
 import { sidebar } from "../core/state.js";
 import { formatDateTime as formatUnifiedDateTime, formatDateTimeLocalInput } from "../format.js";
+import { isAndroidContainer } from "../platform.js";
 import { buildReasoningEffortOptions, canonicalizeReasoningEffortValue, formatReasoningEffortLabel } from "../display-labels.js";
 import { api } from "./api.js";
-import { showConversationPage } from "./main-navigation.js";
+import { isElvesClient, showConversationPage } from "./main-navigation.js";
 import {
   availableSessionInstances, sessionInstanceEnabled
 } from "./session/instances.js";
@@ -241,11 +242,13 @@ function scheduledProjectOptions(selectedId = "") {
   for (const project of projects) {
     counts.set(project.name, (counts.get(project.name) || 0) + 1);
   }
+  // 用户要求定时任务项目菜单与新建会话项目菜单保持一致，并将“不在项目中工作”固定在顶部（header: true）且单行省略不换行。
   const options = [
-    { value: "", label: "独立工作区（不绑定项目）" },
+    { value: "", label: "不在项目中工作", icon: "close", header: true },
     ...projects.map(project => ({
       value: project.id,
       label: project.name || project.id,
+      title: project.name || project.id,
       description: counts.get(project.name) > 1
         ? (Array.isArray(project.roots) ? project.roots.join(" · ") : project.cwd || "")
         : "",
@@ -254,9 +257,11 @@ function scheduledProjectOptions(selectedId = "") {
     }))
   ];
   if (selectedId && !options.some(option => option.value === selectedId)) {
+    const fallbackLabel = `${selectedId}（已保存项目）`;
     options.push({
       value: selectedId,
-      label: `${selectedId}（已保存项目）`,
+      label: fallbackLabel,
+      title: fallbackLabel,
       icon: "folder"
     });
   }
@@ -663,11 +668,21 @@ export function mountScheduledTasksPage(root) {
   instanceSelect.selectAllowEmpty = true;
   instanceSelect.disabled = true;
 
+  // 用户要求定时任务项目菜单与新建会话项目菜单一致：
+  // 1) 未绑定项目时触发器显示“不在项目中工作”（不带关闭图标），已选项目显示文件夹图标与项目名；
+  // 2) 弹层复用 project-picker-popup（400px 宽/高、自动搜索聚焦与顶部固定“不在项目中工作”、菜单项单行省略不换行）。
   const projectSelect = selectControl("scheduled-project", "选择工作区项目", [], "",
-    "scheduled-select select-trigger--md", selected => scheduledSelectTriggerContent(selected, "独立工作区（不绑定项目）"));
+    "scheduled-select select-trigger--md", selected => [
+      ...(selected?.value ? [icon("folder")] : []),
+      element("span", "select-label", selected?.label || "不在项目中工作"),
+      icon("chevron")
+    ]);
   projectSelect.searchMode = "auto";
-  projectSelect.selectSearchPlaceholder = "搜索项目";
-  projectSelect.selectSearchLabel = "搜索工作区项目";
+  projectSelect.selectFocusSearch = () => !isAndroidContainer()
+    && (isElvesClient() || (typeof matchMedia === "function" && matchMedia("(hover: hover) and (pointer: fine)").matches));
+  projectSelect.popupClassName = "project-picker-popup";
+  projectSelect.popupWidth = 400;
+  projectSelect.popupMaxHeight = 400;
   projectSelect.selectAllowEmpty = true;
 
   const modelSelect = selectControl("scheduled-model", "选择请求模型", [], "",

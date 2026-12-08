@@ -1599,13 +1599,17 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 用户指定 Codex 白色结形标识；深色主题使用纯白，浅色沿用文字色以免不可见，旧浏览器仍可继承主题文字色。 */
 .new-chat-backend>.backend-icon-codex,.backend-picker-popup .popup-option[data-value=codex]>.ui-icon,.thread-link>.codex-session-icon,.thread-label-line>.codex-session-icon,.thread-backend-icon[data-backend=codex]{color:var(--text);color:light-dark(var(--text),#fff)}
 /* 会话类型和项目选择器共用通用 Select 的勾选、鼠标悬停与键盘轮廓，不再单独定义选中填色。 */
-/* 项目与实例列表接入公共菜单；保留项目搜索、固定底部入口和各自宽度，不再使用专用行高与圆角。 */
-.ui-popup .popup-list.has-footer{display:flex;flex-direction:column;overflow:hidden}
+/* 项目与实例列表接入公共菜单；保留项目搜索、固定顶部/底部入口、单行省略不换行与各自宽度，不再使用专用行高与圆角。 */
+.ui-popup .popup-list.has-header,.ui-popup .popup-list.has-footer{display:flex;flex-direction:column;overflow:hidden}
 .ui-popup .popup-options{overflow:auto;min-height:0;scrollbar-width:thin;overscroll-behavior:contain}
-.ui-popup .popup-option-footer{flex-shrink:0}
+.ui-popup .popup-option-header,.ui-popup .popup-option-footer{flex-shrink:0}
 .project-picker-popup .popup-list{scrollbar-width:thin}
+/* 用户要求定时任务项目菜单与新建会话项目菜单一致：定时任务顶部固定“不在项目中工作”，新建会话保持底部固定；
+ * 两者菜单项文字均单行超出省略隐藏、不换行，防止长项目名折行撑高选项。 */
+.project-picker-popup .popup-option-header{margin-bottom:4px;border-bottom:1px solid var(--line)}
 .project-picker-popup .popup-option-footer{margin-top:4px;border-top:1px solid var(--line)}
 .project-picker-popup .popup-option>.ui-icon{color:var(--muted)}
+.project-picker-popup .popup-option-label>.menu-item-name,.project-picker-popup .popup-option-label>.menu-description{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .appearance-heading{flex-shrink:0}
 .appearance-body{overflow:auto;min-height:0;padding:0 2px;scrollbar-width:thin}
 .appearance-body>p{font-size:.85714rem;line-height:1.5;margin:4px 0 10px}

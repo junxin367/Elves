@@ -304,7 +304,8 @@ export function openPopup(trigger, {
   if (node.hasAttribute("popover")) node.showPopover();
   const buttons = [...list.querySelectorAll("button")];
   const enabled = buttons.filter(option => !option.disabled);
-  const selected = buttons[activePopup.index];
+  const selectedIndex = activePopup.choices.findIndex(option => option.value === trigger.value);
+  const selected = selectedIndex >= 0 ? buttons[selectedIndex] : buttons[activePopup.index];
   const target = edge === "last" ? enabled.at(-1) : edge === "first" ? enabled[0]
     : selected && !selected.disabled ? selected : enabled[0];
   activePopup.index = Math.max(0, buttons.indexOf(target));
@@ -372,8 +373,8 @@ export function openPopup(trigger, {
 }
 function syncPopupSearch(popup) {
   const { trigger, node, list, input } = popup;
-  // 调用方已过滤隐藏对象；不把禁用占位或固定底部操作计入门槛，也不使用当前搜索结果数。
-  const candidates = (trigger.selectOptions || trigger.menuOptions).filter(option => !option.disabled && !option.footer);
+  // 调用方已过滤隐藏对象；不把禁用占位或固定顶部/底部操作计入门槛，也不使用当前搜索结果数。
+  const candidates = (trigger.selectOptions || trigger.menuOptions).filter(option => !option.disabled && !option.header && !option.footer);
   const visible = shouldShowMenuSearch(trigger.searchMode, candidates.length, !!input);
   const restoreFocus = !!input && document.activeElement === input && !visible;
   if (!visible) {
@@ -392,6 +393,14 @@ function syncPopupSearch(popup) {
         const options = list.querySelector(".popup-options");
         if (options) options.scrollTop = 0;
         renderPopup();
+        if (value.trim()) {
+          // 顶部存在固定项（如定时任务项目菜单的“不在项目中工作”）时，搜索后回车优先提交首个命中的业务候选项。
+          const firstMatch = list.querySelector(".popup-options button:not(:disabled)");
+          if (firstMatch) {
+            const matchIndex = [...list.querySelectorAll("button")].indexOf(firstMatch);
+            if (matchIndex >= 0) popup.index = matchIndex;
+          }
+        }
       }
     });
     popup.input = search;
@@ -404,21 +413,31 @@ export function renderPopup({ skipUnchanged = false } = {}) {
   if (!activePopup) return;
   const searchFocusRemoved = syncPopupSearch(activePopup);
   const { trigger, list, query, submenu } = activePopup;
-  const choices = (trigger.selectOptions || trigger.menuOptions).filter(option =>
-    option.footer || !query || `${option.label} ${option.description || ""} ${option.searchText || ""}`.toLowerCase().includes(query.trim().toLowerCase()));
+  const rawChoices = (trigger.selectOptions || trigger.menuOptions).filter(option =>
+    option.header || option.footer || !query || `${option.label} ${option.description || ""} ${option.searchText || ""}`.toLowerCase().includes(query.trim().toLowerCase()));
   const custom = trigger.selectCustomOption?.(query);
-  if (custom && !trigger.selectOptions.some(option => option.value === custom.value)) choices.push(custom);
+  if (custom && !trigger.selectOptions.some(option => option.value === custom.value)) rawChoices.push(custom);
+  const hasHeader = rawChoices.some(option => option.header);
+  const hasFooter = rawChoices.some(option => option.footer);
+  const hasPinned = hasHeader || hasFooter;
+  // 按“固定顶部 → 滚动选项 → 固定底部”归一化顺序，确保 choices、choiceNodes 与键盘按钮下标一致。
+  const choices = hasPinned
+    ? [
+      ...rawChoices.filter(option => option.header),
+      ...rawChoices.filter(option => !option.header && !option.footer),
+      ...rawChoices.filter(option => option.footer)
+    ]
+    : rawChoices;
   preloadPopupSubmenus(activePopup, choices);
-  const hasFooter = choices.some(option => option.footer);
   const renderSignature = JSON.stringify([
-    !!activePopup.input, query, trigger.value ?? null, trigger.popupEmptyText || "", hasFooter,
+    !!activePopup.input, query, trigger.value ?? null, trigger.popupEmptyText || "", hasHeader, hasFooter,
     choices.map(option => [
-      option.value ?? option.label, option.label || "", option.accessibleLabel ?? null,
+      option.value ?? option.label, option.label || "", option.accessibleLabel ?? null, option.title || "",
       option.description || "", option.descriptionPlacement || "below", option.icon || "",
       option.iconKey ?? null, typeof option.renderIcon === "function", option.shortcut || "",
       option.ariaKeyShortcuts || "", option.disabled === true,
       option.danger === true, option.separatorBefore === true, option.groupLabel ?? "",
-      option.role ?? "", option.footer === true,
+      option.role ?? "", option.header === true, option.footer === true,
       option.checkable === true, option.selected === true, option.checkmark ?? null,
       !!option.submenu, option.submenuKey ?? null
     ])
@@ -455,19 +474,24 @@ export function renderPopup({ skipUnchanged = false } = {}) {
   const choiceNodes = [];
   activePopup.choiceNodes = choiceNodes;
   list.replaceChildren();
+  list.classList.toggle("has-header", hasHeader);
   list.classList.toggle("has-footer", hasFooter);
-  const options = hasFooter ? element("div", "popup-options") : list;
-  if (hasFooter) list.append(options);
-  if (!choices.some(option => !option.footer)) options.append(createMenuEmpty(
+  const options = hasPinned ? element("div", "popup-options") : list;
+  if (hasPinned) list.append(options);
+  if (!choices.some(option => !option.header && !option.footer)) options.append(createMenuEmpty(
     query ? trigger.selectSearchLabel ? "没有匹配的选项，请修改搜索条件" : "没有匹配的项目，请修改搜索条件"
-      : trigger.popupEmptyText || (hasFooter ? "本机暂无可用项目" : "暂无可用选项"), "popover-empty"));
+      : trigger.popupEmptyText || (hasPinned ? "本机暂无可用项目" : "暂无可用选项"), "popover-empty"));
   choices.forEach(option => {
-    const target = option.footer ? list : options;
+    const appendToSlot = child => {
+      if (option.header) list.insertBefore(child, options);
+      else if (option.footer) list.append(child);
+      else options.append(child);
+    };
     if (option.separatorBefore) {
-      target.append(createMenuSeparator("popup-separator"));
+      appendToSlot(createMenuSeparator("popup-separator"));
     }
     if (option.groupLabel) {
-      target.append(createMenuGroupLabel(option.groupLabel, "popup-group-label"));
+      appendToSlot(createMenuGroupLabel(option.groupLabel, "popup-group-label"));
     }
     const itemRole = trigger.selectOptions ? "option"
       : option.role || (option.checkable ? "menuitemcheckbox" : "menuitem");
@@ -478,7 +502,7 @@ export function renderPopup({ skipUnchanged = false } = {}) {
       ...option, selected: itemSelected,
       role: itemRole,
       submenu: !!option.submenu, labelClassName: "popup-option-label",
-      className: `popup-option${option.footer ? " popup-option-footer" : ""}${option.danger ? " popup-option-danger" : ""}`,
+      className: `popup-option${option.header ? " popup-option-header" : ""}${option.footer ? " popup-option-footer" : ""}${option.danger ? " popup-option-danger" : ""}`,
       action: event => {
         const current = node._popupOption || option;
         if (trigger.disabled || trigger.isConnected === false || trigger.closest?.("[hidden],[inert]")
@@ -528,7 +552,7 @@ export function renderPopup({ skipUnchanged = false } = {}) {
       }, 120);
     };
     node.onpointerleave = () => { if (activePopup?.trigger === trigger) clearTimeout(activePopup.submenuTimer); };
-    (option.footer ? list : options).append(node);
+    appendToSlot(node);
     if (focused === node.dataset.value && !node.disabled) node.focus({ preventScroll: true });
     if (submenu && submenu.value === node.dataset.value) {
       if (node.disabled || submenu.key !== option.submenuKey || !option.submenu) closePopupSubmenu();
@@ -547,9 +571,9 @@ export function renderPopup({ skipUnchanged = false } = {}) {
       || list.querySelector("button:not(:disabled)"))?.focus({ preventScroll: true });
   }
   fitPopup();
-  // 用户要求动态重绘保留阅读位置；项目菜单的固定底部操作与选项区分别恢复。
+  // 用户要求动态重绘保留阅读位置；项目菜单的固定顶部/底部操作与选项区分别恢复。
   list.scrollTop = listScroll;
-  if (hasFooter && optionsScroll != null) options.scrollTop = optionsScroll;
+  if (hasPinned && optionsScroll != null) options.scrollTop = optionsScroll;
 }
 export function fitPopup() {
   if (!activePopup) return;

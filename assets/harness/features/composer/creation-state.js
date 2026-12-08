@@ -22,7 +22,7 @@ export function newChatProjectOptions(projects = []) {
   for (const project of projects) names.set(project.name, (names.get(project.name) || 0) + 1);
   return [
     ...projects.map(project => ({
-      value: project.id, label: project.name,
+      value: project.id, label: project.name, title: project.name,
       description: names.get(project.name) > 1
         ? (Array.isArray(project.roots) ? project.roots.join(" · ") : project.cwd || "")
         : "",

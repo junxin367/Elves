@@ -54373,3 +54373,258 @@ test("browserAppearance 传入 Android 内置浏览器时按背景色预乘合�
   assert.equal(darkFallback.colors.surface, "#242424");
   assert.equal(darkFallback.colors.accent, "#4da3ff");
 });
+
+test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定“不在项目中工作”、不计入搜索门槛、搜索回车选中首个命中项且单行省略不换行", async () => {
+  const scheduledSrc = remoteSource.moduleText("features/scheduled-tasks.js");
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+
+  // 1) scheduledProjectOptions 与触发器契约
+  const projects = [
+    { id: "p-dup-1", name: "同名项目", roots: ["E:/repo/one"] },
+    { id: "p-dup-2", name: "同名项目", roots: ["E:/repo/two"] },
+    { id: "p-long", name: "超长项目名称用于验证菜单单行超出隐藏不要换行展示效果", roots: ["E:/repo/long"] },
+    { id: "p-syn", name: "合成目录", roots: ["E:/tmp"], synthetic: true },
+  ];
+  const optCtx = vm.createContext({ sidebar: { projects } });
+  vm.runInContext(
+    sourceSection("function scheduledWorkspaceProjects(", "function scheduledParseWeekdayList("),
+    optCtx
+  );
+  const options = optCtx.scheduledProjectOptions("p-missing");
+  assert.equal(options[0].value, "");
+  assert.equal(options[0].label, "不在项目中工作");
+  assert.equal(options[0].icon, "close");
+  assert.equal(options[0].header, true, "定时任务项目菜单须将“不在项目中工作”固定在顶部");
+  assert.deepEqual(
+    Array.from(options.slice(1), o => o.value),
+    ["p-dup-1", "p-dup-2", "p-long", "p-missing"],
+    "合成项目应过滤，已保存缺失项目仍保留兜底项"
+  );
+  assert.equal(options[1].description, "E:/repo/one");
+  assert.equal(options[3].description, "");
+  assert.equal(options[3].title, "超长项目名称用于验证菜单单行超出隐藏不要换行展示效果");
+
+  assert.match(scheduledSrc, /projectSelect\.popupClassName\s*=\s*"project-picker-popup"/);
+  assert.match(scheduledSrc, /projectSelect\.popupWidth\s*=\s*400/);
+  assert.match(scheduledSrc, /projectSelect\.popupMaxHeight\s*=\s*400/);
+  assert.match(scheduledSrc, /projectSelect\.selectFocusSearch\s*=/);
+  assert.doesNotMatch(scheduledSrc, /独立工作区（不绑定项目）/);
+  assert.doesNotMatch(scheduledSrc, /projectSelect\.selectSearchPlaceholder\s*=\s*"搜索项目"/);
+
+  // 2) ui/popup.js 运行时：header: true 固定在 .popup-options 之前、不计入 9 项搜索门槛、搜索后回车提交首个命中项目
+  class MiniNode {
+    constructor(tag, className = "", text = "") {
+      this.tag = tag;
+      this.tagName = tag.toUpperCase();
+      this.className = className;
+      this.textContent = text;
+      this.children = [];
+      this.parentElement = null;
+      this.isConnected = true;
+      this.disabled = false;
+      this.hidden = false;
+      this.value = "";
+      this.title = "";
+      this.scrollTop = 0;
+      this.style = {};
+      this.dataset = {};
+      this.attributes = new Map();
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          names.forEach(n => set.add(n));
+          this.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          names.forEach(n => set.delete(n));
+          this.className = [...set].join(" ");
+        },
+        toggle: (name, force) => {
+          const has = this.classList.contains(name);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.classList.add(name);
+          else this.classList.remove(name);
+          return next;
+        },
+        contains: name => this.className.split(/\s+/).includes(name),
+      };
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (!n) continue;
+        n.parentElement = this;
+        n.isConnected = true;
+        this.children.push(n);
+      }
+    }
+    insertBefore(child, ref) {
+      if (!child) return;
+      child.parentElement = this;
+      child.isConnected = true;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+    }
+    replaceChildren(...nodes) {
+      this.children.forEach(c => { c.parentElement = null; });
+      this.children = [];
+      this.append(...nodes);
+    }
+    remove() {
+      if (this.parentElement) {
+        this.parentElement.children = this.parentElement.children.filter(c => c !== this);
+        this.parentElement = null;
+      }
+      this.isConnected = false;
+    }
+    contains(target) {
+      if (target === this) return true;
+      return this.children.some(c => c.contains?.(target));
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    hasAttribute(k) { return this.attributes.has(k); }
+    closest() { return null; }
+    focus() { doc.activeElement = this; this.onfocus?.(); }
+    setSelectionRange() {}
+    click() { if (!this.disabled) this.onclick?.({}); }
+    scrollIntoView() {}
+    getBoundingClientRect() { return { left: 100, top: 100, right: 300, bottom: 136, width: 200, height: 36 }; }
+    querySelectorAll(selector) {
+      const result = [];
+      const visit = node => {
+        for (const child of node.children) {
+          if (matches(child, selector)) result.push(child);
+          visit(child);
+        }
+      };
+      const matchesSimple = (node, part) => {
+        let rest = part.trim();
+        if (rest.startsWith("button")) {
+          if (node.tag !== "button") return false;
+          rest = rest.slice("button".length);
+        }
+        if (rest.includes(":not(:disabled)")) {
+          if (node.disabled) return false;
+          rest = rest.replace(":not(:disabled)", "");
+        }
+        const clsMatches = [...rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)];
+        for (const m of clsMatches) {
+          if (!node.classList.contains(m[1])) return false;
+        }
+        const attrMatch = rest.match(/\[(aria-selected|aria-checked)="true"\]/);
+        if (attrMatch && node.getAttribute(attrMatch[1]) !== "true") return false;
+        return true;
+      };
+      const matches = (node, sel) => sel.split(",").some(group => {
+        const parts = group.trim().split(/\s+/);
+        if (parts.length === 1) return matchesSimple(node, parts[0]);
+        if (!matchesSimple(node, parts[parts.length - 1])) return false;
+        let p = node.parentElement;
+        for (let i = parts.length - 2; i >= 0; i--) {
+          while (p && !matchesSimple(p, parts[i])) p = p.parentElement;
+          if (!p) return false;
+          p = p.parentElement;
+        }
+        return true;
+      });
+      visit(this);
+      return result;
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+
+  const el = (tag, className, text) => new MiniNode(tag, className, text);
+  const btn = (text, label, action, className) => {
+    const node = el("button", className, text);
+    node.setAttribute("aria-label", label);
+    node.onclick = action;
+    return node;
+  };
+  const doc = { activeElement: null, body: el("body"), documentElement: { dataset: {} }, querySelector: () => null };
+  const committed = [];
+  const popupCtx = vm.createContext({
+    AbortController, setTimeout, clearTimeout,
+    window: { innerWidth: 1280, innerHeight: 800 },
+    document: doc,
+    element: el,
+    button: btn,
+    icon: name => el("span", "ui-icon", name),
+    menuHorizontalLeft: () => 100,
+  });
+  vm.runInContext(
+    remoteSource.moduleText("ui/menu-parts.js").replace(/^import .*$/gm, "").replace(/^export /gm, "")
+    + "\n"
+    + remoteSource.moduleText("ui/popup.js").replace(/^import .*$/gm, "").replace(/^export /gm, "")
+    + "\nglobalThis.getActivePopup = () => activePopup;",
+    popupCtx
+  );
+  popupCtx.registerSelectCommitter((_trigger, value) => {
+    committed.push(value);
+    _trigger.value = value;
+    return true;
+  });
+
+  // 8 个项目 + 1 个顶部固定项：业务候选为 8，不显示搜索框
+  const trigger8 = el("button", "scheduled-select");
+  trigger8.searchMode = "auto";
+  trigger8.popupClassName = "project-picker-popup";
+  trigger8.value = "";
+  trigger8.selectOptions = [
+    { value: "", label: "不在项目中工作", icon: "close", header: true },
+    ...Array.from({ length: 8 }, (_, i) => ({ value: `p-${i}`, label: `Project-${i}`, title: `Project-${i}`, icon: "folder" })),
+  ];
+  popupCtx.openPopup(trigger8);
+  const popup8 = popupCtx.getActivePopup();
+  assert.equal(popup8.input, null, "顶部固定项不得计入自动搜索 9 项门槛");
+  assert.equal(popup8.list.classList.contains("has-header"), true);
+  assert.equal(popup8.list.children[0].classList.contains("popup-option-header"), true, "顶部固定项须位于滚动容器之前");
+  assert.equal(popup8.list.children[1].classList.contains("popup-options"), true);
+  assert.equal(popup8.list.children[0].dataset.value, "");
+  assert.equal(popup8.list.children[0].getAttribute("aria-selected"), "true");
+  popupCtx.closePopup(false, { immediate: true });
+
+  // 9 个项目 + 1 个顶部固定项：显示搜索框，搜索后顶部固定项仍保留，按 Enter 优先选中首个命中项目
+  const trigger9 = el("button", "scheduled-select");
+  trigger9.searchMode = "auto";
+  trigger9.selectFocusSearch = () => true;
+  trigger9.popupClassName = "project-picker-popup";
+  trigger9.value = "p-0";
+  trigger9.selectOptions = [
+    { value: "", label: "不在项目中工作", icon: "close", header: true },
+    ...Array.from({ length: 9 }, (_, i) => ({ value: `p-${i}`, label: `Project-${i}`, title: `Project-${i}`, icon: "folder" })),
+  ];
+  popupCtx.openPopup(trigger9);
+  const popup9 = popupCtx.getActivePopup();
+  const searchInput = popup9.input;
+  assert.ok(searchInput, "9 个项目应自动显示搜索框");
+  assert.equal(searchInput.placeholder, "搜索项目名称或路径");
+  assert.equal(doc.activeElement, searchInput, "PC 应自动聚焦搜索框");
+
+  searchInput.value = "Project-7";
+  searchInput.oninput({ isComposing: false });
+  assert.equal(popup9.list.children[0].classList.contains("popup-option-header"), true, "搜索后“不在项目中工作”仍固定在顶部");
+  assert.equal(popup9.list.children[1].querySelectorAll("button").length, 1);
+  assert.equal(popup9.list.children[1].querySelector("button").dataset.value, "p-7");
+  assert.equal(popup9.list.children[1].querySelector(".menu-item-name").title, "Project-7");
+
+  popup9.node.onkeydown({
+    target: searchInput,
+    key: "Enter",
+    isComposing: false,
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.deepEqual(committed, ["p-7"], "搜索后在输入框直接回车应提交首个命中的项目而非顶部固定项");
+
+  // 3) 样式契约：顶部固定分隔线 + 单行超出隐藏不换行
+  assert.match(styleCss, /\.ui-popup \.popup-list\.has-header,\.ui-popup \.popup-list\.has-footer\{display:flex;flex-direction:column;overflow:hidden\}/);
+  assert.match(styleCss, /\.ui-popup \.popup-option-header,\.ui-popup \.popup-option-footer\{flex-shrink:0\}/);
+  assert.match(styleCss, /\.project-picker-popup \.popup-option-header\{margin-bottom:4px;border-bottom:1px solid var\(--line\)\}/);
+  assert.match(
+    styleCss,
+    /\.project-picker-popup \.popup-option-label>\.menu-item-name,\.project-picker-popup \.popup-option-label>\.menu-description\{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/
+  );
+});

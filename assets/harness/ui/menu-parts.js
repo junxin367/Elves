@@ -153,7 +153,7 @@ export function shouldShowMenuSearch(mode = "off", candidateCount = 0, wasVisibl
 }
 
 export function createMenuItem({
-  label, accessibleLabel = label, description, descriptionPlacement = "below",
+  label, accessibleLabel = label, title = "", description, descriptionPlacement = "below",
   icon: iconName, renderIcon, shortcut = "", ariaKeyShortcuts = "",
   role = "menuitem", selected = null, showCheck = selected !== null,
   checkmark = "✓", disabled = false, danger = false, submenu = false, action,
@@ -168,7 +168,9 @@ export function createMenuItem({
   if (selected !== null) node.setAttribute(role === "option" ? "aria-selected" : "aria-checked", String(selected));
   appendMenuIcon(node, iconName, renderIcon);
   const labels = element("span", `menu-item-label${descriptionPlacement === "inline" ? " menu-item-label-inline" : ""} ${labelClassName}`.trim());
-  labels.append(element(labelTag, "menu-item-name", label));
+  const nameNode = element(labelTag, "menu-item-name", label);
+  if (title) nameNode.title = title;
+  labels.append(nameNode);
   // 用户要求同一菜单组内菜单项高度保持统一：无描述项不填充假文案、直接留空，由 style.css 按组内是否含下方描述统一行高基线。
   if (description) {
     const detail = createMenuDescription(description, descriptionClassName);
