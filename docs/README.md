@@ -10,7 +10,7 @@
 | [Windows 本机工作区](product-standards/clients/windows-workspace.md) | 本机启动、窗口、托盘及客户端数据 |
 | [手机连接](product-standards/clients/mobile-web-pwa-android.md) | 电脑端准备、网页/PWA/Android 接入及连接恢复 |
 | [远程会话接入与操作](product-standards/sessions/remote-access-guide.md) | 网页服务、设备授权及会话操作 |
-| [公网入口](remote-public-access.md) | zrok / FRP 主入口、ngrok 第二线路及地址切换 |
+| [公网入口](remote-public-access.md) | FRP / zrok 主入口、ngrok 第二线路及地址切换 |
 | [工作区工具与关联会话](product-standards/sessions/workspace-tools-and-side-sessions.md) | 文件、变更、子智能体、侧边会话与平台差异 |
 | [会话历史、展示缓存与恢复](product-standards/sessions/display-cache-and-recovery.md) | 历史分页、正文缓存、阅读位置及失效处理 |
 | [Windows 更新](remote-service-update.md) | Elves 与内置 Harness 的升级、验证和回退 |

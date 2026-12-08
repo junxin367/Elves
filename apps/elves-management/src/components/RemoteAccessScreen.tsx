@@ -38,7 +38,8 @@ export function RemoteAccessScreen({
   onSuccess: (message: string) => void;
 }) {
   const [status, setStatus] = useState<RemoteAccessStatus | null>(null);
-  const [editingPrimary, setEditingPrimary] = useState<PrimaryProvider>("zrok");
+  // 初始视图对齐 frp / zrok 首个选项；状态到达后按运行中主链路同步，旧后台无 primary 时回退 zrok。
+  const [editingPrimary, setEditingPrimary] = useState<PrimaryProvider>("frp");
   const initializedPrimary = useRef(false);
   const [credentials, setCredentials] = useState<RemoteAccessCredentials | null>(null);
   const [loginLocked, setLoginLocked] = useState(false);
@@ -114,10 +115,15 @@ export function RemoteAccessScreen({
     return () => { mounted.current = false; };
   }, []);
   useEffect(() => {
-    if (!status?.primary || initializedPrimary.current) return;
-    initializedPrimary.current = true;
-    setEditingPrimary(status.primary.provider);
-  }, [status?.primary]);
+    if (initializedPrimary.current) return;
+    if (status?.primary) {
+      initializedPrimary.current = true;
+      setEditingPrimary(status.primary.provider);
+    } else if (status?.status === "ok") {
+      initializedPrimary.current = true;
+      setEditingPrimary("zrok");
+    }
+  }, [status?.primary, status?.status]);
   useEffect(() => {
     const active = busy || status?.primary?.switching || ["starting", "downloading"].includes(status?.primary?.frp.state || "")
       || ["checking", "downloading", "starting", "connecting"].includes(status?.zrok?.state || "");

@@ -233,7 +233,8 @@ export function mountRemoteAccessPage(root) {
   let loginLocked = false;
   let statusMessage = "";
 
-  let editingPrimary = "zrok";
+  // 初始渲染先对齐左侧首个 frp 标签；后端状态到达后由 adoptStatus 同步到当前运行主链路（旧后台缺失 primary 时回退 zrok）。
+  let editingPrimary = "frp";
   let initializedPrimary = false;
 
   let zrokValue = "";
@@ -366,19 +367,21 @@ export function mountRemoteAccessPage(root) {
   serviceFields.append(bindField, portField, expiryField);
   serviceSection.append(serviceHead, serviceError, serviceFields);
 
-  // --- 分区 2：公网入口（zrok / frp + ngrok 第二线路） ---
+  // --- 分区 2：公网入口（frp / zrok + ngrok 第二线路） ---
   const publicSection = element("div", "remote-access-section");
   const publicHead = element("div", "remote-panel-head");
   const publicCopy = element("div", "remote-panel-head-copy");
   const publicTitleRow = element("div", "remote-public-title-row");
   publicTitleRow.append(element("h2", "", "公网入口"));
 
-  // zrok / frp 面包屑切换（遵循产品规范：查看表单不改变运行中主链路）
+  // 用户要求：公网入口主链路面包屑固定按 frp / zrok 顺序展示（frp 在前、zrok 在后）；
+  // 需与下方键盘 Home/End 导航、面板 DOM 顺序、PrimaryRouteControls.tsx 及产品规范保持一致。
+  // 遵循产品规范：查看表单不改变运行中主链路。
   const primaryTabs = element("div", "remote-primary-breadcrumbs");
   primaryTabs.setAttribute("role", "tablist");
   primaryTabs.setAttribute("aria-label", "主链路配置");
   const tabButtons = {};
-  for (const [index, [provider, badgeText]] of [["zrok", "免费"], ["frp", "⚡️推荐"]].entries()) {
+  for (const [index, [provider, badgeText]] of [["frp", "⚡️推荐"], ["zrok", "免费"]].entries()) {
     const crumb = element("span", "remote-primary-crumb");
     if (index > 0) {
       const slash = element("span", "", "/");
@@ -401,7 +404,8 @@ export function mountRemoteAccessPage(root) {
     tab.addEventListener("keydown", event => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
-      const next = event.key === "Home" ? "zrok" : event.key === "End" ? "frp" : provider === "zrok" ? "frp" : "zrok";
+      // 键盘 Home/End 必须与视觉顺序 frp / zrok 保持一致（Home=frp，End=zrok）。
+      const next = event.key === "Home" ? "frp" : event.key === "End" ? "zrok" : provider === "frp" ? "zrok" : "frp";
       initializedPrimary = true;
       editingPrimary = next;
       primaryFeedback = null;
@@ -427,6 +431,7 @@ export function mountRemoteAccessPage(root) {
   zrokPanel.id = "remote-primary-panel-zrok";
   zrokPanel.setAttribute("role", "tabpanel");
   zrokPanel.setAttribute("aria-labelledby", "remote-primary-zrok");
+  zrokPanel.hidden = true;
 
   const zrokFields = element("div", "remote-access-fields remote-access-fields-flush");
   const zrokAccountWrap = element("div", "remote-field remote-access-wide");
@@ -548,7 +553,6 @@ export function mountRemoteAccessPage(root) {
   frpPanel.id = "remote-primary-panel-frp";
   frpPanel.setAttribute("role", "tabpanel");
   frpPanel.setAttribute("aria-labelledby", "remote-primary-frp");
-  frpPanel.hidden = true;
 
   const frpFields = element("div", "remote-frp-fields");
 
@@ -736,7 +740,8 @@ export function mountRemoteAccessPage(root) {
   ngrokWide.append(ngrokHeading, ngrokBody);
   ngrokFields.append(ngrokWide);
 
-  publicSection.append(publicHead, primaryUnsupportedHint, zrokPanel, frpPanel, primaryActionsRow, ngrokFields);
+  // 面板 DOM 顺序与面包屑 frp / zrok 保持一致。
+  publicSection.append(publicHead, primaryUnsupportedHint, frpPanel, zrokPanel, primaryActionsRow, ngrokFields);
 
   // --- 分区 3：访问密钥与设备授权 ---
   const authSection = element("div", "remote-access-section");
@@ -878,6 +883,10 @@ export function mountRemoteAccessPage(root) {
         const automaticOrigin = frpPublicOrigin({ ...nextStatus.primary.frp.config, publicOrigin: "" });
         customPublicOrigin = Boolean(savedOrigin) && savedOrigin !== automaticOrigin;
       }
+    } else if (nextStatus?.status === "ok" && !initializedPrimary) {
+      // 兼容不支持主链路切换的旧远程后台：未返回 primary 字段时默认展示 zrok 面板。
+      initializedPrimary = true;
+      editingPrimary = "zrok";
     }
     if (!fixedNameDirty && nextStatus?.zrok?.fixedName) {
       fixedNameValue = nextStatus.zrok.fixedName;
@@ -1281,7 +1290,7 @@ export function mountRemoteAccessPage(root) {
 
     // 2. 公网入口头部 & 面包屑
     const tabsDisabled = busy || Boolean(primary?.switching);
-    for (const provider of ["zrok", "frp"]) {
+    for (const provider of ["frp", "zrok"]) {
       const selected = editingPrimary === provider;
       tabButtons[provider].setAttribute("aria-selected", String(selected));
       tabButtons[provider].tabIndex = selected ? 0 : -1;

@@ -1,7 +1,7 @@
 .remote-access-hint { color: hsl(var(--muted-foreground)); }
 .remote-public-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-width: 0; }
 .remote-public-title-row > h3 { flex-shrink: 0; }
-/* 主链路分段切换器（zrok / frp）：承载选项文字与推荐徽章的紧凑间距，并在禁用期间保持清晰不可用反馈。 */
+/* 主链路分段切换器（frp / zrok）：承载选项文字与推荐徽章的紧凑间距，并在禁用期间保持清晰不可用反馈。 */
 .remote-primary-segmented { flex: 0 0 auto; }
 .remote-primary-segmented > .ui-segmented-item { gap: 6px; padding: 0 10px; }
 .remote-primary-segmented[aria-disabled="true"] { opacity: 0.65; cursor: not-allowed; }

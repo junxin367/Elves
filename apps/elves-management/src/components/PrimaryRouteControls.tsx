@@ -34,18 +34,8 @@ export function PrimaryRouteTabs({ value, onChange, disabled }: {
       size="md"
       value={value}
       onChange={onChange}
+      // 用户要求：主链路选项固定按 frp / zrok 顺序展示（frp 在前、zrok 在后），与 assets/harness/features/remote-access.js 及产品规范同步。
       options={[
-        {
-          value: "zrok",
-          id: "remote-primary-zrok",
-          ariaControls: "remote-primary-panel-zrok",
-          label: (
-            <>
-              <span>zrok</span>
-              <HarnessBadge size="sm" variant="neutral">免费</HarnessBadge>
-            </>
-          ),
-        },
         {
           value: "frp",
           id: "remote-primary-frp",
@@ -54,6 +44,17 @@ export function PrimaryRouteTabs({ value, onChange, disabled }: {
             <>
               <span>frp</span>
               <HarnessBadge size="sm" variant="primary">⚡️推荐</HarnessBadge>
+            </>
+          ),
+        },
+        {
+          value: "zrok",
+          id: "remote-primary-zrok",
+          ariaControls: "remote-primary-panel-zrok",
+          label: (
+            <>
+              <span>zrok</span>
+              <HarnessBadge size="sm" variant="neutral">免费</HarnessBadge>
             </>
           ),
         },
@@ -191,7 +192,6 @@ export function PrimaryRouteControls({
   return (
     <>
       {!known && status?.status === "ok" ? <p className="remote-access-hint">当前运行的远程后台尚不支持主链路切换，请更新并重新启动后台。</p> : null}
-      <div id="remote-primary-panel-zrok" role="tabpanel" aria-labelledby="remote-primary-zrok" hidden={editing !== "zrok"}>{children}</div>
       <div id="remote-primary-panel-frp" role="tabpanel" aria-labelledby="remote-primary-frp" hidden={editing !== "frp"}>
         <div className="remote-frp-fields">
           <div className="remote-frp-server"><Label htmlFor="remote-frp-server">服务器地址</Label><HarnessInput id="remote-frp-server" value={config.serverAddr} disabled={pending} spellCheck={false} placeholder="商家提供的 server_addr"
@@ -221,6 +221,7 @@ export function PrimaryRouteControls({
           </div>
         </div>
       </div>
+      <div id="remote-primary-panel-zrok" role="tabpanel" aria-labelledby="remote-primary-zrok" hidden={editing !== "zrok"}>{children}</div>
       {known ? <>
         <div className="remote-primary-actions">{downloading ? <div className="remote-frp-download">
           <span>下载 frp{downloadPercent !== null ? ` ${downloadPercent}%` : "…"}</span>
