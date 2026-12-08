@@ -3018,10 +3018,25 @@ impl Antigravity {
             .instance_id())
     }
 
-    pub(crate) async fn add_known_instances(&self, instances: &mut Vec<super::instances::Instance>) {
+    pub(crate) async fn add_known_instances(
+        &self,
+        environments: &[super::preferences::Environment],
+        instances: &mut Vec<super::instances::Instance>,
+    ) {
+        // 用户要求 WSL 改名或移除后，旧 WSL 实例直接不显示：
+        // 历史会话所属 WSL 发行版已不在当前检测到的环境中时直接跳过，不回填幽灵实例；
+        // 本机默认槽位及仍存在于当前系统中的 WSL 发行版维持原有历史会话状态标注。
         let saved = self.saved.read_snapshot();
         for c in saved.conversations.values().filter(|c| !c.deleted) {
             if c.config.validate().is_err() {
+                continue;
+            }
+            if !c.config.is_local()
+                && !environments.iter().any(|env| {
+                    !env.distribution.is_empty()
+                        && env.distribution.eq_ignore_ascii_case(&c.config.distribution)
+                })
+            {
                 continue;
             }
             let inst_id = c.config.instance_id();
@@ -26347,5 +26362,109 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
         );
 
         rt.client.close().await;
+    }
+
+    #[tokio::test]
+    async fn add_known_instances_hides_renamed_or_removed_wsl_distributions() {
+        let dir = tempfile::tempdir().unwrap();
+        let ag = Antigravity::new(dir.path()).unwrap();
+        let old_conv: Conversation = serde_json::from_value(json!({
+            "id": "antigravity-old-wsl",
+            "nativeId": "old-wsl-native",
+            "projectId": null,
+            "cwd": "/home/junes/work",
+            "linuxCwd": "/home/junes/work",
+            "config": {
+                "distribution": "claude-us",
+                "user": "junes",
+                "executable": "/home/junes/.local/bin/agy"
+            },
+            "title": "旧 WSL 会话",
+            "model": "gemini-4-neon",
+            "effort": "high",
+            "permissionMode": "default",
+            "createdAt": 1000,
+            "updatedAt": 2000,
+            "pinned": false,
+            "unread": false,
+            "deleted": false,
+            "historyLoaded": true,
+            "activeTurnId": null,
+            "turns": []
+        }))
+        .unwrap();
+        let active_conv: Conversation = serde_json::from_value(json!({
+            "id": "antigravity-new-wsl",
+            "nativeId": "new-wsl-native",
+            "projectId": null,
+            "cwd": "/home/junes/work",
+            "linuxCwd": "/home/junes/work",
+            "config": {
+                "distribution": "wsl-cc-us",
+                "user": "junes",
+                "executable": "/home/junes/.local/bin/agy"
+            },
+            "title": "现存 WSL 会话",
+            "model": "gemini-4-neon",
+            "effort": "high",
+            "permissionMode": "default",
+            "createdAt": 1000,
+            "updatedAt": 2000,
+            "pinned": false,
+            "unread": false,
+            "deleted": false,
+            "historyLoaded": true,
+            "activeTurnId": null,
+            "turns": []
+        }))
+        .unwrap();
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.insert(old_conv.id.clone(), old_conv);
+            saved.conversations.insert(active_conv.id.clone(), active_conv);
+        }
+        let environments = vec![
+            crate::preferences::Environment {
+                id: "local".into(),
+                label: "本机".into(),
+                distribution: String::new(),
+                user: String::new(),
+                home: "C:\\Users\\junes".into(),
+                claude_executable: String::new(),
+                executables: BTreeMap::new(),
+                configured: false,
+                error: None,
+                codex_home: String::new(),
+                claude_home: String::new(),
+            },
+            crate::preferences::Environment {
+                id: "wsl:wsl-cc-us".into(),
+                label: "WSL · wsl-cc-us".into(),
+                distribution: "wsl-cc-us".into(),
+                user: "junes".into(),
+                home: "/home/junes".into(),
+                claude_executable: String::new(),
+                executables: BTreeMap::new(),
+                configured: false,
+                error: None,
+                codex_home: String::new(),
+                claude_home: String::new(),
+            },
+        ];
+        let mut instances = crate::instances::catalog(&environments);
+        ag.add_known_instances(&environments, &mut instances).await;
+
+        assert!(
+            !instances
+                .iter()
+                .any(|item| item.distribution.eq_ignore_ascii_case("claude-us")),
+            "已改名或移除的旧 WSL 发行版不得再由 Antigravity add_known_instances 回填"
+        );
+        assert!(
+            instances
+                .iter()
+                .any(|item| item.distribution.eq_ignore_ascii_case("wsl-cc-us")),
+            "当前存在的 WSL 发行版仍保留"
+        );
     }
 }

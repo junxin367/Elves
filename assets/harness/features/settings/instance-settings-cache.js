@@ -250,14 +250,20 @@ export function settingsPageCache(name) {
     }
   };
 }
-export async function settingsEnvironments(force = false) {
+export async function settingsEnvironments(force = false, { quietMaxAgeMs = 0 } = {}) {
   const owner = settingsCacheOwner();
   // 所有设置页共用 60 秒检测结果及在途扫描；命中不续期，重新检测仍等待新的强制扫描完成。
+  // 进入「会话实例」页触发后台静默强扫时，经 quietMaxAgeMs（默认 15s）防抖避免连续切页重复拉起 wsl.exe。
+  if (force && quietMaxAgeMs > 0 && settingsEnvironmentSnapshot?.owner === owner
+      && settingsEnvironmentSnapshot.forcedAt > 0
+      && Date.now() - settingsEnvironmentSnapshot.forcedAt < quietMaxAgeMs) {
+    return settingsEnvironmentSnapshot.value;
+  }
   if (settingsEnvironmentRequest?.owner === owner) {
     if (!force || settingsEnvironmentRequest.force) return settingsEnvironmentRequest.promise;
     await settingsEnvironmentRequest.promise.catch(() => {});
     if (owner !== settingsCacheOwner()) throw new DOMException("实例检测已失效", "AbortError");
-    return settingsEnvironments(true);
+    return settingsEnvironments(true, { quietMaxAgeMs });
   }
   if (!force && settingsEnvironmentSnapshot?.owner === owner
       && Date.now() - settingsEnvironmentSnapshot.loadedAt < settingsFreshMs) return settingsEnvironmentSnapshot.value;
@@ -265,7 +271,9 @@ export async function settingsEnvironments(force = false) {
   settingsEnvironmentRequest = request;
   request.promise = loadSessionInstances(force).then(value => {
     if (owner !== settingsCacheOwner()) throw new DOMException("实例检测结果已失效", "AbortError");
-    settingsEnvironmentSnapshot = { owner, value, loadedAt: Date.now() };
+    const now = Date.now();
+    const prevForcedAt = settingsEnvironmentSnapshot?.owner === owner ? (settingsEnvironmentSnapshot.forcedAt || 0) : 0;
+    settingsEnvironmentSnapshot = { owner, value, loadedAt: now, forcedAt: force ? now : prevForcedAt };
     return value;
   }).finally(() => { if (settingsEnvironmentRequest === request) settingsEnvironmentRequest = null; });
   return request.promise;

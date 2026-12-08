@@ -54991,3 +54991,160 @@ test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合
   assert.match(desktopRsSrc, /add_AcceleratorKeyPressed/);
 });
 
+test("会话实例页已有目录时进入页面后台静默强扫、15 秒内防抖，点击重新读取立即强扫并更新 WSL 列表", async () => {
+  const [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode] = await Promise.all([
+    readFile(new URL("../assets/harness/ui/badge.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/button.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/switch.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/state-block.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/position.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/popup.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/ui/select.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings-cache.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8"),
+  ]);
+  const stripModule = source => source
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/^export\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/gm, "");
+
+  const element = (tag, className = "", textContent = "") => {
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    const node = {
+      tag: String(tag).toLowerCase(), tagName: String(tag).toUpperCase(),
+      className: [...classes].join(" "), textContent, children: [], attrs: {}, dataset: {},
+      style: {}, hidden: false, disabled: false, checked: false, value: "", isConnected: true,
+      parentElement: null,
+      classList: {
+        add(...names) { for (const n of names) classes.add(n); node.className = [...classes].join(" "); },
+        remove(...names) { for (const n of names) classes.delete(n); node.className = [...classes].join(" "); },
+        toggle(n, force) { const next = force === undefined ? !classes.has(n) : Boolean(force); next ? classes.add(n) : classes.delete(n); node.className = [...classes].join(" "); return next; },
+        contains(n) { return classes.has(n); },
+      },
+      append(...items) { for (const c of items) if (c != null) { if (typeof c === "object") c.parentElement = this; this.children.push(c); } },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      hasAttribute(k) { return Object.hasOwn(this.attrs, k); },
+      addEventListener() {}, removeEventListener() {}, focus() {}, blur() {},
+      remove() { this.isConnected = false; },
+      closest() { return null; },
+      querySelectorAll() { return []; },
+      getBoundingClientRect() { return { left: 0, top: 0, right: 120, bottom: 32, width: 120, height: 32 }; },
+    };
+    return node;
+  };
+  const button = (text, label, onclick, className = "") => {
+    const node = element("button", className, text);
+    node.onclick = onclick;
+    node.setAttribute("aria-label", label);
+    return node;
+  };
+
+  let instances = [
+    { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", distribution: "", user: "", home: "C:\\u", executable: "codex.exe", installed: true, ready: true },
+    { id: "claude:wsl:old", backend: "claude", label: "Claude · claude-us", environmentId: "wsl:claude-us", distribution: "claude-us", user: "junes", home: "/home/junes", executable: "/home/junes/.local/bin/claude", installed: true, ready: true },
+  ];
+  const loadCalls = [];
+  const nextCatalogs = [
+    [
+      { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", distribution: "", user: "", home: "C:\\u", executable: "codex.exe", installed: true, ready: true },
+      { id: "claude:wsl:new1", backend: "claude", label: "Claude · wsl-cc-us", environmentId: "wsl:wsl-cc-us", distribution: "wsl-cc-us", user: "junes", home: "/home/junes", executable: "/home/junes/.local/bin/claude", installed: true, ready: true },
+    ],
+    [
+      { id: "codex:local", backend: "codex", label: "Codex", environmentId: "local", distribution: "", user: "", home: "C:\\u", executable: "codex.exe", installed: true, ready: true },
+      { id: "claude:wsl:new1", backend: "claude", label: "Claude · wsl-cc-us", environmentId: "wsl:wsl-cc-us", distribution: "wsl-cc-us", user: "junes", home: "/home/junes", executable: "/home/junes/.local/bin/claude", installed: true, ready: true },
+      { id: "antigravity:wsl:new2", backend: "antigravity", label: "Antigravity · wsl-elves-us", environmentId: "wsl:wsl-elves-us", distribution: "wsl-elves-us", user: "elves-test", home: "/home/elves-test", executable: "/home/elves-test/.local/bin/agy", installed: true, ready: true },
+    ],
+  ];
+  const makeRecord = id => {
+    const inst = instances.find(item => item.id === id) || instances[0];
+    return {
+      ok: true, instanceId: id, backend: inst.backend, revision: "r1", preferenceRevision: "p1", readOnly: false,
+      settings: { hiddenModelIds: [] },
+      availableModels: [],
+      runtime: { installed: true, updating: false },
+    };
+  };
+  const storage = new Map();
+  const body = element("body");
+  const context = rawVm.createContext({
+    Set, Map, JSON, String, Number, Object, Array, Promise, Error, DOMException, Boolean, Math, Date,
+    AbortController, setTimeout, clearTimeout,
+    localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: k => storage.delete(k) },
+    window: { innerWidth: 1200, innerHeight: 800, addEventListener() {}, removeEventListener() {} },
+    document: { body, documentElement: { dataset: {} }, activeElement: null, createTextNode: text => ({ textContent: String(text) }), querySelector: () => null },
+    element, button, icon: name => element("span", `ui-icon ${name}`),
+    confirmAction: async () => true, openSettingsPrompt() {}, createModalDialog() {}, copyText: async () => true,
+    session: { scope: "local", transport: "desktop", readOnly: false, device: { id: "d1" }, capabilities: {} },
+    connected: true, nativeConnectionVersion: 1, readCache: null,
+    loadModels: async () => [], refreshSkillCatalog: async () => {}, updateComposer() {},
+    privateInputScope: s => s?.scope || "", activeInstanceId: () => "codex:local",
+    availableSessionInstances: () => instances,
+    get sessionInstances() { return instances; },
+    sessionInstanceEnabled: () => true,
+    loadSessionInstances: async force => {
+      loadCalls.push(force);
+      if (nextCatalogs.length) instances = nextCatalogs.shift();
+      return { instances };
+    },
+    setInstanceDisplay: async () => {}, invalidateModelSettings() {},
+    readMainComposerState: () => ({ selectedEffort: "" }), setSelectedEffort() {},
+    effortLabels: { low: "低", medium: "中", high: "高", xhigh: "极高", ultra: "Ultra" },
+    sharedSettingsWritable: () => true,
+    sharedSettingsState: { epoch: "e1", instanceRevision: 1, settings: {} },
+    subscribeSharedSettings: () => () => {},
+    notice() {},
+    api: async (path, payload) => {
+      if (path === "/api/settings/instance") return makeRecord(payload.instanceId);
+      throw new Error(`unexpected api ${path}`);
+    },
+  });
+  rawVm.runInContext(
+    [badgeCode, buttonCode, switchCode, stateBlockCode, menuPartsCode, positionCode, popupCode, selectCode, cacheCode, pageCode].map(stripModule).join("\n"),
+    context
+  );
+  const page = element("div", "appearance-settings-page");
+  body.append(page);
+  const mounted = context.mountInstanceSettingsPage({ page, section: "general" });
+  const findById = id => {
+    const stack = [page];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node.id === id) return node;
+      for (const c of node.children || []) if (c && typeof c === "object") stack.push(c);
+    }
+    return null;
+  };
+  const findReloadButton = () => {
+    const stack = [page];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node.tag === "button" && node.getAttribute("aria-label") === "重新读取当前实例设置") return node;
+      for (const c of node.children || []) if (c && typeof c === "object") stack.push(c);
+    }
+    return null;
+  };
+
+  // 1) 已有 sessionInstances 时进入「会话实例」页，后台静默强扫并自动同步新 WSL、移除旧 WSL
+  await mounted.show(false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(loadCalls, [true], "已有目录进入会话实例页须后台触发一次 force=true 强扫");
+  const selectNode = findById("settings-general-instance");
+  assert.deepEqual(selectNode.selectOptions.map(o => o.value), ["codex:local", "claude:wsl:new1"]);
+
+  // 2) 15 秒内再次切回会话实例页命中静默防抖，不重复拉起 wsl.exe
+  await mounted.show(false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(loadCalls, [true], "15 秒冷却内重复进入会话实例页不应重复强扫");
+
+  // 3) 点击底部「重新读取」绕过冷却立即强扫目录并同步最新新增 WSL
+  const reloadBtn = findReloadButton();
+  assert.ok(reloadBtn);
+  reloadBtn.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(loadCalls, [true, true], "点击重新读取必须立即触发 force=true 目录重扫");
+  assert.deepEqual(selectNode.selectOptions.map(o => o.value), ["codex:local", "claude:wsl:new1", "antigravity:wsl:new2"]);
+  mounted.dispose();
+});

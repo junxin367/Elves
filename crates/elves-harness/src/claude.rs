@@ -1124,12 +1124,26 @@ impl Claude {
             .instance_id())
     }
 
-    pub async fn add_known_instances(&self, instances: &mut Vec<super::instances::Instance>) {
-        // 检测失败或暂时卸载不能丢失旧实例开关；保留归属，禁用新建，已有会话仍使用保存的配置。
+    pub async fn add_known_instances(
+        &self,
+        environments: &[super::preferences::Environment],
+        instances: &mut Vec<super::instances::Instance>,
+    ) {
+        // 用户要求 WSL 改名或移除后，旧 WSL 实例直接不显示：
+        // 历史会话所属 WSL 发行版已不在当前检测到的环境中时直接跳过，不回填幽灵实例；
+        // 本机默认槽位及仍存在于当前系统中的 WSL 发行版维持原有历史会话状态标注。
         let default = self.config().ok().map(|config| config.instance_id());
         let conversations = self.saved.read_snapshot();
         for c in conversations.values().filter(|c| !c.deleted) {
             if c.config.validate().is_err() {
+                continue;
+            }
+            if !c.config.is_local()
+                && !environments.iter().any(|env| {
+                    !env.distribution.is_empty()
+                        && env.distribution.eq_ignore_ascii_case(&c.config.distribution)
+                })
+            {
                 continue;
             }
             let inst_id = c.config.instance_id();
@@ -11936,5 +11950,89 @@ mod tests {
         );
         assert_eq!(spent["req-1"]["outputTokens"], 99);
         assert!(spent["req-1"]["billingParts"].is_null());
+    }
+
+    #[tokio::test]
+    async fn add_known_instances_hides_renamed_or_removed_wsl_distributions() {
+        let (_directory, service, _) = fixture();
+        let old_wsl = WslConfig {
+            distribution: "claude-us".into(),
+            user: "junes".into(),
+            executable: "/home/junes/.local/bin/claude".into(),
+        };
+        let active_wsl = WslConfig {
+            distribution: "wsl-cc-us".into(),
+            user: "junes".into(),
+            executable: "/home/junes/.local/bin/claude".into(),
+        };
+        let local_cfg = WslConfig {
+            distribution: String::new(),
+            user: String::new(),
+            executable: "C:\\Users\\junes\\.local\\bin\\claude.exe".into(),
+        };
+        let empty = json!({"recent":[],"pinnedThreads":[],"projects":[]});
+        for (idx, cfg) in [&old_wsl, &active_wsl, &local_cfg].into_iter().enumerate() {
+            let rows = vec![json!({
+                "nativeId": format!("00000000-0000-4000-8000-00000000000{idx}"),
+                "cwd": if cfg.is_local() { "C:\\work" } else { "/home/junes/work" },
+                "title": format!("hist-{idx}"),
+                "createdAt": 1000,
+                "updatedAt": 2000
+            })];
+            service
+                .register_native_sessions(cfg, &rows, &empty)
+                .await
+                .unwrap();
+        }
+        let environments = vec![
+            crate::preferences::Environment {
+                id: "local".into(),
+                label: "本机".into(),
+                distribution: String::new(),
+                user: String::new(),
+                home: "C:\\Users\\junes".into(),
+                claude_executable: String::new(),
+                executables: BTreeMap::new(),
+                configured: false,
+                error: None,
+                codex_home: String::new(),
+                claude_home: String::new(),
+            },
+            crate::preferences::Environment {
+                id: "wsl:wsl-cc-us".into(),
+                label: "WSL · wsl-cc-us".into(),
+                distribution: "wsl-cc-us".into(),
+                user: "junes".into(),
+                home: "/home/junes".into(),
+                claude_executable: String::new(),
+                executables: BTreeMap::new(),
+                configured: false,
+                error: None,
+                codex_home: String::new(),
+                claude_home: String::new(),
+            },
+        ];
+        let mut instances = crate::instances::catalog(&environments);
+        service
+            .add_known_instances(&environments, &mut instances)
+            .await;
+
+        assert!(
+            !instances
+                .iter()
+                .any(|item| item.distribution.eq_ignore_ascii_case("claude-us")),
+            "已改名或移除的旧 WSL 发行版不得再出现在会话实例列表中"
+        );
+        assert!(
+            instances
+                .iter()
+                .any(|item| item.distribution.eq_ignore_ascii_case("wsl-cc-us")),
+            "当前仍存在于系统中的 WSL 发行版可保留历史回填"
+        );
+        let local_claude = instances
+            .iter()
+            .find(|item| item.id == "claude:local")
+            .expect("本机默认 Claude 槽位应保留");
+        assert_eq!(local_claude.status, "已有会话，环境暂未检测到");
     }
 }

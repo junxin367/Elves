@@ -91,7 +91,8 @@ export const settingsNavigation = [
     { id: "instructions", label: "自定义指令", icon: "edit" }
   ] },
   { id: "extensions", label: "扩展", items: [
-    { id: "skills", label: "Skills", icon: "puzzle" },
+    // 用户要求设置里 Skills 菜单图标统一为新生成的双层技能卡 skillCard（与会话内技能使用/读取图标一致）。
+    { id: "skills", label: "Skills", icon: "skillCard" },
     { id: "mcp", label: "MCP", icon: "network" },
     { id: "hooks", label: "钩子", icon: "hook" }
   ] },
@@ -177,7 +178,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   let disposed = false, selected = "", record = null, detecting = false, loading = false, manualReloading = false, saving = false, needsRead = false;
   let resettingMemories = false, emailRevealed = false;
   let savingHidden = false, pendingHidden = null, queuedHidden = null, recordIdentity = "", promptEditor = null;
-  let generation = 0, message = "", externalRefresh = false, inventoryQuery = "";
+  let generation = 0, catalogSyncSeq = 0, userSelectedInstance = false, message = "", externalRefresh = false, inventoryQuery = "";
   let apiSettingsView = null, apiReturnFocus = null, upgradeLogDialog = null, remoteUpdatingTimer = null;
   const runtimeOpByInstance = new Map();
   const clearRemoteUpdatingTimer = () => {
@@ -275,13 +276,14 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   // 用户要求全部设置页操作栏统一置于卡片外部底部、采用“左状态 + 右按钮”同行底栏，「重新读取」统一使用 secondary 描边按钮并支持锁宽 Loading。
   const reload = createButton({
     label: "重新读取", accessibleLabel: "重新读取当前实例设置", variant: "secondary",
-    supportLoading: true, onClick: () => void refresh(true)
+    supportLoading: true, onClick: () => void (name === "general" ? reloadCatalogAndSettings() : refresh(true))
   });
   const actions = element("div", "appearance-action-buttons instance-settings-actions");
   actions.append(reload);
   const footer = element("div", "settings-page-footer instance-settings-footer");
   footer.append(status, actions);
-  // 用户要求设置页移除“重新检测实例”按钮；实例目录仍由进入设置及服务状态变化自动检测，当前配置保留“重新读取”。
+  // 用户要求设置页移除独立“重新检测实例”按钮，且 WSL 改名后能识别新实例并隐藏旧实例：
+  // 进入「会话实例」页时在后台静默强扫实例目录，点击「重新读取」时同步强扫目录后再重读当前实例设置。
   mainView.append(head, contentHost, footer);
   page.append(mainView, apiView);
 
@@ -457,9 +459,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     instances.disabled = !alive() || detecting || saving || resettingMemories
       || !availableSessionInstances().length;
     // 跨标签页看到的远程 updating 状态不得锁定「重新读取」按钮，否则对方无变更结束时本页无法恢复。
+    // 「会话实例」主设置页在当前目标失效时也允许点击「重新读取」以触发强制环境重扫，恢复新改名 WSL 实例。
     const reloadDisabled = !alive() || detecting || saving || resettingMemories || loading || localRuntimeBusy
-      || !session || !connected || !currentInstance() || !!currentInstance().error
-      || (name !== "general" && currentInstance().installed === false);
+      || !session || !connected
+      || (name !== "general" && (!currentInstance() || !!currentInstance().error || currentInstance().installed === false));
     // 手动重新读取且已有内容时保留原卡片不清空，按钮原位锁宽转圈并展示顶部 2px 扫描进度线；
     // 无缓存首读骨架期仅禁用按钮，避免与骨架屏双重加载动画叠加。
     const showManualReload = manualReloading && loading && !!record;
@@ -2099,6 +2102,82 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       }
     }
   }
+  function pickFallbackInstance(choices) {
+    const firstInstalled = choices.find(option => !option.disabled
+      && availableSessionInstances().find(item => item.id === option.value)?.installed !== false);
+    return firstInstalled?.value || choices.find(option => !option.disabled)?.value || "";
+  }
+  async function syncEnvironmentsQuiet(syncSeq) {
+    try {
+      await settingsEnvironments(true, { quietMaxAgeMs: 15000 });
+    } catch {
+      return;
+    }
+    if (!alive() || syncSeq !== catalogSyncSeq || detecting || saving || resettingMemories) return;
+    const choices = buildInstanceSelectOptions();
+    const selectedChoice = selected ? choices.find(option => option.value === selected && !option.disabled) : null;
+    if (selectedChoice) {
+      setSelectOptions(instances, choices, selected);
+      sync();
+      return;
+    }
+    if (!selected || !userSelectedInstance) {
+      const nextSelected = pickFallbackInstance(choices);
+      if (nextSelected !== selected) emailRevealed = false;
+      selected = nextSelected;
+      setSelectedInstance(selected);
+      setSelectOptions(instances, choices, selected);
+      if (selected) void refresh(false);
+      else { record = null; message = "尚未检测到可配置的会话实例。"; render(); }
+      return;
+    }
+    setSelectOptions(instances, buildInstanceSelectOptions(selected), selected);
+    record = null;
+    message = "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。";
+    render();
+  }
+  async function reloadCatalogAndSettings() {
+    if (!alive() || saving || resettingMemories || detecting || loading) return;
+    if (!session || !connected) { await refresh(true); return; }
+    const syncSeq = ++catalogSyncSeq;
+    const version = retireRead();
+    loading = true; manualReloading = Boolean(record); message = "";
+    sync();
+    try {
+      await settingsEnvironments(true);
+    } catch (error) {
+      if (!alive() || generation !== version) return;
+      loading = false; manualReloading = false;
+      if (error?.name !== "AbortError") {
+        message = error?.message || "重新检测会话实例失败。";
+      }
+      sync();
+      return;
+    }
+    if (!alive() || syncSeq !== catalogSyncSeq || generation !== version) return;
+    loading = false; manualReloading = false;
+    const choices = buildInstanceSelectOptions();
+    const selectedChoice = selected ? choices.find(option => option.value === selected && !option.disabled) : null;
+    if (selectedChoice) {
+      setSelectOptions(instances, choices, selected);
+      await refresh(true);
+      return;
+    }
+    if (!selected || !userSelectedInstance || !record) {
+      const nextSelected = pickFallbackInstance(choices);
+      if (nextSelected !== selected) emailRevealed = false;
+      selected = nextSelected;
+      setSelectedInstance(selected);
+      setSelectOptions(instances, choices, selected);
+      if (selected) await refresh(true);
+      else { record = null; message = "尚未检测到可配置的会话实例。"; render(); }
+      return;
+    }
+    setSelectOptions(instances, buildInstanceSelectOptions(selected), selected);
+    record = null;
+    message = "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。";
+    render();
+  }
   async function show(force = false) {
     if (!alive() || saving || resettingMemories) return;
     if (apiSettingsView) {
@@ -2107,10 +2186,12 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     }
     if (activePopup?.trigger && (activePopup.trigger === visibilityTrigger || controls.has(activePopup.trigger))) closePopup();
     pendingHidden = null; queuedHidden = null;
+    const syncSeq = ++catalogSyncSeq;
     // 重新检测开始即撤销旧读取和写入口；迟到的旧回包不能盖掉“实例不可用”，也不能恢复旧控件。
     const version = retireRead();
-    // 已检测的目录可直接准备目标；重新检测才等待环境扫描，避免每次切回设置都重复启动检测。
+    // 首次无目录或显式强刷时同步等待扫描；已有目录进入「会话实例」页时先秒开展示，同时在后台静默强扫目录。
     detecting = force || !sessionInstances.length; message = "";
+    const shouldQuietSync = name === "general" && !detecting;
     if (detecting && !record) render(); else sync();
     if (!session || !connected) {
       detecting = false; record = null; message = "连接远程服务后可读取实例设置。"; render(); return;
@@ -2137,18 +2218,18 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
         message = explicitInst && !explicitInst.error && explicitInst.installed === false
           ? "所选实例尚未安装，请先在「会话实例」页完成安装。"
           : "所选实例暂不可用，请等待实例目录更新或明确选择其他实例。";
-        render(); return;
+        render();
+        if (shouldQuietSync) void syncEnvironmentsQuiet(syncSeq);
+        return;
       }
       const rememberedChoice = rememberedTarget ? choices.find(option => option.value === rememberedTarget && !option.disabled) : null;
       // 初次无记忆时优先选中首个已安装可用实例，全部未安装时仍选中本机首个默认实例（Codex）。
-      const firstInstalledChoice = choices.find(option => !option.disabled
-        && availableSessionInstances().find(item => item.id === option.value)?.installed !== false);
-      const nextSelected = explicitTarget || rememberedChoice?.value || firstInstalledChoice?.value
-        || choices.find(option => !option.disabled)?.value || "";
+      const nextSelected = explicitTarget || rememberedChoice?.value || pickFallbackInstance(choices);
       if (nextSelected !== selected) emailRevealed = false;
       selected = nextSelected;
       setSelectedInstance(selected);
       setSelectOptions(instances, choices, selected);
+      if (shouldQuietSync) void syncEnvironmentsQuiet(syncSeq);
       if (selected) await refresh(force);
       else { record = null; message = "尚未检测到可配置的会话实例。"; render(); }
     } catch (error) {
@@ -2163,6 +2244,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (activePopup?.trigger && (activePopup.trigger === visibilityTrigger || controls.has(activePopup.trigger))) closePopup();
     pendingHidden = null; queuedHidden = null;
     emailRevealed = false;
+    userSelectedInstance = true;
     selected = instances.value;
     rememberSettingsInstance(selected, scope);
     setSelectedInstance(selected);
@@ -2206,6 +2288,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     handleApiSettingsEscape,
     dispose() {
       disposed = true;
+      catalogSyncSeq++;
       clearRemoteUpdatingTimer();
       closeApiSettings({ restoreFocus: false });
       pendingHidden = null; queuedHidden = null;

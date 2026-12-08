@@ -22,7 +22,14 @@ use super::{ApiError, WebState};
 
 // 用户要求直接编辑用户级全局指令；128 KiB 只限制单个 UTF-8 指令文件，避免把整份日志误当指令载入。
 const MAX_INSTRUCTION_BYTES: usize = 128 * 1024;
-const DETECTION_TIMEOUT: Duration = Duration::from_secs(8);
+// WSL2 首次冷启内核及并发拉起多个停止中的发行版时，单个发行版冷启即可达 4～5 秒；
+// 放宽探测上限至 20 秒避免启动高峰误杀新发行版（热态仅约 200ms，不增加正常路径耗时）。
+const DETECTION_TIMEOUT: Duration = Duration::from_secs(20);
+const RUNNING_WSL_TIMEOUT: Duration = Duration::from_secs(8);
+const ENV_CACHE_FRESH_TTL: Duration = Duration::from_secs(60);
+// 若某次环境扫描出现 wsl --list 失败或任一 WSL 探测报错/超时，缩短缓存 TTL 为 5 秒，
+// 防止残缺快照把新改名或刚就绪的 WSL 锁死整整 60 秒。
+const ENV_CACHE_DEGRADED_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +62,7 @@ impl Environment {
 struct EnvSnapshot {
     seq: u64,
     detected_at: Instant,
+    degraded: bool,
     values: Vec<Environment>,
 }
 
@@ -185,20 +193,73 @@ fn native_environment() -> Environment {
     }
 }
 
-pub(super) async fn output(mut command: Command) -> Result<Vec<u8>, ApiError> {
-    command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+async fn output_with_options(
+    mut command: Command,
+    timeout: Duration,
+    diagnostic_target: Option<&str>,
+) -> Result<Vec<u8>, ApiError> {
+    let started = Instant::now();
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    if diagnostic_target.is_none() {
+        command.stderr(Stdio::null());
+    }
     crate::process::apply_hidden_tokio_flags(&mut command);
-    let output = tokio::time::timeout(DETECTION_TIMEOUT, command.output())
-        .await
-        .map_err(|_| ApiError::new(504, "环境检测超时"))?
-        .map_err(|_| ApiError::new(503, "无法读取运行环境"))?;
+    let output = match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            if let Some(target) = diagnostic_target {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.environment_probe_failed",
+                    json!({
+                        "target": target,
+                        "reason": "spawn_failed",
+                        "elapsedMs": started.elapsed().as_millis() as u64,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+            return Err(ApiError::new(503, "无法读取运行环境"));
+        }
+        Err(_) => {
+            if let Some(target) = diagnostic_target {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.environment_probe_failed",
+                    json!({
+                        "target": target,
+                        "reason": "timeout",
+                        "timeoutMs": timeout.as_millis() as u64,
+                        "elapsedMs": started.elapsed().as_millis() as u64,
+                    }),
+                );
+            }
+            return Err(ApiError::new(504, "环境检测超时"));
+        }
+    };
     if !output.status.success() || output.stdout.len() > 64 * 1024 {
+        if let Some(target) = diagnostic_target {
+            let stderr_preview: String = String::from_utf8_lossy(&output.stderr)
+                .trim()
+                .chars()
+                .take(240)
+                .collect();
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "harness.environment_probe_failed",
+                json!({
+                    "target": target,
+                    "reason": if output.stdout.len() > 64 * 1024 { "stdout_too_large" } else { "non_zero_exit" },
+                    "statusCode": output.status.code(),
+                    "elapsedMs": started.elapsed().as_millis() as u64,
+                    "stderr": stderr_preview,
+                }),
+            );
+        }
         return Err(ApiError::new(503, "环境检测未成功"));
     }
     Ok(output.stdout)
+}
+
+pub(super) async fn output(command: Command) -> Result<Vec<u8>, ApiError> {
+    output_with_options(command, DETECTION_TIMEOUT, None).await
 }
 
 /// 当前已在运行的 WSL 发行版名称。只用于“不为更新 agy 而唤醒未运行的发行版”；
@@ -211,7 +272,7 @@ pub(super) async fn running_wsl_distributions() -> Vec<String> {
     }
     let mut command = crate::process::hidden_tokio_command("wsl.exe");
     command.args(["--list", "--running", "--quiet"]);
-    output(command)
+    output_with_options(command, RUNNING_WSL_TIMEOUT, None)
         .await
         .map(|bytes| wsl_names(&bytes))
         .unwrap_or_default()
@@ -297,7 +358,8 @@ async fn probe_wsl(distribution: String, configured: &Value) -> Environment {
     }
     script.push_str(" 'end'");
     command.args(["--exec", "sh", "-c", &script]);
-    match output(command).await {
+    let target_label = format!("wsl:{}", environment.distribution);
+    match output_with_options(command, DETECTION_TIMEOUT, Some(&target_label)).await {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
             let fields: Vec<_> = text.lines().collect();
@@ -365,19 +427,30 @@ async fn probe_all_environments(directory: PathBuf, seq: u64) -> Arc<EnvSnapshot
     // 实例探测与 Claude 执行使用同一默认发行版和用户，不覆盖显式选择。
     let configured = configured.unwrap_or_else(|| json!(super::claude::WslConfig::default()));
     let mut values = vec![local_env];
+    let mut degraded = false;
     if cfg!(windows) {
         let mut command = crate::process::hidden_tokio_command("wsl.exe");
         command.args(["--list", "--quiet"]);
-        if let Ok(bytes) = output(command).await {
-            let probes = wsl_names(&bytes)
-                .into_iter()
-                .map(|name| probe_wsl(name, &configured));
-            values.extend(stream::iter(probes).buffered(3).collect::<Vec<_>>().await);
+        match output_with_options(command, DETECTION_TIMEOUT, Some("wsl:list")).await {
+            Ok(bytes) => {
+                let probes = wsl_names(&bytes)
+                    .into_iter()
+                    .map(|name| probe_wsl(name, &configured));
+                let probed = stream::iter(probes).buffered(3).collect::<Vec<_>>().await;
+                if probed.iter().any(|env| env.error.is_some()) {
+                    degraded = true;
+                }
+                values.extend(probed);
+            }
+            Err(_) => {
+                degraded = true;
+            }
         }
     }
     let snapshot = Arc::new(EnvSnapshot {
         seq,
         detected_at: Instant::now(),
+        degraded,
         values,
     });
     let cache = ENVIRONMENTS.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
@@ -448,9 +521,15 @@ pub(super) async fn detect(directory: &Path, force: bool) -> Vec<Environment> {
     if !force
         && let Some(snap) = cached
     {
-        if snap.detected_at.elapsed() >= Duration::from_secs(60) {
+        let ttl = if snap.degraded {
+            ENV_CACHE_DEGRADED_TTL
+        } else {
+            ENV_CACHE_FRESH_TTL
+        };
+        if snap.detected_at.elapsed() >= ttl {
             // SWR（Stale-While-Revalidate）：TTL 过期后立即返回旧快照并在后台单飞刷新，
-            // 彻底消除每 60 秒全站请求排队等待 wsl.exe 探测的 8～16 秒卡顿尖峰。
+            // 彻底消除每 60 秒全站请求排队等待 wsl.exe 探测的 8～16 秒卡顿尖峰；
+            // 降级快照（含超时/列表失败）缩短至 5 秒后即后台重探。
             let _ = start_or_join_env_refresh(directory, None);
         }
         return snap.values.clone();
@@ -497,12 +576,12 @@ pub(super) async fn environments_value(
     state
         .controller
         .claude
-        .add_known_instances(&mut instances)
+        .add_known_instances(&values, &mut instances)
         .await;
     state
         .controller
         .antigravity
-        .add_known_instances(&mut instances)
+        .add_known_instances(&values, &mut instances)
         .await;
     authorization
         .check()
@@ -1261,5 +1340,18 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "新的原生指令\r\n");
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn environment_detection_timeout_and_degraded_cache_ttl_cover_cold_wsl_startup() {
+        assert!(
+            DETECTION_TIMEOUT >= Duration::from_secs(20),
+            "WSL2 冷启探测超时必须覆盖多发行版并发冷启动"
+        );
+        assert!(
+            ENV_CACHE_DEGRADED_TTL < ENV_CACHE_FRESH_TTL
+                && ENV_CACHE_DEGRADED_TTL <= Duration::from_secs(10),
+            "包含探测失败或超时的降级快照必须缩短 TTL，防止长期锁死新改名 WSL"
+        );
     }
 }
