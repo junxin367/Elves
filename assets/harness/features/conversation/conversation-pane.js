@@ -127,7 +127,9 @@ export const SESSION_PANEL_PROFILES = Object.freeze({
     permissions: false,
     claudeUsage: false,
     composerScroll: false,
-    queuedEdit: false,
+    // 用户要求（2026-12-08）：侧边会话排队消息效果、拖拽/键盘排序、按钮/更多菜单及排队编辑全部对齐主会话逻辑，
+    // 按面板隔离排队编辑状态，不再维护独立的侧边简化排队区。同步核对：session-aux-controller.js、features/queue/*。
+    queuedEdit: true,
     warmOnInput: false,
     escComputerUseStop: false,
     backgroundTasksIndicator: false,
@@ -715,7 +717,11 @@ export function createSessionPanel({
       callbacks.onRenderGoalStatus?.();
     },
     onRenderQueueArea: () => composerController?.renderQueueArea?.(),
-    onQueueSnapshotApplied: detail => callbacks.onQueueSnapshotApplied?.(detail, pane) || null,
+    onQueueSnapshotApplied: detail => {
+      const callbackResult = callbacks.onQueueSnapshotApplied?.(detail, pane) || null;
+      if (callbackResult) return callbackResult;
+      return composerController?.onQueueSnapshotApplied?.(detail) || null;
+    },
     onQueueRemovedReload: callbacks.onQueueRemovedReload ? () => callbacks.onQueueRemovedReload(pane) : null,
     onQueueReloadError: (error, prefix) => callbacks.onQueueReloadError?.(error, prefix, pane),
     onRequestsChanged: (event, params, detail) => {

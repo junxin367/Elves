@@ -37563,8 +37563,8 @@ test("参考 Codex App：空输入按上键取回最后一条可编辑排队消�
   assert.match(shellSrc, /mountComposer:\s*createSessionComposer/);
   assert.match(prosemirrorPromptSrc, /if\s*\(!isRedo\s*&&\s*!handled\s*&&\s*!event\.repeat\)\s*resolvedHooks\.onUndoAtEmptyHistory\(\)/);
   assert.match(prosemirrorPromptSrc, /if\s*\(isUndo\s*&&\s*!handled\)\s*resolvedHooks\.onUndoAtEmptyHistory\(\)/);
-  assert.match(sessionComposerSrc, /onUndoAtEmptyHistory:\s*\(\)\s*=>\s*\{[\s\S]*?if\s*\(capabilities\?\.queuedEdit === true\)\s*void undoQueuedMessageEdit\(\);/);
-  assert.match(sessionComposerSrc, /event\.key === "ArrowUp"[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/);
+  assert.match(sessionComposerSrc, /onUndoAtEmptyHistory:\s*\(\)\s*=>\s*\{[\s\S]*?if\s*\(capabilities\?\.queuedEdit === true\)\s*void undoQueuedMessageEdit\(pane?\);/);
+  assert.match(sessionComposerSrc, /event\.key === "ArrowUp"[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(pane?\)/);
 });
 
 test("参考 Codex App：跨窗口结束底层排队编辑时直接剥离不打断栈顶，持久恢复优先选栈顶", async () => {
@@ -38683,8 +38683,8 @@ test("参考 Codex App（审查回归）：逆序多 Skill 规范化后可 Ctrl+
   assert.match(shellSrc, /mountComposer:\s*createSessionComposer/, "主会话必须挂载统一 session-composer");
   assert.match(prosemirrorPromptSrc, /!isRedo\s*&&\s*!handled\s*&&\s*!event\.repeat/, "长按 Ctrl+Z 不得自动连环放回队列");
   assert.match(prosemirrorPromptSrc, /suppressBeforeInputHistoryUntil/, "keydown 与 beforeinput 须具备撤销防双触发保护");
-  assert.match(sessionComposerSrc, /!activePopup[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(\)/, "打开弹窗时按上键不得穿透取回队列");
-  assert.match(recoverySrc, /queueCapability\("queueEditRecovery",\s*threadId\)/, "恢复控件须按目标会话能力判定而非绑定 Codex 全局能力");
+  assert.match(sessionComposerSrc, /!activePopup[\s\S]*?maybeEditLastQueuedMessageFromKeydown\(pane?\)/, "打开弹窗时按上键不得穿透取回队列");
+  assert.match(recoverySrc, /queueCapability\("queueEditRecovery",\s*threadId(?:,\s*threadObj)?\)/, "恢复控件须按目标会话能力判定而非绑定 Codex 全局能力");
 });
 
 test("定时任务重设计（运行时）：筛选搜索、纯 Switch 过期引导、方案 B 二级表单页、6 模式计划与 5 次运行记录", async () => {

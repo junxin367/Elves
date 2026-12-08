@@ -2939,11 +2939,6 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .conversation-pane--side>.messages-shell>.messages,.conversation-pane--subagent>.messages-shell>.messages{padding:22px var(--content-padding-end) calc(22px + var(--messages-shrink-buffer,0px)) var(--content-padding-start)}
 .conversation-pane--side>.composer-area{padding:4px 12px calc(20px + var(--safe-area-bottom))}
 .conversation-pane--side .composer-context:has(>.queued-area:not([hidden]),>.scheduled-area:not([hidden]),>.goal-area:not([hidden])){margin-inline:8px}
-.conversation-pane--side .queued-header{display:flex;align-items:center;justify-content:space-between;min-height:26px;padding:4px 10px 2px;font-size:.78571rem;border-bottom:1px solid var(--line)}
-.conversation-pane--side .queued-message-body{display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0;overflow:hidden}
-.conversation-pane--side .queued-message-actions{display:flex;align-items:center;gap:2px;flex:0 0 auto}
-.conversation-pane--side .queued-delete{display:grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;color:var(--muted)}
-.conversation-pane--side .queued-delete:hover:not(:disabled){color:var(--danger)}
 .conversation-pane--side .scheduled-messages{display:flex;flex-direction:column;min-height:0}
 .conversation-pane--side .scheduled-message-row{display:flex;align-items:center;gap:8px;min-width:0;min-height:var(--composer-context-row-height);padding:4px 7px 4px 10px;flex-shrink:0}
 .conversation-pane--side .scheduled-message-row+.scheduled-message-row{box-shadow:inset 0 1px var(--line)}

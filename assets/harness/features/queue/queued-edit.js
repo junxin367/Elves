@@ -5,11 +5,11 @@ import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
 import { applyQueuedSendResult, closeComposerMenus, mutate, updateComposer } from "../../core/actions.js";
 import {
-  getMainConversationPane, getMainPaneAttachments, getMainPaneComposer, getMainPaneRef,
-  readMainComposerState, readMainSessionState
+  getConversationPanesForThread, getMainConversationPane, getMainPaneAttachments, getMainPaneComposer,
+  getMainPaneRef, readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";
-import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "../conversation/receipt-context.js";
+import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread, receiptNotice } from "../conversation/receipt-context.js";
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { randomId } from "../../core/util.js";
 import { restoreDraft, restoreQueuedMessageEdit } from "../composer/draft-restore.js";
@@ -20,7 +20,9 @@ import {
 } from "../composer/drafts.js";
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
 import { cancelPromptOptimizationForScope, promptOptimizationScopeKey } from "../composer/prompt-optimization-state.js";
-import { focusPromptEditor, requestPromptEndFocus, resizeComposerInput } from "../composer/prompt-editor.js";
+import {
+  focusPromptEditor, requestPromptEndFocus, resizeComposerInput, resizeEditorInput, writePromptContent
+} from "../composer/prompt-editor.js";
 import { renderSelectedSkills } from "../composer/selected-skills.js";
 import { setSelectedSkills } from "../composer/skill-catalog.js";
 import { setSelectedScheduledAt } from "../composer/scheduled-state.js";
@@ -31,32 +33,45 @@ import { editingMessage } from "../messages/message-edit.js";
 import { sameQuotesList } from "../quotes/model.js";
 import { confirmedSendDisplayFor } from "./sent-display.js";
 import {
-  editingQueuedMessage, queueMessageQuotes, queueMessageText, queuedActionBusy,
-  queuedEditAttachmentKeys, queuedEditById, queuedEditChain, queuedEditContainsMessage, queuedEdits,
-  setEditingQueuedMessage, validQueuedMessageEdit
+  editingQueuedMessage, editingQueuedPanesForEdit, getPaneEditingQueuedMessage, queueMessageQuotes,
+  queueMessageText, queuedActionBusy, queuedEditAttachmentKeys, queuedEditById, queuedEditChain,
+  queuedEditContainsMessage, queuedEdits, setEditingQueuedMessage, setPaneEditingQueuedMessage,
+  validQueuedMessageEdit
 } from "./state.js";
 import { isAntigravity, isClaude, privateInputScope, queueCapability, threadReadOnly } from "../session/capabilities.js";
-import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
+import { activeInstanceId, conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { threadDeletionLocked } from "../sidebar/deletion-state.js";
 
 const hydratedQueuedEdits = new WeakSet();
-export function restoreUnfinishedQueuedMessageEdit() {
+export function restoreUnfinishedQueuedMessageEdit(pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const threadId = isSide ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const thread = isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread;
+  const activeReceipt = isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending;
+  const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const activeEditingMsg = isSide ? null : editingMessage;
+  const currentEdit = isSide && typeof getPaneEditingQueuedMessage === "function"
+    ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
   // 用户要求压缩不锁定排队编辑：取回、草稿恢复与再次提交均保持可用，仍保留未知回执及授权保护。
-  if (busy || pending || editingMessage || !connected || threadReadOnly()
-      || stopping || !readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId) return false;
-  const local = queuedEdits.get(readMainSessionState().selectedId);
-  const summary = readMainSessionState().thread.queuedEdits?.find(edit => edit.state === "editing" && (!local || edit.editId === local.editId)
+  if (isBusy || activeReceipt || activeEditingMsg || !connected || threadReadOnly(threadId)
+      || isStopping || !threadId || thread?.id !== threadId) return false;
+  const local = queuedEdits.get(threadId);
+  const summary = thread.queuedEdits?.find(edit => edit.state === "editing" && (!local || edit.editId === local.editId)
     && typeof edit.editId === "string" && typeof edit.messageId === "string" && typeof edit.originalText === "string");
   if (!summary) return false;
   if (local && (local.deviceId !== session?.device.id || local.editId !== summary.editId)) return false;
-  if (editingQueuedMessage && local !== editingQueuedMessage) return false;
-  if (editingQueuedMessage?.state === "editing") {
+  if (currentEdit && local !== currentEdit) return false;
+  if (currentEdit?.state === "editing") {
     if (summary.message && queuedEditNeedsAttachmentHydration(local, summary.message))
-      void hydrateQueuedMessageEdit(local, summary.message);
+      void hydrateQueuedMessageEdit(local, summary.message, pane);
     // 多窗口同设备并发取回时，若服务端出现不在本地编辑栈中的新增 editing 项，不打断当前输入框，安全挂入链底以防隐身丢失。
     const chain = typeof queuedEditChain === "function" ? queuedEditChain(local) : [local];
     const known = new Set(chain.map(item => item.editId));
-    const extras = (readMainSessionState().thread.queuedEdits || [])
+    const extras = (thread.queuedEdits || [])
       .filter(item => item.state === "editing" && typeof item.editId === "string" && !known.has(item.editId)
         && typeof item.messageId === "string" && typeof item.originalText === "string")
       .sort((left, right) => (Number(left.createdAt) || 0) - (Number(right.createdAt) || 0)
@@ -68,7 +83,7 @@ export function restoreUnfinishedQueuedMessageEdit() {
         if (count >= 32) break;
         const initialText = item.originalText || "";
         const node = {
-          threadId: readMainSessionState().selectedId, editId: item.editId, deviceId: session.device.id, state: "editing",
+          threadId, editId: item.editId, deviceId: session.device.id, state: "editing",
           message: { id: item.messageId }, originalText: initialText, text: initialText,
           initialText, initialSkills: [], initialAttachmentKeys: [], initialQuotes: [],
           attachments: [], quotes: [], originalImageSources: [], imageRemoval: false,
@@ -80,26 +95,28 @@ export function restoreUnfinishedQueuedMessageEdit() {
         tail = node;
         ++count;
       }
-      persistQueuedEdits();
+      persistQueuedEdits(false, threadId);
     }
     return false;
   }
-  const prompt = getMainPaneRef("prompt");
+  const prompt = isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt");
   const promptFocused = !!prompt && typeof document !== "undefined" && document.activeElement === prompt;
   const refocusRestoredPrompt = () => {
     // PC 端切到无本地草稿的会话时会先自动聚焦编辑区，若随后异步恢复服务端未完成排队编辑，
     // replaceChildren 会清除原选区；原焦点仍在编辑区时重新请求末尾定位（附件补全期间挂起待解锁），不抢其他控件焦点。
-    if (promptFocused && typeof requestPromptEndFocus === "function") requestPromptEndFocus();
+    if (!promptFocused) return;
+    if (isSide) focusPromptEditor(prompt, { intent: "passive-restore", selectEnd: true });
+    else if (typeof requestPromptEndFocus === "function") requestPromptEndFocus();
   };
-  if (local?.state === "starting" && editingQueuedMessage === local) {
+  if (local?.state === "starting" && currentEdit === local) {
     // 本地停在取回中、服务端已确认同一编辑时只补齐状态；存在任何待确认回执时仍不能走到这里。
-    local.state = "editing"; persistQueuedEdits(); restoreQueuedMessageEdit();
+    local.state = "editing"; persistQueuedEdits(false, threadId); restoreQueuedMessageEdit({ pane });
     if (summary.message && queuedEditNeedsAttachmentHydration(local, summary.message))
-      void hydrateQueuedMessageEdit(local, summary.message);
+      void hydrateQueuedMessageEdit(local, summary.message, pane);
     refocusRestoredPrompt();
     return true;
   }
-  const currentDraft = snapshotDraft();
+  const currentDraft = isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft();
   const isBackupDraft = local && JSON.stringify({
     text: currentDraft.text, skills: currentDraft.skills, attachments: currentDraft.attachments,
     quotes: currentDraft.quotes || [], goalMode: currentDraft.goalMode
@@ -110,45 +127,46 @@ export function restoreUnfinishedQueuedMessageEdit() {
   });
   if (!inputDraftEmpty(currentDraft) && !isBackupDraft) return false;
   if (local) {
-    restoreQueuedMessageEdit();
+    restoreQueuedMessageEdit({ pane });
     if (summary.message && queuedEditNeedsAttachmentHydration(local, summary.message))
-      void hydrateQueuedMessageEdit(local, summary.message);
+      void hydrateQueuedMessageEdit(local, summary.message, pane);
     refocusRestoredPrompt();
     return true;
   }
   // 用户要求未完成的编辑直接回到输入框，不再显示“继续编辑”引导。
   // 只恢复已确认 editing 的本地视图，不重新取出、取消或发送；已有普通草稿和待确认回执优先保留。
   // 多条并发取回恢复时按原创建时间顺序建栈，最近取回的一条回到输入框，其余留在 previousEdit 链中。
-  const summaries = (readMainSessionState().thread.queuedEdits || [])
+  const summaries = (thread.queuedEdits || [])
     .filter(edit => edit.state === "editing" && typeof edit.editId === "string"
       && typeof edit.messageId === "string" && typeof edit.originalText === "string")
     .sort((left, right) => (Number(left.createdAt) || 0) - (Number(right.createdAt) || 0)
       || String(left.editId).localeCompare(String(right.editId)));
-  rememberDraft();
-  const baseBackup = snapshotDraft();
+  if (isSide) pane.composer?.rememberDraft?.();
+  else rememberDraft();
+  const baseBackup = isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft();
   let head = null;
-  const composerState = readMainComposerState();
+  const composerState = isSide ? pane.composer?.state : readMainComposerState();
   for (const item of summaries.slice(-32)) {
     const initialText = item.originalText || "";
     const node = {
-      threadId: readMainSessionState().selectedId, editId: item.editId, deviceId: session.device.id, state: "editing",
+      threadId, editId: item.editId, deviceId: session.device.id, state: "editing",
       message: { id: item.messageId }, originalText: initialText, text: initialText,
       initialText, initialSkills: [], initialAttachmentKeys: [], initialQuotes: [],
       attachments: [], quotes: [], originalImageSources: [], imageRemoval: false,
       backup: head ? { text: head.text, skills: [], attachments: [], quotes: [], goalMode: null } : baseBackup,
       previousEdit: head,
-      model: composerState.selectedModel, effort: composerState.selectedEffort,
-      modelChoiceVersion: composerState.modelChoiceVersion,
+      model: composerState?.selectedModel || "", effort: composerState?.selectedEffort || "",
+      modelChoiceVersion: composerState?.modelChoiceVersion ?? 0,
       skills: [], completeInput: false
     };
     head = node;
   }
   const edit = head;
   const topSummary = summaries[summaries.length - 1];
-  queuedEdits.set(readMainSessionState().selectedId, edit);
-  persistQueuedEdits();
-  restoreQueuedMessageEdit();
-  if (topSummary?.message) void hydrateQueuedMessageEdit(edit, topSummary.message);
+  queuedEdits.set(threadId, edit);
+  persistQueuedEdits(false, threadId);
+  restoreQueuedMessageEdit({ pane });
+  if (topSummary?.message) void hydrateQueuedMessageEdit(edit, topSummary.message, pane);
   refocusRestoredPrompt();
   return true;
 }
@@ -184,12 +202,17 @@ function queuedEditNeedsAttachmentHydration(edit, message) {
   return completeSupported && missingFiles
     && (message.context.fileAttachments || []).some(file => file?.source || file?.staged);
 }
-async function hydrateQueuedMessageEdit(edit, message) {
-  const completeMode = message?.context?.completeInput === true && queueCapability("queuedDraftEditing", edit.threadId);
+async function hydrateQueuedMessageEdit(edit, message, pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const refreshTarget = () => {
+    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+    else updateComposer();
+  };
+  const completeMode = message?.context?.completeInput === true && queueCapability("queuedDraftEditing", edit.threadId, isSide ? pane.state?.thread : undefined);
   if (!completeMode && !queuedEditNeedsAttachmentHydration(edit, message)) return;
   if (hydratedQueuedEdits.has(edit)) return;
   hydratedQueuedEdits.add(edit);
-  edit.hydrating = true; updateComposer();
+  edit.hydrating = true; refreshTarget();
   try {
     const attachments = await attachmentsFromQueuedMessage(message);
     const matchesCurrent = typeof queuedEditById === "function"
@@ -229,65 +252,103 @@ async function hydrateQueuedMessageEdit(edit, message) {
     }
     edit.quotesHydrated = true;
     edit.originalImageSources = sources;
-    const canRemove = (queueCapability("queuedImageRemoval", edit.threadId) || queueCapability("queuedImageEditing", edit.threadId))
+    const threadObj = isSide ? pane.state?.thread : undefined;
+    const canRemove = (queueCapability("queuedImageRemoval", edit.threadId, threadObj) || queueCapability("queuedImageEditing", edit.threadId, threadObj))
       && (typeof validQueuedImageSources !== "function" || validQueuedImageSources(sources));
-    const canEdit = canRemove && queueCapability("queuedImageEditing", edit.threadId);
+    const canEdit = canRemove && queueCapability("queuedImageEditing", edit.threadId, threadObj);
     edit.imageRemoval = completeMode ? true : canRemove;
     edit.imageEditing = completeMode ? true : canEdit;
     if (completeMode) edit.completeInput = true;
     edit.hydrating = false;
-    persistQueuedEdits();
+    persistQueuedEdits(false, edit.threadId);
     if (editingQueuedMessage === edit && readMainSessionState().selectedId === edit.threadId) restoreQueuedMessageEdit();
+    if (typeof editingQueuedPanesForEdit === "function") {
+      for (const sidePane of editingQueuedPanesForEdit(edit)) {
+        if (sidePane.threadId === edit.threadId) restoreQueuedMessageEdit({ pane: sidePane });
+      }
+    }
   } catch (error) {
     // 附件补全瞬时失败时允许后续恢复或弹栈重试，不永久拉黑。
     hydratedQueuedEdits.delete(edit);
     notice(error.message, true);
   }
-  finally { edit.hydrating = false; updateComposer(); }
+  finally {
+    edit.hydrating = false;
+    refreshTarget();
+    if (typeof editingQueuedPanesForEdit === "function") {
+      for (const sidePane of editingQueuedPanesForEdit(edit)) {
+        if (sidePane !== pane && !sidePane.disposed) sidePane.composer?.updateComposer?.();
+      }
+    }
+  }
 }
-export async function beginQueuedMessageEdit(threadId, message) {
+export async function beginQueuedMessageEdit(threadId, message, pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
   const messageId = message?.id;
-  if (!threadId || !messageId || readMainSessionState().selectedId !== threadId || readMainSessionState().thread?.id !== threadId
+  const activeThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);
+  const activeThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
+  const activeEdit = () => (isSide && typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage);
+  const activeReceipt = () => (isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending);
+  const isPaneBusy = () => (isSide
+    ? Boolean(pane.composer?.state?.sending || (threadId && typeof receiptActivityForThread === "function" && receiptActivityForThread(threadId)?.busy))
+    : busy);
+  const isPaneStopping = () => (isSide
+    ? Boolean(pane.composer?.state?.stopping || (threadId && typeof receiptActivityForThread === "function" && receiptActivityForThread(threadId)?.stopping))
+    : stopping);
+  const activeEditingMsg = () => (isSide ? null : editingMessage);
+  const promptEl = () => (isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt"));
+  const refreshPane = () => {
+    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+    else updateComposer();
+  };
+  if (!threadId || !messageId || activeThreadId() !== threadId || activeThread()?.id !== threadId
       || typeof message.clientUserMessageId !== "string" || !Number.isFinite(message.createdAt)
-      || threadReadOnly(threadId) || !connected || busy || stopping || pending
+      || threadReadOnly(threadId) || !connected || isPaneBusy() || isPaneStopping() || activeReceipt()
       || queuedActionBusy.size > 0) return;
   // 用户要求参考 Codex App：编辑某条排队消息时仍允许直接编辑其他排队消息，
   // 仅在历史消息编辑中、取回进行中、附件补全中或目标消息已在编辑栈中时拦截。
-  if (editingMessage || editingQueuedMessage?.state === "starting" || editingQueuedMessage?.hydrating
-      || (typeof queuedEditContainsMessage === "function" && queuedEditContainsMessage(editingQueuedMessage, messageId))) {
-    focusPromptEditor(getMainPaneRef("prompt"), { intent: "user-edit" });
+  const currentEdit = activeEdit();
+  if (activeEditingMsg() || currentEdit?.state === "starting" || currentEdit?.hydrating
+      || (typeof queuedEditContainsMessage === "function" && queuedEditContainsMessage(currentEdit, messageId))) {
+    focusPromptEditor(promptEl(), { intent: "user-edit" });
     return;
   }
-  const priorEdit = editingQueuedMessage?.threadId === threadId && editingQueuedMessage.state === "editing"
-    ? editingQueuedMessage : null;
+  const priorEdit = currentEdit?.threadId === threadId && currentEdit.state === "editing"
+    ? currentEdit : null;
   if (priorEdit && typeof queuedEditChain === "function" && queuedEditChain(priorEdit).length >= 32) {
     notice("同时编辑的排队消息数量已达上限，请先发送或撤销当前编辑", true);
-    focusPromptEditor(getMainPaneRef("prompt"), { intent: "user-edit" });
+    focusPromptEditor(promptEl(), { intent: "user-edit" });
     return;
   }
-  if (priorEdit) rememberQueuedMessageEdit();
-  const version = readMainSessionState().selectionVersion, deviceId = session?.device?.id;
+  if (priorEdit) rememberQueuedMessageEdit(false, pane);
+  const version = isSide ? pane.bindingEpoch : readMainSessionState().selectionVersion;
+  const deviceId = session?.device?.id;
   const generation = typeof recoveryGeneration !== "undefined" ? recoveryGeneration : null;
   let attachments;
-  const owner = captureReceiptOwner({ threadId }), finishActivity = beginReceiptActivity(owner.payload); updateComposer();
+  const owner = captureReceiptOwner({ threadId }), finishActivity = beginReceiptActivity(owner.payload); refreshPane();
   try { attachments = await attachmentsFromQueuedMessage(message); }
   catch (error) { receiptNotice(owner, error.message || "无法读取排队消息的图片，请刷新后重试", true); return; }
-  finally { finishActivity(); updateComposer(); }
-  if (readMainSessionState().selectionVersion !== version || readMainSessionState().selectedId !== threadId || readMainSessionState().thread?.id !== threadId
+  finally { finishActivity(); refreshPane(); }
+  const currentVersion = isSide ? pane.bindingEpoch : readMainSessionState().selectionVersion;
+  if ((isSide && pane.disposed) || currentVersion !== version || activeThreadId() !== threadId || activeThread()?.id !== threadId
       || session?.device?.id !== deviceId
       || (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation)
-      || editingMessage || editingQueuedMessage !== priorEdit || busy || stopping || pending || queuedActionBusy.size > 0
+      || activeEditingMsg() || activeEdit() !== priorEdit || isPaneBusy() || isPaneStopping() || activeReceipt() || queuedActionBusy.size > 0
       || !connected || threadReadOnly(threadId)) return;
-  if (priorEdit) rememberQueuedMessageEdit();
+  if (priorEdit) rememberQueuedMessageEdit(false, pane);
+  else if (isSide) pane.composer?.rememberDraft?.();
   else rememberDraft();
+  const threadObj = activeThread();
   const originalImageSources = attachments.filter(attachment => attachment.kind === "remote").map(attachment => attachment.source);
   const imageCount = Array.isArray(message.context?.imageAttachments) ? message.context.imageAttachments.length
     : Array.isArray(message.remoteImages) ? message.remoteImages.length : 0;
-  const imageRemoval = (queueCapability("queuedImageRemoval") || queueCapability("queuedImageEditing"))
+  const imageRemoval = (queueCapability("queuedImageRemoval", threadId, threadObj) || queueCapability("queuedImageEditing", threadId, threadObj))
     && originalImageSources.length === imageCount
     && validQueuedImageSources(originalImageSources);
-  const imageEditing = imageRemoval && queueCapability("queuedImageEditing");
-  if (message.context?.completeInput === true && queueCapability("queuedDraftEditing")
+  const imageEditing = imageRemoval && queueCapability("queuedImageEditing", threadId, threadObj);
+  if (message.context?.completeInput === true && queueCapability("queuedDraftEditing", threadId, threadObj)
       && attachments.filter(entry => ["remote-file", "remote-folder"].includes(entry.kind)).length
         !== (message.context.fileAttachments || []).length) {
     notice("原排队文件未完整恢复，尚未取回；请重新核对后编辑。", true); return;
@@ -297,7 +358,8 @@ export async function beginQueuedMessageEdit(threadId, message) {
   // starting 态回显由 restoreQueuedMessageEdit 直接读取 previousEdit。
   const backup = priorEdit
     ? { text: priorEdit.text, skills: [], attachments: [], quotes: [], goalMode: null }
-    : snapshotDraft();
+    : (isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft());
+  const composerState = isSide ? pane.composer?.state : readMainComposerState();
   const edit = {
     threadId, editId: randomId(), deviceId: session.device.id, state: "starting",
     message: { id: message.id, clientUserMessageId: message.clientUserMessageId, createdAt: message.createdAt },
@@ -310,16 +372,16 @@ export async function beginQueuedMessageEdit(threadId, message) {
     initialAttachmentKeys: typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(attachments) : [],
     initialQuotes: (initialDraft.quotes || []).map(entry => ({ ...entry })),
     quotesHydrated: true,
-    completeInput: message.context?.completeInput === true && queueCapability("queuedDraftEditing"),
+    completeInput: message.context?.completeInput === true && queueCapability("queuedDraftEditing", threadId, threadObj),
     attachments, originalImageSources, imageRemoval, imageEditing,
     backup, previousEdit: priorEdit,
-    model: priorEdit ? (priorEdit.model || "") : readMainComposerState().selectedModel,
-    effort: priorEdit ? (priorEdit.effort || "") : readMainComposerState().selectedEffort,
+    model: priorEdit ? (priorEdit.model || "") : (composerState?.selectedModel || ""),
+    effort: priorEdit ? (priorEdit.effort || "") : (composerState?.selectedEffort || ""),
     // 连续编辑继承首次离开普通草稿时的模型版本，确保编辑 A 期间用户新选的模型不被切到 B 时清空或覆盖。
-    modelChoiceVersion: priorEdit ? priorEdit.modelChoiceVersion : readMainComposerState().modelChoiceVersion
+    modelChoiceVersion: priorEdit ? priorEdit.modelChoiceVersion : (composerState?.modelChoiceVersion ?? 0)
   };
   queuedEdits.set(threadId, edit);
-  try { persistQueuedEdits(true); }
+  try { persistQueuedEdits(true, threadId); }
   catch (error) {
     if (priorEdit) queuedEdits.set(threadId, priorEdit);
     else queuedEdits.delete(threadId);
@@ -328,35 +390,51 @@ export async function beginQueuedMessageEdit(threadId, message) {
   // 新栈顶已包含 previousEdit 全量状态，清理旧栈顶在 IndexedDB 中的独立冗余副本。
   if (priorEdit && typeof persistQueuedEditDraft === "function")
     void persistQueuedEditDraft(priorEdit, true).catch(() => {});
-  setEditingQueuedMessage(edit);
-  closePopup(); closeComposerMenus();
-  await requestQueuedMessageEdit(edit);
+  if (isSide) setPaneEditingQueuedMessage(pane, edit);
+  else setEditingQueuedMessage(edit);
+  closePopup();
+  if (isSide) pane.composer?.closeMenus?.();
+  else closeComposerMenus();
+  await requestQueuedMessageEdit(edit, pane);
 }
-async function requestQueuedMessageEdit(edit) {
+async function requestQueuedMessageEdit(edit, pane = null) {
   if (!edit || edit.state !== "starting" || edit.deviceId !== session?.device.id) return;
+  const isSide = Boolean(pane && !pane.primaryMain);
   const payload = {
     threadId: edit.threadId, messageId: edit.message.id, editId: edit.editId, originalText: edit.originalText,
     clientUserMessageId: edit.message.clientUserMessageId, createdAt: edit.message.createdAt,
     ...(edit.imageRemoval ? { expectedImageSources: edit.originalImageSources } : {})
   };
-  if (busy || stopping || pending || !connected || threadReadOnly(edit.threadId)) {
+  const activeReceipt = isSide
+    ? (edit.threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId: edit.threadId }) : null)
+    : pending;
+  const activity = isSide && edit.threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(edit.threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const refreshPane = () => {
+    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+    else updateComposer();
+  };
+  if (isBusy || isStopping || activeReceipt || !connected || threadReadOnly(edit.threadId)) {
     if (!receiptForPayload(payload)) finishQueuedMessageEdit(edit);
-    updateComposer();
+    refreshPane();
     return;
   }
-  const readVersion = readMainSessionState().queueVersion;
-  const owner = captureReceiptOwner(payload), finishActivity = beginReceiptActivity(payload); updateComposer();
+  const readVersion = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
+  const owner = captureReceiptOwner(payload), finishActivity = beginReceiptActivity(payload); refreshPane();
   try {
     const result = await mutate("beginQueuedEdit", payload, { reliable: true });
-    completeQueuedEditAction("beginQueuedEdit", payload, result, readVersion);
+    completeQueuedEditAction("beginQueuedEdit", payload, result, readVersion, pane);
   } catch (error) {
     if (!receiptForPayload(payload)) finishQueuedMessageEdit(edit);
     reportMutationError(error, owner);
-  } finally { finishActivity(); updateComposer(); }
-  if (editingQueuedMessage === edit && edit.state === "editing") {
-    const promptEl = getMainPaneRef("prompt");
+  } finally { finishActivity(); refreshPane(); }
+  const currentEdit = isSide && typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
+  if (currentEdit === edit && edit.state === "editing") {
+    const promptEl = isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt");
     focusPromptEditor(promptEl, { intent: "user-edit", selectEnd: true });
-    if (typeof resizeComposerInput === "function") resizeComposerInput({ followEnd: true });
+    if (isSide) resizeEditorInput(promptEl, { followEnd: true });
+    else if (typeof resizeComposerInput === "function") resizeComposerInput({ followEnd: true });
   }
 }
 export function finishQueuedMessageEdit(edit) {
@@ -373,16 +451,21 @@ export function finishQueuedMessageEdit(edit) {
   const previous = edit.previousEdit
     && (typeof validQueuedMessageEdit !== "function" || validQueuedMessageEdit(edit.previousEdit))
     ? edit.previousEdit : null;
+  const sidePanes = typeof editingQueuedPanesForEdit === "function" ? editingQueuedPanesForEdit(edit) : [];
   if (isHead) {
     if (previous) {
-      if (edit.modelChoiceVersion != null && edit.modelChoiceVersion !== readMainComposerState().modelChoiceVersion)
+      if (editingQueuedMessage === edit && edit.modelChoiceVersion != null && edit.modelChoiceVersion !== readMainComposerState().modelChoiceVersion)
         previous.modelChoiceVersion = -1;
+      for (const sidePane of sidePanes) {
+        if (edit.modelChoiceVersion != null && edit.modelChoiceVersion !== sidePane.composer?.state?.modelChoiceVersion)
+          previous.modelChoiceVersion = -1;
+      }
       queuedEdits.set(edit.threadId, previous);
     } else queuedEdits.delete(edit.threadId);
   } else {
     parent.previousEdit = previous;
   }
-  if (edit.deviceId === session?.device?.id
+  if (typeof session !== "undefined" && edit.deviceId === session?.device?.id
       && typeof cancelPromptOptimizationForScope === "function"
       && typeof promptOptimizationScopeKey === "function") {
     cancelPromptOptimizationForScope(promptOptimizationScopeKey(privateInputScope(session), edit.threadId, edit.editId), {
@@ -395,8 +478,13 @@ export function finishQueuedMessageEdit(edit) {
   if (readMainSessionState().selectedId === edit.threadId && readMainSessionState().thread?.id === edit.threadId) {
     getMainConversationPane()?.removeQueuedEditFromState?.(edit.editId, { threadId: edit.threadId });
   }
+  if (typeof getConversationPanesForThread === "function") {
+    for (const targetPane of getConversationPanesForThread(edit.threadId)) {
+      if (!targetPane?.primaryMain) targetPane.removeQueuedEditFromState?.(edit.editId, { threadId: edit.threadId });
+    }
+  }
   // 取回前的普通草稿已经单独保存；结束编辑不能把旧 backup 回写覆盖其他窗口的新稿。
-  persistQueuedEdits();
+  persistQueuedEdits(false, edit.threadId);
   if (edit.threadId !== readMainSessionState().selectedId) {
     const remaining = queuedEdits.get(edit.threadId);
     if (remaining && typeof persistQueuedEditDraft === "function")
@@ -428,18 +516,56 @@ export function finishQueuedMessageEdit(edit) {
       }
     }
   }
+  for (const sidePane of sidePanes) {
+    if (previous) {
+      setPaneEditingQueuedMessage(sidePane, previous);
+      if (sidePane.threadId === edit.threadId && sidePane.composer?.refs?.prompt) {
+        if (typeof restoreQueuedMessageEdit === "function") restoreQueuedMessageEdit({ preserveModelVersion: true, pane: sidePane });
+        if (sidePane.state?.thread?.id === edit.threadId && typeof hydrateQueuedMessageEdit === "function") {
+          const summary = sidePane.state.thread.queuedEdits?.find(item => item.editId === previous.editId && item.message);
+          const needsHydrate = summary?.message && (typeof queuedEditNeedsAttachmentHydration === "function"
+            ? queuedEditNeedsAttachmentHydration(previous, summary.message) : !previous.completeInput);
+          if (needsHydrate) void hydrateQueuedMessageEdit(previous, summary.message, sidePane);
+        }
+      }
+    } else {
+      setPaneEditingQueuedMessage(sidePane, null);
+      if (sidePane.threadId === edit.threadId && sidePane.composer?.refs?.prompt) {
+        sidePane.composer.restoreDraft?.(edit.threadId);
+        if (edit.modelChoiceVersion == null || edit.modelChoiceVersion === sidePane.composer.state.modelChoiceVersion) {
+          sidePane.composer.state.selectedModel = edit.model || "";
+          sidePane.composer.state.selectedEffort = edit.effort || "";
+        }
+        sidePane.composer.updateComposer?.();
+      }
+    }
+  }
 }
-export function completeQueuedEditAction(action, payload, result, readVersion) {
+export function completeQueuedEditAction(action, payload, result, readVersion, pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
   const edit = typeof queuedEditById === "function"
     ? queuedEditById(payload.threadId, payload.editId) : queuedEdits.get(payload.threadId);
   if (edit) edit.completing = true;
-  try { applyQueuedSendResult(payload.threadId, result, readVersion); }
+  try { applyQueuedSendResult(payload.threadId, result, readVersion, null, isSide ? pane : null); }
   finally { if (edit) edit.completing = false; }
-  if (!edit || edit.editId !== payload.editId || edit.deviceId !== session?.device.id) { updateComposer(); return; }
+  const refreshAll = () => {
+    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+    else updateComposer();
+    if (typeof getConversationPanesForThread === "function") {
+      for (const targetPane of getConversationPanesForThread(payload.threadId)) {
+        if (targetPane !== pane && !targetPane?.primaryMain && !targetPane?.disposed) {
+          targetPane.composer?.updateComposer?.();
+        }
+      }
+    }
+  };
+  if (!edit || edit.editId !== payload.editId || edit.deviceId !== session?.device.id) { refreshAll(); return; }
   if (action === "beginQueuedEdit" && !["committed", "canceled"].includes(result?.editState)) {
     // 用户要求与 Codex 一致：取回后作为未发送输入，不显示编辑提示或取消按钮；
     // 未再次点击发送就不恢复队列，原位置仅在 editQueued 提交时使用；可按 Ctrl+Z 撤销取回原位放回队列。
     edit.state = "editing";
+    const sidePanes = typeof editingQueuedPanesForEdit === "function" ? editingQueuedPanesForEdit(edit) : [];
+    const matchedSide = sidePanes.find(p => p.threadId === edit.threadId && p.composer?.refs?.prompt) || null;
     if (editingQueuedMessage === edit && readMainSessionState().selectedId === edit.threadId) {
       const promptEl = getMainPaneRef("prompt");
       if (promptEl) promptEl.value = edit.text;
@@ -471,6 +597,31 @@ export function completeQueuedEditAction(action, payload, result, readVersion) {
         edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(edit.attachments) : [];
         edit.initialQuotes = (edit.quotes || []).map(entry => ({ ...entry }));
       }
+    } else if (matchedSide) {
+      const composer = matchedSide.composer;
+      const promptEl = composer.refs.prompt;
+      const nextSkills = (edit.skills || []).map(skill => ({ ...skill }));
+      composer.state.selectedSkills = nextSkills;
+      composer.state.selectedGoal = null;
+      composer.state.selectedScheduledAt = null;
+      if (!edit.previousEdit && (edit.modelChoiceVersion == null || edit.modelChoiceVersion === composer.state.modelChoiceVersion)) {
+        composer.state.selectedModel = "";
+        composer.state.selectedEffort = "";
+      }
+      writePromptContent(promptEl, edit.text || "", nextSkills, false, null, { resetHistory: true });
+      composer.attachments?.setAttachments?.(edit.attachments || [],
+        { readOnly: edit.imageEditing !== true, removableRemote: edit.imageRemoval === true });
+      composer.setQuotes?.(edit.quotes || [], { remember: false });
+      promptEl.editHistory?.reset?.();
+      resizeEditorInput(promptEl);
+      const baseline = composer.draftSnapshot?.() || null;
+      if (baseline) {
+        edit.initialText = baseline.text;
+        edit.initialSkills = (baseline.skills || []).map(skill => ({ ...skill }));
+        edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function"
+          ? queuedEditAttachmentKeys(baseline.attachments) : [];
+        edit.initialQuotes = (baseline.quotes || []).map(entry => ({ ...entry }));
+      }
     } else {
       edit.initialText = edit.text;
       edit.initialSkills = (edit.skills || []).map(skill => ({
@@ -480,7 +631,7 @@ export function completeQueuedEditAction(action, payload, result, readVersion) {
       edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(edit.attachments) : [];
       edit.initialQuotes = (edit.quotes || []).map(entry => ({ ...entry }));
     }
-    persistQueuedEdits();
+    persistQueuedEdits(false, edit.threadId);
     // 用户要求（2026-12-04）：取回编辑回执的权威 result.message 携带服务端完整登记的 remoteImages 与 fileAttachments；
     // 若本地取回前快照缺失图片/文件元信息，立即以权威回执补全编辑框附件并解锁增删，避免回显缺失或退化为只读。
     const authoritativeMessage = result?.message
@@ -490,21 +641,32 @@ export function completeQueuedEditAction(action, payload, result, readVersion) {
         && (typeof queuedEditNeedsAttachmentHydration === "function"
           ? queuedEditNeedsAttachmentHydration(edit, authoritativeMessage)
           : !edit.completeInput)) {
-      void hydrateQueuedMessageEdit(edit, authoritativeMessage);
+      void hydrateQueuedMessageEdit(edit, authoritativeMessage, matchedSide || pane);
     }
   } else finishQueuedMessageEdit(edit);
-  updateComposer();
+  refreshAll();
 }
-export async function submitQueuedMessageEdit() {
-  const edit = editingQueuedMessage;
-  if (!edit || edit.state !== "editing" || busy || stopping || pending || threadReadOnly(edit.threadId) || !connected
-      || edit.hydrating || edit.threadId !== readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId) return;
-  const draft = snapshotDraft(), content = composerInputContent(draft, { queueEdit: true });
+export async function submitQueuedMessageEdit(pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const edit = isSide && typeof getPaneEditingQueuedMessage === "function"
+    ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
+  const activeThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);
+  const activeThread = () => (isSide ? (pane.state?.thread?.id === activeThreadId() ? pane.state.thread : null) : readMainSessionState().thread);
+  const activeReceipt = isSide
+    ? (edit?.threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId: edit.threadId }) : null)
+    : pending;
+  const activity = isSide && edit?.threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(edit.threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  if (!edit || edit.state !== "editing" || isBusy || isStopping || activeReceipt || threadReadOnly(edit.threadId) || !connected
+      || edit.hydrating || edit.threadId !== activeThreadId() || activeThread()?.id !== activeThreadId()) return;
+  const att = isSide ? pane.composer?.attachments : getMainPaneAttachments();
+  const draft = isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft();
+  const content = composerInputContent(draft, { queueEdit: true, attachments: att });
   const { prompt } = content;
   const agyGoalControlError = typeof antigravityUnsupportedGoalControl === "function"
     ? antigravityUnsupportedGoalControl(draft.text) : "";
   if (agyGoalControlError) { notice(agyGoalControlError, true); return; }
-  const att = getMainPaneAttachments();
   if (att?.isLoading?.() === true) { notice("附件正在读取，请稍后发送"); return; }
   const quotes = Array.isArray(content.quotes) ? content.quotes : [];
   if (quotes.length && session.capabilities?.quotedReferences !== true) {
@@ -519,10 +681,13 @@ export async function submitQueuedMessageEdit() {
     notice("请输入消息、引用或保留至少一张图片", true);
     return;
   }
+  const threadObj = activeThread();
+  const backend = threadObj?.backend || "";
   const images = edit.imageEditing ? content.images : [];
   const files = content.files;
   if (images.some(image => image.staged) && session.capabilities?.unifiedStagedInputs !== true
-      && (isClaude() || isAntigravity() || session.capabilities?.desktopCodexImageInput !== true)) {
+      && ((isSide ? (backend === "claude" || backend === "antigravity") : (isClaude() || isAntigravity()))
+        || session.capabilities?.desktopCodexImageInput !== true)) {
     notice("原图只能在支持原图发送的本机 Codex 会话使用，修改已保留。", true);
     return;
   }
@@ -530,20 +695,25 @@ export async function submitQueuedMessageEdit() {
     notice("请更新 Elves 与 Harness 后发送文件和文件夹，附件已保留。", true);
     return;
   }
-  if (images.length && !queueCapability("queuedImageEditing")) {
+  if (images.length && !queueCapability("queuedImageEditing", edit.threadId, threadObj)) {
     notice("当前运行的服务尚不支持编辑队列图片，修改已保留，请更新程序后再发送。", true);
     return;
   }
-  if ((draft.skills?.length || content.retainedFileSources.length) && (!edit.completeInput || !queueCapability("queuedDraftEditing"))) {
+  if ((draft.skills?.length || content.retainedFileSources.length) && (!edit.completeInput || !queueCapability("queuedDraftEditing", edit.threadId, threadObj))) {
     notice("当前服务尚不支持完整队列编辑，请更新后重试；Skill 和附件已保留。", true); return;
   }
-  try { rememberQueuedMessageEdit(true); }
+  try { rememberQueuedMessageEdit(true, pane); }
   catch (error) { notice(error.message, true); return; }
   const { threadId, message } = edit, messageId = message.id;
-  const key = `${threadId}:${messageId}`, readVersion = readMainSessionState().queueVersion;
+  const key = `${threadId}:${messageId}`;
+  const readVersion = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
   if (queuedActionBusy.has(key)) return;
   queuedActionBusy.add(key);
   const owner = captureReceiptOwner({ threadId }), finishActivity = beginReceiptActivity(owner.payload);
+  const refreshPane = () => {
+    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+    else updateComposer();
+  };
   const includeQuotesField = quotes.length > 0
     || (session.capabilities?.quotedReferences === true && (edit.completeInput || (edit.initialQuotes || []).length > 0));
   const payload = {
@@ -554,7 +724,7 @@ export async function submitQueuedMessageEdit() {
     ...(images.length ? { images } : {}),
     ...(files.length ? { files } : {}),
     ...(includeQuotesField ? { quotes } : {}),
-    ...(edit.completeInput && queueCapability("queuedDraftEditing")
+    ...(edit.completeInput && queueCapability("queuedDraftEditing", threadId, threadObj)
       ? { skills: content.skills, composerDraft: content.composerDraft, retainedFileSources: content.retainedFileSources,
         files: content.files } : {})
   };
@@ -562,19 +732,21 @@ export async function submitQueuedMessageEdit() {
   try {
     // 继续使用取回时的 editId，让服务端按原队列位置提交，不能作为一条新消息追加。
     const request = mutate("editQueued", payload, { reliable: true });
-    updateComposer();
+    refreshPane();
     const result = await request;
-    completeQueuedEditAction("editQueued", payload, result, readVersion);
-    submittedCleared = editingQueuedMessage !== edit && !editingQueuedMessage;
-    const promptEl = getMainPaneRef("prompt");
-    if (readMainSessionState().selectedId === threadId) {
+    completeQueuedEditAction("editQueued", payload, result, readVersion, pane);
+    const currentAfter = isSide && typeof getPaneEditingQueuedMessage === "function"
+      ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
+    submittedCleared = currentAfter !== edit && !currentAfter;
+    const promptEl = isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt");
+    if (activeThreadId() === threadId && promptEl) {
       focusPromptEditor(promptEl, { intent: "passive-restore" });
     }
   } catch (error) {
     reportMutationError(error, owner);
   } finally {
     queuedActionBusy.delete(key);
-    finishActivity(); updateComposer();
+    finishActivity(); refreshPane();
   }
   return submittedCleared;
 }
@@ -609,32 +781,52 @@ function queuedEditUnmodified(edit, draft) {
 }
 // 参考 Codex App（DiD0.zB）：刚取回排队消息或已撤销全部文字改动回到初始基线后，
 // 再按 Ctrl+Z 自动调用 cancelQueuedEdit 将该条消息放回队列原位，并恢复上一条编辑或普通草稿。
-export async function undoQueuedMessageEdit() {
-  const edit = editingQueuedMessage;
-  if (!edit || edit.state !== "editing" || edit.hydrating || busy || stopping || pending
-      || !connected || threadReadOnly(edit.threadId) || edit.threadId !== readMainSessionState().selectedId
-      || readMainSessionState().thread?.id !== readMainSessionState().selectedId || queuedActionBusy.size > 0
-      || getMainPaneRef("prompt")?.disabled
-      || getMainPaneAttachments()?.isLoading?.() === true
-      || (typeof threadDeletionLocked === "function" && threadDeletionLocked())
-      || (typeof sessionInstanceEnabled === "function" && typeof activeInstanceId === "function"
-        && !sessionInstanceEnabled(activeInstanceId()))) return false;
-  const draft = snapshotDraft();
+export async function undoQueuedMessageEdit(pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const edit = isSide && typeof getPaneEditingQueuedMessage === "function"
+    ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
+  const activeThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);
+  const activeThread = () => (isSide ? (pane.state?.thread?.id === activeThreadId() ? pane.state.thread : null) : readMainSessionState().thread);
+  const activeReceipt = isSide
+    ? (edit?.threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId: edit.threadId }) : null)
+    : pending;
+  const activity = isSide && edit?.threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(edit.threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const promptNode = isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt");
+  const att = isSide ? pane.composer?.attachments : getMainPaneAttachments();
+  const instanceId = isSide
+    ? (conversationInstanceId(activeThread()) || activeInstanceId())
+    : (typeof activeInstanceId === "function" ? activeInstanceId() : "");
+  if (!edit || edit.state !== "editing" || edit.hydrating || isBusy || isStopping || activeReceipt
+      || !connected || threadReadOnly(edit.threadId) || edit.threadId !== activeThreadId()
+      || activeThread()?.id !== activeThreadId() || queuedActionBusy.size > 0
+      || promptNode?.disabled
+      || att?.isLoading?.() === true
+      || (typeof threadDeletionLocked === "function" && threadDeletionLocked(edit.threadId))
+      || (typeof sessionInstanceEnabled === "function" && instanceId && !sessionInstanceEnabled(instanceId))) return false;
+  const draft = isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft();
   if (!queuedEditUnmodified(edit, draft)) return false;
-  const { threadId, message } = edit, key = `${threadId}:${message.id}`, readVersion = readMainSessionState().queueVersion;
+  const { threadId, message } = edit, key = `${threadId}:${message.id}`;
+  const readVersion = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
   queuedActionBusy.add(key);
   const payload = { threadId, editId: edit.editId };
   const owner = captureReceiptOwner(payload), finishActivity = beginReceiptActivity(payload);
+  const refreshPane = () => {
+    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+    else updateComposer();
+  };
   try {
     const request = mutate("cancelQueuedEdit", payload, { reliable: true });
-    updateComposer();
+    refreshPane();
     const result = await request;
-    completeQueuedEditAction("cancelQueuedEdit", payload, result, readVersion);
+    completeQueuedEditAction("cancelQueuedEdit", payload, result, readVersion, pane);
     receiptNotice(owner, "排队消息已放回队列");
-    const promptEl = getMainPaneRef("prompt");
-    if (readMainSessionState().selectedId === threadId && promptEl) {
+    const promptEl = isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt");
+    if (activeThreadId() === threadId && promptEl) {
       focusPromptEditor(promptEl, { intent: "passive-restore", selectEnd: true });
-      if (typeof resizeComposerInput === "function") resizeComposerInput({ followEnd: true });
+      if (isSide) resizeEditorInput(promptEl, { followEnd: true });
+      else if (typeof resizeComposerInput === "function") resizeComposerInput({ followEnd: true });
     }
     return true;
   } catch (error) {
@@ -642,28 +834,46 @@ export async function undoQueuedMessageEdit() {
     return false;
   } finally {
     queuedActionBusy.delete(key);
-    finishActivity(); updateComposer();
+    finishActivity(); refreshPane();
   }
 }
 // 参考 Codex App（ArrowUp）：输入框为空且未处于消息/队列编辑时，按上方向键快捷取回最后一条可编辑的排队消息。
-export function maybeEditLastQueuedMessageFromKeydown() {
-  if (readMainSessionState().creating || !readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId || !connected || threadReadOnly(readMainSessionState().selectedId)
-      || busy || stopping || pending || editingMessage || editingQueuedMessage || queuedActionBusy.size > 0
-      || getMainPaneRef("prompt")?.disabled
-      || getMainPaneAttachments()?.isLoading?.() === true
-      || (typeof threadDeletionLocked === "function" && threadDeletionLocked())
-      || (typeof sessionInstanceEnabled === "function" && typeof activeInstanceId === "function"
-        && !sessionInstanceEnabled(activeInstanceId()))) return false;
-  if (readMainSessionState().thread.backend === "claude" && readMainSessionState().thread.capabilities?.remoteQueue !== true) return false;
-  if (!inputDraftEmpty(snapshotDraft())) return false;
-  const messages = Array.isArray(readMainSessionState().thread.queuedMessages) ? readMainSessionState().thread.queuedMessages : [];
+export function maybeEditLastQueuedMessageFromKeydown(pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const threadId = isSide ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const thread = isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread;
+  const creating = isSide ? false : readMainSessionState().creating;
+  const activeEdit = isSide && typeof getPaneEditingQueuedMessage === "function"
+    ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
+  const activeReceipt = isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending;
+  const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const activeEditingMsg = isSide ? null : editingMessage;
+  const promptNode = isSide ? pane.composer?.refs?.prompt : getMainPaneRef("prompt");
+  const att = isSide ? pane.composer?.attachments : getMainPaneAttachments();
+  const instanceId = isSide
+    ? (conversationInstanceId(thread) || activeInstanceId())
+    : (typeof activeInstanceId === "function" ? activeInstanceId() : "");
+  if (creating || !threadId || thread?.id !== threadId || !connected || threadReadOnly(threadId)
+      || isBusy || isStopping || activeReceipt || activeEditingMsg || activeEdit || queuedActionBusy.size > 0
+      || promptNode?.disabled
+      || att?.isLoading?.() === true
+      || (typeof threadDeletionLocked === "function" && threadDeletionLocked(threadId))
+      || (typeof sessionInstanceEnabled === "function" && instanceId && !sessionInstanceEnabled(instanceId))) return false;
+  if (thread.backend === "claude" && thread.capabilities?.remoteQueue !== true) return false;
+  const currentDraft = isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft();
+  if (!inputDraftEmpty(currentDraft)) return false;
+  const messages = Array.isArray(thread.queuedMessages) ? thread.queuedMessages : [];
   for (let index = messages.length - 1; index >= 0; --index) {
     const message = messages[index];
     if (!message || !message.id || message.action === "compact" || message.remoteDeliveryState === "accepted"
-        || confirmedSendDisplayFor(message)
+        || confirmedSendDisplayFor(message, threadId)
         || (message.submission?.status && message.submission.status !== "queued")
         || typeof message.clientUserMessageId !== "string" || !Number.isFinite(message.createdAt)) continue;
-    void beginQueuedMessageEdit(readMainSessionState().selectedId, message);
+    void beginQueuedMessageEdit(threadId, message, pane);
     return true;
   }
   return false;

@@ -16,7 +16,7 @@ import {
 } from "../../core/pane-registry.js";
 import { busy, connected, session, stopping } from "../../core/state.js";
 import { getLiveThreadStore } from "../conversation/live-store.js";
-import { beginReceiptActivity, captureReceiptOwner, receiptNotice } from "../conversation/receipt-context.js";
+import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread, receiptNotice } from "../conversation/receipt-context.js";
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { recoveryGeneration } from "../composer/drafts.js";
 import { beginSendTiming, observeSendTimingQueue } from "../composer/send-timing.js";
@@ -30,7 +30,7 @@ import {
   rememberSendDisplay, sentMessageDisplayFor
 } from "./sent-display.js";
 import {
-  editingQueuedMessage, moveQueueDrag, moveQueueItem, pendingSteer, queueDrag,
+  editingQueuedMessage, getPaneEditingQueuedMessage, moveQueueDrag, moveQueueItem, pendingSteer, queueDrag,
   queueMessageDisplayPrompt, queueMessageIdentity, queueMessageQuotes, queueMessageText,
   queueReorder, queueSnapshotIsVersioned,
   queuedActionBusy, queuedEditActions, queuedEditChain, queuedEditCheckVersion,
@@ -42,41 +42,61 @@ import { currentThreadDisplay } from "../session/thread-cache.js";
 import { conversationInstanceId } from "../session/instances.js";
 import { applySidebarThreadQueue } from "../sidebar/list-state.js";
 
-function hiddenQueuedEditingIds(threadId = readMainSessionState().selectedId) {
-  if (typeof editingQueuedMessage === "undefined" || editingQueuedMessage?.threadId !== threadId) return null;
-  const chain = typeof queuedEditChain === "function" ? queuedEditChain(editingQueuedMessage) : [editingQueuedMessage];
+function hiddenQueuedEditingIds(threadId = readMainSessionState().selectedId, pane = null) {
+  const activeEdit = pane && !pane.primaryMain && typeof getPaneEditingQueuedMessage === "function"
+    ? getPaneEditingQueuedMessage(pane)
+    : (typeof editingQueuedMessage !== "undefined" ? editingQueuedMessage : null);
+  if (!activeEdit || activeEdit.threadId !== threadId) return null;
+  const chain = typeof queuedEditChain === "function" ? queuedEditChain(activeEdit) : [activeEdit];
   const ids = new Set(chain.filter(edit => edit?.state === "editing" && edit.message?.id).map(edit => edit.message.id));
   return ids.size ? ids : null;
 }
-function visibleServerQueuedMessages(messages = readMainSessionState().thread?.queuedMessages, threadId = readMainSessionState().selectedId) {
+function visibleServerQueuedMessages(messages = readMainSessionState().thread?.queuedMessages, threadId = readMainSessionState().selectedId, pane = null) {
   if (!Array.isArray(messages)) return [];
-  const hiddenIds = hiddenQueuedEditingIds(threadId);
-  return messages.filter(message => message && !confirmedSendDisplayFor(message) && !(hiddenIds && hiddenIds.has(message.id)));
+  const hiddenIds = hiddenQueuedEditingIds(threadId, pane);
+  return messages.filter(message => message && !confirmedSendDisplayFor(message, threadId) && !(hiddenIds && hiddenIds.has(message.id)));
 }
-function queueReorderAvailable() {
-  const hiddenIds = typeof hiddenQueuedEditingIds === "function" ? hiddenQueuedEditingIds(readMainSessionState().selectedId) : null;
-  const messages = Array.isArray(readMainSessionState().thread?.queuedMessages)
-    ? readMainSessionState().thread.queuedMessages.filter(message => !(hiddenIds && hiddenIds.has(message?.id))) : null;
-  return (readMainSessionState().thread?.backend !== "claude" || readMainSessionState().thread.capabilities?.remoteQueue === true)
-    && !!readMainSessionState().selectedId && readMainSessionState().thread?.id === readMainSessionState().selectedId && connected && !threadReadOnly()
-    && !busy && !stopping && !pending && !queuedActionBusy.size
-    && editingQueuedMessage?.state !== "starting" && !editingQueuedMessage?.hydrating
+function queueReorderAvailable(pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const threadId = isSide ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const thread = isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread;
+  const activeEdit = isSide && typeof getPaneEditingQueuedMessage === "function"
+    ? getPaneEditingQueuedMessage(pane)
+    : (typeof editingQueuedMessage !== "undefined" ? editingQueuedMessage : null);
+  const activeReceipt = isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending;
+  const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const hiddenIds = typeof hiddenQueuedEditingIds === "function" ? hiddenQueuedEditingIds(threadId, pane) : null;
+  const messages = Array.isArray(thread?.queuedMessages)
+    ? thread.queuedMessages.filter(message => !(hiddenIds && hiddenIds.has(message?.id))) : null;
+  return (thread?.backend !== "claude" || thread.capabilities?.remoteQueue === true)
+    && !!threadId && thread?.id === threadId && connected && !threadReadOnly(threadId)
+    && !isBusy && !isStopping && !activeReceipt && !queuedActionBusy.size
+    && activeEdit?.state !== "starting" && !activeEdit?.hydrating
     && Array.isArray(messages) && messages.length > 1
     && messages.every(message => message?.id && message.remoteDeliveryState !== "accepted"
-      && !confirmedSendDisplayFor(message)
+      && !confirmedSendDisplayFor(message, threadId)
       && (!message.submission?.status || message.submission.status === "queued"));
 }
-export function queueDisplayMessages(messages) {
+export function queueDisplayMessages(messages, pane = null) {
   if (!Array.isArray(messages)) return messages;
-  const hiddenIds = typeof hiddenQueuedEditingIds === "function" ? hiddenQueuedEditingIds(readMainSessionState().selectedId) : null;
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const threadId = isSide ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const activeReceipt = isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending;
+  const hiddenIds = typeof hiddenQueuedEditingIds === "function" ? hiddenQueuedEditingIds(threadId, pane) : null;
   const visible = hiddenIds ? messages.filter(message => !hiddenIds.has(message?.id)) : messages;
   const reorder = queueReorder?.deviceId === session?.device.id ? queueReorder
-    : pending?.action === "reorderQueued" && pending.deviceId === session?.device.id ? pending.payload : null;
-  if (reorder?.threadId !== readMainSessionState().selectedId
+    : activeReceipt?.action === "reorderQueued" && activeReceipt.deviceId === session?.device.id ? activeReceipt.payload : null;
+  if (reorder?.threadId !== threadId
       || !sameQueueOrder(visible.map(message => message.id), reorder.expectedMessageIds))
-    return visible.filter(message => !confirmedSendDisplayFor(message));
+    return visible.filter(message => !confirmedSendDisplayFor(message, threadId));
   const byId = new Map(visible.map(message => [message.id, message]));
-  return reorder.messageIds.map(id => byId.get(id)).filter(message => message && !confirmedSendDisplayFor(message));
+  return reorder.messageIds.map(id => byId.get(id)).filter(message => message && !confirmedSendDisplayFor(message, threadId));
 }
 export function applyQueueReorderResult(id, result, readVersion, pane = null) {
   const panes = targetPanesForQueue(id, pane);
@@ -94,30 +114,40 @@ export function applyQueueReorderResult(id, result, readVersion, pane = null) {
       void reloadQueue(targetPane).catch(error => notice(`队列顺序同步失败：${error.message}`, true));
   }
 }
-async function reorderQueuedMessages(threadId, expectedMessageIds, messageIds, focusId = null) {
-  if (threadId !== readMainSessionState().selectedId || !queueReorderAvailable()
+async function reorderQueuedMessages(threadId, expectedMessageIds, messageIds, focusId = null, pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const activeThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);
+  const activeThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
+  const refreshPane = () => {
+    if (isSide) {
+      if (!pane.disposed) pane.composer?.updateComposer?.();
+    } else updateComposer();
+  };
+  if (threadId !== activeThreadId() || !queueReorderAvailable(pane)
       || sameQueueOrder(expectedMessageIds, messageIds)) return;
   const currentIds = (typeof visibleServerQueuedMessages === "function"
-    ? visibleServerQueuedMessages(readMainSessionState().thread.queuedMessages, threadId) : (readMainSessionState().thread.queuedMessages || [])).map(message => message.id);
+    ? visibleServerQueuedMessages(activeThread()?.queuedMessages, threadId, pane) : (activeThread()?.queuedMessages || [])).map(message => message.id);
   if (!sameQueueOrder(currentIds, expectedMessageIds)) {
     notice("队列已变化，请重新调整顺序", true);
     return;
   }
-  const payload = { threadId, messageIds, expectedMessageIds }, readVersion = readMainSessionState().queueVersion;
+  const payload = { threadId, messageIds, expectedMessageIds };
+  const readVersion = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
   const preview = { ...payload, deviceId: session.device.id };
   setQueueReorder(preview);
-  const owner = captureReceiptOwner(payload), finishActivity = beginReceiptActivity(payload); updateComposer();
+  const owner = captureReceiptOwner(payload), finishActivity = beginReceiptActivity(payload); refreshPane();
   try {
     const result = await mutate("reorderQueued", payload, { reliable: true });
-    if (session?.device.id === preview.deviceId) applyQueueReorderResult(threadId, result, readVersion);
+    if (session?.device.id === preview.deviceId) applyQueueReorderResult(threadId, result, readVersion, isSide ? pane : null);
   } catch (error) {
     reportMutationError(error, owner);
-    if (!receiptForPayload(payload) && readMainSessionState().selectedId === threadId) void reloadQueue().catch(error => receiptNotice(owner, error.message, true));
+    if (!receiptForPayload(payload) && activeThreadId() === threadId) void reloadQueue(isSide ? pane : null).catch(error => receiptNotice(owner, error.message, true));
   } finally {
     if (queueReorder === preview) setQueueReorder(null);
-    finishActivity(); updateComposer();
-    if (focusId && readMainSessionState().selectedId === threadId) {
-      const row = [...document.querySelectorAll(".queued-message[data-message-id]")].find(row => row.dataset.messageId === focusId);
+    finishActivity(); refreshPane();
+    if (focusId && activeThreadId() === threadId) {
+      const scopeRoot = isSide ? (pane.composer?.refs?.queuedArea || pane.root || document) : document;
+      const row = [...scopeRoot.querySelectorAll(".queued-message[data-message-id]")].find(row => row.dataset.messageId === focusId);
       if (row) {
         $(".queued-drag-handle", row)?.focus({ preventScroll: true });
         const queue = row.closest(".queued-messages");
@@ -141,32 +171,42 @@ export function finishQueueDrag({ commit = false, render = true, hapticEnd = fal
   drag.row.classList.remove("queued-dragging");
   drag.row.removeAttribute("aria-grabbed");
   drag.queue.classList.remove("queue-reordering");
-  const root = getMainPaneRef("queuedArea");
+  const dragPane = drag.pane || null;
+  const isSide = Boolean(dragPane && !dragPane.primaryMain);
+  const root = isSide ? (dragPane.composer?.refs?.queuedArea || dragPane.refs?.queuedArea || null) : getMainPaneRef("queuedArea");
   if (root) delete root.dataset.queueSignature;
-  if (commit && drag.active && readMainSessionState().selectedId === drag.threadId
-      && !sameQueueOrder(drag.ids, drag.order) && queueReorderAvailable()) {
+  const activeThreadId = isSide ? (dragPane.threadId || "") : readMainSessionState().selectedId;
+  const activeThread = isSide ? (dragPane.state?.thread?.id === activeThreadId ? dragPane.state.thread : null) : readMainSessionState().thread;
+  if (commit && drag.active && activeThreadId === drag.threadId
+      && !sameQueueOrder(drag.ids, drag.order) && queueReorderAvailable(dragPane)) {
     const currentIds = (typeof visibleServerQueuedMessages === "function"
-      ? visibleServerQueuedMessages(readMainSessionState().thread?.queuedMessages, drag.threadId) : (readMainSessionState().thread?.queuedMessages || [])).map(message => message.id);
+      ? visibleServerQueuedMessages(activeThread?.queuedMessages, drag.threadId, dragPane) : (activeThread?.queuedMessages || [])).map(message => message.id);
     const hapticEndAllowed = sameQueueOrder(currentIds, drag.ids);
-    void reorderQueuedMessages(drag.threadId, drag.ids, drag.order);
+    void reorderQueuedMessages(drag.threadId, drag.ids, drag.order, null, dragPane);
     if (hapticEnd && drag.userInitiated && hapticEndAllowed) performAndroidHapticFeedback("drag-end");
-  } else if (render) renderQueueArea();
+  } else if (render) renderQueueArea(isSide ? root : null, dragPane);
 }
-function beginQueueDrag(event, handle, row, queue, messageId) {
-  if (event.button !== 0 || event.isPrimary === false || queueDrag || !queueReorderAvailable()) return;
+function beginQueueDrag(event, handle, row, queue, messageId, pane = null) {
+  if (event.button !== 0 || event.isPrimary === false || queueDrag || !queueReorderAvailable(pane)) return;
   event.preventDefault();
-  closePopup(); closeComposerMenus();
+  closePopup();
+  const isSide = Boolean(pane && !pane.primaryMain);
+  if (isSide) pane.composer?.closeMenus?.();
+  else closeComposerMenus();
+  const threadId = isSide ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const thread = isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread;
   const drag = {
-    threadId: readMainSessionState().selectedId,
+    pane,
+    threadId,
     ids: (typeof visibleServerQueuedMessages === "function"
-      ? visibleServerQueuedMessages(readMainSessionState().thread.queuedMessages, readMainSessionState().selectedId) : readMainSessionState().thread.queuedMessages).map(message => message.id),
+      ? visibleServerQueuedMessages(thread?.queuedMessages, threadId, pane) : (thread?.queuedMessages || [])).map(message => message.id),
     messageId, handle, row, queue, pointerId: event.pointerId,
     x: event.clientX, y: event.clientY, startY: event.clientY,
     userInitiated: event.isTrusted === true, active: false, order: [], timer: null, frame: null
   };
   setQueueDrag(drag);
   const activate = () => {
-    if (queueDrag !== drag || !handle.isConnected || !queueReorderAvailable()) { finishQueueDrag(); return; }
+    if (queueDrag !== drag || !handle.isConnected || !queueReorderAvailable(pane)) { finishQueueDrag(); return; }
     if (drag.active) return;
     drag.active = true; drag.order = [...drag.ids];
     row.classList.add("queued-dragging"); row.setAttribute("aria-grabbed", "true");
@@ -361,23 +401,37 @@ export function confirmQueuedSteerDisplay(id, messageId, result) {
   }
   if (record) confirmSendDisplay(record.payload, result, { steering: true, paneTurns });
 }
-function renderQueuedMessages(messages, previous = null) {
-  messages = queueDisplayMessages(messages);
-  if (editingQueuedMessage?.threadId === readMainSessionState().selectedId) {
+// 用户要求侧边会话与主会话共用同一套排队消息展示、拖拽/键盘排序、引导/重试按钮与更多/右键操作菜单。
+function renderQueuedMessages(messages, previous = null, pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const threadId = isSide ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const thread = isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread;
+  const active = isSide ? (pane.isActiveThread?.() === true) : isActiveThread();
+  const activeEdit = isSide && typeof getPaneEditingQueuedMessage === "function"
+    ? getPaneEditingQueuedMessage(pane)
+    : (typeof editingQueuedMessage !== "undefined" ? editingQueuedMessage : null);
+  const activeReceipt = isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending;
+  const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const activeEditingMsg = isSide ? null : (typeof editingMessage !== "undefined" ? editingMessage : null);
+  messages = queueDisplayMessages(messages, pane);
+  if (activeEdit?.threadId === threadId) {
     const hiddenIds = new Set(
-      (typeof queuedEditChain === "function" ? queuedEditChain(editingQueuedMessage) : [editingQueuedMessage])
+      (typeof queuedEditChain === "function" ? queuedEditChain(activeEdit) : [activeEdit])
         .filter(edit => edit?.state === "editing" && edit.message?.id)
         .map(edit => edit.message.id)
     );
     if (hiddenIds.size) messages = messages?.filter(message => !hiddenIds.has(message?.id));
   }
   if (!Array.isArray(messages) || !messages.length) return null;
-  const threadId = readMainSessionState().selectedId, active = isActiveThread();
   const previousAttachments = new Map([...previous?.querySelectorAll(".queued-message") || []]
     .map(row => [row.dataset.messageId, $(".queued-message-attachments", row)]));
   const queue = element("section", "queued-messages");
   const acceptedCount = messages.filter(message => message?.remoteDeliveryState === "accepted").length;
-  queue.setAttribute("aria-label", `${readMainSessionState().thread?.capabilities?.remoteQueue === true ? "远程待发送队列" : "原生消息队列"}，${messages.length - acceptedCount} 条待执行`
+  queue.setAttribute("aria-label", `${thread?.capabilities?.remoteQueue === true ? "远程待发送队列" : "原生消息队列"}，${messages.length - acceptedCount} 条待执行`
     + (acceptedCount ? `，${acceptedCount} 条已发送待同步` : ""));
   queue.setAttribute("role", "list");
   for (const message of messages) {
@@ -390,18 +444,18 @@ function renderQueuedMessages(messages, previous = null) {
     const key = `${threadId}:${messageId}`;
     // 用户要求统一队列写操作确认：HTTP 已返回 pending 仍是正常等待，不能仅因结束同步请求就改成“待确认”；
     // 真实未知/核对中或原生 outcome-unknown 继续保留“待确认”恢复态，不显示假成功，也不允许重复提交。
-    const pendingForMessage = ["steerQueued", "pauseQueued", "resumeQueued"].includes(pending?.action)
-      && pending.payload?.threadId === threadId && pending.payload?.messageId === messageId;
+    const pendingForMessage = ["steerQueued", "pauseQueued", "resumeQueued"].includes(activeReceipt?.action)
+      && activeReceipt.payload?.threadId === threadId && activeReceipt.payload?.messageId === messageId;
     const pendingInFlight = pendingForMessage
-      && (queuedActionBusy.has(key) || pending.receiptState === "pending")
-      && !["checking", "unknown", "failed"].includes(pending.receiptState)
-      && !pending.receiptMissing
+      && (queuedActionBusy.has(key) || activeReceipt.receiptState === "pending")
+      && !["checking", "unknown", "failed"].includes(activeReceipt.receiptState)
+      && !activeReceipt.receiptMissing
       && message.submission?.status !== "outcome-unknown";
     const awaitingReceipt = message.submission?.status === "outcome-unknown"
       || (pendingForMessage && !pendingInFlight);
-    const steering = pendingInFlight && pending?.action === "steerQueued";
-    const pausing = pendingInFlight && pending?.action === "pauseQueued";
-    const resuming = pendingInFlight && pending?.action === "resumeQueued";
+    const steering = pendingInFlight && activeReceipt?.action === "steerQueued";
+    const pausing = pendingInFlight && activeReceipt?.action === "pauseQueued";
+    const resuming = pendingInFlight && activeReceipt?.action === "resumeQueued";
     // 用户要求：
     // 1) 通过队列更多菜单手动暂停的单条消息，不论会话是否执行中均立即变为“重试”按钮，点击后调用 resumeQueued 恢复正常状态；
     // 2) 非手动的系统/重启/异常暂停沿用既有规则：仅空闲时显示“重试”（走 steerQueued），会话恢复执行后显示“引导”。
@@ -414,27 +468,28 @@ function renderQueuedMessages(messages, previous = null) {
     const queueIcon = button("", "拖动调整排队顺序", event => event.preventDefault(), "queued-message-icon queued-drag-handle");
     queueIcon.title = "拖动消息或左侧手柄排序；手机请长按手柄，也可使用上下方向键";
     queueIcon.setAttribute("aria-keyshortcuts", "ArrowUp ArrowDown");
-    queueIcon.disabled = !queueReorderAvailable();
+    queueIcon.disabled = !queueReorderAvailable(pane);
     queueIcon.hidden = threadReadOnly(threadId);
     row.dataset.reorderable = String(!queueIcon.disabled);
     queueIcon.append(icon("queue"));
-    queueIcon.onpointerdown = event => beginQueueDrag(event, queueIcon, row, queue, messageId);
+    queueIcon.onpointerdown = event => beginQueueDrag(event, queueIcon, row, queue, messageId, pane);
     queueIcon.oncontextmenu = event => { event.preventDefault(); event.stopPropagation(); };
     queueIcon.ondragstart = event => event.preventDefault();
     row.onpointerdown = event => {
       if (event.pointerType !== "mouse" || event.target.closest("button,a,input,textarea,select")) return;
-      beginQueueDrag(event, queueIcon, row, queue, messageId);
+      beginQueueDrag(event, queueIcon, row, queue, messageId, pane);
     };
     queueIcon.onkeydown = event => {
-      if (!["ArrowUp", "ArrowDown"].includes(event.key) || queueDrag || !queueReorderAvailable()) return;
+      if (!["ArrowUp", "ArrowDown"].includes(event.key) || queueDrag || !queueReorderAvailable(pane)) return;
       event.preventDefault();
+      const liveThread = isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread;
       const ids = (typeof visibleServerQueuedMessages === "function"
-        ? visibleServerQueuedMessages(readMainSessionState().thread.queuedMessages, threadId) : readMainSessionState().thread.queuedMessages).map(message => message.id);
+        ? visibleServerQueuedMessages(liveThread?.queuedMessages, threadId, pane) : (liveThread?.queuedMessages || [])).map(message => message.id);
       const next = moveQueueItem(ids, messageId,
         ids.indexOf(messageId) + (event.key === "ArrowUp" ? -1 : 1));
       if (event.isTrusted === true && !sameQueueOrder(ids, next))
         performAndroidHapticFeedback("drag-tick");
-      void reorderQueuedMessages(threadId, ids, next, messageId);
+      void reorderQueuedMessages(threadId, ids, next, messageId, pane);
     };
     const attachmentSignature = JSON.stringify([
       message.remoteImages, message.context?.imageAttachments, message.context?.fileAttachments
@@ -461,16 +516,16 @@ function renderQueuedMessages(messages, previous = null) {
       : queueMessageText(message)) || (quotedList.length ? `含 ${quotedList.length} 处引用` : "待执行消息");
     row.append(queueIcon, ...(attachments ? [attachments] : []), ...(quoteBadge ? [quoteBadge] : []),
       element("p", "queued-message-text", displayPrompt));
-    const unavailable = !threadId || !messageId || readMainSessionState().thread?.id !== threadId
-      || !Array.isArray(readMainSessionState().thread.queuedMessages) || threadReadOnly(threadId) || !connected
-      || busy || stopping || !!pending || queuedActionBusy.has(key)
+    const unavailable = !threadId || !messageId || thread?.id !== threadId
+      || !Array.isArray(thread.queuedMessages) || threadReadOnly(threadId) || !connected
+      || isBusy || isStopping || !!activeReceipt || queuedActionBusy.has(key)
       || !!message.submission?.status && message.submission.status !== "queued";
     const steer = button("", accepted ? "消息已发送，队列记录待同步"
       : steering ? "正在引导此队列消息" : pausing ? "正在暂停此队列消息" : resuming ? "正在恢复此队列消息"
       : awaitingReceipt ? "队列消息结果待确认"
       : manualPaused ? "重试此队列消息" : compact ? active ? "等待当前任务结束后压缩" : "执行排队压缩"
       : retryable ? "重试此队列消息" : "引导此队列消息",
-      () => void (manualPaused ? resumeQueuedMessage(threadId, messageId) : steerQueuedMessage(threadId, messageId)),
+      () => void (manualPaused ? resumeQueuedMessage(threadId, messageId, pane) : steerQueuedMessage(threadId, messageId, pane)),
       "queued-steer-button");
     steer.append(pendingInFlight ? element("span", "spinner") : icon(retryable ? "retry" : compact ? "compactContext" : "steer"),
       element("span", "", accepted ? "已发送"
@@ -482,18 +537,18 @@ function renderQueuedMessages(messages, previous = null) {
         : compact ? active ? "等待执行" : "执行" : "引导"));
     // 异常恢复与手动暂停均展示服务端暂停原因，不能因重新打开页面自动恢复或重发。
     if (retryable) steer.title = message.pausedReason || "已暂停自动发送，点击重试恢复";
-    const waitingForForm = readMainSessionState().thread?.id === threadId && readMainSessionState().thread.requests?.some(request => request.params?.nativeForm === true);
+    const waitingForForm = thread?.id === threadId && thread.requests?.some(request => request.params?.nativeForm === true);
     if (waitingForForm && !manualPaused) steer.title = "请先回答或取消当前问题表单";
     // 用户要求压缩期间仅限制引导；编辑、删除、暂停/恢复及排序继续按各自的队列状态判断。
     // 排队压缩不能引导或打断正在执行的轮次；手动暂停后的“重试”仅恢复正常排队状态，执行中亦允许点击。
     steer.disabled = accepted || awaitingReceipt || unavailable || message.canSendNow === false
       || (!manualPaused && (waitingForForm || compactionLocked(threadId) || compact && active));
     const menu = button("", "排队消息操作", () => togglePopup(menu), "queued-menu-button");
-    menu.id = `queued-menu-${messageId}`;
+    menu.id = isSide ? `queued-menu-${pane.id || "side"}-${messageId}` : `queued-menu-${messageId}`;
     menu.append(icon("more"));
     menu.setAttribute("aria-haspopup", "menu");
     menu.setAttribute("aria-expanded", "false");
-    menu.disabled = unavailable || readMainSessionState().thread?.backend === "claude" && accepted;
+    menu.disabled = unavailable || thread?.backend === "claude" && accepted;
     // 方案 B 收口：补齐 .thread-row-popup 统一图标色（--muted）及 112px 紧凑自适应宽度，删除项统一危险语义色。
     menu.popupClassName = "queued-message-popup thread-row-popup";
     menu.popupWidth = 112;
@@ -510,12 +565,12 @@ function renderQueuedMessages(messages, previous = null) {
         icon: "edit",
         // 用户要求参考 Codex App：编辑某条排队消息时允许直接点击编辑其他排队消息，
         // 仅在取回/加载进行中、历史消息编辑中、请求在途、编辑栈达上限或当前消息缺少编辑身份时禁用。
-        disabled: accepted || editingQueuedMessage?.state === "starting" || !!editingQueuedMessage?.hydrating
-          || !!editingMessage || busy || !!pending || queuedActionBusy.size > 0
-          || (typeof queuedEditChain === "function" && queuedEditChain(editingQueuedMessage).length >= 32)
-          || (typeof queuedEditContainsMessage === "function" && queuedEditContainsMessage(editingQueuedMessage, messageId))
+        disabled: accepted || activeEdit?.state === "starting" || !!activeEdit?.hydrating
+          || !!activeEditingMsg || isBusy || !!activeReceipt || queuedActionBusy.size > 0
+          || (typeof queuedEditChain === "function" && queuedEditChain(activeEdit).length >= 32)
+          || (typeof queuedEditContainsMessage === "function" && queuedEditContainsMessage(activeEdit, messageId))
           || typeof message?.clientUserMessageId !== "string" || !Number.isFinite(message?.createdAt),
-        action: () => beginQueuedMessageEdit(threadId, message)
+        action: () => beginQueuedMessageEdit(threadId, message, pane)
       }] : []),
       ...(!accepted ? [{
         label: "暂停消息",
@@ -523,14 +578,14 @@ function renderQueuedMessages(messages, previous = null) {
         icon: "pauseMenu",
         // 用户要求在“消息队列更多”菜单删除项上方提供单条暂停功能；已暂停、待确认或不可操作的消息不再重复暂停。
         disabled: alreadyPaused || awaitingReceipt || unavailable || message.canSendNow === false,
-        action: () => void pauseQueuedMessage(threadId, messageId)
+        action: () => void pauseQueuedMessage(threadId, messageId, pane)
       }] : []),
       {
         label: accepted ? "移除已发送记录" : "删除消息",
         value: "remove",
         icon: "trash",
         danger: true,
-        action: () => void removeQueuedMessage(threadId, messageId)
+        action: () => void removeQueuedMessage(threadId, messageId, pane)
       }
     ];
     menu.onkeydown = event => {
@@ -542,7 +597,7 @@ function renderQueuedMessages(messages, previous = null) {
     row.oncontextmenu = event => {
       event.preventDefault();
       event.stopPropagation?.();
-      if (readMainSessionState().thread?.backend === "claude" && (readMainSessionState().thread.capabilities?.remoteQueue !== true || accepted)) return;
+      if (thread?.backend === "claude" && (thread.capabilities?.remoteQueue !== true || accepted)) return;
       if (queueDrag || event.target.closest(".queued-drag-handle")) return;
       const hasPoint = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
         && event.clientX >= 0 && event.clientY >= 0 && (event.clientX > 0 || event.clientY > 0);
@@ -553,68 +608,82 @@ function renderQueuedMessages(messages, previous = null) {
     };
     // 用户改为远程服务保存待发消息：具备 remoteQueue 时允许逐条引导、编辑、删除和排序；
     // 已投递给原生的旧记录仍只展示接收状态，不能伪装成可修改的未发送消息。
-    if (readMainSessionState().thread?.backend === "claude" && readMainSessionState().thread.capabilities?.remoteQueue !== true && readMainSessionState().thread.capabilities?.queueSendNow === true
+    if (thread?.backend === "claude" && thread.capabilities?.remoteQueue !== true && thread.capabilities?.queueSendNow === true
         && message === messages[0] && !threadReadOnly(threadId)) {
       const sendAll = button("立即执行全部", "停止当前回复并执行全部排队消息，保留原版 CLI 未发送草稿",
-        () => void steerQueuedMessage(threadId, messageId), "queued-steer-button");
+        () => void steerQueuedMessage(threadId, messageId, pane), "queued-steer-button");
       sendAll.disabled = !active || unavailable || compactionLocked(threadId) || awaitingReceipt || accepted;
       row.append(sendAll);
     }
-    if (!threadReadOnly(threadId) && (readMainSessionState().thread?.backend !== "claude" || readMainSessionState().thread.capabilities?.remoteQueue === true))
-      row.append(steer, ...(readMainSessionState().thread?.backend === "claude" && accepted ? [] : [menu]));
-    if (readMainSessionState().thread?.backend === "claude" && readMainSessionState().thread.capabilities?.remoteQueue !== true) queueIcon.hidden = true;
+    if (!threadReadOnly(threadId) && (thread?.backend !== "claude" || thread.capabilities?.remoteQueue === true))
+      row.append(steer, ...(thread?.backend === "claude" && accepted ? [] : [menu]));
+    if (thread?.backend === "claude" && thread.capabilities?.remoteQueue !== true) queueIcon.hidden = true;
     queue.append(row);
   }
   return queue;
 }
-export function renderQueueArea(rootOverride = null) {
-  const root = rootOverride || getMainPaneRef("queuedArea");
+export function renderQueueArea(rootOverride = null, pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const root = rootOverride || (isSide ? (pane.composer?.refs?.queuedArea || pane.refs?.queuedArea || null) : getMainPaneRef("queuedArea"));
   if (!root) return;
   const timingRenderStarted = globalThis.performance?.now?.() ?? Date.now();
-  const messages = currentThreadDisplay()?.queuedMessages;
-  const ready = readMainSessionState().thread?.id === readMainSessionState().selectedId && Array.isArray(readMainSessionState().thread.queuedMessages);
-  const waitingForForm = !!(readMainSessionState().thread?.id === readMainSessionState().selectedId
-    && readMainSessionState().thread.requests?.some(request => request.params?.nativeForm === true));
+  const threadId = isSide ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const thread = isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread;
+  const messages = isSide ? thread?.queuedMessages : currentThreadDisplay()?.queuedMessages;
+  const ready = Boolean(threadId && thread?.id === threadId && Array.isArray(thread.queuedMessages));
+  const waitingForForm = !!(threadId && thread?.id === threadId
+    && thread.requests?.some(request => request.params?.nativeForm === true));
+  const active = isSide ? (pane.isActiveThread?.() === true) : isActiveThread();
+  const activeEdit = isSide && typeof getPaneEditingQueuedMessage === "function"
+    ? getPaneEditingQueuedMessage(pane)
+    : (typeof editingQueuedMessage !== "undefined" ? editingQueuedMessage : null);
+  const activeReceipt = isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending;
+  const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  const activeEditingMsg = isSide ? null : (typeof editingMessage !== "undefined" ? editingMessage : null);
   // 队列内容可保持不变，但停止/恢复、回执状态切换及原生表单显隐都会改变按钮文案与禁用态，必须纳入刷新判断。
-  const signature = JSON.stringify([readMainSessionState().selectedId, messages, ready, isActiveThread(), waitingForForm, readMainSessionState().thread?.queuedEdits,
-    readMainSessionState().thread?.capabilities?.queueSendNow, readMainSessionState().thread?.capabilities?.remoteQueue, session?.device.id, threadReadOnly(), connected,
-    compactionLocked(), [...queuedActionBusy], editingQueuedMessage?.message.id, editingQueuedMessage?.state,
-    !!editingQueuedMessage?.hydrating,
+  const signature = JSON.stringify([threadId, messages, ready, active, waitingForForm, thread?.queuedEdits,
+    thread?.capabilities?.queueSendNow, thread?.capabilities?.remoteQueue, session?.device.id, threadReadOnly(threadId), connected,
+    compactionLocked(threadId), [...queuedActionBusy], activeEdit?.message.id, activeEdit?.state,
+    !!activeEdit?.hydrating,
     typeof queuedEditChain === "function"
-      ? queuedEditChain(editingQueuedMessage).map(edit => [edit.editId, edit.state, edit.message?.id])
-      : editingQueuedMessage?.editId,
-    !!editingMessage, busy, stopping, pending?.id, pending?.action, pending?.receiptState,
-    !!pending?.receiptMissing, pending?.payload?.messageId, queueReorder, queuedEditCheckVersion,
-    queueDisplayMessages(messages)?.map(message => message.id)]);
+      ? queuedEditChain(activeEdit).map(edit => [edit.editId, edit.state, edit.message?.id])
+      : activeEdit?.editId,
+    !!activeEditingMsg, isBusy, isStopping, activeReceipt?.id, activeReceipt?.action, activeReceipt?.receiptState,
+    !!activeReceipt?.receiptMissing, activeReceipt?.payload?.messageId, queueReorder, queuedEditCheckVersion,
+    queueDisplayMessages(messages, pane)?.map(message => message.id)]);
   if (root.dataset.queueSignature === signature) {
     if (ready && typeof observeSendTimingQueue === "function")
-      observeSendTimingQueue(readMainSessionState().selectedId, root);
+      observeSendTimingQueue(threadId, root);
     return;
   }
-  const previous = root.dataset.queueThread === readMainSessionState().selectedId && root.dataset.queueDevice === session?.device.id
+  const previous = root.dataset.queueThread === threadId && root.dataset.queueDevice === session?.device.id
     ? root.querySelector(".queued-messages") : null;
   const scrollTop = previous?.scrollTop || 0;
-  if (queueDrag) {
+  if (queueDrag && (!isSide || queueDrag.pane === pane)) {
     const visibleIds = (typeof visibleServerQueuedMessages === "function"
-      ? visibleServerQueuedMessages(messages || [], readMainSessionState().selectedId) : (messages || [])).map(message => message.id);
-    const changed = queueDrag.threadId === readMainSessionState().selectedId
+      ? visibleServerQueuedMessages(messages || [], threadId, pane) : (messages || [])).map(message => message.id);
+    const changed = queueDrag.threadId === threadId
       && !sameQueueOrder(queueDrag.ids, visibleIds);
     finishQueueDrag({ render: false });
     if (changed) notice("队列已更新，拖动已取消，请重新调整顺序");
   }
   root.dataset.queueSignature = signature;
-  root.dataset.queueThread = readMainSessionState().selectedId || "";
+  root.dataset.queueThread = threadId || "";
   root.dataset.queueDevice = session?.device.id || "";
-  const queue = renderQueuedMessages(messages, previous);
-  const recovery = !threadReadOnly() && !editingQueuedMessage && readMainSessionState().thread?.queuedEdits?.find(edit => edit.state !== "editing"
+  const queue = renderQueuedMessages(messages, previous, pane);
+  const recovery = !threadReadOnly(threadId) && !activeEdit && thread?.queuedEdits?.find(edit => edit.state !== "editing"
     && typeof edit.editId === "string"
-    && !(queuedEditActions.has(pending?.action) && pending.payload?.editId === edit.editId));
+    && !(queuedEditActions.has(activeReceipt?.action) && activeReceipt.payload?.editId === edit.editId));
   const children = queue ? [queue] : [];
   if (recovery) {
     const row = element("div", "queued-edit-recovery");
     const status = element("p", "queued-edit-recovery-text", "正在确认队列编辑结果。");
     row.append(status);
-    renderQueuedEditRecoveryControls(row, readMainSessionState().selectedId, recovery.editId);
+    renderQueuedEditRecoveryControls(row, threadId, recovery.editId, pane);
     children.push(row);
   }
   // 队列重绘将销毁旧行内菜单按钮；若当前弹层挂载于队列区内则先收起，防止陈旧菜单悬挂并触发过时写操作。
@@ -623,39 +692,64 @@ export function renderQueueArea(rootOverride = null) {
   root.replaceChildren(...children);
   if (queue) queue.scrollTop = scrollTop;
   if (ready && typeof observeSendTimingQueue === "function")
-    observeSendTimingQueue(readMainSessionState().selectedId, root,
+    observeSendTimingQueue(threadId, root,
       (globalThis.performance?.now?.() ?? Date.now()) - timingRenderStarted);
 }
-async function removeQueuedMessage(threadId, messageId) {
-  if (!threadId || !messageId || threadReadOnly(threadId) || !connected || busy || stopping || pending) return;
+async function removeQueuedMessage(threadId, messageId, pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const activeReceipt = isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending;
+  const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  if (!threadId || !messageId || threadReadOnly(threadId) || !connected || isBusy || isStopping || activeReceipt) return;
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
   const owner = captureReceiptOwner({ threadId });
   const currentAuthorization = () => operationScope === privateInputScope(session) && generation === recoveryGeneration;
   const key = `${threadId}:${messageId}`;
   if (queuedActionBusy.has(key)) return;
   queuedActionBusy.add(key);
-  if (readMainSessionState().selectedId === threadId) renderQueueArea();
-  const readVersion = readMainSessionState().queueVersion;
+  const currentThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);
+  const currentThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
+  const refreshPane = () => {
+    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+    else updateComposer();
+  };
+  if (currentThreadId() === threadId) {
+    if (isSide) pane.composer?.renderQueueArea?.();
+    else renderQueueArea();
+  }
+  const readVersion = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
   try {
     const request = mutate("removeQueued", { threadId, messageId }, { reliable: true });
-    updateComposer();
+    refreshPane();
     const result = await request;
-    if (!currentAuthorization() || readMainSessionState().selectedId !== threadId || readMainSessionState().thread?.id !== threadId) return;
-    const applied = (readVersion === readMainSessionState().queueVersion || queueSnapshotIsVersioned(result))
+    if (!currentAuthorization() || currentThreadId() !== threadId || currentThread()?.id !== threadId) return;
+    const latestVer = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
+    const applied = (readVersion === latestVer || queueSnapshotIsVersioned(result))
       && applyQueueSnapshot(threadId, Array.isArray(result?.queuedMessages)
           ? result.queuedMessages
-          : (readMainSessionState().thread.queuedMessages || []).filter(message => message?.id !== messageId), result?.queuedEdits, result);
+          : (currentThread().queuedMessages || []).filter(message => message?.id !== messageId), result?.queuedEdits, result,
+          isSide ? { pane } : undefined);
     if (!applied || result?.queueSyncPending)
-      void reloadQueue().catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
+      void reloadQueue(isSide ? pane : null).catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
   } catch (error) {
     if (currentAuthorization()) reportMutationError(error, owner);
   } finally {
     queuedActionBusy.delete(key);
-    if (currentAuthorization() && readMainSessionState().selectedId === threadId) updateComposer();
+    if (currentAuthorization() && currentThreadId() === threadId) refreshPane();
   }
 }
-async function pauseQueuedMessage(threadId, messageId) {
-  if (!threadId || !messageId || threadReadOnly(threadId) || !connected || busy || stopping || pending) return;
+async function pauseQueuedMessage(threadId, messageId, pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const activeReceipt = isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending;
+  const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  if (!threadId || !messageId || threadReadOnly(threadId) || !connected || isBusy || isStopping || activeReceipt) return;
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
   const payload = { threadId, messageId };
   const owner = captureReceiptOwner(payload);
@@ -663,37 +757,54 @@ async function pauseQueuedMessage(threadId, messageId) {
   const key = `${threadId}:${messageId}`;
   if (queuedActionBusy.has(key)) return;
   queuedActionBusy.add(key);
-  if (readMainSessionState().selectedId === threadId) renderQueueArea();
-  const readVersion = readMainSessionState().queueVersion;
+  const currentThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);
+  const currentThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
+  const refreshPane = () => {
+    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+    else updateComposer();
+  };
+  if (currentThreadId() === threadId) {
+    if (isSide) pane.composer?.renderQueueArea?.();
+    else renderQueueArea();
+  }
+  const readVersion = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
   try {
     const request = mutate("pauseQueued", payload, { reliable: true });
-    updateComposer();
+    refreshPane();
     const result = await request;
-    if (!currentAuthorization() || readMainSessionState().selectedId !== threadId || readMainSessionState().thread?.id !== threadId) return;
+    if (!currentAuthorization() || currentThreadId() !== threadId || currentThread()?.id !== threadId) return;
+    const latestVer = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
     const applied = Array.isArray(result?.queuedMessages)
-      && (readVersion === readMainSessionState().queueVersion || queueSnapshotIsVersioned(result))
-      && applyQueueSnapshot(threadId, result.queuedMessages, result?.queuedEdits, result);
+      && (readVersion === latestVer || queueSnapshotIsVersioned(result))
+      && applyQueueSnapshot(threadId, result.queuedMessages, result?.queuedEdits, result, isSide ? { pane } : undefined);
     if (!applied || result?.queueSyncPending)
-      void reloadQueue().catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
+      void reloadQueue(isSide ? pane : null).catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
   } catch (error) {
     if (currentAuthorization()) {
       reportMutationError(error, owner);
       // 明确失败（如 409 消息已离队或状态已变）且未保留待查回执时立即同步服务端队列，避免前端滞留过期状态；
       // 跳过本地未提交拦截（notSubmitted）及 401/断连恢复期，避免在重登恢复页多发请求或二次弹错。
       if (!error?.notSubmitted && error?.code !== 401 && connected
-          && !receiptForPayload(payload) && readMainSessionState().selectedId === threadId)
-        void reloadQueue().catch(reloadError => {
+          && !receiptForPayload(payload) && currentThreadId() === threadId)
+        void reloadQueue(isSide ? pane : null).catch(reloadError => {
           if (currentAuthorization() && connected && reloadError?.code !== 401)
             receiptNotice(owner, reloadError.message, true);
         });
     }
   } finally {
     queuedActionBusy.delete(key);
-    if (currentAuthorization() && readMainSessionState().selectedId === threadId) updateComposer();
+    if (currentAuthorization() && currentThreadId() === threadId) refreshPane();
   }
 }
-async function resumeQueuedMessage(threadId, messageId) {
-  if (!threadId || !messageId || threadReadOnly(threadId) || !connected || busy || stopping || pending) return;
+async function resumeQueuedMessage(threadId, messageId, pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const activeReceipt = isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending;
+  const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  if (!threadId || !messageId || threadReadOnly(threadId) || !connected || isBusy || isStopping || activeReceipt) return;
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
   const payload = { threadId, messageId };
   const owner = captureReceiptOwner(payload);
@@ -701,41 +812,72 @@ async function resumeQueuedMessage(threadId, messageId) {
   const key = `${threadId}:${messageId}`;
   if (queuedActionBusy.has(key)) return;
   queuedActionBusy.add(key);
-  if (readMainSessionState().selectedId === threadId) renderQueueArea();
-  const readVersion = readMainSessionState().queueVersion;
+  const currentThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);
+  const currentThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
+  const refreshPane = () => {
+    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+    else updateComposer();
+  };
+  if (currentThreadId() === threadId) {
+    if (isSide) pane.composer?.renderQueueArea?.();
+    else renderQueueArea();
+  }
+  const readVersion = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
   try {
     const request = mutate("resumeQueued", payload, { reliable: true });
-    updateComposer();
+    refreshPane();
     const result = await request;
-    if (!currentAuthorization() || readMainSessionState().selectedId !== threadId || readMainSessionState().thread?.id !== threadId) return;
+    if (!currentAuthorization() || currentThreadId() !== threadId || currentThread()?.id !== threadId) return;
+    const latestVer = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
     const applied = Array.isArray(result?.queuedMessages)
-      && (readVersion === readMainSessionState().queueVersion || queueSnapshotIsVersioned(result))
-      && applyQueueSnapshot(threadId, result.queuedMessages, result?.queuedEdits, result);
+      && (readVersion === latestVer || queueSnapshotIsVersioned(result))
+      && applyQueueSnapshot(threadId, result.queuedMessages, result?.queuedEdits, result, isSide ? { pane } : undefined);
     if (!applied || result?.queueSyncPending)
-      void reloadQueue().catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
-    if (!isActiveThread()) scheduleReload();
+      void reloadQueue(isSide ? pane : null).catch(error => { if (currentAuthorization()) receiptNotice(owner, error.message, true); });
+    const active = isSide ? (pane.isActiveThread?.() === true) : isActiveThread();
+    if (!active) {
+      if (isSide) pane.scheduleReload?.();
+      else scheduleReload();
+    }
   } catch (error) {
     if (currentAuthorization()) {
       reportMutationError(error, owner);
       // 例如后台轮次失败将手动暂停项升级为系统暂停后，点击“重试”收到 409 时必须立即刷新队列以同步为系统暂停态，避免无限 409 循环；
       // 跳过本地未提交拦截（notSubmitted）及 401/断连恢复期，避免在重登恢复页多发请求或二次弹错。
       if (!error?.notSubmitted && error?.code !== 401 && connected
-          && !receiptForPayload(payload) && readMainSessionState().selectedId === threadId)
-        void reloadQueue().catch(reloadError => {
+          && !receiptForPayload(payload) && currentThreadId() === threadId)
+        void reloadQueue(isSide ? pane : null).catch(reloadError => {
           if (currentAuthorization() && connected && reloadError?.code !== 401)
             receiptNotice(owner, reloadError.message, true);
         });
     }
   } finally {
     queuedActionBusy.delete(key);
-    if (currentAuthorization() && readMainSessionState().selectedId === threadId) updateComposer();
+    if (currentAuthorization() && currentThreadId() === threadId) refreshPane();
   }
 }
-async function steerQueuedMessage(threadId, messageId) {
-  if (!threadId || !messageId || threadReadOnly(threadId) || !connected || busy || stopping || pending
+async function steerQueuedMessage(threadId, messageId, pane = null) {
+  const isSide = Boolean(pane && !pane.primaryMain);
+  const activeReceipt = isSide
+    ? (threadId && typeof receiptForPayload === "function" ? receiptForPayload({ threadId }) : null)
+    : pending;
+  const activity = isSide && threadId && typeof receiptActivityForThread === "function" ? receiptActivityForThread(threadId) : null;
+  const isBusy = isSide ? Boolean(pane.composer?.state?.sending || activity?.busy) : busy;
+  const isStopping = isSide ? Boolean(pane.composer?.state?.stopping || activity?.stopping) : stopping;
+  if (!threadId || !messageId || threadReadOnly(threadId) || !connected || isBusy || isStopping || activeReceipt
       || compactionLocked(threadId)) return;
+  const currentThreadId = () => (isSide ? (pane.threadId || "") : readMainSessionState().selectedId);
+  const currentThread = () => (isSide ? (pane.state?.thread?.id === threadId ? pane.state.thread : null) : readMainSessionState().thread);
+  const refreshPane = () => {
+    if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
+    else updateComposer();
+  };
+  const renderPaneMsgs = () => {
+    if (isSide) pane.scheduleMessages?.();
+    else renderMessages();
+  };
   // 用户要求普通消息不能被原生当成问答答案；表单等待期间仍可编辑、删除和排序队列。
-  if (readMainSessionState().thread?.id === threadId && readMainSessionState().thread.requests?.some(request => request.params?.nativeForm === true)) {
+  if (currentThread()?.id === threadId && currentThread().requests?.some(request => request.params?.nativeForm === true)) {
     notice("请先回答或取消当前问题表单", true); return;
   }
   const operationScope = privateInputScope(session), generation = recoveryGeneration;
@@ -743,15 +885,16 @@ async function steerQueuedMessage(threadId, messageId) {
   const currentAuthorization = () => operationScope === privateInputScope(session) && generation === recoveryGeneration;
   const key = `${threadId}:${messageId}`;
   if (queuedActionBusy.has(key)) return;
-  const queuedMessage = readMainSessionState().thread?.id === threadId
-    ? readMainSessionState().thread.queuedMessages?.find(message => message?.id === messageId) : null;
+  const queuedMessage = currentThread()?.id === threadId
+    ? currentThread().queuedMessages?.find(message => message?.id === messageId) : null;
   const compact = queuedMessage?.action === "compact";
-  if (compact && isActiveThread()) return;
+  const active = isSide ? (pane.isActiveThread?.() === true) : isActiveThread();
+  if (compact && active) return;
   // 用户要求桌面、网页、Android 引导均记录点击到正文/队列渲染，不再依赖仅 Android 保存的 remote.steer。
   const timing = !compact && typeof beginSendTiming === "function" ? beginSendTiming({
-    action: "steerQueued", backend: readMainSessionState().thread?.backend || "codex",
-    instanceId: conversationInstanceId(readMainSessionState().thread) || "", threadId,
-    isCurrent: currentAuthorization, viewRoot: getMainConversationPane()?.root || null
+    action: "steerQueued", backend: currentThread()?.backend || "codex",
+    instanceId: conversationInstanceId(currentThread()) || "", threadId,
+    isCurrent: currentAuthorization, viewRoot: isSide ? (pane.root || null) : (getMainConversationPane()?.root || null)
   }) : null;
   const queuedQuotes = typeof queueMessageQuotes === "function"
     ? queueMessageQuotes(queuedMessage)
@@ -767,13 +910,14 @@ async function steerQueuedMessage(threadId, messageId) {
       ?? null,
     text: queuedDisplayPrompt
   };
+  const paneTurns = isSide ? pane.state?.turns : undefined;
   const sendDisplay = compact ? null : rememberSendDisplay({
     threadId, clientUserMessageId: preview.clientId || messageId, prompt: preview.text,
     images: queuedMessage?.context?.imageAttachments || queuedMessage?.images || [],
     files: queuedMessage?.context?.fileAttachments || queuedMessage?.files || [],
     skills: queuedMessage?.context?.skills || queuedMessage?.skills || [],
     quotes: queuedQuotes
-  });
+  }, paneTurns);
   timing?.setContext({ messageId, clientUserMessageId: preview.clientId || messageId,
     promptChars: preview.text?.length || 0,
     imageCount: (queuedMessage?.context?.imageAttachments || queuedMessage?.images || []).length,
@@ -781,30 +925,36 @@ async function steerQueuedMessage(threadId, messageId) {
   if (sendDisplay) sendDisplay.messageId = messageId;
   queuedActionBusy.add(key);
   // 引导中不插入正文；成功后使用同一份确认展示缓存，不能因历史尚未同步而移除。
-  if (!compact) setPendingSteer(preview);
+  if (!compact && !isSide) setPendingSteer(preview);
   recordDiagnostic("remote.steer", { phase: "request" });
-  renderMessages();
-  if (readMainSessionState().selectedId === threadId) renderQueueArea();
-  const readVersion = readMainSessionState().queueVersion;
+  renderPaneMsgs();
+  if (currentThreadId() === threadId) {
+    if (isSide) pane.composer?.renderQueueArea?.();
+    else renderQueueArea();
+  }
+  const readVersion = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
   const startedAt = performance.now();
   try {
     const request = mutate("steerQueued", { threadId, messageId }, { reliable: true, timing });
-    updateComposer();
+    refreshPane();
     const result = await request;
     timing?.markAccepted();
     timing?.setContext({ outcome: "completed", turnId: result?.turnId || "" });
     if (!currentAuthorization()) { timing?.setContext({ outcome: "aborted" }); return; }
     const postSyncStarted = timing?.now();
-    if (sendDisplay) confirmSendDisplay(sendDisplay.payload, result, { steering: true });
+    if (sendDisplay) confirmSendDisplay(sendDisplay.payload, result, { steering: true, ...(isSide ? { paneTurns: pane.state?.turns } : {}) });
     if (pendingSteer === preview) setPendingSteer(null);
-    if (readMainSessionState().selectedId === threadId && readMainSessionState().thread?.id === threadId) {
-      if (readVersion === readMainSessionState().queueVersion || queueSnapshotIsVersioned(result))
+    if (currentThreadId() === threadId && currentThread()?.id === threadId) {
+      const latestVer = isSide ? (pane.state?.queueVersion ?? 0) : readMainSessionState().queueVersion;
+      if (readVersion === latestVer || queueSnapshotIsVersioned(result))
         applyQueueSnapshot(threadId, Array.isArray(result?.queuedMessages)
           ? result.queuedMessages
-          : (readMainSessionState().thread.queuedMessages || []).filter(message => message?.id !== messageId), result?.queuedEdits, result);
-      renderMessages();
+          : (currentThread().queuedMessages || []).filter(message => message?.id !== messageId), result?.queuedEdits, result,
+          isSide ? { pane } : undefined);
+      renderPaneMsgs();
       const reloadStartedAt = performance.now();
-      void reloadThread().then(() => {
+      const reloadPromise = isSide ? (pane.reloadThread?.() || Promise.resolve()) : reloadThread();
+      void reloadPromise.then(() => {
         if (!currentAuthorization()) return;
         recordDiagnostic("remote.steer.reload", {
           phase: "complete", durationMs: performance.now() - reloadStartedAt
@@ -830,7 +980,7 @@ async function steerQueuedMessage(threadId, messageId) {
     finishSendDisplay(sendDisplay, !receiptForPayload(owner.payload));
     if (pendingSteer === preview) {
       setPendingSteer(null);
-      renderMessages();
+      renderPaneMsgs();
     }
     recordDiagnostic("remote.steer", {
       phase: "failure", durationMs: performance.now() - startedAt,
@@ -839,8 +989,8 @@ async function steerQueuedMessage(threadId, messageId) {
     reportMutationError(error, owner);
   } finally {
     timing?.flush();
-    if (pendingSteer === preview && (!currentAuthorization() || readMainSessionState().selectedId !== threadId)) setPendingSteer(null);
+    if (pendingSteer === preview && (!currentAuthorization() || currentThreadId() !== threadId)) setPendingSteer(null);
     queuedActionBusy.delete(key);
-    if (currentAuthorization() && readMainSessionState().selectedId === threadId) updateComposer();
+    if (currentAuthorization() && currentThreadId() === threadId) refreshPane();
   }
 }

@@ -16,7 +16,7 @@ import { draftPermissionChoices } from "./options-state.js";
 import { composerPrompt, sameSkills, syncSelectedSkillsFromPrompt } from "./prompt-editor.js";
 import { validSkillSelection } from "../conversation/pending-state.js";
 import { goalComposerAction, setSelectedGoal } from "../goal/state.js";
-import { editingQueuedMessage, queuedEdits, sanitizeQueuedEdit } from "../queue/state.js";
+import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedEdits, sanitizeQueuedEdit } from "../queue/state.js";
 import { sameQuotesList, serializeQuotesPayload } from "../quotes/model.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { threadEphemeralState } from "../session/thread-cache.js";
@@ -245,7 +245,7 @@ export function persistQueuedEditDraft(edit, remove = false) {
   draftWrites.set(key, job);
   return job.promise;
 }
-export function persistQueuedEdits(required = false) {
+export function persistQueuedEdits(required = false, threadIdOverride = null) {
   try {
     const strip = edit => typeof sanitizeQueuedEdit === "function" ? sanitizeQueuedEdit(edit)
       : (({ hydrating, completing, ...rest }) => rest)(edit);
@@ -256,21 +256,32 @@ export function persistQueuedEdits(required = false) {
     if (required) throw new Error("无法保存队列编辑草稿，操作未提交。请允许此网页使用浏览器会话存储。");
     notice("无法保存队列编辑草稿，请保持页面打开并完成发送。", true);
   }
-  if (typeof persistQueuedEditDraft === "function" && readMainSessionState().selectedId && queuedEdits.get(readMainSessionState().selectedId)?.deviceId
-      && queuedEdits.get(readMainSessionState().selectedId).deviceId === session?.device?.id)
-    void persistQueuedEditDraft(queuedEdits.get(readMainSessionState().selectedId)).catch(() => {});
+  const targetId = threadIdOverride || readMainSessionState().selectedId;
+  const currentDeviceId = typeof session !== "undefined" ? session?.device?.id : null;
+  if (typeof persistQueuedEditDraft === "function" && targetId && currentDeviceId
+      && queuedEdits.get(targetId)?.deviceId === currentDeviceId)
+    void persistQueuedEditDraft(queuedEdits.get(targetId)).catch(() => {});
 }
-export function rememberQueuedMessageEdit(required = false) {
-  const prompt = getMainPaneRef("prompt");
-  if (editingQueuedMessage?.state !== "editing" || !prompt) return;
-  const activeSkills = readMainComposerState().selectedSkills;
-  const att = typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null;
-  editingQueuedMessage.text = prompt.value;
+export function rememberQueuedMessageEdit(required = false, pane = null) {
+  const isSidePane = Boolean(pane && !pane.primaryMain);
+  const edit = isSidePane ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
+  const prompt = isSidePane ? pane.composer?.refs?.prompt : getMainPaneRef("prompt");
+  if (edit?.state !== "editing" || !prompt) return;
+  const activeSkills = isSidePane
+    ? (pane.composer?.state?.selectedSkills || [])
+    : readMainComposerState().selectedSkills;
+  const att = isSidePane
+    ? pane.composer?.attachments
+    : (typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null);
+  const quotes = isSidePane
+    ? (pane.composer?.state?.quotedReferences || [])
+    : (readMainComposerState().quotedReferences || []);
+  edit.text = prompt.value;
   // 与普通草稿一样保存 Skill 位置；不能在重开时只恢复序列化文字。
-  editingQueuedMessage.skills = activeSkills.map(skill => ({ ...skill }));
-  editingQueuedMessage.attachments = att?.snapshot?.() || [];
-  editingQueuedMessage.quotes = (readMainComposerState().quotedReferences || []).map(entry => ({ ...entry }));
-  persistQueuedEdits(required);
+  edit.skills = activeSkills.map(skill => ({ ...skill }));
+  edit.attachments = att?.snapshot?.() || [];
+  edit.quotes = quotes.map(entry => ({ ...entry }));
+  persistQueuedEdits(required, edit.threadId);
 }
 export function matchingDraft(draft, payload) {
   // Skill 跨过空白时可能得到相同 prompt，回执还需核对提交时的实际位置；

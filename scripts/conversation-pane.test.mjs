@@ -584,7 +584,11 @@ test("跨模块架构边界契约：SessionModel / SessionReader / OverlayCoordi
   assert.match(attachmentsSrc, /export function setVideoPreviewObserver/);
   assert.match(mediaStateSrc, /conversationPaneFromNode\([\s\S]*\)\?\.noteOpenedMediaPreview\?\.\(dialog\)/);
 
-  // 5) 关键样式不变量
+  // 5) 关键样式与队列单源不变量
+  const auxSrc = await readFile(path.join(repoRoot, "assets/harness/features/composer/session-aux-controller.js"), "utf8");
+  assert.match(auxSrc, /renderFullQueueArea\(queuedArea,\s*pane\)/, "侧边会话排队区必须直接复用主会话 renderQueueArea(queuedArea, pane)");
+  assert.doesNotMatch(auxSrc, /"queued-header"|"queued-title|runSessionQueueAction|queued-delete|立即发送/, "侧边会话排队区不得保留旧简化渲染器或顶部计数提示栏");
+  assert.doesNotMatch(styleCss, /\.conversation-pane--side\s+\.(?:queued-header|queued-message-body|queued-message-actions|queued-delete)\b/);
   assert.match(styleCss, /\.conversation-pane-skeleton-line\{display:block;height:13px;border-radius:6px\}/);
   assert.doesNotMatch(styleCss, /\.conversation-pane--side\s+\.approval-area\{padding:/);
 });
@@ -1558,4 +1562,221 @@ test("[QA-R2] 回归测试：修复空 threadId 崩溃、delta 双写、null 请
     stateMod.setSession(prevSession);
   }
 });
+
+test("[侧边排队统一] 侧边会话完全复用主会话排队效果、按钮、⋯菜单、拖拽排序与按面板隔离排队编辑", async () => {
+  const [paneMod, queueStateMod, queueMod, stateMod, prevDoc] = [
+    await import("../assets/harness/features/conversation/conversation-pane.js"),
+    await import("../assets/harness/features/queue/state.js"),
+    await import("../assets/harness/features/queue/queue.js"),
+    await import("../assets/harness/core/state.js"),
+    globalThis.document
+  ];
+
+  // 1) 能力配置：side 启用 queuedEdit，只读 subagent 保持关闭
+  assert.equal(paneMod.SESSION_PANEL_PROFILES.main.queuedEdit, true);
+  assert.equal(paneMod.SESSION_PANEL_PROFILES.side.queuedEdit, true);
+  assert.equal(paneMod.SESSION_PANEL_PROFILES.subagent.queuedEdit, false);
+
+  // 2) 按面板隔离排队编辑状态：主面板与侧边面板互不覆盖，已销毁侧边自动清理
+  const prevMainEdit = queueStateMod.editingQueuedMessage;
+  const sidePaneA = { id: "side-pane-a", primaryMain: false, disposed: false };
+  const sidePaneB = { id: "side-pane-b", primaryMain: false, disposed: false };
+  const mainEdit = { threadId: "t-main", editId: "e-main", state: "editing", message: { id: "qm-1" } };
+  const sideEditA = { threadId: "t-side-a", editId: "e-side-a", state: "editing", message: { id: "qs-1" } };
+  const sideEditB = { threadId: "t-side-b", editId: "e-side-b", state: "editing", message: { id: "qs-2" } };
+  try {
+    queueStateMod.setEditingQueuedMessage(mainEdit);
+    queueStateMod.setPaneEditingQueuedMessage(sidePaneA, sideEditA);
+    queueStateMod.setPaneEditingQueuedMessage(sidePaneB, sideEditB);
+
+    assert.equal(queueStateMod.getPaneEditingQueuedMessage(null), mainEdit);
+    assert.equal(queueStateMod.getPaneEditingQueuedMessage(sidePaneA), sideEditA);
+    assert.equal(queueStateMod.getPaneEditingQueuedMessage(sidePaneB), sideEditB);
+    assert.deepEqual(queueStateMod.editingQueuedPanesForEdit(sideEditA), [sidePaneA]);
+
+    queueStateMod.setPaneEditingQueuedMessage(sidePaneA, null);
+    assert.equal(queueStateMod.getPaneEditingQueuedMessage(sidePaneA), null);
+    assert.equal(queueStateMod.getPaneEditingQueuedMessage(null), mainEdit, "清理侧边编辑不得覆盖主会话编辑态");
+    assert.equal(queueStateMod.getPaneEditingQueuedMessage(sidePaneB), sideEditB, "清理侧边 A 不得影响侧边 B");
+
+    sidePaneB.disposed = true;
+    assert.deepEqual(queueStateMod.editingQueuedPanesForEdit(sideEditB), [], "已销毁侧边面板应自动摘除");
+  } finally {
+    queueStateMod.clearPaneEditingQueuedMessages();
+    queueStateMod.setEditingQueuedMessage(prevMainEdit);
+  }
+
+  // 3) 真实渲染校验：renderQueueArea(root, sidePane) 输出主会话一致结构（无计数头、左侧拖拽手柄、引导/恢复按钮、⋯ 菜单与独立菜单 ID）
+  class MiniEl {
+    constructor(tag, text = "") {
+      this.tagName = String(tag || "div").toUpperCase();
+      this.nodeType = 1;
+      this.className = "";
+      this.dataset = {};
+      this.attributes = new Map();
+      this.children = [];
+      this.hidden = false;
+      this.disabled = false;
+      this.type = "";
+      this.id = "";
+      this.title = "";
+      this.tabIndex = -1;
+      this._text = text;
+      this.listeners = new Map();
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          this.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this.className = [...set].join(" ");
+        },
+        toggle: (n, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          const has = set.has(n);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) set.add(n);
+          else set.delete(n);
+          this.className = [...set].join(" ");
+          return next;
+        },
+        contains: n => this.className.split(/\s+/).includes(n)
+      };
+    }
+    get textContent() {
+      if (this.children.length) return this.children.map(c => c.textContent).join("");
+      return this._text;
+    }
+    set textContent(v) {
+      this._text = String(v ?? "");
+      this.children = [];
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    append(...nodes) {
+      for (const n of nodes) {
+        if (n == null || n === false) continue;
+        if (typeof n === "string") {
+          this.children.push({ nodeType: 3, textContent: n, children: [] });
+        } else {
+          this.children.push(n);
+        }
+      }
+    }
+    replaceChildren(...nodes) {
+      this.children = [];
+      this._text = "";
+      this.append(...nodes);
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    querySelectorAll(sel) {
+      if (sel.startsWith(".")) {
+        const cls = sel.slice(1);
+        return this.findAll(el => el !== this && el.classList?.contains(cls));
+      }
+      return [];
+    }
+    findAll(pred, out = []) {
+      if (pred(this)) out.push(this);
+      for (const child of this.children) {
+        if (child && typeof child.findAll === "function") child.findAll(pred, out);
+      }
+      return out;
+    }
+  }
+
+  const prevSession = stateMod.session;
+  const prevConnected = stateMod.connected;
+  globalThis.document = {
+    createElement: tag => new MiniEl(tag),
+    createElementNS: (_ns, tag) => new MiniEl(tag),
+    createDocumentFragment: () => new MiniEl("#fragment"),
+    getElementById: () => null,
+    querySelector: () => null
+  };
+  try {
+    stateMod.setSession({
+      readOnly: false,
+      device: { id: "dev-test" },
+      capabilities: { queueEdit: true, queueEditRecovery: true, queuedDraftEditing: true, remoteQueue: true }
+    });
+    stateMod.setConnected(true);
+
+    const queuedArea = new MiniEl("div");
+    const sidePane = {
+      id: "side-queue-1",
+      primaryMain: false,
+      disposed: false,
+      threadId: "thread-side-q",
+      state: {
+        thread: {
+          id: "thread-side-q",
+          backend: "codex",
+          status: { type: "active" },
+          capabilities: { remoteQueue: true, queueEdit: true },
+          queuedMessages: [
+            { id: "q-1", text: "第一条侧边排队", clientUserMessageId: "c-1", createdAt: 100 },
+            { id: "q-2", text: "第二条已暂停", clientUserMessageId: "c-2", createdAt: 200, manualPaused: true, paused: true }
+          ],
+          queuedEdits: []
+        },
+        queueVersion: 1
+      },
+      isActiveThread: () => true,
+      composer: {
+        refs: { queuedArea },
+        state: { sending: false, stopping: false },
+        updateComposer: () => {}
+      }
+    };
+
+    queueMod.renderQueueArea(queuedArea, sidePane);
+    assert.equal(queuedArea.hidden, false);
+    assert.equal(queuedArea.findAll(el => el.classList?.contains("queued-header")).length, 0, "侧边排队区不得出现计数头");
+    const rows = queuedArea.findAll(el => el.classList?.contains("queued-message"));
+    assert.equal(rows.length, 2, "应渲染全部 2 条排队消息");
+    const dragHandle0 = rows[0].findAll(el => el.classList?.contains("queued-drag-handle"))[0];
+    assert.ok(dragHandle0, "每条侧边排队消息应带左侧拖拽手柄");
+    assert.equal(dragHandle0.disabled, false, "2 条可排序排队消息时拖拽手柄应处于可用状态");
+    assert.equal(dragHandle0.getAttribute("aria-keyshortcuts"), "ArrowUp ArrowDown");
+    assert.equal(rows[0].dataset.reorderable, "true");
+
+    const steerBtn0 = rows[0].findAll(el => el.classList?.contains("queued-steer-button"))[0];
+    const steerBtn1 = rows[1].findAll(el => el.classList?.contains("queued-steer-button"))[0];
+    assert.equal(steerBtn0?.textContent, "引导", "运行中未暂停项应显示与主会话一致的「引导」按钮");
+    assert.equal(steerBtn1?.textContent, "重试", "手动暂停项应与主会话一致显示「重试」按钮（点击走 resumeQueued）");
+
+    const menuBtn0 = rows[0].findAll(el => el.classList?.contains("queued-menu-button"))[0];
+    const menuBtn1 = rows[1].findAll(el => el.classList?.contains("queued-menu-button"))[0];
+    assert.ok(menuBtn0, "应渲染主会话一致的 ⋯ 更多操作按钮");
+    assert.equal(menuBtn0.id, "queued-menu-side-queue-1-q-1", "侧边面板菜单 ID 应带面板前缀防止与主面板撞 ID");
+    assert.deepEqual(menuBtn0.menuOptions.map(o => o.label), ["编辑消息", "暂停消息", "删除消息"]);
+    assert.equal(menuBtn0.menuOptions[1].disabled, false, "未暂停项菜单中「暂停消息」应可用");
+    assert.equal(menuBtn1.menuOptions[1].disabled, true, "已暂停项菜单中「暂停消息」应禁用");
+    assert.equal(rows[0].findAll(el => el.classList?.contains("queued-delete")).length, 0, "不再渲染旧侧边独立 X 删除按钮");
+    assert.equal(typeof rows[0].oncontextmenu, "function", "侧边排队行应支持右键打开统一操作菜单");
+
+    // 正在侧边面板编辑 q-1 时，侧边排队区隐藏 q-1，保留 q-2
+    queueStateMod.setPaneEditingQueuedMessage(sidePane, {
+      threadId: "thread-side-q", editId: "edit-side-1", state: "editing", message: { id: "q-1" }
+    });
+    queueMod.renderQueueArea(queuedArea, sidePane);
+    const rowsDuringEdit = queuedArea.findAll(el => el.classList?.contains("queued-message"));
+    assert.deepEqual(rowsDuringEdit.map(r => r.dataset.messageId), ["q-2"], "侧边取回编辑中的排队消息应从列表隐藏");
+  } finally {
+    queueStateMod.clearPaneEditingQueuedMessages();
+    stateMod.setSession(prevSession);
+    stateMod.setConnected(prevConnected);
+    globalThis.document = prevDoc;
+  }
+});
+
 

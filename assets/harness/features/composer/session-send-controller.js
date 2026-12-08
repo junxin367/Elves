@@ -37,7 +37,7 @@ import { messageCopyText } from "../messages/user-content.js";
 import { isQueuedSendResult } from "../queue/queue.js";
 import { submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { confirmSendDisplay, finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
-import { editingQueuedMessage, queuedEdits } from "../queue/state.js";
+import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedEdits } from "../queue/state.js";
 import { normalizeQuoteInput, sameQuotesList } from "../quotes/model.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import { backendCapability, claudeNativeQueue, privateInputScope, threadReadOnly } from "../session/capabilities.js";
@@ -181,8 +181,11 @@ export function createSessionSendController({
     const id = currentThreadId();
     // 欢迎页/只读初始页没有激活的草稿，空编辑器不能覆盖已恢复的 $new 草稿。
     if (!id && !creatingNow()) return;
-    if (capabilities.queuedEdit === true && editingQueuedMessage?.threadId === id) {
-      rememberQueuedMessageEdit();
+    const activeQueuedEdit = capabilities.queuedEdit === true
+      ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)
+      : null;
+    if (activeQueuedEdit?.threadId === id) {
+      rememberQueuedMessageEdit(false, pane);
       return;
     }
     const key = currentKey();
@@ -256,7 +259,10 @@ export function createSessionSendController({
   function restoreSessionDraftFromRecovery(payload, { dryRun = false } = {}) {
     if (isDisposed()) return true;
     if (attachments.isLoading()) return false;
-    if (capabilities.queuedEdit === true && editingQueuedMessage) return false;
+    const activeQueuedEdit = capabilities.queuedEdit === true
+      ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)
+      : null;
+    if (activeQueuedEdit) return false;
     if (capabilities.allowEdit === true && editingMessage) return false;
     const current = draftSnapshot();
     if (!inputDraftEmpty(current) && (!payload || !matchingDraft(current, payload))) return false;
@@ -404,7 +410,10 @@ export function createSessionSendController({
 
   function optimizationTarget() {
     const key = currentKey() || "";
-    const queuedEditId = capabilities.queuedEdit ? (editingQueuedMessage?.editId || null) : null;
+    const activeQueuedEdit = capabilities.queuedEdit
+      ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)
+      : null;
+    const queuedEditId = activeQueuedEdit?.editId || null;
     const ownerScope = currentAuthScope();
     return {
       ownerScope,
@@ -1196,14 +1205,17 @@ export function createSessionSendController({
     // 用户要求未启用类型不可发起新输入；打开旧深链仍可查看历史，不会因此停止原生正在执行的任务。
     if (instanceId && !sessionInstanceEnabled(instanceId)) return;
     if (!wasCreating && (threadDeletionLocked(id) || threadDeleted(id))) return;
-    if (capabilities.queuedEdit === true && editingQueuedMessage) {
+    const readActiveQueuedEdit = () => (capabilities.queuedEdit === true
+      ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)
+      : null);
+    if (readActiveQueuedEdit()) {
       const startEpoch = pane.bindingEpoch;
       const startThreadId = id;
-      const cleared = await submitQueuedMessageEdit();
+      const cleared = await submitQueuedMessageEdit(pane);
       // 仅当本次提交确已成功清空编辑态且仍停留在同一会话绑定周期时，才恢复审批/问答展开，杜绝在途切会话跨会话误伤
       if (cleared === true && !isDisposed()
           && pane.bindingEpoch === startEpoch && currentThreadId() === startThreadId
-          && !editingQueuedMessage) {
+          && !readActiveQueuedEdit()) {
         onSubmittedCleared?.();
       }
       return;
@@ -1573,7 +1585,7 @@ export function createSessionSendController({
       }
       let queued = false;
       if (!wasCreating && action === "send" && capabilities.queuedEdit === true) {
-        queued = applyQueuedSendResult(id, result, queueReadVersion, payload);
+        queued = applyQueuedSendResult(id, result, queueReadVersion, payload, pane);
       } else {
         queued = !wasCreating && action === "send" && isQueuedSendResult(result);
         if (!wasCreating && action === "send" && pane.state.thread?.id === id) {

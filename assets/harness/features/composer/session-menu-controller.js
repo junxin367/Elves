@@ -19,7 +19,7 @@ import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "..
 import { compactionLocked } from "../conversation/compaction.js";
 import { receiptActivityForThread } from "../conversation/receipt-context.js";
 import { editingMessage } from "../messages/message-edit.js";
-import { editingQueuedMessage } from "../queue/state.js";
+import { editingQueuedMessage, getPaneEditingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported, claudeCompactMenuVisible } from "../session/action-capabilities.js";
 import {
   claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread
@@ -100,13 +100,17 @@ export function createSessionMenuController({
     getDraftKey?.() ?? "",
     currentThreadId() ?? "",
     creatingNow() ? "creating" : "thread",
-    capabilities.queuedEdit === true ? (editingQueuedMessage?.editId || "") : ""
+    capabilities.queuedEdit === true
+      ? ((typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)?.editId || "")
+      : ""
   ]);
 
   const isPromptComposing = () => Boolean(prompt?.editHistory?.composing);
 
   function isQueuedSkillBlocked() {
-    const editingQueued = capabilities.queuedEdit === true ? editingQueuedMessage : null;
+    const editingQueued = capabilities.queuedEdit === true
+      ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null) : editingQueuedMessage)
+      : null;
     // 用户要求取回后复用 Skill 输入；会话操作命令仍由各自可用条件控制，不能随菜单一起放开。
     return !!editingQueued
       && !(editingQueued.completeInput && queueCapability("queuedDraftEditing", currentThreadId(), activeThread()));
@@ -596,7 +600,8 @@ export function createSessionMenuController({
       && !state.sending && !state.stopping && !state.compactingSubmit
       && !activity?.busy && !activity?.stopping && !hasPendingReceipt()
       && (!pane.isActiveThread() || runningCompactAllowed)
-      && !(capabilities.allowEdit && editingMessage) && !(capabilities.queuedEdit && editingQueuedMessage)
+      && !(capabilities.allowEdit && editingMessage)
+      && !(capabilities.queuedEdit && (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null) : editingQueuedMessage))
       && !compactionLocked(id);
   }
 
@@ -1064,7 +1069,10 @@ export function createSessionMenuController({
     const t = activeThread();
     const creating = creatingNow();
     const deleting = !creating && !session?.readOnly && !!id && threadDeletionLocked(id);
-    const editing = Boolean((capabilities.allowEdit && editingMessage) || (capabilities.queuedEdit && editingQueuedMessage));
+    const editing = Boolean(
+      (capabilities.allowEdit && editingMessage)
+      || (capabilities.queuedEdit && (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null) : editingQueuedMessage))
+    );
     const readOnly = isReadOnly();
     const instanceId = activePaneInstanceId();
     const enabled = !instanceId || sessionInstanceEnabled(instanceId);

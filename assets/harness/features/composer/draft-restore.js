@@ -31,7 +31,7 @@ import {
   setRemoteFastState, setRemoteFastWriting, setSelectedDraftFast,
   setSelectedEffort, setSelectedModel
 } from "./options-state.js";
-import { resizeComposerInput } from "./prompt-editor.js";
+import { resizeComposerInput, resizeEditorInput, writePromptContent } from "./prompt-editor.js";
 import { promptOptimizationSettingsDialog } from "./prompt-optimization.js";
 import {
   cancelPromptOptimizationForScope, clearPromptOptimizations, promptOptimizationScopeKey
@@ -50,7 +50,10 @@ import { assignGoalEditPending, goalComposerRecoveries, setSelectedGoal } from "
 import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
 import { sentMessageDisplays } from "../queue/sent-display.js";
-import { editingQueuedMessage, queuedEditChain, queuedEdits, setEditingQueuedMessage, validQueuedMessageEdit } from "../queue/state.js";
+import {
+  clearPaneEditingQueuedMessages, editingQueuedMessage, queuedEditChain, queuedEdits,
+  setEditingQueuedMessage, setPaneEditingQueuedMessage, validQueuedMessageEdit
+} from "../queue/state.js";
 import { isAntigravity, isClaude, privateInputScope } from "../session/capabilities.js";
 import { setSessionInstanceRequest, setSessionInstances } from "../session/instances.js";
 import { resetRelatedSessions } from "../session/related.js";
@@ -91,7 +94,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   blockingRequestStates.clear(); approvalReplies.clear(); approvalDrafts.clear();
   if (typeof clearAllThreadDeletionPolls === "function") clearAllThreadDeletionPolls();
   threadDeletions.clear();
-  clearReceiptRegistry(); clearReceiptActivity(); setPendingSendRequest(null); setEditingQueuedMessage(null); setEditingMessage(null);
+  clearReceiptRegistry(); clearReceiptActivity(); setPendingSendRequest(null); setEditingQueuedMessage(null); clearPaneEditingQueuedMessages(); setEditingMessage(null);
   assignGoalEditPending(null);
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); transcriptCache.clear();
   if (typeof clearAllPaneAttachments === "function") clearAllPaneAttachments();
@@ -302,21 +305,48 @@ export function restoreDraft(key) {
   }
   renderSelectedSkills(null, { resetHistory: true });
 }
-export function restoreQueuedMessageEdit({ preserveModelVersion = false } = {}) {
-  const edit = queuedEdits.get(readMainSessionState().selectedId);
-  setEditingQueuedMessage(edit?.deviceId === session?.device.id ? edit : null);
-  if (!editingQueuedMessage) return;
+export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = null } = {}) {
+  const isSidePane = Boolean(pane && !pane.primaryMain);
+  const threadId = isSidePane ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const edit = threadId ? queuedEdits.get(threadId) : null;
+  const active = edit?.deviceId === session?.device.id ? edit : null;
+  if (isSidePane) setPaneEditingQueuedMessage(pane, active);
+  else setEditingQueuedMessage(active);
+  if (!active) return;
   // 连续压栈处于 starting 时，edit.backup 为避免 O(N^2) 膨胀不再重复拷贝前项附件，直接从 previousEdit 回显。
-  const display = edit.state === "editing" ? edit : edit.previousEdit || edit.backup;
+  const display = active.state === "editing" ? active : active.previousEdit || active.backup;
+  const activeEdit = active.state === "editing" ? active : active.previousEdit;
+  if (isSidePane) {
+    const composer = pane.composer;
+    const promptEl = composer?.refs?.prompt;
+    if (!composer || !promptEl) return;
+    const nextSkills = (display?.skills || []).map(skill => ({ ...skill }));
+    const nextGoal = active.state === "editing" || active.previousEdit ? null : active.backup.goalMode || null;
+    const nextScheduledAt = active.state === "editing" || active.previousEdit ? null : active.backup.scheduledAtMs || null;
+    composer.state.selectedSkills = nextSkills;
+    composer.state.selectedGoal = nextGoal;
+    composer.state.selectedScheduledAt = nextScheduledAt;
+    if (!preserveModelVersion || active.modelChoiceVersion == null) {
+      active.modelChoiceVersion = composer.state.modelChoiceVersion;
+    }
+    writePromptContent(promptEl, display?.text || "", nextSkills, !!nextGoal, nextScheduledAt, { resetHistory: true });
+    composer.attachments?.setAttachments?.(display?.attachments || [], {
+      readOnly: !!activeEdit && activeEdit.imageEditing !== true,
+      removableRemote: !!activeEdit && activeEdit.imageRemoval === true
+    });
+    composer.setQuotes?.(Array.isArray(display?.quotes) ? display.quotes : [], { remember: false });
+    promptEl.editHistory?.reset?.();
+    resizeEditorInput(promptEl);
+    return;
+  }
   const promptEl = getMainPaneRef("prompt");
   if (promptEl) promptEl.value = display?.text || "";
   setSelectedSkills((display?.skills || []).map(skill => ({ ...skill })));
-  setSelectedGoal(edit.state === "editing" || edit.previousEdit ? null : edit.backup.goalMode || null);
-  setSelectedScheduledAt(edit.state === "editing" || edit.previousEdit ? null : edit.backup.scheduledAtMs || null);
+  setSelectedGoal(active.state === "editing" || active.previousEdit ? null : active.backup.goalMode || null);
+  setSelectedScheduledAt(active.state === "editing" || active.previousEdit ? null : active.backup.scheduledAtMs || null);
   // 模型选择属于后续发送，不存入队列消息；每次恢复编辑时记录当前选择版本，结束编辑不能覆盖后来选择。
   // 从连续编辑栈弹出上一条编辑时保留其原版本标记，以便此前若在编辑中换过模型仍不被旧值覆盖。
-  if (!preserveModelVersion || edit.modelChoiceVersion == null) edit.modelChoiceVersion = readMainComposerState().modelChoiceVersion;
-  const activeEdit = edit.state === "editing" ? edit : edit.previousEdit;
+  if (!preserveModelVersion || active.modelChoiceVersion == null) active.modelChoiceVersion = readMainComposerState().modelChoiceVersion;
   getMainPaneAttachments()?.setAttachments?.(display?.attachments || [],
     { readOnly: !!activeEdit && activeEdit.imageEditing !== true,
       removableRemote: !!activeEdit && activeEdit.imageRemoval === true });

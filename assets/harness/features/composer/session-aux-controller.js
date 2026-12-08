@@ -2,7 +2,6 @@
 // 统一承载主会话与侧边会话面板的排队消息、定时消息与时间选择弹窗、目标状态条、
 // 待确认回执/压缩/删除/失败恢复横幅、审批区避让挂载与 sessionMetrics 统计轮询。
 
-import { renderQueuedMessageAttachments } from "../../attachments.js";
 import {
   closeComposerMenus, mutate, renderGoalStatus as renderFullGoalStatus,
   renderQueueArea as renderFullQueueArea, renderQueuedEditRecoveryControls,
@@ -19,8 +18,7 @@ import {
   setDateTimeValue
 } from "../../ui/datetime.js";
 import { confirmAction, createModalDialog } from "../../ui/dialog.js";
-import { button, element } from "../../ui/dom.js";
-import { icon } from "../../ui/icons.js";
+import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { closePopup } from "../../ui/popup.js";
 import { composerTooltips } from "../../ui/tooltip.js";
@@ -33,19 +31,15 @@ import {
 import { savePending } from "../conversation/pending-store.js";
 import { receiptActivityForThread } from "../conversation/receipt-context.js";
 import { receiptById, receiptForPayload } from "../conversation/receipt-registry.js";
-import { isVersionedQueueSnapshot } from "../conversation/session-model.js";
 import { manuallyResolveGoalComposer, renderGoalComposerRecovery } from "../goal/composer-submission.js";
 import {
   goalComposerAction, goalComposerRecoveries, goalEditBaseline,
   goalRecordThreadId, goalStatusView, validGoalEditPayload
 } from "../goal/state.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
-import {
-  confirmSendDisplay, confirmedSendDisplayFor, finishSendDisplay, rememberSendDisplay
-} from "../queue/sent-display.js";
-import {
-  editingQueuedMessage, queueMessageDisplayPrompt, queueMessageQuotes, queueMessageText, queuedEditActions
-} from "../queue/state.js";
+import { reconcileQueuedEditRecovery } from "../queue/queue.js";
+import { restoreUnfinishedQueuedMessageEdit } from "../queue/queued-edit.js";
+import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedEditActions } from "../queue/state.js";
 import { antigravityThreadId, claudeThreadId, conversationBackend, privateInputScope } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { renderRelatedOperationStatus } from "../session/related.js";
@@ -74,7 +68,6 @@ import {
 } from "./scheduled-message.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import { claudeGiveUpDelayMs, pendingFeedbackReady } from "./send-state.js";
-import { beginSendTiming, observeSendTimingQueue } from "./send-timing.js";
 
 export function createSessionAuxController({
   pane,
@@ -115,7 +108,6 @@ export function createSessionAuxController({
   let scheduledController = null;
   let goalActionBusy = false;
   let metricsState = null;
-  const queuedBusyIds = new Set();
   const cancellingScheduledIds = new Set();
   const restoringRecoveryIds = new Set();
 
@@ -255,186 +247,25 @@ export function createSessionAuxController({
   }
 
   // ---- 排队消息区渲染 ----
-  async function runSessionQueueAction(action, msg, errorLabel) {
-    const id = currentThreadId();
-    const messageId = msg?.id;
-    if (!id || !messageId || queuedBusyIds.has(messageId) || isReadOnly()) return;
-    const payload = { threadId: id, messageId };
-    const timing = action === "steerQueued" && msg?.action !== "compact"
-      && typeof beginSendTiming === "function" ? beginSendTiming({
-        action, backend: activePaneBackend(), instanceId: activePaneInstanceId() || "", threadId: id,
-        isCurrent: () => !isDisposed() && isScopeValid(), viewRoot: pane.root
-      }) : null;
-    timing?.setContext({ messageId,
-      clientUserMessageId: msg.clientUserMessageId || msg.submissionOptions?.clientUserMessageId || messageId,
-      promptChars: queueMessageText(msg)?.length || 0,
-      imageCount: (msg.context?.imageAttachments || msg.images || []).length,
-      fileCount: (msg.context?.fileAttachments || msg.files || []).length });
-    let sendDisplay = null;
-    if (action === "steerQueued" && msg?.action !== "compact") {
-      const clientId = msg.clientUserMessageId ?? msg.submissionOptions?.clientUserMessageId ?? null;
-      const quotes = typeof queueMessageQuotes === "function"
-        ? queueMessageQuotes(msg)
-        : (msg.context?.quotes || msg.context?.composerDraft?.quotes || []);
-      const displayPrompt = typeof queueMessageDisplayPrompt === "function"
-        ? queueMessageDisplayPrompt(msg)
-        : queueMessageText(msg);
-      sendDisplay = rememberSendDisplay({
-        threadId: id,
-        clientUserMessageId: clientId || messageId,
-        prompt: displayPrompt,
-        images: msg.context?.imageAttachments || msg.images || [],
-        files: msg.context?.fileAttachments || msg.files || [],
-        skills: msg.context?.skills || msg.skills || [],
-        quotes
-      }, pane.state.turns);
-      if (sendDisplay) sendDisplay.messageId = messageId;
+  // 用户要求（2026-12-08）：侧边会话与主会话完全共用同一套排队消息渲染、拖拽/键盘排序、按钮（引导/重试/恢复）与 ⋯ 更多菜单，
+  // 不显示多余的排队数量头，且按 pane 隔离操作与排队编辑状态。同步核对：features/queue/queue.js、conversation-pane.js。
+  function renderSessionQueueArea() {
+    if (isMissing()) {
+      queuedArea.replaceChildren();
+      queuedArea.hidden = true;
+      return;
     }
-    queuedBusyIds.add(messageId);
-    renderSessionQueueArea();
-    const readVersion = pane.state.queueVersion ?? 0;
-    try {
-      const result = await mutate(action, payload, { reliable: true, timing });
-      timing?.markAccepted();
-      timing?.setContext({ outcome: "completed", turnId: result?.turnId || "" });
-      if (!isScopeValid()) return;
-      if (sendDisplay) {
-        confirmSendDisplay(sendDisplay.payload, result, { steering: true, paneTurns: pane.state.turns });
-        pane.scheduleMessages();
-      }
-      const nextMessages = Array.isArray(result?.queuedMessages)
-        ? result.queuedMessages
-        : (["steerQueued", "removeQueued"].includes(action)
-          ? (pane.state.thread?.queuedMessages || []).filter(item => item?.id !== messageId)
-          : null);
-      let queueOutcome = { needsReload: false };
-      if (nextMessages && (readVersion === pane.state.queueVersion || isVersionedQueueSnapshot(result))) {
-        queueOutcome = pane.applyQueueSnapshot?.(nextMessages, result?.queuedEdits, result, {
-          authoritative: false,
-          readVersion,
-          threadId: id
-        }) || { needsReload: false };
-      } else if (nextMessages) {
-        queueOutcome = { needsReload: true };
-      }
-      if (action === "steerQueued") {
-        if (queueOutcome.needsReload) void pane.reloadQueue?.().catch(() => {});
-        void pane.reloadThread().catch(() => {});
-      } else if (queueOutcome.needsReload || result?.queueSyncPending || !Array.isArray(result?.queuedMessages)) {
-        void pane.reloadQueue?.().catch(() => {});
-      }
-    } catch (error) {
-      timing?.setContext({ outcome: error?.pendingFeedback || error?.deliveryPending ? "pending"
-        : error?.outcomeUnknown ? "unknown" : "failed" });
-      if (sendDisplay) finishSendDisplay(sendDisplay, !receiptForPayload(payload));
-      if (isScopeValid() && !error?.pendingFeedback) notice(error?.message || errorLabel, true);
-    } finally {
-      if (sendDisplay) finishSendDisplay(sendDisplay);
-      queuedBusyIds.delete(messageId);
-      if (!isDisposed()) renderSessionQueueArea();
-      timing?.flush();
-    }
+    renderFullQueueArea(queuedArea, pane);
   }
 
-  function renderSessionQueueArea() {
-    if (capabilities.queuedEdit === true) {
-      renderFullQueueArea(queuedArea);
-      return;
+  function onQueueSnapshotApplied({ threadId, edits, render } = {}) {
+    if (pane.primaryMain || capabilities.queuedEdit !== true) return null;
+    reconcileQueuedEditRecovery(threadId, edits);
+    if (render && restoreUnfinishedQueuedMessageEdit(pane)) {
+      updateComposer();
+      return { handledQueueRender: true };
     }
-    const id = currentThreadId();
-    if (!id || isMissing()) {
-      queuedArea.replaceChildren();
-      queuedArea.hidden = true;
-      return;
-    }
-    const t = activeThread();
-    const timingRenderStarted = globalThis.performance?.now?.() ?? Date.now();
-    const list = Array.isArray(t?.queuedMessages)
-      ? t.queuedMessages.filter(item => item && !confirmedSendDisplayFor(item, id))
-      : [];
-    if (!list.length) {
-      queuedArea.replaceChildren();
-      queuedArea.hidden = true;
-      if (t?.id === id && Array.isArray(t.queuedMessages) && typeof observeSendTimingQueue === "function")
-        observeSendTimingQueue(id, queuedArea);
-      return;
-    }
-    queuedArea.hidden = false;
-    const container = element("div", "queued-messages");
-    const header = element("div", "queued-header");
-    header.append(element("span", "queued-title muted", `${list.length} 条排队消息`));
-    container.append(header);
-    const waitingForForm = !!(t?.requests?.some(request => request.params?.nativeForm === true));
-    for (const msg of list) {
-      const row = element("div", "queued-message");
-      row.dataset.messageId = msg.id || "";
-      const body = element("div", "queued-message-body");
-      const preview = renderQueuedMessageAttachments(msg);
-      if (preview) body.append(preview);
-      const quotedList = Array.isArray(msg.context?.quotes) ? msg.context.quotes
-        : (Array.isArray(msg.context?.composerDraft?.quotes) ? msg.context.composerDraft.quotes : []);
-      if (quotedList.length) {
-        const badge = element("span", "queued-quote-badge");
-        badge.append(icon("quote"), element("span", "", `${quotedList.length} 处引用`));
-        body.append(badge);
-      }
-      const displayPrompt = (quotedList.length && typeof msg.context?.composerDraft?.text === "string"
-        ? msg.context.composerDraft.text.trim()
-        : queueMessageText(msg)) || (quotedList.length ? `含 ${quotedList.length} 处引用` : "（仅附件）");
-      body.append(element("span", "queued-message-text", displayPrompt));
-      const actions = element("div", "queued-message-actions");
-      const busyItem = queuedBusyIds.has(msg.id);
-      const accepted = msg.remoteDeliveryState === "accepted";
-      const manualPaused = msg.manualPaused === true;
-      const alreadyPaused = typeof msg.paused === "boolean"
-        ? msg.paused
-        : (manualPaused || (typeof msg.pausedReason === "string" && !!msg.pausedReason.trim()));
-      if (!isReadOnly() && !accepted) {
-        if (alreadyPaused) {
-          actions.append(createButton({
-            label: "恢复",
-            accessibleLabel: "恢复此排队消息",
-            variant: "text",
-            size: "sm",
-            compact: true,
-            disabled: busyItem || msg.canSendNow === false,
-            onClick: () => void runSessionQueueAction("resumeQueued", msg, "恢复排队消息失败")
-          }));
-        } else {
-          if (pane.isActiveThread() && !waitingForForm && !compactionLocked(id) && msg.action !== "compact") {
-            actions.append(createButton({
-              label: "立即发送",
-              accessibleLabel: "立即引导发送此排队消息",
-              variant: "text",
-              size: "sm",
-              compact: true,
-              disabled: busyItem || msg.canSendNow === false,
-              onClick: () => void runSessionQueueAction("steerQueued", msg, "立即发送失败")
-            }));
-          }
-          actions.append(createButton({
-            label: "暂停",
-            accessibleLabel: "暂停此排队消息",
-            variant: "text",
-            size: "sm",
-            compact: true,
-            disabled: busyItem || msg.canSendNow === false,
-            onClick: () => void runSessionQueueAction("pauseQueued", msg, "暂停排队消息失败")
-          }));
-        }
-      }
-      if (!isReadOnly()) {
-        const del = button("", "移除排队消息", () => void runSessionQueueAction("removeQueued", msg, "移除排队消息失败"), "icon-button queued-delete");
-        del.disabled = busyItem;
-        del.append(icon("close"));
-        actions.append(del);
-      }
-      row.append(body, actions);
-      container.append(row);
-    }
-    queuedArea.replaceChildren(container);
-    if (typeof observeSendTimingQueue === "function") observeSendTimingQueue(id, queuedArea,
-      (globalThis.performance?.now?.() ?? Date.now()) - timingRenderStarted);
+    return null;
   }
 
   // ---- 定时消息列表区 ----
@@ -704,7 +535,7 @@ export function createSessionAuxController({
         : queuedEditActions.has(receipt.action) ? "正在确认队列编辑结果。"
         : "正在确认消息送达结果。");
       if (!unavailable && capabilities.queuedEdit === true && queuedEditActions.has(receipt.action)) {
-        renderQueuedEditRecoveryControls(box, receipt.payload.threadId, receipt.payload.editId);
+        renderQueuedEditRecoveryControls(box, receipt.payload.threadId, receipt.payload.editId, pane);
       } else if (!unavailable && !claudeOrAgyMessage) {
         box.append(createButton({
           label: "查回执",
@@ -804,7 +635,10 @@ export function createSessionAuxController({
         if (failedKey !== key || failed.deviceId !== session?.device?.id) continue;
         if (failed.recoveryScope && failed.recoveryScope !== scope) continue;
         if (failed.recoveryReason === "queue-edit-ended") continue;
-        const editing = Boolean((capabilities.queuedEdit && editingQueuedMessage) || (capabilities.allowEdit && editingMessage));
+        const activeQueuedEdit = typeof getPaneEditingQueuedMessage === "function"
+          ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null)
+          : editingQueuedMessage;
+        const editing = Boolean((capabilities.queuedEdit && activeQueuedEdit) || (capabilities.allowEdit && editingMessage));
         const empty = !editing && inputDraftEmpty(draftSnapshot());
         const desc = failed.recoveryReason === "scheduled-withdrawal"
           ? "定时消息已撤回，完整内容已保留；清空当前输入后可恢复，不会自动发送。"
@@ -830,7 +664,10 @@ export function createSessionAuxController({
             if (isDisposed() || isReadOnly() || attachments.isLoading() || restoringRecoveryIds.has(recId)
                 || state.sending || state.stopping || currentKey() !== key) return;
             const liveActivity = id ? receiptActivityForThread(id) : (creating ? receiptActivityForThread(null) : null);
-            const liveEditing = Boolean((capabilities.queuedEdit && editingQueuedMessage) || (capabilities.allowEdit && editingMessage));
+            const liveQueuedEdit = typeof getPaneEditingQueuedMessage === "function"
+              ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null)
+              : editingQueuedMessage;
+            const liveEditing = Boolean((capabilities.queuedEdit && liveQueuedEdit) || (capabilities.allowEdit && editingMessage));
             if (liveActivity?.busy || liveActivity?.stopping || liveEditing) return;
             const current = draftSnapshot();
             if (!inputDraftEmpty(current) && !matchingDraft(current, failed.payload)) {
@@ -1225,6 +1062,7 @@ export function createSessionAuxController({
     isScheduledLoaded: () => scheduledLoaded,
     loadScheduledMessages: fetchScheduledMessages,
     renderQueueArea: renderSessionQueueArea,
+    onQueueSnapshotApplied,
     renderScheduledArea: renderSessionScheduledArea,
     renderGoalStatus: renderSessionGoalStatus,
     renderPendingArea: renderSessionPendingArea,

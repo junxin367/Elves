@@ -29,7 +29,7 @@ import {
 } from "../conversation/history-state.js";
 import { removeLiveThreadStore } from "../conversation/live-store.js";
 import { acceptedSendItem, pending, reportMutationError } from "../conversation/pending-state.js";
-import { beginReceiptActivity, captureReceiptOwner } from "../conversation/receipt-context.js";
+import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread } from "../conversation/receipt-context.js";
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { enrichTurnTranscriptEvents } from "../conversation/transcript-events.js";
 import {
@@ -38,7 +38,7 @@ import {
 import { closeQuotePreviewPopover, renderComposerQuotesBar } from "../quotes/render.js";
 import { messageCopyText, messageEditText, textContent } from "./user-content.js";
 import { clearSentMessageDisplays, confirmSendDisplay } from "../queue/sent-display.js";
-import { editingQueuedMessage, queuedActionBusy, syncEditableMessageMetadata } from "../queue/state.js";
+import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedActionBusy, syncEditableMessageMetadata } from "../queue/state.js";
 import { antigravityUnsupportedGoalControl } from "../goal/state.js";
 import { threadSentMessageEditAllowed } from "../session/action-capabilities.js";
 import {
@@ -814,13 +814,19 @@ export function messageEditor() {
   updateMessageEditor();
   return edit.form;
 }
-export function queuedEditSubmittingAction() {
-  const edit = editingQueuedMessage;
-  if (edit?.state !== "editing" || !busy || edit.threadId !== readMainSessionState().selectedId
+export function queuedEditSubmittingAction(pane = null) {
+  const isSidePane = Boolean(pane && !pane.primaryMain);
+  const edit = isSidePane ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage;
+  const threadId = isSidePane ? (pane.threadId || "") : readMainSessionState().selectedId;
+  const activeReceipt = isSidePane ? (threadId ? receiptForPayload({ threadId }) : null) : pending;
+  const isBusy = isSidePane
+    ? Boolean(pane.composer?.state?.sending || (threadId ? receiptActivityForThread(threadId)?.busy : false))
+    : busy;
+  if (edit?.state !== "editing" || !isBusy || edit.threadId !== threadId
       || !queuedActionBusy.has(`${edit.threadId}:${edit.message.id}`)
-      || pending?.deviceId !== session?.device.id || pending?.payload?.threadId !== edit.threadId
-      || pending.payload.editId !== edit.editId) return "";
-  return ["cancelQueuedEdit", "editQueued"].includes(pending.action) ? pending.action : "";
+      || activeReceipt?.deviceId !== session?.device.id || activeReceipt?.payload?.threadId !== edit.threadId
+      || activeReceipt.payload.editId !== edit.editId) return "";
+  return ["cancelQueuedEdit", "editQueued"].includes(activeReceipt.action) ? activeReceipt.action : "";
 }
 async function submitMessageEdit() {
   const edit = editingMessage;

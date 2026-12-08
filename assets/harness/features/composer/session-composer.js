@@ -35,8 +35,10 @@ import { antigravityUnsupportedGoalControl, goalComposerPlaceholder } from "../g
 import { isElvesClient } from "../main-navigation.js";
 import { openImagePreview } from "../messages/media-state.js";
 import { editingMessage, queuedEditSubmittingAction } from "../messages/message-edit.js";
-import { maybeEditLastQueuedMessageFromKeydown, undoQueuedMessageEdit } from "../queue/queued-edit.js";
-import { editingQueuedMessage } from "../queue/state.js";
+import {
+  maybeEditLastQueuedMessageFromKeydown, restoreUnfinishedQueuedMessageEdit, undoQueuedMessageEdit
+} from "../queue/queued-edit.js";
+import { editingQueuedMessage, getPaneEditingQueuedMessage, setPaneEditingQueuedMessage } from "../queue/state.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import {
   activeBackend, backendCapability, claudeNativeQueue, conversationBackend, privateInputScope,
@@ -541,6 +543,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     quotesBar
   };
 
+  const activeEditingQueued = () => (capabilities?.queuedEdit === true
+    ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)
+    : null);
+
   function effectiveModelId() {
     if (!fixedThread) return currentModelId();
     const id = getThreadId();
@@ -709,7 +715,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     setSelectedScheduledAt: value => { state.selectedScheduledAt = Number.isSafeInteger(value) && value > 0 ? value : null; },
     getScope: () => JSON.stringify([
       getOwnerScope(), getDraftKey(),
-      capabilities?.queuedEdit === true ? (editingQueuedMessage?.editId || null) : null
+      activeEditingQueued()?.editId || null
     ]),
     onInput: (event, options) => handleSessionPromptInput(event, options),
     onTokenRemoved: () => {
@@ -756,7 +762,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       onDrop: (activeView, event) => handlePromptDrop(activeView, event),
       onUndoAtEmptyHistory: () => {
         // 用户要求参考 Codex App：输入历史已回到取回基线时，再按 Ctrl+Z 自动将当前排队编辑放回原队列位置。
-        if (capabilities?.queuedEdit === true) void undoQueuedMessageEdit();
+        if (capabilities?.queuedEdit === true) void undoQueuedMessageEdit(pane);
       },
       onCompositionStart: () => {
         menuController.cancelComposedSlashSelection();
@@ -1249,7 +1255,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     // 与 sidebar/list.js 保持一致：全局只读设备不暴露侧栏删除菜单，不得用“可在侧栏菜单核对”覆盖“当前设备为只读模式”。
     const deleting = !session?.readOnly && id ? threadDeletionLocked(id) : false;
     const editingMsg = capabilities?.allowEdit === true ? editingMessage : null;
-    const editingQueued = capabilities?.queuedEdit === true ? editingQueuedMessage : null;
+    const editingQueued = activeEditingQueued();
     const editing = !!editingMsg || !!editingQueued;
 
     const text = promptPlainText(prompt);
@@ -1350,7 +1356,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     }
 
     const receiptSending = sendController.isReceiptSending(active);
-    const queuedEditAction = capabilities?.queuedEdit === true ? queuedEditSubmittingAction() : "";
+    const queuedEditAction = capabilities?.queuedEdit === true
+      ? queuedEditSubmittingAction(typeof pane !== "undefined" ? pane : null) : "";
     const sendingLabel = state.sending
       ? (state.sendingSubmission?.phase === "syncing" ? "同步中…" : "发送中…")
       : receiptSending ? "发送中…"
@@ -1746,7 +1753,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const beforeSkillSig = JSON.stringify(state.selectedSkills.map(s => [skillIdentity(s), s._offset ?? 0]));
     const cutEpoch = pane.bindingEpoch;
     const cutOwner = getOwnerScope();
-    const cutQueued = capabilities?.queuedEdit === true ? editingQueuedMessage : null;
+    const cutQueued = activeEditingQueued();
     const cutEditing = capabilities?.allowEdit === true ? editingMessage : null;
     const copied = serialized.plainOnly
       ? (serialized.plain ? await copyText(serialized.plain, { silent: true }) : true)
@@ -1754,7 +1761,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (!copied) return { handled: true };
     if (disposed || !prompt.isConnected || isPromptReadOnly() || prompt.disabled
         || pane.bindingEpoch !== cutEpoch || getOwnerScope() !== cutOwner
-        || (capabilities?.queuedEdit === true && editingQueuedMessage !== cutQueued)
+        || (capabilities?.queuedEdit === true && activeEditingQueued() !== cutQueued)
         || (capabilities?.allowEdit === true && editingMessage !== cutEditing)) {
       return { handled: true };
     }
@@ -1783,7 +1790,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const pasteEpoch = pane.bindingEpoch;
     const pasteOwner = getOwnerScope();
     const pasteBackend = activePaneBackend();
-    const pasteQueued = capabilities?.queuedEdit === true ? editingQueuedMessage : null;
+    const pasteQueued = activeEditingQueued();
     const pasteEditing = capabilities?.allowEdit === true ? editingMessage : null;
     const beforeValue = promptPlainText(prompt);
     const pasteRange = resolvePromptSelectionRange(prompt, snapshot?.pmRange || snapshot?.range);
@@ -1794,7 +1801,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (disposed || !prompt.isConnected || isPromptReadOnly() || prompt.disabled
         || pane.bindingEpoch !== pasteEpoch || getOwnerScope() !== pasteOwner
         || activePaneBackend() !== pasteBackend
-        || (capabilities?.queuedEdit === true && editingQueuedMessage !== pasteQueued)
+        || (capabilities?.queuedEdit === true && activeEditingQueued() !== pasteQueued)
         || (capabilities?.allowEdit === true && editingMessage !== pasteEditing)) {
       return { handled: true };
     }
@@ -1840,7 +1847,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (capabilities?.queuedEdit === true && event.key === "ArrowUp" && !event.repeat
         && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
         && !activePopup && skillMenu.hidden !== false && modelMenu.hidden !== false
-        && maybeEditLastQueuedMessageFromKeydown()) {
+        && maybeEditLastQueuedMessageFromKeydown(pane)) {
       event.preventDefault();
       return true;
     }
@@ -1861,7 +1868,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         effectivePromptText
         || attachments.hasAttachments()
         || (Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0)
-        || (capabilities?.queuedEdit === true && editingQueuedMessage)
+        || activeEditingQueued()
       );
       if (hasInput && sendBtn.dataset.action !== "stop") {
         void pane.sendMessage();
@@ -1917,14 +1924,14 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const start = selectionBeforePaste.start, end = selectionBeforePaste.end;
     const beforeValue = prompt.value;
     const pasteBindingEpoch = pane.bindingEpoch;
-    const pasteQueuedEdit = capabilities?.queuedEdit === true ? editingQueuedMessage : null;
+    const pasteQueuedEdit = activeEditingQueued();
     const pasteEditingMessage = capabilities?.allowEdit === true ? editingMessage : null;
     if (attachments.shouldFoldPastedText(text)) {
       // 用户要求超长粘贴文本自动折叠为文件附件；仅未触发折叠（如被条件跳过）且会话与编辑模式均未变化时回退插入，
       // 期间若用户继续打字则按最新光标位置插入，避免过期选区覆写正文。
       void attachments.foldPastedTextToAttachment(text).then(folded => {
         if (folded || disposed || pasteBindingEpoch !== pane.bindingEpoch
-            || (capabilities?.queuedEdit === true && editingQueuedMessage !== pasteQueuedEdit)
+            || (capabilities?.queuedEdit === true && activeEditingQueued() !== pasteQueuedEdit)
             || (capabilities?.allowEdit === true && editingMessage !== pasteEditingMessage)
             || isPromptReadOnly() || prompt.disabled) return;
         const sameText = prompt.value === beforeValue;
@@ -2014,9 +2021,13 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       auxController.onRebind();
     },
     onThreadLoaded: () => {
+      if (!pane.primaryMain && capabilities?.queuedEdit === true) {
+        restoreUnfinishedQueuedMessageEdit(pane);
+      }
       updateSessionComposer();
       if (!auxController.isScheduledLoaded() && pane.visible) void auxController.loadScheduledMessages();
     },
+    onQueueSnapshotApplied: detail => auxController.onQueueSnapshotApplied?.(detail) || null,
     onRequestsChanged: () => {
       auxController.invalidateApprovalSignature();
       auxController.renderApprovals();
@@ -2079,6 +2090,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      if (!pane.primaryMain) setPaneEditingQueuedMessage(pane, null);
       unsubscribeSharedSettings();
       finishCompactExpandTransition({ resize: false });
       cancelPendingFocus();

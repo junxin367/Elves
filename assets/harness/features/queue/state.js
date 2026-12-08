@@ -6,6 +6,7 @@ import { getMainConversationPane, readMainSessionState } from "../../core/pane-r
 import { validQueuedImageSources, validSkillSelection } from "../conversation/pending-state.js";
 
 export let editingQueuedMessage = null;
+const paneEditingQueuedMessages = new Map();
 export function setEditingQueuedMessage(value) {
   const previous = editingQueuedMessage;
   editingQueuedMessage = value;
@@ -20,6 +21,33 @@ export function setEditingQueuedMessage(value) {
     }
   }
   return editingQueuedMessage;
+}
+// 侧边会话与主会话各自独立维护当前正在编辑的排队消息，避免同文档多面板互相覆盖或误解锁；
+// 主面板沿用 editingQueuedMessage 单例保持全量兼容，侧边面板按 pane 实例隔离。
+export function getPaneEditingQueuedMessage(pane = null) {
+  if (!pane || pane.primaryMain) return editingQueuedMessage;
+  return paneEditingQueuedMessages.get(pane) || null;
+}
+export function setPaneEditingQueuedMessage(pane, value) {
+  if (!pane || pane.primaryMain) return setEditingQueuedMessage(value);
+  if (value) paneEditingQueuedMessages.set(pane, value);
+  else paneEditingQueuedMessages.delete(pane);
+  return value || null;
+}
+export function clearPaneEditingQueuedMessages() {
+  paneEditingQueuedMessages.clear();
+}
+export function editingQueuedPanesForEdit(edit) {
+  const panes = [];
+  if (!edit) return panes;
+  for (const [pane, active] of [...paneEditingQueuedMessages.entries()]) {
+    if (pane?.disposed) {
+      paneEditingQueuedMessages.delete(pane);
+      continue;
+    }
+    if (active === edit) panes.push(pane);
+  }
+  return panes;
 }
 export const queuedEdits = new Map();
 export const queuedEditActions = new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]);
