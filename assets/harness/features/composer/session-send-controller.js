@@ -7,7 +7,7 @@ import { recordDiagnostic } from "../../diagnostics.js";
 import { permissionModeKnown } from "../../permissions.js";
 import { applyQueuedSendResult, loadModels, loadSidebar, mutate, resolvePending, selectThread } from "../../core/actions.js";
 import { readMainSessionState } from "../../core/pane-registry.js";
-import { connected, nativeConnectionVersion, session } from "../../core/state.js";
+import { connected, nativeConnectionVersion, pageLeaving, session } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { isAndroidContainer } from "../../platform.js";
@@ -36,10 +36,10 @@ import { messageCopyText } from "../messages/user-content.js";
 import { isQueuedSendResult } from "../queue/queue.js";
 import { submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { confirmSendDisplay, finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
-import { editingQueuedMessage } from "../queue/state.js";
+import { editingQueuedMessage, queuedEdits } from "../queue/state.js";
 import { normalizeQuoteInput, sameQuotesList } from "../quotes/model.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
-import { backendCapability, claudeNativeQueue } from "../session/capabilities.js";
+import { backendCapability, claudeNativeQueue, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
@@ -52,7 +52,8 @@ import {
 import { codexCreationDefaultsState, creationProject } from "./creation-state.js";
 import {
   deleteDraft, failedInputRecoveries, inputDraftEmpty, matchingDraft,
-  persistSmallInputRecoveries, recoveryGeneration, rememberQueuedMessageEdit,
+  persistQueuedEditDraft, persistQueuedEdits, persistSmallInputRecoveries,
+  recoveryGeneration, rememberQueuedMessageEdit,
   scheduledMessageDrafts, storeDraft, storedDraft, submittedDrafts
 } from "./drafts.js";
 import { composerInputContent } from "./input-content.js";
@@ -76,6 +77,12 @@ import {
   syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { openPromptOptimizationSettings } from "./prompt-optimization.js";
+import {
+  cancelPromptOptimizationForScope, clampPromptOptimizationSkills,
+  normalizePromptOptimizationText, promptOptimizationHosts,
+  promptOptimizationScopeKey, promptOptimizationSignature,
+  promptOptimizations, prunePromptOptimizations, registerPromptOptimizationHost
+} from "./prompt-optimization-state.js";
 import { reloadScheduledMessages, submitScheduledMessage } from "./scheduled-message.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
 import { prepareClaudeProjectCreation, sendSyncSatisfied } from "./send-state.js";
@@ -99,6 +106,7 @@ export function createSessionSendController({
   isDisposed,
   isScopeValid,
   isReadOnly,
+  isOptimizationReadOnly = null,
   activeThread,
   activePaneBackend,
   activePaneInstanceId,
@@ -118,7 +126,10 @@ export function createSessionSendController({
 
   const isFastWritingNow = () => computeFastState().writing === true;
   let ownershipOp = null; // { action: "retry"|"release", id }
-  let optimizing = null; // { id, bindingEpoch, scope, originalText, originalSkills, state: "pending"|"optimized", signature }
+  // 切换会话在 rebind() 与 restoreDraft() 之间可能先触发 setConnection() -> updateComposer()；
+  // 期间 DOM 仍残留旧会话草稿，用 awaitingDraftRestore 防止把旧草稿误判为新会话的用户编辑而取消优化。
+  let awaitingDraftRestore = false;
+  let lastBoundDraftKey = getDraftKey() || "";
   const retryingTurnKeys = new Set(); // `${threadId}:${turnId}`
   const retryKeyFor = (threadId, turnId) => (threadId && turnId ? `${threadId}:${turnId}` : "");
   const hasActiveRetryForThread = threadId => {
@@ -208,6 +219,8 @@ export function createSessionSendController({
 
   function restoreSessionDraft(overrideKey = null) {
     const key = overrideKey || currentKey();
+    awaitingDraftRestore = false;
+    lastBoundDraftKey = key || "";
     const saved = key ? storedDraft(key) : null;
     if (!saved) {
       state.selectedSkills = [];
@@ -266,6 +279,10 @@ export function createSessionSendController({
     if (persistDelete && key) {
       if (matchingDraft(storedDraft(key), payload)) {
         deleteDraft(key);
+        cancelPromptOptimizationForScope(promptOptimizationScopeKey(scope, key, null), {
+          notifyServer: true,
+          clearOptimized: true
+        });
       }
       let smallChanged = false;
       for (const [id, failed] of [...failedInputRecoveries.entries()]) {
@@ -284,6 +301,12 @@ export function createSessionSendController({
     if (isDisposed() || attachments.isLoading()) return;
     if (key && currentKey() !== key) return;
     if (!matchingDraft(draftSnapshot(), payload)) return;
+    awaitingDraftRestore = false;
+    lastBoundDraftKey = currentKey() || "";
+    cancelPromptOptimizationForScope(promptOptimizationScopeKey(scope, key, null), {
+      notifyServer: true,
+      clearOptimized: true
+    });
     state.selectedSkills = [];
     state.quotedReferences = [];
     state.selectedGoal = null;
@@ -355,40 +378,301 @@ export function createSessionSendController({
   }
 
   // ---- 提示词优化 ----
-  function cancelPendingOptimization() {
-    if (optimizing?.state !== "pending") return;
-    const stale = optimizing;
-    stale.state = "cancelled";
-    optimizing = null;
-    // 切换设备授权后不得携带新授权凭据取消旧设备的优化请求，仅本地丢弃。
-    if (!stale.deviceId || stale.deviceId === session?.device?.id) {
-      void api("/api/action/cancelPromptOptimize", { requestId: stale.id }, randomId()).catch(() => {});
-    }
+  // 用户要求触发提示词优化后，切换会话、新建会话、切换侧边标签或导航页等操作不能中断优化，
+  // 且优化结果必须可靠写回原会话草稿（含前景面板、后台草稿与排队编辑草稿），同时不得覆盖其他会话草稿。
+  function currentAuthScope() {
+    if (typeof privateInputScope === "function") return privateInputScope(session) || "";
+    return typeof currentScope === "function" ? (currentScope() || "") : "";
+  }
+
+  function isOptimizationBlockedReadOnly() {
+    if (typeof isOptimizationReadOnly === "function") return isOptimizationReadOnly();
+    return isReadOnly();
+  }
+
+  function optimizationTarget() {
+    const key = currentKey() || "";
+    const queuedEditId = capabilities.queuedEdit ? (editingQueuedMessage?.editId || null) : null;
+    const ownerScope = currentAuthScope();
+    return {
+      ownerScope,
+      draftKey: key,
+      queuedEditId,
+      scopeKey: promptOptimizationScopeKey(ownerScope, key, queuedEditId)
+    };
   }
 
   function optimizationScope() {
-    return JSON.stringify([currentKey(), capabilities.queuedEdit ? (editingQueuedMessage?.editId || null) : null]);
+    return optimizationTarget().scopeKey;
   }
+
+  function findQueuedEditRecord(threadId, editId) {
+    if (!threadId || !editId || typeof queuedEdits === "undefined" || !queuedEdits) return null;
+    const head = queuedEdits.get(threadId);
+    for (let node = head, steps = 0; node && steps < 32; node = node.previousEdit, ++steps) {
+      if (node.editId === editId) return node;
+    }
+    return null;
+  }
+
+  function findOptimizationHostsForScope(scopeKey, { requireVisible = false } = {}) {
+    if (!scopeKey) return [];
+    const matched = [];
+    for (const host of promptOptimizationHosts) {
+      try {
+        if (host.matchesScope(scopeKey, { requireVisible })) matched.push(host);
+      } catch {}
+    }
+    return matched;
+  }
+
+  function syncOptimizationHosts(scopeKey = "") {
+    let syncedSelf = false;
+    for (const host of promptOptimizationHosts) {
+      try {
+        if (!scopeKey || host.matchesScope(scopeKey, { requireVisible: true })) {
+          host.syncButton?.();
+          if (host === optimizationHost) syncedSelf = true;
+        }
+      } catch {}
+    }
+    if (!syncedSelf && !isDisposed()) updateOptimizationButton();
+  }
+
+  function cancelOptimizationRecord(record, { notifyServer = true } = {}) {
+    if (!record) return;
+    const wasPending = record.state === "pending";
+    record.state = "cancelled";
+    if (promptOptimizations.get(record.scopeKey) === record) {
+      promptOptimizations.delete(record.scopeKey);
+    }
+    // 切换设备授权后不得携带新授权凭据取消旧设备的优化请求，仅本地丢弃。
+    if (wasPending && notifyServer && (!record.deviceId || record.deviceId === session?.device?.id)) {
+      void api("/api/action/cancelPromptOptimize", { requestId: record.id }, randomId()).catch(() => {});
+    }
+  }
+
+  function cancelPendingOptimization({ clearOptimized = false } = {}) {
+    const { scopeKey } = optimizationTarget();
+    if (!scopeKey) return;
+    const record = promptOptimizations.get(scopeKey);
+    if (!record) return;
+    if (record.state === "pending") {
+      cancelOptimizationRecord(record, { notifyServer: true });
+    } else if (clearOptimized) {
+      promptOptimizations.delete(scopeKey);
+    }
+  }
+
+  function inspectOptimizationRecord(record) {
+    if (!record || promptOptimizations.get(record.scopeKey) !== record || record.state !== "pending") {
+      return { valid: false, notifyServer: false };
+    }
+    if ((typeof pageLeaving === "boolean" && pageLeaving)
+        || session?.device?.id !== record.deviceId
+        || (record.ownerScope && currentAuthScope() !== record.ownerScope)) {
+      return { valid: false, notifyServer: false };
+    }
+    if (session?.capabilities?.promptOptimization !== true || session?.readOnly === true) {
+      return { valid: false, notifyServer: true };
+    }
+    const isNewDraft = record.draftKey.startsWith("$new:");
+    if (!isNewDraft && typeof threadDeleted === "function" && threadDeleted(record.draftKey)) {
+      return { valid: false, notifyServer: true };
+    }
+    const allMatchingHosts = findOptimizationHostsForScope(record.scopeKey, { requireVisible: false });
+    const visibleTrackedHosts = [];
+    const hiddenMatchingHosts = [];
+    for (const host of allMatchingHosts) {
+      const snap = host.readSnapshot();
+      const sameContent = promptOptimizationSignature(snap.text, snap.skills) === record.signature;
+      if (host.isPaneVisible()) {
+        if (sameContent) {
+          record.syncedHosts?.add?.(host);
+          if (snap.blocked) return { valid: false, notifyServer: true };
+          visibleTrackedHosts.push(host);
+        } else if (record.syncedHosts?.has?.(host)) {
+          // 曾经与本次优化草稿同步过的可见面板内容已变，说明用户主动编辑了待优化提示词。
+          return { valid: false, notifyServer: true };
+        }
+        // 未曾同步过本次优化草稿的另一可见面板（如主/侧同会话共存时陈旧的另一侧）不误取消当前优化。
+      } else if (sameContent) {
+        if (snap.blocked) return { valid: false, notifyServer: true };
+        hiddenMatchingHosts.push(host);
+      }
+      // 后台隐藏且 DOM 陈旧的面板绝不触发取消。
+    }
+    if (visibleTrackedHosts.length) {
+      return { valid: true, mode: "live", hosts: [...visibleTrackedHosts, ...hiddenMatchingHosts] };
+    }
+    // 原会话已不在任何可见面板中：先核对后台草稿或排队编辑草稿，确认未被其他入口改写/发送/删除后再安全写回；
+    // 若还存在保留原未改动 DOM 的隐藏侧边面板（如切到文件标签后未销毁的侧边会话），一并静默同步其 DOM。
+    if (record.queuedEditId) {
+      const edit = findQueuedEditRecord(record.draftKey, record.queuedEditId);
+      if (!edit || edit.state !== "editing" || edit.deviceId !== record.deviceId) {
+        return { valid: false, notifyServer: true };
+      }
+      if (promptOptimizationSignature(edit.text || "", edit.skills || []) !== record.signature) {
+        return { valid: false, notifyServer: true };
+      }
+      return { valid: true, mode: "queued-background", edit };
+    }
+    if (!isNewDraft) {
+      if (typeof threadReadOnly === "function" && threadReadOnly(record.draftKey)) {
+        return { valid: false, notifyServer: true };
+      }
+      if (typeof receiptForPayload === "function" && receiptForPayload({ threadId: record.draftKey })) {
+        return { valid: false, notifyServer: true };
+      }
+    }
+    if (typeof storedDraft !== "function" || typeof storeDraft !== "function") {
+      return { valid: false, notifyServer: false };
+    }
+    const saved = storedDraft(record.draftKey);
+    if (promptOptimizationSignature(saved.text || "", saved.skills || []) !== record.signature) {
+      return { valid: false, notifyServer: true };
+    }
+    if (hiddenMatchingHosts.length) {
+      return { valid: true, mode: "live", hosts: hiddenMatchingHosts };
+    }
+    return { valid: true, mode: "draft-background", saved };
+  }
+
+  function applyOptimizationResult(record, result) {
+    const check = inspectOptimizationRecord(record);
+    if (!check.valid) {
+      if (promptOptimizations.get(record.scopeKey) === record && record.state === "pending") {
+        cancelOptimizationRecord(record, { notifyServer: false });
+      }
+      syncOptimizationHosts(record.scopeKey);
+      return false;
+    }
+    const nextText = normalizePromptOptimizationText(result.text);
+    const tokenSuffix = result.totalTokens > 0 ? `。当前使用 ${tokenCount(result.totalTokens)} Token` : "";
+    if (check.mode === "live") {
+      const anyVisible = check.hosts.some(host => host.isVisible());
+      let nextSig = "";
+      for (const host of check.hosts) {
+        nextSig = host.writeOptimizationContent(nextText, null);
+      }
+      record.state = "optimized";
+      record.signature = nextSig || promptOptimizationSignature(nextText, record.originalSkills);
+      record.syncedHosts = new WeakSet(check.hosts);
+      prunePromptOptimizations();
+      for (const host of check.hosts) {
+        host.afterOptimizationApplied({ focus: host.isVisible() });
+      }
+      notice(anyVisible
+        ? `提示词已优化，再次点击可恢复原文${tokenSuffix}`
+        : `原会话提示词已优化，切回后可查看或恢复原文${tokenSuffix}`);
+      return true;
+    }
+    if (check.mode === "queued-background") {
+      const nextSkills = clampPromptOptimizationSkills(nextText, check.edit.skills || []);
+      check.edit.text = nextText;
+      check.edit.skills = nextSkills;
+      if (typeof persistQueuedEdits === "function") persistQueuedEdits();
+      if (typeof persistQueuedEditDraft === "function") {
+        void persistQueuedEditDraft(check.edit).catch(() => {});
+      }
+      record.state = "optimized";
+      record.signature = promptOptimizationSignature(nextText, nextSkills);
+      record.syncedHosts = new WeakSet();
+      prunePromptOptimizations();
+      notice(`原会话排队消息提示词已优化，切回后可查看或恢复原文${tokenSuffix}`);
+      return true;
+    }
+    const nextSkills = clampPromptOptimizationSkills(nextText, check.saved.skills || []);
+    const nextDraft = {
+      ...check.saved,
+      text: nextText,
+      skills: nextSkills,
+      ...(check.saved.goalMode ? { goalMode: randomId() } : {})
+    };
+    storeDraft(record.draftKey, nextDraft);
+    record.state = "optimized";
+    record.signature = promptOptimizationSignature(nextText, nextSkills);
+    record.syncedHosts = new WeakSet();
+    prunePromptOptimizations();
+    notice(`原会话提示词已优化，切回后可查看或恢复原文${tokenSuffix}`);
+    return true;
+  }
+
+  const optimizationHost = {
+    matchesScope: (scopeKey, { requireVisible = false } = {}) => !isDisposed() && !awaitingDraftRestore
+      && (!requireVisible || pane.visible !== false) && optimizationScope() === scopeKey,
+    readSnapshot: () => ({
+      text: promptPlainText(prompt),
+      skills: state.selectedSkills,
+      blocked: isOptimizationBlockedReadOnly() || state.sending || hasPendingReceipt()
+    }),
+    writeOptimizationContent: (nextText, nextSkills) => {
+      awaitingDraftRestore = false;
+      lastBoundDraftKey = currentKey() || "";
+      if (Array.isArray(nextSkills)) {
+        state.selectedSkills = nextSkills.map(s => ({ ...s }));
+      }
+      writePromptContent(prompt, nextText);
+      if (typeof onInputReset === "function") onInputReset();
+      rememberSessionDraft();
+      return promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills);
+    },
+    afterOptimizationApplied: ({ focus = false } = {}) => {
+      updateComposer();
+      // 仅当本面板为当前活动可见面板时才聚焦与设选区，绝不抢占其他面板焦点或改写其选区。
+      if (focus) focusPromptEndIfAllowed(true);
+    },
+    isPaneVisible: () => pane.visible !== false,
+    isVisible: () => pane.visible !== false
+      && (typeof document === "undefined" || !document.hidden)
+      && !prompt?.closest?.("[hidden],[inert]"),
+    syncButton: () => { if (!isDisposed()) updateOptimizationButton(); }
+  };
+  const unregisterOptimizationHost = registerPromptOptimizationHost(optimizationHost);
 
   function updateOptimizationButton() {
     if (!optimizeBtn) return;
     // 提示词优化独立于当前会话所属实例（含 Antigravity 会话的输入区），执行时统一派发至设置中选定的 Codex 或 Claude 实例。
     optimizeBtn.hidden = false;
     const supported = session?.capabilities?.promptOptimization === true;
-    const optScope = optimizationScope();
-    const sig = JSON.stringify([promptPlainText(prompt), state.selectedSkills]);
-    if (optimizing?.state === "optimized" && (optimizing.scope !== optScope || optimizing.signature !== sig)) {
-      optimizing = null;
+    const target = optimizationTarget();
+    let record = target.scopeKey ? promptOptimizations.get(target.scopeKey) || null : null;
+    if (record && (record.deviceId !== session?.device?.id
+        || (record.ownerScope && currentAuthScope() !== record.ownerScope))) {
+      // 切换设备授权后不得携带新授权凭据取消旧设备的优化请求，仅本地丢弃。
+      cancelOptimizationRecord(record, { notifyServer: false });
+      record = null;
     }
-    if (optimizing?.state === "pending"
-        && (optimizing.scope !== optScope || optimizing.bindingEpoch !== pane.bindingEpoch
-          || optimizing.deviceId !== session?.device?.id
-          || optimizing.signature !== sig || !supported || isReadOnly() || prompt.disabled
-          || state.sending || state.stopping || hasPendingReceipt())) {
-      cancelPendingOptimization();
+    if (record && pane.visible === false) {
+      // 后台隐藏的侧边标签可能保留未同步的陈旧 DOM，不得触发签名比对误取消主面板的优化任务。
+      record = null;
+    } else if (record && !awaitingDraftRestore) {
+      const sig = promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills);
+      if (record.signature === sig) {
+        record.syncedHosts?.add?.(optimizationHost);
+        if (record.state === "pending") {
+          const blocked = !supported || session?.readOnly === true || isOptimizationBlockedReadOnly()
+            || state.sending || hasPendingReceipt();
+          if (blocked) {
+            cancelOptimizationRecord(record, { notifyServer: true });
+            record = null;
+          }
+        }
+      } else if (record.syncedHosts?.has?.(optimizationHost)) {
+        if (record.state === "optimized") {
+          promptOptimizations.delete(record.scopeKey);
+          record = null;
+        } else if (record.state === "pending") {
+          cancelOptimizationRecord(record, { notifyServer: true });
+          record = null;
+        }
+      } else {
+        // 同会话共存但尚未与该记录同步过的另一面板，仅本地按 idle 展示，不误取消或清除对方面板的优化记录。
+        record = null;
+      }
     }
-    const loading = optimizing?.state === "pending";
-    const done = optimizing?.state === "optimized";
+    const loading = record?.state === "pending";
+    const done = record?.state === "optimized";
     const id = currentThreadId();
     const activity = id ? receiptActivityForThread(id) : (creatingNow() ? receiptActivityForThread(null) : null);
     optimizeBtn.dataset.state = loading ? "loading" : done ? "optimized" : "idle";
@@ -416,61 +700,103 @@ export function createSessionSendController({
 
   async function activateOptimization() {
     if (session?.capabilities?.promptOptimization !== true || isReadOnly() || optimizeBtn.disabled) return;
-    if (optimizing?.state === "pending") {
-      cancelPendingOptimization();
-      updateOptimizationButton();
-      return;
+    awaitingDraftRestore = false;
+    lastBoundDraftKey = currentKey() || "";
+    const target = optimizationTarget();
+    if (!target.scopeKey) return;
+    const existing = promptOptimizations.get(target.scopeKey) || null;
+    const currentSig = promptOptimizationSignature(promptPlainText(prompt), state.selectedSkills);
+    if (existing?.state === "pending") {
+      const isSynced = existing.signature === currentSig || existing.syncedHosts?.has?.(optimizationHost);
+      cancelOptimizationRecord(existing, { notifyServer: true });
+      syncOptimizationHosts(target.scopeKey);
+      if (isSynced) return;
     }
-    const optScope = optimizationScope();
-    if (optimizing?.state === "optimized" && optimizing.scope === optScope) {
-      const prev = optimizing;
-      optimizing = null;
-      state.selectedSkills = prev.originalSkills.map(s => ({ ...s }));
-      writePromptContent(prompt, prev.originalText);
-      if (typeof onInputReset === "function") onInputReset();
-      rememberSessionDraft();
-      updateComposer();
-      focusPromptEndIfAllowed(true);
-      return;
+    if (existing?.state === "optimized") {
+      if (existing.signature === currentSig) {
+        const prev = existing;
+        promptOptimizations.delete(target.scopeKey);
+        const matchingHosts = findOptimizationHostsForScope(target.scopeKey, { requireVisible: false })
+          .filter(host => {
+            const snap = host.readSnapshot();
+            return promptOptimizationSignature(snap.text, snap.skills) === prev.signature;
+          });
+        if (matchingHosts.length) {
+          for (const host of matchingHosts) {
+            host.writeOptimizationContent(prev.originalText, prev.originalSkills);
+          }
+          for (const host of matchingHosts) {
+            host.afterOptimizationApplied({ focus: host === optimizationHost });
+          }
+        } else {
+          state.selectedSkills = prev.originalSkills.map(s => ({ ...s }));
+          writePromptContent(prompt, prev.originalText);
+          if (typeof onInputReset === "function") onInputReset();
+          rememberSessionDraft();
+          updateComposer();
+          focusPromptEndIfAllowed(true);
+        }
+        return;
+      }
+      if (existing.syncedHosts?.has?.(optimizationHost)) {
+        promptOptimizations.delete(target.scopeKey);
+      }
     }
     const text = promptPlainText(prompt);
     if (!text.trim()) { notice("请先输入需要优化的提示词"); return; }
     if (Array.from(text).length > 100000) { notice("提示词过长，无法优化", true); return; }
+    // 发起优化前先落盘当前草稿，保证立刻切走会话时后台草稿已包含与本次优化签名一致的原文。
+    rememberSessionDraft();
     const requestId = randomId();
+    const normalizedOriginal = normalizePromptOptimizationText(text);
     const origSkills = state.selectedSkills.map(s => ({ ...s }));
     const record = {
       id: requestId,
-      scope: optScope,
-      bindingEpoch: pane.bindingEpoch,
+      scopeKey: target.scopeKey,
+      ownerScope: target.ownerScope,
       deviceId: session?.device?.id,
-      originalText: text,
+      draftKey: target.draftKey,
+      queuedEditId: target.queuedEditId,
+      originalText: normalizedOriginal,
       originalSkills: origSkills,
       state: "pending",
-      signature: JSON.stringify([text, state.selectedSkills])
+      signature: promptOptimizationSignature(normalizedOriginal, origSkills),
+      syncedHosts: new WeakSet([optimizationHost]),
+      cancel: options => cancelOptimizationRecord(record, options)
     };
-    optimizing = record;
-    updateOptimizationButton();
-    const isCurrent = () => isScopeValid() && optimizing === record && record.state === "pending"
-      && optimizationScope() === record.scope && pane.bindingEpoch === record.bindingEpoch
-      && session?.device?.id === record.deviceId
-      && record.signature === JSON.stringify([promptPlainText(prompt), state.selectedSkills]);
+    promptOptimizations.set(target.scopeKey, record);
+    syncOptimizationHosts(target.scopeKey);
+    const isStillActive = () => {
+      const check = inspectOptimizationRecord(record);
+      if (!check.valid) {
+        if (promptOptimizations.get(record.scopeKey) === record && record.state === "pending") {
+          cancelOptimizationRecord(record, { notifyServer: check.notifyServer });
+          syncOptimizationHosts(record.scopeKey);
+        }
+        return false;
+      }
+      return true;
+    };
+    if (!isStillActive()) return;
     try {
       const recentContext = recentOptimizationContext();
       let receipt = await api("/api/action/optimizePrompt", {
         input: text,
         ...(recentContext ? { recentContext } : {})
       }, requestId);
-      while (receipt?.state === "pending" && isCurrent()) {
+      while (receipt?.state === "pending" && isStillActive()) {
         await new Promise(resolve => setTimeout(resolve, 750));
-        if (isCurrent()) receipt = await api(`/api/receipts/${requestId}`);
+        if (isStillActive()) receipt = await api(`/api/receipts/${requestId}`);
       }
-      if (!isCurrent()) return;
+      if (!isStillActive()) return;
       if (receipt?.state !== "completed") {
         // 用户要求：首次未手动选择模型时直接打开设置弹窗让用户选择实例与模型，不改动当前输入草稿。
         if (receipt?.result?.errorCode === "model_required") {
           record.state = "idle";
-          if (optimizing === record) optimizing = null;
-          updateOptimizationButton();
+          if (promptOptimizations.get(record.scopeKey) === record) {
+            promptOptimizations.delete(record.scopeKey);
+          }
+          syncOptimizationHosts(record.scopeKey);
           if (canOpenPromptOptimizationSettingsNow()) {
             void openPromptOptimizationSettings({
               initialStatus: "请先选择提示词优化的会话实例和模型，保存后即可使用。"
@@ -483,43 +809,39 @@ export function createSessionSendController({
         throw new Error(receipt?.result?.message || "未能确认提示词优化请求，原输入未改动");
       }
       let result = receipt.result;
-      while (result?.state === "pending" && isCurrent()) {
+      while (result?.state === "pending" && isStillActive()) {
         await new Promise(resolve => setTimeout(resolve, 750));
-        if (isCurrent()) result = await api("/api/read/promptOptimization", { requestId });
+        if (isStillActive()) result = await api("/api/read/promptOptimization", { requestId });
       }
-      if (!isCurrent()) return;
+      if (!isStillActive()) return;
       if (result?.state === "cancelled") {
         record.state = "cancelled";
-        if (optimizing === record) optimizing = null;
-        updateOptimizationButton();
+        if (promptOptimizations.get(record.scopeKey) === record) {
+          promptOptimizations.delete(record.scopeKey);
+        }
+        syncOptimizationHosts(record.scopeKey);
         return;
       }
       const rewritten = typeof result?.text === "string" ? result.text.trim() : "";
       if (result?.state !== "completed" || !rewritten) {
         throw new Error(result?.message || "提示词优化失败，原输入未改动");
       }
-      writePromptContent(prompt, result.text);
-      if (typeof onInputReset === "function") onInputReset();
-      record.state = "optimized";
-      record.signature = JSON.stringify([promptPlainText(prompt), state.selectedSkills]);
-      rememberSessionDraft();
-      updateComposer();
-      // 仅当本面板为当前活动可见面板时才聚焦与设选区，绝不抢占其他面板焦点或改写其选区。
-      focusPromptEndIfAllowed(true);
-      notice(`提示词已优化，再次点击可恢复原文${result.totalTokens > 0 ? `。当前使用 ${tokenCount(result.totalTokens)} Token` : ""}`);
+      applyOptimizationResult(record, result);
     } catch (error) {
-      const stillCurrent = isCurrent();
-      if (optimizing === record) {
-        record.state = "cancelled";
-        optimizing = null;
-        if (!record.deviceId || record.deviceId === session?.device?.id) {
-          void api("/api/action/cancelPromptOptimize", { requestId }, randomId()).catch(() => {});
-        }
+      const check = inspectOptimizationRecord(record);
+      if (promptOptimizations.get(record.scopeKey) === record) {
+        cancelOptimizationRecord(record, { notifyServer: check.valid || check.notifyServer });
       }
-      if (stillCurrent) notice(error?.message || "提示词优化失败，原输入未改动", true);
+      if (check.valid) {
+        const msg = error?.message || "提示词优化失败，原输入未改动";
+        const isForeground = check.mode === "live" && check.hosts.some(host => host.isVisible());
+        notice(isForeground ? msg : `原会话提示词优化失败：${msg}`, true);
+      }
     } finally {
-      if (optimizing === record && record.state === "pending") optimizing = null;
-      if (!isDisposed()) updateOptimizationButton();
+      if (promptOptimizations.get(record.scopeKey) === record && record.state === "pending") {
+        promptOptimizations.delete(record.scopeKey);
+      }
+      syncOptimizationHosts(record.scopeKey);
     }
   }
 
@@ -1153,8 +1475,7 @@ export function createSessionSendController({
     state.sendingSubmission = submission;
     let sendDisplaySettled = false;
     let requestStarted = false;
-    if (optimizing?.state === "pending") cancelPendingOptimization();
-    else optimizing = null;
+    cancelPendingOptimization({ clearOptimized: true });
     updateComposer();
     timing?.setContext({
       action,
@@ -1478,8 +1799,15 @@ export function createSessionSendController({
     }
   }
 
-  function onRebind() {
-    cancelPendingOptimization();
+  function onRebind({ expectDraftRestore = true } = {}) {
+    // 切会话（rebind）或切换新建项目/实例（bumpBinding）后、restoreDraft() 执行前可能先触发
+    // setConnection() -> updateComposer()，且 startNewChat / 排队编辑强制重载会在 rebind 前后更新目标草稿或编辑态；
+    // 凡预期随后恢复草稿的重绑一律置 awaitingDraftRestore = true，防止旧 DOM 残留文本误取消目标草稿的优化任务。
+    // 仅 disconnect() / retireMissingEphemeralTranscript() 等不切草稿的 bumpBinding({ resetToken: false }) 传入 expectDraftRestore: false。
+    const nextKey = currentKey() || "";
+    if (expectDraftRestore || nextKey !== lastBoundDraftKey) {
+      awaitingDraftRestore = true;
+    }
     // 切换会话时清除旧会话遗留的局部 stopping 展示态；切回仍在停止的原会话时仍由按线程隔离的 receiptActivityForThread(id).stopping 保护。
     state.stopping = false;
     ownershipOp = null;
@@ -1487,7 +1815,8 @@ export function createSessionSendController({
   }
 
   function dispose() {
-    cancelPendingOptimization();
+    // 关闭侧边面板或卸载视图时不取消后台在途优化（删除会话与换授权由各自清理入口处理），仅注销面板宿主。
+    unregisterOptimizationHost();
   }
 
   return {

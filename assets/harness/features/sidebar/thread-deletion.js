@@ -16,6 +16,7 @@ import {
 } from "../approval-state.js";
 import { deleteDraft, failedInputRecoveries, persistQueuedEditDraft, persistQueuedEdits,
   persistSmallInputRecoveries, recoveryScope } from "../composer/drafts.js";
+import { cancelPromptOptimizationsForThread } from "../composer/prompt-optimization-state.js";
 import { compactionLocked, compactions, persistCompactions } from "../conversation/compaction.js";
 import { clearThreadInlineError } from "../conversation/history-state.js";
 import { removeLiveThreadStore } from "../conversation/live-store.js";
@@ -89,6 +90,8 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
   if (persistGoalComposerRecoveries() && removedGoalRecovery?.recoveryRef && recoveryScope)
     void recoveryStore.remove(recoveryScope, "pending", removedGoalRecovery.recoveryRef).catch(() => {});
   if (typeof cancelPaneOptimizationsForThread === "function") cancelPaneOptimizationsForThread(id);
+  // 后台未打开面板的会话也可能存在在途提示词优化，删除会话时统一按 threadId 取消并清理。
+  if (typeof cancelPromptOptimizationsForThread === "function") cancelPromptOptimizationsForThread(id);
   readMarkRequests.delete(id);
   const queuedEdit = queuedEdits.get(id);
   if (queuedEdit) {

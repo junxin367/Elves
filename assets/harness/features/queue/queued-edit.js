@@ -19,6 +19,7 @@ import {
   rememberQueuedMessageEdit, snapshotDraft
 } from "../composer/drafts.js";
 import { setSelectedEffort, setSelectedModel } from "../composer/options-state.js";
+import { cancelPromptOptimizationForScope, promptOptimizationScopeKey } from "../composer/prompt-optimization-state.js";
 import { focusPromptEditor, requestPromptEndFocus, resizeComposerInput } from "../composer/prompt-editor.js";
 import { renderSelectedSkills } from "../composer/selected-skills.js";
 import { setSelectedSkills } from "../composer/skill-catalog.js";
@@ -34,7 +35,7 @@ import {
   queuedEditAttachmentKeys, queuedEditById, queuedEditChain, queuedEditContainsMessage, queuedEdits,
   setEditingQueuedMessage, validQueuedMessageEdit
 } from "./state.js";
-import { isAntigravity, isClaude, queueCapability, threadReadOnly } from "../session/capabilities.js";
+import { isAntigravity, isClaude, privateInputScope, queueCapability, threadReadOnly } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { threadDeletionLocked } from "../sidebar/deletion-state.js";
 
@@ -380,6 +381,14 @@ export function finishQueuedMessageEdit(edit) {
     } else queuedEdits.delete(edit.threadId);
   } else {
     parent.previousEdit = previous;
+  }
+  if (edit.deviceId === session?.device?.id
+      && typeof cancelPromptOptimizationForScope === "function"
+      && typeof promptOptimizationScopeKey === "function") {
+    cancelPromptOptimizationForScope(promptOptimizationScopeKey(privateInputScope(session), edit.threadId, edit.editId), {
+      notifyServer: true,
+      clearOptimized: true
+    });
   }
   // 用户明确要求移除“排队消息已在其他操作中完成”冲突恢复提示，结束编辑后直接移除对应编辑恢复记录。
   void persistQueuedEditDraft(edit, true).catch(error => notice(error.message, true));

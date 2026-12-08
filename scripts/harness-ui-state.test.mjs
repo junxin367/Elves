@@ -15075,21 +15075,32 @@ function independentPromptOptimizationHarness(backend = "claude") {
     setAttribute(name, value) { this.attributes[name] = value; } };
   const prompt = { value: "请整理这段需求", disabled: false, focus() {} }, add = {};
   const calls = [], notices = [], attachments = [{ id: "fixture-image", src: "data:image/png;base64,AQID" }];
-  const h = { control, prompt, add, calls, notices, attachments,
+  const draftMap = new Map();
+  const queuedEditPersistCalls = [];
+  const h = { control, prompt, add, calls, notices, attachments, draftMap, queuedEditPersistCalls,
     respond: async () => ({ state: "completed", result: { state: "completed", text: "优化后的需求", totalTokens: 12 } }) };
   let sequence = 0;
+  const cloneDraft = value => value ? ({
+    text: value.text || "",
+    skills: Array.isArray(value.skills) ? value.skills.map(skill => ({ ...skill })) : [],
+    attachments: Array.isArray(value.attachments) ? value.attachments.map(item => ({ ...item })) : [],
+    quotes: Array.isArray(value.quotes) ? value.quotes.map(item => ({ ...item })) : [],
+    goalMode: value.goalMode || null,
+    scheduledAtMs: value.scheduledAtMs || null
+  }) : { text: "", skills: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null };
   const context = {
     backend, scope: `new:project:${backend}:fixture-a`, readOnly: false,
     session: { device: { id: "device-a" }, serviceConnected: false,
       capabilities: { promptOptimization: true } },
     connected: false, busy: false, stopping: false, pending: null, selectionVersion: 1,
-    editingQueuedMessage: null, selectedSkills: [{ name: "fixture-skill", path: "/fixtures/skill" }],
-    promptOptimizations: new Map(),
+    editingQueuedMessage: null, queuedEdits: new Map(),
+    selectedSkills: [{ name: "fixture-skill", path: "/fixtures/skill" }],
     turns: new Map([["turn", { items: [
       { type: "userMessage", text: "先前需求" }, { type: "agentMessage", text: "已有解释" },
     ] }]]),
     $: selector => selector === "#prompt" ? prompt : selector === "#composer-add" ? add : control,
     draftKey: () => context.scope, threadReadOnly: () => context.readOnly,
+    privateInputScope: s => (s?.device?.id ? `scope:${s.device.id}` : ""),
     isClaude: () => context.backend === "claude",
     currentThreadDisplay: () => ({ tokenUsage: null }), contextUsage: () => null,
     compactUsageDescription: () => "", compactCommandAvailable: () => false, compactContext() {},
@@ -15100,22 +15111,44 @@ function independentPromptOptimizationHarness(backend = "claude") {
     activePopup: null, renderPopup() {}, closePopup() {}, closeComposerMenus() {},
     currentModelId: () => context.backend === "claude" ? "claude-opus-5-5" : "gpt-fixture",
     randomId: () => `optimize-${++sequence}`, messageCopyText: item => item.text,
-    writePromptContent: (node, text) => { node.value = text; }, setPromptSelection() {}, rememberDraft() {},
+    writePromptContent: (node, text) => { node.value = text; }, setPromptSelection() {},
+    storedDraft: key => cloneDraft(draftMap.get(key)),
+    storeDraft: (key, draft) => { draftMap.set(key, cloneDraft(draft)); },
+    rememberDraft: () => {
+      if (context.editingQueuedMessage?.state === "editing") {
+        context.editingQueuedMessage.text = prompt.value;
+        context.editingQueuedMessage.skills = context.selectedSkills.map(skill => ({ ...skill }));
+        return;
+      }
+      if (!context.scope) return;
+      draftMap.set(context.scope, cloneDraft({
+        text: prompt.value,
+        skills: context.selectedSkills,
+        attachments: h.attachments
+      }));
+    },
+    persistQueuedEdits: () => { queuedEditPersistCalls.push("session"); },
+    persistQueuedEditDraft: async edit => { queuedEditPersistCalls.push(`idb:${edit?.editId || ""}`); },
     notice: (message, error = false) => notices.push({ message, error }), tokenCount: String,
     api: async (path, payload, id) => {
       calls.push({ path, payload: JSON.parse(JSON.stringify(payload)), id });
       if (path === "/api/action/cancelPromptOptimize") return { state: "completed", result: { state: "cancelled" } };
       assert.equal(path, "/api/action/optimizePrompt", "独立优化不能请求会话、模型目录或原生 CLI");
-      return h.respond();
+      return h.respond(payload, id);
     },
   };
   nodeVm.createContext(context);
   context.nativeConnectionVersion ??= 1;
+  const optStateSrc = remoteSource.moduleText("features/composer/prompt-optimization-state.js")
+    .replace(/^\s*export\s+/gm, "");
   nodeVm.runInContext(`(() => {
-    let optimizing = null;
+    ${optStateSrc}
+    let awaitingDraftRestore = false;
+    let lastBoundDraftKey = draftKey() || "";
     const prompt = $("#prompt"), optimizeBtn = $("#prompt-optimize"), addBtn = $("#composer-add");
     const capabilities = { allowCreating: true, queuedEdit: true, allowEdit: true, fullGoalControls: true };
     const pane = {
+      visible: true,
       get bindingEpoch() { return selectionVersion; },
       get state() { return { turns }; },
       isActiveThread: () => false,
@@ -15138,7 +15171,7 @@ function independentPromptOptimizationHarness(backend = "claude") {
     const activePaneInstanceId = () => "";
     const currentKey = () => draftKey(), isReadOnly = () => threadReadOnly(), isScopeValid = () => true, isDisposed = () => false;
     const hasPendingReceipt = () => Boolean(pending), promptPlainText = node => node?.value || "";
-    const rememberSessionDraft = () => rememberDraft(), focusPromptEndIfAllowed = () => true;
+    const rememberSessionDraft = () => rememberDraft(), focusPromptEndIfAllowed = () => { if (typeof testFocusHook === "function") testFocusHook(); return true; };
     const isAndroidContainer = () => false, matchMedia = () => ({ matches: false });
     const sessionInstanceEnabled = () => true, threadDeletionLocked = () => Boolean(deleting);
     const editingMessage = null, goalComposerIcon = () => ({}), triggerCompaction = () => compactContext();
@@ -15156,8 +15189,25 @@ function independentPromptOptimizationHarness(backend = "claude") {
     ${sourceSection("  function commandCapabilityContext() {", "  function compactEntryAvailable() {")}
     ${sourceSection("  function compactEntryVisible() {", "  function collectSlashEntries() {")}
     ${sourceSection("  function syncAddMenuOptions() {", "  addBtn.popupDirection =")}
+    globalThis.promptOptimizations = promptOptimizations;
+    globalThis.promptOptimizationHosts = promptOptimizationHosts;
+    globalThis.testPane = pane;
+    globalThis.cancelPromptOptimizationsForThread = cancelPromptOptimizationsForThread;
+    globalThis.clearPromptOptimizations = clearPromptOptimizations;
     globalThis.updatePromptOptimization = updateOptimizationButton;
     globalThis.activatePromptOptimization = activateOptimization;
+    globalThis.simulateRebind = ({ expectDraftRestore = true } = {}) => {
+      const nextKey = currentKey() || "";
+      if (expectDraftRestore || nextKey !== lastBoundDraftKey) awaitingDraftRestore = true;
+    };
+    globalThis.simulateRestoreDraft = (overrideKey = null) => {
+      const key = overrideKey || currentKey() || "";
+      awaitingDraftRestore = false;
+      lastBoundDraftKey = key;
+      const saved = storedDraft(key);
+      prompt.value = saved.text || "";
+      selectedSkills = (saved.skills || []).map(skill => ({ ...skill }));
+    };
     globalThis.renderComposerTools = () => {
       const prevCap = session?.capabilities?.scheduledMessages;
       if (typeof scheduledMessagesSupported === "function" && scheduledMessagesSupported() && session?.capabilities) {
@@ -15407,9 +15457,10 @@ test("Claude 与 Codex 均显示独立提示词优化，不依赖原生连接并
   }
 });
 
-test("Claude 独立优化取消、继续编辑或切换实例与授权后，迟到结果不能覆盖草稿", async () => {
+test("Claude 独立优化取消、继续编辑或切换实例与授权后，迟到结果不能覆盖新草稿，切换草稿仍写回原草稿", async () => {
   for (const change of ["cancel", "edit", "scope", "device", "skills"]) {
     const h = independentPromptOptimizationHarness(), { context, prompt } = h, response = deferred();
+    const originalScope = context.scope;
     h.respond = () => response.promise;
     const running = context.activatePromptOptimization();
     assert.equal(h.control.dataset.state, "loading");
@@ -15423,13 +15474,17 @@ test("Claude 独立优化取消、继续编辑或切换实例与授权后，迟�
     if (change === "skills") context.selectedSkills.push({ name: "new-skill", path: "/fixtures/new-skill" });
     context.updateComposer();
     const currentText = prompt.value, currentImages = JSON.stringify(h.attachments);
-    response.resolve({ state: "completed", result: { state: "completed", text: "已过期的优化结果" } });
+    response.resolve({ state: "completed", result: { state: "completed", text: "优化后的原草稿" } });
     await running;
     assert.equal(prompt.value, currentText, change);
     assert.equal(JSON.stringify(h.attachments), currentImages);
     assert.equal(h.calls.filter(call => call.path === "/api/action/optimizePrompt").length, 1);
     assert.equal(h.calls.filter(call => call.path === "/api/action/cancelPromptOptimize").length,
-      change === "device" ? 0 : 1, "新授权不能取消旧设备的请求");
+      (change === "device" || change === "scope") ? 0 : 1,
+      change === "scope" ? "切换草稿/实例不应取消原草稿的优化任务" : "新授权不能取消旧设备的请求");
+    if (change === "scope") {
+      assert.equal(h.draftMap.get(originalScope)?.text, "优化后的原草稿", "切离后原草稿的后台记录应正常替换为优化结果");
+    }
   }
   const failed = independentPromptOptimizationHarness();
   failed.respond = async () => ({ state: "completed", result: { state: "failed", message: "优化配置不可用" } });
@@ -15438,6 +15493,377 @@ test("Claude 独立优化取消、继续编辑或切换实例与授权后，迟�
   assert.equal(failed.notices.at(-1).error, true);
   assert.equal(failed.control.hidden, false);
   assert.equal(failed.control.disabled, false);
+});
+
+test("提示词优化跨会话替换回归：切走后台完成、切回前完成、重绑中间态、并发优化、排队编辑与删除/换授权清理", async () => {
+  // 1) 会话 A 触发优化 -> 切到会话 B -> 后台完成 -> B 不受影响 -> 切回 A 已有优化正文且保留“恢复原提示词”与原 Skill 偏移
+  {
+    const h = independentPromptOptimizationHarness("codex"), { context, prompt, control } = h;
+    context.scope = "thread-a";
+    prompt.value = "这是一段很长的原始提示词草稿";
+    context.selectedSkills = [{ name: "fixture-skill", path: "/fixtures/skill", _offset: 14 }];
+    const respA = deferred();
+    h.respond = () => respA.promise;
+
+    const taskA = context.activatePromptOptimization();
+    assert.equal(control.dataset.state, "loading");
+
+    // 切到会话 B（完整模拟 selectThread: rememberDraft -> rebind -> updateComposer -> restoreDraft -> updateComposer）
+    context.rememberDraft();
+    context.scope = "thread-b";
+    context.selectionVersion++;
+    context.simulateRebind();
+    context.updateComposer();
+    context.simulateRestoreDraft("thread-b");
+    prompt.value = "会话 B 正在写的消息";
+    context.rememberDraft();
+    context.updateComposer();
+    assert.equal(control.dataset.state, "idle", "会话 B 按钮应独立为 idle");
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 0, "切会话绝不能取消原优化");
+
+    // 优化在后台完成（且结果比原文短，测试 Skill 偏移钳位与签名一致）
+    respA.resolve({ state: "completed", result: { state: "completed", text: "精简优化稿", totalTokens: 88 } });
+    await taskA;
+    assert.equal(prompt.value, "会话 B 正在写的消息", "后台完成绝不能覆盖当前会话 B 的输入框");
+    assert.equal(h.draftMap.get("thread-a")?.text, "精简优化稿", "后台原会话草稿应已替换为优化结果");
+    assert.equal(h.draftMap.get("thread-a")?.skills?.[0]?._offset, 5, "后台写回后 Skill 偏移应钳位到新正文长度");
+
+    // 切回会话 A（先经历 rebind -> 中间帧 updateComposer -> restoreDraft -> updateComposer）
+    context.rememberDraft();
+    context.scope = "thread-a";
+    context.selectionVersion++;
+    context.simulateRebind();
+    context.updateComposer(); // 中间帧 DOM 仍是 B 的文本，不能清除 A 的 optimized 状态
+    context.simulateRestoreDraft("thread-a");
+    context.updateComposer();
+    assert.equal(prompt.value, "精简优化稿");
+    assert.equal(control.dataset.state, "optimized", "切回会话 A 后应保留淡绿色恢复原提示词状态");
+
+    // 再次点击恢复原提示词与原始 Skill 偏移
+    await context.activatePromptOptimization();
+    assert.equal(prompt.value, "这是一段很长的原始提示词草稿");
+    assert.equal(context.selectedSkills[0]._offset, 14, "恢复原文时应还原原始 Skill 偏移");
+    assert.equal(control.dataset.state, "idle");
+  }
+
+  // 2) 会话 A 触发优化 -> 切到 B -> 在完成前切回 A（bindingEpoch 递增 + 经历 rebind 中间帧）-> 完成后直接替换 A 前景编辑器
+  {
+    const h = independentPromptOptimizationHarness("claude"), { context, prompt, control } = h;
+    context.scope = "thread-a";
+    prompt.value = "待优化 A";
+    const respA = deferred();
+    h.respond = () => respA.promise;
+
+    const taskA = context.activatePromptOptimization();
+    // 切到 B
+    context.rememberDraft();
+    context.scope = "thread-b";
+    context.selectionVersion++;
+    context.simulateRebind();
+    context.simulateRestoreDraft("thread-b");
+    prompt.value = "会话 B 文本";
+    context.rememberDraft();
+    context.updateComposer();
+
+    // 在完成前切回 A（此时 bindingEpoch 已变，且中间帧 DOM 仍残留 "会话 B 文本"）
+    context.scope = "thread-a";
+    context.selectionVersion++;
+    context.simulateRebind();
+    context.updateComposer();
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 0,
+      "rebind 后 restoreDraft 前的中间帧不得把旧会话残留文本误判为用户改稿而取消优化");
+    context.simulateRestoreDraft("thread-a");
+    context.updateComposer();
+    assert.equal(control.dataset.state, "loading", "切回仍在优化中的会话 A 应继续显示 loading");
+
+    // 完成后直接替换当前前景编辑器
+    respA.resolve({ state: "completed", result: { state: "completed", text: "A 前景优化结果", totalTokens: 42 } });
+    await taskA;
+    assert.equal(prompt.value, "A 前景优化结果", "切回后即使 bindingEpoch 变更也必须正常替换前景编辑器");
+    assert.equal(control.dataset.state, "optimized");
+  }
+
+  // 3) 会话 A 与会话 B 并发发起提示词优化，各自互不干扰
+  {
+    const h = independentPromptOptimizationHarness("codex"), { context, prompt, control } = h;
+    const pendingByInput = new Map();
+    h.respond = payload => {
+      const d = deferred();
+      pendingByInput.set(payload.input, d);
+      return d.promise;
+    };
+
+    context.scope = "thread-a";
+    prompt.value = "原文 A";
+    const taskA = context.activatePromptOptimization();
+
+    context.rememberDraft();
+    context.scope = "thread-b";
+    context.selectionVersion++;
+    context.simulateRebind();
+    context.simulateRestoreDraft("thread-b");
+    prompt.value = "原文 B";
+    context.updateComposer();
+    const taskB = context.activatePromptOptimization();
+    assert.equal(control.dataset.state, "loading");
+
+    pendingByInput.get("原文 A").resolve({ state: "completed", result: { state: "completed", text: "优化 A" } });
+    await taskA;
+    assert.equal(h.draftMap.get("thread-a")?.text, "优化 A");
+    assert.equal(prompt.value, "原文 B", "A 完成不得影响正在优化中的 B");
+    assert.equal(control.dataset.state, "loading");
+
+    pendingByInput.get("原文 B").resolve({ state: "completed", result: { state: "completed", text: "优化 B" } });
+    await taskB;
+    assert.equal(prompt.value, "优化 B");
+    assert.equal(control.dataset.state, "optimized");
+  }
+
+  // 4) 排队消息编辑中触发优化 -> 切到其他会话 -> 后台完成写回 queuedEdits 并落盘 sessionStorage/IDB
+  {
+    const h = independentPromptOptimizationHarness("codex"), { context, prompt } = h;
+    context.scope = "thread-q";
+    const edit = {
+      threadId: "thread-q",
+      editId: "qedit-1",
+      deviceId: "device-a",
+      state: "editing",
+      text: "排队原稿",
+      skills: [{ name: "fixture-skill", path: "/fixtures/skill", _offset: 4 }]
+    };
+    context.queuedEdits.set("thread-q", edit);
+    context.editingQueuedMessage = edit;
+    prompt.value = "排队原稿";
+    context.selectedSkills = [{ name: "fixture-skill", path: "/fixtures/skill", _offset: 4 }];
+    h.draftMap.set("thread-q", { text: "普通草稿不应被覆盖", skills: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null });
+    const respQ = deferred();
+    h.respond = () => respQ.promise;
+
+    const taskQ = context.activatePromptOptimization();
+    // 切到会话 B
+    context.editingQueuedMessage = null;
+    context.scope = "thread-other";
+    context.selectionVersion++;
+    context.simulateRebind();
+    context.simulateRestoreDraft("thread-other");
+    prompt.value = "其他会话草稿";
+    context.updateComposer();
+
+    respQ.resolve({ state: "completed", result: { state: "completed", text: "优化后的排队消息" } });
+    await taskQ;
+    assert.equal(edit.text, "优化后的排队消息", "排队编辑优化完成后应写回对应 queuedEdit 记录");
+    assert.equal(h.draftMap.get("thread-q")?.text, "普通草稿不应被覆盖", "排队编辑优化不得覆盖普通草稿");
+    assert.equal(prompt.value, "其他会话草稿");
+    assert.ok(h.queuedEditPersistCalls.includes("session") && h.queuedEditPersistCalls.includes("idb:qedit-1"),
+      "后台排队编辑更新后应持久化到 sessionStorage 与 IndexedDB");
+  }
+
+  // 5) 删除后台会话取消在途优化并通知服务端；切换授权仅本地丢弃不发取消请求
+  {
+    const h = independentPromptOptimizationHarness("codex"), { context, prompt } = h;
+    context.scope = "thread-del";
+    prompt.value = "待删会话草稿";
+    const respDel = deferred();
+    h.respond = () => respDel.promise;
+    const taskDel = context.activatePromptOptimization();
+
+    context.rememberDraft();
+    context.scope = "thread-keep";
+    context.selectionVersion++;
+    context.simulateRebind();
+    context.simulateRestoreDraft("thread-keep");
+    context.updateComposer();
+
+    context.cancelPromptOptimizationsForThread("thread-del");
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 1,
+      "删除后台会话应主动取消该会话的在途优化");
+    respDel.resolve({ state: "completed", result: { state: "completed", text: "不应写回" } });
+    await taskDel;
+    assert.equal(h.draftMap.get("thread-del")?.text, "待删会话草稿");
+
+    // 换授权清空（notifyServer: false）
+    context.scope = "thread-auth";
+    prompt.value = "旧授权草稿";
+    const respAuth = deferred();
+    h.respond = () => respAuth.promise;
+    const taskAuth = context.activatePromptOptimization();
+    const cancelCountBefore = h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length;
+    context.clearPromptOptimizations({ notifyServer: false });
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, cancelCountBefore,
+      "切换授权清理不得携带新凭据发送 cancelPromptOptimize");
+    respAuth.resolve({ state: "completed", result: { state: "completed", text: "旧授权结果" } });
+    await taskAuth;
+    assert.equal(prompt.value, "旧授权草稿");
+  }
+
+  // 6) R1 回归（Bug 1）：新建页 startNewChat(proj-B) 先 rebind 再改 creationProject，随后 setConnection->updateComposer 早于 restoreDraft，不得误取消 proj-B 优化
+  {
+    const h = independentPromptOptimizationHarness("codex"), { context, prompt, control } = h;
+    context.scope = "$new:proj-B";
+    prompt.value = "项目 B 的新建草稿";
+    const respB = deferred();
+    h.respond = () => respB.promise;
+    const taskB = context.activatePromptOptimization();
+    assert.equal(control.dataset.state, "loading");
+
+    // 切到项目 A 的新建页
+    context.rememberDraft();
+    context.scope = "$new:proj-A";
+    context.selectionVersion++;
+    context.simulateRebind({ expectDraftRestore: true });
+    context.simulateRestoreDraft("$new:proj-A");
+    prompt.value = "项目 A 的草稿";
+    context.rememberDraft();
+    context.updateComposer();
+
+    // 模拟 startNewChat("proj-B") 真实时序：先 rebind（此时 currentKey 仍是 $new:proj-A），再改 scope 为 $new:proj-B，
+    // 接着 setConnection->updateComposer（此时 DOM 仍是项目 A 文本），最后 restoreDraft("$new:proj-B")
+    context.selectionVersion++;
+    context.simulateRebind({ expectDraftRestore: true });
+    context.scope = "$new:proj-B";
+    context.updateComposer();
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 0,
+      "startNewChat 先 rebind 后改项目时，中间帧 updateComposer 不得误取消目标项目的新建草稿优化");
+    context.simulateRestoreDraft("$new:proj-B");
+    context.updateComposer();
+    assert.equal(control.dataset.state, "loading");
+    respB.resolve({ state: "completed", result: { state: "completed", text: "项目 B 优化结果" } });
+    await taskB;
+    assert.equal(prompt.value, "项目 B 优化结果");
+    assert.equal(control.dataset.state, "optimized");
+  }
+
+  // 7) R1 回归（Bug 2）：排队编辑期间触发同会话 selectThread(id, { force: true })，先清 editingQueuedMessage 再同键 rebind，不得误取消普通草稿优化
+  {
+    const h = independentPromptOptimizationHarness("codex"), { context, prompt, control } = h;
+    context.scope = "thread-force";
+    prompt.value = "普通草稿待优化";
+    const respPlain = deferred();
+    h.respond = () => respPlain.promise;
+    const taskPlain = context.activatePromptOptimization();
+    assert.equal(control.dataset.state, "loading");
+
+    // 进入排队消息编辑态
+    context.rememberDraft();
+    const qEdit = { threadId: "thread-force", editId: "qe-force", deviceId: "device-a", state: "editing", text: "排队消息正文", skills: [] };
+    context.queuedEdits.set("thread-force", qEdit);
+    context.editingQueuedMessage = qEdit;
+    prompt.value = "排队消息正文";
+    context.updateComposer();
+
+    // 模拟 selectThread("thread-force", { force: true })：先清 editingQueuedMessage，再同键 rebind，
+    // 接着 setConnection->updateComposer（此时 DOM 仍是排队消息正文），最后 restoreDraft + restoreQueuedMessageEdit
+    context.editingQueuedMessage = null;
+    context.selectionVersion++;
+    context.simulateRebind({ expectDraftRestore: true });
+    context.updateComposer();
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 0,
+      "排队编辑中同会话 force 重载不得误取消该会话普通草稿的在途优化");
+    context.simulateRestoreDraft("thread-force");
+    context.editingQueuedMessage = qEdit;
+    prompt.value = qEdit.text;
+    context.updateComposer();
+
+    // 普通草稿优化完成后写回后台 storedDraft，不覆盖排队编辑
+    respPlain.resolve({ state: "completed", result: { state: "completed", text: "普通草稿已优化" } });
+    await taskPlain;
+    assert.equal(h.draftMap.get("thread-force")?.text, "普通草稿已优化");
+    assert.equal(prompt.value, "排队消息正文");
+  }
+
+  // 8) 非切草稿的 bumpBinding({ resetToken: false })（如 disconnect）不置 awaitingDraftRestore，后续真实改稿仍能正常取消优化
+  {
+    const h = independentPromptOptimizationHarness("codex"), { context, prompt } = h;
+    context.scope = "thread-disc";
+    prompt.value = "断线前草稿";
+    const respD = deferred();
+    h.respond = () => respD.promise;
+    const taskD = context.activatePromptOptimization();
+    context.selectionVersion++;
+    context.simulateRebind({ expectDraftRestore: false });
+    prompt.value = "用户真实修改了草稿";
+    context.updateComposer();
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 1,
+      "resetToken:false 的 bumpBinding 后用户真实编辑仍须取消在途优化");
+    respD.resolve({ state: "completed", result: { state: "completed", text: "迟到结果" } });
+    await taskD;
+    assert.equal(prompt.value, "用户真实修改了草稿");
+  }
+
+  // 9) R2 回归：主/侧双面板同会话共存（隐藏陈旧侧边标签不得自取消主面板优化；侧边发起后切到隐藏标签仍静默同步其 DOM 并在切回后显示优化态）
+  {
+    const h = independentPromptOptimizationHarness("codex"), { context, prompt, control } = h;
+    const optState = {
+      hosts: context.promptOptimizationHosts,
+      map: context.promptOptimizations
+    };
+    assert.ok(optState.hosts && optState.map);
+    context.scope = "side-shared-1";
+    prompt.value = "主面板新草稿";
+    // 模拟已缓存但被隐藏的同会话侧边面板（DOM 残留旧草稿）
+    let staleSideVisible = false;
+    let staleSideText = "侧边残留旧草稿";
+    let staleSideSyncs = 0;
+    const staleSideHost = {
+      matchesScope: (scopeKey, { requireVisible = false } = {}) => (!requireVisible || staleSideVisible)
+        && scopeKey === JSON.stringify(["scope:device-a", "side-shared-1", null]),
+      isPaneVisible: () => staleSideVisible,
+      isVisible: () => staleSideVisible,
+      readSnapshot: () => ({ text: staleSideText, skills: [], blocked: false }),
+      writeOptimizationContent: nextText => { staleSideText = nextText; return ""; },
+      afterOptimizationApplied: () => {},
+      syncButton: () => { staleSideSyncs++; }
+    };
+    optState.hosts.add(staleSideHost);
+
+    const respS = deferred();
+    h.respond = () => respS.promise;
+    const taskS = context.activatePromptOptimization();
+    assert.equal(control.dataset.state, "loading", "隐藏陈旧侧边面板不得导致主面板优化瞬间自取消");
+    assert.equal(staleSideSyncs, 0, "隐藏面板不应被 syncOptimizationHosts 触发被动重算");
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 0);
+
+    // 即使该陈旧侧边面板后续切回可见（仍持旧 DOM），也不得干扰主面板在途优化
+    staleSideVisible = true;
+    respS.resolve({ state: "completed", result: { state: "completed", text: "主面板优化完成稿", totalTokens: 20 } });
+    await taskS;
+    assert.equal(prompt.value, "主面板优化完成稿", "主面板应正常替换为优化结果");
+    assert.equal(staleSideText, "侧边残留旧草稿", "未同步的陈旧侧边面板不得被意外覆写");
+    assert.equal(control.dataset.state, "optimized");
+    optState.hosts.delete(staleSideHost);
+
+    // 反向场景：侧边面板发起优化后切到文件标签（仅隐藏未销毁），优化完成应同步更新其隐藏 DOM 且不抢焦
+    context.scope = "side-hidden-2";
+    prompt.value = "侧边原稿";
+    let focusCount = 0;
+    const origPane = context.testPane;
+    context.testFocusHook = () => { focusCount++; };
+    const respH = deferred();
+    h.respond = () => respH.promise;
+    const taskH = context.activatePromptOptimization();
+    assert.equal(control.dataset.state, "loading");
+    origPane.visible = false;
+    context.updateComposer();
+    assert.equal(h.calls.filter(c => c.path === "/api/action/cancelPromptOptimize").length, 0, "隐藏侧边标签不得取消优化");
+    respH.resolve({ state: "completed", result: { state: "completed", text: "侧边优化完成稿", totalTokens: 15 } });
+    await taskH;
+    assert.equal(prompt.value, "侧边优化完成稿", "隐藏但仍保留原草稿 DOM 的侧边面板应在完成时同步更新");
+    assert.equal(h.draftMap.get("side-hidden-2")?.text, "侧边优化完成稿");
+    assert.equal(focusCount, 0, "隐藏面板更新绝不能抢焦");
+    origPane.visible = true;
+    context.updateComposer();
+    assert.equal(control.dataset.state, "optimized", "切回侧边标签后应立即呈现淡绿色恢复原提示词态");
+  }
+
+  // 静态契约核对：conversation-pane.js 区分 rebind/bumpBinding(resetToken) 的 expectDraftRestore，queued-edit.js 与 draft-restore.js 同步清理优化态
+  assert.match(remoteSource.moduleText("features/conversation/conversation-pane.js"),
+    /composerController\?\.onRebind\?\.\(\{\s*expectDraftRestore:\s*resetToken !== false\s*\}\)/);
+  assert.match(remoteSource.moduleText("features/composer/session-send-controller.js"),
+    /function onRebind\(\{\s*expectDraftRestore = true\s*\} = \{\}\)/);
+  assert.match(remoteSource.moduleText("features/queue/queued-edit.js"),
+    /cancelPromptOptimizationForScope\(promptOptimizationScopeKey\(privateInputScope\(session\), edit\.threadId, edit\.editId\)/);
+  assert.match(remoteSource.moduleText("features/composer/draft-restore.js"),
+    /clearPromptOptimizations\(\{\s*notifyServer:\s*false\s*\}\)/);
 });
 
 function mermaidRootsHarness() {
@@ -37155,18 +37581,20 @@ test("审查回归（运行时）：ui/button 静态图文防丢字、权限 ari
       throw new Error(`unexpected api path: ${path}`);
     },
   });
+  const promptOptStateSrc = remoteSource.moduleText("features/composer/prompt-optimization-state.js");
   wiredVm.runInContext(
-    [buttonSrc, dialogSrc, switchSrc, inputSrc, stateBlockSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, promptOptSrc].map(stripModule).join("\n")
+    [buttonSrc, dialogSrc, switchSrc, inputSrc, stateBlockSrc, menuPartsSrc, positionSrc, popupSrc, selectSrc, promptOptSrc, promptOptStateSrc].map(stripModule).join("\n")
     + `\n(() => {
-      let optimizing = null;
+      let awaitingDraftRestore = false;
+      let lastBoundDraftKey = draftKey() || "";
       const prompt = $("#prompt"), optimizeBtn = $("#prompt-optimize");
       const capabilities = { queuedEdit: false };
-      const pane = { get bindingEpoch() { return selectionVersion; }, get state() { return { turns }; } };
+      const pane = { visible: true, get bindingEpoch() { return selectionVersion; }, get state() { return { turns }; } };
       const state = { get selectedSkills() { return selectedSkills; }, set selectedSkills(v) { setSelectedSkills(v); }, sending: false, stopping: false };
       const currentKey = () => draftKey(), isReadOnly = () => threadReadOnly(), isScopeValid = () => true, isDisposed = () => false;
       const currentThreadId = () => null, creatingNow = () => false, receiptActivityForThread = () => null;
       const hasPendingReceipt = () => Boolean(pending), promptPlainText = node => node?.value || "";
-      const rememberSessionDraft = () => rememberDraft(), focusPromptEndIfAllowed = () => true;
+      const rememberSessionDraft = () => rememberDraft(), focusPromptEndIfAllowed = () => { if (typeof testFocusHook === "function") testFocusHook(); return true; };
       ${sourceSection("function canOpenPromptOptimizationSettingsNow() {", "function createSessionSendController(")}
       ${sourceSection("  // ---- 提示词优化 ----", "  optimizeBtn.onclick =")}
       globalThis.activatePromptOptimization = activateOptimization;

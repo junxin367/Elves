@@ -150,6 +150,17 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       || (t?.ephemeral !== false && isSideThreadExpired(t))
       || isThreadOwnedElsewhere(t) || threadReadOnly(id);
   };
+  // 提示词优化的只读拦截排除侧边面板尚未完成首次加载的短暂 (fixedThread && !t) 态，
+  // 避免重开侧边会话标签时把后台仍在执行的优化误判为只读取消。
+  const isOptimizationReadOnly = () => {
+    if (isCreating()) return !session || session.readOnly === true || threadReadOnly("");
+    const id = getThreadId();
+    if (!id) return !session || threadReadOnly("");
+    const t = activeThread();
+    return isMissing() || t?.sideThreadClosed === true
+      || (t?.ephemeral !== false && isSideThreadExpired(t))
+      || isThreadOwnedElsewhere(t) || threadReadOnly(id);
+  };
   const isReadOnly = () => !connected || isPromptReadOnly();
   const isComposerReady = () => {
     if (disposed || !pane.visible || document.hidden || pageLeaving || isMissing() || isPromptReadOnly()) return false;
@@ -625,6 +636,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     isDisposed,
     isScopeValid,
     isReadOnly,
+    isOptimizationReadOnly,
     activeThread,
     activePaneBackend,
     activePaneInstanceId,
@@ -1874,7 +1886,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       menuController.resetSlashSuppression();
       menuController.closeMenus();
       resetApprovalPanelState(approvalArea, { notify: true });
-      sendController.onRebind();
+      sendController.onRebind(options);
       auxController.onRebind();
     },
     onThreadLoaded: () => {

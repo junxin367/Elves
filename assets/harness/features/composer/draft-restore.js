@@ -32,6 +32,9 @@ import {
 } from "./options-state.js";
 import { resizeComposerInput } from "./prompt-editor.js";
 import { promptOptimizationSettingsDialog } from "./prompt-optimization.js";
+import {
+  cancelPromptOptimizationForScope, clearPromptOptimizations, promptOptimizationScopeKey
+} from "./prompt-optimization-state.js";
 import { renderSelectedSkills } from "./selected-skills.js";
 import { clearPendingFeedbackTimer } from "./send-state.js";
 import { setSelectedSkills } from "./skill-catalog.js";
@@ -57,6 +60,8 @@ import {
 
 export function clearPrivateInputs({ persisted = true } = {}) {
   promptOptimizationSettingsDialog?.close();
+  // 切换授权或登出时仅本地丢弃所有待完成与已完成的提示词优化记录，不得携带新凭据取消旧设备请求。
+  if (typeof clearPromptOptimizations === "function") clearPromptOptimizations({ notifyServer: false });
   resetComposerMetrics();
   clearPendingFeedbackTimer();
   let previousScope = recoveryScope || privateInputScope(session);
@@ -339,7 +344,15 @@ export function clearSubmittedDraft(payload, current = true) {
   if (current && getMainPaneAttachments()?.isLoading?.() === true) return;
   // 新建会话清理前先固定当前编辑器快照；显式权限属于匹配字段，deleteDraft 会同步删除权限选择。
   const currentDraft = current ? snapshotDraft() : null;
-  if (matchingDraft(storedDraft(key), payload)) deleteDraft(key);
+  if (matchingDraft(storedDraft(key), payload)) {
+    deleteDraft(key);
+    if (typeof cancelPromptOptimizationForScope === "function" && typeof promptOptimizationScopeKey === "function") {
+      cancelPromptOptimizationForScope(promptOptimizationScopeKey(privateInputScope(session), key, null), {
+        notifyServer: true,
+        clearOptimized: true
+      });
+    }
+  }
   if (currentDraft && matchingDraft(currentDraft, payload)) {
     const composer = typeof getMainPaneComposer === "function" ? getMainPaneComposer() : null;
     if (composer && typeof composer.clearSubmittedInput === "function") {

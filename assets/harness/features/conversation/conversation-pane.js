@@ -1333,7 +1333,7 @@ export function createSessionPanel({
     if (released.lease && released.lease.threadId !== nextThreadId && released.remaining === 0) {
       pruneLiveThreadStores(released.lease.scope, nextThreadId || null);
     }
-    composerController?.onRebind?.();
+    composerController?.onRebind?.({ expectDraftRestore: true });
     return {
       bindingEpoch: state.bindingEpoch,
       bindingToken: state.bindingToken,
@@ -1347,7 +1347,7 @@ export function createSessionPanel({
     state.bindingEpoch += 1;
     if (resetToken) state.bindingToken = randomId();
     root.dataset.bindingEpoch = String(state.bindingEpoch);
-    composerController?.onRebind?.();
+    composerController?.onRebind?.({ expectDraftRestore: resetToken !== false });
     return { bindingEpoch: state.bindingEpoch, bindingToken: state.bindingToken };
   }
 
@@ -1371,7 +1371,7 @@ export function createSessionPanel({
     root.dataset.threadId = "";
     root.dataset.bindingEpoch = String(state.bindingEpoch);
     if (released.lease && released.remaining === 0) pruneLiveThreadStores(released.lease.scope);
-    composerController?.onRebind?.();
+    composerController?.onRebind?.({ expectDraftRestore: true });
     return { bindingEpoch: state.bindingEpoch, bindingToken: state.bindingToken, threadId: "" };
   }
 
