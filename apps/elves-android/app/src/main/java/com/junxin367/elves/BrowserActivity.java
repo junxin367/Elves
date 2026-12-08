@@ -27,8 +27,11 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.animation.Interpolator;
+import android.view.animation.PathInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.HttpAuthHandler;
@@ -66,6 +69,22 @@ import java.util.Set;
 /** Browser chrome is native; pages receive no native bridge unless recording is explicitly enabled. */
 public final class BrowserActivity extends Activity implements BrowserSession.Listener {
     private static final int MAX_CLIPBOARD_CHARS = 131_072;
+    // 用户要求为内置浏览器的「更多」抽屉、搜索输入层、二级内页（书签历史/网络/设置/账号密码）及内页分段切换补充平滑过渡动效；
+    // 仅使用 GPU 合成属性（alpha / translationX / translationY）避免布局重排，严格遵循系统 ValueAnimator.areAnimatorsEnabled() 降级。
+    private static final Interpolator ANIM_ENTER = new PathInterpolator(0.2f, 0f, 0f, 1f);
+    private static final Interpolator ANIM_EXIT = new PathInterpolator(0.35f, 0f, 1f, 1f);
+    private static final long SHEET_ENTER_MS = 240L;
+    private static final long SHEET_EXIT_MS = 190L;
+    private static final long SHEET_BACKDROP_ENTER_MS = 200L;
+    private static final long SHEET_BACKDROP_EXIT_MS = 170L;
+    private static final long ADDRESS_ENTER_MS = 200L;
+    private static final long ADDRESS_EXIT_MS = 160L;
+    private static final long PAGE_ENTER_MS = 230L;
+    private static final long PAGE_EXIT_MS = 200L;
+    private static final long CHROME_FADE_MS = 180L;
+    private static final long SEGMENT_SWITCH_MS = 160L;
+
+    private enum RenderedSurface { HOME, WEB, LIBRARY, DIAGNOSTICS, SETTINGS, CREDENTIALS }
 
     private int background, foreground, muted, line, surface, accent;
     private int cardColor, accentTextColor, accentSoftColor, okFg, okBg, errFg, errBg, errSolid, errBoxBg, errBoxLine, neutralBg;
@@ -130,6 +149,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
 
     // 底部工具抽屉 (Bottom Sheet，首页与网页态共用，原 4 宫格扩展为一行 5 个加入网络)
     private FrameLayout sheetOverlay, sheetFrame;
+    private View sheetBackdrop;
     private ScrollView sheetScroll;
     private LinearLayout sheetUrlCard, sheetTilesGrid;
     private TextView sheetTitleView, sheetUrlView, sheetUaCurrentView;
@@ -152,6 +172,15 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private String lastCredentialsQuery = "";
     private String lastCredentialError = "";
     private final List<ValueAnimator> activeBodyAnimators = new ArrayList<>();
+    private RenderedSurface activeSurface;
+    private int activeSurfaceDepth;
+    private View animatingOutPage;
+    private int pageAnimToken;
+    private boolean sheetVisibleState;
+    private int sheetAnimToken;
+    private ViewTreeObserver.OnPreDrawListener pendingSheetPreDraw;
+    private boolean addressVisibleState;
+    private int addressAnimToken;
 
     private BrowserSession session, attachedSession;
     private IBinder authority;
@@ -597,12 +626,16 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         seg.setPadding(dp(3), dp(3), dp(3), dp(3));
         seg.setBackground(rounded(surface, line, 10));
         libraryBookmarksTab = segButton("书签", () -> {
+            boolean changed = uiState.isLibraryShowingHistory();
             uiState.setLibraryShowingHistory(false);
             renderLibraryList();
+            if (changed) animateDirectionalReveal(libraryListBody, -1);
         });
         libraryHistoryTab = segButton("历史", () -> {
+            boolean changed = !uiState.isLibraryShowingHistory();
             uiState.setLibraryShowingHistory(true);
             renderLibraryList();
+            if (changed) animateDirectionalReveal(libraryListBody, 1);
         });
         seg.addView(libraryBookmarksTab, new LinearLayout.LayoutParams(0, -2, 1));
         seg.addView(libraryHistoryTab, new LinearLayout.LayoutParams(0, -2, 1));
@@ -800,8 +833,10 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private void addDiagnosticsChip(LinearLayout container, String label, String category, boolean highlightError) {
         boolean selected = diagnosticsCategory.equals(category);
         Button chip = textButton(label, () -> {
+            boolean changed = !diagnosticsCategory.equals(category);
             diagnosticsCategory = category;
             renderDiagnosticsPage();
+            if (changed) animateSubtleFadeIn(diagnosticsListBody, SEGMENT_SWITCH_MS);
         });
         chip.setTextSize(fontSize * 0.78f);
         chip.setTextColor(selected ? onAccent() : highlightError ? errFg : muted);
@@ -1085,6 +1120,9 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             body.setLayoutParams(current);
             return;
         }
+        showing.animate().cancel();
+        showing.setAlpha(0.25f);
+        showing.animate().alpha(1f).setDuration(CHROME_FADE_MS).setInterpolator(ANIM_ENTER).start();
         showing.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
         int target = showing.getMeasuredHeight();
@@ -1291,6 +1329,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             final String label = labels[i];
             Button btn = textButton(label, () -> {
                 if (!ready || session == null) return;
+                if (closeSheetOnPick && !sheetVisibleState) return;
                 if (closeSheetOnPick) closeBottomSheet();
                 try {
                     session.saveUserAgentMode(mode, () -> {
@@ -1972,10 +2011,16 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
 
     // ================= 9. 底部工具抽屉 (Bottom Sheet) =================
     private FrameLayout buildBottomSheet() {
-        FrameLayout backdrop = new FrameLayout(this);
-        backdrop.setBackgroundColor(Color.argb(122, 0, 0, 0));
-        backdrop.setVisibility(View.GONE);
-        backdrop.setOnClickListener(v -> closeBottomSheet());
+        // 拆分为独立背景遮罩 sheetBackdrop 与实体抽屉 sheetFrame，实现遮罩淡入淡出与抽屉滑入滑出解耦，避免底色透视闪烁。
+        FrameLayout container = new FrameLayout(this);
+        container.setVisibility(View.GONE);
+
+        sheetBackdrop = new View(this);
+        sheetBackdrop.setBackgroundColor(Color.argb(122, 0, 0, 0));
+        sheetBackdrop.setOnClickListener(v -> {
+            if (sheetVisibleState) closeBottomSheet();
+        });
+        container.addView(sheetBackdrop, new FrameLayout.LayoutParams(-1, -1));
 
         sheetFrame = new FrameLayout(this);
         GradientDrawable sheetBg = new GradientDrawable();
@@ -2022,6 +2067,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         LinearLayout.LayoutParams copyUrlLp = new LinearLayout.LayoutParams(-2, -2);
         copyUrlLp.leftMargin = dp(8);
         sheetUrlCard.addView(miniActionButton(R.drawable.browser_copy, "复制", () -> {
+            if (!sheetVisibleState) return;
             if (session != null && !session.url.isEmpty()) {
                 copyToClipboard("网页链接", session.url, false, "已复制当前链接");
                 closeBottomSheet();
@@ -2097,8 +2143,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
 
         FrameLayout.LayoutParams sLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
         sLp.topMargin = dp(48);
-        backdrop.addView(sheetFrame, sLp);
-        return backdrop;
+        container.addView(sheetFrame, sLp);
+        return container;
     }
 
     private void closeBottomSheet() {
@@ -2111,7 +2157,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         tile.setPadding(dp(2), dp(11), dp(2), dp(11));
         tile.setBackground(rippleRounded(cardColor, line, 12));
         tile.setOnClickListener(v -> {
-            if (!v.isEnabled()) return;
+            if (!v.isEnabled() || !sheetVisibleState) return;
             haptics.perform(v, "haptic-click");
             action.run();
         });
@@ -2142,6 +2188,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         btn.setPadding(dp(8), dp(8), dp(8), dp(8));
         btn.setBackground(rippleRounded(cardColor, line, 10));
         btn.setOnClickListener(v -> {
+            if (!sheetVisibleState) return;
             haptics.perform(v, "haptic-click");
             action.run();
         });
@@ -2359,6 +2406,11 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         boolean home = session == null || session.home;
         BrowserUiState.Projection viewState = uiState.project(home);
 
+        boolean prevHomeHeaderVisible = homeHeader.getVisibility() == View.VISIBLE;
+        boolean prevSubHeaderVisible = subHeader.getVisibility() == View.VISIBLE;
+        boolean prevBottomChromeVisible = bottomChrome.getVisibility() == View.VISIBLE;
+        String prevSubTitle = subHeading.getText() == null ? "" : subHeading.getText().toString();
+
         // 顶栏策略：首页显示轻顶栏，二级页显示标准返回顶栏，网页浏览态隐藏顶栏释放 +50dp 空间
         homeHeader.setVisibility(viewState.showHomeHeader() ? View.VISIBLE : View.GONE);
         subHeader.setVisibility(viewState.showSubHeader() ? View.VISIBLE : View.GONE);
@@ -2369,13 +2421,10 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             subClearButton.setEnabled(ready && viewState.showSubClear());
         }
 
-        // 页面互斥显示（由单一 Projection 双向驱动 VISIBLE/GONE）
-        homePage.setVisibility(viewState.showHome() ? View.VISIBLE : View.GONE);
-        webContainer.setVisibility(viewState.showWeb() ? View.VISIBLE : View.GONE);
-        libraryPage.setVisibility(viewState.showLibraryPage() ? View.VISIBLE : View.GONE);
-        diagnosticsPage.setVisibility(viewState.showDiagnosticsPage() ? View.VISIBLE : View.GONE);
-        settingsPage.setVisibility(viewState.showSettingsPage() ? View.VISIBLE : View.GONE);
-        credentialsPage.setVisibility(viewState.showCredentialsPage() ? View.VISIBLE : View.GONE);
+        // 页面互斥显示与层级过渡动效（首次冷渲染直接就位，后续按层级方向平滑切换并保护活跃退场动画不被高频进度回调打断）
+        RenderedSurface nextSurface = resolveRenderedSurface(viewState);
+        int nextDepth = resolveSurfaceDepth(nextSurface);
+        int transitionDirection = syncPageSurface(nextSurface, nextDepth);
 
         // 进度条仅网页加载中显示
         boolean loadingWeb = ready && viewState.showWeb() && session != null && session.progress < 100;
@@ -2386,6 +2435,30 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         bottomChrome.setVisibility(viewState.showBottomChrome() ? View.VISIBLE : View.GONE);
         webBottomBar.setVisibility(viewState.showWebBottomBar() ? View.VISIBLE : View.GONE);
         appNavBar.setVisibility(viewState.showAppNavBar() ? View.VISIBLE : View.GONE);
+        if (transitionDirection != 0 && ValueAnimator.areAnimatorsEnabled()) {
+            if (viewState.showSubHeader()) {
+                if (!prevSubHeaderVisible) {
+                    animateSubtleFadeIn(subHeader, CHROME_FADE_MS);
+                    animateHeaderTitleShift(subHeading, transitionDirection);
+                } else if (!prevSubTitle.equals(viewState.subTitle())) {
+                    animateHeaderTitleShift(subHeading, transitionDirection);
+                }
+            }
+            if (viewState.showHomeHeader() && !prevHomeHeaderVisible) {
+                animateSubtleFadeIn(homeHeader, CHROME_FADE_MS);
+            }
+            if (viewState.showBottomChrome() && !prevBottomChromeVisible) {
+                bottomChrome.animate().cancel();
+                bottomChrome.setAlpha(0f);
+                bottomChrome.setTranslationY(dp(10));
+                bottomChrome.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(CHROME_FADE_MS)
+                    .setInterpolator(ANIM_ENTER)
+                    .start();
+            }
+        }
         applySystemBars(viewState.navBarUsesSurface() ? surface : background);
         applyWindowInsets();
 
@@ -2448,19 +2521,431 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         }
         if (viewState.showSettingsPage()) renderSettings();
 
-        // 全屏浮层双向投影：无论由哪条路径关闭浮层，render() 均确保视图可见性与状态严格一致。
-        if (addressOverlay != null) {
-            addressOverlay.setVisibility(viewState.showAddressOverlay() ? View.VISIBLE : View.GONE);
-        }
-        if (sheetOverlay != null) {
-            if (viewState.showSheetOverlay() && session != null) {
-                boolean opening = sheetOverlay.getVisibility() != View.VISIBLE;
-                renderBottomSheetContent();
-                sheetOverlay.setVisibility(View.VISIBLE);
-                if (opening && sheetScroll != null) sheetScroll.scrollTo(0, 0);
-            } else {
-                sheetOverlay.setVisibility(View.GONE);
+        // 全屏浮层双向投影与过渡动效：无论由哪条路径开关浮层，均按状态平滑入场/退场并确保终止态一致。
+        syncAddressOverlayVisibility(viewState.showAddressOverlay());
+        boolean showSheet = viewState.showSheetOverlay() && session != null;
+        if (showSheet) renderBottomSheetContent();
+        syncBottomSheetVisibility(showSheet);
+    }
+
+    private RenderedSurface resolveRenderedSurface(BrowserUiState.Projection viewState) {
+        if (viewState.showLibraryPage()) return RenderedSurface.LIBRARY;
+        if (viewState.showDiagnosticsPage()) return RenderedSurface.DIAGNOSTICS;
+        if (viewState.showSettingsPage()) return RenderedSurface.SETTINGS;
+        if (viewState.showCredentialsPage()) return RenderedSurface.CREDENTIALS;
+        if (viewState.showWeb()) return RenderedSurface.WEB;
+        return RenderedSurface.HOME;
+    }
+
+    private int resolveSurfaceDepth(RenderedSurface surfaceKey) {
+        return switch (surfaceKey) {
+            case HOME, WEB -> 0;
+            case LIBRARY, DIAGNOSTICS, SETTINGS -> 1;
+            case CREDENTIALS -> uiState.isReturnToSettingsFromCredentials() ? 2 : 1;
+        };
+    }
+
+    private View viewForSurface(RenderedSurface surfaceKey) {
+        if (surfaceKey == null) return null;
+        return switch (surfaceKey) {
+            case HOME -> homePage;
+            case WEB -> webContainer;
+            case LIBRARY -> libraryPage;
+            case DIAGNOSTICS -> diagnosticsPage;
+            case SETTINGS -> settingsPage;
+            case CREDENTIALS -> credentialsPage;
+        };
+    }
+
+    private View[] allPageViews() {
+        return new View[]{homePage, webContainer, libraryPage, diagnosticsPage, settingsPage, credentialsPage};
+    }
+
+    // 返回页面切换方向：+1 前进推入，-1 返回退回，0 无页面切换（含首次冷渲染或同页刷新）。
+    private int syncPageSurface(RenderedSurface nextSurface, int nextDepth) {
+        View incoming = viewForSurface(nextSurface);
+        if (activeSurface == null) {
+            activeSurface = nextSurface;
+            activeSurfaceDepth = nextDepth;
+            animatingOutPage = null;
+            for (View page : allPageViews()) {
+                if (page == null) continue;
+                page.animate().cancel();
+                page.setAlpha(1f);
+                page.setTranslationX(0f);
+                page.setVisibility(page == incoming ? View.VISIBLE : View.GONE);
             }
+            if (errorOverlay != null) errorOverlay.bringToFront();
+            return 0;
+        }
+        if (activeSurface == nextSurface) {
+            activeSurfaceDepth = nextDepth;
+            for (View page : allPageViews()) {
+                if (page == null) continue;
+                if (page == incoming) {
+                    if (page.getVisibility() != View.VISIBLE) page.setVisibility(View.VISIBLE);
+                } else if (page != animatingOutPage) {
+                    page.setVisibility(View.GONE);
+                }
+            }
+            return 0;
+        }
+
+        RenderedSurface prevSurface = activeSurface;
+        int prevDepth = activeSurfaceDepth;
+        activeSurface = nextSurface;
+        activeSurfaceDepth = nextDepth;
+
+        int direction;
+        if (nextDepth > prevDepth) direction = 1;
+        else if (nextDepth < prevDepth) direction = -1;
+        else if (prevSurface == RenderedSurface.HOME && nextSurface == RenderedSurface.WEB) direction = 1;
+        else if (prevSurface == RenderedSurface.WEB && nextSurface == RenderedSurface.HOME) direction = -1;
+        else direction = 1;
+
+        View outgoing = viewForSurface(prevSurface);
+        final int token = ++pageAnimToken;
+        animatingOutPage = null;
+        for (View page : allPageViews()) {
+            if (page == null) continue;
+            page.animate().cancel();
+            if (page != incoming && page != outgoing) {
+                page.setAlpha(1f);
+                page.setTranslationX(0f);
+                page.setVisibility(View.GONE);
+            }
+        }
+
+        if (incoming == null || outgoing == null || !ValueAnimator.areAnimatorsEnabled()
+            || content == null || content.getWidth() <= 0) {
+            if (outgoing != null) {
+                outgoing.setAlpha(1f);
+                outgoing.setTranslationX(0f);
+                outgoing.setVisibility(View.GONE);
+            }
+            if (incoming != null) {
+                incoming.setAlpha(1f);
+                incoming.setTranslationX(0f);
+                incoming.setVisibility(View.VISIBLE);
+            }
+            if (errorOverlay != null) errorOverlay.bringToFront();
+            return direction;
+        }
+
+        float width = content.getWidth();
+        float slideIn = Math.min(Math.max(width * 0.26f, dp(64)), dp(120));
+        float slideBack = Math.min(Math.max(width * 0.10f, dp(24)), dp(44));
+        incoming.setVisibility(View.VISIBLE);
+        outgoing.setVisibility(View.VISIBLE);
+        if (direction > 0) incoming.bringToFront();
+        else outgoing.bringToFront();
+        if (errorOverlay != null) errorOverlay.bringToFront();
+        animatingOutPage = outgoing;
+
+        if (direction > 0) {
+            incoming.setTranslationX(slideIn);
+            incoming.setAlpha(incoming == webContainer ? 1f : 0f);
+            incoming.animate()
+                .translationX(0f)
+                .alpha(1f)
+                .setDuration(PAGE_ENTER_MS)
+                .setInterpolator(ANIM_ENTER)
+                .withEndAction(() -> {
+                    if (token != pageAnimToken) return;
+                    incoming.setTranslationX(0f);
+                    incoming.setAlpha(1f);
+                })
+                .start();
+
+            outgoing.animate()
+                .translationX(-slideBack)
+                .alpha(outgoing == webContainer ? 1f : 0f)
+                .setDuration(PAGE_EXIT_MS)
+                .setInterpolator(ANIM_ENTER)
+                .withEndAction(() -> {
+                    if (token != pageAnimToken) return;
+                    outgoing.setVisibility(View.GONE);
+                    outgoing.setTranslationX(0f);
+                    outgoing.setAlpha(1f);
+                    if (animatingOutPage == outgoing) animatingOutPage = null;
+                })
+                .start();
+        } else {
+            incoming.setTranslationX(-slideBack);
+            incoming.setAlpha(incoming == webContainer ? 1f : 0.45f);
+            incoming.animate()
+                .translationX(0f)
+                .alpha(1f)
+                .setDuration(PAGE_ENTER_MS)
+                .setInterpolator(ANIM_ENTER)
+                .withEndAction(() -> {
+                    if (token != pageAnimToken) return;
+                    incoming.setTranslationX(0f);
+                    incoming.setAlpha(1f);
+                })
+                .start();
+
+            outgoing.animate()
+                .translationX(slideIn)
+                .alpha(0f)
+                .setDuration(PAGE_EXIT_MS)
+                .setInterpolator(ANIM_EXIT)
+                .withEndAction(() -> {
+                    if (token != pageAnimToken) return;
+                    outgoing.setVisibility(View.GONE);
+                    outgoing.setTranslationX(0f);
+                    outgoing.setAlpha(1f);
+                    if (animatingOutPage == outgoing) animatingOutPage = null;
+                })
+                .start();
+        }
+        return direction;
+    }
+
+    private void syncAddressOverlayVisibility(boolean show) {
+        if (addressOverlay == null) return;
+        if (show) {
+            if (addressVisibleState) return;
+            addressVisibleState = true;
+            final int token = ++addressAnimToken;
+            boolean wasHidden = addressOverlay.getVisibility() != View.VISIBLE;
+            addressOverlay.animate().cancel();
+            addressOverlay.setVisibility(View.VISIBLE);
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                addressOverlay.setAlpha(1f);
+                addressOverlay.setTranslationY(0f);
+                return;
+            }
+            if (wasHidden) {
+                addressOverlay.setAlpha(0f);
+                addressOverlay.setTranslationY(dp(24));
+            }
+            addressOverlay.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(ADDRESS_ENTER_MS)
+                .setInterpolator(ANIM_ENTER)
+                .withEndAction(() -> {
+                    if (token != addressAnimToken) return;
+                    addressOverlay.setAlpha(1f);
+                    addressOverlay.setTranslationY(0f);
+                })
+                .start();
+        } else {
+            if (!addressVisibleState) {
+                if (addressOverlay.getVisibility() != View.GONE && addressAnimToken == 0) {
+                    addressOverlay.setVisibility(View.GONE);
+                }
+                return;
+            }
+            addressVisibleState = false;
+            final int token = ++addressAnimToken;
+            addressOverlay.animate().cancel();
+            if (!ValueAnimator.areAnimatorsEnabled() || addressOverlay.getVisibility() != View.VISIBLE) {
+                addressOverlay.setVisibility(View.GONE);
+                addressOverlay.setAlpha(1f);
+                addressOverlay.setTranslationY(0f);
+                return;
+            }
+            addressOverlay.animate()
+                .alpha(0f)
+                .translationY(dp(20))
+                .setDuration(ADDRESS_EXIT_MS)
+                .setInterpolator(ANIM_EXIT)
+                .withEndAction(() -> {
+                    if (token != addressAnimToken) return;
+                    addressOverlay.setVisibility(View.GONE);
+                    addressOverlay.setAlpha(1f);
+                    addressOverlay.setTranslationY(0f);
+                })
+                .start();
+        }
+    }
+
+    private void clearPendingSheetPreDraw() {
+        if (pendingSheetPreDraw != null && sheetFrame != null) {
+            ViewTreeObserver vto = sheetFrame.getViewTreeObserver();
+            if (vto.isAlive()) vto.removeOnPreDrawListener(pendingSheetPreDraw);
+        }
+        pendingSheetPreDraw = null;
+    }
+
+    private void syncBottomSheetVisibility(boolean show) {
+        if (sheetOverlay == null || sheetBackdrop == null || sheetFrame == null) return;
+        if (show) {
+            if (sheetVisibleState) return;
+            sheetVisibleState = true;
+            final int token = ++sheetAnimToken;
+            boolean wasHidden = sheetOverlay.getVisibility() != View.VISIBLE;
+            clearPendingSheetPreDraw();
+            sheetBackdrop.animate().cancel();
+            sheetFrame.animate().cancel();
+            sheetBackdrop.setClickable(true);
+            sheetOverlay.setVisibility(View.VISIBLE);
+            if (wasHidden && sheetScroll != null) sheetScroll.scrollTo(0, 0);
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                sheetBackdrop.setAlpha(1f);
+                sheetFrame.setTranslationY(0f);
+                return;
+            }
+            if (wasHidden) {
+                sheetBackdrop.setAlpha(0f);
+                // 通过一次性 OnPreDrawListener 在首次布局后读取精确抽屉高度并从底边滑入，消除 1 帧闪烁。
+                pendingSheetPreDraw = new ViewTreeObserver.OnPreDrawListener() {
+                    @Override public boolean onPreDraw() {
+                        ViewTreeObserver vto = sheetFrame.getViewTreeObserver();
+                        if (vto.isAlive()) vto.removeOnPreDrawListener(this);
+                        if (pendingSheetPreDraw == this) pendingSheetPreDraw = null;
+                        if (token != sheetAnimToken || !sheetVisibleState) return true;
+                        float startY = Math.max(sheetFrame.getHeight(), dp(260));
+                        sheetFrame.setTranslationY(startY);
+                        sheetBackdrop.animate()
+                            .alpha(1f)
+                            .setDuration(SHEET_BACKDROP_ENTER_MS)
+                            .setInterpolator(ANIM_ENTER)
+                            .start();
+                        sheetFrame.animate()
+                            .translationY(0f)
+                            .setDuration(SHEET_ENTER_MS)
+                            .setInterpolator(ANIM_ENTER)
+                            .withEndAction(() -> {
+                                if (token != sheetAnimToken) return;
+                                sheetFrame.setTranslationY(0f);
+                            })
+                            .start();
+                        return false;
+                    }
+                };
+                sheetFrame.getViewTreeObserver().addOnPreDrawListener(pendingSheetPreDraw);
+                sheetFrame.requestLayout();
+                sheetOverlay.invalidate();
+            } else {
+                sheetBackdrop.animate()
+                    .alpha(1f)
+                    .setDuration(SHEET_BACKDROP_ENTER_MS)
+                    .setInterpolator(ANIM_ENTER)
+                    .start();
+                sheetFrame.animate()
+                    .translationY(0f)
+                    .setDuration(SHEET_ENTER_MS)
+                    .setInterpolator(ANIM_ENTER)
+                    .withEndAction(() -> {
+                        if (token != sheetAnimToken) return;
+                        sheetFrame.setTranslationY(0f);
+                    })
+                    .start();
+            }
+        } else {
+            if (!sheetVisibleState) {
+                if (sheetOverlay.getVisibility() != View.GONE && sheetAnimToken == 0) {
+                    sheetOverlay.setVisibility(View.GONE);
+                }
+                return;
+            }
+            sheetVisibleState = false;
+            final int token = ++sheetAnimToken;
+            clearPendingSheetPreDraw();
+            sheetBackdrop.setClickable(false);
+            sheetBackdrop.animate().cancel();
+            sheetFrame.animate().cancel();
+            if (!ValueAnimator.areAnimatorsEnabled() || sheetOverlay.getVisibility() != View.VISIBLE) {
+                sheetOverlay.setVisibility(View.GONE);
+                sheetBackdrop.setAlpha(1f);
+                sheetFrame.setTranslationY(0f);
+                return;
+            }
+            float endY = Math.max(sheetFrame.getHeight(), dp(260));
+            sheetBackdrop.animate()
+                .alpha(0f)
+                .setDuration(SHEET_BACKDROP_EXIT_MS)
+                .setInterpolator(ANIM_EXIT)
+                .start();
+            sheetFrame.animate()
+                .translationY(endY)
+                .setDuration(SHEET_EXIT_MS)
+                .setInterpolator(ANIM_EXIT)
+                .withEndAction(() -> {
+                    if (token != sheetAnimToken) return;
+                    sheetOverlay.setVisibility(View.GONE);
+                    sheetBackdrop.setAlpha(1f);
+                    sheetFrame.setTranslationY(0f);
+                })
+                .start();
+        }
+    }
+
+    private void animateSubtleFadeIn(View view, long durationMs) {
+        if (view == null || !ValueAnimator.areAnimatorsEnabled()) return;
+        view.animate().cancel();
+        view.setAlpha(0f);
+        view.animate()
+            .alpha(1f)
+            .setDuration(durationMs)
+            .setInterpolator(ANIM_ENTER)
+            .start();
+    }
+
+    private void animateHeaderTitleShift(View view, int direction) {
+        if (view == null || !ValueAnimator.areAnimatorsEnabled()) return;
+        view.animate().cancel();
+        view.setAlpha(0.2f);
+        view.setTranslationX(direction > 0 ? dp(14) : -dp(14));
+        view.animate()
+            .alpha(1f)
+            .translationX(0f)
+            .setDuration(200L)
+            .setInterpolator(ANIM_ENTER)
+            .start();
+    }
+
+    private void animateDirectionalReveal(View view, int direction) {
+        if (view == null || !ValueAnimator.areAnimatorsEnabled()) return;
+        view.animate().cancel();
+        view.setAlpha(0.25f);
+        view.setTranslationX(direction > 0 ? dp(16) : -dp(16));
+        view.animate()
+            .alpha(1f)
+            .translationX(0f)
+            .setDuration(SEGMENT_SWITCH_MS)
+            .setInterpolator(ANIM_ENTER)
+            .start();
+    }
+
+    private void cancelUiTransitionAnimators() {
+        pageAnimToken++;
+        sheetAnimToken++;
+        addressAnimToken++;
+        clearPendingSheetPreDraw();
+        for (View page : allPageViews()) {
+            if (page == null) continue;
+            page.animate().cancel();
+            page.setAlpha(1f);
+            page.setTranslationX(0f);
+        }
+        if (animatingOutPage != null) {
+            animatingOutPage.setVisibility(View.GONE);
+            animatingOutPage = null;
+        }
+        for (View chrome : new View[]{homeHeader, subHeader, subHeading, bottomChrome, libraryListBody, diagnosticsListBody}) {
+            if (chrome == null) continue;
+            chrome.animate().cancel();
+            chrome.setAlpha(1f);
+            chrome.setTranslationX(0f);
+            chrome.setTranslationY(0f);
+        }
+        if (addressOverlay != null) {
+            addressOverlay.animate().cancel();
+            addressOverlay.setAlpha(1f);
+            addressOverlay.setTranslationY(0f);
+            addressOverlay.setVisibility(addressVisibleState ? View.VISIBLE : View.GONE);
+        }
+        if (sheetOverlay != null && sheetBackdrop != null && sheetFrame != null) {
+            sheetBackdrop.animate().cancel();
+            sheetFrame.animate().cancel();
+            sheetBackdrop.setAlpha(1f);
+            sheetFrame.setTranslationY(0f);
+            sheetBackdrop.setClickable(sheetVisibleState);
+            sheetOverlay.setVisibility(sheetVisibleState ? View.VISIBLE : View.GONE);
         }
     }
 
@@ -2542,6 +3027,10 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         expandedDiagnosticId = -1L;
         diagnosticBodyPages.clear();
         resetRenderedVersions();
+        activeSurface = null;
+        sheetVisibleState = false;
+        addressVisibleState = false;
+        cancelUiTransitionAnimators();
         if (progress != null) progress.setVisibility(View.GONE);
         // 先渲染收起旧壳层、浮层与二级页，再展示错误覆盖层，避免 render() 按旧会话状态覆写错误态。
         render();
@@ -2671,6 +3160,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         ready = false;
         haptics.setForeground(false);
         cancelBodyAnimators();
+        cancelUiTransitionAnimators();
         if (authDialog != null) { authDialog.cancel(); authDialog = null; }
         dismissActiveDialog();
         if (session != null) session.detach(this);
@@ -2681,6 +3171,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         diagnostic("native.browser.lifecycle", DiagnosticsPolicy.fields("phase", "destroy"));
         haptics.setForeground(false);
         cancelBodyAnimators();
+        cancelUiTransitionAnimators();
         if (authDialog != null) { authDialog.cancel(); authDialog = null; }
         dismissActiveDialog();
         cancelFileChooser();
