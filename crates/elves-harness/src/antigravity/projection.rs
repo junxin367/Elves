@@ -3683,6 +3683,53 @@ mod generation_tests {
     }
 
     #[test]
+    fn generation_timing_agy_prompt_summary_never_divides_full_output_by_single_visible_segment() {
+        let mut turn = json!({
+            "id": "turn-edited",
+            "status": "completed",
+            "turnStartedAtMs": 1_000,
+            "turnCompletedAtMs": 29_425,
+            "items": [],
+            "_generationTiming": crate::generation_metrics::GenerationTiming::new("turn-edited"),
+        });
+        let chunk = |kind, text| json!({"sessionUpdate":kind,"content":{"type":"text","text":text}});
+        // 前 2 步为静默纯工具步（无流式输出），仅第 3 步有 843ms 可见最终回复。
+        apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"t1","status":"in_progress"}), 5_000);
+        apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"t2","status":"in_progress"}), 15_000);
+        apply_session_update(&mut turn, &chunk("agent_message_chunk", "done-1"), 28_150);
+        apply_session_update(&mut turn, &chunk("agent_message_chunk", "done-2"), 28_993);
+        finalize_turn_items(&mut turn, false, false, 29_425);
+
+        // PromptResponse.usage 先到达：含前 2 步静默工具在内的整轮输出 616，但无 visibleStreamComplete。
+        turn["_acpUsage"] = json!({
+            "inputTokens": 762_552,
+            "outputTokens": 616,
+            "cachedReadTokens": 503_961,
+            "source": "prompt",
+            "promptScope": "single",
+            "turnId": "turn-edited",
+            "lastObservedAtMs": 29_425,
+            "model": "gemini-4-neon",
+        });
+        let before_transcript = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 30_000);
+        assert_eq!(before_transcript["generationDurationMs"], 843);
+        let fallback_tps = before_transcript["tokensPerSecond"].as_f64().unwrap();
+        assert!(
+            fallback_tps < 50.0,
+            "source=prompt 整轮汇总绝不能拿 616 除以单步 843ms 暴涨至 731 tk/s，实际 {fallback_tps}"
+        );
+
+        // 转录刷盘提供逐照明细后，按可见步 (256, 843ms) 精确配对。
+        turn["_acpUsage"]["source"] = json!("transcript");
+        turn["_acpUsage"]["visibleStreamComplete"] = json!(true);
+        turn["_acpUsage"]["visibleStreamStepOutputs"] = json!([256]);
+        let after_transcript = compute_session_metrics(&[turn], &Value::Null, "gemini-4-neon", 31_000);
+        assert_eq!(after_transcript["generationDurationMs"], 843);
+        let expected = 256.0 / 0.843;
+        assert!((after_transcript["tokensPerSecond"].as_f64().unwrap() - expected).abs() < 1e-6);
+    }
+
+    #[test]
     fn generation_timing_agy_does_not_time_imported_full_messages_or_incomplete_restarts() {
         let mut old = json!({"id":"old","items":[]});
         apply_session_update(&mut old, &json!({"sessionUpdate":"agent_message","content":{"type":"text","text":"history"}}), 1000);

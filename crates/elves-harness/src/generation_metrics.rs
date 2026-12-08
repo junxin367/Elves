@@ -321,8 +321,8 @@ pub(crate) fn apply_turn(turn: &Value, metrics: &mut Value) {
         serde_json::from_value::<GenerationTiming>(turn["_generationTiming"].clone())
         && turn["id"] == timing.turn_id
     {
-        let visible = turn
-            .get("_acpUsage")
+        let acp_usage = turn.get("_acpUsage").filter(|u| u.is_object());
+        let visible = acp_usage
             .filter(|u| u["visibleStreamComplete"] == true)
             .and_then(|u| u["visibleStreamStepOutputs"].as_array())
             .map(|items| {
@@ -331,6 +331,15 @@ pub(crate) fn apply_turn(turn: &Value, metrics: &mut Value) {
                     .filter_map(Value::as_u64)
                     .collect::<Vec<_>>()
             });
+        // Antigravity ACP `PromptResponse.usage`（`source == "prompt"`）汇总了含静默纯工具步在内的整轮输出，
+        // 尚无本地转录逐步可见流式明细（`visibleStreamComplete != true`）；严禁落入兜底分支拿整轮输出除以仅可见流式时长导致速度多倍虚高。
+        // 此时仅补充已封口的 `generationDurationMs`，速度保留上方保守回退值，待转录落盘后再按可见步精确配对。
+        if visible.is_none() && acp_usage.is_some_and(|u| u["source"] == "prompt") {
+            if let Some(ms) = timing.settled_duration() {
+                metrics["generationDurationMs"] = json!(ms);
+            }
+            return;
+        }
         timing.apply_with_visible_outputs(metrics, visible.as_deref());
     }
 }

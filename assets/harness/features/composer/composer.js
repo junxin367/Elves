@@ -224,8 +224,10 @@ export function syncComposerMetrics(metricsNode = null) {
       const previous = state.value;
       const value = result.metrics?.source === context.source
         ? normalizeComposerMetrics(result.metrics, previous) : null;
-      // 新轮次可能先只返回累计或空统计；这时保留上一轮快照，等本轮速度、步数或 Token 实测值到达再替换。
-      if (value && (value.totalIncomplete || !composerMetricsHasTurn(previous) || composerMetricsHasTurn(value))) {
+      // 新轮次可能先只返回累计、空统计或回退水位过渡期的 totalIncomplete；这时保留上一轮快照，等本轮速度、步数或 Token 实测值到达再替换。
+      // 仅当同一轮次自身出现缺口（previous.turnId === value.turnId）时才用 totalIncomplete 撤掉先前总量，避免跨轮过渡冲空底栏。
+      const sameTurnAsPrevious = !previous?.turnId || !value?.turnId || previous.turnId === value.turnId;
+      if (value && ((value.totalIncomplete && sameTurnAsPrevious) || !composerMetricsHasTurn(previous) || composerMetricsHasTurn(value))) {
         state.value = value;
         getMainConversationPane()?.applySessionMetrics?.(value, { threadId: result.threadId });
         rememberThreadDisplay({ id: result.threadId, sessionMetrics: value }, { persist: !isActiveThread() });

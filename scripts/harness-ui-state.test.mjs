@@ -26077,6 +26077,57 @@ test("AGY 不完整统计不显示尾部小计为总量，全部未知时关闭�
   assert.equal(h.text(), "本轮 1步 100");
 });
 
+test("AGY 编辑重发新轮次过渡期收到 totalIncomplete 与仅累计快照时保留上一轮完整底栏", async () => {
+  const h = composerMetricsHarness(), c = h.context;
+  c.backend = "antigravity"; c.instance = "antigravity:local";
+  c.syncComposerMetrics();
+  h.complete(0, { source: "antigravity-acp", turnId: "turn-current" });
+  await h.flush();
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
+
+  // 模拟原位 editMessage 启动新轮次：先命中 rewound_transcript_len 返回 totalIncomplete 空快照，
+  // 随后新 USER_INPUT 落盘返回仅有 totalTokens 与 durationMs 的半成品快照，均不得冲掉上一轮完整底栏。
+  c.turns.set("turn-edited", { id: "turn-edited", status: "inProgress" }); ++c.messageVersion;
+  c.syncComposerMetrics();
+  h.complete(1, {
+    source: "antigravity-acp",
+    turnId: "turn-edited",
+    inputTokens: null, outputTokens: null, turnTokens: null,
+    totalTokens: null, steps: null, tokensPerSecond: null,
+    totalIncomplete: true,
+  });
+  await h.flush();
+  assert.equal(h.node.hidden, false, "新轮次暂态 totalIncomplete 不得隐藏上一轮底栏");
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M");
+  assert.equal(c.composerMetricsState.value.turnId, "turn-current");
+  assert.equal(h.tooltip(), "", "新轮次尚无实测值时不展示残缺详情");
+
+  h.advance(2000); c.syncComposerMetrics();
+  h.complete(2, {
+    source: "antigravity-acp",
+    turnId: "turn-edited",
+    inputTokens: null, outputTokens: null, turnTokens: null,
+    totalTokens: 9_439_371, steps: null, tokensPerSecond: null,
+    durationMs: 13_000,
+    billing: { models: [], rows: [], totalTokens: null, totalCostUsd: null, sessionTotalCostUsd: 3.29 },
+  });
+  await h.flush();
+  assert.equal(h.text(), "48tk/s  本轮 20步 1M  总 5M", "仅有累计和耗时的新轮快照不得把底栏退化为孤立的总量");
+  assert.equal(c.composerMetricsState.value.turnId, "turn-current");
+
+  // 新轮次首步实测值到达后正常切换。
+  h.advance(2000); c.syncComposerMetrics();
+  h.complete(3, {
+    source: "antigravity-acp",
+    turnId: "turn-edited",
+    inputTokens: 250_000, outputTokens: 256, turnTokens: 250_256,
+    totalTokens: 9_689_627, steps: 1, tokensPerSecond: 185,
+  });
+  await h.flush();
+  assert.equal(c.composerMetricsState.value.turnId, "turn-edited");
+  assert.equal(h.text(), "185tk/s  本轮 1步 250.3k  总 9.7M");
+});
+
 test("会话底栏统计读取失败保留最后实测值，离页停止轮询且旧服务不请求新接口", async () => {
   const h = composerMetricsHarness(), c = h.context;
   c.syncComposerMetrics(); h.complete(); await h.flush();

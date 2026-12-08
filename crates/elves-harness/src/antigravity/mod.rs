@@ -4637,11 +4637,10 @@ impl Antigravity {
             let Some(current) = saved.conversations.get_mut(&c.id).filter(|current|
                 !current.deleted && current.native_id == c.native_id && current.edit_history_head == c.edit_history_head)
             else { return Ok(Value::Null); };
-            // 空闲或外部进程运行中，若增量尾读发现更新的末步 PLANNER_RESPONSE（且其后无更新的自动压缩），
-            // 同步更新单步上下文占用并在显示口径变化时立即广播，避免必须重新点击会话或等下一轮才刷新；
-            // Elves 托管执行/压缩期间不回写，防止迟落盘的旧步骤覆盖实时 ACP usage_update。
-            if !current.active()
-                && !current.compacting()
+            // 空闲、外部进程运行中，或当前尚未建立上下文基线（如原位 `/rewind` 截断老格式轮次后新轮尚无实时 `usage_update`）时，
+            // 若增量尾读发现更新的末步 PLANNER_RESPONSE（且其后无更新的自动压缩），同步更新单步上下文占用并在显示口径变化时立即广播；
+            // Elves 托管执行/压缩期间且已有有效 `token_usage` 时不回写，防止迟落盘的旧步骤覆盖实时 ACP usage_update。
+            if ((!current.active() && !current.compacting()) || current.token_usage.is_null())
                 && let Some((step, lu)) = snapshot.as_ref().and_then(|s| s.last_context_usage.as_ref())
                 && (current.observed_usage_step.is_none_or(|prev| *step > prev) || current.token_usage.is_null())
             {
@@ -13063,8 +13062,16 @@ impl Antigravity {
                             conv.local_transcript_mtime_ms = 0;
                             conv.local_transcript_len = 0;
                             conv.observed_checkpoint_step = None;
-                            conv.observed_usage_step = None;
-                            conv.token_usage = Value::Null;
+                            // 原位 `/rewind` 仅回退末轮、前序历史仍在上下文中：尽量从剩余有效前缀还原末步上下文占用与步号水位，
+                            // 保留原有同模型上下文窗口设置，避免重发新轮思考期间上下文进度环短暂归零变“—”。
+                            let (restored_usage_step, restored_usage) =
+                                restore_prefix_token_usage_after_rewind(
+                                    &conv.turns,
+                                    &conv.token_usage,
+                                    &conv.model,
+                                );
+                            conv.observed_usage_step = restored_usage_step;
+                            conv.token_usage = restored_usage;
                             conv.goal = Value::Null;
                             conv.permission_mode = c.permission_mode.clone();
                             self.persist_locked(&mut saved, Some(id)).await?;
@@ -15659,6 +15666,83 @@ fn sync_turn_usage_from_transcript(saved_turns: &mut [Value], parsed_turns: &[Va
     }
 }
 
+/// 多轮会话原位 `/rewind` 截断末轮后，从剩余有效前缀恢复末步上下文占用与步号水位：
+/// - 保留既有同模型原生 `modelContextWindow` 与来源；
+/// - 若剩余前缀最后一步之后存在自动/手动压缩项（`contextCompaction`），保守返回空值避免展示压缩前旧上下文。
+fn restore_prefix_token_usage_after_rewind(
+    remaining_turns: &[Value],
+    existing_usage: &Value,
+    fallback_model: &str,
+) -> (Option<u64>, Value) {
+    let mut found: Option<(usize, u64, Option<u64>, String)> = None;
+    for (idx, turn) in remaining_turns.iter().enumerate().rev() {
+        if let Some(usage) = turn.get("_acpUsage").filter(|v| v.is_object())
+            && let Some(step_total) = usage["lastStepTokens"].as_u64().filter(|&v| v > 0)
+        {
+            let step_idx = usage["lastStepIndex"].as_u64();
+            let model = usage["model"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_model)
+                .to_owned();
+            found = Some((idx, step_total, step_idx, model));
+            break;
+        }
+    }
+    let Some((turn_idx, step_total, step_idx, model)) = found else {
+        return (None, Value::Null);
+    };
+    let tail_has_compaction = remaining_turns[turn_idx..].iter().enumerate().any(|(rel, turn)| {
+        let Some(items) = turn["items"].as_array() else {
+            return false;
+        };
+        if rel > 0 {
+            return items.iter().any(|item| item["type"] == "contextCompaction");
+        }
+        items.last().is_some_and(|item| item["type"] == "contextCompaction")
+            || items.iter().any(|item| {
+                item["type"] == "contextCompaction"
+                    && step_idx.is_some_and(|s| {
+                        item["stepIndex"]
+                            .as_u64()
+                            .or_else(|| item["step"].as_u64())
+                            .is_some_and(|cp| cp > s)
+                    })
+            })
+    });
+    if tail_has_compaction {
+        return (None, Value::Null);
+    }
+    let mut incoming = json!({
+        "last": { "totalTokens": step_total }
+    });
+    if !model.is_empty()
+        && let Some(window) = local_store::known_antigravity_context_window(&model)
+    {
+        incoming["modelContextWindow"] = json!(window);
+        incoming["modelContextWindowSource"] = json!({
+            "kind": "model-default",
+            "key": model,
+        });
+    }
+    let mut window_base = Value::Null;
+    if existing_usage.is_object() {
+        let mut obj = serde_json::Map::new();
+        for key in ["modelContextWindow", "modelContextWindowSource"] {
+            if let Some(v) = existing_usage.get(key)
+                && !v.is_null()
+            {
+                obj.insert(key.to_owned(), v.clone());
+            }
+        }
+        if !obj.is_empty() {
+            window_base = Value::Object(obj);
+        }
+    }
+    let merged = projection::merge_token_usage(&window_base, &incoming, &model);
+    (step_idx, merged)
+}
+
 /// 完整原生分支提供会话覆盖；实时用量只能替换匹配输入范围，不能用全会话较大值压住回退。
 fn reconciled_session_usage(saved_turns: &[Value], snapshot: &transcript_metrics::Snapshot) -> Value {
     let mut replaced = HashSet::new();
@@ -16427,6 +16511,47 @@ mod tests {
         assert_eq!(saved.turns[0]["items"].as_array().unwrap().len(), 1);
         assert_eq!(saved.turns[0]["items"][0]["id"], "live-user");
         assert!(saved.turns[0]["_acpUsage"].is_null(), "统计读取不写回正文或伪造完成状态");
+    }
+
+    #[test]
+    fn restore_prefix_token_usage_after_rewind_recovers_last_step_and_respects_compaction() {
+        let turns = vec![
+            json!({
+                "id": "t1",
+                "items": [{"type": "userMessage"}],
+                "_acpUsage": { "lastStepTokens": 120_000, "lastStepIndex": 10, "model": "gemini-4-neon" }
+            }),
+            json!({
+                "id": "t2",
+                "items": [{"type": "userMessage"}, {"type": "agentMessage"}],
+                "_acpUsage": { "lastStepTokens": 255_150, "lastStepIndex": 165, "model": "gemini-4-neon" }
+            }),
+        ];
+        let existing = json!({
+            "last": { "totalTokens": 280_000 },
+            "modelContextWindow": 1_048_576,
+            "modelContextWindowSource": { "kind": "native", "model": "gemini-4-neon" }
+        });
+        let (step, restored) = restore_prefix_token_usage_after_rewind(&turns, &existing, "gemini-4-neon");
+        assert_eq!(step, Some(165));
+        assert_eq!(restored["last"]["totalTokens"], 255_150);
+        assert_eq!(restored["modelContextWindow"], 1_048_576);
+        assert_eq!(restored["modelContextWindowSource"]["kind"], "native");
+
+        // 截断后剩余前缀尾部紧跟压缩项时，保守返回空值避免误展示压缩前旧占用。
+        let compacted = vec![json!({
+            "id": "t2",
+            "items": [{"type": "agentMessage"}, {"type": "contextCompaction", "stepIndex": 166}],
+            "_acpUsage": { "lastStepTokens": 255_150, "lastStepIndex": 165, "model": "gemini-4-neon" }
+        })];
+        let (step_cp, usage_cp) = restore_prefix_token_usage_after_rewind(&compacted, &existing, "gemini-4-neon");
+        assert_eq!(step_cp, None);
+        assert!(usage_cp.is_null());
+
+        // 单轮清空后无剩余前缀，返回空值。
+        let (step_empty, usage_empty) = restore_prefix_token_usage_after_rewind(&[], &existing, "gemini-4-neon");
+        assert_eq!(step_empty, None);
+        assert!(usage_empty.is_null());
     }
 
     #[test]

@@ -1029,9 +1029,11 @@ export function createSessionAuxController({
         const result = await api("/api/read/sessionMetrics", ctx.payload, undefined, controller.signal, { resourcePriority: "background" });
         if (controller.signal.aborted || metricsState !== stateRef || isDisposed()) return;
         const normalized = normalizeComposerMetrics(result?.metrics, stateRef.value);
-        // 与主面板一致：新轮次尚无本轮实测值时保留上一轮快照，不提前清空速度与本轮统计。
+        // 与主面板一致：新轮次尚无本轮实测值（含回退水位过渡期 totalIncomplete）时保留上一轮快照，不提前清空速度与本轮统计；
+        // 仅同轮自身出现缺口时撤掉先前总量。
+        const sameTurnAsPrevious = !stateRef.value?.turnId || !normalized?.turnId || stateRef.value.turnId === normalized.turnId;
         if (normalized && normalized.source === ctx.source
-            && (normalized.totalIncomplete || !composerMetricsHasTurn(stateRef.value) || composerMetricsHasTurn(normalized))) {
+            && ((normalized.totalIncomplete && sameTurnAsPrevious) || !composerMetricsHasTurn(stateRef.value) || composerMetricsHasTurn(normalized))) {
           stateRef.value = normalized;
           pane.applySessionMetrics?.(normalized, { threadId: ctx.payload.threadId });
           renderMetrics();

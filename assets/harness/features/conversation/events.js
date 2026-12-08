@@ -686,7 +686,9 @@ export function receive(event) {
     if (typeof cancelPendingTranscriptPersist === "function") cancelPendingTranscriptPersist(eventThreadId);
     transcriptCache.remove(session?.device.id, eventThreadId);
     if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), eventThreadId);
-    threadDisplays.delete(threadDisplayKey(eventThreadId));
+    // 本页编辑在途收到 remote/threadReverted 时保留既有展示缓存（tokenUsage/sessionMetrics），
+    // 等待随后 reloadThread 与新轮首步实测平滑更新，避免上下文环与底栏在回退重发过渡期短暂闪空；外部回退照常清理。
+    if (!localEditInFlight) threadDisplays.delete(threadDisplayKey(eventThreadId));
     if (readScope) {
       void readCache.remove(readScope, "transcript", eventThreadId).catch(() => {});
       void readCache.remove(readScope, "thread", eventThreadId).catch(() => {});
