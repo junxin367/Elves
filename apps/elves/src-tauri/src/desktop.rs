@@ -1183,27 +1183,12 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "打开 Elves", true, None::<&str>)?;
     // 用户要求（2026-11-29）托盘菜单提供代理管理器入口，与“打开 Elves”相邻。
     let manager = MenuItem::with_id(app, "open_manager", "打开代理管理器", true, None::<&str>)?;
-    let hide = MenuItem::with_id(app, "hide", "最小化到托盘", true, None::<&str>)?;
-    let maximize = MenuItem::with_id(app, "maximize", "最大化 / 还原", true, None::<&str>)?;
-
-    let refresh = MenuItem::with_id(app, "refresh", "刷新页面", true, None::<&str>)?;
-    // 用户要求（2026-12-07）在系统托盘补充手动“检查更新”入口，主导航平时无更新隐藏保持极简。
+    // 用户要求（2026-12-08）精简托盘菜单：移除“最小化到托盘”“最大化 / 还原”“刷新页面”三项，
+    // 仅保留打开、打开代理管理器、检查更新与退出（检查更新同步在顶栏「帮助」菜单提供）。
     let check_update = MenuItem::with_id(app, "check_update", "检查更新", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &show,
-            &manager,
-            &hide,
-            &maximize,
-            &refresh,
-            &check_update,
-            &separator,
-            &quit,
-        ],
-    )?;
+    let menu = Menu::with_items(app, &[&show, &manager, &check_update, &separator, &quit])?;
     let icon = app
         .default_window_icon()
         .cloned()
@@ -1250,9 +1235,10 @@ fn build_file_menu_spec(ready: bool) -> crate::app_menu::PopupMenuSpec {
     }
 }
 
-/// 构造用户确认的「帮助」菜单结构（2026-12-02）：
+/// 构造用户确认的「帮助」菜单结构：
 /// - 去除与 DevTools / 关于页重复的「Harness 诊断快照」「打开项目地址」（保留控制台诊断桥接与关于页项目主页链接）；
-/// - 主列表恒定为 3 项等高 32px 条目（打开 DevTools、开启/关闭 AI 远程调试、分隔线、关于 Elves）；
+/// - 用户要求（2026-12-08）在「帮助」菜单补充手动「检查更新」入口，与系统托盘入口共用同一检查逻辑；
+/// - 主列表恒定为 4 项等高 32px 条目（打开 DevTools、开启/关闭 AI 远程调试、分隔线、检查更新、关于 Elves）；
 /// - 用户要求（2026-12-02）：开启 AI 远程调试后不在帮助菜单中追加顶部状态条或额外菜单项，
 ///   由 36px 顶栏「帮助」右侧状态区直接展示并支持点击即复制（失败态点击查看原因），同时开启就绪后自动复制。
 fn build_help_menu_spec(
@@ -1296,6 +1282,14 @@ fn build_help_menu_spec(
             },
             debug_toggle_item,
             MenuEntry::Separator,
+            MenuEntry::Item {
+                id: "help_check_update".into(),
+                icon: MenuIcon::Update,
+                label: "检查更新".into(),
+                tail: None,
+                tail_monospace: false,
+                enabled: !exiting,
+            },
             MenuEntry::Item {
                 id: "help_about".into(),
                 icon: MenuIcon::Info,
@@ -2348,28 +2342,7 @@ pub(crate) fn dispatch_app_menu_action(app: &tauri::AppHandle, action_id: &str) 
         }
         "show" => show_window(app),
         "open_manager" => open_manager(app),
-        "hide" => {
-            if let Some(window) = app.get_window(WINDOW_LABEL) {
-                remember_window(&window, true);
-                let _ = window.hide();
-            }
-        }
-        "maximize" => {
-            show_window(app);
-            if let Some(window) = app.get_window(WINDOW_LABEL) {
-                let _ = if window.is_maximized().unwrap_or(false) {
-                    window.unmaximize()
-                } else {
-                    window.maximize()
-                };
-            }
-        }
-        "refresh" => {
-            if let Some(webview) = app.get_webview(CONTENT_LABEL) {
-                let _ = webview.reload();
-            }
-        }
-        "check_update" => {
+        "help_check_update" | "check_update" => {
             show_window(app);
             let coordinator = app.state::<ClientState>().desktop_updates.clone();
             let app_handle = app.clone();
@@ -3089,7 +3062,7 @@ pub fn run(
                 Some(cache_ready_tx),
             )?;
             install_installer_close_hook(&window, app.handle().clone())?;
-            // 用户要求独立程序不显示“连接”“窗口”菜单栏；连接恢复、刷新和退出统一保留在托盘。
+            // 用户要求独立程序不显示“连接”“窗口”菜单栏；窗口唤回、代理管理器、检查更新和退出统一保留在托盘。
             install_tray(app)?;
             restore_window(&window, &settings)?;
             if let Some(spec) = remote_debugging_port_spec {
@@ -3328,7 +3301,7 @@ mod tests {
     }
 
     #[test]
-    fn help_menu_spec_keeps_three_items_without_status_strip_in_all_states() {
+    fn help_menu_spec_keeps_four_items_without_status_strip_in_all_states() {
         use crate::app_menu::MenuEntry;
 
         let item_ids = |spec: &crate::app_menu::PopupMenuSpec| -> Vec<String> {
@@ -3345,14 +3318,24 @@ mod tests {
         assert!(disabled.status_strip.is_none());
         assert_eq!(
             item_ids(&disabled),
-            vec!["help_devtools", "help_enable_ai_devtools", "help_about"]
+            vec![
+                "help_devtools",
+                "help_enable_ai_devtools",
+                "help_check_update",
+                "help_about",
+            ]
         );
 
         let probing = build_help_menu_spec(&DevtoolsDebugState::Probing { port: 54321 }, false);
         assert!(probing.status_strip.is_none());
         assert_eq!(
             item_ids(&probing),
-            vec!["help_devtools", "help_disable_ai_devtools", "help_about"]
+            vec![
+                "help_devtools",
+                "help_disable_ai_devtools",
+                "help_check_update",
+                "help_about",
+            ]
         );
 
         let ready = build_help_menu_spec(
@@ -3365,7 +3348,12 @@ mod tests {
         assert!(ready.status_strip.is_none());
         assert_eq!(
             item_ids(&ready),
-            vec!["help_devtools", "help_disable_ai_devtools", "help_about"]
+            vec![
+                "help_devtools",
+                "help_disable_ai_devtools",
+                "help_check_update",
+                "help_about",
+            ]
         );
         // 零重启热切换不再显示“重启界面”尾标。
         assert!(matches!(
@@ -3375,6 +3363,15 @@ mod tests {
                 tail: None,
                 ..
             } if id == "help_disable_ai_devtools"
+        ));
+        assert!(matches!(
+            &ready.entries[3],
+            MenuEntry::Item {
+                id,
+                label,
+                enabled: true,
+                ..
+            } if id == "help_check_update" && label == "检查更新"
         ));
 
         let failed = build_help_menu_spec(
@@ -3387,8 +3384,24 @@ mod tests {
         assert!(failed.status_strip.is_none());
         assert_eq!(
             item_ids(&failed),
-            vec!["help_devtools", "help_disable_ai_devtools", "help_about"]
+            vec![
+                "help_devtools",
+                "help_disable_ai_devtools",
+                "help_check_update",
+                "help_about",
+            ]
         );
+
+        // 退出中禁用检查更新与 AI 调试切换，防止退出过程中触发新任务。
+        let exiting = build_help_menu_spec(&DevtoolsDebugState::Disabled, true);
+        assert!(matches!(
+            &exiting.entries[3],
+            MenuEntry::Item {
+                id,
+                enabled: false,
+                ..
+            } if id == "help_check_update"
+        ));
     }
 
     #[test]
