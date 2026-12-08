@@ -47,7 +47,6 @@ struct TargetSpec {
     label: &'static str,
     file_mode: FileTargetMode,
     kind: TargetKind,
-    export_native_icon: bool,
 }
 
 const TARGET_SPECS: &[TargetSpec] = &[
@@ -56,14 +55,12 @@ const TARGET_SPECS: &[TargetSpec] = &[
         label: "VS Code",
         file_mode: FileTargetMode::FileTextEditor,
         kind: TargetKind::Standard,
-        export_native_icon: false,
     },
     TargetSpec {
         id: "visualStudio",
         label: "Visual Studio",
         file_mode: FileTargetMode::FileTextEditor,
         kind: TargetKind::Standard,
-        export_native_icon: false,
     },
     // 用户要求补齐本机 Codex 菜单中的 IDEA、WSL 和 PowerShell；前端应用 ID 列表须同步维护。
     TargetSpec {
@@ -71,87 +68,75 @@ const TARGET_SPECS: &[TargetSpec] = &[
         label: "IntelliJ IDEA",
         file_mode: FileTargetMode::FileTextEditor,
         kind: TargetKind::Standard,
-        export_native_icon: false,
     },
     TargetSpec {
         id: "sublimeText",
         label: "Sublime Text",
         file_mode: FileTargetMode::FileTextEditor,
         kind: TargetKind::Standard,
-        export_native_icon: false,
     },
     TargetSpec {
         id: "githubDesktop",
         label: "GitHub Desktop",
         file_mode: FileTargetMode::DirOnly,
         kind: TargetKind::Standard,
-        export_native_icon: false,
     },
     TargetSpec {
         id: "fileManager",
         label: "File Explorer",
         file_mode: FileTargetMode::FileReveal,
         kind: TargetKind::Standard,
-        export_native_icon: false,
     },
     TargetSpec {
         id: "gitBash",
         label: "Git Bash",
         file_mode: FileTargetMode::DirOnly,
         kind: TargetKind::Standard,
-        export_native_icon: true,
     },
     TargetSpec {
         id: "cmder",
         label: "Cmder",
         file_mode: FileTargetMode::DirOnly,
         kind: TargetKind::Standard,
-        export_native_icon: false,
     },
     TargetSpec {
         id: "rider",
         label: "Rider",
         file_mode: FileTargetMode::FileTextEditor,
         kind: TargetKind::Standard,
-        export_native_icon: false,
     },
     TargetSpec {
         id: "powershell",
         label: "PowerShell",
         file_mode: FileTargetMode::DirOnly,
         kind: TargetKind::Standard,
-        export_native_icon: false,
     },
     // 用户要求：
     // 1) 为 WSL 实例提供独立的 WSL 入口（企鹅图标），点击只进入对应 WSL 系统终端；
-    // 2) 无论本机还是 WSL，实例 CLI 会话入口统一使用对应实例图标与入口，点击后进入当前会话。
+    // 2) 无论本机还是 WSL，实例 CLI 入口归属当前会话；图标只取真正的 CLI，不取启动宿主。
     TargetSpec {
         id: "wsl",
         label: "WSL",
         file_mode: FileTargetMode::DirOnly,
         kind: TargetKind::WslShell,
-        export_native_icon: true,
     },
     TargetSpec {
         id: "codexCli",
         label: "Codex CLI",
         file_mode: FileTargetMode::DirOnly,
         kind: TargetKind::SessionCli("codex"),
-        export_native_icon: false,
     },
     TargetSpec {
         id: "claudeCli",
         label: "Claude CLI",
         file_mode: FileTargetMode::DirOnly,
         kind: TargetKind::SessionCli("claude"),
-        export_native_icon: false,
     },
     TargetSpec {
         id: "antigravityCli",
         label: "Antigravity CLI",
         file_mode: FileTargetMode::DirOnly,
         kind: TargetKind::SessionCli("antigravity"),
-        export_native_icon: false,
     },
 ];
 
@@ -395,16 +380,32 @@ fn applications(
 
 #[cfg(windows)]
 fn application_icon(application: &Application) -> Option<String> {
-    // 用户要求 Git 与 WSL 显示已安装程序自身图标；仅传 PNG 数据，不公开安装路径。
-    target_spec(application.target)
-        .is_some_and(|spec| spec.export_native_icon)
-        .then(|| windows::icon_data(&application.executable))
-        .flatten()
+    // 用户要求所有 Open in 项优先显示实际程序原图标；WSL 中的 CLI 没有 Windows EXE，
+    // 不得误用 wsl.exe、终端或脚本宿主的图标。无图标不影响应用可用性。
+    let program = match application.cli_session.as_ref().map(|s| &s.launch) {
+        Some(CliSessionLaunch::Wsl { .. }) => return None,
+        Some(CliSessionLaunch::Local { executable }) => executable,
+        None => &application.executable,
+    };
+    windows::icon_data(program)
 }
 
 #[cfg(not(windows))]
 fn application_icon(_: &Application) -> Option<String> {
     None
+}
+
+#[cfg(windows)]
+pub(super) fn explorer_icon() -> Option<String> {
+    windows::file_manager_executable().and_then(|path| windows::icon_data(&path))
+}
+
+fn target_entry(id: &str, label: &str, icon: Option<String>) -> Value {
+    let mut value = json!({"target": id, "label": label, "available": true});
+    if let Some(icon) = icon {
+        value["icon"] = json!(icon);
+    }
+    value
 }
 
 fn wsl_shell_context(identity: &Value, metadata: &Value) -> Option<WslShellContext> {
@@ -482,34 +483,29 @@ async fn cli_session(
     Ok(session)
 }
 
-fn build_file_target_entries(apps: Vec<Application>, is_text_like: bool, include_default_app: bool) -> Vec<Value> {
+fn build_file_target_entries(apps: Vec<Application>, is_text_like: bool, default_file: Option<&Path>) -> Vec<Value> {
     let mut targets: Vec<Value> = if is_text_like {
         apps.into_iter()
             .filter(|app| {
                 target_spec(app.target)
                     .is_some_and(|spec| spec.file_mode == FileTargetMode::FileTextEditor)
             })
-            .map(|app| {
-                let mut value = json!({"target": app.target, "label": app.label, "available": true});
-                if let Some(icon) = application_icon(&app) {
-                    value["icon"] = json!(icon);
-                }
-                value
-            })
+            .map(|app| target_entry(app.target, app.label, application_icon(&app)))
             .collect()
     } else {
         Vec::new()
     };
-    if include_default_app {
+    if let Some(_path) = default_file {
         // 用户要求仅在正文/文件/变更右键的打开方式添加此项；按 Codex App 放在 VS Code 之后，缺少 VS Code（或非文本文件）时置于首项。
         let index = targets
             .iter()
             .position(|item| item["target"] == "vscode")
             .map_or(0, |index| index + 1);
-        targets.insert(
-            index,
-            json!({"target": DEFAULT_FILE_APP, "label": "Default app", "available": true}),
-        );
+        #[cfg(windows)]
+        let icon = windows::default_app_icon(_path);
+        #[cfg(not(windows))]
+        let icon = None;
+        targets.insert(index, target_entry(DEFAULT_FILE_APP, "Default app", icon));
     }
     targets
 }
@@ -530,8 +526,6 @@ pub(super) async fn targets_value(
     let identity = identity(&payload, false)?;
     let (root, metadata) = super::workspace_file_context(state, &identity, &authorization).await?;
     let file = resolve_file(&root, &metadata, &payload, &authorization).await?;
-    // 用户要求文件/变更列表与会话正文共用同款右键菜单，新建页按 projectId 指定文件时同样经 resolve_file 校验边界后提供 Default app。
-    let include_default_app = cfg!(windows) && file.is_some();
     // 文件级「打开方式」不含会话 CLI 与 WSL 系统入口，仅目录/会话级菜单才解析 WSL 身份与会话占用状态。
     let wsl_shell = if file.is_none() {
         wsl_shell_context(&identity, &metadata)
@@ -551,20 +545,18 @@ pub(super) async fn targets_value(
             // 文件右键菜单：按真实内容区分文本类与非文本类，只列适用打开程序；目录/会话/项目菜单走下方 else 保持全量应用不变。
             let is_text_like =
                 super::workspace::file_open_in_is_text(&file_target.root, &file_target.relative)?;
+            // Default app 跟随本次已通过 resolve_file 校验的原文件；不同文件的关联图标不能互用。
+            let path = file_target.root.join(&file_target.relative);
             build_file_target_entries(
                 applications(&root, None, None),
                 is_text_like,
-                include_default_app,
+                cfg!(windows).then_some(path.as_path()),
             )
         } else {
             applications(&root, wsl_shell.as_ref(), cli_session.as_ref())
                 .into_iter()
                 .map(|app| {
-                    let mut value =
-                        json!({"target": app.target, "label": app.label, "available": true});
-                    if let Some(icon) = application_icon(&app) {
-                        value["icon"] = json!(icon);
-                    }
+                    let mut value = target_entry(app.target, app.label, application_icon(&app));
                     if target_spec(app.target)
                         .is_some_and(|spec| matches!(spec.kind, TargetKind::SessionCli(_)))
                         && let Some(occupancy) = occupancy
@@ -986,7 +978,8 @@ mod tests {
                 .collect()
         };
 
-        let text_targets = build_file_target_entries(all_apps(), true, true);
+        let file = Some(Path::new("example.elves_openin_unknown"));
+        let text_targets = build_file_target_entries(all_apps(), true, file);
         let text_ids: Vec<&str> = text_targets
             .iter()
             .map(|item| item["target"].as_str().unwrap())
@@ -1012,7 +1005,7 @@ mod tests {
             .into_iter()
             .filter(|app| app.target != "vscode")
             .collect();
-        let text_no_vscode = build_file_target_entries(without_vscode, true, true);
+        let text_no_vscode = build_file_target_entries(without_vscode, true, file);
         let no_vscode_ids: Vec<&str> = text_no_vscode
             .iter()
             .map(|item| item["target"].as_str().unwrap())
@@ -1023,7 +1016,7 @@ mod tests {
         );
 
         // 非文本文件仅保留 Default app
-        let non_text = build_file_target_entries(all_apps(), false, true);
+        let non_text = build_file_target_entries(all_apps(), false, file);
         let non_text_ids: Vec<&str> = non_text
             .iter()
             .map(|item| item["target"].as_str().unwrap())

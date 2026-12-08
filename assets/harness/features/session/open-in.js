@@ -15,7 +15,7 @@ import { relatedSessionView } from "./related-state.js";
 import { currentThreadDisplay } from "./thread-cache.js";
 
 // 用户要求统一实例相关 Open in 入口：
-// 1) 实例 CLI 会话入口（codexCli / claudeCli / antigravityCli）：无论本机还是 WSL 会话均使用对应实例品牌图标，点击进入当前会话；
+// 1) 实例 CLI 会话入口（codexCli / claudeCli / antigravityCli）：点击进入当前会话，无可用原图标时显示对应实例标识；
 // 2) 纯 WSL 入口（wsl）：仅对 WSL 会话开放，使用 WSL 企鹅图标，点击只进入对应 WSL 系统终端；
 // ID 须与独立服务 open_in.rs 的 TARGET_SPECS 同步，不能在前端再次过滤掉已支持应用。
 const applicationIds = new Set(["vscode", "visualStudio", "sublimeText", "githubDesktop",
@@ -43,7 +43,7 @@ function sessionTargetAllowed(targetId, context) {
 }
 const applicationPaths = {
   vscode: '<path d="M17.25 2.8 7.57 11.6 3.4 8.43 1.5 9.5v5l1.9 1.08 4.17-3.18 9.68 8.8L22.5 19V5l-5.25-2.2Zm-.2 5.08v8.24L11.75 12l5.3-4.12Z"/>',
-  // 用户要求保留浅色圆角底和蓝黄色文件夹图案；菜单图标框现与其他应用统一为对应文字的 1em。
+  // 仅当 Windows 没有返回所选文件的默认应用图标时，保留浅色底与蓝黄色文件夹。
   defaultApp: '<rect x="2" y="2" width="20" height="20" rx="5" fill="#f5f5f5"/><path d="M6 9a1.5 1.5 0 0 1 1.5-1.5h3L12 9h4.5a1.5 1.5 0 0 1 1.5 1.5v5A1.5 1.5 0 0 1 16.5 17h-9A1.5 1.5 0 0 1 6 15.5Z" fill="#eeb23e"/><path d="M8 11h8v4H8z" fill="#287acb"/><path d="M6 13.5h4l1 1.5h2l1-1.5h4v2a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 15.5Z" fill="#f7c454"/>',
   visualStudio: '<path d="m17.34 2.5-8.8 6.7-4.42-3.42L1.5 7.1v9.8l2.62 1.32 4.42-3.42 8.8 6.7 5.16-2.06V4.56L17.34 2.5ZM4.65 9.35 7.7 12l-3.05 2.65v-5.3Zm12.5-1.82v8.94L11.28 12l5.87-4.47Z"/>',
   githubDesktop: '<path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.86c-2.78.6-3.37-1.18-3.37-1.18-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.64.35-1.08.64-1.33-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.26-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02A9.6 9.6 0 0 1 12 6.84c.85 0 1.71.11 2.51.34 1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.38.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.69-4.57 4.94.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2Z"/>',
@@ -113,12 +113,14 @@ export function applicationIcon(target) {
     else if (["rider", "intellij"].includes(id)) node.append(element("span", "", id === "intellij" ? "IJ" : "RD"));
     else node.append(icon(["gitBash", "cmder", "powershell"].includes(id) ? "terminal" : "window"));
   };
-  // 用户要求实例 CLI 入口（无论本机还是 WSL）统一使用对应实例品牌图标；
-  // 纯 WSL 系统入口优先使用 wsl.exe 原生企鹅图标（加载失败或缺失时回退矢量企鹅图标）；Git Bash 使用安装程序图标。
-  if (!CLI_ICON_BY_TARGET[id] && typeof target?.icon === "string" && target.icon) {
+  // 用户要求所有入口优先使用实际程序原图；项目和文件一级菜单没有目标列表，从当前本机授权取同一 Explorer 图标。
+  const installedIcon = nativeIconData(target?.icon) || (id === "fileManager" && workspaceOpenInAvailable()
+    ? nativeIconData(session.openInExplorerIcon) : null);
+  if (installedIcon) {
     const image = element("img");
-    image.alt = ""; image.src = target.icon;
+    image.alt = "";
     image.addEventListener("error", () => { node.replaceChildren(); fallback(); }, { once: true });
+    image.src = installedIcon;
     node.append(image);
   } else fallback();
   return node;
@@ -138,14 +140,18 @@ function normalizeTargets(result, context) {
       && target.available === true && typeof target.label === "string" && target.label.length <= 80
       && target.label.trim() && !seen.has(target.target) && seen.add(target.target))
     .map(({ target, label, icon, occupancy }) => {
-      const installedIcon = typeof icon === "string" && icon.length <= 200000
-        && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(icon) ? icon : null;
+      const installedIcon = nativeIconData(icon);
       // 仅实例 CLI 会话入口带会话占用状态；纯 WSL 入口只进入系统终端，不参与会话占用锁定。
       const held = isSessionCliTarget(target) && ["free", "harnessIdle", "harnessBusy", "external"].includes(occupancy)
         ? occupancy : null;
       return { target, label, ...(installedIcon ? { icon: installedIcon } : {}), ...(held ? { occupancy: held } : {}) };
     });
   return { root: result.root, targets };
+}
+
+function nativeIconData(value) {
+  return typeof value === "string" && value.length <= 200000
+    && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : null;
 }
 
 function preferenceKey(context, root) {

@@ -5808,6 +5808,14 @@ async fn session(
     response["capabilities"]["sessionSendMode"] = json!(true);
     response["capabilities"]["sendShortcut"] = json!(true);
     response["transport"] = json!(if state.desktop { "desktop" } else { "remote" });
+    // 用户要求项目/文件的“在资源管理器中打开”即使没先展开 Open in，也显示同一原生图标。
+    // 仅本机授权返回已缓存的 PNG，不含安装路径，不为远程设备查询或增加新接口。
+    #[cfg(windows)]
+    if open_in::available(&state, &device)
+        && let Ok(Some(icon)) = tokio::task::spawn_blocking(open_in::explorer_icon).await
+    {
+        response["openInExplorerIcon"] = json!(icon);
+    }
     // 代理设置和会话管理已迁移到独立管理器；Harness 不再声明管理页面或管理 API 能力。
     response["capabilities"]["management"] = json!(false);
     // 用户要求远程会话配置保留在 Elves 本机 Harness 中；仅本机桌面入口声明此能力，远程网页与 Android 始终为 false。

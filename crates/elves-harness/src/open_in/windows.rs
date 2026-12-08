@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
 use image::ImageEncoder as _;
+use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
@@ -15,7 +16,9 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
     RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
 };
-use windows::Win32::UI::Shell::ExtractIconExW;
+use windows::Win32::UI::Shell::{
+    ExtractIconExW, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::PCWSTR;
 
@@ -217,6 +220,10 @@ pub(super) fn find_application(target: &str, root: &Path) -> Option<PathBuf> {
     found
 }
 
+pub(super) fn file_manager_executable() -> Option<PathBuf> {
+    executable(PathBuf::from(std::env::var_os("WINDIR")?).join("explorer.exe"))
+}
+
 fn find_application_uncached(target: &str) -> Option<PathBuf> {
     match target {
         "vscode" => app_path("Code.exe")
@@ -293,8 +300,7 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
                 })
             })
             .or_else(|| registered_open_with("GitHubDesktop.exe")),
-        "fileManager" => std::env::var_os("WINDIR")
-            .and_then(|root| executable(PathBuf::from(root).join("explorer.exe"))),
+        "fileManager" => file_manager_executable(),
         "gitBash" => registry_string(r"Software\GitForWindows", "InstallPath")
             .and_then(|root| executable(root.join("git-bash.exe")))
             .or_else(|| installed(&[r"Git\git-bash.exe", r"Programs\Git\git-bash.exe"]))
@@ -430,6 +436,9 @@ fn png_data_url(width: u32, height: u32, rgba: Vec<u8>) -> Option<String> {
 }
 
 pub(super) fn icon_data(path: &Path) -> Option<String> {
+    if !path.is_absolute() || !path.extension()?.eq_ignore_ascii_case("exe") {
+        return None;
+    }
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -453,6 +462,52 @@ pub(super) fn icon_data(path: &Path) -> Option<String> {
         cache.insert(cache_key, encoded.clone());
     }
     encoded
+}
+
+pub(super) fn default_app_icon(path: &Path) -> Option<String> {
+    use crate::desktop_launch::{resolve_file_association_app_id, resolve_file_association_executable};
+    // 必须展示默认应用而非文档类型图标或文件缩略图；部分商店应用只返回应用 ID，没有关联 EXE。
+    resolve_file_association_executable(path)
+        .filter(|exe| {
+            exe == path || !["rundll32.exe", "dllhost.exe", "ApplicationFrameHost.exe", "LaunchWinApp.exe"]
+                .iter().any(|host| exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case(host)))
+        })
+        .and_then(|exe| icon_data(&exe))
+        .or_else(|| registered_app_icon(&resolve_file_association_app_id(path)?))
+}
+
+fn registered_app_icon(id: &str) -> Option<String> {
+    elves_core::windows_integration::ComApartment::run_in_sta(|| {
+        let item: Vec<u16> = format!(r"shell:AppsFolder\{id}").encode_utf16().chain([0]).collect();
+        let factory: IShellItemImageFactory =
+            unsafe { SHCreateItemFromParsingName(PCWSTR(item.as_ptr()), None) }.ok()?;
+        let bitmap = BitmapHandle(
+            unsafe { factory.GetImage(SIZE { cx: 32, cy: 32 }, SIIGBF_ICONONLY) }.ok()?,
+        );
+        let mut info = BITMAP::default();
+        if unsafe {
+            GetObjectW(
+                HGDIOBJ(bitmap.0.0),
+                size_of::<BITMAP>() as i32,
+                Some((&mut info as *mut BITMAP).cast()),
+            )
+        } == 0 {
+            return None;
+        }
+        let (width, height) = (info.bmWidth.unsigned_abs(), info.bmHeight.unsigned_abs());
+        if !(1..=32).contains(&width) || !(1..=32).contains(&height) {
+            return None;
+        }
+        let dc = DeviceContext(unsafe { CreateCompatibleDC(None) });
+        if dc.0.is_invalid() {
+            return None;
+        }
+        let mut rgba = bitmap_pixels(dc.0, bitmap.0, width, height)?;
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        png_data_url(width, height, rgba)
+    }).ok().flatten()
 }
 
 fn icon_data_uncached(path: &Path) -> Option<String> {
@@ -1140,31 +1195,74 @@ mod tests {
         assert_eq!(image.into_raw(), pixels);
     }
 
-    #[test]
-    fn installed_git_and_wsl_icons_are_valid_png_when_available() {
+    fn assert_visible_png(data: &str) -> (u32, u32) {
         use base64::Engine as _;
-        for target in ["gitBash", "wsl"] {
-            let Some(executable) = find_application(target, Path::new(r"E:\\")) else {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert!((1..=256).contains(&image.width()) && (1..=256).contains(&image.height()));
+        assert!(image.pixels().any(|pixel| pixel.0[3] != 0));
+        image.dimensions()
+    }
+
+    #[test]
+    fn installed_open_in_programs_use_their_native_icons_when_available() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for spec in super::super::TARGET_SPECS {
+            let Some(executable) = find_application(spec.id, root) else {
                 continue;
             };
-            let url = icon_data(&executable)
-                .unwrap_or_else(|| panic!("无法提取 {} 的图标", executable.display()));
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(url.strip_prefix("data:image/png;base64,").unwrap())
-                .unwrap();
-            let image = image::load_from_memory(&bytes).unwrap();
-            assert!(image.width() > 0 && image.height() > 0);
-            assert!(image.width() <= 256 && image.height() <= 256);
-            assert!(
-                image.to_rgba8().pixels().any(|pixel| pixel.0[3] > 0),
-                "{target} 图标不能全透明"
-            );
-            eprintln!(
-                "已提取 {target} 图标：{} ({}x{})",
-                executable.display(),
-                image.width(),
-                image.height()
-            );
+            let mut app = application(spec.id, "");
+            app.executable = executable;
+            let data = super::super::application_icon(&app);
+            assert_eq!(data, icon_data(&app.executable), "{}", spec.label);
+            if let Some(data) = data {
+                eprintln!("{}：{:?}，{}", spec.label, assert_visible_png(&data), app.executable.display());
+            } else {
+                assert!(!matches!(spec.id, "gitBash" | "wsl" | "fileManager"), "{}", spec.label);
+            }
+        }
+    }
+
+    #[test]
+    fn session_cli_icon_never_uses_the_terminal_host_or_script_icon() {
+        let exe = file_manager_executable().unwrap();
+        let native = icon_data(&exe).unwrap();
+        let mut app = application("claudeCli", exe.to_str().unwrap());
+        let session = super::super::CliSession {
+            backend: "claude",
+            instance_id: "fixture".into(),
+            launch: CliSessionLaunch::Local { executable: exe },
+            arguments: Vec::new(),
+            window_title: String::new(),
+        };
+        app.cli_session = Some(session.clone());
+        assert_eq!(super::super::application_icon(&app), Some(native));
+        for launch in [
+            CliSessionLaunch::Local { executable: app.executable.with_extension("cmd") },
+            CliSessionLaunch::Wsl {
+                distribution: "fixture".into(), user: String::new(), linux_cwd: "/".into(),
+                executable: "/usr/bin/claude".into(),
+            },
+        ] {
+            app.cli_session = Some(super::super::CliSession { launch, ..session.clone() });
+            assert!(super::super::application_icon(&app).is_none());
+        }
+    }
+
+    #[test]
+    fn default_file_entry_uses_the_selected_files_handler_without_exposing_paths() {
+        let exe = file_manager_executable().unwrap();
+        let entries = super::super::build_file_target_entries(Vec::new(), false, Some(&exe));
+        let expected = icon_data(&exe).unwrap();
+        assert_eq!(entries[0]["icon"].as_str(), Some(expected.as_str()));
+        assert!(!entries[0].to_string().contains("explorer.exe"));
+        assert!(default_app_icon(Path::new("sample.elves_open_in_no_association")).is_none());
+        for path in [Path::new("sample.md"), Path::new("sample.txt"), Path::new("sample.png")] {
+            if let Some(data) = default_app_icon(path) {
+                eprintln!("默认应用 {}：{:?}", path.display(), assert_visible_png(&data));
+            }
         }
     }
 

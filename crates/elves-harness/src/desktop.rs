@@ -530,6 +530,8 @@ mod tests {
             local_session["capabilities"]["workspaceOpenIn"],
             cfg!(windows)
         );
+        #[cfg(windows)]
+        assert!(local_session["openInExplorerIcon"].as_str().unwrap().starts_with("data:image/png;base64,"));
         let remote_session: Value = client
             .get(format!("{remote_url}/api/session"))
             .header("Cookie", &remote_cookie)
@@ -544,6 +546,7 @@ mod tests {
         assert_eq!(remote_session["transport"], "remote");
         assert_eq!(remote_session["capabilities"]["management"], false);
         assert_eq!(remote_session["capabilities"]["workspaceOpenIn"], false);
+        assert!(remote_session.get("openInExplorerIcon").is_none());
         // 用户要求“关闭其他占用”在本机客户端、网页、PWA、手机和 Android 上一样可用：两种设备都声明该能力，
         // 直接请求也按同一规则校验和路由，不再按设备类型拒绝（与上面的宿主机启动能力相反，不能把它改回本机专属）。
         assert_eq!(

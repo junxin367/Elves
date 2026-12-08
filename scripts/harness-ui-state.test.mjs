@@ -7723,7 +7723,7 @@ test("Open in 前端接受独立服务的全部目标，统一实例入口按 WS
     .some(target => target.target === "wsl"), false, "本机实例不能被旧后台的 WSL 项误启用");
 });
 
-test("Open in 实例 CLI 统一使用对应实例图标，纯 WSL 入口使用企鹅图标，Git Bash 使用安装程序图标", () => {
+test("Open in 所有程序优先使用原生 PNG，无图标时保留对应备用标识", () => {
   const element = (tag, className = "", text = "") => ({
     tag, className, textContent: text, children: [], attributes: {}, events: {},
     setAttribute(name, value) { this.attributes[name] = String(value); },
@@ -7747,6 +7747,21 @@ test("Open in 实例 CLI 统一使用对应实例图标，纯 WSL 入口使用�
   assert.equal(result.targets[0].icon, icon);
   assert.equal(result.targets[1].icon, icon);
   assert.equal(result.targets[2].icon, undefined, "非 PNG 数据不能进入图片地址");
+  for (const target of ["vscode", "visualStudio", "sublimeText", "intellij", "rider", "fileManager",
+    "githubDesktop", "cmder", "powershell", "defaultApp"]) {
+    const img = context.applicationIcon({ target, icon }).children[0];
+    assert.equal(img.src, icon, target);
+    assert.equal(img.tag, "img", target);
+  }
+  const sublime = context.applicationIcon({ target: "sublimeText", icon });
+  sublime.children[0].events.error();
+  assert.equal(sublime.textContent, "S");
+  const fileContext = { path: "file.md" };
+  const defaultRow = { target: "defaultApp", label: "Default app", available: true, icon };
+  const defaults = context.normalizeTargets({ ok: true, root: "E:\\项目", path: fileContext.path,
+    targets: [defaultRow] }, fileContext);
+  assert.equal(context.applicationIcon(defaults.targets[0]).children[0].src, icon);
+  assert.equal(context.applicationIcon({ target: "sublimeText", icon: "file:///icon.png" }).textContent, "S");
 
   // Git Bash 使用安装程序图标，加载失败回退终端图标
   const gitNode = context.applicationIcon(result.targets[0]), gitImg = gitNode.children[0];
@@ -7763,10 +7778,13 @@ test("Open in 实例 CLI 统一使用对应实例图标，纯 WSL 入口使用�
   assert.equal(wslNode.children.at(-1).className, "ui-icon wsl", "WSL 图片失败回退企鹅图标");
   assert.equal(context.applicationIcon({ target: "wsl" }).children[0].className, "ui-icon wsl");
 
-  // 实例 CLI 入口（无论本机还是 WSL）统一使用对应实例品牌图标（不接受外部 PNG 覆盖）
+  // 只有本机可提取的 CLI 报原生图标；原图缺失或加载失败时才使用对应实例标识。
   for (const [targetId, brand] of [["codexCli", "codex"], ["claudeCli", "claude"], ["antigravityCli", "antigravity"]]) {
     const cliNode = context.applicationIcon({ target: targetId, icon });
-    assert.equal(cliNode.children[0].className, `ui-icon ${brand}`, `${targetId} 须使用 ${brand} 实例图标`);
+    assert.equal(cliNode.children[0].src, icon);
+    cliNode.children[0].events.error();
+    assert.equal(cliNode.children[0].className, `ui-icon ${brand}`);
+    assert.equal(context.applicationIcon({ target: targetId }).children[0].className, `ui-icon ${brand}`);
   }
 });
 
@@ -7928,11 +7946,13 @@ test("项目右键菜单在本机桌面端提供“在资源管理器中打开�
     setAttribute(k, v) { this.attributes[k] = v; },
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.children = items; },
+    addEventListener() {},
   });
   const context = rawVm.createContext({
     nativeConnectionVersion: 1, pageLeaving: false, creating: false, selectedId: null, thread: null,
     sidebar: { projects: [project], recent: [], pinnedThreads: [] },
-    session: { transport: "desktop", readOnly: false, device: { id: "device-a" }, capabilities: { workspaceOpenIn: true } },
+    session: { transport: "desktop", readOnly: false, device: { id: "device-a" },
+      capabilities: { workspaceOpenIn: true }, openInExplorerIcon: "data:image/png;base64,iVBORw0KGgo=" },
     privateInputScope: value => value?.device?.id || null,
     randomId: () => "req-project-explorer-1",
     validateRemoteReceipt: (response, requestId) => ({ state: "completed", requestId, result: response }),
@@ -7960,7 +7980,7 @@ test("项目右键菜单在本机桌面端提供“在资源管理器中打开�
     ["openInExplorer", "在资源管理器中打开"],
   ]);
   const renderedIcon = options[2].renderIcon();
-  assert.match(renderedIcon.className, /workspace-open-in-fileManager/, "复用 Open in 彩色 File Explorer 图标");
+  assert.equal(renderedIcon.children[0].src, context.session.openInExplorerIcon, "无需先展开顶部菜单即可显示 Explorer 原图");
   await explorer.open();
   assert.equal(requests.length, 1);
   assert.equal(requests[0].path, "/api/workspace/open-in");

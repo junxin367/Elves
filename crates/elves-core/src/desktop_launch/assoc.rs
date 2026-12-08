@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
-    AL_EFFECTIVE, ASSOCF_INIT_FIXED_PROGID, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE,
+    AL_EFFECTIVE, ASSOCF_INIT_FIXED_PROGID, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR, ASSOCSTR_APPID, ASSOCSTR_EXECUTABLE,
     AT_URLPROTOCOL, ApplicationAssociationRegistration, AssocQueryStringW,
     IApplicationAssociationRegistration,
 };
@@ -85,32 +85,36 @@ pub(super) fn resolve_default_browser_executable(scheme: &str) -> Result<PathBuf
     .map_err(|_| LaunchError::DefaultBrowserUnavailable("无法读取系统默认浏览器".into()))?
 }
 
-/// 按文件扩展名只读预查默认关联程序可执行路径，仅用于启动后的前台窗口匹配；查不到时返回 None，不阻断 ShellExecute。
-pub(super) fn resolve_file_association_executable(path: &Path) -> Option<PathBuf> {
-    let ext = path.extension()?.to_str()?;
+fn association_value(ext: &str, kind: ASSOCSTR) -> Option<OsString> {
     if ext.is_empty() || ext.len() > 64 || !ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return None;
     }
-    if ext.eq_ignore_ascii_case("exe") {
-        return (path.is_absolute() && path.is_file()).then(|| path.to_path_buf());
-    }
     let dot_ext: Vec<u16> = format!(".{ext}").encode_utf16().chain([0]).collect();
-    let mut executable = vec![0u16; 32_768];
-    let mut length = executable.len() as u32;
+    let mut value = vec![0u16; 32_768];
+    let mut length = value.len() as u32;
     let result = unsafe {
         AssocQueryStringW(
             ASSOCF_INIT_IGNOREUNKNOWN,
-            ASSOCSTR_EXECUTABLE,
+            kind,
             PCWSTR(dot_ext.as_ptr()),
             w!("open"),
-            PWSTR(executable.as_mut_ptr()),
+            PWSTR(value.as_mut_ptr()),
             &mut length,
         )
     };
-    if result.is_err() || length < 2 || length as usize > executable.len() {
+    if result.is_err() || length < 2 || length as usize > value.len() {
         return None;
     }
-    let candidate = PathBuf::from(OsString::from_wide(&executable[..length as usize - 1]));
+    Some(OsString::from_wide(&value[..length as usize - 1]))
+}
+
+/// 只读预查原文件的默认应用，用于前台匹配和 Open in 图标；查不到不阻断系统打开动作。
+pub fn resolve_file_association_executable(path: &Path) -> Option<PathBuf> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("exe") {
+        return (path.is_absolute() && path.is_file()).then(|| path.to_path_buf());
+    }
+    let candidate = PathBuf::from(association_value(ext, ASSOCSTR_EXECUTABLE)?);
     if candidate
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("OpenWith.exe"))
@@ -123,6 +127,19 @@ pub(super) fn resolve_file_association_executable(path: &Path) -> Option<PathBuf
             .is_some_and(|item| item.eq_ignore_ascii_case("exe"))
         && candidate.is_file())
     .then_some(candidate)
+}
+
+/// 返回可安全作为 AppsFolder 单个子项使用的默认应用 ID；不解析关联命令或打开文件。
+pub fn resolve_file_association_app_id(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    let id = association_value(ext, ASSOCSTR_APPID)?.into_string().ok()?;
+    (id.len() <= 128
+        && id.bytes().any(|b| b.is_ascii_alphanumeric())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-!{}".contains(&b)))
+    .then_some(id)
 }
 
 /// 返回系统 `explorer.exe` 绝对路径，供文件定位与目录打开统一用于前台窗口归属匹配。

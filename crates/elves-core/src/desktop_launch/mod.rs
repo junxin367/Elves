@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 mod assoc;
 #[cfg(windows)]
+pub use assoc::{resolve_file_association_app_id, resolve_file_association_executable};
+#[cfg(windows)]
 mod foreground;
 #[cfg(windows)]
 mod start;
