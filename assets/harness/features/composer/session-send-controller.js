@@ -53,7 +53,7 @@ import {
 } from "./composer-rules.js";
 import { codexCreationDefaultsState, creationProject } from "./creation-state.js";
 import {
-  deleteDraft, failedInputRecoveries, inputDraftEmpty, matchingDraft,
+  deleteDraft, failedInputRecoveries, inputDraftEmpty, matchingDraft, newDraftKey,
   persistQueuedEditDraft, persistQueuedEdits, persistSmallInputRecoveries,
   recoveryGeneration, rememberQueuedMessageEdit,
   scheduledMessageDrafts, storeDraft, storedDraft, submittedDrafts
@@ -266,9 +266,10 @@ export function createSessionSendController({
     return true;
   }
 
-  function clearSessionSubmittedInput(payload, { persistDelete = false, allowModelReset = true } = {}) {
+  function clearSessionSubmittedInput(payload, { persistDelete = false, allowModelReset = true, currentDraft = null } = {}) {
     if (!payload) return;
-    const key = payload.threadId || currentKey();
+    const key = payload.threadId
+      || (payload.backend ? newDraftKey(payload.projectId, payload.backend, payload.instanceId) : currentKey());
     const scope = currentScope();
     const choice = submittedDrafts.get(payload)?.modelChoice;
     const backend = activePaneBackend();
@@ -282,6 +283,11 @@ export function createSessionSendController({
       if (state.selectedModel === choice.model) state.selectedModel = "";
       if (state.selectedEffort === choice.effort) state.selectedEffort = "";
     }
+    // 清理存储草稿前先固定当前编辑区快照：deleteDraft(key) 会同步删除 draftPermissionChoices 与 scheduledMessageDrafts，
+    // 两者均参与 matchingDraft 比对；若在 deleteDraft 之后再调用 draftSnapshot()，新建会话显式权限（如无限制）或撤回定时消息重发
+    // 会因字段已删而误判失配，导致发送成功后编辑框内容无法清空。同步核对：draft-restore.js（clearSubmittedDraft）。
+    const canClearEditor = !isDisposed() && !attachments.isLoading() && (!key || currentKey() === key);
+    const editorDraft = canClearEditor ? (currentDraft || draftSnapshot()) : null;
     if (persistDelete && key) {
       if (matchingDraft(storedDraft(key), payload)) {
         deleteDraft(key);
@@ -292,7 +298,8 @@ export function createSessionSendController({
       }
       let smallChanged = false;
       for (const [id, failed] of [...failedInputRecoveries.entries()]) {
-        const failedKey = failed?.payload?.threadId || "";
+        const failedKey = failed?.payload?.threadId
+          || (failed?.payload?.backend ? newDraftKey(failed.payload.projectId, failed.payload.backend, failed.payload.instanceId) : "");
         if (failedKey !== key || failed.deviceId !== session?.device?.id) continue;
         if (failed.recoveryScope && failed.recoveryScope !== scope) continue;
         if (!matchingDraft(failed.draft, payload)) continue;
@@ -304,9 +311,8 @@ export function createSessionSendController({
         try { persistSmallInputRecoveries(); } catch {}
       }
     }
-    if (isDisposed() || attachments.isLoading()) return;
-    if (key && currentKey() !== key) return;
-    if (!matchingDraft(draftSnapshot(), payload)) return;
+    if (!editorDraft) return;
+    if (!matchingDraft(editorDraft, payload)) return;
     awaitingDraftRestore = false;
     lastBoundDraftKey = currentKey() || "";
     cancelPromptOptimizationForScope(promptOptimizationScopeKey(scope, key, null), {

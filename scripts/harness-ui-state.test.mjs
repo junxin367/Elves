@@ -24497,6 +24497,216 @@ test("新建会话发送成功后，显式权限草稿和图片不会阻止编�
   assert.equal(context.draftPermissionChoices.has(key), false);
 });
 
+test("SessionSendController 快/慢回执清理显式权限与撤回定时草稿时先固定编辑框快照并可靠清空", () => {
+  const createHarness = ({ key, initialText, permissionMode = "", scheduledMessage = null, backend = "antigravity" }) => {
+    const prompt = { value: initialText, editHistory: { reset() {} } };
+    const drafts = new Map([[key, initialText]]);
+    const draftPermissionChoices = new Map(permissionMode ? [[key, permissionMode]] : []);
+    const scheduledMessageDrafts = new Map(scheduledMessage ? [[key, scheduledMessage]] : []);
+    const submittedDrafts = new WeakMap();
+    const state = {
+      selectedSkills: [],
+      quotedReferences: [],
+      selectedGoal: null,
+      selectedScheduledAt: null,
+      selectedModel: "",
+      selectedEffort: "",
+      modelChoiceVersion: 1
+    };
+    let clearedAttachments = 0;
+    let resetCalls = 0;
+    let submittedClearedCalls = 0;
+    let activeKey = key;
+    const snapshot = () => ({
+      text: prompt.value,
+      skills: [],
+      attachments: [],
+      quotes: [],
+      goalMode: state.selectedGoal,
+      scheduledAtMs: state.selectedScheduledAt,
+      ...(scheduledMessageDrafts.has(activeKey) ? { scheduledMessage: { ...scheduledMessageDrafts.get(activeKey) } } : {}),
+      ...(draftPermissionChoices.has(activeKey) ? { permissionMode: draftPermissionChoices.get(activeKey) } : {})
+    });
+    const stored = k => ({
+      text: drafts.get(k) || "",
+      skills: [],
+      attachments: [],
+      quotes: [],
+      goalMode: null,
+      scheduledAtMs: null,
+      ...(scheduledMessageDrafts.has(k) ? { scheduledMessage: { ...scheduledMessageDrafts.get(k) } } : {}),
+      ...(draftPermissionChoices.has(k) ? { permissionMode: draftPermissionChoices.get(k) } : {})
+    });
+    const deleteDraft = k => {
+      drafts.delete(k);
+      draftPermissionChoices.delete(k);
+      scheduledMessageDrafts.delete(k);
+    };
+    const context = vm.createContext({
+      session: { device: { id: "device-a", createdAtMs: 1 } },
+      state,
+      prompt,
+      drafts,
+      draftPermissionChoices,
+      scheduledMessageDrafts,
+      failedInputRecoveries: new Map(),
+      submittedDrafts,
+      recoveryScope: "scope",
+      awaitingDraftRestore: false,
+      lastBoundDraftKey: key,
+      attachments: { isLoading: () => false, clear: () => { clearedAttachments += 1; } },
+      isDisposed: () => false,
+      currentKey: () => activeKey,
+      currentScope: () => "scope",
+      activePaneBackend: () => backend,
+      shouldResetComposerModelChoice: () => false,
+      newDraftKey: (projectId, b, instanceId) =>
+        instanceId && instanceId !== "codex:local" ? `$new:instance:${instanceId}:${projectId || ""}` : `$new:${projectId || ""}`,
+      draftSnapshot: snapshot,
+      snapshotDraft: snapshot,
+      storedDraft: stored,
+      deleteDraft,
+      cancelPromptOptimizationForScope() {},
+      promptOptimizationScopeKey: (s, k) => `${s}:${k}`,
+      recoveryStore: { remove: async () => {} },
+      persistSmallInputRecoveries() {},
+      composerPrompt: text => String(text).trim(),
+      sameSkills: (left, right) => JSON.stringify(left) === JSON.stringify(right),
+      isCommandSkillPath: () => false,
+      serializeQuotesPayload: list => list || [],
+      writePromptContent: (el, text) => { el.value = String(text ?? ""); },
+      onInputReset: () => { resetCalls += 1; },
+      onSubmittedCleared: () => { submittedClearedCalls += 1; },
+      resizeEditorInput() {},
+      updateComposer() {},
+      isClaude: () => backend === "claude",
+      isAntigravity: () => backend === "antigravity",
+      privateInputScope: () => "scope",
+      readMainComposerState: () => state,
+      getMainPaneAttachments: () => ({ isLoading: () => false, clear: () => { clearedAttachments += 1; } }),
+      getMainPaneRef: () => prompt,
+      getMainPaneComposer: () => ({
+        clearSubmittedInput: (payload, options) => context.clearSessionSubmittedInput(payload, options)
+      }),
+      getConversationPanesForThread: () => []
+    });
+    const code = [
+      sourceSection("function matchingDraft("),
+      sourceSection("function clearSessionSubmittedInput(", "function currentPendingReceipt("),
+      sourceSection("function clearSubmittedDraft(")
+    ].join("\n");
+    vm.runInContext(code, context);
+    return {
+      context,
+      prompt,
+      drafts,
+      draftPermissionChoices,
+      scheduledMessageDrafts,
+      submittedDrafts,
+      setActiveKey: next => { activeKey = next; },
+      stats: () => ({ clearedAttachments, resetCalls, submittedClearedCalls })
+    };
+  };
+
+  // 1) 快回执（persistDelete: true）：新建 Antigravity 会话带显式无限制权限与尾换行，发送成功后必须清空编辑框
+  const fastNewKey = "$new:instance:antigravity:wsl:cc-us:proj-1";
+  const fastNew = createHarness({
+    key: fastNewKey,
+    initialText: "今天调整过claude的图标\n",
+    permissionMode: "bypassPermissions",
+    backend: "antigravity"
+  });
+  const fastNewPayload = {
+    projectId: "proj-1",
+    backend: "antigravity",
+    instanceId: "antigravity:wsl:cc-us",
+    prompt: "今天调整过claude的图标",
+    permissionMode: "bypassPermissions"
+  };
+  fastNew.submittedDrafts.set(fastNewPayload, {
+    text: "今天调整过claude的图标\n",
+    skills: [],
+    attachments: [],
+    quotes: [],
+    goalMode: null,
+    scheduledAtMs: null,
+    permissionMode: "bypassPermissions"
+  });
+  fastNew.context.clearSessionSubmittedInput(fastNewPayload, { persistDelete: true, allowModelReset: true });
+  assert.equal(fastNew.prompt.value, "", "快回执删除显式权限草稿后仍必须清空编辑框内容");
+  assert.equal(fastNew.drafts.has(fastNewKey), false);
+  assert.equal(fastNew.draftPermissionChoices.has(fastNewKey), false);
+  assert.equal(fastNew.stats().submittedClearedCalls, 1);
+
+  // 2) 慢回执（draft-restore::clearSubmittedDraft -> composer.clearSubmittedInput）：同样必须穿透清空编辑框
+  const slowNew = createHarness({
+    key: fastNewKey,
+    initialText: "慢回执新建显式权限消息",
+    permissionMode: "bypassPermissions",
+    backend: "antigravity"
+  });
+  const slowNewPayload = {
+    projectId: "proj-1",
+    backend: "antigravity",
+    instanceId: "antigravity:wsl:cc-us",
+    prompt: "慢回执新建显式权限消息",
+    permissionMode: "bypassPermissions"
+  };
+  slowNew.submittedDrafts.set(slowNewPayload, {
+    text: "慢回执新建显式权限消息",
+    skills: [],
+    attachments: [],
+    quotes: [],
+    goalMode: null,
+    scheduledAtMs: null,
+    permissionMode: "bypassPermissions"
+  });
+  slowNew.context.clearSubmittedDraft(slowNewPayload, true);
+  assert.equal(slowNew.prompt.value, "", "慢回执经 composer.clearSubmittedInput 也必须清空显式权限新建编辑框");
+  assert.equal(slowNew.draftPermissionChoices.has(fastNewKey), false);
+
+  // 3) 快回执重发撤回的定时消息：deleteDraft 会删 scheduledMessageDrafts，也必须先固定快照并清空编辑框
+  const schedKey = "thread-sched-1";
+  const sched = createHarness({
+    key: schedKey,
+    initialText: "撤回后重发的定时消息",
+    scheduledMessage: { withdrawalId: "w-1", permissionMode: "auto" },
+    backend: "codex"
+  });
+  const schedPayload = { threadId: schedKey, prompt: "撤回后重发的定时消息" };
+  sched.submittedDrafts.set(schedPayload, {
+    text: "撤回后重发的定时消息",
+    skills: [],
+    attachments: [],
+    quotes: [],
+    goalMode: null,
+    scheduledAtMs: null,
+    scheduledMessage: { withdrawalId: "w-1", permissionMode: "auto" }
+  });
+  sched.context.clearSessionSubmittedInput(schedPayload, { persistDelete: true, allowModelReset: true });
+  assert.equal(sched.prompt.value, "", "重发撤回的定时消息成功后必须清空编辑框");
+  assert.equal(sched.scheduledMessageDrafts.has(schedKey), false);
+
+  // 4) 发后保护：发送后用户又改了权限或改了正文时，不得误清编辑框
+  const edited = createHarness({
+    key: fastNewKey,
+    initialText: "已发送后又改了的新内容",
+    permissionMode: "bypassPermissions",
+    backend: "antigravity"
+  });
+  edited.submittedDrafts.set(fastNewPayload, {
+    text: "今天调整过claude的图标\n",
+    skills: [],
+    attachments: [],
+    quotes: [],
+    goalMode: null,
+    scheduledAtMs: null,
+    permissionMode: "bypassPermissions"
+  });
+  edited.context.clearSessionSubmittedInput(fastNewPayload, { persistDelete: true, allowModelReset: true });
+  assert.equal(edited.prompt.value, "已发送后又改了的新内容", "发送后用户修改了正文时必须保留新编辑");
+});
+
 test("Claude 模型匹配优先精确值，未知或未报告等级不猜测，Codex 不扩展别名规则", () => {
   const h = claudeAliasModelMenuHarness();
   h.context.models.push({ model: "claude-opus-5-5", supportedReasoningEfforts: [{ reasoningEffort: "low" }] });

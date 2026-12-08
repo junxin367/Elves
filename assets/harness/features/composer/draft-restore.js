@@ -348,8 +348,11 @@ export function clearSubmittedDraft(payload, current = true) {
   }
   try { persistSmallInputRecoveries(); } catch {}
   if (current && getMainPaneAttachments()?.isLoading?.() === true) return;
-  // 新建会话清理前先固定当前编辑器快照；显式权限属于匹配字段，deleteDraft 会同步删除权限选择。
+  // 新建会话清理前先固定当前编辑器快照；显式权限与撤回定时草稿均属于匹配字段，deleteDraft 会同步删除对应记录。
   const currentDraft = current ? snapshotDraft() : null;
+  const sidePanes = payload?.threadId && typeof getConversationPanesForThread === "function"
+    ? getConversationPanesForThread(payload.threadId) : [];
+  const sideDrafts = new Map(sidePanes.map(pane => [pane, pane?.composer?.draftSnapshot?.() || null]));
   if (matchingDraft(storedDraft(key), payload)) {
     deleteDraft(key);
     if (typeof cancelPromptOptimizationForScope === "function" && typeof promptOptimizationScopeKey === "function") {
@@ -362,8 +365,9 @@ export function clearSubmittedDraft(payload, current = true) {
   if (currentDraft && matchingDraft(currentDraft, payload)) {
     const composer = typeof getMainPaneComposer === "function" ? getMainPaneComposer() : null;
     if (composer && typeof composer.clearSubmittedInput === "function") {
-      // 主面板模型重置已由本函数顶部统一判定完毕，传递 allowModelReset: false 避免下游重复清理或绕过守卫。
-      composer.clearSubmittedInput(payload, { persistDelete: false, allowModelReset: false });
+      // 主面板模型重置已由本函数顶部统一判定完毕，传递 allowModelReset: false 避免下游重复清理或绕过守卫；
+      // 同时透传 deleteDraft 前固定的 currentDraft，防止下游重采样丢失已删除的显式权限/撤回定时草稿字段。
+      composer.clearSubmittedInput(payload, { persistDelete: false, allowModelReset: false, currentDraft });
     } else {
       const promptEl = getMainPaneRef("prompt");
       if (promptEl) promptEl.value = "";
@@ -374,8 +378,10 @@ export function clearSubmittedDraft(payload, current = true) {
     }
   }
   if (payload?.threadId && typeof getConversationPanesForThread === "function") {
-    for (const pane of getConversationPanesForThread(payload.threadId)) {
-      pane.clearSubmittedInput?.(payload);
+    for (const pane of sidePanes) {
+      const sideDraft = sideDrafts.get(pane);
+      if (sideDraft) pane.clearSubmittedInput?.(payload, { currentDraft: sideDraft });
+      else pane.clearSubmittedInput?.(payload);
     }
   }
 }
