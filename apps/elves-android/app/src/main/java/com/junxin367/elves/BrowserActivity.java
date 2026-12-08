@@ -10,6 +10,7 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -84,7 +85,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private static final long CHROME_FADE_MS = 180L;
     private static final long SEGMENT_SWITCH_MS = 160L;
 
-    private enum RenderedSurface { HOME, WEB, LIBRARY, DIAGNOSTICS, SETTINGS, CREDENTIALS }
+    private enum RenderedSurface { HOME, WEB, TABS, LIBRARY, DIAGNOSTICS, SETTINGS, CREDENTIALS }
 
     private int background, foreground, muted, line, surface, accent;
     private int cardColor, accentTextColor, accentSoftColor, okFg, okBg, errFg, errBg, errSolid, errBoxBg, errBoxLine, neutralBg;
@@ -98,7 +99,11 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private Button subClearButton;
     private ProgressBar progress;
     private FrameLayout content, webContainer;
-    private View homePage, libraryPage, diagnosticsPage, settingsPage, credentialsPage;
+    private View homePage, tabsPage, libraryPage, diagnosticsPage, settingsPage, credentialsPage;
+    private TextView tabsHeadingView;
+    private ScrollView tabsScroll;
+    private LinearLayout tabsListBody, tabsBottomBar;
+    private ImageButton tabsClearAllBtn;
     private LinearLayout errorOverlay;
     private TextView errorTitleView, errorDetailView;
     private Button errorDiagButton, errorRetryButton;
@@ -131,14 +136,16 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private String credentialsQuery = "";
     private final Set<String> revealedCredentialIds = new HashSet<>();
 
-    // 底部导航壳层（网页单行方案 A / 首页 3 等分栏）
+    // 底部导航壳层（网页单行方案：会话/标签页 — 地址胶囊 — 首页/更多；首页 4 等分：首页/标签页/书签/更多）
     private LinearLayout bottomChrome, webBottomBar, appNavBar;
     private ImageView pillLeadIcon;
     private TextView pillAddressText;
     private ImageButton pillReloadButton;
-    private LinearLayout webHomeBtn;
+    private LinearLayout webTabsBtn, webHomeBtn;
+    private TextView webTabsCountText;
     private FrameLayout webMoreBtn;
-    private LinearLayout appHomeTab, appLibraryTab, appMoreTab;
+    private LinearLayout appHomeTab, appTabsTab, appLibraryTab, appMoreTab;
+    private TextView appTabsCountText;
 
     // 沉浸式搜索 / 地址编辑层（参考底部多行悬浮输入卡 + 底部对齐候选列表）
     private LinearLayout addressOverlay, addressSuggestionsBody;
@@ -163,6 +170,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private final BrowserUiState uiState = new BrowserUiState();
     private boolean launchIntentApplied;
     private long lastHomeLibraryVersion = -1L;
+    private long lastTabsVersion = -1L;
+    private long lastActiveTabId = -1L;
     private long lastLibraryVersion = -1L;
     private boolean lastLibraryShowingHistory;
     private String lastLibraryQuery = "";
@@ -289,12 +298,16 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         return Color.rgb(Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, b)));
     }
 
-    @SuppressWarnings("deprecation")
     private void applySystemBars(int navColor) {
-        getWindow().getDecorView().setBackgroundColor(background);
-        getWindow().setStatusBarColor(background);
+        applySystemBars(background, navColor);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applySystemBars(int statusColor, int navColor) {
+        getWindow().getDecorView().setBackgroundColor(statusColor);
+        getWindow().setStatusBarColor(statusColor);
         getWindow().setNavigationBarColor(navColor);
-        boolean lightStatus = isLightColor(background);
+        boolean lightStatus = isLightColor(statusColor);
         boolean lightNav = isLightColor(navColor);
         boolean appliedByInsetsController = false;
         if (Build.VERSION.SDK_INT >= 30) {
@@ -375,6 +388,9 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         homePage = buildHomePage();
         content.addView(homePage, new FrameLayout.LayoutParams(-1, -1));
 
+        tabsPage = buildTabsPage();
+        content.addView(tabsPage, new FrameLayout.LayoutParams(-1, -1));
+
         libraryPage = buildLibraryPage();
         content.addView(libraryPage, new FrameLayout.LayoutParams(-1, -1));
 
@@ -427,9 +443,16 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         boolean chromeHandlesNav = bottomChrome != null
             && bottomChrome.getVisibility() == View.VISIBLE
             && insetBottomIme <= insetBottomSys;
-        root.setPadding(insetLeft, insetTop, insetRight, chromeHandlesNav ? 0 : bottomSafe);
+        boolean tabsBarHandlesNav = tabsPage != null
+            && tabsPage.getVisibility() == View.VISIBLE
+            && insetBottomIme <= insetBottomSys;
+        boolean bottomHandled = chromeHandlesNav || tabsBarHandlesNav;
+        root.setPadding(insetLeft, insetTop, insetRight, bottomHandled ? 0 : bottomSafe);
         if (bottomChrome != null) {
             bottomChrome.setPadding(0, 0, 0, chromeHandlesNav ? insetBottomSys : 0);
+        }
+        if (tabsBottomBar != null) {
+            tabsBottomBar.setPadding(0, 0, 0, tabsBarHandlesNav ? insetBottomSys : 0);
         }
         if (addressOverlay != null) {
             addressOverlay.setPadding(insetLeft, insetTop, insetRight, bottomSafe);
@@ -611,6 +634,258 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
                     () -> navigateSaved(entry.url), () -> session.removeHistory(entry.url), false));
             }
         }
+    }
+
+    // ================= 1.5 多标签页管理页（不含无痕模式） =================
+    // 用户要求：在首页（首页右侧）与浏览页（会话右侧）提供标签页入口，不支持无痕模式；
+    // 采用大圆角堆叠预览卡片 + 底部三操作栏（返回 / 新建 / 清空）的轻量多标签管理界面。
+    private View buildTabsPage() {
+        LinearLayout wrap = column();
+        wrap.setBackgroundColor(surface);
+
+        FrameLayout topBar = new FrameLayout(this);
+        topBar.setBackgroundColor(surface);
+        tabsHeadingView = text("标签页 (1)", fontSize * 1.0f, foreground);
+        tabsHeadingView.setTypeface(null, Typeface.BOLD);
+        tabsHeadingView.setGravity(Gravity.CENTER);
+        topBar.addView(tabsHeadingView, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        wrap.addView(topBar, new LinearLayout.LayoutParams(-1, dp(44)));
+
+        tabsScroll = new ScrollView(this);
+        tabsScroll.setFillViewport(true);
+        tabsScroll.setVerticalScrollBarEnabled(false);
+        tabsScroll.setClipToPadding(false);
+        tabsListBody = column();
+        tabsListBody.setPadding(dp(18), dp(8), dp(18), dp(24));
+        tabsListBody.setClipChildren(false);
+        tabsListBody.setClipToPadding(false);
+        tabsScroll.addView(tabsListBody, new ScrollView.LayoutParams(-1, -2));
+        wrap.addView(tabsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        tabsBottomBar = column();
+        tabsBottomBar.setBackgroundColor(surface);
+        tabsBottomBar.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
+
+        LinearLayout actionRow = row();
+        actionRow.setMinimumHeight(dp(54));
+
+        ImageButton backBtn = tabsActionButton(R.drawable.browser_back, "关闭标签页管理", () -> {
+            applyUiTransition(uiState.closeTabs());
+        });
+        ImageButton addBtn = tabsActionButton(R.drawable.browser_plus, "新建标签页", () -> {
+            if (!ready || session == null) return;
+            try {
+                session.createNewHomeTab();
+                uiState.markWebEnteredFromHome(false);
+                applyUiTransition(uiState.closeTabs());
+            } catch (IllegalStateException full) {
+                Toast.makeText(this, full.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        });
+        tabsClearAllBtn = tabsActionButton(R.drawable.browser_trash, "关闭全部标签页", () -> {
+            if (!ready || session == null) return;
+            confirmCloseAllTabs();
+        });
+
+        actionRow.addView(backBtn, new LinearLayout.LayoutParams(0, dp(54), 1));
+        actionRow.addView(addBtn, new LinearLayout.LayoutParams(0, dp(54), 1));
+        actionRow.addView(tabsClearAllBtn, new LinearLayout.LayoutParams(0, dp(54), 1));
+        tabsBottomBar.addView(actionRow, new LinearLayout.LayoutParams(-1, dp(54)));
+        wrap.addView(tabsBottomBar, new LinearLayout.LayoutParams(-1, -2));
+
+        return wrap;
+    }
+
+    private ImageButton tabsActionButton(int iconRes, String desc, Runnable action) {
+        ImageButton btn = new ImageButton(this);
+        btn.setImageResource(iconRes);
+        btn.setImageTintList(ColorStateList.valueOf(foreground));
+        btn.setContentDescription(desc);
+        btn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        btn.setPadding(dp(16), dp(15), dp(16), dp(15));
+        btn.setBackground(ripple());
+        btn.setOnClickListener(v -> {
+            if (!v.isEnabled()) return;
+            haptics.perform(v, "haptic-click");
+            action.run();
+        });
+        return btn;
+    }
+
+    private void renderTabsPage() {
+        if (session == null || tabsListBody == null) return;
+        List<BrowserSession.TabSnapshot> snapshots = session.tabSnapshots();
+        lastTabsVersion = session.tabsVersion();
+        lastActiveTabId = session.activeTabId();
+
+        int count = snapshots.size();
+        if (tabsHeadingView != null) {
+            tabsHeadingView.setText("标签页 (" + count + ")");
+        }
+        boolean canClearAll = count > 1 || (count == 1 && !snapshots.get(0).home);
+        if (tabsClearAllBtn != null) {
+            tabsClearAllBtn.setEnabled(ready && canClearAll);
+            tabsClearAllBtn.setAlpha(ready && canClearAll ? 1f : 0.32f);
+        }
+
+        tabsListBody.removeAllViews();
+        View activeCardView = null;
+        for (int i = 0; i < count; i++) {
+            BrowserSession.TabSnapshot tab = snapshots.get(i);
+            View card = buildTabPreviewCard(tab, count);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(296));
+            // 参照堆叠卡片样式：多标签时后续卡片轻微上叠 58dp，既呈现层次感又保留每张卡片超过 230dp 的可点区域。
+            if (i > 0) lp.topMargin = -dp(58);
+            tabsListBody.addView(card, lp);
+            if (tab.active) activeCardView = card;
+        }
+        if (activeCardView != null && tabsScroll != null) {
+            final View targetCard = activeCardView;
+            tabsScroll.post(() -> {
+                if (tabsScroll == null || targetCard.getParent() != tabsListBody) return;
+                int cardTop = targetCard.getTop();
+                int cardBottom = targetCard.getBottom();
+                int scrollY = tabsScroll.getScrollY();
+                int viewH = tabsScroll.getHeight();
+                if (viewH <= 0) return;
+                if (cardBottom > scrollY + viewH) {
+                    tabsScroll.smoothScrollTo(0, Math.max(0, cardBottom - viewH + dp(16)));
+                } else if (cardTop < scrollY) {
+                    tabsScroll.smoothScrollTo(0, Math.max(0, cardTop - dp(8)));
+                }
+            });
+        }
+    }
+
+    private View buildTabPreviewCard(BrowserSession.TabSnapshot tab, int totalCount) {
+        LinearLayout card = column();
+        int borderColor = tab.active ? accent : line;
+        float strokeWidth = tab.active ? 1.6f : 1f;
+        card.setBackground(roundedStroke(cardColor, borderColor, 20, strokeWidth));
+        card.setClipToOutline(true);
+        card.setElevation(dp(darkTheme() ? 4 : 6));
+        card.setClickable(true);
+        card.setFocusable(true);
+        card.setOnClickListener(v -> {
+            if (!ready || session == null) return;
+            haptics.perform(v, "haptic-click");
+            if (!tab.active) {
+                session.switchToTab(tab.id);
+            }
+            uiState.markWebEnteredFromHome(session.isWebEnteredFromHome());
+            applyUiTransition(uiState.closeTabs());
+        });
+
+        LinearLayout header = row();
+        header.setPadding(dp(14), dp(6), dp(8), dp(6));
+        header.setBackgroundColor(cardColor);
+
+        boolean localFile = !tab.home && !workspaceDisplay(tab.url).isEmpty();
+        int iconRes = tab.home ? R.drawable.browser_home
+            : localFile ? R.drawable.browser_file : R.drawable.browser_network;
+        int iconTint = tab.home ? foreground
+            : tab.failed ? errFg
+            : localFile ? accentTextColor : okFg;
+        header.addView(tintedIcon(iconRes, iconTint), new LinearLayout.LayoutParams(dp(18), dp(18)));
+
+        String cardTitle = tab.home ? "主页"
+            : !tab.title.isEmpty() ? tab.title : displayAddress(tab.url);
+        TextView titleView = text(cardTitle, fontSize * 0.94f, foreground);
+        titleView.setTypeface(null, Typeface.BOLD);
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, -2, 1);
+        titleLp.leftMargin = dp(8);
+        titleLp.rightMargin = dp(4);
+        header.addView(titleView, titleLp);
+
+        ImageButton closeBtn = pillSmallIconButton(R.drawable.browser_delete, "关闭标签页", () -> {
+            if (!ready || session == null) return;
+            if (totalCount <= 1) {
+                if (!tab.home) session.closeTab(tab.id);
+                uiState.markWebEnteredFromHome(false);
+                applyUiTransition(uiState.closeTabs());
+            } else {
+                session.closeTab(tab.id);
+                uiState.markWebEnteredFromHome(session.isWebEnteredFromHome());
+            }
+        });
+        closeBtn.setImageTintList(ColorStateList.valueOf(foreground));
+        header.addView(closeBtn, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        card.addView(header, new LinearLayout.LayoutParams(-1, dp(46)));
+
+        View sep = divider();
+        card.addView(sep, new LinearLayout.LayoutParams(-1, dp(1)));
+
+        FrameLayout previewBox = new FrameLayout(this);
+        previewBox.setBackgroundColor(background);
+        if (tab.home) {
+            LinearLayout miniHome = column();
+            miniHome.setGravity(Gravity.CENTER);
+            miniHome.setPadding(dp(24), dp(16), dp(24), dp(24));
+
+            TextView brand = text("Elves", Math.min(fontSize * 1.65f, 26f), foreground);
+            brand.setTypeface(null, Typeface.BOLD);
+            brand.setGravity(Gravity.CENTER);
+            miniHome.addView(brand, new LinearLayout.LayoutParams(-2, -2));
+
+            LinearLayout fakeSearch = row();
+            fakeSearch.setPadding(dp(12), dp(8), dp(12), dp(8));
+            fakeSearch.setBackground(rounded(surface, line, 16));
+            fakeSearch.addView(tintedIcon(R.drawable.browser_search, muted), new LinearLayout.LayoutParams(dp(14), dp(14)));
+            TextView fakeHint = text("输入网址、端口或项目相对路径", fontSize * 0.78f, muted);
+            fakeHint.setSingleLine(true);
+            fakeHint.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams fhLp = new LinearLayout.LayoutParams(0, -2, 1);
+            fhLp.leftMargin = dp(6);
+            fakeSearch.addView(fakeHint, fhLp);
+            LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(-1, dp(36));
+            fsLp.topMargin = dp(14);
+            miniHome.addView(fakeSearch, fsLp);
+
+            previewBox.addView(miniHome, new FrameLayout.LayoutParams(-1, -1));
+        } else if (tab.thumbnail != null && !tab.thumbnail.isRecycled()) {
+            ImageView thumbView = new ImageView(this);
+            thumbView.setScaleType(ImageView.ScaleType.MATRIX);
+            thumbView.setImageBitmap(tab.thumbnail);
+            thumbView.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                int vw = right - left;
+                if (vw <= 0 || tab.thumbnail.isRecycled()) return;
+                int bw = tab.thumbnail.getWidth();
+                if (bw <= 0) return;
+                float scale = (float) vw / (float) bw;
+                Matrix matrix = new Matrix();
+                matrix.setScale(scale, scale);
+                thumbView.setImageMatrix(matrix);
+            });
+            previewBox.addView(thumbView, new FrameLayout.LayoutParams(-1, -1));
+        } else {
+            LinearLayout placeholder = column();
+            placeholder.setGravity(Gravity.CENTER);
+            placeholder.setPadding(dp(24), dp(16), dp(24), dp(16));
+            placeholder.addView(tintedIcon(tab.failed ? R.drawable.browser_alert : iconRes,
+                tab.failed ? errFg : muted), new LinearLayout.LayoutParams(dp(28), dp(28)));
+            TextView hostView = text(displayAddress(tab.url), fontSize * 0.90f, foreground);
+            hostView.setTypeface(null, Typeface.BOLD);
+            hostView.setGravity(Gravity.CENTER);
+            hostView.setMaxLines(2);
+            hostView.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams hvLp = new LinearLayout.LayoutParams(-1, -2);
+            hvLp.topMargin = dp(10);
+            placeholder.addView(hostView, hvLp);
+            String stateText = tab.failed ? "页面加载失败，点击切换重试"
+                : tab.progress < 100 ? "正在加载（" + tab.progress + "%）…" : tab.url;
+            TextView subView = text(stateText, fontSize * 0.76f, muted);
+            subView.setGravity(Gravity.CENTER);
+            subView.setSingleLine(true);
+            subView.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(-1, -2);
+            svLp.topMargin = dp(4);
+            placeholder.addView(subView, svLp);
+            previewBox.addView(placeholder, new FrameLayout.LayoutParams(-1, -1));
+        }
+        card.addView(previewBox, new LinearLayout.LayoutParams(-1, 0, 1));
+        return card;
     }
 
     // ================= 2. 书签与历史双标签聚合页 =================
@@ -1598,19 +1873,19 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         errorOverlay.setVisibility(View.VISIBLE);
     }
 
-    // ================= 7. 底部导航壳层（网页单行方案 A / 首页 3 等分栏） =================
+    // ================= 7. 底部导航壳层（网页单行：会话/标签页 — 地址胶囊 — 首页/更多；首页 4 等分：首页/标签页/书签/更多） =================
     private LinearLayout buildBottomChrome() {
         LinearLayout chrome = column();
         chrome.setBackgroundColor(surface);
         chrome.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
 
-        // 用户确认的网页态单行底栏（约 54dp 高）：
-        // 左侧 40×40dp 无底框「会话」固定一键退出回 Elves 会话，中间独立地址胶囊（含通道/本地预览图标、地址文本与刷新/停止），
-        // 右侧依次排布两个同规格 40×40dp 无底框轻按钮「首页」（一键返回浏览器首页）与「更多」（不显示网络角标，角标保留在抽屉内「网络」入口）。
+        // 用户要求：在浏览页底栏「会话」右侧新增「标签页」入口，形成左右 2+2 对称单行底栏（约 54dp 高）：
+        // 左侧「会话」(38×40dp) 与「标签页」(38×40dp，方框数字角标) 间距 2dp，中间地址胶囊自适应居中，
+        // 右侧「首页」(38×40dp) 与「更多」(38×40dp，不显示网络错误角标) 间距 2dp。
         webBottomBar = row();
-        webBottomBar.setPadding(dp(6), dp(8), dp(6), dp(6));
+        webBottomBar.setPadding(dp(4), dp(8), dp(4), dp(6));
 
-        // 左侧 40×40dp 无底框「会话」按钮（固定一键退出回 Elves 会话，系统返回键负责网页后退）
+        // 左侧 38×40dp 无底框「会话」按钮（固定一键退出回 Elves 会话，系统返回键负责网页后退）
         LinearLayout exitSessionBtn = column();
         exitSessionBtn.setGravity(Gravity.CENTER);
         exitSessionBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 20));
@@ -1627,11 +1902,34 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             haptics.perform(v, "haptic-click");
             exitToMainSession();
         });
-        webBottomBar.addView(exitSessionBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        webBottomBar.addView(exitSessionBtn, new LinearLayout.LayoutParams(dp(38), dp(40)));
+
+        // 左侧「会话」右侧：38×40dp 无底框「标签页」按钮（方框内实时显示当前标签页数量）
+        webTabsBtn = column();
+        webTabsBtn.setGravity(Gravity.CENTER);
+        webTabsBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 20));
+        webTabsBtn.setContentDescription("打开标签页管理");
+        webTabsCountText = createTabBadgeView(16, 9.5f, 3.5f, 1.4f, foreground);
+        webTabsBtn.addView(webTabsCountText, new LinearLayout.LayoutParams(dp(16), dp(16)));
+        TextView webTabsLabel = text("标签页", 9f, muted);
+        webTabsLabel.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f);
+        webTabsLabel.setIncludeFontPadding(false);
+        webTabsLabel.setSingleLine(true);
+        LinearLayout.LayoutParams webTabsLblLp = new LinearLayout.LayoutParams(-2, -2);
+        webTabsLblLp.topMargin = dp(2);
+        webTabsBtn.addView(webTabsLabel, webTabsLblLp);
+        webTabsBtn.setOnClickListener(v -> {
+            if (!ready || session == null) return;
+            haptics.perform(v, "haptic-click");
+            openTabsPage();
+        });
+        LinearLayout.LayoutParams webTabsBtnLp = new LinearLayout.LayoutParams(dp(38), dp(40));
+        webTabsBtnLp.leftMargin = dp(2);
+        webBottomBar.addView(webTabsBtn, webTabsBtnLp);
 
         // 中间独立地址胶囊（通道/本地预览图标 + 地址文本 + 刷新/停止）
         LinearLayout urlPill = row();
-        urlPill.setPadding(dp(11), 0, dp(4), 0);
+        urlPill.setPadding(dp(10), 0, dp(4), 0);
         urlPill.setBackground(rippleRounded(cardColor, line, 20));
         urlPill.setOnClickListener(v -> {
             if (!ready || session == null) return;
@@ -1647,7 +1945,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         pillAddressText.setSingleLine(true);
         pillAddressText.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams ptLp = new LinearLayout.LayoutParams(0, -2, 1);
-        ptLp.leftMargin = dp(7);
+        ptLp.leftMargin = dp(6);
         ptLp.rightMargin = dp(4);
         urlPill.addView(pillAddressText, ptLp);
 
@@ -1663,7 +1961,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         pillLp.rightMargin = dp(4);
         webBottomBar.addView(urlPill, pillLp);
 
-        // 右侧「首页」40×40dp 无底框轻按钮（位于「更多」左侧，一键返回浏览器首页）
+        // 右侧「首页」38×40dp 无底框轻按钮（位于「更多」左侧，一键返回浏览器首页）
         webHomeBtn = column();
         webHomeBtn.setGravity(Gravity.CENTER);
         webHomeBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 20));
@@ -1683,9 +1981,9 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             if (transition.shouldHideKeyboard()) hideKeyboard();
             session.showHome();
         });
-        webBottomBar.addView(webHomeBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        webBottomBar.addView(webHomeBtn, new LinearLayout.LayoutParams(dp(38), dp(40)));
 
-        // 右侧 40×40dp 无底框「更多」按钮（用户要求底栏「更多」不显示网络报错角标，角标仅保留在抽屉内「网络」瓷砖）
+        // 右侧 38×40dp 无底框「更多」按钮（用户要求底栏「更多」不显示网络报错角标，角标仅保留在抽屉内「网络」瓷砖）
         webMoreBtn = new FrameLayout(this);
         webMoreBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 20));
         webMoreBtn.setContentDescription("打开浏览器工具菜单");
@@ -1705,27 +2003,29 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             haptics.perform(v, "haptic-click");
             applyUiTransition(uiState.openBottomSheet());
         });
-        LinearLayout.LayoutParams moreBtnLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        LinearLayout.LayoutParams moreBtnLp = new LinearLayout.LayoutParams(dp(38), dp(40));
         moreBtnLp.leftMargin = dp(2);
         webBottomBar.addView(webMoreBtn, moreBtnLp);
         chrome.addView(webBottomBar, new LinearLayout.LayoutParams(-1, -2));
 
-        // 用户要求：首页底部改为 3 等分（首页 / 书签 / 更多），书签留在底部，网络诊断与设置收进「更多」抽屉；底栏「更多」不显示网络角标。
+        // 用户要求：首页底部为 4 等分（首页 / 标签页 / 书签 / 更多），「标签页」紧跟在「首页」右侧，底栏「更多」不显示网络角标。
         appNavBar = row();
-        appNavBar.setPadding(dp(10), dp(4), dp(10), dp(4));
+        appNavBar.setPadding(dp(8), dp(4), dp(8), dp(4));
         appHomeTab = navItem(R.drawable.browser_home, "首页", "浏览器首页", () -> {
             if (!ready || session == null) return;
             BrowserUiState.Transition transition = uiState.openHome();
             if (transition.shouldHideKeyboard()) hideKeyboard();
             session.showHome();
         });
+        appTabsCountText = createTabBadgeView(18, 10f, 4f, 1.5f, muted);
+        appTabsTab = navBadgeItem(appTabsCountText, "标签页", "打开标签页管理", this::openTabsPage);
         appLibraryTab = navItem(R.drawable.browser_bookmark, "书签", "打开书签与访问历史",
             () -> openLibraryPage(false));
         appMoreTab = navItem(R.drawable.browser_more, "更多", "打开浏览器工具菜单", () -> {
             if (!ready || session == null) return;
             applyUiTransition(uiState.openBottomSheet());
         });
-        for (LinearLayout item : new LinearLayout[]{appHomeTab, appLibraryTab, appMoreTab}) {
+        for (LinearLayout item : new LinearLayout[]{appHomeTab, appTabsTab, appLibraryTab, appMoreTab}) {
             item.setMinimumHeight(dp(48));
             item.setPadding(dp(2), dp(4), dp(2), dp(4));
             appNavBar.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
@@ -1733,6 +2033,59 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         chrome.addView(appNavBar, new LinearLayout.LayoutParams(-1, -2));
 
         return chrome;
+    }
+
+    private TextView createTabBadgeView(int sizeDp, float textDp, float radiusDp, float strokeDp, int color) {
+        TextView badge = text("1", textDp, color);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, textDp);
+        badge.setTypeface(null, Typeface.BOLD);
+        badge.setIncludeFontPadding(false);
+        badge.setGravity(Gravity.CENTER);
+        badge.setSingleLine(true);
+        badge.setTag(new float[]{radiusDp, strokeDp});
+        badge.setBackground(roundedStroke(Color.TRANSPARENT, color, radiusDp, strokeDp));
+        return badge;
+    }
+
+    private void styleTabBadgeView(TextView badge, int color) {
+        if (badge == null) return;
+        badge.setTextColor(color);
+        float radiusDp = 4f;
+        float strokeDp = 1.5f;
+        if (badge.getTag() instanceof float[] spec && spec.length >= 2) {
+            radiusDp = spec[0];
+            strokeDp = spec[1];
+        }
+        badge.setBackground(roundedStroke(Color.TRANSPARENT, color, radiusDp, strokeDp));
+    }
+
+    private static String formatTabCount(int count) {
+        int safe = Math.max(1, count);
+        return safe > 99 ? "99+" : String.valueOf(safe);
+    }
+
+    private LinearLayout navBadgeItem(TextView badgeView, String label, String desc, Runnable action) {
+        LinearLayout item = column();
+        item.setGravity(Gravity.CENTER);
+        item.setBackground(ripple());
+        item.setContentDescription(desc);
+        item.setOnClickListener(v -> {
+            if (!v.isEnabled()) return;
+            haptics.perform(v, "haptic-click");
+            action.run();
+        });
+
+        FrameLayout iconHost = new FrameLayout(this);
+        iconHost.addView(badgeView, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        item.addView(iconHost, new LinearLayout.LayoutParams(dp(40), dp(24)));
+
+        TextView txt = text(label, Math.max(10f, fontSize * 0.71f), foreground);
+        txt.setSingleLine(true);
+        txt.setEllipsize(TextUtils.TruncateAt.END);
+        txt.setIncludeFontPadding(false);
+        item.addView(txt, new LinearLayout.LayoutParams(-2, -2));
+        item.setTag(new Object[]{badgeView, txt});
+        return item;
     }
 
     private TextView createErrorBadgeView() {
@@ -1780,7 +2133,11 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         Object tag = item.getTag();
         if (tag instanceof Object[] pair) {
             int tint = active ? accentTextColor : mutedWhenInactive ? muted : foreground;
-            ((ImageView) pair[0]).setImageTintList(ColorStateList.valueOf(tint));
+            if (pair[0] instanceof ImageView iconView) {
+                iconView.setImageTintList(ColorStateList.valueOf(tint));
+            } else if (pair[0] instanceof TextView badgeView) {
+                styleTabBadgeView(badgeView, tint);
+            }
             ((TextView) pair[1]).setTextColor(tint);
         }
     }
@@ -2247,6 +2604,32 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         render();
     }
 
+    private void openTabsPage() {
+        if (!ready || session == null) return;
+        session.captureActiveTabThumbnail();
+        lastTabsVersion = -1L;
+        lastActiveTabId = -1L;
+        applyUiTransition(uiState.openTabs());
+    }
+
+    private void confirmCloseAllTabs() {
+        if (session == null) return;
+        int count = session.tabCount();
+        AlertDialog alert = newAlertBuilder()
+            .setTitle("关闭全部标签页")
+            .setMessage("确定关闭当前全部 " + count + " 个标签页并返回空白首页吗？")
+            .setCancelable(false)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("全部关闭", (dialog, which) -> {
+                if (session == null) return;
+                session.closeAllTabs();
+                uiState.markWebEnteredFromHome(false);
+                applyUiTransition(uiState.closeTabs());
+            })
+            .create();
+        showDialog(alert);
+    }
+
     private void openLibraryPage(boolean showHistory) {
         if (!ready || session == null) return;
         lastLibraryVersion = -1L;
@@ -2399,7 +2782,18 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         });
     }
 
+    private void syncActiveWebView() {
+        if (session == null || webContainer == null) return;
+        android.webkit.WebView activeView = session.activeWebView();
+        if (activeView == null) return;
+        if (webContainer.getChildCount() == 1 && webContainer.getChildAt(0) == activeView) return;
+        webContainer.removeAllViews();
+        if (activeView.getParent() instanceof ViewGroup parent) parent.removeView(activeView);
+        webContainer.addView(activeView, new FrameLayout.LayoutParams(-1, -1));
+    }
+
     private void render() {
+        if (ready && session != null) syncActiveWebView();
         boolean home = session == null || session.home;
         BrowserUiState.Projection viewState = uiState.project(home);
 
@@ -2456,10 +2850,19 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
                     .start();
             }
         }
-        applySystemBars(viewState.navBarUsesSurface() ? surface : background);
+        int chromeTopBg = viewState.showTabsPage() ? surface : background;
+        rootHost.setBackgroundColor(chromeTopBg);
+        root.setBackgroundColor(chromeTopBg);
+        applySystemBars(chromeTopBg, viewState.navBarUsesSurface() ? surface : background);
         applyWindowInsets();
 
+        int tabCount = session != null ? session.tabCount() : 1;
+        String tabCountText = formatTabCount(tabCount);
+        if (appTabsCountText != null) appTabsCountText.setText(tabCountText);
+        if (webTabsCountText != null) webTabsCountText.setText(tabCountText);
+
         styleNavItem(appHomeTab, viewState.showHome(), ready, true);
+        styleNavItem(appTabsTab, viewState.showTabsPage(), ready, true);
         styleNavItem(appLibraryTab, viewState.showLibraryPage(), ready, true);
         styleNavItem(appMoreTab, viewState.showSheetOverlay(), ready, true);
 
@@ -2471,6 +2874,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
                 pillAddressText.setText(displayAddress(session.url));
                 pillReloadButton.setImageResource(session.progress < 100 ? R.drawable.browser_delete : R.drawable.browser_reload);
                 pillReloadButton.setContentDescription(session.progress < 100 ? "停止加载" : "刷新网页");
+                webTabsBtn.setEnabled(ready);
+                webTabsBtn.setAlpha(ready ? 1f : 0.36f);
                 webHomeBtn.setEnabled(ready);
                 webHomeBtn.setAlpha(ready ? 1f : 0.36f);
                 webMoreBtn.setEnabled(ready);
@@ -2481,6 +2886,14 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
                     getString(R.string.browser_retry_message, session.error), true, true);
             } else if (ready) {
                 errorOverlay.setVisibility(View.GONE);
+            }
+        }
+
+        if (viewState.showTabsPage() && session != null) {
+            long tabsVer = session.tabsVersion();
+            long curTabId = session.activeTabId();
+            if (tabsVer != lastTabsVersion || curTabId != lastActiveTabId) {
+                renderTabsPage();
             }
         }
 
@@ -2524,6 +2937,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     }
 
     private RenderedSurface resolveRenderedSurface(BrowserUiState.Projection viewState) {
+        if (viewState.showTabsPage()) return RenderedSurface.TABS;
         if (viewState.showLibraryPage()) return RenderedSurface.LIBRARY;
         if (viewState.showDiagnosticsPage()) return RenderedSurface.DIAGNOSTICS;
         if (viewState.showSettingsPage()) return RenderedSurface.SETTINGS;
@@ -2535,7 +2949,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private int resolveSurfaceDepth(RenderedSurface surfaceKey) {
         return switch (surfaceKey) {
             case HOME, WEB -> 0;
-            case LIBRARY, DIAGNOSTICS, SETTINGS -> 1;
+            case TABS, LIBRARY, DIAGNOSTICS, SETTINGS -> 1;
             case CREDENTIALS -> uiState.isReturnToSettingsFromCredentials() ? 2 : 1;
         };
     }
@@ -2545,6 +2959,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         return switch (surfaceKey) {
             case HOME -> homePage;
             case WEB -> webContainer;
+            case TABS -> tabsPage;
             case LIBRARY -> libraryPage;
             case DIAGNOSTICS -> diagnosticsPage;
             case SETTINGS -> settingsPage;
@@ -2553,7 +2968,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     }
 
     private View[] allPageViews() {
-        return new View[]{homePage, webContainer, libraryPage, diagnosticsPage, settingsPage, credentialsPage};
+        return new View[]{homePage, webContainer, tabsPage, libraryPage, diagnosticsPage, settingsPage, credentialsPage};
     }
 
     // 返回页面切换方向：+1 前进推入，-1 返回退回，0 无页面切换（含首次冷渲染或同页刷新）。
@@ -2946,6 +3361,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
 
     private void resetRenderedVersions() {
         lastHomeLibraryVersion = -1L;
+        lastTabsVersion = -1L;
+        lastActiveTabId = -1L;
         lastLibraryVersion = -1L;
         lastDiagnosticsVersion = -1L;
         lastCredentialsVersion = -1L;
@@ -2972,8 +3389,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         session.attach(this, this, () -> {
             if (!resumed || isFinishing() || isDestroyed()) return;
             if (session == null) return;
-            if (session.view.getParent() instanceof ViewGroup parent) parent.removeView(session.view);
-            webContainer.addView(session.view, new FrameLayout.LayoutParams(-1, -1));
+            syncActiveWebView();
             ready = true;
             if (!launchIntentApplied) {
                 launchIntentApplied = true;
@@ -2982,11 +3398,11 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
                 String pendingUrl = initialUrl;
                 initialUrl = "";
                 if (!pendingUrl.isEmpty()) {
-                    if (!pendingThreadId.isEmpty()) session.setWorkspaceThreadId(pendingThreadId);
-                    session.setWebEnteredFromHome(false);
-                    uiState.markWebEnteredFromHome(false);
-                    try { session.navigate(pendingUrl); }
-                    catch (IllegalArgumentException invalid) {
+                    try {
+                        session.openExternalUrlInTab(pendingUrl, pendingThreadId);
+                        session.setWebEnteredFromHome(false);
+                        uiState.markWebEnteredFromHome(false);
+                    } catch (IllegalArgumentException invalid) {
                         Toast.makeText(this, invalid.getMessage(), Toast.LENGTH_SHORT).show();
                     }
                 } else {

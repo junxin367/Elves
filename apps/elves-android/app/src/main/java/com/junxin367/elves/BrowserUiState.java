@@ -10,6 +10,7 @@ package com.junxin367.elves;
 final class BrowserUiState {
     enum Page {
         HOME_OR_WEB,
+        TABS,
         LIBRARY,
         DIAGNOSTICS,
         SETTINGS,
@@ -42,6 +43,7 @@ final class BrowserUiState {
         boolean showSubHeader,
         String subTitle,
         boolean showSubClear,
+        boolean showTabsPage,
         boolean showLibraryPage,
         boolean showDiagnosticsPage,
         boolean showSettingsPage,
@@ -82,6 +84,18 @@ final class BrowserUiState {
         page = Page.HOME_OR_WEB;
         overlay = Overlay.NONE;
         webEnteredFromHome = false;
+        return new Transition(true, false);
+    }
+
+    Transition openTabs() {
+        page = Page.TABS;
+        overlay = Overlay.NONE;
+        return new Transition(true, false);
+    }
+
+    Transition closeTabs() {
+        if (page == Page.TABS) page = Page.HOME_OR_WEB;
+        overlay = Overlay.NONE;
         return new Transition(true, false);
     }
 
@@ -214,11 +228,13 @@ final class BrowserUiState {
         boolean isMain = page == Page.HOME_OR_WEB;
         boolean showHome = isMain && sessionHome;
         boolean showWeb = isMain && !sessionHome;
+        boolean showTabs = page == Page.TABS;
         boolean showLibrary = page == Page.LIBRARY;
         boolean showDiagnostics = page == Page.DIAGNOSTICS;
         boolean showSettings = page == Page.SETTINGS;
         boolean showCredentials = page == Page.CREDENTIALS;
-        boolean showSubHeader = !isMain;
+        // 标签页管理视图采用参考式独立全屏布局（含顶部标题与底部 ← / + / 清空 栏），不使用通用二级返回顶栏。
+        boolean showSubHeader = !isMain && !showTabs;
         boolean showSubClear = showLibrary || showDiagnostics || showCredentials;
         String subTitle = showSettings ? "浏览器设置"
             : showLibrary ? "书签与历史"
@@ -230,8 +246,9 @@ final class BrowserUiState {
         }
         boolean showAddressOverlay = overlay == Overlay.ADDRESS;
         boolean showSheetOverlay = overlay == Overlay.SHEET && isMain;
-        // 仅首页（3 项底栏）与网页态（单行底栏）展示底栏；二级内页统一通过顶栏返回按钮与系统返回键返回。
+        // 仅首页（4 项底栏）与网页态（单行底栏）展示主底栏；二级内页与标签页视图各自承载返回交互。
         boolean showBottomChrome = isMain;
+        boolean navBarUsesSurface = isMain || showTabs;
 
         return new Projection(
             showHome,
@@ -240,6 +257,7 @@ final class BrowserUiState {
             showSubHeader,
             subTitle,
             showSubClear,
+            showTabs,
             showLibrary,
             showDiagnostics,
             showSettings,
@@ -247,7 +265,7 @@ final class BrowserUiState {
             showBottomChrome,
             showWeb,
             showHome,
-            showBottomChrome,
+            navBarUsesSurface,
             showAddressOverlay,
             showSheetOverlay
         );

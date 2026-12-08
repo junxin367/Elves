@@ -31,6 +31,7 @@ public final class BrowserStateMachineTest {
         testUiStateOverlayMutualExclusionAndAutoClose();
         testUiStateKeyboardHideAndSubPageBack();
         testUiStateLayeredSystemBackMatrix();
+        testUiStateTabsPageAndSystemBack();
         testUiStateInvalidatedResetsEverything();
         testAddressHelperPortSuffixCurlAndFirstGlyph();
         testWorkspacePreviewCrossDirectoryAssetsAndIsolation();
@@ -486,11 +487,11 @@ public final class BrowserStateMachineTest {
         BrowserUiState.Projection addr = ui.project(false);
         check(addr.showAddressOverlay() && !addr.showSheetOverlay(), "地址层与抽屉必须互斥");
 
-        // 首页同样支持底部「更多」抽屉（首页底部 3 项：首页 / 书签 / 更多）
+        // 首页同样支持底部「更多」抽屉（首页底部 4 项：首页 / 标签页 / 书签 / 更多）
         ui.openBottomSheet();
         BrowserUiState.Projection onHome = ui.project(true);
         check(onHome.showSheetOverlay() && onHome.showHome() && onHome.showAppNavBar() && !onHome.showWebBottomBar(),
-            "首页打开更多抽屉时必须保留首页 3 项底栏并展示抽屉");
+            "首页打开更多抽屉时必须保留首页 4 项底栏并展示抽屉");
 
         // 切入二级内页时自动收起抽屉与底栏
         ui.openSettings();
@@ -583,6 +584,35 @@ public final class BrowserStateMachineTest {
             "从设置页返回应回主页/网页");
         BrowserUiState.Transition back3 = ui.navigateSubPageBack();
         check(back3.shouldFinishActivity(), "顶层主界面点击返回应结束 Activity");
+        passed++;
+    }
+
+    private static void testUiStateTabsPageAndSystemBack() {
+        BrowserUiState ui = new BrowserUiState();
+        ui.openBottomSheet();
+        BrowserUiState.Transition opened = ui.openTabs();
+        check(opened.shouldHideKeyboard(), "打开标签页管理必须收起软键盘");
+        checkEquals(BrowserUiState.Page.TABS, ui.page(), "页面应切换到 TABS");
+        checkEquals(BrowserUiState.Overlay.NONE, ui.overlay(), "打开标签页管理应自动收起浮层");
+
+        BrowserUiState.Projection proj = ui.project(false);
+        check(proj.showTabsPage() && !proj.showHome() && !proj.showWeb(), "标签页管理应互斥隐藏主页与网页");
+        check(!proj.showHomeHeader() && !proj.showSubHeader() && !proj.showBottomChrome(),
+            "标签页管理使用独立顶部与底部三操作栏，不显示公共顶栏和公共底栏");
+        check(proj.navBarUsesSurface(), "标签页管理底部三操作栏为 surface 底色，系统导航栏应保持同步");
+
+        // 系统返回应关闭标签页管理回到宿主页
+        BrowserUiState.BackDecision back = ui.handleSystemBack(true, false, true);
+        checkEquals(BrowserUiState.BackAction.CLOSE_SUB_PAGE, back.action(), "标签页管理按返回键应关闭回到原页");
+        checkEquals(BrowserUiState.Page.HOME_OR_WEB, ui.page(), "关闭标签页管理后应回到主视图");
+
+        // 显式关闭标签页管理 & 会话失效复位
+        ui.openTabs();
+        check(ui.closeTabs().shouldHideKeyboard(), "关闭标签页应收起软键盘");
+        checkEquals(BrowserUiState.Page.HOME_OR_WEB, ui.page(), "closeTabs 应回到主视图");
+        ui.openTabs();
+        ui.onSessionInvalidated();
+        check(!ui.project(true).showTabsPage(), "会话失效后标签页管理必须复位");
         passed++;
     }
 

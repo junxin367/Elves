@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.MutableContextWrapper;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -517,15 +518,71 @@ final class BrowserSession {
   }
 })();
 """;
-    // One retained view; detach replaces its MutableContextWrapper base with the application.
+    // One retained session managing live tabs; detach replaces MutableContextWrapper base with application.
+    static final int MAX_TABS = 16;
+
+    static final class TabSnapshot {
+        final long id;
+        final boolean active;
+        final boolean home;
+        final String title;
+        final String url;
+        final Bitmap thumbnail;
+        final int progress;
+        final boolean failed;
+
+        TabSnapshot(long id, boolean active, boolean home, String title, String url,
+            Bitmap thumbnail, int progress, boolean failed) {
+            this.id = id;
+            this.active = active;
+            this.home = home;
+            this.title = title == null ? "" : title;
+            this.url = url == null ? "" : url;
+            this.thumbnail = thumbnail;
+            this.progress = progress;
+            this.failed = failed;
+        }
+    }
+
+    private final class Tab {
+        final long id;
+        final WebView webView;
+        final BrowserNavigationState nav = new BrowserNavigationState();
+        boolean home = true;
+        String url = "";
+        String error = "";
+        int progress = 100;
+        boolean webEnteredFromHome;
+        String localFileThreadId = "";
+        String localFileOrigin = "";
+        WorkspaceDocumentApproval approvedWorkspaceDocument;
+        PreviewNavigation previewNavigation;
+        ScriptHandler desktopViewportScript;
+        ScriptHandler networkCollectorScript;
+        ScriptHandler credentialCollectorScript;
+        boolean desktopRootScrollLocked;
+        boolean networkFallbackReloaded;
+        Bitmap thumbnail;
+        boolean closed;
+
+        Tab(long id, WebView webView) {
+            this.id = id;
+            this.webView = webView;
+        }
+    }
+
     @SuppressLint("StaticFieldLeak")
     private static BrowserSession current;
     private static boolean directoryConfigured, clearing;
     private static Runnable afterClear;
     private static long openGeneration;
-    final WebView view;
+    WebView view;
     final BrowserAuthority.Snapshot identity;
     final BrowserPreferences preferences;
+    private final List<Tab> tabs = new ArrayList<>();
+    private Tab activeTab;
+    private long nextTabId = 1L;
+    private long tabsVersion = 1L;
     private final IBinder authority;
     private final MutableContextWrapper context;
     private final AutoCloseable observer;
@@ -552,7 +609,7 @@ final class BrowserSession {
     private long libraryVersion;
     private long credentialsVersion;
     private int cachedCredentialCount = -1;
-    private final BrowserNavigationState nav = new BrowserNavigationState();
+    private BrowserNavigationState nav = new BrowserNavigationState();
     private boolean networkDocumentStartAvailable, networkFallbackReloaded;
     private String localFileThreadId = "";
     private String localFileOrigin = "";
@@ -727,7 +784,6 @@ final class BrowserSession {
         preferences = new BrowserPreferences(activity);
         BrowserProxy createdProxy = null;
         WorkspaceDocumentClient createdDocs = null;
-        WebView createdView = null;
         try {
             initializationStage.accept("proxy");
             createdProxy = new BrowserProxy(authority, () -> {
@@ -742,20 +798,48 @@ final class BrowserSession {
             createdDocs = new WorkspaceDocumentClient();
             workspaceDocuments = createdDocs;
             initializationStage.accept("webview");
-            createdView = new WebView(context);
-            view = createdView;
-        view.setOnScrollChangeListener((webView, scrollX, scrollY, oldScrollX, oldScrollY) -> {
-            if (desktopRootScrollLocked && scrollY != 0) {
+            credentialStore = new BrowserCredentialStore(context.getApplicationContext());
+            credentialRecordingEnabled = credentialStore.isRecordingEnabled(identity.owner());
+            networkDocumentStartAvailable = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
+            credentialMessageSupported = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER);
+            Tab firstTab = createTab();
+            tabs.add(firstTab);
+            activeTab = firstTab;
+            restoreActiveTabFields(firstTab);
+            initializationStage.accept("authority");
+            observer = BrowserAuthority.observe(authority, () -> MAIN.post(() -> invalidate("浏览器授权已失效")));
+        } catch (Throwable failure) {
+            closed = true;
+            for (Tab tab : new ArrayList<>(tabs)) {
+                destroyTab(tab);
+            }
+            tabs.clear();
+            activeTab = null;
+            if (createdDocs != null) {
+                try { createdDocs.close(); } catch (Throwable ignored) { }
+            }
+            if (createdProxy != null) {
+                try { createdProxy.close(); } catch (Throwable ignored) { }
+            }
+            context.setBaseContext(context.getApplicationContext());
+            if (failure instanceof Exception exception) throw exception;
+            if (failure instanceof Error error) throw error;
+            throw new RuntimeException(failure);
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private Tab createTab() {
+        WebView wv = new WebView(context);
+        Tab tab = new Tab(nextTabId++, wv);
+        wv.setOnScrollChangeListener((webView, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+            if (tab == activeTab && desktopRootScrollLocked && scrollY != 0) {
                 webView.scrollTo(scrollX, 0);
             }
         });
-        view.setSaveEnabled(false);
-        credentialStore = new BrowserCredentialStore(context.getApplicationContext());
-        credentialRecordingEnabled = credentialStore.isRecordingEnabled(identity.owner());
-        networkDocumentStartAvailable = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT);
-        credentialMessageSupported = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER);
+        wv.setSaveEnabled(false);
         if (credentialMessageSupported) {
-            try { registerCredentialBridge(); }
+            try { registerCredentialBridge(wv); }
             catch (RuntimeException unavailable) {
                 credentialMessageSupported = false;
                 diagnostic("native.browser.credentials", DiagnosticsPolicy.fields(
@@ -763,8 +847,8 @@ final class BrowserSession {
                     "reason", "bridge-unsupported"));
             }
         }
-        view.addJavascriptInterface(new NetworkRecorderBridge(), NETWORK_BRIDGE_NAME);
-        WebSettings settings = view.getSettings();
+        wv.addJavascriptInterface(new NetworkRecorderBridge(tab), NETWORK_BRIDGE_NAME);
+        WebSettings settings = wv.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
@@ -778,53 +862,79 @@ final class BrowserSession {
         settings.setSupportMultipleWindows(false);
         settings.setMediaPlaybackRequiresUserGesture(true);
         try {
-            mobileUserAgent = settings.getUserAgentString();
-            androidUserAgent = androidUserAgent(mobileUserAgent);
-            desktopUserAgent = desktopUserAgent(mobileUserAgent);
-            iphoneUserAgent = iphoneUserAgent();
-            userAgentMode = preferences.loadUserAgentMode(identity.origin());
-            applyDisplayMode(settings);
+            if (mobileUserAgent.isEmpty()) {
+                mobileUserAgent = settings.getUserAgentString();
+                androidUserAgent = androidUserAgent(mobileUserAgent);
+                desktopUserAgent = desktopUserAgent(mobileUserAgent);
+                iphoneUserAgent = iphoneUserAgent();
+                userAgentMode = preferences.loadUserAgentMode(identity.origin());
+            }
+            applyDisplayModeForTab(tab, settings);
         } catch (RuntimeException unavailable) {
-            // UA customization is optional; keep the WebView default so startup can continue.
-            mobileUserAgent = "";
-            androidUserAgent = "";
-            desktopUserAgent = "";
-            iphoneUserAgent = "";
-            userAgentMode = BrowserPreferences.UA_ANDROID;
+            if (userAgentMode == null || userAgentMode.isEmpty()) {
+                mobileUserAgent = "";
+                androidUserAgent = "";
+                desktopUserAgent = "";
+                iphoneUserAgent = "";
+                userAgentMode = BrowserPreferences.UA_ANDROID;
+            }
             diagnostic("native.browser.ua", DiagnosticsPolicy.fields(
                 "phase", "failure", "errorType", DiagnosticsPolicy.errorType(unavailable),
                 "reason", "unsupported"));
         }
         try {
             CookieManager.getInstance().setAcceptCookie(true);
-            CookieManager.getInstance().setAcceptThirdPartyCookies(view, false);
-            installNetworkCollector(view);
-            installCredentialCollector(view);
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false);
+            installNetworkCollectorForTab(tab);
+            installCredentialCollectorForTab(tab);
         } catch (RuntimeException unavailable) {
-            // Cookie policy must not prevent the browser surface from opening.
             diagnostic("native.browser.cookies", DiagnosticsPolicy.fields(
                 "phase", "failure", "errorType", DiagnosticsPolicy.errorType(unavailable),
                 "reason", "unsupported"));
         }
-        view.setWebChromeClient(new WebChromeClient() {
+        wv.setWebChromeClient(new WebChromeClient() {
             @Override public void onProgressChanged(WebView webView, int value) {
+                if (closed || tab.closed) return;
+                if (tab != activeTab) {
+                    BrowserNavigationState.ProgressResult bgResult = tab.nav.acceptProgress(value, webView.getUrl());
+                    if (!bgResult.accept()) return;
+                    tab.home = tab.nav.isHome();
+                    tab.url = tab.nav.activeDisplayUrl();
+                    tab.progress = value;
+                    ++tabsVersion;
+                    changed();
+                    return;
+                }
                 BrowserNavigationState.ProgressResult result = nav.acceptProgress(value, webView.getUrl());
                 if (!result.accept()) return;
                 if (result.abortedUnstartedLink()) syncNavMirror();
                 progress = value;
+                tab.progress = value;
                 changed();
                 if (value >= 100 && BrowserPreferences.UA_DESKTOP.equals(userAgentMode)) {
                     MAIN.postDelayed(desktopRootScrollPolicyRefresh, 250L);
                 }
             }
             @Override public void onReceivedTitle(WebView webView, String title) {
+                if (closed || tab.closed) return;
+                if (tab != activeTab) {
+                    if (tab.nav.updateTitle(title) && allowed(Uri.parse(tab.url))) {
+                        preferences.recordHistory(identity.origin(), tab.url, tab.nav.currentTitle(), System.currentTimeMillis());
+                        ++libraryVersion;
+                    }
+                    ++tabsVersion;
+                    changed();
+                    return;
+                }
                 if (nav.updateTitle(title) && allowed(Uri.parse(url))) {
                     preferences.recordHistory(identity.origin(), url, nav.currentTitle(), System.currentTimeMillis());
                     ++libraryVersion;
                 }
+                ++tabsVersion;
                 changed();
             }
             @Override public boolean onConsoleMessage(ConsoleMessage message) {
+                if (closed || tab.closed || tab != activeTab) return true;
                 recordDiagnosticEvent("console", "CONSOLE", message == null ? "" : message.message(),
                     message == null ? "" : message.sourceId() + ":" + message.lineNumber(),
                     "", false, "");
@@ -832,54 +942,77 @@ final class BrowserSession {
             }
             @Override public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> callback,
                 FileChooserParams parameters) {
-                if (!attached || closed || listener == null) { callback.onReceiveValue(null); return true; }
+                if (tab != activeTab || !attached || closed || tab.closed || listener == null) {
+                    callback.onReceiveValue(null);
+                    return true;
+                }
                 listener.chooseFiles(callback, parameters);
                 return true;
             }
         });
-        view.setDownloadListener((downloadUrl, userAgent, contentDisposition, mimetype, contentLength) -> {
-            // 下载链接不会触发 onPageStarted/onPageFinished；及时回收未启动页内链接，保持原页状态完好。
+        wv.setDownloadListener((downloadUrl, userAgent, contentDisposition, mimetype, contentLength) -> {
+            if (closed || tab.closed) return;
+            if (tab != activeTab) {
+                if (tab.nav.abortUnstartedInPageLink()) {
+                    tab.home = tab.nav.isHome();
+                    tab.url = tab.nav.activeDisplayUrl();
+                    tab.progress = 100;
+                    ++tabsVersion;
+                    changed();
+                }
+                return;
+            }
             if (nav.abortUnstartedInPageLink()) {
                 syncNavMirror();
                 progress = 100;
+                tab.progress = 100;
                 changed();
             }
         });
-        view.setWebViewClient(new WebViewClient() {
+        wv.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView webView, WebResourceRequest request) {
+                if (closed || tab.closed) return true;
                 Uri target = request.getUrl();
+                PreviewNavigation activePreview = tab == activeTab ? previewNavigation : tab.previewNavigation;
                 if (WorkspacePreview.isPreviewUrl(target.toString())) {
-                    PreviewNavigation navigation = previewNavigation;
-                    if (navigation == null || !navigation.preview().accepts(target.toString(), request.getMethod()))
+                    if (activePreview == null || !activePreview.preview().accepts(target.toString(), request.getMethod()))
                         return true;
                     if (request.isForMainFrame()) {
                         String targetUrl = target.toString();
-                        nav.beginInPageLinkOrRedirect(targetUrl, workspaceSourceAddress(targetUrl), webOrigin(targetUrl));
-                        syncNavMirror();
+                        tab.nav.beginInPageLinkOrRedirect(targetUrl, workspaceSourceAddress(targetUrl), webOrigin(targetUrl));
+                        if (tab == activeTab) syncNavMirror();
+                        else { tab.home = tab.nav.isHome(); tab.url = tab.nav.activeDisplayUrl(); ++tabsVersion; }
                     }
                     return false;
                 }
                 if (!allowed(target)) {
-                    if (request.isForMainFrame()) { error = "仅支持 HTTP 和 HTTPS 网页"; changed(); }
+                    if (request.isForMainFrame()) {
+                        tab.error = "仅支持 HTTP 和 HTTPS 网页";
+                        if (tab == activeTab) { error = tab.error; changed(); }
+                    }
                     return true;
                 }
                 if (request.isForMainFrame()) {
-                    // 注意：不在此处过早清空工作区预览/文档授权（下载或 HTTP 204 不会离开当前页）；
-                    // 实际离开工作区页时在 onPageStarted 统一撤回旧预览授权。
                     String targetUrl = target.toString();
-                    nav.beginInPageLinkOrRedirect(targetUrl, workspaceSourceAddress(targetUrl), webOrigin(targetUrl));
-                    syncNavMirror();
-                    diagnostic("native.browser.navigation", DiagnosticsPolicy.urlFields(targetUrl,
-                        "phase", "request", "routeName", "main-frame", "generation", pageGeneration));
+                    tab.nav.beginInPageLinkOrRedirect(targetUrl, workspaceSourceAddress(targetUrl), webOrigin(targetUrl));
+                    if (tab == activeTab) {
+                        syncNavMirror();
+                        diagnostic("native.browser.navigation", DiagnosticsPolicy.urlFields(targetUrl,
+                            "phase", "request", "routeName", "main-frame", "generation", pageGeneration));
+                    } else {
+                        tab.home = tab.nav.isHome();
+                        tab.url = tab.nav.activeDisplayUrl();
+                        ++tabsVersion;
+                    }
                 }
                 return false;
             }
             @Override public WebResourceResponse shouldInterceptRequest(WebView webView, WebResourceRequest request) {
-                // No page can impersonate the dedicated proxy's authentication host.
+                if (closed || tab.closed) return null;
                 Uri resource = request.getUrl();
                 boolean network = "http".equalsIgnoreCase(resource.getScheme()) || "https".equalsIgnoreCase(resource.getScheme());
                 DiagnosticEvent event = null;
-                if (network) {
+                if (network && tab == activeTab) {
                     event = recordNetworkRequest(request.getMethod(), resource.toString(),
                         request.isForMainFrame(), request.isRedirect() ? "redirect" : "",
                         sanitizedHeaders(request.getRequestHeaders()));
@@ -888,21 +1021,21 @@ final class BrowserSession {
                     403, "Forbidden", java.util.Map.of(),
                     new java.io.ByteArrayInputStream(new byte[0]));
                 if (WorkspacePreview.isPreviewUrl(resource.toString())) {
-                    PreviewNavigation navigation = previewNavigation;
+                    PreviewNavigation navigation = tab == activeTab ? previewNavigation : tab.previewNavigation;
                     if (navigation == null || !navigation.preview().accepts(resource.toString(), request.getMethod()))
                         return rejectedPreviewResource(event);
-                    if (request.isForMainFrame()) {
+                    if (tab == activeTab && request.isForMainFrame()) {
                         synchronized (workspaceDocuments) {
                             if (navigation != previewNavigation) return rejectedPreviewResource(event);
-                            // 页面脚本刷新也开启新一轮读取；同一轮 CSS、模块及图片共享授权，不互相取消。
                             workspaceDocuments.cancel();
                             navigation = new PreviewNavigation(navigation.preview());
                             previewNavigation = navigation;
+                            tab.previewNavigation = navigation;
                         }
                     }
                     return readPreviewResource(request, navigation, event);
                 }
-                WorkspaceDocumentApproval approved = approvedWorkspaceDocument;
+                WorkspaceDocumentApproval approved = tab == activeTab ? approvedWorkspaceDocument : tab.approvedWorkspaceDocument;
                 if (approved != null && WorkspaceDocumentClient.matches(identity.origin(), approved.url(), resource.toString(),
                     request.getMethod(), request.isForMainFrame())) {
                     return readWorkspaceDocument(request, approved, event);
@@ -910,20 +1043,32 @@ final class BrowserSession {
                 return null;
             }
             @Override public void onPageStarted(WebView webView, String address, Bitmap favicon) {
+                if (closed || tab.closed) return;
+                if (tab != activeTab) {
+                    if (tab.home) { webView.setVisibility(View.INVISIBLE); return; }
+                    String displayUrl = workspaceSourceAddress(address);
+                    String origin = webOrigin(address);
+                    if (!tab.nav.acceptPageStarted(address, displayUrl, origin, isInBackForwardHistory(webView, address), false)) return;
+                    tab.home = tab.nav.isHome();
+                    tab.url = tab.nav.activeDisplayUrl();
+                    tab.progress = 0;
+                    if (!tab.nav.isMainFrameFailed()) tab.error = "";
+                    ++tabsVersion;
+                    changed();
+                    return;
+                }
                 if (home) {
                     webView.setVisibility(View.INVISIBLE);
                     return;
                 }
-                // 真机的拦截响应/HTTP 错误可能先于页面开始；按当前主文档请求保留失败状态。
                 boolean failed = failedMainFrameRequest(address);
                 String displayUrl = workspaceSourceAddress(address);
                 String origin = webOrigin(address);
-                if (!nav.acceptPageStarted(address, displayUrl, origin, isInBackForwardHistory(address), failed)) {
+                if (!nav.acceptPageStarted(address, displayUrl, origin, isInBackForwardHistory(webView, address), failed)) {
                     diagnostic("native.browser.page", DiagnosticsPolicy.urlFields(address,
                         "phase", "pending", "routeName", "stale-callback", "generation", pageGeneration));
                     return;
                 }
-                // 新文档已实际开始替换渲染器：若离开原工作区预览或单文件文档，此时撤回旧授权。
                 if (!WorkspacePreview.isPreviewUrl(address)) {
                     if (previewNavigation != null) approveWorkspaceDocument("");
                     WorkspaceDocumentApproval approved = approvedWorkspaceDocument;
@@ -948,19 +1093,35 @@ final class BrowserSession {
                 }
                 webView.evaluateJavascript(
                     "window.__elvesNetworkPageGeneration=" + pageGeneration + ";", null);
-                installNetworkCollector(webView);
-                // 原生拦截器已登记真实请求；页面开始回调不能再创建同 URL 的第二条请求。
+                installNetworkCollectorForTab(tab);
                 recordDiagnosticEvent("page-start", "GET", address, "", "", true, "");
                 diagnostic("native.browser.page", DiagnosticsPolicy.urlFields(address,
                     "phase", "start", "generation", pageGeneration));
                 webView.setVisibility(View.VISIBLE);
-                if (!nav.isMainFrameFailed()) error = "";
+                if (!nav.isMainFrameFailed()) { error = ""; tab.error = ""; }
                 progress = 0;
+                tab.progress = 0;
                 changed();
             }
             @Override public void onPageFinished(WebView webView, String address) {
-                // 失败后 WebView 仍会调用 onPageFinished，不能据此新增 200、写入成功历史或自动重载。
-                // 同一地址重试成功时，以新请求取代旧失败，而不依赖各回调到达的先后次序。
+                if (closed || tab.closed) return;
+                if (tab != activeTab) {
+                    BrowserNavigationState.PageFinishedResult bgRes = tab.nav.acceptPageFinished(
+                        address, workspaceSourceAddress(address), webOrigin(address), webView.getTitle(), false);
+                    if (!bgRes.accepted()) return;
+                    tab.home = tab.nav.isHome();
+                    tab.url = tab.nav.activeDisplayUrl();
+                    tab.progress = 100;
+                    if (bgRes.shouldClearHistory()) webView.clearHistory();
+                    if (!tab.home && !bgRes.failed() && allowed(Uri.parse(address))) {
+                        String title = bgRes.document().title().isEmpty() ? webView.getTitle() : bgRes.document().title();
+                        preferences.recordHistory(identity.origin(), tab.url, title, System.currentTimeMillis());
+                        ++libraryVersion;
+                    }
+                    ++tabsVersion;
+                    changed();
+                    return;
+                }
                 boolean failed = failedMainFrameRequest(address);
                 BrowserNavigationState.PageFinishedResult result = nav.acceptPageFinished(
                     address, workspaceSourceAddress(address), webOrigin(address), webView.getTitle(), failed);
@@ -974,16 +1135,17 @@ final class BrowserSession {
                 webView.setVisibility(View.VISIBLE);
                 if (result.failed()) {
                     progress = 100;
+                    tab.progress = 100;
                     changed();
                     return;
                 }
                 completeNetworkRequest("GET", address, 0, "未确认", "document", 0L, false);
                 collectPerformanceSnapshot(webView);
-                installCredentialCollector(webView);
-                installNetworkCollector(webView);
+                installCredentialCollectorForTab(tab);
+                installNetworkCollectorForTab(tab);
                 long finishedGeneration = pageGeneration;
                 MAIN.postDelayed(() -> {
-                    if (!closed && !home && !nav.isMainFrameFailed() && nav.isMainFrameFinished()
+                    if (!closed && tab == activeTab && !home && !nav.isMainFrameFailed() && nav.isMainFrameFinished()
                         && finishedGeneration == pageGeneration) {
                         collectPerformanceSnapshot(view);
                         finalizeNetworkEvents();
@@ -997,32 +1159,59 @@ final class BrowserSession {
                     preferences.recordHistory(identity.origin(), url, title, System.currentTimeMillis());
                     ++libraryVersion;
                 }
+                ++tabsVersion;
                 changed();
                 if (!networkDocumentStartAvailable && !networkFallbackReloaded) {
                     networkFallbackReloaded = true;
+                    tab.networkFallbackReloaded = true;
                     reload();
                 }
             }
             @Override public void doUpdateVisitedHistory(WebView webView, String address, boolean isReload) {
+                if (closed || tab.closed) return;
+                if (tab != activeTab) {
+                    BrowserNavigationState.VisitedHistoryResult bgRes = tab.nav.acceptVisitedHistory(
+                        address, workspaceSourceAddress(address), webOrigin(address), webView.getTitle());
+                    if (!bgRes.accepted()) return;
+                    tab.home = tab.nav.isHome();
+                    tab.url = tab.nav.activeDisplayUrl();
+                    if (bgRes.shouldClearHistory()) webView.clearHistory();
+                    if (bgRes.sameDocumentFinished()) tab.progress = 100;
+                    ++tabsVersion;
+                    changed();
+                    return;
+                }
                 BrowserNavigationState.VisitedHistoryResult result = nav.acceptVisitedHistory(
                     address, workspaceSourceAddress(address), webOrigin(address), webView.getTitle());
                 if (!result.accepted()) return;
                 syncNavMirror();
                 if (result.shouldClearHistory()) webView.clearHistory();
-                if (result.sameDocumentFinished()) progress = 100;
+                if (result.sameDocumentFinished()) { progress = 100; tab.progress = 100; }
                 if (error.isEmpty()) webView.setVisibility(View.VISIBLE);
+                ++tabsVersion;
                 changed();
             }
             @Override public void onScaleChanged(WebView webView, float oldScale, float newScale) {
-                if (BrowserPreferences.UA_DESKTOP.equals(userAgentMode)) {
-                    // The page height can cross the viewport boundary while the user
-                    // pinches. Recompute the short-page policy instead of retaining
-                    // the state from the initial page scale.
+                if (tab == activeTab && BrowserPreferences.UA_DESKTOP.equals(userAgentMode)) {
                     MAIN.removeCallbacks(desktopRootScrollPolicyRefresh);
                     MAIN.post(desktopRootScrollPolicyRefresh);
                 }
             }
             @Override public void onReceivedError(WebView webView, WebResourceRequest request, WebResourceError failure) {
+                if (closed || tab.closed) return;
+                if (tab != activeTab) {
+                    if (!tab.home && request.isForMainFrame() && allowed(request.getUrl())) {
+                        String target = request.getUrl().toString();
+                        if (tab.nav.acceptMainFrameError(target, workspaceSourceAddress(target), webOrigin(target), request.getMethod())) {
+                            tab.home = tab.nav.isHome();
+                            tab.url = tab.nav.activeDisplayUrl();
+                            tab.error = "网页加载失败，请检查地址或网络后重试";
+                            ++tabsVersion;
+                            changed();
+                        }
+                    }
+                    return;
+                }
                 if (home || !allowed(request.getUrl())) return;
                 String target = request.getUrl().toString();
                 boolean mainFrame = request.isForMainFrame();
@@ -1051,10 +1240,13 @@ final class BrowserSession {
                         code == WebViewClient.ERROR_TIMEOUT ? "timeout" : "network",
                         "reason", code == WebViewClient.ERROR_TIMEOUT ? "timeout" : "load-failed",
                         "generation", pageGeneration));
-                    error = "网页加载失败，请检查地址或网络后重试"; changed();
+                    error = "网页加载失败，请检查地址或网络后重试";
+                    tab.error = error;
+                    changed();
                 }
             }
             @Override public void onReceivedHttpError(WebView webView, WebResourceRequest request, WebResourceResponse response) {
+                if (closed || tab.closed || tab != activeTab) return;
                 if (home || !allowed(request.getUrl())) return;
                 String target = request.getUrl().toString();
                 boolean mainFrame = request.isForMainFrame();
@@ -1077,13 +1269,16 @@ final class BrowserSession {
                         "mime", DiagnosticsPolicy.mime(response.getMimeType()),
                         "reason", "http-error", "generation", pageGeneration));
                     if (statusCode >= 500) {
-                        error = "网页请求失败（" + statusCode + "），请稍后重试"; changed();
+                        error = "网页请求失败（" + statusCode + "），请稍后重试";
+                        tab.error = error;
+                        changed();
                     }
                 }
             }
             @Override public void onReceivedSslError(WebView webView, SslErrorHandler handler,
                 android.net.http.SslError failure) {
                 handler.cancel();
+                if (closed || tab.closed || tab != activeTab) return;
                 boolean mainFrame = nav.isMainFrameSslCandidate(failure.getUrl());
                 finishNetworkRequest("GET", failure.getUrl(), 0, "SSL",
                     "SSL " + failure.getPrimaryError(), mainFrame,
@@ -1094,17 +1289,16 @@ final class BrowserSession {
                     failure.getUrl(), "phase", "failure", "errorType", "ssl",
                     "errorCode", failure.getPrimaryError(), "reason", "ssl-failed",
                     "generation", pageGeneration));
-                // Only onReceivedError's isForMainFrame may replace the page with an error.
             }
             @Override public void onReceivedHttpAuthRequest(WebView webView, HttpAuthHandler handler, String host, String realm) {
                 if (attached && !closed && proxy.matchesChallenge(host, realm))
                     handler.proceed(BrowserProxy.USER, proxy.password());
-                else if (attached && listener != null && !BrowserRoutePolicy.reservedProxyHost(host))
+                else if (tab == activeTab && attached && listener != null && !BrowserRoutePolicy.reservedProxyHost(host))
                     listener.requestAuthentication(host, handler);
                 else handler.cancel();
             }
             @Override public boolean onRenderProcessGone(WebView webView, RenderProcessGoneDetail detail) {
-                recordDiagnosticEvent("failure", "GET", url, "",
+                recordDiagnosticEvent("failure", "GET", tab.url, "",
                     detail.didCrash() ? "renderer-crashed" : "renderer-killed", true, "");
                 diagnostic("native.browser.renderer", DiagnosticsPolicy.fields(
                     "phase", "failure", "errorType", "renderer",
@@ -1113,35 +1307,241 @@ final class BrowserSession {
                 return true;
             }
         });
-        initializationStage.accept("authority");
-        observer = BrowserAuthority.observe(authority, () -> MAIN.post(() -> invalidate("浏览器授权已失效")));
-        } catch (Throwable failure) {
-            closed = true;
-            if (createdView != null) {
-                try {
-                    if (credentialMessageSupported
-                        && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-                        WebViewCompat.removeWebMessageListener(createdView, CREDENTIAL_BRIDGE_NAME);
-                    }
-                } catch (Throwable ignored) { }
-                try { createdView.removeJavascriptInterface(NETWORK_BRIDGE_NAME); } catch (Throwable ignored) { }
-                try {
-                    createdView.setWebChromeClient(null);
-                    createdView.setWebViewClient(null);
-                    createdView.destroy();
-                } catch (Throwable ignored) { }
-            }
-            if (createdDocs != null) {
-                try { createdDocs.close(); } catch (Throwable ignored) { }
-            }
-            if (createdProxy != null) {
-                try { createdProxy.close(); } catch (Throwable ignored) { }
-            }
-            context.setBaseContext(context.getApplicationContext());
-            if (failure instanceof Exception exception) throw exception;
-            if (failure instanceof Error error) throw error;
-            throw new RuntimeException(failure);
+        return tab;
+    }
+
+    private void saveActiveTabFields() {
+        if (activeTab == null) return;
+        activeTab.home = home;
+        activeTab.url = url;
+        activeTab.error = error;
+        activeTab.progress = progress;
+        activeTab.webEnteredFromHome = webEnteredFromHome;
+        activeTab.localFileThreadId = localFileThreadId;
+        activeTab.localFileOrigin = localFileOrigin;
+        activeTab.approvedWorkspaceDocument = approvedWorkspaceDocument;
+        activeTab.previewNavigation = previewNavigation;
+        activeTab.desktopViewportScript = desktopViewportScript;
+        activeTab.networkCollectorScript = networkCollectorScript;
+        activeTab.credentialCollectorScript = credentialCollectorScript;
+        activeTab.desktopRootScrollLocked = desktopRootScrollLocked;
+        activeTab.networkFallbackReloaded = networkFallbackReloaded;
+    }
+
+    private void restoreActiveTabFields(Tab tab) {
+        activeTab = tab;
+        view = tab.webView;
+        nav = tab.nav;
+        home = tab.home;
+        url = tab.url;
+        error = tab.error;
+        progress = tab.progress;
+        webEnteredFromHome = tab.webEnteredFromHome;
+        if (!tab.localFileThreadId.isEmpty()) {
+            localFileThreadId = tab.localFileThreadId;
+            localFileOrigin = tab.localFileOrigin;
         }
+        approvedWorkspaceDocument = tab.approvedWorkspaceDocument;
+        previewNavigation = tab.previewNavigation;
+        desktopViewportScript = tab.desktopViewportScript;
+        networkCollectorScript = tab.networkCollectorScript;
+        credentialCollectorScript = tab.credentialCollectorScript;
+        desktopRootScrollLocked = tab.desktopRootScrollLocked;
+        networkFallbackReloaded = tab.networkFallbackReloaded;
+    }
+
+    private void destroyTab(Tab tab) {
+        if (tab == null || tab.closed) return;
+        tab.closed = true;
+        if (tab.thumbnail != null) {
+            if (!tab.thumbnail.isRecycled()) tab.thumbnail.recycle();
+            tab.thumbnail = null;
+        }
+        WebView wv = tab.webView;
+        if (wv == null) return;
+        try {
+            if (wv.getParent() instanceof ViewGroup parent) parent.removeView(wv);
+        } catch (Throwable ignored) { }
+        try {
+            if (credentialMessageSupported
+                && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                WebViewCompat.removeWebMessageListener(wv, CREDENTIAL_BRIDGE_NAME);
+            }
+        } catch (Throwable ignored) { }
+        try { wv.removeJavascriptInterface(NETWORK_BRIDGE_NAME); } catch (Throwable ignored) { }
+        try {
+            wv.stopLoading();
+            wv.setWebChromeClient(null);
+            wv.setWebViewClient(null);
+            wv.destroy();
+        } catch (Throwable ignored) { }
+    }
+
+    WebView activeWebView() { return view; }
+    int tabCount() { return tabs.size(); }
+    long tabsVersion() { return tabsVersion; }
+    long activeTabId() { return activeTab == null ? -1L : activeTab.id; }
+
+    List<TabSnapshot> tabSnapshots() {
+        saveActiveTabFields();
+        List<TabSnapshot> out = new ArrayList<>(tabs.size());
+        for (Tab tab : tabs) {
+            String title = "";
+            if (!tab.home) {
+                title = tab.nav.currentTitle();
+                if (title.isEmpty() && tab.webView != null) {
+                    String raw = tab.webView.getTitle();
+                    if (raw != null) title = raw.trim();
+                }
+            }
+            Bitmap thumb = tab.thumbnail != null && !tab.thumbnail.isRecycled() ? tab.thumbnail : null;
+            out.add(new TabSnapshot(
+                tab.id,
+                tab == activeTab,
+                tab.home,
+                title,
+                tab.url,
+                thumb,
+                tab.progress,
+                !tab.error.isEmpty() || tab.nav.isMainFrameFailed()
+            ));
+        }
+        return out;
+    }
+
+    void captureActiveTabThumbnail() {
+        if (closed || activeTab == null || home || view == null) return;
+        int w = view.getWidth();
+        int h = view.getHeight();
+        if (w <= 0 || h <= 0 || view.getVisibility() != View.VISIBLE) return;
+        try {
+            int targetW = Math.min(w, 420);
+            float scale = (float) targetW / (float) w;
+            int targetH = Math.max(120, Math.min(Math.round(h * scale), Math.round(targetW * 1.15f)));
+            Bitmap captured = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565);
+            Canvas canvas = new Canvas(captured);
+            canvas.scale(scale, scale);
+            canvas.translate(-view.getScrollX(), -view.getScrollY());
+            view.draw(canvas);
+            if (activeTab.thumbnail != null && !activeTab.thumbnail.isRecycled()) {
+                activeTab.thumbnail.recycle();
+            }
+            activeTab.thumbnail = captured;
+            ++tabsVersion;
+        } catch (Throwable ignored) {
+            // 缩略图截取失败不阻塞标签页切换，卡片自动退回标题/地址占位态。
+        }
+    }
+
+    long createNewHomeTab() {
+        if (closed) return -1L;
+        if (tabs.size() >= MAX_TABS) {
+            throw new IllegalStateException("最多同时打开 " + MAX_TABS + " 个标签页，请先关闭部分标签页");
+        }
+        captureActiveTabThumbnail();
+        saveActiveTabFields();
+        String inheritedThreadId = localFileThreadId;
+        String inheritedOrigin = localFileOrigin;
+        if (activeTab != null && activeTab.webView != null) activeTab.webView.onPause();
+        Tab created = createTab();
+        created.localFileThreadId = inheritedThreadId;
+        created.localFileOrigin = inheritedOrigin;
+        tabs.add(created);
+        restoreActiveTabFields(created);
+        proxy.setActive(false);
+        ++tabsVersion;
+        changed();
+        return created.id;
+    }
+
+    boolean switchToTab(long tabId) {
+        if (closed || activeTab == null || activeTab.id == tabId) return false;
+        Tab target = null;
+        for (Tab candidate : tabs) {
+            if (candidate.id == tabId) { target = candidate; break; }
+        }
+        if (target == null) return false;
+        captureActiveTabThumbnail();
+        saveActiveTabFields();
+        if (activeTab.webView != null) activeTab.webView.onPause();
+        restoreActiveTabFields(target);
+        proxy.setActive(attached && !home);
+        if (attached && !home && view != null) {
+            view.setVisibility(View.VISIBLE);
+            view.onResume();
+            view.resumeTimers();
+        }
+        ++tabsVersion;
+        changed();
+        return true;
+    }
+
+    void openExternalUrlInTab(String targetUrl, String threadId) {
+        if (closed || !attached) return;
+        if (threadId != null && !threadId.isEmpty()) setWorkspaceThreadId(threadId);
+        // 若当前页已在浏览其他网址且未达上限，自动新建标签页承接会话新链接，避免覆盖正在浏览的页面。
+        if (!home && !sameAddress(url, targetUrl) && tabs.size() < MAX_TABS) {
+            createNewHomeTab();
+            if (threadId != null && !threadId.isEmpty()) setWorkspaceThreadId(threadId);
+        }
+        navigate(targetUrl);
+    }
+
+    boolean closeTab(long tabId) {
+        if (closed || tabs.isEmpty()) return false;
+        int index = -1;
+        for (int i = 0; i < tabs.size(); i++) {
+            if (tabs.get(i).id == tabId) { index = i; break; }
+        }
+        if (index < 0) return false;
+        Tab target = tabs.get(index);
+        if (tabs.size() == 1) {
+            if (target.home) return false;
+            if (target.thumbnail != null && !target.thumbnail.isRecycled()) {
+                target.thumbnail.recycle();
+                target.thumbnail = null;
+            }
+            showHome();
+            ++tabsVersion;
+            changed();
+            return true;
+        }
+        boolean closingActive = target == activeTab;
+        if (closingActive) {
+            int nextIndex = index + 1 < tabs.size() ? index + 1 : index - 1;
+            Tab next = tabs.get(nextIndex);
+            restoreActiveTabFields(next);
+            proxy.setActive(attached && !home);
+            if (attached && !home && view != null) {
+                view.setVisibility(View.VISIBLE);
+                view.onResume();
+                view.resumeTimers();
+            }
+        }
+        tabs.remove(index);
+        destroyTab(target);
+        ++tabsVersion;
+        changed();
+        return true;
+    }
+
+    void closeAllTabs() {
+        if (closed) return;
+        saveActiveTabFields();
+        String inheritedThreadId = localFileThreadId;
+        String inheritedOrigin = localFileOrigin;
+        List<Tab> oldTabs = new ArrayList<>(tabs);
+        tabs.clear();
+        activeTab = null;
+        for (Tab old : oldTabs) destroyTab(old);
+        Tab fresh = createTab();
+        fresh.localFileThreadId = inheritedThreadId;
+        fresh.localFileOrigin = inheritedOrigin;
+        tabs.add(fresh);
+        restoreActiveTabFields(fresh);
+        proxy.setActive(false);
+        ++tabsVersion;
+        changed();
     }
 
     private WebResourceResponse readWorkspaceDocument(WebResourceRequest request,
@@ -1230,6 +1630,10 @@ final class BrowserSession {
             previewNavigation = null;
             approvedWorkspaceDocument = WorkspaceDocumentClient.isWorkspaceDocument(identity.origin(), target)
                 ? new WorkspaceDocumentApproval(target) : null;
+            if (activeTab != null) {
+                activeTab.previewNavigation = null;
+                activeTab.approvedWorkspaceDocument = approvedWorkspaceDocument;
+            }
             workspaceDocuments.cancel();
         }
     }
@@ -1259,6 +1663,10 @@ final class BrowserSession {
             synchronized (workspaceDocuments) {
                 approvedWorkspaceDocument = null;
                 previewNavigation = new PreviewNavigation(preview);
+                if (activeTab != null) {
+                    activeTab.approvedWorkspaceDocument = null;
+                    activeTab.previewNavigation = previewNavigation;
+                }
                 workspaceDocuments.cancel();
             }
             return browserTarget;
@@ -1309,8 +1717,14 @@ final class BrowserSession {
     }
 
     private void syncNavMirror() {
+        boolean navChanged = home != nav.isHome() || !url.equals(nav.activeDisplayUrl());
         home = nav.isHome();
         url = nav.activeDisplayUrl();
+        if (activeTab != null) {
+            activeTab.home = home;
+            activeTab.url = url;
+        }
+        if (navChanged) ++tabsVersion;
     }
 
     private static boolean sameAddress(String first, String second) {
@@ -1361,9 +1775,15 @@ final class BrowserSession {
         workspaceDocuments.cancel();
         workspaceDocuments.evictIdleConnections();
         flushCookies();
-        view.onPause(); view.pauseTimers();
+        saveActiveTabFields();
+        for (Tab tab : tabs) {
+            if (tab.webView != null) {
+                tab.webView.onPause();
+                if (tab.webView.getParent() instanceof ViewGroup parent) parent.removeView(tab.webView);
+            }
+        }
+        if (view != null) view.pauseTimers();
         proxy.setActive(false);
-        if (view.getParent() instanceof ViewGroup parent) parent.removeView(view);
         context.setBaseContext(context.getApplicationContext());
     }
 
@@ -1403,7 +1823,9 @@ final class BrowserSession {
         CookieManager cookies = CookieManager.getInstance();
         try {
             cookies.setAcceptCookie(true);
-            cookies.setAcceptThirdPartyCookies(view, false);
+            for (Tab tab : tabs) {
+                if (tab.webView != null) cookies.setAcceptThirdPartyCookies(tab.webView, false);
+            }
             String cookie = identity.cookie()
                 + "; Path=/; HttpOnly; SameSite=Strict"
                 + (identity.origin().startsWith("https://") ? "; Secure" : "");
@@ -1512,10 +1934,15 @@ final class BrowserSession {
         credentialStore.setRecordingEnabled(identity.owner(), enabled);
         credentialRecordingEnabled = enabled;
         credentialError = "";
-        if (enabled) {
-            installCredentialCollector(view);
-        } else view.evaluateJavascript(
-            "window.__elvesSetCredentialRecords&&window.__elvesSetCredentialRecords([]);", null);
+        for (Tab tab : tabs) {
+            if (tab.webView == null) continue;
+            if (enabled) {
+                installCredentialCollectorForTab(tab);
+            } else {
+                tab.webView.evaluateJavascript(
+                    "window.__elvesSetCredentialRecords&&window.__elvesSetCredentialRecords([]);", null);
+            }
+        }
         changed();
     }
     List<BrowserCredentialStore.Entry> credentials() {
@@ -1598,7 +2025,9 @@ final class BrowserSession {
         }
         userAgentMode = mode;
         preferences.saveUserAgentMode(identity.origin(), mode);
-        applyDisplayMode(view.getSettings());
+        for (Tab tab : tabs) {
+            if (tab.webView != null) applyDisplayModeForTab(tab, tab.webView.getSettings());
+        }
         if (!home && attached) {
             reload();
         }
@@ -1616,15 +2045,24 @@ final class BrowserSession {
     }
     void setWebEnteredFromHome(boolean fromHome) {
         webEnteredFromHome = fromHome;
+        if (activeTab != null) activeTab.webEnteredFromHome = fromHome;
     }
     void setWorkspaceThreadId(String threadId) {
         if (closed || threadId == null || !threadId.matches("[A-Za-z0-9_-]{1,120}")) return;
         localFileThreadId = threadId;
         localFileOrigin = identity.origin();
+        if (activeTab != null) {
+            activeTab.localFileThreadId = localFileThreadId;
+            activeTab.localFileOrigin = localFileOrigin;
+        }
     }
     void clearWorkspaceThreadId() {
         localFileThreadId = "";
         localFileOrigin = "";
+        if (activeTab != null) {
+            activeTab.localFileThreadId = "";
+            activeTab.localFileOrigin = "";
+        }
     }
     void navigate(String input) {
         if (closed || !attached) return;
@@ -1656,10 +2094,15 @@ final class BrowserSession {
             view.setVisibility(View.VISIBLE);
             progress = 100;
         } else {
+            if (activeTab != null && activeTab.thumbnail != null) {
+                if (!activeTab.thumbnail.isRecycled()) activeTab.thumbnail.recycle();
+                activeTab.thumbnail = null;
+            }
             view.setVisibility(View.INVISIBLE);
             progress = 0;
         }
         error = ""; proxy.setActive(true); ++pageGeneration;
+        saveActiveTabFields();
         view.evaluateJavascript(
             "window.__elvesNetworkPageGeneration=" + pageGeneration + ";", null);
         view.onResume(); view.resumeTimers(); view.loadUrl(target); changed();
@@ -1671,12 +2114,18 @@ final class BrowserSession {
         syncNavMirror();
         error = "";
         progress = 100;
+        if (activeTab != null && activeTab.thumbnail != null) {
+            if (!activeTab.thumbnail.isRecycled()) activeTab.thumbnail.recycle();
+            activeTab.thumbnail = null;
+        }
         view.stopLoading();
         view.clearHistory();
         view.setVisibility(View.INVISIBLE);
         proxy.setActive(false);
+        // 仅暂停当前标签页的 WebView，不调用全局 pauseTimers() 以免冻结其余后台标签页脚本。
         view.onPause();
-        view.pauseTimers();
+        saveActiveTabFields();
+        ++tabsVersion;
         changed();
     }
     boolean canGoBack() {
@@ -1718,12 +2167,13 @@ final class BrowserSession {
         if (stayedSameDoc) progress = 100;
         view.setVisibility(View.VISIBLE);
         if (offset < 0) view.goBack(); else view.goForward();
+        saveActiveTabFields();
         changed();
         return true;
     }
-    private boolean isInBackForwardHistory(String address) {
-        if (address == null || address.isEmpty()) return false;
-        android.webkit.WebBackForwardList history = view.copyBackForwardList();
+    private boolean isInBackForwardHistory(WebView webView, String address) {
+        if (webView == null || address == null || address.isEmpty()) return false;
+        android.webkit.WebBackForwardList history = webView.copyBackForwardList();
         for (int i = 0; i < history.getSize(); i++) {
             android.webkit.WebHistoryItem item = history.getItemAtIndex(i);
             if (item != null && sameAddress(address, item.getUrl())) return true;
@@ -1755,6 +2205,7 @@ final class BrowserSession {
                 }
             }
             if (error.isEmpty()) view.setVisibility(View.VISIBLE);
+            saveActiveTabFields();
             changed();
         }
     }
@@ -1785,6 +2236,7 @@ final class BrowserSession {
             syncNavMirror();
             progress = 0;
             view.setVisibility(View.INVISIBLE);
+            saveActiveTabFields();
             view.reload();
             changed();
         }
@@ -2122,9 +2574,11 @@ final class BrowserSession {
                 || message.contains("err_connection_reset")
                 || message.contains("err_failed"));
     }
-    private void applyDisplayMode(WebSettings settings) {
+    private void applyDisplayModeForTab(Tab tab, WebSettings settings) {
+        if (tab == null || tab.webView == null || settings == null) return;
         boolean desktop = BrowserPreferences.UA_DESKTOP.equals(userAgentMode);
-        desktopRootScrollLocked = false;
+        tab.desktopRootScrollLocked = false;
+        if (tab == activeTab) desktopRootScrollLocked = false;
         String userAgent = BrowserPreferences.UA_DESKTOP.equals(userAgentMode)
             ? desktopUserAgent
             : BrowserPreferences.UA_IPHONE.equals(userAgentMode)
@@ -2142,26 +2596,31 @@ final class BrowserSession {
         settings.setSupportZoom(true);
         settings.setBuiltInZoomControls(true);
         settings.setDisplayZoomControls(false);
-        view.setHorizontalScrollBarEnabled(false);
-        view.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        view.setNestedScrollingEnabled(false);
+        tab.webView.setHorizontalScrollBarEnabled(false);
+        tab.webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        tab.webView.setNestedScrollingEnabled(false);
         applyUserAgentMetadata(settings);
-        applyDesktopViewport(desktop);
-        diagnostic("native.browser.display", DiagnosticsPolicy.fields(
-            "phase", "success", "reason", "success"));
+        applyDesktopViewportForTab(tab, desktop);
+        if (tab == activeTab) {
+            diagnostic("native.browser.display", DiagnosticsPolicy.fields(
+                "phase", "success", "reason", "success"));
+        }
     }
-    private void applyDesktopViewport(boolean desktop) {
+    private void applyDesktopViewportForTab(Tab tab, boolean desktop) {
+        if (tab == null || tab.webView == null) return;
         if (!desktop) {
-            if (desktopViewportScript != null) desktopViewportScript.remove();
-            desktopViewportScript = null;
+            if (tab.desktopViewportScript != null) tab.desktopViewportScript.remove();
+            tab.desktopViewportScript = null;
+            if (tab == activeTab) desktopViewportScript = null;
             return;
         }
-        if (desktopViewportScript == null
+        if (tab.desktopViewportScript == null
             && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             // The override is optional; a rejected script must not stop the browser from opening.
             try {
-                desktopViewportScript = WebViewCompat.addDocumentStartJavaScript(
-                    view, DESKTOP_VIEWPORT_SCRIPT, Collections.singleton("*"));
+                tab.desktopViewportScript = WebViewCompat.addDocumentStartJavaScript(
+                    tab.webView, DESKTOP_VIEWPORT_SCRIPT, Collections.singleton("*"));
+                if (tab == activeTab) desktopViewportScript = tab.desktopViewportScript;
             } catch (RuntimeException unavailable) {
                 diagnostic("native.browser.display", DiagnosticsPolicy.fields(
                     "phase", "failure", "errorType", DiagnosticsPolicy.errorType(unavailable),
@@ -2233,25 +2692,26 @@ final class BrowserSession {
         Matcher matcher = Pattern.compile(expression).matcher(source);
         return matcher.find() ? matcher.group(1) : fallback;
     }
-    private void installCredentialCollector(WebView webView) {
-        if (!credentialRecordingEnabled || webView == null) return;
+    private void installCredentialCollectorForTab(Tab tab) {
+        if (!credentialRecordingEnabled || tab == null || tab.webView == null) return;
         if (!credentialMessageSupported) {
             credentialFailure("当前 WebView 不支持安全凭据记录，请更新 Android System WebView", "bridge-unsupported", null);
             return;
         }
-        if (credentialCollectorScript == null
+        if (tab.credentialCollectorScript == null
             && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             try {
-                credentialCollectorScript = WebViewCompat.addDocumentStartJavaScript(
-                    webView, CREDENTIAL_COLLECTOR_SCRIPT, Collections.singleton("*"));
+                tab.credentialCollectorScript = WebViewCompat.addDocumentStartJavaScript(
+                    tab.webView, CREDENTIAL_COLLECTOR_SCRIPT, Collections.singleton("*"));
+                if (tab == activeTab) credentialCollectorScript = tab.credentialCollectorScript;
             } catch (RuntimeException unavailable) {
                 diagnostic("native.browser.credentials", DiagnosticsPolicy.fields(
                     "phase", "failure", "errorType", DiagnosticsPolicy.errorType(unavailable),
                     "reason", "unsupported"));
             }
         }
-        webView.evaluateJavascript(CREDENTIAL_COLLECTOR_SCRIPT, null);
-        pushCredentialRecords(webView);
+        tab.webView.evaluateJavascript(CREDENTIAL_COLLECTOR_SCRIPT, null);
+        if (tab == activeTab) pushCredentialRecords(tab.webView);
     }
     private void pushCredentialRecords(WebView webView) {
         if (!credentialRecordingEnabled || webView == null) return;
@@ -2276,12 +2736,13 @@ final class BrowserSession {
             // Unavailable records never block navigation or the loaded page.
         }
     }
-    private void installNetworkCollector(WebView webView) {
-        if (webView == null) return;
-        if (networkCollectorScript == null && networkDocumentStartAvailable) {
+    private void installNetworkCollectorForTab(Tab tab) {
+        if (tab == null || tab.webView == null) return;
+        if (tab.networkCollectorScript == null && networkDocumentStartAvailable) {
             try {
-                networkCollectorScript = WebViewCompat.addDocumentStartJavaScript(
-                    webView, NETWORK_COLLECTOR_SCRIPT, Collections.singleton("*"));
+                tab.networkCollectorScript = WebViewCompat.addDocumentStartJavaScript(
+                    tab.webView, NETWORK_COLLECTOR_SCRIPT, Collections.singleton("*"));
+                if (tab == activeTab) networkCollectorScript = tab.networkCollectorScript;
             } catch (RuntimeException unavailable) {
                 networkDocumentStartAvailable = false;
                 diagnostic("native.browser.network", DiagnosticsPolicy.fields(
@@ -2289,7 +2750,7 @@ final class BrowserSession {
                     "reason", "unsupported"));
             }
         }
-        webView.evaluateJavascript(NETWORK_COLLECTOR_SCRIPT, null);
+        tab.webView.evaluateJavascript(NETWORK_COLLECTOR_SCRIPT, null);
     }
     private static String webOrigin(String value) {
         return BrowserNavigationState.webOrigin(value);
@@ -2354,10 +2815,16 @@ final class BrowserSession {
             "phase", "body", "reason", "response"));
     }
     private final class NetworkRecorderBridge {
+        private final Tab ownerTab;
+
+        NetworkRecorderBridge(Tab ownerTab) {
+            this.ownerTab = ownerTab;
+        }
+
         @JavascriptInterface public void record(String payload) {
             if (payload == null || payload.length() > 220_000) return;
             MAIN.post(() -> {
-                if (closed || !attached) return;
+                if (closed || !attached || ownerTab.closed || ownerTab != activeTab) return;
                 try {
                     JSONObject value = new JSONObject(payload);
                     String kind = value.optString("kind", "");
@@ -2388,8 +2855,8 @@ final class BrowserSession {
         }
     }
     @SuppressLint("RequiresFeature")
-    private void registerCredentialBridge() {
-        WebViewCompat.addWebMessageListener(view, CREDENTIAL_BRIDGE_NAME, Collections.singleton("*"),
+    private void registerCredentialBridge(WebView targetView) {
+        WebViewCompat.addWebMessageListener(targetView, CREDENTIAL_BRIDGE_NAME, Collections.singleton("*"),
             (WebView sourceView, WebMessageCompat message, Uri sourceOrigin, boolean isMainFrame,
                 JavaScriptReplyProxy replyProxy) -> {
                 if (sourceView != view || !isMainFrame) return;
@@ -2401,10 +2868,6 @@ final class BrowserSession {
                 String origin = webOrigin(sourceOrigin == null ? "" : sourceOrigin.toString());
                 MAIN.post(() -> handleCredentialMessage(payload, origin));
             });
-    }
-    @SuppressLint("RequiresFeature")
-    private void unregisterCredentialBridge() {
-        WebViewCompat.removeWebMessageListener(view, CREDENTIAL_BRIDGE_NAME);
     }
     private boolean credentialPageMatches(String origin, long generation) {
         if (origin.isEmpty() || generation <= 0L) return false;
@@ -2494,10 +2957,13 @@ final class BrowserSession {
         MAIN.removeCallbacks(diagnosticRefresh);
         proxy.close();
         try { observer.close(); } catch (Exception ignored) { }
-        if (view.getParent() instanceof ViewGroup parent) parent.removeView(view);
-        view.stopLoading(); view.setWebChromeClient(null); view.setWebViewClient(null);
-        if (credentialMessageSupported) unregisterCredentialBridge();
-        view.removeJavascriptInterface(NETWORK_BRIDGE_NAME); view.destroy();
+        List<Tab> toDestroy = new ArrayList<>(tabs);
+        tabs.clear();
+        activeTab = null;
+        view = null;
+        for (Tab tab : toDestroy) {
+            destroyTab(tab);
+        }
         context.setBaseContext(context.getApplicationContext());
     }
 
