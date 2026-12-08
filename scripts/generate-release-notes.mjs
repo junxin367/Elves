@@ -53,7 +53,8 @@ if (notes.length) {
 } else {
   lines.push("- 维护: 本版本包含常规维护与兼容性更新。");
 }
-lines.push("- 安装包: Windows x64、macOS Intel、macOS Apple Silicon。");
+// 用户要求正式发版优先使用 .github/release-notes/<version>.md；兜底模板仅列出当前实际发布的安装包形态，避免出现未构建平台。
+lines.push("- 安装包: Windows x64。");
 if (changesUrl) {
   lines.push(`- 完整变更: ${changesUrl}`);
 }

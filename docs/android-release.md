@@ -47,7 +47,7 @@ Release 模式要求仓库已配置以下 Actions secrets：
 
 清单采用 `schemaVersion=1`，包含 `applicationId`、`versionName`、`versionCode`、`minSdk` 和 APK 的 `name`、`size`、`sha256`，不包含下载 URL。大小和 SHA-256 从签名后的实际 APK 生成。完整格式见 [Android 版本与应用更新](android-update.md)。
 
-标签发布前会检查当前成功构建、准确标签和已发布 Android 清单；新 `versionCode` 必须大于其他已发布 Android 版本。新 Release 先创建为草稿，上传 APK 和清单并重新下载校验后才公开，上传失败时保持草稿。同标签已发布且附件完全一致时跳过重复发布；APK 或清单不同则拒绝覆盖，要求提升独立版本及 `versionCode`。
+标签发布前会检查当前成功构建、准确标签和已发布 Android 清单；新 `versionCode` 必须大于其他已发布 Android 版本。新 Release 先创建为草稿（优先读取 `.github/release-notes/android-<versionName>.md` 作为版本说明，缺失时才回退为默认提示），上传 APK 和清单并重新下载校验后才公开，上传失败时保持草稿。同标签已发布且附件完全一致时跳过重复发布；APK 或清单不同则拒绝覆盖，要求提升独立版本及 `versionCode`。
 
 Android Release 显式设置 `make_latest=false`（`gh --latest=false`），不会覆盖桌面 Latest 标记，也不生成或覆盖桌面 `latest.json`。桌面 `release-assets.yml` 在入口排除 `android-v` 标签，后续 Windows、macOS 和 `latest.json` job 均跳过。
 

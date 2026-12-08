@@ -83,8 +83,17 @@ try {
         }
     }
     if ($null -eq $currentRelease) {
-        & gh release create $Tag --repo $Repository --verify-tag --draft --title "Android $($version.VersionName)" `
-            --notes "Elves Android $($version.VersionName)，请下载正式 APK 安装或在应用中检查更新。" --latest=false
+        # 用户要求每次发版都使用维护好的版本说明，避免回退为不准确的默认文案；优先读取 .github/release-notes/android-<versionName>.md。
+        $curatedNotesPath = Join-Path $RepositoryRoot ".github/release-notes/android-$($version.VersionName).md"
+        $hasCuratedNotes = (Test-Path -LiteralPath $curatedNotesPath -PathType Leaf) -and
+            -not [string]::IsNullOrWhiteSpace((Get-Content -LiteralPath $curatedNotesPath -Raw -Encoding UTF8))
+        if ($hasCuratedNotes) {
+            & gh release create $Tag --repo $Repository --verify-tag --draft --title "Android $($version.VersionName)" `
+                --notes-file $curatedNotesPath --latest=false
+        } else {
+            & gh release create $Tag --repo $Repository --verify-tag --draft --title "Android $($version.VersionName)" `
+                --notes "Elves Android $($version.VersionName)，请下载正式 APK 安装或在应用中检查更新。" --latest=false
+        }
         if ($LASTEXITCODE -ne 0) { throw "创建 Android Release 草稿失败。" }
     }
     $apkPath = Join-Path $RepositoryRoot "dist/android/$($manifest.apk.name)"

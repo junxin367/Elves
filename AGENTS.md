@@ -187,7 +187,7 @@ Harness 与工作区资源内嵌于 Elves 客户端，代理管理器单独编�
 
 ### GitHub 发版与 Android 发布验收
 
-- 用户要求“发布”“发版”或“推送发布标签”时，必须分别检查桌面和 Android 的交付状态；用户明确限定发布平台时遵守指定范围。
+- 用户要求“发布”“发版”或“推送发布标签”时，必须分别检查桌面和 Android 的交付状态；用户明确限定发布平台时遵守指定范围。推送桌面或 Android 发布标签前，必须先按下方「发布版本说明（强制）」生成并提交对应版本说明文件。
 - 发布管理端新版本前，以上一个**已公开的桌面正式 Release 对应标签**为起点，以本次待发布的目标提交为终点，检查期间所有会影响 Android 的改动。不得用未提交差异、上次本机构建或 Actions 构建代替此版本区间；Android 独立 Release、草稿和预发布不作为桌面比较基线。
 - Android 影响检查必须覆盖：
   - `apps/elves-android/` 下的原生源码、资源、独立版本、依赖和构建配置。
@@ -216,6 +216,20 @@ Harness 与工作区资源内嵌于 Elves 客户端，代理管理器单独编�
 - 等待 Android 工作流结束，单独确认 `Publish independent Android Release` 任务成功；该任务为 `skipped`、失败或仍在运行时，不得报告发布完成。
 - 发布后确认对应 Android Release 已公开，包含 `Elves-<versionName>-android.apk` 和 `android-update.json`；下载两项附件，核对版本、`versionCode`、APK 大小和 SHA-256 与更新清单及本次正式构建一致，并确认桌面 Latest 标记和 `latest.json` 未被 Android 发布覆盖。
 - 最终分别报告桌面和 Android 状态：`已发布`、`已构建未发布`、`进行中`、`失败/受阻` 或 `跳过（附依据）`，并提供对应运行记录、Release 或产物位置。只要求检查、诊断或本地编译时，不得擅自创建、推送发布标签或触发远程发布；发现未发布应明确列为待完成项。
+
+### 发布版本说明（强制）
+
+- 每次准备桌面（`v<version>`）或 Android（`android-v<versionName>`）正式/预发布版本、创建或推送发布标签前，必须先编写对应的简体中文版本说明文件，并将其纳入本次发版提交（确保目标标签指向的提交已包含该文件）；禁止在缺少对应版本说明文件时直接推送发布标签，以免回退到脚本机械拼接提交日志或默认一句话模板。
+- 文件存放路径与命名必须与发布脚本读取路径完全一致：
+  - 桌面版本：`.github/release-notes/<version>.md`（`<version>` 为去除 `v`/`V` 前缀的版本号，如 `v0.1.3` 对应 `.github/release-notes/0.1.3.md`），由 `scripts/generate-release-notes.mjs` 在 `Release assets` 工作流创建 Release 时优先读取，并由 `latest-json` 同步写入 `latest.json` 的 `body`。
+  - Android 独立版本（本次需同步发布 Android 时）：`.github/release-notes/android-<versionName>.md`（如 `android-v0.1.3` 对应 `.github/release-notes/android-0.1.3.md`），由 `scripts/publish-android-release.ps1` 在创建 Android Release 时优先读取。
+- 版本说明必须以“上一个已公开的同平台正式 Release 标签”到“本次待发布目标提交”之间的实际提交历史与代码改动为依据整理，不得凭猜测编造，也不得原样照搬冗长的原始 commit 流水账或写入未提供的产物（如当前未构建的 macOS 安装包、已移除的便携版）。
+- 版本说明使用简体中文 Markdown，至少包含：
+  - 版本标题与 1 段简明更新概述（说明比较起点及是否同步发布 Android）。
+  - 按主题分组的用户视角关键变更（新增、修复、优化），过滤纯内部重构与无关噪音。
+  - 升级与兼容性说明（桌面明确当前提供 Windows x64 安装包；Android 明确 `versionCode`、原有正式签名覆盖升级及配合的桌面版本）。
+  - 准确的 GitHub 完整变更对比链接（`https://github.com/junxin367/Elves/compare/<prevTag>...<newTag>`；首个版本改用对应提交记录链接）。
+- 已有目标标签对应 Release 时，发布工作流默认保留已维护说明；若需修订已公开 Release 的说明，应先更新仓库中的对应 `.github/release-notes/*.md` 文件，再按需同步更新 GitHub Release 说明（桌面端更新后须确保 `latest.json` 与 Release 说明一致）。
 
 ## 共享管理前端检查入口
 
