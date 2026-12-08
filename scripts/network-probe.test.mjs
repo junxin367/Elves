@@ -2020,3 +2020,109 @@ test("page-lifecycle.js 与 Android 原生层接入统一网络切换感知、�
   assert.match(lifecycleSource, /FAST_RECOVERY_PROBE_DELAYS = \[800, 1600, 2600\]/);
   assert.match(lifecycleSource, /shouldReplaceStale = connectionRecoveryRequest\?\.scope === scope/);
 });
+
+test("SharedWorker 僵死时不被周期性 noteNetworkChange(resume-open) 饿死降级，且后台隐藏仅顺延暂停时长", async () => {
+  const createEventsClientHarness = ({ hidden = false, onLine = true } = {}) => {
+    const clock = createFakeClock();
+    const win = new Map();
+    const doc = new Map();
+    const sent = [];
+    const logs = [];
+    let worker = null;
+    let fallbacks = 0;
+    const nav = { onLine };
+    class FakeSW {
+      constructor() {
+        this.port = {
+          onmessage: null,
+          onmessageerror: null,
+          start() {},
+          close() {},
+          postMessage(m) { sent.push(m); },
+        };
+        worker = this;
+      }
+    }
+    const ctx = {
+      Date: clock.Date,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      DOMException,
+      navigator: nav,
+      document: {
+        hidden,
+        addEventListener(t, cb) { if (!doc.has(t)) doc.set(t, new Set()); doc.get(t).add(cb); },
+        removeEventListener(t, cb) { doc.get(t)?.delete(cb); },
+      },
+      window: {
+        addEventListener(t, cb) { if (!win.has(t)) win.set(t, new Set()); win.get(t).add(cb); },
+        removeEventListener(t, cb) { win.get(t)?.delete(cb); },
+      },
+      SharedWorker: FakeSW,
+      createChannelEventStream: () => {
+        fallbacks++;
+        return { readyState: 1, hasContinuousCursor: false, close() {} };
+      },
+      observeChannelConfiguration: () => () => {},
+      setReadOverWsBridge: () => () => {},
+      newDiagnosticRequestId: () => "w-zombie",
+      recordDiagnostic(name, fields) { logs.push({ name, fields }); },
+    };
+    ctx.globalThis = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(stripModuleSyntax(eventsClientSource), ctx);
+    return {
+      clock, ctx, sent, logs,
+      get worker() { return worker; },
+      get fallbacks() { return fallbacks; },
+      fireVisibility(isHidden) {
+        ctx.document.hidden = isHidden;
+        for (const cb of [...(doc.get("visibilitychange") || [])]) cb();
+      },
+    };
+  };
+
+  // 1) 启动握手僵死：期间反复调用 noteNetworkChange({ reason: "resume-open", online: true }) 必须补发 subscribe，
+  // 且绝不重置 startedAt / graceUntil，必须在 10s WORKER_START_TIMEOUT 触发 fallback。
+  const h1 = createEventsClientHarness();
+  const s1 = h1.ctx.createRemoteEventStream();
+  await h1.clock.advance(4000);
+  s1.noteNetworkChange({ reason: "resume-open", online: true });
+  assert.equal(h1.sent.filter(m => m.type === "subscribe").length, 2, "未 ready 时 resume-open 应补发幂等 subscribe");
+  await h1.clock.advance(4000);
+  s1.noteNetworkChange({ reason: "resume-open", online: true });
+  assert.equal(s1.transport, "shared-worker", "8s 未满 10s 启动超时前不应提前降级");
+  await h1.clock.advance(2500);
+  assert.equal(h1.fallbacks, 1, "累计 10s 未收到 ready 即使中途不断触发 resume-open 也必须自动降级直连");
+  assert.equal(s1.transport, "fallback");
+  assert.ok(h1.logs.some(e => e.name === "worker.timeout" && e.fields?.reason === "worker-timeout"));
+  s1.close();
+
+  // 2) 运行中途僵死（已 ready，随后不再回 pong）：每 15s 轮询触发 resume-open 绝不能无限续期 graceUntil，90s 必须降级。
+  const h2 = createEventsClientHarness();
+  const s2 = h2.ctx.createRemoteEventStream();
+  h2.worker.port.onmessage({ data: { type: "ready", rpc: true, networkChange: true } });
+  for (let i = 0; i < 6; i++) {
+    await h2.clock.advance(15000);
+    if (s2.transport === "shared-worker") {
+      s2.noteNetworkChange({ reason: "resume-open", online: true });
+    }
+  }
+  assert.equal(h2.fallbacks, 1, "已 ready 的 Worker 僵死不回 pong 时，15s 轮询绝不能饿死 90s worker-response-timeout");
+  assert.equal(s2.transport, "fallback");
+  assert.ok(h2.logs.some(e => e.name === "worker.timeout" && e.fields?.reason === "worker-response-timeout"));
+  s2.close();
+
+  // 3) 后台隐藏 30s 后切回前台：未 ready 时仅扣除后台隐藏时长，既不立即误杀，也不会把前台已等待时长归零。
+  const h3 = createEventsClientHarness();
+  const s3 = h3.ctx.createRemoteEventStream();
+  await h3.clock.advance(5000); // 前台已等 5s
+  h3.fireVisibility(true);
+  await h3.clock.advance(30000); // 后台隐藏 30s
+  h3.fireVisibility(false);
+  assert.equal(s3.transport, "shared-worker", "切回前台瞬间不得因后台隐藏 30s 误杀刚恢复的启动倒计时");
+  await h3.clock.advance(5000); // 再等 5s（前台累计 10s）
+  assert.equal(h3.fallbacks, 1, "切回前台后应保留隐藏前已等待的 5s，再等 5s 满 10s 必须降级");
+  assert.equal(s3.transport, "fallback");
+  s3.close();
+});

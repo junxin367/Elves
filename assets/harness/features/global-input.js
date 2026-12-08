@@ -56,7 +56,22 @@ export function installGlobalInputHandlers() {
   const markPointerModality = () => {
     document.documentElement.dataset.inputModality = "pointer";
   };
+  // 用户要求禁用 F5 刷新，仅开放纯 Ctrl+F5 强制刷新（须与桌面端 apps/elves/src-tauri/src/desktop.rs
+  // 的 WebView2 AcceleratorKeyPressed 及 workspace-preview.js 的拦截规则同步核对）。
+  const isBlockedF5Shortcut = event => {
+    if (!event) return false;
+    const isF5 = event.key === "F5" || event.code === "F5" || event.keyCode === 116;
+    if (!isF5) return false;
+    return !(event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey);
+  };
+  const blockF5Shortcut = event => {
+    if (!isBlockedF5Shortcut(event)) return false;
+    event.preventDefault?.();
+    event.stopImmediatePropagation?.();
+    return true;
+  };
   const syncKeyboardModality = event => {
+    if (blockF5Shortcut(event)) return;
     if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
   };
   // 在 window 与 document 捕获阶段同时监听：避免 session-menu.js 等挂在 window 捕获阶段的组件调用 stopPropagation() 后
@@ -89,6 +104,7 @@ export function installGlobalInputHandlers() {
   // 捕获阶段先更新键盘导航模态并由 overlay-coordinator 仲裁通用弹出菜单（如输入框右键菜单），
   // 防止冒泡阶段先触发编辑器/搜索框 Esc 或子菜单 stopPropagation 阻断冒泡导致模态失步或弹层悬空；展开二级子菜单时放行给 ui/popup.js 仅关闭子菜单。
   document.addEventListener("keydown", event => {
+    if (blockF5Shortcut(event)) return;
     if (event.isComposing) return;
     if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
     if (event.key !== "Escape") return;

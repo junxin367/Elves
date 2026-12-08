@@ -271,7 +271,17 @@ function startPreviewPage() {
     return false;
   };
   const markPointerModality = () => { document.documentElement.dataset.inputModality = "pointer"; };
+  // 用户要求禁用 F5 刷新，仅开放纯 Ctrl+F5 强制刷新；与 global-input.js 及 desktop.rs 的 WebView2 加速键规则同步。
+  const blockF5Shortcut = event => {
+    if (!event) return false;
+    const isF5 = event.key === "F5" || event.code === "F5" || event.keyCode === 116;
+    if (!isF5 || (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey)) return false;
+    event.preventDefault?.();
+    event.stopImmediatePropagation?.();
+    return true;
+  };
   const syncKeyboardModality = event => {
+    if (blockF5Shortcut(event)) return;
     if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
   };
   window.addEventListener("pointerdown", markPointerModality, true);
@@ -284,6 +294,7 @@ function startPreviewPage() {
   // 捕获阶段优先拦截 Escape 收起右键/下拉弹层并阻断同层后续监听，避免输入框右键菜单按 Esc 先清空搜索词或销毁编辑态；
   // 展开二级子菜单且事件落在当前弹层内时放行给 ui/popup.js 仅关闭子菜单，与 global-input.js 保持一致。
   document.addEventListener("keydown", event => {
+    if (blockF5Shortcut(event)) return;
     if (event.isComposing) return;
     if (isKeyboardNavigationKey(event)) document.documentElement.dataset.inputModality = "keyboard";
     if (event.key === "Escape" && activePopup) {

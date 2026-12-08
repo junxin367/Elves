@@ -54699,3 +54699,117 @@ test("定时任务项目菜单与新建会话项目菜单对齐：顶部固定�
     /\.project-picker-popup \.popup-option-label>\.menu-item-name,\.project-picker-popup \.popup-option-label>\.menu-description\{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/
   );
 });
+
+test("SharedWorker 启动无响应时不受 15s 轮询 resume-open 影响，10s 内自动降级到直连通道", async () => {
+  const h = await connectionDiagnosticsHarness();
+  let fallbacks = 0;
+  h.context.SharedWorker = class {
+    constructor() {
+      this.port = { postMessage() {}, start() {}, close() {} };
+    }
+  };
+  h.context.observeChannelConfiguration = () => () => {};
+  h.context.createChannelEventStream = () => {
+    fallbacks++;
+    return { readyState: 1, close() {} };
+  };
+  h.load(eventsClient);
+  const stream = h.context.createRemoteEventStream();
+  h.advance(5000);
+  stream.noteNetworkChange({ reason: "resume-open", online: true });
+  let watcher = [...h.timers.entries()].find(([, timer]) => timer.delay === 5000);
+  assert.ok(watcher);
+  h.timers.delete(watcher[0]); watcher[1].callback();
+  assert.equal(stream.transport, "shared-worker", "5s 时尚未达到 10s 启动超时");
+
+  h.advance(5000);
+  stream.noteNetworkChange({ reason: "resume-open", online: true });
+  watcher = [...h.timers.entries()].find(([, timer]) => timer.delay === 5000);
+  assert.ok(watcher);
+  h.timers.delete(watcher[0]); watcher[1].callback();
+  assert.equal(fallbacks, 1, "达到 10s 启动超时后必须降级到直连 WebSocket");
+  assert.equal(stream.transport, "fallback");
+  assert.ok(h.logs.some(event => event.name === "worker.timeout" && event.fields.reason === "worker-timeout"));
+  stream.close();
+});
+
+test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合，仅放行纯 Ctrl+F5", async () => {
+  const globalInputSrc = await readFile(new URL("../assets/harness/features/global-input.js", import.meta.url), "utf8");
+  const workspacePreviewSrc = await readFile(new URL("../assets/harness/workspace-preview.js", import.meta.url), "utf8");
+  const desktopRsSrc = await readFile(new URL("../apps/elves/src-tauri/src/desktop.rs", import.meta.url), "utf8");
+
+  // 1) 工作区 global-input.js：在 window 捕获阶段测试各种 F5 组合
+  const winCaptureListeners = new Map();
+  const docListeners = new Map();
+  const context = vm.createContext({
+    document: {
+      documentElement: { dataset: { inputModality: "pointer" } },
+      querySelector: () => null,
+      addEventListener(type, fn, opts) {
+        const key = `${type}:${opts === true || opts?.capture ? "capture" : "bubble"}`;
+        if (!docListeners.has(key)) docListeners.set(key, []);
+        docListeners.get(key).push(fn);
+      },
+    },
+    window: {
+      addEventListener(type, fn, opts) {
+        const key = `${type}:${opts === true || opts?.capture ? "capture" : "bubble"}`;
+        if (!winCaptureListeners.has(key)) winCaptureListeners.set(key, []);
+        winCaptureListeners.get(key).push(fn);
+      },
+    },
+    queueMicrotask,
+    checkModelMenuFocus() {},
+    $: () => null,
+    dismissOverlaysOutside() {},
+    dismissUnfocusedOverlays() {},
+    eventPathNodes: () => [],
+    handleOverlayEscape: () => false,
+    pathMatchesSelector: () => false,
+    resolvePaneFromEvent: () => null,
+    handleSideThreadShortcut: () => false,
+    isComputerUseActive: () => false,
+    queueDrag: null,
+    relatedSessionView: null,
+    sideCreationView: null,
+  });
+  const bodyStart = globalInputSrc.indexOf("export function installGlobalInputHandlers()");
+  const bodyEnd = globalInputSrc.indexOf("function checkModelMenuFocus()");
+  vm.runInContext(globalInputSrc.slice(bodyStart, bodyEnd).replace(/^export /, ""), context);
+  context.installGlobalInputHandlers();
+
+  const dispatchKey = (props) => {
+    let prevented = 0;
+    let stopped = 0;
+    const ev = {
+      key: "F5",
+      code: "F5",
+      keyCode: 116,
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+      isComposing: false,
+      preventDefault() { prevented++; },
+      stopImmediatePropagation() { stopped++; },
+      ...props,
+    };
+    for (const fn of winCaptureListeners.get("keydown:capture") || []) fn(ev);
+    return { prevented, stopped };
+  };
+
+  assert.equal(dispatchKey({}).prevented, 1, "裸 F5 必须被阻止");
+  assert.equal(dispatchKey({ shiftKey: true }).prevented, 1, "Shift+F5 必须被阻止");
+  assert.equal(dispatchKey({ altKey: true }).prevented, 1, "Alt+F5 必须被阻止");
+  assert.equal(dispatchKey({ metaKey: true }).prevented, 1, "Meta+F5 必须被阻止");
+  assert.equal(dispatchKey({ ctrlKey: true, shiftKey: true }).prevented, 1, "Ctrl+Shift+F5 必须被阻止");
+  assert.equal(dispatchKey({ ctrlKey: true, altKey: true }).prevented, 1, "Ctrl+Alt+F5 必须被阻止");
+  assert.equal(dispatchKey({ isComposing: true }).prevented, 1, "输入法组合态按裸 F5 也必须被阻止");
+  assert.equal(dispatchKey({ ctrlKey: true }).prevented, 0, "纯 Ctrl+F5 必须放行");
+  assert.equal(dispatchKey({ key: "r", code: "KeyR", keyCode: 82, ctrlKey: true }).prevented, 0, "其他快捷键不受影响");
+
+  // 2) 独立文件预览页与桌面端 WebView2 加速键同步覆盖同一规则
+  assert.match(workspacePreviewSrc, /const blockF5Shortcut = event =>[\s\S]*event\.ctrlKey && !event\.shiftKey && !event\.altKey && !event\.metaKey/);
+  assert.match(desktopRsSrc, /fn should_block_f5_accelerator\([\s\S]*VK_F5 as u32[\s\S]*!\(ctrl && !shift && !alt && !meta\)/);
+  assert.match(desktopRsSrc, /add_AcceleratorKeyPressed/);
+});

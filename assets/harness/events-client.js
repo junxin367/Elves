@@ -8,7 +8,9 @@ const READY_STATE = {
   OPEN: 1,
   CLOSED: 2
 };
-const WORKER_START_TIMEOUT = 20000;
+// 启动握手超时（10s = 2 个 WATCH_INTERVAL 周期）：SharedWorker 收到 subscribe 后应同步回发 ready，
+// 若 10s 内无任何握手响应即判定 Worker 假死并自动降级直连 WebSocket，避免卡在“连接中断”。
+const WORKER_START_TIMEOUT = 10000;
 const WORKER_RESPONSE_TIMEOUT = 90000;
 const WATCH_INTERVAL = 5000;
 const TIMER_SUSPENSION = 30000;
@@ -66,6 +68,9 @@ function sharedStream() {
   let lastPingAt = startedAt;
   let graceUntil = 0;
   let online = navigator.onLine !== false;
+  // 记录因后台隐藏或离线暂停看门狗的起始时刻：恢复时仅补偿实际暂停时长，
+  // 禁止在前台持续在线状态下（如 15s startConnectionPoll 周期触发 resume-open）重置 startedAt 或推迟 graceUntil。
+  let pausedAt = (!document.hidden && online) ? 0 : startedAt;
   let errorReported = false;
   const pendingRpcs = new Map();
   let rpcSequence = 0;
@@ -98,8 +103,9 @@ function sharedStream() {
       if (visibleResumeVersion > lastResumeVersion) {
         lastResumeVersion = visibleResumeVersion;
         const resumeNow = Date.now();
+        pausedAt = 0;
         graceUntil = Math.max(graceUntil, resumeNow + RESUME_GRACE);
-        startedAt = lastWatchAt = resumeNow;
+        lastWatchAt = resumeNow;
         try { port.postMessage({ type: "resume", online }); } catch {}
       }
       const id = `w${++rpcSequence}-${Date.now().toString(36)}`;
@@ -134,6 +140,26 @@ function sharedStream() {
     requestId, readyState, visible: !document.hidden, online: navigator.onLine !== false, ...fields
   });
   diagnostic("worker.create", { phase: "create" });
+  const pauseWatch = (now = Date.now()) => {
+    clearTimeout(watchTimer);
+    watchTimer = null;
+    if (!pausedAt) pausedAt = now;
+  };
+  const resumeWatch = (now = Date.now()) => {
+    // 仅在看门狗确实经历过隐藏/离线暂停时补偿时间：
+    // - 未完成 ready 握手时，只把实际暂停时长顺延到 startedAt，不把前台累计等待归零；
+    // - 已 ready 时，仅从暂停恢复给一次 RESUME_GRACE，防止前台在线期间被 15s 轮询反复续命导致 90s 失联降级饿死。
+    if (pausedAt) {
+      const pausedMs = Math.max(0, now - pausedAt);
+      pausedAt = 0;
+      if (!workerReady) startedAt += pausedMs;
+      else graceUntil = Math.max(graceUntil, now + RESUME_GRACE);
+    }
+    lastWatchAt = now;
+    if (!closed && !fallback && !document.hidden && online && watchTimer === null) {
+      watchTimer = setTimeout(watch, WATCH_INTERVAL);
+    }
+  };
   const enterOffline = (reason = "offline") => {
     if (closed || fallback) return;
     if (offlineTimer != null) {
@@ -141,8 +167,7 @@ function sharedStream() {
       offlineTimer = null;
     }
     online = false;
-    clearTimeout(watchTimer);
-    watchTimer = null;
+    pauseWatch();
     readyState = READY_STATE.CONNECTING;
     workerContinuousCursor = false;
     rejectPendingRpcs("网络已离线", { cancelInWorker: true });
@@ -217,13 +242,18 @@ function sharedStream() {
       lastResumeVersion = Math.max(lastResumeVersion, visibleResumeVersion);
       online = true;
       const now = Date.now();
-      graceUntil = now + RESUME_GRACE;
-      startedAt = lastWatchAt = now;
-      // 兼容升级过渡期仍存活的旧版 elves-events-v4 SharedWorker：旧 worker 未声明 networkChange:true 时回落发送 resume。
-      post(workerNetworkChangeSupported
-        ? { type: "network-change", online: true, reason: options.reason || "route-change", deferOpen: options.deferOpen === true }
-        : { type: "resume", online: true });
-      if (!closed && !fallback && !document.hidden && online && watchTimer === null) watchTimer = setTimeout(watch, WATCH_INTERVAL);
+      // 前台在线状态下（pausedAt === 0）收到 15s 轮询/恢复探测触发的 noteNetworkChange，绝不重置 startedAt 或推迟 graceUntil，
+      // 防止假死 SharedWorker 被周期性 resume-open 永久续命而无法降级到直连 WebSocket。
+      resumeWatch(now);
+      if (!workerReady) {
+        // 尚未收到 Worker 的 ready 握手时补发幂等 subscribe（events-worker 会忽略未登记端口的 resume/network-change）。
+        post({ type: "subscribe", online: true });
+      } else {
+        // 兼容升级过渡期仍存活的旧版 elves-events-v4 SharedWorker：旧 worker 未声明 networkChange:true 时回落发送 resume。
+        post(workerNetworkChangeSupported
+          ? { type: "network-change", online: true, reason: options.reason || "route-change", deferOpen: options.deferOpen === true }
+          : { type: "resume", online: true });
+      }
     },
     close() {
       if (closed) return;
@@ -282,7 +312,10 @@ function sharedStream() {
     watchTimer = null;
     if (closed || fallback || document.hidden || !online) return;
     const now = Date.now();
-    if (now - lastWatchAt > TIMER_SUSPENSION) graceUntil = now + RESUME_GRACE;
+    if (now - lastWatchAt > TIMER_SUSPENSION) {
+      if (!workerReady) startedAt += (now - lastWatchAt);
+      else graceUntil = Math.max(graceUntil, now + RESUME_GRACE);
+    }
     lastWatchAt = now;
     const deadline = workerReady ? lastActivityAt + WORKER_RESPONSE_TIMEOUT : startedAt + WORKER_START_TIMEOUT;
     if (now >= deadline && now >= graceUntil) {
@@ -338,16 +371,13 @@ function sharedStream() {
     }
     online = true;
     const now = Date.now();
-    graceUntil = now + RESUME_GRACE;
+    resumeWatch(now);
     diagnostic("worker.resume", { phase: "resume", reason: "page-resume", delayMs: RESUME_GRACE });
-    startedAt = lastWatchAt = now;
-    post({ type: "resume", online: true });
-    if (!closed && !fallback && !document.hidden && online && watchTimer === null) watchTimer = setTimeout(watch, WATCH_INTERVAL);
+    post(workerReady ? { type: "resume", online: true } : { type: "subscribe", online: true });
   };
   const visibility = () => {
     if (document.hidden) {
-      clearTimeout(watchTimer);
-      watchTimer = null;
+      pauseWatch();
     } else restore();
   };
   worker.onerror = fail;
