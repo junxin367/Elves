@@ -1,5 +1,21 @@
 (() => {
   if (window.top !== window) return;
+  const normalizeSystemTheme = value => (value === "dark" || value === "light" ? value : null);
+  let nativeSystemTheme = normalizeSystemTheme(window.__ELVES_NATIVE_SYSTEM_THEME__);
+  // 仅桌面客户端注入的 Windows 真实系统深浅色桥：由桌面壳在建窗与 ThemeChanged 时同步，
+  // 避免 WebView2 共享 Profile 历史缓存干扰「自动」主题；网页、PWA 与 Android 容器不注入此脚本。
+  Object.defineProperty(window, "__ELVES_SET_SYSTEM_THEME__", {
+    value: next => {
+      const normalized = normalizeSystemTheme(next);
+      if (!normalized) return;
+      const changed = nativeSystemTheme !== normalized;
+      nativeSystemTheme = normalized;
+      if (changed) {
+        window.dispatchEvent(new CustomEvent("elves-system-theme-change", { detail: { theme: normalized } }));
+        schedule();
+      }
+    }
+  });
   // 用户要求同一程序打开独立会话窗口；仅传会话 ID，URL、窗口和来源校验均由原生处理。
   Object.defineProperty(window, "__ELVES_CLIENT__", {
     value: Object.freeze({
@@ -9,7 +25,8 @@
       projectNavigation: acknowledge => window.__TAURI__.core.invoke("client_project_navigation", { acknowledge }),
       getUpdateState: () => window.__TAURI__.core.invoke("client_update_state"),
       triggerUpdateAction: () => window.__TAURI__.core.invoke("client_update_action"),
-      checkForUpdate: () => window.__TAURI__.core.invoke("client_update_check")
+      checkForUpdate: () => window.__TAURI__.core.invoke("client_update_check"),
+      getSystemTheme: () => nativeSystemTheme
     })
   });
   let scheduled = false, previous = "", pending = null, running = false, colorContext = null;
@@ -53,7 +70,8 @@
     if (!root || !window.__TAURI__?.core?.invoke || document.visibilityState === "hidden") return;
     const style = getComputedStyle(root);
     const dark = root.dataset.theme === "dark" || root.dataset.theme !== "light"
-      && (style.colorScheme === "dark" || style.colorScheme !== "light" && matchMedia("(prefers-color-scheme:dark)").matches);
+      && (style.colorScheme === "dark" || style.colorScheme !== "light"
+        && (nativeSystemTheme ? nativeSystemTheme === "dark" : matchMedia("(prefers-color-scheme:dark)").matches));
     const background = rgb(style.getPropertyValue("--bg"), rgb(style.backgroundColor, dark ? [24, 24, 24] : [255, 255, 255]));
     const foreground = rgb(style.getPropertyValue("--text"), rgb(style.color, dark ? [237, 237, 237] : [23, 23, 23]));
     const border = rgb(style.getPropertyValue("--line"), background.map((part, index) => Math.round(part * .86 + foreground[index] * .14)));

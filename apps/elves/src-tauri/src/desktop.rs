@@ -1561,12 +1561,51 @@ fn about_background_color(dark: bool) -> tauri::window::Color {
     }
 }
 
+/// 仅通过 Win32 DWM 属性设置关于窗口的原生标题栏深浅色，禁止调用 `window.set_theme(Some(...))`：
+/// - 关于窗口与主窗口共用同一 WebView2 Environment/Profile；
+/// - `tauri::Window::set_theme` 会触发 `TaoWindowEvent::ThemeChanged` 并由 `tauri-runtime-wry` 写入静态
+///   `SetPreferredColorScheme(LIGHT/DARK)` 落盘污染主窗口共享 Profile，导致独立客户端「自动」主题失效。
+fn apply_native_titlebar_dark_mode(window: &tauri::WebviewWindow, dark: bool) {
+    use std::mem::size_of;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let enabled: i32 = i32::from(dark);
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            hwnd.0 as HWND,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            std::ptr::from_ref(&enabled).cast(),
+            size_of::<i32>() as u32,
+        );
+        if hr != 0 {
+            // 兼容 Windows 10 1809–1909 使用的旧属性 ID 19。
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as HWND,
+                19,
+                std::ptr::from_ref(&enabled).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+fn system_theme_name(theme: tauri::Theme) -> &'static str {
+    match theme {
+        tauri::Theme::Dark => "dark",
+        _ => "light",
+    }
+}
+
+fn window_system_theme_name(window: &tauri::Window) -> &'static str {
+    window.theme().map(system_theme_name).unwrap_or("light")
+}
+
 fn sync_about_theme(window: &tauri::WebviewWindow, dark: bool) {
-    let _ = window.set_theme(Some(if dark {
-        tauri::Theme::Dark
-    } else {
-        tauri::Theme::Light
-    }));
+    apply_native_titlebar_dark_mode(window, dark);
     let _ = window.set_background_color(Some(about_background_color(dark)));
     let _ = window.eval(if dark {
         "window.__elvesApplyAboutTheme?.('dark');"
@@ -1576,11 +1615,7 @@ fn sync_about_theme(window: &tauri::WebviewWindow, dark: bool) {
 }
 
 fn prepare_about_for_show(window: &tauri::WebviewWindow, dark: bool) {
-    let _ = window.set_theme(Some(if dark {
-        tauri::Theme::Dark
-    } else {
-        tauri::Theme::Light
-    }));
+    apply_native_titlebar_dark_mode(window, dark);
     let _ = window.set_background_color(Some(about_background_color(dark)));
     let _ = window.eval(if dark {
         "window.__elvesPrepareAbout?.('dark');"
@@ -1660,11 +1695,8 @@ fn ensure_about_window(
     }
     builder = builder.owner_raw(parent.hwnd()?);
     let window = builder.build()?;
-    let _ = window.set_theme(Some(if dark {
-        tauri::Theme::Dark
-    } else {
-        tauri::Theme::Light
-    }));
+    // 仅通过 DWM 属性设置关于窗口原生标题栏深浅色，不再调用 window.set_theme 防止反向污染共享 WebView2 Profile。
+    apply_native_titlebar_dark_mode(&window, dark);
     // 关于弹窗同样屏蔽 WebView2 原生系统右键菜单、禁用普通 F5（仅开放纯 Ctrl+F5），
     // 并恢复共享 Profile 为 AUTO 防止污染主窗口 prefers-color-scheme。
     if let Err(error) = window.with_webview(|webview| unsafe {
@@ -2727,6 +2759,11 @@ fn create_client_window(
         let _ = app_bar::set_status(&window, debug_state.status_bar_badge());
     }
     let webview_dir = directory.join("webview");
+    // 用户要求独立桌面客户端「自动」主题严格跟随 Windows 真实系统深浅色（与手机 App 光感/时间逻辑独立）：
+    // 在 theme-bridge.js 执行前注入初始系统主题，避免共享 WebView2 Profile 历史缓存或建窗竞态导致首帧误判浅/深色。
+    let initial_system_theme = window_system_theme_name(&window);
+    let initial_system_theme_script =
+        format!("window.__ELVES_NATIVE_SYSTEM_THEME__={initial_system_theme:?};");
     let build_content_builder = |env: Option<
         webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment,
     >| {
@@ -2738,6 +2775,7 @@ fn create_client_window(
         )
         // 用户要求新程序窗口沿用同一登录状态；内容共用用户目录，窗口、原生应用顶栏与资源快照分别管理。
         .data_directory(webview_dir.clone())
+        .initialization_script(&initial_system_theme_script)
         .initialization_script(include_str!("../../web/theme-bridge.js"))
         .initialization_script(include_str!("../../web/local-inputs-bridge.js"))
         .initialization_script(include_str!("../../web/diagnostics-bridge.js"))
@@ -2884,6 +2922,27 @@ fn create_client_window(
             if *active {
                 restore_content_focus(&event_window);
             }
+        }
+        WindowEvent::ThemeChanged(theme) => {
+            let system_theme = system_theme_name(*theme);
+            let label_for_theme = event_window.label().to_owned();
+            let app = event_window.app_handle().clone();
+            let target_app = app.clone();
+            // tauri-runtime-wry 会在用户 WindowEvent::ThemeChanged 回调之后将共享 WebView2 Profile 覆写为静态 DARK/LIGHT；
+            // 排队到下一轮主线程事件循环立即拉回 AUTO，并向本窗口网页推送最新的 Windows 真实系统深浅色。
+            let _ = app.run_on_main_thread(move || {
+                if let Some(content_view) = target_app.get_webview(&content_label(&label_for_theme))
+                {
+                    let _ = content_view.with_webview(|webview| unsafe {
+                        if let Ok(core) = webview.controller().CoreWebView2() {
+                            let _ = ensure_webview_auto_color_scheme(&core);
+                        }
+                    });
+                    let _ = content_view.eval(format!(
+                        "window.__ELVES_SET_SYSTEM_THEME__?.({system_theme:?});"
+                    ));
+                }
+            });
         }
         WindowEvent::CloseRequested { api, .. } if main => {
             let app = event_window.app_handle();

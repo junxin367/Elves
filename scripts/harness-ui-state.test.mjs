@@ -55149,6 +55149,113 @@ test("会话实例页已有目录时进入页面后台静默强扫、15 秒内�
   mounted.dispose();
 });
 
+test("独立桌面客户端自动主题优先跟随 Windows 原生系统主题且不污染共享 Profile，与 Android 光感/时间逻辑彻底隔离", async () => {
+  const [desktopRs, bridgeJs, themeJs, applyJs] = await Promise.all([
+    readFile(new URL("../apps/elves/src-tauri/src/desktop.rs", import.meta.url), "utf8"),
+    readFile(new URL("../apps/elves/web/theme-bridge.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/appearance/theme.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/appearance/apply.js", import.meta.url), "utf8"),
+  ]);
+
+  // 1) 桌面壳不再通过 window.set_theme 污染共享 WebView2 Profile，并在 ThemeChanged 后主线程恢复 AUTO + 推送系统主题
+  const desktopCodeLines = desktopRs.replace(/^\s*\/\/.*$/gm, "");
+  assert.doesNotMatch(desktopCodeLines, /window\.set_theme\(/, "桌面壳不得调用 window.set_theme 防止污染共享 WebView2 Profile");
+  assert.match(desktopRs, /fn apply_native_titlebar_dark_mode\([\s\S]*DWMWA_USE_IMMERSIVE_DARK_MODE/);
+  assert.match(desktopRs, /WindowEvent::ThemeChanged\(theme\)[\s\S]*run_on_main_thread[\s\S]*ensure_webview_auto_color_scheme[\s\S]*__ELVES_SET_SYSTEM_THEME__/);
+  assert.match(bridgeJs, /getSystemTheme:\s*\(\)\s*=>\s*nativeSystemTheme/);
+  assert.match(bridgeJs, /elves-system-theme-change/);
+
+  // 2) 验证三端行为隔离：独立桌面端 / 普通网页 / Android App
+  const listeners = new Map();
+  let isAndroid = false, mediaDark = false;
+  const root = { dataset: {}, style: { setProperty() {} }, classList: { add() {}, remove() {} }, addEventListener() {} };
+  const win = {
+    top: null,
+    __ELVES_NATIVE_SYSTEM_THEME__: "dark",
+    __TAURI__: { core: { invoke: async () => {} } },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of listeners.get(event.type) || []) fn(event);
+    },
+    matchMedia: () => ({ matches: mediaDark, addEventListener() {} }),
+    requestAnimationFrame: () => {},
+    getComputedStyle: () => ({ colorScheme: "", getPropertyValue: () => "", backgroundColor: "", color: "" }),
+  };
+  win.top = win;
+  const bridgeCtx = rawVm.createContext({
+    window: win,
+    document: { readyState: "complete", visibilityState: "visible", documentElement: root, addEventListener() {} },
+    MutationObserver: class { observe() {} },
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+    matchMedia: win.matchMedia,
+    requestAnimationFrame: win.requestAnimationFrame,
+    getComputedStyle: win.getComputedStyle,
+    Object, Set, JSON, String, Number, Math, Array,
+  });
+  rawVm.runInContext(bridgeJs, bridgeCtx);
+  assert.equal(win.__ELVES_CLIENT__.getSystemTheme(), "dark", "桌面桥应暴露初始 Windows 深色系统主题");
+
+  // 用最小上下文运行 theme.js 的 systemAppearanceTheme 与 automaticAppearanceTheme
+  const sysFn = themeJs.slice(
+    themeJs.indexOf("export function systemAppearanceTheme("),
+    themeJs.indexOf("export function defaultAppearance(")
+  ).replace(/^export /, "");
+  const autoFn = themeJs.slice(
+    themeJs.indexOf("export function automaticAppearanceTheme("),
+    themeJs.indexOf("export function mixColor(")
+  ).replace(/^export /, "");
+  const themeCtx = rawVm.createContext({
+    globalThis: win,
+    matchMedia: () => ({ matches: mediaDark }),
+    isAndroidContainer: () => isAndroid,
+    appearance: { theme: "light" },
+    automaticThemeAtNight: date => date.getHours() < 8 || date.getHours() >= 21,
+    ambientLightStatus: { supported: false, lux: null },
+    automaticThemeThresholds: () => ({ lightLux: 20, darkLux: 10 }),
+    automaticThemeLuxShift: 0,
+    automaticThemeLightDrop: 0,
+  });
+  rawVm.runInContext(`${sysFn}\n${autoFn}`, themeCtx);
+
+  // 独立桌面客户端：即便 matchMedia 被旧缓存污染返回 false，仍必须严格跟随 Windows 原生深色
+  mediaDark = false;
+  assert.equal(themeCtx.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "dark",
+    "独立桌面端自动主题在白天且 matchMedia=false 时仍须按原生 Windows 深色返回 dark");
+
+  // Windows 系统实时切回浅色时，桥更新并派发 elves-system-theme-change
+  let eventCount = 0;
+  win.addEventListener("elves-system-theme-change", () => { eventCount++; });
+  win.__ELVES_SET_SYSTEM_THEME__("light");
+  assert.equal(eventCount, 1);
+  assert.equal(themeCtx.automaticAppearanceTheme(new Date("2026-12-08T23:00:00")), "light",
+    "独立桌面端在夜间若 Windows 系统为浅色，仍须跟随系统返回 light");
+
+  // Android App：彻底隔离，白天返回 light、夜间无光感返回 dark，不受桌面桥干扰
+  isAndroid = true;
+  win.__ELVES_SET_SYSTEM_THEME__("dark");
+  assert.equal(themeCtx.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "light",
+    "Android App 白天必须保持原有时间逻辑返回 light，不受桌面桥影响");
+  win.__ELVES_SET_SYSTEM_THEME__("light");
+  assert.equal(themeCtx.automaticAppearanceTheme(new Date("2026-12-08T22:00:00")), "dark",
+    "Android App 21:00 后必须保持原有夜间逻辑返回 dark，不受桌面桥影响");
+
+  // 普通网页 / PWA（无 __ELVES_CLIENT__）：回退浏览器 matchMedia
+  isAndroid = false;
+  const webCtx = rawVm.createContext({
+    globalThis: {},
+    matchMedia: () => ({ matches: true }),
+    isAndroidContainer: () => false,
+    appearance: { theme: "light" },
+  });
+  rawVm.runInContext(`${sysFn}\n${autoFn}`, webCtx);
+  assert.equal(webCtx.automaticAppearanceTheme(new Date("2026-12-08T12:00:00")), "dark",
+    "普通网页无桌面桥时继续按浏览器 matchMedia 跟随系统");
+  assert.match(applyJs, /addEventListener\("elves-system-theme-change"/);
+});
+
 test("Harness 品牌 Logo 固定使用深色主版 elves-logo.svg，不随主题切换", async () => {
   const { productLogoSrc } = await import("../assets/harness/ui/icons.js");
   assert.equal(productLogoSrc("light"), "/icons/elves-logo.svg");

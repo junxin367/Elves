@@ -353,11 +353,17 @@ export function startAppearance() {
     if (remoteBackground.dataUrl && typeof syncRemoteBackground === "function") syncRemoteBackground();
   });
   // 用户要求 PC 端与独立 Harness 网页的自动主题跟随系统颜色实时切换；仅 Android App 订阅环境光线传感器。
-  if (!isAndroidContainer() && typeof matchMedia === "function") {
-    const colorSchemeQuery = matchMedia("(prefers-color-scheme: dark)");
+  // 独立桌面客户端额外监听原生系统主题变更事件（elves-system-theme-change），与浏览器 matchMedia 双重兜底且不触碰 Android 分支。
+  if (!isAndroidContainer()) {
     const onSystemThemeChange = () => { applyAutomaticAppearance(true, { immediate: true, reason: "system" }); };
-    if (typeof colorSchemeQuery?.addEventListener === "function") colorSchemeQuery.addEventListener("change", onSystemThemeChange);
-    else colorSchemeQuery?.addListener?.(onSystemThemeChange);
+    if (typeof matchMedia === "function") {
+      const colorSchemeQuery = matchMedia("(prefers-color-scheme: dark)");
+      if (typeof colorSchemeQuery?.addEventListener === "function") colorSchemeQuery.addEventListener("change", onSystemThemeChange);
+      else colorSchemeQuery?.addListener?.(onSystemThemeChange);
+    }
+    if (typeof globalThis.addEventListener === "function") {
+      globalThis.addEventListener("elves-system-theme-change", onSystemThemeChange);
+    }
   }
   subscribeAndroidAmbientLight(status => {
     if (!isAndroidContainer()) return;

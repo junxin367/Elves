@@ -237,7 +237,11 @@ function normalizeAutomaticThemeLightLux(value) {
 }
 export function systemAppearanceTheme() {
   // 用户要求 PC 端与独立 Harness 网页的自动主题根据系统颜色判断；仅 Android App 使用本地时间与光线阈值。
+  // 独立桌面客户端优先读取桌面壳提供的 Windows 真实系统主题，避免 WebView2 共享 Profile 历史缓存干扰；
+  // 普通网页与 PWA 无桌面桥，继续使用浏览器 matchMedia("(prefers-color-scheme: dark)")。
   try {
+    const nativeTheme = !isAndroidContainer() ? globalThis.__ELVES_CLIENT__?.getSystemTheme?.() : null;
+    if (nativeTheme === "dark" || nativeTheme === "light") return nativeTheme;
     return typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
   } catch { return "light"; }
 }
