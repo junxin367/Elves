@@ -361,3 +361,16 @@ test("MCP 环境分组 WSL 企鹅图标统一复用原生 wslIcon 且不染成�
   assert.match(css, /\.mcp-group-pill>\.ui-icon,\.mcp-group-pill>\.mcp-env-native-icon\{width:12px;height:12px/);
   assert.match(css, /\.mcp-mobile-env-glyph>\.ui-icon,\.mcp-mobile-env-glyph>\.mcp-env-native-icon\{width:12px;height:12px/);
 });
+
+test("Claude 实例图标采用实心填充与紧裁剪居中 viewBox，与 Codex、Antigravity 视觉体量对齐", async () => {
+  const restore = createModalTestDom();
+  try {
+    const { icon } = await import("../assets/harness/ui/icons.js");
+    const claudeIcon = icon("claude");
+    assert.equal(claudeIcon.dataset.backend, "claude");
+    assert.match(claudeIcon.innerHTML, /viewBox="1\.05 2 20\.6 20\.6"/);
+    assert.match(claudeIcon.innerHTML, /fill="currentColor" stroke="none"/);
+  } finally {
+    restore();
+  }
+});
