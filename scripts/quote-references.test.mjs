@@ -1088,3 +1088,15 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
     await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致且最大宽度为 240px", async () => {
+  const css = await readFile(path.join(repoRoot, "assets/harness/style.css"), "utf8");
+  const renderSrc = await readFile(path.join(repoRoot, "assets/harness/features/quotes/render.js"), "utf8");
+  assert.match(css, /\.message-quotes-bar\.is-single\{max-width:min\(100%,240px\)\}/);
+  assert.match(css, /\.message-quote-line,\.message-quote-chip\{[^}]*max-width:min\(100%,240px\)[^}]*min-height:28px;padding:4px 8px;border:1px solid var\(--line\);border-radius:8px;background:color-mix\(in srgb,var\(--text\) 4%,var\(--composer-bg\)\)/);
+  assert.match(css, /\.message-quote-icon\{width:14px;height:14px;flex:0 0 14px;color:var\(--muted\)\}/);
+  assert.match(css, /\.message-quote-line\[data-kind="workspaceFile"\] \.message-quote-icon/);
+  assert.match(css, /\.message-quote-line \.message-quote-label:not\(:last-child\),\s*\.message-quote-chip \.message-quote-label:not\(:last-child\)\{flex:0 0 auto;max-width:110px\}/);
+  assert.doesNotMatch(css, /@media\(pointer:coarse\),\(max-width:760px\)\{[\s\S]*?\.message-quotes-bar\{max-width:100%\}/);
+  assert.match(renderSrc, /const hasPath = Boolean\(quote\.path\);\s*const preview = hasPath \? "" : quotePreviewText\(quote\);/);
+});

@@ -618,60 +618,60 @@ export function renderComposerQuotesBar(container, quotes, {
 }
 
 /**
- * 渲染已发送消息气泡内的静态紧凑引用条（用户第 3 项拍板：彻底去除展开效果，不允许展开）：
- * - 单条引用：1 行极紧凑静态引用条（图标 + 短来源 + 单行省略摘录），点击整条直接跳转定位原内容；
- * - 多条引用：单行横排微胶囊（图标 + 短来源），不展开全文、每条可直接点击定位原内容；
- * - 整块带 data-no-quote="true" 禁止递归划词套娃。
+ * 渲染已发送消息气泡内的静态紧凑引用胶囊（用户第 3 项拍板：彻底去除展开效果，不允许展开；
+ * 用户要求 2026-12-08：会话中的引用呈现与编辑区 `.quote-pill` 保持视觉与结构一致，单条/多条上限 240px）：
+ * - 与编辑区一致：带 `quote.path` 的文件/目录/代码片段/Diff 引用仅展示 `[语义色图标] + [等宽文件名/行号]`
+ *   （不在胶囊内重复拼接整条长路径或代码摘录，完整路径放在 `title` 与 `aria-label` 供悬浮查看）；
+ * - 无路径消息引用（`!quote.path`）统一展示 `[图标] + [短来源] + [单行省略预览]`；
+ * - 整块带 data-no-quote="true" 禁止递归划词套娃，点击直接跳转定位原内容（无移除按钮、无展开态）。
  */
 export const renderMessageQuotesBar = (item, { pane = null } = {}) => {
   const refs = Array.isArray(item?.quotedReferences) ? item.quotedReferences : [];
   if (!refs.length) return null;
 
-  const wrap = element("div", `message-quotes-bar${refs.length === 1 ? " is-single" : " is-multi"}`);
+  const isSingle = refs.length === 1;
+  const wrap = element("div", `message-quotes-bar${isSingle ? " is-single" : " is-multi"}`);
   wrap.dataset.noQuote = "true";
 
-  if (refs.length === 1) {
-    const quote = refs[0];
-    const row = element("button", "message-quote-line");
-    row.type = "button";
-    row.dataset.kind = quote.kind || "message";
-    if (quote.role) row.dataset.role = quote.role;
+  const buildItem = (quote, className) => {
+    const btn = element("button", className);
+    btn.type = "button";
+    btn.dataset.kind = quote.kind || "message";
+    if (quote.role) btn.dataset.role = quote.role;
     const labelText = quoteShortLabel(quote);
-    const preview = quote.kind === "workspaceFile" ? (quote.path || "") : quotePreviewText(quote);
-    row.setAttribute("aria-label", `引用自 ${labelText}${preview ? `：${preview}` : ""}`);
+    const hasPath = Boolean(quote.path);
+    const preview = hasPath ? "" : quotePreviewText(quote);
+    const ariaSuffix = hasPath
+      ? (quote.path !== labelText ? `：${quote.path}` : "")
+      : (preview ? `：${preview}` : "");
+    btn.setAttribute("aria-label", `定位引用 ${labelText}${ariaSuffix}`);
+    if (hasPath && quote.path) {
+      btn.title = quote.path;
+    } else if (preview) {
+      btn.title = `${labelText}：${preview}`;
+    }
     const ico = icon(quoteIconName(quote));
     ico.classList.add("message-quote-icon");
     const labelEl = element("span", "message-quote-label", labelText);
-    if (quote.path) labelEl.classList.add("is-mono");
-    row.append(ico, labelEl);
-    if (preview && preview !== labelText) {
-      row.append(element("span", "message-quote-preview", preview));
+    if (hasPath) labelEl.classList.add("is-mono");
+    btn.append(ico, labelEl);
+    if (!hasPath && preview && preview !== labelText) {
+      btn.append(element("span", "message-quote-preview", preview));
     }
-    row.onclick = event => {
+    btn.onclick = event => {
       event.stopPropagation();
       void locateQuoteTarget(quote, { pane });
     };
-    wrap.append(row);
+    return btn;
+  };
+
+  if (isSingle) {
+    wrap.append(buildItem(refs[0], "message-quote-line"));
     return wrap;
   }
 
   for (const quote of refs) {
-    const chip = element("button", "message-quote-chip");
-    chip.type = "button";
-    chip.dataset.kind = quote.kind || "message";
-    if (quote.role) chip.dataset.role = quote.role;
-    const labelText = quoteShortLabel(quote);
-    chip.setAttribute("aria-label", `定位引用：${labelText}`);
-    const ico = icon(quoteIconName(quote));
-    ico.classList.add("message-quote-icon");
-    const labelEl = element("span", "message-quote-label", labelText);
-    if (quote.path) labelEl.classList.add("is-mono");
-    chip.append(ico, labelEl);
-    chip.onclick = event => {
-      event.stopPropagation();
-      void locateQuoteTarget(quote, { pane });
-    };
-    wrap.append(chip);
+    wrap.append(buildItem(quote, "message-quote-chip"));
   }
   return wrap;
 }

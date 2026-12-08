@@ -4553,20 +4553,33 @@ body{font-weight:var(--ui-font-weight,400)}
 .quote-compact-summary-pill{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:24px;padding:2px 8px;border:1px solid var(--line);border-radius:999px;background:color-mix(in srgb,var(--text) 5%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);cursor:pointer}
 .quote-compact-summary-pill:hover:not(:disabled){background:var(--hover)}
 
-/* 已发送消息气泡静态紧凑引用条（用户第 3 项拍板：严格静态、无任何展开交互） */
+/* 已发送消息气泡静态引用胶囊（用户第 3 项拍板：严格静态、无任何展开交互；
+ * 用户要求 2026-12-08：
+ * 1) 视觉与结构与编辑区 .quote-pill 保持一致：8px 圆角卡、28px 高度、4px 8px 内边距、同色边框/底色/悬停态、
+ *    14px 语义色图标（file/workspaceFile/code 着强调色 --accent-text，diff 着 --warning-text，error 着 --danger-text）；
+ * 2) 会话中单条及多条引用最大宽度均限制为 240px（同步核对下方 @media 触屏断点），
+ *    带副预览时来源标签固定不压缩（flex:0 0 auto;max-width:110px），无预览的文件/代码/Diff 引用标签占满胶囊可用宽度。 */
 .message-quotes-bar{display:flex;align-items:center;justify-content:flex-end;gap:6px;max-width:min(100%,520px);min-width:0}
+.message-quotes-bar.is-single{max-width:min(100%,240px)}
 .message-quotes-bar.is-multi{flex-wrap:wrap}
-.message-quote-line,.message-quote-chip{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-width:0;min-height:26px;padding:3px 10px;border:1px solid color-mix(in srgb,var(--line) 85%,transparent);border-radius:999px;background:color-mix(in srgb,var(--text) 4%,var(--side));color:var(--muted);font-size:var(--control-font-size-sm);line-height:1.35;cursor:pointer;text-align:left;transition:background-color 120ms ease,border-color 120ms ease,color 120ms ease}
-.message-quote-line:hover,.message-quote-chip:hover{background:var(--hover);border-color:color-mix(in srgb,var(--text) 22%,var(--line));color:var(--text)}
+.message-quote-line,.message-quote-chip{display:inline-flex;align-items:center;gap:6px;max-width:min(100%,240px);min-width:0;min-height:28px;padding:4px 8px;border:1px solid var(--line);border-radius:8px;background:color-mix(in srgb,var(--text) 4%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);line-height:1.35;cursor:pointer;text-align:left;transition:border-color 120ms ease,background-color 120ms ease}
+.message-quote-line:hover,.message-quote-chip:hover{border-color:color-mix(in srgb,var(--text) 24%,var(--line));background:color-mix(in srgb,var(--text) 7%,var(--composer-bg))}
 :root:not([data-input-modality="pointer"]) .message-quote-line:focus-visible,
 :root:not([data-input-modality="pointer"]) .message-quote-chip:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
-.message-quote-icon{width:13px;height:13px;flex:0 0 13px;color:var(--muted)}
+.message-quote-icon{width:14px;height:14px;flex:0 0 14px;color:var(--muted)}
+.message-quote-line[data-kind="file"] .message-quote-icon,
+.message-quote-line[data-kind="workspaceFile"] .message-quote-icon,
+.message-quote-line[data-kind="code"] .message-quote-icon,
+.message-quote-chip[data-kind="file"] .message-quote-icon,
+.message-quote-chip[data-kind="workspaceFile"] .message-quote-icon,
+.message-quote-chip[data-kind="code"] .message-quote-icon{color:var(--accent-text)}
 .message-quote-line[data-kind="diff"] .message-quote-icon,.message-quote-chip[data-kind="diff"] .message-quote-icon{color:var(--warning-text)}
 .message-quote-line[data-role="error"] .message-quote-icon,.message-quote-chip[data-role="error"] .message-quote-icon{color:var(--danger-text)}
-.message-quote-label{flex:0 1 auto;min-width:0;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--text)}
+.message-quote-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--text)}
+.message-quote-line .message-quote-label:not(:last-child),
+.message-quote-chip .message-quote-label:not(:last-child){flex:0 0 auto;max-width:110px}
 .message-quote-label.is-mono{font-family:Consolas,"SFMono-Regular",ui-monospace,monospace}
 .message-quote-preview{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
-.message-quote-chip{max-width:220px}
 
 /* PC 划词浮动工具条（z-index: 345 覆盖窄屏全屏工具层，120ms 淡出） */
 .quote-selection-toolbar{position:fixed;z-index:345;display:inline-flex;align-items:center;gap:2px;padding:3px;border:1px solid var(--line);border-radius:10px;background:var(--control-bg);box-shadow:0 8px 24px rgba(0,0,0,.14);opacity:1;transform:translateY(0);transition:opacity 120ms ease,transform 120ms ease}
@@ -4635,7 +4648,7 @@ body{font-weight:var(--ui-font-weight,400)}
   .quote-clear-all{min-height:32px}
   .quote-preview-close{width:32px;height:32px}
   .quote-compact-summary-pill,.message-quote-line,.message-quote-chip{min-height:32px}
-  .message-quotes-bar{max-width:100%}
+  .message-quotes-bar.is-multi{max-width:100%}
 }
 @media(prefers-reduced-motion:reduce){
   .quote-selection-toolbar,.quote-preview-popover,.quote-pill,.message-quote-line,.message-quote-chip{transition:none}

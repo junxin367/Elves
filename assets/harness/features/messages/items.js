@@ -97,7 +97,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       const prevQuotesBar = $(".message-quotes-bar", node);
       const quoteSig = JSON.stringify(quotedRefs.map(q => [
         q?.id || "", q?.kind || "", q?.role || "", q?.label || "", q?.path || "",
-        q?.lineStart || 0, q?.lineEnd || 0, q?.section || "", q?.location || "", q?.preview || ""
+        q?.lineStart || 0, q?.lineEnd || 0, q?.section || "", q?.location || "", q?.fileKind || "", q?.preview || ""
       ]));
       if (prevQuotesBar && prevQuotesBar.dataset?.quoteSignature === quoteSig) {
         quotesBar = prevQuotesBar;
