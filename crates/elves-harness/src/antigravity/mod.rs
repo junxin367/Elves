@@ -9294,7 +9294,7 @@ impl Antigravity {
         // 严格遵守全局锁序 `saved -> runtimes / requests`：在登记待答审批前原子校验会话仍可写且 runtime 归属有效，
         // 杜绝已关闭临时侧边在关闭空窗期被迟到审批请求重新写入 `self.requests` 并阻塞父会话删除。
         let inserted_request = {
-            let saved = self.saved.lock().await;
+            let mut saved = self.saved.lock().await;
             let can_accept = saved
                 .conversations
                 .get(thread_id)
@@ -9306,6 +9306,20 @@ impl Antigravity {
                     .get(thread_id)
                     .is_some_and(|cur| Arc::ptr_eq(cur, runtime));
             if can_accept {
+                // 审批/提问请求到达在用户等待之前：若当前受管轮有尚未封口的模型输出段，
+                // 先按到达时刻封口，补回生成工具/提问参数耗时且绝不混入后续用户审批等待。
+                if let Some(c) = saved.conversations.get_mut(thread_id)
+                    && c.active_turn_id.is_some()
+                    && let Some(tid) = turn_id.as_deref()
+                    && let Some(turn) = c.turns.iter_mut().rev().find(|t| t["id"].as_str() == Some(tid))
+                {
+                    let dispatch_now = now_ms();
+                    if dispatch_now > 0 {
+                        crate::generation_metrics::update_turn(turn, |timing| {
+                            timing.end_at_tool_dispatch(dispatch_now)
+                        });
+                    }
+                }
                 self.requests
                     .lock()
                     .await

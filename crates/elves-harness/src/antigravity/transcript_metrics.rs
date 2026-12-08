@@ -17,7 +17,7 @@ use crate::session_metrics_cost as billing;
 
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_CAPACITY: usize = 64;
-const LEDGER_VERSION: u32 = 1;
+const LEDGER_VERSION: u32 = 2;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Ledger {
@@ -90,12 +90,17 @@ pub(super) fn planner_usage(entry: &Value) -> Value {
     let total = input.zip(output).and_then(|(i, o)| i.checked_add(o));
     let model = entry["model"].as_str().map(local_store::split_model_effort)
         .map(|(model, _)| model).unwrap_or_default();
+    // 记录该步是否产出可见流式思考/正文：供速度计算与 ACP 流式计时段一对一配对，
+    // 跳过无可见流式分片的静默纯工具步（避免其 output_tokens 计入分子却往分母加 0ms 导致速度虚高）。
+    let visible_stream = entry["thinking"].as_str().is_some_and(|s| !s.is_empty())
+        || entry["content"].as_str().is_some_and(|s| !s.is_empty());
     json!({
         "inputTokens":input, "uncachedInputTokens":uncached, "cachedReadTokens":cached,
         "outputTokens":output, "totalTokens":total,
         "thoughtTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens")),
         "steps":1, "model":model, "lastObservedAtMs":timestamp(&entry["created_at"]),
         "lastStepIndex":entry["step_index"], "lastStepTokens":total,
+        "visibleStream":visible_stream,
         "billingParts":[billing::responses_part(&model,
             &json!({"inputTokens":input,"outputTokens":output,"cachedInputTokens":cached,
                 "reasoningOutputTokens":entry.get("thinking_tokens").or_else(||entry.get("thought_tokens"))}),
@@ -124,6 +129,8 @@ pub(crate) fn combine(usages: &[Value]) -> Value {
     let steps = sum(|u| u["steps"].as_u64());
     let mut parts = Vec::new();
     let mut complete = true;
+    let mut visible_step_outputs = Vec::new();
+    let mut visible_complete = true;
     for usage in usages {
         if let Some(items) = usage["billingParts"].as_array()
             && parts.len() + items.len() <= billing::MAX_PARTS
@@ -132,6 +139,28 @@ pub(crate) fn combine(usages: &[Value]) -> Value {
             complete &= usage["billingComplete"] != false;
         } else {
             complete = false;
+        }
+        if let Some(items) = usage["visibleStreamStepOutputs"].as_array() {
+            if usage["visibleStreamComplete"] == true
+                && visible_step_outputs.len() + items.len() <= billing::MAX_PARTS
+                && items.iter().all(Value::is_u64)
+            {
+                visible_step_outputs.extend(items.iter().filter_map(Value::as_u64));
+            } else {
+                visible_complete = false;
+            }
+        } else if let Some(visible) = usage["visibleStream"].as_bool() {
+            if visible {
+                if let Some(out) = usage["outputTokens"].as_u64()
+                    && visible_step_outputs.len() < billing::MAX_PARTS
+                {
+                    visible_step_outputs.push(out);
+                } else {
+                    visible_complete = false;
+                }
+            }
+        } else {
+            visible_complete = false;
         }
     }
     let last = usages.last().unwrap();
@@ -143,6 +172,8 @@ pub(crate) fn combine(usages: &[Value]) -> Value {
         "steps": steps, "model": last["model"], "lastObservedAtMs": last["lastObservedAtMs"],
         "lastStepTokens": last.get("lastStepTokens").cloned().unwrap_or_else(|| json!(total(last))),
         "lastStepIndex": last["lastStepIndex"],
+        "visibleStreamStepOutputs": visible_step_outputs,
+        "visibleStreamComplete": visible_complete,
         "billingParts": parts, "billingComplete": complete, "source": "transcript",
     })
 }

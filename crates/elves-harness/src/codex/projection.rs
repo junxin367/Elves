@@ -925,7 +925,9 @@ impl Projection {
             return;
         }
         if frame.get("id").is_some() {
-            if let Some(timing) = self.generation_timings.get_mut(&id) { timing.boundary(); }
+            if let Some(timing) = self.generation_timings.get_mut(&id) {
+                timing.end_at_tool_dispatch(observed_at);
+            }
             // 请求与普通通知分开保存；审批必须回复原连接和原请求 ID。
             let key = request_key(&generation, &frame["id"]);
             if !self.requests.contains_key(&key) {
@@ -971,16 +973,51 @@ impl Projection {
                 observation.1 = Some(observed_at);
             }
         }
-        // 原生用量响应或工具开始结束本次模型输出区间；使用最后一个 delta 的时间，不能把工具间隔算入生成。
-        if method == "thread/tokenUsage/updated"
-            || method == "item/started" && !matches!(frame["params"]["item"]["type"].as_str(),
-                Some("agentMessage" | "reasoning" | "plan"))
-        {
+        // 模型发起新工具调用（item/started）标志着本次模型吐完工具参数、工具尚未执行：
+        // 若本步已有首个流式分片则推进尾边界并封口；上下文压缩等非模型工具项只封口不延长。
+        // 收到 thread/tokenUsage/updated 时，将本步真实 last.outputTokens 与本步已封口耗时一对一配对入账，
+        // 静默无流式分片的纯工具步同步跳过分子分母。
+        if method == "thread/tokenUsage/updated" {
             let turn = frame["params"]["turnId"].as_str();
             if let Some(timing) = self.generation_timings.get_mut(&id)
                 .filter(|timing| turn == Some(timing.turn_id.as_str()))
             {
-                timing.boundary();
+                let usage = &frame["params"]["tokenUsage"];
+                let total_tokens = usage["total"]["totalTokens"]
+                    .as_u64()
+                    .or_else(|| usage["total"]["total_tokens"].as_u64());
+                let step_output = usage["last"]["outputTokens"]
+                    .as_u64()
+                    .or_else(|| usage["last"]["output_tokens"].as_u64());
+                timing.settle_codex_step(total_tokens, step_output);
+            }
+        } else if method == "item/started" {
+            let item_type = frame["params"]["item"]["type"].as_str();
+            if !matches!(item_type, Some("agentMessage" | "reasoning" | "plan")) {
+                let turn = frame["params"]["turnId"].as_str();
+                if let Some(timing) = self.generation_timings.get_mut(&id)
+                    .filter(|timing| turn == Some(timing.turn_id.as_str()))
+                {
+                    if matches!(
+                        item_type,
+                        Some(
+                            "commandExecution"
+                                | "fileChange"
+                                | "mcpToolCall"
+                                | "dynamicToolCall"
+                                | "webSearch"
+                                | "imageView"
+                                | "imageGeneration"
+                                | "collabAgentToolCall"
+                                | "collabToolCall"
+                                | "sleep"
+                        )
+                    ) {
+                        timing.end_at_tool_dispatch(observed_at);
+                    } else {
+                        timing.boundary();
+                    }
+                }
             }
         }
         match method.as_str() {
@@ -1963,19 +2000,28 @@ mod tests {
         p.ingest_at(json!({"method":"item/started","params":{"threadId":"main","turnId":"one",
             "item":{"id":"tool","type":"commandExecution"}}}), 20_000);
         p.ingest_at(json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"main","turnId":"one","delta":"tool"}}), 50_000);
-        assert_eq!(p.generation_timings["main"].duration(), Some(70));
+        // 工具发起（item/started）代表模型刚吐完工具参数、工具尚未执行，尾边界推进到 20_000（18_900ms）；
+        // 后续工具输出（50_000）与等待均不计入。
+        assert_eq!(p.generation_timings["main"].duration(), Some(18_900));
         for at in [60_000, 60_030] {
             p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"one","delta":"answer"}}), at);
         }
         p.ingest_at(json!({"method":"thread/tokenUsage/updated","params":{"threadId":"main","turnId":"one"}}), 70_000);
         p.ingest_at(json!({"method":"turn/completed","params":{"threadId":"main","turn":{"id":"one","status":"completed"}}}), 90_000);
-        assert_eq!(p.generation_timings["main"].duration(), Some(100));
+        assert_eq!(p.generation_timings["main"].duration(), Some(18_930));
         p.ingest_at(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"one"}}}), 100_000);
         p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"one","delta":"late"}}), 200_000);
-        assert_eq!(p.generation_timings["main"].duration(), Some(100));
+        assert_eq!(p.generation_timings["main"].duration(), Some(18_930));
         p.ingest_at(json!({"method":"turn/started","params":{"threadId":"main","turn":{"id":"two"}}}), 300_000);
         p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"one","delta":"old"}}), 400_000);
         assert_eq!(p.generation_timings["main"].duration(), None);
+        // 审批请求到达在用户等待之前先封口，用户审批后迟到的 item/started 与 contextCompaction 均不延长生成耗时。
+        p.ingest_at(json!({"method":"turn/started","params":{"threadId":"approval","turn":{"id":"a1"}}}), 1_000);
+        p.ingest_at(json!({"method":"item/reasoning/textDelta","params":{"threadId":"approval","turnId":"a1","delta":"think"}}), 2_000);
+        p.ingest_at(json!({"id":1,"method":"item/commandExecution/requestApproval","params":{"threadId":"approval","turnId":"a1"}}), 5_000);
+        p.ingest_at(json!({"method":"item/started","params":{"threadId":"approval","turnId":"a1","item":{"id":"cmd","type":"commandExecution"}}}), 125_000);
+        p.ingest_at(json!({"method":"item/started","params":{"threadId":"approval","turnId":"a1","item":{"id":"cmp","type":"contextCompaction"}}}), 130_000);
+        assert_eq!(p.generation_timings["approval"].duration(), Some(3_000));
         p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"two","delta":"new"}}), 500_000);
         p.ingest_at(json!({"method":"harness/disconnected"}), 510_000);
         p.ingest_at(json!({"method":"item/agentMessage/delta","params":{"threadId":"main","turnId":"two","delta":"after gap"}}), 600_000);

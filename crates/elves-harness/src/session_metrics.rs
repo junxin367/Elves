@@ -508,14 +508,26 @@ pub(super) fn claude_at(turns: &[Value], live_now_ms: Option<u64>) -> Value {
         metrics["llmDurationMs"] = json!(ms);
     }
     // 用户要求汇总本轮各次模型生成区间；缺任一次首尾输出证据就隐藏，不用旧 API 总耗时替代。
-    // 同时速度优先按已结算生成耗时计算；若生成耗时缺失或为 0ms，保留上方回退速度，绝不隐藏速度数据。
+    // 同时速度按已结算的每条请求 `(output_tokens, generation_ms)` 一一配对汇总（剔除 0ms 单包突发噪点），
+    // 若无可配对有效步则保留上方回退速度，绝不隐藏速度数据。
     if let Some(turn) = latest
         && let Some(requests) = turn["_metricsRequests"].as_object().filter(|requests| !requests.is_empty())
-        && let Some(ms) = requests.keys().try_fold(0_u64, |sum, id|
-            sum.checked_add(count(&turn["_metricsGenerationRequests"][id])?).filter(|n| *n <= SAFE_INTEGER))
     {
-        metrics["generationDurationMs"] = json!(ms);
-        if let Some(speed) = crate::generation_metrics::compute_speed(output, ms) {
+        if let Some(ms) = requests.keys().try_fold(0_u64, |sum, id| {
+            sum.checked_add(count(&turn["_metricsGenerationRequests"][id])?)
+                .filter(|n| *n <= SAFE_INTEGER)
+        }) {
+            metrics["generationDurationMs"] = json!(ms);
+        }
+        let paired: Vec<(u64, u64)> = requests
+            .iter()
+            .filter_map(|(id, usage)| {
+                let req_out = count(&usage["outputTokens"])?;
+                let req_ms = count(&turn["_metricsGenerationRequests"][id])?;
+                Some((req_out, req_ms))
+            })
+            .collect();
+        if let Some((speed, _)) = crate::generation_metrics::compute_paired_speed(&paired) {
             metrics["tokensPerSecond"] = json!(speed);
         }
     }
@@ -1301,12 +1313,12 @@ mod tests {
         timing.token(1_000);
         timing.token(2_000);
         timing.boundary();
-        // 活跃未封口段拉长到 10s，但已封口段仍为 1s，与已结算 outputTokens=100 严格匹配。
+        // 活跃未封口段拉长到 10s，但弹窗生成耗时与速度分母保持同一已封口口径（1s），避免出现显示与速度自相矛盾。
         timing.token(50_000);
         timing.token(60_000);
         let mut metrics = json!({"turnId":"turn","outputTokens":100,"tokensPerSecond":5.0});
         timing.apply(&mut metrics);
-        assert_eq!(metrics["generationDurationMs"], 11_000);
+        assert_eq!(metrics["generationDurationMs"], 1_000);
         assert_eq!(metrics["tokensPerSecond"], 100.0);
 
         // 生成耗时为 0ms（单帧输出）或断线失效时，绝不隐藏已有回退速度。
@@ -1319,7 +1331,7 @@ mod tests {
         assert_eq!(preserved["tokensPerSecond"], 12.5);
 
         // R1-P1-1：第 1 步单分片封口（completed_ms=0）后第 2 步正在流式输出 5000ms 未结算，
-        // 不得拿第 2 步活跃流式段充当第 1 步已结算 outputTokens 的分母，应保留回退速度。
+        // 弹窗生成耗时保持已封口 0ms，不得拿第 2 步活跃流式段充当第 1 步已结算 outputTokens 的分母，应保留回退速度。
         let mut single_chunk_then_stream = GenerationTiming::new("turn");
         single_chunk_then_stream.token(1_000);
         single_chunk_then_stream.boundary();
@@ -1327,17 +1339,96 @@ mod tests {
         single_chunk_then_stream.token(15_000);
         let mut m1 = json!({"turnId":"turn","outputTokens":50,"tokensPerSecond":25.0});
         single_chunk_then_stream.apply(&mut m1);
-        assert_eq!(m1["generationDurationMs"], 5_000);
+        assert_eq!(m1["generationDurationMs"], 0);
         assert_eq!(m1["tokensPerSecond"], 25.0);
 
-        // R1-P1-1：第 1 步纯工具无文本分片（segments=0）后第 2 步流式 5000ms 未结算，同样保留回退速度。
+        // R1-P1-1：第 1 步纯工具无文本分片（segments=0）后第 2 步流式 5000ms 未结算，
+        // 无已封口段时不暴露未结算 generationDurationMs，同样保留回退速度。
         let mut tool_only_then_stream = GenerationTiming::new("turn");
         tool_only_then_stream.token(10_000);
         tool_only_then_stream.token(15_000);
         let mut m2 = json!({"turnId":"turn","outputTokens":50,"tokensPerSecond":25.0});
         tool_only_then_stream.apply(&mut m2);
-        assert_eq!(m2["generationDurationMs"], 5_000);
+        assert!(m2["generationDurationMs"].is_null());
         assert_eq!(m2["tokensPerSecond"], 25.0);
+    }
+
+    #[test]
+    fn generation_timing_paired_steps_skip_silent_tool_steps_and_burst_noise() {
+        use crate::generation_metrics::{GenerationTiming, compute_paired_speed};
+        // 参考 CC Switch + OpenCode PR #64318 门槛：过滤 0ms 单包突发、短回复与 >3,000 tk/s 隐藏思考/攒包突发样本，仅用稳定步骤汇总。
+        let (speed, ms) = compute_paired_speed(&[
+            (15, 200),      // < 100 token 短步骤，在存在稳定步骤时不参与拉偏
+            (500, 0),       // 0ms 单包突发，剔除
+            (400, 100),     // 4,000 tk/s 隐藏思考后短窗口突发，超过 3,000 tk/s 上限，剔除
+            (400, 4_000),   // 稳定步骤 1：100 tk/s
+            (600, 6_000),   // 稳定步骤 2：100 tk/s
+        ])
+        .unwrap();
+        assert_eq!(ms, 10_000);
+        assert_eq!(speed, 100.0);
+
+        // 整轮均为短回复（无步达到 100 token）时放宽输出门槛，仍返回真实速度而非隐藏。
+        let (short_speed, short_ms) = compute_paired_speed(&[(40, 500), (20, 0)]).unwrap();
+        assert_eq!(short_ms, 500);
+        assert_eq!(short_speed, 80.0);
+
+        // Codex 按步配对：静默纯工具步（无流式分片）分子分母同步跳过，工具参数尾边界计入当步，
+        // 后续工具执行耗时绝不混入。
+        let mut timing = GenerationTiming::new("turn");
+        // 第 1 步：思考 1s + 生成工具参数 3s（在 t=5000 发起工具调用）+ 输出 400 token
+        timing.token(1_000);
+        timing.token(2_000);
+        timing.end_at_tool_dispatch(5_000);
+        // 同步并行第 2 个工具发起为空操作
+        timing.end_at_tool_dispatch(5_050);
+        timing.settle_codex_step(Some(10_000), Some(400));
+        // 重复帧按 totalTokens 去重
+        timing.settle_codex_step(Some(10_000), Some(400));
+        // 第 2 步：静默纯工具步（无 delta，直接发起工具并结算 2,000 token）
+        timing.end_at_tool_dispatch(20_000);
+        timing.settle_codex_step(Some(20_000), Some(2_000));
+        // 第 3 步：正文回复 6s，输出 600 token
+        timing.token(30_000);
+        timing.token(36_000);
+        timing.settle_codex_step(Some(30_000), Some(600));
+        timing.finish();
+        let mut metrics = json!({"turnId":"turn","outputTokens":3_000,"tokensPerSecond":10.0});
+        timing.apply(&mut metrics);
+        assert_eq!(metrics["generationDurationMs"], 10_000);
+        // 仅配对第 1 步 (400 / 4s) 与第 3 步 (600 / 6s) = 100 tk/s，不会被第 2 步静默 2000 token 虚高成 300 tk/s。
+        assert_eq!(metrics["tokensPerSecond"], 100.0);
+    }
+
+    #[test]
+    fn claude_paired_speed_excludes_unmeasured_and_zero_ms_steps() {
+        let mut live = json!({"id":"t1","status":"inProgress","turnStartedAtMs":1_000,
+            "_nativeUserId":"u1","items":[{"type":"userMessage"}]});
+        observe_claude(&mut live, &request("req-1", 100, 400));
+        observe_claude(&mut live, &request("req-2", 100, 300));
+        observe_claude(&mut live, &request("req-3", 100, 600));
+        let mut turns = vec![live];
+        // req-1 已结算 (400 / 4s)，req-2 单包 0ms 突发，req-3 尚在运行未有计时：
+        // 速度应按已配对有效步 req-1 计算 100 tk/s，不被 req-2/req-3 虚高；generationDurationMs 因缺 req-3 保持隐藏。
+        let partial = json!({"session_id":"s1","messages":[
+            {"message_id":"req-1","duration_ms":4_000},
+            {"message_id":"req-2","duration_ms":0}
+        ]});
+        observe_claude_generation_timings(&mut turns, &partial, "s1");
+        let mid = claude_at(&turns, Some(20_000));
+        assert!(mid["generationDurationMs"].is_null());
+        assert_eq!(mid["tokensPerSecond"], 100.0);
+
+        // req-3 结算 (600 / 6s) 后：全轮 generationDurationMs = 10s，速度仍为 (400+600)/10s = 100 tk/s（剔除 0ms 的 req-2）。
+        let done = json!({"session_id":"s1","messages":[
+            {"message_id":"req-1","duration_ms":4_000},
+            {"message_id":"req-2","duration_ms":0},
+            {"message_id":"req-3","duration_ms":6_000}
+        ]});
+        observe_claude_generation_timings(&mut turns, &done, "s1");
+        let finished = claude_at(&turns, Some(20_000));
+        assert_eq!(finished["generationDurationMs"], 10_000);
+        assert_eq!(finished["tokensPerSecond"], 100.0);
     }
 
     #[test]

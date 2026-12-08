@@ -632,8 +632,18 @@ pub(crate) fn apply_session_update(
                 return effect;
             };
             // 只用新工具调用切开输出区间；后台工具迟到的完成更新不能截断正在生成的新回复。
+            // 用户要求按每步真实模型吐字时间算速度：非终态新 tool_call 到达时刻代表模型刚吐完工具参数、工具尚未执行，
+            // 若本步已有首个流式分片则先将尾边界推进到 now_ms 再封口；直接终态的 tool_call_update 只封口不延长，绝不混入工具执行耗时。
             if !turn["items"].as_array().into_iter().flatten().any(|item| item["id"] == format!("agy-tool-{tool_call_id}")) {
-                crate::generation_metrics::update_turn(turn, |timing| timing.boundary());
+                let terminal = matches!(
+                    update["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled" | "canceled" | "declined" | "denied")
+                );
+                if kind == "tool_call" && !terminal && now_ms > 0 {
+                    crate::generation_metrics::update_turn(turn, |timing| timing.end_at_tool_dispatch(now_ms));
+                } else {
+                    crate::generation_metrics::update_turn(turn, |timing| timing.boundary());
+                }
             }
             let items = ensure_items_array(turn);
             let end = timeline_end(items);
@@ -3614,14 +3624,62 @@ mod generation_tests {
         let chunk = |kind, text| json!({"sessionUpdate":kind,"content":{"type":"text","text":text}});
         apply_session_update(&mut turn, &chunk("agent_thought_chunk","think"), 1000);
         apply_session_update(&mut turn, &chunk("agent_message_chunk","answer"), 1300);
+        // 非终态新 tool_call 到达代表模型刚吐完工具调用参数（工具尚未执行），将尾边界推进至 9000ms 再封口（8000ms）；
+        // 随后 9000..30000 的工具执行与下一步首字等待仍完全不计入。
         apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"tool","status":"in_progress"}), 9000);
         apply_session_update(&mut turn, &chunk("agent_message_chunk","next"), 30000);
         apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed"}), 31000);
         apply_session_update(&mut turn, &chunk("agent_message_chunk","done"), 32000);
         finalize_turn_items(&mut turn, false, false, 99999);
         let value = compute_session_metrics(&[turn.clone()], &Value::Null, "", 100000);
-        assert_eq!(value["generationDurationMs"], 2300);
-        assert_eq!(compute_session_metrics(&[turn], &Value::Null, "", 200000)["generationDurationMs"], 2300);
+        assert_eq!(value["generationDurationMs"], 10000);
+        assert_eq!(compute_session_metrics(&[turn], &Value::Null, "", 200000)["generationDurationMs"], 10000);
+    }
+
+    #[test]
+    fn generation_timing_agy_pairs_visible_steps_and_excludes_silent_tool_steps_and_ahead_transcript() {
+        let mut turn = json!({
+            "id": "turn",
+            "status": "inProgress",
+            "turnStartedAtMs": 1_000,
+            "items": [],
+            "_generationTiming": crate::generation_metrics::GenerationTiming::new("turn"),
+        });
+        let chunk = |kind, text| json!({"sessionUpdate":kind,"content":{"type":"text","text":text}});
+        // 第 1 步（静默纯工具步：无任何思考或正文分片，输出 4000 token）
+        apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"silent-1","status":"in_progress"}), 10_000);
+        apply_session_update(&mut turn, &json!({"sessionUpdate":"usage_update","used":20_000,"size":1_000_000}), 11_000);
+        // 第 2 步（有思考 + 发起工具，4s，输出 400 token）
+        apply_session_update(&mut turn, &chunk("agent_thought_chunk", "plan"), 20_000);
+        apply_session_update(&mut turn, &json!({"sessionUpdate":"tool_call","toolCallId":"vis-1","status":"in_progress"}), 24_000);
+        apply_session_update(&mut turn, &json!({"sessionUpdate":"usage_update","used":30_000,"size":1_000_000}), 25_000);
+        // 第 3 步（正在流式输出 39s 尚未封口，但本地转录已抢先落盘该步 6000 token）
+        apply_session_update(&mut turn, &chunk("agent_message_chunk", "part1"), 30_000);
+        apply_session_update(&mut turn, &chunk("agent_message_chunk", "part2"), 69_000);
+        turn["_acpUsage"] = json!({
+            "inputTokens": 50_000,
+            "outputTokens": 10_400, // 4000 (静默) + 400 (第2步) + 6000 (第3步抢先落盘)
+            "cachedReadTokens": 40_000,
+            "steps": 3,
+            "visibleStreamComplete": true,
+            "visibleStreamStepOutputs": [400, 6_000],
+            "lastObservedAtMs": 69_000,
+            "model": "gemini-4-neon",
+        });
+        // 运行中：只配对双方都已结算的第 2 步 (400 / 4s = 100 tk/s)，
+        // 弹窗生成耗时同步显示 4s（绝不显示 43s 并把第 3 步 6000 token 除进 4s 虚高成 2600 tk/s）。
+        let mid = compute_session_metrics(&[turn.clone()], &Value::Null, "gemini-4-neon", 70_000);
+        assert_eq!(mid["generationDurationMs"], 4_000);
+        assert_eq!(mid["tokensPerSecond"], 100.0);
+
+        // 轮次结束：第 3 步 39s 封口，配对 (400 + 6000) / (4s + 39s) = 6400 / 43s，仍剔除静默第 1 步的 4000 token。
+        turn["status"] = json!("completed");
+        turn["turnCompletedAtMs"] = json!(70_000);
+        finalize_turn_items(&mut turn, false, false, 70_000);
+        let done = compute_session_metrics(&[turn], &Value::Null, "gemini-4-neon", 71_000);
+        assert_eq!(done["generationDurationMs"], 43_000);
+        let expected = 6_400.0 / 43.0;
+        assert!((done["tokensPerSecond"].as_f64().unwrap() - expected).abs() < 1e-6);
     }
 
     #[test]
