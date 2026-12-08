@@ -4667,6 +4667,160 @@ impl Antigravity {
         }))
     }
 
+    /// “在终端 / WSL 打开”所需的 Antigravity 启动参数与实时占用状态；只读核对，不关闭任何进程。
+    pub(crate) async fn open_in_session(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> anyhow::Result<Option<(super::open_in::CliSession, super::open_in::Occupancy)>> {
+        use super::open_in::{CliSession, CliSessionLaunch, Occupancy};
+        if Self::is_subagent_id(id) {
+            return Ok(None);
+        }
+        let c = self.conversation(id).await?;
+        if c.deleted || !local_store::valid_native_id(&c.native_id) || c.config.validate().is_err() {
+            return Ok(None);
+        }
+        let title: String = c
+            .title
+            .chars()
+            .filter(|value| !value.is_control())
+            .take(80)
+            .collect();
+        let short_id: String = c.native_id.chars().take(8).collect();
+        // 用户要求统一实例相关 Open in 入口：本机 Antigravity 开放本机 CLI 入口，WSL Antigravity 开放 WSL 入口，
+        // 均经 `agy --resume <native_id>` 进入对应会话。
+        let (launch, window_title) = if c.config.is_local() {
+            let executable = PathBuf::from(&c.config.executable);
+            if !executable.is_absolute() || !executable.is_file() {
+                return Ok(None);
+            }
+            (
+                CliSessionLaunch::Local { executable },
+                format!("Antigravity CLI · {title} [{short_id}]"),
+            )
+        } else {
+            if !c.linux_cwd.starts_with('/') || c.linux_cwd.contains('\0') {
+                return Ok(None);
+            }
+            (
+                CliSessionLaunch::Wsl {
+                    distribution: c.config.distribution.clone(),
+                    user: c.config.user.clone(),
+                    linux_cwd: c.linux_cwd.clone(),
+                    executable: c.config.executable.clone(),
+                },
+                format!("Antigravity CLI · {title} [{short_id}]"),
+            )
+        };
+        let inst_id = c.config.instance_id();
+        let has_live_runtime = self
+            .runtimes
+            .lock()
+            .await
+            .get(&c.id)
+            .is_some_and(|rt| rt.client.is_live() && rt.native_session_id == c.native_id);
+        let owned_by_self = matches!(
+            self.owned_sessions
+                .check(Some(&c.id), &inst_id, &c.native_id),
+            OwnedSessionCheck::OwnedByExempt
+        );
+        let has_pending_req = self
+            .requests
+            .lock()
+            .await
+            .get(&c.id)
+            .is_some_and(|map| !map.is_empty());
+        let occupancy = if has_live_runtime || owned_by_self {
+            if c.active() || c.compacting() || has_pending_req || !has_live_runtime {
+                Occupancy::HarnessBusy
+            } else {
+                Occupancy::HarnessIdle
+            }
+        } else {
+            match self
+                .probe_external_occupancy(Some(&c.id), &c.config, &c.native_id, false, "open_in")
+                .await
+            {
+                ExternalOccupancy::Occupied => Occupancy::External,
+                ExternalOccupancy::Free => Occupancy::Free,
+                ExternalOccupancy::Unknown => {
+                    return Err(error(409, "无法确认 Antigravity 会话占用状态，请稍后重试"));
+                }
+            }
+        };
+        Ok(Some((
+            CliSession {
+                backend: "antigravity",
+                instance_id: inst_id,
+                launch,
+                arguments: vec!["--resume".into(), c.native_id],
+                window_title,
+            },
+            occupancy,
+        )))
+    }
+
+    /// 用户确认关闭 Elves 对当前 Antigravity 会话的占用后，优雅执行 `session/close` 并解绑共享宿主，
+    /// 释放 `presence/<native_id>.lock` 以便终端内 `agy --resume` 顺利接手。
+    pub(crate) async fn release_for_terminal(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
+        let lock = self.lock(id).await;
+        let _guard = lock.lock().await;
+        let c = self.conversation(id).await?;
+        let inst_id = c.config.instance_id();
+        if self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|map| !map.is_empty())
+            || c.active()
+            || c.compacting()
+        {
+            return Err(error(
+                409,
+                "会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再在终端打开",
+            ));
+        }
+        let external = self
+            .probe_external_occupancy(Some(id), &c.config, &c.native_id, true, "open_in_release")
+            .await;
+        if external == ExternalOccupancy::Occupied {
+            return Err(error(409, "该会话已在另一个应用中打开，请先在那边关闭会话后再试"));
+        }
+        let removed = {
+            let mut runtimes = self.runtimes.lock().await;
+            if runtimes.contains_key(id) {
+                self.remove_runtime_with_closing_lease(
+                    &mut runtimes,
+                    id,
+                    &inst_id,
+                    None,
+                    "open_in_release",
+                )
+            } else {
+                None
+            }
+        };
+        if let Some((rt, closing_lease)) = removed {
+            spawn_close_runtime_with_lease(
+                self.acp_pool.clone(),
+                rt,
+                closing_lease,
+                CloseRuntimeMode::IdleForMaintenanceOrDeletion {
+                    fail_on_session_close_err: true,
+                },
+            )
+            .await
+            .map_err(|err| error(503, format!("关闭空闲原生连接任务异常中断：{err}")))??;
+        }
+        let _ = self
+            .acp_pool
+            .close_hosts_for_native_if_idle(&inst_id, &[c.native_id.clone()], false)
+            .await;
+        self.invalidate_read_occupancy_cache(&inst_id, &c.native_id);
+        Ok(())
+    }
+
     pub(crate) async fn related_threads(&self, id: &str) -> anyhow::Result<Value> {
         self.related_threads_impl(id, None).await
     }

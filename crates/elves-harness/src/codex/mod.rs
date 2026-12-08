@@ -560,6 +560,163 @@ impl CodexHarness {
         self.projection.read().await.session_live_turn(thread_id)
     }
 
+    /// “在 Codex CLI 打开”所需的本机终端启动参数与当前会话占用状态；只读核对，不退订或中断任务。
+    pub(crate) async fn open_in_session(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<(crate::open_in::CliSession, crate::open_in::Occupancy)>> {
+        use crate::open_in::{CliSession, CliSessionLaunch, Occupancy};
+        if self.projection.read().await.is_deleted(id) {
+            return Ok(None);
+        }
+        let response = self
+            .runtime
+            .read("thread/read", json!({"threadId": id, "includeTurns": false}))
+            .await?;
+        let thread = &response["thread"];
+        if crate::codex_service::subagent_parent_id(thread).is_some() {
+            return Ok(None);
+        }
+        let executable = crate::codex_server::running_for_settings()
+            .map(|server| server.cli_path)
+            .filter(|path| path.is_absolute() && path.is_file());
+        let executable = match executable {
+            Some(path) => path,
+            None => match crate::codex_service::selected_runtime().await {
+                Some(selected) if selected.path.is_absolute() && selected.path.is_file() => {
+                    selected.path
+                }
+                _ => return Ok(None),
+            },
+        };
+        let raw_title = thread["name"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                thread["preview"]
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .unwrap_or(id);
+        let title: String = raw_title
+            .chars()
+            .filter(|value| !value.is_control())
+            .take(80)
+            .collect();
+        let short_id: String = id.chars().take(8).collect();
+        let owned_generation = self.loaded.lock().await.get(id).cloned();
+        let external_writer = self
+            .runtime
+            .external_thread_writer(id, owned_generation.as_deref())
+            .await?;
+        let occupancy = if external_writer {
+            Occupancy::External
+        } else {
+            let busy = self.is_thread_busy_for_terminal(id, thread, owned_generation.as_deref()).await;
+            let loaded_in_harness =
+                owned_generation.is_some() || thread["status"]["type"].as_str() != Some("notLoaded");
+            if busy {
+                Occupancy::HarnessBusy
+            } else if loaded_in_harness {
+                Occupancy::HarnessIdle
+            } else {
+                Occupancy::Free
+            }
+        };
+        Ok(Some((
+            CliSession {
+                backend: "codex",
+                instance_id: "codex:local".into(),
+                launch: CliSessionLaunch::Local { executable },
+                // 用户要求本机 Codex 开放对应 CLI 入口并直接进入该会话：经 `codex resume <thread_id>` 恢复。
+                arguments: vec!["resume".into(), id.to_owned()],
+                window_title: format!("Codex CLI · {title} [{short_id}]"),
+            },
+            occupancy,
+        )))
+    }
+
+    async fn is_thread_busy_for_terminal(
+        &self,
+        id: &str,
+        thread: &Value,
+        owned_generation: Option<&str>,
+    ) -> bool {
+        if native_execution(thread) != NativeExecution::NotRunning {
+            return true;
+        }
+        {
+            let projection = self.projection.read().await;
+            if projection.active.contains_key(id)
+                || projection.compactions.contains_key(id)
+                || !projection.requests_for(id).is_empty()
+                || projection
+                    .threads
+                    .get(id)
+                    .is_some_and(|item| item["goal"]["status"] == "active")
+            {
+                return true;
+            }
+        }
+        if let Some(generation) = owned_generation {
+            let owned = HashMap::from([(id.to_owned(), generation.to_owned())]);
+            let bg = self
+                .sidebar_background_tasks(&[id.to_owned()], &owned)
+                .await;
+            if bg.get(id).is_some_and(|items| !items.is_empty()) {
+                return true;
+            }
+        }
+        let store = self.store_read();
+        store.0.queues.get(id).is_some_and(|queue| !queue.is_empty())
+            || store.0.edits.values().any(|edit| {
+                edit.thread_id == id && !matches!(edit.state.as_str(), "committed" | "canceled")
+            })
+    }
+
+    /// 用户确认关闭 Elves 对当前 Codex 会话的占用后，经 `thread/unsubscribe` 卸载私有 app-server 句柄，
+    /// 以便本机终端 `codex resume <id>` 接手而不发生双写冲突。
+    pub(crate) async fn release_for_terminal(&self, id: &str) -> anyhow::Result<()> {
+        let lock = self.thread_lock(id).await;
+        let _guard = lock.lock().await;
+        let owned_generation = self.loaded.lock().await.get(id).cloned();
+        if self
+            .runtime
+            .external_thread_writer(id, owned_generation.as_deref())
+            .await?
+        {
+            return Err(error(409, "该会话已在另一个应用中打开，请先在那边关闭会话后再试"));
+        }
+        let response = self
+            .runtime
+            .read("thread/read", json!({"threadId": id, "includeTurns": false}))
+            .await?;
+        let thread = &response["thread"];
+        if self
+            .is_thread_busy_for_terminal(id, thread, owned_generation.as_deref())
+            .await
+        {
+            return Err(error(
+                409,
+                "会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再在终端打开",
+            ));
+        }
+        let result = self
+            .runtime
+            .request("thread/unsubscribe", json!({"threadId": id}), None)
+            .await?;
+        let confirmed = matches!(
+            result["status"].as_str(),
+            Some("unsubscribed" | "notLoaded" | "notSubscribed")
+        );
+        if !confirmed {
+            return Err(error(409, "无法卸载当前 Codex 会话占用，请稍后重试"));
+        }
+        self.loaded.lock().await.remove(id);
+        self.runtime.invalidate_read(id).await;
+        Ok(())
+    }
+
     pub async fn apply_generation_metrics(&self, thread_id: &str, metrics: &mut Value) {
         // 只向同一轮统计附加原生流式计时，账号登录与 API Key 实例使用同一路径，不依赖协议代理。
         let current = self.projection.read().await.generation_timings.get(thread_id).cloned();

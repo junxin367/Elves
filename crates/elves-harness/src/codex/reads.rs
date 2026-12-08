@@ -408,9 +408,14 @@ impl CodexHarness {
                 .runtime
                 .read("thread/read", json!({"threadId":id,"includeTurns":false}))
                 .await?;
-            return Ok(
-                json!({"ok":true,"hostId":"local","threadId":id,"cwd":response["thread"]["cwd"]}),
-            );
+            return Ok(json!({
+                "ok": true,
+                "hostId": "local",
+                "threadId": id,
+                "cwd": response["thread"]["cwd"],
+                "backend": "codex",
+                "instanceId": "codex:local"
+            }));
         }
         let id = required(payload, "projectId")?;
         if let Some(context) = self.local_project_context(id).await {

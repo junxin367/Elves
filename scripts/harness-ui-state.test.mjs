@@ -7688,29 +7688,42 @@ test("手机端完整流程：从会话菜单进入变更或关联子页返回�
   menuApi.dispose();
 });
 
-test("Open in 前端接受独立服务的全部目标，IDEA、WSL 和 PowerShell 不被二次过滤", async () => {
+test("Open in 前端接受独立服务的全部目标，统一实例入口按 WSL/本机归属严格隔离", async () => {
   const server = await readFile(new URL("../crates/elves-harness/src/open_in.rs", import.meta.url), "utf8");
-  const table = server.slice(server.indexOf("const TARGETS:"), server.indexOf("\n];", server.indexOf("const TARGETS:")));
-  const targets = [...table.matchAll(/\("([^"]+)", "([^"]+)"\)/g)]
+  const table = server.slice(server.indexOf("const TARGET_SPECS:"), server.indexOf("\n];", server.indexOf("const TARGET_SPECS:")));
+  const targets = [...table.matchAll(/id:\s*"([^"]+)",\s*label:\s*"([^"]+)"/g)]
     .map(([, target, label]) => ({ target, label, available: true }));
-  assert.ok(targets.length >= 11);
+  assert.ok(targets.length >= 14);
   const context = rawVm.createContext({ input: { ok: true, root: "E:\\项目", targets } });
   rawVm.runInContext(
     workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("const applicationIds ="),
       workspaceOpenInSource.indexOf("const applicationPaths ="))
       + workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("function normalizeTargets("),
         workspaceOpenInSource.indexOf("function preferenceKey(")), context);
-  const accepted = Array.from(context.normalizeTargets(context.input, { wslInstance: true }).targets, target => target.target);
-  assert.deepEqual(accepted, targets.map(target => target.target));
-  for (const target of ["intellij", "wsl", "powershell"]) assert.ok(accepted.includes(target));
+  const commonIds = targets
+    .map(t => t.target)
+    .filter(id => !["wsl", "codexCli", "claudeCli", "antigravityCli"].includes(id));
+
+  // WSL 实例同时接受纯 WSL 入口与对应实例 CLI 入口（不接受其他实例 CLI 入口）
+  for (const cliTarget of ["claudeCli", "antigravityCli"]) {
+    const wslAccepted = Array.from(context.normalizeTargets(context.input, { wslInstance: true, cliTarget }).targets, t => t.target);
+    assert.deepEqual(wslAccepted, [...commonIds, "wsl", cliTarget], `WSL ${cliTarget} 应同时开放 wsl 与 ${cliTarget}`);
+  }
+
+  // 本机三类实例各自仅接受对应 CLI 项，且拒绝 wsl 与其他实例 CLI 项
+  for (const cliTarget of ["codexCli", "claudeCli", "antigravityCli"]) {
+    const accepted = Array.from(context.normalizeTargets(context.input, { wslInstance: false, cliTarget }).targets, t => t.target);
+    assert.deepEqual(accepted, [...commonIds, cliTarget], `本机 ${cliTarget} 只能接收对应 CLI 项`);
+  }
+
   context.input.targets = [...targets, { target: "defaultApp", label: "Default app", available: true }];
-  assert.equal(context.normalizeTargets(context.input, { wslInstance: true }).targets
+  assert.equal(context.normalizeTargets(context.input, { wslInstance: true, cliTarget: "claudeCli" }).targets
     .some(target => target.target === "defaultApp"), false, "工作区和会话行不得接收正文专属项");
-  assert.equal(context.normalizeTargets(context.input, { wslInstance: false }).targets
+  assert.equal(context.normalizeTargets(context.input, { wslInstance: false, cliTarget: "codexCli" }).targets
     .some(target => target.target === "wsl"), false, "本机实例不能被旧后台的 WSL 项误启用");
 });
 
-test("Open in 的 Git Bash 和 WSL 使用安装程序图标，无效图片回退终端图标", () => {
+test("Open in 实例 CLI 统一使用对应实例图标，纯 WSL 入口使用企鹅图标，Git Bash 使用安装程序图标", () => {
   const element = (tag, className = "", text = "") => ({
     tag, className, textContent: text, children: [], attributes: {}, events: {},
     setAttribute(name, value) { this.attributes[name] = String(value); },
@@ -7730,36 +7743,55 @@ test("Open in 的 Git Bash 和 WSL 使用安装程序图标，无效图片回退
     { target: "gitBash", label: "Git Bash", available: true, icon },
     { target: "wsl", label: "WSL", available: true, icon },
     { target: "vscode", label: "VS Code", available: true, icon: "https://example.com/icon.png" },
-  ] }, { wslInstance: true });
+  ] }, { wslInstance: true, cliTarget: "claudeCli" });
   assert.equal(result.targets[0].icon, icon);
   assert.equal(result.targets[1].icon, icon);
   assert.equal(result.targets[2].icon, undefined, "非 PNG 数据不能进入图片地址");
-  for (const target of result.targets.slice(0, 2)) {
-    const node = context.applicationIcon(target), image = node.children[0];
-    assert.equal(image.tag, "img", `${target.target} 必须渲染安装程序图片`);
-    assert.equal(image.src, icon);
-    image.events.error();
-    assert.equal(node.children.at(-1).className, "ui-icon terminal", "加载失败保留原终端图标");
+
+  // Git Bash 使用安装程序图标，加载失败回退终端图标
+  const gitNode = context.applicationIcon(result.targets[0]), gitImg = gitNode.children[0];
+  assert.equal(gitImg.tag, "img");
+  assert.equal(gitImg.src, icon);
+  gitImg.events.error();
+  assert.equal(gitNode.children.at(-1).className, "ui-icon terminal", "Git Bash 图片失败保留原终端图标");
+
+  // 纯 WSL 系统入口优先使用 wsl.exe 原生企鹅 PNG，加载失败回退矢量企鹅图标
+  const wslNode = context.applicationIcon(result.targets[1]), wslImg = wslNode.children[0];
+  assert.equal(wslImg.tag, "img");
+  assert.equal(wslImg.src, icon);
+  wslImg.events.error();
+  assert.equal(wslNode.children.at(-1).className, "ui-icon wsl", "WSL 图片失败回退企鹅图标");
+  assert.equal(context.applicationIcon({ target: "wsl" }).children[0].className, "ui-icon wsl");
+
+  // 实例 CLI 入口（无论本机还是 WSL）统一使用对应实例品牌图标（不接受外部 PNG 覆盖）
+  for (const [targetId, brand] of [["codexCli", "codex"], ["claudeCli", "claude"], ["antigravityCli", "antigravity"]]) {
+    const cliNode = context.applicationIcon({ target: targetId, icon });
+    assert.equal(cliNode.children[0].className, `ui-icon ${brand}`, `${targetId} 须使用 ${brand} 实例图标`);
   }
 });
 
-test("WSL 项只接收服务端给出的会话占用状态，其他应用不带该字段", () => {
+test("仅实例 CLI 会话项接收服务端会话占用状态，纯 WSL 系统入口与普通编辑器不带该字段", () => {
   const context = rawVm.createContext({ input: {} });
   rawVm.runInContext(
     workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("const applicationIds ="),
       workspaceOpenInSource.indexOf("const applicationPaths ="))
       + workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("function normalizeTargets("),
         workspaceOpenInSource.indexOf("function preferenceKey(")), context);
-  const read = targets => context.normalizeTargets({ ok: true, root: "E:\\项目", targets }, { wslInstance: true }).targets;
-  for (const occupancy of ["free", "harnessIdle", "harnessBusy", "external"])
-    assert.equal(read([{ target: "wsl", label: "WSL", available: true, occupancy }])[0].occupancy, occupancy);
-  assert.equal(read([{ target: "wsl", label: "WSL", available: true, occupancy: "伪造" }])[0].occupancy, undefined,
+  const read = (ctx, targets) => context.normalizeTargets({ ok: true, root: "E:\\项目", targets }, ctx).targets;
+  for (const occupancy of ["free", "harnessIdle", "harnessBusy", "external"]) {
+    assert.equal(read({ wslInstance: false, cliTarget: "codexCli" }, [{ target: "codexCli", label: "Codex CLI", available: true, occupancy }])[0].occupancy, occupancy);
+    assert.equal(read({ wslInstance: true, cliTarget: "claudeCli" }, [{ target: "claudeCli", label: "Claude CLI", available: true, occupancy }])[0].occupancy, occupancy);
+    assert.equal(read({ wslInstance: true, cliTarget: "antigravityCli" }, [{ target: "antigravityCli", label: "Antigravity CLI", available: true, occupancy }])[0].occupancy, occupancy);
+  }
+  assert.equal(read({ wslInstance: true, cliTarget: "claudeCli" }, [{ target: "claudeCli", label: "Claude CLI", available: true, occupancy: "伪造" }])[0].occupancy, undefined,
     "未知状态不能进入点击逻辑");
-  assert.equal(read([{ target: "vscode", label: "VS Code", available: true, occupancy: "external" }])[0].occupancy,
-    undefined, "占用状态只属于 WSL 项");
+  assert.equal(read({ wslInstance: true, cliTarget: "claudeCli" }, [{ target: "wsl", label: "WSL", available: true, occupancy: "external" }])[0].occupancy,
+    undefined, "纯 WSL 系统入口不参与 CLI 会话占用锁定");
+  assert.equal(read({ wslInstance: true, cliTarget: "claudeCli" }, [{ target: "vscode", label: "VS Code", available: true, occupancy: "external" }])[0].occupancy,
+    undefined, "普通编辑器不带会话占用状态");
 });
 
-test("在 WSL 打开：别的应用持有直接提示，Elves 空闲持有先确认再关闭，执行中不能关闭", async () => {
+test("在实例 CLI 打开：别的应用持有直接提示，Elves 空闲持有先确认再关闭，执行中不能关闭；纯 WSL 入口直接打开", async () => {
   const calls = [], notices = [], confirms = [], reloads = [], timers = [];
   let answer = true;
   const context = rawVm.createContext({
@@ -7783,7 +7815,7 @@ test("在 WSL 打开：别的应用持有直接提示，Elves 空闲持有先确
     workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("function preferenceKey("),
       workspaceOpenInSource.indexOf("export function mountWorkspaceOpenIn("))
       + "\nglobalThis.perform = performWorkspaceOpenIn;", context);
-  const scope = "scope", target = occupancy => ({ target: "wsl", label: "WSL", ...(occupancy ? { occupancy } : {}) });
+  const scope = "scope", target = occupancy => ({ target: "claudeCli", label: "Claude CLI", ...(occupancy ? { occupancy } : {}) });
   const open = (chosen, extra = {}) => context.perform(
     { scope, threadId: "thread-1", key: "k", ...extra }, chosen, () => true);
 
@@ -7798,22 +7830,29 @@ test("在 WSL 打开：别的应用持有直接提示，Elves 空闲持有先确
   answer = false;
   assert.equal(await open(target("harnessIdle")), null);
   assert.equal(confirms.length, 1);
-  assert.equal(confirms[0][0], "在 WSL 中打开");
+  assert.equal(confirms[0][0], "在 Claude CLI 中打开");
   assert.match(confirms[0][1], /关闭 Elves 对它的占用/);
   assert.equal(confirms[0][2], "关闭占用并打开");
-  assert.equal(calls.length, 0, "取消后不关闭占用，也不打开 WSL");
+  assert.equal(calls.length, 0, "取消后不关闭占用，也不打开终端");
 
   answer = true;
   const opened = await open(target("harnessIdle"));
-  assert.equal(opened.target, "wsl");
+  assert.equal(opened.target, "claudeCli");
   assert.equal(calls.length, 1);
   assert.equal(calls[0].body.releaseHarness, true, "只有用户确认后才请求服务端关闭 Elves 的占用");
-  assert.equal(calls[0].body.target, "wsl");
+  assert.equal(calls[0].body.target, "claudeCli");
   const rechecks = timers.filter(timer => timer.delay !== 45000);
   assert.deepEqual(rechecks.map(timer => timer.delay), [2500, 7000], "打开后稍后重新读取会话，及时显示占用提示");
   for (const timer of rechecks) timer.callback();
   await Promise.resolve();
   assert.deepEqual(reloads, ["thread-1", "thread-1"]);
+
+  // 纯 WSL 系统入口不弹窗、不拦截、不带 releaseHarness
+  const confirmsBeforeWsl = confirms.length;
+  const wslOpened = await open({ target: "wsl", label: "WSL" });
+  assert.equal(wslOpened.target, "wsl");
+  assert.equal(calls.at(-1).body.releaseHarness, undefined);
+  assert.equal(confirms.length, confirmsBeforeWsl);
 
   const before = confirms.length;
   await open(target("free"));

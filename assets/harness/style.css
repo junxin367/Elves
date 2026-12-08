@@ -2706,6 +2706,10 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .workspace-open-in-fileManager{color:light-dark(#b77c13,#efc15c)}
 .workspace-open-in-gitBash{color:#ee7054}
 .workspace-open-in-cmder{color:light-dark(#377332,#a3cda0)}
+/* 用户要求 Open in 本机 CLI 入口使用对应实例品牌图标与品牌色，WSL 入口使用企鹅图标。 */
+.workspace-open-in-claudeCli{color:#d97757}
+.workspace-open-in-antigravityCli{color:#3186ff}
+.workspace-open-in-codexCli{color:var(--text);color:light-dark(var(--text),#fff)}
 .workspace-open-in-rider>span,.workspace-open-in-intellij>span{display:block;width:100%;height:100%;border-radius:2px;background:linear-gradient(135deg,#f2673e,#d94583 55%,#8771e5);color:#fff;font:700 8px/1 "Segoe UI",sans-serif;text-align:center;align-content:center}
 /* 用户确认 Open in 只放应用项、保留 178px 宽与专用定位；行高、字号、图标、内边距改用公共规范，效果图不作为依据。 */
 .workspace-open-in-menu.ui-popup{width:178px;animation:none}

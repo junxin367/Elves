@@ -14,9 +14,33 @@ import { privateInputScope, threadReadOnlyApartFromOwnership } from "./capabilit
 import { relatedSessionView } from "./related-state.js";
 import { currentThreadDisplay } from "./thread-cache.js";
 
-// 用户要求补齐 IDEA、WSL 和 PowerShell；ID 须与独立服务 open_in.rs 的 TARGETS 同步，不能在前端再次过滤掉已支持应用。
+// 用户要求统一实例相关 Open in 入口：
+// 1) 实例 CLI 会话入口（codexCli / claudeCli / antigravityCli）：无论本机还是 WSL 会话均使用对应实例品牌图标，点击进入当前会话；
+// 2) 纯 WSL 入口（wsl）：仅对 WSL 会话开放，使用 WSL 企鹅图标，点击只进入对应 WSL 系统终端；
+// ID 须与独立服务 open_in.rs 的 TARGET_SPECS 同步，不能在前端再次过滤掉已支持应用。
 const applicationIds = new Set(["vscode", "visualStudio", "sublimeText", "githubDesktop",
-  "fileManager", "gitBash", "cmder", "rider", "intellij", "powershell", "wsl"]);
+  "fileManager", "gitBash", "cmder", "rider", "intellij", "powershell",
+  "wsl", "codexCli", "claudeCli", "antigravityCli"]);
+const CLI_TARGET_BY_BACKEND = Object.freeze({
+  codex: "codexCli",
+  claude: "claudeCli",
+  antigravity: "antigravityCli"
+});
+const CLI_ICON_BY_TARGET = Object.freeze({
+  codexCli: "codex",
+  claudeCli: "claude",
+  antigravityCli: "antigravity"
+});
+function isSessionCliTarget(targetId) {
+  return targetId === "codexCli" || targetId === "claudeCli" || targetId === "antigravityCli";
+}
+function sessionTargetAllowed(targetId, context) {
+  if (targetId === "wsl") return !context?.path && !context?.projectId && context?.wslInstance === true;
+  if (isSessionCliTarget(targetId)) {
+    return !context?.path && !context?.projectId && context?.cliTarget === targetId;
+  }
+  return true;
+}
 const applicationPaths = {
   vscode: '<path d="M17.25 2.8 7.57 11.6 3.4 8.43 1.5 9.5v5l1.9 1.08 4.17-3.18 9.68 8.8L22.5 19V5l-5.25-2.2Zm-.2 5.08v8.24L11.75 12l5.3-4.12Z"/>',
   // 用户要求保留浅色圆角底和蓝黄色文件夹图案；菜单图标框现与其他应用统一为对应文字的 1em。
@@ -57,14 +81,23 @@ export function clientOpenInContext() {
       || active.readOnly === true && active.externalWriter !== true) return null;
   const scope = privateInputScope(session);
   if (!scope) return null;
-  // 用户要求 WSL 只显示于实际执行的 WSL 会话实例；Windows 挂载目录仍可能是 WSL 会话，不能按 cwd 的路径格式推断。
-  const wslInstance = typeof active.instanceId === "string" && active.instanceId.includes(":wsl:")
+  // 用户要求实例相关 Open in 入口按实际执行实例严格区分：
+  // WSL 实例同时开放纯 WSL 系统入口（wsl）与对应实例 CLI 入口；本机实例只开放对应实例 CLI 入口，不能按 cwd 路径格式推断。
+  const instanceId = typeof active.instanceId === "string" ? active.instanceId : "";
+  const wslInstance = instanceId.includes(":wsl:")
     && typeof active.wslDistribution === "string" && !!active.wslDistribution;
+  const backend = active.backend
+    || (instanceId.startsWith("claude:") ? "claude"
+      : instanceId.startsWith("antigravity:") ? "antigravity"
+      : "codex");
+  const cliTarget = backend === "claude" ? "claudeCli"
+    : backend === "antigravity" ? "antigravityCli"
+    : backend === "codex" ? "codexCli" : null;
   const cwd = active.cwd || "";
   return { scope, threadId: readMainSessionState().selectedId, cwd,
-    wslInstance,
+    wslInstance, cliTarget,
     key: JSON.stringify([scope, readMainSessionState().selectedId, nativeConnectionVersion, cwd,
-      active.instanceId || "", active.wslDistribution || "", active.wslUser || ""]) };
+      active.backend || "", instanceId, active.wslDistribution || "", active.wslUser || ""]) };
 }
 
 export function applicationIcon(target) {
@@ -72,14 +105,17 @@ export function applicationIcon(target) {
   const node = element("span", `workspace-open-in-app-icon workspace-open-in-${id || "fallback"}`);
   node.setAttribute("aria-hidden", "true");
   const fallback = () => {
-    if (applicationPaths[id])
+    if (CLI_ICON_BY_TARGET[id]) node.append(icon(CLI_ICON_BY_TARGET[id]));
+    else if (id === "wsl") node.append(icon("wsl"));
+    else if (applicationPaths[id])
       node.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor">${applicationPaths[id]}</svg>`;
     else if (id === "sublimeText") node.textContent = "S";
     else if (["rider", "intellij"].includes(id)) node.append(element("span", "", id === "intellij" ? "IJ" : "RD"));
-    else node.append(icon(["gitBash", "cmder", "powershell", "wsl"].includes(id) ? "terminal" : "window"));
+    else node.append(icon(["gitBash", "cmder", "powershell"].includes(id) ? "terminal" : "window"));
   };
-  // 用户要求 Git 与 WSL 使用已安装程序图标；仅接受服务端校验过的 PNG 数据，失败时保留原回退。
-  if (typeof target?.icon === "string" && target.icon) {
+  // 用户要求实例 CLI 入口（无论本机还是 WSL）统一使用对应实例品牌图标；
+  // 纯 WSL 系统入口优先使用 wsl.exe 原生企鹅图标（加载失败或缺失时回退矢量企鹅图标）；Git Bash 使用安装程序图标。
+  if (!CLI_ICON_BY_TARGET[id] && typeof target?.icon === "string" && target.icon) {
     const image = element("img");
     image.alt = ""; image.src = target.icon;
     image.addEventListener("error", () => { node.replaceChildren(); fallback(); }, { once: true });
@@ -95,17 +131,17 @@ function normalizeTargets(result, context) {
   if (context?.path && result.path !== context.path)
     throw new Error("应用列表与所选文件不一致，请重新打开文件菜单。");
   const seen = new Set();
-  // Default app 只属于正文文件的打开方式；即使目录应用列表误返回该项，顶部和会话行也不能显示或选中。
+  // Default app 只属于正文文件的打开方式；实例相关 CLI/WSL 项仅放行与当前会话归属匹配的目标。
   const targets = result.targets.filter(target => target
       && (target.target === "defaultApp" ? !!context?.path : applicationIds.has(target.target))
-      && (target.target !== "wsl" || context?.wslInstance === true)
+      && sessionTargetAllowed(target.target, context)
       && target.available === true && typeof target.label === "string" && target.label.length <= 80
       && target.label.trim() && !seen.has(target.target) && seen.add(target.target))
     .map(({ target, label, icon, occupancy }) => {
       const installedIcon = typeof icon === "string" && icon.length <= 200000
         && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(icon) ? icon : null;
-      // 仅 WSL 项带会话占用状态：服务端启动时会再次核对，这里只决定直接打开、先确认还是直接提示。
-      const held = target === "wsl" && ["free", "harnessIdle", "harnessBusy", "external"].includes(occupancy)
+      // 仅实例 CLI 会话入口带会话占用状态；纯 WSL 入口只进入系统终端，不参与会话占用锁定。
+      const held = isSessionCliTarget(target) && ["free", "harnessIdle", "harnessBusy", "external"].includes(occupancy)
         ? occupancy : null;
       return { target, label, ...(installedIcon ? { icon: installedIcon } : {}), ...(held ? { occupancy: held } : {}) };
     });
@@ -122,27 +158,33 @@ function preferredTarget(context, result) {
   return result.targets.find(target => target.target === preferred) || result.targets[0] || null;
 }
 
-// 用户要求：在 WSL 打开 Claude 会话时，别的应用已持有就在页面内提示“已在另一个应用中打开”；
-// Elves 自己持有且空闲时，弹窗询问是否关闭当前会话占用，确认后才同步关闭再打开 WSL 里的 CLI 会话；
-// Elves 自己正在执行任务时不能关闭。返回 null 表示不继续，"release" 表示用户已确认关闭 Elves 的占用。
-async function wslOpenDecision(chosen) {
+// 用户要求：通过实例 CLI 入口（无论本机还是 WSL）进入当前会话时，别的应用已持有就在页面内提示“已在另一个应用中打开”；
+// Elves 自己持有且空闲时，弹窗询问是否关闭当前会话占用，确认后才同步关闭再在终端打开同一个会话；
+// Elves 自己正在执行任务时不能关闭。纯 WSL 系统入口只开系统终端，不走此占用拦截。
+function isTerminalSessionTarget(targetId) {
+  return targetId === "codexCli" || targetId === "claudeCli" || targetId === "antigravityCli";
+}
+async function sessionOpenDecision(chosen) {
+  const dest = chosen.label || "终端";
   switch (chosen.occupancy) {
     case "external":
-      notice("该会话已在另一个应用中打开，请先在那边关闭会话，或在输入区点“关闭其他占用”。", true);
+      notice(chosen.target === "claudeCli"
+        ? "该会话已在另一个应用中打开，请先在那边关闭会话，或在输入区点“关闭其他占用”。"
+        : "该会话已在另一个应用中打开，请先在那边关闭会话后再试。", true);
       return null;
     case "harnessBusy":
-      notice("会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再打开 WSL。", true);
+      notice(`会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再打开 ${dest}。`, true);
       return null;
     case "harnessIdle":
-      return await confirmAction("在 WSL 中打开",
-        "Elves 正在占用这个会话。继续会先关闭 Elves 对它的占用，再在 WSL 中打开同一个会话；之后要回到 Elves 继续，需要先在 WSL 里关闭该会话。",
+      return await confirmAction(`在 ${dest} 中打开`,
+        `Elves 正在占用这个会话。继续会先关闭 Elves 对它的占用，再在 ${dest} 中打开同一个会话；之后要回到 Elves 继续，需要先在 ${dest} 里关闭该会话。`,
         "关闭占用并打开") ? "release" : null;
     default:
       return "open";
   }
 }
 
-// WSL 里的 CLI 启动并登记需要一到两秒；稍后重新读取会话，让“已在另一个应用中打开”提示及时出现，用户不必手动重试。
+// 终端里的 CLI 启动并登记占用需要一到两秒；稍后重新读取会话，让“已在另一个应用中打开”提示及时出现，用户不必手动重试。
 function recheckOwnershipAfterTerminalOpen(threadId) {
   for (const delay of [2500, 7000])
     setTimeout(() => {
@@ -156,9 +198,9 @@ async function performWorkspaceOpenIn(context, chosen, owns, { rememberPreferenc
   if (!owns(context) || workspaceOpenRequests.has(key)) return null;
   workspaceOpenRequests.add(key);
   let releaseHarness = false;
-  if (chosen.target === "wsl") {
+  if (isTerminalSessionTarget(chosen.target)) {
     // 弹窗期间会话或授权可能已变化；确认后重新核对身份，不能把旧点击派发给新会话。
-    const decision = await wslOpenDecision(chosen).catch(() => null);
+    const decision = await sessionOpenDecision(chosen).catch(() => null);
     if (!decision || !owns(context)) { workspaceOpenRequests.delete(key); return null; }
     releaseHarness = decision === "release";
   }
@@ -208,7 +250,7 @@ async function performWorkspaceOpenIn(context, chosen, owns, { rememberPreferenc
     }
     // 用户要求去除部分程序打开成功但前台未确认时的提示（含兼容旧服务端可能返回的 warning）；
     // 仍保留成功回执清理与首选应用记忆，不因前台未确认而重复启动。
-    if (chosen.target === "wsl") recheckOwnershipAfterTerminalOpen(context.threadId);
+    if (isTerminalSessionTarget(chosen.target)) recheckOwnershipAfterTerminalOpen(context.threadId);
     return opened;
   } catch (error) {
     if (!owns(context)) return null;
@@ -246,7 +288,7 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
   function rememberTargetsCache(context, result) {
     if (!context?.scope) return;
     for (const root of new Set([context.cwd || "", result.root || ""].filter(Boolean))) {
-      const key = JSON.stringify([context.scope, root, !!context.wslInstance]);
+      const key = JSON.stringify([context.scope, root, !!context.wslInstance, context.cliTarget || ""]);
       targetsCache.delete(key);
       targetsCache.set(key, result);
       while (targetsCache.size > 32) targetsCache.delete(targetsCache.keys().next().value);
@@ -255,14 +297,14 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
   function previewPrimary(context) {
     if (!context) return null;
     if (context.cwd) {
-      const cached = targetsCache.get(JSON.stringify([context.scope, context.cwd, !!context.wslInstance]));
+      const cached = targetsCache.get(JSON.stringify([context.scope, context.cwd, !!context.wslInstance, context.cliTarget || ""]));
       if (cached) return preferredTarget(context, cached);
       let preferred = "";
       try { preferred = localStorage.getItem(preferenceKey(context, context.cwd)) || ""; } catch {}
-      if (applicationIds.has(preferred) && (preferred !== "wsl" || context.wslInstance))
+      if (applicationIds.has(preferred) && sessionTargetAllowed(preferred, context))
         return lastPrimary?.target === preferred ? lastPrimary : { target: preferred };
     }
-    return lastPrimary && (lastPrimary.target !== "wsl" || context.wslInstance) ? lastPrimary : null;
+    return lastPrimary && sessionTargetAllowed(lastPrimary.target, context) ? lastPrimary : null;
   }
   function setPrimary(target) {
     // 切换会话期间首选图标未变时跳过重建 DOM，避免应用图标或 PNG 短暂闪回默认窗口图标。
@@ -419,11 +461,19 @@ function sidebarOpenInContext(item) {
       || threadReadOnlyApartFromOwnership(item.id)) return null;
   const scope = privateInputScope(session);
   if (!scope) return null;
-  const wslInstance = typeof item.instanceId === "string" && item.instanceId.includes(":wsl:")
+  const instanceId = typeof item.instanceId === "string" ? item.instanceId : "";
+  const wslInstance = instanceId.includes(":wsl:")
     && typeof item.wslDistribution === "string" && !!item.wslDistribution;
-  return { scope, threadId: item.id, wslInstance,
+  const backend = item.backend
+    || (instanceId.startsWith("claude:") ? "claude"
+      : instanceId.startsWith("antigravity:") ? "antigravity"
+      : "codex");
+  const cliTarget = backend === "claude" ? "claudeCli"
+    : backend === "antigravity" ? "antigravityCli"
+    : backend === "codex" ? "codexCli" : null;
+  return { scope, threadId: item.id, wslInstance, cliTarget,
     key: JSON.stringify([scope, item.id, nativeConnectionVersion, item.cwd || "",
-      item.instanceId || "", item.wslDistribution || "", item.wslUser || ""]) };
+      item.backend || "", instanceId, item.wslDistribution || "", item.wslUser || ""]) };
 }
 
 export function threadOpenInMenu(item, { isAvailable = () => true } = {}) {

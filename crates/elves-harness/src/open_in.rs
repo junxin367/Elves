@@ -32,12 +32,21 @@ enum FileTargetMode {
     FileTextEditor,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetKind {
+    Standard,
+    /// 纯 WSL 系统终端：只进入对应 WSL 发行版、用户与工作目录，不启动 CLI 会话，也不触发会话占用检测。
+    WslShell,
+    /// 实例 CLI 会话入口：本机与 WSL 会话统一归入对应实例入口，点击后直接恢复当前会话。
+    SessionCli(&'static str),
+}
+
 #[derive(Clone, Copy, Debug)]
 struct TargetSpec {
     id: &'static str,
     label: &'static str,
     file_mode: FileTargetMode,
-    requires_wsl_session: bool,
+    kind: TargetKind,
     export_native_icon: bool,
 }
 
@@ -46,14 +55,14 @@ const TARGET_SPECS: &[TargetSpec] = &[
         id: "vscode",
         label: "VS Code",
         file_mode: FileTargetMode::FileTextEditor,
-        requires_wsl_session: false,
+        kind: TargetKind::Standard,
         export_native_icon: false,
     },
     TargetSpec {
         id: "visualStudio",
         label: "Visual Studio",
         file_mode: FileTargetMode::FileTextEditor,
-        requires_wsl_session: false,
+        kind: TargetKind::Standard,
         export_native_icon: false,
     },
     // 用户要求补齐本机 Codex 菜单中的 IDEA、WSL 和 PowerShell；前端应用 ID 列表须同步维护。
@@ -61,64 +70,88 @@ const TARGET_SPECS: &[TargetSpec] = &[
         id: "intellij",
         label: "IntelliJ IDEA",
         file_mode: FileTargetMode::FileTextEditor,
-        requires_wsl_session: false,
+        kind: TargetKind::Standard,
         export_native_icon: false,
     },
     TargetSpec {
         id: "sublimeText",
         label: "Sublime Text",
         file_mode: FileTargetMode::FileTextEditor,
-        requires_wsl_session: false,
+        kind: TargetKind::Standard,
         export_native_icon: false,
     },
     TargetSpec {
         id: "githubDesktop",
         label: "GitHub Desktop",
         file_mode: FileTargetMode::DirOnly,
-        requires_wsl_session: false,
+        kind: TargetKind::Standard,
         export_native_icon: false,
     },
     TargetSpec {
         id: "fileManager",
         label: "File Explorer",
         file_mode: FileTargetMode::FileReveal,
-        requires_wsl_session: false,
+        kind: TargetKind::Standard,
         export_native_icon: false,
     },
     TargetSpec {
         id: "gitBash",
         label: "Git Bash",
         file_mode: FileTargetMode::DirOnly,
-        requires_wsl_session: false,
+        kind: TargetKind::Standard,
         export_native_icon: true,
     },
     TargetSpec {
         id: "cmder",
         label: "Cmder",
         file_mode: FileTargetMode::DirOnly,
-        requires_wsl_session: false,
+        kind: TargetKind::Standard,
         export_native_icon: false,
     },
     TargetSpec {
         id: "rider",
         label: "Rider",
         file_mode: FileTargetMode::FileTextEditor,
-        requires_wsl_session: false,
+        kind: TargetKind::Standard,
         export_native_icon: false,
     },
     TargetSpec {
         id: "powershell",
         label: "PowerShell",
         file_mode: FileTargetMode::DirOnly,
-        requires_wsl_session: false,
+        kind: TargetKind::Standard,
         export_native_icon: false,
     },
+    // 用户要求：
+    // 1) 为 WSL 实例提供独立的 WSL 入口（企鹅图标），点击只进入对应 WSL 系统终端；
+    // 2) 无论本机还是 WSL，实例 CLI 会话入口统一使用对应实例图标与入口，点击后进入当前会话。
     TargetSpec {
         id: "wsl",
         label: "WSL",
         file_mode: FileTargetMode::DirOnly,
-        requires_wsl_session: true,
+        kind: TargetKind::WslShell,
         export_native_icon: true,
+    },
+    TargetSpec {
+        id: "codexCli",
+        label: "Codex CLI",
+        file_mode: FileTargetMode::DirOnly,
+        kind: TargetKind::SessionCli("codex"),
+        export_native_icon: false,
+    },
+    TargetSpec {
+        id: "claudeCli",
+        label: "Claude CLI",
+        file_mode: FileTargetMode::DirOnly,
+        kind: TargetKind::SessionCli("claude"),
+        export_native_icon: false,
+    },
+    TargetSpec {
+        id: "antigravityCli",
+        label: "Antigravity CLI",
+        file_mode: FileTargetMode::DirOnly,
+        kind: TargetKind::SessionCli("antigravity"),
+        export_native_icon: false,
     },
 ];
 
@@ -131,7 +164,8 @@ struct Application {
     target: &'static str,
     label: &'static str,
     executable: PathBuf,
-    wsl_session: Option<WslSession>,
+    wsl_shell: Option<WslShellContext>,
+    cli_session: Option<CliSession>,
     file: Option<FileTarget>,
 }
 
@@ -143,20 +177,38 @@ struct FileTarget {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct WslSession {
-    pub instance_id: String,
+pub(super) struct WslShellContext {
     pub distribution: String,
     pub user: String,
     pub linux_cwd: String,
-    pub executable: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum CliSessionLaunch {
+    Wsl {
+        distribution: String,
+        user: String,
+        linux_cwd: String,
+        executable: String,
+    },
+    Local {
+        executable: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CliSession {
+    pub backend: &'static str,
+    pub instance_id: String,
+    pub launch: CliSessionLaunch,
     pub arguments: Vec<String>,
     pub window_title: String,
 }
 
-/// 会话此刻由谁持有，决定“在 WSL 打开”能否直接进行。
+/// 会话此刻由谁持有，决定“在终端 / WSL 打开”能否直接进行。
 ///
 /// 用户要求：别的应用已持有时不能抢占；由 Elves 自己持有时先弹窗询问是否关闭当前会话占用，
-/// 确认后同步关闭 Elves 的占用再打开 WSL 里的 CLI 会话；Elves 自己的会话正在执行时不能关闭。
+/// 确认后同步关闭 Elves 的占用再打开对应终端里的 CLI 会话；Elves 自己的会话正在执行时不能关闭。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Occupancy {
     /// 没有进程持有，可直接打开。
@@ -257,7 +309,12 @@ fn response(value: Value) -> Response {
 }
 
 #[cfg(not(windows))]
-fn application_for(_: &Path, _: &str, _: Option<&WslSession>) -> Option<Application> {
+fn application_for(
+    _: &Path,
+    _: &str,
+    _: Option<&WslShellContext>,
+    _: Option<&CliSession>,
+) -> Option<Application> {
     None
 }
 
@@ -265,35 +322,74 @@ fn application_for(_: &Path, _: &str, _: Option<&WslSession>) -> Option<Applicat
 fn application_for(
     root: &Path,
     target: &str,
-    wsl_session: Option<&WslSession>,
+    wsl_shell: Option<&WslShellContext>,
+    cli_session: Option<&CliSession>,
 ) -> Option<Application> {
     let spec = target_spec(target)?;
-    // 用户要求 WSL 菜单只属于实际由 WSL 实例执行且可恢复的当前对话，不能靠项目目录或本机装有 wsl.exe 判定。
-    if spec.requires_wsl_session && wsl_session.is_none() {
-        return None;
+    match spec.kind {
+        TargetKind::WslShell => {
+            // 用户要求为 WSL 实例单独提供纯 WSL 系统入口：仅对实际运行在 WSL 的会话展示，点击只进入对应 WSL 系统目录。
+            let shell = wsl_shell?;
+            let executable = windows::find_application("wsl", root)?;
+            Some(Application {
+                target: spec.id,
+                label: spec.label,
+                executable,
+                wsl_shell: Some(shell.clone()),
+                cli_session: None,
+                file: None,
+            })
+        }
+        TargetKind::SessionCli(backend) => {
+            // 用户要求实例 CLI 会话入口无论本机或 WSL 均归入对应实例（Codex / Claude / Antigravity），
+            // 严格校验当前会话归属，不能混用其他实例或借用目录推断。
+            let session = cli_session.filter(|session| session.backend == backend)?;
+            let executable = match &session.launch {
+                CliSessionLaunch::Wsl { .. } => windows::find_application("wsl", root)?,
+                CliSessionLaunch::Local { executable } => {
+                    (executable.is_absolute() && executable.is_file()).then(|| executable.clone())?
+                }
+            };
+            Some(Application {
+                target: spec.id,
+                label: spec.label,
+                executable,
+                wsl_shell: None,
+                cli_session: Some(session.clone()),
+                file: None,
+            })
+        }
+        TargetKind::Standard => windows::find_application(spec.id, root).map(|executable| {
+            Application {
+                target: spec.id,
+                label: spec.label,
+                executable,
+                wsl_shell: None,
+                cli_session: None,
+                file: None,
+            }
+        }),
     }
-    windows::find_application(spec.id, root).map(|executable| Application {
-        target: spec.id,
-        label: spec.label,
-        executable,
-        wsl_session: spec
-            .requires_wsl_session
-            .then(|| wsl_session.cloned())
-            .flatten(),
-        file: None,
-    })
 }
 
 #[cfg(not(windows))]
-fn applications(_: &Path, _: Option<&WslSession>) -> Vec<Application> {
+fn applications(
+    _: &Path,
+    _: Option<&WslShellContext>,
+    _: Option<&CliSession>,
+) -> Vec<Application> {
     Vec::new()
 }
 
 #[cfg(windows)]
-fn applications(root: &Path, wsl_session: Option<&WslSession>) -> Vec<Application> {
+fn applications(
+    root: &Path,
+    wsl_shell: Option<&WslShellContext>,
+    cli_session: Option<&CliSession>,
+) -> Vec<Application> {
     TARGET_SPECS
         .iter()
-        .filter_map(|spec| application_for(root, spec.id, wsl_session))
+        .filter_map(|spec| application_for(root, spec.id, wsl_shell, cli_session))
         .collect()
 }
 
@@ -311,36 +407,77 @@ fn application_icon(_: &Application) -> Option<String> {
     None
 }
 
-async fn wsl_session(
+fn wsl_shell_context(identity: &Value, metadata: &Value) -> Option<WslShellContext> {
+    identity["threadId"].as_str()?;
+    let instance_id = metadata["instanceId"].as_str()?;
+    if !instance_id.contains(":wsl:") {
+        return None;
+    }
+    let distribution = metadata["wslDistribution"]
+        .as_str()
+        .filter(|value| super::preferences::valid_distribution_name(value))?;
+    let user = metadata["wslUser"].as_str().unwrap_or("");
+    if user.contains('\0') {
+        return None;
+    }
+    let linux_cwd = metadata["linuxCwd"]
+        .as_str()
+        .filter(|value| value.starts_with('/') && !value.contains('\0'))?;
+    Some(WslShellContext {
+        distribution: distribution.to_owned(),
+        user: user.to_owned(),
+        linux_cwd: linux_cwd.to_owned(),
+    })
+}
+
+async fn cli_session(
     state: &WebState,
     identity: &Value,
     metadata: &Value,
-) -> Result<Option<(WslSession, Occupancy)>, ApiError> {
+) -> Result<Option<(CliSession, Occupancy)>, ApiError> {
     let Some(thread_id) = identity["threadId"].as_str() else {
         return Ok(None);
     };
-    // 用户要求本机 Claude 会话在 Open in 菜单中隐藏 WSL 项，保留 VS Code / PowerShell / 文件资源管理器等本机目录打开，
-    // 本期不做本机终端 `claude --resume` 接管；仅 WSL Claude（`claude:wsl:*`）展示 WSL 终端会话入口。
-    if metadata["backend"] != "claude"
-        || !metadata["instanceId"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("claude:wsl:"))
-    {
-        return Ok(None);
-    }
-    let session = state
-        .controller
-        .claude
-        .open_in_session(thread_id)
-        .await
-        .map_err(|error| ApiError::new(409, &format!("无法确认 WSL 会话：{error}")))?;
-    if let Some((session, _)) = &session
-        && (metadata["instanceId"] != session.instance_id
-            || metadata["wslDistribution"] != session.distribution
-            || metadata["wslUser"] != session.user
-            || metadata["linuxCwd"] != session.linux_cwd)
-    {
-        return Err(ApiError::new(409, "WSL 会话实例已变化，请重新打开菜单"));
+    let backend = metadata["backend"].as_str().unwrap_or("codex");
+    let session = match backend {
+        "claude" => state
+            .controller
+            .claude
+            .open_in_session(thread_id)
+            .await
+            .map_err(|error| ApiError::new(409, &format!("无法确认 Claude 会话：{error}")))?,
+        "antigravity" => state
+            .controller
+            .antigravity
+            .open_in_session(thread_id)
+            .await
+            .map_err(|error| ApiError::new(409, &format!("无法确认 Antigravity 会话：{error}")))?,
+        "codex" => state
+            .controller
+            .harness
+            .open_in_session(thread_id)
+            .await
+            .map_err(|error| ApiError::new(409, &format!("无法确认 Codex 会话：{error}")))?,
+        _ => None,
+    };
+    if let Some((session, _)) = &session {
+        if let Some(meta_instance) = metadata["instanceId"].as_str()
+            && meta_instance != session.instance_id
+        {
+            return Err(ApiError::new(409, "会话实例已变化，请重新打开菜单"));
+        }
+        if let CliSessionLaunch::Wsl {
+            distribution,
+            user,
+            linux_cwd,
+            ..
+        } = &session.launch
+            && (metadata["wslDistribution"] != *distribution
+                || metadata["wslUser"] != *user
+                || metadata["linuxCwd"] != *linux_cwd)
+        {
+            return Err(ApiError::new(409, "WSL 会话实例已变化，请重新打开菜单"));
+        }
     }
     Ok(session)
 }
@@ -395,9 +532,14 @@ pub(super) async fn targets_value(
     let file = resolve_file(&root, &metadata, &payload, &authorization).await?;
     // 用户要求文件/变更列表与会话正文共用同款右键菜单，新建页按 projectId 指定文件时同样经 resolve_file 校验边界后提供 Default app。
     let include_default_app = cfg!(windows) && file.is_some();
-    // 文件级「打开方式」已去除 WSL 终端入口，仅目录/会话级菜单才探测 WSL 占用状态，避免 WSL 会话波动阻断文件打开方式。
-    let (wsl_session, occupancy) = if file.is_none() {
-        match wsl_session(state, &identity, &metadata).await? {
+    // 文件级「打开方式」不含会话 CLI 与 WSL 系统入口，仅目录/会话级菜单才解析 WSL 身份与会话占用状态。
+    let wsl_shell = if file.is_none() {
+        wsl_shell_context(&identity, &metadata)
+    } else {
+        None
+    };
+    let (cli_session, occupancy) = if file.is_none() {
+        match cli_session(state, &identity, &metadata).await? {
             Some((session, occupancy)) => (Some(session), Some(occupancy)),
             None => (None, None),
         }
@@ -409,9 +551,13 @@ pub(super) async fn targets_value(
             // 文件右键菜单：按真实内容区分文本类与非文本类，只列适用打开程序；目录/会话/项目菜单走下方 else 保持全量应用不变。
             let is_text_like =
                 super::workspace::file_open_in_is_text(&file_target.root, &file_target.relative)?;
-            build_file_target_entries(applications(&root, None), is_text_like, include_default_app)
+            build_file_target_entries(
+                applications(&root, None, None),
+                is_text_like,
+                include_default_app,
+            )
         } else {
-            applications(&root, wsl_session.as_ref())
+            applications(&root, wsl_shell.as_ref(), cli_session.as_ref())
                 .into_iter()
                 .map(|app| {
                     let mut value =
@@ -419,10 +565,11 @@ pub(super) async fn targets_value(
                     if let Some(icon) = application_icon(&app) {
                         value["icon"] = json!(icon);
                     }
-                    if target_spec(app.target).is_some_and(|spec| spec.requires_wsl_session)
+                    if target_spec(app.target)
+                        .is_some_and(|spec| matches!(spec.kind, TargetKind::SessionCli(_)))
                         && let Some(occupancy) = occupancy
                     {
-                        // 网页据此决定直接打开、先弹窗确认关闭 Elves 的占用，还是提示已被其他应用占用；启动时服务端会再次核对。
+                        // 仅实例 CLI 会话入口携带会话占用状态；纯 WSL 终端入口只进系统 shell，不参与会话占用锁定。
                         value["occupancy"] = json!(occupancy.as_str());
                     }
                     value
@@ -537,10 +684,18 @@ pub(super) async fn dispatch(
         // 文件关联由 Windows 在打开原文件时决定，不探测其他应用，也不涉及 WSL 会话恢复。
         (root, None)
     } else {
-        // 仅声明 requires_wsl_session 的目标探测 WSL 会话身份与外部占用，避免其他目标被 WSL 会话波动误拦 409。
-        let needs_wsl_session = target_spec(target).is_some_and(|spec| spec.requires_wsl_session);
-        let (wsl_session, occupancy) = if needs_wsl_session {
-            match wsl_session(&state, &identity, &metadata).await? {
+        // 仅实例 CLI 会话目标探测会话身份与外部占用；纯 WSL 入口只进入 WSL 系统目录，不探测或拦截 CLI 占用。
+        let target_spec_ref = target_spec(target);
+        let needs_cli_session =
+            target_spec_ref.is_some_and(|spec| matches!(spec.kind, TargetKind::SessionCli(_)));
+        let needs_wsl_shell =
+            target_spec_ref.is_some_and(|spec| spec.kind == TargetKind::WslShell);
+        let target_label = target_spec_ref.map_or("终端", |spec| spec.label);
+        let wsl_shell = needs_wsl_shell
+            .then(|| wsl_shell_context(&identity, &metadata))
+            .flatten();
+        let (cli_session, occupancy) = if needs_cli_session {
+            match cli_session(&state, &identity, &metadata).await? {
                 Some((session, occupancy)) => (Some(session), Some(occupancy)),
                 None => (None, None),
             }
@@ -548,27 +703,36 @@ pub(super) async fn dispatch(
             (None, None)
         };
         let mut release = false;
-        if needs_wsl_session
+        if needs_cli_session
             && let Some(occupancy) = occupancy
         {
             // 用户要求：已被其他应用打开的会话不能抢占；Elves 自己占用时必须先经用户确认再关闭，旧网页不带确认也不会被静默释放。
+            let is_claude = cli_session
+                .as_ref()
+                .is_some_and(|session| session.backend == "claude");
             match occupancy {
                 Occupancy::External => {
                     return Err(ApiError::new(
                         409,
-                        "该会话已在另一个应用中打开，请先在那边关闭会话，或在会话输入区点“关闭其他占用”",
+                        if is_claude {
+                            "该会话已在另一个应用中打开，请先在那边关闭会话，或在会话输入区点“关闭其他占用”"
+                        } else {
+                            "该会话已在另一个应用中打开，请先在那边关闭会话后再试"
+                        },
                     ));
                 }
                 Occupancy::HarnessBusy => {
                     return Err(ApiError::new(
                         409,
-                        "会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再打开 WSL",
+                        format!(
+                            "会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再打开 {target_label}"
+                        ),
                     ));
                 }
                 Occupancy::HarnessIdle if payload["releaseHarness"] != true => {
                     return Err(ApiError::new(
                         409,
-                        "该会话正由 Elves 占用，请确认关闭占用后再打开 WSL",
+                        format!("该会话正由 Elves 占用，请确认关闭占用后再打开 {target_label}"),
                     ));
                 }
                 Occupancy::HarnessIdle => release = true,
@@ -576,24 +740,41 @@ pub(super) async fn dispatch(
             }
         }
         if release {
-            // 先复核授权，再同步关闭 Elves 对会话的占用；关闭失败时不启动 WSL，会话保持原样。
+            // 先复核授权，再同步关闭 Elves 对会话的占用；关闭失败时不启动终端，会话保持原样。
             authorization
                 .prepare_dispatch()
                 .await
                 .map_err(super::authorization_error)?;
             let thread_id = identity["threadId"].as_str().expect("validated thread");
-            state
-                .controller
-                .claude
-                .release_for_terminal(thread_id)
-                .await
-                .map_err(|error| ApiError::new(409, &format!("无法关闭会话占用：{error}")))?;
+            let backend = cli_session
+                .as_ref()
+                .map_or("codex", |session| session.backend);
+            match backend {
+                "claude" => state.controller.claude.release_for_terminal(thread_id).await,
+                "antigravity" => {
+                    state
+                        .controller
+                        .antigravity
+                        .release_for_terminal(thread_id)
+                        .await
+                }
+                "codex" => {
+                    state
+                        .controller
+                        .harness
+                        .release_for_terminal(thread_id)
+                        .await
+                }
+                _ => Ok(()),
+            }
+            .map_err(|error| ApiError::new(409, &format!("无法关闭会话占用：{error}")))?;
         }
         let target = target.to_owned();
         tokio::task::spawn_blocking(move || {
             // 直接按选定 target 定位可执行文件，避免打开资源管理器时额外扫描全部 IDE 与终端安装目录。
-            let application = application_for(&root, &target, wsl_session.as_ref())
-                .ok_or_else(|| ApiError::new(409, "该应用已不可用，请重新选择打开方式"))?;
+            let application =
+                application_for(&root, &target, wsl_shell.as_ref(), cli_session.as_ref())
+                    .ok_or_else(|| ApiError::new(409, "该应用已不可用，请重新选择打开方式"))?;
             Ok::<_, ApiError>((root, Some(application)))
         })
         .await
@@ -713,6 +894,9 @@ mod tests {
         }
         for payload in [
             json!({"threadId":"main","path":"src/app.ts","target":"wsl"}),
+            json!({"threadId":"main","path":"src/app.ts","target":"codexCli"}),
+            json!({"threadId":"main","path":"src/app.ts","target":"claudeCli"}),
+            json!({"threadId":"main","path":"src/app.ts","target":"antigravityCli"}),
             json!({"threadId":"main","path":"src/app.ts","target":"githubDesktop"}),
             json!({"threadId":"main","path":"src/app.ts","target":"powershell"}),
             json!({"threadId":"main","path":"src/app.ts","target":"gitBash"}),
@@ -795,7 +979,8 @@ mod tests {
                     target: spec.id,
                     label: spec.label,
                     executable: PathBuf::from("nonexistent.exe"),
-                    wsl_session: None,
+                    wsl_shell: None,
+                    cli_session: None,
                     file: None,
                 })
                 .collect()

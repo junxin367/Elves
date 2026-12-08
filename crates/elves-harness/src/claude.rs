@@ -1540,22 +1540,18 @@ impl Claude {
         }))
     }
 
-    /// “在 WSL 打开”所需的终端启动参数，以及会话此刻由谁持有。只读核对，不停止任何进程；
+    /// “在终端 / WSL 打开”所需的启动参数，以及会话此刻由谁持有。只读核对，不停止任何进程；
     /// 真正关闭 Elves 的占用必须由用户确认后经 `release_for_terminal` 完成。
     pub(super) async fn open_in_session(
         self: &Arc<Self>,
         id: &str,
-    ) -> anyhow::Result<Option<(super::open_in::WslSession, super::open_in::Occupancy)>> {
+    ) -> anyhow::Result<Option<(super::open_in::CliSession, super::open_in::Occupancy)>> {
         if Self::is_subagent_id(id) {
             return Ok(None);
         }
         let c = self.conversation(id).await?;
         c.config.validate()?;
-        if c.config.is_local()
-            || !c.linux_cwd.starts_with('/')
-            || c.linux_cwd.contains('\0')
-            || uuid::Uuid::parse_str(&c.native_id).is_err()
-        {
+        if c.deleted || uuid::Uuid::parse_str(&c.native_id).is_err() {
             return Ok(None);
         }
         let title: String = c
@@ -1564,16 +1560,38 @@ impl Claude {
             .filter(|value| !value.is_control())
             .take(80)
             .collect();
-        // 同一目录可能同时存在多个对话，终端标题绑定原生会话身份，不能激活另一实例/对话的窗口。
-        let window_title = format!("WSL · {} [{}]", title, &c.native_id[..8]);
+        let short_id = &c.native_id[..8];
+        // 用户要求统一实例相关 Open in 入口：本机 Claude 开放本机 CLI 入口，WSL Claude 开放 WSL 入口，均用 --resume 进入原会话。
+        let (launch, window_title) = if c.config.is_local() {
+            let executable = PathBuf::from(&c.config.executable);
+            if !executable.is_absolute() || !executable.is_file() {
+                return Ok(None);
+            }
+            (
+                super::open_in::CliSessionLaunch::Local { executable },
+                format!("Claude CLI · {title} [{short_id}]"),
+            )
+        } else {
+            if !c.linux_cwd.starts_with('/') || c.linux_cwd.contains('\0') {
+                return Ok(None);
+            }
+            (
+                super::open_in::CliSessionLaunch::Wsl {
+                    distribution: c.config.distribution.clone(),
+                    user: c.config.user.clone(),
+                    linux_cwd: c.linux_cwd.clone(),
+                    executable: c.config.executable.clone(),
+                },
+                // 同一目录可能同时存在多个对话，终端标题绑定原生会话身份，不能激活另一实例/对话的窗口。
+                format!("Claude CLI · {title} [{short_id}]"),
+            )
+        };
         let occupancy = self.occupancy(&c).await?;
         Ok(Some((
-            super::open_in::WslSession {
+            super::open_in::CliSession {
+                backend: "claude",
                 instance_id: c.config.instance_id(),
-                distribution: c.config.distribution,
-                user: c.config.user,
-                linux_cwd: c.linux_cwd,
-                executable: c.config.executable,
+                launch,
                 // 用户要求终端直接进入同一个对话：Claude 会话不再有可 attach 的后台任务，
                 // 一律用原生会话 ID resume；打开前由用户确认并关闭 Elves 自己的占用，不能两个进程同时写同一份记录。
                 arguments: vec!["--resume".into(), c.native_id],
@@ -1634,7 +1652,7 @@ impl Claude {
             if result["stopped"] != true {
                 return Err(error(
                     409,
-                    "会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再打开 WSL",
+                    "会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再在终端打开",
                 ));
             }
         }
@@ -7382,11 +7400,22 @@ mod tests {
 
         // 没有任何进程持有：直接可打开；Claude 会话不再有可 attach 的后台任务，一律按原生会话 ID resume。
         let (session, occupancy) = service.open_in_session(&c.id).await.unwrap().unwrap();
+        assert_eq!(session.backend, "claude");
         assert_eq!(session.instance_id, c.config.instance_id());
-        assert_eq!(session.distribution, c.config.distribution);
-        assert_eq!(session.user, c.config.user);
-        assert_eq!(session.executable, c.config.executable);
-        assert_eq!(session.linux_cwd, c.linux_cwd);
+        match &session.launch {
+            super::super::open_in::CliSessionLaunch::Wsl {
+                distribution,
+                user,
+                linux_cwd,
+                executable,
+            } => {
+                assert_eq!(distribution, &c.config.distribution);
+                assert_eq!(user, &c.config.user);
+                assert_eq!(executable, &c.config.executable);
+                assert_eq!(linux_cwd, &c.linux_cwd);
+            }
+            other => panic!("期望 Wsl 启动上下文，实际为 {other:?}"),
+        }
         assert_eq!(session.arguments, ["--resume", c.native_id.as_str()]);
         assert!(session.window_title.contains(&c.native_id[..8]));
         assert_eq!(occupancy, Occupancy::Free);

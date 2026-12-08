@@ -131,6 +131,10 @@ fn needs_visible_console(program: &Path) -> bool {
         name.eq_ignore_ascii_case("pwsh.exe")
             || name.eq_ignore_ascii_case("powershell.exe")
             || name.eq_ignore_ascii_case("wsl.exe")
+            || name.eq_ignore_ascii_case("cmd.exe")
+            || name.eq_ignore_ascii_case("codex.exe")
+            || name.eq_ignore_ascii_case("claude.exe")
+            || name.eq_ignore_ascii_case("agy.exe")
     })
 }
 

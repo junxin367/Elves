@@ -1210,28 +1210,32 @@ Claude 与 Antigravity 的永久删除请求必须携带新版确认标记 `perm
 
 Elves Windows 本机客户端的 Open in 由本机 Harness 独立检测和启动应用。远程 PC、手机网页、PWA 和 Android 不显示顶部 Open in、会话列表打开方式及正文 Explorer / 打开方式入口；服务端在读取应用列表和启动应用前核对真实本机监听及本机授权，通用 `openWorkspace` action 同样拒绝远程设备，旧缓存或直接请求不能绕过。文件预览、浏览器打开及复制路径保持原行为。
 
-支持 VS Code、Visual Studio、IntelliJ IDEA、Sublime Text、GitHub Desktop、File Explorer、Git Bash、Cmder、Rider、PowerShell 和 WSL；只显示当前服务实际检测到的目标，前后端应用 ID 列表同步维护。
+对于已支持的编辑器、GitHub Desktop、Git Bash、Cmder 和 PowerShell，保留各应用原有的识别顺序。例如 Sublime Text 依次查 `App Paths`、常见安装目录和 `PATH`；均未命中时，才到 Windows「打开方式」的 `Software\Classes\Applications\<exe>\shell\open\command` 查找。对每个候选 EXE 先查当前用户，再查整机；只接受文件名匹配且实际存在的本地绝对 EXE 路径，不执行登记命令或沿用其中的参数。此规则不新增菜单应用，也不改变 File Explorer、WSL 或本机实例 CLI 的识别方式。
 
-IDEA 检查 App Paths、PATH 和常见 JetBrains 安装目录。PowerShell 优先使用 PowerShell 7，缺少时使用系统 Windows PowerShell。PowerShell 和 WSL 在已安装 Windows Terminal 时使用独立窗口，并明确指定所选程序和会话目录；缺少 Windows Terminal 时正常显示启动所选程序。
+支持 VS Code、Visual Studio、IntelliJ IDEA、Sublime Text、GitHub Desktop、File Explorer、Git Bash、Cmder、Rider、PowerShell、WSL 以及实例 CLI 入口（Codex CLI、Claude CLI、Antigravity CLI）；只显示当前服务实际检测到的目标，前后端应用 ID 列表同步维护。
 
-Git Bash 和 WSL 的主按钮及展开菜单图标从当前服务实际检测到的可执行文件提取，以 PNG 数据返回，不向网页公开安装路径。图片缺失、格式无效或加载失败时沿用原终端图标；其他应用图标和启动方式保持不变。
+IDEA 检查 App Paths、PATH 和常见 JetBrains 安装目录。PowerShell 优先使用 PowerShell 7，缺少时使用系统 Windows PowerShell。PowerShell、WSL 和实例 CLI 在已安装 Windows Terminal 时使用独立窗口，并明确指定所选程序和会话目录（本机 `.cmd`/`.bat` 包装脚本经 `cmd.exe /c` 传独立参数）；缺少 Windows Terminal 时正常显示启动所选程序。
 
-WSL 项仅对当前实际由 WSL 实例执行、且已取得原生对话恢复信息的会话显示。判断依据是服务端保存的实例身份，目录是 Windows 盘符、`/mnt/` 挂载还是 WSL UNC 不改变实例归属；本机实例不因项目位于 WSL 目录而获得入口。点击后使用同一发行版、用户、Linux 工作目录及 CLI，用原生会话 ID `--resume` 进入当前已有对话（Claude 会话没有可 `attach` 的后台任务）；不另建对话或重复执行当前任务。启动继承该 WSL 用户的登录环境和时区，不借用其他实例。当前 Codex WSL 执行适配器尚未就绪，本机 Codex 会话不展示 WSL 项。
+Git Bash 和 WSL 的主按钮及展开菜单图标从当前服务实际检测到的可执行文件提取（WSL 为企鹅图标），以 PNG 数据返回，不向网页公开安装路径；图片缺失、格式无效或加载失败时，WSL 回退矢量企鹅图标，Git Bash 沿用终端图标。实例 CLI 入口（Codex CLI、Claude CLI、Antigravity CLI）无论本机还是 WSL 会话均统一使用对应实例的品牌图标与品牌色；其他应用图标和启动方式保持不变。
 
-会话被其他应用占用只限制输入，不影响 Open in：占用时会话虽然是只读的，顶部 Open in 入口和会话右键菜单里的“打开方式”都照常显示，WSL 项在点击时再按占用状态处理；只有设备只读授权、子代理阅读页等其他只读原因才隐藏入口。
+实例相关 Open in 入口按服务端保存的实际执行实例归属统一分发：
+- **实例 CLI 会话入口（`codexCli` / `claudeCli` / `antigravityCli`）**：无论会话运行在本机 Windows 还是 WSL（当前覆盖本机 Codex、本机/WSL Claude、本机/WSL Antigravity），均归入对应实例入口并使用实例品牌图标。点击后使用同一实例的 CLI 与原生会话 ID 直接进入当前已有对话（Codex 经 `codex resume <id>`，Claude 与 Antigravity 经 `--resume <id>`），不另建对话或重复执行当前任务；WSL 启动继承该 WSL 用户的登录环境和时区，不借用其他实例。
+- **纯 WSL 系统入口（`wsl`）**：仅对实际由 WSL 实例执行的会话显示（目录是 Windows 盘符、`/mnt/` 挂载还是 WSL UNC 不改变实例归属；本机实例不因项目位于 WSL 目录而获得 WSL 入口），使用 WSL 企鹅图标；点击后直接进入对应 WSL 发行版、用户与 Linux 工作目录的交互式系统终端（`wsl.exe --distribution <dist> [--user <user>] --cd <linux_cwd>`），不启动 CLI 会话，也不参与会话占用锁定。
 
-两个进程不能同时写同一份原生记录，所以打开前服务端核对会话此刻由谁持有，并在应用列表里随 WSL 项返回 `occupancy`，网页据此处理：
+会话被其他应用占用只限制输入，不影响 Open in：占用时会话虽然是只读的，顶部 Open in 入口和会话右键菜单里的“打开方式”都照常显示，实例 CLI 项在点击时再按占用状态处理，纯 WSL 系统入口始终可直接打开；只有设备只读授权、子代理阅读页等其他只读原因才隐藏入口。
 
-| 持有者 | 点击 WSL 后 |
+两个进程不能同时写同一份原生记录，所以打开前服务端核对会话此刻由谁持有，并在应用列表里随实例 CLI 项返回 `occupancy`，网页据此处理：
+
+| 持有者 | 点击实例 CLI 项后 |
 | --- | --- |
 | 没有进程持有 | 直接打开 |
-| Elves 自己的 CLI 持有且空闲 | 弹出确认框“在 WSL 中打开”，说明 Elves 正在占用这个会话，继续会先关闭 Elves 的占用再打开同一个会话，之后回到 Elves 继续需先在 WSL 里关闭该会话；按钮为“关闭占用并打开”。确认后服务端同步停止 Elves 的 CLI 和宿主，等原生进程登记清除后才启动 WSL；取消则什么也不做 |
-| Elves 自己的 CLI 正在执行、等待审批问答或有后台任务 | 不弹窗，提示“会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再打开 WSL。”，不中断任务 |
-| 别的应用持有（用户终端里的 claude、旧版 Elves 的后台任务等） | 提示“该会话已在另一个应用中打开，请先在那边关闭会话，或在输入区点“关闭其他占用”。”，不抢占；关闭其他占用后再点 WSL 即可 |
+| Elves 自己的 CLI 持有且空闲 | 弹出确认框“在 <目标名> 中打开”，说明 Elves 正在占用这个会话，继续会先关闭 Elves 的占用再打开同一个会话，之后回到 Elves 继续需先在对应终端里关闭该会话；按钮为“关闭占用并打开”。确认后服务端同步停止/退订 Elves 的会话占用（Claude 停止宿主与 CLI、Antigravity 执行 `session/close` 解绑宿主释放锁、Codex 执行 `thread/unsubscribe`），释放完成后才启动终端；取消则什么也不做 |
+| Elves 自己的 CLI 正在执行、等待审批问答或有后台任务 | 不弹窗，提示“会话正在执行任务，无法关闭占用。请先停止任务或等待完成后再打开 <目标名>。”，不中断任务 |
+| 别的应用持有（用户终端里的 CLI、旧版 Elves 的后台任务等） | 提示“该会话已在另一个应用中打开，请先在那边关闭会话……”（Claude 附带“或在输入区点‘关闭其他占用’”引导），不抢占 |
 
-服务端在启动前再次核对；请求没有带用户确认标记（`releaseHarness`）时，不会静默关闭 Elves 的占用，旧版网页因此只会收到“请确认关闭占用后再打开 WSL”的失败提示。关闭占用失败时不启动 WSL，会话保持原样。WSL 启动成功后，网页约 2.5 秒和 7 秒各重新读取一次会话，让“已在另一个应用中打开”提示及时出现；在 WSL 里关闭该会话后点击提示上的“重试”即可回到 Elves 继续。
+服务端在启动前再次核对；请求没有带用户确认标记（`releaseHarness`）时，不会静默关闭 Elves 的占用。关闭占用失败时不启动终端，会话保持原样。实例 CLI 启动成功后，网页约 2.5 秒和 7 秒各重新读取一次会话，让“已在另一个应用中打开”提示及时出现；在终端里关闭该会话后点击提示上的“重试”即可回到 Elves 继续。
 
-用户点击打开后，应正常显示应用，并恢复、激活所选应用的新窗口或当前目录对应的已有窗口。PowerShell 和 WSL 使用 Windows Terminal 新窗口时只确认本次新窗口，不能用同目录的旧终端代替当前对话；PowerShell 标题显示初始目录，WSL 标题显示对话名及原生会话短 ID，用于区分同目录下的不同对话。只通过 Windows 系统接口处理目标应用，保留独立服务边界，不复用 Codex App 或管理器执行通道。
+用户点击打开后，应正常显示应用，并恢复、激活所选应用的新窗口或当前目录对应的已有窗口。PowerShell、WSL 和实例 CLI 使用 Windows Terminal 新窗口时只确认本次新窗口，不能用同目录的旧终端代替当前对话；PowerShell 标题显示初始目录，纯 WSL 标题显示发行版与 Linux 目录，实例 CLI 标题显示目标名、对话名及原生会话短 ID，用于区分同目录下的不同对话。只通过 Windows 系统接口处理目标应用，保留独立服务边界，不复用 Codex App 或管理器执行通道。
 
 启动成功与前台显示分别确认：仅在目标窗口实际成为前台时回执 `foreground: true`。窗口尚未出现或 Windows 未允许激活时静默保留启动成功回执，不再弹出“未能确认窗口已切到前台/在任务栏查看”提示，也不因激活失败重复启动。不得模拟按键或修改系统前台限制来伪造成功。
 

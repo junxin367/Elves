@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-use std::ffi::{OsString, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -23,14 +23,18 @@ use crate::desktop_launch::{
     ForegroundPolicy, LaunchAction, LaunchError, LaunchRequest, PendingForeground, path_title_hint,
     start_visible_app,
 };
-use super::{ApiError, Application, FileTarget, display_path};
+use super::{ApiError, Application, CliSessionLaunch, FileTarget, WslShellContext, display_path};
 
-fn registry_string(subkey: &str, name: &str) -> Option<PathBuf> {
+fn find_registry_path(
+    subkey: &str,
+    name: &str,
+    resolve: impl Fn(&OsStr) -> Option<PathBuf>,
+) -> Option<PathBuf> {
     let subkey: Vec<_> = subkey.encode_utf16().chain([0]).collect();
     let name: Vec<_> = name.encode_utf16().chain([0]).collect();
+    let mut buffer = vec![0u16; 32_768];
     for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
         for view in [RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY] {
-            let mut buffer = vec![0u16; 32_768];
             let mut bytes = (buffer.len() * 2) as u32;
             let result = unsafe {
                 RegGetValueW(
@@ -50,14 +54,20 @@ fn registry_string(subkey: &str, name: &str) -> Option<PathBuf> {
                     .position(|unit| *unit == 0)
                     .unwrap_or(units.len());
                 let value = OsString::from_wide(&units[..end]);
-                let path = PathBuf::from(value.to_string_lossy().trim_matches('"'));
-                if path.is_absolute() && path.exists() {
+                if let Some(path) = resolve(&value) {
                     return Some(path);
                 }
             }
         }
     }
     None
+}
+
+fn registry_string(subkey: &str, name: &str) -> Option<PathBuf> {
+    find_registry_path(subkey, name, |value| {
+        let path = PathBuf::from(value.to_string_lossy().trim_matches('"'));
+        (path.is_absolute() && path.exists()).then_some(path)
+    })
 }
 
 fn executable(path: PathBuf) -> Option<PathBuf> {
@@ -75,6 +85,40 @@ fn app_path(name: &str) -> Option<PathBuf> {
         "",
     )
     .and_then(executable)
+}
+
+fn open_with_executable(command: &str, name: &str) -> Option<PathBuf> {
+    // “打开方式”只用于定位 EXE，不执行登记命令、不转发 %1 或其他参数；有空格的路径必须加引号。
+    let command = command.trim_start_matches([' ', '\t']);
+    let program = if let Some(quoted) = command.strip_prefix('"') {
+        let (program, rest) = quoted.split_once('"')?;
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        program
+    } else {
+        command.split([' ', '\t']).next()?
+    };
+    let path = Path::new(program);
+    // 查询文件前排除 UNC 和设备命名空间；其他程序（包括命令包装器）不能冒充目标。
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        || !path.file_name()?.eq_ignore_ascii_case(name)
+    {
+        return None;
+    }
+    executable(path.to_owned())
+}
+
+fn registered_open_with(name: &str) -> Option<PathBuf> {
+    // 用户要求：只为已支持的程序追加最后一级探测，按当前用户、整机顺序查找有效登记。
+    find_registry_path(
+        &format!(r"Software\Classes\Applications\{name}\shell\open\command"),
+        "",
+        |value| open_with_executable(value.to_str()?, name),
+    )
 }
 
 fn in_path(name: &str) -> Option<PathBuf> {
@@ -189,7 +233,8 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
                         .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
                         .find_map(|directory| executable(directory.join("../Code.exe")))
                 })
-            }),
+            })
+            .or_else(|| registered_open_with("Code.exe")),
         "visualStudio" => app_path("devenv.exe")
             .or_else(|| in_path("devenv.exe"))
             .or_else(|| {
@@ -202,7 +247,8 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
                             })
                         })
                 })
-            }),
+            })
+            .or_else(|| registered_open_with("devenv.exe")),
         "intellij" => app_path("idea64.exe")
             .or_else(|| app_path("idea.exe"))
             .or_else(|| in_path("idea64.exe"))
@@ -225,7 +271,9 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
                             .find_map(|version| executable(version.join(r"bin\idea64.exe")))
                     })
                 })
-            }),
+            })
+            .or_else(|| registered_open_with("idea64.exe"))
+            .or_else(|| registered_open_with("idea.exe")),
         "sublimeText" => app_path("sublime_text.exe")
             .or_else(|| {
                 installed(&[
@@ -233,15 +281,18 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
                     r"Sublime Text 3\sublime_text.exe",
                 ])
             })
-            .or_else(|| in_path("sublime_text.exe")),
-        "githubDesktop" => app_path("GitHubDesktop.exe").or_else(|| {
-            let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("GitHubDesktop");
-            executable(root.join("GitHubDesktop.exe")).or_else(|| {
-                children(&root, "app-")
-                    .into_iter()
-                    .find_map(|version| executable(version.join("GitHubDesktop.exe")))
+            .or_else(|| in_path("sublime_text.exe"))
+            .or_else(|| registered_open_with("sublime_text.exe")),
+        "githubDesktop" => app_path("GitHubDesktop.exe")
+            .or_else(|| {
+                let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("GitHubDesktop");
+                executable(root.join("GitHubDesktop.exe")).or_else(|| {
+                    children(&root, "app-")
+                        .into_iter()
+                        .find_map(|version| executable(version.join("GitHubDesktop.exe")))
+                })
             })
-        }),
+            .or_else(|| registered_open_with("GitHubDesktop.exe")),
         "fileManager" => std::env::var_os("WINDIR")
             .and_then(|root| executable(PathBuf::from(root).join("explorer.exe"))),
         "gitBash" => registry_string(r"Software\GitForWindows", "InstallPath")
@@ -251,13 +302,15 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
             .or_else(|| {
                 in_path("git.exe")
                     .and_then(|path| executable(path.parent()?.parent()?.join("git-bash.exe")))
-            }),
+            })
+            .or_else(|| registered_open_with("git-bash.exe")),
         "cmder" => app_path("Cmder.exe")
             .or_else(|| in_path("Cmder.exe"))
             .or_else(|| {
                 std::env::var_os("CMDER_ROOT")
                     .and_then(|root| executable(PathBuf::from(root).join("Cmder.exe")))
-            }),
+            })
+            .or_else(|| registered_open_with("Cmder.exe")),
         // 用户要求 PowerShell 独立入口：优先已安装的 PowerShell 7，缺少时才使用系统 Windows PowerShell。
         "powershell" => app_path("pwsh.exe")
             .or_else(|| in_path("pwsh.exe"))
@@ -268,7 +321,8 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
                         PathBuf::from(base).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
                     )
                 })
-            }),
+            })
+            .or_else(|| registered_open_with("pwsh.exe")),
         "wsl" => in_path("wsl.exe").or_else(|| {
             std::env::var_os("WINDIR")
                 .and_then(|base| executable(PathBuf::from(base).join(r"System32\wsl.exe")))
@@ -294,7 +348,9 @@ fn find_application_uncached(target: &str) -> Option<PathBuf> {
                             .find_map(|version| executable(version.join(r"bin\rider64.exe")))
                     })
                 })
-            }),
+            })
+            .or_else(|| registered_open_with("rider64.exe"))
+            .or_else(|| registered_open_with("rider.exe")),
         _ => None,
     }
 }
@@ -483,12 +539,37 @@ fn windows_terminal() -> Option<PathBuf> {
     })
 }
 
+fn is_cli_session_target(target: &str) -> bool {
+    matches!(target, "wsl" | "codexCli" | "claudeCli" | "antigravityCli")
+}
+
+fn uses_terminal_host(target: &str) -> bool {
+    target == "powershell" || is_cli_session_target(target)
+}
+
+fn is_batch_script(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn cmd_executable() -> PathBuf {
+    std::env::var_os("ComSpec")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+        .or_else(|| {
+            std::env::var_os("WINDIR").map(|base| PathBuf::from(base).join(r"System32\cmd.exe"))
+        })
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
+}
+
 fn window_title(application: &Application, root: &Path) -> String {
-    application
-        .wsl_session
-        .as_ref()
-        .map(|session| session.window_title.clone())
-        .unwrap_or_else(|| format!("{} · {}", application.label, display_path(root)))
+    if let Some(session) = application.cli_session.as_ref() {
+        return session.window_title.clone();
+    }
+    if let Some(shell) = application.wsl_shell.as_ref() {
+        return format!("WSL · {} · {}", shell.distribution, shell.linux_cwd);
+    }
+    format!("{} · {}", application.label, display_path(root))
 }
 
 #[derive(Debug)]
@@ -505,17 +586,29 @@ fn command_spec(
     file: Option<&Path>,
 ) -> LaunchCommandSpec {
     let path = display_path(file.unwrap_or(root));
-    // 正文打开编辑器时传入原文件；终端进入文件所在目录，WSL 仍按原会话身份恢复，不能执行文件内容或另建对话。
-    let directory = if application.target == "wsl" || application.target == "githubDesktop" {
+    // 正文打开编辑器时传入原文件；终端进入文件所在目录，会话 CLI（WSL 与本机 CLI）仍按原会话身份恢复，不能执行文件内容或另建对话。
+    let directory = if is_cli_session_target(application.target) || application.target == "githubDesktop" {
         root
     } else {
         file.and_then(Path::parent).unwrap_or(root)
     };
     let directory_path = display_path(directory);
-    let program = terminal.unwrap_or(&application.executable).to_path_buf();
+    let local_cli_batch = matches!(
+        application.target,
+        "codexCli" | "claudeCli" | "antigravityCli"
+    ) && matches!(
+        application.cli_session.as_ref().map(|s| &s.launch),
+        Some(CliSessionLaunch::Local { .. })
+    ) && is_batch_script(&application.executable);
+    let direct_program = if local_cli_batch {
+        cmd_executable()
+    } else {
+        application.executable.clone()
+    };
+    let program = terminal.unwrap_or(&direct_program).to_path_buf();
     let mut args: Vec<OsString> = Vec::new();
     if terminal.is_some() {
-        // 用户要求终端在当前会话目录可见打开；显式指定 PowerShell/WSL，不能误用 Windows Terminal 的默认配置。
+        // 用户要求终端在当前会话目录可见打开；显式指定 PowerShell/WSL/本机 CLI，不能误用 Windows Terminal 的默认配置。
         args.extend(
             [
                 "-w",
@@ -530,7 +623,7 @@ fn command_spec(
             .into_iter()
             .map(OsString::from),
         );
-        args.push(application.executable.as_os_str().to_os_string());
+        args.push(direct_program.as_os_str().to_os_string());
     }
     match application.target {
         "githubDesktop" => {
@@ -549,33 +642,65 @@ fn command_spec(
             args.push(OsString::from("-NoExit"));
         }
         "wsl" => {
-            // 用户要求恢复当前 WSL 对话：发行版、用户、Linux 目录、CLI 和 resume 的原生会话 ID 均取自服务端保存的同一会话。
-            // 登录环境保留该 WSL 用户的 TZ；固定 exec "$@" 只转发独立参数，不拼接用户目录或会话内容。
-            let session = application
-                .wsl_session
+            // 用户要求纯 WSL 入口只进入对应 WSL 发行版、用户与工作目录的交互终端，不启动 CLI 会话。
+            let shell = application
+                .wsl_shell
                 .as_ref()
-                .expect("WSL launch context was validated");
+                .expect("WSL shell context was validated");
             args.push(OsString::from("--distribution"));
-            args.push(OsString::from(&session.distribution));
-            if !session.user.is_empty() {
+            args.push(OsString::from(&shell.distribution));
+            if !shell.user.is_empty() {
                 args.push(OsString::from("--user"));
-                args.push(OsString::from(&session.user));
+                args.push(OsString::from(&shell.user));
             }
-            args.extend(
-                [
-                    "--cd",
-                    &session.linux_cwd,
-                    "--exec",
-                    "/bin/bash",
-                    "-lc",
-                    "exec \"$@\"",
-                    "--",
-                    &session.executable,
-                ]
-                .into_iter()
-                .map(OsString::from),
-            );
-            args.extend(session.arguments.iter().map(OsString::from));
+            args.push(OsString::from("--cd"));
+            args.push(OsString::from(&shell.linux_cwd));
+        }
+        "codexCli" | "claudeCli" | "antigravityCli" => {
+            // 用户要求实例 CLI 会话入口无论本机还是 WSL 均统一归入对应实例入口并直接恢复当前会话：
+            // - WSL 实例：在对应发行版、用户与 Linux 目录通过登录环境执行目标 CLI；
+            // - 本机实例：.exe 直接执行，npm/nvm 包装的 .cmd/.bat 经 cmd.exe /c 调用。
+            let session = application
+                .cli_session
+                .as_ref()
+                .expect("CLI session launch context was validated");
+            match &session.launch {
+                CliSessionLaunch::Wsl {
+                    distribution,
+                    user,
+                    linux_cwd,
+                    executable,
+                } => {
+                    args.push(OsString::from("--distribution"));
+                    args.push(OsString::from(distribution));
+                    if !user.is_empty() {
+                        args.push(OsString::from("--user"));
+                        args.push(OsString::from(user));
+                    }
+                    args.extend(
+                        [
+                            "--cd",
+                            linux_cwd.as_str(),
+                            "--exec",
+                            "/bin/bash",
+                            "-lc",
+                            "exec \"$@\"",
+                            "--",
+                            executable.as_str(),
+                        ]
+                        .into_iter()
+                        .map(OsString::from),
+                    );
+                    args.extend(session.arguments.iter().map(OsString::from));
+                }
+                CliSessionLaunch::Local { .. } => {
+                    if local_cli_batch {
+                        args.push(OsString::from("/c"));
+                        args.push(application.executable.as_os_str().to_os_string());
+                    }
+                    args.extend(session.arguments.iter().map(OsString::from));
+                }
+            }
         }
         _ => {
             args.push(OsString::from(&path));
@@ -598,7 +723,7 @@ fn validate_workspace_root(root: &Path) -> Result<(), ApiError> {
 }
 
 fn title_hint_for(application: &Application, root: &Path, terminal: Option<&Path>, file: Option<&Path>) -> String {
-    let title_path = if application.target == "wsl" || application.target == "githubDesktop" {
+    let title_path = if is_cli_session_target(application.target) || application.target == "githubDesktop" {
         root
     } else if application.target == "fileManager"
         || matches!(application.target, "powershell" | "gitBash" | "cmder")
@@ -616,9 +741,9 @@ fn title_hint_for(application: &Application, root: &Path, terminal: Option<&Path
 
 fn additional_owner_exe_names(application: &Application, terminal: Option<&Path>) -> Vec<String> {
     match application.target {
-        // PowerShell / WSL：显式通过 wt.exe 启动时宿主为 WindowsTerminal.exe；
+        // PowerShell / WSL / 本机 CLI：显式通过 wt.exe 启动时宿主为 WindowsTerminal.exe；
         // 未走 wt.exe 时，Windows 11 默认终端设置也可能把控制台宿主转交给 WindowsTerminal.exe 或 OpenConsole/conhost。
-        "powershell" | "wsl" => {
+        "powershell" | "wsl" | "codexCli" | "claudeCli" | "antigravityCli" => {
             if terminal.is_some() {
                 vec!["WindowsTerminal.exe".into()]
             } else {
@@ -641,11 +766,18 @@ pub(super) fn start_launch(
     application: &Application,
     root: &Path,
 ) -> Result<PendingForeground, ApiError> {
-    if application.target == "wsl" && application.wsl_session.is_none() {
-        return Err(ApiError::new(409, "当前对话没有可恢复的 WSL 会话"));
+    if application.target == "wsl" && application.wsl_shell.is_none() {
+        return Err(ApiError::new(409, "当前对话没有可打开的 WSL 系统环境"));
+    }
+    if matches!(
+        application.target,
+        "codexCli" | "claudeCli" | "antigravityCli"
+    ) && application.cli_session.is_none()
+    {
+        return Err(ApiError::new(409, "当前对话没有可恢复的终端会话"));
     }
     validate_workspace_root(root)?;
-    let terminal = matches!(application.target, "powershell" | "wsl")
+    let terminal = uses_terminal_host(application.target)
         .then(windows_terminal)
         .flatten();
     // 应用列表读取后文件可能被替换；实际启动前再次核对同一个允许根目录内的原文件，不能只相信网页路径。
@@ -656,7 +788,7 @@ pub(super) fn start_launch(
         .transpose()?;
     let title_hint = title_hint_for(application, root, terminal.as_deref(), file.as_deref());
     // 用户要求统一经 elves_core::desktop_launch 启动并激活前台：
-    // PowerShell/WSL 新建终端严格要求新窗口+标题匹配，编辑器/文件夹允许复用对应目录窗口。
+    // PowerShell/WSL/本机 CLI 新建终端严格要求新窗口+标题匹配，编辑器/文件夹允许复用对应目录窗口。
     let request = match (application.target, file.as_deref()) {
         // 正文直达入口与“打开方式”的 Explorer 均定位已校验原文件，不能把 /select 当作普通 argv。
         ("fileManager", Some(file)) => LaunchRequest {
@@ -683,8 +815,8 @@ pub(super) fn start_launch(
                 },
                 foreground_policy: if terminal.is_some() {
                     ForegroundPolicy::StrictNewTitled
-                } else if matches!(application.target, "powershell" | "wsl") {
-                    // 未通过 wt.exe 启动的 PowerShell/WSL 仍属显式新建终端，仅匹配本次新出现窗口，不复用同目录旧终端。
+                } else if uses_terminal_host(application.target) {
+                    // 未通过 wt.exe 启动的 PowerShell/WSL/本机 CLI 仍属显式新建终端，仅匹配本次新出现窗口，不复用同目录旧终端。
                     ForegroundPolicy::FreshOnly
                 } else {
                     ForegroundPolicy::FreshOrTitleMatch
@@ -720,12 +852,59 @@ pub(super) fn start_default_file(
 mod tests {
     use super::*;
 
+    #[test]
+    fn open_with_registration_only_accepts_the_named_executable() {
+        let name = "sublime_text.exe";
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../temp");
+        std::fs::create_dir_all(&root).unwrap();
+        let fixture = tempfile::Builder::new()
+            .prefix("open-in-")
+            .tempdir_in(root)
+            .unwrap();
+        let folder = fixture.path().join("编辑器 with spaces");
+        std::fs::create_dir(&folder).unwrap();
+        let editor = folder.join(name);
+        std::fs::File::create(&editor).unwrap();
+        let quoted = format!("\"{}\" --wait \"%1\"", editor.display());
+        assert_eq!(
+            open_with_executable(&quoted, "SUBLIME_TEXT.EXE").as_ref(),
+            Some(&editor)
+        );
+        assert!(open_with_executable(&quoted, "Code.exe").is_none());
+        let system = PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("explorer.exe");
+        if !system.to_string_lossy().contains([' ', '\t']) {
+            assert_eq!(
+                open_with_executable(&format!("  {}\t%1", system.display()), "explorer.exe"),
+                Some(system)
+            );
+        }
+        assert!(
+            open_with_executable(&format!("{} \"%1\"", editor.display()), name).is_none()
+        );
+        for invalid in [
+            "",
+            r#""C:\Tools\other.exe" "D:\Editor\sublime_text.exe" "%1""#,
+            r#""C:\Tools\sublime_text.exe"suffix "%1""#,
+            r#""C:\Tools\sublime_text.exe"#,
+            r#"D:\Sublime Text\sublime_text.exe "%1""#,
+            r#""sublime_text.exe" "%1""#,
+            r#""C:sublime_text.exe" "%1""#,
+            r#""\\server\share\sublime_text.exe" "%1""#,
+            r#""\\.\pipe\sublime_text.exe" "%1""#,
+        ] {
+            assert_eq!(open_with_executable(invalid, name), None, "{invalid:?}");
+        }
+        std::fs::remove_file(editor).unwrap();
+        assert_eq!(open_with_executable(&quoted, name), None);
+    }
+
     fn application(target: &'static str, executable: &str) -> Application {
         Application {
             target,
             label: target,
             executable: executable.into(),
-            wsl_session: None,
+            wsl_shell: None,
+            cli_session: None,
             file: None,
         }
     }
@@ -816,23 +995,34 @@ mod tests {
 
     #[test]
     fn wsl_keeps_session_identity_even_for_a_windows_mounted_project() {
-        let mut application = application("wsl", r"C:\Windows\System32\wsl.exe");
-        application.wsl_session = Some(super::super::WslSession {
+        // 1) 实例 CLI 入口（WSL Claude）进入当前会话
+        let mut cli_app = application("claudeCli", r"C:\Windows\System32\wsl.exe");
+        cli_app.cli_session = Some(super::super::CliSession {
+            backend: "claude",
             instance_id: "claude:wsl:fixture".into(),
+            launch: CliSessionLaunch::Wsl {
+                distribution: "wsl-elves-us".into(),
+                user: "elves-test".into(),
+                linux_cwd: "/mnt/e/项目".into(),
+                executable: "/home/elves-test/.local/bin/claude".into(),
+            },
+            arguments: vec!["--resume".into(), "native-id".into()],
+            window_title: "Claude CLI · fixture [native-id]".into(),
+        });
+        // 2) 纯 WSL 入口仅进入对应 WSL 系统目录
+        let mut wsl_app = application("wsl", r"C:\Windows\System32\wsl.exe");
+        wsl_app.wsl_shell = Some(WslShellContext {
             distribution: "wsl-elves-us".into(),
             user: "elves-test".into(),
             linux_cwd: "/mnt/e/项目".into(),
-            executable: "/home/elves-test/.local/bin/claude".into(),
-            arguments: vec!["--resume".into(), "native-id".into()],
-            window_title: "WSL · fixture [native-id]".into(),
         });
         for root in [
             r"E:\项目",
             r"\\wsl.localhost\wsl-elves-us\home\elves-test\项目",
         ] {
-            let spec = command_spec(&application, Path::new(root), None, None);
+            let cli_spec = command_spec(&cli_app, Path::new(root), None, None);
             assert_eq!(
-                args(&spec),
+                args(&cli_spec),
                 [
                     "--distribution",
                     "wsl-elves-us",
@@ -850,7 +1040,91 @@ mod tests {
                     "native-id"
                 ]
             );
+            let wsl_spec = command_spec(&wsl_app, Path::new(root), None, None);
+            assert_eq!(
+                args(&wsl_spec),
+                [
+                    "--distribution",
+                    "wsl-elves-us",
+                    "--user",
+                    "elves-test",
+                    "--cd",
+                    "/mnt/e/项目",
+                ]
+            );
         }
+    }
+
+    #[test]
+    fn local_cli_targets_launch_resume_command_for_exe_and_cmd_wrappers() {
+        let root = Path::new(r"E:\工作区\demo");
+        let mut claude_app = application("claudeCli", r"C:\Users\me\.local\bin\claude.exe");
+        claude_app.cli_session = Some(super::super::CliSession {
+            backend: "claude",
+            instance_id: "claude:local".into(),
+            launch: CliSessionLaunch::Local {
+                executable: PathBuf::from(r"C:\Users\me\.local\bin\claude.exe"),
+            },
+            arguments: vec!["--resume".into(), "11111111-1111-4111-8111-111111111111".into()],
+            window_title: "Claude CLI · demo [11111111]".into(),
+        });
+        let spec_wt = command_spec(&claude_app, root, Some(Path::new(r"C:\Apps\wt.exe")), None);
+        assert_eq!(spec_wt.program, PathBuf::from(r"C:\Apps\wt.exe"));
+        assert_eq!(
+            args(&spec_wt),
+            [
+                "-w",
+                "new",
+                "new-tab",
+                "-d",
+                r"E:\工作区\demo",
+                "--title",
+                "Claude CLI · demo [11111111]",
+                "--suppressApplicationTitle",
+                r"C:\Users\me\.local\bin\claude.exe",
+                "--resume",
+                "11111111-1111-4111-8111-111111111111",
+            ]
+        );
+
+        let mut codex_cmd = application("codexCli", r"C:\nvm4w\nodejs\codex.cmd");
+        codex_cmd.cli_session = Some(super::super::CliSession {
+            backend: "codex",
+            instance_id: "codex:local".into(),
+            launch: CliSessionLaunch::Local {
+                executable: PathBuf::from(r"C:\nvm4w\nodejs\codex.cmd"),
+            },
+            arguments: vec!["resume".into(), "thread-abc12345".into()],
+            window_title: "Codex CLI · demo [thread-a]".into(),
+        });
+        let spec_cmd = command_spec(&codex_cmd, root, Some(Path::new(r"C:\Apps\wt.exe")), None);
+        let cmd_args = args(&spec_cmd);
+        assert!(
+            cmd_args[8].to_ascii_lowercase().ends_with("cmd.exe"),
+            "batch wrapper 必须经 cmd.exe /c 启动: {cmd_args:?}"
+        );
+        assert_eq!(
+            &cmd_args[9..],
+            ["/c", r"C:\nvm4w\nodejs\codex.cmd", "resume", "thread-abc12345"]
+        );
+
+        let mut agy_app = application("antigravityCli", r"C:\Users\me\AppData\Local\agy\bin\agy.exe");
+        agy_app.cli_session = Some(super::super::CliSession {
+            backend: "antigravity",
+            instance_id: "antigravity:local".into(),
+            launch: CliSessionLaunch::Local {
+                executable: PathBuf::from(r"C:\Users\me\AppData\Local\agy\bin\agy.exe"),
+            },
+            arguments: vec!["--resume".into(), "conv-98765432".into()],
+            window_title: "Antigravity CLI · demo [conv-987]".into(),
+        });
+        let spec_agy = command_spec(&agy_app, root, None, None);
+        assert_eq!(
+            spec_agy.program,
+            PathBuf::from(r"C:\Users\me\AppData\Local\agy\bin\agy.exe")
+        );
+        assert_eq!(args(&spec_agy), ["--resume", "conv-98765432"]);
+        assert_eq!(spec_agy.current_dir.as_path(), root);
     }
 
     #[test]
@@ -895,7 +1169,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "手动验收：会在当前用户桌面打开指定应用"]
+    #[ignore = "手动验收：设置预期 EXE 时只核对识别路径，否则在桌面打开指定应用"]
     fn desktop_open_in_smoke() {
         let target = std::env::var("ELVES_OPEN_IN_SMOKE_TARGET")
             .unwrap_or_else(|_| "fileManager".into());
@@ -905,12 +1179,20 @@ mod tests {
         let (target, label) = (spec.id, spec.label);
         let executable = find_application(target, &root).expect("目标应用必须已安装");
         eprintln!("检测到 {label}: {}", executable.display());
+        if let Some(expected) = std::env::var_os("ELVES_OPEN_IN_SMOKE_EXPECTED_EXE") {
+            assert_eq!(
+                std::fs::canonicalize(&executable).unwrap(),
+                std::fs::canonicalize(expected).unwrap(),
+            );
+            return;
+        }
         let outcome = start_launch(
             &Application {
                 target,
                 label,
                 executable,
-                wsl_session: None,
+                wsl_shell: None,
+                cli_session: None,
                 file: None,
             },
             &root,
