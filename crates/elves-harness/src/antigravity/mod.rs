@@ -7079,6 +7079,9 @@ impl Antigravity {
         dangerously_skip_permissions: bool,
         auto_compact_override: Option<String>,
     ) -> anyhow::Result<acp_pool::ReadyHostBundle> {
+        // 真正触发冷启动拉起新 `agy acp` 进程时即刻标记 coldStart=true，
+        // 确保即使 spawn / initialize / authenticate 中途失败，诊断日志仍能准确区分冷启动与复用宿主。
+        crate::send_timing::set_cold_start(true);
         let client = {
             let _stage = crate::send_timing::stage("agyAcpSpawnMs");
             AcpClient::spawn_multiplexed(
@@ -10402,7 +10405,8 @@ impl Antigravity {
         let lifecycle = self.lifecycle_gate.read().await;
         anyhow::ensure!(self.is_accepting(), "远程服务正在关闭，Antigravity 操作尚未派发");
         config.validate()?;
-        crate::send_timing::set_cold_start(true);
+        // 新建会话可复用同项目共享 ACP 宿主，不能在此硬编码 set_cold_start(true)（会被 send_timing 粘性锁定），
+        // 统一由后续 start_runtime / spawn_ready_host_bundle 按实际是否冷启动宿主写入。
         crate::send_timing::set_instance_id(&config.instance_id());
         authorization.check().await?;
 
