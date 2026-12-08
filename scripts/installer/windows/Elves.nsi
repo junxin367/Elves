@@ -1044,10 +1044,21 @@ FunctionEnd
 Section "Install"
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
-  ; 退出 helper 只是同一 Elves 程序的临时副本，不作为第二个应用安装。
-  File /oname=elves-shutdown-helper.exe "${ROOT}\dist\windows\app\elves.exe"
   File "${ROOT}\dist\windows\app\elves.exe"
   File "${ROOT}\dist\windows\app\elves-manager.exe"
+  ; 退出 helper 只是同一 Elves 程序的临时副本，不作为第二个应用安装；
+  ; 用户要求缩短安装包编译耗时：安装包只内嵌一份 elves.exe，安装阶段再复制到 $PLUGINSDIR 生成临时 helper，
+  ; 避免 NSIS 固实压缩重复压缩两份主程序。
+  ClearErrors
+  CopyFiles /SILENT "$PLUGINSDIR\elves.exe" "$PLUGINSDIR\elves-shutdown-helper.exe"
+  ${If} ${Errors}
+  ${OrIfNot} ${FileExists} "$PLUGINSDIR\elves-shutdown-helper.exe"
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONSTOP|MB_OK "无法准备安装辅助程序，请检查临时目录空间和权限后重试。"
+    ${EndIf}
+    SetErrorLevel 1
+    Abort "准备安装辅助程序失败。"
+  ${EndIf}
   !insertmacro StopClients "$PLUGINSDIR\elves-shutdown-helper.exe" "[1/5] " ElevateInstallerAndQuit
   !insertmacro PrepareShutdown "$PLUGINSDIR\elves-shutdown-helper.exe" install "安装" "[2/5] "
   !insertmacro StopElves "$PLUGINSDIR\elves-shutdown-helper.exe" "[3/5] "

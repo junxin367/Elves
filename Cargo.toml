@@ -49,11 +49,32 @@ uuid = { version = "1", features = ["v4"] }
 winresource = "0.1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
-# 正式安装包仍保持 opt-level=3；开启增量并行代码生成，缩短本机和持续集成中的重复 release 编译。
-# codegen-units 从 Cargo 默认值提高到 64，会略微减少跨单元优化机会，但不改变 release 的优化级别。
+# 用户要求提升正式安装包编译速度：第三方核心依赖保持默认 opt-level=3，
+# 6 个工作区业务 crate 调整为 opt-level=2（减少激进内联与代码膨胀，缩短 LLVM 编速与 NSIS 压缩耗时），
+# 并开启增量编译、64 个代码生成单元及符号裁剪（strip="symbols"）。
+# 不使用 package."*"，否则会覆盖 build-override 并让第三方构建脚本与过程宏也按高优化重新编译。
 [profile.release]
 incremental = true
 codegen-units = 64
+strip = "symbols"
+
+[profile.release.package.elves-assets]
+opt-level = 2
+
+[profile.release.package.elves-core]
+opt-level = 2
+
+[profile.release.package.elves-data]
+opt-level = 2
+
+[profile.release.package.elves-harness]
+opt-level = 2
+
+[profile.release.package.elves]
+opt-level = 2
+
+[profile.release.package.elves-manager]
+opt-level = 2
 
 # 用户要求缩短日常编译等待：release-fast 进一步降低自身 crate 的优化等级，正式安装包仍使用 release。
 # 不使用 package."*"，否则会覆盖 build-override 并让第三方构建脚本与过程宏也按高优化重新编译。

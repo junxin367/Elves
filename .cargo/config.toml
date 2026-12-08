@@ -1,3 +1,8 @@
 [alias]
 xtest = "test --workspace --all-targets"
 xcheck = "check --workspace --all-targets"
+
+# 用户要求提升 Windows 编译与安装包构建速度：启用工具链内置的 rust-lld（lld-link 模式）替代 MSVC link.exe；
+# 将 linker 与 linker-flavor 统一写入 rustflags，避免外部覆盖 RUSTFLAGS 时二者失配。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "linker=rust-lld", "-C", "linker-flavor=lld-link"]

@@ -129,6 +129,8 @@ $ReleaseMirrorDir = Join-Path $CargoTargetDir "release"
 $installerClock = [Diagnostics.Stopwatch]::StartNew()
 
 $NodePath = Resolve-ToolPath -Name "node.exe" -ExplicitPath "" -FallbackPaths @()
+$NpmPath = Resolve-ToolPath -Name "npm.cmd" -ExplicitPath "" -FallbackPaths @()
+$CargoPath = Resolve-ToolPath -Name "cargo.exe" -ExplicitPath "" -FallbackPaths @()
 $NsisPath = Resolve-ToolPath `
     -Name "makensis" `
     -ExplicitPath $MakensisPath `
@@ -149,22 +151,35 @@ $ToolRuntimeVerifier = Join-Path $RepoRoot "scripts\verify-tool-runtime.mjs"
 # 用户要求已修复功能不能因构建基线回退；编译前核对服务协议及压缩恢复，复制前后再核对完整资源。
 Invoke-Checked -FilePath $NodePath -Arguments @($BuildInputVerifier, $RepoRoot, "--source-only") -WorkingDirectory $RepoRoot
 Invoke-Checked -FilePath $NodePath -Arguments @($ToolRuntimeVerifier, $RepoRoot, "--source-only") -WorkingDirectory $RepoRoot
-# 用户要求日常编译提速：安装包默认仍用 release 完整优化；显式 -Profile release-fast 仅用于本机调试包。
-# Elves 客户端与独立代理管理器分别构建；管理器不再嵌入 Harness。
-$clientClock = [Diagnostics.Stopwatch]::StartNew()
-& (Join-Path $RepoRoot "scripts\build-windows-client.ps1") -Version $ResolvedVersion -Profile $Profile
-if ($LASTEXITCODE -ne 0) { throw "Elves client build failed with exit code: $LASTEXITCODE" }
-Write-Output "[TIME] Client stage: $([math]::Round($clientClock.Elapsed.TotalSeconds, 2)) s"
-$managerClock = [Diagnostics.Stopwatch]::StartNew()
-& (Join-Path $RepoRoot "scripts\build-windows-manager.ps1") -Profile $Profile
-if ($LASTEXITCODE -ne 0) { throw "Elves manager build failed with exit code: $LASTEXITCODE" }
-Write-Output "[TIME] Manager stage: $([math]::Round($managerClock.Elapsed.TotalSeconds, 2)) s"
-Invoke-Checked -FilePath $NodePath -Arguments @($BuildInputVerifier, $RepoRoot, $ReleaseDir) -WorkingDirectory $RepoRoot
+# Harness 资源校验与独立管理器前端准备（内容缓存命中时跳过完整 Vite 构建）统一在 Cargo 之前完成。
+$frontendClock = [Diagnostics.Stopwatch]::StartNew()
+Invoke-Checked -FilePath $NpmPath -Arguments @("--prefix", "apps/elves-management", "run", "check:harness") -WorkingDirectory $RepoRoot
+Invoke-Checked -FilePath $NpmPath -Arguments @("--prefix", "apps/elves-management", "run", "build:manager") -WorkingDirectory $RepoRoot
+Write-Output "[TIME] Frontend & harness check: $([math]::Round($frontendClock.Elapsed.TotalSeconds, 2)) s"
+# 用户要求日常编译提速：安装包默认仍用 release；显式 -Profile release-fast 仅用于本机调试包。
+# 用户要求提升安装包编译速度：客户端与独立代理管理器在单次 Cargo 调用中并行编译，
+# 统一 feature 解析并避免公共依赖（elves-core/tauri/tokio）重复编译；两者仍为独立产物，管理器不嵌入 Harness。
+$cargoClock = [Diagnostics.Stopwatch]::StartNew()
+Invoke-Checked -FilePath $CargoPath -Arguments @(
+    "build", "--locked", "--profile", $Profile,
+    "-p", "elves", "--bin", "elves",
+    "-p", "elves-manager", "--bin", "elves-manager"
+) -WorkingDirectory $RepoRoot
+Write-Output "[TIME] Cargo ($Profile, elves + elves-manager): $([math]::Round($cargoClock.Elapsed.TotalSeconds, 2)) s"
+$stageClientClock = [Diagnostics.Stopwatch]::StartNew()
+& (Join-Path $RepoRoot "scripts\build-windows-client.ps1") -Version $ResolvedVersion -Profile $Profile -SkipBuild -BinaryDirectory $ReleaseDir
+if ($LASTEXITCODE -ne 0) { throw "Elves client staging failed with exit code: $LASTEXITCODE" }
+Write-Output "[TIME] Client staging: $([math]::Round($stageClientClock.Elapsed.TotalSeconds, 2)) s"
 
 New-Item -ItemType Directory -Path $DistAppDir -Force | Out-Null
 New-Item -ItemType Directory -Path $ReleaseMirrorDir -Force | Out-Null
 $ClientExe = Join-Path $ReleaseDir "elves.exe"
 $ManagerExe = Join-Path $ReleaseDir "elves-manager.exe"
+foreach ($artifact in @($ClientExe, $ManagerExe)) {
+    if (!(Test-Path -LiteralPath $artifact)) {
+        throw "Expected release artifact not found: $artifact"
+    }
+}
 
 # 清理历史旧管理器名；当前安装输入明确保留 Elves 客户端与独立代理管理器。
 foreach ($obsoleteName in @("elves-management.exe")) {
@@ -180,23 +195,32 @@ if (Test-Path -LiteralPath $obsoleteTools) {
     }
     Remove-Item -LiteralPath $resolvedTools -Recurse -Force
 }
+
+$verifyClock = [Diagnostics.Stopwatch]::StartNew()
+Invoke-Checked -FilePath $NodePath -Arguments @($BuildInputVerifier, $RepoRoot, $ReleaseDir) -WorkingDirectory $RepoRoot
+# Elves 客户端自带本机后台工具；独立管理器只负责管理代理和会话，不重复嵌入工具。
+Invoke-Checked -FilePath $NodePath -Arguments @($ToolRuntimeVerifier, $RepoRoot, "--embedded", $ClientExe) -WorkingDirectory $RepoRoot
 foreach ($artifact in @($ClientExe, $ManagerExe)) {
-    if (!(Test-Path -LiteralPath $artifact)) {
-        throw "Expected release artifact not found: $artifact"
-    }
+    $sourceHash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash
+    $leafName = Split-Path -Leaf $artifact
     # target/release 中的 exe 与 deps 产物是硬链接，需先删除再复制，避免改写 cargo 缓存
-    $mirrorPath = Join-Path $ReleaseMirrorDir (Split-Path -Leaf $artifact)
+    $mirrorPath = Join-Path $ReleaseMirrorDir $leafName
     if ([IO.Path]::GetFullPath($mirrorPath) -ne [IO.Path]::GetFullPath($artifact)) {
         Remove-Item -LiteralPath $mirrorPath -Force -ErrorAction SilentlyContinue
         Copy-Item -LiteralPath $artifact -Destination $mirrorPath -Force
+        if ((Get-FileHash -LiteralPath $mirrorPath -Algorithm SHA256).Hash -ne $sourceHash) {
+            throw "Mirrored artifact SHA-256 mismatch: $mirrorPath"
+        }
     }
-    Copy-Item -LiteralPath $artifact -Destination $DistAppDir -Force
+    $stagedPath = Join-Path $DistAppDir $leafName
+    Copy-Item -LiteralPath $artifact -Destination $stagedPath -Force
+    # 用户要求缩短打包耗时同时保留复制后完整性校验：源产物已完成完整内嵌资源与工具字节核对，
+    # 复制后改用 SHA-256 逐字节比对，避免对百兆级 EXE 重复执行两遍全量字节扫描。
+    if ((Get-FileHash -LiteralPath $stagedPath -Algorithm SHA256).Hash -ne $sourceHash) {
+        throw "Staged artifact SHA-256 mismatch: $stagedPath"
+    }
 }
-
-# Elves 客户端自带本机后台工具；独立管理器只负责管理代理和会话，不重复嵌入工具。
-Invoke-Checked -FilePath $NodePath -Arguments @($ToolRuntimeVerifier, $RepoRoot, "--embedded", $ClientExe) -WorkingDirectory $RepoRoot
-Invoke-Checked -FilePath $NodePath -Arguments @($ToolRuntimeVerifier, $RepoRoot, "--embedded", (Join-Path $DistAppDir "elves.exe")) -WorkingDirectory $RepoRoot
-Invoke-Checked -FilePath $NodePath -Arguments @($BuildInputVerifier, $RepoRoot, $DistAppDir) -WorkingDirectory $RepoRoot
+Write-Output "[TIME] Verify & stage: $([math]::Round($verifyClock.Elapsed.TotalSeconds, 2)) s"
 
 $nsisArguments = @("/INPUTCHARSET", "UTF8", "/DVERSION=$ResolvedVersion")
 if ($FastCompression) {
