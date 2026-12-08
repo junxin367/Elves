@@ -138,9 +138,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private ImageButton pillReloadButton;
     private LinearLayout webHomeBtn;
     private FrameLayout webMoreBtn;
-    private TextView webMoreBadge;
     private LinearLayout appHomeTab, appLibraryTab, appMoreTab;
-    private TextView appMoreBadge;
 
     // 沉浸式搜索 / 地址编辑层（参考底部多行悬浮输入卡 + 底部对齐候选列表）
     private LinearLayout addressOverlay, addressSuggestionsBody;
@@ -1608,7 +1606,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
 
         // 用户确认的网页态单行底栏（约 54dp 高）：
         // 左侧 40×40dp 无底框「会话」固定一键退出回 Elves 会话，中间独立地址胶囊（含通道/本地预览图标、地址文本与刷新/停止），
-        // 右侧依次排布两个同规格 40×40dp 无底框轻按钮「首页」（一键返回浏览器首页）与「更多」（聚合网络诊断报错红点角标）。
+        // 右侧依次排布两个同规格 40×40dp 无底框轻按钮「首页」（一键返回浏览器首页）与「更多」（不显示网络角标，角标保留在抽屉内「网络」入口）。
         webBottomBar = row();
         webBottomBar.setPadding(dp(6), dp(8), dp(6), dp(6));
 
@@ -1687,7 +1685,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         });
         webBottomBar.addView(webHomeBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
 
-        // 右侧 40×40dp 无底框「更多」按钮（右上角聚合网络诊断报错红点角标）
+        // 右侧 40×40dp 无底框「更多」按钮（用户要求底栏「更多」不显示网络报错角标，角标仅保留在抽屉内「网络」瓷砖）
         webMoreBtn = new FrameLayout(this);
         webMoreBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 20));
         webMoreBtn.setContentDescription("打开浏览器工具菜单");
@@ -1702,11 +1700,6 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         moreLblLp.topMargin = dp(2);
         moreInner.addView(moreLabel, moreLblLp);
         webMoreBtn.addView(moreInner, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-        webMoreBadge = createErrorBadgeView();
-        FrameLayout.LayoutParams moreBadgeLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        moreBadgeLp.topMargin = dp(2);
-        moreBadgeLp.rightMargin = dp(2);
-        webMoreBtn.addView(webMoreBadge, moreBadgeLp);
         webMoreBtn.setOnClickListener(v -> {
             if (!ready || session == null) return;
             haptics.perform(v, "haptic-click");
@@ -1717,22 +1710,21 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         webBottomBar.addView(webMoreBtn, moreBtnLp);
         chrome.addView(webBottomBar, new LinearLayout.LayoutParams(-1, -2));
 
-        // 用户要求：首页底部改为 3 等分（首页 / 书签 / 更多），书签留在底部，网络诊断与设置收进「更多」抽屉并保留红点角标。
+        // 用户要求：首页底部改为 3 等分（首页 / 书签 / 更多），书签留在底部，网络诊断与设置收进「更多」抽屉；底栏「更多」不显示网络角标。
         appNavBar = row();
         appNavBar.setPadding(dp(10), dp(4), dp(10), dp(4));
-        appHomeTab = navItem(R.drawable.browser_home, "首页", "浏览器首页", false, () -> {
+        appHomeTab = navItem(R.drawable.browser_home, "首页", "浏览器首页", () -> {
             if (!ready || session == null) return;
             BrowserUiState.Transition transition = uiState.openHome();
             if (transition.shouldHideKeyboard()) hideKeyboard();
             session.showHome();
         });
-        appLibraryTab = navItem(R.drawable.browser_bookmark, "书签", "打开书签与访问历史", false,
+        appLibraryTab = navItem(R.drawable.browser_bookmark, "书签", "打开书签与访问历史",
             () -> openLibraryPage(false));
-        appMoreTab = navItem(R.drawable.browser_more, "更多", "打开浏览器工具菜单", true, () -> {
+        appMoreTab = navItem(R.drawable.browser_more, "更多", "打开浏览器工具菜单", () -> {
             if (!ready || session == null) return;
             applyUiTransition(uiState.openBottomSheet());
         });
-        appMoreBadge = navBadge(appMoreTab);
         for (LinearLayout item : new LinearLayout[]{appHomeTab, appLibraryTab, appMoreTab}) {
             item.setMinimumHeight(dp(48));
             item.setPadding(dp(2), dp(4), dp(2), dp(4));
@@ -1757,7 +1749,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         return badge;
     }
 
-    private LinearLayout navItem(int iconRes, String label, String desc, boolean withBadge, Runnable action) {
+    private LinearLayout navItem(int iconRes, String label, String desc, Runnable action) {
         LinearLayout item = column();
         item.setGravity(Gravity.CENTER);
         item.setBackground(ripple());
@@ -1771,21 +1763,6 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         FrameLayout iconHost = new FrameLayout(this);
         ImageView icon = tintedIcon(iconRes, foreground);
         iconHost.addView(icon, new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
-        TextView badge = null;
-        if (withBadge) {
-            badge = text("", 9.5f, Color.WHITE);
-            badge.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f);
-            badge.setTypeface(null, Typeface.BOLD);
-            badge.setIncludeFontPadding(false);
-            badge.setGravity(Gravity.CENTER);
-            badge.setMinimumWidth(dp(15));
-            badge.setMinimumHeight(dp(15));
-            badge.setPadding(dp(4), dp(1), dp(4), dp(1));
-            badge.setBackground(rounded(errSolid, Color.TRANSPARENT, 8));
-            badge.setVisibility(View.GONE);
-            FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-            iconHost.addView(badge, bLp);
-        }
         item.addView(iconHost, new LinearLayout.LayoutParams(dp(40), dp(24)));
 
         TextView txt = text(label, Math.max(10f, fontSize * 0.71f), foreground);
@@ -1793,13 +1770,8 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         txt.setEllipsize(TextUtils.TruncateAt.END);
         txt.setIncludeFontPadding(false);
         item.addView(txt, new LinearLayout.LayoutParams(-2, -2));
-        item.setTag(new Object[]{icon, txt, badge});
+        item.setTag(new Object[]{icon, txt});
         return item;
-    }
-
-    private TextView navBadge(LinearLayout item) {
-        Object tag = item.getTag();
-        return tag instanceof Object[] parts && parts.length > 2 ? (TextView) parts[2] : null;
     }
 
     private void styleNavItem(LinearLayout item, boolean active, boolean enabled, boolean mutedWhenInactive) {
@@ -2486,10 +2458,6 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         }
         applySystemBars(viewState.navBarUsesSurface() ? surface : background);
         applyWindowInsets();
-
-        int errCount = session == null ? 0 : session.diagnosticErrorCount();
-        updateErrorBadge(webMoreBadge, errCount);
-        updateErrorBadge(appMoreBadge, errCount);
 
         styleNavItem(appHomeTab, viewState.showHome(), ready, true);
         styleNavItem(appLibraryTab, viewState.showLibraryPage(), ready, true);
