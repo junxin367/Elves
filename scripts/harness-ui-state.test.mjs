@@ -50541,10 +50541,6 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     "冷启动异步 Markdown 就绪重绘主面板须传 allowShrinkAbsorb: false，避免纯文本占位收缩残留底部空白");
   assert.match(paneSrc, /function handleMarkdownRefresh\(refreshContainer\)[\s\S]*?withStableMessageLayout\(messagesEl, runRefresh, \{[\s\S]*?allowShrinkAbsorb:\s*false/,
     "冷启动异步 Markdown 就绪重绘侧边/子代理面板须传 allowShrinkAbsorb: false，避免底部残留空白");
-  assert.match(mediaSrc, /function flushScheduledPendingSettles[\s\S]*?withStableMessageLayout\(scrollRoot, apply, \{[\s\S]*?allowShrinkAbsorb:\s*false/,
-    "文件引用一次性升级须禁用底部收缩缓冲，避免空闲会话底部残留空白");
-  assert.match(mediaSrc, /function bindMessageImages[\s\S]*?withStableMessageLayout\(root, change, \{[\s\S]*?allowShrinkAbsorb:\s*false/,
-    "图片异步落定或失败替换须禁用底部收缩缓冲，避免空闲会话底部残留空白");
   assert.match(historyViewSrc, /allowAbsorb:\s*sorted\.length > 0 && !activityAutoCollapsed && \(hasRunningTurn \|\| isThreadRunning\(\)\)/,
     "renderMessages 仅在存在运行中轮次时允许吸收收缩缓冲，空闲会话或轮次收尾后立即清零");
   } finally {

@@ -118,8 +118,6 @@ function bindMessageImages(node, mediaVersion = 0) {
         withStableMessageLayout(root, change, {
           follow: pane ? (pane.state.followMessages && !(pane.composerScroll?.collapsed))
             : readMainSessionState().followMessages && !composerScroll?.collapsed,
-          // 图片落定或降级重试按钮属于一次性异步替换，不吸收进底部收缩缓冲，避免空闲会话底部残留空白。
-          allowShrinkAbsorb: false,
           // 图片落定改写 .messages.scrollTop 或收缩缓冲时同步刷新宽度锚点抑制窗口，防止拖拽调宽期间误解除锚点锁定。
           onScrollChange: (node, beforeTop, meta) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(node, beforeTop, meta)
         });
@@ -433,8 +431,6 @@ function flushScheduledPendingSettles(scrollKey) {
     withStableMessageLayout(scrollRoot, apply, {
       follow: pane ? (pane.state.followMessages && !(pane.composerScroll?.collapsed))
         : readMainSessionState().followMessages && !composerScroll?.collapsed,
-      // 文件路径能力探测后对已落定文本做一次性链接升级，禁用收缩缓冲避免空闲会话底部残留空白。
-      allowShrinkAbsorb: false,
       onScrollChange: (root, beforeTop, meta) => (pane ? pane.widthAnchor : messagesWidthAnchor)?.noteProgrammaticScroll?.(root, beforeTop, meta)
     });
     if (pane) {
