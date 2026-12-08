@@ -23,7 +23,7 @@ import { focusPromptEditor } from "../composer/prompt-editor.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
 import { pending } from "../conversation/pending-state.js";
 import { installReceipt, receiptById } from "../conversation/receipt-registry.js";
-import { receiptNotice } from "../conversation/receipt-context.js";
+import { receiptInView, receiptNotice } from "../conversation/receipt-context.js";
 import { savePending } from "../conversation/pending-store.js";
 import { dismissGoalComposerRecovery, goalPayloadForThread, persistGoalComposerRecoveries } from "./composer.js";
 import {
@@ -51,8 +51,10 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
       && result.nativeCommand?.name === "goal" && typeof result.nativeCommand.id === "string"
       && validRelatedThreadId(result.threadId) && (!record.payload.threadId || record.payload.threadId === result.threadId)) {
     // Claude 回执仅确认原生命令受理；清空已提交草稿，目标栏等原生记录，正文不提前插入。
-    const owns = record.selectionToken === readMainSessionState().selectionToken && draftKey() === (record.payload.threadId
-      || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId));
+    const claudeSourceKey = record.payload.threadId
+      || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
+    const owns = (typeof receiptInView === "function" ? receiptInView(record) : record.selectionToken === readMainSessionState().selectionToken)
+      && draftKey() === claudeSourceKey;
     clearSubmittedDraft(record.payload, owns);
     if (receiptById(record.id)) savePending(null, record);
     goalComposerRecoveries.delete(result.threadId); persistGoalComposerRecoveries();
@@ -94,7 +96,8 @@ export async function applyGoalComposerReceipt(record, receipt, { allowSelection
     if (record.deviceId !== session?.device.id) return;
   }
   const sourceKey = record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
-  const ownsSelection = record.selectionToken === readMainSessionState().selectionToken && draftKey() === sourceKey;
+  const ownsSelection = (typeof receiptInView === "function" ? receiptInView(record) : record.selectionToken === readMainSessionState().selectionToken)
+    && draftKey() === sourceKey;
   const unchangedCurrent = !ownsSelection || matchingDraft(snapshotDraft(), record.payload);
   const threadId = state?.threadId || record.payload.threadId || null;
   const consumedCreation = record.action === "create" && threadId && confirmedCreated;

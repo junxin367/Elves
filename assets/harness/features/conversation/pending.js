@@ -21,7 +21,7 @@ import { selectCreatedThread } from "../composer/new-chat-settings.js";
 import { applyScheduledMessageWithdrawal, reloadScheduledMessages } from "../composer/scheduled-message.js";
 import { confirmPendingSend, pending, sendNotDelivered } from "./pending-state.js";
 import { receiptById, reserveReceipt, retryReceipt } from "./receipt-registry.js";
-import { beginReceiptActivity, receiptNotice, receiptSurface } from "./receipt-context.js";
+import { beginReceiptActivity, receiptInView, receiptNotice, receiptSurface } from "./receipt-context.js";
 import { savePending } from "./pending-store.js";
 import { applyGoalComposerReceipt, updateGoalComposerPending } from "../goal/composer-submission.js";
 import { goalComposerAction, goalReceiptOutcome, goalSubmissionState } from "../goal/state.js";
@@ -551,12 +551,22 @@ async function checkOriginalReceipt(current) {
           clearSentMessageDisplays(current.payload.threadId, { retire: true });
           if (editingMessage?.threadId === current.payload.threadId) cancelMessageEdit({ focus: false });
         }
-      } else clearSubmittedDraft(current.payload,
-        (readMainSessionState().selectedId === current.payload.threadId || (readMainSessionState().creating && current.action === "create")) && current.selectionToken === readMainSessionState().selectionToken);
+      } else {
+        // 按当前视图归属（receiptInView）判定是否清空主面板输入框与新建自动跳转，
+        // 使发送中切去其他会话再切回原会话/原新建页等待慢回执结案时，仍能正确清空已发草稿并自动进入新会话。
+        const ownsCurrentView = typeof receiptInView === "function"
+          ? receiptInView(current)
+          : ((readMainSessionState().selectedId === current.payload.threadId || (readMainSessionState().creating && current.action === "create"))
+            && current.selectionToken === readMainSessionState().selectionToken);
+        clearSubmittedDraft(current.payload, ownsCurrentView);
+      }
     } else notice(receipt.result?.message || "上一条消息未发送", true);
     const createdThreadId = receipt.result?.threadId || receipt.result?.conversationId || null;
+    const stillOnCreatedOrigin = typeof receiptInView === "function"
+      ? receiptInView(current)
+      : current.selectionToken === readMainSessionState().selectionToken;
     if (current.action === "create" && createdThreadId && readMainSessionState().creating
-        && current.selectionToken === readMainSessionState().selectionToken && version === readMainSessionState().selectionVersion) {
+        && stillOnCreatedOrigin && version === readMainSessionState().selectionVersion) {
       // 慢回执新建完成切入会话时同样衔接“同步中…”，并支持实时回复/执行到达后提前释放。
       const finishSync = typeof beginReceiptActivity === "function" ? (() => {
         const syncSubmission = {
@@ -698,7 +708,9 @@ async function checkOriginalReceipt(current) {
             applyQueuedSendResult(current.payload.threadId, confirmed,
               current.selectionToken === readMainSessionState().selectionToken ? queueReadVersion : -1, current.payload);
             clearSubmittedDraft(current.payload,
-              readMainSessionState().selectedId === current.payload.threadId && current.selectionToken === readMainSessionState().selectionToken);
+              typeof receiptInView === "function"
+                ? receiptInView(current)
+                : (readMainSessionState().selectedId === current.payload.threadId && current.selectionToken === readMainSessionState().selectionToken));
             updateComposer();
             await dispatchReceiptEvent(current.payload?.threadId, {
               kind: "send_404_confirmed",

@@ -129,6 +129,15 @@ export function setQueueReorder(value) { return queueReorder = value; }
 export let pendingSteer = null;
 export function setPendingSteer(value) { return pendingSteer = value; }
 export const queuedActionBusy = new Set();
+// 队列在途操作按 `${threadId}:${messageId}` 登记；按线程隔离查询，避免会话 A 的排队操作锁死会话 B 的排序、编辑或快捷取回。
+export function hasQueuedActionBusyForThread(threadId) {
+  if (!threadId || !queuedActionBusy.size) return false;
+  const prefix = `${threadId}:`;
+  for (const key of queuedActionBusy) {
+    if (typeof key === "string" && key.startsWith(prefix)) return true;
+  }
+  return false;
+}
 export const sameQueueOrder = (left, right) => left.length === right.length && left.every((id, index) => id === right[index]);
 export function moveQueueItem(ids, messageId, index) {
   const order = ids.filter(id => id !== messageId);

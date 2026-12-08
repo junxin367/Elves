@@ -33,7 +33,7 @@ import { editingMessage } from "../messages/message-edit.js";
 import { isGoalSlashPrompt, sameQuotesList } from "../quotes/model.js";
 import { confirmedSendDisplayFor } from "./sent-display.js";
 import {
-  editingQueuedMessage, editingQueuedPanesForEdit, getPaneEditingQueuedMessage, queueMessageQuotes,
+  editingQueuedMessage, editingQueuedPanesForEdit, getPaneEditingQueuedMessage, hasQueuedActionBusyForThread, queueMessageQuotes,
   queueMessageText, queuedActionBusy, queuedEditAttachmentKeys, queuedEditById, queuedEditChain,
   queuedEditContainsMessage, queuedEdits, setEditingQueuedMessage, setPaneEditingQueuedMessage,
   validQueuedMessageEdit
@@ -303,10 +303,13 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     if (isSide) { if (!pane.disposed) pane.composer?.updateComposer?.(); }
     else updateComposer();
   };
+  const threadQueuedBusy = () => (typeof hasQueuedActionBusyForThread === "function"
+    ? hasQueuedActionBusyForThread(threadId)
+    : queuedActionBusy.size > 0);
   if (!threadId || !messageId || activeThreadId() !== threadId || activeThread()?.id !== threadId
       || typeof message.clientUserMessageId !== "string" || !Number.isFinite(message.createdAt)
       || threadReadOnly(threadId) || !connected || isPaneBusy() || isPaneStopping() || activeReceipt()
-      || queuedActionBusy.size > 0) return;
+      || threadQueuedBusy()) return;
   // 用户要求参考 Codex App：编辑某条排队消息时仍允许直接编辑其他排队消息，
   // 仅在历史消息编辑中、取回进行中、附件补全中或目标消息已在编辑栈中时拦截。
   const currentEdit = activeEdit();
@@ -335,7 +338,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   if ((isSide && pane.disposed) || currentVersion !== version || activeThreadId() !== threadId || activeThread()?.id !== threadId
       || session?.device?.id !== deviceId
       || (generation !== null && typeof recoveryGeneration !== "undefined" && recoveryGeneration !== generation)
-      || activeEditingMsg() || activeEdit() !== priorEdit || isPaneBusy() || isPaneStopping() || activeReceipt() || queuedActionBusy.size > 0
+      || activeEditingMsg() || activeEdit() !== priorEdit || isPaneBusy() || isPaneStopping() || activeReceipt() || threadQueuedBusy()
       || !connected || threadReadOnly(threadId)) return;
   if (priorEdit) rememberQueuedMessageEdit(false, pane);
   else if (isSide) pane.composer?.rememberDraft?.();
@@ -806,7 +809,8 @@ export async function undoQueuedMessageEdit(pane = null) {
     : (typeof activeInstanceId === "function" ? activeInstanceId() : "");
   if (!edit || edit.state !== "editing" || edit.hydrating || isBusy || isStopping || activeReceipt
       || !connected || threadReadOnly(edit.threadId) || edit.threadId !== activeThreadId()
-      || activeThread()?.id !== activeThreadId() || queuedActionBusy.size > 0
+      || activeThread()?.id !== activeThreadId()
+      || (typeof hasQueuedActionBusyForThread === "function" ? hasQueuedActionBusyForThread(edit.threadId) : queuedActionBusy.size > 0)
       || promptNode?.disabled
       || att?.isLoading?.() === true
       || (typeof threadDeletionLocked === "function" && threadDeletionLocked(edit.threadId))
@@ -864,7 +868,8 @@ export function maybeEditLastQueuedMessageFromKeydown(pane = null) {
     ? (conversationInstanceId(thread) || activeInstanceId())
     : (typeof activeInstanceId === "function" ? activeInstanceId() : "");
   if (creating || !threadId || thread?.id !== threadId || !connected || threadReadOnly(threadId)
-      || isBusy || isStopping || activeReceipt || activeEditingMsg || activeEdit || queuedActionBusy.size > 0
+      || isBusy || isStopping || activeReceipt || activeEditingMsg || activeEdit
+      || (typeof hasQueuedActionBusyForThread === "function" ? hasQueuedActionBusyForThread(threadId) : queuedActionBusy.size > 0)
       || promptNode?.disabled
       || att?.isLoading?.() === true
       || (typeof threadDeletionLocked === "function" && threadDeletionLocked(threadId))

@@ -29,7 +29,7 @@ import {
   getApprovalPanelMode, hasActiveApprovalRequests, resetApprovalPanelState, setApprovalPanelMode
 } from "../approval-deck.js";
 import { compactionInProgress, compactionLocked, compactionQueueSendReason, currentCompaction } from "../conversation/compaction.js";
-import { receiptActivityForThread } from "../conversation/receipt-context.js";
+import { receiptActivityForPayload, receiptActivityForThread } from "../conversation/receipt-context.js";
 import { isSessionMissing, resolveSessionComposerMode } from "../conversation/session-model.js";
 import { antigravityUnsupportedGoalControl, goalComposerPlaceholder } from "../goal/state.js";
 import { isElvesClient } from "../main-navigation.js";
@@ -1204,6 +1204,27 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
   function runUpdateSessionComposerPassBody({ followEnd = false } = {}) {
     if (disposed) return;
+    // 在 onBeforeComposerUpdate / updateFastButton / renderQueueArea 之前先判定 syncing 提前释放，
+    // 保证释放当帧全局 busy、权限按钮、Fast 按钮、排队操作与发送按钮同步恢复可用，避免半数控件仍滞留禁用态。
+    const preId = getThreadId();
+    const preCreating = isCreating();
+    const preThread = activeThread();
+    const preActivity = preId
+      ? receiptActivityForThread(preId)
+      : (preCreating && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
+        : null);
+    const preSubmission = state.sendingSubmission || preActivity?.sending || null;
+    if (preSubmission?.phase === "syncing"
+        && sendSyncSatisfied(preSubmission, {
+          creating: preCreating,
+          selectedId: preId,
+          thread: preThread,
+          turns: pane.state.turns,
+          active: pane.isActiveThread()
+        })) {
+      preSubmission.release?.();
+    }
     pane.callbacks?.onBeforeComposerUpdate?.({ pane, refs, state });
     // 与主面板 onBeforeComposerUpdate 前置同步对齐：在读取 activeThread() 之前先命中前端 skillCatalogs 缓存补齐持久侧边 goal 能力，
     // 防止冷后端 2 秒轮询先以 goalComposer=false 拆建已展开的 + 弹层并重置键盘焦点。
@@ -1258,16 +1279,24 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const instanceId = activePaneInstanceId();
     const sessionTypeEnabled = sessionInstanceEnabled(instanceId);
     const active = pane.isActiveThread();
-    let activity = id ? receiptActivityForThread(id) : (creating ? receiptActivityForThread(null) : null);
-    const activeSubmission = state.sendingSubmission || activity?.sending || null;
+    const readCurrentActivity = () => (id
+      ? receiptActivityForThread(id)
+      : (creating && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
+        : null));
+    let activity = readCurrentActivity();
+    let activeSubmission = state.sendingSubmission || activity?.sending || null;
     // 用户要求修复 AGY 已有回复/思考中仍持续显示“同步中…”：同步阶段一旦本轮回复/思考到达，或目标会话已加载且进入执行/消息可见，
     // 必须在计算 busySending / attachments / sendBtn 禁用态之前立即释放，避免本次渲染遗留禁用态。
     if (activeSubmission?.phase === "syncing"
         && sendSyncSatisfied(activeSubmission, { creating, selectedId: id, thread: t, turns: pane.state.turns, active })) {
       activeSubmission.release?.();
-      activity = id ? receiptActivityForThread(id) : (creating ? receiptActivityForThread(null) : null);
+      activity = readCurrentActivity();
+      activeSubmission = state.sendingSubmission || activity?.sending || null;
     }
-    const busySending = state.sending || !!activity?.busy;
+    // 切换会话/新建会话时 onRebind 会清空面板级 state.sending；切回仍在发送/同步中的原会话或同一新建目标时，
+    // 由按归属隔离的 activeSubmission 驱动“发送中…”/“同步中…”与加载按钮展示，绝不跨会话串态。
+    const busySending = state.sending || Boolean(activeSubmission) || !!activity?.busy;
     const busyStopping = state.stopping || !!activity?.stopping;
     const promptReadOnly = isPromptReadOnly();
     const readOnly = isReadOnly();
@@ -1385,8 +1414,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const receiptSending = sendController.isReceiptSending(active);
     const queuedEditAction = capabilities?.queuedEdit === true
       ? queuedEditSubmittingAction(typeof pane !== "undefined" ? pane : null) : "";
-    const sendingLabel = state.sending
-      ? (state.sendingSubmission?.phase === "syncing" ? "同步中…" : "发送中…")
+    const sendingSubmissionNow = typeof activeSubmission !== "undefined" ? activeSubmission : state.sendingSubmission;
+    const sendingActiveNow = Boolean(state.sending || sendingSubmissionNow);
+    const sendingLabel = sendingActiveNow
+      ? (sendingSubmissionNow?.phase === "syncing" ? "同步中…" : "发送中…")
       : receiptSending ? "发送中…"
       : busyStopping ? "正在停止…"
       : queuedEditAction === "cancelQueuedEdit" ? "处理中…"
@@ -1405,7 +1436,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       : Boolean(Array.isArray(state?.quotedReferences) && state.quotedReferences.length);
     const activeQuoteConflict = typeof quoteConflictReason === "string" ? quoteConflictReason : "";
     const hasSendableInput = Boolean(effectivePrompt || hasAttachments || quotesPresent);
-    const action = (state.sending || receiptSending) ? "sending"
+    const action = (sendingActiveNow || receiptSending) ? "sending"
       : (editingQueued || scheduling && hasSendableInput) ? "send"
       : (backend === "claude" && !claudeNativeQ && active && id) ? "stop"
       : (!goalMode && !editing && (active || compactingActive)

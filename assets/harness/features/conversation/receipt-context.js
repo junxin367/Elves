@@ -5,7 +5,7 @@ import {
 } from "../../core/pane-registry.js";
 import { notice, syncNoticeOwner } from "../../ui/notice.js";
 import { creationBackend, creationInstanceId, creationProject } from "../composer/creation-state.js";
-import { setSending } from "../composer/send-state.js";
+import { sending, setSending } from "../composer/send-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 
 export function receiptSurfaceForLocation() {
@@ -81,9 +81,10 @@ export function receiptNotice(record, message, error = false) {
     backend: record.payload?.backend, instanceId: record.payload?.instanceId }, operationScope: record.operationScope || record.recoveryScope,
     deviceId: record.deviceId, receiptSurface: record.receiptSurface }, message });
 }
-export function receiptActivityForThread(threadId) {
-  if (!threadId || !session) return { busy: false, stopping: false, sending: null };
-  const owner = receiptOwnerKey({ threadId });
+export function receiptActivityForPayload(payload) {
+  if (!payload || !session) return { busy: false, stopping: false, sending: null };
+  const owner = receiptOwnerKey(payload);
+  if (!owner) return { busy: false, stopping: false, sending: null };
   const scope = privateInputScope(session);
   const matched = [...activities].filter(token =>
     (!token.deviceId || token.deviceId === session.device.id)
@@ -96,23 +97,34 @@ export function receiptActivityForThread(threadId) {
     sending: matched.find(a => a.submission)?.submission || null
   };
 }
+export function receiptActivityForThread(threadId) {
+  if (!threadId) return { busy: false, stopping: false, sending: null };
+  return receiptActivityForPayload({ threadId });
+}
 export function syncReceiptActivity({ notifySide = true } = {}) {
   const prevBusy = busy;
   const prevStopping = stopping;
+  const prevSending = sending;
   const current = [...activities].filter(receiptInView);
   const nextBusy = current.some(a => a.kind !== "stop");
   const nextStopping = current.some(a => a.kind === "stop");
+  const nextSending = current.find(a => a.submission)?.submission || null;
   setBusy(nextBusy);
   setStopping(nextStopping);
-  setSending(current.find(a => a.submission)?.submission || null);
+  setSending(nextSending);
   syncReceiptNotices();
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
   // history-view.js 的消息操作栏同时依赖 !busy && !stopping；任意写活动锁从阻塞态收敛为可用态时统一通知主面板重绘，
   // 避免队列编辑、排序、定时撤回、慢回执同步或停止收尾后编辑按钮停留在隐藏态。
   if ((prevBusy && !nextBusy) || (prevStopping && !nextStopping)) {
-    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
     if (mainPane?.threadId && mainPane.state?.historyInitialized && !mainPane.state?.creating) {
       mainPane.scheduleMessages?.();
     }
+  }
+  // 同线程主/侧双开时，侧边面板发起、结束活动或跨面板提前释放 sendSyncSatisfied 也须通知主面板刷新输入区，
+  // 仅在 notifySide=true（非主面板自身 onBeforeComposerUpdate 同步）且主视图活动态实际变化时触发，避免冗余重绘与重入。
+  if (notifySide && (prevBusy !== nextBusy || prevStopping !== nextStopping || prevSending !== nextSending)) {
+    mainPane?.handleReceiptChanged?.();
   }
   if (notifySide && typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
 }

@@ -101,32 +101,145 @@ export function validGoalEditPayload(value) {
     && (operation !== "pause" || value.expectedStatus === "active")
     && (operation !== "resume" || ["paused", "blocked"].includes(value.expectedStatus));
 }
-export let goalEditPending = (() => {
+function normalizeStoredGoalEditRecord(value) {
+  return value && typeof value.id === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(value.id)
+    && typeof value.deviceId === "string" && validGoalEditPayload(value.payload)
+    && ["submitting", "pending", "unknown"].includes(value.state)
+    ? { ...value, state: value.state === "submitting" ? "unknown" : value.state } : null;
+}
+// 用户拍板（方案 B，2026-12-08）：目标编辑待确认回执、编辑草稿、查回执请求与轮询定时器全部按 threadId 独立 Map 隔离，
+// 彻底消除全局单槽互斥导致的跨会话目标按钮锁定或编辑弹窗冲突；同时兼容读取旧版单对象 sessionStorage 格式。
+export const goalEditPendings = (() => {
+  const map = new Map();
   try {
-    const value = JSON.parse(sessionStorage.getItem(goalEditStorageKey) || "null");
-    return value && typeof value.id === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(value.id)
-      && typeof value.deviceId === "string" && validGoalEditPayload(value.payload)
-      && ["submitting", "pending", "unknown"].includes(value.state)
-      ? { ...value, state: value.state === "submitting" ? "unknown" : value.state } : null;
-  } catch { return null; }
+    const raw = JSON.parse(sessionStorage.getItem(goalEditStorageKey) || "null");
+    const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    for (const item of list) {
+      const normalized = normalizeStoredGoalEditRecord(item);
+      if (normalized) map.set(normalized.payload.threadId, normalized);
+    }
+  } catch {}
+  return map;
 })();
-export function assignGoalEditPending(value) { return goalEditPending = value; }
+export const goalEditDrafts = new Map();
+export const goalEditReceiptRequests = new Map();
+export const goalEditPollTimers = new Map();
+export let goalEditPending = goalEditPendings.values().next().value || null;
 export let goalEditReceiptRequest = null, goalEditPollTimer = null, goalEditDraft = null;
-export function setGoalEditReceiptRequest(value) { return goalEditReceiptRequest = value; }
-export function setGoalEditPollTimer(value) { return goalEditPollTimer = value; }
-export function setGoalEditDraft(value) { return goalEditDraft = value; }
-export function setGoalEditPending(value, required = false) {
+function syncGoalEditCompatMirrors() {
+  const activeId = typeof readMainSessionState === "function" ? readMainSessionState().selectedId : null;
+  goalEditPending = (activeId && goalEditPendings.get(activeId)) || goalEditPendings.values().next().value || null;
+  goalEditDraft = (activeId && goalEditDrafts.get(activeId)) || goalEditDrafts.values().next().value || null;
+  goalEditReceiptRequest = (activeId && goalEditReceiptRequests.get(activeId)) || goalEditReceiptRequests.values().next().value || null;
+  goalEditPollTimer = (activeId && goalEditPollTimers.get(activeId)) || goalEditPollTimers.values().next().value || null;
+}
+export function goalEditPendingFor(threadId) {
+  if (!threadId) return null;
+  return goalEditPendings.get(threadId)
+    || (goalEditPending?.payload?.threadId === threadId ? goalEditPending : null);
+}
+export function goalEditDraftFor(threadId) {
+  if (!threadId) return null;
+  return goalEditDrafts.get(threadId)
+    || (goalEditDraft?.threadId === threadId ? goalEditDraft : null);
+}
+export function goalEditReceiptRequestFor(threadId) {
+  if (!threadId) return null;
+  return goalEditReceiptRequests.get(threadId) || null;
+}
+export function clearAllGoalEditState() {
+  for (const timer of goalEditPollTimers.values()) clearTimeout(timer);
+  goalEditPollTimers.clear();
+  goalEditReceiptRequests.clear();
+  goalEditPendings.clear();
+  goalEditDrafts.clear();
+  goalEditPending = null;
+  goalEditDraft = null;
+  goalEditReceiptRequest = null;
+  goalEditPollTimer = null;
+}
+export function assignGoalEditPending(value) {
+  if (!value) {
+    clearAllGoalEditState();
+    return null;
+  }
+  const threadId = value?.payload?.threadId;
+  if (threadId) goalEditPendings.set(threadId, value);
+  syncGoalEditCompatMirrors();
+  return value;
+}
+export function setGoalEditDraftFor(threadId, value) {
+  const targetId = threadId || value?.threadId || null;
+  if (targetId) {
+    if (value) goalEditDrafts.set(targetId, value);
+    else goalEditDrafts.delete(targetId);
+  }
+  syncGoalEditCompatMirrors();
+  return value || null;
+}
+export function setGoalEditDraft(value, threadId = null) {
+  const targetId = threadId || value?.threadId
+    || (typeof readMainSessionState === "function" ? readMainSessionState().selectedId : null);
+  return setGoalEditDraftFor(targetId, value);
+}
+export function setGoalEditReceiptRequestFor(threadId, value) {
+  if (threadId) {
+    if (value) goalEditReceiptRequests.set(threadId, value);
+    else goalEditReceiptRequests.delete(threadId);
+  }
+  syncGoalEditCompatMirrors();
+  return value || null;
+}
+export function setGoalEditReceiptRequest(value, threadId = null) {
+  const targetId = threadId || (typeof readMainSessionState === "function" ? readMainSessionState().selectedId : null);
+  return setGoalEditReceiptRequestFor(targetId, value);
+}
+export function setGoalEditPollTimerFor(threadId, value) {
+  if (threadId) {
+    if (goalEditPollTimers.has(threadId)) clearTimeout(goalEditPollTimers.get(threadId));
+    if (value != null) goalEditPollTimers.set(threadId, value);
+    else goalEditPollTimers.delete(threadId);
+  }
+  syncGoalEditCompatMirrors();
+  return value ?? null;
+}
+export function setGoalEditPollTimer(value, threadId = null) {
+  const targetId = threadId || (typeof readMainSessionState === "function" ? readMainSessionState().selectedId : null);
+  return setGoalEditPollTimerFor(targetId, value);
+}
+export function setGoalEditPendingFor(threadId, value, required = false) {
+  const targetId = threadId || value?.payload?.threadId || null;
+  if (!targetId) return null;
   if (value && !Number.isFinite(value.time)) value.time = Date.now();
+  const nextEntries = new Map(goalEditPendings);
+  if (value) nextEntries.set(targetId, value);
+  else nextEntries.delete(targetId);
   try {
-    if (value) sessionStorage.setItem(goalEditStorageKey, JSON.stringify(value));
+    if (nextEntries.size) sessionStorage.setItem(goalEditStorageKey, JSON.stringify([...nextEntries.values()]));
     else sessionStorage.removeItem(goalEditStorageKey);
   } catch {
     if (required) throw new Error("无法保存目标操作回执，操作未提交。请允许此网页使用浏览器会话存储。");
     notice("无法保存目标操作回执；请在本机核对目标状态。", true);
   }
-  clearTimeout(goalEditPollTimer);
-  goalEditPollTimer = null;
-  goalEditPending = value;
+  if (goalEditPollTimers.has(targetId)) {
+    clearTimeout(goalEditPollTimers.get(targetId));
+    goalEditPollTimers.delete(targetId);
+  }
+  const prevRecord = goalEditPendings.get(targetId);
+  // 清空或切换为不同 record.id 时同步清除该线程已作废的在途查回执 Promise，防止解锁后新提交的轮询被旧请求劫持；
+  // 同一 record.id 的状态推进（如 submitting -> pending -> unknown）保留在途查询。
+  if (!value || prevRecord?.id !== value.id) {
+    goalEditReceiptRequests.delete(targetId);
+  }
+  if (value) goalEditPendings.set(targetId, value);
+  else goalEditPendings.delete(targetId);
+  syncGoalEditCompatMirrors();
+  return value || null;
+}
+export function setGoalEditPending(value, required = false, threadId = null) {
+  const targetId = threadId || value?.payload?.threadId
+    || (typeof readMainSessionState === "function" ? readMainSessionState().selectedId : null);
+  return setGoalEditPendingFor(targetId, value, required);
 }
 export function goalEditBaseline(goal) {
   const objective = typeof goal?.objective === "string" ? goal.objective.trim() : "";

@@ -24,8 +24,9 @@ import { allReceipts, receiptForPayload } from "../conversation/receipt-registry
 import { savePending } from "../conversation/pending-store.js";
 import { persistGoalComposerRecoveries } from "../goal/composer.js";
 import {
-  goalComposerAction, goalComposerRecoveries, goalEditDraft, goalEditPending, goalRecordThreadId,
-  setGoalEditDraft, setGoalEditPending, stopGoalLiveTimer
+  goalComposerAction, goalComposerRecoveries, goalEditDraft, goalEditDraftFor, goalEditPending,
+  goalEditPendingFor, goalRecordThreadId, setGoalEditDraft, setGoalEditDraftFor,
+  setGoalEditPending, setGoalEditPendingFor, stopGoalLiveTimer
 } from "../goal/state.js";
 import { readMarkRequests } from "../messages/user-content.js";
 import { clearSentMessageDisplays } from "../queue/sent-display.js";
@@ -122,8 +123,19 @@ export function applyThreadDeletion(id, deviceId = session?.device.id) {
     if (draftDevice === deviceId && draftThread === id) questionDrafts.delete(entryKey);
   }
   try { sessionStorage.setItem("elves-question-receipts", JSON.stringify([...questionReplyReceipts.values()])); } catch {}
-  if (goalEditDraft?.threadId === id) { setGoalEditDraft(null); $("#goal-edit-dialog")?.close(); }
-  if (goalEditPending?.deviceId === deviceId && goalEditPending.payload.threadId === id) setGoalEditPending(null);
+  if (typeof goalEditDraftFor === "function" ? goalEditDraftFor(id) : goalEditDraft?.threadId === id) {
+    if (typeof setGoalEditDraftFor === "function") setGoalEditDraftFor(id, null);
+    else setGoalEditDraft(null);
+    const goalDialog = $("#goal-edit-dialog");
+    if (!goalDialog?.dataset?.threadId || goalDialog.dataset.threadId === id) goalDialog?.close();
+  }
+  const threadGoalPending = typeof goalEditPendingFor === "function"
+    ? goalEditPendingFor(id)
+    : (goalEditPending?.payload?.threadId === id ? goalEditPending : null);
+  if (threadGoalPending?.deviceId === deviceId) {
+    if (typeof setGoalEditPendingFor === "function") setGoalEditPendingFor(id, null);
+    else setGoalEditPending(null);
+  }
   for (const record of allReceipts()) if (record.deviceId === deviceId && (record.payload?.threadId === id
       || goalComposerAction(record.action, record.payload) && goalRecordThreadId(record) === id)) savePending(null, record);
   filterDeletedSidebar(sidebar);
@@ -140,7 +152,9 @@ export function threadDeletionConflict(id) {
   return readMainSessionState().selectedId === id && (busy || stopping) || sidebarBusy || !!receiptForPayload({ threadId: id })
     // 用户要求取回后的普通草稿不锁住删除；取回请求尚未完成及未知回执仍保留保护。
     || compactionLocked(id) || queuedEdits.get(id)?.state === "starting"
-    || goalEditPending?.deviceId === session?.device.id && goalEditPending.payload.threadId === id
+    || (typeof goalEditPendingFor === "function"
+      ? goalEditPendingFor(id)?.deviceId === session?.device.id
+      : goalEditPending?.deviceId === session?.device.id && goalEditPending.payload.threadId === id)
     || [...queuedActionBusy].some(key => key.startsWith(`${id}:`))
     || [...approvalReplies.values()].some(reply => reply.deviceId === session?.device.id && reply.threadId === id
       && ["submitting", "pending", "unknown"].includes(reply.state))

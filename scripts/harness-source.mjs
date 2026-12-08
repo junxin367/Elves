@@ -1047,7 +1047,7 @@ export async function loadHarnessAppSource(root = defaultRoot) {
     // 回执测试使用真实的按请求登记、输入锁和页面归属；同一 VM 只装配一次，两个 iframe 分属两个 VM。
     const scopeNames = ["receiptSurfaceForLocation", "receiptSurface", "receiptStorageKey", "goalReceiptStorageKey", "receiptBelongsHere", "receiptOwnerKey",
       "receiptInView", "captureReceiptOwner", "receiptNotice", "syncReceiptActivity", "syncReceiptNotices",
-      "beginReceiptActivity", "clearReceiptActivity", "receiptActivityForThread", "clearStoredReceipts"];
+      "beginReceiptActivity", "clearReceiptActivity", "receiptActivityForPayload", "receiptActivityForThread", "clearStoredReceipts"];
     const recordNames = ["allReceipts", "receiptById", "receiptForPayload", "reserveReceipt", "syncReceiptView", "syncReceiptSelection",
       "installReceipt", "removeReceipt", "retryReceipt", "stopReceiptChecks", "clearReceiptRegistry"];
     if ([...scopeNames, ...recordNames].some(n => new RegExp(`\\b${n}\\b`).test(code))) {

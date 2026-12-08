@@ -55675,3 +55675,869 @@ test("Harness 品牌 Logo 固定使用深色主版 elves-logo.svg，不随主题
   assert.equal(productLogoSrc("dark"), "/icons/elves-logo.svg");
   assert.equal(productLogoSrc(), "/icons/elves-logo.svg");
 });
+
+test("A 会话发送中时切换到其他已有会话或新建会话不串显示发送中且可正常使用，切回原会话恢复发送中保护", async () => {
+  const source = await loadHarnessAppSource();
+  const makeNode = (tag = "div") => {
+    const classes = new Set();
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      hidden: false,
+      disabled: false,
+      value: "",
+      textContent: "",
+      title: "",
+      placeholder: "",
+      dataset: {},
+      style: {},
+      children: [],
+      isConnected: true,
+      classList: {
+        add: (...names) => names.forEach(n => classes.add(n)),
+        remove: (...names) => names.forEach(n => classes.delete(n)),
+        toggle: (n, force) => (force === undefined ? (classes.has(n) ? (classes.delete(n), false) : (classes.add(n), true)) : (force ? (classes.add(n), true) : (classes.delete(n), false))),
+        contains: n => classes.has(n),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => (attrs.has(k) ? attrs.get(k) : null),
+      removeAttribute: k => attrs.delete(k),
+      replaceChildren(...nodes) { this.children = nodes; },
+      append(...nodes) { this.children.push(...nodes); },
+      closest: () => null,
+      contains: () => false,
+      querySelector: () => null,
+    };
+  };
+
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+
+  const sessionObj = {
+    device: { id: "dev-1", createdAtMs: 1 },
+    readOnly: false,
+    capabilities: {
+      queueSendRecovery: true,
+      promptOptimization: true,
+      projectlessCreation: true,
+      sessionPermissions: false,
+      fastMode: false,
+      serviceFastMode: false,
+      quotedReferences: true,
+    },
+  };
+
+  const form = makeNode("form");
+  const prompt = makeNode("div");
+  const sendBtn = makeNode("button");
+  const sendStatus = makeNode("span");
+  const optimizeBtn = makeNode("button");
+  const fastBtn = makeNode("button");
+  const modelBtn = makeNode("button");
+  const addBtn = makeNode("button");
+  const contextInfoBtn = makeNode("button");
+  const ownershipBanner = makeNode("div");
+  const ownershipRetryBtn = makeNode("button");
+  const ownershipReleaseBtn = makeNode("button");
+  const expiredBanner = makeNode("div");
+  const expiredTitle = makeNode("strong");
+  const expiredDesc = makeNode("span");
+  const pendingArea = makeNode("div");
+  const approvalArea = makeNode("div");
+  const attachmentNote = makeNode("small");
+  const quotesBar = makeNode("div");
+  const skillMenu = makeNode("div");
+  skillMenu.hidden = true;
+  const projectSelect = makeNode("button");
+  const backendSelect = makeNode("button");
+
+  const draftsMap = new Map();
+  const submittedDrafts = new WeakMap();
+  const mutatedCalls = [];
+  const notices = [];
+  let seq = 0;
+
+  const composerState = {
+    selectedSkills: [],
+    quotedReferences: [],
+    selectedGoal: null,
+    selectedScheduledAt: null,
+    blockedBy: "empty",
+    quoteConflictReason: "",
+    selectedModel: "",
+    selectedEffort: "",
+    modelChoiceVersion: 0,
+    sending: false,
+    sendingPayload: null,
+    sendingSubmission: null,
+    stopping: false,
+    compactingSubmit: false,
+  };
+
+  const paneState = {
+    threadId: "thread-a",
+    bindingEpoch: 1,
+    bindingToken: "tok-1",
+    creating: false,
+    thread: { id: "thread-a", backend: "codex", instanceId: "codex:local", status: { type: "idle" } },
+    turns: new Map(),
+    lifecycle: { availability: "ready" },
+    goalVersion: 0,
+    queueVersion: 0,
+    relatedView: null,
+  };
+
+  const pane = {
+    id: "main-test",
+    mode: "main",
+    primaryMain: true,
+    visible: true,
+    capabilities: { allowCreating: true, fixedThread: false, writable: true, allowEdit: false, queuedEdit: false },
+    state: paneState,
+    callbacks: {},
+    get threadId() { return paneState.threadId; },
+    get bindingEpoch() { return paneState.bindingEpoch; },
+    get bindingToken() { return paneState.bindingToken; },
+    get creating() { return paneState.creating; },
+    isActiveThread: () => false,
+    reloadThread: async () => {},
+    scheduleMessages: () => {},
+    syncTabState: () => {},
+    updateScrollControl: () => {},
+  };
+
+  const attachmentsDisabledLog = [];
+  let attachmentsDisabled = false;
+  const attachments = {
+    snapshot: () => [],
+    clear: () => {},
+    setAttachments: () => {},
+    isLoading: () => false,
+    hasAttachments: () => false,
+    localInputsPayload: () => [],
+    imagesPayload: () => [],
+    isConvertingStagedImages: () => false,
+    stagedImageConversionNote: () => "",
+    canInlineStagedImages: () => false,
+    inlineStagedImages: async () => {},
+    setDisabled: value => { attachmentsDisabled = Boolean(value); attachmentsDisabledLog.push(attachmentsDisabled); },
+  };
+
+  const ctx = rawVm.createContext({
+    console,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+    Promise,
+    Array,
+    Object,
+    Boolean,
+    Number,
+    String,
+    RegExp,
+    Error,
+    setTimeout,
+    clearTimeout,
+    matchMedia: () => ({ matches: false }),
+    document: {
+      hidden: false,
+      activeElement: null,
+      createTextNode: text => ({ nodeType: 3, textContent: String(text) }),
+    },
+    session: sessionObj,
+    connected: true,
+    busy: false,
+    stopping: false,
+    pageLeaving: false,
+    nativeConnectionVersion: 1,
+    pending: null,
+    creationBackend: "codex",
+    creationInstanceId: "codex:local",
+    creationProject: "proj-1",
+    setBusy: v => (ctx.busy = v),
+    setStopping: v => (ctx.stopping = v),
+    setPending: v => (ctx.pending = v),
+    privateInputScope: s => (s?.device?.id ? `scope:${s.device.id}` : ""),
+    readMainSessionState: () => ({
+      selectedId: paneState.threadId || null,
+      creating: paneState.creating,
+      selectionToken: paneState.bindingToken,
+      selectionVersion: paneState.bindingEpoch,
+      thread: paneState.thread,
+      turns: paneState.turns,
+    }),
+    getConversationPanesForThread: () => [],
+    getMainConversationPane: () => pane,
+    notifySidePanesReceiptChanged: () => {},
+    notice: (msg, isError) => notices.push({ msg, isError: Boolean(isError) }),
+    syncNoticeOwner: () => {},
+    randomId: () => `id-${++seq}`,
+    isAndroidContainer: () => false,
+    isTouchOnlyShortcutEnvironment: () => false,
+    isAppleTouchShortcutPlatform: () => false,
+    icon: name => makeNode(`icon-${name}`),
+    element: (tag, cls, text) => { const n = makeNode(tag); if (cls) n.classList.add(cls); if (text) n.textContent = text; return n; },
+    composerTooltips: { update: () => {} },
+    confirmAction: async () => true,
+    api: async () => ({}),
+    validateRemoteReceipt: r => r,
+    isCommandSkillPath: () => false,
+    recordDiagnostic: () => {},
+    permissionModeKnown: () => false,
+    applyQueuedSendResult: () => false,
+    loadModels: async () => [],
+    loadSidebar: async () => {},
+    mutate: (action, payload) => {
+      const d = deferred();
+      mutatedCalls.push({ action, payload, deferred: d });
+      return d.promise;
+    },
+    resolvePending: async () => {},
+    selectThread: async () => {},
+    selectCreatedThread: async () => {},
+    recoveryStore: { remove: async () => {} },
+    compactContextForThread: async () => {},
+    compactionInProgress: () => false,
+    compactionLocked: () => false,
+    compactionModelChoice: () => null,
+    compactionQueueSendReason: () => "",
+    currentCompaction: () => null,
+    clearThreadInlineError: () => {},
+    setThreadInlineError: () => {},
+    receiptById: () => null,
+    receiptForPayload: () => null,
+    retryReceipt: () => {},
+    isVersionedQueueSnapshot: () => false,
+    flushStreamPacer: () => {},
+    isRetryableTurnError: () => false,
+    antigravityUnsupportedGoalControl: () => "",
+    mainGoalComposerReason: () => "",
+    applyGoalComposerReceipt: async () => "completed",
+    goalComposerRecoveries: new Map(),
+    editingMessage: null,
+    messageCopyText: () => "",
+    isQueuedSendResult: () => false,
+    submitQueuedMessageEdit: async () => false,
+    confirmSendDisplay: () => {},
+    finishSendDisplay: () => {},
+    rememberSendDisplay: () => null,
+    editingQueuedMessage: null,
+    getPaneEditingQueuedMessage: () => null,
+    queuedEdits: new Map(),
+    queuedEditSubmittingAction: () => "",
+    isGoalSlashPrompt: () => false,
+    normalizeQuoteInput: v => v,
+    sameQuotesList: () => true,
+    antigravityCommandSupported: () => false,
+    claudeCommandSupported: () => false,
+    backendCapability: () => true,
+    claudeNativeQueue: () => false,
+    threadReadOnly: () => false,
+    threadReadOnlyMessage: () => "",
+    conversationInstanceId: () => "codex:local",
+    sessionInstanceEnabled: () => true,
+    currentThreadDisplay: () => null,
+    rememberThreadDisplay: () => {},
+    sharedSettingsState: { settings: { sendShortcut: "enter", sessionSendMode: "queue" } },
+    threadDeleted: () => false,
+    threadDeletionLocked: () => false,
+    classifyInlineSendFailure: () => ({ inline: false, message: "发送失败" }),
+    evaluateFastModePolicy: () => ({ modelSupported: false, supported: false, canDisable: false, enabled: false, reason: "" }),
+    externalHolderLabelFor: () => "",
+    isFastModelSupported: () => false,
+    isThreadOwnedElsewhere: () => false,
+    isThreadReleasableElsewhere: () => false,
+    maxScheduledAtMs: () => Date.now() + 86_400_000,
+    resolveTypedGoalPrefix: () => null,
+    sessionHasUnfinishedGoal: () => false,
+    shouldResetComposerModelChoice: () => false,
+    supportsSessionGoalComposer: () => false,
+    formatSendShortcutLabels: () => ({ sendKey: "Enter", sidePlaceholder: "", touchSidePlaceholder: "" }),
+    normalizeSendShortcut: v => v || "enter",
+    resolveEffectiveSessionSendMode: () => ({ preferred: "queue", effective: "idle", restricted: false, restrictedReason: "" }),
+    isSideThreadExpired: () => false,
+    codexCreationDefaultsState: null,
+    deleteDraft: key => draftsMap.delete(key),
+    failedInputRecoveries: new Map(),
+    inputDraftEmpty: d => !d?.text,
+    matchingDraft: (a, b) => (a?.text || "") === (b?.prompt || ""),
+    newDraftKey: (proj, backend, inst) => `$new:${backend}:${inst}:${proj || ""}`,
+    persistQueuedEditDraft: async () => {},
+    persistQueuedEdits: () => {},
+    persistSmallInputRecoveries: () => {},
+    recoveryGeneration: 1,
+    rememberQueuedMessageEdit: () => {},
+    scheduledMessageDrafts: new Map(),
+    storeDraft: (key, draft) => draftsMap.set(key, draft),
+    storedDraft: key => draftsMap.get(key) || { text: "", skills: [], attachments: [], quotes: [], goalMode: null, scheduledAtMs: null },
+    submittedDrafts,
+    composerInputContent: draft => ({ prompt: (draft.text || "").trim(), images: [], files: [], quotes: [], composerDraft: {} }),
+    tokenCount: n => String(n),
+    modelContext: () => ({ backend: "codex", instanceId: "codex:local" }),
+    modelForId: () => ({ model: "gpt-5", displayName: "GPT-5" }),
+    rememberRemoteFastPreference: () => {},
+    codexCreationDefaultsKey: () => "codex:local",
+    loadCodexCreationDefaults: async () => ({}),
+    newAntigravityPermissionMode: () => "default",
+    newChatPreferenceScope: () => "scope",
+    newClaudePermissionMode: () => "configured",
+    newCodexPermissionMode: () => "configured",
+    rememberedNewChatModel: () => null,
+    rememberedNewChatSettings: () => null,
+    draftPermissionChoices: new Map(),
+    instancePermissionCatalogs: new Map(),
+    modelDefaults: {},
+    modelLoadError: "",
+    modelSettingsVersion: 1,
+    models: [],
+    modelsLoadedAt: Date.now(),
+    modelsPromise: null,
+    remoteFastWrites: new Map(),
+    remoteFastWriting: null,
+    selectedDraftFast: false,
+    setRemoteFastState: () => {},
+    setRemoteFastWriting: () => {},
+    setSelectedDraftFast: () => {},
+    catalogUsable: () => true,
+    loadInstancePermissionCatalog: async () => {},
+    composerPrompt: text => String(text || "").trim(),
+    focusPromptEditor: () => true,
+    promptPlainText: el => String(el?.value || ""),
+    resizeEditorInput: () => {},
+    sameSkills: () => true,
+    syncSelectedSkillsFromPrompt: () => {},
+    writePromptContent: (el, text) => { el.value = String(text || ""); },
+    openPromptOptimizationSettings: async () => {},
+    cancelPromptOptimizationForScope: () => {},
+    clampPromptOptimizationSkills: (_t, s) => s || [],
+    normalizePromptOptimizationText: t => t,
+    promptOptimizationHosts: new Set(),
+    promptOptimizationScopeKey: (scope, key) => `${scope}:${key}`,
+    promptOptimizationSignature: text => String(text || ""),
+    promptOptimizations: new Map(),
+    prunePromptOptimizations: () => {},
+    registerPromptOptimizationHost: host => { ctx.promptOptimizationHosts.add(host); return () => ctx.promptOptimizationHosts.delete(host); },
+    reloadScheduledMessages: async () => {},
+    submitScheduledMessage: async () => ({}),
+    scheduledTimeLabel: () => "",
+    beginSendTiming: () => null,
+    relatedSessionView: null,
+    sideThreadExpired: () => false,
+    resolveSessionComposerMode: () => "form",
+    hasActiveApprovalRequests: () => false,
+    formatReasoningEffortLabel: v => v || "",
+    claudePendingSetting: () => null,
+    updateContextUsageFor: () => {},
+    getPromptPmView: () => null,
+    goalComposerPlaceholder: "目标…",
+    queueCapability: () => false,
+  });
+  ctx.globalThis = ctx;
+
+  // 载入真实 receipt-context.js、send-state.js、session-send-controller.js 及 session-composer.js 的核心渲染段
+  rawVm.runInContext(source.moduleText("features/composer/send-state.js"), ctx);
+  rawVm.runInContext(source.moduleText("features/conversation/receipt-context.js"), ctx);
+  rawVm.runInContext(source.moduleText("features/composer/session-send-controller.js"), ctx);
+
+  const composerPassCode = source.section("  function runUpdateSessionComposerPassBody({ followEnd = false } = {}) {", "  function handleSessionPromptInput(event) {");
+  rawVm.runInContext(`
+    const pane = _pane;
+    const capabilities = pane.capabilities;
+    const state = _state;
+    const attachments = _attachments;
+    const fixedThread = false;
+    const disposed = false;
+    const form = _dom.form;
+    const refs = _dom;
+    const prompt = _dom.prompt;
+    const sendBtn = _dom.sendBtn;
+    const sendStatus = _dom.sendStatus;
+    const optimizeBtn = _dom.optimizeBtn;
+    const fastBtn = _dom.fastBtn;
+    const modelBtn = _dom.modelBtn;
+    const addBtn = _dom.addBtn;
+    const contextInfoBtn = _dom.contextInfoBtn;
+    const ownershipBanner = _dom.ownershipBanner;
+    const ownershipRetryBtn = _dom.ownershipRetryBtn;
+    const ownershipReleaseBtn = _dom.ownershipReleaseBtn;
+    const expiredBanner = _dom.expiredBanner;
+    const expiredTitle = _dom.expiredTitle;
+    const expiredDesc = _dom.expiredDesc;
+    const pendingArea = _dom.pendingArea;
+    const approvalArea = _dom.approvalArea;
+    const attachmentNote = _dom.attachmentNote;
+    const quotesBar = _dom.quotesBar;
+    const skillMenu = _dom.skillMenu;
+    const projectSelect = _dom.projectSelect;
+    const backendSelect = _dom.backendSelect;
+    const permissionsBtn = null;
+    const getThreadId = () => pane.threadId || "";
+    const isCreating = () => capabilities.allowCreating === true && pane.creating === true;
+    const getOwnerScope = () => privateInputScope(session);
+    const getDraftKey = () => isCreating() ? newDraftKey(creationProject, activePaneBackend(), activePaneInstanceId()) : (getThreadId() || "");
+    const isDisposed = () => false;
+    const isScopeValid = () => true;
+    const isMissing = () => false;
+    const isPromptReadOnly = () => false;
+    const isReadOnly = () => !connected || isPromptReadOnly();
+    const activeThread = () => (getThreadId() && pane.state.thread?.id === getThreadId() ? pane.state.thread : null);
+    const activePaneBackend = () => (isCreating() ? creationBackend : (activeThread()?.backend || "codex"));
+    const activePaneInstanceId = () => (isCreating() ? creationInstanceId : (activeThread()?.instanceId || "codex:local"));
+    const effectiveModelId = () => "gpt-5";
+    const effectiveEffort = () => "medium";
+    const canTakeFocus = () => false;
+    const hasBackgroundTasksNow = () => false;
+    const withBackgroundTaskPlaceholder = text => text;
+    const activeEditingQueued = () => null;
+    const currentSendShortcutMode = () => "enter";
+    const currentSessionSendMode = () => "queue";
+    const syncQuotesBar = () => {};
+    const syncApprovalDockState = () => {};
+    const tryTransferFocus = () => {};
+    const menuController = {
+      syncAddMenuOptions: () => {},
+      renderSkillMenu: () => {},
+      closeOwnedOverlays: () => {},
+      refitMenus: () => {},
+    };
+    const auxController = {
+      renderGoalStatus: () => {},
+      renderQueueArea: () => {},
+      renderScheduledArea: () => {},
+      renderPendingArea: () => {},
+      renderApprovals: () => {},
+      syncMetricsPolling: () => {},
+    };
+    let sendController = null;
+    function updateComposer() { runUpdateSessionComposerPassBody(); }
+    sendController = createSessionSendController({
+      pane,
+      capabilities,
+      getThreadId,
+      isCreating,
+      getOwnerScope,
+      getDraftKey,
+      dom: { prompt, optimizeBtn, fastBtn, ownershipRetryBtn, ownershipReleaseBtn, permissionsBtn, projectSelect },
+      state,
+      attachments,
+      isDisposed,
+      isScopeValid,
+      isReadOnly,
+      activeThread,
+      activePaneBackend,
+      activePaneInstanceId,
+      effectiveModelId,
+      effectiveEffort,
+      canTakeFocus,
+      updateComposer,
+      renderPendingArea: () => {},
+      loadScheduledMessages: () => {},
+    });
+    ${composerPassCode}
+    globalThis.__harness = { sendController, updateComposer };
+  `, Object.assign(ctx, {
+    _pane: pane,
+    _state: composerState,
+    _attachments: attachments,
+    _dom: {
+      form, prompt, sendBtn, sendStatus, optimizeBtn, fastBtn, modelBtn, addBtn, contextInfoBtn,
+      ownershipBanner, ownershipRetryBtn, ownershipReleaseBtn, expiredBanner, expiredTitle, expiredDesc,
+      pendingArea, approvalArea, attachmentNote, quotesBar, skillMenu, projectSelect, backendSelect,
+    },
+  }));
+
+  const { sendController, updateComposer } = ctx.__harness;
+  const switchToThread = threadId => {
+    paneState.threadId = threadId;
+    paneState.creating = false;
+    paneState.bindingEpoch += 1;
+    paneState.bindingToken = `tok-${paneState.bindingEpoch}`;
+    paneState.thread = { id: threadId, backend: "codex", instanceId: "codex:local", status: { type: "idle" } };
+    sendController.onRebind({ expectDraftRestore: true });
+    ctx.syncReceiptActivity();
+    updateComposer();
+  };
+  const switchToNewChat = (projectId, { instanceId = "codex:local", backend = "codex" } = {}) => {
+    paneState.threadId = "";
+    paneState.creating = true;
+    paneState.bindingEpoch += 1;
+    paneState.bindingToken = `tok-${paneState.bindingEpoch}`;
+    paneState.thread = null;
+    ctx.creationProject = projectId;
+    ctx.creationInstanceId = instanceId;
+    ctx.creationBackend = backend;
+    projectSelect.value = projectId;
+    sendController.onRebind({ expectDraftRestore: true });
+    ctx.syncReceiptActivity();
+    updateComposer();
+  };
+
+  // 1) 会话 A 发起发送，请求保持在途
+  prompt.value = "会话 A 的消息";
+  updateComposer();
+  assert.equal(sendBtn.disabled, false);
+  const sendAPromise = sendController.sendMessage();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mutatedCalls.length, 1);
+  assert.equal(mutatedCalls[0].action, "send");
+  assert.equal(mutatedCalls[0].payload.threadId, "thread-a");
+  assert.equal(sendStatus.textContent, "发送中…");
+  assert.equal(sendBtn.dataset.action, "sending");
+  assert.equal(sendBtn.disabled, true);
+  assert.equal(composerState.blockedBy, "busy");
+
+  // 2) A 发送中时切换到已有会话 B：B 不显示发送中且可正常输入并独立发送
+  switchToThread("thread-b");
+  assert.equal(composerState.sending, false, "切换会话后主面板残留 state.sending 必须立即清除");
+  assert.equal(sendStatus.textContent, "", "已有会话 B 不得误显示“发送中…”");
+  assert.equal(sendBtn.dataset.action, "send", "已有会话 B 按钮不得停留在发送中加载态");
+  assert.equal(attachmentsDisabled, false, "已有会话 B 附件区不得被会话 A 的发送态锁死");
+  prompt.value = "会话 B 的独立消息";
+  updateComposer();
+  assert.equal(sendBtn.disabled, false, "已有会话 B 有输入时发送按钮必须可用");
+  assert.equal(composerState.blockedBy, "ready");
+  const sendBPromise = sendController.sendMessage();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mutatedCalls.length, 2, "已有会话 B 必须能并发发起独立发送");
+  assert.equal(mutatedCalls[1].payload.threadId, "thread-b");
+  assert.equal(sendStatus.textContent, "发送中…");
+
+  // 3) A、B 均发送中时进入新建会话（proj-1）：新建会话不显示发送中且可正常切换实例和发送
+  switchToNewChat("proj-1");
+  assert.equal(composerState.sending, false);
+  assert.equal(sendStatus.textContent, "", "新建会话不得误显示“发送中…”");
+  assert.equal(sendBtn.dataset.action, "send");
+  assert.equal(backendSelect.disabled, false, "新建会话的实例选择不得被其他会话的发送态禁用");
+  prompt.value = "新建会话 proj-1 首条消息";
+  updateComposer();
+  assert.equal(sendBtn.disabled, false, "新建会话必须可正常发送");
+  assert.equal(composerState.blockedBy, "ready");
+  const sendNew1Promise = sendController.sendMessage();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(mutatedCalls.length, 3, "新建会话 proj-1 必须能独立发起创建请求");
+  assert.equal(mutatedCalls[2].action, "create");
+  assert.equal(mutatedCalls[2].payload.projectId, "proj-1");
+  assert.equal(sendStatus.textContent, "发送中…");
+
+  // 4) 新建会话 proj-1 发送中时切到 proj-2 新建会话：proj-2 不显示发送中且可正常使用
+  switchToNewChat("proj-2");
+  assert.equal(sendStatus.textContent, "", "切换到其他项目新建会话不得串显示发送中");
+  assert.equal(sendBtn.dataset.action, "send");
+  assert.equal(backendSelect.disabled, false);
+  prompt.value = "新建会话 proj-2 首条消息";
+  updateComposer();
+  assert.equal(sendBtn.disabled, false);
+  assert.equal(composerState.blockedBy, "ready");
+
+  // 5) 切回仍在发送中的新建会话 proj-1：由归属活动恢复“发送中…”且拦截重复提交
+  switchToNewChat("proj-1");
+  assert.equal(sendStatus.textContent, "发送中…", "切回仍在发送中的同一新建会话应恢复“发送中…”");
+  assert.equal(sendBtn.dataset.action, "sending");
+  assert.equal(sendBtn.disabled, true);
+  assert.equal(composerState.blockedBy, "busy");
+  prompt.value = "重复点击测试";
+  await sendController.sendMessage();
+  assert.equal(mutatedCalls.length, 3, "切回仍在发送中的同一新建会话不得重复发送");
+
+  // 6) 切回仍在发送中的已有会话 A：由 receiptActivityForThread 恢复“发送中…”且拦截重复提交
+  switchToThread("thread-a");
+  assert.equal(sendStatus.textContent, "发送中…", "切回仍在发送中的已有会话 A 应恢复“发送中…”");
+  assert.equal(sendBtn.dataset.action, "sending");
+  assert.equal(sendBtn.disabled, true);
+  assert.equal(composerState.blockedBy, "busy");
+  prompt.value = "A 重复提交测试";
+  await sendController.sendMessage();
+  assert.equal(mutatedCalls.length, 3, "切回仍在发送中的会话 A 不得重复提交");
+
+  // 7) 仅结束会话 A：A 立即恢复可用，切到会话 B 仍正确显示“发送中…”，直到 B 结束才释放
+  mutatedCalls[0].deferred.resolve({ ok: true, threadId: "thread-a", deliveryState: "accepted" });
+  await sendAPromise;
+  prompt.value = "A 发送完成后的下一条";
+  updateComposer();
+  assert.equal(sendStatus.textContent, "", "会话 A 完成后应立即解除“发送中…”");
+  assert.equal(sendBtn.dataset.action, "send");
+  assert.equal(sendBtn.disabled, false);
+
+  switchToThread("thread-b");
+  assert.equal(sendStatus.textContent, "发送中…", "会话 A 完成不得误清仍在发送中的会话 B");
+  assert.equal(sendBtn.dataset.action, "sending");
+  assert.equal(sendBtn.disabled, true);
+
+  mutatedCalls[1].deferred.resolve({ ok: true, threadId: "thread-b", deliveryState: "accepted" });
+  mutatedCalls[2].deferred.resolve({ ok: true, threadId: "thread-new-1", deliveryState: "accepted" });
+  await Promise.all([sendBPromise, sendNew1Promise]);
+  prompt.value = "B 发送完成后的下一条";
+  updateComposer();
+  assert.equal(sendStatus.textContent, "");
+  assert.equal(sendBtn.disabled, false);
+
+  // 8) 新建会话慢回执（pending / agySending）切走再切回：不因 bindingToken 变化丢失“发送中…”与加载图标
+  const slowCreateReceipt = {
+    id: "rcpt-slow-create",
+    action: "create",
+    receiptState: "pending",
+    agySending: true,
+    deviceId: "dev-1",
+    operationScope: "scope:dev-1",
+    selectionToken: "tok-old-stale",
+    payload: { backend: "codex", instanceId: "codex:local", projectId: "proj-1", prompt: "慢创建" },
+  };
+  ctx.receiptForPayload = query => (
+    ctx.receiptOwnerKey(query) === ctx.receiptOwnerKey(slowCreateReceipt.payload) ? slowCreateReceipt : null
+  );
+  switchToNewChat("proj-1");
+  assert.equal(sendController.isReceiptSending(false), true, "切回同一新建页后慢回执应仍由归属键识别为发送中");
+  assert.equal(sendStatus.textContent, "发送中…");
+  assert.equal(sendBtn.dataset.action, "sending");
+  assert.equal(sendBtn.disabled, true);
+  switchToNewChat("proj-2");
+  assert.equal(sendController.isReceiptSending(false), false, "其他项目新建页不得命中 proj-1 的慢回执");
+  assert.equal(sendStatus.textContent, "");
+  assert.equal(sendBtn.dataset.action, "send");
+  ctx.receiptForPayload = () => null;
+
+  // 9) 切走后再切回同一新建页 P1 等待完成，创建成功后仍自动调用 selectCreatedThread 跳入新线程；停在别处则不强切
+  const selectedCreated = [];
+  ctx.selectCreatedThread = async nextId => { selectedCreated.push(nextId); };
+  switchToNewChat("proj-1");
+  prompt.value = "切走切回后等待跳转";
+  updateComposer();
+  const returnCreatePromise = sendController.sendMessage();
+  await new Promise(resolve => setImmediate(resolve));
+  const createCallIdx = mutatedCalls.length - 1;
+  switchToThread("thread-b");
+  switchToNewChat("proj-1");
+  mutatedCalls[createCallIdx].deferred.resolve({ ok: true, threadId: "thread-created-after-return", deliveryState: "accepted" });
+  await returnCreatePromise;
+  assert.deepEqual(selectedCreated, ["thread-created-after-return"], "切回同一新建目标等待完成时应自动跳入新创建会话");
+
+  // 10) 同线程活动变化通知主面板 handleReceiptChanged，且 sendSyncSatisfied 在 onBeforeComposerUpdate 前释放
+  let mainReceiptNotifyCount = 0;
+  pane.handleReceiptChanged = () => { mainReceiptNotifyCount += 1; };
+  switchToThread("thread-a");
+  const prevNotify = mainReceiptNotifyCount;
+  const finishSideActivity = ctx.beginReceiptActivity({ threadId: "thread-a" }, "send", {
+    payload: { threadId: "thread-a" },
+    phase: "syncing",
+    threadId: "thread-a",
+    turnId: "t-sync",
+    release: () => finishSideActivity(),
+  });
+  assert.ok(mainReceiptNotifyCount > prevNotify, "共享线程新增活动时应通知主面板刷新输入区");
+  let busySeenInBeforeHook = null;
+  pane.callbacks.onBeforeComposerUpdate = () => { busySeenInBeforeHook = ctx.busy; };
+  paneState.turns.set("t-sync", { id: "t-sync", status: "inProgress", items: [{ id: "r1", type: "reasoning", summary: ["思考"] }] });
+  updateComposer();
+  assert.equal(busySeenInBeforeHook, false, "sendSyncSatisfied 应在 onBeforeComposerUpdate 前先释放活动锁，保证当帧全部控件解锁一致");
+  pane.callbacks.onBeforeComposerUpdate = null;
+
+  // 11) 静态与模块契约：new-chat 切目标同步回执、hasQueuedActionBusyForThread 按线程隔离、releaseSending 先清局部态再注销活动、removeReceipt 清除时通知主面板
+  const newChatText = source.moduleText("features/composer/new-chat.js");
+  assert.match(newChatText, /changeCreationProject[\s\S]*?bumpBinding\?\.\(\);[\s\S]*?syncReceiptSelection\(\);/);
+  assert.match(newChatText, /setCreationBackend[\s\S]*?bumpBinding\?\.\(\);[\s\S]*?syncReceiptSelection\(\);/);
+  const queueBusyCtx = rawVm.createContext({ Set });
+  const { queuedActionBusy, hasQueuedActionBusyForThread } = rawVm.runInContext(
+    `(() => {\n${source.section("const queuedActionBusy = new Set();", "const sameQueueOrder =")}\nreturn { queuedActionBusy, hasQueuedActionBusyForThread };\n})()`,
+    queueBusyCtx
+  );
+  queuedActionBusy.add("thread-a:msg-1");
+  assert.equal(hasQueuedActionBusyForThread("thread-a"), true);
+  assert.equal(hasQueuedActionBusyForThread("thread-b"), false);
+  queuedActionBusy.clear();
+  assert.equal(hasQueuedActionBusyForThread("thread-a"), false);
+
+  // 12) releaseSending 先清 state.sending 再 finishActivity：主面板在 handleReceiptChanged 同步回调中不再看到半更新态
+  switchToThread("thread-a");
+  let sendingInsideNotify = null;
+  pane.handleReceiptChanged = () => {
+    sendingInsideNotify = composerState.sending;
+    updateComposer();
+  };
+  prompt.value = "检验释放顺序";
+  updateComposer();
+  const orderCheckPromise = sendController.sendMessage();
+  await new Promise(resolve => setImmediate(resolve));
+  const orderIdx = mutatedCalls.length - 1;
+  assert.equal(sendingInsideNotify, true, "发起发送通知主面板时 state.sending 应已同步为 true");
+  mutatedCalls[orderIdx].deferred.resolve({ ok: true, threadId: "thread-a", deliveryState: "accepted" });
+  await orderCheckPromise;
+  assert.equal(sendingInsideNotify, false, "释放发送通知主面板时 state.sending 必须已先清为 false");
+  assert.equal(sendStatus.textContent, "");
+
+  // 13) removeReceipt 清除待确认回执时同步通知主面板 handleReceiptChanged（避免双开时主面板卡在 pending-receipt）
+  let removeNotifyCount = 0;
+  const regCtx = rawVm.createContext({
+    Map, Set, JSON, setTimeout, clearTimeout,
+    session: sessionObj,
+    pending: null,
+    setPending: v => { regCtx.pending = v; },
+    privateInputScope: s => (s?.device?.id ? `scope:${s.device.id}` : ""),
+    receiptInView: r => r?.payload?.threadId === "thread-a",
+    receiptOwnerKey: p => (p?.threadId ? `t:${p.threadId}` : null),
+    syncReceiptActivity: () => {},
+    getMainConversationPane: () => ({
+      threadId: "thread-a",
+      state: { historyInitialized: true, creating: false },
+      scheduleMessages: () => {},
+      handleReceiptChanged: () => { removeNotifyCount += 1; },
+    }),
+    notifySidePanesReceiptChanged: () => {},
+  });
+  const reg = rawVm.runInContext(
+    `(() => {\n${source.moduleText("features/conversation/receipt-registry.js")}\nreturn { installReceipt, removeReceipt };\n})()`,
+    regCtx
+  );
+  const mockRec = { id: "rec-clear-1", deviceId: "dev-1", operationScope: "scope:dev-1", payload: { threadId: "thread-a" } };
+  reg.installReceipt(mockRec);
+  const notifyBeforeRemove = removeNotifyCount;
+  reg.removeReceipt(mockRec);
+  assert.equal(removeNotifyCount, notifyBeforeRemove + 1, "removeReceipt 清空 pending 后必须通知主面板刷新输入区");
+
+  // 14) 方案 B：goalEditPendings / goalEditDrafts 按 threadId Map 隔离，A 保留目标编辑草稿且 B 存在在途目标回执时双方完全独立无死按钮
+  const goalStorage = new Map();
+  const goalSessionStorage = {
+    getItem: key => (goalStorage.has(key) ? goalStorage.get(key) : null),
+    setItem: (key, val) => goalStorage.set(key, String(val)),
+    removeItem: key => goalStorage.delete(key),
+  };
+  const goalThreads = {
+    "thread-a": { id: "thread-a", goal: { objective: "目标 A 原文", status: "active", createdAt: 100 } },
+    "thread-b": { id: "thread-b", goal: { objective: "目标 B 原文", status: "active", createdAt: 200 } },
+  };
+  let activeGoalThreadId = "thread-a";
+  const goalApiCalls = [];
+  const goalNotices = [];
+  const goalCtx = rawVm.createContext({
+    Map, Set, Array, Object, Boolean, Number, String, JSON, Date, Math, RegExp, Error, Promise, TextEncoder,
+    setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
+    window: { innerWidth: 1280, innerHeight: 800 },
+    document: { hidden: false },
+    sessionStorage: goalSessionStorage,
+    session: sessionObj,
+    connected: true,
+    pageLeaving: false,
+    $: () => null,
+    notice: (msg, err) => goalNotices.push({ msg, err: Boolean(err) }),
+    receiptNotice: (_rec, msg, err) => goalNotices.push({ msg, err: Boolean(err) }),
+    confirmAction: async () => true,
+    reloadThread: async () => {},
+    canMainPaneTakeFocus: () => false,
+    getMainPaneRef: () => null,
+    getConversationPanesForThread: () => [],
+    readMainSessionState: () => ({ selectedId: activeGoalThreadId, thread: goalThreads[activeGoalThreadId] || null }),
+    currentThreadDisplay: () => goalThreads[activeGoalThreadId] || null,
+    isAntigravity: () => false,
+    isClaude: () => false,
+    threadReadOnly: () => false,
+    randomId: () => `goal-req-${goalApiCalls.length + 1}`,
+    pendingFeedbackReady: rec => rec?.state === "unknown",
+    operationErrorState: () => "unknown",
+    receiptResultState: r => r?.state || "unknown",
+    formatDuration: () => "1s",
+    formatExactTokenCount: () => "0",
+    formatTokenCount: () => "0",
+    SLASH_COMMAND_ALIASES: {},
+    scoreSlashCandidate: () => 0,
+    createButton: () => makeNode("button"),
+    createModalDialog: () => ({ dialog: makeNode("dialog"), title: makeNode("h2"), body: makeNode("div"), foot: makeNode("div"), open: () => {} }),
+    createTextarea: () => makeNode("textarea"),
+    button: () => makeNode("button"),
+    element: (tag, cls, text) => { const n = makeNode(tag); if (cls) n.classList.add(cls); if (text) n.textContent = text; return n; },
+    icon: name => makeNode(`icon-${name}`),
+    api: (path, payload, id) => {
+      const d = deferred();
+      goalApiCalls.push({ path, payload, id, deferred: d });
+      return d.promise;
+    },
+  });
+  rawVm.runInContext(source.moduleText("features/goal/state.js"), goalCtx);
+  rawVm.runInContext(source.moduleText("features/goal/status.js"), goalCtx);
+
+  // 会话 A 打开编辑保留草稿 -> 切到会话 B 发起暂停（在途 pending）-> 切回会话 A 独立提交编辑并互不覆盖
+  goalCtx.setGoalEditDraftFor("thread-a", {
+    threadId: "thread-a",
+    baseline: { objective: "目标 A 原文", status: "active", createdAt: 100 },
+    objective: "目标 A 修改后",
+  });
+  activeGoalThreadId = "thread-b";
+  const pauseBPromise = goalCtx.changeGoalState("pause", goalThreads["thread-b"].goal);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(goalApiCalls.length, 1, "会话 A 保留未提交草稿不得阻塞会话 B 发起暂停目标");
+  assert.equal(goalApiCalls[0].payload.threadId, "thread-b");
+  assert.ok(goalCtx.goalEditPendingFor("thread-b"), "会话 B 应拥有独立 goalEditPending");
+  assert.equal(goalCtx.goalEditPendingFor("thread-a"), null, "会话 B 的目标操作不得污染会话 A");
+
+  activeGoalThreadId = "thread-a";
+  const saveAPromise = goalCtx.submitGoalEdit();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(goalApiCalls.length, 2, "会话 B 存在在途 goalEditPending 时，会话 A 仍应独立提交目标编辑而非静默失效");
+  assert.equal(goalApiCalls[1].payload.threadId, "thread-a");
+  assert.equal(goalApiCalls[1].payload.objective, "目标 A 修改后");
+  assert.ok(goalCtx.goalEditPendingFor("thread-a") && goalCtx.goalEditPendingFor("thread-b"),
+    "两个会话的待确认目标回执应同时持久化共存，互不覆盖");
+  const persistedGoalPendings = JSON.parse(goalStorage.get("elves-goal-edit-pending") || "[]");
+  assert.equal(persistedGoalPendings.length, 2, "sessionStorage 应持久化两条按线程隔离的目标回执");
+
+  // 会话 A 完成不影响会话 B 的待确认回执
+  goalApiCalls[1].deferred.resolve({
+    requestId: goalApiCalls[1].id,
+    state: "completed",
+    result: { threadId: "thread-a", goal: { objective: "目标 A 修改后", status: "active", createdAt: 100 } },
+  });
+  await saveAPromise;
+  assert.equal(goalCtx.goalEditPendingFor("thread-a"), null);
+  assert.equal(goalCtx.goalEditDraftFor("thread-a"), null);
+  assert.ok(goalCtx.goalEditPendingFor("thread-b"), "会话 A 结案不得误清会话 B 的在途目标回执");
+
+  // 会话 B 结案
+  goalApiCalls[0].deferred.resolve({
+    requestId: goalApiCalls[0].id,
+    state: "completed",
+    result: { threadId: "thread-b", goal: { objective: "目标 B 原文", status: "paused", createdAt: 200 } },
+  });
+  await pauseBPromise;
+  assert.equal(goalCtx.goalEditPendingFor("thread-b"), null);
+  assert.equal(goalStorage.has("elves-goal-edit-pending"), false);
+
+  // 15) 查回执在途 -> 解锁 -> 立即新提交进入 pending：新回执查询不得被旧在途查回执短路劫持
+  const rec1 = {
+    id: "goal-old-1",
+    deviceId: sessionObj.device.id,
+    state: "unknown",
+    payload: {
+      threadId: "thread-a",
+      operation: "pause",
+      objective: "目标 A 修改后",
+      expectedCreatedAt: 100,
+      expectedObjective: "目标 A 修改后",
+      expectedStatus: "active",
+    },
+  };
+  goalCtx.setGoalEditPendingFor("thread-a", rec1);
+  const oldPollPromise = goalCtx.resolveGoalEditReceipt("thread-a");
+  const oldPollIdx = goalApiCalls.length - 1;
+  assert.equal(goalApiCalls[oldPollIdx].path, "/api/receipts/goal-old-1");
+  // 在旧查回执尚在途时解锁并立即写入新 pending 记录
+  goalCtx.setGoalEditPendingFor("thread-a", null);
+  assert.equal(goalCtx.goalEditReceiptRequestFor("thread-a"), null, "清空 pending 时须同步清理作废的在途查回执请求");
+  const rec2 = { ...rec1, id: "goal-new-2", state: "pending" };
+  goalCtx.setGoalEditPendingFor("thread-a", rec2);
+  const newPollPromise = goalCtx.resolveGoalEditReceipt("thread-a");
+  const newPollIdx = goalApiCalls.length - 1;
+  assert.equal(goalApiCalls[newPollIdx].path, "/api/receipts/goal-new-2", "新回执必须发出自身查询而非复用已作废的旧查回执 Promise");
+  goalApiCalls[oldPollIdx].deferred.resolve({ requestId: "goal-old-1", state: "completed", result: {} });
+  goalApiCalls[newPollIdx].deferred.resolve({
+    requestId: "goal-new-2",
+    state: "completed",
+    result: { threadId: "thread-a", goal: { objective: "目标 A 修改后", status: "paused", createdAt: 100 } },
+  });
+  await Promise.all([oldPollPromise, newPollPromise]);
+  assert.equal(goalCtx.goalEditPendingFor("thread-a"), null);
+});

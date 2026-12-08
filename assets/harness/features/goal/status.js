@@ -15,51 +15,55 @@ import { randomId } from "../../core/util.js";
 import { api, operationErrorState, receiptResultState } from "../api.js";
 import { pendingFeedbackReady } from "../composer/send-state.js";
 import {
-  editableGoalStatuses, fitGoalEditor, goalEditBaseline, goalEditDraft, goalEditPending,
-  goalEditPollTimer, goalEditReceiptRequest, goalStatusView, sameGoalEditBaseline,
-  setGoalEditDraft, setGoalEditPending, setGoalEditPollTimer, setGoalEditReceiptRequest,
+  editableGoalStatuses, fitGoalEditor, goalEditBaseline, goalEditDraftFor, goalEditPendingFor,
+  goalEditReceiptRequestFor, goalStatusView, sameGoalEditBaseline,
+  setGoalEditDraftFor, setGoalEditPendingFor, setGoalEditPollTimerFor, setGoalEditReceiptRequestFor,
   stopGoalLiveTimer, updateGoalLiveView, validGoalEditPayload
 } from "./state.js";
 import { isClaude, threadReadOnly } from "../session/capabilities.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { receiptNotice } from "../conversation/receipt-context.js";
 
-function scheduleGoalEditReceipt() {
-  clearTimeout(goalEditPollTimer);
-  const record = goalEditPending;
+function scheduleGoalEditReceipt(threadId = readMainSessionState().selectedId) {
+  if (!threadId) return;
+  setGoalEditPollTimerFor(threadId, null);
+  const record = goalEditPendingFor(threadId);
   if (record?.state !== "pending") return;
-  setGoalEditPollTimer(setTimeout(() => {
-    if (goalEditPending?.id !== record.id) return;
-    void resolveGoalEditReceipt().catch(error => {
+  setGoalEditPollTimerFor(threadId, setTimeout(() => {
+    setGoalEditPollTimerFor(threadId, null);
+    if (goalEditPendingFor(threadId)?.id !== record.id) return;
+    void resolveGoalEditReceipt(threadId).catch(error => {
       if (error.operationState === "failed") {
         receiptNotice(record, error.message, true);
         return;
       }
-      if (goalEditPending?.id !== record.id) return;
-      setGoalEditPending({ ...goalEditPending, state: "unknown" });
+      const current = goalEditPendingFor(threadId);
+      if (current?.id !== record.id) return;
+      setGoalEditPendingFor(threadId, { ...current, state: "unknown" });
       renderGoalStatus();
     });
   }, 2000));
 }
 async function applyGoalEditReceipt(record, receipt, { pane = null } = {}) {
-  if (goalEditPending?.id !== record.id || record.deviceId !== session?.device.id) return "stale";
+  const threadId = record?.payload?.threadId;
+  if (!threadId || goalEditPendingFor(threadId)?.id !== record.id || record.deviceId !== session?.device.id) return "stale";
   receipt = { ...receipt, state: receiptResultState(receipt) };
   if (receipt.state === "pending") {
-    setGoalEditPending({ ...record, state: "pending" });
-    scheduleGoalEditReceipt();
+    setGoalEditPendingFor(threadId, { ...record, state: "pending" });
+    scheduleGoalEditReceipt(threadId);
     renderGoalStatus();
     return "pending";
   }
   if (receipt.state === "unknown") {
-    setGoalEditPending({ ...record, state: "unknown" });
+    setGoalEditPendingFor(threadId, { ...record, state: "unknown" });
     renderGoalStatus();
     return "unknown";
   }
-  setGoalEditPending(null);
+  setGoalEditPendingFor(threadId, null);
   if (receipt.state === "failed") {
     const error = Object.assign(new Error(receipt.result?.message || "原生目标更新未完成"),
       { code: receipt.result?.code || 503, operationState: "failed" });
-    if (error.code === 409 && readMainSessionState().selectedId === record.payload.threadId) {
+    if (error.code === 409 && readMainSessionState().selectedId === threadId) {
       await reloadThread().catch(() => {});
     }
     renderGoalStatus();
@@ -71,10 +75,10 @@ async function applyGoalEditReceipt(record, receipt, { pane = null } = {}) {
   }
   if (receipt.result?.backend === "claude" && receipt.result?.ok === true
       && receipt.result?.nativeCommand?.name === "goal"
-      && receipt.result.threadId === record.payload.threadId) {
-    setGoalEditDraft(null);
+      && receipt.result.threadId === threadId) {
+    setGoalEditDraftFor(threadId, null);
     renderGoalStatus();
-    if (readMainSessionState().selectedId === record.payload.threadId) await reloadThread();
+    if (readMainSessionState().selectedId === threadId) await reloadThread();
     return "completed";
   }
   const operation = record.payload.operation ?? "edit";
@@ -82,12 +86,12 @@ async function applyGoalEditReceipt(record, receipt, { pane = null } = {}) {
   const updatedBaseline = goalEditBaseline(updated);
   const expectedStatus = operation === "pause" ? "paused"
     : operation === "resume" ? "active" : record.payload.expectedStatus;
-  if (receipt.result?.threadId !== record.payload.threadId
+  if (receipt.result?.threadId !== threadId
       || (operation === "delete" ? updated !== null
         : !updatedBaseline || updatedBaseline.createdAt !== record.payload.expectedCreatedAt
           || updatedBaseline.objective !== record.payload.objective
           || updatedBaseline.status !== expectedStatus)) {
-    setGoalEditPending({ ...record, state: "unknown" });
+    setGoalEditPendingFor(threadId, { ...record, state: "unknown" });
     renderGoalStatus();
     throw new Error("目标操作回执内容无效。不会重复提交，请在桌面核对");
   }
@@ -99,52 +103,59 @@ async function applyGoalEditReceipt(record, receipt, { pane = null } = {}) {
   const targetPanes = pane
     ? [pane]
     : (typeof getConversationPanesForThread === "function"
-      ? getConversationPanesForThread(record.payload.threadId, { includeMain: true }) : []);
+      ? getConversationPanesForThread(threadId, { includeMain: true }) : []);
   // 先统一校验各面板基线，再以 broadcast: false 逐一更新，避免第 1 个面板广播提前改写第 2 个面板的 thread.goal 导致基线误拒。
   const matchingPanes = targetPanes.filter(targetPane =>
-    targetPane?.state?.thread?.id === record.payload.threadId
+    targetPane?.state?.thread?.id === threadId
     && sameGoalEditBaseline(targetPane.state.thread.goal, expectedBaseline)
   );
   for (const targetPane of matchingPanes) {
     targetPane.applyGoalUpdate?.(updated, {
-      threadId: record.payload.threadId,
+      threadId,
       matchBaseline: null,
       render: !targetPane.primaryMain,
       broadcast: false
     });
   }
-  if (goalEditDraft?.threadId === record.payload.threadId) setGoalEditDraft(null);
+  setGoalEditDraftFor(threadId, null);
   renderGoalStatus();
-  if (operation === "edit") notice("目标已更新");
+  if (operation === "edit") receiptNotice(record, "目标已更新");
   return "completed";
 }
-async function resolveGoalEditReceipt() {
-  const record = goalEditPending;
-  if (!record || !session || goalEditReceiptRequest) return goalEditReceiptRequest;
+async function resolveGoalEditReceipt(threadId = readMainSessionState().selectedId) {
+  const record = goalEditPendingFor(threadId);
+  const inFlight = goalEditReceiptRequestFor(threadId);
+  if (!record || !session) return null;
+  if (inFlight && (!inFlight._recordId || inFlight._recordId === record.id)) return inFlight;
   if (record.deviceId !== session.device.id) {
     renderGoalStatus();
     notice("目标操作回执属于旧设备授权。请在桌面核对后解除锁定。", true);
     return null;
   }
-  setGoalEditReceiptRequest((async () => {
+  const request = (async () => {
     try {
       return await applyGoalEditReceipt(record, await api(`/api/receipts/${record.id}`));
     } catch (error) {
-      if (goalEditPending?.id !== record.id) throw error;
+      if (goalEditPendingFor(threadId)?.id !== record.id) throw error;
       if (error.code === 404) {
-        setGoalEditPending({ ...record, state: "unknown" });
+        setGoalEditPendingFor(threadId, { ...record, state: "unknown" });
         renderGoalStatus();
-      } else if (record.state === "pending") scheduleGoalEditReceipt();
+      } else if (record.state === "pending") scheduleGoalEditReceipt(threadId);
       throw error;
-    } finally { setGoalEditReceiptRequest(null); }
-  })());
-  return goalEditReceiptRequest;
+    } finally {
+      if (goalEditReceiptRequestFor(threadId) === request) setGoalEditReceiptRequestFor(threadId, null);
+    }
+  })();
+  request._recordId = record.id;
+  setGoalEditReceiptRequestFor(threadId, request);
+  return request;
 }
 function beginGoalEdit(goal) {
   // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 仅当轮只读展示，禁止编辑。
   if (goal?.source === "antigravity") return;
-  if (threadReadOnly() || !readMainSessionState().selectedId || readMainSessionState().thread?.id !== readMainSessionState().selectedId) return;
-  const pendingRecord = goalEditPending?.payload.threadId === readMainSessionState().thread?.id ? goalEditPending : null;
+  const id = readMainSessionState().selectedId;
+  if (threadReadOnly() || !id || readMainSessionState().thread?.id !== id) return;
+  const pendingRecord = goalEditPendingFor(id);
   const baseline = goalEditBaseline(goal) || (pendingRecord ? {
     objective: pendingRecord.payload.expectedObjective,
     status: pendingRecord.payload.expectedStatus,
@@ -155,21 +166,23 @@ function beginGoalEdit(goal) {
     notice(threadReadOnly() ? "当前为只读访问，不能编辑目标" : "本机连接中断，不能编辑目标", true);
     return;
   }
-  if (goalEditDraft?.threadId === readMainSessionState().thread?.id) {
+  if (goalEditDraftFor(id)) {
     renderGoalEditor(goal, pendingRecord);
     queueMicrotask(() => { if ($("#goal-edit-dialog")?.open) $("#goal-edit-input")?.focus(); });
     return;
   }
-  setGoalEditDraft({
-    threadId: readMainSessionState().thread.id, baseline,
+  setGoalEditDraftFor(id, {
+    threadId: id, baseline,
     objective: pendingRecord?.payload.objective || baseline.objective
   });
   renderGoalStatus();
   queueMicrotask(() => { if ($("#goal-edit-dialog")?.open) $("#goal-edit-input")?.focus(); });
 }
-function cancelGoalEdit() {
+function cancelGoalEdit(threadId = null) {
   const dialog = $("#goal-edit-dialog");
-  setGoalEditDraft(null);
+  const targetId = typeof threadId === "string" && threadId
+    ? threadId : (dialog?.dataset?.threadId || readMainSessionState().selectedId);
+  if (targetId) setGoalEditDraftFor(targetId, null);
   if (dialog?.open) dialog.close("cancel");
   else dialog?.remove();
   renderGoalStatus();
@@ -179,8 +192,9 @@ function cancelGoalEdit() {
   });
 }
 async function submitGoalEdit() {
-  const draft = goalEditDraft;
-  if (!draft || goalEditPending || threadReadOnly(draft.threadId) || !connected || readMainSessionState().selectedId !== draft.threadId
+  const id = readMainSessionState().selectedId;
+  const draft = goalEditDraftFor(id);
+  if (!draft || goalEditPendingFor(id) || threadReadOnly(draft.threadId) || !connected || readMainSessionState().selectedId !== draft.threadId
       || readMainSessionState().thread?.id !== draft.threadId) return;
   if (!sameGoalEditBaseline(readMainSessionState().thread.goal, draft.baseline)) {
     await reloadThread().catch(() => {});
@@ -200,7 +214,7 @@ async function changeGoalState(operation, goal) {
   // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 不支持暂停、恢复或清除。
   if (goal?.source === "antigravity") return;
   const id = readMainSessionState().selectedId, baseline = goalEditBaseline(goal);
-  if (!baseline || readMainSessionState().thread?.id !== id || goalEditPending || goalEditDraft
+  if (!baseline || readMainSessionState().thread?.id !== id || goalEditPendingFor(id) || goalEditDraftFor(id)
       || threadReadOnly(id) || !connected) return;
   const payload = { threadId: id, operation, objective: baseline.objective,
     expectedCreatedAt: baseline.createdAt, expectedObjective: baseline.objective,
@@ -209,7 +223,7 @@ async function changeGoalState(operation, goal) {
   if (operation === "delete" && !await confirmAction("删除目标",
     "删除当前目标？会话消息会保留。", "删除目标", true)) return;
   if (readMainSessionState().selectedId !== id || readMainSessionState().thread?.id !== id || threadReadOnly(id) || !connected
-      || goalEditPending || goalEditDraft) return;
+      || goalEditPendingFor(id) || goalEditDraftFor(id)) return;
   if (!sameGoalEditBaseline(readMainSessionState().thread.goal, baseline)) {
     notice("目标已发生变化，请确认当前状态后再操作", true);
     return;
@@ -217,21 +231,23 @@ async function changeGoalState(operation, goal) {
   await submitGoalUpdate(payload);
 }
 async function submitGoalUpdate(payload) {
+  const threadId = payload.threadId;
   const record = { id: randomId(), deviceId: session.device.id, payload, state: "submitting" };
   try {
-    setGoalEditPending(record, true);
+    setGoalEditPendingFor(threadId, record, true);
     renderGoalStatus();
     const receipt = await api("/api/action/updateGoal", payload, record.id);
     await applyGoalEditReceipt(record, receipt);
   } catch (error) {
-    if (goalEditPending?.id === record.id)
-      setGoalEditPending(operationErrorState(error) === "failed" ? null : { ...record, state: "unknown" });
+    if (goalEditPendingFor(threadId)?.id === record.id)
+      setGoalEditPendingFor(threadId, operationErrorState(error) === "failed" ? null : { ...record, state: "unknown" });
     renderGoalStatus();
     if (operationErrorState(error) === "failed") receiptNotice(record, error.message, true);
   }
 }
 function renderGoalEditor(goal, pendingRecord) {
-  const draft = goalEditDraft?.threadId === readMainSessionState().thread?.id ? goalEditDraft : null;
+  const threadId = readMainSessionState().thread?.id || "";
+  const draft = goalEditDraftFor(threadId);
   let dialog = $("#goal-edit-dialog");
   if (!draft) {
     if (dialog?.open) dialog.close("cancel");
@@ -262,7 +278,7 @@ function renderGoalEditor(goal, pendingRecord) {
     closeOnBackdrop: true,
     closeMenusOnOpen: false,
     nativeBack: false,
-    onRequestClose: cancelGoalEdit,
+    onRequestClose: () => cancelGoalEdit(draft.threadId),
   });
   dialog = modal.dialog;
   dialog.dataset.threadId = draft.threadId;
@@ -286,30 +302,30 @@ function renderGoalEditor(goal, pendingRecord) {
   const revert = createButton({
     label: "还原", accessibleLabel: "还原目标编辑内容", variant: "secondary",
     onClick: () => {
-      if (goalEditPending) return;
+      if (goalEditPendingFor(draft.threadId)) return;
       input.value = baseline.objective;
       sync();
       input.focus();
     },
   });
-  const cancel = createButton({ label: "取消", accessibleLabel: "取消目标编辑草稿", variant: "secondary", onClick: cancelGoalEdit });
+  const cancel = createButton({ label: "取消", accessibleLabel: "取消目标编辑草稿", variant: "secondary", onClick: () => cancelGoalEdit(draft.threadId) });
   const check = createButton({
     label: "查回执", accessibleLabel: "只查询目标操作回执，不会重复提交", variant: "secondary",
     onClick: () => {
       check.disabled = true;
-      void resolveGoalEditReceipt().catch(error => notice(`查询目标操作回执失败：${error.message}`, true))
+      void resolveGoalEditReceipt(draft.threadId).catch(error => notice(`查询目标操作回执失败：${error.message}`, true))
         .finally(() => renderGoalStatus());
     },
   });
   const unlock = createButton({
     label: "已在桌面核对", accessibleLabel: "确认在桌面核对后解除目标操作锁定", variant: "secondary",
     onClick: async () => {
-      const current = goalEditPending;
+      const current = goalEditPendingFor(draft.threadId);
       if (await confirmAction("解除目标操作锁定",
         "请先在本机客户端核对当前会话目标状态。解除锁定不会再次提交；仅在已确认操作完成或未执行后继续。",
-        "已核对，解除锁定", true) && goalEditPending === current) {
-        setGoalEditPending(null);
-        setGoalEditDraft(null);
+        "已核对，解除锁定", true) && goalEditPendingFor(draft.threadId) === current) {
+        setGoalEditPendingFor(draft.threadId, null);
+        setGoalEditDraftFor(draft.threadId, null);
         renderGoalStatus();
       }
     },
@@ -319,13 +335,14 @@ function renderGoalEditor(goal, pendingRecord) {
   primaryActions.append(revert, cancel, save);
   actions.append(receiptActions, primaryActions);
 
-  const sync = (currentGoal = readMainSessionState().thread?.goal, currentRecord = goalEditPending?.payload.threadId === readMainSessionState().thread?.id ? goalEditPending : null) => {
+  const sync = (currentGoal = readMainSessionState().thread?.goal, currentRecord = goalEditPendingFor(draft.threadId)) => {
     const bytes = new TextEncoder().encode(input.value.trim()).byteLength;
     const record = currentRecord;
     const controlPending = record && (record.payload.operation ?? "edit") !== "edit";
     title.textContent = controlPending ? "核对目标操作" : "编辑目标";
     const unavailable = !!record && record.deviceId !== session?.device.id;
-    if (goalEditDraft?.threadId === readMainSessionState().thread?.id) goalEditDraft.objective = input.value;
+    const activeDraft = goalEditDraftFor(draft.threadId);
+    if (activeDraft === draft && readMainSessionState().thread?.id === draft.threadId) activeDraft.objective = input.value;
     const charLimited = isClaude();
     const tooLong = charLimited ? input.value.trim().length > 4000 : bytes > 16 * 1024;
     count.textContent = charLimited ? `${input.value.trim().length} / 4,000`
@@ -339,7 +356,7 @@ function renderGoalEditor(goal, pendingRecord) {
     status.hidden = !status.textContent;
     status.classList.toggle("error-text", unavailable || baselineChanged && !record);
     check.hidden = !record || unavailable || !feedbackReady;
-    check.disabled = !connected || !!goalEditReceiptRequest;
+    check.disabled = !connected || !!goalEditReceiptRequestFor(draft.threadId);
     unlock.hidden = !record || !unavailable && !feedbackReady;
     revert.hidden = !!controlPending;
     save.hidden = !!controlPending;
@@ -365,14 +382,15 @@ export function renderGoalStatus(rootOverride = null) {
   const root = rootOverride || getMainPaneRef("goalArea");
   if (!root) { stopGoalLiveTimer(); return null; }
   const display = currentThreadDisplay(), goal = display?.goal;
-  const ready = readMainSessionState().thread?.id === readMainSessionState().selectedId && Object.hasOwn(readMainSessionState().thread, "goal");
+  const threadId = readMainSessionState().thread?.id || "";
+  const ready = !!threadId && threadId === readMainSessionState().selectedId && Object.hasOwn(readMainSessionState().thread, "goal");
   const objective = typeof goal?.objective === "string" ? goal.objective.trim() : "";
   const status = typeof goal?.status === "string" ? goal.status : "";
   const hasCurrentGoal = !!objective && !!status && status !== "complete";
-  const pendingRecord = goalEditPending?.payload.threadId === readMainSessionState().thread?.id ? goalEditPending : null;
-  const editing = !!goalEditDraft && goalEditDraft.threadId === readMainSessionState().thread?.id;
+  const pendingRecord = goalEditPendingFor(threadId);
+  const editing = Boolean(goalEditDraftFor(threadId));
   const signature = JSON.stringify([display?.id, objective, status, goal?.source ?? null, goal?.createdAt ?? null, goal?.reason ?? null, ready,
-    threadReadOnly(), connected, editing, !!goalEditPending, !!goalEditDraft,
+    threadReadOnly(), connected, editing,
     pendingRecord ? [pendingRecord.id, pendingRecord.state, pendingRecord.deviceId === session?.device.id,
       pendingFeedbackReady(pendingRecord)] : null]);
   if (root.dataset.goalSignature === signature) {
@@ -389,7 +407,7 @@ export function renderGoalStatus(rootOverride = null) {
     stopGoalLiveTimer();
     renderGoalEditor(goal, pendingRecord);
     // 恢复时可能还没有目标卡，待处理回执仍走同一次只读查询，不依赖卡片可见。
-    if (pendingRecord?.state === "pending") queueMicrotask(() => void resolveGoalEditReceipt().catch(() => {}));
+    if (pendingRecord?.state === "pending") queueMicrotask(() => void resolveGoalEditReceipt(threadId).catch(() => {}));
     return null;
   }
   if (!hasCurrentGoal && pendingRecord) {
@@ -400,7 +418,7 @@ export function renderGoalStatus(rootOverride = null) {
     recovery.append(recover);
     root.append(recovery);
     renderGoalEditor(goal, pendingRecord);
-    if (pendingRecord.state === "pending") queueMicrotask(() => void resolveGoalEditReceipt().catch(() => {}));
+    if (pendingRecord.state === "pending") queueMicrotask(() => void resolveGoalEditReceipt(threadId).catch(() => {}));
     return recovery;
   }
 
@@ -447,7 +465,7 @@ export function renderGoalStatus(rootOverride = null) {
   edit.replaceChildren(icon("edit"));
   edit.hidden = threadReadOnly() || !canEdit;
   const editable = editableGoalStatuses.includes(status);
-  edit.disabled = !ready || !pendingRecord && (!editable || threadReadOnly() || !connected);
+  edit.disabled = !ready || (!pendingRecord && (!editable || threadReadOnly() || !connected));
   edit.title = pendingRecord ? "目标操作待确认，点击核对回执"
     : editing ? "继续编辑目标"
     : !editable ? "已完成目标不能编辑"
@@ -463,17 +481,19 @@ export function renderGoalStatus(rootOverride = null) {
     "goal-action-button goal-delete-button");
   remove.append(icon("trash"));
   remove.hidden = !canDelete;
-  const locked = !ready || !!goalEditPending || !!goalEditDraft || !connected || threadReadOnly();
+  // 按 threadId 完全隔离：只锁定当前会话的待确认目标操作或未提交草稿，不同会话之间互不阻塞。
+  const locked = !ready || !!pendingRecord || editing || !connected || threadReadOnly();
   toggle.disabled = locked || !["active", "paused", "blocked"].includes(status);
   remove.disabled = locked || !editable;
-  if (status === "budgetLimited" || status === "usageLimited")
+  if (status === "budgetLimited" || status === "usageLimited") {
     toggle.title = status === "budgetLimited" ? "目标预算已用尽" : "当前用量受限";
+  }
   controls.hidden = threadReadOnly() || !canEdit && !canToggle && !canDelete;
   controls.append(edit, toggle, remove);
   shell.append(card, controls);
   root.append(shell);
   updateGoalLiveView(root, goal);
   renderGoalEditor(goal, pendingRecord);
-  if (pendingRecord?.state === "pending") queueMicrotask(() => void resolveGoalEditReceipt().catch(() => {}));
+  if (pendingRecord?.state === "pending") queueMicrotask(() => void resolveGoalEditReceipt(threadId).catch(() => {}));
   return card;
 }

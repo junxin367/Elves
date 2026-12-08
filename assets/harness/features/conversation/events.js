@@ -35,6 +35,7 @@ import {
 import { markLiveThreadStale, removeLiveThreadStore } from "./live-store.js";
 import { flushStreamPacer } from "./stream-pacer.js";
 import { acceptedSendItem } from "./pending-state.js";
+import { receiptActivityForThread } from "./receipt-context.js";
 import { receiptForPayload } from "./receipt-registry.js";
 import { cancelPendingTranscriptPersist } from "./transcript.js";
 import {
@@ -601,7 +602,9 @@ export function receive(event) {
   const eventItems = params.item ? [params.item] : Array.isArray(params.turn?.items) ? params.turn.items : [];
   const matchedPendingItem = typeof pendingClientId === "string" && eventItems.length
     ? acceptedSendItem(eventItems, pendingClientId) : null;
-  if ((!sending || sending.payload !== pending?.payload) && ["send", "editMessage"].includes(pending?.action)
+  const threadSending = params.threadId && typeof receiptActivityForThread === "function"
+    ? receiptActivityForThread(params.threadId)?.sending : sending;
+  if ((!threadSending || threadSending.payload !== pending?.payload) && ["send", "editMessage"].includes(pending?.action)
       && params.threadId === pending.payload?.threadId && matchedPendingItem)
     void resolvePending(pending, true);
   // 用户要求（2026-12-03）：当本页历史编辑的新 userMessage 经实时事件先于 HTTP 返回到达时，
@@ -648,7 +651,7 @@ export function receive(event) {
         params
       }, dispatched);
     }
-    if ((!sending || sending.payload !== pending?.payload) && pending?.action === "send" && params.threadId === pending.payload?.threadId
+    if ((!threadSending || threadSending.payload !== pending?.payload) && pending?.action === "send" && params.threadId === pending.payload?.threadId
         && typeof pendingClientId === "string" && (params.queuedMessages || []).some(message =>
           (message.clientUserMessageId ?? message.submissionOptions?.clientUserMessageId
             ?? (!message.serverQueuedMessageId ? message.id : null)) === pendingClientId))

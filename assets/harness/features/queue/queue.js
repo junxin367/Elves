@@ -30,7 +30,7 @@ import {
   rememberSendDisplay, sentMessageDisplayFor
 } from "./sent-display.js";
 import {
-  editingQueuedMessage, getPaneEditingQueuedMessage, moveQueueDrag, moveQueueItem, pendingSteer, queueDrag,
+  editingQueuedMessage, getPaneEditingQueuedMessage, hasQueuedActionBusyForThread, moveQueueDrag, moveQueueItem, pendingSteer, queueDrag,
   queueMessageDisplayPrompt, queueMessageIdentity, queueMessageQuotes, queueMessageText,
   queueReorder, queueSnapshotIsVersioned,
   queuedActionBusy, queuedEditActions, queuedEditChain, queuedEditCheckVersion,
@@ -72,9 +72,12 @@ function queueReorderAvailable(pane = null) {
   const hiddenIds = typeof hiddenQueuedEditingIds === "function" ? hiddenQueuedEditingIds(threadId, pane) : null;
   const messages = Array.isArray(thread?.queuedMessages)
     ? thread.queuedMessages.filter(message => !(hiddenIds && hiddenIds.has(message?.id))) : null;
+  const threadQueuedBusy = typeof hasQueuedActionBusyForThread === "function"
+    ? hasQueuedActionBusyForThread(threadId)
+    : queuedActionBusy.size > 0;
   return (thread?.backend !== "claude" || thread.capabilities?.remoteQueue === true)
     && !!threadId && thread?.id === threadId && connected && !threadReadOnly(threadId)
-    && !isBusy && !isStopping && !activeReceipt && !queuedActionBusy.size
+    && !isBusy && !isStopping && !activeReceipt && !threadQueuedBusy
     && activeEdit?.state !== "starting" && !activeEdit?.hydrating
     && Array.isArray(messages) && messages.length > 1
     && messages.every(message => message?.id && message.remoteDeliveryState !== "accepted"
@@ -566,7 +569,8 @@ function renderQueuedMessages(messages, previous = null, pane = null) {
         // 用户要求参考 Codex App：编辑某条排队消息时允许直接点击编辑其他排队消息，
         // 仅在取回/加载进行中、历史消息编辑中、请求在途、编辑栈达上限或当前消息缺少编辑身份时禁用。
         disabled: accepted || activeEdit?.state === "starting" || !!activeEdit?.hydrating
-          || !!activeEditingMsg || isBusy || !!activeReceipt || queuedActionBusy.size > 0
+          || !!activeEditingMsg || isBusy || !!activeReceipt
+          || (typeof hasQueuedActionBusyForThread === "function" ? hasQueuedActionBusyForThread(threadId) : queuedActionBusy.size > 0)
           || (typeof queuedEditChain === "function" && queuedEditChain(activeEdit).length >= 32)
           || (typeof queuedEditContainsMessage === "function" && queuedEditContainsMessage(activeEdit, messageId))
           || typeof message?.clientUserMessageId !== "string" || !Number.isFinite(message?.createdAt),

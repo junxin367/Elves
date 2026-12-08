@@ -29,7 +29,7 @@ import {
   compactionLocked, currentCompaction, renderCompactionBanner
 } from "../conversation/compaction.js";
 import { savePending } from "../conversation/pending-store.js";
-import { receiptActivityForThread } from "../conversation/receipt-context.js";
+import { receiptActivityForPayload, receiptActivityForThread } from "../conversation/receipt-context.js";
 import { receiptById, receiptForPayload } from "../conversation/receipt-registry.js";
 import { manuallyResolveGoalComposer, renderGoalComposerRecovery } from "../goal/composer-submission.js";
 import {
@@ -47,6 +47,7 @@ import {
   buildSchedulePresets, fitFloatingApprovalArea, isPersistentSideThread, maxScheduledAtMs,
   minScheduledAtMs, scheduleInputValueMs
 } from "./composer-rules.js";
+import { creationProject } from "./creation-state.js";
 import { recoverFailedInput } from "./draft-restore.js";
 import {
   failedInputRecoveries, inputDraftEmpty, matchingDraft, newDraftKey, persistInputDraft,
@@ -503,8 +504,14 @@ export function createSessionAuxController({
     const receipt = typeof getPendingReceipt === "function"
       ? getPendingReceipt()
       : (id ? receiptForPayload({ threadId: id }) : null);
+    const receiptActivity = id
+      ? receiptActivityForThread(id)
+      : (typeof creating === "boolean" && creating && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
+        : null);
+    const sendingPayloadNow = state.sendingPayload || receiptActivity?.sending?.payload || null;
     // 与主会话对齐：正常在途发送或尚未达到异常反馈门槛时不闪现回执横幅。
-    if (receipt && (!state.sending || receipt.payload !== state.sendingPayload)
+    if (receipt && (!sendingPayloadNow || receipt.payload !== sendingPayloadNow)
         && (receipt.invalid
           || (receipt.deviceId && session?.device?.id && receipt.deviceId !== session.device.id)
           || receipt.recoveryUnavailable
@@ -627,7 +634,11 @@ export function createSessionAuxController({
     // 用户明确要求移除“排队消息已在其他操作中完成”提示，不再渲染任何 queue-edit-ended 恢复横幅。
     // 失败输入恢复横幅（覆盖普通发送失败、历史编辑失败、定时撤回与定时备份）。
     if (key) {
-      const activity = id ? receiptActivityForThread(id) : (creating ? receiptActivityForThread(null) : null);
+      const activity = id
+        ? receiptActivityForThread(id)
+        : (creating && typeof receiptActivityForPayload === "function"
+          ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
+          : null);
       const hasPending = !!receipt || (!!id && goalComposerRecoveries.get(id)?.recoveryState === "unknown");
       for (const [recId, failed] of failedInputRecoveries) {
         const failedKey = failed?.payload?.threadId
@@ -663,7 +674,11 @@ export function createSessionAuxController({
           onClick: async () => {
             if (isDisposed() || isReadOnly() || attachments.isLoading() || restoringRecoveryIds.has(recId)
                 || state.sending || state.stopping || currentKey() !== key) return;
-            const liveActivity = id ? receiptActivityForThread(id) : (creating ? receiptActivityForThread(null) : null);
+            const liveActivity = id
+              ? receiptActivityForThread(id)
+              : (creating && typeof receiptActivityForPayload === "function"
+                ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
+                : null);
             const liveQueuedEdit = typeof getPaneEditingQueuedMessage === "function"
               ? getPaneEditingQueuedMessage(typeof pane !== "undefined" ? pane : null)
               : editingQueuedMessage;

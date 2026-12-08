@@ -102,19 +102,21 @@ export async function startNewChat(projectId, { focus = true, closeSidebar = tru
   setEditingQueuedMessage(null);
   const projectSelectEl = getMainPaneRef("projectSelect");
   if (projectSelectEl) setSelectValue(projectSelectEl, project);
-  getMainConversationPane()?.rebind?.({ threadId: null, creating: true });
-  setRelatedSessionView(null); setRelatedReturnTranscript(null); sessionMenu?.close(); syncRelatedSessionLayout();
+  // 先落位新建项目与实例再触发 rebind，确保 onRebind 读到新草稿键；
+  // 并在 syncConnectionForActiveBackend（内部会触发 updateComposer）前先恢复新草稿与重置选项，避免用旧会话附件与新后端误触发转换或诊断。
   setCreationProject(projectSelectEl?.value || "");
   const instance = newChatBackendOptions().find(value => value.value === creationInstanceId) || newChatBackendOptions()[0];
   setCreationInstanceId(instance?.value || "codex:local"); assignCreationBackend(instance?.backend || "codex");
+  getMainConversationPane()?.rebind?.({ threadId: null, creating: true });
+  setRelatedSessionView(null); setRelatedReturnTranscript(null); sessionMenu?.close(); syncRelatedSessionLayout();
   syncReceiptSelection(); renderMessages();
   const backendSelectEl = getMainPaneRef("backendSelect");
   if (backendSelectEl) setSelectValue(backendSelectEl, creationInstanceId);
-  if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
-  else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
   syncNewChatHash();
   sessionTools?.updateContext();
   restoreDraft(draftKey()); resetComposerOptions(); renderApprovals();
+  if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
+  else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
   // 若同实例目录尚未完整加载（例如刚看过历史 Claude 会话仅收到 catalogComplete:false、历史读取仍在途或上次读取临时失败），
   // 显式进入新建会话时中止陈旧的历史读取并清除退避与旧错误，让 updateComposer -> syncBackendModels 立即补读完整目录。
   if (!modelsLoadedAt) {
@@ -276,10 +278,12 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   sessionTools?.updateContext();
   // 非退出动画导航（如进入子智能体或侧边详情）同步写入历史路由，消除 #related-session-back 显示后 50ms 内早点返回缺失 history.state 的竞态。
   if (!exitTransition) syncThreadHash(id, { replace: replaceHistory });
-  if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
-  else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
+  // 先恢复目标会话草稿、选项与排队编辑态，再执行 syncConnectionForActiveBackend（其内部 setConnection 会触发 updateComposer），
+  // 防止旧会话残留草稿/附件在新会话 backend 下触发中间态渲染或误转换附件。
   restoreDraft(id); resetComposerOptions(); restoreQueuedMessageEdit();
   mainPane?.resetNotifiedSnapshots?.();
+  if (typeof syncConnectionForActiveBackend === "function") syncConnectionForActiveBackend();
+  else setConnection(backendAvailable() && stream?.readyState === EventSource.OPEN);
   if (!initialSide && typeof setPendingOpenReadVersion === "function") setPendingOpenReadVersion(version);
   const usageVersion = mainState.tokenUsageVersion, fastReadVersion = mainState.fastModeVersion,
     requestsReadVersion = blockingRequestState(id).generation,

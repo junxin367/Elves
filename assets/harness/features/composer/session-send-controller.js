@@ -22,7 +22,8 @@ import {
 } from "../conversation/compaction.js";
 import { clearThreadInlineError, setThreadInlineError } from "../conversation/history-state.js";
 import {
-  beginReceiptActivity, captureReceiptOwner, receiptActivityForThread, receiptInView, receiptNotice
+  beginReceiptActivity, captureReceiptOwner, receiptActivityForPayload, receiptActivityForThread,
+  receiptInView, receiptNotice, receiptOwnerKey
 } from "../conversation/receipt-context.js";
 import { pending } from "../conversation/pending-state.js";
 import { receiptById, receiptForPayload, retryReceipt } from "../conversation/receipt-registry.js";
@@ -369,7 +370,17 @@ export function createSessionSendController({
     if (rec.operationScope && rec.operationScope !== scope) return false;
     const id = currentThreadId();
     if (rec.payload?.threadId) return rec.payload.threadId === id;
-    return creatingNow() && rec.selectionToken === pane.state.bindingToken;
+    if (!creatingNow()) return false;
+    // 新建会话切走再切回同一项目/实例后 bindingToken 会递增；改按归属键匹配，
+    // 确保慢回执（pending / agySending）切回后仍恢复“发送中…”与加载图标，不再退化为无说明置灰按钮。
+    if (typeof receiptOwnerKey === "function") {
+      return receiptOwnerKey(rec.payload) === receiptOwnerKey({
+        backend: activePaneBackend(),
+        instanceId: activePaneInstanceId(),
+        projectId: creationProject
+      });
+    }
+    return rec.selectionToken === pane.state.bindingToken;
   }
 
   function resolveGoalComposerBlockReason({ submitting = false } = {}) {
@@ -622,11 +633,18 @@ export function createSessionSendController({
   const optimizationHost = {
     matchesScope: (scopeKey, { requireVisible = false } = {}) => !isDisposed() && !awaitingDraftRestore
       && (!requireVisible || pane.visible !== false) && optimizationScope() === scopeKey,
-    readSnapshot: () => ({
-      text: promptPlainText(prompt),
-      skills: state.selectedSkills,
-      blocked: isOptimizationBlockedReadOnly() || state.sending || hasPendingReceipt()
-    }),
+    readSnapshot: () => {
+      const id = currentThreadId();
+      const activity = id ? receiptActivityForThread(id)
+        : (creatingNow() && typeof receiptActivityForPayload === "function"
+          ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
+          : null);
+      return {
+        text: promptPlainText(prompt),
+        skills: state.selectedSkills,
+        blocked: isOptimizationBlockedReadOnly() || state.sending || !!activity?.busy || hasPendingReceipt()
+      };
+    },
     writeOptimizationContent: (nextText, nextSkills) => {
       awaitingDraftRestore = false;
       lastBoundDraftKey = currentKey() || "";
@@ -664,6 +682,11 @@ export function createSessionSendController({
       cancelOptimizationRecord(record, { notifyServer: false });
       record = null;
     }
+    const id = currentThreadId();
+    const activity = id ? receiptActivityForThread(id)
+      : (creatingNow() && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
+        : null);
     if (record && pane.visible === false) {
       // 后台隐藏的侧边标签可能保留未同步的陈旧 DOM，不得触发签名比对误取消主面板的优化任务。
       record = null;
@@ -673,7 +696,7 @@ export function createSessionSendController({
         record.syncedHosts?.add?.(optimizationHost);
         if (record.state === "pending") {
           const blocked = !supported || session?.readOnly === true || isOptimizationBlockedReadOnly()
-            || state.sending || hasPendingReceipt();
+            || state.sending || !!activity?.busy || hasPendingReceipt();
           if (blocked) {
             cancelOptimizationRecord(record, { notifyServer: true });
             record = null;
@@ -694,8 +717,6 @@ export function createSessionSendController({
     }
     const loading = record?.state === "pending";
     const done = record?.state === "optimized";
-    const id = currentThreadId();
-    const activity = id ? receiptActivityForThread(id) : (creatingNow() ? receiptActivityForThread(null) : null);
     optimizeBtn.dataset.state = loading ? "loading" : done ? "optimized" : "idle";
     optimizeBtn.setAttribute("aria-busy", String(loading));
     optimizeBtn.disabled = !supported || isReadOnly() || prompt.disabled || state.sending || state.stopping
@@ -946,11 +967,15 @@ export function createSessionSendController({
     const pressed = fastState.enabled === true;
     fastBtn.setAttribute("aria-pressed", String(pressed));
     fastBtn.setAttribute("aria-busy", String(fastState.busy));
+    const activity = id ? receiptActivityForThread(id)
+      : (creatingNow() && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId, projectId: creationProject })
+        : null);
     // 用户要求编辑消息或队列草稿时也可选择 Fast；只锁实际保存、提交待确认及不可写状态，不以编辑标记禁用。
     fastBtn.disabled = (!fastState.supported && !fastState.canDisable) || fastState.busy
       || !connected || !sessionInstanceEnabled(instanceId) || isReadOnly()
       || (id ? threadDeletionLocked(id) : false)
-      || state.sending || state.stopping || hasPendingReceipt();
+      || state.sending || state.stopping || !!activity?.busy || !!activity?.stopping || hasPendingReceipt();
     const label = pressed || fastState.canDisable ? "关闭本会话 Fast" : "开启本会话 Fast";
     fastBtn.setAttribute("aria-label", label);
     // 用户要求 Fast 保持现有即时切换流程，不得套用模型/思考深度等待任务结束的规则；这里只展示会话开关状态。
@@ -966,8 +991,14 @@ export function createSessionSendController({
 
   async function toggleFast() {
     const fastState = computeFastState();
+    const curId = currentThreadId();
+    const activity = curId ? receiptActivityForThread(curId)
+      : (creatingNow() && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
+        : null);
     if (!fastState.visible || fastBtn.hidden || fastBtn.disabled || fastState.writing || isReadOnly()
-        || !connected || state.sending || state.stopping || hasPendingReceipt()) return;
+        || !connected || state.sending || state.stopping || activity?.busy || activity?.stopping
+        || hasPendingReceipt()) return;
     if (creatingNow()) {
       if (!fastState.supported && !fastState.canDisable) return;
       setSelectedDraftFast(!selectedDraftFast);
@@ -1049,6 +1080,7 @@ export function createSessionSendController({
       selectedModel: choiceModel,
       selectedEffort: choiceEffort
     });
+    const startEpoch = pane.bindingEpoch;
     state.compactingSubmit = true;
     updateComposer();
     try {
@@ -1076,7 +1108,7 @@ export function createSessionSendController({
     } catch (error) {
       if (isScopeValid()) notice(error?.message || "上下文压缩失败", true);
     } finally {
-      state.compactingSubmit = false;
+      if (pane.bindingEpoch === startEpoch) state.compactingSubmit = false;
       if (!isDisposed()) updateComposer();
     }
   }
@@ -1223,7 +1255,10 @@ export function createSessionSendController({
       return;
     }
     if (capabilities.allowEdit === true && editingMessage) return;
-    const activity = id ? receiptActivityForThread(id) : null;
+    const activity = id ? receiptActivityForThread(id)
+      : (wasCreating && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend, instanceId, projectId: creationProject })
+        : null);
     if ((!wasCreating && !t) || isReadOnly() || state.sending || state.stopping
         || activity?.busy || activity?.stopping || !connected) return;
     if (hasPendingReceipt()) {
@@ -1260,8 +1295,12 @@ export function createSessionSendController({
         }
         return;
       }
+      const postDefaultsActivity = creatingNow() && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
+        : null;
       if (!currentAuthorization() || codexCreationDefaultsKey() !== key || pane.bindingEpoch !== startEpoch
-          || state.sending || state.stopping || hasPendingReceipt() || !connected) return;
+          || state.sending || state.stopping || postDefaultsActivity?.busy || postDefaultsActivity?.stopping
+          || hasPendingReceipt() || !connected) return;
     }
     const isolatedNewChat = wasCreating && (backend === "claude" || backend === "antigravity");
     const instancePreferences = isolatedNewChat ? rememberedNewChatSettings() : null;
@@ -1288,7 +1327,11 @@ export function createSessionSendController({
         if (current()) notice(`无法确认 ${targetAntigravity ? "Antigravity" : "Claude"} 新会话设置：${error?.message || "未知错误"}`, true);
         return;
       }
-      if (!current() || state.sending || state.stopping || hasPendingReceipt() || !connected) return;
+      const postIsolatedActivity = creatingNow() && typeof receiptActivityForPayload === "function"
+        ? receiptActivityForPayload({ backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject })
+        : null;
+      if (!current() || state.sending || state.stopping || postIsolatedActivity?.busy || postIsolatedActivity?.stopping
+          || hasPendingReceipt() || !connected) return;
       if (needsModels && Array.isArray(loadedModels) && !loadedModels.length && !(typeof modelsLoadedAt === "number" && modelsLoadedAt > 0)) {
         notice(`无法确认 ${targetAntigravity ? "Antigravity" : "Claude"} 新会话设置：模型目录尚未就绪，请稍后重试`, true);
         return;
@@ -1508,19 +1551,33 @@ export function createSessionSendController({
       release: null
     };
     const owner = captureReceiptOwner(payload);
+    const originOwnerKey = typeof receiptOwnerKey === "function" ? receiptOwnerKey(payload) : null;
+    // 判定是否仍处于原目标（含未离开，或切去其他会话后又主动切回同一新建页/原会话等待完成），
+    // 避免停留在别的会话时误强切或重载，同时保障切回原目标后新建会话仍自动跳入新线程、已有会话仍正常同步重载。
+    const isOnOriginTarget = () => {
+      if (isDisposed()) return false;
+      if (pane.bindingEpoch === startEpoch) return true;
+      if (!originOwnerKey || typeof receiptOwnerKey !== "function") return false;
+      const curPayload = creatingNow()
+        ? { backend: activePaneBackend(), instanceId: activePaneInstanceId(), projectId: creationProject }
+        : (currentThreadId() ? { threadId: currentThreadId() } : null);
+      return receiptOwnerKey(curPayload) === originOwnerKey;
+    };
+    // 先写入面板局部发送态再登记全局活动、释放时先清局部发送态再注销全局活动，
+    // 确保 beginReceiptActivity / finishActivity 同步回调 mainPane.handleReceiptChanged() 时状态已一致，避免跨面板提前释放看到半更新态卡在“同步中…”。
+    state.sending = true;
+    state.sendingPayload = payload;
+    state.sendingSubmission = submission;
     const finishActivity = beginReceiptActivity(payload, "send", submission);
     const releaseSending = () => {
-      finishActivity();
       if (state.sendingSubmission === submission) {
         state.sending = false;
         state.sendingPayload = null;
         state.sendingSubmission = null;
       }
+      finishActivity();
     };
     submission.release = releaseSending;
-    state.sending = true;
-    state.sendingPayload = payload;
-    state.sendingSubmission = submission;
     let sendDisplaySettled = false;
     let requestStarted = false;
     cancelPendingOptimization({ clearOptimized: true });
@@ -1577,14 +1634,14 @@ export function createSessionSendController({
         await applyGoalComposerReceipt(receiptById(goalRecord.id) || goalRecord,
           { state: "completed", result }, { allowSelection: capabilities.allowCreating === true });
         clearSessionSubmittedInput(payload, { persistDelete: true, allowModelReset: pane.bindingEpoch === startEpoch });
-        pane.scheduleMessages();
+        if (isOnOriginTarget()) pane.scheduleMessages();
         timing?.markStage("postSyncMs", timingNow() - postSyncStartedAt);
         return;
       }
       if (action === "createScheduledMessage") {
         clearSessionSubmittedInput(payload, { persistDelete: true, allowModelReset: pane.bindingEpoch === startEpoch });
         if (capabilities.fullScheduledControls === true) await reloadScheduledMessages(id);
-        else void loadScheduledMessages();
+        else if (isOnOriginTarget()) void loadScheduledMessages();
         receiptNotice(owner, `已设置定时发送：${scheduledTimeLabel(scheduledAt)}`);
         return;
       }
@@ -1625,7 +1682,7 @@ export function createSessionSendController({
       });
       if (queued) {
         timing?.setContext({ outcome: "queued" });
-        void pane.reloadThread().catch(() => {});
+        if (isOnOriginTarget()) void pane.reloadThread().catch(() => {});
         return;
       }
       timing?.setContext({ outcome: "completed" });
@@ -1642,7 +1699,7 @@ export function createSessionSendController({
           active: pane.isActiveThread()
         });
       const postSyncStartedAt = timingNow();
-      if (pane.bindingEpoch === startEpoch) {
+      if (isOnOriginTarget()) {
         if (alreadySynced) {
           releaseSending();
           updateComposer();
@@ -1718,7 +1775,7 @@ export function createSessionSendController({
             statusCodeSource: "localFallback",
             inlineSendFailure: true
           });
-          pane.scheduleMessages();
+          if (isOnOriginTarget()) pane.scheduleMessages();
         } else {
           receiptNotice(owner, error?.message || "发送失败", true);
         }
@@ -1732,7 +1789,10 @@ export function createSessionSendController({
       if (!isDisposed()) {
         updateComposer();
         renderPendingArea();
-        if (currentThreadId()) pane.scheduleMessages();
+        const curId = currentThreadId();
+        if (curId && (pane.bindingEpoch === startEpoch || curId === (submission.threadId || id))) {
+          pane.scheduleMessages();
+        }
       }
     }
   }
@@ -1861,8 +1921,15 @@ export function createSessionSendController({
     if (expectDraftRestore || nextKey !== lastBoundDraftKey) {
       awaitingDraftRestore = true;
     }
-    // 切换会话时清除旧会话遗留的局部 stopping 展示态；切回仍在停止的原会话时仍由按线程隔离的 receiptActivityForThread(id).stopping 保护。
+    // 用户要求（2026-12-08）：A 会话在发送中时，切换到其他已有会话或新建会话不得显示“发送中”或无法使用；
+    // 切会话/重绑时立即清除旧会话遗留在主面板实例上的局部发送、停止与压缩提交展示态，
+    // 切回仍在发送/停止中的原会话或同一新建目标时，由按归属隔离的 receipt-context 活动表（receiptActivityForThread / receiptActivityForPayload）自动恢复状态与防重保护。
+    // 同步核对：session-composer.js（activeSubmission / isSendingNow）、session-aux-controller.js、receipt-context.js、new-chat.js。
+    state.sending = false;
+    state.sendingPayload = null;
+    state.sendingSubmission = null;
     state.stopping = false;
+    state.compactingSubmit = false;
     ownershipOp = null;
     syncOwnershipButtons();
   }

@@ -46,7 +46,7 @@ import {
 } from "../conversation/pending-state.js";
 import { allReceipts, clearReceiptRegistry, installReceipt, receiptById } from "../conversation/receipt-registry.js";
 import { clearReceiptActivity, clearStoredReceipts, receiptBelongsHere, receiptNotice } from "../conversation/receipt-context.js";
-import { assignGoalEditPending, goalComposerRecoveries, setSelectedGoal } from "../goal/state.js";
+import { clearAllGoalEditState, goalComposerRecoveries, setSelectedGoal } from "../goal/state.js";
 import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
 import { sentMessageDisplays } from "../queue/sent-display.js";
@@ -95,7 +95,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   if (typeof clearAllThreadDeletionPolls === "function") clearAllThreadDeletionPolls();
   threadDeletions.clear();
   clearReceiptRegistry(); clearReceiptActivity(); setPendingSendRequest(null); setEditingQueuedMessage(null); clearPaneEditingQueuedMessages(); setEditingMessage(null);
-  assignGoalEditPending(null);
+  clearAllGoalEditState();
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); transcriptCache.clear();
   if (typeof clearAllPaneAttachments === "function") clearAllPaneAttachments();
   if (typeof getSubscribedConversationPanes === "function") {

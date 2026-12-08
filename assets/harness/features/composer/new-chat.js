@@ -22,6 +22,7 @@ import {
   setSkillScope, skillLoadVersion, skillRenderVersion
 } from "./skill-catalog.js";
 import { ensureAntigravityCommandCatalog, scheduleCatalogRefresh } from "./skills.js";
+import { syncReceiptSelection } from "../conversation/receipt-registry.js";
 import { setSelectedGoal } from "../goal/state.js";
 import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
@@ -39,6 +40,7 @@ export function changeCreationProject() {
   if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
   if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
   setCreationProject(project); getMainConversationPane()?.bumpBinding?.();
+  syncReceiptSelection();
   void refreshNewChatBranch();
   sessionTools?.updateContext();
   restoreDraft(draftKey()); resetComposerOptions(); updateComposer();
@@ -58,6 +60,7 @@ export function setCreationBackend(instanceId) {
   if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
   assignCreationBackend(instance.backend); setCreationInstanceId(instance.id);
   getMainConversationPane()?.bumpBinding?.();
+  syncReceiptSelection();
   // 用户要求切换实例不影响正常发送图片和内容：目标实例已有实际草稿内容时保留目标草稿；
   // 否则只要当前输入有文字或附件，就带入文字与附件（不能把旧的空草稿键当成已有草稿），
   // 同时清理原实例专属的 Skill、目标、权限模式与定时字段；本机 Codex 暂存原图在切到 Claude/Antigravity 后由 updateComposer 自动转为内联图。

@@ -32,10 +32,15 @@ function scheduleMainPaneAfterPendingClear() {
   }
 }
 export function syncReceiptView({ notifySide = true, prevHadPending = false } = {}) {
-  const hadPending = prevHadPending || Boolean(pending);
+  const prevPending = pending;
+  const hadPending = prevHadPending || Boolean(prevPending);
   const nextPending = [...records.values()].find(receiptInView) || null;
   setPending(nextPending);
   if (hadPending && !nextPending) scheduleMainPaneAfterPendingClear();
+  if (notifySide && (prevPending !== nextPending || (hadPending && !nextPending))) {
+    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    mainPane?.handleReceiptChanged?.();
+  }
   if (notifySide && typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
 }
 export function syncReceiptSelection() {
