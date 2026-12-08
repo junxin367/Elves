@@ -326,7 +326,43 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void syncSafeInsetsFromRootIfUnset() {
+        if (root == null || safeInsetTopPx > 0 || safeInsetBottomPx > 0) return;
+        WindowInsets current = root.getRootWindowInsets();
+        if (current == null) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            Insets sys = current.getInsets(
+                WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+            );
+            Insets ime = current.getInsets(WindowInsets.Type.ime());
+            boolean imeVisible = current.isVisible(WindowInsets.Type.ime()) && ime.bottom > 0;
+            safeInsetLeftPx = sys.left;
+            safeInsetTopPx = sys.top;
+            safeInsetRightPx = sys.right;
+            safeInsetBottomPx = sys.bottom;
+            imeInsetBottomPx = imeVisible ? ime.bottom : 0;
+        } else {
+            @SuppressWarnings("deprecation")
+            int left = current.getSystemWindowInsetLeft();
+            @SuppressWarnings("deprecation")
+            int top = current.getSystemWindowInsetTop();
+            @SuppressWarnings("deprecation")
+            int right = current.getSystemWindowInsetRight();
+            @SuppressWarnings("deprecation")
+            int bottom = current.getSystemWindowInsetBottom();
+            @SuppressWarnings("deprecation")
+            int stableBottom = current.getStableInsetBottom();
+            boolean imeVisible = bottom > stableBottom + dp(40);
+            safeInsetLeftPx = left;
+            safeInsetTopPx = top;
+            safeInsetRightPx = right;
+            safeInsetBottomPx = imeVisible ? stableBottom : bottom;
+            imeInsetBottomPx = imeVisible ? bottom : 0;
+        }
+    }
+
     private String buildSafeAreaInsetScript() {
+        syncSafeInsetsFromRootIfUnset();
         float density = Math.max(0.5f, getResources().getDisplayMetrics().density);
         String top = formatCssPx(safeInsetTopPx / density);
         String bottom = formatCssPx((imeInsetBottomPx > 0 ? 0 : safeInsetBottomPx) / density);

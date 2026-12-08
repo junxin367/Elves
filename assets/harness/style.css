@@ -1340,7 +1340,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .ui-icon{width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
 .ui-icon svg{display:block;width:100%;height:100%}
 /* @harness-shared-ui:end ui-icon */
-.sidebar{--sidebar-padding-inline:12px;z-index:var(--layer-sidebar);padding:16px var(--sidebar-padding-inline) 12px}
+.sidebar{--sidebar-padding-inline:12px;z-index:var(--layer-sidebar);padding:calc(16px + var(--safe-area-top)) var(--sidebar-padding-inline) 12px calc(var(--sidebar-padding-inline) + var(--safe-area-left))}
 /* 用户要求会话栏滚动条位于右侧边距内且不占用内容区域：
  * .sidebar-content 通过负右边距（-var(--sidebar-padding-inline)，默认 -12px）延伸至侧栏右边界，
  * 配合 scrollbar-gutter:stable 与 shell.js 实测的 --sidebar-scrollbar-width，右侧内边距按 max(0px, 12px - 滚动条宽度) 精确补偿：
@@ -3027,8 +3027,11 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
 /* 用户确认方案 B（2026-12-07）：文件/变更页顶部路径、状态统计、分组标题与列表子目录均属辅助正文，统一采用 --text-secondary。 */
 .session-tools-heading-path{color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* 用户要求变更、文件及其详情页顶部栏与会话页等高：桌面最小 52px、上下各 6px，手机最小 48px、上下各 3px，均含原有 1px 底边框；
-   标题、路径字号及两行间距共用下列规则，随全局字号放大；手机断点须同步核对，分支标签不能额外撑高路径行。 */
-.conversation-header,.session-tools-heading{min-height:52px;padding-block:6px}
+   标题、路径字号及两行间距共用下列规则，随全局字号放大；手机断点须同步核对，分支标签不能额外撑高路径行。
+   用户要求 Android 全屏沉浸态下顶部栏保持原有避让系统状态栏的位置（不可被后续 padding-block/min-height 覆盖掉 --safe-area-top），
+   并为顶部栏背景色增加透明度（72% 主题底色 + 轻模糊），兼顾背景图透出与状态栏/按钮可读性。 */
+.session-tools-heading{min-height:52px;padding-block:6px;background:color-mix(in srgb,var(--bg) 72%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.conversation-header{min-height:calc(52px + var(--safe-area-top));padding-top:calc(6px + var(--safe-area-top));padding-bottom:6px;background:color-mix(in srgb,var(--bg) 72%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
 .thread-heading,.session-tools-heading-copy{gap:5px}
 .thread-title-line,.thread-heading strong,.session-tools-heading h1{font-size:1rem;line-height:normal}
 .thread-heading>span,.session-tools-heading-path,.session-tools-heading-location{font-size:.71429rem}
@@ -3118,7 +3121,8 @@ html[data-session-window=true] .workspace>.sidebar,html[data-session-window=true
   .session-tools-heading-copy{gap:3px}
   .session-tools-heading-location{gap:6px}
   .session-tools-back{--ui-button-height:32px;--ui-button-pad-x:5px;min-width:48px;height:32px;min-height:32px;padding:0 5px}
-  .conversation-header,.session-tools-heading{min-height:48px;padding-block:3px}
+  .session-tools-heading{min-height:48px;padding-block:3px}
+  .conversation-header{min-height:calc(48px + var(--safe-area-top));padding-top:calc(3px + var(--safe-area-top));padding-bottom:3px}
   .thread-title-line,.thread-heading strong,.session-tools-heading h1{font-size:.85714rem}
   .thread-heading>span,.session-tools-heading-path,.session-tools-heading-location{font-size:.64286rem}
 }

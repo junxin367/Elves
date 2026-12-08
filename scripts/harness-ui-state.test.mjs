@@ -55767,6 +55767,25 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
   assert.match(styleCss, /--safe-area-top:var\(--android-safe-top,env\(safe-area-inset-top,0px\)\)/);
   assert.match(styleCss, /\.conversation-header\{[^}]*var\(--safe-area-top\)/);
   assert.match(styleCss, /\.sidebar\{[^}]*var\(--safe-area-top\)/);
+  // 防级联覆盖回归：后续所有会重写 .conversation-header / .sidebar 顶部内边距或最小高度的规则均必须保留 --safe-area-top，
+  // 且顶部栏须配置半透明背景色与背景模糊。
+  const headerMatches = [...styleCss.matchAll(/\.conversation-header\{([^}]*)\}/g)].map(m => m[1]);
+  assert.ok(headerMatches.length >= 2);
+  const lastHeaderPaddingRule = headerMatches.filter(body => /(?:^|;)padding(?:-top|-block)?:/.test(body)).at(-1);
+  const lastHeaderMinHeightRule = headerMatches.filter(body => /(?:^|;)min-height:/.test(body)).at(-1);
+  assert.match(lastHeaderPaddingRule || "", /var\(--safe-area-top\)/,
+    "最终生效的 .conversation-header 顶部内边距必须保留 var(--safe-area-top)，不得被后续 padding-block 覆盖");
+  assert.match(lastHeaderMinHeightRule || "", /var\(--safe-area-top\)/,
+    "最终生效的 .conversation-header min-height 必须保留 var(--safe-area-top)");
+  assert.doesNotMatch(styleCss, /\.conversation-header,\.session-tools-heading\{[^}]*padding-block:/,
+    ".conversation-header 不得与 .session-tools-heading 共享不含 --safe-area-top 的 padding-block 规则");
+  assert.match(styleCss, /\.conversation-header\{[^}]*background:color-mix\(in srgb,var\(--bg\) 72%,transparent\)/,
+    "顶部栏背景色须增加透明度");
+  const sidebarPaddingRules = [...styleCss.matchAll(/\.sidebar\{([^}]*)\}/g)]
+    .map(m => m[1])
+    .filter(body => /(?:^|;)padding(?:-top|-block)?:/.test(body));
+  assert.match(sidebarPaddingRules.at(-1) || "", /var\(--safe-area-top\)/,
+    "最终生效的 .sidebar 顶部内边距必须保留 var(--safe-area-top)");
   assert.match(styleCss, /\.composer-area\{padding-top:4px;padding-bottom:calc\(20px \+ var\(--safe-area-bottom\)\)\}/);
   assert.match(mainActivity, /setDecorFitsSystemWindows\(false\)/);
   assert.match(mainActivity, /edgeToEdge \? Color\.TRANSPARENT : background/);
