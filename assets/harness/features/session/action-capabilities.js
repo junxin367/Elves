@@ -44,6 +44,8 @@ export function antigravityCommandSupported(name, context = null) {
   // 用户确认方案 A（2026-12-01）：Antigravity 原生 /goal 能力须由 ACP available_commands_update 动态探测确认，
   // 严格按当前会话/项目工作区隔离（thread.nativeCapabilities -> 当前工作区 skillCatalogs 记录 -> 当前会话 capabilities），
   // 不读取同实例跨项目共享的 modelDefaults.nativeCapabilities，避免项目 A 的探测结果污染项目 B。
+  // 临时侧边禁用原生目标模式，严禁经工作区 skillCatalogs 绕过隔离误判为支持 /goal。
+  if (name === "goal" && !creating && thread?.id === threadId && thread?.ephemeral === true) return false;
   if (!creating && thread?.id === threadId && typeof thread?.nativeCapabilities?.[name] === "boolean")
     return thread.nativeCapabilities[name];
   const record = antigravitySkillCatalogRecord(context);
@@ -51,12 +53,17 @@ export function antigravityCommandSupported(name, context = null) {
   return !creating && thread?.id === threadId && thread?.capabilities?.[name === "goal" ? "goalComposer" : name] === true;
 }
 export function threadSentMessageEditAllowed(id = readMainSessionState().selectedId) {
+  if (!id) return false;
+  // 所有实例的侧边会话均禁止编辑已发送历史消息（优先拦截，防止手机/Android 整页 AGY 侧边漏出编辑入口）。
+  const view = relatedViewForThread(id);
+  const current = readMainSessionState().thread;
+  if (view?.kind === "side" || (current?.id === id && (current.viewKind === "side" || current.serviceSide === true))) {
+    return false;
+  }
   // 用户要求（2026-12-02）：Antigravity 仅开放最后一条原始用户消息通过官方 `/rewind` 编辑，
   // 与 Claude 一样由服务端 `capabilities.messageEdit`、`messageEditReady` 及 `editableMessage` 严格门控。
-  if (antigravityThreadId(id) || claudeThreadId(id) || readMainSessionState().thread?.id === id && readMainSessionState().thread.capabilities?.messageEditHistory === true)
-    return readMainSessionState().thread?.id === id && readMainSessionState().thread.capabilities?.messageEdit === true
-    && readMainSessionState().thread.messageEditReady === true && !(readMainSessionState().thread.requests?.length) && !threadReadOnly(id);
-  if (!id) return false;
-  const view = relatedViewForThread(id);
-  return view?.kind !== "side" && !(readMainSessionState().thread?.id === id && readMainSessionState().thread.viewKind === "side");
+  if (antigravityThreadId(id) || claudeThreadId(id) || current?.id === id && current.capabilities?.messageEditHistory === true)
+    return current?.id === id && current.capabilities?.messageEdit === true
+    && current.messageEditReady === true && !(current.requests?.length) && !threadReadOnly(id);
+  return true;
 }

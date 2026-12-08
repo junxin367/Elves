@@ -3133,6 +3133,21 @@ impl Antigravity {
             }));
         }
         let mut c = self.conversation(id).await?;
+        if c.is_side() {
+            return Ok(json!({
+                "ok": true,
+                "threadId": id,
+                "subagents": [],
+                "completedSubagents": [],
+                "completedSubagentCount": 0,
+                "subagentsComplete": true,
+                "subagentsLoading": false,
+                "sideThreads": [],
+                "sideThreadsComplete": true,
+                "sideThreadsError": Value::Null,
+                "canCreateSideThread": false,
+            }));
+        }
         // 会话菜单刷新时若主会话仍有未绑定 ID 的托管子代理卡片，顺手从同源本地转录补齐并推给前端；
         // emit_related_changed=false 避免菜单自身刷新触发多余的二次刷新。
         if turns_have_completed_unbound_subagent_cards(&c.turns, c.effective_active_turn_id()) {
@@ -3177,6 +3192,8 @@ impl Antigravity {
                 active.push(item.to_list_item());
             }
         }
+        let (side_threads, can_create_side_thread) =
+            self.collect_side_threads_for_parent(&c).await;
         let mut response = json!({
             "ok": true,
             "threadId": id,
@@ -3185,8 +3202,10 @@ impl Antigravity {
             "completedSubagents": completed,
             "subagentsComplete": discovery.complete,
             "subagentsLoading": false,
-            "sideThreads": [],
-            "canCreateSideThread": false,
+            "sideThreads": side_threads,
+            "sideThreadsComplete": true,
+            "sideThreadsError": Value::Null,
+            "canCreateSideThread": can_create_side_thread,
         });
         if let Some(err) = discovery.error {
             response["subagentsError"] = json!(err);
@@ -3791,7 +3810,9 @@ mod tests {
                 goal: Value::Null,
                 supports_native_goal: None,
                 supports_native_fork: None,
+                supports_native_side: None,
                 forked_from: None,
+                side: None,
                 remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                 // 模拟父会话正在执行中，使 mid-turn 的 active_child 呈现 active 状态
                 active_turn_id: Some("agy-turn-live".to_owned()),
@@ -4212,7 +4233,9 @@ mod tests {
                     goal: Value::Null,
                     supports_native_goal: None,
                     supports_native_fork: None,
+                    supports_native_side: None,
                     forked_from: None,
+                    side: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-live".to_owned()),
                     passive_wakeup: Default::default(),
@@ -4522,7 +4545,9 @@ mod tests {
                     goal: Value::Null,
                     supports_native_goal: None,
                     supports_native_fork: None,
+                    supports_native_side: None,
                     forked_from: None,
+                    side: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: Some("agy-turn-live".to_owned()),
                     passive_wakeup: Default::default(),
@@ -4909,7 +4934,9 @@ mod tests {
                     goal: Value::Null,
                     supports_native_goal: None,
                     supports_native_fork: None,
+                    supports_native_side: None,
                     forked_from: None,
+                    side: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: None,
                     passive_wakeup: Default::default(),
@@ -5101,7 +5128,9 @@ mod tests {
                     goal: Value::Null,
                     supports_native_goal: None,
                     supports_native_fork: None,
+                    supports_native_side: None,
                     forked_from: None,
+                    side: None,
                     remote_queue: crate::antigravity::queue::AntigravityQueue::default(),
                     active_turn_id: None,
                     passive_wakeup: Default::default(),

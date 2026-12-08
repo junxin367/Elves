@@ -14,6 +14,9 @@ import { closePopup } from "../ui/popup.js";
 const DECK_STATES = new WeakMap();
 const ACTIVE_DECK_ROOTS = new Set();
 const OPEN_DECK_OVERLAYS = new Set();
+// 用户要求（2026-12-07）多题问答点击当前题目选项后，从最后一次点击起计时 3 秒自动进入下一题；
+// 重复点击或切换/增删多选项会重置计时，取消至未选、进入自由输入、手动翻题/收起或到达末题时取消计时。
+const QUESTION_AUTO_ADVANCE_DELAY_MS = 3000;
 let deckSeq = 0;
 
 function getDeckState(root) {
@@ -30,6 +33,11 @@ function getDeckState(root) {
       activeRequestIndex: 0,
       cachedCards: new Map(),
       questionSteps: new Map(),
+      autoAdvanceTimer: null,
+      autoAdvanceCleanup: null,
+      autoAdvanceRequestKey: "",
+      autoAdvanceStepIndex: -1,
+      autoAdvanceCard: null,
       activeOverlay: null, // { node, trigger, close, isSheet }
       unregisterOverlay: null,
       expandedWrap: null,
@@ -40,6 +48,22 @@ function getDeckState(root) {
     DECK_STATES.set(root, state);
   }
   return state;
+}
+
+function clearQuestionAutoAdvance(state) {
+  if (!state) return;
+  if (state.autoAdvanceTimer !== null) {
+    clearTimeout(state.autoAdvanceTimer);
+    state.autoAdvanceTimer = null;
+  }
+  if (typeof state.autoAdvanceCleanup === "function") {
+    const cleanup = state.autoAdvanceCleanup;
+    state.autoAdvanceCleanup = null;
+    cleanup();
+  }
+  state.autoAdvanceRequestKey = "";
+  state.autoAdvanceStepIndex = -1;
+  state.autoAdvanceCard = null;
 }
 
 function stableCardKey(card, fallbackIndex = 0) {
@@ -113,6 +137,23 @@ export function restoreAllComposerFocusApprovalDecks() {
   return restored;
 }
 
+// 供侧边标签隐藏、页面切后台或主导航切离会话页时取消待执行的 3 秒自动跳题，防止在不可见状态下后台静默跳题。
+export function cancelQuestionAutoAdvance(root) {
+  if (!root) return false;
+  const state = DECK_STATES.get(root);
+  if (!state || state.autoAdvanceTimer === null) return false;
+  clearQuestionAutoAdvance(state);
+  return true;
+}
+
+export function cancelAllQuestionAutoAdvance() {
+  let cancelled = false;
+  for (const root of [...ACTIVE_DECK_ROOTS]) {
+    if (cancelQuestionAutoAdvance(root)) cancelled = true;
+  }
+  return cancelled;
+}
+
 export function getApprovalPanelMode(root) {
   return root ? getDeckState(root).mode : "card";
 }
@@ -139,7 +180,10 @@ export function setApprovalPanelMode(root, nextMode, { silent = false } = {}) {
   const normalized = ["card", "composer-focus", "manual-collapse"].includes(nextMode) ? nextMode : "card";
   const changed = state.mode !== normalized;
   state.mode = normalized;
-  if (normalized !== "card") closeApprovalDeckOverlays(root);
+  if (normalized !== "card") {
+    clearQuestionAutoAdvance(state);
+    closeApprovalDeckOverlays(root);
+  }
   syncDeckRootClasses(root, state);
   if (!silent && (changed || normalized === "card")) {
     root._onApprovalPanelChange?.({
@@ -177,6 +221,7 @@ export function collectExistingApprovalCards(root) {
 export function resetApprovalPanelState(root, { notify = true, dispose = false } = {}) {
   if (!root) return;
   const state = getDeckState(root);
+  clearQuestionAutoAdvance(state);
   closeApprovalDeckOverlays(root);
   if (dispose && state.unregisterOverlay) {
     state.unregisterOverlay();
@@ -360,8 +405,42 @@ function attachDeckHeaderControls(root, state, card, {
 
   // 将控制栏内联合入卡片第一行右侧（零额外垂直高度开销）
   if (isQuestion) {
+    // 用户要求（2026-12-07）对齐紧凑设计稿：问答卡片存在具体问题字段时隐藏冗余的「XXX 需要你回答」独立标题行，
+    // 直接以当前问题行作为第一行并将步进/收起控件内联至第一行右侧；仅无问题字段（如只读无权限提示卡）保留原标题行兜底。
     const header = card.querySelector?.(".question-card-header");
+    const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
+    const activeField = fields[stepIndex] || fields[0] || null;
+    if (activeField) {
+      if (header) header.hidden = true;
+      card.classList?.add?.("has-inline-question-row");
+      const lead = card.querySelector?.(".question-card-lead");
+      if (lead && lead.textContent?.trim()) {
+        let row = lead.parentElement?.classList?.contains("approval-deck-lead-row") ? lead.parentElement : null;
+        if (!row) {
+          row = element("div", "approval-deck-top-row approval-deck-lead-row");
+          lead.before(row);
+          row.append(lead);
+        }
+        row.append(controls);
+        return;
+      }
+      const titleAnchor = activeField.querySelector?.(".question-field-head")
+        || activeField.querySelector?.(".question-field-title, legend");
+      if (titleAnchor) {
+        let row = titleAnchor.parentElement?.classList?.contains("approval-deck-question-row")
+          ? titleAnchor.parentElement : null;
+        if (!row) {
+          row = element("div", "approval-deck-top-row approval-deck-question-row");
+          titleAnchor.before(row);
+          row.append(titleAnchor);
+        }
+        row.append(controls);
+        return;
+      }
+    }
+    card.classList?.remove?.("has-inline-question-row");
     if (header) {
+      header.hidden = false;
       const countPill = header.querySelector?.(".question-count-pill");
       if (countPill) countPill.hidden = stepTotal > 1;
       header.classList.add("approval-deck-top-row");
@@ -424,10 +503,214 @@ function findFirstUnansweredFieldIndex(fields) {
   return -1;
 }
 
+function findAncestorMatching(node, boundary, predicate) {
+  let cur = node?.nodeType === 3 ? node.parentElement : node;
+  while (cur) {
+    if (predicate(cur)) return cur;
+    if (cur === boundary) break;
+    cur = cur.parentElement || cur.parentNode || null;
+  }
+  return null;
+}
+
+function findRadioInput(container) {
+  if (!container) return null;
+  if (container.tagName === "INPUT" && container.type === "radio") return container;
+  const inputs = container.querySelectorAll ? [...container.querySelectorAll("input")] : [];
+  return inputs.find(node => node.type === "radio") || null;
+}
+
+function isOptionNode(node) {
+  return Boolean(node?.classList?.contains("question-option") || node?.classList?.contains("async-question-option"));
+}
+
+function isOptionDisabled(optionEl) {
+  if (!optionEl) return true;
+  if (optionEl.disabled || optionEl.classList?.contains("is-disabled")) return true;
+  if (optionEl.getAttribute?.("aria-disabled") === "true") return true;
+  const radio = findRadioInput(optionEl);
+  if (radio?.disabled) return true;
+  return false;
+}
+
+function isFieldOptionSelected(field) {
+  if (!field) return false;
+  const options = field.querySelectorAll ? [...field.querySelectorAll(".question-option, .async-question-option")] : [];
+  if (options.some(opt =>
+    opt.classList?.contains("is-checked")
+    || opt.getAttribute?.("aria-pressed") === "true"
+    || findRadioInput(opt)?.checked === true
+  )) return true;
+  const inputs = field.querySelectorAll ? [...field.querySelectorAll("input")] : [];
+  return inputs.some(node => node.type === "radio" && node.checked === true);
+}
+
+function isTextInputControl(node) {
+  if (!node) return false;
+  const tag = node.tagName;
+  if (tag === "TEXTAREA") return true;
+  if (tag === "INPUT") {
+    const type = String(node.type || "text").toLowerCase();
+    return !["radio", "checkbox", "button", "submit", "reset", "hidden"].includes(type);
+  }
+  return false;
+}
+
+function isElementHiddenOrInert(node) {
+  if (!node) return false;
+  if (node.hidden === true || node.inert === true) return true;
+  if (typeof node.hasAttribute === "function") {
+    if (node.hasAttribute("hidden") || node.hasAttribute("inert")) return true;
+  } else if (typeof node.getAttribute === "function") {
+    if (node.getAttribute("hidden") !== null || node.getAttribute("inert") !== null) return true;
+  }
+  return false;
+}
+
+function getCardSubmitButton(card) {
+  const actions = card?.querySelector?.(".question-actions");
+  if (!actions?.children) return null;
+  const existingNext = actions.querySelector?.(".approval-step-next-btn");
+  return [...actions.children].find(node => node !== existingNext
+    && (node.type === "submit" || node.classList?.contains("ui-button--primary"))) || null;
+}
+
+function hasActiveModalOverlay() {
+  if (typeof document === "undefined") return false;
+  return Boolean(document.querySelector?.("dialog[open]") || document.body?.classList?.contains?.("modal-open"));
+}
+
+function scheduleQuestionAutoAdvance(card, ctx, stepIndex) {
+  const { state, requestKey } = ctx;
+  clearQuestionAutoAdvance(state);
+  state.autoAdvanceRequestKey = requestKey;
+  state.autoAdvanceStepIndex = stepIndex;
+  state.autoAdvanceCard = card;
+  // 计时窗口内若打开任意原生模态框（dialog.showModal() 同步触发 focusin）或宿主被置为 hidden/inert，
+  // 立即取消计时而非等到 3 秒到期，避免 3 秒内开关模态框回到问答卡后残余跳题；到期或取消时立即解绑。
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    const onGlobalFocusIn = () => {
+      if (hasActiveModalOverlay() || document.hidden === true || findAncestorMatching(card, null, isElementHiddenOrInert)) {
+        clearQuestionAutoAdvance(state);
+      }
+    };
+    document.addEventListener("focusin", onGlobalFocusIn, true);
+    state.autoAdvanceCleanup = () => {
+      document.removeEventListener?.("focusin", onGlobalFocusIn, true);
+    };
+  }
+  state.autoAdvanceTimer = setTimeout(() => {
+    const expectedKey = state.autoAdvanceRequestKey;
+    const expectedStep = state.autoAdvanceStepIndex;
+    const expectedCard = state.autoAdvanceCard;
+    state.autoAdvanceTimer = null;
+    clearQuestionAutoAdvance(state);
+    if (!state.hadRequests || state.mode !== "card") return;
+    if (typeof document !== "undefined" && (document.hidden === true || hasActiveModalOverlay())) return;
+    if (expectedCard !== card || card.isConnected === false) return;
+    if (findAncestorMatching(card, null, isElementHiddenOrInert)) return;
+    if (state.expandedInner && state.expandedInner.firstElementChild !== card) return;
+    if (state.activeRequestKey !== expectedKey) return;
+    const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
+    const curStep = state.questionSteps.get(expectedKey) ?? 0;
+    if (curStep !== expectedStep || curStep >= fields.length - 1) return;
+    if (isQuestionCardSubmitting(card, null, getCardSubmitButton(card))) return;
+    const activeField = fields[curStep];
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    if (activeEl && isTextInputControl(activeEl) && activeField?.contains?.(activeEl)) return;
+    if (!isFieldOptionSelected(activeField)) return;
+    state.questionSteps.set(expectedKey, curStep + 1);
+    card._refreshApprovalDeck?.();
+  }, QUESTION_AUTO_ADVANCE_DELAY_MS);
+}
+
+// 用户要求（2026-12-07）多题问答点击当前题目选项后，3 秒后自动进入下一题且从最后一次点击起重新计时；
+// 通过卡片级事件委托同时覆盖三实例按钮选项与 Codex 异步单选标签，聚焦/输入自由文本框、取消至未选或手动操作立即取消计时。
+function bindQuestionAutoAdvance(card) {
+  if (!card || card._autoAdvanceBound || typeof card.addEventListener !== "function") return;
+  card._autoAdvanceBound = true;
+
+  const cancelIfActive = () => {
+    const ctx = card._autoAdvanceContext;
+    if (ctx?.state && ctx.state.activeRequestKey === ctx.requestKey) {
+      clearQuestionAutoAdvance(ctx.state);
+    }
+  };
+
+  const handleOptionSelection = (event, { fromChange = false } = {}) => {
+    const ctx = card._autoAdvanceContext;
+    if (!ctx?.state) return;
+    const { state, requestKey } = ctx;
+    if (state.activeRequestKey !== requestKey) return;
+    const target = event?.target;
+    if (!target) return;
+    if (findAncestorMatching(target, card, node =>
+      node.classList?.contains("approval-deck-controls")
+      || node.classList?.contains("question-actions")
+    )) {
+      clearQuestionAutoAdvance(state);
+      return;
+    }
+    if (findAncestorMatching(target, card, node =>
+      isTextInputControl(node) || node.classList?.contains("question-secret-wrap")
+    )) {
+      clearQuestionAutoAdvance(state);
+      return;
+    }
+    if (!state.hadRequests || state.mode !== "card" || state.activeRequestKey !== requestKey) return;
+    const fields = card.querySelectorAll ? [...card.querySelectorAll(".question-field")] : [];
+    if (fields.length <= 1) return;
+    const curStep = state.questionSteps.get(requestKey) ?? 0;
+    if (curStep < 0 || curStep >= fields.length - 1) return;
+    if (isQuestionCardSubmitting(card, null, getCardSubmitButton(card))) {
+      clearQuestionAutoAdvance(state);
+      return;
+    }
+    const activeField = fields[curStep];
+    if (!activeField?.contains?.(target)) return;
+    const optionEl = findAncestorMatching(target, activeField, isOptionNode);
+    if (!optionEl) return;
+    if (fromChange) {
+      const radio = findRadioInput(optionEl);
+      if (!radio || !radio.checked || radio.disabled) return;
+    }
+    if (isOptionDisabled(optionEl)) return;
+    // Codex 异步 <label><input type="radio"> 在 label 点击阶段 radio.checked 可能尚未翻转，
+    // 但单选按钮点击后必然处于选中状态；普通按钮选项（单选/多选/布尔）则按点击后的实际选中状态判断，避免取消唯一选项后仍误跳下一题。
+    const hasEnabledRadio = Boolean(findRadioInput(optionEl));
+    if (!hasEnabledRadio && !isFieldOptionSelected(activeField)) {
+      clearQuestionAutoAdvance(state);
+      return;
+    }
+    scheduleQuestionAutoAdvance(card, ctx, curStep);
+  };
+
+  card.addEventListener("click", event => handleOptionSelection(event, { fromChange: false }));
+  card.addEventListener("change", event => {
+    const target = event?.target;
+    if (target?.tagName === "INPUT" && target.type === "radio") {
+      handleOptionSelection(event, { fromChange: true });
+    }
+  });
+  card.addEventListener("focusin", event => {
+    if (findAncestorMatching(event?.target, card, node =>
+      isTextInputControl(node) || node.classList?.contains("question-secret-wrap")
+    )) {
+      cancelIfActive();
+    }
+  });
+  card.addEventListener("input", event => {
+    if (findAncestorMatching(event?.target, card, isTextInputControl)) {
+      cancelIfActive();
+    }
+  });
+}
+
 // 多题问答单步步进：
 // - 以稳定逻辑键（remoteRequestKey）记忆步骤，提交确认/断线重连不跳回第 1 题；
 // - 提交中/确认态保留原「提交中…」按钮绝不替换为「下一题」；
 // - 拦截非末题的表单隐式回车提交，转为步进到下一题；
+// - 非末题点击选项后从最后一次点击起 3 秒自动进入下一题；
 // - 暴露 card._jumpToQuestionIndex(idx) 供三实例表单校验失败时自动定位并切回出错题。
 function applyQuestionStepper(root, state, card, requestKey, request, refreshDeck) {
   const fields = [...card.querySelectorAll(".question-field")];
@@ -435,6 +718,10 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
   card.classList.toggle("is-single-question", stepTotal <= 1);
   card.classList.toggle("is-multi-question", stepTotal > 1);
   if (stepTotal <= 1) {
+    if (state.autoAdvanceCard === card || state.autoAdvanceRequestKey === requestKey) {
+      clearQuestionAutoAdvance(state);
+    }
+    card._autoAdvanceContext = null;
     if (fields[0]) {
       fields[0].hidden = false;
       fields[0].classList.remove("is-step-hidden");
@@ -454,11 +741,14 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
     field.classList.toggle("is-step-hidden", hidden);
   }
 
-  // 暴露最新重绘钩子，避免复用表单监听闭包持有过期 requestCards / onFit
+  // 暴露最新重绘钩子与自动步进上下文，避免复用表单监听闭包持有过期 requestCards / onFit
   card._refreshApprovalDeck = refreshDeck;
+  card._autoAdvanceContext = { root, state, requestKey };
+  bindQuestionAutoAdvance(card);
 
   // 允许表单校验失败时直接跳回对应出错题并聚焦输入区
   card._jumpToQuestionIndex = targetIdx => {
+    clearQuestionAutoAdvance(state);
     const clamped = Math.max(0, Math.min(stepTotal - 1, Number(targetIdx) || 0));
     state.questionSteps.set(requestKey, clamped);
     card._refreshApprovalDeck?.();
@@ -478,6 +768,7 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
       if (total > 1 && cur < total - 1 && !isQuestionCardSubmitting(card, null, submitBtn)) {
         event.preventDefault();
         event.stopImmediatePropagation();
+        clearQuestionAutoAdvance(state);
         state.questionSteps.set(requestKey, cur + 1);
         card._refreshApprovalDeck?.();
       }
@@ -492,6 +783,9 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
     const submitting = isQuestionCardSubmitting(card, request, submitBtn);
     const isLast = stepIndex >= stepTotal - 1;
     if (isLast || submitting) {
+      if (state.autoAdvanceCard === card || state.autoAdvanceRequestKey === requestKey) {
+        clearQuestionAutoAdvance(state);
+      }
       existingNext?.remove();
       if (submitBtn) submitBtn.hidden = false;
       // 异步多题到达末题但存在前置题为空导致提交禁用时，给出明确定位提示
@@ -524,6 +818,7 @@ function applyQuestionStepper(root, state, card, requestKey, request, refreshDec
       nextBtn.disabled = false;
       nextBtn.onclick = event => {
         event.preventDefault();
+        clearQuestionAutoAdvance(state);
         state.questionSteps.set(requestKey, Math.min(stepTotal - 1, stepIndex + 1));
         refreshDeck();
       };
@@ -783,6 +1078,7 @@ export function applyCompactApprovalDeck(root, cards, requests, { onFit = null, 
   const list = Array.isArray(requests) ? requests : [];
 
   if (!requestCards.length) {
+    clearQuestionAutoAdvance(state);
     closeApprovalDeckOverlays(root);
     const hadBefore = state.hadRequests;
     state.hadRequests = false;
@@ -862,6 +1158,19 @@ export function applyCompactApprovalDeck(root, cards, requests, { onFit = null, 
     ? applyQuestionStepper(root, state, activeCard, state.activeRequestKey, activeRequest, rerenderActive)
     : { stepIndex: 0, stepTotal: 0 };
 
+  // 若待执行的自动跳题计时不再匹配当前活跃卡片/题号/展开状态，立即取消，防止误跳过新题目
+  if (state.autoAdvanceTimer !== null) {
+    const stillValid = isQuestion
+      && state.mode === "card"
+      && state.autoAdvanceCard === activeCard
+      && state.autoAdvanceRequestKey === state.activeRequestKey
+      && state.autoAdvanceStepIndex === stepMeta.stepIndex
+      && stepMeta.stepTotal > 1
+      && stepMeta.stepIndex < stepMeta.stepTotal - 1
+      && !isQuestionCardSubmitting(activeCard, activeRequest, getCardSubmitButton(activeCard));
+    if (!stillValid) clearQuestionAutoAdvance(state);
+  }
+
   // 命令/文件审批 PC 拆分主按钮 & 手机单行底栏
   enhanceApprovalSplitActions(root, state, activeCard, activeRequest);
   activeCard.querySelector?.(".approval-actions")?._syncSplitDisabled?.();
@@ -875,6 +1184,7 @@ export function applyCompactApprovalDeck(root, cards, requests, { onFit = null, 
     stepIndex: stepMeta.stepIndex,
     stepTotal: stepMeta.stepTotal,
     onStep: delta => {
+      clearQuestionAutoAdvance(state);
       const next = Math.max(0, Math.min(stepMeta.stepTotal - 1, stepMeta.stepIndex + delta));
       state.questionSteps.set(state.activeRequestKey, next);
       rerenderActive();
@@ -882,6 +1192,7 @@ export function applyCompactApprovalDeck(root, cards, requests, { onFit = null, 
     requestIndex: activeIndex,
     requestTotal: requestCards.length,
     onRequestNav: delta => {
+      clearQuestionAutoAdvance(state);
       const next = Math.max(0, Math.min(requestCards.length - 1, activeIndex + delta));
       state.activeRequestIndex = next;
       state.activeRequestKey = stableCardKey(requestCards[next], next);

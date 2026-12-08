@@ -4,7 +4,7 @@ import { createButton } from "../../ui/button.js";
 import { confirmAction } from "../../ui/dialog.js";
 import { element } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
-import { applyQueuedSendResult, reloadThread, updateComposer } from "../../core/actions.js";
+import { applyQueuedSendResult, reloadThread, scheduleMessages, updateComposer } from "../../core/actions.js";
 import {
   getConversationPanesForThread, notifySidePanesCompactionChanged, readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
@@ -212,6 +212,7 @@ export function renderCompactionBanner(root, id, compaction, options = null) {
             && compactions.get(id) === current) {
           setCompactionState(id, { state: "idle", turnId: current?.turnId, itemId: current?.itemId });
           updateComposer();
+          if (readMainSessionState().selectedId === id && typeof scheduleMessages === "function") scheduleMessages();
           if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
           options?.onUnlocked?.();
         }
@@ -497,6 +498,7 @@ export async function manuallyUnlockCompaction(id) {
   if (compactions.get(id) !== current) return false;
   setCompactionState(id, { state: "idle", turnId: current?.turnId, itemId: current?.itemId });
   updateComposer();
+  if (readMainSessionState().selectedId === id && typeof scheduleMessages === "function") scheduleMessages();
   if (typeof notifySidePanesCompactionChanged === "function") notifySidePanesCompactionChanged(id);
   return true;
 }

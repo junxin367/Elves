@@ -6,6 +6,7 @@ import {
   canMainPaneTakeFocus, getMainPaneRef, notifySidePanesVisibilityChanged, readMainSessionState
 } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session, setPageLeaving } from "../../core/state.js";
+import { cancelAllQuestionAutoAdvance } from "../approval-deck.js";
 import { recoverQuestionReceipts } from "../approval-requests.js";
 import { resetClaudeUsage, syncClaudeUsage } from "../composer/claude-usage.js";
 import { syncComposerMetrics } from "../composer/composer.js";
@@ -390,6 +391,7 @@ export function installPageLifecycle() {
       if (typeof clearConnectionGrace === "function") clearConnectionGrace({ render: false });
       cancelConnectionProbe();
       clearTimeout(streamRetry); setStreamRetry(null);
+      if (typeof cancelAllQuestionAutoAdvance === "function") cancelAllQuestionAutoAdvance();
       if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(false);
       startClientUnreadBadgePolling();
       return;

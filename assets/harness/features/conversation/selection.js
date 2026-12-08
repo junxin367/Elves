@@ -140,7 +140,19 @@ export function canSelectRelatedView(view, id) {
   const isClaudeTarget = claudeThreadId(id);
   const isAgyTarget = antigravityThreadId(id);
   if (view.kind === "side") {
-    return !isClaudeTarget && !isAgyTarget && session?.capabilities?.serviceSideThreads === true;
+    if (isClaudeTarget || session?.capabilities?.serviceSideThreads !== true) return false;
+    if (isAgyTarget) {
+      // 用户要求（2026-12-07）：Antigravity 支持与 Codex 对齐的侧边会话；刷新恢复整页时允许放行并交由 /api/read/thread 核验，
+      // 若当前已加载主会话明确声明不支持侧边（旧版 agy CLI），直接拦截避免无意义跳转。
+      const curThread = readMainSessionState().thread;
+      if (curThread && (curThread.id === view.parentThreadId || curThread.id === view.openedFromThreadId)
+          && curThread.viewKind !== "side" && curThread.serviceSide !== true
+          && typeof curThread.capabilities?.sideThreads === "boolean") {
+        return curThread.capabilities.sideThreads === true;
+      }
+      return session?.capabilities?.antigravitySessions === true;
+    }
+    return true;
   }
   if (isClaudeTarget || isAgyTarget) {
     // 刷新或从新建页/其他会话回退到 Claude/AGY 子代理时，当前 thread 可能尚未加载或属于旧会话；

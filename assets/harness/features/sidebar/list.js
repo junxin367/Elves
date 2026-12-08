@@ -9,6 +9,7 @@ import { setSelectOptions } from "../../ui/select.js";
 import { mutate, reloadThread, selectThread } from "../../core/actions.js";
 import { getMainConversationPane, getMainPaneRef, readMainSessionState } from "../../core/pane-registry.js";
 import { connected, pageLeaving, session, setSidebar, sidebar } from "../../core/state.js";
+import { randomId } from "../../core/util.js";
 import { api, promoteReadPriority } from "../api.js";
 import { appearance } from "../appearance/theme.js";
 import { newChatProjectOptions } from "../composer/creation-state.js";
@@ -37,7 +38,8 @@ import {
   collapsedSidebarSections, markSidebarThreadReadLocally, mergeIncompleteSidebar,
   projectVisibleThreadCounts, recentLimit, search,
   setClientUnreadBadgeRequest, setClientUnreadBadgeTimer, setRecentLimit, setSidebarFilterDeviceId, setSidebarRequest,
-  setSidebarVersion, sidebarAttentionState, sidebarFilterDeviceId, sidebarReadRefreshSuppressions,
+  setSidebarVersion, sidebarAttentionState, sidebarFilterDeviceId, sidebarPriorityRefreshSuppressions,
+  sidebarReadRefreshSuppressions,
   sidebarRecentDateGroups, sidebarRequest, sidebarSideActiveQueues, sidebarTimestamp, sidebarUpdatedAt, sidebarVersion
 } from "./list-state.js";
 import { createSelectedThreadReconciler } from "./selected-thread-reconcile.js";
@@ -193,22 +195,28 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
   if (document.hidden) return refreshClientUnreadBadge();
   const generation = foregroundReadGeneration;
   if (sidebarRequest?.deviceId === session?.device.id && sidebarRequest.generation === generation) {
-    promoteReadPriority(sidebarRequest, resourcePriority);
-    if (fresh || cursor !== sidebarRequest.cursor) {
-      sidebarRequest.again = true;
-      sidebarRequest.nextCursor = fresh ? null : cursor;
+    if (sidebarRequest.version === sidebarVersion) {
+      promoteReadPriority(sidebarRequest, resourcePriority);
+      if (fresh || cursor !== sidebarRequest.cursor) {
+        sidebarRequest.again = true;
+        sidebarRequest.nextCursor = fresh ? null : cursor;
+      }
+      return sidebarRequest.promise;
     }
-    return sidebarRequest.promise;
+    // 已有在途请求已被外部递增 sidebarVersion 作废时，不得把新刷新合并进必将提前 return 的旧请求。
+    sidebarRequest.controller?.abort?.();
+    setSidebarRequest(null);
   }
   const version = setSidebarVersion(sidebarVersion + 1), deviceId = session?.device.id;
   if (sidebarFilterDeviceId !== deviceId) {
     setSidebarFilterDeviceId(deviceId);
     restoreSidebarPreferences();
     sidebarReadRefreshSuppressions.clear();
+    if (typeof sidebarPriorityRefreshSuppressions !== "undefined") sidebarPriorityRefreshSuppressions.clear();
     sidebarSideActiveQueues.clear();
     projectVisibleThreadCounts.clear(); collapsedSidebarSections.clear();
   }
-  const request = { deviceId, generation, controller: new AbortController(), cursor, nextCursor: cursor, again: false, resourcePriority,
+  const request = { deviceId, generation, version, controller: new AbortController(), cursor, nextCursor: cursor, again: false, clearableRetried: false, resourcePriority,
     apiStarted: false, releasePriority: null, promise: null };
   const promise = (async () => {
     do {
@@ -262,6 +270,13 @@ export async function loadSidebar(cursor = null, { fresh = false, resourcePriori
       reconcileSelectedThread(selected);
       if (selected?.hasUnreadTurn && !isActiveThread())
         void markVisibleThreadRead().catch(error => notice(error.message, true));
+      // 若本次侧栏读取期间服务端优先事项代次并发变化导致 recentPriorityClearableIds 被保守置空，
+      // 自动单次补拉最新可清除名单，避免清除按钮消失或其余空闲会话的“移出分组”永久置灰。
+      if (result.recentPriorityClearableComplete === false && !request.again && !request.clearableRetried) {
+        request.clearableRetried = true;
+        request.again = true;
+        request.nextCursor = null;
+      }
     } while (request.again && deviceId === session?.device.id && version === sidebarVersion);
   })();
   request.promise = promise; setSidebarRequest(request);
@@ -308,21 +323,110 @@ async function clearRecentPriority(ids, scope, { single = false } = {}) {
   const current = () => scope === privateInputScope(session);
   priorityClearRequest = request;
   renderSidebar();
+  let needsBlockingRefresh = true;
+  let needsBackgroundRefresh = false;
+  const submittedIds = ids.slice(0, 4096);
+  const receiptId = typeof randomId === "function" ? randomId() : null;
+  const suppressionKey = receiptId ? `req:${receiptId}` : null;
+  const versionBefore = typeof sidebarVersion === "number" ? sidebarVersion : null;
+  if (suppressionKey && typeof sidebarPriorityRefreshSuppressions !== "undefined") {
+    const now = Date.now();
+    for (const [key, expiresAt] of sidebarPriorityRefreshSuppressions) {
+      if (expiresAt < now) sidebarPriorityRefreshSuppressions.delete(key);
+    }
+    // 必须在发起请求前预先登记本次请求 ID，防止 WS/SSE 广播早于 HTTP 回执刷盘到达导致回声抑制失效。
+    sidebarPriorityRefreshSuppressions.set(suppressionKey, now + 30_000);
+  }
   try {
-    // 只发送点击时的候选项；不乐观删行，服务器核对后由原有侧栏事件同步到所有在线端。
+    // 只发送点击时的候选项；不乐观删行，必须等服务端核对落盘后的权威结果。
     // 单次请求最多提交 4096 个会话 ID，与服务端 MAX_CLEAR_IDS 一致；不截断显示名单。
-    const result = await mutate("clearRecentPriority", { threadIds: ids.slice(0, 4096),
-      enabledInstanceIds: enabledInstanceIds() });
-    if (current() && !result.removed) notice(single ? "该会话当前非空闲或存在未读，未移出分组。" : "没有仍可清除的已读会话。");
+    const payload = { threadIds: submittedIds, enabledInstanceIds: enabledInstanceIds() };
+    const result = receiptId
+      ? await mutate("clearRecentPriority", payload, { receiptId })
+      : await mutate("clearRecentPriority", payload);
+    if (!current()) {
+      if (suppressionKey && typeof sidebarPriorityRefreshSuppressions !== "undefined") {
+        sidebarPriorityRefreshSuppressions.delete(suppressionKey);
+      }
+      return;
+    }
+    if (!result.removed) {
+      if (suppressionKey && typeof sidebarPriorityRefreshSuppressions !== "undefined") {
+        sidebarPriorityRefreshSuppressions.delete(suppressionKey);
+      }
+      notice(single ? "该会话当前非空闲或存在未读，未移出分组。" : "没有仍可清除的已读会话。");
+    } else if (Array.isArray(result.recentPriorityIds) && sidebar) {
+      // 用户要求移出分组与清除已读会话响应快捷：服务端已核对并返回最新权威名单时直接应用到本地侧栏，
+      // 跳过关键路径上的二次串行全量 loadSidebar；若仅部分移出、跨服务重启代次或打断了旧在途侧栏则在后台非阻塞补齐最新行状态。
+      const serverRev = Number.isInteger(result.priorityRevision) ? result.priorityRevision : null;
+      const localRev = Number.isInteger(sidebar.priorityRevision) ? sidebar.priorityRevision : null;
+      const serverEpoch = typeof result.priorityEpoch === "string" && result.priorityEpoch ? result.priorityEpoch : null;
+      const localEpoch = typeof sidebar.priorityEpoch === "string" && sidebar.priorityEpoch ? sidebar.priorityEpoch : null;
+      const epochChanged = serverEpoch !== null && localEpoch !== null && serverEpoch !== localEpoch;
+      const sameEpoch = !epochChanged && ((serverEpoch !== null && localEpoch !== null) || (serverEpoch === null && localEpoch === null));
+      const staleByRev = sameEpoch && serverRev !== null && localRev !== null && serverRev <= localRev;
+      const concurrentLegacySidebar = localRev === null && versionBefore !== null
+        && typeof sidebarVersion === "number" && sidebarVersion !== versionBefore;
+      if (!staleByRev) {
+        if (concurrentLegacySidebar) {
+          // 旧版侧栏快照不含 priorityRevision 且请求期间已被其他读取更新：避免用旧回执倒写，改后台补拉。
+          needsBackgroundRefresh = true;
+        } else {
+          const remainingIds = new Set(result.recentPriorityIds);
+          const removedIds = new Set(Array.isArray(result.removedIds) ? result.removedIds : []);
+          sidebar.recentPriorityIds = result.recentPriorityIds;
+          if (serverRev !== null) sidebar.priorityRevision = serverRev;
+          if (serverEpoch !== null) sidebar.priorityEpoch = serverEpoch;
+          if (Array.isArray(sidebar.recentPriorityClearableIds)) {
+            sidebar.recentPriorityClearableIds = sidebar.recentPriorityClearableIds
+              .filter(id => remainingIds.has(id) && !removedIds.has(id));
+          }
+          if (typeof setSidebarVersion === "function" && typeof sidebarVersion === "number") {
+            setSidebarVersion(sidebarVersion + 1);
+          }
+          if (typeof sidebarRequest !== "undefined" && sidebarRequest
+              && sidebarRequest.deviceId === session?.device.id) {
+            // 主动中止被作废的在途侧栏请求并转后台重拉，避免后续刷新合并进旧请求被静默丢弃或漏同步其他变化。
+            sidebarRequest.controller?.abort?.();
+            if (typeof setSidebarRequest === "function") setSidebarRequest(null);
+            needsBackgroundRefresh = true;
+          }
+          if (typeof cacheDisplayData === "function" && typeof sidebarSnapshot === "function") {
+            cacheDisplayData("sidebar", "main", sidebarSnapshot(sidebar));
+          }
+          if (epochChanged) needsBackgroundRefresh = true;
+        }
+      } else if (sidebar.recentPriorityClearableComplete === false) {
+        // 并发在途侧栏可能早于回执落入相同 priorityRevision 但 recentPriorityClearableIds 为保守空表，须后台补拉完整可清除名单。
+        needsBackgroundRefresh = true;
+      }
+      if (!suppressionKey && serverRev !== null && typeof sidebarPriorityRefreshSuppressions !== "undefined") {
+        const now = Date.now();
+        for (const [key, expiresAt] of sidebarPriorityRefreshSuppressions) {
+          if (expiresAt < now) sidebarPriorityRefreshSuppressions.delete(key);
+        }
+        sidebarPriorityRefreshSuppressions.set(`rev:${serverRev}`, now + 10_000);
+      }
+      needsBlockingRefresh = false;
+      if (!staleByRev && result.removed < submittedIds.length) needsBackgroundRefresh = true;
+    } else if (suppressionKey && typeof sidebarPriorityRefreshSuppressions !== "undefined") {
+      sidebarPriorityRefreshSuppressions.delete(suppressionKey);
+    }
   } catch (error) {
+    if (suppressionKey && typeof sidebarPriorityRefreshSuppressions !== "undefined") {
+      sidebarPriorityRefreshSuppressions.delete(suppressionKey);
+    }
     if (current()) notice(error.message, true);
   } finally {
-    if (current()) {
+    if (current() && needsBlockingRefresh) {
       try { await loadSidebar(null, { fresh: true }); }
       catch (error) { if (current()) notice(error.message, true); }
     }
     if (priorityClearRequest === request) priorityClearRequest = null;
     if (current()) renderSidebar();
+    if (current() && needsBackgroundRefresh) {
+      void loadSidebar(null, { fresh: true }).catch(() => {});
+    }
   }
 }
 
@@ -1188,11 +1292,14 @@ export function renderSidebar() {
       entry.state = null;
       entry.stateSig = "idle";
     }
+    const deletion = !readOnly ? threadDeletions.get(threadDeletionKey(item.id)) : null;
+    const deleting = !!deletion && deletion.state !== "confirming";
+    if (deleting) {
+      nextTitleTooltip = `${item.title} · ${deletion.state === "submitting" ? "正在删除会话…" : "待核对删除结果"}`;
+    }
     if (title.title !== nextTitleTooltip) title.title = nextTitleTooltip;
     if (!readOnly) {
       const pinned = pinnedIds.has(item.id) || item.pinned;
-      const deletion = threadDeletions.get(threadDeletionKey(item.id));
-      const deleting = deletion && deletion.state !== "confirming";
       const menuLabel = `${item.title} 的会话菜单`;
       const options = threadMenuOptions(item, {
         pinned, deletion, deleting, independentWindow: independentThreadWindowAvailable(),

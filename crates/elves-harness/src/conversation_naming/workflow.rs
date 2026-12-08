@@ -673,7 +673,8 @@ impl ConversationNaming {
             };
             let outcome = async {
                 let settings = service.settings(&controller).await?;
-                let side = controller.harness.any_side(&id).await;
+                let side = controller.harness.any_side(&id).await
+                    || controller.antigravity.is_side(&id);
                 let spawn_worker = {
                     let mut state = service.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     let is_codex = !crate::claude::Claude::owns_id(&id)
@@ -1653,7 +1654,8 @@ impl ConversationNaming {
         authorization.check().await?;
         // 仅校验会话存在与可访问，不在此同步等外部 WSL 历史；真正后台执行 run() 时再按需同步。
         self.context(controller, id, false, false).await?;
-        let side = controller.harness.any_side(id).await;
+        let side = controller.harness.any_side(id).await
+            || controller.antigravity.is_side(id);
         let lock = self.rename_lock(id).await;
         let _rename = lock.lock().await;
         let permit = authorization.prepare_dispatch().await?;

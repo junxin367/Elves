@@ -52,7 +52,7 @@ function commandGroupAriaLabel(presentation) {
   return presentation.description ? `${presentation.text}，${presentation.description}` : presentation.text;
 }
 
-function renderCommandGroup(items, previous, renderMessage, running = false, historyLoad = null, onScheduleHistoryLoad = null) {
+function renderCommandGroup(items, previous, renderMessage, running = false, historyLoad = null, onScheduleHistoryLoad = null, preferActiveTool = false) {
   const records = Array.isArray(items) ? items : [];
   const group = previous?.classList?.contains("command-group") ? previous : element("details", "command-group");
   let state = group.commandGroupState;
@@ -338,7 +338,7 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
   state.historyLoad = historyLoad;
   state.onScheduleHistoryLoad = onScheduleHistoryLoad;
   const active = running;
-  const presentation = workGroupSummary(records, active);
+  const presentation = workGroupSummary(records, active, { preferActiveTool });
   if (!records.length && historyLoad) {
     presentation.text = "较早的过程记录";
     presentation.description = "展开后加载较早的过程记录";
@@ -355,11 +355,12 @@ function renderCommandGroup(items, previous, renderMessage, running = false, his
 }
 export function renderActivity(turn, work, running, collapsible, renderMessage, showSummary = true, historyLoad = null, passiveStartedAtMs = null, ctx = null) {
   const activitiesMap = ctx?.renderedActivities || renderedActivities;
-  const activeThread = ctx ? ctx.thread : readMainSessionState().thread;
+  const activeThread = ctx && Object.hasOwn(ctx, "thread") ? ctx.thread : readMainSessionState().thread;
   const scheduleRender = ctx?.scheduleMessages || scheduleMessages;
   const scheduleLoad = ctx?.scheduleHistoryLoad || scheduleHistoryLoad;
   const locked = ctx?.compactionLocked ? ctx.compactionLocked() : compactionLocked();
-  const key = `${turn.id}:${work[0]?.id || "pending-thinking"}`;
+  // 区分“带较早过程记录按钮的空占位”与“纯等待思考占位”，防止同轮存在 pendingSteering 时与底部 pending-thinking 键冲突覆盖。
+  const key = `${turn.id}:${work[0]?.id || (historyLoad ? "history-load-pending" : "pending-thinking")}`;
   let activity = activitiesMap.get(key);
   if (!activity && work.length) {
     const pendingKey = `${turn.id}:pending-thinking`;
@@ -399,7 +400,7 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
   node.dataset.activityKey = key;
   activity.turn = turn; activity.work = work; activity.running = running; activity.workCount = work.length; activity.showSummary = showSummary;
   activity.passiveStartedAtMs = passiveStartedAtMs;
-  activity.nativeDialog = ctx ? (ctx.nativeDialog ?? null) : undefined;
+  activity.nativeDialog = ctx && Object.hasOwn(ctx, "nativeDialog") ? (ctx.nativeDialog ?? null) : undefined;
   collapsible &&= showSummary;
   activity.collapsible = collapsible;
   node.classList.toggle("collapsible", collapsible);
@@ -428,7 +429,7 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
     const children = [], commandKeys = new Set(), imageKeys = new Set();
     let pendingHistoryLoad = historyLoad;
     let previousHistoryGroup = activity.commandGroups.get("history");
-    if (!work.length && working) {
+    if (!work.length && working && ctx?.deferWorkingBelow !== true) {
       const thinking = body.querySelector(":scope > .thinking-status") || element("div", "thinking-status working-label", "正在思考");
       thinking.setAttribute("role", "status");
       children.push(thinking);
@@ -451,12 +452,19 @@ export function renderActivity(turn, work, running, collapsible, renderMessage, 
       const records = [];
       while (index < visibleWork.length && isCommandRecord(visibleWork[index])) records.push(visibleWork[index++]);
       const commandKey = records[0].id;
-      const active = working && (records.some(item => ["inProgress", "running"].includes(item.status))
-        || records.at(-1) === turn.items?.at(-1));
+      // 底部已挂载待生效引导气泡并把“正在思考”指示器下移承接时，上方活动组仅保留真实进行中工具/命令的活跃态，
+      // 处于纯思考或工具间空窗时收敛为安静汇总行，避免上下同时出现两个重复的“正在思考”。
+      const deferWorkingBelow = ctx?.deferWorkingBelow === true;
+      const hasActiveNonReasoning = records.some(item =>
+        item.type !== "reasoning" && ["inProgress", "running"].includes(item.status));
+      const active = working && (deferWorkingBelow
+        ? hasActiveNonReasoning
+        : (records.some(item => ["inProgress", "running"].includes(item.status))
+          || records.at(-1) === turn.items?.at(-1)));
       const previous = activity.commandGroups.get(commandKey) || records.map(item => activity.commandGroups.get(item.id)).find(Boolean)
         || previousHistoryGroup;
       previousHistoryGroup = null;
-      const group = renderCommandGroup(records, previous, renderMessage, active, pendingHistoryLoad, scheduleLoad);
+      const group = renderCommandGroup(records, previous, renderMessage, active, pendingHistoryLoad, scheduleLoad, deferWorkingBelow);
       pendingHistoryLoad = null;
       activity.commandGroups.set(commandKey, group); commandKeys.add(commandKey);
       children.push(group);

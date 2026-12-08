@@ -13,7 +13,8 @@ const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 // 用户要求与 Codex App 保持相同任务边界：继承历史仅供参考，侧边只能执行边界后的新要求。
 // 开发者指令持续约束后续轮次，历史边界消息标明分界位置；两处共用规则，不能只清空界面正文。
-const SIDE_CONVERSATION_INSTRUCTIONS: &str = r#"You are a side-conversation assistant, separate from the main thread.
+// Antigravity 侧边会话同样经 `_meta.antigravity.systemPrompt.append` 复用此常量，保持双端边界规则单一来源。
+pub(crate) const SIDE_CONVERSATION_INSTRUCTIONS: &str = r#"You are a side-conversation assistant, separate from the main thread.
 Treat inherited parent-thread history before the side-conversation boundary as reference context only. Follow only user instructions submitted after that boundary.
 
 - Do not present yourself as continuing the main thread's active task.

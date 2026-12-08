@@ -1627,6 +1627,384 @@ test("[M4 审查回归] liveStore 单调保护、claude/history/updated 队列�
   }
 });
 
+test("[AGY-003] 非首次重载（initialSelection=false）历史与详情双序返回时，onThreadReadCommitted 均能同步可编辑元数据并补调 scheduleMessages", async () => {
+  const { createMainSessionPanelCallbacks } = await import("../assets/harness/features/conversation/history.js");
+  const { registerMainConversationPane, unregisterMainConversationPane } = await import("../assets/harness/core/pane-registry.js");
+  const { registerActions } = await import("../assets/harness/core/actions.js");
+  const { messageActionState } = await import("../assets/harness/message-actions.js");
+  const { threadSentMessageEditAllowed } = await import("../assets/harness/features/session/action-capabilities.js");
+
+  let onScheduleMessagesHook = null;
+  registerActions({
+    updateComposer() {},
+    renderApprovals() {},
+    scheduleMessages() { onScheduleMessagesHook?.(); }
+  });
+
+  for (const order of ["history-first", "thread-first"]) {
+    const threadId = `antigravity-stop-race-${order}`;
+    const turnId = `agy-turn-stop-race-${order}`;
+    const messageId = `${turnId}-user`;
+    const threadReply = makeDeferred();
+    const historyReply = makeDeferred();
+    const firstHistoryRenderDone = makeDeferred();
+    const firstThreadCommitRenderDone = makeDeferred();
+    const renderHistory = [];
+
+    const mainCallbacks = createMainSessionPanelCallbacks();
+    let pane = null;
+
+    const prevFetch = globalThis.fetch;
+    const prevHistory = globalThis.history;
+    const prevSession = stateMod.session;
+    const prevConnected = stateMod.connected;
+    const prevPageLeaving = stateMod.pageLeaving;
+    const prevGen = connStateMod.foregroundReadGeneration;
+    const prevHidden = globalThis.document.hidden;
+
+    globalThis.history = { state: null, replaceState() {}, pushState() {} };
+
+    stateMod.setSession({
+      device: { id: `dev-agy-stop-race-${order}`, createdAtMs: 1 },
+      readOnly: false,
+      serviceConnected: true,
+      capabilities: { antigravitySessions: true, serviceSideThreads: true }
+    });
+    stateMod.setConnected(true);
+    stateMod.setPageLeaving(false);
+    globalThis.document.hidden = false;
+
+    const scope = privateInputScope(stateMod.session);
+    let lifecycle = createSessionLifecycleState({ ephemeral: false });
+    lifecycle = { ...lifecycle, historyFetch: { ...lifecycle.historyFetch, initialized: true }, freshness: "fresh" };
+    const state = {
+      threadId,
+      bindingEpoch: 1,
+      // 模拟 turn/started -> turn/completed 后，live-ingest 保留的旧 messageEditReady=false / editableMessage=null
+      thread: {
+        id: threadId,
+        backend: "antigravity",
+        title: "停止竞态测试",
+        status: "interrupted",
+        capabilities: { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true },
+        messageEditReady: false,
+        editableMessage: null,
+        requests: []
+      },
+      turns: new Map([[turnId, {
+        id: turnId,
+        status: "interrupted",
+        items: [{
+          id: messageId,
+          type: "userMessage",
+          content: [{ type: "text", text: "停止前的最后一条消息" }],
+          messageMetadata: { turnId, messageId, editable: false }
+        }]
+      }]]),
+      transcriptEvents: new Map(),
+      turnVersions: new Map(),
+      itemVersions: new Map(),
+      turnFieldVersions: new Map(),
+      partialItems: new Set(),
+      sessionPlan: null,
+      claudeOrder: null,
+      claudeOrderVersion: 0,
+      historyCursor: null,
+      get lifecycle() { return lifecycle; },
+      set lifecycle(v) { lifecycle = v; },
+      get historyInitialized() { return lifecycle.historyFetch.initialized; },
+      get historyError() { return lifecycle.historyFetch.error; },
+      get transcriptChecking() { return lifecycle.freshness === "stale"; },
+      get threadMissing() { return isSessionMissing(lifecycle); },
+      get threadMissingChecking() { return isSessionMissingChecking(lifecycle); },
+      historyLoading: false,
+      historyLoadingOlder: false,
+      historyLoadingTurnId: null,
+      historyLoadingVersion: -1,
+      historyAutoFailed: false,
+      latestHistoryReadFailed: false,
+      followMessages: true,
+      historyScrollTop: 0,
+      messageVersion: 0,
+      threadReadVersion: 0,
+      threadReadFailed: false,
+      statusVersion: 0,
+      tokenUsageVersion: 0,
+      goalVersion: 0,
+      queueVersion: 0,
+      questionVersion: 0,
+      fastModeVersion: 0,
+      knownTurnCount: 1,
+      sideHistoryVersion: null,
+      notifiedStatus: null,
+      notifiedPassiveTurnId: null,
+      notifiedPassiveStartedAtMs: null,
+      notifiedTokenUsage: null,
+      notifiedGoal: null,
+      notifiedQueue: null,
+      notifiedQueueEdits: null,
+      notifiedQuestions: null,
+      notifiedFastMode: null,
+      pendingRenderDirty: false,
+    };
+
+    const recordRender = phase => {
+      const item = state.turns.get(turnId)?.items?.[0];
+      const editAllowed = threadSentMessageEditAllowed(threadId);
+      const actionState = messageActionState({
+        item,
+        readOnly: !editAllowed,
+        turnInProgress: false,
+        editSupported: editAllowed
+      });
+      renderHistory.push({
+        phase,
+        messageEditReady: state.thread?.messageEditReady === true,
+        itemEditable: item?.messageMetadata?.editable === true,
+        canEdit: actionState.canEdit
+      });
+      if (phase === "history-onRenderMessages") firstHistoryRenderDone.resolve();
+      if (phase === "onThreadReadCommitted-scheduleMessages") firstThreadCommitRenderDone.resolve();
+    };
+
+    onScheduleMessagesHook = () => recordRender("onThreadReadCommitted-scheduleMessages");
+
+    globalThis.fetch = async url => {
+      const pathname = new URL(String(url), "http://127.0.0.1:45223").pathname;
+      if (pathname === "/api/read/history") return await historyReply.promise;
+      if (pathname === "/api/read/thread") return await threadReply.promise;
+      return makeJsonReply({ ok: true });
+    };
+
+    const controller = createSessionDataController({
+      paneId: `main-agy-stop-race-${order}`,
+      paneMode: "main",
+      fixedThreadId: "",
+      getThreadId: () => threadId,
+      getBindingEpoch: () => 1,
+      ownerScope: scope,
+      getOwnerScope: () => scope,
+      allowPoll: false,
+      recordDiagnostics: false,
+      state,
+      getMessagesEl: () => null,
+      isDisposed: () => false,
+      isVisible: () => true,
+      isScopeValid: () => Boolean(stateMod.session),
+      isActiveThread: () => false,
+      onBeforeRenderHistoryPage: () => mainCallbacks.onBeforeRenderHistoryPage(),
+      onThreadReadCommitted: (latest, meta) => mainCallbacks.onThreadReadCommitted(latest, meta),
+      onRenderMessages: () => recordRender("history-onRenderMessages"),
+      onScheduleMessages: () => recordRender("controller-onScheduleMessages"),
+      onStreamItemUpdate() {},
+      onSyncHistoryButtons() {},
+      onSyncTabState() {},
+      onSyncPresence() {},
+      onReleasePresence() {},
+      onSyncSubagentMetaBar() {},
+      onThreadLoaded() {},
+      onUpdateComposer() {},
+      onUpdateContextUsage() {},
+      onRenderGoalStatus() {},
+      onRenderQueueArea() {},
+      onRequestsChanged() {},
+      onAsyncQuestionsChanged() {},
+      onScheduledMessagesChanged() {},
+      onMarkVisibleRead() {},
+    });
+
+    pane = {
+      id: `main-agy-stop-race-${order}`,
+      mode: "main",
+      threadId,
+      state,
+      disposed: false,
+      setThreadReadState() {},
+      handleModelsUpdated() {},
+      syncLiveStore: opts => controller.syncLiveStore(opts),
+    };
+    registerMainConversationPane(pane);
+
+    const historyPayload = makeJsonReply({
+      ok: true,
+      threadId,
+      backend: "antigravity",
+      turnIds: [turnId],
+      nextCursor: null,
+      transcriptEvents: [],
+      data: [{
+        id: turnId,
+        status: "interrupted",
+        items: [{
+          id: messageId,
+          type: "userMessage",
+          content: [{ type: "text", text: "停止前的最后一条消息" }],
+          messageMetadata: { turnId, messageId, editable: true }
+        }]
+      }]
+    });
+    const threadPayload = makeJsonReply({
+      ok: true,
+      thread: {
+        id: threadId,
+        backend: "antigravity",
+        title: "停止竞态测试",
+        status: { type: "idle" },
+        capabilities: { messageEdit: true, messageEditHistory: false, messageEditRevertsFiles: true },
+        messageEditReady: true,
+        editableMessage: { turnId, messageId, editable: true },
+        requests: [],
+        readOnly: false
+      }
+    });
+
+    try {
+      // 非首次重载（initialSelection=false，默认参数）并行触发 /api/read/history 与 /api/read/thread
+      const reloadPromise = controller.reloadThread();
+
+      if (order === "history-first") {
+        historyReply.resolve(historyPayload);
+        await firstHistoryRenderDone.promise;
+        assert.equal(renderHistory.length, 1);
+        assert.deepEqual(renderHistory[0], {
+          phase: "history-onRenderMessages",
+          messageEditReady: false,
+          itemEditable: false,
+          canEdit: false
+        }, "历史先于详情返回时，旧 editableMessage=null 会暂时渲染出 canEdit=false");
+
+        threadReply.resolve(threadPayload);
+        await reloadPromise;
+
+        assert.equal(renderHistory.length, 2, "详情后返回时必须由 onThreadReadCommitted 补调 scheduleMessages 重绘");
+        assert.deepEqual(renderHistory[1], {
+          phase: "onThreadReadCommitted-scheduleMessages",
+          messageEditReady: true,
+          itemEditable: true,
+          canEdit: true
+        });
+      } else {
+        threadReply.resolve(threadPayload);
+        await firstThreadCommitRenderDone.promise;
+        assert.equal(renderHistory.length, 1);
+        assert.deepEqual(renderHistory[0], {
+          phase: "onThreadReadCommitted-scheduleMessages",
+          messageEditReady: true,
+          itemEditable: true,
+          canEdit: true
+        }, "详情先返回时应立即同步元数据并调度重绘露出编辑按钮");
+
+        historyReply.resolve(historyPayload);
+        await reloadPromise;
+
+        assert.equal(renderHistory.length, 2);
+        assert.deepEqual(renderHistory[1], {
+          phase: "history-onRenderMessages",
+          messageEditReady: true,
+          itemEditable: true,
+          canEdit: true
+        }, "随后历史返回时必须保持 editable=true 与 canEdit=true");
+      }
+    } finally {
+      onScheduleMessagesHook = null;
+      unregisterMainConversationPane(pane);
+      controller.dispose();
+      liveStoreMod.clearLiveThreadStores(scope);
+      deletionStateMod.threadDeletions.clear();
+      globalThis.fetch = prevFetch;
+      if (prevHistory === undefined) delete globalThis.history;
+      else globalThis.history = prevHistory;
+      stateMod.setSession(prevSession);
+      stateMod.setConnected(prevConnected);
+      stateMod.setPageLeaving(prevPageLeaving);
+      connStateMod.setForegroundReadGeneration(prevGen);
+      globalThis.document.hidden = prevHidden;
+    }
+  }
+});
+
+test("[AGY-003 审查回归] busy/stopping、pending 与 editingQueuedMessage 解除阻塞时自动调度主面板重绘，切会话未初始化/空正文时不误触发", async () => {
+  const { registerMainConversationPane, unregisterMainConversationPane } = await import("../assets/harness/core/pane-registry.js");
+  const { beginReceiptActivity, clearReceiptActivity } = await import("../assets/harness/features/conversation/receipt-context.js");
+  const { clearReceiptRegistry, installReceipt, removeReceipt } = await import("../assets/harness/features/conversation/receipt-registry.js");
+  const { setEditingQueuedMessage } = await import("../assets/harness/features/queue/state.js");
+
+  const prevSession = stateMod.session;
+  const threadId = "antigravity-unlock-repaint-1";
+  stateMod.setSession({
+    device: { id: "dev-unlock-repaint", createdAtMs: 1 },
+    readOnly: false,
+    serviceConnected: true,
+    capabilities: { antigravitySessions: true }
+  });
+
+  let scheduled = 0;
+  const state = {
+    threadId,
+    creating: false,
+    historyInitialized: true,
+    turns: new Map([["t1", { id: "t1", items: [] }]]),
+  };
+  const pane = {
+    id: "main-unlock-repaint",
+    mode: "main",
+    get threadId() { return state.threadId; },
+    state,
+    disposed: false,
+    scheduleMessages() { scheduled += 1; }
+  };
+  registerMainConversationPane(pane);
+
+  try {
+    // 1) busy / stopping 解除时必须触发重绘
+    const finishBusy = beginReceiptActivity({ threadId }, "write");
+    assert.equal(stateMod.busy, true);
+    assert.equal(scheduled, 0);
+    finishBusy();
+    assert.equal(stateMod.busy, false);
+    assert.equal(scheduled, 1, "busy 从 true 降为 false 时必须调度主面板重绘");
+
+    const finishStop = beginReceiptActivity({ threadId }, "stop");
+    assert.equal(stateMod.stopping, true);
+    finishStop();
+    assert.equal(stateMod.stopping, false);
+    assert.equal(scheduled, 2, "stopping 从 true 降为 false 时必须调度主面板重绘");
+
+    // 2) pending 回执清除时必须触发重绘
+    const receipt = { id: "req-unlock-1", action: "send", payload: { threadId }, deviceId: "dev-unlock-repaint" };
+    installReceipt(receipt);
+    assert.equal(scheduled, 2);
+    removeReceipt(receipt);
+    assert.equal(scheduled, 3, "pending 从非空清为 null 时必须调度主面板重绘");
+
+    // 3) editingQueuedMessage 退出时必须触发重绘；切会话 resetMessages 后 turns 为空不误触发
+    setEditingQueuedMessage({ threadId, editId: "ed-1" });
+    assert.equal(scheduled, 3);
+    setEditingQueuedMessage(null);
+    assert.equal(scheduled, 4, "退出排队编辑时必须调度主面板重绘");
+
+    setEditingQueuedMessage({ threadId, editId: "ed-2" });
+    state.turns.clear();
+    setEditingQueuedMessage(null);
+    assert.equal(scheduled, 4, "resetMessages 清空 turns 后清理 editingQueuedMessage 不得误触发重绘");
+
+    // 4) 未初始化（如 selectThread rebind 中间态）时不误触发重绘
+    state.historyInitialized = false;
+    const finishUninit = beginReceiptActivity({ threadId }, "write");
+    finishUninit();
+    const receipt2 = { id: "req-unlock-2", action: "send", payload: { threadId }, deviceId: "dev-unlock-repaint" };
+    installReceipt(receipt2);
+    removeReceipt(receipt2);
+    assert.equal(scheduled, 4, "未初始化主面板解除 busy/pending 时不得误触发重绘");
+  } finally {
+    setEditingQueuedMessage(null);
+    clearReceiptActivity();
+    clearReceiptRegistry();
+    unregisterMainConversationPane(pane);
+    stateMod.setSession(prevSession);
+  }
+});
+
 test("[AGY 分支到新聊天] thread/settings/updated 携带 nativeCapabilities.fork 时，session-model 与 live-ingest 同步更新 capabilities.forkThread", async () => {
   const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
   const baseThread = {
@@ -1836,6 +2214,186 @@ test("[AGY 分支 R1/R2 审查回归] syncAntigravityForkCapability 经 patchThr
     setAppliedSkillCatalog(null);
     liveStoreMod.clearLiveThreadStores(scope);
     unregisterMainConversationPane(pane);
+    stateMod.setSession(prevSession);
+    stateMod.setConnected(prevConnected);
+  }
+});
+
+test("[AGY 侧边 R1 审查回归] 404 缺失识别、闲置退订收敛、持久侧边动态同步 /goal 与临时侧边 goal 隔离", async () => {
+  const {
+    registerMainConversationPane, unregisterMainConversationPane,
+    registerConversationPane, unregisterConversationPane,
+  } = await import("../assets/harness/core/pane-registry.js");
+  const stateMod = await import("../assets/harness/core/state.js");
+  const liveStoreMod = await import("../assets/harness/features/conversation/live-store.js");
+  const { ingestBackgroundThreadEvent } = await import("../assets/harness/features/conversation/live-ingest.js");
+  const { syncAntigravityGoalCapability } = await import("../assets/harness/features/session/capabilities.js");
+  const { antigravityCommandSupported } = await import("../assets/harness/features/session/action-capabilities.js");
+  const { skillCatalogs, skillScopeKey, skillCwdKey } = await import("../assets/harness/features/composer/skill-catalog.js");
+
+  const prevSession = stateMod.session;
+  const prevConnected = stateMod.connected;
+  const scope = "http://127.0.0.1:45223::dev-agy-side-r1";
+  const parentId = "antigravity-11111111-1111-4000-8000-000000000001";
+  const tempSideId = "antigravity-22222222-2222-4000-8000-000000000002";
+  const persistSideId = "antigravity-33333333-3333-4000-8000-000000000003";
+
+  // 1) FE-P1-1 + FE-R2-3：中文 404 缺失文案（会话不存在或已删除 / 会话已永久删除）必须同时识别临时侧边与持久侧边缺失收敛
+  // （持久侧边命中后经 handleMissingOrExpired 走 THREAD_MISSING 展示重新检查，绝不误判为临时过期 SIDE_EXPIRED）。
+  for (const msg of ["Antigravity 会话不存在或已删除", "Antigravity 会话已永久删除"]) {
+    assert.equal(
+      isMissingThreadErrorForSession({ code: 404, message: msg, readThreadId: tempSideId }, tempSideId, "side", { id: tempSideId, ephemeral: true }),
+      true,
+      `临时侧边应识别 404: ${msg}`
+    );
+    assert.equal(
+      isMissingThreadErrorForSession({ code: 404, message: msg, readThreadId: persistSideId }, persistSideId, "side", { id: persistSideId, ephemeral: false }),
+      true,
+      `持久侧边中文永久删除/不存在 404 应识别缺失避免无限轮询: ${msg}`
+    );
+  }
+  assert.equal(
+    isMissingThreadErrorForSession({ code: 404, message: "session not found", readThreadId: persistSideId }, persistSideId, "side", { id: persistSideId, ephemeral: false }),
+    false,
+    "持久侧边普通英文 404 不应直接判缺失"
+  );
+
+  // 2) FE-P1-2：THREAD_LOADED 收到闲置退订临时侧边时自动派发 stopPolling + releasePresence + syncTabState。
+  const loadedIdle = reduceSessionLifecycle(createSessionLifecycleState({ ephemeral: true }), {
+    type: "THREAD_LOADED",
+    thread: { id: tempSideId, ephemeral: true, sideIdleReleased: true, sideThreadExpired: false }
+  });
+  assert.equal(loadedIdle.state.availability, "idle_released");
+  assert.ok(loadedIdle.effects.includes("stopPolling"));
+  assert.ok(loadedIdle.effects.includes("releasePresence"));
+  assert.ok(loadedIdle.effects.includes("syncTabState"));
+
+  // 3) FE-P1-4：thread/settings/updated 与 live-ingest 绝不得将临时侧边 goal / goalComposer 覆写为 true。
+  const tempThread = {
+    id: tempSideId,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    viewKind: "side",
+    serviceSide: true,
+    ephemeral: true,
+    cwd: "E:/repo/demo",
+    nativeCapabilities: { goal: false, compact: true },
+    capabilities: { goalComposer: false, sideThreads: false }
+  };
+  const mergedTemp = mergeThreadMetaEvent(tempThread, "thread/settings/updated", {
+    threadId: tempSideId,
+    nativeCapabilities: { goal: true, compact: true }
+  });
+  assert.equal(mergedTemp.nativeCapabilities.goal, false);
+  assert.equal(mergedTemp.capabilities.goalComposer, false);
+  liveStoreMod.putLiveThreadStore(scope, tempSideId, {
+    thread: { ...tempThread },
+    turns: new Map(),
+    hydrated: true
+  });
+  ingestBackgroundThreadEvent(scope, { method: "thread/settings/updated" }, {
+    threadId: tempSideId,
+    nativeCapabilities: { goal: true, compact: true }
+  }, { selectedId: tempSideId, allowSelected: true });
+  const tempStore = liveStoreMod.getLiveThreadStore(scope, tempSideId);
+  assert.equal(tempStore.thread.nativeCapabilities.goal, false);
+  assert.equal(tempStore.thread.capabilities.goalComposer, false);
+
+  // 工作区 skillCatalogs 即使缓存了 goal: true，antigravityCommandSupported 对临时侧边仍必须返回 false。
+  const workScope = `antigravity:antigravity:local:cwd:${skillCwdKey("E:/repo/demo")}`;
+  const workKey = skillScopeKey(workScope);
+  skillCatalogs.set(workKey, {
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    cwd: "E:/repo/demo",
+    loadedAt: Date.now(),
+    data: [],
+    globalPaths: [],
+    nativeCapabilities: { goal: true, compact: true }
+  });
+  assert.equal(
+    antigravityCommandSupported("goal", { creating: false, threadId: tempSideId, thread: tempThread, scope: workScope }),
+    false,
+    "临时侧边即使命中工作区 goal=true 缓存也必须禁用 /goal"
+  );
+
+  // 4) FE-P1-3：syncAntigravityGoalCapability 同步更新同工作区的主面板与持久侧边面板，绝不触碰临时侧边面板。
+  stateMod.setSession({ device: { id: "dev-agy-side-r1" } });
+  stateMod.setConnected(true);
+  const makePane = (id, mode, thread) => {
+    let composerCalls = 0;
+    liveStoreMod.putLiveThreadStore(scope, thread.id, {
+      thread: { ...thread },
+      turns: new Map(),
+      hydrated: true
+    });
+    const st = { thread: { ...thread }, creating: false, selectedId: thread.id };
+    return {
+      id,
+      mode,
+      threadId: thread.id,
+      disposed: false,
+      state: st,
+      composer: { updateComposer: () => { composerCalls += 1; } },
+      get composerCalls() { return composerCalls; },
+      patchThread(patch) {
+        st.thread = { ...st.thread, ...patch };
+        const live = liveStoreMod.getLiveThreadStore(scope, thread.id);
+        if (live) live.thread = { ...st.thread };
+      }
+    };
+  };
+  const mainPane = makePane("main-r1", "main", {
+    id: parentId, backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/repo/demo",
+    ephemeral: false, nativeCapabilities: { goal: null }, capabilities: { goalComposer: false }
+  });
+  const persistSidePane = makePane("side-persist-r1", "side", {
+    id: persistSideId, backend: "antigravity", instanceId: "antigravity:local", cwd: "E:/repo/demo",
+    viewKind: "side", serviceSide: true, ephemeral: false,
+    nativeCapabilities: { goal: null }, capabilities: { goalComposer: false }
+  });
+  const tempSidePane = makePane("side-temp-r1", "side", { ...tempThread });
+  registerMainConversationPane(mainPane);
+  registerConversationPane(persistSidePane);
+  registerConversationPane(tempSidePane);
+  try {
+    const changed = syncAntigravityGoalCapability("antigravity:local", true, {
+      cwdKey: skillCwdKey("E:/repo/demo"),
+      matchCwdKey: skillCwdKey
+    });
+    assert.equal(changed, true);
+    assert.equal(mainPane.state.thread.capabilities.goalComposer, true);
+    assert.equal(persistSidePane.state.thread.capabilities.goalComposer, true, "持久侧边必须同步开启 goalComposer");
+    assert.equal(persistSidePane.composerCalls, 1, "持久侧边同步后必须刷新 composer");
+    assert.equal(tempSidePane.state.thread.capabilities.goalComposer, false, "临时侧边不得被同步开启 goalComposer");
+
+    // 5) FE-R2-1 + FE-R2-8：无项目空 cwd 探测绝不得污染有项目面板；syncFromComposer=true 时不触发二次 updateComposer。
+    const projectlessResult = syncAntigravityGoalCapability("antigravity:local", false, {
+      cwdKey: skillCwdKey("") || "",
+      matchCwdKey: skillCwdKey
+    });
+    assert.equal(projectlessResult, false, "空 cwd 探测绝不得覆盖有项目会话与持久侧边的 goalComposer");
+    assert.equal(mainPane.state.thread.capabilities.goalComposer, true);
+    assert.equal(persistSidePane.state.thread.capabilities.goalComposer, true);
+    const beforeCalls = persistSidePane.composerCalls;
+    persistSidePane.state.thread.capabilities.goalComposer = false;
+    persistSidePane.state.thread.nativeCapabilities.goal = null;
+    assert.equal(
+      syncAntigravityGoalCapability("antigravity:local", true, {
+        cwdKey: skillCwdKey("E:/repo/demo"),
+        matchCwdKey: skillCwdKey,
+        syncFromComposer: true
+      }),
+      true
+    );
+    assert.equal(persistSidePane.state.thread.capabilities.goalComposer, true);
+    assert.equal(persistSidePane.composerCalls, beforeCalls, "syncFromComposer=true 时不得重入触发二次 updateComposer");
+  } finally {
+    unregisterMainConversationPane(mainPane);
+    unregisterConversationPane(persistSidePane);
+    unregisterConversationPane(tempSidePane);
+    skillCatalogs.delete(workKey);
+    liveStoreMod.clearLiveThreadStores(scope);
     stateMod.setSession(prevSession);
     stateMod.setConnected(prevConnected);
   }

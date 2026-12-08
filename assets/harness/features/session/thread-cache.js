@@ -19,7 +19,9 @@ import {
 } from "../composer/skill-catalog.js";
 import { recentHistoryPage, visibleMessageAnchor } from "../conversation/history-state.js";
 import { normalizeRelatedView, privateInputScope } from "./capabilities.js";
-import { relatedSessionView, relatedThreadViews, threadSubagentCapabilities } from "./related-state.js";
+import {
+  relatedSessionView, relatedThreadViews, threadSideCapabilities, threadSubagentCapabilities
+} from "./related-state.js";
 
 export const threadDisplays = new Map();
 export const cachedModelCatalogs = new Map();
@@ -240,8 +242,11 @@ export function cachedReadingPosition(snapshot, position) {
   return { followMessages: false, scrollTop: position.scrollTop || 0, anchor: containsAnchor ? anchor : null };
 }
 export function sidebarSnapshot(value) {
-  // 保留最后确认的优先事项显示；本地冷启动缓存不携带允许清除的状态证据。
-  const { unreadSideThreads, recentPriorityClearableIds, ...snapshot } = value;
+  // 保留最后确认的优先事项显示；本地冷启动缓存不携带允许清除的状态证据与进程内代次（防服务重启后代次归零误判过期）。
+  const {
+    unreadSideThreads, recentPriorityClearableIds, recentPriorityClearableComplete,
+    priorityRevision, priorityEpoch, ...snapshot
+  } = value;
   // 用户要求项目对齐桌面已保存项目；升级后的离线缓存也只保留已保存项目，旧合成项目的会话回到最近列表。
   const projects = value.projects.filter(project => !project.synthetic);
   const projectIds = new Set(projects.map(project => project.id));
@@ -267,6 +272,9 @@ export function clearReadViews() {
   threadDisplays.clear();
   modelCatalogMemoryCache.clear();
   threadSubagentCapabilities.clear();
+  if (typeof threadSideCapabilities !== "undefined" && threadSideCapabilities) {
+    threadSideCapabilities.clear();
+  }
   clearTimeout(readingPositionTimer); readingPositionTimer = null;
   skillCatalogs.clear(); skillScopeAliases.clear();
   for (const request of skillCatalogRequests.values()) request?.controller?.abort();

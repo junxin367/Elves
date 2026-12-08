@@ -52,7 +52,7 @@ import { retireNativeSideThreads } from "../session/related.js";
 import { readScope, threadDisplayKey, threadDisplays } from "../session/thread-cache.js";
 import {
   applySidebarThreadOutcome, applySidebarThreadQueue, applySidebarThreadReadState, applySidebarThreadStarted,
-  applySidebarThreadStatus, applySidebarThreadTitle, sidebarReadRefreshSuppressions
+  applySidebarThreadStatus, applySidebarThreadTitle, sidebarPriorityRefreshSuppressions, sidebarReadRefreshSuppressions
 } from "../sidebar/list-state.js";
 import { rememberBackgroundThreadDisplay } from "../session/thread-display.js";
 import { sessionMenu, sessionTools } from "../shell-state.js";
@@ -300,9 +300,31 @@ export function receive(event) {
     receiveClaudeHistory(rawParams, dispatched);
     return;
   }
-  const suppressSidebarRefresh = event.method === "remote/sidebarChanged"
+  const isOwnAppliedPriorityEcho = event.method === "remote/sidebarChanged"
+    && rawParams.reason === "priority"
+    && (!rawParams.originDeviceId || rawParams.originDeviceId === session?.device?.id)
+    && typeof sidebarPriorityRefreshSuppressions !== "undefined"
+    && (() => {
+      const now = Date.now();
+      const keys = [];
+      if (typeof rawParams.originRequestId === "string" && rawParams.originRequestId) {
+        keys.push(`req:${rawParams.originRequestId}`);
+      }
+      if (Number.isInteger(rawParams.priorityRevision)) {
+        keys.push(`rev:${rawParams.priorityRevision}`);
+      }
+      for (const key of keys) {
+        const expiresAt = sidebarPriorityRefreshSuppressions.get(key);
+        if (expiresAt == null) continue;
+        sidebarPriorityRefreshSuppressions.delete(key);
+        if (expiresAt >= now) return true;
+      }
+      return false;
+    })();
+  const suppressSidebarRefresh = (event.method === "remote/sidebarChanged"
     && rawParams.reason === "read"
-    && typeof eventThreadId === "string" && sidebarReadRefreshSuppressions.has(eventThreadId);
+    && typeof eventThreadId === "string" && sidebarReadRefreshSuppressions.has(eventThreadId))
+    || isOwnAppliedPriorityEcho;
   scheduleRelatedMenuRefresh(event, { suppressReadRefresh: suppressSidebarRefresh });
   if (event.method === "remote/notification") return;
   if (event.method === "remote/unauthorized") { requireAuthentication(); return; }

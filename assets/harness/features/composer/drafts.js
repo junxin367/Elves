@@ -19,6 +19,7 @@ import { editingQueuedMessage, queuedEdits, sanitizeQueuedEdit } from "../queue/
 import { sameQuotesList, serializeQuotesPayload } from "../quotes/model.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { threadEphemeralState } from "../session/thread-cache.js";
+import { threadDeleted } from "../sidebar/deletion-state.js";
 
 export const drafts = new Map();
 export const skillDrafts = new Map();
@@ -182,9 +183,13 @@ export function ordinaryInputRecord(record) {
   return record && ["send", "create", "editMessage"].includes(record.action) && !goalComposerAction(record.action, record.payload);
 }
 export function rememberDraft() {
-  // 欢迎页/只读初始页没有激活的草稿，空编辑器不能覆盖已恢复的 $new 草稿。
-  if (!readMainSessionState().selectedId && !readMainSessionState().creating) return;
-  if (editingQueuedMessage?.threadId === readMainSessionState().selectedId) { rememberQueuedMessageEdit(); return; }
+  const mainState = readMainSessionState();
+  // 欢迎页/只读初始页没有激活的草稿，空编辑器不能覆盖已恢复的 $new 草稿；
+  // 刚永久删除/关闭的会话在异步 history.back() popstate 离开前也不得将 DOM 残留草稿回写复活。
+  if (!mainState.selectedId && !mainState.creating) return;
+  if (!mainState.creating && mainState.selectedId
+      && typeof threadDeleted === "function" && threadDeleted(mainState.selectedId)) return;
+  if (editingQueuedMessage?.threadId === mainState.selectedId) { rememberQueuedMessageEdit(); return; }
   const key = draftKey(), draft = snapshotDraft(), previous = storedDraft(key);
   const changed = draft.text !== previous.text || !sameSkills(draft.skills, previous.skills)
     || draft.skills.some((skill, index) => (skill._offset ?? 0) !== (previous.skills[index]?._offset ?? 0))

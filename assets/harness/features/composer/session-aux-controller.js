@@ -974,11 +974,14 @@ export function createSessionAuxController({
     const instanceId = t ? conversationInstanceId(t) : "";
     if (!id || creatingNow() || !isScopeValid() || !pane.visible || document.hidden || isMissing() || !t || !instanceId
         || t.sideThreadClosed || session?.capabilities?.sessionMetrics !== true) return null;
-    const source = t.viewKind === "side" || t.serviceSide === true ? "codex-side" : "codex-rollout";
+    const backend = conversationBackend(t);
+    const source = backend === "claude" ? "claude-native"
+      : backend === "antigravity" ? "antigravity-acp"
+      : (t.viewKind === "side" || t.serviceSide === true ? "codex-side" : "codex-rollout");
     return {
       key: JSON.stringify([currentScope(), instanceId, id, source, nativeConnectionVersion]),
       source,
-      payload: { threadId: id, instanceId, backend: conversationBackend(t) }
+      payload: { threadId: id, instanceId, backend }
     };
   }
 

@@ -5,7 +5,7 @@ import { updateSessionMenuAria } from "../../background-tasks.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { sidebar } from "../../core/state.js";
 import { randomId } from "../../core/util.js";
-import { sessionMenu } from "../shell-state.js";
+import { sessionMenu, sessionTools } from "../shell-state.js";
 
 export let relatedSessionView = null;
 export function setRelatedSessionView(value) {
@@ -28,8 +28,13 @@ export let transientHistoryView = null, restoringTransientHistory = null;
 export function setTransientHistoryView(value) { return transientHistoryView = value; }
 export function setRestoringTransientHistory(value) { return restoringTransientHistory = value; }
 export const relatedThreadViews = new Map(), relatedThreadOperations = new Map();
-// 缓存同授权下已确认的 Claude/Antigravity 会话子智能体能力，避免 rebind 暂态下菜单与正文卡片闪现禁用态（UI-007）。
+// 缓存同授权下已确认的 Claude/Antigravity 会话子智能体与侧边能力，避免 rebind 暂态下菜单与正文卡片闪现禁用态（UI-007）。
 export const threadSubagentCapabilities = new Map();
+export const threadSideCapabilities = new Map();
+export function syncRelatedMenuCapabilities() {
+  sessionMenu?.updateContext?.();
+  sessionTools?.updateContext?.();
+}
 export const relatedHistoryKey = "elvesRelatedSession", relatedOperationStorageKey = "elves-related-operations";
 export const sideCreationHistoryKey = "elvesSideCreation";
 export const conversationHistoryKey = "elvesConversationPosition";
@@ -61,7 +66,9 @@ export function persistRelatedOperations(required = false) {
     const records = [...relatedThreadOperations.values()].map(record => ({
       id: record.id, action: record.action, scope: record.scope, parentThreadId: record.parentThreadId,
       threadId: record.threadId, state: record.state, selectionToken: record.selectionToken, autoOpen: record.autoOpen,
-      time: record.time
+      time: record.time,
+      ...(typeof record.message === "string" && record.message ? { message: record.message } : {}),
+      ...(record.terminalUnknown === true ? { terminalUnknown: true } : {})
     }));
     if (records.length) sessionStorage.setItem(relatedOperationStorageKey, JSON.stringify(records));
     else sessionStorage.removeItem(relatedOperationStorageKey);

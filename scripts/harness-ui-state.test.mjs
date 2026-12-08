@@ -2653,6 +2653,7 @@ test("历史消息编辑提交启用锁宽按钮加载态、实时响应分阶�
   let resolveSidebar;
   let sidebarCalls = 0;
   let finished = 0;
+  const scheduledAfterBusy = [];
   const loadingHistory = [];
   const fakeEl = (tag, className = "", text = "") => {
     const el = {
@@ -2690,9 +2691,9 @@ test("历史消息编辑提交启用锁宽按钮加载态、实时响应分阶�
     connected: true, busy: false, stopping: false, pending: null, editingMessage: null, editingQueuedMessage: null,
     compactionLocked: () => false, isActiveThread: () => false, rememberDraft() {},
     messageCopyText: item => item.text, randomId: () => "edit-cid", closeComposerMenus() {},
-    updateComposer() {}, renderMessages() {}, scheduleMessages() {}, resizeEditorInput() {},
+    updateComposer() {}, renderMessages() {}, scheduleMessages() { scheduledAfterBusy.push(context.busy); }, resizeEditorInput() {},
     currentModelId: () => "", captureReceiptOwner: payload => ({ payload }),
-    beginReceiptActivity: () => () => { finished += 1; },
+    beginReceiptActivity: () => { context.busy = true; return () => { context.busy = false; finished += 1; }; },
     clearSentMessageDisplays() {}, selectThread: async () => {},
     loadSidebar: () => { sidebarCalls += 1; return new Promise(resolve => { resolveSidebar = resolve; }); },
     notice() {}, reportMutationError() {},
@@ -2737,6 +2738,8 @@ test("历史消息编辑提交启用锁宽按钮加载态、实时响应分阶�
   await submitPromise;
   assert.equal(sidebarCalls, 1, "应后台触发一次侧栏刷新");
   assert.equal(finished, 1, "不得被未完成的 loadSidebar 阻塞解锁");
+  assert.equal(context.busy, false);
+  assert.deepEqual(scheduledAfterBusy, [true, false], "submitMessageEdit 在 busy 期间触发过渲染，finally 解除 busy 后必须补调一次 scheduleMessages(busy=false)");
   assert.equal(context.editingMessage, null, "提交成功后应立即退出编辑态");
   resolveSidebar?.();
 });
@@ -12703,10 +12706,11 @@ function compactionComposerHarness() {
   });
   vm.runInContext(`function stopGeneration() {
     const pane = {
-      bindingEpoch: selectionVersion || 1,
+      get bindingEpoch() { return selectionVersion || 1; },
       streamKeyPrefix: "",
       isActiveThread: () => isActiveThread(),
       reloadThread: () => (typeof reloadThread === "function" ? reloadThread() : Promise.resolve()),
+      scheduleMessages: () => (typeof scheduleMessages === "function" ? scheduleMessages() : undefined),
     };
     const state = {
       get sending() { return Boolean(sending); },
@@ -12856,6 +12860,111 @@ test("AGY 停止仅提示请求已发送，原生已结束和发送失败保留�
     assert.equal(h.context.active, true, "发送停止请求本身不能提前改写原生执行状态");
     if (response instanceof Error) assert.equal(notices[0][1], true);
   }
+});
+
+test("AGY 点击停止后释放 stopping 必须补调 scheduleMessages 重绘消息编辑按钮（AGY-003）", async () => {
+  const h = compactionComposerHarness();
+  const threadId = "antigravity-stop-edit-1";
+  const turnId = "agy-turn-stop-1";
+  const messageId = `${turnId}-user`;
+  const userItem = {
+    id: messageId,
+    type: "userMessage",
+    messageMetadata: { turnId, messageId, editable: false }
+  };
+  const renderSnapshots = [];
+  const computeCanEdit = phase => {
+    const allowed = h.context.thread?.capabilities?.messageEdit === true
+      && h.context.thread?.messageEditReady === true
+      && !(h.context.thread?.requests?.length);
+    const state = messageActionState({
+      item: userItem,
+      readOnly: !allowed,
+      turnInProgress: h.context.active,
+      editSupported: !h.context.stopping && allowed
+    });
+    const snap = { phase, stopping: h.context.stopping, canEdit: state.canEdit };
+    renderSnapshots.push(snap);
+    return snap;
+  };
+  Object.assign(h.context, {
+    selectedId: threadId,
+    active: true,
+    compaction: { state: "idle" },
+    compacting: false,
+    isAntigravity: () => true,
+    isClaude: () => false,
+    thread: {
+      id: threadId,
+      status: { type: "active" },
+      capabilities: { messageEdit: true, messageEditHistory: false },
+      messageEditReady: false,
+      editableMessage: null,
+      requests: []
+    },
+    mutate: async () => ({ ok: true, threadId, stopRequested: true }),
+    reloadThread: async () => {
+      // 模拟停止回执后 turn/completed 合并进同一轮 await reloadThread()：后端已放行编辑，但 stopping 仍为 true。
+      h.context.active = false;
+      h.context.thread = {
+        ...h.context.thread,
+        status: { type: "idle" },
+        messageEditReady: true,
+        editableMessage: { turnId, messageId, editable: true }
+      };
+      userItem.messageMetadata = { turnId, messageId, editable: true };
+      computeCanEdit("inside-reloadThread");
+    },
+    scheduleMessages: () => {
+      computeCanEdit("after-stop-finally");
+    }
+  });
+  await h.context.stopGeneration();
+  assert.equal(h.context.stopping, false);
+  assert.equal(renderSnapshots.length, 2, "finally 解除 stopping 后必须补调一次 scheduleMessages");
+  assert.deepEqual(renderSnapshots[0], { phase: "inside-reloadThread", stopping: true, canEdit: false });
+  assert.deepEqual(renderSnapshots[1], { phase: "after-stop-finally", stopping: false, canEdit: true });
+
+  // 停止失败分支同样必须在解除 stopping 后补调 scheduleMessages，不留下卡死状态。
+  const failRenders = [];
+  Object.assign(h.context, {
+    active: true,
+    mutate: async () => { throw new Error("停止失败"); },
+    scheduleMessages: () => failRenders.push(h.context.stopping)
+  });
+  await h.context.stopGeneration();
+  assert.deepEqual(failRenders, [false], "停止失败退出 finally 时同样应在 stopping=false 后重绘消息");
+
+  // 停止进行中切换主会话：旧会话 finally 不得误清已切换后新会话的 stopping，也不得向新会话误派发 scheduleMessages。
+  const switchMutateA = deferred();
+  const switchMutateB = deferred();
+  const switchRenders = [];
+  Object.assign(h.context, {
+    selectedId: "antigravity-stop-a",
+    selectionVersion: 1,
+    active: true,
+    thread: { id: "antigravity-stop-a", status: { type: "active" } },
+    mutate: (_action, payload) => payload.threadId === "antigravity-stop-a" ? switchMutateA.promise : switchMutateB.promise,
+    reloadThread: async () => {},
+    scheduleMessages: () => switchRenders.push(h.context.selectedId),
+  });
+  const pendingStopA = h.context.stopGeneration();
+  assert.equal(h.context.stopping, true);
+  // 模拟切换至会话 B（bindingEpoch 推进、onRebind 重置局部 stopping）并在 B 上发起独立停止。
+  h.context.selectedId = "antigravity-stop-b";
+  h.context.selectionVersion = 2;
+  h.context.thread = { id: "antigravity-stop-b", status: { type: "active" } };
+  h.context.stopping = false;
+  const pendingStopB = h.context.stopGeneration();
+  assert.equal(h.context.stopping, true);
+  switchMutateA.resolve({ ok: true, threadId: "antigravity-stop-a", stopRequested: true });
+  await pendingStopA;
+  assert.equal(h.context.stopping, true, "旧会话 A 停止收尾不得误清当前会话 B 进行中的 stopping");
+  assert.deepEqual(switchRenders, [], "旧会话 A 停止收尾不得向已切换的会话 B 误触发 scheduleMessages");
+  switchMutateB.resolve({ ok: true, threadId: "antigravity-stop-b", stopRequested: true });
+  await pendingStopB;
+  assert.equal(h.context.stopping, false);
+  assert.deepEqual(switchRenders, ["antigravity-stop-b"]);
 });
 
 test("取回排队消息后沿用普通输入和发送入口，修改或清空均不自动恢复队列", () => {
@@ -14481,6 +14590,248 @@ test("最近会话优先事项分组右键菜单在删除上方提供带分割�
     "项目视图不显示移出分组");
 });
 
+test("优先事项移出与清除拿到服务端权威名单后直接渲染，跳过阻塞式二次侧栏刷新并去重自身广播回声", async () => {
+  const h = recentSidebarHarness();
+  h.context.copyText = () => {};
+  h.context.threadOpenInMenu = () => null;
+  vm.runInContext(sourceSection("function threadMenuOptions(", "function syncClientUnreadBadge("), h.context);
+  const idleSecond = {
+    id: "idle-second", title: "另一条空闲会话", projectId: "project-a",
+    updatedAt: Date.now(), createdAt: Date.now() - 1000,
+    hasUnreadTurn: false, status: { type: "idle" },
+    priority: { attentionState: "idle", active: false }
+  };
+  h.running.priority = { attentionState: "idle", active: false };
+  h.running.hasUnreadTurn = false;
+  h.running.status = { type: "idle" };
+  h.context.sidebar.recent.push(idleSecond);
+  h.context.sidebar.recentPriorityIds = ["running", "idle-second", "pinned-unread"];
+  h.context.sidebar.recentPriorityClearableIds = ["running", "idle-second"];
+  h.context.sidebarPriorityRefreshSuppressions = new Map();
+  h.context.sidebarVersion = 10;
+  h.context.setSidebarVersion = v => (h.context.sidebarVersion = v);
+  let reqSeq = 0;
+  h.context.randomId = () => `priority-req-${++reqSeq}`;
+  const loads = [];
+  h.context.loadSidebar = async (_cursor, options) => {
+    loads.push(options);
+  };
+  h.context.renderSidebar();
+
+  const rowMenuOptions = (sectionLabel, threadId) => {
+    const row = h.section(sectionLabel).body.querySelectorAll(".thread-row")
+      .find(node => node.dataset.threadId === threadId);
+    assert.ok(row, `${sectionLabel} 缺少会话行 ${threadId}`);
+    return row.querySelector(".row-menu-button").menuOptions;
+  };
+
+  let refreshCalls = 0;
+  const eventsContext = vm.createContext({
+    session: { device: { id: h.context.session.device.id } },
+    sidebarReadRefreshSuppressions: new Set(),
+    sidebarPriorityRefreshSuppressions: h.context.sidebarPriorityRefreshSuppressions,
+    scheduleSidebarRefresh: () => { refreshCalls++; },
+    scheduleRelatedMenuRefresh: () => {},
+    readMainSessionState: () => ({ selectedId: null, followMessages: true }),
+    dispatchBusEvent: () => {},
+    backendAvailable: () => true,
+    connected: true,
+    stream: { readyState: 1 },
+    EventSource: { OPEN: 1 },
+    Date, Number, Set, Map, Array, Object, Boolean, String
+  });
+  vm.runInContext(
+    remoteSource.section(
+      "  const isOwnAppliedPriorityEcho = event.method === \"remote/sidebarChanged\"",
+      "  scheduleRelatedMenuRefresh(event, { suppressReadRefresh: suppressSidebarRefresh });"
+    ).replace(
+      /const isOwnAppliedPriorityEcho/,
+      "function checkPriorityEcho(event, rawParams, eventThreadId) {\n  const isOwnAppliedPriorityEcho"
+    ) + "\n  return suppressSidebarRefresh;\n}",
+    eventsContext
+  );
+
+  // 1) 单条移出：发起 mutate 前即预登记 originRequestId，即便 WS 广播早于 HTTP 回执到达也能精准抑制，且不触发阻塞式 loadSidebar
+  let resolveFirstMutate, seenReceiptId = null;
+  h.context.mutate = (_action, _payload, options) => {
+    seenReceiptId = options?.receiptId;
+    return new Promise(resolve => { resolveFirstMutate = resolve; });
+  };
+  const firstPending = rowMenuOptions("优先事项", "running").find(o => o.value === "removeFromPriority").action();
+  assert.equal(seenReceiptId, "priority-req-1");
+  assert.equal(h.context.sidebarPriorityRefreshSuppressions.has("req:priority-req-1"), true,
+    "发起请求前必须预先登记 req:<receiptId>，防止 WS 广播抢跑 HTTP 回执");
+  assert.equal(
+    eventsContext.checkPriorityEcho(
+      { method: "remote/sidebarChanged" },
+      { reason: "priority", priorityRevision: 42, originDeviceId: h.context.session.device.id, originRequestId: "priority-req-1" },
+      undefined
+    ),
+    true,
+    "早于 HTTP 响应到达的同请求 WS 回声广播必须被抑制"
+  );
+  assert.equal(
+    eventsContext.checkPriorityEcho(
+      { method: "remote/sidebarChanged" },
+      { reason: "priority", priorityRevision: 42, originDeviceId: h.context.session.device.id, originRequestId: "other-tab-req" },
+      undefined
+    ),
+    false,
+    "同设备另一标签页的 priority 变更不得被误抑制"
+  );
+  resolveFirstMutate({
+    ok: true,
+    removed: 1,
+    removedIds: ["running"],
+    recentPriorityIds: ["idle-second", "pinned-unread"],
+    priorityRevision: 42
+  });
+  await firstPending;
+  assert.equal(loads.length, 0, "全部按预期移出且已收到服务端权威名单时不应再发二次全量 loadSidebar");
+  assert.deepEqual(h.ids(h.section("优先事项")), ["idle-second", "pinned-unread"]);
+  assert.deepEqual(h.context.sidebar.recentPriorityClearableIds, ["idle-second"]);
+  assert.equal(h.context.sidebar.priorityRevision, 42);
+  assert.equal(h.context.sidebarVersion, 11, "应用权威名单须递增 sidebarVersion 屏蔽更早发出的在途旧侧栏");
+
+  // 2) 验证其他设备广播不被抑制
+  h.context.sidebarPriorityRefreshSuppressions.set("req:priority-req-other", Date.now() + 10_000);
+  assert.equal(
+    eventsContext.checkPriorityEcho(
+      { method: "remote/sidebarChanged" },
+      { reason: "priority", priorityRevision: 43, originDeviceId: "other-device", originRequestId: "priority-req-other" },
+      undefined
+    ),
+    false,
+    "其他设备触发的 priority 变更不得被抑制"
+  );
+  assert.equal(refreshCalls, 0);
+
+  // 3) 防倒退：WS 快车道侧栏已推进到 priorityRevision=45 时，较慢 HTTP 回执（priorityRevision=43）不得覆写最新名单
+  h.context.sidebar.priorityRevision = 45;
+  h.context.sidebar.recentPriorityIds = ["idle-second", "pinned-unread"];
+  h.context.sidebar.recentPriorityClearableIds = ["idle-second"];
+  h.context.renderSidebar();
+  h.context.mutate = async () => ({
+    ok: true,
+    removed: 1,
+    removedIds: ["idle-second"],
+    recentPriorityIds: ["stale-rev-43-only"],
+    priorityRevision: 43
+  });
+  await rowMenuOptions("优先事项", "idle-second").find(o => o.value === "removeFromPriority").action();
+  assert.deepEqual(h.context.sidebar.recentPriorityIds, ["idle-second", "pinned-unread"],
+    "更低 priorityRevision 的回执不得倒退覆盖已同步的更新侧栏名单");
+  assert.equal(loads.length, 0);
+
+  // 4) 批量清除仅部分移出（如服务端发现另一条刚变未读）：立即移除已清项，并后台非阻塞补拉最新行状态
+  const thirdIdle = {
+    id: "idle-third", title: "第三条空闲会话", projectId: "project-a",
+    updatedAt: Date.now() - 500, createdAt: Date.now() - 1500,
+    hasUnreadTurn: false, status: { type: "idle" },
+    priority: { attentionState: "idle", active: false }
+  };
+  h.context.sidebar.recent.push(thirdIdle);
+  h.context.sidebar.priorityRevision = 45;
+  h.context.sidebar.recentPriorityIds = ["idle-second", "idle-third", "pinned-unread"];
+  h.context.sidebar.recentPriorityClearableIds = ["idle-second", "idle-third"];
+  h.context.renderSidebar();
+  let releaseBackgroundLoad;
+  h.context.loadSidebar = async (_cursor, options) => {
+    loads.push(options);
+    await new Promise(resolve => { releaseBackgroundLoad = resolve; });
+  };
+  h.context.mutate = async () => ({
+    ok: true,
+    removed: 1,
+    removedIds: ["idle-second"],
+    recentPriorityIds: ["idle-third", "pinned-unread"],
+    priorityRevision: 46
+  });
+  await h.node("clear-recent-priority").onclick();
+  assert.deepEqual(h.ids(h.section("优先事项")), ["idle-third", "pinned-unread"],
+    "部分移出时已确认移出的项应立即从界面移除，不阻塞等待后台刷新完成");
+  assert.equal(loads.length, 1, "部分移出须在后台非阻塞触发一次 fresh loadSidebar 同步保留项最新状态");
+  assert.equal(loads[0]?.fresh, true);
+  releaseBackgroundLoad?.();
+
+  // 5) 在途旧 sidebarRequest 被 clearRecentPriority 递增 sidebarVersion 作废时，主动 abort 并转后台补拉
+  let aborted = false;
+  h.context.sidebarRequest = {
+    deviceId: h.context.session.device.id,
+    version: h.context.sidebarVersion,
+    controller: { abort() { aborted = true; } }
+  };
+  h.context.setSidebarRequest = v => (h.context.sidebarRequest = v);
+  h.context.sidebar.priorityRevision = 46;
+  h.context.sidebar.recentPriorityIds = ["idle-third", "pinned-unread"];
+  h.context.sidebar.recentPriorityClearableIds = ["idle-third"];
+  h.context.renderSidebar();
+  h.context.loadSidebar = async (_cursor, options) => { loads.push(options); };
+  h.context.mutate = async () => ({
+    ok: true,
+    removed: 1,
+    removedIds: ["idle-third"],
+    recentPriorityIds: ["pinned-unread"],
+    priorityRevision: 47
+  });
+  await rowMenuOptions("优先事项", "idle-third").find(o => o.value === "removeFromPriority").action();
+  assert.equal(aborted, true, "递增 sidebarVersion 时必须中止旧在途 sidebarRequest");
+  assert.equal(h.context.sidebarRequest, null);
+  assert.equal(loads.length, 2, "中止旧在途侧栏请求后必须在后台补发 fresh loadSidebar，不丢非优先事项更新");
+
+  // 6) 服务重启导致 priorityEpoch 切换且 priorityRevision 归零（1 <= 500）时不得被 staleByRev 误丢弃；
+  // 且 sidebarSnapshot 必须剥离 priorityRevision / priorityEpoch / recentPriorityClearableComplete。
+  vm.runInContext(sourceSection("function sidebarSnapshot(", "function clearReadViews("), h.context);
+  const stripped = h.context.sidebarSnapshot({
+    ...h.context.sidebar,
+    priorityRevision: 500,
+    priorityEpoch: "epoch-old",
+    recentPriorityClearableComplete: true
+  });
+  assert.equal("priorityRevision" in stripped, false, "冷启动缓存不得持久化进程内 priorityRevision");
+  assert.equal("priorityEpoch" in stripped, false, "冷启动缓存不得持久化进程内 priorityEpoch");
+  assert.equal("recentPriorityClearableComplete" in stripped, false);
+
+  h.context.sidebar.priorityEpoch = "epoch-old";
+  h.context.sidebar.priorityRevision = 500;
+  h.context.sidebar.recentPriorityIds = ["idle-second", "pinned-unread"];
+  h.context.sidebar.recentPriorityClearableIds = ["idle-second"];
+  h.context.renderSidebar();
+  h.context.mutate = async () => ({
+    ok: true,
+    removed: 1,
+    removedIds: ["idle-second"],
+    recentPriorityIds: ["pinned-unread"],
+    priorityRevision: 1,
+    priorityEpoch: "epoch-restarted"
+  });
+  await rowMenuOptions("优先事项", "idle-second").find(o => o.value === "removeFromPriority").action();
+  assert.deepEqual(h.ids(h.section("优先事项")), ["pinned-unread"],
+    "跨服务重启（priorityEpoch 变化）即使 priorityRevision 归零也必须立即应用新权威名单");
+  assert.equal(h.context.sidebar.priorityEpoch, "epoch-restarted");
+  assert.equal(h.context.sidebar.priorityRevision, 1);
+  assert.equal(loads.length, 3, "跨服务重启后应在后台补拉一次全量侧栏");
+
+  // 7) 并发在途 loadSidebar 抢先落入同 priorityRevision 但 recentPriorityClearableComplete=false 时，
+  // clearRecentPriority 的 staleByRev 分支必须触发后台补拉恢复清除按钮与移出分组入口。
+  h.context.sidebar.priorityEpoch = "epoch-restarted";
+  h.context.sidebar.priorityRevision = 50;
+  h.context.sidebar.recentPriorityClearableComplete = false;
+  h.context.sidebar.recentPriorityIds = ["idle-second", "pinned-unread"];
+  h.context.sidebar.recentPriorityClearableIds = ["idle-second"];
+  h.context.renderSidebar();
+  h.context.mutate = async () => ({
+    ok: true,
+    removed: 1,
+    removedIds: ["idle-second"],
+    recentPriorityIds: ["pinned-unread"],
+    priorityRevision: 50,
+    priorityEpoch: "epoch-restarted"
+  });
+  await rowMenuOptions("优先事项", "idle-second").find(o => o.value === "removeFromPriority").action();
+  assert.equal(loads.length, 4, "staleByRev 且 recentPriorityClearableComplete=false 时必须触发后台补拉");
+});
+
 // 在单个模块内截取源码片段；省略 end 表示截取到该模块末尾。跨模块片段须分段截取。
 function sourceSection(start, end) {
   return remoteSource.section(start, end);
@@ -14905,6 +15256,7 @@ test("新建会话时 Claude 与 Codex/AGY 在 + 与 / 菜单均稳定展示禁�
     creating: true,
     selectedId: null,
     thread: null,
+    readMainSessionState: () => ({ creating: ctx.creating, selectedId: ctx.selectedId, thread: ctx.thread }),
     modelsScope: "claude:wsl:test",
     modelContextKey: () => "claude:wsl:test",
     modelDefaults: { nativeCapabilities: null },
@@ -14934,6 +15286,7 @@ test("新建会话时 Claude 与 Codex/AGY 在 + 与 / 菜单均稳定展示禁�
     creating: true,
     selectedId: null,
     thread: null,
+    readMainSessionState: () => ({ creating: ctx.creating, selectedId: ctx.selectedId, thread: ctx.thread }),
     claudeCommandSupported: () => false,
     claudeCompactMenuVisible: () => true,
     compactCommandAvailable: () => false,
@@ -15001,10 +15354,10 @@ test("AGY 进入新建/未探测历史会话或打开 + 菜单时主动探测命
   assert.equal(applied.length, 1);
   usable = false;
 
-  // 5) 已有会话已明确 nativeCapabilities.goal 与 fork（true/false）时直接跳过，不重复探测。
+  // 5) 已有会话已明确 nativeCapabilities.goal、fork 与 side（true/false）时直接跳过，不重复探测。
   ctx.creating = false;
   ctx.selectedId = "antigravity-t1";
-  ctx.thread = { id: "antigravity-t1", nativeCapabilities: { goal: true, fork: true } };
+  ctx.thread = { id: "antigravity-t1", nativeCapabilities: { goal: true, fork: true, side: true } };
   ctx.ensureAntigravityCommandCatalog({ interactive: true });
   assert.equal(loaded.length, 2);
 
@@ -16628,7 +16981,7 @@ function sidebarDeletionHarness() {
   vm.runInContext([
     sourceSection("function clearSentMessageDisplays(", "function sentMessageIdentities("),
     sourceSection("function deleteDraft(", "function inputDraftEmpty("),
-    (sourceSection("function threadDeletionK") + "\n" + sourceSection("function filterS", "function res") + "\n" + sourceSection("function applyTh", "async function c")),
+    (sourceSection("function threadDeletionK") + "\n" + sourceSection("function filterSideThreadSidebar", "function res") + "\n" + sourceSection("function applyTh", "async function c")),
   ].join("\n"), context);
   const failReply = () => reply.reject(Object.assign(new TypeError("Failed to fetch"),
     { outcomeUnknown: true, operationState: "unknown" }));
@@ -16794,7 +17147,7 @@ test("删除挂起期间同设备同会话的原生删除事实先生效，迟�
   h.assertControlRetained();
 });
 
-test("删除尚无原生确认时迟到HTTP失败保留原回执unknown，不叠加错误通知", async () => {
+test("删除尚无原生确认时迟到HTTP失败保留原回执unknown并弹出错误提示", async () => {
   const h = sidebarDeletionHarness();
   const deletion = h.context.deleteSidebarThread(h.target);
   await new Promise(resolve => setImmediate(resolve));
@@ -16806,7 +17159,7 @@ test("删除尚无原生确认时迟到HTTP失败保留原回执unknown，不叠
   assert.equal(h.persisted().find(item => item.threadId === h.target.id).state, "unknown");
   assert.equal(h.context.drafts.get(h.target.id), "删除目标草稿");
   assert.equal(h.context.sidebar.recent.some(item => item.id === h.target.id), true);
-  assert.deepEqual(h.notices, []);
+  assert.deepEqual(h.notices, [{ message: "Failed to fetch", error: true }]);
   assert.equal(h.calls.length, 1);
   h.assertControlRetained();
 });
@@ -16826,7 +17179,7 @@ test("其他 Codex 持有明确拒绝删除时展示简洁提示，解除锁定�
   h.assertControlRetained();
 });
 
-test("旧版删除unknown回执使用删除提示且核对时绝不重发", async () => {
+test("旧版删除unknown回执使用删除提示且手动核对仍未知时反馈提示且绝不重发", async () => {
   const h = sidebarDeletionHarness();
   const deletion = h.context.deleteSidebarThread(h.target);
   await new Promise(resolve => setImmediate(resolve));
@@ -16837,7 +17190,7 @@ test("旧版删除unknown回执使用删除提示且核对时绝不重发", asyn
   const key = h.context.threadDeletionKey(h.target.id);
   const record = h.context.threadDeletions.get(key);
   assert.equal(record.state, "unknown");
-  assert.deepEqual(h.notices, [], "未知结果用原会话提示，不另弹通知");
+  assert.deepEqual(h.notices, [{ message: expected, error: true }], "输入区无删除横幅时，unknown 结果必须立即弹删除提示");
   const reads = [];
   h.context.threadDeletionChecks = new Set();
   h.context.api = async path => {
@@ -16849,7 +17202,8 @@ test("旧版删除unknown回执使用删除提示且核对时绝不重发", asyn
   assert.deepEqual(reads, ["/api/receipts/original-delete-receipt"]);
   assert.equal(h.context.threadDeletions.get(key).state, "unknown");
   assert.equal(h.context.drafts.get(h.target.id), "删除目标草稿");
-  assert.deepEqual(h.notices, [], "再次读取仍未知时保留原恢复提示，不叠加 Toast");
+  assert.deepEqual(h.notices, [{ message: expected, error: true }, { message: expected, error: true }],
+    "用户主动点击核对删除结果且仍未知时必须反馈提示");
   assert.equal(h.calls.length, 1);
   h.assertControlRetained();
 });
@@ -16979,10 +17333,213 @@ for (const [label, deletedId, deviceId] of [
     assert.equal(h.context.threadDeletions.get(otherKey), confirmedOther);
     assert.equal(confirmedOther.state, "deleted");
     assert.equal(h.context.drafts.get(h.target.id), "删除目标草稿");
-    assert.deepEqual(h.notices, []);
+    assert.deepEqual(h.notices, [{ message: "Failed to fetch", error: true }]);
     assert.equal(h.calls.length, 1);
     h.assertControlRetained();
   });
+
+test("删除超时返回 pending 后自动按退避轮询原回执：非当前会话异步失败解锁提示、超时转 unknown、原生删除取消定时器", async () => {
+  // 场景 A：删除非当前选中会话后 40s 返回 pending，随后后台轮询收到明确 failed -> 解锁并弹错，绝不重发删除。
+  {
+    const h = sidebarDeletionHarness(), c = h.context;
+    const timers = new Map(), reads = [];
+    let nextTimer = 1;
+    c.threadDeletionChecks = new Set();
+    c.threadDeletionPollTimers = new Map();
+    c.setTimeout = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; };
+    c.clearTimeout = id => { timers.delete(id); };
+    vm.runInContext(sourceSection("async function checkThre"), c);
+    let step = 0;
+    c.api = async (path, _b, _id, _s, options) => {
+      reads.push({ path, priority: options?.resourcePriority });
+      return ++step === 1
+        ? { requestId: "original-delete-receipt", state: "pending", result: {} }
+        : { requestId: "original-delete-receipt", state: "failed", result: { ok: false, message: "WSL 删除进程超时前已被占用拒绝" } };
+    };
+    const deletion = c.deleteSidebarThread(h.target);
+    await new Promise(resolve => setImmediate(resolve));
+    h.reply.reject(Object.assign(new Error("操作仍在处理，请稍后查看会话或回执"), { operationState: "pending", outcomeUnknown: true }));
+    await deletion;
+    const key = c.threadDeletionKey(h.target.id, "device-a");
+    assert.equal(c.selectedId, h.control.id, "目标会话非当前选中会话");
+    assert.equal(c.threadDeletions.get(key).state, "pending");
+    assert.deepEqual(h.notices, [], "刚转入 pending 保持静默");
+    assert.equal(timers.size, 1, "必须自动排入退避轮询定时器");
+    // 触发第 1 次轮询（仍 pending -> 静默并排入第 2 次退避）
+    const [firstId, first] = [...timers.entries()][0];
+    timers.delete(firstId);
+    assert.equal(first.ms, 2000);
+    first.fn();
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.threadDeletions.get(key).state, "pending");
+    assert.deepEqual(h.notices, []);
+    assert.equal(timers.size, 1);
+    // 触发第 2 次轮询（明确 failed -> 解锁并提示原因，定时器清空）
+    const [secondId, second] = [...timers.entries()][0];
+    timers.delete(secondId);
+    assert.equal(second.ms, 3000);
+    second.fn();
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(c.threadDeletions.has(key), false, "明确失败必须解除锁定");
+    assert.equal(timers.size, 0);
+    assert.deepEqual(h.notices, [{ message: "WSL 删除进程超时前已被占用拒绝", error: true }]);
+    assert.equal(h.calls.length, 1, "轮询只查原回执，绝不重发删除");
+    assert.deepEqual(reads, [
+      { path: "/api/receipts/original-delete-receipt", priority: "background" },
+      { path: "/api/receipts/original-delete-receipt", priority: "background" },
+    ]);
+    h.assertControlRetained();
+  }
+
+  // 场景 B：6 次退避轮询均返回 pending -> 收敛为 unknown 并弹超时核对提示，保留原回执 ID。
+  {
+    const h = sidebarDeletionHarness(), c = h.context;
+    const timers = new Map(), delays = [];
+    let nextTimer = 1;
+    c.threadDeletionChecks = new Set();
+    c.threadDeletionPollTimers = new Map();
+    c.setTimeout = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); delays.push(ms); return id; };
+    c.clearTimeout = id => { timers.delete(id); };
+    vm.runInContext(sourceSection("async function checkThre"), c);
+    c.api = async () => ({ requestId: "original-delete-receipt", state: "pending", result: {} });
+    const deletion = c.deleteSidebarThread(h.target);
+    await new Promise(resolve => setImmediate(resolve));
+    h.reply.reject(Object.assign(new Error("pending"), { operationState: "pending", outcomeUnknown: true }));
+    await deletion;
+    while (timers.size > 0) {
+      const [id, entry] = [...timers.entries()][0];
+      timers.delete(id);
+      entry.fn();
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    const key = c.threadDeletionKey(h.target.id, "device-a");
+    assert.deepEqual(delays, [2000, 3000, 4000, 5000, 5000, 5000]);
+    assert.equal(c.threadDeletions.get(key).state, "unknown");
+    assert.equal(c.threadDeletions.get(key).id, "original-delete-receipt");
+    assert.equal(h.notices.length, 1);
+    assert.match(h.notices[0].message, /删除处理超时/);
+    assert.equal(h.notices[0].error, true);
+    assert.equal(h.calls.length, 1);
+  }
+
+  // 场景 C：轮询待触发期间收到原生 thread/deleted（applyThreadDeletion）-> 立即取消定时器，不发多余查询。
+  {
+    const h = sidebarDeletionHarness(), c = h.context;
+    const timers = new Map();
+    let nextTimer = 1, apiCalled = 0;
+    c.threadDeletionChecks = new Set();
+    c.threadDeletionPollTimers = new Map();
+    c.setTimeout = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; };
+    c.clearTimeout = id => { timers.delete(id); };
+    c.api = async () => { apiCalled++; return {}; };
+    vm.runInContext(sourceSection("async function checkThre"), c);
+    const deletion = c.deleteSidebarThread(h.target);
+    await new Promise(resolve => setImmediate(resolve));
+    h.reply.reject(Object.assign(new Error("pending"), { operationState: "pending", outcomeUnknown: true }));
+    await deletion;
+    assert.equal(timers.size, 1);
+    c.applyThreadDeletion(h.target.id, "device-a");
+    assert.equal(timers.size, 0, "applyThreadDeletion 必须立即清理待触发轮询定时器");
+    assert.equal(c.threadDeletionPollTimers.size, 0);
+    assert.equal(apiCalled, 0);
+  }
+});
+
+test("删除核对与提交遇到矛盾成功或矛盾失败回执时，禁止透传误导性成功文案", async () => {
+  // 1) checkThreadDeletion 遇到矛盾 completed / 矛盾 failed
+  for (const response of [
+    { requestId: "original-delete-receipt", state: "completed",
+      result: { ok: true, deleted: true, threadId: "another-thread", message: "会话已永久删除" } },
+    { requestId: "original-delete-receipt", state: "failed",
+      result: { ok: true, deleted: true, threadId: "delete-target", message: "会话已永久删除" } },
+  ]) {
+    const h = sidebarDeletionHarness(), c = h.context;
+    const record = { id: "original-delete-receipt", threadId: h.target.id, deviceId: "device-a", state: "unknown" };
+    const key = c.threadDeletionKey(h.target.id);
+    c.threadDeletions.set(key, record);
+    c.threadDeletionChecks = new Set();
+    c.api = async () => response;
+    vm.runInContext(sourceSection("async function checkThre"), c);
+    await c.checkThreadDeletion(record);
+    assert.equal(c.threadDeletions.get(key).state, "unknown");
+    assert.equal(h.notices.length, 1);
+    assert.equal(h.notices[0].error, true);
+    assert.doesNotMatch(h.notices[0].message, /会话已永久删除/);
+    assert.match(h.notices[0].message, /删除结果尚未确认/);
+  }
+  // 2) deleteSidebarThread 收到矛盾成功回执
+  {
+    const h = sidebarDeletionHarness(), c = h.context;
+    const deletion = c.deleteSidebarThread(h.target);
+    await new Promise(resolve => setImmediate(resolve));
+    h.reply.resolve({ ok: true, deleted: true, threadId: "another-thread", message: "会话已永久删除" });
+    await deletion;
+    const key = c.threadDeletionKey(h.target.id);
+    assert.equal(c.threadDeletions.get(key).state, "unknown");
+    assert.equal(h.notices.length, 1);
+    assert.equal(h.notices[0].error, true);
+    assert.doesNotMatch(h.notices[0].message, /会话已永久删除/);
+    assert.match(h.notices[0].message, /删除结果尚未确认/);
+  }
+});
+
+test("删除锁定时可写设备在输入区与侧栏提示核对入口，全局只读设备保持只读提示优先", async () => {
+  const [composerSrc, menuSrc, listSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/composer/session-menu-controller.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/sidebar/list.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(composerSrc, /const deleting = !session\?\.readOnly && id \? threadDeletionLocked\(id\) : false;/);
+  assert.match(menuSrc, /const deleting = !creating && !session\?\.readOnly && !!id && threadDeletionLocked\(id\);/);
+  assert.match(listSrc, /nextTitleTooltip = `\$\{item\.title\} · \$\{deletion\.state === "submitting" \? "正在删除会话…" : "待核对删除结果"\}`;/);
+
+  // 运行时验证 session-composer 的 deleting / readOnly 优先级计算
+  const placeholderExpr = composerSrc.slice(
+    composerSrc.indexOf("prompt.placeholder = withBackgroundTaskPlaceholder("),
+    composerSrc.indexOf("const modelId = effectiveModelId();")
+  );
+  const blockedExpr = composerSrc.slice(
+    composerSrc.indexOf("const blockedBy = !sessionTypeEnabled"),
+    composerSrc.indexOf("if (capabilities?.recordDiagnostics === true)")
+  );
+  const runState = ({ sessionReadOnly, locked }) => {
+    const prompt = { placeholder: "" }, sendBtn = { disabled: false, title: "" };
+    const ctx = {
+      session: { readOnly: sessionReadOnly, device: { id: "dev-1" } },
+      id: "t-1", t: { id: "t-1" }, creating: false, connected: true, closed: false,
+      sessionTypeEnabled: true, action: "send", editingMsg: null, editingQueued: null,
+      busySending: false, busyStopping: false, permissionsBtn: null,
+      sendController: { isFastWriting: () => false }, compactionSendReason: "", compaction: null,
+      scheduling: false, backend: "antigravity", claudeNativeQ: false, active: false, modelsLoadedAt: 1,
+      fixedThread: false, currentThreadDisplay: () => null, unsupportedImages: false, unsupportedFiles: false,
+      unsupportedProjectless: false, goalReason: "", attachments: { isLoading: () => false },
+      hasPendingReceipt: false, effectivePrompt: "hi", hasAttachments: false,
+      promptReadOnly: sessionReadOnly, readOnly: sessionReadOnly,
+      compacting: false, editing: false, goalMode: false, goalAllowed: false, queueOnly: false,
+      goalComposerPlaceholder: "", capabilities: {}, bgTasks: false, prompt, sendBtn,
+      threadDeletionLocked: () => locked,
+      withBackgroundTaskPlaceholder: text => text,
+      threadReadOnlyMessage: () => (sessionReadOnly ? "当前设备为只读模式" : "当前会话仅支持只读查看"),
+    };
+    vm.createContext(ctx);
+    vm.runInContext(
+      `const deleting = !session?.readOnly && id ? threadDeletionLocked(id) : false;\n${blockedExpr}\n${placeholderExpr}`,
+      ctx
+    );
+    return { promptPlaceholder: prompt.placeholder, sendDisabled: sendBtn.disabled, sendTitle: sendBtn.title };
+  };
+  const writableLocked = runState({ sessionReadOnly: false, locked: true });
+  assert.equal(writableLocked.sendDisabled, true);
+  assert.match(writableLocked.sendTitle, /侧栏菜单核对/);
+  assert.match(writableLocked.promptPlaceholder, /侧栏菜单核对/);
+  const readOnlyLocked = runState({ sessionReadOnly: true, locked: true });
+  assert.equal(readOnlyLocked.sendDisabled, true);
+  assert.equal(readOnlyLocked.promptPlaceholder, "当前设备为只读模式");
+  assert.doesNotMatch(readOnlyLocked.sendTitle, /侧栏菜单核对/);
+});
 
 function sendRecoveryHarness() {
   const actions = [], draftRemovals = [], notices = [], reads = [];
@@ -29945,6 +30502,241 @@ test("Antigravity 实例开放本地转录只读子智能体：仅在后台声�
   assert.equal(context.canSelectRelatedView(agyView, childId), false);
   // 切换至 Codex 子代理仍严格遵循 serviceSubagents
   assert.equal(context.canSelectRelatedView({ kind: "subagent", threadId: "codex-sub", parentThreadId: "codex-main" }, "codex-sub"), false);
+});
+
+test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁编辑、metrics 源隔离、实例高级选项开关与主会话删除提示", async () => {
+  const parentId = "antigravity-027a2c7f-9939-46e3-a555-607bfd5db7c7";
+  const sideId = "antigravity-99999999-1111-4000-8000-000000000002";
+  const capCache = new Map();
+  const context = {
+    creating: false,
+    selectedId: parentId,
+    session: {
+      device: { id: "dev-1" },
+      capabilities: {
+        serviceSubagents: true,
+        serviceSideThreads: true,
+        antigravitySessions: true,
+        sessionMetrics: true,
+      },
+    },
+    thread: { id: parentId, backend: "antigravity", capabilities: { subagents: true, sideThreads: true } },
+    relatedThreadViews: new Map(),
+    relatedSessionView: null,
+    relatedViewForThread: id => (context.relatedSessionView?.threadId === id ? context.relatedSessionView : null),
+    threadSubagentCapabilities: new Map(),
+    threadSideCapabilities: capCache,
+    location: { origin: "http://127.0.0.1:45223" },
+    pageLeaving: false,
+    document: { hidden: false },
+    selectionVersion: 1,
+    nativeConnectionVersion: 1,
+    sessionInstances: [
+      { id: "antigravity:local", backend: "antigravity", label: "Antigravity · 本机", ready: true, legacyDefault: true },
+    ],
+  };
+  vm.createContext(context);
+  vm.runInContext([
+    sourceSection("function claudeThreadId(", "function threadReadOnlyMessage("),
+    sourceSection("function canSelectRelatedView(", "async function selectThread("),
+    sourceSection("function threadSentMessageEditAllowed("),
+    sourceSection("function composerMetricsContext(", "function resetComposerMetrics("),
+  ].join("\n"), context);
+
+  // 1) AGY 主会话声明 capabilities.sideThreads === true 时开放侧边，rebind 暂态走缓存不闪灰；Claude 仍禁用。
+  assert.equal(context.sideThreadsEnabled(), true);
+  capCache.set(JSON.stringify([context.privateInputScope(context.session), parentId]), true);
+  context.thread = null;
+  assert.equal(context.sideThreadsEnabled(parentId), true, "rebind 暂态应命中 threadSideCapabilities 缓存");
+  assert.equal(context.sideThreadsEnabled("claude-00000000-0000-4000-8000-000000000001"), false, "Claude 侧边仍保持禁用");
+
+  // 2) AGY 侧边会话本身 sideThreadsEnabled() 保持 true（保障轮询/租约），但严格禁止手机整页历史消息编辑，且 metrics.source 为 antigravity-acp。
+  context.selectedId = sideId;
+  context.relatedSessionView = { kind: "side", threadId: sideId, parentThreadId: parentId };
+  context.thread = {
+    id: sideId,
+    backend: "antigravity",
+    instanceId: "antigravity:local",
+    viewKind: "side",
+    serviceSide: true,
+    ephemeral: false,
+    parentThreadId: parentId,
+    messageEditReady: true,
+    capabilities: { sideThreads: false, messageEdit: true },
+  };
+  assert.equal(context.sideThreadsEnabled(), true);
+  assert.equal(context.threadSentMessageEditAllowed(sideId), false, "AGY 侧边会话必须优先拦截历史消息编辑入口");
+  const metricsCtx = context.composerMetricsContext();
+  assert.equal(metricsCtx?.source, "antigravity-acp", "AGY 侧边底栏统计必须使用 antigravity-acp，不得写死 codex-side");
+
+  // 3) canSelectRelatedView 对 AGY 侧边在冷刷新放行，主会话显式声明 sideThreads: false 时拦截。
+  context.thread = null;
+  assert.equal(context.canSelectRelatedView({ kind: "side", threadId: sideId, parentThreadId: parentId }, sideId), true);
+  context.thread = { id: parentId, backend: "antigravity", capabilities: { sideThreads: false } };
+  assert.equal(context.canSelectRelatedView({ kind: "side", threadId: sideId, parentThreadId: parentId }, sideId), false);
+
+  // 4) Antigravity 实例设置页高级选项：渲染“持久侧边会话”开关，并在旧 CLI 不支持侧边时禁用提示升级。
+  const settingsModule = await readFile(new URL("../assets/harness/features/settings/instance-settings.js", import.meta.url), "utf8");
+  const advStart = settingsModule.indexOf("  function renderAdvancedOptions()");
+  const advEnd = settingsModule.indexOf("  function currentHiddenModelIds()", advStart);
+  for (const [val, capSide, expectDisabled] of [
+    [false, true, false],
+    [true, true, false],
+    [false, false, true],
+  ]) {
+    const switches = [], cards = [];
+    const ctx = {
+      record: {
+        backend: "antigravity",
+        settings: { persistentSideThreads: val },
+        capabilities: { sideThreads: capSide },
+        extraSettings: [],
+      },
+      content: { append() {} },
+      element: () => ({}),
+      section(_content, label) { cards.push(label); return { label }; },
+      addSwitch(card, key, label, description, checked, unsupported = false) {
+        switches.push({ card, key, label, description, checked, unsupported });
+      },
+      appendExtraOptionRow() {},
+    };
+    rawVm.createContext(ctx);
+    rawVm.runInContext(settingsModule.slice(advStart, advEnd), ctx);
+    ctx.renderAdvancedOptions();
+    assert.deepEqual(cards, ["高级选项"]);
+    assert.equal(switches.length, 1);
+    assert.equal(switches[0].key, "persistentSideThreads");
+    assert.equal(switches[0].checked, val);
+    assert.equal(switches[0].unsupported, expectDisabled);
+  }
+
+  // 5) 删除确认弹窗：Antigravity 主会话包含“所属临时侧边会话将一并关闭。”，Claude 保持不含。
+  const deletionSource = await readFile(new URL("../assets/harness/features/sidebar/thread-deletion.js", import.meta.url), "utf8");
+  assert.match(deletionSource, /\$\{claude \? "" : "所属临时侧边会话将一并关闭。"\}/);
+
+  // 6) R1/方案A 回归：手机整页 AGY 侧边占位符不误显 Codex 文案且不依赖外层闭包 fixedThread；闲置退订临时侧边允许 markRead；设置页 capabilityError 不重复渲染。
+  const composerSource = await readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
+  assert.match(
+    composerSource,
+    /backend === "antigravity" \? \(active \? "继续输入，消息会排队等待发送…"\s*:\s*\(capabilities\?\.fixedThread === true && capabilities\?\.promptPlaceholder \? capabilities\.promptPlaceholder\s*:\s*"给 Antigravity 发送消息，输入 \/ 选择命令…"\)\)/
+  );
+  context.selectedId = sideId;
+  context.thread = {
+    id: sideId,
+    backend: "antigravity",
+    viewKind: "side",
+    serviceSide: true,
+    ephemeral: true,
+    readOnly: true,
+    sideIdleReleased: true,
+    sideThreadExpired: false,
+  };
+  assert.equal(context.threadReadOnly(sideId), true);
+  assert.equal(context.threadActionReadOnly("markRead", sideId), false, "闲置退订的临时侧边必须放行 markRead 以清除未读蓝点");
+  const relatedSource = await readFile(new URL("../assets/harness/features/session/related.js", import.meta.url), "utf8");
+  assert.match(relatedSource, /会话不存在或已删除\|会话已永久删除/);
+  const genStart = settingsModule.indexOf("  function renderSubagentsAndGeneral()");
+  const genEnd = settingsModule.indexOf("  function renderCodexMemory()", genStart);
+  const appendedHints = [];
+  const dedupCtx = {
+    record: {
+      backend: "antigravity",
+      models: [],
+      settings: { hiddenModelIds: [], persistentSideThreads: false },
+      capabilities: { sideThreads: true },
+      capabilityError: "探活超时",
+      extraSettings: [],
+    },
+    content: { append(node) { if (node?.text) appendedHints.push(node.text); } },
+    element: (_tag, _cls, text = "") => ({ text }),
+    section: () => ({ append() {} }),
+    addSwitch() {},
+    appendExtraOptionRow() {},
+  };
+  rawVm.createContext(dedupCtx);
+  rawVm.runInContext(settingsModule.slice(genStart, genEnd) + "\n" + settingsModule.slice(advStart, advEnd), dedupCtx);
+  dedupCtx.renderSubagentsAndGeneral();
+  dedupCtx.renderAdvancedOptions();
+  assert.equal(appendedHints.length, 0, "当 renderModelVisibility 已渲染过空目录 capabilityError 时，常规与高级选项不得重复渲染");
+
+  // 7) 方案 A 架构收口回归：
+  // 7a) panePollingEnabled 面板级纯判定不耦合左侧主面板单例状态（切 Claude / 新建态 / 不支持侧边的 AGY 主会话均不中断右侧轮询）。
+  const agySubagentId = "antigravity-agent-parent__child";
+  const claudeMainId = "claude-00000000-0000-4000-8000-000000000001";
+  for (const mainSetup of [
+    { creating: false, selectedId: claudeMainId, thread: { id: claudeMainId, backend: "claude", capabilities: {} } },
+    { creating: true, selectedId: "", thread: null },
+    { creating: false, selectedId: parentId, thread: { id: parentId, backend: "antigravity", capabilities: { sideThreads: false } } },
+  ]) {
+    context.creating = mainSetup.creating;
+    context.selectedId = mainSetup.selectedId;
+    context.thread = mainSetup.thread;
+    assert.equal(context.panePollingEnabled("side", sideId, null, context.session), true, "AGY 侧边面板冷启动轮询不得受主面板状态干扰");
+    assert.equal(
+      context.panePollingEnabled("side", sideId, { id: sideId, backend: "antigravity", viewKind: "side", serviceSide: true }, context.session),
+      true,
+      "AGY 侧边面板就绪轮询不得受主面板切换影响"
+    );
+    assert.equal(context.panePollingEnabled("subagent", agySubagentId, null, context.session), true, "AGY 子智能体面板轮询不得受主面板影响");
+  }
+  assert.equal(context.panePollingEnabled("side", claudeMainId, null, context.session), false, "Claude 不开放侧边轮询");
+  assert.equal(
+    context.panePollingEnabled("subagent", agySubagentId, { id: agySubagentId, backend: "antigravity", capabilities: { subagents: false } }, context.session),
+    false,
+    "显式声明 subagents: false 的子智能体面板应停止轮询"
+  );
+  const readerSource = await readFile(new URL("../assets/harness/features/conversation/session-reader.js", import.meta.url), "utf8");
+  assert.match(readerSource, /const allowed = panePollingEnabled\(paneMode, activeThreadId\(\), state\.thread\);/);
+
+  // 7b) dismissSideCreation 手机全屏退出（无动画与带动画两条路径）均必须调用 updateComposer 解除输入锁。
+  const dismissFn = relatedSource.slice(
+    relatedSource.indexOf("export function dismissSideCreation("),
+    relatedSource.indexOf("export function requestSideCreationBack(")
+  ).replace(/^export /, "");
+  for (const animate of [false, true]) {
+    let composerUpdated = 0;
+    let exitHandleSeenInComposerUpdate = false;
+    let layoutSynced = 0;
+    let panelRemoved = false;
+    let clearedView = false;
+    const panel = {
+      inert: false,
+      classList: { removed: [], remove(name) { this.removed.push(name); } },
+      remove() { panelRemoved = true; },
+      addEventListener() {},
+    };
+    const workspace = { hidden: false, inert: true };
+    const dismissCtx = {
+      sideCreationView: { record: { id: "req-1", autoOpen: true }, workspace, panel, status: {} },
+      relatedExitTransition: null,
+      sideCreationExitHandle: null,
+      setSideCreationView(v) { if (v === null) clearedView = true; dismissCtx.sideCreationView = v; },
+      ownsRelatedOperation: () => false,
+      persistRelatedOperations() {},
+      finishSideCreationExit() {},
+      syncRelatedSessionLayout() { layoutSynced += 1; },
+      updateComposer() {
+        composerUpdated += 1;
+        exitHandleSeenInComposerUpdate = Boolean(dismissCtx.sideCreationExitHandle);
+      },
+      matchMedia: () => ({ matches: false }),
+      setTimeout: fn => ({ fn }),
+    };
+    rawVm.createContext(dismissCtx);
+    rawVm.runInContext(dismissFn, dismissCtx);
+    dismissCtx.dismissSideCreation({ canceled: true, animate });
+    assert.equal(clearedView, true);
+    assert.equal(workspace.inert, false);
+    assert.equal(composerUpdated, 1, `手机全屏 dismissSideCreation(animate=${animate}) 退出时必须调用 updateComposer()`);
+    if (!animate) {
+      assert.equal(panelRemoved, true);
+      assert.equal(layoutSynced, 1);
+    } else {
+      assert.equal(panel.inert, true);
+      assert.deepEqual(panel.classList.removed, ["session-tools-visible"]);
+      assert.equal(exitHandleSeenInComposerUpdate, true, "带动画退场调用 updateComposer() 时 sideCreationExitHandle 必须已就位，防止提前解除 sessionMenu 冻结");
+    }
+  }
 });
 
 test("统一公共日期时间组件 ui/datetime.js：触发器三档尺寸、左侧无标题快捷栏、复用公共 Select、日历列内同行底栏与 Esc 撤销回焦", async () => {
@@ -47246,6 +48038,10 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
 
     const qaReq = { id: "q1", method: "item/tool/requestUserInput", params: {} };
     deckModule.applyCompactApprovalDeck(root, [qaCard], [qaReq]);
+    assert.equal(header.hidden, true, "存在具体问题字段时须隐藏冗余的“XXX 需要你回答”独立标题行");
+    assert.equal(qaCard.classList.contains("has-inline-question-row"), true);
+    assert.ok(f1.querySelector(".approval-deck-controls"), "步进与收起控制须直接内联到当前活跃第 1 题行右侧");
+    assert.equal(f2.querySelector(".approval-deck-controls"), null);
     assert.equal(f1.hidden, false, "默认显示第 1 题");
     assert.equal(f2.hidden, true, "多题单步默认隐藏第 2 题");
     assert.equal(submitBtn.hidden, true, "非末题隐藏原提交按钮改由下一题推进");
@@ -47266,6 +48062,8 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     assert.equal(fakeSubmitEv.prevented, true, "非末题表单 submit 必须被拦截转为步进下一题");
     assert.equal(f1.hidden, true);
     assert.equal(f2.hidden, false);
+    assert.ok(f2.querySelector(".approval-deck-controls"), "切到第 2 题后步进与收起控制须跟随内联至第 2 题行右侧");
+    assert.equal(f1.querySelector(".approval-deck-controls"), null);
     assert.equal(submitBtn.hidden, false, "末题恢复原提交按钮");
     assert.equal(qaActions.querySelector(".approval-step-next-btn"), null);
 
@@ -47313,6 +48111,26 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
     pill.click();
     assert.equal(deckModule.getApprovalPanelMode(root), "card");
     assert.equal(root.classList.contains("is-approval-collapsed"), false);
+
+    // 只读无权限问答卡（无 .question-field）：须保留原标题行兜底并挂载收起控制（使用独立面板 root 不干扰 5a 步骤记忆）
+    const roRoot = makeMockNode("div", "approval-area");
+    const roQaCard = makeMockNode("section", "approval-card question-card");
+    roQaCard.remoteRequestKey = '["t1","item/tool/requestUserInput","q-ro"]';
+    roQaCard.remoteRequestSignature = "qa-sig-ro";
+    const roHeader = makeMockNode("div", "question-card-header");
+    roHeader.append(makeMockNode("strong", "question-card-title", "Antigravity 需要你回答"));
+    roQaCard.append(roHeader, makeMockNode("small", "muted", "此设备没有问答回复权限"));
+    deckModule.applyCompactApprovalDeck(roRoot, [roQaCard], [{ id: "q-ro", method: "item/tool/requestUserInput", params: {} }]);
+    assert.equal(roHeader.hidden, false, "无具体问题字段（如只读无权限）时须保留标题行兜底");
+    assert.ok(roHeader.querySelector(".approval-deck-controls"), "只读无权限兜底态须在标题行右侧挂载收起按钮");
+    deckModule.resetApprovalPanelState(roRoot, { dispose: true });
+
+    // questionLeadText 须过滤 AGY 通用英文占位句（含单数 The agent has a question.），但保留真实自然语言说明
+    const elicitationModule = await import(new URL("../assets/harness/features/elicitation-form.js", import.meta.url));
+    assert.equal(elicitationModule.questionLeadText({ message: "The agent has a question." }, "item/tool/requestUserInput"), "");
+    assert.equal(elicitationModule.questionLeadText({ message: "The agent has 2 questions." }, "item/tool/requestUserInput"), "");
+    assert.equal(elicitationModule.questionLeadText({ message: "The agent has questions." }, "item/tool/requestUserInput"), "");
+    assert.equal(elicitationModule.questionLeadText({ reason: "请选择发布策略" }, "item/tool/requestUserInput"), "请选择发布策略");
 
     // 5b) 命令审批 + 并发多请求：并存双级导航（项 1/2 + 题 2/2）、拆分菜单挂载 document.body、切换请求自动关闭旧菜单
     const cmdCard = makeMockNode("section", "approval-card command-approval-card");
@@ -47454,6 +48272,496 @@ test("问答与审核重构：文档流停靠、问答展开/收起均叠在排�
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWinDeck;
+  }
+});
+
+test("问答与审核重构：多题问答点击当前题选项后从最后一次点击起 3 秒自动进入下一题，覆盖重置/取消/防误跳边界", async () => {
+  function makeMockNode(tag, className = "", text = "") {
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    const attrs = new Map();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag || "div").toUpperCase(),
+      isConnected: true,
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); for (const t of String(v || "").split(/\s+/).filter(Boolean)) classes.add(t); },
+      classList: {
+        add: (...xs) => xs.forEach(x => classes.add(x)),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        contains: x => classes.has(x),
+        toggle: (x, force) => { const on = force === undefined ? !classes.has(x) : Boolean(force); on ? classes.add(x) : classes.delete(x); return on; },
+      },
+      dataset: {},
+      children: [],
+      parentNode: null,
+      parentElement: null,
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: "",
+      textContent: text,
+      type: "",
+      style: {},
+      get childElementCount() { return this.children.length; },
+      get firstElementChild() { return this.children[0] || null; },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: k => attrs.get(k) ?? null,
+      addEventListener(type, fn, capture = false) {
+        const list = listeners.get(type) || [];
+        list.push({ fn, capture: Boolean(capture) });
+        listeners.set(type, list);
+      },
+      removeEventListener(type, fn) {
+        const list = listeners.get(type);
+        if (!list) return;
+        listeners.set(type, list.filter(item => item.fn !== fn));
+      },
+      dispatchEvent(ev) {
+        const event = {
+          target: this,
+          bubbles: true,
+          _stopped: false,
+          _stoppedImmediate: false,
+          preventDefault() {},
+          stopPropagation() { this._stopped = true; },
+          stopImmediatePropagation() { this._stopped = true; this._stoppedImmediate = true; },
+          ...ev,
+        };
+        let cur = this;
+        while (cur) {
+          for (const item of [...(cur._listeners?.get(event.type) || [])]) {
+            item.fn(event);
+            if (event._stoppedImmediate) break;
+          }
+          if (!event.bubbles || event._stopped) break;
+          cur = cur.parentElement || cur.parentNode || null;
+        }
+      },
+      _listeners: listeners,
+      append(...items) {
+        for (const item of items) {
+          if (!item || typeof item === "string") continue;
+          if (item.parentNode) item.remove();
+          item.parentNode = this; item.parentElement = this;
+          this.children.push(item);
+        }
+      },
+      prepend(...items) {
+        for (const item of [...items].reverse()) {
+          if (!item || typeof item === "string") continue;
+          if (item.parentNode) item.remove();
+          item.parentNode = this; item.parentElement = this;
+          this.children.unshift(item);
+        }
+      },
+      before(...items) {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        for (const item of items) {
+          if (item.parentNode) item.remove();
+          item.parentNode = this.parentNode; item.parentElement = this.parentNode;
+          this.parentNode.children.splice(idx, 0, item);
+        }
+      },
+      remove() {
+        if (!this.parentNode) return;
+        const i = this.parentNode.children.indexOf(this);
+        if (i >= 0) this.parentNode.children.splice(i, 1);
+        this.parentNode = null; this.parentElement = null;
+      },
+      replaceChildren(...items) {
+        for (const old of [...this.children]) { old.parentNode = null; old.parentElement = null; }
+        this.children = [];
+        this.append(...items);
+      },
+      contains(target) {
+        if (target === this) return true;
+        return this.children.some(c => c.contains?.(target));
+      },
+      click() {
+        const ev = {
+          type: "click",
+          target: this,
+          bubbles: true,
+          _stopped: false,
+          preventDefault() {},
+          stopPropagation() { this._stopped = true; },
+        };
+        this.onclick?.(ev);
+        if (!ev._stopped) this.dispatchEvent(ev);
+      },
+      querySelectorAll(sel) {
+        const parts = sel.split(",").map(s => s.trim()).filter(Boolean);
+        const matchesOne = (el, s) => {
+          const tagMatch = /^([a-z]+)?((?:\.[a-zA-Z0-9_-]+)*)$/.exec(s);
+          if (!tagMatch) return false;
+          const [, tagName, clsStr] = tagMatch;
+          if (tagName && el.tagName !== tagName.toUpperCase()) return false;
+          if (clsStr) {
+            for (const c of clsStr.slice(1).split(".")) {
+              if (!el.classList.contains(c)) return false;
+            }
+          }
+          return true;
+        };
+        const out = [];
+        const walk = cur => {
+          for (const ch of cur.children) {
+            if (parts.some(p => matchesOne(ch, p))) out.push(ch);
+            walk(ch);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    };
+    return node;
+  }
+
+  let now = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+
+  const advanceClock = ms => {
+    const target = now + ms;
+    while (true) {
+      let earliest = null;
+      for (const entry of timers.values()) {
+        if (entry.due <= target && (!earliest || entry.due < earliest.due || (entry.due === earliest.due && entry.id < earliest.id))) {
+          earliest = entry;
+        }
+      }
+      if (!earliest) break;
+      now = earliest.due;
+      timers.delete(earliest.id);
+      earliest.fn();
+    }
+    now = target;
+  };
+
+  globalThis.setTimeout = (fn, delay = 0) => {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, delay: Number(delay) || 0, due: now + (Number(delay) || 0) });
+    return id;
+  };
+  globalThis.clearTimeout = id => { timers.delete(id); };
+  const docListeners = new Map();
+  globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
+  globalThis.document = {
+    activeElement: null,
+    createElement: tag => makeMockNode(tag),
+    addEventListener(type, fn, capture = false) {
+      const list = docListeners.get(type) || [];
+      list.push({ fn, capture: Boolean(capture) });
+      docListeners.set(type, list);
+    },
+    removeEventListener(type, fn, capture = false) {
+      const list = docListeners.get(type) || [];
+      docListeners.set(type, list.filter(item => !(item.fn === fn && item.capture === Boolean(capture))));
+    },
+    dispatch(type, ev = {}) {
+      for (const item of [...(docListeners.get(type) || [])]) item.fn(ev);
+    },
+    querySelector: () => null,
+    body: makeMockNode("body"),
+  };
+
+  try {
+    const deckModule = await import(new URL("../assets/harness/features/approval-deck.js", import.meta.url));
+    const root = makeMockNode("div", "approval-area");
+    const qaCard = makeMockNode("section", "approval-card question-card");
+    qaCard.remoteRequestKey = '["t1","item/tool/requestUserInput","q-auto"]';
+    qaCard.remoteRequestSignature = "qa-auto-1";
+    const header = makeMockNode("div", "question-card-header");
+    header.append(makeMockNode("strong", "question-card-title", "Claude 需要你回答"));
+
+    const makeOption = (field, label, { multi = false } = {}) => {
+      const btn = makeMockNode("button", "question-option", label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", "false");
+      btn.onclick = () => {
+        if (btn.disabled) return;
+        const wasSelected = btn.classList.contains("is-checked");
+        if (!multi) {
+          for (const sib of field.querySelectorAll(".question-option")) {
+            sib.classList.remove("is-checked");
+            sib.setAttribute("aria-pressed", "false");
+          }
+          if (!wasSelected) {
+            btn.classList.add("is-checked");
+            btn.setAttribute("aria-pressed", "true");
+          }
+        } else {
+          btn.classList.toggle("is-checked", !wasSelected);
+          btn.setAttribute("aria-pressed", String(!wasSelected));
+        }
+      };
+      return btn;
+    };
+
+    const f1 = makeMockNode("div", "question-field");
+    f1.append(makeMockNode("span", "question-field-title", "第 1 题（多选）"));
+    const q1OptA = makeOption(f1, "选项 A", { multi: true });
+    const q1OptB = makeOption(f1, "选项 B", { multi: true });
+    const q1Disabled = makeOption(f1, "禁用选项", { multi: true });
+    q1Disabled.disabled = true;
+    q1Disabled.classList.add("is-disabled");
+    const q1Other = makeMockNode("textarea", "question-other-input");
+    f1.append(q1OptA, q1OptB, q1Disabled, q1Other);
+
+    const f2 = makeMockNode("div", "question-field");
+    f2.append(makeMockNode("span", "question-field-title", "第 2 题（单选）"));
+    const q2OptA = makeOption(f2, "选项 2A");
+    const q2OptB = makeOption(f2, "选项 2B");
+    f2.append(q2OptA, q2OptB);
+
+    const f3 = makeMockNode("div", "question-field");
+    f3.append(makeMockNode("span", "question-field-title", "第 3 题（末题）"));
+    const q3OptA = makeOption(f3, "选项 3A");
+    f3.append(q3OptA);
+
+    const actions = makeMockNode("div", "approval-actions question-actions");
+    const submitBtn = makeMockNode("button", "ui-button ui-button--primary primary ui-button--sm", "提交回答");
+    submitBtn.type = "submit";
+    actions.append(submitBtn);
+    qaCard.append(header, f1, f2, f3, actions);
+
+    const req = { id: "q-auto", method: "item/tool/requestUserInput", params: {} };
+    deckModule.applyCompactApprovalDeck(root, [qaCard], [req]);
+    assert.equal(f1.hidden, false);
+    assert.equal(f2.hidden, true);
+    assert.equal(f3.hidden, true);
+
+    // 1) 禁用选项点击不得触发自动跳题计时
+    q1Disabled.click();
+    assert.equal(timers.size, 0, "点击禁用选项不得启动自动跳题计时");
+
+    // 2) 点击多选选项 A 后 2 秒再点选项 B：计时必须从最后一次点击重新计算 3 秒
+    q1OptA.click();
+    assert.equal(timers.size, 1, "点击有效选项后应启动 3 秒自动跳题计时");
+    assert.equal([...timers.values()][0].delay, 3000);
+    advanceClock(2000);
+    assert.equal(f1.hidden, false, "未满 3 秒仍停留在第 1 题");
+
+    q1OptB.click();
+    assert.equal(timers.size, 1, "再次点击应重置而非叠加计时器");
+    // 同卡同题重绘不得打断正在计时的 3 秒自动跳题
+    deckModule.applyCompactApprovalDeck(root, [qaCard], [req]);
+    assert.equal(timers.size, 1, "同卡同题刷新不得清空正在计时的自动跳题计时器");
+    advanceClock(2999);
+    assert.equal(f1.hidden, false, "距最后一次点击 2999ms 时仍停留在第 1 题");
+    advanceClock(1);
+    assert.equal(f1.hidden, true, "距最后一次点击满 3000ms 时必须自动进入第 2 题");
+    assert.equal(f2.hidden, false);
+
+    // 3) 取消唯一已选项后不得继续自动跳题
+    q2OptA.click();
+    assert.equal(timers.size, 1);
+    advanceClock(1000);
+    q2OptA.click(); // 再次点击取消选中
+    assert.equal(timers.size, 0, "取消唯一选项至未选状态后必须取消自动跳题计时");
+    advanceClock(5000);
+    assert.equal(f2.hidden, false, "取消选中后等待超过 3 秒仍停留在第 2 题");
+
+    // 4) 切回第 1 题测试聚焦/输入自由文本框取消计时
+    qaCard._jumpToQuestionIndex(0);
+    assert.equal(f1.hidden, false);
+    q1OptA.click(); // 取消 A，仍保留 B 选中 -> 触发 3 秒计时
+    assert.equal(timers.size, 1, "多选取消一项但仍有已选项时从本次点击重新计时");
+    advanceClock(1500);
+    q1Other.dispatchEvent({ type: "focusin", target: q1Other, bubbles: true });
+    assert.equal(timers.size, 0, "聚焦自由回答文本框时必须立即取消自动跳题计时");
+    advanceClock(5000);
+    assert.equal(f1.hidden, false);
+
+    // 5) 手动收起/切换输入框焦点模式取消计时
+    q1OptA.click();
+    assert.equal(timers.size, 1);
+    deckModule.setApprovalPanelMode(root, "composer-focus");
+    assert.equal(timers.size, 0, "卡片收起为胶囊态时必须取消自动跳题计时");
+    advanceClock(5000);
+    deckModule.setApprovalPanelMode(root, "card");
+    assert.equal(f1.hidden, false, "收起期间不得在后台自动跳题");
+
+    // 6) 手动点击「下一题」取消计时，不会 3 秒后连跳两题
+    q1OptA.click();
+    assert.equal(timers.size, 1);
+    advanceClock(1000);
+    qaCard.querySelector(".approval-step-next-btn").click();
+    assert.equal(f2.hidden, false, "手动点击下一题立即进入第 2 题");
+    assert.equal(timers.size, 0, "手动翻题必须取消旧题的自动跳题计时");
+    advanceClock(5000);
+    assert.equal(f2.hidden, false, "手动翻题后不得因残留计时器误跳到第 3 题");
+
+    // 7) 第 2 题选完等待 3 秒自动进入末题（第 3 题），末题点击选项不启动计时且不自动提交
+    q2OptB.click();
+    advanceClock(3000);
+    assert.equal(f3.hidden, false, "第 2 题满 3 秒后自动进入末题");
+    q3OptA.click();
+    assert.equal(timers.size, 0, "末题点击选项不得启动自动跳题计时");
+
+    // 8) Codex 异步多题（role="group" + .question-field-head + <label class="async-question-option"><input type="radio">）
+    //    支持点击标签及键盘 change 触发 3 秒自动跳题，且不使用非法 div>legend 嵌套
+    const asyncCard = makeMockNode("section", "approval-card question-card");
+    asyncCard.remoteRequestKey = '["t1","remote/requestUserInputAsync","q-async"]';
+    asyncCard.remoteRequestSignature = "qa-async-1";
+    const asyncForm = makeMockNode("form", "async-question-form");
+    const af1 = makeMockNode("div", "async-question-field question-field");
+    af1.setAttribute("role", "group");
+    af1.setAttribute("aria-label", "异步第 1 题");
+    const af1Head = makeMockNode("div", "question-field-head");
+    af1Head.append(makeMockNode("span", "question-field-title", "异步第 1 题"));
+    af1.append(af1Head);
+    const radioLabel1 = makeMockNode("label", "async-question-option question-option");
+    const radio1 = makeMockNode("input"); radio1.type = "radio"; radio1.checked = true;
+    const radioCopy1 = makeMockNode("span", "question-option-label", "异步选项 1");
+    radioLabel1.append(radio1, radioCopy1);
+    af1.append(radioLabel1);
+    const af2 = makeMockNode("div", "async-question-field question-field");
+    af2.setAttribute("role", "group");
+    af2.setAttribute("aria-label", "异步第 2 题");
+    const af2Head = makeMockNode("div", "question-field-head");
+    af2Head.append(makeMockNode("span", "question-field-title", "异步第 2 题"));
+    af2.append(af2Head);
+    asyncForm.append(af1, af2);
+    asyncCard.append(makeMockNode("div", "question-card-header"), asyncForm);
+    deckModule.applyCompactApprovalDeck(root, [asyncCard], [{ id: "q-async", method: "remote/requestUserInputAsync", params: {} }]);
+    assert.equal(af1.hidden, false);
+    assert.equal(af2.hidden, true);
+    radioCopy1.click();
+    assert.equal(timers.size, 1, "点击 Codex 异步单选标签子文本应启动 3 秒自动跳题计时");
+    advanceClock(3000);
+    assert.equal(af1.hidden, true);
+    assert.equal(af2.hidden, false, "Codex 异步第 1 题满 3 秒应自动进入第 2 题");
+
+    // 8b) 键盘切换 radio（change 事件）同样触发 3 秒自动跳题；input 事件与点击密码输入包装器须取消计时
+    asyncCard._jumpToQuestionIndex(0);
+    radio1.dispatchEvent({ type: "change", target: radio1, bubbles: true });
+    assert.equal(timers.size, 1, "键盘触发 radio change 应启动 3 秒自动跳题计时");
+    const secretWrap = makeMockNode("div", "question-secret-wrap");
+    const secretInput = makeMockNode("input", "question-input"); secretInput.type = "password";
+    const secretToggle = makeMockNode("button", "ui-input-action-btn");
+    secretWrap.append(secretInput, secretToggle);
+    af1.append(secretWrap);
+    secretToggle.click();
+    assert.equal(timers.size, 0, "点击密码输入框内显隐按钮须立即取消自动跳题计时");
+    radio1.dispatchEvent({ type: "change", target: radio1, bubbles: true });
+    assert.equal(timers.size, 1);
+    secretInput.dispatchEvent({ type: "input", target: secretInput, bubbles: true });
+    assert.equal(timers.size, 0, "在文本/密码输入框输入时须立即取消自动跳题计时");
+
+    // 8c) 并发多请求切换（onRequestNav）、隐藏/inert 祖先（切离会话页/侧边标签）与 document.hidden 切后台均不得后台静默跳题
+    const workspaceShell = makeMockNode("div", "workspace-shell");
+    workspaceShell.append(root);
+    const elicitationMod = await import(new URL("../assets/harness/features/elicitation-form.js", import.meta.url));
+    const leadCard = makeMockNode("section", "approval-card question-card");
+    leadCard.remoteRequestKey = '["t1","item/tool/requestUserInput","q-lead"]';
+    leadCard.remoteRequestSignature = "qa-lead-1";
+    elicitationMod.appendQuestionHeader(leadCard, "Antigravity 需要你回答", 2, "部署前请确认策略");
+    const lf1 = makeMockNode("div", "question-label question-field");
+    lf1.append(elicitationMod.createQuestionFieldHead({ text: "策略第 1 题" }));
+    let l1Picked = false;
+    const l1Opt = elicitationMod.createQuestionOptionRow({
+      index: 0,
+      label: "灰度 10%",
+      onClick: () => {
+        l1Picked = !l1Picked;
+        elicitationMod.syncQuestionOptionState(l1Opt, l1Picked);
+      },
+    });
+    lf1.append(l1Opt);
+    const lf2 = makeMockNode("div", "question-label question-field");
+    lf2.append(elicitationMod.createQuestionFieldHead({ text: "策略第 2 题" }));
+    leadCard.append(lf1, lf2);
+    deckModule.applyCompactApprovalDeck(root, [leadCard], [
+      { id: "q-lead", method: "item/tool/requestUserInput", params: {} },
+    ]);
+    deckModule.applyCompactApprovalDeck(root, [leadCard, asyncCard], [
+      { id: "q-lead", method: "item/tool/requestUserInput", params: {} },
+      { id: "q-async", method: "remote/requestUserInputAsync", params: {} },
+    ]);
+    assert.ok(leadCard.querySelector(".approval-deck-lead-row")?.querySelector(".approval-deck-controls"), "含业务导语的多题问答控件须挂载在导语行右侧");
+    // 真实 createQuestionOptionRow 集成触发：点击后切请求应取消计时
+    l1Opt.click();
+    assert.equal(timers.size, 1, "真实 createQuestionOptionRow 按钮点击应启动 3 秒自动跳题");
+    const navButtons = leadCard.querySelectorAll("button.approval-deck-icon-btn");
+    const nextReqBtn = navButtons.find(b => b.getAttribute("aria-label") === "下一项待处理");
+    assert.ok(nextReqBtn);
+    nextReqBtn.click();
+    assert.equal(timers.size, 0, "切换至另一待处理请求必须取消前一项的自动跳题计时");
+
+    // 切回 leadCard：祖先 hidden/inert（模拟主导航切页未主动调用取消的兜底）与 document.hidden 均阻断跳题
+    const prevReqBtn = asyncCard.querySelectorAll("button.approval-deck-icon-btn").find(b => b.getAttribute("aria-label") === "上一项待处理");
+    assert.ok(prevReqBtn);
+    prevReqBtn.click();
+    l1Picked = false;
+    elicitationMod.syncQuestionOptionState(l1Opt, false);
+    l1Opt.click();
+    assert.equal(timers.size, 1);
+    workspaceShell.hidden = true;
+    advanceClock(3000);
+    assert.equal(lf1.hidden, false, "祖先容器 hidden 时到期兜底守卫不得在后台静默跳题");
+    workspaceShell.hidden = false;
+
+    l1Picked = false;
+    elicitationMod.syncQuestionOptionState(l1Opt, false);
+    l1Opt.click();
+    assert.equal(timers.size, 1);
+    globalThis.document.hidden = true;
+    advanceClock(3000);
+    assert.equal(lf1.hidden, false, "页面切后台（document.hidden）时到期兜底守卫不得静默跳题");
+    globalThis.document.hidden = false;
+
+    // 模态框 dialog[open] 在 3 秒内打开后又关闭：打开瞬间（dialog.showModal 同步触发 focusin）即须立即取消计时，
+    // 关闭回到问答卡后不会按原剩余时间突跳，且不泄漏 document focusin 监听器
+    l1Picked = false;
+    elicitationMod.syncQuestionOptionState(l1Opt, false);
+    l1Opt.click();
+    assert.equal(timers.size, 1);
+    assert.equal((docListeners.get("focusin") || []).length, 1);
+    advanceClock(1000);
+    const prevDocQuerySelector = globalThis.document.querySelector;
+    globalThis.document.querySelector = sel => (sel === "dialog[open]" ? { open: true } : null);
+    globalThis.document.dispatch("focusin", { type: "focusin" });
+    assert.equal(timers.size, 0, "打开 dialog[open] 瞬间必须立即取消自动跳题计时");
+    assert.equal((docListeners.get("focusin") || []).length, 0, "取消计时后必须立即解绑临时 document focusin 监听器");
+    advanceClock(1600);
+    globalThis.document.querySelector = prevDocQuerySelector; // t=2.6s 关闭弹窗回到问答卡
+    advanceClock(2000);
+    assert.equal(lf1.hidden, false, "3 秒内开关模态框回到问答卡后不得残留跳题");
+
+    // 显式取消接口：cancelQuestionAutoAdvance / cancelAllQuestionAutoAdvance
+    l1Picked = false;
+    elicitationMod.syncQuestionOptionState(l1Opt, false);
+    l1Opt.click();
+    assert.equal(timers.size, 1);
+    assert.equal(deckModule.cancelQuestionAutoAdvance(root), true);
+    assert.equal(timers.size, 0, "cancelQuestionAutoAdvance 须立即清理指定面板计时器");
+    l1Picked = false;
+    elicitationMod.syncQuestionOptionState(l1Opt, false);
+    l1Opt.click();
+    assert.equal(timers.size, 1);
+    assert.equal(deckModule.cancelAllQuestionAutoAdvance(), true);
+    assert.equal(timers.size, 0, "cancelAllQuestionAutoAdvance 须立即清理全部活跃面板计时器");
+
+    // 9) resetApprovalPanelState 清理未到期计时器与临时监听器，防止卸载后泄漏
+    l1Picked = false;
+    elicitationMod.syncQuestionOptionState(l1Opt, false);
+    l1Opt.click();
+    assert.equal(timers.size, 1);
+    deckModule.resetApprovalPanelState(root, { dispose: true });
+    assert.equal(timers.size, 0, "销毁/重置审批面板必须清理待执行的自动跳题计时器");
+    assert.equal((docListeners.get("focusin") || []).length, 0, "销毁/重置审批面板后不得残留临时 document 监听器");
+  } finally {
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
   }
 });
 
@@ -50585,7 +51893,7 @@ test("主会话与侧边会话统一复用 renderCompactionBanner：正常压缩
     tag, className, text, children: [],
     append(...children) { this.children.push(...children); },
   });
-  let mainReloads = 0, sideReloads = 0, sideUnlocks = 0, mainUpdates = 0, sendReason = "";
+  let mainReloads = 0, sideReloads = 0, sideUnlocks = 0, mainUpdates = 0, mainScheduled = 0, sendReason = "";
   const compactions = new Map();
   const context = vm.createContext({
     element,
@@ -50604,9 +51912,14 @@ test("主会话与侧边会话统一复用 renderCompactionBanner：正常压缩
     confirmAction: async () => true,
     setCompactionState: (id, value) => { compactions.set(id, value); },
     updateComposer: () => { mainUpdates += 1; },
+    scheduleMessages: () => { mainScheduled += 1; },
     notifySidePanesCompactionChanged: () => {},
   });
-  vm.runInContext(sourceSection("function renderCompactionBanner(", "async function applyCompactionReceipt("), context);
+  vm.runInContext(
+    sourceSection("function renderCompactionBanner(", "async function applyCompactionReceipt(")
+    + "\n" + sourceSection("async function manuallyUnlockCompaction("),
+    context
+  );
 
   // 1) 主会话与侧边会话正常压缩（含已确认 pending 与旧服务 sendReason）均不渲染输入区横幅
   for (const reason of ["", "当前服务尚不支持压缩期间发送排队消息，可继续编辑草稿；请更新远程服务或等待压缩完成。"]) {
@@ -50651,6 +51964,20 @@ test("主会话与侧边会话统一复用 renderCompactionBanner：正常压缩
   assert.equal(compactions.get("side-1")?.state, "idle");
   assert.equal(sideUnlocks, 1);
   assert.equal(mainUpdates, 1);
+  assert.equal(mainScheduled, 0, "解除侧边会话压缩锁定时不应误触发主会话 scheduleMessages");
+
+  // 2b) 主会话人工解除压缩锁定（横幅按钮与 manuallyUnlockCompaction）均须补调 scheduleMessages 重绘消息操作栏
+  const unknownMain = { state: "unknown", deviceId: "dev-1", receiptId: "r-main" };
+  compactions.set("main-1", unknownMain);
+  const mainRoot = element("div");
+  context.renderCompactionBanner(mainRoot, "main-1", unknownMain);
+  await mainRoot.children[0].children.find(c => c.text === "已人工确认").click();
+  assert.equal(compactions.get("main-1")?.state, "idle");
+  assert.equal(mainScheduled, 1, "主会话横幅人工解除压缩锁定后必须补调 scheduleMessages");
+
+  compactions.set("main-1", { state: "unknown", deviceId: "dev-1", receiptId: "r-main-2" });
+  assert.equal(await context.manuallyUnlockCompaction("main-1"), true);
+  assert.equal(mainScheduled, 2, "manuallyUnlockCompaction 解除当前主会话压缩锁定后必须补调 scheduleMessages");
 
   // 3) 旧设备授权异常态仍展示恢复解锁横幅
   sendReason = "压缩回执属于旧设备授权，可继续编辑草稿；请重新读取或在本机核对后再发送。";
@@ -51434,8 +52761,8 @@ test("Skill 菜单冷加载防闪关与有缓存静默更新零占位，以及�
 
   // 3) 源码接线契约：主面板 shell.js 调 syncBackendSkills，侧边可写面板 session-composer.js 调 syncPaneSkillCatalog
   assert.match(remoteSource.moduleText("features/shell.js"), /syncBackendModels\(\);\s*syncBackendSkills\(\{\s*syncFromComposer:\s*true\s*\}\);/);
-  assert.match(remoteSource.moduleText("features/composer/session-composer.js"), /menuController\.syncPaneSkillCatalog\?\.\(\);/);
-  assert.match(remoteSource.moduleText("features/composer/session-menu-controller.js"), /function syncPaneSkillCatalog\(\)/);
+  assert.match(remoteSource.moduleText("features/composer/session-composer.js"), /menuController\.syncPaneSkillCatalog\?\.\(\{\s*syncFromComposer:\s*true\s*\}\);/);
+  assert.match(remoteSource.moduleText("features/composer/session-menu-controller.js"), /function syncPaneSkillCatalog\(\{\s*syncFromComposer\s*=\s*false\s*\}\s*=\s*\{\}\)/);
 });
 
 test("Skill 缓存审查 R1 回归：能力补同步、慢盘防覆写、优先级提升、多实例防错猜、纯隔离后端持久化失效代次、盘符根目录与防卡死", async () => {

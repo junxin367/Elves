@@ -6,7 +6,11 @@ import { icon } from "../ui/icons.js";
 import { closePopup, openPopup, togglePopup } from "../ui/popup.js";
 import { session } from "../core/state.js";
 import { isAndroidContainer } from "../platform.js";
-import { closeAllApprovalDeckOverlays, restoreAllComposerFocusApprovalDecks } from "./approval-deck.js";
+import {
+  cancelAllQuestionAutoAdvance,
+  closeAllApprovalDeckOverlays,
+  restoreAllComposerFocusApprovalDecks,
+} from "./approval-deck.js";
 import { mountDesktopUpdateControl } from "./desktop-update.js";
 
 export const mainNavigationItems = Object.freeze([
@@ -87,6 +91,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
     const prevWasConversation = current === "conversation";
     const nextIsConversation = id === "conversation";
     if (prevWasConversation) {
+      if (typeof cancelAllQuestionAutoAdvance === "function") cancelAllQuestionAutoAdvance();
       if (typeof restoreAllComposerFocusApprovalDecks === "function") restoreAllComposerFocusApprovalDecks();
       if (typeof onConversationVisibility === "function") {
         // 先趁会话工作区仍可见、scrollTop 尚未被 display:none 清零前广播隐藏事件，

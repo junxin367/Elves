@@ -1715,6 +1715,7 @@ impl HarnessController {
                 .await;
         }
         if action == "clearRecentPriority" {
+            let clear_started = Instant::now();
             let invalid = || ApiError::new(400, "待清除的优先事项标识无效");
             let ids = payload["threadIds"]
                 .as_array()
@@ -1723,27 +1724,72 @@ impl HarnessController {
                 .iter()
                 .map(|id| notification_thread_id(id).ok_or_else(invalid))
                 .collect::<Result<std::collections::HashSet<_>, _>>()?;
+            let enabled_instances = parse_enabled_instance_ids(&payload)?;
             let priority = &self.harness.recent_priority;
             let observed = priority.revision();
-            // 各端传的是点击时看到的候选会话；服务重新读取原生状态，不信任页面报告的已读、空闲或归属。
-            let mut sidebar = self
-                .call_backend("sidebar", json!({"enabledInstanceIds":payload["enabledInstanceIds"]}), authorization)
-                .await
-                .and_then(|value| native_result(value).map_err(Into::into))
-                .map_err(|error| {
-                    error.downcast_ref::<ApiError>().cloned()
-                        .unwrap_or_else(|| ApiError::new(503, "无法核对会话状态，优先事项未清除"))
-                })?;
-            self.hydrate_priority_unread_state(&mut sidebar, &ids, authorization)
-                .await;
+            // 各端传的是点击时看到的候选会话；服务仍以自身状态为准，不信任页面报告的已读、空闲或归属。
+            // 仅核对 recent_priority::clearable 所需的空闲/已读/异常/等待与侧边状态，跳过无关的外部占用探测
+            // （如 WSL `wsl.exe python3` 与 Claude `holders`/`discover_in`），并在无 Codex 候选时跳过 Codex 侧栏查询。
+            let codex_enabled = enabled_instances
+                .as_ref()
+                .is_none_or(|enabled| enabled.iter().any(|id| id == "codex:local"));
+            let needs_codex = codex_enabled
+                && ids.iter().any(|id| {
+                    !claude::Claude::owns_id(id) && !antigravity::Antigravity::owns_id(id)
+                });
+            let codex_started = Instant::now();
+            let mut sidebar = if needs_codex {
+                let mut value = self
+                    .call_codex_backend("sidebar", json!({}), authorization)
+                    .await
+                    .and_then(|value| native_result(value).map_err(Into::into))
+                    .map_err(|error| {
+                        error.downcast_ref::<ApiError>().cloned().unwrap_or_else(|| {
+                            ApiError::new(503, "无法核对会话状态，优先事项未清除")
+                        })
+                    })?;
+                instances::annotate_codex(&mut value);
+                if let Some(enabled) = &enabled_instances {
+                    instances::filter_sidebar(&mut value, enabled);
+                }
+                value
+            } else {
+                json!({
+                    "ok": true,
+                    "recent": [],
+                    "pinnedThreads": [],
+                    "sideThreadsComplete": true,
+                    "sideThreadsError": null
+                })
+            };
+            let codex_check_ms = if needs_codex {
+                codex_started.elapsed().as_millis() as u64
+            } else {
+                0
+            };
+            let (claude_rows, antigravity_rows) = tokio::join!(
+                self.claude
+                    .priority_clear_rows(enabled_instances.as_deref(), &ids),
+                self.antigravity
+                    .priority_clear_rows(enabled_instances.as_deref(), &ids),
+            );
+            if let Some(recent) = sidebar["recent"].as_array_mut() {
+                recent.extend(claude_rows);
+                recent.extend(antigravity_rows);
+            }
+            if needs_codex {
+                self.hydrate_priority_unread_state(&mut sidebar, &ids, authorization)
+                    .await;
+            }
             let clear_result = authorization
                 .prepare_dispatch()
                 .await?
-                .commit(|| priority.clear(&sidebar, &ids, observed));
+                .commit(|| priority.clear_with_snapshot(&sidebar, &ids, observed));
             let mut requested_sample = ids.iter().copied().take(32).collect::<Vec<_>>();
             requested_sample.sort_unstable();
+            let duration_ms = clear_started.elapsed().as_millis() as u64;
             match &clear_result {
-                Ok(removed) => {
+                Ok(outcome) => {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "remote_access.priority_clear",
                         json!({
@@ -1751,9 +1797,12 @@ impl HarnessController {
                             "deviceId":authorization.device.id,
                             "requestedCount":ids.len(),
                             "requestedIdsSample":requested_sample,
-                            "removed":removed,
+                            "removed":outcome.removed,
                             "observedRevision":observed,
-                            "currentRevision":priority.revision(),
+                            "currentRevision":outcome.revision,
+                            "usedCodexSidebar":needs_codex,
+                            "codexCheckMs":codex_check_ms,
+                            "durationMs":duration_ms,
                             "sideThreadsComplete":sidebar["sideThreadsComplete"],
                             "sideThreadsError":sidebar["sideThreadsError"],
                             "outcome":"completed",
@@ -1771,6 +1820,9 @@ impl HarnessController {
                             "requestedIdsSample":requested_sample,
                             "observedRevision":observed,
                             "currentRevision":priority.revision(),
+                            "usedCodexSidebar":needs_codex,
+                            "codexCheckMs":codex_check_ms,
+                            "durationMs":duration_ms,
                             "sideThreadsComplete":sidebar["sideThreadsComplete"],
                             "sideThreadsError":sidebar["sideThreadsError"],
                             "outcome":"failed",
@@ -1779,11 +1831,27 @@ impl HarnessController {
                     );
                 }
             }
-            let removed = clear_result?;
-            if removed != 0 {
-                self.publish_event(json!({"method":"remote/sidebarChanged","params":{"reason":"priority"}}));
+            let outcome = clear_result?;
+            if outcome.removed != 0 {
+                self.publish_event(json!({
+                    "method": "remote/sidebarChanged",
+                    "params": {
+                        "reason": "priority",
+                        "priorityRevision": outcome.revision,
+                        "priorityEpoch": outcome.epoch,
+                        "originDeviceId": authorization.device.id,
+                        "originRequestId": authorization.request_id,
+                    }
+                }));
             }
-            return Ok(json!({"ok":true,"removed":removed}));
+            return Ok(json!({
+                "ok": true,
+                "removed": outcome.removed,
+                "removedIds": outcome.removed_ids,
+                "recentPriorityIds": outcome.recent_priority_ids,
+                "priorityRevision": outcome.revision,
+                "priorityEpoch": outcome.epoch,
+            }));
         }
         if action == "setPermissions" {
             let id = payload["threadId"]
@@ -1804,7 +1872,7 @@ impl HarnessController {
                 self.harness.check_deletion_barrier(id).await?;
             }
             // 用户要求侧边继承主会话权限且没有独立切换入口；接口同样禁止保存侧边权限覆盖。
-            if self.harness.any_side(id).await {
+            if self.harness.any_side(id).await || self.antigravity.is_side(id) {
                 return Err(ApiError::new(409, "侧边会话沿用创建时继承的主会话权限").into());
             }
             // 只确认原会话身份，不恢复执行；实例来自服务端会话，不能由客户端改投环境。
@@ -2080,7 +2148,8 @@ impl HarnessController {
         let removed_thread = if action == "deleteThread" && value["deleted"] == true {
             value["threadId"].as_str().map(str::to_owned)
         } else {
-            closing_side.filter(|_| value["ok"] == true)
+            // 仅临时侧边关闭释放时清理定时消息；持久侧边仅关闭标签（historyRetained: true）时保留原定时消息。
+            closing_side.filter(|_| value["ok"] == true && value["historyRetained"] != true)
         };
         if let Some(id) = removed_thread {
             self.scheduled_messages.remove_thread(&id).await;
@@ -2985,6 +3054,11 @@ impl HarnessController {
                     "queueEdit" => self.antigravity.queue_edit_state(&payload).await,
                     "sendState" => self.antigravity.queue_send_state(&payload).await,
                     "relatedThreads" => self.antigravity.related_threads(id).await,
+                    "sidePresence" => {
+                        self.antigravity
+                            .side_presence(&payload, authorization)
+                            .await
+                    }
                     "backgroundTaskRecords" | "backgroundTaskDetail" =>
                         self.antigravity.task_records(id, payload["taskId"].as_str()).await,
                     "backgroundTasks" | "stopBackgroundTask" => Err(ApiError::new(409,
@@ -3218,25 +3292,7 @@ impl HarnessController {
         }
         // 用户要求默认仅 Codex；旧客户端或后台读取未显式启用 Claude 时也不能启动 WSL 扫描。
         let include_claude = payload["includeClaude"] == true;
-        let enabled_instances: Option<Vec<String>> = payload
-            .get("enabledInstanceIds")
-            .map(|value| {
-                let values = value
-                    .as_array()
-                    .filter(|values| values.len() <= 128)
-                    .ok_or_else(|| ApiError::new(400, "启用实例列表无效"))?;
-                values
-                    .iter()
-                    .map(|value| {
-                        value
-                            .as_str()
-                            .filter(|id| !id.is_empty() && id.len() <= 160)
-                            .map(str::to_owned)
-                            .ok_or_else(|| ApiError::new(400, "启用实例标识无效"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?;
+        let enabled_instances = parse_enabled_instance_ids(&payload)?;
         if let Some(object) = payload.as_object_mut() {
             object.remove("instanceId");
             object.remove("enabledInstanceIds");
@@ -3533,11 +3589,21 @@ impl HarnessController {
                 samples.push(json!({"threadId":thread_id,"stage":stage,"detail":detail}));
             }
         };
-        for id in targets {
-            let value = match self
-                .call_backend("thread", json!({"threadId":id}), authorization)
-                .await
-            {
+        // 使用有界并发补读多个未加载目标，避免批量清除时按 O(N) 串行等待。
+        const HYDRATE_CONCURRENCY: usize = 8;
+        use futures_util::StreamExt;
+        let outcomes = stream::iter(targets)
+            .map(|id| async move {
+                let result = self
+                    .call_backend("thread", json!({"threadId":id}), authorization)
+                    .await;
+                (id, result)
+            })
+            .buffer_unordered(HYDRATE_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        for (id, result) in outcomes {
+            let value = match result {
                 Ok(value) => value,
                 Err(error) => {
                     let message = error.to_string().chars().take(512).collect::<String>();
@@ -3612,11 +3678,18 @@ impl HarnessController {
     }
 
     fn publish_backend_event(&self, source: &str, mut event: Value) {
+        let should_remove_scheduled = event["method"] == "thread/deleted"
+            || (event["method"] == "remote/sideIdleReleased"
+                && event["params"]["ephemeral"] == true);
         if event["method"] == "thread/deleted"
             && let Some(id) = event["params"]["threadId"].as_str()
         {
-            // 仅永久删除会话时清理旁路引用索引。
+            // 仅永久删除会话时清理旁路引用索引；临时侧边闲置释放（sideIdleReleased）仍可恢复历史查看，不得误删索引。
             self.quote_refs.remove_thread(id);
+        }
+        if should_remove_scheduled
+            && let Some(id) = event["params"]["threadId"].as_str()
+        {
             let scheduled_messages = self.scheduled_messages.clone();
             let id = id.to_owned();
             tokio::spawn(async move {
@@ -3645,16 +3718,26 @@ impl HarnessController {
             && !antigravity::Antigravity::is_subagent_id(id)
         {
             let priority = &self.harness.recent_priority;
+            // 侧边会话本身不进入 RecentPriority 主名单；其执行与待处理审批事件按父子归属提升所属主会话。
+            let side_parent = self.antigravity.side_parent_id(id);
+            let target_id = side_parent.as_deref().unwrap_or(id);
             match event["method"].as_str() {
-                Some("thread/deleted") => priority.forget(id),
-                Some("thread/started" | "turn/started") => priority.promote(id),
+                Some("thread/deleted") => {
+                    if side_parent.is_none() {
+                        priority.forget(id);
+                    } else {
+                        priority.runtime_changed();
+                    }
+                }
+                Some("thread/started") if side_parent.is_some() => priority.runtime_changed(),
+                Some("thread/started" | "turn/started") => priority.promote(target_id),
                 Some("thread/status/changed") => {
                     let status_type = event["params"]["status"]["type"]
                         .as_str()
                         .or_else(|| event["params"]["status"].as_str())
                         .unwrap_or("");
                     if matches!(status_type, "active" | "inProgress" | "running") {
-                        priority.promote(id);
+                        priority.promote(target_id);
                     } else {
                         priority.runtime_changed();
                     }
@@ -3664,7 +3747,7 @@ impl HarnessController {
                         .as_array()
                         .is_some_and(|requests| !requests.is_empty()) =>
                 {
-                    priority.promote(id);
+                    priority.promote(target_id);
                 }
                 Some("turn/completed" | "remote/requestsChanged" | "remote/sidebarChanged") => {
                     priority.runtime_changed();
@@ -3946,6 +4029,17 @@ impl HarnessController {
                             "ok": false,
                             "outcomeUnknown": true,
                             "message": format!("分支创建结果尚未确认{detail}，请核对会话列表，不要重复创建"),
+                        })
+                    } else if action == "createSideThread" {
+                        // 侧边会话创建同样具备原生落盘副作用：结果未确认时明确提示核对关联会话列表、不要重复创建。
+                        let detail = error
+                            .downcast_ref::<ApiError>()
+                            .map(|error| format!("：{}", error.message))
+                            .unwrap_or_default();
+                        json!({
+                            "ok": false,
+                            "outcomeUnknown": true,
+                            "message": format!("侧边会话创建结果尚未确认{detail}，请核对关联会话列表，不要重复创建"),
                         })
                     } else if action == "stop" {
                         // 停止可以重复提交，没有重复执行的风险：如实说明没有得到确认并允许再点一次。
@@ -6316,6 +6410,29 @@ fn notification_thread_id(value: &Value) -> Option<&str> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     })
+}
+
+fn parse_enabled_instance_ids(payload: &Value) -> Result<Option<Vec<String>>, ApiError> {
+    payload
+        .get("enabledInstanceIds")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            let values = value
+                .as_array()
+                .filter(|values| values.len() <= 128)
+                .ok_or_else(|| ApiError::new(400, "启用实例列表无效"))?;
+            values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|id| !id.is_empty() && id.len() <= 160)
+                        .map(str::to_owned)
+                        .ok_or_else(|| ApiError::new(400, "启用实例标识无效"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
 }
 
 fn validate_background_task(action: &str, payload: &Value) -> Result<(), ApiError> {
@@ -9092,9 +9209,14 @@ mod tests {
             assert_eq!(cache["conversations"].as_object().unwrap().len(), 1);
             assert_eq!(cache["conversations"][&ids[2]]["summary"]["Title"], "保留原字段");
             assert_eq!(std::fs::read(temp.path().join("workspace/keep.txt")).unwrap(), b"project unchanged");
-            // 只看数据库消失不足以确认删除；旧摘要迟到写回必须使原范围核对失败。
+            // 其他存活 agy 进程可能将已删会话的幽灵摘要写回共享 proto / 摘要库；实体数据已清空时核对仍须通过，
+            // 但只要任一实体路径（对话 .db / brain / 注释）残留则必须核对失败。
             std::fs::write(data.join("jetbox_summaries_proto.pb"), permanent_proto_entry(&ids[0])).unwrap();
-            assert_eq!(session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"], false);
+            assert_eq!(session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"], true);
+            std::fs::write(data.join("conversations").join(format!("{}.db", ids[0])), b"leftover").unwrap();
+            let residual = session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}));
+            assert_eq!(residual["deleted"], false);
+            assert_eq!(residual["remainingPath"], json!(format!("{product}/conversations/{}.db", ids[0])));
         }
     }
 
@@ -9327,6 +9449,8 @@ mod tests {
             thread_id:thread_id.clone(), thread_ids:vec![thread_id.clone()], instance_id:"antigravity:local".into(),
             native_ids:vec![native.clone()], device_id:"owner".into(), request_id:Some("request".into()),
             state:"pending".into(), plan:json!({"ids":[native]}), environment:json!({}), payload_hash:payload_hash.clone(),
+            deferred_at_ms:None, deferred_blocked_logged:false,
+            root_native_ids:Vec::new(), deferred_step_counts:std::collections::BTreeMap::new(),
         };
         session_deletion::Store::new(temp.path(), "antigravity").unwrap().save(record.clone()).unwrap();
         let store = session_deletion::Store::new(temp.path(), "antigravity").unwrap();
@@ -9417,9 +9541,9 @@ mod tests {
                 let (fresh, _channels) = connect(&executable, &root, &project, product).await;
                 let rows = fresh.request_with_timeout("session/list", json!({}), Some(Duration::from_secs(20))).await.unwrap();
                 assert!(rows["sessions"].as_array().unwrap().iter().all(|row| row["sessionId"] != target));
-                let failure = fresh.session_load(&target, project.to_str().unwrap()).await.unwrap_err();
+                let failure = fresh.session_load(&target, project.to_str().unwrap(), None).await.unwrap_err();
                 assert!(failure.to_string().contains("Session not found"), "{failure}");
-                fresh.session_load(&control, project.to_str().unwrap()).await.unwrap();
+                fresh.session_load(&control, project.to_str().unwrap(), None).await.unwrap();
                 fresh.close_idle_for_deletion().await.unwrap();
                 assert_eq!(session_deletion::agy::call(&root, json!({"action":"verify","plan":prepared["plan"]}))["deleted"], true);
             }
@@ -9506,9 +9630,18 @@ mod tests {
             "clearRecentPriority".into(), clear).await.unwrap();
         assert_eq!(receipt["state"], "completed");
         assert_eq!(receipt["result"]["removed"], 1);
+        assert_eq!(receipt["result"]["removedIds"], json!(["unread"]));
+        assert_eq!(receipt["result"]["recentPriorityIds"], json!(["side-owner", "running"]));
+        assert!(receipt["result"]["priorityRevision"].as_u64().is_some());
+        assert_eq!(receipt["result"]["priorityEpoch"], local_list["priorityEpoch"]);
+        assert_eq!(local_list["recentPriorityClearableComplete"], true);
         let event = events.try_recv().unwrap();
         assert_eq!(event["method"], "remote/sidebarChanged");
         assert_eq!(event["params"]["reason"], "priority");
+        assert_eq!(event["params"]["priorityRevision"], receipt["result"]["priorityRevision"]);
+        assert_eq!(event["params"]["priorityEpoch"], receipt["result"]["priorityEpoch"]);
+        assert_eq!(event["params"]["originDeviceId"], remote.device.id);
+        assert_eq!(event["params"]["originRequestId"], "clear-priority-test");
         let local_list = controller.call_authorized("sidebar", query, &local).await.unwrap();
         assert_eq!(local_list["recentPriorityIds"], json!(["side-owner", "running"]));
         let restored = recent_priority::RecentPriority::new(dir.path());
@@ -9587,6 +9720,56 @@ mod tests {
         assert!(log.contains("\"resolvedCount\":1"));
         assert!(log.contains("\"event\":\"remote_access.priority_clear\""));
         assert!(log.contains("\"removed\":1"));
+        assert!(log.contains("\"usedCodexSidebar\":true"));
+        assert!(log.contains("\"durationMs\":"));
+    }
+
+    #[tokio::test]
+    async fn clear_recent_priority_skips_codex_sidebar_for_non_codex_candidates() {
+        struct ForbidCodexSidebar;
+        #[async_trait]
+        impl TestRemoteBackend for ForbidCodexSidebar {
+            async fn call(&self, action: &str, _payload: Value) -> anyhow::Result<Value> {
+                anyhow::bail!("纯 Antigravity/Claude 优先事项清除不应触发 Codex backend 调用：{action}");
+            }
+        }
+
+        let (directory, remote) = harness_authorization_fixture(None).await;
+        let log_path = directory.path().join("priority-skip-codex.jsonl");
+        let _log_guard = crate::diagnostic_log::test_log_guard(log_path.clone());
+        let controller = &remote.controller;
+        assert!(controller.test_backend.set(Arc::new(ForbidCodexSidebar)).is_ok());
+
+        let agy_id = "antigravity-11111111-1111-1111-1111-111111111111";
+        let claude_id = "claude-22222222-2222-2222-2222-222222222222";
+        let disabled_codex_id = "01a24e26-6658-7820-a1f5-e186c40d290e";
+        controller.harness.recent_priority.promote(agy_id);
+        controller.harness.recent_priority.promote(claude_id);
+        controller.harness.recent_priority.promote(disabled_codex_id);
+
+        let receipt = controller
+            .execute(
+                remote.device.clone(),
+                "clear-non-codex-only".into(),
+                "clearRecentPriority".into(),
+                json!({
+                    "threadIds": [agy_id, claude_id, disabled_codex_id],
+                    "enabledInstanceIds": ["antigravity:local", "claude:local"]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt["state"], "completed");
+        assert_eq!(receipt["result"]["removed"], 0);
+        assert_eq!(receipt["result"]["removedIds"], json!([]));
+        assert_eq!(
+            receipt["result"]["recentPriorityIds"],
+            json!([disabled_codex_id, claude_id, agy_id])
+        );
+        let log = std::fs::read_to_string(log_path).unwrap();
+        assert!(log.contains("\"event\":\"remote_access.priority_clear\""));
+        assert!(log.contains("\"usedCodexSidebar\":false"));
+        assert!(log.contains("\"durationMs\":"));
     }
 
     #[tokio::test]

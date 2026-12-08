@@ -3,7 +3,7 @@
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { session } from "../../core/state.js";
 
-export const threadDeletions = new Map(), threadDeletionChecks = new Set();
+export const threadDeletions = new Map(), threadDeletionChecks = new Set(), threadDeletionPollTimers = new Map();
 export const threadDeletionStorageKey = "elves-thread-deletions";
 // 从会话存储恢复删除会话的待核对记录；提交中的记录恢复为结果未知。
 export function restoreThreadDeletions() {
@@ -34,6 +34,7 @@ export function setThreadDeletion(key, record, required = false) {
   if (record && !Number.isFinite(record.time)) record.time = Date.now();
   if (record) threadDeletions.set(key, record);
   else threadDeletions.delete(key);
+  if (!record || record.state !== "pending") clearThreadDeletionPoll(key);
   try {
     sessionStorage.setItem(threadDeletionStorageKey,
       JSON.stringify([...threadDeletions.values()].filter(value => value.state !== "confirming")));
@@ -50,4 +51,17 @@ export function filterDeletedSidebar(value, deviceId = session?.device.id) {
   value.recent = value.recent.filter(keep);
   value.pinnedThreads = value.pinnedThreads.filter(keep);
   for (const project of value.projects) project.threads = project.threads.filter(keep);
+}
+export function clearThreadDeletionPoll(key) {
+  if (typeof threadDeletionPollTimers === "undefined") return;
+  const timer = threadDeletionPollTimers.get(key);
+  if (timer != null && typeof clearTimeout === "function") clearTimeout(timer);
+  threadDeletionPollTimers.delete(key);
+}
+export function clearAllThreadDeletionPolls() {
+  if (typeof threadDeletionPollTimers === "undefined") return;
+  if (typeof clearTimeout === "function") {
+    for (const timer of threadDeletionPollTimers.values()) clearTimeout(timer);
+  }
+  threadDeletionPollTimers.clear();
 }

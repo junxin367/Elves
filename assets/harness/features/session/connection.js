@@ -32,7 +32,7 @@ import {
 import { stopRelatedSessionTimers } from "./related-state.js";
 import { scheduleRelatedOperationCheck } from "./related.js";
 import { checkPendingCompactionReceipt } from "../conversation/compaction.js";
-import { threadDeletionKey, threadDeletions } from "../sidebar/deletion-state.js";
+import { threadDeletions } from "../sidebar/deletion-state.js";
 import { checkThreadDeletion } from "../sidebar/thread-deletion.js";
 
 export function readConnectionSession(signal, recoveryObservation = undefined, { resourcePriority = "foreground", recoveryProbe = false } = {}) {
@@ -203,8 +203,13 @@ export function setConnection(value) {
   if (value && readMainSessionState().selectedId && !document.hidden) {
     // 用户要求普通等待不弹回执：服务已返回“处理中”的删除和压缩由现有探测核对，不依赖用户点击横幅。
     checkPendingCompactionReceipt(readMainSessionState().selectedId);
-    const deleting = threadDeletions.get(threadDeletionKey(readMainSessionState().selectedId));
-    if (deleting?.state === "pending") void checkThreadDeletion(deleting, { background: true });
+  }
+  if (value && !document.hidden && session?.device?.id && !session.readOnly) {
+    for (const record of threadDeletions.values()) {
+      if (record?.state === "pending" && record.deviceId === session.device.id) {
+        void checkThreadDeletion(record, { background: true, followPending: true, fromConnection: !restored });
+      }
+    }
   }
   if (changed) recordRuntimeDiagnostic("connection.state");
   if (!value) stopRelatedSessionTimers();

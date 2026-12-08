@@ -28,6 +28,23 @@ pub(crate) struct Record {
     pub plan: Value,
     pub environment: Value,
     pub payload_hash: String,
+    /// 路线 2 延迟物理删盘（Windows 共享 ACP 并发句柄场景）进入 `deferred` 态的时间戳（毫秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_at_ms: Option<u64>,
+    /// 超过 24 小时仍无法物理清盘时是否已记录一次诊断日志，避免每 30 秒刷屏。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deferred_blocked_logged: bool,
+    /// 路线 2 原始顶层根原生会话 ID 集合（主会话 + 被替代旧主会话 + 显式侧边会话，不含 BFS 展开的子代理），
+    /// 供后台补删重新 `prepare` 时避免把子代理塞入 `extraNativeIds` 触发重复/循环报错。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_native_ids: Vec<String>,
+    /// 进入路线 2 `deferred` 态时各原生会话的摘要步数基线，补删前用于检测外部客户端是否续聊写入新轮次。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deferred_step_counts: BTreeMap<String, i64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn validate_records(records: &BTreeMap<String, Record>) -> anyhow::Result<()> {
@@ -38,9 +55,11 @@ fn validate_records(records: &BTreeMap<String, Record>) -> anyhow::Result<()> {
             && !r.native_ids.is_empty()
             && r.native_ids.len() <= MAX_NATIVE_IDS
             && r.native_ids.iter().all(|id| uuid::Uuid::parse_str(id).is_ok())
+            && r.root_native_ids.len() <= MAX_NATIVE_IDS
+            && r.root_native_ids.iter().all(|id| uuid::Uuid::parse_str(id).is_ok())
             && r.thread_ids.contains(&r.thread_id)
             && r.payload_hash.len() == 64
-            && matches!(r.state.as_str(), "pending" | "deleted" | "cleaned")),
+            && matches!(r.state.as_str(), "pending" | "deferred" | "deleted" | "cleaned")),
         "删除保护记录状态无效，禁止继续会话写入"
     );
     Ok(())
@@ -133,11 +152,23 @@ impl Store {
             .any(|r| r.state != "pending" && r.thread_ids.iter().any(|thread| thread == id))
     }
 
+    pub fn deferred_records(&self) -> Vec<Record> {
+        self.records
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| r.state == "deferred")
+            .cloned()
+            .collect()
+    }
+
     fn normalize_record(mut record: Record) -> Record {
-        // 仅 pending 态需要在崩溃恢复时用 plan 核对原删除范围；
-        // 进入 deleted / cleaned 后 plan 不再被读取，立即清空以避免 deletion_guards 持续膨胀。
+        // 仅 pending 与正在派发物理删除的 deferred（崩溃恢复可据此 verify）保留 plan；
+        // 进入 deleted / cleaned 后不再读取 plan 与延迟水位，立即清空防膨胀。
         if matches!(record.state.as_str(), "deleted" | "cleaned") {
             record.plan = Value::Null;
+            record.root_native_ids.clear();
+            record.deferred_step_counts.clear();
         }
         record
     }
@@ -306,6 +337,12 @@ pub(crate) async fn reconcile<B: Backend>(
     backend: &B,
     mut record: Record,
 ) -> anyhow::Result<Value> {
+    if record.state == "deferred" {
+        // 路线 2 延迟删盘：已持久化隐藏意图并触发原宿主 Draining，回执恢复直接确认本地隐藏完成，
+        // 后台退出回调与 30s 定时任务会继续补完原生磁盘清理。
+        let partial = !backend.clean_local(&record).await;
+        return Ok(deferred_result(&record.thread_id, partial));
+    }
     if record.state == "pending" {
         let value = backend.native_verify(&record).await?;
         if value["ok"] != true || value["deleted"] != true {
@@ -328,6 +365,15 @@ pub(crate) async fn recover_receipt<B: Backend>(
     receipt: &super::Receipt,
     value: Value,
 ) -> Value {
+    // 已彻底确认永久删除且非 partial 的完成回执直接返回原值，
+    // 防止只读 GET /api/receipts/:id 反复触发 reconcile -> clean_local 写盘与重复广播。
+    if receipt.state == "completed"
+        && value["result"]["ok"] == true
+        && value["result"]["deleted"] == true
+        && value["result"]["status"] == "permanently_deleted"
+    {
+        return value;
+    }
     let store = backend.store();
     if store.receipt_record(receipt).is_none() {
         return value;
@@ -353,6 +399,13 @@ pub(crate) fn result(id: &str, partial: bool) -> Value {
         result["message"] =
             json!("原生会话已永久删除，部分 Elves 缓存清理未完成；请核对原回执，不要再次删除。");
     }
+    result
+}
+
+/// 路线 2 延迟删盘回执：本地已隐藏并阻断重导入，后台将在原共享宿主退出后或定时补删原生磁盘文件。
+pub(crate) fn deferred_result(id: &str, partial: bool) -> Value {
+    let mut result = result(id, partial);
+    result["deferredNativeCleanup"] = json!(true);
     result
 }
 
@@ -455,6 +508,10 @@ mod tests {
             plan,
             environment: json!({"type":"local"}),
             payload_hash: "a".repeat(64),
+            deferred_at_ms: None,
+            deferred_blocked_logged: false,
+            root_native_ids: Vec::new(),
+            deferred_step_counts: BTreeMap::new(),
         }
     }
 
@@ -508,5 +565,44 @@ mod tests {
         assert_eq!(reopened.get(&active_thread).unwrap().plan, Value::Null);
         assert!(reopened.barrier("antigravity:local", &legacy_native).is_err());
         assert!(reopened.barrier("antigravity:local", &active_native).is_err());
+    }
+
+    #[tokio::test]
+    async fn deferred_deletion_record_blocks_rediscovery_prunes_plan_and_validates_storage() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path(), "antigravity").unwrap();
+        let native = uuid::Uuid::new_v4().to_string();
+        let thread_id = format!("antigravity-{native}");
+        let mut record = sample_record(&native, "deferred", Value::Null);
+        record.deferred_at_ms = Some(123_456);
+        record.root_native_ids = vec![native.clone()];
+        record.deferred_step_counts.insert(native.clone(), 4);
+        store.save_async(record.clone()).await.unwrap();
+
+        let saved = store.get(&thread_id).unwrap();
+        assert_eq!(saved.state, "deferred");
+        assert_eq!(saved.plan, Value::Null);
+        assert_eq!(saved.root_native_ids, vec![native.clone()]);
+        assert_eq!(saved.deferred_step_counts.get(&native), Some(&4));
+        assert!(store.deleted("antigravity:local", &native), "deferred 态必须阻断本地只读发现重导入");
+        assert!(store.confirmed_thread(&thread_id), "deferred 态必须阻断事件复活与重复操作");
+        assert!(store.barrier("antigravity:local", &native).is_err());
+        assert_eq!(store.deferred_records().len(), 1);
+        assert_eq!(store.protected_receipts().len(), 1);
+
+        // 重启与 validate_storage 均应接纳 deferred 态，推进至 cleaned 后自动裁剪 plan 与延迟辅助字段。
+        let reopened = Store::new(temp.path(), "antigravity").unwrap();
+        assert_eq!(reopened.deferred_records().len(), 1);
+        let raw_map = BTreeMap::from([(thread_id.clone(), reopened.get(&thread_id).unwrap())]);
+        assert!(validate_storage(&serde_json::to_value(raw_map).unwrap()).is_ok());
+
+        let mut cleaned = reopened.get(&thread_id).unwrap();
+        cleaned.state = "cleaned".into();
+        cleaned.plan = json!({"ids": [native]});
+        reopened.save_async(cleaned).await.unwrap();
+        let after = reopened.get(&thread_id).unwrap();
+        assert_eq!(after.plan, Value::Null);
+        assert!(after.root_native_ids.is_empty());
+        assert!(after.deferred_step_counts.is_empty());
     }
 }

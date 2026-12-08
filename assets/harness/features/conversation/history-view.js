@@ -534,15 +534,28 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     const turnRunning = turn === lastRealTurn
       && (turn.status === "inProgress" || passiveAgyRunning)
       && (activeThread == null || isThreadRunning());
+    // 用户要求（2026-12-07）：Antigravity 运行中引导采用双层状态模型、1:1 对齐 Antigravity App 外发版视觉：
+    // 当前慢步骤未结束前，已接单的引导消息（pendingSteering: true）固定渲染在正文最底部，
+    // 复用标准用户消息气泡（无文字徽章、无呼吸动画），并把进行中的“正在思考”指示器移至新气泡下方承接；
+    // 旧慢步骤后续流式产生的思考/工具/正文继续在上方自然生长，待原生落盘晋升后气泡与指示器原地无缝衔接。
+    const pendingSteerings = turnRunning
+      ? turnItems.filter(item => item.type === "userMessage" && item.pendingSteering === true)
+      : [];
+    const timelineItems = pendingSteerings.length
+      ? turnItems.filter(item => !(item.type === "userMessage" && item.pendingSteering === true))
+      : turnItems;
     const finalIndex = finalMessageIndex(turn, {
       ignoreItem: isDuplicateAgyErrorMessage,
       running: turnRunning
     });
+    const timelineFinalIndex = finalIndex >= 0
+      ? (pendingSteerings.length ? timelineItems.indexOf(turnItems[finalIndex]) : finalIndex)
+      : -1;
     for (const item of turnItems) itemKeys.add(`${turn.id}:${item.id}`);
     const renderMessage = (item, inActivity = false) => {
       const key = `${turn.id}:${item.id}`, cached = activeRenderedItems.get(key);
       const streamKey = streamKeyPrefix ? `${streamKeyPrefix}${key}` : key;
-      const running = turnRunning && (["inProgress", "running"].includes(item.status) || item.type === "reasoning" && item === turnItems.at(-1));
+      const running = turnRunning && (["inProgress", "running"].includes(item.status) || item.type === "reasoning" && item === timelineItems.at(-1));
       const editing = allowEdit && item.type === "userMessage" && editingMessage?.threadId === activeThreadId && editingMessage.messageId === item.id;
       const skillKey = userMessageHasSkills(item)
         ? JSON.stringify([skillRenderVersion, (item.content || []).filter(part => part.type === "skill")]) : "";
@@ -563,7 +576,14 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       const nextStreamState = typeof streamPacerRenderState === "function"
         ? streamPacerRenderState(streamKey) : { displayedLength: -1, active: false };
       node.dataset.key = key;
+      if (item.type === "userMessage") {
+        if (turnRunning && item.pendingSteering === true) node.dataset.pendingSteering = "true";
+        else delete node.dataset.pendingSteering;
+      }
       if (streamKeyPrefix) node.dataset.streamKey = streamKey;
+      if (cached?.node && cached.node !== node) {
+        cached.node.messageActionBinding?.dispose?.();
+      }
       activeRenderedItems.set(key, {
         item, node, inActivity, running, editing, skillKey, relatedViewKind, relatedEnabled, mediaVersion,
         markdownVersion: markdownRenderVersion,
@@ -611,34 +631,34 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     // 用户要求恢复后单独压缩仍位于旧回复之后；最后回复独立展示时，只暂存其后的时间线事件，保留此前事件和活动折叠位置。
     const afterFinalEvents = [];
     const afterTurnEvents = [];
-    const historyGap = historyGapIndex(turn);
+    const historyGap = historyGapIndex(pendingSteerings.length ? { ...turn, items: timelineItems } : turn);
     const flushActivity = () => {
       if (!work.length) return;
-      const collapsible = finalIndex >= 0 && turn.status !== "interrupted" && turnItems[finalIndex].phase !== "commentary"
-        && (!turnRunning || turnItems[finalIndex].phase === "final_answer");
+      const collapsible = timelineFinalIndex >= 0 && turn.status !== "interrupted" && timelineItems[timelineFinalIndex].phase !== "commentary"
+        && (!turnRunning || timelineItems[timelineFinalIndex].phase === "final_answer");
       content.push({ work, collapsible });
       work = [];
     };
-    for (let index = 0; index < turnItems.length; index++) {
+    for (let index = 0; index < timelineItems.length; index++) {
       if (historyLoad && index === historyGap) {
         flushActivity(); content.push({ historyLoad });
       }
-      const item = turnItems[index];
-      if (index === finalIndex) continue;
+      const item = timelineItems[index];
+      if (index === timelineFinalIndex) continue;
       if (isDuplicateAgyErrorMessage(item)) continue;
       // 用户要求 Claude 压缩从开始就位于正确位置；同一锚点的运行、未知与终态共用尾部事件区。
-      if ((finalIndex >= 0 || item.backend === "claude") && compactionAfterTurn(item, turnItems, index)
+      if ((timelineFinalIndex >= 0 || item.backend === "claude") && compactionAfterTurn(item, timelineItems, index)
           || afterTurnEvents[0]?.backend === "claude" && transcriptEventTypes.has(item.type)) {
         afterTurnEvents.push(item);
         continue;
       }
       // 用户要求报错独立成行展示：位于最终回复之后的 error 项随尾部时间线留在回复正下方独占一行，不并入前置折叠活动。
-      if (finalIndex >= 0 && index > finalIndex && (transcriptEventTypes.has(item.type) || item.type === "error")) {
+      if (timelineFinalIndex >= 0 && index > timelineFinalIndex && (transcriptEventTypes.has(item.type) || item.type === "error")) {
         afterFinalEvents.push(item);
         continue;
       }
       if (isSubagentItem(item) && ["wait", "wait_agent"].includes(subagentTool(item))) continue;
-      if (item.type === "reasoning" && !reasoningPreviewText(item) && !(turnRunning && item === turnItems.at(-1))) continue;
+      if (item.type === "reasoning" && !reasoningPreviewText(item) && !(turnRunning && item === timelineItems.at(-1))) continue;
       if (["agentMessage", "plan"].includes(item.type) && !textContent(item).trim()) continue;
       // 已回答的 Claude 与 Antigravity 提问是用户发出的回复，与用户消息一样在原位置单独显示，不并入折叠的工作分组。
       if (item.type === "userMessage" || transcriptEventTypes.has(item.type) || claudeQuestionReplies(item)) {
@@ -647,13 +667,14 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       else work.push(item);
     }
     flushActivity();
-    if (historyLoad && historyGap === turnItems.length) content.push({ historyLoad });
+    if (historyLoad && historyGap === timelineItems.length) content.push({ historyLoad });
     const activeFlags = activeThread?.status?.status?.activeFlags || activeThread?.status?.activeFlags || [];
     // 轮次开始事件可能先于用户消息；空活动占位须等本轮用户消息可见后再出现。
     // 例外：Codex 空输入原位重试轮次没有 userMessage，启动后须立即显示处理中占位，避免短暂空白。
+    // 当底部已挂载待生效引导气泡（pendingSteerings）时，不在此处追加空思考占位，统一移至新引导气泡正下方承接。
     const awaitingClaude = turn === lastRealTurn && claudeTurnAwaitingStart(turn);
-    if ((turnRunning || awaitingClaude) && finalIndex < 0 && !content.at(-1)?.work
-        && (turnItems.some(item => item.type === "userMessage") || continuationTurnIds.has(turn.id))
+    if ((turnRunning || awaitingClaude) && !pendingSteerings.length && timelineFinalIndex < 0 && !content.at(-1)?.work
+        && (timelineItems.some(item => item.type === "userMessage") || continuationTurnIds.has(turn.id))
         && !isCompactionLocked() && !activeThread?.requests?.length
         && !activeFlags.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag)))
       content.push({ work: [], collapsible: false });
@@ -673,16 +694,19 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       ...(pane ? { nativeDialog: pane.nativeDialog ?? null } : {})
     }).live;
     const header = live ? activities[0] : activities.at(-1);
+    const upperActivityCtx = pendingSteerings.length
+      ? { ...(activityCtx || {}), thread: activeThread, deferWorkingBelow: true }
+      : activityCtx;
     for (const part of content) {
       if (part.item) { items.push(renderMessage(part.item)); continue; }
-      const activity = renderActivity(turn, part.work, live, part.collapsible, renderMessage, part === header, part.historyLoad, passiveStartedAtMs, activityCtx);
+      const activity = renderActivity(turn, part.work, live, part.collapsible, renderMessage, part === header, part.historyLoad, passiveStartedAtMs, upperActivityCtx);
       activityKeys.add(activity.dataset.activityKey); items.push(activity);
     }
-    if (finalIndex >= 0) {
-      items.push(renderMessage(turnItems[finalIndex]));
+    if (timelineFinalIndex >= 0) {
+      items.push(renderMessage(timelineItems[timelineFinalIndex]));
       for (const item of afterFinalEvents) items.push(renderMessage(item));
     }
-    if (finalIndex >= 0 && (!turnRunning || turnItems[finalIndex].phase === "final_answer")) {
+    if (timelineFinalIndex >= 0 && (!turnRunning || timelineItems[timelineFinalIndex].phase === "final_answer")) {
       const editedFiles = renderEditedFiles(turn, group.querySelector(":scope > .edited-files-card"), activeThread?.cwd);
       if (editedFiles) items.push(editedFiles);
     }
@@ -741,6 +765,19 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
     );
     if (turnPlan) items.push(turnPlan);
     for (const item of afterTurnEvents) items.push(renderMessage(item));
+    if (pendingSteerings.length) {
+      for (const pendingItem of pendingSteerings) {
+        items.push(renderMessage(pendingItem));
+      }
+      if (turnRunning && !isCompactionLocked() && !activeThread?.requests?.length
+          && !activeFlags.some(flag => ["waitingOnApproval", "waitingOnUserInput"].includes(flag))) {
+        // 复用 `${turn.id}:pending-thinking` 节点：待生效引导转正进入正式时间线后，
+        // 原位置无缝由上方空活动占位接手并平滑升级为下一步真实思考/工具组，零布局跳动。
+        const tailActivity = renderActivity(turn, [], true, false, renderMessage, false, null, passiveStartedAtMs, activityCtx);
+        activityKeys.add(tailActivity.dataset.activityKey);
+        items.push(tailActivity);
+      }
+    }
     reconcileChildren(group, items);
     if (items.length) children.push(group);
   }
@@ -782,7 +819,8 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   if (typeof syncMessagesEmptyState === "function") syncMessagesEmptyState(root);
   if (allowEdit) resizeEditorInput(editingMessage?.input);
   for (const key of activeRenderedItems.keys()) if (!itemKeys.has(key)) {
-    activeRenderedItems.get(key).node.messageActionBinding?.dispose(); activeRenderedItems.delete(key);
+    activeRenderedItems.get(key).node?.messageActionBinding?.dispose();
+    activeRenderedItems.delete(key);
   }
   if (typeof pruneStreamPacer === "function") {
     pruneStreamPacer(

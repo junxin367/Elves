@@ -1054,7 +1054,7 @@ export function createSessionMenuController({
     const id = currentThreadId();
     const t = activeThread();
     const creating = creatingNow();
-    const deleting = !creating && threadDeletionLocked(id);
+    const deleting = !creating && !session?.readOnly && !!id && threadDeletionLocked(id);
     const editing = Boolean((capabilities.allowEdit && editingMessage) || (capabilities.queuedEdit && editingQueuedMessage));
     const readOnly = isReadOnly();
     const instanceId = activePaneInstanceId();
@@ -1140,14 +1140,14 @@ export function createSessionMenuController({
     }
   };
 
-  function syncPaneSkillCatalog() {
+  function syncPaneSkillCatalog({ syncFromComposer = false } = {}) {
     if (!capabilities.fixedThread || !capabilities.writable || isDisposed() || !pane.visible) return;
     const id = currentThreadId();
     if (!id) return;
     if (!isSkillTargetWritable({ creating: false, threadId: id, thread: activeThread(), pane, readOnly: isReadOnly() })) return;
     const skillCtx = resolveSkillCatalogTarget();
     if (skillCtx && typeof syncPaneSkills === "function") {
-      syncPaneSkills(skillCtx.scope, skillCtx.payload);
+      syncPaneSkills(skillCtx.scope, skillCtx.payload, { syncFromComposer });
     }
   }
 

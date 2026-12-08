@@ -2,7 +2,7 @@
 
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import {
-  applyQueuedSendResult, reloadThread, selectThread, updateComposer
+  applyQueuedSendResult, reloadThread, scheduleMessages, selectThread, updateComposer
 } from "../../core/actions.js";
 import {
   dispatchToSubscribedPanes, getSubscribedConversationPanes,
@@ -257,7 +257,7 @@ export async function mutate(action, payload, { reliable = false, receiptId = nu
       if (ownsPending()) void resolvePending(own());
       throw Object.assign(new Error(result.result?.message || "送达状态未知，请在会话中确认，勿重复发送"), {
         pendingFeedback: ownsPending(),
-        ...(trackedOperation ? { receiptId: id, operationState: "unknown", outcomeUnknown: true } : {}),
+        ...(trackedOperation ? { receiptId: id, operationState: "unknown", outcomeUnknown: true, terminalUnknown: true } : {}),
         ...(["approve", "answer"].includes(action) ? { approvalState: "unknown" } : {}),
         deliveryPending: action === "send"
           && typeof (result.result?.clientUserMessageId ?? payload.clientUserMessageId) === "string"
@@ -569,7 +569,12 @@ async function checkOriginalReceipt(current) {
         return finish;
       })() : null;
       try { await selectCreatedThread(createdThreadId); }
-      finally { finishSync?.(); }
+      finally {
+        finishSync?.();
+        if (readMainSessionState().selectedId === createdThreadId && typeof scheduleMessages === "function") {
+          scheduleMessages();
+        }
+      }
     } else if (current.payload?.threadId) {
       await dispatchReceiptEvent(current.payload.threadId, {
         kind: "send_settled",

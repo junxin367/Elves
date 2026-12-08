@@ -341,7 +341,15 @@ export function createSessionSendController({
       return "当前会话不支持目标模式";
     }
     if (compactionLocked(id)) return "请等待上下文压缩完成后再设置目标";
-    if (sessionHasUnfinishedGoal(t)) return "当前会话已有未完成目标，请先停止或编辑现有目标";
+    const paneBackend = activePaneBackend();
+    if (paneBackend === "antigravity" && pane.isActiveThread()) {
+      return "请等待 Antigravity 结束当前执行后再创建目标";
+    }
+    if (sessionHasUnfinishedGoal(t)) {
+      return paneBackend === "antigravity"
+        ? "当前会话已有进行中目标，请等待本轮结束或停止后再创建新目标"
+        : "当前会话已有未完成目标，请先停止或编辑现有目标";
+    }
     if (hasPendingReceipt()) return "请先核对上次提交回执，勿重复设置目标";
     return "";
   }
@@ -1386,9 +1394,15 @@ export function createSessionSendController({
     } catch (error) {
       if (isScopeValid()) receiptNotice(owner, error?.message || "停止失败", true);
     } finally {
-      state.stopping = false;
+      if (pane.bindingEpoch === startEpoch) state.stopping = false;
       finishActivity();
-      if (!isDisposed()) updateComposer();
+      if (!isDisposed()) {
+        updateComposer();
+        // 用户要求（AGY-003）：点击停止后的最后一条消息必须仍可编辑。
+        // `await pane.reloadThread()` 期间全局 `stopping` 为 true，会经 `history-view.js` 的 `!stopping` 隐藏编辑按钮；
+        // 停止收尾解除 `stopping` 门禁后补调 `scheduleMessages`（与 `sendSessionMessage`/`retryFailedTurn` 对齐），避免正文停留在无编辑按钮的旧 DOM。
+        if (currentThreadId() === id) pane.scheduleMessages?.();
+      }
     }
   }
 
@@ -1466,6 +1480,8 @@ export function createSessionSendController({
 
   function onRebind() {
     cancelPendingOptimization();
+    // 切换会话时清除旧会话遗留的局部 stopping 展示态；切回仍在停止的原会话时仍由按线程隔离的 receiptActivityForThread(id).stopping 保护。
+    state.stopping = false;
     ownershipOp = null;
     syncOwnershipButtons();
   }

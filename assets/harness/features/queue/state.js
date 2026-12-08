@@ -6,7 +6,21 @@ import { getMainConversationPane, readMainSessionState } from "../../core/pane-r
 import { validQueuedImageSources, validSkillSelection } from "../conversation/pending-state.js";
 
 export let editingQueuedMessage = null;
-export function setEditingQueuedMessage(value) { return editingQueuedMessage = value; }
+export function setEditingQueuedMessage(value) {
+  const previous = editingQueuedMessage;
+  editingQueuedMessage = value;
+  // history-view.js 的消息操作栏以 !editingQueuedMessage 门控编辑按钮；
+  // 退出排队编辑（提交/撤销/取消/结案）时通知已初始化且仍有正文的主面板重绘，切会话 resetMessages 后 turns 为空不误触发。
+  if (previous && !value) {
+    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    if (mainPane?.threadId && mainPane.state?.historyInitialized && !mainPane.state?.creating
+        && mainPane.state?.turns?.size > 0
+        && (!previous.threadId || mainPane.threadId === previous.threadId)) {
+      mainPane.scheduleMessages?.();
+    }
+  }
+  return editingQueuedMessage;
+}
 export const queuedEdits = new Map();
 export const queuedEditActions = new Set(["beginQueuedEdit", "editQueued", "cancelQueuedEdit", "dismissQueuedEdit"]);
 export const queuedEditChecks = new Map();

@@ -10,7 +10,7 @@ import { blockingRequestState, replaceAsyncQuestions, replaceBlockingRequests } 
 import { messageImageReadSequence, setMessageImageReadSequence } from "../messages/media-state.js";
 import { confirmedSendDisplayFor, reconcileSentMessageDisplays } from "../queue/sent-display.js";
 import { queueSnapshotRemovedMessage } from "../queue/state.js";
-import { antigravityThreadId, claudeThreadId, privateInputScope, sideThreadsEnabled, subagentsEnabled } from "../session/capabilities.js";
+import { antigravityThreadId, claudeThreadId, panePollingEnabled, privateInputScope } from "../session/capabilities.js";
 import { foregroundReadGeneration } from "../session/connection-state.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
 import { threadDeleted } from "../sidebar/deletion-state.js";
@@ -25,7 +25,7 @@ import {
 import {
   applySideIdleReleasedToThread, canSessionAcceptEvents, canSessionReadHistory,
   evaluateQueueSnapshot, hasRicherQueueAttachments, hasRicherQueueEditAttachments,
-  isMissingThreadErrorForSession, isSessionEnded, isSessionHardEnded,
+  isMissingThreadErrorForSession, isSessionEnded, isSessionExpired, isSessionHardEnded,
   isVersionedQueueSnapshot, mergeThreadMetaEvent, publishSessionStoreUpdate,
   reconcileThreadReadSnapshot, reduceSessionLifecycle, resolveAvailabilityFromThread,
   stripLiveThreadFields, subscribeSessionStore
@@ -583,7 +583,7 @@ export function createSessionDataController({
     clearTimeout(pollTimer);
     pollTimer = null;
     if (!allowPoll || !activeThreadId() || isDisposed() || !isVisible() || !connected || document.hidden || pageLeaving || isEnded()) return;
-    const allowed = paneMode === "subagent" ? subagentsEnabled() : sideThreadsEnabled();
+    const allowed = panePollingEnabled(paneMode, activeThreadId(), state.thread);
     if (!allowed) return;
     // 与原关联会话保持一致：仅在当前面板可见且在线时每 2 秒只读补齐，隐藏/后台/关闭标签立即停止。
     pollTimer = setTimeout(async () => {
@@ -884,7 +884,7 @@ export function createSessionDataController({
     // 未加载过正文的 404 unknown thread / no rollout 走 missing 占位（支持点击“重新检查”）；
     // 其余临时侧边缺失证据（410 / side_thread_expired / 503 / 中文404 / 已有正文）统一进 SIDE_EXPIRED 保留正文与草稿。
     const isUnknownNeverLoaded = code === 404 && state.turns.size === 0
-      && /(?:unknown thread:|no rollout found for thread id )/i.test(msg);
+      && /(?:unknown thread:|no rollout found for thread id |session not found|trajectory not found)/i.test(msg);
     const isExpiredError = effectiveSideMode() && ephemeral !== false && !isUnknownNeverLoaded;
     if (isExpiredError) {
       dispatchLifecycle({
@@ -1308,6 +1308,7 @@ export function createSessionDataController({
           onRenderMessages?.(true);
           return;
         }
+        const wasActiveBeforeThreadLoaded = !isSessionHardEnded(state.lifecycle);
         const { historyPromise: lifecycleHistoryRead } = dispatchLifecycle(
           { type: "THREAD_LOADED", thread: latest, requestId: readVer },
           { threadId, epoch }
@@ -1353,14 +1354,21 @@ export function createSessionDataController({
           historyRead = fetchSessionHistory(false, null, { expectedEpoch: epoch });
         }
         await historyRead;
-        if (!isCurrent()) return;
+        // 仅豁免刚由本轮首读切入 expired/idle_released 的 !blockedByEnded，完整保留 isCurrent() 其余 6 项守卫
+        // 与 readVer 代次一致性，防止中途退订中止、面板隐藏、切页或换网后逃逸提交 syncLiveStore / markRead。
+        const canFinalizeExpired = wasActiveBeforeThreadLoaded && isSessionExpired(state.lifecycle)
+          && isScopeValid() && isVisible() && !pageLeaving && !request.controller.signal.aborted
+          && generation === foregroundReadGeneration && isBindingCurrent(threadId, epoch)
+          && scope === activeScope() && readVer === state.threadReadVersion
+          && !isDisposed() && !threadDeleted(threadId);
+        if (!isCurrent() && !canFinalizeExpired) return;
         syncLiveStore({ broadcast: true });
         if (onAfterThreadAndHistory) {
-          onAfterThreadAndHistory(latest, { threadId, epoch, readVer, isCurrent });
-        } else if (isCurrent() && isVisible() && !document.hidden && writableMode
+          onAfterThreadAndHistory(latest, { threadId, epoch, readVer, isCurrent: () => isCurrent() || canFinalizeExpired });
+        } else if ((isCurrent() || canFinalizeExpired) && isVisible() && !document.hidden && writableMode
             && state.historyInitialized && !state.historyError && !state.transcriptChecking
             && !isActiveThread()) {
-          // 仅在存在未读且属于首次打开/切入标签，或用户贴底阅读时提交已读；
+          // 仅在存在未读且属于首次打开/切入标签，或用户贴底阅读时提交已读（含首次打开已退订/过期临时侧边消蓝点）；
           // 禁止常规 2 秒轮询无条件刷 POST /api/action/markRead 或消除上翻历史后的新未读提示。
           if (state.thread?.hasUnreadTurn === true) {
             const explicitOpen = pendingOpenRead;

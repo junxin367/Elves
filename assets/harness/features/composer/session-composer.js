@@ -25,8 +25,8 @@ import { activePopup, closePopup } from "../../ui/popup.js";
 import { selectControl, setSelectValue } from "../../ui/select.js";
 import { composerTooltips, installComposerTooltips, setComposerTooltips } from "../../ui/tooltip.js";
 import {
-  closeApprovalDeckOverlays, expandComposerForApprovalEditing, getApprovalPanelMode,
-  hasActiveApprovalRequests, resetApprovalPanelState, setApprovalPanelMode
+  cancelQuestionAutoAdvance, closeApprovalDeckOverlays, expandComposerForApprovalEditing,
+  getApprovalPanelMode, hasActiveApprovalRequests, resetApprovalPanelState, setApprovalPanelMode
 } from "../approval-deck.js";
 import { compactionInProgress, compactionLocked, compactionQueueSendReason, currentCompaction } from "../conversation/compaction.js";
 import { receiptActivityForThread } from "../conversation/receipt-context.js";
@@ -1128,6 +1128,11 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   function runUpdateSessionComposerPass({ followEnd = false } = {}) {
     if (disposed) return;
     pane.callbacks?.onBeforeComposerUpdate?.({ pane, refs, state });
+    // 与主面板 onBeforeComposerUpdate 前置同步对齐：在读取 activeThread() 之前先命中前端 skillCatalogs 缓存补齐持久侧边 goal 能力，
+    // 防止冷后端 2 秒轮询先以 goalComposer=false 拆建已展开的 + 弹层并重置键盘焦点。
+    if (fixedThread && capabilities?.writable === true && pane.visible) {
+      menuController.syncPaneSkillCatalog?.({ syncFromComposer: true });
+    }
 
     const id = getThreadId();
     const creating = isCreating();
@@ -1189,7 +1194,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const busyStopping = state.stopping || !!activity?.stopping;
     const promptReadOnly = isPromptReadOnly();
     const readOnly = isReadOnly();
-    const deleting = id ? threadDeletionLocked(id) : false;
+    // 与 sidebar/list.js 保持一致：全局只读设备不暴露侧栏删除菜单，不得用“可在侧栏菜单核对”覆盖“当前设备为只读模式”。
+    const deleting = !session?.readOnly && id ? threadDeletionLocked(id) : false;
     const editingMsg = capabilities?.allowEdit === true ? editingMessage : null;
     const editingQueued = capabilities?.queuedEdit === true ? editingQueuedMessage : null;
     const editing = !!editingMsg || !!editingQueued;
@@ -1285,9 +1291,6 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     syncQuotesBar(quotesBarDisabled);
 
     menuController.syncAddMenuOptions();
-    if (fixedThread && capabilities?.writable === true && pane.visible && !closed && !readOnly) {
-      menuController.syncPaneSkillCatalog?.();
-    }
 
     // 用户要求从其他实例切换到 Claude/Antigravity 时仍能正常发送图片；先同步附件禁用态，再自动把暂存原图转为内联图。
     if (canAutoInlineStagedImages) {
@@ -1378,6 +1381,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     sendBtn.disabled = blockedBy !== "ready";
     if (blockedBy === "quotes-conflict") sendBtn.title = activeQuoteConflict;
     else if (blockedBy === "offline") sendBtn.title = "连接中断，恢复连接后可发送";
+    else if (blockedBy === "delete") sendBtn.title = "此会话正在删除或待核对删除结果，可在侧栏菜单核对";
 
     if (capabilities?.recordDiagnostics === true) {
       const diagnosticState = JSON.stringify([getOwnerScope(), id || null, blockedBy, pageLeaving, connected, stream?.readyState]);
@@ -1404,8 +1408,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     }
 
     // 用户要求当前会话存在后台任务时，编辑区内所有提示文字（只读、压缩、目标及各实例运行/空闲提示）统一加上“后台任务执行中，”前缀。
+    // 删除锁定（含待核对删除结果）时在禁用态输入框直接说明原因与侧栏核对入口，避免无横幅时看似莫名锁死。
     prompt.placeholder = withBackgroundTaskPlaceholder(
-      (typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly) ? threadReadOnlyMessage(t)
+      typeof deleting === "boolean" && deleting ? "此会话正在删除或待核对删除结果，可在侧栏菜单核对…"
+        : (typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly) ? threadReadOnlyMessage(t)
         : !connected ? "连接已中断，可继续编辑草稿，恢复连接后发送…"
         : compacting && !editing && !goalMode
           ? (queueOnly ? "继续输入，发送后会排队等待压缩完成…" : "可继续编辑草稿，压缩期间暂不能发送…")
@@ -1413,7 +1419,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         : backend === "claude" ? (active ? (claudeNativeQ
             ? (t?.capabilities?.remoteQueue === true ? "继续输入，消息会排队等待发送…" : "继续输入，消息会进入 Claude 原生队列…")
             : "Claude 正在执行，可停止后发送新消息…") : "给 Claude 发送消息…")
-        : backend === "antigravity" ? (active ? "继续输入，消息会排队等待发送…" : "给 Antigravity 发送消息，输入 / 选择命令…")
+        : backend === "antigravity" ? (active ? "继续输入，消息会排队等待发送…"
+            : (capabilities?.fixedThread === true && capabilities?.promptPlaceholder ? capabilities.promptPlaceholder
+              : "给 Antigravity 发送消息，输入 / 选择命令…"))
         : active ? (t?.serviceSide === true ? "继续输入，消息会排队等待当前任务完成…" : "补充要求，会使用原生消息队列…")
         : (capabilities?.promptPlaceholder || "给 Codex 发送消息，输入 / 选择命令或 Skill…"),
       bgTasks
@@ -1906,6 +1914,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     },
     onHidden: () => {
       cancelPendingFocus();
+      cancelQuestionAutoAdvance(approvalArea);
       closeApprovalDeckOverlays(approvalArea);
       // pane.setVisible(false) 在调用 onHidden 前已将 visible 置 false，此处须显式复位 composer-focus，
       // 避免切回侧边会话标签后卡片滞留在 38px 胶囊态。
@@ -1920,7 +1929,10 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       updateSessionComposer();
       if (session?.capabilities?.scheduledMessages === true) void auxController.loadScheduledMessages();
     },
-    onPageHidden: () => auxController.resetMetrics(),
+    onPageHidden: () => {
+      cancelQuestionAutoAdvance(approvalArea);
+      auxController.resetMetrics();
+    },
     onPageVisible: () => {
       if (pane.visible) {
         updateSessionComposer();

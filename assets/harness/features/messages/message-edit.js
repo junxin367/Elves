@@ -928,5 +928,8 @@ async function submitMessageEdit() {
     finishActivity();
     updateComposer();
     updateMessageEditor();
+    // 与 stopSessionGeneration 对齐：await reloadThread()/selectThread() 期间 busy 为 true 会经 history-view.js 的 !busy 隐藏编辑按钮，
+    // 解除活动锁后补调 scheduleMessages，避免编辑重发收尾后正文停留在无编辑按钮的旧 DOM。
+    if (readMainSessionState().selectedId === edit.threadId && typeof scheduleMessages === "function") scheduleMessages();
   }
 }

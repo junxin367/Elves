@@ -52,6 +52,12 @@ function dedupAgyAskQuestionOnCompleted(turn) {
   });
 }
 
+function pendingSteeringInsertIndex(items) {
+  let index = items.length;
+  while (index > 0 && items[index - 1]?.pendingSteering === true) index -= 1;
+  return index;
+}
+
 function applyItemToTurn(store, turn, method, params) {
   if (!params?.item) return;
   let index = turn.items.findIndex(item => item.id === params.item.id);
@@ -68,6 +74,13 @@ function applyItemToTurn(store, turn, method, params) {
       : {}),
     ...(method === "item/completed" && !skipRemoteCompleted ? { remoteItemCompleted: true } : {})
   };
+  // 双层引导状态机单调不可逆：同一条 userMessage 已晋升进正式时间线后，
+  // 迟到的旧快照或旧事件不得将其退回 pendingSteering: true。
+  if (previous?.type === "userMessage" && !previous.remotePendingInput
+      && previous.pendingSteering !== true && item.pendingSteering === true) {
+    item = { ...item };
+    delete item.pendingSteering;
+  }
   if (Number.isFinite(params.startedAtMs)) item.startedAtMs = params.startedAtMs;
   if (Number.isFinite(params.completedAtMs)) item.completedAtMs = params.completedAtMs;
   if (method === "item/completed" && completedItem(previous)
@@ -108,7 +121,20 @@ function applyItemToTurn(store, turn, method, params) {
       }
     }
     if (!replacedFallbackInPlace) {
-      if (index < 0) turn.items.push(item); else turn.items[index] = item;
+      if (index < 0) {
+        if (item.pendingSteering === true) {
+          turn.items.push(item);
+        } else {
+          // 保持与后端一致的双层分区不变式：旧慢步骤新产出的条目始终插在尾部待生效引导之前。
+          turn.items.splice(pendingSteeringInsertIndex(turn.items), 0, item);
+        }
+      } else if (previous?.pendingSteering === true && item.pendingSteering !== true) {
+        // 引导消息由底部待生效层晋升为正式时间线项：精确归位到所有正式条目之后、剩余待生效引导之前。
+        turn.items.splice(index, 1);
+        turn.items.splice(pendingSteeringInsertIndex(turn.items), 0, item);
+      } else {
+        turn.items[index] = item;
+      }
     }
   }
   if (item.type === "error" && typeof item.id === "string" && item.id.startsWith("native-retry-"))
@@ -131,7 +157,8 @@ function applyDeltaToTurn(store, turn, method, params) {
       : method.includes("fileChange") ? "fileChange"
       : method.includes("/plan/") ? "plan" : "agentMessage";
     item = { id: params.itemId, type, status: "inProgress" };
-    index = turn.items.length; turn.items.push(item);
+    index = pendingSteeringInsertIndex(turn.items);
+    turn.items.splice(index, 0, item);
     // 漏收 item/started 直接收到后续增量时登记 partialItems 并标记 stale，
     // 切回时保留当前画面，并在后台静默补齐前半段内容时供 mergeLiveText 正确拼接。
     if (!store.partialItems) store.partialItems = new Set();
@@ -444,13 +471,25 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, {
       if (typeof params.model === "string" && params.model) next.model = params.model;
       if (typeof params.reasoningEffort === "string") next.reasoningEffort = params.reasoningEffort;
       if (params.nativeCapabilities && typeof params.nativeCapabilities === "object") {
-        next.nativeCapabilities = { ...(next.nativeCapabilities || {}), ...params.nativeCapabilities };
+        const isMainThread = next.viewKind !== "side" && next.viewKind !== "subagent" && next.serviceSide !== true;
+        const isEphemeralSide = next.ephemeral === true;
+        const hasNativeId = typeof next.nativeId === "string" && next.nativeId !== "";
+        next.nativeCapabilities = {
+          ...(next.nativeCapabilities || {}),
+          ...params.nativeCapabilities,
+          ...(isEphemeralSide && typeof params.nativeCapabilities.goal === "boolean" ? { goal: false } : {})
+        };
         next.capabilities = {
           ...(next.capabilities || {}),
-          ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal } : {}),
+          ...(typeof params.nativeCapabilities.goal === "boolean"
+            ? { goalComposer: params.nativeCapabilities.goal && !isEphemeralSide }
+            : {}),
           ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
           ...(typeof params.nativeCapabilities.fork === "boolean"
-            ? { forkThread: params.nativeCapabilities.fork && typeof next.nativeId === "string" && next.nativeId !== "" }
+            ? { forkThread: params.nativeCapabilities.fork && hasNativeId && isMainThread }
+            : {}),
+          ...(typeof params.nativeCapabilities.side === "boolean"
+            ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread }
             : {})
         };
       }
@@ -576,6 +615,15 @@ export function ingestBackgroundThreadEvent(scope, event, rawParams, {
       }
     }
     Object.assign(turn, normalizedParams.turn, { items: [...items.values()] });
+    if (method === "turn/completed") {
+      // 轮次结束时统一清除任何残留待生效引导标记，保证历史终态轮次不再保留底部待生效态。
+      turn.items = (turn.items || []).map(entry => {
+        if (entry?.pendingSteering !== true) return entry;
+        const settled = { ...entry };
+        delete settled.pendingSteering;
+        return settled;
+      });
+    }
     if (preservedTerminalError) { turn.error = preservedTerminalError; turn.status = "failed"; }
     if (method === "turn/completed") dedupAgyAskQuestionOnCompleted(turn);
     if (typeof reconcileConfirmedInputOrder === "function") reconcileConfirmedInputOrder(turn, normalizedParams.turn?.items);

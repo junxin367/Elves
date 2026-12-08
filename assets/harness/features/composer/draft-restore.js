@@ -51,7 +51,9 @@ import { isAntigravity, isClaude, privateInputScope } from "../session/capabilit
 import { setSessionInstanceRequest, setSessionInstances } from "../session/instances.js";
 import { resetRelatedSessions } from "../session/related.js";
 import { clearReadViews } from "../session/thread-cache.js";
-import { threadDeletionStorageKey, threadDeletions } from "../sidebar/deletion-state.js";
+import {
+  clearAllThreadDeletionPolls, threadDeletionStorageKey, threadDeletions
+} from "../sidebar/deletion-state.js";
 
 export function clearPrivateInputs({ persisted = true } = {}) {
   promptOptimizationSettingsDialog?.close();
@@ -80,7 +82,9 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   draftWrites.clear(); failedInputRecoveries.clear(); goalComposerRecoveries.clear();
   queuedEdits.clear(); questionDrafts.clear(); questionReplyReceipts.clear(); questionReceiptChecks.clear(); compactions.clear();
   sentMessageDisplays.clear();
-  blockingRequestStates.clear(); approvalReplies.clear(); approvalDrafts.clear(); threadDeletions.clear();
+  blockingRequestStates.clear(); approvalReplies.clear(); approvalDrafts.clear();
+  if (typeof clearAllThreadDeletionPolls === "function") clearAllThreadDeletionPolls();
+  threadDeletions.clear();
   clearReceiptRegistry(); clearReceiptActivity(); setPendingSendRequest(null); setEditingQueuedMessage(null); setEditingMessage(null);
   assignGoalEditPending(null);
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); transcriptCache.clear();

@@ -27,8 +27,8 @@ import {
 } from "../conversation/selection-state.js";
 import { markVisibleThreadRead } from "../messages/user-content.js";
 import {
-  normalizeRelatedView, privateInputScope, sideThreadsEnabled, subagentsEnabled, threadOwnedElsewhere, threadReadOnly,
-  validRelatedThreadId
+  antigravityThreadId, normalizeRelatedView, privateInputScope, sideThreadsEnabled, subagentsEnabled,
+  threadOwnedElsewhere, threadReadOnly, validRelatedThreadId
 } from "./capabilities.js";
 import {
   conversationHistoryPosition, persistRelatedOperations, relatedBackPending, relatedExitTransition,
@@ -38,7 +38,7 @@ import {
   setRelatedExitTransition, setRelatedOperationTimer, setRelatedSessionCheckTimer,
   setRelatedSessionView, setRestoringTransientHistory, setSideCreationView, setTransientHistoryView,
   sideCreationHistoryKey, sideCreationView, stopRelatedSessionTimers, syncSideThreadUnread,
-  threadSubagentCapabilities, transientHistoryView
+  threadSideCapabilities, threadSubagentCapabilities, transientHistoryView
 } from "./related-state.js";
 import { syncSideThreadPresence } from "./side-panel.js";
 import { discardPersistentThreadDisplay, readScope, threadDisplayKey, threadDisplays } from "./thread-cache.js";
@@ -303,25 +303,31 @@ export function isMissingThreadError(error, id) {
       || typeof error?.readThreadScope === "string" && error.readThreadScope !== privateInputScope(session)) return false;
   const message = typeof error?.message === "string" ? error.message : "";
   const missing = [...message.matchAll(/(thread not loaded:|unknown thread:|no rollout found for thread id )\s*["']?([A-Za-z0-9_-]+)/gi)];
+  const isAntigravityMissing = antigravityThreadId(id)
+    && /(?:session not found|trajectory not found|conversation\s+["']?[A-Za-z0-9_-]+["']?\s+not found|会话不存在或已删除|会话已永久删除)/i.test(message);
   if (missing.length && !missing.some(match => match[2] === id)) return false;
   if (error?.readThreadId !== id && !missing.some(match => match[2] === id)) return false;
   const view = normalizeRelatedView(relatedSessionView, id), side = view?.kind === "side";
-  // 用户要求持久侧边重启后可恢复；暂未加载或读取失败不能套用临时侧边的不可恢复过期态。
+  // 用户要求持久侧边重启后可恢复；暂未加载或瞬态读取失败不能套用临时侧边的不可恢复过期态，
+  // 但后端明确返回 410 或 Antigravity 中文永久删除/不存在 404 时须收敛回父会话，避免无限 2 秒轮询。
+  const isAgyHardMissing404 = code === 404 && antigravityThreadId(id)
+    && (message.includes("会话已永久删除") || message.includes("会话不存在或已删除"));
   if (side && (view.ephemeral === false || readMainSessionState().thread?.id === id && readMainSessionState().thread.ephemeral === false))
-    return code === 410;
+    return code === 410 || isAgyHardMissing404;
   // 原生 -32600 目前经服务层映射为 HTTP 503；仅准确侧边 ID 的缺失原因可作为过期证据。
   if (code === 503) return side && missing.some(match => match[2] === id);
   if (code === 410) return true;
   if (error?.reason === "side_thread_expired") return side;
   if (missing.some(match => !match[1].toLowerCase().startsWith("thread not loaded:"))) return true;
   return side && (missing.some(match => match[2] === id)
-    || code === 404 && message.includes("会话已关闭或不存在"));
+    || code === 404 && (message.includes("会话已关闭或不存在") || isAntigravityMissing));
 }
 export function sideThreadExpired(id = readMainSessionState().selectedId) {
   const view = normalizeRelatedView(relatedSessionView, id)
     || normalizeRelatedView(relatedThreadViews.get(id), id);
-  return view?.kind === "side" && view.ephemeral !== false && !(readMainSessionState().thread?.id === id && readMainSessionState().thread.ephemeral === false)
-    && (view.expired === true || readMainSessionState().thread?.id === id && readMainSessionState().thread.sideThreadExpired === true);
+  const current = readMainSessionState().thread?.id === id ? readMainSessionState().thread : null;
+  return view?.kind === "side" && view.ephemeral !== false && !(current && current.ephemeral === false)
+    && (view.expired === true || current?.sideThreadExpired === true || current?.sideIdleReleased === true);
 }
 async function retireExpiredSideThread(id) {
   const current = normalizeRelatedView(relatedSessionView, id);
@@ -393,6 +399,9 @@ export async function clearMissingThreadSelection(id) {
   if (typeof removeLiveThreadStore === "function") removeLiveThreadStore(privateInputScope(session), id);
   threadDisplays.delete(threadDisplayKey(id));
   threadSubagentCapabilities.delete(threadDisplayKey(id));
+  if (typeof threadSideCapabilities !== "undefined" && threadSideCapabilities) {
+    threadSideCapabilities.delete(threadDisplayKey(id));
+  }
   discardPersistentThreadDisplay(id);
   notice("当前会话已不存在，已返回会话列表，请重新选择会话。", true);
   retryConnectionRecovery();
@@ -427,10 +436,16 @@ export function resetRelatedSessions({ persisted = false, disposeMenu = true, th
     }
     if (removedOperation) persistRelatedOperations();
     threadSubagentCapabilities.delete(threadDisplayKey(threadId));
+    if (typeof threadSideCapabilities !== "undefined" && threadSideCapabilities) {
+      threadSideCapabilities.delete(threadDisplayKey(threadId));
+    }
     scheduleRelatedOperationCheck();
   } else {
     relatedThreadViews.clear(); relatedThreadOperations.clear();
     threadSubagentCapabilities.clear();
+    if (typeof threadSideCapabilities !== "undefined" && threadSideCapabilities) {
+      threadSideCapabilities.clear();
+    }
   }
   if (persisted) try { sessionStorage.removeItem(relatedOperationStorageKey); } catch {}
 }
@@ -479,6 +494,8 @@ export function adoptRelatedMenu(result, loadedAtMs = Date.now(), { syncSubagent
   if (syncSubagents) sessionTools?.updateSubagents?.(result, loadedAtMs);
   // 仅当侧栏快照中实际过滤掉侧边会话行时才重绘侧栏，避免会话菜单常驻展开时切会话额外重建侧栏。
   if (filterSideThreadSidebar(sidebar) !== false) renderSidebar();
+  // 同步更新右侧 Launcher 的 canCreateSide 卡片状态（如父会话压缩中/缺 nativeId 变更）。
+  sessionTools?.updateContext?.();
 }
 export async function retireNativeSideThreads(ids, { notify = true, reason = "closed" } = {}) {
   const closed = new Set(ids.filter(validRelatedThreadId));
@@ -504,7 +521,8 @@ export async function retireNativeSideThreads(ids, { notify = true, reason = "cl
     }
     activeMainPane?.setHistoryState?.({ initialized: false });
     updateComposer();
-    if (notify) notice(reason === "expired" ? "侧边会话已过期，已返回主会话" : "此侧边会话已在 Codex 关闭");
+    if (notify) notice(reason === "expired" ? "侧边会话已过期，已返回主会话"
+      : antigravityThreadId(current.threadId) ? "此侧边会话已关闭" : "此侧边会话已在 Codex 关闭");
     await returnToParentSession();
   }
 }
@@ -626,13 +644,47 @@ export function showSideCreation(record, { recordHistory = true } = {}) {
     } }, "", location.href);
   back.focus({ preventScroll: true });
 }
+function clearTerminalUnknownRelatedOperation(record) {
+  if (!ownsRelatedOperation(record)) return;
+  relatedThreadOperations.delete(relatedOperationKey(record));
+  persistRelatedOperations();
+  if (sideCreationView?.record === record) {
+    if (sideCreationView.dock) dismissSideCreation({ canceled: true });
+    else requestSideCreationBack();
+  }
+  updateComposer();
+  if (sessionMenuIsOpen()) void Promise.resolve(sessionMenu.refresh()).catch(() => {});
+}
 export function updateSideCreationStatus(record) {
   if (sideCreationView?.record !== record) return;
   const unknown = record.state === "unknown";
-  if (sideCreationView.dock) { sideCreationView.dock.update(unknown); return; }
+  const detail = {
+    message: typeof record.message === "string" ? record.message : "",
+    terminalUnknown: record.terminalUnknown === true,
+    onConfirmClear: () => clearTerminalUnknownRelatedOperation(record)
+  };
+  if (sideCreationView.dock) { sideCreationView.dock.update(unknown, detail); return; }
+  const customMessage = detail.message.trim();
   sideCreationView.status.querySelector("p").textContent = unknown
-    ? "正在确认创建结果，可返回主会话查看。" : "正在创建侧边会话…";
+    ? (customMessage || "正在确认创建结果，可返回主会话查看。") : "正在创建侧边会话…";
   sideCreationView.status.querySelector(".spinner").hidden = unknown;
+  let clearBtn = sideCreationView.status.querySelector(".side-creation-clear-btn");
+  if (unknown && detail.terminalUnknown) {
+    if (!clearBtn) {
+      clearBtn = createButton({
+        label: "已核对，解除锁定",
+        ariaLabel: "确认已核对关联会话列表并解除新建锁定",
+        variant: "secondary",
+        size: "sm",
+        className: "side-creation-clear-btn",
+        onClick: () => clearTerminalUnknownRelatedOperation(record)
+      });
+      sideCreationView.status.append(clearBtn);
+    }
+    clearBtn.hidden = false;
+  } else if (clearBtn) {
+    clearBtn.hidden = true;
+  }
 }
 export function dismissSideCreation({ canceled = false, animate = false } = {}) {
   const view = sideCreationView;
@@ -642,13 +694,14 @@ export function dismissSideCreation({ canceled = false, animate = false } = {}) 
     view.record.autoOpen = false;
     if (ownsRelatedOperation(view.record)) persistRelatedOperations();
   }
-  if (view.dock) { view.dock.close(); return; }
+  if (view.dock) { view.dock.close(); updateComposer(); return; }
   // 按工作区当前真实状态计算 inert，避免与退出动画或主导航切页交叉时回写过期快照把可见工作区永久锁死。
   view.workspace.inert = view.workspace.hidden === true || Boolean(relatedExitTransition);
   finishSideCreationExit({ sync: false });
   if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) {
     view.panel.remove();
     syncRelatedSessionLayout();
+    updateComposer();
     return;
   }
   view.panel.inert = true;
@@ -662,6 +715,9 @@ export function dismissSideCreation({ canceled = false, animate = false } = {}) 
   view.panel.addEventListener("transitionend", event => {
     if (event.target === view.panel && event.propertyName === "transform") finish();
   });
+  // 须在 sideCreationExitHandle 注册后再调用 updateComposer()，确保同步触发的 syncRelatedSessionLayout()
+  // 在退场动画完成移除 panel 前继续维持 sessionMenu.setCovered(true) 冻结不变量。
+  updateComposer();
 }
 export function requestSideCreationBack() {
   const view = sideCreationView;
@@ -708,7 +764,10 @@ async function finishRelatedOperation(record, result, { allowSelection = false }
   if (result?.ok !== true || result.parentThreadId !== record.parentThreadId
       || !validRelatedThreadId(result.threadId) || result.threadId === record.parentThreadId
       || record.action === "closeSideThread" && (result.threadId !== record.threadId || result.closed !== true))
-    throw Object.assign(new Error("侧边会话回执内容无效，请在本机核对。不会重复执行"), { outcomeUnknown: true });
+    throw Object.assign(new Error("侧边会话回执内容无效，请在本机核对。不会重复执行"), {
+      outcomeUnknown: true,
+      invalidReceipt: true
+    });
   relatedThreadOperations.delete(relatedOperationKey(record)); persistRelatedOperations();
   if (record.action === "createSideThread") {
     sessionMenu?.updateSideThread(record.parentThreadId, { id: result.threadId,
@@ -761,12 +820,31 @@ async function resolveRelatedOperation(record, { allowSelection = false } = {}) 
         if (sideCreationView?.record === record) requestSideCreationBack();
         notice(receipt.result?.message || "侧边会话操作未完成", true);
       } else {
-        record.state = receipt.state === "pending" ? "pending" : "unknown"; persistRelatedOperations();
+        record.state = receipt.state === "pending" ? "pending" : "unknown";
+        if (receipt.state === "unknown" || receipt.result?.outcomeUnknown === true) {
+          record.terminalUnknown = true;
+          if (typeof receipt.result?.message === "string" && receipt.result.message.trim()) {
+            record.message = receipt.result.message.trim();
+          }
+        }
+        persistRelatedOperations();
         updateSideCreationStatus(record);
       }
     } catch (error) {
       if (!ownsRelatedOperation(record)) return;
-      record.state = "unknown"; persistRelatedOperations();
+      record.state = "unknown";
+      // 仅当回执明确已丢失（404）或回执载荷无效（invalidReceipt/terminalUnknown）时置终态可人工解锁；
+      // 普通网络抖动/502 保持非终态，引导用户稍后继续“查回执”避免重复创建孤儿侧边。
+      if (Number(error?.code) === 404) {
+        record.terminalUnknown = true;
+        record.message = "未找到该侧边会话回执（服务可能已重启），请核对关联会话列表后解除锁定。";
+      } else if (error?.invalidReceipt === true || error?.terminalUnknown === true) {
+        record.terminalUnknown = true;
+        if (typeof error?.message === "string" && error.message.trim()) {
+          record.message = error.message.trim();
+        }
+      }
+      persistRelatedOperations();
       updateSideCreationStatus(record);
       // 创建标签或原会话已经显示恢复状态，不把同一未知结果再弹一次通知。
     } finally {
@@ -831,7 +909,17 @@ export async function runRelatedOperation(action, item = null) {
     if (state === "failed") {
       relatedThreadOperations.delete(key);
       if (sideCreationView?.record === record) requestSideCreationBack();
-    } else record.state = state;
+    } else {
+      record.state = state;
+      // 仅后端明确返回终态 unknown 回执或回执校验无效时开放“已核对，解除锁定”；
+      // 瞬态断网/502/超时/pending 一律只走“查回执”，严禁在未核查原请求前过早解锁引发重复创建。
+      if (state === "unknown" && (error?.terminalUnknown === true || error?.invalidReceipt === true)) {
+        record.terminalUnknown = true;
+        if (typeof error?.message === "string" && error.message.trim()) {
+          record.message = error.message.trim();
+        }
+      }
+    }
     updateSideCreationStatus(record);
     persistRelatedOperations(); scheduleRelatedOperationCheck();
     if (state === "failed") throw error;
@@ -842,8 +930,11 @@ export function renderRelatedOperationStatus(root) {
   for (const record of relatedThreadOperations.values()) {
     if (!ownsRelatedOperation(record) || record.parentThreadId !== readMainSessionState().selectedId
         || sideCreationView?.record === record || !pendingFeedbackReady(record)) continue;
-    const box = element("div", "pending-banner", record.action === "createSideThread"
-      ? "正在确认侧边会话创建结果。" : "正在确认侧边会话关闭结果。");
+    const bannerText = typeof record.message === "string" && record.message.trim()
+      ? record.message.trim()
+      : record.action === "createSideThread"
+        ? "正在确认侧边会话创建结果。" : "正在确认侧边会话关闭结果。";
+    const box = element("div", "pending-banner", bannerText);
     const check = createButton({
       label: "查回执",
       ariaLabel: "查询原操作回执，不会重复创建或关闭",
@@ -853,6 +944,18 @@ export function renderRelatedOperationStatus(root) {
       disabled: !connected || !!record.request || record.state === "submitting",
       onClick: () => void resolveRelatedOperation(record, { allowSelection: true })
     });
-    box.append(check); root.append(box);
+    box.append(check);
+    if (record.state === "unknown" && record.terminalUnknown === true) {
+      const clear = createButton({
+        label: "已核对，解除锁定",
+        ariaLabel: "确认已核对关联会话列表并解除锁定",
+        variant: "text",
+        size: "sm",
+        compact: true,
+        onClick: () => clearTerminalUnknownRelatedOperation(record)
+      });
+      box.append(clear);
+    }
+    root.append(box);
   }
 }

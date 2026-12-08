@@ -96,8 +96,12 @@ function renderAsyncQuestion(card, request, requestThreadId, target = null) {
   appendQuestionHeader(card, "Codex 需要你回答", questions.length);
   const form = element("form", "async-question-form"), fields = [];
   for (const [index, question] of questions.entries()) {
-    const field = element("fieldset", "async-question-field question-field");
-    field.append(element("legend", "question-field-title", question.question || question.header));
+    // 统一使用 role="group" + aria-label 与 .question-field-head，避免内联右上角控件包裹 <legend> 时破坏 <fieldset>/<legend> HTML 语义。
+    const title = question.question || question.header || "";
+    const field = element("div", "async-question-field question-field");
+    field.setAttribute("role", "group");
+    if (title) field.setAttribute("aria-label", title);
+    field.append(createQuestionFieldHead({ text: title }));
     const options = (question.options || []).map(option => option.label);
     if (!draft.has(question.id)) draft.set(question.id, options[0] || "");
     const choices = element("div", "async-question-options");

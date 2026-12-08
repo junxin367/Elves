@@ -90,13 +90,14 @@ export function appendQuestionOptionLabel(container, display) {
   else container.append(textNode, badge);
 }
 
-// 过滤裸露 RPC 方法名与 AGY 英文题数模板（已由标题栏“共 N 题”徽章承接），仅展示有业务意义的自然语言说明。
+// 过滤裸露 RPC 方法名与 AGY 通用英文占位提示（含单数 "The agent has a question." 及题数模板），
+// 仅展示有业务意义的自然语言说明，避免在问答第一行上方白占一行高度。
 export function questionLeadText(params, method = "") {
   const raw = params?.reason || params?.message || "";
   if (typeof raw !== "string") return "";
   const trimmed = raw.trim();
   if (!trimmed || trimmed === method || trimmed === "item/tool/requestUserInput") return "";
-  if (/^The agent has \d+ questions?\.?$/i.test(trimmed)) return "";
+  if (/^The agent has (?:a|\d+) questions?\.?$|^The agent has questions\.?$/i.test(trimmed)) return "";
   return trimmed;
 }
 

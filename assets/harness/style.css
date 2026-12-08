@@ -2584,7 +2584,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .async-question-field{min-width:0;padding:0;border:0}
 .async-question-field.question-field{padding-top:10px;border-top:1px solid var(--line)}
 .async-question-form>.async-question-field.question-field:first-child{margin-top:6px;padding-top:0;border-top:0}
-.async-question-field legend{max-width:100%;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
+.async-question-field legend,.async-question-field .question-field-title{max-width:100%;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}
 .async-question-options{display:flex;flex-direction:column;gap:5px;margin-top:6px}
 .async-question-option{position:relative;display:flex;align-items:flex-start;gap:8px;min-height:34px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer}
 :root:not([data-input-modality=pointer]) .async-question-option:has(input:focus-visible){outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent}
@@ -4065,8 +4065,14 @@ body{font-weight:var(--ui-font-weight,400)}
 .composer-dock-stage .approval-card .approval-identity{margin-bottom:0}
 .approval-deck-top-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;margin-bottom:4px}
 .approval-deck-top-row>.approval-title{margin-bottom:0;min-width:0;flex:1}
+/* 用户要求（2026-12-07）问答卡片去掉「XXX 需要你回答」独立行，直接以问题第一行承载右侧步进/收起控件；
+ * 14px*1.55≈21.7px 首行文字与 26px 收起按钮存在约 4px 高度差，控件上移 2px 实现首行基线光学居中，长问题折行时控件始终钉在右上角。 */
+.approval-deck-question-row,.approval-deck-lead-row{align-items:flex-start;margin-bottom:0}
+.approval-deck-lead-row{margin-bottom:4px}
+.approval-deck-question-row>.question-field-head,.approval-deck-question-row>.question-field-title,.approval-deck-question-row>legend,.approval-deck-lead-row>.question-card-lead{flex:1 1 auto;min-width:0;margin-bottom:0}
+.approval-deck-question-row>.approval-deck-controls,.approval-deck-lead-row>.approval-deck-controls{margin-top:-2px}
 .approval-deck-fallback-row{justify-content:flex-end}
-.approval-deck-controls{display:inline-flex;align-items:center;gap:2px;flex-shrink:0;color:var(--muted);font-size:.78571rem;font-variant-numeric:tabular-nums}
+.approval-deck-controls{display:inline-flex;align-items:center;gap:2px;flex-shrink:0;margin-left:auto;color:var(--muted);font-size:.78571rem;font-variant-numeric:tabular-nums}
 .approval-deck-nav-label{padding:0 2px;font-size:.71429rem;color:var(--muted);white-space:nowrap}
 .approval-deck-counter{padding:0 3px;white-space:nowrap}
 .approval-deck-sep{width:1px;height:12px;margin:0 3px;background:var(--line)}
@@ -4080,6 +4086,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .composer-dock-stage .question-card-title{font-size:.78571rem;font-weight:500;color:var(--muted)}
 .composer-dock-stage .question-field{margin-top:4px;padding-top:6px}
 .composer-dock-stage .question-card-header+.question-field,.composer-dock-stage .question-card-lead+.question-field,.composer-dock-stage .async-question-form>.question-field:first-child,.composer-dock-stage .question-card.is-multi-question .question-field{margin-top:2px;padding-top:0;border-top:0}
+.composer-dock-stage .question-card.has-inline-question-row .question-field{margin:0;padding-top:0;border-top:0}
 .composer-dock-stage .question-field.is-step-hidden{display:none}
 .composer-dock-stage .question-options--list,.composer-dock-stage .async-question-options{gap:3px;margin-top:4px}
 .composer-dock-stage .question-card .question-options .question-option,.composer-dock-stage .question-option,.composer-dock-stage .async-question-option{flex-shrink:0;min-height:32px;padding:6px 8px;border-color:transparent;border-radius:10px;background:transparent}
@@ -4138,6 +4145,14 @@ body{font-weight:var(--ui-font-weight,400)}
   .approval-actions.approval-actions--split .approval-split-decline{flex:1 1 0;height:34px;min-height:34px}
   .approval-split-wrap{flex:1.35 1 0;min-width:0}
   .approval-actions.approval-actions--split .approval-split-main{width:100%;height:34px;min-height:34px;border-radius:var(--radius-control)!important;border-right-color:transparent!important}
+}
+/* 极窄屏（<=480px）并发多请求且含多题问答时双级控件较宽，允许首行（问题行或业务导语行）换行避免文字被压扁成竖条 */
+@media(max-width:480px){
+  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-question-row,
+  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-lead-row{flex-wrap:wrap;row-gap:4px}
+  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-question-row>.question-field-head,
+  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-question-row>.question-field-title,
+  .approval-area.multiple-requests .question-card.is-multi-question .approval-deck-lead-row>.question-card-lead{flex:1 1 140px}
 }
 @media(prefers-reduced-motion:reduce){
   .approval-expanded-wrap,.approval-pill-wrap,.composer .prompt-editor,.composer-dock-stage.is-qa-overlap>.composer-context>*{transition:none}

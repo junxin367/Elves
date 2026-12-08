@@ -323,6 +323,50 @@ class PermanentNativeDeletionTests(unittest.TestCase):
             self.helper["prepare"]("antigravity", bare, self.sid)
         self.assertTrue((bare / "antigravity-cli/brain" / self.sid).exists())
 
+    def test_agy_wsl_tolerates_concurrent_shared_index_and_ghost_summary_writeback(self):
+        import sqlite3
+        root, child = self.agy_replica_fixture("concurrent-idx")
+        owner = root / "antigravity"
+        (owner / "cache").mkdir(parents=True, exist_ok=True)
+        def proto_entry(cid):
+            cid_b = cid.encode()
+            val = bytes([10, len(cid_b)]) + cid_b + bytes([18, 2, 8, 7])
+            return bytes([10, len(val)]) + val
+        proto_path = owner / "jetbox_summaries_proto.pb"
+        meta_path = owner / "cache/conversation_metadata.json"
+        proto_path.write_bytes(proto_entry(self.sid) + proto_entry(child))
+        meta_path.write_text(json.dumps({"version": 7, "conversations": {
+            self.sid: {"summary": {"ID": self.sid}},
+            child: {"summary": {"ID": child}},
+        }}), encoding="utf-8")
+
+        plan = self.helper["prepare"]("antigravity", root, self.sid)
+        # 模拟 prepare 到 execute 期间其他活跃 agy 进程并发向共享索引写入无关会话。
+        proto_path.write_bytes(proto_path.read_bytes() + proto_entry(self.other))
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["conversations"][self.other] = {"summary": {"ID": self.other, "Title": "并发会话"}}
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+
+        progress = {"changed": False}
+        self.helper["execute"](root, plan, progress)
+        self.assertTrue(progress["changed"])
+        self.assertTrue(self.helper["verify"](root, plan))
+        self.assertEqual(proto_path.read_bytes(), proto_entry(self.other))
+        meta_after = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(list(meta_after["conversations"].keys()), [self.other])
+
+        # 模拟旧 agy 进程事后把幽灵摘要写回 conversation_summaries.db 与 proto：
+        # 实体路径已清空时 verify 仍须通过；实体路径残留时仍须返回 False。
+        with contextlib.closing(sqlite3.connect(owner / "conversation_summaries.db")) as db:
+            db.execute("INSERT OR REPLACE INTO conversation_summaries VALUES (?,?,0,'CASCADE_RUN_STATUS_IDLE',2,'antigravity')",
+                       (self.sid, ""))
+            db.commit()
+        proto_path.write_bytes(proto_entry(self.other) + proto_entry(self.sid))
+        self.assertTrue(self.helper["verify"](root, plan))
+        (owner / "conversations" / (child + ".db")).write_bytes(b"leftover")
+        self.assertFalse(self.helper["verify"](root, plan))
+        self.assertEqual(self.helper["verify_remaining"](root, plan), f"antigravity/conversations/{child}.db")
+
 
 @unittest.skipUnless(os.name == "posix", "WSL 原生删除器在 Linux 验证")
 class SharedFixtureTests(unittest.TestCase):

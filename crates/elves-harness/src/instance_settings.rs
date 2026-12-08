@@ -2345,6 +2345,37 @@ async fn antigravity_settings(
                         authorization,
                     )
                     .await?;
+                } else if changes.contains_key("persistentSideThreads") {
+                    if section != "general" || changes.len() != 1 || !changes["persistentSideThreads"].is_boolean() {
+                        return Err(ApiError::new(400, "持久侧边开关需要单独保存布尔值"));
+                    }
+                    if changes["persistentSideThreads"] == true {
+                        let side_supported = catalog
+                            .as_ref()
+                            .and_then(|c| c["nativeCapabilities"]["side"].as_bool())
+                            .or(match target.antigravity_config.as_ref() {
+                                Some(cfg) => state.controller.antigravity.cached_side_support(cfg).await,
+                                None => None,
+                            });
+                        if side_supported == Some(false) {
+                            return Err(ApiError::new(
+                                409,
+                                "当前 Antigravity CLI 版本不支持侧边会话（需要 ACP session/fork 与 systemPrompt.append 能力），请先升级 agy CLI 后再开启",
+                            ));
+                        }
+                    }
+                    // 用户要求（2026-12-07）：Antigravity 持久侧边会话开关与 Codex 共享同一实例偏好键 `persistentSideThreads`（默认关闭）。
+                    save_preference(
+                        directory,
+                        instance,
+                        "persistentSideThreads",
+                        &changes["persistentSideThreads"],
+                        payload["expectedPreferenceRevision"]
+                            .as_str()
+                            .unwrap_or(""),
+                        authorization,
+                    )
+                    .await?;
                 } else {
                     return Err(ApiError::new(400, "不支持的 Antigravity 实例设置"));
                 }
@@ -2415,6 +2446,7 @@ async fn antigravity_settings(
                 let disable_auto_update = parse_disable_auto_update_pref(
                     &preference["instances"][instance]["disableAutoUpdate"],
                 )?;
+                let persistent_sides = persistent_sides_enabled(directory, instance)?;
                 let (context_value, context_row) = antigravity_context_window_row(
                     &preference["instances"][instance]["contextWindow"],
                     &version,
@@ -2433,6 +2465,7 @@ async fn antigravity_settings(
                 )?;
                 // 缓存与压缩 5 项顺序统一：上下文大小 → 自动压缩阈值 → 缓存时间 → 手动压缩模型 → 压缩提示词。
                 map["disableAutoUpdate"] = json!(disable_auto_update);
+                map["persistentSideThreads"] = json!(persistent_sides);
                 map["contextWindow"] = context_value;
                 map["autoCompactPercent"] = value;
                 map["promptCacheTtl"] = Value::Null;
@@ -2513,6 +2546,13 @@ async fn antigravity_settings(
         .await
         .map_err(super::authorization_error)?;
     let (settings_epoch, instance_revision) = state.controller.shared_settings.instance_version();
+    let side_supported = catalog
+        .as_ref()
+        .and_then(|c| c["nativeCapabilities"]["side"].as_bool())
+        .or(match target.antigravity_config.as_ref() {
+            Some(cfg) => state.controller.antigravity.cached_side_support(cfg).await,
+            None => None,
+        });
     let mut response = json!({
         "ok": true,
         "instanceId": instance,
@@ -2523,7 +2563,9 @@ async fn antigravity_settings(
         "revision": revision,
         "preferenceRevision": preference_revision,
         "settings": values,
-        "capabilities": {},
+        "capabilities": {
+            "sideThreads": side_supported,
+        },
         "capabilityError": capability_error,
         "extraSettings": extra_settings,
         "readOnly": state.settings.read_only,

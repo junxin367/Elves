@@ -1,0 +1,1814 @@
+//! Antigravity 共享 `agy acp` 进程池与代际（`Active` / `Draining` / `Closing`）管理。
+//!
+//! 用户要求（2026-12-07 确认实施方案）：
+//! - 将 Antigravity 运行时由“一会话一进程”重构为按 `(instanceId, effectiveCwd, dangerouslySkipPermissions,
+//!   appDataDir, autoCompactOverride)` 分组复用的共享 `agy acp` 进程池，以消除同项目后续建会/恢复时的
+//!   ~3.3s `initialize + authenticate`（拉起整套 MCP 进程树）冷启动开销，并将多会话内存占用从 ~10 GB 压缩至 ~1.5 GB；
+//! - 严格不跨项目目录复用（实测 `spawn` 目录会保留在 `Active Workspaces` 并注入 `AGENTS.md`）；
+//! - 严格控制单宿主并发与句柄上限：每组最多 1 个 `Active` 宿主，单宿主最多同时挂载 8 个活跃会话、累计加载 16 个
+//!   历史会话后自动转 `Draining` 换代，防止 Windows 残留 `.db` 句柄无限累积；
+//! - 遇到 `/rewind`、外部转录续聊、路线 2 延迟删除、未结算后台命令（4h 保护）或实例配置变更时，仅将旧宿主降级为
+//!   `Draining`（绝不打断同宿主正在执行的其他会话），待活跃归零即优雅退出释放全部 `.db` 句柄并回调触发延迟补删。
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::sync::{Notify, watch};
+
+use super::acp::{AcpClient, EnvConfig};
+use super::quota_identity;
+
+/// 单共享 `Active` 宿主同时挂载的活跃会话上限；超过时新建同组并列进程接管新请求。
+pub(super) const MAX_SESSIONS_PER_HOST: usize = 8;
+/// 单共享宿主累计加载过的历史原生会话上限（含已 `session/close`）；达到后自动转 `Draining` 换代释放残留 `.db` 句柄。
+pub(super) const MAX_LOADED_HISTORY_PER_HOST: usize = 16;
+/// 宿主整树优雅退出的默认等待时长（超时强杀 `ProcessTree`）。
+pub(super) const HOST_GRACEFUL_CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// 共享 `agy acp` 进程分组键：进程启动期写死的 6 个参数必须完全一致才允许复用同一宿主。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct HostKey {
+    pub instance_id: String,
+    /// 归一化后的 CLI 可执行文件路径（避免同实例切换自定义 `agy` 路径时误复用旧进程）。
+    pub executable: String,
+    /// 归一化后的项目目录键（Windows 本机小写化防盘符/大小写分裂；WSL 保持原样）。
+    pub cwd_key: String,
+    pub dangerously_skip_permissions: bool,
+    pub app_data_dir: Option<&'static str>,
+    pub auto_compact_override: Option<String>,
+}
+
+impl HostKey {
+    pub(super) fn new(
+        config: &EnvConfig,
+        effective_cwd: &str,
+        dangerously_skip_permissions: bool,
+        app_data_dir: Option<&'static str>,
+        auto_compact_override: Option<String>,
+    ) -> Self {
+        let executable = if config.is_local() && cfg!(windows) {
+            config.executable.trim().to_ascii_lowercase()
+        } else {
+            config.executable.trim().to_owned()
+        };
+        let cwd_key = if config.is_local() && cfg!(windows) {
+            effective_cwd.trim().to_ascii_lowercase()
+        } else {
+            effective_cwd.trim().to_owned()
+        };
+        Self {
+            instance_id: config.instance_id(),
+            executable,
+            cwd_key,
+            dangerously_skip_permissions,
+            app_data_dir: match app_data_dir {
+                Some("antigravity-cli") | None => None,
+                other => other,
+            },
+            auto_compact_override,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostState {
+    /// 当前分组接收新会话与恢复会话的主宿主。
+    Active,
+    /// 已退场：不再接收新会话，待现有活跃会话与预占位归零后立即优雅退出。
+    Draining,
+    /// 正在执行优雅关闭或已退出。
+    Closing,
+}
+
+#[derive(Debug)]
+struct AcpHostInner {
+    state: HostState,
+    /// 当前挂载活跃会话：`native_session_id -> (thread_id, attach_token)`（附着代次令牌防 ABA 错杀）
+    attached: HashMap<String, (String, u64)>,
+    /// 正在该宿主上执行 `session/new | resume | load | fork` 的预占位计数，防止建连窗口被误回收。
+    pending_slots: usize,
+    /// 本宿主生命周期内曾加载过的所有 `native_session_id`（含已 `session/close`）。
+    /// 用于：1) Windows/WSL 残留 `.db` 句柄归属反查；2) `/rewind` 与外部续聊防脏缓存；3) 满 16 个自动换代。
+    loaded_history: HashSet<String>,
+    /// 活跃会话与预占位同时归零的时刻；有任一活跃会话或预占位时为 `None`。
+    empty_since: Option<Instant>,
+}
+
+/// 进程池中托管的单个共享 `agy acp` 进程宿主。
+pub(super) struct AcpHost {
+    pub id: u64,
+    pub key: HostKey,
+    pub client: Arc<AcpClient>,
+    pub init: Value,
+    pub auth: Value,
+    pub gemini_root: Option<PathBuf>,
+    pub account: Option<quota_identity::Identity>,
+    /// 用于在宿主最后一次 `pending_slots` / `attached` 归零时触发自动退场关闭。
+    pool: std::sync::Weak<AcpPool>,
+    inner: Mutex<AcpHostInner>,
+}
+
+impl AcpHost {
+    pub(super) fn state(&self) -> HostState {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+    }
+
+    pub(super) fn active_session_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .attached
+            .len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.attached.is_empty() && g.pending_slots == 0
+    }
+
+    pub(super) fn empty_for(&self) -> Option<Duration> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.attached.is_empty() && g.pending_slots == 0 {
+            g.empty_since.map(|at| at.elapsed())
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn loaded_history_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .loaded_history
+            .len()
+    }
+
+    pub(super) fn has_loaded_native(&self, native_id: &str) -> bool {
+        !native_id.is_empty()
+            && self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .loaded_history
+                .contains(native_id)
+    }
+
+    /// 核对目标 `(native_session_id, attach_token)` 是否仍为本宿主当前活跃挂载（防滞后关闭/清理 ABA 误伤重连新会话）。
+    pub(super) fn has_attached_token(&self, native_session_id: &str, token: u64) -> bool {
+        !native_session_id.is_empty()
+            && self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attached
+                .get(native_session_id)
+                .is_some_and(|(_, cur)| *cur == token)
+    }
+
+    /// 核对指定 `native_session_id` 当前是否已在本宿主活跃挂载（不区分代次，供 fork 冲突分支避免误关同宿主活跃会话）。
+    pub(super) fn has_any_attached(&self, native_session_id: &str) -> bool {
+        !native_session_id.is_empty()
+            && self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attached
+                .contains_key(native_session_id)
+    }
+
+    /// 供 `PreAttachGuard` 在取消/504 清理路径于 `HostSlotReservation` 释放前原子登记临时附着槽位：
+    /// 若该 `native_session_id` 尚无其他活跃挂载，写入 `(thread_id, attach_token)` 与 `loaded_history` 并清空 `empty_since`，
+    /// 防止后台 `session/close` 完成前宿主提前变空或并发重试重入同宿主碰撞。
+    pub(super) fn register_closing_attach(
+        &self,
+        native_session_id: &str,
+        thread_id: &str,
+        attach_token: u64,
+    ) -> bool {
+        if native_session_id.is_empty() {
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.attached.contains_key(native_session_id) {
+            return false;
+        }
+        g.attached.insert(
+            native_session_id.to_owned(),
+            (thread_id.to_owned(), attach_token),
+        );
+        g.loaded_history.insert(native_session_id.to_owned());
+        g.empty_since = None;
+        if g.state == HostState::Active && g.loaded_history.len() >= MAX_LOADED_HISTORY_PER_HOST {
+            g.state = HostState::Draining;
+        }
+        true
+    }
+
+    /// 目标 `native_id` 曾由本宿主加载、当前已不在活跃挂载表中且底层 OS 进程尚未退出（含 `Closing` 退出窗口内的残留 `.db` 句柄）。
+    pub(super) fn holds_idle_native_handle(&self, native_id: &str) -> bool {
+        if native_id.is_empty() || self.client.has_exited() {
+            return false;
+        }
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.loaded_history.contains(native_id) && !g.attached.contains_key(native_id)
+    }
+
+    /// 记录目标 `native_id` 已被本宿主触碰过（即使 `session/resume` 中途失败也可能已打开 `.db` 句柄）。
+    pub(super) fn record_loaded_native(&self, native_id: &str) {
+        if native_id.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.loaded_history.insert(native_id.to_owned());
+        if g.state == HostState::Active && g.loaded_history.len() >= MAX_LOADED_HISTORY_PER_HOST {
+            g.state = HostState::Draining;
+        }
+    }
+}
+
+/// 共享宿主预占位 RAII 守卫：在获得宿主至调用 `commit` 挂载会话期间持有 `pending_slots += 1`，
+/// 防止建连窗口内宿主被空闲回收或 `Draining` 提前关停；若中途失败或任务取消，Drop 自动归还占位。
+pub(super) struct HostSlotReservation {
+    host: Arc<AcpHost>,
+    committed: bool,
+}
+
+impl HostSlotReservation {
+    pub(super) fn host(&self) -> &Arc<AcpHost> {
+        &self.host
+    }
+
+    /// 原子提交：释放预占位并将 `(native_session_id, thread_id, attach_token)` 登记为本宿主活跃会话与历史加载集合。
+    #[cfg(test)]
+    pub(super) fn commit(self, native_session_id: &str, thread_id: &str) -> Arc<AcpHost> {
+        self.commit_with_token(native_session_id, thread_id, 0)
+    }
+
+    pub(super) fn commit_with_token(
+        mut self,
+        native_session_id: &str,
+        thread_id: &str,
+        attach_token: u64,
+    ) -> Arc<AcpHost> {
+        self.committed = true;
+        {
+            let mut g = self.host.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending_slots = g.pending_slots.saturating_sub(1);
+            if !native_session_id.is_empty() {
+                g.attached.insert(
+                    native_session_id.to_owned(),
+                    (thread_id.to_owned(), attach_token),
+                );
+                g.loaded_history.insert(native_session_id.to_owned());
+            }
+            g.empty_since = if g.attached.is_empty() && g.pending_slots == 0 {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            if g.state == HostState::Active && g.loaded_history.len() >= MAX_LOADED_HISTORY_PER_HOST
+            {
+                g.state = HostState::Draining;
+            }
+        }
+        self.host.clone()
+    }
+
+    /// 原子提交并返回 RAII `CommittedSessionGuard`（一并接管过渡期 `OwnedSessionLease`）：
+    /// 在成功入表 `self.runtimes`（或显式移交关闭任务）前，若当前异步任务因断连/超时被取消，
+    /// 守卫 Drop 会在持租约状态下按 `attach_token` 发起 `session/close` + `detach_session`，防止槽位泄漏、假 409 与 ABA 误伤。
+    pub(super) fn commit_guarded(
+        self,
+        pool: &Arc<AcpPool>,
+        native_session_id: &str,
+        thread_id: &str,
+        attach_token: u64,
+        lease: Option<super::OwnedSessionLease>,
+    ) -> (Arc<AcpHost>, CommittedSessionGuard) {
+        let host = self.commit_with_token(native_session_id, thread_id, attach_token);
+        let guard = CommittedSessionGuard {
+            pool: pool.clone(),
+            host: host.clone(),
+            native_session_id: native_session_id.to_owned(),
+            attach_token,
+            lease,
+            disarmed: false,
+        };
+        (host, guard)
+    }
+}
+
+/// 已提交会话挂载的 RAII 清理守卫：在写入 `self.runtimes` 前接管 `OwnedSessionLease` 并兜底应对异步任务取消。
+pub(super) struct CommittedSessionGuard {
+    pool: Arc<AcpPool>,
+    host: Arc<AcpHost>,
+    native_session_id: String,
+    attach_token: u64,
+    lease: Option<super::OwnedSessionLease>,
+    disarmed: bool,
+}
+
+impl CommittedSessionGuard {
+    /// 解除取消自动回滚并交还过渡期 `OwnedSessionLease`（供调用方继续持有至 `runtimes.insert` 完成或移交关闭任务）。
+    pub(super) fn disarm(&mut self) -> Option<super::OwnedSessionLease> {
+        self.disarmed = true;
+        self.lease.take()
+    }
+}
+
+impl Drop for CommittedSessionGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let pool = self.pool.clone();
+        let host = self.host.clone();
+        let sid = self.native_session_id.clone();
+        let token = self.attach_token;
+        let lease = self.lease.take();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _lease = lease;
+                if !sid.is_empty() && host.client.is_live() && host.has_attached_token(&sid, token)
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        host.client.session_close(&sid),
+                    )
+                    .await;
+                }
+                pool.detach_session_with_token(&host, &sid, Some(token), true);
+            });
+        } else {
+            pool.detach_session_with_token(&host, &sid, Some(token), true);
+        }
+    }
+}
+
+impl Drop for HostSlotReservation {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let unhealthy = !self.host.client.is_healthy_for_pool();
+        let should_close = {
+            let mut g = self.host.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending_slots = g.pending_slots.saturating_sub(1);
+            // 若写通道已损坏或进程已断开，不再保留为 `Active` 或反复刷新 `empty_since`，
+            // 直接降级 `Draining` 并在空置时立刻驱逐关闭，杜绝毒化同项目 `HostKey`。
+            if unhealthy && g.state == HostState::Active {
+                g.state = HostState::Draining;
+            }
+            if g.attached.is_empty() && g.pending_slots == 0 {
+                if !unhealthy || g.empty_since.is_none() {
+                    g.empty_since = Some(Instant::now());
+                }
+                g.state == HostState::Draining
+            } else {
+                false
+            }
+        };
+        if should_close && let Some(pool) = self.host.pool.upgrade() {
+            pool.spawn_close_host_if_empty(
+                self.host.clone(),
+                HOST_GRACEFUL_CLOSE_WAIT,
+                if unhealthy {
+                    "unhealthy_reservation_drop"
+                } else {
+                    "reservation_drop"
+                },
+            );
+        }
+    }
+}
+
+/// 已经完成 `spawn_multiplexed + initialize + authenticate` 的待接纳新宿主物料（供 `/rewind` 并行预热直接接棒）。
+pub(super) struct ReadyHostBundle {
+    pub key: HostKey,
+    pub client: Arc<AcpClient>,
+    pub init: Value,
+    pub auth: Value,
+    pub gemini_root: Option<PathBuf>,
+    pub account: Option<quota_identity::Identity>,
+}
+
+/// 删除预检时检查所有握有目标 `native_ids` 句柄的宿主状态结果。
+pub(super) enum DeletionHostDisposition {
+    /// 无存活宿主握有句柄，或握有句柄的宿主全部已空闲并完成优雅退出释放 `.db` 句柄，可直接走同步删盘。
+    ReadyForSyncDelete,
+    /// 至少存在 1 个握有目标 `.db` 句柄的宿主仍有其他活跃会话运行中（Windows 下无法直接 `unlink`），需结合 PID 判定走路线 2。
+    HeldByBusyHosts(Vec<Arc<AcpHost>>),
+}
+
+struct StartingEntry {
+    /// 使用带状态的 `watch::Receiver<bool>` 替代 `Notify::notify_waiters()`，
+    /// 彻底杜绝 leader 在 waiter 释放 `starting` 锁与 poll 之间的唤醒丢失永久死锁。
+    done_rx: watch::Receiver<bool>,
+}
+
+/// 全局 Antigravity 共享 `agy acp` 进程池。
+pub(super) struct AcpPool {
+    next_host_id: AtomicU64,
+    hosts: Mutex<Vec<Arc<AcpHost>>>,
+    /// 按 `HostKey` 做并发冷启动 singleflight，避免同项目连续点击两次建会同时拉起两棵 1.3 GB 进程树。
+    starting: Mutex<HashMap<HostKey, StartingEntry>>,
+    /// 任一共享宿主进程真正退出（释放 OS 文件句柄与更新租约）后立即唤醒订阅者（驱动路线 2 延迟补删）。
+    on_host_exited: Arc<Notify>,
+}
+
+impl AcpPool {
+    pub(super) fn new(on_host_exited: Arc<Notify>) -> Arc<Self> {
+        Arc::new(Self {
+            next_host_id: AtomicU64::new(1),
+            hosts: Mutex::new(Vec::new()),
+            starting: Mutex::new(HashMap::new()),
+            on_host_exited,
+        })
+    }
+
+    fn cleanup_dead_hosts_locked(hosts: &mut Vec<Arc<AcpHost>>) {
+        // 仅在底层 OS 进程真正退出（`has_exited() == true`，OS 文件句柄已释放）后才从池中移除，
+        // 保证 `Closing` 退出窗口内 PID/环境变量豁免、删除与 `/rewind` 等待逻辑仍能精确观测到该宿主。
+        hosts.retain(|h| !h.client.has_exited());
+    }
+
+    fn register_host(self: &Arc<Self>, bundle: ReadyHostBundle, reserve_slot: bool) -> (Arc<AcpHost>, Option<HostSlotReservation>) {
+        let host_id = self.next_host_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let host = Arc::new(AcpHost {
+            id: host_id,
+            key: bundle.key.clone(),
+            client: bundle.client.clone(),
+            init: bundle.init,
+            auth: bundle.auth,
+            gemini_root: bundle.gemini_root,
+            account: bundle.account,
+            pool: Arc::downgrade(self),
+            inner: Mutex::new(AcpHostInner {
+                state: HostState::Active,
+                attached: HashMap::new(),
+                pending_slots: if reserve_slot { 1 } else { 0 },
+                loaded_history: HashSet::new(),
+                empty_since: if reserve_slot {
+                    None
+                } else {
+                    Some(Instant::now())
+                },
+            }),
+        });
+        let mut drained_empty: Vec<Arc<AcpHost>> = Vec::new();
+        let mut drained_logged: Vec<(u64, String, usize, usize)> = Vec::new();
+        {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            Self::cleanup_dead_hosts_locked(&mut hosts);
+            // 每个 HostKey 仅保持 1 个 Active 宿主：若存在同 Key 旧 Active，降级为 Draining；已空则立刻触发关闭。
+            for existing in hosts.iter() {
+                if existing.key == host.key {
+                    let mut g = existing.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.state == HostState::Active {
+                        g.state = HostState::Draining;
+                        let empty = g.attached.is_empty() && g.pending_slots == 0;
+                        if empty && g.empty_since.is_none() {
+                            g.empty_since = Some(Instant::now());
+                        }
+                        drained_logged.push((
+                            existing.id,
+                            existing.key.instance_id.clone(),
+                            g.attached.len(),
+                            g.loaded_history.len(),
+                        ));
+                        if empty {
+                            drained_empty.push(existing.clone());
+                        }
+                    }
+                }
+            }
+            hosts.push(host.clone());
+        }
+        for (old_id, inst_id, active_sessions, loaded_history) in drained_logged {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "harness.antigravity_host_draining",
+                json!({
+                    "hostId": old_id,
+                    "instanceId": inst_id,
+                    "reason": "superseded_by_new_host",
+                    "activeSessions": active_sessions,
+                    "loadedHistory": loaded_history,
+                }),
+            );
+        }
+        for old in drained_empty {
+            self.spawn_close_host_if_empty(old, HOST_GRACEFUL_CLOSE_WAIT, "superseded_by_new_host");
+        }
+        // 监听宿主底层进程退出：退出后自动从池表摘除并立即唤醒延迟删盘补删任务。
+        let mut exited = host.client.exited_watch();
+        let weak_pool = Arc::downgrade(self);
+        let watched_id = host.id;
+        tokio::spawn(async move {
+            let _ = exited.wait_for(|done| *done).await;
+            if let Some(pool) = weak_pool.upgrade() {
+                {
+                    let mut hosts = pool.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                    hosts.retain(|h| h.id != watched_id);
+                }
+                pool.on_host_exited.notify_one();
+            }
+        });
+        let reservation = reserve_slot.then(|| HostSlotReservation {
+            host: host.clone(),
+            committed: false,
+        });
+        (host, reservation)
+    }
+
+    /// 尝试从池中原子复用同 `HostKey` 的可用 `Active` 宿主并直接预占 1 个槽位。
+    /// 若目标会话 `target_native` 当前仍在某宿主 `attached` 集合中（例如上一次异步 `session/close` 仍在途），
+    /// 跳过该宿主避免在同一 `agy acp` 进程上与在途关闭产生同会话碰撞。
+    fn try_reserve_existing(
+        self: &Arc<Self>,
+        key: &HostKey,
+        exclude_native_dirty: Option<&str>,
+        target_native: Option<&str>,
+    ) -> Option<HostSlotReservation> {
+        let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        Self::cleanup_dead_hosts_locked(&mut hosts);
+        let mut to_close: Vec<Arc<AcpHost>> = Vec::new();
+        let mut chosen: Option<HostSlotReservation> = None;
+
+        for host in hosts.iter() {
+            if host.key != *key {
+                continue;
+            }
+            if !host.client.is_healthy_for_pool() {
+                let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if g.state == HostState::Active {
+                    g.state = HostState::Draining;
+                    if g.attached.is_empty() && g.pending_slots == 0 {
+                        if g.empty_since.is_none() {
+                            g.empty_since = Some(Instant::now());
+                        }
+                        to_close.push(host.clone());
+                    }
+                }
+                continue;
+            }
+            let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.state != HostState::Active {
+                continue;
+            }
+            // 若该会话刚经历 /rewind 或外部终端改写，绝不能回到曾加载过它的旧宿主，避免读到内存脏缓存。
+            if let Some(dirty_nid) = exclude_native_dirty
+                && !dirty_nid.is_empty()
+                && g.loaded_history.contains(dirty_nid)
+            {
+                g.state = HostState::Draining;
+                if g.attached.is_empty() && g.pending_slots == 0 {
+                    to_close.push(host.clone());
+                }
+                continue;
+            }
+            // 若目标会话当前仍有旧挂载尚未完成解绑（如取消后的异步 `session/close` 仍在途），避免重入同宿主碰撞。
+            if let Some(target_nid) = target_native
+                && !target_nid.is_empty()
+                && g.attached.contains_key(target_nid)
+            {
+                continue;
+            }
+            // 已达累计历史句柄轮换阈值：降级为 Draining 并让调用方拉起新一代宿主。
+            if g.loaded_history.len() >= MAX_LOADED_HISTORY_PER_HOST {
+                g.state = HostState::Draining;
+                if g.attached.is_empty() && g.pending_slots == 0 {
+                    to_close.push(host.clone());
+                }
+                continue;
+            }
+            // 已达并发活跃会话上限：保持现有会话运行，新会话走新并列宿主。
+            if g.attached.len() + g.pending_slots >= MAX_SESSIONS_PER_HOST {
+                continue;
+            }
+            g.pending_slots += 1;
+            g.empty_since = None;
+            chosen = Some(HostSlotReservation {
+                host: host.clone(),
+                committed: false,
+            });
+            break;
+        }
+        drop(hosts);
+        for host in to_close {
+            self.spawn_close_host_if_empty(host, HOST_GRACEFUL_CLOSE_WAIT, "dirty_or_rotated");
+        }
+        chosen
+    }
+
+    /// 获取或创建匹配的共享宿主并预占 1 个槽位，返回 `(HostSlotReservation, cold_start)`。
+    #[cfg(test)]
+    pub(super) async fn acquire_or_spawn<F, Fut>(
+        self: &Arc<Self>,
+        key: HostKey,
+        exclude_native_dirty: Option<&str>,
+        prewarmed: Option<ReadyHostBundle>,
+        spawner: F,
+    ) -> anyhow::Result<(HostSlotReservation, bool)>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<ReadyHostBundle>>,
+    {
+        self.acquire_or_spawn_for_session(key, exclude_native_dirty, None, prewarmed, spawner)
+            .await
+    }
+
+    /// 获取或创建匹配的共享宿主并预占 1 个槽位，同时避开仍在执行目标 `target_native` 滞后解绑的宿主。
+    pub(super) async fn acquire_or_spawn_for_session<F, Fut>(
+        self: &Arc<Self>,
+        key: HostKey,
+        exclude_native_dirty: Option<&str>,
+        target_native: Option<&str>,
+        mut prewarmed: Option<ReadyHostBundle>,
+        spawner: F,
+    ) -> anyhow::Result<(HostSlotReservation, bool)>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = anyhow::Result<ReadyHostBundle>>,
+    {
+        // 如果调用方自带兼容的预热宿主（例如 `/rewind` 刚并行预热完成的新进程），直接接棒成为新一代 Active 宿主。
+        if let Some(bundle) = prewarmed.take() {
+            if bundle.key == key && bundle.client.is_live() {
+                let (_, reservation) = self.register_host(bundle, true);
+                return Ok((reservation.expect("reserve_slot=true"), true));
+            }
+            bundle.client.close().await;
+        }
+
+        loop {
+            if let Some(reservation) =
+                self.try_reserve_existing(&key, exclude_native_dirty, target_native)
+            {
+                return Ok((reservation, false));
+            }
+
+            // Singleflight：同 HostKey 若已有其他协程正在冷启动，则通过 watch::Receiver 等待完成，永不丢失唤醒。
+            let leader_or_waiter = {
+                let mut starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = starting.get(&key) {
+                    Err(entry.done_rx.clone())
+                } else {
+                    let (done_tx, done_rx) = watch::channel(false);
+                    starting.insert(key.clone(), StartingEntry { done_rx });
+                    Ok(done_tx)
+                }
+            };
+
+            let done_tx = match leader_or_waiter {
+                Err(mut done_rx) => {
+                    let _ = done_rx.wait_for(|done| *done).await;
+                    continue;
+                }
+                Ok(tx) => tx,
+            };
+
+            // 本协程作为 leader 负责拉起新一代宿主；用 RAII 守卫确保成功、失败或取消均移除条目并广播完成。
+            struct StartingGuard {
+                pool: Arc<AcpPool>,
+                key: HostKey,
+                done_tx: watch::Sender<bool>,
+            }
+            impl Drop for StartingGuard {
+                fn drop(&mut self) {
+                    self.pool
+                        .starting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&self.key);
+                    let _ = self.done_tx.send(true);
+                }
+            }
+            let _guard = StartingGuard {
+                pool: self.clone(),
+                key: key.clone(),
+                done_tx,
+            };
+
+            // 成为 leader 后再复查一次池，消除上一轮 try_reserve_existing 到抢占 starting 锁之间的二次冷启动 TOCTOU。
+            if let Some(reservation) =
+                self.try_reserve_existing(&key, exclude_native_dirty, target_native)
+            {
+                return Ok((reservation, false));
+            }
+
+            let bundle = spawner().await?;
+            let (_, reservation) = self.register_host(bundle, true);
+            return Ok((reservation.expect("reserve_slot=true"), true));
+        }
+    }
+
+    /// 解绑单个会话（不关闭仍服务其他会话的共享进程）；若宿主已处于 `Draining` 且活跃归零，立即优雅关闭。
+    #[cfg(test)]
+    pub(super) fn detach_session(self: &Arc<Self>, host: &Arc<AcpHost>, native_session_id: &str) {
+        self.detach_session_with_token(host, native_session_id, None, true);
+    }
+
+    /// 按附着代次令牌解绑单个会话：
+    /// - 当 `expected_token == Some(tok)` 且当前宿主挂载已更新为新代次时直接无操作返回，彻底杜绝 ABA 错杀；
+    /// - 当 `auto_close_draining == false` 时，不抢先启动 5s 后台关闭，把关闭控制权留给紧随的 `close_hosts_for_native_if_idle`。
+    pub(super) fn detach_session_with_token(
+        self: &Arc<Self>,
+        host: &Arc<AcpHost>,
+        native_session_id: &str,
+        expected_token: Option<u64>,
+        auto_close_draining: bool,
+    ) {
+        let (matched, should_close) = {
+            let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !native_session_id.is_empty() {
+                if let Some(expected) = expected_token
+                    && !g
+                        .attached
+                        .get(native_session_id)
+                        .is_some_and(|(_, cur)| *cur == expected)
+                {
+                    (false, false)
+                } else {
+                    g.attached.remove(native_session_id);
+                    let close = if g.attached.is_empty() && g.pending_slots == 0 {
+                        g.empty_since = Some(Instant::now());
+                        auto_close_draining && g.state == HostState::Draining
+                    } else {
+                        false
+                    };
+                    (true, close)
+                }
+            } else {
+                let close = if g.attached.is_empty() && g.pending_slots == 0 {
+                    g.empty_since = Some(Instant::now());
+                    auto_close_draining && g.state == HostState::Draining
+                } else {
+                    false
+                };
+                (true, close)
+            }
+        };
+        if !matched {
+            return;
+        }
+        if !native_session_id.is_empty() {
+            host.client
+                .detach_session_if_token(native_session_id, expected_token);
+        }
+        if should_close {
+            self.spawn_close_host_if_empty(host.clone(), HOST_GRACEFUL_CLOSE_WAIT, "draining_empty");
+        }
+    }
+
+    /// 将指定宿主标为 `Draining`（已处于 `Closing` 不变）；若当前已无活跃会话与预占位，立即异步优雅退出。
+    pub(super) fn drain_host(self: &Arc<Self>, host: &Arc<AcpHost>, reason: &'static str) -> bool {
+        let (changed, should_close) = {
+            let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.state == HostState::Closing {
+                (false, false)
+            } else {
+                let was_active = g.state == HostState::Active;
+                g.state = HostState::Draining;
+                let empty = g.attached.is_empty() && g.pending_slots == 0;
+                if empty && g.empty_since.is_none() {
+                    g.empty_since = Some(Instant::now());
+                }
+                (was_active, empty)
+            }
+        };
+        if changed {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "harness.antigravity_host_draining",
+                json!({
+                    "hostId": host.id,
+                    "instanceId": host.key.instance_id,
+                    "reason": reason,
+                    "activeSessions": host.active_session_count(),
+                    "loadedHistory": host.loaded_history_count(),
+                }),
+            );
+        }
+        if should_close {
+            self.spawn_close_host_if_empty(host.clone(), HOST_GRACEFUL_CLOSE_WAIT, reason);
+        }
+        changed
+    }
+
+    /// 将所有曾加载过指定 `native_id` 的存活宿主标为 `Draining`（供 `/rewind`、外部续聊防脏缓存、延迟删除调用）。
+    pub(super) fn drain_hosts_holding_native(
+        self: &Arc<Self>,
+        instance_id: &str,
+        native_id: &str,
+        reason: &'static str,
+    ) -> Vec<Arc<AcpHost>> {
+        if native_id.is_empty() {
+            return Vec::new();
+        }
+        let matched: Vec<Arc<AcpHost>> = {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            Self::cleanup_dead_hosts_locked(&mut hosts);
+            hosts
+                .iter()
+                .filter(|h| h.key.instance_id == instance_id && h.has_loaded_native(native_id))
+                .cloned()
+                .collect()
+        };
+        for host in &matched {
+            self.drain_host(host, reason);
+        }
+        matched
+    }
+
+    /// 将指定实例的全部宿主（或压缩阈值与新值不一致的宿主）标为 `Draining`；已为空的宿主会立即启动优雅关闭。
+    pub(super) fn drain_hosts_by_instance(
+        self: &Arc<Self>,
+        instance_id: &str,
+        keep_auto_compact: Option<Option<&str>>,
+        reason: &'static str,
+    ) -> Vec<Arc<AcpHost>> {
+        let matched: Vec<Arc<AcpHost>> = {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            Self::cleanup_dead_hosts_locked(&mut hosts);
+            hosts
+                .iter()
+                .filter(|h| {
+                    h.key.instance_id == instance_id
+                        && match keep_auto_compact {
+                            Some(target) => h.key.auto_compact_override.as_deref() != target,
+                            None => true,
+                        }
+                })
+                .cloned()
+                .collect()
+        };
+        for host in &matched {
+            self.drain_host(host, reason);
+        }
+        matched
+    }
+
+    /// 返回所有“曾加载过 `native_id`、当前已不在 `attached` 活跃集合中且仍存活”的本机共享宿主 OS PID。
+    /// 用于本机 Windows `RmGetList` 精确豁免自家残留 `.db` 句柄。
+    pub(super) fn local_pids_holding_idle_native(
+        &self,
+        instance_id: &str,
+        native_id: &str,
+    ) -> Vec<u32> {
+        if native_id.is_empty() {
+            return Vec::new();
+        }
+        let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pids = Vec::new();
+        for host in hosts.iter() {
+            if host.key.instance_id == instance_id
+                && host.holds_idle_native_handle(native_id)
+                && let Some(pid) = host.client.os_pid()
+                && !pids.contains(&pid)
+            {
+                pids.push(pid);
+            }
+        }
+        pids
+    }
+
+    /// 批量返回指定 `native_ids` 对应的本机空闲共享宿主 OS PID 映射（供侧栏/详情批量占用探测使用）。
+    pub(super) fn local_pids_holding_idle_natives(
+        &self,
+        instance_id: &str,
+        native_ids: &[String],
+    ) -> HashMap<String, Vec<u32>> {
+        let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map: HashMap<String, Vec<u32>> = HashMap::new();
+        for host in hosts.iter() {
+            if host.key.instance_id != instance_id || host.client.has_exited() {
+                continue;
+            }
+            let Some(pid) = host.client.os_pid() else {
+                continue;
+            };
+            let g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for nid in native_ids {
+                if g.loaded_history.contains(nid) && !g.attached.contains_key(nid) {
+                    let list = map.entry(nid.clone()).or_default();
+                    if !list.contains(&pid) {
+                        list.push(pid);
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    /// 返回指定 `native_ids` 对应的 WSL 空闲共享宿主 `ELVES_ACP_CONN_ID` 映射。
+    pub(super) fn wsl_host_ids_holding_idle_natives(
+        &self,
+        instance_id: &str,
+        native_ids: &[String],
+    ) -> HashMap<String, Vec<String>> {
+        let hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for host in hosts.iter() {
+            if host.key.instance_id != instance_id || host.client.has_exited() {
+                continue;
+            }
+            let cid = host.client.host_id();
+            if cid.is_empty() {
+                continue;
+            }
+            let g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for nid in native_ids {
+                if g.loaded_history.contains(nid) && !g.attached.contains_key(nid) {
+                    let list = map.entry(nid.clone()).or_default();
+                    if !list.iter().any(|existing| existing == cid) {
+                        list.push(cid.to_owned());
+                    }
+                }
+            }
+        }
+        map
+    }
+
+    /// 查询所有仍存活且 `loaded_history` 包含任一目标 `native_id` 的宿主（供延迟删盘定时扫盘快速判断是否已全部退出）。
+    pub(super) fn live_hosts_holding_any_native(
+        &self,
+        instance_id: &str,
+        native_ids: &[String],
+    ) -> Vec<Arc<AcpHost>> {
+        let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        Self::cleanup_dead_hosts_locked(&mut hosts);
+        hosts
+            .iter()
+            .filter(|h| {
+                h.key.instance_id == instance_id
+                    && native_ids.iter().any(|nid| h.has_loaded_native(nid))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 永久删除与 `/rewind` 维护前处理持有目标 `native_ids` 句柄的宿主：
+    /// - 严格遵循“先等已在 `Closing` 中的宿主，再按个标 `Closing` 并立即派发不可取消后台关闭任务”，
+    ///   任何提前报错或外层请求取消都不会留下卡死在 `HostState::Closing` 的僵尸宿主；
+    /// - 若所有命中宿主均已无其他活跃会话 → 同步优雅关闭全部命中宿主以彻底释放 `.db` 句柄，返回 `ReadyForSyncDelete`；
+    /// - 若至少 1 个命中宿主仍有其他活跃会话 → 顺手关完已空宿主并返回 `HeldByBusyHosts(busy)`。
+    pub(super) async fn close_hosts_for_native_if_idle(
+        self: &Arc<Self>,
+        instance_id: &str,
+        native_ids: &[String],
+        for_deletion: bool,
+    ) -> anyhow::Result<DeletionHostDisposition> {
+        // 阶段 1：先等待已在 Closing 中的旧宿主彻底 OS 退出（此阶段尚未把任何空闲宿主改写为 Closing，可安全早退）。
+        let initial_closing: Vec<Arc<AcpHost>> = self
+            .live_hosts_holding_any_native(instance_id, native_ids)
+            .into_iter()
+            .filter(|h| h.state() == HostState::Closing)
+            .collect();
+        for host in initial_closing {
+            let mut exited = host.client.exited_watch();
+            let waited = tokio::time::timeout(
+                Duration::from_secs(10),
+                exited.wait_for(|done| *done),
+            )
+            .await;
+            if waited.is_err() && for_deletion {
+                anyhow::bail!("关闭中的共享宿主未在超时内退出，本次未删除");
+            }
+        }
+
+        // 阶段 2：重新扫描仍存活命中宿主；对每个刚标记 `Closing` 的空闲宿主立刻派发不可取消后台关闭任务，
+        // 保证无论后续等待是否出错或外层取消，每个被标 `Closing` 的宿主必定完成退出与摘池。
+        let matched = self.live_hosts_holding_any_native(instance_id, native_ids);
+        if matched.is_empty() {
+            return Ok(DeletionHostDisposition::ReadyForSyncDelete);
+        }
+        let mut busy = Vec::new();
+        let mut newly_closing = Vec::new();
+        let mut marked_idle = Vec::new();
+        for host in matched {
+            let action = {
+                let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if g.state == HostState::Closing {
+                    0u8
+                } else if g.attached.is_empty() && g.pending_slots == 0 {
+                    g.state = HostState::Closing;
+                    1u8
+                } else {
+                    2u8
+                }
+            };
+            match action {
+                0 => newly_closing.push(host),
+                1 => marked_idle.push(host),
+                _ => busy.push(host),
+            }
+        }
+
+        let use_deletion_close = for_deletion && busy.is_empty();
+        let mut close_handles: Vec<tokio::task::JoinHandle<anyhow::Result<()>>> =
+            Vec::with_capacity(marked_idle.len());
+        for host in marked_idle {
+            if use_deletion_close {
+                close_handles.push(self.spawn_close_marked_host_for_deletion(host));
+            } else {
+                let handle = self.spawn_close_marked_host(host, HOST_GRACEFUL_CLOSE_WAIT, false);
+                close_handles.push(tokio::spawn(async move {
+                    let _ = handle.await;
+                    Ok(())
+                }));
+            }
+        }
+
+        let mut first_err: Option<anyhow::Error> = None;
+        for host in newly_closing {
+            let mut exited = host.client.exited_watch();
+            let waited = tokio::time::timeout(
+                Duration::from_secs(10),
+                exited.wait_for(|done| *done),
+            )
+            .await;
+            if waited.is_err() && for_deletion && first_err.is_none() {
+                first_err = Some(anyhow::anyhow!("关闭中的共享宿主未在超时内退出，本次未删除"));
+            }
+        }
+        for handle in close_handles {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(anyhow::anyhow!("关闭共享宿主后台任务异常中断：{err}"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if !busy.is_empty() {
+            return Ok(DeletionHostDisposition::HeldByBusyHosts(busy));
+        }
+        Ok(DeletionHostDisposition::ReadyForSyncDelete)
+    }
+
+    /// 供 `runtime_reclaim` 阶段 2 扫描池中尚未进入 `Closing` 的存活宿主。
+    pub(super) fn snapshot_live_hosts(&self) -> Vec<Arc<AcpHost>> {
+        let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        Self::cleanup_dead_hosts_locked(&mut hosts);
+        hosts
+            .iter()
+            .filter(|h| h.state() != HostState::Closing)
+            .cloned()
+            .collect()
+    }
+
+    /// 供 `prepare_manual_upgrade` 扫描池中全部尚未完成 OS 退出的宿主（含 `Closing` 退出窗口）。
+    pub(super) fn snapshot_non_exited_hosts(&self) -> Vec<Arc<AcpHost>> {
+        let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        Self::cleanup_dead_hosts_locked(&mut hosts);
+        hosts.clone()
+    }
+
+    /// 原子检查宿主是否仍为空且不在途，若是则标为 `Closing` 并同步优雅关闭整棵进程树；返回是否实际执行了关闭。
+    pub(super) async fn try_close_host_if_empty(
+        self: &Arc<Self>,
+        host: Arc<AcpHost>,
+        wait: Duration,
+        require_draining: bool,
+        min_empty: Duration,
+    ) -> bool {
+        // 若写通道已彻底损坏（`is_writer_broken()`），任何在途/表单均不可能再收到响应，允许空宿主立即退场回收。
+        if !host.client.is_writer_broken()
+            && (host.client.has_in_flight_requests().await
+                || host.client.has_pending_elicitation().await)
+        {
+            return false;
+        }
+        let marked = {
+            let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.state == HostState::Closing
+                || !g.attached.is_empty()
+                || g.pending_slots > 0
+                || (require_draining && g.state != HostState::Draining)
+                || (g.state == HostState::Active
+                    && g.empty_since.is_none_or(|at| at.elapsed() < min_empty))
+            {
+                false
+            } else {
+                g.state = HostState::Closing;
+                true
+            }
+        };
+        if !marked {
+            return false;
+        }
+        self.close_marked_host(host, wait, false).await;
+        true
+    }
+
+    fn spawn_close_host_if_empty(
+        self: &Arc<Self>,
+        host: Arc<AcpHost>,
+        wait: Duration,
+        reason: &'static str,
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let pool = self.clone();
+        handle.spawn(async move {
+            let closed = pool
+                .try_close_host_if_empty(host.clone(), wait, true, Duration::ZERO)
+                .await;
+            if closed {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "harness.antigravity_runtime_reclaim",
+                    json!({
+                        "scope": "host",
+                        "hostId": host.id,
+                        "instanceId": host.key.instance_id,
+                        "reason": reason,
+                    }),
+                );
+            }
+        });
+    }
+
+    /// 在不可取消独立后台任务中关闭已标记 `HostState::Closing` 的宿主，确保即使外层 HTTP 请求被取消，
+    /// 进程退出、`exited_tx = true`、池表摘除与延迟补删唤醒仍必定完成（杜绝永久僵尸 `Closing` 宿主）。
+    fn spawn_close_marked_host(
+        self: &Arc<Self>,
+        host: Arc<AcpHost>,
+        wait: Duration,
+        immediate: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        let pool = self.clone();
+        tokio::spawn(async move {
+            // 先等底层进程与进程树彻底退出释放全部 OS 句柄，再从 `self.hosts` 摘除并广播退出通知，
+            // 避免关闭窗口期（200ms~5s）内 PID/WSL 豁免、删除与 `/rewind` 漏掉尚未退出的宿主。
+            if immediate {
+                host.client.close().await;
+            } else {
+                host.client.close_gracefully(wait).await;
+            }
+            {
+                let mut hosts = pool.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                hosts.retain(|h| h.id != host.id);
+            }
+            pool.on_host_exited.notify_one();
+        })
+    }
+
+    async fn close_marked_host(self: &Arc<Self>, host: Arc<AcpHost>, wait: Duration, immediate: bool) {
+        let _ = self.spawn_close_marked_host(host, wait, immediate).await;
+    }
+
+    fn spawn_close_marked_host_for_deletion(
+        self: &Arc<Self>,
+        host: Arc<AcpHost>,
+    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        let pool = self.clone();
+        tokio::spawn(async move {
+            let res = host.client.close_idle_for_deletion().await;
+            if res.is_err() {
+                host.client.close().await;
+            }
+            {
+                let mut hosts = pool.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                hosts.retain(|h| h.id != host.id);
+            }
+            pool.on_host_exited.notify_one();
+            res
+        })
+    }
+
+    /// 关停所有共享宿主（服务退出时调用）：对全部活跃会话尝试 `session/close` 后优雅关闭整棵进程树。
+    pub(super) async fn shutdown_all(self: &Arc<Self>, wait: Duration) {
+        let all: Vec<Arc<AcpHost>> = {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *hosts)
+        };
+        for host in all {
+            let nids = {
+                let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.state = HostState::Closing;
+                g.attached.keys().cloned().collect::<Vec<_>>()
+            };
+            if host.client.is_live() {
+                for nid in nids {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        host.client.session_close(&nid),
+                    )
+                    .await;
+                    host.client.detach_session(&nid);
+                }
+            }
+            host.client.close_gracefully(wait).await;
+        }
+        self.on_host_exited.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn mock_host_client() -> Arc<AcpClient> {
+        AcpClient::test_closed_writer()
+    }
+
+    fn key(inst: &str, cwd: &str, skip: bool) -> HostKey {
+        HostKey {
+            instance_id: inst.into(),
+            executable: "agy".into(),
+            cwd_key: cwd.into(),
+            dangerously_skip_permissions: skip,
+            app_data_dir: None,
+            auto_compact_override: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_reuses_same_key_isolates_different_keys_and_rotates_on_dirty_or_history_limit() {
+        let notify = Arc::new(Notify::new());
+        let pool = AcpPool::new(notify);
+        let spawns = Arc::new(AtomicUsize::new(0));
+
+        let k1 = key("antigravity:local", "e:\\proj-a", true);
+        let k2 = key("antigravity:local", "e:\\proj-b", true);
+        let k3 = key("antigravity:local", "e:\\proj-a", false);
+
+        // 1) 同 Key 两次获取复用同一宿主
+        let (r1, cold1) = pool
+            .acquire_or_spawn(k1.clone(), None, None, || {
+                let s = spawns.clone();
+                let k = k1.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(cold1);
+        let h1 = r1.commit("nid-1", "t-1");
+
+        let (r2, cold2) = pool
+            .acquire_or_spawn(k1.clone(), None, None, || async {
+                unreachable!("同 Key 未满额应直接复用，不应重新 spawn")
+            })
+            .await
+            .unwrap();
+        assert!(!cold2);
+        let h2 = r2.commit("nid-2", "t-2");
+        assert_eq!(h1.id, h2.id);
+        assert_eq!(spawns.load(Ordering::Relaxed), 1);
+
+        // 2) 不同 cwd 或权限模式必须分宿主
+        let (rb, coldb) = pool
+            .acquire_or_spawn(k2.clone(), None, None, || {
+                let s = spawns.clone();
+                let k = k2.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(coldb);
+        let hb = rb.commit("nid-b", "t-b");
+        assert_ne!(hb.id, h1.id);
+
+        let (rp, coldp) = pool
+            .acquire_or_spawn(k3.clone(), None, None, || {
+                let s = spawns.clone();
+                let k = k3.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(coldp);
+        let hp = rp.commit("nid-p", "t-p");
+        assert_ne!(hp.id, h1.id);
+
+        // 3) 模拟 nid-1 发生 /rewind 或外部续聊：exclude_native_dirty 强制将旧宿主标 Draining 并启新宿主，
+        //    同时旧宿主上仍在运行的 nid-2 毫发无损。
+        pool.detach_session(&h1, "nid-1");
+        assert!(h1.holds_idle_native_handle("nid-1"));
+        assert!(!h1.holds_idle_native_handle("nid-2"));
+
+        let (r_fresh, cold_fresh) = pool
+            .acquire_or_spawn(k1.clone(), Some("nid-1"), None, || {
+                let s = spawns.clone();
+                let k = k1.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(cold_fresh);
+        let h_new = r_fresh.commit("nid-1", "t-1");
+        assert_ne!(h_new.id, h1.id);
+        assert_eq!(h1.state(), HostState::Draining);
+        assert_eq!(h1.active_session_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn pool_singleflight_merges_concurrent_cold_starts_for_same_key() {
+        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let k = key("antigravity:local", "e:\\sf", true);
+
+        let p1 = pool.clone();
+        let s1 = spawns.clone();
+        let k1 = k.clone();
+        let t1 = tokio::spawn(async move {
+            p1.acquire_or_spawn(k1.clone(), None, None, || {
+                let s = s1.clone();
+                let k = k1.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let p2 = pool.clone();
+        let s2 = spawns.clone();
+        let k2 = k.clone();
+        let t2 = tokio::spawn(async move {
+            p2.acquire_or_spawn(k2.clone(), None, None, || {
+                let s = s2.clone();
+                let k = k2.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap()
+        });
+
+        let (res1, cold1) = t1.await.unwrap();
+        let (res2, cold2) = t2.await.unwrap();
+        assert_eq!(spawns.load(Ordering::Relaxed), 1, "并发同 Key 冷启动应合并为 1 次");
+        assert!(cold1 && !cold2);
+        let h1 = res1.commit("nid-a", "t-a");
+        let h2 = res2.commit("nid-b", "t-b");
+        assert_eq!(h1.id, h2.id);
+    }
+
+    #[tokio::test]
+    async fn pool_rotates_host_after_loaded_history_reaches_limit() {
+        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let k = key("antigravity:local", "e:\\rot", true);
+        let (res, _) = pool
+            .acquire_or_spawn(k.clone(), None, None, || {
+                let k = k.clone();
+                async move {
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        let h1 = res.commit("nid-0", "t-0");
+        for i in 1..MAX_LOADED_HISTORY_PER_HOST {
+            h1.record_loaded_native(&format!("nid-{i}"));
+        }
+        assert_eq!(
+            h1.state(),
+            HostState::Draining,
+            "累计加载会话达到 MAX_LOADED_HISTORY_PER_HOST 应自动转 Draining"
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_closing_host_stays_visible_for_exempt_and_deletion_waits_for_exit() {
+        let notify = Arc::new(Notify::new());
+        let pool = AcpPool::new(notify);
+        let k = key("antigravity:local", "e:\\closing-win", false);
+
+        // 构造一个收到 stdin EOF 后延迟 300ms 才真正退出的真实子进程，精确覆盖 `Closing` 退出窗口。
+        let mut cmd = crate::process::hidden_tokio_command("node");
+        cmd.args([
+            "-e",
+            "process.stdin.resume(); process.stdin.on('end', () => setTimeout(() => process.exit(0), 300));",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+        let client = AcpClient::spawn_command_multiplexed(cmd).await.unwrap();
+        let pid = client.os_pid().expect("node 子进程应有 OS PID");
+        let bundle = ReadyHostBundle {
+            key: k.clone(),
+            client,
+            init: Value::Null,
+            auth: Value::Null,
+            gemini_root: None,
+            account: None,
+        };
+        let (res, _) = pool
+            .acquire_or_spawn(k.clone(), None, Some(bundle), || async { unreachable!() })
+            .await
+            .unwrap();
+        let host = res.commit("nid-closing", "t-closing");
+
+        // 标为 Draining 再分离会话 -> 后台立即进入 `Closing` 并开始等待 300ms 退出。
+        pool.drain_host(&host, "test_closing_window");
+        pool.detach_session(&host, "nid-closing");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.state() != HostState::Closing {
+            assert!(Instant::now() < deadline, "Draining 空宿主应迅速转入 Closing");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!host.client.has_exited(), "300ms 退出窗口内 OS 进程应仍在退出中");
+        assert!(
+            pool.local_pids_holding_idle_native("antigravity:local", "nid-closing")
+                .contains(&pid),
+            "Closing 退出窗口内的宿主必须继续保留在 PID 豁免表中"
+        );
+        assert!(
+            pool.snapshot_live_hosts().iter().all(|h| h.id != host.id),
+            "snapshot_live_hosts 应跳过已进入 Closing 的宿主"
+        );
+        assert!(
+            pool.snapshot_non_exited_hosts().iter().any(|h| h.id == host.id),
+            "snapshot_non_exited_hosts 必须仍能观测到未完成 OS 退出的 Closing 宿主"
+        );
+
+        // close_hosts_for_native_if_idle 必须等待 `Closing` 宿主彻底 OS 退出后再返回 ReadyForSyncDelete。
+        let disp = pool
+            .close_hosts_for_native_if_idle("antigravity:local", &["nid-closing".into()], true)
+            .await
+            .unwrap();
+        assert!(matches!(disp, DeletionHostDisposition::ReadyForSyncDelete));
+        assert!(
+            host.client.has_exited(),
+            "返回 ReadyForSyncDelete 时 Closing 宿主必须已彻底完成 OS 退出"
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_committed_guard_detaches_on_drop_and_singleflight_cancel_wakes_waiters() {
+        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let k_guard = key("antigravity:local", "e:\\guard", true);
+        let (res, _) = pool
+            .acquire_or_spawn(k_guard.clone(), None, None, || {
+                let k = k_guard.clone();
+                async move {
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        let (host, guard) = res.commit_guarded(&pool, "nid-drop", "t-drop", 1, None);
+        assert_eq!(host.active_session_count(), 1);
+        // 模拟未入表即发生异步取消：Drop guard 必须自动解绑槽位。
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.active_session_count() > 0 {
+            assert!(Instant::now() < deadline, "CommittedSessionGuard Drop 应自动解绑会话槽位");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Singleflight leader 被取消后，所有 waiter 必须通过 watch 立即被唤醒并成功选出新 leader（不死锁）。
+        let k_sf = key("antigravity:local", "e:\\sf-cancel", true);
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let p_leader = pool.clone();
+        let k_l = k_sf.clone();
+        let leader = tokio::spawn(async move {
+            let _ = p_leader
+                .acquire_or_spawn(k_l.clone(), None, None, || async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(ReadyHostBundle {
+                        key: k_l.clone(),
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                })
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let p_w1 = pool.clone();
+        let s_w1 = spawns.clone();
+        let k_w1 = k_sf.clone();
+        let w1 = tokio::spawn(async move {
+            p_w1.acquire_or_spawn(k_w1.clone(), None, None, || {
+                let s = s_w1.clone();
+                let k = k_w1.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap()
+        });
+        let p_w2 = pool.clone();
+        let s_w2 = spawns.clone();
+        let k_w2 = k_sf.clone();
+        let w2 = tokio::spawn(async move {
+            p_w2.acquire_or_spawn(k_w2.clone(), None, None, || {
+                let s = s_w2.clone();
+                let k = k_w2.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        leader.abort();
+
+        let (r1, _) = tokio::time::timeout(Duration::from_secs(2), w1)
+            .await
+            .expect("leader 取消后 waiter1 不得死锁")
+            .unwrap();
+        let (r2, _) = tokio::time::timeout(Duration::from_secs(2), w2)
+            .await
+            .expect("leader 取消后 waiter2 不得死锁")
+            .unwrap();
+        assert_eq!(spawns.load(Ordering::Relaxed), 1, "接棒后仍应 singleflight 合并为 1 次冷启动");
+        assert_eq!(r1.host().id, r2.host().id);
+    }
+
+    #[tokio::test]
+    async fn pool_cancelling_close_hosts_still_exits_and_never_strands_closing_host() {
+        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let spawn_delayed_host = |cwd: &str| {
+            let k = key("antigravity:local", cwd, false);
+            async move {
+                let mut cmd = crate::process::hidden_tokio_command("node");
+                cmd.args([
+                    "-e",
+                    "process.stdin.resume(); process.stdin.on('end', () => setTimeout(() => process.exit(0), 300));",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+                let client = AcpClient::spawn_command_multiplexed(cmd).await.unwrap();
+                ReadyHostBundle {
+                    key: k,
+                    client,
+                    init: Value::Null,
+                    auth: Value::Null,
+                    gemini_root: None,
+                    account: None,
+                }
+            }
+        };
+
+        let b1 = spawn_delayed_host("e:\\cancel-close-1").await;
+        let b2 = spawn_delayed_host("e:\\cancel-close-2").await;
+        let (r1, _) = pool
+            .acquire_or_spawn(b1.key.clone(), None, Some(b1), || async { unreachable!() })
+            .await
+            .unwrap();
+        let h1 = r1.commit("nid-shared-cancel", "t-1");
+        pool.detach_session(&h1, "nid-shared-cancel");
+        let (r2, _) = pool
+            .acquire_or_spawn(b2.key.clone(), None, Some(b2), || async { unreachable!() })
+            .await
+            .unwrap();
+        let h2 = r2.commit("nid-shared-cancel", "t-2");
+        pool.detach_session(&h2, "nid-shared-cancel");
+
+        // 取消外层 close_hosts_for_native_if_idle Future 后，两个已标 Closing 的宿主必须在不可取消后台任务中完成退出与摘池。
+        let pool_c = pool.clone();
+        let outer = tokio::spawn(async move {
+            let _ = pool_c
+                .close_hosts_for_native_if_idle(
+                    "antigravity:local",
+                    &["nid-shared-cancel".into()],
+                    true,
+                )
+                .await;
+        });
+        let wait_closing = Instant::now() + Duration::from_secs(2);
+        while h1.state() != HostState::Closing || h2.state() != HostState::Closing {
+            assert!(Instant::now() < wait_closing);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        outer.abort();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !h1.client.has_exited()
+            || !h2.client.has_exited()
+            || !pool.snapshot_non_exited_hosts().is_empty()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "外层请求取消后不可取消关闭任务仍须让全部 Closing 宿主彻底退出并摘池"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_attach_token_prevents_aba_detach_of_reattached_session() {
+        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let k = key("antigravity:local", "e:\\aba-tok", false);
+        let (res1, _) = pool
+            .acquire_or_spawn(k.clone(), None, None, || {
+                let k = k.clone();
+                async move {
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        let a1 = res1.host().client.attach_session("nid-aba");
+        let h = res1.commit_with_token("nid-aba", "t-aba", a1.attach_token);
+
+        // 模拟同会话重连拿到新附着代次 token2，而旧的异步关闭任务仍持有 token1 滞后调用 detach_session_with_token。
+        let a2 = h.client.attach_session("nid-aba");
+        assert_ne!(a1.attach_token, a2.attach_token);
+        {
+            let mut g = h.inner.lock().unwrap();
+            g.attached
+                .insert("nid-aba".into(), ("t-aba".into(), a2.attach_token));
+        }
+
+        pool.detach_session_with_token(&h, "nid-aba", Some(a1.attach_token), true);
+        assert!(
+            h.has_attached_token("nid-aba", a2.attach_token),
+            "旧 attach_token 的滞后 detach 绝不可 ABA 误拆新附着会话"
+        );
+        assert_eq!(h.active_session_count(), 1);
+
+        pool.detach_session_with_token(&h, "nid-aba", Some(a2.attach_token), true);
+        assert_eq!(h.active_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn pool_fork_reuses_active_host_and_register_closing_attach_guards_slot() {
+        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let k = key("antigravity:local", "e:\\fork-reuse", false);
+
+        let (r_parent, cold_parent) = pool
+            .acquire_or_spawn_for_session(k.clone(), None, Some("nid-parent"), None, || {
+                let s = spawns.clone();
+                let k = k.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(cold_parent);
+        let h_parent = r_parent.commit_with_token("nid-parent", "t-parent", 1);
+        assert_eq!(h_parent.state(), HostState::Active);
+
+        // 1) fork_thread / create_side_thread 传 target_native = None，必须直接复用父会话所在 Active 宿主且绝不降级父宿主。
+        let (r_side, cold_side) = pool
+            .acquire_or_spawn_for_session(k.clone(), None, None, None, || {
+                let s = spawns.clone();
+                let k = k.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(!cold_side, "侧边/分支必须复用父会话所在共享宿主，不得冷启动");
+        assert_eq!(r_side.host().id, h_parent.id);
+        assert_eq!(h_parent.state(), HostState::Active);
+        assert_eq!(spawns.load(Ordering::Relaxed), 1);
+        drop(r_side);
+
+        // 2) register_closing_attach 不得覆写已有活跃挂载；对空槽登记后可经同代次 token 解绑。
+        assert!(!h_parent.register_closing_attach("nid-parent", "t-other", 99));
+        assert!(h_parent.has_attached_token("nid-parent", 1));
+        assert!(h_parent.register_closing_attach("nid-cancelled", "t-cancelled", 42));
+        assert!(h_parent.has_attached_token("nid-cancelled", 42));
+        assert!(h_parent.has_any_attached("nid-cancelled"));
+        pool.detach_session_with_token(&h_parent, "nid-cancelled", Some(42), true);
+        assert!(!h_parent.has_any_attached("nid-cancelled"));
+    }
+}

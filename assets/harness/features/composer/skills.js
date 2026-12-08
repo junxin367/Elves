@@ -31,7 +31,8 @@ import {
 } from "./skill-catalog.js";
 import { isSkillTargetWritable, resolveSkillTargetContext } from "./skill-context.js";
 import {
-  isAntigravity, isClaude, privateInputScope, syncAntigravityForkCapability, threadReadOnly
+  isAntigravity, isClaude, privateInputScope, syncAntigravityForkCapability, syncAntigravityGoalCapability,
+  syncAntigravitySideCapability, threadReadOnly
 } from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { cacheDisplayData, optionalCachedRead, readScope } from "../session/thread-cache.js";
@@ -153,16 +154,24 @@ function syncSkillRecordCapabilities(record, { syncFromComposer = false } = {}) 
     }
     return changed;
   }
-  if (record?.backend === "antigravity" && isAntigravity() && record.nativeCapabilities) {
+  if (record?.backend === "antigravity" && record.nativeCapabilities) {
     // Antigravity 原生能力按当前会话/项目工作区保留在 skillCatalogs 中，不写入同实例共享的 modelDefaults，避免跨项目串味；
-    // 其中 `fork` 为实例级 ACP `initialize` 能力，同步到当前同实例主会话后随下方 scheduleMessages 刷新最后一条回复的分支入口。
+    // 其中 `fork`/`side` 为实例级 ACP `initialize` 能力，`goal` 按当前 `(instanceId, cwd)` 同步到所有非临时 AGY 面板（含主会话与持久侧边）。
     const forkChanged = typeof syncAntigravityForkCapability === "function"
       && syncAntigravityForkCapability(record.instanceId, record.nativeCapabilities.fork) === true;
-    if (forkChanged) {
-      if (!syncFromComposer) updateComposer();
-      scheduleMessages();
+    const sideChanged = typeof syncAntigravitySideCapability === "function"
+      && syncAntigravitySideCapability(record.instanceId, record.nativeCapabilities.side) === true;
+    const goalChanged = typeof syncAntigravityGoalCapability === "function"
+      && syncAntigravityGoalCapability(record.instanceId, record.nativeCapabilities.goal, {
+        cwdKey: skillCwdKey(record.cwd),
+        matchCwdKey: skillCwdKey,
+        syncFromComposer
+      }) === true;
+    if (forkChanged || sideChanged || goalChanged) {
+      if (!syncFromComposer && isAntigravity()) updateComposer();
+      if (forkChanged) scheduleMessages();
     }
-    return forkChanged;
+    return forkChanged || sideChanged || goalChanged;
   }
   return false;
 }
@@ -292,7 +301,12 @@ async function hydrateSkillCatalogOnly(scope, payload, { paneScope = false } = {
       appliedToMain = true;
     }
   }
-  if (!appliedToMain) setSkillRenderVersion(skillRenderVersion + 1);
+  if (!appliedToMain) {
+    setSkillRenderVersion(skillRenderVersion + 1);
+    if (cached?.backend === "antigravity" && cached.nativeCapabilities) {
+      notifySkillRecordCapabilities(cached, scope, { syncFromComposer: false });
+    }
+  }
   broadcastSkillsUpdated(scope);
   scheduleCatalogRefresh();
   return cached;
@@ -515,6 +529,9 @@ export async function loadPaneSkillChoices(scope, payload, { force = false, back
   const record = await readSkillCatalog(scope, payload, force, { paneScope: true, background });
   if (record && privateInputScope(session) === owner) {
     setSkillRenderVersion(skillRenderVersion + 1);
+    if (record.backend === "antigravity" && record.nativeCapabilities) {
+      notifySkillRecordCapabilities(record, scope, { syncFromComposer: false });
+    }
     broadcastSkillsUpdated(scope);
   }
   return record;
@@ -570,6 +587,9 @@ function syncSkillCatalogTarget(scope, payload, {
   if (skillCatalogUsable(scope)) {
     const cached = skillCatalogs.get(key);
     if (!paneScope) applySkillCatalog(cached, scope, { syncFromComposer });
+    else if (cached?.backend === "antigravity" && cached.nativeCapabilities) {
+      notifySkillRecordCapabilities(cached, scope, { syncFromComposer });
+    }
     const extraRefreshNeeded = typeof forceRefreshIf === "function" && forceRefreshIf(cached) === true;
     if (online && (skillCatalogNeedsRefresh(scope) || extraRefreshNeeded) && !skillFlight.get(key)
         && (interactive || skillBackoff.canAutoRetry(key))) {
@@ -611,8 +631,8 @@ export function syncBackendSkills({ interactive = false, syncFromComposer = fals
 }
 
 // 侧边可写会话面板静默预热 Skill 目录：仅填充共享 skillCatalogs 并通知面板，不改写主面板选中态。
-export function syncPaneSkills(scope, payload, { interactive = false } = {}) {
-  syncSkillCatalogTarget(scope, payload, { paneScope: true, interactive });
+export function syncPaneSkills(scope, payload, { interactive = false, syncFromComposer = false } = {}) {
+  syncSkillCatalogTarget(scope, payload, { paneScope: true, interactive, syncFromComposer });
 }
 
 // Antigravity 原生能力探测入口：复用统一目录同步管线 syncSkillCatalogTarget（不再维护独立旁路加载器），
@@ -625,7 +645,8 @@ export function ensureAntigravityCommandCatalog({ interactive = false } = {}) {
   const mainState = readMainSessionState();
   if (!mainState.creating && mainState.thread?.id === mainState.selectedId
       && typeof mainState.thread?.nativeCapabilities?.goal === "boolean"
-      && typeof mainState.thread?.nativeCapabilities?.fork === "boolean") return;
+      && typeof mainState.thread?.nativeCapabilities?.fork === "boolean"
+      && typeof mainState.thread?.nativeCapabilities?.side === "boolean") return;
   const context = activeSkillCatalogContext();
   if (!context) return;
   if (typeof syncSkillCatalogTarget === "function") {
@@ -635,7 +656,8 @@ export function ensureAntigravityCommandCatalog({ interactive = false } = {}) {
       allowOfflineHydrate: false,
       // 升级前落盘的旧缓存缺少布尔型 fork 能力时，先沿用旧目录，再在后台受退避保护强刷补齐一次；
       // 若旧版服务端成功返回仍不携带 fork，记录 forkProbed:true 避免每次点击 + 或切会话反复拉起探测。
-      forceRefreshIf: cached => typeof cached?.nativeCapabilities?.fork !== "boolean" && cached?.forkProbed !== true
+      forceRefreshIf: cached => (typeof cached?.nativeCapabilities?.fork !== "boolean"
+        || typeof cached?.nativeCapabilities?.side !== "boolean") && cached?.forkProbed !== true
     });
     return;
   }

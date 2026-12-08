@@ -22,7 +22,7 @@ mod runtime;
 mod settings;
 mod side_settings;
 mod side_idle;
-mod sides;
+pub(crate) mod sides;
 mod store;
 mod subagents;
 

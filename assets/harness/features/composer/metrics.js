@@ -201,10 +201,10 @@ export function composerMetricsContext() {
       || readMainSessionState().thread.viewKind === "subagent" || readMainSessionState().thread.sideThreadClosed || pageLeaving || document.hidden
       || session?.capabilities?.sessionMetrics !== true) return null;
   const backend = activeBackend();
-  // 侧边只承认独立统计源；旧缓存及迟到的主会话统计不能填入侧边底栏。
-  const source = readMainSessionState().thread.viewKind === "side" || readMainSessionState().thread.serviceSide === true ? "codex-side"
-    : backend === "claude" ? "claude-native"
-    : backend === "antigravity" ? "antigravity-acp" : "codex-rollout";
+  // 侧边只承认对应实例的独立统计源；Antigravity 侧边沿用 `antigravity-acp`，Codex 侧边使用 `codex-side`。
+  const source = backend === "claude" ? "claude-native"
+    : backend === "antigravity" ? "antigravity-acp"
+    : (readMainSessionState().thread.viewKind === "side" || readMainSessionState().thread.serviceSide === true ? "codex-side" : "codex-rollout");
   return { key: JSON.stringify([owner, instanceId, readMainSessionState().selectedId, source, readMainSessionState().selectionVersion, nativeConnectionVersion]),
     source, payload: { threadId: readMainSessionState().selectedId, instanceId, backend } };
 }

@@ -1,7 +1,7 @@
 // 回执的界面归属：已有会话用原线程，新建首条还没有线程时用原项目和实例。授权变化不能借用旧记录。
-import { session, setBusy, setStopping } from "../../core/state.js";
+import { busy, session, setBusy, setStopping, stopping } from "../../core/state.js";
 import {
-  getConversationPanesForThread, notifySidePanesReceiptChanged, readMainSessionState
+  getConversationPanesForThread, getMainConversationPane, notifySidePanesReceiptChanged, readMainSessionState
 } from "../../core/pane-registry.js";
 import { notice, syncNoticeOwner } from "../../ui/notice.js";
 import { creationBackend, creationInstanceId, creationProject } from "../composer/creation-state.js";
@@ -97,11 +97,23 @@ export function receiptActivityForThread(threadId) {
   };
 }
 export function syncReceiptActivity({ notifySide = true } = {}) {
+  const prevBusy = busy;
+  const prevStopping = stopping;
   const current = [...activities].filter(receiptInView);
-  setBusy(current.some(a => a.kind !== "stop"));
-  setStopping(current.some(a => a.kind === "stop"));
+  const nextBusy = current.some(a => a.kind !== "stop");
+  const nextStopping = current.some(a => a.kind === "stop");
+  setBusy(nextBusy);
+  setStopping(nextStopping);
   setSending(current.find(a => a.submission)?.submission || null);
   syncReceiptNotices();
+  // history-view.js 的消息操作栏同时依赖 !busy && !stopping；任意写活动锁从阻塞态收敛为可用态时统一通知主面板重绘，
+  // 避免队列编辑、排序、定时撤回、慢回执同步或停止收尾后编辑按钮停留在隐藏态。
+  if ((prevBusy && !nextBusy) || (prevStopping && !nextStopping)) {
+    const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+    if (mainPane?.threadId && mainPane.state?.historyInitialized && !mainPane.state?.creating) {
+      mainPane.scheduleMessages?.();
+    }
+  }
   if (notifySide && typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
 }
 export function syncReceiptNotices() {

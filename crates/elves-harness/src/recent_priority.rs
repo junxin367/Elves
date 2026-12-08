@@ -14,6 +14,7 @@ pub(crate) const MAX_CLEAR_IDS: usize = 4096;
 pub(crate) struct RecentPriority {
     directory: PathBuf,
     database: Option<crate::storage::Database>,
+    epoch: String,
     state: Mutex<State>,
 }
 
@@ -111,6 +112,14 @@ fn clearable(sidebar: &Value) -> HashSet<&str> {
     eligible
 }
 
+pub(crate) struct ClearOutcome {
+    pub(crate) removed: usize,
+    pub(crate) removed_ids: Vec<String>,
+    pub(crate) recent_priority_ids: Vec<String>,
+    pub(crate) revision: u64,
+    pub(crate) epoch: String,
+}
+
 impl RecentPriority {
     pub(crate) fn new(directory: &Path) -> Self {
         let (database, loaded) = match crate::storage::Database::open(directory) {
@@ -143,6 +152,7 @@ impl RecentPriority {
         Self {
             directory: directory.into(),
             database,
+            epoch: uuid::Uuid::new_v4().to_string(),
             state: Mutex::new(state),
         }
     }
@@ -278,17 +288,32 @@ impl RecentPriority {
                 Vec::new()
             };
             sidebar["recentPriorityClearableIds"] = json!(allowed);
+            sidebar["recentPriorityClearableComplete"] = json!(current);
             sidebar["recentPriorityIds"] = json!(state.ids);
+            sidebar["priorityRevision"] = json!(state.revision);
+            sidebar["priorityEpoch"] = json!(self.epoch);
         }
         changed
     }
 
+    #[cfg(test)]
     pub(crate) fn clear(
         &self,
         sidebar: &Value,
         requested: &HashSet<&str>,
         observed: u64,
     ) -> anyhow::Result<usize> {
+        self.clear_with_snapshot(sidebar, requested, observed)
+            .map(|outcome| outcome.removed)
+    }
+
+    /// 核对候选会话并同步落盘后返回移出明细与最新权威名单，供发起端直接更新列表、免二次全量刷新。
+    pub(crate) fn clear_with_snapshot(
+        &self,
+        sidebar: &Value,
+        requested: &HashSet<&str>,
+        observed: u64,
+    ) -> anyhow::Result<ClearOutcome> {
         let mut state = self.state.lock().unwrap();
         if state.load_failed {
             return Err(ApiError::new(503, "优先事项存储暂不可用，未移出会话").into());
@@ -297,20 +322,29 @@ impl RecentPriority {
             return Err(ApiError::new(409, "会话状态已变化，请刷新优先事项后重试").into());
         }
         let eligible = clearable(sidebar);
-        let retained = state
-            .ids
-            .iter()
-            .filter(|id| !requested.contains(id.as_str()) || !eligible.contains(id.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        let removed = state.ids.len() - retained.len();
+        let mut retained = Vec::with_capacity(state.ids.len());
+        let mut removed_ids = Vec::new();
+        for id in &state.ids {
+            if requested.contains(id.as_str()) && eligible.contains(id.as_str()) {
+                removed_ids.push(id.clone());
+            } else {
+                retained.push(id.clone());
+            }
+        }
+        let removed = removed_ids.len();
         if removed != 0 {
             self.save_sync(&mut state, retained).map_err(|error| {
                 Self::log_failure(&error);
                 ApiError::new(503, "无法保存优先事项，未移出会话")
             })?;
         }
-        Ok(removed)
+        Ok(ClearOutcome {
+            removed,
+            removed_ids,
+            recent_priority_ids: state.ids.clone(),
+            revision: state.revision,
+            epoch: self.epoch.clone(),
+        })
     }
 }
 
@@ -354,5 +388,32 @@ mod tests {
         assert!(!eligible.contains("claude-failed"), "已读但失败的会话禁止一键清除/移出优先事项");
         assert!(!eligible.contains("codex-side-failed"), "侧边异常的会话禁止一键清除/移出优先事项");
         assert!(eligible.contains("agy-clean"), "空闲已读无异常的会话允许移出优先事项");
+    }
+
+    #[test]
+    fn clear_with_snapshot_returns_removed_ids_remaining_list_and_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let priority = RecentPriority::new(dir.path());
+        priority.promote("t-keep-unread");
+        priority.promote("t-remove-b");
+        priority.promote("t-remove-a");
+        let observed = priority.revision();
+        let sidebar = json!({
+            "sideThreadsComplete": true,
+            "pinnedThreads": [],
+            "recent": [
+                { "id": "t-remove-a", "backend": "antigravity", "status": { "type": "idle" }, "hasUnreadTurn": false },
+                { "id": "t-remove-b", "backend": "claude", "status": { "type": "idle" }, "hasUnreadTurn": false },
+                { "id": "t-keep-unread", "backend": "codex", "status": { "type": "idle" }, "hasUnreadTurn": true }
+            ]
+        });
+        let requested = HashSet::from(["t-remove-a", "t-keep-unread"]);
+        let outcome = priority
+            .clear_with_snapshot(&sidebar, &requested, observed)
+            .unwrap();
+        assert_eq!(outcome.removed, 1);
+        assert_eq!(outcome.removed_ids, vec!["t-remove-a"]);
+        assert_eq!(outcome.recent_priority_ids, vec!["t-remove-b", "t-keep-unread"]);
+        assert_eq!(outcome.revision, observed + 1);
     }
 }

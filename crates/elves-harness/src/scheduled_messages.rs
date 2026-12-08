@@ -276,7 +276,9 @@ impl ScheduledMessages {
             }
             "updateScheduledMessage" => {
                 authorization.check().await?;
-                let message = self.update(payload, authorization).await?;
+                let message = self
+                    .update_with_controller(Some(controller), payload, authorization)
+                    .await?;
                 self.publish_changed(controller, &message, "updated");
                 Ok(json!({"ok":true,"message":public_message(&message)}))
             }
@@ -469,9 +471,13 @@ impl ScheduledMessages {
                 let _ = super::quote_refs::assemble_message(prompt, parsed, None)?;
             }
         }
-        // 用户确认方案 A（2026-12-01）：Antigravity 定时消息创建阶段前置拦截非法 /goal 控制子命令，避免到期派发才报错。
+        // 用户确认方案 A（2026-12-01）：Antigravity 定时消息创建阶段前置拦截非法 /goal 控制子命令，避免到期派发才报错；
+        // 临时侧边同时前置拦截 `/goal <目标>`，与实时发送边界一致。
         if thread_id.starts_with("antigravity-") {
             super::antigravity::validate_goal_control_payload(payload)?;
+            if controller.antigravity.is_ephemeral_side(&thread_id) {
+                super::antigravity::validate_ephemeral_side_goal_payload(payload)?;
+            }
         }
         super::validate_input_images(payload)?;
         super::input_files::validate_for_device(
@@ -480,7 +486,14 @@ impl ScheduledMessages {
         )?;
         // 只核对会话仍然存在：完整详情要读历史（Claude 还要经 WSL 检查占用进程），不能为设置定时消息而加载。
         // 进行中的临时侧边会话没有可单独读取的原生记录，沿用详情接口（也能拒绝已关闭的侧边会话）。
-        let detail = controller.harness.known_side(&thread_id).await;
+        let agy_side_summary = controller.antigravity.known_side_summary(&thread_id);
+        if agy_side_summary
+            .as_ref()
+            .is_some_and(|summary| summary["readOnly"] == true)
+        {
+            return Err(ApiError::new(409, "此侧边会话已结束或仅支持只读查看，无法创建定时消息").into());
+        }
+        let detail = controller.harness.known_side(&thread_id).await || agy_side_summary.is_some();
         let response = controller
             .call_backend(
                 if detail { "thread" } else { "workspaceContext" },
@@ -495,6 +508,20 @@ impl ScheduledMessages {
         };
         if found.as_str() != Some(thread_id.as_str()) {
             return Err(ApiError::new(409, "会话身份已变化，请重新打开会话").into());
+        }
+        if detail
+            && (response["thread"]["sideThreadClosed"] == true
+                || response["thread"]["sideThreadExpired"] == true
+                || (response["thread"]["ephemeral"] != false
+                    && response["thread"]["sideIdleReleased"] == true)
+                || (response["thread"]["readOnly"] == true
+                    && response["thread"]["externalWriter"] != true))
+        {
+            let reason = response["thread"]["readOnlyReason"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("此侧边会话已结束或仅支持只读查看，无法创建定时消息");
+            return Err(ApiError::new(409, reason).into());
         }
 
         let mut message_payload = payload.clone();
@@ -540,8 +567,18 @@ impl ScheduledMessages {
         Ok(message)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     async fn update(
         &self,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+    ) -> Result<ScheduledMessage, ApiError> {
+        self.update_with_controller(None, payload, authorization).await
+    }
+
+    async fn update_with_controller(
+        &self,
+        controller: Option<&HarnessController>,
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> Result<ScheduledMessage, ApiError> {
@@ -597,9 +634,12 @@ impl ScheduledMessages {
             return Err(ApiError::new(400, "消息不能为空"));
         }
         // 用户确认方案 A（2026-12-01）：Antigravity 定时消息原位更新同样必须拦截非法 /goal 控制子命令，
-        // 避免先建合法定时消息再通过 update 绕过前置校验。
+        // 临时侧边同时拦截 `/goal <目标>`，避免先建合法定时消息再通过 update 绕过前置校验。
         if thread_id.starts_with("antigravity-") {
             super::antigravity::validate_goal_control_payload(&next.payload)?;
+            if controller.is_some_and(|c| c.antigravity.is_ephemeral_side(&thread_id)) {
+                super::antigravity::validate_ephemeral_side_goal_payload(&next.payload)?;
+            }
         }
         // 编辑仅替换正文与时间，原图片、文件、Skill 和模型设置完整保留，并按设备归属核对暂存附件。
         super::input_files::validate_for_device(

@@ -1,6 +1,6 @@
 // 每个请求保留自己的记录和只读重查定时器；pending 只是当前输入框的投影，不是整个工作区的写锁。
 import { session } from "../../core/state.js";
-import { notifySidePanesReceiptChanged } from "../../core/pane-registry.js";
+import { getMainConversationPane, notifySidePanesReceiptChanged } from "../../core/pane-registry.js";
 import { pending, setPending } from "./pending-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { receiptInView, receiptOwnerKey, syncReceiptActivity } from "./receipt-context.js";
@@ -23,8 +23,19 @@ export function reserveReceipt(payload) {
   admissions.set(key, token);
   return () => { if (admissions.get(key) === token) admissions.delete(key); };
 }
-export function syncReceiptView({ notifySide = true } = {}) {
-  setPending([...records.values()].find(receiptInView) || null);
+function scheduleMainPaneAfterPendingClear() {
+  // history-view.js 的消息操作栏以 !pending 门控编辑按钮；待确认回执从有到无时统一通知已初始化主面板重绘，
+  // 覆盖人工确认、放弃等待、非重载回执结案及重读失败兜底等全部清除出口。
+  const mainPane = typeof getMainConversationPane === "function" ? getMainConversationPane() : null;
+  if (mainPane?.threadId && mainPane.state?.historyInitialized && !mainPane.state?.creating) {
+    mainPane.scheduleMessages?.();
+  }
+}
+export function syncReceiptView({ notifySide = true, prevHadPending = false } = {}) {
+  const hadPending = prevHadPending || Boolean(pending);
+  const nextPending = [...records.values()].find(receiptInView) || null;
+  setPending(nextPending);
+  if (hadPending && !nextPending) scheduleMainPaneAfterPendingClear();
   if (notifySide && typeof notifySidePanesReceiptChanged === "function") notifySidePanesReceiptChanged();
 }
 export function syncReceiptSelection() {
@@ -37,9 +48,10 @@ export function installReceipt(record) {
 }
 export function removeReceipt(record) {
   if (!record) return;
+  const hadPending = Boolean(pending);
   records.delete(record.id); clearTimeout(timers.get(record.id)); timers.delete(record.id);
   if (pending?.id === record.id) setPending(null);
-  syncReceiptView();
+  syncReceiptView({ prevHadPending: hadPending });
 }
 export function retryReceipt(record, delay, check) {
   clearTimeout(timers.get(record.id));

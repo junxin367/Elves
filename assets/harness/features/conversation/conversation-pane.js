@@ -138,7 +138,7 @@ export const SESSION_PANEL_PROFILES = Object.freeze({
     promptAriaLabel: "发送侧边消息",
     promptPlaceholder: "向侧边会话提问，Ctrl+Enter 发送，/ 使用技能或命令",
     modelButtonInitialLabel: "选择模型",
-    ownershipDescription: "另一个 Codex 或终端当前正持有此会话的写入权限。",
+    ownershipDescription: "另一个应用或终端当前正持有此会话的写入权限。",
     ownershipButtonVariant: "secondary"
   }),
   subagent: Object.freeze({
@@ -404,7 +404,8 @@ export function createSessionPanel({
   };
 
   const isPaneActiveThread = () => {
-    if (!state.thread || state.thread.sideThreadClosed || (state.thread.ephemeral !== false && state.thread.sideThreadExpired)) return false;
+    if (!state.thread || state.thread.sideThreadClosed
+        || (state.thread.ephemeral !== false && (state.thread.sideThreadExpired || state.thread.sideIdleReleased))) return false;
     const type = statusTypeOf(state.thread.status);
     if (["active", "inProgress", "running"].includes(type)) return true;
     if (paneMode !== "subagent" && state.thread.viewKind !== "subagent" && state.thread.passiveActiveTurnId) return true;
@@ -414,7 +415,8 @@ export function createSessionPanel({
   const isPaneReadOnly = () => {
     if (!capabilities.writable) return true;
     if (isSessionReadOnlyByLifecycle(state.lifecycle, paneMode)) return true;
-    if (state.thread?.sideThreadClosed || (state.thread?.ephemeral !== false && state.thread?.sideThreadExpired)) return true;
+    if (state.thread?.sideThreadClosed
+        || (state.thread?.ephemeral !== false && (state.thread?.sideThreadExpired || state.thread?.sideIdleReleased))) return true;
     return threadReadOnly(currentThreadId());
   };
 
@@ -2026,19 +2028,33 @@ export function createSessionPanel({
           break;
         case "send_settled": {
           if (receiptEvent.action === "editMessage" && receiptEvent.completed) {
-            if (!receiptEvent.editHandoff || receiptEvent.editHandoff.needsFullSelect) {
-              if (typeof callbacks.onForceSelectThread === "function") await callbacks.onForceSelectThread(id);
-              else await dataController.reloadThread();
-            } else {
-              await dataController.reloadThread();
+            try {
+              if (!receiptEvent.editHandoff || receiptEvent.editHandoff.needsFullSelect) {
+                if (typeof callbacks.onForceSelectThread === "function") await callbacks.onForceSelectThread(id);
+                else await dataController.reloadThread();
+              } else {
+                await dataController.reloadThread();
+              }
+            } catch {}
+            finally {
+              if (!disposed) {
+                composerController?.updateComposer?.();
+                if (currentThreadId() === id) schedulePaneMessages();
+              }
             }
-            composerController?.updateComposer?.();
             break;
           }
           if (receiptEvent.action === "editMessage" && !receiptEvent.completed && receiptEvent.editFailedAfterRevert) {
-            if (typeof callbacks.onForceSelectThread === "function") await callbacks.onForceSelectThread(id);
-            else await dataController.reloadThread();
-            composerController?.updateComposer?.();
+            try {
+              if (typeof callbacks.onForceSelectThread === "function") await callbacks.onForceSelectThread(id);
+              else await dataController.reloadThread();
+            } catch {}
+            finally {
+              if (!disposed) {
+                composerController?.updateComposer?.();
+                if (currentThreadId() === id) schedulePaneMessages();
+              }
+            }
             break;
           }
           if (receiptEvent.completed && receiptEvent.action === "send" && !receiptEvent.queued
@@ -2074,7 +2090,13 @@ export function createSessionPanel({
               composerController?.updateComposer?.();
               try { await dataController.reloadThread(); }
               catch {}
-              finally { finishSync(); }
+              finally {
+                finishSync();
+                if (!disposed) {
+                  composerController?.updateComposer?.();
+                  if (currentThreadId() === id) schedulePaneMessages();
+                }
+              }
             } else {
               composerController?.updateComposer?.();
               await dataController.reloadThread().catch(() => {});

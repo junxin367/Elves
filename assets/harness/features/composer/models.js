@@ -16,7 +16,9 @@ import {
 } from "./options-state.js";
 import { catalogFallbackMs, catalogNeedsRefresh, catalogRetryMs, catalogUsable } from "./skill-catalog.js";
 import { scheduleCatalogRefresh } from "./skills.js";
-import { privateInputScope, syncAntigravityForkCapability } from "../session/capabilities.js";
+import {
+  privateInputScope, syncAntigravityForkCapability, syncAntigravitySideCapability
+} from "../session/capabilities.js";
 import { activeInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import {
   applyCachedModelCatalog, cacheDisplayData, hasPersistentModelCatalogReader,
@@ -35,10 +37,14 @@ export async function loadModels(force = false, { includeAvailable = false, sync
   const canReuseLoaded = () => !force && catalogUsable({ loadedAt: modelsLoadedAt })
     && (!includeAvailable || allowStaleCache || !catalogNeedsRefresh({ loadedAt: modelsLoadedAt }))
     && !(modelDefaults.fastModeAvailability?.available === null && Date.now() >= modelsRetryAt);
-  const syncModelsForkCapability = forkValue => (
-    context.backend === "antigravity" && typeof syncAntigravityForkCapability === "function"
-      && syncAntigravityForkCapability(context.instanceId, forkValue) === true
-  );
+  const syncModelsForkCapability = nativeCaps => {
+    if (context.backend !== "antigravity" || !nativeCaps) return false;
+    const forkSynced = typeof syncAntigravityForkCapability === "function"
+      && syncAntigravityForkCapability(context.instanceId, nativeCaps.fork) === true;
+    const sideSynced = typeof syncAntigravitySideCapability === "function"
+      && syncAntigravitySideCapability(context.instanceId, nativeCaps.side) === true;
+    return forkSynced || sideSynced;
+  };
   const followReplacement = prev => {
     const next = prev?.replacedBy || (modelsPromise && modelsPromise !== prev ? modelsPromise : null);
     return next && next.contextKey === contextKey && next.scope === scope && current() ? next : null;
@@ -48,7 +54,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
     const memoryCached = peekCachedModelCatalog(contextKey);
     if (memoryCached && current()) {
       applyCachedModelCatalog(memoryCached);
-      const forkSynced = syncModelsForkCapability(memoryCached.defaults?.nativeCapabilities?.fork);
+      const forkSynced = syncModelsForkCapability(memoryCached.defaults?.nativeCapabilities);
       if (!syncFromComposer) {
         updateComposer();
         if (typeof notifyAllPanesModelsUpdated === "function") notifyAllPanesModelsUpdated();
@@ -61,7 +67,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
   // 缓存只保存实例的完整目录；打开选择器复用新鲜目录，过期时才显式读取可用模型。
   if (canReuseLoaded()) {
     // 切会话 rebind 期间内存目录可能先于 thread 就绪加载，复用早退时补做一次 AGY 原生分支能力同步。
-    if (syncModelsForkCapability(modelDefaults?.nativeCapabilities?.fork)) {
+    if (syncModelsForkCapability(modelDefaults?.nativeCapabilities)) {
       if (!syncFromComposer) updateComposer();
       if (typeof scheduleMessages === "function") scheduleMessages();
     }
@@ -110,7 +116,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       if (controller?.signal?.aborted || !current()) return [];
       if (cached && !modelsLoadedAt) {
         applyCachedModelCatalog(cached);
-        if (syncModelsForkCapability(cached.defaults?.nativeCapabilities?.fork)
+        if (syncModelsForkCapability(cached.defaults?.nativeCapabilities)
             && typeof scheduleMessages === "function") {
           scheduleMessages();
         }
@@ -162,7 +168,7 @@ export async function loadModels(force = false, { includeAvailable = false, sync
       fastModeAvailability: result.fastModeAvailability, fastModelAliases: result.fastModelAliases,
       fastModeOwner: JSON.stringify([scope, context.instanceId, connectionGeneration])
     });
-    if (syncModelsForkCapability(result.nativeCapabilities?.fork)
+    if (syncModelsForkCapability(result.nativeCapabilities)
         && typeof scheduleMessages === "function") {
       scheduleMessages();
     }

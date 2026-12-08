@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 import uuid
 
 PRODUCTS = ("antigravity-cli", "antigravity", "antigravity-ide")
@@ -221,10 +222,53 @@ def agy_db_idle(root, product, sid):
                 temp_wal = Path(temp_dir) / "session.db-wal"
                 shutil.copy2(db_path, temp_db)
                 shutil.copy2(wal_path, temp_wal)
-                with contextlib.closing(sqlite3.connect(temp_db.as_uri() + "?mode=ro", uri=True)) as db:
+                # 仅在临时副本目录读写打开，使 SQLite 能安全重放 `-wal`（避免无 `-shm` 时 `mode=ro` 触发 SQLITE_READONLY_RECOVERY）。
+                with contextlib.closing(sqlite3.connect(str(temp_db))) as db:
                     return agy_steps_all_terminal(db)
         with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
             return agy_steps_all_terminal(db)
+    except Exception:
+        return False
+
+
+def agy_blank_status_steps_terminal(root, sid, rows):
+    """供 WSL 路线 2 延迟删除使用：调用方已通过 `wsl_occupancy_detailed_with_explicit_exempt`
+    确认仅自家忙共享宿主持有 `.db` 句柄，此处在 presence 锁空闲与摘要非忙前提下，
+    把 `.db` 及非空 `-wal` 拷贝至临时目录核验 `steps` 全为终态（不触碰原库）。"""
+    if not agy_presence_unoccupied(root, sid):
+        return False
+    try:
+        owners = []
+        for product in PRODUCTS:
+            if any(safe(root, product + "/conversations/" + sid + ext).exists() for ext in (".db", ".pb")):
+                owners.append(product)
+        if len(owners) != 1:
+            return False
+        product = owners[0]
+        copies = rows.get(sid) or []
+        owner_row = next((copy for copy in copies if copy["product"] == product), None)
+        if owner_row is None:
+            return False
+        if not all(not copy["busy"] and copy["status"] in ("", "CASCADE_RUN_STATUS_IDLE") for copy in copies):
+            return False
+        db_path = safe(root, product + "/conversations/" + sid + ".db")
+        if not db_path.exists() or not db_path.is_file():
+            return False
+        wal_path = safe(root, product + "/conversations/" + sid + ".db-wal")
+        wal_len = 0
+        if wal_path.exists():
+            if not wal_path.is_file():
+                return False
+            wal_len = wal_path.stat().st_size
+        if db_path.stat().st_size + wal_len > MAX_WAL_INSPECT_BYTES:
+            return False
+        with tempfile.TemporaryDirectory(prefix="elves-agy-blank-check-") as temp_dir:
+            temp_db = Path(temp_dir) / "session.db"
+            shutil.copy2(db_path, temp_db)
+            if wal_len > 0:
+                shutil.copy2(wal_path, Path(temp_dir) / "session.db-wal")
+            with contextlib.closing(sqlite3.connect(str(temp_db))) as db:
+                return agy_steps_all_terminal(db)
     except Exception:
         return False
 
@@ -463,7 +507,10 @@ def prepare(backend, root, sid, check_idle=True, extra_ids=None):
                 if any(row["parent"] == current for row in copies):
                     require(child not in ids and len(ids) < LIMIT, "原生子会话关联重复、循环或过多")
                     ids.append(child)
+        step_counts = {}
         for current in ids:
+            if current in rows and rows[current]:
+                step_counts[current] = max(copy["steps"] for copy in rows[current])
             if current in orphans:
                 # 仅剩残留没有摘要行与对话库可核验执行状态，只能以 presence 锁判断是否仍被原生客户端持有。
                 idle = agy_presence_unoccupied(root, current)
@@ -484,6 +531,35 @@ def prepare(backend, root, sid, check_idle=True, extra_ids=None):
             for product in PRODUCTS:
                 if any(safe(root, product + "/conversations/" + current + ext).exists() for ext in (".db", ".pb")):
                     owners.append(product)
+            if not owners:
+                # 共享摘要库可能被同实例其他活跃 agy 进程回写已删会话的幽灵摘要行（如临时侧边闲置清盘后）：
+                # 必须核验连 .db-wal/.db-shm 在内的原生数据文件均不存在，且全部摘要副本 parent 一致、非忙碌且 presence 空闲。
+                require(not agy_native_data_exists(root, current), "无法唯一定位原生会话数据目录")
+                copies = rows[current]
+                if copies:
+                    first_parent = copies[0]["parent"]
+                    require(
+                        all(copy["parent"] == first_parent for copy in copies),
+                        "目标或关联子会话的父子关联索引互相冲突，本次未删除",
+                    )
+                summaries_clean = all(
+                    not copy["busy"] and copy["status"] in ("", "CASCADE_RUN_STATUS_IDLE")
+                    for copy in copies
+                )
+                idle = summaries_clean and agy_presence_unoccupied(root, current)
+                if not idle:
+                    busy_ids.append(current)
+                require(not check_idle or idle, "会话或关联子会话仍在执行或状态未知")
+                if check_idle:
+                    for product in PRODUCTS:
+                        paths += [
+                            product + "/brain/" + current,
+                            product + "/annotations/" + current + ".pbtxt",
+                            product + "/conversations_precompact/" + current + ".db",
+                            product + "/conversations_precompact/" + current + ".db-wal",
+                            product + "/conversations_precompact/" + current + ".db-shm",
+                        ]
+                continue
             require(len(owners) == 1, "无法唯一定位原生会话数据目录")
             product = owners[0]
             copies = rows[current]
@@ -512,11 +588,11 @@ def prepare(backend, root, sid, check_idle=True, extra_ids=None):
                 paths += [product + "/conversations_precompact/" + current + ext for ext in (".db", ".db-wal", ".db-shm")]
                 paths += [product + "/brain/" + current, product + "/annotations/" + current + ".pbtxt"]
         if not check_idle:
-            # 轻量 discover 跳过数千个 brain/ 文件遍历与大索引解析，仅返回关联范围与忙闲状态。
+            # 轻量 discover 跳过数千个 brain/ 文件遍历与大索引解析，仅返回关联范围、忙闲状态与步数基线。
             plan = {
                 "backend": backend, "root": str(root), "ids": ids, "paths": [],
                 "indexes": [], "databases": databases, "files": {}, "directories": [],
-                "busyIds": busy_ids, "discoverOnly": True,
+                "busyIds": busy_ids, "stepCounts": step_counts, "discoverOnly": True,
             }
             if normalized_extras:
                 plan["extraIds"] = normalized_extras
@@ -530,6 +606,8 @@ def prepare(backend, root, sid, check_idle=True, extra_ids=None):
             "indexes": indexes, "databases": databases, "files": {}, "directories": [], "busyIds": busy_ids}
     if backend == "antigravity":
         plan["brainTrees"] = {}
+        if step_counts:
+            plan["stepCounts"] = step_counts
     if normalized_extras:
         plan["extraIds"] = normalized_extras
     file_counter = [0]
@@ -607,17 +685,24 @@ def holders(root, plan, executable=None):
             pass
 
 
-def verify(root, plan):
+def verify_remaining(root, plan):
     require(not plan.get("discoverOnly"), "仅发现计划不能用于删除结果核对")
-    if any(safe(root, path).exists() for path in plan["paths"]):
-        return False
+    for path in plan["paths"]:
+        if safe(root, path).exists():
+            return path
+    # 用户要求（2026-12-07）：Antigravity 的 `conversation_summaries.db` / `jetbox_summaries_proto.pb` /
+    # `cache/conversation_metadata.json` 由同实例全部活跃 `agy` 进程共享并持续由内存快照回写；
+    # 只要目标及关联子会话的全部实体数据（`plan["paths"]`）均已彻底消失即确认永久删除，不再被其他进程写回的幽灵摘要卡死。
+    # 同步核对本机 Rust 实现 `session_deletion/agy.rs` 的 `verify_remaining` 与产品规范“各实例统一永久删除”。
+    if plan["backend"] == "antigravity":
+        return None
     for relative in plan["databases"]:
         path = safe(root, relative)
         if path.exists():
             with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
                 if any(db.execute("SELECT 1 FROM conversation_summaries WHERE conversation_id=?", (sid,)).fetchone()
                        for sid in plan["ids"]):
-                    return False
+                    return relative
     for index in plan["indexes"]:
         path = safe(root, index["path"])
         if not path.exists():
@@ -626,16 +711,55 @@ def verify(root, plan):
         filtered = filter_index(index["kind"], content, plan["ids"])
         if index["kind"] in ("proto", "jsonl"):
             if filtered != content:
-                return False
+                return index["path"]
         elif json.loads(filtered) != json.loads(content):
-            return False
-    return True
+            return index["path"]
+    return None
+
+
+def verify(root, plan):
+    return verify_remaining(root, plan) is None
+
+
+def clean_agy_index_best_effort(root, index, ids):
+    # 尽力用最新内容按 CAS 过滤共享 `jetbox_summaries_proto.pb` / `cache/conversation_metadata.json`，
+    # 避免并发覆盖其他活跃 `agy` 会话的写入，也不在并发争用时中止已提交的实体清理。
+    # 同步核对本机 Rust 实现 `session_deletion/agy.rs` 的 `clean_shared_index_best_effort`。
+    try:
+        path = safe(root, index["path"])
+    except Exception:
+        return
+    for attempt in range(3):
+        try:
+            if not path.exists():
+                return
+            before = stamp(path)
+            content = read(path)
+            filtered = filter_index(index["kind"], content, ids)
+            unchanged = (filtered == content) if index["kind"] == "proto" else (json.loads(filtered) == json.loads(content))
+            if unchanged:
+                return
+            atomic(path, filtered, before)
+            return
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.02 * (attempt + 1))
+
+
+def _agy_plan_without_index_stamps(plan):
+    copy = dict(plan)
+    copy["indexes"] = [{"path": item["path"], "kind": item["kind"]} for item in plan.get("indexes", [])]
+    return copy
 
 
 def execute(root, plan, progress, executable=None):
     require(not plan.get("discoverOnly"), "删除计划未完整准备，本次未删除")
     current = prepare(plan["backend"], root, plan["ids"][0], True, plan.get("extraIds") or [])
-    require(current == plan, "删除前会话数据已变化，本次未删除")
+    if plan["backend"] == "antigravity":
+        # 共享摘要索引会被同实例其他活跃 `agy` 进程并发更新；`prepare` 已校验索引格式有效，此处忽略无关会话导致的索引 stamp 漂移。
+        require(_agy_plan_without_index_stamps(current) == _agy_plan_without_index_stamps(plan), "删除前会话数据已变化，本次未删除")
+    else:
+        require(current == plan, "删除前会话数据已变化，本次未删除")
     holders(root, plan, executable)
     with contextlib.ExitStack() as stack:
         # 同一 WSL 原生 presence 锁与数据库写锁覆盖清理窗口；占用或无法核对时不执行。
@@ -648,12 +772,22 @@ def execute(root, plan, progress, executable=None):
                 if "/conversations/" in relative and relative.endswith(".db"):
                     path = safe(root, relative)
                     require(stamp(path) == plan["files"][relative], "会话文件已变化，未删除")
+                    # 在 SQLite `BEGIN EXCLUSIVE` 重建已存在 WAL `-shm` 索引页之前，先校验伴随 `-wal`/`-shm` 的完整快照。
+                    for suffix in ("-wal", "-shm"):
+                        side_rel = relative + suffix
+                        if side_rel in plan["files"]:
+                            side_path = safe(root, side_rel)
+                            require(
+                                side_path.exists() and stamp(side_path) == plan["files"][side_rel],
+                                "会话文件已变化，未删除",
+                            )
                     db = stack.enter_context(contextlib.closing(sqlite3.connect(path, timeout=0)))
                     db.execute("BEGIN EXCLUSIVE")
                     conv_dbs[relative] = db
         databases = []
+        db_timeout = 1.5 if plan["backend"] == "antigravity" else 0
         for relative in plan["databases"]:
-            db = stack.enter_context(contextlib.closing(sqlite3.connect(safe(root, relative), timeout=0)))
+            db = stack.enter_context(contextlib.closing(sqlite3.connect(safe(root, relative), timeout=db_timeout)))
             db.execute("BEGIN IMMEDIATE")
             databases.append(db)
         for product in PRODUCTS if plan["backend"] == "antigravity" else ():
@@ -691,10 +825,11 @@ def execute(root, plan, progress, executable=None):
                     if srow[1] == "" and srow[2] > 0:
                         require(agy_steps_all_terminal(conv_db), "会话或关联子会话仍在执行或状态未知")
         replacements = []
-        for index in plan["indexes"]:
-            path = safe(root, index["path"])
-            require(stamp(path) == index["stamp"], "会话索引已变化，本次未删除")
-            replacements.append((path, filter_index(index["kind"], read(path), plan["ids"]), index["stamp"]))
+        if plan["backend"] != "antigravity":
+            for index in plan["indexes"]:
+                path = safe(root, index["path"])
+                require(stamp(path) == index["stamp"], "会话索引已变化，本次未删除")
+                replacements.append((path, filter_index(index["kind"], read(path), plan["ids"]), index["stamp"]))
         holders(root, plan, executable)
         progress["changed"] = True
         for path, content, expected in replacements:
@@ -704,8 +839,12 @@ def execute(root, plan, progress, executable=None):
             db.commit()
         for relative, expected in plan["files"].items():
             path = safe(root, relative)
-            # SQLite 写锁可能建立 WAL/SHM；主记录的身份仍必须与原计划相同。
-            require(path.exists() and stamp(path) == expected, "会话文件在清理时发生变化")
+            # 对本进程已持有 `BEGIN EXCLUSIVE` 的会话 `.db`，SQLite `unixShmMap` 会原地重写已存在的 `-shm`
+            # 导致其 size/mtime_ns 变化；此前已先核验完整 stamp，此处校验同一 `(st_dev, st_ino)` 身份即可，其余文件校验完整 stamp。
+            if relative.endswith(".db-shm") and relative[:-4] in conv_dbs:
+                require(path.exists() and stamp(path)[:2] == expected[:2], "会话文件在清理时发生变化")
+            else:
+                require(path.exists() and stamp(path) == expected, "会话文件在清理时发生变化")
             path.unlink()
         if plan["backend"] == "antigravity":
             # 清理本进程 BEGIN EXCLUSIVE 在 WAL 模式下新建立的伴随 -wal/-shm，避免主 .db 删除后残留导致 verify 失败。
@@ -718,7 +857,11 @@ def execute(root, plan, progress, executable=None):
             remove_tree_no_follow(safe(root, relative))
         for relative in sorted(plan["directories"], key=lambda p: len(Path(p).parts), reverse=True):
             safe(root, relative).rmdir()
-    require(verify(root, plan), "删除后的原生会话数据核对未通过")
+    if plan["backend"] == "antigravity":
+        for index in plan["indexes"]:
+            clean_agy_index_best_effort(root, index, plan["ids"])
+    remaining = verify_remaining(root, plan)
+    require(remaining is None, f"删除后的原生会话数据核对未通过（残留：{remaining}）")
 
 
 def main():
@@ -740,6 +883,18 @@ def main():
             )
             print(json.dumps({"ok": True, "plan": plan}))
             return
+        if request["action"] == "check_blank_terminal" and backend == "antigravity":
+            native_ids = request.get("nativeIds") or []
+            require(
+                isinstance(native_ids, list)
+                and 0 < len(native_ids) <= LIMIT
+                and all(identity(sid) for sid in native_ids),
+                "原生会话标识无效",
+            )
+            rows, _ = agy_rows(root)
+            all_ok = all(agy_blank_status_steps_terminal(root, sid, rows) for sid in native_ids)
+            print(json.dumps({"ok": True, "allTerminal": all_ok}))
+            return
         plan = request["plan"]
         require(plan["backend"] == backend and Path(plan["root"]) == root, "原生会话所属环境已变化")
         extra_ids = plan.get("extraIds") or []
@@ -751,7 +906,11 @@ def main():
             '原生会话清理条件未满足',
         )
         if request["action"] == "verify":
-            print(json.dumps({"ok": True, "deleted": verify(root, plan)}))
+            remaining = verify_remaining(root, plan)
+            reply = {"ok": True, "deleted": remaining is None}
+            if remaining is not None:
+                reply["remainingPath"] = remaining
+            print(json.dumps(reply, ensure_ascii=False))
             return
         require(request["action"] == "delete", '原生会话清理条件未满足')
         execute(root, plan, progress, request.get("executable"))

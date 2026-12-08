@@ -62,6 +62,8 @@ struct Plan {
     databases: Vec<String>,
     #[serde(rename = "busyIds")]
     busy_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "stepCounts")]
+    step_counts: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "is_false", rename = "discoverOnly")]
     discover_only: bool,
 }
@@ -266,7 +268,11 @@ fn native_db_idle(root: &Path, product: &str, id: &str) -> bool {
         if fs::copy(&db_path, &temp_db).is_err() || fs::copy(&wal_path, &temp_wal).is_err() {
             return false;
         }
-        let Ok(db) = Connection::open_with_flags(&temp_db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        // 仅在临时副本目录以读写模式打开，使 SQLite 能安全重放复制来的 `-wal`（无需触碰原库或预置 `-shm`）。
+        let Ok(db) = Connection::open_with_flags(
+            &temp_db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
             return false;
         };
         let ok = steps_all_terminal(&db);
@@ -394,6 +400,7 @@ fn rows(root: &Path) -> anyhow::Result<(BTreeMap<String, Vec<Row>>, Vec<String>)
             continue;
         }
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::from_millis(1500))?;
         let mut query = db.prepare("SELECT conversation_id,parent_conversation_id,not_fully_idle,status,step_count,app_data_dir FROM conversation_summaries")?;
         let entries = query.query_map([], |row| {
             Ok((
@@ -744,6 +751,7 @@ struct Scope {
     databases: Vec<String>,
     indexes: Vec<Index>,
     busy_ids: Vec<String>,
+    step_counts: BTreeMap<String, i64>,
 }
 
 /// 解析关联会话范围与忙闲状态；`include_indexes = false` 用于轻量 `discover`，
@@ -826,7 +834,13 @@ fn resolve_scope(
     }
     let mut paths = Vec::new();
     let mut busy_ids = Vec::new();
+    let mut step_counts: BTreeMap<String, i64> = BTreeMap::new();
     for id in &ids {
+        if let Some(copies) = rows.get(id)
+            && let Some(max_steps) = copies.iter().map(|r| r.steps).max()
+        {
+            step_counts.insert(id.clone(), max_steps);
+        }
         if orphans.contains(id) {
             // 仅剩残留没有摘要行与对话库可核验执行状态，只能以 presence 锁判断是否仍被原生客户端持有；
             // 被占用按忙碌处理，execute 阶段还会再独占一次 presence 锁。
@@ -855,6 +869,37 @@ fn resolve_scope(
             {
                 owners.push(product);
             }
+        }
+        if owners.is_empty() {
+            // 共享 `conversation_summaries.db` 可能被同实例其他活跃 `agy` 进程回写已删会话的幽灵摘要行
+            //（如临时侧边闲置退订清盘后的残留索引）：必须先核验连 `.db-wal`/`.db-shm` 在内的全部原生会话文件均已不存在，
+            // 且全部摘要副本 `parent` 一致、均非忙碌且 presence 锁空闲，才按孤儿摘要清理摘要行及残留目录。
+            ensure!(!native_data_exists(&root, id)?, "无法唯一定位原生会话数据目录");
+            let copies = &rows[id];
+            if let Some(first_parent) = copies.first().map(|copy| copy.parent.as_str()) {
+                ensure!(
+                    copies.iter().all(|copy| copy.parent == first_parent),
+                    "目标或关联子会话的父子关联索引互相冲突，本次未删除"
+                );
+            }
+            let summaries_clean = copies
+                .iter()
+                .all(|copy| !copy.busy && (copy.status.is_empty() || copy.status == "CASCADE_RUN_STATUS_IDLE"));
+            let idle = summaries_clean && presence_unoccupied(&root, id);
+            if !idle {
+                busy_ids.push(id.clone());
+            }
+            ensure!(!check_idle || idle, "会话或关联子会话仍在执行或状态未知");
+            if include_indexes {
+                for product in PRODUCTS {
+                    paths.push(format!("{product}/brain/{id}"));
+                    paths.push(format!("{product}/annotations/{id}.pbtxt"));
+                    for suffix in [".db", ".db-wal", ".db-shm"] {
+                        paths.push(format!("{product}/conversations_precompact/{id}{suffix}"));
+                    }
+                }
+            }
+            continue;
         }
         ensure!(owners.len() == 1, "无法唯一定位原生会话数据目录");
         let product = owners[0];
@@ -926,12 +971,13 @@ fn resolve_scope(
         databases,
         indexes,
         busy_ids,
+        step_counts,
     })
 }
 
 fn prepare(root: &Path, id: &str, extra_ids: &[String], check_idle: bool) -> anyhow::Result<Plan> {
     if !check_idle {
-        // 轻量 discover 仅需返回 ids/busyIds/databases，不扫描 brain 目录或解析大索引；
+        // 轻量 discover 仅需返回 ids/busyIds/databases/stepCounts，不扫描 brain 目录或解析大索引；
         // discover_only=true 会阻止该计划直接进入 execute()。
         let scope = resolve_scope(root, id, extra_ids, false, false)?;
         return Ok(Plan {
@@ -945,6 +991,7 @@ fn prepare(root: &Path, id: &str, extra_ids: &[String], check_idle: bool) -> any
             indexes: Vec::new(),
             databases: scope.databases,
             busy_ids: scope.busy_ids,
+            step_counts: scope.step_counts,
             discover_only: true,
         });
     }
@@ -960,6 +1007,7 @@ fn prepare(root: &Path, id: &str, extra_ids: &[String], check_idle: bool) -> any
         indexes: scope.indexes,
         databases: scope.databases,
         busy_ids: scope.busy_ids,
+        step_counts: scope.step_counts,
         discover_only: false,
     };
     let mut total_files = 0usize;
@@ -1041,47 +1089,72 @@ impl Lease {
     }
 }
 
-fn verify(plan: &Plan) -> anyhow::Result<bool> {
+/// 只读核对 `plan.paths` 中目标及关联子会话的实体原生文件与目录是否已全部删除；
+/// 返回 `Ok(None)` 表示实体数据已清空，返回 `Ok(Some(relative))` 表示首个仍存在的残留路径。
+///
+/// 用户要求（2026-12-07）：点击删除 Antigravity 会话必须能稳定完成且速度正常，不能因本机同时运行的其他 `agy`
+/// 进程持续将内存全量 `SummariesState` 写回共享 `conversation_summaries.db` / `jetbox_summaries_proto.pb`
+/// 而导致 `verify` 误报失败或永久卡死在 `pending/unknown`。
+/// 必须保留的约束：
+/// 1) 仍严格逐项核对 `plan.paths`（主会话与全部后代的 `conversations/*.db/.db-wal/.db-shm/.pb`、
+///    `conversations_precompact/*`、`brain/<id>`、`annotations/<id>.pbtxt`），任一实体文件/目录尚存均判定未删除；
+/// 2) 共享摘要库与 proto/json 索引在 `execute` 阶段仍尽力清理，Elves 会话发现另由 `deletion_guards` 阻断幽灵摘要重导入；
+/// 3) 本函数保持纯只读无副作用；同步核对 `native_delete.py` 的 `verify_remaining`（Antigravity 分支）与产品规范“各实例统一永久删除”。
+fn verify_remaining(plan: &Plan) -> anyhow::Result<Option<String>> {
     ensure!(!plan.discover_only, "仅发现计划不能用于删除结果核对");
     for relative in &plan.paths {
         if safe(&plan.root, relative)?.try_exists()? {
-            return Ok(false);
+            return Ok(Some(relative.clone()));
         }
     }
-    for relative in &plan.databases {
-        let path = safe(&plan.root, relative)?;
-        if !path.try_exists()? {
-            continue;
-        }
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        for id in &plan.ids {
-            if db.query_row(
-                "SELECT count(*) FROM conversation_summaries WHERE conversation_id=?",
-                [id],
-                |row| row.get::<_, i64>(0),
-            )? != 0
-            {
-                return Ok(false);
+    Ok(None)
+}
+
+/// 尽力从共享原生索引（`jetbox_summaries_proto.pb`、`cache/conversation_metadata.json`）移除本次删除的会话 ID：
+/// 每次尝试读取最新文件并按 CAS 原子写回，既不因其他活跃 `agy` 进程并发更新无关会话而丢失他人写入或中断删除，
+/// 也不在目标条目本就不存在时做无效磁盘写。同步核对 `native_delete.py` 的 `clean_agy_index_best_effort`。
+fn clean_shared_index_best_effort(root: &Path, index: &Index, ids: &[String]) {
+    let Ok(path) = safe(root, &index.path) else {
+        return;
+    };
+    for attempt in 0..3 {
+        let retry = || {
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(20 * (attempt as u64 + 1)));
+            }
+        };
+        match path.try_exists() {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(_) => {
+                retry();
+                continue;
             }
         }
-    }
-    for index in &plan.indexes {
-        let path = safe(&plan.root, &index.path)?;
-        if !path.try_exists()? {
+        let (Ok(before), Ok(bytes)) = (stamp(&path), read(&path)) else {
+            retry();
             continue;
-        }
-        let bytes = read(&path)?;
-        let filtered = filter_index(&index.kind, &bytes, &plan.ids)?;
-        let same = if index.kind == "proto" {
-            bytes == filtered
-        } else {
-            serde_json::from_slice::<Value>(&bytes)? == serde_json::from_slice::<Value>(&filtered)?
         };
-        if !same {
-            return Ok(false);
+        let Ok(filtered) = filter_index(&index.kind, &bytes, ids) else {
+            retry();
+            continue;
+        };
+        let unchanged = if index.kind == "proto" {
+            filtered == bytes
+        } else {
+            serde_json::from_slice::<Value>(&bytes).ok()
+                == serde_json::from_slice::<Value>(&filtered).ok()
+        };
+        if unchanged {
+            return;
         }
+        if stamp(&path).ok().as_ref() == Some(&before)
+            && crate::settings::atomic_write(&path, &filtered).is_ok()
+        {
+            return;
+        }
+        retry();
     }
-    Ok(true)
 }
 
 fn retry_fs_op<F>(mut op: F) -> std::io::Result<()>
@@ -1415,13 +1488,22 @@ impl Drop for StagingGuard {
 fn execute(plan: &Plan, defer_trash_cleanup: bool, changed: &mut bool) -> anyhow::Result<bool> {
     ensure!(!plan.discover_only, "删除计划未完整准备，本次未删除");
     let scope = resolve_scope(&plan.root, &plan.ids[0], &plan.extra_ids, true, true)?;
+    fn index_targets(indexes: &[Index]) -> Vec<(&str, &str)> {
+        indexes
+            .iter()
+            .map(|item| (item.path.as_str(), item.kind.as_str()))
+            .collect()
+    }
+    // 共享索引（`jetbox_summaries_proto.pb`、`cache/conversation_metadata.json`）由同机全部活跃 `agy` 进程共用，
+    // 这里仍经 `resolve_scope` 校验索引格式未损坏且目标路径列表一致，但不因无关会话更新了共享索引 mtime/len 而中止删除。
+    // 同步核对 `native_delete.py` 的 `execute`（Antigravity 分支）。
     ensure!(
         scope.root == plan.root
             && scope.ids == plan.ids
             && scope.extra_ids == plan.extra_ids
             && scope.paths == plan.paths
             && scope.databases == plan.databases
-            && scope.indexes == plan.indexes
+            && index_targets(&scope.indexes) == index_targets(&plan.indexes)
             && scope.busy_ids.is_empty(),
         "删除前会话数据已变化，本次未删除"
     );
@@ -1490,47 +1572,9 @@ fn execute(plan: &Plan, defer_trash_cleanup: bool, changed: &mut bool) -> anyhow
         }
     }
 
-    let mut databases = Vec::new();
-    for relative in &plan.databases {
-        let db = Connection::open_with_flags(
-            safe(&plan.root, relative)?,
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
-        db.busy_timeout(std::time::Duration::ZERO)?;
-        db.execute_batch("BEGIN IMMEDIATE")?;
-        for id in &plan.ids {
-            let mut stmt = db.prepare(
-                "SELECT not_fully_idle,status FROM conversation_summaries WHERE conversation_id=?",
-            )?;
-            let mut rows = stmt.query([id])?;
-            if let Some(row) = rows.next()? {
-                let busy: i64 = row.get(0)?;
-                let status: String = row.get(1)?;
-                ensure!(
-                    busy == 0 && (status.is_empty() || status == "CASCADE_RUN_STATUS_IDLE"),
-                    "会话或关联子会话仍在执行或状态未知"
-                );
-            }
-        }
-        databases.push(db);
-    }
-
-    let mut replacements = Vec::new();
-    for index in &plan.indexes {
-        let path = safe(&plan.root, &index.path)?;
-        ensure!(stamp(&path)? == index.stamp, "会话索引并发变化，未删除");
-        replacements.push((
-            path.clone(),
-            filter_index(&index.kind, &read(&path)?, &plan.ids)?,
-            index.stamp.clone(),
-        ));
-    }
-
     // 针对 `brain/<id>` 采用同盘原子改名隔离 + 隔离后单遍快速摘要复核：
-    // - Windows NTFS 上任意深层子文件被外部进程打开（含 share_mode=RWD）均会导致父目录 rename 失败，
-    //   从而以 O(会话数) 代替数千次排他句柄打开，并在任一失败时原子回滚（changed=false）；
-    // - 隔离完成后外部进程再也无法通过原路径打开/写入该目录，单遍 FindFirstFileExW 摘要校验
-    //   可无 TOCTOU 窗口地确认目录内所有文件/子目录未变、无链接/重解析点、无只读文件。
+    // 先于 `conversation_summaries.db` 写事务执行，避免持有共享摘要库写锁扫描数千个文件导致其他活跃 `agy` 进程积压抢写；
+    // 预提交阶段任一核验（含下方数据库空闲复核）失败均原子回滚原目录（`changed = false`）。
     let mut staging: Option<StagingGuard> = None;
     let mut staged_files = 0usize;
     if !plan.brain_trees.is_empty() {
@@ -1544,9 +1588,6 @@ fn execute(plan: &Plan, defer_trash_cleanup: bool, changed: &mut bool) -> anyhow
                 ensure!(actual == *expected_digest, "会话文件已变化，未删除");
                 staged_files += actual.files;
             }
-            for (path, _, expected) in &replacements {
-                ensure!(stamp(path)? == *expected, "会话索引并发变化，未删除");
-            }
             Ok(())
         })();
         if let Err(err) = stage_result {
@@ -1556,13 +1597,48 @@ fn execute(plan: &Plan, defer_trash_cleanup: bool, changed: &mut bool) -> anyhow
         staging = Some(guard);
     }
 
+    // 对共享 `conversation_summaries.db` 设置短等待超时（1500ms），避免因其他活跃 `agy` 进程毫秒级摘要提交误报 SQLITE_BUSY；
+    // 仍严格在 `BEGIN IMMEDIATE` 内复核本次删除目标全部空闲，任一失败先回滚已暂存 `brain/` 目录再返回 `changed = false`。
+    let db_prepare_result: anyhow::Result<Vec<Connection>> = (|| {
+        let mut databases = Vec::new();
+        for relative in &plan.databases {
+            let db = Connection::open_with_flags(
+                safe(&plan.root, relative)?,
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?;
+            db.busy_timeout(Duration::from_millis(1500))?;
+            db.execute_batch("BEGIN IMMEDIATE")?;
+            for id in &plan.ids {
+                let mut stmt = db.prepare(
+                    "SELECT not_fully_idle,status FROM conversation_summaries WHERE conversation_id=?",
+                )?;
+                let mut rows = stmt.query([id])?;
+                if let Some(row) = rows.next()? {
+                    let busy: i64 = row.get(0)?;
+                    let status: String = row.get(1)?;
+                    ensure!(
+                        busy == 0 && (status.is_empty() || status == "CASCADE_RUN_STATUS_IDLE"),
+                        "会话或关联子会话仍在执行或状态未知"
+                    );
+                }
+            }
+            databases.push(db);
+        }
+        Ok(databases)
+    })();
+    let databases = match db_prepare_result {
+        Ok(databases) => databases,
+        Err(err) => {
+            if let Some(mut guard) = staging {
+                guard.rollback(changed);
+            }
+            return Err(err);
+        }
+    };
+
     *changed = true;
     let trash_job = staging.map(StagingGuard::commit);
 
-    for (path, bytes, expected) in replacements {
-        ensure!(stamp(&path)? == expected, "会话索引并发变化，停止清理");
-        crate::settings::atomic_write(&path, &bytes)?;
-    }
     for db in &databases {
         for id in &plan.ids {
             db.execute(
@@ -1572,12 +1648,17 @@ fn execute(plan: &Plan, defer_trash_cleanup: bool, changed: &mut bool) -> anyhow
         }
         db.execute_batch("COMMIT")?;
     }
+    drop(databases);
     for lease in leases {
         lease.delete()?;
     }
-    drop(databases);
     drop(presence);
-    ensure!(verify(plan)?, "删除后的原生会话数据核对未通过");
+    for index in &plan.indexes {
+        clean_shared_index_best_effort(&plan.root, index, &plan.ids);
+    }
+    if let Some(remaining) = verify_remaining(plan)? {
+        anyhow::bail!("删除后的原生会话数据核对未通过（残留：{remaining}）");
+    }
 
     let mut deferred_trash = false;
     if let Some(job) = trash_job {
@@ -1614,7 +1695,12 @@ pub(crate) fn call(root: &Path, request: Value) -> Value {
             identity(id)?;
         }
         if action == "verify" {
-            return Ok(json!({"ok":true,"deleted":verify(&plan)?}));
+            let remaining = verify_remaining(&plan)?;
+            let mut reply = json!({"ok":true,"deleted":remaining.is_none()});
+            if let Some(path) = remaining {
+                reply["remainingPath"] = json!(path);
+            }
+            return Ok(reply);
         }
         ensure!(action == "delete", "未知删除操作");
         let defer_trash_cleanup = request["deferTrashCleanup"] == true;
@@ -2336,6 +2422,61 @@ mod tests {
         assert!(
             !root.join(TRASH_ROOT_DIR).exists(),
             "清理只读目录后不得残留 .elves-deleting 暂存目录"
+        );
+    }
+
+    #[test]
+    fn concurrent_shared_index_updates_and_ghost_summary_writeback_do_not_break_deletion_or_verify() {
+        let (_temp, root, ids) = build_tree_fixture(2, 2, 1);
+        let data = root.join("antigravity-cli");
+        let other = uuid::Uuid::new_v4().to_string();
+        add_summary_row(&data, &other, "");
+        fs::write(data.join("conversations").join(format!("{other}.db")), b"other-db").unwrap();
+
+        let prepared = call(&root, json!({"action": "prepare", "nativeId": ids[0]}));
+        assert_eq!(prepared["ok"], true, "{prepared}");
+
+        // 1) 模拟 prepare 到 execute 期间其他活跃 agy 进程并发更新共享 proto / metadata（新增无关会话条目）。
+        let proto_path = data.join("jetbox_summaries_proto.pb");
+        let mut proto = fs::read(&proto_path).unwrap();
+        proto.extend(make_proto_entry(&other));
+        fs::write(&proto_path, proto).unwrap();
+
+        let cache_path = data.join("cache/conversation_metadata.json");
+        let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        cache["conversations"][&other] = json!({"summary": {"ID": other, "Title": "并发写入会话"}});
+        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+
+        // 并发更新无关会话不得中止本次删除，且必须保留并发新写入的无关会话条目。
+        let deleted = call(&root, json!({"action": "delete", "plan": prepared["plan"]}));
+        assert_eq!(deleted["ok"], true, "并发共享索引变更不应阻断删除：{deleted}");
+        let proto_after = String::from_utf8_lossy(&fs::read(&proto_path).unwrap()).into_owned();
+        assert!(!proto_after.contains(&ids[0]));
+        assert!(!proto_after.contains(&ids[1]));
+        assert!(proto_after.contains(&other), "必须保留并发新写入的无关会话 proto 条目");
+        let cache_after: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert!(cache_after["conversations"].get(&ids[0]).is_none());
+        assert!(cache_after["conversations"].get(&ids[1]).is_none());
+        assert_eq!(cache_after["conversations"][&other]["summary"]["Title"], "并发写入会话");
+
+        // 2) 模拟其他旧 agy 进程把已删会话的幽灵摘要重新写回 conversation_summaries.db 与 jetbox_summaries_proto.pb：
+        // 只要目标实体文件（conversations/*.db、brain/<id> 等）已彻底清空，verify 仍须判定已删除。
+        add_summary_row(&data, &ids[0], "");
+        let mut resurrected_proto = fs::read(&proto_path).unwrap();
+        resurrected_proto.extend(make_proto_entry(&ids[0]));
+        fs::write(&proto_path, resurrected_proto).unwrap();
+        let verified = call(&root, json!({"action": "verify", "plan": prepared["plan"]}));
+        assert_eq!(verified["ok"], true, "{verified}");
+        assert_eq!(verified["deleted"], true, "幽灵摘要回写不得使已清空实体的核对失败：{verified}");
+
+        // 3) 只要任一实体路径仍有残留，verify 必须严格判定未删除并指出残留路径。
+        fs::write(data.join("conversations").join(format!("{}.db", ids[1])), b"residual").unwrap();
+        let verified_residual = call(&root, json!({"action": "verify", "plan": prepared["plan"]}));
+        assert_eq!(verified_residual["ok"], true, "{verified_residual}");
+        assert_eq!(verified_residual["deleted"], false, "{verified_residual}");
+        assert_eq!(
+            verified_residual["remainingPath"],
+            json!(format!("antigravity-cli/conversations/{}.db", ids[1]))
         );
     }
 

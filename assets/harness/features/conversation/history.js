@@ -419,6 +419,23 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
     if (!live) return item;
     // 旧缓存或迟到分页仍可能只含同 ID 的引导状态，不能退化已经恢复的正文。
     if (live.type === "userMessage" && item.type === "steered") return live;
+    // 双层引导状态机单调不可逆：任一权威端已晋升（无 pendingSteering）的 userMessage 不得被旧快照退回 pendingSteering。
+    if (live.type === "userMessage" && item.type === "userMessage") {
+      if (!cached && item.pendingSteering !== true && live.pendingSteering === true) {
+        const promoted = mergeItemProjection(live, item);
+        if (promoted.pendingSteering === true) {
+          const clean = { ...promoted };
+          delete clean.pendingSteering;
+          return clean;
+        }
+        return promoted;
+      }
+      if (!live.remotePendingInput && live.pendingSteering !== true && item.pendingSteering === true) {
+        const clean = { ...item };
+        delete clean.pendingSteering;
+        item = clean;
+      }
+    }
     const newer = (stateItemVersions.get(key) || 0) > readVersion;
     const liveComplete = completedItem(live), snapshotComplete = completedItem(item);
     const liveTouched = stateItemVersions.has(key);
@@ -505,7 +522,10 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
           && !((streaming || liveTurnCompleted) && stateItemVersions.has(key))) continue;
       const index = current.items.findIndex(candidate => candidate.id === item.id);
       const next = current.items.slice(index + 1).find(candidate => items.some(item => item.id === candidate.id));
-      const insertion = next ? items.findIndex(item => item.id === next.id) : items.length;
+      let insertion = next ? items.findIndex(item => item.id === next.id) : items.length;
+      if (!next && item.pendingSteering !== true) {
+        while (insertion > 0 && items[insertion - 1]?.pendingSteering === true) insertion -= 1;
+      }
       items.splice(insertion, 0, item);
     }
   }
@@ -535,6 +555,15 @@ export function mergeHistoryTurn(snapshot, readVersion, { older = false, beforeI
     ...current, ...snapshot, ...pagination, ...timing, ...liveFields, items,
     ...(newer ? { status: current.status, error: current.error } : {})
   });
+  if (withImg.status !== "inProgress" && Array.isArray(withImg.items)
+      && withImg.items.some(entry => entry?.pendingSteering === true)) {
+    withImg.items = withImg.items.map(entry => {
+      if (entry?.pendingSteering !== true) return entry;
+      const settled = { ...entry };
+      delete settled.pendingSteering;
+      return settled;
+    });
+  }
   const stableItems = typeof preserveUnchangedHistoryItems === "function"
     ? preserveUnchangedHistoryItems(originalItems, withImg.items) : withImg.items;
   const merged = enrichTurnTranscriptEvents(stableItems === withImg.items ? withImg : { ...withImg, items: stableItems }, stateTranscriptEvents);
@@ -704,10 +733,15 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       updateComposer();
       renderApprovals();
       if (initialSelection && latest.backend === "antigravity" && latest.viewKind !== "subagent"
-          && (typeof latest.nativeCapabilities?.goal !== "boolean" || typeof latest.nativeCapabilities?.fork !== "boolean")) {
+          && (typeof latest.nativeCapabilities?.goal !== "boolean"
+            || typeof latest.nativeCapabilities?.fork !== "boolean"
+            || typeof latest.nativeCapabilities?.side !== "boolean")) {
         ensureAntigravityCommandCatalog?.();
       }
-      if (initialSelection && mainPane?.state?.historyInitialized) {
+      // 用户要求（AGY-003）：非首次切换会话重载（如停止或轮次结束后并行拉取 `/api/read/history` 与 `/api/read/thread`）时，
+      // 若历史先于详情返回，正文会以旧 `messageEditReady: false` / `editableMessage: null` 渲染并丢掉编辑按钮；
+      // 详情提交并同步完 `editable` 元数据后，只要正文已初始化即调度重绘（renderMessageActions 签名未变时零 DOM 改动）。
+      if (mainPane?.state?.historyInitialized) {
         scheduleMessages();
       }
       // 用户要求点击进入后立即清除侧栏未读；会话详情已确认后即可提交，
@@ -800,10 +834,15 @@ export function createMainSessionPanelCallbacks({ ensureAntigravityCommandCatalo
       }
       if (method === "thread/settings/updated"
           && (typeof params?.model === "string" || typeof params?.reasoningEffort === "string"
-            || typeof params?.nativeCapabilities?.fork === "boolean")) {
+            || typeof params?.nativeCapabilities?.fork === "boolean"
+            || typeof params?.nativeCapabilities?.side === "boolean")) {
         rememberThreadDisplay();
         if (typeof params?.nativeCapabilities?.fork === "boolean" && pane.state?.historyInitialized) {
           scheduleMessages();
+        }
+        if (typeof params?.nativeCapabilities?.side === "boolean") {
+          sessionTools?.updateContext?.();
+          sessionMenu?.updateContext?.();
         }
       }
       if (method === "thread/status/changed") {

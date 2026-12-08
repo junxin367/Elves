@@ -729,8 +729,10 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
   function renderSubagentsAndGeneral() {
     const backend = record.backend, values = record.settings;
     if (backend === "antigravity") {
-      if (record.capabilityError)
-        content.append(element("p", "appearance-hint error-text", `无法读取当前 Antigravity 实例模型目录：${record.capabilityError}`));
+      // 当 renderModelVisibility 已在 models 为空时展示过 capabilityError，此处不重复输出；其余情况仅展示一次。
+      const modelErrorRendered = Array.isArray(record.settings.hiddenModelIds) && !(record.models || []).length;
+      if (record.capabilityError && !modelErrorRendered)
+        content.append(element("p", "appearance-hint error-text", `部分 Antigravity 实例能力核对失败：${record.capabilityError}`));
       return;
     }
     if (backend === "codex") {
@@ -792,8 +794,27 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
 
   function renderAdvancedOptions() {
     const backend = record.backend, values = record.settings;
-    if (backend === "antigravity") return;
     const advancedExtras = (record.extraSettings || []).filter(option => option.group === "高级选项");
+    if (backend === "antigravity") {
+      // 用户要求（2026-12-07）：Antigravity 实例高级选项开放“持久侧边会话”开关（与 Codex 语义一致，默认关闭）。
+      const sideUnsupported = record.capabilities?.sideThreads === false;
+      if (typeof values.persistentSideThreads !== "boolean" && !sideUnsupported && !advancedExtras.length) return;
+      const card = section(content, "高级选项");
+      if (typeof values.persistentSideThreads === "boolean" || sideUnsupported) {
+        addSwitch(
+          card,
+          "persistentSideThreads",
+          "持久侧边会话",
+          sideUnsupported
+            ? "当前 Antigravity CLI 版本不支持侧边会话，升级 agy CLI 后可开启。"
+            : "仅影响新建侧边，关闭标签或重启后保留历史。",
+          values.persistentSideThreads === true,
+          typeof values.persistentSideThreads !== "boolean" || sideUnsupported
+        );
+      }
+      for (const option of advancedExtras) appendExtraOptionRow(card, option, { booleanAsSwitch: true });
+      return;
+    }
     if (backend === "codex") {
       // 用户要求：将任务清单（Todo）、目标模式、持久侧边会话、压缩本地聊天历史统一归入高级选项，废弃 Chronicle 与实验性上下文管理。
       const card = section(content, "高级选项");
@@ -1765,7 +1786,8 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
       if (result.backend === "codex" && Object.hasOwn(values, "memoriesAllowTools")
           && values.memoriesAllowTools !== null && typeof values.memoriesAllowTools !== "boolean")
         throw new Error("记忆工具开关字段无效，请重新读取。");
-      if (result.backend === "codex" && Object.hasOwn(values, "persistentSideThreads")
+      if ((result.backend === "codex" || result.backend === "antigravity")
+          && Object.hasOwn(values, "persistentSideThreads")
           && typeof values.persistentSideThreads !== "boolean")
         throw new Error("持久侧边开关字段无效，请重新读取。");
       if (Object.hasOwn(values, "disableAutoUpdate")

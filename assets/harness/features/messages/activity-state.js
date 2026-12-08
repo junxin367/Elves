@@ -26,6 +26,8 @@ export function finalMessageIndex(turn, { ignoreItem = null, running = turn.stat
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index];
     if (item.type === "contextCompaction") continue;
+    // 运行中的待生效引导固定在正文底部承接区，不打断上方慢步骤流式正文的 finalMessageIndex 判定。
+    if (running && item.type === "userMessage" && item.pendingSteering === true) continue;
     if (typeof ignoreItem === "function" && ignoreItem(item)) continue;
     // 用户要求报错独立成行展示；跳过尾部 error 项，使前序真实回复保持主正文样式与前置活动折叠，
     // 再由 history-view.js 将回复后的 error 项放在 afterFinalEvents 中紧随其后独占一行渲染。
@@ -141,7 +143,7 @@ export function syncActivityTimer() {
   if (!ticking) stopActivityTimer({ cancelTransitions: false });
   else if (activityTimer == null) activityTimer = setInterval(syncActivityTimer, 1000);
 }
-export function workGroupSummary(items, running = false) {
+export function workGroupSummary(items, running = false, { preferActiveTool = false } = {}) {
   const commands = items.filter(item => item.type === "commandExecution" && !skillReadInfo(item));
   const changes = items.filter(item => item.type === "fileChange");
   const tools = items.filter(item => ["mcpToolCall", "dynamicToolCall"].includes(item.type));
@@ -169,11 +171,17 @@ export function workGroupSummary(items, running = false) {
   const edited = changes.length ? "编辑了多个文件" : "";
   let text = `${name ? `已使用 ${name}${integrations ? " 集成" : ""}` : ""}${explored ? "浏览了文件" : ""}${usedTools ? "使用了工具" : ""}${searches.length ? "搜索了网页" : ""}${edited}${commands.length ? "运行了命令" : ""}` || (reasoning.length ? "思考" : "已完成操作");
   let currentTool = null, thinking = false, runningIcon = null, kind = "summary", itemId = "summary";
-  if (running) {
-    const current = items.at(-1);
-    const isCompletedGap = !!current && current.type !== "reasoning"
+  // 底部已挂载待生效引导并把“正在思考”下移承接时（preferActiveTool=true），
+  // 仅以最后一个进行中的非思考工具项作为活跃摘要，避免并行工具伴随末尾思考项导致上下重复渲染“正在思考”。
+  const preferredTool = running && preferActiveTool
+    ? [...items].reverse().find(item => item.type !== "reasoning" && ["inProgress", "running"].includes(item.status)) || null
+    : null;
+  const effectiveRunning = running && (!preferActiveTool || Boolean(preferredTool));
+  if (effectiveRunning) {
+    const current = preferActiveTool ? preferredTool : items.at(-1);
+    const isCompletedGap = !preferActiveTool && !!current && current.type !== "reasoning"
       && ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(current.status);
-    thinking = current?.type === "reasoning" || isCompletedGap;
+    thinking = !preferActiveTool && (current?.type === "reasoning" || isCompletedGap);
     if (!thinking && current && tools.includes(current)) currentTool = genericToolPresentation(current);
     const isCommand = current?.type === "commandExecution" && !skillReadInfo(current);
     text = thinking ? current?.type === "reasoning"
@@ -208,7 +216,7 @@ export function workGroupSummary(items, running = false) {
     failed ? `${failed} 项失败，展开查看详情` : ""
   ].filter(Boolean);
   return {
-    text, thinking, active: Boolean(running), kind, itemId, description: counts.join("，"),
+    text, thinking, active: Boolean(effectiveRunning), kind, itemId, description: counts.join("，"),
     icon: runningIcon || currentTool?.icon || (names.length === 1 && ["Chrome", "Edge"].includes(name) || !tools.length && searches.length
       ? "globe" : tools.length ? "toolModules" : changes.length ? "fileChange" : "terminal")
   };

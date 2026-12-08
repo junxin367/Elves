@@ -2289,6 +2289,61 @@ impl Claude {
         self.merge_sidebar_instances(sidebar, Some(&ids)).await;
     }
 
+    /// 供 `clearRecentPriority` 使用的纯内存轻量投影：仅读取命中 `requested` 的已保存会话与挂起请求，
+    /// 不触发 WSL/本机原生发现（`discover_in`）或外部进程占用扫描（`external_writers_for_sidebar`），
+    /// 因为 `recent_priority::clearable` 仅依赖空闲/已读/异常/等待状态，不读取 `externalWriter`。
+    pub async fn priority_clear_rows(
+        &self,
+        enabled: Option<&[String]>,
+        requested: &std::collections::HashSet<&str>,
+    ) -> Vec<Value> {
+        if !requested.iter().any(|id| Self::owns_id(id)) {
+            return Vec::new();
+        }
+        let rows: Vec<Value> = {
+            let conversations = self.saved.read_snapshot();
+            conversations
+                .values()
+                .filter(|c| {
+                    requested.contains(c.id.as_str())
+                        && !c.deleted
+                        && !self.deletions.deleted(&c.config.instance_id(), &c.native_id)
+                        && enabled.is_none_or(|ids| ids.contains(&c.config.instance_id()))
+                })
+                .map(Conversation::view)
+                .collect()
+        };
+        if rows.is_empty() {
+            return rows;
+        }
+        let waiting: HashMap<String, Vec<Value>> = self
+            .requests
+            .lock()
+            .await
+            .iter()
+            .filter(|(id, requests)| requested.contains(id.as_str()) && !requests.is_empty())
+            .map(|(id, requests)| {
+                (
+                    id.clone(),
+                    requests
+                        .values()
+                        .map(|request| json!({"method":request["method"]}))
+                        .collect(),
+                )
+            })
+            .collect();
+        rows.into_iter()
+            .map(|mut row| {
+                let row_requests = waiting
+                    .get(row["id"].as_str().unwrap_or(""))
+                    .cloned()
+                    .unwrap_or_default();
+                apply_claude_waiting_requests(&mut row, row_requests);
+                row
+            })
+            .collect()
+    }
+
     pub async fn merge_sidebar_instances(self: &Arc<Self>, sidebar: &mut Value, enabled: Option<&[String]>) {
         // 先读取会话快照再紧接读取挂起请求，缩小两者间的状态竞态窗口；只投影请求方法，不把正文带入目录。
         let (rows, instances) = {

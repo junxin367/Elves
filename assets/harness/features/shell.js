@@ -28,6 +28,7 @@ import { appearance } from "./appearance/theme.js";
 import { mountSettingsPage } from "./appearance/dialog.js";
 import { mountRemoteAccessPage } from "./remote-access.js";
 import { mountScheduledTasksPage } from "./scheduled-tasks.js";
+import { cancelAllQuestionAutoAdvance } from "./approval-deck.js";
 import { setApprovalSignature } from "./approval-state.js";
 import { fitClaudeUsageTip, resetClaudeUsage, syncClaudeUsage } from "./composer/claude-usage.js";
 import { fitApprovalArea } from "./composer/composer-menus.js";
@@ -271,7 +272,11 @@ export function shell() {
     // 移动端全屏子智能体列表页覆盖期间保持底层侧栏与主会话 inert，防止后台事件刷新或打开回调覆写隔离。
     sidebarPanel.inert = mobileOverlay || !open;
     sidebarPanel.setAttribute("aria-hidden", String(mobileOverlay || !open));
-    $(".conversation").inert = mobileOverlay || (compact && open);
+    const conversationInert = mobileOverlay || (compact && open);
+    $(".conversation").inert = conversationInert;
+    if (conversationInert && typeof cancelAllQuestionAutoAdvance === "function") {
+      cancelAllQuestionAutoAdvance();
+    }
     const label = open ? "收起侧边栏" : "打开侧边栏";
     toggle.setAttribute("aria-expanded", String(open));
     toggle.setAttribute("aria-label", label);
@@ -482,7 +487,8 @@ export function shell() {
         subagentsCapabilityUnknown: subagentsAwaitingThread && (!connected || mainPane.state.threadReadFailed),
         relatedViewKind: relatedSessionView?.kind || "",
         relatedParentThreadId: relatedSessionView?.openedFromThreadId || relatedSessionView?.parentThreadId || "",
-        canCreateSide:!isCreating && cur?.id===id && !relatedSessionView && connected && sideThreadsEnabled() && !threadReadOnly(),
+        canCreateSide:!isCreating && cur?.id===id && !relatedSessionView && connected && sideThreadsEnabled() && !threadReadOnly()
+          && sessionMenu?.canCreateSideThread?.() !== false,
         projectId: creationProject, readOnly: threadReadOnly(), cacheScope: privateInputScope(session) };
     },
     cache: workspaceViewCache,
@@ -561,7 +567,7 @@ export function shell() {
         threadId: effectiveThreadId, readOnly: threadReadOnly(), connected,
         subagentsEnabled: subagentsEnabled(effectiveThreadId),
         subagentsPending: subagentsAwaitingThread && connected && !mainPane.state.threadReadFailed,
-        sideThreadsEnabled: sideThreadsEnabled(),
+        sideThreadsEnabled: sideThreadsEnabled(effectiveThreadId),
         sideThreadView: relatedSessionView?.kind === "side",
         // Claude 和 Codex 的关联列表均由服务读取，菜单打开时沿用每秒只读核对。
         relatedScope: JSON.stringify([session?.device.id, nativeConnectionVersion]),

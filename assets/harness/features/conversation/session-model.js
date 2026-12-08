@@ -202,7 +202,7 @@ export function reduceSessionLifecycle(current, action) {
     const ephemeral = typeof thread?.ephemeral === "boolean" ? thread.ephemeral : prev.ephemeral;
     const wasMissing = prev.availability === "missing";
     const effects = [];
-    if (nextAvailability === "closed") {
+    if (nextAvailability === "closed" || nextAvailability === "expired" || nextAvailability === "idle_released") {
       effects.push("stopPolling", "releasePresence", "syncTabState");
     } else if (wasMissing && nextAvailability === "active") {
       effects.push("fetchHistory", "schedulePoll", "syncPresence", "updateComposer", "syncTabState");
@@ -462,35 +462,41 @@ export function isMissingThreadErrorForSession(error, id, mode = "side", thread 
   const message = typeof error?.message === "string" ? error.message : "";
   const missing = [...message.matchAll(/(thread not loaded:|unknown thread:|no rollout found for thread id )\s*["']?([A-Za-z0-9_-]+)/gi)];
   if (missing.length && !missing.some(match => match[2] === id)) return false;
-  if (mode === "side" && thread?.ephemeral === false) return code === 410;
+  const isAgyHardMissing404 = code === 404 && id.startsWith("antigravity-")
+    && (message.includes("会话已永久删除") || message.includes("会话不存在或已删除"));
+  if (mode === "side" && thread?.ephemeral === false) return code === 410 || isAgyHardMissing404;
   if (code === 410) return true;
   if (code === 503) return mode === "side" && missing.some(match => match[2] === id);
   if (error?.reason === "side_thread_expired") return mode === "side";
   if (code === 404) {
     if (error?.readThreadId !== id && !missing.some(match => match[2] === id)) return false;
-    // agy 1.5.20/1.5.23 对未知 sessionId 统一返回 -32002（后端映射为 404）；
+    // agy 1.5.20/1.5.23 对未知 sessionId 统一返回 -32002（后端映射为 404），
+    // Elves 后端对不存在/已永久删除的 Antigravity 会话亦返回中文 404 文案；
     // 仅在归属当前 antigravity 会话（兼容 rebind 后的 thread.nativeId）且文案未指向其他会话 ID 时判为会话缺失，不误判普通裸 404。
     let isAntigravityMissing = false;
-    if (id.startsWith("antigravity-")
-      && /(?:session not found|trajectory not found|conversation\s+["']?[^"'\s]+["']?\s+not found)/i.test(message)) {
-      const candidateIds = new Set([id]);
-      if (id.startsWith("antigravity-agent-")) {
-        const sep = id.indexOf("__");
-        if (sep >= 0 && sep + 2 < id.length) candidateIds.add(id.slice(sep + 2));
-      } else {
-        const suffix = id.slice("antigravity-".length);
-        if (suffix) candidateIds.add(suffix);
+    if (id.startsWith("antigravity-")) {
+      if (message.includes("会话不存在或已删除") || message.includes("会话已永久删除")) {
+        isAntigravityMissing = true;
+      } else if (/(?:session not found|trajectory not found|conversation\s+["']?[^"'\s]+["']?\s+not found)/i.test(message)) {
+        const candidateIds = new Set([id]);
+        if (id.startsWith("antigravity-agent-")) {
+          const sep = id.indexOf("__");
+          if (sep >= 0 && sep + 2 < id.length) candidateIds.add(id.slice(sep + 2));
+        } else {
+          const suffix = id.slice("antigravity-".length);
+          if (suffix) candidateIds.add(suffix);
+        }
+        if (typeof thread?.nativeId === "string" && thread.nativeId.trim()) {
+          candidateIds.add(thread.nativeId.trim());
+        }
+        const mentioned = [
+          ...message.matchAll(/(?:session not found:|trajectory not found:)\s*["']?([^"'\s,;)]+)/gi),
+          ...message.matchAll(/conversation\s+["']?([^"'\s,;)]+)["']?\s+not found/gi),
+        ]
+          .map(match => match[1].replace(/[.:]+$/, ""))
+          .filter(Boolean);
+        isAntigravityMissing = !mentioned.length || mentioned.some(token => candidateIds.has(token));
       }
-      if (typeof thread?.nativeId === "string" && thread.nativeId.trim()) {
-        candidateIds.add(thread.nativeId.trim());
-      }
-      const mentioned = [
-        ...message.matchAll(/(?:session not found:|trajectory not found:)\s*["']?([^"'\s,;)]+)/gi),
-        ...message.matchAll(/conversation\s+["']?([^"'\s,;)]+)["']?\s+not found/gi),
-      ]
-        .map(match => match[1].replace(/[.:]+$/, ""))
-        .filter(Boolean);
-      isAntigravityMissing = !mentioned.length || mentioned.some(token => candidateIds.has(token));
     }
     return missing.some(match => match[2] === id) || message.includes("会话已关闭或不存在") || isAntigravityMissing;
   }
@@ -539,13 +545,25 @@ export function mergeThreadMetaEvent(thread, method, params = {}, { nativeError 
     if (typeof params.model === "string" && params.model) next.model = params.model;
     if (typeof params.reasoningEffort === "string") next.reasoningEffort = params.reasoningEffort;
     if (params.nativeCapabilities && typeof params.nativeCapabilities === "object") {
-      next.nativeCapabilities = { ...(next.nativeCapabilities || {}), ...params.nativeCapabilities };
+      const isMainThread = next.viewKind !== "side" && next.viewKind !== "subagent" && next.serviceSide !== true;
+      const isEphemeralSide = next.ephemeral === true;
+      const hasNativeId = typeof next.nativeId === "string" && next.nativeId !== "";
+      next.nativeCapabilities = {
+        ...(next.nativeCapabilities || {}),
+        ...params.nativeCapabilities,
+        ...(isEphemeralSide && typeof params.nativeCapabilities.goal === "boolean" ? { goal: false } : {})
+      };
       next.capabilities = {
         ...(next.capabilities || {}),
-        ...(typeof params.nativeCapabilities.goal === "boolean" ? { goalComposer: params.nativeCapabilities.goal } : {}),
+        ...(typeof params.nativeCapabilities.goal === "boolean"
+          ? { goalComposer: params.nativeCapabilities.goal && !isEphemeralSide }
+          : {}),
         ...(typeof params.nativeCapabilities.compact === "boolean" ? { compact: params.nativeCapabilities.compact } : {}),
         ...(typeof params.nativeCapabilities.fork === "boolean"
-          ? { forkThread: params.nativeCapabilities.fork && typeof next.nativeId === "string" && next.nativeId !== "" }
+          ? { forkThread: params.nativeCapabilities.fork && hasNativeId && isMainThread }
+          : {}),
+        ...(typeof params.nativeCapabilities.side === "boolean"
+          ? { sideThreads: params.nativeCapabilities.side && hasNativeId && isMainThread }
           : {})
       };
     }

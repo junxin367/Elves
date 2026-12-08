@@ -14,6 +14,15 @@ pub(crate) struct DispatchFailure {
     message: String,
 }
 
+impl DispatchFailure {
+    pub(crate) fn unwritten(message: impl Into<String>) -> Self {
+        Self {
+            dispatched: false,
+            message: message.into(),
+        }
+    }
+}
+
 impl std::fmt::Display for DispatchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)

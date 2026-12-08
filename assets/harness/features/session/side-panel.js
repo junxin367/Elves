@@ -50,9 +50,11 @@ export function installSessionWindowTitleSync() {
   bind();
 }
 function sideComposerEditor(id) {
-  if (!session || !id || id !== readMainSessionState().selectedId || readMainSessionState().thread?.id !== id || readMainSessionState().thread.viewKind !== "side"
+  const current = readMainSessionState().thread;
+  const idleReleased = current?.ephemeral !== false && current?.sideIdleReleased === true;
+  if (!session || !id || id !== readMainSessionState().selectedId || current?.id !== id || current.viewKind !== "side"
       || readMainSessionState().creating || pageLeaving || document.hidden || threadReadOnly(id)
-      || readMainSessionState().thread.sideThreadExpired || readMainSessionState().thread.sideThreadClosed) return null;
+      || current.sideThreadExpired || current.sideThreadClosed || idleReleased) return null;
   const prompt = getMainPaneRef("prompt");
   return prompt?.isConnected && !prompt.disabled && prompt.isContentEditable
     && !prompt.closest?.(".composer.is-compact-for-approval")
@@ -71,7 +73,7 @@ export function syncRequestedSideInput() {
   if (request.id !== readMainSessionState().selectedId || request.version !== readMainSessionState().selectionVersion || request.scope !== privateInputScope(session)
       || pageLeaving || document.hidden || document.hasFocus?.() === false
       || currentPrompt?.closest?.(".composer.is-compact-for-approval")
-      || readMainSessionState().thread?.id === readMainSessionState().selectedId && (readMainSessionState().thread.viewKind !== "side" || threadReadOnly() || readMainSessionState().thread.sideThreadExpired || readMainSessionState().thread.sideThreadClosed)) {
+      || readMainSessionState().thread?.id === readMainSessionState().selectedId && (readMainSessionState().thread.viewKind !== "side" || threadReadOnly() || readMainSessionState().thread.sideThreadExpired || readMainSessionState().thread.sideThreadClosed || (readMainSessionState().thread.ephemeral !== false && readMainSessionState().thread.sideIdleReleased === true))) {
     requestedSideInput = null;
     return;
   }
@@ -107,9 +109,11 @@ const SIDE_PRESENCE_INTERVAL = 30000;
 export function syncSideThreadPresence(leaving = false) {
   clearTimeout(sidePresenceTimer); sidePresenceTimer = null;
   const scope = privateInputScope(session);
+  const currentThread = readMainSessionState().thread;
   const eligible = !!scope && session?.capabilities?.sideIdleRelease === true
-    && !!readMainSessionState().selectedId && readMainSessionState().thread?.id === readMainSessionState().selectedId
-    && readMainSessionState().thread.serviceSide === true && !readMainSessionState().thread.sideThreadClosed && !readMainSessionState().thread.sideThreadExpired;
+    && !!readMainSessionState().selectedId && currentThread?.id === readMainSessionState().selectedId
+    && currentThread.serviceSide === true && !currentThread.sideThreadClosed && !currentThread.sideThreadExpired
+    && !(currentThread.ephemeral !== false && currentThread.sideIdleReleased === true);
   const visible = eligible && connected && !leaving && !pageLeaving && !document.hidden;
   const id = eligible ? readMainSessionState().selectedId : null;
   const previous = sidePresenceRecord, now = Date.now();
@@ -159,7 +163,8 @@ export function syncPaneSidePresence(ownerId, {
   const scope = privateInputScope(session);
   const eligible = !!scope && session?.capabilities?.sideIdleRelease === true
     && !!threadId && currentThread?.id === threadId
-    && currentThread.serviceSide === true && !currentThread.sideThreadClosed && !currentThread.sideThreadExpired;
+    && currentThread.serviceSide === true && !currentThread.sideThreadClosed && !currentThread.sideThreadExpired
+    && !(currentThread.ephemeral !== false && currentThread.sideIdleReleased === true);
   const visible = eligible && connected && !leaving && !pageLeaving && !document.hidden && currentVisible;
   const id = eligible ? threadId : null;
   const previous = lease.record, now = Date.now();

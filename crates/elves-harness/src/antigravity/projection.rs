@@ -235,8 +235,23 @@ pub(crate) fn supports_session_fork(init: &Value) -> bool {
         .get("sessionCapabilities")
         .or_else(|| caps.get("session_capabilities"));
     session_caps
-        .and_then(|s| s.get("fork"))
-        .is_some_and(|v| v.is_object() || v.as_bool() == Some(true))
+        .and_then(|value| value.get("fork"))
+        .is_some_and(|value| value.is_object() || value == &Value::Bool(true))
+}
+
+/// 判断 `agy acp` 在 `initialize` 握手中是否宣告了 `_meta.antigravity.systemPrompt.append` 能力。
+/// 侧边会话依赖此能力在每次 `session/fork`、`session/resume`、`session/load` 注入任务边界提示词，
+/// 防止模型把父会话历史误认为当前主任务；未明确宣告时必须 fail-closed 关闭侧边入口。
+pub(crate) fn supports_system_prompt_append(init: &Value) -> bool {
+    let caps = &init["agentCapabilities"];
+    caps.pointer("/_meta/antigravity/systemPrompt/append")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// 判断 `agy acp` 是否同时具备侧边会话所需的 `session/fork` 与 `systemPrompt.append` 两项官方能力。
+pub(crate) fn supports_side_threads(init: &Value) -> bool {
+    supports_session_fork(init) && supports_system_prompt_append(init)
 }
 
 /// 从 ACP `session/new` 或 `session/load` 的 `configOptions` 与 `models` 构造 Elves 模型目录。
@@ -521,9 +536,10 @@ pub(crate) fn apply_session_update(
                 // 此处先收尾前序进行中正文/思考项，再拆分为独立 error 项（不计入生成速率，回放帧不伪造时间）。
                 let skip_timestamps = turn["_agyReplayedWithoutTimestamps"] == true;
                 let items = ensure_items_array(turn);
-                effect.closed_items.extend(close_in_progress_text_items(items));
+                let end = timeline_end(items);
+                effect.closed_items.extend(close_in_progress_text_items(&mut items[..end]));
                 let mut item = json!({
-                    "id": format!("agy-error-{}", items.len() + 1),
+                    "id": next_projected_item_id(items, "agy-error-"),
                     "type": "error",
                     "source": "antigravity",
                     "message": error_message,
@@ -532,7 +548,7 @@ pub(crate) fn apply_session_update(
                 if !skip_timestamps && now_ms > 0 {
                     item["recordedAtMs"] = json!(now_ms);
                 }
-                items.push(item.clone());
+                items.insert(end, item.clone());
                 effect.changed_items.push(item);
                 return effect;
             }
@@ -544,18 +560,19 @@ pub(crate) fn apply_session_update(
                 effect.first_token_at_ms = Some(now_ms);
             }
             let items = ensure_items_array(turn);
-            let append_existing = items.last().is_some_and(|item| {
-                item["type"] == "agentMessage" && item["status"] == "inProgress"
-            });
+            let end = timeline_end(items);
+            let append_existing = end > 0
+                && items[end - 1]["type"] == "agentMessage"
+                && items[end - 1]["status"] == "inProgress";
             if append_existing {
-                let last = items.last_mut().unwrap();
+                let last = &mut items[end - 1];
                 let mut current = last["text"].as_str().unwrap_or("").to_owned();
                 current.push_str(&text);
                 last["text"] = json!(current);
                 effect.changed_items.push(last.clone());
             } else {
-                effect.closed_items.extend(close_in_progress_text_items(items));
-                let item_id = format!("agy-msg-{}", items.len() + 1);
+                effect.closed_items.extend(close_in_progress_text_items(&mut items[..end]));
+                let item_id = next_projected_item_id(items, "agy-msg-");
                 let item = json!({
                     "id": item_id,
                     "type": "agentMessage",
@@ -563,7 +580,7 @@ pub(crate) fn apply_session_update(
                     "status": "inProgress",
                     "startedAtMs": now_ms,
                 });
-                items.push(item.clone());
+                items.insert(end, item.clone());
                 effect.changed_items.push(item);
             }
         }
@@ -580,11 +597,12 @@ pub(crate) fn apply_session_update(
                 effect.first_token_at_ms = Some(now_ms);
             }
             let items = ensure_items_array(turn);
-            let append_existing = items.last().is_some_and(|item| {
-                item["type"] == "reasoning" && item["status"] == "inProgress"
-            });
+            let end = timeline_end(items);
+            let append_existing = end > 0
+                && items[end - 1]["type"] == "reasoning"
+                && items[end - 1]["status"] == "inProgress";
             if append_existing {
-                let last = items.last_mut().unwrap();
+                let last = &mut items[end - 1];
                 let mut current = last["content"]
                     .as_array()
                     .and_then(|arr| arr.first())
@@ -595,8 +613,8 @@ pub(crate) fn apply_session_update(
                 last["content"] = json!([current]);
                 effect.changed_items.push(last.clone());
             } else {
-                effect.closed_items.extend(close_in_progress_text_items(items));
-                let item_id = format!("agy-thought-{}", items.len() + 1);
+                effect.closed_items.extend(close_in_progress_text_items(&mut items[..end]));
+                let item_id = next_projected_item_id(items, "agy-thought-");
                 let item = json!({
                     "id": item_id,
                     "type": "reasoning",
@@ -605,7 +623,7 @@ pub(crate) fn apply_session_update(
                     "status": "inProgress",
                     "startedAtMs": now_ms,
                 });
-                items.push(item.clone());
+                items.insert(end, item.clone());
                 effect.changed_items.push(item);
             }
         }
@@ -618,7 +636,8 @@ pub(crate) fn apply_session_update(
                 crate::generation_metrics::update_turn(turn, |timing| timing.boundary());
             }
             let items = ensure_items_array(turn);
-            effect.closed_items.extend(close_in_progress_text_items(items));
+            let end = timeline_end(items);
+            effect.closed_items.extend(close_in_progress_text_items(&mut items[..end]));
             let item_id = format!("agy-tool-{tool_call_id}");
             let existing_idx = items.iter().position(|item| item["id"] == item_id);
             let existing = existing_idx.and_then(|idx| items.get(idx)).cloned();
@@ -675,7 +694,8 @@ pub(crate) fn apply_session_update(
                 if let Some(idx) = items.iter().position(|item| item["id"] == item_id) {
                     items[idx] = projected.clone();
                 } else {
-                    items.push(projected.clone());
+                    let insert_at = timeline_end(items);
+                    items.insert(insert_at, projected.clone());
                 }
             }
             if projected["type"] == "collabAgentToolCall"
@@ -855,6 +875,28 @@ fn ensure_items_array(turn: &mut Value) -> &mut Vec<Value> {
     turn["items"].as_array_mut().unwrap()
 }
 
+/// 返回当前轮次正式时间线的尾部索引（跳过末尾尚未被原生消费落盘的 `pendingSteering: true` 引导条目）。
+/// 用户要求（2026-12-07）：Antigravity 运行中引导采用双层状态模型、不强杀当前慢步骤，1:1 对齐 Antigravity App 外发版；
+/// 慢步骤未结束前，旧步骤后续流式产出的思考、工具、正文与错误必须插在待生效引导之前，待原生消费落盘后再原地转正。
+pub(crate) fn timeline_end(items: &[Value]) -> usize {
+    let mut end = items.len();
+    while end > 0 && items[end - 1]["pendingSteering"] == true {
+        end -= 1;
+    }
+    end
+}
+
+fn next_projected_item_id(items: &[Value], prefix: &str) -> String {
+    let mut seq = items.len() + 1;
+    loop {
+        let candidate = format!("{prefix}{seq}");
+        if !items.iter().any(|item| item["id"] == candidate) {
+            return candidate;
+        }
+        seq += 1;
+    }
+}
+
 pub(crate) fn close_in_progress_text_items(items: &mut [Value]) -> Vec<Value> {
     let mut closed = Vec::new();
     for item in items.iter_mut() {
@@ -888,6 +930,13 @@ pub(crate) fn finalize_turn_items(turn: &mut Value, failed: bool, interrupted: b
     };
     if let Some(items) = turn["items"].as_array_mut() {
         for item in items.iter_mut() {
+            // 轮次收尾（完成/失败/中断）时统一清除尚未由转录观察器提前晋升的 pendingSteering 标记，
+            // 确保非活跃历史轮次中所有已确认引导均按正式用户消息展示。
+            if item["pendingSteering"] == true
+                && let Some(obj) = item.as_object_mut()
+            {
+                obj.remove("pendingSteering");
+            }
             // 已拿到原生子智能体 ID 或工具调用已受理完成（待异步回填原生 ID）的 collabAgentToolCall
             // 生命周期独立于父轮结束/失败/中断，不能在父轮收尾时误覆写其状态（真实终态由子转录核对同步）；
             // 尚未建成的调用仍照常收尾。

@@ -20,6 +20,7 @@ import {
   setConnected, setPageLeaving, setSession, setSidebar, sidebar
 } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
+import { cancelAllQuestionAutoAdvance } from "../approval-deck.js";
 import { recoverQuestionReceipts } from "../approval-requests.js";
 import { disconnectApprovalResizeObserver } from "../approval-state.js";
 import { resetClaudeUsage } from "../composer/claude-usage.js";
@@ -376,6 +377,7 @@ export function suspendPage() {
   resetClaudeUsage();
   resetComposerMetrics();
   setPageLeaving(true);
+  if (typeof cancelAllQuestionAutoAdvance === "function") cancelAllQuestionAutoAdvance();
   if (typeof notifySidePanesVisibilityChanged === "function") notifySidePanesVisibilityChanged(false);
   stopClientUnreadBadgePolling(true);
   retireForegroundReads();

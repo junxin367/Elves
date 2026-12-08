@@ -47,7 +47,8 @@ export function isThreadReleasableElsewhere(thread, currentSession) {
     && !currentSession?.readOnly
     && thread?.viewKind !== "subagent"
     && thread?.sideThreadClosed !== true
-    && thread?.sideThreadExpired !== true;
+    && thread?.sideThreadExpired !== true
+    && !(thread?.ephemeral !== false && thread?.sideIdleReleased === true);
 }
 
 // 用户要求提示里能看出是什么在占用：只按服务端核对出的进程类型和 PID 描述，不含命令行、目录或环境。

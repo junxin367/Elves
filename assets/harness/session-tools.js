@@ -938,6 +938,7 @@ export function mountSessionTools(options) {
     // 按会话类型和 ID 复用已有标签，不切换主会话、不重载或重发，手机和 Android 继续走整页。
     const title = kind === "subagent" ? item.name || item.title || "子智能体" : item.title || item.name || "侧边会话";
     openTab({ kind, threadId: item.id, title: String(title),
+      ...(typeof item.ephemeral === "boolean" ? { ephemeral: item.ephemeral } : {}),
       unread: item.hasUnreadTurn === true || item.unread === true,
       running: item.running === true || kind === "subagent" && item.status === "active",
       displayStatus: sessionStatusPresentation(item),
@@ -955,8 +956,8 @@ export function mountSessionTools(options) {
     return {
       isVisible: () => !disposed && currentContext === context && context.key === identity()
         && desktop() && context.expanded,
-      update(unknown) {
-        if (tabs.get(record.key) === record) record.renderer.update(unknown);
+      update(unknown, detail = {}) {
+        if (tabs.get(record.key) === record) record.renderer.update(unknown, detail);
       },
       close() {
         if (tabs.get(record.key) === record) closeTab(record.key, false, context);
@@ -1173,12 +1174,35 @@ function mountWorkspaceSideCreation(workspace) {
   const status = node("div", "side-creation-status");
   status.setAttribute("role", "status");
   const spinner = node("span", "spinner"), message = node("p", "", "正在创建侧边会话…");
-  status.append(spinner, message); workspace.append(status);
+  let clearAction = null;
+  const clearBtn = typeof createButton === "function"
+    ? createButton({
+      label: "已核对，解除锁定",
+      ariaLabel: "确认已核对关联会话列表并解除新建锁定",
+      variant: "secondary",
+      size: "sm",
+      onClick: () => clearAction?.()
+    })
+    : (() => {
+      const btn = node("button", "ghost-button", "已核对，解除锁定");
+      btn.type = "button";
+      btn.setAttribute("aria-label", "确认已核对关联会话列表并解除新建锁定");
+      btn.onclick = () => clearAction?.();
+      return btn;
+    })();
+  clearBtn.hidden = true;
+  status.append(spinner, message, clearBtn); workspace.append(status);
   return {
     open() {},
-    update(unknown) {
-      message.textContent = unknown ? "正在确认创建结果，可继续使用主会话。" : "正在创建侧边会话…";
+    update(unknown, detail = {}) {
+      const customMessage = typeof detail?.message === "string" ? detail.message.trim() : "";
+      message.textContent = unknown
+        ? (customMessage || "正在确认创建结果，可继续使用主会话。")
+        : "正在创建侧边会话…";
       spinner.hidden = unknown;
+      clearAction = unknown && detail?.terminalUnknown === true && typeof detail?.onConfirmClear === "function"
+        ? detail.onConfirmClear : null;
+      clearBtn.hidden = !clearAction;
     },
     dispose() { status.remove(); }
   };

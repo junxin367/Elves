@@ -68,6 +68,8 @@ windows = { version = "0.58", features = [
   # 内存观测读取本进程工作集与私有内存（GetProcessMemoryInfo），见 src/memory_report.rs。
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",
+  # Antigravity 共享 ACP 进程池下用于本机 PID 级精确文件句柄占用判定（RmGetList），见 src/antigravity/local_store.rs。
+  "Win32_System_RestartManager",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",

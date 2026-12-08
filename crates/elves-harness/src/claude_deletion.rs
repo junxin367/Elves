@@ -104,6 +104,10 @@ impl Claude {
             plan,
             environment: serde_json::to_value(&c.config)?,
             payload_hash: crate::hash(&json!(["deleteThread", payload]).to_string()),
+            deferred_at_ms: None,
+            deferred_blocked_logged: false,
+            root_native_ids: Vec::new(),
+            deferred_step_counts: std::collections::BTreeMap::new(),
         };
         Ok(permanent::run(self.as_ref(), record, authorization)
             .await?

@@ -110,6 +110,9 @@ export function confirmSendDisplay(payload, result, { steering = false, paneTurn
       id: `remote-confirmed-input:${record.clientId}`, type: "userMessage", clientId: record.clientId,
       // 成功回执可展示正文，但该投影仍不能作为原生回执核对或已发送消息编辑的依据。
       remotePendingInput: true, remoteConfirmedInput: true, remoteDirectSend: true,
+      // 若后端按双层引导模型返回待生效态（pendingSteering），临时投影同步带上该标记，
+      // 避免 HTTP 回执早于 SSE item/updated 到达时气泡先插在上方再跳到底部。
+      ...(result?.pendingSteering === true ? { pendingSteering: true } : {}),
       ...(quotedReferences?.length ? { quotedReferences, quotePromptText: payload.prompt || "" } : {}),
       content: [
         ...(payload.prompt ? [{ type: "text", text: payload.prompt }] : []),
