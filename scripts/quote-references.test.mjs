@@ -1976,3 +1976,172 @@ test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致且最�
   assert.doesNotMatch(css, /@media\(pointer:coarse\),\(max-width:760px\)\{[\s\S]*?\.message-quotes-bar\{max-width:100%\}/);
   assert.match(renderSrc, /const hasPath = Boolean\(quote\.path\);\s*const preview = hasPath \? "" : quotePreviewText\(quote\);/);
 });
+
+test("[OPT-011 真实无头 Chromium 焦点回归] 划词引用后先清旧选区再聚焦 ProseMirror，焦点与可见光标同步返回编辑区且立即可输入", async t => {
+  const chromeExe = await findChromiumExecutable();
+  if (!chromeExe) {
+    t.skip("本机未检测到 Chrome/Edge/Playwright Chromium，跳过无头浏览器焦点回归");
+    return;
+  }
+  const { server, baseUrl } = await startHarnessStaticServer();
+  const userDataDir = await mkdtemp(path.join(os.tmpdir(), "elves-quote-focus-e2e-"));
+  const chrome = spawnHidden(chromeExe, [
+    "--headless=new",
+    "--disable-gpu",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${userDataDir}`,
+    "--window-size=1280,900",
+    "about:blank"
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+
+  const wsUrl = await new Promise((resolve, reject) => {
+    let stderr = "";
+    const timer = setTimeout(() => reject(new Error(`等待 Chrome DevTools 超时: ${stderr}`)), 12000);
+    chrome.stderr.on("data", chunk => {
+      stderr += String(chunk);
+      const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
+    });
+    chrome.once("exit", code => {
+      clearTimeout(timer);
+      reject(new Error(`Chrome 提前退出 code=${code}: ${stderr}`));
+    });
+  });
+
+  const listRes = await fetch(wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list"));
+  const targets = await listRes.json();
+  const page = targets.find(entry => entry.type === "page");
+  const cdp = new CdpClient(page.webSocketDebuggerUrl);
+
+  try {
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.navigate", { url: `${baseUrl}/__quote-fixture.html` });
+    await new Promise(r => setTimeout(r, 200));
+
+    const setup = await cdp.eval(`(async () => {
+      const registry = await import("/core/pane-registry.js");
+      const pmPrompt = await import("/features/composer/prosemirror-prompt.js");
+      const promptEditor = await import("/features/composer/prompt-editor.js");
+      const model = await import("/features/quotes/model.js");
+      const render = await import("/features/quotes/render.js");
+      const toolbar = await import("/features/quotes/toolbar.js");
+
+      const promptEl = document.getElementById("main-prompt");
+      const quotesBar = document.getElementById("main-quotes");
+      const messagesEl = document.getElementById("main-messages");
+      const aiArticle = document.createElement("article");
+      aiArticle.className = "message agent-message";
+      aiArticle.dataset.itemId = "ai-focus-1";
+      aiArticle.innerHTML = '<div class="markdown"><p id="ai-focus-p">一段用于验证划词引用后自动聚焦编辑区的正文</p></div>';
+      messagesEl.append(aiArticle);
+
+      const ctrl = pmPrompt.mountProseMirrorPrompt(promptEl, {
+        isReadOnly: () => false,
+        allowSkills: () => true,
+        allowedSkillBackend: () => "codex"
+      });
+      const state = { quotedReferences: [] };
+      const mainPane = {
+        id: "main-pane",
+        mode: "main",
+        visible: true,
+        disposed: false,
+        threadId: "t-main",
+        capabilities: { writable: true },
+        root: document.querySelector('[data-pane-id="main-pane"]'),
+        refs: { prompt: promptEl, quotesBar, messages: messagesEl },
+        composer: {
+          state,
+          canAddQuote: () => true,
+          focusAfterQuote() {
+            const ok = promptEditor.focusPromptEditor(promptEl, { intent: "user-edit", requireFocusGuard: false });
+            if (ok) registry.setFocusedConversationPane(mainPane);
+            return ok;
+          },
+          addQuote(raw, { focus = true } = {}) {
+            const res = model.addQuoteToList(state.quotedReferences, raw);
+            if (!res.ok) return res;
+            state.quotedReferences = res.quotes;
+            render.renderComposerQuotesBar(quotesBar, state.quotedReferences, { ownerPaneId: mainPane.id, pane: mainPane });
+            if (focus) mainPane.composer.focusAfterQuote();
+            return res;
+          }
+        }
+      };
+      registry.registerMainConversationPane(mainPane);
+      toolbar.installQuoteSelectionController();
+
+      window.__focusInspect = () => {
+        const sel = window.getSelection();
+        return {
+          activeIsPrompt: document.activeElement === promptEl,
+          pmHasFocus: ctrl.view.hasFocus(),
+          rangeCount: sel ? sel.rangeCount : 0,
+          anchorInPrompt: Boolean(sel?.anchorNode && promptEl.contains(sel.anchorNode)),
+          isCollapsed: sel ? sel.isCollapsed : false,
+          quoteCount: state.quotedReferences.length,
+          text: promptEl.textContent
+        };
+      };
+      window.__triggerZombieAndRecover = () => {
+        window.getSelection()?.removeAllRanges?.();
+        const before = window.__focusInspect();
+        promptEditor.focusPromptEditor(promptEl, { intent: "user-edit", requireFocusGuard: false });
+        const after = window.__focusInspect();
+        return { before, after };
+      };
+
+      const p = document.getElementById("ai-focus-p");
+      const r = document.createRange();
+      r.setStart(p.firstChild, 0);
+      r.setEnd(p.firstChild, 10);
+      const s = window.getSelection();
+      s.removeAllRanges();
+      s.addRange(r);
+      document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, pointerType: "mouse" }));
+      await new Promise(res => setTimeout(res, 60));
+      const btn = document.querySelector(".quote-toolbar-btn.is-primary");
+      const rect = btn?.getBoundingClientRect();
+      return rect ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null;
+    })()`);
+
+    assert.ok(setup, "划词后应展示浮动工具条引用按钮");
+    // 用真实鼠标点击浮动工具条「引用」按钮
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: setup.x, y: setup.y, button: "none" });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: setup.x, y: setup.y, button: "left", clickCount: 1 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: setup.x, y: setup.y, button: "left", clickCount: 1 });
+    await new Promise(r => setTimeout(r, 80));
+
+    const afterQuote = await cdp.eval("window.__focusInspect()");
+    assert.equal(afterQuote.quoteCount, 1, "引用应已加入编辑框");
+    assert.equal(afterQuote.activeIsPrompt, true, "引用完成后焦点必须自动回到编辑区");
+    assert.equal(afterQuote.pmHasFocus, true, "ProseMirror 必须处于聚焦态");
+    assert.equal(afterQuote.rangeCount, 1, "引用完成后 DOM Selection 必须保持有效光标，禁止被 clearBrowserSelection 抹为 0");
+    assert.equal(afterQuote.anchorInPrompt, true, "光标锚点必须落在编辑框内部");
+
+    // 无需点击编辑框，直接敲键应立即输入文字
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", text: "A", key: "A", unmodifiedText: "A" });
+    await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "A" });
+    await new Promise(r => setTimeout(r, 50));
+    const afterTyping = await cdp.eval("window.__focusInspect()");
+    assert.equal(afterTyping.text, "A", "引用完成后无需再点任何区域即可直接打字");
+
+    // 即使外部意外清空选区制造僵尸焦点，focusPromptEditor 也必须同步恢复 ProseMirror 光标
+    const recovery = await cdp.eval("window.__triggerZombieAndRecover()");
+    assert.equal(recovery.before.rangeCount, 0);
+    assert.equal(recovery.after.rangeCount, 1, "focusPromptEditor 必须修复僵尸焦点并恢复 DOM 光标");
+    assert.equal(recovery.after.anchorInPrompt, true);
+    assert.deepEqual(cdp.exceptions, [], `执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
+  } finally {
+    await cdp.close();
+    try { chrome.kill(); } catch {}
+    server.close();
+    await rm(userDataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

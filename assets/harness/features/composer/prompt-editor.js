@@ -726,6 +726,20 @@ export function focusPromptEditor(prompt = getMainPaneRef("prompt"), {
   } else if (selectEnd) {
     const len = (typeof prompt.value === "string" ? prompt.value : promptPlainText(prompt)).length;
     setPromptSelection(prompt, len, len, true);
+  } else if (typeof getPromptPmView === "function" && typeof document !== "undefined" && document.activeElement === prompt) {
+    // 用户要求（2026-12-08）：引用或其他主动交互将焦点返回编辑区后，光标必须立即可见可用；
+    // ProseMirror 的原生 focus 监听仅在 !view.focused 时异步等待 20ms 才尝试同步 DOM 选区，
+    // 当浏览器选区被清空（rangeCount === 0）或仍停在编辑框外部（如刚划词的只读正文区）时，
+    // 裸 prompt.focus() 会造成“activeElement 停在编辑框但无闪烁光标”的僵尸焦点态。
+    // 此处检测到 DOM 光标未落入编辑框内部时，立即经 ProseMirror view.focus() 同步内部选区到 DOM。
+    const ctrl = getPromptPmView(prompt);
+    const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+    const hasDomCaretInside = Boolean(
+      sel && sel.rangeCount > 0 && sel.anchorNode && prompt.contains?.(sel.anchorNode)
+    );
+    if (ctrl && !ctrl.view?.isDestroyed && !hasDomCaretInside) {
+      if (typeof ctrl.view.focus === "function") ctrl.view.focus();
+    }
   }
   if (resize) resizeEditorInput(prompt, { followEnd: true });
   return true;

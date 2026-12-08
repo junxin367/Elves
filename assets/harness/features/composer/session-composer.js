@@ -1022,6 +1022,28 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       ".composer-add-button, .permission-button, .prompt-optimize-button, .context-info, .fast-button, .model-button, .send-button, .composer-popover, .composer-attachments, .composer-context-bar"
     ));
     expandComposerFromApproval(event.target, { focusPrompt: !isControlBtn });
+    // 用户要求（2026-12-08）：点击编辑区卡片非控件空白留白处直接恢复编辑框焦点与可见光标，
+    // 点击编辑框自身时若浏览器处于“activeElement 已在编辑框但 rangeCount === 0”的异常无光标态，下一帧兜底同步 ProseMirror 光标。
+    if (!isPromptReadOnly() && !prompt.disabled && !isControlBtn) {
+      const target = event.target;
+      const clickedInsidePrompt = target === prompt || Boolean(prompt.contains?.(target));
+      if (!clickedInsidePrompt && !target?.closest?.("button, a, input, select, textarea, [role='button'], [role='menuitem'], [role='option'], .composer-toolbar")) {
+        event.preventDefault();
+        focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
+        if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(pane);
+      } else if (clickedInsidePrompt && document.activeElement === prompt) {
+        const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+        if (!sel || sel.rangeCount === 0 || !sel.anchorNode || !prompt.contains?.(sel.anchorNode)) {
+          requestAnimationFrame(() => {
+            if (disposed || isPromptReadOnly() || prompt.disabled || document.activeElement !== prompt) return;
+            const liveSel = typeof window !== "undefined" ? window.getSelection?.() : null;
+            if (!liveSel || liveSel.rangeCount === 0 || !liveSel.anchorNode || !prompt.contains?.(liveSel.anchorNode)) {
+              focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
+            }
+          });
+        }
+      }
+    }
   }, { signal: lifecycleAbort.signal });
 
   form.addEventListener("focusin", event => {
@@ -1146,8 +1168,11 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     });
   }
 
+  // 用户要求（2026-12-08）：引用信息（划词引用、右键选区引用、文件/目录提及引用及手机全屏返回会话）完成后，
+  // 自动展开折叠输入区（与审批紧凑态）并将焦点与可见闪烁光标同步返回编辑区。
   function focusAfterQuote({ expandApproval = true } = {}) {
     if (disposed || !pane.visible || isPromptReadOnly()) return false;
+    composerScroll?.expand?.();
     if (expandApproval && hasActiveApprovalRequests(approvalArea)) {
       expandComposerForApprovalEditing(approvalArea);
     }

@@ -165,14 +165,21 @@ export function notifyQuoteAdded(targetPane, { inMobileFullScreen = false } = {}
 
 export function applyCandidateQuote(candidate = currentCandidate) {
   if (!candidate?.quote || !candidate?.targetPane?.composer?.addQuote) return false;
-  const result = candidate.targetPane.composer.addQuote(candidate.quote, {
-    focus: !candidate.inMobileFullScreen,
-    expandApproval: !candidate.inMobileFullScreen
-  });
+  const shouldFocus = !candidate.inMobileFullScreen;
+  // 用户要求（2026-12-08）：引用完成后焦点自动返回编辑区且光标立即可见可用。
+  // 必须先收起选区浮层、清空原只读区/消息区浏览器选区并展开折叠输入区，再执行 addQuote 聚焦编辑框；
+  // 防止先 prompt.focus() 再 clearBrowserSelection() 把刚同步进 ProseMirror 的 DOM 光标一并抹掉，
+  // 陷入“document.activeElement === prompt 但 rangeCount === 0”的无光标僵尸焦点态。
+  currentCandidate = null;
   hideDesktopToolbar({ immediate: true });
   hideMobileSelectionBar();
   clearBrowserSelection();
-  currentCandidate = null;
+  if (shouldFocus) composerScroll?.expand?.();
+
+  const result = candidate.targetPane.composer.addQuote(candidate.quote, {
+    focus: shouldFocus,
+    expandApproval: shouldFocus
+  });
 
   if (!result?.ok) {
     if (result?.error) notice(result.error, !result.duplicate);
