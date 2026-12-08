@@ -100,7 +100,7 @@ export function mountSessionMenu({
     : typeof globalThis.ElvesAndroid?.postMessage === "function";
   // 与 session-tools.js 保持一致：Android 容器（含横屏/平板宽屏）无桌面标签栏，会话菜单按移动端模式展示。
   const desktop = () => !globalThis.matchMedia?.("(max-width: 760px)").matches && !androidContainer();
-  // 用户要求 PC 保持常驻展开；手机端从菜单进入子页面及返回同样保持展开，但点击主会话区域中菜单以外的位置应关闭。
+  // 用户要求 PC 保持常驻展开；手机端从菜单进入子页面及返回同样保持展开，但点击、滑动或滚动主会话区域中菜单以外的位置应关闭。
   const pinned = () => true;
 
   function listen(target, name, handler, options) {
@@ -1083,10 +1083,22 @@ export function mountSessionMenu({
       event.preventDefault(); event.stopPropagation(); document.activeElement.click();
     }
   }, true);
-  // 用户要求手机端打开会话菜单后，点击主会话区域中菜单以外的位置关闭会话菜单，
-  // 且不得影响从会话菜单进入子页面后返回时的原有行为；PC（含缩窄的 Windows 独立客户端）保持原固定展开行为。
+  // 用户要求（2026-12-09）：手机端打开会话菜单后，点击、滑动或滚动主会话区域中菜单以外的位置均关闭会话菜单，
+  // 且不得影响从会话菜单进入子页面后返回时的原有行为，也不得因流式自动滚动、长按、双指缩放或菜单内滚动误关；
+  // PC（含缩窄的 Windows 独立客户端）保持原固定展开行为。
   // 手机端判定与主导航一致：非独立客户端，且为 <=760px 窄屏、粗指针无悬停（兼顾手机横屏）或 Android 容器。
   let outsideDismiss = null;
+  let touchDismiss = null;
+  let outsideScrollDismissUntil = 0;
+  const resetOutsideDismiss = () => {
+    outsideDismiss = null;
+    touchDismiss = null;
+    outsideScrollDismissUntil = 0;
+  };
+  const dismissOutsideNow = () => {
+    resetOutsideDismiss();
+    close(false, true);
+  };
   const isMobileOutsideDismiss = () => {
     if (typeof globalThis.__ELVES_CLIENT__?.open === "function") return false;
     const android = typeof isAndroidContainer === "function"
@@ -1121,10 +1133,13 @@ export function mountSessionMenu({
     const primary = event.isPrimary !== false && (event.button == null || event.button === 0);
     if (outsideDismiss && !outsideDismiss.completedAt && outsideDismiss.pointerId !== event.pointerId) {
       outsideDismiss.eligible = false;
+      outsideScrollDismissUntil = 0;
     } else {
-      // 按下时即判定是否属于主会话区菜单外轻点，避免长按、滑屏、双指缩放、点击入口或子页返回触发误关。
+      // 按下时记录是否属于主会话区菜单外单指交互，供轻点或滑动（>10px / 触发原生滚动）关闭菜单，同时排除长按、右键与双指手势。
+      outsideScrollDismissUntil = 0;
       outsideDismiss = {
         pointerId: event.pointerId,
+        startTarget: event.target,
         x: Number(event.clientX) || 0,
         y: Number(event.clientY) || 0,
         startedAt: Date.now(),
@@ -1135,30 +1150,75 @@ export function mountSessionMenu({
     if (opened && !actionMenu.hidden && !actionMenu.contains(event.target)) hideContext();
   }, true);
   listen(window, "pointermove", event => {
-    if (outsideDismiss && outsideDismiss.pointerId === event.pointerId
+    if (outsideDismiss && outsideDismiss.pointerId === event.pointerId && outsideDismiss.eligible
         && Math.hypot((Number(event.clientX) || 0) - outsideDismiss.x, (Number(event.clientY) || 0) - outsideDismiss.y) > 10) {
-      outsideDismiss.eligible = false;
+      // 手机端在主会话菜单外拖动/滑屏超过 10px 时立即关闭会话菜单，不拦截原滑动手势且不抢回焦点。
+      // 校验起始目标（startTarget），避免手指从下方主会话区上滑经过菜单浮层时漏判。
+      if (canDismissOutside(outsideDismiss.startTarget)) {
+        dismissOutsideNow();
+      } else {
+        outsideDismiss.eligible = false;
+      }
     }
     if (press && event.pointerId === press.pointerId && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) {
       cancelPress({ suppress: true, blockContext: true });
     }
   }, true);
+  listen(window, "touchstart", event => {
+    const touches = event.touches;
+    if (!touches || touches.length !== 1) {
+      touchDismiss = null;
+      outsideScrollDismissUntil = 0;
+      if (outsideDismiss) outsideDismiss.eligible = false;
+      return;
+    }
+    const touch = touches[0];
+    touchDismiss = {
+      startTarget: event.target,
+      x: Number(touch?.clientX) || 0,
+      y: Number(touch?.clientY) || 0,
+      eligible: canDismissOutside(event.target),
+    };
+  }, { capture: true, passive: true });
+  listen(window, "touchmove", event => {
+    const touches = event.touches;
+    if (!touchDismiss || !touches || touches.length !== 1) {
+      touchDismiss = null;
+      return;
+    }
+    const touch = touches[0];
+    if (touchDismiss.eligible
+        && Math.hypot((Number(touch?.clientX) || 0) - touchDismiss.x, (Number(touch?.clientY) || 0) - touchDismiss.y) > 10) {
+      if (canDismissOutside(touchDismiss.startTarget)) {
+        dismissOutsideNow();
+      } else {
+        touchDismiss.eligible = false;
+      }
+    }
+  }, { capture: true, passive: true });
+  const clearTouchDismiss = () => { touchDismiss = null; };
+  listen(window, "touchend", clearTouchDismiss, { capture: true, passive: true });
+  listen(window, "touchcancel", clearTouchDismiss, { capture: true, passive: true });
   const finishPress = event => {
     if (outsideDismiss && outsideDismiss.pointerId === event.pointerId) {
       const current = outsideDismiss;
       const moved = Math.hypot((Number(event.clientX) || 0) - current.x, (Number(event.clientY) || 0) - current.y) > 10;
-      if (event.type === "pointercancel" || moved || Date.now() - current.startedAt >= 500) {
-        current.eligible = false;
-      }
-      if (event.type === "pointerup" && current.eligible && canDismissOutside(event.target)) {
-        // 触控轻点在 pointerup 立即关闭（兼顾 iOS Safari 点击普通空白区不派发 click 的行为），
-        // 不拦截原事件且不将焦点抢回菜单入口，避免打断主会话输入框或按钮操作。
-        outsideDismiss = null;
-        close(false, true);
-      } else if (event.type === "pointercancel") {
+      if (event.type === "pointercancel") {
+        // Android WebView / iOS Safari 启动原生触控滚动时会派发 pointercancel；
+        // 保留短暂滚动归属窗口，确保紧随其后的主会话 scroll 事件能识别为本次用户滑动并关闭菜单，同时避免流式自动滚动误关。
+        outsideScrollDismissUntil = current.eligible ? Date.now() + 600 : 0;
         outsideDismiss = null;
       } else {
-        current.completedAt = Date.now();
+        if (moved || Date.now() - current.startedAt >= 500) {
+          current.eligible = false;
+        }
+        if (event.type === "pointerup" && current.eligible && canDismissOutside(event.target)) {
+          // 触控轻点在 pointerup 立即关闭（兼顾 iOS Safari 点击普通空白区不派发 click 的行为），
+          // 不拦截原事件且不将焦点抢回菜单入口，避免打断主会话输入框或按钮操作。
+          dismissOutsideNow();
+        } else {
+          current.completedAt = Date.now();
+        }
       }
     }
     if (!press || event.pointerId !== press.pointerId) return;
@@ -1169,6 +1229,8 @@ export function mountSessionMenu({
   listen(window, "pointercancel", finishPress, true);
   listen(window, "contextmenu", () => {
     if (outsideDismiss) outsideDismiss.eligible = false;
+    if (touchDismiss) touchDismiss.eligible = false;
+    outsideScrollDismissUntil = 0;
   }, true);
   listen(window, "click", event => {
     if (suppressedClick) {
@@ -1176,18 +1238,32 @@ export function mountSessionMenu({
       if (Date.now() > suppressed.until) { suppressedClick = null; }
       else if (suppressed.button.contains(event.target)) {
         suppressedClick = null; event.preventDefault(); event.stopImmediatePropagation();
-        outsideDismiss = null;
+        resetOutsideDismiss();
         return;
       }
     }
     const pointer = outsideDismiss;
     outsideDismiss = null;
     if (pointer && !pointer.eligible && (!pointer.completedAt || Date.now() - pointer.completedAt < 1000)) return;
-    if (canDismissOutside(event.target)) close(false, true);
+    if (canDismissOutside(event.target)) dismissOutsideNow();
   }, true);
+  listen(window, "wheel", event => {
+    if (canDismissOutside(event.target)) {
+      dismissOutsideNow();
+    }
+  }, { capture: true, passive: true });
   listen(window, "scroll", event => {
-    if (outsideDismiss) outsideDismiss.eligible = false;
+    const userScrollingConversation = Boolean(
+      outsideDismiss?.eligible
+      || touchDismiss?.eligible
+      || (outsideScrollDismissUntil && Date.now() <= outsideScrollDismissUntil)
+    );
     cancelPress({ suppress: true, blockContext: true });
+    if (userScrollingConversation && canDismissOutside(event.target)) {
+      dismissOutsideNow();
+      return;
+    }
+    if (outsideDismiss) outsideDismiss.eligible = false;
     if (opened && !layer.contains(event.target)) fit();
   }, true);
   listen(window, "resize", () => {
@@ -1199,7 +1275,7 @@ export function mountSessionMenu({
     listen(window.visualViewport, "resize", fit); listen(window.visualViewport, "scroll", fit);
   }
   listen(window, "blur", () => {
-    outsideDismiss = null;
+    resetOutsideDismiss();
     cancelPress({ suppress: true, blockContext: true });
   });
   listen(document, "visibilitychange", () => {

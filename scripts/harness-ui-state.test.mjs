@@ -7339,10 +7339,10 @@ test("手机和 PC 会话菜单的普通操作保持展开，图标切换及生�
   }
 });
 
-test("PC 保持点击正文不关会话菜单，手机端点击主会话菜单外关闭且不影响子页进入与返回", () => {
+test("PC 保持点击与滚动正文不关会话菜单，手机端点击、滑动或滚动主会话菜单外关闭且不影响子页进入与返回", () => {
   const outsideSlice = sessionMenuSource.slice(
     sessionMenuSource.indexOf("  let outsideDismiss = null;"),
-    sessionMenuSource.indexOf('  listen(window, "scroll"')
+    sessionMenuSource.indexOf('  listen(window, "resize"')
   );
   function makeTarget(id, { inConversation = false, inLayer = false, inTrigger = false,
       selectorMatches = [], nodeType = 1, parentElement = null } = {}) {
@@ -7383,7 +7383,7 @@ test("PC 保持点击正文不关会话菜单，手机端点击主会话菜单�
         querySelector: selector => dialogOpen && selector === "dialog[open]" ? {} : null,
       },
       Date: { now: () => now },
-      cancelPress() {}, hideContext() {},
+      cancelPress() {}, hideContext() {}, fit() {},
       actionMenu: { hidden: true, contains: () => false },
       listen(_target, type, handler) {
         if (!handlers.has(type)) handlers.set(type, []);
@@ -7467,14 +7467,48 @@ test("PC 保持点击正文不关会话菜单，手机端点击主会话菜单�
     assert.equal(h.closed, false, `场景不应误关会话菜单: ${label}`);
   }
 
-  // 4) 手机端滑屏拖动、长按、右键、双指缩放不误关会话菜单（包括其后可能派发的 click）。
+  // 4) 手机端滑屏拖动、触控滚动（含 pointercancel 后紧随 scroll 与 touchmove）及滚轮滚动主会话均应关闭会话菜单；
+  //    但流式自动滚动、菜单内滚动、PC 端滚动、长按、右键、双指缩放仍不得误关。
   {
     const drag = createHarness({ desktop: false });
     drag.fire("pointerdown", { target: bodyNode, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
     drag.fire("pointermove", { target: bodyNode, pointerId: 1, clientX: 40, clientY: 140 });
-    drag.fire("pointerup", { target: bodyNode, pointerId: 1, clientX: 40, clientY: 140 });
-    drag.fire("click", { target: bodyNode });
-    assert.equal(drag.closed, false, "上下滑动消息区不得误关会话菜单");
+    assert.equal(drag.closed, true, "手机端上下滑动主会话区应关闭会话菜单");
+    assert.equal(drag.restoredFocus, false, "滑动关闭不得抢回菜单焦点");
+
+    const touchSwipe = createHarness({ desktop: true, android: true });
+    touchSwipe.fire("touchstart", { target: bodyNode, touches: [{ clientX: 40, clientY: 180 }] });
+    touchSwipe.fire("touchmove", { target: bodyNode, touches: [{ clientX: 40, clientY: 120 }] });
+    assert.equal(touchSwipe.closed, true, "Android 触控滑屏主会话区应关闭会话菜单");
+
+    const nativeScroll = createHarness({ desktop: true, android: true });
+    nativeScroll.fire("pointerdown", { target: bodyNode, pointerId: 1, button: 0, clientX: 40, clientY: 200 });
+    nativeScroll.fire("pointercancel", { target: bodyNode, pointerId: 1, clientX: 40, clientY: 204 });
+    nativeScroll.fire("scroll", { target: bodyNode });
+    assert.equal(nativeScroll.closed, true, "原生触控滚动接管（pointercancel + scroll）应关闭会话菜单");
+
+    const wheelScroll = createHarness({ desktop: false });
+    wheelScroll.fire("wheel", { target: bodyNode });
+    assert.equal(wheelScroll.closed, true, "窄屏网页滚轮滚动主会话应关闭会话菜单");
+
+    const autoScroll = createHarness({ desktop: false });
+    autoScroll.fire("scroll", { target: bodyNode });
+    assert.equal(autoScroll.closed, false, "流式输出触发的非用户主动 scroll 不得误关会话菜单");
+
+    const menuScroll = createHarness({ desktop: false });
+    menuScroll.fire("pointerdown", { target: menuNode, pointerId: 1, button: 0, clientX: 200, clientY: 120 });
+    menuScroll.fire("pointermove", { target: menuNode, pointerId: 1, clientX: 200, clientY: 170 });
+    menuScroll.fire("scroll", { target: menuNode });
+    menuScroll.fire("wheel", { target: menuNode });
+    assert.equal(menuScroll.closed, false, "菜单内部滑动/滚动不得关闭会话菜单");
+
+    for (const scenario of [{ desktop: true }, { desktop: false, elvesClient: true }]) {
+      const pcDrag = createHarness(scenario);
+      pcDrag.fire("pointerdown", { target: bodyNode, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
+      pcDrag.fire("pointermove", { target: bodyNode, pointerId: 1, clientX: 40, clientY: 160 });
+      pcDrag.fire("wheel", { target: bodyNode });
+      assert.equal(pcDrag.closed, false, `PC/独立客户端滑动或滚动不得关闭: ${JSON.stringify(scenario)}`);
+    }
 
     const longPress = createHarness({ desktop: false });
     longPress.fire("pointerdown", { target: bodyNode, pointerId: 1, button: 0, clientX: 40, clientY: 100 });
@@ -7493,7 +7527,8 @@ test("PC 保持点击正文不关会话菜单，手机端点击主会话菜单�
     const pinch = createHarness({ desktop: false });
     pinch.fire("pointerdown", { target: bodyNode, pointerId: 1, isPrimary: true, button: 0, clientX: 40, clientY: 100 });
     pinch.fire("pointerdown", { target: bodyNode, pointerId: 2, isPrimary: false, button: 0, clientX: 120, clientY: 100 });
-    pinch.fire("pointerup", { target: bodyNode, pointerId: 1, isPrimary: true, button: 0, clientX: 40, clientY: 100 });
+    pinch.fire("pointermove", { target: bodyNode, pointerId: 1, clientX: 20, clientY: 100 });
+    pinch.fire("pointerup", { target: bodyNode, pointerId: 1, isPrimary: true, button: 0, clientX: 20, clientY: 100 });
     pinch.fire("click", { target: bodyNode });
     assert.equal(pinch.closed, false, "双指手势不得误关会话菜单");
   }
