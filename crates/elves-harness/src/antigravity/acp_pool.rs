@@ -1043,6 +1043,24 @@ impl AcpPool {
         native_ids: &[String],
         for_deletion: bool,
     ) -> anyhow::Result<DeletionHostDisposition> {
+        self.close_hosts_for_native_if_idle_and_drain_busy(
+            instance_id,
+            native_ids,
+            for_deletion,
+            None,
+        )
+        .await
+    }
+
+    /// 与 `close_hosts_for_native_if_idle` 相同，并在 `drain_busy_reason` 非空时于同一把 `host.inner` 锁内
+    /// 将忙宿主原子置为 `Draining`，消除等待其他空闲宿主退出期间新会话抢占脏宿主或忙宿主变空后漏等退出的窗口。
+    pub(super) async fn close_hosts_for_native_if_idle_and_drain_busy(
+        self: &Arc<Self>,
+        instance_id: &str,
+        native_ids: &[String],
+        for_deletion: bool,
+        drain_busy_reason: Option<&'static str>,
+    ) -> anyhow::Result<DeletionHostDisposition> {
         // 阶段 1：先等待已在 Closing 中的旧宿主彻底 OS 退出（此阶段尚未把任何空闲宿主改写为 Closing，可安全早退）。
         let initial_closing: Vec<Arc<AcpHost>> = self
             .live_hosts_holding_any_native(instance_id, native_ids)
@@ -1068,25 +1086,48 @@ impl AcpPool {
             return Ok(DeletionHostDisposition::ReadyForSyncDelete);
         }
         let mut busy = Vec::new();
+        let mut drained_busy_log: Vec<(Arc<AcpHost>, &'static str)> = Vec::new();
         let mut newly_closing = Vec::new();
         let mut marked_idle = Vec::new();
         for host in matched {
-            let action = {
+            let (action, log_reason) = {
                 let mut g = host.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if g.state == HostState::Closing {
-                    0u8
+                    (0u8, None)
                 } else if g.attached.is_empty() && g.pending_slots == 0 {
                     g.state = HostState::Closing;
-                    1u8
+                    (1u8, None)
                 } else {
-                    2u8
+                    let log_reason = if let Some(reason) = drain_busy_reason {
+                        let was_active = g.state == HostState::Active;
+                        g.state = HostState::Draining;
+                        was_active.then_some(reason)
+                    } else {
+                        None
+                    };
+                    (2u8, log_reason)
                 }
             };
+            if let Some(reason) = log_reason {
+                drained_busy_log.push((host.clone(), reason));
+            }
             match action {
                 0 => newly_closing.push(host),
                 1 => marked_idle.push(host),
                 _ => busy.push(host),
             }
+        }
+        for (host, reason) in drained_busy_log {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "harness.antigravity_host_draining",
+                json!({
+                    "hostId": host.id,
+                    "instanceId": host.key.instance_id,
+                    "reason": reason,
+                    "activeSessions": host.active_session_count(),
+                    "loadedHistory": host.loaded_history_count(),
+                }),
+            );
         }
 
         let use_deletion_close = for_deletion && busy.is_empty();

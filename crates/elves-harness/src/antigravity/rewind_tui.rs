@@ -58,8 +58,21 @@ impl RewindOutcome {
     }
 }
 
-/// 记录 `/rewind` 分阶段脱敏诊断日志：仅允许实例 ID、会话 ID、阶段名、结果枚举、耗时、读线程处理方式与固定错误摘要，
-/// 严禁写入用户消息正文、`expected_text`、TUI 输出、statusLine JSON、邮箱或本机路径。
+/// `/rewind` 等待超时时的脱敏轮询诊断快照：仅记录布尔值与固定枚举，严禁携带正文或原始文本。
+#[derive(Default)]
+struct RewindPollDiag {
+    has_snapshot: bool,
+    is_fresh: Option<bool>,
+    agent_state: Option<&'static str>,
+    conversation_matches: Option<bool>,
+    conversation_empty: Option<bool>,
+    tool_confirmation_pending: Option<bool>,
+    picker_open: Option<bool>,
+    has_completed_prompt: Option<bool>,
+}
+
+/// 记录 `/rewind` 分阶段脱敏诊断日志：仅允许实例 ID、会话 ID、阶段名、结果枚举、耗时、读线程处理方式、固定错误摘要
+/// 及受限布尔/枚举轮询状态，严禁写入用户消息正文、`expected_text`、TUI 输出、statusLine JSON、邮箱或本机路径。
 #[allow(clippy::too_many_arguments)]
 fn log_rewind_event(
     config: &EnvConfig,
@@ -70,6 +83,7 @@ fn log_rewind_event(
     elapsed: Option<Duration>,
     reader_handling: Option<&'static str>,
     error_summary: Option<&'static str>,
+    poll_diag: Option<&RewindPollDiag>,
 ) {
     let mut detail = serde_json::Map::new();
     detail.insert("instanceId".into(), json!(config.instance_id()));
@@ -91,6 +105,30 @@ fn log_rewind_event(
     }
     if let Some(error_summary) = error_summary {
         detail.insert("errorSummary".into(), json!(error_summary));
+    }
+    if let Some(diag) = poll_diag {
+        detail.insert("hasSnapshot".into(), json!(diag.has_snapshot));
+        if let Some(is_fresh) = diag.is_fresh {
+            detail.insert("isFresh".into(), json!(is_fresh));
+        }
+        if let Some(agent_state) = diag.agent_state {
+            detail.insert("agentState".into(), json!(agent_state));
+        }
+        if let Some(matches) = diag.conversation_matches {
+            detail.insert("conversationMatches".into(), json!(matches));
+        }
+        if let Some(empty) = diag.conversation_empty {
+            detail.insert("conversationEmpty".into(), json!(empty));
+        }
+        if let Some(pending) = diag.tool_confirmation_pending {
+            detail.insert("toolConfirmationPending".into(), json!(pending));
+        }
+        if let Some(picker_open) = diag.picker_open {
+            detail.insert("pickerOpen".into(), json!(picker_open));
+        }
+        if let Some(prompt_ready) = diag.has_completed_prompt {
+            detail.insert("hasCompletedPrompt".into(), json!(prompt_ready));
+        }
     }
     let _ = crate::diagnostic_log::append_diagnostic_log("antigravity.rewind", Value::Object(detail));
 }
@@ -163,6 +201,7 @@ fn run_blocking(
                 Some(start_at.elapsed()),
                 None,
                 Some("启动 AGY /rewind 后台终端失败"),
+                None,
             );
             return Err(err);
         }
@@ -174,6 +213,7 @@ fn run_blocking(
         "pty_ready",
         Some("ready"),
         Some(start_at.elapsed()),
+        None,
         None,
         None,
     );
@@ -722,6 +762,27 @@ impl RewindTerminal {
         self.output.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
+    /// 触发一次无按键副作用的伪终端尺寸抖动（160 -> 159 -> 160），
+    /// 迫使 Windows ConPTY / 官方 TUI 退出差量缓存并全量重绘当前主输入区横线（`────`）。
+    fn trigger_redraw_resize(&self) {
+        let Some(master) = self.master.as_ref() else {
+            return;
+        };
+        let _ = master.resize(PtySize {
+            rows: 40,
+            cols: 159,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = master.resize(PtySize {
+            rows: 40,
+            cols: 160,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+    }
+
     fn wsl_directory(&self) -> String {
         wsl_temp_directory(self.directory.path()).unwrap_or_default()
     }
@@ -834,6 +895,18 @@ impl RewindTerminal {
         reader_handling: Option<&'static str>,
         error_summary: Option<&'static str>,
     ) {
+        self.log_phase_with_diag(phase, outcome, elapsed, reader_handling, error_summary, None);
+    }
+
+    fn log_phase_with_diag(
+        &self,
+        phase: &'static str,
+        outcome: Option<&'static str>,
+        elapsed: Option<Duration>,
+        reader_handling: Option<&'static str>,
+        error_summary: Option<&'static str>,
+        poll_diag: Option<&RewindPollDiag>,
+    ) {
         log_rewind_event(
             &self.config,
             &self.thread_id,
@@ -843,13 +916,15 @@ impl RewindTerminal {
             elapsed,
             reader_handling,
             error_summary,
+            poll_diag,
         );
     }
 
     fn execute(mut self, native_id: &str, expected_text: &str) -> anyhow::Result<RewindOutcome> {
         let execute_started = Instant::now();
         let expected_snippet = expected_rewind_snippet(expected_text);
-        // 阶段 1：等待目标会话恢复并进入空闲态；若首次在 TUI 打开该目录触发信任提示，按确认继续。
+        // 阶段 1：等待目标会话恢复并进入空闲可交互态（含带待审阅 Artifact 时的 `reviewing`）；
+        // 若首次在 TUI 打开该目录触发信任提示，按确认继续。
         let init_started = Instant::now();
         let init_deadline = init_started + INIT_TIMEOUT;
         let mut trust_confirmed = false;
@@ -878,11 +953,11 @@ impl RewindTerminal {
                 }
                 trust_confirmed = true;
             }
-            if let Some((value, _)) = self.snapshot() {
-                if value["agent_state"] == "idle"
-                    && value["conversation_id"].as_str() == Some(native_id)
-                {
-                    if value["tool_confirmation_pending"] == true {
+            let init_diag = if let Some((value, _)) = self.snapshot() {
+                let conv = value["conversation_id"].as_str().unwrap_or("");
+                let tool_pending = value["tool_confirmation_pending"] == true;
+                if is_rewind_ready_agent_state(&value) && conv == native_id {
+                    if tool_pending {
                         self.log_phase(
                             "init",
                             Some("failed"),
@@ -894,14 +969,27 @@ impl RewindTerminal {
                     }
                     break;
                 }
-            }
+                RewindPollDiag {
+                    has_snapshot: true,
+                    is_fresh: None,
+                    agent_state: Some(sanitized_agent_state(&value)),
+                    conversation_matches: Some(conv == native_id),
+                    conversation_empty: Some(conv.is_empty()),
+                    tool_confirmation_pending: Some(tool_pending),
+                    picker_open: None,
+                    has_completed_prompt: None,
+                }
+            } else {
+                RewindPollDiag::default()
+            };
             if Instant::now() >= init_deadline {
-                self.log_phase(
+                self.log_phase_with_diag(
                     "init",
                     Some("timeout"),
                     Some(init_started.elapsed()),
                     None,
                     Some("等待 Antigravity 会话就绪超时"),
+                    Some(&init_diag),
                 );
                 bail!("等待 Antigravity 会话就绪超时，未能执行 /rewind");
             }
@@ -1054,6 +1142,9 @@ impl RewindTerminal {
         let confirm_deadline = Instant::now() + CONFIRM_TIMEOUT;
         let settle_window = self.in_place_settle_window();
         let mut first_in_place_at: Option<Instant> = None;
+        let mut waiting_redraw_since: Option<Instant> = None;
+        let mut last_redraw_at: Option<Instant> = None;
+        let mut redraw_attempts: u8 = 0;
         let outcome = loop {
             // 回车确认后 `/rewind` 已不可逆，仅检查子进程是否异常退出，不再因偶发状态栏提示误中止。
             if let Err(err) = self.check_alive("确认 /rewind", false) {
@@ -1067,32 +1158,75 @@ impl RewindTerminal {
                 return Err(err);
             }
             let plain = self.plain_output();
-            if let Some((value, token)) = self.snapshot() {
+            let picker_open = is_rewind_picker_open(&plain);
+            let prompt_ready = !picker_open && is_rewind_completed_prompt(&plain);
+            let confirm_diag = if let Some((value, token)) = self.snapshot() {
                 let is_fresh = before_confirm
                     .as_ref()
                     .is_none_or(|prev| token.as_str() > prev.as_str());
-                if is_fresh && value["agent_state"] == "idle" {
-                    let conv = value["conversation_id"].as_str().unwrap_or("");
+                let conv = value["conversation_id"].as_str().unwrap_or("");
+                let tool_pending = value["tool_confirmation_pending"] == true;
+                if is_fresh && is_rewind_ready_agent_state(&value) && !tool_pending {
                     if conv.is_empty() {
                         break RewindOutcome::ClearedToNewSession;
                     }
-                    if conv == native_id && is_rewind_completed_prompt(&plain) {
+                    if conv == native_id && prompt_ready {
+                        waiting_redraw_since = None;
                         let started = *first_in_place_at.get_or_insert_with(Instant::now);
                         if started.elapsed() >= settle_window {
                             break RewindOutcome::RewoundInPlace;
                         }
                     } else {
                         first_in_place_at = None;
+                        // Windows ConPTY 差量刷新可能在回退首帧抑制未变化的 `────` 行，或将关闭前的面板残帧留在缓冲末尾：
+                        // 若已收到全新就绪快照但仍未识别出主输入区，先清空旧缓冲再触发无按键副作用的 resize 强制全量重绘。
+                        // 即使面板当时尚未关闭，重绘后的画面仍带底栏/光标标记，不会误判为回退完成。
+                        if conv == native_id {
+                            let wait_start = *waiting_redraw_since.get_or_insert_with(Instant::now);
+                            let can_retry = redraw_attempts < 3
+                                && wait_start.elapsed() >= Duration::from_millis(300)
+                                && last_redraw_at
+                                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(1500));
+                            if can_retry {
+                                self.clear_output();
+                                self.trigger_redraw_resize();
+                                last_redraw_at = Some(Instant::now());
+                                redraw_attempts += 1;
+                            }
+                        } else {
+                            waiting_redraw_since = None;
+                        }
                     }
+                } else {
+                    first_in_place_at = None;
+                    waiting_redraw_since = None;
                 }
-            }
+                RewindPollDiag {
+                    has_snapshot: true,
+                    is_fresh: Some(is_fresh),
+                    agent_state: Some(sanitized_agent_state(&value)),
+                    conversation_matches: Some(conv == native_id),
+                    conversation_empty: Some(conv.is_empty()),
+                    tool_confirmation_pending: Some(tool_pending),
+                    picker_open: Some(picker_open),
+                    has_completed_prompt: Some(prompt_ready),
+                }
+            } else {
+                RewindPollDiag {
+                    has_snapshot: false,
+                    picker_open: Some(picker_open),
+                    has_completed_prompt: Some(prompt_ready),
+                    ..RewindPollDiag::default()
+                }
+            };
             if Instant::now() >= confirm_deadline {
-                self.log_phase(
+                self.log_phase_with_diag(
                     "confirm",
                     Some("timeout"),
                     Some(confirm_started.elapsed()),
                     None,
                     Some("等待 Antigravity /rewind 完成确认超时"),
+                    Some(&confirm_diag),
                 );
                 bail!("等待 Antigravity /rewind 完成确认超时；请核对工作区文件与会话状态后再试");
             }
@@ -1324,21 +1458,78 @@ fn is_rewind_selection_moved_off_current(plain: &str, expected_snippet: &str) ->
     plain.contains('>') && compact != "elves-rewind"
 }
 
-fn is_rewind_completed_prompt(plain: &str) -> bool {
-    if is_rewind_picker_at_current(plain) {
-        return false;
+/// 判断官方 `agy` TUI `statusLine.agent_state` 是否处于可接收 `/rewind` 或已完成回退的空闲交互态：
+/// - `"idle"`：常规空闲态；
+/// - `"reviewing"`：当前会话末尾存在带 `requestFeedback: true` 的待审阅 Artifact
+///   （底部显示 `N artifact · /artifact to review`），实测此时主输入框已恢复可交互，并非执行中或工具确认阻塞。
+fn is_rewind_ready_agent_state(value: &Value) -> bool {
+    matches!(value["agent_state"].as_str(), Some("idle" | "reviewing"))
+}
+
+/// 将 `statusLine.agent_state` 规约为固定脱敏枚举，避免把未知或敏感原始字符串写入诊断日志。
+fn sanitized_agent_state(value: &Value) -> &'static str {
+    match value["agent_state"].as_str() {
+        Some("idle") => "idle",
+        Some("reviewing") => "reviewing",
+        Some("working") => "working",
+        Some("authenticating") => "authenticating",
+        Some("") | None => "missing",
+        Some(_) => "other",
     }
+}
+
+/// 检测 `/rewind` 选择面板是否仍处于打开状态（覆盖阶段 2 停留在 `>(current)` 与阶段 3 上移离 `(current)` 两种态）：
+/// 仅在面板底栏之后尚未重绘主输入区横线（`────`）时判定仍打开，避免历史消息正文提及 `Rewind Conversation` 引发误判。
+fn is_rewind_picker_open(plain: &str) -> bool {
     let compact = compact_text(plain);
-    if last_current_is_selected(&compact) {
+    let after_last_bar = compact
+        .rfind("────")
+        .map(|idx| &compact[idx + "────".len()..])
+        .unwrap_or(&compact);
+    if after_last_bar.contains("enterselect") && after_last_bar.contains("esccancel") {
+        return true;
+    }
+    if is_rewind_picker_at_current(plain) || last_current_is_selected(&compact) {
+        let after_current = compact
+            .rfind(">(current)")
+            .map(|idx| &compact[idx + ">(current)".len()..])
+            .unwrap_or("");
+        if !after_current.contains("────") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_rewind_completed_prompt(plain: &str) -> bool {
+    if is_rewind_picker_open(plain) {
         return false;
     }
-    // 回退完成后主界面必须重新绘制底部输入区横线分隔符（`────`），不再把零星 `>` 或状态栏输出误判为完成。
-    plain.contains("────")
+    // 回退完成后主界面必须重新绘制底部输入区横线分隔符（`────`），不再把零星 `>` 或状态栏输出误判为完成；
+    // 与 `is_rewind_picker_open` 保持一致使用 `compact_text`，兼容 ConPTY 光标定位在横线字符间插入的空白。
+    compact_text(plain).contains("────")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_idle_and_reviewing_as_rewind_ready_agent_states() {
+        assert!(is_rewind_ready_agent_state(&json!({ "agent_state": "idle" })));
+        assert!(is_rewind_ready_agent_state(&json!({ "agent_state": "reviewing" })));
+        assert!(!is_rewind_ready_agent_state(&json!({ "agent_state": "working" })));
+        assert!(!is_rewind_ready_agent_state(&json!({ "agent_state": "authenticating" })));
+        assert!(!is_rewind_ready_agent_state(&json!({})));
+
+        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "idle" })), "idle");
+        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "reviewing" })), "reviewing");
+        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "working" })), "working");
+        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "authenticating" })), "authenticating");
+        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "" })), "missing");
+        assert_eq!(sanitized_agent_state(&json!({})), "missing");
+        assert_eq!(sanitized_agent_state(&json!({ "agent_state": "unexpected_custom" })), "other");
+    }
 
     #[test]
     fn detects_real_agy_1_5_21_trust_prompt_and_rewind_picker_states() {
@@ -1361,8 +1552,23 @@ mod tests {
         // 仅有状态栏或零星 `>` 不得被误判为已完成回退。
         assert!(!is_rewind_completed_prompt("elves-rewind"));
         assert!(!is_rewind_completed_prompt("> "));
+        // 阶段 3 上移光标后，面板仍打开且顶部自带 `────` 分隔线时不得误判为回退完成。
+        let moved_up_picker = "────────────\n Rewind Conversation \n > Overwrite probe.txt (1m ago)\n   (current)\n Keyboard: ↑/↓ Navigate  enter Select  esc Cancel\nelves-rewind";
+        assert!(is_rewind_picker_open(moved_up_picker));
+        assert!(!is_rewind_completed_prompt(moved_up_picker));
+        // 历史对话正文包含 `Rewind Conversation` / `> (current)` 时，只要末尾已重绘主输入区横线与状态栏，应正常判为完成。
+        let history_mentions_picker_then_prompt = "Rewind Conversation > (current) enter Select esc Cancel\n────────────\n> Overwrite probe.txt with exact text v2\n────────────\nelves-rewind";
+        assert!(!is_rewind_picker_open(history_mentions_picker_then_prompt));
+        assert!(is_rewind_completed_prompt(history_mentions_picker_then_prompt));
         let after_enter = "────────────\n> Overwrite probe.txt with exact text v2\n────────────\nelves-rewind";
         assert!(is_rewind_completed_prompt(after_enter));
+        // ConPTY 光标定位可能在横线字符间插入空白，去空白后仍应准确识别完成态与未关闭面板。
+        let spaced_after_enter = "─ ─ ─ ─ ─ ─\n> Overwrite probe.txt\n─ ─ ─ ─ ─ ─\nelves-rewind";
+        assert!(!is_rewind_picker_open(spaced_after_enter));
+        assert!(is_rewind_completed_prompt(spaced_after_enter));
+        let spaced_picker = "─ ─ ─ ─\n Rewind Conversation \n > Overwrite probe.txt\n Keyboard: enter Select esc Cancel";
+        assert!(is_rewind_picker_open(spaced_picker));
+        assert!(!is_rewind_completed_prompt(spaced_picker));
     }
 
     #[test]

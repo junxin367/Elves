@@ -14487,6 +14487,11 @@ impl Antigravity {
             (inst_id, removed)
         };
         if let Some((rt, closing_lease)) = runtime {
+            // 先于 `session/close` 将该宿主标为 Draining，阻止同项目新会话趁维护关闭窗口抢占旧宿主；
+            // 此时目标会话仍在 `attached` 中且下方 `auto_close_draining == false`，不会抢先启动异步关闭。
+            if let Some(host) = rt.host.as_ref() {
+                self.acp_pool.drain_host(host, "maintenance_rewind");
+            }
             spawn_close_runtime_with_lease(
                 self.acp_pool.clone(),
                 rt,
@@ -14499,16 +14504,16 @@ impl Antigravity {
             .map_err(|err| error(503, format!("关闭空闲原生连接任务异常中断：{err}")))??;
         }
         // 共享宿主模式下：若握着目标会话 `.db` 句柄的宿主当前无其他活跃会话，则立刻优雅关闭释放句柄；
-        // 若同宿主仍有其他会话运行中，则将该宿主标为 Draining（零打断），后续 `/rewind` 经 PID 级豁免放行并在新一代宿主恢复。
-        if let acp_pool::DeletionHostDisposition::HeldByBusyHosts(busy) = self
+        // 若同宿主仍有其他会话运行中，则在同一把宿主锁内原子标为 Draining（零打断），后续 `/rewind` 经 PID 级豁免放行并在新一代宿主恢复。
+        let _ = self
             .acp_pool
-            .close_hosts_for_native_if_idle(&inst_id, &[expected_native_id.to_owned()], false)
-            .await?
-        {
-            for host in busy {
-                self.acp_pool.drain_host(&host, "maintenance_rewind");
-            }
-        }
+            .close_hosts_for_native_if_idle_and_drain_busy(
+                &inst_id,
+                &[expected_native_id.to_owned()],
+                false,
+                Some("maintenance_rewind"),
+            )
+            .await?;
         Ok(())
     }
 

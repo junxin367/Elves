@@ -321,8 +321,10 @@ fn probe_windows_db_handle_once(db_path: &Path) -> Option<LocalOccupancyHit> {
 }
 
 /// 对命中的 Windows `.db` 共享冲突做 PID 级豁免复核：
-/// 仅当 `exempt_pids` 非空、`RmGetList` 返回非空 PID 列表且全部 PID 均属于 `exempt_pids` 时才放行；
-/// 任何外部 PID、空列表或 API 失败均保持 `Some(hit)`（严格 Fail-Closed）。
+/// - 仅当 `exempt_pids` 非空、`RmGetList` 返回非空 PID 列表且全部 PID 均属于 `exempt_pids` 时直接放行；
+/// - 若 `RmGetList` 返回空列表（例如 `Draining` 共享宿主在两次调用之间刚完成退场释放句柄），立即复核一次
+///   `share_mode(0)` 独占探测：已可打开则放行，仍报 32/33 则维持 `Some(hit)`（严格 Fail-Closed）；
+/// - 任何外部 PID 或 API 失败均保持 `Some(hit)`（严格 Fail-Closed）。
 #[cfg(windows)]
 fn filter_windows_db_hit_with_exempt(
     db_path: &Path,
@@ -338,6 +340,7 @@ fn filter_windows_db_hit_with_exempt(
         {
             None
         }
+        Ok(holders) if holders.is_empty() => probe_windows_db_handle_once(db_path),
         _ => Some(hit),
     }
 }
