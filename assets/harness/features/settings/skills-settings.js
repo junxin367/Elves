@@ -1350,10 +1350,10 @@ export function mountSkillsSettings(host) {
     const activeCount = enabledCountForSkill(skill, currentInstances());
     const label = skill.name || skill.id;
     const desc = skill.isExternalLink
-      ? `「${label}」在 ~/.agents/skills/ 中为外部链接：将清理各在线实例的软链接并仅移除 ~/.agents/skills/ 中的该链接，不会删除外部原始目录。`
+      ? "仅移除此 Skill 的链接与实例引用，不会删除外部原始目录。"
       : activeCount > 0
-        ? `将同时清理各在线实例指向「${label}」的软链接，并从 ~/.agents/skills/ 永久删除唯一源目录（含全部附带文件），无法撤销。`
-        : `将从 ~/.agents/skills/ 永久删除「${label}」的唯一源目录（含全部附带文件），无法撤销。`;
+        ? "将永久删除源目录（含附带文件）并移除各实例引用，无法撤销。"
+        : "将永久删除此 Skill 源目录及附带文件，无法撤销。";
     const ok = await confirmAction(`删除 Skill「${label}」？`, desc, "删除", true);
     if (!ok || localState.disposed || currentScopeKey() !== expectedScope) return;
 

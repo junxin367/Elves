@@ -2216,7 +2216,7 @@ export function mountScheduledTasksPage(root) {
 
   async function deleteTask(task) {
     if (!task || task.status === "running") return;
-    if (!await confirmAction("删除定时任务", `将删除「${task.name}」，不会删除已经创建的会话。`, "删除", true)) return;
+    if (!await confirmAction("删除定时任务", `删除「${task.name}」？已创建的会话不受影响。`, "删除", true)) return;
     try {
       await scheduledAction("/api/action/deleteScheduledTask", { taskId: task.id });
       expandedPrompts.delete(task.id);

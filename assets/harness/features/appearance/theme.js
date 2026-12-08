@@ -849,6 +849,15 @@ export function appearanceThemeColors(theme, palette) {
       background: dark ? "#6bcba7" : "#138564"
     }).map(([name, color]) => [`session-status-${name}`, appearanceSettingsStroke(color, sessionStatusSurfaces, 3)])),
     danger, "on-danger": dark ? "#171717" : "#ffffff",
+    // 用户确认（2026-12-08 方案 A 消息弹窗）：实心危险按钮与危险语义柔底槽使用纯正语义红基准色配白字，
+    // 与深色文字色 --danger（#ff9c97）解耦，保证浅/深色与自定义主题下的警示感及 >= 4.5:1 文字对比度。
+    "danger-solid": dark ? "#dc2626" : "#c81e1e",
+    "danger-solid-hover": dark ? "#e53535" : "#b41a1a",
+    "danger-solid-active": dark ? "#c81e1e" : "#9b1616",
+    "on-danger-solid": "#ffffff",
+    "confirmation-danger-bg": dark ? "rgba(239, 68, 68, 0.13)" : "rgba(220, 38, 38, 0.08)",
+    "confirmation-danger-border": dark ? "rgba(248, 113, 113, 0.24)" : "rgba(220, 38, 38, 0.18)",
+    "confirmation-danger-icon": dark ? "#f87171" : "#c81e1e",
     green: dark ? "#77c7a0" : "#168350",
     skill,
   };

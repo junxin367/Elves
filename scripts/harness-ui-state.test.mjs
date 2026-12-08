@@ -16996,17 +16996,131 @@ function sidebarDeletionHarness() {
   return { context, reply, calls, notices, target, control, failReply, persisted, assertControlRetained };
 }
 
-test("删除主会话的确认文案明确包含侧边关闭和执行中限制", async () => {
+test("删除主会话的确认文案保持精简并保留目标、永久删除、不可恢复与项目文件不受影响边界", async () => {
   const h = sidebarDeletionHarness();
   let confirmation = "";
   h.context.confirmAction = async (_title, message) => { confirmation = message; return true; };
   h.context.loadSidebar = async () => {};
   const deletion = h.context.deleteSidebarThread(h.target);
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(confirmation, /所属临时侧边会话将一并关闭/);
-  assert.match(confirmation, /主会话或关联子会话执行中的任务需先停止/);
+  assert.ok(confirmation.includes(h.target.title));
+  assert.match(confirmation, /永久删除/);
+  assert.match(confirmation, /原生会话历史/);
+  assert.match(confirmation, /不可恢复/);
+  assert.match(confirmation, /项目文件不受影响/);
+  assert.doesNotMatch(confirmation, /执行中的任务需先停止/);
   h.reply.resolve({ ok: true, threadId: h.target.id, deleted: true, status: "local_deleted" });
   await deletion;
+});
+
+test("confirmAction 方案 A：区分 danger/info 语义槽、提供右上角关闭按钮且初始焦点落于取消按钮", async () => {
+  const { confirmAction } = await import("../assets/harness/ui/dialog.js");
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const created = [];
+  const makeEl = tag => {
+    const classes = new Set();
+    const attrs = {};
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      id: "",
+      textContent: "",
+      innerHTML: "",
+      type: "",
+      title: "",
+      open: false,
+      returnValue: "",
+      disabled: false,
+      isConnected: true,
+      children: [],
+      dataset: {},
+      style: {},
+      classList: {
+        add: (...xs) => xs.forEach(x => x && classes.add(x)),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        toggle: (x, force) => (force === undefined ? (classes.has(x) ? (classes.delete(x), false) : (classes.add(x), true)) : (force ? (classes.add(x), true) : (classes.delete(x), false))),
+        contains: x => classes.has(x),
+      },
+      get className() { return [...classes].join(" "); },
+      set className(val) { classes.clear(); String(val || "").split(/\s+/).filter(Boolean).forEach(x => classes.add(x)); },
+      setAttribute: (k, v) => { attrs[k] = String(v); },
+      getAttribute: k => attrs[k] ?? null,
+      append: (...xs) => { node.children.push(...xs); },
+      addEventListener: (ev, fn) => { (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn); },
+      removeEventListener: (ev, fn) => { const list = listeners.get(ev); if (list) listeners.set(ev, list.filter(f => f !== fn)); },
+      click: () => { (listeners.get("click") || []).forEach(fn => fn({ target: node })); },
+      focus: () => { globalThis.document.activeElement = node; },
+      showModal: () => { node.open = true; },
+      close: value => { node.open = false; node.returnValue = value ?? ""; node.onclose?.(); },
+      remove: () => { node.isConnected = false; body.children = body.children.filter(c => c !== node); },
+      querySelector: sel => {
+        const match = n => {
+          if (!n || typeof n !== "object") return false;
+          if (sel === "button") return n.tagName === "BUTTON";
+          if (sel.startsWith("#")) return n.id === sel.slice(1);
+          if (sel.startsWith(".")) return n.classList?.contains(sel.slice(1));
+          if (sel === "dialog[open]") return n.tagName === "DIALOG" && n.open;
+          return false;
+        };
+        const queue = [...node.children];
+        while (queue.length) {
+          const cur = queue.shift();
+          if (match(cur)) return cur;
+          if (cur?.children) queue.push(...cur.children);
+        }
+        return null;
+      },
+      querySelectorAll: sel => {
+        const res = [];
+        const match = n => sel === "dialog[open]" ? (n.tagName === "DIALOG" && n.open) : false;
+        const queue = [...node.children];
+        while (queue.length) {
+          const cur = queue.shift();
+          if (match(cur)) res.push(cur);
+          if (cur?.children) queue.push(...cur.children);
+        }
+        return res;
+      },
+    };
+    created.push(node);
+    return node;
+  };
+  const body = makeEl("body");
+  globalThis.document = {
+    body,
+    activeElement: body,
+    createElement: makeEl,
+    querySelector: sel => body.querySelector(sel),
+    querySelectorAll: sel => body.querySelectorAll(sel),
+  };
+  globalThis.window = { addEventListener() {}, removeEventListener() {} };
+  try {
+    // 1) 危险确认：danger 语义类、右上角关闭按钮、初始焦点在取消按钮、点关闭返回 false
+    const p1 = confirmAction("删除定时任务", "删除「每日巡检」？", "删除", true);
+    const dlg1 = body.querySelector("#confirmation-dialog");
+    assert.ok(dlg1, "应创建 #confirmation-dialog");
+    assert.ok(dlg1.classList.contains("confirmation-dialog--danger"));
+    assert.ok(dlg1.querySelector(".confirmation-icon"), "应包含左侧独立图标槽");
+    const closeBtn1 = dlg1.querySelector(".confirmation-close");
+    assert.ok(closeBtn1, "应包含右上角关闭按钮");
+    assert.equal(globalThis.document.activeElement.textContent, "取消", "打开后初始焦点必须落在取消按钮上");
+    closeBtn1.click();
+    assert.equal(await p1, false, "点击右上角关闭应返回 false");
+
+    // 2) 普通确认：info 语义类，点击确认按钮返回 true
+    const p2 = confirmAction("重新读取设置", "未保存修改将被替换。", "重新读取", false);
+    const dlg2 = body.querySelector("#confirmation-dialog");
+    assert.ok(dlg2.classList.contains("confirmation-dialog--info"));
+    const actions2 = dlg2.querySelector(".confirmation-actions");
+    const confirmBtn2 = actions2.children[1];
+    assert.ok(confirmBtn2.classList.contains("ui-button--primary"));
+    confirmBtn2.click();
+    assert.equal(await p2, true, "点击主操作按钮应返回 true");
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
 });
 
 test("Claude 和 Antigravity 删除须由新服务声明能力且确认永久删除", async () => {
@@ -31153,7 +31267,13 @@ test("Harness 图标遵循 DESIGN.md 第 12.1 / 56.1 条：.ui-icon 仅按图形
   assert.match(css, /\.edited-files-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:40px;height:40px;/);
   assert.match(css, /\.edited-files-icon>\.ui-icon\{width:20px;height:20px\}/);
   assert.match(css, /\.task-detail-state-check\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:12px;height:12px;/);
-  assert.match(css, /\.confirmation-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:24px;/);
+  assert.match(css, /\.confirmation-icon\{display:inline-flex;align-items:center;justify-content:center;[^}]*width:36px;height:36px;/);
+  assert.match(css, /\.confirmation-icon>\.ui-icon\{width:18px;height:18px\}/);
+  assert.match(css, /\.confirmation-close\{[^}]*width:28px;height:28px;/);
+  assert.match(css, /\.confirmation-close>\.ui-icon\{width:15px;height:15px\}/);
+  assert.match(css, /\.ui-button--danger\{background:var\(--danger-solid,var\(--danger\)\)/);
+  assert.match(dialogJs, /confirmation-dialog--danger/);
+  assert.match(dialogJs, /confirmation-close/);
   assert.match(css, /\.ui-state-icon\{display:inline-grid;place-items:center;width:40px;height:40px;/);
   assert.match(css, /\.ui-state-icon>\.ui-icon,\.ui-state-icon>svg\{width:18px;height:18px\}/);
   assert.match(css, /\.fork-source-icon\{display:inline-flex;align-items:center;justify-content:center;flex:0 0 16px;width:16px;height:1\.5em;height:1lh\}/);

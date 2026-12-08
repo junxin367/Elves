@@ -1303,8 +1303,8 @@ export function mountMcpSettings(host) {
     const expectedScope = currentScopeKey();
     const activeCount = enabledCountForServer(server, currentInstances());
     const desc = activeCount > 0
-      ? `将同时从 ${activeCount} 个已开启实例的用户级配置文件中移除「${server.id}」，并从 Elves 统一列表永久删除，无法撤销。`
-      : `将从 Elves 统一列表永久删除「${server.id}」，无法撤销。`;
+      ? `将永久删除并从 ${activeCount} 个已启用实例的配置中移除，无法撤销。`
+      : "将永久删除此 MCP 配置，无法撤销。";
     const ok = await confirmAction(`删除 MCP「${server.id}」？`, desc, "删除", true);
     if (!ok || localState.disposed || currentScopeKey() !== expectedScope) return;
 

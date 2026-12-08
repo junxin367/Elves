@@ -163,10 +163,10 @@ export async function deleteSidebarThread(item, { confirmed: alreadyConfirmed = 
     if (nativePermanent && session.capabilities?.nativePermanentDeletion !== true) {
       throw new Error("当前服务尚不支持该实例的永久删除，请更新 Elves 后重试。");
     }
+    // 用户要求简化删除说明，同时保留目标名称、永久删除原生会话历史、不可恢复与项目文件不受影响等核心边界。
     const confirmed = alreadyConfirmed || await confirmAction(
       "删除会话",
-      `将永久删除“${record.title}”、其原生会话历史、关联子会话记录及 Elves 缓存。${claude ? "" : "所属临时侧边会话将一并关闭。"}项目文件不受影响，此操作不可恢复。主会话或关联子会话执行中的任务需先停止，其他客户端占用的会话需先释放。确定删除吗？`
-        + " 未发送草稿、取回编辑及待发队列也会一并清理。",
+      `将永久删除「${record.title}」及其原生会话历史与草稿，不可恢复；项目文件不受影响。`,
       "删除会话", true);
     if (!confirmed || session?.device.id !== deviceId || session.readOnly || !connected) return;
     if (threadDeletions.get(key) !== record || threadDeletionConflict(item.id)) return;

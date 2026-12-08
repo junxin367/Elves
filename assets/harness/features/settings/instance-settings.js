@@ -1819,7 +1819,7 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
     if (!writable() || record?.backend !== "codex" || selected !== "codex:local") return;
     const confirmed = await confirmAction(
       "删除全部 Codex 记忆？",
-      "会清空本机上的全部 Codex 记忆且无法撤销。",
+      "将清空本机全部 Codex 记忆，无法撤销。",
       "确认删除",
       true
     );

@@ -91,10 +91,10 @@ html.theme-transition{
 /* 用户要求输入框发送/停止共用按钮固定为 28px；桌面、手机共用此值，独立于工具栏的 32px/36px 尺寸。 */
 :root{--composer-send-size:28px}
 /* 审批保留琥珀色，信息态、警告文本与会话报错文本在浅/深色下分别保证 >= 4.5:1 对比度；其余新状态按用户确认的语义色区分。 */
-:root{--warning:#a56200;--warning-text:#8a5000;--danger-text:#b42318;--info:#2563eb}
+:root{--warning:#a56200;--warning-text:#8a5000;--danger-text:#b42318;--danger-solid:#c81e1e;--danger-solid-hover:#b41a1a;--danger-solid-active:#9b1616;--on-danger-solid:#ffffff;--confirmation-danger-bg:rgba(220,38,38,.08);--confirmation-danger-border:rgba(220,38,38,.18);--confirmation-danger-icon:#c81e1e;--confirmation-shadow:0 24px 52px -14px rgba(15,23,42,.22),0 6px 16px -4px rgba(15,23,42,.10),0 0 0 1px rgba(15,23,42,.04);--info:#2563eb}
 :root{--session-status-occupied:#9f4f84;--session-status-reply:#626b77;--session-status-active:#0078d4;--session-status-scheduled:#7153c1;--session-status-background:#138564}
-@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-active:#3d9be4;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--line-heavy:rgba(237,237,237,.156);--menu-shadow:0 12px 32px rgba(0,0,0,.44),0 2px 8px rgba(0,0,0,.28);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger:#ff9c97;--danger-text:#ff9c97;--green:#77c7a0;--green-text:#77c7a0;--info:#60a5fa;--skill:#75b7ef;--skill-text:#75b7ef}}
-:root[data-theme=dark]{--line-heavy:rgba(237,237,237,.156);--menu-shadow:0 12px 32px rgba(0,0,0,.44),0 2px 8px rgba(0,0,0,.28);--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--session-status-active:#3d9be4;--warning:#f4bb4f;--warning-text:#f4bb4f;--danger:#ff9c97;--danger-text:#ff9c97;--green:#77c7a0;--green-text:#77c7a0;--info:#60a5fa;--skill:#75b7ef;--skill-text:#75b7ef}
+@media(prefers-color-scheme:dark){:root{--session-status-occupied:#d68abb;--session-status-reply:#e6e8ed;--session-status-active:#3d9be4;--session-status-scheduled:#b4a1f4;--session-status-background:#6bcba7}:root:not([data-theme=light]){--line-heavy:rgba(237,237,237,.156);--menu-shadow:0 12px 32px rgba(0,0,0,.44),0 2px 8px rgba(0,0,0,.28);--confirmation-shadow:0 24px 56px -12px rgba(0,0,0,.62),0 8px 20px -6px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.06);--warning:#f4bb4f;--warning-text:#f4bb4f;--danger:#ff9c97;--danger-text:#ff9c97;--danger-solid:#dc2626;--danger-solid-hover:#e53535;--danger-solid-active:#c81e1e;--on-danger-solid:#ffffff;--confirmation-danger-bg:rgba(239,68,68,.13);--confirmation-danger-border:rgba(248,113,113,.24);--confirmation-danger-icon:#f87171;--green:#77c7a0;--green-text:#77c7a0;--info:#60a5fa;--skill:#75b7ef;--skill-text:#75b7ef}}
+:root[data-theme=dark]{--line-heavy:rgba(237,237,237,.156);--menu-shadow:0 12px 32px rgba(0,0,0,.44),0 2px 8px rgba(0,0,0,.28);--confirmation-shadow:0 24px 56px -12px rgba(0,0,0,.62),0 8px 20px -6px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.06);--side-tint:rgba(0,0,0,.16);--appearance-card-translucent:rgba(45,45,45,.52);--session-status-active:#3d9be4;--warning:#f4bb4f;--warning-text:#f4bb4f;--danger:#ff9c97;--danger-text:#ff9c97;--danger-solid:#dc2626;--danger-solid-hover:#e53535;--danger-solid-active:#c81e1e;--on-danger-solid:#ffffff;--confirmation-danger-bg:rgba(239,68,68,.13);--confirmation-danger-border:rgba(248,113,113,.24);--confirmation-danger-icon:#f87171;--green:#77c7a0;--green-text:#77c7a0;--info:#60a5fa;--skill:#75b7ef;--skill-text:#75b7ef}
 /* 用户要求 PC 主导航为 52px：36px 按钮加左右各 8px；手机网页与 Android 由 data-mobile-navigation 取消整列占位。 */
 .remote-shell{--main-nav-width:52px;display:grid;grid-template-columns:var(--main-nav-width) minmax(0,1fr);height:100dvh;min-width:0;overflow:hidden}
 .remote-shell>.workspace{height:100%;min-width:0}
@@ -541,9 +541,9 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 @media(hover:hover) and (pointer:fine){.ui-button--text:hover:not(:disabled){background:var(--control-hover,var(--hover))}}
 .ui-button--text:active:not(:disabled){background:var(--hover)}
 .ui-button--text.danger-text{color:var(--danger)}
-.ui-button--danger{background:var(--danger);border-color:var(--danger);color:var(--on-danger,#ffffff)}
-@media(hover:hover) and (pointer:fine){.ui-button--danger:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 92%,var(--on-danger,#ffffff))}}
-.ui-button--danger:active:not(:disabled){background:color-mix(in srgb,var(--danger) 88%,var(--on-danger,#ffffff))}
+.ui-button--danger{background:var(--danger-solid,var(--danger));border-color:var(--danger-solid,var(--danger));color:var(--on-danger-solid,var(--on-danger,#ffffff))}
+@media(hover:hover) and (pointer:fine){.ui-button--danger:hover:not(:disabled){background:var(--danger-solid-hover,color-mix(in srgb,var(--danger) 92%,var(--on-danger,#ffffff)));border-color:var(--danger-solid-hover,var(--danger))}}
+.ui-button--danger:active:not(:disabled){background:var(--danger-solid-active,color-mix(in srgb,var(--danger) 88%,var(--on-danger,#ffffff)));border-color:var(--danger-solid-active,var(--danger))}
 .ui-button--danger-soft{border-color:color-mix(in srgb,var(--danger) 45%,transparent);background:color-mix(in srgb,var(--danger) 12%,transparent);color:var(--danger)}
 @media(hover:hover) and (pointer:fine){.ui-button--danger-soft:hover:not(:disabled){background:color-mix(in srgb,var(--danger) 20%,transparent)}}
 .ui-button--danger-soft:active:not(:disabled){background:color-mix(in srgb,var(--danger) 26%,transparent)}
@@ -552,7 +552,7 @@ input[type=checkbox],input[type=radio],input[type=range]{accent-color:var(--acce
 .ui-button--accent:active:not(:disabled){background:var(--accent-solid-active)}
 .ui-button:disabled{opacity:.45;cursor:not-allowed}
 .ui-button--primary:disabled,.ui-button--primary:disabled:hover,.ui-button--primary:disabled:active{background:var(--surface-button-bg,var(--button-bg));color:var(--surface-button-text,var(--button-text));border-color:var(--surface-button-outline,var(--button-outline,transparent))}
-.ui-button--danger:disabled,.ui-button--danger:disabled:hover,.ui-button--danger:disabled:active{background:var(--danger);border-color:var(--danger);color:var(--on-danger,#ffffff)}
+.ui-button--danger:disabled,.ui-button--danger:disabled:hover,.ui-button--danger:disabled:active{background:var(--danger-solid,var(--danger));border-color:var(--danger-solid,var(--danger));color:var(--on-danger-solid,var(--on-danger,#ffffff))}
 .ui-button--danger-soft:disabled,.ui-button--danger-soft:disabled:hover,.ui-button--danger-soft:disabled:active{background:color-mix(in srgb,var(--danger) 12%,transparent);border-color:color-mix(in srgb,var(--danger) 45%,transparent);color:var(--danger)}
 .ui-button--accent:disabled,.ui-button--accent:disabled:hover,.ui-button--accent:disabled:active{background:var(--accent-solid);border-color:var(--accent-solid);color:var(--on-accent)}
 :root:not([data-input-modality=pointer]) .ui-button:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px;border-color:transparent;transition-property:background-color,opacity}
@@ -1625,19 +1625,30 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* 分类内的专用操作保持紧凑：复用公共按钮 32px（sm）档位与 10px 内边距。 */
 .appearance-action-buttons>button{min-height:32px;padding:0 var(--ui-button-pad-x,10px)}
 /* @harness-shared-ui:start confirmation-dialog */
-.confirmation-dialog{width:min(400px,calc(100% - 32px));max-height:var(--popup-max-height);margin:auto;padding:24px;border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--bg);color:var(--text)}
-.confirmation-dialog::backdrop{background:#0006}
-.confirmation-dialog h2{font-size:1.28571rem;font-weight:600;line-height:1.3;margin:0}
-.confirmation-dialog p{line-height:1.5;font-size:.92857rem;margin:16px 0 24px;color:var(--muted)}
+/* 用户确认（2026-12-08）消息弹窗采用方案 A（柔底徽章 · 沉静现代）：
+ * 420px 宽、14px 圆角、20px/20px/18px 内边距与双层浮影；左侧 36×36px 圆角方底（r10）独立语义槽包裹 18px 线性图标，
+ * 右侧纵向排布 15px 标题与 13px 正文，右上角提供 28×28px 克制关闭按钮；危险弹窗走纯正语义红柔底与实心白字按钮。 */
+.confirmation-dialog{position:relative;width:min(420px,calc(100vw - 32px));max-height:var(--popup-max-height);margin:auto;padding:20px 20px 18px;border:1px solid var(--line);border-radius:14px;background:var(--bg);color:var(--text);box-shadow:var(--confirmation-shadow,0 24px 56px -12px rgba(0,0,0,.52))}
+.confirmation-dialog[open]{animation:ui-modal-in var(--duration-popup,180ms) ease-out}
+.confirmation-dialog::backdrop{background:var(--overlay,rgba(0,0,0,.48))}
+.confirmation-close{position:absolute;top:14px;right:14px;display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--muted);cursor:pointer;transition:background-color 150ms ease,color 150ms ease}
+@media(hover:hover) and (pointer:fine){.confirmation-close:hover:not(:disabled){background:var(--hover);color:var(--text)}}
+.confirmation-close:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
+.confirmation-close>.ui-icon{width:15px;height:15px}
+.confirmation-dialog h2{font-size:1.07143rem;font-weight:600;line-height:1.35;margin:0;color:var(--text)}
+.confirmation-content p{line-height:1.55;font-size:var(--control-font-size-md,.92857rem);margin:6px 0 0;color:var(--muted);word-break:break-word}
 /* 用户要求在远程确认具体实例和完整项目目录；保留换行，长路径不能被截断或撑出弹窗。 */
 .project-trust-confirmation p{white-space:pre-line;overflow-wrap:anywhere}
-.confirmation-content{display:flex;align-items:flex-start;gap:12px}
-/* 遵循 DESIGN.md 第 12.1 / 56.1 条：语义图标垂直居中由独立槽位容器与首行高对齐承载，内部 .ui-icon 仅设 24px 图形规格。 */
-.confirmation-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 24px;width:24px;min-height:1.67em;color:var(--danger)}
-.confirmation-icon>.ui-icon{width:24px;height:24px}
-.confirmation-content>div{min-width:0}
+.confirmation-content{display:flex;align-items:flex-start;gap:14px;padding-right:26px}
+/* 遵循 DESIGN.md 第 12.1 / 56.1 条：语义图标柔底徽章与居中由独立 36×36px 槽位容器承载，内部 .ui-icon 仅设 18px 图形规格。 */
+.confirmation-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 36px;width:36px;height:36px;border-radius:10px;background:color-mix(in srgb,var(--info,var(--accent-solid,#2563eb)) 11%,transparent);border:1px solid color-mix(in srgb,var(--info,var(--accent-solid,#2563eb)) 22%,transparent);color:var(--info,var(--accent-text,var(--text)))}
+.confirmation-dialog--danger .confirmation-icon{background:var(--confirmation-danger-bg,rgba(220,38,38,.08));border-color:var(--confirmation-danger-border,rgba(220,38,38,.18));color:var(--confirmation-danger-icon,var(--danger))}
+.confirmation-icon>.ui-icon{width:18px;height:18px}
+.confirmation-content>div{min-width:0;flex:1 1 auto;padding-top:1px}
 .confirmation-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
+.confirmation-content+.confirmation-actions{margin-top:20px}
 .confirmation-actions button{min-height:36px}
+@media(prefers-reduced-motion:reduce){.confirmation-dialog[open]{animation:none}}
 /* 标准容器弹窗壳（ui/dialog.js createModalDialog 与代理管理器 HarnessModalDialog 共用）：
  * 遵循 DESIGN.md 第 86/87/88/91/92.1 条；默认尺寸与边距用 :where() 降权，保留各业务弹窗定制宽度与断点高度。 */
 :where(dialog.ui-modal){width:min(520px,calc(100vw - 32px));max-height:min(82dvh,680px);margin:auto;padding:0;border:1px solid var(--line);border-radius:var(--radius-popup);background:var(--bg);color:var(--text);box-shadow:0 20px 60px rgba(0,0,0,.32);overflow:hidden}
@@ -1681,8 +1692,8 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .thread-rename-field{display:flex;flex-direction:column;gap:8px;font-size:.92857rem}
 .thread-rename-field .ui-input{background:var(--composer-bg,var(--side))}
 .thread-rename-dialog .thread-rename-error{margin:0;color:var(--danger);font-size:.85714rem}
-.danger-button{background:var(--danger);border-color:var(--danger);color:var(--on-danger,var(--bg))}
-.danger-button:hover{background:var(--danger);opacity:.85}
+.danger-button{background:var(--danger-solid,var(--danger));border-color:var(--danger-solid,var(--danger));color:var(--on-danger-solid,var(--on-danger,var(--bg)))}
+.danger-button:hover{background:var(--danger-solid-hover,var(--danger));border-color:var(--danger-solid-hover,var(--danger))}
 #notice{inset:auto;top:max(24px,env(safe-area-inset-top));bottom:auto;left:50%;margin:0;max-height:var(--popup-max-height);overflow:auto;border:0;z-index:var(--layer-toast)}
 #notice.error{color:#fff}
 .modal-open{overflow:hidden}

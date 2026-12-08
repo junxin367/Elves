@@ -295,9 +295,15 @@ export function confirmAction(title, message, action, danger = false, className 
   closePopup(); closeAppMenus();
   if ($("#confirmation-dialog")) return Promise.resolve(false);
   const trigger = document.activeElement;
-  const dialog = element("dialog", `confirmation-dialog${className ? ` ${className}` : ""}`);
+  // 用户确认采用方案 A（柔底徽章 · 沉静现代）消息弹窗：
+  // 遵循 DESIGN.md 第 92.1 条左侧 36×36px 语义柔底槽 + 右侧纵向标题/说明，补齐右上角关闭按钮、
+  // 独立纯正语义红危险按钮与双层浮影；危险弹窗不启用遮罩点击关闭，避免误操作。
+  const semanticClass = danger ? "confirmation-dialog--danger" : "confirmation-dialog--info";
+  const dialog = element("dialog", joinDialogClasses("confirmation-dialog", [semanticClass, className]));
   dialog.id = "confirmation-dialog";
   dialog.setAttribute("aria-labelledby", "confirmation-title"); dialog.setAttribute("aria-describedby", "confirmation-message");
+  const closeButton = button("", "关闭", () => dialog.close("cancel"), "icon-button confirmation-close");
+  closeButton.append(icon("close"));
   const heading = element("h2", "", title); heading.id = "confirmation-title";
   const description = element("p", "muted", message); description.id = "confirmation-message";
   const actions = element("div", "confirmation-actions");
@@ -305,20 +311,31 @@ export function confirmAction(title, message, action, danger = false, className 
     createButton({ label: "取消", accessibleLabel: "取消操作", variant: "secondary", onClick: () => dialog.close("cancel") }),
     createButton({ label: action, accessibleLabel: action, variant: danger ? "danger" : "primary", onClick: () => dialog.close("confirm") })
   );
-  const content = element("div", "confirmation-content"), text = element("div");
-  // 遵循 DESIGN.md 第 12.1 / 56.1 条：语义图标的垂直对齐由独立槽位容器承载，不在 .ui-icon 上叠加外边距。
+  const content = element("div", "confirmation-content"), text = element("div", "confirmation-body");
+  // 遵循 DESIGN.md 第 12.1 / 56.1 条：语义图标底框与居中由独立 36×36px 槽位容器承载，不在 .ui-icon 上叠加外边距。
   const warningSlot = element("span", "confirmation-icon");
   warningSlot.setAttribute("aria-hidden", "true");
   warningSlot.append(icon("warning"));
   text.append(heading, description); content.append(warningSlot, text);
-  dialog.append(content, actions); document.body.append(dialog);
+  dialog.append(closeButton, content, actions); document.body.append(dialog);
+  const onNativeBack = event => {
+    if (event.defaultPrevented || !dialog.open) return;
+    if ([...(document.querySelectorAll?.("dialog[open]") || [])].at(-1) !== dialog) return;
+    event.preventDefault();
+    dialog.close("cancel");
+  };
   return new Promise(resolve => {
     dialog.onclose = () => {
+      if (typeof window !== "undefined") window.removeEventListener?.("elves-native-back", onNativeBack);
       const confirmed = dialog.returnValue === "confirm";
       dialog.remove(); syncDialogModalOpenState();
       if (document.activeElement === document.body) restoreDialogReturnFocus(trigger);
       resolve(confirmed);
     };
+    if (typeof window !== "undefined") {
+      window.removeEventListener?.("elves-native-back", onNativeBack);
+      window.addEventListener?.("elves-native-back", onNativeBack);
+    }
     document.body.classList.add("modal-open");
     dialog.showModal(); $("button", actions).focus();
   });

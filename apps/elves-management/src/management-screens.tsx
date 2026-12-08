@@ -576,7 +576,7 @@ export function RelayScreen({
     if (
       !(await confirmAction(
         "删除上游渠道",
-        `删除上游渠道「${profile.name || profile.id}」？引用该渠道的聚合组成员会同步移除。`,
+        `将删除「${profile.name || profile.id}」，聚合组中的相关成员会同步移除。`,
         "删除渠道",
         true,
       ))
@@ -606,7 +606,7 @@ export function RelayScreen({
     if (
       !(await confirmAction(
         "删除聚合路由组",
-        `删除聚合路由组「${group.name || group.id}」？成员渠道本身不会被删除。`,
+        `将删除「${group.name || group.id}」，成员渠道不受影响。`,
         "删除路由组",
         true,
       ))
