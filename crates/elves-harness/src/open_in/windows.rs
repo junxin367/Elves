@@ -819,25 +819,25 @@ mod tests {
         let mut application = application("wsl", r"C:\Windows\System32\wsl.exe");
         application.wsl_session = Some(super::super::WslSession {
             instance_id: "claude:wsl:fixture".into(),
-            distribution: "elves-claude-test".into(),
-            user: "junes".into(),
+            distribution: "wsl-elves-us".into(),
+            user: "elves-test".into(),
             linux_cwd: "/mnt/e/项目".into(),
-            executable: "/home/junes/.local/bin/claude".into(),
+            executable: "/home/elves-test/.local/bin/claude".into(),
             arguments: vec!["--resume".into(), "native-id".into()],
             window_title: "WSL · fixture [native-id]".into(),
         });
         for root in [
             r"E:\项目",
-            r"\\wsl.localhost\elves-claude-test\home\junes\项目",
+            r"\\wsl.localhost\wsl-elves-us\home\elves-test\项目",
         ] {
             let spec = command_spec(&application, Path::new(root), None, None);
             assert_eq!(
                 args(&spec),
                 [
                     "--distribution",
-                    "elves-claude-test",
+                    "wsl-elves-us",
                     "--user",
-                    "junes",
+                    "elves-test",
                     "--cd",
                     "/mnt/e/项目",
                     "--exec",
@@ -845,7 +845,7 @@ mod tests {
                     "-lc",
                     "exec \"$@\"",
                     "--",
-                    "/home/junes/.local/bin/claude",
+                    "/home/elves-test/.local/bin/claude",
                     "--resume",
                     "native-id"
                 ]

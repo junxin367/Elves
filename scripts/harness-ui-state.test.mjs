@@ -17772,7 +17772,7 @@ test("新建发送保留显式和旧草稿权限，Claude 展示实例默认时�
 test("Claude 新建发送等待完整目录与同一权限读取，恢复 Max 和权限且不误用展示默认值", async () => {
   for (const scenario of ["remembered", "unsupported-permission", "explicit-draft", "changed-project", "catalog-failure"]) {
     const h = sendRecoveryHarness(), c = h.context, catalog = deferred(), permissionRead = deferred();
-    const instanceId = "claude:wsl:elves-claude-test", permissionRequests = [];
+    const instanceId = "claude:wsl:wsl-elves-us", permissionRequests = [];
     Object.assign(c, {
       creating: true, creationBackend: "claude", creationInstanceId: instanceId,
       selectedId: null, thread: null, newChatModels: new Map(), localStorage: storage(),
@@ -23378,7 +23378,7 @@ function codexDefaultModelHarness(disk = storage()) {
   return { ...h, disk };
 }
 
-function claudeNewChatPreferenceHarness(disk = storage(), instanceId = "claude:wsl:elves-claude-test") {
+function claudeNewChatPreferenceHarness(disk = storage(), instanceId = "claude:wsl:wsl-elves-us") {
   const h = claudeAliasModelMenuHarness(), c = h.context;
   Object.assign(c, {
     creating: true, selectedId: null, thread: null, creationBackend: "claude",

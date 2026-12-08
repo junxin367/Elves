@@ -4596,11 +4596,12 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    #[ignore = "显式运行：需要本机已运行的 elves-claude-test WSL 发行版"]
+    #[ignore = "显式运行：需要本机已运行项目指定的 Claude 测试发行版"]
     async fn workspace_preview_owned_wsl_project_reads_real_file() {
+        let distribution = crate::claude::TEST_WSL_DISTRIBUTION;
         let dir = tempfile::Builder::new()
             .prefix("elves-file-preview-")
-            .tempdir_in(r"\\wsl.localhost\elves-claude-test\tmp")
+            .tempdir_in(crate::preferences::wsl_path(distribution, "/tmp").unwrap())
             .unwrap();
         let (_root, _data, repo) = fixture_repo_in(dir, false).await;
         let (s, h) = fixture_web_state(&repo);
@@ -4618,7 +4619,7 @@ mod tests {
             result["root"]
                 .as_str()
                 .unwrap()
-                .contains("elves-claude-test")
+                .contains(distribution)
         );
     }
 

@@ -9481,7 +9481,7 @@ mod tests {
         // 真实 WSL 验收只对随机不存在的 UUID 调用 prepare，核对范围且不得执行 delete。
         let native_id = uuid::Uuid::new_v4().to_string();
         let reply = session_deletion::wsl(
-            "elves-claude-test",
+            claude::TEST_WSL_DISTRIBUTION,
             "elves-test",
             json!({"backend":"claude","action":"prepare","nativeId":native_id}),
         )
@@ -10047,7 +10047,7 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    #[ignore = "显式运行：需要独立 elves-claude-test 中已配置的测试 API"]
+    #[ignore = "显式运行：需要项目指定的独立 Claude 测试发行版已配置测试 API"]
     async fn claude_wsl_api_end_to_end() {
         struct SharedProjects {
             cwd: String,
@@ -21339,7 +21339,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         let inspect = || {
             let output = crate::process::hidden_command("wsl.exe")
                 .args([
-                    "-d", "elves-claude-test", "-u", "elves-test", "--", "python3", "-c",
+                    "-d", claude::TEST_WSL_DISTRIBUTION, "-u", "elves-test", "--", "python3", "-c",
                     "import json,sys;from pathlib import Path;p=Path(sys.argv[1]);s=p.stat();print(json.dumps({'mode':s.st_mode&0o777,'uid':s.st_uid,'gid':s.st_gid}))",
                     &format!("{root}/settings.json"),
                 ])
@@ -21363,13 +21363,13 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
                 ..RemoteAccessSettings::default()
             });
         let environment: preferences::Environment = serde_json::from_value(json!({
-            "id":"native-recap-test", "label":"test", "distribution":"elves-claude-test", "user":"elves-test",
+            "id":"native-recap-test", "label":"test", "distribution":claude::TEST_WSL_DISTRIBUTION, "user":"elves-test",
             "home":"/home/elves-test", "claudeExecutable":"/home/elves-test/.local/bin/claude",
             "executables":{"claude":"/home/elves-test/.local/bin/claude"}, "configured":true, "error":null,
             "codexHome":"", "claudeHome":root
         })).unwrap();
         preferences::fixture_environments(directory.path(), vec![environment]).await;
-        let instance = instances::id("claude", "elves-claude-test", "elves-test");
+        let instance = instances::id("claude", claude::TEST_WSL_DISTRIBUTION, "elves-test");
         let response = login_lock_attempt(&state, LOGIN_TEST_KEY, "192.0.2.1:1000")
             .await
             .unwrap();

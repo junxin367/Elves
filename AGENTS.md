@@ -106,7 +106,7 @@
 
 ## Claude 实例测试规则
 
-- 测试 Claude 实例时，使用本项目的 `elves-claude-test` 测试实例，并选择 `gpt 6.1 sol` 模型。
+- 测试 Claude 实例时，使用 WSL 发行版 `wsl-elves-us`（Linux 用户 `elves-test`），并选择 `gpt 6.1 sol` 模型。
 - 使用其他 Claude 实例复现测试时，默认选择 `haiku 5.5` 模型。
 
 ## Claude 官方信息获取约束

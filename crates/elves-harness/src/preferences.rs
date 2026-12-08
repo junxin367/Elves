@@ -355,21 +355,15 @@ async fn probe_all_environments(directory: PathBuf, seq: u64) -> Arc<EnvSnapshot
     let dir_for_local = directory.clone();
     let (local_env, configured) = tokio::task::spawn_blocking(move || {
         let local = native_environment();
-        let configured: Value = std::fs::read(dir_for_local.join("remote-claude-wsl.json"))
+        let configured = std::fs::read(dir_for_local.join("remote-claude-wsl.json"))
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_else(
-                || json!({"distribution":"elves-claude-test","user":"elves-test"}),
-            );
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         (local, configured)
     })
     .await
-    .unwrap_or_else(|_| {
-        (
-            native_environment(),
-            json!({"distribution":"elves-claude-test","user":"elves-test"}),
-        )
-    });
+    .unwrap_or_else(|_| (native_environment(), None));
+    // 实例探测与 Claude 执行使用同一默认发行版和用户，不覆盖显式选择。
+    let configured = configured.unwrap_or_else(|| json!(super::claude::WslConfig::default()));
     let mut values = vec![local_env];
     if cfg!(windows) {
         let mut command = crate::process::hidden_tokio_command("wsl.exe");
@@ -1032,11 +1026,11 @@ mod tests {
 
     #[test]
     fn environment_detection_uses_the_same_rules_for_all_distribution_names() {
-        let names = "Ubuntu\r\nclaude-us\r\nelves-claude-test\r\n";
+        let names = "Ubuntu\r\nclaude-us\r\nwsl-elves-us\r\n";
         let bytes: Vec<_> = names.encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(
             wsl_names(&bytes),
-            ["Ubuntu", "claude-us", "elves-claude-test"]
+            ["Ubuntu", "claude-us", "wsl-elves-us"]
         );
         for name in ["Ubuntu", "claude-us", "CLAUDE-US", "work.profile_2"] {
             assert!(valid_distribution_name(name));
