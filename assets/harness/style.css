@@ -1494,10 +1494,15 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .footer-actions{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .footer-button{display:flex;align-items:center;gap:8px;min-height:36px;border:0;text-align:left;padding:8px}
 .footer-button:hover{color:var(--text)}
-/* 用户要求设置、退出固定在手机会话列表底部；滚动只发生在 sidebar-content，底部不收缩并保留系统安全区。 */
-.mobile-sidebar-footer{flex-shrink:0;margin-top:auto;padding-bottom:calc(6px + var(--safe-area-bottom))}
+/* 用户要求设置、退出固定在手机会话列表底部，且从顶部分割线到侧栏最底边总高度为 60px（不含 --safe-area-bottom）：
+ * 手机端（data-mobile-navigation=true）由 .mobile-sidebar-footer 独占底部留白与系统安全区，
+ * 将父容器 .sidebar 的 padding-bottom 归零（选择器权重高于 .sidebar 默认及 @media(max-width:760px) 的 padding-bottom:12px）；
+ * 高度组成：border-top 1px + padding-top 7px + .footer-button 44px + padding-bottom (8px + var(--safe-area-bottom)) = 60px + var(--safe-area-bottom)，
+ * 使按钮上下分别与分割线和侧栏底边保持 8px 对称留白并维持 44px 触控热区。同步核对 .sidebar-footer 与 .sidebar 底部内边距。 */
+.remote-shell[data-mobile-navigation=true]>.workspace>.sidebar{padding-bottom:0}
+.mobile-sidebar-footer{flex-shrink:0;margin-top:auto;padding-top:7px;padding-bottom:calc(8px + var(--safe-area-bottom))}
 .mobile-sidebar-footer .footer-actions{width:100%}
-.mobile-sidebar-footer .footer-button{min-height:var(--control-menu-height)}
+.mobile-sidebar-footer .footer-button{min-height:44px}
 #appearance-button{font-weight:500}
 /* @harness-shared-ui:start popup-menu */
 /* 用户要求全部菜单组件打开时立即直接显示（不播放入场渐显），仅在关闭时统一 120ms 淡出。 */
