@@ -5,7 +5,7 @@ import rawVm from "node:vm";
 import { loadHarnessAppSource } from "./harness-source.mjs";
 import { createReadCache, createSidebarPreferenceStore } from "../assets/harness/recovery-store.js";
 import { createSelectComponent } from "../assets/harness/ui/select.js";
-import { mountInstancePermissions, permissionLabel, permissionModeKnown, permissionOptions } from "../assets/harness/permissions.js";
+import { configurePermissionPopup, mountInstancePermissions, permissionLabel, permissionModeKnown, permissionOptions } from "../assets/harness/permissions.js";
 import { menuHorizontalLeft } from "../assets/harness/ui/position.js";
 import { localFileReference } from "../assets/harness/file-reference.js";
 import { isLocalSkillReferenceHref } from "../assets/harness/skill-path.js";
@@ -9240,6 +9240,48 @@ test("全局权限保存失败保留原草稿且不会自动重试", async () =>
   assert.match(h.status().textContent, /未自动重复保存/);
 });
 
+test("设置页默认权限模式菜单复用会话区权限菜单配置，公共菜单项描述统一单行隐藏截断", async () => {
+  const h = permissionSettingsHarness(async (_, body) => {
+    if (body.instanceId.startsWith("antigravity:")) {
+      return {
+        instanceId: body.instanceId, backend: "antigravity", path: "Elves 实例偏好（默认权限模式）",
+        revision: "r1", settings: { permissionMode: "" },
+        supportedModes: ["default", "accept-edits", "auto", "bypassPermissions"]
+      };
+    }
+    return permissionRecord(body.instanceId, body.instanceId.startsWith("claude:")
+      ? { permissionMode: "manual" }
+      : { approvalPolicy: "on-request", sandboxMode: "workspace-write" });
+  });
+  h.instances.push({ id: "antigravity:wsl:fixture", backend: "antigravity", label: "Antigravity · fixture" });
+
+  await h.settings.show("antigravity:wsl:fixture");
+  const agyControl = h.get("permission-global-permissionMode");
+  assert.equal(agyControl.popupClassName, "composer-permissions-popup composer-antigravity-permissions-popup");
+  assert.equal(agyControl.popupWidth, 340);
+  assert.equal(agyControl.popupMaxHeight, 340);
+  assert.equal(agyControl.popupNote, "", "设置页默认权限模式菜单不展示顶部说明");
+  assert.equal(agyControl.value, "default", "后端未显式配置空值时归一化为默认询问确认模式");
+  assert.equal(h.save().disabled, true, "空值归一化为默认模式不得误触发未保存状态");
+  assert.deepEqual(agyControl.selectOptions.map(o => o.value), ["default", "accept-edits", "auto", "bypassPermissions"]);
+
+  await h.settings.show("claude:wsl:fixture");
+  const claudeControl = h.get("permission-global-permissionMode");
+  assert.equal(claudeControl.popupClassName, "composer-permissions-popup composer-claude-permissions-popup");
+  assert.equal(claudeControl.popupWidth, 340);
+  assert.equal(claudeControl.popupMaxHeight, 440);
+  assert.equal(claudeControl.popupNote, "", "设置页 Claude 默认权限模式菜单不展示顶部说明");
+  assert.equal(claudeControl.selectOptions.some(o => o.value === ""), false, "设置页默认权限模式不再包含使用原生默认项");
+
+  await h.settings.show("codex:local");
+  assert.equal(h.get("permission-global-approvalPolicy").popupWidth, undefined);
+  assert.equal(h.get("permission-global-sandboxMode").popupWidth, undefined);
+
+  const css = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(css, /\.menu-item-label>\.menu-description\{display:block;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/);
+  assert.doesNotMatch(css, /\.composer-permissions-popup \.popup-option-label small\{text-wrap:pretty\}/);
+});
+
 function composerPermissionHarness({ creating = false, backend = "codex" } = {}) {
   const attributes = new Map(), requests = [], notices = [];
   const button = { dataset: {}, value: "", disabled: false,
@@ -9252,7 +9294,7 @@ function composerPermissionHarness({ creating = false, backend = "codex" } = {})
       scope: "device-a", defaultMode: "default",
       modes: ["default", "manual", "acceptEdits", "plan", "auto", "bypassPermissions"]
     }]] : []), instancePermissionReads: new Map(),
-    permissionLabel, permissionModeKnown, permissionOptions, privateInputScope: value => value.device.id,
+    configurePermissionPopup, permissionLabel, permissionModeKnown, permissionOptions, privateInputScope: value => value.device.id,
     api: async (_, body) => ({ instanceId: body.instanceId, backend: "claude",
       supportedModes: ["default", "acceptEdits", "plan", "auto", "bypassPermissions"],
       settings: { permissionMode: "default" } }),

@@ -1498,6 +1498,9 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .menu-item-label{display:flex;flex-direction:column;gap:var(--menu-label-gap);flex:1;min-width:0;overflow-wrap:anywhere}
 .menu-item-name{font-weight:inherit}
 .menu-description{font-size:var(--menu-description-font-size);font-weight:var(--ui-font-weight,400);line-height:1.5;color:var(--muted);overflow-wrap:anywhere}
+/* 用户要求菜单组件中的描述文本保持单行、不换行，超出显示范围的部分隐藏（省略号截断，完整内容保留在 title 提示中）；
+ * 仅约束菜单项描述（.menu-item-label>.menu-description），保留 .popup-note 与 .menu-empty 等独立说明块多行可读。 */
+.menu-item-label>.menu-description{display:block;max-width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* “＋”定时发送、压缩、目标使用同行说明；排列由调用方显式选择，不再通过业务选择器另设字号。 */
 .menu-item-label-inline{flex-direction:row;align-items:baseline;gap:var(--menu-item-gap);white-space:nowrap}
 .menu-item-label-inline>.menu-item-name{flex-shrink:0}
@@ -1544,7 +1547,6 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 /* @harness-shared-ui:end popup-menu */
 /* 用户确认权限菜单按公共主文字/说明/搜索三档计算，图标 1em、选中仅勾选；入口尺寸及权限风险色保留。 */
 .composer-permissions-popup .popup-title{color:var(--muted)}
-.composer-permissions-popup .popup-option-label small{text-wrap:pretty}
 .composer-codex-permissions-popup .popup-option[data-value=full-access]>.ui-icon,.composer-codex-permissions-popup .popup-option[data-value=full-access]>.popup-option-label>span,.composer-claude-permissions-popup .popup-option[data-value=bypassPermissions]>.ui-icon,.composer-claude-permissions-popup .popup-option[data-value=bypassPermissions]>.popup-option-label>span,.composer-antigravity-permissions-popup .popup-option[data-value=bypassPermissions]>.ui-icon,.composer-antigravity-permissions-popup .popup-option[data-value=bypassPermissions]>.popup-option-label>span{color:var(--permission-elevated-color)}
 .composer-permissions-popup .popup-note{flex-shrink:0;margin:var(--menu-padding) 0 0;padding:var(--menu-item-padding-block) var(--menu-item-padding-inline);border-top:1px solid var(--menu-divider,var(--line))}
 .composer-claude-permissions-popup .popup-note,.composer-antigravity-permissions-popup .popup-note{margin:0 8px 4px;border-top:0;border-bottom:1px solid var(--menu-divider,var(--line))}

@@ -1,6 +1,6 @@
 // 输入区权限选择：按实例读取可用权限模式、更新权限控件并提交修改；权限目录与每个会话、新建草稿的选择记录在 options-state.js。
 
-import { permissionLabel, permissionModeKnown, permissionOptions } from "../../permissions.js";
+import { configurePermissionPopup, permissionLabel, permissionModeKnown, permissionOptions } from "../../permissions.js";
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { setSelectOptions } from "../../ui/select.js";
@@ -100,19 +100,7 @@ export function updateComposerPermissions() {
     : !codex && (!mode || mode === "configured")
     ? (!readMainSessionState().creating && display?.nativeSettings?.permissionMode) || catalog?.defaultMode || "" : mode;
   control.dataset.permissionBackend = activeBackend();
-  control.popupClassName = `composer-permissions-popup composer-${activeBackend()}-permissions-popup`;
-  // 菜单均以 340px 排列图标、说明和勾选；fitPopup 按视口两侧各 8px 收窄，手机入口仍为 28×36px。
-  control.popupWidth = 340;
-  // Claude 五行模式连同标题、说明约需 400px；预留到 440px，矮屏仍由 fitPopup 限高并滚动列表。
-  control.popupMaxHeight = codex ? 360 : antigravity ? 340 : 440;
-  // 用户要求 Codex 标题与“了解更多”保持同一行；Claude 与 Antigravity 仍把说明放到选项上方。
-  control.popupTitle = codex ? "应如何批准 Codex 操作？" : "";
-  control.popupHelp = codex ? { label: "了解更多", href: "https://developers.openai.com/codex/agent-approvals-security" } : null;
-  control.popupHelpAfterTitle = codex;
-  control.popupNotePosition = codex ? "bottom" : "top";
-  control.popupNote = codex ? ""
-    : antigravity ? "通过官方 ACP 协议切换权限；无限制模式采用官方免确认参数"
-    : "“绕过权限”仅在该实例 CLI 支持且已允许时显示";
+  configurePermissionPopup(control, activeBackend());
   if ((isClaude() || antigravity) && !catalog && connected && session?.capabilities?.sessionPermissions === true
       && sessionInstanceEnabled(activeInstanceId())) void loadInstancePermissionCatalog(activeInstanceId());
   let supported = codex ? nativeDefaultsEnabled ? codexCreationDefaults()?.permissionModes || null : null

@@ -54,6 +54,42 @@ export function permissionLabel(backend, mode, creating = false) {
   return option?.shortLabel || option?.label || (backend === "codex" && creating ? "自定义" : "权限");
 }
 
+// 用户要求“设置 → 权限”中的默认权限模式菜单参考会话区权限菜单的处理方式：
+// 统一复用 340px 宽度、权限菜单样式类（含提权警示色）与高度上限；
+// 设置页按用户要求不展示顶部说明（noteOverride: ""），会话区保留顶部/底部说明。
+export function configurePermissionPopup(control, backend, {
+  extraItems = 0,
+  includeCodexHeader = true,
+  noteOverride = null
+} = {}) {
+  const codex = backend !== "claude" && backend !== "antigravity";
+  const antigravity = backend === "antigravity";
+  control.popupClassName = `composer-permissions-popup composer-${backend}-permissions-popup`;
+  // 菜单均以 340px 排列图标、说明和勾选；fitPopup 按视口两侧各 8px 收窄，手机入口仍为 28×36px。
+  control.popupWidth = 340;
+  // Claude 五行模式连同标题、说明约需 400px（预留 440px），Antigravity 四行预留 340px；矮屏仍由 fitPopup 限高并滚动列表。
+  const baseMaxHeight = codex ? 360 : antigravity ? 340 : 440;
+  control.popupMaxHeight = baseMaxHeight + Math.max(0, extraItems) * 60;
+  // 用户要求 Codex 标题与“了解更多”保持同一行；Claude 与 Antigravity 仍把说明放到选项上方。
+  control.popupTitle = codex && includeCodexHeader ? "应如何批准 Codex 操作？" : "";
+  control.popupHelp = codex && includeCodexHeader
+    ? { label: "了解更多", href: "https://developers.openai.com/codex/agent-approvals-security" } : null;
+  control.popupHelpAfterTitle = codex && includeCodexHeader;
+  control.popupNotePosition = codex ? "bottom" : "top";
+  const defaultNote = codex ? ""
+    : antigravity ? "通过官方 ACP 协议切换权限；无限制模式采用官方免确认参数"
+    : "“绕过权限”仅在该实例 CLI 支持且已允许时显示";
+  control.popupNote = noteOverride ?? defaultNote;
+  return control;
+}
+
+// Antigravity 与 Claude 未显式配置默认权限时，后端执行层均固定回退到 default（询问确认 / 手动）；
+// 设置页去除「使用原生默认」项后，将后端返回的空值归一化为该默认模式，既与会话区菜单完全一致又不误标为未保存。
+function fallbackPermissionMode(backend, supportedModes) {
+  const modes = permissionOptions(backend, supportedModes).filter(option => option.value !== "configured");
+  return modes.find(option => ["default", "manual"].includes(option.value))?.value || "";
+}
+
 export function mountInstancePermissions({
   page, element, selectControl, setSelectOptions, setSelectValue, api, getInstances,
   readOnly, authorizationScope, onLoaded = () => {}, onSaved = () => {},
@@ -133,6 +169,7 @@ export function mountInstancePermissions({
     };
     row.append(control);
     fields.append(row);
+    return control;
   }
   function appendSkeletonFields() {
     // 遵循 DESIGN.md 第 28/101/102 条与用户要求：首次无缓存读取按目标后端预置等高整行纯骨架（Codex 2 行，其他 1 行），
@@ -171,8 +208,13 @@ export function mountInstancePermissions({
             "当前访问范围包含本界面不支持的配置，请在原生 config.toml 中调整。"));
       } else {
         const modes = permissionOptions(record.backend, record.supportedModes).filter(option => option.value !== "configured");
-        addField("默认权限模式", "permissionMode", [defaults, ...modes], record.draft.permissionMode,
+        const fallbackMode = fallbackPermissionMode(record.backend, record.supportedModes);
+        // 用户要求设置页「默认权限模式」去除「使用原生默认」项与顶部描述，直接对齐会话区权限菜单；
+        // 仅在无法确认 CLI 支持模式（modes 为空且控件已禁用）时保留默认占位，避免误显示“当前自定义配置”。
+        const options = fallbackMode ? modes : [defaults, ...modes];
+        const control = addField("默认权限模式", "permissionMode", options, record.draft.permissionMode || fallbackMode,
           record.supportedModes?.length === 0);
+        configurePermissionPopup(control, record.backend, { noteOverride: "" });
         if (record.supportedModes?.length === 0)
           fields.append(element("p", "appearance-hint", "暂时无法确认该 CLI 支持的权限模式，请重新读取后再修改。"));
       }
@@ -195,7 +237,9 @@ export function mountInstancePermissions({
     const original = target.backend === "codex" ? {
       approvalPolicy: result.settings.customApproval ? "__custom__" : result.settings.approvalPolicy || "",
       sandboxMode: result.settings.sandboxMode || ""
-    } : { permissionMode: result.settings.permissionMode || "" };
+    } : {
+      permissionMode: result.settings.permissionMode || fallbackPermissionMode(target.backend, result.supportedModes)
+    };
     const dirty = previous && Object.keys(changes(previous)).length;
     // 后台核对保留未保存权限和原编辑版本；配置已变化时显式重读后合并，不能悄悄借新版本覆盖。
     const preserve = !discard && dirty && previous.owner === ownerKey(id);
@@ -282,7 +326,9 @@ export function mountInstancePermissions({
       const original = record.backend === "codex" ? {
         approvalPolicy: result.settings.customApproval ? "__custom__" : result.settings.approvalPolicy || "",
         sandboxMode: result.settings.sandboxMode || ""
-      } : { permissionMode: result.settings.permissionMode || "" };
+      } : {
+        permissionMode: result.settings.permissionMode || fallbackPermissionMode(record.backend, result.supportedModes ?? record.supportedModes)
+      };
       records.set(id, { ...record, ...result, ...result.settings, source: confirmed,
         needsRead: cache?.peek(id)?.blocked === true, original, draft: { ...original },
         message: "已保存至实例全局配置。新会话及后续按实例配置加载的操作使用新设置。" });
