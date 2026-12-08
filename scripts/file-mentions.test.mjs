@@ -328,3 +328,195 @@ test("[行内 @文件提及] 第 1 轮审查回归：停顿字符、未闭合引
     "同偏移 _order 变化时 sameFileMentionsList 必须判定为已修改"
   );
 });
+
+test("[会话右键引用提速] 预热在途去重、缓存同步命中、WSL/mnt 兜底首帧即现引用项与预热事件接线", async () => {
+  const localFilesSrc = await readFile(path.join(assetRoot, "features/local-files.js"), "utf8");
+  const popupSrc = await readFile(path.join(assetRoot, "ui/popup.js"), "utf8");
+  const markdownSrc = await readFile(path.join(assetRoot, "markdown.js"), "utf8");
+
+  const stripExports = src => src
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b)/g, "");
+
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+
+  const apiCalls = [];
+  const opened = [];
+  let activePopup = null;
+  const ctx = vm.createContext({
+    AbortController,
+    Date,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    URL,
+    location: { href: "http://127.0.0.1:45223/" },
+    setTimeout,
+    clearTimeout,
+    matchMedia: () => ({ matches: true }),
+    desktopWindowBridge: () => null,
+    isAndroidContainer: () => false,
+    openAndroidBrowser: async () => {},
+    localFileReference: value => ({ path: value, name: value.split(/[\\/]/).at(-1) || value, line: null }),
+    isOpenableSkillPath: () => false,
+    normalizeSkillFilePath: value => value,
+    openWorkspacePreviewWindow: () => {},
+    notice: () => {},
+    copyText: async () => {},
+    readMainSessionState: () => ({
+      creating: false,
+      selectedId: "t-quote-fast",
+      thread: { id: "t-quote-fast", cwd: "\\\\wsl.localhost\\Ubuntu\\home\\dev\\repo" }
+    }),
+    pageLeaving: false,
+    session: {
+      transport: "remote",
+      readOnly: false,
+      device: { id: "d1" },
+      capabilities: { workspaceFileCapabilities: true, workspacePathsExist: true }
+    },
+    privateInputScope: () => "scope-1",
+    applicationIcon: name => name,
+    fileOpenInMenu: () => null,
+    normalizeWorkspaceRelativePath: normalizeFileMentionPath,
+    resolveTargetWritablePane: () => ({
+      composer: { canInsertFileMention: () => true, insertFileMention: () => ({ ok: true }) }
+    }),
+    relatedSessionView: null,
+    api: (endpoint, payload, _opts, signal) => {
+      const def = deferred();
+      apiCalls.push({ endpoint, payload, signal, def });
+      return def.promise;
+    },
+    get activePopup() { return activePopup; },
+    closePopup: () => { activePopup = null; },
+    closeAppMenus: () => {},
+    openPopup: trigger => {
+      activePopup = { trigger };
+      opened.push({ trigger, values: trigger.menuOptions.map(o => o.value), labels: trigger.menuOptions.map(o => o.label) });
+    },
+    renderPopup: () => {}
+  });
+  const popupSliceStart = popupSrc.indexOf("export let pendingPopup = null;");
+  const popupSliceEnd = popupSrc.indexOf("export let closeAppMenus =");
+  assert.ok(popupSliceStart >= 0 && popupSliceEnd > popupSliceStart);
+  vm.runInContext(stripExports(popupSrc.slice(popupSliceStart, popupSliceEnd)), ctx);
+  vm.runInContext(stripExports(localFilesSrc), ctx);
+
+  // 1) 兜底阶段（capabilities 为 null）：WSL UNC cwd（无 linuxCwd）遇到 Linux 绝对路径，首帧即能算出相对路径并显示「引用此文件到输入框」
+  const actions = ctx.localFileReferenceActions({ openFile: () => {} });
+  const fallbackOptions = actions.getMenuOptions("/home/dev/repo/src/main.rs", null, null);
+  const quoteOption = fallbackOptions.find(opt => opt.value === "quoteFile");
+  assert.ok(quoteOption, "WSL UNC cwd 下 Linux 绝对路径在兜底首帧就应包含引用项");
+  assert.equal(quoteOption.label, "引用此文件到输入框");
+
+  // 2) 预热 + 在途去重：prefetchContextMenu 后紧跟 openContextMenu 复用同一在途请求，返回后再次右键 0ms 同步命中缓存
+  const link = { isConnected: true, dataset: { localFilePath: "/home/dev/repo/src/main.rs" }, closest: () => null };
+  actions.prefetchContextMenu("/home/dev/repo/src/main.rs");
+  assert.equal(apiCalls.length, 1, "预热应发起一次 file-capabilities 请求");
+  actions.openContextMenu(link, "/home/dev/repo/src/main.rs", null, { x: 10, y: 20 });
+  assert.equal(apiCalls.length, 1, "右键紧随预热时应复用在途请求，不重复发包");
+  apiCalls[0].def.resolve({
+    ok: true, exists: true, kind: "file", outsideWorkspace: false, workspaceRelativePath: "src/main.rs",
+    canPreview: true, canOpenBrowserDesktop: false, canOpenBrowserAndroid: false,
+    canReveal: false, canOpenIn: false, openInCategory: "text", size: 42
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opened.length, 1, "在途预热返回后立即弹出完整菜单");
+  assert.ok(opened[0].values.includes("quoteFile"), "弹出菜单首帧即包含 quoteFile");
+
+  actions.openContextMenu(link, "/home/dev/repo/src/main.rs", null, { x: 12, y: 24 });
+  assert.equal(apiCalls.length, 1, "缓存命中后再次右键应同步弹出且不再请求后端");
+  assert.equal(opened.length, 2);
+  assert.ok(opened[1].values.includes("quoteFile"));
+
+  // 3) markdown.js 已接入悬停防抖、右键按下（button===2）与触摸长按预热
+  assert.match(markdownSrc, /event\.button === 2[\s\S]{0,120}triggerPrefetch\(\)/, "右键按下应零延迟触发预热");
+  assert.match(markdownSrc, /addEventListener\("pointerenter"[\s\S]{0,220}triggerPrefetch\(\)/, "鼠标停留应防抖预热");
+});
+
+test("[全站右键菜单提速] 打开方式预热去重与文本编辑器共享缓存、侧栏懒构造与文件树/变更悬停预热", async () => {
+  const openInSrc = await readFile(path.join(assetRoot, "features/session/open-in.js"), "utf8");
+  const actionsSrc = await readFile(path.join(assetRoot, "features/sidebar/actions.js"), "utf8");
+  const sessionFilesSrc = await readFile(path.join(assetRoot, "session-files.js"), "utf8");
+  const sessionToolsSrc = await readFile(path.join(assetRoot, "session-tools.js"), "utf8");
+
+  const stripExports = src => src
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, "")
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b)/g, "");
+
+  // 1) open-in.js: prefetchSubmenu + submenu 在途去重，且同工作区新文本文件 peekSubmenu 共享通用编辑器（不含 defaultApp）
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const calls = [];
+  const item = { id: "t-openin", cwd: "E:\\repo", instanceId: "codex:local" };
+  const openInCtx = vm.createContext({
+    AbortController, Date, Map, Set, Promise, JSON,
+    nativeConnectionVersion: 1, pageLeaving: false, sidebar: { recent: [item] },
+    session: { transport: "desktop", device: { id: "dev-1" }, capabilities: { workspaceOpenIn: true } },
+    privateInputScope: s => s.device.id,
+    threadReadOnlyApartFromOwnership: () => false,
+    element: (_tag, className) => ({ className, setAttribute() {}, append() {} }),
+    icon: name => ({ name }),
+    notice: () => {},
+    performWorkspaceOpenIn: async () => {},
+    api: (endpoint, payload, _id, signal) => {
+      const def = deferred();
+      calls.push({ endpoint, payload, signal, def });
+      return def.promise;
+    }
+  });
+  const openInBody = openInSrc.slice(openInSrc.indexOf("const applicationIds ="), openInSrc.indexOf("export function clientOpenInContext("))
+    + "\n" + openInSrc.slice(openInSrc.indexOf("export function applicationIcon("), openInSrc.indexOf("function preferenceKey("))
+    + "\n" + openInSrc.slice(openInSrc.indexOf("function sidebarOpenInContext("));
+  vm.runInContext(stripExports(openInBody), openInCtx);
+
+  const menuA = openInCtx.fileOpenInMenu("src/a.ts", { getItem: () => item });
+  menuA.prefetchSubmenu();
+  assert.equal(calls.length, 1, "prefetchSubmenu 应发起一次 open-in-targets 请求");
+  const submenuPromise = menuA.submenu({ signal: new AbortController().signal });
+  assert.equal(calls.length, 1, "紧随预热展开二级菜单应复用同一在途请求");
+  calls[0].def.resolve({
+    ok: true, root: item.cwd, path: "src/a.ts",
+    targets: [
+      { target: "vscode", label: "VS Code", available: true },
+      { target: "defaultApp", label: "Default app", available: true }
+    ]
+  });
+  const choicesA = await submenuPromise;
+  assert.deepEqual(choicesA.map(c => c.value), ["vscode", "defaultApp"]);
+
+  const menuB = openInCtx.fileOpenInMenu("src/b.ts", { getItem: () => item });
+  const peekB = menuB.peekSubmenu();
+  assert.deepEqual(peekB?.map(c => c.value), ["vscode"], "同工作区新文本文件应零闪现复用通用编辑器列表且排除 defaultApp");
+
+  // 2) setLazyRowMenuOptions 懒构造：未读取不调用 builder，首次读取缓存，重设后失效重建
+  const lazyStart = actionsSrc.indexOf("export function setLazyRowMenuOptions(");
+  const lazyEnd = actionsSrc.indexOf("export function rowMenu(");
+  assert.ok(lazyStart >= 0 && lazyEnd > lazyStart);
+  const lazyCtx = vm.createContext({ Object });
+  vm.runInContext(stripExports(actionsSrc.slice(lazyStart, lazyEnd)), lazyCtx);
+  const node = {};
+  let buildCount = 0;
+  lazyCtx.setLazyRowMenuOptions(node, () => [{ value: `v-${++buildCount}` }]);
+  assert.equal(buildCount, 0, "挂载懒 builder 时不得提前执行");
+  assert.deepEqual(node.menuOptions, [{ value: "v-1" }]);
+  assert.deepEqual(node.menuOptions, [{ value: "v-1" }]);
+  assert.equal(buildCount, 1, "同一渲染周期内重复读取应复用缓存");
+  lazyCtx.setLazyRowMenuOptions(node, () => [{ value: `v-${++buildCount}` }]);
+  assert.equal(buildCount, 1, "刷新重设 builder 时不得提前执行");
+  assert.deepEqual(node.menuOptions, [{ value: "v-2" }]);
+
+  // 3) 文件树、变更列表与侧栏右键均已接线预热
+  assert.match(actionsSrc, /event\.button === 2[\s\S]{0,160}prefetchRowSubmenus\(menu\)/, "侧栏会话行右键按下应预热子菜单");
+  assert.match(sessionFilesSrc, /addEventListener\("pointerenter"[\s\S]{0,360}prefetchFileMenu\(\)/, "文件树应支持 60ms 悬停防抖预热");
+  assert.match(sessionToolsSrc, /addEventListener\("pointerenter"[\s\S]{0,360}prefetchChangeMenu\(\)/, "变更列表应支持 60ms 悬停防抖预热");
+});

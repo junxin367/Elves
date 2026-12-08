@@ -27,7 +27,7 @@ import { cacheDisplayData, sidebarSnapshot } from "../session/thread-cache.js";
 import {
   bindSidebarRowMenu, changeSidebar, filterSideThreadSidebar, hasPendingRecentPrioritySort,
   independentThreadWindowAvailable, openIndependentThreadWindow, renameSidebarThread,
-  restoreSidebarPreferences, rowMenu, setRecentPrioritySort, sidebarBusy, sidebarFilters,
+  restoreSidebarPreferences, rowMenu, setLazyRowMenuOptions, setRecentPrioritySort, sidebarBusy, sidebarFilters,
   toggleRecentPinnedVisible
 } from "./actions.js";
 import { sharedSettingsState } from "../settings/shared-state.js";
@@ -1302,7 +1302,7 @@ export function renderSidebar() {
     if (!readOnly) {
       const pinned = pinnedIds.has(item.id) || item.pinned;
       const menuLabel = `${item.title} 的会话菜单`;
-      const options = threadMenuOptions(item, {
+      const buildOptions = () => threadMenuOptions(item, {
         pinned, deletion, deleting, independentWindow: independentThreadWindowAvailable(),
         openIn: threadOpenInMenu(item, {
           isAvailable: () => !threadDeletions.has(threadDeletionKey(item.id))
@@ -1315,8 +1315,9 @@ export function renderSidebar() {
         rename: () => renameSidebarThread(item),
         deleteThread: () => deleting ? checkThreadDeletion(deletion) : deleteSidebarThread(item)
       });
+      const lazyMenu = typeof setLazyRowMenuOptions === "function";
       if (!entry.menu) {
-        const menu = rowMenu(domId("thread-menu", rowKey), menuLabel, options);
+        const menu = rowMenu(domId("thread-menu", rowKey), menuLabel, lazyMenu ? buildOptions : buildOptions());
         menu.popupClassName = "thread-row-popup";
         // 与 Codex 参考菜单一致保留图标列和子菜单箭头；宽度与 style.css 中的紧凑会话菜单同步核对。
         menu.popupWidth = 224;
@@ -1324,7 +1325,8 @@ export function renderSidebar() {
         entry.menu = menu;
         bindSidebarRowMenu(container, menu);
       } else {
-        entry.menu.menuOptions = options;
+        if (lazyMenu) setLazyRowMenuOptions(entry.menu, buildOptions);
+        else entry.menu.menuOptions = buildOptions();
         if (entry.menu.title !== menuLabel) entry.menu.title = menuLabel;
         if (entry.menu.getAttribute("aria-label") !== menuLabel) entry.menu.setAttribute("aria-label", menuLabel);
         entry.menu.disabled = menuDisabled;
@@ -1426,22 +1428,25 @@ export function renderSidebar() {
     if (entry.projectTitle.getAttribute("aria-expanded") !== String(projectExpanded))
       entry.projectTitle.setAttribute("aria-expanded", String(projectExpanded));
     if (!readOnly) {
-      const openInExplorer = typeof projectOpenInExplorer === "function" ? projectOpenInExplorer(project) : null;
       const menuLabel = `${project.name} 的项目菜单`;
-      const options = typeof projectMenuOptions === "function"
-        ? projectMenuOptions(project, {
-            openInExplorer,
-            startChat: () => startNewChat(project.id),
-            togglePinned: () => changeSidebar({ projectId: project.id, pinned: !project.pinned })
-          })
-        : [
-            { value: "newChat", label: "在此项目新建会话", icon: "plus", action: () => startNewChat(project.id) },
-            { value: "pin", label: project.pinned ? "取消置顶项目" : "置顶项目", icon: "pin",
-              action: () => changeSidebar({ projectId: project.id, pinned: !project.pinned }) }
-          ];
+      const buildOptions = () => {
+        const openInExplorer = typeof projectOpenInExplorer === "function" ? projectOpenInExplorer(project) : null;
+        return typeof projectMenuOptions === "function"
+          ? projectMenuOptions(project, {
+              openInExplorer,
+              startChat: () => startNewChat(project.id),
+              togglePinned: () => changeSidebar({ projectId: project.id, pinned: !project.pinned })
+            })
+          : [
+              { value: "newChat", label: "在此项目新建会话", icon: "plus", action: () => startNewChat(project.id) },
+              { value: "pin", label: project.pinned ? "取消置顶项目" : "置顶项目", icon: "pin",
+                action: () => changeSidebar({ projectId: project.id, pinned: !project.pinned }) }
+            ];
+      };
+      const lazyMenu = typeof setLazyRowMenuOptions === "function";
       const { header } = entry;
       if (!entry.menu) {
-        const projectMenu = rowMenu(domId("project-menu", project.id), menuLabel, options);
+        const projectMenu = rowMenu(domId("project-menu", project.id), menuLabel, lazyMenu ? buildOptions : buildOptions());
         projectMenu.popupClassName = "thread-row-popup";
         // 按方案 B 统一紧凑右键下限 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH）并随内容自适应。
         projectMenu.popupWidth = 112;
@@ -1451,7 +1456,8 @@ export function renderSidebar() {
         // 项目行右键、触屏长按、ContextMenu/Shift+F10 与“…”按钮共用同一项目菜单。
         bindSidebarRowMenu(header, projectMenu);
       } else {
-        entry.menu.menuOptions = options;
+        if (lazyMenu) setLazyRowMenuOptions(entry.menu, buildOptions);
+        else entry.menu.menuOptions = buildOptions();
         if (entry.menu.title !== menuLabel) entry.menu.title = menuLabel;
         if (entry.menu.getAttribute("aria-label") !== menuLabel) entry.menu.setAttribute("aria-label", menuLabel);
         entry.menu.disabled = menuDisabled;

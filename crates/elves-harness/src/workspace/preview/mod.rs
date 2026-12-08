@@ -81,7 +81,7 @@ fn sample(file: &mut File, size: u64) -> Result<Vec<u8>, ApiError> {
 // 用户要求（UI-005）：文件右键菜单按真实文件能力隐藏不适用项，而非仅靠扩展名猜测。
 // probe_disk_file() 与 inspect() 共用唯一的 classify_disk_file() 真源分类，
 // 避免探测逻辑与实际预览分支长期并行产生漂移；探测模式仍仅做轻量校验，不执行 PDF 页渲染或全量文档解析。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DiskFileCapabilities {
     pub size: u64,
     pub can_preview: bool,

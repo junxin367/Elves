@@ -193,7 +193,9 @@ const FILE_MENU_UNSUPPORTED_BINARY_EXTS = new Set([
 const FILE_MENU_ANDROID_MAX_BROWSER_BYTES = 4 * 1024 * 1024;
 const FILE_MENU_PDF_MAX_PREVIEW_BYTES = 32 * 1024 * 1024;
 const FILE_MENU_LARGE_BINARY_MAX_PREVIEW_BYTES = 64 * 1024 * 1024;
-const FILE_MENU_CAPABILITY_CACHE_TTL_MS = 3000;
+// 用户要求优化会话右键菜单「引用」项判断速度：将文件能力缓存延长至 15s（与 paths-exist 对齐），
+// 并结合在途请求复用与右键前预热，让菜单弹出时直接命中完整能力；授权或会话变更由 invalidateFileMenuCapabilities 清空。
+const FILE_MENU_CAPABILITY_CACHE_TTL_MS = 15000;
 const FILE_MENU_CAPABILITY_CACHE_MAX = 128;
 const FILE_MENU_CAPABILITY_WAIT_MS = 180;
 // 用户选择方案 2：正文隐式文件引用批量存在性探测缓存（15s 短缓存，最多 512 项，单批上限 64 条且受 192 KiB 字节预算约束）。
@@ -307,6 +309,9 @@ function normalizeFileMenuCapabilities(raw) {
 }
 
 const fileMenuCapabilitiesCache = new Map();
+const fileMenuCapabilitiesInFlight = new Map();
+const ownerWorkspaceRootCache = new Map();
+let fileMenuCapabilitiesEpoch = 0;
 const filePathsExistCache = new Map();
 const filePathsExistBatches = new Map();
 const filePathsExistInFlight = new Map();
@@ -327,6 +332,9 @@ function utf8ByteLength(value) {
 
 export function invalidateFileMenuCapabilities() {
   fileMenuCapabilitiesCache.clear();
+  fileMenuCapabilitiesInFlight.clear();
+  ownerWorkspaceRootCache.clear();
+  fileMenuCapabilitiesEpoch++;
   filePathsExistCache.clear();
   filePathsExistEpoch++;
   for (const batch of filePathsExistBatches.values()) {
@@ -592,24 +600,134 @@ export function peekFileMenuCapabilities(cacheKey) {
   return hit.value;
 }
 
-export async function probeFileMenuCapabilities(payload, { cacheKey = "", signal = null } = {}) {
+function raceWithAbortSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener?.("abort", onAbort);
+      resolve(value);
+    };
+    const onAbort = () => finish(null);
+    signal.addEventListener?.("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(finish, () => finish(null));
+  });
+}
+
+export async function probeFileMenuCapabilities(payload, {
+  cacheKey = "", signal = null, ownerKey = "", requestedPath = ""
+} = {}) {
   if (session?.capabilities?.workspaceFileCapabilities !== true || typeof api !== "function" || !payload) return null;
   const cached = peekFileMenuCapabilities(cacheKey);
   if (cached) return cached;
-  try {
-    const raw = await api("/api/workspace/file-capabilities", payload, undefined, signal);
-    const normalized = normalizeFileMenuCapabilities(raw);
-    if (normalized && cacheKey) {
-      fileMenuCapabilitiesCache.delete(cacheKey);
-      fileMenuCapabilitiesCache.set(cacheKey, { value: normalized, at: Date.now() });
-      while (fileMenuCapabilitiesCache.size > FILE_MENU_CAPABILITY_CACHE_MAX) {
-        fileMenuCapabilitiesCache.delete(fileMenuCapabilitiesCache.keys().next().value);
-      }
-    }
-    return normalized;
-  } catch {
-    return null;
+  const existing = cacheKey ? fileMenuCapabilitiesInFlight.get(cacheKey) : null;
+  if (existing && existing.epoch === fileMenuCapabilitiesEpoch && !existing.signal?.aborted) {
+    return raceWithAbortSignal(existing.promise, signal);
   }
+  const epoch = fileMenuCapabilitiesEpoch;
+  // 无 signal 的预热请求可由随后到来的 contextmenu 无缝复用；
+  // 由打开菜单直接发起的请求同步调用 api() 并保留原始 signal，取消等待时可立即 abort。
+  let rawPromise;
+  try {
+    rawPromise = Promise.resolve(api("/api/workspace/file-capabilities", payload, undefined, signal));
+  } catch (error) {
+    rawPromise = Promise.reject(error);
+  }
+  const promise = rawPromise
+    .then(raw => {
+      if (signal?.aborted) return null;
+      const normalized = normalizeFileMenuCapabilities(raw);
+      if (normalized && cacheKey && epoch === fileMenuCapabilitiesEpoch) {
+        fileMenuCapabilitiesCache.delete(cacheKey);
+        fileMenuCapabilitiesCache.set(cacheKey, { value: normalized, at: Date.now() });
+        while (fileMenuCapabilitiesCache.size > FILE_MENU_CAPABILITY_CACHE_MAX) {
+          fileMenuCapabilitiesCache.delete(fileMenuCapabilitiesCache.keys().next().value);
+        }
+        if (ownerKey && requestedPath) {
+          rememberOwnerWorkspaceRoot(ownerKey, requestedPath, normalized);
+        }
+      }
+      return normalized;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (cacheKey && fileMenuCapabilitiesInFlight.get(cacheKey)?.promise === promise) {
+        fileMenuCapabilitiesInFlight.delete(cacheKey);
+      }
+    });
+  if (cacheKey) {
+    fileMenuCapabilitiesInFlight.set(cacheKey, { epoch, promise, signal });
+    signal?.addEventListener?.("abort", () => {
+      if (fileMenuCapabilitiesInFlight.get(cacheKey)?.promise === promise) {
+        fileMenuCapabilitiesInFlight.delete(cacheKey);
+      }
+    }, { once: true });
+  }
+  return promise;
+}
+
+function deriveWorkspaceRootFromCapabilities(requestedPath, workspaceRelativePath) {
+  const cleanReq = stripExtendedPathPrefix(requestedPath).replaceAll("\\", "/").replace(/\/+$/u, "");
+  const cleanRel = String(workspaceRelativePath || "").trim().replaceAll("\\", "/").replace(/^\/+|\/+$/u, "");
+  if (!cleanReq || !cleanRel || !isAbsoluteFilePath(cleanReq)) return "";
+  const windowsStyle = /^[a-z]:\//iu.test(cleanReq) || cleanReq.startsWith("//");
+  const reqCmp = windowsStyle ? cleanReq.toLowerCase() : cleanReq;
+  const relCmp = windowsStyle ? cleanRel.toLowerCase() : cleanRel;
+  if (!reqCmp.endsWith(`/${relCmp}`)) return "";
+  const root = cleanReq.slice(0, cleanReq.length - cleanRel.length - 1);
+  if (!root) return "/";
+  if (/^[a-z]:$/iu.test(root)) return `${root}/`;
+  return root;
+}
+
+function rememberOwnerWorkspaceRoot(ownerKey, requestedPath, capabilities) {
+  if (!ownerKey || capabilities?.outsideWorkspace !== false || !capabilities?.workspaceRelativePath) return;
+  const root = deriveWorkspaceRootFromCapabilities(requestedPath, capabilities.workspaceRelativePath);
+  if (!root) return;
+  ownerWorkspaceRootCache.delete(ownerKey);
+  ownerWorkspaceRootCache.set(ownerKey, root);
+  while (ownerWorkspaceRootCache.size > 32) {
+    ownerWorkspaceRootCache.delete(ownerWorkspaceRootCache.keys().next().value);
+  }
+}
+
+function expandWorkspaceBaseDirs(owner) {
+  const wslUncCwd = owner?.item?.wslDistribution && owner?.item?.linuxCwd?.startsWith("/")
+    ? `//wsl.localhost/${owner.item.wslDistribution}${owner.item.linuxCwd}` : "";
+  const knownRoot = owner?.key ? ownerWorkspaceRootCache.get(owner.key) || "" : "";
+  const seeds = [knownRoot, owner?.item?.cwd, owner?.item?.linuxCwd, wslUncCwd].filter(Boolean);
+  const expanded = [];
+  const pushUnique = dir => {
+    const clean = stripExtendedPathPrefix(dir);
+    if (clean && !expanded.includes(clean)) expanded.push(clean);
+  };
+  for (const seed of seeds) {
+    pushUnique(seed);
+    const slash = stripExtendedPathPrefix(seed).replaceAll("\\", "/");
+    const wslMatch = /^\/\/(?:wsl\.localhost|wsl\$)\/[^/]+(\/.*)$/iu.exec(slash);
+    if (wslMatch?.[1]) pushUnique(wslMatch[1]);
+    const winDrive = /^([a-z]):\/(.*)$/iu.exec(slash);
+    if (winDrive) pushUnique(`/mnt/${winDrive[1].toLowerCase()}/${winDrive[2]}`);
+    const mntDrive = /^\/mnt\/([a-z])\/(.*)$/u.exec(slash);
+    if (mntDrive) pushUnique(`${mntDrive[1].toUpperCase()}:/${mntDrive[2]}`);
+  }
+  return expanded;
+}
+
+export function prefetchFileMenuCapabilities(probe) {
+  if (!probe?.payload || !probe?.cacheKey) return null;
+  if (session?.capabilities?.workspaceFileCapabilities !== true || typeof api !== "function") return null;
+  if (peekFileMenuCapabilities(probe.cacheKey)) return null;
+  const existing = fileMenuCapabilitiesInFlight.get(probe.cacheKey);
+  if (existing && existing.epoch === fileMenuCapabilitiesEpoch) return existing.promise;
+  return probeFileMenuCapabilities(probe.payload, {
+    cacheKey: probe.cacheKey,
+    ownerKey: probe.ownerKey || "",
+    requestedPath: probe.requestedPath || ""
+  });
 }
 
 export function openPopupWithFileCapabilities({
@@ -633,7 +751,12 @@ export function openPopupWithFileCapabilities({
     waitMs: FILE_MENU_CAPABILITY_WAIT_MS,
     cancelOnScroll,
     owns,
-    load: signal => probeFileMenuCapabilities(probe.payload, { cacheKey: probe.cacheKey, signal }),
+    load: signal => probeFileMenuCapabilities(probe.payload, {
+      cacheKey: probe.cacheKey,
+      signal,
+      ownerKey: probe.ownerKey || "",
+      requestedPath: probe.requestedPath || ""
+    }),
     buildOptions,
     onOpen
   });
@@ -823,17 +946,25 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
   const buildOptions = (path, line, owner, capabilities = null, triggerNode = null) => {
     const opening = fileOpenInMenu(path, { getItem: () => owns(owner) ? owner.item : null });
     const showIndependentWindow = independentFileWindowSupported();
-    const wslUncCwd = owner?.item?.wslDistribution && owner?.item?.linuxCwd?.startsWith("/")
-      ? `//wsl.localhost/${owner.item.wslDistribution}${owner.item.linuxCwd}` : "";
-    const baseDirs = [owner?.item?.cwd, owner?.item?.linuxCwd, wslUncCwd].filter(Boolean);
+    const baseDirs = expandWorkspaceBaseDirs(owner);
     const { fullPath, relativePath } = resolveFileCopyPaths(path, { baseDirs, workspaceRelative: false });
     const resolvedPreview = resolvePreviewTarget(path, line, owner);
+    // 兜底阶段（capabilities 为空）优先复用正文渲染期已落库的路径探活结果，避免目录链接先显示「引用此文件」再跳变。
+    const fallbackKind = (() => {
+      if (triggerNode?.dataset?.fileMentionDir === "true") return "directory";
+      if (!capabilities && owner?.key) {
+        const ref = resolveActionableFileReference(path);
+        const verified = ref ? peekVerifiedFilePath(owner.key, ref.path, { includeDirectories: true }) : null;
+        if (verified && typeof verified === "object" && verified.kind === "directory") return "directory";
+      }
+      return "file";
+    })();
     // 用户要求（UI-005）：按真实文件能力与场景隐藏不适用项，保持固定顺序；
     // 浏览器打开沿用 Android 内置/其他端系统默认浏览器，复制均不附加行号，旧会话/授权的操作不得借用当前身份。
     return buildFileContextMenuOptions({
       valid: owns(owner),
       path,
-      kind: triggerNode?.dataset?.fileMentionDir === "true" ? "directory" : "file",
+      kind: fallbackKind,
       capabilities,
       canOpenFile: typeof openFile === "function",
       onOpenFile: () => preview(path, line, owner),
@@ -977,6 +1108,17 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     getMenuOptions(path, line, capabilities = null) {
       return buildOptions(path, line, currentOwner(), capabilities);
     },
+    prefetchContextMenu(path) {
+      const owner = currentOwner();
+      const reference = owns(owner) ? resolveActionableFileReference(path) : null;
+      if (!owner || !reference) return null;
+      return prefetchFileMenuCapabilities({
+        cacheKey: JSON.stringify([owner.key, "file", "cwd", reference.path]),
+        payload: { threadId: owner.item.id, kind: "file", path: reference.path, pathBase: "cwd" },
+        ownerKey: owner.key,
+        requestedPath: reference.path
+      });
+    },
     openContextMenu(link, path, line, position, onOpen = null) {
       const owner = currentOwner();
       const reference = owns(owner) ? resolveActionableFileReference(path) : null;
@@ -984,7 +1126,9 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
       const probe = owner && reference
         ? {
           cacheKey: JSON.stringify([owner.key, "file", "cwd", reference.path]),
-          payload: { threadId: owner.item.id, kind: "file", path: reference.path, pathBase: "cwd" }
+          payload: { threadId: owner.item.id, kind: "file", path: reference.path, pathBase: "cwd" },
+          ownerKey: owner.key,
+          requestedPath: reference.path
         }
         : null;
       return openPopupWithFileCapabilities({

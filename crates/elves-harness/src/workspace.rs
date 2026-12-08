@@ -45,6 +45,14 @@ const MAX_STDERR_BYTES: usize = 8 * 1024;
 const MAX_SAFE_DIRECTORY_BYTES: usize = 64 * 1024;
 const MAX_SAFE_DIRECTORIES: usize = 256;
 const SAFE_DIRECTORY_CACHE_TTL: Duration = Duration::from_secs(5);
+// 用户要求优化会话右键菜单「引用」项判断速度：为 resolve_workspace_root 增加带本地 .git 与规范路径核验的短期内存缓存，
+// 避免每次 /api/workspace/file-capabilities 或 paths-exist 探测重复拉起 git rev-parse --show-toplevel 子进程。
+const WORKSPACE_ROOT_CACHE_TTL: Duration = Duration::from_secs(30);
+const WORKSPACE_ROOT_CACHE_MAX_ENTRIES: usize = 128;
+// 桌面端文件右键依次触发 file-capabilities 与 open-in-targets；按 (路径, 长度, 修改时间) 短期缓存磁盘分类结果，
+// 消除第二次重复打开文件读头判型的磁盘 IO，文件任何改动都会因 len/modified 变化立即失效。
+const DISK_FILE_CAPS_CACHE_TTL: Duration = Duration::from_secs(15);
+const DISK_FILE_CAPS_CACHE_MAX_ENTRIES: usize = 256;
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 // 多仓库按目录发现，最多扫描 2 万个目录、10 万个目录项或 5 秒；
@@ -124,6 +132,42 @@ struct SafeDirectoryCache {
 
 static SAFE_DIRECTORY_CACHE: OnceLock<tokio::sync::Mutex<Option<SafeDirectoryCache>>> =
     OnceLock::new();
+
+#[derive(Clone, PartialEq, Eq)]
+struct GitMarkerFingerprint {
+    is_dir: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone)]
+struct WorkspaceRootCacheEntry {
+    root: PathBuf,
+    canonical_cwd: PathBuf,
+    is_git_repo: bool,
+    git_marker: Option<GitMarkerFingerprint>,
+    loaded_at: Instant,
+}
+
+static WORKSPACE_ROOT_CACHE: OnceLock<std::sync::Mutex<HashMap<PathBuf, WorkspaceRootCacheEntry>>> =
+    OnceLock::new();
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DiskFileCapsCacheKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone)]
+struct DiskFileCapsCacheEntry {
+    caps: preview::DiskFileCapabilities,
+    loaded_at: Instant,
+}
+
+static DISK_FILE_CAPS_CACHE: OnceLock<
+    std::sync::Mutex<HashMap<DiskFileCapsCacheKey, DiskFileCapsCacheEntry>>,
+> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Blob {
@@ -726,11 +770,61 @@ pub(super) fn open_in_file_path(root: &Path, relative: &str) -> Result<PathBuf, 
     Ok(root.join(relative))
 }
 
+fn probe_disk_file_cached(
+    file: &mut File,
+    root: &Path,
+    relative: &str,
+) -> Result<preview::DiskFileCapabilities, ApiError> {
+    let cache_key = safe_local_path(root, relative).ok().and_then(|resolved| {
+        let meta = file.metadata().ok()?;
+        Some(DiskFileCapsCacheKey {
+            path: resolved,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    });
+    if let Some(key) = &cache_key {
+        let cache = DISK_FILE_CAPS_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get(key)
+            && entry.loaded_at.elapsed() < DISK_FILE_CAPS_CACHE_TTL
+        {
+            return Ok(entry.caps);
+        }
+    }
+    let caps = preview::probe_disk_file(file, relative)?;
+    if let Some(key) = cache_key {
+        let cache = DISK_FILE_CAPS_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, existing| existing.loaded_at.elapsed() < DISK_FILE_CAPS_CACHE_TTL);
+        if guard.len() >= DISK_FILE_CAPS_CACHE_MAX_ENTRIES && !guard.contains_key(&key)
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, value)| value.loaded_at)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            key,
+            DiskFileCapsCacheEntry {
+                caps,
+                loaded_at: Instant::now(),
+            },
+        );
+    }
+    Ok(caps)
+}
+
 // 用户要求（UI-005）：文件级「打开方式」按真实内容区分文本类与非文本类，复用同一份能力探测，不另写后缀表。
 pub(super) fn file_open_in_is_text(root: &Path, relative: &str) -> Result<bool, ApiError> {
     let mut file =
         open_local(root, relative)?.ok_or_else(|| ApiError::new(404, "文件不存在或已被删除"))?;
-    Ok(preview::probe_disk_file(&mut file, relative)?.is_text_like)
+    Ok(probe_disk_file_cached(&mut file, root, relative)?.is_text_like)
 }
 
 fn empty_file_capabilities() -> Value {
@@ -768,7 +862,7 @@ fn probe_disk_capabilities_json(root: &Path, relative: &str) -> Result<Value, Ap
     }
     match open_local(root, relative) {
         Ok(Some(mut file)) => {
-            let caps = preview::probe_disk_file(&mut file, relative)?;
+            let caps = probe_disk_file_cached(&mut file, root, relative)?;
             Ok(json!({
                 "ok": true,
                 "exists": true,
@@ -875,18 +969,19 @@ pub(super) async fn file_capabilities_value(
                 }
                 Err(error) => return Err(error),
             };
-            let can_preview = match repo.change_can_preview(&requested, &section).await {
+            let repo_root = repo.root.clone();
+            let rel = requested.clone();
+            // 并行执行 Git 差异可预览判定与磁盘原件能力探测，缩短变更项右键响应耗时。
+            let (preview_res, disk_res) = tokio::join!(
+                repo.change_can_preview(&requested, &section),
+                tokio::task::spawn_blocking(move || probe_disk_capabilities_json(&repo_root, &rel))
+            );
+            let can_preview = match preview_res {
                 Ok(value) => value,
                 Err(error) if matches!(error.code, 403 | 404 | 409 | 422) => false,
                 Err(error) => return Err(error),
             };
-            let repo_root = repo.root.clone();
-            let rel = requested.clone();
-            let mut disk = tokio::task::spawn_blocking(move || {
-                probe_disk_capabilities_json(&repo_root, &rel)
-            })
-            .await
-            .map_err(|_| ApiError::new(503, "无法确认文件能力"))??;
+            let mut disk = disk_res.map_err(|_| ApiError::new(503, "无法确认文件能力"))??;
             // 变更列表的「打开文件 / 独立窗口打开」取决于 Git 差异可读性（文本或图片 <= 4 MiB），
             // 与磁盘原件是否存在及原件自身格式能力分开计算。
             disk["canPreview"] = json!(can_preview);
@@ -3351,10 +3446,81 @@ fn revision_payload(mut payload: Value, if_revision: Option<&str>) -> Result<Val
     Ok(payload)
 }
 
+fn git_marker_fingerprint(dir: &Path) -> Option<GitMarkerFingerprint> {
+    let metadata = std::fs::symlink_metadata(dir.join(".git")).ok()?;
+    if is_link(&metadata) || (!metadata.is_dir() && !metadata.is_file()) {
+        return None;
+    }
+    Some(GitMarkerFingerprint {
+        is_dir: metadata.is_dir(),
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+fn verify_cached_workspace_root(cwd: &Path, entry: &WorkspaceRootCacheEntry) -> Option<PathBuf> {
+    let canonical_cwd = std::fs::canonicalize(cwd).ok()?;
+    if canonical_cwd != entry.canonical_cwd {
+        return None;
+    }
+    if entry.is_git_repo {
+        let marker = git_marker_fingerprint(&entry.root)?;
+        if Some(marker) != entry.git_marker {
+            return None;
+        }
+        // 确认 cwd 与缓存 root 之间没有新创建的内层 .git 仓库。
+        let mut cursor = canonical_cwd.as_path();
+        while cursor != entry.root {
+            if has_repository_marker(cursor) {
+                return None;
+            }
+            cursor = cursor.parent()?;
+        }
+        if !workspace_root_matches(cwd, &entry.root) {
+            return None;
+        }
+        return Some(entry.root.clone());
+    }
+    // 非 Git 工作区：若向上任意祖先目录新出现 .git 标记则失效重查。
+    for ancestor in canonical_cwd.ancestors() {
+        if has_repository_marker(ancestor) {
+            return None;
+        }
+    }
+    if !workspace_root_matches(cwd, &entry.root) {
+        return None;
+    }
+    Some(entry.root.clone())
+}
+
 pub(crate) async fn resolve_workspace_root(
     cwd: PathBuf,
     authorization: &HarnessAuthorization,
 ) -> Result<PathBuf, ApiError> {
+    authorization
+        .check()
+        .await
+        .map_err(super::authorization_error)?;
+    let cached_entry = {
+        let cache = WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(&cwd)
+            .filter(|entry| entry.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL)
+            .cloned()
+    };
+    if let Some(entry) = cached_entry {
+        let cwd_check = cwd.clone();
+        if let Ok(Some(verified_root)) =
+            tokio::task::spawn_blocking(move || verify_cached_workspace_root(&cwd_check, &entry))
+                .await
+        {
+            return Ok(verified_root);
+        }
+    }
+
     let output = git(
         &cwd,
         &["rev-parse", "--show-toplevel"],
@@ -3365,6 +3531,7 @@ pub(crate) async fn resolve_workspace_root(
     if output.truncated {
         return Err(ApiError::new(503, "Git 仓库目录超过读取上限"));
     }
+    let is_git_repo = output.success;
     let root = if output.success {
         let root = String::from_utf8(output.bytes)
             .map_err(|_| ApiError::new(422, "Git 仓库路径编码无法识别"))?;
@@ -3374,16 +3541,52 @@ pub(crate) async fn resolve_workspace_root(
         // 非 Git 的多仓库容器以会话工作目录为边界，不要求容器自身有 .git。
         cwd.clone()
     };
-    tokio::task::spawn_blocking(move || {
+    let cwd_for_cache = cwd.clone();
+    let (verified_root, cache_entry) = tokio::task::spawn_blocking(move || {
         let root = std::fs::canonicalize(root)
             .map_err(|_| ApiError::new(404, "当前会话的工作目录已失效"))?;
         if !workspace_root_matches(&cwd, &root) {
             return Err(ApiError::new(403, "项目目录与当前会话不一致"));
         }
-        Ok(root)
+        let cache_entry = std::fs::canonicalize(&cwd).ok().map(|canonical_cwd| {
+            let git_marker = if is_git_repo {
+                git_marker_fingerprint(&root)
+            } else {
+                None
+            };
+            WorkspaceRootCacheEntry {
+                root: root.clone(),
+                canonical_cwd,
+                is_git_repo,
+                git_marker,
+                loaded_at: Instant::now(),
+            }
+        });
+        Ok((root, cache_entry))
     })
     .await
-    .map_err(|_| ApiError::new(503, "无法读取项目目录"))?
+    .map_err(|_| ApiError::new(503, "无法读取项目目录"))??;
+
+    if let Some(entry) = cache_entry
+        && (!entry.is_git_repo || entry.git_marker.is_some())
+    {
+        let cache = WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, existing| existing.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL);
+        if guard.len() >= WORKSPACE_ROOT_CACHE_MAX_ENTRIES && !guard.contains_key(&cwd_for_cache)
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, value)| value.loaded_at)
+                .map(|(key, _)| key.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(cwd_for_cache, entry);
+    }
+
+    Ok(verified_root)
 }
 
 fn has_repository_marker(root: &Path) -> bool {
@@ -3618,37 +3821,101 @@ impl WorkspaceRepositories {
 
 impl Repository {
     async fn discover(cwd: PathBuf, authorization: HarnessAuthorization) -> Result<Self, ApiError> {
+        authorization
+            .check()
+            .await
+            .map_err(super::authorization_error)?;
+        let raw_cwd = cwd.clone();
         let cwd = tokio::task::spawn_blocking(move || {
             std::fs::canonicalize(cwd)
                 .map_err(|_| ApiError::new(404, "当前会话的工作目录不存在或无法读取"))
         })
         .await
         .map_err(|_| ApiError::new(503, "无法读取当前会话的工作目录"))??;
-        let result = git(
-            &cwd,
-            &["rev-parse", "--show-toplevel"],
-            32 * 1024,
-            &authorization,
-        )
-        .await?;
-        if is_dubious_ownership_error(&result) {
-            return Err(ApiError::new(
-                403,
-                "Git 因目录所有权校验拒绝读取该仓库，请在 Git 全局配置中添加 safe.directory 后重试",
-            ));
-        }
-        if !result.success || result.truncated {
-            return Err(ApiError::new(422, "当前会话的工作目录不在 Git 仓库中"));
-        }
-        let root = String::from_utf8(result.bytes)
-            .map_err(|_| ApiError::new(422, "Git 仓库路径编码无法识别"))?;
-        let root = root.strip_suffix('\n').unwrap_or(&root);
-        let root = root.strip_suffix('\r').unwrap_or(root);
-        let root = PathBuf::from(root);
-        let root = tokio::task::spawn_blocking(move || std::fs::canonicalize(root))
+        // 优先复用 WORKSPACE_ROOT_CACHE 已核验的 Git 仓库根，省去每次变更右键重复拉起 git rev-parse --show-toplevel；
+        // 后续 rev-parse --verify HEAD 仍会继续执行 dubious ownership 与最新 HEAD 校验。
+        let cached_git_entry = {
+            let cache = WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+            let guard = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .get(&raw_cwd)
+                .or_else(|| guard.get(&cwd))
+                .filter(|entry| {
+                    entry.is_git_repo && entry.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL
+                })
+                .cloned()
+        };
+        let cached_root = if let Some(entry) = cached_git_entry {
+            let cwd_check = cwd.clone();
+            tokio::task::spawn_blocking(move || verify_cached_workspace_root(&cwd_check, &entry))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let root = if let Some(root) = cached_root {
+            root
+        } else {
+            let result = git(
+                &cwd,
+                &["rev-parse", "--show-toplevel"],
+                32 * 1024,
+                &authorization,
+            )
+            .await?;
+            if is_dubious_ownership_error(&result) {
+                return Err(ApiError::new(
+                    403,
+                    "Git 因目录所有权校验拒绝读取该仓库，请在 Git 全局配置中添加 safe.directory 后重试",
+                ));
+            }
+            if !result.success || result.truncated {
+                return Err(ApiError::new(422, "当前会话的工作目录不在 Git 仓库中"));
+            }
+            let root = String::from_utf8(result.bytes)
+                .map_err(|_| ApiError::new(422, "Git 仓库路径编码无法识别"))?;
+            let root = root.strip_suffix('\n').unwrap_or(&root);
+            let root = root.strip_suffix('\r').unwrap_or(root);
+            let root = PathBuf::from(root);
+            let cwd_for_entry = cwd.clone();
+            let (root, marker) = tokio::task::spawn_blocking(move || {
+                let canonical = std::fs::canonicalize(root)?;
+                let marker = git_marker_fingerprint(&canonical);
+                Ok::<_, std::io::Error>((canonical, marker))
+            })
             .await
             .map_err(|_| ApiError::new(503, "无法读取 Git 仓库目录"))?
             .map_err(|_| ApiError::new(404, "Git 仓库目录已失效"))?;
+            if marker.is_some() {
+                let entry = WorkspaceRootCacheEntry {
+                    root: root.clone(),
+                    canonical_cwd: cwd_for_entry.clone(),
+                    is_git_repo: true,
+                    git_marker: marker,
+                    loaded_at: Instant::now(),
+                };
+                let cache =
+                    WORKSPACE_ROOT_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.retain(|_, existing| existing.loaded_at.elapsed() < WORKSPACE_ROOT_CACHE_TTL);
+                if guard.len() >= WORKSPACE_ROOT_CACHE_MAX_ENTRIES
+                    && !guard.contains_key(&cwd_for_entry)
+                    && let Some(oldest_key) = guard
+                        .iter()
+                        .min_by_key(|(_, value)| value.loaded_at)
+                        .map(|(key, _)| key.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+                guard.insert(cwd_for_entry, entry);
+            }
+            root
+        };
         let head = git(
             &root,
             &["rev-parse", "--verify", "--quiet", "HEAD"],
@@ -3954,15 +4221,12 @@ impl Repository {
     async fn load_change_sides(&self, entry: &ChangeEntry) -> Result<ChangeSides, ApiError> {
         let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);
         let conflict = entry.status == "U";
-        let before_blob = match entry.section.as_str() {
-            "staged" => self.head_blob(old_path).await?,
-            "unstaged" => self.index_blob(old_path, conflict).await?,
-            _ => None,
-        };
-        let after_blob = if entry.section == "staged" {
-            self.index_blob(&entry.path, false).await?
-        } else {
-            None
+        let (before_blob, after_blob) = match entry.section.as_str() {
+            "staged" => {
+                tokio::try_join!(self.head_blob(old_path), self.index_blob(&entry.path, false))?
+            }
+            "unstaged" => (self.index_blob(old_path, conflict).await?, None),
+            _ => (None, None),
         };
         // 用户要求放开符号链接与目录联接预览：普通文件变更按真实目标读取，已跟踪 120000 符号链接变更优先按链接目标文本与 Git 差异对齐。
         let tracked_file = entry.section == "unstaged"
@@ -3974,12 +4238,16 @@ impl Repository {
             && before_blob
                 .as_ref()
                 .is_some_and(|blob| blob.mode == "120000");
-        let before = self.read_blob(before_blob.as_ref()).await?;
-        let after = if entry.section == "staged" {
-            self.read_blob(after_blob.as_ref()).await?
+        let (before, after) = if entry.section == "staged" {
+            tokio::try_join!(
+                self.read_blob(before_blob.as_ref()),
+                self.read_blob(after_blob.as_ref())
+            )?
         } else {
-            self.read_worktree(&entry.path, tracked_file, git_symlink)
-                .await?
+            tokio::try_join!(
+                self.read_blob(before_blob.as_ref()),
+                self.read_worktree(&entry.path, tracked_file, git_symlink)
+            )?
         };
         Ok(ChangeSides {
             before_blob,
@@ -3990,13 +4258,105 @@ impl Repository {
         })
     }
 
-    async fn change_can_preview(&self, path: &str, section: &str) -> Result<bool, ApiError> {
-        let snapshot = self.snapshot().await?;
+    async fn snapshot_entry_for_preview(
+        &self,
+        path: &str,
+        section: &str,
+    ) -> Result<Option<ChangeEntry>, ApiError> {
+        // 针对右键单个变更文件改用单路径 git status 窄查，避免大仓库下触发全仓 status 与全仓 rename/diff 扫描。
+        let output = git(
+            &self.root,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=all",
+                "--no-renames",
+                "--",
+                path,
+            ],
+            MAX_STATUS_BYTES,
+            &self.authorization,
+        )
+        .await?;
+        if !output.success && !output.truncated {
+            return Err(ApiError::new(503, "无法读取 Git 变更，请确认仓库仍可访问"));
+        }
+        let snapshot = parse_status(&output.bytes, output.truncated)?;
         let Some(entry) = snapshot
             .files
             .into_iter()
             .find(|entry| entry.path == path && entry.section == section)
         else {
+            return Ok(None);
+        };
+        // staged 新增（A）在 --no-renames 下可能是重命名目标；为保持旧侧预览判定与全量 snapshot 100% 一致，仅此情况回退全量查 old_path。
+        if section == "staged" && entry.status == "A" {
+            let full = self.snapshot().await?;
+            return Ok(full
+                .files
+                .into_iter()
+                .find(|item| item.path == path && item.section == section));
+        }
+        if entry.status == "M" && matches!(section, "staged" | "unstaged") {
+            let mut args = vec![
+                "diff",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--ignore-submodules=all",
+                "--no-renames",
+                "--diff-filter=M",
+            ];
+            if section == "staged" {
+                args.extend(["--raw", "--no-abbrev", "--cached"]);
+                if let Some(head) = self.head.as_deref() {
+                    args.push(head);
+                }
+            } else {
+                args.push("--name-only");
+            }
+            args.push("--");
+            args.push(path);
+            let config = if section == "unstaged" {
+                &["core.filemode=false"][..]
+            } else {
+                &[][..]
+            };
+            let diff_output = git_configured(
+                &self.root,
+                &args,
+                MAX_STATUS_BYTES,
+                Some(&self.authorization),
+                config,
+            )
+            .await?;
+            if !diff_output.success && !diff_output.truncated {
+                return Err(ApiError::new(503, "无法核对 Git 文件内容变化"));
+            }
+            if section == "staged" {
+                let contentless = contentless_index_paths(&diff_output.bytes);
+                if contentless.contains(&entry.path) {
+                    return Ok(None);
+                }
+            } else if !diff_output.truncated {
+                let changed = diff_output
+                    .bytes
+                    .split(|byte| *byte == 0)
+                    .filter_map(|item| std::str::from_utf8(item).ok())
+                    .any(|item| item == entry.path);
+                if !changed {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(entry))
+    }
+
+    async fn change_can_preview(&self, path: &str, section: &str) -> Result<bool, ApiError> {
+        let Some(entry) = self.snapshot_entry_for_preview(path, section).await? else {
             return Ok(false);
         };
         let old_path = entry.old_path.as_deref().unwrap_or(&entry.path);

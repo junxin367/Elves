@@ -149,6 +149,19 @@ impl Projection {
         self.deleted_threads.contains(id)
     }
 
+    /// 活跃主会话/子智能体的工作目录内存快路径：仅在未删除、未隐藏且已同步非空 cwd 时命中，
+    /// 供高频只读 workspaceContext 查询跳过跨进程 thread/read RPC。
+    pub fn cached_thread_cwd(&self, id: &str) -> Option<&str> {
+        if self.deleted_threads.contains(id) || self.hidden_threads.contains(id) {
+            return None;
+        }
+        self.threads
+            .get(id)
+            .or_else(|| self.subagents.threads.get(id))
+            .and_then(|thread| thread["cwd"].as_str())
+            .filter(|cwd| !cwd.is_empty())
+    }
+
     /// 主会话的关联版本：每次为它发出 `remote/relatedThreadsChanged` 都会递增。
     pub fn related_version(&self, id: &str) -> u64 {
         self.related_versions.get(id).copied().unwrap_or(0)

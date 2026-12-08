@@ -14,7 +14,8 @@ import { closeComposerMenus, loadSidebar, mutate, reloadThread, renderSidebar, s
 import { readMainSessionState } from "../../core/pane-registry.js";
 import { connected, session, sidebar } from "../../core/state.js";
 import {
-  buildFileContextMenuOptions, openLocalFileInBrowser, openPopupWithFileCapabilities, resolveFileCopyPaths
+  buildFileContextMenuOptions, openLocalFileInBrowser, openPopupWithFileCapabilities,
+  prefetchFileMenuCapabilities, resolveFileCopyPaths
 } from "../local-files.js";
 import { recoveryGeneration } from "../composer/drafts.js";
 import { anyBackendConnected, normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
@@ -37,9 +38,34 @@ export function installSidebarPreferenceSync() {
     if ($("#sidebar-content")) renderSidebar();
   });
 }
+export function setLazyRowMenuOptions(node, builder) {
+  // 侧栏每次重绘都会遍历全部可见会话；将 menuOptions 改为按需懒构造（读取或打开菜单时才生成并缓存至下次重绘），
+  // 对外保持 menu.menuOptions 为数组以完全兼容所有既有读取方与测试，同时消除非右键场景的闭包与字符串构建开销。
+  node._menuOptionsBuilder = typeof builder === "function" ? builder : null;
+  node._menuOptionsCache = typeof builder === "function" ? null : builder;
+  if (!node._lazyMenuOptionsInstalled) {
+    node._lazyMenuOptionsInstalled = true;
+    Object.defineProperty(node, "menuOptions", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (this._menuOptionsCache === null && typeof this._menuOptionsBuilder === "function") {
+          this._menuOptionsCache = this._menuOptionsBuilder();
+        }
+        return this._menuOptionsCache;
+      },
+      set(value) {
+        this._menuOptionsBuilder = typeof value === "function" ? value : null;
+        this._menuOptionsCache = typeof value === "function" ? null : value;
+      }
+    });
+  }
+}
+
 export function rowMenu(id, label, options) {
   const node = button("", label, () => togglePopup(node), "row-menu-button");
-  node.id = id; node.append(icon("more")); node.menuOptions = options;
+  node.id = id; node.append(icon("more"));
+  setLazyRowMenuOptions(node, options);
   node.setAttribute("aria-haspopup", "menu"); node.setAttribute("aria-expanded", "false");
   node.disabled = sidebarBusy || !connected;
   node.onkeydown = event => {
@@ -47,15 +73,31 @@ export function rowMenu(id, label, options) {
   };
   return node;
 }
+function prefetchRowSubmenus(menu) {
+  if (!menu || menu.disabled || !menu.isConnected) return;
+  const options = menu.menuOptions;
+  if (!Array.isArray(options)) return;
+  for (const option of options) {
+    if (!option?.disabled && typeof option.prefetchSubmenu === "function") {
+      void option.prefetchSubmenu();
+    }
+  }
+}
 let sidebarLongPress = null;
 export function bindSidebarRowMenu(container, menu) {
   // 刷新侧栏后仍由原手势消费释放事件，不把它误当成一次新的点击。
   if (sidebarLongPress?.rowId === menu.id) Object.assign(sidebarLongPress, { container, menu });
   container.addEventListener("pointerdown", event => {
+    // 鼠标右键按下（button===2）时提前预热「打开方式」等异步子菜单，利用按下到松开弹出及移入子菜单的窗口消除加载等待。
+    if (event.button === 2) {
+      prefetchRowSubmenus(menu);
+      return;
+    }
     if (!event.isPrimary || event.button !== 0 || !["touch", "pen"].includes(event.pointerType)
         || event.target.closest(".row-menu-button") || menu.disabled) return;
     if (sidebarLongPress && !sidebarLongPress.ended && sidebarLongPress.pointerId !== event.pointerId) return;
     sidebarLongPress?.dispose();
+    prefetchRowSubmenus(menu);
     const controller = new AbortController(), startX = event.clientX, startY = event.clientY;
     const press = { container, menu, rowId: menu.id, pointerId: event.pointerId,
       opened: false, cancelled: false, ended: false, timer: null };
@@ -266,9 +308,7 @@ export async function changeSidebar(payload) {
     }
   }
 }
-export function openWorkspaceFileContextMenu(event, preview, context) {
-  // 用户要求（UI-005）：文件、变更与会话正文共用同款右键菜单，按真实文件能力与场景隐藏不适用项（不置灰占位）；
-  // 本机桌面端含“独立窗口打开”和本机应用项；远程 PC、手机、PWA 与 Android 移除独立窗口、Explorer 与打开方式。
+function resolveWorkspaceFileMenuMeta(preview, context) {
   const { root = "", repositoryRoot = "", status = "", size = null, open: openItem = null, ...previewTarget } = preview || {};
   const isDirectoryPreview = previewTarget?.kind === "directory";
   const normalizedTarget = normalizeWorkspacePreview({
@@ -280,13 +320,7 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
   const target = normalizedTarget
     ? (isDirectoryPreview ? { ...normalizedTarget, kind: "directory" } : normalizedTarget)
     : null;
-  const trigger = event?.currentTarget;
-  if (!target || !trigger?.isConnected) return;
-  const owns = () => !!session && context.deviceId === session.device.id
-    && context.cacheScope === privateInputScope(session);
-  if (!owns()) return;
-  event.preventDefault(); event.stopPropagation();
-
+  if (!target) return null;
   const resolveThreadItem = () => {
     if (!target.threadId) return null;
     if (typeof readMainSessionState().thread !== "undefined" && readMainSessionState().thread?.id === target.threadId) return readMainSessionState().thread;
@@ -319,6 +353,53 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
     };
   // 变更项在嵌套子仓库或会话位于 Git 子目录时，将拼好项目/仓库根的完整路径交给后端接口，避免相对 cwd 误定位。
   const servicePath = fullPath || relativePath || target.path;
+  const probePath = target.kind === "change" ? target.path : servicePath;
+  const probe = (target.threadId || target.projectId) && probePath
+    ? {
+      cacheKey: JSON.stringify([
+        context?.cacheScope || "", context?.deviceId || "",
+        target.threadId || "", target.projectId || "",
+        target.kind, target.repository || "", target.section || "",
+        status, Number.isFinite(size) ? size : null, probePath
+      ]),
+      payload: {
+        ...(target.threadId ? { threadId: target.threadId } : { projectId: target.projectId }),
+        // 后端 /api/workspace/file-capabilities 仅接受 "file" | "change"，并在磁盘探测时自动返回真实 kind: "directory"。
+        kind: target.kind === "change" ? "change" : "file",
+        path: probePath,
+        ...(target.kind === "change"
+          ? { section: target.section, ...(target.repository ? { repository: target.repository } : {}) }
+          : {})
+      }
+    }
+    : null;
+  return {
+    target, status, size, openItem, resolveThreadItem, resolveProjectItem, fullPath, relativePath, servicePath, probe
+  };
+}
+
+export function prefetchWorkspaceFileContextMenu(preview, context) {
+  if (!session || !context || context.deviceId !== session.device.id
+      || context.cacheScope !== privateInputScope(session)) return null;
+  const meta = resolveWorkspaceFileMenuMeta(preview, context);
+  if (!meta?.probe || typeof prefetchFileMenuCapabilities !== "function") return null;
+  return prefetchFileMenuCapabilities(meta.probe);
+}
+
+export function openWorkspaceFileContextMenu(event, preview, context) {
+  // 用户要求（UI-005）：文件、变更与会话正文共用同款右键菜单，按真实文件能力与场景隐藏不适用项（不置灰占位）；
+  // 本机桌面端含“独立窗口打开”和本机应用项；远程 PC、手机、PWA 与 Android 移除独立窗口、Explorer 与打开方式。
+  const meta = resolveWorkspaceFileMenuMeta(preview, context);
+  const trigger = event?.currentTarget;
+  if (!meta || !trigger?.isConnected) return;
+  const {
+    target, status, size, openItem, resolveThreadItem, resolveProjectItem, fullPath, relativePath, servicePath, probe
+  } = meta;
+  const owns = () => !!session && context.deviceId === session.device.id
+    && context.cacheScope === privateInputScope(session);
+  if (!owns()) return;
+  event.preventDefault(); event.stopPropagation();
+
   const isDirectory = target.kind === "directory";
   const showIndependentWindow = !isDirectory && independentWindowAvailable("openPreview");
   const opening = typeof fileOpenInMenu === "function"
@@ -419,26 +500,6 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
   const touchOrPen = (event.pointerType === "touch" || event.pointerType === "pen") && hasPoint;
   const keyboardTrigger = !touchOrPen && (event.button === -1 || event.pointerType === "" || event.pointerId === -1 || !hasPoint);
   const position = keyboardTrigger ? null : { x: event.clientX, y: event.clientY };
-  const probePath = target.kind === "change" ? target.path : servicePath;
-  const probe = (target.threadId || target.projectId) && probePath
-    ? {
-      cacheKey: JSON.stringify([
-        context.cacheScope || "", context.deviceId || "",
-        target.threadId || "", target.projectId || "",
-        target.kind, target.repository || "", target.section || "",
-        status, Number.isFinite(size) ? size : null, probePath
-      ]),
-      payload: {
-        ...(target.threadId ? { threadId: target.threadId } : { projectId: target.projectId }),
-        // 后端 /api/workspace/file-capabilities 仅接受 "file" | "change"，并在磁盘探测时自动返回真实 kind: "directory"。
-        kind: target.kind === "change" ? "change" : "file",
-        path: probePath,
-        ...(target.kind === "change"
-          ? { section: target.section, ...(target.repository ? { repository: target.repository } : {}) }
-          : {})
-      }
-    }
-    : null;
   if (typeof openPopupWithFileCapabilities === "function") {
     openPopupWithFileCapabilities({ trigger, position, owns, buildOptions, probe });
   } else {
@@ -446,6 +507,7 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
     openPopup(trigger, { position });
   }
 }
+openWorkspaceFileContextMenu.prefetch = prefetchWorkspaceFileContextMenu;
 function independentWindowAvailable(method) {
   // 会话行与文件／变更菜单都只接受已获服务端确认的本机工作区，不以浏览器弹窗代替原生窗口。
   return session?.transport === "desktop" && !!desktopWindowBridge(method)

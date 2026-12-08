@@ -1001,7 +1001,7 @@ function resolveLocalFileLinkReference(link, rawPath, allowFilename) {
   return localFileReference(rawPath, true, allowFilename, { decode: false });
 }
 
-function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename = false } = {}) {
+function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOptions, openContextMenu, prefetchContextMenu, allowFilename = false } = {}) {
   // 同时拦住缓存或其他渲染入口留下的纯文件名，不能只依赖 Markdown 新渲染结果。
   if (!link || !resolveLocalFileLinkReference(link, link.dataset?.localFilePath, allowFilename)) return false;
   if (link.dataset.localFileMenuBound === "true") return false;
@@ -1010,17 +1010,49 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
   if (link.classList.contains("message-file-reference")) link.prepend(icon("document"));
   let press = null;
   let lastLongPressOpenedAt = 0;
+  let hoverPrefetchTimer = null;
+  const clearHoverPrefetch = () => {
+    if (hoverPrefetchTimer !== null) {
+      clearTimeout(hoverPrefetchTimer);
+      hoverPrefetchTimer = null;
+    }
+  };
+  // 用户要求会话右键菜单中的「引用」项在菜单出现时即已就绪：
+  // 鼠标短暂停留（60ms 防抖）、右键按下（button===2）或触摸长按开始时提前静默预热 file-capabilities，
+  // 让 contextmenu / 长按触发时直接命中缓存并同步渲染含「引用」的完整菜单。
+  const triggerPrefetch = () => {
+    if (typeof prefetchContextMenu !== "function" || !link.isConnected) return;
+    const reference = resolveLocalFileLinkReference(link, link.dataset.localFilePath, allowFilename);
+    if (reference) void prefetchContextMenu(reference.path);
+  };
   const cancel = suppress => {
     if (!press) return;
     clearTimeout(press.timer);
     if (suppress || press.opened) link.dataset.localFileClickSuppressedUntil = String(Date.now() + 1200);
     press = null;
   };
+  link.addEventListener("pointerenter", event => {
+    if (event.pointerType !== "mouse" || typeof prefetchContextMenu !== "function") return;
+    clearHoverPrefetch();
+    hoverPrefetchTimer = setTimeout(() => {
+      hoverPrefetchTimer = null;
+      triggerPrefetch();
+    }, 60);
+  });
+  link.addEventListener("pointerleave", clearHoverPrefetch);
   link.addEventListener("pointerdown", event => {
+    if (event.button === 2) {
+      clearHoverPrefetch();
+      triggerPrefetch();
+      return;
+    }
     if (event.isPrimary === false || event.button !== 0) return;
     cancel(false);
     // 新的主动点击可以立即打开文件；长按结束后的合成 click 没有新的 pointerdown，仍须抑制。
     delete link.dataset.localFileClickSuppressedUntil;
+    if (event.pointerType === "touch" || event.pointerType === "pen") {
+      triggerPrefetch();
+    }
     const current = press = {
       pointerId: event.pointerId,
       x: event.clientX,

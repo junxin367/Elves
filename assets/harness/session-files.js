@@ -1145,25 +1145,52 @@ export function mountSessionFiles({
           }
           press = null;
         };
-        const openFileMenu = event => {
+        const buildFileMenuPayload = () => {
           const itemIsFolder = state.file.kind === "directory";
-          return onFileContextMenu(
-            event,
-            {
-              kind: itemIsFolder ? "directory" : "file",
-              path: state.file.path,
-              size: !itemIsFolder && Number.isFinite(state.file.size) ? state.file.size : null,
-              root: (typeof listResponse !== "undefined" && listResponse?.root)
-                || (typeof lastKnownRoot !== "undefined" ? lastKnownRoot : ""),
-              ...(itemIsFolder ? {} : { open: openFileItem })
-            },
-            { ...getContext() }
-          );
+          return {
+            kind: itemIsFolder ? "directory" : "file",
+            path: state.file.path,
+            size: !itemIsFolder && Number.isFinite(state.file.size) ? state.file.size : null,
+            root: (typeof listResponse !== "undefined" && listResponse?.root)
+              || (typeof lastKnownRoot !== "undefined" ? lastKnownRoot : ""),
+            ...(itemIsFolder ? {} : { open: openFileItem })
+          };
         };
+        let hoverPrefetchTimer = null;
+        const clearHoverPrefetch = () => {
+          if (hoverPrefetchTimer !== null) {
+            clearTimeout(hoverPrefetchTimer);
+            hoverPrefetchTimer = null;
+          }
+        };
+        const prefetchFileMenu = () => {
+          if (typeof onFileContextMenu.prefetch !== "function" || !button.isConnected) return;
+          void onFileContextMenu.prefetch(buildFileMenuPayload(), { ...getContext() });
+        };
+        const openFileMenu = event => {
+          clearHoverPrefetch();
+          return onFileContextMenu(event, buildFileMenuPayload(), { ...getContext() });
+        };
+        // 与正文文件链接一致：鼠标短暂停留 60ms 防抖预热，快速划过时 pointerleave 立即取消，不产生冗余请求。
+        button.addEventListener("pointerenter", event => {
+          if (event.pointerType !== "mouse" || typeof onFileContextMenu.prefetch !== "function") return;
+          clearHoverPrefetch();
+          hoverPrefetchTimer = setTimeout(() => {
+            hoverPrefetchTimer = null;
+            prefetchFileMenu();
+          }, 60);
+        });
+        button.addEventListener("pointerleave", clearHoverPrefetch);
         button.addEventListener("pointerdown", event => {
+          if (event.button === 2) {
+            clearHoverPrefetch();
+            prefetchFileMenu();
+            return;
+          }
           if (event.isPrimary === false || event.button !== 0 || !["touch", "pen"].includes(event.pointerType)) return;
           cancelPress(false);
           if (button.dataset) delete button.dataset.workspaceFileClickSuppressedUntil;
+          prefetchFileMenu();
           const controller = typeof AbortController === "function" ? new AbortController() : null;
           const cleanup = () => cancelPress(false);
           const current = press = {

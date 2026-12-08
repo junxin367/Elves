@@ -537,15 +537,27 @@ export function projectOpenInExplorer(project) {
 const OPEN_IN_SUBMENU_CACHE_TTL_MS = 30000;
 const OPEN_IN_SUBMENU_CACHE_MAX = 64;
 const workspaceOpenInTargetsCache = new Map();
+const workspaceOpenInTargetsInFlight = new Map();
+const workspaceOpenInTextEditorsCache = new Map();
 let workspaceOpenInCacheScope = null;
+let workspaceOpenInCacheEpoch = 0;
 
 function clearWorkspaceOpenInTargetsCache() {
   workspaceOpenInTargetsCache.clear();
+  workspaceOpenInTargetsInFlight.clear();
+  workspaceOpenInTextEditorsCache.clear();
+  workspaceOpenInCacheEpoch++;
+}
+function textEditorsCacheKey(context) {
+  if (!context?.scope || !context?.path) return "";
+  const identity = context.projectId ? `project:${context.projectId}` : (context.threadId || "");
+  if (!identity) return "";
+  return JSON.stringify([context.scope, identity, nativeConnectionVersion, context.cwd || ""]);
 }
 function rememberWorkspaceOpenInTargets(context, result) {
   if (!context?.key || !context?.scope || !result) return;
   if (workspaceOpenInCacheScope && workspaceOpenInCacheScope !== context.scope) {
-    workspaceOpenInTargetsCache.clear();
+    clearWorkspaceOpenInTargetsCache();
   }
   workspaceOpenInCacheScope = context.scope;
   workspaceOpenInTargetsCache.delete(context.key);
@@ -558,48 +570,117 @@ function rememberWorkspaceOpenInTargets(context, result) {
   while (workspaceOpenInTargetsCache.size > OPEN_IN_SUBMENU_CACHE_MAX) {
     workspaceOpenInTargetsCache.delete(workspaceOpenInTargetsCache.keys().next().value);
   }
+  // 同一会话/工作区下的文本类文件共享通用编辑器列表（排除文件专属 defaultApp），
+  // 让右键新文本文件展开「打开方式」时零闪现渲染通用编辑器，后台预加载返回后再静默补齐 defaultApp。
+  const editorKey = textEditorsCacheKey(context);
+  if (editorKey) {
+    const sharedEditors = result.targets.filter(item => item.target !== "defaultApp");
+    if (sharedEditors.length) {
+      workspaceOpenInTextEditorsCache.delete(editorKey);
+      workspaceOpenInTextEditorsCache.set(editorKey, {
+        scope: context.scope,
+        result: { root: result.root, targets: sharedEditors },
+        at: Date.now()
+      });
+      while (workspaceOpenInTextEditorsCache.size > 32) {
+        workspaceOpenInTextEditorsCache.delete(workspaceOpenInTextEditorsCache.keys().next().value);
+      }
+    }
+  }
 }
 function forgetWorkspaceOpenInTargets(context) {
-  if (context?.key) workspaceOpenInTargetsCache.delete(context.key);
+  if (context?.key) {
+    workspaceOpenInTargetsCache.delete(context.key);
+    workspaceOpenInTargetsInFlight.delete(context.key);
+  }
 }
 function peekWorkspaceOpenInTargets(context) {
   if (!context?.key || !context?.scope) return null;
   if (workspaceOpenInCacheScope && workspaceOpenInCacheScope !== context.scope) {
-    workspaceOpenInTargetsCache.clear();
+    clearWorkspaceOpenInTargetsCache();
     workspaceOpenInCacheScope = context.scope;
     return null;
   }
   const entry = workspaceOpenInTargetsCache.get(context.key);
-  if (!entry) return null;
-  if (Date.now() - entry.at >= OPEN_IN_SUBMENU_CACHE_TTL_MS) {
+  if (entry) {
+    if (Date.now() - entry.at < OPEN_IN_SUBMENU_CACHE_TTL_MS) return entry.result;
     workspaceOpenInTargetsCache.delete(context.key);
-    return null;
   }
-  return entry.result;
+  const editorKey = textEditorsCacheKey(context);
+  if (editorKey) {
+    const shared = workspaceOpenInTextEditorsCache.get(editorKey);
+    if (shared) {
+      if (Date.now() - shared.at < OPEN_IN_SUBMENU_CACHE_TTL_MS) return shared.result;
+      workspaceOpenInTextEditorsCache.delete(editorKey);
+    }
+  }
+  return null;
+}
+
+function raceOpenInSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener?.("abort", onAbort);
+      fn(value);
+    };
+    const onAbort = () => done(reject, Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    signal.addEventListener?.("abort", onAbort, { once: true });
+    Promise.resolve(promise).then(v => done(resolve, v), e => done(reject, e));
+  });
 }
 
 function createWorkspaceOpenInMenu(context, current) {
   const owns = expected => !!expected && current()?.key === expected.key;
-  const read = async signal => {
-    if (!owns(context)) throw new Error("会话已变化，请重新打开菜单。");
-    const identityPayload = context.projectId ? { projectId: context.projectId } : { threadId: context.threadId };
-    let value;
-    try {
-      value = await api("/api/workspace/open-in-targets",
-        { ...identityPayload, ...(context.path ? { path: context.path } : {}) }, undefined, signal);
-    } catch (error) {
-      if (error?.name !== "AbortError") forgetWorkspaceOpenInTargets(context);
-      throw error;
+  const fetchTargets = (signal, { reuseInFlight = false } = {}) => {
+    if (!owns(context)) return Promise.reject(new Error("会话已变化，请重新打开菜单。"));
+    const existing = reuseInFlight && context?.key ? workspaceOpenInTargetsInFlight.get(context.key) : null;
+    if (existing && existing.epoch === workspaceOpenInCacheEpoch && !existing.signal?.aborted) {
+      return raceOpenInSignal(existing.promise, signal);
     }
-    if (!owns(context)) throw new Error("会话已变化，请重新打开菜单。");
-    const normalized = normalizeTargets(value, context);
-    rememberWorkspaceOpenInTargets(context, normalized);
-    return normalized;
+    const epoch = workspaceOpenInCacheEpoch;
+    const identityPayload = context.projectId ? { projectId: context.projectId } : { threadId: context.threadId };
+    let rawPromise;
+    try {
+      rawPromise = Promise.resolve(api("/api/workspace/open-in-targets",
+        { ...identityPayload, ...(context.path ? { path: context.path } : {}) }, undefined, signal));
+    } catch (error) {
+      rawPromise = Promise.reject(error);
+    }
+    const promise = rawPromise
+      .then(value => {
+        if (!owns(context)) throw new Error("会话已变化，请重新打开菜单。");
+        const normalized = normalizeTargets(value, context);
+        if (epoch === workspaceOpenInCacheEpoch) rememberWorkspaceOpenInTargets(context, normalized);
+        return normalized;
+      }, error => {
+        if (error?.name !== "AbortError") forgetWorkspaceOpenInTargets(context);
+        throw error;
+      })
+      .finally(() => {
+        if (context?.key && workspaceOpenInTargetsInFlight.get(context.key)?.promise === promise) {
+          workspaceOpenInTargetsInFlight.delete(context.key);
+        }
+      });
+    if (reuseInFlight && context?.key) {
+      workspaceOpenInTargetsInFlight.set(context.key, { epoch, promise, signal });
+      signal?.addEventListener?.("abort", () => {
+        if (workspaceOpenInTargetsInFlight.get(context.key)?.promise === promise) {
+          workspaceOpenInTargetsInFlight.delete(context.key);
+        }
+      }, { once: true });
+    }
+    return promise;
   };
+  const read = (signal, options) => fetchTargets(signal, options);
   const activate = async target => {
     try {
       // 应用列表和启动间再次核对真实可用目标；异步准备期间更换授权或删除会话时不再派发。
-      const result = await read();
+      const result = await read(undefined, { reuseInFlight: false });
       if (!owns(context)) return;
       const chosen = result.targets.find(value => value.target === target.target);
       if (!chosen) throw new Error("该应用已不可用，请重新选择打开方式。");
@@ -615,11 +696,19 @@ function createWorkspaceOpenInMenu(context, current) {
   return { disabled: !context, submenuKey: context?.key, submenuWidth: 178, openTarget: activate,
     submenuClassName: "workspace-open-in-menu",
     preloadSubmenu: true,
+    prefetchSubmenu: () => {
+      if (!owns(context) || !context?.key) return null;
+      const hit = workspaceOpenInTargetsCache.get(context.key);
+      if (hit && Date.now() - hit.at < OPEN_IN_SUBMENU_CACHE_TTL_MS) return null;
+      const existing = workspaceOpenInTargetsInFlight.get(context.key);
+      if (existing && existing.epoch === workspaceOpenInCacheEpoch) return existing.promise;
+      return fetchTargets(null, { reuseInFlight: true }).catch(() => null);
+    },
     peekSubmenu: () => {
       if (!owns(context)) return null;
       const cached = peekWorkspaceOpenInTargets(context);
       return cached ? buildChoices(cached) : null;
     },
-    submenu: async ({ signal }) => buildChoices(await read(signal))
+    submenu: async ({ signal }) => buildChoices(await read(signal, { reuseInFlight: true }))
   };
 }

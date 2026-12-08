@@ -2176,12 +2176,12 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
                 }
                 press = null;
               };
-              const openChangeMenu = event => {
+              const buildChangeMenuPayload = () => {
                 const currentFile = button._changeFile || file;
-                if (!ownsProject(p)) return;
+                if (!ownsProject(p)) return null;
                 const repo = currentFile.repository || "";
                 const repoInfo = (p.list?.repositories || []).find(item => (item.path || "") === repo);
-                onFileContextMenu(event, {
+                return {
                   kind: "change",
                   path: currentFile.path,
                   status: currentFile.status || "",
@@ -2190,12 +2190,46 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
                   root: p.list?.root || "",
                   repositoryRoot: repoInfo?.root || "",
                   open: openChangeItem
-                }, { ...getContext() });
+                };
               };
+              let hoverPrefetchTimer = null;
+              const clearHoverPrefetch = () => {
+                if (hoverPrefetchTimer !== null) {
+                  clearTimeout(hoverPrefetchTimer);
+                  hoverPrefetchTimer = null;
+                }
+              };
+              const prefetchChangeMenu = () => {
+                if (typeof onFileContextMenu.prefetch !== "function" || !button.isConnected) return;
+                const payload = buildChangeMenuPayload();
+                if (payload) void onFileContextMenu.prefetch(payload, { ...getContext() });
+              };
+              const openChangeMenu = event => {
+                clearHoverPrefetch();
+                const payload = buildChangeMenuPayload();
+                if (!payload) return;
+                onFileContextMenu(event, payload, { ...getContext() });
+              };
+              // 与正文文件链接、文件树一致：鼠标短暂停留 60ms 防抖预热变更能力，pointerleave 立即取消。
+              button.addEventListener("pointerenter", event => {
+                if (event.pointerType !== "mouse" || typeof onFileContextMenu.prefetch !== "function") return;
+                clearHoverPrefetch();
+                hoverPrefetchTimer = setTimeout(() => {
+                  hoverPrefetchTimer = null;
+                  prefetchChangeMenu();
+                }, 60);
+              });
+              button.addEventListener("pointerleave", clearHoverPrefetch);
               button.addEventListener("pointerdown", event => {
+                if (event.button === 2) {
+                  clearHoverPrefetch();
+                  prefetchChangeMenu();
+                  return;
+                }
                 if (event.isPrimary === false || event.button !== 0 || !["touch", "pen"].includes(event.pointerType)) return;
                 cancelPress(false);
                 if (button.dataset) delete button.dataset.workspaceFileClickSuppressedUntil;
+                prefetchChangeMenu();
                 const controller = typeof AbortController === "function" ? new AbortController() : null;
                 const cleanup = () => cancelPress(false);
                 const current = press = {
