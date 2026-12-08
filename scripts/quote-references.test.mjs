@@ -2137,6 +2137,44 @@ test("[OPT-011 真实无头 Chromium 焦点回归] 划词引用后先清旧选�
     assert.equal(recovery.before.rangeCount, 0);
     assert.equal(recovery.after.rangeCount, 1, "focusPromptEditor 必须修复僵尸焦点并恢复 DOM 光标");
     assert.equal(recovery.after.anchorInPrompt, true);
+
+    // 回归：点击已选中会话文本内部时，浮动工具条必须单次平稳隐藏，严禁在 pointerup 微任务中闪现重开再二次隐藏
+    const pRect = await cdp.eval(`(() => {
+      const r = document.getElementById("ai-focus-p").getBoundingClientRect();
+      return { left: r.left, top: r.top, height: r.height };
+    })()`);
+    const lineY = pRect.top + pRect.height / 2;
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pRect.left + 8, y: lineY, button: "none" });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pRect.left + 8, y: lineY, button: "left", clickCount: 1 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pRect.left + 160, y: lineY, button: "left", buttons: 1 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pRect.left + 160, y: lineY, button: "left", clickCount: 1 });
+    await new Promise(r => setTimeout(r, 60));
+
+    const openBeforeClick = await cdp.eval(`(() => {
+      const bar = document.querySelector(".quote-selection-toolbar");
+      window.__reopenCount = 0;
+      const obs = new MutationObserver(() => {
+        if (bar && !bar.hidden && !bar.classList.contains("is-closing")) window.__reopenCount++;
+      });
+      if (bar) obs.observe(bar, { attributes: true, attributeFilter: ["class", "hidden"] });
+      window.__flashObs = obs;
+      return Boolean(bar && !bar.hidden && !bar.classList.contains("is-closing"));
+    })()`);
+    assert.equal(openBeforeClick, true, "真实鼠标拖拽划选后应正常展示浮动工具条");
+
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: pRect.left + 80, y: lineY, button: "none" });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: pRect.left + 80, y: lineY, button: "left", clickCount: 1 });
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pRect.left + 80, y: lineY, button: "left", clickCount: 1 });
+    await new Promise(r => setTimeout(r, 180));
+
+    const flashResult = await cdp.eval(`(() => {
+      window.__flashObs?.disconnect();
+      const bar = document.querySelector(".quote-selection-toolbar");
+      return { reopenCount: window.__reopenCount, hidden: Boolean(bar?.hidden) };
+    })()`);
+    assert.equal(flashResult.reopenCount, 0, "点击已选中文本内部时浮动工具条不得在隐藏后再次闪现");
+    assert.equal(flashResult.hidden, true, "点击已选中文本内部后浮动工具条应平稳隐藏");
+
     assert.deepEqual(cdp.exceptions, [], `执行期间不应出现未捕获 JS 异常: ${cdp.exceptions.join("; ")}`);
   } finally {
     await cdp.close();

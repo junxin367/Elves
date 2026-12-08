@@ -23,9 +23,28 @@ let mobileDockNode = null;
 let lastDockTargetPane = null;
 let currentCandidate = null;
 let toolbarHideTimer = null;
+let desktopRefreshTimer = null;
 let mobileDebounceTimer = null;
 let scrollRaf = 0;
 let installed = false;
+
+function cancelDesktopRefresh() {
+  if (desktopRefreshTimer !== null) {
+    clearTimeout(desktopRefreshTimer);
+    desktopRefreshTimer = null;
+  }
+}
+
+function scheduleDesktopSelectionRefresh() {
+  cancelDesktopRefresh();
+  // 用户反馈（2026-12-08）：点击已选中文本内部时，浏览器为兼容文字拖拽不会在 mousedown/pointerup 同步阶段折叠选区，
+  // 而是直到 mouseup 默认行为完成后的下一宏任务才将 Selection 折叠为空；若在 pointerup 内用 queueMicrotask 刷新，
+  // 会抢跑读到即将清空的旧选区导致菜单刚隐藏又闪现并二次隐藏。改用 setTimeout(..., 0) 等默认折叠落地后再判读选区。
+  desktopRefreshTimer = setTimeout(() => {
+    desktopRefreshTimer = null;
+    refreshSelectionUI({ forTouch: false });
+  }, 0);
+}
 
 function hasVisibleMobileFullScreen() {
   const screens = document.querySelectorAll?.(".session-tools-screen:not([hidden]):not([inert]):not(.subagents-mobile-suspended)") || [];
@@ -56,15 +75,20 @@ function isDesktopToolbarOpen() {
 
 function hideDesktopToolbar({ immediate = false } = {}) {
   if (!toolbarNode) return;
-  clearTimeout(toolbarHideTimer);
   const node = toolbarNode;
-  if (node.hidden) return;
+  if (node.hidden) {
+    clearTimeout(toolbarHideTimer);
+    return;
+  }
   const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (immediate || reduced) {
+    clearTimeout(toolbarHideTimer);
     node.hidden = true;
     node.classList.remove("is-closing");
     return;
   }
+  if (node.classList.contains("is-closing")) return;
+  clearTimeout(toolbarHideTimer);
   node.classList.add("is-closing");
   toolbarHideTimer = setTimeout(() => {
     node.hidden = true;
@@ -171,6 +195,7 @@ export function applyCandidateQuote(candidate = currentCandidate) {
   // 防止先 prompt.focus() 再 clearBrowserSelection() 把刚同步进 ProseMirror 的 DOM 光标一并抹掉，
   // 陷入“document.activeElement === prompt 但 rangeCount === 0”的无光标僵尸焦点态。
   currentCandidate = null;
+  cancelDesktopRefresh();
   hideDesktopToolbar({ immediate: true });
   hideMobileSelectionBar();
   clearBrowserSelection();
@@ -307,6 +332,7 @@ export function resolveContextMenuQuoteAction() {
 }
 
 export function dismissQuoteSelectionOverlays() {
+  cancelDesktopRefresh();
   clearTimeout(mobileDebounceTimer);
   mobileDebounceTimer = null;
   currentCandidate = null;
@@ -340,6 +366,7 @@ export function installQuoteSelectionController() {
       }
       if (reason === "escape") {
         // Esc / Android 返回键仅取消当前划词选区条并恢复全屏留页收集条（quote-mobile-dock），绝不清除已收集计数与返回入口。
+        cancelDesktopRefresh();
         clearTimeout(mobileDebounceTimer);
         mobileDebounceTimer = null;
         currentCandidate = null;
@@ -358,7 +385,7 @@ export function installQuoteSelectionController() {
     if (event.button !== 0 && event.pointerType === "mouse") return;
     if (event.target?.closest?.(".quote-selection-toolbar, .quote-mobile-bar, .quote-preview-popover")) return;
     if (event.pointerType === "touch") return; // 触屏交由防抖 selectionchange 统一处理，不干扰系统长按选字气泡。
-    queueMicrotask(() => refreshSelectionUI({ forTouch: false }));
+    scheduleDesktopSelectionRefresh();
   });
 
   document.addEventListener("keyup", event => {
@@ -369,6 +396,7 @@ export function installQuoteSelectionController() {
   document.addEventListener("selectionchange", () => {
     const sel = globalThis.window?.getSelection?.();
     if (!sel || sel.isCollapsed || !String(sel.toString() || "").replace(/\u200b/g, "").trim()) {
+      cancelDesktopRefresh();
       currentCandidate = null;
       hideDesktopToolbar();
       hideMobileSelectionBar();
@@ -385,6 +413,7 @@ export function installQuoteSelectionController() {
 
   document.addEventListener("pointerdown", event => {
     if (event.target?.closest?.(".quote-selection-toolbar, .quote-mobile-bar, .quote-mobile-dock")) return;
+    cancelDesktopRefresh();
     hideDesktopToolbar();
   }, { capture: true });
 
