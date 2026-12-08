@@ -3,6 +3,7 @@
 // Codex 末轮重试、提示词优化、Fast 模式切换、上下文压缩与外部占用重试/释放。
 
 import { validateRemoteReceipt } from "../../channels.js";
+import { isCommandSkillPath } from "../../skill-path.js";
 import { recordDiagnostic } from "../../diagnostics.js";
 import { permissionModeKnown } from "../../permissions.js";
 import { applyQueuedSendResult, loadModels, loadSidebar, mutate, resolvePending, selectThread } from "../../core/actions.js";
@@ -1421,10 +1422,17 @@ export function createSessionSendController({
         ? { fastMode: Boolean(computeFastState().supported && selectedDraftFast) }
         : {}),
       ...(modelApplies && effort ? { reasoningEffort: effort } : {}),
-      // 对齐 Codex App：发送载荷过滤 path 为空的失效 Skill，避免 Rust 后端校验报缺 path。
+      // 对齐 Codex App：发送载荷过滤 path 为空的失效 Skill 及 Claude/Antigravity 命令型 Skill，
+      // 避免 Rust 后端校验报缺 path 或向非 Codex 实例构造 Codex `skills` 字段（命令型 Skill 已由 composerPrompt 序列化为原生 `/command`）。
       ...(() => {
         const validSkills = (draft.skills || [])
-          .filter(skill => Boolean(String(skill?.path || "").trim()))
+          .filter(skill => {
+            const path = String(skill?.path || "").trim();
+            const cmdSkill = typeof isCommandSkillPath === "function"
+              ? isCommandSkillPath(path)
+              : /^(?:claude-skill|antigravity-skill):[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(path);
+            return Boolean(path) && !cmdSkill && !["claude", "antigravity"].includes(skill?.backend);
+          })
           .map(({ name, path }) => ({ name, path }));
         return validSkills.length ? { skills: validSkills } : {};
       })(),

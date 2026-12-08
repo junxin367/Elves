@@ -3,8 +3,8 @@
 // 供 model-choice.js / scheduled-message.js / composer-menus.js 与 session-composer 系列复用。
 
 import {
-  SKILL_MD_PATH_RE, canonicalSkillPathKey, decodeLocalSkillUri, isOpenableSkillPath,
-  normalizeSkillFilePath
+  COMMAND_SKILL_NAME_RE, SKILL_MD_PATH_RE, canonicalSkillPathKey, commandSkillBackendFromPath,
+  decodeLocalSkillUri, isCommandSkillPath, isOpenableSkillPath, normalizeSkillFilePath
 } from "../../skill-path.js";
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH } from "../../ui/menu-parts.js";
 import { menuHorizontalLeft } from "../../ui/position.js";
@@ -750,8 +750,9 @@ function extractClipboardHtmlFragment(html) {
   return endIdx >= bodyStart ? html.slice(bodyStart, endIdx) : html.slice(bodyStart);
 }
 
-function parsePastedSkillsFromHtml(html) {
+function parsePastedSkillsFromHtml(html, backend = "codex") {
   if (typeof html !== "string" || !html.includes("data-skill-path") || typeof DOMParser !== "function") return null;
+  const targetBackend = backend === "claude" || backend === "antigravity" ? backend : "codex";
   let doc = null;
   try {
     doc = new DOMParser().parseFromString(extractClipboardHtmlFragment(html), "text/html");
@@ -794,10 +795,19 @@ function parsePastedSkillsFromHtml(html) {
     );
     const rawPath = normalizeSkillFilePath(node.getAttribute?.("data-skill-path") || "");
     const rawName = String(node.getAttribute?.("data-skill-name") || "").trim();
-    // 安全边界：仅还原携带本产品 Skill 标记、通过本地绝对路径白名单且以 SKILL.md 结尾的标签，
-    // 阻断外部网页伪造任意 HTML 诱导读取 ~/.codex/auth.json 等敏感文件。
-    if (hasElvesMarker && rawPath && rawName && PASTED_SKILL_NAME_RE.test(rawName)
-        && isOpenableSkillPath(rawPath)) {
+    const cmdBackend = typeof commandSkillBackendFromPath === "function"
+      ? commandSkillBackendFromPath(rawPath)
+      : (rawPath.startsWith("claude-skill:") ? "claude" : rawPath.startsWith("antigravity-skill:") ? "antigravity" : "");
+    const cmdNameRe = typeof COMMAND_SKILL_NAME_RE !== "undefined"
+      ? COMMAND_SKILL_NAME_RE
+      : /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u;
+    const matchesTargetBackend = targetBackend === "codex"
+      ? (!cmdBackend && PASTED_SKILL_NAME_RE.test(rawName) && isOpenableSkillPath(rawPath))
+      : (cmdBackend === targetBackend && cmdNameRe.test(rawName));
+    // 安全与后端隔离边界：
+    // - Codex 仅还原携带本产品 Skill 标记、通过本地绝对路径白名单且以 SKILL.md 结尾的标签；
+    // - Claude / Antigravity 仅还原同后端虚拟命令路径（claude-skill:* / antigravity-skill:*）标签，严禁跨后端混入。
+    if (hasElvesMarker && rawPath && rawName && matchesTargetBackend) {
       const attrDisplay = sanitizePastedDisplayName(node.getAttribute?.("data-skill-display-name") || "");
       const textContent = sanitizePastedDisplayName(node.textContent || "");
       // 跨节点拖选仅擦到气泡 Skill 图标或前缘偏移 0 时，浏览器剪贴板会带出空文字外壳，直接跳过以防伪造整枚 Skill。
@@ -810,6 +820,7 @@ function parsePastedSkillsFromHtml(html) {
         skills.push({
           name: rawName,
           path: rawPath,
+          ...(cmdBackend ? { backend: cmdBackend, command: rawName } : {}),
           ...(displayName && displayName !== rawName ? { displayName } : {}),
           _offset: text.length
         });
@@ -864,8 +875,10 @@ function parsePastedSkillsFromPlain(plain) {
   return { text, skills };
 }
 
-export function parsePastedCodexSkills({ html = "", plain = "" } = {}) {
-  return parsePastedSkillsFromHtml(html) || parsePastedSkillsFromPlain(plain);
+export function parsePastedCodexSkills({ html = "", plain = "", backend = "codex" } = {}) {
+  const targetBackend = backend === "claude" || backend === "antigravity" ? backend : "codex";
+  return parsePastedSkillsFromHtml(html, targetBackend)
+    || (targetBackend === "codex" ? parsePastedSkillsFromPlain(plain) : null);
 }
 
 export function parseGoalPrefix(value, backend = "codex") {

@@ -706,7 +706,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     },
     pmHooks: {
       isReadOnly: () => isPromptReadOnly(),
-      allowSkills: () => activePaneBackend() === "codex",
+      allowSkills: () => true,
+      allowedSkillBackend: () => activePaneBackend(),
       onDocChanged: ({ extracted, isHistoryStep, inputType, composing, syncSource }) => {
         state.selectedSkills = extracted.skills;
         if (!extracted.hasGoal && state.selectedGoal) state.selectedGoal = null;
@@ -1572,28 +1573,32 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     menuController.updateSkillMenu();
   }, { signal: lifecycleAbort.signal });
 
-  function knownCodexSkillsByIdentity() {
+  function knownSkillsByIdentity(backend = activePaneBackend()) {
     const map = new Map();
+    const isIsolated = backend === "claude" || backend === "antigravity";
     const add = list => {
       if (!Array.isArray(list)) return;
       for (const item of list) {
         if (!item?.name || !item?.path) continue;
-        if (item.backend === "claude" || item.backend === "antigravity") continue;
+        if (isIsolated ? item.backend !== backend : (item.backend === "claude" || item.backend === "antigravity")) continue;
         const id = skillIdentity(item);
         if (!map.has(id)) map.set(id, item);
       }
     };
     add(skillChoices);
     for (const record of skillCatalogs.values()) {
-      if (record && !["claude", "antigravity"].includes(record.backend)) add(record.data);
+      if (!record) continue;
+      if (isIsolated ? record.backend === backend : !["claude", "antigravity"].includes(record.backend)) {
+        add(record.data);
+      }
     }
-    add(globalSkillChoices);
+    if (!isIsolated) add(globalSkillChoices);
     return map;
   }
 
   function applyPastedCodexSkills(parsedSkills, rangeOverride = null) {
     if (!parsedSkills?.skills?.length) return false;
-    const res = pastePmCodexSkills(prompt, parsedSkills, knownCodexSkillsByIdentity(), { rangeOverride });
+    const res = pastePmCodexSkills(prompt, parsedSkills, knownSkillsByIdentity(activePaneBackend()), { rangeOverride });
     if (!res?.handled) return false;
     if (res.skippedOnly) {
       if (res.overflowed) notice("最多选择 16 项 Skill", true);
@@ -1760,10 +1765,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     // 用户向紧凑态输入框拖入任何文本/Skill 内容时，先将 card 切至 composer-focus 恢复 80px 编辑区，
     // 防止写入后触发 onDocChanged -> syncApprovalDockState 把焦点踢出。
     if (!isPromptReadOnly() && !prompt.disabled) expandComposerForApprovalEditing(approvalArea);
-    // Codex 后端路由到统一 Skill 解析与去重/16 上限/目录补全管线；
-    // Claude/Antigravity 后端交由 ProseMirror transformPasted + invariantsPlugin 强制降级为纯文本显示名。
-    if (activePaneBackend() !== "codex") return false;
-    const parsedSkills = parsePastedCodexSkills({ html, plain: text });
+    // 按当前会话后端路由到统一 Skill 解析与去重/16 上限/目录补全管线，严禁跨后端混入；
+    // 跨后端 HTML 交由 ProseMirror transformPasted + invariantsPlugin 降级为纯文本。
+    const parsedSkills = parsePastedCodexSkills({ html, plain: text, backend: activePaneBackend() });
     if (!parsedSkills?.skills?.length) return false;
     event.preventDefault();
     const coords = activeView.posAtCoords({ left: event.clientX, top: event.clientY });
@@ -1815,12 +1819,12 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       });
       return true;
     }
-    // 仅 Codex 实例（且非 Ctrl/Cmd+Shift+V 纯文本粘贴）支持从剪贴板 HTML（编辑区/气泡）或纯文本 [$name](...SKILL.md) 无损还原内联 Skill 标签；
-    // Claude 与 Antigravity 严格保持纯文本粘贴，不生成 Codex 内联标签。
+    // 全部实例（非 Ctrl/Cmd+Shift+V 纯文本粘贴）支持同后端剪贴板 HTML（编辑区/气泡）无损还原内联 Skill 标签，
+    // Codex 额外支持纯文本 [$name](...SKILL.md) 链接；跨后端粘贴严格降级为纯文本防串味。
     const forcePlainPaste = Date.now() <= plainTextPasteUntil;
     plainTextPasteUntil = 0;
-    const parsedSkills = activePaneBackend() === "codex" && !forcePlainPaste
-      ? parsePastedCodexSkills({ html, plain: text })
+    const parsedSkills = !forcePlainPaste
+      ? parsePastedCodexSkills({ html, plain: text, backend: activePaneBackend() })
       : null;
     if (parsedSkills?.skills?.length) {
       applyPastedCodexSkills(parsedSkills, pastePmRange);

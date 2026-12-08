@@ -1,6 +1,7 @@
 // 剪贴板写入：文本优先使用异步接口，图片使用原图读取后写入系统图片剪贴板。
 
 import { remoteMediaCandidates } from "../channels.js";
+import { isCommandSkillPath } from "../skill-path.js";
 import { notice } from "./notice.js";
 
 export async function copyText(text, { silent = false } = {}) {
@@ -80,7 +81,8 @@ export function serializeRichSkillSelection(range) {
     const expectedDisplay = attrDisplay || fullText;
     if (selectedText !== rawName && (!expectedDisplay || selectedText !== expectedDisplay)) return null;
     const label = attrDisplay || selectedText || rawName;
-    return { plain: label, html: buildSkillHtml(rawName, rawPath, label) };
+    const plainLabel = isCommandSkillPath(rawPath) ? `/${rawName}` : label;
+    return { plain: plainLabel, html: buildSkillHtml(rawName, rawPath, label) };
   }
   let plain = "";
   let html = "";
@@ -125,7 +127,7 @@ export function serializeRichSkillSelection(range) {
       const isPartial = !!attrDisplay && visibleText !== attrDisplay && visibleText !== rawName;
       if (pendingBlockBreak) flushBlockBreak();
       const label = isPartial ? visibleText : (attrDisplay || visibleText || rawName);
-      plain += label;
+      plain += (!isPartial && isCommandSkillPath(rawPath) && rawName) ? `/${rawName}` : label;
       if (!isPartial && rawName && rawPath) {
         hasCompleteSkill = true;
         html += buildSkillHtml(rawName, rawPath, label);

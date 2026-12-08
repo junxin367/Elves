@@ -3,10 +3,39 @@
 // POSIX 绝对路径（拒绝 /\ 混用分隔符）、.. 穿越防护与 SKILL.md 后缀白名单，与 Rust 后端 preferences.rs 保持一致。
 
 export const SKILL_MD_PATH_RE = /(?:^|[/\\])SKILL\.md$/i;
+export const COMMAND_SKILL_NAME_RE = /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u;
 export const WINDOWS_DRIVE_PATH_RE = /^[a-z]:[\\/]/i;
 export const WSL_UNC_PATH_RE = /^(?:\\\\|\/\/)(?:wsl\.localhost|wsl\$)[\\/][^\\/\s]+[\\/]/i;
 export const POSIX_ABS_PATH_RE = /^\/[^/\\]/;
 const LOCAL_SKILL_REF_SLASH_UNC_RE = /^\/\/(?:(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|\?\/(?:UNC\/(?:wsl\.localhost|wsl\$)\/[^/\s]+\/|[a-z]:\/))/iu;
+
+// 用户要求将 Codex App 风格的无底框行内 Skill 标签统一到全部会话实例（Codex / Claude / Antigravity）：
+// Claude 与 Antigravity 的目录项采用虚拟命令路径 `claude-skill:<command>` / `antigravity-skill:<command>`，
+// 此处作为单一真源识别命令型 Skill 并按后端隔离，发送给后端时序列化为原生 `/command` 且不附带 Codex `skills` 字段。
+export function commandSkillBackendFromPath(value) {
+  const path = String(value ?? "").trim();
+  if (path.startsWith("claude-skill:")) {
+    const command = path.slice("claude-skill:".length);
+    return COMMAND_SKILL_NAME_RE.test(command) ? "claude" : "";
+  }
+  if (path.startsWith("antigravity-skill:")) {
+    const command = path.slice("antigravity-skill:".length);
+    return COMMAND_SKILL_NAME_RE.test(command) ? "antigravity" : "";
+  }
+  return "";
+}
+
+export function isCommandSkillPath(value) {
+  return Boolean(commandSkillBackendFromPath(value));
+}
+
+export function skillPathAllowedForBackend(pathValue, backend = "codex") {
+  const commandBackend = commandSkillBackendFromPath(pathValue);
+  if (backend === "claude" || backend === "antigravity") {
+    return commandBackend === backend;
+  }
+  return !commandBackend;
+}
 
 export function normalizeSkillFilePath(value) {
   const path = String(value ?? "").trim();

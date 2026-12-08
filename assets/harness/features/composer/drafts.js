@@ -1,5 +1,6 @@
 // 输入草稿存储：草稿与失败输入记录的读写、小型输入恢复记录、排队编辑草稿的保存；恢复与清除流程在 draft-restore.js。
 
+import { isCommandSkillPath } from "../../skill-path.js";
 import { permissionModeKnown } from "../../permissions.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { $ } from "../../ui/dom.js";
@@ -276,7 +277,14 @@ export function matchingDraft(draft, payload) {
   // 发送载荷会剥离 path === "" 的失效 Skill，此处同步过滤后再与 payload.skills 比对，同时对比 submitted.skills 保护发后修改。
   const submitted = submittedDrafts.get(payload);
   const validDraftSkills = (draft.skills || [])
-    .filter(skill => skill && (skill.path === undefined || Boolean(String(skill.path).trim())));
+    .filter(skill => {
+      if (!skill || (skill.path !== undefined && !String(skill.path).trim())) return false;
+      const path = String(skill.path || "").trim();
+      const cmdSkill = typeof isCommandSkillPath === "function"
+        ? isCommandSkillPath(path)
+        : /^(?:claude-skill|antigravity-skill):[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(path);
+      return !cmdSkill && !["claude", "antigravity"].includes(skill.backend);
+    });
   // 比对草稿与已提交载荷的引用时剔除随机生成的 `id`，防止回执核对因无意义临时 ID 漂移而误判为新改稿。
   const serializeQuotes = list => (typeof serializeQuotesPayload === "function"
     ? serializeQuotesPayload(list || [])

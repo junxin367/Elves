@@ -265,7 +265,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     : escapeHtml(token.text);
 
   const createRenderer = (remoteImages, {
-    userMessage = false, skills = [], skillLink, remoteVideos = [], fileDocument = false,
+    userMessage = false, skills = [], slashSkills = [], skillLink, remoteVideos = [], fileDocument = false,
     verifyImplicitFileRefs = false, resolveImplicitFileRef = null
   } = {}) => {
     const registeredVideos = new Map((Array.isArray(remoteVideos) ? remoteVideos : [])
@@ -289,10 +289,23 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       ? new RegExp(`(^|[^\\p{L}\\p{N}_$])\\$(${[...skillNames.keys()].sort((left, right) => right.length - left.length)
         .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_:./-])`, "gu")
       : null;
+    // 用户要求将无底框行内 Skill 标签统一覆盖到 Claude / Antigravity 会话气泡：
+    // 仅匹配当前实例权威目录内真实存在的 /command，左侧排除路径与 URL 斜杠，右侧排除路径延续字符，防误伤普通路径。
+    const slashSkillNames = new Map();
+    for (const skill of slashSkills) {
+      const cmd = typeof skill?.command === "string" ? skill.command : skill?.name;
+      if (typeof cmd === "string" && /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(cmd))
+        slashSkillNames.set(cmd, skill);
+    }
+    const slashSkillPattern = userMessage && slashSkillNames.size
+      ? new RegExp(`(^|[^\\p{L}\\p{N}_$\\\\/])\\/(${[...slashSkillNames.keys()].sort((left, right) => right.length - left.length)
+        .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?![\\p{L}\\p{N}_:./-])`, "gu")
+      : null;
     const skillPlaceholder = skill => {
-      const nameAttr = typeof skill?.name === "string" && /^[\p{L}_][\p{L}\p{N}_.:/-]*$/u.test(skill.name)
-        ? ` data-skill-name="${escapeHtml(skill.name)}"` : "";
-      return `<span class="message-skill-reference"${nameAttr} title="${escapeHtml(skill.path)}">${escapeHtml(skill.displayName || skill.name)}</span>`;
+      const rawName = typeof skill?.command === "string" && skill.command ? skill.command : skill?.name;
+      const nameAttr = typeof rawName === "string" && /^[\p{L}\p{N}\p{M}_.:/-]{1,256}$/u.test(rawName)
+        ? ` data-skill-name="${escapeHtml(rawName)}"` : "";
+      return `<span class="message-skill-reference"${nameAttr} title="${escapeHtml(skill.path)}">${escapeHtml(skill.displayName || rawName)}</span>`;
     };
     let linkDepth = 0, inFileLabel = false, tableDepth = 0;
     const plainBreakHtml = /^(?:\s*<br\s*\/?>\s*)+$/iu;
@@ -335,9 +348,16 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     renderer.text = function (token) {
       const html = renderText.call(this, token);
       if (linkDepth || token.type !== "text" || token.tokens) return html;
-      const linked = renderPaths(token.text);
-      return skillPattern ? linked.replace(skillPattern, (_match, prefix, name) =>
-        `${prefix}${skillPlaceholder(skillNames.get(name))}`) : linked;
+      let linked = renderPaths(token.text);
+      if (skillPattern) {
+        linked = linked.replace(skillPattern, (_match, prefix, name) =>
+          `${prefix}${skillPlaceholder(skillNames.get(name))}`);
+      }
+      if (slashSkillPattern) {
+        linked = linked.replace(slashSkillPattern, (_match, prefix, name) =>
+          `${prefix}${skillPlaceholder(slashSkillNames.get(name))}`);
+      }
+      return linked;
     };
     const renderCodespan = renderer.codespan;
     renderer.codespan = function (token) {
@@ -457,7 +477,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     }
     if (data.attrName === "data-skill-name"
         && (!node?.classList?.contains?.("message-skill-reference")
-            || !/^[\p{L}_][\p{L}\p{N}_.:/-]*$/u.test(data.attrValue))) {
+            || !/^[\p{L}\p{N}\p{M}_.:/-]{1,256}$/u.test(data.attrValue))) {
       data.keepAttr = false;
     }
     if (data.attrName === "data-code-lang"
@@ -476,7 +496,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   });
 
   function markdown(text, remoteImages = [], {
-    userMessage = false, skills = [], skillLink, remoteVideos = [], inline = false, fileDocument = false,
+    userMessage = false, skills = [], slashSkills = [], skillLink, remoteVideos = [], inline = false, fileDocument = false,
     verifyImplicitFileRefs = false, resolveImplicitFileRef = null
   } = {}) {
     const source = String(text ?? "");
@@ -497,7 +517,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       gfm: true,
       pedantic: false,
       renderer: createRenderer(remoteImages, {
-        userMessage, skills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs, resolveImplicitFileRef
+        userMessage, skills, slashSkills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs, resolveImplicitFileRef
       })
     });
     return purifier.sanitize(html, sanitizeOptions);
@@ -506,7 +526,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   // 顶层分块延迟渲染：仅对未命中前缀缓存的活动块调用 renderHtml() 与 DOMPurify，
   // 将长回复流式期的单帧 Markdown 复杂度从 O(N) 降至 O(1)，同时保留引用式链接 tokens.links 一致性。
   function markdownBlocks(text, remoteImages = [], {
-    userMessage = false, skills = [], skillLink, remoteVideos = [], fileDocument = false,
+    userMessage = false, skills = [], slashSkills = [], skillLink, remoteVideos = [], fileDocument = false,
     verifyImplicitFileRefs = false, resolveImplicitFileRef = null
   } = {}) {
     const source = String(text ?? "");
@@ -518,7 +538,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     const linksKey = Object.keys(links).length ? JSON.stringify(links) : "";
     let renderer = null;
     const ensureRenderer = () => (renderer ||= createRenderer(remoteImages, {
-      userMessage, skills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs, resolveImplicitFileRef
+      userMessage, skills, slashSkills, skillLink, remoteVideos, fileDocument, verifyImplicitFileRefs, resolveImplicitFileRef
     }));
     const blocks = [];
     for (const token of tokens) {

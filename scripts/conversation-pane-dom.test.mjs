@@ -3104,7 +3104,7 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
         await pressKey("Escape", "Escape", 27);
         await waitFor(`document.getElementById("skill-menu")?.hidden === true`);
 
-        // 2) Claude 主会话：原位插入 `/open-item ` 后防复弹 + 前文补字重定位不复弹 + 同名双命令批量前插防碰撞 + 后方新 `/` 触发 + 删尾空格恢复联想
+        // 2) Claude 主会话：统一对齐 Codex App 无底框行内 Skill 原子标签 + 后方续写与新 `/` 触发 + 整块退格删除 + 气泡 .message-skill 渲染 + 同后端/跨后端粘贴隔离
         await cdp.clickSelector(`#sidebar-content .thread-row[data-thread-id="${claudeThreadId}"] .thread-link`);
         await waitFor(`document.querySelector("main.conversation")?.dataset.threadId === "${claudeThreadId}"`);
         await cdp.eval(`(() => { const p = document.getElementById("prompt"); p.focus(); })()`);
@@ -3114,24 +3114,42 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
           return menu && !menu.hidden && menu.querySelector(".skill-options .skill-option strong")?.textContent === "Open Item";
         })()`);
         await pressKey("Enter", "Enter", 13);
-        await waitFor(`document.getElementById("prompt")?.value === "/open-item " && document.getElementById("skill-menu")?.hidden === true`);
+        await waitFor(`document.getElementById("prompt")?.value === " " && document.querySelectorAll("#prompt .inline-skill").length === 1 && document.getElementById("skill-menu")?.hidden === true`);
+        const claudeChipMeta = await cdp.eval(`(() => {
+          const chip = document.querySelector("#prompt .inline-skill");
+          return chip ? {
+            name: chip.dataset.skillName,
+            path: chip.dataset.skillPath,
+            backend: chip.dataset.skillBackend,
+            openable: chip.dataset.skillOpenable || null,
+            unresolved: chip.dataset.skillUnresolved || null,
+            label: chip.querySelector(".inline-skill-name")?.textContent || ""
+          } : null;
+        })()`);
+        assert.deepEqual(claudeChipMeta, {
+          name: "open-item",
+          path: "claude-skill:open-item",
+          backend: "claude",
+          openable: null,
+          unresolved: null,
+          label: "Open Item"
+        }, "Claude 选中 Skill 后应渲染为同款无底框原子标签且不误标为可打开本地文件或失效态");
         const committedRefocus = await refocusPromptWithoutEditing();
-        assert.equal(committedRefocus.value, "/open-item ");
-        assert.equal(committedRefocus.hidden, true, "Claude 已插入命令恢复焦点后不得复弹");
+        assert.equal(committedRefocus.value, " ");
+        assert.equal(committedRefocus.hidden, true, "Claude 已插入 Skill 标签恢复焦点后不得复弹");
         assert.equal(committedRefocus.expanded, "false");
-        // 触发真实选区事件与输入参数，菜单必须持续保持收起
         await new Promise(resolve => setTimeout(resolve, 120));
-        assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Claude 插入 `/open-item ` 后 selectionchange 不得令菜单复弹");
+        assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Claude 插入 Skill 标签后 selectionchange 不得令菜单复弹");
         await insertChars("123");
         await new Promise(resolve => setTimeout(resolve, 120));
-        assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Claude 在 `/open-item ` 后继续输入参数不得复弹");
-        // 光标移至开头补写 `"请帮我 "`，再回到末尾继续输参数，committed 自动重定位持续不复弹
+        assert.equal(await cdp.eval(`document.getElementById("skill-menu")?.hidden === true`), true, "Claude 在 Skill 标签后继续输入参数不得复弹");
+        // 光标移至开头补写 `"请帮我 "`，再回到末尾继续输参数与另起 `/createReadme`
         await pressKey("Home", "Home", 36);
         await insertChars("请帮我 ");
         await pressKey("End", "End", 35);
         await insertChars("4");
         await new Promise(resolve => setTimeout(resolve, 120));
-        assert.equal(await cdp.eval(`document.getElementById("prompt")?.value === "请帮我 /open-item 1234" && document.getElementById("skill-menu")?.hidden === true`), true, "前文补字后已提交命令自动重定位，续写参数不得复弹");
+        assert.equal(await cdp.eval(`document.getElementById("prompt")?.value === "请帮我  1234" && document.querySelectorAll("#prompt .inline-skill").length === 1 && document.getElementById("skill-menu")?.hidden === true`), true, "前文补字后 Skill 原子标签与续写正文应保持完整且不复弹");
         await insertChars(" /createReadme");
         const claudeSecondLabels = await waitFor(`(() => {
           const menu = document.getElementById("skill-menu");
@@ -3139,30 +3157,71 @@ test("真实 index.html 端到端验收（阶段 B1）：PC 与手机双宽度�
           const items = [...menu.querySelectorAll(".skill-options .skill-option strong")].map(n => n.textContent);
           return items.length ? items : null;
         })()`);
-        assert.deepEqual(claudeSecondLabels, ["Create Readme"], "Claude 同一输入框后方另起 /createReadme 应正常触发");
-        // 重新插入两条同名 `/open-item ` 后在前文一次性插入长前缀，验证两条命令保序重定位均不复弹（P1-2）
-        await setPromptAndInput("/open item");
-        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
+        assert.deepEqual(claudeSecondLabels, ["Create Readme"], "Claude 同一输入框后方另起 /createReadme 应正常触发且已选中的 Open Item 自动去重隐藏");
         await pressKey("Enter", "Enter", 13);
-        await waitFor(`document.getElementById("prompt")?.value === "/open-item " && document.getElementById("skill-menu")?.hidden === true`);
-        await insertChars("/open item");
-        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
-        await pressKey("Enter", "Enter", 13);
-        await waitFor(`document.getElementById("prompt")?.value === "/open-item /open-item " && document.getElementById("skill-menu")?.hidden === true`);
-        await pressKey("Home", "Home", 36);
-        await insertChars("批量前文粘贴 ");
-        await pressKey("End", "End", 35);
-        await insertChars("ok");
-        await new Promise(resolve => setTimeout(resolve, 120));
-        assert.equal(await cdp.eval(`document.getElementById("prompt")?.value === "批量前文粘贴 /open-item /open-item ok" && document.getElementById("skill-menu")?.hidden === true`), true, "同名双命令前文批量插字后第二条续写不得复弹");
-
-        // 重新插入 `/open-item ` 后按 1 次 Backspace 删掉尾空格修改命令本身，菜单应自动恢复联想
-        await setPromptAndInput("/open item");
-        await waitFor(`document.getElementById("skill-menu")?.hidden === false`);
-        await pressKey("Enter", "Enter", 13);
-        await waitFor(`document.getElementById("prompt")?.value === "/open-item " && document.getElementById("skill-menu")?.hidden === true`);
+        await waitFor(`document.querySelectorAll("#prompt .inline-skill").length === 2 && document.getElementById("skill-menu")?.hidden === true`);
+        // 连续 2 次 Backspace：先删尾空格，再整块删除第二枚原子 Skill 标签
         await pressKey("Backspace", "Backspace", 8);
-        await waitFor(`document.getElementById("prompt")?.value === "/open-item" && document.getElementById("skill-menu")?.hidden === false`);
+        await pressKey("Backspace", "Backspace", 8);
+        await waitFor(`document.querySelectorAll("#prompt .inline-skill").length === 1`);
+
+        // 同后端剪贴板粘贴验收：向 Claude 编辑区粘贴 Claude Skill HTML 应无损还原为 .inline-skill 原子标签
+        const claudeSameBackendPaste = await cdp.eval(`(() => {
+          const p = document.getElementById("prompt");
+          p.value = "";
+          p.focus();
+          const sel = window.getSelection();
+          const r = document.createRange();
+          r.selectNodeContents(p);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          const evt = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(evt, "clipboardData", {
+            value: {
+              getData: k => k === "text/html"
+                ? '<span class="inline-skill" data-elves-skill="1" data-skill-name="open-item" data-skill-path="claude-skill:open-item" data-skill-display-name="Open Item">Open Item</span> 帮我分析'
+                : '/open-item 帮我分析',
+              items: [], files: []
+            }
+          });
+          p.dispatchEvent(evt);
+          const chip = p.querySelector(".inline-skill");
+          return { text: p.value, chipCount: p.querySelectorAll(".inline-skill").length, path: chip?.dataset.skillPath || "" };
+        })()`);
+        assert.equal(claudeSameBackendPaste.chipCount, 1, "Claude 同后端粘贴 Skill HTML 应无损还原为 .inline-skill 标签");
+        assert.equal(claudeSameBackendPaste.path, "claude-skill:open-item");
+        assert.equal(claudeSameBackendPaste.text, " 帮我分析");
+
+        // Claude 用户消息气泡渲染验收：匹配目录内 /open-item 渲染为 .message-skill，不误伤普通路径 /usr/local/bin
+        mock.pushEvent({
+          method: "item/completed",
+          params: {
+            threadId: claudeThreadId,
+            turnId: "turn-claude-skill-bubble",
+            item: {
+              id: "item-claude-skill-bubble",
+              type: "userMessage",
+              status: "completed",
+              content: [{ type: "text", text: "/open-item 检查 /usr/local/bin 配置" }]
+            }
+          }
+        });
+        const claudeBubbleCheck = await waitFor(`(() => {
+          const skills = [...document.querySelectorAll("#messages .user-bubble .message-skill")];
+          if (!skills.length) return null;
+          const bubble = skills[0].closest(".user-bubble");
+          return {
+            count: skills.length,
+            name: skills[0].dataset.skillName,
+            path: skills[0].dataset.skillPath,
+            text: bubble?.textContent || ""
+          };
+        })()`);
+        assert.equal(claudeBubbleCheck.count, 1, "Claude 用户气泡仅应把权威目录内 /open-item 渲染为 .message-skill");
+        assert.equal(claudeBubbleCheck.name, "open-item");
+        assert.equal(claudeBubbleCheck.path, "claude-skill:open-item");
+        assert.ok(claudeBubbleCheck.text.includes("/usr/local/bin"), "普通路径 /usr/local/bin 必须保留原样不被误渲染为 Skill 标签");
 
         // 实例边界验收：向 Claude 编辑区粘贴 Codex HTML Skill 标签不得生成任何 .inline-skill 芯片，仅保留纯文本
         const claudePasteRes = await cdp.eval(`(() => {

@@ -648,13 +648,13 @@ export function createSessionMenuController({
     const skills = resolveSessionSkillList(skillCtx?.scope, {
       skillScope, skillChoices, skillCatalogs, globalSkillChoices, skillScopeKey
     });
-    const chosenSkillKeys = backend === "codex" ? new Set(state.selectedSkills.map(skillNodeKey)) : null;
+    const chosenSkillKeys = new Set(state.selectedSkills.map(skillNodeKey));
     // 用户要求在已有文字或文件内容后面输入 / 时同样显示 Skill，并对齐 Codex App 支持多词空格、连写与 CamelHumps 匹配及组内按匹配分排序。
     const skillMatches = [];
     for (const skill of skills) {
       if (!skill?.name) continue;
-      if (chosenSkillKeys?.has(skillNodeKey(skill))) continue;
-      if (backend === "codex" && state.selectedSkills.some(item => skillIdentity(item) === skillIdentity(skill))) continue;
+      if (chosenSkillKeys.has(skillNodeKey(skill))) continue;
+      if (state.selectedSkills.some(item => skillIdentity(item) === skillIdentity(skill))) continue;
       const label = skillVisibleName(skill);
       const score = qRaw
         ? scoreSlashCandidate(qRaw, {
@@ -798,38 +798,39 @@ export function createSessionMenuController({
     }
     if (entry.type === "skill") {
       const backend = activePaneBackend();
+      // 用户要求（2026-12-08）将 Codex App 风格无底框行内 Skill 标签统一到 Codex / Claude / Antigravity 全部实例：
+      // - Claude 与 Antigravity 先校验命令与所属后端匹配，再与 Codex 统一插入 ProseMirror 原子 skillMention 标签；
+      // - 发送时由 composerPrompt 自动序列化为原生 `/command` 且不附带 Codex `skills` 字段。
       if (backend === "claude" || backend === "antigravity") {
         const command = entry.skill?.command;
-        // 用户要求 Claude 与 Antigravity 在光标处原位插入原生 /command 文本，不构造 Codex 的 $标记与 skills 字段。
         if (entry.skill?.backend !== backend || typeof command !== "string"
             || !/^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(command)) return;
-        const inserted = `/${command} `;
-        // 必须在 setRangeText 前记录 committed 抑制：放开多词空格后，写入带尾空格的 `/command ` 会触发选区变更，
-        // 提前标记可彻底阻止菜单复弹，同时在用户退格删改命令本身或光标移入命令名内部时自动恢复联想。
-        recordCommittedSlash(query.start, inserted);
-        prompt.setRangeText(inserted, query.start, query.end, "end", { pmRange, separateHistory: true });
-        closeSessionSkillMenu();
-        rememberDraft();
-        updateComposer();
-        focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
-        return;
       }
       if (state.selectedSkills.length >= 16) { notice("最多选择 16 项 Skill", true); return; }
-      // 用户要求参考 Codex App（insertMentionNodeInRange）：单条 ProseMirror 事务完成
+      // 参考 Codex App（insertMentionNodeInRange）：单条 ProseMirror 事务完成
       // 删除 /query + 插入原子 skillMention + 右侧非水平空白自动补 1 个真实空格，Ctrl+Z 一步完整撤回。
-      const inserted = insertPmSkillAtSlash(prompt, {
-        pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
-      }, entry.skill);
+      const inserted = typeof insertPmSkillAtSlash === "function"
+        ? insertPmSkillAtSlash(prompt, {
+            pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
+          }, entry.skill)
+        : null;
       closeSessionSkillMenu();
       if (inserted) {
         focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
       }
       if (!inserted) {
         // 无 ProseMirror 视图的极简单测回退。
-        const nextSkill = { ...entry.skill, _offset: query.start };
-        state.selectedSkills.push(nextSkill);
+        if (backend === "claude" || backend === "antigravity") {
+          const insertedText = `/${entry.skill.command} `;
+          recordCommittedSlash(query.start, insertedText);
+          prompt.setRangeText(insertedText, query.start, query.end, "end", { pmRange, separateHistory: true });
+        } else {
+          const nextSkill = { ...entry.skill, _offset: query.start };
+          state.selectedSkills.push(nextSkill);
+        }
         rememberDraft();
         updateComposer();
+        focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
       }
     }
   }

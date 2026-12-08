@@ -459,8 +459,12 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   }
   // Claude 通过原生轮次标记或会话级快照识别；任务展示仍以各轮次自己的 plan 快照为准。
   const claudeSession = sorted.some(turn => turn?._nativeUserId) || Array.isArray(activeSessionPlan);
-  loadMessageSkillChoices(sorted.flatMap(turn => turn.items || []), { threadId: activeThreadId, backend: currentBackend });
   const activeThread = pane ? pane.thread : mainState.thread;
+  loadMessageSkillChoices(sorted.flatMap(turn => turn.items || []), {
+    threadId: activeThreadId,
+    backend: currentBackend,
+    thread: activeThread
+  });
   const activeRenderedItems = pane ? pane.renderedItems : mainState.renderedItems;
   const activeRenderedTurns = pane ? pane.renderedTurns : mainState.renderedTurns;
   const activeRenderedActivities = pane ? pane.renderedActivities : (mainState.renderedActivities?.size ? mainState.renderedActivities : renderedActivities);
@@ -474,12 +478,16 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
   const itemCtx = pane ? {
     mode: pane.mode,
     threadId: activeThreadId,
+    backend: currentBackend,
+    thread: activeThread,
     streamKeyPrefix,
     markdownOptions: pane.markdownOptions || null,
     pane: pane.paneRef || pane
   } : {
     mode: "main",
     threadId: activeThreadId,
+    backend: currentBackend,
+    thread: activeThread,
     streamKeyPrefix,
     markdownOptions: null,
     pane: typeof getMainConversationPane === "function" ? getMainConversationPane() : null
@@ -557,7 +565,7 @@ export function renderMessages(keepScroll = true, paneCtx = null) {
       const streamKey = streamKeyPrefix ? `${streamKeyPrefix}${key}` : key;
       const running = turnRunning && (["inProgress", "running"].includes(item.status) || item.type === "reasoning" && item === timelineItems.at(-1));
       const editing = allowEdit && item.type === "userMessage" && editingMessage?.threadId === activeThreadId && editingMessage.messageId === item.id;
-      const skillKey = userMessageHasSkills(item)
+      const skillKey = userMessageHasSkills(item, activeThreadId, currentBackend)
         ? JSON.stringify([skillRenderVersion, (item.content || []).filter(part => part.type === "skill")]) : "";
       const relatedEnabled = subagentsEnabled();
       // 服务重启后内联图片重新注册的 URL 与缓存一致；mediaVersion 推进时须打破旧节点短路，重新加载失败占位图。

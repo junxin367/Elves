@@ -11,7 +11,10 @@ import {
   Schema, Slice, TextSelection, baseKeymap, chainCommands, closeHistory, deleteSelection,
   history, joinBackward, joinForward, keymap, redo, splitBlock, undo
 } from "../../vendor/prosemirror.esm.js";
-import { canonicalSkillPathKey, isOpenableSkillPath, normalizeSkillFilePath } from "../../skill-path.js";
+import {
+  COMMAND_SKILL_NAME_RE, canonicalSkillPathKey, commandSkillBackendFromPath, isCommandSkillPath,
+  isOpenableSkillPath, normalizeSkillFilePath, skillPathAllowedForBackend
+} from "../../skill-path.js";
 import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { goalComposerIcon } from "./skill-catalog.js";
@@ -65,11 +68,13 @@ export function createSkillChipElement(skill) {
   node.dataset.skillKey = pmSkillNodeKey({ name: rawName, path: rawPath });
   if (rawName) {
     node.dataset.skillName = rawName;
-    node.setAttribute("data-prompt-link-label", `$${rawName}`);
+    node.setAttribute("data-prompt-link-label", isCommandSkillPath(rawPath) ? `/${rawName}` : `$${rawName}`);
   }
   if (rawPath) {
     node.dataset.skillPath = rawPath;
     node.setAttribute("data-prompt-link-href", rawPath);
+    const cmdBackend = commandSkillBackendFromPath(rawPath);
+    if (cmdBackend) node.dataset.skillBackend = cmdBackend;
   }
   node.dataset.skillDisplayName = label;
   if (isOpenableSkillPath(rawPath)) {
@@ -134,6 +139,7 @@ export const promptSchema = new Schema({
         displayName: { default: "" }
       },
       leafText(node) {
+        if (isCommandSkillPath(node.attrs.path) && node.attrs.name) return `/${node.attrs.name}`;
         return pmSkillVisibleName(node.attrs);
       },
       parseDOM: [{
@@ -147,7 +153,9 @@ export const promptSchema = new Schema({
           if (!hasElvesMarker) return false;
           const rawName = String(dom.getAttribute?.("data-skill-name") || "").trim();
           const rawPath = normalizeSkillFilePath(dom.getAttribute?.("data-skill-path") || "");
-          if (!rawName || !SKILL_NAME_RE.test(rawName) || !isOpenableSkillPath(rawPath)) return false;
+          const isCmdSkill = isCommandSkillPath(rawPath);
+          const validName = isCmdSkill ? COMMAND_SKILL_NAME_RE.test(rawName) : SKILL_NAME_RE.test(rawName);
+          if (!rawName || !validName || (!isCmdSkill && !isOpenableSkillPath(rawPath))) return false;
           const attrDisplay = sanitizeDisplayName(dom.getAttribute?.("data-skill-display-name") || "");
           const textContent = sanitizeDisplayName(dom.textContent || "");
           if (!textContent) return false;
@@ -165,14 +173,16 @@ export const promptSchema = new Schema({
         const rawName = String(node.attrs.name || "").trim();
         const rawPath = String(node.attrs.path || "").trim();
         const label = pmSkillVisibleName(node.attrs);
+        const cmdBackend = commandSkillBackendFromPath(rawPath);
         return ["span", {
           class: "inline-skill",
           "data-elves-skill": "1",
           "data-skill-name": rawName,
           "data-skill-path": rawPath,
           "data-skill-display-name": label,
+          ...(cmdBackend ? { "data-skill-backend": cmdBackend } : {}),
           "data-prompt-link-href": rawPath,
-          "data-prompt-link-label": rawName ? `$${rawName}` : ""
+          "data-prompt-link-label": rawName ? (cmdBackend ? `/${rawName}` : `$${rawName}`) : ""
         }, label];
       }
     },
@@ -264,9 +274,11 @@ export function extractStateFromDoc(doc) {
         const name = String(child.attrs.name || "").trim();
         const path = String(child.attrs.path || "");
         const displayName = String(child.attrs.displayName || "").trim();
+        const cmdBackend = commandSkillBackendFromPath(path);
         skills.push({
           name,
           path,
+          ...(cmdBackend ? { backend: cmdBackend, command: name } : {}),
           ...(displayName && displayName !== name ? { displayName } : {}),
           _offset: offset
         });
@@ -627,16 +639,27 @@ export function readPmSlashSnapshot(state, view = null) {
   };
 }
 
-// 守卫插件：维护 Goal/Scheduled 唯一且置顶（pos 1）、非 Codex 后端零 skillMention 隔离以及 Skill 去重 + 16 项上限不变量。
+// 守卫插件：维护 Goal/Scheduled 唯一且置顶（pos 1）、跨后端 skillMention 严格隔离以及 Skill 去重 + 16 项上限不变量。
 const invariantsPluginKey = new PluginKey("elvesPromptInvariants");
+function skillNodeAllowed(node, skillsAllowed, backend) {
+  if (!skillsAllowed) return false;
+  if (!backend) return true;
+  return skillPathAllowedForBackend(node?.attrs?.path, backend);
+}
+function degradedSkillText(attrs) {
+  if (isCommandSkillPath(attrs?.path) && attrs?.name) return `/${attrs.name}`;
+  return pmSkillVisibleName(attrs);
+}
 function createInvariantsPlugin(options = {}) {
   const allowSkills = typeof options?.allowSkills === "function" ? options.allowSkills : () => true;
+  const allowedSkillBackend = typeof options?.allowedSkillBackend === "function" ? options.allowedSkillBackend : () => "";
   return new Plugin({
     key: invariantsPluginKey,
     appendTransaction(transactions, _oldState, newState) {
       if (!transactions.some(tr => tr.docChanged)) return null;
       const doc = newState.doc;
       const skillsAllowed = allowSkills() !== false;
+      const backend = allowedSkillBackend() || "";
       let needsFix = false;
       const seenSkills = new Set();
       let skillCount = 0;
@@ -647,7 +670,7 @@ function createInvariantsPlugin(options = {}) {
           if (pos !== 1 || leadBadgeSeen) needsFix = true;
           leadBadgeSeen = true;
         } else if (node.type.name === "skillMention") {
-          if (!skillsAllowed) {
+          if (!skillNodeAllowed(node, skillsAllowed, backend)) {
             needsFix = true;
             return;
           }
@@ -660,7 +683,7 @@ function createInvariantsPlugin(options = {}) {
       if (!needsFix) return null;
 
       const tr = newState.tr.setMeta("addToHistory", false);
-      // 1) 从后往前处理非 Codex 后端降级为纯文本、重复/超限 Skill 与错位的 Goal/Scheduled，并保留首枚有效 Goal/Scheduled 节点。
+      // 1) 从后往前处理跨后端/禁用后端降级为纯文本、重复/超限 Skill 与错位的 Goal/Scheduled，并保留首枚有效 Goal/Scheduled 节点。
       let preservedLead = null;
       const edits = [];
       const keptSkills = new Set();
@@ -670,8 +693,8 @@ function createInvariantsPlugin(options = {}) {
           if (!preservedLead) preservedLead = node;
           if (pos !== 1 || node !== preservedLead) edits.push({ from: pos, to: pos + node.nodeSize, text: "" });
         } else if (node.type.name === "skillMention") {
-          if (!skillsAllowed) {
-            edits.push({ from: pos, to: pos + node.nodeSize, text: pmSkillVisibleName(node.attrs) });
+          if (!skillNodeAllowed(node, skillsAllowed, backend)) {
+            edits.push({ from: pos, to: pos + node.nodeSize, text: degradedSkillText(node.attrs) });
             return;
           }
           const id = pmSkillIdentity(node.attrs);
@@ -699,8 +722,8 @@ function createInvariantsPlugin(options = {}) {
   });
 }
 
-// 粘贴/拖拽 Slice 净化：禁止外部 HTML 注入 goalBadge/scheduledBadge；非 Codex 后端将 skillMention 降级为纯文本显示名。
-function sanitizePastedFragment(fragment, skillsAllowed) {
+// 粘贴/拖拽 Slice 净化：禁止外部 HTML 注入 goalBadge/scheduledBadge；跨后端或禁用 Skill 时将 skillMention 降级为纯文本。
+function sanitizePastedFragment(fragment, skillsAllowed, backend = "") {
   const out = [];
   let changed = false;
   fragment.forEach(node => {
@@ -708,14 +731,14 @@ function sanitizePastedFragment(fragment, skillsAllowed) {
       changed = true;
       return;
     }
-    if (node.type.name === "skillMention" && !skillsAllowed) {
+    if (node.type.name === "skillMention" && !skillNodeAllowed(node, skillsAllowed, backend)) {
       changed = true;
-      const label = pmSkillVisibleName(node.attrs);
+      const label = degradedSkillText(node.attrs);
       if (label) out.push(promptSchema.text(label));
       return;
     }
     if (node.childCount > 0) {
-      const childRes = sanitizePastedFragment(node.content, skillsAllowed);
+      const childRes = sanitizePastedFragment(node.content, skillsAllowed, backend);
       if (childRes.changed) {
         changed = true;
         out.push(node.copy(childRes.fragment));
@@ -729,9 +752,9 @@ function sanitizePastedFragment(fragment, skillsAllowed) {
   return { fragment: changed ? Fragment.fromArray(out) : fragment, changed };
 }
 
-function sanitizePastedSlice(slice, skillsAllowed) {
+function sanitizePastedSlice(slice, skillsAllowed, backend = "") {
   if (!slice?.content?.size) return slice;
-  const res = sanitizePastedFragment(slice.content, skillsAllowed);
+  const res = sanitizePastedFragment(slice.content, skillsAllowed, backend);
   return res.changed ? new Slice(res.fragment, slice.openStart, slice.openEnd) : slice;
 }
 
@@ -833,7 +856,10 @@ function moveLineBoundary(toEnd, extend) {
 function buildPlugins(hooks) {
   return [
     history({ depth: 100, newGroupDelay: 1000 }),
-    createInvariantsPlugin({ allowSkills: () => hooks.allowSkills() }),
+    createInvariantsPlugin({
+      allowSkills: () => hooks.allowSkills(),
+      allowedSkillBackend: () => hooks.allowedSkillBackend()
+    }),
     createDecorationPlugin(() => hooks.getPlaceholder()),
     keymap({
       Backspace: chainCommands(deleteSelection, deleteAtomicBeforeCaret, joinBackward),
@@ -927,6 +953,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
     getPlaceholder: () => prompt.dataset.placeholder || "",
     isReadOnly: () => Boolean(hooks.isReadOnly?.()),
     allowSkills: () => (typeof hooks.allowSkills === "function" ? hooks.allowSkills() !== false : true),
+    allowedSkillBackend: () => (typeof hooks.allowedSkillBackend === "function" ? String(hooks.allowedSkillBackend() || "") : ""),
     onDocChanged: (info) => hooks.onDocChanged?.(info),
     onSelectionChanged: (info) => hooks.onSelectionChanged?.(info),
     onKeydown: (view, event) => hooks.onKeydown?.(view, event),
@@ -981,7 +1008,7 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
     editable: () => !disabled && !resolvedHooks.isReadOnly(),
     clipboardSerializer: clipboardDomSerializer,
     clipboardTextSerializer: slice => serializePmSliceText(slice),
-    transformPasted: slice => sanitizePastedSlice(slice, resolvedHooks.allowSkills()),
+    transformPasted: slice => sanitizePastedSlice(slice, resolvedHooks.allowSkills(), resolvedHooks.allowedSkillBackend()),
     handleDrop(activeView, event, _slice, moved) {
       if (disabled || resolvedHooks.isReadOnly()) {
         event.preventDefault();

@@ -1,13 +1,25 @@
 // 普通发送与排队编辑共用内容组装，模型/权限/队列身份由各自提交流程提供。
+import { isCommandSkillPath } from "../../skill-path.js";
 import { getMainPaneAttachments } from "../../core/pane-registry.js";
 import { normalizeQuoteInput, serializeQuotesPayload } from "../quotes/model.js";
 import { composerPrompt } from "./prompt-editor.js";
 
+function isCodexPayloadSkill(skill) {
+  const path = String(skill?.path || "").trim();
+  if (!path) return false;
+  const cmdSkill = typeof isCommandSkillPath === "function"
+    ? isCommandSkillPath(path)
+    : /^(?:claude-skill|antigravity-skill):[\p{L}\p{N}\p{M}_.:-]{1,256}$/u.test(path);
+  if (cmdSkill || skill?.backend === "claude" || skill?.backend === "antigravity") return false;
+  return true;
+}
+
 export function composerInputContent(draft, { goalMode = false, queueEdit = false, attachments = null } = {}) {
   const controller = attachments || (typeof getMainPaneAttachments === "function" ? getMainPaneAttachments() : null);
-  // 对齐 Codex App：发送载荷过滤失效/无路径 Skill（path === ""），避免后端报缺 path；composerDraft 保留原样。
+  // 对齐 Codex App：发送载荷过滤失效/无路径 Skill（path === ""）以及 Claude/Antigravity 命令型 Skill，
+  // 避免后端报缺 path 或向非 Codex 实例构造 Codex `skills` 字段；composerDraft 保留原样以支持无损恢复标签。
   const skills = (draft.skills || [])
-    .filter(skill => Boolean(String(skill?.path || "").trim()))
+    .filter(isCodexPayloadSkill)
     .map(({ name, path }) => ({ name, path }));
   const images = controller?.imagesPayload?.() || [];
   const files = controller?.localInputsPayload?.() || [];
@@ -43,7 +55,7 @@ export function queuedMessageInputDraft(message) {
   // 带引用的排队/定时消息在服务端保存的 prompt 可能已是组装后的 Markdown，而 composerDraft.text 保存纯提问原文；
   // 此时只要 skills 结构一致即可直接无损恢复纯提问 + quotes，避免把组装后的引用块重复填进编辑框正文。
   if (typeof draft?.text === "string" && Array.isArray(draft.skills)
-      && JSON.stringify(draft.skills.map(({ name, path }) => ({ name, path })))
+      && JSON.stringify(draft.skills.filter(isCodexPayloadSkill).map(({ name, path }) => ({ name, path })))
         === JSON.stringify(skills.map(({ name, path }) => ({ name, path })))
       && (quotes.length > 0 || composerPrompt(draft.text, draft.skills) === prompt)) {
     return { text: draft.text, skills: draft.skills.map(skill => ({ ...skill })), quotes };

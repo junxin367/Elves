@@ -706,7 +706,8 @@ export function setMarkdown(node, text, remoteImages = [], options = {}) {
     ? JSON.stringify([
       String(text ?? ""), mediaVersion, markdownRenderVersion, finalizedOptionsKey,
       options?.userMessage ? [skillRenderVersion, Boolean(options?.skillLink)] : null,
-      Array.isArray(options?.skills) ? options.skills.map(skill => [skill?.name || "", skill?.path || "", skill?.displayName || ""]) : null
+      Array.isArray(options?.skills) ? options.skills.map(skill => [skill?.name || "", skill?.path || "", skill?.displayName || ""]) : null,
+      Array.isArray(options?.slashSkills) ? options.slashSkills.map(skill => [skill?.command || skill?.name || "", skill?.path || "", skill?.displayName || ""]) : null
     ])
     : null;
   const hasStaleRetryPlaceholder = nodeHasStaleRetryPlaceholder(node, mediaVersion);

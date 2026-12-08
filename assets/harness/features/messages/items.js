@@ -39,7 +39,7 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       renderQuestionReplyPairs(bubble, display.questionReplies);
     } else {
       bubble.classList.add("markdown");
-      setMarkdown(bubble, display.text, item.remoteImages, { ...(mdBase || {}), userMessage: true, ...userMessageSkillOptions(item, currentThreadId), remoteVideos: item.remoteVideos });
+      setMarkdown(bubble, display.text, item.remoteImages, { ...(mdBase || {}), userMessage: true, ...userMessageSkillOptions(item, currentThreadId, ctx), remoteVideos: item.remoteVideos });
     }
     const quotedRefs = Array.isArray(item.quotedReferences) ? item.quotedReferences : [];
     // 用户拍板 OPT-011（第 2 项）：工作区原位整文件/目录引用归入紧凑静态引用条展示，

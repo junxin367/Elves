@@ -1,6 +1,6 @@
 // 用户消息内容：原生用户请求的展示文本、复制文本、消息内 Skill 与可见消息已读标记。
 
-import { canonicalSkillPathKey, resolveMessageSkillPath } from "../../skill-path.js";
+import { COMMAND_SKILL_NAME_RE, canonicalSkillPathKey, resolveMessageSkillPath } from "../../skill-path.js";
 import { loadPaneSkillChoices, loadSkillChoices, mutate, renderSidebar } from "../../core/actions.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
 import { connected, session } from "../../core/state.js";
@@ -10,6 +10,7 @@ import {
   globalSkillChoices, messageSkillLoadScope, setMessageSkillLoadScope, skillCatalogUsable,
   skillCatalogs, skillChoices, skillScope, skillScopeKey
 } from "../composer/skill-catalog.js";
+import { resolveSkillTargetContext } from "../composer/skill-context.js";
 import { extractEditableQuotesFromItem, formatQuotesForCopy } from "../quotes/model.js";
 import { antigravityThreadId, claudeThreadId, isAntigravity, isClaude, privateInputScope, threadActionReadOnly } from "../session/capabilities.js";
 import { syncSideThreadUnread } from "../session/related-state.js";
@@ -131,17 +132,78 @@ function messageSkillPath(value, options = {}) {
   return resolveMessageSkillPath(value, options);
 }
 const messageSkillPathKey = path => canonicalSkillPathKey(path);
-export function userMessageHasSkills(item) {
+const SLASH_SKILL_TEXT_RE = /(?:^|[^\p{L}\p{N}_$\\/])\/([\p{L}\p{N}\p{M}_.:-]{1,256})(?![\p{L}\p{N}\p{M}_.:/-])/u;
+
+function resolveMessageSkillBackend(threadId, backendOverride = "") {
+  if (backendOverride === "claude" || backendOverride === "antigravity" || backendOverride === "codex") {
+    return backendOverride;
+  }
+  if (threadId) {
+    if (claudeThreadId(threadId)) return "claude";
+    if (antigravityThreadId(threadId)) return "antigravity";
+    return "codex";
+  }
+  if (isClaude()) return "claude";
+  if (isAntigravity()) return "antigravity";
+  return "codex";
+}
+
+export function userMessageHasSkills(item, threadId = readMainSessionState().selectedId, backendOverride = "") {
   if (item.type !== "userMessage" || textContent(item).trim().startsWith("<send_user_message_question_reply>")) return false;
   const display = userDisplayContent(item);
-  return !display.questionReplies && ((item.content || []).some(part => part.type === "skill")
-    || /\$[\p{L}_][\p{L}\p{N}_.:/-]*|(?:[/\\]|%2f|%5c)SKILL\.md\b/iu.test(display.text));
+  if (display.questionReplies) return false;
+  const backend = resolveMessageSkillBackend(threadId, backendOverride);
+  if (backend === "claude" || backend === "antigravity") {
+    return SLASH_SKILL_TEXT_RE.test(display.text);
+  }
+  return (item.content || []).some(part => part.type === "skill")
+    || /\$[\p{L}_][\p{L}\p{N}_.:/-]*|(?:[/\\]|%2f|%5c)SKILL\.md\b/iu.test(display.text);
 }
 const paneSkillLoadScopes = new Set();
-export function userMessageSkillOptions(item, threadId = readMainSessionState().selectedId) {
-  if (!userMessageHasSkills(item)) return {};
-  // 与 loadMessageSkillChoices 保持一致：Claude/Antigravity 历史消息（含无 threadId 时活跃非 Codex 后端）绝不借用 Codex 目录或全局 Skill，防跨后端串味。
-  if (threadId ? (claudeThreadId(threadId) || antigravityThreadId(threadId)) : (isClaude() || isAntigravity())) return {};
+export function userMessageSkillOptions(item, threadId = readMainSessionState().selectedId, ctx = null) {
+  const backend = resolveMessageSkillBackend(threadId, ctx?.backend || "");
+  if (!userMessageHasSkills(item, threadId, backend)) return {};
+  // 用户要求将无底框行内 Skill 标签统一到全部实例（Codex / Claude / Antigravity）的会话气泡：
+  // - Claude / Antigravity 严格只从当前实例隔离作用域（claude:<id>:thread:* / antigravity:<id>:thread:*）读取，
+  //   传入 globalSkillChoices: []，绝不构造 thread:null 或借用 Codex 目录/全局 Skill，防跨后端串味；
+  // - Codex 保持原有 `$name` 与 `SKILL.md` 链接解析。
+  if (backend === "claude" || backend === "antigravity") {
+    if (!threadId) return {};
+    const target = typeof resolveSkillTargetContext === "function"
+      ? resolveSkillTargetContext({
+          creating: false,
+          threadId,
+          thread: ctx?.thread ?? ctx?.pane?.state?.thread ?? null,
+          backend,
+          instanceId: ctx?.instanceId || undefined,
+          requireConfirmedInstance: false
+        })
+      : null;
+    if (!target?.scope) return {};
+    const catalog = resolveSessionSkillList(target.scope, {
+      skillScope,
+      skillChoices,
+      skillCatalogs: typeof skillCatalogs !== "undefined" ? skillCatalogs : null,
+      globalSkillChoices: [],
+      skillScopeKey: typeof skillScopeKey === "function" ? skillScopeKey : value => value
+    });
+    const prefix = `${backend}-skill:`;
+    const byCommand = new Map();
+    for (const skill of catalog) {
+      if (!skill || skill.backend !== backend) continue;
+      const command = typeof skill.command === "string" ? skill.command.trim() : "";
+      if (!command || !COMMAND_SKILL_NAME_RE.test(command) || skill.path !== `${prefix}${command}`) continue;
+      if (!byCommand.has(command)) {
+        byCommand.set(command, {
+          ...skill,
+          name: command,
+          command,
+          displayName: skillVisibleName(skill)
+        });
+      }
+    }
+    return byCommand.size ? { slashSkills: [...byCommand.values()] } : {};
+  }
   const scope = threadId ? `thread:${threadId}` : "";
   const catalog = scope ? resolveSessionSkillList(scope, {
     skillScope,
@@ -189,11 +251,28 @@ export function userMessageSkillOptions(item, threadId = readMainSessionState().
 export function loadMessageSkillChoices(items, options = null) {
   const customThreadId = options?.threadId || null;
   const targetId = customThreadId || readMainSessionState().selectedId;
-  // 历史中的 $标记属于 Codex；Claude 与 Antigravity 原生 /Skill 文本不能借此读取或污染 Codex 的全局目录。
-  const backend = options?.backend || null;
-  const nonCodex = backend ? ["claude", "antigravity"].includes(backend) : (isClaude() || isAntigravity());
-  if (nonCodex || !session || !targetId || !items.some(userMessageHasSkills)) return;
-  const scope = `thread:${targetId}`;
+  const backend = resolveMessageSkillBackend(targetId, options?.backend || "");
+  if (!session || !targetId || !items.some(item => userMessageHasSkills(item, targetId, backend))) return;
+  const isolated = backend === "claude" || backend === "antigravity";
+  let scope = `thread:${targetId}`;
+  let payload = { threadId: targetId };
+  if (isolated) {
+    // Claude 与 Antigravity 历史气泡仅按各自已确认实例的隔离作用域拉取目录，绝不借用或污染 Codex 全局目录。
+    const target = typeof resolveSkillTargetContext === "function"
+      ? resolveSkillTargetContext({
+          creating: false,
+          threadId: targetId,
+          thread: options?.thread ?? null,
+          backend,
+          instanceId: options?.instanceId || undefined,
+          requireConfirmedInstance: true,
+          requireEnabledInstance: true
+        })
+      : null;
+    if (!target?.scope || !target?.payload?.instanceId) return;
+    scope = target.scope;
+    payload = target.payload;
+  }
   if (customThreadId) {
     const hasCache = skillScope === scope
       || (typeof skillCatalogUsable === "function" && skillCatalogUsable(scope))
@@ -203,13 +282,13 @@ export function loadMessageSkillChoices(items, options = null) {
     if (hasCache || paneSkillLoadScopes.has(loadKey)) return;
     paneSkillLoadScopes.add(loadKey);
     const loader = typeof loadPaneSkillChoices === "function" ? loadPaneSkillChoices : loadSkillChoices;
-    void loader(scope, { threadId: targetId }).catch(() => { paneSkillLoadScopes.delete(loadKey); });
+    void loader(scope, payload).catch(() => { paneSkillLoadScopes.delete(loadKey); });
     return;
   }
   if (skillScope === scope || messageSkillLoadScope === scope) return;
   setMessageSkillLoadScope(scope);
   // 目录只用于历史显示名与旧消息的精确匹配；失败不阻塞记录，也不循环重试。
-  void loadSkillChoices(scope, { threadId: readMainSessionState().selectedId }).catch(() => {});
+  void loadSkillChoices(scope, payload).catch(() => {});
 }
 export async function markVisibleThreadRead(id = readMainSessionState().selectedId, { opened = false, pane = null } = {}) {
   // 用户要求显式进入会话后立即提交已读；opened 只由正文初始化完成的导航路径传入，

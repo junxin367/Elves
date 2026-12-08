@@ -2,7 +2,7 @@
 // 提供 Skill/目标/定时原子节点管理、纯文本与文档坐标互转、焦点与多面板隔离、高度自适应与剪贴板切片序列化。
 
 import { TextSelection, closeHistory } from "../../vendor/prosemirror.esm.js";
-import { canonicalSkillPathKey } from "../../skill-path.js";
+import { canonicalSkillPathKey, commandSkillBackendFromPath } from "../../skill-path.js";
 import { isAndroidContainer } from "../../platform.js";
 import { serializeRichSkillSelection } from "../../ui/clipboard.js";
 import {
@@ -530,7 +530,17 @@ export function composerPrompt(text = getMainPaneRef("prompt")?.value || "", ski
   for (const { skill, offset } of ordered) {
     result += body.slice(cursor, offset);
     if (result && !/\s$/.test(result)) result += " ";
-    result += goalMode ? `[$${skill.name}](${skill.path})` : `$${skill.name}`;
+    // 用户要求全实例统一行内 Skill 标签，同时保持后端原生协议：
+    // Claude / Antigravity 命令型 Skill 序列化为原生 `/command`，Codex 文件型 Skill 保留 `$name` / `[$name](path)`。
+    const rawPath = String(skill.path || "").trim();
+    const cmdBackend = typeof commandSkillBackendFromPath === "function"
+      ? commandSkillBackendFromPath(rawPath)
+      : (rawPath.startsWith("claude-skill:") ? "claude" : rawPath.startsWith("antigravity-skill:") ? "antigravity" : "");
+    if (cmdBackend || skill.backend === "claude" || skill.backend === "antigravity") {
+      result += `/${skill.command || skill.name}`;
+    } else {
+      result += goalMode ? `[$${skill.name}](${skill.path})` : `$${skill.name}`;
+    }
     if (offset < body.length && !/\s/.test(body[offset])) result += " ";
     cursor = offset;
   }

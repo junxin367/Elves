@@ -566,6 +566,13 @@ function appearanceContrast(theme, value) {
   const scaled = setting / 100 + (setting - baseline) / 60 * .7;
   return setting <= baseline ? scaled : baseline / 100 + (scaled - baseline / 100) * 2;
 }
+function isChromaticColor(color) {
+  if (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)) return false;
+  const r = parseInt(color.slice(1, 3), 16);
+  const g = parseInt(color.slice(3, 5), 16);
+  const b = parseInt(color.slice(5, 7), 16);
+  return Math.max(r, g, b) - Math.min(r, g, b) >= 18;
+}
 function appearanceAlphaColor(color, alpha) {
   if (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)) {
     return `rgba(128, 128, 128, ${Math.min(1, Math.max(0, alpha)).toFixed(3)})`;
@@ -837,6 +844,21 @@ export function appearanceThemeColors(theme, palette) {
         ...semanticTextSurfaces,
         mixColor(background, skill, .10),
         mixColor(background, skill, .12),
+      ],
+      4.5
+    ),
+    // 用户确认对齐 Codex App（2026-12-08）：编辑区与会话气泡内联 Skill 标签（及同组行内原子标签）
+    // 在有彩主题下跟随当前主题强调色 palette.accent 派生，黑白/极低饱和度中性主题（如 ChatGPT）回退经典蓝，
+    // 并同时按编辑区表面、用户消息气泡底色与主背景校验 >= 4.5:1 对比度；不影响变更页/文件树复用的 --skill/--skill-text。
+    "skill-mention-text": appearanceSettingsStroke(
+      isChromaticColor(accent)
+        ? (dark ? mixColor(accent, "#ffffff", .3 + .15 * contrast) : accent)
+        : (dark ? "#75b7ef" : "#2563a6"),
+      [
+        surfaces["composer-bg"],
+        mixColor(background, foreground, .05),
+        background,
+        side,
       ],
       4.5
     ),

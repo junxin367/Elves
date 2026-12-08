@@ -46720,18 +46720,20 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
   assert.match(composerSrc, /pane\.bindingEpoch !== cutEpoch[\s\S]*?getOwnerScope\(\) !== cutOwner/, "右键剪切跨 await 须校验 bindingEpoch 与 ownerScope");
   assert.match(composerSrc, /pane\.bindingEpoch !== pasteEpoch[\s\S]*?activePaneBackend\(\) !== pasteBackend/, "右键粘贴跨 await 须校验 bindingEpoch 与后端一致性并阻止泄漏 result.text");
 
-  // 5) style.css 视觉与交互契约（含静态暗色主题兜底、无假间距、手型光标、禁用态禁止光标、悬停虚线下划线、--skill-text）
+  // 5) style.css 视觉与交互契约（含静态暗色主题兜底、无假间距、手型光标、禁用态禁止光标、悬停虚线下划线、--skill-text 与 --skill-mention-text）
   const cssText = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
   assert.match(cssText, /@property --skill-text\{syntax:"<color>";inherits:true;initial-value:#2563a6\}/);
+  assert.match(cssText, /@property --skill-mention-text\{syntax:"<color>";inherits:true;initial-value:#2563a6\}/);
   assert.match(cssText, /:root:not\(\[data-theme=light\]\)\{[^}]*--skill-text:#75b7ef\}/, "系统暗色静态兜底须包含 --skill-text");
   assert.match(cssText, /:root\[data-theme=dark\]\{[^}]*--skill-text:#75b7ef\}/, "手动暗色静态兜底须包含 --skill-text");
-  assert.match(cssText, /\.inline-skill,\.inline-goal,\.inline-scheduled\{[^}]*color:var\(--skill-text,var\(--skill\)\)/);
+  assert.match(cssText, /\.inline-skill,\.inline-goal,\.inline-scheduled\{[^}]*color:var\(--skill-mention-text,var\(--skill-text,var\(--skill\)\)\)/);
   assert.match(cssText, /\.inline-skill\{margin-right:0\}/, ".inline-skill 应去掉固定 0.3em 假间距改由真实尾空格承担间距");
   assert.match(cssText, /\.prompt-editor:not\(\[aria-disabled=true\]\)\s+\.inline-skill\[data-skill-openable=true\],\.message-skill\[data-skill-interactive=true\]\{cursor:pointer\}/);
   assert.match(cssText, /\.prompt-editor\[aria-disabled=true\]\s+\.inline-skill\[data-skill-openable=true\]\{cursor:not-allowed\}/);
   assert.match(cssText, /text-decoration:underline dashed \.5px currentColor;text-underline-offset:2px/);
 
-  // 6) --skill-text 在内置亮/暗及典型自定义主题下的编辑框底色与用户气泡实底色均满足 WCAG AA 4.5:1
+  // 6) --skill-text 与 --skill-mention-text 在内置亮/暗及典型自定义主题下的编辑框底色与用户气泡实底色均满足 WCAG AA 4.5:1；
+  // 且 --skill-mention-text 对齐 Codex App：有彩 accent 跟随主题变色，黑白中性主题（ChatGPT）回退经典蓝。
   const loadedThemeSource = await loadHarnessAppSource();
   const themeApi = nodeVm.runInNewContext(
     `(() => {\n${loadedThemeSource.themeFilesBootstrapCode()}\n${loadedThemeSource.moduleText("features/appearance/theme.js")}\nreturn { appearanceThemes, appearanceThemeColors, appearanceContrastRatio, mixColor };\n})()`,
@@ -46742,16 +46744,24 @@ test("Codex Skill 标签体验优化：真实路径校验、HTML/Markdown 粘贴
       ["light", "dark"].map(mode => ({ label: `${name}/${mode}`, mode, palette: preset.colors[mode] }))
     ),
     { label: "custom-warm-light", mode: "light", palette: { background: "#f5e6d8", foreground: "#2c1f14", accent: "#0078d4", contrast: 45 } },
-    { label: "custom-slate-dark", mode: "dark", palette: { background: "#2a313c", foreground: "#dde4ee", accent: "#60a5fa", contrast: 60 } }
+    { label: "custom-slate-dark", mode: "dark", palette: { background: "#2a313c", foreground: "#dde4ee", accent: "#60a5fa", contrast: 60 } },
+    { label: "custom-purple-dark", mode: "dark", palette: { background: "#1e1b24", foreground: "#ece8f5", accent: "#a855f7", contrast: 60 } },
+    { label: "custom-green-light", mode: "light", palette: { background: "#ffffff", foreground: "#1a1c1f", accent: "#15803d", contrast: 45 } }
   ];
   for (const { label, mode, palette } of themeCases) {
     const colors = themeApi.appearanceThemeColors(mode, palette);
     const bubbleSolid = themeApi.mixColor(palette.background, palette.foreground, .05);
-    const bubbleRatio = themeApi.appearanceContrastRatio(colors["skill-text"], bubbleSolid);
-    const composerRatio = themeApi.appearanceContrastRatio(colors["skill-text"], colors["composer-bg"]);
-    assert.ok(bubbleRatio >= 4.5, `${label} 下 --skill-text (${colors["skill-text"]}) 在用户气泡底色 ${bubbleSolid} 对比度应 >= 4.5:1，实测 ${bubbleRatio.toFixed(2)}`);
-    assert.ok(composerRatio >= 4.5, `${label} 下 --skill-text (${colors["skill-text"]}) 在编辑框底色 ${colors["composer-bg"]} 对比度应 >= 4.5:1，实测 ${composerRatio.toFixed(2)}`);
+    for (const token of ["skill-text", "skill-mention-text"]) {
+      const bubbleRatio = themeApi.appearanceContrastRatio(colors[token], bubbleSolid);
+      const composerRatio = themeApi.appearanceContrastRatio(colors[token], colors["composer-bg"]);
+      assert.ok(bubbleRatio >= 4.5, `${label} 下 --${token} (${colors[token]}) 在用户气泡底色 ${bubbleSolid} 对比度应 >= 4.5:1，实测 ${bubbleRatio.toFixed(2)}`);
+      assert.ok(composerRatio >= 4.5, `${label} 下 --${token} (${colors[token]}) 在编辑框底色 ${colors["composer-bg"]} 对比度应 >= 4.5:1，实测 ${composerRatio.toFixed(2)}`);
+    }
   }
+  const chatgptDark = themeApi.appearanceThemeColors("dark", themeApi.appearanceThemes.chatgpt.colors.dark);
+  const purpleDark = themeApi.appearanceThemeColors("dark", { background: "#1e1b24", foreground: "#ece8f5", accent: "#a855f7", contrast: 60 });
+  assert.equal(chatgptDark["skill-mention-text"], chatgptDark["skill-text"], "ChatGPT 中性黑白主题下 --skill-mention-text 须回退经典蓝而非黑白文字");
+  assert.notEqual(purpleDark["skill-mention-text"], purpleDark["skill-text"], "自定义彩色主题下 --skill-mention-text 须跟随主题 accent 而非固定蓝");
 });
 
 test("UI-004: 思考深度单一真源与同模型跨入口文案一致性（含定时任务新建/编辑/卡片、会话输入区、子智能体与模型切换行）", async () => {
@@ -54132,9 +54142,11 @@ test("架构重构验收（A1-A4）：统一目录资源内核、单一真相源
   assert.equal(agyCalls[0].payload.forceReload, true);
   assert.equal(agyCalls[0].opts, null, "interactive:true 合并到读盘在途后补探须以前台优先级发出");
 
-  // 6c) userMessageSkillOptions 对 Claude/Antigravity 历史消息及无 threadId 空态隔离，绝不构造 thread:null 回退读 Codex 全局目录
+  // 6c) userMessageSkillOptions 对 Claude/Antigravity 历史消息及无 threadId 空态隔离：
+  // 仅从各自隔离作用域读取（globalSkillChoices: []），无 threadId 直接返回 {}，绝不构造 thread:null 回退读 Codex 全局目录
   const ucSrc = remoteSource.moduleText("features/messages/user-content.js");
-  assert.match(ucSrc, /if \(threadId \? \(claudeThreadId\(threadId\) \|\| antigravityThreadId\(threadId\)\) : \(isClaude\(\) \|\| isAntigravity\(\)\)\) return \{\};/);
+  assert.match(ucSrc, /if \(backend === "claude" \|\| backend === "antigravity"\) \{\s*if \(!threadId\) return \{\};/);
+  assert.match(ucSrc, /globalSkillChoices:\s*\[\]/);
   assert.match(ucSrc, /const scope = threadId \? `thread:\$\{threadId\}` : "";/);
 
   // 7) R2 审查 P1-1/P1-2 回归验证：
