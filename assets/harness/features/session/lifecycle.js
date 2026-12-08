@@ -3,6 +3,7 @@
 import { closeActiveMediaPreviews } from "../../attachments.js";
 import { clearRemoteChannels } from "../../channels.js";
 import { createRemoteEventStream, sharedEventsAvailable } from "../../events-client.js";
+import { warmMarkdownRenderer } from "../../markdown.js";
 import { postPlatformMessage } from "../../platform.js";
 import { recoveryStorageMessage } from "../../recovery-store.js";
 import { $ } from "../../ui/dom.js";
@@ -455,6 +456,8 @@ async function connectPage(signal) {
   applyWorkspaceWindowMode();
   installSessionWindowTitleSync();
   setConnected(false); if (typeof setTransportConnected === "function") setTransportConnected(false); shell(); restoreGoalComposerDrafts();
+  // 鉴权完成进入工作区后立即与侧栏/首屏历史请求并行预热 Markdown 渲染器，消除首屏纯文本占位二次重绘闪烁。
+  if (typeof warmMarkdownRenderer === "function") void warmMarkdownRenderer();
   void loadSessionInstances().then(() => loadSidebar(null, { fresh: true })).catch(() => {});
   if (sidebar) renderSidebar();
   if (storageError) notice(recoveryStorageMessage(storageError), true);

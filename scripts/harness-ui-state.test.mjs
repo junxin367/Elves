@@ -50543,6 +50543,22 @@ test("会话滚动收缩吸收缓冲（参考 Codex App ResponseSpacer）：收�
     "冷启动异步 Markdown 就绪重绘侧边/子代理面板须传 allowShrinkAbsorb: false，避免底部残留空白");
   assert.match(historyViewSrc, /allowAbsorb:\s*sorted\.length > 0 && !activityAutoCollapsed && \(hasRunningTurn \|\| isThreadRunning\(\)\)/,
     "renderMessages 仅在存在运行中轮次时允许吸收收缩缓冲，空闲会话或轮次收尾后立即清零");
+  const [markdownSrc, lifecycleSrc, selectionSrc, readerSrc] = await Promise.all([
+    readFile(new URL("../assets/harness/markdown.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/session/lifecycle.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/selection.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/conversation/session-reader.js", import.meta.url), "utf8"),
+  ]);
+  assert.match(markdownSrc, /export function warmMarkdownRenderer\(\)/,
+    "markdown.js 须导出 warmMarkdownRenderer 供进入工作区后并行预热");
+  assert.match(markdownSrc, /export async function waitForMarkdownRenderer\(timeoutMs = 80\)/,
+    "markdown.js 须导出带短超时兜底的 waitForMarkdownRenderer");
+  assert.match(lifecycleSrc, /shell\(\); restoreGoalComposerDrafts\(\);[\s\S]{0,200}warmMarkdownRenderer\(\)/,
+    "鉴权进入工作区后须立即并行预热 Markdown 渲染器");
+  assert.match(selectionSrc, /startCoreReads[\s\S]{0,200}warmMarkdownRenderer\(\)/,
+    "发起核心会话读取时须确保已触发 Markdown 渲染器预热");
+  assert.match(readerSrc, /if \(!state\.historyInitialized && latestPage && result\.data\.length > 0[\s\S]*?await waitForMarkdownRenderer\(80\);[\s\S]*?if \(controller\.signal\.aborted/,
+    "首屏历史页极快返回时须在 80ms 上限内汇合渲染器并在 await 后重检取消与绑定代次");
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;

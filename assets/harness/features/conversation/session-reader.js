@@ -3,6 +3,7 @@
 // 单源 live-store 同步与兄弟面板广播；历史页合并统一调用 history.js 导出的 applyHistoryPageToState。
 
 import { recordDiagnostic } from "../../diagnostics.js";
+import { isMarkdownRendererReady, waitForMarkdownRenderer } from "../../markdown.js";
 import { connected, pageLeaving, session } from "../../core/state.js";
 import { api } from "../api.js";
 import { mergeBlockingRequestsRead, syncAsyncQuestionsInBlockingState } from "../approval-requests.js";
@@ -991,6 +992,17 @@ export function createSessionDataController({
           || !canSessionReadHistory(state.lifecycle)) return;
       if (!Array.isArray(result?.data)) throw new Error("会话历史返回格式无效");
       if (itemsTurnId && (result.scope !== "items" || result.turnId !== itemsTurnId)) throw new Error("会话消息分页归属无效");
+      if (!state.historyInitialized && latestPage && result.data.length > 0
+          && typeof isMarkdownRendererReady === "function"
+          && typeof waitForMarkdownRenderer === "function"
+          && !isMarkdownRendererReady()) {
+        // 本机回环等极快首屏场景下，历史页可能早于并行预热中的 Markdown 渲染器返回；
+        // 最多等待 80ms 汇合以实现首帧直接输出正式排版，超时则降级纯文本且立即重检代次/取消态。
+        await waitForMarkdownRenderer(80);
+        if (controller.signal.aborted || generation !== foregroundReadGeneration
+            || !isScopeValid() || scope !== activeScope() || !isBindingCurrent(threadId, epoch) || threadDeleted(threadId)
+            || !canSessionReadHistory(state.lifecycle)) return;
+      }
       // 用户要求新开 Claude 页面显示完整会话的最新任务，翻旧页也不能回到旧清单；
       // 用户要求 Antigravity 遵循 agy 原生单轮 update_steps 语义，按轮次展示 turn.plan；仅 Claude 维护会话级 sessionPlan。
       if (claudeThreadId(threadId)) {

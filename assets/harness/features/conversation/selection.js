@@ -1,5 +1,6 @@
 // 会话切换：选择会话、新建会话、显示欢迎页，判断所选会话是否读取完整；读取版本与地址栏同步等状态在 selection-state.js。
 
+import { warmMarkdownRenderer } from "../../markdown.js";
 import { $ } from "../../ui/dom.js";
 import { notice } from "../../ui/notice.js";
 import { syncReceiptSelection } from "./receipt-registry.js";
@@ -344,6 +345,7 @@ export async function selectThread(id, { closeSidebar = true, force = false, rel
   let mainReadPromise = null;
   const startCoreReads = () => {
     if (initialSide || pageLeaving || document.hidden || !mainPane || mainReadPromise) return;
+    if (typeof warmMarkdownRenderer === "function") void warmMarkdownRenderer();
     mainReadPromise = mainPane.reloadThread({
       skipInitialHistoryIfFresh: liveFresh,
       expectedEpoch: version,

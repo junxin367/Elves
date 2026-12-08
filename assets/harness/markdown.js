@@ -77,6 +77,31 @@ export function isMarkdownRendererReady() {
   return !!renderer;
 }
 
+// 用户要求消除冷启动“先渲染纯文本占位再瞬间重绘正式 Markdown”的闪烁：
+// 鉴权进入工作区及发起首屏历史请求时并行预热渲染器（不阻塞登录与 /api/session），
+// 首次历史页极快返回时最多短等 80ms 汇合，超时或失败自动降级原纯文本占位。
+export function warmMarkdownRenderer() {
+  return loadRenderer();
+}
+
+export async function waitForMarkdownRenderer(timeoutMs = 80) {
+  if (renderer) return true;
+  if (status === "failed") return false;
+  const pending = loadRenderer();
+  if (!(timeoutMs > 0)) return Boolean(await pending);
+  let timer = null;
+  try {
+    return await Promise.race([
+      pending.then(loaded => Boolean(loaded)),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve(false), timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 export function markdown(text, remoteImages = [], options = {}) {
   if (renderer) return renderer.markdown(text, remoteImages, options);
   const source = String(text ?? "");
