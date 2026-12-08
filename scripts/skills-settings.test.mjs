@@ -337,6 +337,10 @@ test("Skills 设置菜单、空态图标统一为 skillCard，环境分组 WSL �
   assert.equal((skillsSource.match(/\.append\(renderEnvGroupIcon\(group\)\)/g) || []).length, 2, "桌面表头与移动端分组应同时复用原生 WSL 图标渲染");
   assert.doesNotMatch(skillsSource, /iconName:\s*"puzzle"/, "Skills 空态图标应统一为 skillCard");
   assert.equal((skillsSource.match(/iconName:\s*"skillCard"/g) || []).length, 2);
+
+  const promptSource = fs.readFileSync(new URL("../assets/harness/features/composer/prosemirror-prompt.js", import.meta.url), "utf8");
+  assert.match(promptSource, /function createSkillIconElement\(\)\s*\{[\s\S]*?icon\("skillCard"\)/, "编辑框与消息气泡内联 Skill 图标应统一使用 skillCard");
+  assert.doesNotMatch(promptSource, /m8 1\.75 5\.5 3\.18/, "不得保留旧立方体 Skill 图标路径");
 });
 
 test("MCP 与 Skills 设置页的悬停预读与打开读取共享在途 Promise，避免双发重复请求", () => {

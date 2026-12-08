@@ -52,9 +52,9 @@ function sanitizeDisplayName(value) {
 }
 
 function createSkillIconElement() {
-  const node = element("span", "inline-skill-icon");
-  node.setAttribute("aria-hidden", "true");
-  node.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><path d="m8 1.75 5.5 3.18v6.14L8 14.25l-5.5-3.18V4.93Z"/><path d="m2.5 4.93 5.5 3.2 5.5-3.2M8 8.13v6.12"/></svg>';
+  // 用户要求编辑框与消息气泡中的内联 Skill 标签统一使用最新双层技能卡图标（skillCard），与会话技能行和设置页保持一致。
+  const node = icon("skillCard");
+  node.className = "inline-skill-icon";
   return node;
 }
 
