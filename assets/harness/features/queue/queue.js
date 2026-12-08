@@ -511,9 +511,9 @@ function renderQueuedMessages(messages, previous = null, pane = null) {
           return badge;
         })()
       : null;
-    const displayPrompt = (quotedList.length && typeof message.context?.composerDraft?.text === "string"
-      ? message.context.composerDraft.text.trim()
-      : queueMessageText(message)) || (quotedList.length ? `含 ${quotedList.length} 处引用` : "待执行消息");
+    const displayPrompt = (typeof queueMessageDisplayPrompt === "function"
+      ? queueMessageDisplayPrompt(message) : queueMessageText(message))
+      || (quotedList.length ? `含 ${quotedList.length} 处引用` : "待执行消息");
     row.append(queueIcon, ...(attachments ? [attachments] : []), ...(quoteBadge ? [quoteBadge] : []),
       element("p", "queued-message-text", displayPrompt));
     const unavailable = !threadId || !messageId || thread?.id !== threadId

@@ -882,9 +882,9 @@ export function parsePastedCodexSkills({ html = "", plain = "", backend = "codex
 }
 
 export function parseGoalPrefix(value, backend = "codex") {
-  // Antigravity 原生仅识别精确 `/goal`（允许前导空白与后端 trim 规则保持一致），不把 `/gooal` 当作目标前缀；
-  // Codex/Claude 保留 `/gooal` 容错前缀。
-  const pattern = backend === "antigravity" ? /^\s*(\/goal)(?=\s|$)\s*/i : /^(\/go+al)(?=\s|$)\s*/i;
+  // 全后端均允许前导空白（与后端 quote_refs::is_goal_slash_prompt 的 trim_start 规则保持一致）；
+  // Antigravity 原生仅识别精确 `/goal`，不把 `/gooal` 当作目标前缀；Codex/Claude 保留 `/gooal` 容错前缀。
+  const pattern = backend === "antigravity" ? /^\s*(\/goal)(?=\s|$)\s*/i : /^\s*(\/go+al)(?=\s|$)\s*/i;
   const match = pattern.exec(String(value ?? ""));
   if (!match) return null;
   const tokenEnd = match[0].indexOf(match[1]) + match[1].length;

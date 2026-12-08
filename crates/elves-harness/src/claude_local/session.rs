@@ -17,13 +17,14 @@ use super::super::sdk::local_host::{process_identity, terminate_process_tree};
 use super::history::{
     MAX_SAFE_INTEGER, NativeHistory, NativeSubagents, PERMISSION_MODES, REMOTE_IMAGE_LIMIT,
     REMOTE_IMAGES_TOTAL_LIMIT, ROW_LINK_LIMIT, after_delivery_intent, is_valid_agent_id,
-    is_valid_client_id, match_local_output_xml, native_agent_notification, native_control_command,
-    native_local_command, native_local_output, native_pending_tool_uses, native_sdk_interruption,
-    native_setting_command, native_setting_source, native_skill_command, native_system_notice,
-    native_task_notification, native_time, native_tool_interruption, native_tool_result,
-    native_turn_start, normalize_skill_records, preview_prompt_key, preview_text_key,
-    queued_human_prompt, real_user, remote_upload_path, remote_upload_url,
-    sanitize_message_content, skill_input_key, truncate_chars, valid_safe_int,
+    is_valid_client_id, match_local_output_xml, native_agent_notification,
+    native_command_input_key, native_control_command, native_local_command, native_local_output,
+    native_pending_tool_uses, native_sdk_interruption, native_setting_command,
+    native_setting_source, native_skill_command, native_system_notice, native_task_notification,
+    native_time, native_tool_interruption, native_tool_result, native_turn_start,
+    normalize_skill_records, preview_prompt_key, preview_text_key, queued_human_prompt, real_user,
+    remote_upload_path, remote_upload_url, sanitize_message_content, skill_input_key,
+    truncate_chars, valid_safe_int,
 };
 use super::{
     FileIdentity, NativeError, default_claude_root, file_stat, find_session_jsonl,
@@ -236,6 +237,9 @@ pub(super) struct NativeSession {
     pub held_edit_lock: Option<File>,
     pub last_select_cut_before: Option<String>,
     pub last_clients_count: usize,
+    /// `slim` 裁剪前按 `uuid` 缓存的完整原生命令输入键（覆盖 `system/local_command` 及超长参数，不污染下发前端的 slim 行）。
+    /// 同步核对：crates/elves-harness/src/claude_shared.py（NativeSession.command_input_keys）。
+    pub command_input_keys: HashMap<String, String>,
 }
 
 impl NativeSession {
@@ -308,6 +312,7 @@ impl NativeSession {
             held_edit_lock: None,
             last_select_cut_before: None,
             last_clients_count: 0,
+            command_input_keys: HashMap::new(),
         }
     }
 
@@ -1821,6 +1826,7 @@ impl NativeSession {
         if replaced {
             self.messages.clear();
             self.all_messages.clear();
+            self.command_input_keys.clear();
             self.log_offset = 0;
             self.seen.clear();
             self.row_links.clear();
@@ -2198,6 +2204,12 @@ impl NativeSession {
                     row.as_object_mut()
                         .unwrap()
                         .insert("nativeOffset".to_owned(), json!(position));
+                    // 在 slim 裁剪丢弃顶层 content/entrypoint 前预计算完整命令输入键（覆盖新格式 system/local_command 与超长参数）。
+                    if let Some(cmd_key) = native_command_input_key(&row)
+                        && !cmd_key.is_empty()
+                    {
+                        self.command_input_keys.insert(uuid.clone(), cmd_key);
+                    }
 
                     let mut slim = Map::new();
                     for k in [
@@ -2327,9 +2339,10 @@ impl NativeSession {
 
         self.messages = self.history.select(&self.all_messages);
         self.last_select_cut_before = self.history.cut_before.clone();
-        self.last_clients_count = self.clients.len();
         let offset_changed = self.log_offset as i128 != previous_offset;
-        if offset_changed && normalize_skill_records(&mut self.messages, &self.pending) {
+        if offset_changed
+            && normalize_skill_records(&mut self.messages, &mut self.all_messages, &self.pending)
+        {
             self.preview_context_cache = None;
         }
         if offset_changed {
@@ -2375,6 +2388,33 @@ impl NativeSession {
         let mut messages = std::mem::take(&mut self.messages);
         for (index, row) in messages.iter_mut().enumerate() {
             if !real_user(row) {
+                // SDK 内置斜杠命令（/compact、/status、/clear、/context、/model、/effort 等）落盘后不归类为 real_user，
+                // 需按原生命令行键值核销对应的 pending 意图并登记 clientUserMessageId，避免永久残留；
+                // 优先查 slim 裁剪前预存的完整命令键（覆盖 system/local_command 与超长参数），未命中再兜底解析。
+                // 同步核对：crates/elves-harness/src/claude_shared.py（NativeSession.read_messages）。
+                if let Some(uuid) = row.get("uuid").and_then(Value::as_str).map(str::to_owned)
+                    && !self.clients.contains_key(&uuid)
+                    && let Some(cmd_key) = self
+                        .command_input_keys
+                        .get(&uuid)
+                        .cloned()
+                        .or_else(|| native_command_input_key(row))
+                {
+                    let matched_pos = self.pending.iter().position(|p| {
+                        if !after_delivery_intent(row, index, p) {
+                            return false;
+                        }
+                        let nt = p.get("_nativeText").and_then(Value::as_str).unwrap_or("");
+                        skill_input_key(nt) == cmd_key
+                    });
+                    if let Some(pos) = matched_pos {
+                        let intent = self.pending.remove(pos);
+                        if let Some(cid) = intent.get("clientUserMessageId").and_then(Value::as_str)
+                        {
+                            self.clients.insert(uuid, cid.to_owned());
+                        }
+                    }
+                }
                 continue;
             }
             let Some(uuid) = row.get("uuid").and_then(Value::as_str).map(str::to_owned) else {
@@ -2418,6 +2458,8 @@ impl NativeSession {
             }
         }
         self.messages = messages;
+        // 必须在 pending 核销并写入 self.clients 之后记录计数，避免首次核销后 250ms 轮询误触发多余的 history.select()。
+        self.last_clients_count = self.clients.len();
     }
 
     pub(super) fn preview_context(&mut self) -> Option<PreviewContext> {

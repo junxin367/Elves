@@ -9,11 +9,13 @@ import { SLASH_COMMAND_ALIASES, scoreSlashCandidate } from "../composer/composer
 import { isAntigravity } from "../session/capabilities.js";
 
 const antigravityGoalControlHint = "Antigravity 仅支持 /goal <目标内容> 启动原生目标，不支持查看、编辑、暂停、恢复或清除子命令。如需停止当前目标，请先点击停止中断本轮，再发消息告知 Antigravity 停止追求该目标。";
-export function antigravityUnsupportedGoalControl(text, { goalMode = false } = {}) {
+export function antigravityUnsupportedGoalControl(text, { goalMode = false, backend = "" } = {}) {
   // 用户确认方案 A（2026-12-01）：参考 T3 Code，在前端提前拦截发往 agy 的非法 /goal 控制子命令，
   // 保留原草稿并给出清晰提示，防止 agy 将 clear/pause/resume/edit 当作新目标执行。
   // 图片/文件附件不会改写发往 agy acp 的文本块前缀，带附件与 goalMode 嵌套 `/goal ...` 同样须校验，与后端精确 `/goal` 规则一致。
-  if (!isAntigravity()) return "";
+  // 侧边面板与独立提交路径可能与主面板后端不同：传入非空 backend 时优先按 backend === "antigravity" 判定，仅未传时回退主面板 isAntigravity()。
+  const targetIsAntigravity = typeof backend === "string" && backend ? backend === "antigravity" : isAntigravity();
+  if (!targetIsAntigravity) return "";
   const trimmed = String(text ?? "").trim();
   const prefixed = /^\/goal(?:\s+([\s\S]*))?$/i.exec(trimmed);
   if (goalMode) {

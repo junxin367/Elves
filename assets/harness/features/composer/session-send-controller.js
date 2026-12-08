@@ -38,7 +38,7 @@ import { isQueuedSendResult } from "../queue/queue.js";
 import { submitQueuedMessageEdit } from "../queue/queued-edit.js";
 import { confirmSendDisplay, finishSendDisplay, rememberSendDisplay } from "../queue/sent-display.js";
 import { editingQueuedMessage, getPaneEditingQueuedMessage, queuedEdits } from "../queue/state.js";
-import { normalizeQuoteInput, sameQuotesList } from "../quotes/model.js";
+import { isGoalSlashPrompt, normalizeQuoteInput, sameQuotesList } from "../quotes/model.js";
 import { antigravityCommandSupported, claudeCommandSupported } from "../session/action-capabilities.js";
 import { backendCapability, claudeNativeQueue, privateInputScope, threadReadOnly } from "../session/capabilities.js";
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
@@ -75,7 +75,7 @@ import {
 import { catalogUsable } from "./skill-catalog.js";
 import { loadInstancePermissionCatalog } from "./permissions.js";
 import {
-  focusPromptEditor, promptPlainText, resizeEditorInput, sameSkills,
+  composerPrompt, focusPromptEditor, promptPlainText, resizeEditorInput, sameSkills,
   syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
 import { openPromptOptimizationSettings } from "./prompt-optimization.js";
@@ -1205,6 +1205,8 @@ export function createSessionSendController({
     // 用户要求未启用类型不可发起新输入；打开旧深链仍可查看历史，不会因此停止原生正在执行的任务。
     if (instanceId && !sessionInstanceEnabled(instanceId)) return;
     if (!wasCreating && (threadDeletionLocked(id) || threadDeleted(id))) return;
+    if (isFastWritingNow()) { notice("正在保存 Fast 设置，请稍后再发送"); return; }
+    if (permissionsBtn?.dataset?.saving === "true") { notice("正在保存权限，请稍后发送"); return; }
     const readActiveQueuedEdit = () => (capabilities.queuedEdit === true
       ? (typeof getPaneEditingQueuedMessage === "function" ? getPaneEditingQueuedMessage(pane) : editingQueuedMessage)
       : null);
@@ -1224,12 +1226,10 @@ export function createSessionSendController({
     const activity = id ? receiptActivityForThread(id) : null;
     if ((!wasCreating && !t) || isReadOnly() || state.sending || state.stopping
         || activity?.busy || activity?.stopping || !connected) return;
-    if (isFastWritingNow()) { notice("正在保存 Fast 设置，请稍后再发送"); return; }
     if (hasPendingReceipt()) {
       notice("上次操作结果尚未确认，请先核对回执后再发送。", true);
       return;
     }
-    if (permissionsBtn?.dataset?.saving === "true") { notice("正在保存权限，请稍后发送"); return; }
     if (attachments.isLoading()) { notice("附件正在读取，请稍候再发送"); return; }
 
     const timingNow = () => globalThis.performance?.now?.() ?? Date.now();
@@ -1302,7 +1302,8 @@ export function createSessionSendController({
     syncSelectedSkillsFromPrompt(prompt);
     let draft = draftSnapshot();
     if (backend === "antigravity") {
-      const agyGoalErr = antigravityUnsupportedGoalControl(draft.text, { goalMode: !!draft.goalMode });
+      const serializedForGoalCheck = composerPrompt(draft.text, draft.skills, !!draft.goalMode);
+      const agyGoalErr = antigravityUnsupportedGoalControl(serializedForGoalCheck, { goalMode: !!draft.goalMode, backend });
       if (agyGoalErr) { notice(agyGoalErr, true); return; }
     }
     const cmdCtx = { creating: wasCreating, threadId: id, thread: t, instanceId, projectId: projectSelect?.value || "" };
@@ -1312,9 +1313,9 @@ export function createSessionSendController({
     const goalAllowed = backendGoalReady && supportsSessionGoalComposer(t, { creating: wasCreating, fixedThread: capabilities.fixedThread === true });
     const typedGoal = resolveTypedGoalPrefix(draft.text, {
       backend,
-      backendGoalReady,
+      backendGoalReady: goalAllowed,
       selectedSkills: state.selectedSkills,
-      unsupportedGoalControl: antigravityUnsupportedGoalControl
+      unsupportedGoalControl: value => antigravityUnsupportedGoalControl(value, { backend })
     });
     if (typedGoal && !state.selectedGoal) {
       // 在剥离 /goal 前缀或清空定时发送设置之前先行核对目标阻断条件（含 OPT-011 引用冲突），阻断时完整保留原草稿、引用与定时配置。
@@ -1349,13 +1350,17 @@ export function createSessionSendController({
       return;
     }
     const { prompt: finalPrompt, images, files, quotes, composerDraft } = composerInputContent(draft, { goalMode, attachments });
-    // 用户拍板 OPT-011（第 8 项）：目标模式与斜杠命令首期禁止附带引用；旧版后端不支持时明示提示且保留草稿。
-    if (goalMode && Array.isArray(draft.quotes) && draft.quotes.length) {
+    // 用户要求（2026-12-08）：去除斜杠命令附带引用的提示与拦截，统一目标模式与引用互斥单源口径：
+    // 仅真实 goalMode（含选中目标按钮与合法会话中手打 `/goal` / Codex·Claude `/gooal` 容错前缀触发的目标模式）
+    // 或非 goalMode 场景下最终序列化文本 finalPrompt 精确命中 `/goal`（isGoalSlashPrompt）时阻断提交并保留草稿；
+    // 旧版后端不支持引用时同样明示提示且保留草稿。
+    // 同步核对：session-composer.js（quoteConflictReason）、queued-edit.js、message-edit.js、quotes/model.js、crates/elves-harness/src/quote_refs.rs。
+    const isGoalPrompt = value => (typeof isGoalSlashPrompt === "function"
+      ? isGoalSlashPrompt(value)
+      : /^\/goal(?=\s|$)/i.test(String(value ?? "").trimStart()));
+    if ((goalMode && Array.isArray(draft.quotes) && draft.quotes.length)
+        || (quotes.length && isGoalPrompt(finalPrompt))) {
       notice("目标模式暂不支持附带引用，请先清空引用或取消目标模式。", true);
-      return;
-    }
-    if (quotes.length && finalPrompt.startsWith("/")) {
-      notice("斜杠命令暂不支持附带引用，请先清空引用或取消命令前缀。", true);
       return;
     }
     if (quotes.length && session?.capabilities?.quotedReferences !== true) {

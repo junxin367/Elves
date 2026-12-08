@@ -115,6 +115,15 @@ fn take_xml_tag<'a>(input: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
     Some((&after_open[..end], &after_open[end + close.len()..]))
 }
 
+/// 贪婪匹配尾部 `<tag>body</tag>`（忽略首尾空白），精确匹配最外层闭合标签以兼容参数/引用正文内含字面 `</tag>`。
+/// 与 Python `claude_shared.py` 中 `re.fullmatch` 搭配贪婪 `([\s\S]*)` 1:1 等价。
+fn take_trailing_xml_tag<'a>(input: &'a str, tag: &str) -> Option<&'a str> {
+    let trimmed = input.trim();
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    trimmed.strip_prefix(&open)?.strip_suffix(&close)
+}
+
 /// 提取全文中首次出现的 `<tag>...</tag>` 内容。
 fn find_xml_tag<'a>(input: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
@@ -424,11 +433,7 @@ pub(super) fn native_skill_command(row: &Value) -> Option<Value> {
     let args = if rest.trim().is_empty() {
         ""
     } else {
-        let (args_raw, tail) = take_xml_tag(rest, "command-args")?;
-        if !tail.trim().is_empty() {
-            return None;
-        }
-        args_raw.trim()
+        take_trailing_xml_tag(rest, "command-args")?.trim()
     };
     let text = if args.is_empty() {
         format!("/{name}")
@@ -463,7 +468,11 @@ pub(super) fn after_delivery_intent(row: &Value, index: usize, intent: &Value) -
     }
 }
 
-pub(super) fn normalize_skill_records(messages: &mut [Value], pending: &[Value]) -> bool {
+pub(super) fn normalize_skill_records(
+    messages: &mut [Value],
+    all_messages: &mut [Value],
+    pending: &[Value],
+) -> bool {
     let mut candidates = Vec::new();
     for (index, row) in messages.iter().enumerate() {
         if let Some(cmd) = row.get("nativeSkillCommand").and_then(Value::as_object)
@@ -493,6 +502,7 @@ pub(super) fn normalize_skill_records(messages: &mut [Value], pending: &[Value])
         .collect();
 
     let mut changed = false;
+    let mut modified_by_uuid: HashMap<String, usize> = HashMap::new();
     for index in candidates {
         let Some(row) = messages.get_mut(index) else {
             continue;
@@ -518,6 +528,7 @@ pub(super) fn normalize_skill_records(messages: &mut [Value], pending: &[Value])
             .and_then(|m| m.get("content"))
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let row_uuid = row.get("uuid").and_then(Value::as_str).map(str::to_owned);
         let matching_intents: Vec<&Value> = pending
             .iter()
             .filter(|intent| after_delivery_intent(row, index, intent))
@@ -530,6 +541,9 @@ pub(super) fn normalize_skill_records(messages: &mut [Value], pending: &[Value])
             if let Some(obj) = row.as_object_mut() {
                 obj.remove("nativeSkillCommand");
             }
+            if let Some(uuid) = row_uuid {
+                modified_by_uuid.insert(uuid, index);
+            }
             continue;
         }
         let has_intent = matching_intents.iter().any(|intent| {
@@ -538,9 +552,8 @@ pub(super) fn normalize_skill_records(messages: &mut [Value], pending: &[Value])
                 .and_then(Value::as_str)
                 .is_some_and(|t| skill_input_key(t) == cmd_text)
         });
-        let has_companion = row
-            .get("uuid")
-            .and_then(Value::as_str)
+        let has_companion = row_uuid
+            .as_deref()
             .zip(row.get("promptId").and_then(Value::as_str))
             .is_some_and(|(u, p)| companions.contains(&(u.to_owned(), p.to_owned())));
         if !has_intent && !has_companion {
@@ -555,7 +568,22 @@ pub(super) fn normalize_skill_records(messages: &mut [Value], pending: &[Value])
                 json!({"name": cmd_name, "accepted": true}),
             );
         }
+        if let Some(uuid) = row_uuid {
+            modified_by_uuid.insert(uuid, index);
+        }
         changed = true;
+    }
+    if !modified_by_uuid.is_empty() {
+        // Rust 版 `NativeHistory::select` 返回克隆副本，必须将本轮被改写或移除 `nativeSkillCommand` 的行
+        // 按 uuid 同步回写到 `all_messages`（与 Python 共享 dict 引用语义等价），防止后续轮询重选退回原始 XML。
+        for row in all_messages.iter_mut() {
+            if let Some(uuid) = row.get("uuid").and_then(Value::as_str)
+                && let Some(&msg_idx) = modified_by_uuid.get(uuid)
+                && let Some(updated) = messages.get(msg_idx)
+            {
+                *row = updated.clone();
+            }
+        }
     }
     changed
 }
@@ -577,10 +605,7 @@ pub(super) fn native_control_command(row: &Value) -> Option<Value> {
     if msg_raw != name {
         return None;
     }
-    let (args_raw, rest) = take_xml_tag(rest, "command-args")?;
-    if !rest.trim().is_empty() {
-        return None;
-    }
+    let args_raw = take_trailing_xml_tag(rest, "command-args")?;
     Some(json!({
         "name": name,
         "value": args_raw.trim(),
@@ -716,11 +741,7 @@ fn match_local_command_xml(content: &str) -> Option<(String, String)> {
     let args = if rest.trim().is_empty() {
         ""
     } else {
-        let (args_raw, tail) = take_xml_tag(rest, "command-args")?;
-        if !tail.trim().is_empty() {
-            return None;
-        }
-        args_raw
+        take_trailing_xml_tag(rest, "command-args")?
     };
     Some((name.to_owned(), args.to_owned()))
 }
@@ -772,7 +793,13 @@ pub(super) fn native_local_command(row: &Value, parent: Option<&Value>) -> Optio
     }?;
 
     let (name, args) = match_local_command_xml(content)?;
-    if matches!(name.as_str(), "model" | "effort" | "goal" | "compact") {
+    // /goal 与 /compact 由 native_control_command 专门处理；
+    // /model 与 /effort 仅在命中合法单行 native_setting_command 时排除，
+    // 附带多行引用或非法字符时落入 native_local_command 正常展示，避免被静默丢弃。
+    // 同步核对：crates/elves-harness/src/claude_shared.py（native_local_command）。
+    if matches!(name.as_str(), "goal" | "compact")
+        || (matches!(name.as_str(), "model" | "effort") && native_setting_command(row).is_some())
+    {
         return None;
     }
     let mut map = Map::new();
@@ -789,6 +816,49 @@ pub(super) fn native_local_command(row: &Value, parent: Option<&Value>) -> Optio
         map.insert("via".to_owned(), Value::String("sdk".to_owned()));
     }
     Some(Value::Object(map))
+}
+
+/// 提取原生命令行记录（覆盖新格式 `system/local_command` 与旧格式 `user` 命令行）的规范化输入键，
+/// 供 `read_messages` 核销 SDK 发送的 `/compact`、`/status`、`/clear`、`/context`、`/model`、`/effort` 待确认意图。
+/// 注意：`self.messages` 经字段裁剪后不再保留 `entrypoint` 与 `system` 顶层 `content`，
+/// 因此既支持裁剪前预计算存入 `session.command_input_keys`，也保留裁剪后 `user` 行的兜底解析。
+/// 同步核对：crates/elves-harness/src/claude_shared.py（native_command_input_key）。
+pub(super) fn native_command_input_key(row: &Value) -> Option<String> {
+    let content = match row.get("type").and_then(Value::as_str) {
+        Some("system") => {
+            if row.get("subtype").and_then(Value::as_str) != Some("local_command") {
+                return None;
+            }
+            row.get("content").and_then(Value::as_str)?
+        }
+        Some("user") => {
+            let is_native_cmd = row
+                .get("nativeLocalCommand")
+                .is_some_and(|v| !v.is_null())
+                || row
+                    .get("nativeControlCommand")
+                    .is_some_and(|v| !v.is_null())
+                || row
+                    .get("nativeSettingCommand")
+                    .is_some_and(|v| !v.is_null())
+                || native_setting_source(row);
+            if !is_native_cmd {
+                return None;
+            }
+            row.get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)?
+        }
+        _ => return None,
+    };
+    let (name, args) = match_local_command_xml(content)?;
+    let trimmed_args = args.trim();
+    let raw = if trimmed_args.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{name} {trimmed_args}")
+    };
+    Some(skill_input_key(&raw))
 }
 
 pub(super) fn native_local_output(row: &Value, parent: Option<&Value>) -> Option<Value> {

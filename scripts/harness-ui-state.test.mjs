@@ -35049,7 +35049,7 @@ test("Antigravity 原生目标按 ACP 探测开放、拦截非法控制子命令
   assert.match(statusSource, /当前轮次由 Antigravity 原生 \/goal 执行/);
 
   const queuedEditSource = await readFile(new URL("../assets/harness/features/queue/queued-edit.js", import.meta.url), "utf8");
-  assert.match(queuedEditSource, /antigravityUnsupportedGoalControl\(draft\.text\)/, "队列编辑提交前也须校验 Antigravity 非法 /goal 子命令");
+  assert.match(queuedEditSource, /antigravityUnsupportedGoalControl\(prompt,\s*\{\s*backend\s*\}\)/, "队列编辑提交前也须基于序列化后的 prompt 校验 Antigravity 非法 /goal 子命令并传入目标会话 backend");
 
   const liveIngestSource = await readFile(new URL("../assets/harness/features/conversation/live-ingest.js", import.meta.url), "utf8");
   const readerSource = await readFile(new URL("../assets/harness/features/conversation/session-reader.js", import.meta.url), "utf8");

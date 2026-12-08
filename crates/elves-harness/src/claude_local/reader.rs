@@ -139,6 +139,8 @@ impl LocalSdkReader {
                 }
             }
             self.session.messages = msgs;
+            // 本分支已完成 clients 写入与 retain_web_images 补齐，同步刷新 last_clients_count 避免下次轮询冗余重选。
+            self.session.last_clients_count = self.session.clients.len();
         }
     }
 

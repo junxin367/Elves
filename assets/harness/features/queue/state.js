@@ -3,6 +3,7 @@
 import { performAndroidHapticFeedback } from "../../platform.js";
 import { sha256Hex } from "../../sha256.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
+import { composerPrompt } from "../composer/prompt-editor.js";
 import { validQueuedImageSources, validSkillSelection } from "../conversation/pending-state.js";
 
 export let editingQueuedMessage = null;
@@ -194,7 +195,9 @@ export function queueMessageQuotes(message) {
 export function queueMessageDisplayPrompt(message) {
   const quotes = queueMessageQuotes(message);
   if (quotes.length && typeof message?.context?.composerDraft?.text === "string") {
-    return message.context.composerDraft.text.trim();
+    // 带引用队列项展示及引导/送达临时投影须经 composerPrompt 还原内联 $skill / /skill 芯片，避免技能名丢失。
+    const skills = Array.isArray(message.context.composerDraft.skills) ? message.context.composerDraft.skills : [];
+    return composerPrompt(message.context.composerDraft.text, skills).trim();
   }
   return queueMessageText(message);
 }

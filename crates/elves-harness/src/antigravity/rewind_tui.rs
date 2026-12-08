@@ -922,7 +922,7 @@ impl RewindTerminal {
 
     fn execute(mut self, native_id: &str, expected_text: &str) -> anyhow::Result<RewindOutcome> {
         let execute_started = Instant::now();
-        let expected_snippet = expected_rewind_snippet(expected_text);
+        let expected_snippet = expected_rewind_snippet_pair(expected_text);
         // 阶段 1：等待目标会话恢复并进入空闲可交互态（含带待审阅 Artifact 时的 `reviewing`）；
         // 若首次在 TUI 打开该目录触发信任提示，按确认继续。
         let init_started = Instant::now();
@@ -1216,7 +1216,7 @@ impl RewindTerminal {
                     has_snapshot: false,
                     picker_open: Some(picker_open),
                     has_completed_prompt: Some(prompt_ready),
-                    ..RewindPollDiag::default()
+                    ..Default::default()
                 }
             };
             if Instant::now() >= confirm_deadline {
@@ -1362,21 +1362,44 @@ fn compact_text(plain: &str) -> String {
         .collect()
 }
 
-/// 从待编辑用户消息首行提取最多 24 个非空白字符作为 `/rewind` 列表匹配指纹：
+/// `/rewind` 列表与光标选中校验使用的双层结构化指纹：
+/// - `primary`：主指纹（最多 24 个非空白字符）；当首行是低熵固定标头或短句首 `/skill` 时向下拼入后续非空行以区分连续同技能/同代码片段轮次；
+/// - `first_line_fallback`：仅当确实拼入了后续行（`primary != first_line_compact`）且首行非空时保留首行最多 24 字符，
+///   在官方 `agy /rewind` 对多行消息单行截断（如 `/fai-ops ... (1m ago)`、`/x (1m ago)`）或多行折叠窄截断（如 `/fai-ops > [AI] 关键报错... (1m ago)`）时
+///   配合截断/时间戳边界匹配，同时跳过无边界短前缀避免连续同 `/skill` 不同引用碰撞。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RewindSnippet {
+    primary: String,
+    first_line_fallback: Option<String>,
+}
+
+impl RewindSnippet {
+    fn is_empty(&self) -> bool {
+        self.primary.is_empty()
+    }
+}
+
+/// 从待编辑用户消息首行提取结构化 `/rewind` 匹配指纹：
 /// 兼容「引用在前」的极短来源前缀（如 `> [AI] ...` 或 `` `path:L1-L2` ``）；
-/// 当首行仅为低熵固定围栏或 `> [角色] 代码片段` 标头时，向下拼入紧随正文行提升连续代码引用轮次的区分度。
-fn expected_rewind_snippet(expected_text: &str) -> String {
+/// 当首行仅为低熵固定围栏、`> [角色] 代码片段` 标头，或较短的句首 `/skill` 命令（不足 24 个非空白字符）时，
+/// 向下拼入紧随非空行提升连续代码引用及同技能带不同引用轮次的区分度，同时保留首行回退指纹以兼容 TUI 单行截断展示。
+fn expected_rewind_snippet_pair(expected_text: &str) -> RewindSnippet {
     let mut non_empty = expected_text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty());
     let Some(first_line) = non_empty.next() else {
-        return String::new();
+        return RewindSnippet {
+            primary: String::new(),
+            first_line_fallback: None,
+        };
     };
     let is_low_entropy_header = first_line.starts_with("```")
         || (first_line.starts_with("> [") && first_line.ends_with("代码片段"));
-    let mut combined = compact_text(first_line);
-    if is_low_entropy_header {
+    let first_line_raw = compact_text(first_line);
+    let first_line_compact: String = first_line_raw.chars().take(24).collect();
+    let mut combined = first_line_raw;
+    if is_low_entropy_header || (first_line.starts_with('/') && combined.chars().count() < 24) {
         for next_line in non_empty {
             if combined.chars().count() >= 24 {
                 break;
@@ -1384,7 +1407,18 @@ fn expected_rewind_snippet(expected_text: &str) -> String {
             combined.push_str(&compact_text(next_line));
         }
     }
-    combined.chars().take(24).collect()
+    let primary: String = combined.chars().take(24).collect();
+    let first_line_fallback =
+        (!first_line_compact.is_empty() && primary != first_line_compact).then_some(first_line_compact);
+    RewindSnippet {
+        primary,
+        first_line_fallback,
+    }
+}
+
+#[cfg(test)]
+fn expected_rewind_snippet(expected_text: &str) -> String {
+    expected_rewind_snippet_pair(expected_text).primary
 }
 
 fn last_current_is_selected(compact: &str) -> bool {
@@ -1416,8 +1450,31 @@ fn is_rewind_picker_at_current(plain: &str) -> bool {
         && (tail.contains("enterselect") || tail.contains("esccancel"))
 }
 
-fn picker_last_entry_matches(plain: &str, expected_snippet: &str) -> bool {
-    if expected_snippet.is_empty() {
+/// 在已去空白文本 `haystack` 中检查 `primary` 的带截断省略号前缀（字符长度覆盖 `min_chars..primary_chars`，
+/// 涵盖单行截断 `len == fl_chars` 与多行折叠窄截断 `fl_chars < len < primary_chars`，同时兼容 ASCII `...` 与 Unicode `…`）。
+fn has_truncated_primary_prefix(
+    haystack: &str,
+    prefix_marker: &str,
+    primary: &str,
+    min_chars: usize,
+) -> bool {
+    let mut char_count = 0usize;
+    for (byte_idx, _) in primary.char_indices() {
+        if char_count >= min_chars && byte_idx > 0 {
+            let p = &primary[..byte_idx];
+            if haystack.contains(&format!("{prefix_marker}{p}..."))
+                || haystack.contains(&format!("{prefix_marker}{p}…"))
+            {
+                return true;
+            }
+        }
+        char_count += 1;
+    }
+    false
+}
+
+fn picker_last_entry_matches(plain: &str, snippet: &RewindSnippet) -> bool {
+    if snippet.is_empty() {
         return true;
     }
     let compact = compact_text(plain);
@@ -1434,25 +1491,56 @@ fn picker_last_entry_matches(plain: &str, expected_snippet: &str) -> bool {
         .into_iter()
         .rev()
         .collect();
-    let mid_prefix: String = expected_snippet.chars().take(12).collect();
-    tail_window.contains(expected_snippet) || tail_window.contains(&mid_prefix)
+    if tail_window.contains(&snippet.primary) {
+        return true;
+    }
+    // 未拼入后续行的常规首行继续沿用 12 字符阶梯兜底；
+    // 已拼入后续行的低熵/短 `/skill` 指纹跳过无边界 12 字符短前缀（防止连续同 `/skill` 未截断碰撞），
+    // 改为先检查单行时间戳边界 `{fl}(`，再按字符边界枚举 `fl_chars..primary_chars` 的带省略号截断前缀（兼容 `...` 与 `…`）。
+    if let Some(ref fl) = snippet.first_line_fallback {
+        if tail_window.contains(&format!("{fl}(")) {
+            return true;
+        }
+        return has_truncated_primary_prefix(
+            &tail_window,
+            "",
+            &snippet.primary,
+            fl.chars().count(),
+        );
+    }
+    let mid_prefix: String = snippet.primary.chars().take(12).collect();
+    tail_window.contains(&mid_prefix)
 }
 
-fn is_rewind_selection_moved_off_current(plain: &str, expected_snippet: &str) -> bool {
+fn is_rewind_selection_moved_off_current(plain: &str, snippet: &RewindSnippet) -> bool {
     let compact = compact_text(plain);
     if compact.is_empty() || last_current_is_selected(&compact) {
         return false;
     }
-    if !expected_snippet.is_empty() {
-        // 选中末条消息后，光标标记 `>` 紧邻目标消息前缀（按 24 / 12 / 8 字符阶梯匹配防极窄终端截断）。
-        let mid_prefix: String = expected_snippet.chars().take(12).collect();
-        let short_prefix: String = expected_snippet.chars().take(8).collect();
-        let needle = format!(">{expected_snippet}");
+    if !snippet.is_empty() {
+        // 选中末条消息后，光标标记 `>` 紧邻目标消息前缀：优先完整 24 字符主指纹。
+        let needle = format!(">{}", snippet.primary);
+        if compact.contains(&needle) {
+            return true;
+        }
+        // 已拼入后续行的低熵/短 `/skill` 指纹跳过无边界 12/8 短前缀（防止连续同 `/skill` 不同引用在多行折叠下误碰），
+        // 改为先检查单行时间戳边界 `>{fl}(`，再按字符边界枚举 `fl_chars..primary_chars` 的带省略号截断前缀（兼容 `...` 与 `…`）。
+        if let Some(ref fl) = snippet.first_line_fallback {
+            if compact.contains(&format!(">{fl}(")) {
+                return true;
+            }
+            return has_truncated_primary_prefix(
+                &compact,
+                ">",
+                &snippet.primary,
+                fl.chars().count(),
+            );
+        }
+        let mid_prefix: String = snippet.primary.chars().take(12).collect();
+        let short_prefix: String = snippet.primary.chars().take(8).collect();
         let mid_needle = format!(">{mid_prefix}");
         let short_needle = format!(">{short_prefix}");
-        return compact.contains(&needle)
-            || compact.contains(&mid_needle)
-            || compact.contains(&short_needle);
+        return compact.contains(&mid_needle) || compact.contains(&short_needle);
     }
     // 纯图片无正文消息时：要求出现非 `> (current)` 的选中光标且不是纯状态栏刷新。
     plain.contains('>') && compact != "elves-rewind"
@@ -1536,8 +1624,8 @@ mod tests {
         let trust = "Accessing workspace:\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit";
         assert!(is_workspace_trust_prompt(trust));
 
-        let snippet = expected_rewind_snippet("Overwrite probe.txt with exact text v2");
-        let wrong_snippet = expected_rewind_snippet("Remember codeword ALPHA-111.");
+        let snippet = expected_rewind_snippet_pair("Overwrite probe.txt with exact text v2");
+        let wrong_snippet = expected_rewind_snippet_pair("Remember codeword ALPHA-111.");
         let opened = " Rewind Conversation   Remember codeword ALPHA-111. (7m ago)   Overwrite probe.txt with exact text v2 ... (6m ago) · 1 file changed +1 -1 > (current) Keyboard: ↑/↓ Navigate  enter Select  esc Cancel";
         assert!(is_rewind_picker_at_current(opened));
         assert!(picker_last_entry_matches(opened, &snippet));
@@ -1574,7 +1662,7 @@ mod tests {
     #[test]
     fn handles_user_message_containing_literal_current_marker() {
         let text = "Explain > (current) in TUI";
-        let snippet = expected_rewind_snippet(text);
+        let snippet = expected_rewind_snippet_pair(text);
         let opened = " Rewind Conversation   Explain > (current) in TUI (1m ago) > (current) enter Select esc Cancel";
         assert!(is_rewind_picker_at_current(opened));
         assert!(picker_last_entry_matches(opened, &snippet));
@@ -1588,9 +1676,11 @@ mod tests {
     fn distinguishes_consecutive_quote_first_lines_with_24_char_rewind_snippet() {
         let round1 = "> [AI] 第一轮引用内容 alpha_111\n\n帮我看这段";
         let round2 = "> [AI] 第二轮引用内容 beta_222\n\n再看这一段";
-        let s1 = expected_rewind_snippet(round1);
-        let s2 = expected_rewind_snippet(round2);
-        assert_ne!(s1, s2);
+        let s1 = expected_rewind_snippet_pair(round1);
+        let s2 = expected_rewind_snippet_pair(round2);
+        assert_ne!(s1.primary, s2.primary);
+        assert_eq!(s1.first_line_fallback, None);
+        assert_eq!(s2.first_line_fallback, None);
         let opened = " Rewind Conversation   > [AI] 第一轮引用内容 alpha_111 ... (2m ago)   > [AI] 第二轮引用内容 beta_222 ... (1m ago) > (current) enter Select esc Cancel";
         assert!(picker_last_entry_matches(opened, &s2));
         let moved_up = " > > [AI] 第二轮引用内容 beta_222 ... (1m ago)   (current)";
@@ -1605,6 +1695,139 @@ mod tests {
         assert_ne!(c1, c2);
         assert!(c1.contains("alpha_one") || c1.contains("fnalpha"));
         assert!(c2.contains("beta_two") || c2.contains("fnbeta"));
+
+        // 句首短 `/skill` + 引用（提问在前、引用在后）也须拼接后续非空引用行，避免连续同技能轮次碰撞。
+        let short_skill = expected_rewind_snippet("/x\n\n> [AI] 具体引用内容 alpha_123");
+        assert!(short_skill.starts_with("/x>[ai]具体引用内容"));
+        assert!(short_skill.chars().count() <= 24);
+        assert!(short_skill.chars().count() > "/x".len());
+
+        let skill_quote_1 = expected_rewind_snippet("/fai-ops\n\n> [AI] 不同引用一 alpha");
+        let skill_quote_2 = expected_rewind_snippet("/fai-ops\n\n> [AI] 不同引用二 beta");
+        assert_ne!(skill_quote_1, skill_quote_2);
+        assert!(skill_quote_1.starts_with("/fai-ops>[ai]不同引用一"));
+        assert!(skill_quote_2.starts_with("/fai-ops>[ai]不同引用二"));
+    }
+
+    #[test]
+    fn rewind_snippet_handles_single_line_truncation_and_multiline_folded_skills() {
+        // 1. 单行截断 TUI 画面（`/fai-ops ... (1m ago)` 与 `/x (1m ago)`）通过首行边界兜底精准匹配，且不误匹配 `/fai-ops-extra ...`。
+        let fai_ops = expected_rewind_snippet_pair("/fai-ops\n\n> [AI] 帮我看线上日志 alpha");
+        assert_eq!(fai_ops.first_line_fallback.as_deref(), Some("/fai-ops"));
+        let opened_truncated =
+            " Rewind Conversation   /fai-ops ... (1m ago) > (current) enter Select esc Cancel";
+        assert!(picker_last_entry_matches(opened_truncated, &fai_ops));
+        let moved_up_truncated = " > /fai-ops ... (1m ago)   (current)";
+        assert!(is_rewind_selection_moved_off_current(
+            moved_up_truncated,
+            &fai_ops
+        ));
+
+        let opened_extra =
+            " Rewind Conversation   /fai-ops-extra ... (1m ago) > (current) enter Select esc Cancel";
+        assert!(!picker_last_entry_matches(opened_extra, &fai_ops));
+        let moved_up_extra = " > /fai-ops-extra ... (1m ago)   (current)";
+        assert!(!is_rewind_selection_moved_off_current(
+            moved_up_extra,
+            &fai_ops
+        ));
+
+        let short_x = expected_rewind_snippet_pair("/x\n\n> [AI] 极短技能命令引用");
+        assert_eq!(short_x.first_line_fallback.as_deref(), Some("/x"));
+        let opened_x =
+            " Rewind Conversation   /x (1m ago) > (current) enter Select esc Cancel";
+        assert!(picker_last_entry_matches(opened_x, &short_x));
+        let moved_up_x = " > /x (1m ago)   (current)";
+        assert!(is_rewind_selection_moved_off_current(moved_up_x, &short_x));
+        let opened_x_extra =
+            " Rewind Conversation   /x-other (1m ago) > (current) enter Select esc Cancel";
+        assert!(!picker_last_entry_matches(opened_x_extra, &short_x));
+
+        // 2. 多行折叠 TUI 画面下，连续两轮同 `/fai-ops` 不同引用仍可准确区分，不发生短前缀碰撞。
+        let round1 = expected_rewind_snippet_pair("/fai-ops\n\n> [AI] 不同引用一 alpha");
+        let round2 = expected_rewind_snippet_pair("/fai-ops\n\n> [AI] 不同引用二 beta");
+        let opened_round2_only = " Rewind Conversation   /fai-ops > [AI] 不同引用二 beta ... (1m ago) > (current) enter Select esc Cancel";
+        assert!(picker_last_entry_matches(opened_round2_only, &round2));
+        assert!(!picker_last_entry_matches(opened_round2_only, &round1));
+        let moved_up_round2 = " > /fai-ops > [AI] 不同引用二 beta ... (1m ago)   (current)";
+        assert!(is_rewind_selection_moved_off_current(
+            moved_up_round2,
+            &round2
+        ));
+        assert!(!is_rewind_selection_moved_off_current(
+            moved_up_round2,
+            &round1
+        ));
+
+        // 3. 多行折叠窄截断（含 `...` 与 Unicode `…`）：`/fai-ops` 跨行指纹可精准命中，且不与不同引用碰撞。
+        let narrow_skill =
+            expected_rewind_snippet_pair("/fai-ops\n\n> [AI] 关键报错堆栈信息 very long detail");
+        let narrow_skill_other =
+            expected_rewind_snippet_pair("/fai-ops\n\n> [AI] 另一段日志内容 very long detail");
+        for ellipsis in ["...", "…"] {
+            let opened_narrow = format!(
+                " Rewind Conversation   /fai-ops > [AI] 关键报错{ellipsis} (1m ago) > (current) enter Select esc Cancel"
+            );
+            assert!(
+                picker_last_entry_matches(&opened_narrow, &narrow_skill),
+                "窄截断省略号 {ellipsis} 下 picker_last_entry_matches 应命中"
+            );
+            assert!(
+                !picker_last_entry_matches(&opened_narrow, &narrow_skill_other),
+                "窄截断省略号 {ellipsis} 下不同引用不应碰撞"
+            );
+            let moved_up_narrow = format!(
+                " > /fai-ops > [AI] 关键报错{ellipsis} (1m ago)   (current)"
+            );
+            assert!(
+                is_rewind_selection_moved_off_current(&moved_up_narrow, &narrow_skill),
+                "窄截断省略号 {ellipsis} 下 is_rewind_selection_moved_off_current 应命中"
+            );
+            assert!(
+                !is_rewind_selection_moved_off_current(&moved_up_narrow, &narrow_skill_other),
+                "窄截断省略号 {ellipsis} 下光标选中不同引用不应碰撞"
+            );
+        }
+
+        // 4. 低熵固定标头（`> [AI] 代码片段` 与 ```rs）在 12–23 字窄截断画面下可精准命中，且不与不同代码轮次碰撞。
+        let code_alpha = expected_rewind_snippet_pair(
+            "> [AI] 代码片段\n```rust\nfn alpha_one_long_name() {}\n```",
+        );
+        let code_beta = expected_rewind_snippet_pair(
+            "> [AI] 代码片段\n```rust\nfn beta_two_long_name() {}\n```",
+        );
+        let opened_code_alpha = " Rewind Conversation   > [AI] 代码片段 ```rust fn al... (1m ago) > (current) enter Select esc Cancel";
+        assert!(picker_last_entry_matches(opened_code_alpha, &code_alpha));
+        assert!(!picker_last_entry_matches(opened_code_alpha, &code_beta));
+        let moved_code_alpha = " > > [AI] 代码片段 ```rust fn al... (1m ago)   (current)";
+        assert!(is_rewind_selection_moved_off_current(
+            moved_code_alpha,
+            &code_alpha
+        ));
+        assert!(!is_rewind_selection_moved_off_current(
+            moved_code_alpha,
+            &code_beta
+        ));
+
+        let fence_alpha = expected_rewind_snippet_pair(
+            "```rs\nfn main() { let x = 1234567890; }\n```",
+        );
+        let fence_beta = expected_rewind_snippet_pair(
+            "```rs\nfn beta() { let y = 9876543210; }\n```",
+        );
+        let opened_fence_alpha =
+            " Rewind Conversation   ```rs fn main() { let… (1m ago) > (current) enter Select esc Cancel";
+        assert!(picker_last_entry_matches(opened_fence_alpha, &fence_alpha));
+        assert!(!picker_last_entry_matches(opened_fence_alpha, &fence_beta));
+        let moved_fence_alpha = " > ```rs fn main() { let… (1m ago)   (current)";
+        assert!(is_rewind_selection_moved_off_current(
+            moved_fence_alpha,
+            &fence_alpha
+        ));
+        assert!(!is_rewind_selection_moved_off_current(
+            moved_fence_alpha,
+            &fence_beta
+        ));
     }
 
     #[test]

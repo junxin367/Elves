@@ -775,4 +775,463 @@ mod tests {
         let frame: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(frame["type"], "shared_snapshot");
     }
+
+    #[test]
+    fn native_slash_commands_with_quotes_reconcile_pending_and_preserve_multiline_model_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sid = "33333333-4444-5555-6666-777777777777";
+        let proj = root.join("projects").join("E--repo");
+        fs::create_dir_all(&proj).unwrap();
+        let log_path = proj.join(format!("{sid}.jsonl"));
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let compact_text = "/compact\n\n> [AI] 请保留这段上下文";
+        let status_text = "/status\n\n> [AI] 当前会话状态引用";
+        let model_multiline_text = "/model sonnet\n\n> [AI] 带多行引用的模型命令";
+        let model_normal_text = "/model sonnet";
+
+        let rows = [
+            json!({
+                "type": "user",
+                "uuid": "u-init",
+                "parentUuid": null,
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T01:00:00.000Z",
+                "entrypoint": "sdk-cli",
+                "promptSource": "sdk",
+                "message": {"role": "user", "content": "开始会话"}
+            }),
+            json!({
+                "type": "user",
+                "uuid": "cmd-compact",
+                "parentUuid": "u-init",
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T01:01:00.000Z",
+                "entrypoint": "sdk-cli",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/compact</command-name><command-message>compact</command-message><command-args>> [AI] 请保留这段上下文</command-args>"
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "cmd-status",
+                "parentUuid": "cmd-compact",
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T01:02:00.000Z",
+                "entrypoint": "sdk-cli",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/status</command-name><command-message>status</command-message><command-args>> [AI] 当前会话状态引用</command-args>"
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "cmd-model-multiline",
+                "parentUuid": "cmd-status",
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T01:03:00.000Z",
+                "entrypoint": "sdk-cli",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/model</command-name><command-message>model</command-message><command-args>sonnet\n\n> [AI] 带多行引用的模型命令</command-args>"
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "cmd-model-normal",
+                "parentUuid": "cmd-model-multiline",
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T01:04:00.000Z",
+                "entrypoint": "sdk-cli",
+                "message": {
+                    "role": "user",
+                    "content": "<command-name>/model</command-name><command-message>model</command-message><command-args>sonnet</command-args>"
+                }
+            }),
+        ];
+        let body: String = rows
+            .iter()
+            .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+            .collect();
+        fs::write(&log_path, &body).unwrap();
+
+        let mut sess = session::NativeSession::with_root("unused", sid, root.to_path_buf());
+        sess.pending = vec![
+            json!({"clientUserMessageId": "cid-compact", "_nativeText": compact_text, "_afterOffset": 0}),
+            json!({"clientUserMessageId": "cid-status", "_nativeText": status_text, "_afterOffset": 0}),
+            json!({"clientUserMessageId": "cid-model-multi", "_nativeText": model_multiline_text, "_afterOffset": 0}),
+            json!({"clientUserMessageId": "cid-model-norm", "_nativeText": model_normal_text, "_afterOffset": 0}),
+        ];
+        sess.read_messages();
+
+        // 所有内置斜杠命令待确认意图均应被核销，不得残留 pending。
+        assert!(
+            sess.pending.is_empty(),
+            "内置斜杠命令落盘后 pending 应清空，剩余: {:?}",
+            sess.pending
+        );
+        assert_eq!(sess.clients.get("cmd-compact").map(String::as_str), Some("cid-compact"));
+        assert_eq!(sess.clients.get("cmd-status").map(String::as_str), Some("cid-status"));
+        assert_eq!(sess.clients.get("cmd-model-multiline").map(String::as_str), Some("cid-model-multi"));
+        assert_eq!(sess.clients.get("cmd-model-normal").map(String::as_str), Some("cid-model-norm"));
+
+        // `/model` + 多行引用不得满足 nativeSettingCommand，应落入 nativeLocalCommand 正常展示而非静默丢弃。
+        let model_multi = sess
+            .messages
+            .iter()
+            .find(|m| m["uuid"] == "cmd-model-multiline")
+            .expect("带多行引用的 /model 行应保留在历史中");
+        assert!(model_multi.get("nativeSettingCommand").is_none());
+        assert_eq!(model_multi["nativeLocalCommand"]["name"], "/model");
+        assert_eq!(model_multi["nativeLocalCommand"]["via"], "sdk");
+
+        // 正常单行 `/model sonnet` 仍归类为 nativeSettingCommand，不产生重复 nativeLocalCommand。
+        let model_norm = sess
+            .messages
+            .iter()
+            .find(|m| m["uuid"] == "cmd-model-normal")
+            .expect("普通 /model 行应保留在历史中");
+        assert!(model_norm.get("nativeLocalCommand").is_none());
+        assert_eq!(model_norm["nativeSettingCommand"]["name"], "model");
+        assert_eq!(model_norm["nativeSettingCommand"]["value"], "sonnet");
+    }
+
+    #[test]
+    fn normalized_skill_with_quote_persists_across_repeated_reads_and_matches_quote_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sid = "44444444-5555-6666-7777-888888888888";
+        let proj = root.join("projects").join("E--repo");
+        fs::create_dir_all(&proj).unwrap();
+        let log_path = proj.join(format!("{sid}.jsonl"));
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let db = crate::storage::Database::open(&dir.path().join("db")).unwrap();
+        let quote_store = crate::quote_refs::QuoteStore::new(db);
+        let quote_input = crate::quote_refs::QuotedReferenceInput {
+            id: "q-1".into(),
+            kind: "message".into(),
+            role: Some("assistant".into()),
+            label: Some("AI".into()),
+            source_message_id: Some("m-1".into()),
+            source_thread_id: None,
+            path: None,
+            line_start: None,
+            line_end: None,
+            language: None,
+            section: None,
+            repository: None,
+            location: None,
+            file_kind: None,
+            text: "线上告警详情 alpha".into(),
+        };
+        let assembled = crate::quote_refs::assemble_message(
+            "/fai-ops",
+            vec![quote_input],
+            Some("cid-fai".into()),
+        )
+        .unwrap();
+        quote_store.register("thread-claude-skill", assembled.entry.clone());
+
+        let raw_literal_xml =
+            "<command-message>other</command-message><command-name>/other</command-name><command-args>raw</command-args>";
+        let rows = [
+            json!({
+                "type": "user",
+                "uuid": "u-skill",
+                "parentUuid": null,
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T02:00:00.000Z",
+                "entrypoint": "sdk-cli",
+                "promptId": "p-skill",
+                "message": {
+                    "role": "user",
+                    "content": "<command-message>fai-ops</command-message><command-name>/fai-ops</command-name><command-args>> [AI] 线上告警详情 alpha</command-args>"
+                }
+            }),
+            // 用户明确发送字面 XML 引用时，normalize_skill_records 须移除 nativeSkillCommand 且同步回写 all_messages。
+            json!({
+                "type": "user",
+                "uuid": "u-raw-xml",
+                "parentUuid": "u-skill",
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T02:01:00.000Z",
+                "entrypoint": "sdk-cli",
+                "promptId": "p-raw",
+                "message": {
+                    "role": "user",
+                    "content": raw_literal_xml
+                }
+            }),
+        ];
+        let body: String = rows
+            .iter()
+            .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+            .collect();
+        fs::write(&log_path, &body).unwrap();
+
+        let mut sess = session::NativeSession::with_root("unused", sid, root.to_path_buf());
+        sess.pending = vec![
+            json!({
+                "clientUserMessageId": "cid-fai",
+                "_nativeText": assembled.assembled_prompt,
+                "_afterOffset": 0
+            }),
+            json!({
+                "clientUserMessageId": "cid-raw",
+                "_nativeText": raw_literal_xml,
+                "_afterOffset": 0
+            }),
+        ];
+
+        // 第一次读取：归一化 skill、核销 pending，并同步 last_clients_count 与 all_messages。
+        sess.read_messages();
+        assert!(sess.pending.is_empty());
+        assert_eq!(sess.clients.get("u-skill").map(String::as_str), Some("cid-fai"));
+        assert_eq!(sess.clients.get("u-raw-xml").map(String::as_str), Some("cid-raw"));
+        assert_eq!(
+            sess.last_clients_count,
+            sess.clients.len(),
+            "last_clients_count 必须在 pending 核销写入 clients 后更新"
+        );
+
+        let check_normalized = |msgs: &[Value], label: &str| {
+            let skill_row = msgs
+                .iter()
+                .find(|m| m["uuid"] == "u-skill")
+                .expect("u-skill 应存在");
+            assert_eq!(
+                skill_row["message"]["content"],
+                "/fai-ops > [AI] 线上告警详情 alpha",
+                "{label}: 不得退回原始 <command-message> XML"
+            );
+            assert_eq!(skill_row["nativeSkillCommand"]["accepted"], true);
+            let raw_row = msgs
+                .iter()
+                .find(|m| m["uuid"] == "u-raw-xml")
+                .expect("u-raw-xml 应存在");
+            assert_eq!(raw_row["message"]["content"], raw_literal_xml);
+            assert!(
+                raw_row.get("nativeSkillCommand").is_none(),
+                "{label}: 字面 XML 行移除 nativeSkillCommand 后不得在重选时复活"
+            );
+        };
+        check_normalized(&sess.messages, "第一次读取 messages");
+        check_normalized(&sess.all_messages, "第一次读取 all_messages");
+
+        // 模拟 250ms 后在 offset_changed == false 条件下再次触发 read_messages()（挂入一个未落盘新意图强迫重跑 history.select）。
+        sess.pending.push(json!({
+            "clientUserMessageId": "cid-next-unwritten",
+            "_nativeText": "下一条尚未落盘的消息",
+            "_afterOffset": sess.log_offset
+        }));
+        sess.read_messages();
+        check_normalized(&sess.messages, "第二次轮询（offset_changed=false）messages");
+
+        // 确认第二次读取后的正文仍可精准命中 QuoteStore::attach_item。
+        let normalized_text = sess
+            .messages
+            .iter()
+            .find(|m| m["uuid"] == "u-skill")
+            .unwrap()["message"]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut item = json!({
+            "type": "userMessage",
+            "id": "u-skill",
+            "clientUserMessageId": "cid-fai",
+            "content": [{"type": "text", "text": normalized_text}]
+        });
+        quote_store.attach_item(Some("thread-claude-skill"), &mut item);
+        assert_eq!(item["quotePromptText"], "/fai-ops");
+        assert_eq!(item["quotedReferences"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn command_args_containing_literal_closing_tag_parse_and_reconcile_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sid = "55555555-6666-7777-8888-999999999999";
+        let proj = root.join("projects").join("E--repo");
+        fs::create_dir_all(&proj).unwrap();
+        let log_path = proj.join(format!("{sid}.jsonl"));
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let quote_with_closing = "> [AI] 引用正文中包含 </command-args> 字面闭合标签";
+        let skill_text = format!("/fai-ops\n\n{quote_with_closing}");
+        let compact_text = format!("/compact\n\n{quote_with_closing}");
+        let status_text = format!("/status\n\n{quote_with_closing}");
+
+        let rows = [
+            json!({
+                "type": "user",
+                "uuid": "u-skill-close",
+                "parentUuid": null,
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T03:00:00.000Z",
+                "entrypoint": "sdk-cli",
+                "promptId": "p-close",
+                "message": {
+                    "role": "user",
+                    "content": format!("<command-message>fai-ops</command-message><command-name>/fai-ops</command-name><command-args>{quote_with_closing}</command-args>")
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u-compact-close",
+                "parentUuid": "u-skill-close",
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T03:01:00.000Z",
+                "entrypoint": "sdk-cli",
+                "message": {
+                    "role": "user",
+                    "content": format!("<command-name>/compact</command-name><command-message>compact</command-message><command-args>{quote_with_closing}</command-args>")
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u-status-close",
+                "parentUuid": "u-compact-close",
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T03:02:00.000Z",
+                "entrypoint": "sdk-cli",
+                "message": {
+                    "role": "user",
+                    "content": format!("<command-name>/status</command-name><command-message>status</command-message><command-args>{quote_with_closing}</command-args>")
+                }
+            }),
+        ];
+        let body: String = rows
+            .iter()
+            .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+            .collect();
+        fs::write(&log_path, &body).unwrap();
+
+        let mut sess = session::NativeSession::with_root("unused", sid, root.to_path_buf());
+        sess.pending = vec![
+            json!({"clientUserMessageId": "cid-skill-c", "_nativeText": skill_text, "_afterOffset": 0}),
+            json!({"clientUserMessageId": "cid-compact-c", "_nativeText": compact_text, "_afterOffset": 0}),
+            json!({"clientUserMessageId": "cid-status-c", "_nativeText": status_text, "_afterOffset": 0}),
+        ];
+        sess.read_messages();
+
+        assert!(
+            sess.pending.is_empty(),
+            "含字面 </command-args> 的斜杠命令均应核销 pending，剩余: {:?}",
+            sess.pending
+        );
+        assert_eq!(sess.clients.get("u-skill-close").map(String::as_str), Some("cid-skill-c"));
+        assert_eq!(sess.clients.get("u-compact-close").map(String::as_str), Some("cid-compact-c"));
+        assert_eq!(sess.clients.get("u-status-close").map(String::as_str), Some("cid-status-c"));
+
+        let skill_row = sess.messages.iter().find(|m| m["uuid"] == "u-skill-close").unwrap();
+        assert_eq!(skill_row["nativeSkillCommand"]["accepted"], true);
+        assert_eq!(
+            skill_row["message"]["content"],
+            format!("/fai-ops {quote_with_closing}")
+        );
+
+        let compact_row = sess.messages.iter().find(|m| m["uuid"] == "u-compact-close").unwrap();
+        assert_eq!(compact_row["nativeControlCommand"]["name"], "compact");
+        assert_eq!(compact_row["nativeControlCommand"]["value"], quote_with_closing);
+
+        let status_row = sess.messages.iter().find(|m| m["uuid"] == "u-status-close").unwrap();
+        assert_eq!(status_row["nativeLocalCommand"]["name"], "/status");
+        assert_eq!(status_row["nativeLocalCommand"]["args"], quote_with_closing);
+    }
+
+    #[test]
+    fn system_local_command_with_long_quote_reconciles_pending_after_slim() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sid = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+        let proj = root.join("projects").join("E--repo");
+        fs::create_dir_all(&proj).unwrap();
+        let log_path = proj.join(format!("{sid}.jsonl"));
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let long_body = format!("> [AI] {} 尾部标记END", "长引用正文片段".repeat(80));
+        assert!(long_body.chars().count() > 400);
+        let pending_text = format!("/status\n\n{long_body}");
+
+        let rows = [
+            json!({
+                "type": "user",
+                "uuid": "u-init-sys",
+                "parentUuid": null,
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T04:00:00.000Z",
+                "entrypoint": "sdk-cli",
+                "promptSource": "sdk",
+                "message": {"role": "user", "content": "初始化"}
+            }),
+            json!({
+                "type": "system",
+                "subtype": "local_command",
+                "uuid": "sys-cmd-long",
+                "parentUuid": "u-init-sys",
+                "sessionId": sid,
+                "cwd": cwd,
+                "timestamp": "2026-12-08T04:01:00.000Z",
+                "content": format!("<command-name>/status</command-name><command-message>status</command-message><command-args>{long_body}</command-args>")
+            }),
+        ];
+        let body: String = rows
+            .iter()
+            .map(|r| format!("{}\n", serde_json::to_string(r).unwrap()))
+            .collect();
+        fs::write(&log_path, &body).unwrap();
+
+        let mut sess = session::NativeSession::with_root("unused", sid, root.to_path_buf());
+        sess.pending = vec![json!({
+            "clientUserMessageId": "cid-sys-long",
+            "_nativeText": pending_text,
+            "_afterOffset": 0
+        })];
+        sess.read_messages();
+
+        assert!(
+            sess.pending.is_empty(),
+            "新格式 system/local_command 含超长引用应通过 command_input_keys 核销 pending，剩余: {:?}",
+            sess.pending
+        );
+        assert_eq!(
+            sess.clients.get("sys-cmd-long").map(String::as_str),
+            Some("cid-sys-long")
+        );
+        assert!(sess.command_input_keys.contains_key("sys-cmd-long"));
+
+        let sys_row = sess
+            .messages
+            .iter()
+            .find(|m| m["uuid"] == "sys-cmd-long")
+            .expect("system/local_command 行应保留在历史中");
+        assert!(
+            sys_row.get("content").is_none(),
+            "slim 后不得将顶层 content 泄漏到前端下发对象"
+        );
+        assert_eq!(sys_row["nativeLocalCommand"]["name"], "/status");
+        assert_eq!(
+            sys_row["nativeLocalCommand"]["args"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            400
+        );
+    }
 }

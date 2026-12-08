@@ -10784,9 +10784,9 @@ impl Antigravity {
         if payload["_namingInput"] == true {
             // 取回编辑后按本次真正派发的原文统计，不能沿用入队时的旧文字。
             user_item["_namingPrompt"] = crate::queue_input::naming_prompt(payload).clone();
+        }
         if let Some(title_src) = payload.get("_quoteTitleSource") {
             user_item["_quoteTitleSource"] = title_src.clone();
-        }
         }
         let turn = json!({
             "id": turn_id,

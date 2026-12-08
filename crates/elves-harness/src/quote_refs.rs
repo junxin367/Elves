@@ -109,6 +109,12 @@ pub(crate) struct QuoteSummary {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MessageQuoteEntry {
     pub(crate) hash: String,
+    /// 句首 `/skill` 首词与后续正文之间的非常规空白（如 `\n`、`\t` 或多空格）被 Claude 原生规整为单个空格后的内容哈希。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) collapsed_hash: Option<String>,
+    /// 记录原始首词分隔空白，供命中 `collapsed_hash` 时无损还原原文与前端行号偏移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) collapsed_separator: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) client_user_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,19 +350,20 @@ impl QuoteStore {
             return None;
         }
         let digest = sha256_hex(hash_input);
+        let collapsed_expanded = expand_claude_collapsed_slash_skill(hash_input);
+        let expanded_digest = collapsed_expanded.as_deref().map(sha256_hex);
         self.ensure_thread_loaded(thread_id);
-        let matched = {
-            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let lookup = |cache: &CacheState, target_digest: &str| {
             cache
                 .buckets
                 .get(thread_id)
-                .and_then(|bucket| find_matching_entry(&bucket.entries, &digest, None).cloned())
+                .and_then(|bucket| find_matching_entry(&bucket.entries, target_digest, None).cloned())
                 .or_else(|| {
                     cache
                         .pending
                         .values()
                         .filter(|item| {
-                            item.entry.hash == digest
+                            item.entry.hash == target_digest
                                 && item
                                     .thread_id
                                     .as_deref()
@@ -365,8 +372,51 @@ impl QuoteStore {
                         .max_by_key(|item| item.entry.updated_at_ms)
                         .map(|item| item.entry.clone())
                 })
-        }?;
-        let lines: Vec<&str> = normalized_body.trim_matches('\n').split('\n').collect();
+        };
+        let lookup_collapsed = |cache: &CacheState, target_digest: &str| {
+            cache
+                .buckets
+                .get(thread_id)
+                .and_then(|bucket| {
+                    find_matching_collapsed_entry(&bucket.entries, target_digest, None).cloned()
+                })
+                .or_else(|| {
+                    cache
+                        .pending
+                        .values()
+                        .filter(|item| {
+                            item.entry.collapsed_hash.as_deref() == Some(target_digest)
+                                && item
+                                    .thread_id
+                                    .as_deref()
+                                    .is_none_or(|tid| tid == thread_id)
+                        })
+                        .max_by_key(|item| item.entry.updated_at_ms)
+                        .map(|item| item.entry.clone())
+                })
+        };
+        let (matched, effective_text) = {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = lookup(&cache, &digest) {
+                (entry, normalized_body.trim_matches('\n').to_owned())
+            } else if let Some(entry) = lookup_collapsed(&cache, &digest)
+                && let Some(restored) = entry
+                    .collapsed_separator
+                    .as_deref()
+                    .and_then(|sep| restore_collapsed_slash_text(hash_input, sep))
+                    .or_else(|| collapsed_expanded.clone())
+            {
+                (entry, restored)
+            } else if let (Some(expanded), Some(exp_digest)) =
+                (collapsed_expanded.as_deref(), expanded_digest.as_deref())
+                && let Some(entry) = lookup(&cache, exp_digest)
+            {
+                (entry, expanded.to_owned())
+            } else {
+                return None;
+            }
+        };
+        let lines: Vec<&str> = effective_text.split('\n').collect();
         let pure_prompt = matched
             .prompt_line_range
             .filter(|r| r[0] < r[1] && r[1] <= lines.len())
@@ -486,9 +536,13 @@ impl QuoteStore {
             return;
         };
         if let Some(allowed) = keep_hashes {
-            bucket
-                .entries
-                .retain(|entry| allowed.contains(&entry.hash));
+            bucket.entries.retain(|entry| {
+                allowed.contains(&entry.hash)
+                    || entry
+                        .collapsed_hash
+                        .as_deref()
+                        .is_some_and(|ch| allowed.contains(ch))
+            });
             if bucket.entries.is_empty() {
                 return;
             }
@@ -592,35 +646,37 @@ impl QuoteStore {
             return;
         }
         let digest = sha256_hex(&normalized);
+        let collapsed_expanded = expand_claude_collapsed_slash_skill(&normalized);
+        let expanded_digest = collapsed_expanded.as_deref().map(sha256_hex);
         let client_id = item["clientUserMessageId"]
             .as_str()
             .or_else(|| item["clientId"].as_str())
             .filter(|id| !id.is_empty());
 
+        let normalized_lines_len = normalized.split('\n').count();
         // 严格纯内存只读投影（不抢写锁、不触发 SQLite 写入），落盘统一由命令确认回调 commit_pending 负责。
-        let matched = {
-            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let lookup = |cache: &CacheState, target_digest: &str| {
             let bucket_known = cache.buckets.contains_key(thread_id);
             if let Some(bucket) = cache.buckets.get(thread_id)
-                && let Some(entry) = find_matching_entry(&bucket.entries, &digest, client_id)
+                && let Some(entry) = find_matching_entry(&bucket.entries, target_digest, client_id)
             {
                 Some(entry.clone())
             } else if let Some(cid) = client_id
                 && let Some(pending) = cache.pending.get(cid)
-                && pending.entry.hash == digest
+                && pending.entry.hash == target_digest
                 && (pending.thread_id.is_none()
                     || pending.thread_id.as_deref() == Some(thread_id))
             {
                 Some(pending.entry.clone())
             } else if let Some(pending) = cache.pending.values().find(|pending| {
-                pending.thread_id.as_deref() == Some(thread_id) && pending.entry.hash == digest
+                pending.thread_id.as_deref() == Some(thread_id) && pending.entry.hash == target_digest
             }) {
                 Some(pending.entry.clone())
             } else if !bucket_known
                 && let Some(pending) = cache
                     .pending
                     .values()
-                    .find(|pending| pending.thread_id.is_none() && pending.entry.hash == digest)
+                    .find(|pending| pending.thread_id.is_none() && pending.entry.hash == target_digest)
             {
                 // 仅允许对尚未落桶的新建会话按 `thread_id: None` 兜底，绝不跨已存在的老会话误绑。
                 Some(pending.entry.clone())
@@ -628,11 +684,62 @@ impl QuoteStore {
                 None
             }
         };
-        let Some(entry) = matched else {
-            return;
+        let lookup_collapsed = |cache: &CacheState, target_digest: &str| {
+            let bucket_known = cache.buckets.contains_key(thread_id);
+            if let Some(bucket) = cache.buckets.get(thread_id)
+                && let Some(entry) =
+                    find_matching_collapsed_entry(&bucket.entries, target_digest, client_id)
+            {
+                Some(entry.clone())
+            } else if let Some(cid) = client_id
+                && let Some(pending) = cache.pending.get(cid)
+                && pending.entry.collapsed_hash.as_deref() == Some(target_digest)
+                && (pending.thread_id.is_none()
+                    || pending.thread_id.as_deref() == Some(thread_id))
+            {
+                Some(pending.entry.clone())
+            } else if let Some(pending) = cache.pending.values().find(|pending| {
+                pending.thread_id.as_deref() == Some(thread_id)
+                    && pending.entry.collapsed_hash.as_deref() == Some(target_digest)
+            }) {
+                Some(pending.entry.clone())
+            } else if !bucket_known
+                && let Some(pending) = cache.pending.values().find(|pending| {
+                    pending.thread_id.is_none()
+                        && pending.entry.collapsed_hash.as_deref() == Some(target_digest)
+                })
+            {
+                Some(pending.entry.clone())
+            } else {
+                None
+            }
+        };
+        let (entry, effective_text, matched_collapsed_sep) = {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = lookup(&cache, &digest) {
+                (entry, normalized, None)
+            } else if let Some(entry) = lookup_collapsed(&cache, &digest) {
+                if let Some(sep) = entry.collapsed_separator.as_deref()
+                    && let Some(restored) = restore_collapsed_slash_text(&normalized, sep)
+                {
+                    let sep_owned = sep.to_owned();
+                    (entry, restored, Some(sep_owned))
+                } else if let Some(expanded) = collapsed_expanded {
+                    (entry, expanded, None)
+                } else {
+                    return;
+                }
+            } else if let (Some(expanded), Some(exp_digest)) =
+                (collapsed_expanded, expanded_digest.as_deref())
+                && let Some(entry) = lookup(&cache, exp_digest)
+            {
+                (entry, expanded, None)
+            } else {
+                return;
+            }
         };
 
-        let lines: Vec<&str> = normalized.split('\n').collect();
+        let lines: Vec<&str> = effective_text.split('\n').collect();
         // Fail-Safe：校验所有行号区间均未越界，防止外部篡改或异常截断导致错误切片。
         let ranges_valid = entry
             .quotes
@@ -649,8 +756,39 @@ impl QuoteStore {
             .map(|r| lines[r[0]..r[1]].join("\n"))
             .unwrap_or_default();
 
+        let mut output_quotes = entry.quotes;
+        // 命中 `collapsed_hash` 且按 `collapsed_separator` 还原原文时的前端行号精准对齐：
+        // - 带参技能（如 `/fai-ops\n123\n\n> [AI] ...` 被规整为 `/fai-ops 123\n\n> [AI] ...`）：
+        //   引用块整体上移 `sep_newlines` 行，直接平移下发使前端按规整后文本无损切片；
+        // - 裸技能（如 `/fai-ops\n\n> [AI] ...` 被规整为 `/fai-ops > [AI] ...`）：
+        //   首条引用与 `/fai-ops ` 并到第 0 行，保留原 `lineRange` 不平移，由前端 `maxEnd > lines.length` 展开还原。
+        // 同步核对：assets/harness/features/quotes/model.js（extractEditableQuotesFromItem）。
+        if let Some(sep) = matched_collapsed_sep.as_deref() {
+            let has_non_empty_args = pure_prompt
+                .split_once(char::is_whitespace)
+                .is_some_and(|(_, r)| !r.trim().is_empty());
+            if has_non_empty_args {
+                let sep_newlines = sep.bytes().filter(|&b| b == b'\n').count();
+                if sep_newlines > 0 {
+                    let can_shift = output_quotes.iter().all(|q| {
+                        q.line_range[0] >= sep_newlines
+                            && q.line_range[1] >= sep_newlines
+                            && q.line_range[1] - sep_newlines <= normalized_lines_len
+                    });
+                    if can_shift {
+                        for q in &mut output_quotes {
+                            q.line_range = [
+                                q.line_range[0] - sep_newlines,
+                                q.line_range[1] - sep_newlines,
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(obj) = item.as_object_mut() {
-            obj.insert("quotedReferences".into(), json!(entry.quotes));
+            obj.insert("quotedReferences".into(), json!(output_quotes));
             obj.insert("quotePromptText".into(), json!(pure_prompt));
         }
     }
@@ -670,6 +808,25 @@ fn find_matching_entry<'a>(
         return Some(exact);
     }
     entries.iter().rev().find(|entry| entry.hash == digest)
+}
+
+fn find_matching_collapsed_entry<'a>(
+    entries: &'a [MessageQuoteEntry],
+    digest: &str,
+    client_id: Option<&str>,
+) -> Option<&'a MessageQuoteEntry> {
+    if let Some(cid) = client_id
+        && let Some(exact) = entries.iter().rev().find(|entry| {
+            entry.collapsed_hash.as_deref() == Some(digest)
+                && entry.client_user_message_id.as_deref() == Some(cid)
+        })
+    {
+        return Some(exact);
+    }
+    entries
+        .iter()
+        .rev()
+        .find(|entry| entry.collapsed_hash.as_deref() == Some(digest))
 }
 
 /// 计算单条用户消息项（含 `userMessage` / `steeringUserMessage`）剥离尾端 `input_files` 后的规范化内容哈希。
@@ -964,7 +1121,92 @@ fn clean_quote_body(raw: &str) -> String {
     trimmed_lines.trim_end().to_owned()
 }
 
-/// 组装「引用在前、提问在后」零私有标签纯净自然 Markdown，并记录每段 0-based 行号区间与内容哈希。
+/// 判断输入正文首词是否为 `/goal` 目标模式前缀（与引用互斥）。
+/// 严格要求 `/` 后紧邻非空白命令名，与前端 `/^\/([^\s]+)/` 及 `antigravity::strip_leading_goal_command` 保持一致。
+/// 同步核对：assets/harness/features/quotes/model.js（isLeadingSlashSkillPrompt）。
+pub(crate) fn is_goal_slash_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim_start();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let cmd = rest.split_whitespace().next().unwrap_or("");
+    cmd.eq_ignore_ascii_case("goal")
+}
+
+/// 判断输入正文是否以可附带引用的句首 `/` 技能或指令开头（排除 `/goal` 目标模式）。
+/// 严格要求 `/` 后紧邻非空白命令名，避免将 `"/ hello"`、`"/\nhello"` 误判为技能命令。
+/// 同步核对：assets/harness/features/quotes/model.js（isLeadingSlashSkillPrompt）。
+pub(crate) fn is_leading_slash_skill_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim_start();
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let cmd = rest.split_whitespace().next().unwrap_or("");
+    !cmd.is_empty() && !cmd.eq_ignore_ascii_case("goal")
+}
+
+/// 将句首 `/skill` 首词与后续非空正文之间的非常规空白（如 `\n`、`\n\n`、`\t`、多空格）规整为单空格，
+/// 返回 `(规整后文本, 原始分隔空白)`，与 Claude 原生 `<command-name>/<command-args>` 空白规整一致。
+fn collapse_slash_skill_head(text: &str) -> Option<(String, String)> {
+    if !is_leading_slash_skill_prompt(text) {
+        return None;
+    }
+    let cmd_start = text.len() - text.trim_start().len();
+    let tail = &text[cmd_start..];
+    let rel_ws_start = tail.find(char::is_whitespace)?;
+    let ws_start = cmd_start + rel_ws_start;
+    let after_ws = &text[ws_start..];
+    let ws_end = after_ws
+        .find(|c: char| !c.is_whitespace())
+        .map(|rel| ws_start + rel)
+        .unwrap_or(text.len());
+    if ws_end >= text.len() {
+        return None;
+    }
+    let sep = &text[ws_start..ws_end];
+    if sep == " " {
+        return None;
+    }
+    Some((
+        format!("{} {}", &text[..ws_start], &text[ws_end..]),
+        sep.to_owned(),
+    ))
+}
+
+/// 按记录的原始分隔空白 `sep` 将 Claude 单空格规整后的句首 `/skill <rest>` 无损还原为原组装文本。
+fn restore_collapsed_slash_text(collapsed_text: &str, sep: &str) -> Option<String> {
+    let (head, rest) = collapsed_text.split_once(' ')?;
+    if head.is_empty() || head.contains('\n') {
+        return None;
+    }
+    Some(format!("{head}{sep}{rest}"))
+}
+
+/// 兼容 Claude 原生 `<command-name>/<command-args>` 空白规整（旧 DB 无 `collapsed_hash` 记录兜底）：
+/// 纯技能无正文（如 `/fai-ops\n\n> [AI] ...`）在 Claude JSONL 回读时会规整为 `/fai-ops > [AI] ...`，
+/// 仅在直接哈希与 `collapsed_hash` 均未命中时展开回双换行形态并经 SHA-256 精确核验。
+fn expand_claude_collapsed_slash_skill(normalized: &str) -> Option<String> {
+    let (head, rest) = normalized.split_once(' ')?;
+    if !is_leading_slash_skill_prompt(head) || head.contains('\n') {
+        return None;
+    }
+    let trimmed_rest = rest.trim_start();
+    if trimmed_rest.is_empty() {
+        return None;
+    }
+    Some(format!("{head}\n\n{trimmed_rest}"))
+}
+
+/// 组装零私有标签纯净自然 Markdown，并记录每段 0-based 行号区间与内容哈希：
+/// - 普通消息与 Codex `$skill`：坚持「引用在前、提问在后」；
+/// - 句首命令型 Skill（如 Claude / Antigravity 的 `/fai-ops`）：保持「技能与提问在前、引用在后」，
+///   确保原生 CLI 能在首字符识别 `/command` 触发技能，同时完整传递引用作为技能上下文。
 pub(crate) fn assemble_message(
     raw_prompt: &str,
     quotes: Vec<QuotedReferenceInput>,
@@ -974,15 +1216,26 @@ pub(crate) fn assemble_message(
         return Err(ApiError::new(400, "引用列表不能为空"));
     }
     let pure_prompt = normalize_for_hash(raw_prompt);
-    // 用户定稿（2026-12-08）：首期斜杠命令禁止携带引用，防止触发 /goal 改写或 AGY input_receipt 退化。
-    if pure_prompt.starts_with('/') {
-        return Err(ApiError::new(400, "斜杠命令暂不支持携带引用内容"));
+    // 用户要求（2026-12-08）：去除“斜杠命令暂不支持附带引用”限制与提示，使用技能及句首 `/` 指令均可正常附带引用，
+    // 仅 `/goal` 目标模式与引用互斥。
+    if is_goal_slash_prompt(&pure_prompt) {
+        return Err(ApiError::new(400, "目标模式暂不支持携带引用内容"));
     }
+    let prompt_first = is_leading_slash_skill_prompt(&pure_prompt);
 
     let mut lines: Vec<String> = Vec::new();
     let mut summaries: Vec<QuoteSummary> = Vec::with_capacity(quotes.len());
     let mut workspace_file_paths: Vec<(String, String, bool)> = Vec::new();
     let mut seen_workspace_paths: HashSet<String> = HashSet::new();
+
+    let mut prompt_line_range = if prompt_first && !pure_prompt.is_empty() {
+        let start_line = lines.len();
+        lines.extend(pure_prompt.split('\n').map(str::to_owned));
+        let end_line = lines.len();
+        Some([start_line, end_line])
+    } else {
+        None
+    };
 
     for quote in &quotes {
         if !lines.is_empty() {
@@ -1029,15 +1282,13 @@ pub(crate) fn assemble_message(
         });
     }
 
-    let prompt_line_range = if !pure_prompt.is_empty() {
+    if !prompt_first && !pure_prompt.is_empty() {
         lines.push(String::new());
         let start_line = lines.len();
         lines.extend(pure_prompt.split('\n').map(str::to_owned));
         let end_line = lines.len();
-        Some([start_line, end_line])
-    } else {
-        None
-    };
+        prompt_line_range = Some([start_line, end_line]);
+    }
 
     let assembled = lines.join("\n");
     if assembled.len() > MAX_ASSEMBLED_PROMPT_BYTES {
@@ -1046,9 +1297,20 @@ pub(crate) fn assemble_message(
             "包含引用后的消息总长度超过 128 KiB，请缩减引用或正文内容",
         ));
     }
-    let normalized_hash = sha256_hex(&normalize_for_hash(&assembled));
+    let normalized_for_hash = normalize_for_hash(&assembled);
+    let normalized_hash = sha256_hex(&normalized_for_hash);
+    let (collapsed_hash, collapsed_separator) = if prompt_first
+        && let Some((collapsed, sep)) = collapse_slash_skill_head(&normalized_for_hash)
+        && sep.len() <= 64
+    {
+        (Some(sha256_hex(&collapsed)), Some(sep))
+    } else {
+        (None, None)
+    };
     let entry = MessageQuoteEntry {
         hash: normalized_hash,
+        collapsed_hash,
+        collapsed_separator,
         client_user_message_id,
         prompt_line_range,
         quotes: summaries,
@@ -1417,6 +1679,94 @@ pub(crate) fn matches_default_title(title: &str, raw_first: &str, max_chars: usi
                 return true;
             }
         }
+    } else if is_leading_slash_skill_prompt(&normalized) {
+        // 兼容句首 `/skill` 带引用时的「提问在前、引用在后」组装形态（含 Claude 裸技能单空格规整）。
+        // 先基于未展开原文检查是否已具备「句首 /skill 正文 + 尾部引用块」结构；仅未命中时再回退展开，
+        // 避免把带参消息（如 `/fai-ops > 检查这段\n\n> [AI] 内容`）误展开为裸技能而错判手动标题 `/fai-ops`。
+        let collect_slash_heads = |body: &str| -> Vec<String> {
+            let skill_lines: Vec<&str> = body.split('\n').collect();
+            let mut heads = Vec::new();
+            for sep in 1..skill_lines.len() {
+                if !skill_lines[sep].trim().is_empty() {
+                    continue;
+                }
+                let mut q_idx = sep + 1;
+                let mut consumed_trailing = false;
+                while q_idx < skill_lines.len() {
+                    while q_idx < skill_lines.len() && skill_lines[q_idx].trim().is_empty() {
+                        q_idx += 1;
+                    }
+                    if q_idx >= skill_lines.len() {
+                        break;
+                    }
+                    let Some((next_idx, _)) = parse_leading_quote_block(&skill_lines, q_idx) else {
+                        consumed_trailing = false;
+                        break;
+                    };
+                    consumed_trailing = true;
+                    q_idx = next_idx;
+                }
+                if consumed_trailing && q_idx >= skill_lines.len() {
+                    let head = skill_lines[..sep].join("\n");
+                    if !head.trim().is_empty() {
+                        heads.push(head);
+                    }
+                }
+            }
+            heads
+        };
+        let direct_heads = collect_slash_heads(&normalized);
+        if direct_heads.iter().any(|head| title == clip(head)) {
+            return true;
+        }
+        // 当直接形态未命中默认标题时：
+        // - 若无直接形态（如裸技能 + 1 条引用规整成单行），或
+        // - 首词后的 `rest` 以明确的结构化引用前缀开头（覆盖裸技能 + ≥2 条引用规整形态，
+        //   同时刻意排除无角色标签的普通 `> ...` 手动参数），
+        // 则按 Claude 裸技能规整规则展开后再核对默认标题。
+        let should_try_expand = direct_heads.is_empty()
+            || normalized.split_once(' ').is_some_and(|(head, rest)| {
+                !head.contains('\n') && starts_with_explicit_quote_header(rest.trim_start())
+            });
+        if should_try_expand
+            && let Some(expanded) = expand_claude_collapsed_slash_skill(&normalized)
+            && collect_slash_heads(&expanded)
+                .iter()
+                .any(|head| title == clip(head))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 判断被 Claude 规整拼到第 0 行首词后的 `rest` 是否以 `format_quote_block` 产出的明确结构化引用前缀开头：
+/// 刻意排除无角色标签的普通 `> ...` 手动参数，防止把带参命令（如 `/fai-ops > 检查这段`）误当成裸技能展开。
+fn starts_with_explicit_quote_header(rest: &str) -> bool {
+    let mut lines = rest.split('\n');
+    let Some(first_line) = lines.next() else {
+        return false;
+    };
+    if first_line.starts_with("引用文件：`") || first_line.starts_with("引用目录：`") {
+        return true;
+    }
+    for prefix in ["> [AI]", "> [我]", "> [思考]", "> [输出]", "> [错误]"] {
+        if let Some(after) = first_line.strip_prefix(prefix)
+            && (after.is_empty() || after.starts_with(char::is_whitespace))
+        {
+            return true;
+        }
+    }
+    if first_line.starts_with("```") {
+        return true;
+    }
+    if let Some(inner) = first_line.strip_prefix('`').and_then(|s| s.strip_suffix('`'))
+        && !inner.is_empty()
+        && !inner.starts_with('`')
+        && let Some(next_line) = lines.next()
+        && (next_line.starts_with("```") || next_line.starts_with("> "))
+    {
+        return true;
     }
     false
 }
@@ -1649,7 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn allows_empty_prompt_with_quotes_and_rejects_slash_commands_and_outside_paths() {
+    fn allows_empty_prompt_with_quotes_and_rejects_goal_mode_and_outside_paths() {
         let assembled = assemble_message(
             "   ",
             vec![sample_message_quote("NullPointerException at line 42")],
@@ -1664,8 +2014,86 @@ mod tests {
             "NullPointerException at line 42"
         );
 
-        let slash_err = assemble_message("/compact", vec![sample_message_quote("hi")], None);
-        assert!(slash_err.is_err());
+        for blocked in ["/goal 修好测试", "/goal"] {
+            assert!(
+                assemble_message(blocked, vec![sample_message_quote("hi")], None).is_err(),
+                "{blocked} 属于目标模式，应继续禁止附带引用"
+            );
+        }
+        assert!(
+            assemble_message("/status 查一下", vec![sample_message_quote("hi")], None).is_ok(),
+            "非目标模式的句首 `/` 技能或指令不应再被误拦截"
+        );
+
+        // 技能命令（如 Claude/AGY 句首 `/fai-ops 123`、裸技能 `/fai-ops`、命名空间技能 `/ns:skill`）允许正常附带引用，
+        // 并采用「技能与提问在前、引用在后」组装以保证原生 CLI 能在首字符触发技能。
+        let skill_with_args = assemble_message(
+            "/fai-ops 123",
+            vec![sample_message_quote("在 Elves 里给 Antigravity 查日志")],
+            Some("cid-skill-1".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            skill_with_args.assembled_prompt,
+            "/fai-ops 123\n\n> [AI] 在 Elves 里给 Antigravity 查日志"
+        );
+        assert_eq!(skill_with_args.pure_prompt, "/fai-ops 123");
+        assert_eq!(skill_with_args.entry.prompt_line_range, Some([0, 1]));
+        assert_eq!(skill_with_args.entry.quotes[0].line_range, [2, 3]);
+        assert!(matches_default_title(
+            "/fai-ops 123",
+            &skill_with_args.assembled_prompt,
+            36
+        ));
+
+        let bare_skill = assemble_message(
+            "/fai-ops",
+            vec![sample_message_quote("单行引用内容")],
+            Some("cid-skill-2".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            bare_skill.assembled_prompt,
+            "/fai-ops\n\n> [AI] 单行引用内容"
+        );
+        assert_eq!(bare_skill.entry.prompt_line_range, Some([0, 1]));
+        assert_eq!(bare_skill.entry.quotes[0].line_range, [2, 3]);
+
+        // 旁路投影既支持原样文本，也兼容 Claude 裸技能落盘重读时的单空格规整（`/fai-ops > [AI] ...`）。
+        let dir = tempdir().unwrap();
+        let db = storage::Database::open(dir.path()).unwrap();
+        let store = QuoteStore::new(db);
+        store.register("thread-skill", skill_with_args.entry.clone());
+        store.register("thread-skill", bare_skill.entry.clone());
+
+        let mut item_with_args = json!({
+            "type": "userMessage",
+            "id": "u-skill-1",
+            "clientUserMessageId": "cid-skill-1",
+            "content": [{"type": "text", "text": skill_with_args.assembled_prompt}]
+        });
+        store.attach_item(Some("thread-skill"), &mut item_with_args);
+        assert_eq!(item_with_args["quotePromptText"], "/fai-ops 123");
+        assert_eq!(item_with_args["quotedReferences"].as_array().unwrap().len(), 1);
+
+        let mut item_claude_collapsed = json!({
+            "type": "userMessage",
+            "id": "u-skill-2",
+            "clientUserMessageId": "cid-skill-2",
+            "content": [{"type": "text", "text": "/fai-ops > [AI] 单行引用内容"}]
+        });
+        store.attach_item(Some("thread-skill"), &mut item_claude_collapsed);
+        assert_eq!(item_claude_collapsed["quotePromptText"], "/fai-ops");
+        assert_eq!(item_claude_collapsed["quotedReferences"].as_array().unwrap().len(), 1);
+        let naming = store
+            .naming_prompt_for_message("thread-skill", "/fai-ops > [AI] 单行引用内容", 2000)
+            .unwrap();
+        assert!(naming.starts_with("/fai-ops\n[引用："));
+        assert!(matches_default_title(
+            "/fai-ops",
+            "/fai-ops > [AI] 单行引用内容",
+            30
+        ));
 
         assert!(validate_workspace_relative_path(r"C:\Users\junes\secret.txt").is_err());
         assert!(validate_workspace_relative_path("/etc/passwd").is_err());
@@ -2028,5 +2456,174 @@ mod tests {
         );
         // A-03：任意写请求省略顶层 quotes 却偷渡非空 composerDraft.quotes 必须被 validate_draft 拒绝
         assert!(crate::queue_input::validate_draft(&spoof_draft_only).is_err());
+    }
+
+    #[test]
+    fn slash_predicates_require_adjacent_command_name_without_whitespace() {
+        for not_slash_cmd in ["/ goal", "/\ngoal", "/ hello", "/\nhello", "/", "/   "] {
+            assert!(
+                !is_goal_slash_prompt(not_slash_cmd),
+                "{not_slash_cmd:?} 不应被误判为 /goal"
+            );
+            assert!(
+                !is_leading_slash_skill_prompt(not_slash_cmd),
+                "{not_slash_cmd:?} 不应被误判为句首 /skill"
+            );
+        }
+        // `/ goal` 和 `/\ngoal` 不是目标模式，应允许附带引用并按普通「引用在前、提问在后」组装。
+        let spaced_goal = assemble_message(
+            "/ goal 说明一下",
+            vec![sample_message_quote("上下文")],
+            None,
+        )
+        .unwrap();
+        assert!(spaced_goal.assembled_prompt.starts_with("> [AI] 上下文\n\n/ goal 说明一下"));
+        let newline_goal = assemble_message(
+            "/\ngoal 说明一下",
+            vec![sample_message_quote("上下文")],
+            None,
+        )
+        .unwrap();
+        assert!(newline_goal.assembled_prompt.starts_with("> [AI] 上下文\n\n/\ngoal 说明一下"));
+
+        assert!(is_goal_slash_prompt("/goal"));
+        assert!(is_goal_slash_prompt("  /GOAL\n目标"));
+        assert!(!is_leading_slash_skill_prompt("/goal"));
+        assert!(is_leading_slash_skill_prompt("/fai-ops\n123"));
+        assert!(is_leading_slash_skill_prompt("/ns:skill\t参数"));
+    }
+
+    #[test]
+    fn collapsed_slash_skill_separator_restores_prompt_naming_and_aligns_line_ranges() {
+        let dir = tempdir().unwrap();
+        let db = storage::Database::open(dir.path()).unwrap();
+        let store = QuoteStore::new(db);
+
+        let quote_text = "第一行引用\n第二行引用";
+        let cases = [
+            ("/fai-ops\n123", "cid-nl1", [2usize, 4usize]),
+            ("/fai-ops\n\n123", "cid-nl2", [2usize, 4usize]),
+            ("/fai-ops   123", "cid-sp3", [2usize, 4usize]),
+            ("/fai-ops\t123", "cid-tab", [2usize, 4usize]),
+        ];
+
+        for (idx, (prompt, cid, expected_range)) in cases.iter().enumerate() {
+            let thread_id = format!("thread-collapsed-{idx}");
+            let assembled = assemble_message(
+                prompt,
+                vec![sample_message_quote(quote_text)],
+                Some((*cid).to_owned()),
+            )
+            .unwrap();
+            assert!(
+                assembled.entry.collapsed_hash.is_some(),
+                "{prompt:?} 应记录 collapsed_hash"
+            );
+            assert!(
+                assembled.entry.collapsed_separator.is_some(),
+                "{prompt:?} 应记录 collapsed_separator"
+            );
+            store.register(&thread_id, assembled.entry.clone());
+
+            // 模拟 Claude 原生将首词与参数间的非常规空白规整为单个空格后的落盘文本。
+            let claude_collapsed = "/fai-ops 123\n\n> [AI] 第一行引用\n> 第二行引用";
+            let mut item = json!({
+                "type": "userMessage",
+                "id": format!("u-{idx}"),
+                "clientUserMessageId": cid,
+                "content": [{"type": "text", "text": claude_collapsed}]
+            });
+            store.attach_item(Some(&thread_id), &mut item);
+            assert_eq!(
+                item["quotePromptText"], *prompt,
+                "{prompt:?} attach_item 应还原原始 quotePromptText"
+            );
+            let refs = item["quotedReferences"].as_array().unwrap();
+            assert_eq!(refs.len(), 1);
+            let got_range = [
+                refs[0]["lineRange"][0].as_u64().unwrap() as usize,
+                refs[0]["lineRange"][1].as_u64().unwrap() as usize,
+            ];
+            assert_eq!(
+                got_range, *expected_range,
+                "{prompt:?} 下发给前端的 lineRange 须对齐规整后文本行号"
+            );
+            // 验证前端按规整后文本与下发 lineRange 切片可直接得到完整引用块。
+            let collapsed_lines: Vec<&str> = claude_collapsed.split('\n').collect();
+            assert_eq!(
+                collapsed_lines[got_range[0]..got_range[1]],
+                vec!["> [AI] 第一行引用", "> 第二行引用"]
+            );
+
+            // 自动命名同样须通过 collapsed_hash 命中并还原纯提问置前文本。
+            let naming = store
+                .naming_prompt_for_message(&thread_id, claude_collapsed, 2000)
+                .expect("naming_prompt_for_message 必须命中 collapsed_hash");
+            assert!(
+                naming.starts_with(&format!("{prompt}\n[引用：")),
+                "naming={naming:?} 应以原提问开头"
+            );
+        }
+
+        // 裸技能 `/fai-ops` 带引用被 Claude 规整为单行 `/fai-ops > [AI] ...` 时，
+        // 保持原 lineRange [2, 4] 不平移，交由前端 `maxEnd > lines.length` 展开逻辑还原。
+        let bare = assemble_message(
+            "/fai-ops",
+            vec![sample_message_quote(quote_text)],
+            Some("cid-bare".into()),
+        )
+        .unwrap();
+        assert_eq!(bare.entry.quotes[0].line_range, [2, 4]);
+        store.register("thread-bare", bare.entry.clone());
+        let mut bare_item = json!({
+            "type": "userMessage",
+            "id": "u-bare",
+            "clientUserMessageId": "cid-bare",
+            "content": [{"type": "text", "text": "/fai-ops > [AI] 第一行引用\n> 第二行引用"}]
+        });
+        store.attach_item(Some("thread-bare"), &mut bare_item);
+        assert_eq!(bare_item["quotePromptText"], "/fai-ops");
+        assert_eq!(bare_item["quotedReferences"][0]["lineRange"], json!([2, 4]));
+    }
+
+    #[test]
+    fn matches_default_title_does_not_misclassify_manual_title_for_quoted_slash_args() {
+        let raw = "/fai-ops > 检查这段\n\n> [AI] 内容";
+        // 用户手动将标题改为 `/fai-ops` 时，不得因过早展开将 `> 检查这段` 当作尾部引用而误判为默认标题。
+        assert!(
+            !matches_default_title("/fai-ops", raw, 30),
+            "带参 `/fai-ops > 检查这段` 带引用时，手动标题 `/fai-ops` 绝不能误判为默认标题"
+        );
+        // 原真实默认标题（完整纯提问）仍应准确命中。
+        assert!(matches_default_title("/fai-ops > 检查这段", raw, 30));
+        // Claude 规整的裸技能单行形态（无空行分隔）仍应回退展开并命中。
+        assert!(matches_default_title("/fai-ops", "/fai-ops > [AI] 内容", 30));
+
+        // Claude 裸技能 + ≥2 条引用规整形态（第 1 条引用并到第 0 行、第 2 条引用由空行分隔）也必须准确命中默认标题。
+        assert!(matches_default_title(
+            "/fai-ops",
+            "/fai-ops > [AI] 引用一\n\n> [AI] 引用二",
+            30
+        ));
+        assert!(matches_default_title(
+            "/fai-ops",
+            "/fai-ops 引用文件：`src/a.rs`\n\n> [AI] 引用二",
+            30
+        ));
+        assert!(matches_default_title(
+            "/fai-ops",
+            "/fai-ops `src/a.rs:L1-L2`\n```rs\nfn a(){}\n```\n\n> [AI] 引用二",
+            30
+        ));
+        assert!(matches_default_title(
+            "/fai-ops",
+            "/fai-ops `docs/guide.md · 安装`\n> 文档摘录\n\n> [AI] 引用二",
+            30
+        ));
+        assert!(matches_default_title(
+            "/fai-ops",
+            "/fai-ops ```rs\nfn a(){}\n```\n\n> [AI] 引用二",
+            30
+        ));
     }
 }

@@ -81,12 +81,29 @@ import { scheduledTimeLabel } from "./scheduled-state.js";
 import { composerDiagnosticState, queuedEditHasOriginalImages, sendSyncSatisfied, setComposerDiagnosticState } from "./send-state.js";
 import { globalSkillChoices, skillCatalogs, skillChoices } from "./skill-catalog.js";
 import { warmSessionOnInput } from "./warm.js";
-import { addQuoteToList, normalizeQuoteInput } from "../quotes/model.js";
+import { addQuoteToList, isGoalSlashPrompt, normalizeQuoteInput } from "../quotes/model.js";
 import { renderComposerQuotesBar } from "../quotes/render.js";
 import { syncMobileQuoteDock } from "../quotes/toolbar.js";
 import { createSessionAuxController } from "./session-aux-controller.js";
 import { createSessionMenuController } from "./session-menu-controller.js";
 import { createSessionSendController } from "./session-send-controller.js";
+
+// 纯锁定态：发送按钮禁用且无快捷键弹窗提示需求，按发送快捷键时直接静默阻断；
+// 其余前置校验提示态（如 goal / project-required / images-loading / fast-saving / permissions-saving / pending-receipt /
+// compaction-* / images-unsupported / files-unsupported / claude-running 及队列编辑下的 empty）
+// 放行交由 sendSessionMessage() / submitQueuedMessageEdit() 内部前置校验弹 notice(...) 并阻断。
+const SILENT_KEY_BLOCKED_STATES = new Set([
+  "offline",
+  "read-only",
+  "busy",
+  "stopping",
+  "delete",
+  "backend-disabled",
+  "message-edit",
+  "queue-edit-loading",
+  "thread-not-loaded",
+  "claude-models"
+]);
 
 export function createSessionComposer(pane, capabilities = pane.capabilities || {}, options = {}) {
   const semanticIds = capabilities?.semanticIds === true;
@@ -98,6 +115,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     quotedReferences: [],
     selectedGoal: null,
     selectedScheduledAt: null,
+    blockedBy: "empty",
+    quoteConflictReason: "",
     selectedModel: "",
     selectedEffort: "",
     modelChoiceVersion: 0,
@@ -1266,24 +1285,31 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const goalAllowed = backendGoalReady && supportsSessionGoalComposer(t, { creating, fixedThread });
     const typedGoal = resolveTypedGoalPrefix(text, {
       backend,
-      backendGoalReady,
+      backendGoalReady: goalAllowed,
       selectedSkills: state.selectedSkills,
-      unsupportedGoalControl: antigravityUnsupportedGoalControl
+      unsupportedGoalControl: value => antigravityUnsupportedGoalControl(value, { backend })
     });
-    const goalMode = (goalAllowed && !!state.selectedGoal) || !!typedGoal;
+    // 队列编辑态下不得进入 goalMode；typedGoal 已以 backendGoalReady: goalAllowed 守卫，
+    // 当草稿恢复了 state.selectedGoal 但 !goalAllowed 时保持 goalMode === true，与提交侧同步禁用并展示 goalReason / quoteConflictReason。
+    const goalMode = !editingQueued && (!!state.selectedGoal || !!typedGoal);
     const effectivePrompt = composerPrompt(
-      typedGoal && !state.selectedGoal ? text.slice(typedGoal.end) : text,
+      goalMode && typedGoal && !state.selectedGoal ? text.slice(typedGoal.end) : text,
       state.selectedSkills,
       goalMode
     );
     const hasAttachments = attachments.hasAttachments();
     const hasQuotes = Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0;
-    // 用户拍板 OPT-011（第 8 项）：目标模式与斜杠命令首期禁止携带引用。
-    const quoteConflictReason = hasQuotes && goalMode
+    // 用户要求（2026-12-08）：去除“斜杠命令暂不支持附带引用”提示与拦截，统一目标模式与引用互斥单源口径：
+    // 仅真实 goalMode（含选中目标按钮与允许目标模式下手打 `/goal` / Codex·Claude `/gooal` 前缀）或非 goalMode 下最终序列化文本
+    // effectivePrompt 精确命中 `/goal`（isGoalSlashPrompt）时拦截，与后端 quote_refs::is_goal_slash_prompt 及队列/消息编辑 100% 一致。
+    // 同步核对：session-send-controller.js、queued-edit.js、message-edit.js、quotes/model.js 与 crates/elves-harness/src/quote_refs.rs。
+    const isGoalPrompt = value => (typeof isGoalSlashPrompt === "function"
+      ? isGoalSlashPrompt(value)
+      : /^\/goal(?=\s|$)/i.test(String(value ?? "").trimStart()));
+    const hasGoalSlashConflict = goalMode || isGoalPrompt(effectivePrompt);
+    const quoteConflictReason = hasQuotes && hasGoalSlashConflict
       ? "目标模式暂不支持附带引用，请先清空引用或取消目标模式。"
-      : (hasQuotes && effectivePrompt.startsWith("/")
-        ? "斜杠命令暂不支持附带引用，请先清空引用或取消命令前缀。"
-        : "");
+      : "";
     const goalReason = goalMode ? sendController.goalComposerReason({ submitting: true }) : "";
     const unsupportedProjectless = creating && !projectSelect?.value && !backendCapability("projectlessCreation", backend);
     const compaction = id ? currentCompaction(id) : null;
@@ -1331,7 +1357,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       ? editingQueued
         ? "当前运行的服务尚不支持编辑队列图片，修改已保留，请更新程序后再发送。"
         : "当前运行的服务尚不支持图片发送，请更新程序后再发送。"
-      : queueImageNote || quoteConflictReason;
+      // 阻塞性引用冲突须优先于非阻塞队列原图说明展示，确保无 hover tooltip 的触屏端直接可见无法发送的原因。
+      : quoteConflictReason || queueImageNote;
     attachmentNote.hidden = !unsupportedFiles && !adaptingStagedImages && !unsupportedImages && !queueImageNote && !quoteConflictReason;
 
     const hasPendingReceipt = sendController.hasPendingReceipt();
@@ -1474,14 +1501,19 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       : unsupportedFiles ? "files-unsupported"
       : unsupportedProjectless ? "project-required"
       : goalReason ? "goal"
-      : action !== "stop" && activeQuoteConflict ? "quotes-conflict"
+      : action !== "stop" && typeof activeQuoteConflict === "string" && activeQuoteConflict ? "quotes-conflict"
       : attachments.isLoading() ? "images-loading"
       : action !== "stop" && hasPendingReceipt ? "pending-receipt"
-      : action !== "stop" && !hasSendableInput ? "empty"
+      : action !== "stop" && (typeof hasSendableInput === "boolean" ? !hasSendableInput : (!effectivePrompt && !hasAttachments)) ? "empty"
       : !creating && (!id || t?.id !== id) ? "thread-not-loaded"
       : "ready";
+    // 同步保存当前禁用态与引用冲突文案，供 handlePromptKeydown 区分静默锁定态、引用冲突阻断态与前置校验提示态。
+    if (typeof state === "object" && state) {
+      state.blockedBy = blockedBy;
+      state.quoteConflictReason = typeof activeQuoteConflict === "string" ? activeQuoteConflict : "";
+    }
     sendBtn.disabled = blockedBy !== "ready";
-    if (blockedBy === "quotes-conflict") sendBtn.title = activeQuoteConflict;
+    if (blockedBy === "quotes-conflict") sendBtn.title = typeof activeQuoteConflict === "string" ? activeQuoteConflict : "";
     else if (blockedBy === "offline") sendBtn.title = "连接中断，恢复连接后可发送";
     else if (blockedBy === "delete") sendBtn.title = "此会话正在删除或待核对删除结果，可在侧栏菜单核对";
     // 悬停/聚焦 sendBtn 期间由 tooltip.js 接管 title：状态变化须同步调用 update，
@@ -1864,13 +1896,30 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       event.preventDefault();
       menuController.closeSkillMenu();
       const effectivePromptText = composerPrompt(promptPlainText(prompt), state.selectedSkills, Boolean(state.selectedGoal));
+      const editingQueuedNow = Boolean(activeEditingQueued());
       const hasInput = Boolean(
         effectivePromptText
         || attachments.hasAttachments()
         || (Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0)
-        || activeEditingQueued()
+        || editingQueuedNow
       );
       if (hasInput && sendBtn.dataset.action !== "stop") {
+        // 用户要求（2026-12-08）：发送按钮处于禁用态时按 state.blockedBy 与 state.quoteConflictReason 分工处理快捷键：
+        // 1) 引用冲突（quotes-conflict，或 goal 态同时存在 quoteConflictReason）直接弹出提示并阻断，绝不穿透提交；
+        // 2) 纯锁定态（SILENT_KEY_BLOCKED_STATES，及非队列编辑下的 empty）静默阻断；
+        // 3) 其余前置校验提示态（goal / project-required / images-loading / fast-saving / permissions-saving /
+        //    pending-receipt / compaction-* / images-unsupported / files-unsupported / claude-running 及队列编辑下的 empty）
+        //    放行执行 pane.sendMessage()，由 sendSessionMessage() / submitQueuedMessageEdit() 前置校验弹 notice(...) 且不穿透后端。
+        if (sendBtn.disabled) {
+          const blocked = state.blockedBy || "";
+          if (blocked === "quotes-conflict" || (blocked === "goal" && state.quoteConflictReason)) {
+            if (state.quoteConflictReason) notice(state.quoteConflictReason, true);
+            return true;
+          }
+          if (SILENT_KEY_BLOCKED_STATES.has(blocked) || (blocked === "empty" && !editingQueuedNow)) {
+            return true;
+          }
+        }
         void pane.sendMessage();
       }
       return true;

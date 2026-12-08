@@ -379,13 +379,47 @@ def native_local_command(row, parent=None):
     else:
         return None
     match = _LOCAL_COMMAND.fullmatch(content) if isinstance(content, str) else None
-    if not match or match[1] in ("model", "effort", "goal", "compact"):
+    # /goal 与 /compact 由 native_control_command 专门处理；
+    # /model 与 /effort 仅在命中合法单行 native_setting_command 时排除，
+    # 附带多行引用或非法字符时落入 native_local_command 正常展示，避免被静默丢弃。
+    # 同步核对：crates/elves-harness/src/claude_local/history.rs（native_local_command）。
+    if not match or match[1] in ("goal", "compact") \
+            or (match[1] in ("model", "effort") and native_setting_command(row) is not None):
         return None
     command = {"name": "/" + match[1], "args": (match[2] or "").strip()[:400]}
     if str(row.get("entrypoint") or "").startswith("sdk"):
         # 网页等 SDK 客户端发起的命令不是在终端执行的；网页据此显示“执行了”而不是“终端执行了”。
         command["via"] = "sdk"
     return command
+
+
+def native_command_input_key(row):
+    # 同步核对：crates/elves-harness/src/claude_local/history.rs（native_command_input_key）。
+    # 提取原生命令行记录（覆盖新格式 system/local_command 与旧格式 user 命令行）的规范化输入键，
+    # 供 read_messages 核销 SDK 发送的 /compact、/status、/clear、/context、/model、/effort 待确认意图。
+    # 注意：self.messages 经字段裁剪后不再保留 entrypoint 与 system 顶层 content，
+    # 因此既支持裁剪前预计算存入 session.command_input_keys，也保留裁剪后 user 行的兜底解析。
+    if row.get("type") == "system":
+        if row.get("subtype") != "local_command":
+            return None
+        content = row.get("content")
+    elif row.get("type") == "user":
+        is_native_cmd = (
+            row.get("nativeLocalCommand") is not None
+            or row.get("nativeControlCommand") is not None
+            or row.get("nativeSettingCommand") is not None
+            or native_setting_source(row)
+        )
+        if not is_native_cmd or not isinstance(row.get("message"), dict):
+            return None
+        content = row["message"].get("content")
+    else:
+        return None
+    match = _LOCAL_COMMAND.fullmatch(content) if isinstance(content, str) else None
+    if not match:
+        return None
+    name, args = match[1], (match[2] or "").strip()
+    return skill_input_key(f"/{name} {args}" if args else f"/{name}")
 
 
 def native_local_output(row, parent=None):
@@ -1425,6 +1459,9 @@ class NativeSession:
         self._held_edit_lock = None
         self._last_select_cut_before = None
         self._last_clients_count = 0
+        # slim 裁剪前按 uuid 缓存的完整原生命令输入键（覆盖 system/local_command 与超长参数，不污染下发前端的 slim 行）。
+        # 同步核对：crates/elves-harness/src/claude_local/session.rs（NativeSession.command_input_keys）。
+        self.command_input_keys = {}
 
     def control_projection(self):
         current = self.compaction_events.get(self.compaction_event_id)
@@ -2061,6 +2098,7 @@ class NativeSession:
                 or self.log_mtime is not None and stat.st_size == self.log_offset
                 and stat.st_mtime_ns != self.log_mtime):
             self.messages, self.all_messages, self.log_offset, self.seen = [], [], 0, set()
+            self.command_input_keys.clear()
             self.row_links = {}
             self.reply_owners.clear()
             self._compact_history_model = None
@@ -2225,6 +2263,10 @@ class NativeSession:
                 # 原生回退菜单定位真实 user 节点；吸收在工具轮次中的 queued_command 仍保留正文，不伪造独立回退点。
                 row["nativeEditable"] = native_editable and not row.get("nativeControlCommand")
                 row["nativeOffset"] = position
+                # 在 slim 裁剪丢弃顶层 content/entrypoint 前预计算完整命令输入键（覆盖新格式 system/local_command 与超长参数）。
+                cmd_key = native_command_input_key(row)
+                if cmd_key:
+                    self.command_input_keys[row["uuid"]] = cmd_key
                 self.all_messages.append({key: row[key] for key in
                                       ("type", "uuid", "parentUuid", "interruptedMessageId", "nativeToolInterruption",
                                        "nativeSdkInterruption", "toolDenialKind", "sourceToolAssistantUUID", "timestamp", "message", "subtype", "isMeta",
@@ -2273,7 +2315,6 @@ class NativeSession:
                     self.messages[-1]["timestampMs"] = native_time(row["timestamp"])
         self.messages = self.history.select(self.all_messages)
         self._last_select_cut_before = self.history.cut_before
-        self._last_clients_count = len(self.clients)
         # 只在原生记录变化时核对 Skill 展开，不给每次 250ms 状态轮询增加历史扫描。
         if self.log_offset != previous_offset and normalize_skill_records(self.messages, self.pending):
             self.preview_context_cache = self.preview_prompt_cache = None
@@ -2290,8 +2331,23 @@ class NativeSession:
         # 原生 prompt 的 UUID 是原程序生成的；按已受理顺序关联网页 client ID，重连仍保留关联。
         mapped = set(self.clients)
         for index, row in enumerate(self.messages):
-            # 用户要求内部摘要与中断控制记录不充当用户消息，也不能确认待发送消息或成为预览锚点。
+            # 用户要求内部摘要与中断控制记录不充当用户消息，也不能确认待发送消息或成为预览锚点；
+            # 但 SDK 内置斜杠命令（/compact、/status、/clear、/context、/model、/effort 等）落盘后不是 real_user，
+            # 需按原生命令行键值核销对应的 self.pending 意图，避免永久残留。
+            # 同步核对：crates/elves-harness/src/claude_local/session.rs（NativeSession::read_messages）。
             if not real_user(row):
+                row_uuid = row.get("uuid")
+                cmd_key = (self.command_input_keys.get(row_uuid) if row_uuid else None) or native_command_input_key(row)
+                if cmd_key and row_uuid and row_uuid not in mapped:
+                    match = next((p for p in self.pending
+                                  if after_delivery_intent(row, index, p)
+                                  and skill_input_key(p.get("_nativeText")) == cmd_key), None)
+                    if match:
+                        cid = match.get("clientUserMessageId")
+                        if cid:
+                            self.clients[row_uuid] = cid
+                            mapped.add(row_uuid)
+                        self.pending.remove(match)
                 continue
             if row["uuid"] in mapped:
                 if "web_images" not in row:
@@ -2315,6 +2371,8 @@ class NativeSession:
                 self.retain_web_images(row, match)
             elif "web_images" not in row:
                 self.retain_web_images(row)
+        # 必须在 pending 核销并写入 self.clients 之后记录计数，避免首次核销后 250ms 轮询误触发多余的 history.select()。
+        self._last_clients_count = len(self.clients)
 
     def preview_context(self):
         # 绑定当前原生用户和已落盘正文；工具状态、用量及 pending 变化不更换预览身份。
@@ -2407,6 +2465,7 @@ class SdkReader(NativeSession):
             self.clients[row["uuid"]] = intent["clientUserMessageId"]
             self.pending.remove(intent)
             self.retain_web_images(row, intent)
+        self._last_clients_count = len(self.clients)
 
     def expire_compaction(self):
         if self.compaction_ended_at is None or self.compaction_screen_active:

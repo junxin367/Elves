@@ -6,7 +6,7 @@
 // 4. 允许空正文仅引用直接发送（方案 B），运行态切发送/排队、清空后恢复停止；上限 5 条 / 4,000 / 12,000 字；
 // 5. 仅工作区内相对路径开放带路径与整文件引用，项目外路径自动降级纯文本无路径；PC 宽屏支持右侧只读子智能体划词引用到左侧主会话；
 // 6. 手机端脱离文档流悬浮吸底条（z-index > 300），全屏文件/变更页点击引用后留页连续收集并提供一键返回会话；
-// 7. 目标模式与斜杠命令禁止带引用；排队/定时消息带引用撤回无损还原纯提问与引用。
+// 7. 目标模式禁止带引用，技能标签与非 `/goal` 句首 `/` 指令可正常带引用且不弹拦截提示；排队/定时消息带引用撤回无损还原纯提问与引用。
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -15,12 +15,15 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import vm from "node:vm";
 import { spawnHidden } from "./hidden-process.mjs";
+import { marked, Marked, Renderer } from "../assets/harness/vendor/marked.esm.js";
+import { createMarkdownRenderer } from "../assets/harness/markdown-renderer.js";
 import {
   MAX_QUOTES, MAX_SINGLE_QUOTE_CHARS, MAX_TOTAL_QUOTE_CHARS,
   addQuoteToList, extractEditableQuotesFromItem, formatQuotesForCopy,
-  normalizeQuoteInput, normalizeWorkspaceRelativePath, sameQuotesList,
-  serializeQuotesPayload
+  isGoalSlashPrompt, isLeadingSlashSkillPrompt, normalizeQuoteInput, normalizeWorkspaceRelativePath,
+  sameQuotesList, serializeQuotesPayload
 } from "../assets/harness/features/quotes/model.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
@@ -122,6 +125,870 @@ test("[OPT-011 单元测试] 数据模型：上限校验、隐私路径降级、
   assert.equal(serialized.length, 3);
   assert.equal(serialized[0].preview, undefined, "发送给后端的 quotes 不应带前端预览冗余字段");
   assert.equal(sameQuotesList(quotes, restored), true, "脱壳还原后的引用列表应与原发送引用语义一致");
+
+  // 6) 技能命令与引用共存：去除斜杠命令附带引用拦截与提示（仅 `/goal` 目标模式互斥），句首 `/skill` 与后端同构拼装/还原
+  assert.equal(isGoalSlashPrompt("/goal"), true, "精确 /goal 必须命中");
+  assert.equal(isGoalSlashPrompt("  /goal 目标"), true, "带前导空白的 /goal 目标必须命中");
+  assert.equal(isGoalSlashPrompt("\t/goal\n多行目标"), true, "前导制表符与换行后参数必须命中");
+  assert.equal(isGoalSlashPrompt("/GOAL"), true, "大写 /GOAL 必须命中");
+  assert.equal(isGoalSlashPrompt("/GOAL 修好测试"), true, "大写 /GOAL 带参数必须命中");
+  assert.equal(isGoalSlashPrompt("/ goal"), false, "/ 后紧跟空白不是 /goal");
+  assert.equal(isGoalSlashPrompt("/goals"), false, "/goals 不得误判为 /goal");
+  assert.equal(isGoalSlashPrompt("/goals 列表"), false, "/goals 带参数不得误判为 /goal");
+  assert.equal(isGoalSlashPrompt("/fai-ops"), false, "普通技能命令不得误判为 /goal");
+  assert.equal(isGoalSlashPrompt("请检查 /goal"), false, "非句首 /goal 不得误判");
+  assert.equal(isGoalSlashPrompt(""), false);
+
+  assert.equal(isLeadingSlashSkillPrompt("/goal 目标"), false);
+  assert.equal(isLeadingSlashSkillPrompt("/goal"), false);
+  assert.equal(isLeadingSlashSkillPrompt("/GOAL 目标"), false);
+  assert.equal(isLeadingSlashSkillPrompt("/ goal"), false, "/ 后紧跟空白不应识别为句首斜杠技能");
+  assert.equal(isLeadingSlashSkillPrompt("/"), false);
+  for (const allowed of ["/fai-ops 123", "/fai-ops", "  /fai-ops 123", "/root-cause-analysis 查日志", "/ns:skill arg", "/goals 列表", "/status 检查"]) {
+    assert.equal(isLeadingSlashSkillPrompt(allowed), true, `${allowed} 应走句首指令在前、引用在后`);
+  }
+  assert.equal(isLeadingSlashSkillPrompt("$fai-ops 123"), false);
+  assert.equal(isLeadingSlashSkillPrompt("普通问题 /fai-ops"), false);
+
+  const singleQuote = [normalizeQuoteInput({ id: "qs1", kind: "message", role: "assistant", text: "在 Elves 里查日志" })];
+  const skillCopy = formatQuotesForCopy(singleQuote, "/fai-ops 123");
+  assert.equal(skillCopy, "/fai-ops 123\n\n> [AI] 在 Elves 里查日志", "句首技能复制格式须与后端组装同构（技能在前、引用在后）");
+
+  // 带参技能：后端已按真实布局对齐 lineRange，直接切片无损还原（含多条引用与代码围栏）
+  const multiSkillQuotes = [
+    normalizeQuoteInput({ id: "qs-arg-1", kind: "message", role: "assistant", text: "第一行日志\n第二行日志" }),
+    normalizeQuoteInput({ id: "qs-arg-2", kind: "file", path: "src/main.rs", lineStart: 8, lineEnd: 9, language: "rust", text: "fn main() {}" })
+  ];
+  const argSkillMd = formatQuotesForCopy(multiSkillQuotes, "/fai-ops 123");
+  const argSkillItem = {
+    type: "userMessage",
+    text: argSkillMd,
+    quotePromptText: "/fai-ops 123",
+    quotedReferences: [
+      { id: "qs-arg-1", kind: "message", role: "assistant", preview: "第一行日志", lineRange: [2, 4] },
+      { id: "qs-arg-2", kind: "file", path: "src/main.rs", lineStart: 8, lineEnd: 9, language: "rust", preview: "fn main()", lineRange: [5, 9] }
+    ]
+  };
+  const restoredArgSkill = extractEditableQuotesFromItem(argSkillItem, argSkillItem.text);
+  assert.equal(restoredArgSkill.length, 2);
+  assert.equal(restoredArgSkill[0].text, "第一行日志\n第二行日志", "带参技能直接按后端 lineRange 切片须无损还原多行引用");
+  assert.equal(restoredArgSkill[1].text, "fn main() {}", "带参技能直接切片须无损还原文件代码引用");
+
+  // 裸技能：Claude 落盘重读把 `\n\n` 规整为单空格时，须自动折叠展开再按 lineRange 切片还原
+  const claudeCollapsedItem = {
+    type: "userMessage",
+    text: "/fai-ops > [AI] 在 Elves 里查日志",
+    quotePromptText: "/fai-ops",
+    quotedReferences: [
+      { id: "qs1", kind: "message", role: "assistant", preview: "在 Elves 里查日志", lineRange: [2, 3] }
+    ]
+  };
+  const restoredCollapsed = extractEditableQuotesFromItem(claudeCollapsedItem, claudeCollapsedItem.text);
+  assert.equal(restoredCollapsed.length, 1);
+  assert.equal(restoredCollapsed[0].text, "在 Elves 里查日志", "Claude 裸技能单空格规整重读时仍须无损还原完整引用原文");
+});
+
+test("[OPT-011 单元测试] markdown-renderer：斜杠技能（/app、/span、/a、/fai-ops）与隐式路径及 $skill 共存不破坏 HTML", () => {
+  const { markdown } = createMarkdownRenderer({
+    marked,
+    Marked,
+    Renderer,
+    createDOMPurify: () => ({ addHook() {}, sanitize: html => html })
+  });
+  const slashSkills = [
+    { command: "app", name: "app", displayName: "app", path: "claude-skill:app" },
+    { command: "span", name: "span", displayName: "span", path: "claude-skill:span" },
+    { command: "a", name: "a", displayName: "a", path: "claude-skill:a" },
+    { command: "fai-ops", name: "fai-ops", displayName: "fai-ops", path: "claude-skill:fai-ops" }
+  ];
+  const codexSkills = [
+    { name: "deploy-helper", displayName: "Deploy Helper", path: "/repo/skills/deploy-helper/SKILL.md" }
+  ];
+  const html = markdown(
+    "/fai-ops 查看 src/main.js 和 /app/main.js，同时调用 /app /span /a 以及 $deploy-helper",
+    [],
+    { userMessage: true, skills: codexSkills, slashSkills }
+  );
+
+  // 隐式文件路径必须完整渲染为闭合 <a> 标签，绝不能被 /a、/span、/app 二次改写标签或属性
+  assert.match(
+    html,
+    /<a class="local-file-reference message-file-reference message-file-reference--implicit" href="#project-file" data-local-file-path="src\/main\.js" title="src\/main\.js"><span class="message-file-label">src\/main\.js<\/span><\/a>/,
+    "src/main.js 隐式路径链接必须完整闭合不被 /a 或 /span 破坏"
+  );
+  assert.match(
+    html,
+    /<a class="local-file-reference message-file-reference message-file-reference--implicit" href="#project-file" data-local-file-path="\/app\/main\.js" title="\/app\/main\.js"><span class="message-file-label">\/app\/main\.js<\/span><\/a>/,
+    "/app/main.js 隐式路径中的 /app 不得被误替换为技能芯片或破坏属性值"
+  );
+  // 四个斜杠技能与一个 $skill 芯片必须各精确命中一次且无嵌套标签损坏
+  for (const name of ["fai-ops", "app", "span", "a", "deploy-helper"]) {
+    const matches = html.match(new RegExp(`<span class="message-skill-reference" data-skill-name="${name}"`, "g")) || [];
+    assert.equal(matches.length, 1, `技能 ${name} 应准确渲染 1 次，实际 HTML: ${html}`);
+  }
+  assert.ok(!html.includes("<<span"), "禁止在 HTML 标签内部误插 <span>");
+  assert.ok(!html.includes('"<span'), "禁止在 HTML 属性值内部误插 <span>");
+  assert.ok(!html.includes("</<span"), "禁止破坏 </a> 或 </span> 闭合标签");
+});
+
+test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & antigravityUnsupportedGoalControl 显式 backend 隔离", async () => {
+  // 1) queueMessageDisplayPrompt：在纯 Node 沙箱复用真实源码函数，验证 Codex `$skill` + 引用与 Claude/AGY `/skill` + 引用均保留技能名
+  const [promptEditorSrc, queueStateSrc, goalStateSrc] = await Promise.all([
+    readFile(path.join(assetRoot, "features/composer/prompt-editor.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/queue/state.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/goal/state.js"), "utf8")
+  ]);
+  const extractFn = (src, startMarker, endMarker) => {
+    const start = src.indexOf(startMarker);
+    assert.ok(start >= 0, `未找到源码片段起点: ${startMarker}`);
+    const end = src.indexOf(endMarker, start);
+    assert.ok(end > start, `未找到源码片段终点: ${endMarker}`);
+    return src.slice(start, end).replace(/\bexport\s+/g, "");
+  };
+
+  const queueCtx = vm.createContext({
+    commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
+      : String(p).startsWith("antigravity-skill:") ? "antigravity" : "")
+  });
+  vm.runInContext(
+    extractFn(promptEditorSrc, "export function composerPrompt(", "\nexport function resizeEditorInput(")
+    + "\n"
+    + extractFn(queueStateSrc, "export function queueMessageText(", "\n// 参考 Codex App 支持连续切换编辑多条排队消息"),
+    queueCtx
+  );
+
+  const codexQueued = {
+    text: "> [AI] 日志\n\n$fai-ops 排查报错",
+    context: {
+      quotes: [{ id: "q1", kind: "message", text: "日志" }],
+      composerDraft: {
+        text: "排查报错",
+        skills: [{ name: "fai-ops", path: "/home/u/.codex/skills/fai-ops/SKILL.md", _offset: 0 }]
+      }
+    }
+  };
+  assert.equal(
+    queueCtx.queueMessageDisplayPrompt(codexQueued),
+    "$fai-ops 排查报错",
+    "Codex 队列项带引用展示必须经 composerPrompt 保留 $skill 名称"
+  );
+
+  const claudeQueued = {
+    text: "/fai-ops 排查报错\n\n> [AI] 日志",
+    context: {
+      quotes: [{ id: "q1", kind: "message", text: "日志" }],
+      composerDraft: {
+        text: "排查报错",
+        skills: [{ name: "fai-ops", command: "fai-ops", backend: "claude", path: "claude-skill:fai-ops", _offset: 0 }]
+      }
+    }
+  };
+  assert.equal(
+    queueCtx.queueMessageDisplayPrompt(claudeQueued),
+    "/fai-ops 排查报错",
+    "Claude 队列项带引用展示必须保留 /skill 名称"
+  );
+
+  const agyQueued = {
+    text: "/root-cause-analysis 定位超时\n\n> [AI] 超时栈",
+    context: {
+      quotes: [{ id: "q1", kind: "message", text: "超时栈" }],
+      composerDraft: {
+        text: "定位超时",
+        skills: [{ name: "root-cause-analysis", command: "root-cause-analysis", backend: "antigravity", path: "antigravity-skill:root-cause-analysis", _offset: 0 }]
+      }
+    }
+  };
+  assert.equal(
+    queueCtx.queueMessageDisplayPrompt(agyQueued),
+    "/root-cause-analysis 定位超时",
+    "Antigravity 队列项带引用展示必须保留 /skill 名称"
+  );
+
+  // 2) antigravityUnsupportedGoalControl：显式传入 backend 时严格隔离主面板 isAntigravity()
+  let mainPanelIsAgy = true;
+  const goalCtx = vm.createContext({
+    isAntigravity: () => mainPanelIsAgy
+  });
+  vm.runInContext(
+    extractFn(goalStateSrc, "const antigravityGoalControlHint =", "\nlet goalEditorBaseViewport ="),
+    goalCtx
+  );
+  // 主面板是 Antigravity 时，侧边 Codex/Claude 会话传入显式 backend 不得被误拦
+  assert.equal(goalCtx.antigravityUnsupportedGoalControl("/goal clear", { backend: "codex" }), "", "主面板为 AGY 时显式 backend=codex 不得误拦 /goal clear");
+  assert.equal(goalCtx.antigravityUnsupportedGoalControl("/goal pause", { backend: "claude" }), "", "主面板为 AGY 时显式 backend=claude 不得误拦 /goal pause");
+  assert.ok(goalCtx.antigravityUnsupportedGoalControl("/goal clear", { backend: "antigravity" }), "显式 backend=antigravity 必须拦截 /goal clear");
+  // 主面板是 Codex 时，侧边 Antigravity 会话传入显式 backend 必须照常拦截
+  mainPanelIsAgy = false;
+  assert.equal(goalCtx.antigravityUnsupportedGoalControl("/goal clear"), "", "未传 backend 且主面板非 AGY 时不拦截");
+  assert.ok(goalCtx.antigravityUnsupportedGoalControl("/goal clear", { backend: "antigravity" }), "主面板为 Codex 时显式 backend=antigravity 仍必须拦截 /goal clear");
+  assert.ok(goalCtx.antigravityUnsupportedGoalControl("pause", { goalMode: true, backend: "antigravity" }), "主面板为 Codex 时显式 backend=antigravity + goalMode 必须拦截 pause");
+  assert.equal(goalCtx.antigravityUnsupportedGoalControl("/goal 修好测试", { backend: "antigravity" }), "", "合法 AGY /goal 目标正文应放行");
+});
+
+
+test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /gooal 口径、引用冲突优先展示与 handlePromptKeydown 快捷键分工", async () => {
+  const [composerSrc, sendCtrlSrc, queuedEditSrc, rulesSrc, promptEditorSrc] = await Promise.all([
+    readFile(path.join(assetRoot, "features/composer/session-composer.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/session-send-controller.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/queue/queued-edit.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/composer-rules.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/prompt-editor.js"), "utf8")
+  ]);
+  const extractRange = (src, startMarker, endMarker) => {
+    const start = src.indexOf(startMarker);
+    assert.ok(start >= 0, `未找到源码起点: ${startMarker}`);
+    const end = src.indexOf(endMarker, start);
+    assert.ok(end > start, `未找到源码终点: ${endMarker}`);
+    return src.slice(start, end);
+  };
+
+  // 1) 队列编辑 submitQueuedMessageEdit：仅校验最终序列化载荷 prompt，前导空白 + Skill + /goal + 引用绝不误拦
+  const submitQueuedSrc = extractRange(
+    queuedEditSrc,
+    "export async function submitQueuedMessageEdit(",
+    "\n  if (quotes.length && session.capabilities?.quotedReferences !== true)"
+  ).replace(/^export\s+/, "") + "\n  return { passedGoalQuoteCheck: true, prompt, quotes };\n}";
+  const composerPromptFn = extractRange(
+    promptEditorSrc,
+    "export function composerPrompt(",
+    "\nexport function resizeEditorInput("
+  ).replace(/\bexport\s+/g, "");
+
+  const runQueuedEditGoalCheck = async ({ text, skills = [], quotes = [] }) => {
+    const notices = [];
+    const ctx = vm.createContext({
+      editingQueuedMessage: { state: "editing", threadId: "t-1", hydrating: false },
+      busy: false,
+      stopping: false,
+      pending: null,
+      connected: true,
+      session: { capabilities: { quotedReferences: true } },
+      readMainSessionState: () => ({ selectedId: "t-1", thread: { id: "t-1", backend: "codex" } }),
+      threadReadOnly: () => false,
+      getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
+      snapshotDraft: () => ({ text, skills, quotes }),
+      commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
+        : String(p).startsWith("antigravity-skill:") ? "antigravity" : ""),
+      antigravityUnsupportedGoalControl: () => "",
+      isGoalSlashPrompt,
+      notice: (msg, err) => notices.push({ msg, err })
+    });
+    vm.runInContext(
+      `${composerPromptFn}
+       function composerInputContent(draft) {
+         return { prompt: composerPrompt(draft.text, draft.skills, false), quotes: draft.quotes || [] };
+       }
+       ${submitQueuedSrc}`,
+      ctx
+    );
+    const result = await ctx.submitQueuedMessageEdit(null);
+    return { result, notices };
+  };
+
+  const sampleQuote = [{ id: "q1", kind: "message", text: "参考上下文" }];
+  const leadingSpaceSkillRes = await runQueuedEditGoalCheck({
+    text: "  /goal 说明",
+    skills: [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }],
+    quotes: sampleQuote
+  });
+  assert.equal(leadingSpaceSkillRes.result?.passedGoalQuoteCheck, true, "队列编辑「前导空白 + Skill 芯片 + /goal + 引用」序列化为 $fai-ops /goal 说明，不得误拦");
+  assert.equal(leadingSpaceSkillRes.result?.prompt, "$fai-ops /goal 说明");
+  assert.equal(leadingSpaceSkillRes.notices.length, 0);
+
+  const exactGoalQueuedRes = await runQueuedEditGoalCheck({
+    text: "  /goal 说明",
+    skills: [],
+    quotes: sampleQuote
+  });
+  assert.equal(exactGoalQueuedRes.result, undefined, "队列编辑句首 /goal + 引用必须拦截");
+  assert.match(exactGoalQueuedRes.notices[0]?.msg || "", /目标模式暂不支持附带引用/);
+
+  const brokenSkillQueuedRes = await runQueuedEditGoalCheck({
+    text: "/goal 说明",
+    skills: [{ name: "missing", path: "", _offset: 0 }],
+    quotes: sampleQuote
+  });
+  assert.equal(brokenSkillQueuedRes.result, undefined, "队列编辑失效 Skill（path === ''）被剥离后暴露 /goal + 引用必须拦截");
+  assert.match(brokenSkillQueuedRes.notices[0]?.msg || "", /目标模式暂不支持附带引用/);
+
+  const gooalQueuedRes = await runQueuedEditGoalCheck({
+    text: "/gooal 说明",
+    skills: [],
+    quotes: sampleQuote
+  });
+  assert.equal(gooalQueuedRes.result?.passedGoalQuoteCheck, true, "队列编辑无 goalMode，/gooal + 引用与后端一致不拦截");
+
+  // 2) session-composer.js 统一 /gooal 口径与 quoteConflictReason || queueImageNote 优先级
+  const goalRulesSnippet = extractRange(
+    rulesSrc,
+    "export function parseGoalPrefix(",
+    "\nexport function resolveSessionSkillContext("
+  ).replace(/\bexport\s+/g, "");
+  const composerConflictSnippet = extractRange(
+    composerSrc,
+    "    const typedGoal = resolveTypedGoalPrefix(text, {",
+    "\n    const goalReason ="
+  );
+  const attachmentNoteSnippet = extractRange(
+    composerSrc,
+    "    attachmentNote.textContent = unsupportedFiles",
+    "\n    const hasPendingReceipt ="
+  );
+
+  const evalComposerState = ({
+    text = "",
+    backend = "codex",
+    goalAllowed = true,
+    editingQueued = null,
+    selectedGoal = null,
+    selectedSkills = [],
+    quotedReferences = [],
+    queueImageNote = ""
+  }) => {
+    const attachmentNote = { textContent: "", hidden: true };
+    const ctx = vm.createContext({
+      text,
+      backend,
+      goalAllowed,
+      editingQueued,
+      state: { selectedGoal, selectedSkills, quotedReferences },
+      attachments: { hasAttachments: () => false },
+      antigravityUnsupportedGoalControl: () => "",
+      isGoalSlashPrompt,
+      commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
+        : String(p).startsWith("antigravity-skill:") ? "antigravity" : ""),
+      unsupportedFiles: false,
+      adaptingStagedImages: false,
+      unsupportedStagedImages: false,
+      stagedConversionNote: "",
+      unsupportedImages: false,
+      queueImageNote,
+      attachmentNote
+    });
+    return vm.runInContext(
+      `${composerPromptFn}
+       ${goalRulesSnippet}
+       (() => {
+         ${composerConflictSnippet}
+         ${attachmentNoteSnippet}
+         return { typedGoal, goalMode, effectivePrompt, hasGoalSlashConflict, quoteConflictReason, noteText: attachmentNote.textContent, noteHidden: attachmentNote.hidden };
+       })()`,
+      ctx
+    );
+  };
+
+  // Codex / Claude 正常允许目标模式：/gooal 触发真实 goalMode -> 拦截
+  for (const b of ["codex", "claude"]) {
+    const res = evalComposerState({ text: "/gooal 修好单测", backend: b, goalAllowed: true, quotedReferences: sampleQuote });
+    assert.equal(res.goalMode, true, `${b} 允许目标模式时 /gooal 应进入 goalMode`);
+    assert.match(res.quoteConflictReason, /目标模式暂不支持附带引用/, `${b} 真实 goalMode 必须拦截 /gooal + 引用`);
+  }
+  // 不支持目标模式的临时侧边（!goalAllowed）：/gooal 不进 typedGoal/goalMode -> 放行；精确 /goal -> 拦截
+  const sideGooal = evalComposerState({ text: "/gooal 修好单测", backend: "codex", goalAllowed: false, quotedReferences: sampleQuote });
+  assert.equal(sideGooal.typedGoal, null, "!goalAllowed 时 resolveTypedGoalPrefix 须收到 backendGoalReady: goalAllowed 返回 null");
+  assert.equal(sideGooal.goalMode, false);
+  assert.equal(sideGooal.quoteConflictReason, "", "非目标模式侧边输入 /gooal + 引用应与后端一致放行");
+
+  const sideExactGoal = evalComposerState({ text: "/goal 修好单测", backend: "codex", goalAllowed: false, quotedReferences: sampleQuote });
+  assert.equal(sideExactGoal.goalMode, false);
+  assert.match(sideExactGoal.quoteConflictReason, /目标模式暂不支持附带引用/, "非目标模式侧边输入精确 /goal + 引用必须拦截");
+
+  // 队列编辑：/gooal 放行；仅 /goal（无后续文本）不得被 typedGoal.end 错切为空导致漏拦；前导空白 + Skill + /goal 放行；阻塞提示优先于 queueImageNote
+  const queuedGooal = evalComposerState({ text: "/gooal 修好单测", backend: "codex", goalAllowed: true, editingQueued: { state: "editing" }, quotedReferences: sampleQuote });
+  assert.equal(queuedGooal.goalMode, false);
+  assert.equal(queuedGooal.quoteConflictReason, "", "队列编辑态 /gooal + 引用不触发 goalMode 也不拦截");
+
+  const queuedBareGoal = evalComposerState({
+    text: "/goal",
+    backend: "codex",
+    goalAllowed: true,
+    editingQueued: { state: "editing" },
+    quotedReferences: sampleQuote,
+    queueImageNote: "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。"
+  });
+  assert.equal(queuedBareGoal.effectivePrompt, "/goal", "队列编辑态不得剥离 /goal 前缀");
+  assert.match(queuedBareGoal.quoteConflictReason, /目标模式暂不支持附带引用/, "队列编辑态裸 /goal + 引用必须拦截");
+  assert.equal(queuedBareGoal.noteText, queuedBareGoal.quoteConflictReason, "阻塞错误 quoteConflictReason 必须优先于非阻塞说明 queueImageNote 展示");
+  assert.equal(queuedBareGoal.noteHidden, false);
+
+  const queuedNoConflictNote = evalComposerState({
+    text: "普通修改",
+    backend: "codex",
+    goalAllowed: true,
+    editingQueued: { state: "editing" },
+    quotedReferences: sampleQuote,
+    queueImageNote: "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。"
+  });
+  assert.equal(queuedNoConflictNote.noteText, "当前运行的服务仅支持修改文字，原图片会保留；更新程序后可增删图片。", "无引用冲突时应正常展示 queueImageNote");
+
+  const queuedSpaceSkill = evalComposerState({
+    text: "  /goal 说明",
+    backend: "codex",
+    goalAllowed: true,
+    editingQueued: { state: "editing" },
+    selectedSkills: [{ name: "fai-ops", path: "/repo/skills/fai-ops/SKILL.md", _offset: 2 }],
+    quotedReferences: sampleQuote
+  });
+  assert.equal(queuedSpaceSkill.quoteConflictReason, "", "队列编辑前导空白 + Skill + /goal + 引用在按钮态同样不误拦");
+
+  // 失效 Skill（path === ""）：序列化剥离后暴露 /goal -> 按钮态与提交态一致拦截
+  const brokenSkillComposer = evalComposerState({
+    text: "/goal 说明",
+    backend: "codex",
+    goalAllowed: true,
+    selectedSkills: [{ name: "broken", path: "", _offset: 0 }],
+    quotedReferences: sampleQuote
+  });
+  assert.equal(brokenSkillComposer.effectivePrompt, "/goal 说明");
+  assert.match(brokenSkillComposer.quoteConflictReason, /目标模式暂不支持附带引用/, "失效 Skill 剥离后暴露 /goal 时按钮态必须同步拦截，杜绝按钮启用但提交拒发");
+
+  // 校验 session-send-controller.js 单源口径源码契约
+  assert.match(sendCtrlSrc, /resolveTypedGoalPrefix\(draft\.text,\s*\{\s*backend,\s*backendGoalReady:\s*goalAllowed,/);
+  assert.match(sendCtrlSrc, /if\s*\(\(goalMode && Array\.isArray\(draft\.quotes\) && draft\.quotes\.length\)\s*\|\|\s*\(quotes\.length && isGoalPrompt\(finalPrompt\)\)\)/);
+  assert.doesNotMatch(sendCtrlSrc, /parseGoalPrefix/, "session-send-controller.js 不再保留与后端分裂的二次 parseGoalPrefix 校验");
+  assert.doesNotMatch(queuedEditSrc, /hasLeadingSkillBeforeGoal/, "queued-edit.js 不再保留脆弱的 _offset === 0 判定");
+
+  // 3) handlePromptKeydown：精确区分引用冲突、纯锁定态与前置校验提示态
+  const silentSetSrc = extractRange(
+    composerSrc,
+    "const SILENT_KEY_BLOCKED_STATES = new Set([",
+    "\nexport function createSessionComposer("
+  );
+  const keydownFnSrc = extractRange(
+    composerSrc,
+    "  function handlePromptKeydown(event) {",
+    "\n  function handlePromptDrop("
+  );
+
+  const runKeydown = ({ blockedBy, quoteConflictReason = "", disabled = true, editingQueued = null, text = "你好" }) => {
+    const notices = [];
+    let sendCalls = 0;
+    let prevented = false;
+    const ctx = vm.createContext({
+      plainTextPasteUntil: 0,
+      attachments: { handleLocalPasteShortcut: () => {}, hasAttachments: () => false },
+      menuController: { handleSlashKeydown: () => false, closeSkillMenu: () => {} },
+      capabilities: { queuedEdit: true },
+      activePopup: null,
+      skillMenu: { hidden: true },
+      modelMenu: { hidden: true },
+      maybeEditLastQueuedMessageFromKeydown: () => false,
+      pane: { sendMessage: () => { sendCalls += 1; } },
+      prompt: { value: text, editHistory: { composing: false } },
+      state: { selectedSkills: [], quotedReferences: [], selectedGoal: null, blockedBy, quoteConflictReason },
+      sendBtn: { disabled, dataset: { action: "send" } },
+      currentSendShortcutMode: () => "enter",
+      isAndroidContainer: () => false,
+      isTouchOnlyShortcutEnvironment: () => false,
+      isAppleTouchShortcutPlatform: () => false,
+      resolveSendShortcutAction: () => "send",
+      promptPlainText: el => el.value,
+      composerPrompt: value => String(value || "").trim(),
+      activeEditingQueued: () => editingQueued,
+      notice: (msg, err) => notices.push({ msg, err })
+    });
+    vm.runInContext(`${silentSetSrc}\n${keydownFnSrc}`, ctx);
+    const handled = ctx.handlePromptKeydown({
+      key: "Enter",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      repeat: false,
+      preventDefault: () => { prevented = true; }
+    });
+    return { handled, prevented, notices, sendCalls };
+  };
+
+  // 纯锁定态：静默拦截，不弹 notice 也不调用 sendMessage
+  for (const lockedState of [
+    "offline", "read-only", "busy", "stopping", "delete",
+    "backend-disabled", "message-edit", "queue-edit-loading", "thread-not-loaded", "claude-models"
+  ]) {
+    const res = runKeydown({ blockedBy: lockedState });
+    assert.equal(res.handled, true);
+    assert.equal(res.prevented, true);
+    assert.equal(res.sendCalls, 0, `纯锁定态 ${lockedState} 不得调用 sendMessage`);
+    assert.equal(res.notices.length, 0, `纯锁定态 ${lockedState} 应保持静默不弹 notice`);
+  }
+
+  // 非队列编辑下的 empty 静默拦截；队列编辑下的 empty 放行交由 submitQueuedMessageEdit 弹提示
+  const normalEmpty = runKeydown({ blockedBy: "empty", editingQueued: null, text: "x" });
+  assert.equal(normalEmpty.sendCalls, 0, "非队列编辑 empty 态保持静默阻断");
+  assert.equal(normalEmpty.notices.length, 0);
+
+  const queuedEmpty = runKeydown({ blockedBy: "empty", editingQueued: { state: "editing" }, text: "" });
+  assert.equal(queuedEmpty.sendCalls, 1, "队列编辑 empty 态应放行调用 sendMessage 以弹出空内容提示");
+
+  // 引用冲突态（quotes-conflict 以及 goal + quoteConflictReason）：直接弹 notice 且绝不穿透调用 sendMessage
+  const quoteConflictMsg = "目标模式暂不支持附带引用，请先清空引用或取消目标模式。";
+  for (const conflictState of ["quotes-conflict", "goal"]) {
+    const res = runKeydown({ blockedBy: conflictState, quoteConflictReason: quoteConflictMsg });
+    assert.equal(res.sendCalls, 0, `${conflictState} 含引用冲突时绝不得穿透调用 sendMessage`);
+    assert.deepEqual(res.notices, [{ msg: quoteConflictMsg, err: true }]);
+  }
+
+  // 前置校验提示态：放行调用 sendMessage，由 sendSessionMessage / submitQueuedMessageEdit 内部前置校验弹 notice 且不穿透后端
+  for (const feedbackState of [
+    "goal", "project-required", "images-loading", "fast-saving", "permissions-saving",
+    "pending-receipt", "compaction-pending", "compaction-scope", "compaction-unknown",
+    "compaction-unsupported", "images-unsupported", "files-unsupported", "claude-running"
+  ]) {
+    const res = runKeydown({ blockedBy: feedbackState, quoteConflictReason: "" });
+    assert.equal(res.sendCalls, 1, `提示态 ${feedbackState} 应放行调用 sendMessage 恢复快捷键提示反馈`);
+    assert.equal(res.notices.length, 0, `提示态 ${feedbackState} 交由提交控制器统一弹 notice，不重复弹窗`);
+  }
+});
+
+test("[OPT-011 第 3 轮回归] 队列编辑 fast/permissions-saving 拦截、selectedGoal && !goalAllowed 对齐与 Antigravity Skill+/goal 序列化校验", async () => {
+  const [composerSrc, sendCtrlSrc, queuedEditSrc, rulesSrc, promptEditorSrc, goalStateSrc] = await Promise.all([
+    readFile(path.join(assetRoot, "features/composer/session-composer.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/session-send-controller.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/queue/queued-edit.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/composer-rules.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/composer/prompt-editor.js"), "utf8"),
+    readFile(path.join(assetRoot, "features/goal/state.js"), "utf8")
+  ]);
+  const extractRange = (src, startMarker, endMarker) => {
+    const start = src.indexOf(startMarker);
+    assert.ok(start >= 0, `未找到源码起点: ${startMarker}`);
+    const end = src.indexOf(endMarker, start);
+    assert.ok(end > start, `未找到源码终点: ${endMarker}`);
+    return src.slice(start, end);
+  };
+
+  const composerPromptFn = extractRange(
+    promptEditorSrc,
+    "export function composerPrompt(",
+    "\nexport function resizeEditorInput("
+  ).replace(/\bexport\s+/g, "");
+  const agyGoalControlFn = extractRange(
+    goalStateSrc,
+    "const antigravityGoalControlHint =",
+    "\nlet goalEditorBaseViewport ="
+  ).replace(/\bexport\s+/g, "");
+  const goalRulesSnippet = extractRange(
+    rulesSrc,
+    "export function parseGoalPrefix(",
+    "\nexport function resolveSessionSkillContext("
+  ).replace(/\bexport\s+/g, "");
+
+  // 1) Bug 1：队列编辑态 fast-saving / permissions-saving 按快捷键或调用 sendSessionMessage 必须弹 notice 且不穿透 submitQueuedMessageEdit / editQueued
+  const sendHeadSrc = extractRange(
+    sendCtrlSrc,
+    "  async function sendSessionMessage() {",
+    "\n    const timingNow = () =>"
+  ) + "\n    return 'continued-normal-send';\n  }";
+  const silentSetSrc = extractRange(
+    composerSrc,
+    "const SILENT_KEY_BLOCKED_STATES = new Set([",
+    "\nexport function createSessionComposer("
+  );
+  const keydownFnSrc = extractRange(
+    composerSrc,
+    "  function handlePromptKeydown(event) {",
+    "\n  function handlePromptDrop("
+  );
+
+  const runQueuedSavingGuard = async ({ fastWriting = false, permissionsSaving = false, triggerViaKeydown = false }) => {
+    const notices = [];
+    let submitQueuedCalls = 0;
+    let editQueuedApiCalls = 0;
+    const editingQueued = { state: "editing", threadId: "t-1", editId: "e-1", hydrating: false };
+    const blockedBy = permissionsSaving ? "permissions-saving" : (fastWriting ? "fast-saving" : "ready");
+    const sendCtx = vm.createContext({
+      creatingNow: () => false,
+      currentThreadId: () => "t-1",
+      activeThread: () => ({ id: "t-1", backend: "codex" }),
+      activePaneBackend: () => "codex",
+      activePaneInstanceId: () => "codex:local",
+      sessionInstanceEnabled: () => true,
+      threadDeletionLocked: () => false,
+      threadDeleted: () => false,
+      isFastWritingNow: () => fastWriting,
+      permissionsBtn: { dataset: { saving: permissionsSaving ? "true" : "false" } },
+      capabilities: { queuedEdit: true, allowEdit: true },
+      pane: { bindingEpoch: 1 },
+      getPaneEditingQueuedMessage: () => editingQueued,
+      editingQueuedMessage: editingQueued,
+      submitQueuedMessageEdit: async () => {
+        submitQueuedCalls += 1;
+        editQueuedApiCalls += 1;
+        return true;
+      },
+      isDisposed: () => false,
+      onSubmittedCleared: () => {},
+      editingMessage: null,
+      receiptActivityForThread: () => null,
+      isReadOnly: () => false,
+      state: { sending: false, stopping: false },
+      connected: true,
+      hasPendingReceipt: () => false,
+      attachments: { isLoading: () => false },
+      notice: (msg, err) => notices.push({ msg, err })
+    });
+    vm.runInContext(sendHeadSrc, sendCtx);
+
+    if (triggerViaKeydown) {
+      let pendingSendPromise = null;
+      const kdCtx = vm.createContext({
+        plainTextPasteUntil: 0,
+        attachments: { handleLocalPasteShortcut: () => {}, hasAttachments: () => false },
+        menuController: { handleSlashKeydown: () => false, closeSkillMenu: () => {} },
+        capabilities: { queuedEdit: true },
+        activePopup: null,
+        skillMenu: { hidden: true },
+        modelMenu: { hidden: true },
+        maybeEditLastQueuedMessageFromKeydown: () => false,
+        pane: { sendMessage: () => { pendingSendPromise = sendCtx.sendSessionMessage(); } },
+        prompt: { value: "修改排队内容", editHistory: { composing: false } },
+        state: { selectedSkills: [], quotedReferences: [], selectedGoal: null, blockedBy, quoteConflictReason: "" },
+        sendBtn: { disabled: blockedBy !== "ready", dataset: { action: "send" } },
+        currentSendShortcutMode: () => "enter",
+        isAndroidContainer: () => false,
+        isTouchOnlyShortcutEnvironment: () => false,
+        isAppleTouchShortcutPlatform: () => false,
+        resolveSendShortcutAction: () => "send",
+        promptPlainText: el => el.value,
+        composerPrompt: value => String(value || "").trim(),
+        activeEditingQueued: () => editingQueued,
+        notice: (msg, err) => notices.push({ msg, err })
+      });
+      vm.runInContext(`${silentSetSrc}\n${keydownFnSrc}`, kdCtx);
+      kdCtx.handlePromptKeydown({
+        key: "Enter", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false,
+        preventDefault() {}
+      });
+      if (pendingSendPromise) await pendingSendPromise;
+    } else {
+      await sendCtx.sendSessionMessage();
+    }
+    return { notices, submitQueuedCalls, editQueuedApiCalls };
+  };
+
+  for (const triggerViaKeydown of [false, true]) {
+    const fastBlocked = await runQueuedSavingGuard({ fastWriting: true, triggerViaKeydown });
+    assert.equal(fastBlocked.submitQueuedCalls, 0, `队列编辑 fast-saving (keydown=${triggerViaKeydown}) 绝不得调用 submitQueuedMessageEdit`);
+    assert.equal(fastBlocked.editQueuedApiCalls, 0);
+    assert.equal(fastBlocked.notices.length, 1);
+    assert.match(fastBlocked.notices[0].msg, /正在保存 Fast 设置/);
+
+    const permBlocked = await runQueuedSavingGuard({ permissionsSaving: true, triggerViaKeydown });
+    assert.equal(permBlocked.submitQueuedCalls, 0, `队列编辑 permissions-saving (keydown=${triggerViaKeydown}) 绝不得调用 submitQueuedMessageEdit`);
+    assert.equal(permBlocked.editQueuedApiCalls, 0);
+    assert.equal(permBlocked.notices.length, 1);
+    assert.match(permBlocked.notices[0].msg, /正在保存权限/);
+  }
+  const queuedReady = await runQueuedSavingGuard({ fastWriting: false, permissionsSaving: false, triggerViaKeydown: true });
+  assert.equal(queuedReady.submitQueuedCalls, 1, "非保存中队列编辑态应正常进入 submitQueuedMessageEdit");
+  assert.equal(queuedReady.notices.length, 0);
+
+  // 2) Bug 2：state.selectedGoal 非空但 !goalAllowed 时，session-composer.js 保持 goalMode === true、禁用按钮并提示 goalReason / quoteConflictReason
+  const composerGoalSnippet = extractRange(
+    composerSrc,
+    "    const typedGoal = resolveTypedGoalPrefix(text, {",
+    "\n    const unsupportedProjectless ="
+  );
+  const composerBlockedSnippet = extractRange(
+    composerSrc,
+    "    const blockedBy = !sessionTypeEnabled",
+    "\n    if (typeof composerTooltips !== \"undefined\")"
+  );
+  const evalSelectedGoalDisallowed = ({
+    text = "继续优化",
+    selectedGoal = "goal-draft-1",
+    goalAllowed = false,
+    editingQueued = null,
+    quotedReferences = [],
+    goalReasonValue = "当前会话不支持目标模式"
+  }) => {
+    const sendBtn = { disabled: false, title: "" };
+    const ctx = vm.createContext({
+      text,
+      backend: "codex",
+      goalAllowed,
+      editingQueued,
+      state: { selectedGoal, selectedSkills: [], quotedReferences },
+      attachments: { hasAttachments: () => false, isLoading: () => false },
+      antigravityUnsupportedGoalControl: () => "",
+      isGoalSlashPrompt,
+      commandSkillBackendFromPath: () => "",
+      sendController: {
+        goalComposerReason: () => goalReasonValue,
+        isFastWriting: () => false
+      },
+      sessionTypeEnabled: true,
+      action: "send",
+      editingMsg: null,
+      deleting: false,
+      busySending: false,
+      busyStopping: false,
+      permissionsBtn: null,
+      compactionSendReason: "",
+      compaction: null,
+      session: { device: { id: "dev-1" } },
+      connected: true,
+      scheduling: false,
+      claudeNativeQ: false,
+      active: false,
+      modelsLoadedAt: 1,
+      t: { id: "t-1" },
+      fixedThread: true,
+      currentThreadDisplay: () => null,
+      readOnly: false,
+      closed: false,
+      unsupportedImages: false,
+      unsupportedFiles: false,
+      unsupportedProjectless: false,
+      hasPendingReceipt: false,
+      hasSendableInput: true,
+      creating: false,
+      id: "t-1",
+      sendBtn
+    });
+    return vm.runInContext(
+      `${composerPromptFn}
+       ${goalRulesSnippet}
+       (() => {
+         ${composerGoalSnippet}
+         const activeQuoteConflict = quoteConflictReason;
+         sendBtn.title = goalMode ? (goalReason || "创建目标") : "发送消息";
+         ${composerBlockedSnippet}
+         return { typedGoal, goalMode, goalReason, quoteConflictReason, blockedBy, disabled: sendBtn.disabled, title: sendBtn.title };
+       })()`,
+      ctx
+    );
+  };
+
+  const restoredGoalNoQuotes = evalSelectedGoalDisallowed({
+    selectedGoal: "goal-draft-1",
+    goalAllowed: false,
+    quotedReferences: [],
+    goalReasonValue: "临时侧边会话不创建持续目标，请返回主会话设置"
+  });
+  assert.equal(restoredGoalNoQuotes.goalMode, true, "草稿恢复 state.selectedGoal 但 !goalAllowed 时必须保持 goalMode === true");
+  assert.equal(restoredGoalNoQuotes.goalReason, "临时侧边会话不创建持续目标，请返回主会话设置");
+  assert.equal(restoredGoalNoQuotes.blockedBy, "goal");
+  assert.equal(restoredGoalNoQuotes.disabled, true, "此时必须同步禁用发送按钮");
+  assert.equal(restoredGoalNoQuotes.title, "临时侧边会话不创建持续目标，请返回主会话设置");
+
+  const restoredGoalWithQuotes = evalSelectedGoalDisallowed({
+    selectedGoal: "goal-draft-1",
+    goalAllowed: false,
+    quotedReferences: [{ id: "q1", kind: "message", text: "引用内容" }],
+    goalReasonValue: ""
+  });
+  assert.equal(restoredGoalWithQuotes.goalMode, true);
+  assert.match(restoredGoalWithQuotes.quoteConflictReason, /目标模式暂不支持附带引用/);
+  assert.equal(restoredGoalWithQuotes.blockedBy, "quotes-conflict");
+  assert.equal(restoredGoalWithQuotes.disabled, true);
+  assert.equal(restoredGoalWithQuotes.title, restoredGoalWithQuotes.quoteConflictReason);
+
+  const typedGoalDisallowed = evalSelectedGoalDisallowed({
+    text: "/goal 手打目标",
+    selectedGoal: null,
+    goalAllowed: false,
+    quotedReferences: []
+  });
+  assert.equal(typedGoalDisallowed.typedGoal, null, "!goalAllowed 且无 selectedGoal 时 typedGoal 仍受 backendGoalReady 守卫为 null");
+  assert.equal(typedGoalDisallowed.goalMode, false);
+
+  // 3) Bug 3：Antigravity [Skill 芯片] + /goal 及 /goal clear 在普通发送与队列编辑均不被误拦；失效 path === "" Skill + /goal clear 仍正确拦截
+  const agySkill = { name: "fai-ops", command: "fai-ops", backend: "antigravity", path: "antigravity-skill:fai-ops", _offset: 0 };
+  const brokenSkill = { name: "broken", path: "", _offset: 0 };
+
+  // 3a) 普通发送路径（session-send-controller.js）
+  const normalSendAgySnippet = extractRange(
+    sendCtrlSrc,
+    "    syncSelectedSkillsFromPrompt(prompt);\n    let draft = draftSnapshot();",
+    "\n    const cmdCtx ="
+  );
+  const runNormalAgyGoalCheck = ({ text, skills = [], goalMode = null }) => {
+    const notices = [];
+    const ctx = vm.createContext({
+      prompt: {},
+      backend: "antigravity",
+      isAntigravity: () => true,
+      syncSelectedSkillsFromPrompt: () => {},
+      draftSnapshot: () => ({ text, skills, goalMode }),
+      commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
+        : String(p).startsWith("antigravity-skill:") ? "antigravity" : ""),
+      notice: (msg, err) => notices.push({ msg, err })
+    });
+    const passed = vm.runInContext(
+      `${composerPromptFn}
+       ${agyGoalControlFn}
+       (() => {
+         ${normalSendAgySnippet}
+         return true;
+       })()`,
+      ctx
+    );
+    return { passed: passed === true, notices };
+  };
+
+  assert.deepEqual(runNormalAgyGoalCheck({ text: "/goal", skills: [agySkill] }), { passed: true, notices: [] }, "AGY 普通发送 [Skill] + /goal 不得被误拦");
+  assert.deepEqual(runNormalAgyGoalCheck({ text: "/goal clear", skills: [agySkill] }), { passed: true, notices: [] }, "AGY 普通发送 [Skill] + /goal clear 不得被误拦");
+  assert.deepEqual(runNormalAgyGoalCheck({ text: "clear", skills: [agySkill], goalMode: "g-1" }), { passed: true, notices: [] }, "AGY 目标模式 [Skill] + clear 序列化为 /fai-ops clear 不得被误拦");
+  const normalBrokenGoalClear = runNormalAgyGoalCheck({ text: "/goal clear", skills: [brokenSkill] });
+  assert.equal(normalBrokenGoalClear.passed, false, "AGY 普通发送失效 Skill (path === '') + /goal clear 剥离后必须拦截");
+  assert.match(normalBrokenGoalClear.notices[0]?.msg || "", /Antigravity 仅支持 \/goal/);
+  const normalBrokenGoalModeClear = runNormalAgyGoalCheck({ text: "/goal clear", skills: [brokenSkill], goalMode: "g-1" });
+  assert.equal(normalBrokenGoalModeClear.passed, false, "AGY 目标模式失效 Skill + /goal clear 剥离后必须拦截");
+  assert.match(normalBrokenGoalModeClear.notices[0]?.msg || "", /Antigravity 仅支持 \/goal/);
+
+  // 3b) 队列编辑路径（queued-edit.js）
+  const submitQueuedSrc = extractRange(
+    queuedEditSrc,
+    "export async function submitQueuedMessageEdit(",
+    "\n  if (quotes.length && session.capabilities?.quotedReferences !== true)"
+  ).replace(/^export\s+/, "") + "\n  return { passed: true, prompt };\n}";
+  const runQueuedAgyGoalCheck = async ({ text, skills = [] }) => {
+    const notices = [];
+    const ctx = vm.createContext({
+      editingQueuedMessage: { state: "editing", threadId: "t-agy", hydrating: false },
+      busy: false,
+      stopping: false,
+      pending: null,
+      connected: true,
+      session: { capabilities: { quotedReferences: true } },
+      readMainSessionState: () => ({ selectedId: "t-agy", thread: { id: "t-agy", backend: "antigravity" } }),
+      threadReadOnly: () => false,
+      getMainPaneAttachments: () => ({ isLoading: () => false, hasAttachments: () => false }),
+      snapshotDraft: () => ({ text, skills, quotes: [] }),
+      isAntigravity: () => true,
+      commandSkillBackendFromPath: p => (String(p).startsWith("claude-skill:") ? "claude"
+        : String(p).startsWith("antigravity-skill:") ? "antigravity" : ""),
+      isGoalSlashPrompt,
+      notice: (msg, err) => notices.push({ msg, err })
+    });
+    vm.runInContext(
+      `${composerPromptFn}
+       ${agyGoalControlFn}
+       function composerInputContent(draft) {
+         return { prompt: composerPrompt(draft.text, draft.skills, false), quotes: draft.quotes || [] };
+       }
+       ${submitQueuedSrc}`,
+      ctx
+    );
+    const result = await ctx.submitQueuedMessageEdit(null);
+    return { result, notices };
+  };
+
+  const queuedAgySkillGoal = await runQueuedAgyGoalCheck({ text: "/goal", skills: [agySkill] });
+  assert.equal(queuedAgySkillGoal.result?.passed, true, "AGY 队列编辑 [Skill] + /goal 不得被误拦");
+  assert.equal(queuedAgySkillGoal.result?.prompt, "/fai-ops /goal");
+  assert.equal(queuedAgySkillGoal.notices.length, 0);
+
+  const queuedAgySkillGoalClear = await runQueuedAgyGoalCheck({ text: "/goal clear", skills: [agySkill] });
+  assert.equal(queuedAgySkillGoalClear.result?.passed, true, "AGY 队列编辑 [Skill] + /goal clear 不得被误拦");
+  assert.equal(queuedAgySkillGoalClear.result?.prompt, "/fai-ops /goal clear");
+  assert.equal(queuedAgySkillGoalClear.notices.length, 0);
+
+  const queuedAgyBrokenSkill = await runQueuedAgyGoalCheck({ text: "/goal clear", skills: [brokenSkill] });
+  assert.equal(queuedAgyBrokenSkill.result, undefined, "AGY 队列编辑失效 Skill (path === '') + /goal clear 剥离后必须拦截");
+  assert.match(queuedAgyBrokenSkill.notices[0]?.msg || "", /Antigravity 仅支持 \/goal/);
 });
 
 async function findChromiumExecutable() {

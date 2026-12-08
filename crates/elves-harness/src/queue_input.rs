@@ -207,7 +207,7 @@ pub(crate) fn edit_content(
             updated.as_object_mut().unwrap().remove("quotes");
         }
     } else {
-        // 严禁省略顶层 quotes 仅通过 composerDraft.quotes 写入引用（避免绕过顶层组装、斜杠命令拒绝与 128 KiB 校验）。
+        // 严禁省略顶层 quotes 仅通过 composerDraft.quotes 写入引用（避免绕过顶层组装、/goal 目标模式拒绝与 128 KiB 校验）。
         if crate::quote_refs::has_composer_draft_quotes(edit) {
             return Err(ApiError::new(
                 400,

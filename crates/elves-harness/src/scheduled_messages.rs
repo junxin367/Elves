@@ -467,7 +467,7 @@ impl ScheduledMessages {
         if let Some(quotes) = payload.get("quotes") {
             let parsed = super::quote_refs::parse_and_validate_quotes(quotes)?;
             if !parsed.is_empty() {
-                // 预检引用组装后不超 128 KiB 且不与斜杠命令冲突，避免定时到期才失败。
+                // 预检引用组装后不超 128 KiB 且不与 /goal 目标模式冲突，避免定时到期才失败。
                 let _ = super::quote_refs::assemble_message(prompt, parsed, None)?;
             }
         }

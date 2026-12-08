@@ -332,6 +332,40 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       const tag = isCode ? "code" : "span";
       return `<${tag} class="pending-file-reference" data-pending-file-path="${escapeHtml(reference.path)}"${reference.line ? ` data-pending-file-line="${reference.line}"` : ""}>${escapeHtml(rawText)}</${tag}>`;
     };
+    // 仅对未命中文件路径的纯文本片段处理 $skill / /skill，绝不在已生成的 <a>/<span> HTML 上二次跑正则，
+    // 防止 /a、/span、/app、/code 等命令名破坏标签闭合或属性值；同时单次扫描交替匹配两类技能防止后正则改写前正则的 <span>。
+    const renderPlainTextWithSkills = (rawSegment, precedingChar = "") => {
+      if (!rawSegment) return "";
+      if (!skillPattern && !slashSkillPattern) return escapeHtml(rawSegment);
+      const findEarliestSkill = (pattern, map, disallowedPrevRe, fromIndex) => {
+        if (!pattern) return null;
+        let searchFrom = fromIndex;
+        while (searchFrom < rawSegment.length) {
+          pattern.lastIndex = searchFrom;
+          const match = pattern.exec(rawSegment);
+          if (!match) return null;
+          const prefix = match[1];
+          const tokenStart = match.index + prefix.length;
+          const tokenEnd = match.index + match[0].length;
+          if (match.index === 0 && !prefix && precedingChar && disallowedPrevRe.test(precedingChar)) {
+            searchFrom = Math.max(tokenStart + 1, searchFrom + 1);
+            continue;
+          }
+          return { tokenStart, tokenEnd, html: skillPlaceholder(map.get(match[2])) };
+        }
+        return null;
+      };
+      let result = "", cursor = 0;
+      while (cursor < rawSegment.length) {
+        const nextSkill = findEarliestSkill(skillPattern, skillNames, /[\p{L}\p{N}_$]/u, cursor);
+        const nextSlash = findEarliestSkill(slashSkillPattern, slashSkillNames, /[\p{L}\p{N}_$\\/]/u, cursor);
+        const best = !nextSlash || (nextSkill && nextSkill.tokenStart <= nextSlash.tokenStart) ? nextSkill : nextSlash;
+        if (!best) break;
+        result += escapeHtml(rawSegment.slice(cursor, best.tokenStart)) + best.html;
+        cursor = best.tokenEnd;
+      }
+      return result + escapeHtml(rawSegment.slice(cursor));
+    };
     const renderPaths = text => {
       const pattern = /(?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*(?::[1-9]\d*(?::[1-9]\d*)?|#L[1-9]\d*(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)?/giu;
       let result = "", start = 0;
@@ -339,25 +373,17 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
         const candidate = match[0].replace(/[.,;!?]+$/u, "");
         const reference = localFileReference(candidate, false, fileDocument);
         if (!reference || match.index > 0 && /[\p{L}\p{N}_@:/\\.-]/u.test(text[match.index - 1])) continue;
-        result += escapeHtml(text.slice(start, match.index)) + implicitFileLink(reference, candidate, false);
+        result += renderPlainTextWithSkills(text.slice(start, match.index), start > 0 ? text[start - 1] : "")
+          + implicitFileLink(reference, candidate, false);
         start = match.index + candidate.length;
       }
-      return result + escapeHtml(text.slice(start));
+      return result + renderPlainTextWithSkills(text.slice(start), start > 0 ? text[start - 1] : "");
     };
     const renderText = renderer.text;
     renderer.text = function (token) {
       const html = renderText.call(this, token);
       if (linkDepth || token.type !== "text" || token.tokens) return html;
-      let linked = renderPaths(token.text);
-      if (skillPattern) {
-        linked = linked.replace(skillPattern, (_match, prefix, name) =>
-          `${prefix}${skillPlaceholder(skillNames.get(name))}`);
-      }
-      if (slashSkillPattern) {
-        linked = linked.replace(slashSkillPattern, (_match, prefix, name) =>
-          `${prefix}${skillPlaceholder(slashSkillNames.get(name))}`);
-      }
-      return linked;
+      return renderPaths(token.text);
     };
     const renderCodespan = renderer.codespan;
     renderer.codespan = function (token) {

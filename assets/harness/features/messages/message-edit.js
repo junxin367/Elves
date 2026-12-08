@@ -33,7 +33,7 @@ import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread } f
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { enrichTurnTranscriptEvents } from "../conversation/transcript-events.js";
 import {
-  extractEditableQuotesFromItem, isMentionOwnedByWorkspaceQuotes, serializeQuotesPayload
+  extractEditableQuotesFromItem, isGoalSlashPrompt, isMentionOwnedByWorkspaceQuotes, serializeQuotesPayload
 } from "../quotes/model.js";
 import { closeQuotePreviewPopover, renderComposerQuotesBar } from "../quotes/render.js";
 import { messageCopyText, messageEditText, textContent } from "./user-content.js";
@@ -704,7 +704,13 @@ export function updateMessageEditor({ followEnd = false } = {}) {
     }
     edit.quotesBar.remove?.();
   }
-  const sendDisabled = locked || unavailable || unsupportedModelSettings || (!edit.text.trim() && !hasQuotes);
+  // 用户要求（2026-12-08）：历史消息行内编辑同样拦截 `/goal` + 引用组合，禁用发送并在状态行给出明确提示；
+  // 同步核对：submitMessageEdit、session-composer.js、quotes/model.js 与 crates/elves-harness/src/quote_refs.rs。
+  const isGoalPrompt = value => (typeof isGoalSlashPrompt === "function"
+    ? isGoalSlashPrompt(value)
+    : /^\/goal(?=\s|$)/i.test(String(value ?? "").trimStart()));
+  const goalQuoteConflict = hasQuotes && isGoalPrompt(edit.text);
+  const sendDisabled = locked || unavailable || unsupportedModelSettings || goalQuoteConflict || (!edit.text.trim() && !hasQuotes);
   edit.form.setAttribute("aria-busy", String(locked));
   edit.input.readOnly = locked || unavailable;
   // 遵循 DESIGN.md 第 30/49 条：提交期间对编辑区发送按钮启用锁宽 loading 态，避免按钮尺寸跳动与重复提交。
@@ -717,7 +723,8 @@ export function updateMessageEditor({ followEnd = false } = {}) {
   const inProgress = submitting || !!pending;
   edit.status.classList?.toggle?.("error-text", !inProgress);
   edit.status.textContent = inProgress ? editProgressText(edit.progressStage) : edit.error
-    || (unsupportedModelSettings ? "当前服务版本不支持编辑消息时切换模型或思考深度，请更新程序后再发送。"
+    || (goalQuoteConflict ? "目标模式暂不支持附带引用，请先移除引用或取消目标前缀。"
+      : unsupportedModelSettings ? "当前服务版本不支持编辑消息时切换模型或思考深度，请更新程序后再发送。"
       : unavailable ? "会话状态已变化，暂不能重新发送。可取消后重新编辑。" : "");
   edit.status.hidden = !edit.status.textContent;
   // 用户要求（2026-12-02）：优先不回退工作区文件，但若对接引擎回退会连带回滚文件（如 Antigravity /rewind，
@@ -842,20 +849,22 @@ async function submitMessageEdit() {
   const prompt = edit.text.trim(), version = mainState.selectionVersion;
   const quotesPayload = typeof serializeQuotesPayload === "function" ? serializeQuotesPayload(edit.quotes || []) : [];
   if (!prompt && !quotesPayload.length) { notice("请输入修改后的消息"); return; }
+  const isGoalPrompt = value => (typeof isGoalSlashPrompt === "function"
+    ? isGoalSlashPrompt(value)
+    : /^\/goal(?=\s|$)/i.test(String(value ?? "").trimStart()));
+  if (quotesPayload.length && isGoalPrompt(prompt)) {
+    edit.error = "目标模式暂不支持附带引用，请先移除引用或取消目标前缀。";
+    updateMessageEditor();
+    return;
+  }
   if (quotesPayload.length && session?.capabilities?.quotedReferences !== true) {
     edit.error = "当前运行的服务尚不支持编辑包含引用的消息，请更新程序后再发送。";
     updateMessageEditor();
     return;
   }
-  // 用户拍板 OPT-011（第 8 项）：斜杠命令首期禁止携带引用。
-  if (quotesPayload.length && prompt.startsWith("/")) {
-    edit.error = "斜杠命令暂不支持附带引用，请先移除引用或取消命令前缀。";
-    updateMessageEditor();
-    return;
-  }
   const agyGoalControlError = antigravityThreadId(edit.threadId)
     && typeof antigravityUnsupportedGoalControl === "function"
-    ? antigravityUnsupportedGoalControl(prompt) : "";
+    ? antigravityUnsupportedGoalControl(prompt, { backend: "antigravity" }) : "";
   if (agyGoalControlError) {
     edit.error = agyGoalControlError;
     updateMessageEditor();

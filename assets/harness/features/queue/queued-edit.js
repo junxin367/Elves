@@ -30,7 +30,7 @@ import { pending, reportMutationError, validQueuedImageSources } from "../conver
 import { antigravityUnsupportedGoalControl } from "../goal/composer.js";
 import { setSelectedGoal } from "../goal/state.js";
 import { editingMessage } from "../messages/message-edit.js";
-import { sameQuotesList } from "../quotes/model.js";
+import { isGoalSlashPrompt, sameQuotesList } from "../quotes/model.js";
 import { confirmedSendDisplayFor } from "./sent-display.js";
 import {
   editingQueuedMessage, editingQueuedPanesForEdit, getPaneEditingQueuedMessage, queueMessageQuotes,
@@ -664,25 +664,31 @@ export async function submitQueuedMessageEdit(pane = null) {
   const draft = isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft();
   const content = composerInputContent(draft, { queueEdit: true, attachments: att });
   const { prompt } = content;
+  const threadObj = activeThread();
+  const backend = threadObj?.backend || "";
   const agyGoalControlError = typeof antigravityUnsupportedGoalControl === "function"
-    ? antigravityUnsupportedGoalControl(draft.text) : "";
+    ? antigravityUnsupportedGoalControl(prompt, { backend }) : "";
   if (agyGoalControlError) { notice(agyGoalControlError, true); return; }
   if (att?.isLoading?.() === true) { notice("附件正在读取，请稍后发送"); return; }
   const quotes = Array.isArray(content.quotes) ? content.quotes : [];
-  if (quotes.length && session.capabilities?.quotedReferences !== true) {
-    notice("当前运行的服务尚不支持携带引用编辑，请更新程序后再发送；引用已保留。", true);
+  // 用户要求（2026-12-08）：队列编辑无 goalMode 剥离路径，发往后端即序列化后的 prompt，
+  // 统一仅基于最终载荷 prompt 经 isGoalSlashPrompt 判定 `/goal` + 引用互斥，避免前导空白 + Skill + `/goal` 被误拦。
+  // 同步核对：session-composer.js（quoteConflictReason）、session-send-controller.js、message-edit.js、quotes/model.js、crates/elves-harness/src/quote_refs.rs。
+  const isGoalPrompt = value => (typeof isGoalSlashPrompt === "function"
+    ? isGoalSlashPrompt(value)
+    : /^\/goal(?=\s|$)/i.test(String(value ?? "").trimStart()));
+  if (quotes.length && isGoalPrompt(prompt)) {
+    notice("目标模式暂不支持附带引用，请先清空引用或取消目标模式。", true);
     return;
   }
-  if (quotes.length && prompt.startsWith("/")) {
-    notice("斜杠命令暂不支持附带引用，请先清空引用或取消命令前缀。", true);
+  if (quotes.length && session.capabilities?.quotedReferences !== true) {
+    notice("当前运行的服务尚不支持携带引用编辑，请更新程序后再发送；引用已保留。", true);
     return;
   }
   if (!prompt && !(att?.hasAttachments?.() === true) && !quotes.length) {
     notice("请输入消息、引用或保留至少一张图片", true);
     return;
   }
-  const threadObj = activeThread();
-  const backend = threadObj?.backend || "";
   const images = edit.imageEditing ? content.images : [];
   const files = content.files;
   if (images.some(image => image.staged) && session.capabilities?.unifiedStagedInputs !== true

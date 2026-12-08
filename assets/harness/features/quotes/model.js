@@ -15,6 +15,22 @@ const VALID_ROLES = new Set(["assistant", "user", "tool", "thinking", "error"]);
 const VALID_SECTIONS = new Set(["staged", "unstaged", "untracked"]);
 const PATH_BLOCK_PREFIX = "\n\n附加的本地文件和文件夹：\n";
 
+// 用户要求（2026-12-08）：去除“斜杠命令暂不支持附带引用”限制与提示，使用技能及其他句首 `/` 指令均可正常附带引用，
+// 仅目标模式（`/goal`）仍与引用互斥。句首 `/` 指令发送与复制时保持「指令与提问在前、引用在后」以保留原生 CLI 句首触发。
+// 同步核对：crates/elves-harness/src/quote_refs.rs（is_leading_slash_skill_prompt / is_goal_slash_prompt）。
+export function isGoalSlashPrompt(promptText) {
+  const trimmed = String(promptText ?? "").trimStart();
+  return /^\/goal(?=\s|$)/i.test(trimmed);
+}
+
+export function isLeadingSlashSkillPrompt(promptText) {
+  const trimmed = String(promptText ?? "").trimStart();
+  if (!trimmed.startsWith("/")) return false;
+  const match = trimmed.match(/^\/([^\s]+)/);
+  if (!match) return false;
+  return match[1].toLowerCase() !== "goal";
+}
+
 export function normalizeQuoteNewlines(text) {
   return String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
@@ -350,7 +366,11 @@ export function formatQuotesForCopy(quotes, promptText = "") {
     .map(formatQuoteBlockMarkdown)
     .filter(Boolean);
   const cleanPrompt = normalizeQuoteNewlines(promptText).trim();
-  if (cleanPrompt) blocks.push(cleanPrompt);
+  if (cleanPrompt) {
+    // 与后端 quote_refs::assemble_message 保持同构：句首 `/skill` 置前以保留原生命令触发位置，其余消息保持引用在前、提问在后。
+    if (isLeadingSlashSkillPrompt(cleanPrompt)) return [cleanPrompt, ...blocks].join("\n\n");
+    blocks.push(cleanPrompt);
+  }
   return blocks.join("\n\n");
 }
 
@@ -402,7 +422,22 @@ export function extractEditableQuotesFromItem(item, rawItemText = "") {
   const refs = Array.isArray(item?.quotedReferences) ? item.quotedReferences : [];
   if (!refs.length) return [];
   const body = normalizeQuoteNewlines(stripTrailingInputFiles(rawItemText)).trim();
-  const lines = body ? body.split("\n") : [];
+  let lines = body ? body.split("\n") : [];
+  // 兼容 Claude 裸技能落盘重读时的单空格规整（`/fai-ops\n\n> [AI] ...` -> `/fai-ops > [AI] ...`），
+  // 当 lineRange 超出当前行数且正文以 `/<skill> ` 开头时还原双换行再按行号无损切片。
+  const maxEnd = refs.reduce((max, ref) => (Array.isArray(ref?.lineRange) && Number.isInteger(ref.lineRange[1])
+    ? Math.max(max, ref.lineRange[1]) : max), 0);
+  if (maxEnd > lines.length && body.startsWith("/")) {
+    const spaceIdx = body.indexOf(" ");
+    if (spaceIdx > 1) {
+      const head = body.slice(0, spaceIdx);
+      const rest = body.slice(spaceIdx + 1).trimStart();
+      if (!head.includes("\n") && isLeadingSlashSkillPrompt(head) && rest) {
+        const expandedLines = `${head}\n\n${rest}`.split("\n");
+        if (expandedLines.length >= maxEnd) lines = expandedLines;
+      }
+    }
+  }
   const restored = [];
   for (const ref of refs) {
     if (!ref || typeof ref !== "object") continue;
