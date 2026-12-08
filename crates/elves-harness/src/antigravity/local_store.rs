@@ -176,8 +176,10 @@ pub(crate) struct LocalOccupancyHit {
     pub(crate) os_error: Option<i32>,
 }
 
-/// 同一进程内对相同文件路径串行化 Windows `share_mode(0)` 占用探测，
-/// 防止并行 `/api/read/thread`、`/api/read/history`、`/api/read/sidebar` 与删除预检互相撞锁产生假阳性。
+/// 同一进程内对相同文件路径串行化 Windows `share_mode(0)` 占用探测与 Restart Manager `RmGetList` 句柄反查：
+/// 1) 防止并行 `/api/read/thread`、`/api/read/history`、`/api/read/sidebar` 与写路径/删除预检 `share_mode(0)` 互相撞锁；
+/// 2) 防止多线程并发调用 `RmGetList` 时，Restart Manager 内部临时打开的目标文件句柄被同进程另一条线程枚举为自身 PID，
+///    导致自家共享宿主 PID 豁免校验 Fail-Closed 误报外部占用。
 pub(crate) fn local_occupancy_stripe_for_path(path: &Path) -> &'static std::sync::Mutex<()> {
     use std::hash::{Hash, Hasher};
     use std::sync::{Mutex, OnceLock};
@@ -218,9 +220,19 @@ fn strip_extended_prefix_for_rm(path: &Path) -> String {
 ///
 /// 适用场景（共享 `agy acp` 进程池）：Windows 上 `agy.exe` 在 `session/close` 后仍保留 `<id>.db` 的 SQLite 句柄直至进程退出；
 /// 本函数用于精确区分“只有自家已 `session/close` 的共享宿主握着残留句柄”与“外部终端/IDE 也同时打开着该会话”。
+/// 同进程内按路径分片锁串行化调用，防止并发 `RmGetList` 临时打开的内部句柄互映自身 PID 引发误报。
 /// API 调用失败时返回 `Err(win32_error)`，上层必须按 Fail-Closed 视为被占用，绝不放行。
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn windows_file_holder_pids(path: &Path) -> Result<Vec<u32>, u32> {
+    let _stripe_guard = local_occupancy_stripe_for_path(path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    windows_file_holder_pids_unlocked(path)
+}
+
+#[cfg(windows)]
+fn windows_file_holder_pids_unlocked(path: &Path) -> Result<Vec<u32>, u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::ERROR_MORE_DATA;
     use windows::Win32::System::RestartManager::{
@@ -298,11 +310,8 @@ pub(crate) fn windows_file_holder_pids(path: &Path) -> Result<Vec<u32>, u32> {
 }
 
 #[cfg(windows)]
-fn probe_windows_db_handle_once(db_path: &Path) -> Option<LocalOccupancyHit> {
+fn probe_windows_db_handle_once_unlocked(db_path: &Path) -> Option<LocalOccupancyHit> {
     use std::os::windows::fs::OpenOptionsExt;
-    let _stripe_guard = local_occupancy_stripe_for_path(db_path)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     match std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -320,13 +329,13 @@ fn probe_windows_db_handle_once(db_path: &Path) -> Option<LocalOccupancyHit> {
     }
 }
 
-/// 对命中的 Windows `.db` 共享冲突做 PID 级豁免复核：
+/// 对命中的 Windows `.db` 共享冲突做 PID 级豁免复核（调用方必须已持有 `local_occupancy_stripe_for_path(db_path)`）：
 /// - 仅当 `exempt_pids` 非空、`RmGetList` 返回非空 PID 列表且全部 PID 均属于 `exempt_pids` 时直接放行；
-/// - 若 `RmGetList` 返回空列表（例如 `Draining` 共享宿主在两次调用之间刚完成退场释放句柄），立即复核一次
+/// - 若 `RmGetList` 返回空列表（例如 `Draining` 共享宿主在两次调用之间刚完成退场释放句柄），立即在同锁内复核一次
 ///   `share_mode(0)` 独占探测：已可打开则放行，仍报 32/33 则维持 `Some(hit)`（严格 Fail-Closed）；
 /// - 任何外部 PID 或 API 失败均保持 `Some(hit)`（严格 Fail-Closed）。
 #[cfg(windows)]
-fn filter_windows_db_hit_with_exempt(
+fn filter_windows_db_hit_with_exempt_unlocked(
     db_path: &Path,
     hit: LocalOccupancyHit,
     exempt_pids: &[u32],
@@ -334,15 +343,29 @@ fn filter_windows_db_hit_with_exempt(
     if exempt_pids.is_empty() || hit.kind != LocalOccupancyKind::DbHandle {
         return Some(hit);
     }
-    match windows_file_holder_pids(db_path) {
+    match windows_file_holder_pids_unlocked(db_path) {
         Ok(holders)
             if !holders.is_empty() && holders.iter().all(|pid| exempt_pids.contains(pid)) =>
         {
             None
         }
-        Ok(holders) if holders.is_empty() => probe_windows_db_handle_once(db_path),
+        Ok(holders) if holders.is_empty() => probe_windows_db_handle_once_unlocked(db_path),
         _ => Some(hit),
     }
+}
+
+/// 在同一把路径分片锁内原子执行 Windows `share_mode(0)` 句柄探测与 `RmGetList` PID 级豁免复核，
+/// 彻底消除同进程多线程并发 `RmGetList` 互映自身 PID 或 `RmGetList` 与 `share_mode(0)` 互相撞锁的误报。
+#[cfg(windows)]
+fn probe_windows_db_handle_with_exempt(
+    db_path: &Path,
+    exempt_pids: &[u32],
+) -> Option<LocalOccupancyHit> {
+    let _stripe_guard = local_occupancy_stripe_for_path(db_path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let hit = probe_windows_db_handle_once_unlocked(db_path)?;
+    filter_windows_db_hit_with_exempt_unlocked(db_path, hit, exempt_pids)
 }
 
 /// 严格路径校验：仅目标或中间目录不存在（`NotFound`）时返回 `Ok(None)`；
@@ -388,11 +411,8 @@ fn safe_descendant_path_strict(
 }
 
 #[cfg(windows)]
-fn probe_windows_db_handle_strict(db_path: &Path) -> Result<Option<LocalOccupancyHit>, String> {
+fn probe_windows_db_handle_strict_unlocked(db_path: &Path) -> Result<Option<LocalOccupancyHit>, String> {
     use std::os::windows::fs::OpenOptionsExt;
-    let _stripe_guard = local_occupancy_stripe_for_path(db_path)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     match std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -611,8 +631,11 @@ pub(crate) fn probe_windows_session_db_holders(
                 if !meta.is_file() {
                     return Err("原生对话路径不是普通文件".into());
                 }
-                if probe_windows_db_handle_strict(&db_path)?.is_some() {
-                    let holders = windows_file_holder_pids(&db_path)
+                let _stripe_guard = local_occupancy_stripe_for_path(&db_path)
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if probe_windows_db_handle_strict_unlocked(&db_path)?.is_some() {
+                    let holders = windows_file_holder_pids_unlocked(&db_path)
                         .map_err(|code| format!("RmGetList 失败（Win32={code}）"))?;
                     if holders.is_empty() {
                         return Err("文件被占用但无法确认持有进程 PID".into());
@@ -700,8 +723,7 @@ fn probe_windows_non_exempt_db_conflicts(
             if let Some((db_path, meta)) =
                 safe_descendant_path(gemini_root, &[dir, "conversations", &file_name])
                 && meta.is_file()
-                && let Some(hit) = probe_windows_db_handle_once(&db_path)
-                && let Some(filtered) = filter_windows_db_hit_with_exempt(&db_path, hit, exempt_pids)
+                && let Some(filtered) = probe_windows_db_handle_with_exempt(&db_path, exempt_pids)
             {
                 hits.push((db_path, filtered));
             }
@@ -742,12 +764,10 @@ pub(crate) fn probe_local_session_occupancy_with_exempt_pids(
         if !confirm_transient_db {
             return Some(conflicts[0].1);
         }
-        // 分片锁已在 probe_windows_db_handle_once 返回时释放，休眠 60ms 期间绝不阻塞同桶无关会话。
+        // 分片锁已在 probe_windows_db_handle_with_exempt 返回时释放，休眠 60ms 期间绝不阻塞同桶无关会话。
         std::thread::sleep(std::time::Duration::from_millis(60));
         for (path, _) in conflicts {
-            if let Some(recheck) = probe_windows_db_handle_once(&path)
-                && let Some(filtered) = filter_windows_db_hit_with_exempt(&path, recheck, exempt_pids)
-            {
+            if let Some(filtered) = probe_windows_db_handle_with_exempt(&path, exempt_pids) {
                 return Some(filtered);
             }
         }
@@ -826,9 +846,7 @@ pub(crate) fn local_session_occupancy_detailed_with_exempt(
                 .unwrap_or(&[]);
             let mut confirmed = None;
             for path in paths {
-                if let Some(hit) = probe_windows_db_handle_once(&path)
-                    && let Some(filtered) = filter_windows_db_hit_with_exempt(&path, hit, exempt)
-                {
+                if let Some(filtered) = probe_windows_db_handle_with_exempt(&path, exempt) {
                     confirmed = Some(filtered);
                     break;
                 }
@@ -5368,6 +5386,75 @@ mod tests {
         drop(lock_holder);
         drop(db_holder);
         assert_eq!(probe_windows_session_db_holders(&gemini, nid).unwrap(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_concurrent_pid_exempt_probe_never_reports_self_pid_as_external_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join(".gemini");
+        let convs = gemini.join("antigravity-cli").join("conversations");
+        std::fs::create_dir_all(&convs).unwrap();
+
+        let nid = "22222222-3333-4444-8555-666666666666";
+        let db_path = convs.join(format!("{nid}.db"));
+        std::fs::write(&db_path, b"sqlite-placeholder").unwrap();
+
+        // 用真实外部子进程模拟自家已 session/close 但尚未退出的共享宿主，排除用 self_pid 模拟时掩盖自身 PID 泄漏的盲区。
+        let mut host_proc = crate::process::hidden_command("node");
+        host_proc
+            .args([
+                "-e",
+                "const fs=require('fs'); const fd=fs.openSync(process.argv[1],'r+'); console.log('READY'); setTimeout(()=>{fs.closeSync(fd);}, 20000);",
+                db_path.to_str().unwrap(),
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        let mut child = host_proc.spawn().unwrap();
+        {
+            use std::io::{BufRead, BufReader};
+            let mut line = String::new();
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            let _ = reader.read_line(&mut line);
+            assert!(line.contains("READY"));
+        }
+        let host_pid = child.id();
+        let self_pid = std::process::id();
+
+        let worker_count = 4usize;
+        let barrier = std::sync::Barrier::new(worker_count);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(s.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..2 {
+                        let holders = windows_file_holder_pids(&db_path).unwrap();
+                        assert!(
+                            !holders.contains(&self_pid),
+                            "并发 RmGetList 绝不能将当前进程 PID={self_pid} 枚举为文件持有者，实际 {holders:?}"
+                        );
+                        assert_eq!(holders, vec![host_pid]);
+                        assert_eq!(
+                            probe_local_session_occupancy_with_exempt_pids(
+                                &gemini,
+                                nid,
+                                false,
+                                &[host_pid],
+                            ),
+                            None,
+                            "并发探测自家已豁免共享宿主握持的 .db 时绝不能误报外部占用"
+                        );
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

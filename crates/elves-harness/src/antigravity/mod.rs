@@ -12979,6 +12979,15 @@ impl Antigravity {
                     .await?;
                 self.ensure_maintenance_unoccupied(None, &c.config, &c.native_id, "目标会话")
                     .await?;
+                // 贯穿 `/rewind`、历史落盘、广播 `remote/threadReverted` 直至新 ACP 宿主接管入表期间持续持有本会话托管租约，
+                // 消除 `rewind_lease` 释放与 `ensure_runtime_inner` 之间的无租约空窗，避免桌面端等并发 `detail`/`history`/`sidebar`
+                // 在重连瞬间落盘探测旧 `Draining` 宿主残留句柄。
+                let edit_lease = self.acquire_owned_session_lease(
+                    &c.config.instance_id(),
+                    &c.native_id,
+                    Some(id),
+                    "edit_rewind",
+                );
 
                 let before_transcript_len = self.probe_transcript_file_len(&c).await;
                 // 用户要求（2026-12-03）优化 Antigravity 历史编辑响应速度：
@@ -13088,6 +13097,8 @@ impl Antigravity {
                         let (rt, _) = self
                             .ensure_runtime_inner(&c, false, prewarmed, true)
                             .await?;
+                        // 新 ACP 运行时已完成 `mount.install` 入表 `self.runtimes`，此时无缝交棒并释放编辑过渡租约。
+                        drop(edit_lease);
                         if let Err(err) = Self::apply_acp_options(&rt, &mut c, &edited_payload).await {
                             if acp::is_session_not_found(&err) {
                                 self.evict_stale_runtime_on_missing_session(id, &rt).await;
@@ -13144,6 +13155,8 @@ impl Antigravity {
                             return Err(err);
                         }
                         self.subagent_discovery_cache.lock().await.remove(id);
+                        // 旧 native_id 已清空并移入 superseded_native_ids，后续将创建全新原生会话，释放旧 native_id 的编辑过渡租约。
+                        drop(edit_lease);
                         self.publish(json!({
                             "method": "remote/threadReverted",
                             "params": { "threadId": id }
