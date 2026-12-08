@@ -371,18 +371,12 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
     popup.style.left = `${Math.max(left + 8, Math.min(box.right - menuWidth, left + width - menuWidth - 8))}px`;
     popup.style.top = `${upward ? Math.max(top + 8, box.top - menuHeight - 6) : box.bottom + 6}px`;
   }
-  function decorateMenu() {
-    if (!ownsPopup()) return;
-    for (const option of activePopup.list.querySelectorAll("button[data-value]")) {
-      if (!applicationIds.has(option.dataset.value)) continue;
-      const target = loaded?.targets.find(value => value.target === option.dataset.value);
-      option.prepend(applicationIcon(target || option.dataset.value));
-    }
-    fitMenu();
-  }
   function menuOptions(context, result) {
+    // 用户要求顶部 Open in 下拉菜单图标按公共菜单规范使用 1em（随字号缩放），
+    // 与右键“打开方式”子菜单一致通过 renderIcon 交给 ui/menu-parts.js 附加 .menu-icon，不得手工 prepend 绕过。
     return result.targets.length
       ? result.targets.map(target => ({ value: target.target, label: target.label,
+        iconKey: target.icon || "", renderIcon: () => applicationIcon(target),
         action: () => activate(target, context) }))
       : [{ label: "未检测到可用应用", disabled: true }];
   }
@@ -395,12 +389,11 @@ export function mountWorkspaceOpenIn({ anchor, beforeOpen = () => {} }) {
     arrow.menuOptions = loaded?.key === context.key ? menuOptions(context, loaded)
       : [{ label: "正在加载可用应用…", disabled: true }];
     openPopup(arrow);
-    decorateMenu();
     try {
       const result = await readTargets(context, true);
       if (!owns(context) || !ownsPopup()) return;
       arrow.menuOptions = menuOptions(context, result);
-      renderPopup(); decorateMenu();
+      renderPopup(); fitMenu();
       const first = activePopup.list.querySelector("button:not(:disabled)");
       if (document.activeElement === arrow || !activePopup.node.contains(document.activeElement)) first?.focus();
     } catch (error) {
@@ -616,7 +609,7 @@ function createWorkspaceOpenInMenu(context, current) {
     }
   };
   const buildChoices = result => (result.targets.length ? result.targets.map(target => ({
-    value: target.target, label: target.label, renderIcon: () => applicationIcon(target),
+    value: target.target, label: target.label, iconKey: target.icon || "", renderIcon: () => applicationIcon(target),
     action: () => activate(target)
   })) : [{ label: "未检测到可用应用", disabled: true }]);
   return { disabled: !context, submenuKey: context?.key, submenuWidth: 178, openTarget: activate,

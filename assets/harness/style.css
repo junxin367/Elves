@@ -2702,14 +2702,15 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .workspace-open-in-arrow>.ui-icon{width:10px;height:10px;transition:transform .12s ease}
 .workspace-open-in-arrow>.ui-icon svg{stroke-width:2.24}
 .workspace-open-in-arrow[aria-expanded=true]>.ui-icon{transform:rotate(180deg)}
-.workspace-open-in-primary>.workspace-open-in-app-icon{width:14px;height:14px}
-.workspace-open-in-app-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:18px;height:18px}
+/* 顶部主按钮维持专用 14px 图标规格（含文字兜底字号）；下拉菜单与右键菜单图标统一经 .ui-menu .menu-icon 按所属文字 1em 缩放，不得写死 18px。 */
+.workspace-open-in-primary>.workspace-open-in-app-icon{width:14px;height:14px;font-size:14px}
+.workspace-open-in-app-icon{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:1em;height:1em;line-height:1}
 .workspace-open-in-app-icon>svg,.workspace-open-in-app-icon>img{display:block;width:100%;height:100%}
 .workspace-open-in-app-icon>img{object-fit:contain}
 .workspace-open-in-app-icon>.ui-icon{width:100%;height:100%}
 .workspace-open-in-vscode{color:#23a8f2}
 .workspace-open-in-visualStudio{color:#b587e6}
-.workspace-open-in-sublimeText{color:#f8a13d;font:800 19px/1 "Segoe UI",sans-serif}
+.workspace-open-in-sublimeText{color:#f8a13d;font-family:"Segoe UI",sans-serif;font-weight:800;font-size:1em;line-height:1}
 .workspace-open-in-githubDesktop{color:light-dark(#7650a1,#c6b0ef)}
 .workspace-open-in-fileManager{color:light-dark(#b77c13,#efc15c)}
 .workspace-open-in-gitBash{color:#ee7054}

@@ -8221,7 +8221,7 @@ function workspaceOpenInPositionHarness() {
     workspaceOpenInSource.slice(mountStart, mountEnd).replace(/^export /, "")
       + "\n  return { group, arrow };\n}\n"
       + workspaceOpenInSource.slice(workspaceOpenInSource.indexOf("  function fitMenu("),
-        workspaceOpenInSource.indexOf("  function decorateMenu("))
+        workspaceOpenInSource.indexOf("  function menuOptions("))
       + popupSource.slice(popupSource.indexOf("export function fitPopup(")).replace(/^export /, ""), context);
   const controls = context.mountWorkspaceOpenIn({ anchor: { before() {} } });
   context.group = controls.group; context.group.hidden = false;
@@ -8271,6 +8271,83 @@ test("未注册专用定位的普通菜单继续使用 65% 分界和原有垂直
     assert.equal(popup.style.left, `${expectedLeft}px`);
     assert.equal(popup.style.top, "52px", "普通菜单继续保持 4px 垂直间隔");
   }
+});
+
+test("顶部 Open in 下拉菜单图标走公共 renderIcon 附加 menu-icon 按 1em 缩放，顶部主按钮保留 14px", async () => {
+  const styleText = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.doesNotMatch(workspaceOpenInSource, /function decorateMenu\(/, "顶部 Open in 不得绕过公共菜单手工 prepend 图标");
+  assert.match(styleText, /\.workspace-open-in-primary>\.workspace-open-in-app-icon\{width:14px;height:14px;font-size:14px\}/);
+  assert.match(styleText, /\.workspace-open-in-app-icon\{[^}]*width:1em;height:1em/);
+  assert.doesNotMatch(styleText, /\.workspace-open-in-app-icon\{[^}]*18px/);
+  assert.match(styleText, /\.workspace-open-in-sublimeText\{[^}]*font-size:1em/);
+  assert.doesNotMatch(styleText, /\.workspace-open-in-sublimeText\{[^}]*19px/);
+
+  const makeNode = (tag, className = "", textContent = "") => {
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    const node = {
+      tag, className, textContent, children: [], attrs: {},
+      classList: {
+        add(...names) { for (const name of names) classes.add(name); node.className = [...classes].join(" "); },
+        contains(name) { return classes.has(name); },
+      },
+      append(...children) { this.children.push(...children); },
+      addEventListener() {},
+      setAttribute(key, value) { this.attrs[key] = value; },
+      removeAttribute(key) { delete this.attrs[key]; },
+    };
+    return node;
+  };
+  const element = (tag, className = "", textContent = "") => makeNode(tag, className, textContent);
+  const button = (text, label, onclick, className = "") => {
+    const node = makeNode("button", className, text);
+    node.onclick = onclick;
+    node.setAttribute("aria-label", label);
+    return node;
+  };
+  const menuPartsSource = await readFile(new URL("../assets/harness/ui/menu-parts.js", import.meta.url), "utf8");
+  const menuFnStart = workspaceOpenInSource.indexOf("  function menuOptions(");
+  const menuFnEnd = workspaceOpenInSource.indexOf("\n  async function showMenu(", menuFnStart);
+  const iconPng = "data:image/png;base64,iVBORw0KGgo=";
+  const ctx = rawVm.createContext({
+    Set, Object, Array, String, Number, Boolean,
+    element, button,
+    icon: name => makeNode("span", `ui-icon ${name}`),
+    session: { transport: "desktop", capabilities: { workspaceOpenIn: true } },
+    activate() {},
+  });
+  rawVm.runInContext(
+    menuPartsSource
+      .replace(/^import .*$/gm, "")
+      .replace(/^export /gm, "")
+      + "\n"
+      + workspaceOpenInSource.slice(
+        workspaceOpenInSource.indexOf("const CLI_ICON_BY_TARGET ="),
+        workspaceOpenInSource.indexOf("function normalizeTargets(")
+      ).replace(/^export /gm, "")
+      + "\n"
+      + workspaceOpenInSource.slice(
+        workspaceOpenInSource.indexOf("function nativeIconData("),
+        workspaceOpenInSource.indexOf("function preferenceKey(")
+      )
+      + "\n"
+      + workspaceOpenInSource.slice(menuFnStart, menuFnEnd),
+    ctx
+  );
+  const options = ctx.menuOptions({ threadId: "t1" }, {
+    targets: [
+      { target: "vscode", label: "VS Code", icon: iconPng },
+      { target: "sublimeText", label: "Sublime Text" },
+    ]
+  });
+  assert.equal(options.length, 2);
+  assert.equal(options[0].iconKey, iconPng);
+  assert.equal(options[1].iconKey, "");
+  assert.equal(typeof options[0].renderIcon, "function");
+  const itemNode = ctx.createMenuItem(options[0]);
+  const renderedIcon = itemNode.children[0];
+  assert.equal(renderedIcon.classList.contains("workspace-open-in-app-icon"), true);
+  assert.equal(renderedIcon.classList.contains("menu-icon"), true, "公共 createMenuItem 须自动附加 menu-icon 以命中 1em 规范");
+  assert.equal(renderedIcon.children[0]?.src, iconPng);
 });
 
 function sessionMenuPositionHarness({ width = 1200, height = 800, related = false } = {}) {
@@ -54913,3 +54990,4 @@ test("工作区与独立文件预览页统一禁用普通 F5 及其他 F5 组合
   assert.match(desktopRsSrc, /fn should_block_f5_accelerator\([\s\S]*VK_F5 as u32[\s\S]*!\(ctrl && !shift && !alt && !meta\)/);
   assert.match(desktopRsSrc, /add_AcceleratorKeyPressed/);
 });
+
