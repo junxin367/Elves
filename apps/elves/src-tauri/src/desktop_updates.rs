@@ -4,7 +4,7 @@
 //! - 全程无页面内更新弹窗，仅通过主导航「设置」上方按钮（含版本号角标与圆形进度环）与悬停 Tooltip 反馈正常状态；
 //! - 顶部轻提示仅保留异常报错（检查失败、缺包/缺校验摘要、下载失败、打开安装包失败），去除全部正常过程弹窗信息；
 //! - 平时无更新隐藏，仅发现新版本 / 下载中 / 校验中 / 已下载待安装 / 下载失败时显示；
-//! - 顶栏「帮助」菜单与系统托盘均提供手动「检查更新」入口，启动 3s 清理 <= 当前版本旧包，5s 首次静默检查，之后每 6h 检查一次；
+//! - 顶栏「帮助」菜单与系统托盘均提供手动「检查更新」入口，启动 3s 清理 <= 当前版本旧包，5s 首次静默检查，之后每 3h 检查一次；
 //! - 下载校验通过后自动弹出安装程序；若未安装或重启后再次点击更新，复验通过直接打开本地已下载安装包。
 
 use std::path::PathBuf;
@@ -19,7 +19,8 @@ use crate::updates::{self, Installer, Release};
 
 const STARTUP_CLEANUP_DELAY: Duration = Duration::from_secs(3);
 const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(5);
-const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+// 用户要求（2026-12-09）：自动检查更新间隔由每 6 小时调整为每 3 小时（与 Android AppUpdateController.CHECK_INTERVAL_MS 保持一致）。
+const PERIODIC_CHECK_INTERVAL: Duration = Duration::from_secs(3 * 3600);
 const LAUNCH_DEBOUNCE: Duration = Duration::from_millis(1500);
 const LAUNCH_RECOVERY_DELAY: Duration = Duration::from_millis(1200);
 const UPDATES_SUBDIR: &str = "updates";
@@ -456,7 +457,7 @@ pub fn spawn_background_tasks(
         }
         run_check(app.clone(), content_label, coordinator.clone(), false).await;
 
-        // 3. 之后每 6 小时自动静默检查一次。
+        // 3. 之后每 3 小时自动静默检查一次。
         let mut interval = tokio::time::interval(PERIODIC_CHECK_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;

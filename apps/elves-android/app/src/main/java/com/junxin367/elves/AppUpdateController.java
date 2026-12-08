@@ -27,7 +27,8 @@ import java.util.concurrent.TimeUnit;
 final class AppUpdateController {
     // File chooser request codes start at 4107 and wrap within 4107..65535.
     private static final int INSTALL_SOURCE_REQUEST = 4001;
-    private static final long CHECK_INTERVAL_MS = TimeUnit.HOURS.toMillis(6);
+    // 用户要求（2026-12-09）：自动检查更新间隔由每 6 小时调整为每 3 小时（与桌面端 desktop_updates.rs 保持一致）。
+    private static final long CHECK_INTERVAL_MS = TimeUnit.HOURS.toMillis(3);
     private static final long SAME_VERSION_PROMPT_INTERVAL_MS = TimeUnit.DAYS.toMillis(1);
     private static final long CHECK_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(90);
     private static final long DOWNLOAD_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(10);
