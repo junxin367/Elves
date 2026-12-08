@@ -12,7 +12,7 @@
 
 ## 产品 logo 与图标
 
-产品采用**双主题星翼终端（方案 A）**纯矢量品牌标识：深色主版源文件为 `assets/harness/icons/elves-logo.svg`（深邃靛青），浅色配对源文件为 `assets/harness/icons/elves-logo-light.svg`（方案 A2 晴空琉璃）。网页工作区、Favicon、桌面启动页、关于页、独立代理管理器及 README 按当前浅/深主题自动切换对应 SVG；Windows 应用（`elves.exe` 与 `elves-manager.exe`）、托盘和安装程序的多尺寸 ICO，以及 PWA、Apple touch 和 Android 桌面图标统一以深色主版为默认单图标源派生；Android 原生登录页（白色底）使用浅色配对版派生。项目及 Codex、Claude、Antigravity 实例图标保留原值。
+产品采用**星翼终端（方案 A）**纯矢量品牌标识：深色主版源文件为 `assets/harness/icons/elves-logo.svg`（深邃靛青），浅色配对源文件为 `assets/harness/icons/elves-logo-light.svg`（方案 A2 晴空琉璃）。Harness 工作区（侧栏品牌、登录页等）与 Favicon 固定使用深色主版 `elves-logo.svg`，不随浅/深主题切换，与桌面原生标题栏图标保持一致；桌面启动页、关于页、独立代理管理器及 README 按当前浅/深主题自动切换对应 SVG；Windows 应用（`elves.exe` 与 `elves-manager.exe`）、托盘和安装程序的多尺寸 ICO，以及 PWA、Apple touch 和 Android 桌面图标统一以深色主版为默认单图标源派生；Android 原生登录页（白色底）使用浅色配对版派生。项目及 Codex、Claude、Antigravity 实例图标保留原值。
 
 资源名称须反映实际用途：`elves-app-icon`（及代理管理器 `icon`）、`elves-startup-logo` / `elves-startup-logo-light`、`elves-about-logo` / `elves-about-logo-light`、`elves-pwa-192`、`elves-pwa-512`、`elves-apple-touch-icon`，以及 Android 的 `elves_login_logo`、`elves_launcher_foreground`、`elves_launcher_monochrome`。使用 `npm --prefix apps/elves-management run assets:brand` 从源 SVG 重建派生资源，不手工修改各端副本。
 

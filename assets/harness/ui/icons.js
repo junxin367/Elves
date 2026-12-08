@@ -2,16 +2,9 @@
 
 import { element } from "./dom.js";
 
-export function productLogoSrc(theme) {
-  // 用户指定双主题品牌 Logo：浅色模式用 A2 晴空琉璃（elves-logo-light.svg），深色模式用方案 A 主版（elves-logo.svg）。
-  const resolved = theme === "light" || theme === "dark"
-    ? theme
-    : typeof document !== "undefined" && (document.documentElement?.dataset?.theme === "light" || document.documentElement?.dataset?.theme === "dark")
-      ? document.documentElement.dataset.theme
-      : typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches
-        ? "light"
-        : "dark";
-  return resolved === "light" ? "/icons/elves-logo-light.svg" : "/icons/elves-logo.svg";
+export function productLogoSrc() {
+  // 用户要求 Harness 品牌 Logo 默认固定使用深色主版（elves-logo.svg），不随浅/深主题切换，与桌面原生标题栏图标保持一致。
+  return "/icons/elves-logo.svg";
 }
 
 export function syncProductLogos(theme) {
@@ -25,7 +18,7 @@ export function syncProductLogos(theme) {
 }
 
 export function productLogo() {
-  // 用户指定产品标识按当前主题切换深/浅双色 SVG；Codex、Claude、Antigravity 实例图标仍沿用下方原有路径。
+  // 用户要求 Harness 品牌标识固定使用深色主版 SVG（不随主题变化）；Codex、Claude、Antigravity 实例图标沿用下方原有路径。
   const node = element("img", "brand-mark");
   node.dataset.brandLogo = "elves";
   node.src = productLogoSrc();

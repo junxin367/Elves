@@ -55148,3 +55148,10 @@ test("会话实例页已有目录时进入页面后台静默强扫、15 秒内�
   assert.deepEqual(selectNode.selectOptions.map(o => o.value), ["codex:local", "claude:wsl:new1", "antigravity:wsl:new2"]);
   mounted.dispose();
 });
+
+test("Harness 品牌 Logo 固定使用深色主版 elves-logo.svg，不随主题切换", async () => {
+  const { productLogoSrc } = await import("../assets/harness/ui/icons.js");
+  assert.equal(productLogoSrc("light"), "/icons/elves-logo.svg");
+  assert.equal(productLogoSrc("dark"), "/icons/elves-logo.svg");
+  assert.equal(productLogoSrc(), "/icons/elves-logo.svg");
+});
