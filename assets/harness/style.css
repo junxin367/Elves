@@ -425,7 +425,8 @@ html.theme-transition{
 /* 用户要求手机不出现主导航：会话区用满宽度，抽屉和遮罩从屏幕左缘开始；窄 PC 客户端仍保留原生主导航。 */
 .remote-shell[data-mobile-navigation=true]{--main-nav-width:0px;grid-template-columns:minmax(0,1fr)}
 .remote-shell[data-mobile-navigation=true]>.main-navigation{display:none}
-.remote-shell[data-mobile-navigation=true]>:is(.scheduled-workspace,.remote-access-workspace,.appearance-screen){grid-column:1}
+.remote-shell[data-mobile-navigation=true]>.workspace{grid-column:1;grid-row:1}
+.remote-shell[data-mobile-navigation=true]>:is(.scheduled-workspace,.remote-access-workspace,.appearance-screen){grid-column:1;grid-row:1}
 .remote-shell[data-mobile-navigation=true]>.workspace>.sidebar,.remote-shell[data-mobile-navigation=true]>.workspace>.sidebar-backdrop{left:0}
 .workspace.related-session-view{--sidebar-layout-width:0px;grid-template-columns:minmax(0,1fr)}
 .workspace.related-session-view>.sidebar,.workspace.related-session-view>.sidebar-backdrop{display:none!important}
@@ -2694,11 +2695,16 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .appearance-notification-categories{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;margin-top:4px;padding-top:8px;border-top:1px solid var(--line)}
 .appearance-notification-categories[aria-disabled=true]{opacity:.45}
 .appearance-notification-action:disabled{opacity:1;cursor:wait}
-/* 用户要求设置替换主导航右侧的内容，不覆盖或锁定导航；手机与登录前由页面本身占满可用区域。 */
+/* 用户要求设置替换主导航右侧的内容，不覆盖或锁定导航；手机与登录前由页面本身占满可用区域。
+   用户要求（2026-12-09）：手机端进入设置页与返回过渡期间，原页面（会话/侧栏或登录页）须保留在底层可见、不得露出空白区域；
+   因此手机设置页通过独立叠层（z-index 高于 --layer-sidebar=20 且低于 --layer-menu=200）覆盖在原页面之上，
+   并在开启背景图片时以不透明 var(--bg) 阻隔底层文字透出、通过镜像 .remote-background-layer 对齐绘制同一底图。 */
 .appearance-screen{--settings-nav-width:222px;display:flex;flex-direction:column;min-width:0;min-height:0;height:100dvh;padding:var(--safe-area-top) var(--safe-area-right) var(--safe-area-bottom) var(--safe-area-left);overflow:hidden;background:var(--bg);color:var(--text)}
+.appearance-screen[data-settings-mobile=true]{position:relative;z-index:calc(var(--layer-sidebar,20) + 10);isolation:isolate}
+.appearance-login-screen[data-settings-mobile=true]{position:fixed;inset:0;width:100%;height:100dvh}
 @media(prefers-reduced-motion:no-preference){
-  .appearance-screen[data-settings-mobile=true]{animation:related-session-enter .22s ease-out}
-  .appearance-screen[data-settings-mobile=true][data-settings-leaving=true]{animation:related-session-exit .22s ease-out forwards}
+  .appearance-screen[data-settings-mobile=true]{animation:related-session-enter .22s ease-out;will-change:transform}
+  .appearance-screen[data-settings-mobile=true][data-settings-leaving=true]{animation:related-session-exit .22s ease-out forwards;will-change:transform}
 }
 .appearance-screen .appearance-heading{gap:4px;padding:20px 12px 8px 20px}
 .appearance-screen .appearance-heading h2{font-size:1.07143rem;font-weight:600}
@@ -4563,6 +4569,9 @@ body{font-weight:var(--ui-font-weight,400)}
 :root[data-has-background=true] .workspace.related-session-view>.conversation>.remote-background-layer,
 :root[data-has-background=true] .session-tools-screen>.remote-background-layer{display:block}
 :root[data-has-background=true] .workspace-reader-view>.session-tools-screen>.remote-background-layer{display:none}
+/* 手机端设置页滑入/滑出期间底层原页面保持可见，须保留不透明 var(--bg) 阻隔底层文字透出并启用镜像底图（桌面端保持透明）。 */
+:root[data-has-background=true] .appearance-screen[data-settings-mobile=true]{background:var(--bg)}
+:root[data-has-background=true] .appearance-screen[data-settings-mobile=true]>.remote-background-layer{display:block}
 @media(max-width:760px){
   /* 窄屏与手机端会话栏作为固定抽屉覆盖聊天正文与遮罩：底层用 var(--bg) 阻隔正文透出，
      内部按 -var(--main-nav-width) 对齐整窗 100vw 镜像底图并叠加 --side-tint，保持与桌面会话栏一致的视觉连续性。 */

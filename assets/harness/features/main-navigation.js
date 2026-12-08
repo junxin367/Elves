@@ -70,8 +70,45 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   const canChoose = id => id === "conversation" || id === "settings" || items.some(item => item.id === id);
   let leaveGuardEpoch = 0;
   let pendingLeave = null;
+  let workspaceHideTimer = null;
+  let workspaceHideNode = null;
+  let workspaceHideListener = null;
+  let conversationVisibilityNotified = !wasWorkspaceHidden;
+  const cancelPendingWorkspaceHide = () => {
+    if (workspaceHideTimer !== null) {
+      clearTimeout(workspaceHideTimer);
+      workspaceHideTimer = null;
+    }
+    if (workspaceHideNode && workspaceHideListener) {
+      workspaceHideNode.removeEventListener?.("animationend", workspaceHideListener);
+      workspaceHideNode.removeEventListener?.("animationcancel", workspaceHideListener);
+    }
+    workspaceHideNode = null;
+    workspaceHideListener = null;
+  };
+  const scheduleMobileSettingsWorkspaceHide = () => {
+    cancelPendingWorkspaceHide();
+    const finish = () => {
+      cancelPendingWorkspaceHide();
+      if (current === "settings" && settingsPage.dataset.settingsLeaving !== "true") {
+        workspace.hidden = true;
+      }
+    };
+    const onAnimationDone = event => {
+      if (event?.target && event.target !== settingsPage) return;
+      if (event?.animationName && event.animationName !== "related-session-enter") return;
+      finish();
+    };
+    workspaceHideNode = settingsPage;
+    workspaceHideListener = onAnimationDone;
+    settingsPage.addEventListener("animationend", onAnimationDone);
+    settingsPage.addEventListener("animationcancel", onAnimationDone);
+    // 与 style.css 中 .appearance-screen[data-settings-mobile=true] 220ms 入场滑入对齐，280ms 兜底覆盖首帧调度抖动。
+    workspaceHideTimer = setTimeout(finish, 280);
+  };
   const performChoose = id => {
     if (current === id || !canChoose(id)) return;
+    cancelPendingWorkspaceHide();
     closePopup();
     if (typeof closeAllApprovalDeckOverlays === "function") closeAllApprovalDeckOverlays();
     if (current === "settings") {
@@ -96,6 +133,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
       if (typeof onConversationVisibility === "function") {
         // 先趁会话工作区仍可见、scrollTop 尚未被 display:none 清零前广播隐藏事件，
         // 由各主/侧面板统一保存阅读锚点并清零收缩缓冲，避免旧版裸写 #messages.scrollTop 冲掉流式新增或新切会话。
+        conversationVisibilityNotified = false;
         onConversationVisibility(false);
         savedPosition = null;
       } else {
@@ -111,15 +149,25 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
       else control.removeAttribute("aria-current");
     }
     // 隐藏而不销毁会话 DOM，实时消息和会话操作继续使用原来的实例与授权；显式通知工作区可见性变更。
+    // 用户要求（2026-12-09）：手机端进入设置页 220ms 滑入期间保留底层原工作区可见（置 inert 禁交互），避免左侧露出空白区域；
+    // 入场动画结束后再隐藏底层工作区。
+    const reducedMotion = typeof globalThis.matchMedia === "function"
+      && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
+    const keepWorkspaceDuringEnter = mobileNavigation && prevWasConversation && id === "settings"
+      && !reducedMotion && typeof settingsPage.addEventListener === "function";
     workspace.hidden = !nextIsConversation;
-    workspace.inert = workspace.hidden;
+    if (keepWorkspaceDuringEnter) workspace.hidden = false;
+    workspace.inert = !nextIsConversation;
     // 设置、定时任务与远程会话占同一内容列并共享选中状态；只隐藏页面，不用弹窗锁住主导航。
     settingsPage.hidden = current !== "settings";
     scheduledPage.hidden = current !== "scheduled";
     remoteAccessPage.hidden = current !== "remoteAccess";
-    if (nextIsConversation) {
+    const revealWorkspaceForConversation = () => {
       if (typeof onConversationVisibility === "function") {
-        onConversationVisibility(true);
+        if (!conversationVisibilityNotified) {
+          conversationVisibilityNotified = true;
+          onConversationVisibility(true);
+        }
       } else {
         if (savedPosition?.node.isConnected) savedPosition.node.scrollTop = savedPosition.top;
         requestAnimationFrame(() => {
@@ -127,14 +175,28 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
             savedPosition.node.scrollTop = savedPosition.top;
         });
       }
+    };
+    if (nextIsConversation) {
+      revealWorkspaceForConversation();
     } else if (current === "settings") {
       disposeSettings = openSettings(settingsPage, {
+        onBeforeBack: () => {
+          // 手机端退出设置页 220ms 滑出开始时立刻恢复底层原工作区可见（保持 inert 防误触）并复原阅读位置，避免底层空白。
+          cancelPendingWorkspaceHide();
+          const destination = canChoose(settingsFrom) ? settingsFrom : "conversation";
+          if (destination === "conversation" && workspace.hidden) {
+            workspace.hidden = false;
+            workspace.inert = true;
+            revealWorkspaceForConversation();
+          }
+        },
         onBack: () => {
           const destination = canChoose(settingsFrom) ? settingsFrom : "conversation";
           choose(destination);
           (mobileNavigation ? controls.get("settings") : controls.get(destination))?.focus({ preventScroll: true });
         }
       });
+      if (keepWorkspaceDuringEnter) scheduleMobileSettingsWorkspaceHide();
     } else if (current === "scheduled") {
       scheduledPage.setAttribute("aria-label", "定时任务");
       disposeScheduled = openScheduledTasks?.(scheduledPage) || null;
@@ -258,6 +320,7 @@ export function mountMainNavigation({ workspace, openSettings, openScheduledTask
   // 须在 workspace 搬移进 shell 落位后再通知工作区复显，避免搬移 DOM 导致刚恢复的 scrollTop 再次归零。
   if (wasWorkspaceHidden) onConversationVisibility?.(true);
   disposeNavigation = () => {
+    cancelPendingWorkspaceHide();
     pendingLeave = null;
     ++leaveGuardEpoch;
     mobileMedia.removeEventListener("change", syncMobileNavigation);

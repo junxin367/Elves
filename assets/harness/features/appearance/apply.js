@@ -138,7 +138,7 @@ export function syncRemoteBackground() {
 function overlayBackgroundHosts() {
   if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return [];
   const hosts = [];
-  for (const node of document.querySelectorAll("#session-sidebar, .workspace > .conversation, .session-tools-screen")) {
+  for (const node of document.querySelectorAll("#session-sidebar, .workspace > .conversation, .session-tools-screen, .appearance-screen")) {
     if (node.classList?.contains?.("session-tools-screen") && node.closest?.(".workspace-reader-view")) continue;
     hosts.push(node);
   }
@@ -180,6 +180,7 @@ function mayContainOverlayBackgroundHost(node) {
   const classes = node.classList;
   if (!classes?.contains) return false;
   return classes.contains("session-tools-screen")
+    || classes.contains("appearance-screen")
     || classes.contains("workspace")
     || classes.contains("remote-shell");
 }

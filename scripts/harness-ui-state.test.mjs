@@ -57628,3 +57628,171 @@ test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四�
     globalThis.document = origDoc;
   }
 });
+
+test("手机端进入设置页与返回过渡期间底层原页面保持可见、叠层顺序正确且背景图不透字", async () => {
+  const [styleCss, applySrc, dialogSrc, loginSrc, source] = await Promise.all([
+    readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/appearance/apply.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8"),
+    readFile(new URL("../assets/harness/features/session/login.js", import.meta.url), "utf8"),
+    loadHarnessAppSource(),
+  ]);
+
+  // 1) CSS 网格叠放、层级高于侧栏且低于浮层菜单、背景图不透明阻隔与镜像层契约
+  assert.match(styleCss, /\.remote-shell\[data-mobile-navigation=true\]>\.workspace\{grid-column:1;grid-row:1\}/);
+  assert.match(styleCss, /\.remote-shell\[data-mobile-navigation=true\]>:is\(\.scheduled-workspace,\.remote-access-workspace,\.appearance-screen\)\{grid-column:1;grid-row:1\}/);
+  assert.match(styleCss, /\.appearance-screen\[data-settings-mobile=true\]\{position:relative;z-index:calc\(var\(--layer-sidebar,20\) \+ 10\);isolation:isolate\}/);
+  assert.match(styleCss, /\.appearance-login-screen\[data-settings-mobile=true\]\{position:fixed;inset:0;width:100%;height:100dvh\}/);
+  assert.match(styleCss, /:root\[data-has-background=true\] \.appearance-screen\[data-settings-mobile=true\]\{background:var\(--bg\)\}/);
+  assert.match(styleCss, /:root\[data-has-background=true\] \.appearance-screen\[data-settings-mobile=true\]>\.remote-background-layer\{display:block\}/);
+  assert.match(applySrc, /\.appearance-screen/);
+  assert.match(dialogSrc, /onBeforeBack\?\.\(\);[\s\S]*?screen\.dataset\.settingsLeaving = "true";/);
+  assert.match(dialogSrc, /renderPwaCacheState\(\);\s*\n\s*\/\/[^\n]*\n\s*syncRemoteBackground\(\);/);
+  assert.match(loginSrc, /onBeforeBack:\s*\(\)\s*=>\s*\{[\s\S]*?page\.hidden = false;/);
+
+  // 2) 运行时状态机：手机端进设置页滑入期间 workspace 保持可见（inert），animationend 后再隐藏；
+  //    返回开始（onBeforeBack）立即复显 workspace 并广播一次 onConversationVisibility(true)，onBack 结束后解锁且不重复广播。
+  const makeEl = (tag, className = "") => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const el = {
+      tagName: tag.toUpperCase(),
+      className,
+      children: [],
+      dataset: {},
+      hidden: false,
+      inert: false,
+      parentNode: null,
+      classList: {
+        toggle(name, force) {
+          const set = new Set(el.className.split(/\s+/).filter(Boolean));
+          const next = force === undefined ? !set.has(name) : Boolean(force);
+          if (next) set.add(name); else set.delete(name);
+          el.className = [...set].join(" ");
+        },
+        add(name) { el.classList.toggle(name, true); },
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      removeAttribute(k) { attrs.delete(k); },
+      getAttribute(k) { return attrs.get(k); },
+      append(...nodes) {
+        for (const n of nodes) {
+          if (!n) continue;
+          if (n.parentNode) n.parentNode.children = n.parentNode.children.filter(c => c !== n);
+          n.parentNode = el;
+          el.children.push(n);
+        }
+      },
+      prepend(...nodes) {
+        for (const n of nodes.reverse()) {
+          if (!n) continue;
+          if (n.parentNode) n.parentNode.children = n.parentNode.children.filter(c => c !== n);
+          n.parentNode = el;
+          el.children.unshift(n);
+        }
+      },
+      replaceChildren(...nodes) {
+        for (const c of el.children) c.parentNode = null;
+        el.children = [];
+        el.append(...nodes);
+      },
+      before() {},
+      remove() {
+        if (el.parentNode) {
+          el.parentNode.children = el.parentNode.children.filter(c => c !== el);
+          el.parentNode = null;
+        }
+      },
+      contains(target) { return target === el || el.children.some(c => c.contains?.(target)); },
+      querySelector(sel) { return sel === "#session-sidebar" ? sidebar : null; },
+      focus() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      dispatch(type, event) {
+        for (const fn of [...(listeners.get(type) || [])]) fn(event);
+      },
+    };
+    return el;
+  };
+
+  const sidebar = makeEl("aside", "sidebar");
+  sidebar.id = "session-sidebar";
+  const workspace = makeEl("div", "workspace");
+  workspace.append(sidebar);
+  const visibilityEvents = [];
+  const openedSettings = [];
+  const timers = new Map();
+  let nextTimerId = 1;
+  const ctx = rawVm.createContext({
+    document: { activeElement: null },
+    session: { transport: "remote", capabilities: {} },
+    isAndroidContainer: () => false,
+    matchMedia: query => ({
+      matches: !query.includes("prefers-reduced-motion"),
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+    element: (tag, cls = "", text = "") => { const n = makeEl(tag, cls); n.textContent = text; return n; },
+    button: (text, title, action, cls = "") => { const n = makeEl("button", cls); n.textContent = text; n.title = title; n.action = action; return n; },
+    icon: name => makeEl("span", `ui-icon icon-${name}`),
+    closePopup() {}, openPopup() {}, togglePopup() {},
+    cancelAllQuestionAutoAdvance() {}, closeAllApprovalDeckOverlays() {}, restoreAllComposerFocusApprovalDecks() {},
+    mountDesktopUpdateControl: () => () => {},
+    requestAnimationFrame: fn => fn(),
+    setTimeout: fn => { const id = nextTimerId++; timers.set(id, fn); return id; },
+    clearTimeout: id => { timers.delete(id); },
+    workspace,
+    onConversationVisibility: visible => visibilityEvents.push(visible),
+    openSettings: (host, hooks) => {
+      const rec = { host, ...hooks, disposed: false };
+      openedSettings.push(rec);
+      return () => { rec.disposed = true; };
+    },
+    openScheduledTasks: () => () => {},
+    openRemoteAccess: () => () => {},
+    logout: () => {},
+  });
+  rawVm.runInContext(
+    source.moduleText("features/main-navigation.js")
+      + "\nglobalThis.nav = mountMainNavigation({ workspace, openSettings, openScheduledTasks, openRemoteAccess, logout, onConversationVisibility });",
+    ctx
+  );
+
+  // 进入设置页：滑入动画期间 workspace 仍保持可见（hidden=false, inert=true）
+  ctx.nav.choose("settings");
+  assert.equal(ctx.nav.settingsPage.hidden, false);
+  assert.equal(workspace.hidden, false, "手机端滑入设置页期间原页面须保持可见，不得露出空白");
+  assert.equal(workspace.inert, true, "滑入期间底层原页面须置 inert 防误触");
+  assert.deepEqual(visibilityEvents, [false]);
+
+  // 滑入动画结束：才隐藏底层 workspace
+  ctx.nav.settingsPage.dispatch("animationend", { target: ctx.nav.settingsPage, animationName: "related-session-enter" });
+  assert.equal(workspace.hidden, true);
+
+  // 触发退出动画前回调（onBeforeBack）：底层 workspace 立刻恢复可见并广播一次复显
+  openedSettings[0].onBeforeBack();
+  assert.equal(workspace.hidden, false, "手机端滑出设置页开始时底层原页面须立刻可见，不得露出空白");
+  assert.equal(workspace.inert, true, "滑出动画未结束前底层保持 inert 防误触");
+  assert.deepEqual(visibilityEvents, [false, true]);
+
+  // 退出动画完成（onBack）：卸载设置页、隐藏 settingsPage、解锁 workspace 且不重复广播复显
+  openedSettings[0].onBack();
+  assert.equal(openedSettings[0].disposed, true);
+  assert.equal(ctx.nav.settingsPage.hidden, true);
+  assert.equal(workspace.hidden, false);
+  assert.equal(workspace.inert, false);
+  assert.deepEqual(visibilityEvents, [false, true]);
+
+  // 边界场景：入场动画未结束即立即返回，迟到的入场 animationend 不得错误隐藏已复显的 workspace
+  ctx.nav.choose("settings");
+  assert.equal(workspace.hidden, false);
+  openedSettings[1].onBeforeBack();
+  ctx.nav.settingsPage.dispatch("animationend", { target: ctx.nav.settingsPage, animationName: "related-session-enter" });
+  assert.equal(workspace.hidden, false);
+  openedSettings[1].onBack();
+  assert.equal(workspace.hidden, false);
+  assert.equal(workspace.inert, false);
+});

@@ -352,7 +352,7 @@ function openAppearanceColorPicker(trigger, label, color, onChange) {
   if (node.hasAttribute("popover")) node.showPopover();
   fitPopup(); plane.focus({ preventScroll: true });
 }
-export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
+export function mountSettingsPage(screen, { onBack, onBeforeBack, fromLogin = false }) {
   closeComposerMenus(); closePopup(); sessionMenu?.close();
   const androidContainer = isAndroidContainer();
   let disposed = false, stopSelectSizing = () => {};
@@ -567,6 +567,8 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   const loginReturn = find(".appearance-login-return button");
   loginReturn?.prepend(icon("back"));
   renderPwaCacheState();
+  // 手机端设置页在滑入/滑出期间覆盖底层原页面，须在首帧绘制前同步镜像背景图层以防底图闪白或透字。
+  syncRemoteBackground();
   let notificationPage = null;
   let notificationPageRevision = 0;
   let notificationPageUnsubscribe = null;
@@ -869,16 +871,44 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     updateNotificationOperationState();
   };
   let leaving = null;
+  let leaveAnimListener = null;
+  const clearLeaveWait = () => {
+    if (leaving !== null) {
+      clearTimeout(leaving);
+      leaving = null;
+    }
+    if (leaveAnimListener) {
+      screen.removeEventListener?.("animationend", leaveAnimListener);
+      screen.removeEventListener?.("animationcancel", leaveAnimListener);
+      leaveAnimListener = null;
+    }
+  };
   const returnFromSettings = () => {
     if (!isOpen() || leaving !== null) return;
     if (screen.dataset.settingsMobile !== "true" || matchMedia("(prefers-reduced-motion: reduce)").matches) {
       onBack(); return;
     }
     if (screen.contains(document.activeElement)) document.activeElement.blur();
+    // 用户要求（2026-12-09）：手机端返回过渡开始前先通知宿主恢复底层原页面可见，避免右滑期间底部露出空白区域。
+    onBeforeBack?.();
     // 手机保留 220ms 整页退出过渡，与 CSS 的入场/退出时长一致；等待期间不重复返回。
     screen.dataset.settingsLeaving = "true";
     screen.inert = true;
-    leaving = setTimeout(onBack, 220);
+    const finishLeave = () => {
+      if (leaving === null) return;
+      clearLeaveWait();
+      onBack();
+    };
+    if (typeof screen.addEventListener === "function") {
+      leaveAnimListener = event => {
+        if (event?.target && event.target !== screen) return;
+        if (event?.animationName && event.animationName !== "related-session-exit") return;
+        finishLeave();
+      };
+      screen.addEventListener("animationend", leaveAnimListener);
+      screen.addEventListener("animationcancel", leaveAnimListener);
+    }
+    leaving = setTimeout(finishLeave, 260);
   };
   closeButton.onclick = () => guardSubpageLeave(returnFromSettings);
   if (loginReturn) loginReturn.onclick = () => guardSubpageLeave(returnFromSettings);
@@ -1456,7 +1486,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     if (disposed) return;
     disposed = true;
     stopSelectSizing();
-    clearTimeout(leaving);
+    clearLeaveWait();
     screen.inert = false;
     delete screen.dataset.settingsLeaving;
     loginMobileMedia?.removeEventListener("change", syncLoginLayout);

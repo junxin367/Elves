@@ -347,17 +347,53 @@ export function showLogin() {
     className: "pair-appearance-button",
     onClick: () => {
       if (disposed || disposeLoginSettings) return;
-      // 登录前没有主导航；设置仍作为整页显示，返回时恢复原登录表单，不重新授权。
+      // 登录前没有主导航；设置仍作为整页显示，手机端滑入/滑出期间保留原登录页在底层可见，返回时恢复原登录表单，不重新授权。
       const screen = element("main", "appearance-screen appearance-login-screen");
-      page.hidden = page.inert = true;
+      page.inert = true;
       app.append(screen);
-      const unmount = mountSettingsPage(screen, { fromLogin: true, onBack: () => {
-        if (screen.contains(document.activeElement)) document.activeElement.blur();
-        disposeLoginSettings?.();
-        page.hidden = page.inert = false;
-        appearanceButton.focus({ preventScroll: true });
-      } });
-      disposeLoginSettings = () => { unmount(); screen.remove(); disposeLoginSettings = null; };
+      let enterHideTimer = null;
+      let enterHideListener = null;
+      const cancelEnterHide = () => {
+        if (enterHideTimer !== null) { clearTimeout(enterHideTimer); enterHideTimer = null; }
+        if (enterHideListener) {
+          screen.removeEventListener?.("animationend", enterHideListener);
+          screen.removeEventListener?.("animationcancel", enterHideListener);
+          enterHideListener = null;
+        }
+      };
+      const unmount = mountSettingsPage(screen, {
+        fromLogin: true,
+        onBeforeBack: () => {
+          cancelEnterHide();
+          page.hidden = false;
+          page.inert = true;
+        },
+        onBack: () => {
+          if (screen.contains(document.activeElement)) document.activeElement.blur();
+          disposeLoginSettings?.();
+          page.hidden = page.inert = false;
+          appearanceButton.focus({ preventScroll: true });
+        }
+      });
+      const reducedMotion = typeof globalThis.matchMedia === "function"
+        && globalThis.matchMedia("(prefers-reduced-motion: reduce)")?.matches === true;
+      if (screen.dataset.settingsMobile === "true" && !reducedMotion && typeof screen.addEventListener === "function") {
+        const finishHide = () => {
+          cancelEnterHide();
+          if (disposeLoginSettings && screen.dataset.settingsLeaving !== "true") page.hidden = true;
+        };
+        enterHideListener = event => {
+          if (event?.target && event.target !== screen) return;
+          if (event?.animationName && event.animationName !== "related-session-enter") return;
+          finishHide();
+        };
+        screen.addEventListener("animationend", enterHideListener);
+        screen.addEventListener("animationcancel", enterHideListener);
+        enterHideTimer = setTimeout(finishHide, 280);
+      } else {
+        page.hidden = true;
+      }
+      disposeLoginSettings = () => { cancelEnterHide(); unmount(); screen.remove(); disposeLoginSettings = null; };
     }
   });
   footer.append(element("small", "muted", "密钥勿外传"), appearanceButton);
