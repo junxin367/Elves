@@ -365,6 +365,8 @@ impl SharedSettings {
     /// 跨实例统一 MCP 写入完成后定向广播，使用独立 mcp_revision，绝不递增 instance_revision，
     /// 避免后续 /api/session 轮询误触发模型与 Skills 目录全量重探。
     pub fn mcp_settings_changed(&self, controller: &HarnessController) {
+        // 同步温和 Draining AGY 旧共享宿主（不打断运行中会话），使新会话/分叉加载最新 MCP。
+        controller.antigravity.notify_mcp_changed();
         let revision = self.mcp_revision.fetch_add(1, Ordering::AcqRel) + 1;
         controller.publish_event(json!({
             "method": "remote/settingsChanged",

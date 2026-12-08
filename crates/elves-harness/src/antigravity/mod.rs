@@ -2958,6 +2958,19 @@ impl Antigravity {
         }
     }
 
+    /// 用户要求（2026-12-08，方案 A）：设置页变更 Skills 后失效 AGY 命令目录缓存，
+    /// 并温和 `Draining` 现有共享宿主（不打断运行中会话，跑完空置自动退场，后续新会话/分叉启用最新宿主）。
+    pub(crate) async fn notify_skills_changed(&self) {
+        self.command_catalogs.lock().await.clear();
+        self.acp_pool.drain_all_hosts("skills_changed");
+    }
+
+    /// 用户要求（2026-12-08，方案 A）：设置页变更 MCP 配置后温和 `Draining` 现有共享宿主，
+    /// 不打断运行中会话，后续新会话/空闲恢复/分叉自动换新加载最新 MCP。
+    pub(crate) fn notify_mcp_changed(&self) {
+        self.acp_pool.drain_all_hosts("mcp_changed");
+    }
+
     async fn lock(&self, key: &str) -> Arc<Mutex<()>> {
         self.locks
             .lock()
@@ -7172,6 +7185,26 @@ impl Antigravity {
             auto_compact_override,
             effective_cwd,
         ) = self.resolve_host_launch_spec(c, intent.create_new()).await?;
+        // 用户要求（2026-12-08，方案 A）：每次获取宿主前做毫秒级只读元数据指纹比对，
+        // 若磁盘上 Skills 或 MCP 配置已变动，先温和 Draining 旧宿主（不打断运行中父会话）再按需拉起最新宿主。
+        let skills_mcp_fingerprint = if let Some(root) = gemini_root.clone() {
+            let trimmed_cwd = c.cwd.trim();
+            let ws = (!trimmed_cwd.is_empty()).then(|| PathBuf::from(trimmed_cwd));
+            tokio::task::spawn_blocking(move || {
+                local_store::compute_skills_mcp_fingerprint(Some(&root), ws.as_deref())
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if !skills_mcp_fingerprint.is_empty() {
+            self.acp_pool.drain_stale_fingerprint_hosts(
+                &key,
+                &skills_mcp_fingerprint,
+                "skills_or_mcp_changed",
+            );
+        }
         let prewarmed_bundle = prewarmed.map(|p| p.bundle);
         let (reservation, cold_start) = self
             .acp_pool
@@ -7202,6 +7235,11 @@ impl Antigravity {
                 }
             })
             .await?;
+        if !skills_mcp_fingerprint.is_empty() {
+            reservation
+                .host()
+                .init_skills_mcp_fingerprint_if_unset(skills_mcp_fingerprint);
+        }
         Ok((reservation, effective_cwd, cold_start))
     }
 
@@ -7236,7 +7274,15 @@ impl Antigravity {
                     "当前 Antigravity CLI 版本不支持侧边会话所需的 ACP systemPrompt.append 能力，无法安全恢复侧边会话",
                 ));
             }
-            Some(sides::build_side_system_prompt(side.anchor_user_turns))
+            Some(
+                self.resolve_side_system_prompt(
+                    &c.config,
+                    &c.cwd,
+                    gemini_root.clone(),
+                    side.anchor_user_turns,
+                )
+                .await,
+            )
         } else {
             None
         };

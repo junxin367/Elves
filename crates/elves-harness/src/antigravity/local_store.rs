@@ -4004,30 +4004,47 @@ fn resolve_skill_entry_file(folder: &Path) -> Option<PathBuf> {
     best_semver.map(|(_, path)| path)
 }
 
-/// 扫描当前会话/工作区及用户级目录下的可用 Skills，格式化为输入区 `/` 菜单条目。
-pub(crate) fn scan_slash_skills(
+/// 扫描到的单条本地 Skill 摘要（供输入区 `/` 菜单与 AGY 侧边会话动态系统提示词复用）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscoveredSkillSummary {
+    pub name: String,
+    pub description: String,
+    pub skill_file: PathBuf,
+}
+
+fn collect_skill_scan_dirs(
     gemini_root: &Path,
     user_home_root: Option<&Path>,
     workspace_root: Option<&Path>,
-) -> Vec<Value> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
+) -> Vec<(&'static str, PathBuf)> {
+    let mut dirs: Vec<(&'static str, PathBuf)> = Vec::new();
     if let Some(ws) = workspace_root.filter(|p| p.is_absolute()) {
-        dirs.push(ws.join(".gemini").join("skills"));
-        dirs.push(ws.join(".agents").join("skills"));
+        dirs.push(("ws-gemini", ws.join(".gemini").join("skills")));
+        dirs.push(("ws-agents", ws.join(".agents").join("skills")));
         // 对齐 agy 1.5.21：兼容单数 `.agent/` 目录中的工作区技能。
-        dirs.push(ws.join(".agent").join("skills"));
+        dirs.push(("ws-agent", ws.join(".agent").join("skills")));
     }
     if gemini_root.is_absolute() {
-        dirs.push(gemini_root.join("config").join("skills"));
-        dirs.push(gemini_root.join("antigravity").join("skills"));
-        dirs.push(gemini_root.join("antigravity-cli").join("skills"));
+        dirs.push(("config", gemini_root.join("config").join("skills")));
+        dirs.push(("antigravity", gemini_root.join("antigravity").join("skills")));
+        dirs.push(("cli", gemini_root.join("antigravity-cli").join("skills")));
     }
     if let Some(home) = user_home_root.filter(|p| p.is_absolute()) {
-        dirs.push(home.join(".agents").join("skills"));
+        dirs.push(("agents", home.join(".agents").join("skills")));
     }
+    dirs
+}
+
+/// 扫描当前会话/工作区及用户级目录下的可用 Skills（返回名称、描述与真实 `SKILL.md` 路径）。
+pub(crate) fn scan_discovered_skills(
+    gemini_root: &Path,
+    user_home_root: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Vec<DiscoveredSkillSummary> {
+    let dirs = collect_skill_scan_dirs(gemini_root, user_home_root, workspace_root);
     let mut seen = BTreeSet::new();
-    let mut rows: Vec<(String, Value)> = Vec::new();
-    for dir in dirs {
+    let mut rows: Vec<(String, DiscoveredSkillSummary)> = Vec::new();
+    for (_tag, dir) in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -4072,20 +4089,117 @@ pub(crate) fn scan_slash_skills(
             }
             rows.push((
                 dedup_key,
-                json!({
-                    "name": name,
-                    "command": name,
-                    "path": format!("antigravity-skill:{name}"),
-                    "description": description,
-                    "argumentHint": "",
-                    "backend": "antigravity",
-                    "source": "antigravity",
-                }),
+                DiscoveredSkillSummary {
+                    name,
+                    description,
+                    skill_file,
+                },
             ));
         }
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     rows.into_iter().map(|(_, v)| v).collect()
+}
+
+/// 扫描当前会话/工作区及用户级目录下的可用 Skills，格式化为输入区 `/` 菜单条目。
+pub(crate) fn scan_slash_skills(
+    gemini_root: &Path,
+    user_home_root: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> Vec<Value> {
+    scan_discovered_skills(gemini_root, user_home_root, workspace_root)
+        .into_iter()
+        .map(|item| {
+            json!({
+                "name": item.name,
+                "command": item.name,
+                "path": format!("antigravity-skill:{}", item.name),
+                "description": item.description,
+                "argumentHint": "",
+                "backend": "antigravity",
+                "source": "antigravity",
+            })
+        })
+        .collect()
+}
+
+/// 计算指定实例与工作区的 Skills + MCP 目录轻量指纹（只读元数据，不读文件内容）。
+/// 供 `AcpPool` 在新建/恢复/分叉会话时感知外部或设置页的 Skills/MCP 变化并温和退场旧宿主。
+pub(crate) fn compute_skills_mcp_fingerprint(
+    gemini_root: Option<&Path>,
+    workspace_root: Option<&Path>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let Some(root) = gemini_root.filter(|p| p.is_absolute()) else {
+        return String::new();
+    };
+    let user_home = root.parent();
+    let mut records: Vec<String> = Vec::new();
+
+    let mcp_path = root.join("config").join("mcp_config.json");
+    if let Ok(meta) = std::fs::metadata(&mcp_path) {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        records.push(format!("mcp|{}|{}", meta.len(), mtime));
+    } else {
+        records.push("mcp|missing".into());
+    }
+
+    for (tag, dir) in collect_skill_scan_dirs(root, user_home, workspace_root) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut dir_items: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let folder = entry.path();
+            let Ok(folder_meta) = std::fs::symlink_metadata(&folder) else {
+                continue;
+            };
+            let resolved_folder = if is_symlink_or_reparse(&folder_meta) {
+                let Ok(canonical) = std::fs::canonicalize(&folder) else {
+                    continue;
+                };
+                if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                canonical
+            } else if folder_meta.is_dir() {
+                folder
+            } else {
+                continue;
+            };
+            let Some(skill_file) = resolve_skill_entry_file(&resolved_folder) else {
+                continue;
+            };
+            let (len, mtime) = std::fs::metadata(&skill_file)
+                .map(|m| {
+                    let t = m
+                        .modified()
+                        .ok()
+                        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    (m.len(), t)
+                })
+                .unwrap_or((0, 0));
+            let name = entry.file_name().to_string_lossy().into_owned();
+            dir_items.push(format!("{tag}|{name}|{len}|{mtime}"));
+        }
+        dir_items.sort();
+        records.extend(dir_items);
+    }
+
+    let mut hasher = Sha256::new();
+    for line in records {
+        hasher.update(line.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// 扫描所选 Antigravity 实例的本地用户级 Skills 目录（遵循官方定制路径，不读取项目或凭据）。

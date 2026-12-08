@@ -97,6 +97,8 @@ struct AcpHostInner {
     loaded_history: HashSet<String>,
     /// 活跃会话与预占位同时归零的时刻；有任一活跃会话或预占位时为 `None`。
     empty_since: Option<Instant>,
+    /// 本宿主冷启动时刻捕获的 Skills + MCP 目录轻量指纹（`None` 表示未登记或测试夹具未启用指纹校验）。
+    skills_mcp_fingerprint: Option<String>,
 }
 
 /// 进程池中托管的单个共享 `agy acp` 进程宿主。
@@ -159,6 +161,26 @@ impl AcpHost {
                 .unwrap_or_else(|e| e.into_inner())
                 .loaded_history
                 .contains(native_id)
+    }
+
+    /// 首次登记本宿主冷启动时的 Skills + MCP 目录轻量指纹（仅在尚未登记且指纹非空时写入）。
+    pub(super) fn init_skills_mcp_fingerprint_if_unset(&self, fingerprint: String) {
+        if fingerprint.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.skills_mcp_fingerprint.is_none() {
+            g.skills_mcp_fingerprint = Some(fingerprint);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn skills_mcp_fingerprint(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .skills_mcp_fingerprint
+            .clone()
     }
 
     /// 核对目标 `(native_session_id, attach_token)` 是否仍为本宿主当前活跃挂载（防滞后关闭/清理 ABA 误伤重连新会话）。
@@ -461,6 +483,7 @@ impl AcpPool {
                 } else {
                     Some(Instant::now())
                 },
+                skills_mcp_fingerprint: None,
             }),
         });
         let mut drained_empty: Vec<Arc<AcpHost>> = Vec::new();
@@ -845,6 +868,62 @@ impl AcpPool {
                             None => true,
                         }
                 })
+                .cloned()
+                .collect()
+        };
+        for host in &matched {
+            self.drain_host(host, reason);
+        }
+        matched
+    }
+
+    /// 用户要求（2026-12-08，方案 A）：新建/恢复/分叉前若检测到同 `HostKey` 现有 `Active` 宿主的
+    /// Skills/MCP 目录指纹已过旧，将其温和标为 `Draining`（正在执行的父会话不受打断，空置后自动退出），
+    /// 随后由调用方冷启动携带最新 Skills/MCP 的新宿主。
+    pub(super) fn drain_stale_fingerprint_hosts(
+        self: &Arc<Self>,
+        key: &HostKey,
+        expected_fingerprint: &str,
+        reason: &'static str,
+    ) -> Vec<Arc<AcpHost>> {
+        if expected_fingerprint.is_empty() {
+            return Vec::new();
+        }
+        let matched: Vec<Arc<AcpHost>> = {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            Self::cleanup_dead_hosts_locked(&mut hosts);
+            hosts
+                .iter()
+                .filter(|h| {
+                    if h.key != *key {
+                        return false;
+                    }
+                    let g = h.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    g.state == HostState::Active
+                        && g.skills_mcp_fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| !fp.is_empty() && fp != expected_fingerprint)
+                })
+                .cloned()
+                .collect()
+        };
+        for host in &matched {
+            self.drain_host(host, reason);
+        }
+        matched
+    }
+
+    /// 将所有实例的现有 `Active` 宿主温和标为 `Draining`（用于设置页全局 Skills / MCP 变更后平滑换代）。
+    pub(super) fn drain_all_hosts(
+        self: &Arc<Self>,
+        reason: &'static str,
+    ) -> Vec<Arc<AcpHost>> {
+        let matched: Vec<Arc<AcpHost>> = {
+            let mut hosts = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            Self::cleanup_dead_hosts_locked(&mut hosts);
+            hosts
+                .iter()
+                .filter(|h| h.state() == HostState::Active)
                 .cloned()
                 .collect()
         };
@@ -1810,5 +1889,79 @@ mod tests {
         assert!(h_parent.has_any_attached("nid-cancelled"));
         pool.detach_session_with_token(&h_parent, "nid-cancelled", Some(42), true);
         assert!(!h_parent.has_any_attached("nid-cancelled"));
+    }
+
+    #[tokio::test]
+    async fn skills_mcp_fingerprint_change_drains_old_host_without_disrupting_active_parent() {
+        let pool = AcpPool::new(Arc::new(Notify::new()));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let k = key("antigravity:local", "e:\\fp-check", false);
+
+        let (r1, cold1) = pool
+            .acquire_or_spawn_for_session(k.clone(), None, Some("nid-parent"), None, || {
+                let s = spawns.clone();
+                let k = k.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(cold1);
+        r1.host().init_skills_mcp_fingerprint_if_unset("fp-v1".into());
+        assert_eq!(r1.host().skills_mcp_fingerprint().as_deref(), Some("fp-v1"));
+        let h1 = r1.commit_with_token("nid-parent", "t-parent", 1);
+
+        // 1) 指纹未变：不 drain，直接复用原 Active 宿主。
+        let drained_same = pool.drain_stale_fingerprint_hosts(&k, "fp-v1", "skills_or_mcp_changed");
+        assert!(drained_same.is_empty());
+        assert_eq!(h1.state(), HostState::Active);
+
+        // 2) 指纹变化（例如新装 ego-browser 或改了 mcp_config.json）：旧宿主温和标 Draining，父会话仍保持挂载不被强杀。
+        let drained_changed = pool.drain_stale_fingerprint_hosts(&k, "fp-v2", "skills_or_mcp_changed");
+        assert_eq!(drained_changed.len(), 1);
+        assert_eq!(drained_changed[0].id, h1.id);
+        assert_eq!(h1.state(), HostState::Draining);
+        assert!(h1.has_attached_token("nid-parent", 1));
+
+        // 3) 随后新建侧边/新会话拉起携带新指纹的 Active 宿主，不影响仍在旧宿主上运行的父会话。
+        let (r2, cold2) = pool
+            .acquire_or_spawn_for_session(k.clone(), None, None, None, || {
+                let s = spawns.clone();
+                let k = k.clone();
+                async move {
+                    s.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReadyHostBundle {
+                        key: k,
+                        client: mock_host_client(),
+                        init: Value::Null,
+                        auth: Value::Null,
+                        gemini_root: None,
+                        account: None,
+                    })
+                }
+            })
+            .await
+            .unwrap();
+        assert!(cold2);
+        assert_ne!(r2.host().id, h1.id);
+        r2.host().init_skills_mcp_fingerprint_if_unset("fp-v2".into());
+        let h2 = r2.commit_with_token("nid-side", "t-side", 2);
+        assert_eq!(h2.state(), HostState::Active);
+        assert_eq!(spawns.load(Ordering::Relaxed), 2);
+
+        // 4) 设置页全局 drain_all_hosts 仅温和将 Active 标 Draining。
+        let drained_all = pool.drain_all_hosts("skills_changed");
+        assert_eq!(drained_all.len(), 1);
+        assert_eq!(drained_all[0].id, h2.id);
+        assert_eq!(h2.state(), HostState::Draining);
     }
 }

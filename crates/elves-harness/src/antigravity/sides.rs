@@ -186,6 +186,87 @@ pub(super) fn build_side_system_prompt(anchor_user_turns: Option<u32>) -> String
     format!("{base}\n\n{boundary}")
 }
 
+const SIDE_SKILLS_MAX_ITEMS: usize = 80;
+const SIDE_SKILL_DESC_MAX_CHARS: usize = 120;
+
+/// 将本地扫描到的 `SKILL.md` 路径转换为目标运行环境（Windows 本机或 WSL Linux）可直接读取的路径。
+pub(super) fn format_skill_file_for_runtime(path: &Path, is_local: bool) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(verbatim) = raw.strip_prefix(r"\\?\") {
+        verbatim.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    if is_local {
+        return stripped;
+    }
+    // WSL 实例经 Windows UNC（`\\wsl.localhost\<distro>\...` 或 `\\wsl$\<distro>\...`）读取时，还原为 Linux 绝对路径。
+    let lower = stripped.to_ascii_lowercase();
+    let unc_rest = if lower.starts_with(r"\\wsl.localhost\") {
+        Some(&stripped[r"\\wsl.localhost\".len()..])
+    } else if lower.starts_with(r"\\wsl$\") {
+        Some(&stripped[r"\\wsl$\".len()..])
+    } else {
+        None
+    };
+    if let Some(after_host) = unc_rest
+        && let Some((_, posix_tail)) = after_host.split_once('\\')
+    {
+        return format!("/{}", posix_tail.replace('\\', "/"));
+    }
+    // Windows 盘符路径（如工作区 `E:\code\...`）映射到 WSL `/mnt/e/...`。
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let tail = stripped[3..].replace('\\', "/");
+        return format!("/mnt/{drive}/{tail}");
+    }
+    stripped.replace('\\', "/")
+}
+
+/// 用户要求（2026-12-08，方案 A）：AGY 侧边会话在 `systemPrompt.append` 中同步当前最新磁盘 Skill 清单，
+/// 避免从较早主会话分叉时因父会话 `<skills>` 快照过旧而漏掉新装技能（如 `ego-browser`）导致误降级。
+pub(super) fn build_side_system_prompt_with_skills(
+    anchor_user_turns: Option<u32>,
+    skills: &[local_store::DiscoveredSkillSummary],
+    is_local: bool,
+) -> String {
+    let mut prompt = build_side_system_prompt(anchor_user_turns);
+    if skills.is_empty() {
+        return prompt;
+    }
+    prompt.push_str(
+        "\n\nLatest available skills snapshot (refreshed at side-conversation fork/resume):\n\
+         If inherited parent-thread context contains an older <skills> list, treat the skills below \
+         as authoritative for newly installed or updated skills. When a task matches one of these \
+         skills or the user explicitly names it, read its SKILL.md directly before proceeding; \
+         do not claim the skill is missing or silently fall back to another tool.",
+    );
+    for skill in skills.iter().take(SIDE_SKILLS_MAX_ITEMS) {
+        let runtime_path = format_skill_file_for_runtime(&skill.skill_file, is_local);
+        let desc: String = skill
+            .description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(SIDE_SKILL_DESC_MAX_CHARS)
+            .collect();
+        if desc.is_empty() {
+            prompt.push_str(&format!("\n- {} ({runtime_path})", skill.name));
+        } else {
+            prompt.push_str(&format!("\n- {} ({runtime_path}): {desc}", skill.name));
+        }
+    }
+    prompt
+}
+
 /// 统计父会话中已有用户轮次数（供分叉边界锚点声明使用）。
 fn count_parent_user_turns(turns: &[Value]) -> u32 {
     let count = turns
@@ -306,6 +387,34 @@ fn validate_view_id(value: &str) -> bool {
 }
 
 impl Antigravity {
+    /// 实时扫描目标实例与工作区最新本地 Skills，拼装侧边系统边界与最新技能清单提示词（不阻塞异步运行时）。
+    pub(super) async fn resolve_side_system_prompt(
+        &self,
+        config: &EnvConfig,
+        cwd: &str,
+        gemini_root: Option<PathBuf>,
+        anchor_user_turns: Option<u32>,
+    ) -> String {
+        let root = match gemini_root {
+            Some(path) => Some(path),
+            None => self.resolve_gemini_root(config).await,
+        };
+        let is_local = config.is_local();
+        let trimmed_cwd = cwd.trim();
+        let workspace_path = (!trimmed_cwd.is_empty()).then(|| PathBuf::from(trimmed_cwd));
+        let skills = if let Some(root) = root {
+            let user_home = root.parent().map(Path::to_path_buf);
+            tokio::task::spawn_blocking(move || {
+                local_store::scan_discovered_skills(&root, user_home.as_deref(), workspace_path.as_deref())
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        build_side_system_prompt_with_skills(anchor_user_turns, &skills, is_local)
+    }
+
     /// 锁无阻塞检查会话 ID 是否属于已登记的 Antigravity 侧边会话（含未删临时与持久侧边）。
     pub(crate) fn is_side(&self, id: &str) -> bool {
         self.saved
@@ -782,11 +891,10 @@ impl Antigravity {
         // 计算分叉锚点：记录父会话当前用户轮次数与末轮时间戳，后续重启恢复重建一致提示词与过滤水位。
         let anchor_user_turns = count_parent_user_turns(&parent.turns);
         let fork_parent_latest_turn_ms = latest_turn_timestamp_ms(&parent.turns);
-        let side_prompt = build_side_system_prompt(Some(anchor_user_turns));
 
-        // 复用同上下文共享 `agy acp` 宿主执行 `session/fork`（实测 `_meta.antigravity.systemPrompt.append`
-        // 为严格会话级隔离，不污染主会话，且免去重复冷启动 3.3s 与 ~1.3 GB 内存开销）；
-        // `HostAcquireIntent::ForkFromSession` 类型层保证直接复用父会话所在的 `Active` 宿主。
+        // 复用同上下文共享 `agy acp` 宿主执行 `session/fork`（若 Skills/MCP 指纹变更，
+        // acquire_shared_host 会先温和 Draining 旧宿主并拉起最新宿主，不打断运行中的父会话）；
+        // `HostAcquireIntent::ForkFromSession` 类型层保证常规场景直接复用父会话所在的 `Active` 宿主。
         let (reservation, effective_cwd, _) = self
             .acquire_shared_host(&parent, HostAcquireIntent::ForkFromSession, None)
             .await?;
@@ -802,6 +910,14 @@ impl Antigravity {
                 "当前 Antigravity CLI 版本不支持侧边会话（需要 ACP session/fork 与 systemPrompt.append 能力），请先升级 agy CLI 后再试",
             ));
         }
+        let side_prompt = self
+            .resolve_side_system_prompt(
+                &parent.config,
+                &parent.cwd,
+                host.gemini_root.clone(),
+                Some(anchor_user_turns),
+            )
+            .await;
         let client = host.client.clone();
         let account = host.account.clone();
 
@@ -1802,5 +1918,83 @@ impl Antigravity {
             }
         }
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn side_system_prompt_appends_latest_skills_and_formats_runtime_paths() {
+        assert_eq!(
+            format_skill_file_for_runtime(
+                Path::new(r"\\?\C:\Users\junes\.agents\skills\ego-browser\SKILL.md"),
+                true
+            ),
+            r"C:\Users\junes\.agents\skills\ego-browser\SKILL.md"
+        );
+        assert_eq!(
+            format_skill_file_for_runtime(
+                Path::new(r"\\wsl.localhost\Ubuntu\home\junes\.agents\skills\ego-browser\SKILL.md"),
+                false
+            ),
+            "/home/junes/.agents/skills/ego-browser/SKILL.md"
+        );
+        assert_eq!(
+            format_skill_file_for_runtime(
+                Path::new(r"E:\code\repo\.agents\skills\demo\SKILL.md"),
+                false
+            ),
+            "/mnt/e/code/repo/.agents/skills/demo/SKILL.md"
+        );
+
+        let skills = vec![local_store::DiscoveredSkillSummary {
+            name: "ego-browser".into(),
+            description: "Operate websites via ego-browser".into(),
+            skill_file: PathBuf::from(r"\\?\C:\Users\junes\.agents\skills\ego-browser\SKILL.md"),
+        }];
+        let prompt = build_side_system_prompt_with_skills(Some(2), &skills, true);
+        assert!(prompt.contains(crate::codex::sides::SIDE_CONVERSATION_INSTRUCTIONS));
+        assert!(prompt.contains("first 2 user turns"));
+        assert!(prompt.contains("Latest available skills snapshot"));
+        assert!(prompt.contains(
+            r"- ego-browser (C:\Users\junes\.agents\skills\ego-browser\SKILL.md): Operate websites via ego-browser"
+        ));
+    }
+
+    #[test]
+    fn skills_mcp_fingerprint_reacts_to_new_skill_and_mcp_changes() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let gemini = home.join(".gemini");
+        std::fs::create_dir_all(gemini.join("config")).unwrap();
+        std::fs::create_dir_all(home.join(".agents").join("skills")).unwrap();
+
+        let fp0 = local_store::compute_skills_mcp_fingerprint(Some(&gemini), None);
+        assert!(!fp0.is_empty());
+
+        // 新增 ego-browser skill 后指纹必须变化，且 scan_discovered_skills 能扫描到真实 SKILL.md 路径。
+        let ego_dir = home.join(".agents").join("skills").join("ego-browser");
+        std::fs::create_dir_all(&ego_dir).unwrap();
+        std::fs::write(
+            ego_dir.join("SKILL.md"),
+            "---\nname: ego-browser\ndescription: Browser automation\n---\nBody\n",
+        )
+        .unwrap();
+        let fp1 = local_store::compute_skills_mcp_fingerprint(Some(&gemini), None);
+        assert_ne!(fp0, fp1);
+
+        let found = local_store::scan_discovered_skills(&gemini, Some(home), None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "ego-browser");
+        assert!(found[0].skill_file.ends_with("SKILL.md"));
+
+        // 修改 mcp_config.json 后指纹同样变化。
+        std::fs::write(gemini.join("config").join("mcp_config.json"), r#"{"mcpServers":{}}"#)
+            .unwrap();
+        let fp2 = local_store::compute_skills_mcp_fingerprint(Some(&gemini), None);
+        assert_ne!(fp1, fp2);
     }
 }

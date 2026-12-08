@@ -308,9 +308,11 @@ fn require_registry_revision(payload: &Value) -> Result<&str, SkillError> {
 
 async fn notify_skills_mutated(state: &WebState) {
     invalidate_read_cache(&state.controller.state_dir);
-    // 失效 Codex 与 Claude 服务端技能目录缓存，再广播独立 skillsRevision 触发输入区 `/` 目录刷新。
+    // 失效 Codex、Claude 与 Antigravity 服务端技能目录缓存（AGY 同步温和 Draining 旧宿主），
+    // 再广播独立 skillsRevision 触发输入区 `/` 目录刷新。
     state.controller.harness.invalidate_skills_cache().await;
     state.controller.claude.invalidate_skills_cache().await;
+    state.controller.antigravity.notify_skills_changed().await;
     state
         .controller
         .shared_settings
