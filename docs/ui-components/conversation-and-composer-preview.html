@@ -1,0 +1,1362 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-input-modality="pointer">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Elves 会话内容与编辑框真实渲染效果稿（存档）</title>
+<!-- 直接引用项目生产样式真源，避免手抄样式产生视觉漂移 -->
+<link rel="stylesheet" href="../../assets/harness/style.css">
+<style>
+/* ==========================================================================
+   1. 严格由 assets/harness/features/appearance/theme.js + elver.json 导出的真实色板与字号变量
+   ========================================================================== */
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+  --font-size: 14px;
+  --control-font-size-lg: 14px;
+  --control-font-size-md: 13px;
+  --control-font-size-sm: 12px;
+  --menu-font-size: 13px;
+  --menu-description-font-size: 11px;
+  --menu-search-font-size: 12px;
+  --code-font-size: 12px;
+  --code-font-family: "JetBrains Mono", Consolas, "SFMono-Regular", ui-monospace, monospace;
+  --bg: #ffffff;
+  --text: #1a1c1f;
+  --accent: #0078d4;
+  --on-accent: #ffffff;
+  --text-secondary: rgba(26, 28, 31, 0.711);
+  --muted: rgba(26, 28, 31, 0.621);
+  --sidebar-row-highlight: rgba(26, 28, 31, 0.053);
+  --composer-bg: #ffffff;
+  --composer-hover: #f3f3f3;
+  --control-bg: #ffffff;
+  --control-hover: #f3f3f3;
+  --menu-divider: #dfdfe0;
+  --tooltip-bg: #1a1c1f;
+  --tooltip-text: #ffffff;
+  --side: #f6f6f6;
+  --side-tint: rgba(26, 28, 31, 0.040);
+  --appearance-card-bg: #ffffff;
+  --appearance-card-translucent: rgba(255, 255, 255, 0.520);
+  --surface-translucent: rgba(255, 255, 255, 0.78);
+  --code: #ffffff;
+  --hover: rgba(26, 28, 31, 0.053);
+  --line: rgba(26, 28, 31, 0.078);
+  --line-heavy: rgba(26, 28, 31, 0.117);
+  --line-light: rgba(26, 28, 31, 0.049);
+  --accent-text: #0078d4;
+  --accent-text-hover: #0567b3;
+  --accent-solid: #0078d4;
+  --accent-solid-hover: #137ac9;
+  --accent-solid-active: #207bc1;
+  --accent-soft: #deeef9;
+  --accent-soft-hover: #dbecf9;
+  --accent-soft-active: #d8eaf8;
+  --accent-indicator: #0078d4;
+  --focus-ring: #0078d4;
+  --selection-bg: #d8eaf8;
+  --selection-text: #1a1c1f;
+  --primary-bg: #1a1c1f;
+  --primary-text: #ffffff;
+  --primary-hover: #2c2e31;
+  --primary-active: #3a3c3e;
+  --button-bg: #16a34a;
+  --button-text: #000000;
+  --button-hover: #149644;
+  --button-active: #138f41;
+  --user-message-bg: rgba(26, 28, 31, 0.050);
+  --user-message-text: #1a1c1f;
+  --notice-bg: #e0effa;
+  --notice-text: #1a1c1f;
+  --notice-border: #0078d4;
+  --warning: #a56200;
+  --warning-text: #8a5000;
+  --danger: #b42318;
+  --danger-text: #b42318;
+  --green: #168350;
+  --green-text: #126e42;
+  --skill: #3f86c7;
+  --skill-text: #2563a6;
+  --skill-mention-text: #0071c9;
+  --file-mention-text: #0d6e6e;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #222222;
+  --text: #d4d4d4;
+  --accent: #0078d4;
+  --on-accent: #ffffff;
+  --text-secondary: rgba(212, 212, 212, 0.765);
+  --muted: rgba(212, 212, 212, 0.675);
+  --sidebar-row-highlight: rgba(212, 212, 212, 0.078);
+  --composer-bg: #393939;
+  --composer-hover: #454545;
+  --control-bg: #323232;
+  --control-hover: #3f3f3f;
+  --menu-divider: #4b4b4b;
+  --tooltip-bg: #323232;
+  --tooltip-text: #d4d4d4;
+  --side: #1d1d1d;
+  --side-tint: rgba(0, 0, 0, 0.160);
+  --appearance-card-bg: #323232;
+  --appearance-card-translucent: rgba(50, 50, 50, 0.520);
+  --surface-translucent: rgba(50, 50, 50, 0.72);
+  --code: #2e2e2e;
+  --hover: rgba(212, 212, 212, 0.078);
+  --line: rgba(212, 212, 212, 0.084);
+  --line-heavy: rgba(212, 212, 212, 0.156);
+  --line-light: rgba(212, 212, 212, 0.042);
+  --accent-text: #63ade5;
+  --accent-text-hover: #77b4e2;
+  --accent-solid: #0078d4;
+  --accent-solid-hover: #137ac9;
+  --accent-solid-active: #207bc1;
+  --accent-soft: #001e35;
+  --accent-soft-hover: #002039;
+  --accent-soft-active: #00233e;
+  --accent-indicator: #0078d4;
+  --focus-ring: #538cb6;
+  --selection-bg: #00233e;
+  --selection-text: #d4d4d4;
+  --primary-bg: #d4d4d4;
+  --primary-text: #323232;
+  --primary-hover: #c6c6c6;
+  --primary-active: #bbbbbb;
+  --button-bg: #16a34a;
+  --button-text: #ffffff;
+  --button-hover: #29aa58;
+  --button-active: #29aa59;
+  --user-message-bg: rgba(212, 212, 212, 0.050);
+  --user-message-text: #d4d4d4;
+  --notice-bg: #1b3549;
+  --notice-text: #d4d4d4;
+  --notice-border: #0a7ed6;
+  --warning: #f4bb4f;
+  --warning-text: #f4bb4f;
+  --danger: #ff9c97;
+  --danger-text: #ff9c97;
+  --green: #77c7a0;
+  --green-text: #77c7a0;
+  --skill: #75b7ef;
+  --skill-text: #75b7ef;
+  --skill-mention-text: #63ade5;
+  --file-mention-text: #5eead4;
+}
+
+/* 背景图模式仅用于演示 :root[data-has-background="true"] 的真实磨砂规则 */
+:root[data-has-background="true"] body {
+  background-image:
+    radial-gradient(circle at 14% 16%, rgba(0, 120, 212, 0.22), transparent 44%),
+    radial-gradient(circle at 84% 22%, rgba(22, 163, 74, 0.18), transparent 42%),
+    radial-gradient(circle at 52% 84%, rgba(168, 85, 247, 0.16), transparent 46%),
+    linear-gradient(135deg, color-mix(in srgb, var(--bg) 88%, #0078d4), var(--bg));
+  background-attachment: fixed;
+}
+
+/* ==========================================================================
+   2. 归档审阅外壳（严格避免覆盖任何生产组件规则）
+   ========================================================================== */
+html, body {
+  max-width: 100%;
+  overflow-x: clip;
+}
+body {
+  min-height: 100vh;
+}
+.archive-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 120;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--line-heavy);
+  background: color-mix(in srgb, var(--bg) 92%, transparent);
+  backdrop-filter: blur(10px);
+}
+.archive-topbar h1 { margin: 0; font-size: 15px; font-weight: 600; }
+.archive-topbar p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+.archive-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.archive-seg {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--line-heavy);
+  border-radius: 8px;
+  background: var(--side);
+}
+.archive-seg button,
+.archive-btn {
+  border: 0;
+  border-radius: 6px;
+  padding: 5px 10px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.archive-seg button.active {
+  background: var(--control-bg);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.archive-btn {
+  border: 1px solid var(--line-heavy);
+  background: var(--control-bg);
+  color: var(--text);
+}
+.archive-btn:hover { background: var(--control-hover); }
+.archive-btn.active {
+  border-color: var(--accent-indicator);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.archive-page {
+  max-width: 990px;
+  margin: 0 auto;
+  padding: 20px 20px 72px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+.archive-panel {
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--line-heavy);
+  border-radius: 14px;
+  background: var(--bg);
+  overflow: hidden;
+}
+:root[data-has-background="true"] .archive-panel {
+  background: transparent;
+}
+.archive-panel[hidden] { display: none; }
+.archive-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line-heavy);
+  background: color-mix(in srgb, var(--side) 88%, transparent);
+}
+.archive-panel-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.archive-panel-head p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+
+/* 真实会话列容器（重置 .remote-shell 的整屏双列网格壳，保留 data-mobile-navigation 驱动 .composer-attachments 80px/40px 切换） */
+.remote-shell.archive-stage {
+  display: block;
+  width: 100%;
+  max-width: none;
+  height: auto;
+  overflow: visible;
+  --content-padding-start: 24px;
+  --content-padding-end: 24px;
+  --safe-area-bottom: 0px;
+  margin: 0 auto;
+}
+.archive-stage .messages {
+  overflow: visible;
+  flex: none;
+  padding: 22px 24px 16px;
+}
+.archive-stage .composer-area {
+  padding-left: 24px;
+  padding-right: 24px;
+}
+
+/* 真实手机屏（<=760px）直接全宽贴边铺满，消除外框留白与竖向边框线 */
+@media (max-width: 760px) {
+  .archive-topbar { padding: 10px 12px; }
+  .archive-page { max-width: 100%; padding: 0 0 48px; gap: 16px; }
+  .archive-panel { border-left: 0; border-right: 0; border-radius: 0; }
+  .archive-panel-head { padding: 10px 14px; }
+  .archive-stage .messages { padding: 16px 14px 12px; }
+  .archive-stage .composer-area { padding: 4px 12px 20px; }
+  .archive-note { padding: 10px 12px 6px; }
+  body[data-viewport="mobile"] .archive-stage {
+    max-width: 100%;
+    border-left: 0;
+    border-right: 0;
+  }
+}
+
+/* 桌面浏览器内模拟 <=760px 手机端窄屏断点（仅镜像 style.css 中真实 @media(max-width:760px) 规则） */
+body[data-viewport="mobile"] .archive-stage {
+  max-width: 390px;
+  border-left: 1px dashed var(--line-heavy);
+  border-right: 1px dashed var(--line-heavy);
+}
+body[data-viewport="mobile"] .archive-stage .messages { padding: 18px 14px 12px; }
+body[data-viewport="mobile"] .archive-stage .composer-area { padding: 4px 12px 24px; }
+body[data-viewport="mobile"] .archive-stage .user-bubble { max-width: 95%; font-size: var(--font-size); }
+body[data-viewport="mobile"] .archive-stage .message-image-link,
+body[data-viewport="mobile"] .archive-stage .message-image { max-width: min(100%, 120px); }
+body[data-viewport="mobile"] .archive-stage .message-image { max-height: 120px; }
+body[data-viewport="mobile"] .archive-stage .user-attachments,
+body[data-viewport="mobile"] .archive-stage .image-view-body { --thumbnail-size: 50px; }
+body[data-viewport="mobile"] .archive-stage .user-attachments .message-image-link,
+body[data-viewport="mobile"] .archive-stage .user-attachments .message-image {
+  width: var(--thumbnail-size);
+  height: var(--thumbnail-size);
+  max-width: var(--thumbnail-size);
+  max-height: var(--thumbnail-size);
+}
+body[data-viewport="mobile"] .archive-stage .message-video-preview { --video-preview-max: 120px; }
+body[data-viewport="mobile"] .archive-stage .message-video-name { padding: 5px 6px; }
+body[data-viewport="mobile"] .archive-stage .message-quote-line,
+body[data-viewport="mobile"] .archive-stage .message-quote-chip,
+body[data-viewport="mobile"] .archive-stage .quote-compact-summary-pill { min-height: 32px; }
+body[data-viewport="mobile"] .archive-stage .message-quotes-bar.is-multi { max-width: 100%; }
+body[data-viewport="mobile"] .archive-stage .quote-pill { min-height: 32px; }
+body[data-viewport="mobile"] .archive-stage .message-file-attachment { max-width: min(100%, 168px); }
+body[data-viewport="mobile"] .archive-stage .quote-pill,
+body[data-viewport="mobile"] .archive-stage .message-quotes-bar.is-single,
+body[data-viewport="mobile"] .archive-stage .message-quote-line,
+body[data-viewport="mobile"] .archive-stage .message-quote-chip { max-width: min(100%, 140px); }
+body[data-viewport="mobile"] .archive-stage .quote-pill-main { min-height: 32px; }
+body[data-viewport="mobile"] .archive-stage .quote-pill-rm { width: 32px; min-height: 32px; }
+body[data-viewport="mobile"] .archive-stage .quote-clear-all { min-height: 32px; }
+body[data-viewport="mobile"] .archive-stage .composer-toolbar { margin-left: -7px; gap: 6px; }
+body[data-viewport="mobile"] .archive-stage .composer-toolbar > .composer-controls { gap: 2px; }
+body[data-viewport="mobile"] .archive-stage .composer-toolbar .permission-button { flex: 0 0 28px; width: 28px; max-width: 28px; height: 36px; gap: 0; padding: 0; }
+body[data-viewport="mobile"] .archive-stage .composer-toolbar .permission-button-label { display: none; }
+body[data-viewport="mobile"] .archive-stage .composer-toolbar .fast-button { height: 36px; flex-basis: 32px; width: 32px; }
+body[data-viewport="mobile"] .archive-stage .composer-toolbar .fast-button:not([hidden]) + .model-button { margin-left: 0; }
+body[data-viewport="mobile"] .archive-stage .composer-toolbar .model-button { min-height: 36px; max-width: 100%; }
+body[data-viewport="mobile"] .archive-stage .composer .send-button { width: 36px; height: 36px; }
+body[data-viewport="mobile"] .archive-stage .user-message-action,
+body[data-viewport="mobile"] .archive-stage .agent-message > .message-action-space .message-time { opacity: 1; }
+body[data-viewport="mobile"] .archive-stage .composer-anchor > .composer-metrics { gap: 7px; }
+body[data-viewport="mobile"] .archive-stage .queued-message-file-attachment { max-width: 110px; }
+
+.archive-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 6px 0 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.archive-divider::before,
+.archive-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.archive-note {
+  padding: 10px 24px 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+body[data-viewport="mobile"] .archive-note { padding: 10px 12px 6px; }
+
+/* 演示媒体弹窗与提示 */
+dialog.archive-media-dialog {
+  padding: 0;
+  border: 1px solid var(--line-heavy);
+  border-radius: 12px;
+  background: var(--control-bg);
+  color: var(--text);
+  max-width: min(520px, calc(100vw - 32px));
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+dialog.archive-media-dialog::backdrop { background: #000b; }
+.archive-media-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--menu-divider);
+  font-size: 13px;
+  font-weight: 600;
+}
+.archive-media-body { padding: 14px; text-align: center; }
+
+#archive-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%) translateY(8px);
+  z-index: 650;
+  padding: 9px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--notice-border);
+  background: var(--notice-bg);
+  color: var(--notice-text);
+  font-size: 12.5px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease, transform 150ms ease;
+  max-width: calc(100vw - 32px);
+}
+#archive-toast.visible { opacity: 1; transform: translateX(-50%) translateY(0); }
+</style>
+</head>
+<body data-viewport="desktop">
+  <header class="archive-topbar">
+    <div>
+      <h1>Elves 会话内容与编辑框真实渲染效果稿</h1>
+      <p>直接加载生产样式 <code>../../assets/harness/style.css</code> + 真实 Elver 色板与生产 DOM 结构（<code>items.js</code> · <code>attachments.js</code> · <code>quotes/render.js</code> · <code>session-composer.js</code> · <code>queue.js</code> · <code>scheduled-message.js</code>）</p>
+    </div>
+    <div class="archive-controls">
+      <div class="archive-seg" role="group" aria-label="视图切换">
+        <button type="button" data-view-btn="both" class="active">两项全览</button>
+        <button type="button" data-view-btn="conversation">仅项一：会话内容</button>
+        <button type="button" data-view-btn="composer">仅项二：编辑框</button>
+      </div>
+      <div class="archive-seg" role="group" aria-label="主题切换">
+        <button type="button" data-theme-btn="light" class="active">浅色</button>
+        <button type="button" data-theme-btn="dark">深色</button>
+      </div>
+      <div class="archive-seg" role="group" aria-label="视口切换">
+        <button type="button" data-viewport-btn="desktop" class="active">PC 宽屏</button>
+        <button type="button" data-viewport-btn="mobile">手机 390px</button>
+      </div>
+      <button type="button" id="toggle-bg" class="archive-btn">背景图磨砂：关</button>
+    </div>
+  </header>
+
+  <main class="archive-page">
+    <!-- ==================================================================
+         项一：会话内容真实渲染
+         ================================================================== -->
+    <section id="sec-conversation" class="archive-panel">
+      <div class="archive-panel-head">
+        <div>
+          <h2>项一 · 会话内容真实渲染</h2>
+          <p>真实四层顺序：<code>.user-attachments</code>（图片 PC 80×80 / 手机 50×50）→ <code>.user-file-attachments</code>（文件/视频/文件夹胶囊 PC ≤200px / 手机 ≤168px）→ <code>.message-quotes-bar</code>（去来源描述静态胶囊 PC ≤200px / 手机 ≤140px）→ <code>.user-bubble</code>（<code>/skill</code> 与行内 <code>@文件/@目录</code>）→ <code>.message-action-space</code>；以及 AI 回复图文、多比例视频卡（16:9 / 9:16 / 1:1，PC ≤150px / 手机 ≤120px）、代码块与运行态子代理</p>
+        </div>
+      </div>
+      <div class="remote-shell archive-stage" data-mobile-navigation="false">
+        <div id="conversation-messages" class="messages"></div>
+      </div>
+    </section>
+
+    <!-- ==================================================================
+         项二：编辑框真实渲染
+         ================================================================== -->
+    <section id="sec-composer" class="archive-panel">
+      <div class="archive-panel-head">
+        <div>
+          <h2>项二 · 编辑框真实渲染</h2>
+          <p>真实结构：<code>.composer-context</code>（<code>#queued-area</code> + <code>#scheduled-area</code>）→ <code>form.composer</code>（<code>padding: 8px</code>，上方 <code>.composer-attachments</code> PC 80×80 / 手机 40×40、下方 <code>.composer-context-bar</code> 可点弹预览 Popover、<code>.prompt-editor</code> 80px 行内芯片、<code>.composer-toolbar</code> 28px 发送圆钮）→ 底部 20px <code>.composer-metrics</code> 与 <code>.claude-usage</code></p>
+        </div>
+        <div class="archive-controls">
+          <div class="archive-seg" role="group" aria-label="编辑框状态">
+            <button type="button" data-composer-mode="full" class="active">满载组合态</button>
+            <button type="button" data-composer-mode="quotes-only">空正文仅引用</button>
+            <button type="button" data-composer-mode="compact">审批停靠紧凑态</button>
+          </div>
+          <button type="button" id="reset-composer-demo" class="archive-btn">重置演示项</button>
+        </div>
+      </div>
+      <div class="remote-shell archive-stage" data-mobile-navigation="false">
+        <div id="composer-mode-note" class="archive-note"></div>
+        <div id="composer-host" class="composer-area"></div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="archive-media-dialog" class="archive-media-dialog">
+    <div class="archive-media-head">
+      <span id="archive-media-title">媒体预览</span>
+      <button type="button" id="archive-media-close" class="quote-preview-close" aria-label="关闭"></button>
+    </div>
+    <div id="archive-media-body" class="archive-media-body"></div>
+  </dialog>
+  <div id="archive-toast" role="status" aria-live="polite"></div>
+
+<script>
+/* ==========================================================================
+   1. 严格移植自 assets/harness/ui/icons.js 的真实 SVG 路径与 viewBox 规则
+   ========================================================================== */
+const ICON_PATHS = {
+  folder: '<path d="M3 9V5a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v2"/><path d="M3 10h18l-3 10H3a1 1 0 0 1-1-1Z"/>',
+  folderClosed: '<path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z"/><path d="M2 10h20"/>',
+  document: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>',
+  fileChange: '<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6M8 14h8m-4-4v8"/>',
+  code: '<path d="m8 7-5 5 5 5m8-10 5 5-5 5m-3-12-2 14"/>',
+  quote: '<path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-6l-4 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M10.2 9.2 8.8 13M15.2 9.2 13.8 13"/>',
+  locate: '<path d="M7 17 17 7M9 7h8v8"/>',
+  skillCard: '<path d="M8.5 6V5a2 2 0 0 1 2-2h7.5a2 2 0 0 1 2 2v10.5a2 2 0 0 1-2 2h-1"/><rect x="4.5" y="6.5" width="12" height="14.5" rx="2.2"/><path class="skill-card-glow" d="M10.5 10.6c.25 1.85 1 2.6 2.85 2.85-1.85.25-2.6 1-2.85 2.85-.25-1.85-1-2.6-2.85-2.85 1.85-.25 2.6-1 2.85-2.85Z" fill="currentColor" stroke="none"/><path class="skill-card-star" d="M10.5 10.6c.25 1.85 1 2.6 2.85 2.85-1.85.25-2.6 1-2.85 2.85-.25-1.85-1-2.6-2.85-2.85 1.85-.25 2.6-1 2.85-2.85Z"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  shield: '<path d="M12 3 4 6v6c0 4.5 5 7.7 8 9 3-1.3 8-4.5 8-9V6Z"/><path d="m8.5 11.5 2.5 2.5 4.5-5"/>',
+  chevron: '<path d="m6 9 6 6 6-6"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  recent: '<path d="M8 3a5 5 0 1 1-4.4 2.6"/><path d="M1.5 3.5v3h3"/><path d="M8 5v3l2 1.5"/>',
+  queue: '<path d="M8 6h12M8 12h12M8 18h8"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/>',
+  steer: '<path d="M4 5v5a4 4 0 0 0 4 4h12m-5-5 5 5-5 5"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/>',
+  edit: '<path d="m16 3 5 5-12 12-6 1 1-6Z"/><path d="m13 6 5 5"/>',
+  arrowUp: '<path d="M12 19V5m-6 6 6-6 6 6"/>'
+};
+
+function el(tag, className = "", text = "") {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+function svgMarkup(name) {
+  const isRecent = name === "recent";
+  const viewBox = isRecent ? "0 0 16 16" : "0 0 24 24";
+  const sw = isRecent ? "1.3" : "1.6";
+  return `<svg viewBox="${viewBox}" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">${ICON_PATHS[name] || ""}</svg>`;
+}
+function icon(name) {
+  const node = el("span", "ui-icon");
+  node.setAttribute("aria-hidden", "true");
+  node.innerHTML = svgMarkup(name);
+  return node;
+}
+
+/* 与 assets/harness/ui/file-icons.js 完全对齐的格式彩色文件与文件夹图标 */
+const WORKSPACE_FILE_ICONS = {
+  video: { light: "#7852b2", dark: "#bda0ed", paths: '<rect x="2.5" y="3.5" width="15" height="13" rx="1.7" fill="currentColor" fill-opacity=".10"/><path d="M5 3.5v13M15 3.5v13M2.5 7H5M2.5 12H5M15 7h2.5M15 12h2.5"/><path d="m8 7.2 4.3 2.8L8 12.8Z" fill="currentColor" stroke="none"/>' },
+  audio: { light: "#167c89", dark: "#78c4ce", paths: '<path d="M8 14V5l8-2v9M8 7.5l8-2"/><ellipse cx="5.6" cy="14.5" rx="2.6" ry="2" fill="currentColor" fill-opacity=".18"/><ellipse cx="13.5" cy="12.5" rx="2.5" ry="2" fill="currentColor" fill-opacity=".18"/>' },
+  spreadsheet: { light: "#2b7b50", dark: "#82c69b", paths: '<rect x="3" y="2.5" width="14" height="15" rx="1.3" fill="currentColor" fill-opacity=".08"/><path d="M3 7h14M3 12h14M8 7v10.5"/><path d="M3.7 3.2h12.6v3.1H3.7Z" fill="currentColor" fill-opacity=".24" stroke="none"/>' },
+  pdf: { light: "#bb4a45", dark: "#ed9690", paths: '<path d="M4.5 2.5h7l4 4v11h-11Z" fill="currentColor" fill-opacity=".08"/><path d="M11.5 2.5v4h4"/><rect x="2" y="10" width="16" height="6.5" rx="1.2" fill="currentColor" stroke="none"/><text x="10" y="14.8" text-anchor="middle" font-family="Arial,sans-serif" font-size="5.5" font-weight="700" letter-spacing=".2" fill="var(--bg,#fff)" stroke="none">PDF</text>' },
+  text: { light: "#747f8c", dark: "#adb7c3", paths: '<path d="M4.5 2.5h7l4 4v11h-11Z" fill="currentColor" fill-opacity=".08"/><path d="M11.5 2.5v4h4"/><path d="M7.2 9h5.6M7.2 12h5.6M7.2 15h3.9"/>' },
+  folder: { light: "#9c7531", dark: "#d6b77b", paths: '<path d="M2.5 6A1.5 1.5 0 0 1 4 4.5h4.5l2 2H16A1.5 1.5 0 0 1 17.5 8v7A1.5 1.5 0 0 1 16 16.5H4a1.5 1.5 0 0 1-1.5-1.5Z" fill="currentColor" fill-opacity=".10"/><path d="M2.5 8.5h15"/>' },
+  file: { light: "#7b8590", dark: "#adb8c4", paths: '<path d="M4.5 2.5h7l4 4v11h-11Z" fill="currentColor" fill-opacity=".08"/><path d="M11.5 2.5v4h4"/>' }
+};
+function workspaceFileKind(name, folder = false) {
+  if (folder) return "folder";
+  const lower = String(name || "").toLowerCase();
+  if (/\.(?:mp4|webm|mov|mkv|avi|m4v|ogv)$/.test(lower)) return "video";
+  if (/\.(?:mp3|wav|m4a|flac|aac|ogg|opus)$/.test(lower)) return "audio";
+  if (/\.(?:xlsx?|xlsm|xltx|ods|csv|tsv)$/.test(lower)) return "spreadsheet";
+  if (/\.pdf$/.test(lower)) return "pdf";
+  if (/\.(?:txt|log|rst)$/.test(lower)) return "text";
+  return "file";
+}
+function fileFormatIcon(name, folder = false) {
+  const kind = workspaceFileKind(name, folder);
+  const spec = WORKSPACE_FILE_ICONS[kind] || WORKSPACE_FILE_ICONS.file;
+  const node = el("span", "ui-icon workspace-file-icon");
+  node.setAttribute("data-file-icon", kind);
+  node.setAttribute("aria-hidden", "true");
+  node.style.setProperty("--file-icon-light", spec.light);
+  node.style.setProperty("--file-icon-dark", spec.dark);
+  node.innerHTML = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${spec.paths}</svg>`;
+  return node;
+}
+
+/* 离线 SVG DataURL 图片与视频封面 */
+function makeImageDataUrl(c1, c2, title, subtitle) {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="200" viewBox="0 0 320 200">
+    <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs>
+    <rect width="320" height="200" fill="url(#g)"/>
+    <rect x="20" y="22" width="280" height="156" rx="12" fill="rgba(15,23,42,0.42)" stroke="rgba(255,255,255,0.22)"/>
+    <circle cx="44" cy="44" r="5" fill="#fb7185"/><circle cx="62" cy="44" r="5" fill="#fbbf24"/><circle cx="80" cy="44" r="5" fill="#4ade80"/>
+    <text x="36" y="96" fill="#ffffff" font-family="Segoe UI,Microsoft YaHei,sans-serif" font-size="18" font-weight="600">${title}</text>
+    <text x="36" y="124" fill="rgba(255,255,255,0.82)" font-family="Consolas,monospace" font-size="13">${subtitle}</text>
+    <rect x="36" y="142" width="160" height="10" rx="5" fill="rgba(255,255,255,0.26)"/>
+  </svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+const SAMPLE_IMG_UI = makeImageDataUrl("#0284c7", "#4f46e5", "UI 布局截图", "1280×820 · PNG");
+function makePortraitImageDataUrl(c1, c2, title, subtitle) {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="320" viewBox="0 0 180 320">
+    <defs><linearGradient id="gp" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs>
+    <rect width="180" height="320" fill="url(#gp)"/>
+    <rect x="14" y="18" width="152" height="284" rx="12" fill="rgba(15,23,42,0.38)" stroke="rgba(255,255,255,0.22)"/>
+    <text x="24" y="148" fill="#ffffff" font-family="Segoe UI,Microsoft YaHei,sans-serif" font-size="16" font-weight="600">${title}</text>
+    <text x="24" y="172" fill="rgba(255,255,255,0.82)" font-family="Consolas,monospace" font-size="11">${subtitle}</text>
+  </svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+const SAMPLE_IMG_ERR = makePortraitImageDataUrl("#dc2626", "#9333ea", "手机竖屏截图", "1080×1920 · PNG");
+function makeVideoPoster(width, height, c1, c2, title, subtitle) {
+  const pad = Math.round(Math.min(width, height) * 0.08);
+  const titleSize = width < 180 ? 14 : 16;
+  const subSize = width < 180 ? 11 : 12;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+    <defs><linearGradient id="vg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs>
+    <rect width="${width}" height="${height}" fill="url(#vg)"/>
+    <rect x="${pad}" y="${pad}" width="${width - pad * 2}" height="${height - pad * 2}" rx="10" fill="rgba(15,23,42,0.34)" stroke="rgba(255,255,255,0.22)"/>
+    <text x="${pad + 10}" y="${Math.round(height * 0.34)}" fill="#ffffff" font-family="Segoe UI,Microsoft YaHei,sans-serif" font-size="${titleSize}" font-weight="600">${title}</text>
+    <text x="${pad + 10}" y="${Math.round(height * 0.34) + 20}" fill="rgba(255,255,255,0.84)" font-family="Consolas,monospace" font-size="${subSize}">${subtitle}</text>
+  </svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+const SAMPLE_VIDEO_POSTER = makeVideoPoster(256, 144, "#0f766e", "#1d4ed8", "横屏录屏 00:18", "16:9 · 256×144");
+const SAMPLE_VIDEO_PORTRAIT = makeVideoPoster(144, 256, "#92400e", "#1e293b", "竖屏实拍", "9:16 · 144×256");
+const SAMPLE_VIDEO_SQUARE = makeVideoPoster(256, 256, "#4338ca", "#0f766e", "方形演示", "1:1 · 256×256");
+const SAMPLE_AI_DIAGRAM = makeImageDataUrl("#0369a1", "#0f766e", "渲染结果预览", "assets/preview.png");
+
+let toastTimer = 0;
+function showToast(msg) {
+  const box = document.getElementById("archive-toast");
+  box.textContent = msg;
+  box.classList.add("visible");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => box.classList.remove("visible"), 2400);
+}
+
+const mediaDialog = document.getElementById("archive-media-dialog");
+document.getElementById("archive-media-close").append(icon("close"));
+document.getElementById("archive-media-close").onclick = () => mediaDialog.close();
+mediaDialog.addEventListener("click", e => { if (e.target === mediaDialog) mediaDialog.close(); });
+function openMediaPreview(kind, title, src) {
+  document.getElementById("archive-media-title").textContent = `${kind === "video" ? "视频预览" : "图片预览"} · ${title}`;
+  document.getElementById("archive-media-body").innerHTML = kind === "video"
+    ? `<img src="${src}" alt="${title}" style="width:100%;border-radius:8px;border:1px solid var(--line)"><p style="margin:10px 0 0;font-size:12px;color:var(--muted)">真实运行时此处打开统一视频预览弹窗（#video-preview-dialog，含播放与进度控制）。</p>`
+    : `<img src="${src}" alt="${title}" style="width:100%;border-radius:8px;border:1px solid var(--line)">`;
+  mediaDialog.showModal();
+}
+
+/* ==========================================================================
+   2. 严格对齐 quotes/model.js + quotes/render.js（含最新去除来源描述逻辑）
+   ========================================================================== */
+function quoteBaseName(p) {
+  const clean = String(p || "").replaceAll("\\", "/").replace(/\/+$/, "");
+  return clean.split("/").at(-1) || clean;
+}
+function quoteIconName(quote) {
+  switch (quote?.kind) {
+    case "workspaceFile": return quote?.fileKind === "folder" ? "folder" : "document";
+    case "file": return "code";
+    case "diff": return "fileChange";
+    case "doc": return "document";
+    case "code": return "code";
+    default: return "quote";
+  }
+}
+function quoteShortLabel(quote) {
+  if (!quote || typeof quote !== "object") return "引用内容";
+  if (quote.path) {
+    const base = quoteBaseName(quote.path);
+    const lines = quote.lineStart
+      ? (quote.lineEnd && quote.lineEnd > quote.lineStart ? `:L${quote.lineStart}-L${quote.lineEnd}` : `:L${quote.lineStart}`)
+      : "";
+    if (quote.kind === "workspaceFile") return base;
+    if (quote.kind === "diff") return `± ${base}${lines}`;
+    if (quote.kind === "file") return `${base}${lines}`;
+    if (quote.kind === "doc") return quote.location ? `${base} · ${quote.location}` : base;
+    return `${base}${lines}`;
+  }
+  return quote.label || "引用内容";
+}
+function quotePreviewText(quote) {
+  if (!quote) return "";
+  if (quote.preview) return quote.preview;
+  return String(quote.text || "").replace(/\s+/g, " ").trim().slice(0, 120);
+}
+function quoteDisplayLabel(quote) {
+  if (!quote || typeof quote !== "object") return "引用内容";
+  if (quote.path) return quoteShortLabel(quote);
+  const preview = quotePreviewText(quote);
+  if (preview) return preview;
+  return quoteShortLabel(quote);
+}
+
+function locateQuote(quote) {
+  if (quote.sourceMessageId) {
+    const target = document.querySelector(`[data-item-id="${CSS.escape(quote.sourceMessageId)}"]`);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.remove("quote-locate-pulse");
+      void target.offsetWidth;
+      target.classList.add("quote-locate-pulse");
+      setTimeout(() => target.classList.remove("quote-locate-pulse"), 1600);
+      showToast(`已定位原消息：${quoteDisplayLabel(quote)}`);
+      return;
+    }
+  }
+  if (quote.kind === "diff" && quote.path) {
+    showToast(`打开变更差异：${quote.path}${quote.lineStart ? `:L${quote.lineStart}` : ""}`);
+    return;
+  }
+  if (quote.path) {
+    showToast(`打开工作区${quote.fileKind === "folder" ? "目录" : "文件"}：${quote.path}${quote.lineStart ? `:L${quote.lineStart}` : ""}`);
+    return;
+  }
+  showToast("纯文本摘录，无原文锚点");
+}
+
+function renderMessageQuotesBar(refs) {
+  if (!Array.isArray(refs) || !refs.length) return null;
+  const isSingle = refs.length === 1;
+  const wrap = el("div", `message-quotes-bar${isSingle ? " is-single" : " is-multi"}`);
+  wrap.dataset.noQuote = "true";
+  for (const quote of refs) {
+    const btn = el("button", isSingle ? "message-quote-line" : "message-quote-chip");
+    btn.type = "button";
+    btn.dataset.kind = quote.kind || "message";
+    if (quote.role) btn.dataset.role = quote.role;
+    const displayText = quoteDisplayLabel(quote);
+    const hasPath = Boolean(quote.path);
+    btn.title = hasPath ? quote.path : displayText;
+    btn.setAttribute("aria-label", `定位引用 ${displayText}`);
+    const ico = icon(quoteIconName(quote));
+    ico.classList.add("message-quote-icon");
+    const labelEl = el("span", "message-quote-label", displayText);
+    if (hasPath || quote.kind === "code") labelEl.classList.add("is-mono");
+    btn.append(ico, labelEl);
+    btn.onclick = () => locateQuote(quote);
+    wrap.append(btn);
+  }
+  return wrap;
+}
+
+/* 严格对齐 media.js L601：目录使用 folderClosed，文件使用 document */
+function inlineFileHtml({ path, dirPrefix = "", isDir = false, unresolved = false }) {
+  const base = quoteBaseName(path);
+  const shown = isDir && !base.endsWith("/") ? `${base}/` : base;
+  const iconSvg = `<span class="inline-file-icon" aria-hidden="true">${svgMarkup(isDir ? "folderClosed" : "document")}</span>`;
+  const prefixHtml = dirPrefix ? `<span class="inline-file-dir-prefix">${dirPrefix}/</span>` : "";
+  if (unresolved) {
+    return `<span class="inline-file message-file-mention" data-file-mention-path="${path}" data-file-mention-unresolved="true" title="文件当前不存在于工作区：${path}">${iconSvg}<span class="inline-file-name">${prefixHtml}${shown}</span></span>`;
+  }
+  return `<a class="inline-file message-file-mention" href="#open-file" data-file-mention-path="${path}" data-file-mention-dir="${isDir ? "true" : "false"}" title="${path}">${iconSvg}<span class="inline-file-name">${prefixHtml}${shown}</span></a>`;
+}
+
+function inlineSkillHtml(name, skillPath, inEditor = false) {
+  const cls = inEditor ? "inline-skill" : "inline-skill message-skill";
+  const attr = inEditor ? 'data-skill-openable="true"' : 'data-skill-interactive="true"';
+  return `<span class="${cls}" ${attr} data-skill-path="${skillPath}"><span class="inline-skill-icon" aria-hidden="true">${svgMarkup("skillCard")}</span><span class="inline-skill-name">${name}</span></span>`;
+}
+
+/* 严格对齐 attachments.js L75-77：videoPreviewMarkup */
+function renderVideoPreviewCard(title, posterSrc) {
+  const btn = el("button", "message-video-preview");
+  btn.type = "button";
+  btn.innerHTML = `<span class="message-video-cover"><img class="message-video-poster" src="${posterSrc}" alt="${title}"><span class="message-video-badge">▶</span></span><span class="message-video-name">${title}</span>`;
+  btn.onclick = () => openMediaPreview("video", title, posterSrc);
+  return btn;
+}
+
+/* 严格对齐 message-actions.js L58-96：用户与 AI 消息操作栏 */
+function createMessageActionSpace({ user, timeText }) {
+  const space = el("div", "message-action-space");
+  const panel = el("div", `message-actions${user ? " user-message-action" : ""}`);
+  panel.setAttribute("aria-label", "消息操作");
+  const makeBtn = (iconName, label, extra = "") => {
+    const b = el("button", `message-action-button${extra ? " " + extra : ""}`);
+    b.type = "button";
+    b.title = label;
+    b.setAttribute("aria-label", label);
+    b.append(icon(iconName));
+    b.onclick = () => showToast(`触发消息操作：${label}`);
+    return b;
+  };
+  const time = el("time", "message-time", timeText);
+  if (user) {
+    panel.append(time, makeBtn("copy", "复制用户消息"), makeBtn("edit", "编辑并再次发送"));
+  } else {
+    panel.append(makeBtn("copy", "复制回复"), makeBtn("more", "更多操作", "message-more-button"), time);
+  }
+  space.append(panel);
+  return space;
+}
+
+/* ==========================================================================
+   3. 项一：会话内容真实渲染
+   ========================================================================== */
+function mountConversationSection() {
+  const host = document.getElementById("conversation-messages");
+  host.replaceChildren();
+
+  // ---- Turn 1：子代理条目 + AI 回复（代码块、隐式文件路径、图片、视频、底部操作栏） ----
+  const turn1 = el("section", "turn");
+  const subagent = el("article", "subagent-item running");
+  subagent.setAttribute("role", "button");
+  subagent.tabIndex = 0;
+  subagent.innerHTML = `
+    <span class="subagent-icon" data-variant="0" aria-hidden="true"><svg viewBox="0 0 20 20" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><circle cx="10" cy="5" r="3"/><circle cx="14.33" cy="7.5" r="3"/><circle cx="14.33" cy="12.5" r="3"/><circle cx="10" cy="15" r="3"/><circle cx="5.67" cy="12.5" r="3"/><circle cx="5.67" cy="7.5" r="3"/><circle cx="10" cy="10" r="3"/></svg></span>
+    <strong class="subagent-title">前端资源核查子代理</strong>
+    <span class="subagent-state">执行中</span>
+  `;
+  subagent.onclick = () => showToast("打开只读子代理标签页（运行态仅轻缓自旋，无外扩波纹环）");
+
+  const ai1 = el("article", "message agent-message");
+  ai1.dataset.itemId = "conv-ai-1";
+  const aiBody = el("div", "markdown");
+  aiBody.innerHTML = `
+    <p>已完成 <a class="local-file-reference message-file-reference message-file-reference--implicit" href="#file" data-file-mention-path="assets/harness/features/quotes/render.js"><span class="message-file-label">assets/harness/features/quotes/render.js</span></a> 的排查：建议将已发送气泡与编辑框胶囊统一收敛为 <code>quoteDisplayLabel()</code>，去除「AI 回复」等来源信息描述，直接展示有效正文或等宽文件名。</p>
+    <div class="code-block">
+      <div class="code-header"><span>javascript</span><button type="button" class="copy-code">复制</button></div>
+      <pre><code>function quoteDisplayLabel(quote) {
+  if (quote.path) return quoteShortLabel(quote);
+  return quotePreviewText(quote) || quoteShortLabel(quote);
+}</code></pre>
+    </div>
+    <p>附带本次渲染对照图与录屏预览：</p>
+  `;
+  aiBody.querySelector(".copy-code").onclick = () => showToast("已复制代码块内容");
+  const aiImgLink = el("a", "message-image-link");
+  aiImgLink.href = "#preview-image";
+  aiImgLink.innerHTML = `<img class="message-image" src="${SAMPLE_AI_DIAGRAM}" alt="渲染结果预览.png">`;
+  aiImgLink.onclick = e => { e.preventDefault(); openMediaPreview("image", "渲染结果预览.png", SAMPLE_AI_DIAGRAM); };
+  aiBody.append(
+    aiImgLink,
+    renderVideoPreviewCard("repro-quote-flow.mp4", SAMPLE_VIDEO_POSTER),
+    renderVideoPreviewCard("下载 (6).mp4", SAMPLE_VIDEO_PORTRAIT),
+    renderVideoPreviewCard("square-demo.mp4", SAMPLE_VIDEO_SQUARE)
+  );
+  ai1.append(aiBody, createMessageActionSpace({ user: false, timeText: "23:12" }));
+
+  turn1.append(subagent, ai1);
+
+  // ---- Turn 2：完整四层用户消息（严格按 items.js 真实逻辑：图片 → 文件 → 引用 → 会话） ----
+  const turn2 = el("section", "turn");
+  turn2.append(el("div", "archive-divider", "完整四层用户消息（图片 PC 80×80 / 手机 50×50 → 文件/视频/文件夹胶囊 → 静态引用胶囊 → 会话正文 /skill 与 @ 文件/目录）"));
+
+  const userFull = el("article", "message user-message");
+
+  // 层 1：.user-attachments（图片缩略图：PC 80×80px / 手机 50×50px）
+  const attBar = el("div", "user-attachments");
+  const imgBtn1 = el("button", "message-image-link");
+  imgBtn1.type = "button";
+  imgBtn1.innerHTML = `<img class="message-image" src="${SAMPLE_IMG_UI}" alt="ui-capture.png">`;
+  imgBtn1.onclick = () => openMediaPreview("image", "ui-capture.png", SAMPLE_IMG_UI);
+
+  const imgBtn2 = el("button", "message-image-link");
+  imgBtn2.type = "button";
+  imgBtn2.innerHTML = `<img class="message-image" src="${SAMPLE_IMG_ERR}" alt="error-screen.png">`;
+  imgBtn2.onclick = () => openMediaPreview("image", "error-screen.png", SAMPLE_IMG_ERR);
+  attBar.append(imgBtn1, imgBtn2);
+
+  // 层 2：.user-file-attachments（普通文件、用户发出的视频/音频/表格文件与文件夹，单行横向滚动 + 按格式彩色图标）
+  const fileBar = el("div", "user-file-attachments");
+  const makeFilePill = (name, folder = false) => {
+    const pill = el("span", "message-file-attachment");
+    pill.append(fileFormatIcon(name, folder), el("span", "message-file-attachment-name", name));
+    return pill;
+  };
+  fileBar.append(
+    makeFilePill("crash-dump-20261208.log"),
+    makeFilePill("下载 (6).mp4"),
+    makeFilePill("AJwBCAAQVRgAIJG439gGKOCDx9IC.wav"),
+    makeFilePill("营销业务技术-管理月度汇报.xlsx"),
+    makeFilePill("logs-archive", true)
+  );
+
+  // 层 3：.message-quotes-bar（覆盖 message / error / code / file / diff，全部去除来源描述）
+  const quotesMulti = renderMessageQuotesBar([
+    {
+      id: "c-q1", kind: "message", role: "assistant", label: "AI 回复", sourceMessageId: "conv-ai-1",
+      text: "建议将已发送气泡与编辑框胶囊统一收敛为 quoteDisplayLabel()，去除来源信息描述"
+    },
+    {
+      id: "c-q2", kind: "message", role: "error", label: "错误详情", sourceMessageId: "conv-ai-1",
+      text: "EPERM: operation not permitted, open 'target\\release\\elves.exe'"
+    },
+    {
+      id: "c-q3", kind: "code", role: "assistant", label: "AI 代码", sourceMessageId: "conv-ai-1",
+      text: "if (quote.path) return quoteShortLabel(quote);"
+    },
+    {
+      id: "c-q4", kind: "file", path: "assets/harness/features/quotes/render.js", lineStart: 628, lineEnd: 677
+    },
+    {
+      id: "c-q5", kind: "diff", path: "assets/harness/style.css", section: "unstaged", lineStart: 4606, lineEnd: 4634
+    }
+  ]);
+
+  // 层 4：.user-bubble.markdown（含 /skill、行内 @文件、@目录、重名目录前缀消歧与已删文件删除线）
+  const bubbleFull = el("div", "user-bubble markdown");
+  bubbleFull.innerHTML = `${inlineSkillHtml("Root Cause Analysis", ".gemini/config/skills/root-cause-analysis/SKILL.md")} 结合上方日志、截图、录屏和 5 处摘录，重点核对 ${inlineFileHtml({ path: "assets/harness/features/quotes/render.js", dirPrefix: "quotes" })}、${inlineFileHtml({ path: "assets/harness/features/sidebar/render.js", dirPrefix: "sidebar" })} 以及 ${inlineFileHtml({ path: "assets/harness/features/quotes/", isDir: true })} 目录；已移除的 ${inlineFileHtml({ path: "assets/harness/old-quote-card.js", unresolved: true })} 保持删除线降级即可。`;
+
+  userFull.append(attBar, fileBar, quotesMulti, bubbleFull, createMessageActionSpace({ user: true, timeText: "23:14" }));
+  turn2.append(userFull);
+
+  // ---- Turn 3：单条文档摘录 + 空正文仅引用（无空气泡） ----
+  const turn3 = el("section", "turn");
+  turn3.append(el("div", "archive-divider", "单条文档摘录（.is-single PC ≤200px / 手机 ≤140px）与空正文仅引用（不生成空气泡）"));
+
+  const userSingleDoc = el("article", "message user-message");
+  const singleBubble = el("div", "user-bubble markdown");
+  singleBubble.textContent = "按这份表格里的验收项再核对一遍发布清单。";
+  userSingleDoc.append(
+    renderMessageQuotesBar([{ id: "c-doc", kind: "doc", path: "docs/release/2026-12-release-plan.xlsx", location: "Sheet1 行 12-18" }]),
+    singleBubble,
+    createMessageActionSpace({ user: true, timeText: "23:15" })
+  );
+
+  const userEmptyPrompt = el("article", "message user-message");
+  userEmptyPrompt.append(
+    renderMessageQuotesBar([
+      { id: "c-empty-1", kind: "message", role: "assistant", label: "AI 回复", sourceMessageId: "conv-ai-1", text: "空正文仅发引用时 items.js 不渲染 .user-bubble 空气泡" },
+      { id: "c-legacy-ws", kind: "workspaceFile", fileKind: "file", path: "assets/harness/style.css" }
+    ]),
+    createMessageActionSpace({ user: true, timeText: "23:16" })
+  );
+
+  turn3.append(userSingleDoc, userEmptyPrompt);
+  host.append(turn1, turn2, turn3);
+}
+
+/* ==========================================================================
+   4. 项二：编辑框真实渲染（严格复刻 queue.js / scheduled-message.js / attachments.js / session-composer.js）
+   ========================================================================== */
+const INITIAL_ATTACHMENTS = () => [
+  { id: "att-img-1", kind: "image", name: "ui-capture.png", src: SAMPLE_IMG_UI },
+  { id: "att-vid-1", kind: "video", name: "repro-scroll.mp4", poster: SAMPLE_VIDEO_POSTER },
+  { id: "att-file-1", kind: "file", name: "营销业务技术-管理月度汇报.xlsx" },
+  { id: "att-file-2", kind: "file", name: "audio-sample.wav" },
+  { id: "att-dir-1", kind: "folder", name: "logs-archive" }
+];
+
+const INITIAL_QUOTES = () => [
+  {
+    id: "eq-1", kind: "message", role: "assistant", label: "AI 回复", sourceMessageId: "conv-ai-1",
+    text: "建议将已发送气泡与编辑框胶囊统一收敛为 quoteDisplayLabel()，去除来源信息描述，直接展示有效正文或等宽文件名。"
+  },
+  {
+    id: "eq-2", kind: "message", role: "error", label: "错误详情", sourceMessageId: "conv-ai-1",
+    text: "EPERM: operation not permitted, open 'E:\\code\\Elves\\target\\release\\elves.exe'"
+  },
+  {
+    id: "eq-3", kind: "code", role: "assistant", label: "AI 代码", language: "javascript", sourceMessageId: "conv-ai-1",
+    text: "function quoteDisplayLabel(quote) {\n  if (quote.path) return quoteShortLabel(quote);\n  return quotePreviewText(quote) || quoteShortLabel(quote);\n}"
+  },
+  {
+    id: "eq-4", kind: "file", path: "assets/harness/features/quotes/render.js", lineStart: 628, lineEnd: 677, language: "javascript",
+    text: "export const renderMessageQuotesBar = (item, { pane = null } = {}) => {\n  const refs = Array.isArray(item?.quotedReferences) ? item.quotedReferences : [];\n  ..."
+  },
+  {
+    id: "eq-5", kind: "diff", path: "assets/harness/style.css", section: "unstaged", lineStart: 4606, lineEnd: 4634,
+    text: "- .quote-pill-sub{flex:1 1 60px;max-width:128px;color:var(--muted)}\n- .message-quote-preview{flex:1 1 auto;color:var(--muted)}"
+  }
+];
+
+let composerState = {
+  mode: "full",
+  attachments: INITIAL_ATTACHMENTS(),
+  quotes: INITIAL_QUOTES()
+};
+let activePopover = null;
+
+function closePopover() {
+  if (!activePopover) return;
+  activePopover.trigger?.classList.remove("is-previewing");
+  activePopover.node.remove();
+  activePopover = null;
+}
+
+function openQuotePopover(quote, trigger, onRemove) {
+  if (activePopover && activePopover.trigger === trigger) { closePopover(); return; }
+  closePopover();
+  const pop = el("div", "quote-preview-popover");
+  pop.setAttribute("role", "dialog");
+  const header = el("div", "quote-preview-header");
+  const titleWrap = el("div", "quote-preview-title-wrap");
+  const ico = icon(quoteIconName(quote));
+  ico.classList.add("quote-preview-icon");
+  const titleText = quoteDisplayLabel(quote);
+  titleWrap.append(ico, el("span", "quote-preview-title", titleText));
+  if (quote.path && quote.path !== titleText) {
+    titleWrap.append(el("span", "quote-preview-path", quote.path));
+  }
+  const closeBtn = el("button", "quote-preview-close");
+  closeBtn.type = "button";
+  closeBtn.setAttribute("aria-label", "关闭引用预览");
+  closeBtn.append(icon("close"));
+  closeBtn.onclick = closePopover;
+  header.append(titleWrap, closeBtn);
+
+  const body = el("div", "quote-preview-body");
+  body.append(el("pre", "quote-preview-code", quote.text || quotePreviewText(quote)));
+
+  const actions = el("div", "quote-preview-actions");
+  const locBtn = el("button", "ui-button ui-button--secondary ui-button--sm ui-button--compact");
+  locBtn.type = "button";
+  locBtn.append(icon("locate"), el("span", "ui-button-label", "定位原内容"));
+  locBtn.onclick = () => { closePopover(); locateQuote(quote); };
+  const rmBtn = el("button", "ui-button ui-button--danger ui-button--sm ui-button--compact");
+  rmBtn.type = "button";
+  rmBtn.append(el("span", "ui-button-label", "移除此引用"));
+  rmBtn.onclick = () => { closePopover(); onRemove(quote); };
+  actions.append(locBtn, rmBtn);
+
+  pop.append(header, body, actions);
+  document.body.append(pop);
+
+  const r = trigger.getBoundingClientRect();
+  const pr = pop.getBoundingClientRect();
+  const left = Math.max(8, Math.min(window.innerWidth - pr.width - 8, r.left));
+  let top = r.top - pr.height - 8;
+  if (top < 8) top = Math.min(window.innerHeight - pr.height - 8, r.bottom + 8);
+  pop.style.left = `${Math.round(left)}px`;
+  pop.style.top = `${Math.round(Math.max(8, top))}px`;
+
+  trigger.classList.add("is-previewing");
+  activePopover = { node: pop, trigger };
+}
+
+document.addEventListener("keydown", e => { if (e.key === "Escape") closePopover(); });
+document.addEventListener("click", e => {
+  if (activePopover && !activePopover.node.contains(e.target) && !activePopover.trigger.contains(e.target)) {
+    closePopover();
+  }
+});
+
+function renderComposerSection() {
+  closePopover();
+  const host = document.getElementById("composer-host");
+  const note = document.getElementById("composer-mode-note");
+  host.replaceChildren();
+
+  const isCompact = composerState.mode === "compact";
+  const isQuotesOnly = composerState.mode === "quotes-only";
+  const shownAttachments = isQuotesOnly ? [] : composerState.attachments;
+  const shownQuotes = composerState.quotes;
+
+  note.textContent = isCompact
+    ? "审批/问答弹窗展开时的紧凑态（.composer.is-compact-for-approval）：引用栏收敛为单行摘要胶囊，输入区收束至单行并在右下角显示草稿行数。"
+    : isQuotesOnly
+    ? "空正文仅引用态：不输入正文也可直接发送；点击引用胶囊可弹出真实 .quote-preview-popover 预览浮层。"
+    : "满载组合态：严格按真实源码渲染排队区（#queued-area）、定时区（#scheduled-area）、上传附件区（PC 80×80 / 手机 40×40）、物理分离引用胶囊栏、ProseMirror 行内芯片、工具栏（28px 发送圆钮）及底栏 20px Token 统计与额度。";
+
+  const anchor = el("div", "composer-anchor");
+
+  // 1. 顶部外挂 .composer-context（严格按 queue.js + scheduled-message.js 生产 DOM）
+  const contextBox = el("div", "composer-context");
+  const queuedArea = el("div", "queued-area");
+  queuedArea.id = "queued-area";
+  const scheduledArea = el("div", "scheduled-area");
+  scheduledArea.id = "scheduled-area";
+
+  if (composerState.mode === "full") {
+    // 真实排队消息行（queue.js L470-575 + attachments.js L1264-1341）
+    const qRow = el("div", "queued-message");
+    qRow.setAttribute("role", "listitem");
+    const dragBtn = el("button", "queued-message-icon queued-drag-handle");
+    dragBtn.type = "button";
+    dragBtn.title = "拖动消息或左侧手柄排序";
+    dragBtn.append(icon("queue"));
+
+    const qAtts = el("div", "queued-message-attachments");
+    const imgGrp = el("span", "queued-message-attachment-group");
+    const qThumb = el("img", "queued-message-attachment");
+    qThumb.src = SAMPLE_IMG_UI;
+    qThumb.alt = "ui-capture.png";
+    imgGrp.append(qThumb, el("span", "queued-message-attachment-count", "+1"));
+    const qFile = el("span", "queued-message-file-attachment");
+    qFile.append(fileFormatIcon("trace.log"), el("span", "queued-message-file-name", "trace.log"));
+    qAtts.append(imgGrp, qFile);
+
+    const qBadge = el("span", "queued-quote-badge");
+    qBadge.append(icon("quote"), el("span", "", "2 处引用"));
+
+    const steerBtn = el("button", "queued-steer-button");
+    steerBtn.type = "button";
+    steerBtn.append(icon("steer"), el("span", "", "引导"));
+    steerBtn.onclick = () => showToast("引导此排队消息");
+
+    const qMoreBtn = el("button", "queued-menu-button");
+    qMoreBtn.type = "button";
+    qMoreBtn.append(icon("more"));
+    qMoreBtn.onclick = () => showToast("展开排队消息操作菜单（编辑 / 暂停 / 删除）");
+
+    qRow.append(dragBtn, qAtts, qBadge, el("p", "queued-message-text", "等当前轮次结束后核对这 2 处引用并复跑单测"), steerBtn, qMoreBtn);
+    queuedArea.append(qRow);
+
+    // 真实定时消息行（scheduled-message.js L461-489）
+    const sRow = el("div", "scheduled-message");
+    sRow.setAttribute("role", "listitem");
+    sRow.dataset.status = "scheduled";
+    const sIcon = icon("recent");
+    sIcon.classList.add("scheduled-message-icon");
+    const sCopy = el("div", "scheduled-message-copy");
+    const sHead = el("div", "scheduled-message-heading-line");
+    sHead.append(el("strong", "", "定时发送 · 今天 22:30"), el("span", "scheduled-quote-badge", "1 处引用"));
+    sCopy.append(sHead, el("p", "scheduled-message-text", "汇总今日变更并生成发布自检报告"));
+    const sMenuBtn = el("button", "queued-menu-button scheduled-message-menu");
+    sMenuBtn.type = "button";
+    sMenuBtn.append(icon("more"));
+    sMenuBtn.onclick = () => showToast("展开定时消息操作菜单（编辑 / 删除）");
+    sRow.append(sIcon, sCopy, sMenuBtn);
+    scheduledArea.append(sRow);
+  } else {
+    queuedArea.hidden = true;
+    scheduledArea.hidden = true;
+  }
+  contextBox.append(queuedArea, scheduledArea);
+
+  // 2. 编辑框本体 form.composer（真实 padding: 8px 8px）
+  const form = el("form", `composer${isCompact ? " is-compact-for-approval" : ""}`);
+  form.onsubmit = e => {
+    e.preventDefault();
+    showToast("演示提交：实际发送将组装纯净 Markdown + 旁路 quotedReferences");
+  };
+
+  const inputWrap = el("div", "composer-input");
+  const inputContent = el("div", "composer-input-content");
+
+  // 层 1：.composer-attachments（PC 80×80 / 手机 40×40）
+  const attRoot = el("div", "composer-attachments");
+  if (!shownAttachments.length || isCompact) {
+    attRoot.hidden = true;
+  } else {
+    for (const entry of shownAttachments) {
+      const fig = el("figure", "composer-attachment");
+      if (entry.kind === "video") {
+        fig.classList.add("composer-local-attachment", "composer-video-attachment");
+        const trig = el("button", "composer-attachment-preview composer-video-preview-trigger");
+        trig.type = "button";
+        trig.title = `预览视频 ${entry.name}`;
+        trig.innerHTML = `<img class="composer-attachment-image composer-video-poster" src="${entry.poster}" alt="${entry.name}"><span class="composer-video-play-badge" aria-hidden="true"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M5.5 3.8v8.4L12.2 8 5.5 3.8z"/></svg></span>`;
+        trig.onclick = () => openMediaPreview("video", entry.name, entry.poster);
+        fig.append(trig, el("figcaption", "", entry.name));
+      } else if (entry.kind === "file" || entry.kind === "folder") {
+        fig.classList.add("composer-local-attachment");
+        const box = el("span", "composer-attachment-preview composer-local-attachment-icon");
+        box.title = `${entry.kind === "folder" ? "文件夹" : "文件"}：${entry.name}`;
+        box.append(fileFormatIcon(entry.name, entry.kind === "folder"));
+        fig.append(box, el("figcaption", "", entry.name));
+      } else {
+        const trig = el("button", "composer-attachment-preview");
+        trig.type = "button";
+        trig.title = `查看图片 ${entry.name}`;
+        trig.innerHTML = `<img class="composer-attachment-image" src="${entry.src}" alt="${entry.name}">`;
+        trig.onclick = () => openMediaPreview("image", entry.name, entry.src);
+        fig.append(trig, el("figcaption", "", entry.name));
+      }
+      const rm = el("button", "composer-attachment-remove");
+      rm.type = "button";
+      rm.title = `移除 ${entry.name}`;
+      rm.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>';
+      rm.onclick = () => {
+        composerState.attachments = composerState.attachments.filter(x => x.id !== entry.id);
+        renderComposerSection();
+        showToast(`已移除附件：${entry.name}`);
+      };
+      fig.append(rm);
+      attRoot.append(fig);
+    }
+  }
+
+  // 层 2：.composer-context-bar（引用胶囊栏，物理分离）
+  const quotesBar = el("div", `composer-context-bar${isCompact ? " is-compact-summary" : ""}`);
+  if (!shownQuotes.length) {
+    quotesBar.hidden = true;
+  } else if (isCompact) {
+    const sumBtn = el("button", "quote-compact-summary-pill");
+    sumBtn.type = "button";
+    const ico = icon("quote");
+    ico.classList.add("quote-pill-icon");
+    const txt = shownQuotes.length === 1 ? `已引用：${quoteDisplayLabel(shownQuotes[0])}` : `已引用 ${shownQuotes.length} 处内容`;
+    sumBtn.append(ico, el("span", "quote-pill-label", txt));
+    sumBtn.onclick = () => setComposerMode("full");
+    quotesBar.append(sumBtn);
+  } else {
+    for (const q of shownQuotes) {
+      const pill = el("span", "quote-pill");
+      pill.dataset.kind = q.kind;
+      if (q.role) pill.dataset.role = q.role;
+      const displayText = quoteDisplayLabel(q);
+      const mainBtn = el("button", "quote-pill-main");
+      mainBtn.type = "button";
+      mainBtn.title = q.path || displayText;
+      const ico = icon(quoteIconName(q));
+      ico.classList.add("quote-pill-icon");
+      const labelEl = el("span", "quote-pill-label", displayText);
+      if (q.path || q.kind === "code") labelEl.classList.add("is-mono");
+      mainBtn.append(ico, labelEl);
+      mainBtn.onclick = e => {
+        e.stopPropagation();
+        openQuotePopover(q, mainBtn, target => {
+          composerState.quotes = composerState.quotes.filter(x => x.id !== target.id);
+          renderComposerSection();
+        });
+      };
+      const rmBtn = el("button", "quote-pill-rm");
+      rmBtn.type = "button";
+      rmBtn.setAttribute("aria-label", `移除引用：${displayText}`);
+      rmBtn.append(icon("close"));
+      rmBtn.onclick = e => {
+        e.stopPropagation();
+        composerState.quotes = composerState.quotes.filter(x => x.id !== q.id);
+        renderComposerSection();
+      };
+      pill.append(mainBtn, rmBtn);
+      quotesBar.append(pill);
+    }
+    if (shownQuotes.length >= 2) {
+      const clearBtn = el("button", "quote-clear-all", "清空引用");
+      clearBtn.type = "button";
+      clearBtn.onclick = e => {
+        e.stopPropagation();
+        composerState.quotes = [];
+        renderComposerSection();
+        showToast("已清空全部引用（上方上传附件不受影响）");
+      };
+      quotesBar.append(clearBtn);
+    }
+  }
+
+  // 层 3：.prompt-editor（真实 80px 初始高度 + 行内芯片）
+  const editor = el("div", "prompt-editor");
+  editor.contentEditable = "true";
+  editor.dataset.placeholder = "给 Codex 发送消息，输入 / 选择命令或 Skill，输入 @ 引用工作区文件…";
+  if (!isQuotesOnly) {
+    editor.innerHTML = `${inlineSkillHtml("Root Cause Analysis", ".gemini/config/skills/root-cause-analysis/SKILL.md", true)} <span class="inline-scheduled" title="点击修改定时发送时间"><span class="inline-skill-icon">${svgMarkup("recent")}</span><span class="inline-skill-name">今天 22:30</span></span> 结合上方附件与引用，核对 ${inlineFileHtml({ path: "assets/harness/features/quotes/render.js" })} 和 ${inlineFileHtml({ path: "assets/harness/features/quotes/", isDir: true })} 里的渲染细节。`;
+  }
+  const draftBadge = el("span", "composer-draft-badge", isCompact ? "3 行草稿" : "");
+
+  inputContent.append(attRoot, quotesBar, editor, draftBadge);
+  inputWrap.append(inputContent);
+
+  // 层 4：.composer-toolbar（真实 28px 发送圆钮与控件排列）
+  const toolbar = el("div", "composer-toolbar");
+  const controls = el("div", "composer-controls");
+
+  const addBtn = el("button", "icon-button composer-add-button");
+  addBtn.type = "button";
+  addBtn.title = "添加附件或会话操作";
+  addBtn.append(icon("plus"));
+  addBtn.onclick = () => showToast("展开「＋」菜单：图片/视频/文件、定时发送、上下文压缩");
+
+  const permBtn = el("button", "permission-button");
+  permBtn.type = "button";
+  permBtn.append(icon("shield"), el("span", "permission-button-label", "工作区可写"), icon("chevron"));
+  permBtn.onclick = () => showToast("展开会话权限菜单");
+
+  const optBtn = el("button", "icon-button prompt-optimize-button");
+  optBtn.type = "button";
+  optBtn.title = "优化提示词";
+  optBtn.append(el("span", "prompt-optimize-emoji", "✨"));
+  optBtn.onclick = () => showToast("触发提示词优化");
+
+  const ctxBtn = el("button", "context-info muted");
+  ctxBtn.type = "button";
+  ctxBtn.title = "上下文已用 84%";
+  const ring = el("span", "context-usage-ring", "84%");
+  ring.style.setProperty("--context-progress", "84%");
+  ctxBtn.append(ring);
+  ctxBtn.onclick = () => showToast("上下文用量：84%（840k / 1M tokens）");
+
+  const fastBtn = el("button", "icon-button fast-button");
+  fastBtn.type = "button";
+  fastBtn.title = "开启本会话 Fast";
+  fastBtn.innerHTML = '<span class="fast-bolt" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h8l-1 8 11-12h-8V2Z"/></svg></span>';
+  fastBtn.onclick = () => {
+    const on = fastBtn.getAttribute("aria-pressed") !== "true";
+    fastBtn.setAttribute("aria-pressed", String(on));
+    showToast(on ? "已开启 Fast 模式" : "已关闭 Fast 模式");
+  };
+
+  const modelBtn = el("button", "text-button model-button", "GPT-5.4 · 高");
+  modelBtn.type = "button";
+  modelBtn.onclick = () => showToast("展开模型与思考深度菜单");
+
+  controls.append(addBtn, permBtn, optBtn, ctxBtn, fastBtn, modelBtn);
+
+  const sendWrap = el("div", "composer-send");
+  const sendBtn = el("button", "send-button");
+  sendBtn.type = "submit";
+  sendBtn.title = "发送消息";
+  sendBtn.append(icon("arrowUp"));
+  sendWrap.append(el("span", "composer-send-status"), sendBtn);
+
+  toolbar.append(controls, sendWrap);
+  form.append(inputWrap, toolbar);
+
+  // 3. 底栏 20px Token 统计与右侧额度（严格按 session-aux-controller.js L870-898 与 style.css L1054-1062）
+  const metrics = el("span", "composer-metrics");
+  metrics.append(
+    el("span", "composer-metric-group", "92tk/s"),
+    el("span", "composer-metric-group", "本轮 4步 18.4k"),
+    el("span", "composer-metric-group", "总 142k"),
+    el("span", "composer-metric-group", "缓存 14分")
+  );
+  metrics.onclick = () => showToast("点击展开 Token 与耗时双列明细弹窗");
+
+  const usage = el("button", "claude-usage");
+  usage.type = "button";
+  usage.innerHTML = '<span class="claude-usage-window"><span>5h</span><span class="claude-usage-percent">78%</span></span><span class="claude-usage-window"><span>7d</span><span class="claude-usage-percent">62%</span></span>';
+  usage.onclick = () => showToast("点击展开账号额度详情浮层");
+
+  anchor.append(contextBox, form, metrics, usage);
+  host.append(anchor);
+}
+
+function setComposerMode(mode) {
+  composerState.mode = mode;
+  document.querySelectorAll("[data-composer-mode]").forEach(b => b.classList.toggle("active", b.dataset.composerMode === mode));
+  renderComposerSection();
+}
+
+mountConversationSection();
+renderComposerSection();
+
+/* 全局行内芯片交互 */
+document.addEventListener("click", event => {
+  const fileEl = event.target.closest?.("[data-file-mention-path]");
+  if (fileEl) {
+    event.preventDefault();
+    const p = fileEl.dataset.fileMentionPath;
+    if (fileEl.dataset.fileMentionUnresolved === "true") showToast(`文件当前不存在于工作区：${p}`);
+    else showToast(`打开工作区${fileEl.dataset.fileMentionDir === "true" ? "目录" : "文件"}：${p}`);
+    return;
+  }
+  const skillEl = event.target.closest?.("[data-skill-path]");
+  if (skillEl) showToast(`打开技能文档：${skillEl.dataset.skillPath}`);
+});
+
+/* 顶栏控制绑定 */
+document.querySelectorAll("[data-view-btn]").forEach(btn => {
+  btn.onclick = () => {
+    const view = btn.dataset.viewBtn;
+    document.querySelectorAll("[data-view-btn]").forEach(b => b.classList.toggle("active", b === btn));
+    document.getElementById("sec-conversation").hidden = view === "composer";
+    document.getElementById("sec-composer").hidden = view === "conversation";
+  };
+});
+document.querySelectorAll("[data-theme-btn]").forEach(btn => {
+  btn.onclick = () => {
+    document.documentElement.dataset.theme = btn.dataset.themeBtn;
+    document.querySelectorAll("[data-theme-btn]").forEach(b => b.classList.toggle("active", b === btn));
+  };
+});
+function applyViewportMode(vp) {
+  document.body.dataset.viewport = vp;
+  const isNarrow = vp === "mobile" || (typeof matchMedia === "function" && matchMedia("(max-width: 760px)").matches);
+  document.querySelectorAll(".remote-shell").forEach(shell => {
+    shell.dataset.mobileNavigation = isNarrow ? "true" : "false";
+  });
+  document.querySelectorAll("[data-viewport-btn]").forEach(b => b.classList.toggle("active", b.dataset.viewportBtn === vp));
+}
+document.querySelectorAll("[data-viewport-btn]").forEach(btn => {
+  btn.onclick = () => applyViewportMode(btn.dataset.viewportBtn);
+});
+if (typeof matchMedia === "function" && matchMedia("(max-width: 760px)").matches) {
+  applyViewportMode("mobile");
+}
+const bgBtn = document.getElementById("toggle-bg");
+bgBtn.onclick = () => {
+  const next = document.documentElement.dataset.hasBackground !== "true";
+  document.documentElement.dataset.hasBackground = next ? "true" : "false";
+  bgBtn.classList.toggle("active", next);
+  bgBtn.textContent = `背景图磨砂：${next ? "开" : "关"}`;
+};
+document.querySelectorAll("[data-composer-mode]").forEach(btn => {
+  btn.onclick = () => setComposerMode(btn.dataset.composerMode);
+});
+document.getElementById("reset-composer-demo").onclick = () => {
+  composerState.attachments = INITIAL_ATTACHMENTS();
+  composerState.quotes = INITIAL_QUOTES();
+  renderComposerSection();
+  showToast("已重置编辑框演示附件与引用");
+};
+</script>
+</body>
+</html>

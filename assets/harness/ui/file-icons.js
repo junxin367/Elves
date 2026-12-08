@@ -141,7 +141,7 @@ export function workspaceFileIconKind(path) {
   if (name === "dockerfile" || name.startsWith(".dockerfile")) return "docker";
   if ([".gitignore", ".gitattributes", ".editorconfig"].includes(name)) return "git";
   if (/\.(?:png|apng|jpe?g|gif|webp|avif|bmp|ico|svg)$/u.test(lower)) return "image";
-  if (/\.(?:mp4|webm|mov|mkv|avi|m4v)$/u.test(lower)) return "video";
+  if (/\.(?:mp4|webm|mov|mkv|avi|m4v|ogv)$/u.test(lower)) return "video";
   if (/\.(?:mp3|wav|m4a|flac|aac|ogg|opus)$/u.test(lower)) return "audio";
   if (/\.pdf$/u.test(lower)) return "pdf";
   if (/\.(?:xlsx?|xlsm|xltx|ods|csv|tsv)$/u.test(lower)) return "spreadsheet";
@@ -171,11 +171,12 @@ export function workspaceFileIconKind(path) {
 export function applyWorkspaceFileIcon(element, path, { folder = false, expanded = false, tab = false } = {}) {
   const kind = folder ? expanded ? "folderOpen" : "folder" : workspaceFileIconKind(path);
   const value = workspaceFileIcons[kind];
-  element.classList.add("workspace-file-icon");
+  if (element.classList?.add) element.classList.add("workspace-file-icon");
+  else element.className = `${element.className ? `${element.className} ` : ""}workspace-file-icon`;
   element.setAttribute("data-file-icon", kind);
   element.setAttribute("aria-hidden", "true");
-  element.style.setProperty("--file-icon-light", value.light);
-  element.style.setProperty("--file-icon-dark", value.dark);
+  element.style?.setProperty?.("--file-icon-light", value.light);
+  element.style?.setProperty?.("--file-icon-dark", value.dark);
   // 用户指定沿用原粗细：20×20 网格下列表/文件夹为 1.35，文件标签为 1.3；
   // style.css 同步保留普通文件 16px、文件夹及标签 14px 占位，子路径不单独加粗。
   element.innerHTML = `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="${tab ? "1.3" : "1.35"}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${value.paths}</svg>`;

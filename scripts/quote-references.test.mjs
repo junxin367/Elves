@@ -1977,15 +1977,20 @@ test("[OPT-011 真实无头 Chromium 端到端验收] 划词工具条、弹性�
   }
 });
 
-test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致、最大宽度 240px 且不展示来源角色描述", async () => {
+test("已发送消息气泡内引用胶囊与编辑区视觉/结构一致、桌面 200px/220px 且手机 140px、不展示来源角色描述", async () => {
   const css = await readFile(path.join(repoRoot, "assets/harness/style.css"), "utf8");
   const renderSrc = await readFile(path.join(repoRoot, "assets/harness/features/quotes/render.js"), "utf8");
-  assert.match(css, /\.message-quotes-bar\.is-single\{max-width:min\(100%,240px\)\}/);
-  assert.match(css, /\.message-quote-line,\.message-quote-chip\{[^}]*max-width:min\(100%,240px\)[^}]*min-height:28px;padding:4px 8px;border:1px solid var\(--line\);border-radius:8px;background:color-mix\(in srgb,var\(--text\) 4%,var\(--composer-bg\)\)/);
+  assert.match(css, /\.composer-context-bar\{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;min-width:0;max-width:100%;overflow-x:auto;overflow-y:hidden;/);
+  assert.match(css, /\.quote-pill\{display:inline-flex;align-items:center;flex:0 0 auto;max-width:min\(100%,220px\)/);
+  assert.match(css, /\.quote-clear-all\{[^}]*white-space:nowrap;/);
+  assert.match(css, /\.message-quotes-bar\.is-single\{max-width:min\(100%,200px\)\}/);
+  assert.match(css, /\.message-quote-line,\.message-quote-chip\{[^}]*max-width:min\(100%,200px\)[^}]*min-height:28px;padding:4px 8px;border:1px solid var\(--line\);border-radius:8px;background:color-mix\(in srgb,var\(--text\) 4%,var\(--composer-bg\)\)/);
+  assert.match(css, /@media\(max-width:760px\)\{[\s\S]*?\.quote-pill,\.message-quotes-bar\.is-single,\.message-quote-line,\.message-quote-chip\{max-width:min\(100%,140px\)\}/);
   assert.match(css, /\.message-quote-icon\{width:14px;height:14px;flex:0 0 14px;color:var\(--muted\)\}/);
   assert.match(css, /\.message-quote-line\[data-kind="workspaceFile"\] \.message-quote-icon/);
   assert.doesNotMatch(css, /\.quote-pill-sub\{/);
   assert.doesNotMatch(css, /\.message-quote-preview\{/);
+  assert.doesNotMatch(css, /@media\(pointer:coarse\),\(max-width:760px\)\{[\s\S]*?\.quote-pill\{[^}]*max-width:100%/);
   assert.doesNotMatch(css, /@media\(pointer:coarse\),\(max-width:760px\)\{[\s\S]*?\.message-quotes-bar\{max-width:100%\}/);
   assert.match(renderSrc, /function quoteDisplayLabel\(quote\)/);
   assert.doesNotMatch(renderSrc, /quote-pill-sub/);

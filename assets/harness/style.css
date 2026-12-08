@@ -2179,13 +2179,20 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .user-message{flex-direction:column;align-items:flex-end;gap:8px}
 .user-bubble.markdown{white-space:pre-wrap;line-height:1.625}
 .user-attachments,.image-view-body{--thumbnail-size:80px;min-width:0;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:thin}
-.user-attachments{display:flex;justify-content:flex-start;flex-wrap:nowrap;gap:8px;max-width:100%}
+.user-attachments{display:flex;justify-content:flex-start;align-items:flex-start;flex-wrap:nowrap;gap:8px;max-width:100%}
 .user-attachments .message-image-link{flex:0 0 var(--thumbnail-size);width:var(--thumbnail-size);height:var(--thumbnail-size);margin:0}
 .user-attachments button.message-image-link{padding:0;border:0;background:transparent;border-radius:8px}
 .user-attachments .message-image{width:var(--thumbnail-size);height:var(--thumbnail-size);max-width:var(--thumbnail-size);max-height:var(--thumbnail-size);object-fit:cover}
-.user-attachments .message-video-preview{flex:0 0 140px;margin:0}
-.message-file-attachment{display:inline-flex;align-items:center;gap:6px;max-width:min(100%,360px);min-height:32px;margin:0;padding:5px 10px;border:1px solid var(--line);border-radius:16px;background:color-mix(in srgb,var(--text) 6%,var(--side));color:var(--text);font-size:.85714rem;line-height:20px}
-.message-file-attachment>.ui-icon{width:16px;height:16px;flex:0 0 16px;color:var(--muted)}
+.user-attachments .message-video-preview{flex:0 0 auto;margin:0}
+/* 用户要求已发送用户消息按「图片 → 文件 → 引用 → 会话」四层分层展示：
+ * 文件胶囊独立成层（.user-file-attachments），与图片行（.user-attachments）物理分离，避免同行时被 80px/50px 图片高度拉高；
+ * 沿用与图片行一致的单行横向滚动（flex-wrap:nowrap + overflow-x:auto，不换行堆叠），单胶囊保持 32px 紧凑高度且 flex:0 0 auto 不压缩，
+ * 桌面端最大宽 200px（与下方已发送引用胶囊对齐）、手机 <=760px 收紧至 168px；图标复用 .workspace-file-icon 按格式着浅深双色。 */
+.user-file-attachments{display:flex;justify-content:flex-start;align-items:center;flex-wrap:nowrap;gap:6px;max-width:100%;min-width:0;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:thin}
+.user-file-attachments>.message-file-attachment{flex:0 0 auto}
+.message-file-attachment{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:min(100%,200px);min-height:32px;margin:0;padding:5px 10px;border:1px solid var(--line);border-radius:16px;background:color-mix(in srgb,var(--text) 6%,var(--side));color:var(--text);font-size:.85714rem;line-height:20px}
+.message-file-attachment>.ui-icon{width:16px;height:16px;flex:0 0 16px}
+.message-file-attachment>.ui-icon:not(.workspace-file-icon){color:var(--muted)}
 .message-file-attachment-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 /* 用户确认 PC/手机资源预览框内外共用一层 #000b 遮罩，不铺灰底、不重复叠加。
  * 图片、流程图和视频均保留最大宽度 90vw、最大高度 --popup-max-height（80dvh），不能因透明效果或图片放大取消上限。
@@ -2223,11 +2230,14 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
  * 不能按 PC 聊天栏或侧边文件面板偏移，放大仅改变框内图片，不改变图片弹窗尺寸与中心。 */
 #image-preview-dialog,#video-preview-dialog{position:fixed;inset:0}
 .image-preview-unavailable{padding:0 16px;color:#ddd;text-align:center}
-.message-video-preview{display:inline-flex;flex-direction:column;width:160px;max-width:100%;margin:8px 4px 4px 0;padding:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--side);color:var(--text);text-align:left;vertical-align:top;cursor:pointer}
-.message-video-cover{position:relative;display:grid;place-items:center;width:100%;aspect-ratio:16/9;background:#252830}
-.message-video-poster{display:block;width:100%;height:100%;object-fit:cover}
-.message-video-badge{position:absolute;display:grid;place-items:center;width:30px;height:30px;border-radius:50%;background:#0009;color:#fff;font-size:15px;pointer-events:none}
-.message-video-name{display:block;max-width:100%;padding:6px 8px;font-size:.78571rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 用户要求正文视频卡片保留原比例显示（含 9:16 竖屏不裁切），但收紧尺寸上限与正文图片（.message-image）对齐：
+ * 桌面端封面宽高均不超过 150px，手机端（<=760px）均不超过 120px；底部文件名栏通过 width:0;min-width:100% 严格跟随封面宽度省略，不撑宽竖屏卡片。 */
+.message-video-preview{--video-preview-max:150px;display:inline-flex;flex-direction:column;width:fit-content;max-width:min(100%,var(--video-preview-max));margin:8px 4px 4px 0;padding:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--side);color:var(--text);text-align:left;vertical-align:top;cursor:pointer}
+.message-video-cover{position:relative;display:grid;place-items:center;min-width:min(100%,64px);min-height:60px;background:#252830}
+.message-video-cover:has(>.message-video-poster[hidden]){width:var(--video-preview-max);max-width:100%;aspect-ratio:16/9}
+.message-video-poster{display:block;width:auto;height:auto;max-width:min(100%,var(--video-preview-max));max-height:var(--video-preview-max);object-fit:contain}
+.message-video-badge{position:absolute;display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:#0009;color:#fff;font-size:13px;pointer-events:none}
+.message-video-name{display:block;width:0;min-width:100%;padding:5px 8px;font-size:.78571rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .video-preview-dialog{--preview-min-width:280px}
 .video-preview-panel{position:relative;display:flex;flex-direction:column;align-items:center;padding:8px 12px 10px;min-width:0;max-height:var(--popup-max-height);overflow:auto}
 /* 用户确认留白只透出图片预览的同一遮罩，不再铺独立底板。控件由 fitMediaPreview 随画面同宽；
@@ -2251,7 +2261,7 @@ input:focus,textarea:focus,.prompt-editor:focus,button:focus-visible,a:focus-vis
 .video-preview-play>.ui-icon{width:24px;max-width:100%;height:24px}
 .video-preview-progress{flex:1 1 0;min-width:min(48px,100%);width:0;margin:0;padding:0;border:0;border-radius:0;background:transparent;accent-color:var(--accent-solid)}
 .video-preview-time{flex:0 0 auto;max-width:100%;margin-left:auto;font-size:.78571rem;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;text-align:right;color:inherit}
-@media(max-width:760px){.message-video-preview{width:140px}.video-preview-panel{padding:6px 8px 8px}.video-preview-controls{column-gap:8px}}
+@media(max-width:760px){.message-video-preview{--video-preview-max:120px}.message-video-name{padding:5px 6px}.video-preview-panel{padding:6px 8px 8px}.video-preview-controls{column-gap:8px}}
 .image-view-item,.image-view-item[open]{border-color:transparent;background:transparent}
 .image-view-summary{width:fit-content;max-width:100%;min-width:0}
 .image-view-summary::-webkit-details-marker{display:none}
@@ -4577,13 +4587,15 @@ body{font-weight:var(--ui-font-weight,400)}
 .message-file-attachment,
 [data-no-quote="true"]{user-select:none;-webkit-user-select:none}
 
-/* 编辑框 & 历史行内编辑框引用胶囊栏（用户拍板 2026-12-08 方案 B：图片/文件在上、引用在下，去除内部分隔线，纯 8px 留白分层） */
-.composer-context-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;max-height:76px;overflow-y:auto;padding:0;margin:0 0 8px;border-bottom:0;scrollbar-width:thin}
+/* 编辑框 & 历史行内编辑框引用胶囊栏（用户拍板 2026-12-08 方案 B：图片/文件在上、引用在下，去除内部分隔线，纯 8px 留白分层；
+ * 用户要求单行展示并支持左右横向滚动，不换行堆叠挤压输入区高度；胶囊与清空按钮均 flex:0 0 auto 不压缩）。 */
+.composer-context-bar{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;min-width:0;max-width:100%;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;padding:0;margin:0 0 8px;border-bottom:0;scrollbar-width:thin}
 .composer-context-bar[hidden]{display:none}
-.composer-context-bar.is-compact-summary{flex-wrap:nowrap;overflow:hidden;max-height:none;padding:0 0 4px;margin:0 0 2px;border-bottom:0}
+.composer-context-bar.is-compact-summary{flex-wrap:nowrap;overflow:hidden;padding:0 0 4px;margin:0 0 2px;border-bottom:0}
 .message-editor-quotes{margin:0 0 8px;padding:0}
 
-.quote-pill{display:inline-flex;align-items:center;max-width:min(100%,300px);min-height:28px;border:1px solid var(--line);border-radius:8px;background:color-mix(in srgb,var(--text) 4%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);line-height:1.35;transition:border-color 120ms ease,background-color 120ms ease}
+/* 用户要求收紧编辑区引用胶囊宽度：桌面端最大 220px（为右侧 × 预留约 20px，正文区与已发送 200px 胶囊一致），手机 <=760px 收紧至 140px；配合父栏单行横向滚动设置 flex:0 0 auto。 */
+.quote-pill{display:inline-flex;align-items:center;flex:0 0 auto;max-width:min(100%,220px);min-height:28px;border:1px solid var(--line);border-radius:8px;background:color-mix(in srgb,var(--text) 4%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);line-height:1.35;transition:border-color 120ms ease,background-color 120ms ease}
 .quote-pill:hover{border-color:color-mix(in srgb,var(--text) 24%,var(--line));background:color-mix(in srgb,var(--text) 7%,var(--composer-bg))}
 .quote-pill-main{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;padding:4px 6px 4px 8px;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;text-align:left;border-radius:7px 0 0 7px}
 :root:not([data-input-modality="pointer"]) .quote-pill-main:focus-visible,
@@ -4606,7 +4618,7 @@ body{font-weight:var(--ui-font-weight,400)}
 .quote-pill-rm{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:24px;min-height:26px;padding:0;border:0;border-left:1px solid color-mix(in srgb,var(--line) 65%,transparent);border-radius:0 7px 7px 0;background:transparent;color:var(--muted);cursor:pointer}
 .quote-pill-rm:hover:not(:disabled){background:var(--hover);color:var(--text)}
 .quote-pill-rm>.ui-icon{width:12px;height:12px}
-.quote-clear-all{flex:0 0 auto;min-height:28px;padding:4px 8px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:var(--control-font-size-sm);cursor:pointer}
+.quote-clear-all{flex:0 0 auto;min-height:28px;padding:4px 8px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:var(--control-font-size-sm);white-space:nowrap;cursor:pointer}
 .quote-clear-all:hover:not(:disabled){background:var(--hover);color:var(--text)}
 .quote-compact-summary-pill{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:24px;padding:2px 8px;border:1px solid var(--line);border-radius:999px;background:color-mix(in srgb,var(--text) 5%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);cursor:pointer}
 .quote-compact-summary-pill:hover:not(:disabled){background:var(--hover)}
@@ -4615,11 +4627,11 @@ body{font-weight:var(--ui-font-weight,400)}
  * 用户要求 2026-12-08：
  * 1) 视觉与结构与编辑区 .quote-pill 保持一致：8px 圆角卡、28px 高度、4px 8px 内边距、同色边框/底色/悬停态、
  *    14px 语义色图标（file/workspaceFile/code 着强调色 --accent-text，diff 着 --warning-text，error 着 --danger-text）；
- * 2) 去除所有引用内容中的来源/角色信息描述（如“AI 回复”等），单条与多条引用均仅保留「语义色图标 + 单段省略内容」且最大宽度限制为 240px（同步核对下方 @media 触屏断点）。 */
+ * 2) 去除所有引用内容中的来源/角色信息描述（如“AI 回复”等），单条与多条引用均仅保留「语义色图标 + 单段省略内容」且桌面端最大宽度收紧为 200px（与上方文件胶囊对齐），手机 <=760px 进一步收紧为 140px（同步核对下方 @media 断点）。 */
 .message-quotes-bar{display:flex;align-items:center;justify-content:flex-end;gap:6px;max-width:min(100%,520px);min-width:0}
-.message-quotes-bar.is-single{max-width:min(100%,240px)}
+.message-quotes-bar.is-single{max-width:min(100%,200px)}
 .message-quotes-bar.is-multi{flex-wrap:wrap}
-.message-quote-line,.message-quote-chip{display:inline-flex;align-items:center;gap:6px;max-width:min(100%,240px);min-width:0;min-height:28px;padding:4px 8px;border:1px solid var(--line);border-radius:8px;background:color-mix(in srgb,var(--text) 4%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);line-height:1.35;cursor:pointer;text-align:left;transition:border-color 120ms ease,background-color 120ms ease}
+.message-quote-line,.message-quote-chip{display:inline-flex;align-items:center;gap:6px;max-width:min(100%,200px);min-width:0;min-height:28px;padding:4px 8px;border:1px solid var(--line);border-radius:8px;background:color-mix(in srgb,var(--text) 4%,var(--composer-bg));color:var(--text);font-size:var(--control-font-size-sm);line-height:1.35;cursor:pointer;text-align:left;transition:border-color 120ms ease,background-color 120ms ease}
 .message-quote-line:hover,.message-quote-chip:hover{border-color:color-mix(in srgb,var(--text) 24%,var(--line));background:color-mix(in srgb,var(--text) 7%,var(--composer-bg))}
 :root:not([data-input-modality="pointer"]) .message-quote-line:focus-visible,
 :root:not([data-input-modality="pointer"]) .message-quote-chip:focus-visible{outline:1px solid var(--focus-ring);outline-offset:-1px}
@@ -4695,7 +4707,7 @@ body{font-weight:var(--ui-font-weight,400)}
 
 /* 触屏热区规范（DESIGN.md 第 115 条：不让 × 伪元素向左重叠正文按钮，统一给出 >=32px 独立触控热区） */
 @media(pointer:coarse),(max-width:760px){
-  .quote-pill{max-width:100%;min-height:32px}
+  .quote-pill{min-height:32px}
   .quote-pill-main{min-height:32px}
   .quote-pill-rm{width:32px;min-height:32px}
   .quote-pill-rm::after{content:"";position:absolute;inset:-2px -4px -2px 0}
@@ -4703,6 +4715,11 @@ body{font-weight:var(--ui-font-weight,400)}
   .quote-preview-close{width:32px;height:32px}
   .quote-compact-summary-pill,.message-quote-line,.message-quote-chip{min-height:32px}
   .message-quotes-bar.is-multi{max-width:100%}
+}
+/* 用户确认：手机窄屏（<=760px）已发送文件胶囊最大 168px（单行横滚）；已发送与编辑区引用气泡进一步收紧至 140px，保证 360px~390px 视口双列并排不拥挤。 */
+@media(max-width:760px){
+  .message-file-attachment{max-width:min(100%,168px)}
+  .quote-pill,.message-quotes-bar.is-single,.message-quote-line,.message-quote-chip{max-width:min(100%,140px)}
 }
 @media(prefers-reduced-motion:reduce){
   .quote-selection-toolbar,.quote-preview-popover,.quote-pill,.message-quote-line,.message-quote-chip{transition:none}

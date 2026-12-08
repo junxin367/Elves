@@ -51,8 +51,35 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       ?? (!ctx?.pane || ctx?.mode === "main" ? readMainSessionState()?.thread?.cwd : "")
       ?? ""
     ).trim();
+    // 用户要求已发送用户消息采用「图片 → 文件 → 引用 → 会话」四层结构：
+    // 图片/视频缩略图（.user-attachments）与文件/文件夹胶囊（.user-file-attachments）分属独立层，
+    // 避免图片与文件同行时文件胶囊被 80px/50px 图片高度拉高；两层各自原位复用节点避免索引串位。
     const attachments = $(".user-attachments", node) || element("div", "user-attachments");
-    const previousImages = [...attachments.children], images = [];
+    const previousMedia = [...attachments.children], mediaItems = [];
+    for (const content of item.content || []) if (["image", "localImage"].includes(content.type)) {
+      const source = content.path || content.url;
+      // Claude 图片沿用现有附件预览；内联资源 ID 不作为面向用户的文件名。
+      const label = /^(?:data|inline):/iu.test(source || "") ? "图片附件" : String(source || "图片附件").split(/[\\/]/).at(-1);
+      const image = messageImage(item.remoteImages?.find(image => image.source === source), label, source, previousMedia[mediaItems.length]);
+      mediaItems.push(image || element("span", "attachment-placeholder", "图片附件 · 请在 Codex 桌面查看"));
+    }
+    for (const content of item.content || []) if (["video", "localVideo"].includes(content.type)) {
+      const asset = item.remoteVideos?.find(video => video.source === (content.path || content.url));
+      const markup = videoPreviewMarkup(asset);
+      if (!markup) continue;
+      const previous = previousMedia[mediaItems.length];
+      if (previous?.videoSource === asset.url) { mediaItems.push(previous); continue; }
+      const template = document.createElement("template");
+      template.innerHTML = markup;
+      const preview = template.content.firstElementChild;
+      preview.videoSource = asset.url;
+      mediaItems.push(preview);
+    }
+    reconcileChildren(attachments, mediaItems);
+    bindMessageVideos(attachments, prepareRemoteTunnelAccess);
+
+    const fileAttachments = $(".user-file-attachments", node) || element("div", "user-file-attachments");
+    const previousFiles = [...fileAttachments.children], fileItems = [];
     const fileContents = [
       ...(Array.isArray(item.fileAttachments) ? item.fileAttachments.map(file => ({ type: "mention", ...file })) : []),
       ...(item.content || []).filter(content => content.type === "mention")
@@ -72,30 +99,10 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       const key = `${content.path || ""}\u0000${content.name || ""}`;
       if (seenFiles.has(key)) continue;
       seenFiles.add(key);
-      const file = renderMessageFileAttachment(content, previousImages[images.length]);
-      if (file) images.push(file);
+      const file = renderMessageFileAttachment(content, previousFiles[fileItems.length]);
+      if (file) fileItems.push(file);
     }
-    for (const content of item.content || []) if (["image", "localImage"].includes(content.type)) {
-      const source = content.path || content.url;
-      // Claude 图片沿用现有附件预览；内联资源 ID 不作为面向用户的文件名。
-      const label = /^(?:data|inline):/iu.test(source || "") ? "图片附件" : String(source || "图片附件").split(/[\\/]/).at(-1);
-      const image = messageImage(item.remoteImages?.find(image => image.source === source), label, source, previousImages[images.length]);
-      images.push(image || element("span", "attachment-placeholder", "图片附件 · 请在 Codex 桌面查看"));
-    }
-    for (const content of item.content || []) if (["video", "localVideo"].includes(content.type)) {
-      const asset = item.remoteVideos?.find(video => video.source === (content.path || content.url));
-      const markup = videoPreviewMarkup(asset);
-      if (!markup) continue;
-      const previous = previousImages[images.length];
-      if (previous?.videoSource === asset.url) { images.push(previous); continue; }
-      const template = document.createElement("template");
-      template.innerHTML = markup;
-      const preview = template.content.firstElementChild;
-      preview.videoSource = asset.url;
-      images.push(preview);
-    }
-    reconcileChildren(attachments, images);
-    bindMessageVideos(attachments, prepareRemoteTunnelAccess);
+    reconcileChildren(fileAttachments, fileItems);
     // 用户拍板 OPT-011（第 3 项）：已发送气泡引用条严格静态、不允许展开，独立挂在正文气泡上方，
     // 兼顾空正文仅引用（方案 B）不产生空气泡，且编辑态由行内编辑器顶部胶囊接管不重复展示；
     // 按内容签名原位复用节点，避免流式/刷新期反复重建打断按钮焦点。
@@ -114,7 +121,8 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       }
     }
     reconcileChildren(node, [
-      ...(images.length ? [attachments] : []),
+      ...(mediaItems.length ? [attachments] : []),
+      ...(fileItems.length ? [fileAttachments] : []),
       ...(quotesBar ? [quotesBar] : []),
       ...(editing ? [messageEditor()] : display.text.trim() || display.questionReplies ? [bubble] : [])
     ]);

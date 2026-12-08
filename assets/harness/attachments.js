@@ -4,6 +4,7 @@ import { copyLocalInput, desktopImagePattern, imageAttachmentPayload, isLocalInp
 import { captureTransferInputs, hasTransferFiles, readTransferInputs, stageTransferredInputs } from "./transfer-inputs.js";
 import { readClipboardContent } from "./ui/clipboard.js";
 import { icon } from "./ui/icons.js";
+import { applyWorkspaceFileIcon } from "./ui/file-icons.js";
 import { bindImageContextMenu } from "./ui/media-menu.js";
 
 // 用户要求 Codex/Claude/Antigravity 单条固定最多 8 张；添加、粘贴、拖拽与草稿/队列恢复共用此值，并与 Rust MAX_INPUT_IMAGE_COUNT 同步。
@@ -1237,6 +1238,17 @@ export async function attachmentsFromQueuedMessage(message) {
   return attachments;
 }
 
+// 用户要求文件与文件夹附件图标与工作区文件树保持一致，按扩展名显示对应格式彩色图标及统一文件夹图标。
+function attachmentFileIcon(pathOrName, folder = false) {
+  if (typeof applyWorkspaceFileIcon === "function") {
+    const node = document.createElement("span");
+    node.className = "ui-icon";
+    applyWorkspaceFileIcon(node, pathOrName, { folder });
+    return node;
+  }
+  return icon(folder ? "folderClosed" : "document");
+}
+
 export function renderQueuedMessageAttachments(message) {
   const registeredImages = safeRemoteImages(message?.remoteImages);
   const images = [];
@@ -1325,7 +1337,7 @@ export function renderQueuedMessageAttachments(message) {
       ? `共 ${files.length} 个文件附件：${fileNames.join("、")}`
       : `${isFolder ? "文件夹" : "文件"}：${file.name}`;
     badge.setAttribute("aria-label", badge.title);
-    badge.append(icon(isFolder ? "folderClosed" : "document"));
+    badge.append(attachmentFileIcon(file.path || file.name, isFolder));
     const nameEl = document.createElement("span");
     nameEl.className = "queued-message-file-name";
     nameEl.textContent = file.name;
@@ -1352,7 +1364,7 @@ export function renderMessageFileAttachment(content, previous = null) {
   // 用户要求减少会话正文非必要默认 hover，文件附件胶囊已展示名称，仅保留 aria-label。
   const label = `${kind === "folder" ? "文件夹" : "文件"}：${content.name}`;
   root.setAttribute("aria-label", label);
-  root.append(icon(kind === "folder" ? "folderClosed" : "document"));
+  root.append(attachmentFileIcon(content.path || content.name, kind === "folder"));
   const name = document.createElement("span");
   name.className = "message-file-attachment-name";
   name.textContent = content.name;
@@ -1537,7 +1549,7 @@ export function createComposerAttachmentsController({
       const folder = ["folder", "remote-folder"].includes(entry.kind);
       preview.title = `${folder ? "文件夹" : "文件"}：${entry.name}`;
       preview.setAttribute("aria-label", preview.title);
-      preview.append(icon(folder ? "folderClosed" : "document"));
+      preview.append(attachmentFileIcon(entry.path || entry.name, folder));
       const caption = document.createElement("figcaption");
       caption.textContent = entry.name; caption.title = entry.name;
       item.append(preview, caption);

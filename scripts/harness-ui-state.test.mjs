@@ -6326,7 +6326,7 @@ test("会话菜单在 Android 横屏/平板宽屏容器下与 session-tools 保�
     sessionMenuSource.indexOf("  const pinned =")
   );
   const runDesktop = ({ narrow = false, androidFn = false, androidBridge = false } = {}) => {
-    const ctx = vm.createContext({
+    const ctx = rawVm.createContext({
       matchMedia: () => ({ matches: narrow }),
       ...(androidFn ? { isAndroidContainer: () => true } : {}),
       ...(androidBridge ? { ElvesAndroid: { postMessage() {} } } : {}),
@@ -9865,7 +9865,7 @@ test("聊天、设置及定时任务的模型菜单统一最小宽度 250px 与 
       };
       return el;
     };
-    const ctx = vm.createContext({
+    const ctx = rawVm.createContext({
       activePopup: null, closeAppMenus() {}, renderPopup() {}, fitPopup() {},
       createMenuSurface: c => makeEl("div", c),
       createMenuGroup: (_, c) => makeEl("div", c),
@@ -14552,7 +14552,7 @@ test("技能读取行（renderSkillReadItem）读取中与终态共用 skillCard
     if (text) node.textContent = text;
     return node;
   };
-  const ctx = vm.createContext({ element, URL, document: { createElement: makeEl } });
+  const ctx = rawVm.createContext({ element, URL, document: { createElement: makeEl } });
   vm.runInContext([
     stripEsm(iconsSrc),
     stripEsm(toolInfoSrc),
@@ -27787,7 +27787,7 @@ test("AGY 正文渲染（forkHistory=false）仅在最后一条已结束回复�
       compactionLocked: () => false,
       isReadOnly: () => false,
     };
-    const ctx = vm.createContext({
+    const ctx = rawVm.createContext({
       document: { createElement: tag => makeNode(tag) },
       element: makeNode,
       icon: name => makeNode("span", `ui-icon icon-${name}`),
@@ -31224,7 +31224,7 @@ test("AGY 投影工具卡支持 edit/write 失败展示，网页搜索与动态�
   const toolOutputSource = await readFile(new URL("../assets/harness/features/messages/tool-output.js", import.meta.url), "utf8");
   assert.match(toolOutputSource, /item\.type === "webSearch" && \["claude", "antigravity"\]\.includes\(item\.source\)/,
     "AGY 网页搜索展开时应按通用结果正文展示 contentItems，而非吐出原始 JSON");
-  const ctx = vm.createContext({});
+  const ctx = rawVm.createContext({});
   vm.runInContext([
     sourceSection("function readableToolName(", "function reasoningPreviewText("),
     toolInfoSource.slice(toolInfoSource.indexOf("function toolResultParts(")),
@@ -34169,7 +34169,7 @@ test("PC 右侧只读子代理标签页显示 36px 极简单行元信息条（AG
     ["#side-thread-expired", makeNode("div")], ["#pending-area", makeNode("div")],
   ]);
   let display = null;
-  const ctx = vm.createContext({
+  const ctx = rawVm.createContext({
     JSON, String, Map, Set,
     $: sel => nodes.get(sel) || null,
     element,
@@ -43533,6 +43533,15 @@ test("会话正文清理非必要浏览器默认 hover（title），保留 aria-
   assert.equal(boundVideoBtn.hasAttribute("title"), false, "bindMessageVideos 应确保无原生 title");
   assert.equal(boundVideoBtn.getAttribute("aria-label"), "预览视频：demo.mp4");
   assert.equal(boundVideoBtn.getAttribute("aria-haspopup"), "dialog");
+  const videoStyleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(videoStyleCss, /\.message-video-preview\{--video-preview-max:150px;display:inline-flex;flex-direction:column;width:fit-content;max-width:min\(100%,var\(--video-preview-max\)\)/,
+    "正文视频卡片桌面端应按原比例收缩且封面宽高上限对齐正文图片 150px");
+  assert.match(videoStyleCss, /\.message-video-poster\{display:block;width:auto;height:auto;max-width:min\(100%,var\(--video-preview-max\)\);max-height:var\(--video-preview-max\);object-fit:contain\}/,
+    "正文视频封面图应保留原比例（含 9:16 竖屏）并在最大宽高盒内等比缩放");
+  assert.match(videoStyleCss, /\.message-video-name\{display:block;width:0;min-width:100%;/,
+    "正文视频文件名栏应严格跟随封面宽度省略，不得撑宽竖屏卡片");
+  assert.match(videoStyleCss, /@media\(max-width:760px\)\{\.message-video-preview\{--video-preview-max:120px\}/,
+    "手机端正文视频卡片封面宽高上限应与正文图片一致收紧至 120px");
 
   globalThis.document = document;
   try {
@@ -57472,4 +57481,150 @@ test("架构清零回归：transportConnected 按后端解耦在线态、按实�
   assert.equal(readMutates.length, 1, "主面板 Codex 离线但传输与 AGY 在线时，侧边 AGY 面板应正常上报 markRead 消除未读蓝点");
   assert.equal(readMutates[0].action, "markRead");
   assert.equal(readMutates[0].payload.threadId, "antigravity-side-9");
+});
+
+test("已发送用户消息按「图片 → 文件 → 引用 → 会话」四层独立渲染，文件胶囊不被图片撑高", async () => {
+  const source = await loadHarnessAppSource();
+  const makeNode = (tag, className = "", text = null) => {
+    const classes = new Set(String(className || "").split(/\s+/).filter(Boolean));
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      dataset: {},
+      textContent: text ?? "",
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c); },
+      classList: {
+        add: (...xs) => xs.forEach(x => classes.add(x)),
+        remove: (...xs) => xs.forEach(x => classes.delete(x)),
+        contains: x => classes.has(x),
+      },
+      replaceChildren(...items) { this.children = items; },
+      querySelector(sel) {
+        const cls = sel.startsWith(".") ? sel.slice(1) : "";
+        for (const child of this.children) {
+          if (cls && child.classList?.contains(cls)) return child;
+          const nested = child.querySelector?.(sel);
+          if (nested) return nested;
+        }
+        return null;
+      },
+      contains(target) { return target === this || this.children.some(c => c.contains?.(target)); },
+    };
+    return node;
+  };
+  const ctx = rawVm.createContext({
+    Set, Map, JSON, String, Number, Object, Array, Boolean,
+    element: (tag, className = "", text = null) => makeNode(tag, className, text),
+    $: (sel, root) => root?.querySelector?.(sel) || null,
+    icon: name => makeNode("span", `ui-icon icon-${name}`),
+    readMainSessionState: () => ({ selectedId: "t-4layer", thread: { cwd: "" } }),
+    editingMessage: null,
+    reconcileChildren(parent, children) { parent.replaceChildren(...children); },
+    messageImage: (asset, alt, src) => makeNode("button", "message-image-link", `${alt}:${src}`),
+    renderMessageFileAttachment: content => makeNode("span", "message-file-attachment", content.name || content.path || ""),
+    renderMessageQuotesBar: () => makeNode("div", "message-quotes-bar"),
+    setMarkdown(node, text) { node.textContent = text; },
+    syncStreamText: (_k, t) => ({ text: t, streaming: false }),
+    appendLinkedText() {}, bindMessageVideos() {}, videoPreviewMarkup: () => "",
+    prepareRemoteTunnelAccess() {}, messageEditor: () => null,
+    transcriptEventTypes: new Set(), renderTranscriptEvent: () => makeNode("div"),
+    renderActivityErrorItem: () => makeNode("div"), renderImageViewItem: () => makeNode("div"),
+    renderSkillReadItem: () => makeNode("div"), skillReadInfo: () => null,
+    isSubagentItem: () => false, renderSubagentItem: () => makeNode("div"),
+    genericToolPresentation: () => ({ icon: "tools", description: "工具" }),
+    commandText: () => "", renderToolOutput() {}, textContent: item => item?.text || "",
+    userMessageSkillOptions: () => ({}),
+    userDisplayContent: item => ({ text: item.displayText ?? "", questionReplies: null }),
+    claudeQuestionReplies: () => null, renderClaudeQuestionReply: () => makeNode("div"),
+    renderQuestionReplyPairs() {},
+    isMentionOwnedByWorkspaceQuotes: () => false,
+    isMentionOwnedByInlineFileMentions: () => false,
+  });
+  rawVm.runInContext(source.moduleText("features/messages/items.js"), ctx);
+
+  // 1) 四层齐全：图片 → 文件 → 引用 → 会话
+  const fullNode = ctx.renderItem({
+    id: "u-1",
+    type: "userMessage",
+    displayText: "核对四层结构",
+    content: [
+      { type: "localImage", path: "C:/tmp/photo.jpg" },
+      { type: "localImage", path: "C:/tmp/screen.png" },
+    ],
+    remoteImages: [
+      { source: "C:/tmp/photo.jpg", url: "/api/images/aaaaaaaaaaaaaaaaaaaa" },
+      { source: "C:/tmp/screen.png", url: "/api/images/bbbbbbbbbbbbbbbbbbbb" },
+    ],
+    fileAttachments: [
+      { kind: "file", name: "下载.mp4", path: "C:/tmp/下载.mp4" },
+      { kind: "file", name: "月度汇报.xlsx", path: "C:/tmp/月度汇报.xlsx" },
+    ],
+    quotedReferences: [{ id: "q-1", kind: "message", preview: "摘录片段" }],
+  });
+  assert.deepEqual(
+    fullNode.children.map(c => c.className),
+    ["user-attachments", "user-file-attachments", "message-quotes-bar", "user-bubble markdown"],
+    "已发送用户消息必须严格按 图片 → 文件 → 引用 → 会话 四层排布"
+  );
+  assert.equal(fullNode.children[0].children.length, 2, "图片层仅包含图片/视频缩略图");
+  assert.ok(fullNode.children[0].children.every(c => c.className === "message-image-link"));
+  assert.equal(fullNode.children[1].children.length, 2, "文件层仅包含文件/文件夹胶囊");
+  assert.ok(fullNode.children[1].children.every(c => c.className === "message-file-attachment"));
+
+  // 2) 空层省略：仅文件 + 会话时不渲染空的 .user-attachments
+  const fileOnlyNode = ctx.renderItem({
+    id: "u-2",
+    type: "userMessage",
+    displayText: "仅文件消息",
+    content: [],
+    fileAttachments: [{ kind: "file", name: "report.xlsx", path: "C:/tmp/report.xlsx" }],
+  });
+  assert.deepEqual(
+    fileOnlyNode.children.map(c => c.className),
+    ["user-file-attachments", "user-bubble markdown"],
+    "无图片时应省略图片层，仅保留文件层与会话气泡"
+  );
+
+  // 3) CSS 契约：.user-file-attachments 独立单行横向滚动，.message-file-attachment 桌面 200px / 手机 168px 允许窄屏省略收缩，且不覆写彩色格式图标
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(styleCss, /\.user-attachments\{display:flex;justify-content:flex-start;align-items:flex-start;/);
+  assert.match(styleCss, /\.user-file-attachments\{display:flex;justify-content:flex-start;align-items:center;flex-wrap:nowrap;gap:6px;max-width:100%;min-width:0;overflow-x:auto;overflow-y:hidden;/);
+  assert.match(styleCss, /\.user-file-attachments>\.message-file-attachment\{flex:0 0 auto\}/);
+  assert.match(styleCss, /\.message-file-attachment\{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:min\(100%,200px\);/);
+  assert.match(styleCss, /\.message-file-attachment>\.ui-icon:not\(\.workspace-file-icon\)\{color:var\(--muted\)\}/);
+  assert.match(styleCss, /@media\(max-width:760px\)\{[\s\S]*?\.message-file-attachment\{max-width:min\(100%,168px\)\}/);
+
+  // 4) 文件与文件夹附件图标按格式对齐 ui/file-icons.js（.mp4 / .wav / .xlsx / 文件夹）
+  const attachmentsMod = await import("../assets/harness/attachments.js");
+  const origDoc = globalThis.document;
+  globalThis.document = {
+    createElement: tag => {
+      const attrs = new Map();
+      const props = new Map();
+      const el = makeNode(tag, "");
+      el.setAttribute = (k, v) => attrs.set(k, String(v));
+      el.getAttribute = k => attrs.get(k) ?? null;
+      el.style = { setProperty: (k, v) => props.set(k, String(v)), getPropertyValue: k => props.get(k) ?? "" };
+      el.append = (...xs) => { el.children.push(...xs); };
+      return el;
+    },
+  };
+  try {
+    const mp4Chip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "file", name: "下载.mp4" });
+    const wavChip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "file", name: "audio.wav" });
+    const xlsxChip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "file", name: "月度汇报.xlsx" });
+    const folderChip = attachmentsMod.renderMessageFileAttachment({ type: "mention", kind: "folder", name: "logs-archive" });
+    assert.equal(mp4Chip.children[0].getAttribute("data-file-icon"), "video");
+    assert.equal(wavChip.children[0].getAttribute("data-file-icon"), "audio");
+    assert.equal(xlsxChip.children[0].getAttribute("data-file-icon"), "spreadsheet");
+    assert.equal(folderChip.children[0].getAttribute("data-file-icon"), "folder");
+    assert.ok(xlsxChip.children[0].classList.contains("workspace-file-icon"));
+    const queued = attachmentsMod.renderQueuedMessageAttachments({
+      context: { fileAttachments: [{ kind: "file", name: "月度汇报.xlsx" }] },
+    });
+    assert.equal(queued.children[0].children[0].getAttribute("data-file-icon"), "spreadsheet");
+  } finally {
+    globalThis.document = origDoc;
+  }
 });
