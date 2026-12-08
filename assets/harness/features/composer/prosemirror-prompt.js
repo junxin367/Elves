@@ -19,12 +19,16 @@ import { element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { goalComposerIcon } from "./skill-catalog.js";
 import { scheduledTimeLabel } from "./scheduled-state.js";
+import {
+  MAX_FILE_MENTIONS, computeFileMentionDisplayMap, formatFileMentionToken,
+  normalizeFileMentionPath, parseFileMentionPath
+} from "./file-mentions.js";
 
 export const GOAL_TOKEN_KEY = "composer-goal";
 export const SCHEDULED_TOKEN_KEY = "composer-scheduled";
 export const MAX_CODEX_SKILLS = 16;
 const SKILL_NAME_RE = /^[\p{L}_][\p{L}\p{N}_.:/-]*$/u;
-const ATOM_NODE_NAMES = new Set(["skillMention", "goalBadge", "scheduledBadge"]);
+const ATOM_NODE_NAMES = new Set(["skillMention", "fileMention", "goalBadge", "scheduledBadge"]);
 const META_SYNC_SOURCE = "elvesSyncSource";
 const META_IS_UNDO_REDO = "history$";
 
@@ -36,6 +40,11 @@ export function pmSkillIdentity(skill) {
 
 export function pmSkillNodeKey(skill) {
   return encodeURIComponent(pmSkillIdentity(skill));
+}
+
+export function pmFileMentionNodeKey(fileMention) {
+  const path = normalizeFileMentionPath(fileMention?.path || "");
+  return path ? `file:${encodeURIComponent(path)}` : "";
 }
 
 export function pmSkillVisibleName(skill) {
@@ -86,6 +95,57 @@ export function createSkillChipElement(skill) {
   node.setAttribute("aria-label", `Skill：${label}`);
   node.title = label;
   node.append(createSkillIconElement(), element("span", "inline-skill-name", label));
+  return node;
+}
+
+function createFileMentionIconElement(isDir) {
+  const node = icon(isDir ? "folderClosed" : "document");
+  node.className = "inline-file-icon";
+  return node;
+}
+
+function renderFileMentionNameElement(nameEl, display) {
+  if (!nameEl) return;
+  const prefix = display?.prefix || "";
+  const base = display?.base || "";
+  const expectedKey = `${prefix}\0${base}`;
+  if (nameEl.dataset.displayKey === expectedKey) return;
+  nameEl.dataset.displayKey = expectedKey;
+  nameEl.textContent = "";
+  if (prefix) {
+    nameEl.append(element("span", "inline-file-dir-prefix", prefix));
+  }
+  if (base) {
+    nameEl.append(document.createTextNode(base));
+  }
+}
+
+// 用户拍板方案 A（2026-12-08）：编辑区行内 `@` 工作区文件/目录原子芯片，
+// 使用 14×14 线性文件/目录图标 + 青绿无底框样式（与已发送气泡 .message-file-mention 100% 同款），
+// 重名时由重名消歧插件在 .inline-file-name 内前置弱化父目录 .inline-file-dir-prefix。
+export function createFileMentionChipElement(fileMention, displayInfo = null) {
+  const parsed = parseFileMentionPath(fileMention?.path || "");
+  const path = parsed.path;
+  const isDir = fileMention?.isDir === true || parsed.isDirHint;
+  const unresolved = fileMention?.unresolved === true;
+  const displayPath = path ? (isDir ? `${path}/` : path) : "";
+  const baseFallback = path ? `${path.split("/").at(-1) || path}${isDir ? "/" : ""}` : "";
+  const display = displayInfo || { prefix: "", base: baseFallback, fullText: baseFallback };
+
+  const node = element("span", "inline-file");
+  node.contentEditable = "false";
+  node.dataset.elvesFileMention = "1";
+  if (path) {
+    node.dataset.fileMentionPath = path;
+    node.dataset.fileKey = pmFileMentionNodeKey({ path });
+  }
+  node.dataset.fileMentionDir = isDir ? "true" : "false";
+  if (unresolved) node.dataset.fileMentionUnresolved = "true";
+  node.setAttribute("aria-label", `${isDir ? "目录" : "文件"}：${displayPath}`);
+  node.title = displayPath;
+  const nameEl = element("span", "inline-file-name");
+  renderFileMentionNameElement(nameEl, display);
+  node.append(createFileMentionIconElement(isDir), nameEl);
   return node;
 }
 
@@ -186,6 +246,47 @@ export const promptSchema = new Schema({
         }, label];
       }
     },
+    fileMention: {
+      inline: true,
+      group: "inline",
+      atom: true,
+      selectable: false,
+      draggable: false,
+      attrs: {
+        path: { default: "" },
+        isDir: { default: false },
+        unresolved: { default: false }
+      },
+      leafText(node) {
+        return formatFileMentionToken(node.attrs.path, node.attrs.isDir === true);
+      },
+      parseDOM: [{
+        tag: 'span[data-elves-file-mention="1"][data-file-mention-path]',
+        getAttrs(dom) {
+          const parsed = parseFileMentionPath(dom.getAttribute?.("data-file-mention-path") || "");
+          if (!parsed.path) return false;
+          const dirAttr = dom.getAttribute?.("data-file-mention-dir");
+          const isDir = dirAttr === "true" || dirAttr === "1" || parsed.isDirHint;
+          const unresolved = dom.getAttribute?.("data-file-mention-unresolved") === "true";
+          return { path: parsed.path, isDir, unresolved };
+        }
+      }],
+      toDOM(node) {
+        const path = normalizeFileMentionPath(node.attrs.path || "");
+        const isDir = node.attrs.isDir === true;
+        const unresolved = node.attrs.unresolved === true;
+        const token = formatFileMentionToken(path, isDir);
+        const base = path ? `${path.split("/").at(-1) || path}${isDir ? "/" : ""}` : "";
+        return ["span", {
+          class: "inline-file",
+          "data-elves-file-mention": "1",
+          "data-file-mention-path": path,
+          "data-file-mention-dir": isDir ? "true" : "false",
+          ...(unresolved ? { "data-file-mention-unresolved": "true" } : {}),
+          "data-file-mention-token": token
+        }, base || token];
+      }
+    },
     goalBadge: {
       inline: true,
       group: "inline",
@@ -241,6 +342,7 @@ function atomNodeKey(node) {
   if (node.type.name === "goalBadge") return GOAL_TOKEN_KEY;
   if (node.type.name === "scheduledBadge") return SCHEDULED_TOKEN_KEY;
   if (node.type.name === "skillMention") return pmSkillNodeKey(node.attrs);
+  if (node.type.name === "fileMention") return pmFileMentionNodeKey(node.attrs);
   return null;
 }
 
@@ -261,9 +363,11 @@ export function docToPlainText(doc) {
 
 export function extractStateFromDoc(doc) {
   const skills = [];
+  const fileMentions = [];
   let hasGoal = false;
   let scheduledAtMs = null;
   let offset = 0;
+  let inlineOrder = 0;
   for (let pIdx = 0; pIdx < doc.childCount; pIdx++) {
     if (pIdx > 0) offset += 1;
     const para = doc.child(pIdx);
@@ -280,8 +384,23 @@ export function extractStateFromDoc(doc) {
           path,
           ...(cmdBackend ? { backend: cmdBackend, command: name } : {}),
           ...(displayName && displayName !== name ? { displayName } : {}),
-          _offset: offset
+          _offset: offset,
+          _order: inlineOrder++
         });
+      } else if (child.type.name === "fileMention") {
+        const path = normalizeFileMentionPath(child.attrs.path || "");
+        if (path) {
+          const isDir = child.attrs.isDir === true;
+          const name = path.split("/").at(-1) || path;
+          fileMentions.push({
+            path,
+            name,
+            isDir,
+            unresolved: child.attrs.unresolved === true,
+            _offset: offset,
+            _order: inlineOrder++
+          });
+        }
       } else if (child.type.name === "goalBadge") {
         hasGoal = true;
       } else if (child.type.name === "scheduledBadge") {
@@ -290,7 +409,7 @@ export function extractStateFromDoc(doc) {
       }
     });
   }
-  return { text: docToPlainText(doc), skills, hasGoal, scheduledAtMs };
+  return { text: docToPlainText(doc), skills, fileMentions, hasGoal, scheduledAtMs };
 }
 
 export function docTokenPlacements(doc, view = null) {
@@ -419,27 +538,58 @@ export function plainOffsetToPmPos(doc, targetOffset, afterTokens = true) {
   return Math.max(1, doc.content.size - 1);
 }
 
-export function buildDocFromParts(text = "", skills = [], goalMode = false, scheduledAt = null) {
+export function buildDocFromParts(text = "", skills = [], goalMode = false, scheduledAt = null, fileMentions = []) {
   const source = String(text ?? "").replace(/\r\n?/g, "\n");
   const seenSkillIds = new Set();
-  const normalizedSkills = [];
+  const inlineAtoms = [];
+  let skillCount = 0;
   for (const item of Array.isArray(skills) ? skills : []) {
     if (!item?.name) continue;
     const id = pmSkillIdentity(item);
     if (seenSkillIds.has(id)) continue;
     seenSkillIds.add(id);
-    if (normalizedSkills.length >= MAX_CODEX_SKILLS) break;
-    normalizedSkills.push({
-      skill: item,
-      order: normalizedSkills.length,
+    if (skillCount >= MAX_CODEX_SKILLS) break;
+    inlineAtoms.push({
+      kind: "skill",
+      kindOrder: 0,
+      item,
+      index: skillCount++,
+      order: Number.isFinite(item._order) ? item._order : null,
       offset: Math.min(source.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0))
     });
   }
-  normalizedSkills.sort((a, b) => a.offset - b.offset || a.order - b.order);
+  let fileCount = 0;
+  for (const item of Array.isArray(fileMentions) ? fileMentions : []) {
+    const parsed = parseFileMentionPath(item?.path || "");
+    if (!parsed.path) continue;
+    if (fileCount >= MAX_FILE_MENTIONS) break;
+    inlineAtoms.push({
+      kind: "fileMention",
+      kindOrder: 1,
+      item: {
+        path: parsed.path,
+        isDir: item?.isDir === true || item?.isDirHint === true || parsed.isDirHint,
+        unresolved: item?.unresolved === true
+      },
+      index: fileCount++,
+      order: Number.isFinite(item?._order) ? item._order : null,
+      offset: Math.min(source.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0))
+    });
+  }
+  inlineAtoms.sort((a, b) => {
+    if (a.offset !== b.offset) return a.offset - b.offset;
+    if (a.order != null && b.order != null) {
+      if (a.order !== b.order) return a.order - b.order;
+    } else if (a.kindOrder !== b.kindOrder) {
+      return a.kindOrder - b.kindOrder;
+    }
+    if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
+    return a.index - b.index;
+  });
 
   const lines = source.split("\n");
   const paragraphs = [];
-  let skillIdx = 0;
+  let atomIdx = 0;
   let globalOffset = 0;
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
@@ -458,21 +608,29 @@ export function buildDocFromParts(text = "", skills = [], goalMode = false, sche
     }
 
     let cursor = lineStart;
-    while (skillIdx < normalizedSkills.length && normalizedSkills[skillIdx].offset <= lineEnd) {
-      const entry = normalizedSkills[skillIdx++];
+    while (atomIdx < inlineAtoms.length && inlineAtoms[atomIdx].offset <= lineEnd) {
+      const entry = inlineAtoms[atomIdx++];
       if (entry.offset > cursor) {
         const chunk = source.slice(cursor, entry.offset);
         if (chunk) inlineNodes.push(promptSchema.text(chunk));
         cursor = entry.offset;
       }
-      const rawName = String(entry.skill.name || "").trim();
-      const rawPath = typeof entry.skill.path === "string" ? entry.skill.path.trim() : "";
-      const displayName = typeof entry.skill.displayName === "string" ? entry.skill.displayName.trim() : "";
-      inlineNodes.push(promptSchema.nodes.skillMention.create({
-        name: rawName,
-        path: rawPath,
-        displayName: displayName && displayName !== rawName ? displayName : ""
-      }));
+      if (entry.kind === "fileMention") {
+        inlineNodes.push(promptSchema.nodes.fileMention.create({
+          path: entry.item.path,
+          isDir: entry.item.isDir,
+          unresolved: entry.item.unresolved
+        }));
+      } else {
+        const rawName = String(entry.item.name || "").trim();
+        const rawPath = typeof entry.item.path === "string" ? entry.item.path.trim() : "";
+        const displayName = typeof entry.item.displayName === "string" ? entry.item.displayName.trim() : "";
+        inlineNodes.push(promptSchema.nodes.skillMention.create({
+          name: rawName,
+          path: rawPath,
+          displayName: displayName && displayName !== rawName ? displayName : ""
+        }));
+      }
     }
     if (cursor < lineEnd) {
       const tail = source.slice(cursor, lineEnd);
@@ -496,15 +654,16 @@ export function serializePmSliceText(slice) {
 
 export function serializePmRangeForClipboard(doc, from, to, { includePlainOnly = false } = {}) {
   if (!doc || !(to > from)) return null;
-  let hasSkill = false;
+  let hasRichAtom = false;
   doc.nodesBetween(from, to, (node, pos) => {
-    if (node.type.name === "skillMention" && pos >= from && pos + node.nodeSize <= to) {
-      hasSkill = true;
+    if ((node.type.name === "skillMention" || node.type.name === "fileMention")
+        && pos >= from && pos + node.nodeSize <= to) {
+      hasRichAtom = true;
     }
   });
   const slice = doc.slice(from, to);
   const plain = serializePmSliceText(slice);
-  if (!hasSkill) {
+  if (!hasRichAtom) {
     return includePlainOnly ? { plain, html: null, plainOnly: true } : null;
   }
   const wrap = document.createElement("div");
@@ -523,7 +682,7 @@ export function serializePmRangeForClipboard(doc, from, to, { includePlainOnly =
 
 function resolveDomPointToPmPos(view, container, offset, side = "collapsed") {
   const atomEl = (container?.nodeType === 1 ? container : container?.parentElement)
-    ?.closest?.(".inline-skill, .inline-goal, .inline-scheduled");
+    ?.closest?.(".inline-skill, .inline-file, .inline-goal, .inline-scheduled");
   if (atomEl && view.dom.contains(atomEl)) {
     const parent = atomEl.parentNode;
     const childIdx = parent ? Array.prototype.indexOf.call(parent.childNodes, atomEl) : -1;
@@ -663,6 +822,7 @@ function createInvariantsPlugin(options = {}) {
       let needsFix = false;
       const seenSkills = new Set();
       let skillCount = 0;
+      let fileCount = 0;
       let leadBadgeSeen = false;
 
       doc.descendants((node, pos) => {
@@ -678,16 +838,24 @@ function createInvariantsPlugin(options = {}) {
           if (seenSkills.has(id) || skillCount >= MAX_CODEX_SKILLS) needsFix = true;
           seenSkills.add(id);
           skillCount++;
+        } else if (node.type.name === "fileMention") {
+          const normalizedPath = normalizeFileMentionPath(node.attrs?.path || "");
+          if (!normalizedPath || fileCount >= MAX_FILE_MENTIONS) {
+            needsFix = true;
+            return;
+          }
+          fileCount++;
         }
       });
       if (!needsFix) return null;
 
       const tr = newState.tr.setMeta("addToHistory", false);
-      // 1) 从后往前处理跨后端/禁用后端降级为纯文本、重复/超限 Skill 与错位的 Goal/Scheduled，并保留首枚有效 Goal/Scheduled 节点。
+      // 1) 从后往前处理跨后端/禁用后端降级为纯文本、重复/超限 Skill、无效/超限文件提及与错位的 Goal/Scheduled，并保留首枚有效 Goal/Scheduled 节点。
       let preservedLead = null;
       const edits = [];
       const keptSkills = new Set();
       let keptCount = 0;
+      let keptFiles = 0;
       doc.descendants((node, pos) => {
         if (node.type.name === "goalBadge" || node.type.name === "scheduledBadge") {
           if (!preservedLead) preservedLead = node;
@@ -703,6 +871,21 @@ function createInvariantsPlugin(options = {}) {
           } else {
             keptSkills.add(id);
             keptCount++;
+          }
+        } else if (node.type.name === "fileMention") {
+          const normalizedPath = normalizeFileMentionPath(node.attrs?.path || "");
+          if (!normalizedPath) {
+            edits.push({ from: pos, to: pos + node.nodeSize, text: "" });
+            return;
+          }
+          if (keptFiles >= MAX_FILE_MENTIONS) {
+            edits.push({
+              from: pos,
+              to: pos + node.nodeSize,
+              text: formatFileMentionToken(normalizedPath, node.attrs?.isDir === true)
+            });
+          } else {
+            keptFiles++;
           }
         }
       });
@@ -735,6 +918,26 @@ function sanitizePastedFragment(fragment, skillsAllowed, backend = "") {
       changed = true;
       const label = degradedSkillText(node.attrs);
       if (label) out.push(promptSchema.text(label));
+      return;
+    }
+    if (node.type.name === "fileMention") {
+      const parsed = parseFileMentionPath(node.attrs?.path || "");
+      if (!parsed.path) {
+        changed = true;
+        return;
+      }
+      const nextIsDir = node.attrs?.isDir === true || parsed.isDirHint;
+      const nextUnresolved = node.attrs?.unresolved === true;
+      if (parsed.path !== node.attrs?.path || nextIsDir !== (node.attrs?.isDir === true) || nextUnresolved !== (node.attrs?.unresolved === true)) {
+        changed = true;
+        out.push(promptSchema.nodes.fileMention.create({
+          path: parsed.path,
+          isDir: nextIsDir,
+          unresolved: nextUnresolved
+        }));
+      } else {
+        out.push(node);
+      }
       return;
     }
     if (node.childCount > 0) {
@@ -783,7 +986,7 @@ function createDecorationPlugin(getPlaceholder) {
           if (doc.childCount === 1) {
             const extracted = extractStateFromDoc(doc);
             const hasLeadBadge = extracted.hasGoal || extracted.scheduledAtMs != null;
-            const onlyLeadEmpty = hasLeadBadge && extracted.skills.length === 0
+            const onlyLeadEmpty = hasLeadBadge && extracted.skills.length === 0 && extracted.fileMentions.length === 0
               && (extracted.text === "" || (extracted.scheduledAtMs != null && extracted.text === " "));
             if (onlyLeadEmpty) {
               const widgetPos = Math.min(firstPara.nodeSize - 1, 2 + (extracted.scheduledAtMs != null && extracted.text === " " ? 1 : 0));
@@ -853,6 +1056,46 @@ function moveLineBoundary(toEnd, extend) {
   };
 }
 
+// 轻量重名消歧插件：初始化与文档变化时遍历全部 fileMention 节点，按 computeFileMentionDisplayMap
+// 原地刷新各 .inline-file-name（含弱化父目录 .inline-file-dir-prefix），零事务、不污染撤销栈。
+const fileMentionDisambiguationPluginKey = new PluginKey("elvesFileMentionDisambiguation");
+function syncFileMentionDisplays(editorView) {
+  if (!editorView || editorView.isDestroyed) return;
+  const doc = editorView.state.doc;
+  const entries = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name === "fileMention") {
+      entries.push({ pos, path: node.attrs.path, isDir: node.attrs.isDir === true });
+    }
+  });
+  if (!entries.length) return;
+  const displayMap = computeFileMentionDisplayMap(entries);
+  for (const entry of entries) {
+    const dom = editorView.nodeDOM(entry.pos);
+    if (!dom || dom.nodeType !== 1) continue;
+    const nameEl = dom.querySelector?.(".inline-file-name");
+    if (!nameEl) continue;
+    const display = displayMap.get(entry.path);
+    if (display) renderFileMentionNameElement(nameEl, display);
+  }
+}
+
+function createFileMentionDisambiguationPlugin() {
+  return new Plugin({
+    key: fileMentionDisambiguationPluginKey,
+    view(editorView) {
+      syncFileMentionDisplays(editorView);
+      return {
+        update(view, prevState) {
+          if (!prevState || !prevState.doc.eq(view.state.doc)) {
+            syncFileMentionDisplays(view);
+          }
+        }
+      };
+    }
+  });
+}
+
 function buildPlugins(hooks) {
   return [
     history({ depth: 100, newGroupDelay: 1000 }),
@@ -861,6 +1104,7 @@ function buildPlugins(hooks) {
       allowedSkillBackend: () => hooks.allowedSkillBackend()
     }),
     createDecorationPlugin(() => hooks.getPlaceholder()),
+    createFileMentionDisambiguationPlugin(),
     keymap({
       Backspace: chainCommands(deleteSelection, deleteAtomicBeforeCaret, joinBackward),
       Delete: chainCommands(deleteSelection, deleteAtomicAfterCaret, joinForward),
@@ -882,6 +1126,14 @@ function createNodeViews() {
   return {
     skillMention(node) {
       const dom = createSkillChipElement(node.attrs);
+      return {
+        dom,
+        stopEvent() { return false; },
+        ignoreMutation() { return true; }
+      };
+    },
+    fileMention(node) {
+      const dom = createFileMentionChipElement(node.attrs);
       return {
         dom,
         stopEvent() { return false; },
@@ -918,12 +1170,13 @@ export function syncPromptEmptyClasses(prompt, doc) {
   const extracted = extractStateFromDoc(doc);
   const hasLeadBadge = extracted.hasGoal || extracted.scheduledAtMs != null;
   const hasSkills = extracted.skills.length > 0;
+  const hasFiles = extracted.fileMentions.length > 0;
   const hasText = extracted.text.length > 0;
-  prompt.classList.toggle("is-empty", !hasText && !hasSkills && !hasLeadBadge);
+  prompt.classList.toggle("is-empty", !hasText && !hasSkills && !hasFiles && !hasLeadBadge);
   // 仅单段且无正文（定时模式允许首空格）时进入 goal-only；按 Enter 产生空行后立即取消。
   prompt.classList.toggle(
     "goal-only",
-    doc.childCount === 1 && hasLeadBadge && !hasSkills
+    doc.childCount === 1 && hasLeadBadge && !hasSkills && !hasFiles
       && (extracted.text === "" || (extracted.scheduledAtMs != null && extracted.text === " "))
   );
 }
@@ -1194,6 +1447,8 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
       syncEditableState();
     },
     syncEditable: syncEditableState,
+    areSkillsAllowed: () => resolvedHooks.allowSkills(),
+    getAllowedSkillBackend: () => resolvedHooks.allowedSkillBackend(),
     isComposing: () => Boolean(view.composing || manualComposing),
     setComposing(flag) { manualComposing = Boolean(flag); },
     refreshDecorations() {
@@ -1350,6 +1605,272 @@ export function insertPmSkillAtSlash(prompt, { pmFrom, pmTo, queryStart, queryEn
   view.dispatch(tr);
   ctrl.closeHistoryGroup();
   return { appendedSpace: shouldAppendSpace, caretPos };
+}
+
+// 单事务在指定区间（如 `@query`）插入工作区文件/目录原子节点，并按右侧非水平空白自动补 1 个空格，支持 Ctrl+Z 一步完整撤销。
+export function insertPmFileMentionAtRange(prompt, range, fileMention) {
+  const ctrl = getPromptPmView(prompt);
+  if (!ctrl || ctrl.view.isDestroyed) return null;
+  const parsed = parseFileMentionPath(fileMention?.path || "");
+  if (!parsed.path) return null;
+  const view = ctrl.view;
+  const { doc } = view.state;
+  const from = Number.isInteger(range?.pmFrom)
+    ? clampInlinePos(doc, range.pmFrom, 1)
+    : plainOffsetToPmPos(doc, range?.queryStart ?? 0, true);
+  const to = Number.isInteger(range?.pmTo)
+    ? clampInlinePos(doc, range.pmTo, -1)
+    : plainOffsetToPmPos(doc, range?.queryEnd ?? range?.queryStart ?? 0, true);
+  if (from > to || from < 1 || to > doc.content.size) return null;
+
+  let existingCount = 0;
+  doc.descendants((node, pos) => {
+    if (node.type.name === "fileMention") {
+      const insideReplaced = pos >= from && pos + node.nodeSize <= to;
+      if (!insideReplaced) existingCount++;
+    }
+  });
+  if (existingCount >= MAX_FILE_MENTIONS) {
+    return { limitReached: true, appendedSpace: false, caretPos: to };
+  }
+
+  const $to = doc.resolve(to);
+  const afterNode = $to.nodeAfter;
+  const hasHorizontalSpaceRight = Boolean(afterNode?.isText && /^[ \t\u00A0]/.test(afterNode.text));
+  const shouldAppendSpace = !hasHorizontalSpaceRight;
+
+  const isDir = fileMention?.isDir === true || parsed.isDirHint;
+  const fileNode = promptSchema.nodes.fileMention.create({
+    path: parsed.path,
+    isDir,
+    unresolved: fileMention?.unresolved === true
+  });
+  const nodesToInsert = shouldAppendSpace ? [fileNode, promptSchema.text(" ")] : [fileNode];
+
+  const tr = closeHistory(view.state.tr)
+    .replaceWith(from, to, nodesToInsert)
+    .setMeta("inputType", "insertFileMention")
+    .scrollIntoView();
+  const caretPos = clampInlinePos(tr.doc, from + (shouldAppendSpace ? 2 : 1), -1);
+  tr.setSelection(TextSelection.create(tr.doc, caretPos));
+  view.dispatch(tr);
+  ctrl.closeHistoryGroup();
+  return { appendedSpace: shouldAppendSpace, caretPos, path: parsed.path, isDir };
+}
+
+// 单事务在当前光标/选区处插入工作区文件/目录原子节点（供文件树/变更页快捷插入与拖拽复用）。
+export function insertPmFileMentionAtCaret(prompt, fileMention) {
+  const ctrl = getPromptPmView(prompt);
+  if (!ctrl || ctrl.view.isDestroyed) return null;
+  const view = ctrl.view;
+  syncDomSelectionToView(view, prompt);
+  const { from, to } = view.state.selection;
+  return insertPmFileMentionAtRange(prompt, { pmFrom: from, pmTo: to }, fileMention);
+}
+
+// 单事务混合插入粘贴解析出的 Skill 芯片、工作区 @文件提及芯片与多行正文：
+// 按 (_offset, _order) 精确还原相邻混排顺序，同时执行 Skill 后端校验/去重/16 项上限与文件 32 项上限降级。
+export function pastePmInlineMentions(prompt, parsedInline, knownById, { rangeOverride = null, backend = "" } = {}) {
+  const ctrl = getPromptPmView(prompt);
+  const hasSkills = Boolean(parsedInline?.skills?.length);
+  const hasFiles = Boolean(parsedInline?.fileMentions?.length);
+  if (!ctrl || ctrl.view.isDestroyed || (!hasSkills && !hasFiles)) return { handled: false };
+  const view = ctrl.view;
+  const range = resolvePmDocRange(prompt, rangeOverride);
+  if (!range) return { handled: false };
+  const { from, to } = range;
+  const doc = view.state.doc;
+
+  const remainingSkillIds = new Set();
+  let remainingSkillCount = 0;
+  let remainingFileCount = 0;
+  doc.descendants((node, pos) => {
+    const insideReplaced = pos >= from && pos + node.nodeSize <= to;
+    if (insideReplaced) return;
+    if (node.type.name === "skillMention") {
+      remainingSkillIds.add(pmSkillIdentity(node.attrs));
+      remainingSkillCount++;
+    } else if (node.type.name === "fileMention") {
+      remainingFileCount++;
+    }
+  });
+
+  const effectiveBackend = backend || ctrl.getAllowedSkillBackend?.() || "";
+  const skillsAllowed = ctrl.areSkillsAllowed ? ctrl.areSkillsAllowed() : true;
+  const sourceText = String(parsedInline.text || "").replace(/\r\n?/g, "\n");
+
+  const atoms = [];
+  for (const [index, item] of (Array.isArray(parsedInline.skills) ? parsedInline.skills : []).entries()) {
+    if (!item?.name) continue;
+    atoms.push({
+      kind: "skill",
+      kindOrder: 0,
+      item,
+      index,
+      order: Number.isFinite(item._order) ? item._order : null,
+      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0))
+    });
+  }
+  for (const [index, item] of (Array.isArray(parsedInline.fileMentions) ? parsedInline.fileMentions : []).entries()) {
+    atoms.push({
+      kind: "fileMention",
+      kindOrder: 1,
+      item,
+      index,
+      order: Number.isFinite(item?._order) ? item._order : null,
+      offset: Math.min(sourceText.length, Math.max(0, Number.isFinite(item?._offset) ? item._offset : 0))
+    });
+  }
+  atoms.sort((a, b) => {
+    if (a.offset !== b.offset) return a.offset - b.offset;
+    if (a.order != null && b.order != null) {
+      if (a.order !== b.order) return a.order - b.order;
+    } else if (a.kindOrder !== b.kindOrder) {
+      return a.kindOrder - b.kindOrder;
+    }
+    if (a.kindOrder !== b.kindOrder) return a.kindOrder - b.kindOrder;
+    return a.index - b.index;
+  });
+
+  let srcCursor = 0;
+  let duplicateCount = 0;
+  let skillOverflowed = false;
+  let fileOverflowed = false;
+  let insertedSkillCount = 0;
+  let insertedFileCount = 0;
+  let hasDegradedText = false;
+  const parts = [];
+
+  for (const entry of atoms) {
+    if (entry.offset > srcCursor) {
+      parts.push({ type: "text", text: sourceText.slice(srcCursor, entry.offset) });
+      srcCursor = entry.offset;
+    }
+    if (entry.kind === "fileMention") {
+      const parsedPath = parseFileMentionPath(entry.item?.path || "");
+      const path = parsedPath.path;
+      const isDir = entry.item?.isDir === true || entry.item?.isDirHint === true || parsedPath.isDirHint;
+      if (!path) continue;
+      if (remainingFileCount + insertedFileCount >= MAX_FILE_MENTIONS) {
+        fileOverflowed = true;
+        const token = formatFileMentionToken(path, isDir);
+        if (token) {
+          hasDegradedText = true;
+          parts.push({ type: "text", text: token });
+        }
+        continue;
+      }
+      insertedFileCount++;
+      parts.push({
+        type: "fileMention",
+        fileMention: {
+          path,
+          isDir,
+          unresolved: entry.item?.unresolved === true
+        }
+      });
+      continue;
+    }
+
+    const item = entry.item;
+    const id = pmSkillIdentity(item);
+    const catalog = knownById?.get?.(id);
+    const resolved = catalog
+      ? {
+          name: catalog.name,
+          path: catalog.path,
+          ...(catalog.displayName ? { displayName: catalog.displayName } : {})
+        }
+      : {
+          name: item.name,
+          path: item.path,
+          ...(item.displayName ? { displayName: item.displayName } : {})
+        };
+    if (!skillNodeAllowed({ attrs: resolved }, skillsAllowed, effectiveBackend)) {
+      const degraded = degradedSkillText(resolved);
+      if (degraded) {
+        hasDegradedText = true;
+        parts.push({ type: "text", text: degraded });
+      }
+      continue;
+    }
+    if (remainingSkillIds.has(id)) {
+      duplicateCount++;
+      parts.push({ type: "skipped", label: pmSkillVisibleName(resolved) });
+      continue;
+    }
+    if (remainingSkillCount + insertedSkillCount >= MAX_CODEX_SKILLS) {
+      skillOverflowed = true;
+      parts.push({ type: "skipped", label: pmSkillVisibleName(resolved) });
+      continue;
+    }
+    remainingSkillIds.add(id);
+    insertedSkillCount++;
+    parts.push({ type: "skill", skill: resolved });
+  }
+  if (srcCursor < sourceText.length) parts.push({ type: "text", text: sourceText.slice(srcCursor) });
+
+  if (!insertedSkillCount && !insertedFileCount && !hasDegradedText && !sourceText) {
+    return {
+      handled: true,
+      inserted: 0,
+      insertedSkills: 0,
+      insertedFiles: 0,
+      duplicateCount,
+      overflowed: skillOverflowed,
+      skillOverflowed,
+      fileOverflowed: false,
+      skippedOnly: true
+    };
+  }
+
+  const paraRows = [[]];
+  const pushText = str => {
+    const segments = String(str).split("\n");
+    for (let i = 0; i < segments.length; i++) {
+      if (segments[i]) paraRows[paraRows.length - 1].push(promptSchema.text(segments[i]));
+      if (i < segments.length - 1) paraRows.push([]);
+    }
+  };
+  for (const part of parts) {
+    if (part.type === "text") {
+      pushText(part.text);
+    } else if (part.type === "skipped") {
+      if (part.label) pushText(part.label);
+    } else if (part.type === "fileMention") {
+      paraRows[paraRows.length - 1].push(promptSchema.nodes.fileMention.create(part.fileMention));
+    } else if (part.type === "skill") {
+      const rawName = String(part.skill.name || "").trim();
+      const rawPath = String(part.skill.path || "").trim();
+      const displayName = typeof part.skill.displayName === "string" ? part.skill.displayName.trim() : "";
+      paraRows[paraRows.length - 1].push(promptSchema.nodes.skillMention.create({
+        name: rawName,
+        path: rawPath,
+        displayName: displayName && displayName !== rawName ? displayName : ""
+      }));
+    }
+  }
+  const paragraphs = paraRows.map(nodes => promptSchema.nodes.paragraph.create(null, nodes));
+  const slice = new Slice(Fragment.fromArray(paragraphs), 1, 1);
+  const tr = closeHistory(view.state.tr)
+    .replaceRange(from, to, slice)
+    .setMeta("inputType", "insertFromPaste")
+    .scrollIntoView();
+  const caretPos = clampInlinePos(tr.doc, tr.mapping.map(to, 1), -1);
+  tr.setSelection(TextSelection.create(tr.doc, caretPos));
+  view.dispatch(tr);
+  ctrl.closeHistoryGroup();
+  return {
+    handled: true,
+    inserted: insertedSkillCount + insertedFileCount,
+    insertedSkills: insertedSkillCount,
+    insertedFiles: insertedFileCount,
+    duplicateCount,
+    overflowed: skillOverflowed || fileOverflowed,
+    skillOverflowed,
+    fileOverflowed,
+    skippedOnly: false
+  };
 }
 
 // 单事务插入粘贴解析出的 Codex Skill 与多行正文（保留去重、16 项上限、纯重复不误删选区、混合正文回填显示名不吞字）。

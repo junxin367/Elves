@@ -213,6 +213,17 @@ function extractFileMenuExtension(path) {
 }
 
 export function inferFallbackFileMenuCapabilities({ path = "", kind = "file", status = "", size = null } = {}) {
+  if (kind === "directory") {
+    return {
+      exists: true,
+      canPreview: true,
+      canOpenBrowserDesktop: false,
+      canOpenBrowserAndroid: false,
+      canReveal: false,
+      canOpenIn: false,
+      openInCategory: "none"
+    };
+  }
   const isChange = kind === "change";
   const deleted = isChange && ["D", "DELETED"].includes(String(status || "").toUpperCase());
   const exists = !deleted;
@@ -331,22 +342,53 @@ export function supportsWorkspacePathsExist() {
   return session?.capabilities?.workspacePathsExist === true && typeof api === "function";
 }
 
-export function peekVerifiedFilePath(ownerKey, path) {
-  if (!ownerKey || !path) return null;
-  const key = JSON.stringify([ownerKey, path]);
+function workspacePathsExistMode(includeDirectories = false) {
+  return includeDirectories === true ? "withDirs" : "fileOnly";
+}
+
+function isHttp400Error(error) {
+  return Number(error?.code ?? error?.status ?? error?.statusCode) === 400;
+}
+
+function peekVerifiedFileState(ownerKey, mode, path) {
+  if (!ownerKey || !mode || !path) return null;
+  const key = JSON.stringify([ownerKey, mode, path]);
   const hit = filePathsExistCache.get(key);
   if (!hit) return null;
   if (Date.now() - hit.at > FILE_PATHS_EXIST_CACHE_TTL_MS) {
     filePathsExistCache.delete(key);
     return null;
   }
-  return hit.exists;
+  return hit.state;
 }
 
-function storeVerifiedFilePath(ownerKey, path, exists) {
-  const key = JSON.stringify([ownerKey, path]);
+export function peekVerifiedFilePath(ownerKey, path, options = null) {
+  // 严格隔离两类探活缓存，防止工作区外绝对路径/harness_roots 与目录提及互相串味：
+  // 1) 行内 `@path` 提及（includeDirectories: true）仅读取 withDirs 缓存，绝不复用 fileOnly 的 "missing"（目录在 fileOnly 下恒为 "missing"）；
+  // 2) 普通正文隐式路径（fileOnly）先读 fileOnly 缓存，未命中时仅安全复用 withDirs 正结果（file->true, directory->false），
+  //    绝不复用 withDirs 的 "missing"（工作区外路径在 withDirs 下恒被拒绝为 "missing"）。
+  if (options?.includeDirectories === true) {
+    const state = peekVerifiedFileState(ownerKey, "withDirs", path);
+    if (state === null) return null;
+    if (state === "file" || state === "directory") return { exists: true, kind: state };
+    return false;
+  }
+  const fileOnlyState = peekVerifiedFileState(ownerKey, "fileOnly", path);
+  if (fileOnlyState !== null) return fileOnlyState === "file";
+  const withDirsState = peekVerifiedFileState(ownerKey, "withDirs", path);
+  if (withDirsState === "file") return true;
+  if (withDirsState === "directory") return false;
+  return null;
+}
+
+function storeVerifiedFilePath(ownerKey, mode, path, stateOrExists) {
+  if (!ownerKey || !mode || !path) return;
+  const key = JSON.stringify([ownerKey, mode, path]);
+  const state = stateOrExists === "file" || stateOrExists === "directory" || stateOrExists === "missing"
+    ? stateOrExists
+    : (stateOrExists === true ? "file" : "missing");
   filePathsExistCache.delete(key);
-  filePathsExistCache.set(key, { exists: exists === true, at: Date.now() });
+  filePathsExistCache.set(key, { state, at: Date.now() });
   while (filePathsExistCache.size > FILE_PATHS_EXIST_CACHE_MAX) {
     filePathsExistCache.delete(filePathsExistCache.keys().next().value);
   }
@@ -379,10 +421,40 @@ function splitWorkspacePathChunks(paths) {
   return chunks;
 }
 
-async function flushWorkspacePathsExistBatch(ownerKey, batch) {
+async function requestWorkspacePathsExistChunk(batch, chunk) {
+  const basePayload = {
+    threadId: batch.threadId,
+    pathBase: "cwd",
+    paths: chunk
+  };
+  if (batch.mode !== "withDirs") {
+    // 普通隐式路径探测严禁携带 includeDirectories，保持后端对 harness_roots 与本机工作区外绝对路径的探测能力。
+    return {
+      raw: await api("/api/workspace/paths-exist", basePayload),
+      degradedFallback: false
+    };
+  }
+  try {
+    return {
+      raw: await api("/api/workspace/paths-exist", { ...basePayload, includeDirectories: true }),
+      degradedFallback: false
+    };
+  } catch (error) {
+    if (!isHttp400Error(error) || batch.epoch !== filePathsExistEpoch || !hasActiveBatchOwner(batch)) throw error;
+    // 兼容不支持 includeDirectories 字段的旧版服务端：400 时不写负缓存，自动降级为不带 includeDirectories 重试一次，
+    // 且重试结果仅写回本次响应而不污染 withDirs / fileOnly 缓存。
+    return {
+      raw: await api("/api/workspace/paths-exist", basePayload),
+      degradedFallback: true
+    };
+  }
+}
+
+async function flushWorkspacePathsExistBatch(batchKey, batch) {
   // 严格按 batch 对象引用校验后再出队，避免同轮 invalidate 后旧微任务误删并枪毙新批次。
-  if (!batch || filePathsExistBatches.get(ownerKey) !== batch) return;
-  filePathsExistBatches.delete(ownerKey);
+  if (!batch || filePathsExistBatches.get(batchKey) !== batch) return;
+  filePathsExistBatches.delete(batchKey);
+  const { ownerKey, mode } = batch;
   const paths = [...batch.paths];
   const resolveAll = (pathList, mapper) => {
     for (const path of pathList) {
@@ -391,7 +463,7 @@ async function flushWorkspacePathsExistBatch(ownerKey, batch) {
       if (waiters) {
         for (const resolve of waiters) resolve(value);
       }
-      const flightKey = JSON.stringify([ownerKey, path]);
+      const flightKey = JSON.stringify([ownerKey, mode, path]);
       // 仅清理属于本批次的 inFlight 记录，绝不误删新 epoch 创建的在途 Promise。
       if (filePathsExistInFlight.get(flightKey)?.promise === batch.promises.get(path)) {
         filePathsExistInFlight.delete(flightKey);
@@ -408,11 +480,7 @@ async function flushWorkspacePathsExistBatch(ownerKey, batch) {
       continue;
     }
     try {
-      const raw = await api("/api/workspace/paths-exist", {
-        threadId: batch.threadId,
-        pathBase: "cwd",
-        paths: chunk
-      });
+      const { raw, degradedFallback } = await requestWorkspacePathsExistChunk(batch, chunk);
       if (batch.epoch !== filePathsExistEpoch || !hasActiveBatchOwner(batch)
           || !raw || raw.ok !== true || !raw.results || typeof raw.results !== "object") {
         resolveAll(chunk, () => null);
@@ -420,8 +488,15 @@ async function flushWorkspacePathsExistBatch(ownerKey, batch) {
       }
       resolveAll(chunk, path => {
         if (typeof raw.results[path] !== "boolean") return null;
-        storeVerifiedFilePath(ownerKey, path, raw.results[path]);
-        return raw.results[path];
+        const rawKind = raw.kinds?.[path];
+        // 向下兼容旧服务端未返回 kinds 时，results[path] === true 视为 "file"。
+        const state = !raw.results[path]
+          ? "missing"
+          : (rawKind === "directory" ? "directory" : "file");
+        if (!degradedFallback) {
+          storeVerifiedFilePath(ownerKey, mode, path, state);
+        }
+        return state;
       });
     } catch {
       // 网络失败或超时不写入负缓存，保留原文本/代码展示，避免瞬时抖动永久屏蔽有效本地文件。
@@ -430,12 +505,15 @@ async function flushWorkspacePathsExistBatch(ownerKey, batch) {
   }
 }
 
-export function probeWorkspacePathsExist({ ownerKey = "", threadId = "", paths = [], owns = null } = {}) {
+export function probeWorkspacePathsExist({ ownerKey = "", threadId = "", paths = [], owns = null, includeKinds = false } = {}) {
   if (!supportsWorkspacePathsExist() || !ownerKey || !threadId || !Array.isArray(paths) || !paths.length) {
     return Promise.resolve(new Map());
   }
   const unique = [...new Set(paths.filter(path => typeof path === "string" && path.length > 0))];
   if (!unique.length) return Promise.resolve(new Map());
+  const includeDirectories = includeKinds === true;
+  const mode = workspacePathsExistMode(includeDirectories);
+  const batchKey = JSON.stringify([ownerKey, mode]);
   const results = new Map();
   const pendingPromises = [];
   const epoch = filePathsExistEpoch;
@@ -444,19 +522,21 @@ export function probeWorkspacePathsExist({ ownerKey = "", threadId = "", paths =
       results.set(path, false);
       continue;
     }
-    const cached = peekVerifiedFilePath(ownerKey, path);
+    const cached = peekVerifiedFilePath(ownerKey, path, { includeDirectories });
     if (cached !== null) {
       results.set(path, cached);
       continue;
     }
-    const flightKey = JSON.stringify([ownerKey, path]);
+    const flightKey = JSON.stringify([ownerKey, mode, path]);
     let inFlightEntry = filePathsExistInFlight.get(flightKey);
     let promise = inFlightEntry?.promise;
     if (!promise) {
-      let batch = filePathsExistBatches.get(ownerKey);
+      let batch = filePathsExistBatches.get(batchKey);
       if (!batch) {
         batch = {
           epoch,
+          ownerKey,
+          mode,
           threadId,
           ownsChecks: new Set(),
           paths: new Set(),
@@ -464,7 +544,7 @@ export function probeWorkspacePathsExist({ ownerKey = "", threadId = "", paths =
           promises: new Map(),
           scheduled: false
         };
-        filePathsExistBatches.set(ownerKey, batch);
+        filePathsExistBatches.set(batchKey, batch);
       }
       if (typeof owns === "function") batch.ownsChecks.add(owns);
       batch.paths.add(path);
@@ -478,14 +558,19 @@ export function probeWorkspacePathsExist({ ownerKey = "", threadId = "", paths =
       filePathsExistInFlight.set(flightKey, inFlightEntry);
       if (!batch.scheduled) {
         batch.scheduled = true;
-        Promise.resolve().then(() => void flushWorkspacePathsExistBatch(ownerKey, batch));
+        Promise.resolve().then(() => void flushWorkspacePathsExistBatch(batchKey, batch));
       }
     } else if (typeof owns === "function") {
       // 直接挂到正在 await 的原 batch 上（即便该 batch 已从 pending map 出队），防止原面板关闭连坐后到活跃面板。
       inFlightEntry.batch.ownsChecks.add(owns);
     }
-    pendingPromises.push(promise.then(value => {
-      if (typeof value === "boolean") results.set(path, value);
+    pendingPromises.push(promise.then(state => {
+      if (state !== "file" && state !== "directory" && state !== "missing") return;
+      if (includeDirectories) {
+        results.set(path, state === "missing" ? false : { exists: true, kind: state });
+      } else {
+        results.set(path, state === "file");
+      }
     }));
   }
   if (!pendingPromises.length) return Promise.resolve(results);
@@ -699,9 +784,21 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     return !readMainSessionState().creating && readMainSessionState().selectedId === sourceId ? localFileMenuOwner() : null;
   };
   const owns = owner => !!owner && currentOwner()?.key === owner.key;
+  // 统一解析可执行文件引用：兼容标准本地路径与行内 `@path` 提及的工作区相对路径（含根目录单文件名如 README.md / Cargo.toml），
+  // 通过 normalizeWorkspaceRelativePath 严格拦截绝对路径、盘符、冒号、..、.git 与非法控制字符。
+  const resolveActionableFileReference = path => {
+    const standard = localFileReference(path, true, false, { decode: false });
+    if (standard) return standard;
+    if (typeof normalizeWorkspaceRelativePath === "function") {
+      const normalized = normalizeWorkspaceRelativePath(path);
+      if (normalized) return { path: normalized, name: normalized.split("/").at(-1) || normalized, line: null };
+      return null;
+    }
+    return localFileReference(path, true, true, { decode: false });
+  };
   const resolvePreviewTarget = (path, line, owner) => {
     if (!owns(owner)) return null;
-    const reference = localFileReference(path, true, false, { decode: false });
+    const reference = resolveActionableFileReference(path);
     if (!reference) return null;
     const normalizedPath = reference.path;
     // 文件页原本按 Git 根目录处理相对路径；正文引用必须相对会话 cwd，先附着明确目录，避免子目录会话打开同名根文件。
@@ -736,7 +833,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     return buildFileContextMenuOptions({
       valid: owns(owner),
       path,
-      kind: "file",
+      kind: triggerNode?.dataset?.fileMentionDir === "true" ? "directory" : "file",
       capabilities,
       canOpenFile: typeof openFile === "function",
       onOpenFile: () => preview(path, line, owner),
@@ -757,25 +854,45 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
       onOpenBrowser: () => {
         // 正文相对路径必须基于会话 cwd 展开，避免会话位于 Git 仓库子目录时被后端误按仓库根目录解析。
         const resolved = resolvePreviewTarget(path, line, owner);
-        if (resolved) void openLocalFileInBrowser(resolved.target, customOwner ? owner.item.id : null);
+        if (!resolved) return;
+        // Android 内置浏览器优先传递服务端已确认的工作区相对路径（如 temp/permission-menu-preview.html），
+        // 使地址栏展示简洁且 HTML 内 ../assets/... 相对资源直接对齐工作区根目录。
+        const browserTarget = typeof isAndroidContainer === "function" && isAndroidContainer()
+            && capabilities?.outsideWorkspace !== true && capabilities?.workspaceRelativePath
+          ? capabilities.workspaceRelativePath
+          : resolved.target;
+        void openLocalFileInBrowser(browserTarget, customOwner ? owner.item.id : null);
       },
       opening,
       canQuoteFile: Boolean(
         capabilities?.outsideWorkspace !== true
         && (capabilities?.workspaceRelativePath || relativePath)
         && typeof resolveTargetWritablePane === "function"
-        && resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" })
+        && (() => {
+          const targetPane = resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" });
+          if (!targetPane?.composer) return false;
+          if (typeof targetPane.composer.canInsertFileMention === "function") {
+            return Boolean(targetPane.composer.canInsertFileMention());
+          }
+          return typeof targetPane.composer.insertFileMention === "function";
+        })()
       ),
+      // 用户拍板（2026-12-08）：正文文件链接右键「引用此文件/目录到输入框」改为直接向编辑框光标处插入行内 `@path` 芯片，
+      // 不再塞入顶部引用胶囊栏，保持与侧栏文件树/变更列表右键一致。
       onQuoteFile: (relPath, info) => {
         if (!owns(owner) || typeof resolveTargetWritablePane !== "function") return;
         const targetPane = resolveTargetWritablePane(triggerNode, { sourceThreadId: owner?.item?.id || "" });
-        if (!targetPane?.composer?.addQuote) return;
+        if (!targetPane?.composer?.insertFileMention) return;
+        const inMobileFullScreen = Boolean(
+          triggerNode?.closest?.(".session-tools-screen") && !triggerNode?.closest?.(".workspace-reader")
+        );
         const isDir = info?.isDirectory === true || capabilities?.kind === "directory";
-        const res = targetPane.composer.addQuote({
-          kind: "workspaceFile",
+        const res = targetPane.composer.insertFileMention({
           path: relPath,
-          fileKind: isDir ? "folder" : "file",
-          sourceThreadId: owner?.item?.id || ""
+          isDir
+        }, {
+          focus: !inMobileFullScreen,
+          expandApproval: !inMobileFullScreen
         });
         if (!res?.ok && res?.error) notice(res.error, !res.duplicate);
       },
@@ -809,22 +926,26 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     ownsKey(expectedKey) {
       return !!expectedKey && currentOwner()?.key === expectedKey;
     },
-    peekPathExists(path) {
+    peekPathExists(path, options = null) {
       const owner = currentOwner();
       if (!owner || typeof owner.item?.cwd !== "string" || !owner.item.cwd.trim()) return null;
-      const reference = localFileReference(path, true, false, { decode: false });
-      return reference ? peekVerifiedFilePath(owner.key, reference.path) : false;
+      const reference = resolveActionableFileReference(path);
+      return reference ? peekVerifiedFilePath(owner.key, reference.path, options) : false;
     },
-    probePaths(paths) {
+    resolveImplicitFileRef(path, options = null) {
+      return this.peekPathExists(path, options);
+    },
+    probePaths(paths, options = null) {
       const owner = currentOwner();
       const threadId = probeThreadIdFor(owner);
       if (!owner || !threadId || typeof owner.item?.cwd !== "string" || !owner.item.cwd.trim()
           || !supportsWorkspacePathsExist()) return Promise.resolve(null);
+      const includeKinds = options?.includeKinds === true;
       const rawToNormalized = new Map();
       const normalizedPaths = [];
       for (const raw of paths || []) {
         if (typeof raw !== "string" || !raw) continue;
-        const reference = localFileReference(raw, true, false, { decode: false });
+        const reference = resolveActionableFileReference(raw);
         if (reference) {
           rawToNormalized.set(raw, reference.path);
           normalizedPaths.push(reference.path);
@@ -842,7 +963,8 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
         ownerKey: owner.key,
         threadId,
         paths: normalizedPaths,
-        owns: () => owns(owner)
+        owns: () => owns(owner),
+        includeKinds
       }).then(resolved => {
         const mapped = new Map();
         for (const [raw, normalized] of rawToNormalized) {
@@ -857,7 +979,7 @@ export function localFileReferenceActions({ openFile, getThread = null, getThrea
     },
     openContextMenu(link, path, line, position, onOpen = null) {
       const owner = currentOwner();
-      const reference = owns(owner) ? localFileReference(path, true, false, { decode: false }) : null;
+      const reference = owns(owner) ? resolveActionableFileReference(path) : null;
       // 能力探测接口显式传入 pathBase: "cwd"，由服务端按真实会话 cwd 与仓库边界解析，避免前端拼接宿主机绝对路径。
       const probe = owner && reference
         ? {

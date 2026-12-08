@@ -85,7 +85,7 @@ export function installGlobalInputHandlers() {
       ? resolvePaneFromEvent(event)
       : (typeof conversationPaneFromNode === "function" ? conversationPaneFromNode(event.target) : null);
     if (typeof setFocusedConversationPane === "function") setFocusedConversationPane(targetPane);
-    dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu", "skill-menu"] });
+    dismissOverlaysOutside(event, { kinds: ["popup", "datetime", "tooltip", "model-menu", "skill-menu", "file-mention-menu"] });
     dismissOverlaysOutside(event, { kinds: ["quote-preview"] });
   });
   document.addEventListener("focusin", event => {

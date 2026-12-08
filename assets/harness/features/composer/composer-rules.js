@@ -8,6 +8,7 @@ import {
 } from "../../skill-path.js";
 import { MODEL_MENU_MAX_WIDTH, MODEL_MENU_MIN_WIDTH } from "../../ui/menu-parts.js";
 import { menuHorizontalLeft } from "../../ui/position.js";
+import { parseFileMentionPath } from "./file-mentions.js";
 
 export { canonicalSkillPathKey, isOpenableSkillPath, normalizeSkillFilePath };
 
@@ -727,6 +728,157 @@ export function evaluateSlashSuppression(suppressed, query, { promptText, scope 
   };
 }
 
+// 行内 `@` 工作区文件/目录提及实时触发与 Esc 抑制规则（与 file-mentions.js 保持同一分隔符口径）：
+// - 严格防邮箱误触（仅允许行首、空白、原子节点边界或中英文常见分隔符 `([{\uFF08\u3010，。、；：！？,;:!?` 后触发）；
+// - 同时支持普通无引号 `@query` 与含空格未闭合引号 `@"query with space`；
+// - Esc 抑制按精确起点与尾部剩余长度重定位，退格修改或删除 `@` 后自动解除抑制。
+const AT_QUERY_MAX_LENGTH = 160;
+const AT_TRIGGER_DELIMITERS = new Set([..."([{\uFF08\u3010，。、；：！？“‘「『《,;:!?"]);
+const AT_UNQUOTED_STOP_RE = /[\s\u00A0@"'`<>，。、；：！？（）【】《》「」『』“”‘’,;!?]/;
+
+function isAtBoundaryAt(text, index, boundary = 0, boundaryOffsets = null) {
+  if (index === boundary || index === 0) return true;
+  if (index < 0 || index > text.length) return false;
+  const prev = text[index - 1];
+  if (/\s/.test(prev) || AT_TRIGGER_DELIMITERS.has(prev)) return true;
+  return typeof boundaryOffsets?.has === "function" && boundaryOffsets.has(index);
+}
+
+export function readAtQuery(snapshot, { minStart } = {}) {
+  if (!snapshot) return null;
+  const rawStart = snapshot.selectionStart;
+  const rawEnd = snapshot.selectionEnd;
+  if (rawStart !== rawEnd) return null;
+  if (snapshot.collapsed === false) return null;
+  const value = String(snapshot.value ?? "");
+  const cursor = Math.min(value.length, Math.max(0, Number.isInteger(rawStart) ? rawStart : 0));
+  const effectiveMinStart = Number.isFinite(minStart)
+    ? minStart
+    : (Number.isFinite(snapshot.minStart) ? snapshot.minStart : 0);
+  const boundary = Math.min(cursor, Math.max(0, effectiveMinStart));
+  const scanStart = Math.max(boundary, cursor - AT_QUERY_MAX_LENGTH - 3);
+  const lineStart = Math.max(scanStart, value.lastIndexOf("\n", cursor - 1) + 1);
+
+  // 1) 未闭合引号模式 `@"query with space`（允许含空格，行内无未转义闭合引号）
+  for (let i = cursor - 1; i >= lineStart; i--) {
+    if (value[i] === "@" && i + 1 < cursor && value[i + 1] === '"') {
+      if (!isAtBoundaryAt(value, i, boundary, snapshot.tokenOffsets)) break;
+      const inner = value.slice(i + 2, cursor);
+      if (inner.length > AT_QUERY_MAX_LENGTH) break;
+      let hasUnescapedQuote = false;
+      let unescaped = "";
+      for (let k = 0; k < inner.length; k++) {
+        if (inner[k] === "\\" && k + 1 < inner.length && (inner[k + 1] === '"' || inner[k + 1] === "\\")) {
+          unescaped += inner[k + 1];
+          k++;
+          continue;
+        }
+        if (inner[k] === '"') {
+          hasUnescapedQuote = true;
+          break;
+        }
+        unescaped += inner[k];
+      }
+      if (!hasUnescapedQuote) {
+        const raw = value.slice(i + 1, cursor);
+        return {
+          query: unescaped,
+          raw,
+          quoted: true,
+          start: i,
+          end: cursor
+        };
+      }
+      break;
+    }
+  }
+
+  // 2) 普通无引号模式 `@query`
+  let pos = cursor - 1;
+  while (pos >= lineStart) {
+    const ch = value[pos];
+    if (ch === "@") {
+      if (!isAtBoundaryAt(value, pos, boundary, snapshot.tokenOffsets)) return null;
+      const raw = value.slice(pos + 1, cursor);
+      if (raw.length > AT_QUERY_MAX_LENGTH) return null;
+      return {
+        query: raw,
+        raw,
+        quoted: false,
+        start: pos,
+        end: cursor
+      };
+    }
+    if (AT_UNQUOTED_STOP_RE.test(ch)) return null;
+    pos--;
+  }
+  return null;
+}
+
+export function recordAtSuppression(suppressed, entry) {
+  if (!entry || entry.reason !== "escaped") return suppressed ?? null;
+  const scope = entry.scope ?? "";
+  return {
+    scope,
+    escaped: entry
+  };
+}
+
+export function evaluateAtSuppression(suppressed, query, { promptText, scope = "", boundaryOffsets = null } = {}) {
+  if (!suppressed) return { nextSuppressed: null, blocked: false };
+  if (suppressed.scope != null && suppressed.scope !== scope) {
+    return { nextSuppressed: null, blocked: false };
+  }
+  const entry = suppressed.reason === "escaped" ? suppressed : suppressed.escaped;
+  if (!entry) return { nextSuppressed: null, blocked: false };
+  const hasPromptText = typeof promptText === "string";
+  const rawDismissed = String(entry.queryRaw ?? "");
+  const dismissedLower = rawDismissed.toLowerCase();
+
+  if (hasPromptText) {
+    const expectedLower = `@${dismissedLower}`;
+    const rawPrefixLen = Number.isInteger(entry.rawLen) && entry.rawLen >= 1 ? entry.rawLen : (1 + rawDismissed.length);
+    const matchAt = pos => {
+      if (pos < 0 || pos >= promptText.length || !isAtBoundaryAt(promptText, pos, 0, boundaryOffsets)) return -1;
+      return caseInsensitivePrefixLength(promptText, pos, expectedLower);
+    };
+    let activeStart = -1;
+    let matchedLen = -1;
+    if (Number.isInteger(entry.start)) {
+      const len = matchAt(entry.start);
+      if (len >= 0) {
+        activeStart = entry.start;
+        matchedLen = len;
+      }
+    }
+    if (activeStart < 0 && Number.isInteger(entry.tailLen) && entry.tailLen >= 0) {
+      const candidateStart = promptText.length - entry.tailLen - rawPrefixLen;
+      const len = matchAt(candidateStart);
+      if (len >= 0) {
+        activeStart = candidateStart;
+        matchedLen = len;
+      }
+    }
+    if (activeStart < 0) return { nextSuppressed: null, blocked: false };
+    const nextTailLen = Math.max(0, promptText.length - (activeStart + matchedLen));
+    const nextEntry = activeStart === entry.start && entry.tailLen === nextTailLen && entry.rawLen === matchedLen
+      ? entry
+      : { ...entry, start: activeStart, tailLen: nextTailLen, rawLen: matchedLen };
+    const nextSuppressed = suppressed.reason === "escaped"
+      ? nextEntry
+      : { scope: suppressed.scope ?? scope, escaped: nextEntry };
+    if (!query || query.start !== activeStart) {
+      return { nextSuppressed, blocked: false };
+    }
+    return { nextSuppressed, blocked: true };
+  }
+
+  if (!query || query.start !== entry.start) return { nextSuppressed: null, blocked: false };
+  const currentRaw = String(query.raw ?? query.query ?? "").toLowerCase();
+  if (!currentRaw.startsWith(dismissedLower)) return { nextSuppressed: null, blocked: false };
+  return { nextSuppressed: suppressed, blocked: true };
+}
+
 // 用户要求参考 Codex App 优化 Codex 编辑区 Skill 标签体验：
 // - normalizeSkillFilePath / canonicalSkillPathKey / isOpenableSkillPath：已统一收口至根目录单一真源 skill-path.js；
 // - parsePastedCodexSkills：仅接受带本产品 Skill 标记且路径以 `SKILL.md` 结尾的 HTML 节点，或纯文本 `[$name](...SKILL.md)` 链接，仅用于 Codex 实例。
@@ -750,8 +902,16 @@ function extractClipboardHtmlFragment(html) {
   return endIdx >= bodyStart ? html.slice(bodyStart, endIdx) : html.slice(bodyStart);
 }
 
-function parsePastedSkillsFromHtml(html, backend = "codex") {
-  if (typeof html !== "string" || !html.includes("data-skill-path") || typeof DOMParser !== "function") return null;
+function parsePastedInlineMentionsCore(html, {
+  backend = "codex",
+  includeSkills = true,
+  includeFileMentions = true,
+  includeOrder = true
+} = {}) {
+  if (typeof html !== "string" || typeof DOMParser !== "function") return null;
+  const mayHaveSkill = includeSkills && html.includes("data-skill-path");
+  const mayHaveFile = includeFileMentions && html.includes("data-file-mention-path");
+  if (!mayHaveSkill && !mayHaveFile) return null;
   const targetBackend = backend === "claude" || backend === "antigravity" ? backend : "codex";
   let doc = null;
   try {
@@ -764,7 +924,9 @@ function parsePastedSkillsFromHtml(html, backend = "codex") {
   let text = "";
   let hasContent = false;
   let pendingBlockBreak = false;
+  let inlineOrder = 0;
   const skills = [];
+  const fileMentions = [];
   const appendBlockBreak = () => {
     if (hasContent && !text.endsWith("\n")) text += "\n";
     pendingBlockBreak = false;
@@ -788,44 +950,93 @@ function parsePastedSkillsFromHtml(html, backend = "codex") {
     if (node.hasAttribute?.("data-prompt-tail")) return;
     const cls = node.classList;
     if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) return;
-    const hasElvesMarker = Boolean(
-      cls?.contains?.("inline-skill")
-      || cls?.contains?.("message-skill")
-      || node.getAttribute?.("data-elves-skill") === "1"
-    );
-    const rawPath = normalizeSkillFilePath(node.getAttribute?.("data-skill-path") || "");
-    const rawName = String(node.getAttribute?.("data-skill-name") || "").trim();
-    const cmdBackend = typeof commandSkillBackendFromPath === "function"
-      ? commandSkillBackendFromPath(rawPath)
-      : (rawPath.startsWith("claude-skill:") ? "claude" : rawPath.startsWith("antigravity-skill:") ? "antigravity" : "");
-    const cmdNameRe = typeof COMMAND_SKILL_NAME_RE !== "undefined"
-      ? COMMAND_SKILL_NAME_RE
-      : /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u;
-    const matchesTargetBackend = targetBackend === "codex"
-      ? (!cmdBackend && PASTED_SKILL_NAME_RE.test(rawName) && isOpenableSkillPath(rawPath))
-      : (cmdBackend === targetBackend && cmdNameRe.test(rawName));
-    // 安全与后端隔离边界：
-    // - Codex 仅还原携带本产品 Skill 标记、通过本地绝对路径白名单且以 SKILL.md 结尾的标签；
-    // - Claude / Antigravity 仅还原同后端虚拟命令路径（claude-skill:* / antigravity-skill:*）标签，严禁跨后端混入。
-    if (hasElvesMarker && rawPath && rawName && matchesTargetBackend) {
-      const attrDisplay = sanitizePastedDisplayName(node.getAttribute?.("data-skill-display-name") || "");
-      const textContent = sanitizePastedDisplayName(node.textContent || "");
-      // 跨节点拖选仅擦到气泡 Skill 图标或前缘偏移 0 时，浏览器剪贴板会带出空文字外壳，直接跳过以防伪造整枚 Skill。
-      if (!textContent) return;
-      // 若用户仅在气泡中半选了标签名称的一部分文字，则回退按普通文本处理，避免误把残缺选区还原为完整 Skill。
-      const isPartialSelection = !!attrDisplay && textContent !== attrDisplay && textContent !== rawName;
-      if (!isPartialSelection) {
-        if (pendingBlockBreak) appendBlockBreak();
-        const displayName = attrDisplay || textContent;
-        skills.push({
-          name: rawName,
-          path: rawPath,
-          ...(cmdBackend ? { backend: cmdBackend, command: rawName } : {}),
-          ...(displayName && displayName !== rawName ? { displayName } : {}),
-          _offset: text.length
-        });
-        hasContent = true;
-        return;
+    if (includeFileMentions) {
+      const hasElvesFileMarker = Boolean(
+        node.getAttribute?.("data-elves-file-mention") === "1"
+        || cls?.contains?.("inline-file")
+        || cls?.contains?.("message-file-mention")
+      );
+      const rawPathAttr = node.getAttribute?.("data-file-mention-path") || "";
+      if (hasElvesFileMarker && rawPathAttr) {
+        const parsed = typeof parseFileMentionPath === "function"
+          ? parseFileMentionPath(rawPathAttr)
+          : { path: "", isDirHint: false };
+        const visibleText = sanitizePastedDisplayName(
+          node.querySelector?.(".inline-file-name")?.textContent || node.textContent || ""
+        );
+        if (!visibleText) return;
+        if (parsed.path) {
+          const dirAttr = node.getAttribute?.("data-file-mention-dir");
+          const isDir = dirAttr === "true" || dirAttr === "1" || parsed.isDirHint;
+          const unresolved = node.getAttribute?.("data-file-mention-unresolved") === "true";
+          const expectedDisplay = sanitizePastedDisplayName(node.getAttribute?.("data-file-mention-display") || "");
+          const base = `${parsed.path.split("/").at(-1) || parsed.path}${isDir ? "/" : ""}`;
+          const isPartial = Boolean(expectedDisplay && visibleText !== expectedDisplay && visibleText !== base && visibleText !== parsed.path);
+          if (!isPartial) {
+            if (pendingBlockBreak) appendBlockBreak();
+            fileMentions.push({
+              path: parsed.path,
+              name: parsed.path.split("/").at(-1) || parsed.path,
+              isDir,
+              unresolved,
+              _offset: text.length,
+              ...(includeOrder ? { _order: inlineOrder++ } : {})
+            });
+            hasContent = true;
+            return;
+          }
+        }
+      }
+    }
+    if (includeSkills) {
+      const hasElvesMarker = Boolean(
+        cls?.contains?.("inline-skill")
+        || cls?.contains?.("message-skill")
+        || node.getAttribute?.("data-elves-skill") === "1"
+      );
+      const rawPath = normalizeSkillFilePath(node.getAttribute?.("data-skill-path") || "");
+      const rawName = String(node.getAttribute?.("data-skill-name") || "").trim();
+      const cmdBackend = typeof commandSkillBackendFromPath === "function"
+        ? commandSkillBackendFromPath(rawPath)
+        : (rawPath.startsWith("claude-skill:") ? "claude" : rawPath.startsWith("antigravity-skill:") ? "antigravity" : "");
+      const cmdNameRe = typeof COMMAND_SKILL_NAME_RE !== "undefined"
+        ? COMMAND_SKILL_NAME_RE
+        : /^[\p{L}\p{N}\p{M}_.:-]{1,256}$/u;
+      const matchesTargetBackend = targetBackend === "codex"
+        ? (!cmdBackend && PASTED_SKILL_NAME_RE.test(rawName) && isOpenableSkillPath(rawPath))
+        : (cmdBackend === targetBackend && cmdNameRe.test(rawName));
+      // 安全与后端隔离边界：
+      // - Codex 仅还原携带本产品 Skill 标记、通过本地绝对路径白名单且以 SKILL.md 结尾的标签；
+      // - Claude / Antigravity 仅还原同后端虚拟命令路径（claude-skill:* / antigravity-skill:*）标签，严禁跨后端混入。
+      if (hasElvesMarker && rawPath && rawName) {
+        const attrDisplay = sanitizePastedDisplayName(node.getAttribute?.("data-skill-display-name") || "");
+        const textContent = sanitizePastedDisplayName(node.textContent || "");
+        // 跨节点拖选仅擦到气泡 Skill 图标或前缘偏移 0 时，浏览器剪贴板会带出空文字外壳，直接跳过以防伪造整枚 Skill。
+        if (!textContent) return;
+        // 若用户仅在气泡中半选了标签名称的一部分文字，则回退按普通文本处理，避免误把残缺选区还原为完整 Skill。
+        const isPartialSelection = !!attrDisplay && textContent !== attrDisplay && textContent !== rawName;
+        if (matchesTargetBackend && !isPartialSelection) {
+          if (pendingBlockBreak) appendBlockBreak();
+          const displayName = attrDisplay || textContent;
+          skills.push({
+            name: rawName,
+            path: rawPath,
+            ...(cmdBackend ? { backend: cmdBackend, command: rawName } : {}),
+            ...(displayName && displayName !== rawName ? { displayName } : {}),
+            _offset: text.length,
+            ...(includeOrder ? { _order: inlineOrder++ } : {})
+          });
+          hasContent = true;
+          return;
+        }
+        // 跨后端粘贴/拖放命令型 Skill（如将 Claude / Antigravity 的 `/review` 连同 `@file` 粘贴到 Codex）时，
+        // 整枚降级为带前导 `/` 的命令纯文本，与 degradedSkillText / leafText 保持完全一致；半选或非命令型 Skill 继续走子节点文本降级。
+        if (!matchesTargetBackend && !isPartialSelection && isCommandSkillPath(rawPath)) {
+          if (pendingBlockBreak) appendBlockBreak();
+          text += `/${rawName}`;
+          hasContent = true;
+          return;
+        }
       }
     }
     const tag = String(node.tagName || "").toUpperCase();
@@ -843,8 +1054,18 @@ function parsePastedSkillsFromHtml(html, backend = "codex") {
     if (block && hasContent) pendingBlockBreak = true;
   };
   for (const child of root.childNodes || []) visit(child, "BODY", false);
-  if (!skills.length) return null;
-  return { text, skills };
+  return { text, skills, fileMentions };
+}
+
+export function parsePastedSkillsFromHtml(html, backend = "codex") {
+  const parsed = parsePastedInlineMentionsCore(html, {
+    backend,
+    includeSkills: true,
+    includeFileMentions: false,
+    includeOrder: false
+  });
+  if (!parsed?.skills?.length) return null;
+  return { text: parsed.text, skills: parsed.skills };
 }
 
 function parsePastedSkillsFromPlain(plain) {
@@ -879,6 +1100,39 @@ export function parsePastedCodexSkills({ html = "", plain = "", backend = "codex
   const targetBackend = backend === "claude" || backend === "antigravity" ? backend : "codex";
   return parsePastedSkillsFromHtml(html, targetBackend)
     || (targetBackend === "codex" ? parsePastedSkillsFromPlain(plain) : null);
+}
+
+/**
+ * 解析剪贴板 HTML 中携带 `data-elves-file-mention="1"` 的行内工作区文件/目录提及芯片，
+ * 供粘贴链路还原为编辑区原子节点；半选残缺选区或空文字外壳自动回退纯文本/忽略，防止伪造芯片。
+ */
+export function parsePastedFileMentionsFromHtml(html) {
+  const parsed = parsePastedInlineMentionsCore(html, {
+    backend: "codex",
+    includeSkills: false,
+    includeFileMentions: true,
+    includeOrder: false
+  });
+  if (!parsed?.fileMentions?.length) return null;
+  return { text: parsed.text, fileMentions: parsed.fileMentions };
+}
+
+/**
+ * 单次 DOM 遍历统一解析剪贴板 HTML 中的行内 Skill 与 @文件提及芯片，
+ * 同时提取同序 `_offset` 与 `_order`，避免混合复制/拖放时先命中 Skill 而丢失 `@file` 芯片。
+ */
+export function parsePastedInlineMentionsFromHtml(html, optionsOrBackend = "codex") {
+  const backend = typeof optionsOrBackend === "string"
+    ? optionsOrBackend
+    : (optionsOrBackend?.backend || "codex");
+  const parsed = parsePastedInlineMentionsCore(html, {
+    backend,
+    includeSkills: true,
+    includeFileMentions: true,
+    includeOrder: true
+  });
+  if (!parsed || (!parsed.skills.length && !parsed.fileMentions.length)) return null;
+  return parsed;
 }
 
 export function parseGoalPrefix(value, backend = "codex") {

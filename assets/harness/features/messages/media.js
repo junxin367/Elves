@@ -13,12 +13,14 @@ import { copyText } from "../../ui/clipboard.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
 import { bindImageContextMenu } from "../../ui/media-menu.js";
+import { notice } from "../../ui/notice.js";
 import { renderMessages } from "../../core/actions.js";
 import {
   conversationPaneFromNode, getMainConversationPane, notifySidePanesMarkdownRefresh, readMainSessionState
 } from "../../core/pane-registry.js";
 import { api } from "../api.js";
 import { normalizeSkillFilePath } from "../composer/composer-rules.js";
+import { computeFileMentionDisplayMap } from "../composer/file-mentions.js";
 import { skillToken } from "../composer/prompt-editor.js";
 import { skillRenderVersion } from "../composer/skill-catalog.js";
 import { updateScrollControl } from "../conversation/history-state.js";
@@ -373,11 +375,24 @@ function buildMarkdownRenderOptions(options = {}, fileActions = null) {
   return {
     ...options,
     verifyImplicitFileRefs: true,
-    resolveImplicitFileRef: path => fileActions.peekPathExists?.(path) ?? null
+    resolveImplicitFileRef: (path, resolveOptions) => (
+      typeof fileActions.resolveImplicitFileRef === "function"
+        ? fileActions.resolveImplicitFileRef(path, resolveOptions)
+        : fileActions.peekPathExists?.(path, resolveOptions)
+    ) ?? null
   };
 }
 
 const scheduledPendingSettles = new Map();
+
+function isSettledPathVerdict(verdict) {
+  return typeof verdict === "boolean"
+    || (verdict !== null && typeof verdict === "object" && typeof verdict.exists === "boolean");
+}
+
+function isPositiveSettledVerdict(verdict) {
+  return verdict === true || (verdict !== null && typeof verdict === "object" && verdict.exists === true);
+}
 
 function flushScheduledPendingSettles(scrollKey) {
   const bucket = scheduledPendingSettles.get(scrollKey);
@@ -395,12 +410,23 @@ function flushScheduledPendingSettles(scrollKey) {
   }
   if (!work.length) return;
   const apply = () => {
+    const mentionContainers = new Set();
     for (const entry of work) {
-      settlePendingFileReference(entry.el, entry.exists, entry.fileActions);
+      const mentionParent = entry.el.dataset?.pendingFileMention === "true"
+        ? (entry.el.closest?.(".markdown,.markdown-inline") || entry.el.parentNode)
+        : null;
+      const settled = settlePendingFileReference(entry.el, entry.verdict, {
+        ...entry.fileActions,
+        onUnresolvedFileMention: bindUnresolvedFileMentionNode
+      });
+      if (settled && mentionParent) mentionContainers.add(mentionParent);
+    }
+    for (const container of mentionContainers) {
+      enhanceMessageFileMentions(container);
     }
   };
   const hasScrollUpgrade = !!(scrollRoot?.isConnected && (!pane || pane.visible) && scrollRoot.clientHeight > 0
-    && work.some(entry => entry.exists && scrollRoot.contains(entry.el)));
+    && work.some(entry => isPositiveSettledVerdict(entry.verdict) && scrollRoot.contains(entry.el)));
   if (hasScrollUpgrade) {
     withStableMessageLayout(scrollRoot, apply, {
       follow: pane ? (pane.state.followMessages && !(pane.composerScroll?.collapsed))
@@ -425,15 +451,27 @@ function enqueueSettledPendingNodes(nodes, verdictOf, fileActions, { ownerKey = 
     const attached = el?.isConnected || (immediate && !!el?.parentNode);
     if (!attached || !el.hasAttribute?.("data-pending-file-path")) continue;
     if (el.closest?.("[data-streaming-active-block='true']")) continue;
-    const verdict = verdictOf(el.dataset?.pendingFilePath || "");
-    if (typeof verdict !== "boolean") continue;
-    work.push({ el, exists: verdict, fileActions, ownerKey });
+    const verdict = verdictOf(el.dataset?.pendingFilePath || "", el);
+    if (!isSettledPathVerdict(verdict)) continue;
+    work.push({ el, verdict, fileActions, ownerKey });
   }
   if (!work.length) return;
   if (immediate) {
     // 同步命中缓存分支（含尚未挂载进 document 的新块/气泡）：直接就地定态，避免先落 pending 再异步闪烁。
+    const mentionContainers = new Set();
     for (const entry of work) {
-      settlePendingFileReference(entry.el, entry.exists, { ...entry.fileActions, allowDetached: true });
+      const mentionParent = entry.el.dataset?.pendingFileMention === "true"
+        ? (entry.el.closest?.(".markdown,.markdown-inline") || entry.el.parentNode)
+        : null;
+      const settled = settlePendingFileReference(entry.el, entry.verdict, {
+        ...entry.fileActions,
+        allowDetached: true,
+        onUnresolvedFileMention: bindUnresolvedFileMentionNode
+      });
+      if (settled && mentionParent) mentionContainers.add(mentionParent);
+    }
+    for (const container of mentionContainers) {
+      enhanceMessageFileMentions(container);
     }
     return;
   }
@@ -460,33 +498,64 @@ function resolvePendingFileReferences(container, fileActions) {
     .filter(el => !el.closest?.("[data-streaming-active-block='true']"));
   if (!pendingNodes.length) return;
   const capturedOwnerKey = fileActions.getOwnerKey?.() || null;
-  const unresolvedNodes = [];
-  const missingPaths = new Set();
-  const cachedVerdicts = new Map();
+  const cachedByNode = new Map();
+  const mentionNodes = [];
+  const mentionPaths = new Set();
+  const ordinaryNodes = [];
+  const ordinaryPaths = new Set();
   for (const el of pendingNodes) {
     const path = el.dataset?.pendingFilePath || "";
     if (!path) continue;
-    const cached = fileActions.peekPathExists?.(path);
-    if (typeof cached === "boolean") cachedVerdicts.set(path, cached);
-    else {
-      unresolvedNodes.push(el);
-      missingPaths.add(path);
+    const isMention = el.dataset?.pendingFileMention === "true";
+    // 严格拆分两桶探活与缓存：@ 提及走 withDirs（includeDirectories: true），
+    // 普通隐式路径走 fileOnly（includeDirectories: false），恢复 harness_roots 与工作区外绝对路径探测。
+    const cached = fileActions.peekPathExists?.(path, { includeDirectories: isMention });
+    if (isSettledPathVerdict(cached)) {
+      cachedByNode.set(el, cached);
+    } else if (isMention) {
+      mentionNodes.push(el);
+      mentionPaths.add(path);
+    } else {
+      ordinaryNodes.push(el);
+      ordinaryPaths.add(path);
     }
   }
-  if (cachedVerdicts.size) {
-    enqueueSettledPendingNodes(pendingNodes, path => cachedVerdicts.get(path), fileActions, {
-      ownerKey: capturedOwnerKey,
-      immediate: true
-    });
+  if (cachedByNode.size) {
+    enqueueSettledPendingNodes(
+      [...cachedByNode.keys()],
+      (_path, el) => cachedByNode.get(el),
+      fileActions,
+      {
+        ownerKey: capturedOwnerKey,
+        immediate: true
+      }
+    );
   }
-  if (!missingPaths.size) return;
-  void fileActions.probePaths([...missingPaths]).then(results => {
-    if (!results || !(results instanceof Map) || !results.size) return;
+  if (!mentionPaths.size && !ordinaryPaths.size) return;
+  const mentionProbe = mentionPaths.size
+    ? Promise.resolve(fileActions.probePaths([...mentionPaths], { includeKinds: true })).catch(() => null)
+    : Promise.resolve(null);
+  const ordinaryProbe = ordinaryPaths.size
+    ? Promise.resolve(fileActions.probePaths([...ordinaryPaths])).catch(() => null)
+    : Promise.resolve(null);
+  void Promise.all([mentionProbe, ordinaryProbe]).then(([mentionResults, ordinaryResults]) => {
     if (capturedOwnerKey && typeof fileActions.ownsKey === "function" && !fileActions.ownsKey(capturedOwnerKey)) return;
-    enqueueSettledPendingNodes(unresolvedNodes, path => results.get(path), fileActions, {
-      ownerKey: capturedOwnerKey,
-      immediate: false
-    });
+    if (mentionNodes.length && mentionResults instanceof Map && mentionResults.size) {
+      enqueueSettledPendingNodes(mentionNodes, path => mentionResults.get(path), fileActions, {
+        ownerKey: capturedOwnerKey,
+        immediate: false
+      });
+    }
+    if (ordinaryNodes.length && ordinaryResults instanceof Map && ordinaryResults.size) {
+      enqueueSettledPendingNodes(ordinaryNodes, path => {
+        const raw = ordinaryResults.get(path);
+        if (raw !== null && typeof raw === "object") return raw.exists === true && raw.kind !== "directory";
+        return raw;
+      }, fileActions, {
+        ownerKey: capturedOwnerKey,
+        immediate: false
+      });
+    }
   });
 }
 
@@ -494,6 +563,78 @@ export function resolvePendingFileReferencesInRoot(root, options = null) {
   if (!root?.querySelector?.("[data-pending-file-path]")) return;
   const fileActions = resolveFileActions(options);
   resolvePendingFileReferences(root, fileActions);
+}
+
+function bindUnresolvedFileMentionNode(node, displayPath = "") {
+  if (!node || node.dataset?.unresolvedFileMentionBound === "true"
+      || typeof node.addEventListener !== "function") return;
+  node.dataset.unresolvedFileMentionBound = "true";
+  const pathLabel = displayPath || (node.dataset?.fileMentionDir === "true" && node.dataset?.fileMentionPath
+    ? `${node.dataset.fileMentionPath}/`
+    : (node.dataset?.fileMentionPath || ""));
+  node.addEventListener("click", event => {
+    if (event.button > 0) return;
+    const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+    if (sel && !sel.isCollapsed) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // 历史已删除/不存在的行内工作区文件提及：点击给予温和提示而非错误红弹窗。
+    notice(`文件当前不存在于工作区：${pathLabel}`);
+  });
+}
+
+// 用户拍板方案 A1（2026-12-08）：刷新当前气泡子树内全部行内 `@path` 芯片的 14×14px 线性图标与同消息重名消歧前缀，
+// 保持与编辑区 .inline-file 100% 视觉同款；已不存在节点绑定温和点击提示。
+function enhanceMessageFileMentions(container) {
+  if (!container?.querySelectorAll) return;
+  const mentionNodes = [...container.querySelectorAll(".message-file-mention[data-file-mention-path]")];
+  if (!mentionNodes.length) return;
+  const displayMap = computeFileMentionDisplayMap(mentionNodes.map(node => ({
+    path: node.dataset?.fileMentionPath || "",
+    isDir: node.dataset?.fileMentionDir === "true"
+  })));
+  for (const node of mentionNodes) {
+    const path = node.dataset?.fileMentionPath || "";
+    const isDir = node.dataset?.fileMentionDir === "true";
+    const displayPath = path ? (isDir ? `${path}/` : path) : "";
+    const display = displayMap.get(path);
+    const desiredIcon = isDir ? "folderClosed" : "document";
+    const existingIcons = [...(node.querySelectorAll?.(".inline-file-icon") || [])];
+    const primaryIcon = existingIcons[0] || null;
+    for (let idx = 1; idx < existingIcons.length; idx++) existingIcons[idx].remove?.();
+    if (!primaryIcon) {
+      const iconEl = icon(desiredIcon);
+      iconEl.className = "inline-file-icon";
+      if (iconEl.dataset) iconEl.dataset.fileMentionIcon = desiredIcon;
+      node.prepend(iconEl);
+    } else if (primaryIcon.dataset?.fileMentionIcon !== desiredIcon) {
+      const nextIcon = icon(desiredIcon);
+      nextIcon.className = "inline-file-icon";
+      if (nextIcon.dataset) nextIcon.dataset.fileMentionIcon = desiredIcon;
+      primaryIcon.replaceWith(nextIcon);
+    }
+    let nameEl = node.querySelector?.(".inline-file-name");
+    if (!nameEl) {
+      nameEl = element("span", "inline-file-name");
+      node.append(nameEl);
+    }
+    if (display) {
+      const expectedKey = `${display.prefix}\0${display.base}`;
+      if (nameEl.dataset?.displayKey !== expectedKey) {
+        if (nameEl.dataset) nameEl.dataset.displayKey = expectedKey;
+        nameEl.textContent = "";
+        if (display.prefix) {
+          nameEl.append(element("span", "inline-file-dir-prefix", display.prefix));
+        }
+        if (display.base) {
+          nameEl.append(document.createTextNode(display.base));
+        }
+      }
+    }
+    if (node.tagName === "SPAN" && node.dataset?.fileMentionUnresolved === "true") {
+      bindUnresolvedFileMentionNode(node, displayPath);
+    }
+  }
 }
 
 function bindMarkdownSubtree(container, mediaVersion, options = null, { fileActions = null, streaming = false } = {}) {
@@ -537,6 +678,7 @@ function bindMarkdownSubtree(container, mediaVersion, options = null, { fileActi
   for (const copy of container.querySelectorAll(".copy-code")) {
     copy.onclick = () => copyText(copy.closest(".code-block").querySelector("code").textContent);
   }
+  enhanceMessageFileMentions(container);
   bindLocalFileReferences(container, actions);
   bindMessageImages(container, mediaVersion);
   bindMessageVideos(container, prepareRemoteTunnelAccess);

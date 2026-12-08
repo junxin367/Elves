@@ -7,7 +7,7 @@ import { isAndroidContainer } from "../../platform.js";
 import { serializeRichSkillSelection } from "../../ui/clipboard.js";
 import {
   canMainPaneTakeFocus, conversationPaneFromNode, getFocusedConversationPane,
-  getMainPaneRef, readMainComposerState, readMainSessionState
+  getMainPaneComposer, getMainPaneRef, readMainComposerState, readMainSessionState
 } from "../../core/pane-registry.js";
 import { pageLeaving, session } from "../../core/state.js";
 import { isElvesClient } from "../main-navigation.js";
@@ -16,11 +16,13 @@ import { setSelectedSkills } from "./skill-catalog.js";
 import { setSelectedGoal } from "../goal/state.js";
 import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { privateInputScope } from "../session/capabilities.js";
+import { formatFileMentionToken, normalizeFileMentionPath } from "./file-mentions.js";
 import {
   buildDocFromParts, buildPlainTextSlice, clampInlinePos,
-  createSkillChipElement, destroyProseMirrorPrompt, docToPlainText, docTokenPlacements,
-  extractStateFromDoc, getPromptPmView, insertPmGoalAtSlash, insertPmSkillAtSlash,
-  mountProseMirrorPrompt, pastePmCodexSkills, plainOffsetToPmPos, pmPosToPlainOffset,
+  createFileMentionChipElement, createSkillChipElement, destroyProseMirrorPrompt, docToPlainText, docTokenPlacements,
+  extractStateFromDoc, getPromptPmView, insertPmFileMentionAtCaret, insertPmFileMentionAtRange,
+  insertPmGoalAtSlash, insertPmSkillAtSlash,
+  mountProseMirrorPrompt, pastePmCodexSkills, pastePmInlineMentions, plainOffsetToPmPos, pmFileMentionNodeKey, pmPosToPlainOffset,
   pmSkillNodeKey, pmTokensBeforePos, readPmSlashSnapshot, resolvePmDocRange,
   serializePmRangeForClipboard, syncDomSelectionToView, syncPromptEmptyClasses
 } from "./prosemirror-prompt.js";
@@ -28,8 +30,9 @@ import {
 // 用户要求（UI-004）：统一称“思考深度”；文案真源已下沉至无 DOM 依赖的根目录模块 display-labels.js，此处保留兼容重导出。
 export { effortLabels } from "../../display-labels.js";
 export {
-  clampInlinePos, destroyProseMirrorPrompt, getPromptPmView, insertPmGoalAtSlash,
-  insertPmSkillAtSlash, mountProseMirrorPrompt, pastePmCodexSkills, resolvePmDocRange
+  clampInlinePos, createFileMentionChipElement, destroyProseMirrorPrompt, getPromptPmView,
+  insertPmFileMentionAtCaret, insertPmFileMentionAtRange, insertPmGoalAtSlash,
+  insertPmSkillAtSlash, mountProseMirrorPrompt, pastePmCodexSkills, pastePmInlineMentions, pmFileMentionNodeKey, resolvePmDocRange
 };
 
 export const skillIdentity = skill => `${String(skill?.name || "").trim()}\0${canonicalSkillPathKey(String(skill?.path || ""))}`;
@@ -49,10 +52,30 @@ const goalPromptTokenKey = "composer-goal";
 const scheduledPromptTokenKey = "composer-scheduled";
 
 function promptEditorState(prompt) {
-  if (prompt?._editorState) return prompt._editorState;
+  if (prompt?._editorState) {
+    const custom = prompt._editorState;
+    if (typeof custom.getSelectedFileMentions === "function" && typeof custom.setSelectedFileMentions === "function") {
+      return custom;
+    }
+    return {
+      getSelectedSkills: () => custom.getSelectedSkills?.() || [],
+      setSelectedSkills: value => custom.setSelectedSkills?.(value),
+      getSelectedFileMentions: () => custom.getSelectedFileMentions?.() || [],
+      setSelectedFileMentions: value => custom.setSelectedFileMentions?.(value),
+      getSelectedGoal: () => custom.getSelectedGoal?.() ?? null,
+      setSelectedGoal: value => custom.setSelectedGoal?.(value),
+      getSelectedScheduledAt: () => custom.getSelectedScheduledAt?.() ?? null,
+      setSelectedScheduledAt: value => custom.setSelectedScheduledAt?.(value)
+    };
+  }
   return {
     getSelectedSkills: () => readMainComposerState().selectedSkills,
     setSelectedSkills: value => setSelectedSkills(value),
+    getSelectedFileMentions: () => readMainComposerState().selectedFileMentions || [],
+    setSelectedFileMentions: value => {
+      const setter = getMainPaneComposer()?.setSelectedFileMentions;
+      if (typeof setter === "function") setter(value);
+    },
     getSelectedGoal: () => readMainComposerState().selectedGoal,
     setSelectedGoal: value => setSelectedGoal(value),
     getSelectedScheduledAt: () => readMainComposerState().selectedScheduledAt,
@@ -64,6 +87,7 @@ function promptTokenKey(node) {
   if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
   if (node.classList.contains("inline-goal")) return goalPromptTokenKey;
   if (node.classList.contains("inline-scheduled")) return scheduledPromptTokenKey;
+  if (node.classList.contains("inline-file")) return node.dataset.fileKey || null;
   return node.classList.contains("inline-skill") ? node.dataset.skillKey : null;
 }
 
@@ -266,7 +290,7 @@ export function setPromptSelection(prompt, start, end = start, afterSkills = tru
 
 function promptHasContent(prompt) {
   const plain = typeof prompt?.value === "string" ? prompt.value : promptPlainText(prompt);
-  return !!prompt && (!!plain || !!prompt.querySelector?.(".inline-skill,.inline-goal,.inline-scheduled"));
+  return !!prompt && (!!plain || !!prompt.querySelector?.(".inline-skill,.inline-file,.inline-goal,.inline-scheduled"));
 }
 
 function shouldAutoFocusEmptyPrompt() {
@@ -354,9 +378,11 @@ export function promptTokenPlacements(prompt = getMainPaneRef("prompt")) {
 }
 
 export function promptSkillPlacements(prompt = getMainPaneRef("prompt")) {
-  return promptTokenPlacements(prompt).filter(
-    placement => placement.key !== goalPromptTokenKey && placement.key !== scheduledPromptTokenKey
-  );
+  return promptTokenPlacements(prompt).filter(placement => placement.nodeType === "skillMention");
+}
+
+export function promptFileMentionPlacements(prompt = getMainPaneRef("prompt")) {
+  return promptTokenPlacements(prompt).filter(placement => placement.nodeType === "fileMention");
 }
 
 export function promptSlashSegmentStart(prompt = getMainPaneRef("prompt"), selection = null, placements = null) {
@@ -395,21 +421,31 @@ export function promptSlashSnapshot(prompt = getMainPaneRef("prompt")) {
   };
 }
 
-export function writePromptContent(prompt, text, skills, goalMode, scheduledAt, options = {}) {
+export function writePromptContent(prompt, text, skills, goalMode, scheduledAt, options = {}, maybeOptions = null) {
   if (!prompt) return;
   const state = promptEditorState(prompt);
+  const effectiveOptions = Array.isArray(options) ? (maybeOptions || {}) : (options || {});
+  const explicitFileMentions = Array.isArray(options) ? options : effectiveOptions.fileMentions;
   const effectiveSkills = skills !== undefined ? skills : state.getSelectedSkills();
+  const effectiveFileMentions = explicitFileMentions !== undefined ? explicitFileMentions : state.getSelectedFileMentions();
   const effectiveGoalMode = goalMode !== undefined ? Boolean(goalMode) : Boolean(state.getSelectedGoal());
   const effectiveScheduledAt = scheduledAt !== undefined ? scheduledAt : state.getSelectedScheduledAt();
-  const nextDoc = buildDocFromParts(String(text ?? ""), effectiveSkills, effectiveGoalMode, effectiveScheduledAt);
+  const nextDoc = buildDocFromParts(
+    String(text ?? ""),
+    effectiveSkills,
+    effectiveGoalMode,
+    effectiveScheduledAt,
+    effectiveFileMentions
+  );
   const extracted = extractStateFromDoc(nextDoc);
 
   // 同步外部状态投影，确保 _offset 与单一文档树一致。
   state.setSelectedSkills(extracted.skills);
+  state.setSelectedFileMentions(extracted.fileMentions);
 
   const ctrl = getPromptPmView(prompt);
   if (ctrl && !ctrl.view.isDestroyed) {
-    if (options.resetHistory === true) {
+    if (effectiveOptions.resetHistory === true) {
       ctrl.resetState(nextDoc, { silent: true });
       return;
     }
@@ -421,7 +457,7 @@ export function writePromptContent(prompt, text, skills, goalMode, scheduledAt, 
     const tr = view.state.tr
       .replaceWith(0, view.state.doc.content.size, nextDoc.content)
       .setMeta("elvesSyncSource", "programmatic");
-    if (options.addToHistory === false) tr.setMeta("addToHistory", false);
+    if (effectiveOptions.addToHistory === false) tr.setMeta("addToHistory", false);
     view.dispatch(tr);
     return;
   }
@@ -432,18 +468,24 @@ export function writePromptContent(prompt, text, skills, goalMode, scheduledAt, 
 }
 
 export function ensureScheduledPromptSpacing(prompt = getMainPaneRef("prompt")) {
-  const state = prompt?._editorState || null;
-  const scheduled = state ? state.getSelectedScheduledAt() : readMainComposerState().selectedScheduledAt;
-  const goal = state ? state.getSelectedGoal() : readMainComposerState().selectedGoal;
+  const state = promptEditorState(prompt);
+  const scheduled = state.getSelectedScheduledAt();
+  const goal = state.getSelectedGoal();
   if (!prompt || !scheduled || goal) return 0;
   const text = promptPlainText(prompt);
-  const currentSkills = state ? state.getSelectedSkills() : readMainComposerState().selectedSkills;
-  if (text.startsWith(" ") && !currentSkills.some(skill => (skill._offset || 0) === 0)) return 0;
-  // 用户要求定时标签与光标间自动留一个实际空格；只补缺失的首空格，正文及 Skill 的原位置同步后移。
-  const shifted = currentSkills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + 1 }));
-  if (state) state.setSelectedSkills(shifted);
-  else setSelectedSkills(shifted);
-  writePromptContent(prompt, ` ${text}`, shifted, false, scheduled);
+  const currentSkills = state.getSelectedSkills() || [];
+  const currentFileMentions = state.getSelectedFileMentions() || [];
+  if (text.startsWith(" ")
+      && !currentSkills.some(skill => (skill._offset || 0) === 0)
+      && !currentFileMentions.some(item => (item._offset || 0) === 0)) {
+    return 0;
+  }
+  // 用户要求定时标签与光标间自动留一个实际空格；只补缺失的首空格，正文、Skill 与行内文件提及的原位置同步后移。
+  const shiftedSkills = currentSkills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + 1 }));
+  const shiftedFileMentions = currentFileMentions.map(item => ({ ...item, _offset: (item._offset || 0) + 1 }));
+  state.setSelectedSkills(shiftedSkills);
+  state.setSelectedFileMentions(shiftedFileMentions);
+  writePromptContent(prompt, ` ${text}`, shiftedSkills, false, scheduled, { fileMentions: shiftedFileMentions });
   return 1;
 }
 
@@ -456,6 +498,7 @@ export function syncSelectedSkillsFromPrompt(prompt = getMainPaneRef("prompt")) 
   if (!extracted.hasGoal && state.getSelectedGoal()) state.setSelectedGoal(null);
   if (extracted.scheduledAtMs == null && state.getSelectedScheduledAt()) state.setSelectedScheduledAt(null);
   state.setSelectedSkills(extracted.skills);
+  state.setSelectedFileMentions(extracted.fileMentions);
 }
 
 export function replacePromptRange(prompt, replacement, start, end, selectionMode = "preserve", options = {}) {
@@ -516,30 +559,70 @@ export function replacePromptRange(prompt, replacement, start, end, selectionMod
   if (options.separateHistory) ctrl.closeHistoryGroup();
 }
 
-export function composerPrompt(text = getMainPaneRef("prompt")?.value || "", skills = readMainComposerState().selectedSkills, goalMode = false) {
+export function composerPrompt(
+  text = getMainPaneRef("prompt")?.value || "",
+  skills = readMainComposerState().selectedSkills,
+  goalMode = false,
+  fileMentions = []
+) {
   const body = String(text ?? "");
   // 对齐 Codex App preserveUnresolvedSkillMentions=false：发送序列化自动剥离失效/无路径 Skill（path === ""），草稿文档仍保留。
-  // 每个有效内联 Skill 对应一个标记，正文中手写的同名标记仍保留原位。
-  const ordered = (skills || [])
-    .filter(skill => skill?.name && (skill.path === undefined || Boolean(String(skill.path).trim())))
-    .map((skill, index) => ({
-      skill, index, offset: Math.min(body.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
-    }))
-    .sort((left, right) => left.offset - right.offset || left.index - right.index);
+  // 第 4 参数 fileMentions 默认 [] 以保持纯函数向后兼容，绝不隐式读取主面板全局状态污染侧边会话与单测。
+  // 每个有效内联 Skill / 文件提及按 (offset, kindOrder, order) 升序原位插入，正文中手写的同名标记仍保留原位。
+  const ordered = [];
+  for (const [index, skill] of (skills || []).entries()) {
+    if (!skill?.name || (skill.path !== undefined && !String(skill.path).trim())) continue;
+    ordered.push({
+      kind: "skill",
+      kindOrder: 0,
+      item: skill,
+      index,
+      order: Number.isFinite(skill._order) ? skill._order : null,
+      offset: Math.min(body.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
+    });
+  }
+  for (const [index, mention] of (fileMentions || []).entries()) {
+    const normalizedPath = normalizeFileMentionPath(mention?.path || "");
+    if (!normalizedPath) continue;
+    ordered.push({
+      kind: "fileMention",
+      kindOrder: 1,
+      item: { ...mention, path: normalizedPath, isDir: mention?.isDir === true || mention?.isDirHint === true },
+      index,
+      order: Number.isFinite(mention?._order) ? mention._order : null,
+      offset: Math.min(body.length, Math.max(0, Number.isFinite(mention?._offset) ? mention._offset : 0))
+    });
+  }
+  ordered.sort((left, right) => {
+    if (left.offset !== right.offset) return left.offset - right.offset;
+    if (left.order != null && right.order != null) {
+      if (left.order !== right.order) return left.order - right.order;
+    } else if (left.kindOrder !== right.kindOrder) {
+      return left.kindOrder - right.kindOrder;
+    }
+    if (left.kindOrder !== right.kindOrder) return left.kindOrder - right.kindOrder;
+    return left.index - right.index;
+  });
   let result = "", cursor = 0;
-  for (const { skill, offset } of ordered) {
+  for (const entry of ordered) {
+    const { offset } = entry;
     result += body.slice(cursor, offset);
     if (result && !/\s$/.test(result)) result += " ";
-    // 用户要求全实例统一行内 Skill 标签，同时保持后端原生协议：
-    // Claude / Antigravity 命令型 Skill 序列化为原生 `/command`，Codex 文件型 Skill 保留 `$name` / `[$name](path)`。
-    const rawPath = String(skill.path || "").trim();
-    const cmdBackend = typeof commandSkillBackendFromPath === "function"
-      ? commandSkillBackendFromPath(rawPath)
-      : (rawPath.startsWith("claude-skill:") ? "claude" : rawPath.startsWith("antigravity-skill:") ? "antigravity" : "");
-    if (cmdBackend || skill.backend === "claude" || skill.backend === "antigravity") {
-      result += `/${skill.command || skill.name}`;
+    if (entry.kind === "fileMention") {
+      result += formatFileMentionToken(entry.item.path, entry.item.isDir);
     } else {
-      result += goalMode ? `[$${skill.name}](${skill.path})` : `$${skill.name}`;
+      const skill = entry.item;
+      // 用户要求全实例统一行内 Skill 标签，同时保持后端原生协议：
+      // Claude / Antigravity 命令型 Skill 序列化为原生 `/command`，Codex 文件型 Skill 保留 `$name` / `[$name](path)`。
+      const rawPath = String(skill.path || "").trim();
+      const cmdBackend = typeof commandSkillBackendFromPath === "function"
+        ? commandSkillBackendFromPath(rawPath)
+        : (rawPath.startsWith("claude-skill:") ? "claude" : rawPath.startsWith("antigravity-skill:") ? "antigravity" : "");
+      if (cmdBackend || skill.backend === "claude" || skill.backend === "antigravity") {
+        result += `/${skill.command || skill.name}`;
+      } else {
+        result += goalMode ? `[$${skill.name}](${skill.path})` : `$${skill.name}`;
+      }
     }
     if (offset < body.length && !/\s/.test(body[offset])) result += " ";
     cursor = offset;

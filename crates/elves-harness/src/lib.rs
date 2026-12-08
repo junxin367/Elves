@@ -560,6 +560,8 @@ pub struct HarnessController {
     workspace_changes: workspace::live::Registry,
     workspace_preview_slots: Arc<tokio::sync::Semaphore>,
     workspace_paths_exist_slots: Arc<tokio::sync::Semaphore>,
+    workspace_mention_search_slots: Arc<tokio::sync::Semaphore>,
+    workspace_mention_index: workspace::MentionIndexCache,
     image_previews: std::sync::Mutex<image_preview::PreviewCache>,
     image_preview_slots: Arc<tokio::sync::Semaphore>,
     browser_tunnels: browser::Registry,
@@ -715,6 +717,8 @@ impl HarnessController {
             workspace_changes: Default::default(),
             workspace_preview_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             workspace_paths_exist_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            workspace_mention_search_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            workspace_mention_index: Default::default(),
             image_previews: std::sync::Mutex::new(image_preview::PreviewCache::default()),
             image_preview_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             browser_tunnels: browser::Registry::new(),
@@ -2053,6 +2057,15 @@ impl HarnessController {
             authorization,
         ))
         .await?;
+        // 用户选择方案 A：覆盖全部 Codex 写入动作（create / send / editMessage / editQueued，排除 goalMode），
+        // 即使未携带 quotes 也要从纯正文中提取行内 `@path` 并经严格工作区边界解析后写入 `_workspaceMentions`。
+        if pending_quote_commit.is_none()
+            && codex_request
+            && matches!(action, "create" | "send" | "editMessage" | "editQueued")
+            && payload["goalMode"] != true
+        {
+            Box::pin(self.resolve_codex_workspace_mentions(&mut payload, None, authorization)).await;
+        }
         let fork_source_thread = (action == "forkThread")
             .then(|| payload["threadId"].as_str().map(str::to_owned))
             .flatten();
@@ -2459,7 +2472,126 @@ impl HarnessController {
         (!resolved_targets.is_empty()).then(|| json!(resolved_targets))
     }
 
-    /// 校验、组装带引用的发送/编辑载荷，解析 Codex 原位整文件 mention 并回填单源 `resolved_path`，随后暂存旁路索引。
+    /// 用户选择方案 A + OPT-011：合并工作区整文件引用（`assembled.workspace_file_paths`）与纯正文行内 `@path` 提及，
+    /// 单次调用 `workspace::resolve_strict_workspace_targets_batch` 核验物理工作区边界（拒绝软链接逃逸、引擎目录与 `.git`）；
+    /// 有 `workspaceFile` 引用时在 `stage_pending` 之前回填单源 `resolved_path`，并按规范化物理路径去重写入 `_workspaceMentions`。
+    async fn resolve_codex_workspace_mentions(
+        &self,
+        payload: &mut Value,
+        assembled: Option<&mut quote_refs::AssembledMessage>,
+        authorization: &HarnessAuthorization,
+    ) {
+        if payload["goalMode"] == true {
+            quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            return;
+        }
+        let pure_prompt_text = assembled
+            .as_deref()
+            .map(|item| item.pure_prompt.as_str())
+            .unwrap_or_else(|| payload["prompt"].as_str().unwrap_or(""));
+
+        let mut candidates: Vec<(String, String, Option<bool>, bool)> = Vec::new();
+        let mut seen_rels = std::collections::HashSet::new();
+        if let Some(assembled_ref) = assembled.as_deref() {
+            for (name, rel_path, is_dir) in &assembled_ref.workspace_file_paths {
+                if seen_rels.insert(rel_path.clone()) {
+                    candidates.push((name.clone(), rel_path.clone(), Some(*is_dir), true));
+                }
+            }
+        }
+        for rel_path in quote_refs::extract_inline_workspace_mentions(pure_prompt_text) {
+            if seen_rels.insert(rel_path.clone()) {
+                let name = std::path::Path::new(&rel_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&rel_path)
+                    .to_owned();
+                candidates.push((name, rel_path, None, false));
+            }
+        }
+        if candidates.is_empty() {
+            quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            return;
+        }
+
+        let identity = if let Some(tid) = payload["threadId"].as_str().filter(|s| !s.is_empty()) {
+            Some(json!({"threadId": tid}))
+        } else if let Some(pid) = payload["projectId"].as_str().filter(|s| !s.is_empty()) {
+            Some(json!({"projectId": pid}))
+        } else {
+            None
+        };
+        let Some(identity) = identity else {
+            quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            return;
+        };
+        let Ok(ctx_res) = self
+            .call_codex_backend("workspaceContext", identity, authorization)
+            .await
+        else {
+            quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            return;
+        };
+        let Ok(ctx) = native_result(ctx_res) else {
+            quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            return;
+        };
+        if ctx["hostId"] != "local" {
+            quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            return;
+        }
+        let Some(cwd_str) = ctx["cwd"].as_str().filter(|s| !s.is_empty()) else {
+            quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            return;
+        };
+        let cwd = PathBuf::from(cwd_str);
+        if !cwd.is_absolute() {
+            quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            return;
+        }
+
+        let meta_by_rel: HashMap<String, (String, bool)> = candidates
+            .iter()
+            .map(|(name, rel, _, from_quote)| (rel.clone(), (name.clone(), *from_quote)))
+            .collect();
+        let batch_items: Vec<(String, Option<bool>)> = candidates
+            .into_iter()
+            .map(|(_, rel, expected_is_dir, _)| (rel, expected_is_dir))
+            .collect();
+        let Ok(resolved_targets) =
+            workspace::resolve_strict_workspace_targets_batch(cwd, batch_items, authorization).await
+        else {
+            quote_refs::set_codex_workspace_mentions(payload, Vec::new());
+            return;
+        };
+
+        let mut mentions = Vec::new();
+        let mut resolved_map = HashMap::new();
+        let mut seen_physical = std::collections::HashSet::new();
+        for (rel_path, full_path) in resolved_targets {
+            let Some((name, from_quote)) = meta_by_rel.get(&rel_path) else {
+                continue;
+            };
+            let full_str = full_path.to_string_lossy().into_owned();
+            if *from_quote {
+                resolved_map.insert(rel_path.clone(), full_str.clone());
+            }
+            if seen_physical.insert(quote_refs::normalize_mention_cmp_path(&full_str)) {
+                mentions.push(json!({
+                    "name": name,
+                    "path": full_str,
+                    "relativePath": rel_path,
+                    "quoteWorkspaceFile": *from_quote
+                }));
+            }
+        }
+        if let Some(assembled_mut) = assembled {
+            assembled_mut.attach_resolved_workspace_paths(&resolved_map);
+        }
+        quote_refs::set_codex_workspace_mentions(payload, mentions);
+    }
+
+    /// 校验、组装带引用的发送/编辑载荷，解析 Codex 原位整文件与行内 `@path` mention 并回填单源 `resolved_path`，随后暂存旁路索引。
     async fn prepare_quote_submission(
         &self,
         action: &str,
@@ -2491,51 +2623,13 @@ impl HarnessController {
         let naming_source =
             quote_refs::naming_prompt_source(&assembled.pure_prompt, &assembled.quotes);
         let sanitized_quotes = quote_refs::sanitize_quotes_for_storage(&assembled.quotes);
-        // Codex 工作区原位整文件引用：经严格物理工作区路径解析器核验（拒绝软链接逃逸、引擎目录与 .git），
-        // 直接映射为原生 UserInput::Mention（不拷贝磁盘副本），并将真实解析路径写回 `QuoteSummary.resolved_path` 作为前后端共享单源。
-        if codex_request && !assembled.workspace_file_paths.is_empty() {
-            let identity = if let Some(tid) = payload["threadId"].as_str().filter(|s| !s.is_empty()) {
-                Some(json!({"threadId": tid}))
-            } else if let Some(pid) = payload["projectId"].as_str().filter(|s| !s.is_empty()) {
-                Some(json!({"projectId": pid}))
-            } else {
-                None
-            };
-            if let Some(identity) = identity
-                && let Ok(ctx_res) = self
-                    .call_codex_backend("workspaceContext", identity, authorization)
-                    .await
-                && let Ok(ctx) = native_result(ctx_res)
-                && ctx["hostId"] == "local"
-                && let Some(cwd_str) = ctx["cwd"].as_str().filter(|s| !s.is_empty())
-            {
-                let cwd = PathBuf::from(cwd_str);
-                if cwd.is_absolute() {
-                    let mut mentions = Vec::new();
-                    let mut resolved_map = std::collections::HashMap::new();
-                    for (name, rel_path, is_dir) in &assembled.workspace_file_paths {
-                        if let Ok(full_path) = workspace::resolve_strict_workspace_quote_target(
-                            cwd.clone(),
-                            rel_path,
-                            *is_dir,
-                            authorization,
-                        )
-                        .await
-                        {
-                            let full_str = full_path.to_string_lossy().into_owned();
-                            resolved_map.insert(rel_path.clone(), full_str.clone());
-                            mentions.push(json!({
-                                "name": name,
-                                "path": full_str,
-                                "relativePath": rel_path,
-                                "quoteWorkspaceFile": true
-                            }));
-                        }
-                    }
-                    assembled.attach_resolved_workspace_paths(&resolved_map);
-                    quote_refs::set_codex_workspace_mentions(payload, mentions);
-                }
-            }
+        if codex_request {
+            Box::pin(self.resolve_codex_workspace_mentions(
+                payload,
+                Some(&mut assembled),
+                authorization,
+            ))
+            .await;
         }
         payload["prompt"] = json!(assembled.assembled_prompt);
         payload["quotes"] = sanitized_quotes.clone();
@@ -4839,6 +4933,10 @@ fn scoped_router(
             "/api/workspace/paths-exist",
             post(workspace::paths_exist),
         )
+        .route(
+            "/api/workspace/mention-search",
+            post(workspace::mention_search),
+        )
         .route("/api/workspace/media/{id}", get(workspace::preview::media::content))
         .route(
             "/api/workspace/media/{id}/poster",
@@ -5799,6 +5897,8 @@ async fn session(
     response["capabilities"]["warmSession"] = json!(true);
     // OPT-011：显式声明多源内容引用与工作区原位路径引用能力（零标签纯净 Markdown + 旁路索引），便于前后端版本协商。
     response["capabilities"]["quotedReferences"] = json!(true);
+    // 用户选择方案 A：显式声明行内 `@` 工作区文件/目录模糊检索能力，兼容连接旧后端时前端不触发补全请求。
+    response["capabilities"]["workspaceMentionSearch"] = json!(true);
     // 定时发送同样声明为能力：内置旧网页包不会出现，新网页包连旧后台时也不显示入口、不读取定时消息。
     response["capabilities"]["scheduledMessages"] = json!(true);
     response["capabilities"]["scheduledMessageEditing"] = json!(true);
@@ -6125,6 +6225,7 @@ fn ws_rpc_http_mapping(action: &str) -> Option<(axum::http::Method, &'static str
         "workspace/preview" => Some((Method::POST, "/api/workspace/preview")),
         "workspace/file-capabilities" => Some((Method::POST, "/api/workspace/file-capabilities")),
         "workspace/paths-exist" => Some((Method::POST, "/api/workspace/paths-exist")),
+        "workspace/mention-search" => Some((Method::POST, "/api/workspace/mention-search")),
         "workspace/open-in-targets" => Some((Method::POST, "/api/workspace/open-in-targets")),
         "settings/shared" => Some((Method::GET, "/api/settings/shared")),
         "settings/conversation-naming" => Some((Method::GET, "/api/settings/conversation-naming")),
@@ -6165,6 +6266,9 @@ async fn execute_ws_rpc_value(
             }
             "workspace/paths-exist" => {
                 Box::pin(workspace::paths_exist_value(&state, device, payload)).await?
+            }
+            "workspace/mention-search" => {
+                Box::pin(workspace::mention_search_value(&state, device, payload)).await?
             }
             "workspace/open-in-targets" => open_in::targets_value(&state, device, payload).await?,
             "settings/shared" => shared_settings::read_value(&state, device).await?,

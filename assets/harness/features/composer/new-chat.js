@@ -10,7 +10,7 @@ import {
   setCreationInstanceId, setCreationProject, syncNewChatProjectPicker
 } from "./creation-state.js";
 import { restoreDraft } from "./draft-restore.js";
-import { attachmentDrafts, draftKey, drafts, goalDrafts, quoteDrafts, rememberDraft, skillDrafts, snapshotDraft, storeDraft } from "./drafts.js";
+import { attachmentDrafts, draftKey, drafts, fileMentionDrafts, goalDrafts, quoteDrafts, rememberDraft, skillDrafts, snapshotDraft, storeDraft } from "./drafts.js";
 import { refreshNewChatBranch } from "./new-chat-settings.js";
 import {
   setModelChoiceVersion, setRemoteFastState,
@@ -39,6 +39,7 @@ export function changeCreationProject() {
   rememberDraft();
   if (typeof closeQuotePreviewPopover === "function") closeQuotePreviewPopover({ immediate: true });
   if (typeof dismissQuoteSelectionOverlays === "function") dismissQuoteSelectionOverlays();
+  // 切换不同项目时按新 projectId 切换独立草稿键，原项目的 fileMentions 留在原项目草稿中，绝不跨项目带入造成路径错指。
   setCreationProject(project); getMainConversationPane()?.bumpBinding?.();
   syncReceiptSelection();
   void refreshNewChatBranch();
@@ -68,11 +69,14 @@ export function setCreationBackend(instanceId) {
   const targetKey = draftKey();
   const targetHasContent = !!(drafts.get(targetKey) || (attachmentDrafts.get(targetKey) || []).length
     || (typeof quoteDrafts !== "undefined" && (quoteDrafts.get(targetKey) || []).length)
+    || (typeof fileMentionDrafts !== "undefined" && (fileMentionDrafts.get(targetKey) || []).length)
     || (typeof skillDrafts !== "undefined" && (skillDrafts.get(targetKey) || []).length)
     || (typeof goalDrafts !== "undefined" && goalDrafts.get(targetKey)));
   const { permissionMode: _sourcePermission, scheduledAtMs: _sourceScheduledAt,
     scheduledMessage: _sourceScheduledMessage, ...carried } = draft;
-  if (!targetHasContent && (carried.text || (carried.attachments || []).length || (carried.quotes || []).length))
+  // 同项目内切换实例时保留工作区行内文件提及（物理项目根未变），仅清理原实例专属的 Skill 与目标模式。
+  if (!targetHasContent && (carried.text || (carried.attachments || []).length
+      || (carried.quotes || []).length || (carried.fileMentions || []).length))
     storeDraft(targetKey, { ...carried, skills: [], goalMode: null });
   restoreDraft(targetKey); resetComposerOptions();
   const select = getMainPaneRef("backendSelect");

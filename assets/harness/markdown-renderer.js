@@ -212,11 +212,167 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     makeCjkDelimiterExtension("cjkStrong", "**", "strong", false),
     makeCjkDelimiterExtension("cjkDel", "~~", "del", false)
   ];
-  const createMarkedEngine = ({ disableSetextHeading = false } = {}) => {
+
+  const escapeHtml = value => String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+
+  // 行内 `@` 工作区文件/目录提及的纯规则（markdown-renderer.js 位于 root 层，严禁跨层依赖 features/）：
+  // 规范化与边界口径与 features/composer/file-mentions.js、quotes/model.js 及后端 quote_refs.rs 保持 100% 同构。
+  const ALLOWED_FILE_MENTION_AT_DELIMITERS = new Set([..."([{\uFF08\u3010，。、；：！？“‘「『《,;:!?"]);
+  const DISALLOWED_FILE_MENTION_AT_PREV_RE = /[\p{L}\p{N}._%+-]/u;
+  const FILE_MENTION_UNQUOTED_STOP_RE = /[\s`<>'",;!?\uFF08\uFF09\u3010\u3011，。、；：！？《》「」『』“”‘’]/;
+  const FILE_MENTION_TRAILING_PUNCT_RE = /[.,;:!?]$/;
+
+  const normalizeWorkspaceRelativePathForMention = raw => {
+    const value = String(raw ?? "");
+    if (!value || value.length > 1024) return "";
+    if (/[\u0000-\u001f\u007f\u200b]/u.test(value) || /^\s|\s$/u.test(value)) return "";
+    if (value.startsWith("/") || value.startsWith("\\") || value.includes(":")) return "";
+    const parts = [];
+    for (const segment of value.replaceAll("\\", "/").split("/")) {
+      if (!segment || segment === ".") continue;
+      if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) return "";
+      parts.push(segment);
+    }
+    return parts.join("/");
+  };
+
+  const parseFileMentionCandidate = raw => {
+    const value = String(raw ?? "");
+    const isDirHint = /[\\/]+$/.test(value);
+    const stripped = value.replace(/[\\/]+$/, "");
+    const path = stripped ? normalizeWorkspaceRelativePathForMention(stripped) : "";
+    return { path, isDirHint: Boolean(path && isDirHint) };
+  };
+
+  const countCharInString = (text, target) => {
+    let count = 0;
+    for (let idx = 0; idx < text.length; idx++) {
+      if (text[idx] === target) count++;
+    }
+    return count;
+  };
+
+  // 剥离无引号 @path 末尾句末标点与不配对闭合括号，并精确计算消费长度以保留原文标点不丢失。
+  const stripTrailingFileMentionPunctuation = rawToken => {
+    let result = rawToken;
+    let consumedLen = rawToken.length;
+    let sawTrailingSlash = false;
+    while (result.length > 0) {
+      if (result.endsWith("/") || result.endsWith("\\")) {
+        sawTrailingSlash = true;
+        result = result.slice(0, -1);
+        continue;
+      }
+      if (FILE_MENTION_TRAILING_PUNCT_RE.test(result)) {
+        result = result.slice(0, -1);
+        if (!sawTrailingSlash) consumedLen = result.length;
+        continue;
+      }
+      const last = result[result.length - 1];
+      if (last === ")" && countCharInString(result, ")") > countCharInString(result, "(")) {
+        result = result.slice(0, -1);
+        if (!sawTrailingSlash) consumedLen = result.length;
+        continue;
+      }
+      if (last === "]" && countCharInString(result, "]") > countCharInString(result, "[")) {
+        result = result.slice(0, -1);
+        if (!sawTrailingSlash) consumedLen = result.length;
+        continue;
+      }
+      if (last === "}" && countCharInString(result, "}") > countCharInString(result, "{")) {
+        result = result.slice(0, -1);
+        if (!sawTrailingSlash) consumedLen = result.length;
+        continue;
+      }
+      break;
+    }
+    return {
+      cleaned: result,
+      isDirHint: Boolean(result && sawTrailingSlash),
+      consumedLen: result ? consumedLen : 0
+    };
+  };
+
+  // 用户消息专用行内 `@path` / `@"..."` Marked 扩展：在 Marked 解析转义/强调/删除线前整体捕获提及原子，
+  // 防止 `@"a \"b\" *c*.md"` 中的 `\"`、`\\`、`*`、`_`、`~` 被 Marked 提前拆词；代码块/行内代码/链接仍按 Marked 优先级不受影响。
+  const inlineFileMentionExtension = {
+    name: "inlineFileMention",
+    level: "inline",
+    start(src) {
+      const idx = src.indexOf("@");
+      return idx >= 0 ? idx : undefined;
+    },
+    tokenizer(src, tokens) {
+      if (!src || src[0] !== "@") return;
+      const prevChar = lastCodePoint(tokens?.at?.(-1)?.raw || "");
+      const prevOk = !prevChar
+        || (!DISALLOWED_FILE_MENTION_AT_PREV_RE.test(prevChar)
+          && (/\s/u.test(prevChar) || ALLOWED_FILE_MENTION_AT_DELIMITERS.has(prevChar)));
+      if (!prevOk || src.length < 2) return;
+      if (src[1] === '"') {
+        let j = 2;
+        let buf = "";
+        let closed = false;
+        while (j < src.length && src[j] !== "\n" && src[j] !== "\r") {
+          if (src[j] === "\\" && j + 1 < src.length && (src[j + 1] === '"' || src[j + 1] === "\\")) {
+            buf += src[j + 1];
+            j += 2;
+            continue;
+          }
+          if (src[j] === '"') {
+            closed = true;
+            j++;
+            break;
+          }
+          buf += src[j];
+          j++;
+        }
+        if (!closed) return;
+        const parsed = parseFileMentionCandidate(buf);
+        if (!parsed.path) return;
+        return {
+          type: "inlineFileMention",
+          raw: src.slice(0, j),
+          path: parsed.path,
+          isDirHint: parsed.isDirHint
+        };
+      }
+      let j = 1;
+      while (j < src.length && !FILE_MENTION_UNQUOTED_STOP_RE.test(src[j])) j++;
+      const rawToken = src.slice(1, j);
+      const { cleaned, isDirHint, consumedLen } = stripTrailingFileMentionPunctuation(rawToken);
+      if (!cleaned || consumedLen <= 0) return;
+      const parsed = parseFileMentionCandidate(cleaned);
+      if (!parsed.path) return;
+      return {
+        type: "inlineFileMention",
+        raw: src.slice(0, 1 + consumedLen),
+        path: parsed.path,
+        isDirHint: Boolean(isDirHint || parsed.isDirHint)
+      };
+    },
+    renderer(token) {
+      const activeRenderer = this?.parser?.renderer;
+      if (typeof activeRenderer?.inlineFileMention === "function") {
+        return activeRenderer.inlineFileMention(token);
+      }
+      return escapeHtml(token.raw);
+    }
+  };
+
+  const createMarkedEngine = ({ disableSetextHeading = false, enableInlineFileMentions = false } = {}) => {
     const engine = typeof MarkedCtor === "function" ? new MarkedCtor() : marked;
     if (typeof MarkedCtor === "function") {
       engine.use({
-        extensions: cjkExtensions,
+        extensions: [
+          ...cjkExtensions,
+          ...(enableInlineFileMentions ? [inlineFileMentionExtension] : [])
+        ],
         // 用户要求参考 Codex App 消除流式 2 行变 1 行回跳：会话正文禁用 Setext 标题（lheading），
         // 防止段落下一行刚吐出 `-` / `---` 时被瞬间吞并成单行标题再裂开；独立 Markdown 文件预览保留标准语法。
         // 注意：marked 中 tokenizer 返回 false 表示回落内置规则，必须返回 undefined 才真正禁用 lheading。
@@ -226,14 +382,8 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     return engine;
   };
   const chatMarkedEngine = createMarkedEngine({ disableSetextHeading: true });
+  const userChatMarkedEngine = createMarkedEngine({ disableSetextHeading: true, enableInlineFileMentions: true });
   const fileMarkedEngine = createMarkedEngine({ disableSetextHeading: false });
-
-  const escapeHtml = value => String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
 
   const safeHref = href => {
     const value = String(href ?? "").trim();
@@ -366,24 +516,124 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
       }
       return result + escapeHtml(rawSegment.slice(cursor));
     };
-    const renderPaths = text => {
+    // 用户拍板方案 A1（2026-12-08）：已发送用户气泡内的行内 `@path` / `@"path with spaces"`
+    // 渲染为青绿无底框芯片（.inline-file.message-file-mention），与编辑区 100% 同款；
+    // 确认存在输出可点击 <a>，不存在输出温和灰字删除线降级态，待探活初始即带同款青绿态避免定态布局跳动。
+    const inlineFileMentionHtml = (normPath, isDir) => {
+      const verdict = verifyImplicitFileRefs && typeof resolveImplicitFileRef === "function"
+        ? resolveImplicitFileRef(normPath, { includeDirectories: true })
+        : null;
+      const verdictObj = verdict && typeof verdict === "object" ? verdict : null;
+      const effectiveIsDir = verdictObj
+        ? (verdictObj.kind === "directory" ? true : verdictObj.kind === "file" ? false : Boolean(isDir))
+        : Boolean(isDir);
+      const displayPath = effectiveIsDir ? `${normPath}/` : normPath;
+      const baseName = `${normPath.split("/").at(-1) || normPath}${effectiveIsDir ? "/" : ""}`;
+      const escapedPath = escapeHtml(normPath);
+      const escapedDisplayPath = escapeHtml(displayPath);
+      const escapedBaseName = escapeHtml(baseName);
+      const dirAttr = effectiveIsDir ? "true" : "false";
+      const makeLink = () => `<a class="inline-file message-file-mention" href="#project-file" data-elves-file-mention="1" data-file-mention-path="${escapedPath}" data-file-mention-dir="${dirAttr}" data-local-file-path="${escapedPath}" title="${escapedDisplayPath}"><span class="inline-file-name">${escapedBaseName}</span></a>`;
+      if (!verifyImplicitFileRefs) return makeLink();
+      if (verdict === true || verdictObj?.exists === true) return makeLink();
+      if (verdict === false || verdictObj?.exists === false) {
+        return `<span class="inline-file message-file-mention" data-elves-file-mention="1" data-file-mention-path="${escapedPath}" data-file-mention-dir="${dirAttr}" data-file-mention-unresolved="true" title="文件当前不存在于工作区：${escapedDisplayPath}"><span class="inline-file-name">${escapedBaseName}</span></span>`;
+      }
+      return `<span class="inline-file message-file-mention pending-file-mention" data-elves-file-mention="1" data-file-mention-path="${escapedPath}" data-file-mention-dir="${dirAttr}" data-pending-file-path="${escapedPath}" data-pending-file-mention="true" title="${escapedDisplayPath}"><span class="inline-file-name">${escapedBaseName}</span></span>`;
+    };
+    const renderPaths = (text, precedingChar = "") => {
+      if (!text) return "";
       const pattern = /(?:file:\/\/\/|\/?[a-z]:[\\/]|\.{1,2}[\\/]|\/)?[\p{L}\p{N}_.@+~-]+(?:[\\/][\p{L}\p{N}_.@+~-]+)*(?::[1-9]\d*(?::[1-9]\d*)?|#L[1-9]\d*(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)?/giu;
       let result = "", start = 0;
       for (const match of text.matchAll(pattern)) {
         const candidate = match[0].replace(/[.,;!?]+$/u, "");
         const reference = localFileReference(candidate, false, fileDocument);
-        if (!reference || match.index > 0 && /[\p{L}\p{N}_@:/\\.-]/u.test(text[match.index - 1])) continue;
-        result += renderPlainTextWithSkills(text.slice(start, match.index), start > 0 ? text[start - 1] : "")
+        const prev = match.index > 0 ? text[match.index - 1] : precedingChar;
+        if (!reference || prev && /[\p{L}\p{N}_@:/\\.-]/u.test(prev)) continue;
+        result += renderPlainTextWithSkills(text.slice(start, match.index), start > 0 ? text[start - 1] : precedingChar)
           + implicitFileLink(reference, candidate, false);
         start = match.index + candidate.length;
       }
-      return result + renderPlainTextWithSkills(text.slice(start), start > 0 ? text[start - 1] : "");
+      return result + renderPlainTextWithSkills(text.slice(start), start > 0 ? text[start - 1] : precedingChar);
+    };
+    // 行内 `@path` 必须在 renderPaths 之前识别，防止 `@crates/elves-harness/src/quote_refs.rs` 的路径段被隐式路径扫描提前吞并。
+    // 仅在 userMessage === true 且非 fileDocument 的纯文本 token 内运行，天然免疫行内反引号、围栏代码块、链接与 HTML。
+    const renderInlineFileMentionsAndPaths = text => {
+      if (!userMessage || fileDocument || !text || !text.includes("@")) return renderPaths(text);
+      let result = "", start = 0, i = 0;
+      while (i < text.length) {
+        if (text[i] !== "@") { i++; continue; }
+        const prevChar = i > 0 ? text[i - 1] : "";
+        const prevOk = i === 0
+          || (!DISALLOWED_FILE_MENTION_AT_PREV_RE.test(prevChar)
+            && (/\s/u.test(prevChar) || ALLOWED_FILE_MENTION_AT_DELIMITERS.has(prevChar)));
+        if (!prevOk) { i++; continue; }
+
+        if (i + 1 < text.length && text[i + 1] === '"') {
+          let j = i + 2;
+          let buf = "";
+          let closed = false;
+          while (j < text.length && text[j] !== "\n" && text[j] !== "\r") {
+            if (text[j] === "\\" && j + 1 < text.length && (text[j + 1] === '"' || text[j + 1] === "\\")) {
+              buf += text[j + 1];
+              j += 2;
+              continue;
+            }
+            if (text[j] === '"') {
+              closed = true;
+              j++;
+              break;
+            }
+            buf += text[j];
+            j++;
+          }
+          if (closed) {
+            const parsed = parseFileMentionCandidate(buf);
+            if (parsed.path) {
+              result += renderPaths(text.slice(start, i), start > 0 ? text[start - 1] : "")
+                + inlineFileMentionHtml(parsed.path, parsed.isDirHint);
+              start = j;
+            }
+            i = j;
+          } else {
+            // 未闭合引号不吞掉同行后续 @path，仅跳过当前 `@` 继续扫描。
+            i = i + 1;
+          }
+          continue;
+        }
+
+        let j = i + 1;
+        while (j < text.length && !FILE_MENTION_UNQUOTED_STOP_RE.test(text[j])) j++;
+        const rawToken = text.slice(i + 1, j);
+        const { cleaned, isDirHint, consumedLen } = stripTrailingFileMentionPunctuation(rawToken);
+        if (cleaned && consumedLen > 0) {
+          const parsed = parseFileMentionCandidate(cleaned);
+          if (parsed.path) {
+            const tokenEnd = i + 1 + consumedLen;
+            result += renderPaths(text.slice(start, i), start > 0 ? text[start - 1] : "")
+              + inlineFileMentionHtml(parsed.path, Boolean(isDirHint || parsed.isDirHint));
+            start = tokenEnd;
+            i = tokenEnd;
+            continue;
+          }
+        }
+        i = j;
+      }
+      return result + renderPaths(text.slice(start), start > 0 ? text[start - 1] : "");
+    };
+    renderer.inlineFileMention = token => {
+      if (linkDepth > 0 || !userMessage || fileDocument) return escapeHtml(token.raw);
+      return inlineFileMentionHtml(token.path, token.isDirHint);
     };
     const renderText = renderer.text;
     renderer.text = function (token) {
       const html = renderText.call(this, token);
       if (linkDepth || token.type !== "text" || token.tokens) return html;
-      return renderPaths(token.text);
+      // 当 MarkedCtor 可用时，userChatMarkedEngine 已挂载 inlineFileMentionExtension 在词法阶段统一处理 @path 边界；
+      // 此处仅保留普通隐式路径扫描，避免 `` `code`@src/a.rs ``、`**bold**@src/a.rs`、`[link](url)@src/a.rs`、`foo\\@src/a.rs`
+      // 因前序 token 拆段后在 text token 开头（i === 0）绕过词法边界检查被误渲染成芯片。
+      // 仅在 MarkedCtor 不可用的降级路径下保留 renderInlineFileMentionsAndPaths(token.text)。
+      return typeof MarkedCtor === "function" ? renderPaths(token.text) : renderInlineFileMentionsAndPaths(token.text);
     };
     const renderCodespan = renderer.codespan;
     renderer.codespan = function (token) {
@@ -476,14 +726,19 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     ALLOWED_ATTR: [
       "align", "alt", "checked", "class", "decoding", "disabled", "href", "loading", "rel", "src",
       "start", "target", "title", "type", "data-remote-media", "data-local-file-path", "data-local-file-line",
-      "data-pending-file-path", "data-pending-file-line", "data-skill-name", "data-code-lang"
+      "data-pending-file-path", "data-pending-file-line", "data-skill-name", "data-code-lang",
+      "data-elves-file-mention", "data-file-mention-path", "data-file-mention-dir",
+      "data-file-mention-unresolved", "data-pending-file-mention"
     ],
     ALLOW_ARIA_ATTR: false,
     ALLOW_DATA_ATTR: false,
     // These attributes are inert metadata, never navigable URIs. Windows
     // drive letters and namespaced skill names (e.g. `git:commit`) must survive
     // the sanitizer's generic URI check.
-    ADD_URI_SAFE_ATTR: ["data-local-file-path", "data-pending-file-path", "data-skill-name", "data-code-lang"],
+    ADD_URI_SAFE_ATTR: [
+      "data-local-file-path", "data-pending-file-path", "data-skill-name", "data-code-lang",
+      "data-file-mention-path"
+    ],
     ALLOW_UNKNOWN_PROTOCOLS: false,
     FORBID_ATTR: ["style"],
     FORBID_TAGS: [
@@ -493,12 +748,29 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   };
 
   purifier.addHook("uponSanitizeAttribute", (node, data) => {
-    if ((data.attrName === "data-local-file-path" || data.attrName === "data-pending-file-path")
-        && !localFileReference(data.attrValue, true, true, { decode: false })) {
-      data.keepAttr = false;
+    const isFileMentionNode = Boolean(node?.classList?.contains?.("message-file-mention"));
+    if (data.attrName === "data-local-file-path" || data.attrName === "data-pending-file-path") {
+      const validMentionPath = isFileMentionNode && Boolean(normalizeWorkspaceRelativePathForMention(data.attrValue));
+      if (!validMentionPath && !localFileReference(data.attrValue, true, true, { decode: false })) {
+        data.keepAttr = false;
+      }
     }
     if ((data.attrName === "data-local-file-line" || data.attrName === "data-pending-file-line")
         && !/^[1-9]\d*$/u.test(data.attrValue)) {
+      data.keepAttr = false;
+    }
+    if (data.attrName === "data-elves-file-mention"
+        && (!isFileMentionNode || data.attrValue !== "1")) {
+      data.keepAttr = false;
+    }
+    if (data.attrName === "data-file-mention-path"
+        && (!isFileMentionNode || !normalizeWorkspaceRelativePathForMention(data.attrValue))) {
+      data.keepAttr = false;
+    }
+    if ((data.attrName === "data-file-mention-dir"
+          || data.attrName === "data-file-mention-unresolved"
+          || data.attrName === "data-pending-file-mention")
+        && (!isFileMentionNode || (data.attrValue !== "true" && data.attrValue !== "false"))) {
       data.keepAttr = false;
     }
     if (data.attrName === "data-skill-name"
@@ -526,7 +798,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
     verifyImplicitFileRefs = false, resolveImplicitFileRef = null
   } = {}) {
     const source = String(text ?? "");
-    const engine = fileDocument ? fileMarkedEngine : chatMarkedEngine;
+    const engine = fileDocument ? fileMarkedEngine : (userMessage ? userChatMarkedEngine : chatMarkedEngine);
     if (inline) {
       const renderer = new Renderer();
       renderer.html = ({ text }) => escapeHtml(text);
@@ -557,7 +829,7 @@ export function createMarkdownRenderer({ marked, Marked, Renderer, createDOMPuri
   } = {}) {
     const source = String(text ?? "");
     const cleaned = userMessage ? source : source.replace(/\uE200[^\uE201]*\uE201/g, "");
-    const engine = fileDocument ? fileMarkedEngine : chatMarkedEngine;
+    const engine = fileDocument ? fileMarkedEngine : (userMessage ? userChatMarkedEngine : chatMarkedEngine);
     const options = { ...(engine.defaults || {}), async: false, breaks: userMessage, gfm: true, pedantic: false };
     const tokens = engine.lexer(cleaned, options);
     const links = tokens.links || {};

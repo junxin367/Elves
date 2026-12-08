@@ -58,6 +58,54 @@ fn now() -> u64 {
 }
 
 impl Registry {
+    /// 读取工作区实时变更监听器的当前 generation（纯内存非阻塞，不触发新建监听），
+    /// 供 `@` 文件检索索引缓存感知文件变更并立即失效。
+    pub(super) async fn current_generation(&self, root: &Path) -> Option<u64> {
+        let entry = self.inner.entries.lock().await.get(root).cloned()?;
+        Some(entry.generation.load(Ordering::Acquire))
+    }
+
+    /// 尝试零阻塞复用变更页热缓存中的 Git 变更路径及状态映射；未命中或正持锁刷新时返回 `None`，
+    /// 绝不阻塞 `@` 模糊检索等待慢速全量 Git 变更扫描。
+    pub(super) async fn hot_change_statuses(&self, root: &Path) -> Option<HashMap<String, String>> {
+        let entry = self.inner.entries.lock().await.get(root).cloned()?;
+        let cache = entry.cache.try_lock().ok()?;
+        let generation = entry.generation.load(Ordering::Acquire);
+        let cached = ["list:true", "list:false"].into_iter().find_map(|key| {
+            cache.get(key).filter(|item| {
+                item.generation == generation
+                    && item.at.elapsed() < Duration::from_millis(item.max_age_ms)
+            })
+        })?;
+        let files = cached.value.get("files")?.as_array()?;
+        let mut statuses = HashMap::with_capacity(files.len());
+        for file in files {
+            let Some(path) = file.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let repo = file
+                .get("repository")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let full_rel = if repo.is_empty() {
+                path.to_owned()
+            } else {
+                format!("{repo}/{path}")
+            };
+            if !safe_relative_path(&full_rel) {
+                continue;
+            }
+            let status = file
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("M")
+                .to_owned();
+            statuses.entry(full_rel).or_insert(status);
+        }
+        Some(statuses)
+    }
+
     pub(super) async fn repositories(
         &self,
         root: PathBuf,

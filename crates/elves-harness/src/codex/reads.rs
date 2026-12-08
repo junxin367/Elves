@@ -404,6 +404,28 @@ impl CodexHarness {
 
     pub(super) async fn workspace_context(&self, payload: &Value) -> anyhow::Result<Value> {
         if let Some(id) = payload["threadId"].as_str() {
+            // 用户选择方案 A：临时侧边会话不落盘到原生 thread/read，优先读取内存 projection.sides.threads 中
+            // 非关闭临时侧边的 `side.metadata["cwd"]`，保证 `@` 检索与发送期工作区解析不失败。
+            if let Some(side_cwd) = {
+                let projection = self.projection.read().await;
+                projection
+                    .sides
+                    .threads
+                    .get(id)
+                    .filter(|side| !side.closed)
+                    .and_then(|side| side.metadata["cwd"].as_str())
+                    .filter(|cwd| !cwd.is_empty())
+                    .map(str::to_owned)
+            } {
+                return Ok(json!({
+                    "ok": true,
+                    "hostId": "local",
+                    "threadId": id,
+                    "cwd": side_cwd,
+                    "backend": "codex",
+                    "instanceId": "codex:local"
+                }));
+            }
             let response = self
                 .runtime
                 .read("thread/read", json!({"threadId":id,"includeTurns":false}))

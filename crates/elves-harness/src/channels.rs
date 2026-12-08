@@ -138,6 +138,7 @@ pub(super) const WORKSPACE_READ_PATHS: &[&str] = &[
     "/api/workspace/preview",
     "/api/workspace/file-capabilities",
     "/api/workspace/paths-exist",
+    "/api/workspace/mention-search",
     "/api/workspace/open-in-targets",
 ];
 

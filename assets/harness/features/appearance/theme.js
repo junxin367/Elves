@@ -866,6 +866,18 @@ export function appearanceThemeColors(theme, palette) {
       ],
       4.5
     ),
+    // 用户拍板方案 A1（2026-12-08）：编辑区与会话气泡行内 `@` 工作区文件/目录提及采用青绿基准色（浅色 #0d6e6e，深色 #5eead4），
+    // 与跟随主题强调色的行内 Skill 标签（--skill-mention-text）清晰区分，并同步在编辑区、用户气泡底、主背景与侧栏四表面校验 >= 4.5:1 对比度。
+    "file-mention-text": appearanceSettingsStroke(
+      dark ? "#5eead4" : "#0d6e6e",
+      [
+        surfaces["composer-bg"],
+        mixColor(background, foreground, .05),
+        background,
+        side,
+      ],
+      4.5
+    ),
     ...Object.fromEntries(Object.entries({
       occupied: dark ? "#d68abb" : "#9f4f84",
       reply: dark ? "#e6e8ed" : "#626b77",

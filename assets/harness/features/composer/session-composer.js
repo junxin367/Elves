@@ -56,12 +56,15 @@ import { mountComposerScroll, syncComposerMetrics } from "./composer.js";
 import {
   formatSendShortcutLabels, isAppleTouchShortcutPlatform, isOpenableSkillPath, isSideThreadExpired,
   isThreadOwnedElsewhere, isTouchOnlyShortcutEnvironment, normalizeSendShortcut, normalizeSkillFilePath,
-  parsePastedCodexSkills, resolveEffectiveSessionSendMode, resolveSendShortcutAction,
-  resolveTypedGoalPrefix, supportsSessionGoalComposer
+  parsePastedCodexSkills, parsePastedInlineMentionsFromHtml, resolveEffectiveSessionSendMode,
+  resolveSendShortcutAction, resolveTypedGoalPrefix, supportsSessionGoalComposer
 } from "./composer-rules.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
 import { creationInstanceId, creationProject } from "./creation-state.js";
 import { newDraftKey } from "./drafts.js";
+import {
+  MAX_FILE_MENTIONS, normalizeFileMentionPath, parseFileMentionPath
+} from "./file-mentions.js";
 import { mountContextUsageFor, resetComposerMetrics, updateContextUsageFor } from "./metrics.js";
 import { claudePendingSetting, modelForId } from "./model-catalog.js";
 import { currentEffort, currentModelId } from "./model-choice.js";
@@ -72,8 +75,9 @@ import {
 import { changeComposerPermissions, loadInstancePermissionCatalog } from "./permissions.js";
 import { configurePromptEditor } from "./prompt-edit-history.js";
 import {
-  blurPromptForApproval, composerPrompt, focusPromptEditor, focusPromptEnd, getPromptPmView,
-  pastePmCodexSkills, promptPlainText, promptSelection, resizeEditorInput,
+  blurPromptForApproval, composerPrompt, focusPromptEditor, focusPromptEnd,
+  getPromptPmView, insertPmFileMentionAtCaret,
+  pastePmCodexSkills, pastePmInlineMentions, promptPlainText, promptSelection, resizeEditorInput,
   resolvePromptSelectionRange, serializePromptSelectionForClipboard, setPromptSelection,
   skillIdentity, syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
@@ -112,6 +116,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
   const state = {
     selectedSkills: [],
+    selectedFileMentions: [],
     quotedReferences: [],
     selectedGoal: null,
     selectedScheduledAt: null,
@@ -334,6 +339,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   ownershipBanner.append(ownershipIcon, ownershipCopy, ownershipActions);
 
   const skillMenuId = semanticIds ? "skill-menu" : `pane-skill-menu-${pane.id || randomId()}`;
+  const fileMentionMenuId = semanticIds ? "file-mention-menu" : `pane-file-mention-menu-${pane.id || randomId()}`;
   const form = element("form", "composer");
   const composerInput = element("div", "composer-input");
   const composerInputContent = element("div", "composer-input-content");
@@ -347,8 +353,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   prompt.setAttribute("aria-controls", skillMenuId);
   prompt.setAttribute("aria-expanded", "false");
   prompt.dataset.placeholder = capabilities?.promptPlaceholder || "给 Codex 发送消息，输入 / 选择命令或 Skill…";
-  // 用户拍板 OPT-011（第 2 项）：编辑框引用胶囊栏独立挂于输入区顶部，
-  // 与 attachments.js 挂载的 .composer-attachments（80×80 / 40×40 外部上传附件）物理分离，避免混淆与误删。
+  // 用户拍板 OPT-011（第 2 项）及 2026-12-08 方案 B：
+  // 编辑框顶部采用「外部上传图片/文件（.composer-attachments）在上、引用胶囊栏（.composer-context-bar）在下、纯 8px 留白无内部分隔线」，
+  // 两者保持物理分离、清空引用不误删上传附件。同步核对：下方 attachments.root 挂载处与 style.css。
   const quotesBar = element("div", "composer-context-bar");
   quotesBar.hidden = true;
   const draftLineBadge = element("span", "composer-draft-badge");
@@ -442,7 +449,14 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   skillMenu.hidden = true;
   skillMenu.inert = true;
 
-  form.append(composerInput, toolbar, modelMenu, skillMenu);
+  const fileMentionMenu = element("div", "composer-popover ui-menu file-mention-menu");
+  fileMentionMenu.id = fileMentionMenuId;
+  fileMentionMenu.setAttribute("role", "listbox");
+  fileMentionMenu.setAttribute("aria-label", "工作区文件与目录");
+  fileMentionMenu.hidden = true;
+  fileMentionMenu.inert = true;
+
+  form.append(composerInput, toolbar, modelMenu, skillMenu, fileMentionMenu);
 
   const metricsNode = element("span", "composer-metrics");
   metricsNode.tabIndex = 0;
@@ -519,7 +533,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   const attachmentNote = element("small", "attachment-support-note", "");
   if (semanticIds) attachmentNote.id = "attachment-support-note";
   attachmentNote.hidden = true;
-  attachments.root.after(attachmentNote);
+  // 用户拍板（2026-12-08，方案 B）：图片/文件附件固定排在引用胶囊上方，提示行紧贴引用栏下方与正文上方。
+  if (attachments.root) quotesBar.before(attachments.root);
+  quotesBar.after(attachmentNote);
 
   const refs = {
     composerArea,
@@ -538,6 +554,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     modelMenu,
     skillMenu,
     skillMenuId,
+    fileMentionMenu,
+    fileMentionMenuId,
     sendStatus,
     sendBtn,
     ownershipBanner,
@@ -629,7 +647,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
   const dom = {
     form, prompt, addBtn, permissionsBtn, optimizeBtn, contextInfoBtn, fastBtn, modelBtn,
-    modelMenu, skillMenu, skillMenuId, ownershipRetryBtn, ownershipReleaseBtn, queuedArea,
+    modelMenu, skillMenu, skillMenuId, fileMentionMenu, fileMentionMenuId,
+    ownershipRetryBtn, ownershipReleaseBtn, queuedArea,
     scheduledArea, goalArea, pendingArea, approvalArea, metricsNode, claudeUsageBtn, projectSelect
   };
 
@@ -686,6 +705,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     loadScheduledMessages: () => auxController.loadScheduledMessages(),
     onInputReset: () => {
       menuController?.resetSlashSuppression?.();
+      menuController?.resetAtSuppression?.();
       syncQuotesBar();
     },
     onSubmittedCleared: () => {
@@ -708,6 +728,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     lifecycleAbort,
     isDisposed,
     isReadOnly,
+    isPromptReadOnly,
     activeThread,
     activePaneBackend,
     activePaneInstanceId,
@@ -722,12 +743,16 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     activateOptimization: () => sendController.activateOptimization(),
     openSchedulePicker: () => auxController.openSchedulePicker(),
     getScheduleDialog: () => auxController.getScheduleDialog(),
-    fitApprovalArea: () => auxController.fitApprovalArea()
+    fitApprovalArea: () => auxController.fitApprovalArea(),
+    getOpenFilePaths: target => sessionTools?.getOpenFilePaths?.(target) || [],
+    getCachedChanges: target => sessionTools?.getCachedChanges?.(target) || []
   });
 
   configurePromptEditor(prompt, {
     getSelectedSkills: () => state.selectedSkills,
     setSelectedSkills: value => { state.selectedSkills = Array.isArray(value) ? value : []; },
+    getSelectedFileMentions: () => state.selectedFileMentions,
+    setSelectedFileMentions: value => { state.selectedFileMentions = Array.isArray(value) ? value : []; },
     getSelectedGoal: () => state.selectedGoal,
     setSelectedGoal: value => { state.selectedGoal = value || null; },
     getSelectedScheduledAt: () => state.selectedScheduledAt,
@@ -741,6 +766,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       sendController.rememberDraft();
       updateSessionComposer();
       menuController.closeSkillMenu();
+      menuController.closeFileMentionMenu();
     },
     pmHooks: {
       isReadOnly: () => isPromptReadOnly(),
@@ -748,6 +774,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       allowedSkillBackend: () => activePaneBackend(),
       onDocChanged: ({ extracted, isHistoryStep, inputType, composing, syncSource }) => {
         state.selectedSkills = extracted.skills;
+        state.selectedFileMentions = Array.isArray(extracted.fileMentions) ? extracted.fileMentions : [];
         if (!extracted.hasGoal && state.selectedGoal) state.selectedGoal = null;
         // 撤销恢复目标标签时分配新草稿标识，不复活旧请求标识而让迟到回执清空新输入。
         else if (extracted.hasGoal && !state.selectedGoal) state.selectedGoal = randomId();
@@ -757,17 +784,22 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         if (composing) {
           sendController.rememberDraft();
           updateSessionComposer({ followEnd });
-          // 用户要求（UI-006）：中文输入法组合字母时实时显示 / 查询，确认键仍由 ProseMirror 的 IME 保护交给输入法。
+          // 用户要求（UI-006）：中文输入法组合字母时实时显示 / 与 @ 查询，确认键仍由 ProseMirror 的 IME 保护交给输入法。
           menuController.updateSkillMenu();
+          menuController.updateFileMentionMenu();
           return;
         }
         sendController.rememberDraft();
         updateSessionComposer({ followEnd });
         menuController.updateSkillMenu();
+        menuController.updateFileMentionMenu();
         if (capabilities?.warmOnInput === true) warmSessionOnInput();
       },
       onSelectionChanged: () => {
-        if (!disposed) menuController.updateSkillMenu();
+        if (!disposed) {
+          menuController.updateSkillMenu();
+          menuController.updateFileMentionMenu();
+        }
       },
       onKeydown: (_view, event) => handlePromptKeydown(event),
       resolveEnterAction: event => resolveSendShortcutAction(event, {
@@ -785,12 +817,17 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       },
       onCompositionStart: () => {
         menuController.cancelComposedSlashSelection();
+        menuController.cancelComposedAtSelection();
         menuController.updateSkillMenu();
+        menuController.updateFileMentionMenu();
       },
       onCompositionEnd: () => {
         sendController.rememberDraft();
         updateSessionComposer({ followEnd: true });
-        if (!menuController.finishComposedSlashSelection()) menuController.updateSkillMenu();
+        if (!menuController.finishComposedSlashSelection() && !menuController.finishComposedAtSelection()) {
+          menuController.updateSkillMenu();
+          menuController.updateFileMentionMenu();
+        }
       }
     }
   });
@@ -809,7 +846,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   (composerTooltips || setComposerTooltips(installComposerTooltips()));
 
   const composerScroll = capabilities?.composerScroll === true
-    ? mountComposerScroll({ form, prompt, messages: pane.refs?.messages, skillMenu, modelMenu, externalGestureDriver: true })
+    ? mountComposerScroll({ form, prompt, messages: pane.refs?.messages, skillMenu, fileMentionMenu, modelMenu, externalGestureDriver: true })
     : null;
 
   // 同步多行草稿提示徽标（仅在两行紧凑态下存在多行草稿时轻量提示）
@@ -880,6 +917,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (compactComposer) {
       finishCompactExpandTransition({ resize: false });
       menuController.closeSkillMenu();
+      menuController.closeFileMentionMenu();
       composerScroll?.expand?.();
       blurPromptForApproval(prompt);
       resizeEditorInput(prompt);
@@ -1173,6 +1211,67 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (typeof syncMobileQuoteDock === "function") syncMobileQuoteDock(pane);
   }
 
+  function setSelectedFileMentions(value) {
+    state.selectedFileMentions = Array.isArray(value) ? value.map(item => ({ ...item })) : [];
+  }
+
+  function canInsertFileMention() {
+    return !disposed && !isPromptReadOnly() && !prompt.disabled && (isCreating() || !!getThreadId());
+  }
+
+  // 用户选择方案 A：暴露统一工作区文件/目录提及插入入口（供文件树/变更列表右键及外部触发复用），
+  // 经 normalizeFileMentionPath 安全校验 + insertPmFileMentionAtCaret 单事务插入，按需展开审批/折叠输入区与聚焦。
+  function insertFileMention(raw, { focus = true, expandApproval = true, remember = true } = {}) {
+    if (!canInsertFileMention()) {
+      return { ok: false, error: "当前会话暂不可插入文件提及" };
+    }
+    const rawPath = typeof raw === "string" ? raw : raw?.path;
+    const parsed = parseFileMentionPath(rawPath || "");
+    const normalizedPath = normalizeFileMentionPath(parsed.path);
+    if (!normalizedPath) {
+      return { ok: false, error: "文件路径无效，无法插入" };
+    }
+    const isDir = typeof raw === "object" && raw !== null
+      ? Boolean(raw.isDir === true || raw.isDirHint === true || raw.kind === "directory" || raw.kind === "dir" || parsed.isDirHint)
+      : parsed.isDirHint;
+    if (expandApproval && hasActiveApprovalRequests(approvalArea)) {
+      expandComposerForApprovalEditing(approvalArea);
+    }
+    composerScroll?.expand?.();
+    const inserted = typeof insertPmFileMentionAtCaret === "function"
+      ? insertPmFileMentionAtCaret(prompt, { path: normalizedPath, isDir })
+      : null;
+    if (inserted?.limitReached) {
+      return { ok: false, limitReached: true, error: `单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录` };
+    }
+    if (!inserted) {
+      if ((state.selectedFileMentions || []).length >= MAX_FILE_MENTIONS) {
+        return { ok: false, limitReached: true, error: `单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录` };
+      }
+      const sel = promptSelection(prompt);
+      const nextList = [
+        ...(state.selectedFileMentions || []),
+        {
+          path: normalizedPath,
+          name: normalizedPath.split("/").at(-1) || normalizedPath,
+          isDir,
+          unresolved: false,
+          _offset: sel.start
+        }
+      ];
+      state.selectedFileMentions = nextList;
+      writePromptContent(prompt, promptPlainText(prompt), state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt, {
+        fileMentions: nextList
+      });
+    }
+    menuController.closeFileMentionMenu();
+    if (remember) sendController.rememberDraft();
+    updateSessionComposer({ followEnd: true });
+    if (focus) focusAfterQuote({ expandApproval });
+    const baseName = normalizedPath.split("/").at(-1) || normalizedPath;
+    return { ok: true, path: normalizedPath, isDir, baseName };
+  }
+
   function updateSessionComposer({ followEnd = false } = {}) {
     if (disposed) return;
     if (updatingComposer) {
@@ -1315,16 +1414,30 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const typedGoal = resolveTypedGoalPrefix(text, {
       backend,
       backendGoalReady: goalAllowed,
-      selectedSkills: state.selectedSkills,
+      selectedSkills: [...state.selectedSkills, ...(state.selectedFileMentions || [])],
       unsupportedGoalControl: value => antigravityUnsupportedGoalControl(value, { backend })
     });
     // 队列编辑态下不得进入 goalMode；typedGoal 已以 backendGoalReady: goalAllowed 守卫，
     // 当草稿恢复了 state.selectedGoal 但 !goalAllowed 时保持 goalMode === true，与提交侧同步禁用并展示 goalReason / quoteConflictReason。
     const goalMode = !editingQueued && (!!state.selectedGoal || !!typedGoal);
+    const sliceTypedGoal = goalMode && typedGoal && !state.selectedGoal;
+    const effectiveFileMentions = sliceTypedGoal
+      ? (state.selectedFileMentions || []).map(item => ({
+          ...item,
+          _offset: Math.max(0, (item._offset ?? 0) - typedGoal.end)
+        }))
+      : state.selectedFileMentions;
+    const effectiveSkillsForPrompt = sliceTypedGoal
+      ? state.selectedSkills.map(skill => ({
+          ...skill,
+          _offset: Math.max(0, (skill._offset ?? 0) - typedGoal.end)
+        }))
+      : state.selectedSkills;
     const effectivePrompt = composerPrompt(
-      goalMode && typedGoal && !state.selectedGoal ? text.slice(typedGoal.end) : text,
-      state.selectedSkills,
-      goalMode
+      sliceTypedGoal ? text.slice(typedGoal.end) : text,
+      effectiveSkillsForPrompt,
+      goalMode,
+      effectiveFileMentions
     );
     const hasAttachments = attachments.hasAttachments();
     const hasQuotes = Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0;
@@ -1651,7 +1764,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         keepApprovalComposerFocus: keepDraftFocus,
         // 硬离线继续编辑草稿期间（!promptReadOnly && !quotesBarDisabled）保留引用预览与划词工具条，
         // 避免后台 15s 连接探测或 WS 退避重连反复强杀用户正在阅读的离线引用预览。
-        keepQuoteOverlays: keepDraftFocus && !quotesBarDisabled
+        keepQuoteOverlays: keepDraftFocus && !quotesBarDisabled,
+        // 硬离线继续编辑草稿期间保留离线 @ 文件提及菜单，避免后台重连探测误关。
+        keepFileMention: keepDraftFocus && !prompt.disabled && !editingMsg
       });
     }
     menuController.refitMenus();
@@ -1672,12 +1787,14 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       sendController.rememberDraft();
       updateSessionComposer({ followEnd });
       menuController.updateSkillMenu();
+      menuController.updateFileMentionMenu();
       return;
     }
     syncSelectedSkillsFromPrompt(prompt);
     sendController.rememberDraft();
     updateSessionComposer({ followEnd });
     menuController.updateSkillMenu();
+    menuController.updateFileMentionMenu();
   }
 
   form.onsubmit = async event => {
@@ -1693,20 +1810,20 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     }
   };
 
-  let skillClickDown = null;
+  let chipClickDown = null;
   prompt.addEventListener("pointerdown", event => {
     if (event.isPrimary === false || event.button !== 0) {
-      skillClickDown = null;
+      chipClickDown = null;
       return;
     }
-    const chip = event.target?.closest?.(".inline-skill[data-skill-openable=true]");
-    skillClickDown = chip ? { chip, x: event.clientX, y: event.clientY } : null;
+    const chip = event.target?.closest?.(".inline-skill[data-skill-openable=true], .inline-file:not([data-file-mention-unresolved=true])");
+    chipClickDown = chip ? { chip, x: event.clientX, y: event.clientY } : null;
   }, { signal: lifecycleAbort.signal });
 
   prompt.addEventListener("click", event => {
-    const down = skillClickDown;
-    skillClickDown = null;
-    // 禁用态编辑框不响应点击修改定时时间或打开 Skill，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
+    const down = chipClickDown;
+    chipClickDown = null;
+    // 禁用态编辑框不响应点击修改定时时间、打开 Skill 或打开工作区文件，与 style.css 的 not-allowed 光标及 DESIGN.md 第 46 条一致。
     if (event.target?.closest?.(".inline-scheduled") && prompt.getAttribute("aria-disabled") !== "true") {
       if (!connected) {
         notice("连接已中断，恢复连接后可修改定时发送", true);
@@ -1728,6 +1845,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
             ? options.onOpenFile
             : ((path, line) => sessionTools?.openFile?.(path, line));
           menuController.closeSkillMenu();
+          menuController.closeFileMentionMenu();
           if (!hasWorkspace) {
             notice("请先选择项目后再查看 Skill 文件");
           } else {
@@ -1737,7 +1855,35 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         }
       }
     }
+    const fileChip = event.target?.closest?.(".inline-file:not([data-file-mention-unresolved=true])");
+    if (fileChip && prompt.getAttribute("aria-disabled") !== "true") {
+      const moved = down && down.chip === fileChip
+        && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6;
+      const sel = window.getSelection?.();
+      if (!moved && (!sel || sel.isCollapsed)) {
+        const targetPath = normalizeFileMentionPath(fileChip.dataset?.fileMentionPath || "");
+        if (targetPath) {
+          const isDir = fileChip.dataset?.fileMentionDir === "true";
+          const hasWorkspace = Boolean(getThreadId() || (isCreating() && projectSelect?.value));
+          const openFile = typeof options?.onOpenFile === "function"
+            ? options.onOpenFile
+            : ((path, line) => sessionTools?.openFile?.(path, line));
+          menuController.closeSkillMenu();
+          menuController.closeFileMentionMenu();
+          if (!hasWorkspace) {
+            notice("请先选择项目后再查看工作区文件");
+          } else if (isDir) {
+            sessionTools?.open?.("files");
+            notice(`已打开工作区文件树：${targetPath}/`);
+          } else {
+            void openFile(targetPath);
+          }
+          return;
+        }
+      }
+    }
     menuController.updateSkillMenu();
+    menuController.updateFileMentionMenu();
   }, { signal: lifecycleAbort.signal });
 
   function knownSkillsByIdentity(backend = activePaneBackend()) {
@@ -1776,9 +1922,28 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     return true;
   }
 
+  function applyPastedInlineMentions(parsedInline, rangeOverride = null) {
+    if (!parsedInline?.skills?.length && !parsedInline?.fileMentions?.length) return false;
+    const backend = activePaneBackend();
+    const res = pastePmInlineMentions(prompt, parsedInline, knownSkillsByIdentity(backend), {
+      rangeOverride,
+      backend
+    });
+    if (!res?.handled) return false;
+    if (res.skippedOnly) {
+      if (res.skillOverflowed || res.overflowed) notice("最多选择 16 项 Skill", true);
+      else if (res.duplicateCount > 0) notice("已选择该 Skill");
+      return true;
+    }
+    if (res.skillOverflowed) notice("最多选择 16 项 Skill", true);
+    if (res.fileOverflowed) notice(`单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录`, true);
+    return true;
+  }
+
   prompt.onselect = () => {
     if (prompt.editHistory?.composing) return;
     menuController.updateSkillMenu();
+    menuController.updateFileMentionMenu();
   };
   prompt.oninput = event => {
     // 真实浏览器输入统一由 ProseMirror dispatchTransaction -> onDocChanged 在 domObserver 冲刷后单源驱动，
@@ -1790,6 +1955,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   };
   prompt.onblur = event => {
     if (!event.relatedTarget?.closest?.(".skill-menu")) menuController.closeSkillMenu();
+    if (!event.relatedTarget?.closest?.(".file-mention-menu")) menuController.closeFileMentionMenu();
   };
   prompt.handleContextMenuCopy = async ({ snapshot } = {}) => {
     const copyRange = resolvePromptSelectionRange(prompt, snapshot?.pmRange || snapshot?.range, { requireNonCollapsed: true });
@@ -1814,6 +1980,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const beforeSel = promptSelection(prompt, cutRange);
     const beforeValue = promptPlainText(prompt);
     const beforeSkillSig = JSON.stringify(state.selectedSkills.map(s => [skillIdentity(s), s._offset ?? 0]));
+    const beforeFileSig = JSON.stringify((state.selectedFileMentions || []).map(m => [m.path, m.isDir === true, m._offset ?? 0]));
     const cutEpoch = pane.bindingEpoch;
     const cutOwner = getOwnerScope();
     const cutQueued = activeEditingQueued();
@@ -1830,7 +1997,8 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     }
     syncSelectedSkillsFromPrompt(prompt);
     const afterSkillSig = JSON.stringify(state.selectedSkills.map(s => [skillIdentity(s), s._offset ?? 0]));
-    if (promptPlainText(prompt) !== beforeValue || afterSkillSig !== beforeSkillSig) {
+    const afterFileSig = JSON.stringify((state.selectedFileMentions || []).map(m => [m.path, m.isDir === true, m._offset ?? 0]));
+    if (promptPlainText(prompt) !== beforeValue || afterSkillSig !== beforeSkillSig || afterFileSig !== beforeFileSig) {
       return { handled: true };
     }
     focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
@@ -1879,12 +2047,15 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     const targetPmRange = sameContent && pasteRange ? { from: pasteRange.pmFrom, to: pasteRange.pmTo } : null;
     const targetSel = sameContent ? beforeSel : promptSelection(prompt);
     focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
-    if (pasteBackend === "codex") {
-      const parsedSkills = parsePastedCodexSkills({ html: rawHtml, plain: rawText });
-      if (parsedSkills?.skills?.length) {
-        applyPastedCodexSkills(parsedSkills, targetPmRange ? { pmFrom: targetPmRange.from, pmTo: targetPmRange.to } : null);
-        return { handled: true };
-      }
+    const ctxRange = targetPmRange ? { pmFrom: targetPmRange.from, pmTo: targetPmRange.to } : null;
+    const parsedCtxInline = parsePastedInlineMentionsFromHtml(rawHtml, pasteBackend);
+    if (parsedCtxInline && applyPastedInlineMentions(parsedCtxInline, ctxRange)) {
+      return { handled: true };
+    }
+    const parsedCtxSkills = parsePastedCodexSkills({ html: rawHtml, plain: rawText, backend: pasteBackend });
+    if (parsedCtxSkills?.skills?.length) {
+      applyPastedCodexSkills(parsedCtxSkills, ctxRange);
+      return { handled: true };
     }
     if (!rawText) return { handled: true };
     prompt.setRangeText(rawText, targetSel.start, targetSel.end, "end", {
@@ -1906,16 +2077,19 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     }
     attachments.handleLocalPasteShortcut(event);
     if (menuController.handleSlashKeydown(event)) return true;
+    if (menuController.handleAtKeydown?.(event)) return true;
     // 用户要求参考 Codex App：空输入框且无弹出菜单打开时，按上方向键快捷取回最后一条可编辑的排队消息。
     if (capabilities?.queuedEdit === true && event.key === "ArrowUp" && !event.repeat
         && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
-        && !activePopup && skillMenu.hidden !== false && modelMenu.hidden !== false
+        && !activePopup && skillMenu.hidden !== false
+        && (typeof fileMentionMenu === "undefined" || fileMentionMenu?.hidden !== false)
+        && modelMenu.hidden !== false
         && maybeEditLastQueuedMessageFromKeydown(pane)) {
       event.preventDefault();
       return true;
     }
     // 用户拍板（OPT-010，2026-12-08）：按当前发送快捷键模式统一判定发送与防重；
-    // 命中发送键时阻止默认插入空行，仅在当前非停止态且有可发送内容（含正文、内联 Skill 芯片、附件或 OPT-011 引用）或正在队列编辑时执行发送。
+    // 命中发送键时阻止默认插入空行，仅在当前非停止态且有可发送内容（含正文、内联 Skill/文件提及芯片、附件或 OPT-011 引用）或正在队列编辑时执行发送。
     const enterAction = resolveSendShortcutAction(event, {
       mode: currentSendShortcutMode(),
       isComposing: Boolean(prompt.editHistory?.composing),
@@ -1926,7 +2100,13 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (enterAction === "send") {
       event.preventDefault();
       menuController.closeSkillMenu();
-      const effectivePromptText = composerPrompt(promptPlainText(prompt), state.selectedSkills, Boolean(state.selectedGoal));
+      menuController.closeFileMentionMenu?.();
+      const effectivePromptText = composerPrompt(
+        promptPlainText(prompt),
+        state.selectedSkills,
+        Boolean(state.selectedGoal),
+        state.selectedFileMentions || []
+      );
       const editingQueuedNow = Boolean(activeEditingQueued());
       const hasInput = Boolean(
         effectivePromptText
@@ -1972,16 +2152,19 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     // 用户向紧凑态输入框拖入任何文本/Skill 内容时，先将 card 切至 composer-focus 恢复 80px 编辑区，
     // 防止写入后触发 onDocChanged -> syncApprovalDockState 把焦点踢出。
     if (!isPromptReadOnly() && !prompt.disabled) expandComposerForApprovalEditing(approvalArea);
-    // 按当前会话后端路由到统一 Skill 解析与去重/16 上限/目录补全管线，严禁跨后端混入；
+    // 按当前会话后端路由到统一混合解析与去重/16 上限/32 上限/目录补全管线，严禁跨后端混入；
     // 跨后端 HTML 交由 ProseMirror transformPasted + invariantsPlugin 降级为纯文本。
-    const parsedSkills = parsePastedCodexSkills({ html, plain: text, backend: activePaneBackend() });
-    if (!parsedSkills?.skills?.length) return false;
+    const backend = activePaneBackend();
+    const parsedInline = parsePastedInlineMentionsFromHtml(html, backend);
+    const parsedSkills = !parsedInline ? parsePastedCodexSkills({ html, plain: text, backend }) : null;
+    if (!parsedInline && !parsedSkills?.skills?.length) return false;
     event.preventDefault();
     const coords = activeView.posAtCoords({ left: event.clientX, top: event.clientY });
     const dropRange = coords && Number.isInteger(coords.pos)
       ? { pmFrom: coords.pos, pmTo: coords.pos }
       : resolvePromptSelectionRange(prompt);
-    applyPastedCodexSkills(parsedSkills, dropRange);
+    if (parsedInline) applyPastedInlineMentions(parsedInline, dropRange);
+    else if (parsedSkills?.skills?.length) applyPastedCodexSkills(parsedSkills, dropRange);
     // 拖放本身即显式用户编辑手势，跨面板或从外部搜索框拖入时不受旧 focusedPane 门卫拦截
     focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false });
     return true;
@@ -2030,8 +2213,15 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     // Codex 额外支持纯文本 [$name](...SKILL.md) 链接；跨后端粘贴严格降级为纯文本防串味。
     const forcePlainPaste = Date.now() <= plainTextPasteUntil;
     plainTextPasteUntil = 0;
+    const pasteBackend = activePaneBackend();
+    const parsedInline = !forcePlainPaste
+      ? parsePastedInlineMentionsFromHtml(html, pasteBackend)
+      : null;
+    if (parsedInline && applyPastedInlineMentions(parsedInline, pastePmRange)) {
+      return true;
+    }
     const parsedSkills = !forcePlainPaste
-      ? parsePastedCodexSkills({ html, plain: text, backend: activePaneBackend() })
+      ? parsePastedCodexSkills({ html, plain: text, backend: pasteBackend })
       : null;
     if (parsedSkills?.skills?.length) {
       applyPastedCodexSkills(parsedSkills, pastePmRange);
@@ -2070,6 +2260,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     removeQuote,
     clearQuotes,
     setQuotes,
+    canInsertFileMention,
+    insertFileMention,
+    setSelectedFileMentions,
     focusAfterQuote,
     renderQueueArea: () => auxController.renderQueueArea(),
     renderGoalStatus: () => auxController.renderGoalStatus(),
@@ -2082,6 +2275,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     },
     closeModelMenu: () => menuController.closeModelMenu(),
     closeSkillMenu: () => menuController.closeSkillMenu(),
+    closeFileMentionMenu: () => menuController.closeFileMentionMenu(),
     refitMenus: () => menuController.refitMenus(),
     fitApprovalArea: () => auxController.fitApprovalArea(),
     cancelOptimization: () => sendController.cancelPendingOptimization(),
@@ -2095,6 +2289,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     resetMetrics: () => auxController.resetMetrics(),
     onRebind: options => {
       menuController.resetSlashSuppression();
+      menuController.resetAtSuppression();
       menuController.closeMenus();
       resetApprovalPanelState(approvalArea, { notify: true });
       sendController.onRebind(options);
@@ -2151,6 +2346,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       }
       // 通过 overlay-coordinator 按 ownerPaneId 精准关闭当前面板归属浮层（含引用预览），绝不跨面板误关主面板预览。
       menuController.closeOwnedOverlays("owner-hidden");
+      auxController.cancelOwnedQueueDrag?.();
       auxController.resetMetrics();
     },
     onVisible: () => {

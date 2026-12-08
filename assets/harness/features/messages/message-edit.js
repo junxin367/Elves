@@ -20,6 +20,7 @@ import { rememberDraft } from "../composer/drafts.js";
 import {
   isAppleTouchShortcutPlatform, isTouchOnlyShortcutEnvironment, normalizeSendShortcut, resolveSendShortcutAction
 } from "../composer/composer-rules.js";
+import { isMentionOwnedByInlineFileMentions } from "../composer/file-mentions.js";
 import { currentModelId } from "../composer/model-choice.js";
 import { focusPromptEditor, promptPlainText, resizeEditorInput, writePromptContent } from "../composer/prompt-editor.js";
 import { sharedSettingsState } from "../settings/shared-state.js";
@@ -582,11 +583,15 @@ export function beginMessageEdit(threadId, item) {
     || antigravityThreadId(threadId) || claudeThreadId(threadId);
   const isQuoteOwnedMention = part => Boolean(
     part?.type === "mention"
-    && Array.isArray(item.quotedReferences) && item.quotedReferences.length
-    && typeof isMentionOwnedByWorkspaceQuotes === "function"
-    && isMentionOwnedByWorkspaceQuotes(part.path || "", item.quotedReferences, thread?.cwd || "")
+    && (
+      (Array.isArray(item.quotedReferences) && item.quotedReferences.length
+        && typeof isMentionOwnedByWorkspaceQuotes === "function"
+        && isMentionOwnedByWorkspaceQuotes(part.path || "", item.quotedReferences, thread?.cwd || ""))
+      || (typeof isMentionOwnedByInlineFileMentions === "function"
+        && isMentionOwnedByInlineFileMentions(part.path || "", text, thread?.cwd || ""))
+    )
   );
-  // 剔除归属于原 workspaceFile 引用的原生 mention，防止行内编辑删除该引用重发后确认帧闪现已删工作区文件的幽灵附件芯片。
+  // 剔除归属于原 workspaceFile 引用及正文行内 `@path` 提及的原生 mention，防止行内编辑删除该引用或 `@path` 重发后确认帧闪现幽灵附件芯片。
   const preservedContent = Array.isArray(item.content)
     ? item.content.filter(part => part && part.type !== "text" && !isQuoteOwnedMention(part)) : [];
   const preservedFileAttachments = Array.isArray(item.fileAttachments)
@@ -949,7 +954,7 @@ async function submitMessageEdit() {
       const currentPromptText = promptEl
         ? (typeof promptPlainText === "function" ? promptPlainText(promptEl) : String(promptEl.value ?? promptEl.textContent ?? ""))
         : "";
-      const hasInlineToken = Boolean(promptEl?.querySelector?.(".inline-skill, .inline-goal, .inline-scheduled"));
+      const hasInlineToken = Boolean(promptEl?.querySelector?.(".inline-skill, .inline-file, .inline-goal, .inline-scheduled"));
       const hasMainQuotes = Array.isArray(mainComposer?.state?.quotedReferences) && mainComposer.state.quotedReferences.length > 0;
       if (version === mainState.selectionVersion && mainState.selectedId === edit.threadId
           && (preserved.trim() || preservedQuotes.length) && promptEl && !currentPromptText.trim() && !hasInlineToken && !hasMainQuotes

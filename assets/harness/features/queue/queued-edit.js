@@ -13,6 +13,7 @@ import { beginReceiptActivity, captureReceiptOwner, receiptActivityForThread, re
 import { receiptForPayload } from "../conversation/receipt-registry.js";
 import { randomId } from "../../core/util.js";
 import { restoreDraft, restoreQueuedMessageEdit } from "../composer/draft-restore.js";
+import { sameFileMentionsList } from "../composer/file-mentions.js";
 import { composerInputContent, queuedMessageInputDraft } from "../composer/input-content.js";
 import {
   inputDraftEmpty, persistQueuedEditDraft, persistQueuedEdits, recoveryGeneration, rememberDraft,
@@ -85,11 +86,11 @@ export function restoreUnfinishedQueuedMessageEdit(pane = null) {
         const node = {
           threadId, editId: item.editId, deviceId: session.device.id, state: "editing",
           message: { id: item.messageId }, originalText: initialText, text: initialText,
-          initialText, initialSkills: [], initialAttachmentKeys: [], initialQuotes: [],
+          initialText, initialSkills: [], initialFileMentions: [], initialAttachmentKeys: [], initialQuotes: [],
           attachments: [], quotes: [], originalImageSources: [], imageRemoval: false,
           backup: baseBackup, previousEdit: null,
           model: tail.model || "", effort: tail.effort || "", modelChoiceVersion: tail.modelChoiceVersion,
-          skills: [], completeInput: false
+          skills: [], fileMentions: [], completeInput: false
         };
         tail.previousEdit = node;
         tail = node;
@@ -118,10 +119,12 @@ export function restoreUnfinishedQueuedMessageEdit(pane = null) {
   }
   const currentDraft = isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft();
   const isBackupDraft = local && JSON.stringify({
-    text: currentDraft.text, skills: currentDraft.skills, attachments: currentDraft.attachments,
+    text: currentDraft.text, skills: currentDraft.skills, fileMentions: currentDraft.fileMentions || [],
+    attachments: currentDraft.attachments,
     quotes: currentDraft.quotes || [], goalMode: currentDraft.goalMode
   }) === JSON.stringify({
     text: local.backup?.text || "", skills: local.backup?.skills || [],
+    fileMentions: local.backup?.fileMentions || [],
     attachments: local.backup?.attachments || [], quotes: local.backup?.quotes || [],
     goalMode: local.backup?.goalMode || null
   });
@@ -151,13 +154,13 @@ export function restoreUnfinishedQueuedMessageEdit(pane = null) {
     const node = {
       threadId, editId: item.editId, deviceId: session.device.id, state: "editing",
       message: { id: item.messageId }, originalText: initialText, text: initialText,
-      initialText, initialSkills: [], initialAttachmentKeys: [], initialQuotes: [],
+      initialText, initialSkills: [], initialFileMentions: [], initialAttachmentKeys: [], initialQuotes: [],
       attachments: [], quotes: [], originalImageSources: [], imageRemoval: false,
-      backup: head ? { text: head.text, skills: [], attachments: [], quotes: [], goalMode: null } : baseBackup,
+      backup: head ? { text: head.text, skills: [], fileMentions: [], attachments: [], quotes: [], goalMode: null } : baseBackup,
       previousEdit: head,
       model: composerState?.selectedModel || "", effort: composerState?.selectedEffort || "",
       modelChoiceVersion: composerState?.modelChoiceVersion ?? 0,
-      skills: [], completeInput: false
+      skills: [], fileMentions: [], completeInput: false
     };
     head = node;
   }
@@ -229,7 +232,7 @@ async function hydrateQueuedMessageEdit(edit, message, pane = null) {
     // 本地已有修改时只补附件能力，不能以服务端原文覆盖用户刚写的内容；
     // 严格剥离 quotes，避免 Object.assign 绕过下方 !edit.quotesHydrated 守卫复活用户已删或改动的引用。
     const originalDraft = queuedMessageInputDraft(message);
-    if (completeMode && !(edit.skills || []).length) {
+    if (completeMode && !(edit.skills || []).length && !(edit.fileMentions || []).length) {
       const recovered = edit.text === edit.originalText
         ? originalDraft
         : queuedMessageInputDraft({ ...message, text: edit.text, context: { ...message.context, composerDraft: null } });
@@ -243,6 +246,10 @@ async function hydrateQueuedMessageEdit(edit, message, pane = null) {
     edit.initialSkills = (originalDraft.skills || []).map(skill => ({
       ...skill,
       _offset: Math.min(originalDraft.text.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
+    })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0));
+    edit.initialFileMentions = (originalDraft.fileMentions || []).map(item => ({
+      ...item,
+      _offset: Math.min(originalDraft.text.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0))
     })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0));
     edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(attachments) : [];
     edit.initialQuotes = Array.isArray(originalDraft.quotes) ? originalDraft.quotes.map(entry => ({ ...entry })) : [];
@@ -360,7 +367,7 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
   // 压栈时不再把 priorEdit 的完整附件/Skill 重复复制到 backup，避免嵌套链导致 sessionStorage O(N^2) 膨胀；
   // starting 态回显由 restoreQueuedMessageEdit 直接读取 previousEdit。
   const backup = priorEdit
-    ? { text: priorEdit.text, skills: [], attachments: [], quotes: [], goalMode: null }
+    ? { text: priorEdit.text, skills: [], fileMentions: [], attachments: [], quotes: [], goalMode: null }
     : (isSide ? pane.composer?.draftSnapshot?.() : snapshotDraft());
   const composerState = isSide ? pane.composer?.state : readMainComposerState();
   const edit = {
@@ -371,6 +378,10 @@ export async function beginQueuedMessageEdit(threadId, message, pane = null) {
     initialSkills: (initialDraft.skills || []).map(skill => ({
       ...skill,
       _offset: Math.min(initialDraft.text.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
+    })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0)),
+    initialFileMentions: (initialDraft.fileMentions || []).map(item => ({
+      ...item,
+      _offset: Math.min(initialDraft.text.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0))
     })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0)),
     initialAttachmentKeys: typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(attachments) : [],
     initialQuotes: (initialDraft.quotes || []).map(entry => ({ ...entry })),
@@ -574,6 +585,9 @@ export function completeQueuedEditAction(action, payload, result, readVersion, p
       if (promptEl) promptEl.value = edit.text;
       setSelectedSkills((edit.skills || []).map(skill => ({ ...skill }))); setSelectedGoal(null);
       setSelectedScheduledAt(null);
+      if (typeof getMainPaneComposer === "function") {
+        getMainPaneComposer()?.setSelectedFileMentions?.((edit.fileMentions || []).map(item => ({ ...item })));
+      }
       // 仅首次从普通草稿进入队列编辑且期间未更改模型时清空局部模型选择；连续切换编辑 B 不得清空用户在 A 期间新选的模型。
       if (!edit.previousEdit && (edit.modelChoiceVersion == null || edit.modelChoiceVersion === readMainComposerState().modelChoiceVersion))
         setSelectedModel(setSelectedEffort(""));
@@ -583,11 +597,12 @@ export function completeQueuedEditAction(action, payload, result, readVersion, p
         getMainPaneComposer()?.setQuotes?.(edit.quotes || [], { remember: false });
       }
       renderSelectedSkills(null, { resetHistory: true });
-      // 先完成 DOM 与附件组件规范化再采集基线，确保逆序多 Skill 或组件过滤后的附件与 snapshotDraft 完全一致。
+      // 先完成 DOM 与附件组件规范化再采集基线，确保逆序多 Skill / 文件提及或组件过滤后的附件与 snapshotDraft 完全一致。
       const baseline = typeof snapshotDraft === "function" ? snapshotDraft() : null;
       if (baseline) {
         edit.initialText = baseline.text;
         edit.initialSkills = (baseline.skills || []).map(skill => ({ ...skill }));
+        edit.initialFileMentions = (baseline.fileMentions || []).map(item => ({ ...item }));
         edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function"
           ? queuedEditAttachmentKeys(baseline.attachments) : [];
         edit.initialQuotes = (baseline.quotes || []).map(entry => ({ ...entry }));
@@ -597,6 +612,10 @@ export function completeQueuedEditAction(action, payload, result, readVersion, p
           ...skill,
           _offset: Math.min(edit.text.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
         })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0));
+        edit.initialFileMentions = (edit.fileMentions || []).map(item => ({
+          ...item,
+          _offset: Math.min(edit.text.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0))
+        })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0));
         edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(edit.attachments) : [];
         edit.initialQuotes = (edit.quotes || []).map(entry => ({ ...entry }));
       }
@@ -604,14 +623,19 @@ export function completeQueuedEditAction(action, payload, result, readVersion, p
       const composer = matchedSide.composer;
       const promptEl = composer.refs.prompt;
       const nextSkills = (edit.skills || []).map(skill => ({ ...skill }));
+      const nextFileMentions = (edit.fileMentions || []).map(item => ({ ...item }));
       composer.state.selectedSkills = nextSkills;
+      composer.state.selectedFileMentions = nextFileMentions;
       composer.state.selectedGoal = null;
       composer.state.selectedScheduledAt = null;
       if (!edit.previousEdit && (edit.modelChoiceVersion == null || edit.modelChoiceVersion === composer.state.modelChoiceVersion)) {
         composer.state.selectedModel = "";
         composer.state.selectedEffort = "";
       }
-      writePromptContent(promptEl, edit.text || "", nextSkills, false, null, { resetHistory: true });
+      writePromptContent(promptEl, edit.text || "", nextSkills, false, null, {
+        fileMentions: nextFileMentions,
+        resetHistory: true
+      });
       composer.attachments?.setAttachments?.(edit.attachments || [],
         { readOnly: edit.imageEditing !== true, removableRemote: edit.imageRemoval === true });
       composer.setQuotes?.(edit.quotes || [], { remember: false });
@@ -621,6 +645,7 @@ export function completeQueuedEditAction(action, payload, result, readVersion, p
       if (baseline) {
         edit.initialText = baseline.text;
         edit.initialSkills = (baseline.skills || []).map(skill => ({ ...skill }));
+        edit.initialFileMentions = (baseline.fileMentions || []).map(item => ({ ...item }));
         edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function"
           ? queuedEditAttachmentKeys(baseline.attachments) : [];
         edit.initialQuotes = (baseline.quotes || []).map(entry => ({ ...entry }));
@@ -630,6 +655,10 @@ export function completeQueuedEditAction(action, payload, result, readVersion, p
       edit.initialSkills = (edit.skills || []).map(skill => ({
         ...skill,
         _offset: Math.min(edit.text.length, Math.max(0, Number.isFinite(skill._offset) ? skill._offset : 0))
+      })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0));
+      edit.initialFileMentions = (edit.fileMentions || []).map(item => ({
+        ...item,
+        _offset: Math.min(edit.text.length, Math.max(0, Number.isFinite(item._offset) ? item._offset : 0))
       })).sort((left, right) => (left._offset ?? 0) - (right._offset ?? 0));
       edit.initialAttachmentKeys = typeof queuedEditAttachmentKeys === "function" ? queuedEditAttachmentKeys(edit.attachments) : [];
       edit.initialQuotes = (edit.quotes || []).map(entry => ({ ...entry }));
@@ -761,17 +790,31 @@ export async function submitQueuedMessageEdit(pane = null) {
 }
 function sameQueuedSkills(left = [], right = []) {
   if (left.length !== right.length) return false;
+  const validOrder = value => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+  const bothHaveOrder = left.every(skill => validOrder(skill?._order) != null)
+    && right.every(skill => validOrder(skill?._order) != null);
   const order = list => list.map(skill => ({
-    name: skill?.name || "", path: skill?.path || "", offset: Number.isFinite(skill?._offset) ? skill._offset : 0
-  })).sort((a, b) => a.offset - b.offset || a.name.localeCompare(b.name) || a.path.localeCompare(b.path));
+    name: skill?.name || "",
+    path: skill?.path || "",
+    offset: Number.isFinite(skill?._offset) ? skill._offset : 0,
+    order: bothHaveOrder ? validOrder(skill?._order) : null
+  })).sort((a, b) => a.offset - b.offset
+    || (bothHaveOrder ? a.order - b.order : 0)
+    || a.name.localeCompare(b.name)
+    || a.path.localeCompare(b.path));
   const a = order(left), b = order(right);
-  return a.every((skill, index) => skill.name === b[index].name && skill.path === b[index].path && skill.offset === b[index].offset);
+  return a.every((skill, index) => skill.name === b[index].name
+    && skill.path === b[index].path
+    && skill.offset === b[index].offset
+    && (!bothHaveOrder || skill.order === b[index].order));
 }
 function queuedEditUnmodified(edit, draft) {
   const initialText = typeof edit.initialText === "string" ? edit.initialText : edit.originalText;
   if (draft.text !== initialText) return false;
   const initialSkills = Array.isArray(edit.initialSkills) ? edit.initialSkills : [];
   if (!sameQueuedSkills(draft.skills || [], initialSkills)) return false;
+  const initialFileMentions = Array.isArray(edit.initialFileMentions) ? edit.initialFileMentions : [];
+  if (!sameFileMentionsList(draft.fileMentions || [], initialFileMentions)) return false;
   if (Array.isArray(edit.initialAttachmentKeys)) {
     const currentKeys = queuedEditAttachmentKeys(draft.attachments || []);
     if (currentKeys.length !== edit.initialAttachmentKeys.length

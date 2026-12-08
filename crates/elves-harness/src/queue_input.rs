@@ -3,6 +3,9 @@ use serde_json::{Value, json};
 
 use super::ApiError;
 
+/// 用户选择方案 A：草稿中行内 `@` 工作区文件/目录提及上限，与后端行内提取上限保持一致。
+pub(crate) const MAX_FILE_MENTIONS: usize = 32;
+
 pub(crate) fn prompt(payload: &Value) -> &Value {
     payload.get("inputPrompt").unwrap_or(&payload["prompt"])
 }
@@ -106,6 +109,13 @@ pub(crate) fn operation_fingerprint(action: &str, payload: &Value) -> String {
         .unwrap_or_else(|| fingerprint(action, payload))
 }
 
+const MAX_DRAFT_ORDER: u64 = 100_000;
+
+fn has_valid_optional_order(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("_order")
+        .is_none_or(|value| value.as_u64().is_some_and(|n| n <= MAX_DRAFT_ORDER))
+}
+
 pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
     if let Some(skills) = payload.get("skills") {
         let Some(skills) = skills.as_array().filter(|skills| skills.len() <= 16) else {
@@ -131,13 +141,14 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
             .as_object()
             .is_none_or(|o| {
                 o.keys()
-                    .any(|k| !["text", "skills", "quotes"].contains(&k.as_str()))
+                    .any(|k| !["text", "skills", "quotes", "fileMentions"].contains(&k.as_str()))
             })
             || draft["text"].as_str().is_none_or(|s| s.len() > 128 * 1024)
             || draft["skills"].as_array().is_none_or(|skills| {
                 skills.len() > 16
                     || skills.iter().any(|s| {
-                        s["_offset"].as_u64().is_none_or(|n| n > 128 * 1024)
+                        s.as_object().is_none_or(|obj| !has_valid_optional_order(obj))
+                            || s["_offset"].as_u64().is_none_or(|n| n > 128 * 1024)
                             || s["name"]
                                 .as_str()
                                 .is_none_or(|s| s.is_empty() || s.len() > 256)
@@ -148,6 +159,49 @@ pub(crate) fn validate_draft(payload: &Value) -> Result<(), ApiError> {
             })
         {
             return Err(ApiError::new(400, "输入草稿格式无效"));
+        }
+        // 用户选择方案 A：草稿允许携带可选的 fileMentions（行内 @ 工作区文件/目录提及元数据），
+        // 严格白名单校验 4 个必需字段及可选 `_order` 与工作区相对路径安全边界，不合法统一返回 400。
+        if let Some(file_mentions) = draft.get("fileMentions") {
+            let Some(mentions) = file_mentions
+                .as_array()
+                .filter(|items| items.len() <= MAX_FILE_MENTIONS)
+            else {
+                return Err(ApiError::new(400, "输入草稿格式无效"));
+            };
+            for item in mentions {
+                let Some(obj) = item.as_object() else {
+                    return Err(ApiError::new(400, "输入草稿格式无效"));
+                };
+                if obj
+                    .keys()
+                    .any(|k| !["path", "name", "isDir", "_offset", "_order"].contains(&k.as_str()))
+                {
+                    return Err(ApiError::new(400, "输入草稿格式无效"));
+                }
+                let path_ok = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|p| crate::quote_refs::validate_workspace_relative_path(p).is_ok());
+                let name_ok = obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|n| {
+                        !n.is_empty()
+                            && n.chars().count() <= 256
+                            && !n.chars().any(|c| c.is_control() || c == '\u{7f}' || c == '\u{200b}')
+                    });
+                let is_dir_ok = obj.get("isDir").is_some_and(Value::is_boolean);
+                let offset_ok = obj
+                    .get("_offset")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n <= 128 * 1024);
+                let order_ok = has_valid_optional_order(obj);
+                if !(path_ok && name_ok && is_dir_ok && offset_ok && order_ok) {
+                    return Err(ApiError::new(400, "输入草稿格式无效"));
+                }
+            }
         }
         if let Some(quotes) = draft.get("quotes") {
             crate::quote_refs::validate_draft_quotes(quotes)?;
@@ -284,4 +338,89 @@ pub(crate) fn edit_content(
         }
     }
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_draft_accepts_and_rejects_file_mentions_boundaries() {
+        // 缺省 fileMentions 与空数组均放行
+        assert!(validate_draft(&json!({
+            "composerDraft": { "text": "hello", "skills": [] }
+        }))
+        .is_ok());
+        assert!(validate_draft(&json!({
+            "composerDraft": { "text": "hello", "skills": [], "fileMentions": [] }
+        }))
+        .is_ok());
+
+        // 合法 fileMentions（文件与目录，含边界 _offset = 128*1024 与 32 项上限）
+        let max_items: Vec<Value> = (0..MAX_FILE_MENTIONS)
+            .map(|i| {
+                json!({
+                    "path": format!("src/f{i}.rs"),
+                    "name": format!("f{i}.rs"),
+                    "isDir": i % 2 == 0,
+                    "_offset": if i == 0 { 128 * 1024 } else { i as u64 }
+                })
+            })
+            .collect();
+        assert!(validate_draft(&json!({
+            "composerDraft": {
+                "text": "@src/f0.rs",
+                "skills": [],
+                "fileMentions": max_items
+            }
+        }))
+        .is_ok());
+
+        // 可选 `_order` 放行合法非负整数（0..=100_000）且向后兼容无 `_order` 旧草稿
+        assert!(validate_draft(&json!({
+            "composerDraft": {
+                "text": "@src/f0.rs $my-skill",
+                "skills": [{"name": "my-skill", "path": "skills/my-skill/SKILL.md", "_offset": 11, "_order": 1}],
+                "fileMentions": [
+                    {"path": "src/f0.rs", "name": "f0.rs", "isDir": false, "_offset": 0, "_order": 0},
+                    {"path": "src", "name": "src", "isDir": true, "_offset": 0, "_order": MAX_DRAFT_ORDER}
+                ]
+            }
+        }))
+        .is_ok());
+
+        // 各类非法边界统一返回 400 "输入草稿格式无效"
+        let over_limit: Vec<Value> = (0..=MAX_FILE_MENTIONS)
+            .map(|i| json!({"path": format!("src/f{i}.rs"), "name": format!("f{i}.rs"), "isDir": false, "_offset": 0}))
+            .collect();
+        let long_name = "a".repeat(257);
+        let invalid_cases = [
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": "not-array"}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": over_limit}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "../secret", "name": "secret", "isDir": false, "_offset": 0}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": ".git/config", "name": "config", "isDir": false, "_offset": 0}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "/etc/passwd", "name": "passwd", "isDir": false, "_offset": 0}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "", "name": "a", "isDir": false, "_offset": 0}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "", "isDir": false, "_offset": 0}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": long_name, "isDir": false, "_offset": 0}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a\nb.rs", "isDir": false, "_offset": 0}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a.rs", "isDir": "false", "_offset": 0}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a.rs", "isDir": false, "_offset": 128 * 1024 + 1}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a.rs", "isDir": false, "_offset": -1}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a.rs", "isDir": false, "_offset": 0, "_order": -1}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a.rs", "isDir": false, "_offset": 0, "_order": MAX_DRAFT_ORDER + 1}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a.rs", "isDir": false, "_offset": 0, "_order": "0"}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a.rs", "isDir": false, "_offset": 0, "_order": 1.5}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a.rs", "isDir": false, "_offset": 0, "_order": null}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [{"name": "s", "path": "skills/s/SKILL.md", "_offset": 0, "_order": -1}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [{"name": "s", "path": "skills/s/SKILL.md", "_offset": 0, "_order": MAX_DRAFT_ORDER + 1}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a.rs", "isDir": false, "_offset": 0, "extra": 1}]}}),
+            json!({"composerDraft": {"text": "x", "skills": [], "fileMentions": [{"path": "src/a.rs", "name": "a.rs", "_offset": 0}]}}),
+        ];
+        for bad in invalid_cases {
+            let err = validate_draft(&bad).expect_err(&format!("应拒绝非法草稿: {bad}"));
+            assert_eq!(err.code, 400);
+            assert_eq!(err.message, "输入草稿格式无效");
+        }
+    }
 }

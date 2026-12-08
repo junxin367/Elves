@@ -939,7 +939,7 @@ function closeLocalFileMenu() {
 }
 
 function showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename }) {
-  const reference = localFileReference(link.dataset.localFilePath, true, allowFilename, { decode: false });
+  const reference = resolveLocalFileLinkReference(link, link.dataset.localFilePath, allowFilename);
   if (!reference) return;
   closeLocalFileMenu();
   const path = reference.path;
@@ -949,7 +949,7 @@ function showLocalFileMenu(link, position, { openFile, openBrowser, getMenuOptio
   // 本机含“在 File Explorer 打开”自然撑开容纳，远程端仅 3 项不再被 240px 下限空拉；打开方式子菜单沿用 178px。
   link.popupWidth = 112;
   link.popupAutoWidth = true;
-  const label = link.querySelector(".message-file-label")?.textContent.trim();
+  const label = (link.querySelector(".message-file-label") || link.querySelector(".inline-file-name"))?.textContent.trim();
   link.setAttribute("aria-label", `文件引用操作：${label ? `${label}（${path}）` : path}`);
   // 正文菜单由所属会话提供文件操作，支持异步探测文件能力后再展开（不闪现不适用项）；文件预览页保留原操作。
   if (typeof openContextMenu === "function") {
@@ -975,9 +975,35 @@ export function bindLocalFileReferences(root, options = {}) {
   }
 }
 
+// 行内 `@path` 提及工作区相对路径校验（与 markdown-renderer.js / file-mentions.js 保持同一安全口径）：
+// 允许根目录单文件名（如 README.md、package.json）及工作区相对目录，严格拦截绝对路径、盘符、冒号、.. 与 .git。
+function normalizeFileMentionRelativePath(raw) {
+  const value = String(raw ?? "");
+  if (!value || value.length > 1024) return "";
+  if (/[\u0000-\u001f\u007f\u200b]/u.test(value) || /^\s|\s$/u.test(value)) return "";
+  if (value.startsWith("/") || value.startsWith("\\") || value.includes(":")) return "";
+  const parts = [];
+  for (const segment of value.replaceAll("\\", "/").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) return "";
+    parts.push(segment);
+  }
+  return parts.join("/");
+}
+
+function resolveLocalFileLinkReference(link, rawPath, allowFilename) {
+  // 已发送气泡行内 `@path` 芯片（.message-file-mention）支持工作区根单文件名，普通正文文件链接维持原 allowFilename 边界。
+  if (link?.classList?.contains?.("message-file-mention")) {
+    const norm = normalizeFileMentionRelativePath(rawPath);
+    if (!norm) return null;
+    return { path: norm, name: norm.split("/").at(-1) || norm, line: null };
+  }
+  return localFileReference(rawPath, true, allowFilename, { decode: false });
+}
+
 function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOptions, openContextMenu, allowFilename = false } = {}) {
   // 同时拦住缓存或其他渲染入口留下的纯文件名，不能只依赖 Markdown 新渲染结果。
-  if (!link || !localFileReference(link.dataset?.localFilePath, true, allowFilename, { decode: false })) return false;
+  if (!link || !resolveLocalFileLinkReference(link, link.dataset?.localFilePath, allowFilename)) return false;
   if (link.dataset.localFileMenuBound === "true") return false;
   link.dataset.localFileMenuBound = "true";
   // 正文使用现有文档图标，清洗后再插入；文件预览文档内的链接沿用原样式。
@@ -1067,7 +1093,7 @@ function bindSingleLocalFileReference(link, { openFile, openBrowser, getMenuOpti
     }
     event.preventDefault();
     event.stopImmediatePropagation();
-    const reference = localFileReference(link.dataset.localFilePath, true, allowFilename, { decode: false });
+    const reference = resolveLocalFileLinkReference(link, link.dataset.localFilePath, allowFilename);
     if (!reference) return;
     closeLocalFileMenu();
     const line = Number(link.dataset.localFileLine) || reference.line || null;
@@ -1124,14 +1150,70 @@ window.addEventListener("wheel", event => {
 // 用户确认方案 A（结合原存在性校验）：将待校验的正文隐式文件引用节点按服务端存在性结果原位定态。
 // 存在则原位升级为可点击文件链接并保留原完整路径文本与行内/代码排版（不缩短为基名，避免 2 行变 1 行闪烁）；
 // 不存在则彻底剥离待校验标记恢复纯文本或普通行内代码。
-export function settlePendingFileReference(element, exists, options = {}) {
+export function settlePendingFileReference(element, verdictOrExists, options = {}) {
   const attached = element?.isConnected || (options?.allowDetached === true && !!element?.parentNode);
   if (!attached || !element.hasAttribute?.("data-pending-file-path")) return false;
+  const hasVerdictObj = verdictOrExists !== null && typeof verdictOrExists === "object";
+  const exists = hasVerdictObj ? verdictOrExists.exists : verdictOrExists;
   if (typeof exists !== "boolean") return false;
+  const resolvedKind = hasVerdictObj && (verdictOrExists.kind === "directory" || verdictOrExists.kind === "file")
+    ? verdictOrExists.kind
+    : null;
   const rawPath = element.dataset?.pendingFilePath || "";
+  // 用户拍板方案 A1（2026-12-08）：已发送气泡内行内 `@path` 待定节点按存在性原位定态；
+  // 存在则原位升级为可点击 <a> 并按真实 kind 校正目录/文件属性，不存在则切入温和灰字删除线降级态。
+  if (element.dataset?.pendingFileMention === "true") {
+    const normPath = normalizeFileMentionRelativePath(element.dataset?.fileMentionPath || rawPath);
+    const isDir = resolvedKind
+      ? resolvedKind === "directory"
+      : element.dataset?.fileMentionDir === "true";
+    const displayPath = normPath ? (isDir ? `${normPath}/` : normPath) : rawPath;
+    if (exists && normPath) {
+      const link = document.createElement("a");
+      link.className = "inline-file message-file-mention";
+      link.href = "#project-file";
+      link.dataset.elvesFileMention = "1";
+      link.dataset.fileMentionPath = normPath;
+      link.dataset.fileMentionDir = isDir ? "true" : "false";
+      link.dataset.localFilePath = normPath;
+      link.title = displayPath;
+      if (element.firstChild) {
+        while (element.firstChild) link.append(element.firstChild);
+      } else if (Array.isArray(element.children) && element.children.length) {
+        for (const child of [...element.children]) link.append(child);
+      }
+      if (!link.querySelector?.(".inline-file-name")) {
+        const nameEl = document.createElement("span");
+        nameEl.className = "inline-file-name";
+        const fallbackName = (element.textContent || "").trim() || `${normPath.split("/").at(-1) || normPath}${isDir ? "/" : ""}`;
+        nameEl.textContent = fallbackName;
+        link.append(nameEl);
+      }
+      element.replaceWith(link);
+      bindSingleLocalFileReference(link, options);
+      return true;
+    }
+    element.classList?.remove?.("pending-file-mention");
+    element.removeAttribute?.("data-pending-file-path");
+    element.removeAttribute?.("data-pending-file-mention");
+    if (element.dataset) {
+      element.dataset.fileMentionUnresolved = "true";
+      if (resolvedKind) element.dataset.fileMentionDir = isDir ? "true" : "false";
+    } else {
+      element.setAttribute?.("data-file-mention-unresolved", "true");
+      if (resolvedKind) element.setAttribute?.("data-file-mention-dir", isDir ? "true" : "false");
+    }
+    element.title = `文件当前不存在于工作区：${displayPath}`;
+    if (typeof options?.onUnresolvedFileMention === "function") {
+      options.onUnresolvedFileMention(element, displayPath);
+    }
+    return true;
+  }
   const rawLine = Number(element.dataset?.pendingFileLine) || null;
   const reference = localFileReference(rawPath, true, false, { decode: false });
-  if (exists && reference) {
+  // 普通正文隐式文件路径绝不把目录当文件链接升级，防止 `"src"` 类目录名误变可点击文件。
+  const ordinaryExists = exists && resolvedKind !== "directory";
+  if (ordinaryExists && reference) {
     const isCode = element.tagName === "CODE";
     const link = document.createElement("a");
     link.className = `local-file-reference message-file-reference message-file-reference--implicit${isCode ? " message-file-reference--code" : ""}`;

@@ -326,6 +326,15 @@ test("[OPT-011 单元测试] queueMessageDisplayPrompt 还原技能芯片 & anti
   assert.equal(goalCtx.antigravityUnsupportedGoalControl("/goal 修好测试", { backend: "antigravity" }), "", "合法 AGY /goal 目标正文应放行");
 });
 
+test("[OPT-011 布局契约] 方案 B：图片/文件附件在引用胶囊上方，去除内部分隔线", async () => {
+  const [composerSrc, styleCss] = await Promise.all([
+    readFile(path.join(assetRoot, "features/composer/session-composer.js"), "utf8"),
+    readFile(path.join(assetRoot, "style.css"), "utf8")
+  ]);
+  assert.match(composerSrc, /if\s*\(attachments\.root\)\s*quotesBar\.before\(attachments\.root\);/, "图片/文件附件容器必须位于引用胶囊栏上方");
+  assert.match(composerSrc, /quotesBar\.after\(attachmentNote\);/, "附件提示行应位于引用胶囊栏下方与正文上方");
+  assert.match(styleCss, /\.composer-context-bar\{[^}]*padding:0;margin:0 0 8px;border-bottom:0;/, "引用胶囊栏应按方案 B 去除底分隔线并保持 8px 下留白");
+});
 
 test("[OPT-011 第 2 轮回归] 队列编辑前导空白+Skill+/goal、统一 /gooal 口径、引用冲突优先展示与 handlePromptKeydown 快捷键分工", async () => {
   const [composerSrc, sendCtrlSrc, queuedEditSrc, rulesSrc, promptEditorSrc] = await Promise.all([

@@ -1802,6 +1802,14 @@ impl CodexHarness {
                     .into());
                 }
                 queue[index].payload["prompt"] = payload["prompt"].clone();
+                // 用户选择方案 A：旧版无 editId 的 editQueued 同步刷新或清理 `_workspaceMentions`，避免编辑删改 `@path` 后残留旧 mention。
+                if let Some(obj) = queue[index].payload.as_object_mut() {
+                    if let Some(mentions) = payload.get("_workspaceMentions") {
+                        obj.insert("_workspaceMentions".into(), mentions.clone());
+                    } else {
+                        obj.remove("_workspaceMentions");
+                    }
+                }
                 queue[index].state = "queued".into();
                 queue[index].manual_paused = false;
                 inputs(&queue[index].payload)?;
@@ -1964,6 +1972,7 @@ pub(super) fn inputs(payload: &Value) -> anyhow::Result<Vec<Value>> {
     if let Some(text) = payload["prompt"].as_str().filter(|s| !s.trim().is_empty()) {
         input.push(json!({"type":"text","text":text,"text_elements":[]}));
     }
+    let mut seen_mention_paths = std::collections::HashSet::new();
     for file in payload["files"].as_array().into_iter().flatten() {
         let kind = required(file, "kind")?;
         let name = required(file, "name")?;
@@ -1977,11 +1986,15 @@ pub(super) fn inputs(payload: &Value) -> anyhow::Result<Vec<Value>> {
         }
         // 文件和文件夹沿用 Codex app-server 的结构化 mention；路径不再写入用户正文。
         // app-server 原生 mention 只接受 name/path；附件类型仅用于 Harness 的校验和界面显示。
+        seen_mention_paths.insert(crate::quote_refs::normalize_mention_cmp_path(path));
         input.push(json!({"type":"mention","name":name,"path":path}));
     }
-    // OPT-011：工作区原位整文件引用（已在 lib.rs 经工作区路径解析器核验安全范围），不拷贝磁盘副本，直接映射为 Codex 原生 mention。
+    // OPT-011 + 方案 A：工作区原位整文件引用与行内 `@path` 提及（已在 lib.rs 经工作区严格解析器核验安全范围），
+    // 按规范化物理路径去重后映射为 Codex 原生 mention。
     for mention in payload["_workspaceMentions"].as_array().into_iter().flatten() {
-        if let (Some(name), Some(path)) = (mention["name"].as_str(), mention["path"].as_str()) {
+        if let (Some(name), Some(path)) = (mention["name"].as_str(), mention["path"].as_str())
+            && seen_mention_paths.insert(crate::quote_refs::normalize_mention_cmp_path(path))
+        {
             input.push(json!({"type":"mention","name":name,"path":path}));
         }
     }

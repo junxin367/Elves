@@ -106,6 +106,7 @@ const EMPTY_READONLY_ARRAY = Object.freeze([]);
 
 const mainComposerReadOnlyView = Object.freeze({
   get selectedSkills() { return getMainConversationPane()?.composer?.state?.selectedSkills || EMPTY_READONLY_ARRAY; },
+  get selectedFileMentions() { return getMainConversationPane()?.composer?.state?.selectedFileMentions || EMPTY_READONLY_ARRAY; },
   get quotedReferences() { return getMainConversationPane()?.composer?.state?.quotedReferences || EMPTY_READONLY_ARRAY; },
   get selectedGoal() { return getMainConversationPane()?.composer?.state?.selectedGoal ?? null; },
   get selectedScheduledAt() { return getMainConversationPane()?.composer?.state?.selectedScheduledAt ?? null; },

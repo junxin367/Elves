@@ -13,6 +13,7 @@ import { genericToolPresentation, reconcileChildren, renderTranscriptEvent } fro
 import { messageImage, renderImageViewItem, setMarkdown } from "./media.js";
 import { editingMessage } from "./message-edit.js";
 import { claudeQuestionReplies, renderClaudeQuestionReply, renderQuestionReplyPairs } from "./question-reply.js";
+import { isMentionOwnedByInlineFileMentions } from "../composer/file-mentions.js";
 import { isMentionOwnedByWorkspaceQuotes } from "../quotes/model.js";
 import { renderMessageQuotesBar } from "../quotes/render.js";
 import { isSubagentItem, renderSubagentItem } from "./subagents.js";
@@ -56,10 +57,16 @@ export function renderItem(item, previous, inActivity = false, running = false, 
       ...(Array.isArray(item.fileAttachments) ? item.fileAttachments.map(file => ({ type: "mention", ...file })) : []),
       ...(item.content || []).filter(content => content.type === "mention")
     ];
+    const rawPromptForMentionDedup = display.questionReplies ? "" : String(display.text ?? "");
     const seenFiles = new Set();
     for (const content of fileContents) if (content.type === "mention") {
       if (quotedRefs.length && typeof isMentionOwnedByWorkspaceQuotes === "function"
           && isMentionOwnedByWorkspaceQuotes(content.path || "", quotedRefs, activeThreadCwd)) {
+        continue;
+      }
+      // 已由消息正文行内 `@path` 芯片呈现的 Codex 原生 UserInput::Mention 不在气泡外重复渲染文件卡片（上传暂存附件不受影响）。
+      if (rawPromptForMentionDedup && typeof isMentionOwnedByInlineFileMentions === "function"
+          && isMentionOwnedByInlineFileMentions(content.path || "", rawPromptForMentionDedup, activeThreadCwd)) {
         continue;
       }
       const key = `${content.path || ""}\u0000${content.name || ""}`;

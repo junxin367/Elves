@@ -11,11 +11,14 @@ import { connected, nativeConnectionVersion, session } from "../../core/state.js
 import { randomId } from "../../core/util.js";
 import { activeDateTimePicker, closeDateTimePicker } from "../../ui/datetime.js";
 import { element } from "../../ui/dom.js";
+import { applyWorkspaceFileIcon } from "../../ui/file-icons.js";
+import { icon } from "../../ui/icons.js";
 import {
   createMenuEmpty, createMenuGroup, createMenuItem, createMenuSearch, shouldShowMenuSearch
 } from "../../ui/menu-parts.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, openPopup, renderPopup, togglePopup } from "../../ui/popup.js";
+import { api } from "../api.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import { receiptActivityForThread } from "../conversation/receipt-context.js";
 import { editingMessage } from "../messages/message-edit.js";
@@ -25,14 +28,19 @@ import {
   claudeNativeQueue, privateInputScope, queueCapability, temporarySideThread
 } from "../session/capabilities.js";
 import { sessionInstanceEnabled } from "../session/instances.js";
+import { sessionTools } from "../shell-state.js";
 import { threadDeletionLocked } from "../sidebar/deletion-state.js";
 import { claudeUsageState, closeClaudeUsageTip } from "./claude-usage.js";
 import {
   SLASH_COMMAND_ALIASES, buildComposerAddMenuOptions, deriveSlashMenuViewState,
-  evaluateSlashSuppression, fitFloatingModelMenu, readSlashQuery, recordSlashSuppression,
+  evaluateAtSuppression, evaluateSlashSuppression, fitFloatingModelMenu,
+  readAtQuery, readSlashQuery, recordAtSuppression, recordSlashSuppression,
   resolveSessionSkillList, scoreSlashCandidate, supportedModelEffortsFor, supportsSessionGoalComposer
 } from "./composer-rules.js";
 import { scheduledMessageDrafts } from "./drafts.js";
+import {
+  MAX_FILE_MENTIONS, normalizeFileMentionPath, parseFileMentionPath
+} from "./file-mentions.js";
 import { closeContextUsageTip, compactUsageDescription, contextUsage, contextUsageTip } from "./metrics.js";
 import { modelContextKey, modelForId } from "./model-catalog.js";
 import { rememberNewChatSettings } from "./new-chat-settings.js";
@@ -40,7 +48,8 @@ import {
   defaultModelEffort, modelLoadError, models, modelsLoadedAt, modelsPromise
 } from "./options-state.js";
 import {
-  focusPromptEditor, insertPmGoalAtSlash, insertPmSkillAtSlash, promptPlainText, promptSelection,
+  focusPromptEditor, insertPmFileMentionAtRange, insertPmGoalAtSlash, insertPmSkillAtSlash,
+  promptPlainText, promptSelection,
   promptSlashSnapshot, skillIdentity, skillNodeKey, skillVisibleName,
   syncSelectedSkillsFromPrompt, writePromptContent
 } from "./prompt-editor.js";
@@ -64,6 +73,7 @@ export function createSessionMenuController({
   lifecycleAbort,
   isDisposed,
   isReadOnly,
+  isPromptReadOnly = isReadOnly,
   activeThread,
   activePaneBackend,
   activePaneInstanceId,
@@ -78,10 +88,13 @@ export function createSessionMenuController({
   activateOptimization,
   openSchedulePicker,
   getScheduleDialog,
-  fitApprovalArea
+  fitApprovalArea,
+  getOpenFilePaths = null,
+  getCachedChanges = null
 }) {
   const {
     form, prompt, addBtn, optimizeBtn, modelBtn, modelMenu, skillMenu,
+    fileMentionMenu = null, fileMentionMenuId = "",
     contextInfoBtn, claudeUsageBtn, projectSelect, skillMenuId
   } = dom;
   let modelQuery = "";
@@ -90,6 +103,21 @@ export function createSessionMenuController({
   // 按面板隔离维护复合抑制容器 { scope, escaped, committed: [...] }；同步核对 composer-rules.js 的 evaluateSlashSuppression / recordSlashSuppression。
   let suppressedSlash = null;
   let pendingComposedSlash = null;
+  // 行内 `@` 工作区文件/目录补全状态：按面板独立维护 Esc 抑制、IME 组合点选保护、防抖与短 TTL 缓存。
+  let fileMentionIndex = 0;
+  let suppressedAt = null;
+  let pendingComposedAt = null;
+  let fileMentionItems = [];
+  let fileMentionPhase = "idle";
+  let fileMentionError = "";
+  let fileMentionQueryKey = "";
+  let lastFailedFileMentionKey = "";
+  let fileMentionRequestSeq = 0;
+  let fileMentionDebounceTimer = null;
+  let fileMentionAbort = null;
+  const FILE_MENTION_CACHE_TTL_MS = 12_000;
+  const FILE_MENTION_CACHE_MAX = 32;
+  const fileMentionCache = new Map();
   const unregisterOverlays = [];
 
   const currentThreadId = () => getThreadId();
@@ -185,6 +213,77 @@ export function createSessionMenuController({
     pendingComposedSlash = null;
   }
 
+  function isAtContextBlocked() {
+    const editingMsg = capabilities.allowEdit === true && !!editingMessage;
+    // 断网离线期间仅拦截业务只读与消息编辑态，允许进入 updateSessionFileMentionMenu 的 !connected 分支展示本地文件/离线提示。
+    return !fileMentionMenu || isDisposed() || !pane.visible || isPromptReadOnly() || editingMsg;
+  }
+
+  function readLiveAtContext() {
+    const snapshot = promptSlashSnapshot(prompt);
+    if (!snapshot) return { rawQuery: null, promptText: "", boundaryOffsets: null, selection: null };
+    return {
+      rawQuery: snapshot.collapsed === false ? null : readAtQuery(snapshot, { minStart: snapshot.minStart }),
+      promptText: snapshot.value,
+      boundaryOffsets: snapshot.tokenOffsets || null,
+      selection: snapshot.selection || null
+    };
+  }
+
+  function resolveUnsuppressedAtQuery(rawQuery, promptText = promptPlainText(prompt), boundaryOffsets = null) {
+    const result = evaluateAtSuppression(suppressedAt, rawQuery, {
+      promptText,
+      boundaryOffsets,
+      scope: currentSlashSuppressionScope()
+    });
+    if (!isPromptComposing()) suppressedAt = result.nextSuppressed;
+    return result.blocked ? null : rawQuery;
+  }
+
+  function readActiveAtState() {
+    const { rawQuery, promptText, boundaryOffsets, selection } = readLiveAtContext();
+    return {
+      query: resolveUnsuppressedAtQuery(rawQuery, promptText, boundaryOffsets),
+      promptText,
+      selection
+    };
+  }
+
+  function recordEscapedAt(activeQuery, promptText = promptPlainText(prompt)) {
+    if (!activeQuery) return;
+    const queryRaw = String(activeQuery.raw ?? activeQuery.query ?? "");
+    const rawLen = 1 + queryRaw.length;
+    const textLen = String(promptText ?? "").length;
+    suppressedAt = recordAtSuppression(suppressedAt, {
+      reason: "escaped",
+      start: activeQuery.start,
+      queryRaw,
+      rawLen,
+      tailLen: Math.max(0, textLen - (activeQuery.start + rawLen)),
+      scope: currentSlashSuppressionScope()
+    });
+  }
+
+  function cancelPendingFileMentionRequest() {
+    if (fileMentionDebounceTimer != null) {
+      clearTimeout(fileMentionDebounceTimer);
+      fileMentionDebounceTimer = null;
+    }
+    if (fileMentionAbort) {
+      fileMentionAbort.abort();
+      fileMentionAbort = null;
+    }
+    ++fileMentionRequestSeq;
+  }
+
+  function resetAtSuppression() {
+    suppressedAt = null;
+    pendingComposedAt = null;
+    lastFailedFileMentionKey = "";
+    cancelPendingFileMentionRequest();
+    fileMentionCache.clear();
+  }
+
   // `/` 菜单显式视图状态机（idle | loading | ready | error）：由 deriveSlashMenuViewState 驱动，
   // DOM dataset.state 仅作单向只读镜像输出，不再从 DOM 反读业务状态或传递 preserveError 补丁。
   let skillMenuViewState = { phase: "idle", queryKey: "", errorMessage: "" };
@@ -210,20 +309,47 @@ export function createSessionMenuController({
     if (skillMenu.hidden) return;
     skillMenu.inert = true;
     skillMenu.hidden = true;
-    prompt.setAttribute("aria-expanded", "false");
-    prompt.removeAttribute("aria-activedescendant");
+    if (!fileMentionMenu || fileMentionMenu.hidden) {
+      prompt.setAttribute("aria-expanded", "false");
+      prompt.removeAttribute("aria-activedescendant");
+    }
   }
 
-  // 普通 closeMenus 仅收起本面板自建菜单（模型/斜杠/用量气泡），严禁越权销毁 activePopup 或 modal dialog（根治 R19 P0）；
+  function closeSessionFileMentionMenu({ abortPending = true } = {}) {
+    fileMentionIndex = 0;
+    fileMentionItems = [];
+    fileMentionPhase = "idle";
+    fileMentionError = "";
+    fileMentionQueryKey = "";
+    lastFailedFileMentionKey = "";
+    if (abortPending) cancelPendingFileMentionRequest();
+    if (!fileMentionMenu) return;
+    if (fileMentionMenu.dataset) {
+      delete fileMentionMenu.dataset.query;
+      delete fileMentionMenu.dataset.state;
+    }
+    if (fileMentionMenu.hidden) return;
+    fileMentionMenu.inert = true;
+    fileMentionMenu.hidden = true;
+    if (skillMenu.hidden) {
+      prompt.setAttribute("aria-controls", skillMenuId);
+      prompt.setAttribute("aria-expanded", "false");
+      prompt.removeAttribute("aria-activedescendant");
+    }
+  }
+
+  // 普通 closeMenus 仅收起本面板自建菜单（模型/斜杠/@ 文件提及/用量气泡），严禁越权销毁 activePopup 或 modal dialog（根治 R19 P0）；
   // 面板隐藏、销毁或进入只读终态时，经 closeOwnedOverlays 按 ownerPaneId 精准清理含全局弹层在内的所有归属浮层。
-  // 切标签隐藏（owner-hidden）或瞬时断线（owner-readonly）不清空 suppressedSlash，避免切回后斜杠菜单复弹。
+  // 切标签隐藏（owner-hidden）或瞬时断线（owner-readonly）不清空 suppressedSlash / suppressedAt，避免切回后菜单复弹。
   function closeOwnedOverlays(reason = "owner-hidden", {
     keepContextUsage = false,
     keepClaudeUsage = false,
     keepApprovalComposerFocus = false,
-    keepQuoteOverlays = false
+    keepQuoteOverlays = false,
+    keepFileMention = false
   } = {}) {
     pendingComposedSlash = null;
+    pendingComposedAt = null;
     const scheduleDialog = getScheduleDialog?.();
     if (scheduleDialog?.open) {
       closeDateTimePicker({ restoreFocus: false, revert: false });
@@ -239,10 +365,20 @@ export function createSessionMenuController({
       exceptIds.add("quote-preview-popover");
       exceptIds.add("quote-selection-toolbar");
     }
+    if (keepFileMention) exceptIds.add(`pane-file-mention:${pane.id}`);
     closeOverlaysForOwner(pane.id, reason, { exceptIds: exceptIds.size ? exceptIds : null });
-    if (reason === "owner-disposed") suppressedSlash = null;
+    if (reason === "owner-disposed") {
+      suppressedSlash = null;
+      suppressedAt = null;
+      fileMentionCache.clear();
+    }
     closeSessionModelMenu();
     closeSessionSkillMenu();
+    if (!keepFileMention) {
+      closeSessionFileMentionMenu();
+    } else if (fileMentionMenu && !fileMentionMenu.hidden && !connected && fileMentionPhase === "loading") {
+      updateSessionFileMentionMenu();
+    }
     if (!keepContextUsage && contextUsageTip?.trigger === contextInfoBtn) {
       closeContextUsageTip();
     }
@@ -251,9 +387,10 @@ export function createSessionMenuController({
     }
   }
 
-  function closeMenus({ keepContextUsage = false, keepModel = false, keepSkill = false } = {}) {
+  function closeMenus({ keepContextUsage = false, keepModel = false, keepSkill = false, keepFileMention = false } = {}) {
     if (!keepModel) closeSessionModelMenu();
     if (!keepSkill) closeSessionSkillMenu();
+    if (!keepFileMention) closeSessionFileMentionMenu();
     if (!keepContextUsage && contextUsageTip?.trigger === contextInfoBtn) {
       closeContextUsageTip();
     }
@@ -313,6 +450,28 @@ export function createSessionMenuController({
       }
     })
   );
+  if (fileMentionMenu) {
+    unregisterOverlays.push(registerOverlay({
+      id: `pane-file-mention:${pane.id}`,
+      ownerPaneId: pane.id,
+      kind: "file-mention-menu",
+      escPriority: 45,
+      isOpen: () => !fileMentionMenu.hidden,
+      containsPath: path => pathContainsNode(path, fileMentionMenu) || pathContainsNode(path, prompt),
+      close: (reason, event) => {
+        if (fileMentionMenu.hidden) return false;
+        if (reason === "escape" && isPromptComposing()) return false;
+        if (reason === "escape") {
+          event?.preventDefault?.();
+          const live = readLiveAtContext();
+          recordEscapedAt(live.rawQuery, live.promptText);
+        }
+        closeSessionFileMentionMenu();
+        if (reason === "escape") focusPromptEditor(prompt, { intent: "passive-restore", canTakeFocus });
+        return true;
+      }
+    }));
+  }
   if (capabilities.claudeUsage === true && claudeUsageBtn) {
     unregisterOverlays.push(registerOverlay({
       id: `pane-claude-usage:${pane.id}`,
@@ -346,9 +505,20 @@ export function createSessionMenuController({
     skillMenu.style.maxHeight = `${Math.max(0, Math.min(480, height * .8, viewportAvail, paneAvail))}px`;
   }
 
+  function fitSessionFileMentionMenu() {
+    if (!fileMentionMenu || fileMentionMenu.hidden) return;
+    const formTop = form.getBoundingClientRect().top || 300;
+    const paneTop = pane.root?.getBoundingClientRect?.().top || 0;
+    const viewport = window.visualViewport, height = viewport?.height || window.innerHeight;
+    const viewportAvail = formTop - (viewport?.offsetTop || 0) - 16;
+    const paneAvail = formTop - paneTop - 16;
+    fileMentionMenu.style.maxHeight = `${Math.max(0, Math.min(480, height * .8, viewportAvail, paneAvail))}px`;
+  }
+
   function refitMenus() {
     if (!modelMenu.hidden) fitSessionModelMenu();
     if (!skillMenu.hidden) fitSessionSkillMenu();
+    if (fileMentionMenu && !fileMentionMenu.hidden) fitSessionFileMentionMenu();
     fitApprovalArea?.();
   }
 
@@ -509,6 +679,7 @@ export function createSessionMenuController({
     closePopup();
     closeComposerMenus({ exceptPane: pane });
     closeSessionSkillMenu();
+    closeSessionFileMentionMenu();
     if (!opening) { closeSessionModelMenu(); return; }
     modelQuery = "";
     const cached = !!modelsLoadedAt;
@@ -901,6 +1072,7 @@ export function createSessionMenuController({
     if (contextUsageTip?.trigger === contextInfoBtn) closeContextUsageTip();
     if (capabilities.claudeUsage === true && claudeUsageState?.tip) closeClaudeUsageTip();
     closeSessionModelMenu();
+    closeSessionFileMentionMenu();
     const wasHidden = skillMenu.hidden !== false;
     const queryChanged = wasHidden || prevState.queryKey !== queryKey;
     skillMenuViewState = nextViewState;
@@ -968,11 +1140,563 @@ export function createSessionMenuController({
     if (footer) footer.scrollTop = commandScrollTop;
     skillMenu.inert = false;
     skillMenu.hidden = false;
+    prompt.setAttribute("aria-controls", skillMenuId);
     prompt.setAttribute("aria-expanded", "true");
     if (activeNode) prompt.setAttribute("aria-activedescendant", activeNode.id);
     else prompt.removeAttribute("aria-activedescendant");
     fitSessionSkillMenu();
     if (queryChanged || ensureActiveVisible) activeNode?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  // ---- `@` 工作区文件/目录补全菜单 ----
+  function resolveFileMentionWorkspaceTarget() {
+    if (creatingNow()) {
+      const projectId = projectSelect?.value || "";
+      return projectId ? { projectId } : null;
+    }
+    const threadId = currentThreadId();
+    return threadId ? { threadId } : null;
+  }
+
+  function readLocalOpenFilePaths(target) {
+    if (!target) return [];
+    const raw = typeof getOpenFilePaths === "function"
+      ? getOpenFilePaths(target)
+      : sessionTools?.getOpenFilePaths?.(target);
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  function readLocalCachedChanges(target) {
+    if (!target) return [];
+    const raw = typeof getCachedChanges === "function"
+      ? getCachedChanges(target)
+      : sessionTools?.getCachedChanges?.(target);
+    return Array.isArray(raw) ? raw : [];
+  }
+
+  function normalizeMentionCandidate(raw) {
+    if (!raw) return null;
+    const rawPath = typeof raw === "string" ? raw : raw.path;
+    const parsed = parseFileMentionPath(rawPath || "");
+    if (!parsed.path) return null;
+    const isDir = typeof raw === "object"
+      ? Boolean(raw.isDir === true || raw.kind === "directory" || raw.kind === "dir" || parsed.isDirHint)
+      : parsed.isDirHint;
+    const name = (typeof raw === "object" && typeof raw.name === "string" && raw.name.trim())
+      ? raw.name.trim()
+      : (parsed.path.split("/").at(-1) || parsed.path);
+    const changeStatus = typeof raw === "object"
+      ? String(raw.changeStatus || raw.change_status || raw.status || "").trim()
+      : "";
+    const changed = Boolean(typeof raw === "object" && (raw.changed === true || changeStatus));
+    return {
+      path: parsed.path,
+      name,
+      isDir,
+      changed,
+      changeStatus: changeStatus || (changed ? "M" : "")
+    };
+  }
+
+  function buildLocalEmptyQueryItems(target) {
+    const openPaths = readLocalOpenFilePaths(target);
+    const cachedChanges = readLocalCachedChanges(target);
+    const changeStatusByPath = new Map();
+    for (const entry of cachedChanges) {
+      const normalized = normalizeFileMentionPath(entry?.path || "");
+      if (!normalized || changeStatusByPath.has(normalized)) continue;
+      changeStatusByPath.set(normalized, String(entry?.status || "M").trim() || "M");
+    }
+    const seen = new Set();
+    const list = [];
+    for (const rawPath of openPaths) {
+      const parsed = parseFileMentionPath(rawPath);
+      if (!parsed.path || seen.has(parsed.path)) continue;
+      seen.add(parsed.path);
+      const status = changeStatusByPath.get(parsed.path) || "";
+      list.push({
+        path: parsed.path,
+        name: parsed.path.split("/").at(-1) || parsed.path,
+        isDir: parsed.isDirHint,
+        changed: Boolean(status),
+        changeStatus: status
+      });
+    }
+    for (const [path, status] of changeStatusByPath) {
+      if (seen.has(path)) continue;
+      seen.add(path);
+      list.push({
+        path,
+        name: path.split("/").at(-1) || path,
+        isDir: false,
+        changed: true,
+        changeStatus: status
+      });
+    }
+    return list.slice(0, 60);
+  }
+
+  function mergeEmptyQueryItems(target, remoteItems) {
+    const openPaths = readLocalOpenFilePaths(target);
+    const remoteByPath = new Map();
+    const normalizedRemote = [];
+    for (const raw of Array.isArray(remoteItems) ? remoteItems : []) {
+      const item = normalizeMentionCandidate(raw);
+      if (!item || remoteByPath.has(item.path)) continue;
+      remoteByPath.set(item.path, item);
+      normalizedRemote.push(item);
+    }
+    const cachedChanges = readLocalCachedChanges(target);
+    const cachedStatusByPath = new Map();
+    for (const entry of cachedChanges) {
+      const normalized = normalizeFileMentionPath(entry?.path || "");
+      if (normalized && !cachedStatusByPath.has(normalized)) {
+        cachedStatusByPath.set(normalized, String(entry?.status || "M").trim() || "M");
+      }
+    }
+    const seen = new Set();
+    const merged = [];
+    // 空查询优先将当前会话已打开标签文件置顶，再拼接后端「Git 变更 + 工作区顶层文件/目录」并去重。
+    for (const rawPath of openPaths) {
+      const parsed = parseFileMentionPath(rawPath);
+      if (!parsed.path || seen.has(parsed.path)) continue;
+      seen.add(parsed.path);
+      const remoteHit = remoteByPath.get(parsed.path);
+      if (remoteHit) {
+        merged.push(remoteHit);
+      } else {
+        const status = cachedStatusByPath.get(parsed.path) || "";
+        merged.push({
+          path: parsed.path,
+          name: parsed.path.split("/").at(-1) || parsed.path,
+          isDir: parsed.isDirHint,
+          changed: Boolean(status),
+          changeStatus: status
+        });
+      }
+    }
+    for (const item of normalizedRemote) {
+      if (seen.has(item.path)) continue;
+      seen.add(item.path);
+      merged.push(item);
+    }
+    return merged.slice(0, 60);
+  }
+
+  function fileMentionCacheKey(target, query) {
+    return JSON.stringify([
+      privateInputScope(session) || "",
+      target?.threadId || "",
+      target?.projectId || "",
+      String(query || "").trim().toLowerCase()
+    ]);
+  }
+
+  function readFileMentionCache(cacheKey) {
+    const hit = fileMentionCache.get(cacheKey);
+    if (!hit) return null;
+    if (Date.now() - hit.ts > FILE_MENTION_CACHE_TTL_MS) {
+      fileMentionCache.delete(cacheKey);
+      return null;
+    }
+    return hit.items;
+  }
+
+  function writeFileMentionCache(cacheKey, items) {
+    if (fileMentionCache.has(cacheKey)) fileMentionCache.delete(cacheKey);
+    fileMentionCache.set(cacheKey, { ts: Date.now(), items });
+    if (fileMentionCache.size > FILE_MENTION_CACHE_MAX) {
+      const oldest = fileMentionCache.keys().next().value;
+      if (oldest !== undefined) fileMentionCache.delete(oldest);
+    }
+  }
+
+  function createFileMentionMenuIcon(item) {
+    const holder = element("span", "menu-icon file-mention-option-icon");
+    if (typeof applyWorkspaceFileIcon === "function") {
+      applyWorkspaceFileIcon(holder, item.path, { folder: item.isDir === true, tab: true });
+      return holder;
+    }
+    const glyph = icon(item.isDir ? "folderClosed" : "document");
+    glyph.classList?.add("menu-icon");
+    return glyph;
+  }
+
+  function renderSessionFileMentionMenu({
+    phase = fileMentionPhase,
+    items = fileMentionItems,
+    errorMessage = fileMentionError,
+    queryKey = fileMentionQueryKey,
+    ensureActiveVisible = false,
+    resetScroll = false
+  } = {}) {
+    if (isAtContextBlocked()) { closeSessionFileMentionMenu(); return; }
+    if (!phase || phase === "idle") { closeSessionFileMentionMenu(); return; }
+    closePopup();
+    if (contextUsageTip?.trigger === contextInfoBtn) closeContextUsageTip();
+    if (capabilities.claudeUsage === true && claudeUsageState?.tip) closeClaudeUsageTip();
+    closeSessionModelMenu();
+    closeSessionSkillMenu();
+
+    const wasHidden = fileMentionMenu.hidden !== false;
+    const queryChanged = wasHidden || resetScroll || fileMentionQueryKey !== queryKey;
+    fileMentionPhase = phase;
+    fileMentionItems = Array.isArray(items) ? items : [];
+    fileMentionError = errorMessage || "";
+    fileMentionQueryKey = queryKey;
+
+    const prevList = fileMentionMenu.querySelector?.(".file-mention-options") || null;
+    const scrollTop = queryChanged ? 0 : (prevList?.scrollTop || 0);
+    if (queryChanged) fileMentionIndex = 0;
+    if (fileMentionItems.length) {
+      if (fileMentionIndex < 0 || fileMentionIndex >= fileMentionItems.length) fileMentionIndex = 0;
+    } else {
+      fileMentionIndex = 0;
+    }
+    const active = fileMentionItems.length ? fileMentionIndex : -1;
+    const list = createMenuGroup("", "file-mention-options");
+    let activeNode = null;
+
+    if (fileMentionMenu.dataset) {
+      fileMentionMenu.dataset.query = queryKey;
+      if (phase === "ready") delete fileMentionMenu.dataset.state;
+      else fileMentionMenu.dataset.state = phase;
+    }
+
+    if (phase === "no-project") {
+      list.append(createMenuEmpty("请先选择项目文件夹，再使用 @ 引用工作区文件", "popover-empty"));
+    } else if (phase === "error") {
+      list.append(createMenuEmpty(fileMentionError || "读取工作区文件失败", "popover-empty"));
+    } else if (phase === "loading" && !fileMentionItems.length) {
+      list.append(createMenuEmpty("正在搜索工作区文件…", "popover-empty"));
+    } else if (!fileMentionItems.length) {
+      list.append(createMenuEmpty("没有匹配的工作区文件或目录", "popover-empty"));
+    } else {
+      for (let idx = 0; idx < fileMentionItems.length; idx++) {
+        const item = fileMentionItems[idx];
+        const shortLabel = item.isDir ? `${item.name}/` : item.name;
+        const relPath = item.isDir ? `${item.path}/` : item.path;
+        const node = createMenuItem({
+          label: shortLabel,
+          accessibleLabel: `${item.isDir ? "目录" : "文件"} ${relPath}${item.changed && item.changeStatus ? `（变更 ${item.changeStatus}）` : ""}`,
+          title: relPath,
+          description: relPath,
+          role: "option",
+          showCheck: false,
+          selected: idx === active,
+          labelTag: "strong",
+          renderIcon: () => createFileMentionMenuIcon(item),
+          className: `file-mention-option${idx === active ? " active" : ""}`,
+          action: () => applySessionFileMentionEntry(item)
+        });
+        node.id = `${fileMentionMenuId || `pane-file-mention-menu-${pane.id}`}-opt-${idx}`;
+        if (item.changed && item.changeStatus) {
+          const badge = element("span", "file-mention-git-badge", item.changeStatus);
+          badge.dataset.status = item.changeStatus.slice(0, 1).toUpperCase();
+          badge.setAttribute("aria-hidden", "true");
+          node.append(badge);
+        }
+        if (idx === active) activeNode = node;
+        // 保持编辑器焦点，鼠标点击候选不抢走光标。
+        node.onmousedown = event => event.preventDefault();
+        list.append(node);
+      }
+    }
+
+    fileMentionMenu.replaceChildren(list);
+    list.scrollTop = scrollTop;
+    fileMentionMenu.inert = false;
+    fileMentionMenu.hidden = false;
+    if (fileMentionMenuId) prompt.setAttribute("aria-controls", fileMentionMenuId);
+    prompt.setAttribute("aria-expanded", "true");
+    if (activeNode) prompt.setAttribute("aria-activedescendant", activeNode.id);
+    else prompt.removeAttribute("aria-activedescendant");
+    fitSessionFileMentionMenu();
+    if (queryChanged || ensureActiveVisible) activeNode?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  async function fetchRemoteMentionItems(target, query, signal) {
+    if (session?.capabilities?.workspaceMentionSearch === true) {
+      const res = await api("/api/workspace/mention-search", {
+        ...target,
+        query,
+        limit: 60
+      }, undefined, signal);
+      const rawItems = Array.isArray(res?.items) ? res.items : [];
+      return rawItems.map(normalizeMentionCandidate).filter(Boolean);
+    }
+    // 旧版后端尚未声明 workspaceMentionSearch 时，安全降级调用 /api/workspace/files 做顶层单层子串兜底。
+    const fallbackRes = await api("/api/workspace/files", { ...target }, undefined, signal);
+    const entries = Array.isArray(fallbackRes?.files) ? fallbackRes.files : [];
+    const qLower = String(query || "").trim().toLowerCase();
+    const mapped = entries
+      .map(entry => normalizeMentionCandidate({
+        path: entry?.path,
+        name: entry?.name,
+        kind: entry?.kind
+      }))
+      .filter(Boolean);
+    if (!qLower) return mapped.slice(0, 60);
+    return mapped
+      .filter(item => item.name.toLowerCase().includes(qLower) || item.path.toLowerCase().includes(qLower))
+      .slice(0, 60);
+  }
+
+  function applySessionFileMentionEntry(entry) {
+    if (isAtContextBlocked() || prompt.disabled || !entry?.path) return;
+    const live = readLiveAtContext();
+    const query = live.rawQuery;
+    if (!query) return;
+    if (isPromptComposing()) {
+      // IME 组合期间点击候选，复用 pendingComposedSlash 同款延迟提交保护。
+      pendingComposedAt = {
+        entry: { path: entry.path, isDir: entry.isDir === true },
+        scope: currentSlashSuppressionScope(),
+        text: live.promptText,
+        start: query.start,
+        end: query.end
+      };
+      prompt.blur();
+      return;
+    }
+    const liveSel = live.selection || promptSelection(prompt);
+    const pmTo = Number.isInteger(liveSel?.pmFrom) ? liveSel.pmFrom : null;
+    const pmFrom = Number.isInteger(pmTo) ? pmTo - (query.end - query.start) : null;
+    const inserted = typeof insertPmFileMentionAtRange === "function"
+      ? insertPmFileMentionAtRange(prompt, {
+          pmFrom, pmTo, queryStart: query.start, queryEnd: query.end
+        }, { path: entry.path, isDir: entry.isDir === true })
+      : null;
+    closeSessionFileMentionMenu();
+    if (inserted?.limitReached) {
+      notice(`单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录`, true);
+      focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
+      return;
+    }
+    if (inserted) {
+      focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
+      return;
+    }
+    // 无 ProseMirror 视图的极简单测回退。
+    if ((state.selectedFileMentions || []).length >= MAX_FILE_MENTIONS) {
+      notice(`单条消息最多提及 ${MAX_FILE_MENTIONS} 个工作区文件或目录`, true);
+      return;
+    }
+    const nextList = [
+      ...(state.selectedFileMentions || []),
+      {
+        path: entry.path,
+        name: entry.path.split("/").at(-1) || entry.path,
+        isDir: entry.isDir === true,
+        unresolved: false,
+        _offset: query.start
+      }
+    ];
+    state.selectedFileMentions = nextList;
+    const before = promptPlainText(prompt);
+    const nextText = `${before.slice(0, query.start)} ${before.slice(query.end)}`;
+    writePromptContent(prompt, nextText, state.selectedSkills, !!state.selectedGoal, state.selectedScheduledAt, {
+      fileMentions: nextList
+    });
+    rememberDraft();
+    updateComposer();
+    focusPromptEditor(prompt, { intent: "user-edit", canTakeFocus });
+  }
+
+  function finishComposedAtSelection() {
+    const pending = pendingComposedAt;
+    pendingComposedAt = null;
+    if (!pending || isPromptComposing() || isAtContextBlocked() || prompt.disabled
+        || pending.scope !== currentSlashSuppressionScope() || !canTakeFocus()) return false;
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && focused !== prompt && !fileMentionMenu?.contains(focused)) return false;
+    const { query, promptText } = readActiveAtState();
+    if (!query || promptText !== pending.text || query.start !== pending.start || query.end !== pending.end) return false;
+    if (!focusPromptEditor(prompt, { intent: "user-edit", requireFocusGuard: false, requireActiveAfterFocus: true })) return false;
+    applySessionFileMentionEntry(pending.entry);
+    return true;
+  }
+
+  function updateSessionFileMentionMenu() {
+    if (isAtContextBlocked() || document.activeElement !== prompt) {
+      closeSessionFileMentionMenu();
+      return;
+    }
+    const active = readActiveAtState();
+    const query = active.query;
+    if (!query) {
+      closeSessionFileMentionMenu();
+      return;
+    }
+    // 若同时存在更靠右的 `/` 查询且斜杠菜单有效，优先让位于 `/` 菜单。
+    const slashActive = readActiveSlashState();
+    if (slashActive.query && slashActive.query.start > query.start && !skillMenu.hidden) {
+      closeSessionFileMentionMenu();
+      return;
+    }
+    const target = resolveFileMentionWorkspaceTarget();
+    const qStr = String(query.query ?? "").trim();
+    const nextQueryKey = `${query.start}:${target?.threadId || target?.projectId || "none"}:${qStr}`;
+
+    if (!target) {
+      cancelPendingFileMentionRequest();
+      renderSessionFileMentionMenu({
+        phase: "no-project",
+        items: [],
+        errorMessage: "",
+        queryKey: nextQueryKey
+      });
+      return;
+    }
+
+    const cacheKey = fileMentionCacheKey(target, qStr);
+    const cached = readFileMentionCache(cacheKey);
+    if (cached) {
+      cancelPendingFileMentionRequest();
+      const items = qStr ? cached : mergeEmptyQueryItems(target, cached);
+      renderSessionFileMentionMenu({
+        phase: "ready",
+        items,
+        errorMessage: "",
+        queryKey: nextQueryKey
+      });
+      return;
+    }
+
+    // 同一查询键已在加载中或刚失败时，不因 selectionchange 重复重发请求。
+    if (fileMentionMenu.hidden === false && fileMentionQueryKey === nextQueryKey
+        && (fileMentionDebounceTimer != null || fileMentionAbort != null
+          || lastFailedFileMentionKey === nextQueryKey)) {
+      return;
+    }
+
+    const localItems = qStr ? [] : buildLocalEmptyQueryItems(target);
+    if (!connected) {
+      cancelPendingFileMentionRequest();
+      if (localItems.length) {
+        renderSessionFileMentionMenu({
+          phase: "ready",
+          items: localItems,
+          errorMessage: "",
+          queryKey: nextQueryKey
+        });
+      } else {
+        renderSessionFileMentionMenu({
+          phase: "error",
+          items: [],
+          errorMessage: "连接已中断，暂时无法搜索工作区文件",
+          queryKey: nextQueryKey
+        });
+      }
+      return;
+    }
+
+    // 空查询有本地打开文件/缓存变更时立即零延迟渲染，再经 80ms 防抖静默补全后端「Git 变更 + 顶层文件/目录」；
+    // 非空查询或本地无数据时进入 loading 态并经 100ms 防抖请求后端。
+    if (localItems.length) {
+      renderSessionFileMentionMenu({
+        phase: "ready",
+        items: localItems,
+        errorMessage: "",
+        queryKey: nextQueryKey
+      });
+    } else {
+      renderSessionFileMentionMenu({
+        phase: "loading",
+        items: [],
+        errorMessage: "",
+        queryKey: nextQueryKey
+      });
+    }
+
+    cancelPendingFileMentionRequest();
+    const reqSeq = ++fileMentionRequestSeq;
+    const ownerAtLoad = privateInputScope(session);
+    const epochAtLoad = pane?.bindingEpoch ?? 0;
+    const scopeAtLoad = currentSlashSuppressionScope();
+    const delayMs = qStr ? 100 : 80;
+    fileMentionDebounceTimer = setTimeout(() => {
+      fileMentionDebounceTimer = null;
+      if (reqSeq !== fileMentionRequestSeq || isAtContextBlocked() || document.activeElement !== prompt
+          || privateInputScope(session) !== ownerAtLoad
+          || (pane?.bindingEpoch ?? 0) !== epochAtLoad
+          || currentSlashSuppressionScope() !== scopeAtLoad) return;
+      const controller = new AbortController();
+      fileMentionAbort = controller;
+      void fetchRemoteMentionItems(target, qStr, controller.signal)
+        .then(remoteItems => {
+          if (fileMentionAbort === controller) fileMentionAbort = null;
+          if (controller.signal.aborted || reqSeq !== fileMentionRequestSeq
+              || isAtContextBlocked() || document.activeElement !== prompt
+              || privateInputScope(session) !== ownerAtLoad
+              || (pane?.bindingEpoch ?? 0) !== epochAtLoad
+              || currentSlashSuppressionScope() !== scopeAtLoad) return;
+          writeFileMentionCache(cacheKey, remoteItems);
+          const finalItems = qStr ? remoteItems : mergeEmptyQueryItems(target, remoteItems);
+          renderSessionFileMentionMenu({
+            phase: "ready",
+            items: finalItems,
+            errorMessage: "",
+            queryKey: nextQueryKey
+          });
+        })
+        .catch(error => {
+          if (fileMentionAbort === controller) fileMentionAbort = null;
+          if (controller.signal.aborted || error?.name === "AbortError" || reqSeq !== fileMentionRequestSeq
+              || isAtContextBlocked() || document.activeElement !== prompt
+              || privateInputScope(session) !== ownerAtLoad
+              || (pane?.bindingEpoch ?? 0) !== epochAtLoad
+              || currentSlashSuppressionScope() !== scopeAtLoad) return;
+          lastFailedFileMentionKey = nextQueryKey;
+          // 空查询本地已渲染打开文件/缓存变更时静默保留本地列表，不因后台补全失败覆盖为报错空态。
+          if (!qStr && localItems.length) return;
+          const fallbackMsg = session?.capabilities?.workspaceMentionSearch === true
+            ? (error?.message || "读取工作区文件失败")
+            : (error?.message || "当前服务暂不支持工作区 @ 文件检索，请更新服务");
+          renderSessionFileMentionMenu({
+            phase: "error",
+            items: [],
+            errorMessage: fallbackMsg,
+            queryKey: nextQueryKey
+          });
+        });
+    }, delayMs);
+  }
+
+  function handleAtKeydown(event) {
+    if (isPromptComposing() || event.isComposing || event.keyCode === 229
+        || !fileMentionMenu || fileMentionMenu.hidden
+        || !["ArrowDown", "ArrowUp", "Enter", "Tab"].includes(event.key)
+        || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+      return false;
+    }
+    if (!fileMentionItems.length) {
+      // 加载中、无项目或无匹配结果期间，纯 Enter 仍由菜单消费，防止误发半截 `@...`。
+      if (event.key === "Enter") {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      fileMentionIndex = (fileMentionIndex + 1) % fileMentionItems.length;
+      renderSessionFileMentionMenu({ ensureActiveVisible: true });
+      return true;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      fileMentionIndex = (fileMentionIndex - 1 + fileMentionItems.length) % fileMentionItems.length;
+      renderSessionFileMentionMenu({ ensureActiveVisible: true });
+      return true;
+    }
+    const chosen = fileMentionItems[fileMentionIndex];
+    if (chosen) {
+      event.preventDefault();
+      applySessionFileMentionEntry(chosen);
+      return true;
+    }
+    return false;
   }
 
   function updateSessionSkillMenu() {
@@ -1049,15 +1773,17 @@ export function createSessionMenuController({
   const handleDocumentSelectionChange = () => {
     if (!isDisposed() && pane.visible && document.activeElement === prompt) {
       updateSessionSkillMenu();
+      updateSessionFileMentionMenu();
     }
   };
   document.addEventListener("selectionchange", handleDocumentSelectionChange, { signal: lifecycleAbort.signal });
   const handlePromptFocus = () => {
-    // 用户要求（UI-006）：恢复焦点后 /query 无需补空格就能显示；focus 不保证伴随 selectionchange。
+    // 用户要求（UI-006）：恢复焦点后 /query 与 @query 无需补空格就能显示；focus 不保证伴随 selectionchange。
     // 等同步的焦点/选区恢复结束后读取当前查询，复用只读与 Esc/已插入命令抑制；组合期间只预览。
     queueMicrotask(() => {
       if (lifecycleAbort.signal.aborted || isDisposed()) return;
       updateSessionSkillMenu();
+      updateSessionFileMentionMenu();
     });
   };
   prompt.addEventListener("focus", handlePromptFocus, { signal: lifecycleAbort.signal });
@@ -1171,6 +1897,10 @@ export function createSessionMenuController({
   function dispose() {
     suppressedSlash = null;
     pendingComposedSlash = null;
+    suppressedAt = null;
+    pendingComposedAt = null;
+    cancelPendingFileMentionRequest();
+    fileMentionCache.clear();
     closeOwnedOverlays("owner-disposed");
     for (const unregister of unregisterOverlays) unregister();
     unregisterOverlays.length = 0;
@@ -1181,16 +1911,22 @@ export function createSessionMenuController({
     closeOwnedOverlays,
     closeModelMenu: closeSessionModelMenu,
     closeSkillMenu: closeSessionSkillMenu,
+    closeFileMentionMenu: closeSessionFileMentionMenu,
     refitMenus,
     syncAddMenuOptions,
     syncPaneSkillCatalog,
     renderModelMenu: renderSessionModelMenu,
     renderSkillMenu: renderSessionSkillMenu,
     updateSkillMenu: updateSessionSkillMenu,
+    updateFileMentionMenu: updateSessionFileMentionMenu,
     resetSlashSuppression,
+    resetAtSuppression,
     cancelComposedSlashSelection: () => { pendingComposedSlash = null; },
+    cancelComposedAtSelection: () => { pendingComposedAt = null; },
     finishComposedSlashSelection,
+    finishComposedAtSelection,
     handleSlashKeydown,
+    handleAtKeydown,
     onModelsUpdated: () => {
       if (!modelMenu.hidden) renderSessionModelMenu();
     },

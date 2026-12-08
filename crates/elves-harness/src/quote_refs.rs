@@ -21,6 +21,8 @@ use crate::{ApiError, storage};
 
 /// 用户定稿上限：单条消息最多 5 条引用。
 pub(crate) const MAX_QUOTES: usize = 5;
+/// 用户选择方案 A：行内 `@path` 提及单条消息提取上限（与前端 `composerDraft.fileMentions` 及 `queue_input::MAX_FILE_MENTIONS` 保持一致）。
+pub(crate) const MAX_INLINE_WORKSPACE_MENTIONS: usize = 32;
 /// 用户定稿上限：单条引用摘录最多 4,000 个 Unicode 字符。
 pub(crate) const MAX_SINGLE_QUOTE_CHARS: usize = 4_000;
 /// 用户定稿上限：单条消息全部引用摘录合计最多 12,000 个 Unicode 字符。
@@ -1927,6 +1929,311 @@ pub(crate) fn set_codex_workspace_mentions(payload: &mut Value, mentions: Vec<Va
     obj.insert("_workspaceMentions".into(), Value::Array(mentions));
 }
 
+/// 统一规范化工作区物理路径用于 Codex mention 去重与历史编辑剥离比对：
+/// 先转换 Windows `\\?\UNC\` → `//` 再剥 `\\?\`，统一斜杠为 `/` 并去尾 `/`，Windows 下忽略大小写。
+pub(crate) fn normalize_mention_cmp_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = if let Some(unc) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+        .or_else(|| trimmed.strip_prefix("//?/UNC/"))
+        .or_else(|| trimmed.strip_prefix("//?/unc/"))
+    {
+        format!("//{unc}")
+    } else if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+    {
+        rest.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let unified = stripped.replace('\\', "/").trim_end_matches('/').to_owned();
+    if cfg!(windows) {
+        unified.to_ascii_lowercase()
+    } else {
+        unified
+    }
+}
+
+fn is_inline_mention_left_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '(' | '['
+                | '{'
+                | '\u{FF08}'
+                | '\u{3010}'
+                | '，'
+                | '。'
+                | '、'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '“'
+                | '‘'
+                | '「'
+                | '『'
+                | '《'
+                | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+        )
+}
+
+fn is_inline_mention_unquoted_stop(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\''
+                | '`'
+                | '<'
+                | '>'
+                | ','
+                | ';'
+                | '!'
+                | '?'
+                | '\u{FF08}'
+                | '\u{FF09}'
+                | '\u{3010}'
+                | '\u{3011}'
+                | '，'
+                | '。'
+                | '、'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '《'
+                | '》'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+        )
+}
+
+fn strip_unquoted_mention_tail(raw: &str) -> &str {
+    let mut s = raw;
+    loop {
+        if let Some(stripped) = s.strip_suffix('/').or_else(|| s.strip_suffix('\\')) {
+            s = stripped;
+            continue;
+        }
+        let Some(last) = s.chars().next_back() else {
+            break;
+        };
+        let strip_punct = match last {
+            ',' | '.' | ';' | ':' | '!' | '?' => true,
+            ')' => s.matches(')').count() > s.matches('(').count(),
+            ']' => s.matches(']').count() > s.matches('[').count(),
+            '}' => s.matches('}').count() > s.matches('{').count(),
+            _ => false,
+        };
+        if strip_punct {
+            s = &s[..s.len() - last.len_utf8()];
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+/// 统一行内 `@path` 工作区文件/目录提及提取器（用户选择方案 A）：
+/// - 跳过 fenced code block（```` ``` ````）与行内反引号代码段（`` `...` ``）；
+/// - `@` 左侧必须为文本起始、空白或允许分隔符（`([{\u{FF08}\u{3010}，。、；：！？,;:!?`），排除邮箱等标识符内 `@`；
+/// - 支持带引号 `@"path with spaces"`（非跨行，支持 `\"` / `\\` 转义还原）与无引号 `@relative/path`（剥离末尾误粘连标点及目录尾 `/`）；
+/// - 全部候选经 `validate_workspace_relative_path` 严格过滤，非法路径静默跳过不报错，按出现顺序去重，上限 32 条。
+/// 同步核对：assets/harness/features/composer/file-mentions.js（保持前后端提取边界与剥离规则 1:1 同构）。
+pub(crate) fn extract_inline_workspace_mentions(text: &str) -> Vec<String> {
+    if !text.contains('@') {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+
+    while i < len && results.len() < MAX_INLINE_WORKSPACE_MENTIONS {
+        // 1. 行首围栏代码块（```...```）整体跳过，不提取代码块内部的 @ 注解或示例路径（对齐 CommonMark 最多 3 空格缩进）。
+        if at_line_start {
+            let mut probe = i;
+            let mut lead_spaces = 0usize;
+            while probe < len && bytes[probe] == b' ' && lead_spaces < 3 {
+                probe += 1;
+                lead_spaces += 1;
+            }
+            let fence_start = probe;
+            while probe < len && bytes[probe] == b'`' {
+                probe += 1;
+            }
+            let fence_len = probe - fence_start;
+            if fence_len >= 3 {
+                let line_end = text[probe..]
+                    .find('\n')
+                    .map(|rel| probe + rel)
+                    .unwrap_or(len);
+                // CommonMark：围栏信息串不含反引号才视作块级围栏，避免把单行 ```@a``` 误判为未闭合块。
+                if !bytes[probe..line_end].contains(&b'`') {
+                    let mut cursor = if line_end < len { line_end + 1 } else { len };
+                    while cursor < len {
+                        let next_end = text[cursor..]
+                            .find('\n')
+                            .map(|rel| cursor + rel)
+                            .unwrap_or(len);
+                        let line = text[cursor..next_end].trim_end_matches('\r');
+                        let close_spaces = line.bytes().take_while(|&b| b == b' ').count();
+                        let trimmed = if close_spaces <= 3 {
+                            &line[close_spaces..]
+                        } else {
+                            ""
+                        };
+                        let close_ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+                        let rest = &trimmed[close_ticks..];
+                        cursor = if next_end < len { next_end + 1 } else { len };
+                        if close_ticks >= fence_len && rest.bytes().all(|b| matches!(b, b' ' | b'\t'))
+                        {
+                            break;
+                        }
+                    }
+                    i = cursor;
+                    at_line_start = true;
+                    continue;
+                }
+            }
+        }
+
+        // 2. 行内反引号代码段（`...` / ``...``）跳过；未闭合的反引号按普通字符继续扫描，不吞掉后文。
+        if bytes[i] == b'`' {
+            let tick_start = i;
+            while i < len && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - tick_start;
+            let mut search = i;
+            let mut matched_end = None;
+            while search < len {
+                if bytes[search] == b'`' {
+                    let run_start = search;
+                    while search < len && bytes[search] == b'`' {
+                        search += 1;
+                    }
+                    if search - run_start == tick_len {
+                        matched_end = Some(search);
+                        break;
+                    }
+                } else {
+                    search += 1;
+                }
+            }
+            if let Some(end) = matched_end {
+                at_line_start = end > 0 && bytes[end - 1] == b'\n';
+                i = end;
+            } else {
+                at_line_start = false;
+            }
+            continue;
+        }
+
+        // 3. 检测 `@` 提及
+        if bytes[i] == b'@' {
+            let left_ok = i == 0
+                || text[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_inline_mention_left_boundary);
+            if left_ok && i + 1 < len {
+                if bytes[i + 1] == b'"' {
+                    // 带引号形式 @"path with spaces"（不允许跨行，支持 \" / \\ 转义还原）
+                    let mut cursor = i + 2;
+                    let mut unescaped = String::new();
+                    let mut closed = false;
+                    while cursor < len {
+                        let ch = text[cursor..].chars().next().unwrap();
+                        if ch == '\n' || ch == '\r' {
+                            break;
+                        }
+                        if ch == '\\' && cursor + 1 < len {
+                            let next_b = bytes[cursor + 1];
+                            if next_b == b'"' {
+                                unescaped.push('"');
+                                cursor += 2;
+                                continue;
+                            }
+                            if next_b == b'\\' {
+                                unescaped.push('\\');
+                                cursor += 2;
+                                continue;
+                            }
+                        }
+                        if ch == '"' {
+                            closed = true;
+                            cursor += 1;
+                            break;
+                        }
+                        unescaped.push(ch);
+                        cursor += ch.len_utf8();
+                    }
+                    if closed {
+                        let trimmed = unescaped.trim_end_matches(['/', '\\']);
+                        if let Ok(valid) = validate_workspace_relative_path(trimmed)
+                            && seen.insert(valid.clone())
+                        {
+                            results.push(valid);
+                        }
+                        i = cursor;
+                        at_line_start = false;
+                        continue;
+                    }
+                    // 未闭合引号不吞掉同行或下一行合法提及，与前端一致仅跳过当前 `@` 继续扫描
+                    i += 1;
+                    at_line_start = false;
+                    continue;
+                } else {
+                    // 无引号形式 @relative/path
+                    let mut cursor = i + 1;
+                    while cursor < len {
+                        let ch = text[cursor..].chars().next().unwrap();
+                        if is_inline_mention_unquoted_stop(ch) {
+                            break;
+                        }
+                        cursor += ch.len_utf8();
+                    }
+                    let raw_candidate = &text[i + 1..cursor];
+                    let cleaned = strip_unquoted_mention_tail(raw_candidate);
+                    if !cleaned.is_empty()
+                        && let Ok(valid) = validate_workspace_relative_path(cleaned)
+                        && seen.insert(valid.clone())
+                    {
+                        results.push(valid);
+                    }
+                    i = cursor;
+                    at_line_start = false;
+                    continue;
+                }
+            }
+            i += 1;
+            at_line_start = false;
+            continue;
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        at_line_start = ch == '\n';
+        i += ch.len_utf8();
+    }
+
+    results
+}
+
 /// 将 `composerDraft` 内的 `quotes` 一并保留在持久化队列项上，便于前端队列条渲染引用角标。
 pub(crate) fn sanitize_quotes_for_storage(quotes: &[QuotedReferenceInput]) -> Value {
     Value::Array(
@@ -2625,5 +2932,56 @@ mod tests {
             "/fai-ops ```rs\nfn a(){}\n```\n\n> [AI] 引用二",
             30
         ));
+    }
+
+    #[test]
+    fn extract_inline_workspace_mentions_covers_paths_quotes_exclusions_and_limit() {
+        // 普通路径、目录尾 /、含空格 @"..."、\" 转义、允许左边界与尾部标点剥离
+        let text = concat!(
+            "请检查 @src/main.rs, (@crates/elves-harness/src/lib.rs) 和 @src/features/。\n",
+            "还有 [@src/app/[id]/page.tsx]，【@docs/guide.md】与 @\"my dir/sub file.txt\" ",
+            "以及 @\"dir/a\\\"b.txt\" 和 @\"my folder/\"。\n",
+            "忽略邮箱 user@example.com 与 foo@src/nope.rs，",
+            "忽略行内代码 `@src/inline.rs` 与 ``@src/inline2.rs``，",
+            "忽略非法 @../outside.txt @.git/config @/etc/passwd @C:/Windows/win.ini。\n",
+            "```rust\n// @src/in_fence.rs\n```\n",
+            "重复 @./src/main.rs 与 @src/main.rs 不重复输出，最后补 @README.md?"
+        );
+        let extracted = extract_inline_workspace_mentions(text);
+        assert_eq!(
+            extracted,
+            vec![
+                "src/main.rs",
+                "crates/elves-harness/src/lib.rs",
+                "src/features",
+                "src/app/[id]/page.tsx",
+                "docs/guide.md",
+                "my dir/sub file.txt",
+                "dir/a\"b.txt",
+                "my folder",
+                "README.md",
+            ]
+        );
+
+        // 逗号紧邻分隔与未闭合带引号不跨行，且不影响同行/下一行合法提及
+        assert_eq!(
+            extract_inline_workspace_mentions("@src/a.rs,@src/b.rs;@src/c.rs"),
+            vec!["src/a.rs", "src/b.rs", "src/c.rs"]
+        );
+        let multiline_quote = "@\"unclosed @src/same_line.rs\n@src/next_line.rs";
+        assert_eq!(
+            extract_inline_workspace_mentions(multiline_quote),
+            vec!["src/same_line.rs", "src/next_line.rs"]
+        );
+
+        // 超过 32 条上限按出现顺序截断至 32 条
+        let many = (0..40)
+            .map(|idx| format!("@src/file_{idx}.rs"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let capped = extract_inline_workspace_mentions(&many);
+        assert_eq!(capped.len(), MAX_INLINE_WORKSPACE_MENTIONS);
+        assert_eq!(capped[0], "src/file_0.rs");
+        assert_eq!(capped[31], "src/file_31.rs");
     }
 }

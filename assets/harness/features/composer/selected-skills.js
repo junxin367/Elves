@@ -34,7 +34,7 @@ export function removeAdjacentPromptToken(prompt, direction) {
   if (!selection.empty) return false;
   const $from = selection.$from;
   const target = direction < 0 ? $from.nodeBefore : $from.nodeAfter;
-  if (!target || !["skillMention", "goalBadge", "scheduledBadge"].includes(target.type.name)) {
+  if (!target || !["skillMention", "fileMention", "goalBadge", "scheduledBadge"].includes(target.type.name)) {
     return false;
   }
   const from = direction < 0 ? $from.pos - target.nodeSize : $from.pos;

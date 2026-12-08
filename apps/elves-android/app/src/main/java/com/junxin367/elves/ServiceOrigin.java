@@ -127,6 +127,7 @@ final class ServiceOrigin {
                         || "/api/workspace/preview".equals(path)
                         || "/api/workspace/file-capabilities".equals(path)
                         || "/api/workspace/paths-exist".equals(path)
+                        || "/api/workspace/mention-search".equals(path)
                         || "/api/workspace/open-in-targets".equals(path)
                         || "/api/logout".equals(path) || "/api/diagnostics".equals(path))
                 || messageSend || media;

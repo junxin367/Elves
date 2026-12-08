@@ -268,6 +268,14 @@ impl CodexHarness {
                 .cloned()
                 .ok_or_else(|| error(409, "原消息输入尚未完整加载"))?
         };
+        // 用户选择方案 A：覆写 `text["text"]` 之前先提取原消息正文，用于识别原行内 `@path` 提及对应的工作区路径，
+        // 防止编辑删掉 `@path` 后在原生 `input` 中残留幽灵 mention，同时绝不误删位于暂存目录的用户上传附件。
+        let original_text = input
+            .iter()
+            .find(|item| item["type"] == "text")
+            .and_then(|item| item["text"].as_str())
+            .unwrap_or("")
+            .to_owned();
         if let Some(text) = input.iter_mut().find(|item| item["type"] == "text") {
             text["text"] = payload["prompt"].clone();
             text["text_elements"] = json!([]);
@@ -277,43 +285,18 @@ impl CodexHarness {
                 json!({"type":"text","text":payload["prompt"],"text_elements":[]}),
             );
         }
-        // OPT-011：历史原地编辑时，先按 `_previousQuoteWorkspacePaths`（含 lib.rs 基于 Git 仓库根与 canonicalize 解析出的绝对路径
-        // 及相对路径兜底）精准移除旧工作区整文件引用 mention（绝不误删位于应用暂存目录的用户上传附件），再追加本次编辑保留的 `_workspaceMentions`。
-        // 统一先转换 `\\?\UNC\` → `//` 再剥 `\\?\`，兼容 WSL UNC、符号链接 cwd 与 Git 子目录工作区。
-        let normalize_cmp_path = |raw: &str| -> String {
-            let trimmed = raw.trim();
-            let stripped = if let Some(unc) = trimmed
-                .strip_prefix(r"\\?\UNC\")
-                .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
-                .or_else(|| trimmed.strip_prefix("//?/UNC/"))
-                .or_else(|| trimmed.strip_prefix("//?/unc/"))
-            {
-                format!("//{unc}")
-            } else if let Some(rest) = trimmed
-                .strip_prefix(r"\\?\")
-                .or_else(|| trimmed.strip_prefix("//?/"))
-            {
-                rest.to_owned()
-            } else {
-                trimmed.to_owned()
-            };
-            let unified = stripped.replace('\\', "/").trim_end_matches('/').to_owned();
-            if cfg!(windows) {
-                unified.to_ascii_lowercase()
-            } else {
-                unified
-            }
-        };
+        // OPT-011 + 方案 A：历史原地编辑时，先按 `_previousQuoteWorkspacePaths` 与原正文行内 `@path` 解析出的工作区候选路径
+        // （含词法 `ws_root.join(&rel)`、`canon_root.join(&rel)`、工作区内 `canonicalize` 及 `cwd.join(&rel)`）
+        // 精准移除旧工作区 mention（绝不误删位于应用暂存目录的用户上传附件），再追加本次编辑保留的 `_workspaceMentions`。
+        let normalize_cmp_path = crate::quote_refs::normalize_mention_cmp_path;
         let is_abs_normalized = |p: &str| -> bool {
             let bytes = p.as_bytes();
             p.starts_with('/')
                 || (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/')
         };
-        let cwd_norm = identity["thread"]["cwd"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(normalize_cmp_path);
-        let prev_quote_targets: HashSet<String> = payload["_previousQuoteWorkspacePaths"]
+        let cwd_raw = identity["thread"]["cwd"].as_str().filter(|s| !s.is_empty());
+        let cwd_norm = cwd_raw.map(normalize_cmp_path);
+        let mut prev_quote_targets: HashSet<String> = payload["_previousQuoteWorkspacePaths"]
             .as_array()
             .into_iter()
             .flatten()
@@ -336,6 +319,60 @@ impl CodexHarness {
                 })
             })
             .collect();
+        let prev_inline_rels = crate::quote_refs::extract_inline_workspace_mentions(&original_text);
+        if !prev_inline_rels.is_empty()
+            && let Some(cwd_str) = cwd_raw
+        {
+            let cwd = std::path::PathBuf::from(cwd_str);
+            let ws_root = if cwd.is_absolute() {
+                crate::workspace::resolve_workspace_root(cwd.clone(), authorization)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let rels_for_fs = prev_inline_rels;
+            let inline_candidates = tokio::task::spawn_blocking(move || {
+                let mut paths = Vec::new();
+                if let Some(ws_root) = ws_root {
+                    let canon_root = std::fs::canonicalize(&ws_root).ok();
+                    for rel in &rels_for_fs {
+                        let joined = ws_root.join(rel);
+                        paths.push(joined.to_string_lossy().into_owned());
+                        if let Some(canon) = &canon_root {
+                            paths.push(canon.join(rel).to_string_lossy().into_owned());
+                            if let Ok(canon_target) = std::fs::canonicalize(&joined)
+                                && canon_target.starts_with(canon)
+                            {
+                                paths.push(canon_target.to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                }
+                let canon_cwd = std::fs::canonicalize(&cwd).ok();
+                for rel in &rels_for_fs {
+                    let cwd_joined = cwd.join(rel);
+                    paths.push(cwd_joined.to_string_lossy().into_owned());
+                    if let Some(canon) = &canon_cwd {
+                        paths.push(canon.join(rel).to_string_lossy().into_owned());
+                        if let Ok(canon_target) = std::fs::canonicalize(&cwd_joined)
+                            && canon_target.starts_with(canon)
+                        {
+                            paths.push(canon_target.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                paths
+            })
+            .await
+            .unwrap_or_default();
+            for candidate in inline_candidates {
+                let norm = normalize_cmp_path(&candidate);
+                if !norm.is_empty() {
+                    prev_quote_targets.insert(norm);
+                }
+            }
+        }
         if !prev_quote_targets.is_empty() {
             input.retain(|item| {
                 if item["type"] != "mention" {

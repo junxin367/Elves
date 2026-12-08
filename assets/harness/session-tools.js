@@ -137,7 +137,7 @@ export function mountSessionTools(options) {
   const contexts = new Map();
   const owner = `workspace-reader-${Math.random().toString(36).slice(2)}`;
   const widthKey = "elvesWorkspacePanelWidth";
-  let disposed = false, mobile = null, sequence = 0, contextKey = "", authorizationKey = "", drag = null;
+  let disposed = false, mobile = null, sequence = 0, activeSequence = 0, contextKey = "", authorizationKey = "", drag = null;
   let currentContext = null, displayedContext = null, mobileTasks = null, mobileSubagents = null;
   // 统一追踪手机全屏覆盖层（子智能体列表、后台任务、变更/文件），保证覆盖期间主会话菜单冻结、退出后精确恢复。
   let mobileSubagentsOverlayActive = false, mobileTasksOverlayActive = false, mobileToolsOverlayActive = false;
@@ -330,6 +330,7 @@ export function mountSessionTools(options) {
   function selectTab(record, focus = false, context = currentContext) {
     if (!record || disposed || !context) return;
     if (context === currentContext) closePanelPopup();
+    record.lastActiveAt = ++activeSequence;
     context.active = record.key;
     for (const candidate of context.tabs.values()) {
       const selected = candidate === record;
@@ -725,7 +726,7 @@ export function mountSessionTools(options) {
       : item.kind === "changes" || item.kind === "change"
       ? mountSessionToolPages({ ...rendererOptions, cache: item.kind === "changes" ? options.cache : null })
       : mountSessionFiles(rendererOptions);
-    record = { key, item, tab, button, view, renderer, openContextMenu: openTabContextMenu,
+    record = { key, item, tab, button, view, renderer, lastActiveAt: ++activeSequence, openContextMenu: openTabContextMenu,
       updateState(value, source = "related") {
         if (item.kind === "side" && retainsTab())
           updateThreadState({ ...value, displayStatus: sessionStatusPresentation(value) }, source);
@@ -1054,8 +1055,75 @@ export function mountSessionTools(options) {
   if (sidebar) observer?.observe(sidebar);
   desktopMedia.addEventListener("change", syncLayout);
   updateContext();
+  function findContextForTarget(target = null) {
+    if (disposed) return null;
+    if (!target || (!target.threadId && !target.projectId)) return currentContext;
+    const targetThreadId = typeof target.threadId === "string" ? target.threadId : "";
+    const targetProjectId = !targetThreadId && typeof target.projectId === "string" ? target.projectId : "";
+    const auth = authorizationKey || authorizationIdentity();
+    for (const ctx of contexts.values()) {
+      if (authorizationIdentity(ctx.value) !== auth) continue;
+      if (targetThreadId && ctx.value?.threadId === targetThreadId) return ctx;
+      if (targetProjectId && ctx.value?.creating && ctx.value?.projectId === targetProjectId) return ctx;
+    }
+    if (currentContext && authorizationIdentity(currentContext.value) === auth) {
+      if (targetThreadId && currentContext.value?.threadId === targetThreadId) return currentContext;
+      if (targetProjectId && currentContext.value?.creating && currentContext.value?.projectId === targetProjectId) return currentContext;
+    }
+    return null;
+  }
+  function getOpenFilePaths(target = null) {
+    const context = findContextForTarget(target);
+    if (!context?.tabs?.size) return [];
+    const records = [...context.tabs.values()]
+      .filter(record => record?.item?.kind === "file" || record?.item?.kind === "change")
+      .sort((left, right) => {
+        const leftActive = left.key === context.active ? 1 : 0;
+        const rightActive = right.key === context.active ? 1 : 0;
+        if (leftActive !== rightActive) return rightActive - leftActive;
+        return (right.lastActiveAt || 0) - (left.lastActiveAt || 0);
+      });
+    const seen = new Set();
+    const paths = [];
+    for (const record of records) {
+      const rawPath = record.item.kind === "file"
+        ? record.item.path
+        : (record.item.file?.repository
+          ? `${record.item.file.repository}/${record.item.file.path}`
+          : record.item.file?.path);
+      const normalized = typeof rawPath === "string" ? rawPath.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "") : "";
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      paths.push(normalized);
+    }
+    return paths;
+  }
+  function getCachedChanges(target = null) {
+    if (disposed) return [];
+    const context = findContextForTarget(target);
+    const seen = new Set();
+    const list = [];
+    const appendFrom = entries => {
+      if (!Array.isArray(entries)) return;
+      for (const entry of entries) {
+        const path = typeof entry?.path === "string" ? entry.path.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "") : "";
+        if (!path || seen.has(path)) continue;
+        seen.add(path);
+        list.push({ path, status: typeof entry?.status === "string" && entry.status ? entry.status : "M" });
+      }
+    };
+    if (context?.tabs?.size) {
+      const changesTab = context.tabs.get(tabKey({ kind: "changes" }));
+      appendFrom(changesTab?.renderer?.getCachedChanges?.(target));
+    }
+    if (!list.length) {
+      appendFrom(mobile?.getCachedChanges?.(target));
+    }
+    return list;
+  }
   return {
     open, openFile, openChange, closeAllMobileScreens, activateThreadTab, openSideThread, openSubagent, openSubagents, openSideCreation, updateContext,
+    getOpenFilePaths, getCachedChanges,
     openTask,openTaskRecords:()=>taskPageFor({kind:"records"}),
     hasMobileOverlay: hasActiveMobileOverlay,
     hasSuspendedMobileSubagents: (parentThreadId = null) => !disposed && !desktop()
@@ -2758,6 +2826,32 @@ function mountSessionToolPages({ workspace, trigger, getContext, beforeOpen, bef
 
   return {
     updateContext,
+    getCachedChanges(target = null) {
+      if (disposed) return [];
+      const targetThreadId = typeof target?.threadId === "string" ? target.threadId : "";
+      const targetProjectId = !targetThreadId && typeof target?.projectId === "string" ? target.projectId : "";
+      let matched = null;
+      if (targetThreadId || targetProjectId) {
+        for (const candidate of projects.values()) {
+          if (!candidate?.list?.files?.length) continue;
+          if (targetThreadId && candidate.target?.threadId === targetThreadId) { matched = candidate; break; }
+          if (targetProjectId && candidate.target?.projectId === targetProjectId) { matched = candidate; break; }
+        }
+      } else if (project?.list?.files?.length) {
+        matched = project;
+      }
+      if (!matched?.list?.files?.length) return [];
+      const seen = new Set();
+      const result = [];
+      for (const file of matched.list.files) {
+        if (!file?.path) continue;
+        const full = (file.repository ? `${file.repository}/${file.path}` : file.path).replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+        if (!full || seen.has(full)) continue;
+        seen.add(full);
+        result.push({ path: full, status: typeof file.status === "string" && file.status ? file.status : "M" });
+      }
+      return result;
+    },
     setVisible(value) {
       if (visible === value) return;
       visible = value;

@@ -1131,8 +1131,8 @@ export function mountSessionFiles({
         }
         return state.file.kind === "directory" ? toggleDirectory(state.file.path) : openFileItem();
       }, "session-tools-file");
-      // 用户要求“文件”右键/手机长按使用会话同款右键菜单（本机含独立窗口与应用项，手机/远程保留打开文件、浏览器打开、复制路径与复制相对路径）；目录与不支持项保持原交互。
-      if (!isFolder && file.kind !== "unsupported" && typeof onFileContextMenu === "function") {
+      // 用户要求文件树中的文件与目录右键/手机长按均使用工作区上下文菜单（目录开放「引用此目录到输入框」与路径复制，不含纯文件打开项）；不支持项保持原交互。
+      if (file.kind !== "unsupported" && typeof onFileContextMenu === "function") {
         let press = null;
         let lastLongPressOpenedAt = 0;
         const cancelPress = (suppressClick = false) => {
@@ -1145,18 +1145,21 @@ export function mountSessionFiles({
           }
           press = null;
         };
-        const openFileMenu = event => onFileContextMenu(
-          event,
-          {
-            kind: "file",
-            path: state.file.path,
-            size: Number.isFinite(state.file.size) ? state.file.size : null,
-            root: (typeof listResponse !== "undefined" && listResponse?.root)
-              || (typeof lastKnownRoot !== "undefined" ? lastKnownRoot : ""),
-            open: openFileItem
-          },
-          { ...getContext() }
-        );
+        const openFileMenu = event => {
+          const itemIsFolder = state.file.kind === "directory";
+          return onFileContextMenu(
+            event,
+            {
+              kind: itemIsFolder ? "directory" : "file",
+              path: state.file.path,
+              size: !itemIsFolder && Number.isFinite(state.file.size) ? state.file.size : null,
+              root: (typeof listResponse !== "undefined" && listResponse?.root)
+                || (typeof lastKnownRoot !== "undefined" ? lastKnownRoot : ""),
+              ...(itemIsFolder ? {} : { open: openFileItem })
+            },
+            { ...getContext() }
+          );
+        };
         button.addEventListener("pointerdown", event => {
           if (event.isPrimary === false || event.button !== 0 || !["touch", "pen"].includes(event.pointerType)) return;
           cancelPress(false);

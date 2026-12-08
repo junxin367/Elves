@@ -277,6 +277,48 @@ fn verify_open_file(file: &File, path: &Path, root: &Path) -> Result<(), ApiErro
     Ok(())
 }
 
+/// 严格工作区路径探测结果（仅允许当前工作区物理根内的常规文件或目录）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StrictWorkspacePathKind {
+    File,
+    Directory,
+}
+
+/// 严格探测工作区物理根内的常规文件或目录类型（供 `paths-exist` 开启 `includeDirectories` 时使用）：
+/// 仅允许 `safe_relative_path` 且规范化后仍位于 `canonical_root` 内且不含 `.git` 段的真实常规文件或目录，
+/// 拒绝任何工作区外符号链接逃逸、断链、`.git` 内部路径及操作系统特殊文件。
+pub(super) fn probe_strict_workspace_kind(
+    root: &Path,
+    canonical_root: &Path,
+    relative: &str,
+) -> Option<StrictWorkspacePathKind> {
+    if !safe_relative_path(relative) {
+        return None;
+    }
+    let logical_path = root.join(relative);
+    let canonical_target = std::fs::canonicalize(&logical_path).ok()?;
+    if !canonical_target.starts_with(canonical_root) {
+        return None;
+    }
+    let rel = canonical_target.strip_prefix(canonical_root).ok()?;
+    if rel.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|value| value.eq_ignore_ascii_case(".git"))
+    }) {
+        return None;
+    }
+    let metadata = std::fs::metadata(&canonical_target).ok()?;
+    if metadata.is_file() {
+        Some(StrictWorkspacePathKind::File)
+    } else if metadata.is_dir() {
+        Some(StrictWorkspacePathKind::Directory)
+    } else {
+        None
+    }
+}
+
 /// 解析已跟踪工作树文件的真实规范路径，复用统一 `ResolvedWorkspacePath` 与常规文件校验。
 pub(super) fn tracked_local_target(
     root: &Path,

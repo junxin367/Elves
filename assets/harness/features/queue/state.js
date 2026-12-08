@@ -3,6 +3,7 @@
 import { performAndroidHapticFeedback } from "../../platform.js";
 import { sha256Hex } from "../../sha256.js";
 import { getMainConversationPane, readMainSessionState } from "../../core/pane-registry.js";
+import { MAX_FILE_MENTIONS, normalizeFileMentionEntry } from "../composer/file-mentions.js";
 import { composerPrompt } from "../composer/prompt-editor.js";
 import { validQueuedImageSources, validSkillSelection } from "../conversation/pending-state.js";
 
@@ -55,13 +56,20 @@ export const queuedEditActions = new Set(["beginQueuedEdit", "editQueued", "canc
 export const queuedEditChecks = new Map();
 export let queuedEditCheckVersion = 0;
 export function setQueuedEditCheckVersion(value) { return queuedEditCheckVersion = value; }
+function validOptionalFileMentions(value) {
+  if (value == null) return true;
+  if (!Array.isArray(value) || value.length > MAX_FILE_MENTIONS) return false;
+  return value.every(entry => Boolean(normalizeFileMentionEntry(entry)));
+}
 export function validQueuedMessageEdit(edit, depth = 0) {
   if (depth >= 32) return false;
   return !!edit && typeof edit.threadId === "string" && typeof edit.editId === "string"
     && typeof edit.deviceId === "string" && typeof edit.message?.id === "string"
     && typeof edit.originalText === "string" && typeof edit.text === "string"
     && validSkillSelection(edit.skills)
+    && validOptionalFileMentions(edit.fileMentions)
     && typeof edit.backup?.text === "string" && validSkillSelection(edit.backup.skills)
+    && validOptionalFileMentions(edit.backup.fileMentions)
     && (edit.backup.goalMode == null || typeof edit.backup.goalMode === "string" && /^[a-zA-Z0-9-]{1,100}$/.test(edit.backup.goalMode))
     && (!(edit.imageRemoval === true || edit.imageEditing === true)
       || validQueuedImageSources(edit.originalImageSources) && Array.isArray(edit.attachments))
@@ -204,9 +212,10 @@ export function queueMessageQuotes(message) {
 export function queueMessageDisplayPrompt(message) {
   const quotes = queueMessageQuotes(message);
   if (quotes.length && typeof message?.context?.composerDraft?.text === "string") {
-    // 带引用队列项展示及引导/送达临时投影须经 composerPrompt 还原内联 $skill / /skill 芯片，避免技能名丢失。
+    // 带引用队列项展示及引导/送达临时投影须经 composerPrompt 还原内联 $skill / /skill 与 @file 芯片，避免技能与文件提及丢失。
     const skills = Array.isArray(message.context.composerDraft.skills) ? message.context.composerDraft.skills : [];
-    return composerPrompt(message.context.composerDraft.text, skills).trim();
+    const fileMentions = Array.isArray(message.context.composerDraft.fileMentions) ? message.context.composerDraft.fileMentions : [];
+    return composerPrompt(message.context.composerDraft.text, skills, false, fileMentions).trim();
   }
   return queueMessageText(message);
 }

@@ -60,6 +60,7 @@ export function mountComposerScroll(refs = null) {
   const messages = refs?.messages || getMainPaneRef("messages");
   const promptEl = () => refs?.prompt || getMainPaneRef("prompt");
   const skillMenuEl = () => refs?.skillMenu || getMainPaneRef("skillMenu");
+  const fileMentionMenuEl = () => refs?.fileMentionMenu || getMainPaneRef("fileMentionMenu");
   const modelMenuEl = () => refs?.modelMenu || getMainPaneRef("modelMenu");
   if (!form || !input || !messages) {
     return { expand() {}, scrollConversation() {}, get collapsed() { return false; }, dispose() {} };
@@ -87,11 +88,12 @@ export function mountComposerScroll(refs = null) {
   };
   const expand = options => setReveal(1, options);
   const scroll = (delta, target, { recheckFollow = true } = {}) => {
-    const prompt = promptEl(), skillMenu = skillMenuEl(), modelMenu = modelMenuEl();
+    const prompt = promptEl(), skillMenu = skillMenuEl(), fileMentionMenu = fileMentionMenuEl(), modelMenu = modelMenuEl();
     if (!mobile.matches || !delta || !readMainSessionState().selectedId || readMainSessionState().creating
         || editingMessage || editingQueuedMessage
         || form.classList?.contains("is-compact-for-approval")
-        || document.activeElement === prompt || (skillMenu && !skillMenu.hidden) || (modelMenu && !modelMenu.hidden)
+        || document.activeElement === prompt || (skillMenu && !skillMenu.hidden)
+        || (fileMentionMenu && !fileMentionMenu.hidden) || (modelMenu && !modelMenu.hidden)
         || activePopup || document.querySelector("dialog[open]") || $(".workspace")?.classList.contains("sidebar-open")) {
       return { expandedNow: false };
     }

@@ -14,12 +14,14 @@ import {
   questionReplyReceipts
 } from "../approval-state.js";
 import {
-  attachmentDrafts, deleteDraft, draftKey, draftKeyBackend, draftWrites, drafts, failedInputRecoveries, goalDrafts,
+  attachmentDrafts, deleteDraft, draftKey, draftKeyBackend, draftWrites, drafts, failedInputRecoveries,
+  fileMentionDrafts, goalDrafts,
   inputDraftEmpty, matchingDraft, newDraftKey, ordinaryInputRecord, persistInputDraft,
   persistSmallInputRecoveries, quoteDrafts, recoveryGeneration, recoveryScope, scheduledAtDrafts, scheduledMessageDrafts, setRecoveryGeneration,
   setRecoveryScope, skillDrafts, smallInputStorageRecord, snapshotDraft, storeDraft, storedDraft,
-  submittedDrafts
+  submittedDrafts, validFileMentionSelection
 } from "./drafts.js";
+import { MAX_FILE_MENTIONS, normalizeFileMentionEntry } from "./file-mentions.js";
 import { shouldResetComposerModelChoice } from "./composer-rules.js";
 import { normalizeQuoteInput } from "../quotes/model.js";
 import { closeQuotePreviewPopover } from "../quotes/render.js";
@@ -51,7 +53,7 @@ import { setSelectedScheduledAt } from "./scheduled-state.js";
 import { editingMessage, setEditingMessage } from "../messages/message-edit.js";
 import { sentMessageDisplays } from "../queue/sent-display.js";
 import {
-  clearPaneEditingQueuedMessages, editingQueuedMessage, queuedEditChain, queuedEdits,
+  clearPaneEditingQueuedMessages, clearQueueReorders, editingQueuedMessage, queuedEditChain, queuedEdits,
   setEditingQueuedMessage, setPaneEditingQueuedMessage, validQueuedMessageEdit
 } from "../queue/state.js";
 import { isAntigravity, isClaude, privateInputScope } from "../session/capabilities.js";
@@ -84,7 +86,7 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   instancePermissionCatalogs.clear(); instancePermissionReads.clear();
   setSessionInstances([]); setSessionInstanceRequest(null);
   resetRelatedSessions({ persisted: true });
-  drafts.clear(); skillDrafts.clear(); attachmentDrafts.clear();
+  drafts.clear(); skillDrafts.clear(); fileMentionDrafts.clear(); attachmentDrafts.clear();
   if (typeof quoteDrafts !== "undefined") quoteDrafts.clear();
   goalDrafts.clear(); scheduledAtDrafts.clear();
   scheduledMessageDrafts.clear();
@@ -94,12 +96,13 @@ export function clearPrivateInputs({ persisted = true } = {}) {
   blockingRequestStates.clear(); approvalReplies.clear(); approvalDrafts.clear();
   if (typeof clearAllThreadDeletionPolls === "function") clearAllThreadDeletionPolls();
   threadDeletions.clear();
-  clearReceiptRegistry(); clearReceiptActivity(); setPendingSendRequest(null); setEditingQueuedMessage(null); clearPaneEditingQueuedMessages(); setEditingMessage(null);
+  clearReceiptRegistry(); clearReceiptActivity(); setPendingSendRequest(null); setEditingQueuedMessage(null); clearPaneEditingQueuedMessages(); clearQueueReorders(); setEditingMessage(null);
   clearAllGoalEditState();
   setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null); transcriptCache.clear();
   if (typeof clearAllPaneAttachments === "function") clearAllPaneAttachments();
   if (typeof getSubscribedConversationPanes === "function") {
     for (const pane of getSubscribedConversationPanes(null, { includeMain: true })) {
+      pane.composer?.setSelectedFileMentions?.([]);
       pane.composer?.clearQuotes?.({ remember: false });
     }
   }
@@ -181,7 +184,8 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
   for (const { id: savedId, value: draft } of savedDrafts) {
     const id = savedId.startsWith("$new:claude:") && value.claudeInstanceId
       ? newDraftKey(savedId.slice("$new:claude:".length), "claude", value.claudeInstanceId) : savedId;
-    if (typeof draft?.text !== "string" || !validSkillSelection(draft.skills) || !Array.isArray(draft.attachments)
+    if (typeof draft?.text !== "string" || !validSkillSelection(draft.skills)
+        || !validFileMentionSelection(draft.fileMentions) || !Array.isArray(draft.attachments)
         || id !== savedId && savedDrafts.some(entry => entry.id === id)) continue;
     if (drafts.has(id)) continue;
     if (id !== savedId) {
@@ -190,7 +194,19 @@ export async function restorePrivateInputs(value, { expected = null, requestGene
       if (currentGeneration !== recoveryGeneration || privateInputScope(session) !== scope) return;
       await recoveryStore.remove(scope, "draft", savedId);
     }
-    drafts.set(id, draft.text); skillDrafts.set(id, draft.skills || []);
+    drafts.set(id, draft.text);
+    skillDrafts.set(id, Array.isArray(draft.skills) ? draft.skills.map(skill => ({ ...skill })) : []);
+    if (Array.isArray(draft.fileMentions) && draft.fileMentions.length) {
+      const validFiles = draft.fileMentions
+        .map(entry => {
+          const normalized = normalizeFileMentionEntry(entry, draft.text.length);
+          if (normalized && Number.isFinite(entry?._order)) normalized._order = entry._order;
+          return normalized;
+        })
+        .filter(Boolean)
+        .slice(0, MAX_FILE_MENTIONS);
+      if (validFiles.length) fileMentionDrafts.set(id, validFiles);
+    }
     attachmentDrafts.set(id, draft.attachments);
     if (typeof quoteDrafts !== "undefined" && Array.isArray(draft.quotes) && draft.quotes.length) {
       const validQuotes = draft.quotes
@@ -223,7 +239,22 @@ export async function recoverFailedInput(record) {
   if (record.recoveryRef && !record.draft) throw new Error("本地草稿暂时无法读取，原回执已保留。请恢复存储后再核对，勿重新发送。");
   const scope = recoveryScope || privateInputScope(session), generation = recoveryGeneration;
   const key = record.payload.threadId || newDraftKey(record.payload.projectId, record.payload.backend, record.payload.instanceId);
-  const draft = record.draft || { text: record.payload.prompt || "", skills: record.payload.skills || [],
+  const fallbackText = typeof record.payload?.composerDraft?.text === "string"
+    ? record.payload.composerDraft.text : (record.payload.prompt || "");
+  const fallbackFileMentions = Array.isArray(record.payload?.composerDraft?.fileMentions)
+    ? record.payload.composerDraft.fileMentions
+      .map(entry => {
+        const normalized = normalizeFileMentionEntry(entry, fallbackText.length);
+        if (normalized && Number.isFinite(entry?._order)) normalized._order = entry._order;
+        return normalized;
+      })
+      .filter(Boolean)
+      .slice(0, MAX_FILE_MENTIONS)
+    : [];
+  const draft = record.draft || {
+    text: fallbackText,
+    skills: (record.payload.skills || []).map(skill => ({ ...skill })),
+    fileMentions: fallbackFileMentions,
     attachments: [...(record.payload.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
       ...(record.payload.files || [])],
     quotes: Array.isArray(record.payload.quotes) ? record.payload.quotes.map(entry => ({ ...entry })) : [],
@@ -291,6 +322,9 @@ export function restoreDraft(key) {
   const promptEl = getMainPaneRef("prompt");
   if (promptEl) promptEl.value = drafts.get(key) || "";
   setSelectedSkills((skillDrafts.get(key) || []).map(skill => ({ ...skill })));
+  if (typeof getMainPaneComposer === "function") {
+    getMainPaneComposer()?.setSelectedFileMentions?.((fileMentionDrafts.get(key) || []).map(item => ({ ...item })));
+  }
   setSelectedGoal(goalDrafts.get(key) || null);
   setSelectedScheduledAt(scheduledAtDrafts.get(key) || null);
   const scheduled = scheduledMessageDrafts.get(key);
@@ -321,15 +355,20 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = 
     const promptEl = composer?.refs?.prompt;
     if (!composer || !promptEl) return;
     const nextSkills = (display?.skills || []).map(skill => ({ ...skill }));
+    const nextFileMentions = (display?.fileMentions || []).map(item => ({ ...item }));
     const nextGoal = active.state === "editing" || active.previousEdit ? null : active.backup.goalMode || null;
     const nextScheduledAt = active.state === "editing" || active.previousEdit ? null : active.backup.scheduledAtMs || null;
     composer.state.selectedSkills = nextSkills;
+    composer.state.selectedFileMentions = nextFileMentions;
     composer.state.selectedGoal = nextGoal;
     composer.state.selectedScheduledAt = nextScheduledAt;
     if (!preserveModelVersion || active.modelChoiceVersion == null) {
       active.modelChoiceVersion = composer.state.modelChoiceVersion;
     }
-    writePromptContent(promptEl, display?.text || "", nextSkills, !!nextGoal, nextScheduledAt, { resetHistory: true });
+    writePromptContent(promptEl, display?.text || "", nextSkills, !!nextGoal, nextScheduledAt, {
+      fileMentions: nextFileMentions,
+      resetHistory: true
+    });
     composer.attachments?.setAttachments?.(display?.attachments || [], {
       readOnly: !!activeEdit && activeEdit.imageEditing !== true,
       removableRemote: !!activeEdit && activeEdit.imageRemoval === true
@@ -342,6 +381,9 @@ export function restoreQueuedMessageEdit({ preserveModelVersion = false, pane = 
   const promptEl = getMainPaneRef("prompt");
   if (promptEl) promptEl.value = display?.text || "";
   setSelectedSkills((display?.skills || []).map(skill => ({ ...skill })));
+  if (typeof getMainPaneComposer === "function") {
+    getMainPaneComposer()?.setSelectedFileMentions?.((display?.fileMentions || []).map(item => ({ ...item })));
+  }
   setSelectedGoal(active.state === "editing" || active.previousEdit ? null : active.backup.goalMode || null);
   setSelectedScheduledAt(active.state === "editing" || active.previousEdit ? null : active.backup.scheduledAtMs || null);
   // 模型选择属于后续发送，不存入队列消息；每次恢复编辑时记录当前选择版本，结束编辑不能覆盖后来选择。
@@ -403,7 +445,10 @@ export function clearSubmittedDraft(payload, current = true) {
       if (promptEl) promptEl.value = "";
       setSelectedSkills([]); setSelectedGoal(null); setSelectedScheduledAt(null);
       getMainPaneAttachments()?.clear?.();
-      if (typeof getMainPaneComposer === "function") getMainPaneComposer()?.clearQuotes?.({ remember: false });
+      if (typeof getMainPaneComposer === "function") {
+        getMainPaneComposer()?.setSelectedFileMentions?.([]);
+        getMainPaneComposer()?.clearQuotes?.({ remember: false });
+      }
       renderSelectedSkills();
     }
   }

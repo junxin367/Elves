@@ -20,7 +20,6 @@ import { recoveryGeneration } from "../composer/drafts.js";
 import { normalizeRelatedView, privateInputScope, validRelatedThreadId } from "../session/capabilities.js";
 import { fileOpenInMenu } from "../session/open-in.js";
 import { resolveTargetWritablePane } from "../quotes/selection.js";
-import { notifyQuoteAdded } from "../quotes/toolbar.js";
 import { relatedThreadViews } from "../session/related-state.js";
 import { threadDeleted, threadDeletionLocked } from "./deletion-state.js";
 import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
@@ -271,8 +270,16 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
   // 用户要求（UI-005）：文件、变更与会话正文共用同款右键菜单，按真实文件能力与场景隐藏不适用项（不置灰占位）；
   // 本机桌面端含“独立窗口打开”和本机应用项；远程 PC、手机、PWA 与 Android 移除独立窗口、Explorer 与打开方式。
   const { root = "", repositoryRoot = "", status = "", size = null, open: openItem = null, ...previewTarget } = preview || {};
-  const target = normalizeWorkspacePreview({ ...previewTarget, ...(context?.threadId ? { threadId: context.threadId }
-    : context?.creating && context?.projectId ? { projectId: context.projectId } : {}) });
+  const isDirectoryPreview = previewTarget?.kind === "directory";
+  const normalizedTarget = normalizeWorkspacePreview({
+    ...previewTarget,
+    ...(isDirectoryPreview ? { kind: "file" } : {}),
+    ...(context?.threadId ? { threadId: context.threadId }
+      : context?.creating && context?.projectId ? { projectId: context.projectId } : {})
+  });
+  const target = normalizedTarget
+    ? (isDirectoryPreview ? { ...normalizedTarget, kind: "directory" } : normalizedTarget)
+    : null;
   const trigger = event?.currentTarget;
   if (!target || !trigger?.isConnected) return;
   const owns = () => !!session && context.deviceId === session.device.id
@@ -312,14 +319,15 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
     };
   // 变更项在嵌套子仓库或会话位于 Git 子目录时，将拼好项目/仓库根的完整路径交给后端接口，避免相对 cwd 误定位。
   const servicePath = fullPath || relativePath || target.path;
-  const showIndependentWindow = independentWindowAvailable("openPreview");
+  const isDirectory = target.kind === "directory";
+  const showIndependentWindow = !isDirectory && independentWindowAvailable("openPreview");
   const opening = typeof fileOpenInMenu === "function"
     ? fileOpenInMenu(servicePath, {
       getItem: () => owns() && target.threadId ? resolveThreadItem() : null,
       getProject: () => owns() && !target.threadId && target.projectId ? resolveProjectItem() : null
     })
     : null;
-  const canOpenBrowser = !isAndroidContainer() || !!target.threadId;
+  const canOpenBrowser = !isDirectory && (!isAndroidContainer() || !!target.threadId);
 
   // 按方案 B 统一右键菜单规范配置 112px（COMPACT_CONTEXT_MENU_MIN_WIDTH）紧凑自适应宽度，避免整行触发器拉宽菜单；
   // 菜单无障碍名通过 popupLabel 传递，不向 role="treeitem" 写入 aria-haspopup / aria-expanded 污染树节点语义。
@@ -335,7 +343,7 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
       status,
       size: Number.isFinite(size) ? size : null,
       capabilities,
-      canOpenFile: typeof openItem === "function",
+      canOpenFile: !isDirectory && typeof openItem === "function",
       onOpenFile: () => { if (owns()) openItem?.(); },
       showIndependentWindow,
       canOpenIndependentWindow: showIndependentWindow,
@@ -354,30 +362,36 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
       },
       opening,
       canQuoteFile: Boolean(relativePath && typeof resolveTargetWritablePane === "function"
-        && resolveTargetWritablePane(trigger, { sourceThreadId: target.threadId || "" })),
+        && (() => {
+          const targetPane = resolveTargetWritablePane(trigger, { sourceThreadId: target.threadId || "" });
+          return Boolean(targetPane?.composer?.canInsertFileMention?.() ?? targetPane?.composer?.insertFileMention);
+        })()),
       onQuoteFile: (relPath, info) => {
         if (!owns() || typeof resolveTargetWritablePane !== "function") return;
         const targetPane = resolveTargetWritablePane(trigger, { sourceThreadId: target.threadId || "" });
-        if (!targetPane?.composer?.addQuote) return;
+        if (!targetPane?.composer?.insertFileMention) return;
         const inMobileFullScreen = Boolean(
           trigger?.closest?.(".session-tools-screen") && !trigger?.closest?.(".workspace-reader")
         );
-        // 变更列表 target.kind 恒为 "change"，必须优先采用菜单透传的权威 capabilities.kind 区分目录/子模块与普通文件。
+        // 变更列表 target.kind 恒为 "change"，必须优先采用菜单透传的权威 capabilities.kind 区分目录/子模块与普通文件；
+        // 用户选择方案 A：文件树/变更列表右键「引用此文件/目录到输入框」改为直接插入行内 `@` 工作区提及原子节点，
+        // 移动端全屏文件/变更页插入后仅弹轻提示，不误记顶部引用胶囊计数。
         const isDir = info?.isDirectory === true || capabilities?.kind === "directory" || target.kind === "directory";
-        const res = targetPane.composer.addQuote({
-          kind: "workspaceFile",
+        const res = targetPane.composer.insertFileMention({
           path: relPath,
-          fileKind: isDir ? "folder" : "file",
-          ...(target.threadId ? { sourceThreadId: target.threadId } : {})
+          isDir
         }, {
           focus: !inMobileFullScreen,
           expandApproval: !inMobileFullScreen
         });
         if (!res?.ok) {
-          if (res?.error) notice(res.error, !res.duplicate);
+          if (res?.error) notice(res.error, true);
           return;
         }
-        notifyQuoteAdded(targetPane, { inMobileFullScreen });
+        if (inMobileFullScreen) {
+          const baseName = res.baseName || String(relPath || "").replace(/[\\/]+$/, "").split(/[\\/]/).at(-1) || relPath;
+          notice(`已插入 @${baseName}${isDir ? "/" : ""}`);
+        }
       },
       fullPath,
       relativePath,
@@ -385,15 +399,17 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
       onCopyRelativePath: value => { if (owns() && typeof copyText === "function") void copyText(value); }
     })
     : [
-      { value: "openFile", label: "打开文件", icon: "folder", disabled: typeof openItem !== "function",
-        action: () => { if (owns()) openItem?.(); } },
-      ...(showIndependentWindow ? [{ value: "openPreviewWindow", label: "独立窗口打开", icon: "window", action: () => {
-        if (!independentWindowAvailable("openPreview") || !owns()) return;
-        openWorkspacePreviewWindow(target, session, message => notice(message, true));
-      } }] : []),
-      { value: "openBrowser", label: "浏览器打开", icon: "globe", disabled: !canOpenBrowser,
-        action: () => { if (owns() && typeof openLocalFileInBrowser === "function") void openLocalFileInBrowser(servicePath, target.threadId || null, target.projectId || null); } },
-      { value: "copyPath", label: "复制路径", icon: "copy", separatorBefore: true, disabled: !fullPath,
+      ...(!isDirectory ? [
+        { value: "openFile", label: "打开文件", icon: "folder", disabled: typeof openItem !== "function",
+          action: () => { if (owns()) openItem?.(); } },
+        ...(showIndependentWindow ? [{ value: "openPreviewWindow", label: "独立窗口打开", icon: "window", action: () => {
+          if (!independentWindowAvailable("openPreview") || !owns()) return;
+          openWorkspacePreviewWindow(target, session, message => notice(message, true));
+        } }] : []),
+        { value: "openBrowser", label: "浏览器打开", icon: "globe", disabled: !canOpenBrowser,
+          action: () => { if (owns() && typeof openLocalFileInBrowser === "function") void openLocalFileInBrowser(servicePath, target.threadId || null, target.projectId || null); } }
+      ] : []),
+      { value: "copyPath", label: "复制路径", icon: "copy", separatorBefore: !isDirectory, disabled: !fullPath,
         action: () => { if (owns() && typeof copyText === "function") void copyText(fullPath); } },
       { value: "copyRelativePath", label: "复制相对路径", icon: "copy", disabled: !relativePath,
         action: () => { if (owns() && typeof copyText === "function") void copyText(relativePath); } }
@@ -414,7 +430,8 @@ export function openWorkspaceFileContextMenu(event, preview, context) {
       ]),
       payload: {
         ...(target.threadId ? { threadId: target.threadId } : { projectId: target.projectId }),
-        kind: target.kind,
+        // 后端 /api/workspace/file-capabilities 仅接受 "file" | "change"，并在磁盘探测时自动返回真实 kind: "directory"。
+        kind: target.kind === "change" ? "change" : "file",
         path: probePath,
         ...(target.kind === "change"
           ? { section: target.section, ...(target.repository ? { repository: target.repository } : {}) }

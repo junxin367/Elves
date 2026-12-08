@@ -254,9 +254,13 @@ async function restoreScheduledWithdrawal(record, result, { interactive = true }
     renderScheduledMessages();
   }
   const input = queuedMessageInputDraft({ text: source.prompt, context: source });
-  const shift = input.text.startsWith(" ") && !input.skills.some(skill => (skill._offset || 0) === 0) ? 0 : 1;
+  const shift = input.text.startsWith(" ")
+    && !input.skills.some(skill => (skill._offset || 0) === 0)
+    && !(input.fileMentions || []).some(item => (item._offset || 0) === 0)
+    ? 0 : 1;
   const draft = { text: shift ? ` ${input.text}` : input.text,
     skills: input.skills.map(skill => ({ ...skill, _offset: (skill._offset || 0) + shift })),
+    fileMentions: (input.fileMentions || []).map(item => ({ ...item, _offset: (item._offset || 0) + shift })),
     attachments: [...(source.images || []).map(image => ({ ...image, kind: image.staged ? "staged-image" : "inline" })),
       ...(source.files || [])],
     quotes: Array.isArray(input.quotes) ? input.quotes.map(entry => ({ ...entry })) : [],

@@ -58,20 +58,70 @@ function escapeRichClipboardHtml(value) {
 const RICH_CLIPBOARD_BLOCK_TAGS = new Set(["DIV", "P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6", "PRE"]);
 const RICH_CLIPBOARD_CONTAINER_BLOCKS = new Set(["UL", "OL", "TABLE", "TBODY", "THEAD", "TFOOT", "TR", "BLOCKQUOTE", "DIV", "SECTION", "ARTICLE"]);
 
-// 供编辑区与历史用户气泡右键复制共用的 Skill 选区富文本序列化器：
-// 选区包含完整 .inline-skill / .message-skill 时输出可读纯文本与精简 data-skill-* HTML；
-// 不含完整 Skill（含气泡内仅半选部分名称文字或仅擦到图标 0 字符边界）时返回 null，回退普通纯文本复制。
+// ui 层严禁反向依赖 features 层，此处内联极简同构路径校验与 Token 格式化供剪贴板富文本序列化使用
+// （同步核对：features/composer/file-mentions.js 与 features/quotes/model.js）。
+function parseClipboardFileMentionPath(raw) {
+  const value = String(raw ?? "");
+  const isDirHint = /[\\/]+$/.test(value);
+  const stripped = value.replace(/[\\/]+$/, "");
+  if (!stripped || stripped.length > 1024 || /[\x00-\x1f\x7f\u200b]/.test(stripped) || /^\s|\s$/.test(stripped)) {
+    return { path: "", isDirHint: false };
+  }
+  if (stripped.startsWith("/") || stripped.startsWith("\\") || stripped.includes(":")) {
+    return { path: "", isDirHint: false };
+  }
+  const parts = [];
+  for (const segment of stripped.replaceAll("\\", "/").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === ".." || segment.toLowerCase() === ".git" || /[ .]$/.test(segment)) {
+      return { path: "", isDirHint: false };
+    }
+    parts.push(segment);
+  }
+  const path = parts.join("/");
+  return { path, isDirHint: Boolean(path && isDirHint) };
+}
+
+function formatClipboardFileMentionToken(path, isDir = false) {
+  const displayPath = isDir ? `${path}/` : path;
+  if (/[\s"]/.test(displayPath)) {
+    return `@"${displayPath.replaceAll('"', '\\"')}"`;
+  }
+  return `@${displayPath}`;
+}
+
+// 供编辑区与历史用户气泡右键复制共用的 Skill / 工作区文件提及选区富文本序列化器：
+// 选区包含完整 .inline-skill / .message-skill 或 .inline-file / .message-file-mention 时输出可读纯文本与精简 HTML；
+// 不含完整芯片（含气泡内仅半选部分名称文字或仅擦到图标 0 字符边界）时返回 null，回退普通纯文本复制。
 export function serializeRichSkillSelection(range) {
   if (!range || range.collapsed || typeof range.cloneContents !== "function") return null;
   const fragment = range.cloneContents();
+  const RICH_CHIP_SELECTOR = ".inline-skill[data-skill-path], .message-skill[data-skill-path], .inline-file[data-file-mention-path], .message-file-mention[data-file-mention-path]";
   const buildSkillHtml = (rawName, rawPath, label) =>
     `<span class="inline-skill" data-elves-skill="1" data-skill-name="${escapeRichClipboardHtml(rawName)}" data-skill-path="${escapeRichClipboardHtml(rawPath)}" data-skill-display-name="${escapeRichClipboardHtml(label)}">${escapeRichClipboardHtml(label)}</span>`;
-  if (!fragment?.querySelector?.(".inline-skill[data-skill-path], .message-skill[data-skill-path]")) {
+  const buildFileMentionHtml = (path, isDir, displayText) => {
+    const token = formatClipboardFileMentionToken(path, isDir);
+    const label = displayText || `${path.split("/").at(-1) || path}${isDir ? "/" : ""}`;
+    return `<span class="inline-file" data-elves-file-mention="1" data-file-mention-path="${escapeRichClipboardHtml(path)}" data-file-mention-dir="${isDir ? "true" : "false"}" data-file-mention-token="${escapeRichClipboardHtml(token)}">${escapeRichClipboardHtml(label)}</span>`;
+  };
+  if (!fragment?.querySelector?.(RICH_CHIP_SELECTOR)) {
     // 单气泡/单标签内部双击或纯文字拖选时，cloneContents() 仅含内层文本而无外层节点，需回查 commonAncestorContainer。
     const ancestor = range.commonAncestorContainer;
     const ancestorEl = ancestor?.nodeType === 1 ? ancestor : ancestor?.parentElement;
-    const host = ancestorEl?.closest?.(".inline-skill[data-skill-path], .message-skill[data-skill-path]");
+    const host = ancestorEl?.closest?.(RICH_CHIP_SELECTOR);
     if (!host) return null;
+    if (host.classList?.contains?.("inline-file") || host.classList?.contains?.("message-file-mention")) {
+      const parsed = parseClipboardFileMentionPath(host.dataset?.fileMentionPath || host.getAttribute?.("data-file-mention-path") || "");
+      const isDir = host.dataset?.fileMentionDir === "true"
+        || host.getAttribute?.("data-file-mention-dir") === "true"
+        || parsed.isDirHint;
+      const fullText = String(host.querySelector?.(".inline-file-name")?.textContent || host.textContent || "").trim();
+      const selectedText = String(fragment?.textContent || range.toString?.() || "").trim();
+      if (!parsed.path || !selectedText) return null;
+      const token = formatClipboardFileMentionToken(parsed.path, isDir);
+      if (fullText && selectedText !== fullText && selectedText !== parsed.path && selectedText !== token) return null;
+      return { plain: token, html: buildFileMentionHtml(parsed.path, isDir, fullText || selectedText) };
+    }
     const rawName = String(host.dataset?.skillName || host.getAttribute?.("data-skill-name") || "").trim();
     const rawPath = String(host.dataset?.skillPath || host.getAttribute?.("data-skill-path") || "").trim();
     const attrDisplay = String(host.dataset?.skillDisplayName || host.getAttribute?.("data-skill-display-name") || "").trim();
@@ -87,7 +137,7 @@ export function serializeRichSkillSelection(range) {
   let plain = "";
   let html = "";
   let hasContent = false;
-  let hasCompleteSkill = false;
+  let hasCompleteRichChip = false;
   let pendingBlockBreak = false;
   const appendBreak = () => {
     plain += "\n";
@@ -117,6 +167,28 @@ export function serializeRichSkillSelection(range) {
     if (node.nodeType !== 1 || node.hasAttribute?.("data-prompt-tail")) return;
     const cls = node.classList;
     if (cls?.contains?.("inline-goal") || cls?.contains?.("inline-scheduled")) return;
+    if (cls?.contains?.("inline-file") || cls?.contains?.("message-file-mention")) {
+      const parsed = parseClipboardFileMentionPath(node.dataset?.fileMentionPath || node.getAttribute?.("data-file-mention-path") || "");
+      const isDir = node.dataset?.fileMentionDir === "true"
+        || node.getAttribute?.("data-file-mention-dir") === "true"
+        || parsed.isDirHint;
+      const visibleText = String(node.querySelector?.(".inline-file-name")?.textContent || node.textContent || "").trim();
+      if (!visibleText) return;
+      const expectedDisplay = String(node.dataset?.fileMentionDisplay || node.getAttribute?.("data-file-mention-display") || "").trim();
+      const base = parsed.path ? `${parsed.path.split("/").at(-1) || parsed.path}${isDir ? "/" : ""}` : "";
+      const isPartial = Boolean(expectedDisplay && visibleText !== expectedDisplay && visibleText !== base && visibleText !== parsed.path);
+      if (pendingBlockBreak) flushBlockBreak();
+      if (!isPartial && parsed.path) {
+        hasCompleteRichChip = true;
+        plain += formatClipboardFileMentionToken(parsed.path, isDir);
+        html += buildFileMentionHtml(parsed.path, isDir, expectedDisplay || visibleText);
+      } else {
+        plain += visibleText;
+        html += escapeRichClipboardHtml(visibleText);
+      }
+      hasContent = true;
+      return;
+    }
     if (cls?.contains?.("inline-skill") || cls?.contains?.("message-skill")) {
       const rawName = String(node.dataset?.skillName || node.getAttribute?.("data-skill-name") || "").trim();
       const rawPath = String(node.dataset?.skillPath || node.getAttribute?.("data-skill-path") || "").trim();
@@ -129,7 +201,7 @@ export function serializeRichSkillSelection(range) {
       const label = isPartial ? visibleText : (attrDisplay || visibleText || rawName);
       plain += (!isPartial && isCommandSkillPath(rawPath) && rawName) ? `/${rawName}` : label;
       if (!isPartial && rawName && rawPath) {
-        hasCompleteSkill = true;
+        hasCompleteRichChip = true;
         html += buildSkillHtml(rawName, rawPath, label);
       } else {
         html += escapeRichClipboardHtml(label);
@@ -150,7 +222,7 @@ export function serializeRichSkillSelection(range) {
     if (block && hasContent) pendingBlockBreak = true;
   };
   for (const child of fragment.childNodes || []) visit(child, "", false);
-  if (!hasCompleteSkill) return null;
+  if (!hasCompleteRichChip) return null;
   return { plain, html };
 }
 
