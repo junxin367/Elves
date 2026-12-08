@@ -20,6 +20,7 @@ import {
   setRecoveryScope, skillDrafts, smallInputStorageRecord, snapshotDraft, storeDraft, storedDraft,
   submittedDrafts
 } from "./drafts.js";
+import { shouldResetComposerModelChoice } from "./composer-rules.js";
 import { normalizeQuoteInput } from "../quotes/model.js";
 import { closeQuotePreviewPopover } from "../quotes/render.js";
 import { dismissQuoteSelectionOverlays } from "../quotes/toolbar.js";
@@ -329,7 +330,12 @@ export function clearSubmittedDraft(payload, current = true) {
   const composerState = readMainComposerState();
   // 用户要求拒绝原生模型切换后显示原模型；送达后交给原生设置状态展示，不保留已提交的本地覆盖值。
   // 菜单后来做出的新选择有独立版本，迟到回执不能清掉新草稿的模型或等级。
-  if (current && choice && choice.version === composerState.modelChoiceVersion && (isClaude() || isAntigravity())) {
+  // 架构收敛（OPT-003 方案 B / R3-2）：复用 composer-rules.js 单一权威判定函数，且向下游明确传递 allowModelReset: false 避免重复清理。
+  if (current && shouldResetComposerModelChoice(payload, choice, {
+    allowModelReset: true,
+    currentVersion: composerState.modelChoiceVersion,
+    backend: isClaude() ? "claude" : isAntigravity() ? "antigravity" : ""
+  })) {
     if (composerState.selectedModel === choice.model) setSelectedModel("");
     if (composerState.selectedEffort === choice.effort) setSelectedEffort("");
   }
@@ -356,7 +362,8 @@ export function clearSubmittedDraft(payload, current = true) {
   if (currentDraft && matchingDraft(currentDraft, payload)) {
     const composer = typeof getMainPaneComposer === "function" ? getMainPaneComposer() : null;
     if (composer && typeof composer.clearSubmittedInput === "function") {
-      composer.clearSubmittedInput(payload, { persistDelete: false });
+      // 主面板模型重置已由本函数顶部统一判定完毕，传递 allowModelReset: false 避免下游重复清理或绕过守卫。
+      composer.clearSubmittedInput(payload, { persistDelete: false, allowModelReset: false });
     } else {
       const promptEl = getMainPaneRef("prompt");
       if (promptEl) promptEl.value = "";

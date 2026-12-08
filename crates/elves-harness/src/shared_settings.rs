@@ -48,6 +48,10 @@ fn empty_object() -> Value {
 pub(super) fn defaults() -> Value {
     json!({
         "conversationWidth":950,"projectThreadLimit":5,
+        // 用户拍板（OPT-010 + OPT-003，2026-12-08）：两项会话发送偏好统一存入同一 Harness 共享设置，多端实时同步：
+        // - sendShortcut：会话发送快捷键，合法枚举 "ctrl_enter" | "enter"，默认 "ctrl_enter"（Ctrl/⌘+Enter 发送、Enter 换行；选 enter 时 Enter 发送、Ctrl/⌘+Enter 主换行且保留 Shift+Enter 兼容换行）；
+        // - sessionSendMode：执行中「发送当前」方式，合法枚举 "queue" | "steer"，默认 "queue"（排队方式；选 steer 时执行中直发原生引导，遇受限态静默自动降级入队）。
+        "sendShortcut":"ctrl_enter","sessionSendMode":"queue",
         "sessionTypes":{"codex":true,"claude":false,"antigravity":false},"sessionInstances":null,"sessionFilter":"all",
         // 用户要求最近会话“优先事项”分组支持跨端共享的排序规则（default=加入顺序，status=状态优先），默认按加入顺序。
         "sidebar":{"mode":null,"chats":null,"projects":null,"pinned":null,"showPinned":false,"prioritySort":"default"},
@@ -85,6 +89,8 @@ fn validate(value: &Value) -> Result<(), ApiError> {
         &[
             "conversationWidth",
             "projectThreadLimit",
+            "sendShortcut",
+            "sessionSendMode",
             "sessionTypes",
             "sessionInstances",
             "sessionFilter",
@@ -100,6 +106,8 @@ fn validate(value: &Value) -> Result<(), ApiError> {
         || !value["projectThreadLimit"]
             .as_u64()
             .is_some_and(|limit| [5, 10, 20, 50].contains(&limit))
+        || !matches!(value["sendShortcut"].as_str(), Some("ctrl_enter" | "enter"))
+        || !matches!(value["sessionSendMode"].as_str(), Some("queue" | "steer"))
     {
         return Err(invalid());
     }
@@ -423,7 +431,7 @@ impl SharedSettings {
         controller.publish_event(json!({"method":"remote/settingsChanged","params":params}));
     }
 
-    async fn update(
+    pub(crate) async fn update(
         &self,
         payload: &Value,
         authorization: &HarnessAuthorization,
@@ -1252,6 +1260,112 @@ mod shared_settings_development {
         assert_eq!(
             settings.snapshot().await.unwrap()["revision"],
             back["revision"]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_shortcut_and_session_send_mode_defaults_save_and_validate() {
+        let (directory, auth) = fixture().await;
+        let settings = &auth.controller.shared_settings;
+
+        // 1) 默认值保持现行习惯：Ctrl+Enter 发送（ctrl_enter）与排队方式（queue）
+        let initial = settings.snapshot().await.unwrap();
+        assert_eq!(initial["settings"]["sendShortcut"], "ctrl_enter");
+        assert_eq!(initial["settings"]["sessionSendMode"], "queue");
+
+        // 2) 分别增量保存两项偏好并跨重开持久化
+        let updated = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": initial["revision"],
+                    "base": initial["settings"],
+                    "patch": {
+                        "sendShortcut": "enter",
+                        "sessionSendMode": "steer"
+                    }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated["settings"]["sendShortcut"], "enter");
+        assert_eq!(updated["settings"]["sessionSendMode"], "steer");
+
+        let reopened = SharedSettings::new(directory.path())
+            .snapshot()
+            .await
+            .unwrap();
+        assert_eq!(reopened["settings"]["sendShortcut"], "enter");
+        assert_eq!(reopened["settings"]["sessionSendMode"], "steer");
+
+        // 3) 不同字段并发增量保存可合并；同字段过期基线冲突返回 409
+        let branch_a = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": updated["revision"],
+                    "base": updated["settings"],
+                    "patch": { "sendShortcut": "ctrl_enter" }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        let merged_b = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": updated["revision"],
+                    "base": updated["settings"],
+                    "patch": { "sessionSendMode": "queue" }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged_b["settings"]["sendShortcut"], "ctrl_enter");
+        assert_eq!(merged_b["settings"]["sessionSendMode"], "queue");
+        let conflict = settings
+            .update(
+                &json!({
+                    "operation": "save",
+                    "expectedRevision": branch_a["revision"],
+                    "base": updated["settings"],
+                    "patch": { "sessionSendMode": "steer" }
+                }),
+                &auth,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code, 409);
+
+        // 4) 非法枚举值必须返回 400 且不推进 revision
+        for (field, bad) in [
+            ("sendShortcut", json!("shift_enter")),
+            ("sendShortcut", json!("")),
+            ("sendShortcut", json!(null)),
+            ("sessionSendMode", json!("direct")),
+            ("sessionSendMode", json!("")),
+            ("sessionSendMode", json!(true)),
+        ] {
+            let err = settings
+                .update(
+                    &json!({
+                        "operation": "save",
+                        "expectedRevision": merged_b["revision"],
+                        "base": merged_b["settings"],
+                        "patch": { field: bad }
+                    }),
+                    &auth,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, 400);
+        }
+        assert_eq!(
+            settings.snapshot().await.unwrap()["revision"],
+            merged_b["revision"]
         );
     }
 }

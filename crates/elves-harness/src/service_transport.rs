@@ -1,6 +1,7 @@
 //! 独立原生子进程的标准输入派发；只管理授权和写入回执，不连接 Codex App。
 use crate::codex_service::{ServiceDispatchGuard, ServiceDispatchPermit};
 use anyhow::ensure;
+use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -124,6 +125,47 @@ pub(crate) async fn guarded_write(
     Ok(())
 }
 
+/// 架构收敛（OPT-003 方案 B）：跨 Codex 主/侧边、Claude 与 Antigravity 统一判定一次派发失败是否“明确未送达”。
+/// 覆盖业务/参数显式拒绝（`ApiError { outcome_unknown: false }`）与通道写入前失败（`DispatchFailure { dispatched: false }`），
+/// 杜绝各引擎手写 downcast 遗漏分支导致明确未发出的消息误落入 `unknown` 锁死队列。
+pub(crate) fn is_confirmed_not_sent(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<crate::ApiError>()
+        .is_some_and(|error| !error.outcome_unknown)
+        || err
+            .downcast_ref::<DispatchFailure>()
+            .is_some_and(|error| !error.dispatched)
+}
+
+/// 架构收敛（OPT-003 方案 B）：统一判定发送/创建回执是否属于“已确认被原生接受”，
+/// 同时供 `conversation_naming` 与 `send_timing_tracker` 复用，消除多处散落字符串黑名单漂移。
+pub(crate) fn is_confirmed_accepted_send_result(result: &Value) -> bool {
+    result["ok"] == true
+        && result["queued"] != true
+        && !matches!(
+            result["deliveryState"].as_str(),
+            Some("queued" | "notSent" | "unknown" | "sending")
+        )
+        && result["rejected"] != true
+        && result["confirmed"] != false
+        && result["outcomeUnknown"] != true
+}
+
+/// 架构收敛（OPT-003 方案 B）：判定临时侧边 `side.sent` 中的回执是否仍处于未确认（在途 `sending` 或结果 `unknown`）保护态。
+pub(crate) fn is_unconfirmed_side_receipt(result: &Value) -> bool {
+    result["outcomeUnknown"] == true
+        || matches!(
+            result["deliveryState"].as_str(),
+            Some("unknown" | "sending")
+        )
+}
+
+/// 架构收敛（OPT-003 方案 B）：判定临时侧边 `side.sent` 中的回执是否可经人工 `removeQueued(confirmed: true)` 核销；
+/// 严格排除在途 `deliveryState == "sending"` 占位，避免破坏并发防双发门禁。
+pub(crate) fn is_removable_unknown_side_receipt(result: &Value) -> bool {
+    result["deliveryState"] != "sending"
+        && (result["outcomeUnknown"] == true || result["deliveryState"] == "unknown")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +200,58 @@ mod tests {
         assert!(error.downcast_ref::<AuthorizationMarker>().is_some());
         let failure = error.downcast_ref::<DispatchFailure>().unwrap();
         assert!(!failure.dispatched);
+        assert!(is_confirmed_not_sent(&error));
+    }
+
+    #[test]
+    fn send_outcome_primitives_classify_errors_and_receipts_consistently() {
+        use serde_json::json;
+
+        assert!(is_confirmed_not_sent(&anyhow::Error::from(
+            crate::ApiError::new(409, "rejected before send")
+        )));
+        assert!(!is_confirmed_not_sent(&anyhow::Error::from(
+            crate::ApiError {
+                code: 503,
+                message: "timeout".into(),
+                outcome_unknown: true,
+            }
+        )));
+        assert!(is_confirmed_not_sent(&anyhow::Error::from(
+            DispatchFailure::unwritten("queue full")
+        )));
+        assert!(!is_confirmed_not_sent(&anyhow::Error::from(
+            DispatchFailure {
+                dispatched: true,
+                message: "already written".into(),
+            }
+        )));
+        assert!(!is_confirmed_not_sent(&anyhow::anyhow!("unknown io error")));
+
+        assert!(is_confirmed_accepted_send_result(&json!({
+            "ok": true, "confirmed": true, "deliveryState": "accepted"
+        })));
+        assert!(!is_confirmed_accepted_send_result(&json!({
+            "ok": true, "confirmed": true, "deliveryState": "queued"
+        })));
+        assert!(!is_confirmed_accepted_send_result(&json!({
+            "ok": true, "confirmed": true, "deliveryState": "notSent", "rejected": true
+        })));
+        assert!(!is_confirmed_accepted_send_result(&json!({
+            "ok": true, "confirmed": false, "deliveryState": "unknown"
+        })));
+        assert!(!is_confirmed_accepted_send_result(&json!({
+            "ok": true, "outcomeUnknown": true
+        })));
+
+        let sending = json!({"outcomeUnknown": true, "deliveryState": "sending"});
+        let unknown = json!({"outcomeUnknown": true, "deliveryState": "unknown"});
+        let not_sent = json!({"ok": true, "confirmed": true, "deliveryState": "notSent", "rejected": true});
+        assert!(is_unconfirmed_side_receipt(&sending));
+        assert!(is_unconfirmed_side_receipt(&unknown));
+        assert!(!is_unconfirmed_side_receipt(&not_sent));
+        assert!(!is_removable_unknown_side_receipt(&sending));
+        assert!(is_removable_unknown_side_receipt(&unknown));
+        assert!(!is_removable_unknown_side_receipt(&not_sent));
     }
 }

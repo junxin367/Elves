@@ -3928,6 +3928,19 @@ body{font-weight:var(--ui-font-weight,400)}
     max-width:58%;flex-shrink:1
   }
 }
+/* 用户拍板（OPT-010 + OPT-003，2026-12-07 审定稿）：常规页「会话发送」分组复用公共 ui/segmented.js，
+ * 外框严格对齐设置页 36px 控件基线（1px×2 边框 + 2px×2 内边距 + 30px 项高 = 36px，与 61px 行高基线一致）；
+ * 窄屏（<=760px）切为上下排布并等分两列，确保 360px 视口不截断不溢出。同步核对：dialog.js、ui/segmented.js。 */
+.appearance-screen .appearance-card .appearance-field>.appearance-send-control-slot{max-width:none;flex-shrink:0}
+.appearance-screen .ui-segmented.appearance-send-segmented{min-height:var(--settings-control-height,36px);padding:2px;flex-shrink:0}
+.appearance-screen .ui-segmented.appearance-send-segmented>.ui-segmented-item{height:30px;padding:0 11px;font-size:var(--control-font-size-md);line-height:1}
+@media(max-width:760px){
+  .appearance-screen .appearance-card .appearance-send-shortcut-field,
+  .appearance-screen .appearance-card .appearance-send-mode-field{flex-direction:column;align-items:stretch;gap:8px}
+  .appearance-screen .appearance-card .appearance-send-control-slot{width:100%;max-width:100%}
+  .appearance-screen .ui-segmented.appearance-send-segmented{display:grid;width:100%;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .appearance-screen .ui-segmented.appearance-send-segmented>.ui-segmented-item{width:100%;min-width:0;padding:0 8px}
+}
 .appearance-screen{--settings-control-active:color-mix(in srgb,var(--composer-hover),var(--text) 6%)}
 
 /* 顶部 Toast 与输入区状态提示使用独立语义层，避免深色主题下与普通控件表面混在一起。 */

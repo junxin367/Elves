@@ -136,7 +136,9 @@ export const SESSION_PANEL_PROFILES = Object.freeze({
     floatingModelPopover: true,
     semanticIds: false,
     promptAriaLabel: "发送侧边消息",
-    promptPlaceholder: "向侧边会话提问，Ctrl+Enter 发送，/ 使用技能或命令",
+    // OPT-010：侧边会话空闲占位提示由 session-composer.js 按当前 sendShortcut 动态生成，不再写死 Ctrl+Enter。
+    dynamicSidePlaceholder: true,
+    promptPlaceholder: "向侧边会话提问，Ctrl + Enter 发送，/ 使用技能或命令",
     modelButtonInitialLabel: "选择模型",
     ownershipDescription: "另一个应用或终端当前正持有此会话的写入权限。",
     ownershipButtonVariant: "secondary"

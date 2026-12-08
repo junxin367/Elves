@@ -436,6 +436,25 @@ impl Conversation {
             .is_some_and(|t| t["status"] == "inProgress")
     }
 
+    /// 架构收敛（OPT-003 方案 B）：统一判定 Claude 共享会话是否处于原生压缩进行态。
+    pub(super) fn is_compacting(&self) -> bool {
+        matches!(
+            self.native_control["compaction"]["state"].as_str(),
+            Some("pending" | "running" | "unknown")
+        )
+    }
+
+    /// 架构收敛（OPT-003 方案 B）：统一判定 Claude 共享会话是否存在待处理审批或问答交互。
+    /// `native_status["needs"]` 由 `claude_sdk/state.rs` 输出为字符串（如 `"input needed"` / `"permission prompt"`）或 `Null`，
+    /// 集中封装以消除调用点手写裸 JSON `.as_array()` 等类型失配缺陷（根治 R3-1）。
+    pub(super) fn is_waiting_interaction(&self) -> bool {
+        self.native_status["tempo"] == "blocked"
+            || self.native_status["needs"]
+                .as_str()
+                .is_some_and(|needs| !needs.is_empty())
+            || (!self.native_status["needs"].is_null() && !self.native_status["needs"].is_string())
+    }
+
     fn view(&self) -> Value {
         self.view_at(now_ms())
     }
@@ -3975,6 +3994,20 @@ impl Claude {
             "steerQueued" if c.shared => {
                 // 用户要求选哪条只投递哪条；其余网页消息仍保存在服务端，不能再释放原生整队。
                 let message_id = payload["messageId"].as_str().context("缺少消息标识")?;
+                // 架构收敛（OPT-003 方案 B / R3-1）：复用 Conversation::is_compacting / is_waiting_interaction
+                // 并联合实时 self.requests 守卫，杜绝压缩中或待处理审批/问答期间手动引导破坏队列状态。
+                let has_live_requests = self
+                    .requests
+                    .lock()
+                    .await
+                    .get(id)
+                    .is_some_and(|requests| !requests.is_empty());
+                if c.is_compacting() || c.is_waiting_interaction() || has_live_requests {
+                    return Err(error(
+                        409,
+                        "当前正在压缩或存在待处理审批与问答，不能引导消息",
+                    ));
+                }
                 let process = self
                     .processes
                     .lock()
@@ -3982,19 +4015,28 @@ impl Claude {
                     .get(id)
                     .cloned()
                     .ok_or_else(|| error(409, "原生会话尚未连接，请稍后核对队列"))?;
-                self.change(|saved| {
-                    let conversation = saved
-                        .conversations
-                        .get_mut(id)
-                        .context("Claude 会话不存在")?;
-                    conversation.remote_queue.mark_steer(message_id)?;
-                    // 引导入口没有正文；从刚选中的队列消息补齐诊断计数，不改队列或发送语义。
-                    conversation.remote_queue.record_input_timing(message_id);
-                    Ok(())
-                })
-                .await?;
-                self.dispatch_remote(id, message_id, &process, true, authorization, false)
-                    .await
+                let prev_steer = self
+                    .change(|saved| {
+                        let conversation = saved
+                            .conversations
+                            .get_mut(id)
+                            .context("Claude 会话不存在")?;
+                        let prev = conversation.remote_queue.mark_steer(message_id)?;
+                        // 引导入口没有正文；从刚选中的队列消息补齐诊断计数，不改队列或发送语义。
+                        conversation.remote_queue.record_input_timing(message_id);
+                        Ok(prev)
+                    })
+                    .await?;
+                self.dispatch_remote_with_steer_restore(
+                    id,
+                    message_id,
+                    &process,
+                    true,
+                    authorization,
+                    false,
+                    Some(prev_steer),
+                )
+                .await
             }
             "removeQueued" | "pauseQueued" | "resumeQueued" | "reorderQueued" | "beginQueuedEdit" | "editQueued"
             | "cancelQueuedEdit" | "dismissQueuedEdit"

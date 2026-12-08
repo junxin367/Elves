@@ -84,6 +84,8 @@ export function installComposerTooltips() {
     pending.content = nextContent;
     trigger.removeAttribute("title");
     if (!pending.title && !pending.content) { close(); return; }
+    // 键盘焦点打开的气泡在按钮变为 disabled 后浏览器会丢失焦点且未必触发 focusout，立即关闭防止悬空残留。
+    if (!pending.pinned && pending.openedByFocus && trigger.disabled) { close(); return; }
     if (node && pending.content) {
       // 仅本轮耗时每秒读秒更新时支持原地局部刷新，避免重建 DOM 打断用户在弹窗内的文本选中。
       if (contentChanged && pending.content.patch?.(node, prevContent) !== true) renderContent();
@@ -148,9 +150,9 @@ export function installComposerTooltips() {
     if (node.hasAttribute("popover")) node.showPopover();
     position();
     observer = new MutationObserver(() => {
-      if (!repositionCompaction() && !available(trigger)) close();
+      if (!repositionCompaction() && (!available(trigger) || (!pending?.pinned && pending?.openedByFocus && trigger.disabled))) close();
     });
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "inert"] });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "inert", "disabled"] });
     hooks.get(trigger)?.onOpen?.();
   }
   function schedule(trigger, point = null) {
@@ -179,12 +181,27 @@ export function installComposerTooltips() {
       clearTimeout(closeTimer); closeTimer = null;
     }
     const trigger = target(event);
-    if (trigger) schedule(trigger, sideTooltipPoint(event, trigger));
+    if (trigger) {
+      schedule(trigger, sideTooltipPoint(event, trigger));
+    } else if (pending && !pending.pinned
+        && !pending.trigger.contains(event.target)
+        && !(pending.content && node?.contains(event.target))) {
+      // Chromium 中 disabled 按钮会抑制 pointerout；鼠标移到非触发器元素时主动关闭残留气泡。
+      close();
+    }
   });
   document.addEventListener("pointermove", event => {
     // 300ms 等待期间采用最后的悬停点；弹出后保留位置，避免小幅移动造成气泡抖动。
     if (pending?.point && !node && pending.trigger.contains(event.target))
       pending.point = sideTooltipPoint(event, pending.trigger) ?? pending.point;
+    // 按钮悬停期间变为 disabled 后指针移出矩形区域（即使移到禁用兄弟或空白处）也须及时关闭气泡。
+    if (pending && !pending.pinned && pending.trigger.disabled && event.pointerType === "mouse") {
+      const insideRect = rect => rect && event.clientX >= rect.left && event.clientX <= rect.right
+        && event.clientY >= rect.top && event.clientY <= rect.bottom;
+      const inTrigger = insideRect(pending.trigger.getBoundingClientRect());
+      const inNode = pending.content && node ? insideRect(node.getBoundingClientRect()) : false;
+      if (!inTrigger && !inNode) close();
+    }
   });
   document.addEventListener("pointerout", event => {
     if (!pending || pending.pinned) return;
@@ -200,6 +217,7 @@ export function installComposerTooltips() {
     const trigger = target(event);
     // 键盘聚焦按 DESIGN.md 第 57 条及时显示，不等待鼠标 hover 延迟；已固定其他气泡时不抢占。
     if (!trigger || pending?.trigger === trigger || pending?.pinned || !prepare(trigger)) return;
+    pending.openedByFocus = true;
     show();
   });
   document.addEventListener("focusout", event => {

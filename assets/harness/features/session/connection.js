@@ -10,6 +10,7 @@ import {
 } from "../../core/state.js";
 import { recoveryStore } from "../../core/stores.js";
 import { api, promoteReadPriority } from "../api.js";
+import { syncAppearanceThemeControls } from "../appearance/theme.js";
 import { recoveryGeneration } from "../composer/drafts.js";
 import { reloadScheduledMessages, retireScheduledMessageRead } from "../composer/scheduled-message.js";
 import {
@@ -224,6 +225,7 @@ export function setConnection(value) {
       || connectionRtt.connectionVersion !== connectionCycleVersion)) setConnectionRtt(null);
   renderConnectionIndicator();
   updateComposer();
+  if (changed) syncAppearanceThemeControls?.();
   if (changed && typeof notifySidePanesConnectionChanged === "function") notifySidePanesConnectionChanged(value);
   if (changed && readMainSessionState().selectedId && typeof scheduleMessages === "function") scheduleMessages();
   if (readMainSessionState().thread?.requests?.some(request => request.method === "remote/requestUserInputAsync")) renderApprovals();

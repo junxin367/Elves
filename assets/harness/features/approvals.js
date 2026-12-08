@@ -9,7 +9,7 @@ import { createActionInput, createTextarea, createTextInput } from "../ui/input.
 import { notice } from "../ui/notice.js";
 import { getMainPaneRef, readMainSessionState } from "../core/pane-registry.js";
 import { connected, session } from "../core/state.js";
-import { renderQueueArea, renderSidebar } from "../core/actions.js";
+import { renderQueueArea, renderSidebar, updateComposer } from "../core/actions.js";
 import { submitAsyncQuestion, submitBlockingRequest } from "./approval-requests.js";
 import { applyCompactApprovalDeck, collectExistingApprovalCards } from "./approval-deck.js";
 import {
@@ -222,7 +222,11 @@ export function renderApprovals() {
     root._approvalSidebarSignature = sidebarRequestsSignature;
     // AGY 表单出现和消失时立即更新引导按钮，不能等下一条队列或正文事件才禁用/恢复。
     if (activeThread?.backend === "antigravity") renderQueueArea();
-    if (sidebarNeedsUpdate) renderSidebar();
+    if (sidebarNeedsUpdate) {
+      renderSidebar();
+      // OPT-003：审批/问答经 HTTP 快照或侧边面板到达/结案时同步刷新主面板编辑区（按钮图标、占位符与悬停气泡）。
+      if (typeof updateComposer === "function") updateComposer();
+    }
   }
   disconnectApprovalResizeObserver(root);
   renderApprovalCards(root, activeThread, custom ? target : null);

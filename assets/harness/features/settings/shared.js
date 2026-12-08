@@ -37,6 +37,8 @@ function checkedSnapshot(value) {
       || !object(settings.sidebar) || !object(settings.newChat) || !object(settings.notifications)
       || !["enabled", "approval", "question", "completed", "failed"].every(key => typeof settings.notifications[key] === "boolean")
       || settings.notifications.failed !== false
+      || settings.sendShortcut !== undefined && !["ctrl_enter", "enter"].includes(settings.sendShortcut)
+      || settings.sessionSendMode !== undefined && !["queue", "steer"].includes(settings.sessionSendMode)
       || settings.promptOptimization !== undefined
         && (!object(settings.promptOptimization) || !object(settings.promptOptimization.prompts)))
     throw new Error("共享设置返回格式无效，请重新连接后核对。");
@@ -74,9 +76,18 @@ function applySnapshot(snapshot, scope, detail = {}, expectedEpoch = state.epoch
   const oldChoice = JSON.stringify(state.settings.newChat[activeInstanceId()]);
   const changedInstance = !reset && detail.instanceRevision === snapshot.instanceRevision
     && snapshot.instanceRevision === state.instanceRevision + 1 ? detail.instanceId : undefined;
+  // 兼容旧后台快照缺省字段：旧服务未返回 sendShortcut / sessionSendMode 时按默认值补齐，避免业务读到 undefined。
+  const normalizedSettings = {
+    ...defaultSharedSettings(),
+    ...snapshot.settings,
+    sendShortcut: ["ctrl_enter", "enter"].includes(snapshot.settings.sendShortcut)
+      ? snapshot.settings.sendShortcut : "ctrl_enter",
+    sessionSendMode: ["queue", "steer"].includes(snapshot.settings.sessionSendMode)
+      ? snapshot.settings.sessionSendMode : "queue"
+  };
   Object.assign(state, { scope, ready: true, revision: snapshot.revision, epoch: snapshot.epoch,
     instanceRevision: Math.max(reset ? -1 : state.instanceRevision, snapshot.instanceRevision),
-    settings: snapshot.settings, stored: snapshot.stored });
+    settings: normalizedSettings, stored: snapshot.stored });
   if (recovered) state.error = "";
   if (changed) {
     for (const key of generalKeys) appearance[key] = structuredClone(state.settings[key]);

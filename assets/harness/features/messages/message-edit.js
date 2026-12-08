@@ -1,5 +1,6 @@
 // 已发送消息的编辑：进入/取消编辑、编辑器与提交。
 
+import { isAndroidContainer } from "../../platform.js";
 import { createButton, setButtonLoading } from "../../ui/button.js";
 import { $, element } from "../../ui/dom.js";
 import { icon } from "../../ui/icons.js";
@@ -16,8 +17,12 @@ import { busy, connected, session, stopping } from "../../core/state.js";
 import { readCache, transcriptCache } from "../../core/stores.js";
 import { randomId } from "../../core/util.js";
 import { rememberDraft } from "../composer/drafts.js";
+import {
+  isAppleTouchShortcutPlatform, isTouchOnlyShortcutEnvironment, normalizeSendShortcut, resolveSendShortcutAction
+} from "../composer/composer-rules.js";
 import { currentModelId } from "../composer/model-choice.js";
 import { focusPromptEditor, promptPlainText, resizeEditorInput, writePromptContent } from "../composer/prompt-editor.js";
+import { sharedSettingsState } from "../settings/shared-state.js";
 import { compactionLocked } from "../conversation/compaction.js";
 import {
   clearThreadInlineError, currentClaudeHistoryOrder, setRecentHistoryPage
@@ -768,10 +773,40 @@ export function messageEditor() {
       updateMessageEditor({ followEnd: !["historyUndo", "historyRedo"].includes(event.inputType) });
     };
     input.onkeydown = event => {
-      if (event.isComposing) return;
-      if (event.key === "Escape" && !busy && !pending) { event.preventDefault(); cancelMessageEdit(); }
-      else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
-        event.preventDefault(); void submitMessageEdit();
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape" && !busy && !pending) { event.preventDefault(); cancelMessageEdit(); return; }
+      // 用户拍板（OPT-010，2026-12-08）：历史消息行内编辑框同步跟随发送快捷键设置，
+      // 避免切换为 Enter 发送后按 Ctrl + Enter 换行却误触发历史提交/文件回退；Enter 模式下同步保留 Shift + Enter 兼容换行。
+      const shortcutMode = normalizeSendShortcut(sharedSettingsState.settings?.sendShortcut);
+      const enterAction = resolveSendShortcutAction(event, {
+        mode: shortcutMode,
+        isComposing: false,
+        allowShiftEnterNewline: true,
+        touchOnly: isAndroidContainer() || isTouchOnlyShortcutEnvironment(),
+        isAppleTouch: isAppleTouchShortcutPlatform()
+      });
+      if (enterAction === "send") {
+        event.preventDefault();
+        if (!edit.send?.disabled) void submitMessageEdit();
+      } else if (enterAction === "newline" && (event.ctrlKey || event.metaKey)) {
+        // 原生 <textarea> 不会对 Ctrl/⌘ + Enter 自动插入换行，手动在选区处插入 \n 并保留撤销栈；
+        // 提交中或不可编辑的 readOnly 态严格拦截，防止 setRangeText 绕过只读限制改写文本。
+        event.preventDefault();
+        if (input.readOnly || input.disabled) return;
+        let inserted = false;
+        try {
+          inserted = typeof document.execCommand === "function" && document.execCommand("insertText", false, "\n");
+        } catch {}
+        if (!inserted) {
+          const start = Number.isInteger(input.selectionStart) ? input.selectionStart : input.value.length;
+          const end = Number.isInteger(input.selectionEnd) ? input.selectionEnd : start;
+          input.setRangeText("\n", start, end, "end");
+        }
+        edit.text = input.value;
+        edit.error = "";
+        updateMessageEditor({ followEnd: true });
+      } else if (enterAction === "ignore") {
+        event.preventDefault();
       }
     };
     Object.assign(edit, { form, input, send, cancel, status, hint });

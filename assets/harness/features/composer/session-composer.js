@@ -52,9 +52,12 @@ import { threadDeletionLocked } from "../sidebar/deletion-state.js";
 import { mountClaudeUsage } from "./claude-usage.js";
 import { mountComposerScroll, syncComposerMetrics } from "./composer.js";
 import {
-  isOpenableSkillPath, isSideThreadExpired, isThreadOwnedElsewhere, normalizeSkillFilePath,
-  parsePastedCodexSkills, resolveTypedGoalPrefix, supportsSessionGoalComposer
+  formatSendShortcutLabels, isAppleTouchShortcutPlatform, isOpenableSkillPath, isSideThreadExpired,
+  isThreadOwnedElsewhere, isTouchOnlyShortcutEnvironment, normalizeSendShortcut, normalizeSkillFilePath,
+  parsePastedCodexSkills, resolveEffectiveSessionSendMode, resolveSendShortcutAction,
+  resolveTypedGoalPrefix, supportsSessionGoalComposer
 } from "./composer-rules.js";
+import { sharedSettingsState, subscribeSharedSettings } from "../settings/shared-state.js";
 import { creationInstanceId, creationProject } from "./creation-state.js";
 import { newDraftKey } from "./drafts.js";
 import { mountContextUsageFor, resetComposerMetrics, updateContextUsageFor } from "./metrics.js";
@@ -104,7 +107,17 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
   };
 
   let disposed = false;
+  let inComposerPass = false;
+  let lastApprovalHasRequests = false;
   const lifecycleAbort = new AbortController();
+  const currentSendShortcutMode = () => normalizeSendShortcut(sharedSettingsState.settings?.sendShortcut);
+  const currentSessionSendMode = () => sharedSettingsState.settings?.sessionSendMode || "queue";
+  const unsubscribeSharedSettings = subscribeSharedSettings(change => {
+    if (disposed) return;
+    if (change?.preferences || change?.readOnlyChanged) {
+      updateSessionComposer();
+    }
+  });
   let focusPending = false;
   let updatingComposer = false;
   let pendingComposerUpdate = null;
@@ -732,6 +745,13 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
         if (!disposed) menuController.updateSkillMenu();
       },
       onKeydown: (_view, event) => handlePromptKeydown(event),
+      resolveEnterAction: event => resolveSendShortcutAction(event, {
+        mode: currentSendShortcutMode(),
+        isComposing: false,
+        allowShiftEnterNewline: true,
+        touchOnly: isAndroidContainer() || isTouchOnlyShortcutEnvironment(),
+        isAppleTouch: isAppleTouchShortcutPlatform()
+      }),
       onPaste: (_view, event) => handlePromptPaste(event),
       onDrop: (activeView, event) => handlePromptDrop(activeView, event),
       onUndoAtEmptyHistory: () => {
@@ -860,7 +880,17 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     pane.updateScrollControl?.();
   }
 
-  approvalArea._onApprovalPanelChange = payload => syncApprovalDockState(payload);
+  approvalArea._onApprovalPanelChange = payload => {
+    const nextHasRequests = Boolean(payload?.hasRequests);
+    const presenceChanged = nextHasRequests !== lastApprovalHasRequests;
+    lastApprovalHasRequests = nextHasRequests;
+    syncApprovalDockState(payload);
+    // OPT-003：主面板与侧边面板审批/问答到达或结案后同步刷新发送按钮图标（steer ↔ arrowUp）与降级占位符；
+    // 通过 inComposerPass 防止 runUpdateSessionComposerPass 内部触发 renderApprovals 时产生重入。
+    if (presenceChanged && !disposed && !inComposerPass) {
+      updateSessionComposer();
+    }
+  };
 
   // 将点击输入框触发的收起态（composer-focus）接入统一 overlay-coordinator Esc 仲裁（escPriority: 55，
   // 严格排在 tooltip 10 / approval-menu 15 / popup 20 / datetime 30 / model 40 / skill 45 之后、主会话中断/返回之前），
@@ -1138,7 +1168,16 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     }
   }
 
-  function runUpdateSessionComposerPass({ followEnd = false } = {}) {
+  function runUpdateSessionComposerPass(options = {}) {
+    inComposerPass = true;
+    try {
+      return runUpdateSessionComposerPassBody(options);
+    } finally {
+      inComposerPass = false;
+    }
+  }
+
+  function runUpdateSessionComposerPassBody({ followEnd = false } = {}) {
     if (disposed) return;
     pane.callbacks?.onBeforeComposerUpdate?.({ pane, refs, state });
     // 与主面板 onBeforeComposerUpdate 前置同步对齐：在读取 activeThread() 之前先命中前端 skillCatalogs 缓存补齐持久侧边 goal 能力，
@@ -1337,24 +1376,67 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       : (backend === "claude" && !claudeNativeQ && active && id) ? "stop"
       : (!goalMode && !editing && (active || compactingActive)
         && (!hasSendableInput || hasPendingReceipt) && id) ? "stop" : "send";
+    // OPT-003：审批/问答受限态直接以当前会话权威数据（t.requests 与 t.status.activeFlags）为准，
+    // 避免同帧先于 auxController.renderApprovals() 读到旧会话审批残留态；仅当 t.requests 缺失时回退读 DOM 态。
+    const activeFlags = Array.isArray(t?.status?.activeFlags) ? t.status.activeFlags : [];
+    const hasActiveApprovalFlag = activeFlags.includes("waitingOnApproval")
+      || activeFlags.includes("waitingOnUserInput");
+    const hasPendingRequests = Array.isArray(t?.requests)
+      ? (t.requests.some(req => req && !req.resolved) || t?.status?.type === "waiting" || hasActiveApprovalFlag)
+      : (t?.status?.type === "waiting" || hasActiveApprovalFlag || hasActiveApprovalRequests(approvalArea));
+    // 用户拍板（OPT-003 + OPT-010，2026-12-08）：执行中可引导态将发送按钮图标切换为 steer 以便一眼区分「引导 vs 排队」，
+    // 桌面可发送态的 Tooltip 同步拼接当前发送快捷键，手机/触屏与停止态保持无快捷键精简文案；受限态静默自动降级为排队。
+    const effectiveSendMode = !creating && !goalMode && !editing && !scheduling && !queueOnly
+      ? resolveEffectiveSessionSendMode({
+          preference: currentSessionSendMode(),
+          backend,
+          thread: t,
+          active,
+          compacting: compacting || compactingActive,
+          claudeNativeQueue: claudeNativeQ,
+          hasPendingRequests,
+          serviceSupported: session?.capabilities?.sessionSendMode === true
+        })
+      : { preferred: "queue", effective: "idle", restricted: false, restrictedReason: "" };
+    const shortcutLabels = formatSendShortcutLabels(currentSendShortcutMode());
+    const touchOnly = isAndroidContainer() || isTouchOnlyShortcutEnvironment();
+    const withShortcutHint = label => (!touchOnly && label ? `${label}（${shortcutLabels.sendKey}）` : label);
+
     sendBtn.dataset.queuedEditState = editingQueued?.state || "";
     const stopLabel = compacting ? "停止压缩" : "停止生成";
     const sendLoading = action === "sending" || !!queuedEditAction;
-    if (sendBtn.dataset.action !== action || sendBtn.dataset.loading !== String(sendLoading)) {
+    const sendIconKind = sendLoading ? "loading"
+      : action === "stop" ? "stop"
+      : (action === "send" && effectiveSendMode.effective === "steer") ? "steer"
+      : "arrowUp";
+    if (sendBtn.dataset.action !== action || sendBtn.dataset.loading !== String(sendLoading)
+        || sendBtn.dataset.sendIcon !== sendIconKind) {
       sendBtn.dataset.action = action;
       sendBtn.dataset.loading = String(sendLoading);
-      // 用户要求编辑区发送中状态同步采用方案 B 星轨彗星（sessionActive），替代旧 CSS 边框转圈。
-      const indicator = sendLoading ? icon("sessionActive") : icon(action === "stop" ? "stop" : "arrowUp");
+      sendBtn.dataset.sendIcon = sendIconKind;
+      // 用户要求编辑区发送中状态同步采用方案 B 星轨彗星（sessionActive），替代旧 CSS 边框转圈；
+      // 可引导态采用与队列行一致的 steer 图标，其余发送态采用 arrowUp。
+      const indicator = sendLoading ? icon("sessionActive") : icon(sendIconKind);
       if (sendLoading) indicator.classList.add("send-sending-icon");
       indicator.setAttribute("aria-hidden", "true");
       sendBtn.replaceChildren(indicator);
     }
+    const activeSendAriaLabel = effectiveSendMode.effective === "steer"
+      ? "引导当前任务"
+      : (active ? "加入待发送队列" : "发送消息");
+    const activeSendTitle = effectiveSendMode.effective === "steer"
+      ? withShortcutHint("直接引导当前任务")
+      : effectiveSendMode.restricted
+        ? withShortcutHint(effectiveSendMode.restrictedReason)
+        : active
+          ? withShortcutHint("加入待发送队列，当前任务结束后自动发送")
+          : withShortcutHint("发送消息");
     sendBtn.setAttribute("aria-label", sendingLabel || (goalMode ? "创建目标"
-      : action === "stop" ? stopLabel : scheduling ? "设置定时发送" : queueOnly ? "发送到原生消息队列" : "发送消息"));
-    sendBtn.title = sendingLabel || (editingQueued ? "发送消息" : editingMsg ? "请先完成消息编辑"
-      : goalMode ? goalReason || "创建目标"
+      : action === "stop" ? stopLabel : scheduling ? "设置定时发送" : queueOnly ? "发送到原生消息队列" : activeSendAriaLabel));
+    sendBtn.title = sendingLabel || (editingQueued ? withShortcutHint("发送消息") : editingMsg ? "请先完成消息编辑"
+      : goalMode ? (goalReason || withShortcutHint("创建目标"))
       : action === "stop" ? stopLabel : scheduling ? `设置定时发送：${scheduledTimeLabel(state.selectedScheduledAt)}`
-      : queueOnly ? "加入原生消息队列，压缩完成后执行" : compactionSendReason || (active ? "发送补充消息" : "发送消息"));
+      : queueOnly ? "加入原生消息队列，压缩完成后执行" : compactionSendReason || activeSendTitle);
     if (convertingStagedImages) sendBtn.title = "正在适配图片，请稍候";
     else if (unsupportedStagedImages) sendBtn.title = stagedConversionNote || "原图仅支持在具备此能力的 Elves 本机 Codex 会话发送";
     else if (unsupportedImages) sendBtn.title = "当前服务版本尚不支持图片发送，请先更新程序";
@@ -1395,6 +1477,9 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     if (blockedBy === "quotes-conflict") sendBtn.title = activeQuoteConflict;
     else if (blockedBy === "offline") sendBtn.title = "连接中断，恢复连接后可发送";
     else if (blockedBy === "delete") sendBtn.title = "此会话正在删除或待核对删除结果，可在侧栏菜单核对";
+    // 悬停/聚焦 sendBtn 期间由 tooltip.js 接管 title：状态变化须同步调用 update，
+    // 既实时刷新浮层文案，也防止 DOM 重新挂回原生 title 导致双重气泡重叠。
+    if (typeof composerTooltips !== "undefined") composerTooltips?.update?.(sendBtn, sendBtn.title);
 
     if (capabilities?.recordDiagnostics === true) {
       const diagnosticState = JSON.stringify([getOwnerScope(), id || null, blockedBy, pageLeaving, connected, stream?.readyState]);
@@ -1422,23 +1507,35 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
 
     // 用户要求当前会话存在后台任务时，编辑区内所有提示文字（只读、压缩、目标及各实例运行/空闲提示）统一加上“后台任务执行中，”前缀。
     // 删除锁定（含待核对删除结果）时在禁用态输入框直接说明原因与侧栏核对入口，避免无横幅时看似莫名锁死。
-    prompt.placeholder = withBackgroundTaskPlaceholder(
-      typeof deleting === "boolean" && deleting ? "此会话正在删除或待核对删除结果，可在侧栏菜单核对…"
+    // OPT-010 + OPT-003：仅侧边面板（capabilities.fixedThread === true）使用侧边空闲占位并随当前发送快捷键动态生成
+    // （触屏端不拼桌面快捷键）；主面板保留各实例独立空闲文案，防止覆盖 Claude 主会话占位；执行中按有效发送方式区分引导/受限降级/排队。
+    prompt.placeholder = withBackgroundTaskPlaceholder((() => {
+      const sideIdlePlaceholder = capabilities?.fixedThread === true
+        ? (capabilities?.dynamicSidePlaceholder === true && typeof shortcutLabels !== "undefined"
+          ? (touchOnly ? shortcutLabels.touchSidePlaceholder : shortcutLabels.sidePlaceholder)
+          : (capabilities?.promptPlaceholder || ""))
+        : "";
+      const modeState = typeof effectiveSendMode !== "undefined" ? effectiveSendMode : null;
+      const runningPlaceholder = modeState?.effective === "steer"
+        ? "继续输入，发送后将直接引导当前任务…"
+        : modeState?.restricted
+          ? `${modeState.restrictedReason}…`
+          : "";
+      return typeof deleting === "boolean" && deleting ? "此会话正在删除或待核对删除结果，可在侧栏菜单核对…"
         : (typeof promptReadOnly === "boolean" ? promptReadOnly : readOnly) ? threadReadOnlyMessage(t)
         : !connected ? "连接已中断，可继续编辑草稿，恢复连接后发送…"
         : compacting && !editing && !goalMode
           ? (queueOnly ? "继续输入，发送后会排队等待压缩完成…" : "可继续编辑草稿，压缩期间暂不能发送…")
         : goalMode && goalAllowed ? goalComposerPlaceholder
         : backend === "claude" ? (active ? (claudeNativeQ
-            ? (t?.capabilities?.remoteQueue === true ? "继续输入，消息会排队等待发送…" : "继续输入，消息会进入 Claude 原生队列…")
-            : "Claude 正在执行，可停止后发送新消息…") : "给 Claude 发送消息…")
-        : backend === "antigravity" ? (active ? "继续输入，消息会排队等待发送…"
-            : (capabilities?.fixedThread === true && capabilities?.promptPlaceholder ? capabilities.promptPlaceholder
+            ? (runningPlaceholder || (t?.capabilities?.remoteQueue === true ? "继续输入，消息会排队等待发送…" : "继续输入，消息会进入 Claude 原生队列…"))
+            : "Claude 正在执行，可停止后发送新消息…") : (sideIdlePlaceholder || "给 Claude 发送消息…"))
+        : backend === "antigravity" ? (active ? (runningPlaceholder || "继续输入，消息会排队等待发送…")
+            : (capabilities?.fixedThread === true && sideIdlePlaceholder ? sideIdlePlaceholder
               : "给 Antigravity 发送消息，输入 / 选择命令…"))
-        : active ? (t?.serviceSide === true ? "继续输入，消息会排队等待当前任务完成…" : "补充要求，会使用原生消息队列…")
-        : (capabilities?.promptPlaceholder || "给 Codex 发送消息，输入 / 选择命令或 Skill…"),
-      bgTasks
-    );
+        : active ? (runningPlaceholder || (t?.serviceSide === true ? "继续输入，消息会排队等待当前任务完成…" : "补充要求，会使用原生消息队列…"))
+        : (sideIdlePlaceholder || capabilities?.promptPlaceholder || "给 Codex 发送消息，输入 / 选择命令或 Skill…");
+    })(), bgTasks);
 
     const modelId = effectiveModelId();
     const matchedModel = modelForId(modelId);
@@ -1747,10 +1844,33 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
       event.preventDefault();
       return true;
     }
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+    // 用户拍板（OPT-010，2026-12-08）：按当前发送快捷键模式统一判定发送与防重；
+    // 命中发送键时阻止默认插入空行，仅在当前非停止态且有可发送内容（含正文、内联 Skill 芯片、附件或 OPT-011 引用）或正在队列编辑时执行发送。
+    const enterAction = resolveSendShortcutAction(event, {
+      mode: currentSendShortcutMode(),
+      isComposing: Boolean(prompt.editHistory?.composing),
+      allowShiftEnterNewline: true,
+      touchOnly: isAndroidContainer() || isTouchOnlyShortcutEnvironment(),
+      isAppleTouch: isAppleTouchShortcutPlatform()
+    });
+    if (enterAction === "send") {
       event.preventDefault();
       menuController.closeSkillMenu();
-      void pane.sendMessage();
+      const effectivePromptText = composerPrompt(promptPlainText(prompt), state.selectedSkills, Boolean(state.selectedGoal));
+      const hasInput = Boolean(
+        effectivePromptText
+        || attachments.hasAttachments()
+        || (Array.isArray(state.quotedReferences) && state.quotedReferences.length > 0)
+        || (capabilities?.queuedEdit === true && editingQueuedMessage)
+      );
+      if (hasInput && sendBtn.dataset.action !== "stop") {
+        void pane.sendMessage();
+      }
+      return true;
+    }
+    if (enterAction === "ignore" && event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+      // 长按防重（event.repeat）：拦截连发且阻止插入空行；真正 IME 组合态保持返回 false 交由输入法。
+      event.preventDefault();
       return true;
     }
     return false;
@@ -1886,7 +2006,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     stopGeneration: () => sendController.stopGeneration(),
     syncMetrics: () => auxController.syncMetricsPolling(),
     resetMetrics: () => auxController.resetMetrics(),
-    onRebind: () => {
+    onRebind: options => {
       menuController.resetSlashSuppression();
       menuController.closeMenus();
       resetApprovalPanelState(approvalArea, { notify: true });
@@ -1922,6 +2042,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     onApprovalChanged: () => {
       auxController.invalidateApprovalSignature();
       auxController.renderApprovals();
+      if (pane.visible) updateSessionComposer();
       pane.syncTabState(true);
     },
     onResize: () => {
@@ -1958,6 +2079,7 @@ export function createSessionComposer(pane, capabilities = pane.capabilities || 
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      unsubscribeSharedSettings();
       finishCompactExpandTransition({ resize: false });
       cancelPendingFocus();
       unregisterComposerFocusOverlay();

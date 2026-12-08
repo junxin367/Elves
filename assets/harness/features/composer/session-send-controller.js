@@ -44,11 +44,12 @@ import { backendCapability, claudeNativeQueue, privateInputScope, threadReadOnly
 import { conversationInstanceId, sessionInstanceEnabled } from "../session/instances.js";
 import { currentThreadDisplay } from "../session/thread-cache.js";
 import { rememberThreadDisplay } from "../session/thread-display.js";
+import { sharedSettingsState } from "../settings/shared-state.js";
 import { threadDeleted, threadDeletionLocked } from "../sidebar/deletion-state.js";
 import {
   classifyInlineSendFailure, evaluateFastModePolicy, externalHolderLabelFor, isFastModelSupported,
   isThreadOwnedElsewhere, isThreadReleasableElsewhere, maxScheduledAtMs, resolveTypedGoalPrefix,
-  sessionHasUnfinishedGoal, supportsSessionGoalComposer
+  sessionHasUnfinishedGoal, shouldResetComposerModelChoice, supportsSessionGoalComposer
 } from "./composer-rules.js";
 import { codexCreationDefaultsState, creationProject } from "./creation-state.js";
 import {
@@ -272,8 +273,12 @@ export function createSessionSendController({
     const choice = submittedDrafts.get(payload)?.modelChoice;
     const backend = activePaneBackend();
     // 用户要求拒绝原生模型切换后显示原模型；送达后交给原生设置状态展示，不保留已提交的本地覆盖值。
-    if (allowModelReset && choice && choice.version === state.modelChoiceVersion
-        && (backend === "claude" || backend === "antigravity")) {
+    // 架构收敛（OPT-003 方案 B / R3-2）：经由 composer-rules.js 单一权威函数判定，兜住主面板与侧边面板的快/慢回执清理。
+    if (shouldResetComposerModelChoice(payload, choice, {
+      allowModelReset,
+      currentVersion: state.modelChoiceVersion,
+      backend
+    })) {
       if (state.selectedModel === choice.model) state.selectedModel = "";
       if (state.selectedEffort === choice.effort) state.selectedEffort = "";
     }
@@ -1380,12 +1385,22 @@ export function createSessionSendController({
     }
     const queueOnly = !scheduledAt && !goalMode && !wasCreating && backend === "codex" && compacting;
     const rememberedModel = wasCreating && !state.selectedModel ? rememberedNewChatModel() : null;
+    const wasActiveOnSend = !wasCreating && pane.isActiveThread();
+    // 用户拍板（OPT-003，2026-12-08）：仅普通 send（非新建/目标/定时/压缩排队）且服务端宣告能力时显式透传 sendMode；
+    // 定时消息到期由服务端内部发起 send 且不传 sendMode，天然保持安全入队不插队。
+    const canSpecifySendMode = !wasCreating && !goalMode && !scheduledAt && !queueOnly
+      && session?.capabilities?.sessionSendMode === true;
+    const requestedSendMode = canSpecifySendMode
+      ? ((typeof sharedSettingsState !== "undefined" ? sharedSettingsState.settings?.sessionSendMode : "queue") === "steer" ? "steer" : "queue")
+      : "";
+    const activeSteerSubmission = requestedSendMode === "steer" && wasActiveOnSend && !(typeof compacting !== "undefined" && compacting);
     const model = state.selectedModel || rememberedModel?.model
       || (state.selectedEffort || nativeCodexDefaults || (wasCreating && selectedDraftFast) ? effectiveModelId() : "");
     const effort = state.selectedEffort || (rememberedModel || nativeCodexDefaults ? effectiveEffort() : "");
-    // 用户要求 Codex 执行或压缩期间仅保留模型/深度选择，排队消息不携带新设置；停止或完成后的新发送才应用。
-    const modelApplies = !!draft.scheduledMessage || !!scheduledAt || wasCreating
-      || backend === "claude" || backend === "antigravity" || (!pane.isActiveThread() && !queueOnly);
+    // 用户要求 Codex 执行或压缩期间仅保留模型/深度选择，排队消息不携带新设置；
+    // OPT-003：三端执行中直发引导（sendMode: "steer"）同样不改写正在执行轮次的模型与思考深度，清空草稿时保留用户刚预选的模型选择。
+    const modelApplies = !activeSteerSubmission && (!!draft.scheduledMessage || !!scheduledAt || wasCreating
+      || backend === "claude" || backend === "antigravity" || (!wasActiveOnSend && !queueOnly));
     const explicitDraftPermission = typeof draft.permissionMode === "string"
       && permissionModeKnown(backend, draft.permissionMode) ? draft.permissionMode : "";
     const projectId = wasCreating ? (projectSelect?.value || "") : "";
@@ -1403,8 +1418,10 @@ export function createSessionSendController({
       ...(goalMode ? { goalMode: true } : {}),
       ...(scheduledAt ? { sendAtMs: scheduledAt, scheduledAtMs: scheduledAt } : {}),
       ...(queueOnly ? { queueOnly: true } : {}),
+      ...(requestedSendMode ? { sendMode: requestedSendMode } : {}),
       ...(modelApplies && model ? { model } : {}),
-      ...(!wasCreating && draft.scheduledMessage?.permissionMode ? { permissionMode: draft.scheduledMessage.permissionMode } : {}),
+      // OPT-003：执行中直发引导（activeSteerSubmission）同样不附带撤回定时消息残留的 permissionMode，避免改写当前轮次权限或在降级入队后误套旧权限。
+      ...(!wasCreating && !activeSteerSubmission && draft.scheduledMessage?.permissionMode ? { permissionMode: draft.scheduledMessage.permissionMode } : {}),
       // 显式草稿优先且须属于当前后端；Claude / Antigravity 有有效记忆时恢复原选择，避免把展示值固化为覆盖或带入其他后端权限。
       ...(wasCreating && session?.capabilities?.sessionPermissions === true
         && (explicitDraftPermission || (backend === "claude" && newClaudePermissionMode())
@@ -1445,7 +1462,7 @@ export function createSessionSendController({
     const action = wasCreating ? "create" : goalMode ? "setGoal" : scheduledAt ? "createScheduledMessage" : "send";
     submittedDrafts.set(payload, {
       ...draft,
-      modelChoice: { version: state.modelChoiceVersion, model: state.selectedModel, effort: state.selectedEffort }
+      modelChoice: { version: state.modelChoiceVersion, model: state.selectedModel, effort: state.selectedEffort, applies: Boolean(modelApplies) }
     });
     const goalRecord = goalMode ? {
       id: randomId(),
@@ -1574,10 +1591,15 @@ export function createSessionSendController({
         if (action === "send" && !queued && sendDisplay) {
           // 遵守 AGENTS.md《远程会话发送与显示约束》：仅确认入队的消息绝不提前插入会话正文，
           // 仅成功直发回执才经由 confirmSendDisplay 展示并等待原生 userMessage 按稳定身份接替去重。
-          confirmSendDisplay(payload, result, { paneTurns: pane.state.turns });
+          confirmSendDisplay(payload, result, { steering: result?.steered === true, paneTurns: pane.state.turns });
         }
       }
-      clearSessionSubmittedInput(payload, { persistDelete: true, allowModelReset: pane.bindingEpoch === startEpoch });
+      // 用户拍板（OPT-003，2026-12-08）：引导方式命中受限态由服务端自动降级为入队（result.steeringFallback === true）时，
+      // 仅按普通排队静默展示队列条目，绝不在顶部弹出 notice 轻提示打扰用户。
+      clearSessionSubmittedInput(payload, {
+        persistDelete: true,
+        allowModelReset: pane.bindingEpoch === startEpoch && !activeSteerSubmission
+      });
       if (queued) {
         timing?.setContext({ outcome: "queued" });
         void pane.reloadThread().catch(() => {});

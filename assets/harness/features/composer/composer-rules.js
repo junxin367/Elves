@@ -1179,3 +1179,201 @@ export function buildComposerAddMenuOptions({
   });
   return options;
 }
+
+// 用户拍板（OPT-010 + OPT-003，2026-12-08）：
+// 1. 发送快捷键（sendShortcut）：合法值 "ctrl_enter"（默认）| "enter"。
+//    - "enter"：纯 Enter 发送，主换行键固定为 Ctrl + Enter（macOS 兼容 ⌘ + Enter），并保留 Shift + Enter 兼容换行；
+//    - "ctrl_enter"：Ctrl + Enter（macOS 兼容 ⌘ + Enter）发送，Enter / Shift + Enter 换行；
+//    - 发送分支必须排除 Alt / Shift / event.repeat 与输入法组合态（isComposing / keyCode === 229）；
+//    - 历史消息行内编辑框同步跟随，目标编辑弹窗保持独立；手机触屏软键盘经 beforeinput 保持换行、外接实体键盘跟随。
+//    同步核对：prosemirror-prompt.js、session-composer.js、session-menu-controller.js、message-edit.js、dialog.js、instance-settings.js。
+// 2. 执行中「发送当前」（sessionSendMode）：合法值 "queue"（默认）| "steer"。
+//    - 执行中选 "steer" 且无受限态时，前端切换为引导图标与引导文案并传 sendMode: "steer"；
+//    - 命中受限态（压缩中 / 审批或问答等待 / AGY 低版本或异步续跑 / 旧版 Claude print）时自动静默降级为入队，绝不弹顶部提示。
+//    同步核对：session-composer.js、session-send-controller.js、shared_settings.rs、codex/commands.rs、codex/sides.rs、claude_queue.rs、antigravity/mod.rs。
+
+export const SEND_SHORTCUT_MODES = Object.freeze(["ctrl_enter", "enter"]);
+export const SESSION_SEND_MODES = Object.freeze(["queue", "steer"]);
+
+export function normalizeSendShortcut(value) {
+  return value === "enter" ? "enter" : "ctrl_enter";
+}
+
+export function normalizeSessionSendMode(value) {
+  return value === "steer" ? "steer" : "queue";
+}
+
+export function isMacShortcutPlatform(nav = globalThis.navigator) {
+  const platform = String(nav?.platform || nav?.userAgent || "");
+  return /Mac|iPhone|iPad/i.test(platform);
+}
+
+export function isTouchOnlyShortcutEnvironment() {
+  if (typeof globalThis.matchMedia !== "function") return false;
+  try {
+    return globalThis.matchMedia("(hover: none) and (pointer: coarse)").matches;
+  } catch {
+    return false;
+  }
+}
+
+export function isAppleTouchShortcutPlatform(nav = globalThis.navigator) {
+  const ua = String(nav?.userAgent || "");
+  const platform = String(nav?.platform || "");
+  return /iPhone|iPad|iPod/i.test(ua)
+    || (platform === "MacIntel" && Number(nav?.maxTouchPoints || 0) > 1);
+}
+
+export function formatSendShortcutLabels(mode, { isMac = isMacShortcutPlatform() } = {}) {
+  const normalized = normalizeSendShortcut(mode);
+  const modifier = isMac ? "⌘" : "Ctrl";
+  const modEnter = `${modifier} + Enter`;
+  if (normalized === "enter") {
+    return {
+      mode: "enter",
+      modifier,
+      sendKey: "Enter",
+      newlineKey: modEnter,
+      settingSummary: `Enter 发送，${modEnter} 换行`,
+      sidePlaceholder: "向侧边会话提问，Enter 发送，/ 使用技能或命令",
+      touchSidePlaceholder: "向侧边会话提问，/ 使用技能或命令"
+    };
+  }
+  return {
+    mode: "ctrl_enter",
+    modifier,
+    sendKey: modEnter,
+    newlineKey: "Enter",
+    settingSummary: `${modEnter} 发送，Enter 换行`,
+    sidePlaceholder: `向侧边会话提问，${modEnter} 发送，/ 使用技能或命令`,
+    touchSidePlaceholder: "向侧边会话提问，/ 使用技能或命令"
+  };
+}
+
+/**
+ * 统一仲裁会话编辑区（ProseMirror 主/侧输入框）与历史消息行内编辑框（<textarea>）的 Enter 按键意图：
+ * 返回值："send" | "newline" | "ignore" | "none"。
+ */
+export function resolveSendShortcutAction(event, {
+  mode = "ctrl_enter",
+  isComposing = false,
+  allowShiftEnterNewline = true,
+  touchOnly = false,
+  isAppleTouch = false
+} = {}) {
+  if (!event || event.key !== "Enter") return "none";
+  if (isComposing || event.isComposing || event.keyCode === 229) return "ignore";
+  if (event.altKey) return "none";
+  const normalized = normalizeSendShortcut(mode);
+  const hasPrimaryMod = Boolean(event.ctrlKey || event.metaKey);
+  if (normalized === "enter") {
+    if (!hasPrimaryMod && !event.shiftKey) {
+      if (touchOnly) {
+        // 用户拍板（OPT-010，2026-12-08）：手机/PWA/Android 触屏软键盘没有 Ctrl 键，必须保底回车换行、点击按钮发送：
+        // - Android 软键盘（InputConnection.sendKeyEvent）通常无物理 code（"" / "Unidentified"），统一保底换行；
+        //   仅当具备物理 Enter 键码（"Enter" / "NumpadEnter"）时视为外接实体键盘并遵循 Enter 发送；
+        // - iOS/iPadOS 触屏 Safari 软键盘会伪造 code="Enter" 无法区分软硬键盘，统一保底换行避免误发。
+        const hasHardwareEnterCode = event.code === "Enter" || event.code === "NumpadEnter";
+        if (isAppleTouch || !hasHardwareEnterCode) {
+          return "newline";
+        }
+      }
+      return event.repeat ? "ignore" : "send";
+    }
+    if (hasPrimaryMod && !event.shiftKey) {
+      return "newline";
+    }
+    if (allowShiftEnterNewline && !hasPrimaryMod && event.shiftKey) {
+      return "newline";
+    }
+    return "none";
+  }
+  // ctrl_enter 模式：Ctrl/⌘ + Enter 发送（禁止 Shift/Alt/repeat），Enter 或 Shift + Enter 换行。
+  if (hasPrimaryMod && !event.shiftKey) {
+    return event.repeat ? "ignore" : "send";
+  }
+  if (!hasPrimaryMod) {
+    return "newline";
+  }
+  return "none";
+}
+
+/**
+ * 计算当前会话在执行态下的有效发送方式（OPT-003 单一前端权威源）：
+ * 仅在会话明确处于执行中且服务端宣告支持 sessionSendMode 且无已知受限态时返回 effective: "steer"；
+ * 命中已知前端受限态（压缩中、审批/问答等待、旧版 Claude print、已知低版本 AGY 或 AGY 被动续跑）时静默回退为 "queue" 并附简短前置占位说明。
+ */
+export function resolveEffectiveSessionSendMode({
+  preference = "queue",
+  backend = "codex",
+  thread = null,
+  active = false,
+  compacting = false,
+  claudeNativeQueue = true,
+  hasPendingRequests = false,
+  serviceSupported = false
+} = {}) {
+  const preferred = normalizeSessionSendMode(preference);
+  if (!active && !compacting) {
+    return { preferred, effective: "idle", restricted: false, restrictedReason: "" };
+  }
+  if (!serviceSupported || preferred !== "steer") {
+    return { preferred, effective: "queue", restricted: false, restrictedReason: "" };
+  }
+  if (compacting) {
+    return {
+      preferred,
+      effective: "queue",
+      restricted: true,
+      restrictedReason: "压缩期间暂不支持引导，发送后会先加入排队"
+    };
+  }
+  if (backend === "claude" && !claudeNativeQueue) {
+    return {
+      preferred,
+      effective: "queue",
+      restricted: true,
+      restrictedReason: "当前 Claude 模式暂不支持运行中引导"
+    };
+  }
+  if (hasPendingRequests) {
+    return {
+      preferred,
+      effective: "queue",
+      restricted: true,
+      restrictedReason: "等待回答或审批期间，发送后会先加入排队"
+    };
+  }
+  if (backend === "antigravity" && thread?.capabilities?.supportsSteering === false) {
+    return {
+      preferred,
+      effective: "queue",
+      restricted: true,
+      restrictedReason: "当前 Antigravity 版本暂不支持运行中引导，发送后会先加入排队"
+    };
+  }
+  if (backend === "antigravity" && thread?.passiveActiveTurnId && !thread?.activeTurnId) {
+    return {
+      preferred,
+      effective: "queue",
+      restricted: true,
+      restrictedReason: "当前处于异步续跑中，发送后会先加入排队"
+    };
+  }
+  return { preferred, effective: "steer", restricted: false, restrictedReason: "" };
+}
+
+// 架构收敛（OPT-003 方案 B / R3-2）：主面板快/慢回执与侧边面板共用唯一权威模型重置判定函数，
+// 消除 draft-restore.js 与 session-send-controller.js 双副本漂移；
+// 执行中直发引导（modelApplies === false 或 sendMode === "steer" 且未附带 model/reasoningEffort）绝不清空用户预选模型与思考深度。
+export function shouldResetComposerModelChoice(payload, choice, {
+  allowModelReset = true,
+  currentVersion = 0,
+  backend = ""
+} = {}) {
+  if (!allowModelReset || !choice) return false;
+  if (choice.applies === false) return false;
+  if (payload?.sendMode === "steer" && !payload?.model && !payload?.reasoningEffort) return false;
+  if (choice.version !== currentVersion) return false;
+  return backend === "claude" || backend === "antigravity";
+}

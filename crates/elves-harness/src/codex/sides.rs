@@ -1837,7 +1837,15 @@ impl CodexHarness {
         payload: &Value,
         authorization: &HarnessAuthorization,
     ) -> anyhow::Result<Value> {
-        self.submit_side(id, payload, authorization, false).await
+        // 用户拍板（OPT-003，2026-12-08）：临时侧边执行中同步遵循 sendMode；遇压缩或待处理请求时静默降级入队。
+        let want_steer = payload["sendMode"] == "steer" && payload["queueOnly"] != true;
+        let policy = if want_steer {
+            SideSteerRequestPolicy::FallbackOnRestricted
+        } else {
+            SideSteerRequestPolicy::RejectOnRestricted
+        };
+        self.submit_side_with_policy(id, payload, authorization, want_steer, policy)
+            .await
     }
 
     async fn retry_side(
@@ -1881,6 +1889,9 @@ impl CodexHarness {
                         message.state.as_str(),
                         "sending" | "unknown" | "direct-sending" | "direct-unknown"
                     )
+                })
+                || side.sent.values().any(|(_, result)| {
+                    result["outcomeUnknown"] == true || result["deliveryState"] == "unknown"
                 })
             {
                 return Err(error(409, "请先核对尚未确认的消息"));
@@ -2000,17 +2011,55 @@ impl CodexHarness {
         authorization: &HarnessAuthorization,
         steer: bool,
     ) -> anyhow::Result<Value> {
+        self.submit_side_with_policy(
+            id,
+            payload,
+            authorization,
+            steer,
+            SideSteerRequestPolicy::AllowPendingRequests,
+        )
+        .await
+    }
+
+    async fn submit_side_with_policy(
+        &self,
+        id: &str,
+        payload: &Value,
+        authorization: &HarnessAuthorization,
+        steer: bool,
+        policy: SideSteerRequestPolicy,
+    ) -> anyhow::Result<Value> {
         super::commands::inputs(payload)?;
         let client = required(payload, "clientUserMessageId")?;
         let fingerprint = super::commands::payload_hash(payload);
         let generation = self.side_generation(id).await?;
+        let fallback_on_restricted = policy == SideSteerRequestPolicy::FallbackOnRestricted;
         // 与 Fast/队列编辑共用“授权锁 → 投影锁”顺序，避免不同侧边会话并发操作时交叉等待。
         let permit = authorization.prepare_dispatch().await?;
         let mut projection = self.projection.write().await;
         let active = projection.active.get(id).cloned();
         let compaction = projection.compactions.get(id).cloned();
-        if compaction.is_some() && steer {
-            return Err(error(409, "侧边会话压缩期间不能引导消息"));
+        let has_requests = projection.is_waiting_interaction(id);
+        let mut effective_steer = steer;
+        let mut steering_fallback_reason: Option<&'static str> = None;
+        if compaction.is_some() && effective_steer {
+            if fallback_on_restricted {
+                effective_steer = false;
+                steering_fallback_reason = Some("压缩期间暂不支持引导，消息已加入排队");
+            } else {
+                return Err(error(409, "侧边会话压缩期间不能引导消息"));
+            }
+        } else if active.is_some() && has_requests && effective_steer {
+            match policy {
+                SideSteerRequestPolicy::FallbackOnRestricted => {
+                    effective_steer = false;
+                    steering_fallback_reason = Some("当前有待处理审批或问答，消息已加入排队");
+                }
+                SideSteerRequestPolicy::RejectOnRestricted => {
+                    return Err(error(409, "当前有待处理审批或问答，不能引导消息"));
+                }
+                SideSteerRequestPolicy::AllowPendingRequests => {}
+            }
         }
         let side = projection.sides.threads.get_mut(id).unwrap();
         if side.closed || side.expired || side.generation != generation {
@@ -2019,8 +2068,10 @@ impl CodexHarness {
         if side.closing || side.incomplete {
             return Err(error(409, "此侧边会话不能继续发送，请先关闭"));
         }
-        // 执行中的普通消息只排队，不携带新模型/深度；模型选择由任务结束后的新发送应用。
+        // 执行中的普通消息只排队，不携带新模型/深度；引导走 turn/steer 及受限降级入队同样不改写当前轮次模型与深度。
         if active.is_some()
+            && !effective_steer
+            && !(fallback_on_restricted && steering_fallback_reason.is_some())
             && ["model", "reasoningEffort", "serviceTier"]
                 .iter()
                 .any(|key| {
@@ -2040,6 +2091,9 @@ impl CodexHarness {
             if hash != &fingerprint {
                 return Err(error(409, "消息标识已用于其他内容"));
             }
+            if result["deliveryState"] == "sending" {
+                return Err(error(409, "原消息送达状态待核对，不会重复发送"));
+            }
             if result["deliveryState"] == "queued" {
                 let mut response = side.queue_snapshot();
                 for (key, value) in result.as_object().into_iter().flatten() {
@@ -2053,7 +2107,7 @@ impl CodexHarness {
             return Err(error(429, "临时侧边会话消息已达上限，请新建侧边会话"));
         }
         // 用户要求侧边压缩期间普通消息照常入队；以服务端执行/压缩状态为准，旧 queueOnly 不能让空闲消息滞留。
-        if !steer && (active.is_some() || compaction.is_some()) {
+        if !effective_steer && (active.is_some() || compaction.is_some()) {
             let anchor = compaction
                 .as_ref()
                 .and_then(|value| value["turnId"].as_str().map(str::to_owned))
@@ -2087,8 +2141,12 @@ impl CodexHarness {
                     .push(message.clone());
                 side.queue.wait_queue(id, anchor, compaction.is_some());
                 side.queue_revision += 1;
-                let receipt = json!({"ok":true,"threadId":id,"messageId":message.id,
+                let mut receipt = json!({"ok":true,"threadId":id,"messageId":message.id,
                     "clientUserMessageId":client,"deliveryState":"queued","confirmed":true});
+                if let Some(reason) = steering_fallback_reason {
+                    receipt["steeringFallback"] = json!(true);
+                    receipt["steeringFallbackReason"] = json!(reason);
+                }
                 let mut response = side.queue_snapshot();
                 for (key, value) in receipt.as_object().unwrap() {
                     response[key] = value.clone();
@@ -2100,80 +2158,385 @@ impl CodexHarness {
             projection.side_changed(id);
             return Ok(response);
         }
+        if side
+            .queue
+            .queues
+            .get(id)
+            .is_some_and(|queue| super::store::has_unconfirmed_message(queue))
+            || side.sent.values().any(|(_, result)| {
+                crate::service_transport::is_unconfirmed_side_receipt(result)
+            })
+        {
+            return Err(error(409, "请先核对尚未确认的消息"));
+        }
+        // OPT-003 防并发双发：放锁进入 deliver_side_with_policy 前写入 sending 占位，
+        // 即使脱离外层 thread_lock 并发调用也绝不会对同一 clientUserMessageId 重复派发；预检失败时统一回收占位。
+        side.sent.insert(
+            client.to_owned(),
+            (
+                fingerprint,
+                json!({"ok":false,"code":409,"outcomeUnknown":true,"threadId":id,
+                    "clientUserMessageId":client,"deliveryState":"sending",
+                    "message":"原消息送达状态待核对，不会重复发送"}),
+            ),
+        );
         drop(projection);
         drop(permit);
-        self.deliver_side(id, payload, authorization, active).await
+        self.deliver_side_with_policy(id, payload, authorization, active, policy, true)
+            .await
     }
 
-    async fn deliver_side(
+    async fn deliver_side_with_policy(
         &self,
         id: &str,
         payload: &Value,
         authorization: &HarnessAuthorization,
         active: Option<String>,
+        policy: SideSteerRequestPolicy,
+        reserved_sending: bool,
     ) -> anyhow::Result<Value> {
-        let input = super::commands::inputs(payload)?;
         let client = required(payload, "clientUserMessageId")?;
-        let generation = self.side_generation(id).await?;
-        let mut params = json!({"threadId":id,"input":input,"clientUserMessageId":client});
-        let method = if let Some(turn) = &active {
-            params["expectedTurnId"] = json!(turn);
-            "turn/steer"
-        } else {
-            for (from, to) in [
-                ("model", "model"),
-                ("reasoningEffort", "effort"),
-                ("serviceTier", "serviceTier"),
-            ] {
-                if payload[from].is_string() {
-                    params[to] = payload[from].clone();
+        let fallback_on_restricted = policy == SideSteerRequestPolicy::FallbackOnRestricted;
+        let enqueue_fallback = |projection: &mut super::projection::Projection,
+                                permit: crate::HarnessDispatchPermit,
+                                generation: &str,
+                                live_compaction: Option<Value>,
+                                live_active: Option<String>,
+                                reason: &'static str|
+         -> anyhow::Result<Value> {
+            let fingerprint = super::commands::payload_hash(payload);
+            let side = projection
+                .sides
+                .threads
+                .get_mut(id)
+                .ok_or_else(|| error(410, "侧边会话已过期，不能恢复或重新执行"))?;
+            if side.closed || side.closing || side.expired || side.generation != generation {
+                return Err(error(410, "侧边会话已过期，不能恢复或重新执行"));
+            }
+            if let Some((hash, result)) = side.sent.get(client) {
+                let is_own_placeholder =
+                    reserved_sending && result["deliveryState"] == "sending" && hash == &fingerprint;
+                if !is_own_placeholder {
+                    if hash != &fingerprint {
+                        return Err(error(409, "消息标识已用于其他内容"));
+                    }
+                    if result["deliveryState"] == "queued" {
+                        let mut response = side.queue_snapshot();
+                        for (key, value) in result.as_object().into_iter().flatten() {
+                            response[key] = value.clone();
+                        }
+                        return Ok(response);
+                    }
+                    return Ok(result.clone());
                 }
             }
-            "turn/start"
-        };
-        if method == "turn/start" {
-            // 每个新轮次沿用创建时的原生权限；忽略客户端权限覆盖，父会话或全局后续变化不改写侧边快照。
-            let projection = self.projection.read().await;
-            let side = &projection.sides.threads[id];
-            for (key, value) in side.permissions.as_object().into_iter().flatten() {
-                params[key] = value.clone();
+            if !side.sent.contains_key(client) && side.sent.len() >= 4096 {
+                return Err(error(429, "临时侧边会话消息已达上限，请新建侧边会话"));
             }
-            // 用户要求每个新轮次都保留继承的 Plan/Default，包括队列续发和压缩后的发送。
-            // collaborationMode 会优先决定模型与深度，因此必须同步侧边自身当前选择，保留源模式的自定义指令。
-            let model = params["model"]
-                .as_str()
-                .filter(|model| !model.is_empty())
-                .or_else(|| side.metadata["model"].as_str())
-                .ok_or_else(|| error(503, "无法确认侧边会话协作模式使用的模型"))?
-                .to_owned();
-            let effort = params
-                .get("effort")
-                .cloned()
-                .unwrap_or_else(|| side.metadata["reasoningEffort"].clone());
-            let mut mode = side.collaboration_mode.clone();
-            mode["settings"]["model"] = json!(model);
-            mode["settings"]["reasoning_effort"] = effort;
-            params["collaborationMode"] = mode;
+            let anchor = live_compaction
+                .as_ref()
+                .and_then(|value| value["turnId"].as_str().map(str::to_owned))
+                .or_else(|| live_active.clone());
+            let mut message = Queued::new(payload.clone(), authorization);
+            for key in ["model", "reasoningEffort", "serviceTier"] {
+                message.payload.as_object_mut().unwrap().remove(key);
+            }
+            if side
+                .queue
+                .queues
+                .get(id)
+                .is_some_and(|queue| queue.len() >= 100)
+            {
+                return Err(error(429, "此会话的待发送消息已达上限"));
+            }
+            if serde_json::to_vec(&side.queue)?.len() + serde_json::to_vec(&message)?.len()
+                > MAX_QUEUE_BYTES
+            {
+                return Err(error(
+                    429,
+                    "侧边会话的待发送内容已达 16 MiB，请先处理现有队列",
+                ));
+            }
+            let response = permit.commit(|| {
+                side.queue
+                    .queues
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push(message.clone());
+                if live_active.is_some() || live_compaction.is_some() {
+                    side.queue.wait_queue(id, anchor, live_compaction.is_some());
+                } else {
+                    // 无活跃轮次且无压缩、仅因待处理审批/问答降级入队：避免写入 turn_id=None 的 waiting 门禁导致永不推进；
+                    // 保持非 paused 门禁为 ready，待审批/问答结束后由 dispatch_side_queued 正常自动续发。
+                    let gate = side.queue.queue_gates.entry(id.to_owned()).or_default();
+                    if gate.phase != "paused" {
+                        gate.kind = "turn".into();
+                        gate.turn_id = None;
+                        gate.phase = "ready".into();
+                        gate.reason.clear();
+                    }
+                }
+                side.queue_revision += 1;
+                let receipt = json!({"ok":true,"threadId":id,"messageId":message.id,
+                    "clientUserMessageId":client,"deliveryState":"queued","confirmed":true,
+                    "steeringFallback":true,"steeringFallbackReason":reason});
+                let mut response = side.queue_snapshot();
+                for (key, value) in receipt.as_object().unwrap() {
+                    response[key] = value.clone();
+                }
+                side.sent.insert(client.to_owned(), (fingerprint, receipt));
+                Ok(response)
+            })?;
+            projection.side_changed(id);
+            Ok(response)
+        };
+        enum SidePreDispatch {
+            Fallback(Value),
+            Dispatch {
+                generation: String,
+                method: &'static str,
+                active: Option<String>,
+                params: Value,
+                applied_tier: Value,
+            },
         }
-        if method == "turn/start"
-            && let Err(failure) = self.apply_fast_to_turn(id, &mut params).await
-        {
-            // Fast 准备失败发生在轮次写入之前；保留已有入队回执，直接发送尚未登记未知意图。
-            return Err(failure);
+        let pre = async {
+            // 将 inputs 与 side_generation 纳入 pre 块内，确保任何前置失败都能触发下方 reserved_sending 占位回收。
+            let input = super::commands::inputs(payload)?;
+            let generation = self.side_generation(id).await?;
+            let mut params = json!({"threadId":id,"input":input,"clientUserMessageId":client});
+            let mut method = if let Some(turn) = &active {
+                params["expectedTurnId"] = json!(turn);
+                "turn/steer"
+            } else {
+                for (from, to) in [
+                    ("model", "model"),
+                    ("reasoningEffort", "effort"),
+                    ("serviceTier", "serviceTier"),
+                ] {
+                    if payload[from].is_string() {
+                        params[to] = payload[from].clone();
+                    }
+                }
+                "turn/start"
+            };
+            if method == "turn/start" {
+                // 每个新轮次沿用创建时的原生权限；忽略客户端权限覆盖，父会话或全局后续变化不改写侧边快照。
+                let projection = self.projection.read().await;
+                let side = &projection.sides.threads[id];
+                for (key, value) in side.permissions.as_object().into_iter().flatten() {
+                    params[key] = value.clone();
+                }
+                // 用户要求每个新轮次都保留继承的 Plan/Default，包括队列续发和压缩后的发送。
+                // collaborationMode 会优先决定模型与深度，因此必须同步侧边自身当前选择，保留源模式的自定义指令。
+                let model = params["model"]
+                    .as_str()
+                    .filter(|model| !model.is_empty())
+                    .or_else(|| side.metadata["model"].as_str())
+                    .ok_or_else(|| error(503, "无法确认侧边会话协作模式使用的模型"))?
+                    .to_owned();
+                let effort = params
+                    .get("effort")
+                    .cloned()
+                    .unwrap_or_else(|| side.metadata["reasoningEffort"].clone());
+                let mut mode = side.collaboration_mode.clone();
+                mode["settings"]["model"] = json!(model);
+                mode["settings"]["reasoning_effort"] = effort;
+                params["collaborationMode"] = mode;
+            }
+            if method == "turn/start"
+                && let Err(failure) = self.apply_fast_to_turn(id, &mut params).await
+            {
+                // Fast 准备失败发生在轮次写入之前；保留已有入队回执，直接发送尚未登记未知意图。
+                return Err(failure);
+            }
+            let mut applied_tier = params["serviceTier"].clone();
+            let mut active = active;
+            let mut permit_slot = Some(authorization.prepare_dispatch().await?);
+            let mut projection = self.projection.write().await;
+            // 二次持锁复核实时执行态、压缩态与待处理审批/问答（含 activeFlags），消除释放锁窗口内的竞态：
+            // 若引导派发前夕进入压缩/审批则按策略静默降级入队或报 409；若原轮次刚结束则平滑改走 turn/start。
+            let live_compaction = projection.compactions.get(id).cloned();
+            let live_has_requests = projection.is_waiting_interaction(id);
+            let live_active = projection.active.get(id).cloned();
+            if method == "turn/steer" {
+                if live_compaction.is_some() {
+                    if fallback_on_restricted {
+                        let permit = permit_slot.take().unwrap();
+                        return Ok(SidePreDispatch::Fallback(enqueue_fallback(
+                            &mut projection,
+                            permit,
+                            &generation,
+                            live_compaction,
+                            live_active,
+                            "压缩期间暂不支持引导，消息已加入排队",
+                        )?));
+                    }
+                    return Err(error(409, "侧边会话压缩期间不能引导消息"));
+                }
+                if live_active.is_some() && live_has_requests {
+                    match policy {
+                        SideSteerRequestPolicy::FallbackOnRestricted => {
+                            let permit = permit_slot.take().unwrap();
+                            return Ok(SidePreDispatch::Fallback(enqueue_fallback(
+                                &mut projection,
+                                permit,
+                                &generation,
+                                live_compaction,
+                                live_active,
+                                "当前有待处理审批或问答，消息已加入排队",
+                            )?));
+                        }
+                        SideSteerRequestPolicy::RejectOnRestricted => {
+                            return Err(error(409, "当前有待处理审批或问答，不能引导队列消息"));
+                        }
+                        SideSteerRequestPolicy::AllowPendingRequests => {}
+                    }
+                }
+                match live_active {
+                    Some(turn_id) => {
+                        active = Some(turn_id.clone());
+                        params["expectedTurnId"] = json!(turn_id);
+                    }
+                    None => {
+                        // 窗口内原轮次刚结束：改走 turn/start，并完整补齐模型/深度、继承的原生权限与 Plan/Default 协作模式。
+                        active = None;
+                        method = "turn/start";
+                        params.as_object_mut().unwrap().remove("expectedTurnId");
+                        for (from, to) in [
+                            ("model", "model"),
+                            ("reasoningEffort", "effort"),
+                            ("serviceTier", "serviceTier"),
+                        ] {
+                            if payload[from].is_string() {
+                                params[to] = payload[from].clone();
+                            }
+                        }
+                        {
+                            let side = projection
+                                .sides
+                                .threads
+                                .get(id)
+                                .ok_or_else(|| error(410, "侧边会话已过期，不能恢复或重新执行"))?;
+                            if side.closed || side.closing || side.expired || side.generation != generation {
+                                return Err(error(410, "侧边会话已过期，不能恢复或重新执行"));
+                            }
+                            for (key, value) in side.permissions.as_object().into_iter().flatten() {
+                                params[key] = value.clone();
+                            }
+                            let model = params["model"]
+                                .as_str()
+                                .filter(|model| !model.is_empty())
+                                .or_else(|| side.metadata["model"].as_str())
+                                .ok_or_else(|| error(503, "无法确认侧边会话协作模式使用的模型"))?
+                                .to_owned();
+                            let effort = params
+                                .get("effort")
+                                .cloned()
+                                .unwrap_or_else(|| side.metadata["reasoningEffort"].clone());
+                            let mut mode = side.collaboration_mode.clone();
+                            mode["settings"]["model"] = json!(model);
+                            mode["settings"]["reasoning_effort"] = effort;
+                            params["collaborationMode"] = mode;
+                        }
+                        drop(projection);
+                        permit_slot.take();
+                        if let Err(failure) = self.apply_fast_to_turn(id, &mut params).await {
+                            return Err(failure);
+                        }
+                        applied_tier = params["serviceTier"].clone();
+                        // 严格遵守“授权锁 → 投影锁”顺序重新加锁，并复核 apply_fast_to_turn 窗口期内的新状态变化，
+                        // 防止与事件泵新激活轮次、压缩或待审批态并发冲突。
+                        permit_slot = Some(authorization.prepare_dispatch().await?);
+                        projection = self.projection.write().await;
+                        let post_compaction = projection.compactions.get(id).cloned();
+                        let post_active = projection.active.get(id).cloned();
+                        let post_waiting = projection.is_waiting_interaction(id);
+                        if post_compaction.is_some()
+                            || post_active.is_some()
+                            || (policy != SideSteerRequestPolicy::AllowPendingRequests && post_waiting)
+                        {
+                            if fallback_on_restricted
+                                && (post_compaction.is_some() || post_active.is_some() || post_waiting)
+                            {
+                                let reason = if post_compaction.is_some() {
+                                    "压缩期间暂不支持引导，消息已加入排队"
+                                } else if post_waiting {
+                                    "当前有待处理审批或问答，消息已加入排队"
+                                } else {
+                                    "当前任务状态暂不支持引导，消息已加入排队"
+                                };
+                                let permit = permit_slot.take().unwrap();
+                                return Ok(SidePreDispatch::Fallback(enqueue_fallback(
+                                    &mut projection,
+                                    permit,
+                                    &generation,
+                                    post_compaction,
+                                    post_active,
+                                    reason,
+                                )?));
+                            }
+                            return Err(error(
+                                409,
+                                if post_compaction.is_some() {
+                                    "侧边会话压缩期间不能引导消息"
+                                } else if post_waiting {
+                                    "当前有待处理审批或问答，不能引导队列消息"
+                                } else {
+                                    "侧边会话已有正在执行的任务，请稍后重试"
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            let side = projection
+                .sides
+                .threads
+                .get_mut(id)
+                .ok_or_else(|| error(410, "侧边会话已过期，不能恢复或重新执行"))?;
+            if side.closed || side.closing || side.expired || side.generation != generation {
+                return Err(error(410, "侧边会话已过期，不能恢复或重新执行"));
+            }
+            let unknown = json!({"ok":false,"code":503,"threadId":id,"clientUserMessageId":client,
+                "outcomeUnknown":true,"confirmed":false,"deliveryState":"unknown","message":"消息结果待核对，不会重复发送"});
+            side.sent
+                .entry(client.to_owned())
+                .or_insert_with(|| (super::commands::payload_hash(payload), Value::Null))
+                .1 = unknown;
+            Ok(SidePreDispatch::Dispatch {
+                generation,
+                method,
+                active,
+                params,
+                applied_tier,
+            })
         }
-        let applied_tier = params["serviceTier"].clone();
-        let mut projection = self.projection.write().await;
-        let side = projection.sides.threads.get_mut(id).unwrap();
-        if side.closed || side.closing || side.expired || side.generation != generation {
-            return Err(error(410, "侧边会话已过期，不能恢复或重新执行"));
-        }
-        let unknown = json!({"ok":false,"code":503,"threadId":id,"clientUserMessageId":client,
-            "outcomeUnknown":true,"confirmed":false,"deliveryState":"unknown","message":"消息结果待核对，不会重复发送"});
-        side.sent
-            .entry(client.to_owned())
-            .or_insert_with(|| (super::commands::payload_hash(payload), Value::Null))
-            .1 = unknown;
-        drop(projection);
+        .await;
+        let (generation, method, active, params, applied_tier) = match pre {
+            Ok(SidePreDispatch::Fallback(response)) => return Ok(response),
+            Ok(SidePreDispatch::Dispatch {
+                generation,
+                method,
+                active,
+                params,
+                applied_tier,
+            }) => (generation, method, active, params, applied_tier),
+            Err(failure) => {
+                if reserved_sending {
+                    let mut projection = self.projection.write().await;
+                    if let Some(side) = projection.sides.threads.get_mut(id)
+                        && side
+                            .sent
+                            .get(client)
+                            .is_some_and(|(_, result)| result["deliveryState"] == "sending")
+                    {
+                        side.sent.remove(client);
+                    }
+                }
+                return Err(failure);
+            }
+        };
         let response = self
             .runtime
             .request_in_generation(&generation, method, params, authorization)
@@ -2183,10 +2546,7 @@ impl CodexHarness {
         let response = match response {
             Ok(response) => response,
             Err(failure) => {
-                if failure
-                    .downcast_ref::<ApiError>()
-                    .is_some_and(|failure| !failure.outcome_unknown)
-                {
+                if crate::service_transport::is_confirmed_not_sent(&failure) {
                     if let Some(queued) = side
                         .queue
                         .queues
@@ -2218,8 +2578,11 @@ impl CodexHarness {
                 })
             })?
             .to_owned();
-        let result = json!({"ok":true,"confirmed":true,"threadId":id,"turnId":turn,"clientUserMessageId":client,
+        let mut result = json!({"ok":true,"confirmed":true,"threadId":id,"turnId":turn,"clientUserMessageId":client,
             "deliveryState":"accepted","nativeBridge":"harness","executionTransport":"app-server-stdio"});
+        if method == "turn/steer" {
+            result["steered"] = json!(true);
+        }
         if side.closed || side.expired || side.generation != generation {
             return Ok(result);
         }
@@ -2277,6 +2640,13 @@ impl CodexHarness {
                 Ok(())
             };
         }
+        if projection.is_waiting_interaction(id) {
+            return if manual {
+                Err(error(409, "当前有待处理审批或问答，不能引导队列消息"))
+            } else {
+                Ok(())
+            };
+        }
         if !manual && active.is_some() {
             return Ok(());
         }
@@ -2297,6 +2667,22 @@ impl CodexHarness {
                 .is_some_and(|gate| gate.phase == "ready")
         {
             return Ok(());
+        }
+        // OPT-003：队列或 side.sent 中存在未确认送达结果的直发/排队项时，禁止自动续发或手动引导后续排队消息。
+        if side
+            .queue
+            .queues
+            .get(id)
+            .is_some_and(|queue| super::store::has_unconfirmed_message(queue))
+            || side.sent.values().any(|(_, result)| {
+                crate::service_transport::is_unconfirmed_side_receipt(result)
+            })
+        {
+            return if manual {
+                Err(error(409, "请先核对尚未确认的消息"))
+            } else {
+                Ok(())
+            };
         }
         let queued = side
             .queue
@@ -2320,8 +2706,15 @@ impl CodexHarness {
         let result = if message.compact {
             self.start_compaction(id, authorization).await
         } else {
-            self.deliver_side(id, &message.payload, authorization, active)
-                .await
+            self.deliver_side_with_policy(
+                id,
+                &message.payload,
+                authorization,
+                active,
+                SideSteerRequestPolicy::RejectOnRestricted,
+                false,
+            )
+            .await
         };
         if !message.compact
             && let Ok(response) = &result
@@ -2343,12 +2736,9 @@ impl CodexHarness {
                     queue.retain(|queued| queued.id != message.id);
                 }
             } else {
-                let state = if result
-                    .as_ref()
-                    .unwrap_err()
-                    .downcast_ref::<ApiError>()
-                    .is_some_and(|failure| !failure.outcome_unknown)
-                {
+                let state = if crate::service_transport::is_confirmed_not_sent(
+                    result.as_ref().unwrap_err(),
+                ) {
                     "paused"
                 } else {
                     "unknown"
@@ -2416,4 +2806,12 @@ impl CodexHarness {
         })?;
         Ok(json!({"ok":true,"threadId":id}))
     }
+}
+
+/// OPT-003：临时侧边引导对待处理审批/问答的策略区分，兼顾直发静默降级、手动引导拒绝与异步提问答复放行。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideSteerRequestPolicy {
+    FallbackOnRestricted,
+    RejectOnRestricted,
+    AllowPendingRequests,
 }

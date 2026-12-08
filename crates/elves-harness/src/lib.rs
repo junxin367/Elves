@@ -1937,6 +1937,9 @@ impl HarnessController {
                 payload["permissionMode"] = json!(selection.mode);
             }
         }
+        // OPT-003：在统一执行入口校验 sendMode 枚举与动作/互斥边界，确保内部调用与 HTTP 入口口径一致；
+        // 定时消息到期内部调用 send 不携带 sendMode，天然保持安全入队、绝不在执行中插队引导。
+        validate_send_mode_payload(action, &payload)?;
         if let Some(mode) = payload.get("permissionMode") {
             let _perm_stage = send_timing::stage("permissionLookupMs");
             let backend = if payload["backend"] == "claude"
@@ -4070,10 +4073,10 @@ impl HarnessController {
                 };
                 t.absorb_response(final_state, receipt_result_snapshot.as_ref(), timing_error_code);
                 t.checkpoint("receipt_ready", json!({"ok":finalize_ok && final_state == "completed"}));
-                let queued = receipt_result_snapshot.as_ref().is_some_and(|v| {
-                    v["queued"] == true || v["deliveryState"] == "queued"
-                });
-                if final_state == "completed" && !queued {
+                let accepted = receipt_result_snapshot
+                    .as_ref()
+                    .is_some_and(crate::service_transport::is_confirmed_accepted_send_result);
+                if final_state == "completed" && accepted {
                     let tid = receipt_result_snapshot
                         .as_ref()
                         .and_then(|v| v["threadId"].as_str().or_else(|| v["conversationId"].as_str()))
@@ -5800,6 +5803,10 @@ async fn session(
     response["capabilities"]["scheduledMessages"] = json!(true);
     response["capabilities"]["scheduledMessageEditing"] = json!(true);
     response["capabilities"]["scheduledMessageWithdrawal"] = json!(true);
+    // 用户拍板（OPT-003 + OPT-010）：向前端宣告服务端支持会话发送方式（sendMode）与发送快捷键共享设置，
+    // 新前端连接旧后台时可据此禁用「发送当前」并明示升级提示。
+    response["capabilities"]["sessionSendMode"] = json!(true);
+    response["capabilities"]["sendShortcut"] = json!(true);
     response["transport"] = json!(if state.desktop { "desktop" } else { "remote" });
     // 代理设置和会话管理已迁移到独立管理器；Harness 不再声明管理页面或管理 API 能力。
     response["capabilities"]["management"] = json!(false);
@@ -7069,6 +7076,33 @@ fn validate_input_images_inner(payload: &Value, allow_local_path: bool) -> Resul
     Ok(())
 }
 
+/// 用户拍板（OPT-003）：校验 `sendMode`（`"queue" | "steer"`）仅允许用于普通 `send`，
+/// 且 `"steer"` 与 `queueOnly: true`、`goalMode: true` 严格互斥；旧客户端及定时消息到期不传该字段时默认按 `"queue"` 处理。
+fn validate_send_mode_payload(action: &str, payload: &Value) -> Result<(), ApiError> {
+    let Some(raw) = payload.get("sendMode") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    if action != "send" {
+        return Err(ApiError::new(400, "仅普通发送操作支持指定 sendMode"));
+    }
+    let Some(mode) = raw.as_str() else {
+        return Err(ApiError::new(400, "会话发送方式 sendMode 无效"));
+    };
+    if !matches!(mode, "queue" | "steer") {
+        return Err(ApiError::new(400, "会话发送方式 sendMode 仅支持 queue 或 steer"));
+    }
+    if mode == "steer" && (payload["queueOnly"] == true || payload["goalMode"] == true) {
+        return Err(ApiError::new(
+            400,
+            "压缩排队或目标模式不支持直接引导发送",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_queued_action_payload(action: &str, payload: &Value) -> Result<(), ApiError> {
     let object = payload
         .as_object()
@@ -7435,6 +7469,7 @@ async fn action(
     ) {
         validate_queued_action_payload(&action, &payload)?;
     }
+    validate_send_mode_payload(&action, &payload)?;
     if payload.get("quotes").is_some() {
         if !matches!(
             action.as_str(),
@@ -23236,5 +23271,42 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
         controller.attach_response_images(&mut agy_response);
         assert_eq!(agy_response["queuedMessage"]["remoteImages"][0]["source"], img_str);
         assert_eq!(agy_response["queuedMessages"][0]["remoteImages"][0]["source"], img_str);
+    }
+
+    #[test]
+    fn validate_send_mode_payload_enforces_enum_and_action_boundaries() {
+        // 1) 未传或 null 放行（兼容旧客户端与定时消息内部 send）
+        assert!(validate_send_mode_payload("send", &json!({"threadId": "t1", "prompt": "hi"})).is_ok());
+        assert!(validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": null})).is_ok());
+
+        // 2) 合法枚举在普通 send 中放行
+        assert!(validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": "queue"})).is_ok());
+        assert!(validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": "steer"})).is_ok());
+        assert!(validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": "queue", "queueOnly": true})).is_ok());
+        assert!(validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": "queue", "goalMode": true})).is_ok());
+
+        // 3) 非普通 send 动作、非法枚举及 steer 与 queueOnly / goalMode 互斥一律 400 拒绝
+        assert_eq!(
+            validate_send_mode_payload("create", &json!({"prompt": "hi", "sendMode": "steer"})).unwrap_err().code,
+            400
+        );
+        assert_eq!(
+            validate_send_mode_payload("editQueued", &json!({"threadId": "t1", "sendMode": "steer"})).unwrap_err().code,
+            400
+        );
+        for bad in [json!(""), json!("direct"), json!("auto"), json!(true), json!(1)] {
+            assert_eq!(
+                validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": bad})).unwrap_err().code,
+                400
+            );
+        }
+        assert_eq!(
+            validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": "steer", "queueOnly": true})).unwrap_err().code,
+            400
+        );
+        assert_eq!(
+            validate_send_mode_payload("send", &json!({"threadId": "t1", "sendMode": "steer", "goalMode": true})).unwrap_err().code,
+            400
+        );
     }
 }

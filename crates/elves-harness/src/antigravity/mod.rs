@@ -4867,35 +4867,68 @@ impl Antigravity {
         let id = payload["threadId"].as_str().context("缺少 Antigravity 会话 ID")?;
         let client_id = payload["clientUserMessageId"].as_str().filter(|s| !s.is_empty())
             .ok_or_else(|| error(400, "缺少客户端消息标识"))?;
-        let saved = self.saved.read_snapshot();
-        let c = saved.conversations.get(id).filter(|c| !c.deleted)
-            .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-        // 原生用户项才表示送达；本地轮次、投递中的队列和未知结果都不能解除回执锁。
-        let mut rejection = None;
-        for turn in c.turns.iter().rev() {
-            if let Some(item) = turn["items"].as_array().and_then(|items| items.iter().find(|i|
-                i["type"] == "userMessage" && i["clientId"] == client_id && i["remotePendingInput"] != true))
-            {
-                return Ok(json!({"ok":true,"threadId":id,"clientUserMessageId":client_id,
-                    "state":"delivered","confirmed":true,"deliveryState":"accepted","turnId":turn["id"],"messageId":item["id"]}));
+        let (delivered_reply, rejection, has_unknown_entry, fallback_state) = {
+            let saved = self.saved.read_snapshot();
+            let c = saved.conversations.get(id).filter(|c| !c.deleted)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            // 原生用户项才表示送达；本地轮次、投递中的队列和未知结果都不能解除回执锁。
+            // OPT-003：当在 turns 中确认到匹配 client_id 的原生送达或拒绝证据时，自动核销残留的 unknown 队列项防死锁。
+            let mut rejection = None;
+            let mut delivered_reply: Option<Value> = None;
+            for turn in c.turns.iter().rev() {
+                if let Some(item) = turn["items"].as_array().and_then(|items| items.iter().find(|i|
+                    i["type"] == "userMessage" && i["clientId"] == client_id && i["remotePendingInput"] != true))
+                {
+                    delivered_reply = Some(json!({"ok":true,"threadId":id,"clientUserMessageId":client_id,
+                        "state":"delivered","confirmed":true,"deliveryState":"accepted","turnId":turn["id"],"messageId":item["id"]}));
+                    break;
+                }
+                if turn["_rejectedInputId"] == client_id && turn["error"]["source"] == "antigravity" {
+                    rejection.get_or_insert(turn["error"].clone());
+                }
             }
-            if turn["_rejectedInputId"] == client_id && turn["error"]["source"] == "antigravity" {
-                rejection.get_or_insert(&turn["error"]);
+            let has_unknown_entry = c.remote_queue.messages.iter().any(|m| m.id == client_id && m.state == "unknown");
+            let fallback_state = if delivered_reply.is_none() && rejection.is_none() {
+                let queued = c.remote_queue.messages.iter().any(|m| !m.compact && !m.direct && m.id == client_id
+                    && matches!(m.state.as_str(), "" | "queued" | "paused" | "editing"));
+                let mut state = if queued { c.remote_queue.snapshot(id, &self.epoch) } else { json!({"ok":true,"threadId":id}) };
+                state["clientUserMessageId"] = json!(client_id);
+                state["confirmed"] = json!(queued);
+                state["deliveryState"] = json!(if queued { "queued" } else { "unknown" });
+                state["state"] = state["deliveryState"].clone();
+                if queued { state["messageId"] = json!(client_id); }
+                Some(state)
+            } else {
+                None
+            };
+            (delivered_reply, rejection, has_unknown_entry, fallback_state)
+        };
+        if delivered_reply.is_some() || rejection.is_some() {
+            if has_unknown_entry {
+                let mut write_saved = self.saved.lock().await;
+                if let Some(conv) = write_saved
+                    .conversations
+                    .get_mut(id)
+                    .filter(|conv| conv.can_accept_runtime_write())
+                {
+                    let before = conv.remote_queue.messages.len();
+                    conv.remote_queue.confirm_sent(client_id);
+                    if conv.remote_queue.messages.len() != before {
+                        let _ = self.persist_locked(&mut write_saved, None).await;
+                        drop(write_saved);
+                        self.queue_changed(id).await;
+                    }
+                }
+            }
+            if let Some(reply) = delivered_reply {
+                return Ok(reply);
+            }
+            if let Some(native) = rejection {
+                return Ok(json!({"ok":true,"threadId":id,"clientUserMessageId":client_id,"confirmed":false,
+                    "state":"failed","deliveryState":"failed","code":native["statusCode"],"message":native["nativeMessage"]}));
             }
         }
-        if let Some(native) = rejection {
-            return Ok(json!({"ok":true,"threadId":id,"clientUserMessageId":client_id,"confirmed":false,
-                "state":"failed","deliveryState":"failed","code":native["statusCode"],"message":native["nativeMessage"]}));
-        }
-        let queued = c.remote_queue.messages.iter().any(|m| !m.compact && m.id == client_id
-            && matches!(m.state.as_str(), "" | "queued" | "paused" | "editing"));
-        let mut state = if queued { c.remote_queue.snapshot(id, &self.epoch) } else { json!({"ok":true,"threadId":id}) };
-        state["clientUserMessageId"] = json!(client_id);
-        state["confirmed"] = json!(queued);
-        state["deliveryState"] = json!(if queued { "queued" } else { "unknown" });
-        state["state"] = state["deliveryState"].clone();
-        if queued { state["messageId"] = json!(client_id); }
-        Ok(state)
+        Ok(fallback_state.unwrap())
     }
 
     /// 定位目标 Antigravity 实例的 `~/.gemini` 本地配置与转录根目录（本机或 WSL UNC）。
@@ -6617,6 +6650,18 @@ impl Antigravity {
             catalog_fork_support,
             catalog_side_support,
         );
+        // OPT-003：仅当该会话存在存活且连接活跃（is_live）的 ACP 运行时时向前端透出已知的 supportsSteering 能力，
+        // 避免低版本 agy (< 1.5.0) 提前误显示引导图标/文案；未启动或已关闭运行时不透出过期能力值。
+        if let Some(rt) = self
+            .runtimes
+            .lock()
+            .await
+            .get(id)
+            .filter(|rt| rt.client.is_live())
+            .cloned()
+        {
+            thread["capabilities"]["supportsSteering"] = json!(rt.supports_steering);
+        }
         apply_waiting_requests(&mut thread, req_list);
         thread["requestsKnown"] = json!(true);
         thread["requestsEpoch"] = json!(self.epoch);
@@ -11214,12 +11259,12 @@ impl Antigravity {
         guard: tokio::sync::OwnedMutexGuard<()>,
         lifecycle: tokio::sync::RwLockReadGuard<'_, ()>,
     ) -> anyhow::Result<Value> {
-        if self.has_pending_form(id).await {
-            return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
-        }
         let mut steering_dispatched = false;
         let mut waiting_for_form = false;
         let mut deferred_for_active = false;
+        // 仅在 msg.direct 命中明确的活跃受限态（压缩/审批表单/被动唤醒/低版本不支持/运行中抢占）时置 true，
+        // 绝不对已关闭侧边或空闲态 409 误晋升为可见排队项。
+        let mut direct_restricted_fallback = false;
         // 严格遵守全局锁序 `lifecycle_gate -> thread_lock`：调用方已先取 lifecycle 再取 guard，
         // 在真正提交轮次或移交 steering 前始终保持两者持锁，确保 pre-commit 409 回滚原子且与关停/并发命令互斥。
         let mut guard_slot = Some(guard);
@@ -11227,6 +11272,12 @@ impl Antigravity {
         let result = async {
             anyhow::ensure!(self.is_accepting(), "远程服务正在关闭，Antigravity 操作尚未派发");
             let mut c = self.conversation(id).await?;
+            // 入口表单守卫置于 async 块内，确保 msg.direct 在活跃态命中表单时走原子晋升入队、空闲态走未送达清理，绝不遗留僵尸 direct 项。
+            if self.has_pending_form(id).await {
+                waiting_for_form = true;
+                direct_restricted_fallback = msg.direct && c.active();
+                return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+            }
             if let Some(reason) = c.side.as_ref().and_then(|s| s.readonly_reason()) {
                 return Err(error(409, reason));
             }
@@ -11299,6 +11350,7 @@ impl Antigravity {
             // 被动唤醒态下并无受管 session/prompt 在途，提前拒绝立即引导并保留队列为 queued，不得误触发 delivery_failed 暂停整条队列。
             if allow_steering && c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
                 deferred_for_active = true;
+                direct_restricted_fallback = msg.direct;
                 return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
             }
             let (runtime, _) = self.ensure_runtime(&c, false).await?;
@@ -11312,12 +11364,39 @@ impl Antigravity {
             };
             // 异步准备后重读当前轮次，不能按点击时的旧状态取消任务或错误引导。
             c = self.conversation(id).await?;
+            if c.compacting() {
+                deferred_for_active = true;
+                direct_restricted_fallback = msg.direct;
+                return Err(error(
+                    409,
+                    if msg.direct {
+                        "压缩期间暂不支持引导，消息已加入排队"
+                    } else {
+                        "压缩期间不能引导消息"
+                    },
+                ));
+            }
             if self.has_pending_form(id).await {
                 waiting_for_form = true;
+                direct_restricted_fallback = msg.direct && c.active();
                 return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+            }
+            // 用户拍板（OPT-003，2026-12-08）：执行中直发引导（msg.direct）遇普通工具审批或问答等待时统一静默降级入队。
+            if msg.direct
+                && self
+                    .requests
+                    .lock()
+                    .await
+                    .get(id)
+                    .is_some_and(|map| !map.is_empty())
+            {
+                waiting_for_form = true;
+                direct_restricted_fallback = c.active();
+                return Err(error(409, "当前有待处理审批或问答，消息已加入排队"));
             }
             if allow_steering && c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
                 deferred_for_active = true;
+                direct_restricted_fallback = msg.direct;
                 return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
             }
             let receipt_prep = if c.active_turn_id.is_some() && allow_steering && runtime.supports_steering {
@@ -11335,18 +11414,56 @@ impl Antigravity {
                 if let Some(reason) = c.side.as_ref().and_then(|s| s.readonly_reason()) {
                     return Err(error(409, reason));
                 }
+                // OPT-003 消除 steering_receipt 异步探测窗口（最长 100ms）内的 TOCTOU：
+                // 严格按全局锁序 `saved -> requests` 在 mark_sending 之前二次复核实时表单与审批状态。
+                let (has_live_form, has_any_request) = {
+                    let requests = self.requests.lock().await;
+                    let has_form_req = requests
+                        .get(id)
+                        .is_some_and(|map| map.values().any(PendingRequest::is_form));
+                    let has_any = requests.get(id).is_some_and(|map| !map.is_empty());
+                    (
+                        has_form_req || (runtime.client.is_live() && runtime.has_pending_elicitation()),
+                        has_any,
+                    )
+                };
+                if has_live_form {
+                    waiting_for_form = true;
+                    direct_restricted_fallback = msg.direct && c.active();
+                    return Err(error(409, "Antigravity 正在等待问题答复，请先回答或取消当前表单"));
+                }
+                if msg.direct && c.active() && has_any_request {
+                    waiting_for_form = true;
+                    direct_restricted_fallback = true;
+                    return Err(error(409, "当前有待处理审批或问答，消息已加入排队"));
+                }
                 let active_turn_idx = if c.active() {
+                    if c.compacting() {
+                        deferred_for_active = true;
+                        direct_restricted_fallback = msg.direct;
+                        return Err(error(
+                            409,
+                            if msg.direct {
+                                "压缩期间暂不支持引导，消息已加入排队"
+                            } else {
+                                "压缩期间不能引导消息"
+                            },
+                        ));
+                    }
                     if !allow_steering || !runtime.supports_steering {
                         deferred_for_active = true;
+                        direct_restricted_fallback = msg.direct;
                         return Err(error(409, "当前 Antigravity 不支持运行中引导，消息已保留，请等待本轮结束"));
                     }
                     // 被动唤醒态下并无受管 session/prompt 在途，不能递增 _pendingPrompts 走常规引导，避免计数永不归零。
                     if c.active_turn_id.is_none() && c.passive_wakeup.is_active() {
                         deferred_for_active = true;
+                        direct_restricted_fallback = msg.direct;
                         return Err(error(409, "Antigravity 当前处于原生异步续跑中，暂不支持立即引导；消息已保留，请等待当前步骤结束或先点击停止"));
                     }
                     let Some(idx) = c.turns.iter().position(|t| Some(t["id"].as_str().unwrap_or("")) == c.active_turn_id.as_deref()) else {
                         deferred_for_active = true;
+                        direct_restricted_fallback = msg.direct;
                         return Err(error(409, "当前轮次状态待核对，消息已保留"));
                     };
                     Some(idx)
@@ -11384,7 +11501,9 @@ impl Antigravity {
                     (tid, index, superseded)
                 })
             };
-            self.queue_changed(id).await;
+            if !msg.direct {
+                self.queue_changed(id).await;
+            }
             let mut response = if let Some((turn_id, position, (superseded_rx, superseded_before))) = active {
                 crate::send_timing::set_turn_id(&turn_id);
                 // 用户要求（2026-12-07）ACP 内采用双层状态模型 + 秒级接单（不强杀慢步骤）：
@@ -11398,7 +11517,7 @@ impl Antigravity {
                     promotion_cursor: None,
                     promotion_matcher: input_receipt::promotion_matcher_for_blocks(&blocks, None),
                 });
-                return self
+                let mut steered_resp = self
                     .deliver_steering(
                         id.to_owned(),
                         runtime,
@@ -11410,7 +11529,9 @@ impl Antigravity {
                         superseded_rx,
                         superseded_before,
                     )
-                    .await;
+                    .await?;
+                steered_resp["steered"] = json!(true);
+                return Ok(steered_resp);
             } else {
                 // 转录基线准备期间原任务可能刚结束；派发前同步可能存在的外部 CLI 新增轮次，
                 // 再按最新空闲状态重新应用这条消息的模型和权限，避免中间轮次被后续托管轮次越过。
@@ -11426,6 +11547,7 @@ impl Antigravity {
                         let _ = self.persist_locked(&mut saved, None).await;
                     }
                     deferred_for_active = true;
+                    direct_restricted_fallback = msg.direct;
                     return Err(error(409, "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"));
                 }
                 let queued_goal = match parse_antigravity_goal_prompt(&msg.payload) {
@@ -11464,6 +11586,7 @@ impl Antigravity {
                         let _ = self.persist_locked(&mut saved, None).await;
                     }
                     deferred_for_active = true;
+                    direct_restricted_fallback = msg.direct;
                     return Err(error(409, "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"));
                 }
                 if let Err(err) = Self::apply_acp_options(&runtime, &mut current, &msg.payload).await {
@@ -11486,9 +11609,12 @@ impl Antigravity {
                         let mut saved = self.saved.lock().await;
                         if let Some(conv) = saved.conversations.get_mut(id) {
                             conv.remote_queue.requeue_sending(&msg.id);
+                            if msg.direct && conv.can_accept_runtime_write() && conv.active() {
+                                direct_restricted_fallback = true;
+                            }
                             let _ = self.persist_locked(&mut saved, None).await;
                         }
-                        deferred_for_active = true;
+                        deferred_for_active = !msg.direct || direct_restricted_fallback;
                     }
                     return Err(err);
                 }
@@ -11525,6 +11651,7 @@ impl Antigravity {
                     )
                     .await;
                     deferred_for_active = true;
+                    direct_restricted_fallback = msg.direct;
                     return Err(error(409, "Antigravity 当前正在执行，消息已保留在队列中等待当前步骤结束"));
                 }
                 let dispatch_payload = if queued_goal.is_some() {
@@ -11568,9 +11695,14 @@ impl Antigravity {
                                 conv.permission_revision = prev_perm_rev;
                                 conv.compaction_model_restore = prev_compaction_restore;
                                 conv.remote_queue.requeue_sending(&msg.id);
+                                // 仅当会话实际处于活跃状态时才允许将 msg.direct 降级晋升为可见排队项；
+                                // 已关闭侧边或空闲态 409 不误晋升，后续走未送达清理并原样报错。
+                                if msg.direct && conv.can_accept_runtime_write() && conv.active() {
+                                    direct_restricted_fallback = true;
+                                }
                                 let _ = self.persist_locked(&mut saved, None).await;
                             }
-                            deferred_for_active = true;
+                            deferred_for_active = !msg.direct || direct_restricted_fallback;
                         }
                         return Err(err);
                     }
@@ -11600,26 +11732,79 @@ impl Antigravity {
             }
             Ok(response)
         }.await;
-        if let Err(failure) = &result && !steering_dispatched && !waiting_for_form && !deferred_for_active {
-            let unknown = failure.downcast_ref::<ApiError>().is_some_and(|e| e.outcome_unknown);
-            let mut saved = self.saved.lock().await;
-            if let Some(c) = saved
-                .conversations
-                .get_mut(id)
-                .filter(|c| c.can_accept_runtime_write())
-            {
-                c.remote_queue.delivery_failed(&msg.id, unknown, &failure.to_string());
-                let _ = self.persist_locked(&mut saved, None).await;
+        // OPT-003：若 msg.direct 命中明确的活跃受限态，必须在释放 guard_slot / lifecycle_slot 之前
+        // 原子校验会话可写且仍活跃，将隐藏保护项晋升为可见排队项并落盘，彻底杜绝无锁竞态与误晋升已关闭侧边。
+        let mut direct_promoted: Option<(queue::QueuedMessage, String)> = None;
+        let mut direct_visible_unknown = false;
+        if let Err(failure) = &result {
+            if msg.direct && direct_restricted_fallback {
+                let reason = failure.to_string();
+                let mut saved = self.saved.lock().await;
+                let promoted_opt = saved
+                    .conversations
+                    .get_mut(id)
+                    .filter(|c| c.can_accept_runtime_write() && c.active())
+                    .and_then(|c| c.remote_queue.promote_direct_to_queued(&msg.id));
+                if let Some(promoted) = promoted_opt {
+                    if self.persist_locked(&mut saved, None).await.is_ok() {
+                        direct_promoted = Some((promoted, reason));
+                    } else if let Some(c) = saved.conversations.get_mut(id) {
+                        c.remote_queue.delivery_failed(&msg.id, false, &reason);
+                    }
+                } else if let Some(c) = saved
+                    .conversations
+                    .get_mut(id)
+                    .filter(|c| c.can_accept_runtime_write())
+                {
+                    c.remote_queue.delivery_failed(&msg.id, false, &reason);
+                    let _ = self.persist_locked(&mut saved, None).await;
+                }
+            } else if !steering_dispatched && !waiting_for_form && !deferred_for_active {
+                let unknown = failure.downcast_ref::<ApiError>().is_some_and(|e| e.outcome_unknown);
+                let mut saved = self.saved.lock().await;
+                if let Some(c) = saved
+                    .conversations
+                    .get_mut(id)
+                    .filter(|c| c.can_accept_runtime_write())
+                {
+                    c.remote_queue.delivery_failed(&msg.id, unknown, &failure.to_string());
+                    if msg.direct && unknown {
+                        direct_visible_unknown = true;
+                    }
+                    let _ = self.persist_locked(&mut saved, None).await;
+                }
+            } else if msg.direct && !steering_dispatched {
+                // 未命中允许降级晋升的受限态（如空闲态表单/已关闭侧边 409）：清理隐藏直发保护项，保留前端草稿并原样报错。
+                let mut saved = self.saved.lock().await;
+                if let Some(c) = saved
+                    .conversations
+                    .get_mut(id)
+                    .filter(|c| c.can_accept_runtime_write())
+                {
+                    c.remote_queue.delivery_failed(&msg.id, false, &failure.to_string());
+                    let _ = self.persist_locked(&mut saved, None).await;
+                }
             }
         }
         guard_slot.take();
         lifecycle_slot.take();
-        if self
-            .saved
-            .read_snapshot()
-            .conversations
-            .get(id)
-            .is_some_and(|c| c.can_accept_runtime_write())
+        if let Some((promoted_msg, reason)) = direct_promoted {
+            crate::send_timing::set_delivery_state("queued");
+            self.queue_changed(id).await;
+            let mut snap = self.queue(id).await?;
+            snap["queued"] = json!(true);
+            snap["queuedMessage"] = promoted_msg.view(false);
+            snap["steeringFallback"] = json!(true);
+            snap["steeringFallbackReason"] = json!(reason);
+            return Ok(snap);
+        }
+        if (!msg.direct || direct_visible_unknown)
+            && self
+                .saved
+                .read_snapshot()
+                .conversations
+                .get(id)
+                .is_some_and(|c| c.can_accept_runtime_write())
         {
             self.queue_changed(id).await;
         }
@@ -11748,6 +11933,15 @@ impl Antigravity {
     /// 在持有 `saved` 写锁时二次核对真实执行状态：仅当会话确处于执行中（受管或被动唤醒）才入队并返回 `Some(snap)`，
     /// 若异步准备期间已转为空闲则返回 `None` 交由调用方继续直接发送，严格遵守禁止空闲误入队约束。
     async fn enqueue_send_if_active(&self, id: &str, payload: &Value) -> anyhow::Result<Option<Value>> {
+        self.enqueue_send_if_active_with_fallback(id, payload, None).await
+    }
+
+    async fn enqueue_send_if_active_with_fallback(
+        &self,
+        id: &str,
+        payload: &Value,
+        steering_fallback_reason: Option<&str>,
+    ) -> anyhow::Result<Option<Value>> {
         let msg = {
             let _stage = crate::send_timing::stage("agyPersistQueueMs");
             let mut saved = self.saved.lock().await;
@@ -11758,15 +11952,13 @@ impl Antigravity {
             if !conv.active() {
                 return Ok(None);
             }
-            conv.remote_queue.freeze_pending_if_paused();
-            conv.remote_queue.paused = false;
             let mut queued_payload = payload.clone();
             if conv.is_side()
                 && let Some(obj) = queued_payload.as_object_mut()
             {
                 obj.remove("permissionMode");
             }
-            let msg = conv.remote_queue.enqueue(queued_payload, now_ms());
+            let msg = conv.remote_queue.enqueue_checked_unpausing(queued_payload, now_ms())?;
             self.persist_locked(&mut saved, None).await?;
             msg
         };
@@ -11775,7 +11967,108 @@ impl Antigravity {
         let mut snap = self.queue(id).await?;
         snap["queued"] = json!(true);
         snap["queuedMessage"] = msg.view(false);
+        if let Some(reason) = steering_fallback_reason {
+            snap["steeringFallback"] = json!(true);
+            snap["steeringFallbackReason"] = json!(reason);
+        }
         Ok(Some(snap))
+    }
+
+    /// 用户拍板（OPT-003，2026-12-08）：Antigravity 执行中根据 `sendMode` 决定走排队还是直接引导：
+    /// - `want_steer == false`：沿用原入队路径；
+    /// - `want_steer == true`：若处于压缩、待处理审批/问答、被动唤醒异步续跑或已知 agy < 1.5.0，静默自动降级为入队（前端不弹顶部提示）；
+    ///   否则以隐藏 `direct = true` 保护项直发 `deliver_queued(..., allow_steering = true)`，异步准备期若撞上受限态则原地翻转为可见排队项。
+    async fn handle_active_send_if_needed<'a>(
+        self: &Arc<Self>,
+        id: &str,
+        payload: &Value,
+        want_steer: bool,
+        guard_slot: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+        lifecycle_slot: &mut Option<tokio::sync::RwLockReadGuard<'a, ()>>,
+    ) -> anyhow::Result<Option<Value>> {
+        if !want_steer {
+            return self.enqueue_send_if_active(id, payload).await;
+        }
+        let has_pending_requests = self
+            .requests
+            .lock()
+            .await
+            .get(id)
+            .is_some_and(|map| !map.is_empty());
+        let known_runtime_steering = self
+            .runtimes
+            .lock()
+            .await
+            .get(id)
+            .filter(|rt| rt.client.is_live())
+            .map(|rt| rt.supports_steering);
+        let outcome = {
+            let _stage = crate::send_timing::stage("agyPersistQueueMs");
+            let mut saved = self.saved.lock().await;
+            let conv = saved
+                .conversations
+                .get_mut(id)
+                .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
+            if !conv.active() {
+                return Ok(None);
+            }
+            let fallback_reason = if conv.compacting() {
+                Some("压缩期间暂不支持引导，消息已加入排队")
+            } else if has_pending_requests {
+                Some("当前有待处理审批或问答，消息已加入排队")
+            } else if conv.active_turn_id.is_none() && conv.passive_wakeup.is_active() {
+                Some("当前处于原生异步续跑中，消息已加入排队")
+            } else if known_runtime_steering == Some(false) {
+                Some("当前 Antigravity 版本暂不支持运行中引导，消息已加入排队")
+            } else {
+                None
+            };
+            let mut queued_payload = payload.clone();
+            if conv.is_side()
+                && let Some(obj) = queued_payload.as_object_mut()
+            {
+                obj.remove("permissionMode");
+            }
+            if let Some(reason) = fallback_reason {
+                let msg = conv.remote_queue.enqueue_checked_unpausing(queued_payload, now_ms())?;
+                self.persist_locked(&mut saved, None).await?;
+                Err((msg, reason))
+            } else {
+                let direct_msg = conv.remote_queue.enqueue_direct(queued_payload, now_ms())?;
+                self.persist_locked(&mut saved, None).await?;
+                Ok(direct_msg)
+            }
+        };
+        let direct_msg = match outcome {
+            Ok(msg) => msg,
+            Err((msg, reason)) => {
+                crate::send_timing::set_delivery_state("queued");
+                self.queue_changed(id).await;
+                let mut snap = self.queue(id).await?;
+                snap["queued"] = json!(true);
+                snap["queuedMessage"] = msg.view(false);
+                snap["steeringFallback"] = json!(true);
+                snap["steeringFallbackReason"] = json!(reason);
+                return Ok(Some(snap));
+            }
+        };
+        if !direct_msg.direct {
+            // 幂等重发命中了已存在的可见排队项，直接返回排队快照。
+            let mut snap = self.queue(id).await?;
+            snap["queued"] = json!(true);
+            snap["queuedMessage"] = direct_msg.view(false);
+            return Ok(Some(snap));
+        }
+        let guard = guard_slot
+            .take()
+            .ok_or_else(|| error(500, "Antigravity 发送锁状态异常"))?;
+        let lifecycle = lifecycle_slot
+            .take()
+            .ok_or_else(|| error(500, "Antigravity 生命周期锁状态异常"))?;
+        let resp = self
+            .deliver_queued(id, direct_msg, true, guard, lifecycle)
+            .await?;
+        Ok(Some(resp))
     }
 
     async fn enqueue_compact_if_active(&self, id: &str, payload: &Value) -> anyhow::Result<Option<Value>> {
@@ -11894,14 +12187,37 @@ impl Antigravity {
                 if c.side_ephemeral() == Some(true) && parsed_goal.is_some() {
                     return Err(error(409, "临时侧边会话不支持目标模式"));
                 }
-                // 仅在 saved 锁内明确确认当前会话正在执行时允许入队；空闲时直接通过 ACP 发送。
-                if let Some(queued) = self.enqueue_send_if_active(id, payload).await? {
-                    return Ok(queued);
+                let want_steer = payload["sendMode"] == "steer"
+                    && payload["queueOnly"] != true
+                    && parsed_goal.is_none();
+                let mut guard_slot = Some(_guard);
+                let mut lifecycle_slot = Some(lifecycle);
+                // 仅在 saved 锁内明确确认当前会话正在执行时允许入队或按 sendMode 直接引导；空闲时直接通过 ACP 发送。
+                if let Some(handled) = self
+                    .handle_active_send_if_needed(
+                        id,
+                        payload,
+                        want_steer,
+                        &mut guard_slot,
+                        &mut lifecycle_slot,
+                    )
+                    .await?
+                {
+                    return Ok(handled);
                 }
                 // 空闲会话续发前先同步本地转录，防止外部命令行续聊产生的新轮次被夹在中间而无法追回。
                 self.sync_local_transcript_before_write(id).await;
-                if let Some(queued) = self.enqueue_send_if_active(id, payload).await? {
-                    return Ok(queued);
+                if let Some(handled) = self
+                    .handle_active_send_if_needed(
+                        id,
+                        payload,
+                        want_steer,
+                        &mut guard_slot,
+                        &mut lifecycle_slot,
+                    )
+                    .await?
+                {
+                    return Ok(handled);
                 }
                 c = self.conversation(id).await?;
                 let active_goal = match parsed_goal {
@@ -11935,9 +12251,18 @@ impl Antigravity {
                     c.permission_mode = Some(mode.to_owned());
                 }
                 let (runtime, _) = self.ensure_runtime(&c, false).await?;
-                // ensure_runtime 期间若存活 ACP 刚被原生异步唤醒，提前转向入队而不篡改运行中会话的模型/权限配置。
-                if let Some(queued) = self.enqueue_send_if_active(id, payload).await? {
-                    return Ok(queued);
+                // ensure_runtime 期间若存活 ACP 刚被原生异步唤醒，提前转向入队/引导而不篡改运行中会话的模型/权限配置。
+                if let Some(handled) = self
+                    .handle_active_send_if_needed(
+                        id,
+                        payload,
+                        want_steer,
+                        &mut guard_slot,
+                        &mut lifecycle_slot,
+                    )
+                    .await?
+                {
+                    return Ok(handled);
                 }
                 if let Err(err) =
                     Self::apply_acp_options(&runtime, &mut c, &send_options_payload).await
@@ -11954,9 +12279,7 @@ impl Antigravity {
                     let mut saved = self.saved.lock().await;
                     if let Some(conv) = saved.conversations.get_mut(id) {
                         if conv.active() {
-                            conv.remote_queue.freeze_pending_if_paused();
-                            conv.remote_queue.paused = false;
-                            let msg = conv.remote_queue.enqueue(send_options_payload.clone(), now_ms());
+                            let msg = conv.remote_queue.enqueue_checked_unpausing(send_options_payload.clone(), now_ms())?;
                             self.persist_locked(&mut saved, None).await?;
                             (Some(msg), None)
                         } else {
@@ -11993,6 +12316,10 @@ impl Antigravity {
                     let mut snap = self.queue(id).await?;
                     snap["queued"] = json!(true);
                     snap["queuedMessage"] = msg.view(false);
+                    if want_steer {
+                        snap["steeringFallback"] = json!(true);
+                        snap["steeringFallbackReason"] = json!("当前任务状态变化，消息已加入排队");
+                    }
                     return Ok(snap);
                 }
                 let dispatch_payload = if active_goal.is_some() {
@@ -12000,8 +12327,6 @@ impl Antigravity {
                 } else {
                     payload.clone()
                 };
-                let mut guard_slot = Some(_guard);
-                let mut lifecycle_slot = Some(lifecycle);
                 match self
                     .dispatch_turn_releasing(
                         id,
@@ -12044,9 +12369,7 @@ impl Antigravity {
                                         restored_queue = true;
                                     }
                                     if conv.active() {
-                                        conv.remote_queue.freeze_pending_if_paused();
-                                        conv.remote_queue.paused = false;
-                                        let msg = conv.remote_queue.enqueue(send_options_payload.clone(), now_ms());
+                                        let msg = conv.remote_queue.enqueue_checked_unpausing(send_options_payload.clone(), now_ms())?;
                                         self.persist_locked(&mut saved, None).await?;
                                         (Some(msg), false)
                                     } else {
@@ -12065,6 +12388,10 @@ impl Antigravity {
                                 let mut snap = self.queue(id).await?;
                                 snap["queued"] = json!(true);
                                 snap["queuedMessage"] = msg.view(false);
+                                if want_steer {
+                                    snap["steeringFallback"] = json!(true);
+                                    snap["steeringFallbackReason"] = json!("当前会话已进入执行中，消息已加入排队");
+                                }
                                 return Ok(snap);
                             }
                             if restored_queue {
@@ -12082,13 +12409,18 @@ impl Antigravity {
             }
             "removeQueued" => {
                 let message_id = payload["messageId"].as_str().context("缺少消息 ID")?;
+                let confirmed = payload["confirmed"] == true;
                 {
                     let mut saved = self.saved.lock().await;
                     let conv = saved
                         .conversations
                         .get_mut(id)
                         .ok_or_else(|| error(404, "Antigravity 会话不存在"))?;
-                    conv.remote_queue.remove(message_id)?;
+                    if confirmed {
+                        conv.remote_queue.remove_confirmed_unknown(message_id)?;
+                    } else {
+                        conv.remote_queue.remove(message_id)?;
+                    }
                     self.persist_locked(&mut saved, None).await?;
                 }
                 self.queue_changed(id).await;
@@ -25622,6 +25954,7 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
                 id: "steer-msg-1".to_owned(),
                 payload: json!({ "prompt": "迟到的引导消息" }),
                 compact: false,
+                direct: false,
                 created_at: now_ms(),
                 state: "delivering".to_owned(),
                 reason: String::new(),
@@ -25910,5 +26243,109 @@ readline.createInterface({{ input: process.stdin }}).on('line', line => {{
             }
             _ => panic!("空闲会话通过门禁后必须返回 Detached"),
         }
+    }
+
+    #[tokio::test]
+    async fn send_mode_steer_falls_back_silently_on_restricted_states() {
+        let (_dir, ag, auth, rt) = audit_fixture(
+            r#"console.log(JSON.stringify({jsonrpc:"2.0",id:q.id,result:{}}));"#,
+            false,
+            false,
+        )
+        .await;
+        let tid = "antigravity-audit";
+        let detail_before = ag.detail_authorized(tid, Some(&auth)).await.unwrap();
+        assert_eq!(
+            detail_before["thread"]["capabilities"]["supportsSteering"],
+            json!(rt.supports_steering),
+            "detail_authorized() 应透出存活运行时的 supportsSteering 能力"
+        );
+
+        // 1) 已知低版本（supports_steering == false）执行中带 sendMode: "steer" 降级入队并附 steeringFallback
+        {
+            let mut saved = ag.saved.lock().await;
+            saved.conversations.get_mut(tid).unwrap().active_turn_id = Some("turn-busy-1".into());
+        }
+        let mut guard_slot = None;
+        let mut lifecycle_slot = None;
+        let fallback_old = ag
+            .handle_active_send_if_needed(
+                tid,
+                &json!({"threadId": tid, "prompt": "低版本引导降级", "clientUserMessageId": "agy-fb-1", "sendMode": "steer"}),
+                true,
+                &mut guard_slot,
+                &mut lifecycle_slot,
+            )
+            .await
+            .unwrap()
+            .expect("活跃会话应被 handle_active_send_if_needed 接管");
+        assert_eq!(fallback_old["queued"], true);
+        assert_eq!(fallback_old["steeringFallback"], true);
+        assert!(fallback_old["steeringFallbackReason"].as_str().unwrap_or("").contains("版本"));
+
+        // 2) 压缩进行中：降级入队并附压缩原因
+        {
+            let mut saved = ag.saved.lock().await;
+            let conv = saved.conversations.get_mut(tid).unwrap();
+            conv.compaction = json!({ "state": "running" });
+        }
+        let fallback_cmp = ag
+            .handle_active_send_if_needed(
+                tid,
+                &json!({"threadId": tid, "prompt": "压缩期引导降级", "clientUserMessageId": "agy-fb-2", "sendMode": "steer"}),
+                true,
+                &mut guard_slot,
+                &mut lifecycle_slot,
+            )
+            .await
+            .unwrap()
+            .expect("压缩活跃态应降级入队");
+        assert_eq!(fallback_cmp["queued"], true);
+        assert_eq!(fallback_cmp["steeringFallback"], true);
+        assert!(fallback_cmp["steeringFallbackReason"].as_str().unwrap_or("").contains("压缩"));
+
+        // 3) 默认 queue 方式不附 steeringFallback
+        let normal_queue = ag
+            .handle_active_send_if_needed(
+                tid,
+                &json!({"threadId": tid, "prompt": "普通排队", "clientUserMessageId": "agy-q-1", "sendMode": "queue"}),
+                false,
+                &mut guard_slot,
+                &mut lifecycle_slot,
+            )
+            .await
+            .unwrap()
+            .expect("活跃会话普通队列应入队");
+        assert_eq!(normal_queue["queued"], true);
+        assert!(normal_queue.get("steeringFallback").is_none());
+
+        // 4) P0 回归：unknown 项在原生 turns 查到匹配 clientId 后由 queue_send_state 自动核销防死锁
+        {
+            let mut saved = ag.saved.lock().await;
+            let conv = saved.conversations.get_mut(tid).unwrap();
+            let u = conv
+                .remote_queue
+                .enqueue_direct(json!({"prompt": "核销测试", "clientUserMessageId": "agy-unk-1"}), now_ms())
+                .unwrap();
+            conv.remote_queue.mark_sending(&u.id).unwrap();
+            conv.remote_queue.delivery_failed(&u.id, true, "连接断开");
+            conv.turns.push(json!({
+                "id": "turn-native-1",
+                "status": "completed",
+                "items": [{ "id": "u-native-1", "type": "userMessage", "clientId": "agy-unk-1", "text": "核销测试" }]
+            }));
+        }
+        let state = ag
+            .queue_send_state(&json!({"threadId": tid, "clientUserMessageId": "agy-unk-1"}))
+            .await
+            .unwrap();
+        assert_eq!(state["deliveryState"], "accepted");
+        let after_reconcile = ag.conversation(tid).await.unwrap();
+        assert!(
+            !after_reconcile.remote_queue.messages.iter().any(|m| m.id == "agy-unk-1"),
+            "queue_send_state 查到原生送达证据后必须自动核销残留 unknown 项"
+        );
+
+        rt.client.close().await;
     }
 }

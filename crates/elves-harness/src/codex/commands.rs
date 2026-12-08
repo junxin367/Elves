@@ -63,6 +63,162 @@ mod timing_tests {
             controller.harness.release().await;
         }
     }
+
+    #[tokio::test]
+    async fn send_mode_steer_steers_active_turn_without_mutating_queue_and_falls_back_when_restricted() {
+        for side in [false, true] {
+            let (_directory, authorization) = crate::tests::harness_fixture().await;
+            let controller = &authorization.controller;
+            // 将共享设置切换为 steer，同时验证定时消息内部无 sendMode 的 send 仍安全入队
+            let initial_shared = controller.shared_settings.snapshot().await.unwrap();
+            controller
+                .shared_settings
+                .update(
+                    &json!({
+                        "operation": "save",
+                        "expectedRevision": initial_shared["revision"],
+                        "base": initial_shared["settings"],
+                        "patch": { "sessionSendMode": "steer" }
+                    }),
+                    &authorization,
+                )
+                .await
+                .unwrap();
+
+            let main = controller
+                .call_authorized(
+                    "create",
+                    json!({"projectId": "project-a", "prompt": "wait"}),
+                    &authorization,
+                )
+                .await
+                .unwrap();
+            let thread = if side {
+                let result = controller
+                    .call_authorized(
+                        "createSideThread",
+                        json!({"threadId": main["threadId"]}),
+                        &authorization,
+                    )
+                    .await
+                    .unwrap();
+                controller
+                    .call_authorized(
+                        "send",
+                        json!({"threadId": result["threadId"], "prompt": "wait", "clientUserMessageId": "side-init"}),
+                        &authorization,
+                    )
+                    .await
+                    .unwrap();
+                result["threadId"].as_str().unwrap().to_owned()
+            } else {
+                main["threadId"].as_str().unwrap().to_owned()
+            };
+
+            // 1) 无 sendMode（模拟定时消息内部触发）即使全局共享设置为 steer 也严格入队不插队
+            let scheduled_like = controller
+                .call_authorized(
+                    "send",
+                    json!({"threadId": thread, "prompt": "已有排队", "clientUserMessageId": "q-existing"}),
+                    &authorization,
+                )
+                .await
+                .unwrap();
+            assert_eq!(scheduled_like["deliveryState"], "queued", "side={side}");
+
+            // 2) 执行中显式 sendMode: "steer" 直接发起运行中引导，不改写已有排队项
+            let steered = controller
+                .call_authorized(
+                    "send",
+                    json!({
+                        "threadId": thread,
+                        "prompt": "直接引导内容",
+                        "clientUserMessageId": "steer-direct-1",
+                        "sendMode": "steer"
+                    }),
+                    &authorization,
+                )
+                .await
+                .unwrap();
+            assert_eq!(steered["deliveryState"], "accepted", "side={side}");
+            assert_eq!(steered["steered"], true, "side={side}");
+            let queue_after = controller
+                .harness
+                .thread(&json!({"threadId": thread}))
+                .await
+                .unwrap();
+            let queued_list = queue_after["thread"]["queuedMessages"].as_array().unwrap();
+            assert_eq!(queued_list.len(), 1, "side={side} 引导直发不得删改已有排队或残留隐藏项");
+            assert_eq!(queued_list[0]["clientUserMessageId"], "q-existing", "side={side}");
+
+            // 3) 命中待处理审批/问答请求时静默降级入队并附 steeringFallback
+            {
+                let mut proj = controller.harness.projection.write().await;
+                proj.requests.insert(
+                    "req-opt003".to_owned(),
+                    json!({
+                        "id": "req-opt003",
+                        "method": "item/commandExecution/requestApproval",
+                        "params": { "threadId": thread }
+                    }),
+                );
+            }
+            let fallback_req = controller
+                .call_authorized(
+                    "send",
+                    json!({
+                        "threadId": thread,
+                        "prompt": "审批期间引导降级",
+                        "clientUserMessageId": "steer-fallback-req",
+                        "sendMode": "steer"
+                    }),
+                    &authorization,
+                )
+                .await
+                .unwrap();
+            assert_eq!(fallback_req["deliveryState"], "queued", "side={side}");
+            assert_eq!(fallback_req["steeringFallback"], true, "side={side}");
+            assert!(fallback_req["steeringFallbackReason"].as_str().unwrap_or("").contains("审批"));
+            controller.harness.projection.write().await.requests.remove("req-opt003");
+
+            // 4) 命中压缩态时降级入队并附 steeringFallback；主会话 steerQueued 压缩中返回 409
+            {
+                let mut proj = controller.harness.projection.write().await;
+                proj.compactions.insert(thread.clone(), json!({"id": "cmp-opt003"}));
+            }
+            let fallback_cmp = controller
+                .call_authorized(
+                    "send",
+                    json!({
+                        "threadId": thread,
+                        "prompt": "压缩期间引导降级",
+                        "clientUserMessageId": "steer-fallback-cmp",
+                        "sendMode": "steer"
+                    }),
+                    &authorization,
+                )
+                .await
+                .unwrap();
+            assert_eq!(fallback_cmp["deliveryState"], "queued", "side={side}");
+            assert_eq!(fallback_cmp["steeringFallback"], true, "side={side}");
+            assert!(fallback_cmp["steeringFallbackReason"].as_str().unwrap_or("").contains("压缩"));
+
+            if !side {
+                let first_id = queued_list[0]["id"].as_str().unwrap();
+                let steer_err = controller
+                    .harness
+                    .command("steerQueued", json!({"threadId": thread, "messageId": first_id}), &authorization)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    steer_err.to_string().contains("压缩"),
+                    "压缩期间手动 steerQueued 也必须被后端守卫拦截: {steer_err}"
+                );
+            }
+
+            controller.harness.release().await;
+        }
+    }
 }
 
 impl CodexHarness {
@@ -312,6 +468,31 @@ impl CodexHarness {
                 if !["queued", "paused"].contains(&message.state.as_str()) {
                     return Err(error(409, "此队列消息当前不能引导"));
                 }
+                if self
+                    .store
+                    .lock()
+                    .await
+                    .data
+                    .queues
+                    .get(&id)
+                    .is_some_and(|queue| super::store::has_unconfirmed_message(queue))
+                {
+                    return Err(error(409, "请先核对尚未确认的消息"));
+                }
+                // OPT-003 安全加固：后端同步拦截压缩期间与待处理审批/问答期间（含重连后 activeFlags 等待态）的手动引导，防止绕过前端禁用态发 turn/steer。
+                if !message.compact {
+                    let projection = self.projection.read().await;
+                    if projection.compactions.contains_key(&id) {
+                        return Err(error(409, "压缩期间不能引导消息"));
+                    }
+                    if projection.is_waiting_interaction(&id)
+                        || super::projection::Projection::status_waiting_interaction(
+                            &identity["thread"]["status"],
+                        )
+                    {
+                        return Err(error(409, "当前有待处理审批或问答，不能引导消息"));
+                    }
+                }
                 if message.compact {
                     if self.send_is_running(&id, &identity["thread"]).await? {
                         return Err(error(409, "手动压缩需等待当前任务结束，不能引导执行"));
@@ -322,12 +503,14 @@ impl CodexHarness {
                 }
                 let input = inputs(&message.payload)?;
                 self.store.lock().await.commit(|data| {
-                    let queued = data.queues
-                        .get_mut(&id)
-                        .unwrap()
+                    let queue = data.queues.get_mut(&id).ok_or_else(|| error(409, "队列消息已变化"))?;
+                    if super::store::has_unconfirmed_message(queue) {
+                        return Err(error(409, "请先核对尚未确认的消息"));
+                    }
+                    let queued = queue
                         .iter_mut()
-                        .find(|q| q.id == message_id)
-                        .unwrap();
+                        .find(|q| q.id == message_id && ["queued", "paused"].contains(&q.state.as_str()))
+                        .ok_or_else(|| error(409, "队列消息已变化"))?;
                     queued.state = "sending".into();
                     queued.manual_paused = false;
                     Ok(())
@@ -336,21 +519,33 @@ impl CodexHarness {
                     .steer(&id, input, &message.payload, authorization)
                     .await;
                 self.store.lock().await.commit(|data| {
-                    if let Ok(response) = &result {
-                        data.queues
-                            .get_mut(&id)
-                            .unwrap()
-                            .retain(|q| q.id != message_id);
-                        data.sent
-                            .insert(sent_key(&id, &message.payload), response.clone());
-                    } else if let Some(message) = data
-                        .queues
-                        .get_mut(&id)
-                        .unwrap()
-                        .iter_mut()
-                        .find(|q| q.id == message_id)
-                    {
-                        message.state = "unknown".into();
+                    match &result {
+                        Ok(response) => {
+                            data.queues
+                                .get_mut(&id)
+                                .unwrap()
+                                .retain(|q| q.id != message_id);
+                            data.sent
+                                .insert(sent_key(&id, &message.payload), response.clone());
+                        }
+                        Err(failure) => {
+                            // 架构收敛（R3-4）：使用统一明确未发送判定，避免通道满/参数拒绝等未发出错误误入 unknown 锁死队列。
+                            let not_sent = crate::service_transport::is_confirmed_not_sent(failure);
+                            if let Some(queued) = data
+                                .queues
+                                .get_mut(&id)
+                                .unwrap()
+                                .iter_mut()
+                                .find(|q| q.id == message_id)
+                            {
+                                queued.state = if not_sent { "paused" } else { "unknown" }.into();
+                                queued.manual_paused = false;
+                            }
+                            data.pause_queue(
+                                &id,
+                                "队列消息引导失败或结果待核对，后续操作已暂停；请核对后手动重试",
+                            );
+                        }
                     }
                     Ok(())
                 })?;
@@ -452,7 +647,28 @@ impl CodexHarness {
             let _stage = crate::send_timing::stage("codexCheckRunningMs");
             !self.send_is_running(id, fresh_thread).await?
         };
-        let anchor = if direct {
+        // 用户拍板（OPT-003，2026-12-08）：执行中「发送当前」选「引导方式」且非压缩排队时，直接发起原生 turn/steer；
+        // 若命中压缩中、存在待处理审批/问答或无活跃轮次等受限态，静默自动降级为入队等待（前端不弹顶部提示，响应附带结构化原因供诊断/测试核验）。
+        let want_steer = payload["sendMode"] == "steer" && payload["queueOnly"] != true;
+        let (direct_steer, steering_fallback_reason): (bool, Option<&'static str>) = if !direct && want_steer {
+            let projection = self.projection.read().await;
+            if projection.compactions.contains_key(id) {
+                (false, Some("压缩期间暂不支持引导，消息已加入排队"))
+            } else if projection.is_waiting_interaction(id)
+                || super::projection::Projection::status_waiting_interaction(
+                    &fresh_thread["status"],
+                )
+            {
+                (false, Some("当前有待处理审批或问答，消息已加入排队"))
+            } else if projection.active.get(id).is_none() {
+                (false, Some("当前任务状态暂不支持引导，消息已加入排队"))
+            } else {
+                (true, None)
+            }
+        } else {
+            (false, None)
+        };
+        let anchor = if direct || direct_steer {
             None
         } else {
             Some(self.queue_anchor(id).await.unwrap_or((None, false)))
@@ -497,7 +713,7 @@ impl CodexHarness {
                 "clientUserMessageId":client_id,"deliveryState":"queued"}),
             );
         }
-        if direct
+        if (direct || direct_steer)
             && store.data.queues.get(id).into_iter().flatten().any(|q| {
                 matches!(
                     q.state.as_str(),
@@ -507,8 +723,8 @@ impl CodexHarness {
         {
             return Err(error(409, "请先核对尚未确认的消息"));
         }
-        // 用户要求只有明确执行中才入队；直接发送保存的仅是防重复投递意图，不展示为待发送队列。
-        if direct {
+        // 用户要求只有明确执行中且走排队模式才入可见队列；直接发送与直接引导保存的仅是防重复投递保护，不展示为待发送队列。
+        if direct || direct_steer {
             message.state = "direct-sending".into();
         }
         let permit = authorization.prepare_dispatch().await?;
@@ -530,6 +746,9 @@ impl CodexHarness {
         if direct {
             return self.dispatch_direct(id, &message, authorization).await;
         }
+        if direct_steer {
+            return self.dispatch_direct_steer(id, &message, authorization).await;
+        }
         crate::send_timing::set_delivery_state("queued");
         self.queue_changed(id).await;
         let mut response = self.queue(id).await;
@@ -537,6 +756,10 @@ impl CodexHarness {
         response["clientUserMessageId"] = client_id;
         response["deliveryState"] = json!("queued");
         response["confirmed"] = json!(true);
+        if let Some(reason) = steering_fallback_reason {
+            response["steeringFallback"] = json!(true);
+            response["steeringFallbackReason"] = json!(reason);
+        }
         Ok(response)
     }
 
@@ -642,12 +865,7 @@ impl CodexHarness {
                 }
                 Err(failure) => {
                     let not_sent = !attempted
-                        || failure
-                            .downcast_ref::<super::super::ApiError>()
-                            .is_some_and(|error| !error.outcome_unknown)
-                        || failure
-                            .downcast_ref::<crate::service_transport::DispatchFailure>()
-                            .is_some_and(|error| !error.dispatched);
+                        || crate::service_transport::is_confirmed_not_sent(failure);
                     if let Some(queue) = data.queues.get_mut(id) {
                         if not_sent {
                             queue.retain(|q| q.id != message.id);
@@ -670,6 +888,104 @@ impl CodexHarness {
         response["clientUserMessageId"] = message.payload["clientUserMessageId"].clone();
         response["deliveryState"] = json!("queued");
         response["confirmed"] = json!(true);
+        Ok(response)
+    }
+
+    /// OPT-003：执行中直发引导（`sendMode: "steer"`）。
+    /// 使用对可见队列隐藏的 `direct-sending` / `direct-unknown` 保护项防止重发与队列闪现，
+    /// 绝不修改或解冻已有排队消息；若派发瞬间命中压缩或待处理审批/问答，静默转为正常排队项返回。
+    async fn dispatch_direct_steer(
+        &self,
+        id: &str,
+        message: &Queued,
+        authorization: &HarnessAuthorization,
+    ) -> anyhow::Result<Value> {
+        let mut attempted = false;
+        let mut fallback_reason: Option<&'static str> = None;
+        let mut deferred_anchor: Option<(Option<String>, bool)> = None;
+        let result: anyhow::Result<Option<Value>> = async {
+            let input = inputs(&message.payload)?;
+            {
+                let projection = self.projection.read().await;
+                if projection.compactions.contains_key(id) {
+                    fallback_reason = Some("压缩期间暂不支持引导，消息已加入排队");
+                    deferred_anchor = Some((
+                        projection
+                            .compactions
+                            .get(id)
+                            .and_then(|v| v["turnId"].as_str().map(str::to_owned)),
+                        true,
+                    ));
+                    return Ok(None);
+                }
+                if projection.is_waiting_interaction(id) {
+                    fallback_reason = Some("当前有待处理审批或问答，消息已加入排队");
+                    deferred_anchor = Some((projection.active.get(id).cloned(), false));
+                    return Ok(None);
+                }
+            }
+            authorization.check().await?;
+            attempted = true;
+            self.steer(id, input, &message.payload, authorization)
+                .await
+                .map(Some)
+        }
+        .await;
+        let post_commit_started = std::time::Instant::now();
+        self.store.lock().await.commit(|data| {
+            match &result {
+                Ok(Some(response)) => {
+                    data.sent
+                        .insert(sent_key(id, &message.payload), response.clone());
+                    data.sent_hashes.insert(
+                        sent_key(id, &message.payload),
+                        payload_hash(&message.payload),
+                    );
+                    if let Some(queue) = data.queues.get_mut(id) {
+                        queue.retain(|q| q.id != message.id);
+                    }
+                }
+                Ok(None) => {
+                    if let Some(queued) = data
+                        .queues
+                        .get_mut(id)
+                        .and_then(|q| q.iter_mut().find(|q| q.id == message.id))
+                    {
+                        queued.state = "queued".into();
+                    }
+                    if let Some((turn, compacting)) = deferred_anchor {
+                        data.wait_queue(id, turn, compacting);
+                    }
+                }
+                Err(failure) => {
+                    let not_sent = !attempted
+                        || crate::service_transport::is_confirmed_not_sent(failure);
+                    if let Some(queue) = data.queues.get_mut(id) {
+                        if not_sent {
+                            queue.retain(|q| q.id != message.id);
+                        } else if let Some(queued) = queue.iter_mut().find(|q| q.id == message.id) {
+                            queued.state = "direct-unknown".into();
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        crate::send_timing::record_stage("codexPostStartMs", post_commit_started.elapsed());
+        if let Some(response) = result? {
+            return Ok(response);
+        }
+        crate::send_timing::set_delivery_state("queued");
+        self.queue_changed(id).await;
+        let mut response = self.queue(id).await;
+        response["messageId"] = json!(message.id);
+        response["clientUserMessageId"] = message.payload["clientUserMessageId"].clone();
+        response["deliveryState"] = json!("queued");
+        response["confirmed"] = json!(true);
+        if let Some(reason) = fallback_reason {
+            response["steeringFallback"] = json!(true);
+            response["steeringFallbackReason"] = json!(reason);
+        }
         Ok(response)
     }
 
@@ -876,7 +1192,7 @@ impl CodexHarness {
                 )
                 .await?;
             Ok(
-                json!({"ok":true,"threadId":id,"confirmed":true,"deliveryState":"accepted",
+                json!({"ok":true,"threadId":id,"confirmed":true,"deliveryState":"accepted","steered":true,
                 "clientUserMessageId":client_id,"turnId":response["turnId"]}),
             )
         } else {
@@ -1215,7 +1531,10 @@ impl CodexHarness {
         let change = |data: &mut super::store::Data| {
             let queue = data.queues.entry(id.to_owned()).or_default();
             if action == "reorderQueued" {
-                let visible: Vec<_> = queue.iter().filter(|q| q.state != "editing").collect();
+                let visible: Vec<_> = queue
+                    .iter()
+                    .filter(|q| q.state != "editing" && !q.state.starts_with("direct-"))
+                    .collect();
                 let ids = payload["messageIds"]
                     .as_array()
                     .ok_or_else(|| error(400, "队列顺序无效"))?;
@@ -1238,7 +1557,11 @@ impl CodexHarness {
                 // 只重排仍可见的待发项，取回草稿的槽位留在原处。
                 let mut reordered: Vec<_> = visible.into_iter().cloned().collect();
                 reordered.sort_by_key(|q| ids.iter().position(|id| id == &json!(q.id)).unwrap());
-                for (slot, message) in queue.iter_mut().filter(|q| q.state != "editing").zip(reordered) {
+                for (slot, message) in queue
+                    .iter_mut()
+                    .filter(|q| q.state != "editing" && !q.state.starts_with("direct-"))
+                    .zip(reordered)
+                {
                     *slot = message;
                 }
                 return Ok(());
@@ -1360,17 +1683,44 @@ impl CodexHarness {
                 }
                 return Ok(());
             }
-            let message_id = required(payload, "messageId")?;
-            let index = queue
-                .iter()
-                .position(|q| q.id == message_id)
-                .ok_or_else(|| error(409, "队列消息已变化"))?;
-            if !["queued", "paused"].contains(&queue[index].state.as_str()) {
+            let confirmed_unknown = action == "removeQueued" && payload["confirmed"] == true;
+            let message_id = payload["messageId"].as_str().filter(|s| !s.is_empty());
+            let client_id_match = payload["clientUserMessageId"]
+                .as_str()
+                .filter(|s| !s.is_empty());
+            let index = if let Some(mid) = message_id {
+                queue
+                    .iter()
+                    .position(|q| q.id == mid)
+                    .ok_or_else(|| error(409, "队列消息已变化"))?
+            } else if confirmed_unknown && let Some(cid) = client_id_match {
+                queue
+                    .iter()
+                    .position(|q| {
+                        q.payload["clientUserMessageId"] == cid
+                            && matches!(q.state.as_str(), "unknown" | "direct-unknown")
+                    })
+                    .ok_or_else(|| error(409, "队列消息已变化"))?
+            } else {
+                let mid = required(payload, "messageId")?;
+                queue
+                    .iter()
+                    .position(|q| q.id == mid)
+                    .ok_or_else(|| error(409, "队列消息已变化"))?
+            };
+            let target_id = queue[index].id.clone();
+            let message_id = target_id.as_str();
+            let removable_unknown = confirmed_unknown
+                && matches!(queue[index].state.as_str(), "unknown" | "direct-unknown");
+            if !["queued", "paused"].contains(&queue[index].state.as_str()) && !removable_unknown {
                 return Err(error(409, "消息正在发送或待核对"));
             }
             if action == "removeQueued" {
-                queue.remove(index);
-                response["messageId"] = json!(message_id);
+                let removed = queue.remove(index);
+                response["messageId"] = json!(removed.id);
+                if let Some(cid) = removed.payload["clientUserMessageId"].as_str() {
+                    response["clientUserMessageId"] = json!(cid);
+                }
                 return Ok(());
             }
             if action == "pauseQueued" {
@@ -1488,8 +1838,40 @@ impl CodexHarness {
             if is_noop_pause_resume(&side.queue) {
                 mutated = false;
                 response["messageId"] = json!(payload["messageId"].as_str().unwrap_or(""));
+            } else if action == "removeQueued"
+                && payload["confirmed"] == true
+                && let Some(cid) = payload["clientUserMessageId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                && !side.queue.queues.get(id).into_iter().flatten().any(|q| {
+                    payload["messageId"]
+                        .as_str()
+                        .is_some_and(|mid| q.id == mid)
+                        || q.payload["clientUserMessageId"] == cid
+                })
+                && side
+                    .sent
+                    .get(cid)
+                    .is_some_and(|(_, r)| crate::service_transport::is_removable_unknown_side_receipt(r))
+            {
+                // OPT-003：允许人工 confirmed=true 核销卡在 side.sent 中的直发引导 unknown 保护项，避免永久锁死侧边队列。
+                permit.commit(|| {
+                    side.sent.remove(cid);
+                    side.queue_revision += 1;
+                    Ok(())
+                })?;
+                response["clientUserMessageId"] = json!(cid);
             } else {
                 permit.commit(|| side.change_queue(change))?;
+                if action == "removeQueued"
+                    && payload["confirmed"] == true
+                    && let Some(cid) = response["clientUserMessageId"].as_str()
+                    && side.sent.get(cid).is_some_and(|(_, r)| {
+                        crate::service_transport::is_removable_unknown_side_receipt(r)
+                    })
+                {
+                    side.sent.remove(cid);
+                }
             }
         } else {
             let mut store = self.store.lock().await;

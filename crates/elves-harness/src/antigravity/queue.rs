@@ -41,6 +41,10 @@ pub(crate) struct QueuedMessage {
     // 用户要求支持仅暂停/恢复单条排队消息，与整队系统/重启暂停区分（旧存档缺省为 false）。
     #[serde(default)]
     pub manual_paused: bool,
+    // 用户拍板（OPT-003，2026-12-08）：执行中直发引导使用对外不可见的 direct 保护项防止队列闪现与重启重发；
+    // 若派发前撞上受限态则翻转为 direct = false 成为正常可见排队项。
+    #[serde(default)]
+    pub direct: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -110,14 +114,31 @@ impl AntigravityQueue {
         for msg in &mut self.messages {
             if msg.state == "sending" {
                 // 重启不能证明原请求未送达，禁止把在途消息恢复成可重发项。
+                // OPT-003 防死锁：直发引导保护项（msg.direct）在服务重启落入 unknown 时显露为可见待核对项（direct=false）
+                // 供 sendState 自动核销或用户手动确认清理，绝不黑洞卡死整条会话，且不设整队 paused 冻结兄弟项。
                 msg.state = "unknown".into();
                 msg.reason = "服务曾重启，消息送达结果待核对，未自动重发".into();
-                self.paused = true;
+                if msg.direct {
+                    msg.direct = false;
+                } else {
+                    self.paused = true;
+                }
                 changed = true;
             }
         }
+        // OPT-003 防僵尸死锁：进程在 enqueue_direct 落盘后、mark_sending 派发前崩溃重启时，
+        // 尚未进入 sending 的直发保护项从未派发到 ACP 且未向用户展示为已入队，重启恢复时必须清理，
+        // 否则会作为永久不可见项阻塞末条消息编辑、侧边空闲回收与同 clientUserMessageId 重发。
+        let before_direct = self.messages.len();
+        self.messages.retain(|msg| !msg.direct);
+        if self.messages.len() != before_direct {
+            changed = true;
+        }
         if self.paused {
             for msg in &mut self.messages {
+                if msg.direct {
+                    continue;
+                }
                 if msg.state.is_empty()
                     || msg.state == "queued"
                     || (msg.state == "paused" && msg.manual_paused)
@@ -157,6 +178,9 @@ impl AntigravityQueue {
             return;
         }
         for msg in &mut self.messages {
+            if msg.direct {
+                continue;
+            }
             if msg.state.is_empty()
                 || msg.state == "queued"
                 || (msg.state == "paused" && msg.manual_paused)
@@ -193,6 +217,9 @@ impl AntigravityQueue {
             reason
         };
         for msg in &mut self.messages {
+            if msg.direct {
+                continue;
+            }
             if msg.state.is_empty()
                 || msg.state == "queued"
                 || (msg.state == "paused" && msg.manual_paused)
@@ -262,10 +289,100 @@ impl AntigravityQueue {
             state: "queued".into(),
             reason: String::new(),
             manual_paused: false,
+            direct: false,
         };
         self.messages.push(msg.clone());
         self.revision += 1;
         msg
+    }
+
+    /// 写入可见队列前检查同 clientUserMessageId 是否命中在途/未知或隐藏直发项，防止重发绕过防重入保护；
+    /// 仅在校验通过后再冻结原暂停兄弟项并清零整队 paused，避免 409 拒绝时向 SavedGuard 发布未落盘的脏状态。
+    pub(crate) fn enqueue_checked_unpausing(
+        &mut self,
+        payload: Value,
+        now_ms: u64,
+    ) -> Result<QueuedMessage, ApiError> {
+        let id = payload["clientUserMessageId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if let Some(existing) = self.messages.iter().find(|m| m.id == id) {
+            if existing.direct || matches!(existing.state.as_str(), "sending" | "unknown") {
+                return Err(ApiError::new(409, "原消息送达状态待核对，不会重复发送").after_admission());
+            }
+            return Ok(existing.clone());
+        }
+        self.freeze_pending_if_paused();
+        self.paused = false;
+        Ok(self.enqueue(payload, now_ms))
+    }
+
+    /// 兼容调用方只做同 ID 校验的入队入口。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn enqueue_checked(&mut self, payload: Value, now_ms: u64) -> Result<QueuedMessage, ApiError> {
+        let id = payload["clientUserMessageId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if let Some(existing) = self.messages.iter().find(|m| m.id == id) {
+            if existing.direct || matches!(existing.state.as_str(), "sending" | "unknown") {
+                return Err(ApiError::new(409, "原消息送达状态待核对，不会重复发送").after_admission());
+            }
+            return Ok(existing.clone());
+        }
+        Ok(self.enqueue(payload, now_ms))
+    }
+
+    /// OPT-003：写入对可见队列隐藏的执行中直发引导保护项，不改变或解冻已有队列。
+    pub(crate) fn enqueue_direct(&mut self, payload: Value, now_ms: u64) -> Result<QueuedMessage, ApiError> {
+        let id = payload["clientUserMessageId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if let Some(existing) = self.messages.iter().find(|m| m.id == id) {
+            if existing.direct || matches!(existing.state.as_str(), "sending" | "unknown") {
+                return Err(ApiError::new(409, "原消息送达状态待核对，不会重复发送").after_admission());
+            }
+            return Ok(existing.clone());
+        }
+        if self.messages.iter().any(|m| matches!(m.state.as_str(), "sending" | "unknown")) {
+            return Err(ApiError::new(409, "请先核对尚未确认的消息"));
+        }
+        let msg = QueuedMessage {
+            id,
+            payload,
+            compact: false,
+            created_at: now_ms,
+            state: "queued".into(),
+            reason: String::new(),
+            manual_paused: false,
+            direct: true,
+        };
+        self.messages.push(msg.clone());
+        self.revision += 1;
+        Ok(msg)
+    }
+
+    /// OPT-003：当直发引导在异步准备阶段命中受限态时，在持锁期将隐藏直发保护项原子翻转为正常可见排队项；
+    /// 同步按普通入队规则冻结原暂停项并清零整队 paused，避免晋升项卡在暂停队列中与返回视图矛盾。
+    pub(crate) fn promote_direct_to_queued(&mut self, id: &str) -> Option<QueuedMessage> {
+        if !self.messages.iter().any(|m| m.id == id && m.direct) {
+            return None;
+        }
+        self.freeze_pending_if_paused();
+        self.paused = false;
+        let msg = self.messages.iter_mut().find(|m| m.id == id && m.direct)?;
+        msg.direct = false;
+        msg.state = "queued".into();
+        msg.manual_paused = false;
+        msg.reason.clear();
+        let cloned = msg.clone();
+        self.revision += 1;
+        Some(cloned)
     }
 
     pub(crate) fn enqueue_compact(&mut self, payload: Value, now_ms: u64) -> QueuedMessage {
@@ -277,6 +394,7 @@ impl AntigravityQueue {
             state: "queued".into(),
             reason: String::new(),
             manual_paused: false,
+            direct: false,
         };
         self.messages.push(msg.clone());
         self.revision += 1;
@@ -288,19 +406,19 @@ impl AntigravityQueue {
             || self.messages.iter().any(|m| matches!(m.state.as_str(), "sending" | "unknown")) {
             return None;
         }
-        // 严格 FIFO：仅跳过正在取回编辑的草稿槽位，绝不跳过处于 paused 状态的队头消息。
+        // 严格 FIFO：仅跳过正在取回编辑的草稿槽位与隐藏直发保护项，绝不跳过处于 paused 状态的队头消息。
         self.messages
             .iter()
-            .find(|m| m.state != "editing")
+            .find(|m| !m.direct && m.state != "editing")
             .filter(|m| matches!(m.state.as_str(), "" | "queued"))
             .cloned()
     }
 
     // 用户要求优先事项“状态优先”排序在会话处理排队消息的轮次切换空窗期不跳位：
-    // 仅当存在正在派发（sending）或整队未暂停且队头（跳过编辑草稿）为待自动派发 queued 时返回 true；
+    // 仅当存在正在派发（sending）或整队未暂停且队头（跳过编辑草稿与隐藏直发项）为待自动派发 queued 时返回 true；
     // 单条手动暂停、系统暂停或送达未知均不视为活跃队列。
     pub(crate) fn has_active_queue(&self) -> bool {
-        if self.messages.iter().any(|m| m.state == "sending") {
+        if self.messages.iter().any(|m| !m.direct && m.state == "sending") {
             return true;
         }
         if self.paused {
@@ -308,12 +426,12 @@ impl AntigravityQueue {
         }
         self.messages
             .iter()
-            .find(|m| m.state != "editing")
+            .find(|m| !m.direct && m.state != "editing")
             .is_some_and(|m| matches!(m.state.as_str(), "" | "queued"))
     }
 
     pub(crate) fn ready_by_id(&self, id: &str) -> Result<QueuedMessage, ApiError> {
-        let msg = self.messages.iter().find(|m| m.id == id)
+        let msg = self.messages.iter().find(|m| !m.direct && m.id == id)
             .ok_or_else(|| ApiError::new(404, "待发送消息已不在队列中"))?;
         if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
             return Err(ApiError::new(409, "消息送达结果待核对，不能重复发送或编辑"));
@@ -322,8 +440,11 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn mark_sending(&mut self, id: &str) -> Result<(), ApiError> {
-        self.ready_by_id(id)?;
-        let msg = self.messages.iter_mut().find(|m| m.id == id).unwrap();
+        let msg = self.messages.iter_mut().find(|m| m.id == id)
+            .ok_or_else(|| ApiError::new(404, "待发送消息已不在队列中"))?;
+        if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
+            return Err(ApiError::new(409, "消息送达结果待核对，不能重复发送或编辑"));
+        }
         msg.state = "sending".into();
         msg.reason.clear();
         msg.manual_paused = false;
@@ -343,6 +464,24 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn delivery_failed(&mut self, id: &str, unknown: bool, reason: &str) {
+        if let Some(is_direct) = self.messages.iter().find(|m| m.id == id).map(|m| m.direct) {
+            if is_direct {
+                // OPT-003：直发引导保护项明确未送达时直接移除（保留前端草稿，不污染或暂停已有队列）；
+                // 结果未知时转为可见 unknown（direct=false）但不设整队 paused、不冻结兄弟项，
+                // 确保既不黑洞卡死整条会话，又可由 sendState 核销或用户手动确认清理。
+                if unknown {
+                    if let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) {
+                        msg.direct = false;
+                        msg.state = "unknown".into();
+                        msg.reason = reason.to_owned();
+                    }
+                } else {
+                    self.messages.retain(|m| m.id != id);
+                }
+                self.revision += 1;
+                return;
+            }
+        }
         if let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) {
             msg.state = if unknown { "unknown" } else { "paused" }.into();
             msg.reason = reason.to_owned();
@@ -351,6 +490,9 @@ impl AntigravityQueue {
             // 同步冻结其余尚未发送的排队消息及进行中的编辑原件（含原单条手动暂停项），
             // 防止后续单条操作解除 paused 或撤销编辑时顺带放行旧项或掩盖系统失败原因。
             for other in &mut self.messages {
+                if other.direct {
+                    continue;
+                }
                 if other.id != id
                     && (other.state.is_empty()
                         || other.state == "queued"
@@ -389,6 +531,16 @@ impl AntigravityQueue {
         if self.messages.len() != before { self.revision += 1; }
     }
 
+    /// 经用户显式人工确认（confirmed: true）后清理送达结果未知项，解除异常阻塞。
+    pub(crate) fn remove_confirmed_unknown(&mut self, id: &str) -> Result<(), ApiError> {
+        let Some(pos) = self.messages.iter().position(|m| m.id == id && m.state == "unknown") else {
+            return self.remove(id);
+        };
+        self.messages.remove(pos);
+        self.revision += 1;
+        Ok(())
+    }
+
     pub(crate) fn remove(&mut self, id: &str) -> Result<(), ApiError> {
         self.ready_by_id(id)?;
         let before = self.messages.len();
@@ -403,7 +555,7 @@ impl AntigravityQueue {
     /// 用户要求仅暂停当前这一条排队消息，队列中其余项保持正常且不设置整队级 `paused`。
     /// 整队已处于系统暂停或目标项已暂停时幂等返回 `Ok(false)`，不降级系统暂停语义并跳过写盘与广播。
     pub(crate) fn pause_item(&mut self, id: &str) -> Result<bool, ApiError> {
-        let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) else {
+        let Some(msg) = self.messages.iter_mut().find(|m| !m.direct && m.id == id) else {
             return Err(ApiError::new(409, "待发送消息已不在队列中"));
         };
         if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
@@ -423,7 +575,7 @@ impl AntigravityQueue {
     /// 绝不修改整队 `paused` 或其他条目；系统/重启/出错暂停项统一返回 409 走原有 `steerQueued` 链路。
     /// 返回 `Ok(true)` 表示发生实际状态变更；已是正常 `queued` 状态返回 `Ok(false)` 幂等跳过写盘与广播。
     pub(crate) fn resume_item(&mut self, id: &str) -> Result<bool, ApiError> {
-        let Some(msg) = self.messages.iter_mut().find(|m| m.id == id) else {
+        let Some(msg) = self.messages.iter_mut().find(|m| !m.direct && m.id == id) else {
             return Err(ApiError::new(409, "待发送消息已不在队列中"));
         };
         if !matches!(msg.state.as_str(), "" | "queued" | "paused") {
@@ -448,7 +600,7 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn reorder_with_expected(&mut self, expected_ids: Option<&[String]>, ordered_ids: &[String]) -> Result<(), ApiError> {
-        let visible: Vec<_> = self.messages.iter().filter(|m| m.state != "editing").collect();
+        let visible: Vec<_> = self.messages.iter().filter(|m| !m.direct && m.state != "editing").collect();
         if ordered_ids.len() != visible.len() {
             return Err(ApiError::new(409, "队列内容已变化，请刷新后重试排序"));
         }
@@ -476,7 +628,7 @@ impl AntigravityQueue {
             };
             next.push(msg);
         }
-        for (slot, message) in self.messages.iter_mut().filter(|m| m.state != "editing").zip(next) {
+        for (slot, message) in self.messages.iter_mut().filter(|m| !m.direct && m.state != "editing").zip(next) {
             *slot = message;
         }
         self.revision += 1;
@@ -585,6 +737,9 @@ impl AntigravityQueue {
         // 明确提交只恢复本条，原任务失败/停止留下的其他待发消息与其余并发编辑（含原手动暂停项）显式转为系统 paused 防止被顺带续发。
         if self.paused {
             for other in &mut self.messages {
+                if other.direct {
+                    continue;
+                }
                 if other.id != committed_id
                     && (other.state.is_empty()
                         || other.state == "queued"
@@ -699,7 +854,7 @@ impl AntigravityQueue {
     }
 
     pub(crate) fn snapshot(&self, thread_id: &str, epoch: &str) -> Value {
-        let messages: Vec<Value> = self.messages.iter().filter(|m| m.state != "editing").map(|m| m.view(self.paused)).collect();
+        let messages: Vec<Value> = self.messages.iter().filter(|m| !m.direct && m.state != "editing").map(|m| m.view(self.paused)).collect();
         let edits: Vec<Value> = self
             .edits
             .iter()
@@ -952,5 +1107,106 @@ mod tests {
         let _ = m2;
         edit_only.enqueue(json!({"prompt":"后续","clientUserMessageId":"e2"}), 2);
         assert!(edit_only.has_active_queue());
+    }
+
+    #[test]
+    fn direct_message_is_isolated_from_visible_queue_and_promotes_cleanly() {
+        let mut queue = AntigravityQueue::default();
+        let visible = queue.enqueue(json!({"prompt":"可见排队","clientUserMessageId":"v1"}), 1);
+        let direct = queue
+            .enqueue_direct(json!({"prompt":"隐藏直发","clientUserMessageId":"d1"}), 2)
+            .unwrap();
+        assert!(direct.direct);
+
+        // 1) direct 项对可见快照、队头自动派发、单条暂停/重排均不可见
+        let snap = queue.snapshot("t", "ep");
+        assert_eq!(snap["queuedMessages"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["queuedMessages"][0]["id"], visible.id);
+        assert_eq!(queue.next_ready().unwrap().id, visible.id);
+        assert!(queue.ready_by_id(&direct.id).is_err());
+        assert_eq!(queue.pause_item(&direct.id).unwrap_err().code, 409);
+        assert_eq!(queue.remove(&direct.id).unwrap_err().code, 404);
+
+        // 2) direct 项允许内部 mark_sending；明确未送达直接移除且不暂停可见队列
+        queue.mark_sending(&direct.id).unwrap();
+        queue.delivery_failed(&direct.id, false, "未发出");
+        assert!(!queue.paused, "direct 明确未送达不得暂停可见队列");
+        assert_eq!(queue.messages.len(), 1);
+        assert_eq!(queue.messages[0].id, visible.id);
+        assert_eq!(queue.messages[0].state, "queued");
+
+        // 3) 未知结果转为可见 unknown（不暂停可见兄弟项，杜绝僵尸死锁），阻塞并发直发与 enqueue_checked，且可经人工确认清理
+        let direct_unknown = queue
+            .enqueue_direct(json!({"prompt":"未知直发","clientUserMessageId":"d2"}), 3)
+            .unwrap();
+        assert!(!queue.has_active_queue() || queue.messages[0].state == "queued");
+        queue.mark_sending(&direct_unknown.id).unwrap();
+        // 暂将 visible 暂停，验证 direct + sending 不让 has_active_queue 返回 true
+        queue.pause_item(&visible.id).unwrap();
+        assert!(!queue.has_active_queue(), "隐藏 direct + sending 不得算作活跃可见队列");
+        queue.resume_item(&visible.id).unwrap();
+        queue.delivery_failed(&direct_unknown.id, true, "连接断开");
+        assert!(!queue.paused, "direct 落入 unknown 不得设置整队 paused 冻结兄弟项");
+        let snap_unknown = queue.snapshot("t", "ep");
+        assert_eq!(snap_unknown["queuedMessages"].as_array().unwrap().len(), 2);
+        assert_eq!(snap_unknown["queuedMessages"][1]["remoteDeliveryState"], "outcome-unknown");
+        assert_eq!(
+            queue
+                .enqueue_checked(json!({"prompt":"重复普通入队","clientUserMessageId":"d2"}), 4)
+                .err()
+                .expect("同 ID 命中 unknown 必须返回 409 防重发")
+                .code,
+            409
+        );
+        assert_eq!(
+            queue
+                .enqueue_direct(json!({"prompt":"重复直发","clientUserMessageId":"d3"}), 4)
+                .err()
+                .expect("存在未确认项时必须拒绝并发直发")
+                .code,
+            409
+        );
+        queue.remove_confirmed_unknown(&direct_unknown.id).unwrap();
+        assert_eq!(queue.snapshot("t", "ep")["queuedMessages"].as_array().unwrap().len(), 1);
+
+        // 4) recover() 对 direct + sending 转可见 unknown 且不暂停兄弟项；
+        // 对尚未进入 sending 的 direct + queued 保护项直接清理，绝不遗留不可见僵尸项。
+        let direct_queued_crash = queue
+            .enqueue_direct(json!({"prompt":"派发前崩溃","clientUserMessageId":"d-pre"}), 5)
+            .unwrap();
+        assert!(direct_queued_crash.direct);
+        assert_eq!(direct_queued_crash.state, "queued");
+        queue.recover();
+        assert!(
+            queue.messages.iter().all(|m| m.id != direct_queued_crash.id),
+            "未进入 sending 的 direct 保护项在重启 recover() 后必须被彻底清理"
+        );
+        assert!(!queue.paused, "清理未进入 sending 的 direct 项不得暂停可见兄弟项");
+
+        let direct_restart = queue
+            .enqueue_direct(json!({"prompt":"重启中断","clientUserMessageId":"d-rst"}), 5)
+            .unwrap();
+        queue.mark_sending(&direct_restart.id).unwrap();
+        queue.recover();
+        assert!(!queue.paused, "direct 重启恢复不得暂停可见兄弟项");
+        assert_eq!(queue.messages[0].state, "queued");
+        assert_eq!(queue.messages[1].state, "unknown");
+        assert!(!queue.messages[1].direct);
+        queue.confirm_sent(&direct_restart.id);
+
+        // 5) 异步准备遇受限态可原子翻转为可见正常排队项，且冻结原暂停兄弟项并清零整队 paused
+        queue.paused = true;
+        let direct_promote = queue
+            .enqueue_direct(json!({"prompt":"需降级入队","clientUserMessageId":"d4"}), 6)
+            .unwrap();
+        queue.mark_sending(&direct_promote.id).unwrap();
+        let promoted = queue.promote_direct_to_queued(&direct_promote.id).unwrap();
+        assert!(!promoted.direct);
+        assert_eq!(promoted.state, "queued");
+        assert!(!queue.paused, "晋升后整队 paused 必须清零避免晋升项与视图矛盾");
+        assert_eq!(queue.messages[0].state, "paused", "原暂停队列中的兄弟项应被显式冻结");
+        let after_promote = queue.snapshot("t", "ep");
+        assert_eq!(after_promote["queuedMessages"].as_array().unwrap().len(), 2);
+        assert_eq!(after_promote["queuedMessages"][1]["id"], direct_promote.id);
     }
 }

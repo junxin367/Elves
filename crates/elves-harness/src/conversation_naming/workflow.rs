@@ -48,12 +48,7 @@ pub(super) fn accepted_input(
     result: &Value,
 ) -> Option<(String, String, String)> {
     if !matches!(action, "create" | "send")
-        || result["ok"] != true
-        || result["queued"] == true
-        || result["deliveryState"] == "queued"
-        || result["deliveryState"] == "unknown"
-        || result["confirmed"] == false
-        || result["outcomeUnknown"] == true
+        || !crate::service_transport::is_confirmed_accepted_send_result(result)
     {
         return None;
     }

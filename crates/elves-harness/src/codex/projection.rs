@@ -278,6 +278,26 @@ impl Projection {
             .collect()
     }
 
+    /// OPT-003：判断快照 `status` 是否处于审批或问答等待态（兼容重连/重启后内存请求表清空但原生 `activeFlags` 仍保留等待态的场景）。
+    pub(super) fn status_waiting_interaction(status: &Value) -> bool {
+        let kind = status.as_str().or_else(|| status["type"].as_str());
+        kind == Some("waiting")
+            || status["activeFlags"].as_array().is_some_and(|flags| {
+                flags
+                    .iter()
+                    .any(|flag| flag == "waitingOnApproval" || flag == "waitingOnUserInput")
+            })
+    }
+
+    /// OPT-003：综合内存实时请求与快照 `status.activeFlags` 判断会话是否存在待处理审批或问答。
+    pub(super) fn is_waiting_interaction(&self, thread_id: &str) -> bool {
+        !self.requests_for(thread_id).is_empty()
+            || self
+                .threads
+                .get(thread_id)
+                .is_some_and(|thread| Self::status_waiting_interaction(&thread["status"]))
+    }
+
     pub fn thread(&self, thread_id: &str, mut thread: Value) -> Value {
         // 过期侧边保留最终内容，但不能沿用旧快照的运行、审批或压缩状态。
         if thread["sideThreadExpired"] == true {
@@ -2430,5 +2450,31 @@ mod tests {
         assert_eq!(drained["reset"], false);
         assert_eq!(drained["events"].as_array().unwrap().len(), 1);
         assert_eq!(drained["events"][0]["params"]["delta"], "你好");
+    }
+
+    #[test]
+    fn is_waiting_interaction_detects_reconnect_active_flags_and_waiting_status() {
+        let mut projection = Projection::default();
+        assert!(!projection.is_waiting_interaction("t-1"));
+        projection.threads.insert(
+            "t-1".into(),
+            json!({"id":"t-1","status":{"type":"active","activeFlags":["waitingOnApproval"]}}),
+        );
+        assert!(projection.is_waiting_interaction("t-1"));
+        projection.threads.insert(
+            "t-2".into(),
+            json!({"id":"t-2","status":{"type":"active","activeFlags":["waitingOnUserInput"]}}),
+        );
+        assert!(projection.is_waiting_interaction("t-2"));
+        projection.threads.insert(
+            "t-3".into(),
+            json!({"id":"t-3","status":{"type":"waiting"}}),
+        );
+        assert!(projection.is_waiting_interaction("t-3"));
+        projection.threads.insert(
+            "t-4".into(),
+            json!({"id":"t-4","status":{"type":"active","activeFlags":[]}}),
+        );
+        assert!(!projection.is_waiting_interaction("t-4"));
     }
 }

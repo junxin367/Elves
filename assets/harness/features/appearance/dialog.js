@@ -16,6 +16,7 @@ import { applyUnitInput, createTextInput } from "../../ui/input.js";
 import { notice } from "../../ui/notice.js";
 import { activePopup, closePopup, fitPopup, setActivePopup } from "../../ui/popup.js";
 import { selectControl, setSelectOptions, setSelectValue } from "../../ui/select.js";
+import { createSegmented } from "../../ui/segmented.js";
 import { createSwitch, setSwitchState } from "../../ui/switch.js";
 import { dismissPinnedRichTooltip } from "../../ui/tooltip.js";
 import { closeComposerMenus, loadSidebar, renderSidebar, saveSharedSettings, updateComposer } from "../../core/actions.js";
@@ -38,6 +39,9 @@ import {
   syncAppearanceThemeControls, validFontFamily, writeRemoteBackground
 } from "./theme.js";
 import { pruneLiveThreadStores } from "../conversation/live-store.js";
+import {
+  formatSendShortcutLabels, isMacShortcutPlatform, normalizeSendShortcut, normalizeSessionSendMode
+} from "../composer/composer-rules.js";
 import { rememberInstancePermissionCatalog } from "../composer/options-state.js";
 import { privateInputScope } from "../session/capabilities.js";
 import { renderSessionInstances } from "../session/instance-catalog.js";
@@ -386,6 +390,12 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <div class="appearance-field appearance-thread-limit-field"><span>每个项目显示会话数</span><div id="appearance-project-thread-limit-slot"></div></div>
     <!-- 用户要求在常规设置中配置快速切换保留会话数，默认 4 个（范围 1～20 个），仅保存于当前客户端；执行中会话始终保留不淘汰。 -->
     <div class="appearance-field appearance-live-cache-field"><span class="appearance-field-copy"><span>快速切换保留会话数</span><small>默认 ${liveThreadCacheDefault} 个，仅保存于当前客户端。已打开会话在后台持续同步最新内容，切换直接显示；执行中会话始终保留。</small></span><span class="ui-input-unit ui-input-unit--md" data-unit-input="true"><input id="appearance-live-thread-limit" class="ui-input-unit-field" type="number" inputmode="numeric" min="${liveThreadCacheMin}" max="${liveThreadCacheMax}" step="1" value="${appearance.liveThreadCacheLimit}" aria-label="快速切换保留会话数"><span class="ui-input-unit-suffix" aria-hidden="true">个</span></span></div>
+    </div></section>
+    <!-- 用户拍板（OPT-010 + OPT-003，2026-12-07 审定稿）：在常规页「会话显示」下方新增独立分组卡片「会话发送」，
+         使用非交互 div 行容器与公共 ui/segmented.js（36px 高度），修改即保存并跨端同步；卡片下方不放键位摘要条或长段说明。 -->
+    <section id="appearance-send-section" class="appearance-section"><h4>会话发送</h4><div class="appearance-card">
+    <div class="appearance-field appearance-send-shortcut-field"><span class="appearance-field-copy"><span>发送快捷键</span><small id="appearance-send-shortcut-hint"></small></span><div id="appearance-send-shortcut-slot" class="appearance-send-control-slot"></div></div>
+    <div class="appearance-field appearance-send-mode-field"><span class="appearance-field-copy"><span>发送当前</span><small id="appearance-send-mode-hint">执行中发消息时的处理方式</small></span><div id="appearance-send-mode-slot" class="appearance-send-control-slot"></div></div>
     </div>
     <!-- 用户要求离线缓存提示置于常规页卡片外底部，消除卡片末行多余底边并避免窄屏挤压重试按钮。 -->
     <div id="appearance-cache-state" class="appearance-cache-banner" role="status" hidden></div>
@@ -412,7 +422,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     <div id="appearance-skills-settings"></div>
     </section>
     <section id="appearance-shortcuts-page" class="appearance-body appearance-settings-page" hidden>
-    <h3 class="appearance-panel-title">快捷键</h3>
+    <header class="appearance-panel-heading"><h3 class="appearance-panel-title">快捷键</h3><button type="button" id="appearance-shortcuts-edit-send" class="ui-button ui-button--secondary ui-button--md">修改发送快捷键</button></header>
     <div id="appearance-shortcuts-settings"></div>
     </section>
     <section id="appearance-permissions-page" class="appearance-body appearance-settings-page" hidden>
@@ -939,6 +949,113 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
   const syncAutomaticLightSetting = mountAutomaticThemeLightSetting(find("#appearance-auto-light-setting"));
   find("#appearance-project-thread-limit-slot").append(selectControl("appearance-project-thread-limit", "每个项目显示会话数",
     projectThreadLimits.map(value => ({ value: String(value), label: `${value}个` })), String(appearance.projectThreadLimit)));
+  // 用户要求（OPT-010 + OPT-003）：常规页「会话发送」分组使用公共分段切换器（36px 等高对齐），修改即保存并存入服务端共享设置；
+  // 连接旧版服务（未声明对应 capabilities）时禁用并显示更新提示；离线/只读态禁用但保留正常副标题说明。
+  const sendShortcutHint = find("#appearance-send-shortcut-hint");
+  const sendModeHint = find("#appearance-send-mode-hint");
+  const isMacShortcuts = isMacShortcutPlatform();
+  const ctrlEnterOptionLabel = formatSendShortcutLabels("ctrl_enter", { isMac: isMacShortcuts }).sendKey;
+  const currentSendShortcut = () => normalizeSendShortcut(sharedSettingsState.settings?.sendShortcut);
+  const currentSessionSendMode = () => normalizeSessionSendMode(sharedSettingsState.settings?.sessionSendMode);
+  let sendShortcutSaving = false;
+  let sendModeSaving = false;
+  let pendingSendShortcut = null;
+  let pendingSessionSendMode = null;
+  const syncSendPreferences = () => {
+    const writable = Boolean(connected && sharedSettingsWritable(session));
+    const shortcutUnsupported = Boolean(session && session.capabilities?.sendShortcut !== true);
+    const modeUnsupported = Boolean(session && session.capabilities?.sessionSendMode !== true);
+    const shortcut = pendingSendShortcut ?? currentSendShortcut();
+    const sendMode = pendingSessionSendMode ?? currentSessionSendMode();
+    sendShortcutControl.setValue(shortcut);
+    sendShortcutControl.setDisabled(!writable || shortcutUnsupported || sendShortcutSaving);
+    if (sendShortcutHint) {
+      sendShortcutHint.textContent = shortcutUnsupported
+        ? "当前服务版本暂不支持切换，请更新服务。"
+        : formatSendShortcutLabels(shortcut, { isMac: isMacShortcuts }).settingSummary;
+    }
+    sendModeControl.setValue(sendMode);
+    sendModeControl.setDisabled(!writable || modeUnsupported || sendModeSaving);
+    if (sendModeHint) {
+      sendModeHint.textContent = modeUnsupported
+        ? "当前服务版本暂不支持切换，请更新服务。"
+        : "执行中发消息时的处理方式";
+    }
+  };
+  const sendShortcutControl = createSegmented({
+    ariaLabel: "发送快捷键",
+    className: "appearance-send-segmented",
+    value: currentSendShortcut(),
+    options: [
+      { value: "enter", label: "Enter" },
+      { value: "ctrl_enter", label: ctrlEnterOptionLabel }
+    ],
+    onChange(nextValue) {
+      const normalized = normalizeSendShortcut(nextValue);
+      const current = currentSendShortcut();
+      if (sendShortcutSaving || normalized === current) {
+        syncSendPreferences();
+        return;
+      }
+      sendShortcutSaving = true;
+      pendingSendShortcut = normalized;
+      syncSendPreferences();
+      void saveSharedSettings({ sendShortcut: normalized })
+        .catch(error => {
+          pendingSendShortcut = null;
+          if (isOpen()) syncSendPreferences();
+          notice(error?.message || "保存发送快捷键失败。", true);
+        })
+        .finally(() => {
+          sendShortcutSaving = false;
+          pendingSendShortcut = null;
+          if (isOpen()) sync();
+        });
+    }
+  });
+  const sendModeControl = createSegmented({
+    ariaLabel: "发送当前",
+    className: "appearance-send-segmented",
+    value: currentSessionSendMode(),
+    options: [
+      { value: "queue", label: "排队方式" },
+      { value: "steer", label: "引导方式" }
+    ],
+    onChange(nextValue) {
+      const normalized = normalizeSessionSendMode(nextValue);
+      const current = currentSessionSendMode();
+      if (sendModeSaving || normalized === current) {
+        syncSendPreferences();
+        return;
+      }
+      sendModeSaving = true;
+      pendingSessionSendMode = normalized;
+      syncSendPreferences();
+      void saveSharedSettings({ sessionSendMode: normalized })
+        .catch(error => {
+          pendingSessionSendMode = null;
+          if (isOpen()) syncSendPreferences();
+          notice(error?.message || "保存会话发送方式失败。", true);
+        })
+        .finally(() => {
+          sendModeSaving = false;
+          pendingSessionSendMode = null;
+          if (isOpen()) sync();
+        });
+    }
+  });
+  find("#appearance-send-shortcut-slot").append(sendShortcutControl.root);
+  find("#appearance-send-mode-slot").append(sendModeControl.root);
+  find("#appearance-shortcuts-edit-send").onclick = () => guardSubpageLeave(() => {
+    if (!showAppearancePage(primaryBody, "常规", generalEntry)) return;
+    find("#appearance-send-section")?.scrollIntoView?.({
+      block: "nearest",
+      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"
+    });
+    const focusTarget = sendShortcutControl.items.find(item => !item.disabled && item.tabIndex === 0)
+      || sendShortcutControl.items.find(item => !item.disabled);
+    focusTarget?.focus?.({ preventScroll: true });
+  });
   const liveThreadLimitInput = find("#appearance-live-thread-limit");
   const liveThreadLimitCopy = liveThreadLimitInput.closest(".appearance-field").firstElementChild;
   const syncLiveThreadLimit = bindAppearanceNumberValue(liveThreadLimitInput, liveThreadCacheMin, liveThreadCacheMax,
@@ -1034,6 +1151,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     syncAutomaticLightSetting();
     setSelectValue(find("#appearance-project-thread-limit"), String(appearance.projectThreadLimit));
     syncLiveThreadLimit();
+    syncSendPreferences();
     find("#appearance-project-thread-limit").disabled = !connected || !sharedSettingsWritable(session);
     find("#appearance-conversation-width").disabled = !connected || !sharedSettingsWritable(session);
     const hasBackground = !!remoteBackground.dataUrl;
@@ -1145,7 +1263,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
         onApiSettingsChange: syncTypesApiHeader
       } : {})
     })]));
-  mountShortcuts(find("#appearance-shortcuts-settings"));
+  const shortcutsSettings = mountShortcuts(find("#appearance-shortcuts-settings"));
   const namingSettings = mountConversationNaming(find("#appearance-naming-settings"));
   mcpSettings = mountMcpSettings(find("#appearance-mcp-settings"));
   skillsSettings = mountSkillsSettings(find("#appearance-skills-settings"));
@@ -1344,6 +1462,7 @@ export function mountSettingsPage(screen, { onBack, fromLogin = false }) {
     loginMobileMedia?.removeEventListener("change", syncLoginLayout);
     if (ownsPopup()) closePopup();
     unsubscribeShared();
+    shortcutsSettings?.dispose?.();
     remoteSettings.dispose();
     namingSettings.dispose();
     mcpSettings.dispose();

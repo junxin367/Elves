@@ -1011,7 +1011,15 @@ export function createSessionMenuController({
     }
     const active = readActiveSlashState();
     const entries = collectSlashEntriesForQuery(active.query, active.promptText);
-    if (!entries.some(entry => entry.enabled)) return false;
+    if (!entries.some(entry => entry.enabled)) {
+      // 用户拍板（OPT-010，2026-12-08）：斜杠菜单展开期间即使处于冷加载或全禁用态，
+      // 纯 Enter 也必须被菜单消费而不得穿透触发发送，防止 Enter 发送模式下把半截 /... 误发给模型。
+      if (event.key === "Enter") {
+        event.preventDefault();
+        return true;
+      }
+      return false;
+    }
     clampSlashIndex(entries);
     if (event.key === "ArrowDown") {
       event.preventDefault();

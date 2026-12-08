@@ -2,6 +2,9 @@
 export function defaultSharedSettings() {
   return {
     conversationWidth: 950, projectThreadLimit: 5,
+    // 用户拍板（OPT-010 + OPT-003，2026-12-08）：两项会话发送偏好与服务端 shared_settings.rs 保持同源默认与跨端同步：
+    // sendShortcut 默认 "ctrl_enter"（Ctrl/⌘+Enter 发送、Enter 换行），sessionSendMode 默认 "queue"（排队方式）。
+    sendShortcut: "ctrl_enter", sessionSendMode: "queue",
     sessionTypes: { codex: true, claude: false, antigravity: false }, sessionInstances: null, sessionFilter: "all",
     sidebar: { mode: null, chats: null, projects: null, pinned: null, showPinned: false, prioritySort: "default" },
     newChat: {}, notifications: { enabled: false, approval: true, question: true, completed: true, failed: false },

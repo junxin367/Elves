@@ -14240,7 +14240,7 @@ test("执行中状态统一采用方案 B 星轨彗星图标、主题状态色�
   assert.match(styleCss, /\.session-related-menu-state\.active\{color:var\(--session-status-active\)\}/);
   assert.match(styleCss, /\.thread-state\.active \.session-active-rotor,\.workspace-reader-tab-icon\.active \.session-active-rotor\{animation:session-active-orbit 1\.4s linear infinite!important\}/);
   assert.doesNotMatch(sessionMenuJs, /mark\.classList\.add\("spinner",\s*"session-related-menu-running"\)/);
-  assert.match(composerJs, /const indicator = sendLoading \? icon\("sessionActive"\) : icon\(action === "stop" \? "stop" : "arrowUp"\);/);
+  assert.match(composerJs, /const indicator = sendLoading \? icon\("sessionActive"\) : icon\(sendIconKind\);/);
   assert.match(composerJs, /if \(sendLoading\) indicator\.classList\.add\("send-sending-icon"\);/);
   assert.match(styleCss, /\.send-button>\.send-sending-icon\{width:16px;height:16px;color:var\(--primary-text\)\}/);
   assert.match(styleCss, /\.send-button>\.send-sending-icon \.session-active-track\{stroke:var\(--primary-text\);stroke-opacity:\.24\}/);
@@ -31197,7 +31197,7 @@ test("Antigravity 侧边会话前端全链路：能力门禁、手机整页禁�
   const composerSource = await readFile(new URL("../assets/harness/features/composer/session-composer.js", import.meta.url), "utf8");
   assert.match(
     composerSource,
-    /backend === "antigravity" \? \(active \? "继续输入，消息会排队等待发送…"\s*:\s*\(capabilities\?\.fixedThread === true && capabilities\?\.promptPlaceholder \? capabilities\.promptPlaceholder\s*:\s*"给 Antigravity 发送消息，输入 \/ 选择命令…"\)\)/
+    /backend === "antigravity" \? \(active \? \(runningPlaceholder \|\| "继续输入，消息会排队等待发送…"\)\s*:\s*\(capabilities\?\.fixedThread === true && sideIdlePlaceholder \? sideIdlePlaceholder\s*:\s*"给 Antigravity 发送消息，输入 \/ 选择命令…"\)\)/
   );
   context.selectedId = sideId;
   context.thread = {

@@ -877,25 +877,50 @@ impl CodexHarness {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .find(|item| {
-                        (item["type"] == "userMessage"
-                            || item["type"] == "steeringUserMessage"
+                    .find_map(|item| {
+                        let matches_client = item["clientUserMessageId"] == client
+                            || item["clientId"] == client;
+                        if !matches_client {
+                            return None;
+                        }
+                        if item["type"] == "userMessage"
+                            || (item["type"] == "steeringUserMessage"
                                 && item["status"] == "accepted")
-                            && (item["clientUserMessageId"] == client || item["clientId"] == client)
-                    })
-                    .map(|item| {
-                        json!({"ok":true,"confirmed":true,"deliveryState":"accepted","threadId":id,
-                        "clientUserMessageId":client,"turnId":turn["id"],"messageId":item["id"]})
+                        {
+                            Some((
+                                true,
+                                json!({"ok":true,"confirmed":true,"deliveryState":"accepted","threadId":id,
+                                "clientUserMessageId":client,"turnId":turn["id"],"messageId":item["id"]}),
+                            ))
+                        } else if item["type"] == "steeringUserMessage"
+                            && matches!(
+                                item["status"].as_str(),
+                                Some("rejected" | "failed" | "cancelled")
+                            )
+                        {
+                            // OPT-003：引导消息在原生历史中明确为拒绝终态时核销待核对保护项，防止卡死侧边队列。
+                            Some((
+                                false,
+                                json!({"ok":true,"confirmed":true,"deliveryState":"notSent","rejected":true,"threadId":id,
+                                "clientUserMessageId":client,"turnId":turn["id"],"messageId":item["id"]}),
+                            ))
+                        } else {
+                            None
+                        }
                     })
             });
-            if let Some(result) = evidence {
-                let naming_message = side.queue.queues.get(id).into_iter().flatten()
-                    .find(|message| !message.compact && message.payload["clientUserMessageId"] == client
-                        && matches!(message.state.as_str(), "sending" | "unknown")).cloned();
+            if let Some((accepted, result)) = evidence {
+                let naming_message = if accepted {
+                    side.queue.queues.get(id).into_iter().flatten()
+                        .find(|message| !message.compact && message.payload["clientUserMessageId"] == client
+                            && matches!(message.state.as_str(), "sending" | "unknown")).cloned()
+                } else {
+                    None
+                };
                 if let Some(sent) = side.sent.get_mut(client) {
                     sent.1 = result.clone();
                 }
-                // 只以同一原生消息的接收证据移除待核对条目，不重放发送。
+                // 只以同一原生消息的明确终态证据移除待核对条目，不重放发送。
                 if let Some(queue) = side.queue.queues.get_mut(id) {
                     let before = queue.len();
                     queue.retain(|message| message.payload["clientUserMessageId"] != client);
@@ -961,17 +986,40 @@ impl CodexHarness {
                 .await
             {
                 for turn in history["data"].as_array().into_iter().flatten() {
-                    if let Some(item) =
-                        turn["items"].as_array().into_iter().flatten().find(|item| {
-                            (item["type"] == "userMessage"
-                                || item["type"] == "steeringUserMessage"
+                    if let Some((accepted, result)) =
+                        turn["items"].as_array().into_iter().flatten().find_map(|item| {
+                            let matches_client = item["clientUserMessageId"]
+                                == payload["clientUserMessageId"]
+                                || item["clientId"] == payload["clientUserMessageId"];
+                            if !matches_client {
+                                return None;
+                            }
+                            if item["type"] == "userMessage"
+                                || (item["type"] == "steeringUserMessage"
                                     && item["status"] == "accepted")
-                                && (item["clientUserMessageId"] == payload["clientUserMessageId"]
-                                    || item["clientId"] == payload["clientUserMessageId"])
+                            {
+                                Some((
+                                    true,
+                                    json!({"ok":true,"confirmed":true,"deliveryState":"accepted","threadId":id,
+                                        "clientUserMessageId":payload["clientUserMessageId"],"turnId":turn["id"],"messageId":item["id"]}),
+                                ))
+                            } else if item["type"] == "steeringUserMessage"
+                                && matches!(
+                                    item["status"].as_str(),
+                                    Some("rejected" | "failed" | "cancelled")
+                                )
+                            {
+                                // OPT-003：原生历史已明确记录引导被拒绝时核销 direct-unknown / unknown 保护项，避免永久锁死会话。
+                                Some((
+                                    false,
+                                    json!({"ok":true,"confirmed":true,"deliveryState":"notSent","rejected":true,"threadId":id,
+                                        "clientUserMessageId":payload["clientUserMessageId"],"turnId":turn["id"],"messageId":item["id"]}),
+                                ))
+                            } else {
+                                None
+                            }
                         })
                     {
-                        let result = json!({"ok":true,"confirmed":true,"deliveryState":"accepted","threadId":id,
-                            "clientUserMessageId":payload["clientUserMessageId"],"turnId":turn["id"],"messageId":item["id"]});
                         let harness = self.clone();
                         let id_owned = id.to_owned();
                         let key_owned = key.clone();
@@ -992,8 +1040,9 @@ impl CodexHarness {
                                 Ok(())
                             })?;
                             harness.queue_changed(&id_owned).await;
-                            // 同一待核对消息补到原生接收证据后才计数；这里只核对，不重放原消息。
-                            if !message_owned.compact
+                            // 同一待核对消息补到原生接收证据后才计数；被拒终态不计入自动命名。
+                            if accepted
+                                && !message_owned.compact
                                 && let Some(controller) = harness.controller.get().and_then(std::sync::Weak::upgrade)
                             {
                                 controller.conversation_naming.accepted(

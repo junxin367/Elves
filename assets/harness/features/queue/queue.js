@@ -285,7 +285,7 @@ export function applyQueuedSendResult(id, result, readVersion, payload = null, p
   const queued = isQueuedSendResult(result);
   const panes = targetPanesForQueue(id, pane);
   const paneTurns = panes[0]?.state?.turns || null;
-  if (payload && confirmSendDisplay(payload, result, { paneTurns })) {
+  if (payload && confirmSendDisplay(payload, result, { steering: result?.steered === true, paneTurns })) {
     if (id === readMainSessionState().selectedId) {
       renderMessages();
       // 直发结果由调用方统一安排同步刷新，避免额外启动 450ms 定时器与随后的 reloadThread 串联重读。

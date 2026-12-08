@@ -1214,7 +1214,10 @@ export async function loadHarnessAppSource(root = defaultRoot) {
       "scoreSlashDescription", "scoreSlashCandidate", "recordSlashSuppression", "evaluateSlashSuppression",
       "parseGoalPrefix", "resolveTypedGoalPrefix", "resolveSessionSkillContext", "resolveSessionSkillList",
       "classifyInlineSendFailure", "fitFloatingModelMenu", "fitFloatingApprovalArea",
-      "buildComposerAddMenuOptions"
+      "buildComposerAddMenuOptions",
+      "SEND_SHORTCUT_MODES", "SESSION_SEND_MODES", "normalizeSendShortcut", "normalizeSessionSendMode",
+      "formatSendShortcutLabels", "resolveSendShortcutAction", "resolveEffectiveSessionSendMode",
+      "shouldResetComposerModelChoice"
     ];
     if (composerRulesParts.some(name => !Object.hasOwn(context, name) && new RegExp(`\\b${name}\\b`).test(code))) {
       if (!Object.hasOwn(context, "MODEL_MENU_MIN_WIDTH")) context.MODEL_MENU_MIN_WIDTH = 250;

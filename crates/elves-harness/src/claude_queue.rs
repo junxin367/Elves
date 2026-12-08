@@ -145,6 +145,25 @@ struct Edit {
     result: Value,
 }
 
+/// 架构收敛（OPT-003 方案 B / R3-3）：手动引导准入前的队列事务回滚快照。
+#[derive(Clone)]
+struct SteerAdmissionRollback {
+    message_id: String,
+    prev_state: String,
+    prev_manual_paused: bool,
+    prev_reason: String,
+    prev_device_id: String,
+    prev_key_id: String,
+    prev_since: u64,
+    prev_steer: bool,
+    prev_paused: bool,
+    prev_awaiting_turn: Option<String>,
+    prev_awaiting_started: bool,
+    /// 仅记录本次准入由 `freeze_other_queued_if_paused` 实际冻结的条目：(id, prev_state, prev_manual_paused, prev_reason, frozen_reason)。
+    frozen_siblings: Vec<(String, String, bool, String, String)>,
+    frozen_edits: Vec<(String, String, bool, String, String)>,
+}
+
 fn fingerprint(payload: &Value) -> String {
     super::super::hash(&serde_json::to_string(payload).unwrap_or_default())
 }
@@ -332,9 +351,17 @@ impl RemoteQueue {
         self.revision += 1;
     }
 
-    fn freeze_other_queued_if_paused(&mut self, excluded_id: &str) {
+    fn freeze_other_queued_if_paused(
+        &mut self,
+        excluded_id: &str,
+    ) -> (
+        Vec<(String, String, bool, String, String)>,
+        Vec<(String, String, bool, String, String)>,
+    ) {
+        let mut frozen_siblings = Vec::new();
+        let mut frozen_edits = Vec::new();
         if !self.paused {
-            return;
+            return (frozen_siblings, frozen_edits);
         }
         for message in &mut self.messages {
             if message.id != excluded_id
@@ -342,27 +369,134 @@ impl RemoteQueue {
                 && (message.state == "queued"
                     || (message.state == "paused" && message.manual_paused))
             {
+                let prev_state = message.state.clone();
                 let was_manual = message.manual_paused;
+                let prev_reason = message.reason.clone();
                 message.state = "paused".into();
                 message.manual_paused = false;
                 if was_manual || message.reason.is_empty() {
                     message.reason = "原队列已暂停，请手动重试".into();
                 }
+                frozen_siblings.push((
+                    message.id.clone(),
+                    prev_state,
+                    was_manual,
+                    prev_reason,
+                    message.reason.clone(),
+                ));
             }
         }
-        for edit in self.edits.values_mut() {
+        for (edit_id, edit) in &mut self.edits {
             if edit.state == "editing"
                 && edit.original.id != excluded_id
                 && !edit.original.direct
                 && (edit.original.state == "queued"
                     || (edit.original.state == "paused" && edit.original.manual_paused))
             {
+                let prev_state = edit.original.state.clone();
                 let was_manual = edit.original.manual_paused;
+                let prev_reason = edit.original.reason.clone();
                 edit.original.state = "paused".into();
                 edit.original.manual_paused = false;
                 if was_manual || edit.original.reason.is_empty() {
                     edit.original.reason = "原队列已暂停，请手动重试".into();
                 }
+                frozen_edits.push((
+                    edit_id.clone(),
+                    prev_state,
+                    was_manual,
+                    prev_reason,
+                    edit.original.reason.clone(),
+                ));
+            }
+        }
+        (frozen_siblings, frozen_edits)
+    }
+
+    /// 架构收敛（OPT-003 方案 B / R3-3）：捕获手动引导准入前的完整可回滚快照（不含未实际冻结的兄弟项）。
+    fn snapshot_for_steer_rollback(
+        &self,
+        message_id: &str,
+        restore_steer: Option<bool>,
+    ) -> Option<SteerAdmissionRollback> {
+        let target = self.messages.iter().find(|m| m.id == message_id)?;
+        Some(SteerAdmissionRollback {
+            message_id: message_id.to_owned(),
+            prev_state: target.state.clone(),
+            prev_manual_paused: target.manual_paused,
+            prev_reason: target.reason.clone(),
+            prev_device_id: target.device_id.clone(),
+            prev_key_id: target.key_id.clone(),
+            prev_since: target.since,
+            prev_steer: restore_steer.unwrap_or(target.steer),
+            prev_paused: self.paused,
+            prev_awaiting_turn: self.awaiting_turn.clone(),
+            prev_awaiting_started: self.awaiting_started,
+            frozen_siblings: Vec::new(),
+            frozen_edits: Vec::new(),
+        })
+    }
+
+    /// 架构收敛（OPT-003 方案 B / R3-3）：在手动引导被对端实时受限预检（409 EBUSY，明确未发出）拒绝时，
+    /// 仅恢复未被 `.await` 期间后台快照（如轮次报错或 native_draft）覆盖的准入变更：
+    /// - 若 `.await` 期间已触发新系统暂停（`self.paused == true`），严禁解封兄弟项/草稿/整队暂停；
+    /// - 若 `.await` 期间 `awaiting_turn` 已被结算清空或改写，严禁复活过期旧锚点。
+    fn rollback_restricted_steer(&mut self, rollback: &SteerAdmissionRollback) {
+        let paused_during_await = self.paused;
+        if let Some(m) = self
+            .messages
+            .iter_mut()
+            .find(|m| m.id == rollback.message_id)
+        {
+            if m.state == "sending" {
+                if paused_during_await {
+                    m.state = "paused".into();
+                    m.manual_paused = false;
+                    m.reason = "队列已暂停，请核对后手动重试".into();
+                } else {
+                    m.state = rollback.prev_state.clone();
+                    m.manual_paused = rollback.prev_manual_paused;
+                    m.reason = rollback.prev_reason.clone();
+                }
+                m.device_id = rollback.prev_device_id.clone();
+                m.key_id = rollback.prev_key_id.clone();
+                m.since = rollback.prev_since;
+            }
+            m.steer = rollback.prev_steer;
+        }
+        if !paused_during_await {
+            for (sid, sstate, smanual, sreason, frozen_reason) in &rollback.frozen_siblings {
+                if let Some(sibling) = self.messages.iter_mut().find(|m| m.id == *sid)
+                    && sibling.state == "paused"
+                    && !sibling.manual_paused
+                    && sibling.reason == *frozen_reason
+                {
+                    sibling.state = sstate.clone();
+                    sibling.manual_paused = *smanual;
+                    sibling.reason = sreason.clone();
+                }
+            }
+            for (edit_id, ostate, omanual, oreason, frozen_reason) in &rollback.frozen_edits {
+                if let Some(edit) = self.edits.get_mut(edit_id)
+                    && edit.state == "editing"
+                    && edit.original.state == "paused"
+                    && !edit.original.manual_paused
+                    && edit.original.reason == *frozen_reason
+                {
+                    edit.original.state = ostate.clone();
+                    edit.original.manual_paused = *omanual;
+                    edit.original.reason = oreason.clone();
+                }
+            }
+            self.paused = rollback.prev_paused;
+        }
+        if self.awaiting_turn.as_deref() == Some(rollback.message_id.as_str()) {
+            if paused_during_await {
+                self.awaiting_turn = None;
+                self.awaiting_started = false;
+            } else {
+                self.awaiting_turn = rollback.prev_awaiting_turn.clone();
+                self.awaiting_started = rollback.prev_awaiting_started;
             }
         }
     }
@@ -613,7 +747,7 @@ impl RemoteQueue {
             .map(|m| (m.payload.clone(), m.device_id.clone())).collect()
     }
 
-    pub(super) fn mark_steer(&mut self, id: &str) -> anyhow::Result<()> {
+    pub(super) fn mark_steer(&mut self, id: &str) -> anyhow::Result<bool> {
         let message = self
             .messages
             .iter_mut()
@@ -623,9 +757,10 @@ impl RemoteQueue {
             matches!(message.state.as_str(), "queued" | "paused"),
             "此消息正在编辑或发送"
         );
+        let prev_steer = message.steer;
         message.steer = !message.compact;
         self.revision += 1;
-        Ok(())
+        Ok(prev_steer)
     }
 
     pub(super) fn record_input_timing(&self, id: &str) {
@@ -910,7 +1045,13 @@ impl Claude {
                 })?;
         }
         authorization.check().await?;
-        let direct = {
+        // 用户拍板（OPT-003，2026-12-08）：Claude 共享会话执行中选「引导方式」且非历史编辑/压缩排队时，
+        // 以隐藏 direct=true, steer=true 直接派发原生 priority="next" 引导，不改动已有排队消息；
+        // 命中压缩或待处理交互等受限态时静默自动降级为入队等待。
+        let want_steer = native_edit.is_none()
+            && payload["sendMode"] == "steer"
+            && payload["queueOnly"] != true;
+        let (direct, direct_steer, steering_fallback_reason) = {
             let _stage = crate::send_timing::stage("claudeQueuePersistMs");
             self.change(|saved| {
                 let c = saved
@@ -919,7 +1060,7 @@ impl Claude {
                     .context("Claude 会话不存在")?;
                 if let Some(hash) = c.remote_queue.accepted.get(&client_id) {
                     anyhow::ensure!(hash == &payload_hash, "相同消息标识的内容已变化");
-                    return Ok(false);
+                    return Ok((false, false, None));
                 }
                 if let Some(existing) = c.remote_queue.messages.iter().find(|m| m.id == client_id) {
                     anyhow::ensure!(
@@ -931,7 +1072,7 @@ impl Claude {
                             .after_admission()
                             .into());
                     }
-                    return Ok(false);
+                    return Ok((false, false, None));
                 }
                 // 普通消息只在确认执行中时排队；旧队列、awaiting 标记或未知状态不能替代执行证据。
                 if native_edit.is_some()
@@ -941,7 +1082,21 @@ impl Claude {
                 {
                     return Err(error(409, "请等待 Claude 结束当前执行后再编辑历史消息"));
                 }
-                let direct = native_edit.is_some() || !c.running_for_send();
+                let running = c.running_for_send();
+                let (direct, direct_steer, fallback_reason) = if native_edit.is_some() || !running {
+                    (true, false, None)
+                } else if want_steer {
+                    // 架构收敛（OPT-003 方案 B）：复用 Conversation::is_compacting / is_waiting_interaction 单一权威口径。
+                    if c.is_compacting() {
+                        (false, false, Some("压缩期间暂不支持引导，消息已加入排队"))
+                    } else if c.is_waiting_interaction() {
+                        (false, false, Some("当前有待处理审批或问答，消息已加入排队"))
+                    } else {
+                        (true, true, None)
+                    }
+                } else {
+                    (false, false, None)
+                };
                 if direct
                     && c.remote_queue
                         .messages
@@ -959,7 +1114,7 @@ impl Claude {
                     key_id: authorization.device.key_id.clone(),
                     state: "queued".into(),
                     direct,
-                    steer: false,
+                    steer: direct_steer,
                     reason: String::new(),
                     manual_paused: false,
                     native_intent: None,
@@ -967,7 +1122,7 @@ impl Claude {
                     native_command_id: None,
                     since: 0,
                 });
-                if direct {
+                if direct && !direct_steer {
                     if c.remote_queue.paused && !c.active() && c.queued_messages.is_empty() {
                         c.remote_queue.awaiting_turn = None;
                     }
@@ -977,14 +1132,21 @@ impl Claude {
                 }
                 c.remote_queue.revision += 1;
                 c.updated_at = now_ms();
-                Ok(direct)
+                Ok((direct, direct_steer, fallback_reason))
             })
             .await?
         };
         if direct {
-            return self
-                .dispatch_remote(id, &client_id, process, false, authorization, true)
-                .await;
+            let mut result = self
+                .dispatch_remote(id, &client_id, process, direct_steer, authorization, true)
+                .await?;
+            if direct_steer && result["deliveryState"] == "accepted" {
+                result["steered"] = json!(true);
+            } else if direct_steer && result["deliveryState"] == "queued" {
+                result["steeringFallback"] = json!(true);
+                result["steeringFallbackReason"] = json!("当前会话状态暂不支持立即引导，消息已加入排队");
+            }
+            return Ok(result);
         }
         crate::send_timing::set_delivery_state("queued");
         self.remote_queue_changed(id).await;
@@ -998,6 +1160,10 @@ impl Claude {
         } else {
             "queued"
         });
+        if let Some(reason) = steering_fallback_reason {
+            result["steeringFallback"] = json!(true);
+            result["steeringFallbackReason"] = json!(reason);
+        }
         Ok(result)
     }
 
@@ -1009,6 +1175,28 @@ impl Claude {
         steer: bool,
         authorization: &HarnessAuthorization,
         remove_if_unsent: bool,
+    ) -> anyhow::Result<Value> {
+        self.dispatch_remote_with_steer_restore(
+            id,
+            message_id,
+            process,
+            steer,
+            authorization,
+            remove_if_unsent,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn dispatch_remote_with_steer_restore(
+        &self,
+        id: &str,
+        message_id: &str,
+        process: &Process,
+        steer: bool,
+        authorization: &HarnessAuthorization,
+        remove_if_unsent: bool,
+        restore_steer: Option<bool>,
     ) -> anyhow::Result<Value> {
         self.check_permanent_deletion(id).await?;
         let admission = async {
@@ -1039,6 +1227,15 @@ impl Claude {
                     matches!(message.state.as_str(), "queued" | "paused"),
                     "此消息正在编辑或发送"
                 );
+                let mut steer_rollback = c
+                    .remote_queue
+                    .snapshot_for_steer_rollback(message_id, restore_steer);
+                let message = c
+                    .remote_queue
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == message_id)
+                    .ok_or_else(|| error(409, "队列消息已变化"))?;
                 message.state = "sending".into();
                 message.since = now_ms();
                 message.reason.clear();
@@ -1050,18 +1247,27 @@ impl Claude {
                     message.native_command_id = Some(uuid::Uuid::new_v4().to_string());
                 }
                 let result = message.clone();
-                c.remote_queue.freeze_other_queued_if_paused(message_id);
-                c.remote_queue.paused = false;
-                c.remote_queue.awaiting_turn = (!result.compact).then(|| message_id.into());
-                c.remote_queue.awaiting_started = false;
+                // OPT-003：执行中直发引导（direct && steer）不解冻或冻结已有排队项，不改写整队 paused，
+                // 也不覆写前序轮次的 awaiting_turn 门禁。
+                if !(result.direct && steer) {
+                    let (frozen_siblings, frozen_edits) =
+                        c.remote_queue.freeze_other_queued_if_paused(message_id);
+                    if let Some(rollback) = &mut steer_rollback {
+                        rollback.frozen_siblings = frozen_siblings;
+                        rollback.frozen_edits = frozen_edits;
+                    }
+                    c.remote_queue.paused = false;
+                    c.remote_queue.awaiting_turn = (!result.compact).then(|| message_id.into());
+                    c.remote_queue.awaiting_started = false;
+                }
                 c.remote_queue.revision += 1;
-                Ok(result)
+                Ok((result, steer_rollback))
             })
             .await
         }
         .await;
-        let message = match admission {
-            Ok(message) => message,
+        let (message, steer_rollback) = match admission {
+            Ok(tuple) => tuple,
             Err(failure) => {
                 if remove_if_unsent {
                     // 直接发送尚未准入时失败（含授权或并发核对），不能留下新建的等待项。
@@ -1132,7 +1338,8 @@ impl Claude {
                         )
                 });
             // 待确认目标与实际模型分开保存；用户明确重新选择原值时也须交给 CLI，不能按旧实际值跳过。
-            if model != c.model || effort != c.effort || explicit_pending_setting {
+            // OPT-003：运行中引导（steer=true）与权限一样不改写当前执行轮次的模型/思考深度，避免中断当前轮或误弹确认。
+            if !steer && (model != c.model || effort != c.effort || explicit_pending_setting) {
                 let _stage = crate::send_timing::stage("claudeApplyModelMs");
                 apply_model(process, &mut c, &message.payload, authorization).await?;
             }
@@ -1156,8 +1363,10 @@ impl Claude {
             process
                 .control(
                     json!({"subtype":"shared_send","client_id":message.id,
-                    // 远程队列自行管理普通消息顺序；只有点击“引导”才把 steer=true 交给原生 nextTurn。
+                    // 远程队列自行管理普通消息顺序；只有点击“引导”或 OPT-003 直发引导才把 steer=true 交给原生 nextTurn。
                     "content":content,"steer":steer,
+                    // OPT-003：区分执行中直发引导（遇压缩/审批静默降级 deferred）与手动队列引导（遇受限态直接拒绝）。
+                    "fallback_on_restricted":steer && remove_if_unsent,
                     // 普通直接发送允许由 CLI 保留到审批完成；只有网页队列的自动续发才要求原生空闲。
                     "idle_only":!steer && !remove_if_unsent}),
                     Some(authorization),
@@ -1166,12 +1375,18 @@ impl Claude {
         }
         .await;
         let finalize_started = std::time::Instant::now();
-        let not_sent = result.as_ref().err().is_some_and(|e| {
-            e.downcast_ref::<ApiError>()
-                .is_some_and(|e| !e.outcome_unknown)
-                || e.downcast_ref::<crate::service_transport::DispatchFailure>()
-                    .is_some_and(|e| !e.dispatched)
-        });
+        let not_sent = result
+            .as_ref()
+            .err()
+            .is_some_and(crate::service_transport::is_confirmed_not_sent);
+        let restricted_steer_reject = steer
+            && !remove_if_unsent
+            && not_sent
+            && result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<ApiError>())
+                .is_some_and(|e| e.code == 409);
         let deferred = result.as_ref().is_ok_and(|r| r["deferred"] == true);
         let manual_version_recovery = result.as_ref().is_ok_and(|r| {
             matches!(
@@ -1199,8 +1414,10 @@ impl Claude {
                 }
             }
             if deferred {
-                c.remote_queue.awaiting_turn = None;
-                c.remote_queue.awaiting_started = false;
+                if c.remote_queue.awaiting_turn.as_deref() == Some(message.id.as_str()) {
+                    c.remote_queue.awaiting_turn = None;
+                    c.remote_queue.awaiting_started = false;
+                }
                 if let Some(m) = c
                     .remote_queue
                     .messages
@@ -1209,12 +1426,17 @@ impl Claude {
                 {
                     // 版本恢复遇到原生草稿或无法确认输入画面时转为暂停，避免旧运行时或后台轮询把
                     // 同一条消息永久显示为 sending；执行中的版本错位仍保留 queued 以便自动等待。
+                    // 若原为直发引导（m.direct == true）降级为可见排队项，同步重置 m.steer = false，
+                    // 确保后续空闲自动续发时正常应用权限/模型且遵守 idle_only 约束。
                     m.state = if manual_version_recovery {
                         "paused".into()
                     } else {
                         "queued".into()
                     };
-                    m.direct = false;
+                    if m.direct {
+                        m.direct = false;
+                        m.steer = false;
+                    }
                     m.manual_paused = false;
                     m.reason = match manual_version_recovery {
                         true if result
@@ -1256,7 +1478,15 @@ impl Claude {
             } else if not_sent && remove_if_unsent {
                 // 明确未投递的新消息回到原输入框；已有待发消息的重试失败和送达未知仍保留原有核对机制。
                 c.remote_queue.messages.retain(|m| m.id != message.id);
-                c.remote_queue.awaiting_turn = None;
+                if c.remote_queue.awaiting_turn.as_deref() == Some(message.id.as_str()) {
+                    c.remote_queue.awaiting_turn = None;
+                }
+            } else if restricted_steer_reject {
+                // 架构收敛（OPT-003 方案 B / R3-3）：经由 RemoteQueue::rollback_restricted_steer 完整还原
+                // 目标项、兄弟项（含 reason）、编辑草稿 original 与队列门禁，绝不清空前序 awaiting_turn 或误暂停整队。
+                if let Some(rollback) = &steer_rollback {
+                    c.remote_queue.rollback_restricted_steer(rollback);
+                }
             } else if let Some(m) = c
                 .remote_queue
                 .messages
@@ -1278,7 +1508,8 @@ impl Claude {
                     c.remote_queue.awaiting_turn = None;
                 }
             }
-            if (message.compact || !remove_if_unsent) && result.is_err() {
+            if (message.compact || !remove_if_unsent) && result.is_err() && !restricted_steer_reject
+            {
                 // 队列消息投递失败或结果待核对时暂停整个队列，防止后续排队项跳过出错项继续发送。
                 c.remote_queue.pause();
             }
@@ -4420,5 +4651,220 @@ mod tests {
         assert_eq!(rq.messages[0].state, "paused");
         assert!(!rq.messages[0].manual_paused);
         assert_eq!(rq.messages[0].reason, "服务曾重启，队列已暂停，请核对后手动重试");
+    }
+
+    #[tokio::test]
+    async fn send_mode_steer_dispatches_directly_skips_model_change_and_falls_back_when_compacting() {
+        let (_directory, _auth_directory, service, c, auth, calls, _) = fixture().await;
+        // 1) 先放入一条普通排队消息并设原队列处于 paused + awaiting_turn，核对直发引导绝不篡改原队列状态
+        let queued = service.command("send", &payload(&c, "Q1"), &auth).await.unwrap();
+        assert_eq!(queued["deliveryState"], "queued");
+        {
+            let mut saved = service.saved.lock().await;
+            let conv = saved.conversations.get_mut(&c.id).unwrap();
+            conv.remote_queue.paused = true;
+            conv.remote_queue.awaiting_turn = Some("prev-turn-anchor".into());
+        }
+
+        // 2) 执行中带 sendMode: "steer" 与不同思考深度：直接发 shared_send(steer: true)，跳过 set_model，保留 Q1 与原队列门禁
+        let steer_payload = json!({
+            "threadId": c.id,
+            "prompt": "立即引导 Claude",
+            "clientUserMessageId": "S1",
+            "sendMode": "steer",
+            "model": "test-model",
+            "reasoningEffort": "max"
+        });
+        let steered = service.command("send", &steer_payload, &auth).await.unwrap();
+        assert_eq!(steered["deliveryState"], "accepted");
+        assert_eq!(steered["steered"], true);
+        let sent = calls.lock().await.clone();
+        assert_eq!(sent.len(), 1, "执行中引导只发 shared_send，不得额外调用 set_model/set_permission_mode");
+        assert_eq!(sent[0]["subtype"], "shared_send");
+        assert_eq!(sent[0]["client_id"], "S1");
+        assert_eq!(sent[0]["steer"], true);
+        let current = service.conversation(&c.id).await.unwrap();
+        assert!(current.remote_queue.paused, "执行中直发引导不得清零原队列 paused");
+        assert_eq!(
+            current.remote_queue.awaiting_turn.as_deref(),
+            Some("prev-turn-anchor"),
+            "执行中直发引导不得覆写或销毁原队列 awaiting_turn"
+        );
+        assert_eq!(current.remote_queue.messages[0].state, "queued", "不得篡改原排队项状态");
+        assert_eq!(
+            current
+                .remote_queue
+                .messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["Q1"],
+            "直发引导成功后应仅保留原远程排队项 Q1"
+        );
+        let queue_after = service.queue(&c.id).await.unwrap();
+        let items = queue_after["queuedMessages"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["remoteDeliveryState"], "accepted");
+        assert_eq!(items[1]["id"], "Q1");
+        assert_eq!(items[1]["remoteQueueSource"], "remote");
+
+        // 3) 压缩态下带 sendMode: "steer" 静默降级入队并附 steeringFallback
+        {
+            let mut saved = service.saved.lock().await;
+            saved
+                .conversations
+                .get_mut(&c.id)
+                .unwrap()
+                .native_control["compaction"] = json!({"state": "running"});
+        }
+        let fallback = service
+            .command(
+                "send",
+                &json!({
+                    "threadId": c.id,
+                    "prompt": "压缩期间引导降级",
+                    "clientUserMessageId": "S2",
+                    "sendMode": "steer"
+                }),
+                &auth,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback["deliveryState"], "queued");
+        assert_eq!(fallback["steeringFallback"], true);
+        assert!(fallback["steeringFallbackReason"].as_str().unwrap_or("").contains("压缩"));
+        assert_eq!(calls.lock().await.len(), 1, "压缩期降级入队不得立即调用 shared_send");
+
+        // 4) R3-1 回归：tempo != "blocked" 但 native_status["needs"] 为字符串（"input needed"）时，
+        // steerQueued 预检必须识别等待交互并返回 409，不进入 mark_steer / dispatch_remote。
+        {
+            let mut saved = service.saved.lock().await;
+            let conv = saved.conversations.get_mut(&c.id).unwrap();
+            conv.native_control["compaction"] = json!({"state": "idle"});
+            conv.native_status = json!({"tempo": "active", "state": "active", "needs": "input needed"});
+            assert!(conv.is_waiting_interaction(), "字符串 needs='input needed' 必须判定为等待交互");
+        }
+        let steer_err = service
+            .command("steerQueued", &json!({"threadId": c.id, "messageId": "Q1"}), &auth)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            steer_err.downcast_ref::<ApiError>().map(|e| e.code),
+            Some(409),
+            "needs 为字符串时 steerQueued 必须直接返回 409 拒绝"
+        );
+        assert_eq!(calls.lock().await.len(), 1, "409 预检拒绝不得发起 shared_send");
+    }
+
+    #[test]
+    fn restricted_steer_rollback_restores_siblings_reason_and_editing_originals() {
+        let mut queue = RemoteQueue {
+            paused: true,
+            awaiting_turn: Some("anchor-turn".into()),
+            awaiting_started: true,
+            ..Default::default()
+        };
+        let make_msg = |id: &str, state: &str, manual: bool, reason: &str| Message {
+            compact: false,
+            id: id.into(),
+            payload: json!({"prompt": id}),
+            created_at: 1,
+            device_id: "dev-a".into(),
+            key_id: "key-a".into(),
+            state: state.into(),
+            manual_paused: manual,
+            reason: reason.into(),
+            since: 10,
+            steer: false,
+            direct: false,
+            native_intent: None,
+            native_edit: None,
+            native_command_id: None,
+        };
+        queue.messages.push(make_msg("M-target", "queued", false, ""));
+        queue.messages.push(make_msg("M-manual", "paused", true, ""));
+        queue.messages.push(make_msg("M-queued", "queued", false, ""));
+        queue.edits.insert(
+            "edit-1".into(),
+            Edit {
+                state: "editing".into(),
+                original: make_msg("M-edit", "paused", true, ""),
+                result: Value::Null,
+                fingerprint: None,
+            },
+        );
+        let mut rollback = queue.snapshot_for_steer_rollback("M-target", Some(false)).unwrap();
+        // 模拟 dispatch_remote 准入修改 + freeze_other_queued_if_paused 冻结兄弟项与编辑草稿
+        queue.messages[0].state = "sending".into();
+        queue.messages[0].steer = true;
+        let (frozen_siblings, frozen_edits) = queue.freeze_other_queued_if_paused("M-target");
+        rollback.frozen_siblings = frozen_siblings;
+        rollback.frozen_edits = frozen_edits;
+        queue.paused = false;
+        queue.awaiting_turn = Some("M-target".into());
+        queue.awaiting_started = false;
+        assert_eq!(queue.messages[1].reason, "原队列已暂停，请手动重试");
+        assert_eq!(queue.edits["edit-1"].original.reason, "原队列已暂停，请手动重试");
+        assert!(!queue.edits["edit-1"].original.manual_paused);
+
+        // 1) 正常 409 受限拒发：完整无损事务回滚
+        queue.rollback_restricted_steer(&rollback);
+        assert!(queue.paused);
+        assert_eq!(queue.awaiting_turn.as_deref(), Some("anchor-turn"));
+        assert!(queue.awaiting_started);
+        assert_eq!(queue.messages[0].state, "queued");
+        assert!(!queue.messages[0].steer);
+        assert_eq!(queue.messages[1].state, "paused");
+        assert!(queue.messages[1].manual_paused);
+        assert_eq!(queue.messages[1].reason, "", "兄弟项 reason 不得残留系统冻结脏文案");
+        assert_eq!(queue.messages[2].state, "queued");
+        assert_eq!(queue.messages[2].reason, "");
+        assert_eq!(queue.edits["edit-1"].original.state, "paused");
+        assert!(queue.edits["edit-1"].original.manual_paused, "编辑中草稿 original 必须恢复手动暂停标记");
+        assert_eq!(queue.edits["edit-1"].original.reason, "", "编辑中草稿 original.reason 必须清零恢复");
+
+        // 2) 并发边界：.await 期间后台快照已结算清空 awaiting_turn 且触发真实轮次报错暂停时，
+        // rollback 不得解封新系统暂停、不得清空新错误原因、也不得复活旧 awaiting_turn。
+        queue.paused = false;
+        queue.awaiting_turn = Some("turn-0".into());
+        queue.awaiting_started = true;
+        queue.messages[0].steer = true; // 模拟此前 deferred 保留的 nextTurn 标记
+        let mut rb2 = queue.snapshot_for_steer_rollback("M-target", None).unwrap();
+        queue.messages[0].state = "sending".into();
+        let (fs2, fe2) = queue.freeze_other_queued_if_paused("M-target");
+        rb2.frozen_siblings = fs2;
+        rb2.frozen_edits = fe2;
+        queue.awaiting_turn = Some("M-target".into());
+        queue.awaiting_started = false;
+        // 模拟 .await 期间后台收到轮次失败：整队暂停、兄弟项标错、awaiting_turn 清空
+        queue.pause_with_reason("上一轮执行失败，已暂停队列");
+        queue.awaiting_turn = None;
+        queue.rollback_restricted_steer(&rb2);
+        assert!(queue.paused, "不得把 .await 期间新触发的系统暂停覆盖回 false");
+        assert!(queue.awaiting_turn.is_none(), "不得复活 .await 期间已被结算清空的旧 awaiting_turn");
+        assert_eq!(queue.messages[0].state, "paused", "新系统暂停下未发出目标项应随队保持 paused");
+        assert!(queue.messages[0].steer, "原已带有 deferred steer 标记的项不得被误清零");
+        assert_eq!(queue.messages[2].state, "paused", "不得解冻 .await 期间因轮次失败暂停的兄弟项");
+        assert_eq!(queue.messages[2].reason, "上一轮执行失败，已暂停队列");
+
+        // 3) 并发边界：.await 期间未触发暂停，但原轮次已完成结算清空 awaiting_turn，rollback 不得复活旧锚点
+        let mut q3 = RemoteQueue {
+            paused: false,
+            awaiting_turn: Some("turn-finished".into()),
+            awaiting_started: true,
+            ..Default::default()
+        };
+        q3.messages.push(make_msg("M-only", "queued", false, ""));
+        let rb3 = q3.snapshot_for_steer_rollback("M-only", Some(false)).unwrap();
+        q3.messages[0].state = "sending".into();
+        q3.messages[0].steer = true;
+        q3.awaiting_turn = Some("M-only".into());
+        q3.awaiting_started = false;
+        // .await 期间后台结算清空 awaiting_turn
+        q3.awaiting_turn = None;
+        q3.rollback_restricted_steer(&rb3);
+        assert!(q3.awaiting_turn.is_none(), "已结算清空的 awaiting_turn 不得被 rollback 复活");
+        assert_eq!(q3.messages[0].state, "queued");
+        assert!(!q3.messages[0].steer);
     }
 }

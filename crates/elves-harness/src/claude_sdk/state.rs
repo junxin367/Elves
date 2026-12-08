@@ -185,6 +185,11 @@ impl PeerState {
         self.compacting
     }
 
+    /// OPT-003：判断当前实时状态是否禁止运行中引导（压缩中或存在待处理审批/问答/计划阻塞态）。
+    pub(super) fn steer_restricted(&self) -> bool {
+        self.compacting || self.tempo == Tempo::Blocked || !self.requests.is_empty()
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.tempo != Tempo::Idle || self.compacting || !self.requests.is_empty()
     }
@@ -1312,5 +1317,32 @@ mod tests {
         state.record_sent("client-next");
         let snap_after_send = state.compose(&json!({"messages":[]}), &json!({}));
         assert!(snap_after_send.get("sdk_turn_error").is_none());
+    }
+
+    #[test]
+    fn steer_restricted_detects_compacting_and_blocked_or_pending_requests() {
+        let mut state = state();
+        state.set_alive(true, 1);
+        assert!(!state.steer_restricted());
+        state.observe_cli(
+            &json!({"type":"system","subtype":"session_state_changed","state":"running"}),
+            2,
+        );
+        assert!(!state.steer_restricted());
+        state.observe_cli(
+            &json!({"type":"system","subtype":"status","status":"compacting"}),
+            3,
+        );
+        assert!(state.steer_restricted());
+        state.observe_cli(
+            &json!({"type":"system","subtype":"status","status":null}),
+            4,
+        );
+        assert!(!state.steer_restricted());
+        state.observe_cli(
+            &json!({"type":"system","subtype":"session_state_changed","state":"requires_action"}),
+            5,
+        );
+        assert!(state.steer_restricted());
     }
 }

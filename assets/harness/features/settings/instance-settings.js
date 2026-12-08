@@ -22,8 +22,11 @@ import { privateInputScope } from "../session/capabilities.js";
 import { activeInstanceId, availableSessionInstances, sessionInstanceEnabled, sessionInstances } from "../session/instances.js";
 import { setInstanceDisplay } from "../session/instance-catalog.js";
 import { removeCachedModelCatalog } from "../session/thread-cache.js";
+import {
+  formatSendShortcutLabels, isMacShortcutPlatform, normalizeSendShortcut
+} from "../composer/composer-rules.js";
 import { invalidateModelSettings, setSelectedEffort } from "../composer/options-state.js";
-import { sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
+import { sharedSettingsState, sharedSettingsWritable, subscribeSharedSettings } from "./shared-state.js";
 import {
   abortInstanceSettingsRead, cachedInstanceSettings, hydratePersistedInstanceSettings,
   instanceSettingsIdentity, invalidateInstanceSettings, readInstanceSettings,
@@ -2214,18 +2217,51 @@ export function mountInstanceSettingsPage({ page, section: name, getSelectedInst
 }
 
 export function mountShortcuts(page) {
-  const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  const mac = isMacShortcutPlatform();
   const modifier = mac ? "⌘" : "Ctrl";
   const card = section(page, "会话编辑区");
-  // 用户要求只显示快捷键；列表逐项对应 shell.js 已有按键处理，不增加未实现的全局快捷键。
-  for (const [label, keys] of [
-    ["发送消息", `${modifier} + Enter`], ["换行", "Enter"],
-    ["撤销", `${modifier} + Z`], ["重做", `${modifier} + Y / ${modifier} + Shift + Z`],
-    ["选择命令或 Skill", "↑ / ↓"], ["确认命令或 Skill", "Enter / Tab"],
-    ["关闭菜单或设置", "Esc"]
+  // 用户要求只显示快捷键，且发送/换行两行随「常规 → 会话发送 → 发送快捷键」共享设置实时联动；
+  // 列表逐项对应输入区已有按键处理，不增加未实现的全局快捷键。
+  let sendKbd = null;
+  let newlineKbd = null;
+  for (const [label, keys, dynamicKind] of [
+    ["发送消息", `${modifier} + Enter`, "send"],
+    ["换行", "Enter", "newline"],
+    ["撤销", `${modifier} + Z`, ""],
+    ["重做", `${modifier} + Y / ${modifier} + Shift + Z`, ""],
+    ["选择命令或 Skill", "↑ / ↓", ""],
+    ["确认命令或 Skill", "Enter / Tab", ""],
+    ["关闭菜单或设置", "Esc", ""]
   ]) {
     const row = element("div", "appearance-field shortcut-setting-row");
-    row.append(element("span", "", label), element("kbd", "", keys)); card.append(row);
+    const kbd = element("kbd", "", keys);
+    if (dynamicKind) {
+      row.dataset.shortcutRow = dynamicKind;
+      if (dynamicKind === "send") sendKbd = kbd;
+      else if (dynamicKind === "newline") newlineKbd = kbd;
+    }
+    row.append(element("span", "", label), kbd);
+    card.append(row);
   }
+  const syncShortcutKeys = () => {
+    const labels = formatSendShortcutLabels(
+      normalizeSendShortcut(sharedSettingsState.settings?.sendShortcut),
+      { isMac: mac }
+    );
+    if (sendKbd) sendKbd.textContent = labels.sendKey;
+    if (newlineKbd) {
+      newlineKbd.textContent = labels.mode === "enter"
+        ? `${labels.newlineKey} / Shift + Enter`
+        : labels.newlineKey;
+    }
+  };
+  syncShortcutKeys();
+  const unsubscribe = subscribeSharedSettings(() => syncShortcutKeys());
   page.append(element("p", "appearance-hint", "编辑快捷键在输入框获得焦点时生效；命令菜单中的 Enter / Tab 用于选择当前项。"));
+  return {
+    sync: syncShortcutKeys,
+    dispose() {
+      unsubscribe();
+    }
+  };
 }

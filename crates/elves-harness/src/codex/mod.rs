@@ -1552,9 +1552,10 @@ impl CodexHarness {
             .queues
             .iter()
             .filter(|(_, q)| {
-                q.iter()
-                    .find(|m| m.state != "editing")
-                    .is_some_and(|m| m.state == "queued")
+                !store::has_unconfirmed_message(q)
+                    && q.iter()
+                        .find(|m| m.state != "editing")
+                        .is_some_and(|m| m.state == "queued")
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -1569,16 +1570,20 @@ impl CodexHarness {
                     !side.closed
                         && !side.expired
                         && !side.closing
+                        && !side.sent.values().any(|(_, result)| {
+                            crate::service_transport::is_unconfirmed_side_receipt(result)
+                        })
                         && side
                             .queue
                             .queue_gates
                             .get(*id)
                             .is_some_and(|gate| gate.phase == "ready")
                         && side.queue.queues.get(*id).is_some_and(|queue| {
-                            queue
-                                .iter()
-                                .find(|message| message.state != "editing")
-                                .is_some_and(|message| message.state == "queued")
+                            !store::has_unconfirmed_message(queue)
+                                && queue
+                                    .iter()
+                                    .find(|message| message.state != "editing")
+                                    .is_some_and(|message| message.state == "queued")
                         })
                 })
                 .map(|(id, _)| id.clone()),
@@ -1600,11 +1605,18 @@ impl CodexHarness {
             let side_message = {
                 let projection = self.projection.read().await;
                 projection.sides.threads.get(&id).and_then(|side| {
-                    side.queue
-                        .queues
-                        .get(&id)
-                        .and_then(|queue| queue.iter().find(|message| message.state != "editing"))
-                        .cloned()
+                    if side.sent.values().any(|(_, result)| {
+                        crate::service_transport::is_unconfirmed_side_receipt(result)
+                    }) {
+                        return None;
+                    }
+                    side.queue.queues.get(&id).and_then(|queue| {
+                        if store::has_unconfirmed_message(queue) {
+                            return None;
+                        }
+                        queue.iter().find(|message| message.state != "editing")
+                    })
+                    .cloned()
                 })
             };
             let message = if side_message.is_some() {
@@ -1616,7 +1628,12 @@ impl CodexHarness {
                     .data
                     .queues
                     .get(&id)
-                    .and_then(|q| q.iter().find(|m| m.state != "editing"))
+                    .and_then(|q| {
+                        if store::has_unconfirmed_message(q) {
+                            return None;
+                        }
+                        q.iter().find(|m| m.state != "editing")
+                    })
                     .cloned()
             };
             let Some(message) = message.filter(|q| q.state == "queued") else {
@@ -1726,13 +1743,14 @@ impl CodexHarness {
                         .is_some_and(|gate| gate.phase == "ready"),
                 "上一轮完成状态已变化，队列继续等待"
             );
-            let queued = data
-                .queues
-                .get_mut(id)
-                .and_then(|q| {
-                    q.iter_mut().find(|q| {
-                        q.id == message.id && (q.state == "queued" || manual && q.state == "paused")
-                    })
+            let queue = data.queues.get_mut(id).context("队列消息已变化")?;
+            if store::has_unconfirmed_message(queue) {
+                return Err(error(409, "请先核对尚未确认的消息"));
+            }
+            let queued = queue
+                .iter_mut()
+                .find(|q| {
+                    q.id == message.id && (q.state == "queued" || manual && q.state == "paused")
                 })
                 .context("队列消息已变化")?;
             queued.state = "sending".into();
@@ -1767,10 +1785,7 @@ impl CodexHarness {
                         .get_mut(id)
                         .and_then(|q| q.iter_mut().find(|q| q.id == message.id))
                     {
-                        queued.state = if error
-                            .downcast_ref::<ApiError>()
-                            .is_some_and(|error| !error.outcome_unknown)
-                        {
+                        queued.state = if crate::service_transport::is_confirmed_not_sent(error) {
                             "paused"
                         } else {
                             "unknown"

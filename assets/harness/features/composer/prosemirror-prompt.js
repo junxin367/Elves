@@ -957,6 +957,9 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
     onDocChanged: (info) => hooks.onDocChanged?.(info),
     onSelectionChanged: (info) => hooks.onSelectionChanged?.(info),
     onKeydown: (view, event) => hooks.onKeydown?.(view, event),
+    resolveEnterAction: (event) => typeof hooks.resolveEnterAction === "function"
+      ? hooks.resolveEnterAction(event)
+      : (event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey ? "newline" : "none"),
     onPaste: (view, event) => hooks.onPaste?.(view, event),
     onDrop: (view, event) => hooks.onDrop?.(view, event),
     onUndoAtEmptyHistory: () => hooks.onUndoAtEmptyHistory?.(),
@@ -1043,10 +1046,19 @@ export function mountProseMirrorPrompt(prompt, hooks = {}) {
         if (resolvedHooks.onKeydown(activeView, event) === true) {
           return true;
         }
-        if (event.key === "Enter" && !event.ctrlKey && !event.metaKey) {
-          event.preventDefault();
-          splitBlock(activeView.state, tr => activeView.dispatch(closeHistory(tr).scrollIntoView()));
-          return true;
+        if (event.key === "Enter") {
+          // 用户拍板（OPT-010，2026-12-08）：按当前发送快捷键策略统一路由换行（含 Enter 模式下 Ctrl/⌘ + Enter 与 Shift + Enter 换行），
+          // 防止 ProseMirror 原本写死的 !ctrlKey && !metaKey 导致 Enter 发送模式下 Ctrl + Enter 无法换行。
+          const enterAction = resolvedHooks.resolveEnterAction(event);
+          if (enterAction === "newline") {
+            event.preventDefault();
+            splitBlock(activeView.state, tr => activeView.dispatch(closeHistory(tr).scrollIntoView()));
+            return true;
+          }
+          if (enterAction === "send" || enterAction === "ignore") {
+            event.preventDefault();
+            return true;
+          }
         }
         return false;
       },

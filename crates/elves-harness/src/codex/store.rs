@@ -419,6 +419,17 @@ impl Data {
     }
 }
 
+/// OPT-003：检查队列中是否存在尚未确认送达结果的排队项或隐藏直发保护项，
+/// 未确认前严禁自动续发或手动引导后续排队消息，避免破坏顺序语义。
+pub(super) fn has_unconfirmed_message(queue: &[Queued]) -> bool {
+    queue.iter().any(|message| {
+        matches!(
+            message.state.as_str(),
+            "sending" | "unknown" | "direct-sending" | "direct-unknown"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
