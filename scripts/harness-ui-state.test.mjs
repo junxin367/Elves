@@ -35878,7 +35878,7 @@ test("侧栏点击防丢与去重：复用按钮真实 DOM 事件仅触发一次
   }
 });
 
-test("常规设置「快速切换保留会话数」：默认 4 个、1～20 钳位、仅本端持久化且恢复默认外观不重置", async () => {
+test("常规设置「会话缓存数」：默认 4 个、1～20 钳位、仅本端持久化且恢复默认外观不重置", async () => {
   const loaded = await loadHarnessAppSource();
   const disk = storage();
   const themeCtx = rawVm.createContext({
@@ -35911,9 +35911,11 @@ test("常规设置「快速切换保留会话数」：默认 4 个、1～20 钳�
   // 校验常规设置 DOM 与事件契约：位于常规页“会话显示”分组、带单位“个”、恢复默认外观不重置且调整立即修剪状态池
   const dialogJs = await readFile(new URL("../assets/harness/features/appearance/dialog.js", import.meta.url), "utf8");
   assert.match(dialogJs, /id="appearance-live-thread-limit"/);
-  assert.match(dialogJs, /快速切换保留会话数/);
+  assert.match(dialogJs, /<span>会话缓存数<\/span>/);
+  assert.match(dialogJs, /aria-label="会话缓存数"/);
+  assert.match(dialogJs, /内存中保留最近打开的空闲会话，切回直接显示并后台同步；执行中始终保留。/);
   assert.match(dialogJs, /pruneLiveThreadStores\(privateInputScope\(session\), readMainSessionState\(\)\.selectedId\)/);
-  assert.match(dialogJs, /["']liveThreadCacheLimit["']/, "恢复默认外观保留列表应包含常规设置中的快速切换保留会话数");
+  assert.match(dialogJs, /["']liveThreadCacheLimit["']/, "恢复默认外观保留列表应包含常规设置中的会话缓存数");
 });
 
 test("多会话实时状态池（live-store + live-ingest）：后台三端事件纯数据同步、执行中永不淘汰、精确空闲 LRU、事件隔离与抗盲区指纹", async () => {

@@ -227,7 +227,7 @@ export const backgroundOpacityMin = 1, backgroundOpacityMax = 100;
 export const backgroundOpacityDefault = 5;
 // 用户要求文件阅读字号统一控制变更预览和文件查看，范围 6～14px、默认 12px、步长 1px；文件列表继续使用原字号。
 export const fileReadingFontMin = 6, fileReadingFontMax = 14, fileReadingFontDefault = 12;
-// 用户要求在常规设置中提供快速切换保留会话数，默认 4 个（范围 1～20 个），仅保存于当前客户端；执行中会话始终保留不淘汰。
+// 用户要求在常规设置中提供“会话缓存数”，默认 4 个（范围 1～20 个），仅保存于当前客户端；执行中会话始终保留不淘汰。
 export const liveThreadCacheMin = 1, liveThreadCacheMax = 20, liveThreadCacheDefault = 4;
 // 用户要求光照阈值范围为 5～40 lux、默认 10 lux、步长 1 lux；存储校验和滑块共用此范围，已保存的有效选择继续保留。
 export const automaticThemeLightLuxMin = 5, automaticThemeLightLuxMax = 40, automaticThemeLightLuxDefault = 10;
