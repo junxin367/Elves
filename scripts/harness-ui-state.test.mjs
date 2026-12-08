@@ -55399,6 +55399,21 @@ test("Android 主程序系统栏 v2 协议支持背景图与透明度顶底亮�
     "内置浏览器须保持原有实色状态栏，不接入全屏透明背景图");
 });
 
+test("Android 内置浏览器手势返回与系统返回键直接退出返回主会话且不触发网页后退", async () => {
+  const browserActivity = await readFile(
+    new URL("../apps/elves-android/app/src/main/java/com/junxin367/elves/BrowserActivity.java", import.meta.url),
+    "utf8"
+  );
+  assert.match(browserActivity, /backCallback = this::exitToMainSession;/,
+    "API 33+ 手势返回回调须直接调用 exitToMainSession 退出浏览器返回主会话");
+  assert.match(browserActivity, /private void exitToMainSession\(\)\s*\{\s*hideKeyboard\(\);\s*finish\(\);\s*\}/,
+    "exitToMainSession 须收起键盘并 finish()，不得触发网页 goBack()");
+  assert.match(browserActivity, /public void onBackPressed\(\)\s*\{\s*exitToMainSession\(\);\s*\}/,
+    "API < 33 系统返回键须调用 exitToMainSession() 退出浏览器返回主会话");
+  assert.doesNotMatch(browserActivity, /dispatchKeyEvent\(KeyEvent event\)/,
+    "不得在 dispatchKeyEvent 中吞掉 KEYCODE_BACK 导致旧版系统无法退出返回主会话");
+});
+
 test("Harness 品牌 Logo 固定使用深色主版 elves-logo.svg，不随主题切换", async () => {
   const { productLogoSrc } = await import("../assets/harness/ui/icons.js");
   assert.equal(productLogoSrc("light"), "/icons/elves-logo.svg");

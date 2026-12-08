@@ -192,11 +192,10 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             "phase", "create", "sdk", Build.VERSION.SDK_INT));
         buildLayout();
         applySystemBars(surface);
-        // 用户明确要求：内置浏览器的返回必须通过点击界面按钮触发，避免手机侧滑返回手势或系统返回键误触发后退或退出。
-        // API 33+ 必须注册空的 OnBackInvokedCallback 消费系统返回手势（不可省略注册，否则系统会直接 finish()）；
-        // API < 33 通过 onBackPressed() 与 dispatchKeyEvent() 拦截 KEYCODE_BACK。
+        // 用户明确要求：手机侧滑返回手势或系统返回键不触发浏览器网页后退，而是直接退出内置浏览器返回主会话；
+        // 网页后退/前进仍由底部界面按钮触发。API 33+ 经 OnBackInvokedCallback、API < 33 经 onBackPressed() 统一执行退出。
         if (Build.VERSION.SDK_INT >= 33) {
-            backCallback = () -> { /* 仅允许点击界面按钮执行返回，屏蔽系统返回手势。 */ };
+            backCallback = this::exitToMainSession;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
         }
@@ -2642,17 +2641,15 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         super.onDestroy();
     }
 
-    // 用户明确要求：内置浏览器的返回必须点击界面按钮触发，禁止手机侧滑返回手势或系统返回键触发网页后退、关闭二级页或退出浏览器。
-    @SuppressWarnings("deprecation")
-    @Override public void onBackPressed() {
-        // 刻意不调用 super.onBackPressed()，屏蔽系统返回手势/返回键。
+    // 用户明确要求：系统返回手势与返回键不回退浏览器上一页，而是直接退出内置浏览器返回主会话。
+    private void exitToMainSession() {
+        hideKeyboard();
+        finish();
     }
 
-    @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-            return true;
-        }
-        return super.dispatchKeyEvent(event);
+    @SuppressWarnings("deprecation")
+    @Override public void onBackPressed() {
+        exitToMainSession();
     }
 
     @SuppressWarnings("deprecation")
