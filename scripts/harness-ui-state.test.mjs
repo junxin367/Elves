@@ -14387,6 +14387,25 @@ test("技能读取行（renderSkillReadItem）读取中与终态共用 skillCard
   assert.equal(doneNode.lastChild.textContent, "已读取 fai-ops 技能");
 });
 
+test("主壳与工作区在 overflow:clip 下必须锁定单行网格高度与 min-height:0，防止撑破视口顶出输入框与设置按钮", async () => {
+  const styleCss = await readFile(new URL("../assets/harness/style.css", import.meta.url), "utf8");
+  assert.match(
+    styleCss,
+    /\.remote-shell\{[^}]*display:grid;[^}]*grid-template-rows:minmax\(0,1fr\);[^}]*height:100dvh;/,
+    ".remote-shell 必须声明 grid-template-rows:minmax(0,1fr) 约束主导航与工作区行高"
+  );
+  assert.match(
+    styleCss,
+    /\.remote-shell>\.workspace\{[^}]*height:100%;[^}]*min-height:0/,
+    ".remote-shell>.workspace 必须声明 min-height:0 防止 overflow:clip 退化为内容最小高度"
+  );
+  assert.match(
+    styleCss,
+    /\.workspace\{[^}]*display:grid;[^}]*grid-template-rows:minmax\(0,1fr\);[^}]*height:100dvh;[^}]*min-height:0;[^}]*overflow:hidden;overflow:clip/,
+    ".workspace 在启用 overflow:clip 时必须同时锁定 grid-template-rows:minmax(0,1fr) 与 min-height:0"
+  );
+});
+
 test("会话列表定时时钟位于未读之后，保留更高状态并随摘要清除", () => {
   const h = recentSidebarHarness(), item = h.regular;
   item.scheduledMessageSummary = { count: 2, nextSendAtMs: Date.now() + 60_000 };
