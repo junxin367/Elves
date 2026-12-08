@@ -68,7 +68,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
     private static final int MAX_CLIPBOARD_CHARS = 131_072;
 
     private int background, foreground, muted, line, surface, accent;
-    private int cardColor, softFillColor, accentTextColor, accentSoftColor, okFg, okBg, errFg, errBg, errSolid, errBoxBg, errBoxLine, neutralBg;
+    private int cardColor, accentTextColor, accentSoftColor, okFg, okBg, errFg, errBg, errSolid, errBoxBg, errBoxLine, neutralBg;
     private float fontSize;
 
     private FrameLayout rootHost;
@@ -208,7 +208,6 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         if (dark && colorDistance(cardColor, surface) < 8) {
             cardColor = mixRgb(surface, Color.WHITE, 0.07f);
         }
-        softFillColor = dark ? mixRgb(cardColor, Color.WHITE, 0.06f) : mixRgb(cardColor, Color.BLACK, 0.045f);
         accentTextColor = readableAccentText(accent, background, dark);
         accentSoftColor = accentWithAlpha(dark ? 48 : 26);
         okFg = dark ? Color.rgb(80, 210, 140) : Color.rgb(21, 128, 61);
@@ -1567,21 +1566,16 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         chrome.setBackgroundColor(surface);
         chrome.addView(divider(), new LinearLayout.LayoutParams(-1, dp(1)));
 
-        // 用户确认的网页态单行底栏（方案 A，约 54dp 高）：
-        // 左侧 40dp 胶囊内分段「返回会话」与右侧 38dp「更多」宽度近似对称，中间地址胶囊含刷新/停止，网络诊断收进更多抽屉并聚合报错角标。
+        // 用户确认的网页态单行底栏（方案 3，约 54dp 高）：
+        // 左右均为 40×40dp 无底框对称轻按钮（左侧「会话」固定一键退出回 Elves 会话，右侧「更多」聚合网络诊断报错红点角标），
+        // 中间为独立全宽地址胶囊（含通道/本地预览图标、地址文本与刷新/停止），确保左右视觉宽度完全一致。
         webBottomBar = row();
-        webBottomBar.setPadding(dp(8), dp(8), dp(8), dp(6));
+        webBottomBar.setPadding(dp(6), dp(8), dp(6), dp(6));
 
-        LinearLayout splitCapsule = row();
-        splitCapsule.setBackground(rounded(cardColor, Color.TRANSPARENT, 20));
-        // 在子 View 之上绘制 1dp 描边，避免左侧不透明分段背景盖住外层圆角左/上/下边框。
-        splitCapsule.setForeground(roundedStroke(Color.TRANSPARENT, line, 20, 1f));
-        splitCapsule.setClipToOutline(true);
-
-        // 胶囊左侧 40dp 分段「返回会话」按钮（固定一键退出回 Elves 会话，系统返回键负责网页后退）
+        // 左侧 40×40dp 无底框「会话」按钮（固定一键退出回 Elves 会话，系统返回键负责网页后退）
         LinearLayout exitSessionBtn = column();
         exitSessionBtn.setGravity(Gravity.CENTER);
-        exitSessionBtn.setBackground(rippleRounded(softFillColor, Color.TRANSPARENT, 0));
+        exitSessionBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 20));
         exitSessionBtn.setContentDescription("返回 Elves 会话");
         exitSessionBtn.addView(tintedIcon(R.drawable.browser_chat_back, foreground), new LinearLayout.LayoutParams(dp(16), dp(16)));
         TextView exitLabel = text("会话", 9f, muted);
@@ -1589,20 +1583,19 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         exitLabel.setIncludeFontPadding(false);
         exitLabel.setSingleLine(true);
         LinearLayout.LayoutParams exitLblLp = new LinearLayout.LayoutParams(-2, -2);
-        exitLblLp.topMargin = dp(1);
+        exitLblLp.topMargin = dp(2);
         exitSessionBtn.addView(exitLabel, exitLblLp);
         exitSessionBtn.setOnClickListener(v -> {
             haptics.perform(v, "haptic-click");
             exitToMainSession();
         });
-        splitCapsule.addView(exitSessionBtn, new LinearLayout.LayoutParams(dp(40), -1));
-        splitCapsule.addView(divider(), new LinearLayout.LayoutParams(dp(1), -1));
+        webBottomBar.addView(exitSessionBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
 
-        // 胶囊右侧地址区（通道/本地预览图标 + 地址文本 + 刷新/停止）
-        LinearLayout urlInner = row();
-        urlInner.setPadding(dp(10), 0, dp(4), 0);
-        urlInner.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 0));
-        urlInner.setOnClickListener(v -> {
+        // 中间独立地址胶囊（通道/本地预览图标 + 地址文本 + 刷新/停止）
+        LinearLayout urlPill = row();
+        urlPill.setPadding(dp(11), 0, dp(4), 0);
+        urlPill.setBackground(rippleRounded(cardColor, line, 20));
+        urlPill.setOnClickListener(v -> {
             if (!ready || session == null) return;
             haptics.perform(v, "haptic-click");
             String localFile = workspaceDisplay(session.url);
@@ -1610,7 +1603,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         });
 
         pillLeadIcon = tintedIcon(R.drawable.browser_network, okFg);
-        urlInner.addView(pillLeadIcon, new LinearLayout.LayoutParams(dp(15), dp(15)));
+        urlPill.addView(pillLeadIcon, new LinearLayout.LayoutParams(dp(15), dp(15)));
 
         pillAddressText = text("", fontSize * 0.90f, foreground);
         pillAddressText.setSingleLine(true);
@@ -1618,27 +1611,38 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
         LinearLayout.LayoutParams ptLp = new LinearLayout.LayoutParams(0, -2, 1);
         ptLp.leftMargin = dp(7);
         ptLp.rightMargin = dp(4);
-        urlInner.addView(pillAddressText, ptLp);
+        urlPill.addView(pillAddressText, ptLp);
 
         pillReloadButton = pillSmallIconButton(R.drawable.browser_reload, "刷新网页", () -> {
             if (!ready || session == null) return;
             if (session.progress < 100) session.stopLoading();
             else session.reload();
         });
-        urlInner.addView(pillReloadButton, new LinearLayout.LayoutParams(dp(32), dp(32)));
+        urlPill.addView(pillReloadButton, new LinearLayout.LayoutParams(dp(32), dp(32)));
 
-        splitCapsule.addView(urlInner, new LinearLayout.LayoutParams(0, -1, 1));
-        webBottomBar.addView(splitCapsule, new LinearLayout.LayoutParams(0, dp(40), 1));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(0, dp(40), 1);
+        pillLp.leftMargin = dp(4);
+        pillLp.rightMargin = dp(4);
+        webBottomBar.addView(urlPill, pillLp);
 
-        // 右侧 38dp「更多」按钮（含网络诊断聚合报错红点角标）
+        // 右侧 40×40dp 无底框「更多」按钮（与左侧「会话」完全对称，右上角聚合网络诊断报错红点角标）
         webMoreBtn = new FrameLayout(this);
-        webMoreBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 19));
+        webMoreBtn.setBackground(rippleRounded(Color.TRANSPARENT, Color.TRANSPARENT, 20));
         webMoreBtn.setContentDescription("打开浏览器工具菜单");
-        webMoreBtn.addView(tintedIcon(R.drawable.browser_more, foreground),
-            new FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER));
+        LinearLayout moreInner = column();
+        moreInner.setGravity(Gravity.CENTER);
+        moreInner.addView(tintedIcon(R.drawable.browser_more, foreground), new LinearLayout.LayoutParams(dp(18), dp(16)));
+        TextView moreLabel = text("更多", 9f, muted);
+        moreLabel.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9f);
+        moreLabel.setIncludeFontPadding(false);
+        moreLabel.setSingleLine(true);
+        LinearLayout.LayoutParams moreLblLp = new LinearLayout.LayoutParams(-2, -2);
+        moreLblLp.topMargin = dp(2);
+        moreInner.addView(moreLabel, moreLblLp);
+        webMoreBtn.addView(moreInner, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         webMoreBadge = createErrorBadgeView();
         FrameLayout.LayoutParams moreBadgeLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        moreBadgeLp.topMargin = dp(3);
+        moreBadgeLp.topMargin = dp(2);
         moreBadgeLp.rightMargin = dp(2);
         webMoreBtn.addView(webMoreBadge, moreBadgeLp);
         webMoreBtn.setOnClickListener(v -> {
@@ -1646,9 +1650,7 @@ public final class BrowserActivity extends Activity implements BrowserSession.Li
             haptics.perform(v, "haptic-click");
             applyUiTransition(uiState.openBottomSheet());
         });
-        LinearLayout.LayoutParams moreBtnLp = new LinearLayout.LayoutParams(dp(38), dp(40));
-        moreBtnLp.leftMargin = dp(6);
-        webBottomBar.addView(webMoreBtn, moreBtnLp);
+        webBottomBar.addView(webMoreBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
         chrome.addView(webBottomBar, new LinearLayout.LayoutParams(-1, -2));
 
         // 用户要求：首页底部改为 3 等分（首页 / 书签 / 更多），书签留在底部，网络诊断与设置收进「更多」抽屉并保留红点角标。
