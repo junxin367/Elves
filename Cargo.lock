@@ -1406,6 +1406,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "elves-unpack"
+version = "0.1.1"
+dependencies = [
+ "ruzstd",
+ "sha2",
+]
+
+[[package]]
 name = "embed-resource"
 version = "3.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

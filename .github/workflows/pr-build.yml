@@ -128,20 +128,19 @@ jobs:
         run: node --test scripts/harness-e2e-evidence.test.mjs scripts/harness-e2e-environment.test.mjs scripts/harness-e2e-receipt-driver.test.mjs scripts/harness-ui-state.test.mjs scripts/workspace-tabs.test.mjs scripts/harness-undeclared-names.test.mjs scripts/windows-remote-titlebar.test.mjs scripts/windows-remote-cache.test.mjs scripts/session-model.test.mjs scripts/selected-thread-reconcile.test.mjs scripts/conversation-pane.test.mjs scripts/conversation-pane-dom.test.mjs scripts/conversation-pane-parity.test.mjs scripts/hidden-process.test.mjs
 
       - name: Build release binaries
-        # 用户要求统一客户端入口，安装包仅交付内置 Harness 的 Elves 客户端。
-        run: cargo build --release -p elves --bin elves
+        # Harness 与独立代理管理器分别构建，elves-unpack 仅用于安装阶段解压载荷；不再生成或上传便携版。
+        run: cargo build --locked --release -p elves --bin elves -p elves-manager --bin elves-manager -p elves-unpack --bin elves-unpack
 
       - name: Stage Windows app files
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/windows/app | Out-Null
           Copy-Item target/release/elves.exe dist/windows/app/
+          Copy-Item target/release/elves-manager.exe dist/windows/app/
+          Copy-Item target/release/elves-unpack.exe dist/windows/app/
           node scripts/verify-tool-runtime.mjs . --embedded target/release/elves.exe
           node scripts/verify-windows-build-inputs.mjs . target/release
-
-      - name: Stage portable Elves client
-        shell: pwsh
-        run: .\scripts\build-windows-client.ps1 -Version "${{ env.ARTIFACT_VERSION }}" -Profile release -SkipBuild
+          node scripts/pack-installer-payload.mjs dist/windows/app
 
       - name: Build Windows installer
         shell: pwsh
@@ -159,7 +158,9 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: elves-windows-binaries
-          path: dist/windows/app/*
+          path: |
+            dist/windows/app/elves.exe
+            dist/windows/app/elves-manager.exe
           if-no-files-found: error
 
       - name: Upload Windows installer
@@ -167,13 +168,6 @@ jobs:
         with:
           name: elves-windows-installer
           path: dist/windows/*-windows-x64-setup.exe
-          if-no-files-found: error
-
-      - name: Upload portable Elves client
-        uses: actions/upload-artifact@v6
-        with:
-          name: elves-windows-client
-          path: dist/windows/Elves-*-windows-x64.exe
           if-no-files-found: error
 
   # 用户要求本机（Rust）与 WSL（Python）两套永久删除实现对同一目录给出相同的计划：

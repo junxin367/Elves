@@ -5,6 +5,7 @@ members = [
   "crates/elves-core",
   "crates/elves-data",
   "crates/elves-harness",
+  "crates/elves-unpack",
   "apps/elves/src-tauri",
   "apps/elves-manager/src-tauri",
 ]

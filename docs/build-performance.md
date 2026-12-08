@@ -8,8 +8,8 @@
 
 - Windows MSVC 目标在 `.cargo/config.toml` 中启用工具链内置的 `rust-lld`（`lld-link` 模式）替代默认 `link.exe`，缩短百兆级可执行文件链接耗时。
 - 正式 `release` 保持第三方核心依赖默认 `opt-level=3`，将 6 个工作区业务 crate（`elves-assets`、`elves-core`、`elves-data`、`elves-harness`、`elves`、`elves-manager`）设为 `opt-level=2`，同时开启增量编译、64 个代码生成单元与 `strip="symbols"`，兼顾 LLVM 编译速度与 NSIS 压缩输入体积；`release-fast` 再将工作区 crate 的 `opt-level` 调整为 `1`，并使用 256 个代码生成单元，适合本机快速验收。第三方构建脚本与过程宏沿用各 profile 的原配置，不通过 `package."*"` 覆盖改变其优化参数。
-- 安装包脚本 `scripts/build-windows-installer.ps1` 在单次 `cargo build` 中并行编译 `elves` 与 `elves-manager`（统一 feature 解析，避免重复编译公共依赖）；源产物完成完整内嵌资源与工具字节校验后，复制阶段改用 SHA-256 逐字节核对，避免重复全量扫描。
-- 安装包默认使用固实 LZMA，并在 `Elves.nsi` 中仅内嵌一份 `elves.exe`（安装阶段在 `$PLUGINSDIR` 复制生成临时 `elves-shutdown-helper.exe`，避免固实压缩重复处理两份主程序）；`-FastCompression` 只将本地包改用 zlib，不改变客户端编译 profile、安装文件或运行时行为，适合本地反复验收，正式发布仍使用默认压缩。
+- 安装包脚本 `scripts/build-windows-installer.ps1` 在单次 `cargo build` 中并行编译 `elves`、`elves-manager` 与轻量纯 Rust 解压器 `elves-unpack`（统一 feature 解析，避免重复编译公共依赖）；源产物完成完整内嵌资源与工具字节校验后，复制阶段改用 SHA-256 逐字节核对，不再生成或向 GitHub 发布便携版副本。
+- 安装包载荷由 `scripts/pack-installer-payload.mjs` 使用 Node 22 内置多线程 zstd 预压为 `dist/windows/app/elves-payload.zst`（正式默认 L9+LDM 128 MiB 窗口，`-FastCompression` 走 L3），`Elves.nsi` 层设置 `SetCompress off` 消除单线程 LZMA 近 5 分钟瓶颈；安装阶段由释放到 `$PLUGINSDIR` 的 `elves-unpack.exe` 流式解压并逐文件校验 SHA-256，解压后再复制生成临时 `elves-shutdown-helper.exe`（`elves-unpack.exe` 与 `elves-payload.zst` 均不安装到 `$INSTDIR`）。
 - 网页只在不依赖业务代码的 `elves-assets` 中内嵌一次，Harness 和客户端共用资源表。资源通过非内联函数访问，减少网页字节变化向大型业务 crate 的编译传播。
 - 资源构建脚本在运行时读取当前包目录，并使用相对路径监视资源变化；生成的资源表内容不变时不重写文件。网页仍全部内嵌，不增加运行时文件依赖。
 - JS 语法和导出链接检查共用一个 Node 子进程，源码通过标准输入传递；继续检查分层、循环依赖、预加载及各端扫描规则，且不执行页面代码。

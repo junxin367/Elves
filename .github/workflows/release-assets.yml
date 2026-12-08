@@ -96,8 +96,8 @@ jobs:
         run: npm run check && npm run build:manager
 
       - name: Build binaries
-        # Harness 与独立代理管理器分别构建；不恢复 Codex App 注入、launcher 或任务看板。
-        run: cargo build --release -p elves --bin elves -p elves-manager --bin elves-manager
+        # Harness 与独立代理管理器分别构建，elves-unpack 仅用于安装阶段解压载荷；不恢复 Codex App 注入、launcher 或任务看板。
+        run: cargo build --locked --release -p elves --bin elves -p elves-manager --bin elves-manager -p elves-unpack --bin elves-unpack
 
       - name: Stage Windows app files
         shell: pwsh
@@ -105,14 +105,10 @@ jobs:
           New-Item -ItemType Directory -Force dist/windows/app | Out-Null
           Copy-Item target/release/elves.exe dist/windows/app/
           Copy-Item target/release/elves-manager.exe dist/windows/app/
+          Copy-Item target/release/elves-unpack.exe dist/windows/app/
           node scripts/verify-tool-runtime.mjs . --embedded target/release/elves.exe
           node scripts/verify-windows-build-inputs.mjs . target/release
-
-      - name: Stage portable Elves client
-        shell: pwsh
-        run: |
-          $version = "${{ needs.ensure-release.outputs.tag }}".TrimStart("v", "V")
-          .\scripts\build-windows-client.ps1 -Version $version -Profile release -SkipBuild
+          node scripts/pack-installer-payload.mjs dist/windows/app
 
       - name: Build Windows installer
         shell: pwsh
@@ -126,16 +122,17 @@ jobs:
           & $makensis "/INPUTCHARSET" "UTF8" "/DVERSION=$version" Elves.nsi
           Pop-Location
 
-      - name: Upload Windows installer and Elves client
+      - name: Upload Windows installer
+        # 用户要求去除便携版本，GitHub Release 仅上传 Windows 安装包，不上传独立便携 EXE。
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.ensure-release.outputs.tag }}
         shell: pwsh
         run: |
-          $files = Get-ChildItem -LiteralPath dist/windows -Filter *.exe
+          $files = Get-ChildItem -LiteralPath dist/windows -Filter *-windows-x64-setup.exe
           if (-not $files) {
-            throw "No Windows executables found in dist/windows"
+            throw "No Windows installer found in dist/windows"
           }
           gh release upload $env:TAG @($files.FullName) --clobber --repo $env:REPO
 

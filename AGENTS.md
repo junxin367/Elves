@@ -72,7 +72,7 @@
 - 本地代理由当前已启用供应商的开关控制；开关已开启时可随 Elves / Harness 启动，也可由独立代理管理器启动 `--proxy-service`，不能依赖远程会话或管理器窗口已开启。
 - 项目不再提供 Codex App 注入。禁止恢复 launcher、CDP、renderer 脚本、桌面桥接或其功能开关；允许通过独立原生 CLI / app-server 执行、只读解析项目元数据和检查会话占用。
 - 产品名、Android `applicationId`（`com.junxin367.elves`）、协议字段、设备 Cookie（`elves_device`）、本地存储键及环境变量统一使用 `Elves` / `elves_*` / `ELVES_*` 命名，不保留旧品牌兼容字段；仅保留既有正式 Android 签名证书与历史发布/验收记录。升级清理旧程序和快捷方式，保留设置、历史、授权和缓存。
-- Windows 产物为 `target/release/elves.exe`、`target/release/elves-manager.exe`、`dist/windows/app/` 下的两个程序、`dist/windows/Elves-<version>-windows-x64-setup.exe` 和 Elves 客户端便携副本。
+- Windows 产物为 `target/release/elves.exe`、`target/release/elves-manager.exe`、`dist/windows/app/` 下的安装输入与 `dist/windows/Elves-<version>-windows-x64-setup.exe`（不再生成或向 GitHub 发布便携版客户端）。
 - 历史发布与验收记录按当时事实保留，不批量重写历史。
 
 ## 产品行为约束
@@ -156,9 +156,9 @@ Harness 与工作区资源内嵌于 Elves 客户端，代理管理器单独编�
 该脚本必须完整生成：
 
 - `target/release/elves.exe`
-- `dist/windows/app/elves.exe`
-- `dist/windows/Elves-<version>-windows-x64-setup.exe`（`<version>` 取自根 `Cargo.toml` 的 `workspace.package.version`）
-- `dist/windows/Elves-<version>-windows-x64.exe`（另行提供的便携客户端）
+- `target/release/elves-manager.exe`
+- `dist/windows/app/elves.exe`、`dist/windows/app/elves-manager.exe` 及打包载荷
+- `dist/windows/Elves-<version>-windows-x64-setup.exe`（`<version>` 取自根 `Cargo.toml` 的 `workspace.package.version`；不再生成或发布便携版客户端）
 
 安装包只安装 `elves.exe`（另含卸载程序），不打包 launcher、管理器或独立工具 EXE。后台与固定工具内嵌客户端，工具按需释放到用户状态目录。桌面和开始菜单只创建“Elves”程序快捷方式；完成页运行选项指向该客户端。升级清理旧程序及旧快捷方式，卸载保留设置、密钥、授权和登录缓存。
 
@@ -166,7 +166,7 @@ Harness 与工作区资源内嵌于 Elves 客户端，代理管理器单独编�
 
 ### Elves Windows 客户端
 
-- 用户只要求编译 Elves 客户端时，执行 `.\scripts\build-windows-client.ps1`，只生成独立 EXE 和对应构建信息，不附带管理器或 Android 构建。
+- 用户只要求编译 Elves 客户端时，执行 `.\scripts\build-windows-client.ps1`，只编译 `target/<profile>/elves.exe` 并核对 PE 头，不再生成便携版副本，不附带管理器或 Android 构建。
 - 客户端使用独立窗口配置和 WebView2 缓存；启动自动准备本机 Harness，原生写入仅用于本机的 HttpOnly Cookie 后打开工作区，不出现远程连接或密钥输入。
 - 本机授权失效时通过受限原生命令恢复，仅保留本机会话页来源及服务端确认的回环地址；不得索取远程密码、清理草稿及待确认回执或重发写操作。历史远程登录标记不能阻止独立客户端启动，多窗口复用仍有效的本机凭据。
 - 独立程序最顶部使用 Rust / Win32 实现的原生应用顶栏，显示程序标题，固定为 36 个逻辑像素，随 DPI 缩放。背景、文字和分隔线逐帧跟随会话页实际配色及渐变，不在原生端另启一套动画。文件、帮助菜单及按需 AI 远程调试顶栏状态统一遵循 [Elves 原生文件与帮助菜单](docs/product-standards/core/product-behavior.md#elves-原生文件与帮助菜单)（不提供更新入口）。保留窗口拖动、缩放、最小化、最大化及还原，主窗口关闭收进托盘，独立会话窗口关闭自身，再次启动唤回原窗口。不恢复“连接”“窗口”菜单栏，刷新及退出保留在托盘，不提供连接设置。

@@ -17,12 +17,10 @@ InstallDirRegKey HKCU "Software\Elves" "InstallDir"
 ; 经由当前用户 %TEMP% 下的临时 INI 上下文透传 ELVES_USER_PROFILE / ELVES_USER_LOCALAPPDATA（及已有自定义 ELVES_STATE_DIR）
 ; 与快捷方式目录，同时透传 /S、/D= 或 _?= 及真实退出码，避免异账户 UAC 读错用户目录或触发 state_dir_redirected。
 RequestExecutionLevel user
-!ifdef FAST_COMPRESSION
-; 快速本地包使用 zlib，减少重复打包等待；正式包仍使用固实 LZMA 以保持较小体积。
-SetCompressor zlib
-!else
-SetCompressor /SOLID lzma
-!endif
+; 用户要求显著缩短安装包编译耗时（消除 NSIS 单线程固实 LZMA 4～5 分钟瓶颈）：
+; 构建期由 Node 多线程 zstd 将主程序预压为 elves-payload.zst，NSIS 层关闭二次压缩（SetCompress off），
+; 安装阶段由随包释放到 $PLUGINSDIR 的轻量纯 Rust 解压器 elves-unpack.exe 流式解压并校验 SHA-256（不安装到 $INSTDIR）。
+SetCompress off
 !define MUI_ICON "${ROOT}\apps\elves\src-tauri\icons\elves-app-icon.ico"
 !define MUI_UNICON "${ROOT}\apps\elves\src-tauri\icons\elves-app-icon.ico"
 !define MUI_WELCOMEPAGE_TITLE "欢迎使用 Elves 安装向导"
@@ -1044,11 +1042,22 @@ FunctionEnd
 Section "Install"
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
-  File "${ROOT}\dist\windows\app\elves.exe"
-  File "${ROOT}\dist\windows\app\elves-manager.exe"
+  DetailPrint "正在解压并校验 Elves 安装文件…"
+  File "${ROOT}\dist\windows\app\elves-unpack.exe"
+  File "${ROOT}\dist\windows\app\elves-payload.zst"
+  nsExec::ExecToLog '"$PLUGINSDIR\elves-unpack.exe" "$PLUGINSDIR\elves-payload.zst" "$PLUGINSDIR"'
+  Pop $0
+  ${If} $0 != 0
+  ${OrIfNot} ${FileExists} "$PLUGINSDIR\elves.exe"
+  ${OrIfNot} ${FileExists} "$PLUGINSDIR\elves-manager.exe"
+    ${IfNot} ${Silent}
+      MessageBox MB_ICONSTOP|MB_OK "安装文件解压或完整性校验失败（退出码 $0），请重新下载安装包后重试。"
+    ${EndIf}
+    SetErrorLevel 1
+    Abort "安装文件解压校验失败。"
+  ${EndIf}
   ; 退出 helper 只是同一 Elves 程序的临时副本，不作为第二个应用安装；
-  ; 用户要求缩短安装包编译耗时：安装包只内嵌一份 elves.exe，安装阶段再复制到 $PLUGINSDIR 生成临时 helper，
-  ; 避免 NSIS 固实压缩重复压缩两份主程序。
+  ; 安装阶段由已解压的 elves.exe 复制生成临时 helper，避免在安装包内重复打包主程序。
   ClearErrors
   CopyFiles /SILENT "$PLUGINSDIR\elves.exe" "$PLUGINSDIR\elves-shutdown-helper.exe"
   ${If} ${Errors}

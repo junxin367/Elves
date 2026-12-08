@@ -2391,7 +2391,7 @@ fn manager_executable_beside(client: &std::path::Path) -> anyhow::Result<PathBuf
     let manager = client.with_file_name(MANAGER_EXECUTABLE);
     anyhow::ensure!(
         manager.is_file(),
-        "未找到代理管理器：{}。便携版不附带代理管理器，请使用安装版。",
+        "未找到代理管理器：{}。请重新运行 Elves 安装包修复安装。",
         manager.display()
     );
     Ok(manager)
