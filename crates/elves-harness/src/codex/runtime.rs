@@ -212,6 +212,8 @@ impl Runtime {
         let codex_home = service.codex_home.clone();
         let reader = execution::spawn_service(self.audit.clone(), "engine-reader", async move {
             // 持续接收事件，不能像请求兜底通道那样在等待响应时丢弃通知和审批。
+            // 同时托管 stdio 兜底的 Windows KILL_ON_JOB_CLOSE 作业句柄：连接断开、shutdown 或强杀 Elves 时连带终结整棵子进程树。
+            let _process_job = service.process_job;
             let mut child = service.child;
             let mut lines = service.stdout.lines();
             while let Ok(Some(line)) = lines.next_line().await {

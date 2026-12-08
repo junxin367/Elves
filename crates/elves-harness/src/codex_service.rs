@@ -48,8 +48,74 @@ impl ServiceTransport {
     }
 }
 
+/// Windows 下为 stdio 兜底的 Codex 子进程树绑定 `KILL_ON_JOB_CLOSE` 作业对象：
+/// 连接关闭或 Elves 进程被直接结束时，内核同步终止包装器（如 `cmd.exe → node.exe → codex.exe`）
+/// 整棵子进程树，避免孤儿 stdio 进程残留并持续占用 `thread-writer-locks`。
+#[cfg(windows)]
+pub(crate) struct StdioProcessJob(isize);
+
+#[cfg(windows)]
+impl StdioProcessJob {
+    fn attach(child: &Child) -> Option<Self> {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        let raw_process = child.raw_handle()?;
+        // SAFETY: CreateJobObjectW / SetInformationJobObject / AssignProcessToJobObject 仅操作本函数创建的作业句柄与当前存活子进程句柄。
+        unsafe {
+            let job = CreateJobObjectW(None, None).ok()?;
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let configured = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_ok();
+            let assigned = configured
+                && AssignProcessToJobObject(job, HANDLE(raw_process)).is_ok();
+            if !assigned {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job.0 as isize))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StdioProcessJob {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        let handle = HANDLE(self.0 as *mut std::ffi::c_void);
+        // SAFETY: 句柄唯一归当前实例所有，仅在 Drop 时终止作业并关闭句柄。
+        unsafe {
+            let _ = TerminateJobObject(handle, 0);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) struct StdioProcessJob;
+
+#[cfg(not(windows))]
+impl StdioProcessJob {
+    fn attach(_child: &Child) -> Option<Self> {
+        None
+    }
+}
+
 pub(crate) struct RunningService {
     pub(crate) child: Child,
+    // 仅 stdio 主会话兜底持有 Windows KILL_ON_JOB_CLOSE 作业对象；私有服务脱离作业存活，隔离推理由调用方自行托管。
+    pub(crate) process_job: Option<StdioProcessJob>,
     // 占用检查绑定实际启动的实例目录，不能借用后来切换的设置或其他 Codex Home。
     pub(crate) codex_home: Option<PathBuf>,
     pub(crate) transport: ServiceTransport,
@@ -77,6 +143,7 @@ impl RunningService {
             Box::new(child.stdout.take().context("missing stdout")?);
         Ok(Self {
             child,
+            process_job: None,
             codex_home: None,
             transport,
             server: None,
@@ -219,17 +286,116 @@ fn apply_service_environment(command: &mut Command, candidate: &Candidate, codex
     command.env("CODEX_HOME", codex_home);
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RunningServerDecision {
+    Reuse(PrivateServer),
+    FallbackToStdio,
+}
+
+/// 当首选候选无法托管为新私有服务（例如 `.cmd` 脚本包装器或无法读取版本号）时，
+/// 必须在退回 `stdio` 前先对同一 `CODEX_HOME` 下仍在运行的旧私有服务做接管/清理决策：
+/// - 若旧私有服务仍有已加载会话，继续复用它，防止新 `stdio` 进程与其争抢 `thread-writer-locks` 导致会话自锁；
+/// - 若旧私有服务已完全空闲，先停止它再切换至 `stdio`，避免残留空载孤儿进程；
+/// - 若旧私有服务无响应，按安全边界不强杀它，直接退回 `stdio`。
+async fn reconcile_running_server_before_stdio<ProbeFut, ProbeFn, StopFn>(
+    running: Option<PrivateServer>,
+    selected_version: Option<&str>,
+    probe_fn: ProbeFn,
+    stop_fn: StopFn,
+) -> RunningServerDecision
+where
+    ProbeFut: std::future::Future<Output = anyhow::Result<Vec<String>>>,
+    ProbeFn: FnOnce(PrivateServer) -> ProbeFut,
+    StopFn: FnOnce(&PrivateServer) -> anyhow::Result<()>,
+{
+    let Some(server) = running else {
+        return RunningServerDecision::FallbackToStdio;
+    };
+    match probe_fn(server.clone()).await {
+        Ok(loaded) if !loaded.is_empty() => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "remote_access.codex_server.version_drift_deferred",
+                json!({
+                    "processId": server.process_id,
+                    "running": server.cli_version,
+                    "selected": selected_version.unwrap_or("unknown"),
+                    "loadedThreads": loaded.len(),
+                    "reason": "non_private_candidate_reuses_running_server"
+                }),
+            );
+            RunningServerDecision::Reuse(server)
+        }
+        Ok(_) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "remote_access.codex_server.version_drift_restart",
+                json!({
+                    "processId": server.process_id,
+                    "running": server.cli_version,
+                    "selected": selected_version.unwrap_or("unknown"),
+                    "reason": "idle_private_server_stopped_before_stdio"
+                }),
+            );
+            if let Err(error) = stop_fn(&server) {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "remote_access.codex_server.stop_failed",
+                    json!({
+                        "processId": server.process_id,
+                        "generation": server.generation,
+                        "error": truncate_error(&format!("{error:#}"))
+                    }),
+                );
+            }
+            RunningServerDecision::FallbackToStdio
+        }
+        Err(error) => {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "remote_access.codex_service.private_server_unavailable",
+                json!({
+                    "processId": server.process_id,
+                    "fallback": "stdio",
+                    "reason": truncate_error(&format!("已有私有服务无响应，本次不结束它：{error:#}"))
+                }),
+            );
+            RunningServerDecision::FallbackToStdio
+        }
+    }
+}
+
 async fn private_service(
     candidate: &Candidate,
     codex_home: &Path,
 ) -> anyhow::Result<RunningService> {
-    // .cmd/.sh 包装器启动的是一棵子进程树，记录到的 PID 不是真正的 app-server，无法按身份安全停止。
-    anyhow::ensure!(!candidate.shell, "Codex CLI 是脚本包装器，不使用私有服务");
-    let version = candidate
-        .version
-        .as_ref()
-        .map(|version| version.raw.clone())
-        .context("无法确认 Codex CLI 版本，不使用私有服务")?;
+    // .cmd/.sh 包装器启动的是一棵子进程树，记录到的 PID 不是真正的 app-server，无法新托管为私有服务；
+    // 但若同一 CODEX_HOME 下已有存活的旧私有服务，必须先复用（有会话时）或安全停止（空闲时），
+    // 不能直接跳过接管另起 stdio 进程造成双 app-server 互锁。
+    let selected_version = candidate.version.as_ref().map(|version| version.raw.as_str());
+    if candidate.shell || selected_version.is_none() {
+        let decision = reconcile_running_server_before_stdio(
+            crate::codex_server::running(codex_home),
+            selected_version,
+            |server| async move { crate::codex_server::probe_running(&server).await },
+            crate::codex_server::stop,
+        )
+        .await;
+        if let RunningServerDecision::Reuse(server) = decision {
+            let connection =
+                crate::codex_server::connect_running(&server, REQUEST_TIMEOUT).await?;
+            return Ok(RunningService {
+                child: connection.child,
+                process_job: None,
+                codex_home: Some(codex_home.to_path_buf()),
+                transport: ServiceTransport::PrivateServer,
+                server: Some(server),
+                stdin: connection.stdin,
+                stdout: connection.stdout,
+            });
+        }
+        if candidate.shell {
+            bail!("Codex CLI 是脚本包装器，不使用私有服务");
+        }
+        bail!("无法确认 Codex CLI 版本，不使用私有服务");
+    }
+    let version = selected_version.unwrap().to_owned();
     let server_command = |socket: &Path| {
         let listen = format!("unix://{}", socket.display());
         let mut command = command_with_args(
@@ -271,6 +437,7 @@ async fn private_service(
         crate::codex_server::connect(proxy_command(&server.socket), REQUEST_TIMEOUT).await?;
     Ok(RunningService {
         child: connection.child,
+        process_job: None,
         codex_home: Some(codex_home.to_path_buf()),
         transport: ServiceTransport::PrivateServer,
         server: Some(server),
@@ -294,6 +461,8 @@ fn stdio_service(candidate: &Candidate, codex_home: &Path) -> anyhow::Result<Run
     let mut child = command
         .spawn()
         .with_context(|| format!("启动 {} 失败", candidate.path.display()))?;
+    // Windows 下同时挂入 KILL_ON_JOB_CLOSE 作业对象，防止强杀 Elves 时 `.cmd → node → codex` 孙进程残留持锁。
+    let process_job = StdioProcessJob::attach(&child);
     let stdin = child
         .stdin
         .take()
@@ -324,6 +493,7 @@ fn stdio_service(candidate: &Candidate, codex_home: &Path) -> anyhow::Result<Run
     let stdout: Box<dyn AsyncRead + Send + Sync + Unpin> = Box::new(stdout);
     Ok(RunningService {
         child,
+        process_job,
         codex_home: Some(codex_home.to_path_buf()),
         transport: ServiceTransport::Stdio,
         server: None,
@@ -381,6 +551,7 @@ fn stdio_isolated_service(
     let stdout: Box<dyn AsyncRead + Send + Sync + Unpin> = Box::new(stdout);
     Ok(RunningService {
         child,
+        process_job: None,
         codex_home: Some(codex_home.to_path_buf()),
         transport: ServiceTransport::Stdio,
         server: None,
@@ -416,6 +587,92 @@ fn command_with_args<const N: usize>(
 
 fn candidate_command(candidate: &Candidate) -> Command {
     command_with_args(candidate, ["app-server", "--analytics-default-enabled"])
+}
+
+fn canonical_display_path(path: &Path) -> PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => {
+            let text = canonical.to_string_lossy();
+            if let Some(stripped) = text.strip_prefix(r"\\?\")
+                && !stripped.starts_with("UNC\\")
+            {
+                return PathBuf::from(stripped);
+            }
+            canonical
+        }
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// 解析 Windows npm 全局安装生成的 `codex.cmd` 背后的官方原生 `codex.exe`（对齐 `@openai/codex/bin/codex.js` 布局），
+/// 使 npm 升级到新版 Codex 后也能作为 `shell=false` 候选直接托管 Elves 私有服务，避免退回 `stdio` 与旧私有服务互锁。
+fn resolve_npm_codex_binary_for_arch(wrapper: &Path, arch: &str) -> Option<PathBuf> {
+    let is_windows_batch = wrapper.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    if !is_windows_batch {
+        return None;
+    }
+    let (platform_pkg, triple) = match arch {
+        "x86_64" => ("codex-win32-x64", "x86_64-pc-windows-msvc"),
+        "aarch64" => ("codex-win32-arm64", "aarch64-pc-windows-msvc"),
+        _ => return None,
+    };
+    let parent = wrapper.parent()?;
+    let node_modules = parent.join("node_modules");
+    let codex_pkg = node_modules.join("@openai").join("codex");
+    let mut probes = vec![
+        codex_pkg
+            .join("node_modules")
+            .join("@openai")
+            .join(platform_pkg)
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe"),
+        node_modules
+            .join("@openai")
+            .join(platform_pkg)
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe"),
+        codex_pkg
+            .join("vendor")
+            .join(triple)
+            .join("bin")
+            .join("codex.exe"),
+    ];
+    if let Ok(real_pkg_root) = std::fs::canonicalize(&codex_pkg) {
+        probes.push(
+            real_pkg_root
+                .join("node_modules")
+                .join("@openai")
+                .join(platform_pkg)
+                .join("vendor")
+                .join(triple)
+                .join("bin")
+                .join("codex.exe"),
+        );
+        probes.push(
+            real_pkg_root
+                .join("vendor")
+                .join(triple)
+                .join("bin")
+                .join("codex.exe"),
+        );
+    }
+    probes
+        .into_iter()
+        .find(|candidate| candidate.is_file() && !crate::cli_wrapper::is_desktop_codex_path(candidate))
+        .map(|candidate| canonical_display_path(&candidate))
+}
+
+fn resolve_windows_npm_codex_binary(wrapper: &Path) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    resolve_npm_codex_binary_for_arch(wrapper, std::env::consts::ARCH)
 }
 
 async fn discover_candidates() -> Vec<Candidate> {
@@ -464,6 +721,11 @@ async fn discover_candidates() -> Vec<Candidate> {
                         || extension.eq_ignore_ascii_case("bat")
                         || extension.eq_ignore_ascii_case("sh")
                 });
+            if shell
+                && let Some(native_exe) = resolve_windows_npm_codex_binary(&path)
+            {
+                add(native_exe, false);
+            }
             add(path, shell);
         }
     }
@@ -1163,5 +1425,188 @@ mod tests {
                 .contains("arguments=app-server --analytics-default-enabled")
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains("service-stderr"));
+    }
+
+    #[test]
+    fn windows_npm_cmd_wrapper_resolves_bundled_native_codex_exe() {
+        // 1. 嵌套依赖布局（npm 默认）：<dir>/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/...
+        let nested_dir = tempfile::tempdir().unwrap();
+        let nested_cmd = nested_dir.path().join("codex.cmd");
+        std::fs::write(&nested_cmd, "@echo off\r\n").unwrap();
+        let nested_exe = nested_dir
+            .path()
+            .join("node_modules")
+            .join("@openai")
+            .join("codex")
+            .join("node_modules")
+            .join("@openai")
+            .join("codex-win32-x64")
+            .join("vendor")
+            .join("x86_64-pc-windows-msvc")
+            .join("bin")
+            .join("codex.exe");
+        std::fs::create_dir_all(nested_exe.parent().unwrap()).unwrap();
+        std::fs::write(&nested_exe, b"stub").unwrap();
+        let resolved = resolve_npm_codex_binary_for_arch(&nested_cmd, "x86_64").unwrap();
+        assert_eq!(resolved, canonical_display_path(&nested_exe));
+
+        // 2. 扁平 hoisted 布局：<dir>/node_modules/@openai/codex-win32-arm64/vendor/...
+        let hoisted_dir = tempfile::tempdir().unwrap();
+        let hoisted_cmd = hoisted_dir.path().join("codex.cmd");
+        std::fs::write(&hoisted_cmd, "@echo off\r\n").unwrap();
+        let hoisted_exe = hoisted_dir
+            .path()
+            .join("node_modules")
+            .join("@openai")
+            .join("codex-win32-arm64")
+            .join("vendor")
+            .join("aarch64-pc-windows-msvc")
+            .join("bin")
+            .join("codex.exe");
+        std::fs::create_dir_all(hoisted_exe.parent().unwrap()).unwrap();
+        std::fs::write(&hoisted_exe, b"stub").unwrap();
+        let resolved_arm = resolve_npm_codex_binary_for_arch(&hoisted_cmd, "aarch64").unwrap();
+        assert_eq!(resolved_arm, canonical_display_path(&hoisted_exe));
+
+        // 3. 同版本下解析出的原生 exe（shell=false）优先于原 .cmd 包装器（shell=true）。
+        let version = crate::cli_wrapper::parse_codex_cli_version("codex-cli 0.174.0");
+        let mut candidates = vec![
+            Candidate {
+                path: nested_cmd,
+                shell: true,
+                version: version.clone(),
+                ordinal: 0,
+            },
+            Candidate {
+                path: resolved.clone(),
+                shell: false,
+                version,
+                ordinal: 1,
+            },
+        ];
+        candidates.sort_by(compare_candidates);
+        assert!(!candidates[0].shell);
+        assert_eq!(candidates[0].path, resolved);
+    }
+
+    #[tokio::test]
+    async fn reconcile_running_server_reuses_loaded_server_and_stops_idle_server_before_stdio() {
+        let sample = PrivateServer {
+            generation: "gen-old".into(),
+            process_id: 4242,
+            process_created: 99,
+            socket: PathBuf::from(r"C:\tmp\app-server.sock"),
+            cli_path: PathBuf::from(r"C:\OpenAI\Codex\bin\codex.exe"),
+            cli_version: "0.167.0-alpha.4.1".into(),
+            codex_home: PathBuf::from(r"C:\Users\me\.codex"),
+            started_at_ms: 1,
+        };
+
+        // 有已加载会话：必须复用旧私有服务，不得停止或退回 stdio 造成双进程互锁。
+        let mut stopped = false;
+        let reuse = reconcile_running_server_before_stdio(
+            Some(sample.clone()),
+            Some("0.174.0"),
+            |_| async { Ok(vec!["thread-active".to_owned()]) },
+            |_| {
+                stopped = true;
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(reuse, RunningServerDecision::Reuse(sample.clone()));
+        assert!(!stopped);
+
+        // 完全空闲：先安全停止旧私有服务，再允许退回 stdio。
+        let mut stopped_idle = false;
+        let idle = reconcile_running_server_before_stdio(
+            Some(sample.clone()),
+            Some("0.174.0"),
+            |_| async { Ok(Vec::new()) },
+            |_| {
+                stopped_idle = true;
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(idle, RunningServerDecision::FallbackToStdio);
+        assert!(stopped_idle);
+
+        // 探活无响应：不强杀未知状态的旧私有服务，退回 stdio。
+        let mut stopped_unresponsive = false;
+        let unresponsive = reconcile_running_server_before_stdio(
+            Some(sample),
+            Some("0.174.0"),
+            |_| async { Err(anyhow::anyhow!("timeout")) },
+            |_| {
+                stopped_unresponsive = true;
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(unresponsive, RunningServerDecision::FallbackToStdio);
+        assert!(!stopped_unresponsive);
+
+        // 无旧私有服务：直接退回 stdio。
+        let none = reconcile_running_server_before_stdio(
+            None,
+            Some("0.174.0"),
+            |_| async { unreachable!("不应探活不存在的服务") },
+            |_| unreachable!("不应停止不存在的服务"),
+        )
+        .await;
+        assert_eq!(none, RunningServerDecision::FallbackToStdio);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stdio_service_process_job_terminates_descendant_tree_on_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let codex_home = directory.path().join("codex-home");
+        let pid_file = directory.path().join("grandchild.pid");
+        let wrapper = directory.path().join("codex-tree-stub.cmd");
+        // 通过 cmd.exe 包装器拉起独立的子 powershell 进程并记录其 PID，模拟 cmd -> node -> codex 进程树。
+        std::fs::write(
+            &wrapper,
+            format!(
+                "@echo off\r\npowershell.exe -NoProfile -Command \"$PID | Set-Content -Encoding Ascii '{}'; Start-Sleep -Seconds 30\"\r\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        let candidate = Candidate {
+            path: wrapper,
+            shell: true,
+            version: crate::cli_wrapper::parse_codex_cli_version("codex-cli 0.174.0"),
+            ordinal: 0,
+        };
+        let service = stdio_service(&candidate, &codex_home).unwrap();
+        assert!(service.process_job.is_some(), "Windows stdio 兜底必须挂入 KILL_ON_JOB_CLOSE 作业对象");
+
+        // 等待孙进程写出 PID。
+        let mut grandchild_pid = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                grandchild_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let grandchild_pid = grandchild_pid.expect("未能读取到包装器孙进程 PID");
+        assert!(elves_core::process::process_id_is_running(grandchild_pid));
+
+        // 丢弃 RunningService 后，作业对象必须同步终结孙进程，避免孤儿进程残留持锁。
+        drop(service);
+        let mut exited = false;
+        for _ in 0..60 {
+            if !elves_core::process::process_id_is_running(grandchild_pid) {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(exited, "释放 stdio 作业对象后孙进程 {grandchild_pid} 应立即退出");
     }
 }

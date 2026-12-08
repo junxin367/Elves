@@ -118,7 +118,17 @@ fn stderr_path(codex_home: &Path) -> PathBuf {
 }
 
 fn same_file(left: &Path, right: &Path) -> bool {
-    normalized_path(left) == normalized_path(right)
+    if normalized_path(left) == normalized_path(right) {
+        return true;
+    }
+    // Windows 下 nvm 等管理工具使用目录联接（junction/symlink）；QueryFullProcessImageNameW 返回物理路径，
+    // 这里回退比对 canonicalize 后的真实路径，避免同一可执行文件被误判为不同进程或版本漂移。
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left_real), Ok(right_real)) => {
+            normalized_path(&left_real) == normalized_path(&right_real)
+        }
+        _ => false,
+    }
 }
 
 /// 读取 manifest 并核对进程仍在运行、创建时间一致、可执行文件仍是记录的 CLI。
@@ -462,6 +472,19 @@ pub(crate) async fn read_loaded_threads(
     })
     .await
     .context("核对 Elves 私有 Codex 服务超时")?
+}
+
+/// 用服务自己记录的 CLI 探活并读取已加载会话，供主候选为脚本包装器时决定复用或停旧。
+pub(crate) async fn probe_running(server: &PrivateServer) -> anyhow::Result<Vec<String>> {
+    probe(proxy_command_for(server)).await
+}
+
+/// 用服务自己记录的 CLI 经 proxy 连接已运行的私有服务。
+pub(crate) async fn connect_running(
+    server: &PrivateServer,
+    write_timeout: Duration,
+) -> anyhow::Result<ProxyConnection> {
+    connect(proxy_command_for(server), write_timeout).await
 }
 
 /// 经 proxy 完成握手、initialize 并读取已加载会话；只读，用于就绪检查与版本漂移判断。
@@ -912,5 +935,17 @@ mod tests {
         foreign.codex_home = directory.path().join("other-home");
         std::fs::write(&manifest, serde_json::to_vec(&foreign).unwrap()).unwrap();
         assert!(running_from(&manifest, &codex_home).is_none());
+    }
+
+    #[test]
+    fn same_file_matches_case_slashes_and_canonical_existing_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let nested = directory.path().join("bin");
+        std::fs::create_dir_all(&nested).unwrap();
+        let exe = nested.join("codex.exe");
+        std::fs::write(&exe, b"stub").unwrap();
+        let dotdot = nested.join("..").join("bin").join("CODEX.EXE");
+        assert!(same_file(&exe, &dotdot));
+        assert!(!same_file(&exe, &nested.join("other.exe")));
     }
 }
